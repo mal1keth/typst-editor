@@ -12,6 +12,7 @@ import {
   deleteProjectFile,
   deleteProjectDir,
   listProjectFiles,
+  createProjectDirectory,
 } from "../lib/storage.js";
 import { recordEdit } from "../lib/history.js";
 
@@ -324,10 +325,7 @@ projects.post(
     const filePath = body.path.trim();
 
     if (body.isDirectory) {
-      ensureProjectDir(projectId);
-      const { mkdirSync } = await import("fs");
-      const { getFilePath } = await import("../lib/storage.js");
-      mkdirSync(getFilePath(projectId, filePath), { recursive: true });
+      createProjectDirectory(projectId, filePath);
     } else {
       writeProjectFile(projectId, filePath, body.content || "");
 

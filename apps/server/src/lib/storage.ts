@@ -1,24 +1,84 @@
 import { mkdirSync, writeFileSync, readFileSync, unlinkSync, existsSync, readdirSync, statSync, rmSync } from "fs";
-import { join, dirname } from "path";
+import { join, dirname, resolve, sep } from "path";
 import { fileURLToPath } from "url";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const dataDir = process.env.DATA_DIR || join(__dirname, "../../data");
-const projectsDir = join(dataDir, "projects");
+const projectsDir = resolve(dataDir, "projects");
 mkdirSync(projectsDir, { recursive: true });
 
-export function getProjectDir(projectId: string): string {
-  return join(projectsDir, projectId);
+/** Thrown when a project ID or file path is unsafe. Routes map it to HTTP 400. */
+export class InvalidPathError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "InvalidPathError";
+  }
 }
 
-export function getFilePath(projectId: string, filePath: string): string {
-  // Prevent path traversal
-  const normalized = filePath.replace(/\.\./g, "").replace(/^\/+/, "");
-  return join(projectsDir, projectId, normalized);
+/** nanoid alphabet; project IDs are generated with nanoid(). */
+const PROJECT_ID_RE = /^[A-Za-z0-9_-]+$/;
+export const MAX_PROJECT_ID_LENGTH = 64;
+
+export function isValidProjectId(projectId: unknown): projectId is string {
+  return (
+    typeof projectId === "string" &&
+    projectId.length > 0 &&
+    projectId.length <= MAX_PROJECT_ID_LENGTH &&
+    PROJECT_ID_RE.test(projectId)
+  );
+}
+
+/**
+ * Throws InvalidPathError unless `filePath` is a safe project-relative path:
+ * non-empty, no NUL byte, not absolute (leading / or \\, or a drive prefix),
+ * and no ".." segment (split on both / and \\). Never rewrites the path.
+ */
+export function assertSafeRelativePath(filePath: unknown): asserts filePath is string {
+  if (typeof filePath !== "string" || filePath.length === 0) {
+    throw new InvalidPathError("File path is required");
+  }
+  if (filePath.includes("\0")) {
+    throw new InvalidPathError("File path contains a NUL byte");
+  }
+  if (/^[/\\]/.test(filePath) || /^[A-Za-z]:/.test(filePath)) {
+    throw new InvalidPathError("File path must be relative");
+  }
+  if (filePath.split(/[/\\]/).some((segment) => segment === "..")) {
+    throw new InvalidPathError("File path must not contain '..' segments");
+  }
+}
+
+/**
+ * The single place that turns a project ID (and optional project-relative
+ * file path) into an absolute filesystem path. Every storage function goes
+ * through here.
+ *
+ * - Without `filePath`: returns the project's directory.
+ * - With `filePath`: returns the file's absolute path, which must lie strictly
+ *   inside the project directory (the directory itself is not a file).
+ *
+ * Throws InvalidPathError on anything unsafe; it never rewrites input.
+ */
+export function resolveProjectPath(projectId: string, filePath?: string): string {
+  if (!isValidProjectId(projectId)) {
+    throw new InvalidPathError("Invalid project ID");
+  }
+  const projectDir = resolve(projectsDir, projectId);
+  if (dirname(projectDir) !== projectsDir) {
+    throw new InvalidPathError("Invalid project ID");
+  }
+  if (filePath === undefined) return projectDir;
+
+  assertSafeRelativePath(filePath);
+  const fullPath = resolve(projectDir, filePath);
+  if (!fullPath.startsWith(projectDir + sep)) {
+    throw new InvalidPathError("File path escapes the project directory");
+  }
+  return fullPath;
 }
 
 export function ensureProjectDir(projectId: string): void {
-  mkdirSync(getProjectDir(projectId), { recursive: true });
+  mkdirSync(resolveProjectPath(projectId), { recursive: true });
 }
 
 export function writeProjectFile(
@@ -26,7 +86,7 @@ export function writeProjectFile(
   filePath: string,
   content: string | Buffer
 ): void {
-  const fullPath = getFilePath(projectId, filePath);
+  const fullPath = resolveProjectPath(projectId, filePath);
   mkdirSync(dirname(fullPath), { recursive: true });
   writeFileSync(fullPath, content);
 }
@@ -35,7 +95,7 @@ export function readProjectFile(
   projectId: string,
   filePath: string
 ): string | null {
-  const fullPath = getFilePath(projectId, filePath);
+  const fullPath = resolveProjectPath(projectId, filePath);
   if (!existsSync(fullPath)) return null;
   return readFileSync(fullPath, "utf-8");
 }
@@ -44,7 +104,7 @@ export function readProjectFileBinary(
   projectId: string,
   filePath: string
 ): Buffer | null {
-  const fullPath = getFilePath(projectId, filePath);
+  const fullPath = resolveProjectPath(projectId, filePath);
   if (!existsSync(fullPath)) return null;
   return readFileSync(fullPath);
 }
@@ -53,7 +113,7 @@ export function deleteProjectFile(
   projectId: string,
   filePath: string
 ): boolean {
-  const fullPath = getFilePath(projectId, filePath);
+  const fullPath = resolveProjectPath(projectId, filePath);
   if (!existsSync(fullPath)) return false;
   const stat = statSync(fullPath);
   if (stat.isDirectory()) {
@@ -64,8 +124,13 @@ export function deleteProjectFile(
   return true;
 }
 
+/** Create a directory (and parents) inside a project. */
+export function createProjectDirectory(projectId: string, dirPath: string): void {
+  mkdirSync(resolveProjectPath(projectId, dirPath), { recursive: true });
+}
+
 export function deleteProjectDir(projectId: string): void {
-  const dir = getProjectDir(projectId);
+  const dir = resolveProjectPath(projectId);
   if (existsSync(dir)) {
     rmSync(dir, { recursive: true });
   }
@@ -78,7 +143,7 @@ export interface FileEntry {
 }
 
 export function listProjectFiles(projectId: string): FileEntry[] {
-  const dir = getProjectDir(projectId);
+  const dir = resolveProjectPath(projectId);
   if (!existsSync(dir)) return [];
 
   const entries: FileEntry[] = [];
