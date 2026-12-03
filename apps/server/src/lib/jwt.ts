@@ -1,8 +1,36 @@
 import { SignJWT, jwtVerify } from "jose";
 
-const secret = new TextEncoder().encode(
-  process.env.JWT_SECRET || "dev-secret-change-in-production"
-);
+const DEV_FALLBACK_SECRET = "dev-secret-change-in-production";
+// Placeholder values that have shipped in this repo; never valid in production.
+const KNOWN_DEFAULT_SECRETS = new Set([DEV_FALLBACK_SECRET, "change-me-in-production"]);
+
+/**
+ * Decide which JWT secret to use. In production a real JWT_SECRET is
+ * required: missing, blank, or a known placeholder value throws, so the
+ * server refuses to start rather than sign tokens with a public secret.
+ */
+export function resolveJwtSecret(env: {
+  NODE_ENV?: string;
+  JWT_SECRET?: string;
+}): string {
+  const value = env.JWT_SECRET;
+  if (env.NODE_ENV === "production") {
+    if (!value || !value.trim()) {
+      throw new Error(
+        "JWT_SECRET must be set to a strong random value when NODE_ENV=production"
+      );
+    }
+    if (KNOWN_DEFAULT_SECRETS.has(value.trim())) {
+      throw new Error(
+        "JWT_SECRET is set to a known placeholder value; set a strong random secret when NODE_ENV=production"
+      );
+    }
+    return value;
+  }
+  return value || DEV_FALLBACK_SECRET;
+}
+
+const secret = new TextEncoder().encode(resolveJwtSecret(process.env));
 
 export interface JWTPayload {
   userId: string;
