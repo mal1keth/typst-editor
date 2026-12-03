@@ -87,11 +87,14 @@ export function setupCollaboration(
       }
     };
 
-    ws.onclose = () => {
+    ws.onclose = (event) => {
       state.connected = false;
       state.ws = null;
       onConnectionChange(false, 0);
       onPresenceChange?.([]);
+
+      // 1008 (policy violation) = server refused access; retrying won't help.
+      if (event.code === 1008) return;
 
       // Reconnect after 2s
       setTimeout(() => {
