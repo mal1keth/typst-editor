@@ -15,6 +15,7 @@ import {
   createProjectDirectory,
 } from "../lib/storage.js";
 import { recordEdit } from "../lib/history.js";
+import { contentDisposition } from "../lib/content-disposition.js";
 
 const projects = new Hono();
 
@@ -425,7 +426,7 @@ projects.get(
     return new Response(new Uint8Array(content), {
       headers: {
         "Content-Type": "application/octet-stream",
-        "Content-Disposition": `attachment; filename="${fileName}"`,
+        "Content-Disposition": contentDisposition(fileName),
       },
     });
   }
