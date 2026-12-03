@@ -93,6 +93,35 @@ describe("login rate limit", () => {
     expect((await login("x@example.com", "spoof-new, 5.5.5.5")).status).toBe(429);
   });
 
+  it("prefers X-Real-IP over X-Forwarded-For when both are present", async () => {
+    const attempt = (email: string, xff: string) =>
+      post("/api/auth/login", { email, password: "wrong-password" }, xff, { "X-Real-IP": "20.0.0.1" });
+    for (let i = 0; i < LOGIN_IP_LIMIT; i++) {
+      expect((await attempt(`rp${i}@example.com`, `30.0.0.${i}`)).status).toBe(401);
+    }
+    // A different X-Forwarded-For does not matter: the bucket is keyed on X-Real-IP.
+    expect((await attempt("rp@example.com", "30.0.1.1")).status).toBe(429);
+  });
+
+  it("ignores a blank X-Real-IP and falls through to X-Forwarded-For", async () => {
+    const attempt = (email: string, xff: string) =>
+      post("/api/auth/login", { email, password: "wrong-password" }, xff, { "X-Real-IP": "   " });
+    for (let i = 0; i < LOGIN_IP_LIMIT; i++) {
+      expect((await attempt(`bl${i}@example.com`, "40.0.0.1")).status).toBe(401);
+    }
+    expect((await attempt("bl@example.com", "40.0.0.1")).status).toBe(429);
+    // Different X-Forwarded-For means a different bucket, so it was used.
+    expect((await attempt("bl2@example.com", "40.0.0.2")).status).toBe(401);
+  });
+
+  it("keeps different X-Real-IP values in separate buckets", async () => {
+    const attempt = (email: string, realIp: string) =>
+      post("/api/auth/login", { email, password: "wrong-password" }, undefined, { "X-Real-IP": realIp });
+    for (let i = 0; i < LOGIN_IP_LIMIT; i++) await attempt(`ri${i}@example.com`, "50.0.0.1");
+    expect((await attempt("ri@example.com", "50.0.0.1")).status).toBe(429);
+    expect((await attempt("rj@example.com", "50.0.0.2")).status).toBe(401);
+  });
+
   it("falls back to a shared bucket when no client IP is available", async () => {
     for (let i = 0; i < LOGIN_IP_LIMIT; i++) {
       expect((await login(`n${i}@example.com`)).status).toBe(401);

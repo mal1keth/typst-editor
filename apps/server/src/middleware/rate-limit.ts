@@ -124,13 +124,21 @@ export function resetRateLimits(): void {
 // --- Keys -------------------------------------------------------------------
 
 /**
- * Client IP. In production the app sits behind Railway's proxy, which
- * appends the real client address to X-Forwarded-For, so the right-most
- * entry is the one we can trust (anything to its left is client-supplied).
- * Without the header, use the socket address; under app.request() in tests
- * there is no socket, so fall back to a shared "unknown" bucket.
+ * Client IP, used as the rate-limit bucket key.
+ *
+ * Railway's docs list X-Real-IP as the header its edge sets to identify the
+ * client's remote IP, and do not document X-Forwarded-For at all. If we only
+ * looked at X-Forwarded-For, every request would fall back to the proxy's
+ * socket address and all users would share one bucket. So prefer X-Real-IP
+ * (ignored when blank). The X-Forwarded-For branch is kept for other proxies:
+ * they append the real client address, so the right-most entry is the one we
+ * can trust (anything to its left is client-supplied). Without either header,
+ * use the socket address; under app.request() in tests there is no socket, so
+ * fall back to a shared "unknown" bucket.
  */
 export function clientIp(c: Context): string {
+  const realIp = c.req.header("x-real-ip")?.trim();
+  if (realIp) return realIp;
   const xff = c.req.header("x-forwarded-for");
   if (xff) {
     const parts = xff.split(",").map((s) => s.trim()).filter(Boolean);
