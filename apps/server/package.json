@@ -6,7 +6,8 @@
     "dev": "tsx watch src/index.ts",
     "start": "node --import tsx src/index.ts",
     "build": "tsc",
-    "type-check": "tsc --noEmit",
+    "type-check": "tsc --noEmit && tsc -p tsconfig.test.json",
+    "test": "vitest run",
     "db:generate": "drizzle-kit generate",
     "db:migrate": "drizzle-kit migrate",
     "db:studio": "drizzle-kit studio"
@@ -31,7 +32,10 @@
     "@types/bcryptjs": "^3.0.0",
     "@types/better-sqlite3": "^7",
     "@types/diff": "^7.0.2",
+    "@types/ws": "^8.18.2",
     "drizzle-kit": "^0.30",
-    "typescript": "^5.7"
+    "typescript": "^5.7",
+    "vitest": "^5.1.2",
+    "ws": "^8.23.1"
   }
 }
