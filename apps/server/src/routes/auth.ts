@@ -3,7 +3,8 @@ import { setCookie, getCookie, deleteCookie } from "hono/cookie";
 import { nanoid } from "nanoid";
 import { db, schema } from "../db/index.js";
 import { eq, and } from "drizzle-orm";
-import { signToken } from "../lib/jwt.js";
+import { timingSafeEqual } from "node:crypto";
+import { signToken, signConnectToken, verifyConnectToken } from "../lib/jwt.js";
 import { requireAuth } from "../middleware/auth.js";
 import {
   hashPassword,
@@ -209,18 +210,44 @@ auth.post("/set-password", requireAuth, async (c) => {
 
 // --- GitHub OAuth ---
 
-auth.get("/github", (c) => {
-  // Clear stale connect cookie to prevent accidental linking
-  deleteCookie(c, "connect_github_user_id");
+const OAUTH_STATE_COOKIE = "oauth_state";
+// Holds a signed, short-lived connect token (see signConnectToken).
+const CONNECT_COOKIE = "connect_github";
+// Pre-fix cookie that held a bare user ID. Never trusted; a request that
+// still carries it is rejected by the callback.
+const LEGACY_CONNECT_COOKIE = "connect_github_user_id";
+const OAUTH_COOKIE_MAX_AGE = 600;
 
-  const state = nanoid();
-  setCookie(c, "oauth_state", state, {
+function setOAuthCookie(c: any, name: string, value: string) {
+  setCookie(c, name, value, {
     httpOnly: true,
     secure: process.env.NODE_ENV === "production",
     sameSite: "Lax",
-    maxAge: 600,
+    maxAge: OAUTH_COOKIE_MAX_AGE,
     path: "/",
   });
+}
+
+function clearOAuthCookies(c: any) {
+  deleteCookie(c, OAUTH_STATE_COOKIE, { path: "/" });
+  deleteCookie(c, CONNECT_COOKIE, { path: "/" });
+  deleteCookie(c, LEGACY_CONNECT_COOKIE, { path: "/" });
+}
+
+function safeEqual(a: string, b: string): boolean {
+  const ab = Buffer.from(a, "utf8");
+  const bb = Buffer.from(b, "utf8");
+  if (ab.length !== bb.length) return false;
+  return timingSafeEqual(ab, bb);
+}
+
+auth.get("/github", (c) => {
+  // Clear stale connect cookies to prevent accidental linking
+  deleteCookie(c, CONNECT_COOKIE, { path: "/" });
+  deleteCookie(c, LEGACY_CONNECT_COOKIE, { path: "/" });
+
+  const state = nanoid();
+  setOAuthCookie(c, OAUTH_STATE_COOKIE, state);
 
   const params = new URLSearchParams({
     client_id: GITHUB_CLIENT_ID,
@@ -233,25 +260,13 @@ auth.get("/github", (c) => {
 });
 
 // Connect GitHub to existing account (authenticated user)
-auth.get("/connect-github", requireAuth, (c) => {
+auth.get("/connect-github", requireAuth, async (c) => {
   const { userId } = c.get("user");
 
-  setCookie(c, "connect_github_user_id", userId, {
-    httpOnly: true,
-    secure: process.env.NODE_ENV === "production",
-    sameSite: "Lax",
-    maxAge: 600,
-    path: "/",
-  });
-
   const state = nanoid();
-  setCookie(c, "oauth_state", state, {
-    httpOnly: true,
-    secure: process.env.NODE_ENV === "production",
-    sameSite: "Lax",
-    maxAge: 600,
-    path: "/",
-  });
+  deleteCookie(c, LEGACY_CONNECT_COOKIE, { path: "/" });
+  setOAuthCookie(c, CONNECT_COOKIE, await signConnectToken(userId, state));
+  setOAuthCookie(c, OAUTH_STATE_COOKIE, state);
 
   const params = new URLSearchParams({
     client_id: GITHUB_CLIENT_ID,
@@ -268,8 +283,39 @@ auth.get("/github/callback", async (c) => {
   const state = c.req.query("state");
 
   if (!code || !state) {
+    clearOAuthCookies(c);
     return c.json({ error: "Missing code or state" }, 400);
   }
+
+  // CSRF protection: the state must match the one we issued to this browser.
+  // Checked before the code is exchanged, so a bad request never reaches GitHub.
+  const expectedState = getCookie(c, OAUTH_STATE_COOKIE);
+  if (!expectedState || !safeEqual(state, expectedState)) {
+    clearOAuthCookies(c);
+    return c.json({ error: "Invalid OAuth state" }, 400);
+  }
+
+  // Connect-GitHub flow: the cookie must be a valid connect token bound to
+  // this same state. Anything else present in a connect cookie is an invalid
+  // request, never a silent fall-through to a normal login.
+  let connectUserId: string | null = null;
+  const connectCookie = getCookie(c, CONNECT_COOKIE);
+  const legacyConnectCookie = getCookie(c, LEGACY_CONNECT_COOKIE);
+  if (legacyConnectCookie !== undefined) {
+    clearOAuthCookies(c);
+    return c.json({ error: "Invalid connect request" }, 400);
+  }
+  if (connectCookie !== undefined) {
+    const connect = await verifyConnectToken(connectCookie);
+    if (!connect || !safeEqual(connect.state, state)) {
+      clearOAuthCookies(c);
+      return c.json({ error: "Invalid connect request" }, 400);
+    }
+    connectUserId = connect.userId;
+  }
+
+  // State is single-use.
+  clearOAuthCookies(c);
 
   const tokenRes = await fetch(
     "https://github.com/login/oauth/access_token",
@@ -306,13 +352,8 @@ auth.get("/github/callback", async (c) => {
     email: string | null;
   };
 
-  // Check if this is a "connect GitHub to existing account" flow
-  const connectUserId = getCookie(c, "connect_github_user_id");
-
+  // "Connect GitHub to existing account" flow (verified above)
   if (connectUserId) {
-    deleteCookie(c, "connect_github_user_id");
-    deleteCookie(c, "oauth_state");
-
     // Check if this GitHub account is already linked to a different user
     const existingGithubUser = await db.query.users.findFirst({
       where: and(
@@ -359,7 +400,6 @@ auth.get("/github/callback", async (c) => {
 
   const jwt = await signToken({ userId, githubLogin: githubUser.login });
   setAuthCookie(c, jwt);
-  deleteCookie(c, "oauth_state");
   return c.redirect("/");
 });
 
