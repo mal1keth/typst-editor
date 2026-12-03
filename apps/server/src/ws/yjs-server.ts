@@ -9,6 +9,22 @@ export interface WsUserInfo {
   avatarUrl: string | null;
 }
 
+// ── Incoming message size limit ───────────────────────────────────────
+/** Largest incoming WebSocket message accepted (8 MiB). */
+export const MAX_WS_MESSAGE_BYTES = 8 * 1024 * 1024;
+/** WebSocket close code for "message too big" (RFC 6455). */
+export const WS_CLOSE_MESSAGE_TOO_BIG = 1009;
+
+function messageByteLength(data: unknown): number {
+  if (typeof data === "string") return Buffer.byteLength(data);
+  if (data instanceof ArrayBuffer) return data.byteLength;
+  if (ArrayBuffer.isView(data)) return data.byteLength;
+  if (Array.isArray(data)) {
+    return data.reduce((n: number, part) => n + messageByteLength(part), 0);
+  }
+  return 0;
+}
+
 // ── Per-document state (file-level collaboration) ─────────────────────
 interface DocState {
   doc: Y.Doc;
@@ -23,6 +39,11 @@ interface DocState {
 }
 
 const docs = new Map<string, DocState>();
+
+/** Test-only: keys ("projectId:filePath") of the Y.Docs currently in memory. */
+export function _openDocKeysForTests(): string[] {
+  return [...docs.keys()];
+}
 
 function getDocKey(projectId: string, filePath: string): string {
   return `${projectId}:${filePath}`;
@@ -224,6 +245,12 @@ export function handleYjsConnection(
   broadcastPresence(projectId);
 
   ws.addEventListener("message", (event) => {
+    // Normally ws's maxPayload (see createYjsWebSocket) rejects oversize
+    // messages before they get here; this is a second line of defence.
+    if (messageByteLength(event.data) > MAX_WS_MESSAGE_BYTES) {
+      ws.close(WS_CLOSE_MESSAGE_TOO_BIG, "Message too big");
+      return;
+    }
     try {
       const msg = JSON.parse(String(event.data));
 
