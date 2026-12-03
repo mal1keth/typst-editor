@@ -1,0 +1,209 @@
+import type { Context, MiddlewareHandler } from "hono";
+import { getConnInfo } from "@hono/node-server/conninfo";
+
+// --- Limits -----------------------------------------------------------------
+
+export const LOGIN_WINDOW_MS = 15 * 60 * 1000;
+export const LOGIN_IP_LIMIT = 10;
+export const LOGIN_EMAIL_LIMIT = 10;
+export const REGISTER_WINDOW_MS = 60 * 60 * 1000;
+export const REGISTER_IP_LIMIT = 10;
+export const SET_PASSWORD_WINDOW_MS = 15 * 60 * 1000;
+export const SET_PASSWORD_IP_LIMIT = 10;
+
+/** Upper bound on tracked keys, so the store cannot grow without bound. */
+export const RATE_LIMIT_MAX_KEYS = 10_000;
+const SWEEP_INTERVAL_MS = 60 * 1000;
+
+// --- Store ------------------------------------------------------------------
+
+export interface RateLimitCheck {
+  key: string;
+  limit: number;
+  windowMs: number;
+}
+
+export type RateLimitResult = { ok: true } | { ok: false; retryAfterSec: number };
+
+interface Entry {
+  count: number;
+  resetAt: number;
+}
+
+/**
+ * In-memory fixed-window counters. A request is checked against several
+ * keys at once (e.g. IP and email); it is rejected if any key is at its
+ * limit, and only charged against the keys when all of them allow it.
+ */
+export class FixedWindowStore {
+  private entries = new Map<string, Entry>();
+  private readonly now: () => number;
+  private readonly maxKeys: number;
+  private readonly sweepIntervalMs: number;
+  private nextSweepAt = 0;
+
+  constructor(
+    opts: { now?: () => number; maxKeys?: number; sweepIntervalMs?: number } = {}
+  ) {
+    this.now = opts.now ?? (() => Date.now());
+    this.maxKeys = opts.maxKeys ?? RATE_LIMIT_MAX_KEYS;
+    this.sweepIntervalMs = opts.sweepIntervalMs ?? SWEEP_INTERVAL_MS;
+  }
+
+  get size(): number {
+    return this.entries.size;
+  }
+
+  reset(): void {
+    this.entries.clear();
+    this.nextSweepAt = 0;
+  }
+
+  hit(checks: RateLimitCheck[]): RateLimitResult {
+    const now = this.now();
+    if (now >= this.nextSweepAt) this.sweep(now);
+
+    let retryAfterMs = 0;
+    for (const { key, limit } of checks) {
+      const entry = this.live(key, now);
+      if (entry && entry.count >= limit) {
+        retryAfterMs = Math.max(retryAfterMs, entry.resetAt - now);
+      }
+    }
+    if (retryAfterMs > 0) {
+      return { ok: false, retryAfterSec: Math.max(1, Math.ceil(retryAfterMs / 1000)) };
+    }
+
+    for (const { key, windowMs } of checks) {
+      const entry = this.live(key, now);
+      if (entry) {
+        entry.count++;
+      } else {
+        this.makeRoom(now);
+        this.entries.set(key, { count: 1, resetAt: now + windowMs });
+      }
+    }
+    return { ok: true };
+  }
+
+  private live(key: string, now: number): Entry | undefined {
+    const entry = this.entries.get(key);
+    if (entry && entry.resetAt <= now) {
+      this.entries.delete(key);
+      return undefined;
+    }
+    return entry;
+  }
+
+  private sweep(now: number): void {
+    for (const [key, entry] of this.entries) {
+      if (entry.resetAt <= now) this.entries.delete(key);
+    }
+    this.nextSweepAt = now + this.sweepIntervalMs;
+  }
+
+  private makeRoom(now: number): void {
+    if (this.entries.size < this.maxKeys) return;
+    this.sweep(now);
+    // Still full: evict the oldest windows (Map preserves insertion order,
+    // and entries are re-inserted when their window restarts).
+    for (const key of this.entries.keys()) {
+      if (this.entries.size < this.maxKeys) break;
+      this.entries.delete(key);
+    }
+  }
+}
+
+const store = new FixedWindowStore();
+
+/** Clear all counters. For tests. */
+export function resetRateLimits(): void {
+  store.reset();
+}
+
+// --- Keys -------------------------------------------------------------------
+
+/**
+ * Client IP. In production the app sits behind Railway's proxy, which
+ * appends the real client address to X-Forwarded-For, so the right-most
+ * entry is the one we can trust (anything to its left is client-supplied).
+ * Without the header, use the socket address; under app.request() in tests
+ * there is no socket, so fall back to a shared "unknown" bucket.
+ */
+export function clientIp(c: Context): string {
+  const xff = c.req.header("x-forwarded-for");
+  if (xff) {
+    const parts = xff.split(",").map((s) => s.trim()).filter(Boolean);
+    if (parts.length) return parts[parts.length - 1];
+  }
+  try {
+    const address = getConnInfo(c).remote.address;
+    if (address) return address;
+  } catch {
+    // No Node socket bound to this request.
+  }
+  return "unknown";
+}
+
+/**
+ * Normalised email from a JSON body, or null. Uses c.req.json(), which
+ * caches the body text, so the route handler can still read it.
+ */
+async function bodyEmail(c: Context): Promise<string | null> {
+  try {
+    const body = (await c.req.json()) as { email?: unknown } | null;
+    if (body && typeof body.email === "string") {
+      const email = body.email.trim().toLowerCase();
+      return email || null;
+    }
+  } catch {
+    // Malformed or empty body: the handler reports that itself.
+  }
+  return null;
+}
+
+// --- Middleware ---------------------------------------------------------------
+
+interface Rule {
+  name: string;
+  limit: number;
+  windowMs: number;
+  /** Bucket key for this request, or null to skip this rule. */
+  key: (c: Context) => string | null | Promise<string | null>;
+}
+
+function rateLimit(rules: Rule[]): MiddlewareHandler {
+  return async (c, next) => {
+    const checks: RateLimitCheck[] = [];
+    for (const rule of rules) {
+      const key = await rule.key(c);
+      if (key !== null) {
+        checks.push({ key: `${rule.name}:${key}`, limit: rule.limit, windowMs: rule.windowMs });
+      }
+    }
+    const result = store.hit(checks);
+    if (!result.ok) {
+      c.header("Retry-After", String(result.retryAfterSec));
+      return c.json({ error: "Too many requests. Please try again later." }, 429);
+    }
+    await next();
+  };
+}
+
+export const loginRateLimit = rateLimit([
+  { name: "login-ip", limit: LOGIN_IP_LIMIT, windowMs: LOGIN_WINDOW_MS, key: clientIp },
+  { name: "login-email", limit: LOGIN_EMAIL_LIMIT, windowMs: LOGIN_WINDOW_MS, key: bodyEmail },
+]);
+
+export const registerRateLimit = rateLimit([
+  { name: "register-ip", limit: REGISTER_IP_LIMIT, windowMs: REGISTER_WINDOW_MS, key: clientIp },
+]);
+
+export const setPasswordRateLimit = rateLimit([
+  {
+    name: "set-password-ip",
+    limit: SET_PASSWORD_IP_LIMIT,
+    windowMs: SET_PASSWORD_WINDOW_MS,
+    key: clientIp,
+  },
+]);

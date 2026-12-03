@@ -7,6 +7,11 @@ import { timingSafeEqual } from "node:crypto";
 import { signToken, signConnectToken, verifyConnectToken } from "../lib/jwt.js";
 import { requireAuth } from "../middleware/auth.js";
 import {
+  loginRateLimit,
+  registerRateLimit,
+  setPasswordRateLimit,
+} from "../middleware/rate-limit.js";
+import {
   hashPassword,
   verifyPassword,
   validatePasswordStrength,
@@ -79,7 +84,7 @@ function setAuthCookie(c: any, jwt: string) {
 
 // --- Email/Password Auth ---
 
-auth.post("/register", async (c) => {
+auth.post("/register", registerRateLimit, async (c) => {
   const body = await c.req.json<{
     email: string;
     password: string;
@@ -137,7 +142,7 @@ auth.post("/register", async (c) => {
   return c.json({ ok: true, userId }, 201);
 });
 
-auth.post("/login", async (c) => {
+auth.post("/login", loginRateLimit, async (c) => {
   const body = await c.req.json<{ email: string; password: string }>();
 
   if (!body.email?.trim() || !body.password) {
@@ -168,7 +173,7 @@ auth.post("/login", async (c) => {
   return c.json({ ok: true });
 });
 
-auth.post("/set-password", requireAuth, async (c) => {
+auth.post("/set-password", setPasswordRateLimit, requireAuth, async (c) => {
   const { userId } = c.get("user");
   const body = await c.req.json<{
     password: string;
