@@ -1,6 +1,7 @@
 import { Hono } from "hono";
 import { nanoid } from "nanoid";
 import { randomBytes } from "crypto";
+import { z } from "zod";
 import { db, schema } from "../db/index.js";
 import { eq, and } from "drizzle-orm";
 import { requireAuth } from "../middleware/auth.js";
@@ -13,6 +14,21 @@ import {
 import { buildVfsFileList } from "./projects.js";
 
 const share = new Hono();
+
+// Body of POST /projects/:projectId/shares. Unknown keys are rejected so a
+// typo (e.g. "maxuses") cannot silently create an unlimited link.
+const createShareLinkSchema = z
+  .object({
+    permission: z.enum(["read", "write"]).default("read"),
+    expiresAt: z
+      .string()
+      .datetime({ offset: true, message: "must be an ISO 8601 date-time" })
+      .refine((s) => new Date(s).getTime() > Date.now(), "must be in the future")
+      .transform((s) => new Date(s).toISOString())
+      .nullish(),
+    maxUses: z.number().int().positive().nullish(),
+  })
+  .strict();
 
 // Helper: validate share token and return link if valid
 async function validateShareToken(token: string) {
@@ -35,11 +51,23 @@ share.post(
   async (c) => {
     const projectId = c.req.param("projectId");
     const { userId } = c.get("user");
-    const body = await c.req.json<{
-      permission?: "read" | "write";
-      expiresAt?: string;
-      maxUses?: number;
-    }>();
+
+    const raw = await c.req.text();
+    let input: unknown = {};
+    if (raw.trim()) {
+      try {
+        input = JSON.parse(raw);
+      } catch {
+        return c.json({ error: "Malformed JSON body" }, 400);
+      }
+    }
+    const parsed = createShareLinkSchema.safeParse(input);
+    if (!parsed.success) {
+      const issue = parsed.error.issues[0];
+      const where = issue.path.length ? `${issue.path.join(".")}: ` : "";
+      return c.json({ error: `Invalid share link: ${where}${issue.message}` }, 400);
+    }
+    const body = parsed.data;
 
     const token = randomBytes(32).toString("base64url");
 
@@ -47,10 +75,10 @@ share.post(
       id: nanoid(),
       projectId,
       token,
-      permission: body.permission || ("read" as const),
+      permission: body.permission,
       createdBy: userId,
-      expiresAt: body.expiresAt || null,
-      maxUses: body.maxUses || null,
+      expiresAt: body.expiresAt ?? null,
+      maxUses: body.maxUses ?? null,
     };
 
     await db.insert(schema.shareLinks).values(shareLink);
@@ -79,11 +107,23 @@ share.delete(
   requireAuth,
   requireProjectAccess("admin"),
   async (c) => {
+    const projectId = c.req.param("projectId");
     const shareId = c.req.param("shareId");
-    await db
+    // Scope to the project in the URL: requireProjectAccess only checked the
+    // caller's rights on that project, not on the link's own project.
+    const result = await db
       .update(schema.shareLinks)
       .set({ isActive: false })
-      .where(eq(schema.shareLinks.id, shareId));
+      .where(
+        and(
+          eq(schema.shareLinks.id, shareId),
+          eq(schema.shareLinks.projectId, projectId)
+        )
+      )
+      .run();
+    if (result.changes === 0) {
+      return c.json({ error: "Share link not found" }, 404);
+    }
     return c.json({ ok: true });
   }
 );
