@@ -25,6 +25,11 @@ export function setupCollaboration(
   onConnectionChange: (connected: boolean, peerCount: number) => void,
   onPresenceChange?: (users: PresenceUser[]) => void,
   shareToken?: string,
+  /**
+   * The server closed the document for being too large (code 1009); no
+   * retry. `reason` is the server's close reason, which may be empty.
+   */
+  onTooLarge?: (reason: string) => void,
 ): CollabState {
   const doc = new Y.Doc();
   const ytext = doc.getText("content");
@@ -95,6 +100,12 @@ export function setupCollaboration(
 
       // 1008 (policy violation) = server refused access; retrying won't help.
       if (event.code === 1008) return;
+      // 1009 (message too big) = the document is over the size limit; a
+      // reconnect would be closed again.
+      if (event.code === 1009) {
+        onTooLarge?.(event.reason);
+        return;
+      }
 
       // Reconnect after 2s
       setTimeout(() => {

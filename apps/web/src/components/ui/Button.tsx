@@ -45,6 +45,15 @@ export function buttonClasses({
   return `${base} ${variants[variant]} ${sizes[size]}`;
 }
 
+/**
+ * Class list for an icon-only ghost button: a 32 px square, 44 px on touch
+ * screens. It sets no padding, so callers never fight the size classes. Give
+ * the button an aria-label.
+ */
+export function iconButtonClasses(): string {
+  return `${base} ${variants.ghost} size-8 pointer-coarse:size-11`;
+}
+
 function Spinner() {
   return (
     <span

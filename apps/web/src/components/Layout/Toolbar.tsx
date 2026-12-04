@@ -1,11 +1,22 @@
-import { memo } from "react";
+import { memo, type MouseEvent } from "react";
+import { useAuthStore } from "@/stores/authStore";
+import { Button } from "@/components/ui/Button";
+import { SegmentedControl } from "@/components/ui/SegmentedControl";
+import { ThemeSwitch } from "@/components/ui/ThemeSwitch";
+import { cx } from "@/components/ui/cx";
+import { ErrorsButton } from "./ErrorsButton";
+import { ToolbarMenu, menuItemClasses } from "./ToolbarMenu";
+
+type CompileMode = 'live' | 'manual';
 
 interface Props {
   projectName: string;
   githubLinked: boolean;
   errorCount: number;
   showingCompilerOutput: boolean;
-  compileMode: 'live' | 'manual';
+  showingHistory?: boolean;
+  showingGitHub?: boolean;
+  compileMode: CompileMode;
   compiling: boolean;
   readOnly?: boolean;
   /** Anonymous share-link session — hide owner-only actions (Share, GitHub, History) */
@@ -17,16 +28,35 @@ interface Props {
   onExportPdf: () => void;
   exportingPdf: boolean;
   onCompilerOutput: () => void;
-  onCompileModeChange: (mode: 'live' | 'manual') => void;
+  onCompileModeChange: (mode: CompileMode) => void;
   onCompile: () => void;
   onHistory?: () => void;
 }
 
+const compileModes = [
+  { value: "live", label: "Live" },
+  { value: "manual", label: "Manual" },
+] as const;
+
+const shortcut = `${navigator.platform.includes('Mac') ? '⌘' : 'Ctrl'}+Enter`;
+
+/** A plain left click; modified clicks keep the link's default (new tab etc.). */
+function isPlainClick(event: MouseEvent) {
+  return event.button === 0 && !event.metaKey && !event.ctrlKey && !event.shiftKey && !event.altKey;
+}
+
+/**
+ * Editor toolbar: 48 px, back link and document name on the left, status and
+ * actions on the right. One primary action, Download PDF. Below 1024 px the
+ * secondary actions move into the More menu, which always holds the theme.
+ */
 export const Toolbar = memo(function Toolbar({
   projectName,
   githubLinked,
   errorCount,
   showingCompilerOutput,
+  showingHistory = false,
+  showingGitHub = false,
   compileMode,
   compiling,
   readOnly,
@@ -42,99 +72,187 @@ export const Toolbar = memo(function Toolbar({
   onCompile,
   onHistory,
 }: Props) {
+  const isGuest = useAuthStore((s) => !!s.user?.isGuest);
+  const backLabel = readOnly || isShared ? "Back" : isGuest ? "Your documents" : "Projects";
+  const showHistory = !!onHistory && !isShared;
+  const status = autoPullStatus ?? (compiling ? "Compiling…" : "");
+
+  const githubLabel = (
+    <>
+      GitHub
+      {githubLinked && (
+        <>
+          <span aria-hidden="true" className="size-1.5 rounded-full bg-success" />
+          <span className="sr-only">(linked)</span>
+        </>
+      )}
+    </>
+  );
+
   return (
-    <header className="flex h-12 items-center justify-between border-b border-gray-800 bg-gray-900 px-4">
-      <div className="flex items-center gap-3">
-        <button
-          onClick={onBack}
-          className="text-sm text-gray-400 hover:text-gray-200"
-        >
-          &larr; {readOnly || isShared ? "Back" : "Projects"}
-        </button>
-        <span className="text-gray-600">|</span>
-        <h1 className="font-semibold text-gray-100">{projectName}</h1>
-        {readOnly && (
-          <span className="rounded bg-yellow-900/50 px-2 py-0.5 text-xs text-yellow-300">Read only</span>
+    <header className="flex h-12 shrink-0 items-center gap-2 border-b border-hairline bg-ground px-2 sm:px-3">
+      <a
+        href="/"
+        onClick={(event) => {
+          if (!isPlainClick(event)) return;
+          event.preventDefault();
+          onBack();
+        }}
+        className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-control px-2 text-[13px] font-medium whitespace-nowrap text-muted hover:bg-ink/[.06] hover:text-ink pointer-coarse:h-11"
+      >
+        <svg aria-hidden="true" viewBox="0 0 20 20" className="size-4" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round">
+          <path d="M12.5 4.5 7 10l5.5 5.5" />
+        </svg>
+        <span className="sr-only md:not-sr-only">{backLabel}</span>
+      </a>
+
+      <h1 className="min-w-0 truncate font-serif text-[17px] leading-6 font-semibold text-ink">
+        {projectName}
+      </h1>
+      {readOnly && (
+        <span className="shrink-0 rounded-control border border-warning/50 px-1.5 text-[13px] leading-5 font-medium text-warning">
+          Read-only
+        </span>
+      )}
+      <span
+        role="status"
+        className={cx(
+          "sr-only shrink-0 text-[13px] leading-5 lg:not-sr-only",
+          autoPullStatus ? "text-success" : "text-subtle",
         )}
-        {autoPullStatus && (
-          <span className="text-xs text-green-400">{autoPullStatus}</span>
-        )}
-        <span className="text-gray-600">|</span>
-        <div className="flex items-center gap-1.5">
-          {compileMode === 'manual' && (
-            <button
+      >
+        {status}
+      </span>
+
+      <div className="ml-auto flex shrink-0 items-center gap-1.5">
+        {compileMode === 'manual' && (
+          <div className="hidden sm:flex">
+            <Button
+              variant="secondary"
               onClick={onCompile}
-              disabled={compiling}
-              className="rounded bg-green-700 px-3 py-1 text-sm text-white hover:bg-green-600 disabled:opacity-50"
-              title={`Compile (${navigator.platform.includes('Mac') ? '\u2318' : 'Ctrl'}+Enter)`}
+              loading={compiling}
+              title={`Compile (${shortcut})`}
             >
-              {compiling ? "Compiling..." : "Compile"}
-            </button>
-          )}
-          <select
+              Compile
+            </Button>
+          </div>
+        )}
+        <div className="hidden lg:flex">
+          <SegmentedControl
+            label="Compile"
+            options={compileModes}
             value={compileMode}
-            onChange={(e) => onCompileModeChange(e.target.value as 'live' | 'manual')}
-            className="rounded bg-gray-800 px-2 py-1 text-xs text-gray-300 border border-gray-700 cursor-pointer hover:bg-gray-700"
-            title="Compile mode"
-          >
-            <option value="manual">Manual</option>
-            <option value="live">Live</option>
-          </select>
+            onChange={onCompileModeChange}
+          />
         </div>
-      </div>
-      <div className="flex items-center gap-2">
-        <button
-          onClick={onCompilerOutput}
-          className={`relative rounded px-3 py-1.5 text-sm ${
-            showingCompilerOutput
-              ? "bg-gray-700 text-gray-100"
-              : errorCount > 0
-                ? "bg-red-900/50 text-red-300 hover:bg-red-900/70"
-                : "bg-gray-800 text-gray-300 hover:bg-gray-700"
-          }`}
-        >
-          Errors
-          {errorCount > 0 && (
-            <span className="absolute -right-1 -top-1 flex h-4 w-4 items-center justify-center rounded-full bg-red-500 text-[10px] text-white">
-              {errorCount}
-            </span>
+        <ErrorsButton count={errorCount} showing={showingCompilerOutput} onToggle={onCompilerOutput} />
+        <div className="hidden items-center gap-1.5 lg:flex">
+          {showHistory && (
+            <Button
+              variant="ghost"
+              aria-pressed={showingHistory}
+              onClick={onHistory}
+              className={cx(showingHistory && "bg-ink/[.08]")}
+            >
+              History
+            </Button>
           )}
-        </button>
-        {onHistory && !isShared && (
-          <button
-            onClick={onHistory}
-            className="rounded bg-gray-800 px-3 py-1.5 text-sm text-gray-300 hover:bg-gray-700"
-          >
-            History
-          </button>
-        )}
-        <button
-          onClick={onExportPdf}
-          disabled={exportingPdf}
-          className="rounded bg-gray-800 px-3 py-1.5 text-sm text-gray-300 hover:bg-gray-700 disabled:opacity-50"
-        >
-          {exportingPdf ? "Exporting..." : "PDF"}
-        </button>
-        {!isShared && (
-          <>
-            <button
-              onClick={onGitHub}
-              className={`rounded px-3 py-1.5 text-sm ${
-                githubLinked
-                  ? "bg-green-900/50 text-green-300 hover:bg-green-900/70"
-                  : "bg-gray-800 text-gray-300 hover:bg-gray-700"
-              }`}
-            >
-              GitHub
-            </button>
-            <button
-              onClick={onShare}
-              className="rounded bg-blue-600 px-3 py-1.5 text-sm font-medium text-white hover:bg-blue-500"
-            >
-              Share
-            </button>
-          </>
-        )}
+          {!isShared && (
+            <>
+              <Button
+                variant="ghost"
+                aria-pressed={showingGitHub}
+                onClick={onGitHub}
+                className={cx(showingGitHub && "bg-ink/[.08]")}
+              >
+                {githubLabel}
+              </Button>
+              <Button variant="secondary" onClick={onShare}>
+                Share
+              </Button>
+            </>
+          )}
+        </div>
+        <Button variant="primary" onClick={onExportPdf} loading={exportingPdf} aria-label="Download PDF">
+          <span className="sm:hidden">PDF</span>
+          <span className="hidden sm:inline">Download PDF</span>
+        </Button>
+        <ToolbarMenu>
+          {(close) => (
+            <div className="flex flex-col gap-1">
+              {compileMode === 'manual' && (
+                <div className="flex flex-col sm:hidden">
+                  <button
+                    type="button"
+                    className={menuItemClasses}
+                    onClick={() => {
+                      onCompile();
+                      close();
+                    }}
+                  >
+                    Compile now
+                  </button>
+                </div>
+              )}
+              <div className="flex flex-col gap-1 lg:hidden">
+                <div className="px-3 pt-1 pb-2">
+                  {/* The group's legend already names it for screen readers. */}
+                  <p aria-hidden="true" className="mb-1.5 text-[13px] font-medium text-ink">Compile</p>
+                  <SegmentedControl
+                    label="Compile"
+                    options={compileModes}
+                    value={compileMode}
+                    onChange={onCompileModeChange}
+                    className="w-full"
+                  />
+                </div>
+                {showHistory && (
+                  <button
+                    type="button"
+                    aria-pressed={showingHistory}
+                    className={menuItemClasses}
+                    onClick={() => {
+                      onHistory?.();
+                      close();
+                    }}
+                  >
+                    History
+                  </button>
+                )}
+                {!isShared && (
+                  <>
+                    <button
+                      type="button"
+                      aria-pressed={showingGitHub}
+                      className={menuItemClasses}
+                      onClick={() => {
+                        onGitHub();
+                        close();
+                      }}
+                    >
+                      {githubLabel}
+                    </button>
+                    <button
+                      type="button"
+                      className={menuItemClasses}
+                      onClick={() => {
+                        onShare();
+                        close();
+                      }}
+                    >
+                      Share
+                    </button>
+                  </>
+                )}
+                <div aria-hidden="true" className="my-1 h-px bg-hairline" />
+              </div>
+              <div className="px-3 pt-1 pb-1">
+                <p aria-hidden="true" className="mb-1.5 text-[13px] font-medium text-ink">Theme</p>
+                <ThemeSwitch />
+              </div>
+            </div>
+          )}
+        </ToolbarMenu>
       </div>
     </header>
   );

@@ -1,5 +1,6 @@
 import { useEffect, useCallback, useRef, useState, useMemo, type ReactNode } from "react";
-import { Panel, PanelGroup, PanelResizeHandle } from "react-resizable-panels";
+import { Panel, PanelGroup } from "react-resizable-panels";
+import { Link, useSearchParams } from "react-router";
 import type { ChangeSet } from "@codemirror/state";
 import { EditorPanel } from "@/components/Editor/EditorPanel";
 import { CompilerOutputPanel } from "@/components/Editor/CompilerOutputPanel";
@@ -9,7 +10,13 @@ import { GitHubPanel } from "@/components/GitHub/GitHubPanel";
 import { ShareDialog } from "@/components/Share/ShareDialog";
 import { HistoryView } from "@/components/History/HistoryView";
 import { Toolbar } from "@/components/Layout/Toolbar";
+import { ResizeHandle } from "@/components/Layout/ResizeHandle";
+import { Notice } from "@/components/ui/Notice";
+import { SegmentedControl } from "@/components/ui/SegmentedControl";
 import { useProjectStore } from "@/stores/projectStore";
+import { useAuthStore } from "@/stores/authStore";
+import { useMediaQuery } from "@/hooks/useMediaQuery";
+import { pdfFileName } from "@/lib/fileName";
 import { useTypstCompiler, exportPdf, TYPST_VERSION } from "@/hooks/useTypstCompiler";
 import { api } from "@/lib/api";
 import {
@@ -26,7 +33,29 @@ export interface EditorHeaderTools {
   exportingPdf: boolean;
   /** False until the document has compiled once (the export reuses that state). */
   canExport: boolean;
+  /** Compile errors right now, and the compiler output panel's toggle. */
+  errorCount: number;
+  showingErrors: boolean;
+  toggleErrors: () => void;
 }
+
+/** Below 768 px one pane shows at a time, chosen with ?view=code|preview. */
+const NARROW_QUERY = "(max-width: 767.98px)";
+type MobileView = "code" | "preview";
+
+const mobileViews = [
+  { value: "code", label: "Code" },
+  { value: "preview", label: "Preview" },
+] as const;
+
+/** Icon-only control in the sidebar: 32 px, 44 px on touch screens. */
+const iconButton =
+  "inline-flex size-8 shrink-0 items-center justify-center rounded-control text-muted hover:bg-ink/[.06] hover:text-ink pointer-coarse:size-11";
+
+const DOC_TOO_LARGE_FALLBACK = "Document too large to sync. Reload the page to reconnect.";
+
+/** A Notice drawn as a full-width one-line bar under the toolbar. */
+const noticeBar = "shrink-0 rounded-none border-x-0 border-t-0 sm:px-4";
 
 interface Props {
   projectId: string;
@@ -37,10 +66,15 @@ interface Props {
    * authenticated endpoint is called. `projectId` is then only a key.
    */
   templateSlug?: string;
-  /** "template": sidebar collapsed, code 40 % and preview 60 %. */
+  /**
+   * "template": sidebar collapsed, code 40 % and preview 60 %, preview first
+   * on phones. Used for the template page and for copies of templates.
+   */
   layout?: "default" | "template";
   /** Rendered in place of the toolbar (and while the project loads). */
   header?: (tools: EditorHeaderTools) => ReactNode;
+  /** One-line bar under the toolbar, e.g. the guest bar. */
+  notice?: ReactNode;
   onBack: () => void;
 }
 
@@ -50,6 +84,7 @@ export function EditorLayout({
   templateSlug,
   layout = "default",
   header,
+  notice,
   onBack,
 }: Props) {
   const {
@@ -71,6 +106,9 @@ export function EditorLayout({
   const [connected, setConnected] = useState(false);
   const [presenceUsers, setPresenceUsers] = useState<PresenceUser[]>([]);
   const [exportingPdf, setExportingPdf] = useState(false);
+  const [exportError, setExportError] = useState<string | null>(null);
+  // Set when the server closed the document for being too large (code 1009).
+  const [docTooLarge, setDocTooLarge] = useState<string | null>(null);
   const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const collabRef = useRef<CollabState | null>(null);
   const isRemoteUpdateRef = useRef(false);
@@ -79,7 +117,13 @@ export function EditorLayout({
   const [showHistory, setShowHistory] = useState(false);
   const [historyFileFilter, setHistoryFileFilter] = useState<string | null>(null);
   const [historySelectedFile, setHistorySelectedFile] = useState<string | null>(null);
-  const [sidebarCollapsed, setSidebarCollapsed] = useState(layout === "template");
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(
+    () => layout === "template" || window.matchMedia(NARROW_QUERY).matches,
+  );
+  // A copy of a template is known only once it loads: collapse then.
+  useEffect(() => {
+    if (layout === "template") setSidebarCollapsed(true);
+  }, [layout]);
   const [compileMode, setCompileMode] = useState<'live' | 'manual'>(() =>
     (localStorage.getItem('typst-compile-mode') as 'live' | 'manual') || 'manual'
   );
@@ -213,6 +257,7 @@ export function EditorLayout({
 
     // Flush any pending save from the previous file
     flushSave();
+    setDocTooLarge(null);
 
     if (collabRef.current) {
       collabRef.current.destroy();
@@ -236,6 +281,8 @@ export function EditorLayout({
         setPresenceUsers(users);
       },
       shareToken,
+      // The guest-limit close carries its own reason; ws's frame-size close has none.
+      (reason) => setDocTooLarge(reason || DOC_TOO_LARGE_FALLBACK),
     );
 
     collabRef.current = collab;
@@ -348,17 +395,18 @@ export function EditorLayout({
   const handleExportPdf = useCallback(async () => {
     if (!currentProject) return;
     setExportingPdf(true);
+    setExportError(null);
     try {
       await exportPdf(
         projectId,
         currentProject.mainFile,
-        currentProject.mainFile,
+        pdfFileName(currentProject.name),
         activeFilePath,
         contentRef.current,
         { shareToken, templateSlug },
       );
     } catch (e: any) {
-      alert(`PDF export failed: ${e.message}`);
+      setExportError(`PDF export failed: ${e.message}`);
     } finally {
       setExportingPdf(false);
     }
@@ -368,35 +416,62 @@ export function EditorLayout({
     exportPdf: handleExportPdf,
     exportingPdf,
     canExport: !!artifactContent,
+    errorCount: error ? 1 : 0,
+    showingErrors: showCompilerOutput,
+    toggleErrors: handleToggleCompilerOutput,
   };
+
+  const isGuestOrAnonymous = useAuthStore((s) => !s.user || s.user.isGuest);
+  const narrow = useMediaQuery(NARROW_QUERY);
+  const [searchParams, setSearchParams] = useSearchParams();
+  const viewParam = searchParams.get("view");
+  const mobileView: MobileView =
+    viewParam === "code" || viewParam === "preview"
+      ? viewParam
+      : layout === "template" ? "preview" : "code";
+  const setMobileView = (view: MobileView) =>
+    setSearchParams(
+      (prev) => {
+        const next = new URLSearchParams(prev);
+        next.set("view", view);
+        return next;
+      },
+      { replace: true },
+    );
+  // Narrow windows hide the other pane with CSS rather than unmounting it:
+  // the code editor keeps its state and the panel group keeps its panels.
+  const hideCode = narrow && mobileView !== "code";
+  const hidePreview = narrow && mobileView !== "preview";
 
   if (loadingProject || !currentProject) {
     if (header) {
       return (
         <div className="flex h-screen flex-col bg-ground">
           {header({ ...headerTools, canExport: false })}
-          <div role="status" className="flex flex-1 items-center justify-center bg-well text-subtle">
-            Loading…
-          </div>
+          <main id="main" tabIndex={-1} className="flex flex-1 items-center justify-center bg-well text-subtle outline-none">
+            <p role="status">Loading…</p>
+          </main>
         </div>
       );
     }
     return (
-      <div className="flex h-screen items-center justify-center bg-gray-950 text-gray-400">
-        Loading project...
-      </div>
+      <main className="flex h-screen items-center justify-center bg-ground text-subtle">
+        <p role="status">Loading…</p>
+      </main>
     );
   }
 
   const isTemplateLayout = layout === "template";
 
   return (
-    <div className="flex h-screen flex-col bg-gray-950">
+    <div className="flex h-screen flex-col bg-ground text-ink">
       {header ? header(headerTools) : <Toolbar
         projectName={currentProject.name}
         githubLinked={!!currentProject.githubRepoFullName}
         errorCount={error ? 1 : 0}
         showingCompilerOutput={showCompilerOutput}
+        showingHistory={showHistory}
+        showingGitHub={showGitHub}
         compileMode={compileMode}
         compiling={compiling}
         readOnly={readOnly}
@@ -413,6 +488,50 @@ export function EditorLayout({
         onHistory={!readOnly ? handleToggleHistory : undefined}
       />}
 
+      {notice}
+      {currentProject.isTemplate && !readOnly && (
+        <Notice className={noticeBar}>
+          Public template. Edits go live for everyone who opens it from now on.
+        </Notice>
+      )}
+      {docTooLarge && (
+        <Notice tone="warning" className={noticeBar}>
+          {docTooLarge}
+          {isGuestOrAnonymous && (
+            <>
+              {" "}
+              <Link to="/login" className="rounded-control font-medium text-accent underline underline-offset-2">
+                Sign in
+              </Link>
+            </>
+          )}
+        </Notice>
+      )}
+      {exportError && (
+        <Notice tone="danger" className={noticeBar}>
+          <span className="whitespace-pre-wrap">{exportError}</span>{" "}
+          <button
+            type="button"
+            onClick={() => setExportError(null)}
+            className="rounded-control font-medium text-accent underline underline-offset-2"
+          >
+            Dismiss
+          </button>
+        </Notice>
+      )}
+      {narrow && activeFilePath && !showHistory && (
+        <div className="flex shrink-0 border-b border-hairline bg-ground px-3 py-2">
+          <SegmentedControl
+            label="View"
+            options={mobileViews}
+            value={mobileView}
+            onChange={setMobileView}
+            className="w-full"
+          />
+        </div>
+      )}
+
+      <main id="main" tabIndex={-1} className="flex min-h-0 flex-1 outline-none">
       <PanelGroup
         direction="horizontal"
         className="flex-1 overflow-hidden"
@@ -422,7 +541,7 @@ export function EditorLayout({
         {!sidebarCollapsed && (
           <>
             <Panel id="sidebar" order={1} defaultSize={15} minSize={10} maxSize={30}>
-              <div className="flex h-full flex-col border-r border-gray-800 bg-gray-900">
+              <div className="flex h-full flex-col bg-ground">
                 <div className="flex-1 overflow-hidden">
                   {showGitHub && !readOnly ? (
                     <GitHubPanel
@@ -473,18 +592,17 @@ export function EditorLayout({
                     />
                   )}
                 </div>
-                <div className="flex items-center justify-between border-t border-gray-800 px-3 py-2 text-xs text-gray-500">
-                  <div className="flex items-center gap-2">
-                    <div className="flex flex-col gap-0.5">
-                      <span className="text-gray-600">Typst {TYPST_VERSION.label}</span>
+                <div className="flex shrink-0 items-center justify-between gap-2 border-t border-hairline py-1.5 pr-1 pl-3 text-[13px] leading-5 text-muted">
+                  <div className="flex min-w-0 items-center gap-2">
+                    <div className="flex min-w-0 flex-col">
+                      <span className="text-subtle">Typst {TYPST_VERSION.label}</span>
                       {readOnly ? (
-                        <span className="text-yellow-500">Read only</span>
+                        <span className="font-medium text-warning">Read-only</span>
                       ) : (
-                        <span>
+                        <span className="inline-flex items-center gap-1.5">
                           <span
-                            className={`mr-1.5 inline-block h-2 w-2 rounded-full ${
-                              connected ? "bg-green-500" : "bg-gray-600"
-                            }`}
+                            aria-hidden="true"
+                            className={`size-2 rounded-full ${connected ? "bg-success" : "bg-subtle"}`}
                           />
                           {connected ? "Connected" : "Offline"}
                         </span>
@@ -492,9 +610,9 @@ export function EditorLayout({
                     </div>
                     {/* Presence avatars */}
                     {presenceUsers.length > 1 && (
-                      <div className="flex -space-x-1.5">
+                      <ul aria-label="People here" className="flex -space-x-1.5">
                         {presenceUsers.map((u) => (
-                          <div
+                          <li
                             key={u.userId}
                             className="group relative"
                           >
@@ -502,47 +620,56 @@ export function EditorLayout({
                               <img
                                 src={u.avatarUrl}
                                 alt={u.displayName}
-                                className="h-5 w-5 rounded-full border border-gray-700 object-cover"
+                                className="size-7 rounded-full border border-hairline object-cover"
                               />
                             ) : (
-                              <div className={`flex h-5 w-5 items-center justify-center rounded-full border text-[10px] font-medium ${
-                                u.anonymous
-                                  ? "border-gray-600 bg-gray-800 text-gray-500"
-                                  : "border-gray-700 bg-gray-700 text-gray-300"
-                              }`}>
+                              <span
+                                role="img"
+                                aria-label={u.displayName}
+                                className="flex size-7 items-center justify-center rounded-full border border-hairline bg-raised text-[13px] font-medium text-muted"
+                              >
                                 {u.anonymous ? "A" : u.displayName.charAt(0).toUpperCase()}
-                              </div>
+                              </span>
                             )}
-                            <div className="pointer-events-none absolute bottom-full left-1/2 z-50 mb-1.5 -translate-x-1/2 whitespace-nowrap rounded bg-gray-800 px-2 py-1 text-[10px] text-gray-200 opacity-0 shadow-lg transition-opacity group-hover:opacity-100">
+                            <span
+                              aria-hidden="true"
+                              className="pointer-events-none absolute bottom-full left-1/2 z-50 mb-1.5 -translate-x-1/2 whitespace-nowrap rounded-control border border-raised-edge bg-raised px-2 py-1 text-[13px] text-ink opacity-0 shadow-raised transition-opacity duration-150 ease-ui group-hover:opacity-100"
+                            >
                               {u.displayName}
-                            </div>
-                          </div>
+                            </span>
+                          </li>
                         ))}
-                      </div>
+                      </ul>
                     )}
                   </div>
                   <button
                     onClick={() => setSidebarCollapsed(true)}
-                    className="text-gray-600 hover:text-gray-300"
+                    className={iconButton}
+                    aria-label="Collapse sidebar"
                     title="Collapse sidebar"
                   >
-                    &#9664;
+                    <svg aria-hidden="true" viewBox="0 0 20 20" className="size-4" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round">
+                      <path d="M12.5 4.5 7 10l5.5 5.5" />
+                    </svg>
                   </button>
                 </div>
               </div>
             </Panel>
-            <PanelResizeHandle className="w-1 bg-gray-800 transition-colors hover:bg-blue-600" />
+            <ResizeHandle orientation="vertical" label="Resize file tree" />
           </>
         )}
 
         {sidebarCollapsed && (
-          <div className="flex flex-col items-center border-r border-gray-800 bg-gray-900 py-2">
+          <div className="flex shrink-0 flex-col items-center border-r border-hairline bg-ground py-1">
             <button
               onClick={() => setSidebarCollapsed(false)}
-              className="px-1.5 py-1 text-xs text-gray-500 hover:text-gray-300"
+              className={iconButton}
+              aria-label="Expand sidebar"
               title="Expand sidebar"
             >
-              &#9654;
+              <svg aria-hidden="true" viewBox="0 0 20 20" className="size-4" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round">
+                <path d="M7.5 4.5 13 10l-5.5 5.5" />
+              </svg>
             </button>
           </div>
         )}
@@ -560,7 +687,13 @@ export function EditorLayout({
           </Panel>
         ) : activeFilePath ? (
           <>
-            <Panel id="editor" order={2} defaultSize={isTemplateLayout ? 40 : 42} minSize={20}>
+            <Panel
+              id="editor"
+              order={2}
+              defaultSize={isTemplateLayout ? 40 : 42}
+              minSize={20}
+              className={hideCode ? "hidden" : undefined}
+            >
               <PanelGroup direction="vertical" autoSaveId="editor-vertical">
                 <Panel id="editor-code" order={1} defaultSize={showCompilerOutput ? 70 : 100} minSize={30}>
                   <EditorPanel
@@ -572,7 +705,7 @@ export function EditorLayout({
                 </Panel>
                 {showCompilerOutput && (
                   <>
-                    <PanelResizeHandle className="h-1 bg-gray-800 transition-colors hover:bg-blue-600" />
+                    <ResizeHandle orientation="horizontal" label="Resize compiler output" />
                     <Panel id="compiler-output" order={2} defaultSize={30} minSize={15}>
                       <CompilerOutputPanel
                         diagnostics={diagnostics}
@@ -585,8 +718,18 @@ export function EditorLayout({
                 )}
               </PanelGroup>
             </Panel>
-            <PanelResizeHandle className="w-1 bg-gray-800 transition-colors hover:bg-blue-600" />
-            <Panel id="preview" order={3} defaultSize={isTemplateLayout ? 60 : 42} minSize={20}>
+            <ResizeHandle
+              orientation="vertical"
+              label="Resize code and preview"
+              hidden={narrow}
+            />
+            <Panel
+              id="preview"
+              order={3}
+              defaultSize={isTemplateLayout ? 60 : 42}
+              minSize={20}
+              className={hidePreview ? "hidden" : undefined}
+            >
               <PreviewPanel
                 error={error}
                 compiling={compiling}
@@ -598,12 +741,13 @@ export function EditorLayout({
           </>
         ) : (
           <Panel id="editor" order={2} defaultSize={85}>
-            <div className="flex h-full items-center justify-center text-gray-500">
+            <div className="flex h-full items-center justify-center bg-surface text-[13px] text-subtle">
               Select a file to edit
             </div>
           </Panel>
         )}
       </PanelGroup>
+      </main>
 
       {showShare && !readOnly && (
         <ShareDialog

@@ -14,6 +14,9 @@ const PIXEL_PER_PT = 2;
 const PAGE_GAP = 16;
 const PADDING = 24;
 
+const zoomButton =
+  "inline-flex h-7 min-w-7 items-center justify-center rounded-[calc(var(--radius-control)-2px)] px-1.5 hover:bg-ink/[.06] pointer-coarse:h-11 pointer-coarse:min-w-11";
+
 export const PreviewPanel = memo(function PreviewPanel({
   error,
   compiling,
@@ -209,34 +212,41 @@ export const PreviewPanel = memo(function PreviewPanel({
   }, []);
 
   return (
-    <div className="relative h-full w-full" onWheel={handleWheel}>
+    <section aria-label="Preview" className="relative h-full w-full" onWheel={handleWheel}>
       {/* Fixed overlays — positioned relative to the panel, not the scroll content */}
       {error && (
-        <div className="absolute right-3 top-3 z-10 rounded bg-red-900/80 px-2 py-1 text-xs text-red-300" title={error}>
+        <div className="absolute right-3 top-3 z-10 rounded-control border border-danger/50 bg-raised px-2 text-[13px] leading-6 font-medium text-danger" title={error}>
           Error
         </div>
       )}
 
+      {/* Zoom stays visible while focused, so keyboard users never tab into hidden controls. */}
       <div
-        className="absolute bottom-3 right-3 z-10 flex items-center gap-1 rounded bg-gray-800/80 px-1.5 py-1 text-xs text-gray-300 transition-opacity duration-500"
-        style={{ opacity: overlaysVisible ? 0.35 : 0, pointerEvents: overlaysVisible ? "auto" : "none" }}
+        className={`absolute bottom-3 right-3 z-10 flex items-center gap-0.5 rounded-control border border-raised-edge bg-raised p-0.5 text-[13px] text-ink shadow-raised transition-opacity duration-200 ease-ui focus-within:pointer-events-auto focus-within:opacity-100 ${
+          overlaysVisible ? "opacity-80 hover:opacity-100" : "pointer-events-none opacity-0"
+        }`}
       >
-        <button onClick={() => setZoom(z => Math.max(0.25, z - 0.25))} className="rounded px-1.5 py-0.5 hover:bg-gray-700">-</button>
-        <button onClick={() => setZoom(1)} className="min-w-[3rem] rounded px-1 py-0.5 text-center hover:bg-gray-700">{Math.round(zoom * 100)}%</button>
-        <button onClick={() => setZoom(z => Math.min(5, z + 0.25))} className="rounded px-1.5 py-0.5 hover:bg-gray-700">+</button>
+        <button aria-label="Zoom out" onClick={() => setZoom(z => Math.max(0.25, z - 0.25))} className={zoomButton}>
+          <svg aria-hidden="true" viewBox="0 0 16 16" className="size-3.5" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round"><path d="M3.5 8h9" /></svg>
+        </button>
+        <button aria-label="Reset zoom" onClick={() => setZoom(1)} className={`${zoomButton} nums min-w-[3.25rem]`}>{Math.round(zoom * 100)}%</button>
+        <button aria-label="Zoom in" onClick={() => setZoom(z => Math.min(5, z + 0.25))} className={zoomButton}>
+          <svg aria-hidden="true" viewBox="0 0 16 16" className="size-3.5" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round"><path d="M3.5 8h9M8 3.5v9" /></svg>
+        </button>
       </div>
 
       {pages.length > 0 && (
         <div
-          className="absolute bottom-3 left-3 z-10 rounded bg-gray-800/80 px-2 py-1 text-xs text-gray-300 transition-opacity duration-500"
-          style={{ opacity: overlaysVisible ? 0.35 : 0 }}
+          className={`nums absolute bottom-3 left-3 z-10 rounded-control border border-raised-edge bg-raised px-2 text-[12px] leading-6 text-muted shadow-raised transition-opacity duration-200 ease-ui ${
+            overlaysVisible ? "opacity-80" : "opacity-0"
+          }`}
         >
           {pages.length} page{pages.length !== 1 ? "s" : ""}
         </div>
       )}
 
       {/* Scrollable content */}
-      <div ref={scrollRef} className="h-full w-full overflow-auto bg-gray-300">
+      <div ref={scrollRef} tabIndex={0} className="h-full w-full overflow-auto bg-well focus-visible:outline-offset-[-2px]">
       {pages.length > 0 && containerWidth > 0 && (
         <div style={{ zoom: zoom !== 1 ? zoom : undefined, padding: PADDING, minHeight: totalHeight }}>
           {pages.map((page, i) => {
@@ -254,8 +264,9 @@ export const PreviewPanel = memo(function PreviewPanel({
                     height: displayHeight,
                     position: "relative",
                     overflow: "hidden",
+                    // The page stays white in both modes, edged by a 1 px hairline.
                     backgroundColor: "#ffffff",
-                    boxShadow: "0 1px 4px rgba(0,0,0,0.15), 0 0 0 1px rgba(0,0,0,0.08)",
+                    boxShadow: "0 0 0 1px var(--hairline)",
                   }}
                 />
               </div>
@@ -265,11 +276,11 @@ export const PreviewPanel = memo(function PreviewPanel({
       )}
 
       {!compiling && !error && pages.length === 0 && (
-        <div className="flex h-full items-center justify-center text-gray-500">
+        <div className="flex h-full items-center justify-center text-[13px] text-subtle">
           Start typing to see preview
         </div>
       )}
       </div>
-    </div>
+    </section>
   );
 });

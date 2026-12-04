@@ -4,6 +4,8 @@ import { api } from "@/lib/api";
 import { useAuthStore } from "@/stores/authStore";
 import { useDocumentTitle } from "@/hooks/useDocumentTitle";
 import { EditorLayout } from "@/components/Layout/EditorLayout";
+import { ButtonLink } from "@/components/ui/Button";
+import { Notice } from "@/components/ui/Notice";
 import { PageLoading } from "./PageLoading";
 
 /**
@@ -38,7 +40,7 @@ export function SharePage() {
       api.shares.resolve(token).then((result) => {
         if (!cancelled) setSharedProjectId(result.projectId);
       }).catch(() => {
-        if (!cancelled) setShareError("Invalid or expired share link");
+        if (!cancelled) setShareError("This share link is invalid or has expired.");
       });
     }
 
@@ -50,15 +52,12 @@ export function SharePage() {
   // Invalid share link error
   if (shareError) {
     return (
-      <div className="flex h-screen flex-col items-center justify-center gap-4 bg-gray-950 text-gray-400">
-        <p>{shareError}</p>
-        <button
-          onClick={() => navigate("/login", { replace: true })}
-          className="rounded bg-gray-800 px-4 py-2 text-sm hover:bg-gray-700"
-        >
+      <main className="flex h-screen flex-col items-center justify-center gap-4 bg-ground px-4 text-ink">
+        <Notice tone="danger">{shareError}</Notice>
+        <ButtonLink to="/login" replace size="lg">
           Go to login
-        </button>
-      </div>
+        </ButtonLink>
+      </main>
     );
   }
 

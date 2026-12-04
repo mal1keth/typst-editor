@@ -11,6 +11,7 @@ import { Button, ButtonLink } from "@/components/ui/Button";
 import { Notice } from "@/components/ui/Notice";
 import { PublicNav, SkipLink } from "@/components/Templates/PublicNav";
 import { ActionErrorNotice, TemplateGoneNotice } from "@/components/Templates/ActionErrorNotice";
+import { ErrorsButton } from "@/components/Layout/ErrorsButton";
 
 /** Gallery-style page for when the template list cannot show this one. */
 function TemplateUnavailable({ children }: { children: ReactNode }) {
@@ -42,7 +43,7 @@ function TemplateHeader({ template, tools, copying, copyError, onUse }: HeaderPr
     <>
       <SkipLink />
       <PublicNav wide />
-      <div id="main" tabIndex={-1} className="shrink-0 border-b border-hairline bg-ground outline-none">
+      <div className="shrink-0 border-b border-hairline bg-ground">
         <div className="flex flex-wrap items-end justify-between gap-x-8 gap-y-4 px-4 py-4 sm:px-6">
           <div className="min-w-0">
             {template ? (
@@ -68,7 +69,14 @@ function TemplateHeader({ template, tools, copying, copyError, onUse }: HeaderPr
               {note && <p className="max-w-[70ch] text-muted">{note}</p>}
             </div>
           </div>
-          <div className="flex flex-wrap gap-3">
+          <div className="flex flex-wrap items-center gap-3">
+            {tools.errorCount > 0 && (
+              <ErrorsButton
+                count={tools.errorCount}
+                showing={tools.showingErrors}
+                onToggle={tools.toggleErrors}
+              />
+            )}
             <Button
               size="lg"
               onClick={tools.exportPdf}

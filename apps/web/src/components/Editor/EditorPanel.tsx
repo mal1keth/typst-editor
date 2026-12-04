@@ -47,9 +47,18 @@ export const EditorPanel = memo(function EditorPanel({ initialContent, onChange,
         updateListener,
         EditorState.readOnly.of(readOnly),
         EditorView.editable.of(!readOnly),
+        // Named, and reachable with Tab even when read-only (not editable).
+        EditorView.contentAttributes.of({ "aria-label": "Code", tabindex: "0" }),
         EditorView.theme({
           "&": { height: "100%" },
           ".cm-scroller": { overflow: "auto" },
+          // CodeMirror's own dotted focus outline is clipped by the panel;
+          // draw the app's focus ring inside the pane instead.
+          "&.cm-focused": { outline: "none" },
+          "&:has(.cm-content:focus-visible)": {
+            outline: "2px solid var(--accent)",
+            outlineOffset: "-2px",
+          },
         }),
       ],
     });
@@ -67,5 +76,5 @@ export const EditorPanel = memo(function EditorPanel({ initialContent, onChange,
     };
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
-  return <div ref={containerRef} className="h-full w-full" />;
+  return <div ref={containerRef} className="h-full w-full bg-surface" />;
 });
