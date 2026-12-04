@@ -1,6 +1,7 @@
 import * as Y from "yjs";
 import { readProjectFile, writeProjectFile } from "../lib/storage.js";
 import { recordEdit } from "../lib/history.js";
+import { notifyProjectChanged } from "../lib/thumbnails.js";
 
 // ── User info passed from the WS upgrade handler ──────────────────────
 export interface WsUserInfo {
@@ -129,6 +130,7 @@ function persistDoc(state: DocState) {
   state.recentEditors.clear();
   writeProjectFile(state.projectId, state.filePath, newContent);
   state.dirty = false;
+  notifyProjectChanged(state.projectId);
 }
 
 function scheduleGC(state: DocState) {

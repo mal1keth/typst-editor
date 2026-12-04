@@ -23,6 +23,7 @@ import {
 } from "../lib/guest.js";
 import { recordEdit } from "../lib/history.js";
 import { contentDisposition } from "../lib/content-disposition.js";
+import { notifyProjectChanged } from "../lib/thumbnails.js";
 
 const projects = new Hono();
 
@@ -294,6 +295,7 @@ projects.put(
 
     const oldContent = readProjectFile(projectId, filePath);
     writeProjectFile(projectId, filePath, body.content);
+    notifyProjectChanged(projectId);
 
     // Record edit history
     if (oldContent !== body.content) {
@@ -368,6 +370,7 @@ projects.post(
       }
 
       writeProjectFile(projectId, filePath, body.content || "");
+      notifyProjectChanged(projectId);
 
       // Record edit history for file creation
       recordEdit({
@@ -413,6 +416,7 @@ projects.delete(
     const oldContent = readProjectFile(projectId, filePath);
 
     deleteProjectFile(projectId, filePath);
+    notifyProjectChanged(projectId);
 
     // Record edit history for file deletion
     const { userId } = c.get("user");

@@ -3,7 +3,8 @@ import { join, dirname, resolve, sep } from "path";
 import { fileURLToPath } from "url";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
-const dataDir = process.env.DATA_DIR || join(__dirname, "../../data");
+/** The server's data directory (DATA_DIR, read once at import). */
+export const dataDir = resolve(process.env.DATA_DIR || join(__dirname, "../../data"));
 const projectsDir = resolve(dataDir, "projects");
 mkdirSync(projectsDir, { recursive: true });
 

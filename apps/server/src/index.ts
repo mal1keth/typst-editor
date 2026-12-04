@@ -3,6 +3,7 @@ import app, { setupStaticServing } from "./app.js";
 import { initDb } from "./db/init.js";
 import { seedTemplates } from "./lib/templates.js";
 import { startCleanupJob } from "./lib/cleanup.js";
+import { startThumbnails } from "./lib/thumbnails.js";
 import { createYjsWebSocket } from "./ws/yjs-route.js";
 
 // Create tables if they don't exist
@@ -18,6 +19,10 @@ try {
 } catch (err) {
   console.error("Templates: seeding failed", err);
 }
+
+// Register every template for re-rendering on edit and render missing
+// thumbnails, in the background: this must never delay or break start-up.
+startThumbnails().catch((err) => console.error("Thumbnails: start-up failed", err));
 
 // Remove guests idle for 30 days, with their projects: first run in 5 minutes, then daily.
 startCleanupJob();

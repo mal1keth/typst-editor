@@ -1,3 +1,4 @@
+import { readFile } from "node:fs/promises";
 import { Hono, type Context } from "hono";
 import { eq } from "drizzle-orm";
 import { db, schema } from "../db/index.js";
@@ -15,6 +16,7 @@ import {
   TemplateNotFoundError,
   toTemplateSummary,
 } from "../lib/templates.js";
+import { thumbnailFile } from "../lib/thumbnails.js";
 import { findSessionUser } from "../middleware/auth.js";
 import { guestCreateLimitResponse, hitGuestCreateLimit } from "../middleware/rate-limit.js";
 import { requireSameOrigin } from "../middleware/same-origin.js";
@@ -66,6 +68,22 @@ templates.get("/:slug/files/*", async (c) => {
   const template = await templateFor(c);
   if (!template) return c.json(GONE, 404);
   return fileResponse(c, template.id, c.req.path.replace(/^\/api\/templates\/[^/]+\/files\//, ""));
+});
+
+/** The cached PNG of the template's first page (rendered by lib/thumbnails.ts). */
+templates.get("/:slug/thumbnail.png", async (c) => {
+  const template = await templateFor(c);
+  if (!template) return c.json(GONE, 404);
+  let png: Buffer;
+  try {
+    png = await readFile(thumbnailFile(template.templateSlug!));
+  } catch {
+    return c.json({ error: "Thumbnail not found" }, 404);
+  }
+  return c.body(new Uint8Array(png), 200, {
+    "Content-Type": "image/png",
+    "Cache-Control": "public, max-age=300",
+  });
 });
 
 /**

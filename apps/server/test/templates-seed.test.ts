@@ -17,6 +17,13 @@ import {
 import { readProjectFile, readProjectFileBinary, writeProjectFile } from "../src/lib/storage.js";
 import { createProject, createUser } from "./helpers.js";
 
+// Seeding schedules a thumbnail render per new template; these tests never run
+// the compiler (test/thumbnails.test.ts covers rendering).
+vi.mock("../src/lib/thumbnails.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../src/lib/thumbnails.js")>()),
+  scheduleThumbnail: vi.fn(),
+}));
+
 const FIXTURES = join(dirname(fileURLToPath(import.meta.url)), "fixtures/templates");
 
 let tmp: string;

@@ -12,6 +12,7 @@ import {
   ensureProjectDir,
   writeProjectFile,
 } from "./storage.js";
+import { registerTemplateProject, scheduleThumbnail } from "./thumbnails.js";
 
 export const TEMPLATE_CATEGORIES = ["accounting", "legal", "internal"] as const;
 export type TemplateCategory = (typeof TEMPLATE_CATEGORIES)[number];
@@ -173,13 +174,16 @@ function collectTemplateEntries(templateDir: string): { files: string[]; dirs: s
   return { files, dirs };
 }
 
-/** Creates one template project from its directory. Cleans up its files on failure. */
+/**
+ * Creates one template project from its directory and returns its ID.
+ * Cleans up its files on failure.
+ */
 function createTemplateProject(
   slug: string,
   templateDir: string,
   manifest: TemplateManifest,
   ownerId: string,
-): void {
+): string {
   const mainFile = manifest.mainFile ?? DEFAULT_MAIN_FILE;
   const { files, dirs } = collectTemplateEntries(templateDir);
   if (!files.includes(mainFile)) {
@@ -220,6 +224,7 @@ function createTemplateProject(
     deleteProjectDir(projectId);
     throw err;
   }
+  return projectId;
 }
 
 /**
@@ -227,6 +232,7 @@ function createTemplateProject(
  * Never modifies a project whose slug already exists (the owner may have
  * edited it in the app). Entries starting with "_" or "." and plain files are
  * ignored. Problems are logged and reported in `invalid`, never thrown.
+ * Each new template's thumbnail is rendered in the background.
  */
 export async function seedTemplates(
   dir: string = process.env.TEMPLATES_DIR ?? resolve(process.cwd(), "../../templates"),
@@ -272,7 +278,9 @@ export async function seedTemplates(
 
     try {
       ownerId ??= await resolveTemplateOwnerId();
-      createTemplateProject(slug, templateDir, manifest, ownerId);
+      const projectId = createTemplateProject(slug, templateDir, manifest, ownerId);
+      registerTemplateProject(projectId, slug);
+      scheduleThumbnail(slug, 0);
       created.push(slug);
     } catch (err) {
       console.warn(`Templates: skipping ${slug}: ${(err as Error).message}`);
