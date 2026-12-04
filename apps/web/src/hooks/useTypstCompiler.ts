@@ -121,6 +121,7 @@ export function useTypstCompiler(
   mainFilePath?: string,
   typingUntilRef?: { current: number },
   shareToken?: string,
+  templateSlug?: string,
 ) {
   const version = TYPST_VERSION.pkg;
   const [error, setError] = useState<string | null>(null);
@@ -204,6 +205,7 @@ export function useTypstCompiler(
           mainFilePath: mainFileRef.current,
           format: 0, // vector
           shareToken: shareToken || undefined,
+          templateSlug: templateSlug || undefined,
         });
 
         if (needsMount) needsMountRef.current = false;

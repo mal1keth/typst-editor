@@ -51,13 +51,16 @@ async function doMount(
   c: TypstCompiler,
   projectId: string,
   shareToken?: string,
+  templateSlug?: string,
 ): Promise<boolean> {
   if (mounted) return false;
 
   // Fetch all file contents in a single request with retry for transient failures.
-  const url = shareToken
-    ? `/api/shared/${shareToken}/files-all`
-    : `/api/projects/${projectId}/files-all`;
+  const url = templateSlug
+    ? `/api/templates/${encodeURIComponent(templateSlug)}/files-all`
+    : shareToken
+      ? `/api/shared/${shareToken}/files-all`
+      : `/api/projects/${projectId}/files-all`;
 
   let data: { files: Array<{ path: string; content: string; binary: boolean }> } | null = null;
   for (let attempt = 0; attempt < 3; attempt++) {
@@ -120,7 +123,7 @@ self.onmessage = async (e: MessageEvent) => {
       if (msg.needsMount) {
         mounted = false;
       }
-      const justMounted = await doMount(c, msg.projectId, msg.shareToken);
+      const justMounted = await doMount(c, msg.projectId, msg.shareToken, msg.templateSlug);
 
       // Reset after mount to clear accumulated addSource tracking state.
       // This prevents false "duplicate label" errors from typst.ts 0.7.0-rc2.

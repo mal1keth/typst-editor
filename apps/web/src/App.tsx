@@ -1,117 +1,89 @@
-import { useEffect, useState } from "react";
+import { useEffect } from "react";
+import {
+  BrowserRouter,
+  Navigate,
+  Route,
+  Routes,
+  useLocation,
+  useNavigate,
+  useParams,
+} from "react-router";
 import { useAuthStore } from "@/stores/authStore";
 import { LoginPage } from "@/components/Auth/LoginPage";
 import { ProjectList } from "@/components/Layout/ProjectList";
-import { EditorLayout } from "@/components/Layout/EditorLayout";
-import { api } from "@/lib/api";
+import { isTemplateCategory } from "@/lib/templates";
+import { useDocumentTitle } from "@/hooks/useDocumentTitle";
+import { GalleryPage } from "@/pages/GalleryPage";
+import { TemplatePage } from "@/pages/TemplatePage";
+import { EditorPage } from "@/pages/EditorPage";
+import { SharePage } from "@/pages/SharePage";
+import { PageLoading } from "@/pages/PageLoading";
 
-export default function App() {
-  const { user, loading, checkAuth } = useAuthStore();
-  const [activeProjectId, setActiveProjectId] = useState<string | null>(() => {
-    // Restore project from URL hash (e.g. #project=abc123)
-    const match = window.location.hash.match(/^#project=(.+)$/);
-    return match ? match[1] : null;
-  });
+function ProjectsPage() {
+  const navigate = useNavigate();
+  useDocumentTitle("Typst Editor");
+  return <ProjectList onOpenProject={(id) => navigate(`/p/${id}`)} />;
+}
 
-  // Anonymous share link state
-  const [shareToken, setShareToken] = useState<string | null>(null);
-  const [sharedProjectId, setSharedProjectId] = useState<string | null>(null);
-  const [shareError, setShareError] = useState<string | null>(null);
+/** `/`: the project list with a session (guest or not), else the gallery. */
+function HomeRoute() {
+  const user = useAuthStore((s) => s.user);
+  const loading = useAuthStore((s) => s.loading);
+  if (loading) return <PageLoading />;
+  return user ? <ProjectsPage /> : <GalleryPage />;
+}
 
-  // Sync active project to URL hash
-  useEffect(() => {
-    if (activeProjectId) {
-      window.location.hash = `project=${activeProjectId}`;
-    } else {
-      if (window.location.hash.startsWith("#project=")) {
-        window.location.hash = "";
-      }
-    }
-  }, [activeProjectId]);
+/** `/templates/<key>`: a category filter, or one template's page. */
+function TemplatesRoute() {
+  const { key = "" } = useParams();
+  if (isTemplateCategory(key)) return <GalleryPage category={key} />;
+  return <TemplatePage key={key} slug={key} />;
+}
+
+/** `/login`: guests may sign in (their documents are claimed); others go on. */
+function LoginRoute() {
+  const user = useAuthStore((s) => s.user);
+  const loading = useAuthStore((s) => s.loading);
+  const location = useLocation();
+  useDocumentTitle("Sign in · Typst Editor");
+
+  if (loading) return <PageLoading />;
+  if (user && !user.isGuest) {
+    const from = (location.state as { from?: unknown } | null)?.from;
+    return <Navigate to={typeof from === "string" && from.startsWith("/") ? from : "/"} replace />;
+  }
+  return <LoginPage />;
+}
+
+function AppRoutes() {
+  const checkAuth = useAuthStore((s) => s.checkAuth);
+  const location = useLocation();
 
   useEffect(() => {
     checkAuth();
   }, [checkAuth]);
 
-  // Handle share links: /s/:token
-  useEffect(() => {
-    const path = window.location.pathname;
-    if (!path.startsWith("/s/")) return;
+  // Old editor links (#project=<id>) now live at /p/<id>.
+  const legacy = /^#project=(.+)$/.exec(location.hash);
+  if (legacy) return <Navigate to={`/p/${legacy[1]}`} replace />;
 
-    const token = path.slice(3);
+  return (
+    <Routes>
+      <Route path="/" element={<HomeRoute />} />
+      <Route path="/templates" element={<GalleryPage />} />
+      <Route path="/templates/:key" element={<TemplatesRoute />} />
+      <Route path="/p/:projectId" element={<EditorPage />} />
+      <Route path="/s/:token" element={<SharePage />} />
+      <Route path="/login" element={<LoginRoute />} />
+      <Route path="*" element={<Navigate to="/" replace />} />
+    </Routes>
+  );
+}
 
-    if (user) {
-      // Logged-in user — join as collaborator
-      api.shares.join(token).then((result) => {
-        setActiveProjectId(result.projectId);
-        window.history.replaceState(null, "", "/");
-      }).catch(() => {
-        window.history.replaceState(null, "", "/");
-      });
-    } else if (!loading) {
-      // Anonymous user — resolve token for read-only access
-      api.shares.resolve(token).then((result) => {
-        setShareToken(token);
-        setSharedProjectId(result.projectId);
-      }).catch(() => {
-        setShareError("Invalid or expired share link");
-      });
-    }
-  }, [user, loading]);
-
-  if (loading) {
-    return (
-      <div className="flex h-screen items-center justify-center bg-gray-950 text-gray-400">
-        Loading...
-      </div>
-    );
-  }
-
-  // Anonymous shared project view
-  if (shareToken && sharedProjectId) {
-    return (
-      <EditorLayout
-        projectId={sharedProjectId}
-        shareToken={shareToken}
-        onBack={() => {
-          setShareToken(null);
-          setSharedProjectId(null);
-          window.history.replaceState(null, "", "/");
-        }}
-      />
-    );
-  }
-
-  // Invalid share link error
-  if (shareError) {
-    return (
-      <div className="flex h-screen flex-col items-center justify-center gap-4 bg-gray-950 text-gray-400">
-        <p>{shareError}</p>
-        <button
-          onClick={() => {
-            setShareError(null);
-            window.history.replaceState(null, "", "/");
-          }}
-          className="rounded bg-gray-800 px-4 py-2 text-sm hover:bg-gray-700"
-        >
-          Go to login
-        </button>
-      </div>
-    );
-  }
-
-  if (!user) {
-    return <LoginPage />;
-  }
-
-  if (activeProjectId) {
-    return (
-      <EditorLayout
-        projectId={activeProjectId}
-        onBack={() => setActiveProjectId(null)}
-      />
-    );
-  }
-
-  return <ProjectList onOpenProject={setActiveProjectId} />;
+export default function App() {
+  return (
+    <BrowserRouter>
+      <AppRoutes />
+    </BrowserRouter>
+  );
 }

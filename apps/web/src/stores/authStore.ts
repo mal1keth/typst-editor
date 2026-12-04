@@ -6,6 +6,8 @@ interface AuthState {
   loading: boolean;
   error: string | null;
   checkAuth: () => Promise<void>;
+  /** Replace the signed-in user, e.g. with a freshly fetched /me body. */
+  setUser: (user: User | null) => void;
   logout: () => Promise<void>;
 }
 
@@ -21,6 +23,10 @@ export const useAuthStore = create<AuthState>((set) => ({
     } catch {
       set({ user: null, loading: false, error: null });
     }
+  },
+
+  setUser: (user) => {
+    set({ user, loading: false, error: null });
   },
 
   logout: async () => {

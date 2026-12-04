@@ -1,4 +1,4 @@
-import { useEffect, useCallback, useRef, useState, useMemo } from "react";
+import { useEffect, useCallback, useRef, useState, useMemo, type ReactNode } from "react";
 import { Panel, PanelGroup, PanelResizeHandle } from "react-resizable-panels";
 import type { ChangeSet } from "@codemirror/state";
 import { EditorPanel } from "@/components/Editor/EditorPanel";
@@ -19,13 +19,39 @@ import {
   type PresenceUser,
 } from "@/lib/collaboration/yjs-setup";
 
+/** What a custom header (the `header` prop) can do with the open document. */
+export interface EditorHeaderTools {
+  /** Download the compiled PDF through the editor's own export path. */
+  exportPdf: () => void;
+  exportingPdf: boolean;
+  /** False until the document has compiled once (the export reuses that state). */
+  canExport: boolean;
+}
+
 interface Props {
   projectId: string;
   shareToken?: string;
+  /**
+   * Open the public template with this slug, read-only: files load over
+   * HTTP from /api/templates/<slug>/…, no websocket opens and no
+   * authenticated endpoint is called. `projectId` is then only a key.
+   */
+  templateSlug?: string;
+  /** "template": sidebar collapsed, code 40 % and preview 60 %. */
+  layout?: "default" | "template";
+  /** Rendered in place of the toolbar (and while the project loads). */
+  header?: (tools: EditorHeaderTools) => ReactNode;
   onBack: () => void;
 }
 
-export function EditorLayout({ projectId, shareToken, onBack }: Props) {
+export function EditorLayout({
+  projectId,
+  shareToken,
+  templateSlug,
+  layout = "default",
+  header,
+  onBack,
+}: Props) {
   const {
     currentProject,
     activeFilePath,
@@ -53,7 +79,7 @@ export function EditorLayout({ projectId, shareToken, onBack }: Props) {
   const [showHistory, setShowHistory] = useState(false);
   const [historyFileFilter, setHistoryFileFilter] = useState<string | null>(null);
   const [historySelectedFile, setHistorySelectedFile] = useState<string | null>(null);
-  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(layout === "template");
   const [compileMode, setCompileMode] = useState<'live' | 'manual'>(() =>
     (localStorage.getItem('typst-compile-mode') as 'live' | 'manual') || 'manual'
   );
@@ -93,6 +119,7 @@ export function EditorLayout({ projectId, shareToken, onBack }: Props) {
       currentProject?.mainFile,
       typingUntilRef,
       shareToken,
+      templateSlug,
     );
 
   // Persist compile mode
@@ -121,12 +148,12 @@ export function EditorLayout({ projectId, shareToken, onBack }: Props) {
   }, []);
 
   useEffect(() => {
-    loadProject(projectId, shareToken);
-  }, [projectId, shareToken, loadProject]);
+    loadProject(projectId, shareToken, templateSlug);
+  }, [projectId, shareToken, templateSlug, loadProject]);
 
   // Auto-pull from GitHub if project is linked and remote has new commits
   useEffect(() => {
-    if (shareToken || !currentProject?.githubRepoFullName) return;
+    if (shareToken || templateSlug || !currentProject?.githubRepoFullName) return;
 
     let cancelled = false;
 
@@ -159,7 +186,7 @@ export function EditorLayout({ projectId, shareToken, onBack }: Props) {
     })();
 
     return () => { cancelled = true; };
-  }, [projectId, currentProject?.githubRepoFullName, shareToken, loadProject, resetModifiedState]);
+  }, [projectId, currentProject?.githubRepoFullName, shareToken, templateSlug, loadProject, resetModifiedState]);
 
   // Flush pending save immediately (called before file switch / history toggle)
   const flushSave = useCallback(() => {
@@ -181,7 +208,8 @@ export function EditorLayout({ projectId, shareToken, onBack }: Props) {
   // it, anonymous viewers wouldn't see live edits and write-link users
   // couldn't push their changes upstream.
   useEffect(() => {
-    if (!activeFilePath || !currentProject) return;
+    // Templates are read once over HTTP; they never open a websocket.
+    if (!activeFilePath || !currentProject || templateSlug) return;
 
     // Flush any pending save from the previous file
     flushSave();
@@ -218,7 +246,7 @@ export function EditorLayout({ projectId, shareToken, onBack }: Props) {
         collabRef.current = null;
       }
     };
-  }, [projectId, activeFilePath, shareToken]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [projectId, activeFilePath, shareToken, templateSlug]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const handleChange = useCallback(
     (content: string, changes: ChangeSet) => {
@@ -335,7 +363,23 @@ export function EditorLayout({ projectId, shareToken, onBack }: Props) {
     }
   }, [currentProject, projectId, activeFilePath]);
 
+  const headerTools: EditorHeaderTools = {
+    exportPdf: handleExportPdf,
+    exportingPdf,
+    canExport: !!artifactContent,
+  };
+
   if (loadingProject || !currentProject) {
+    if (header) {
+      return (
+        <div className="flex h-screen flex-col bg-ground">
+          {header({ ...headerTools, canExport: false })}
+          <div role="status" className="flex flex-1 items-center justify-center bg-well text-subtle">
+            Loading…
+          </div>
+        </div>
+      );
+    }
     return (
       <div className="flex h-screen items-center justify-center bg-gray-950 text-gray-400">
         Loading project...
@@ -343,9 +387,11 @@ export function EditorLayout({ projectId, shareToken, onBack }: Props) {
     );
   }
 
+  const isTemplateLayout = layout === "template";
+
   return (
     <div className="flex h-screen flex-col bg-gray-950">
-      <Toolbar
+      {header ? header(headerTools) : <Toolbar
         projectName={currentProject.name}
         githubLinked={!!currentProject.githubRepoFullName}
         errorCount={error ? 1 : 0}
@@ -364,9 +410,13 @@ export function EditorLayout({ projectId, shareToken, onBack }: Props) {
         onCompileModeChange={setCompileMode}
         onCompile={triggerCompile}
         onHistory={!readOnly ? handleToggleHistory : undefined}
-      />
+      />}
 
-      <PanelGroup direction="horizontal" className="flex-1 overflow-hidden" autoSaveId="editor-layout">
+      <PanelGroup
+        direction="horizontal"
+        className="flex-1 overflow-hidden"
+        autoSaveId={isTemplateLayout ? "editor-layout-template" : "editor-layout"}
+      >
         {/* Sidebar */}
         {!sidebarCollapsed && (
           <>
@@ -412,7 +462,7 @@ export function EditorLayout({ projectId, shareToken, onBack }: Props) {
                       modifiedFiles={currentProject.githubRepoFullName ? modifiedFiles : undefined}
                       onSelectFile={showHistory ? (path: string) => setHistorySelectedFile(path) : handleOpenFile}
                       onDoubleClickFile={showHistory ? (path: string) => setHistoryFileFilter(path) : undefined}
-                      onDownloadFile={handleDownloadFile}
+                      onDownloadFile={templateSlug ? undefined : handleDownloadFile}
                       onResetFile={currentProject.githubRepoFullName ? handleResetFile : undefined}
                       {...(!readOnly && !shareToken && {
                         onCreateFile: handleCreateFile,
@@ -509,7 +559,7 @@ export function EditorLayout({ projectId, shareToken, onBack }: Props) {
           </Panel>
         ) : activeFilePath ? (
           <>
-            <Panel id="editor" order={2} defaultSize={42} minSize={20}>
+            <Panel id="editor" order={2} defaultSize={isTemplateLayout ? 40 : 42} minSize={20}>
               <PanelGroup direction="vertical" autoSaveId="editor-vertical">
                 <Panel id="editor-code" order={1} defaultSize={showCompilerOutput ? 70 : 100} minSize={30}>
                   <EditorPanel
@@ -535,7 +585,7 @@ export function EditorLayout({ projectId, shareToken, onBack }: Props) {
               </PanelGroup>
             </Panel>
             <PanelResizeHandle className="w-1 bg-gray-800 transition-colors hover:bg-blue-600" />
-            <Panel id="preview" order={3} defaultSize={42} minSize={20}>
+            <Panel id="preview" order={3} defaultSize={isTemplateLayout ? 60 : 42} minSize={20}>
               <PreviewPanel
                 error={error}
                 compiling={compiling}
