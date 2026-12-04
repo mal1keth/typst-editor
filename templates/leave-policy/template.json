@@ -1,0 +1,7 @@
+{
+  "name": "Leave policy",
+  "category": "internal",
+  "description": "Leave policy with an accrual and carry-forward table, holidays, maternity and encashment.",
+  "order": 15,
+  "updated": "2026-12"
+}

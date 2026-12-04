@@ -132,3 +132,7 @@ Refers to #clause-ref(<second>).
 // A company and an individual: the individual keeps a blank "For" line.
 #assert.eq(type(sign-block((org: "Acme", name: "Ravi Kumar"), (name: "Priya Sharma", role: "Consultant"))), content)
 #sign-block((org: "Acme", name: "Ravi Kumar"), (name: "Priya Sharma", role: "Consultant"))
+
+// A boxed notice.
+#assert.eq(type(note-box[Sample policy.]), content)
+#note-box[*Sample policy.* Adapt it to your company before you use it.]

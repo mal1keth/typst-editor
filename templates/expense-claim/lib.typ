@@ -402,6 +402,18 @@
   if checked { pad(0.12em, _tick-mark(0.51em, 0.51em)) },
 )
 
+// A short notice in a thin box across the page, such as the “sample
+// policy” note at the top of the internal templates:
+//   #note-box[*Sample policy.* Adapt it to your company before you use it.]
+#let note-box(body) = block(
+  width: 100%,
+  inset: 8pt,
+  radius: 2pt,
+  stroke: 0.5pt + hairline,
+  above: 1.2em,
+  body,
+)
+
 // Label and value rows: a dictionary, or an array of (label, value) pairs.
 //   kv-table((("Invoice no.", "ACME/0042"), ("Date", "4 Dec 2026")))
 #let kv-table(pairs) = {
