@@ -2,7 +2,7 @@ services:
   app:
     build: .
     ports:
-      - "3000:3000"
+      - "127.0.0.1:${HOST_PORT:-3000}:3000"
     volumes:
       - app-data:/app/apps/server/data
     environment:
@@ -15,6 +15,7 @@ services:
       - GOOGLE_CLIENT_SECRET=${GOOGLE_CLIENT_SECRET}
       - BASE_URL=${BASE_URL:-http://localhost:3000}
       - CORS_ORIGIN=${CORS_ORIGIN:-http://localhost:3000}
+      - TEMPLATE_OWNER_GITHUB_LOGIN=${TEMPLATE_OWNER_GITHUB_LOGIN:-}
 
 volumes:
   app-data:

@@ -42,6 +42,26 @@ docker compose up --build
 
 The app will be available at `http://localhost:3000`.
 
+### Environment
+
+Copy `.env.example` and fill it in. `JWT_SECRET` is required in production: the server refuses to start without a strong value. `TEMPLATE_OWNER_GITHUB_LOGIN` names the GitHub account that owns the templates (see below). `HOST_PORT` sets the localhost port Docker Compose publishes (default 3000). `TYPST_FONT_DIR`, `TEMPLATES_DIR`, `TYPST_BIN` and `DATA_DIR` have defaults and are set for you in the Docker image.
+
+The image includes the Typst CLI (pinned to 0.14.2, the version inside the browser compiler) to render template thumbnails.
+
+## Templates
+
+Document templates (invoices, agreements, policies and so on) live in `templates/<slug>/`, each with a `template.json`, a `main.typ` and a `lib.typ`. `templates/_shared/lib.typ` is the source of the shared helpers; `templates/sync-lib.sh` copies it into every template. They use only Noto Sans and Typst's built-in fonts, and no packages.
+
+Check them all (needs the `typst` CLI on your PATH):
+
+```bash
+bash templates/check.sh
+```
+
+On startup the server reads `TEMPLATES_DIR` and creates a project for each template slug it has not seen before. It never overwrites a slug that already exists, so edits made in the app survive a redeploy; to ship a changed template, edit it in the app or use a new slug. New templates belong to the user whose GitHub login is `TEMPLATE_OWNER_GITHUB_LOGIN`; until that user signs in they belong to a "Templates" system user and are handed over on first sign-in. A thumbnail for each new template is rendered with the Typst CLI.
+
+The owner can hide or show each template from their document list. A hidden template is removed from the public gallery without being deleted.
+
 ## Acknowledgements
 
 This project was built with the help of AI-assisted coding tools.
