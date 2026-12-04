@@ -26,6 +26,10 @@ describe("blank document starter", () => {
     expect(text).not.toContain("#import");
     expect(text).toContain('paper: "a4", margin: 1in');
     expect(text).toContain('font: ("New Computer Modern", "Libertinus Serif"), size: 10pt');
+    // The same text rule as doc-setup in templates/_shared/lib.typ.
+    expect(text).toMatch(
+      /^#set text\(font: \("New Computer Modern", "Libertinus Serif"\), size: 10pt, number-type: "lining", fill: black, lang: "en", region: "IN", hyphenate: true, overhang: false\)$/m,
+    );
     expect(text).toContain("justify: true");
     expect(text).toContain("first-line-indent: 1.5em");
     expect(text).toContain("#set block(spacing: 1.2em)");

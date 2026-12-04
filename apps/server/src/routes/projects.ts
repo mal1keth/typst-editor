@@ -50,7 +50,7 @@ export function starterDocument(name: string): string {
   const title = typstString(name);
   return `#set document(title: ${title})
 #set page(paper: "a4", margin: 1in, numbering: "1", footer-descent: 30pt - 10pt * 0.683)
-#set text(font: ("New Computer Modern", "Libertinus Serif"), size: 10pt, lang: "en", hyphenate: true, overhang: false)
+#set text(font: ("New Computer Modern", "Libertinus Serif"), size: 10pt, number-type: "lining", fill: black, lang: "en", region: "IN", hyphenate: true, overhang: false)
 #set par(justify: true, leading: (1.2 - 0.683) * 1em, spacing: (1.2 - 0.683) * 1em, first-line-indent: 1.5em)
 #set block(spacing: 1.2em)
 #set heading(numbering: "1.1")
