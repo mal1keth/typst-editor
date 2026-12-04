@@ -30,6 +30,45 @@ import {
   unregisterTemplateProject,
 } from "../lib/thumbnails.js";
 
+// Name as a Typst string literal: \ and " escaped, other control characters
+// written as \u{..}, so it cannot end the string or run markup.
+function typstString(text: string): string {
+  const escaped = text.replace(/[\\"\u0000-\u001f\u007f\u2028\u2029]/g, (c) => {
+    if (c === "\\" || c === '"') return `\\${c}`;
+    return `\\u{${c.charCodeAt(0).toString(16)}}`;
+  });
+  return `"${escaped}"`;
+}
+
+// The text of a new blank document: the same LaTeX `article` look the
+// templates get from templates/_shared/lib.typ (doc-setup, prose), written as
+// plain rules because a blank document has no lib.typ. The name is user input,
+// so it only ever appears inside a Typst string literal.
+export function starterDocument(name: string): string {
+  const title = typstString(name);
+  return `#set document(title: ${title})
+#set page(paper: "a4", margin: 1in, numbering: "1", footer-descent: 25.2pt)
+#set text(font: ("New Computer Modern", "Libertinus Serif"), size: 10pt, lang: "en", hyphenate: true, overhang: false)
+#set par(justify: true, leading: 0.517em, spacing: 0.517em, first-line-indent: 1.5em)
+#set block(spacing: 1.2em)
+#set heading(numbering: "1.1")
+#show heading: it => block(above: 23.2pt, below: 15.1pt, sticky: true, {
+  set text(size: if it.level == 1 { 14.4pt } else { 12pt }, weight: "bold", hyphenate: false)
+  set par(justify: false, first-line-indent: 0pt)
+  if it.numbering != none { counter(heading).display(it.numbering); h(1em) }
+  it.body
+})
+
+#v(40pt)
+#align(center, text(size: 17.28pt, ${title}))
+#v(24pt)
+
+= Introduction
+
+Start writing here.
+`;
+}
+
 const projects = new Hono();
 
 projects.use("*", requireAuth);
@@ -129,13 +168,7 @@ projects.post("/", async (c) => {
   writeProjectFile(
     id,
     mainFile,
-    `#set page(margin: 2cm)
-#set text(size: 12pt)
-
-= ${body.name.trim()}
-
-Start writing here.
-`
+    starterDocument(body.name.trim())
   );
 
   // Track the file in DB
