@@ -48,9 +48,19 @@ Copy `.env.example` and fill it in. `JWT_SECRET` is required in production: the 
 
 The image includes the Typst CLI (pinned to 0.14.2, the version inside the browser compiler) to render template thumbnails.
 
+### Behind a proxy
+
+The per-IP rate limits (sign-in, registration, password changes, new guests) key on the `X-Real-IP` header when it is present, so the proxy in front of the server must overwrite it with the client's address. Otherwise a client can send its own `X-Real-IP` on every request and create unlimited guests. With Caddy:
+
+```
+reverse_proxy 127.0.0.1:3000 {
+	header_up X-Real-IP {remote_host}
+}
+```
+
 ## Templates
 
-Document templates (invoices, agreements, policies and so on) live in `templates/<slug>/`, each with a `template.json`, a `main.typ` and a `lib.typ`. `templates/_shared/lib.typ` is the source of the shared helpers; `templates/sync-lib.sh` copies it into every template. They use only Noto Sans and Typst's built-in fonts, and no packages.
+Document templates (invoices, agreements, policies and so on) live in `templates/<slug>/`, each with a `template.json`, a `main.typ` and a `lib.typ`. `templates/_shared/lib.typ` is the source of the shared helpers; `templates/sync-lib.sh` copies it into every template. They are set in New Computer Modern, which is embedded in the Typst CLI (and loaded by the browser compiler), and use no packages. Noto Sans stays bundled for the browser compiler as a sans option for your own documents.
 
 Check them all (needs the `typst` CLI on your PATH):
 

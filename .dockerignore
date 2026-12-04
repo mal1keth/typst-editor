@@ -1,0 +1,23 @@
+# Keep host-only files out of the build context. The image installs its own
+# dependencies and builds the web app itself; anything below would only be a
+# stale leftover or a secret baked into a layer. The Dockerfile copies the
+# root package files, apps/web/ (src, public, configs), apps/server/ and
+# templates/; none of what it needs is listed here.
+
+# Dependencies and build output from the host
+**/node_modules
+**/dist
+**/*.tsbuildinfo
+**/.turbo
+
+# The server's local data directory (database and documents) and stray databases
+apps/server/data
+**/*.sqlite*
+
+# Secrets and local settings
+**/.env*
+
+# Repository and tooling
+.git
+.superpowers
+**/.DS_Store
