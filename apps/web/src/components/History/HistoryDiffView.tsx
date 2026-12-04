@@ -83,7 +83,7 @@ export const HistoryDiffView = memo(function HistoryDiffView({ filePath, diffTyp
           <span className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${
             diffType === "create" ? "bg-diff-add text-success" :
             diffType === "delete" ? "bg-diff-remove text-danger" :
-            "bg-raised text-muted"
+            "bg-well text-muted"
           }`}>
             {diffType}
           </span>
@@ -93,7 +93,7 @@ export const HistoryDiffView = memo(function HistoryDiffView({ filePath, diffTyp
         {diffLines.map((line, i) => {
           if (line.type === "header") {
             return (
-              <div key={i} className="bg-raised px-4 py-0.5 text-muted">
+              <div key={i} className="bg-well px-4 py-0.5 text-muted">
                 {line.content}
               </div>
             );

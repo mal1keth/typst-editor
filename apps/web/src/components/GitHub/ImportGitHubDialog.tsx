@@ -94,7 +94,7 @@ export function ImportGitHubDialog({ onClose, onImported }: Props) {
           <>
             <input
               type="text"
-              placeholder="Search repositories..."
+              placeholder="Search repositories…"
               value={search}
               onChange={(e) => setSearch(e.target.value)}
               className="mb-3 w-full rounded border border-control bg-raised px-3 py-2 text-sm text-ink placeholder:text-subtle focus:border-ink"
@@ -102,7 +102,7 @@ export function ImportGitHubDialog({ onClose, onImported }: Props) {
             <div className="flex-1 space-y-1 overflow-auto">
               {loading ? (
                 <p className="text-sm text-muted">
-                  Loading repositories...
+                  Loading repositories…
                 </p>
               ) : filteredRepos.length === 0 ? (
                 <p className="text-sm text-muted">No repositories found.</p>
@@ -142,7 +142,7 @@ export function ImportGitHubDialog({ onClose, onImported }: Props) {
 
             {checking ? (
               <p className="text-sm text-muted">
-                Checking repository contents...
+                Checking repository contents…
               </p>
             ) : repoCheck ? (
               <div className="space-y-2 text-sm">
@@ -151,7 +151,7 @@ export function ImportGitHubDialog({ onClose, onImported }: Props) {
                   {repoCheck.typFiles.length} .typ files
                 </p>
                 {!repoCheck.hasTypFiles && (
-                  <div className="rounded border border-warning/30 bg-raised p-3 text-warning">
+                  <div className="rounded border border-warning/30 bg-well p-3 text-warning">
                     This repository has no .typ files. You can still import it,
                     but you will need to create Typst files manually.
                   </div>
@@ -179,7 +179,7 @@ export function ImportGitHubDialog({ onClose, onImported }: Props) {
               disabled={importing || !projectName.trim()}
               className={cx(buttonClasses({ variant: "primary" }), "w-full")}
             >
-              {importing ? "Importing..." : "Import Repository"}
+              {importing ? "Importing…" : "Import Repository"}
             </button>
           </div>
         )}

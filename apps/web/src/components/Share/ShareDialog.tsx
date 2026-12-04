@@ -50,7 +50,7 @@ export function ShareDialog({ projectId, onClose }: Props) {
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50">
-      <div className="w-full max-w-md rounded-lg border border-control bg-surface p-6">
+      <div className="w-full max-w-md rounded-lg border border-hairline bg-surface p-6">
         <div className="mb-4 flex items-center justify-between">
           <h2 className="text-lg font-semibold text-ink">Share Project</h2>
           <button
@@ -83,8 +83,8 @@ export function ShareDialog({ projectId, onClose }: Props) {
 
         {links.length > 0 && (
           <div className="space-y-2">
-            <h3 className="text-xs font-semibold uppercase tracking-wider text-muted">
-              Active Links
+            <h3 className="text-xs font-semibold text-muted">
+              Active links
             </h3>
             {links.map((link) => (
               <div
@@ -95,8 +95,8 @@ export function ShareDialog({ projectId, onClose }: Props) {
                   <span
                     className={`rounded px-1.5 py-0.5 text-xs ${
                       link.permission === "write"
-                        ? "bg-raised text-warning"
-                        : "bg-raised text-muted"
+                        ? "bg-well text-warning"
+                        : "bg-well text-muted"
                     }`}
                   >
                     {link.permission}

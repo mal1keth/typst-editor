@@ -115,7 +115,7 @@ export function AccountSettings({ user, onClose }: Props) {
             className={buttonClasses({ variant: "primary" })}
           >
             {saving
-              ? "Saving..."
+              ? "Saving…"
               : user.hasPassword
                 ? "Update Password"
                 : "Set Password"}

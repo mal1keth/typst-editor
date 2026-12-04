@@ -29,13 +29,13 @@ function timeAgo(dateStr: string): string {
 function sourceLabel(source: string): { text: string; className: string } {
   switch (source) {
     case "github_pull":
-      return { text: "GitHub Pull", className: "bg-raised text-muted" };
+      return { text: "GitHub Pull", className: "bg-well text-muted" };
     case "file_create":
       return { text: "New File", className: "bg-diff-add text-success" };
     case "file_delete":
       return { text: "Deleted", className: "bg-diff-remove text-danger" };
     default:
-      return { text: "Edit", className: "bg-raised text-muted" };
+      return { text: "Edit", className: "bg-well text-muted" };
   }
 }
 
@@ -96,7 +96,7 @@ export const HistoryTimeline = memo(function HistoryTimeline({
       <div className="flex-1 overflow-y-auto">
         {loading && (
           <div className="flex items-center justify-center py-8 text-sm text-muted">
-            Loading history...
+            Loading history…
           </div>
         )}
         {!loading && groups.length === 0 && (
@@ -106,7 +106,7 @@ export const HistoryTimeline = memo(function HistoryTimeline({
         )}
         {dayGroups.map(([day, entries]) => (
           <div key={day}>
-            <div className="sticky top-0 z-10 bg-surface px-3 py-1.5 text-[10px] font-medium uppercase tracking-wider text-muted border-b border-hairline">
+            <div className="sticky top-0 z-10 bg-surface px-3 py-1.5 text-[10px] font-medium text-muted border-b border-hairline">
               {day}
             </div>
             {entries.map((group) => {
@@ -130,7 +130,7 @@ export const HistoryTimeline = memo(function HistoryTimeline({
                         className="h-5 w-5 flex-shrink-0 rounded-full"
                       />
                     ) : (
-                      <div className="flex h-5 w-5 flex-shrink-0 items-center justify-center rounded-full bg-raised text-[10px] font-medium text-ink">
+                      <div className="flex h-5 w-5 flex-shrink-0 items-center justify-center rounded-full bg-well text-[10px] font-medium text-ink">
                         {group.displayName.charAt(0).toUpperCase()}
                       </div>
                     )}

@@ -47,7 +47,7 @@ export const HistoryFileTree = memo(function HistoryFileTree({
             <span className={`flex-shrink-0 text-[10px] font-medium rounded px-1 py-0.5 ${
               file.diffType === "create" ? "bg-diff-add text-success" :
               file.diffType === "delete" ? "bg-diff-remove text-danger" :
-              "bg-raised text-muted"
+              "bg-well text-muted"
             }`}>
               {file.diffType === "create" ? "A" : file.diffType === "delete" ? "D" : "M"}
             </span>

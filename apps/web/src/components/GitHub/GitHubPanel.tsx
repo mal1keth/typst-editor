@@ -101,14 +101,14 @@ export function GitHubPanel({ projectId, onClose, onPullComplete, onBeforePush }
 
   if (loading) {
     return (
-      <div className="p-4 text-muted">Loading GitHub status...</div>
+      <div className="p-4 text-muted">Loading GitHub status…</div>
     );
   }
 
   return (
     <div className="flex h-full flex-col bg-surface">
       <div className="flex items-center justify-between border-b border-hairline px-3 py-2">
-        <span className="text-xs font-semibold uppercase tracking-wider text-muted">
+        <span className="text-xs font-semibold text-muted">
           GitHub
         </span>
         <button onClick={onClose} className="text-muted hover:text-ink">
@@ -131,7 +131,7 @@ export function GitHubPanel({ projectId, onClose, onPullComplete, onBeforePush }
               onChange={(e) => setSelectedRepo(e.target.value)}
               className="w-full rounded border border-control bg-raised px-2 py-1.5 text-sm text-ink"
             >
-              <option value="">Select a repo...</option>
+              <option value="">Select a repo…</option>
               {repos.map((r) => (
                 <option key={r.fullName} value={r.fullName}>
                   {r.fullName}
@@ -143,7 +143,7 @@ export function GitHubPanel({ projectId, onClose, onPullComplete, onBeforePush }
               disabled={!selectedRepo || syncing}
               className={cx(buttonClasses({ variant: "primary" }), "w-full")}
             >
-              {syncing ? "Linking..." : "Link & Pull"}
+              {syncing ? "Linking…" : "Link & Pull"}
             </button>
           </div>
         ) : status ? (
@@ -159,15 +159,15 @@ export function GitHubPanel({ projectId, onClose, onPullComplete, onBeforePush }
 
             {status.error ? (
               <>
-                <div className="rounded border border-warning/30 bg-raised p-2 text-sm text-warning">
+                <div className="rounded border border-warning/30 bg-well p-2 text-sm text-warning">
                   {status.error}
                 </div>
                 <button
                   onClick={() => { setError(null); loadStatus(); }}
                   disabled={loading}
-                  className="w-full rounded bg-raised py-1.5 text-sm text-ink hover:bg-ink/[.06] disabled:opacity-50"
+                  className={cx(buttonClasses({ variant: "secondary" }), "w-full")}
                 >
-                  {loading ? "Checking..." : "Retry"}
+                  {loading ? "Checking…" : "Retry"}
                 </button>
               </>
             ) : (
@@ -175,7 +175,7 @@ export function GitHubPanel({ projectId, onClose, onPullComplete, onBeforePush }
                 <div className="text-sm">
                   <span className="text-muted">Status: </span>
                   <span
-                    className={status.inSync ? "text-success" : "text-yellow-400"}
+                    className={status.inSync ? "text-success" : "text-warning"}
                   >
                     {status.inSync ? "In sync" : "Out of sync"}
                   </span>
@@ -185,9 +185,9 @@ export function GitHubPanel({ projectId, onClose, onPullComplete, onBeforePush }
                   <button
                     onClick={handlePull}
                     disabled={syncing}
-                    className="w-full rounded bg-raised py-1.5 text-sm text-ink hover:bg-ink/[.06] disabled:opacity-50"
+                    className={cx(buttonClasses({ variant: "secondary" }), "w-full")}
                   >
-                    {pulling ? "Pulling..." : "Pull"}
+                    {pulling ? "Pulling…" : "Pull"}
                   </button>
 
                   <div className="space-y-2">
@@ -195,7 +195,7 @@ export function GitHubPanel({ projectId, onClose, onPullComplete, onBeforePush }
                       type="text"
                       value={commitMsg}
                       onChange={(e) => setCommitMsg(e.target.value)}
-                      placeholder="Commit message..."
+                      placeholder="Commit message…"
                       className="w-full rounded border border-control bg-raised px-2 py-1.5 text-sm text-ink placeholder:text-subtle focus:border-ink"
                       onKeyDown={(e) => e.key === "Enter" && handlePush()}
                     />
@@ -204,7 +204,7 @@ export function GitHubPanel({ projectId, onClose, onPullComplete, onBeforePush }
                       disabled={syncing || !commitMsg.trim()}
                       className={cx(buttonClasses({ variant: "primary" }), "w-full")}
                     >
-                      {pushing ? "Pushing..." : "Push"}
+                      {pushing ? "Pushing…" : "Push"}
                     </button>
                   </div>
                 </div>
