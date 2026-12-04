@@ -1,0 +1,305 @@
+// Shared helpers for the public templates.
+//
+// The master copy lives in templates/_shared/lib.typ. Every template carries
+// an identical copy as <slug>/lib.typ so it compiles on its own, offline,
+// without registry packages. Edit the master, then run
+// `bash templates/sync-lib.sh`; `bash templates/check.sh` fails while any
+// copy differs.
+//
+// Use it from a template's main.typ:
+//
+//   #import "lib.typ": *
+//   #show: doc-setup.with(title: "Tax invoice", footer-note: accounting-note)
+//
+// Keep this file plain Typst (calc, str, arrays, dictionaries, grid, table):
+// the browser preview runs an older Typst than the CLI.
+
+// ---------------------------------------------------------------------------
+// Labels
+
+#let legal-note = "Template only. Not reviewed by a lawyer and not legal advice. Have a lawyer check it before you sign."
+#let accounting-note = "Check the GST fields with your accountant before issuing."
+
+// ---------------------------------------------------------------------------
+// Colours (print-friendly, warm ink on white)
+
+#let ink = rgb("#1f1b16")
+#let muted = rgb("#5c544a")
+#let hairline = rgb("#1f1b16").transparentize(80%)
+
+// ---------------------------------------------------------------------------
+// Money
+
+// An amount in rupees as whole paise (an integer), rounding half away from
+// zero: to-paise(0.125) -> 13. With `decimals` other than 2 it counts units
+// of that many decimal places instead (decimals: 0 gives whole rupees).
+// The scaled amount is first rounded to 6 decimal places so binary float
+// noise does not decide the result (1.005 * 100 is 100.49999999999999 as a
+// float, but 100.5 paise is meant).
+#let to-paise(amount, decimals: 2) = {
+  let scaled = amount * calc.pow(10, decimals)
+  if type(scaled) == int { return scaled }
+  let scaled = calc.round(float(scaled), digits: 6)
+  let whole = int(calc.floor(calc.abs(scaled) + 0.5))
+  if scaled < 0 { -whole } else { whole }
+}
+
+// Indian digit grouping of a string of digits: "12345678" -> "1,23,45,678".
+#let _group-indian(digits) = {
+  if digits.len() <= 3 { return digits }
+  let head = digits.slice(0, digits.len() - 3)
+  let groups = ()
+  while head.len() > 2 {
+    groups.insert(0, head.slice(head.len() - 2))
+    head = head.slice(0, head.len() - 2)
+  }
+  groups.insert(0, head)
+  groups.join(",") + "," + digits.slice(digits.len() - 3)
+}
+
+// An amount in rupees with the ₹ sign, Indian digit grouping and a true
+// minus sign (U+2212) for negatives.
+//   inr(123456.789)            -> "₹1,23,456.79"
+//   inr(-1500)                 -> "−₹1,500.00"
+//   inr(47200, decimals: 0)    -> "₹47,200"
+#let inr(amount, decimals: 2) = {
+  let units = to-paise(amount, decimals: decimals)
+  let sign = if units < 0 { "−" } else { "" }
+  let units = calc.abs(units)
+  let scale = calc.pow(10, decimals)
+  let whole = _group-indian(str(calc.quo(units, scale)))
+  if decimals == 0 { return sign + "₹" + whole }
+  let fraction = str(calc.rem(units, scale))
+  sign + "₹" + whole + "." + "0" * (decimals - fraction.len()) + fraction
+}
+
+#let _ones = (
+  "Zero", "One", "Two", "Three", "Four", "Five", "Six", "Seven", "Eight", "Nine",
+  "Ten", "Eleven", "Twelve", "Thirteen", "Fourteen", "Fifteen", "Sixteen",
+  "Seventeen", "Eighteen", "Nineteen",
+)
+#let _tens = ("", "", "Twenty", "Thirty", "Forty", "Fifty", "Sixty", "Seventy", "Eighty", "Ninety")
+
+// 1..99 in words.
+#let _words-below-hundred(n) = {
+  if n < 20 { return _ones.at(n) }
+  let tens = _tens.at(calc.quo(n, 10))
+  let ones = calc.rem(n, 10)
+  if ones == 0 { tens } else { tens + "-" + _ones.at(ones) }
+}
+
+// 1..999 in words.
+#let _words-below-thousand(n) = {
+  let parts = ()
+  let hundreds = calc.quo(n, 100)
+  let rest = calc.rem(n, 100)
+  if hundreds > 0 { parts.push(_ones.at(hundreds) + " Hundred") }
+  if rest > 0 { parts.push(_words-below-hundred(rest)) }
+  parts.join(" ")
+}
+
+// A positive whole number in words in the Indian system (thousand, lakh,
+// crore). A hundred crore reads "One Hundred Crore".
+#let _words-indian(n) = {
+  let parts = ()
+  let crore = calc.quo(n, 10000000)
+  let below-crore = calc.rem(n, 10000000)
+  let lakh = calc.quo(below-crore, 100000)
+  let below-lakh = calc.rem(below-crore, 100000)
+  let thousand = calc.quo(below-lakh, 1000)
+  let rest = calc.rem(below-lakh, 1000)
+  if crore > 0 { parts.push(_words-indian(crore) + " Crore") }
+  if lakh > 0 { parts.push(_words-below-hundred(lakh) + " Lakh") }
+  if thousand > 0 { parts.push(_words-below-hundred(thousand) + " Thousand") }
+  if rest > 0 { parts.push(_words-below-thousand(rest)) }
+  parts.join(" ")
+}
+
+// An amount in rupees in words, as printed on invoices and receipts.
+//   inr-words(47200)    -> "Rupees Forty-Seven Thousand Two Hundred Only"
+//   inr-words(1234.5)   -> "Rupees One Thousand Two Hundred Thirty-Four and Fifty Paise Only"
+//   inr-words(0.5)      -> "Fifty Paise Only"
+//   inr-words(-1500)    -> "Minus Rupees One Thousand Five Hundred Only"
+#let inr-words(amount) = {
+  let total = to-paise(amount)
+  let sign = if total < 0 { "Minus " } else { "" }
+  let total = calc.abs(total)
+  let rupees = calc.quo(total, 100)
+  let paise = calc.rem(total, 100)
+  if rupees == 0 and paise == 0 { return "Rupees Zero Only" }
+  let parts = ()
+  if rupees > 0 { parts.push("Rupees " + _words-indian(rupees)) }
+  if paise > 0 { parts.push(_words-below-hundred(paise) + " Paise") }
+  sign + parts.join(" and ") + " Only"
+}
+
+// ---------------------------------------------------------------------------
+// GST state codes (the first two digits of a GSTIN)
+
+#let _state-codes = (
+  "jammu and kashmir": "01",
+  "himachal pradesh": "02",
+  "punjab": "03",
+  "chandigarh": "04",
+  "uttarakhand": "05",
+  "haryana": "06",
+  "delhi": "07",
+  "rajasthan": "08",
+  "uttar pradesh": "09",
+  "bihar": "10",
+  "sikkim": "11",
+  "arunachal pradesh": "12",
+  "nagaland": "13",
+  "manipur": "14",
+  "mizoram": "15",
+  "tripura": "16",
+  "meghalaya": "17",
+  "assam": "18",
+  "west bengal": "19",
+  "jharkhand": "20",
+  "odisha": "21",
+  "chhattisgarh": "22",
+  "madhya pradesh": "23",
+  "gujarat": "24",
+  "dadra and nagar haveli and daman and diu": "26",
+  "maharashtra": "27",
+  "karnataka": "29",
+  "goa": "30",
+  "lakshadweep": "31",
+  "kerala": "32",
+  "tamil nadu": "33",
+  "puducherry": "34",
+  "andaman and nicobar islands": "35",
+  "telangana": "36",
+  "andhra pradesh": "37",
+  "ladakh": "38",
+  "other territory": "97",
+)
+
+// The two-digit GST code of a state or union territory, from its name:
+// state-code("Maharashtra") -> "27". Case and "&" for "and" do not matter.
+// Stops with an error naming the input when the name is unknown.
+#let state-code(name) = {
+  let key = lower(name.trim()).replace("&", "and").replace(regex("\s+"), " ")
+  let code = _state-codes.at(key, default: none)
+  if code == none {
+    panic("unknown state or union territory \"" + name + "\"; write its full name, e.g. \"Maharashtra\" or \"Tamil Nadu\"")
+  }
+  code
+}
+
+// ---------------------------------------------------------------------------
+// Page setup
+
+// Base page and type settings shared by every template:
+//   #show: doc-setup.with(title: "Tax invoice", footer-note: accounting-note)
+// Sets the PDF title (the document prints its own heading), A4 with 2 cm
+// margins, Noto Sans 10.5 pt with lining figures, tabular figures in tables,
+// and a footer with the optional note (8 pt) and "Page x of y".
+#let doc-setup(title: none, footer-note: none, body) = {
+  set document(title: title) if title != none
+  set page(
+    paper: "a4",
+    margin: 2cm,
+    footer: context {
+      set text(size: 8pt, fill: muted)
+      grid(
+        columns: (1fr, auto),
+        column-gutter: 1.5em,
+        align: (left + bottom, right + bottom),
+        if footer-note == none { [] } else { footer-note },
+        [Page #counter(page).display() of #counter(page).final().first()],
+      )
+    },
+  )
+  set text(font: "Noto Sans", size: 10.5pt, number-type: "lining", fill: ink, lang: "en", region: "IN")
+  set par(leading: 0.62em)
+  set heading(numbering: none)
+  show heading: set text(weight: "bold")
+  show heading: set block(above: 1.4em, below: 0.8em)
+  show heading.where(level: 1): set text(size: 16pt)
+  show heading.where(level: 2): set text(size: 12pt)
+  show heading.where(level: 3): set text(size: 10.5pt)
+  set table(stroke: (x: none, y: 0.5pt + hairline), inset: (x: 5pt, y: 5pt))
+  show table: set text(number-width: "tabular")
+  body
+}
+
+// ---------------------------------------------------------------------------
+// Building blocks
+
+// A party to a document: the name in bold, address lines, then whichever of
+// state, GSTIN, CIN, PAN, email and phone are set.
+//   party((
+//     name: "Acme Traders Pvt Ltd",
+//     address: ("Unit 4, Example Industrial Estate", "Mumbai 400 093"),
+//     state: "Maharashtra",          // optional, printed with its GST code
+//     gstin: "27AAACA0000A1Z5",      // optional; also cin, pan, email, phone
+//   ))
+#let party(p) = {
+  let address = p.at("address", default: ())
+  if type(address) == str { address = (address,) }
+  let lines = (strong(p.name),) + address.map(row => [#row])
+  let state = p.at("state", default: none)
+  if state != none {
+    lines.push([#text(fill: muted)[State] #state, code #state-code(state)])
+  }
+  for (key, label) in (
+    ("gstin", "GSTIN"),
+    ("cin", "CIN"),
+    ("pan", "PAN"),
+    ("email", "Email"),
+    ("phone", "Phone"),
+  ) {
+    let value = p.at(key, default: none)
+    if value != none and value != "" {
+      lines.push([#text(fill: muted, label) #value])
+    }
+  }
+  block(lines.join(linebreak()))
+}
+
+// Signature blocks, two to a row. Each party is a dictionary (every key
+// optional) or a string, which is taken as the role:
+//   sign-block(
+//     (org: "Acme Traders Pvt Ltd", name: "Ravi Kumar", role: "Director", date: true),
+//     (org: "Globex Interiors Pvt Ltd"),
+//   )
+// `org` prints as "For <org>"; `role` defaults to "Authorised signatory";
+// `date: true` adds a date line. A single block is 7 cm wide;
+// `position: right` puts it on the right.
+#let sign-block(position: left, ..parties) = {
+  let parties = parties.pos().map(p => if type(p) == str { (role: p) } else { p })
+  let one(p) = {
+    let org = p.at("org", default: none)
+    let name = p.at("name", default: none)
+    if org != none { [For #org] }
+    v(3.2em)
+    line(length: 100%, stroke: 0.5pt + ink)
+    v(0.2em, weak: true)
+    if name != none { [#name \ ] }
+    text(fill: muted, p.at("role", default: "Authorised signatory"))
+    if p.at("date", default: false) { [\ #text(fill: muted)[Date]] }
+  }
+  let columns = if parties.len() == 1 { (7cm,) } else { (1fr, 1fr) }
+  align(position, grid(
+    columns: columns,
+    column-gutter: 2.5em,
+    row-gutter: 2em,
+    align: left,
+    ..parties.map(p => block(breakable: false, one(p))),
+  ))
+}
+
+// Label and value rows: a dictionary, or an array of (label, value) pairs.
+//   kv-table((("Invoice no.", "ACME/0042"), ("Date", "4 Dec 2026")))
+#let kv-table(pairs) = {
+  let pairs = if type(pairs) == dictionary { pairs.pairs() } else { pairs }
+  set text(number-width: "tabular")
+  grid(
+    columns: (auto, auto),
+    column-gutter: 1.2em,
+    row-gutter: 0.6em,
+    ..pairs.map(((label, value)) => (text(fill: muted)[#label], [#value])).flatten()
+  )
+}
