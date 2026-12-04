@@ -286,7 +286,7 @@
 
 #pagebreak(weak: true)
 
-#block(breakable: false)[
+#block(breakable: false, above: section-above)[
   = Acknowledgement
 
   I have received and read the #company.name employee handbook, version #handbook.version, and I agree to follow it. I understand that I can ask HR about anything that is not clear.

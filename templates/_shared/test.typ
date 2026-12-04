@@ -175,3 +175,24 @@ Refers to #clause-ref(<second>).
 #assert.eq(as-list((("Neha", "Chair"),), rows: true), (("Neha", "Chair"),))
 #assert.eq(as-list((("Neha", "Chair"), ("Ravi", "Member")), rows: true).len(), 2)
 #assert.eq(as-list((), rows: true), ())
+
+// A booktabs table that ends at the foot of a page must not leave anything
+// of itself (such as its repeated header) on the next page: started at
+// heights 0.5 pt apart, each table must end on the page of its last row.
+#let sweep = range(80)
+#for k in sweep {
+  pagebreak()
+  v(630pt + k * 0.5pt)
+  table(
+    columns: (1fr, auto),
+    table-head([Sweep head], [Amount]),
+    [Sweep row #metadata(k)<sweep-row>], inr(1),
+    [Sweep row #metadata(k)<sweep-row>], inr(2),
+  )
+  [#metadata(k)<sweep-end>]
+}
+#context for k in sweep {
+  let last-row = query(<sweep-row>).filter(m => m.value == k).last().location().page()
+  let end = query(<sweep-end>).filter(m => m.value == k).first().location().page()
+  assert.eq(end, last-row, message: "a table started " + str(630 + k * 0.5) + " pt down a page ends on page " + str(end) + ", after its last row on page " + str(last-row))
+}

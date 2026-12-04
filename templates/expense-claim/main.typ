@@ -130,6 +130,9 @@
   columns: (1fr, auto),
   column-gutter: 2em,
   [
+    // Ragged right: the amount in words is a few long words in a narrow
+    // column, and justified it would leave wide gaps.
+    #set par(justify: false)
     #emph[#if net >= 0 [Net payable in words] else [Amount to return in words]] \
     #inr-words(calc.abs(net) / 100)
   ],

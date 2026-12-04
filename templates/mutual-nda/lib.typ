@@ -299,37 +299,68 @@
   (size: 10pt, line: 12pt, above: 13.99pt + 12pt - 10pt * _cap, below: 6.46pt + 12pt - 10pt * _cap),
 )
 
-// The space booktabs leaves below and above a rule: 0.65 ex and 0.4 ex.
+// An email address, or a web address starting "www." or "http(s)://".
+#let _address = regex("[\w.+-]+@[\w-]+(?:\.[\w-]+)+|(?:https?://)?www\.[\w-]+(?:\.[\w-]+)+(?:/[\w./-]*)?")
+
+// The space above a section heading (level 1), for a block that holds one
+// and so stands in for it: a heading inside an unbreakable block or a grid
+// gets only the block's spacing, so give the block this:
+//   #block(breakable: false, above: section-above)[#clause[...][...] ...]
+#let section-above = _heading-style.at(0).above
+
+// The space booktabs leaves below and above a rule (\belowrulesep and
+// \aboverulesep): 0.65 ex and 0.4 ex.
 #let _below-rule = 2.8pt
 #let _above-rule = 1.72pt
 
-// Show rule for tables: puts booktabs' space next to the rules, as empty
-// rows the width of the table, and adds the bottom rule. The bottom rule is
-// written with `start: 0`, which marks a table already done.
+// Show rule for tables: adds the bottom rule, and booktabs' space next to
+// every rule, as extra inset on the rows either side of it (never as rows
+// of their own, which a page break could split off, leaving a header alone
+// on the next page). The bottom rule is written with `start: 0`, which
+// marks a table already done.
 #let _booktabs(it) = {
   let last = it.children.at(-1, default: none)
   if last != none and last.func() == table.hline and last.at("start", default: none) == 0 {
     return it
   }
-  let columns = if type(it.columns) == array { it.columns.len() } else if type(it.columns) == int { it.columns } else { 1 }
-  let gap(height) = table.cell(colspan: columns, inset: 0pt, block(height: height))
-  let children = ()
-  for (i, child) in it.children.enumerate() {
-    if i == 0 and child.func() != table.header { children.push(gap(_below-rule)) }
-    if child.func() == table.header {
-      // Space under the top rule; around the header's own rule.
-      let rows = child.children.map(c => if c.func() == table.hline { (gap(_above-rule), c) } else { (c,) }).flatten()
-      children.push(table.header(..child.fields().pairs().filter(((k, v)) => k != "children").to-dict(), gap(_below-rule), ..rows))
-      children.push(gap(_below-rule))
-    } else if child.func() == table.hline {
-      children += (gap(_above-rule), child, gap(_below-rule))
-    } else {
-      children.push(child)
-    }
-  }
+  let bottom-rule = table.hline(stroke: heavy-rule + black, start: 0)
   let fields = it.fields()
   let _ = fields.remove("children")
-  table(..fields, ..children, gap(_above-rule), table.hline(stroke: heavy-rule + black, start: 0))
+  let inset = it.inset
+  if type(inset) != dictionary {
+    if type(inset) in (length, relative) {
+      inset = (left: inset, top: inset, right: inset, bottom: inset)
+    } else {
+      // An inset given per cell (a function or an array): keep it.
+      return table(..fields, ..it.children, bottom-rule)
+    }
+  }
+  // Walk the cells as the table places them, left to right a row at a time
+  // (the templates use no rowspan and no explicit x or y), to find the rows
+  // that have a rule above them and the rows that have one below.
+  let columns = if type(it.columns) == array { it.columns.len() } else if type(it.columns) == int { it.columns } else { 1 }
+  let cells = it.children.map(c => if c.func() in (table.header, table.footer) { c.children } else { (c,) }).flatten()
+  let pos = 0
+  let under-rule = (0,)
+  let over-rule = ()
+  for c in cells {
+    if c.func() == table.hline {
+      let row = calc.quo(pos + columns - 1, columns)
+      under-rule.push(row)
+      over-rule.push(row - 1)
+    } else if c.func() != table.vline {
+      let span = if c.func() == table.cell { c.at("colspan", default: 1) } else { 1 }
+      if calc.rem(pos, columns) + span > columns { pos = (calc.quo(pos, columns) + 1) * columns }
+      pos += span
+    }
+  }
+  over-rule.push(calc.quo(pos + columns - 1, columns) - 1)
+  fields.insert("inset", (x, y) => (
+    ..inset,
+    top: inset.top + if y in under-rule { _below-rule } else { 0pt },
+    bottom: inset.bottom + if y in over-rule { _above-rule } else { 0pt },
+  ))
+  table(..fields, ..it.children, bottom-rule)
 }
 
 // Base page and type settings shared by every template:
@@ -367,9 +398,12 @@
     },
   )
   // "Libertinus Serif" draws only glyphs that New Computer Modern lacks.
-  // Both are bundled with Typst and loaded by the browser preview. The
-  // New Computer Modern copy bundled with Typst 0.15 has ₹, so with it the
-  // fallback is never used; check.sh fails if any PDF embeds it.
+  // Both are bundled with Typst and loaded by the browser preview. In the
+  // Typst 0.15 CLI, New Computer Modern has ₹ in all four faces, so the
+  // fallback is never used there, and check.sh fails if a PDF embeds it.
+  // The browser's New Computer Modern (from typst-assets) has ₹ in Regular,
+  // Bold and Italic but not in Bold Italic; there Libertinus Serif draws it.
+  // So do not set an amount in bold italic.
   set text(
     font: ("New Computer Modern", "Libertinus Serif"),
     size: 10pt,
@@ -387,6 +421,17 @@
     spacing: if prose { _leading } else { 1.2em },
     first-line-indent: if prose { 1.5em } else { 0pt },
   )
+  // Space around tables, grids, lists and other blocks. Set apart from the
+  // paragraph spacing: a block's spacing defaults to the paragraph spacing,
+  // which is 0 pt in prose. 1.2 em is close to LaTeX's \topsep around a
+  // list or table (8 pt more than the 12 pt line).
+  set block(spacing: 1.2em)
+
+  // Email and web addresses may break after "@", "." and "/", as LaTeX's
+  // \url allows, so a long one does not leave a very loose justified line
+  // before it. Each piece is set in a box: the line can break between boxes,
+  // and no character is added to the text (a copied address stays intact).
+  show _address: it => it.text.matches(regex("[^@./]*[@./]?")).map(m => m.text).filter(t => t != "").map(t => box(text(hyphenate: false, t))).join()
 
   // Headings: bold, black, LaTeX sizes; numbered headings as "1  Title".
   set heading(numbering: none)

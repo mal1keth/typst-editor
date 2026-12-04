@@ -202,12 +202,10 @@ We look forward to welcoming you to the team.
 
 #sign-block((org: company.name, name: company.signatory, role: company.designation))
 
-#v(1em)
-
-#block(breakable: false)[
+#block(breakable: false, above: section-above)[
   = Acceptance
 
-  I have read this offer and accept it on the terms above. I will join on #box(width: 4.5cm, line(length: 100%, stroke: 0.5pt + ink)).
+  I have read this offer and accept it on the terms above. I will join on #box(width: 4.5cm, line(length: 100%, stroke: 0.4pt + black)).
 
   #v(0.4em)
 

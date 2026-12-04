@@ -200,6 +200,9 @@
   columns: (1fr, auto),
   column-gutter: 2em,
   [
+    // Ragged right: the amount in words is a few long words in a narrow
+    // column, and justified it would leave wide gaps.
+    #set par(justify: false)
     #emph[Amount in words] \
     #inr-words(amount-payable / 100)
 

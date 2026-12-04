@@ -132,7 +132,8 @@
 // One line per person: the name, then the role in brackets.
 #let people(rows) = rows.map(((name, role)) => [#name (#role)]).join(linebreak())
 
-#grid(
+// The grid takes the space of the section headings inside it.
+#block(above: section-above, grid(
   columns: (1fr, 1fr),
   column-gutter: 2em,
   [
@@ -143,7 +144,7 @@
     = Absent
     #if absent.len() == 0 [None] else { people(absent) }
   ],
-)
+))
 
 = Agenda
 

@@ -274,8 +274,9 @@
   + Absence without approval is treated as unpaid leave and may also be dealt with under the code of conduct.
 ]
 
-// The last clause and the signature stay on the same page.
-#block(breakable: false)[
+// The last clause and the signature stay on the same page. The block takes
+// the clause heading's space above it.
+#block(breakable: false, above: section-above)[
   #clause[Records and changes][
     + HR keeps a record of all leave taken and your balance, which you can see in #applying.where. Questions go to #applying.hr-email.
     + The company may change this policy, and will tell everyone in writing before a change takes effect.

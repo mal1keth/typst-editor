@@ -157,6 +157,9 @@ Thank you for your enquiry. We are pleased to quote as follows.
   columns: (1fr, auto),
   column-gutter: 2em,
   [
+    // Ragged right: the amount in words is a few long words in a narrow
+    // column, and justified it would leave wide gaps.
+    #set par(justify: false)
     #emph[Total in words] \
     #inr-words(grand-total / 100)
   ],
