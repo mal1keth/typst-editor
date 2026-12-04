@@ -1,6 +1,6 @@
 import { existsSync, lstatSync, readdirSync, readFileSync } from "fs";
 import { join, resolve } from "path";
-import { and, asc, eq, isNotNull } from "drizzle-orm";
+import { and, asc, eq, isNotNull, sql } from "drizzle-orm";
 import { nanoid } from "nanoid";
 import { z } from "zod";
 import { db, schema } from "../db/index.js";
@@ -94,15 +94,24 @@ async function findSystemUser() {
 }
 
 /**
+ * Whether `githubLogin` is TEMPLATE_OWNER_GITHUB_LOGIN. GitHub logins are
+ * case-insensitive, so the comparison is too.
+ */
+export function isTemplateOwnerLogin(githubLogin: string): boolean {
+  const ownerLogin = process.env.TEMPLATE_OWNER_GITHUB_LOGIN;
+  return !!ownerLogin && githubLogin.toLowerCase() === ownerLogin.toLowerCase();
+}
+
+/**
  * The user who owns newly seeded templates: the user whose GitHub login is
- * TEMPLATE_OWNER_GITHUB_LOGIN, or, until that user exists, the system user
- * "Templates" (created on first use).
+ * TEMPLATE_OWNER_GITHUB_LOGIN (in any case), or, until that user exists, the
+ * system user "Templates" (created on first use).
  */
 export async function resolveTemplateOwnerId(): Promise<string> {
   const ownerLogin = process.env.TEMPLATE_OWNER_GITHUB_LOGIN;
   if (ownerLogin) {
     const owner = await db.query.users.findFirst({
-      where: eq(schema.users.githubLogin, ownerLogin),
+      where: sql`lower(${schema.users.githubLogin}) = ${ownerLogin.toLowerCase()}`,
     });
     if (owner) return owner.id;
   }

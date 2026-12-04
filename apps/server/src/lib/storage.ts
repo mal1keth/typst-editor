@@ -101,6 +101,12 @@ export function readProjectFile(
   return readFileSync(fullPath, "utf-8");
 }
 
+/** Size in bytes of the regular file at `filePath`, or null if there is none. */
+export function projectFileSize(projectId: string, filePath: string): number | null {
+  const stat = statSync(resolveProjectPath(projectId, filePath), { throwIfNoEntry: false });
+  return stat?.isFile() ? stat.size : null;
+}
+
 export function readProjectFileBinary(
   projectId: string,
   filePath: string

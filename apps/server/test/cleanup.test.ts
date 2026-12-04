@@ -7,11 +7,11 @@ import { deleteStaleGuests, startCleanupJob } from "../src/lib/cleanup.js";
 import * as users from "../src/lib/users.js";
 import { createGuest, createProject, createUser } from "./helpers.js";
 
-// Wrap deleteUserCascade so one test can make it fail for a chosen user;
-// every other call goes to the real function.
+// Wrap deleteUserRows so a test can make it fail for a chosen user, or act
+// between two deletions; every other call goes to the real function.
 vi.mock("../src/lib/users.js", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../src/lib/users.js")>();
-  return { ...actual, deleteUserCascade: vi.fn(actual.deleteUserCascade) };
+  return { ...actual, deleteUserRows: vi.fn(actual.deleteUserRows) };
 });
 
 const NOW = new Date("2026-12-04T12:00:00.000Z");
@@ -152,18 +152,18 @@ describe("deleteStaleGuests", () => {
     const failing = await createGuest();
     const others = [await createGuest(), await createGuest()];
     for (const id of [failing, ...others]) await setTimes(id, { lastSeenAt: isoAgo(31 * DAY_MS) });
-    const cascade = vi.mocked(users.deleteUserCascade);
-    const real = cascade.getMockImplementation()!;
-    cascade.mockImplementation(async (id: string) => {
+    const rows = vi.mocked(users.deleteUserRows);
+    const real = rows.getMockImplementation()!;
+    rows.mockImplementation((tx, id) => {
       if (id === failing) throw new Error("disk on fire");
-      return real(id);
+      return real(tx, id);
     });
     const error = vi.spyOn(console, "error").mockImplementation(() => {});
 
     try {
       expect(await deleteStaleGuests(NOW)).toBe(2);
     } finally {
-      cascade.mockImplementation(real);
+      rows.mockImplementation(real);
     }
     expect(await userExists(failing)).toBe(true);
     for (const id of others) expect(await userExists(id)).toBe(false);
@@ -171,6 +171,61 @@ describe("deleteStaleGuests", () => {
 
     // Clean up the guest left behind so later tests start empty.
     expect(await deleteStaleGuests(NOW)).toBe(1);
+  });
+});
+
+describe("deleteStaleGuests races", () => {
+  it("keeps a guest selected as stale who comes back before their delete", async () => {
+    const pair = [await createGuest(), await createGuest()];
+    const projects = [await createProject(pair[0]), await createProject(pair[1])];
+    for (const id of pair) await setTimes(id, { lastSeenAt: isoAgo(31 * DAY_MS) });
+    // Both are selected; while the first is deleted, the other is seen again.
+    const rows = vi.mocked(users.deleteUserRows);
+    const real = rows.getMockImplementation()!;
+    let returned: string | undefined;
+    rows.mockImplementation((tx, id) => {
+      if (returned === undefined) {
+        returned = pair.find((other) => other !== id)!;
+        db.update(schema.users).set({ lastSeenAt: NOW.toISOString() }).where(eq(schema.users.id, returned)).run();
+      }
+      return real(tx, id);
+    });
+
+    try {
+      expect(await deleteStaleGuests(NOW)).toBe(1);
+    } finally {
+      rows.mockImplementation(real);
+    }
+    expect(returned).toBeDefined();
+    expect(await userExists(returned!)).toBe(true);
+    expect(existsSync(resolveProjectPath(projects[pair.indexOf(returned!)]))).toBe(true);
+    // Deleted through the race check, not by skipping deleteUserRows' caller.
+    expect(rows).toHaveBeenCalledTimes(1);
+  });
+
+  it("skips a guest selected as stale whose account is gone before their delete", async () => {
+    const pair = [await createGuest(), await createGuest()];
+    for (const id of pair) await setTimes(id, { lastSeenAt: isoAgo(31 * DAY_MS) });
+    // While the first is deleted, the other is claimed (its row deleted).
+    const rows = vi.mocked(users.deleteUserRows);
+    const real = rows.getMockImplementation()!;
+    let claimed: string | undefined;
+    rows.mockImplementation((tx, id) => {
+      if (claimed === undefined) {
+        claimed = pair.find((other) => other !== id)!;
+        real(tx, claimed);
+      }
+      return real(tx, id);
+    });
+    const error = vi.spyOn(console, "error");
+
+    try {
+      expect(await deleteStaleGuests(NOW)).toBe(1);
+    } finally {
+      rows.mockImplementation(real);
+    }
+    for (const id of pair) expect(await userExists(id)).toBe(false);
+    expect(error).not.toHaveBeenCalled();
   });
 });
 

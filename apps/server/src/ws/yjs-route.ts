@@ -2,12 +2,13 @@ import type { Hono } from "hono";
 import { createNodeWebSocket, type NodeWebSocket } from "@hono/node-ws";
 import { getCookie } from "hono/cookie";
 import { authorizeWsConnection, type WsAuthResult } from "./authorize.js";
-import { handleYjsConnection, MAX_WS_MESSAGE_BYTES } from "./yjs-server.js";
+import {
+  handleYjsConnection,
+  MAX_WS_MESSAGE_BYTES,
+  WS_CLOSE_POLICY_VIOLATION,
+} from "./yjs-server.js";
 
-export { MAX_WS_MESSAGE_BYTES };
-
-/** WebSocket close code for "policy violation" (RFC 6455). */
-export const WS_CLOSE_POLICY_VIOLATION = 1008;
+export { MAX_WS_MESSAGE_BYTES, WS_CLOSE_POLICY_VIOLATION };
 
 /**
  * Register the Yjs collaboration WebSocket route on `app`.

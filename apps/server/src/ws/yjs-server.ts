@@ -1,8 +1,17 @@
 import * as Y from "yjs";
 import { eq } from "drizzle-orm";
 import { db, schema } from "../db/index.js";
-import { GUEST_MAX_FILE_BYTES } from "../lib/guest.js";
-import { readProjectFile, writeProjectFile } from "../lib/storage.js";
+import {
+  GUEST_DOCUMENT_TOO_LARGE,
+  GUEST_MAX_FILE_BYTES,
+  GUEST_MAX_PROJECT_BYTES,
+} from "../lib/guest.js";
+import {
+  projectDirSize,
+  projectFileSize,
+  readProjectFile,
+  writeProjectFile,
+} from "../lib/storage.js";
 import { recordEdit } from "../lib/history.js";
 import { notifyProjectChanged } from "../lib/thumbnails.js";
 
@@ -18,6 +27,8 @@ export interface WsUserInfo {
 export const MAX_WS_MESSAGE_BYTES = 8 * 1024 * 1024;
 /** WebSocket close code for "message too big" (RFC 6455). */
 export const WS_CLOSE_MESSAGE_TOO_BIG = 1009;
+/** WebSocket close code for "policy violation" (RFC 6455). */
+export const WS_CLOSE_POLICY_VIOLATION = 1008;
 
 function messageByteLength(data: unknown): number {
   if (typeof data === "string") return Buffer.byteLength(data);
@@ -29,9 +40,13 @@ function messageByteLength(data: unknown): number {
   return 0;
 }
 
-// ── Guest file-size cap ───────────────────────────────────────────────
-/** Close reason sent when a guest's document is too large to save. */
-const DOC_TOO_LARGE_REASON = "Document too large. Sign in to store larger documents.";
+// ── Guest storage caps ────────────────────────────────────────────────
+// A guest's files are created over HTTP, which enforces the per-file and
+// per-project caps. Over the socket a guest may only open files that already
+// exist, and every save is held to the same two caps.
+
+/** Close reason when a guest asks for a file that is not on disk. */
+const FILE_NOT_FOUND_REASON = "File not found";
 
 /** Whether the project's owner is a guest. Synchronous (better-sqlite3). */
 function isGuestOwned(projectId: string): boolean {
@@ -45,10 +60,11 @@ function isGuestOwned(projectId: string): boolean {
 }
 
 /**
- * The owner answer cached when a document is opened. If the lookup fails it
- * assumes "guest", which fails safe: an oversized save re-checks the owner.
+ * Whether the owner is a guest, for when a document is opened. If the lookup
+ * fails it assumes "guest", which fails safe: a new file is refused, and a
+ * save over a guest cap re-checks the owner.
  */
-function initialOwnerIsGuest(projectId: string): boolean {
+function ownerIsGuestOrUnknown(projectId: string): boolean {
   try {
     return isGuestOwned(projectId);
   } catch (err) {
@@ -57,15 +73,29 @@ function initialOwnerIsGuest(projectId: string): boolean {
   }
 }
 
+/** Whether a socket may open `filePath`: a guest's file must already exist. */
+function mayOpenFile(projectId: string, filePath: string): boolean {
+  if (projectFileSize(projectId, filePath) !== null) return true;
+  return !ownerIsGuestOrUnknown(projectId);
+}
+
 /**
- * Whether `content` is over the guest file-size cap for this document's
- * project. The owner is looked up when the document is opened; a guest owner
- * can become a real user on sign-in, so a cached "guest" is re-checked here.
- * Throws if that re-check fails (the cached answer is then left as it was).
+ * Whether saving `content` would break a guest cap for this document's
+ * project: the file over GUEST_MAX_FILE_BYTES, or the project (the file on
+ * disk counted out, the new content in) over GUEST_MAX_PROJECT_BYTES. The
+ * owner is looked up when the document is opened; a guest owner can become a
+ * real user on sign-in, so a cached "guest" is re-checked here. Throws if
+ * that re-check or the size check fails (the cached answer is then left as
+ * it was).
  */
-function overGuestFileCap(state: DocState, content: string): boolean {
+function overGuestCaps(state: DocState, content: string): boolean {
   if (!state.ownerIsGuest) return false;
-  if (Buffer.byteLength(content, "utf8") <= GUEST_MAX_FILE_BYTES) return false;
+  const newBytes = Buffer.byteLength(content, "utf8");
+  if (newBytes <= GUEST_MAX_FILE_BYTES) {
+    const oldBytes = projectFileSize(state.projectId, state.filePath) ?? 0;
+    const projectBytes = projectDirSize(state.projectId) - oldBytes + newBytes;
+    if (projectBytes <= GUEST_MAX_PROJECT_BYTES) return false;
+  }
   state.ownerIsGuest = isGuestOwned(state.projectId);
   return state.ownerIsGuest;
 }
@@ -81,7 +111,7 @@ interface DocState {
   gcTimer: ReturnType<typeof setTimeout> | null;
   recentEditors: Map<string, WsUserInfo>;
   previousContent: string | null;
-  /** The project's owner was a guest when last checked (see overGuestFileCap). */
+  /** The project's owner was a guest when last checked (see overGuestCaps). */
   ownerIsGuest: boolean;
 }
 
@@ -120,7 +150,7 @@ function getOrCreateDoc(projectId: string, filePath: string): DocState {
       gcTimer: null,
       recentEditors: new Map(),
       previousContent: content ?? "",
-      ownerIsGuest: initialOwnerIsGuest(projectId),
+      ownerIsGuest: ownerIsGuestOrUnknown(projectId),
     };
 
     // Track changes
@@ -157,12 +187,12 @@ function persistDoc(state: DocState) {
 
   let overCap: boolean;
   try {
-    overCap = overGuestFileCap(state, newContent);
+    overCap = overGuestCaps(state, newContent);
   } catch (err) {
     // Runs in a timer: never throw. Skip this save and leave the document
     // dirty, so the next persist (a later edit, or the GC) tries again.
     console.error(
-      `Yjs: owner lookup failed; not saving ${state.filePath} in project ${state.projectId} this time:`,
+      `Yjs: guest cap check failed; not saving ${state.filePath} in project ${state.projectId} this time:`,
       err,
     );
     return;
@@ -172,9 +202,9 @@ function persistDoc(state: DocState) {
     // Not written. Clear dirty so the GC's final persist does not retry it.
     state.dirty = false;
     console.warn(
-      `Yjs: not saving ${state.filePath} in guest project ${state.projectId}: over the guest file size limit`,
+      `Yjs: not saving ${state.filePath} in guest project ${state.projectId}: over a guest storage limit`,
     );
-    for (const conn of state.conns) conn.close(WS_CLOSE_MESSAGE_TOO_BIG, DOC_TOO_LARGE_REASON);
+    for (const conn of state.conns) conn.close(WS_CLOSE_MESSAGE_TOO_BIG, GUEST_DOCUMENT_TOO_LARGE);
     return;
   }
 
@@ -296,6 +326,11 @@ export function handleYjsConnection(
   permission: string,
   userInfo: WsUserInfo | null,
 ) {
+  if (!mayOpenFile(projectId, filePath)) {
+    ws.close(WS_CLOSE_POLICY_VIOLATION, FILE_NOT_FOUND_REASON);
+    return;
+  }
+
   // -- File-level doc state --
   const state = getOrCreateDoc(projectId, filePath);
   state.conns.add(ws);

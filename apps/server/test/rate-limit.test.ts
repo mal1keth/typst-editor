@@ -10,6 +10,7 @@ import {
   LOGIN_WINDOW_MS,
   REGISTER_IP_LIMIT,
   SET_PASSWORD_IP_LIMIT,
+  ipBucket,
   resetRateLimits,
 } from "../src/middleware/rate-limit.js";
 import { authCookie, createUser } from "./helpers.js";
@@ -142,6 +143,40 @@ describe("login rate limit", () => {
     const res = await login(email, "6.6.6.6", "Correct-horse-1");
     expect(res.status).toBe(200);
     expect(await res.json()).toEqual({ ok: true });
+  });
+});
+
+describe("IPv6 clients share a bucket per /64", () => {
+  const attempt = (email: string, realIp: string) =>
+    post("/api/auth/login", { email, password: "wrong-password" }, undefined, { "X-Real-IP": realIp });
+
+  it("keys IPv6 addresses by their /64 prefix", () => {
+    expect(ipBucket("2001:db8:1:2::a")).toBe("2001:db8:1:2::/64");
+    expect(ipBucket("2001:0DB8:0001:0002:ffff:eeee:dddd:cccc")).toBe("2001:db8:1:2::/64");
+    expect(ipBucket("2001:db8::1")).toBe("2001:db8:0:0::/64");
+    expect(ipBucket("::1")).toBe("0:0:0:0::/64");
+    expect(ipBucket("fe80::1%eth0")).toBe("fe80:0:0:0::/64");
+    expect(ipBucket("64:ff9b::1.2.3.4")).toBe("64:ff9b:0:0::/64");
+  });
+
+  it("leaves IPv4, IPv4-mapped IPv6 and anything else unchanged", () => {
+    for (const ip of ["1.2.3.4", "::ffff:1.2.3.4", "::FFFF:10.0.0.1", "::ffff:102:304", "unknown", "not-an-ip"]) {
+      expect(ipBucket(ip)).toBe(ip);
+    }
+  });
+
+  it("counts addresses in one /64 together and other /64s apart", async () => {
+    for (let i = 0; i < LOGIN_IP_LIMIT; i++) {
+      expect((await attempt(`v6-${i}@example.com`, `2001:db8:aa:1::${i + 1}`)).status).toBe(401);
+    }
+    expect((await attempt("v6@example.com", "2001:db8:aa:1:ffff::9")).status).toBe(429);
+    expect((await attempt("v6@example.com", "2001:db8:aa:2::1")).status).toBe(401);
+  });
+
+  it("keeps IPv4-mapped addresses apart", async () => {
+    for (let i = 0; i < LOGIN_IP_LIMIT; i++) await attempt(`m${i}@example.com`, "::ffff:60.0.0.1");
+    expect((await attempt("m@example.com", "::ffff:60.0.0.1")).status).toBe(429);
+    expect((await attempt("n@example.com", "::ffff:60.0.0.2")).status).toBe(401);
   });
 });
 

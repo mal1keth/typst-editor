@@ -307,6 +307,36 @@ describe("logout", () => {
     expect(lines.claimed).toMatch(/Max-Age=0/);
     expect(lines.claimed).toMatch(/Path=\//);
   });
+
+  it.each([
+    [{ "Sec-Fetch-Site": "cross-site" }],
+    [{ "Sec-Fetch-Site": "same-site" }],
+    [{ Origin: "https://evil.example" }],
+  ])("refuses a cross-site logout (%j) and leaves the cookies alone", async (headers) => {
+    const guest = await createGuest();
+    const res = await app.request("/api/auth/logout", {
+      method: "POST",
+      headers: { ...headers, Cookie: `${await authCookie(guest)}; claimed=2` },
+    });
+    expect(res.status).toBe(403);
+    expect(await res.json()).toEqual({ error: "Cross-site request refused" });
+    expect(res.headers.getSetCookie()).toEqual([]);
+  });
+
+  it.each([
+    [{ "Sec-Fetch-Site": "same-origin" }],
+    [{ Origin: "http://localhost:5173" }],
+  ])("a same-origin logout (%j) clears the session", async (headers) => {
+    const guest = await createGuest();
+    const res = await app.request("/api/auth/logout", {
+      method: "POST",
+      headers: { ...headers, Cookie: await authCookie(guest) },
+    });
+    expect(res.status).toBe(200);
+    const lines = setCookieLines(res);
+    expect(cookieValue(lines.token)).toBe("");
+    expect(lines.token).toMatch(/Max-Age=0/);
+  });
 });
 
 describe("deleteUserCascade", () => {

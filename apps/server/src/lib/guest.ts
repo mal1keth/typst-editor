@@ -10,6 +10,11 @@ export const GUEST_MAX_FILE_BYTES = 5 * 1024 * 1024;
 export const GUEST_MAX_PROJECT_BYTES = 20 * 1024 * 1024;
 export const GUEST_MAX_IDLE_DAYS = 30;
 
+/** Shown when a guest's write would put a file over GUEST_MAX_FILE_BYTES. */
+export const GUEST_FILE_TOO_LARGE = "File too large. Sign in to upload larger files.";
+/** Shown when a guest's write would put a project over GUEST_MAX_PROJECT_BYTES. */
+export const GUEST_DOCUMENT_TOO_LARGE = "Document too large. Sign in to store larger documents.";
+
 /** 403 body for a guest who already owns GUEST_PROJECT_LIMIT projects. */
 export const GUEST_LIMIT_ERROR = {
   error: "Sign in to create more documents",

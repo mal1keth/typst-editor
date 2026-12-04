@@ -6,7 +6,13 @@ import app from "../src/app.js";
 import { db, schema } from "../src/db/index.js";
 import { resolveJwtSecret } from "../src/lib/jwt.js";
 import { createGuestUser } from "../src/lib/guest.js";
-import { requireAuth, _resetLastSeenThrottleForTests } from "../src/middleware/auth.js";
+import {
+  LAST_SEEN_MAX_ENTRIES,
+  requireAuth,
+  touchLastSeen,
+  _lastSeenThrottleSizeForTests,
+  _resetLastSeenThrottleForTests,
+} from "../src/middleware/auth.js";
 import { forbidGuest } from "../src/middleware/guest.js";
 import { authCookie, createGuest, createUser } from "./helpers.js";
 
@@ -87,6 +93,35 @@ describe("guest identity in auth", () => {
     vi.setSystemTime(new Date("2030-01-01T01:00:00Z"));
     expect((await me(cookie)).status).toBe(200);
     expect(await lastSeen(user)).toBe("2030-01-01T01:00:00.000Z");
+  });
+
+  it("forgets throttle entries once their hour is over", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2030-01-01T00:00:00Z"));
+    const early = await createUser();
+    const late = await createUser();
+    await me(await authCookie(early));
+    expect(_lastSeenThrottleSizeForTests()).toBe(1);
+
+    vi.setSystemTime(new Date("2030-01-01T01:00:00Z"));
+    await me(await authCookie(late));
+    expect(_lastSeenThrottleSizeForTests()).toBe(1);
+  });
+
+  it("never remembers more than LAST_SEEN_MAX_ENTRIES users, and still throttles the newest", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2030-01-01T00:00:00Z"));
+    for (let i = 0; i < LAST_SEEN_MAX_ENTRIES + 5; i++) await touchLastSeen(`nobody-${i}`);
+    expect(_lastSeenThrottleSizeForTests()).toBe(LAST_SEEN_MAX_ENTRIES);
+
+    const user = await createUser();
+    const cookie = await authCookie(user);
+    await me(cookie);
+    expect(await lastSeen(user)).toBe("2030-01-01T00:00:00.000Z");
+    vi.setSystemTime(new Date("2030-01-01T00:30:00Z"));
+    await me(cookie);
+    expect(await lastSeen(user)).toBe("2030-01-01T00:00:00.000Z");
+    expect(_lastSeenThrottleSizeForTests()).toBe(LAST_SEEN_MAX_ENTRIES);
   });
 
   it("a failed last_seen_at write does not fail the request, and the next request retries it", async () => {

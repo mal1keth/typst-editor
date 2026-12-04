@@ -16,6 +16,8 @@ import {
   projectDirSize,
 } from "../lib/storage.js";
 import {
+  GUEST_DOCUMENT_TOO_LARGE,
+  GUEST_FILE_TOO_LARGE,
   GUEST_MAX_FILE_BYTES,
   GUEST_LIMIT_ERROR,
   GUEST_MAX_PROJECT_BYTES,
@@ -89,11 +91,11 @@ projects.use("*", requireAuth);
 function guestWriteLimitError(projectId: string, filePath: string, content: string) {
   const newBytes = Buffer.byteLength(content);
   if (newBytes > GUEST_MAX_FILE_BYTES) {
-    return { error: "File too large. Sign in to upload larger files.", code: "guest_file_limit" };
+    return { error: GUEST_FILE_TOO_LARGE, code: "guest_file_limit" };
   }
   const replacedBytes = readProjectFileBinary(projectId, filePath)?.byteLength ?? 0;
   if (projectDirSize(projectId) - replacedBytes + newBytes > GUEST_MAX_PROJECT_BYTES) {
-    return { error: "Document too large. Sign in to store larger documents.", code: "guest_project_limit" };
+    return { error: GUEST_DOCUMENT_TOO_LARGE, code: "guest_project_limit" };
   }
   return null;
 }

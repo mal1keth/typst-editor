@@ -1,13 +1,14 @@
-import { describe, it, expect, beforeAll, afterAll, vi } from "vitest";
+import { describe, it, expect, beforeAll, afterAll, vi, type MockInstance } from "vitest";
 import { Hono } from "hono";
 import { serve, type ServerType } from "@hono/node-server";
 import WebSocket from "ws";
 import * as Y from "yjs";
 import { eq } from "drizzle-orm";
 import { db, schema } from "../src/db/index.js";
-import { GUEST_MAX_FILE_BYTES } from "../src/lib/guest.js";
+import { GUEST_MAX_FILE_BYTES, GUEST_MAX_PROJECT_BYTES } from "../src/lib/guest.js";
 import { readProjectFile } from "../src/lib/storage.js";
 import { createYjsWebSocket } from "../src/ws/yjs-route.js";
+import { _openDocKeysForTests } from "../src/ws/yjs-server.js";
 import { authCookie, createGuest, createProject, createUser } from "./helpers.js";
 
 // Documents are saved 5 s after the last edit (yjs-server.ts scheduleSave).
@@ -31,8 +32,8 @@ let port: number;
 let server: ServerType;
 const open: WebSocket[] = [];
 
-function connect(projectId: string, cookie: string): Conn {
-  const ws = new WebSocket(`ws://127.0.0.1:${port}/ws/yjs/${projectId}/main.typ`, {
+function connect(projectId: string, cookie: string, filePath = "main.typ"): Conn {
+  const ws = new WebSocket(`ws://127.0.0.1:${port}/ws/yjs/${projectId}/${filePath}`, {
     headers: { Cookie: cookie },
   });
   open.push(ws);
@@ -79,6 +80,18 @@ async function waitForFile(projectId: string, expected: string): Promise<void> {
     if (Date.now() > deadline) throw new Error("timeout: file was not saved");
     await new Promise((r) => setTimeout(r, 100));
   }
+}
+
+/** A main.typ of "= Hello" plus filler files: `total` bytes in all. */
+function projectOfSize(total: number): Record<string, string> {
+  const files: Record<string, string> = { "main.typ": "= Hello" };
+  let rest = total - Buffer.byteLength(files["main.typ"]);
+  for (let i = 0; rest > 0; i++) {
+    const size = Math.min(rest, GUEST_MAX_FILE_BYTES);
+    files[`filler-${i}.bin`] = "x".repeat(size);
+    rest -= size;
+  }
+  return files;
 }
 
 beforeAll(async () => {
@@ -152,6 +165,85 @@ describe("guest file-size cap on websocket saves", () => {
     await db.update(schema.projects).set({ ownerId: user }).where(eq(schema.projects.id, projectId));
     insert(c, "y");
     await waitForFile(projectId, "y" + AT_CAP_MULTIBYTE);
+    expect(c.ws.readyState).toBe(WebSocket.OPEN);
+  }, 20_000);
+});
+
+describe("guest project-size cap and new files on websocket", () => {
+  let warn: MockInstance<typeof console.warn>;
+  beforeAll(() => {
+    warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+  });
+  afterAll(() => warn.mockRestore());
+
+  it.concurrent("a guest's save that brings the project to exactly the cap is saved", async () => {
+    const guest = await createGuest();
+    const projectId = await createProject(guest, projectOfSize(GUEST_MAX_PROJECT_BYTES - 1));
+    const c = connect(projectId, await authCookie(guest));
+    await withTimeout(c.synced, 5000, "sync");
+
+    insert(c, "y");
+    await waitForFile(projectId, "y= Hello");
+    expect(c.ws.readyState).toBe(WebSocket.OPEN);
+  }, 20_000);
+
+  it.concurrent("a guest's save that would take the project over the cap is not written and closes with 1009", async () => {
+    const guest = await createGuest();
+    const projectId = await createProject(guest, projectOfSize(GUEST_MAX_PROJECT_BYTES));
+    const c = connect(projectId, await authCookie(guest));
+    await withTimeout(c.synced, 5000, "sync");
+
+    insert(c, "y");
+    const close = await withTimeout(c.closed, SAVE_WAIT_MS, "close");
+    expect(close).toEqual({ code: 1009, reason: TOO_LARGE_REASON });
+    expect(readProjectFile(projectId, "main.typ")).toBe("= Hello");
+    const logged = warn.mock.calls.filter((args) => String(args[0]).includes(projectId));
+    expect(logged).toHaveLength(1);
+  }, 20_000);
+
+  it.concurrent("the same save in a real user's project is written", async () => {
+    const user = await createUser();
+    const projectId = await createProject(user, projectOfSize(GUEST_MAX_PROJECT_BYTES));
+    const c = connect(projectId, await authCookie(user));
+    await withTimeout(c.synced, 5000, "sync");
+
+    insert(c, "y");
+    await waitForFile(projectId, "y= Hello");
+    expect(c.ws.readyState).toBe(WebSocket.OPEN);
+  }, 20_000);
+
+  it.concurrent("a guest's socket for a file that is not on disk is refused with 1008", async () => {
+    const guest = await createGuest();
+    const projectId = await createProject(guest);
+    const c = connect(projectId, await authCookie(guest), "new.typ");
+    const close = await withTimeout(c.closed, 5000, "close");
+
+    expect(close).toEqual({ code: 1008, reason: "File not found" });
+    expect(readProjectFile(projectId, "new.typ")).toBeNull();
+    expect(_openDocKeysForTests()).not.toContain(`${projectId}:new.typ`);
+  }, 20_000);
+
+  it.concurrent("a guest's socket for a directory is refused with 1008", async () => {
+    const guest = await createGuest();
+    const projectId = await createProject(guest, { "main.typ": "= Hello", "sub/a.typ": "a" });
+    const c = connect(projectId, await authCookie(guest), "sub");
+    const close = await withTimeout(c.closed, 5000, "close");
+
+    expect(close).toEqual({ code: 1008, reason: "File not found" });
+  }, 20_000);
+
+  it.concurrent("a real user's socket for a new file opens, and its first save creates the file", async () => {
+    const user = await createUser();
+    const projectId = await createProject(user);
+    const c = connect(projectId, await authCookie(user), "new.typ");
+    await withTimeout(c.synced, 5000, "sync");
+
+    insert(c, "fresh");
+    const deadline = Date.now() + SAVE_WAIT_MS;
+    while (readProjectFile(projectId, "new.typ") !== "fresh") {
+      if (Date.now() > deadline) throw new Error("timeout: new file was not saved");
+      await new Promise((r) => setTimeout(r, 100));
+    }
     expect(c.ws.readyState).toBe(WebSocket.OPEN);
   }, 20_000);
 });

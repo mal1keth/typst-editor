@@ -13,22 +13,46 @@ declare module "hono" {
 }
 
 const LAST_SEEN_INTERVAL_MS = 60 * 60 * 1000;
-// userId -> when last_seen_at was last written (ms). Per process.
+/** Most users the throttle remembers at once (see rememberLastSeenWrite). */
+export const LAST_SEEN_MAX_ENTRIES = 10_000;
+// userId -> when last_seen_at was last written (ms), oldest write first. Per process.
 const lastSeenWrittenAt = new Map<string, number>();
 
 export function _resetLastSeenThrottleForTests(): void {
   lastSeenWrittenAt.clear();
 }
 
+export function _lastSeenThrottleSizeForTests(): number {
+  return lastSeenWrittenAt.size;
+}
+
+/**
+ * Note a write for `userId` at `now`. The entry is re-inserted so the map
+ * stays in write order; then, from the oldest, entries past the throttle
+ * window are dropped (they no longer hold anything back), and so are the
+ * oldest ones while the map is over LAST_SEEN_MAX_ENTRIES (forgetting one
+ * only costs that user an early write).
+ */
+function rememberLastSeenWrite(userId: string, now: number): void {
+  lastSeenWrittenAt.delete(userId);
+  lastSeenWrittenAt.set(userId, now);
+  for (const [id, at] of lastSeenWrittenAt) {
+    const expired = now - at >= LAST_SEEN_INTERVAL_MS;
+    if (!expired && lastSeenWrittenAt.size <= LAST_SEEN_MAX_ENTRIES) break;
+    lastSeenWrittenAt.delete(id);
+  }
+}
+
 /**
  * Records that the user was active (at most hourly). Never throws: a failed
  * write is logged and dropped from the throttle, so the next request retries.
+ * Exported for tests.
  */
-async function touchLastSeen(userId: string): Promise<void> {
+export async function touchLastSeen(userId: string): Promise<void> {
   const now = Date.now();
   const last = lastSeenWrittenAt.get(userId);
   if (last !== undefined && now - last < LAST_SEEN_INTERVAL_MS) return;
-  lastSeenWrittenAt.set(userId, now);
+  rememberLastSeenWrite(userId, now);
   try {
     await db
       .update(schema.users)

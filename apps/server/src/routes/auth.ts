@@ -8,7 +8,7 @@ import { signToken, signConnectToken, verifyConnectToken } from "../lib/jwt.js";
 import { setAuthCookie } from "../lib/auth-cookie.js";
 import { claimFromRequest, clearClaimedCookie } from "../lib/claim.js";
 import { createGuestUser, issueGuestSession } from "../lib/guest.js";
-import { handOverTemplates } from "../lib/templates.js";
+import { handOverTemplates, isTemplateOwnerLogin } from "../lib/templates.js";
 import { findSessionUser, requireAuth, type SessionUser } from "../middleware/auth.js";
 import { forbidGuest } from "../middleware/guest.js";
 import { requireSameOrigin } from "../middleware/same-origin.js";
@@ -291,8 +291,7 @@ auth.get("/connect-github", requireAuth, forbidGuest, async (c) => {
  * held by the system user move to them. A failure here never blocks sign-in.
  */
 async function handOverTemplatesIfOwner(userId: string, githubLogin: string): Promise<void> {
-  const ownerLogin = process.env.TEMPLATE_OWNER_GITHUB_LOGIN;
-  if (!ownerLogin || githubLogin !== ownerLogin) return;
+  if (!isTemplateOwnerLogin(githubLogin)) return;
   try {
     const moved = await handOverTemplates(userId);
     if (moved > 0) console.log(`Templates: handed ${moved} template(s) to ${githubLogin}`);
@@ -439,7 +438,9 @@ auth.get("/google/callback", async (c) => { ... });
 
 // --- Common ---
 
-auth.post("/logout", (c) => {
+// Same-origin only: a cross-site form could otherwise sign a guest out, and a
+// guest has no way back to their documents.
+auth.post("/logout", requireSameOrigin, (c) => {
   deleteCookie(c, "token");
   clearClaimedCookie(c);
   return c.json({ ok: true });

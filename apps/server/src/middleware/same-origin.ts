@@ -14,10 +14,11 @@ function hostOf(origin: string): string | null {
 }
 
 /**
- * Refuse cross-site requests to unauthenticated routes that set the session
- * cookie (creating a guest). Without this, a form on another site could post
- * to them: the browser withholds the SameSite=Lax cookie but still applies the
- * response's Set-Cookie, replacing the visitor's session with a new guest.
+ * Refuse cross-site requests to routes that set or clear the session cookie
+ * (creating a guest, signing in, signing out). Without this, a form on another
+ * site could post to them: the browser withholds the SameSite=Lax cookie but
+ * still applies the response's Set-Cookie, replacing the visitor's session
+ * with a new guest or deleting it.
  *
  * - Sec-Fetch-Site present: only "same-origin" passes.
  * - Else Origin present: it must be the app's origin or match the Host header.

@@ -1,3 +1,4 @@
+import { isIPv6 } from "node:net";
 import type { Context, MiddlewareHandler } from "hono";
 import { getConnInfo } from "@hono/node-server/conninfo";
 
@@ -125,8 +126,39 @@ export function resetRateLimits(): void {
 
 // --- Keys -------------------------------------------------------------------
 
+/** The eight 16-bit groups of a valid IPv6 address (zone already removed). */
+function ipv6Groups(ip: string): number[] {
+  // A trailing dotted IPv4 part ("::ffff:1.2.3.4") is the last two groups.
+  const v4 = /(\d+)\.(\d+)\.(\d+)\.(\d+)$/.exec(ip);
+  let hex = ip;
+  if (v4) {
+    const [a, b, c, d] = v4.slice(1).map(Number);
+    hex = `${ip.slice(0, v4.index)}${((a << 8) | b).toString(16)}:${((c << 8) | d).toString(16)}`;
+  }
+  const [head, tail] = hex.split("::");
+  const left = head ? head.split(":") : [];
+  const right = tail ? tail.split(":") : [];
+  const zeros = tail === undefined ? [] : Array<string>(8 - left.length - right.length).fill("0");
+  return [...left, ...zeros, ...right].map((group) => parseInt(group, 16));
+}
+
 /**
- * Client IP, used as the rate-limit bucket key.
+ * The rate-limit bucket for a client address. An IPv6 client usually holds a
+ * whole /64, so IPv6 addresses are keyed by that prefix ("2001:db8:1:2::/64").
+ * IPv4, IPv4-mapped IPv6 ("::ffff:1.2.3.4") and anything that is not an IP
+ * address are returned unchanged.
+ */
+export function ipBucket(ip: string): string {
+  const address = ip.split("%")[0];
+  if (!isIPv6(address)) return ip;
+  const groups = ipv6Groups(address);
+  const mapped = groups.slice(0, 5).every((g) => g === 0) && groups[5] === 0xffff;
+  if (mapped) return ip;
+  return `${groups.slice(0, 4).map((g) => g.toString(16)).join(":")}::/64`;
+}
+
+/**
+ * Client IP, used as the rate-limit bucket key (see ipBucket).
  *
  * Railway's docs list X-Real-IP as the header its edge sets to identify the
  * client's remote IP, and do not document X-Forwarded-For at all. If we only
@@ -140,15 +172,15 @@ export function resetRateLimits(): void {
  */
 export function clientIp(c: Context): string {
   const realIp = c.req.header("x-real-ip")?.trim();
-  if (realIp) return realIp;
+  if (realIp) return ipBucket(realIp);
   const xff = c.req.header("x-forwarded-for");
   if (xff) {
     const parts = xff.split(",").map((s) => s.trim()).filter(Boolean);
-    if (parts.length) return parts[parts.length - 1];
+    if (parts.length) return ipBucket(parts[parts.length - 1]);
   }
   try {
     const address = getConnInfo(c).remote.address;
-    if (address) return address;
+    if (address) return ipBucket(address);
   } catch {
     // No Node socket bound to this request.
   }

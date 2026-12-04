@@ -229,6 +229,12 @@ describe("template ownership", () => {
     expect(systemUsers).toHaveLength(1);
   });
 
+  it("matches the configured owner's GitHub login in any case", async () => {
+    vi.stubEnv("TEMPLATE_OWNER_GITHUB_LOGIN", "Template-OWNER");
+    const owner = await createUser("Owner", { authProvider: "github", githubLogin: "template-owner" });
+    expect(await resolveTemplateOwnerId()).toBe(owner);
+  });
+
   it("handOverTemplates leaves other users' projects alone", async () => {
     await seedTemplates(FIXTURES);
     const other = await createUser("Other");
@@ -239,8 +245,11 @@ describe("template ownership", () => {
     expect(row?.ownerId).toBe(other);
   });
 
-  it("the GitHub callback hands templates over when the configured owner signs in", async () => {
-    vi.stubEnv("TEMPLATE_OWNER_GITHUB_LOGIN", "template-owner");
+  it.each([
+    ["the same case", "template-owner"],
+    ["a different case", "TEMPLATE-Owner"],
+  ])("the GitHub callback hands templates over when the configured owner signs in (%s)", async (_, configured) => {
+    vi.stubEnv("TEMPLATE_OWNER_GITHUB_LOGIN", configured);
     await seedTemplates(FIXTURES);
 
     vi.stubGlobal(
