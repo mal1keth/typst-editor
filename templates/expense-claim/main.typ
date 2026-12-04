@@ -69,14 +69,10 @@
 #let advance = to-paise(claim.advance)
 #let net = total - advance
 
-#let money(paise) = inr(paise / 100)
-
 // ---------------------------------------------------------------------------
 // Layout
 
 #show: doc-setup.with(title: "Expense claim")
-
-#let head(..cells) = table.header(..cells.pos().map(strong))
 
 #grid(
   columns: (1fr, auto),
@@ -112,7 +108,7 @@
 #table(
   columns: (auto, auto, auto, 1fr, auto, auto),
   align: (col, row) => if col in (0, 5) { right } else { left },
-  head([\#], [Date], [Category], [Description], [Bill no.], [Amount]),
+  table-head([\#], [Date], [Category], [Description], [Bill no.], [Amount]),
   ..lines
     .enumerate()
     .map(((i, row)) => (
@@ -120,7 +116,7 @@
       row.date,
       row.category,
       row.description,
-      if row.bill == none { text(fill: muted)[No bill] } else { row.bill },
+      if row.at("bill", default: none) == none { text(fill: muted)[No bill] } else { row.bill },
       money(row.paise),
     ))
     .flatten(),

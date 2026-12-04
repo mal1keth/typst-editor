@@ -79,64 +79,31 @@
   invoice.number.match(regex("^[A-Za-z0-9/-]{1,16}$")) != none,
   message: "invoice number must be 1 to 16 letters, digits, \"-\" or \"/\"",
 )
-#for p in (seller, buyer) {
-  let gstin = p.at("gstin", default: none)
-  if gstin != none {
-    assert(gstin.len() == 15, message: p.name + ": a GSTIN has 15 characters")
-    assert(
-      gstin.slice(0, 2) == state-code(p.state),
-      message: p.name + ": GSTIN " + gstin + " does not start with the code of " + p.state,
-    )
-  }
-}
+#check-gstin(seller)
+#check-gstin(buyer)
 
 #let intra-state = state-code(seller.state) == state-code(invoice.place-of-supply)
 
-#let lines = items.map(item => {
-  let taxable = to-paise(item.qty * item.rate)
-  let tax = if intra-state {
-    let half = to-paise(taxable / 100 * item.gst / 200)
-    (cgst: half, sgst: half, igst: 0)
-  } else {
-    (cgst: 0, sgst: 0, igst: to-paise(taxable / 100 * item.gst / 100))
-  }
-  (..item, taxable: taxable, ..tax)
-})
+#let lines = gst-lines(items, intra-state)
 
 // One row per HSN/SAC code and GST rate, in order of first appearance.
-#let groups = {
-  let groups = (:)
-  for row in lines {
-    let key = row.hsn + " " + str(row.gst)
-    let group = groups.at(key, default: (hsn: row.hsn, gst: row.gst, taxable: 0, cgst: 0, sgst: 0, igst: 0))
-    for field in ("taxable", "cgst", "sgst", "igst") {
-      group.insert(field, group.at(field) + row.at(field))
-    }
-    groups.insert(key, group)
-  }
-  groups.values()
-}
+#let groups = gst-groups(lines)
 
-#let sum(field) = lines.map(row => row.at(field)).sum(default: 0)
-#let taxable-total = sum("taxable")
-#let cgst-total = sum("cgst")
-#let sgst-total = sum("sgst")
-#let igst-total = sum("igst")
-#let tax-total = cgst-total + sgst-total + igst-total
-#let grand-total = taxable-total + tax-total
+#let totals = gst-totals(lines)
+#let taxable-total = totals.taxable
+#let cgst-total = totals.cgst
+#let sgst-total = totals.sgst
+#let igst-total = totals.igst
+#let tax-total = totals.tax
+#let grand-total = totals.total
 // Under reverse charge the recipient pays the GST to the government, so the
 // supplier collects only the taxable value.
 #let amount-payable = if invoice.reverse-charge { taxable-total } else { grand-total }
-
-#let money(paise) = inr(paise / 100)
-#let percent(rate) = if rate == calc.floor(rate) { str(int(rate)) + "%" } else { str(rate) + "%" }
 
 // ---------------------------------------------------------------------------
 // Layout
 
 #show: doc-setup.with(title: "Tax invoice", footer-note: accounting-note)
-
-#let head(..cells) = table.header(..cells.pos().map(strong))
 
 #grid(
   columns: (1fr, auto),
@@ -174,7 +141,7 @@
 #table(
   columns: (auto, 1fr, auto, auto, auto, auto, auto),
   align: (col, row) => if col in (1, 2) { left } else { right },
-  head([\#], [Description], [HSN/SAC], [Qty], [Rate], [GST], [Taxable value]),
+  table-head([\#], [Description], [HSN/SAC], [Qty], [Rate], [GST], [Taxable value]),
   ..lines
     .enumerate()
     .map(((i, row)) => (
@@ -210,7 +177,7 @@
   table(
     columns: (1fr,) + (auto,) * (heads.len() + 2),
     align: (col, row) => if col == 0 { left } else { right },
-    head([HSN/SAC], [Taxable value], ..heads, [Total tax]),
+    table-head([HSN/SAC], [Taxable value], ..heads, [Total tax]),
     ..groups
       .map(row => (
         row.hsn,

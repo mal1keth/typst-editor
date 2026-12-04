@@ -39,6 +39,61 @@
 #assert.eq(inr-words(1.01), "Rupees One and One Paisa Only")
 #assert.eq(inr-words(0.02), "Two Paise Only")
 
+// Money display helpers.
+#assert.eq(money(6856300), "₹68,563.00")
+#assert.eq(money(-85000), "−₹850.00")
+#assert.eq(percent(18), "18%")
+#assert.eq(percent(2.5), "2.5%")
+#assert.eq(percent(9.0), "9%")
+
+// GST per line, in paise. 10,551.00 at 5%: CGST and SGST are 263.775 each
+// (a half paisa), rounded up to 263.78; IGST is 527.55.
+#let gst-items = (
+  (description: "Rug", hsn: "5702", qty: 2, unit: "Nos", rate: 5275.50, gst: 5),
+  (description: "Chair", hsn: "9401", qty: 8, unit: "Nos", rate: 12400, gst: 18),
+  (description: "Fee", hsn: "9987", qty: 1, unit: "Job", rate: 100.10, gst: 5),
+  (description: "Chair", hsn: "9401", qty: 1, unit: "Nos", rate: 1000, gst: 18),
+)
+#let intra = gst-lines(gst-items, true)
+#let inter = gst-lines(gst-items, false)
+#assert.eq(intra.at(0).taxable, 1055100)
+#assert.eq((intra.at(0).cgst, intra.at(0).sgst, intra.at(0).igst), (26378, 26378, 0))
+#assert.eq((inter.at(0).cgst, inter.at(0).sgst, inter.at(0).igst), (0, 0, 52755))
+#assert.eq((intra.at(1).cgst, intra.at(1).sgst), (892800, 892800))
+#assert.eq(inter.at(1).igst, 1785600)
+// 100.10 at 5%: IGST 5.005 rounds to 5.01; CGST and SGST 2.5025 round to 2.50.
+#assert.eq(inter.at(2).igst, 501)
+#assert.eq((intra.at(2).cgst, intra.at(2).sgst), (250, 250))
+// Every line's total is its taxable value plus its tax.
+#for row in intra + inter {
+  assert.eq(row.total, row.taxable + row.cgst + row.sgst + row.igst)
+}
+#assert.eq(intra.at(0).description, "Rug")
+// Totals are sums of the lines, so they agree with every table.
+#let t = gst-totals(intra)
+#assert.eq(t.taxable, 1055100 + 9920000 + 10010 + 100000)
+#assert.eq(t.cgst, 26378 + 892800 + 250 + 9000)
+#assert.eq(t.cgst, t.sgst)
+#assert.eq(t.igst, 0)
+#assert.eq(t.tax, t.cgst + t.sgst)
+#assert.eq(t.total, t.taxable + t.tax)
+#assert.eq(t.total, intra.map(row => row.total).sum())
+#let t = gst-totals(inter)
+#assert.eq(t.igst, 52755 + 1785600 + 501 + 18000)
+#assert.eq(t.total, t.taxable + t.igst)
+#assert.eq(gst-totals(()).total, 0)
+// Groups by HSN/SAC and rate, in order of first appearance.
+#let g = gst-groups(intra)
+#assert.eq(g.map(row => row.hsn), ("5702", "9401", "9987"))
+#assert.eq(g.at(1).taxable, 9920000 + 100000)
+#assert.eq(g.at(1).cgst, 892800 + 9000)
+#assert.eq(g.map(row => row.taxable).sum(), gst-totals(intra).taxable)
+// A valid GSTIN passes (a wrong one stops the compile with a message).
+#check-gstin((name: "Acme", state: "Maharashtra", gstin: "27AAACA0000A1ZY"))
+#check-gstin((name: "Walk-in customer", state: "Karnataka", gstin: none))
+#check-gstin((name: "No GSTIN key", state: "Karnataka"))
+#assert.eq(type(table-head([A], [B])), content)
+
 // Drawn glyph-free marks: these render, and check.sh confirms the PDF embeds
 // only Noto Sans.
 #assert.eq(type(tick), content)

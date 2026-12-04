@@ -74,8 +74,6 @@
 #assert(received-now > 0, message: "the amount received must be more than zero")
 #let balance = invoice-total - received-before - received-now
 
-#let money(paise) = inr(paise / 100)
-
 // ---------------------------------------------------------------------------
 // Layout
 

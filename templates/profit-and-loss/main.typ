@@ -4,10 +4,11 @@
 // each part of the statement. The layout after them only reads these values,
 // so you should not need to edit it. All names and numbers here are made up.
 //
-// Each line is ("Label", this period, previous period), in rupees. To print
-// a single column, set `previous: none` in the statement block; the third
-// number on each line is then ignored and can be left out. Enter a figure
-// that reduces its section as a negative number, as closing stock is below.
+// Each line is ("Label", this period, previous period), in rupees; every
+// line needs both figures. To print a single column, set `previous: none`
+// in the statement block; the third number on each line is then ignored and
+// can be left out. Enter a figure that reduces its section as a negative
+// number, as closing stock is below.
 //
 // Worked out for you, with margins as a percentage of revenue:
 //   Gross profit       = revenue − cost of goods sold
@@ -111,10 +112,16 @@
       type(row) == array and row.len() in (2, 3) and type(row.at(0)) == str,
       message: name + ": each line is (\"Label\", this period, previous period)",
     )
+    assert(
+      not has-previous or row.len() == 3,
+      message: name + ": line \"" + row.at(0) + "\" has no previous-period figure; "
+        + "write (\"" + row.at(0) + "\", this period, previous period), "
+        + "or set previous: none in the statement block",
+    )
     (
       label: row.at(0),
       now: to-paise(row.at(1)),
-      before: if has-previous { to-paise(row.at(2, default: 0)) } else { 0 },
+      before: if has-previous { to-paise(row.at(2)) } else { 0 },
     )
   })
   (
@@ -142,8 +149,6 @@
   before: ebitda.before + other-income.before - depreciation.before - finance-costs.before,
 )
 #let profit-after-tax = combine(profit-before-tax, tax, (x, y) => x - y)
-
-#let money(paise) = inr(paise / 100)
 
 // A share of revenue as a percentage with one decimal place, e.g. "38.7%".
 #let margin(result, period) = {

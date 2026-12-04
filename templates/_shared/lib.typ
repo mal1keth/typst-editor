@@ -137,6 +137,14 @@
   sign + parts.join(" and ") + " Only"
 }
 
+// An amount kept in whole paise (an integer), printed with inr():
+//   money(6856300) -> "₹68,563.00"
+#let money(paise) = inr(paise / 100)
+
+// A rate in per cent, without a trailing ".0": percent(18) -> "18%",
+// percent(2.5) -> "2.5%".
+#let percent(rate) = if rate == calc.floor(rate) { str(int(rate)) + "%" } else { str(rate) + "%" }
+
 // ---------------------------------------------------------------------------
 // GST state codes (the first two digits of a GSTIN)
 
@@ -190,6 +198,75 @@
     panic("unknown state or union territory \"" + name + "\"; write its full name, e.g. \"Maharashtra\" or \"Tamil Nadu\"")
   }
   code
+}
+
+// ---------------------------------------------------------------------------
+// GST
+
+// Stops the compile with a readable message when a party's GSTIN is set but
+// is not 15 characters or does not start with the code of its state.
+// A party without a GSTIN (none, or no `gstin` key) passes.
+//   #check-gstin(seller)
+#let check-gstin(p) = {
+  let gstin = p.at("gstin", default: none)
+  if gstin != none {
+    assert(gstin.len() == 15, message: p.name + ": a GSTIN has 15 characters")
+    assert(
+      gstin.slice(0, 2) == state-code(p.state),
+      message: p.name + ": GSTIN " + gstin + " does not start with the code of " + p.state,
+    )
+  }
+}
+
+// GST on each item line, in whole paise. Each item needs qty, rate (per
+// unit, in rupees, before GST) and gst (the rate in %); other keys are kept.
+// Adds to each item:
+//   taxable  qty × rate
+//   cgst, sgst  half the rate each, when `intra-state` (else 0)
+//   igst     the full rate, when not `intra-state` (else 0)
+//   total    taxable + cgst + sgst + igst
+// Tax is rounded per line, half away from zero, so CGST and SGST are always
+// equal and every total built from these lines agrees with them.
+//   #let lines = gst-lines(items, state-code(seller.state) == state-code(place-of-supply))
+#let gst-lines(items, intra-state) = items.map(item => {
+  let taxable = to-paise(item.qty * item.rate)
+  let tax = if intra-state {
+    let half = to-paise(taxable / 100 * item.gst / 200)
+    (cgst: half, sgst: half, igst: 0)
+  } else {
+    (cgst: 0, sgst: 0, igst: to-paise(taxable / 100 * item.gst / 100))
+  }
+  (..item, taxable: taxable, ..tax, total: taxable + tax.cgst + tax.sgst + tax.igst)
+})
+
+// Sums of gst-lines() rows, in paise: taxable, cgst, sgst, igst, tax (all
+// three taxes) and total (taxable + tax).
+#let gst-totals(lines) = {
+  let sum(field) = lines.map(row => row.at(field)).sum(default: 0)
+  let tax = sum("cgst") + sum("sgst") + sum("igst")
+  (
+    taxable: sum("taxable"),
+    cgst: sum("cgst"),
+    sgst: sum("sgst"),
+    igst: sum("igst"),
+    tax: tax,
+    total: sum("taxable") + tax,
+  )
+}
+
+// gst-lines() rows grouped by HSN/SAC code (key `hsn`) and GST rate, in order
+// of first appearance: one (hsn, gst, taxable, cgst, sgst, igst) per group.
+#let gst-groups(lines) = {
+  let groups = (:)
+  for row in lines {
+    let key = row.hsn + " " + str(row.gst)
+    let group = groups.at(key, default: (hsn: row.hsn, gst: row.gst, taxable: 0, cgst: 0, sgst: 0, igst: 0))
+    for field in ("taxable", "cgst", "sgst", "igst") {
+      group.insert(field, group.at(field) + row.at(field))
+    }
+    groups.insert(key, group)
+  }
+  groups.values()
 }
 
 // ---------------------------------------------------------------------------
@@ -294,6 +371,10 @@
     ..parties.map(p => block(breakable: false, one(p))),
   ))
 }
+
+// A table header row in bold:
+//   table(columns: 2, table-head([Item], [Amount]), ...)
+#let table-head(..cells) = table.header(..cells.pos().map(strong))
 
 // A tick drawn with lines, sized to the text and in the text colour. The
 // bundled font has no ✓ glyph, so templates use this instead.
