@@ -97,18 +97,18 @@ export function HistoryView({ projectId, selectedFile, fileFilter: externalFileF
   }, []);
 
   return (
-    <div className="flex h-full flex-col bg-gray-950">
+    <div className="flex h-full flex-col bg-ground">
       {/* Header */}
-      <div className="flex items-center justify-between border-b border-gray-800 bg-gray-900 px-4 py-2">
+      <div className="flex items-center justify-between border-b border-hairline bg-surface px-4 py-2">
         <div className="flex items-center gap-3">
           <button
             onClick={onClose}
-            className="text-sm text-gray-400 hover:text-gray-200"
+            className="text-sm text-muted hover:text-ink"
           >
             &larr; Back to Editor
           </button>
-          <span className="text-gray-600">|</span>
-          <h2 className="text-sm font-medium text-gray-200">Edit History</h2>
+          <span className="text-subtle">|</span>
+          <h2 className="text-sm font-medium text-ink">Edit History</h2>
         </div>
       </div>
 
@@ -122,7 +122,7 @@ export function HistoryView({ projectId, selectedFile, fileFilter: externalFileF
             unifiedDiff={selectedDiff?.unifiedDiff ?? null}
           />
         </Panel>
-        <PanelResizeHandle className="w-1 bg-gray-800 transition-colors hover:bg-blue-600" />
+        <PanelResizeHandle className="w-1 bg-hairline transition-colors hover:bg-control" />
 
         {/* Right: Timeline */}
         <Panel id="history-timeline" order={2} defaultSize={35} minSize={20} maxSize={50}>

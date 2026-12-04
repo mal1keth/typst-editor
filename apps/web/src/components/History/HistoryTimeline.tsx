@@ -29,21 +29,21 @@ function timeAgo(dateStr: string): string {
 function sourceLabel(source: string): { text: string; className: string } {
   switch (source) {
     case "github_pull":
-      return { text: "GitHub Pull", className: "bg-purple-900/50 text-purple-300" };
+      return { text: "GitHub Pull", className: "bg-raised text-muted" };
     case "file_create":
-      return { text: "New File", className: "bg-green-900/50 text-green-300" };
+      return { text: "New File", className: "bg-diff-add text-success" };
     case "file_delete":
-      return { text: "Deleted", className: "bg-red-900/50 text-red-300" };
+      return { text: "Deleted", className: "bg-diff-remove text-danger" };
     default:
-      return { text: "Edit", className: "bg-gray-800 text-gray-400" };
+      return { text: "Edit", className: "bg-raised text-muted" };
   }
 }
 
 function diffTypeIcon(diffType: string) {
   switch (diffType) {
-    case "create": return { char: "+", className: "text-green-400" };
-    case "delete": return { char: "−", className: "text-red-400" };
-    default: return { char: "~", className: "text-blue-400" };
+    case "create": return { char: "+", className: "text-success" };
+    case "delete": return { char: "−", className: "text-danger" };
+    default: return { char: "~", className: "text-accent" };
   }
 }
 
@@ -73,16 +73,16 @@ export const HistoryTimeline = memo(function HistoryTimeline({
   }, [groups]);
 
   return (
-    <div className="flex h-full flex-col bg-gray-900">
-      <div className="border-b border-gray-800 px-3 py-2">
-        <span className="text-xs font-medium text-gray-400">
+    <div className="flex h-full flex-col bg-surface">
+      <div className="border-b border-hairline px-3 py-2">
+        <span className="text-xs font-medium text-muted">
           {fileFilter ? (
             <>
-              History for <span className="text-gray-200">{fileFilter}</span>
+              History for <span className="text-ink">{fileFilter}</span>
               {onClearFileFilter && (
                 <button
                   onClick={onClearFileFilter}
-                  className="ml-2 text-blue-400 hover:text-blue-300"
+                  className="ml-2 text-accent hover:underline"
                 >
                   Show all
                 </button>
@@ -95,18 +95,18 @@ export const HistoryTimeline = memo(function HistoryTimeline({
       </div>
       <div className="flex-1 overflow-y-auto">
         {loading && (
-          <div className="flex items-center justify-center py-8 text-sm text-gray-500">
+          <div className="flex items-center justify-center py-8 text-sm text-muted">
             Loading history...
           </div>
         )}
         {!loading && groups.length === 0 && (
-          <div className="flex items-center justify-center py-8 text-sm text-gray-500">
+          <div className="flex items-center justify-center py-8 text-sm text-muted">
             No edit history yet
           </div>
         )}
         {dayGroups.map(([day, entries]) => (
           <div key={day}>
-            <div className="sticky top-0 z-10 bg-gray-900/95 px-3 py-1.5 text-[10px] font-medium uppercase tracking-wider text-gray-500 backdrop-blur-sm border-b border-gray-800/50">
+            <div className="sticky top-0 z-10 bg-surface px-3 py-1.5 text-[10px] font-medium uppercase tracking-wider text-muted border-b border-hairline">
               {day}
             </div>
             {entries.map((group) => {
@@ -116,8 +116,8 @@ export const HistoryTimeline = memo(function HistoryTimeline({
               return (
                 <div
                   key={group.groupId}
-                  className={`cursor-pointer border-b border-gray-800/50 px-3 py-2 transition-colors ${
-                    isSelected ? "bg-blue-900/20" : "hover:bg-gray-800/50"
+                  className={`cursor-pointer border-b border-hairline px-3 py-2 transition-colors ${
+                    isSelected ? "bg-selection" : "hover:bg-ink/[.06]"
                   }`}
                   onClick={() => onSelectGroup(group.groupId)}
                 >
@@ -130,14 +130,14 @@ export const HistoryTimeline = memo(function HistoryTimeline({
                         className="h-5 w-5 flex-shrink-0 rounded-full"
                       />
                     ) : (
-                      <div className="flex h-5 w-5 flex-shrink-0 items-center justify-center rounded-full bg-gray-700 text-[10px] font-medium text-gray-300">
+                      <div className="flex h-5 w-5 flex-shrink-0 items-center justify-center rounded-full bg-raised text-[10px] font-medium text-ink">
                         {group.displayName.charAt(0).toUpperCase()}
                       </div>
                     )}
-                    <span className="flex-1 truncate text-sm text-gray-200">
+                    <span className="flex-1 truncate text-sm text-ink">
                       {group.displayName}
                     </span>
-                    <span className="flex-shrink-0 text-[10px] text-gray-500">
+                    <span className="flex-shrink-0 text-[10px] text-muted">
                       {timeAgo(group.lastEditAt || group.createdAt)}
                     </span>
                   </div>
@@ -148,7 +148,7 @@ export const HistoryTimeline = memo(function HistoryTimeline({
                       {badge.text}
                     </span>
                     {group.summary && (
-                      <span className="truncate text-xs text-gray-400">{group.summary}</span>
+                      <span className="truncate text-xs text-muted">{group.summary}</span>
                     )}
                   </div>
 
@@ -159,7 +159,7 @@ export const HistoryTimeline = memo(function HistoryTimeline({
                       return (
                         <span
                           key={f.path}
-                          className="flex items-center gap-1 text-[11px] text-gray-500"
+                          className="flex items-center gap-1 text-[11px] text-muted"
                         >
                           <span className={`font-mono text-[10px] ${icon.className}`}>{icon.char}</span>
                           <span>{f.path.split("/").pop()}</span>
@@ -167,7 +167,7 @@ export const HistoryTimeline = memo(function HistoryTimeline({
                       );
                     })}
                     {group.changedFiles.length > 6 && (
-                      <span className="text-[10px] text-gray-600">
+                      <span className="text-[10px] text-subtle">
                         +{group.changedFiles.length - 6} more
                       </span>
                     )}
