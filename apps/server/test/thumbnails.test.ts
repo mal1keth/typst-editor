@@ -1,4 +1,5 @@
 import { describe, it, expect, beforeAll, beforeEach, afterEach, vi } from "vitest";
+import { execFile } from "node:child_process";
 import {
   chmodSync,
   existsSync,
@@ -30,12 +31,18 @@ import {
 } from "../src/lib/thumbnails.js";
 import { authCookie, createProject, createUser } from "./helpers.js";
 
+// execFile still runs for real; the spy only lets tests read its options.
+vi.mock("node:child_process", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:child_process")>();
+  return { ...actual, execFile: vi.fn(actual.execFile) };
+});
+
 const FIXTURES = join(dirname(fileURLToPath(import.meta.url)), "fixtures/templates");
 
 /**
  * A stand-in for the Typst CLI: appends `{cwd, args, env}` as one JSON line to
- * $FAKE_TYPST_LOG (env: the package directories it was given, and what those
- * held), then either fails like a compile error (when $FAKE_TYPST_FAIL is
+ * $FAKE_TYPST_LOG (env: the package directories it was given, what those
+ * held, and its proxy variables), then either fails like a compile error (when $FAKE_TYPST_FAIL is
  * set) or writes to its last argument: a few bytes, or $FAKE_TYPST_BIG bytes.
  */
 const FAKE_TYPST = `#!/usr/bin/env node
@@ -45,6 +52,10 @@ const env = {
   packagePath: process.env.TYPST_PACKAGE_PATH ?? null,
   packageCachePath: process.env.TYPST_PACKAGE_CACHE_PATH ?? null,
   packagePathEntries: dirState(process.env.TYPST_PACKAGE_PATH),
+  proxy: Object.fromEntries(
+    ["HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "NO_PROXY", "https_proxy", "http_proxy", "all_proxy", "no_proxy"]
+      .map((name) => [name, process.env[name] ?? null]),
+  ),
 };
 fs.appendFileSync(process.env.FAKE_TYPST_LOG, JSON.stringify({ cwd: process.cwd(), args: process.argv.slice(2), env }) + "\\n");
 if (process.env.FAKE_TYPST_FAIL) {
@@ -66,7 +77,12 @@ let n = 0;
 interface Call {
   cwd: string;
   args: string[];
-  env: { packagePath: string | null; packageCachePath: string | null; packagePathEntries: string[] | null };
+  env: {
+    packagePath: string | null;
+    packageCachePath: string | null;
+    packagePathEntries: string[] | null;
+    proxy: Record<string, string | null>;
+  };
 }
 
 function calls(): Call[] {
@@ -225,11 +241,81 @@ describe("renderThumbnail", () => {
 
   it("blocks Typst package loading: both package paths point at one existing, empty directory", async () => {
     const { slug } = await makeTemplate();
+    const packageDir = join(dirname(thumbnailFile(slug)), ".typst-packages");
+    // Left over from an earlier render: removed before the child runs.
+    mkdirSync(join(packageDir, "preview", "x", "0.1.0"), { recursive: true });
+    writeFileSync(join(packageDir, "preview", "x", "0.1.0", "lib.typ"), "#let x = 1");
+
     expect(await renderThumbnail(slug)).toBe(true);
 
     const { env } = calls()[0];
-    const packageDir = join(dirname(thumbnailFile(slug)), ".typst-packages");
-    expect(env).toEqual({ packagePath: packageDir, packageCachePath: packageDir, packagePathEntries: [] });
+    expect(env.packagePath).toBe(packageDir);
+    expect(env.packageCachePath).toBe(packageDir);
+    expect(env.packagePathEntries).toEqual([]);
+  });
+
+  it("denies the child network access through proxy variables", async () => {
+    const { slug } = await makeTemplate();
+    vi.stubEnv("NO_PROXY", "*");
+    vi.stubEnv("no_proxy", "*");
+    expect(await renderThumbnail(slug)).toBe(true);
+
+    const closedPort = "http://127.0.0.1:9";
+    expect(calls()[0].env.proxy).toEqual({
+      HTTPS_PROXY: closedPort,
+      HTTP_PROXY: closedPort,
+      ALL_PROXY: closedPort,
+      https_proxy: closedPort,
+      http_proxy: closedPort,
+      all_proxy: closedPort,
+      NO_PROXY: "",
+      no_proxy: "",
+    });
+  });
+
+  it("runs the compiler with a 20 s timeout and SIGKILL", async () => {
+    const { slug } = await makeTemplate();
+    vi.mocked(execFile).mockClear();
+    expect(await renderThumbnail(slug)).toBe(true);
+
+    expect(execFile).toHaveBeenCalledTimes(1);
+    const options = vi.mocked(execFile).mock.calls[0][2] as { timeout?: number; killSignal?: string };
+    expect(options.timeout).toBe(20_000);
+    expect(options.killSignal).toBe("SIGKILL");
+  });
+
+  const packageImports: Array<[string, Record<string, string>]> = [
+    ["main.typ", { "main.typ": '#import "@preview/x:0.1.0": *\n= Hi' }],
+    [
+      "an included .typ in a subfolder",
+      { "main.typ": '#include "parts/body.typ"', "parts/body.typ": '#import "@preview/x:0.1.0": thing' },
+    ],
+  ];
+  for (const [where, files] of packageImports) {
+    it(`a package import in ${where} fails the render without running the compiler`, async () => {
+      const { slug } = await makeTemplate({ files });
+      mkdirSync(dirname(thumbnailFile(slug)), { recursive: true });
+      writeFileSync(thumbnailFile(slug), "previous png");
+      vi.mocked(execFile).mockClear();
+
+      expect(await renderThumbnail(slug)).toBe(false);
+
+      expect(execFile).not.toHaveBeenCalled();
+      expect(calls()).toEqual([]);
+      expect(readFileSync(thumbnailFile(slug), "utf-8")).toBe("previous png");
+      expect(thumbnailsDirEntries()).toEqual([`${slug}.png`]);
+      expect(warn).toHaveBeenCalledTimes(1);
+      expect(String(warn.mock.calls[0][0])).toContain("template imports a Typst package");
+    });
+  }
+
+  it("does not scan .typ files over 1 MB or other file types", async () => {
+    const big = `// ${"x".repeat(1024 * 1024)}\n#import "@preview/x:0.1.0": *`;
+    const { slug } = await makeTemplate({
+      files: { "main.typ": "= Hi", "big.typ": big, "notes.txt": '#import "@preview/x:0.1.0"' },
+    });
+    expect(await renderThumbnail(slug)).toBe(true);
+    expect(calls()).toHaveLength(1);
   });
 
   it("MAX_THUMBNAIL_BYTES is 2 MiB", () => {

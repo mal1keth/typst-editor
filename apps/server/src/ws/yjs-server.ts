@@ -45,9 +45,23 @@ function isGuestOwned(projectId: string): boolean {
 }
 
 /**
+ * The owner answer cached when a document is opened. If the lookup fails it
+ * assumes "guest", which fails safe: an oversized save re-checks the owner.
+ */
+function initialOwnerIsGuest(projectId: string): boolean {
+  try {
+    return isGuestOwned(projectId);
+  } catch (err) {
+    console.error(`Yjs: owner lookup failed for project ${projectId}; assuming a guest owner:`, err);
+    return true;
+  }
+}
+
+/**
  * Whether `content` is over the guest file-size cap for this document's
  * project. The owner is looked up when the document is opened; a guest owner
  * can become a real user on sign-in, so a cached "guest" is re-checked here.
+ * Throws if that re-check fails (the cached answer is then left as it was).
  */
 function overGuestFileCap(state: DocState, content: string): boolean {
   if (!state.ownerIsGuest) return false;
@@ -106,7 +120,7 @@ function getOrCreateDoc(projectId: string, filePath: string): DocState {
       gcTimer: null,
       recentEditors: new Map(),
       previousContent: content ?? "",
-      ownerIsGuest: isGuestOwned(projectId),
+      ownerIsGuest: initialOwnerIsGuest(projectId),
     };
 
     // Track changes
@@ -141,7 +155,20 @@ function persistDoc(state: DocState) {
   const newContent = ytext.toString();
   const oldContent = state.previousContent;
 
-  if (overGuestFileCap(state, newContent)) {
+  let overCap: boolean;
+  try {
+    overCap = overGuestFileCap(state, newContent);
+  } catch (err) {
+    // Runs in a timer: never throw. Skip this save and leave the document
+    // dirty, so the next persist (a later edit, or the GC) tries again.
+    console.error(
+      `Yjs: owner lookup failed; not saving ${state.filePath} in project ${state.projectId} this time:`,
+      err,
+    );
+    return;
+  }
+
+  if (overCap) {
     // Not written. Clear dirty so the GC's final persist does not retry it.
     state.dirty = false;
     console.warn(

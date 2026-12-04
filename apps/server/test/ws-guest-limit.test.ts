@@ -65,6 +65,14 @@ function withTimeout<T>(p: Promise<T>, ms: number, label: string): Promise<T> {
   ]);
 }
 
+async function waitUntil(check: () => boolean, label: string): Promise<void> {
+  const deadline = Date.now() + SAVE_WAIT_MS;
+  while (!check()) {
+    if (Date.now() > deadline) throw new Error(`timeout: ${label}`);
+    await new Promise((r) => setTimeout(r, 100));
+  }
+}
+
 async function waitForFile(projectId: string, expected: string): Promise<void> {
   const deadline = Date.now() + SAVE_WAIT_MS;
   while (readProjectFile(projectId, "main.typ") !== expected) {
@@ -108,16 +116,18 @@ describe("guest file-size cap on websocket saves", () => {
     const viewer = connect(projectId, cookie);
     await withTimeout(Promise.all([editor.synced, viewer.synced]), 5000, "sync");
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
-
-    insert(editor, "y");
-    const closes = await withTimeout(Promise.all([editor.closed, viewer.closed]), SAVE_WAIT_MS, "close");
-    for (const close of closes) {
-      expect(close).toEqual({ code: 1009, reason: TOO_LARGE_REASON });
+    try {
+      insert(editor, "y");
+      const closes = await withTimeout(Promise.all([editor.closed, viewer.closed]), SAVE_WAIT_MS, "close");
+      for (const close of closes) {
+        expect(close).toEqual({ code: 1009, reason: TOO_LARGE_REASON });
+      }
+      expect(readProjectFile(projectId, "main.typ")).toBe(AT_CAP_MULTIBYTE);
+      const logged = warn.mock.calls.filter((args) => String(args[0]).includes(projectId));
+      expect(logged).toHaveLength(1);
+    } finally {
+      warn.mockRestore();
     }
-    expect(readProjectFile(projectId, "main.typ")).toBe(AT_CAP_MULTIBYTE);
-    const logged = warn.mock.calls.filter((args) => String(args[0]).includes(projectId));
-    expect(logged).toHaveLength(1);
-    warn.mockRestore();
   }, 20_000);
 
   it.concurrent("the same oversized content in a real user's project is saved", async () => {
@@ -144,4 +154,67 @@ describe("guest file-size cap on websocket saves", () => {
     await waitForFile(projectId, "y" + AT_CAP_MULTIBYTE);
     expect(c.ws.readyState).toBe(WebSocket.OPEN);
   }, 20_000);
+});
+
+// Sequential, after the concurrent block: each test makes the next owner
+// lookup (the only db.select in this path) throw, which must not be taken by
+// another test's lookup.
+describe("owner lookup failures", () => {
+  function failNextOwnerLookup() {
+    return vi.spyOn(db, "select").mockImplementationOnce(() => {
+      throw new Error("database is locked");
+    });
+  }
+
+  it("a failed lookup at open still syncs the client, and saves go on", async () => {
+    const user = await createUser();
+    const projectId = await createProject(user, { "main.typ": AT_CAP_MULTIBYTE });
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    const select = failNextOwnerLookup();
+    try {
+      const c = connect(projectId, await authCookie(user));
+      await withTimeout(c.synced, 5000, "sync");
+      expect(c.doc.getText("content").toString()).toBe(AT_CAP_MULTIBYTE);
+      expect(error).toHaveBeenCalledTimes(1);
+      expect(String(error.mock.calls[0][0])).toContain(projectId);
+
+      // Assumed a guest; the oversized save re-checks and finds a real owner.
+      insert(c, "y");
+      await waitForFile(projectId, "y" + AT_CAP_MULTIBYTE);
+      expect(c.ws.readyState).toBe(WebSocket.OPEN);
+      expect(error).toHaveBeenCalledTimes(1);
+    } finally {
+      select.mockRestore();
+      error.mockRestore();
+    }
+  }, 20_000);
+
+  it("a failed lookup at save skips that save without closing, and the next save writes", async () => {
+    const guest = await createGuest();
+    const user = await createUser();
+    const projectId = await createProject(guest, { "main.typ": AT_CAP_MULTIBYTE });
+    const c = connect(projectId, await authCookie(guest));
+    await withTimeout(c.synced, 5000, "sync");
+    // Claimed while open, so the oversized save must re-check the owner.
+    await db.update(schema.projects).set({ ownerId: user }).where(eq(schema.projects.id, projectId));
+
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    const select = failNextOwnerLookup();
+    try {
+      insert(c, "y");
+      await waitUntil(() => error.mock.calls.length > 0, "failed save logged");
+      expect(error).toHaveBeenCalledTimes(1);
+      expect(String(error.mock.calls[0][0])).toContain(projectId);
+      expect(readProjectFile(projectId, "main.typ")).toBe(AT_CAP_MULTIBYTE);
+      expect(c.ws.readyState).toBe(WebSocket.OPEN);
+
+      insert(c, "z");
+      await waitForFile(projectId, "zy" + AT_CAP_MULTIBYTE);
+      expect(c.ws.readyState).toBe(WebSocket.OPEN);
+      expect(error).toHaveBeenCalledTimes(1);
+    } finally {
+      select.mockRestore();
+      error.mockRestore();
+    }
+  }, 30_000);
 });
