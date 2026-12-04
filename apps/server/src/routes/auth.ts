@@ -1,10 +1,24 @@
-import { Hono } from "hono";
+import { Hono, type Context } from "hono";
 import { setCookie, getCookie, deleteCookie } from "hono/cookie";
 import { nanoid } from "nanoid";
 import { db, schema } from "../db/index.js";
 import { eq, and } from "drizzle-orm";
-import { signToken } from "../lib/jwt.js";
-import { requireAuth } from "../middleware/auth.js";
+import { timingSafeEqual } from "node:crypto";
+import { signToken, signConnectToken, verifyConnectToken } from "../lib/jwt.js";
+import { setAuthCookie } from "../lib/auth-cookie.js";
+import { claimFromRequest, clearClaimedCookie } from "../lib/claim.js";
+import { createGuestUser, issueGuestSession } from "../lib/guest.js";
+import { handOverTemplates, isTemplateOwnerLogin } from "../lib/templates.js";
+import { findSessionUser, requireAuth, type SessionUser } from "../middleware/auth.js";
+import { forbidGuest } from "../middleware/guest.js";
+import { requireSameOrigin } from "../middleware/same-origin.js";
+import {
+  guestCreateLimitResponse,
+  hitGuestCreateLimit,
+  loginRateLimit,
+  registerRateLimit,
+  setPasswordRateLimit,
+} from "../middleware/rate-limit.js";
 import {
   hashPassword,
   verifyPassword,
@@ -13,8 +27,6 @@ import {
 
 const GITHUB_CLIENT_ID = process.env.GITHUB_CLIENT_ID || "";
 const GITHUB_CLIENT_SECRET = process.env.GITHUB_CLIENT_SECRET || "";
-const GOOGLE_CLIENT_ID = process.env.GOOGLE_CLIENT_ID || "";
-const GOOGLE_CLIENT_SECRET = process.env.GOOGLE_CLIENT_SECRET || "";
 const BASE_URL = process.env.BASE_URL || "http://localhost:5173";
 
 const auth = new Hono();
@@ -66,19 +78,12 @@ async function upsertUser(opts: {
   return userId;
 }
 
-function setAuthCookie(c: any, jwt: string) {
-  setCookie(c, "token", jwt, {
-    httpOnly: true,
-    secure: process.env.NODE_ENV === "production",
-    sameSite: "Lax",
-    maxAge: 7 * 24 * 60 * 60,
-    path: "/",
-  });
-}
-
 // --- Email/Password Auth ---
 
-auth.post("/register", async (c) => {
+// Same-origin first: a refused cross-site request is not charged to the rate
+// limit. A login CSRF would also move the visitor's guest documents into the
+// attacker's account (claimFromRequest).
+auth.post("/register", requireSameOrigin, registerRateLimit, async (c) => {
   const body = await c.req.json<{
     email: string;
     password: string;
@@ -131,12 +136,13 @@ auth.post("/register", async (c) => {
     passwordHash: hashedPw,
   });
 
+  await claimFromRequest(c, userId);
   const jwt = await signToken({ userId });
   setAuthCookie(c, jwt);
   return c.json({ ok: true, userId }, 201);
 });
 
-auth.post("/login", async (c) => {
+auth.post("/login", requireSameOrigin, loginRateLimit, async (c) => {
   const body = await c.req.json<{ email: string; password: string }>();
 
   if (!body.email?.trim() || !body.password) {
@@ -159,6 +165,7 @@ auth.post("/login", async (c) => {
     return c.json({ error: "Invalid email or password" }, 401);
   }
 
+  await claimFromRequest(c, user.id);
   const jwt = await signToken({
     userId: user.id,
     githubLogin: user.githubLogin || undefined,
@@ -167,7 +174,7 @@ auth.post("/login", async (c) => {
   return c.json({ ok: true });
 });
 
-auth.post("/set-password", requireAuth, async (c) => {
+auth.post("/set-password", setPasswordRateLimit, requireAuth, forbidGuest, async (c) => {
   const { userId } = c.get("user");
   const body = await c.req.json<{
     password: string;
@@ -209,18 +216,44 @@ auth.post("/set-password", requireAuth, async (c) => {
 
 // --- GitHub OAuth ---
 
-auth.get("/github", (c) => {
-  // Clear stale connect cookie to prevent accidental linking
-  deleteCookie(c, "connect_github_user_id");
+const OAUTH_STATE_COOKIE = "oauth_state";
+// Holds a signed, short-lived connect token (see signConnectToken).
+const CONNECT_COOKIE = "connect_github";
+// Pre-fix cookie that held a bare user ID. Never trusted; a request that
+// still carries it is rejected by the callback.
+const LEGACY_CONNECT_COOKIE = "connect_github_user_id";
+const OAUTH_COOKIE_MAX_AGE = 600;
 
-  const state = nanoid();
-  setCookie(c, "oauth_state", state, {
+function setOAuthCookie(c: Context, name: string, value: string) {
+  setCookie(c, name, value, {
     httpOnly: true,
     secure: process.env.NODE_ENV === "production",
     sameSite: "Lax",
-    maxAge: 600,
+    maxAge: OAUTH_COOKIE_MAX_AGE,
     path: "/",
   });
+}
+
+function clearOAuthCookies(c: Context) {
+  deleteCookie(c, OAUTH_STATE_COOKIE, { path: "/" });
+  deleteCookie(c, CONNECT_COOKIE, { path: "/" });
+  deleteCookie(c, LEGACY_CONNECT_COOKIE, { path: "/" });
+}
+
+function safeEqual(a: string, b: string): boolean {
+  const ab = Buffer.from(a, "utf8");
+  const bb = Buffer.from(b, "utf8");
+  if (ab.length !== bb.length) return false;
+  return timingSafeEqual(ab, bb);
+}
+
+auth.get("/github", (c) => {
+  // Clear stale connect cookies to prevent accidental linking
+  deleteCookie(c, CONNECT_COOKIE, { path: "/" });
+  deleteCookie(c, LEGACY_CONNECT_COOKIE, { path: "/" });
+
+  const state = nanoid();
+  setOAuthCookie(c, OAUTH_STATE_COOKIE, state);
 
   const params = new URLSearchParams({
     client_id: GITHUB_CLIENT_ID,
@@ -233,25 +266,13 @@ auth.get("/github", (c) => {
 });
 
 // Connect GitHub to existing account (authenticated user)
-auth.get("/connect-github", requireAuth, (c) => {
+auth.get("/connect-github", requireAuth, forbidGuest, async (c) => {
   const { userId } = c.get("user");
 
-  setCookie(c, "connect_github_user_id", userId, {
-    httpOnly: true,
-    secure: process.env.NODE_ENV === "production",
-    sameSite: "Lax",
-    maxAge: 600,
-    path: "/",
-  });
-
   const state = nanoid();
-  setCookie(c, "oauth_state", state, {
-    httpOnly: true,
-    secure: process.env.NODE_ENV === "production",
-    sameSite: "Lax",
-    maxAge: 600,
-    path: "/",
-  });
+  deleteCookie(c, LEGACY_CONNECT_COOKIE, { path: "/" });
+  setOAuthCookie(c, CONNECT_COOKIE, await signConnectToken(userId, state));
+  setOAuthCookie(c, OAUTH_STATE_COOKIE, state);
 
   const params = new URLSearchParams({
     client_id: GITHUB_CLIENT_ID,
@@ -263,13 +284,58 @@ auth.get("/connect-github", requireAuth, (c) => {
   return c.redirect(`https://github.com/login/oauth/authorize?${params}`);
 });
 
+/**
+ * When the configured template owner signs in with GitHub, templates still
+ * held by the system user move to them. A failure here never blocks sign-in.
+ */
+async function handOverTemplatesIfOwner(userId: string, githubLogin: string): Promise<void> {
+  if (!isTemplateOwnerLogin(githubLogin)) return;
+  try {
+    const moved = await handOverTemplates(userId);
+    if (moved > 0) console.log(`Templates: handed ${moved} template(s) to ${githubLogin}`);
+  } catch (err) {
+    console.error("Templates: hand-over failed", err);
+  }
+}
+
 auth.get("/github/callback", async (c) => {
   const code = c.req.query("code");
   const state = c.req.query("state");
 
   if (!code || !state) {
+    clearOAuthCookies(c);
     return c.json({ error: "Missing code or state" }, 400);
   }
+
+  // CSRF protection: the state must match the one we issued to this browser.
+  // Checked before the code is exchanged, so a bad request never reaches GitHub.
+  const expectedState = getCookie(c, OAUTH_STATE_COOKIE);
+  if (!expectedState || !safeEqual(state, expectedState)) {
+    clearOAuthCookies(c);
+    return c.json({ error: "Invalid OAuth state" }, 400);
+  }
+
+  // Connect-GitHub flow: the cookie must be a valid connect token bound to
+  // this same state. Anything else present in a connect cookie is an invalid
+  // request, never a silent fall-through to a normal login.
+  let connectUserId: string | null = null;
+  const connectCookie = getCookie(c, CONNECT_COOKIE);
+  const legacyConnectCookie = getCookie(c, LEGACY_CONNECT_COOKIE);
+  if (legacyConnectCookie !== undefined) {
+    clearOAuthCookies(c);
+    return c.json({ error: "Invalid connect request" }, 400);
+  }
+  if (connectCookie !== undefined) {
+    const connect = await verifyConnectToken(connectCookie);
+    if (!connect || !safeEqual(connect.state, state)) {
+      clearOAuthCookies(c);
+      return c.json({ error: "Invalid connect request" }, 400);
+    }
+    connectUserId = connect.userId;
+  }
+
+  // State is single-use.
+  clearOAuthCookies(c);
 
   const tokenRes = await fetch(
     "https://github.com/login/oauth/access_token",
@@ -306,13 +372,8 @@ auth.get("/github/callback", async (c) => {
     email: string | null;
   };
 
-  // Check if this is a "connect GitHub to existing account" flow
-  const connectUserId = getCookie(c, "connect_github_user_id");
-
+  // "Connect GitHub to existing account" flow (verified above)
   if (connectUserId) {
-    deleteCookie(c, "connect_github_user_id");
-    deleteCookie(c, "oauth_state");
-
     // Check if this GitHub account is already linked to a different user
     const existingGithubUser = await db.query.users.findFirst({
       where: and(
@@ -337,6 +398,9 @@ auth.get("/github/callback", async (c) => {
       })
       .where(eq(schema.users.id, connectUserId));
 
+    await handOverTemplatesIfOwner(connectUserId, githubUser.login);
+    await claimFromRequest(c, connectUserId);
+
     const jwt = await signToken({
       userId: connectUserId,
       githubLogin: githubUser.login,
@@ -357,9 +421,11 @@ auth.get("/github/callback", async (c) => {
     githubAccessToken: tokenData.access_token,
   });
 
+  await handOverTemplatesIfOwner(userId, githubUser.login);
+  await claimFromRequest(c, userId);
+
   const jwt = await signToken({ userId, githubLogin: githubUser.login });
   setAuthCookie(c, jwt);
-  deleteCookie(c, "oauth_state");
   return c.redirect("/");
 });
 
@@ -370,8 +436,11 @@ auth.get("/google/callback", async (c) => { ... });
 
 // --- Common ---
 
-auth.post("/logout", (c) => {
+// Same-origin only: a cross-site form could otherwise sign a guest out, and a
+// guest has no way back to their documents.
+auth.post("/logout", requireSameOrigin, (c) => {
   deleteCookie(c, "token");
+  clearClaimedCookie(c);
   return c.json({ ok: true });
 });
 
@@ -394,8 +463,19 @@ auth.get("/dev-login", async (c) => {
   return c.redirect("/");
 });
 
-auth.get("/me", requireAuth, async (c) => {
-  const { userId } = c.get("user");
+// A guest session slides: once its token is over a day old, /me issues a
+// fresh 30-day one, so a guest who keeps coming back stays signed in.
+const GUEST_REISSUE_AFTER_S = 24 * 60 * 60;
+
+async function slideGuestSession(c: Context, session: SessionUser): Promise<void> {
+  const { userId, isGuest, iat } = session;
+  if (isGuest && (iat === undefined || Date.now() / 1000 - iat > GUEST_REISSUE_AFTER_S)) {
+    await issueGuestSession(c, userId);
+  }
+}
+
+/** The body of GET /me (also returned by POST /guest), or null if the user is gone. */
+async function meBody(userId: string, isGuest: boolean) {
   const user = await db.query.users.findFirst({
     where: eq(schema.users.id, userId),
     columns: {
@@ -410,17 +490,45 @@ auth.get("/me", requireAuth, async (c) => {
       createdAt: true,
     },
   });
-
-  if (!user) {
-    return c.json({ error: "User not found" }, 404);
-  }
+  if (!user) return null;
 
   const { passwordHash, ...rest } = user;
-  return c.json({
+  return {
     ...rest,
     hasPassword: !!passwordHash,
     hasGithub: !!user.githubLogin,
-  });
+    isGuest,
+  };
+}
+
+auth.get("/me", requireAuth, async (c) => {
+  const session = c.get("user");
+  const body = await meBody(session.userId, session.isGuest);
+  if (!body) {
+    return c.json({ error: "User not found" }, 404);
+  }
+  await slideGuestSession(c, session);
+  return c.json(body);
+});
+
+// Start a guest session ("Start with a blank document"). A caller who is
+// already signed in (guest or not) keeps their session.
+auth.post("/guest", requireSameOrigin, async (c) => {
+  const session = await findSessionUser(c);
+  if (session) {
+    const body = await meBody(session.userId, session.isGuest);
+    if (body) {
+      await slideGuestSession(c, session);
+      return c.json(body, 200);
+    }
+  }
+
+  const limit = hitGuestCreateLimit(c);
+  if (!limit.ok) return guestCreateLimitResponse(c, limit.retryAfterSec);
+
+  const guestId = await createGuestUser();
+  await issueGuestSession(c, guestId);
+  return c.json(await meBody(guestId, true), 201);
 });
 
 export default auth;

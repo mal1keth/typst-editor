@@ -12,6 +12,7 @@ export const users = sqliteTable("users", {
   avatarUrl: text("avatar_url"),
   githubAccessToken: text("github_access_token"),
   passwordHash: text("password_hash"),
+  lastSeenAt: text("last_seen_at"),
   createdAt: text("created_at").default(sql`(datetime('now'))`),
   updatedAt: text("updated_at").default(sql`(datetime('now'))`),
 });
@@ -28,10 +29,20 @@ export const projects = sqliteTable(
     githubRepoFullName: text("github_repo_full_name"),
     githubBranch: text("github_branch").default("main"),
     githubLastSyncSha: text("github_last_sync_sha"),
+    isTemplate: integer("is_template", { mode: "boolean" }).notNull().default(false),
+    templateSlug: text("template_slug"),
+    templateCategory: text("template_category"),
+    templateDescription: text("template_description"),
+    templateOrder: integer("template_order"),
+    templateUpdated: text("template_updated"), // e.g. "2026-12"
+    copiedFromTemplate: text("copied_from_template"),
     createdAt: text("created_at").default(sql`(datetime('now'))`),
     updatedAt: text("updated_at").default(sql`(datetime('now'))`),
   },
-  (table) => [index("projects_owner_idx").on(table.ownerId)]
+  (table) => [
+    index("projects_owner_idx").on(table.ownerId),
+    uniqueIndex("projects_template_slug_idx").on(table.templateSlug),
+  ]
 );
 
 export const projectFiles = sqliteTable(

@@ -5,6 +5,9 @@ import wasm from "vite-plugin-wasm";
 import topLevelAwait from "vite-plugin-top-level-await";
 import path from "path";
 
+// Where the dev server proxies /api and /ws (override to run against another port).
+const apiTarget = process.env.VITE_API_TARGET || "http://localhost:3000";
+
 export default defineConfig({
   plugins: [react(), tailwindcss(), wasm(), topLevelAwait()],
   worker: {
@@ -23,9 +26,9 @@ export default defineConfig({
     port: 5173,
     host: true,
     proxy: {
-      "/api": "http://localhost:3000",
+      "/api": apiTarget,
       "/ws": {
-        target: "ws://localhost:3000",
+        target: apiTarget.replace(/^http/, "ws"),
         ws: true,
         // Suppress EPIPE errors when backend WS drops (e.g. server restart)
         configure: (proxy) => {

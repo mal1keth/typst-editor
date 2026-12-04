@@ -1,5 +1,7 @@
 import { memo } from "react";
 import type { CompilerDiagnostic } from "@/hooks/useTypstCompiler";
+import { Button, iconButtonClasses } from "@/components/ui/Button";
+import { cx } from "@/components/ui/cx";
 
 interface Props {
   diagnostics: CompilerDiagnostic[];
@@ -10,53 +12,52 @@ interface Props {
 
 export const CompilerOutputPanel = memo(function CompilerOutputPanel({ diagnostics, currentError, onClear, onClose }: Props) {
   return (
-    <div className="flex h-full flex-col bg-gray-900 border-t border-gray-800">
-      <div className="flex items-center justify-between px-3 py-2 border-b border-gray-800">
-        <span className="text-xs font-semibold uppercase tracking-wider text-gray-500">
-          Compiler Output
-        </span>
-        <div className="flex items-center gap-2">
-          <button
-            onClick={onClear}
-            className="text-xs text-gray-500 hover:text-gray-300"
-          >
+    <section aria-label="Compiler output" className="flex h-full flex-col bg-surface">
+      <div className="flex h-10 shrink-0 items-center justify-between border-b border-hairline pr-1 pl-3">
+        <h2 className="text-[13px] leading-5 font-medium text-ink">Compiler output</h2>
+        <div className="flex items-center gap-1">
+          <Button variant="ghost" onClick={onClear}>
             Clear
-          </button>
+          </Button>
           <button
+            type="button"
             onClick={onClose}
-            className="text-xs text-gray-500 hover:text-gray-300"
-            title="Close"
+            aria-label="Close compiler output"
+            className={iconButtonClasses()}
           >
-            &times;
+            <svg aria-hidden="true" viewBox="0 0 20 20" className="size-4" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round">
+              <path d="m5.5 5.5 9 9m0-9-9 9" />
+            </svg>
           </button>
         </div>
       </div>
-      <div className="flex-1 overflow-auto p-3 font-mono text-xs">
+      <div className="flex-1 overflow-auto p-3 font-mono text-[13px] leading-5 text-ink">
         {currentError && (
-          <div className="mb-2 rounded border border-red-500/30 bg-red-950/50 p-2 text-red-300">
-            <div className="mb-1 font-semibold text-red-400">Current Error:</div>
+          <div className="mb-2 rounded-control border border-danger/50 p-2">
+            <p className="mb-1 font-sans font-semibold text-danger">Error</p>
             <pre className="whitespace-pre-wrap">{currentError}</pre>
           </div>
         )}
         {diagnostics.length === 0 && !currentError && (
-          <span className="text-gray-500">No compiler output</span>
+          <p className="font-sans text-subtle">No compiler output</p>
         )}
         {diagnostics.map((d, i) => (
-          <div
-            key={`${d.timestamp}-${i}`}
-            className={`mb-1 rounded px-2 py-1 ${
-              d.severity === "error"
-                ? "text-red-300 bg-red-950/30"
-                : "text-yellow-300 bg-yellow-950/30"
-            }`}
-          >
-            <span className="mr-2 text-gray-500">
+          <div key={`${d.timestamp}-${i}`} className="mb-1 px-2 py-1">
+            <span className="nums mr-2 text-[12px] text-subtle">
               {new Date(d.timestamp).toLocaleTimeString()}
+            </span>
+            <span
+              className={cx(
+                "mr-2 font-sans font-semibold",
+                d.severity === "error" ? "text-danger" : "text-warning",
+              )}
+            >
+              {d.severity === "error" ? "Error" : "Warning"}
             </span>
             {d.message}
           </div>
         ))}
       </div>
-    </div>
+    </section>
   );
 });

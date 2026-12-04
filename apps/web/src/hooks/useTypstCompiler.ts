@@ -44,8 +44,29 @@ function getRenderer(version: string): Promise<TypstRenderer> {
 // ---------------------------------------------------------------------------
 // Web Worker client — compilation runs off the main thread
 // ---------------------------------------------------------------------------
+/** A compiler diagnostic as typst.ts reports it with `diagnostics: "full"`. */
+interface WorkerDiagnostic {
+  package: string;
+  path: string;
+  severity: string;
+  range: string;
+  message: string;
+}
+
+/** A reply from the compiler worker, minus its request id. */
+interface WorkerReply {
+  type: string;
+  success?: boolean;
+  result?: Uint8Array<ArrayBuffer> | null;
+  diagnostics?: WorkerDiagnostic[];
+  error?: string;
+}
+
 let workerInstance: Worker | null = null;
-let workerPending = new Map<number, { resolve: (v: any) => void; reject: (e: Error) => void }>();
+const workerPending = new Map<
+  number,
+  { resolve: (v: WorkerReply) => void; reject: (e: Error) => void }
+>();
 let workerNextId = 0;
 
 function getWorker(): Worker {
@@ -81,7 +102,7 @@ function getWorker(): Worker {
   return workerInstance;
 }
 
-function sendToWorker(msg: Record<string, any>, timeoutMs = 60000): Promise<any> {
+function sendToWorker(msg: Record<string, unknown>, timeoutMs = 60000): Promise<WorkerReply> {
   return new Promise((resolve, reject) => {
     const id = workerNextId++;
     const timer = setTimeout(() => {
@@ -121,6 +142,7 @@ export function useTypstCompiler(
   mainFilePath?: string,
   typingUntilRef?: { current: number },
   shareToken?: string,
+  templateSlug?: string,
 ) {
   const version = TYPST_VERSION.pkg;
   const [error, setError] = useState<string | null>(null);
@@ -204,6 +226,7 @@ export function useTypstCompiler(
           mainFilePath: mainFileRef.current,
           format: 0, // vector
           shareToken: shareToken || undefined,
+          templateSlug: templateSlug || undefined,
         });
 
         if (needsMount) needsMountRef.current = false;
@@ -230,7 +253,7 @@ export function useTypstCompiler(
 
           let newPages: PageInfo[] | null = null;
           await r.runWithSession(
-            { format: "vector" as any, artifactContent: result.result },
+            { format: "vector", artifactContent: result.result },
             async (session) => { newPages = session.retrievePagesInfo(); }
           );
 
@@ -256,7 +279,7 @@ export function useTypstCompiler(
           const diags = result.diagnostics ?? [];
           if (diags.length > 0) {
             const newDiags: CompilerDiagnostic[] = diags.map(
-              (d: any) => ({
+              (d) => ({
                 severity:
                   d.severity === "error"
                     ? ("error" as const)
@@ -270,12 +293,13 @@ export function useTypstCompiler(
 
           const errMsg =
             diags
-              .filter((d: any) => d.severity === "error")
-              .map((d: any) => `${d.path}:${d.range}: ${d.message}`)
+              .filter((d) => d.severity === "error")
+              .map((d) => `${d.path}:${d.range}: ${d.message}`)
               .join("\n") || "Compilation failed";
           setError(errMsg);
         }
-      } catch (e: any) {
+      } catch (err) {
+        const e = err as { message?: string } | null;
         const message = e?.message || String(e);
         if (message === "Compile timed out") {
           // Kill the stuck worker so the next compile starts fresh
@@ -324,6 +348,8 @@ export function useTypstCompiler(
 // ---------------------------------------------------------------------------
 // PDF export — reuses the worker's already-loaded VFS & compiler state.
 // No remount or reset needed — just recompile with format: 1 (PDF).
+// `source` names where the files come from, as for compile, so that a worker
+// that was reset re-mounts a template or share link from the right URL.
 // ---------------------------------------------------------------------------
 export async function exportPdf(
   projectId: string,
@@ -331,6 +357,7 @@ export async function exportPdf(
   filename: string,
   activeFilePath?: string | null,
   activeFileContent?: string | null,
+  source?: { shareToken?: string; templateSlug?: string },
 ) {
   const result = await sendToWorker({
     type: "compile",
@@ -342,13 +369,15 @@ export async function exportPdf(
     needsReset: false,
     mainFilePath: mainFile,
     format: 1, // PDF
+    shareToken: source?.shareToken || undefined,
+    templateSlug: source?.templateSlug || undefined,
   });
 
   if (!result.success || !result.result) {
     const diags = result.diagnostics ?? [];
     const messages = diags
-      .filter((d: any) => d.severity === "error")
-      .map((d: any) => d.message || String(d))
+      .filter((d) => d.severity === "error")
+      .map((d) => d.message || String(d))
       .slice(0, 5); // Show at most 5 errors
     const detail = messages.length > 0
       ? messages.join("\n")

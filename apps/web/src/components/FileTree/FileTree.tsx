@@ -1,5 +1,6 @@
 import { useState, useRef, useEffect, memo, useMemo } from "react";
 import type { FileEntry } from "@/lib/api";
+import { iconButtonClasses } from "@/components/ui/Button";
 
 interface Props {
   files: FileEntry[];
@@ -22,17 +23,15 @@ interface TreeNode {
   children: TreeNode[];
 }
 
-// Retro-style SVG icons
+// Line icons in the text colour (decorative; rows carry the names).
 function FolderIcon({ open }: { open?: boolean }) {
-  return open ? (
-    <svg width="14" height="14" viewBox="0 0 16 16" fill="none" className="shrink-0">
-      <path d="M1 3h5l2 2h7v1H3l-2 7V3z" fill="#b08c3e" />
-      <path d="M1 6l2 7h11l2-7H1z" fill="#d4a843" />
-    </svg>
-  ) : (
-    <svg width="14" height="14" viewBox="0 0 16 16" fill="none" className="shrink-0">
-      <path d="M1 2h5l2 2h7v10H1V2z" fill="#b08c3e" />
-      <path d="M1 4h14v8H1V4z" fill="#d4a843" />
+  return (
+    <svg aria-hidden="true" width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.2" strokeLinejoin="round" className="shrink-0 text-subtle">
+      {open ? (
+        <path d="M1.5 13V3.5h4l1.5 1.5h6v2M1.5 13l2-5.5h11L12.5 13h-11z" />
+      ) : (
+        <path d="M1.5 3.5h4l1.5 1.5h7.5v8h-13v-9.5z" />
+      )}
     </svg>
   );
 }
@@ -40,28 +39,42 @@ function FolderIcon({ open }: { open?: boolean }) {
 function FileIcon({ isMain, onClick }: { isMain?: boolean; onClick?: (e: React.MouseEvent) => void }) {
   return (
     <svg
+      aria-hidden="true"
       width="14"
       height="14"
       viewBox="0 0 16 16"
       fill="none"
-      className={`shrink-0 ${onClick ? "cursor-pointer" : ""}`}
+      stroke="currentColor"
+      strokeWidth="1.2"
+      strokeLinejoin="round"
+      className={`shrink-0 ${isMain ? "text-ink" : "text-subtle"} ${onClick ? "cursor-pointer" : ""}`}
       onClick={onClick}
     >
-      <path d="M3 1h7l3 3v11H3V1z" fill={isMain ? "#5a4a1e" : "#374151"} />
-      <path d="M4 2h5.5L12 4.5V14H4V2z" fill={isMain ? "#d4a843" : "#6b7280"} />
-      <path d="M10 1v3h3" fill="none" stroke={isMain ? "#b08c3e" : "#4b5563"} strokeWidth="0.5" />
+      <path d="M3.5 1.5h6l3 3v10h-9v-13z" fill={isMain ? "currentColor" : "none"} fillOpacity={isMain ? 0.15 : undefined} />
+      <path d="M9.5 1.5v3h3" />
     </svg>
   );
 }
 
 function NewFolderIcon() {
   return (
-    <svg width="16" height="16" viewBox="0 0 16 16" fill="none" className="shrink-0">
-      <path d="M1 3h5l2 2h7v9H1V3z" fill="#6b7280" />
-      <path d="M8 8v4M6 10h4" stroke="#d1d5db" strokeWidth="1.2" strokeLinecap="round" />
+    <svg aria-hidden="true" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.2" strokeLinejoin="round" strokeLinecap="round" className="shrink-0">
+      <path d="M1.5 3.5h4l1.5 1.5h7.5v8h-13v-9.5z" />
+      <path d="M8 7.5v4M6 9.5h4" />
     </svg>
   );
 }
+
+function NewFileIcon() {
+  return (
+    <svg aria-hidden="true" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.2" strokeLinejoin="round" strokeLinecap="round" className="shrink-0">
+      <path d="M3.5 1.5h6l3 3v10h-9v-13z" />
+      <path d="M8 7v4.5M5.75 9.25h4.5" />
+    </svg>
+  );
+}
+
+
 
 // Context menu component
 function ContextMenu({
@@ -88,7 +101,7 @@ function ContextMenu({
   return (
     <div
       ref={ref}
-      className="fixed z-50 min-w-[140px] rounded border border-gray-700 bg-gray-900 py-1 shadow-xl"
+      className="fixed z-50 min-w-[160px] rounded-card border border-raised-edge bg-raised p-1 shadow-raised"
       style={{ left: x, top: y }}
     >
       {items.map((item) => (
@@ -98,10 +111,10 @@ function ContextMenu({
             item.onClick();
             onClose();
           }}
-          className={`block w-full px-3 py-1.5 text-left text-xs ${
+          className={`flex h-8 w-full items-center rounded-control px-2.5 text-left text-[13px] pointer-coarse:h-11 ${
             item.danger
-              ? "text-red-400 hover:bg-red-900/30"
-              : "text-gray-300 hover:bg-gray-800"
+              ? "text-danger hover:bg-danger/[.08]"
+              : "text-ink hover:bg-ink/[.06]"
           }`}
         >
           {item.label}
@@ -186,7 +199,8 @@ function FileTreeNode({
         <button
           onClick={() => setExpanded(!expanded)}
           onContextMenu={onContextMenu ? (e) => onContextMenu(e, node) : undefined}
-          className="flex w-full items-center gap-1.5 rounded px-2 py-1 text-sm text-gray-400 hover:bg-gray-800"
+          aria-expanded={expanded}
+          className="flex h-7 w-full items-center gap-1.5 rounded-control px-2 text-[13px] text-muted hover:bg-ink/[.05] hover:text-ink focus-visible:outline-offset-[-2px]"
           style={{ paddingLeft: `${depth * 12 + 8}px` }}
         >
           <FolderIcon open={expanded} />
@@ -222,10 +236,10 @@ function FileTreeNode({
 
   return (
     <div
-      className={`group flex items-center justify-between rounded px-2 py-1 text-sm ${
+      className={`group flex h-7 items-center justify-between rounded-control pr-2 text-[13px] ${
         isActive
-          ? "bg-blue-600/20 text-blue-300"
-          : "text-gray-300 hover:bg-gray-800"
+          ? "bg-ink/[.08] text-ink"
+          : "text-ink hover:bg-ink/[.05]"
       }`}
       style={{ paddingLeft: `${depth * 12 + 20}px` }}
       onContextMenu={onContextMenu ? (e) => onContextMenu(e, node) : undefined}
@@ -233,19 +247,22 @@ function FileTreeNode({
     >
       <button
         onClick={() => onSelectFile(node.path)}
-        className="flex flex-1 items-center gap-1.5 truncate text-left"
+        aria-current={isActive ? "true" : undefined}
+        className="flex h-full min-w-0 flex-1 items-center gap-1.5 text-left focus-visible:outline-offset-[-2px]"
       >
         <span title={canSetMain ? "Click to set as main file" : isMain ? "Main file" : undefined}>
           <FileIcon isMain={isMain} onClick={handleIconClick} />
         </span>
         <span className="truncate">{node.name}</span>
+        {isMain && <span className="sr-only">(main file)</span>}
       </button>
       {isModified && (
         <span
-          className="ml-1 shrink-0 font-mono text-[10px] leading-none text-blue-400/70"
+          className="ml-1 shrink-0 font-mono text-[13px] leading-none text-warning"
           title="Modified (unsaved changes)"
         >
-          M
+          <span aria-hidden="true">M</span>
+          <span className="sr-only">Modified</span>
         </span>
       )}
     </div>
@@ -347,34 +364,36 @@ export const FileTree = memo(function FileTree({
 
   return (
     <div className="flex h-full flex-col">
-      <div className="flex items-center justify-between border-b border-gray-800 px-3 py-2">
-        <span className="text-xs font-semibold uppercase tracking-wider text-gray-500">
-          Files
-        </span>
+      <div className="flex h-10 shrink-0 items-center justify-between border-b border-hairline pr-1 pl-3">
+        <h2 className="text-[13px] leading-5 font-medium text-ink">Files</h2>
         {onCreateFile && (
-          <div className="flex gap-1">
+          <div className="flex gap-0.5">
             <button
               onClick={() =>
                 setShowInput(showInput === "folder" ? false : "folder")
               }
-              className={`${showInput === "folder" ? "text-blue-400" : "text-gray-500 hover:text-gray-300"}`}
+              aria-label="New folder"
+              aria-pressed={showInput === "folder"}
+              className={`${iconButtonClasses()} ${showInput === "folder" ? "bg-ink/[.08] text-ink" : ""}`}
               title="New folder"
             >
               <NewFolderIcon />
             </button>
             <button
               onClick={() => setShowInput(showInput === "file" ? false : "file")}
-              className={`text-lg leading-none ${showInput === "file" ? "text-blue-400" : "text-gray-500 hover:text-gray-300"}`}
+              aria-label="New file"
+              aria-pressed={showInput === "file"}
+              className={`${iconButtonClasses()} ${showInput === "file" ? "bg-ink/[.08] text-ink" : ""}`}
               title="New file"
             >
-              +
+              <NewFileIcon />
             </button>
           </div>
         )}
       </div>
 
       {showInput && (
-        <div className="border-b border-gray-800 p-2">
+        <div className="border-b border-hairline p-2">
           <input
             type="text"
             value={newFileName}
@@ -383,14 +402,15 @@ export const FileTree = memo(function FileTree({
               if (e.key === "Enter") handleCreate();
               if (e.key === "Escape") setShowInput(false);
             }}
+            aria-label={showInput === "folder" ? "New folder name" : "New file name"}
             placeholder={showInput === "folder" ? "folder name" : "filename.typ"}
-            className="w-full rounded border border-gray-700 bg-gray-900 px-2 py-1 text-sm text-gray-200 placeholder-gray-600 focus:border-blue-500 focus:outline-none"
+            className="h-8 w-full rounded-control border border-control bg-surface px-2 text-[13px] text-ink placeholder:text-subtle pointer-coarse:h-11 pointer-coarse:text-[16px]"
             autoFocus
           />
         </div>
       )}
 
-      <div className="flex-1 overflow-auto py-1">
+      <div className="flex-1 overflow-auto p-1">
         {tree.map((node) => (
           <FileTreeNode
             key={node.path}

@@ -1,0 +1,243 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+# A new push to a pull request cancels its running checks; runs on main finish.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  checks:
+    name: Tests, type-checks, lint, build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # No version here: the action reads "packageManager" from package.json.
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Server tests
+        run: pnpm --filter @typst-editor/server test
+
+      - name: Type-check server
+        run: pnpm --filter @typst-editor/server type-check
+
+      - name: Type-check web
+        run: pnpm --filter @typst-editor/web type-check
+
+      - name: Lint
+        run: pnpm -r --if-present run lint
+
+      - name: Build web
+        run: pnpm --filter @typst-editor/web build
+
+  templates:
+    name: Templates
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # templates/check.sh validates template.json files with node.
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+
+      # The version and amd64 digest come from the Dockerfile's ARG lines, so
+      # the templates are checked with the CLI that renders their thumbnails.
+      - name: Install the Typst CLI pinned in the Dockerfile
+        run: |
+          version=$(sed -n 's/^ARG TYPST_VERSION=//p' Dockerfile)
+          sha256=$(sed -n 's/^ARG TYPST_SHA256_AMD64=//p' Dockerfile)
+          if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && "$sha256" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "Could not read TYPST_VERSION and TYPST_SHA256_AMD64 from the Dockerfile" >&2
+            exit 1
+          fi
+          if [ "$(uname -m)" != x86_64 ]; then
+            echo "This step installs the amd64 build; the runner is $(uname -m)" >&2
+            exit 1
+          fi
+          triple=x86_64-unknown-linux-musl
+          curl -fsSL -o "$RUNNER_TEMP/typst.tar.xz" \
+            "https://github.com/typst/typst/releases/download/v${version}/typst-${triple}.tar.xz"
+          echo "${sha256}  $RUNNER_TEMP/typst.tar.xz" | sha256sum -c -
+          tar -xJf "$RUNNER_TEMP/typst.tar.xz" -C "$RUNNER_TEMP"
+          mkdir -p "$RUNNER_TEMP/bin"
+          install -m 0755 "$RUNNER_TEMP/typst-${triple}/typst" "$RUNNER_TEMP/bin/typst"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/bin/typst" --version
+
+      - name: Check templates
+        run: bash templates/check.sh
+
+  docker:
+    name: Docker image
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      IMAGE: typst-editor:ci
+      VOLUME: typst-editor-ci-data
+      DATA: /app/apps/server/data
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build the image
+        run: docker build --progress=plain --tag "$IMAGE" .
+
+      # Production's volume was written by images that ran as root. Make one
+      # the same way: run the server as root (bypassing the entrypoint) until
+      # it has created its database and the template projects, then add
+      # root-owned leftovers: a stale render temp file, a nested file, and a
+      # symlink to /etc/passwd that the entrypoint must not follow. Delete the
+      # thumbnails so the next start has to render them as node.
+      - name: Prepare a root-owned data volume
+        run: |
+          docker volume create "$VOLUME"
+          docker run --detach --name seed --user 0 --entrypoint node \
+            --env NODE_ENV=production --env JWT_SECRET="$(openssl rand -hex 32)" \
+            --volume "$VOLUME:$DATA" "$IMAGE" --import tsx src/index.ts
+          logs=
+          for _ in $(seq 60); do
+            logs=$(docker logs seed 2>&1)
+            grep -q 'Server running' <<<"$logs" && break
+            sleep 1
+          done
+          if ! grep -q 'Server running' <<<"$logs"; then
+            echo "$logs"
+            exit 1
+          fi
+          docker rm --force seed
+          docker run --rm --user 0 --entrypoint sh --volume "$VOLUME:$DATA" "$IMAGE" -euc '
+            cd "$1"
+            mkdir -p thumbnails legacy
+            rm -f thumbnails/*.png
+            echo stale > thumbnails/.old.abcd1234.tmp.png
+            echo old > legacy/old.txt
+            ln -s /etc/passwd legacy/passwd-link
+            chown -hR 0:0 .
+            test -f db.sqlite
+            echo "Entries owned by root: $(find . -uid 0 | wc -l)"
+          ' sh "$DATA"
+
+      - name: Write the smoke-test helpers
+        run: |
+          cat > "$RUNNER_TEMP/wait-healthy.sh" <<'EOF'
+          #!/usr/bin/env bash
+          # wait-healthy.sh <container>: waits (at most 3 minutes) for the
+          # image's HEALTHCHECK to report the container healthy.
+          set -euo pipefail
+          status=
+          for _ in $(seq 90); do
+            status=$(docker inspect --format '{{.State.Health.Status}}' "$1")
+            [ "$status" = healthy ] && { echo "$1 is healthy"; exit 0; }
+            [ "$status" = unhealthy ] && break
+            [ "$(docker inspect --format '{{.State.Running}}' "$1")" = true ] || break
+            sleep 2
+          done
+          echo "$1 did not become healthy (health: $status)" >&2
+          docker inspect --format '{{json .State}}' "$1" >&2
+          exit 1
+          EOF
+          cat > "$RUNNER_TEMP/check-container.sh" <<'EOF'
+          #!/usr/bin/env bash
+          # check-container.sh <container>: the server runs as node, owns its
+          # data, and works (database, Typst CLI, thumbnails, published port).
+          set -euo pipefail
+          c=$1
+          fail() { echo "FAIL $*" >&2; exit 1; }
+
+          # PID 1 is the server itself (the entrypoint exec'd it) as uid/gid
+          # 1000, with no capabilities left.
+          cmdline=$(docker exec "$c" cat /proc/1/cmdline | tr '\0' ' ')
+          echo "PID 1: $cmdline"
+          [[ "$cmdline" == "node "* ]] || fail "PID 1 is not node"
+          proc=$(docker exec "$c" cat /proc/1/status)
+          grep -E '^(Uid|Gid|Groups|CapPrm|CapEff):' <<<"$proc"
+          grep -Eq '^Uid:\s+1000\s+1000\s+1000\s+1000$' <<<"$proc" || fail "PID 1 is not uid 1000"
+          grep -Eq '^Gid:\s+1000\s+1000\s+1000\s+1000$' <<<"$proc" || fail "PID 1 is not gid 1000"
+          grep -Eq '^CapPrm:\s+0+$' <<<"$proc" || fail "PID 1 has permitted capabilities"
+          grep -Eq '^CapEff:\s+0+$' <<<"$proc" || fail "PID 1 has effective capabilities"
+
+          # Everything in the volume is node's, and no symlink was followed.
+          others=$(docker exec "$c" find "$DATA" \( ! -uid 1000 -o ! -gid 1000 \) -printf '%U:%G %p\n')
+          [ -z "$others" ] || fail "not owned by 1000:1000: $others"
+          [ "$(docker exec "$c" stat -c %u:%g /etc/passwd)" = 0:0 ] || fail "/etc/passwd changed owner"
+          docker exec "$c" test -f "$DATA/db.sqlite" || fail "no $DATA/db.sqlite"
+
+          # The database is readable and writable: the templates are listed
+          # and a new guest is saved.
+          expected=$(find templates -mindepth 2 -maxdepth 2 -name template.json ! -path 'templates/_*' | wc -l)
+          listed=$(curl -fsS http://127.0.0.1:3000/api/templates | jq '.templates | length')
+          [ "$listed" -eq "$expected" ] || fail "$listed templates listed, expected $expected"
+          code=$(curl -sS -o /dev/null -w '%{http_code}' -X POST http://127.0.0.1:3000/api/auth/guest)
+          [ "$code" = 201 ] || fail "creating a guest answered $code"
+
+          # The Typst CLI runs as node and renders every thumbnail into the
+          # volume; the root-owned stale temp file is cleaned up.
+          typst_version=$(docker exec --user node "$c" typst --version)
+          echo "$typst_version"
+          [[ "$typst_version" == "typst $(sed -n 's/^ARG TYPST_VERSION=//p' Dockerfile)"* ]] \
+            || fail "the image's Typst CLI is not the Dockerfile's version"
+          n=0
+          for _ in $(seq 60); do
+            n=$(docker exec "$c" find "$DATA/thumbnails" -maxdepth 1 -name '[!.]*.png' | wc -l)
+            [ "$n" -ge "$expected" ] && break
+            sleep 2
+          done
+          [ "$n" -ge "$expected" ] || fail "$n of $expected thumbnails rendered"
+          docker exec "$c" test ! -e "$DATA/thumbnails/.old.abcd1234.tmp.png" || fail "stale temp file left"
+
+          curl -fsS http://127.0.0.1:3000/api/health
+          echo
+          echo "all checks passed"
+          EOF
+          chmod +x "$RUNNER_TEMP/wait-healthy.sh" "$RUNNER_TEMP/check-container.sh"
+
+      - name: First start (takes over the volume)
+        run: |
+          docker run --detach --name app \
+            --env NODE_ENV=production --env JWT_SECRET="$(openssl rand -hex 32)" \
+            --volume "$VOLUME:$DATA" --publish 127.0.0.1:3000:3000 "$IMAGE"
+          "$RUNNER_TEMP/wait-healthy.sh" app
+          "$RUNNER_TEMP/check-container.sh" app
+
+      - name: Restart (nothing left to take over)
+        run: |
+          docker restart app
+          "$RUNNER_TEMP/wait-healthy.sh" app
+          "$RUNNER_TEMP/check-container.sh" app
+          # docker logs spans both starts: the entrypoint changed owners once.
+          n=$(docker logs app 2>&1 | grep -c 'entrypoint: giving the files' || true)
+          [ "$n" = 1 ] || { echo "the entrypoint changed owners $n times, expected once" >&2; exit 1; }
+
+      - name: Container logs
+        if: failure()
+        run: |
+          docker logs app || true
+          docker inspect --format '{{json .State}}' app || true

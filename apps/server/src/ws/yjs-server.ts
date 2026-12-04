@@ -1,12 +1,135 @@
+import { statSync } from "node:fs";
 import * as Y from "yjs";
-import { readProjectFile, writeProjectFile } from "../lib/storage.js";
+import { eq } from "drizzle-orm";
+import { db, schema } from "../db/index.js";
+import {
+  GUEST_DOCUMENT_TOO_LARGE,
+  GUEST_MAX_FILE_BYTES,
+  GUEST_MAX_PROJECT_BYTES,
+} from "../lib/guest.js";
+import {
+  projectDirSize,
+  projectFileSize,
+  readProjectFile,
+  resolveProjectPath,
+  writeProjectFile,
+} from "../lib/storage.js";
 import { recordEdit } from "../lib/history.js";
+import { notifyProjectChanged } from "../lib/thumbnails.js";
 
 // ── User info passed from the WS upgrade handler ──────────────────────
 export interface WsUserInfo {
   userId: string;
   displayName: string;
   avatarUrl: string | null;
+}
+
+// ── Incoming message size limit ───────────────────────────────────────
+/** Largest incoming WebSocket message accepted (8 MiB). */
+export const MAX_WS_MESSAGE_BYTES = 8 * 1024 * 1024;
+/** WebSocket close code for "message too big" (RFC 6455). */
+export const WS_CLOSE_MESSAGE_TOO_BIG = 1009;
+/** WebSocket close code for "policy violation" (RFC 6455). */
+export const WS_CLOSE_POLICY_VIOLATION = 1008;
+/** WebSocket close code for "internal error" (RFC 6455). */
+export const WS_CLOSE_INTERNAL_ERROR = 1011;
+
+/** Close reason when a document cannot be written to disk. */
+const SAVE_FAILED_REASON = "Could not save the file";
+/** Close reason when a socket's path cannot be checked or read. */
+const FILE_UNREADABLE_REASON = "File cannot be opened";
+/** Close reason when a socket's path is on disk but is not a regular file. */
+const NOT_A_FILE_REASON = "Not a file";
+
+/** An error's code (such as "EISDIR") for a one-line log; its name if it has none. */
+function errorCode(err: unknown): string {
+  const code = (err as NodeJS.ErrnoException | null)?.code;
+  if (typeof code === "string") return code;
+  return err instanceof Error ? err.name : "unknown error";
+}
+
+function messageByteLength(data: unknown): number {
+  if (typeof data === "string") return Buffer.byteLength(data);
+  if (data instanceof ArrayBuffer) return data.byteLength;
+  if (ArrayBuffer.isView(data)) return data.byteLength;
+  if (Array.isArray(data)) {
+    return data.reduce((n: number, part) => n + messageByteLength(part), 0);
+  }
+  return 0;
+}
+
+// ── Guest storage caps ────────────────────────────────────────────────
+// A guest's files are created over HTTP, which enforces the per-file and
+// per-project caps. Over the socket a guest may only open files that already
+// exist, and every save is held to the same two caps.
+
+/** Close reason when a guest asks for a file that is not on disk. */
+const FILE_NOT_FOUND_REASON = "File not found";
+
+/** Whether the project's owner is a guest. Synchronous (better-sqlite3). */
+function isGuestOwned(projectId: string): boolean {
+  const row = db
+    .select({ authProvider: schema.users.authProvider })
+    .from(schema.projects)
+    .innerJoin(schema.users, eq(schema.users.id, schema.projects.ownerId))
+    .where(eq(schema.projects.id, projectId))
+    .get();
+  return row?.authProvider === "guest";
+}
+
+/**
+ * Whether the owner is a guest, for when a document is opened. If the lookup
+ * fails it assumes "guest", which fails safe: a new file is refused, and a
+ * save over a guest cap re-checks the owner.
+ */
+function ownerIsGuestOrUnknown(projectId: string): boolean {
+  try {
+    return isGuestOwned(projectId);
+  } catch (err) {
+    console.error(`Yjs: owner lookup failed for project ${projectId}; assuming a guest owner:`, err);
+    return true;
+  }
+}
+
+/**
+ * Why a socket may not open `filePath`, or null if it may. A path on disk must
+ * be a regular file (a folder is refused, even with its old document still in
+ * memory); a path not on disk may be opened only by a real user, whose first
+ * save creates it.
+ * Throws for any stat error but ENOENT (e.g. ENOTDIR, a path through a file,
+ * which Node 22 would report as missing under `throwIfNoEntry: false`).
+ */
+function openRefusal(projectId: string, filePath: string): string | null {
+  const fullPath = resolveProjectPath(projectId, filePath);
+  let isFile: boolean;
+  try {
+    isFile = statSync(fullPath).isFile();
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException | null)?.code !== "ENOENT") throw err;
+    return ownerIsGuestOrUnknown(projectId) ? FILE_NOT_FOUND_REASON : null;
+  }
+  return isFile ? null : NOT_A_FILE_REASON;
+}
+
+/**
+ * Whether saving `content` would break a guest cap for this document's
+ * project: the file over GUEST_MAX_FILE_BYTES, or the project (the file on
+ * disk counted out, the new content in) over GUEST_MAX_PROJECT_BYTES. The
+ * owner is looked up when the document is opened; a guest owner can become a
+ * real user on sign-in, so a cached "guest" is re-checked here. Throws if
+ * that re-check or the size check fails (the cached answer is then left as
+ * it was).
+ */
+function overGuestCaps(state: DocState, content: string): boolean {
+  if (!state.ownerIsGuest) return false;
+  const newBytes = Buffer.byteLength(content, "utf8");
+  if (newBytes <= GUEST_MAX_FILE_BYTES) {
+    const oldBytes = projectFileSize(state.projectId, state.filePath) ?? 0;
+    const projectBytes = projectDirSize(state.projectId) - oldBytes + newBytes;
+    if (projectBytes <= GUEST_MAX_PROJECT_BYTES) return false;
+  }
+  state.ownerIsGuest = isGuestOwned(state.projectId);
+  return state.ownerIsGuest;
 }
 
 // ── Per-document state (file-level collaboration) ─────────────────────
@@ -20,9 +143,16 @@ interface DocState {
   gcTimer: ReturnType<typeof setTimeout> | null;
   recentEditors: Map<string, WsUserInfo>;
   previousContent: string | null;
+  /** The project's owner was a guest when last checked (see overGuestCaps). */
+  ownerIsGuest: boolean;
 }
 
 const docs = new Map<string, DocState>();
+
+/** Test-only: keys ("projectId:filePath") of the Y.Docs currently in memory. */
+export function _openDocKeysForTests(): string[] {
+  return [...docs.keys()];
+}
 
 function getDocKey(projectId: string, filePath: string): string {
   return `${projectId}:${filePath}`;
@@ -52,6 +182,7 @@ function getOrCreateDoc(projectId: string, filePath: string): DocState {
       gcTimer: null,
       recentEditors: new Map(),
       previousContent: content ?? "",
+      ownerIsGuest: ownerIsGuestOrUnknown(projectId),
     };
 
     // Track changes
@@ -86,6 +217,43 @@ function persistDoc(state: DocState) {
   const newContent = ytext.toString();
   const oldContent = state.previousContent;
 
+  let overCap: boolean;
+  try {
+    overCap = overGuestCaps(state, newContent);
+  } catch (err) {
+    // Runs in a timer: never throw. Skip this save and leave the document
+    // dirty, so the next persist (a later edit, or the GC) tries again.
+    console.error(
+      `Yjs: guest cap check failed; not saving ${state.filePath} in project ${state.projectId} this time:`,
+      err,
+    );
+    return;
+  }
+
+  if (overCap) {
+    // Not written. Clear dirty so the GC's final persist does not retry it.
+    state.dirty = false;
+    console.warn(
+      `Yjs: not saving ${state.filePath} in guest project ${state.projectId}: over a guest storage limit`,
+    );
+    for (const conn of state.conns) conn.close(WS_CLOSE_MESSAGE_TOO_BIG, GUEST_DOCUMENT_TOO_LARGE);
+    return;
+  }
+
+  try {
+    writeProjectFile(state.projectId, state.filePath, newContent);
+  } catch (err) {
+    // Runs in a timer: never throw. The write failed (say the path became a
+    // folder, or a parent became a file). Close the sockets and keep the
+    // document in memory, still dirty, so the GC's final persist tries once
+    // more.
+    console.error(
+      `Yjs: could not save ${JSON.stringify(state.filePath)} in project ${state.projectId} (${errorCode(err)}); closing its sockets`,
+    );
+    for (const conn of state.conns) conn.close(WS_CLOSE_INTERNAL_ERROR, SAVE_FAILED_REASON);
+    return;
+  }
+
   // Record edit history if content actually changed and we have editors
   if (oldContent !== null && oldContent !== newContent && state.recentEditors.size > 0) {
     const firstEditor = state.recentEditors.values().next().value;
@@ -106,21 +274,46 @@ function persistDoc(state: DocState) {
 
   state.previousContent = newContent;
   state.recentEditors.clear();
-  writeProjectFile(state.projectId, state.filePath, newContent);
   state.dirty = false;
+  notifyProjectChanged(state.projectId);
 }
 
 function scheduleGC(state: DocState) {
   state.gcTimer = setTimeout(() => {
-    // Persist final state
-    persistDoc(state);
-    if (state.saveTimer) clearTimeout(state.saveTimer);
+    try {
+      // Persist final state
+      persistDoc(state);
+    } catch (err) {
+      // Runs in a timer: never throw (persistDoc should not, but if it ever
+      // does, log it and still drop the document).
+      console.error(
+        `Yjs: final save of ${JSON.stringify(state.filePath)} in project ${state.projectId} failed (${errorCode(err)})`,
+      );
+    } finally {
+      if (state.saveTimer) clearTimeout(state.saveTimer);
 
-    // Remove from memory
-    state.doc.destroy();
-    const key = getDocKey(state.projectId, state.filePath);
-    docs.delete(key);
+      // Remove from memory, even if the persist failed
+      state.doc.destroy();
+      const key = getDocKey(state.projectId, state.filePath);
+      docs.delete(key);
+    }
   }, 60000); // 60s after last disconnect
+}
+
+/**
+ * The document for a new socket, or the reason to refuse the socket: see
+ * openRefusal, or FILE_UNREADABLE_REASON if the path cannot be checked or
+ * read (logged).
+ */
+function openDoc(projectId: string, filePath: string): DocState | string {
+  try {
+    return openRefusal(projectId, filePath) ?? getOrCreateDoc(projectId, filePath);
+  } catch (err) {
+    console.error(
+      `Yjs: cannot open ${JSON.stringify(filePath)} in project ${projectId} (${errorCode(err)}); refusing the socket`,
+    );
+    return FILE_UNREADABLE_REASON;
+  }
 }
 
 // ── Project-level presence tracking ───────────────────────────────────
@@ -204,7 +397,13 @@ export function handleYjsConnection(
   userInfo: WsUserInfo | null,
 ) {
   // -- File-level doc state --
-  const state = getOrCreateDoc(projectId, filePath);
+  // Refused (see openDoc) rather than left open: the socket would hang with
+  // no document.
+  const state = openDoc(projectId, filePath);
+  if (typeof state === "string") {
+    ws.close(WS_CLOSE_POLICY_VIOLATION, state);
+    return;
+  }
   state.conns.add(ws);
 
   const doc = state.doc;
@@ -224,6 +423,12 @@ export function handleYjsConnection(
   broadcastPresence(projectId);
 
   ws.addEventListener("message", (event) => {
+    // Normally ws's maxPayload (see createYjsWebSocket) rejects oversize
+    // messages before they get here; this is a second line of defence.
+    if (messageByteLength(event.data) > MAX_WS_MESSAGE_BYTES) {
+      ws.close(WS_CLOSE_MESSAGE_TOO_BIG, "Message too big");
+      return;
+    }
     try {
       const msg = JSON.parse(String(event.data));
 

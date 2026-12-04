@@ -25,9 +25,18 @@ export function setupCollaboration(
   onConnectionChange: (connected: boolean, peerCount: number) => void,
   onPresenceChange?: (users: PresenceUser[]) => void,
   shareToken?: string,
+  /**
+   * The server closed the document for being too large (code 1009); no
+   * retry. `reason` is the server's close reason, which may be empty.
+   */
+  onTooLarge?: (reason: string) => void,
 ): CollabState {
   const doc = new Y.Doc();
   const ytext = doc.getText("content");
+  // Set by destroy(): a destroyed collaboration never reconnects or calls
+  // back, or a late sync could push this file's text into another file.
+  let destroyed = false;
+  let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
 
   const state: CollabState = {
     doc,
@@ -36,6 +45,11 @@ export function setupCollaboration(
     connected: false,
     peerCount: 0,
     destroy: () => {
+      destroyed = true;
+      if (reconnectTimer) {
+        clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+      }
       if (state.ws) {
         state.ws.close();
         state.ws = null;
@@ -55,15 +69,18 @@ export function setupCollaboration(
     : baseUrl;
 
   function connect() {
+    if (destroyed) return;
     const ws = new WebSocket(wsUrl);
     state.ws = ws;
 
     ws.onopen = () => {
+      if (destroyed) return;
       state.connected = true;
       onConnectionChange(true, state.peerCount);
     };
 
     ws.onmessage = (event) => {
+      if (destroyed) return;
       try {
         const msg = JSON.parse(event.data);
 
@@ -87,15 +104,26 @@ export function setupCollaboration(
       }
     };
 
-    ws.onclose = () => {
+    ws.onclose = (event) => {
+      if (destroyed) return;
       state.connected = false;
       state.ws = null;
       onConnectionChange(false, 0);
       onPresenceChange?.([]);
 
+      // 1008 (policy violation) = server refused access; retrying won't help.
+      if (event.code === 1008) return;
+      // 1009 (message too big) = the document is over the size limit; a
+      // reconnect would be closed again.
+      if (event.code === 1009) {
+        onTooLarge?.(event.reason);
+        return;
+      }
+
       // Reconnect after 2s
-      setTimeout(() => {
-        if (!state.ws) connect();
+      reconnectTimer = setTimeout(() => {
+        reconnectTimer = null;
+        if (!destroyed && !state.ws) connect();
       }, 2000);
     };
 

@@ -1,6 +1,8 @@
 import { useRef, useState, useCallback, useEffect, useMemo, memo } from "react";
+import { flushSync } from "react-dom";
 import type { TypstRenderer } from "@myriaddreamin/typst.ts";
 import type { PageInfo } from "@myriaddreamin/typst.ts/dist/esm/internal.types.mjs";
+import { clampZoom, gestureZoom, pointToKeep, scrollToKeep, stepZoomPreset, wheelDeltaPixels, wheelZoomFactor, type KeptPoint } from "./zoom";
 
 interface PreviewPanelProps {
   error: string | null;
@@ -14,6 +16,16 @@ const PIXEL_PER_PT = 2;
 const PAGE_GAP = 16;
 const PADDING = 24;
 
+const zoomButton =
+  "inline-flex h-7 min-w-7 items-center justify-center rounded-[calc(var(--radius-control)-2px)] px-1.5 hover:bg-ink/[.06] pointer-coarse:h-11 pointer-coarse:min-w-11";
+
+/** Safari's non-standard pinch event (gesturestart / gesturechange / gestureend). */
+interface SafariGestureEvent extends UIEvent {
+  scale: number;
+  clientX: number;
+  clientY: number;
+}
+
 export const PreviewPanel = memo(function PreviewPanel({
   error,
   compiling,
@@ -21,6 +33,7 @@ export const PreviewPanel = memo(function PreviewPanel({
   artifactContent,
   renderer,
 }: PreviewPanelProps) {
+  const sectionRef = useRef<HTMLElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
   const [zoom, setZoom] = useState(1);
   const [containerWidth, setContainerWidth] = useState(0);
@@ -139,13 +152,13 @@ export const PreviewPanel = memo(function PreviewPanel({
           if (cancelled) return;
 
           await renderer.renderCanvas({
-            format: "vector" as any,
+            format: "vector",
             artifactContent,
             canvas: canvas.getContext("2d")!,
             pageOffset: page.pageOffset,
             pixelPerPt: PIXEL_PER_PT,
             backgroundColor: "#ffffff",
-          } as any);
+          });
 
           if (cancelled) return;
 
@@ -200,43 +213,163 @@ export const PreviewPanel = memo(function PreviewPanel({
     };
   }, []);
 
-  // Zoom
-  const handleWheel = useCallback((e: React.WheelEvent) => {
-    if (e.ctrlKey || e.metaKey) {
-      e.preventDefault();
-      setZoom(z => Math.max(0.25, Math.min(5, z + (e.deltaY > 0 ? -0.1 : 0.1))));
+  // Zoom. zoomRef always matches the zoom the DOM shows. zoomTo commits the new
+  // zoom synchronously, then scrolls so the content under the anchor (px from
+  // the scroll container's visible top-left; default its centre) stays put.
+  const zoomRef = useRef(1);
+  // The content point the last zoom kept under its anchor (see pointToKeep: it is
+  // reused while one pinch or run of clicks goes the same way, so clamped or
+  // rounded scroll doesn't make the zoom drift).
+  const keptRef = useRef<KeptPoint | null>(null);
+  const zoomTo = useCallback((next: number, anchorX?: number, anchorY?: number) => {
+    const target = clampZoom(next);
+    const prev = zoomRef.current;
+    if (target === prev) return;
+    zoomRef.current = target;
+    const el = scrollRef.current;
+    if (!el) {
+      setZoom(target);
+      return;
     }
+    const view = {
+      x: anchorX ?? el.clientWidth / 2,
+      y: anchorY ?? el.clientHeight / 2,
+      left: el.scrollLeft,
+      top: el.scrollTop,
+    };
+    const kept = pointToKeep(keptRef.current, view, prev, target);
+    flushSync(() => setZoom(target));
+    el.scrollLeft = scrollToKeep(kept.pointX, kept.x, target);
+    el.scrollTop = scrollToKeep(kept.pointY, kept.y, target);
+    keptRef.current = { ...kept, left: el.scrollLeft, top: el.scrollTop };
   }, []);
 
+  // Wheel and pinch zooms are applied at most once per animation frame.
+  const pendingZoomRef = useRef<{ zoom: number; x: number; y: number } | null>(null);
+  const zoomFrameRef = useRef(0);
+
+  // Buttons and shortcuts anchor on the centre and replace any wheel zoom still waiting for its frame.
+  const zoomCentred = useCallback((next: number) => {
+    pendingZoomRef.current = null;
+    zoomTo(next);
+  }, [zoomTo]);
+
+  useEffect(() => {
+    const section = sectionRef.current;
+    if (!section) return;
+    let gestureStartZoom: number | null = null;
+
+    const schedule = (next: number, clientX: number, clientY: number) => {
+      const el = scrollRef.current;
+      if (!el) return;
+      const rect = el.getBoundingClientRect();
+      pendingZoomRef.current = {
+        zoom: next,
+        x: Number.isFinite(clientX) ? clientX - rect.left - el.clientLeft : el.clientWidth / 2,
+        y: Number.isFinite(clientY) ? clientY - rect.top - el.clientTop : el.clientHeight / 2,
+      };
+      if (zoomFrameRef.current) return;
+      zoomFrameRef.current = requestAnimationFrame(() => {
+        zoomFrameRef.current = 0;
+        const pending = pendingZoomRef.current;
+        pendingZoomRef.current = null;
+        if (pending) zoomTo(pending.zoom, pending.x, pending.y);
+      });
+    };
+
+    // Native and non-passive (React's onWheel is passive), so ctrl/meta+wheel,
+    // which is also how Chromium and Firefox report a trackpad pinch, can stop
+    // the browser zooming the whole page. Plain wheel scrolls natively.
+    const onWheel = (e: WheelEvent) => {
+      if (!e.ctrlKey && !e.metaKey) return;
+      e.preventDefault();
+      if (gestureStartZoom !== null) return; // Safari reports its pinch as gesture events
+      const el = scrollRef.current;
+      if (!el) return;
+      const base = pendingZoomRef.current?.zoom ?? zoomRef.current;
+      const delta = wheelDeltaPixels(e.deltaY, e.deltaMode, el.clientHeight);
+      schedule(clampZoom(base * wheelZoomFactor(delta)), e.clientX, e.clientY);
+    };
+
+    // Safari pinch: e.scale is cumulative since gesturestart.
+    const onGestureStart = (e: Event) => {
+      e.preventDefault();
+      gestureStartZoom = pendingZoomRef.current?.zoom ?? zoomRef.current;
+    };
+    const onGestureChange = (e: Event) => {
+      e.preventDefault();
+      if (gestureStartZoom === null) return;
+      const g = e as SafariGestureEvent;
+      schedule(gestureZoom(gestureStartZoom, g.scale), g.clientX, g.clientY);
+    };
+    const onGestureEnd = (e: Event) => {
+      e.preventDefault();
+      gestureStartZoom = null;
+    };
+
+    section.addEventListener("wheel", onWheel, { passive: false });
+    section.addEventListener("gesturestart", onGestureStart);
+    section.addEventListener("gesturechange", onGestureChange);
+    section.addEventListener("gestureend", onGestureEnd);
+    return () => {
+      section.removeEventListener("wheel", onWheel);
+      section.removeEventListener("gesturestart", onGestureStart);
+      section.removeEventListener("gesturechange", onGestureChange);
+      section.removeEventListener("gestureend", onGestureEnd);
+      cancelAnimationFrame(zoomFrameRef.current);
+      zoomFrameRef.current = 0;
+      pendingZoomRef.current = null;
+    };
+  }, [zoomTo]);
+
+  // Ctrl/Cmd + "=" / "+" / "-" / "0" while focus is inside the preview; elsewhere the browser keeps them.
+  const handleKeyDown = useCallback((e: React.KeyboardEvent) => {
+    if (!e.ctrlKey && !e.metaKey) return;
+    let next: number;
+    if (e.key === "=" || e.key === "+") next = stepZoomPreset(zoomRef.current, "in");
+    else if (e.key === "-") next = stepZoomPreset(zoomRef.current, "out");
+    else if (e.key === "0") next = 1;
+    else return;
+    e.preventDefault();
+    zoomCentred(next);
+  }, [zoomCentred]);
+
   return (
-    <div className="relative h-full w-full" onWheel={handleWheel}>
+    <section ref={sectionRef} aria-label="Preview" className="relative h-full w-full" onKeyDown={handleKeyDown}>
       {/* Fixed overlays — positioned relative to the panel, not the scroll content */}
       {error && (
-        <div className="absolute right-3 top-3 z-10 rounded bg-red-900/80 px-2 py-1 text-xs text-red-300" title={error}>
+        <div className="absolute right-3 top-3 z-10 rounded-control border border-danger/50 bg-raised px-2 text-[13px] leading-6 font-medium text-danger" title={error}>
           Error
         </div>
       )}
 
+      {/* Zoom stays visible while focused, so keyboard users never tab into hidden controls. */}
       <div
-        className="absolute bottom-3 right-3 z-10 flex items-center gap-1 rounded bg-gray-800/80 px-1.5 py-1 text-xs text-gray-300 transition-opacity duration-500"
-        style={{ opacity: overlaysVisible ? 0.35 : 0, pointerEvents: overlaysVisible ? "auto" : "none" }}
+        className={`absolute bottom-3 right-3 z-10 flex items-center gap-0.5 rounded-control border border-raised-edge bg-raised p-0.5 text-[13px] text-ink shadow-raised transition-opacity duration-200 ease-ui focus-within:pointer-events-auto focus-within:opacity-100 ${
+          overlaysVisible ? "opacity-80 hover:opacity-100" : "pointer-events-none opacity-0"
+        }`}
       >
-        <button onClick={() => setZoom(z => Math.max(0.25, z - 0.25))} className="rounded px-1.5 py-0.5 hover:bg-gray-700">-</button>
-        <button onClick={() => setZoom(1)} className="min-w-[3rem] rounded px-1 py-0.5 text-center hover:bg-gray-700">{Math.round(zoom * 100)}%</button>
-        <button onClick={() => setZoom(z => Math.min(5, z + 0.25))} className="rounded px-1.5 py-0.5 hover:bg-gray-700">+</button>
+        <button aria-label="Zoom out" onClick={() => zoomCentred(stepZoomPreset(zoomRef.current, "out"))} className={zoomButton}>
+          <svg aria-hidden="true" viewBox="0 0 16 16" className="size-3.5" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round"><path d="M3.5 8h9" /></svg>
+        </button>
+        <button aria-label="Reset zoom" onClick={() => zoomCentred(1)} className={`${zoomButton} nums min-w-[3.25rem]`}>{Math.round(zoom * 100)}%</button>
+        <button aria-label="Zoom in" onClick={() => zoomCentred(stepZoomPreset(zoomRef.current, "in"))} className={zoomButton}>
+          <svg aria-hidden="true" viewBox="0 0 16 16" className="size-3.5" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round"><path d="M3.5 8h9M8 3.5v9" /></svg>
+        </button>
       </div>
 
       {pages.length > 0 && (
         <div
-          className="absolute bottom-3 left-3 z-10 rounded bg-gray-800/80 px-2 py-1 text-xs text-gray-300 transition-opacity duration-500"
-          style={{ opacity: overlaysVisible ? 0.35 : 0 }}
+          className={`nums absolute bottom-3 left-3 z-10 rounded-control border border-raised-edge bg-raised px-2 text-[12px] leading-6 text-muted shadow-raised transition-opacity duration-200 ease-ui ${
+            overlaysVisible ? "opacity-80" : "opacity-0"
+          }`}
         >
           {pages.length} page{pages.length !== 1 ? "s" : ""}
         </div>
       )}
 
       {/* Scrollable content */}
-      <div ref={scrollRef} className="h-full w-full overflow-auto bg-gray-300">
+      <div ref={scrollRef} tabIndex={0} className="h-full w-full overflow-auto bg-well focus-visible:outline-offset-[-2px]">
       {pages.length > 0 && containerWidth > 0 && (
         <div style={{ zoom: zoom !== 1 ? zoom : undefined, padding: PADDING, minHeight: totalHeight }}>
           {pages.map((page, i) => {
@@ -254,8 +387,9 @@ export const PreviewPanel = memo(function PreviewPanel({
                     height: displayHeight,
                     position: "relative",
                     overflow: "hidden",
+                    // The page stays white in both modes, edged by a 1 px hairline.
                     backgroundColor: "#ffffff",
-                    boxShadow: "0 1px 4px rgba(0,0,0,0.15), 0 0 0 1px rgba(0,0,0,0.08)",
+                    boxShadow: "0 0 0 1px var(--hairline)",
                   }}
                 />
               </div>
@@ -265,11 +399,11 @@ export const PreviewPanel = memo(function PreviewPanel({
       )}
 
       {!compiling && !error && pages.length === 0 && (
-        <div className="flex h-full items-center justify-center text-gray-500">
+        <div className="flex h-full items-center justify-center text-[13px] text-subtle">
           Start typing to see preview
         </div>
       )}
       </div>
-    </div>
+    </section>
   );
 });

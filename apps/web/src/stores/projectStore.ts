@@ -3,31 +3,37 @@ import {
   api,
   type Project,
   type ProjectWithFiles,
-  type FileEntry,
+  type ProjectWithRole,
 } from "@/lib/api";
 
 interface ProjectState {
   // Project list
-  ownedProjects: (Project & { role: string })[];
-  collabProjects: (Project & { role: string })[];
+  ownedProjects: ProjectWithRole[];
+  collabProjects: ProjectWithRole[];
   loadingList: boolean;
+  /** The last loadProjects failed; the lists hold what was loaded before. */
+  listError: boolean;
 
   // Current project
   currentProject: ProjectWithFiles | null;
   activeFilePath: string | null;
   activeFileContent: string | null;
   loadingProject: boolean;
+  /** Why the last loadProject failed (an ApiError for HTTP errors), else null. */
+  loadError: unknown;
   savingFile: boolean;
 
   // Share token for anonymous access
   shareToken: string | null;
+  // Public template opened read-only (no account, no websocket)
+  templateSlug: string | null;
   readOnly: boolean;
 
   // Actions
   loadProjects: () => Promise<void>;
   createProject: (name: string) => Promise<Project>;
   deleteProject: (id: string) => Promise<void>;
-  loadProject: (id: string, shareToken?: string) => Promise<void>;
+  loadProject: (id: string, shareToken?: string, templateSlug?: string) => Promise<void>;
   openFile: (path: string) => Promise<void>;
   saveFile: (path: string, content: string) => Promise<void>;
   createFile: (path: string, content?: string, isDirectory?: boolean) => Promise<void>;
@@ -40,12 +46,15 @@ export const useProjectStore = create<ProjectState>((set, get) => ({
   ownedProjects: [],
   collabProjects: [],
   loadingList: false,
+  listError: false,
   currentProject: null,
   activeFilePath: null,
   activeFileContent: null,
   loadingProject: false,
+  loadError: null,
   savingFile: false,
   shareToken: null,
+  templateSlug: null,
   readOnly: false,
 
   loadProjects: async () => {
@@ -56,9 +65,10 @@ export const useProjectStore = create<ProjectState>((set, get) => ({
         ownedProjects: data.owned,
         collabProjects: data.collaborated,
         loadingList: false,
+        listError: false,
       });
     } catch {
-      set({ loadingList: false });
+      set({ loadingList: false, listError: true });
     }
   },
 
@@ -73,20 +83,26 @@ export const useProjectStore = create<ProjectState>((set, get) => ({
     await get().loadProjects();
   },
 
-  loadProject: async (id: string, shareToken?: string) => {
+  loadProject: async (id: string, shareToken?: string, templateSlug?: string) => {
     set({
       loadingProject: true,
+      loadError: null,
       currentProject: null,
       activeFilePath: null,
       activeFileContent: null,
       shareToken: shareToken || null,
-      // Default to read-only for share sessions until we learn the link's permission.
-      readOnly: !!shareToken,
+      templateSlug: templateSlug || null,
+      // Default to read-only for share sessions until we learn the link's
+      // permission; templates are always read-only.
+      readOnly: !!shareToken || !!templateSlug,
     });
     try {
       let project: ProjectWithFiles;
       let readOnly = false;
-      if (shareToken) {
+      if (templateSlug) {
+        project = await api.templates.project(templateSlug);
+        readOnly = true;
+      } else if (shareToken) {
         const shared = await api.shared.project(shareToken);
         project = shared;
         readOnly = shared.permission !== "write";
@@ -99,18 +115,20 @@ export const useProjectStore = create<ProjectState>((set, get) => ({
       if (project.mainFile) {
         await get().openFile(project.mainFile);
       }
-    } catch {
-      set({ loadingProject: false });
+    } catch (err) {
+      set({ loadingProject: false, loadError: err });
     }
   },
 
   openFile: async (path: string) => {
-    const { currentProject, shareToken } = get();
+    const { currentProject, shareToken, templateSlug } = get();
     if (!currentProject) return;
 
     try {
       let data: { content: string };
-      if (shareToken) {
+      if (templateSlug) {
+        data = await api.templates.fileGet(templateSlug, path);
+      } else if (shareToken) {
         data = await api.shared.fileGet(shareToken, path);
       } else {
         data = await api.files.get(currentProject.id, path);

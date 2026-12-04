@@ -22,7 +22,9 @@ A collaborative web-based editor for [Typst](https://typst.app/) documents with 
 ### Prerequisites
 
 - Node.js 22+
-- pnpm
+- pnpm 12 (an older pnpm 12 downloads and runs the pinned version for you)
+
+pnpm is pinned, with its sha512, by `packageManager` in the root `package.json`, and pnpm records the same version in `pnpm-lock.yaml`. The Docker image (through corepack) and CI (through `pnpm/action-setup`) read the version from `packageManager`, so nothing else names it. To move to another version, run `npx corepack@latest use pnpm@<version>`: it rewrites `packageManager` with the new version and digest and reinstalls, which updates the lockfile. Commit both files.
 
 ### Development
 
@@ -41,6 +43,38 @@ docker compose up --build
 ```
 
 The app will be available at `http://localhost:3000`.
+
+The server runs as the image's unprivileged `node` user (uid/gid 1000); the image holds only its production dependencies. The container starts as root just long enough for `docker-entrypoint.sh` to give `node` whatever in the data volume it does not already own (files written by earlier images, which ran as root), so the first start after an upgrade may take a moment longer and later starts find nothing to change. It then drops root with `setpriv` and runs the server. `docker compose exec` still opens a root shell by default; add `--user node` to act as the server. The image's health check calls `/api/health` (`docker compose ps` shows the status).
+
+### Environment
+
+Copy `.env.example` and fill it in. `JWT_SECRET` is required in production: the server refuses to start without a strong value. `TEMPLATE_OWNER_GITHUB_LOGIN` names the GitHub account that owns the templates (see below). `HOST_PORT` sets the localhost port Docker Compose publishes (default 3000). `TYPST_FONT_DIR` and `TEMPLATES_DIR` are set for you in the Docker image. `TYPST_BIN` defaults to `typst` on your `PATH`, and `DATA_DIR` defaults to `apps/server/data` (`/app/apps/server/data` in the image, where the Compose volume is mounted).
+
+The image includes the Typst CLI (pinned to 0.14.2, the version inside the browser compiler) to render template thumbnails.
+
+### Behind a proxy
+
+The per-IP rate limits (sign-in, registration, password changes, new guests) key on the `X-Real-IP` header when it is present, so the proxy in front of the server must overwrite it with the client's address. Otherwise a client can send its own `X-Real-IP` on every request and create unlimited guests. With Caddy:
+
+```
+reverse_proxy 127.0.0.1:3000 {
+	header_up X-Real-IP {remote_host}
+}
+```
+
+## Templates
+
+Document templates (invoices, agreements, policies and so on) live in `templates/<slug>/`, each with a `template.json`, a `main.typ` and a `lib.typ`. `templates/_shared/lib.typ` is the source of the shared helpers; `templates/sync-lib.sh` copies it into every template. They are set in New Computer Modern, which is embedded in the Typst CLI (and loaded by the browser compiler), and use no packages. Noto Sans stays bundled for the browser compiler as a sans option for your own documents.
+
+Check them all (needs the `typst` CLI on your PATH):
+
+```bash
+bash templates/check.sh
+```
+
+On startup the server reads `TEMPLATES_DIR` and creates a project for each template slug it has not seen before. It never overwrites a slug that already exists, so edits made in the app survive a redeploy; to ship a changed template, edit it in the app or use a new slug. New templates belong to the user whose GitHub login is `TEMPLATE_OWNER_GITHUB_LOGIN`; until that user signs in they belong to a "Templates" system user and are handed over on first sign-in. A thumbnail for each new template is rendered with the Typst CLI.
+
+The owner can hide or show each template from their document list. A hidden template is removed from the public gallery without being deleted.
 
 ## Acknowledgements
 
