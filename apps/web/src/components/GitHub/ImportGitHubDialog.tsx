@@ -40,8 +40,8 @@ export function ImportGitHubDialog({ onClose, onImported }: Props) {
     try {
       const check = await api.github.checkRepo(repo.owner, repo.name);
       setRepoCheck(check);
-    } catch (e: any) {
-      setError(e.message);
+    } catch (e) {
+      setError((e as Error).message);
     } finally {
       setChecking(false);
     }
@@ -58,8 +58,8 @@ export function ImportGitHubDialog({ onClose, onImported }: Props) {
         projectName
       );
       onImported(result.projectId);
-    } catch (e: any) {
-      setError(e.message);
+    } catch (e) {
+      setError((e as Error).message);
     } finally {
       setImporting(false);
     }

@@ -7,10 +7,10 @@ import { db } from "../src/db/index.js";
 import { initDb, migrateDb } from "../src/db/init.js";
 import { createUser, createGuest, createProject } from "./helpers.js";
 
-const sqlite = (db as any).$client as Database.Database;
+const sqlite = db.$client;
 
 const columnsOf = (handle: Database.Database, table: string): string[] =>
-  handle.prepare(`PRAGMA table_info(${table})`).all().map((c: any) => c.name);
+  (handle.prepare(`PRAGMA table_info(${table})`).all() as { name: string }[]).map((c) => c.name);
 
 describe("schema: guests and templates", () => {
   it("initDb is idempotent", () => {
@@ -52,7 +52,7 @@ describe("schema: guests and templates", () => {
     const id = await createGuest();
     const row = sqlite
       .prepare(`SELECT auth_provider, auth_provider_id, display_name FROM users WHERE id = ?`)
-      .get(id) as any;
+      .get(id) as { auth_provider: string; auth_provider_id: string; display_name: string };
     expect(row.auth_provider).toBe("guest");
     expect(row.auth_provider_id).toBeTruthy();
     expect(row.display_name).toBe("Guest");
@@ -101,19 +101,20 @@ describe("schema: guests and templates", () => {
       );
       const project = old
         .prepare(`SELECT name, owner_id, is_template, template_slug FROM projects WHERE id = 'p1'`)
-        .get() as any;
+        .get() as Record<string, unknown>;
       expect(project).toEqual({
         name: "Old project",
         owner_id: "u1",
         is_template: 0,
         template_slug: null,
       });
-      const user = old.prepare(`SELECT display_name FROM users WHERE id = 'u1'`).get() as any;
+      const user = old.prepare(`SELECT display_name FROM users WHERE id = 'u1'`).get() as {
+        display_name: string;
+      };
       expect(user.display_name).toBe("Old user");
-      const indexes = old
-        .prepare(`PRAGMA index_list(projects)`)
-        .all()
-        .map((i: any) => i.name);
+      const indexes = (old.prepare(`PRAGMA index_list(projects)`).all() as { name: string }[]).map(
+        (i) => i.name,
+      );
       expect(indexes).toContain("projects_template_slug_idx");
     } finally {
       old.close();

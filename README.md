@@ -22,7 +22,9 @@ A collaborative web-based editor for [Typst](https://typst.app/) documents with 
 ### Prerequisites
 
 - Node.js 22+
-- pnpm
+- pnpm 12 (an older pnpm 12 downloads and runs the pinned version for you)
+
+pnpm is pinned, with its sha512, by `packageManager` in the root `package.json`, and pnpm records the same version in `pnpm-lock.yaml`. The Docker image (through corepack) and CI (through `pnpm/action-setup`) read the version from `packageManager`, so nothing else names it. To move to another version, run `npx corepack@latest use pnpm@<version>`: it rewrites `packageManager` with the new version and digest and reinstalls, which updates the lockfile. Commit both files.
 
 ### Development
 
@@ -42,9 +44,11 @@ docker compose up --build
 
 The app will be available at `http://localhost:3000`.
 
+The server runs as the image's unprivileged `node` user (uid/gid 1000); the image holds only its production dependencies. The container starts as root just long enough for `docker-entrypoint.sh` to give `node` whatever in the data volume it does not already own (files written by earlier images, which ran as root), so the first start after an upgrade may take a moment longer and later starts find nothing to change. It then drops root with `setpriv` and runs the server. `docker compose exec` still opens a root shell by default; add `--user node` to act as the server. The image's health check calls `/api/health` (`docker compose ps` shows the status).
+
 ### Environment
 
-Copy `.env.example` and fill it in. `JWT_SECRET` is required in production: the server refuses to start without a strong value. `TEMPLATE_OWNER_GITHUB_LOGIN` names the GitHub account that owns the templates (see below). `HOST_PORT` sets the localhost port Docker Compose publishes (default 3000). `TYPST_FONT_DIR`, `TEMPLATES_DIR`, `TYPST_BIN` and `DATA_DIR` have defaults and are set for you in the Docker image.
+Copy `.env.example` and fill it in. `JWT_SECRET` is required in production: the server refuses to start without a strong value. `TEMPLATE_OWNER_GITHUB_LOGIN` names the GitHub account that owns the templates (see below). `HOST_PORT` sets the localhost port Docker Compose publishes (default 3000). `TYPST_FONT_DIR` and `TEMPLATES_DIR` are set for you in the Docker image. `TYPST_BIN` defaults to `typst` on your `PATH`, and `DATA_DIR` defaults to `apps/server/data` (`/app/apps/server/data` in the image, where the Compose volume is mounted).
 
 The image includes the Typst CLI (pinned to 0.14.2, the version inside the browser compiler) to render template thumbnails.
 

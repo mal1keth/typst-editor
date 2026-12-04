@@ -273,10 +273,11 @@ self.onmessage = async (e: MessageEvent) => {
       mounted = false;
       self.postMessage({ id: msg.id, type: "reset" });
     }
-  } catch (err: any) {
+  } catch (caught) {
     // WASM exceptions may contain raw Rust Debug output like:
     // [SourceDiagnostic { severity: Error, ... message: "...", ... }]
     // Extract human-readable messages from that format.
+    const err = caught as { message?: string } | null;
     let errorMsg = err?.message || String(err);
     const rawMessages = [...errorMsg.matchAll(/message:\s*"([^"]+)"/g)].map(m => m[1]);
     if (rawMessages.length > 0) {

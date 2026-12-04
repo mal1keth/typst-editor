@@ -4,6 +4,12 @@ import { eq, and } from "drizzle-orm";
 
 type Permission = "read" | "write" | "admin" | "owner";
 
+declare module "hono" {
+  interface ContextVariableMap {
+    projectPermission: Permission;
+  }
+}
+
 export function requireProjectAccess(minPermission: Permission) {
   return createMiddleware(async (c, next) => {
     const user = c.get("user");
@@ -23,7 +29,7 @@ export function requireProjectAccess(minPermission: Permission) {
     }
 
     if (project.ownerId === user.userId) {
-      c.set("projectPermission" as any, "owner");
+      c.set("projectPermission", "owner");
       await next();
       return;
     }
@@ -55,7 +61,7 @@ export function requireProjectAccess(minPermission: Permission) {
       return c.json({ error: "Insufficient permissions" }, 403);
     }
 
-    c.set("projectPermission" as any, collab.permission);
+    c.set("projectPermission", collab.permission);
     await next();
   });
 }

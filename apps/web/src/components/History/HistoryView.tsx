@@ -45,7 +45,7 @@ export function HistoryView({ projectId, selectedFile, fileFilter: externalFileF
           userId: e.userId,
           displayName: e.displayName,
           avatarUrl: e.avatarUrl,
-          source: e.source as any,
+          source: e.source as HistoryGroup["source"],
           summary: null,
           changedFiles: [{ path: filePath, diffType: e.diffType }],
           createdAt: e.createdAt,

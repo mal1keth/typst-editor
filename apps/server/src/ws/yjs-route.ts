@@ -1,4 +1,4 @@
-import type { Hono } from "hono";
+import type { Env, Hono, Schema } from "hono";
 import { createNodeWebSocket, type NodeWebSocket } from "@hono/node-ws";
 import { getCookie } from "hono/cookie";
 import { authorizeWsConnection, type WsAuthResult } from "./authorize.js";
@@ -19,7 +19,7 @@ export { MAX_WS_MESSAGE_BYTES, WS_CLOSE_POLICY_VIOLATION };
  * reaches handleYjsConnection, so no Y.Doc is created and no file is read.
  */
 export function registerYjsRoute(
-  app: Hono<any, any, any>,
+  app: Hono<Env, Schema, string>,
   upgradeWebSocket: NodeWebSocket["upgradeWebSocket"],
 ): void {
   app.get(
@@ -32,7 +32,7 @@ export function registerYjsRoute(
       const token = getCookie(c, "token") || c.req.query("token");
       const shareToken = c.req.query("shareToken");
 
-      let auth: WsAuthResult | null = null;
+      let auth: WsAuthResult | null;
       try {
         auth = await authorizeWsConnection({ projectId, filePath, token, shareToken });
       } catch (err) {
@@ -42,7 +42,7 @@ export function registerYjsRoute(
 
       if (!auth) {
         return {
-          onOpen(_evt: any, ws: any) {
+          onOpen(_evt, ws) {
             ws.close(WS_CLOSE_POLICY_VIOLATION, "Unauthorized");
           },
         };
@@ -50,8 +50,11 @@ export function registerYjsRoute(
 
       const { permission, userInfo } = auth;
       return {
-        onOpen(_evt: any, ws: any) {
-          handleYjsConnection(ws.raw, projectId, filePath, permission, userInfo);
+        onOpen(_evt, ws) {
+          // ws.raw is the `ws` package's socket; handleYjsConnection is typed
+          // against the global WebSocket, whose API it shares.
+          const socket = ws.raw as unknown as WebSocket;
+          handleYjsConnection(socket, projectId, filePath, permission, userInfo);
         },
       };
     })
@@ -62,7 +65,7 @@ export function registerYjsRoute(
  * Create the Node WebSocket adapter for `app`, cap incoming message size at
  * MAX_WS_MESSAGE_BYTES, and register the Yjs route. Used by index.ts and tests.
  */
-export function createYjsWebSocket(app: Hono<any, any, any>): NodeWebSocket {
+export function createYjsWebSocket(app: Hono<Env, Schema, string>): NodeWebSocket {
   const nodeWs = createNodeWebSocket({ app });
   // @hono/node-ws constructs its WebSocketServer with ws's default maxPayload
   // (100 MiB). ws reads options.maxPayload at upgrade time, so lowering it

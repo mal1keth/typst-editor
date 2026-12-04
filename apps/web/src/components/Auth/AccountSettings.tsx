@@ -31,8 +31,8 @@ export function AccountSettings({ user, onClose }: Props) {
       setPassword("");
       setCurrentPassword("");
       await checkAuth();
-    } catch (err: any) {
-      setError(err.message);
+    } catch (err) {
+      setError((err as Error).message);
     } finally {
       setSaving(false);
     }

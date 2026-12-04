@@ -6,7 +6,7 @@ import { db } from "./index.js";
  * Idempotent; called once at server start (and by the test setup).
  */
 export function initDb(): void {
-  migrateDb((db as any).$client);
+  migrateDb(db.$client);
 }
 
 /**

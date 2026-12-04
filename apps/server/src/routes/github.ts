@@ -241,9 +241,6 @@ async function incrementalPull(
   const remotePaths = new Set(
     newTree.tree.filter((i) => i.type === "blob" && i.path).map((i) => i.path!)
   );
-  const remoteDirs = new Set(
-    newTree.tree.filter((i) => i.type === "tree" && i.path).map((i) => i.path!)
-  );
   const diskFiles = listProjectFiles(projectId);
   for (const file of diskFiles) {
     if (file.isDirectory) continue;
@@ -561,7 +558,7 @@ github.post(
       // Create tree (base_tree ensures unchanged files carry over)
       const { data: tree } = await octokit.rest.git.createTree({
         owner, repo,
-        tree: treeEntries as any,
+        tree: treeEntries,
         base_tree: parentCommit.tree.sha,
       });
 
@@ -596,7 +593,9 @@ github.post(
         deletedFiles: deletedPaths.length,
         ...(skipped.length > 0 && { skippedFiles: skipped }),
       });
-    } catch (e: any) {
+    } catch (err) {
+      // Octokit request errors carry GitHub's own message in response.data.
+      const e = err as { message?: string; response?: { data?: { message?: string } } } | null;
       const msg = e?.response?.data?.message || e?.message || String(e);
       return c.json({ error: `Push failed: ${msg}` }, 500);
     }
@@ -721,7 +720,8 @@ github.post(
         .where(eq(schema.projects.id, projectId));
 
       return c.json({ pulled: true, commitSha: remoteSha, fileCount });
-    } catch (e: any) {
+    } catch (err) {
+      const e = err as { message?: string } | null;
       return c.json({ pulled: false, reason: "error", error: e?.message || String(e) });
     }
   }

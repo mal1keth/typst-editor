@@ -30,6 +30,7 @@ function parse(header: string) {
 describe("contentDisposition()", () => {
   it("strips quotes, backslashes and control chars from the ASCII fallback", () => {
     const h = contentDisposition('a"b\\c\r\nd\te\x00f\x7fg.typ');
+    // eslint-disable-next-line no-control-regex -- asserting no control characters remain
     expect(h).not.toMatch(/[\r\n\x00-\x1f\x7f]/);
     const { ascii } = parse(h);
     expect(ascii).toBe("abcdefg.typ");
@@ -92,6 +93,7 @@ describe("GET /download Content-Disposition", () => {
     const res = await download(name);
     expect(res.status).toBe(200);
     const header = res.headers.get("content-disposition")!;
+    // eslint-disable-next-line no-control-regex -- asserting no control characters remain
     expect(header).not.toMatch(/[\x00-\x1f\x7f]/);
     expect(parse(header).ascii).toBe("tabhereesc.typ");
     expect(decodeURIComponent(parse(header).ext!)).toBe(name);

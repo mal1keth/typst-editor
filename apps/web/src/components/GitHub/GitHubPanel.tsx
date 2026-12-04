@@ -34,8 +34,8 @@ export function GitHubPanel({ projectId, onClose, onPullComplete, onBeforePush }
         const r = await api.github.repos();
         setRepos(r);
       }
-    } catch (e: any) {
-      setError(e.message);
+    } catch (e) {
+      setError((e as Error).message);
     } finally {
       setLoading(false);
     }
@@ -50,8 +50,8 @@ export function GitHubPanel({ projectId, onClose, onPullComplete, onBeforePush }
       await api.github.pull(projectId);
       await loadStatus();
       onPullComplete();
-    } catch (e: any) {
-      setError(e.message);
+    } catch (e) {
+      setError((e as Error).message);
     } finally {
       setPulling(false);
     }
@@ -64,8 +64,8 @@ export function GitHubPanel({ projectId, onClose, onPullComplete, onBeforePush }
       await api.github.pull(projectId);
       await loadStatus();
       onPullComplete();
-    } catch (e: any) {
-      setError(e.message);
+    } catch (e) {
+      setError((e as Error).message);
     } finally {
       setPulling(false);
     }
@@ -82,8 +82,8 @@ export function GitHubPanel({ projectId, onClose, onPullComplete, onBeforePush }
       await api.github.push(projectId, commitMsg.trim());
       setCommitMsg("");
       await loadStatus();
-    } catch (e: any) {
-      setError(e.message);
+    } catch (e) {
+      setError((e as Error).message);
     } finally {
       setPushing(false);
     }
@@ -94,8 +94,8 @@ export function GitHubPanel({ projectId, onClose, onPullComplete, onBeforePush }
     try {
       await api.github.unlink(projectId);
       await loadStatus();
-    } catch (e: any) {
-      setError(e.message);
+    } catch (e) {
+      setError((e as Error).message);
     }
   }
 

@@ -152,13 +152,13 @@ export const PreviewPanel = memo(function PreviewPanel({
           if (cancelled) return;
 
           await renderer.renderCanvas({
-            format: "vector" as any,
+            format: "vector",
             artifactContent,
             canvas: canvas.getContext("2d")!,
             pageOffset: page.pageOffset,
             pixelPerPt: PIXEL_PER_PT,
             backgroundColor: "#ffffff",
-          } as any);
+          });
 
           if (cancelled) return;
 
