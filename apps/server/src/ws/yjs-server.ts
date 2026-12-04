@@ -104,16 +104,16 @@ function ownerIsGuestOrUnknown(projectId: string): boolean {
 }
 
 /**
- * Why a socket may not open `filePath`, or null if it may. A path on disk must
- * be a regular file (a folder is refused, even with its old document still in
- * memory); a path not on disk may be opened only by a real user, whose first
- * save creates it. Throws if the path cannot be checked (e.g. ENOTDIR, a path
- * through a file).
+ * Why a socket may not open `filePath` (`refusal`, null if it may), and
+ * whether the path is on disk. A path on disk must be a regular file (a
+ * folder is refused, even with its old document still in memory); a path not
+ * on disk may be opened only by a real user, whose first save creates it.
+ * Throws if the path cannot be checked (e.g. ENOTDIR, a path through a file).
  */
-function openRefusal(projectId: string, filePath: string): string | null {
+function openRefusal(projectId: string, filePath: string): { refusal: string | null; onDisk: boolean } {
   const stat = statSync(resolveProjectPath(projectId, filePath), { throwIfNoEntry: false });
-  if (stat) return stat.isFile() ? null : NOT_A_FILE_REASON;
-  return ownerIsGuestOrUnknown(projectId) ? FILE_NOT_FOUND_REASON : null;
+  if (stat) return { refusal: stat.isFile() ? null : NOT_A_FILE_REASON, onDisk: true };
+  return { refusal: ownerIsGuestOrUnknown(projectId) ? FILE_NOT_FOUND_REASON : null, onDisk: false };
 }
 
 /**
@@ -166,8 +166,9 @@ interface DocState {
   /** The project's owner was a guest when last checked (see overGuestCaps). */
   ownerIsGuest: boolean;
   /**
-   * A save was skipped (over a guest cap) and nothing has been written
-   * since: `dirty` is false, yet the disk does not have the document's text.
+   * The disk does not have the document's text though `dirty` is false: the
+   * file was not on disk when the document was built, or a save was skipped
+   * (over a guest cap), and nothing has been written since.
    */
   diskBehind: boolean;
 }
@@ -179,11 +180,14 @@ const docs = new Map<string, DocState>();
  * session → highest seq written. A session is one tab's collaboration on one
  * file, across its reconnects. Kept when the document is dropped from memory,
  * so a tab whose socket closed before its `saved` message learns it from its
- * next sync; lost on a restart. Each map lists the least recently updated
- * session first and holds at most MAX_SAVED_SESSIONS_PER_DOC.
+ * next sync; lost on a restart. Both levels list the least recently updated
+ * entry first: at most maxSavedSeqsDocs documents, each with at most
+ * MAX_SAVED_SESSIONS_PER_DOC sessions.
  */
 const savedSeqs = new Map<string, Map<string, number>>();
 const MAX_SAVED_SESSIONS_PER_DOC = 100;
+/** Changed only by tests. */
+let maxSavedSeqsDocs = 10_000;
 
 /** A session id a client may choose (the web client sends 32 hex digits). */
 const SESSION_RE = /^[A-Za-z0-9_-]{8,64}$/;
@@ -197,13 +201,35 @@ function recordSaved(key: string, session: string, seq: number): void {
   }
   const previous = saved.get(session);
   if (previous !== undefined && previous >= seq) return;
-  // Deleted and set again, so the map stays in order of last update.
+  // Deleted and set again, so both maps stay in order of last update.
   saved.delete(session);
   saved.set(session, seq);
-  if (saved.size > MAX_SAVED_SESSIONS_PER_DOC) {
-    const oldest = saved.keys().next().value;
-    if (oldest !== undefined) saved.delete(oldest);
+  dropOldest(saved, MAX_SAVED_SESSIONS_PER_DOC);
+  savedSeqs.delete(key);
+  savedSeqs.set(key, saved);
+  dropOldest(savedSeqs, maxSavedSeqsDocs);
+}
+
+/** Drops `map`'s first (least recently updated) entries beyond `max`. */
+function dropOldest(map: Map<string, unknown>, max: number): void {
+  for (const key of map.keys()) {
+    if (map.size <= max) return;
+    map.delete(key);
   }
+}
+
+/** Test-only: lower the number of documents savedSeqs remembers (10,000 by default). */
+export function _setSavedSeqsDocLimitForTests(max: number): void {
+  maxSavedSeqsDocs = max;
+}
+
+/** Whether two decoded state vectors (client id → clock) are equal. */
+function sameStateVector(a: Map<number, number>, b: Map<number, number>): boolean {
+  if (a.size !== b.size) return false;
+  for (const [client, clock] of a) {
+    if (b.get(client) !== clock) return false;
+  }
+  return true;
 }
 
 /** Tells `conn` that its session's changes up to `seq` are on disk. */
@@ -278,7 +304,7 @@ function getOrCreateDoc(projectId: string, filePath: string): DocState {
       recentEditors: new Map(),
       previousContent: content ?? "",
       ownerIsGuest: ownerIsGuestOrUnknown(projectId),
-      diskBehind: false,
+      diskBehind: content === null,
     };
 
     // Track changes
@@ -410,13 +436,14 @@ function scheduleGC(state: DocState) {
 }
 
 /**
- * The document for a new socket, or the reason to refuse the socket: see
- * openRefusal, or FILE_UNREADABLE_REASON if the path cannot be checked or
- * read (logged).
+ * The document for a new socket and whether its file is missing from disk,
+ * or the reason to refuse the socket: see openRefusal, or
+ * FILE_UNREADABLE_REASON if the path cannot be checked or read (logged).
  */
-function openDoc(projectId: string, filePath: string): DocState | string {
+function openDoc(projectId: string, filePath: string): { state: DocState; missing: boolean } | string {
   try {
-    return openRefusal(projectId, filePath) ?? getOrCreateDoc(projectId, filePath);
+    const { refusal, onDisk } = openRefusal(projectId, filePath);
+    return refusal ?? { state: getOrCreateDoc(projectId, filePath), missing: !onDisk };
   } catch (err) {
     console.error(
       `Yjs: cannot open ${JSON.stringify(filePath)} in project ${projectId} (${errorCode(err)}); refusing the socket`,
@@ -510,33 +537,45 @@ export function handleYjsConnection(
   // -- File-level doc state --
   // Refused (see openDoc) rather than left open: the socket would hang with
   // no document.
-  const state = openDoc(projectId, filePath);
-  if (typeof state === "string") {
-    ws.close(WS_CLOSE_POLICY_VIOLATION, state);
+  const opened = openDoc(projectId, filePath);
+  if (typeof opened === "string") {
+    ws.close(WS_CLOSE_POLICY_VIOLATION, opened);
     return;
   }
+  const { state, missing } = opened;
   state.conns.add(ws);
-  // A session id that is not one a client would choose is replaced by a new
-  // one: this socket's saves are still acknowledged, but a later socket is
-  // not told of them.
+  // The client's id is scoped to its user, so another user who learns it
+  // cannot change what this one is told. An id that is not one a client
+  // would choose is replaced by a new one: this socket's saves are still
+  // acknowledged, but a later socket is not told of them.
   const session =
-    requestedSession !== undefined && SESSION_RE.test(requestedSession) ? requestedSession : randomUUID();
+    requestedSession !== undefined && SESSION_RE.test(requestedSession)
+      ? `${userInfo?.userId ?? "anon"}:${requestedSession}`
+      : randomUUID();
   state.sessions.set(ws, session);
   const key = getDocKey(projectId, filePath);
 
   const doc = state.doc;
 
-  // Send initial sync
-  const encoder = Y.encodeStateAsUpdate(doc);
-  ws.send(
-    JSON.stringify({
-      type: "sync",
-      data: Array.from(encoder),
-      lineage: state.lineage,
-      // This session's changes known to be on disk, from earlier sockets.
-      savedSeq: savedSeqs.get(key)?.get(session),
-    })
-  );
+  /** The document's whole state, and what this socket needs to know to use it. */
+  function sendSync() {
+    ws.send(
+      JSON.stringify({
+        type: "sync",
+        data: Array.from(Y.encodeStateAsUpdate(doc)),
+        lineage: state.lineage,
+        // This session's changes known to be on disk, from earlier sockets.
+        savedSeq: savedSeqs.get(key)?.get(session),
+        // The file was not on disk when this socket opened (deleted or
+        // renamed elsewhere, or not created yet).
+        missing: missing || undefined,
+        // This socket's updates are ignored, so it must not wait on one.
+        readOnly: permission === "read" || undefined,
+      })
+    );
+  }
+
+  sendSync();
 
   // -- Project-level presence --
   const presence = getOrCreatePresence(projectId);
@@ -556,6 +595,22 @@ export function handleYjsConnection(
       if (msg.type === "update") {
         // Reject updates from read-only users
         if (permission === "read") return;
+
+        // A restore (`base` set): the client's text written over the state
+        // it synced. Applied on any other state, it could keep two copies of
+        // the text, so it is refused and the client gets the current state
+        // to restore onto instead.
+        const restore = msg.base !== undefined;
+        if (
+          restore &&
+          !sameStateVector(
+            Y.decodeStateVector(new Uint8Array(msg.base)),
+            Y.decodeStateVector(Y.encodeStateVector(doc)),
+          )
+        ) {
+          sendSync();
+          return;
+        }
 
         // Track who made this edit for history attribution
         if (userInfo) {
@@ -586,6 +641,7 @@ export function handleYjsConnection(
             );
           }
         }
+        if (restore) ws.send(JSON.stringify({ type: "restored" }));
       } else if (msg.type === "awareness") {
         // Broadcast awareness to all other clients on the same file
         for (const conn of state.conns) {

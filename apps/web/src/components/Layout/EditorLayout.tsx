@@ -112,6 +112,10 @@ export function EditorLayout({
   const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const collabRef = useRef<CollabState | null>(null);
   const isRemoteUpdateRef = useRef(false);
+  // Set by onReplaced until the editor remounts with the new text. A
+  // keystroke in between goes to the old editor: it must not reach the
+  // Y.Text (at positions in the old text) or start a save of the old text.
+  const replacingRef = useRef(false);
 
   const [showCompilerOutput, setShowCompilerOutput] = useState(false);
   const [showHistory, setShowHistory] = useState(false);
@@ -157,6 +161,11 @@ export function EditorLayout({
     return content || "";
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeFilePath, editorResetKey]);
+
+  // The editor for the latest reset has mounted (its effects run first).
+  useEffect(() => {
+    replacingRef.current = false;
+  }, [editorResetKey]);
 
   const { error, compiling, diagnostics, clearDiagnostics, pages, artifactContent, renderer, triggerCompile } =
     useTypstCompiler(
@@ -288,10 +297,13 @@ export function EditorLayout({
       // The guest-limit close carries its own reason; ws's frame-size close
       // has none ("" here; the text is chosen when shown).
       (reason) => setDocTooLarge(reason),
-      // The file changed elsewhere while this tab was away, and the tab had
-      // nothing unsaved: show the server's text. A pending HTTP save would
-      // write this tab's older text over it, so it is dropped.
+      // The text changed under this tab while it was away: edits made
+      // elsewhere were merged with this tab's, or (with nothing unsaved
+      // here) the server's newer text replaced it. Show it. A pending HTTP
+      // save would write the older text over it, so it is dropped; the
+      // server saves the new text itself.
       (content) => {
+        replacingRef.current = true;
         if (saveTimerRef.current) {
           clearTimeout(saveTimerRef.current);
           saveTimerRef.current = null;
@@ -320,6 +332,7 @@ export function EditorLayout({
 
   const handleChange = useCallback(
     (content: string, changes: ChangeSet) => {
+      if (replacingRef.current) return;
       contentRef.current = content;
       typingUntilRef.current = Date.now() + 300;
 

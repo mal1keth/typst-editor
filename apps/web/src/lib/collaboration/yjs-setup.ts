@@ -55,10 +55,11 @@ export function setupCollaboration(
    */
   onTooLarge?: (reason: string) => void,
   /**
-   * The text was replaced by the server's: the file changed elsewhere while
-   * the server had no copy of this tab's document, and this tab had nothing
-   * unsaved. The editor is not bound to the Y.Text, so it must be reset to
-   * `content` or the next keystroke lands in the wrong place.
+   * The text changed under this tab while it was away: the file changed
+   * elsewhere and this tab had nothing unsaved, or edits made elsewhere were
+   * merged with this tab's on reconnect. The editor is not bound to the
+   * Y.Text, so it must be reset to `content` or the next keystroke lands in
+   * the wrong place.
    */
   onReplaced?: (content: string) => void,
 ): CollabState {
@@ -85,6 +86,16 @@ export function setupCollaboration(
   // before its sync: the old document's state sent into a rebuilt one would
   // double the text there.
   let syncedWs: WebSocket | null = null;
+  // This tab's text was written over a rebuilt document and sent as a
+  // restore, which the server applies only onto the state it was built on.
+  // Until the answer (`restored`, or a new sync if refused), nothing else is
+  // sent, and the server's edits wait in heldUpdates. Kept across a
+  // reconnect: the server may or may not have applied it.
+  let restorePending = false;
+  let restoreSeq = 0;
+  const heldUpdates: Uint8Array[] = [];
+  // False when the server ignores this socket's updates (a read-only link).
+  let canWrite = true;
 
   const state: CollabState = {
     doc: firstDoc,
@@ -110,55 +121,72 @@ export function setupCollaboration(
     },
   };
 
-  /** Sends `update` on `ws`, tagged with the local changes it includes. */
-  function sendUpdate(ws: WebSocket, update: Uint8Array) {
+  /**
+   * Sends `update` on `ws`, tagged with the local changes it includes; with
+   * `base` (the state vector it was built on), as a restore.
+   */
+  function sendUpdate(ws: WebSocket, update: Uint8Array, base?: Uint8Array) {
     ws.send(
       JSON.stringify({
         type: "update",
         data: Array.from(update),
         seq: localSeq,
+        ...(base ? { base: Array.from(base) } : {}),
       })
     );
   }
 
-  localChangeHandlers.set(state, () => {
-    localSeq++;
-    // Debounce: batch rapid keystrokes into one WebSocket send. The document
-    // and socket are read when it fires, as a sync may replace either first.
+  // Debounce: batch rapid keystrokes into one WebSocket send. The document
+  // and socket are read when it fires, as a sync may replace either first.
+  function scheduleSend() {
     if (sendTimer) clearTimeout(sendTimer);
     sendTimer = setTimeout(() => {
       sendTimer = null;
       const ws = state.ws;
-      // Not yet synced (or offline): the next sync sends it instead.
-      if (ws && ws === syncedWs && ws.readyState === WebSocket.OPEN) {
+      // Not yet synced, offline, or a restore awaits its answer: sent then.
+      if (ws && ws === syncedWs && !restorePending && ws.readyState === WebSocket.OPEN) {
         sendUpdate(ws, Y.encodeStateAsUpdate(state.doc));
       }
     }, 50);
+  }
+
+  localChangeHandlers.set(state, () => {
+    localSeq++;
+    scheduleSend();
   });
 
   /**
    * Replaces the document with one built from the server's `update`, which
-   * comes from a document this tab has never synced with: merging the two
-   * would keep both copies of the text. With unsaved local edits this tab's
-   * text wins and is written into the new document; otherwise the server's
-   * text wins, and is returned if it differs from this tab's (for
-   * onReplaced). Returns null if the tab's text stands.
+   * may share no history with this tab's: merging the two could keep both
+   * copies of the text. If this tab has unsaved edits, or the file is gone
+   * from disk (`missing`) and this tab has text, its text wins: it is written
+   * into the new document, to be sent as a restore (`restore`). Otherwise the
+   * server's text wins, and is returned in `replacedWith` if it differs from
+   * this tab's.
    */
-  function rebuildFrom(update: Uint8Array): string | null {
+  function rebuildFrom(
+    update: Uint8Array,
+    missing: boolean,
+  ): { restore: boolean; replacedWith: string | null } {
     const oldDoc = state.doc;
     const tabText = state.ytext.toString();
     const doc = new Y.Doc();
     Y.applyUpdate(doc, update);
     const ytext = doc.getText("content");
     const serverText = ytext.toString();
-    const keepTabText = localSeq > confirmedSeq;
+    const unsaved = localSeq > confirmedSeq;
+    // A file deleted or renamed elsewhere comes back with this tab's text,
+    // rather than the editor emptying.
+    const restore = canWrite && (unsaved || (missing && tabText !== ""));
 
-    if (keepTabText && tabText !== serverText) {
+    if (restore && tabText !== serverText) {
       doc.transact(() => replaceText(ytext, serverText, tabText));
       // No common history to merge with: whatever changed on the server's
       // side since this tab's last save is overwritten.
       console.warn(
-        `The server's copy of ${filePath} was rebuilt while this tab had unsaved edits; this tab's text replaced it.`
+        unsaved
+          ? `The server's copy of ${filePath} was rebuilt while this tab had unsaved edits; this tab's text replaced it.`
+          : `${filePath} is no longer on the server; this tab's text brings it back.`
       );
     }
 
@@ -166,7 +194,7 @@ export function setupCollaboration(
     state.ytext = ytext;
     oldDoc.destroy();
 
-    return !keepTabText && tabText !== serverText ? serverText : null;
+    return { restore, replacedWith: !restore && tabText !== serverText ? serverText : null };
   }
 
   // No token needed in URL — the httpOnly auth cookie is automatically
@@ -204,32 +232,66 @@ export function setupCollaboration(
           if (typeof msg.savedSeq === "number") {
             confirmedSeq = Math.max(confirmedSeq, msg.savedSeq);
           }
+          canWrite = msg.readOnly !== true;
           const syncLineage: string | null = typeof msg.lineage === "string" ? msg.lineage : null;
+          const firstSync = lineage === null;
+          // Merge only into the server document this tab last synced with,
+          // and not while it may or may not hold a restore of this tab's
+          // text (a refused restore's new sync, or a reconnect before the
+          // answer): the histories might not match.
+          const merge = !restorePending && (firstSync || syncLineage === lineage);
+          restorePending = false;
+          heldUpdates.length = 0;
+          let restore = false;
           let replacedWith: string | null = null;
-          if (lineage === null || syncLineage === lineage) {
-            // The first sync, or the same server document after a short
-            // drop: the histories match, so merge.
+          if (merge) {
+            const before = state.ytext.toString();
             Y.applyUpdate(state.doc, update);
+            const merged = state.ytext.toString();
+            // Edits made elsewhere while this tab was away. The merge keeps
+            // this tab's own, so the editor can take the result.
+            if (!firstSync && merged !== before) replacedWith = merged;
           } else {
-            replacedWith = rebuildFrom(update);
+            ({ restore, replacedWith } = rebuildFrom(update, msg.missing === true));
           }
           lineage = syncLineage;
           syncedWs = ws;
 
           // Send what the server lacks: edits made while offline, or (after
-          // a rebuild) this tab's text.
-          if (localSeq > confirmedSeq && ws.readyState === WebSocket.OPEN) {
+          // a rebuild) this tab's text, as a restore. A restore is sent even
+          // if the texts match, so that its seq is acknowledged.
+          if (restore) {
+            restorePending = true;
+            restoreSeq = localSeq;
+          }
+          if ((restore || localSeq > confirmedSeq) && ws.readyState === WebSocket.OPEN) {
             if (sendTimer) {
               clearTimeout(sendTimer);
               sendTimer = null;
             }
-            sendUpdate(ws, Y.encodeStateAsUpdate(state.doc, Y.encodeStateVectorFromUpdate(update)));
+            const serverState = Y.encodeStateVectorFromUpdate(update);
+            const diff = Y.encodeStateAsUpdate(state.doc, serverState);
+            sendUpdate(ws, diff, restore ? serverState : undefined);
           }
           if (replacedWith !== null) onReplaced?.(replacedWith);
           onRemoteUpdate(state.ytext.toString());
         } else if (msg.type === "update") {
           const update = new Uint8Array(msg.data);
-          Y.applyUpdate(state.doc, update);
+          if (restorePending) {
+            // If the restore is refused, the new sync includes this. If it
+            // is applied, this came first and added nothing (or the restore
+            // would have been refused), so it applies after (`restored`).
+            heldUpdates.push(update);
+          } else {
+            Y.applyUpdate(state.doc, update);
+            onRemoteUpdate(state.ytext.toString());
+          }
+        } else if (msg.type === "restored") {
+          // The server applied the restore. Edits made since it was sent
+          // were held back; send them now.
+          restorePending = false;
+          for (const update of heldUpdates.splice(0)) Y.applyUpdate(state.doc, update);
+          if (localSeq > restoreSeq) scheduleSend();
           onRemoteUpdate(state.ytext.toString());
         } else if (msg.type === "saved") {
           // The server wrote this tab's changes up to msg.seq to disk.
@@ -253,6 +315,7 @@ export function setupCollaboration(
       state.connected = false;
       state.ws = null;
       syncedWs = null;
+      heldUpdates.length = 0;
       onConnectionChange(false, 0);
       onPresenceChange?.([]);
 

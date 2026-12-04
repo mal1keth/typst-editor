@@ -10,8 +10,15 @@ import { Hono } from "hono";
 import WsWebSocket, { type WebSocketServer } from "ws";
 import * as Y from "yjs";
 import { GUEST_MAX_FILE_BYTES } from "../src/lib/guest.js";
-import { readProjectFile, writeProjectFile } from "../src/lib/storage.js";
-import { authCookie, createGuest, createProject, createShareLink, createUser } from "./helpers.js";
+import { deleteProjectFile, readProjectFile, writeProjectFile } from "../src/lib/storage.js";
+import {
+  addCollaborator,
+  authCookie,
+  createGuest,
+  createProject,
+  createShareLink,
+  createUser,
+} from "./helpers.js";
 
 type YjsServer = typeof import("../src/ws/yjs-server.js");
 
@@ -78,6 +85,12 @@ let ownerCookie: string;
 
 /** Delay before the client handles each message from the server (network latency). */
 let messageDelayMs = 0;
+/** New sockets start held: the client handles nothing from the server until release(). */
+let holdNewSockets = false;
+/** A socket that sends a based update (a restore) is held right after, so its answer waits. */
+let holdAfterRestore = false;
+/** Based updates (restores) are recorded but never reach the server, as if lost. */
+let loseRestores = false;
 const onmessageAttribute = Object.getOwnPropertyDescriptor(WsWebSocket.prototype, "onmessage")!;
 
 /**
@@ -92,6 +105,15 @@ class TestSocket extends WsWebSocket {
   readonly sent: any[] = [];
   /** "sent:<type>" and "handled:<type>", in the order the client did them. */
   readonly log: string[] = [];
+  /** While held, messages from the server wait here for release(). */
+  private held = holdNewSockets;
+  private readonly queued: Array<() => void> = [];
+
+  /** Lets the client handle the messages held so far, and later ones as they come. */
+  release(): void {
+    this.held = false;
+    for (const deliver of this.queued.splice(0)) deliver();
+  }
 
   constructor(url: string) {
     super(url, { headers: url.includes("shareToken=") ? {} : { Cookie: ownerCookie } });
@@ -107,8 +129,12 @@ class TestSocket extends WsWebSocket {
               this.log.push(`handled:${JSON.parse(String(event.data)).type}`);
               handler.call(this, event);
             };
-            if (messageDelayMs > 0) setTimeout(run, messageDelayMs);
-            else run();
+            const deliver = () => {
+              if (messageDelayMs > 0) setTimeout(run, messageDelayMs);
+              else run();
+            };
+            if (this.held) this.queued.push(deliver);
+            else deliver();
           });
         onmessageAttribute.set!.call(this, wrapped);
       },
@@ -117,8 +143,11 @@ class TestSocket extends WsWebSocket {
 
   override send(data: any, ...rest: any[]): void {
     const msg = JSON.parse(String(data));
+    const restore = msg.type === "update" && msg.base !== undefined;
     this.sent.push(msg);
-    this.log.push(`sent:${msg.type}`);
+    this.log.push(restore ? "sent:restore" : `sent:${msg.type}`);
+    if (restore && holdAfterRestore) this.held = true;
+    if (restore && loseRestores) return;
     (super.send as (...args: unknown[]) => void)(data, ...rest);
   }
 }
@@ -182,6 +211,11 @@ function resynced(collab: ClientCollab, before: TestSocket | null): boolean {
   return collab.ws !== before && synced(collab);
 }
 
+/** A socket newer than `before` has received its sync (handled or not). */
+function syncArrived(collab: ClientCollab, before: TestSocket | null): boolean {
+  return !!collab.ws && collab.ws !== before && collab.ws.received.some((m) => m.type === "sync");
+}
+
 /** The server has acknowledged a save on the client's current socket. */
 function savedAck(collab: ClientCollab): boolean {
   return !!collab.ws && collab.ws.received.some((m) => m.type === "saved");
@@ -192,6 +226,7 @@ function lineageOf(socket: TestSocket | null): unknown {
 }
 
 const disk = (projectId: string) => readProjectFile(projectId, FILE);
+const updatesSent = (socket: TestSocket) => socket.sent.filter((m) => m.type === "update");
 
 // ── The server side ───────────────────────────────────────────────────
 
@@ -241,10 +276,20 @@ interface RawSocket {
   next(type: string, ms?: number): Promise<any>;
 }
 
-/** A bare socket (as the owner by default), with the current protocol version and `session` if given. */
-function openRaw(r: Running, projectId: string, session?: string, cookie = ownerCookie): RawSocket {
+interface RawOptions {
+  /** Sent as `session=` if given. */
+  session?: string;
+  /** The owner's by default. */
+  cookie?: string;
+  /** FILE by default. */
+  file?: string;
+}
+
+/** A bare socket with the current protocol version. */
+function openRaw(r: Running, projectId: string, opts: RawOptions = {}): RawSocket {
+  const { session, cookie = ownerCookie, file = FILE } = opts;
   const query = session === undefined ? "v=2" : `v=2&session=${encodeURIComponent(session)}`;
-  const ws = new WsWebSocket(`ws://127.0.0.1:${r.port}/ws/yjs/${projectId}/${FILE}?${query}`, {
+  const ws = new WsWebSocket(`ws://127.0.0.1:${r.port}/ws/yjs/${projectId}/${file}?${query}`, {
     headers: { Cookie: cookie },
   });
   const messages: any[] = [];
@@ -299,6 +344,9 @@ beforeAll(async () => {
 afterEach(async () => {
   for (const c of clients.splice(0)) c.destroy();
   messageDelayMs = 0;
+  holdNewSockets = false;
+  holdAfterRestore = false;
+  loseRestores = false;
   if (running) await crash(running);
 });
 
@@ -416,7 +464,7 @@ describe("edits made while disconnected", () => {
   it("reach the server on reconnect to the same document, with no keystroke after", async () => {
     const projectId = await createProject(ownerId, { [FILE]: INITIAL });
     const r = await startServer(0, { saveMs: FAST.saveMs, gcMs: SLOW.gcMs });
-    const { collab: a } = openClient(projectId);
+    const { collab: a, replaced } = openClient(projectId);
     await until(() => synced(a), "first sync");
 
     const before = a.ws!;
@@ -426,6 +474,7 @@ describe("edits made while disconnected", () => {
 
     await until(() => resynced(a, before), "reconnect", RECONNECT_WAIT_MS);
     expect(lineageOf(a.ws)).toBe(lineageOf(before)); // the server kept its document
+    expect(replaced).toEqual([]); // the merge changed nothing the tab did not have
     await settle(() => disk(projectId) === "Hello world!");
     expect({ ytext: a.ytext.toString(), disk: disk(projectId) }).toEqual({
       ytext: "Hello world!",
@@ -679,8 +728,14 @@ describe("the server saved the tab's edits, but the acknowledgement was lost", (
 
 describe("sessions", () => {
   /** Sends `session`'s change `seq` (a no-op update) and waits for its acknowledgement. */
-  async function ack(r: Running, projectId: string, session: string, seq: number): Promise<void> {
-    const raw = openRaw(r, projectId, session);
+  async function ack(
+    r: Running,
+    projectId: string,
+    session: string,
+    seq: number,
+    opts: RawOptions = {},
+  ): Promise<void> {
+    const raw = openRaw(r, projectId, { ...opts, session });
     try {
       await raw.next("sync");
       const empty = Y.encodeStateAsUpdate(new Y.Doc());
@@ -692,8 +747,13 @@ describe("sessions", () => {
   }
 
   /** The savedSeq a new socket for `session` is told in its sync. */
-  async function savedSeqFor(r: Running, projectId: string, session: string, cookie = ownerCookie): Promise<unknown> {
-    const raw = openRaw(r, projectId, session, cookie);
+  async function savedSeqFor(
+    r: Running,
+    projectId: string,
+    session: string,
+    opts: RawOptions = {},
+  ): Promise<unknown> {
+    const raw = openRaw(r, projectId, { ...opts, session });
     try {
       return (await raw.next("sync")).savedSeq;
     } finally {
@@ -736,7 +796,7 @@ describe("sessions", () => {
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     try {
       // One more character: the save is skipped and the socket closed (1009).
-      const first = openRaw(r, projectId, "guest-tab-one", cookie);
+      const first = openRaw(r, projectId, { session: "guest-tab-one", cookie });
       const sync = await first.next("sync");
       const doc = new Y.Doc();
       Y.applyUpdate(doc, new Uint8Array(sync.data));
@@ -749,16 +809,70 @@ describe("sessions", () => {
 
       // The document is still in memory, clean but not on disk: a resend of
       // the same change must not be acknowledged.
-      const second = openRaw(r, projectId, "guest-tab-two", cookie);
+      const second = openRaw(r, projectId, { session: "guest-tab-two", cookie });
       expect((await second.next("sync")).savedSeq).toBeUndefined();
       second.ws.send(JSON.stringify({ type: "update", data: Array.from(update), seq: 1 }));
       await expect(second.next("saved", 500)).rejects.toThrow("timeout");
       second.ws.terminate();
-      expect(await savedSeqFor(r, projectId, "guest-tab-one", cookie)).toBeUndefined();
+      expect(await savedSeqFor(r, projectId, "guest-tab-one", { cookie })).toBeUndefined();
       expect(readProjectFile(projectId, FILE)).toBe(atCap);
     } finally {
       warn.mockRestore();
     }
+  });
+
+  it("a session id is per user: another user sending it does not change what the first is told", async () => {
+    const projectId = await createProject(ownerId, { [FILE]: INITIAL });
+    const writer = await createUser("Writer");
+    await addCollaborator(projectId, writer, "write");
+    const writerCookie = await authCookie(writer);
+    const r = await startServer(0, FAST);
+    await ack(r, projectId, "same-session-id", 7);
+    await ack(r, projectId, "same-session-id", 100, { cookie: writerCookie });
+
+    expect(await savedSeqFor(r, projectId, "same-session-id")).toBe(7);
+    expect(await savedSeqFor(r, projectId, "same-session-id", { cookie: writerCookie })).toBe(100);
+  });
+
+  it("a file that is not on disk is not acknowledged as saved until it is written", async () => {
+    const projectId = await createProject(ownerId, { [FILE]: INITIAL });
+    const r = await startServer(0, FAST);
+    const raw = openRaw(r, projectId, { session: "new-file-tab", file: "new.typ" });
+    try {
+      const sync = await raw.next("sync");
+      expect(sync.missing).toBe(true);
+      const empty = Y.encodeStateAsUpdate(new Y.Doc());
+      raw.ws.send(JSON.stringify({ type: "update", data: Array.from(empty), seq: 1 }));
+      await expect(raw.next("saved", 500)).rejects.toThrow("timeout");
+
+      const doc = new Y.Doc();
+      doc.getText("content").insert(0, "new");
+      raw.ws.send(JSON.stringify({ type: "update", data: Array.from(Y.encodeStateAsUpdate(doc)), seq: 2 }));
+      expect((await raw.next("saved")).seq).toBe(2);
+      expect(readProjectFile(projectId, "new.typ")).toBe("new");
+    } finally {
+      raw.ws.terminate();
+    }
+  });
+
+  it("remembers sessions for a bounded number of files, forgetting the one saved longest ago", async () => {
+    const files = ["f0.typ", "f1.typ", "f2.typ", "f3.typ"];
+    const projectId = await createProject(ownerId, Object.fromEntries(files.map((f) => [f, "x"])));
+    const r = await startServer(0, { saveMs: FAST.saveMs, gcMs: SLOW.gcMs });
+    r.yjs._setSavedSeqsDocLimitForTests(3);
+    await ack(r, projectId, "tab-0123456789", 1, { file: "f0.typ" });
+    await ack(r, projectId, "tab-0123456789", 1, { file: "f1.typ" });
+    await ack(r, projectId, "tab-0123456789", 1, { file: "f2.typ" });
+    await ack(r, projectId, "tab-0123456789", 2, { file: "f0.typ" }); // saved again: now the most recent
+    await ack(r, projectId, "tab-0123456789", 1, { file: "f3.typ" });
+
+    const told = async (file: string) => savedSeqFor(r, projectId, "tab-0123456789", { file });
+    expect([await told("f0.typ"), await told("f1.typ"), await told("f2.typ"), await told("f3.typ")]).toEqual([
+      2,
+      undefined,
+      1,
+      1,
+    ]);
   });
 
   it("remembers at most 100 sessions per file, forgetting the one saved longest ago", async () => {
@@ -773,6 +887,293 @@ describe("sessions", () => {
     expect(await savedSeqFor(r, projectId, session(1))).toBeUndefined();
     expect(await savedSeqFor(r, projectId, session(2))).toBe(1);
     expect(await savedSeqFor(r, projectId, session(100))).toBe(1);
+  });
+});
+
+describe("two tabs with unsaved edits at a restart", () => {
+  // A types at the start and B at the end; each sees the other's edit, and
+  // the server restarts before saving either. Both reconnect, and both syncs
+  // (built from the same new document) arrive before either is handled.
+  // `first` then handles its sync, and restores its text, before the other.
+  for (const latency of [0, 20]) {
+    for (const first of ["A", "B"] as const) {
+      it(`one copy of the text when ${first} restores first (latency ${latency} ms)`, async () => {
+        const projectId = await createProject(ownerId, { [FILE]: INITIAL });
+        const r = await startServer(0, SLOW);
+        const a = openClient(projectId);
+        const b = openClient(projectId);
+        await until(() => synced(a.collab) && synced(b.collab), "both synced");
+        type(a.collab, 0, "A");
+        await until(() => b.collab.ytext.toString() === "AHello world", "B sees A's edit");
+        type(b.collab, 12, "B");
+        await until(() => a.collab.ytext.toString() === "AHello worldB", "A sees B's edit");
+        await sleep(100);
+        expect(disk(projectId)).toBe(INITIAL);
+
+        const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+        try {
+          const beforeA = a.collab.ws;
+          const beforeB = b.collab.ws;
+          messageDelayMs = latency;
+          holdNewSockets = true;
+          await crash(r);
+          const r2 = await startServer(r.port, FAST);
+          await until(
+            () => syncArrived(a.collab, beforeA) && syncArrived(b.collab, beforeB),
+            "both syncs arrive",
+            RECONNECT_WAIT_MS,
+          );
+          holdNewSockets = false;
+          const [one, other] = first === "A" ? [a, b] : [b, a];
+          one.collab.ws!.release();
+          await settle(() => one.collab.ws!.log.includes("handled:restored"), 1000);
+          other.collab.ws!.release();
+          await settle(() => other.collab.ws!.log.includes("handled:restored"), 1000);
+
+          await settle(() => disk(projectId) === "AHello worldB");
+          expect({
+            a: a.collab.ytext.toString(),
+            b: b.collab.ytext.toString(),
+            server: await serverText(r2, projectId),
+            disk: disk(projectId),
+          }).toEqual({ a: "AHello worldB", b: "AHello worldB", server: "AHello worldB", disk: "AHello worldB" });
+          // The second restore was built on the sync from before the first,
+          // so the server refused it and sent a new sync.
+          expect(other.collab.ws!.log.filter((e) => e === "handled:sync")).toHaveLength(2);
+        } finally {
+          warn.mockRestore();
+        }
+      });
+    }
+  }
+
+  it("a restore refused because another tab's edit came after its sync: one copy, the tab's text", async () => {
+    const projectId = await createProject(ownerId, { [FILE]: INITIAL });
+    const r = await startServer(0, SLOW);
+    const a = openClient(projectId);
+    await until(() => synced(a.collab), "first sync");
+    type(a.collab, 11, "!");
+    await until(() => a.collab.ws!.log.includes("sent:update"), "edit sent");
+
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const before = a.collab.ws;
+      holdNewSockets = true;
+      await crash(r);
+      const r2 = await startServer(r.port, FAST);
+      await until(() => syncArrived(a.collab, before), "A's sync arrives", RECONNECT_WAIT_MS);
+      holdNewSockets = false;
+
+      // C opens the rebuilt document and types before A handles its sync.
+      const c = openClient(projectId);
+      await until(() => synced(c.collab), "C's sync");
+      type(c.collab, 0, "X");
+      await until(() => c.collab.ws!.log.includes("sent:update"), "C's edit sent");
+      await sleep(50);
+      a.collab.ws!.release();
+
+      await settle(() => a.collab.ws!.log.includes("handled:restored"));
+      await settle(() => disk(projectId) === "Hello world!");
+      expect({
+        a: a.collab.ytext.toString(),
+        c: c.collab.ytext.toString(),
+        server: await serverText(r2, projectId),
+        disk: disk(projectId),
+      }).toEqual({ a: "Hello world!", c: "Hello world!", server: "Hello world!", disk: "Hello world!" });
+      expect(a.collab.ws!.log.filter((e) => e === "handled:sync")).toHaveLength(2);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it("a deletion made elsewhere between the sync and the restore is kept on both sides", async () => {
+    // Deleting adds nothing to a state vector, so the restore is still
+    // applied; the tab must then apply the deletion it held back.
+    const projectId = await createProject(ownerId, { [FILE]: INITIAL });
+    const r = await startServer(0, SLOW);
+    const a = openClient(projectId);
+    await until(() => synced(a.collab), "first sync");
+    type(a.collab, 11, "!");
+    await until(() => a.collab.ws!.log.includes("sent:update"), "edit sent");
+
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const before = a.collab.ws;
+      holdNewSockets = true;
+      await crash(r);
+      const r2 = await startServer(r.port, FAST);
+      await until(() => syncArrived(a.collab, before), "A's sync arrives", RECONNECT_WAIT_MS);
+      holdNewSockets = false;
+
+      const c = openClient(projectId);
+      await until(() => synced(c.collab), "C's sync");
+      edit(c.collab, 0, 1, ""); // deletes the "H"
+      await until(() => c.collab.ws!.log.includes("sent:update"), "C's edit sent");
+      await sleep(50);
+      a.collab.ws!.release();
+
+      await settle(() => a.collab.ws!.log.includes("handled:restored"));
+      await settle(() => disk(projectId) === "ello world!");
+      expect({
+        a: a.collab.ytext.toString(),
+        c: c.collab.ytext.toString(),
+        server: await serverText(r2, projectId),
+        disk: disk(projectId),
+      }).toEqual({ a: "ello world!", c: "ello world!", server: "ello world!", disk: "ello world!" });
+      expect(a.collab.ws!.log.filter((e) => e === "handled:sync")).toHaveLength(1); // not refused
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it("edits typed while a restore awaits its answer are sent after it", async () => {
+    const projectId = await createProject(ownerId, { [FILE]: INITIAL });
+    const r = await startServer(0, SLOW);
+    const a = openClient(projectId);
+    await until(() => synced(a.collab), "first sync");
+    type(a.collab, 11, "!");
+    await until(() => a.collab.ws!.log.includes("sent:update"), "edit sent");
+
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const before = a.collab.ws;
+      await crash(r);
+      holdAfterRestore = true;
+      await startServer(r.port, FAST);
+      await until(() => resynced(a.collab, before), "reconnect", RECONNECT_WAIT_MS);
+      const socket = a.collab.ws!;
+      await until(() => socket.log.includes("sent:restore"), "restore sent");
+      holdAfterRestore = false;
+
+      type(a.collab, 12, "?");
+      await sleep(200); // well past the send debounce
+      expect(updatesSent(socket)).toHaveLength(1); // the restore only
+      socket.release();
+
+      await settle(() => disk(projectId) === "Hello world!?");
+      expect({ ytext: a.collab.ytext.toString(), disk: disk(projectId) }).toEqual({
+        ytext: "Hello world!?",
+        disk: "Hello world!?",
+      });
+      const log = socket.log;
+      expect(log.lastIndexOf("sent:update")).toBeGreaterThan(log.indexOf("handled:restored"));
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  for (const [label, applied] of [
+    ["after the server applied it", true],
+    ["before the server got it", false],
+  ] as const) {
+    it(`a reconnect while a restore awaits its answer (${label}): one copy`, async () => {
+      const projectId = await createProject(ownerId, { [FILE]: INITIAL });
+      const r = await startServer(0, SLOW);
+      const a = openClient(projectId);
+      await until(() => synced(a.collab), "first sync");
+      type(a.collab, 11, "!");
+      await until(() => a.collab.ws!.log.includes("sent:update"), "edit sent");
+
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+      try {
+        const before = a.collab.ws;
+        await crash(r);
+        if (applied) holdAfterRestore = true;
+        else loseRestores = true;
+        const r2 = await startServer(r.port, FAST);
+        await until(() => resynced(a.collab, before), "reconnect", RECONNECT_WAIT_MS);
+        const pending = a.collab.ws!;
+        await until(() => pending.log.includes("sent:restore"), "restore sent");
+        holdAfterRestore = false;
+        loseRestores = false;
+        if (applied) await until(() => disk(projectId) === "Hello world!", "restore applied and saved");
+        else expect(await serverText(r2, projectId)).toBe(INITIAL);
+        expect(pending.log).not.toContain("handled:restored");
+
+        pending.terminate();
+        await until(() => resynced(a.collab, pending), "reconnect again", RECONNECT_WAIT_MS);
+        await settle(() => a.collab.ws!.log.includes("handled:restored"));
+        await settle(() => disk(projectId) === "Hello world!");
+        expect({
+          a: a.collab.ytext.toString(),
+          server: await serverText(r2, projectId),
+          disk: disk(projectId),
+        }).toEqual({ a: "Hello world!", server: "Hello world!", disk: "Hello world!" });
+      } finally {
+        warn.mockRestore();
+      }
+    });
+  }
+});
+
+describe("the file is gone from disk when the tab comes back", () => {
+  it("a tab with nothing unsaved keeps its text, and the file comes back", async () => {
+    const projectId = await createProject(ownerId, { [FILE]: INITIAL });
+    const r = await startServer(0, FAST);
+    const a = openClient(projectId);
+    await until(() => synced(a.collab), "first sync");
+    type(a.collab, 11, "!");
+    await until(() => savedAck(a.collab), "saved");
+
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const before = a.collab.ws;
+      await crash(r);
+      deleteProjectFile(projectId, FILE);
+      await startServer(r.port, FAST);
+      await until(() => resynced(a.collab, before), "reconnect", RECONNECT_WAIT_MS);
+      await settle(() => disk(projectId) === "Hello world!");
+      expect({ ytext: a.collab.ytext.toString(), disk: disk(projectId) }).toEqual({
+        ytext: "Hello world!",
+        disk: "Hello world!",
+      });
+      expect(a.replaced).toEqual([]);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it("a read-only viewer shows it empty and sends nothing", async () => {
+    const projectId = await createProject(ownerId, { [FILE]: INITIAL });
+    const readLink = await createShareLink(projectId, ownerId, { permission: "read" });
+    const r = await startServer(0, FAST);
+    const v = openClient(projectId, { shareToken: readLink });
+    await until(() => synced(v.collab), "first sync");
+
+    const before = v.collab.ws!;
+    await crash(r);
+    deleteProjectFile(projectId, FILE);
+    await startServer(r.port, FAST);
+    await until(() => resynced(v.collab, before), "reconnect", RECONNECT_WAIT_MS);
+    await sleep(FAST.saveMs * 2);
+    expect(v.collab.ytext.toString()).toBe("");
+    expect(v.replaced).toEqual([""]);
+    expect(updatesSent(v.collab.ws!)).toHaveLength(0);
+    expect(disk(projectId)).toBeNull();
+  });
+});
+
+describe("the same document changed while the tab was away", () => {
+  it("the merged text is handed to the editor", async () => {
+    const projectId = await createProject(ownerId, { [FILE]: INITIAL });
+    const r = await startServer(0, FAST);
+    const a = openClient(projectId);
+    const b = openClient(projectId);
+    await until(() => synced(a.collab) && synced(b.collab), "both synced");
+
+    // B stays connected, so the server keeps the document while A is away.
+    const before = a.collab.ws!;
+    before.terminate();
+    await until(() => a.collab.ws === null, "A disconnected");
+    type(b.collab, 0, "B ");
+    await until(() => savedAck(b.collab), "B's edit saved");
+
+    await until(() => resynced(a.collab, before), "A reconnects", RECONNECT_WAIT_MS);
+    expect(lineageOf(a.collab.ws)).toBe(lineageOf(before));
+    expect(r.yjs._openDocKeysForTests()).toContain(`${projectId}:${FILE}`);
+    expect(a.collab.ytext.toString()).toBe("B Hello world");
+    expect(a.replaced).toEqual(["B Hello world"]);
+    expect(b.replaced).toEqual([]); // a first sync never asks for a remount
   });
 });
 
@@ -810,7 +1211,8 @@ describe("the socket's sync arrives late", () => {
         disk: "Hello world!?",
       });
       const log = a.ws!.log;
-      expect(log.indexOf("sent:update")).toBeGreaterThan(log.indexOf("handled:sync"));
+      const firstSend = log.findIndex((e) => e === "sent:update" || e === "sent:restore");
+      expect(firstSend).toBeGreaterThan(log.indexOf("handled:sync"));
     } finally {
       warn.mockRestore();
     }
