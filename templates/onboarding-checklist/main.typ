@@ -27,7 +27,7 @@
 // The new employee
 
 #let employee = (
-  name: "Arjun Mehta",
+  name: "Rohan Desai",
   id: "ACME-0162",                  // employee ID; none to leave out
   designation: "Senior accounts executive",
   department: "Finance",
@@ -167,9 +167,10 @@
     .flatten(),
 )
 
-#for section in checklist {
+#for section in as-list(checklist) {
   heading(level: 2, section.stage)
-  stage-table(section.tasks)
+  let tasks = as-list(section.tasks, rows: true)
+  if tasks.len() == 0 [No tasks.] else { stage-table(tasks) }
 }
 
 == Documents to collect
@@ -178,7 +179,7 @@
   columns: (auto, auto, 1fr),
   align: (col, row) => if col == 0 { center + horizon } else { left + horizon },
   table-head([], [Document], [What to collect]),
-  ..documents.map(((name, note)) => (checkbox(), name, note)).flatten(),
+  ..as-list(documents, rows: true).map(((name, note)) => (checkbox(), name, note)).flatten(),
 )
 
 #v(1.5em)

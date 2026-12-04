@@ -133,29 +133,35 @@
   ("Minutes by", meeting.minutes-by),
 ))
 
+// The lists as arrays, even when a list of one lost its trailing comma.
+#let present = as-list(attendees, rows: true)
+#let absent = as-list(absentees, rows: true)
+#let items = as-list(agenda).map(item => (..item, decisions: as-list(item.at("decisions", default: ()))))
+#let action-rows = as-list(actions, rows: true)
+
 // One line per person: the name, then the role in grey.
-#let people(list) = list.map(((name, role)) => [#name #text(fill: muted)[(#role)]]).join(linebreak())
+#let people(rows) = rows.map(((name, role)) => [#name #text(fill: muted)[(#role)]]).join(linebreak())
 
 #grid(
   columns: (1fr, 1fr),
   column-gutter: 2em,
   [
     == Present
-    #people(attendees)
+    #people(present)
   ],
   [
     == Absent
-    #if absentees.len() == 0 [None] else { people(absentees) }
+    #if absent.len() == 0 [None] else { people(absent) }
   ],
 )
 
 == Agenda
 
-#enum(..agenda.map(item => [#item.title]))
+#enum(..items.map(item => [#item.title]))
 
 == Discussion
 
-#for (i, item) in agenda.enumerate() {
+#for (i, item) in items.enumerate() {
   block(breakable: false, below: 1em)[
     #strong[#(i + 1). #item.title] \
     #item.discussion
@@ -164,7 +170,7 @@
 
 == Decisions
 
-#let decided = agenda.enumerate().filter(((i, item)) => item.decisions.len() > 0)
+#let decided = items.enumerate().filter(((i, item)) => item.decisions.len() > 0)
 #if decided.len() == 0 [
   No decisions were recorded.
 ] else {
@@ -179,14 +185,14 @@
 
 == Action items
 
-#if actions.len() == 0 [
+#if action-rows.len() == 0 [
   No action items.
 ] else {
   table(
     columns: (auto, 1fr, auto, auto),
     align: (col, row) => if col == 0 { right } else { left },
     table-head([\#], [Action], [Owner], [Due by]),
-    ..actions.enumerate().map(((i, (action, owner, due))) => (str(i + 1), action, owner, due)).flatten(),
+    ..action-rows.enumerate().map(((i, (action, owner, due))) => (str(i + 1), action, owner, due)).flatten(),
   )
 }
 

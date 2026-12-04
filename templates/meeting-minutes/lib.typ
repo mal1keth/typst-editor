@@ -486,3 +486,23 @@
 // A count with its unit, in the plural when it is not 1:
 //   plural(1, "day") -> "1 day"     plural(30, "day") -> "30 days"
 #let plural(n, unit) = str(n) + " " + unit + if n == 1 { "" } else { "s" }
+
+// ---------------------------------------------------------------------------
+// Lists from the data block
+
+// An editor-supplied list as an array, so a loop over it always sees items.
+// In Typst a list of one written without its trailing comma is not a list:
+// ("PAN card") is just the string, and ((title: "Intro")) just the
+// dictionary. as-list() wraps such a value back into a one-item array;
+// none gives an empty array.
+//   as-list(("A", "B")) -> ("A", "B")     as-list("A") -> ("A",)
+// With `rows: true`, for lists of rows such as (name, role) pairs: a single
+// row written without its trailing comma, ("Neha", "Chair"), arrives as an
+// array of plain values, and is wrapped too.
+//   as-list(("Neha", "Chair"), rows: true) -> (("Neha", "Chair"),)
+#let as-list(value, rows: false) = {
+  if value == none { return () }
+  if type(value) != array { return (value,) }
+  if rows and value.len() > 0 and type(value.first()) != array { return (value,) }
+  value
+}

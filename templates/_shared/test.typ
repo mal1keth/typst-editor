@@ -136,3 +136,18 @@ Refers to #clause-ref(<second>).
 // A boxed notice.
 #assert.eq(type(note-box[Sample policy.]), content)
 #note-box[*Sample policy.* Adapt it to your company before you use it.]
+
+// Lists from the data block: a one-item list without its trailing comma
+// still gives one item.
+#assert.eq(as-list(("A", "B")), ("A", "B"))
+#assert.eq(as-list(("A")), ("A",))
+#assert.eq(as-list(("A",)), ("A",))
+#assert.eq(as-list(()), ())
+#assert.eq(as-list(none), ())
+#assert.eq(as-list([Content]), ([Content],))
+#assert.eq(as-list((title: "Intro")), ((title: "Intro"),))
+#assert.eq(as-list(((title: "Intro"), (title: "Close"))).len(), 2)
+#assert.eq(as-list(("Neha", "Chair"), rows: true), (("Neha", "Chair"),))
+#assert.eq(as-list((("Neha", "Chair"),), rows: true), (("Neha", "Chair"),))
+#assert.eq(as-list((("Neha", "Chair"), ("Ravi", "Member")), rows: true).len(), 2)
+#assert.eq(as-list((), rows: true), ())

@@ -179,15 +179,16 @@
   )
 ]
 
+// Steps are numbered inside the Procedure clause: 4.1, 4.2, …
 #clause[Procedure][
-  #for (i, step) in procedure.enumerate() {
+  #for (i, step) in as-list(procedure).enumerate() {
     block(breakable: false, below: 1em, grid(
-      columns: (1.6em, 1fr),
-      strong[#(i + 1).],
+      columns: (2.2em, 1fr),
+      strong(context sub-clause-label(counter(heading).get().last(), i + 1)),
       [
         #strong(step.title) #h(0.4em) #text(fill: muted)[by #step.by] \
         #step.detail
-        #let checks = step.at("checks", default: ())
+        #let checks = as-list(step.at("checks", default: ()))
         #if checks.len() > 0 {
           block(above: 0.6em)[
             #text(fill: muted)[Check that:]

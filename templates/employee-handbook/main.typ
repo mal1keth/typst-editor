@@ -112,8 +112,8 @@
     "earned leave for holidays and planned time off",
     "casual leave for short personal needs",
     "sick leave",
-    "public holidays",
-    "maternity, paternity and bereavement leave",
+    "paid public holidays",
+    "leave for maternity, paternity or bereavement",
   ),
 )
 
@@ -124,6 +124,7 @@
   claim-within-days: 30,              // submit a claim within this many days of spending
   approver: "your manager",
   paid-with: "your next month’s salary",
+  exception-approver: "your head of department",   // can approve spending above the limits, in advance
   // Limits per category: (category, limit as written).
   limits: (
     ("Train travel", "AC 3-tier, or AC chair car"),
@@ -146,11 +147,13 @@
 // ---------------------------------------------------------------------------
 // Leaving the company
 //
-// The law may set a deadline for paying final dues: confirm it and keep
-// fnf-days within it.
+// The law may set a deadline for paying final dues (salary to the last
+// day, leave encashment and so on). Confirm it before you replace
+// `final-settlement` with a period of your own, such as “within N days of
+// your last working day”, and keep that period within the deadline.
 
 #let exit = (
-  fnf-days: 30,                       // days after your last working day for the final settlement
+  final-settlement: "within the time the law requires",   // when the final settlement is paid
   return-items: ("laptop and charger", "ID and access cards", "company SIM card", "any documents and files"),
 )
 
@@ -201,10 +204,11 @@
 #clause[About us][
   #company.short-name was founded in #company.founded. #company.what-we-do
 
-  #if company.values.len() > 0 [
+  #let values = as-list(company.values, rows: true)
+  #if values.len() > 0 [
     What we value:
 
-    #for (name, meaning) in company.values [
+    #for (name, meaning) in values [
       - *#name.* #meaning
     ]
   ]
@@ -229,7 +233,7 @@
 
 #clause[Code of conduct][
   + We expect everyone to:
-    #for rule in conduct [- #rule]
+    #for rule in as-list(conduct) [- #rule]
   + *Conflicts of interest.* Tell HR in writing if you, or a close relative, have a business or financial interest in a customer, supplier or competitor.
   + *Gifts.* Decline any gift worth more than #inr(gift-limit, decimals: 0) from a customer or supplier, or report it to HR. Never accept cash.
   + *Raising concerns.* If you see something wrong, tell #conduct-contact. You will not be penalised for raising a concern in good faith.
@@ -253,13 +257,13 @@
 ]
 
 #clause[Leave and holidays][
-  + You get #leave.summary.join(", ", last: " and "). How much, how it builds up, and how to apply are set out in the *#leave.policy-name*, which you can find in #leave.where.
+  + You get #as-list(leave.summary).join(", ", last: " and "). How much, how it builds up, and how to apply are set out in the *#leave.policy-name*, which you can find in #leave.where.
   + Plan leave with your manager, and apply before you take it except in an emergency.
 ]
 
 #clause[Expenses][
   + The company pays back reasonable expenses you incur on its business. Claim them on the expense claim form, with the bills, within #plural(expenses.claim-within-days, "day") of spending. Claims are approved by #expenses.approver and paid with #expenses.paid-with.
-  + These limits apply unless your head of department approves otherwise in advance:
+  + These limits apply unless #expenses.exception-approver approves otherwise in advance:
 
     #table(
       columns: (auto, 1fr),
@@ -281,9 +285,9 @@
 #clause[Leaving the company][
   + To resign, write to your manager and HR. Your notice period is in your appointment letter; the company may agree to release you earlier.
   + During your notice period, hand over your work and pass on what you know so others can carry on.
-  + On your last day, return your #exit.return-items.join(", ", last: " and ").
+  + On your last day, return your #as-list(exit.return-items).join(", ", last: " and ").
   + HR will hold an exit conversation with you, to learn what we can do better.
-  + Your final settlement, including salary to your last day and any leave encashment, is paid within #plural(exit.fnf-days, "day") of your last working day. You then get your relieving letter and experience letter.
+  + Your final settlement, including salary to your last day and any leave encashment, is paid #exit.final-settlement. You then get your relieving letter and experience letter.
   + Your duty to keep company information confidential continues after you leave.
 ]
 

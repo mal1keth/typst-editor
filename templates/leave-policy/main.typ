@@ -11,9 +11,8 @@
 //   state and its rules. State law sets minimum leave, holidays and
 //   carry-forward, and they differ from state to state. Where a figure here
 //   is below the minimum, raise it.
-// - Maternity leave follows the Maternity Benefit Act, 1961. India’s
-//   labour laws are being consolidated into labour codes, so confirm which
-//   law and which figures apply when you adapt this policy.
+// - Confirm which maternity benefit law applies and its current
+//   entitlement: see the note above `maternity` below.
 // - Set sample-note to false only after you have adapted the policy.
 
 #import "lib.typ": *
@@ -41,20 +40,23 @@
 
 // ---------------------------------------------------------------------------
 // Earned, casual and sick leave. One row per kind of leave:
-//   days     days a year
-//   credit   how the days are credited
-//   carry    most days that can be carried into the next leave year:
-//            0 for none (unused days lapse), none for no limit
-//   encash   true if unused days can be paid out (see `encashment`)
+//   days       days a year
+//   per-month  days credited at the end of each month worked; per-month
+//              times 12 must equal days. none when the leave is credited
+//              another way: then say how in `credit`.
+//   credit     how the days are credited, when per-month is none
+//   carry      most days that can be carried into the next leave year:
+//              0 for none (unused days lapse), none for no limit
+//   encash     true if unused days can be paid out (see `encashment`)
 //
 // These are sample figures. State law sets minimums for some of these
 // (and may require carry-forward or encashment): confirm each figure
 // against your state’s Shops and Establishments Act before you use it.
 
 #let leave-types = (
-  (name: "Earned leave", days: 18, credit: "1.5 days at the end of each month worked", carry: 45, encash: true),
-  (name: "Casual leave", days: 8, credit: "In full at the start of the leave year; pro rata for joiners", carry: 0, encash: false),
-  (name: "Sick leave", days: 7, credit: "In full at the start of the leave year; pro rata for joiners", carry: 14, encash: false),
+  (name: "Earned leave", days: 18, per-month: 1.5, credit: none, carry: 45, encash: true),
+  (name: "Casual leave", days: 8, per-month: none, credit: "In full at the start of the leave year; pro rata for joiners", carry: 0, encash: false),
+  (name: "Sick leave", days: 7, per-month: none, credit: "In full at the start of the leave year; pro rata for joiners", carry: 14, encash: false),
 )
 
 #let casual-max-days = 3              // most casual leave days in a row
@@ -72,16 +74,24 @@
 )
 #let festival-holidays = 6            // festival holidays chosen each year, on top of the fixed ones
 #let holiday-list-by = "15 December"  // when HR publishes next year’s holiday list
+// Someone who works on a public holiday gets another day off, taken within
+// this period. State law may set how holiday work is made up (a day off or
+// extra pay) and by when: confirm it.
+#let comp-off-within = "the following month"
 
 // ---------------------------------------------------------------------------
 // Other leave
 //
-// Maternity leave: the Maternity Benefit Act, 1961 sets who is eligible and
-// how long the leave is. 26 weeks is the figure commonly cited for the
-// first two children; confirm the current entitlement (and the one for
-// later children and for adoption) before you use it.
+// Maternity leave. It was set by the Maternity Benefit Act, 1961; the
+// labour codes, through the Code on Social Security, 2020, have taken over
+// from the older Acts. Confirm which law applies to you and the current
+// entitlement, including for later children and for adoption, before you
+// use these values. The policy names the law only as `law` says.
 
-#let maternity-weeks = 26
+#let maternity = (
+  law: "the maternity benefit law that applies to us",
+  weeks: 26,                          // weeks of paid maternity leave for a first or second child; confirm
+)
 
 #let paternity = (
   days: 5,                            // working days of paid paternity leave
@@ -118,6 +128,7 @@
   year-end: true,                     // pay out encashable days above the carry-forward limit at the end of the leave year
   at-exit: true,                      // pay out unused encashable days in the final settlement
   day-rate: "the monthly basic salary divided by 30",
+  paid-with: "the next month’s salary",   // when year-end encashment is paid
 )
 
 #let unpaid = (
@@ -161,7 +172,27 @@
   ]
 }
 
-#let encashable = leave-types.filter(t => t.encash).map(t => lower(t.name))
+#let types = as-list(leave-types)
+#let holidays = as-list(fixed-holidays, rows: true)
+
+// A monthly credit must add up to the days a year.
+#for t in types {
+  let per-month = t.at("per-month", default: none)
+  if per-month != none {
+    assert(
+      calc.abs(per-month * 12 - t.days) < 0.001,
+      message: t.name + ": " + str(per-month) + " days a month makes " + str(per-month * 12) + " days a year, but days is " + str(t.days) + "; make them agree",
+    )
+  }
+}
+
+#let credit-text(t) = {
+  let per-month = t.at("per-month", default: none)
+  if per-month == none { t.credit } else { plural(per-month, "day") + " at the end of each month worked" }
+}
+
+#let encashable-types = types.filter(t => t.encash)
+#let encashable = encashable-types.map(t => lower(t.name))
 
 #let carry-text(carry) = if carry == none { "No limit" } else if carry == 0 { "None" } else { "Up to " + plural(carry, "day") }
 
@@ -171,14 +202,14 @@
 ]
 
 #clause[Earned, casual and sick leave][
-  + You get the following leave each leave year. If you join or leave during the year, you get a share of it in proportion to the months you work.
+  + You get the following leave each leave year:
 
     #table(
       columns: (auto, auto, 1fr, auto, auto),
       align: (col, row) => if col == 1 { right } else { left },
       table-head([Leave], [Days a year], [How it is credited], [Carry forward], [Encashable]),
-      ..leave-types
-        .map(t => (t.name, str(t.days), t.credit, carry-text(t.carry), if t.encash [Yes] else [No]))
+      ..types
+        .map(t => (t.name, str(t.days), credit-text(t), carry-text(t.carry), if t.encash [Yes] else [No]))
         .flatten(),
     )
 
@@ -194,21 +225,21 @@
 ]
 
 #clause[Public holidays][
-  + The company observes #plural(fixed-holidays.len() + festival-holidays, "paid public holiday") a year: these fixed holidays#if festival-holidays > 0 [, and #plural(festival-holidays, "festival holiday") chosen each year].
+  + The company observes #plural(holidays.len() + festival-holidays, "paid public holiday") a year: these fixed holidays#if festival-holidays > 0 [, and #plural(festival-holidays, "festival holiday") chosen each year].
 
     #table(
       columns: (auto, 1fr),
       table-head([Date], [Holiday]),
-      ..fixed-holidays.flatten(),
+      ..holidays.flatten(),
     )
 
   + HR publishes the full holiday list for the next year by #holiday-list-by.
-  + If you are asked to work on a public holiday, you get another day off in its place, taken within the following month.
+  + If you are asked to work on a public holiday, you get another day off in its place, taken within #comp-off-within.
 ]
 
 #clause[Maternity leave][
-  + Eligible employees get maternity leave as the Maternity Benefit Act, 1961 provides: #maternity-weeks weeks of paid leave, part of which may be taken before the expected date of delivery.
-  + The Act sets who is eligible and the leave in other cases, such as for a third child or an adoption. Tell HR as early as you can, and HR will confirm what applies to you.
+  + Eligible employees get #plural(maternity.weeks, "week") of paid maternity leave, as #maternity.law provides.
+  + Who is eligible, when the leave can start, and the leave in other cases, such as for a third child or an adoption, are set by #maternity.law. Tell HR as early as you can, and HR will confirm what applies to you.
 ]
 
 #clause[Paternity leave][
@@ -237,8 +268,9 @@
     Unused leave is not paid out.
   ] else [
     + Only #encashable.join(", ", last: " and ") can be encashed (paid out). Each day is paid at #encashment.day-rate.
-    #if encashment.year-end [
-      + At the end of the leave year, encashable days above the carry-forward limit are paid out with the next month’s salary.
+    // Only when some encashable leave has a carry-forward limit.
+    #if encashment.year-end and encashable-types.any(t => t.carry != none) [
+      + At the end of the leave year, encashable days above the carry-forward limit are paid out with #encashment.paid-with.
     ]
     #if encashment.at-exit [
       + When you leave the company, unused encashable days are paid out in your final settlement.
