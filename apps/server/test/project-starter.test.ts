@@ -29,8 +29,11 @@ describe("blank document starter", () => {
     expect(text).toContain("justify: true");
     expect(text).toContain("first-line-indent: 1.5em");
     expect(text).toContain("#set block(spacing: 1.2em)");
-    expect(text).toContain("14.4pt");
-    expect(text).toContain('#align(center, text(size: 17.28pt, "My essay"))');
+    expect(text).toContain("(14.4pt, 18pt, 15.07pt, 9.9pt)");
+    expect(text).toContain("(10pt, 12pt, 13.99pt, 6.46pt)");
+    expect(text).toContain("calc.min(it.level, 3)");
+    expect(text).toContain("footer-descent: 30pt - 10pt * 0.683");
+    expect(text).toContain('text(size: 17.28pt, "My essay")');
     expect(text).toMatch(/^= Introduction$/m);
     expect(text).toContain("Start writing here.");
     expect(text).not.toContain("margin: 2cm");
@@ -40,7 +43,7 @@ describe("blank document starter", () => {
     const name = '#panic("x") *bold*';
     const text = await create(name);
     const literal = '"#panic(\\"x\\") *bold*"';
-    expect(text).toContain(`#align(center, text(size: 17.28pt, ${literal}))`);
+    expect(text).toContain(`text(size: 17.28pt, ${literal})`);
     // The name appears nowhere else except the same literal in set document.
     expect(text.split(name).length - 1).toBe(0);
     expect(text.split(literal).length - 1).toBe(2);

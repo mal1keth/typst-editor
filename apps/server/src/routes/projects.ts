@@ -47,21 +47,29 @@ function typstString(text: string): string {
 export function starterDocument(name: string): string {
   const title = typstString(name);
   return `#set document(title: ${title})
-#set page(paper: "a4", margin: 1in, numbering: "1", footer-descent: 25.2pt)
+#set page(paper: "a4", margin: 1in, numbering: "1", footer-descent: 30pt - 10pt * 0.683)
 #set text(font: ("New Computer Modern", "Libertinus Serif"), size: 10pt, lang: "en", hyphenate: true, overhang: false)
-#set par(justify: true, leading: 0.517em, spacing: 0.517em, first-line-indent: 1.5em)
+#set par(justify: true, leading: (1.2 - 0.683) * 1em, spacing: (1.2 - 0.683) * 1em, first-line-indent: 1.5em)
 #set block(spacing: 1.2em)
 #set heading(numbering: "1.1")
-#show heading: it => block(above: 23.2pt, below: 15.1pt, sticky: true, {
-  set text(size: if it.level == 1 { 14.4pt } else { 12pt }, weight: "bold", hyphenate: false)
-  set par(justify: false, first-line-indent: 0pt)
-  if it.numbering != none { counter(heading).display(it.numbering); h(1em) }
-  it.body
-})
+// LaTeX heading sizes, line heights and spacing: (size, line, above, below).
+#let sizes = ((14.4pt, 18pt, 15.07pt, 9.9pt), (12pt, 14pt, 13.99pt, 6.46pt), (10pt, 12pt, 13.99pt, 6.46pt))
+#show heading: it => {
+  let (size, line, above, below) = sizes.at(calc.min(it.level, 3) - 1)
+  block(above: above + line - size * 0.683, below: below + 12pt - 10pt * 0.683, sticky: true, {
+    set text(size: size, weight: "bold", hyphenate: false)
+    set par(justify: false, first-line-indent: 0pt, leading: line - size * 0.683)
+    if it.numbering != none { counter(heading).display(it.numbering); h(1em) }
+    it.body
+  })
+}
 
-#v(40pt)
-#align(center, text(size: 17.28pt, ${title}))
-#v(24pt)
+// The title, set like the templates' title-block.
+#v(52pt - 17.28pt * 0.683)
+#align(center, block(below: 15pt + 12pt - 10pt * 0.683, {
+  set par(justify: false, first-line-indent: 0pt, leading: 22pt - 17.28pt * 0.683)
+  text(size: 17.28pt, ${title})
+}))
 
 = Introduction
 
