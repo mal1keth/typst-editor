@@ -178,3 +178,47 @@ describe("PATCH /api/projects/:projectId mainFile", () => {
     expect(thumbnails.notifyProjectChanged).not.toHaveBeenCalled();
   });
 });
+
+describe("GET /api/projects copiedFromTemplateName", () => {
+  type Listed = { id: string; copiedFromTemplate: string | null; copiedFromTemplateName: string | null };
+
+  async function listAs(userId: string): Promise<Listed[]> {
+    const res = await app.request("/api/projects", { headers: { Cookie: await authCookie(userId) } });
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { owned: Listed[]; collaborated: Listed[] };
+    return [...body.owned, ...body.collaborated];
+  }
+
+  it("names the template of a copy, also after the template is hidden", async () => {
+    const { id, slug } = await makeTemplate();
+    const visitor = await createUser("Visitor");
+    const copy = await copyAs(slug, visitor);
+    expect(copy.status).toBe(201);
+    const { projectId } = (await copy.json()) as { projectId: string };
+
+    expect((await patch(id, owner, { isTemplate: false })).status).toBe(200);
+
+    const listed = (await listAs(visitor)).find((p) => p.id === projectId)!;
+    expect(listed.copiedFromTemplate).toBe(slug);
+    expect(listed.copiedFromTemplateName).toBe((await row(id))!.name);
+  });
+
+  it("is null for a project not copied from a template", async () => {
+    const user = await createUser("Plain");
+    const plain = await createProject(user);
+    const listed = (await listAs(user)).find((p) => p.id === plain)!;
+    expect(listed.copiedFromTemplate).toBeNull();
+    expect(listed.copiedFromTemplateName).toBeNull();
+  });
+
+  it("is null once the template's row is gone", async () => {
+    const { id, slug } = await makeTemplate();
+    const visitor = await createUser("Visitor");
+    const { projectId } = (await (await copyAs(slug, visitor)).json()) as { projectId: string };
+    await db.delete(schema.projects).where(eq(schema.projects.id, id));
+
+    const listed = (await listAs(visitor)).find((p) => p.id === projectId)!;
+    expect(listed.copiedFromTemplate).toBe(slug);
+    expect(listed.copiedFromTemplateName).toBeNull();
+  });
+});

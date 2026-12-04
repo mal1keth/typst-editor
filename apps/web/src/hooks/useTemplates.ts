@@ -5,25 +5,31 @@ import { api, type TemplateSummary } from "@/lib/api";
 // opening a template from the gallery needs no second request.
 let cachedList: TemplateSummary[] | null = null;
 let pending: Promise<TemplateSummary[]> | null = null;
+// Bumped by invalidateTemplates: a request started before it must not write
+// its (now stale) answer back into the cache.
+let generation = 0;
 
 function fetchTemplates(): Promise<TemplateSummary[]> {
   if (!pending) {
-    pending = api.templates.list().then(
+    const startedAt = generation;
+    const request = api.templates.list().then(
       ({ templates }) => {
-        cachedList = templates;
+        if (generation === startedAt) cachedList = templates;
         return templates;
       },
       (err) => {
-        pending = null; // let a retry ask again
+        if (pending === request) pending = null; // let a retry ask again
         throw err;
       },
     );
+    pending = request;
   }
   return pending;
 }
 
 /** Forget the cached list, e.g. after a template is shown or hidden. */
 export function invalidateTemplates(): void {
+  generation++;
   cachedList = null;
   pending = null;
 }

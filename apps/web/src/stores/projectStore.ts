@@ -3,13 +3,14 @@ import {
   api,
   type Project,
   type ProjectWithFiles,
+  type ProjectWithRole,
   type FileEntry,
 } from "@/lib/api";
 
 interface ProjectState {
   // Project list
-  ownedProjects: (Project & { role: string })[];
-  collabProjects: (Project & { role: string })[];
+  ownedProjects: ProjectWithRole[];
+  collabProjects: ProjectWithRole[];
   loadingList: boolean;
   /** The last loadProjects failed; the lists hold what was loaded before. */
   listError: boolean;

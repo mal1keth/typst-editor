@@ -6,7 +6,7 @@ import { eq, and } from "drizzle-orm";
 import { timingSafeEqual } from "node:crypto";
 import { signToken, signConnectToken, verifyConnectToken } from "../lib/jwt.js";
 import { setAuthCookie } from "../lib/auth-cookie.js";
-import { claimFromRequest } from "../lib/claim.js";
+import { claimFromRequest, clearClaimedCookie } from "../lib/claim.js";
 import { createGuestUser, issueGuestSession } from "../lib/guest.js";
 import { handOverTemplates } from "../lib/templates.js";
 import { findSessionUser, requireAuth, type SessionUser } from "../middleware/auth.js";
@@ -441,6 +441,7 @@ auth.get("/google/callback", async (c) => { ... });
 
 auth.post("/logout", (c) => {
   deleteCookie(c, "token");
+  clearClaimedCookie(c);
   return c.json({ ok: true });
 });
 

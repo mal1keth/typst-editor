@@ -290,6 +290,8 @@ export interface TemplateSummary {
 
 export interface ProjectWithRole extends Project {
   role: "owner" | "read" | "write" | "admin";
+  /** Name of the template this was copied from (hidden or not); null if none or gone. */
+  copiedFromTemplateName: string | null;
 }
 
 export interface FileEntry {

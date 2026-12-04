@@ -295,6 +295,20 @@ describe("claiming a guest's documents on sign-in", () => {
   });
 });
 
+describe("logout", () => {
+  it("clears the claimed cookie along with the session", async () => {
+    const res = await app.request("/api/auth/logout", {
+      method: "POST",
+      headers: { Cookie: "claimed=2" },
+    });
+    expect(res.status).toBe(200);
+    const lines = setCookieLines(res);
+    expect(cookieValue(lines.claimed)).toBe("");
+    expect(lines.claimed).toMatch(/Max-Age=0/);
+    expect(lines.claimed).toMatch(/Path=\//);
+  });
+});
+
 describe("deleteUserCascade", () => {
   it("deleteUserCascade removes project rows and directories and leaves other users' data", async () => {
     const doomed = await createUser("Doomed");

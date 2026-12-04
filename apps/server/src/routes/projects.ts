@@ -1,7 +1,7 @@
 import { Hono } from "hono";
 import { nanoid } from "nanoid";
 import { db, schema } from "../db/index.js";
-import { eq, or, and, desc, sql } from "drizzle-orm";
+import { eq, or, and, desc, sql, inArray } from "drizzle-orm";
 import { requireAuth } from "../middleware/auth.js";
 import { requireProjectAccess } from "../middleware/permissions.js";
 import {
@@ -71,11 +71,32 @@ projects.get("/", async (c) => {
     });
   }
 
+  // A copy's template, by name: shown or hidden, null once its row is gone.
+  const slugs = [
+    ...new Set(
+      [...owned, ...collaborated].flatMap((p) => (p.copiedFromTemplate ? [p.copiedFromTemplate] : [])),
+    ),
+  ];
+  const templateNames = new Map<string, string>();
+  if (slugs.length > 0) {
+    const rows = await db
+      .select({ slug: schema.projects.templateSlug, name: schema.projects.name })
+      .from(schema.projects)
+      .where(inArray(schema.projects.templateSlug, slugs));
+    for (const row of rows) if (row.slug) templateNames.set(row.slug, row.name);
+  }
+  const withTemplateName = <T extends { copiedFromTemplate: string | null }>(p: T) => ({
+    ...p,
+    copiedFromTemplateName: p.copiedFromTemplate
+      ? templateNames.get(p.copiedFromTemplate) ?? null
+      : null,
+  });
+
   return c.json({
-    owned: owned.map((p) => ({ ...p, role: "owner" as const })),
+    owned: owned.map((p) => ({ ...withTemplateName(p), role: "owner" as const })),
     collaborated: collaborated.map((p) => {
       const collab = collabs.find((c) => c.projectId === p.id);
-      return { ...p, role: collab?.permission ?? "read" };
+      return { ...withTemplateName(p), role: collab?.permission ?? "read" };
     }),
   });
 });

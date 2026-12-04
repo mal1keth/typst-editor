@@ -1,10 +1,10 @@
 import { useEffect, useId, useMemo, useState, type FormEvent, type ReactNode } from "react";
 import { Link } from "react-router";
-import { api, type Project } from "@/lib/api";
+import { api, type ProjectWithRole } from "@/lib/api";
 import { formatServerDate, parseServerDate } from "@/lib/dates";
 import { useProjectStore } from "@/stores/projectStore";
 import { useAuthStore } from "@/stores/authStore";
-import { invalidateTemplates, useTemplates } from "@/hooks/useTemplates";
+import { invalidateTemplates } from "@/hooks/useTemplates";
 import { AccountSettings } from "@/components/Auth/AccountSettings";
 import { ImportGitHubDialog } from "@/components/GitHub/ImportGitHubDialog";
 import { PublicNav, SkipLink } from "@/components/Templates/PublicNav";
@@ -23,7 +23,7 @@ const DEFAULT_NAME = "Untitled document";
 const SKELETON_ROWS = 4;
 
 /** A row of the project list, as the store holds it. */
-type ListedProject = Project & { role: string };
+type ListedProject = ProjectWithRole;
 
 const ROLE_LABELS: Record<string, string> = {
   owner: "Owner",
@@ -32,10 +32,14 @@ const ROLE_LABELS: Record<string, string> = {
   read: "Can view",
 };
 
+// More than a guest can own; anything outside 1..MAX_CLAIMED is ignored.
+const MAX_CLAIMED = 1000;
+
 /** Documents moved in from a guest session at sign-in (`claimed=<n>`), or 0. */
 function readClaimedCount(): number {
-  const match = /(?:^|;\s*)claimed=(\d+)/.exec(document.cookie);
-  return match ? Number(match[1]) : 0;
+  const match = /(?:^|;\s*)claimed=(\d{1,4})(?:;|$)/.exec(document.cookie);
+  const count = match ? Number(match[1]) : 0;
+  return count >= 1 && count <= MAX_CLAIMED ? count : 0;
 }
 
 function clearClaimedCookie(): void {
@@ -160,8 +164,7 @@ function GallerySwitch({ projectName, on, saving, onToggle }: SwitchProps) {
 }
 
 /**
- * `/` with a session: the person's documents ("Your documents" for guests,
- * "Projects" otherwise), a create form, and for a template owner the switches
+ * `/` with a session: "Your documents", a create form, and for a template owner the switches
  * that show or hide each template in the gallery.
  */
 export function ProjectList({ onOpenProject }: Props) {
@@ -175,7 +178,6 @@ export function ProjectList({ onOpenProject }: Props) {
     createProject,
     deleteProject,
   } = useProjectStore();
-  const templates = useTemplates();
   const isGuest = !!user?.isGuest;
 
   const [loaded, setLoaded] = useState(false);
@@ -214,18 +216,9 @@ export function ProjectList({ onOpenProject }: Props) {
   );
   const sharedRows = useMemo(() => [...collabProjects].sort(byUpdatedDesc), [collabProjects]);
 
-  // Template names by slug: public ones from the gallery, hidden ones from
-  // the owner's own template projects.
-  const templateNames = useMemo(() => {
-    const names = new Map<string, string>();
-    for (const p of templateRows) if (p.templateSlug) names.set(p.templateSlug, p.name);
-    for (const t of templates.templates ?? []) names.set(t.slug, t.name);
-    return names;
-  }, [templates.templates, templateRows]);
-
+  // The server names the template; nothing is shown once it is gone.
   const fromTemplate = (p: ListedProject) =>
-    p.copiedFromTemplate &&
-    `From template: ${templateNames.get(p.copiedFromTemplate) ?? p.copiedFromTemplate}`;
+    p.copiedFromTemplateName && `From template: ${p.copiedFromTemplateName}`;
   const lastUpdated = (p: ListedProject) => {
     const date = formatServerDate(p.updatedAt);
     // No-break spaces keep "4 Dec 2026" on one line.
@@ -318,11 +311,11 @@ export function ProjectList({ onOpenProject }: Props) {
 
       <main id="main" tabIndex={-1} className="mx-auto max-w-[1120px] px-4 pt-10 pb-16 outline-none sm:px-6 sm:pt-14">
         <div className="max-w-3xl">
-          <div className="flex flex-wrap items-end justify-between gap-4">
+          <div className="flex min-h-11 flex-wrap items-end justify-between gap-4">
             <h1 className="font-serif text-[30px] leading-[1.15] font-semibold tracking-[-0.015em] sm:text-[34px]">
-              {isGuest ? "Your documents" : "Projects"}
+              Your documents
             </h1>
-            {!empty && (
+            {loaded && !empty && (
               <ButtonLink to="/templates" variant="secondary" size="lg">
                 Browse templates
               </ButtonLink>
@@ -337,7 +330,8 @@ export function ProjectList({ onOpenProject }: Props) {
             </Notice>
           )}
 
-          {!empty && createForm}
+          {/* Only once loaded, so the form never moves or changes emphasis. */}
+          {loaded && !empty && createForm}
 
           <div className="mt-10">
             {!loaded ? (

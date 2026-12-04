@@ -7,6 +7,7 @@ import {
   useLocation,
   useNavigate,
   useParams,
+  useSearchParams,
 } from "react-router";
 import { useAuthStore } from "@/stores/authStore";
 import { LoginPage } from "@/components/Auth/LoginPage";
@@ -21,8 +22,7 @@ import { PageLoading } from "@/pages/PageLoading";
 
 function ProjectsPage() {
   const navigate = useNavigate();
-  const isGuest = useAuthStore((s) => !!s.user?.isGuest);
-  useDocumentTitle(isGuest ? "Your documents · Typst Editor" : "Projects · Typst Editor");
+  useDocumentTitle("Your documents · Typst Editor");
   return <ProjectList onOpenProject={(id) => navigate(`/p/${id}`)} />;
 }
 
@@ -56,7 +56,12 @@ function LoginRoute() {
   const user = useAuthStore((s) => s.user);
   const loading = useAuthStore((s) => s.loading);
   const location = useLocation();
-  useDocumentTitle("Sign in · Typst Editor");
+  const [searchParams] = useSearchParams();
+  useDocumentTitle(
+    searchParams.get("mode") === "register"
+      ? "Create an account · Typst Editor"
+      : "Sign in · Typst Editor",
+  );
 
   if (loading) return <PageLoading />;
   if (user && !user.isGuest) {

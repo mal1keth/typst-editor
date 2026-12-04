@@ -1,5 +1,5 @@
 import type { Context } from "hono";
-import { setCookie } from "hono/cookie";
+import { deleteCookie, setCookie } from "hono/cookie";
 import { eq } from "drizzle-orm";
 import { db, schema } from "../db/index.js";
 import { readAuthCookie } from "./auth-cookie.js";
@@ -9,6 +9,11 @@ import { deleteUserRows, removeProjectDirs } from "./users.js";
 /** Tells the web app how many documents were moved (read by script). */
 const CLAIMED_COOKIE = "claimed";
 const CLAIMED_COOKIE_MAX_AGE = 120;
+
+/** Drop the `claimed` cookie, e.g. on logout, so the next sign-in starts clean. */
+export function clearClaimedCookie(c: Context): void {
+  deleteCookie(c, CLAIMED_COOKIE, { path: "/" });
+}
 
 /**
  * Move a guest's projects and edit history to `userId` and delete the guest,
