@@ -29,6 +29,20 @@ export const MAX_WS_MESSAGE_BYTES = 8 * 1024 * 1024;
 export const WS_CLOSE_MESSAGE_TOO_BIG = 1009;
 /** WebSocket close code for "policy violation" (RFC 6455). */
 export const WS_CLOSE_POLICY_VIOLATION = 1008;
+/** WebSocket close code for "internal error" (RFC 6455). */
+export const WS_CLOSE_INTERNAL_ERROR = 1011;
+
+/** Close reason when a document cannot be written to disk. */
+const SAVE_FAILED_REASON = "Could not save the file";
+/** Close reason when a socket's path cannot be read as a file. */
+const FILE_UNREADABLE_REASON = "File cannot be opened";
+
+/** An error's code (such as "EISDIR") for a one-line log; its name if it has none. */
+function errorCode(err: unknown): string {
+  const code = (err as NodeJS.ErrnoException | null)?.code;
+  if (typeof code === "string") return code;
+  return err instanceof Error ? err.name : "unknown error";
+}
 
 function messageByteLength(data: unknown): number {
   if (typeof data === "string") return Buffer.byteLength(data);
@@ -208,6 +222,20 @@ function persistDoc(state: DocState) {
     return;
   }
 
+  try {
+    writeProjectFile(state.projectId, state.filePath, newContent);
+  } catch (err) {
+    // Runs in a timer: never throw. The write failed (say the path became a
+    // folder, or a parent became a file). Close the sockets and keep the
+    // document in memory, still dirty, so the GC's final persist tries once
+    // more.
+    console.error(
+      `Yjs: could not save ${state.filePath} in project ${state.projectId} (${errorCode(err)}); closing its sockets`,
+    );
+    for (const conn of state.conns) conn.close(WS_CLOSE_INTERNAL_ERROR, SAVE_FAILED_REASON);
+    return;
+  }
+
   // Record edit history if content actually changed and we have editors
   if (oldContent !== null && oldContent !== newContent && state.recentEditors.size > 0) {
     const firstEditor = state.recentEditors.values().next().value;
@@ -228,21 +256,23 @@ function persistDoc(state: DocState) {
 
   state.previousContent = newContent;
   state.recentEditors.clear();
-  writeProjectFile(state.projectId, state.filePath, newContent);
   state.dirty = false;
   notifyProjectChanged(state.projectId);
 }
 
 function scheduleGC(state: DocState) {
   state.gcTimer = setTimeout(() => {
-    // Persist final state
-    persistDoc(state);
-    if (state.saveTimer) clearTimeout(state.saveTimer);
+    try {
+      // Persist final state
+      persistDoc(state);
+    } finally {
+      if (state.saveTimer) clearTimeout(state.saveTimer);
 
-    // Remove from memory
-    state.doc.destroy();
-    const key = getDocKey(state.projectId, state.filePath);
-    docs.delete(key);
+      // Remove from memory, even if the persist failed
+      state.doc.destroy();
+      const key = getDocKey(state.projectId, state.filePath);
+      docs.delete(key);
+    }
   }, 60000); // 60s after last disconnect
 }
 
@@ -326,13 +356,24 @@ export function handleYjsConnection(
   permission: string,
   userInfo: WsUserInfo | null,
 ) {
-  if (!mayOpenFile(projectId, filePath)) {
+  // -- File-level doc state --
+  // Refused if a guest's file is not on disk, or if the path cannot be read
+  // as a file (a folder, or a path through a file): left open, the socket
+  // would hang with no document.
+  let state: DocState | null;
+  try {
+    state = mayOpenFile(projectId, filePath) ? getOrCreateDoc(projectId, filePath) : null;
+  } catch (err) {
+    console.error(
+      `Yjs: cannot open ${filePath} in project ${projectId} (${errorCode(err)}); refusing the socket`,
+    );
+    ws.close(WS_CLOSE_POLICY_VIOLATION, FILE_UNREADABLE_REASON);
+    return;
+  }
+  if (!state) {
     ws.close(WS_CLOSE_POLICY_VIOLATION, FILE_NOT_FOUND_REASON);
     return;
   }
-
-  // -- File-level doc state --
-  const state = getOrCreateDoc(projectId, filePath);
   state.conns.add(ws);
 
   const doc = state.doc;

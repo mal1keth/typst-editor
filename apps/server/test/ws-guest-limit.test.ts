@@ -1,9 +1,9 @@
 import { describe, it, expect, beforeAll, afterAll, vi, type MockInstance } from "vitest";
-import { Hono } from "hono";
 import { serve, type ServerType } from "@hono/node-server";
 import WebSocket from "ws";
 import * as Y from "yjs";
 import { eq } from "drizzle-orm";
+import app from "../src/app.js";
 import { db, schema } from "../src/db/index.js";
 import { GUEST_MAX_FILE_BYTES, GUEST_MAX_PROJECT_BYTES } from "../src/lib/guest.js";
 import { readProjectFile } from "../src/lib/storage.js";
@@ -14,6 +14,8 @@ import { authCookie, createGuest, createProject, createUser } from "./helpers.js
 // Documents are saved 5 s after the last edit (yjs-server.ts scheduleSave).
 const SAVE_WAIT_MS = 10_000;
 const TOO_LARGE_REASON = "Document too large. Sign in to store larger documents.";
+const SAVE_FAILED_REASON = "Could not save the file";
+const FILE_UNREADABLE_REASON = "File cannot be opened";
 
 // Exactly GUEST_MAX_FILE_BYTES in UTF-8 but half as many characters, so a
 // check that counted characters instead of bytes would let it through.
@@ -94,8 +96,8 @@ function projectOfSize(total: number): Record<string, string> {
   return files;
 }
 
+// The real app, wired as in index.ts, so tests can also change files over HTTP.
 beforeAll(async () => {
-  const app = new Hono();
   const { injectWebSocket } = createYjsWebSocket(app);
   port = await new Promise<number>((resolve) => {
     server = serve({ fetch: app.fetch, port: 0, hostname: "127.0.0.1" }, (info) => resolve(info.port));
@@ -245,6 +247,107 @@ describe("guest project-size cap and new files on websocket", () => {
       await new Promise((r) => setTimeout(r, 100));
     }
     expect(c.ws.readyState).toBe(WebSocket.OPEN);
+  }, 20_000);
+});
+
+/** An HTTP request to the running server, as `cookie`'s user. */
+function request(path: string, cookie: string, method = "GET", body?: unknown): Promise<Response> {
+  return fetch(`http://127.0.0.1:${port}${path}`, {
+    method,
+    headers: { Cookie: cookie, "Content-Type": "application/json" },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+}
+
+/** The server still answers a fresh HTTP request. */
+async function expectServerAnswers(): Promise<void> {
+  const res = await fetch(`http://127.0.0.1:${port}/api/health`);
+  expect(res.status).toBe(200);
+  expect(await res.json()).toEqual({ ok: true });
+}
+
+// The files on disk are changed under an open document so that its save, or
+// the open itself, fails. Neither may throw out of the server.
+describe("a save or an open that the disk refuses", () => {
+  let error: MockInstance<typeof console.error>;
+  beforeAll(() => {
+    error = vi.spyOn(console, "error").mockImplementation(() => {});
+  });
+  afterAll(() => error.mockRestore());
+
+  /** console.error calls that name `projectId`. */
+  function errorsFor(projectId: string): unknown[][] {
+    return error.mock.calls.filter((args) => args.some((a) => String(a).includes(projectId)));
+  }
+
+  /** Exactly one log line for `projectId`: its path and error code, no contents. */
+  function expectOneLogLine(projectId: string, filePath: string, code: string): void {
+    const logged = errorsFor(projectId);
+    expect(logged).toHaveLength(1);
+    expect(logged[0]).toHaveLength(1);
+    const line = String(logged[0][0]);
+    expect(line).not.toContain("\n");
+    expect(line).toContain(filePath);
+    expect(line).toContain(code);
+    expect(line).not.toContain("Hello");
+  }
+
+  it.concurrent("a guest's file swapped for a folder: the save closes the socket with 1011 and the server stays up", async () => {
+    const guest = await createGuest();
+    const cookie = await authCookie(guest);
+    const projectId = await createProject(guest);
+    const c = connect(projectId, cookie);
+    await withTimeout(c.synced, 5000, "sync");
+
+    expect((await request(`/api/projects/${projectId}/files/main.typ`, cookie, "DELETE")).status).toBe(200);
+    const mkdir = await request(`/api/projects/${projectId}/files`, cookie, "POST", { path: "main.typ", isDirectory: true });
+    expect(mkdir.status).toBe(201);
+
+    insert(c, "x");
+    const close = await withTimeout(c.closed, SAVE_WAIT_MS, "close");
+    expect(close).toEqual({ code: 1011, reason: SAVE_FAILED_REASON });
+    expectOneLogLine(projectId, "main.typ", "EISDIR");
+    expect(_openDocKeysForTests()).toContain(`${projectId}:main.typ`);
+    await expectServerAnswers();
+  }, 20_000);
+
+  it.concurrent("a real user's x/y.typ with a file x created: the save closes the socket with 1011 and the server stays up", async () => {
+    const user = await createUser();
+    const cookie = await authCookie(user);
+    const projectId = await createProject(user);
+    const c = connect(projectId, cookie, "x/y.typ");
+    await withTimeout(c.synced, 5000, "sync");
+
+    const create = await request(`/api/projects/${projectId}/files`, cookie, "POST", { path: "x", content: "" });
+    expect(create.status).toBe(201);
+
+    insert(c, "y");
+    const close = await withTimeout(c.closed, SAVE_WAIT_MS, "close");
+    expect(close).toEqual({ code: 1011, reason: SAVE_FAILED_REASON });
+    expectOneLogLine(projectId, "x/y.typ", "EEXIST");
+    await expectServerAnswers();
+  }, 20_000);
+
+  it.concurrent("a socket on a path through a file is refused with 1008", async () => {
+    const user = await createUser();
+    const projectId = await createProject(user);
+    const c = connect(projectId, await authCookie(user), "main.typ/x");
+    const close = await withTimeout(c.closed, 5000, "close");
+
+    expect(close).toEqual({ code: 1008, reason: FILE_UNREADABLE_REASON });
+    expectOneLogLine(projectId, "main.typ/x", "ENOTDIR");
+    expect(_openDocKeysForTests()).not.toContain(`${projectId}:main.typ/x`);
+  }, 20_000);
+
+  it.concurrent("a real user's socket on a folder is refused with 1008", async () => {
+    const user = await createUser();
+    const projectId = await createProject(user, { "main.typ": "= Hello", "sub/a.typ": "a" });
+    const c = connect(projectId, await authCookie(user), "sub");
+    const close = await withTimeout(c.closed, 5000, "close");
+
+    expect(close).toEqual({ code: 1008, reason: FILE_UNREADABLE_REASON });
+    expectOneLogLine(projectId, "sub", "EISDIR");
+    expect(_openDocKeysForTests()).not.toContain(`${projectId}:sub`);
   }, 20_000);
 });
 
