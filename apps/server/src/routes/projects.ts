@@ -23,7 +23,12 @@ import {
 } from "../lib/guest.js";
 import { recordEdit } from "../lib/history.js";
 import { contentDisposition } from "../lib/content-disposition.js";
-import { notifyProjectChanged } from "../lib/thumbnails.js";
+import {
+  notifyProjectChanged,
+  registerTemplateProject,
+  scheduleThumbnail,
+  unregisterTemplateProject,
+} from "../lib/thumbnails.js";
 
 const projects = new Hono();
 
@@ -145,17 +150,32 @@ projects.get(
   }
 );
 
-// Update project metadata
+// Update project metadata. `isTemplate` shows or hides a template project in
+// the public gallery; it is accepted only for projects created as templates.
 projects.patch(
   "/:projectId",
   requireProjectAccess("owner"),
   async (c) => {
     const projectId = c.req.param("projectId");
-    const body = await c.req.json<{ name?: string; mainFile?: string }>();
+    const body = await c.req.json<{ name?: string; mainFile?: string; isTemplate?: unknown }>();
 
-    const updates: Record<string, string> = {};
+    const project = await db.query.projects.findFirst({
+      where: eq(schema.projects.id, projectId),
+    });
+    const slug = project?.templateSlug ?? null;
+
+    const setsVisibility = body.isTemplate !== undefined;
+    if (setsVisibility) {
+      if (typeof body.isTemplate !== "boolean") {
+        return c.json({ error: "isTemplate must be true or false" }, 400);
+      }
+      if (!slug) return c.json({ error: "Not a template" }, 400);
+    }
+
+    const updates: Partial<typeof schema.projects.$inferInsert> = {};
     if (body.name) updates.name = body.name.trim();
     if (body.mainFile) updates.mainFile = body.mainFile;
+    if (setsVisibility) updates.isTemplate = body.isTemplate as boolean;
 
     if (Object.keys(updates).length > 0) {
       updates.updatedAt = new Date().toISOString();
@@ -165,11 +185,22 @@ projects.patch(
         .where(eq(schema.projects.id, projectId));
     }
 
-    const project = await db.query.projects.findFirst({
+    // A template's thumbnail is its main file's first page.
+    if (updates.mainFile) notifyProjectChanged(projectId);
+    if (setsVisibility && slug) {
+      if (body.isTemplate) {
+        registerTemplateProject(projectId, slug);
+        scheduleThumbnail(slug, 0);
+      } else {
+        unregisterTemplateProject(projectId);
+      }
+    }
+
+    const updated = await db.query.projects.findFirst({
       where: eq(schema.projects.id, projectId),
     });
 
-    return c.json(project);
+    return c.json(updated);
   }
 );
 

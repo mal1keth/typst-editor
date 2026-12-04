@@ -15,6 +15,7 @@ import {
   deleteProjectDir,
 } from "../lib/storage.js";
 import { recordEdit, type FileChange } from "../lib/history.js";
+import { notifyProjectChanged } from "../lib/thumbnails.js";
 import { nanoid } from "nanoid";
 
 const github = new Hono();
@@ -382,6 +383,7 @@ github.post(
     const { fileCount, fileChanges } = await fullImportRepoFiles(
       octokit, owner, repo, commitSha, projectId,
     );
+    notifyProjectChanged(projectId);
 
     if (fileChanges.length > 0) {
       recordEdit({
@@ -698,6 +700,7 @@ github.post(
       const { fileCount, fileChanges } = localSha
         ? await incrementalPull(octokit, owner, repo, localSha, remoteSha, projectId)
         : await fullImportRepoFiles(octokit, owner, repo, remoteSha, projectId);
+      notifyProjectChanged(projectId);
 
       if (fileChanges.length > 0) {
         recordEdit({

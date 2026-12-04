@@ -1,4 +1,6 @@
-import { Hono } from "hono";
+import { readFile } from "node:fs/promises";
+import { join } from "node:path";
+import { Hono, type MiddlewareHandler } from "hono";
 import { cors } from "hono/cors";
 import { logger } from "hono/logger";
 import { bodyLimit } from "hono/body-limit";
@@ -9,6 +11,7 @@ import share from "./routes/share.js";
 import github from "./routes/github.js";
 import templates from "./routes/templates.js";
 import { InvalidPathError } from "./lib/storage.js";
+import { injectMeta, metaForPath } from "./lib/html-meta.js";
 import { allowedOrigin } from "./middleware/same-origin.js";
 
 const app = new Hono();
@@ -63,14 +66,43 @@ app.onError((err, c) => {
   return c.text("Internal Server Error", 500);
 });
 
+/**
+ * Serves the SPA's index.html with the page's title and description for the
+ * public gallery paths (see metaForPath). index.html is read from
+ * `indexHtmlPath` on first use and cached. Passes the request on (to the
+ * static files and the SPA fallback) when the path has no metadata, e.g. a
+ * hidden or unknown template, or when index.html cannot be read.
+ */
+export function pageMetaHandler(indexHtmlPath: string): MiddlewareHandler {
+  let indexHtml: string | null = null;
+  return async (c, next) => {
+    const meta = await metaForPath(c.req.path);
+    if (!meta) return next();
+    if (indexHtml === null) {
+      try {
+        indexHtml = await readFile(indexHtmlPath, "utf-8");
+      } catch {
+        return next();
+      }
+    }
+    return c.html(injectMeta(indexHtml, meta));
+  };
+}
+
 // Deferred so WebSocket routes can be registered first in index.ts.
 // The SPA fallback (app.get("*")) would catch /ws/* upgrade requests
 // if registered before the WebSocket handler.
-export function setupStaticServing() {
+export function setupStaticServing(webDist = "../web/dist") {
   if (process.env.NODE_ENV === "production") {
-    app.use("/*", serveStatic({ root: "../web/dist" }));
+    // Gallery pages get their own title and description, ahead of the
+    // static files (which would serve index.html for "/" unchanged).
+    const pageMeta = pageMetaHandler(join(webDist, "index.html"));
+    app.get("/", pageMeta);
+    app.get("/templates", pageMeta);
+    app.get("/templates/*", pageMeta);
+    app.use("/*", serveStatic({ root: webDist }));
     // SPA fallback: serve index.html for non-API/WS routes
-    app.get("*", serveStatic({ root: "../web/dist", path: "index.html" }));
+    app.get("*", serveStatic({ root: webDist, path: "index.html" }));
   }
 }
 
