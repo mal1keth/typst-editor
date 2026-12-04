@@ -1,15 +1,16 @@
-import { useState, type ReactNode } from "react";
+import { useLayoutEffect, useState, type ReactNode } from "react";
 import { Link, useNavigate } from "react-router";
-import { api, type TemplateSummary } from "@/lib/api";
+import { api, ApiError, type TemplateSummary } from "@/lib/api";
 import { categoryLabel, formatUpdated, templateNote } from "@/lib/templates";
 import { useAuthStore } from "@/stores/authStore";
+import { useProjectStore } from "@/stores/projectStore";
 import { useTemplates } from "@/hooks/useTemplates";
 import { useDocumentTitle } from "@/hooks/useDocumentTitle";
 import { EditorLayout, type EditorHeaderTools } from "@/components/Layout/EditorLayout";
 import { Button, ButtonLink } from "@/components/ui/Button";
 import { Notice } from "@/components/ui/Notice";
 import { PublicNav, SkipLink } from "@/components/Templates/PublicNav";
-import { ActionErrorNotice } from "@/components/Templates/ActionErrorNotice";
+import { ActionErrorNotice, TemplateGoneNotice } from "@/components/Templates/ActionErrorNotice";
 
 /** Gallery-style page for when the template list cannot show this one. */
 function TemplateUnavailable({ children }: { children: ReactNode }) {
@@ -83,7 +84,11 @@ function TemplateHeader({ template, tools, copying, copyError, onUse }: HeaderPr
         </div>
         {copyError !== null && (
           <div className="max-w-xl px-4 pb-4 sm:px-6">
-            <ActionErrorNotice error={copyError} fallback="Could not copy the template. Try again." />
+            <ActionErrorNotice
+              error={copyError}
+              template
+              fallback="Could not copy the template. Try again."
+            />
           </div>
         )}
       </div>
@@ -95,25 +100,44 @@ function TemplateHeader({ template, tools, copying, copyError, onUse }: HeaderPr
 export function TemplatePage({ slug }: { slug: string }) {
   const navigate = useNavigate();
   const setUser = useAuthStore((s) => s.setUser);
+  const recheckAuth = useAuthStore((s) => s.recheckAuth);
   const list = useTemplates();
   const template = list.templates?.find((t) => t.slug === slug);
   const [copying, setCopying] = useState(false);
   const [copyError, setCopyError] = useState<unknown>(null);
+  // Remounts the editor (and so reloads the template) on Retry.
+  const [loadAttempt, setLoadAttempt] = useState(0);
+  const loadError = useProjectStore((s) => s.loadError);
+
+  // A failure left over from an earlier page must not show here; clear it
+  // before paint, ahead of the editor's own load.
+  useLayoutEffect(() => {
+    useProjectStore.setState({ loadError: null });
+  }, []);
 
   useDocumentTitle(template ? `${template.name} template · Typst Editor` : "Typst Editor");
 
   const copyTemplate = async () => {
     setCopying(true);
     setCopyError(null);
+    let projectId: string;
     try {
-      const { projectId } = await api.templates.copy(slug);
-      // The copy may have started a guest session: load it before the editor.
-      setUser(await api.auth.me());
-      navigate(`/p/${projectId}`);
+      projectId = (await api.templates.copy(slug)).projectId;
     } catch (err) {
       setCopyError(err);
       setCopying(false);
+      return;
     }
+    // The copy may have started a guest session: load it before the editor.
+    // The copy exists either way, so open it even if this fails, and never
+    // copy twice for one click.
+    try {
+      setUser(await api.auth.me());
+    } catch {
+      // Ask again in the background; the editor page waits for the answer.
+      void recheckAuth();
+    }
+    navigate(`/p/${projectId}`);
   };
 
   if (list.status === "error") {
@@ -125,6 +149,35 @@ export function TemplatePage({ slug }: { slug: string }) {
           <Button size="lg" onClick={list.retry}>
             Retry
           </Button>
+        </div>
+      </TemplateUnavailable>
+    );
+  }
+
+  if (loadError !== null) {
+    const gone = loadError instanceof ApiError && loadError.status === 404;
+    return (
+      <TemplateUnavailable>
+        <div className="flex max-w-md flex-col items-start gap-4">
+          <h1 className="font-serif text-[34px] leading-tight font-semibold">
+            {template?.name ?? "Template"}
+          </h1>
+          {gone ? (
+            <TemplateGoneNotice />
+          ) : (
+            <>
+              <Notice tone="danger">This template could not be loaded. Check your connection and try again.</Notice>
+              <Button
+                size="lg"
+                onClick={() => {
+                  useProjectStore.setState({ loadError: null });
+                  setLoadAttempt((n) => n + 1);
+                }}
+              >
+                Retry
+              </Button>
+            </>
+          )}
         </div>
       </TemplateUnavailable>
     );
@@ -146,6 +199,7 @@ export function TemplatePage({ slug }: { slug: string }) {
 
   return (
     <EditorLayout
+      key={loadAttempt}
       // The template's project id is not known up front; in template mode
       // projectId is only a key and every read goes through templateSlug.
       projectId={slug}

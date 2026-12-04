@@ -26,7 +26,6 @@ export function CategoryTabs({ selected }: { selected: TemplateCategory | null }
                 aria-current={current ? "page" : undefined}
                 className={cx(
                   "inline-flex h-11 items-center rounded-control px-4 text-[15px]",
-                  "transition-colors duration-150 ease-ui",
                   current
                     ? "bg-ink/[.08] font-medium text-ink"
                     : "text-muted hover:bg-ink/[.04] hover:text-ink",

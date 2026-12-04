@@ -33,13 +33,13 @@ export function templateNote(category: TemplateCategory): string | null {
   return null;
 }
 
-/** "2026-12" → "December 2026" in the user's locale; null if malformed. */
+/** "2026-12" → "December 2026" (en-IN, so always English); null if malformed. */
 export function formatUpdated(updated: string): string | null {
   const match = /^(\d{4})-(\d{2})$/.exec(updated);
   if (!match) return null;
   const month = Number(match[2]);
   if (month < 1 || month > 12) return null;
-  return new Intl.DateTimeFormat(undefined, { month: "long", year: "numeric" }).format(
+  return new Intl.DateTimeFormat("en-IN", { month: "long", year: "numeric" }).format(
     new Date(Number(match[1]), month - 1, 1),
   );
 }

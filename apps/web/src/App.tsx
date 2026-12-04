@@ -40,6 +40,16 @@ function TemplatesRoute() {
   return <TemplatePage key={key} slug={key} />;
 }
 
+/** Same-site path only: no protocol-relative ("//host") or backslash tricks. */
+function isSafeRedirect(target: unknown): target is string {
+  return (
+    typeof target === "string" &&
+    target.startsWith("/") &&
+    !target.startsWith("//") &&
+    !target.includes("\\")
+  );
+}
+
 /** `/login`: guests may sign in (their documents are claimed); others go on. */
 function LoginRoute() {
   const user = useAuthStore((s) => s.user);
@@ -50,7 +60,7 @@ function LoginRoute() {
   if (loading) return <PageLoading />;
   if (user && !user.isGuest) {
     const from = (location.state as { from?: unknown } | null)?.from;
-    return <Navigate to={typeof from === "string" && from.startsWith("/") ? from : "/"} replace />;
+    return <Navigate to={isSafeRedirect(from) ? from : "/"} replace />;
   }
   return <LoginPage />;
 }
@@ -63,8 +73,8 @@ function AppRoutes() {
     checkAuth();
   }, [checkAuth]);
 
-  // Old editor links (#project=<id>) now live at /p/<id>.
-  const legacy = /^#project=(.+)$/.exec(location.hash);
+  // Old editor links (/#project=<id>) now live at /p/<id>.
+  const legacy = location.pathname === "/" ? /^#project=(.+)$/.exec(location.hash) : null;
   if (legacy) return <Navigate to={`/p/${legacy[1]}`} replace />;
 
   return (

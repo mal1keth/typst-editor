@@ -17,6 +17,8 @@ interface ProjectState {
   activeFilePath: string | null;
   activeFileContent: string | null;
   loadingProject: boolean;
+  /** Why the last loadProject failed (an ApiError for HTTP errors), else null. */
+  loadError: unknown;
   savingFile: boolean;
 
   // Share token for anonymous access
@@ -46,6 +48,7 @@ export const useProjectStore = create<ProjectState>((set, get) => ({
   activeFilePath: null,
   activeFileContent: null,
   loadingProject: false,
+  loadError: null,
   savingFile: false,
   shareToken: null,
   templateSlug: null,
@@ -79,6 +82,7 @@ export const useProjectStore = create<ProjectState>((set, get) => ({
   loadProject: async (id: string, shareToken?: string, templateSlug?: string) => {
     set({
       loadingProject: true,
+      loadError: null,
       currentProject: null,
       activeFilePath: null,
       activeFileContent: null,
@@ -107,8 +111,8 @@ export const useProjectStore = create<ProjectState>((set, get) => ({
       if (project.mainFile) {
         await get().openFile(project.mainFile);
       }
-    } catch {
-      set({ loadingProject: false });
+    } catch (err) {
+      set({ loadingProject: false, loadError: err });
     }
   },
 

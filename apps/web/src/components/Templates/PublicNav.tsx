@@ -22,7 +22,7 @@ export function SkipLink({ target = "main" }: { target?: string }) {
 
 const navLink =
   "inline-flex h-11 items-center whitespace-nowrap rounded-control px-2 text-[15px] text-ink sm:px-3 " +
-  "transition-colors duration-150 ease-ui hover:bg-ink/[.06]";
+  "hover:bg-ink/[.06]";
 
 /** Theme choice behind a small disclosure button. */
 function ThemeMenu() {

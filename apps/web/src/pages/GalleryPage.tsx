@@ -27,6 +27,7 @@ export function GalleryPage({ category = null }: { category?: TemplateCategory |
 
   const navigate = useNavigate();
   const setUser = useAuthStore((s) => s.setUser);
+  const recheckAuth = useAuthStore((s) => s.recheckAuth);
   const list = useTemplates();
   const [starting, setStarting] = useState(false);
   const [startError, setStartError] = useState<unknown>(null);
@@ -40,15 +41,24 @@ export function GalleryPage({ category = null }: { category?: TemplateCategory |
   const startBlank = async () => {
     setStarting(true);
     setStartError(null);
+    let projectId: string;
     try {
       await api.auth.guest();
-      const project = await api.projects.create("Untitled document");
-      setUser(await api.auth.me());
-      navigate(`/p/${project.id}`);
+      projectId = (await api.projects.create("Untitled document")).id;
     } catch (err) {
       setStartError(err);
       setStarting(false);
+      return;
     }
+    // The document exists: open it even if the session refresh fails, so a
+    // retry never makes a second one.
+    try {
+      setUser(await api.auth.me());
+    } catch {
+      // Ask again in the background; the editor page waits for the answer.
+      void recheckAuth();
+    }
+    navigate(`/p/${projectId}`);
   };
 
   return (
@@ -78,7 +88,7 @@ export function GalleryPage({ category = null }: { category?: TemplateCategory |
           </button>
           {startError !== null && (
             <div className="mt-2 max-w-md">
-              <ActionErrorNotice error={startError} fallback="Could not start a document. Try again." />
+              <ActionErrorNotice error={startError} fallback="Could not create the document. Try again." />
             </div>
           )}
         </div>
