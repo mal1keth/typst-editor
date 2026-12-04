@@ -105,6 +105,8 @@
 
 #let rupees(n) = inr(n, decimals: 0)
 
+#let documents = as-list(offer.documents)
+
 // ---------------------------------------------------------------------------
 // Layout
 
@@ -186,7 +188,7 @@ We are pleased to offer you employment with #company.name (the “*Company*”) 
 #clause[Background verification and joining][
   + This offer depends on a satisfactory check of your identity, education, past employment and references. By accepting it, you agree to the Company, or an agency acting for it, carrying out these checks.
   + If any information you have given is found to be false or incomplete, the Company may withdraw this offer or end your employment.
-  + On your first day, please bring originals and copies of your #offer.documents.join("; ", last: "; and ").
+  + On your first day, please bring originals and copies of your #documents.join("; ", last: "; and ").
 ]
 
 #clause[Other terms][

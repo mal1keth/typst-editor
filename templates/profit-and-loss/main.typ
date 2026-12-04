@@ -107,7 +107,7 @@
 
 // A section: its lines in paise and its totals for both periods.
 #let section(name, rows) = {
-  let rows = rows.map(row => {
+  let rows = as-list(rows, rows: true).map(row => {
     assert(
       type(row) == array and row.len() in (2, 3) and type(row.at(0)) == str,
       message: name + ": each line is (\"Label\", this period, previous period)",

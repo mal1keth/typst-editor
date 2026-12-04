@@ -84,6 +84,9 @@
 
 #let intra-state = state-code(seller.state) == state-code(invoice.place-of-supply)
 
+#let items = as-list(items)
+#let notes = as-list(invoice.notes)
+
 #let lines = gst-lines(items, intra-state)
 
 // One row per HSN/SAC code and GST rate, in order of first appearance.
@@ -203,7 +206,7 @@
       Tax payable by the recipient under reverse charge.
     ]
 
-    #for note in invoice.notes [
+    #for note in notes [
       #text(fill: muted, note) \
     ]
   ],

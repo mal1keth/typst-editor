@@ -64,6 +64,8 @@
 // ---------------------------------------------------------------------------
 // Sums. Amounts are kept in whole paise so the totals add up exactly.
 
+#let expenses = as-list(expenses)
+
 #let lines = expenses.map(row => (..row, paise: to-paise(row.amount)))
 #let total = lines.map(row => row.paise).sum(default: 0)
 #let advance = to-paise(claim.advance)

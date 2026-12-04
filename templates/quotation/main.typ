@@ -77,6 +77,9 @@
 
 #let intra-state = state-code(seller.state) == state-code(quote.place-of-supply)
 
+#let items = as-list(items)
+#let terms = as-list(terms, rows: true)
+
 #let lines = gst-lines(items, intra-state)
 
 #let totals = gst-totals(lines)

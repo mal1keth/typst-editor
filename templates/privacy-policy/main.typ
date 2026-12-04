@@ -114,6 +114,12 @@
 // ---------------------------------------------------------------------------
 // Layout
 
+#let data-collected = as-list(data-collected, rows: true)
+#let purposes = as-list(purposes)
+#let processors = as-list(processors, rows: true)
+#let safeguards = as-list(safeguards)
+#let retention = as-list(retention, rows: true)
+
 #show: doc-setup.with(title: "Privacy policy", footer-note: legal-note)
 
 #grid(
@@ -200,7 +206,7 @@
 #clause[How we protect it][
   // The safeguards come from `safeguards` in the data block: list only the
   // ones you actually use.
-  + We take reasonable security safeguards to prevent a personal data breach, including #safeguards.join(", ", last: " and ").
+  + We take reasonable security safeguards to prevent a personal data breach#if safeguards.len() > 0 [, including #safeguards.join(", ", last: " and ")].
   + If a personal data breach happens, we will inform the Data Protection Board of India and each person affected, as the Act requires.
 ]
 

@@ -93,6 +93,10 @@
 // ---------------------------------------------------------------------------
 // Layout
 
+#let services = as-list(services)
+#let deliverables = as-list(deliverables, rows: true)
+#let fees = as-list(fees)
+
 #show: doc-setup.with(title: "Consultancy agreement", footer-note: legal-note)
 
 #heading(level: 1)[Consultancy agreement]
@@ -224,12 +228,16 @@ Each is a “*Party*” and together they are the “*Parties*”.
   [This Agreement may be signed in counterparts, including by electronic signature. Each counterpart is an original, and together they form one agreement.],
 )
 
-#clause[General][
-  #enum(..general.slice(0, -1))
-  #block(breakable: false, above: 0.75em)[
-    #enum(start: general.len(), general.last())
+#let general = as-list(general)
 
-    #v(1.5em)
+#clause[General][
+  #if general.len() > 1 { enum(..general.slice(0, -1)) }
+  #block(breakable: false, above: 0.75em)[
+    #if general.len() > 0 [
+      #enum(start: general.len(), general.last())
+
+      #v(1.5em)
+    ]
 
     Signed by the Parties, or their authorised representatives, on the dates below.
 
