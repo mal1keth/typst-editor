@@ -12,7 +12,7 @@
 #    uses Noto Sans only. Typst does not warn when a glyph is missing from the
 #    chosen font; it falls back to a built-in font instead, so a non-Noto font
 #    in the PDF means a missing glyph (or a font the browser does not have).
-# 5. No template imports a package ("@preview/..." or any "@namespace/").
+# 5. No template (nor _shared) imports a package ("@preview/..." or any "@namespace/").
 #
 # Exits non-zero if anything fails. Set CHECK_OUT=<dir> to keep the PDFs.
 set -uo pipefail
@@ -56,7 +56,7 @@ compile() {
     echo "$log" >&2
     return 1
   fi
-  if printf '%s' "$log" | grep -q "warning"; then
+  if grep -q "warning" <<<"$log"; then
     fail "${input#"$repo_root"/} compiles with warnings:"
     echo "$log" >&2
     return 1
@@ -72,7 +72,7 @@ check_fonts() {
     fail "$label: no fonts found in the PDF"
     return
   fi
-  other="$(printf '%s\n' "$fonts" | grep -v '^[A-Z]\{6\}+NotoSans-' || true)"
+  other="$(grep -v '^[A-Z]\{6\}+NotoSans-' <<<"$fonts" || true)"
   if [ -n "$other" ]; then
     fail "$label: uses fonts other than Noto Sans (a glyph is missing from Noto Sans, or another font is named):"
     printf '  %s\n' $other >&2
@@ -84,9 +84,15 @@ if ! bash "$templates_dir/sync-lib.sh" --check; then
   fail "lib.typ copies differ from templates/_shared/lib.typ"
 fi
 
-# 2. Helper tests.
+# 2. Helper tests (the file also renders the drawn marks, so its fonts are
+#    checked too) and the package guard for _shared.
+if grep -rqE --include='*.typ' '"@[A-Za-z0-9_-]+/' "$templates_dir/_shared"; then
+  fail "templates/_shared imports a package (\"@preview/...\"); templates must work offline"
+fi
 if compile "$templates_dir/_shared" "$templates_dir/_shared/test.typ" "$out_dir/_shared-test.pdf"; then
-  echo "ok   _shared/test.typ"
+  before=$failures
+  check_fonts "$out_dir/_shared-test.pdf" "templates/_shared/test.typ"
+  [ $failures -eq $before ] && echo "ok   _shared/test.typ"
 fi
 
 # 3-5. Templates.
@@ -127,7 +133,7 @@ for json in "$templates_dir"/*/template.json; do
     continue
   fi
 
-  if grep -rqE --include='*.typ' '"@[a-z]+/' "$dir"; then
+  if grep -rqE --include='*.typ' '"@[A-Za-z0-9_-]+/' "$dir"; then
     fail "templates/$slug imports a package (\"@preview/...\"); templates must work offline"
     continue
   fi

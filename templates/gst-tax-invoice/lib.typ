@@ -13,6 +13,9 @@
 //
 // Keep this file plain Typst (calc, str, arrays, dictionaries, grid, table):
 // the browser preview runs an older Typst than the CLI.
+//
+// Do not type arrow or tick characters (→ ← ↑ ↓ ✓) in templates: the bundled
+// font has no glyphs for them. Use `checkbox()` / `tick` instead.
 
 // ---------------------------------------------------------------------------
 // Labels
@@ -119,6 +122,7 @@
 //   inr-words(47200)    -> "Rupees Forty-Seven Thousand Two Hundred Only"
 //   inr-words(1234.5)   -> "Rupees One Thousand Two Hundred Thirty-Four and Fifty Paise Only"
 //   inr-words(0.5)      -> "Fifty Paise Only"
+//   inr-words(1.01)     -> "Rupees One and One Paisa Only"
 //   inr-words(-1500)    -> "Minus Rupees One Thousand Five Hundred Only"
 #let inr-words(amount) = {
   let total = to-paise(amount)
@@ -129,7 +133,7 @@
   if rupees == 0 and paise == 0 { return "Rupees Zero Only" }
   let parts = ()
   if rupees > 0 { parts.push("Rupees " + _words-indian(rupees)) }
-  if paise > 0 { parts.push(_words-below-hundred(paise) + " Paise") }
+  if paise > 0 { parts.push(_words-below-hundred(paise) + if paise == 1 { " Paisa" } else { " Paise" }) }
   sign + parts.join(" and ") + " Only"
 }
 
@@ -290,6 +294,29 @@
     ..parties.map(p => block(breakable: false, one(p))),
   ))
 }
+
+// A tick drawn with lines, sized to the text and in the text colour. The
+// bundled font has no ✓ glyph, so templates use this instead.
+//   Paid #tick
+#let _tick-mark(width, height) = context curve(
+  stroke: (paint: text.fill, thickness: 0.09em, cap: "round", join: "round"),
+  curve.move((0.08 * width, 0.55 * height)),
+  curve.line((0.38 * width, 0.85 * height)),
+  curve.line((0.92 * width, 0.12 * height)),
+)
+#let tick = box(width: 0.8em, height: 0.75em, _tick-mark(0.8em, 0.75em))
+
+// A checkbox drawn with lines, sized to the text: an empty square, or with a
+// tick inside when `checked: true`. Use it for checklists instead of ☐ / ✓.
+//   #checkbox() Collect PAN card     #checkbox(checked: true) Laptop issued
+#let checkbox(checked: false) = box(
+  width: 0.75em,
+  height: 0.75em,
+  stroke: 0.06em + muted,
+  radius: 0.1em,
+  baseline: 0.05em,
+  if checked { pad(0.12em, _tick-mark(0.51em, 0.51em)) },
+)
 
 // Label and value rows: a dictionary, or an array of (label, value) pairs.
 //   kv-table((("Invoice no.", "ACME/0042"), ("Date", "4 Dec 2026")))

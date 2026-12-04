@@ -52,7 +52,8 @@
   date: "4 Dec 2026",              // printed as written
   due-date: "19 Dec 2026",
   place-of-supply: "Maharashtra",  // state where the supply is received, usually the buyer’s
-  reverse-charge: false,           // true when the buyer pays the tax under reverse charge
+  reverse-charge: false,           // true when the buyer pays the GST under reverse charge;
+                                   // the amount payable is then the taxable value only
   copy: "Original for recipient",  // or "Duplicate for transporter", "Triplicate for supplier"
   notes: (
     "Payment due within 15 days of the invoice date.",
@@ -123,6 +124,9 @@
 #let igst-total = sum("igst")
 #let tax-total = cgst-total + sgst-total + igst-total
 #let grand-total = taxable-total + tax-total
+// Under reverse charge the recipient pays the GST to the government, so the
+// supplier collects only the taxable value.
+#let amount-payable = if invoice.reverse-charge { taxable-total } else { grand-total }
 
 #let money(paise) = inr(paise / 100)
 #let percent(rate) = if rate == calc.floor(rate) { str(int(rate)) + "%" } else { str(rate) + "%" }
@@ -226,10 +230,10 @@
   column-gutter: 2em,
   [
     #text(fill: muted)[Amount in words] \
-    #inr-words(grand-total / 100)
+    #inr-words(amount-payable / 100)
 
     #if invoice.reverse-charge [
-      Tax on this supply is payable by the recipient under reverse charge.
+      Tax payable by the recipient under reverse charge.
     ]
 
     #for note in invoice.notes [
@@ -241,13 +245,21 @@
     align: (left, right),
     stroke: (x, y) => if y > 0 { (top: 0.5pt + hairline) },
     [Taxable value], money(taxable-total),
-    ..if intra-state {
+    // Under reverse charge the tax stays in the tax summary above but is not
+    // added here: the supplier does not collect it.
+    ..if invoice.reverse-charge {
+      ()
+    } else if intra-state {
       ([CGST], money(cgst-total), [SGST], money(sgst-total))
     } else {
       ([IGST], money(igst-total))
     },
     table.hline(stroke: 0.75pt + ink),
-    strong[Total], strong(money(grand-total)),
+    ..if invoice.reverse-charge {
+      (strong[Amount payable], strong(money(amount-payable)))
+    } else {
+      (strong[Total], strong(money(grand-total)))
+    },
   ),
 )
 
