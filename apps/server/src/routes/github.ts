@@ -3,6 +3,7 @@ import { Octokit } from "octokit";
 import { db, schema } from "../db/index.js";
 import { eq, and } from "drizzle-orm";
 import { requireAuth } from "../middleware/auth.js";
+import { forbidGuest } from "../middleware/guest.js";
 import { requireProjectAccess } from "../middleware/permissions.js";
 import {
   writeProjectFile,
@@ -19,6 +20,8 @@ import { nanoid } from "nanoid";
 const github = new Hono();
 
 github.use("*", requireAuth);
+// Guests cannot link GitHub; reject before any outbound GitHub call.
+github.use("*", forbidGuest);
 
 // Run async tasks with limited concurrency
 async function concurrentMap<T, R>(

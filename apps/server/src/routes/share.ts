@@ -5,6 +5,7 @@ import { z } from "zod";
 import { db, schema } from "../db/index.js";
 import { eq, and } from "drizzle-orm";
 import { requireAuth } from "../middleware/auth.js";
+import { forbidGuest } from "../middleware/guest.js";
 import { requireProjectAccess } from "../middleware/permissions.js";
 import {
   listProjectFiles,
@@ -47,6 +48,7 @@ async function validateShareToken(token: string) {
 share.post(
   "/projects/:projectId/shares",
   requireAuth,
+  forbidGuest,
   requireProjectAccess("admin"),
   async (c) => {
     const projectId = c.req.param("projectId");
@@ -91,6 +93,7 @@ share.post(
 share.get(
   "/projects/:projectId/shares",
   requireAuth,
+  forbidGuest,
   requireProjectAccess("admin"),
   async (c) => {
     const projectId = c.req.param("projectId");
@@ -105,6 +108,7 @@ share.get(
 share.delete(
   "/projects/:projectId/shares/:shareId",
   requireAuth,
+  forbidGuest,
   requireProjectAccess("admin"),
   async (c) => {
     const projectId = c.req.param("projectId");
@@ -150,7 +154,7 @@ share.get("/shares/:token", async (c) => {
 });
 
 // Join project via share token (authenticated users become collaborators)
-share.post("/shares/:token/join", requireAuth, async (c) => {
+share.post("/shares/:token/join", requireAuth, forbidGuest, async (c) => {
   const token = c.req.param("token");
   const { userId } = c.get("user");
 

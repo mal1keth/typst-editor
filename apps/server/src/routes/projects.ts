@@ -1,7 +1,7 @@
 import { Hono } from "hono";
 import { nanoid } from "nanoid";
 import { db, schema } from "../db/index.js";
-import { eq, or, and, desc, sql } from "drizzle-orm";
+import { eq, or, and, desc, sql, count } from "drizzle-orm";
 import { requireAuth } from "../middleware/auth.js";
 import { requireProjectAccess } from "../middleware/permissions.js";
 import {
@@ -13,13 +13,36 @@ import {
   deleteProjectDir,
   listProjectFiles,
   createProjectDirectory,
+  projectDirSize,
 } from "../lib/storage.js";
+import {
+  GUEST_MAX_FILE_BYTES,
+  GUEST_MAX_PROJECT_BYTES,
+  GUEST_PROJECT_LIMIT,
+} from "../lib/guest.js";
 import { recordEdit } from "../lib/history.js";
 import { contentDisposition } from "../lib/content-disposition.js";
 
 const projects = new Hono();
 
 projects.use("*", requireAuth);
+
+/**
+ * For a guest about to write `content` to `filePath`, the 413 body to send if
+ * the write breaks a guest storage limit, else null. The project total counts
+ * the file being replaced out and the new content in.
+ */
+function guestWriteLimitError(projectId: string, filePath: string, content: string) {
+  const newBytes = Buffer.byteLength(content);
+  if (newBytes > GUEST_MAX_FILE_BYTES) {
+    return { error: "File too large. Sign in to upload larger files.", code: "guest_file_limit" };
+  }
+  const replacedBytes = readProjectFileBinary(projectId, filePath)?.byteLength ?? 0;
+  if (projectDirSize(projectId) - replacedBytes + newBytes > GUEST_MAX_PROJECT_BYTES) {
+    return { error: "Document too large. Sign in to store larger documents.", code: "guest_project_limit" };
+  }
+  return null;
+}
 
 // List projects (owned + collaborated)
 projects.get("/", async (c) => {
@@ -52,7 +75,17 @@ projects.get("/", async (c) => {
 
 // Create project
 projects.post("/", async (c) => {
-  const { userId } = c.get("user");
+  const { userId, isGuest } = c.get("user");
+  if (isGuest) {
+    const [{ owned }] = await db
+      .select({ owned: count() })
+      .from(schema.projects)
+      .where(eq(schema.projects.ownerId, userId));
+    if (owned >= GUEST_PROJECT_LIMIT) {
+      return c.json({ error: "Sign in to create more documents", code: "guest_limit" }, 403);
+    }
+  }
+
   const body = await c.req.json<{ name: string; mainFile?: string }>();
 
   if (!body.name?.trim()) {
@@ -258,11 +291,16 @@ projects.put(
     }
 
     const body = await c.req.json<{ content: string }>();
+    const { userId, isGuest } = c.get("user");
+    if (isGuest) {
+      const limitError = guestWriteLimitError(projectId, filePath, body.content ?? "");
+      if (limitError) return c.json(limitError, 413);
+    }
+
     const oldContent = readProjectFile(projectId, filePath);
     writeProjectFile(projectId, filePath, body.content);
 
     // Record edit history
-    const { userId } = c.get("user");
     if (oldContent !== body.content) {
       recordEdit({
         projectId,
@@ -328,10 +366,15 @@ projects.post(
     if (body.isDirectory) {
       createProjectDirectory(projectId, filePath);
     } else {
+      const { userId, isGuest } = c.get("user");
+      if (isGuest) {
+        const limitError = guestWriteLimitError(projectId, filePath, body.content || "");
+        if (limitError) return c.json(limitError, 413);
+      }
+
       writeProjectFile(projectId, filePath, body.content || "");
 
       // Record edit history for file creation
-      const { userId } = c.get("user");
       recordEdit({
         projectId,
         userId,

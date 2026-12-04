@@ -8,6 +8,7 @@ import { signToken, signConnectToken, verifyConnectToken } from "../lib/jwt.js";
 import { setAuthCookie } from "../lib/auth-cookie.js";
 import { issueGuestSession } from "../lib/guest.js";
 import { requireAuth } from "../middleware/auth.js";
+import { forbidGuest } from "../middleware/guest.js";
 import {
   loginRateLimit,
   registerRateLimit,
@@ -165,7 +166,7 @@ auth.post("/login", loginRateLimit, async (c) => {
   return c.json({ ok: true });
 });
 
-auth.post("/set-password", setPasswordRateLimit, requireAuth, async (c) => {
+auth.post("/set-password", setPasswordRateLimit, requireAuth, forbidGuest, async (c) => {
   const { userId } = c.get("user");
   const body = await c.req.json<{
     password: string;
@@ -257,7 +258,7 @@ auth.get("/github", (c) => {
 });
 
 // Connect GitHub to existing account (authenticated user)
-auth.get("/connect-github", requireAuth, async (c) => {
+auth.get("/connect-github", requireAuth, forbidGuest, async (c) => {
   const { userId } = c.get("user");
 
   const state = nanoid();

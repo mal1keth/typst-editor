@@ -168,3 +168,8 @@ export function listProjectFiles(projectId: string): FileEntry[] {
   walk(dir, "");
   return entries;
 }
+
+/** Total size in bytes of every file in a project, recursively. 0 if the project has no directory. */
+export function projectDirSize(projectId: string): number {
+  return listProjectFiles(projectId).reduce((total, entry) => total + entry.sizeBytes, 0);
+}
