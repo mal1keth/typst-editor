@@ -73,7 +73,7 @@ export const Toolbar = memo(function Toolbar({
   onHistory,
 }: Props) {
   const isGuest = useAuthStore((s) => !!s.user?.isGuest);
-  const backLabel = readOnly || isShared ? "Back" : isGuest ? "Your documents" : "Projects";
+  const backLabel = readOnly || isShared ? "Back" : "Your documents";
   const showHistory = !!onHistory && !isShared;
   // Guests cannot share or use GitHub (the server refuses both).
   const showShareAndGitHub = !isShared && !isGuest;
