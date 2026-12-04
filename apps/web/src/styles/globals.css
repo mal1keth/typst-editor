@@ -77,6 +77,13 @@
   }
 }
 
+/*
+ * Controls that block activation with aria-disabled (loading buttons) stay
+ * focusable, so styles key on both it and :disabled.
+ */
+@custom-variant interactive (&:not(:disabled):not([aria-disabled="true"]));
+@custom-variant inactive (&:is(:disabled, [aria-disabled="true"]));
+
 @utility nums {
   font-variant-numeric: tabular-nums;
 }

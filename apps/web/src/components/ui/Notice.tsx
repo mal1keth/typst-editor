@@ -1,4 +1,4 @@
-import type { HTMLAttributes, ReactNode } from "react";
+import { forwardRef, type HTMLAttributes, type ReactNode } from "react";
 import { cx } from "./cx";
 
 export type NoticeTone = "info" | "success" | "warning" | "danger";
@@ -16,14 +16,13 @@ const tones: Record<NoticeTone, { border: string; dot: string }> = {
 };
 
 /** Inline status message, announced politely to screen readers. */
-export function Notice({
-  tone = "info",
-  className,
-  children,
-  ...rest
-}: NoticeProps) {
+export const Notice = forwardRef<HTMLDivElement, NoticeProps>(function Notice(
+  { tone = "info", className, children, ...rest },
+  ref,
+) {
   return (
     <div
+      ref={ref}
       role="status"
       aria-live="polite"
       className={cx(
@@ -40,4 +39,4 @@ export function Notice({
       <div className="min-w-0">{children}</div>
     </div>
   );
-}
+});

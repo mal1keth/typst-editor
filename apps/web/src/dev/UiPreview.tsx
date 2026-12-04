@@ -2,11 +2,36 @@
  * DEV ONLY. Preview of the Paper UI primitives at /__ui, rendered by main.tsx
  * only when import.meta.env.DEV; not part of production builds.
  */
+import { useState } from "react";
 import { Button, ButtonLink } from "@/components/ui/Button";
 import { Field } from "@/components/ui/Field";
 import { Notice } from "@/components/ui/Notice";
 import { ThemeSwitch } from "@/components/ui/ThemeSwitch";
 import { Wordmark } from "@/components/ui/Wordmark";
+
+/** A submit button that loads for 2 s; counts submits that get through. */
+function LoadingDemo() {
+  const [loading, setLoading] = useState(false);
+  const [submits, setSubmits] = useState(0);
+  return (
+    <form
+      className="flex items-center gap-3"
+      onSubmit={(event) => {
+        event.preventDefault();
+        setSubmits((n) => n + 1);
+        setLoading(true);
+        setTimeout(() => setLoading(false), 2000);
+      }}
+    >
+      <Button type="submit" variant="primary" loading={loading} data-demo="loading">
+        Save
+      </Button>
+      <span className="nums text-[13px] text-subtle" data-demo="submits">
+        Submits: {submits}
+      </span>
+    </form>
+  );
+}
 
 function Primitives() {
   return (
@@ -28,6 +53,7 @@ function Primitives() {
         <Button loading>Saving…</Button>
         <Button disabled>Disabled</Button>
       </div>
+      <LoadingDemo />
       <div className="flex flex-wrap items-center gap-2">
         <Button variant="primary" size="lg">
           Use this template

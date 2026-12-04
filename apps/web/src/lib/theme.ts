@@ -19,8 +19,9 @@ const THEME_COLOR: Record<ResolvedTheme, string> = {
 };
 const DARK_QUERY = "(prefers-color-scheme: dark)";
 
-// Last choice made this page view, for when localStorage is unavailable.
-let memoryChoice: ThemeChoice = "system";
+// Choice made in this page view. It wins over storage, which may be
+// unavailable or hold an older value if the last write failed.
+let pageChoice: ThemeChoice | null = null;
 let stopFollowingSystem: (() => void) | null = null;
 const listeners = new Set<() => void>();
 
@@ -29,18 +30,19 @@ function isThemeChoice(value: unknown): value is ThemeChoice {
 }
 
 export function getThemeChoice(): ThemeChoice {
+  if (pageChoice) return pageChoice;
   try {
     const stored = localStorage.getItem(STORAGE_KEY);
-    return isThemeChoice(stored) ? stored : memoryChoice;
+    if (isThemeChoice(stored)) return stored;
   } catch {
     // localStorage can throw (privacy modes, blocked storage).
-    return memoryChoice;
   }
+  return "system";
 }
 
 /** Stores the choice, applies it, and notifies subscribers. */
 export function setThemeChoice(choice: ThemeChoice): void {
-  memoryChoice = choice;
+  pageChoice = choice;
   try {
     localStorage.setItem(STORAGE_KEY, choice);
   } catch {

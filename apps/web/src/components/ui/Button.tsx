@@ -18,14 +18,16 @@ const base =
   "inline-flex shrink-0 items-center justify-center gap-2 whitespace-nowrap rounded-control font-medium select-none " +
   // Motion: transform and opacity only; hover 150 ms, press 90 ms.
   "transition-[translate,scale,opacity] duration-150 ease-ui " +
-  "not-disabled:active:translate-y-px not-disabled:active:scale-[.985] active:duration-[90ms] " +
-  "disabled:cursor-not-allowed disabled:not-aria-busy:opacity-50 aria-busy:cursor-progress";
+  // `interactive` / `inactive` (globals.css) also honour aria-disabled, which
+  // loading buttons use instead of the native attribute.
+  "interactive:active:translate-y-px interactive:active:scale-[.985] active:duration-[90ms] " +
+  "inactive:not-aria-busy:cursor-not-allowed inactive:not-aria-busy:opacity-50 aria-busy:cursor-progress";
 
 const variants: Record<ButtonVariant, string> = {
-  primary: "bg-ink text-on-ink hover:bg-ink/90",
-  secondary: "border border-control text-ink hover:bg-ink/[.06]",
-  ghost: "text-ink hover:bg-ink/[.06]",
-  danger: "border border-danger text-danger hover:bg-danger/[.08]",
+  primary: "bg-ink text-on-ink interactive:hover:bg-ink/90",
+  secondary: "border border-control text-ink interactive:hover:bg-ink/[.06]",
+  ghost: "text-ink interactive:hover:bg-ink/[.06]",
+  danger: "border border-danger text-danger interactive:hover:bg-danger/[.08]",
 };
 
 const sizes: Record<ButtonSize, string> = {
@@ -55,7 +57,11 @@ function Spinner() {
 export interface ButtonProps
   extends ButtonStyleProps,
     ButtonHTMLAttributes<HTMLButtonElement> {
-  /** Keeps the label, adds a spinner, and blocks further clicks. */
+  /**
+   * Keeps the label, adds a spinner, and blocks activation (clicks and form
+   * submits) while staying focusable: it sets aria-disabled, not `disabled`,
+   * so focus is not lost when an activated button starts loading.
+   */
   loading?: boolean;
 }
 
@@ -69,18 +75,29 @@ export const Button = forwardRef<HTMLButtonElement, ButtonProps>(
       type = "button",
       className,
       children,
+      onClick,
       ...rest
     },
     ref,
   ) {
+    const busy = loading && !disabled;
     return (
       <button
         ref={ref}
         type={type}
-        disabled={disabled || loading}
-        aria-busy={loading || undefined}
+        disabled={disabled}
+        aria-disabled={busy || undefined}
+        aria-busy={busy || undefined}
         className={cx(buttonClasses({ variant, size }), className)}
         {...rest}
+        onClick={(event) => {
+          if (busy) {
+            // Also cancels the submit a type="submit" button would trigger.
+            event.preventDefault();
+            return;
+          }
+          onClick?.(event);
+        }}
       >
         {loading && <Spinner />}
         {children}

@@ -11,6 +11,8 @@ export interface FieldProps
   hint?: string;
   /** "lg" (default) is 48 px for public pages; "sm" is 40 px for dialogs. */
   size?: "sm" | "lg";
+  /** Classes for the wrapper around label, input and messages. */
+  wrapperClassName?: string;
 }
 
 const sizes = {
@@ -25,6 +27,7 @@ export const Field = forwardRef<HTMLInputElement, FieldProps>(function Field(
     error,
     hint,
     size = "lg",
+    wrapperClassName,
     id,
     className,
     "aria-describedby": describedBy,
@@ -40,7 +43,7 @@ export const Field = forwardRef<HTMLInputElement, FieldProps>(function Field(
     [describedBy, hintId, errorId].filter(Boolean).join(" ") || undefined;
 
   return (
-    <div className="flex flex-col gap-1.5">
+    <div className={cx("flex flex-col gap-1.5", wrapperClassName)}>
       <label htmlFor={inputId} className="text-[13px] font-medium text-ink">
         {label}
       </label>
