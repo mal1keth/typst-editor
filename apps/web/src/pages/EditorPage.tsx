@@ -25,6 +25,9 @@ function DocumentUnavailable({ children }: { children: ReactNode }) {
 
 const heading = "font-serif text-[34px] leading-tight font-semibold";
 
+/** A 401: the session ended (it expired, or the guest was cleaned up). */
+const sessionEnded = (err: unknown) => err instanceof ApiError && err.status === 401;
+
 /** `/p/<projectId>`: the editor for a signed-in user (guest or not). */
 export function EditorPage() {
   const { projectId } = useParams();
@@ -48,6 +51,16 @@ export function EditorPage() {
   useLayoutEffect(() => {
     useProjectStore.setState({ loadError: null });
   }, [projectId]);
+
+  // Retry can never work once the session has ended. Re-check who is signed
+  // in, before paint so the Retry page never shows; finding no one, the
+  // redirect to sign-in below takes over. Reads the store, so an error left
+  // over from an earlier page (cleared just above) is not acted on.
+  useLayoutEffect(() => {
+    if (sessionEnded(useProjectStore.getState().loadError)) {
+      void useAuthStore.getState().recheckAuth();
+    }
+  }, [loadError]);
 
   useDocumentTitle(
     loadError !== null
