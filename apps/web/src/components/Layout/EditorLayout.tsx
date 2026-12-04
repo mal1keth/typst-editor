@@ -355,13 +355,14 @@ export function EditorLayout({
         currentProject.mainFile,
         activeFilePath,
         contentRef.current,
+        { shareToken, templateSlug },
       );
     } catch (e: any) {
       alert(`PDF export failed: ${e.message}`);
     } finally {
       setExportingPdf(false);
     }
-  }, [currentProject, projectId, activeFilePath]);
+  }, [currentProject, projectId, activeFilePath, shareToken, templateSlug]);
 
   const headerTools: EditorHeaderTools = {
     exportPdf: handleExportPdf,

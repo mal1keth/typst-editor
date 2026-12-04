@@ -326,6 +326,8 @@ export function useTypstCompiler(
 // ---------------------------------------------------------------------------
 // PDF export — reuses the worker's already-loaded VFS & compiler state.
 // No remount or reset needed — just recompile with format: 1 (PDF).
+// `source` names where the files come from, as for compile, so that a worker
+// that was reset re-mounts a template or share link from the right URL.
 // ---------------------------------------------------------------------------
 export async function exportPdf(
   projectId: string,
@@ -333,6 +335,7 @@ export async function exportPdf(
   filename: string,
   activeFilePath?: string | null,
   activeFileContent?: string | null,
+  source?: { shareToken?: string; templateSlug?: string },
 ) {
   const result = await sendToWorker({
     type: "compile",
@@ -344,6 +347,8 @@ export async function exportPdf(
     needsReset: false,
     mainFilePath: mainFile,
     format: 1, // PDF
+    shareToken: source?.shareToken || undefined,
+    templateSlug: source?.templateSlug || undefined,
   });
 
   if (!result.success || !result.result) {

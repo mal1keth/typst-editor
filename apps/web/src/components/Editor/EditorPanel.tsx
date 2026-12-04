@@ -2,9 +2,8 @@ import { useRef, useEffect, memo } from "react";
 import { EditorState, type ChangeSet } from "@codemirror/state";
 import { EditorView, keymap, lineNumbers, highlightActiveLine, highlightActiveLineGutter } from "@codemirror/view";
 import { defaultKeymap, history, historyKeymap, indentWithTab } from "@codemirror/commands";
-import { syntaxHighlighting, defaultHighlightStyle, bracketMatching, indentOnInput } from "@codemirror/language";
-import { oneDark } from "@codemirror/theme-one-dark";
-import { typst } from "codemirror-lang-typst";
+import { bracketMatching, indentOnInput } from "@codemirror/language";
+import { paperTheme, paperHighlight, typstLanguage } from "./editorTheme";
 
 interface EditorPanelProps {
   initialContent: string;
@@ -41,9 +40,9 @@ export const EditorPanel = memo(function EditorPanel({ initialContent, onChange,
         history(),
         bracketMatching(),
         indentOnInput(),
-        syntaxHighlighting(defaultHighlightStyle, { fallback: true }),
-        oneDark,
-        typst(),
+        paperTheme,
+        paperHighlight,
+        typstLanguage(),
         keymap.of([...defaultKeymap, ...historyKeymap, indentWithTab]),
         updateListener,
         EditorState.readOnly.of(readOnly),
