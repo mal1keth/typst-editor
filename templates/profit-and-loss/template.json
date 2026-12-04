@@ -1,0 +1,7 @@
+{
+  "name": "Profit and loss statement",
+  "category": "accounting",
+  "description": "Monthly P&L with gross profit, EBITDA, profit before and after tax, and margins.",
+  "order": 5,
+  "updated": "2026-12"
+}
