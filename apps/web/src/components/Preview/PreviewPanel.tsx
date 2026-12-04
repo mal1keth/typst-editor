@@ -2,7 +2,7 @@ import { useRef, useState, useCallback, useEffect, useMemo, memo } from "react";
 import { flushSync } from "react-dom";
 import type { TypstRenderer } from "@myriaddreamin/typst.ts";
 import type { PageInfo } from "@myriaddreamin/typst.ts/dist/esm/internal.types.mjs";
-import { clampZoom, contentPointAt, gestureZoom, scrollToKeep, stepZoomPreset, wheelDeltaPixels, wheelZoomFactor } from "./zoom";
+import { clampZoom, gestureZoom, pointToKeep, scrollToKeep, stepZoomPreset, wheelDeltaPixels, wheelZoomFactor, type KeptPoint } from "./zoom";
 
 interface PreviewPanelProps {
   error: string | null;
@@ -217,11 +217,10 @@ export const PreviewPanel = memo(function PreviewPanel({
   // zoom synchronously, then scrolls so the content under the anchor (px from
   // the scroll container's visible top-left; default its centre) stays put.
   const zoomRef = useRef(1);
-  // The content point last kept under the anchor, and the scroll it left. While
-  // the anchor and scroll are unchanged (one pinch, or repeated clicks), the same
-  // point is reused, so scroll positions the browser clamped or rounded don't
-  // make the zoom drift, and pinching in then out returns to the same view.
-  const keptRef = useRef<{ x: number; y: number; pointX: number; pointY: number; left: number; top: number } | null>(null);
+  // The content point the last zoom kept under its anchor (see pointToKeep: it is
+  // reused while one pinch or run of clicks goes the same way, so clamped or
+  // rounded scroll doesn't make the zoom drift).
+  const keptRef = useRef<KeptPoint | null>(null);
   const zoomTo = useCallback((next: number, anchorX?: number, anchorY?: number) => {
     const target = clampZoom(next);
     const prev = zoomRef.current;
@@ -232,16 +231,17 @@ export const PreviewPanel = memo(function PreviewPanel({
       setZoom(target);
       return;
     }
-    const x = anchorX ?? el.clientWidth / 2;
-    const y = anchorY ?? el.clientHeight / 2;
-    const kept = keptRef.current;
-    const same = kept !== null && kept.x === x && kept.y === y && kept.left === el.scrollLeft && kept.top === el.scrollTop;
-    const pointX = same ? kept.pointX : contentPointAt(el.scrollLeft, x, prev);
-    const pointY = same ? kept.pointY : contentPointAt(el.scrollTop, y, prev);
+    const view = {
+      x: anchorX ?? el.clientWidth / 2,
+      y: anchorY ?? el.clientHeight / 2,
+      left: el.scrollLeft,
+      top: el.scrollTop,
+    };
+    const kept = pointToKeep(keptRef.current, view, prev, target);
     flushSync(() => setZoom(target));
-    el.scrollLeft = scrollToKeep(pointX, x, target);
-    el.scrollTop = scrollToKeep(pointY, y, target);
-    keptRef.current = { x, y, pointX, pointY, left: el.scrollLeft, top: el.scrollTop };
+    el.scrollLeft = scrollToKeep(kept.pointX, kept.x, target);
+    el.scrollTop = scrollToKeep(kept.pointY, kept.y, target);
+    keptRef.current = { ...kept, left: el.scrollLeft, top: el.scrollTop };
   }, []);
 
   // Wheel and pinch zooms are applied at most once per animation frame.

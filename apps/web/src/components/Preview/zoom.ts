@@ -78,3 +78,48 @@ export function contentPointAt(scroll: number, anchor: number, zoom: number): nu
 export function scrollToKeep(point: number, anchor: number, zoom: number): number {
   return point * zoom - anchor;
 }
+
+/** What the last zoom kept under its anchor, and the scroll the browser applied after it. */
+export interface KeptPoint {
+  /** Anchor, px from the scroll container's visible top-left. */
+  x: number;
+  y: number;
+  /** Unzoomed content point kept under the anchor. */
+  pointX: number;
+  pointY: number;
+  /** 1 if that zoom went in, -1 if out. */
+  direction: 1 | -1;
+  /** Scroll read back after the zoom (clamped and snapped by the browser). */
+  left: number;
+  top: number;
+}
+
+/** Anchor and current scroll for the zoom about to happen. */
+export interface ZoomView {
+  x: number;
+  y: number;
+  left: number;
+  top: number;
+}
+
+/**
+ * The content point to keep under the anchor for a zoom from `fromZoom` to
+ * `toZoom`. While the anchor and scroll are unchanged since the last zoom and
+ * the zoom keeps going the same way (one pinch, repeated clicks), the last point
+ * is reused, so scroll the browser clamped or rounded doesn't make it drift.
+ * Otherwise the point is read from the view: once a clamped zoom-out has left
+ * the stored point off-screen of the pointer, zooming back in must anchor on
+ * what is under the pointer now.
+ */
+export function pointToKeep(kept: KeptPoint | null, view: ZoomView, fromZoom: number, toZoom: number): Omit<KeptPoint, "left" | "top"> {
+  const direction = toZoom > fromZoom ? 1 : -1;
+  const reuse = kept !== null && kept.direction === direction
+    && kept.x === view.x && kept.y === view.y && kept.left === view.left && kept.top === view.top;
+  return {
+    x: view.x,
+    y: view.y,
+    pointX: reuse ? kept.pointX : contentPointAt(view.left, view.x, fromZoom),
+    pointY: reuse ? kept.pointY : contentPointAt(view.top, view.y, fromZoom),
+    direction,
+  };
+}
