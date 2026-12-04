@@ -89,6 +89,29 @@ describe("guest identity in auth", () => {
     expect(await lastSeen(user)).toBe("2030-01-01T01:00:00.000Z");
   });
 
+  it("a failed last_seen_at write does not fail the request, and the next request retries it", async () => {
+    const user = await createUser();
+    const cookie = await authCookie(user);
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    const update = vi.spyOn(db, "update").mockImplementationOnce(() => {
+      throw new Error("disk I/O error");
+    });
+    try {
+      const failed = await me(cookie);
+      expect(failed.status).toBe(200);
+      expect((await failed.json()).id).toBe(user);
+      expect(await lastSeen(user)).toBeNull();
+      expect(error).toHaveBeenCalledTimes(1);
+
+      expect((await me(cookie)).status).toBe(200);
+      expect(await lastSeen(user)).not.toBeNull();
+      expect(error).toHaveBeenCalledTimes(1);
+    } finally {
+      update.mockRestore();
+      error.mockRestore();
+    }
+  });
+
   it("re-issues a guest cookie older than a day with Max-Age=2592000; not for a fresh one; never for real users", async () => {
     const guest = await createGuest();
 

@@ -1,4 +1,7 @@
 import * as Y from "yjs";
+import { eq } from "drizzle-orm";
+import { db, schema } from "../db/index.js";
+import { GUEST_MAX_FILE_BYTES } from "../lib/guest.js";
 import { readProjectFile, writeProjectFile } from "../lib/storage.js";
 import { recordEdit } from "../lib/history.js";
 import { notifyProjectChanged } from "../lib/thumbnails.js";
@@ -26,6 +29,33 @@ function messageByteLength(data: unknown): number {
   return 0;
 }
 
+// ── Guest file-size cap ───────────────────────────────────────────────
+/** Close reason sent when a guest's document is too large to save. */
+const DOC_TOO_LARGE_REASON = "Document too large. Sign in to store larger documents.";
+
+/** Whether the project's owner is a guest. Synchronous (better-sqlite3). */
+function isGuestOwned(projectId: string): boolean {
+  const row = db
+    .select({ authProvider: schema.users.authProvider })
+    .from(schema.projects)
+    .innerJoin(schema.users, eq(schema.users.id, schema.projects.ownerId))
+    .where(eq(schema.projects.id, projectId))
+    .get();
+  return row?.authProvider === "guest";
+}
+
+/**
+ * Whether `content` is over the guest file-size cap for this document's
+ * project. The owner is looked up when the document is opened; a guest owner
+ * can become a real user on sign-in, so a cached "guest" is re-checked here.
+ */
+function overGuestFileCap(state: DocState, content: string): boolean {
+  if (!state.ownerIsGuest) return false;
+  if (Buffer.byteLength(content, "utf8") <= GUEST_MAX_FILE_BYTES) return false;
+  state.ownerIsGuest = isGuestOwned(state.projectId);
+  return state.ownerIsGuest;
+}
+
 // ── Per-document state (file-level collaboration) ─────────────────────
 interface DocState {
   doc: Y.Doc;
@@ -37,6 +67,8 @@ interface DocState {
   gcTimer: ReturnType<typeof setTimeout> | null;
   recentEditors: Map<string, WsUserInfo>;
   previousContent: string | null;
+  /** The project's owner was a guest when last checked (see overGuestFileCap). */
+  ownerIsGuest: boolean;
 }
 
 const docs = new Map<string, DocState>();
@@ -74,6 +106,7 @@ function getOrCreateDoc(projectId: string, filePath: string): DocState {
       gcTimer: null,
       recentEditors: new Map(),
       previousContent: content ?? "",
+      ownerIsGuest: isGuestOwned(projectId),
     };
 
     // Track changes
@@ -107,6 +140,16 @@ function persistDoc(state: DocState) {
   const ytext = state.doc.getText("content");
   const newContent = ytext.toString();
   const oldContent = state.previousContent;
+
+  if (overGuestFileCap(state, newContent)) {
+    // Not written. Clear dirty so the GC's final persist does not retry it.
+    state.dirty = false;
+    console.warn(
+      `Yjs: not saving ${state.filePath} in guest project ${state.projectId}: over the guest file size limit`,
+    );
+    for (const conn of state.conns) conn.close(WS_CLOSE_MESSAGE_TOO_BIG, DOC_TOO_LARGE_REASON);
+    return;
+  }
 
   // Record edit history if content actually changed and we have editors
   if (oldContent !== null && oldContent !== newContent && state.recentEditors.size > 0) {

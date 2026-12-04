@@ -11,7 +11,7 @@ import share from "./routes/share.js";
 import github from "./routes/github.js";
 import templates from "./routes/templates.js";
 import { InvalidPathError } from "./lib/storage.js";
-import { injectMeta, metaForPath } from "./lib/html-meta.js";
+import { injectMeta, metaForPath, type PageMeta } from "./lib/html-meta.js";
 import { allowedOrigin } from "./middleware/same-origin.js";
 
 const app = new Hono();
@@ -71,12 +71,19 @@ app.onError((err, c) => {
  * public gallery paths (see metaForPath). index.html is read from
  * `indexHtmlPath` on first use and cached. Passes the request on (to the
  * static files and the SPA fallback) when the path has no metadata, e.g. a
- * hidden or unknown template, or when index.html cannot be read.
+ * hidden or unknown template, when the metadata lookup fails (logged), or
+ * when index.html cannot be read.
  */
 export function pageMetaHandler(indexHtmlPath: string): MiddlewareHandler {
   let indexHtml: string | null = null;
   return async (c, next) => {
-    const meta = await metaForPath(c.req.path);
+    let meta: PageMeta | null;
+    try {
+      meta = await metaForPath(c.req.path);
+    } catch (err) {
+      console.error("Page metadata lookup failed:", err);
+      return next();
+    }
     if (!meta) return next();
     if (indexHtml === null) {
       try {

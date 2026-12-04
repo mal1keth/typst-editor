@@ -20,6 +20,7 @@ import { seedTemplates } from "../src/lib/templates.js";
 import {
   _resetThumbnailsForTests,
   _thumbnailsIdleForTests,
+  MAX_THUMBNAIL_BYTES,
   notifyProjectChanged,
   registerTemplateProject,
   renderThumbnail,
@@ -32,18 +33,27 @@ import { authCookie, createProject, createUser } from "./helpers.js";
 const FIXTURES = join(dirname(fileURLToPath(import.meta.url)), "fixtures/templates");
 
 /**
- * A stand-in for the Typst CLI: appends `{cwd, args}` as one JSON line to
- * $FAKE_TYPST_LOG, then either fails like a compile error (when
- * $FAKE_TYPST_FAIL is set) or writes a few bytes to its last argument.
+ * A stand-in for the Typst CLI: appends `{cwd, args, env}` as one JSON line to
+ * $FAKE_TYPST_LOG (env: the package directories it was given, and what those
+ * held), then either fails like a compile error (when $FAKE_TYPST_FAIL is
+ * set) or writes to its last argument: a few bytes, or $FAKE_TYPST_BIG bytes.
  */
 const FAKE_TYPST = `#!/usr/bin/env node
 const fs = require("fs");
-fs.appendFileSync(process.env.FAKE_TYPST_LOG, JSON.stringify({ cwd: process.cwd(), args: process.argv.slice(2) }) + "\\n");
+const dirState = (dir) => (dir && fs.existsSync(dir) ? fs.readdirSync(dir) : null);
+const env = {
+  packagePath: process.env.TYPST_PACKAGE_PATH ?? null,
+  packageCachePath: process.env.TYPST_PACKAGE_CACHE_PATH ?? null,
+  packagePathEntries: dirState(process.env.TYPST_PACKAGE_PATH),
+};
+fs.appendFileSync(process.env.FAKE_TYPST_LOG, JSON.stringify({ cwd: process.cwd(), args: process.argv.slice(2), env }) + "\\n");
 if (process.env.FAKE_TYPST_FAIL) {
   process.stderr.write("error: unknown variable: oops\\n  ┌─ main.typ:1:2\\n" + "x".repeat(5000) + "\\n");
   process.exit(1);
 }
-fs.writeFileSync(process.argv[process.argv.length - 1], "fake png");
+const out = process.argv[process.argv.length - 1];
+if (process.env.FAKE_TYPST_BIG) fs.writeFileSync(out, Buffer.alloc(Number(process.env.FAKE_TYPST_BIG)));
+else fs.writeFileSync(out, "fake png");
 `;
 
 let tmp: string;
@@ -56,6 +66,7 @@ let n = 0;
 interface Call {
   cwd: string;
   args: string[];
+  env: { packagePath: string | null; packageCachePath: string | null; packagePathEntries: string[] | null };
 }
 
 function calls(): Call[] {
@@ -83,9 +94,10 @@ async function makeTemplate(
   return { id, slug };
 }
 
+/** The thumbnails directory's entries, apart from the empty Typst package directory. */
 function thumbnailsDirEntries(): string[] {
   const dir = dirname(thumbnailFile("any"));
-  return existsSync(dir) ? readdirSync(dir).sort() : [];
+  return existsSync(dir) ? readdirSync(dir).filter((e) => e !== ".typst-packages").sort() : [];
 }
 
 beforeAll(async () => {
@@ -209,6 +221,41 @@ describe("renderThumbnail", () => {
     expect(await renderThumbnail("../etc")).toBe(false);
     expect(calls()).toEqual([]);
     expect(thumbnailsDirEntries()).toEqual([]);
+  });
+
+  it("blocks Typst package loading: both package paths point at one existing, empty directory", async () => {
+    const { slug } = await makeTemplate();
+    expect(await renderThumbnail(slug)).toBe(true);
+
+    const { env } = calls()[0];
+    const packageDir = join(dirname(thumbnailFile(slug)), ".typst-packages");
+    expect(env).toEqual({ packagePath: packageDir, packageCachePath: packageDir, packagePathEntries: [] });
+  });
+
+  it("MAX_THUMBNAIL_BYTES is 2 MiB", () => {
+    expect(MAX_THUMBNAIL_BYTES).toBe(2 * 1024 * 1024);
+  });
+
+  it("rejects an output over MAX_THUMBNAIL_BYTES, keeping the previous PNG", async () => {
+    const { slug } = await makeTemplate();
+    mkdirSync(dirname(thumbnailFile(slug)), { recursive: true });
+    writeFileSync(thumbnailFile(slug), "previous png");
+    vi.stubEnv("FAKE_TYPST_BIG", String(MAX_THUMBNAIL_BYTES + 1));
+
+    expect(await renderThumbnail(slug)).toBe(false);
+
+    expect(calls()).toHaveLength(1);
+    expect(readFileSync(thumbnailFile(slug), "utf-8")).toBe("previous png");
+    expect(thumbnailsDirEntries()).toEqual([`${slug}.png`]);
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(String(warn.mock.calls[0][0])).toContain(slug);
+  });
+
+  it("accepts an output of exactly MAX_THUMBNAIL_BYTES", async () => {
+    const { slug } = await makeTemplate();
+    vi.stubEnv("FAKE_TYPST_BIG", String(MAX_THUMBNAIL_BYTES));
+    expect(await renderThumbnail(slug)).toBe(true);
+    expect(readFileSync(thumbnailFile(slug)).length).toBe(MAX_THUMBNAIL_BYTES);
   });
 });
 
@@ -353,5 +400,16 @@ describe("startup", () => {
     notifyProjectChanged(hidden.id);
     notifyProjectChanged(plain);
     expect(vi.getTimerCount()).toBe(1);
+  });
+
+  it("startThumbnails removes temp files left by an interrupted render", async () => {
+    const dir = dirname(thumbnailFile("any"));
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, ".old-doc.abcd1234.tmp.png"), "partial");
+    writeFileSync(join(dir, "kept.png"), "kept");
+
+    await startThumbnails();
+
+    expect(thumbnailsDirEntries()).toEqual(["kept.png"]);
   });
 });

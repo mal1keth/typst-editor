@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { existsSync, mkdirSync, renameSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, renameSync, rmSync, statSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { and, eq, isNotNull } from "drizzle-orm";
 import { nanoid } from "nanoid";
@@ -18,8 +18,17 @@ const RENDER_TIMEOUT_MS = 20_000;
 const MAX_OUTPUT_BYTES = 1024 * 1024;
 const MAX_REASON_LINES = 3;
 const MAX_REASON_CHARS = 300;
+/** Largest PNG a render may produce; anything bigger counts as a failed render. */
+export const MAX_THUMBNAIL_BYTES = 2 * 1024 * 1024;
 
 const thumbnailsDir = resolve(dataDir, "thumbnails");
+/**
+ * Kept empty and given to Typst as both its package path and its package
+ * cache, so a template that imports a package fails instead of downloading.
+ */
+const emptyPackageDir = join(thumbnailsDir, ".typst-packages");
+/** Temp outputs of renders, e.g. `.gst-invoice.a1b2c3d4.tmp.png`. */
+const TEMP_FILE_RE = /^\..*\.tmp\.png$/;
 
 /** projectId → slug of every template project, so edits can find their template. */
 const templateProjects = new Map<string, string>();
@@ -44,11 +53,20 @@ interface ExecError extends Error {
 }
 
 function runTypst(bin: string, args: string[], cwd: string): Promise<void> {
+  mkdirSync(emptyPackageDir, { recursive: true });
   return new Promise((done, fail) => {
     execFile(
       bin,
       args,
-      { cwd, timeout: RENDER_TIMEOUT_MS, maxBuffer: MAX_OUTPUT_BYTES, windowsHide: true },
+      {
+        cwd,
+        env: { ...process.env, TYPST_PACKAGE_PATH: emptyPackageDir, TYPST_PACKAGE_CACHE_PATH: emptyPackageDir },
+        timeout: RENDER_TIMEOUT_MS,
+        // A child that ignores SIGTERM must not stall the render queue.
+        killSignal: "SIGKILL",
+        maxBuffer: MAX_OUTPUT_BYTES,
+        windowsHide: true,
+      },
       (err, _stdout, stderr) => {
         if (err) fail(Object.assign(err, { stderr: String(stderr ?? ""), fromTypst: true as const }));
         else done();
@@ -116,6 +134,10 @@ export async function renderThumbnail(slug: string): Promise<boolean> {
       dir,
     );
     if (!existsSync(tmpOut)) throw new Error("the compiler wrote no output");
+    const size = statSync(tmpOut).size;
+    if (size > MAX_THUMBNAIL_BYTES) {
+      throw new Error(`the output is ${size} bytes, over the ${MAX_THUMBNAIL_BYTES}-byte limit`);
+    }
     renameSync(tmpOut, outFile);
     tmpOut = null;
     return true;
@@ -164,12 +186,25 @@ export function notifyProjectChanged(projectId: string): void {
   if (slug) scheduleThumbnail(slug);
 }
 
+/** Deletes temp outputs left behind by renders a previous process did not finish. Never throws. */
+function removeStaleTempFiles(): void {
+  try {
+    if (!existsSync(thumbnailsDir)) return;
+    for (const name of readdirSync(thumbnailsDir)) {
+      if (TEMP_FILE_RE.test(name)) rmSync(join(thumbnailsDir, name), { force: true });
+    }
+  } catch (err) {
+    console.warn(`Thumbnails: could not remove leftover temp files: ${(err as Error).message}`);
+  }
+}
+
 /**
- * At server start: registers every visible template project in the DB and
- * schedules a render for each whose PNG is missing. Renders happen in the
- * background.
+ * At server start: removes leftover temp files, registers every visible
+ * template project in the DB and schedules a render for each whose PNG is
+ * missing. Renders happen in the background.
  */
 export async function startThumbnails(): Promise<void> {
+  removeStaleTempFiles();
   const rows = await db.query.projects.findMany({
     where: and(eq(schema.projects.isTemplate, true), isNotNull(schema.projects.templateSlug)),
     columns: { id: true, templateSlug: true },

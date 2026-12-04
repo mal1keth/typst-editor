@@ -1,0 +1,147 @@
+import { describe, it, expect, beforeAll, afterAll, vi } from "vitest";
+import { Hono } from "hono";
+import { serve, type ServerType } from "@hono/node-server";
+import WebSocket from "ws";
+import * as Y from "yjs";
+import { eq } from "drizzle-orm";
+import { db, schema } from "../src/db/index.js";
+import { GUEST_MAX_FILE_BYTES } from "../src/lib/guest.js";
+import { readProjectFile } from "../src/lib/storage.js";
+import { createYjsWebSocket } from "../src/ws/yjs-route.js";
+import { authCookie, createGuest, createProject, createUser } from "./helpers.js";
+
+// Documents are saved 5 s after the last edit (yjs-server.ts scheduleSave).
+const SAVE_WAIT_MS = 10_000;
+const TOO_LARGE_REASON = "Document too large. Sign in to store larger documents.";
+
+// Exactly GUEST_MAX_FILE_BYTES in UTF-8 but half as many characters, so a
+// check that counted characters instead of bytes would let it through.
+const AT_CAP_MULTIBYTE = "é".repeat(GUEST_MAX_FILE_BYTES / 2);
+const AT_CAP_ASCII = "x".repeat(GUEST_MAX_FILE_BYTES);
+
+interface Conn {
+  ws: WebSocket;
+  /** The client's copy of the document, filled from the server's sync message. */
+  doc: Y.Doc;
+  synced: Promise<void>;
+  closed: Promise<{ code: number; reason: string }>;
+}
+
+let port: number;
+let server: ServerType;
+const open: WebSocket[] = [];
+
+function connect(projectId: string, cookie: string): Conn {
+  const ws = new WebSocket(`ws://127.0.0.1:${port}/ws/yjs/${projectId}/main.typ`, {
+    headers: { Cookie: cookie },
+  });
+  open.push(ws);
+  ws.on("error", () => {});
+  const doc = new Y.Doc();
+  const synced = new Promise<void>((resolve) =>
+    ws.once("message", (data) => {
+      Y.applyUpdate(doc, new Uint8Array(JSON.parse(String(data)).data));
+      resolve();
+    }),
+  );
+  const closed = new Promise<{ code: number; reason: string }>((resolve) => {
+    ws.on("close", (code, reason) => resolve({ code, reason: reason.toString() }));
+  });
+  return { ws, doc, synced, closed };
+}
+
+/** Send an edit that inserts `text` at the start of the synced document. */
+function insert(c: Conn, text: string): void {
+  const before = Y.encodeStateVector(c.doc);
+  c.doc.getText("content").insert(0, text);
+  const update = Y.encodeStateAsUpdate(c.doc, before);
+  c.ws.send(JSON.stringify({ type: "update", data: Array.from(update) }));
+}
+
+function withTimeout<T>(p: Promise<T>, ms: number, label: string): Promise<T> {
+  return Promise.race([
+    p,
+    new Promise<T>((_, rej) => setTimeout(() => rej(new Error(`timeout: ${label}`)), ms)),
+  ]);
+}
+
+async function waitForFile(projectId: string, expected: string): Promise<void> {
+  const deadline = Date.now() + SAVE_WAIT_MS;
+  while (readProjectFile(projectId, "main.typ") !== expected) {
+    if (Date.now() > deadline) throw new Error("timeout: file was not saved");
+    await new Promise((r) => setTimeout(r, 100));
+  }
+}
+
+beforeAll(async () => {
+  const app = new Hono();
+  const { injectWebSocket } = createYjsWebSocket(app);
+  port = await new Promise<number>((resolve) => {
+    server = serve({ fetch: app.fetch, port: 0, hostname: "127.0.0.1" }, (info) => resolve(info.port));
+  });
+  injectWebSocket(server);
+});
+
+afterAll(async () => {
+  for (const ws of open) ws.terminate();
+  await new Promise<void>((r) => server.close(() => r()));
+});
+
+describe("guest file-size cap on websocket saves", () => {
+  it.concurrent("a guest's document at the cap is saved", async () => {
+    const guest = await createGuest();
+    const initial = AT_CAP_ASCII.slice(1);
+    const projectId = await createProject(guest, { "main.typ": initial });
+    const c = connect(projectId, await authCookie(guest));
+    await withTimeout(c.synced, 5000, "sync");
+
+    insert(c, "y");
+    await waitForFile(projectId, "y" + initial);
+    expect(c.ws.readyState).toBe(WebSocket.OPEN);
+  }, 20_000);
+
+  it.concurrent("a guest's document over the cap is not written and its sockets close with 1009", async () => {
+    const guest = await createGuest();
+    const projectId = await createProject(guest, { "main.typ": AT_CAP_MULTIBYTE });
+    const cookie = await authCookie(guest);
+    const editor = connect(projectId, cookie);
+    const viewer = connect(projectId, cookie);
+    await withTimeout(Promise.all([editor.synced, viewer.synced]), 5000, "sync");
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+
+    insert(editor, "y");
+    const closes = await withTimeout(Promise.all([editor.closed, viewer.closed]), SAVE_WAIT_MS, "close");
+    for (const close of closes) {
+      expect(close).toEqual({ code: 1009, reason: TOO_LARGE_REASON });
+    }
+    expect(readProjectFile(projectId, "main.typ")).toBe(AT_CAP_MULTIBYTE);
+    const logged = warn.mock.calls.filter((args) => String(args[0]).includes(projectId));
+    expect(logged).toHaveLength(1);
+    warn.mockRestore();
+  }, 20_000);
+
+  it.concurrent("the same oversized content in a real user's project is saved", async () => {
+    const user = await createUser();
+    const projectId = await createProject(user, { "main.typ": AT_CAP_MULTIBYTE });
+    const c = connect(projectId, await authCookie(user));
+    await withTimeout(c.synced, 5000, "sync");
+
+    insert(c, "y");
+    await waitForFile(projectId, "y" + AT_CAP_MULTIBYTE);
+    expect(c.ws.readyState).toBe(WebSocket.OPEN);
+  }, 20_000);
+
+  it.concurrent("a guest project claimed by a real user while open is no longer capped", async () => {
+    const guest = await createGuest();
+    const user = await createUser();
+    const projectId = await createProject(guest, { "main.typ": AT_CAP_MULTIBYTE });
+    const c = connect(projectId, await authCookie(guest));
+    await withTimeout(c.synced, 5000, "sync");
+
+    // As claimGuestProjects does on sign-in.
+    await db.update(schema.projects).set({ ownerId: user }).where(eq(schema.projects.id, projectId));
+    insert(c, "y");
+    await waitForFile(projectId, "y" + AT_CAP_MULTIBYTE);
+    expect(c.ws.readyState).toBe(WebSocket.OPEN);
+  }, 20_000);
+});

@@ -7,7 +7,12 @@ import app from "../src/app.js";
 import { db, schema } from "../src/db/index.js";
 import { GUEST_PROJECT_LIMIT } from "../src/lib/guest.js";
 import { readProjectFile, readProjectFileBinary, writeProjectFile } from "../src/lib/storage.js";
-import { GUEST_CREATE_IP_LIMIT, resetRateLimits } from "../src/middleware/rate-limit.js";
+import {
+  GUEST_CREATE_IP_LIMIT,
+  LOGIN_IP_LIMIT,
+  REGISTER_IP_LIMIT,
+  resetRateLimits,
+} from "../src/middleware/rate-limit.js";
 import { authorizeWsConnection } from "../src/ws/authorize.js";
 import {
   authCookie,
@@ -643,6 +648,74 @@ describe("failure and cross-site safety", () => {
         expect((await send({ "X-Real-IP": ip, "Sec-Fetch-Site": "same-origin" }, t.slug)).status).toBe(201);
       }
       expect((await send({ "X-Real-IP": ip }, t.slug)).status).toBe(429);
+    });
+  }
+});
+
+describe("register and login: cross-site safety", () => {
+  const routes = [
+    ["login", LOGIN_IP_LIMIT, 401, () => ({ email: "victim@example.com", password: "wrong-password" })],
+    ["register", REGISTER_IP_LIMIT, 201, () => ({
+      email: `new-${nanoid(6)}@example.com`,
+      password: "Str0ng-passw0rd!",
+      displayName: "New",
+    })],
+  ] as const;
+
+  function send(route: string, body: unknown, headers: Record<string, string>) {
+    return app.request(`/api/auth/${route}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", ...headers },
+      body: JSON.stringify(body),
+    });
+  }
+
+  for (const [route, limit, allowedStatus, body] of routes) {
+    it(`${route}: a cross-site request gets 403, sets no cookie and claims nothing`, async () => {
+      const guest = await createGuest();
+      const guestCookie = await authCookie(guest);
+      const guestProject = await createProject(guest);
+      const attempts: Array<Record<string, string>> = [
+        { "Sec-Fetch-Site": "cross-site" },
+        { Origin: "https://evil.example" },
+        { "Sec-Fetch-Site": "cross-site", Cookie: guestCookie },
+        { Origin: "https://evil.example", Cookie: guestCookie },
+      ];
+      for (const extra of attempts) {
+        const res = await send(route, body(), { "X-Real-IP": newIp(), ...extra });
+        expect(res.status, JSON.stringify(extra)).toBe(403);
+        expect(await res.json()).toEqual({ error: "Cross-site request refused" });
+        expect(res.headers.get("set-cookie")).toBeNull();
+      }
+      expect((await project(guestProject))?.ownerId).toBe(guest);
+    });
+
+    it(`${route}: refused cross-site requests do not use up the rate limit`, async () => {
+      const ip = newIp();
+      for (let i = 0; i <= limit; i++) {
+        const extra: Record<string, string> =
+          i % 2 ? { Origin: "https://evil.example" } : { "Sec-Fetch-Site": "cross-site" };
+        expect((await send(route, body(), { "X-Real-IP": ip, ...extra })).status).toBe(403);
+      }
+      for (let i = 0; i < limit; i++) {
+        expect((await send(route, body(), { "X-Real-IP": ip, "Sec-Fetch-Site": "same-origin" })).status).toBe(
+          allowedStatus,
+        );
+      }
+      expect((await send(route, body(), { "X-Real-IP": ip })).status).toBe(429);
+    });
+
+    it(`${route}: same-origin and header-less requests reach the handler`, async () => {
+      const allowed: Array<Record<string, string>> = [
+        {},
+        { "Sec-Fetch-Site": "same-origin" },
+        { Origin: "http://localhost:5173" },
+        { Origin: "https://editor.example", Host: "editor.example" },
+      ];
+      for (const extra of allowed) {
+        const res = await send(route, body(), { "X-Real-IP": newIp(), ...extra });
+        expect(res.status, JSON.stringify(extra)).toBe(allowedStatus);
+      }
     });
   }
 });

@@ -1,10 +1,11 @@
-import { describe, it, expect, beforeAll, afterAll } from "vitest";
+import { describe, it, expect, beforeAll, afterAll, vi } from "vitest";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Hono } from "hono";
 import app, { pageMetaHandler, setupStaticServing } from "../src/app.js";
 import { injectMeta, metaForPath } from "../src/lib/html-meta.js";
+import { db } from "../src/db/index.js";
 import { createProject, createUser } from "./helpers.js";
 
 const GALLERY = {
@@ -273,5 +274,21 @@ describe("setupStaticServing", () => {
 
     const api = await app.request("/api/health");
     expect(await api.json()).toEqual({ ok: true });
+  });
+  it("serves the plain index.html when the page metadata lookup fails", async () => {
+    const findFirst = vi
+      .spyOn(db.query.projects, "findFirst")
+      .mockRejectedValue(new Error("database is locked"));
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const res = await app.request("/templates/mutual-nda");
+      expect(res.status).toBe(200);
+      expect(await res.text()).toBe(INDEX_HTML);
+      expect(findFirst).toHaveBeenCalled();
+      expect(error).toHaveBeenCalledTimes(1);
+    } finally {
+      findFirst.mockRestore();
+      error.mockRestore();
+    }
   });
 });

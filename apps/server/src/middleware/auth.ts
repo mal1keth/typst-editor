@@ -20,15 +20,24 @@ export function _resetLastSeenThrottleForTests(): void {
   lastSeenWrittenAt.clear();
 }
 
+/**
+ * Records that the user was active (at most hourly). Never throws: a failed
+ * write is logged and dropped from the throttle, so the next request retries.
+ */
 async function touchLastSeen(userId: string): Promise<void> {
   const now = Date.now();
   const last = lastSeenWrittenAt.get(userId);
   if (last !== undefined && now - last < LAST_SEEN_INTERVAL_MS) return;
   lastSeenWrittenAt.set(userId, now);
-  await db
-    .update(schema.users)
-    .set({ lastSeenAt: new Date(now).toISOString() })
-    .where(eq(schema.users.id, userId));
+  try {
+    await db
+      .update(schema.users)
+      .set({ lastSeenAt: new Date(now).toISOString() })
+      .where(eq(schema.users.id, userId));
+  } catch (err) {
+    lastSeenWrittenAt.delete(userId);
+    console.error("Failed to update last_seen_at:", err);
+  }
 }
 
 export type SessionUser = JWTPayload & { isGuest: boolean };

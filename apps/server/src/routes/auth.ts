@@ -82,7 +82,10 @@ async function upsertUser(opts: {
 
 // --- Email/Password Auth ---
 
-auth.post("/register", registerRateLimit, async (c) => {
+// Same-origin first: a refused cross-site request is not charged to the rate
+// limit. A login CSRF would also move the visitor's guest documents into the
+// attacker's account (claimFromRequest).
+auth.post("/register", requireSameOrigin, registerRateLimit, async (c) => {
   const body = await c.req.json<{
     email: string;
     password: string;
@@ -141,7 +144,7 @@ auth.post("/register", registerRateLimit, async (c) => {
   return c.json({ ok: true, userId }, 201);
 });
 
-auth.post("/login", loginRateLimit, async (c) => {
+auth.post("/login", requireSameOrigin, loginRateLimit, async (c) => {
   const body = await c.req.json<{ email: string; password: string }>();
 
   if (!body.email?.trim() || !body.password) {
