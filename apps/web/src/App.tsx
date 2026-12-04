@@ -21,7 +21,8 @@ import { PageLoading } from "@/pages/PageLoading";
 
 function ProjectsPage() {
   const navigate = useNavigate();
-  useDocumentTitle("Typst Editor");
+  const isGuest = useAuthStore((s) => !!s.user?.isGuest);
+  useDocumentTitle(isGuest ? "Your documents · Typst Editor" : "Projects · Typst Editor");
   return <ProjectList onOpenProject={(id) => navigate(`/p/${id}`)} />;
 }
 

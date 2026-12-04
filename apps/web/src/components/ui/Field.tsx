@@ -1,4 +1,4 @@
-import { forwardRef, useId, type InputHTMLAttributes } from "react";
+import { forwardRef, useId, type InputHTMLAttributes, type ReactNode } from "react";
 import { cx } from "./cx";
 
 export interface FieldProps
@@ -13,6 +13,11 @@ export interface FieldProps
   size?: "sm" | "lg";
   /** Classes for the wrapper around label, input and messages. */
   wrapperClassName?: string;
+  /**
+   * A control inside the field's right edge, such as a show-password button.
+   * Give the input matching right padding through `className`.
+   */
+  trailing?: ReactNode;
 }
 
 const sizes = {
@@ -28,6 +33,7 @@ export const Field = forwardRef<HTMLInputElement, FieldProps>(function Field(
     hint,
     size = "lg",
     wrapperClassName,
+    trailing,
     id,
     className,
     "aria-describedby": describedBy,
@@ -42,25 +48,36 @@ export const Field = forwardRef<HTMLInputElement, FieldProps>(function Field(
   const describedByIds =
     [describedBy, hintId, errorId].filter(Boolean).join(" ") || undefined;
 
+  const input = (
+    <input
+      ref={ref}
+      id={inputId}
+      aria-invalid={error ? true : undefined}
+      aria-describedby={describedByIds}
+      className={cx(
+        "w-full rounded-control border bg-surface px-3 text-ink placeholder:text-subtle",
+        "disabled:cursor-not-allowed disabled:opacity-60",
+        error ? "border-danger" : "border-control",
+        sizes[size],
+        className,
+      )}
+      {...rest}
+    />
+  );
+
   return (
     <div className={cx("flex flex-col gap-1.5", wrapperClassName)}>
       <label htmlFor={inputId} className="text-[13px] font-medium text-ink">
         {label}
       </label>
-      <input
-        ref={ref}
-        id={inputId}
-        aria-invalid={error ? true : undefined}
-        aria-describedby={describedByIds}
-        className={cx(
-          "w-full rounded-control border bg-surface px-3 text-ink placeholder:text-subtle",
-          "disabled:cursor-not-allowed disabled:opacity-60",
-          error ? "border-danger" : "border-control",
-          sizes[size],
-          className,
-        )}
-        {...rest}
-      />
+      {trailing ? (
+        <div className="relative">
+          {input}
+          <div className="absolute inset-y-0 right-1 flex items-center">{trailing}</div>
+        </div>
+      ) : (
+        input
+      )}
       {hint && (
         <p id={hintId} className="text-[13px] text-subtle">
           {hint}

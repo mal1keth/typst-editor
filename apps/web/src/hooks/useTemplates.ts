@@ -22,6 +22,12 @@ function fetchTemplates(): Promise<TemplateSummary[]> {
   return pending;
 }
 
+/** Forget the cached list, e.g. after a template is shown or hidden. */
+export function invalidateTemplates(): void {
+  cachedList = null;
+  pending = null;
+}
+
 export type TemplatesState =
   | { status: "loading"; templates: null }
   | { status: "ready"; templates: TemplateSummary[] }

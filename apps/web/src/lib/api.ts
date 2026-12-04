@@ -77,7 +77,8 @@ export const api = {
         body: JSON.stringify({ name }),
       }),
     get: (id: string) => request<ProjectWithFiles>(`/projects/${id}`),
-    update: (id: string, data: { name?: string; mainFile?: string }) =>
+    /** `isTemplate` shows or hides a template project in the gallery (owner only). */
+    update: (id: string, data: { name?: string; mainFile?: string; isTemplate?: boolean }) =>
       request<Project>(`/projects/${id}`, {
         method: "PATCH",
         body: JSON.stringify(data),

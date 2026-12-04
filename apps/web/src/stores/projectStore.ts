@@ -11,6 +11,8 @@ interface ProjectState {
   ownedProjects: (Project & { role: string })[];
   collabProjects: (Project & { role: string })[];
   loadingList: boolean;
+  /** The last loadProjects failed; the lists hold what was loaded before. */
+  listError: boolean;
 
   // Current project
   currentProject: ProjectWithFiles | null;
@@ -44,6 +46,7 @@ export const useProjectStore = create<ProjectState>((set, get) => ({
   ownedProjects: [],
   collabProjects: [],
   loadingList: false,
+  listError: false,
   currentProject: null,
   activeFilePath: null,
   activeFileContent: null,
@@ -62,9 +65,10 @@ export const useProjectStore = create<ProjectState>((set, get) => ({
         ownedProjects: data.owned,
         collabProjects: data.collaborated,
         loadingList: false,
+        listError: false,
       });
     } catch {
-      set({ loadingList: false });
+      set({ loadingList: false, listError: true });
     }
   },
 

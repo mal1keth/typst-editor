@@ -1,5 +1,5 @@
 import { useId } from "react";
-import { Link } from "react-router";
+import { Link, useNavigate } from "react-router";
 import { useAuthStore } from "@/stores/authStore";
 import { useDisclosure } from "@/hooks/useDisclosure";
 import { ThemeSwitch } from "@/components/ui/ThemeSwitch";
@@ -60,12 +60,93 @@ function ThemeMenu() {
 }
 
 /**
- * Opaque top bar for the public pages: wordmark, account links and the theme
- * menu. `wide` spans the window (template page) instead of the 1120 px column.
+ * A signed-in (not guest) user's name, opening Settings and Log out. Guests
+ * get no such menu: logging out would abandon their documents.
  */
-export function PublicNav({ wide = false }: { wide?: boolean }) {
+function AccountMenu({ onOpenSettings }: { onOpenSettings: () => void }) {
+  const user = useAuthStore((s) => s.user);
+  const logout = useAuthStore((s) => s.logout);
+  const navigate = useNavigate();
+  const { open, toggle, setOpen, rootRef, buttonRef, onBlur } = useDisclosure();
+  const panelId = useId();
+  if (!user) return null;
+
+  const detail = user.email ?? (user.githubLogin ? `@${user.githubLogin}` : null);
+  const item =
+    "flex h-11 w-full items-center rounded-control px-3 text-left text-[15px] text-ink hover:bg-ink/[.06]";
+
+  return (
+    <div ref={rootRef} className="relative" onBlur={onBlur}>
+      <button
+        ref={buttonRef}
+        type="button"
+        aria-expanded={open}
+        aria-controls={panelId}
+        onClick={toggle}
+        className={cx(navLink, "gap-1.5", open && "bg-ink/[.06]")}
+      >
+        <span className="sr-only">Account: </span>
+        <span className="max-w-[14ch] truncate">{user.displayName}</span>
+        <svg aria-hidden="true" viewBox="0 0 16 16" className="size-4 shrink-0 text-subtle">
+          <path d="m4 6 4 4 4-4" fill="none" stroke="currentColor" strokeWidth="1.5" />
+        </svg>
+      </button>
+      <div
+        id={panelId}
+        hidden={!open}
+        className="absolute top-full right-0 z-40 mt-2 w-64 rounded-card border border-raised-edge bg-raised p-2 shadow-raised"
+      >
+        <div className="px-3 pt-1 pb-2">
+          <p className="truncate text-[15px] font-medium text-ink">{user.displayName}</p>
+          {detail && <p className="truncate text-[13px] text-subtle">{detail}</p>}
+        </div>
+        <div className="border-t border-hairline pt-1">
+          <button
+            type="button"
+            className={item}
+            onClick={() => {
+              setOpen(false);
+              onOpenSettings();
+            }}
+          >
+            Settings
+          </button>
+          <button
+            type="button"
+            className={item}
+            onClick={() => {
+              setOpen(false);
+              // If the request fails the session stays as it was.
+              logout()
+                .then(() => navigate("/"))
+                .catch(() => {});
+            }}
+          >
+            Log out
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+export interface PublicNavProps {
+  /** Span the window (template page) instead of the 1120 px column. */
+  wide?: boolean;
+  /** The page showing the bar; its own link is left out. */
+  current?: "documents" | "login";
+  /** Adds the account menu (Settings, Log out) for signed-in, non-guest users. */
+  onOpenSettings?: () => void;
+}
+
+/**
+ * Opaque top bar for the public pages, the login page and the document list:
+ * wordmark, account links and the theme menu.
+ */
+export function PublicNav({ wide = false, current, onOpenSettings }: PublicNavProps) {
   const user = useAuthStore((s) => s.user);
   const loading = useAuthStore((s) => s.loading);
+  const signedIn = !loading && !!user && !user.isGuest;
 
   return (
     <header className="shrink-0 border-b border-hairline bg-ground">
@@ -76,17 +157,18 @@ export function PublicNav({ wide = false }: { wide?: boolean }) {
         )}
       >
         <Wordmark className="shrink-0 whitespace-nowrap rounded-control" />
-        <nav aria-label="Account" className="flex items-center sm:gap-1">
-          {!loading && user && (
+        <nav aria-label="Account" className="flex min-w-0 items-center sm:gap-1">
+          {!loading && user && current !== "documents" && (
             <Link to="/" className={navLink}>
               Your documents
             </Link>
           )}
-          {!loading && (!user || user.isGuest) && (
+          {!loading && (!user || user.isGuest) && current !== "login" && (
             <Link to="/login" className={navLink}>
               Sign in
             </Link>
           )}
+          {signedIn && onOpenSettings && <AccountMenu onOpenSettings={onOpenSettings} />}
           <ThemeMenu />
         </nav>
       </div>
