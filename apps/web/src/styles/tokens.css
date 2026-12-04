@@ -1,0 +1,87 @@
+/*
+ * Paper design tokens.
+ *
+ * Every colour, radius and easing value in the app comes from here. The hex
+ * values are the token table in
+ * docs/superpowers/specs/2026-12-03-templates-and-paper-redesign-design.md
+ * ("Design: the Paper visual system"); change them there first.
+ *
+ * Mode is chosen only by `data-theme` ("light" | "dark"). The inline script in
+ * index.html and lib/theme.ts resolve the "system" choice to one of the two,
+ * so nothing here reads prefers-color-scheme. Light is also the fallback when
+ * no attribute is set. `[data-theme]` works on any element, so a subtree can
+ * be forced into the other mode (used by the dev-only /__ui page).
+ *
+ * Tailwind names for these live in globals.css (@theme).
+ */
+
+:root,
+[data-theme="light"] {
+  color-scheme: light;
+
+  --ground: #f6f3ee;
+  --surface: #fffdf9;
+  --raised: #fffdf9;
+  --well: #ece7df;
+  --ink: #1f1b16;
+  --on-ink: #f6f3ee;
+  --muted: #5c544a;
+  --subtle: #6b6257;
+  --hairline: rgb(31 27 22 / 0.12); /* ink #1f1b16 at 12% */
+  --control: #8a8782;
+  --accent: #1d5fa8;
+  --danger: #a8202b;
+  --success: #2f6b3a;
+  --warning: #8a5a00;
+  --selection: #d6e1ea;
+  --diff-add: #eaeee6;
+  --diff-remove: #f6e7e4;
+
+  --syntax-keyword: #8a3b12;
+  --syntax-string: var(--success);
+  --syntax-comment: var(--subtle);
+  --syntax-fn: #0f6a6a;
+
+  /* Raised surfaces (menus, dialogs, toasts): soft two-layer shadow in light,
+     no shadow and a hairline edge in dark. Components use both variables and
+     never branch on the theme. */
+  --shadow-raised: 0 1px 2px rgb(31 27 22 / 0.08), 0 8px 24px -6px rgb(31 27 22 / 0.14);
+  --raised-edge: transparent;
+}
+
+[data-theme="dark"] {
+  color-scheme: dark;
+
+  --ground: #1b1814;
+  --surface: #221e19;
+  --raised: #2a2520;
+  --well: #2b2621;
+  --ink: #ede7dd;
+  --on-ink: #1b1814;
+  --muted: #b0a698;
+  --subtle: #9a9083;
+  --hairline: rgb(237 231 221 / 0.14); /* ink #ede7dd at 14% */
+  --control: #6f6b64;
+  --accent: #8ab8ee;
+  --danger: #f28d8d;
+  --success: #9fcf9a;
+  --warning: #e2b45a;
+  --selection: #3d4650;
+  --diff-add: #2e3026;
+  --diff-remove: #372925;
+
+  --syntax-keyword: #e8a172;
+  --syntax-string: var(--success);
+  --syntax-comment: var(--subtle);
+  --syntax-fn: #6fc7c0;
+
+  --shadow-raised: none;
+  --raised-edge: var(--hairline);
+}
+
+/* Mode-independent tokens. */
+:root {
+  --radius-control: 6px;
+  --radius-card: 8px;
+  --ease-ui: cubic-bezier(.2, .8, .2, 1);
+}

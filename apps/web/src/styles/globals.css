@@ -1,1 +1,93 @@
 @import "tailwindcss";
+@import "./tokens.css";
+
+/*
+ * Source Serif 4 (OFL), Latin subset only, from @fontsource-variable. The
+ * package ships one index.css with every subset, so the Latin @font-face is
+ * declared here against the package's own file. Serif is for the wordmark and
+ * headings only.
+ */
+@font-face {
+  font-family: "Source Serif 4 Variable";
+  font-style: normal;
+  font-display: swap;
+  font-weight: 200 900;
+  src: url("@fontsource-variable/source-serif-4/files/source-serif-4-latin-wght-normal.woff2")
+    format("woff2-variations");
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA,
+    U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193,
+    U+2212, U+2215, U+FEFF, U+FFFD;
+}
+
+/* Tailwind colour names, resolved at runtime from tokens.css. */
+@theme inline {
+  --color-ground: var(--ground);
+  --color-surface: var(--surface);
+  --color-raised: var(--raised);
+  --color-raised-edge: var(--raised-edge);
+  --color-well: var(--well);
+  --color-ink: var(--ink);
+  --color-on-ink: var(--on-ink);
+  --color-muted: var(--muted);
+  --color-subtle: var(--subtle);
+  --color-hairline: var(--hairline);
+  --color-control: var(--control);
+  --color-accent: var(--accent);
+  --color-danger: var(--danger);
+  --color-success: var(--success);
+  --color-warning: var(--warning);
+  --color-selection: var(--selection);
+  --color-diff-add: var(--diff-add);
+  --color-diff-remove: var(--diff-remove);
+}
+
+/*
+ * rounded-control, rounded-card, ease-ui, shadow-raised. These Tailwind keys
+ * share their names with the tokens, so `reference` stops Tailwind from
+ * emitting `--radius-control: var(--radius-control)` (a cycle) into :root.
+ */
+@theme inline reference {
+  --radius-control: var(--radius-control);
+  --radius-card: var(--radius-card);
+  --ease-ui: var(--ease-ui);
+  --shadow-raised: var(--shadow-raised);
+}
+
+@theme {
+  --font-serif: "Source Serif 4 Variable", Georgia, serif;
+  --font-sans: system-ui, -apple-system, "Segoe UI", Roboto, "Noto Sans",
+    "Helvetica Neue", Arial, sans-serif;
+  --font-mono: ui-monospace, "Cascadia Mono", Menlo, Consolas, monospace;
+}
+
+@layer base {
+  body {
+    background-color: var(--ground);
+    color: var(--ink);
+    font-family: var(--font-sans);
+  }
+
+  :focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+  }
+
+  ::selection {
+    background-color: var(--selection);
+  }
+}
+
+@utility nums {
+  font-variant-numeric: tabular-nums;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  ::before,
+  ::after {
+    transition-duration: 0s !important;
+    transition-delay: 0s !important;
+    animation-duration: 0s !important;
+    animation-iteration-count: 1 !important;
+  }
+}
