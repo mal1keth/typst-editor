@@ -6,6 +6,7 @@ import { eq, and } from "drizzle-orm";
 import { timingSafeEqual } from "node:crypto";
 import { signToken, signConnectToken, verifyConnectToken } from "../lib/jwt.js";
 import { setAuthCookie } from "../lib/auth-cookie.js";
+import { claimFromRequest } from "../lib/claim.js";
 import { createGuestUser, issueGuestSession } from "../lib/guest.js";
 import { handOverTemplates } from "../lib/templates.js";
 import { findSessionUser, requireAuth, type SessionUser } from "../middleware/auth.js";
@@ -134,6 +135,7 @@ auth.post("/register", registerRateLimit, async (c) => {
     passwordHash: hashedPw,
   });
 
+  await claimFromRequest(c, userId);
   const jwt = await signToken({ userId });
   setAuthCookie(c, jwt);
   return c.json({ ok: true, userId }, 201);
@@ -162,6 +164,7 @@ auth.post("/login", loginRateLimit, async (c) => {
     return c.json({ error: "Invalid email or password" }, 401);
   }
 
+  await claimFromRequest(c, user.id);
   const jwt = await signToken({
     userId: user.id,
     githubLogin: user.githubLogin || undefined,
@@ -396,6 +399,7 @@ auth.get("/github/callback", async (c) => {
       .where(eq(schema.users.id, connectUserId));
 
     await handOverTemplatesIfOwner(connectUserId, githubUser.login);
+    await claimFromRequest(c, connectUserId);
 
     const jwt = await signToken({
       userId: connectUserId,
@@ -418,6 +422,7 @@ auth.get("/github/callback", async (c) => {
   });
 
   await handOverTemplatesIfOwner(userId, githubUser.login);
+  await claimFromRequest(c, userId);
 
   const jwt = await signToken({ userId, githubLogin: githubUser.login });
   setAuthCookie(c, jwt);
