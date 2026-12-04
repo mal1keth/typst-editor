@@ -55,8 +55,12 @@ function ThemeMenu() {
       ref={rootRef}
       className="relative"
       onBlur={(event) => {
-        // Close when focus leaves the button and the panel.
-        if (!rootRef.current?.contains(event.relatedTarget as Node | null)) setOpen(false);
+        // Close when focus moves to something outside (e.g. tabbing out). A
+        // null relatedTarget is a click on a non-focusable spot, such as an
+        // option's label; outside clicks are handled by the pointerdown
+        // listener, so closing here would hide the panel before the click lands.
+        const next = event.relatedTarget as Node | null;
+        if (next && !rootRef.current?.contains(next)) setOpen(false);
       }}
     >
       <button
