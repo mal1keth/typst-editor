@@ -9,3 +9,5 @@ dist
 **/data/projects/
 .turbo
 .claude/
+
+.superpowers/
