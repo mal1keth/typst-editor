@@ -176,6 +176,27 @@ Refers to #clause-ref(<second>).
 #assert.eq(as-list((("Neha", "Chair"), ("Ravi", "Member")), rows: true).len(), 2)
 #assert.eq(as-list((), rows: true), ())
 
+// Every inset a table can be given compiles under the booktabs rule: a
+// dictionary with some sides only takes the rest from the set rule (so its
+// rows are as tall as a default table's), and a function or an array is kept.
+#let inset-forms = ((x: 5pt), (left: 2pt), (x: 5pt, y: 3pt), 4pt, (rest: 3pt), (x, y) => 2pt, (2pt, 4pt))
+#let inset-table(..inset) = table(columns: (1fr, auto), ..inset, table-head([Inset], [Amount]), [Row], inr(1))
+#for inset in inset-forms { inset-table(inset: inset) }
+#context {
+  let plain = measure(inset-table()).height
+  assert.eq(measure(inset-table(inset: (x: 5pt))).height, plain, message: "an inset of (x: 5pt) changes the row heights")
+  assert.eq(measure(inset-table(inset: (left: 2pt))).height, plain, message: "an inset of (left: 2pt) changes the row heights")
+}
+// The sides: a missing side, or one set to none (which a table itself
+// rejects), comes from the set rule, and 0 pt if that lacks it too.
+#assert.eq(_full-inset((x: 5pt), (x: 6pt, top: 3pt, bottom: 1pt)), (left: 5pt, top: 3pt, right: 5pt, bottom: 1pt))
+#assert.eq(_full-inset((top: none, rest: 2pt), 4pt), (left: 2pt, top: 4pt, right: 2pt, bottom: 2pt))
+#assert.eq(_full-inset((x: 5pt), (left: 1pt)), (left: 5pt, top: 0pt, right: 5pt, bottom: 0pt))
+#assert.eq(_full-inset((x: 5pt, y: 3pt), (x, y) => 1pt), (left: 5pt, top: 3pt, right: 5pt, bottom: 3pt))
+#assert.eq(_full-inset((left: 2pt), (x, y) => 1pt), none)
+#assert.eq(_full-inset((x, y) => 1pt, 4pt), none)
+#assert.eq(_full-inset((2pt, 4pt), 4pt), none)
+
 // A booktabs table that ends at the foot of a page must not leave anything
 // of itself (such as its repeated header) on the next page: started at
 // heights 0.5 pt apart, each table must end on the page of its last row.

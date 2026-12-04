@@ -195,7 +195,9 @@
 
   #let values = as-list(company.values, rows: true)
   #if values.len() > 0 [
-    What we value:
+    // Sticky, so the lead-in never stands alone at the foot of a page; `all`
+    // keeps its paragraph indent, which a block would otherwise drop.
+    #block(sticky: true)[#set par(first-line-indent: (amount: par-indent, all: true)); #par[What we value:]]
 
     #for (name, meaning) in values [
       - *#name.* #meaning
@@ -232,7 +234,8 @@
 #clause[Prevention of sexual harassment][
   + #company.short-name does not tolerate sexual harassment. We follow the Sexual Harassment of Women at Workplace (Prevention, Prohibition and Redressal) Act, 2013 (the “*POSH Act*”). Complaints by women are handled under the Act, and we apply the same process to complaints from anyone else.
   + Sexual harassment includes any unwelcome act or behaviour of a sexual nature, such as physical contact and advances, a demand or request for sexual favours, sexually coloured remarks, showing pornography, or any other unwelcome physical, verbal or non-verbal conduct of a sexual nature. It covers conduct at the office, on work trips, at work events and online.
-  + Our Internal Committee hears complaints:
+  // Sticky, so the lead-in never stands alone at the foot of a page.
+  + #block(sticky: true)[Our Internal Committee hears complaints:]
 
     #table(
       columns: (1fr, auto, auto),
@@ -252,7 +255,7 @@
 
 #clause[Expenses][
   + The company pays back reasonable expenses you incur on its business. Claim them on the expense claim form, with the bills, within #plural(expenses.claim-within-days, "day") of spending. Claims are approved by #expenses.approver and paid with #expenses.paid-with.
-  + These limits apply unless #expenses.exception-approver approves otherwise in advance:
+  + #block(sticky: true)[These limits apply unless #expenses.exception-approver approves otherwise in advance:]
 
     #table(
       columns: (auto, 1fr),

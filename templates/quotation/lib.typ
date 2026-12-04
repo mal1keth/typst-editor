@@ -308,17 +308,52 @@
 //   #block(breakable: false, above: section-above)[#clause[...][...] ...]
 #let section-above = _heading-style.at(0).above
 
+// The paragraph indent in prose documents. A block drops it from its first
+// paragraph; to keep it: #set par(first-line-indent: (amount: par-indent, all: true))
+#let par-indent = 1.5em
+
 // The space booktabs leaves below and above a rule (\belowrulesep and
 // \aboverulesep): 0.65 ex and 0.4 ex.
 #let _below-rule = 2.8pt
 #let _above-rule = 1.72pt
+
+// A table inset as all four sides, or none if it is not one value for every
+// cell (a function or an array). `own` is the table's inset and `base` the
+// set-rule value (`table.inset` in context): Typst gives back only the sides
+// a table sets and fills the rest from the set rules, so a side missing from
+// `own`, or set to none, comes from `base`; one missing from both is 0 pt.
+#let _full-inset(own, base) = {
+  let sides(v) = if type(v) in (length, relative) {
+    (left: v, top: v, right: v, bottom: v)
+  } else if type(v) == dictionary {
+    let rest = v.at("rest", default: none)
+    let x = v.at("x", default: rest)
+    let y = v.at("y", default: rest)
+    (
+      left: v.at("left", default: x), top: v.at("top", default: y),
+      right: v.at("right", default: x), bottom: v.at("bottom", default: y),
+    )
+  } else { none }
+  let own = sides(own)
+  if own == none { return none }
+  let base = sides(base)
+  // A side to fill from a set rule that gives the inset per cell: keep the
+  // table as it is.
+  if base == none and own.values().contains(none) { return none }
+  let full = (:)
+  for (side, value) in own {
+    if value == none { value = base.at(side) }
+    full.insert(side, if value == none { 0pt } else { value })
+  }
+  full
+}
 
 // Show rule for tables: adds the bottom rule, and booktabs' space next to
 // every rule, as extra inset on the rows either side of it (never as rows
 // of their own, which a page break could split off, leaving a header alone
 // on the next page). The bottom rule is written with `start: 0`, which
 // marks a table already done.
-#let _booktabs(it) = {
+#let _booktabs(it) = context {
   let last = it.children.at(-1, default: none)
   if last != none and last.func() == table.hline and last.at("start", default: none) == 0 {
     return it
@@ -326,14 +361,10 @@
   let bottom-rule = table.hline(stroke: heavy-rule + black, start: 0)
   let fields = it.fields()
   let _ = fields.remove("children")
-  let inset = it.inset
-  if type(inset) != dictionary {
-    if type(inset) in (length, relative) {
-      inset = (left: inset, top: inset, right: inset, bottom: inset)
-    } else {
-      // An inset given per cell (a function or an array): keep it.
-      return table(..fields, ..it.children, bottom-rule)
-    }
+  let inset = _full-inset(it.inset, table.inset)
+  if inset == none {
+    // An inset given per cell (a function or an array): keep it.
+    return table(..fields, ..it.children, bottom-rule)
   }
   // Walk the cells as the table places them, left to right a row at a time
   // (the templates use no rowspan and no explicit x or y), to find the rows
@@ -419,7 +450,7 @@
     justify: true,
     leading: _leading,
     spacing: if prose { _leading } else { 1.2em },
-    first-line-indent: if prose { 1.5em } else { 0pt },
+    first-line-indent: if prose { par-indent } else { 0pt },
   )
   // Space around tables, grids, lists and other blocks. Set apart from the
   // paragraph spacing: a block's spacing defaults to the paragraph spacing,
