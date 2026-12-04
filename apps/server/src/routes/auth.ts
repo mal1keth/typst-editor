@@ -5,6 +5,8 @@ import { db, schema } from "../db/index.js";
 import { eq, and } from "drizzle-orm";
 import { timingSafeEqual } from "node:crypto";
 import { signToken, signConnectToken, verifyConnectToken } from "../lib/jwt.js";
+import { setAuthCookie } from "../lib/auth-cookie.js";
+import { issueGuestSession } from "../lib/guest.js";
 import { requireAuth } from "../middleware/auth.js";
 import {
   loginRateLimit,
@@ -70,16 +72,6 @@ async function upsertUser(opts: {
     githubAccessToken: opts.githubAccessToken,
   });
   return userId;
-}
-
-function setAuthCookie(c: any, jwt: string) {
-  setCookie(c, "token", jwt, {
-    httpOnly: true,
-    secure: process.env.NODE_ENV === "production",
-    sameSite: "Lax",
-    maxAge: 7 * 24 * 60 * 60,
-    path: "/",
-  });
 }
 
 // --- Email/Password Auth ---
@@ -439,8 +431,12 @@ auth.get("/dev-login", async (c) => {
   return c.redirect("/");
 });
 
+// A guest session slides: once its token is over a day old, /me issues a
+// fresh 30-day one, so a guest who keeps coming back stays signed in.
+const GUEST_REISSUE_AFTER_S = 24 * 60 * 60;
+
 auth.get("/me", requireAuth, async (c) => {
-  const { userId } = c.get("user");
+  const { userId, isGuest, iat } = c.get("user");
   const user = await db.query.users.findFirst({
     where: eq(schema.users.id, userId),
     columns: {
@@ -460,11 +456,16 @@ auth.get("/me", requireAuth, async (c) => {
     return c.json({ error: "User not found" }, 404);
   }
 
+  if (isGuest && (iat === undefined || Date.now() / 1000 - iat > GUEST_REISSUE_AFTER_S)) {
+    await issueGuestSession(c, userId);
+  }
+
   const { passwordHash, ...rest } = user;
   return c.json({
     ...rest,
     hasPassword: !!passwordHash,
     hasGithub: !!user.githubLogin,
+    isGuest,
   });
 });
 

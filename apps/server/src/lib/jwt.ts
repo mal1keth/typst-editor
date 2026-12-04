@@ -35,17 +35,25 @@ const secret = new TextEncoder().encode(resolveJwtSecret(process.env));
 export interface JWTPayload {
   userId: string;
   githubLogin?: string;
+  /** Issued-at (seconds). Present on verified tokens; set by signToken itself. */
+  iat?: number;
 }
+
+/** Lifetime of a guest session token (the cookie slides; see issueGuestSession). */
+export const GUEST_TOKEN_TTL = "30d";
 
 /** Purpose claim carried by connect-GitHub tokens (never by session tokens). */
 const CONNECT_GITHUB_PURPOSE = "connect-github";
 const CONNECT_TOKEN_TTL = "10m";
 
-export async function signToken(payload: JWTPayload): Promise<string> {
+export async function signToken(
+  payload: JWTPayload,
+  opts: { expiresIn?: string } = {}
+): Promise<string> {
   return new SignJWT(payload as unknown as Record<string, unknown>)
     .setProtectedHeader({ alg: "HS256" })
     .setIssuedAt()
-    .setExpirationTime("7d")
+    .setExpirationTime(opts.expiresIn ?? "7d")
     .sign(secret);
 }
 
