@@ -7,6 +7,7 @@ import auth from "./routes/auth.js";
 import projects from "./routes/projects.js";
 import share from "./routes/share.js";
 import github from "./routes/github.js";
+import templates from "./routes/templates.js";
 import { InvalidPathError } from "./lib/storage.js";
 
 const app = new Hono();
@@ -36,6 +37,7 @@ app.route("/api/auth", auth);
 app.route("/api/projects", projects);
 app.route("/api", share);
 app.route("/api/github", github);
+app.route("/api/templates", templates);
 
 app.get("/api/health", (c) => c.json({ ok: true }));
 

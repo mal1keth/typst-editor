@@ -1,3 +1,4 @@
+import type { Context } from "hono";
 import { createMiddleware } from "hono/factory";
 import { deleteCookie } from "hono/cookie";
 import { eq } from "drizzle-orm";
@@ -7,7 +8,7 @@ import { readAuthCookie } from "../lib/auth-cookie.js";
 
 declare module "hono" {
   interface ContextVariableMap {
-    user: JWTPayload & { isGuest: boolean };
+    user: SessionUser;
   }
 }
 
@@ -30,11 +31,39 @@ async function touchLastSeen(userId: string): Promise<void> {
     .where(eq(schema.users.id, userId));
 }
 
-export const requireAuth = createMiddleware(async (c, next) => {
-  const token =
-    readAuthCookie(c) ||
-    c.req.header("Authorization")?.replace("Bearer ", "");
+export type SessionUser = JWTPayload & { isGuest: boolean };
 
+function readSessionToken(c: Context): string | undefined {
+  return readAuthCookie(c) || c.req.header("Authorization")?.replace("Bearer ", "");
+}
+
+/** The session for a verified token, or null when its user row is gone. */
+async function loadSessionUser(payload: JWTPayload): Promise<SessionUser | null> {
+  // The token may outlive its user (e.g. a cleaned-up guest).
+  const user = await db.query.users.findFirst({
+    where: eq(schema.users.id, payload.userId),
+    columns: { authProvider: true },
+  });
+  if (!user) return null;
+  await touchLastSeen(payload.userId);
+  return { ...payload, isGuest: user.authProvider === "guest" };
+}
+
+/**
+ * For routes open to everyone: the caller's session when the request carries
+ * a valid token for a user that still exists, else null (no token, a bad or
+ * expired token, or a deleted user all count as "no session").
+ */
+export async function findSessionUser(c: Context): Promise<SessionUser | null> {
+  const token = readSessionToken(c);
+  if (!token) return null;
+  const payload = await verifyToken(token);
+  if (!payload) return null;
+  return loadSessionUser(payload);
+}
+
+export const requireAuth = createMiddleware(async (c, next) => {
+  const token = readSessionToken(c);
   if (!token) {
     return c.json({ error: "Unauthorized" }, 401);
   }
@@ -44,17 +73,12 @@ export const requireAuth = createMiddleware(async (c, next) => {
     return c.json({ error: "Invalid token" }, 401);
   }
 
-  // The token may outlive its user (e.g. a cleaned-up guest).
-  const user = await db.query.users.findFirst({
-    where: eq(schema.users.id, payload.userId),
-    columns: { authProvider: true },
-  });
+  const user = await loadSessionUser(payload);
   if (!user) {
     deleteCookie(c, "token", { path: "/" });
     return c.json({ error: "Unauthorized" }, 401);
   }
 
-  await touchLastSeen(payload.userId);
-  c.set("user", { ...payload, isGuest: user.authProvider === "guest" });
+  c.set("user", user);
   await next();
 });

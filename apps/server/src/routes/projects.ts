@@ -1,7 +1,7 @@
 import { Hono } from "hono";
 import { nanoid } from "nanoid";
 import { db, schema } from "../db/index.js";
-import { eq, or, and, desc, sql, count } from "drizzle-orm";
+import { eq, or, and, desc, sql } from "drizzle-orm";
 import { requireAuth } from "../middleware/auth.js";
 import { requireProjectAccess } from "../middleware/permissions.js";
 import {
@@ -17,8 +17,9 @@ import {
 } from "../lib/storage.js";
 import {
   GUEST_MAX_FILE_BYTES,
+  GUEST_LIMIT_ERROR,
   GUEST_MAX_PROJECT_BYTES,
-  GUEST_PROJECT_LIMIT,
+  guestAtProjectLimit,
 } from "../lib/guest.js";
 import { recordEdit } from "../lib/history.js";
 import { contentDisposition } from "../lib/content-disposition.js";
@@ -76,14 +77,8 @@ projects.get("/", async (c) => {
 // Create project
 projects.post("/", async (c) => {
   const { userId, isGuest } = c.get("user");
-  if (isGuest) {
-    const [{ owned }] = await db
-      .select({ owned: count() })
-      .from(schema.projects)
-      .where(eq(schema.projects.ownerId, userId));
-    if (owned >= GUEST_PROJECT_LIMIT) {
-      return c.json({ error: "Sign in to create more documents", code: "guest_limit" }, 403);
-    }
+  if (isGuest && (await guestAtProjectLimit(userId))) {
+    return c.json(GUEST_LIMIT_ERROR, 403);
   }
 
   const body = await c.req.json<{ name: string; mainFile?: string }>();

@@ -1,4 +1,4 @@
-import { Hono } from "hono";
+import { Hono, type Context } from "hono";
 import { setCookie, getCookie, deleteCookie } from "hono/cookie";
 import { nanoid } from "nanoid";
 import { db, schema } from "../db/index.js";
@@ -6,11 +6,13 @@ import { eq, and } from "drizzle-orm";
 import { timingSafeEqual } from "node:crypto";
 import { signToken, signConnectToken, verifyConnectToken } from "../lib/jwt.js";
 import { setAuthCookie } from "../lib/auth-cookie.js";
-import { issueGuestSession } from "../lib/guest.js";
+import { createGuestUser, issueGuestSession } from "../lib/guest.js";
 import { handOverTemplates } from "../lib/templates.js";
-import { requireAuth } from "../middleware/auth.js";
+import { findSessionUser, requireAuth, type SessionUser } from "../middleware/auth.js";
 import { forbidGuest } from "../middleware/guest.js";
 import {
+  guestCreateLimitResponse,
+  hitGuestCreateLimit,
   loginRateLimit,
   registerRateLimit,
   setPasswordRateLimit,
@@ -456,8 +458,15 @@ auth.get("/dev-login", async (c) => {
 // fresh 30-day one, so a guest who keeps coming back stays signed in.
 const GUEST_REISSUE_AFTER_S = 24 * 60 * 60;
 
-auth.get("/me", requireAuth, async (c) => {
-  const { userId, isGuest, iat } = c.get("user");
+async function slideGuestSession(c: Context, session: SessionUser): Promise<void> {
+  const { userId, isGuest, iat } = session;
+  if (isGuest && (iat === undefined || Date.now() / 1000 - iat > GUEST_REISSUE_AFTER_S)) {
+    await issueGuestSession(c, userId);
+  }
+}
+
+/** The body of GET /me (also returned by POST /guest), or null if the user is gone. */
+async function meBody(userId: string, isGuest: boolean) {
   const user = await db.query.users.findFirst({
     where: eq(schema.users.id, userId),
     columns: {
@@ -472,22 +481,45 @@ auth.get("/me", requireAuth, async (c) => {
       createdAt: true,
     },
   });
-
-  if (!user) {
-    return c.json({ error: "User not found" }, 404);
-  }
-
-  if (isGuest && (iat === undefined || Date.now() / 1000 - iat > GUEST_REISSUE_AFTER_S)) {
-    await issueGuestSession(c, userId);
-  }
+  if (!user) return null;
 
   const { passwordHash, ...rest } = user;
-  return c.json({
+  return {
     ...rest,
     hasPassword: !!passwordHash,
     hasGithub: !!user.githubLogin,
     isGuest,
-  });
+  };
+}
+
+auth.get("/me", requireAuth, async (c) => {
+  const session = c.get("user");
+  const body = await meBody(session.userId, session.isGuest);
+  if (!body) {
+    return c.json({ error: "User not found" }, 404);
+  }
+  await slideGuestSession(c, session);
+  return c.json(body);
+});
+
+// Start a guest session ("Start with a blank document"). A caller who is
+// already signed in (guest or not) keeps their session.
+auth.post("/guest", async (c) => {
+  const session = await findSessionUser(c);
+  if (session) {
+    const body = await meBody(session.userId, session.isGuest);
+    if (body) {
+      await slideGuestSession(c, session);
+      return c.json(body, 200);
+    }
+  }
+
+  const limit = hitGuestCreateLimit(c);
+  if (!limit.ok) return guestCreateLimitResponse(c, limit.retryAfterSec);
+
+  const guestId = await createGuestUser();
+  await issueGuestSession(c, guestId);
+  return c.json(await meBody(guestId, true), 201);
 });
 
 export default auth;

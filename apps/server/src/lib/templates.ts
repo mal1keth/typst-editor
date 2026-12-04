@@ -6,6 +6,7 @@ import { z } from "zod";
 import { db, schema } from "../db/index.js";
 import {
   assertSafeRelativePath,
+  copyProjectDir,
   createProjectDirectory,
   deleteProjectDir,
   ensureProjectDir,
@@ -35,7 +36,16 @@ export interface TemplateSummary {
   thumbnailUrl: string;
 }
 
-type ProjectRow = typeof schema.projects.$inferSelect;
+export type Project = typeof schema.projects.$inferSelect;
+type ProjectRow = Project;
+
+/** Thrown by copyTemplate when the slug names no visible template. */
+export class TemplateNotFoundError extends Error {
+  constructor(slug: string) {
+    super(`Template ${slug} not found`);
+    this.name = "TemplateNotFoundError";
+  }
+}
 
 const MANIFEST_FILE = "template.json";
 const DEFAULT_MAIN_FILE = "main.typ";
@@ -302,4 +312,55 @@ export async function findTemplate(slug: string): Promise<ProjectRow | null> {
     where: eq(schema.projects.templateSlug, slug),
   });
   return row && row.isTemplate ? row : null;
+}
+
+/**
+ * Copies the visible template `slug` into a new project owned by `ownerId`:
+ * named after the template, `copiedFromTemplate = slug`, not a template
+ * itself, same main file, its directory copied byte for byte and its
+ * `project_files` rows duplicated. Throws TemplateNotFoundError when the
+ * template is unknown or hidden. Leaves nothing behind on failure.
+ */
+export async function copyTemplate(slug: string, ownerId: string): Promise<Project> {
+  const template = await findTemplate(slug);
+  if (!template) throw new TemplateNotFoundError(slug);
+
+  const fileRows = await db.query.projectFiles.findMany({
+    where: eq(schema.projectFiles.projectId, template.id),
+  });
+
+  const projectId = nanoid();
+  try {
+    copyProjectDir(template.id, projectId);
+    db.transaction((tx) => {
+      tx.insert(schema.projects)
+        .values({
+          id: projectId,
+          name: template.name,
+          ownerId,
+          mainFile: template.mainFile,
+          copiedFromTemplate: slug,
+        })
+        .run();
+      for (const row of fileRows) {
+        tx.insert(schema.projectFiles)
+          .values({
+            id: nanoid(),
+            projectId,
+            path: row.path,
+            isDirectory: row.isDirectory,
+            sizeBytes: row.sizeBytes,
+          })
+          .run();
+      }
+    });
+  } catch (err) {
+    deleteProjectDir(projectId);
+    throw err;
+  }
+
+  const project = await db.query.projects.findFirst({
+    where: eq(schema.projects.id, projectId),
+  });
+  return project!;
 }

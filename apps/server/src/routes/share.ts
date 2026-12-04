@@ -7,12 +7,7 @@ import { eq, and } from "drizzle-orm";
 import { requireAuth } from "../middleware/auth.js";
 import { forbidGuest } from "../middleware/guest.js";
 import { requireProjectAccess } from "../middleware/permissions.js";
-import {
-  listProjectFiles,
-  readProjectFile,
-  readProjectFileBinary,
-} from "../lib/storage.js";
-import { buildVfsFileList } from "./projects.js";
+import { allFilesBody, fileResponse, projectWithFiles } from "./project-read.js";
 
 const share = new Hono();
 
@@ -213,8 +208,7 @@ share.get("/shared/:token/project", async (c) => {
   });
   if (!project) return c.json({ error: "Project not found" }, 404);
 
-  const files = listProjectFiles(link.projectId);
-  return c.json({ ...project, files, permission: link.permission });
+  return c.json({ ...projectWithFiles(project), permission: link.permission });
 });
 
 // Get all file contents via share token (for compiler VFS)
@@ -222,9 +216,7 @@ share.get("/shared/:token/files-all", async (c) => {
   const link = await validateShareToken(c.req.param("token"));
   if (!link) return c.json({ error: "Invalid share link" }, 404);
 
-  const projectId = link.projectId;
-  const files = listProjectFiles(projectId);
-  return c.json({ files: buildVfsFileList(projectId, files) });
+  return c.json(allFilesBody(link.projectId));
 });
 
 // Get individual file via share token
@@ -232,27 +224,10 @@ share.get("/shared/:token/files/*", async (c) => {
   const link = await validateShareToken(c.req.param("token"));
   if (!link) return c.json({ error: "Invalid share link" }, 404);
 
-  const projectId = link.projectId;
   const filePath = decodeURIComponent(
     c.req.path.replace(/^\/api\/shared\/[^/]+\/files\//, "")
   );
-
-  if (!filePath) return c.json({ error: "File path required" }, 400);
-
-  const binaryExts = [".png", ".jpg", ".jpeg", ".gif", ".pdf", ".svg", ".ttf", ".otf", ".woff", ".woff2"];
-  const isBinary = binaryExts.some((ext) => filePath.toLowerCase().endsWith(ext));
-
-  if (isBinary) {
-    const content = readProjectFileBinary(projectId, filePath);
-    if (content === null) return c.json({ error: "File not found" }, 404);
-    return new Response(new Uint8Array(content), {
-      headers: { "Content-Type": "application/octet-stream" },
-    });
-  }
-
-  const content = readProjectFile(projectId, filePath);
-  if (content === null) return c.json({ error: "File not found" }, 404);
-  return c.json({ path: filePath, content });
+  return fileResponse(c, link.projectId, filePath);
 });
 
 export default share;

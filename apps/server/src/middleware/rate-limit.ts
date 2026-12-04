@@ -10,6 +10,8 @@ export const REGISTER_WINDOW_MS = 60 * 60 * 1000;
 export const REGISTER_IP_LIMIT = 10;
 export const SET_PASSWORD_WINDOW_MS = 15 * 60 * 1000;
 export const SET_PASSWORD_IP_LIMIT = 10;
+export const GUEST_CREATE_WINDOW_MS = 60 * 60 * 1000;
+export const GUEST_CREATE_IP_LIMIT = 10;
 
 /** Upper bound on tracked keys, so the store cannot grow without bound. */
 export const RATE_LIMIT_MAX_KEYS = 10_000;
@@ -168,6 +170,32 @@ async function bodyEmail(c: Context): Promise<string | null> {
     // Malformed or empty body: the handler reports that itself.
   }
   return null;
+}
+
+// --- Guest creation ----------------------------------------------------------
+
+const GUEST_CREATE_LIMIT_ERROR =
+  "Too many new documents from your network. Try again later or sign in.";
+
+/**
+ * Charge one new guest account against the caller's IP. Shared by every
+ * route that creates guests (template copy, "start with a blank document"),
+ * so they draw on one bucket.
+ */
+export function hitGuestCreateLimit(c: Context): RateLimitResult {
+  return store.hit([
+    {
+      key: `guest-create-ip:${clientIp(c)}`,
+      limit: GUEST_CREATE_IP_LIMIT,
+      windowMs: GUEST_CREATE_WINDOW_MS,
+    },
+  ]);
+}
+
+/** The 429 answer for a request refused by hitGuestCreateLimit. */
+export function guestCreateLimitResponse(c: Context, retryAfterSec: number): Response {
+  c.header("Retry-After", String(retryAfterSec));
+  return c.json({ error: GUEST_CREATE_LIMIT_ERROR }, 429);
 }
 
 // --- Middleware ---------------------------------------------------------------
