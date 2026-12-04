@@ -69,22 +69,16 @@
 // ---------------------------------------------------------------------------
 // Layout
 
-#show: doc-setup.with(title: "Terms of use", footer-note: legal-note)
+#show: doc-setup.with(title: "Terms of use", footer-note: legal-note, prose: true)
 
-#grid(
-  columns: (1fr, auto),
-  column-gutter: 2em,
-  [
-    #heading(level: 1)[Terms of use]
-    #business.name
-  ],
-  align(bottom, kv-table((
+#title-block(
+  [Terms of use],
+  author: business.name,
+  date: kv-table((
     ("Effective date", terms.effective-date),
     ("Last updated", terms.updated),
-  ))),
+  )),
 )
-
-#line(length: 100%, stroke: 0.5pt + hairline)
 
 #clause[Acceptance of these terms][
   + These terms of use (the “*Terms*”) apply to your use of #business.website and any related pages, apps and services (the “*Website*”), run by #business.name, of #business.address (“*we*”, “*us*”, “*our*”).

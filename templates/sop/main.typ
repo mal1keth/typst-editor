@@ -128,22 +128,9 @@
 // ---------------------------------------------------------------------------
 // Layout
 
-#show: doc-setup.with(title: sop.number + " " + sop.title)
+#show: doc-setup.with(title: sop.number + " " + sop.title, prose: true)
 
-#grid(
-  columns: (1fr, auto),
-  column-gutter: 2em,
-  {
-    show strong: set text(size: 14pt)
-    party(company)
-  },
-  align(right)[
-    #text(fill: muted)[Standard operating procedure]
-    #heading(level: 1, sop.title)
-  ],
-)
-
-#line(length: 100%, stroke: 0.5pt + hairline)
+#title-block([#text(size: 12pt)[Standard operating procedure] \ #sop.title], author: party(company))
 
 #grid(
   columns: (1fr, 1fr),
@@ -186,12 +173,12 @@
       columns: (2.2em, 1fr),
       strong(context sub-clause-label(counter(heading).get().last(), i + 1)),
       [
-        #strong(step.title) #h(0.4em) #text(fill: muted)[by #step.by] \
+        #strong(step.title) #h(0.4em) #emph[by #step.by] \
         #step.detail
         #let checks = as-list(step.at("checks", default: ()))
         #if checks.len() > 0 {
           block(above: 0.6em)[
-            #text(fill: muted)[Check that:]
+            #emph[Check that:]
             #for c in checks [- #c]
           ]
         }

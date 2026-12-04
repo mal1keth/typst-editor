@@ -160,19 +160,9 @@
 // ---------------------------------------------------------------------------
 // Layout
 
-#show: doc-setup.with(title: "Employee handbook")
+#show: doc-setup.with(title: "Employee handbook", prose: true)
 
-#grid(
-  columns: (1fr, auto),
-  column-gutter: 2em,
-  {
-    show strong: set text(size: 14pt)
-    party(company)
-  },
-  align(right, heading(level: 1, outlined: false)[Employee handbook]),
-)
-
-#line(length: 100%, stroke: 0.5pt + hairline)
+#title-block([Employee handbook], author: party(company))
 
 #kv-table((
   ("Version", handbook.version),
@@ -186,19 +176,18 @@
   ]
 }
 
-#{
-  show outline: set heading(level: 2)
-  outline(title: [Contents], depth: 2)
-}
+#outline(title: [Contents], depth: 1)
 
 #clause[Welcome][
   Welcome to #company.name. We are glad you are here.
 
   This handbook explains how we work and what we expect of each other. Please read it in your first week, keep it handy, and ask HR at #handbook.hr-email about anything that is not clear. It does not replace your appointment letter: where the two differ, your letter applies.
 
-  #v(0.6em)
-  #company.founder.name \
-  #text(fill: muted, company.founder.role)
+  // A block, so the signature is not indented as a new paragraph.
+  #block(above: 1.2em)[
+    #company.founder.name \
+    #company.founder.role
+  ]
 ]
 
 #clause[About us][
@@ -206,7 +195,9 @@
 
   #let values = as-list(company.values, rows: true)
   #if values.len() > 0 [
-    What we value:
+    // Sticky, so the lead-in never stands alone at the foot of a page; `all`
+    // keeps its paragraph indent, which a block would otherwise drop.
+    #block(sticky: true)[#set par(first-line-indent: (amount: par-indent, all: true)); #par[What we value:]]
 
     #for (name, meaning) in values [
       - *#name.* #meaning
@@ -243,7 +234,8 @@
 #clause[Prevention of sexual harassment][
   + #company.short-name does not tolerate sexual harassment. We follow the Sexual Harassment of Women at Workplace (Prevention, Prohibition and Redressal) Act, 2013 (the “*POSH Act*”). Complaints by women are handled under the Act, and we apply the same process to complaints from anyone else.
   + Sexual harassment includes any unwelcome act or behaviour of a sexual nature, such as physical contact and advances, a demand or request for sexual favours, sexually coloured remarks, showing pornography, or any other unwelcome physical, verbal or non-verbal conduct of a sexual nature. It covers conduct at the office, on work trips, at work events and online.
-  + Our Internal Committee hears complaints:
+  // Sticky, so the lead-in never stands alone at the foot of a page.
+  + #block(sticky: true)[Our Internal Committee hears complaints:]
 
     #table(
       columns: (1fr, auto, auto),
@@ -263,7 +255,7 @@
 
 #clause[Expenses][
   + The company pays back reasonable expenses you incur on its business. Claim them on the expense claim form, with the bills, within #plural(expenses.claim-within-days, "day") of spending. Claims are approved by #expenses.approver and paid with #expenses.paid-with.
-  + These limits apply unless #expenses.exception-approver approves otherwise in advance:
+  + #block(sticky: true)[These limits apply unless #expenses.exception-approver approves otherwise in advance:]
 
     #table(
       columns: (auto, 1fr),
@@ -297,8 +289,8 @@
 
 #pagebreak(weak: true)
 
-#block(breakable: false)[
-  == Acknowledgement
+#block(breakable: false, above: section-above)[
+  = Acknowledgement
 
   I have received and read the #company.name employee handbook, version #handbook.version, and I agree to follow it. I understand that I can ask HR about anything that is not clear.
 

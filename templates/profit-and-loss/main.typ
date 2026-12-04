@@ -173,10 +173,10 @@
     party(company)
   },
   align(right)[
-    #heading(level: 1)[Profit and loss statement]
+    #doc-title[Profit and loss statement]
     #statement.covering
     #if statement.at("basis", default: none) != none [
-      \ #text(fill: muted, statement.basis)
+      \ #emph(statement.basis)
     ]
   ],
 )
@@ -191,13 +191,13 @@
   // A section heading, its lines, and a total when it has more than one line.
   let part(title, s, total-label) = {
     if s.rows.len() == 0 { return () }
-    let cells = (table.cell(colspan: columns, inset: (top: 9pt, bottom: 3pt), strong(title)),)
+    let cells = (table.cell(colspan: columns, inset: (x: 6pt, top: 6pt, bottom: 3.6pt), strong(title)),)
     for row in s.rows {
       cells += (pad(left: 1em, row.label), ..amounts(row))
     }
     if s.rows.len() > 1 {
       cells += (
-        table.hline(start: 1, stroke: 0.5pt + hairline),
+        table.hline(start: 1, stroke: light-rule + black),
         pad(left: 1em, total-label),
         ..amounts(s),
       )
@@ -205,25 +205,22 @@
     cells
   }
 
-  // A computed result in bold, then its margin.
+  // A computed result in bold, then its margin in italics.
   let result(label, x, margin-label) = (
-    table.hline(stroke: 0.75pt + ink),
-    table.cell(inset: (top: 6pt, bottom: 3pt), strong(label)),
-    ..amounts(x, style: it => table.cell(inset: (top: 6pt, bottom: 3pt), strong(it))),
-    text(fill: muted, margin-label),
-    ..periods.map(p => text(fill: muted, margin(x, p))),
+    total-rule,
+    strong(label),
+    ..amounts(x, style: strong),
+    emph(margin-label),
+    ..periods.map(p => emph(margin(x, p))),
   )
 
   table(
     columns: (1fr,) + (auto,) * (columns - 1),
     align: (col, row) => if col == 0 { left } else { right },
-    stroke: none,
-    inset: (x: 5pt, y: 2.5pt),
-    table.header(
+    table-head(
       [],
-      strong(statement.current),
-      ..if has-previous { (strong(statement.previous),) },
-      table.hline(stroke: 0.5pt + hairline),
+      statement.current,
+      ..if has-previous { (statement.previous,) },
     ),
     ..part("Revenue from operations", revenue, "Total revenue"),
     ..part("Cost of goods sold", cost-of-goods-sold, "Total cost of goods sold"),
@@ -236,9 +233,8 @@
     ..result("Profit before tax", profit-before-tax, "Profit before tax margin"),
     ..part("Tax expense", tax, "Total tax expense"),
     ..result("Profit after tax", profit-after-tax, "Net profit margin"),
-    table.hline(stroke: 0.75pt + ink),
   )
 }
 
 #v(0.6em)
-#text(size: 8.5pt, fill: muted)[Margins are shown as a percentage of revenue from operations.]
+#text(size: 8pt)[Margins are shown as a percentage of revenue from operations.]

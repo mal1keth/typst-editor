@@ -108,19 +108,9 @@
 // ---------------------------------------------------------------------------
 // Layout
 
-#show: doc-setup.with(title: "Minutes: " + meeting.title)
+#show: doc-setup.with(title: "Minutes: " + meeting.title, prose: true)
 
-#grid(
-  columns: (1fr, auto),
-  column-gutter: 2em,
-  {
-    show strong: set text(size: 14pt)
-    party(company)
-  },
-  align(right, heading(level: 1)[Minutes of meeting]),
-)
-
-#line(length: 100%, stroke: 0.5pt + hairline)
+#title-block([Minutes of meeting], author: party(company))
 
 #text(size: 12pt, weight: "bold", meeting.title)
 
@@ -139,27 +129,28 @@
 #let items = as-list(agenda).map(item => (..item, decisions: as-list(item.at("decisions", default: ()))))
 #let action-rows = as-list(actions, rows: true)
 
-// One line per person: the name, then the role in grey.
-#let people(rows) = rows.map(((name, role)) => [#name #text(fill: muted)[(#role)]]).join(linebreak())
+// One line per person: the name, then the role in brackets.
+#let people(rows) = rows.map(((name, role)) => [#name (#role)]).join(linebreak())
 
-#grid(
+// The grid takes the space of the section headings inside it.
+#block(above: section-above, grid(
   columns: (1fr, 1fr),
   column-gutter: 2em,
   [
-    == Present
+    = Present
     #people(present)
   ],
   [
-    == Absent
+    = Absent
     #if absent.len() == 0 [None] else { people(absent) }
   ],
-)
+))
 
-== Agenda
+= Agenda
 
 #enum(..items.map(item => [#item.title]))
 
-== Discussion
+= Discussion
 
 #for (i, item) in items.enumerate() {
   block(breakable: false, below: 1em)[
@@ -168,7 +159,7 @@
   ]
 }
 
-== Decisions
+= Decisions
 
 #let decided = items.enumerate().filter(((i, item)) => item.decisions.len() > 0)
 #if decided.len() == 0 [
@@ -183,7 +174,7 @@
   )
 }
 
-== Action items
+= Action items
 
 #if action-rows.len() == 0 [
   No action items.
@@ -196,7 +187,7 @@
   )
 }
 
-== Next meeting
+= Next meeting
 
 #let next = (
   ("Date", next-meeting.date),

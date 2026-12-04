@@ -120,22 +120,16 @@
 #let safeguards = as-list(safeguards)
 #let retention = as-list(retention, rows: true)
 
-#show: doc-setup.with(title: "Privacy policy", footer-note: legal-note)
+#show: doc-setup.with(title: "Privacy policy", footer-note: legal-note, prose: true)
 
-#grid(
-  columns: (1fr, auto),
-  column-gutter: 2em,
-  [
-    #heading(level: 1)[Privacy policy]
-    #business.name
-  ],
-  align(bottom, kv-table((
+#title-block(
+  [Privacy policy],
+  author: business.name,
+  date: kv-table((
     ("Effective date", policy.effective-date),
     ("Last updated", policy.updated),
-  ))),
+  )),
 )
-
-#line(length: 100%, stroke: 0.5pt + hairline)
 
 #clause[Who we are][
   + #business.name, of #business.address (“*we*”, “*us*”, “*our*”), decides why and how personal data is processed when you use #business.services (our “*services*”). Under the Digital Personal Data Protection Act, 2023 (the “*Act*”), we are the *Data Fiduciary* for that data.

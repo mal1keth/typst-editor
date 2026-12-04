@@ -63,11 +63,9 @@
 // ---------------------------------------------------------------------------
 // Layout
 
-#show: doc-setup.with(title: "Mutual non-disclosure agreement", footer-note: legal-note)
+#show: doc-setup.with(title: "Mutual non-disclosure agreement", footer-note: legal-note, prose: true)
 
-#heading(level: 1)[Mutual non-disclosure agreement]
-
-#line(length: 100%, stroke: 0.5pt + hairline)
+#title-block[Mutual non-disclosure agreement]
 
 This mutual non-disclosure agreement (the “*Agreement*”) is made on #agreement.date at #agreement.city between:
 
@@ -166,7 +164,9 @@ Each is a “*Party*” and together they are the “*Parties*”.
 #let general = as-list(general)
 
 #clause[General][
-  #if general.len() > 1 { enum(..general.slice(0, -1)) }
+  // In a block, so the gap to the last sub-clause is the 0.75 em between
+  // sub-clauses, not the space after a list.
+  #if general.len() > 1 { block(below: 0.75em, enum(..general.slice(0, -1))) }
   #block(breakable: false, above: 0.75em)[
     #if general.len() > 0 [
       #enum(start: general.len(), general.last())
