@@ -2,6 +2,7 @@ import { serve } from "@hono/node-server";
 import app, { setupStaticServing } from "./app.js";
 import { initDb } from "./db/init.js";
 import { seedTemplates } from "./lib/templates.js";
+import { startCleanupJob } from "./lib/cleanup.js";
 import { createYjsWebSocket } from "./ws/yjs-route.js";
 
 // Create tables if they don't exist
@@ -17,6 +18,9 @@ try {
 } catch (err) {
   console.error("Templates: seeding failed", err);
 }
+
+// Remove guests idle for 30 days, with their projects: first run in 5 minutes, then daily.
+startCleanupJob();
 
 // WebSocket setup: authorized Yjs route with an incoming message size cap
 const { injectWebSocket } = createYjsWebSocket(app);
