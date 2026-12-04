@@ -224,10 +224,7 @@ share.get("/shared/:token/files/*", async (c) => {
   const link = await validateShareToken(c.req.param("token"));
   if (!link) return c.json({ error: "Invalid share link" }, 404);
 
-  const filePath = decodeURIComponent(
-    c.req.path.replace(/^\/api\/shared\/[^/]+\/files\//, "")
-  );
-  return fileResponse(c, link.projectId, filePath);
+  return fileResponse(c, link.projectId, c.req.path.replace(/^\/api\/shared\/[^/]+\/files\//, ""));
 });
 
 export default share;

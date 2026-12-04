@@ -10,6 +10,7 @@ import { createGuestUser, issueGuestSession } from "../lib/guest.js";
 import { handOverTemplates } from "../lib/templates.js";
 import { findSessionUser, requireAuth, type SessionUser } from "../middleware/auth.js";
 import { forbidGuest } from "../middleware/guest.js";
+import { requireSameOrigin } from "../middleware/same-origin.js";
 import {
   guestCreateLimitResponse,
   hitGuestCreateLimit,
@@ -504,7 +505,7 @@ auth.get("/me", requireAuth, async (c) => {
 
 // Start a guest session ("Start with a blank document"). A caller who is
 // already signed in (guest or not) keeps their session.
-auth.post("/guest", async (c) => {
+auth.post("/guest", requireSameOrigin, async (c) => {
   const session = await findSessionUser(c);
   if (session) {
     const body = await meBody(session.userId, session.isGuest);

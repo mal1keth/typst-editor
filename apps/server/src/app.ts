@@ -9,6 +9,7 @@ import share from "./routes/share.js";
 import github from "./routes/github.js";
 import templates from "./routes/templates.js";
 import { InvalidPathError } from "./lib/storage.js";
+import { allowedOrigin } from "./middleware/same-origin.js";
 
 const app = new Hono();
 
@@ -16,7 +17,7 @@ app.use("*", logger());
 app.use(
   "*",
   cors({
-    origin: process.env.CORS_ORIGIN || "http://localhost:5173",
+    origin: allowedOrigin(),
     credentials: true,
   })
 );

@@ -17,6 +17,7 @@ import {
 } from "../lib/templates.js";
 import { findSessionUser } from "../middleware/auth.js";
 import { guestCreateLimitResponse, hitGuestCreateLimit } from "../middleware/rate-limit.js";
+import { requireSameOrigin } from "../middleware/same-origin.js";
 import { allFilesBody, fileResponse, projectWithFiles } from "./project-read.js";
 
 /**
@@ -45,6 +46,11 @@ templates.get("/:slug/project", async (c) => {
   if (!template) return c.json(GONE, 404);
   return c.json({
     ...projectWithFiles(template),
+    // Same shape as the share route, without the owner's private fields.
+    ownerId: null,
+    githubRepoFullName: null,
+    githubBranch: null,
+    githubLastSyncSha: null,
     permission: "read" as const,
     template: toTemplateSummary(template),
   });
@@ -59,10 +65,7 @@ templates.get("/:slug/files-all", async (c) => {
 templates.get("/:slug/files/*", async (c) => {
   const template = await templateFor(c);
   if (!template) return c.json(GONE, 404);
-  const filePath = decodeURIComponent(
-    c.req.path.replace(/^\/api\/templates\/[^/]+\/files\//, "")
-  );
-  return fileResponse(c, template.id, filePath);
+  return fileResponse(c, template.id, c.req.path.replace(/^\/api\/templates\/[^/]+\/files\//, ""));
 });
 
 /**
@@ -71,7 +74,7 @@ templates.get("/:slug/files/*", async (c) => {
  * its cookie is set only once the copy exists, and the guest is removed
  * again if the copy fails, so no orphan guest is left behind.
  */
-templates.post("/:slug/copy", async (c) => {
+templates.post("/:slug/copy", requireSameOrigin, async (c) => {
   const template = await templateFor(c);
   if (!template) return c.json(GONE, 404);
   const slug = template.templateSlug!;

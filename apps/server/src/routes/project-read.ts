@@ -28,10 +28,18 @@ export function allFilesBody(projectId: string) {
 const BINARY_EXTS = [".png", ".jpg", ".jpeg", ".gif", ".pdf", ".svg", ".ttf", ".otf", ".woff", ".woff2"];
 
 /**
- * Answer for `…/files/<path>`: raw bytes for binary files, `{ path, content }`
- * for text, 404 when missing. Unsafe paths throw InvalidPathError (→ 400).
+ * Answer for `…/files/<encodedPath>` (the URL-encoded part after `files/`):
+ * raw bytes for binary files, `{ path, content }` for text, 404 when missing.
+ * Malformed percent-encoding is a 400; unsafe paths throw InvalidPathError
+ * (also 400).
  */
-export function fileResponse(c: Context, projectId: string, filePath: string): Response {
+export function fileResponse(c: Context, projectId: string, encodedPath: string): Response {
+  let filePath: string;
+  try {
+    filePath = decodeURIComponent(encodedPath);
+  } catch {
+    return c.json({ error: "Invalid path" }, 400);
+  }
   if (!filePath) return c.json({ error: "File path required" }, 400);
 
   const isBinary = BINARY_EXTS.some((ext) => filePath.toLowerCase().endsWith(ext));

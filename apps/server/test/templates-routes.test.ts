@@ -1,4 +1,6 @@
-import { describe, it, expect, beforeAll, beforeEach } from "vitest";
+import { describe, it, expect, beforeAll, beforeEach, vi } from "vitest";
+import { readdirSync, rmSync } from "node:fs";
+import { join } from "node:path";
 import { nanoid } from "nanoid";
 import { and, count, eq } from "drizzle-orm";
 import app from "../src/app.js";
@@ -134,6 +136,10 @@ describe("public template reads", () => {
   it("serves a template's files without a cookie, and 404s a non-template project's slug or a hidden template", async () => {
     const t = await makeTemplate();
     writeProjectFile(t.id, "images/logo.png", PNG_BYTES);
+    await db
+      .update(schema.projects)
+      .set({ githubRepoFullName: "owner/private-repo", githubBranch: "draft", githubLastSyncSha: "abc123" })
+      .where(eq(schema.projects.id, t.id));
 
     const projectRes = await app.request(`/api/templates/${t.slug}/project`);
     expect(projectRes.status).toBe(200);
@@ -145,6 +151,12 @@ describe("public template reads", () => {
     expect(body.name).toBe(t.name);
     expect(body.mainFile).toBe("main.typ");
     expect(body.permission).toBe("read");
+    // The owner's private fields are present in the shape but never public.
+    for (const key of ["ownerId", "githubRepoFullName", "githubBranch", "githubLastSyncSha"]) {
+      expect(body, key).toHaveProperty(key, null);
+    }
+    expect(JSON.stringify(body)).not.toContain(templateOwner);
+    expect(JSON.stringify(body)).not.toContain("private-repo");
     expect(body.files.map((f) => f.path).sort()).toEqual(
       ["images", "images/logo.png", "lib.typ", "main.typ"],
     );
@@ -175,6 +187,11 @@ describe("public template reads", () => {
 
     expect((await app.request(`/api/templates/${t.slug}/files/missing.typ`)).status).toBe(404);
     expect((await app.request(`/api/templates/${t.slug}/files/..%2F..%2Fdb.sqlite`)).status).toBe(400);
+    for (const bad of ["bad%E0%A4%A.typ", "%zz.typ", "50%.typ"]) {
+      const res = await app.request(`/api/templates/${t.slug}/files/${bad}`);
+      expect(res.status, bad).toBe(400);
+      expect(await res.json()).toEqual({ error: "Invalid path" });
+    }
 
     // A plain project's id is not a template slug, even for its own files.
     const plain = await createProject(templateOwner, { "main.typ": "secret" });
@@ -540,4 +557,92 @@ describe("isolation between visitors", () => {
     });
     expect(rows[0].sizeBytes).toBe(Buffer.byteLength('#import "lib.typ": *\n= Invoice'));
   });
+});
+
+describe("failure and cross-site safety", () => {
+  const projectsDir = () => join(process.env.DATA_DIR!, "projects");
+
+  it("a copy that fails after the guest is created leaves no guest, project, directory or cookie", async () => {
+    const t = await makeTemplate();
+    rmSync(join(projectsDir(), t.id), { recursive: true }); // copyProjectDir will throw
+    const guestsBefore = await guestCount();
+    const dirsBefore = readdirSync(projectsDir()).sort();
+    const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const res = await copy(t.slug);
+      expect(res.status).toBe(500);
+      expect(sessionCookie(res)).toBeNull();
+    } finally {
+      consoleError.mockRestore();
+    }
+    expect(await guestCount()).toBe(guestsBefore);
+    expect(
+      await db.query.projects.findMany({ where: eq(schema.projects.copiedFromTemplate, t.slug) }),
+    ).toEqual([]);
+    expect(readdirSync(projectsDir()).sort()).toEqual(dirsBefore);
+  });
+
+  const guestRoutes = [
+    ["copy", (headers: Record<string, string>, slug: string) =>
+      app.request(`/api/templates/${slug}/copy`, { method: "POST", headers })],
+    ["auth/guest", (headers: Record<string, string>) =>
+      app.request("/api/auth/guest", { method: "POST", headers })],
+  ] as const;
+
+  for (const [name, send] of guestRoutes) {
+    it(`${name}: a cross-site request is refused before any side effect`, async () => {
+      const t = await makeTemplate();
+      const user = await createUser("Victim");
+      const victimCookie = await authCookie(user);
+      const usersBefore = await db.select({ value: count() }).from(schema.users);
+      const projectsBefore = await db.select({ value: count() }).from(schema.projects);
+
+      const attempts: Array<Record<string, string>> = [
+        { "Sec-Fetch-Site": "cross-site" },
+        { "Sec-Fetch-Site": "same-site" },
+        { "Sec-Fetch-Site": "cross-site", Cookie: victimCookie },
+        // Sec-Fetch-Site wins over a matching Origin.
+        { "Sec-Fetch-Site": "cross-site", Origin: "http://localhost:5173" },
+        { Origin: "https://evil.example" },
+        { Origin: "null" },
+        { Origin: "https://evil.example", Cookie: victimCookie },
+      ];
+      for (const extra of attempts) {
+        const res = await send({ "X-Real-IP": newIp(), ...extra }, t.slug);
+        expect(res.status, JSON.stringify(extra)).toBe(403);
+        expect(await res.json()).toEqual({ error: "Cross-site request refused" });
+        expect(res.headers.get("set-cookie")).toBeNull();
+      }
+      expect(await db.select({ value: count() }).from(schema.users)).toEqual(usersBefore);
+      expect(await db.select({ value: count() }).from(schema.projects)).toEqual(projectsBefore);
+    });
+
+    it(`${name}: same-origin and header-less requests are allowed`, async () => {
+      const t = await makeTemplate();
+      const allowed: Array<Record<string, string>> = [
+        {},
+        { "Sec-Fetch-Site": "same-origin" },
+        { "Sec-Fetch-Site": "same-origin", Origin: "https://evil.example" },
+        { Origin: "http://localhost:5173" }, // CORS_ORIGIN (default)
+        { Origin: "https://editor.example", Host: "editor.example" },
+      ];
+      for (const extra of allowed) {
+        const res = await send({ "X-Real-IP": newIp(), ...extra }, t.slug);
+        expect(res.status, JSON.stringify(extra)).toBe(201);
+        expect(sessionCookie(res)).not.toBeNull();
+      }
+    });
+
+    it(`${name}: refused cross-site requests do not use up the per-IP guest quota`, async () => {
+      const t = await makeTemplate();
+      const ip = newIp();
+      for (let i = 0; i <= GUEST_CREATE_IP_LIMIT; i++) {
+        expect((await send({ "X-Real-IP": ip, "Sec-Fetch-Site": "cross-site" }, t.slug)).status).toBe(403);
+      }
+      for (let i = 0; i < GUEST_CREATE_IP_LIMIT; i++) {
+        expect((await send({ "X-Real-IP": ip, "Sec-Fetch-Site": "same-origin" }, t.slug)).status).toBe(201);
+      }
+      expect((await send({ "X-Real-IP": ip }, t.slug)).status).toBe(429);
+    });
+  }
 });

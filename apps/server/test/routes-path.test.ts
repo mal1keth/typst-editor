@@ -51,6 +51,16 @@ const traversals = [
   "a%00b.typ",
 ];
 
+describe("file routes reject malformed percent-encoding with 400", () => {
+  for (const bad of ["bad%E0%A4%A.typ", "%zz.typ", "50%.typ"]) {
+    it(`GET shared/:token/files/${bad}`, async () => {
+      const res = await app.request(`/api/shared/${shareToken}/files/${bad}`);
+      expect(res.status).toBe(400);
+      expect(await res.json()).toEqual({ error: "Invalid path" });
+    });
+  }
+});
+
 describe("file routes reject traversal with 400", () => {
   for (const t of traversals) {
     it(`GET files/${t}`, async () => {
