@@ -116,18 +116,18 @@
     party(seller)
   },
   align(right)[
-    #heading(level: 1)[Tax invoice]
-    #text(fill: muted, invoice.copy)
+    #doc-title[Tax invoice]
+    #emph(invoice.copy)
   ],
 )
 
-#line(length: 100%, stroke: 0.5pt + hairline)
+#line(length: 100%, stroke: 0.4pt + black)
 
 #grid(
   columns: (1fr, auto),
   column-gutter: 2em,
   [
-    #text(fill: muted)[Bill to]
+    #emph[Bill to]
     #party(buyer)
   ],
   kv-table((
@@ -159,7 +159,7 @@
     .flatten(),
 )
 
-== Tax summary
+= Tax summary
 
 #{
   let heads = if intra-state {
@@ -189,6 +189,7 @@
         money(row.cgst + row.sgst + row.igst),
       ))
       .flatten(),
+    total-rule,
     strong[Total], strong(money(taxable-total)), ..total-cells, strong(money(tax-total)),
   )
 }
@@ -199,7 +200,7 @@
   columns: (1fr, auto),
   column-gutter: 2em,
   [
-    #text(fill: muted)[Amount in words] \
+    #emph[Amount in words] \
     #inr-words(amount-payable / 100)
 
     #if invoice.reverse-charge [
@@ -207,13 +208,12 @@
     ]
 
     #for note in notes [
-      #text(fill: muted, note) \
+      #note \
     ]
   ],
   table(
     columns: (auto, auto),
     align: (left, right),
-    stroke: (x, y) => if y > 0 { (top: 0.5pt + hairline) },
     [Taxable value], money(taxable-total),
     // Under reverse charge the tax stays in the tax summary above but is not
     // added here: the supplier does not collect it.
@@ -224,7 +224,7 @@
     } else {
       ([IGST], money(igst-total))
     },
-    table.hline(stroke: 0.75pt + ink),
+    total-rule,
     ..if invoice.reverse-charge {
       (strong[Amount payable], strong(money(amount-payable)))
     } else {
@@ -252,4 +252,4 @@
 )
 
 #v(1fr)
-#align(center, text(size: 8.5pt, fill: muted)[This is a computer-generated invoice.])
+#align(center, text(size: 8pt)[This is a computer-generated invoice.])

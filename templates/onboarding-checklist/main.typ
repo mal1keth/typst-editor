@@ -123,17 +123,7 @@
 
 #show: doc-setup.with(title: "Onboarding checklist: " + employee.name)
 
-#grid(
-  columns: (1fr, auto),
-  column-gutter: 2em,
-  {
-    show strong: set text(size: 14pt)
-    party(company)
-  },
-  align(right, heading(level: 1)[Onboarding checklist]),
-)
-
-#line(length: 100%, stroke: 0.5pt + hairline)
+#title-block([Onboarding checklist], author: party(company))
 
 #grid(
   columns: (1fr, 1fr),
@@ -168,12 +158,12 @@
 )
 
 #for section in as-list(checklist) {
-  heading(level: 2, section.stage)
+  heading(level: 1, section.stage)
   let tasks = as-list(section.tasks, rows: true)
   if tasks.len() == 0 [No tasks.] else { stage-table(tasks) }
 }
 
-== Documents to collect
+= Documents to collect
 
 #table(
   columns: (auto, auto, 1fr),

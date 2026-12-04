@@ -97,11 +97,9 @@
 #let deliverables = as-list(deliverables, rows: true)
 #let fees = as-list(fees)
 
-#show: doc-setup.with(title: "Consultancy agreement", footer-note: legal-note)
+#show: doc-setup.with(title: "Consultancy agreement", footer-note: legal-note, prose: true)
 
-#heading(level: 1)[Consultancy agreement]
-
-#line(length: 100%, stroke: 0.5pt + hairline)
+#title-block[Consultancy agreement]
 
 This consultancy agreement (the “*Agreement*”) is made on #agreement.date at #agreement.city between:
 
@@ -253,14 +251,14 @@ Each is a “*Party*” and together they are the “*Parties*”.
 
 #pagebreak()
 
-== Schedule 1: services, deliverables and fees
+= Schedule 1: services, deliverables and fees
 
-=== Services
+== Services
 
 #for s in services [- #s]
 
 #if deliverables.len() > 0 [
-  === Deliverables
+  == Deliverables
 
   #table(
     columns: (1fr, auto),
@@ -269,7 +267,7 @@ Each is a “*Party*” and together they are the “*Parties*”.
   )
 ]
 
-=== Fees
+== Fees
 
 #table(
   columns: (1fr, auto, auto),
@@ -280,7 +278,7 @@ Each is a “*Party*” and together they are the “*Parties*”.
 
 Invoiced #agreement.invoicing, and payable within #plural(agreement.payment-days, "day") of a correct invoice. GST is extra where applicable; TDS is deducted as required by law.
 
-=== Details
+== Details
 
 #kv-table((
   ("Client’s contact person", client.contact),

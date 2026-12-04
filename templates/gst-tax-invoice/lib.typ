@@ -14,8 +14,13 @@
 // Keep this file plain Typst (calc, str, arrays, dictionaries, grid, table):
 // the browser preview runs an older Typst than the CLI.
 //
-// Do not type arrow or tick characters (→ ← ↑ ↓ ✓) in templates: the bundled
-// font has no glyphs for them. Use `checkbox()` / `tick` instead.
+// Every template is set to look like LaTeX's `article` class at 10 pt:
+// New Computer Modern, justified text, LaTeX heading sizes and numbering,
+// booktabs-style tables and a centred page number. doc-setup() does most of
+// it, so the templates stay alike.
+//
+// Do not type arrow or tick characters (→ ← ↑ ↓ ✓) in templates: they may be
+// missing from the font. Use `checkbox()` / `tick` instead.
 
 // ---------------------------------------------------------------------------
 // Labels
@@ -24,11 +29,16 @@
 #let accounting-note = "Check the GST fields with your accountant before issuing."
 
 // ---------------------------------------------------------------------------
-// Colours (print-friendly, warm ink on white)
+// Colours. LaTeX documents are black on white: text, secondary labels and
+// rules are all black. The three names stay so templates can keep using them.
 
-#let ink = rgb("#1f1b16")
-#let muted = rgb("#5c544a")
-#let hairline = rgb("#1f1b16").transparentize(80%)
+#let ink = black
+#let muted = black
+#let hairline = black
+
+// Booktabs rule widths: \heavyrulewidth and \lightrulewidth.
+#let heavy-rule = 0.08em
+#let light-rule = 0.05em
 
 // ---------------------------------------------------------------------------
 // Money
@@ -272,39 +282,203 @@
 // ---------------------------------------------------------------------------
 // Page setup
 
+// LaTeX `article` measurements at 10 pt, as Typst spacing. Typst measures
+// the gap between blocks from the baseline of one line to the cap height of
+// the next, so each gap is LaTeX's baseline-to-baseline distance less the
+// cap height of the following line (0.683 em in New Computer Modern).
+#let _cap = 0.683
+// 12 pt baselines (\baselineskip) for 10 pt type.
+#let _leading = (1.2 - _cap) * 1em
+// \section: \Large (14.4 pt on 18 pt), 3.5 ex above and 2.3 ex below.
+// \subsection: \large (12 pt on 14 pt), 3.25 ex above and 1.5 ex below.
+// \subsubsection: \normalsize, 3.25 ex above and 1.5 ex below.
+// 1 ex is 0.431 em. Sizes and gaps are in pt of the 10 pt body.
+#let _heading-style = (
+  (size: 14.4pt, line: 18pt, above: 15.07pt + 18pt - 14.4pt * _cap, below: 9.9pt + 12pt - 10pt * _cap),
+  (size: 12pt, line: 14pt, above: 13.99pt + 14pt - 12pt * _cap, below: 6.46pt + 12pt - 10pt * _cap),
+  (size: 10pt, line: 12pt, above: 13.99pt + 12pt - 10pt * _cap, below: 6.46pt + 12pt - 10pt * _cap),
+)
+
+// The space booktabs leaves below and above a rule: 0.65 ex and 0.4 ex.
+#let _below-rule = 2.8pt
+#let _above-rule = 1.72pt
+
+// Show rule for tables: puts booktabs' space next to the rules, as empty
+// rows the width of the table, and adds the bottom rule. The bottom rule is
+// written with `start: 0`, which marks a table already done.
+#let _booktabs(it) = {
+  let last = it.children.at(-1, default: none)
+  if last != none and last.func() == table.hline and last.at("start", default: none) == 0 {
+    return it
+  }
+  let columns = if type(it.columns) == array { it.columns.len() } else if type(it.columns) == int { it.columns } else { 1 }
+  let gap(height) = table.cell(colspan: columns, inset: 0pt, block(height: height))
+  let children = ()
+  for (i, child) in it.children.enumerate() {
+    if i == 0 and child.func() != table.header { children.push(gap(_below-rule)) }
+    if child.func() == table.header {
+      // Space under the top rule; around the header's own rule.
+      let rows = child.children.map(c => if c.func() == table.hline { (gap(_above-rule), c) } else { (c,) }).flatten()
+      children.push(table.header(..child.fields().pairs().filter(((k, v)) => k != "children").to-dict(), gap(_below-rule), ..rows))
+      children.push(gap(_below-rule))
+    } else if child.func() == table.hline {
+      children += (gap(_above-rule), child, gap(_below-rule))
+    } else {
+      children.push(child)
+    }
+  }
+  let fields = it.fields()
+  let _ = fields.remove("children")
+  table(..fields, ..children, gap(_above-rule), table.hline(stroke: heavy-rule + black, start: 0))
+}
+
 // Base page and type settings shared by every template:
 //   #show: doc-setup.with(title: "Tax invoice", footer-note: accounting-note)
-// Sets the PDF title (the document prints its own heading), A4 with 2 cm
-// margins, Noto Sans 10.5 pt with lining figures, tabular figures in tables,
-// and a footer with the optional note (8 pt) and "Page x of y".
-#let doc-setup(title: none, footer-note: none, body) = {
+// Sets the PDF title (the document prints its own title), and the LaTeX
+// look: A4 with 1 in margins; New Computer Modern 10 pt on 12 pt with lining
+// figures; justified, hyphenated paragraphs; LaTeX section sizes, spacing
+// and numbering ("1", a 1 em gap, no full stop); LaTeX list labels and
+// indents; booktabs tables (a heavy rule above and below, a light rule under
+// the header, none between rows); and a footer with the page number alone,
+// centred, and the optional note in 8 pt directly above it.
+//
+// `prose: true` is for running text (agreements, policies, handbooks,
+// minutes): each paragraph starts with a 1.5 em indent and there is no
+// extra space between paragraphs, except the first after a heading, which
+// is not indented. Without it (invoices, forms, checklists) paragraphs are
+// not indented and keep a blank line's space between them.
+#let doc-setup(title: none, footer-note: none, prose: false, body) = {
   set document(title: title) if title != none
   set page(
     paper: "a4",
-    margin: 2cm,
+    margin: 1in,
+    // LaTeX's plain page style: the page number 30 pt below the last line
+    // of the text (\footskip).
+    footer-descent: 30pt - 10pt * _cap,
     footer: context {
-      set text(size: 8pt, fill: muted)
-      grid(
-        columns: (1fr, auto),
-        column-gutter: 1.5em,
-        align: (left + bottom, right + bottom),
-        if footer-note == none { [] } else { footer-note },
-        [Page #counter(page).display() of #counter(page).final().first()],
-      )
+      set align(center)
+      set par(first-line-indent: 0pt, justify: false, leading: _leading)
+      if footer-note != none {
+        // The note sits in the gap above the page number, its baseline 11 pt
+        // above the number's, so the number stays where LaTeX puts it.
+        place(top + center, dy: -(11pt - 10pt * _cap) - 8pt * _cap, text(size: 8pt, footer-note))
+      }
+      counter(page).display()
     },
   )
-  set text(font: "Noto Sans", size: 10.5pt, number-type: "lining", fill: ink, lang: "en", region: "IN")
-  set par(leading: 0.62em)
+  // "Libertinus Serif" draws only glyphs that New Computer Modern lacks.
+  // Both are bundled with Typst and loaded by the browser preview. The
+  // New Computer Modern copy bundled with Typst 0.15 has ₹, so with it the
+  // fallback is never used; check.sh fails if any PDF embeds it.
+  set text(
+    font: ("New Computer Modern", "Libertinus Serif"),
+    size: 10pt,
+    number-type: "lining",
+    fill: black,
+    lang: "en",
+    region: "IN",
+    hyphenate: true,
+    // Plain LaTeX does not let punctuation hang into the margin.
+    overhang: false,
+  )
+  set par(
+    justify: true,
+    leading: _leading,
+    spacing: if prose { _leading } else { 1.2em },
+    first-line-indent: if prose { 1.5em } else { 0pt },
+  )
+
+  // Headings: bold, black, LaTeX sizes; numbered headings as "1  Title".
   set heading(numbering: none)
-  show heading: set text(weight: "bold")
-  show heading: set block(above: 1.4em, below: 0.8em)
-  show heading.where(level: 1): set text(size: 16pt)
-  show heading.where(level: 2): set text(size: 12pt)
-  show heading.where(level: 3): set text(size: 10.5pt)
-  set table(stroke: (x: none, y: 0.5pt + hairline), inset: (x: 5pt, y: 5pt))
+  show heading: it => {
+    let style = _heading-style.at(calc.min(it.level, 3) - 1)
+    block(above: style.above, below: style.below, sticky: true, {
+      set text(size: style.size, weight: "bold", hyphenate: false)
+      set par(justify: false, first-line-indent: 0pt, leading: style.line - style.size * _cap)
+      if it.numbering != none {
+        counter(heading).display(it.numbering)
+        h(1em)
+      }
+      it.body
+    })
+  }
+  // A table of contents as LaTeX sets it: sections in bold, without dots.
+  show outline.entry.where(level: 1): set block(above: 1em)
+  show outline.entry.where(level: 1): set outline.entry(fill: none)
+  show outline.entry.where(level: 1): set text(weight: "bold")
+
+  // Lists: "•", "–", "∗" and "1.", "(a)", "i.", "A.", with the label
+  // ending 0.5 em before the text and the text 2.5 em in (\leftmargini).
+  set list(marker: ([•], [–], [∗]), indent: 1.22em, body-indent: 0.5em)
+  set enum(
+    full: true,
+    indent: 1.22em,
+    body-indent: 0.5em,
+    numbering: (..levels) => {
+      let levels = levels.pos()
+      let pattern = ("1.", "(a)", "i.", "A.").at(calc.min(levels.len(), 4) - 1)
+      numbering(pattern, levels.last())
+    },
+  )
+
+  // Booktabs tables: a heavy rule above and below (\toprule, \bottomrule),
+  // the light rule under the header from table-head() (\midrule), and none
+  // between rows. Cells are 6 pt from the column edge (\tabcolsep) and rows
+  // sit 12 pt apart (a 0.7 and 0.3 \baselineskip strut); the show rule adds
+  // booktabs' space next to each rule (\belowrulesep, \aboverulesep).
+  set table(
+    stroke: (x, y) => if y == 0 { (top: heavy-rule + black) },
+    inset: (x: 6pt, top: 12pt * 0.7 - 10pt * _cap, bottom: 12pt * 0.3),
+  )
   show table: set text(number-width: "tabular")
+  show table: set par(justify: false)
+  show table: _booktabs
   body
 }
+
+// The title of a running-text document, set like LaTeX's \maketitle: the
+// title centred in 17.28 pt (\LARGE), then the author lines and the date
+// lines centred in 12 pt (\large), then 1.5 em of space. `author` and `date`
+// are optional content; a party() block works as the author (its name is
+// set in the regular weight here, as LaTeX sets \author).
+//   #title-block([Leave policy], author: party(company), date: [4 Dec 2026])
+#let title-block(title, author: none, date: none) = {
+  // \null\vskip 2em, then the title's 22 pt line: its baseline 52 pt below
+  // the top of the text.
+  v(52pt - 17.28pt * _cap)
+  set align(center)
+  set par(justify: false, first-line-indent: 0pt)
+  block(below: 0pt, {
+    set par(leading: 22pt - 17.28pt * _cap)
+    text(size: 17.28pt, title)
+  })
+  set text(size: 12pt)
+  set par(leading: 14pt - 12pt * _cap)
+  if author != none {
+    // \vskip 1.5em, then 14 pt lines.
+    v(15pt + 14pt - 12pt * _cap)
+    block(above: 0pt, below: 0pt, {
+      show strong: it => it.body
+      author
+    })
+  }
+  if date != none {
+    // \vskip 1em.
+    v(if author == none { 15pt } else { 10pt } + 14pt - 12pt * _cap)
+    block(above: 0pt, below: 0pt, date)
+  }
+  // \vskip 1.5em before the text.
+  block(above: 0pt, below: 15pt + 12pt - 10pt * _cap, [])
+}
+
+// The title of a letterhead-style document (invoice, quotation, letter), in
+// the same 17.28 pt as title-block(), for the right of the letterhead:
+//   align(right, doc-title[Tax invoice])
+#let doc-title(body) = block(text(size: 17.28pt, body))
+
+// A light rule above a totals row in a table (booktabs \midrule):
+//   table(..., total-rule, strong[Total], strong(money(total)))
+#let total-rule = table.hline(stroke: light-rule + black)
 
 // ---------------------------------------------------------------------------
 // Building blocks
@@ -323,7 +497,7 @@
   let lines = (strong(p.name),) + address.map(row => [#row])
   let state = p.at("state", default: none)
   if state != none {
-    lines.push([#text(fill: muted)[State] #state, code #state-code(state)])
+    lines.push([State #state, code #state-code(state)])
   }
   for (key, label) in (
     ("gstin", "GSTIN"),
@@ -334,7 +508,7 @@
   ) {
     let value = p.at(key, default: none)
     if value != none and value != "" {
-      lines.push([#text(fill: muted, label) #value])
+      lines.push([#label #value])
     }
   }
   block(lines.join(linebreak()))
@@ -359,11 +533,11 @@
     let name = p.at("name", default: none)
     if org != none { [For #org] } else if any-org { hide[For] }
     v(3.2em)
-    line(length: 100%, stroke: 0.5pt + ink)
+    line(length: 100%, stroke: 0.4pt + black)
     v(0.2em, weak: true)
     if name != none { [#name \ ] }
-    text(fill: muted, p.at("role", default: "Authorised signatory"))
-    if p.at("date", default: false) { [\ #text(fill: muted)[Date]] }
+    p.at("role", default: "Authorised signatory")
+    if p.at("date", default: false) { [\ Date] }
   }
   let columns = if parties.len() == 1 { (7cm,) } else { (1fr, 1fr) }
   align(position, grid(
@@ -375,12 +549,13 @@
   ))
 }
 
-// A table header row in bold:
+// A table header row, in the regular weight, with the light rule under it
+// (booktabs \midrule):
 //   table(columns: 2, table-head([Item], [Amount]), ...)
-#let table-head(..cells) = table.header(..cells.pos().map(strong))
+#let table-head(..cells) = table.header(..cells.pos(), table.hline(stroke: light-rule + black))
 
 // A tick drawn with lines, sized to the text and in the text colour. The
-// bundled font has no ✓ glyph, so templates use this instead.
+// font may have no ✓ glyph, so templates use this instead.
 //   Paid #tick
 #let _tick-mark(width, height) = context curve(
   stroke: (paint: text.fill, thickness: 0.09em, cap: "round", join: "round"),
@@ -396,8 +571,7 @@
 #let checkbox(checked: false) = box(
   width: 0.75em,
   height: 0.75em,
-  stroke: 0.06em + muted,
-  radius: 0.1em,
+  stroke: 0.06em + black,
   baseline: 0.05em,
   if checked { pad(0.12em, _tick-mark(0.51em, 0.51em)) },
 )
@@ -408,8 +582,7 @@
 #let note-box(body) = block(
   width: 100%,
   inset: 8pt,
-  radius: 2pt,
-  stroke: 0.5pt + hairline,
+  stroke: 0.4pt + black,
   above: 1.2em,
   body,
 )
@@ -419,11 +592,13 @@
 #let kv-table(pairs) = {
   let pairs = if type(pairs) == dictionary { pairs.pairs() } else { pairs }
   set text(number-width: "tabular")
+  // Ragged right, as a LaTeX tabular column: a wrapped value is not justified.
+  set par(justify: false)
   grid(
     columns: (auto, auto),
     column-gutter: 1.2em,
     row-gutter: 0.6em,
-    ..pairs.map(((label, value)) => (text(fill: muted)[#label], [#value])).flatten()
+    ..pairs.map(((label, value)) => ([#label], [#value])).flatten()
   )
 }
 
@@ -441,7 +616,8 @@
   else { numbering("(i)", levels.last()) }
 }
 
-// A numbered clause: a heading "3. Title", then the body. Inside the body a
+// A numbered clause: a section heading "3  Title" (LaTeX's \section, so
+// a level 1 heading), then the body. Inside the body a
 // numbered list (`+ ...`) becomes sub-clauses 3.1, 3.2, …; a list nested in
 // a sub-clause is numbered (a), (b), …, and one level deeper (i), (ii), ….
 //   #clause[Confidentiality][
@@ -452,7 +628,7 @@
 // counter: headings without numbering (the title, "Schedule", "Signatures")
 // do not move it. Give a clause a `label` to refer to it with clause-ref().
 #let clause(title, body, label: none) = {
-  let h = heading(level: 2, numbering: (..n) => str(n.pos().last()) + ".", title)
+  let h = heading(level: 1, numbering: (..n) => str(n.pos().last()), title)
   if label == none { h } else { [#h#label] }
   set enum(
     full: true,

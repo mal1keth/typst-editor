@@ -110,7 +110,7 @@
 // ---------------------------------------------------------------------------
 // Layout
 
-#show: doc-setup.with(title: "Offer letter", footer-note: legal-note)
+#show: doc-setup.with(title: "Offer letter", footer-note: legal-note, prose: true)
 
 #grid(
   columns: (1fr, auto),
@@ -119,16 +119,16 @@
     show strong: set text(size: 14pt)
     party(company)
   },
-  align(right, heading(level: 1)[Offer letter]),
+  align(right, doc-title[Offer letter]),
 )
 
-#line(length: 100%, stroke: 0.5pt + hairline)
+#line(length: 100%, stroke: 0.4pt + black)
 
 #grid(
   columns: (1fr, auto),
   column-gutter: 2em,
   [
-    #text(fill: muted)[To]
+    #emph[To]
     #party(candidate)
   ],
   kv-table((
@@ -162,7 +162,7 @@ We are pleased to offer you employment with #company.name (the “*Company*”) 
       strong[Gross salary], strong(rupees(gross)), strong(rupees(gross * 12)),
       [Employer’s provident fund contribution], rupees(employer-pf), rupees(employer-pf * 12),
       [Gratuity (provision)], rupees(gratuity), rupees(gratuity * 12),
-      table.hline(stroke: 0.75pt + ink),
+      total-rule,
       strong[Total cost to company], strong(rupees(ctc)), strong(rupees(ctc * 12)),
     )
 
@@ -205,7 +205,7 @@ We look forward to welcoming you to the team.
 #v(1em)
 
 #block(breakable: false)[
-  == Acceptance
+  = Acceptance
 
   I have read this offer and accept it on the terms above. I will join on #box(width: 4.5cm, line(length: 100%, stroke: 0.5pt + ink)).
 

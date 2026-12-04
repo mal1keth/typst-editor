@@ -6,12 +6,14 @@
 # 1. Every <slug>/lib.typ is identical to _shared/lib.typ (sync-lib.sh --check).
 # 2. _shared/test.typ compiles (its asserts test the helpers).
 # 3. Every <slug>/template.json is valid and every <slug>/main.typ (or the
-#    file named by mainFile) compiles with only the app's fonts: the Noto Sans
-#    files in apps/web/public/fonts/typst, system fonts ignored.
+#    file named by mainFile) compiles with only the app's fonts: the fonts
+#    built into Typst plus the files in apps/web/public/fonts/typst, system
+#    fonts ignored.
 # 4. No compile prints a warning (this catches unknown fonts), and every PDF
-#    uses Noto Sans only. Typst does not warn when a glyph is missing from the
-#    chosen font; it falls back to a built-in font instead, so a non-Noto font
-#    in the PDF means a missing glyph (or a font the browser does not have).
+#    uses only the four New Computer Modern text faces (NewCM10 Regular, Bold,
+#    Italic, Bold Italic). Typst does not warn when a glyph is missing from the
+#    chosen font; it falls back to another font instead, so any other font in
+#    the PDF means a missing glyph (or a font the browser does not have).
 # 5. No template (nor _shared) imports a package ("@preview/..." or any "@namespace/").
 #
 # Exits non-zero if anything fails. Set CHECK_OUT=<dir> to keep the PDFs.
@@ -64,7 +66,9 @@ compile() {
   return 0
 }
 
-# check_fonts <pdf> <label>: every font embedded in the PDF is Noto Sans.
+# check_fonts <pdf> <label>: every font embedded in the PDF is a New Computer
+# Modern text face. PDF font names look like "ABCDEF+NewCM10-Bold", the
+# composite font adding "-Identity-H".
 check_fonts() {
   local pdf="$1" label="$2" fonts other
   fonts="$(LC_ALL=C grep -a -o '/BaseFont */[A-Za-z0-9+_-]*' "$pdf" | sed 's|^/BaseFont */||' | sort -u)"
@@ -72,9 +76,9 @@ check_fonts() {
     fail "$label: no fonts found in the PDF"
     return
   fi
-  other="$(grep -v '^[A-Z]\{6\}+NotoSans-' <<<"$fonts" || true)"
+  other="$(grep -Ev '^[A-Z]{6}\+NewCM10-(Regular|Bold|Italic|BoldItalic)(-Identity-H)?$' <<<"$fonts" || true)"
   if [ -n "$other" ]; then
-    fail "$label: uses fonts other than Noto Sans (a glyph is missing from Noto Sans, or another font is named):"
+    fail "$label: uses fonts other than New Computer Modern (a glyph is missing from it, or another font is named):"
     printf '  %s\n' $other >&2
   fi
 }

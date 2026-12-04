@@ -86,16 +86,16 @@
     show strong: set text(size: 14pt)
     party(business)
   },
-  align(right, heading(level: 1)[Payment receipt]),
+  align(right, doc-title[Payment receipt]),
 )
 
-#line(length: 100%, stroke: 0.5pt + hairline)
+#line(length: 100%, stroke: 0.4pt + black)
 
 #grid(
   columns: (1fr, auto),
   column-gutter: 2em,
   [
-    #text(fill: muted)[Received from]
+    #emph[Received from]
     #party(receipt.received-from)
   ],
   kv-table((
@@ -134,11 +134,10 @@ Received with thanks from #strong(receipt.received-from.name) the sum of
   table(
     columns: (auto, auto),
     align: (left, right),
-    stroke: (x, y) => if y > 0 { (top: 0.5pt + hairline) },
     [Invoice amount], money(invoice-total),
     [Received earlier], money(received-before),
     [Received now], money(received-now),
-    table.hline(stroke: 0.75pt + ink),
+    total-rule,
     ..if balance >= 0 {
       (strong[Balance due], strong(money(balance)))
     } else {
@@ -149,7 +148,7 @@ Received with thanks from #strong(receipt.received-from.name) the sum of
 
 #if is-cheque [
   #v(0.4em)
-  #text(fill: muted)[Subject to realisation of the cheque.]
+  #emph[Subject to realisation of the cheque.]
 ]
 
 #v(2em)

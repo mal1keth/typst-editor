@@ -139,19 +139,9 @@
 // ---------------------------------------------------------------------------
 // Layout
 
-#show: doc-setup.with(title: "Leave policy")
+#show: doc-setup.with(title: "Leave policy", prose: true)
 
-#grid(
-  columns: (1fr, auto),
-  column-gutter: 2em,
-  {
-    show strong: set text(size: 14pt)
-    party(company)
-  },
-  align(right, heading(level: 1)[Leave policy]),
-)
-
-#line(length: 100%, stroke: 0.5pt + hairline)
+#title-block([Leave policy], author: party(company))
 
 #grid(
   columns: (1fr, 1fr),

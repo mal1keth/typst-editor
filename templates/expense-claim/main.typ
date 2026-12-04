@@ -83,10 +83,10 @@
     show strong: set text(size: 14pt)
     party(company)
   },
-  align(right, heading(level: 1)[Expense claim]),
+  align(right, doc-title[Expense claim]),
 )
 
-#line(length: 100%, stroke: 0.5pt + hairline)
+#line(length: 100%, stroke: 0.4pt + black)
 
 #grid(
   columns: (1fr, 1fr),
@@ -118,7 +118,7 @@
       row.date,
       row.category,
       row.description,
-      if row.at("bill", default: none) == none { text(fill: muted)[No bill] } else { row.bill },
+      if row.at("bill", default: none) == none { emph[No bill] } else { row.bill },
       money(row.paise),
     ))
     .flatten(),
@@ -130,16 +130,15 @@
   columns: (1fr, auto),
   column-gutter: 2em,
   [
-    #text(fill: muted)[#if net >= 0 [Net payable in words] else [Amount to return in words]] \
+    #emph[#if net >= 0 [Net payable in words] else [Amount to return in words]] \
     #inr-words(calc.abs(net) / 100)
   ],
   table(
     columns: (auto, auto),
     align: (left, right),
-    stroke: (x, y) => if y > 0 { (top: 0.5pt + hairline) },
     [Total expenses], money(total),
     [Less advance taken], money(advance),
-    table.hline(stroke: 0.75pt + ink),
+    total-rule,
     ..if net >= 0 {
       (strong[Net payable to employee], strong(money(net)))
     } else {
@@ -148,7 +147,7 @@
   ),
 )
 
-== Declaration
+= Declaration
 
 I declare that the expenses above were incurred by me on official work for
 the company during the period shown, that the bills listed are genuine, and

@@ -63,11 +63,9 @@
 // ---------------------------------------------------------------------------
 // Layout
 
-#show: doc-setup.with(title: "Mutual non-disclosure agreement", footer-note: legal-note)
+#show: doc-setup.with(title: "Mutual non-disclosure agreement", footer-note: legal-note, prose: true)
 
-#heading(level: 1)[Mutual non-disclosure agreement]
-
-#line(length: 100%, stroke: 0.5pt + hairline)
+#title-block[Mutual non-disclosure agreement]
 
 This mutual non-disclosure agreement (the “*Agreement*”) is made on #agreement.date at #agreement.city between:
 

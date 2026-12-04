@@ -101,19 +101,19 @@
     show strong: set text(size: 14pt)
     party(seller)
   },
-  align(right, heading(level: 1)[Quotation]),
+  align(right, doc-title[Quotation]),
 )
 
-#line(length: 100%, stroke: 0.5pt + hairline)
+#line(length: 100%, stroke: 0.4pt + black)
 
 #grid(
   columns: (1fr, auto),
   column-gutter: 2em,
   [
-    #text(fill: muted)[Quoted to]
+    #emph[Quoted to]
     #party(buyer)
     #if buyer.at("attention", default: none) != none [
-      #text(fill: muted)[Kind attention] #buyer.attention
+      #emph[Kind attention] #buyer.attention
     ]
   ],
   kv-table((
@@ -126,7 +126,7 @@
 
 #if quote.at("subject", default: none) != none [
   #v(0.4em)
-  #text(fill: muted)[Subject] #strong(quote.subject)
+  #emph[Subject] #strong(quote.subject)
 ]
 
 #v(0.6em)
@@ -157,29 +157,28 @@ Thank you for your enquiry. We are pleased to quote as follows.
   columns: (1fr, auto),
   column-gutter: 2em,
   [
-    #text(fill: muted)[Total in words] \
+    #emph[Total in words] \
     #inr-words(grand-total / 100)
   ],
   table(
     columns: (auto, auto),
     align: (left, right),
-    stroke: (x, y) => if y > 0 { (top: 0.5pt + hairline) },
     [Amount before GST], money(taxable-total),
     ..if intra-state {
       ([CGST], money(cgst-total), [SGST], money(sgst-total))
     } else {
       ([IGST], money(igst-total))
     },
-    table.hline(stroke: 0.75pt + ink),
+    total-rule,
     strong[Total], strong(money(grand-total)),
   ),
 )
 
-== Terms
+= Terms
 
 #kv-table(terms)
 
-== Acceptance
+= Acceptance
 
 To accept, sign below and return a copy with your purchase order.
 

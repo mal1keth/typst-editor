@@ -1,4 +1,13 @@
 #import "lib.typ": *
+#show: doc-setup.with(title: "Helper tests", footer-note: legal-note)
+
+// The LaTeX look: a maketitle-style title, Computer Modern 10 pt, justified,
+// black text and rules only.
+#assert.eq(type(title-block[Title]), content)
+#title-block([Helper tests], author: [Acme Traders Pvt Ltd], date: [4 Dec 2026])
+#context assert.eq(text.size, 10pt)
+#context assert.eq(par.justify, true)
+#assert.eq((ink, muted, hairline), (black, black, black))
 #assert.eq(inr(0), "₹0.00")
 #assert.eq(inr(999), "₹999.00")
 #assert.eq(inr(1000), "₹1,000.00")
@@ -93,13 +102,23 @@
 #check-gstin((name: "Walk-in customer", state: "Karnataka", gstin: none))
 #check-gstin((name: "No GSTIN key", state: "Karnataka"))
 #assert.eq(type(table-head([A], [B])), content)
+// A booktabs table: rules above and below the header and at the bottom, a
+// light rule above the total.
+#table(
+  columns: (1fr, auto),
+  align: (left, right),
+  table-head([Item], [Amount]),
+  [Chair], inr(6500),
+  [Desk], inr(4750),
+  total-rule,
+  strong[Total], strong(inr(11250)),
+)
 
 // Drawn glyph-free marks: these render, and check.sh confirms the PDF embeds
-// only Noto Sans.
+// only New Computer Modern.
 #assert.eq(type(tick), content)
 #assert.eq(type(checkbox()), content)
 #assert.eq(type(checkbox(checked: true)), content)
-#set text(font: "Noto Sans")
 Paid #tick \
 #checkbox() Collect PAN card \
 #checkbox(checked: true) Laptop issued \
@@ -120,7 +139,12 @@ Paid #tick \
   + Another sub-clause.
 ]
 #context assert.eq(counter(heading).get().last(), 2)
-#context assert.eq(query(heading.where(level: 2)).filter(h => h.numbering != none).len(), 2)
+#context assert.eq(query(heading.where(level: 1)).filter(h => h.numbering != none).len(), 2)
+// A clause is a section: level 1, numbered "1" as LaTeX does, with no
+// trailing full stop.
+#context assert.eq(query(<first>).first().level, 1)
+#context assert.eq(numbering(query(<first>).first().numbering, 1), "1")
+#context assert.eq(numbering(query(<second>).first().numbering, 1, 2), "2")
 #assert.eq(plural(1, "day"), "1 day")
 #assert.eq(plural(30, "day"), "30 days")
 #assert.eq(plural(0, "month"), "0 months")

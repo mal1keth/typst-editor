@@ -160,19 +160,9 @@
 // ---------------------------------------------------------------------------
 // Layout
 
-#show: doc-setup.with(title: "Employee handbook")
+#show: doc-setup.with(title: "Employee handbook", prose: true)
 
-#grid(
-  columns: (1fr, auto),
-  column-gutter: 2em,
-  {
-    show strong: set text(size: 14pt)
-    party(company)
-  },
-  align(right, heading(level: 1, outlined: false)[Employee handbook]),
-)
-
-#line(length: 100%, stroke: 0.5pt + hairline)
+#title-block([Employee handbook], author: party(company))
 
 #kv-table((
   ("Version", handbook.version),
@@ -186,19 +176,18 @@
   ]
 }
 
-#{
-  show outline: set heading(level: 2)
-  outline(title: [Contents], depth: 2)
-}
+#outline(title: [Contents], depth: 1)
 
 #clause[Welcome][
   Welcome to #company.name. We are glad you are here.
 
   This handbook explains how we work and what we expect of each other. Please read it in your first week, keep it handy, and ask HR at #handbook.hr-email about anything that is not clear. It does not replace your appointment letter: where the two differ, your letter applies.
 
-  #v(0.6em)
-  #company.founder.name \
-  #text(fill: muted, company.founder.role)
+  // A block, so the signature is not indented as a new paragraph.
+  #block(above: 1.2em)[
+    #company.founder.name \
+    #company.founder.role
+  ]
 ]
 
 #clause[About us][
@@ -298,7 +287,7 @@
 #pagebreak(weak: true)
 
 #block(breakable: false)[
-  == Acknowledgement
+  = Acknowledgement
 
   I have received and read the #company.name employee handbook, version #handbook.version, and I agree to follow it. I understand that I can ask HR about anything that is not clear.
 
