@@ -16,7 +16,11 @@ import { allowedOrigin } from "./middleware/same-origin.js";
 
 const app = new Hono();
 
-app.use("*", logger());
+// Docker's HEALTHCHECK hits /api/health every 30s; keep it out of the log.
+const requestLogger = logger();
+app.use("*", (c, next) =>
+  c.req.path === "/api/health" ? next() : requestLogger(c, next)
+);
 app.use(
   "*",
   cors({
