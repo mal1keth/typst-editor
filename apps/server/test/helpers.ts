@@ -3,13 +3,28 @@ import { db, schema } from "../src/db/index.js";
 import { signToken } from "../src/lib/jwt.js";
 import { ensureProjectDir, writeProjectFile } from "../src/lib/storage.js";
 
-export async function createUser(displayName = "User"): Promise<string> {
+export async function createUser(
+  displayName = "User",
+  opts: { authProvider?: string; githubLogin?: string } = {},
+): Promise<string> {
   const id = nanoid();
   await db.insert(schema.users).values({
     id,
-    authProvider: "local",
+    authProvider: opts.authProvider ?? "local",
     authProviderId: id,
     displayName,
+    githubLogin: opts.githubLogin ?? null,
+  });
+  return id;
+}
+
+export async function createGuest(): Promise<string> {
+  const id = nanoid();
+  await db.insert(schema.users).values({
+    id,
+    authProvider: "guest",
+    authProviderId: nanoid(),
+    displayName: "Guest",
   });
   return id;
 }
@@ -17,9 +32,18 @@ export async function createUser(displayName = "User"): Promise<string> {
 export async function createProject(
   ownerId: string,
   files: Record<string, string> = { "main.typ": "= Hello" },
+  opts: Partial<{
+    name: string;
+    isTemplate: boolean;
+    templateSlug: string;
+    templateCategory: string;
+    templateDescription: string;
+    templateOrder: number;
+    templateUpdated: string;
+  }> = {},
 ): Promise<string> {
   const id = nanoid();
-  await db.insert(schema.projects).values({ id, name: "P", ownerId });
+  await db.insert(schema.projects).values({ ...opts, id, name: opts.name ?? "P", ownerId });
   ensureProjectDir(id);
   for (const [path, content] of Object.entries(files)) {
     writeProjectFile(id, path, content);

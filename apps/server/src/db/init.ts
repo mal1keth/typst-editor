@@ -1,3 +1,4 @@
+import type Database from "better-sqlite3";
 import { db } from "./index.js";
 
 /**
@@ -5,7 +6,29 @@ import { db } from "./index.js";
  * Idempotent; called once at server start (and by the test setup).
  */
 export function initDb(): void {
-  const sqlite = (db as any).$client;
+  migrateDb((db as any).$client);
+}
+
+/**
+ * Add a column unless the table already has it. SQLite has no
+ * `ALTER TABLE ... ADD COLUMN IF NOT EXISTS`, so check PRAGMA table_info.
+ */
+export function addColumnIfMissing(
+  sqlite: Database.Database,
+  table: string,
+  column: string,
+  ddl: string,
+): void {
+  const columns = sqlite.prepare(`PRAGMA table_info(${table})`).all() as { name: string }[];
+  if (columns.some((c) => c.name === column)) return;
+  sqlite.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${ddl}`);
+}
+
+/**
+ * Bring any database (fresh or created by an older version) to the current
+ * shape. Additive and idempotent: existing rows are kept.
+ */
+export function migrateDb(sqlite: Database.Database): void {
   sqlite.exec(`
     CREATE TABLE IF NOT EXISTS users (
       id TEXT PRIMARY KEY,
@@ -21,9 +44,6 @@ export function initDb(): void {
       created_at TEXT DEFAULT (datetime('now')),
       updated_at TEXT DEFAULT (datetime('now'))
     );
-
-    -- Add password_hash column if it doesn't exist (migration for existing DBs)
-    -- SQLite doesn't have IF NOT EXISTS for ALTER TABLE, so we handle this in code below
 
     CREATE UNIQUE INDEX IF NOT EXISTS users_provider_idx ON users(auth_provider, auth_provider_id);
 
@@ -99,10 +119,20 @@ export function initDb(): void {
     CREATE INDEX IF NOT EXISTS edit_history_files_idx ON edit_history_files(history_id);
   `);
 
-  // Migration: add password_hash column to existing databases
-  try {
-    sqlite.exec(`ALTER TABLE users ADD COLUMN password_hash TEXT`);
-  } catch {
-    // Column already exists
-  }
+  // Columns added after the first release, for databases created before them.
+  addColumnIfMissing(sqlite, "users", "password_hash", "TEXT");
+  addColumnIfMissing(sqlite, "users", "last_seen_at", "TEXT");
+
+  addColumnIfMissing(sqlite, "projects", "is_template", "INTEGER NOT NULL DEFAULT 0");
+  addColumnIfMissing(sqlite, "projects", "template_slug", "TEXT");
+  addColumnIfMissing(sqlite, "projects", "template_category", "TEXT");
+  addColumnIfMissing(sqlite, "projects", "template_description", "TEXT");
+  addColumnIfMissing(sqlite, "projects", "template_order", "INTEGER");
+  addColumnIfMissing(sqlite, "projects", "template_updated", "TEXT");
+  addColumnIfMissing(sqlite, "projects", "copied_from_template", "TEXT");
+
+  // Indexes on added columns must come after the columns exist.
+  sqlite.exec(
+    `CREATE UNIQUE INDEX IF NOT EXISTS projects_template_slug_idx ON projects(template_slug)`,
+  );
 }
