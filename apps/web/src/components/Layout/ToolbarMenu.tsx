@@ -1,4 +1,5 @@
-import { useEffect, useId, useRef, useState, type ReactNode } from "react";
+import { useId, type ReactNode } from "react";
+import { useDisclosure } from "@/hooks/useDisclosure";
 import { buttonClasses, iconButtonClasses } from "@/components/ui/Button";
 import { cx } from "@/components/ui/cx";
 
@@ -12,54 +13,18 @@ interface Props {
  * and the theme switch. Same pattern as the public nav's theme menu.
  */
 export function ToolbarMenu({ children }: Props) {
-  const [open, setOpen] = useState(false);
+  const { open, toggle, close, rootRef, buttonRef, onBlur } = useDisclosure();
   const panelId = useId();
-  const rootRef = useRef<HTMLDivElement>(null);
-  const buttonRef = useRef<HTMLButtonElement>(null);
-
-  useEffect(() => {
-    if (!open) return;
-    const onPointerDown = (event: PointerEvent) => {
-      if (!rootRef.current?.contains(event.target as Node)) setOpen(false);
-    };
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
-        setOpen(false);
-        buttonRef.current?.focus();
-      }
-    };
-    document.addEventListener("pointerdown", onPointerDown);
-    document.addEventListener("keydown", onKeyDown);
-    return () => {
-      document.removeEventListener("pointerdown", onPointerDown);
-      document.removeEventListener("keydown", onKeyDown);
-    };
-  }, [open]);
-
-  const close = () => {
-    setOpen(false);
-    buttonRef.current?.focus();
-  };
 
   return (
-    <div
-      ref={rootRef}
-      className="relative"
-      onBlur={(event) => {
-        // Close when focus leaves (e.g. tabbing out). A null relatedTarget is
-        // a click on a non-focusable spot such as a radio's label; outside
-        // clicks are handled by the pointerdown listener.
-        const next = event.relatedTarget as Node | null;
-        if (next && !rootRef.current?.contains(next)) setOpen(false);
-      }}
-    >
+    <div ref={rootRef} className="relative" onBlur={onBlur}>
       <button
         ref={buttonRef}
         type="button"
         aria-label="More"
         aria-expanded={open}
         aria-controls={panelId}
-        onClick={() => setOpen((v) => !v)}
+        onClick={toggle}
         className={cx(iconButtonClasses(), open && "bg-ink/[.06]")}
       >
         {/* Three dots. */}

@@ -17,8 +17,11 @@ export function EditorPage() {
   const copiedFromTemplate = useProjectStore(
     (s) => s.currentProject?.id === projectId && !!s.currentProject?.copiedFromTemplate,
   );
+  const projectName = useProjectStore((s) =>
+    s.currentProject?.id === projectId ? s.currentProject?.name ?? null : null,
+  );
 
-  useDocumentTitle("Typst Editor");
+  useDocumentTitle(projectName ? `${projectName} · Typst Editor` : "Typst Editor");
 
   if (loading) return <PageLoading />;
   if (!user || !projectId) {

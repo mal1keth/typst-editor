@@ -1,6 +1,7 @@
-import { useEffect, useId, useRef, useState } from "react";
+import { useId } from "react";
 import { Link } from "react-router";
 import { useAuthStore } from "@/stores/authStore";
+import { useDisclosure } from "@/hooks/useDisclosure";
 import { ThemeSwitch } from "@/components/ui/ThemeSwitch";
 import { Wordmark } from "@/components/ui/Wordmark";
 import { cx } from "@/components/ui/cx";
@@ -26,50 +27,18 @@ const navLink =
 
 /** Theme choice behind a small disclosure button. */
 function ThemeMenu() {
-  const [open, setOpen] = useState(false);
+  const { open, toggle, rootRef, buttonRef, onBlur } = useDisclosure();
   const panelId = useId();
-  const rootRef = useRef<HTMLDivElement>(null);
-  const buttonRef = useRef<HTMLButtonElement>(null);
-
-  useEffect(() => {
-    if (!open) return;
-    const onPointerDown = (event: PointerEvent) => {
-      if (!rootRef.current?.contains(event.target as Node)) setOpen(false);
-    };
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
-        setOpen(false);
-        buttonRef.current?.focus();
-      }
-    };
-    document.addEventListener("pointerdown", onPointerDown);
-    document.addEventListener("keydown", onKeyDown);
-    return () => {
-      document.removeEventListener("pointerdown", onPointerDown);
-      document.removeEventListener("keydown", onKeyDown);
-    };
-  }, [open]);
 
   return (
-    <div
-      ref={rootRef}
-      className="relative"
-      onBlur={(event) => {
-        // Close when focus moves to something outside (e.g. tabbing out). A
-        // null relatedTarget is a click on a non-focusable spot, such as an
-        // option's label; outside clicks are handled by the pointerdown
-        // listener, so closing here would hide the panel before the click lands.
-        const next = event.relatedTarget as Node | null;
-        if (next && !rootRef.current?.contains(next)) setOpen(false);
-      }}
-    >
+    <div ref={rootRef} className="relative" onBlur={onBlur}>
       <button
         ref={buttonRef}
         type="button"
         aria-label="Theme"
         aria-expanded={open}
         aria-controls={panelId}
-        onClick={() => setOpen((v) => !v)}
+        onClick={toggle}
         className={cx(navLink, "w-11 justify-center px-0 sm:px-0", open && "bg-ink/[.06]")}
       >
         {/* Half-filled circle: light / dark. */}

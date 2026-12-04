@@ -11,6 +11,7 @@ import { ShareDialog } from "@/components/Share/ShareDialog";
 import { HistoryView } from "@/components/History/HistoryView";
 import { Toolbar } from "@/components/Layout/Toolbar";
 import { ResizeHandle } from "@/components/Layout/ResizeHandle";
+import { iconButtonClasses } from "@/components/ui/Button";
 import { Notice } from "@/components/ui/Notice";
 import { SegmentedControl } from "@/components/ui/SegmentedControl";
 import { useProjectStore } from "@/stores/projectStore";
@@ -48,11 +49,9 @@ const mobileViews = [
   { value: "preview", label: "Preview" },
 ] as const;
 
-/** Icon-only control in the sidebar: 32 px, 44 px on touch screens. */
-const iconButton =
-  "inline-flex size-8 shrink-0 items-center justify-center rounded-control text-muted hover:bg-ink/[.06] hover:text-ink pointer-coarse:size-11";
-
-const DOC_TOO_LARGE_FALLBACK = "Document too large to sync. Reload the page to reconnect.";
+/** Shown for close code 1009 when the server sent no reason. */
+const DOC_TOO_LARGE_GUEST = "This document is too large to sync. Sign in to store larger documents.";
+const DOC_TOO_LARGE_USER = "This document is too large to sync.";
 
 /** A Notice drawn as a full-width one-line bar under the toolbar. */
 const noticeBar = "shrink-0 rounded-none border-x-0 border-t-0 sm:px-4";
@@ -107,7 +106,8 @@ export function EditorLayout({
   const [presenceUsers, setPresenceUsers] = useState<PresenceUser[]>([]);
   const [exportingPdf, setExportingPdf] = useState(false);
   const [exportError, setExportError] = useState<string | null>(null);
-  // Set when the server closed the document for being too large (code 1009).
+  // The server's reason, possibly "", once it closed the document for being
+  // too large (code 1009); null otherwise.
   const [docTooLarge, setDocTooLarge] = useState<string | null>(null);
   const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const collabRef = useRef<CollabState | null>(null);
@@ -120,10 +120,14 @@ export function EditorLayout({
   const [sidebarCollapsed, setSidebarCollapsed] = useState(
     () => layout === "template" || window.matchMedia(NARROW_QUERY).matches,
   );
-  // A copy of a template is known only once it loads: collapse then.
-  useEffect(() => {
+  // A copy of a template is known only once it loads: collapse then. Done
+  // during render (not in an effect) so the panels never mount, or paint,
+  // with the sidebar open.
+  const [collapsedForLayout, setCollapsedForLayout] = useState(layout);
+  if (collapsedForLayout !== layout) {
+    setCollapsedForLayout(layout);
     if (layout === "template") setSidebarCollapsed(true);
-  }, [layout]);
+  }
   const [compileMode, setCompileMode] = useState<'live' | 'manual'>(() =>
     (localStorage.getItem('typst-compile-mode') as 'live' | 'manual') || 'manual'
   );
@@ -281,8 +285,9 @@ export function EditorLayout({
         setPresenceUsers(users);
       },
       shareToken,
-      // The guest-limit close carries its own reason; ws's frame-size close has none.
-      (reason) => setDocTooLarge(reason || DOC_TOO_LARGE_FALLBACK),
+      // The guest-limit close carries its own reason; ws's frame-size close
+      // has none ("" here; the text is chosen when shown).
+      (reason) => setDocTooLarge(reason),
     );
 
     collabRef.current = collab;
@@ -412,15 +417,6 @@ export function EditorLayout({
     }
   }, [currentProject, projectId, activeFilePath, shareToken, templateSlug]);
 
-  const headerTools: EditorHeaderTools = {
-    exportPdf: handleExportPdf,
-    exportingPdf,
-    canExport: !!artifactContent,
-    errorCount: error ? 1 : 0,
-    showingErrors: showCompilerOutput,
-    toggleErrors: handleToggleCompilerOutput,
-  };
-
   const isGuestOrAnonymous = useAuthStore((s) => !s.user || s.user.isGuest);
   const narrow = useMediaQuery(NARROW_QUERY);
   const [searchParams, setSearchParams] = useSearchParams();
@@ -429,19 +425,42 @@ export function EditorLayout({
     viewParam === "code" || viewParam === "preview"
       ? viewParam
       : layout === "template" ? "preview" : "code";
-  const setMobileView = (view: MobileView) =>
-    setSearchParams(
-      (prev) => {
-        const next = new URLSearchParams(prev);
-        next.set("view", view);
-        return next;
-      },
-      { replace: true },
-    );
+  const setMobileView = useCallback(
+    (view: MobileView) =>
+      setSearchParams(
+        (prev) => {
+          const next = new URLSearchParams(prev);
+          next.set("view", view);
+          return next;
+        },
+        { replace: true },
+      ),
+    [setSearchParams],
+  );
   // Narrow windows hide the other pane with CSS rather than unmounting it:
   // the code editor keeps its state and the panel group keeps its panels.
   const hideCode = narrow && mobileView !== "code";
   const hidePreview = narrow && mobileView !== "preview";
+
+  // The Errors button. On phones the output panel lives in the code pane, so
+  // show that pane (and the panel) instead of toggling something hidden.
+  const handleErrorsButton = useCallback(() => {
+    if (narrow && (mobileView !== "code" || !showCompilerOutput)) {
+      setMobileView("code");
+      setShowCompilerOutput(true);
+      return;
+    }
+    handleToggleCompilerOutput();
+  }, [narrow, mobileView, showCompilerOutput, setMobileView, handleToggleCompilerOutput]);
+
+  const headerTools: EditorHeaderTools = {
+    exportPdf: handleExportPdf,
+    exportingPdf,
+    canExport: !!artifactContent,
+    errorCount: error ? 1 : 0,
+    showingErrors: showCompilerOutput,
+    toggleErrors: handleErrorsButton,
+  };
 
   if (loadingProject || !currentProject) {
     if (header) {
@@ -462,6 +481,11 @@ export function EditorLayout({
   }
 
   const isTemplateLayout = layout === "template";
+  // Default panel sizes (used until the user resizes) add up to 100 % in
+  // every combination of panels, so the library never has to normalise.
+  const sidebarSize = 15;
+  const mainSize = sidebarCollapsed ? 100 : 100 - sidebarSize;
+  const editorSize = mainSize * (isTemplateLayout ? 0.4 : 0.5);
 
   return (
     <div className="flex h-screen flex-col bg-ground text-ink">
@@ -482,7 +506,7 @@ export function EditorLayout({
         onExportPdf={handleExportPdf}
         exportingPdf={exportingPdf}
         onGitHub={handleToggleGitHub}
-        onCompilerOutput={handleToggleCompilerOutput}
+        onCompilerOutput={handleErrorsButton}
         onCompileModeChange={setCompileMode}
         onCompile={triggerCompile}
         onHistory={!readOnly ? handleToggleHistory : undefined}
@@ -494,9 +518,9 @@ export function EditorLayout({
           Public template. Edits go live for everyone who opens it from now on.
         </Notice>
       )}
-      {docTooLarge && (
+      {docTooLarge !== null && (
         <Notice tone="warning" className={noticeBar}>
-          {docTooLarge}
+          {docTooLarge || (isGuestOrAnonymous ? DOC_TOO_LARGE_GUEST : DOC_TOO_LARGE_USER)}
           {isGuestOrAnonymous && (
             <>
               {" "}
@@ -540,7 +564,7 @@ export function EditorLayout({
         {/* Sidebar */}
         {!sidebarCollapsed && (
           <>
-            <Panel id="sidebar" order={1} defaultSize={15} minSize={10} maxSize={30}>
+            <Panel id="sidebar" order={1} defaultSize={sidebarSize} minSize={10} maxSize={30}>
               <div className="flex h-full flex-col bg-ground">
                 <div className="flex-1 overflow-hidden">
                   {showGitHub && !readOnly ? (
@@ -644,7 +668,7 @@ export function EditorLayout({
                   </div>
                   <button
                     onClick={() => setSidebarCollapsed(true)}
-                    className={iconButton}
+                    className={iconButtonClasses()}
                     aria-label="Collapse sidebar"
                     title="Collapse sidebar"
                   >
@@ -663,7 +687,7 @@ export function EditorLayout({
           <div className="flex shrink-0 flex-col items-center border-r border-hairline bg-ground py-1">
             <button
               onClick={() => setSidebarCollapsed(false)}
-              className={iconButton}
+              className={iconButtonClasses()}
               aria-label="Expand sidebar"
               title="Expand sidebar"
             >
@@ -676,7 +700,7 @@ export function EditorLayout({
 
         {/* Main content area: History view OR Editor + Preview */}
         {showHistory ? (
-          <Panel id="history-view" order={2} defaultSize={85}>
+          <Panel id="history-view" order={2} defaultSize={mainSize}>
             <HistoryView
               projectId={projectId}
               selectedFile={historySelectedFile}
@@ -690,7 +714,7 @@ export function EditorLayout({
             <Panel
               id="editor"
               order={2}
-              defaultSize={isTemplateLayout ? 40 : 42}
+              defaultSize={editorSize}
               minSize={20}
               className={hideCode ? "hidden" : undefined}
             >
@@ -726,7 +750,7 @@ export function EditorLayout({
             <Panel
               id="preview"
               order={3}
-              defaultSize={isTemplateLayout ? 60 : 42}
+              defaultSize={mainSize - editorSize}
               minSize={20}
               className={hidePreview ? "hidden" : undefined}
             >
@@ -740,7 +764,7 @@ export function EditorLayout({
             </Panel>
           </>
         ) : (
-          <Panel id="editor" order={2} defaultSize={85}>
+          <Panel id="editor" order={2} defaultSize={mainSize}>
             <div className="flex h-full items-center justify-center bg-surface text-[13px] text-subtle">
               Select a file to edit
             </div>

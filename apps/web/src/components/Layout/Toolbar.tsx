@@ -75,6 +75,8 @@ export const Toolbar = memo(function Toolbar({
   const isGuest = useAuthStore((s) => !!s.user?.isGuest);
   const backLabel = readOnly || isShared ? "Back" : isGuest ? "Your documents" : "Projects";
   const showHistory = !!onHistory && !isShared;
+  // Guests cannot share or use GitHub (the server refuses both).
+  const showShareAndGitHub = !isShared && !isGuest;
   const status = autoPullStatus ?? (compiling ? "Compiling…" : "");
 
   const githubLabel = (
@@ -157,7 +159,7 @@ export const Toolbar = memo(function Toolbar({
               History
             </Button>
           )}
-          {!isShared && (
+          {showShareAndGitHub && (
             <>
               <Button
                 variant="ghost"
@@ -219,7 +221,7 @@ export const Toolbar = memo(function Toolbar({
                     History
                   </button>
                 )}
-                {!isShared && (
+                {showShareAndGitHub && (
                   <>
                     <button
                       type="button"

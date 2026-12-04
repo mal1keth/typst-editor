@@ -1,5 +1,6 @@
 import { useState, useRef, useEffect, memo, useMemo } from "react";
 import type { FileEntry } from "@/lib/api";
+import { iconButtonClasses } from "@/components/ui/Button";
 
 interface Props {
   files: FileEntry[];
@@ -73,8 +74,7 @@ function NewFileIcon() {
   );
 }
 
-const iconButton =
-  "inline-flex size-8 items-center justify-center rounded-control text-muted hover:bg-ink/[.06] hover:text-ink pointer-coarse:size-11";
+
 
 // Context menu component
 function ContextMenu({
@@ -258,7 +258,7 @@ function FileTreeNode({
       </button>
       {isModified && (
         <span
-          className="ml-1 shrink-0 font-mono text-[12px] leading-none text-warning"
+          className="ml-1 shrink-0 font-mono text-[13px] leading-none text-warning"
           title="Modified (unsaved changes)"
         >
           <span aria-hidden="true">M</span>
@@ -374,7 +374,7 @@ export const FileTree = memo(function FileTree({
               }
               aria-label="New folder"
               aria-pressed={showInput === "folder"}
-              className={`${iconButton} ${showInput === "folder" ? "bg-ink/[.08] text-ink" : ""}`}
+              className={`${iconButtonClasses()} ${showInput === "folder" ? "bg-ink/[.08] text-ink" : ""}`}
               title="New folder"
             >
               <NewFolderIcon />
@@ -383,7 +383,7 @@ export const FileTree = memo(function FileTree({
               onClick={() => setShowInput(showInput === "file" ? false : "file")}
               aria-label="New file"
               aria-pressed={showInput === "file"}
-              className={`${iconButton} ${showInput === "file" ? "bg-ink/[.08] text-ink" : ""}`}
+              className={`${iconButtonClasses()} ${showInput === "file" ? "bg-ink/[.08] text-ink" : ""}`}
               title="New file"
             >
               <NewFileIcon />

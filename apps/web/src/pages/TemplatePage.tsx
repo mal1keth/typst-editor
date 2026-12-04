@@ -70,8 +70,10 @@ function TemplateHeader({ template, tools, copying, copyError, onUse }: HeaderPr
             </div>
           </div>
           <div className="flex flex-wrap items-center gap-3">
-            {tools.errorCount > 0 && (
+            {/* Stays while its panel is open, so focus is not lost when the count drops to 0. */}
+            {(tools.errorCount > 0 || tools.showingErrors) && (
               <ErrorsButton
+                size="lg"
                 count={tools.errorCount}
                 showing={tools.showingErrors}
                 onToggle={tools.toggleErrors}

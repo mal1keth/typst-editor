@@ -33,6 +33,10 @@ export function setupCollaboration(
 ): CollabState {
   const doc = new Y.Doc();
   const ytext = doc.getText("content");
+  // Set by destroy(): a destroyed collaboration never reconnects or calls
+  // back, or a late sync could push this file's text into another file.
+  let destroyed = false;
+  let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
 
   const state: CollabState = {
     doc,
@@ -41,6 +45,11 @@ export function setupCollaboration(
     connected: false,
     peerCount: 0,
     destroy: () => {
+      destroyed = true;
+      if (reconnectTimer) {
+        clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+      }
       if (state.ws) {
         state.ws.close();
         state.ws = null;
@@ -60,15 +69,18 @@ export function setupCollaboration(
     : baseUrl;
 
   function connect() {
+    if (destroyed) return;
     const ws = new WebSocket(wsUrl);
     state.ws = ws;
 
     ws.onopen = () => {
+      if (destroyed) return;
       state.connected = true;
       onConnectionChange(true, state.peerCount);
     };
 
     ws.onmessage = (event) => {
+      if (destroyed) return;
       try {
         const msg = JSON.parse(event.data);
 
@@ -93,6 +105,7 @@ export function setupCollaboration(
     };
 
     ws.onclose = (event) => {
+      if (destroyed) return;
       state.connected = false;
       state.ws = null;
       onConnectionChange(false, 0);
@@ -108,8 +121,9 @@ export function setupCollaboration(
       }
 
       // Reconnect after 2s
-      setTimeout(() => {
-        if (!state.ws) connect();
+      reconnectTimer = setTimeout(() => {
+        reconnectTimer = null;
+        if (!destroyed && !state.ws) connect();
       }, 2000);
     };
 
