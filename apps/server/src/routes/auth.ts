@@ -7,6 +7,7 @@ import { timingSafeEqual } from "node:crypto";
 import { signToken, signConnectToken, verifyConnectToken } from "../lib/jwt.js";
 import { setAuthCookie } from "../lib/auth-cookie.js";
 import { issueGuestSession } from "../lib/guest.js";
+import { handOverTemplates } from "../lib/templates.js";
 import { requireAuth } from "../middleware/auth.js";
 import { forbidGuest } from "../middleware/guest.js";
 import {
@@ -276,6 +277,21 @@ auth.get("/connect-github", requireAuth, forbidGuest, async (c) => {
   return c.redirect(`https://github.com/login/oauth/authorize?${params}`);
 });
 
+/**
+ * When the configured template owner signs in with GitHub, templates still
+ * held by the system user move to them. A failure here never blocks sign-in.
+ */
+async function handOverTemplatesIfOwner(userId: string, githubLogin: string): Promise<void> {
+  const ownerLogin = process.env.TEMPLATE_OWNER_GITHUB_LOGIN;
+  if (!ownerLogin || githubLogin !== ownerLogin) return;
+  try {
+    const moved = await handOverTemplates(userId);
+    if (moved > 0) console.log(`Templates: handed ${moved} template(s) to ${githubLogin}`);
+  } catch (err) {
+    console.error("Templates: hand-over failed", err);
+  }
+}
+
 auth.get("/github/callback", async (c) => {
   const code = c.req.query("code");
   const state = c.req.query("state");
@@ -376,6 +392,8 @@ auth.get("/github/callback", async (c) => {
       })
       .where(eq(schema.users.id, connectUserId));
 
+    await handOverTemplatesIfOwner(connectUserId, githubUser.login);
+
     const jwt = await signToken({
       userId: connectUserId,
       githubLogin: githubUser.login,
@@ -395,6 +413,8 @@ auth.get("/github/callback", async (c) => {
     avatarUrl: githubUser.avatar_url,
     githubAccessToken: tokenData.access_token,
   });
+
+  await handOverTemplatesIfOwner(userId, githubUser.login);
 
   const jwt = await signToken({ userId, githubLogin: githubUser.login });
   setAuthCookie(c, jwt);

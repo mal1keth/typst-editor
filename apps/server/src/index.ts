@@ -1,10 +1,22 @@
 import { serve } from "@hono/node-server";
 import app, { setupStaticServing } from "./app.js";
 import { initDb } from "./db/init.js";
+import { seedTemplates } from "./lib/templates.js";
 import { createYjsWebSocket } from "./ws/yjs-route.js";
 
 // Create tables if they don't exist
 initDb();
+
+// Create template projects from templates/ that are not in the DB yet.
+// A failure only logs: the editor must start without templates.
+try {
+  const seeded = await seedTemplates();
+  console.log(
+    `Templates: ${seeded.created.length} created, ${seeded.skipped.length} already present, ${seeded.invalid.length} invalid`
+  );
+} catch (err) {
+  console.error("Templates: seeding failed", err);
+}
 
 // WebSocket setup: authorized Yjs route with an incoming message size cap
 const { injectWebSocket } = createYjsWebSocket(app);

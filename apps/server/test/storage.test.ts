@@ -11,6 +11,8 @@ import {
   listProjectFiles,
   ensureProjectDir,
   createProjectDirectory,
+  copyProjectDir,
+  readProjectFileBinary,
 } from "../src/lib/storage.js";
 
 const projectsDir = () => join(process.env.DATA_DIR!, "projects");
@@ -104,5 +106,46 @@ describe("storage functions use the helper", () => {
     expect(existsSync(join(projectsDir(), id, "chapters", "one"))).toBe(true);
     expect(() => createProjectDirectory(id, "../../evil")).toThrow(InvalidPathError);
     expect(existsSync(join(process.env.DATA_DIR!, "evil"))).toBe(false);
+  });
+});
+
+describe("copyProjectDir", () => {
+  it("copies every file and directory byte-exact", () => {
+    const from = nanoid();
+    const to = nanoid();
+    const bytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0xff, 0xfe, 0x0a]);
+    writeProjectFile(from, "main.typ", "= Hi");
+    writeProjectFile(from, "img/logo.png", bytes);
+    createProjectDirectory(from, "empty");
+
+    copyProjectDir(from, to);
+
+    expect(readProjectFile(to, "main.typ")).toBe("= Hi");
+    expect(Buffer.compare(readProjectFileBinary(to, "img/logo.png")!, bytes)).toBe(0);
+    expect(listProjectFiles(to).map((f) => [f.path, f.isDirectory]).sort()).toEqual(
+      listProjectFiles(from).map((f) => [f.path, f.isDirectory]).sort(),
+    );
+    // The copy is independent of the source.
+    writeProjectFile(to, "main.typ", "= Changed");
+    expect(readProjectFile(from, "main.typ")).toBe("= Hi");
+  });
+
+  it("refuses an existing target and leaves it untouched", () => {
+    const from = nanoid();
+    const to = nanoid();
+    writeProjectFile(from, "main.typ", "source");
+    writeProjectFile(to, "main.typ", "target");
+    expect(() => copyProjectDir(from, to)).toThrow();
+    expect(readProjectFile(to, "main.typ")).toBe("target");
+  });
+
+  it("refuses a missing source and unsafe IDs", () => {
+    const to = nanoid();
+    expect(() => copyProjectDir(nanoid(), to)).toThrow();
+    expect(existsSync(join(projectsDir(), to))).toBe(false);
+    expect(() => copyProjectDir("..", nanoid())).toThrow(InvalidPathError);
+    const from = nanoid();
+    ensureProjectDir(from);
+    expect(() => copyProjectDir(from, "../escaped")).toThrow(InvalidPathError);
   });
 });

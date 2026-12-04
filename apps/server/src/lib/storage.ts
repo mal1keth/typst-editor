@@ -1,4 +1,4 @@
-import { mkdirSync, writeFileSync, readFileSync, unlinkSync, existsSync, readdirSync, statSync, rmSync } from "fs";
+import { mkdirSync, writeFileSync, readFileSync, unlinkSync, existsSync, readdirSync, statSync, rmSync, cpSync } from "fs";
 import { join, dirname, resolve, sep } from "path";
 import { fileURLToPath } from "url";
 
@@ -134,6 +134,23 @@ export function deleteProjectDir(projectId: string): void {
   if (existsSync(dir)) {
     rmSync(dir, { recursive: true });
   }
+}
+
+/**
+ * Copy a project's whole directory tree to a new project ID, byte for byte.
+ * The source must exist and the target must not: this never merges into or
+ * overwrites an existing project.
+ */
+export function copyProjectDir(fromId: string, toId: string): void {
+  const from = resolveProjectPath(fromId);
+  const to = resolveProjectPath(toId);
+  if (!existsSync(from)) {
+    throw new Error(`Project directory ${fromId} does not exist`);
+  }
+  if (existsSync(to)) {
+    throw new Error(`Project directory ${toId} already exists`);
+  }
+  cpSync(from, to, { recursive: true, errorOnExist: true, force: false });
 }
 
 export interface FileEntry {
