@@ -1,0 +1,7 @@
+{
+  "name": "Quotation",
+  "category": "accounting",
+  "description": "Price quote with HSN/SAC, GST shown separately, terms and an acceptance line.",
+  "order": 2,
+  "updated": "2026-12"
+}

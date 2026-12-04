@@ -1,0 +1,7 @@
+{
+  "name": "Expense claim",
+  "category": "accounting",
+  "description": "Employee expense reimbursement with bills, advance, net payable and approval.",
+  "order": 4,
+  "updated": "2026-12"
+}
