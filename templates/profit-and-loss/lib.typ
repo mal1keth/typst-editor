@@ -348,13 +348,16 @@
 //   )
 // `org` prints as "For <org>"; `role` defaults to "Authorised signatory";
 // `date: true` adds a date line. A single block is 7 cm wide;
-// `position: right` puts it on the right.
+// `position: right` puts it on the right. When some parties have an `org`
+// and others do not (a company and an individual), the others keep a blank
+// line in its place so the signature lines stay level.
 #let sign-block(position: left, ..parties) = {
   let parties = parties.pos().map(p => if type(p) == str { (role: p) } else { p })
+  let any-org = parties.any(p => p.at("org", default: none) != none)
   let one(p) = {
     let org = p.at("org", default: none)
     let name = p.at("name", default: none)
-    if org != none { [For #org] }
+    if org != none { [For #org] } else if any-org { hide[For] }
     v(3.2em)
     line(length: 100%, stroke: 0.5pt + ink)
     v(0.2em, weak: true)
@@ -411,3 +414,59 @@
     ..pairs.map(((label, value)) => (text(fill: muted)[#label], [#value])).flatten()
   )
 }
+
+// ---------------------------------------------------------------------------
+// Numbered clauses (agreements, letters and policies)
+
+// The label of a sub-clause, from the clause number and the list levels:
+//   sub-clause-label(3, 2)       -> "3.2"
+//   sub-clause-label(3, 2, 1)    -> "(a)"
+//   sub-clause-label(3, 2, 1, 4) -> "(iv)"
+#let sub-clause-label(clause, ..levels) = {
+  let levels = levels.pos()
+  if levels.len() == 1 { str(clause) + "." + str(levels.first()) }
+  else if levels.len() == 2 { numbering("(a)", levels.last()) }
+  else { numbering("(i)", levels.last()) }
+}
+
+// A numbered clause: a heading "3. Title", then the body. Inside the body a
+// numbered list (`+ ...`) becomes sub-clauses 3.1, 3.2, …; a list nested in
+// a sub-clause is numbered (a), (b), …, and one level deeper (i), (ii), ….
+//   #clause[Confidentiality][
+//     + Each party keeps the other’s information confidential.
+//     + This clause survives the end of the agreement.
+//   ]
+// Clauses are numbered 1, 2, 3, … through the document, by the heading
+// counter: headings without numbering (the title, "Schedule", "Signatures")
+// do not move it. Give a clause a `label` to refer to it with clause-ref().
+#let clause(title, body, label: none) = {
+  let h = heading(level: 2, numbering: (..n) => str(n.pos().last()) + ".", title)
+  if label == none { h } else { [#h#label] }
+  set enum(
+    full: true,
+    indent: 0pt,
+    body-indent: 0.7em,
+    spacing: 0.75em,
+    numbering: (..levels) => context sub-clause-label(counter(heading).get().last(), ..levels),
+  )
+  body
+}
+
+// "clause 9", for the clause given that label, so references stay right
+// when clauses are added or removed:
+//   #clause(label: <disputes>)[Dispute resolution][...]
+//   Subject to #clause-ref(<disputes>), the courts at Mumbai ...
+// Stops with a readable message if no clause has the label (for example
+// after the clause was deleted but a reference to it was not).
+#let clause-ref(label) = context {
+  let found = query(label)
+  assert(
+    found.len() > 0,
+    message: "no clause has the label " + repr(label) + "; delete the reference to it or put the clause back",
+  )
+  "clause " + str(counter(heading).at(found.first().location()).last())
+}
+
+// A count with its unit, in the plural when it is not 1:
+//   plural(1, "day") -> "1 day"     plural(30, "day") -> "30 days"
+#let plural(n, unit) = str(n) + " " + unit + if n == 1 { "" } else { "s" }

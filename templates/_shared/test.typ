@@ -104,3 +104,28 @@ Paid #tick \
 #checkbox() Collect PAN card \
 #checkbox(checked: true) Laptop issued \
 #text(size: 16pt)[#checkbox(checked: true) Large #tick]
+
+// Numbered clauses.
+#assert.eq(sub-clause-label(3, 2), "3.2")
+#assert.eq(sub-clause-label(12, 10), "12.10")
+#assert.eq(sub-clause-label(3, 2, 1), "(a)")
+#assert.eq(sub-clause-label(3, 2, 3), "(c)")
+#assert.eq(sub-clause-label(3, 2, 1, 4), "(iv)")
+= Unnumbered title
+#clause[First][Body of the first clause.]
+== Unnumbered heading
+#clause(label: <second>)[Second][
+  + A sub-clause.
+    + A nested item.
+  + Another sub-clause.
+]
+#context assert.eq(counter(heading).get().last(), 2)
+#context assert.eq(query(heading.where(level: 2)).filter(h => h.numbering != none).len(), 2)
+#assert.eq(plural(1, "day"), "1 day")
+#assert.eq(plural(30, "day"), "30 days")
+#assert.eq(plural(0, "month"), "0 months")
+Refers to #clause-ref(<second>).
+#context assert.eq(query(<second>).first().func(), heading)
+// A company and an individual: the individual keeps a blank "For" line.
+#assert.eq(type(sign-block((org: "Acme", name: "Ravi Kumar"), (name: "Priya Sharma", role: "Consultant"))), content)
+#sign-block((org: "Acme", name: "Ravi Kumar"), (name: "Priya Sharma", role: "Consultant"))
