@@ -4,7 +4,6 @@ import {
   type Project,
   type ProjectWithFiles,
   type ProjectWithRole,
-  type FileEntry,
 } from "@/lib/api";
 
 interface ProjectState {

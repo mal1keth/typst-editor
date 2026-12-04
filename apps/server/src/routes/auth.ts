@@ -27,8 +27,6 @@ import {
 
 const GITHUB_CLIENT_ID = process.env.GITHUB_CLIENT_ID || "";
 const GITHUB_CLIENT_SECRET = process.env.GITHUB_CLIENT_SECRET || "";
-const GOOGLE_CLIENT_ID = process.env.GOOGLE_CLIENT_ID || "";
-const GOOGLE_CLIENT_SECRET = process.env.GOOGLE_CLIENT_SECRET || "";
 const BASE_URL = process.env.BASE_URL || "http://localhost:5173";
 
 const auth = new Hono();
@@ -226,7 +224,7 @@ const CONNECT_COOKIE = "connect_github";
 const LEGACY_CONNECT_COOKIE = "connect_github_user_id";
 const OAUTH_COOKIE_MAX_AGE = 600;
 
-function setOAuthCookie(c: any, name: string, value: string) {
+function setOAuthCookie(c: Context, name: string, value: string) {
   setCookie(c, name, value, {
     httpOnly: true,
     secure: process.env.NODE_ENV === "production",
@@ -236,7 +234,7 @@ function setOAuthCookie(c: any, name: string, value: string) {
   });
 }
 
-function clearOAuthCookies(c: any) {
+function clearOAuthCookies(c: Context) {
   deleteCookie(c, OAUTH_STATE_COOKIE, { path: "/" });
   deleteCookie(c, CONNECT_COOKIE, { path: "/" });
   deleteCookie(c, LEGACY_CONNECT_COOKIE, { path: "/" });

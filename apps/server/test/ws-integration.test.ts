@@ -20,22 +20,28 @@ import {
 
 const CONTENT = "= Hello\n\nSecret project content.";
 
+/** A JSON message from the server: `sync` / `update` carry an encoded Y update. */
+interface ServerMessage {
+  type: string;
+  data: number[];
+}
+
 interface Conn {
   ws: WebSocket;
-  messages: any[];
+  messages: ServerMessage[];
   /** Resolves on close. code = WS close code (1006 if the upgrade was refused). */
   closed: Promise<{ code: number; refused: boolean }>;
-  firstMessage: Promise<any>;
+  firstMessage: Promise<ServerMessage>;
 }
 
 function connect(port: number, path: string, cookie?: string): Conn {
   const ws = new WebSocket(`ws://127.0.0.1:${port}${path}`, {
     headers: cookie ? { Cookie: cookie } : {},
   });
-  const messages: any[] = [];
+  const messages: ServerMessage[] = [];
   let opened = false;
-  let resolveFirst!: (m: any) => void;
-  const firstMessage = new Promise<any>((r) => (resolveFirst = r));
+  let resolveFirst!: (m: ServerMessage) => void;
+  const firstMessage = new Promise<ServerMessage>((r) => (resolveFirst = r));
   ws.on("open", () => (opened = true));
   ws.on("message", (data) => {
     const msg = JSON.parse(String(data));
@@ -64,7 +70,9 @@ function docText(update: number[]): string {
   return d.getText("content").toString();
 }
 
-async function startServer(configure: (app: Hono) => { injectWebSocket: (s: any) => void }) {
+async function startServer(
+  configure: (app: Hono) => { injectWebSocket: (s: ServerType) => void },
+) {
   const app = new Hono();
   const { injectWebSocket } = configure(app);
   let server!: ServerType;

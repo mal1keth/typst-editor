@@ -1,7 +1,7 @@
 import { Hono } from "hono";
 import { nanoid } from "nanoid";
 import { db, schema } from "../db/index.js";
-import { eq, or, and, desc, sql, inArray } from "drizzle-orm";
+import { eq, or, and, sql, inArray } from "drizzle-orm";
 import { requireAuth } from "../middleware/auth.js";
 import { requireProjectAccess } from "../middleware/permissions.js";
 import {
@@ -35,6 +35,7 @@ import {
 // Name as a Typst string literal: \ and " escaped, other control characters
 // written as \u{..}, so it cannot end the string or run markup.
 function typstString(text: string): string {
+  // eslint-disable-next-line no-control-regex -- matching control characters is the point
   const escaped = text.replace(/[\\"\u0000-\u001f\u007f\u2028\u2029]/g, (c) => {
     if (c === "\\" || c === '"') return `\\${c}`;
     return `\\u{${c.charCodeAt(0).toString(16)}}`;
@@ -571,6 +572,38 @@ projects.get(
 
 // ── Edit History endpoints ──────────────────────────
 
+// Raw rows of the history queries below, with SQLite's snake_case column names.
+interface HistoryGroupRow {
+  group_id: string;
+  user_id: string | null;
+  source: string;
+  summary: string | null;
+  first_edit_at: string | null;
+  last_edit_at: string | null;
+  display_name: string | null;
+  avatar_url: string | null;
+}
+
+interface HistoryChangedFileRow {
+  file_path: string;
+  diff_type: string;
+}
+
+interface HistoryDiffRow extends HistoryChangedFileRow {
+  unified_diff: string | null;
+}
+
+interface FileHistoryRow {
+  group_id: string;
+  user_id: string | null;
+  source: string;
+  created_at: string | null;
+  diff_type: string;
+  unified_diff: string | null;
+  display_name: string | null;
+  avatar_url: string | null;
+}
+
 // List edit history (grouped by group_id)
 projects.get(
   "/:projectId/history",
@@ -581,7 +614,7 @@ projects.get(
     const offset = parseInt(c.req.query("offset") || "0");
 
     // Get distinct groups with their latest entry
-    const rows = await db.all<any>(sql`
+    const rows = await db.all<HistoryGroupRow>(sql`
       SELECT
         h.group_id,
         h.user_id,
@@ -601,8 +634,8 @@ projects.get(
 
     // Get changed files for each group
     const groups = await Promise.all(
-      rows.map(async (row: any) => {
-        const files = await db.all<any>(sql`
+      rows.map(async (row) => {
+        const files = await db.all<HistoryChangedFileRow>(sql`
           SELECT DISTINCT ehf.file_path, ehf.diff_type
           FROM edit_history_files ehf
           INNER JOIN edit_history eh ON ehf.history_id = eh.id
@@ -616,7 +649,7 @@ projects.get(
           avatarUrl: row.avatar_url,
           source: row.source,
           summary: row.summary,
-          changedFiles: files.map((f: any) => ({
+          changedFiles: files.map((f) => ({
             path: f.file_path,
             diffType: f.diff_type,
           })),
@@ -640,7 +673,7 @@ projects.get(
 
     // Get the latest diff per file path within the group
     // (multiple persist cycles may create duplicate entries for the same file)
-    const entries = await db.all<any>(sql`
+    const entries = await db.all<HistoryDiffRow>(sql`
       SELECT ehf.file_path, ehf.diff_type, ehf.unified_diff
       FROM edit_history_files ehf
       INNER JOIN edit_history eh ON ehf.history_id = eh.id
@@ -658,7 +691,7 @@ projects.get(
 
     return c.json({
       groupId,
-      entries: entries.map((e: any) => ({
+      entries: entries.map((e) => ({
         filePath: e.file_path,
         diffType: e.diff_type,
         unifiedDiff: e.unified_diff,
@@ -678,7 +711,7 @@ projects.get(
     );
     const limit = Math.min(parseInt(c.req.query("limit") || "20"), 100);
 
-    const rows = await db.all<any>(sql`
+    const rows = await db.all<FileHistoryRow>(sql`
       SELECT
         eh.group_id,
         eh.user_id,
@@ -698,7 +731,7 @@ projects.get(
     `);
 
     return c.json(
-      rows.map((r: any) => ({
+      rows.map((r) => ({
         groupId: r.group_id,
         userId: r.user_id,
         displayName: r.display_name || "Unknown",

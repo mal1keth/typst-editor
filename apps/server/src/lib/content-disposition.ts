@@ -9,6 +9,7 @@
 export function contentDisposition(fileName: string): string {
   const ascii =
     fileName
+      // eslint-disable-next-line no-control-regex -- stripping control characters is the point
       .replace(/[\x00-\x1f\x7f"\\]/g, "")
       .replace(/[^\x20-\x7e]/g, "_")
       .trim() || "download";
