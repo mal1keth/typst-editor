@@ -70,6 +70,11 @@
 
 // ---------------------------------------------------------------------------
 // Salary: monthly amounts in whole rupees
+//
+// Under the labour codes’ definition of “wages”, allowances beyond about
+// half of total pay can be counted as wages, which changes the provident
+// fund and gratuity base. Confirm the salary split and both rates below
+// with your accountant or payroll provider.
 
 #let salary = (
   basic: 40000,
@@ -175,7 +180,7 @@ We are pleased to offer you employment with #company.name (the “*Company*”) 
 
 #clause[Confidentiality and intellectual property][
   + During and after your employment, you must keep confidential all non-public information about the Company, its customers, suppliers and staff, and use it only for your work.
-  + Work you create in the course of your employment, and all intellectual property rights in it, belongs to the Company. You will sign any document needed to confirm this.
+  + Work you create in the course of your employment, and all intellectual property rights in it, belong to the Company. You will sign any document needed to confirm this.
 ]
 
 #clause[Background verification and joining][

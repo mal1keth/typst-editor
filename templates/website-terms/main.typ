@@ -92,7 +92,7 @@
 ]
 
 #clause[Who may use the Website][
-  + You may use the Website only if you can form a binding contract under Indian law. If you are under 18, you may use it only with the involvement and consent of a parent or lawful guardian, who accepts these Terms for you.
+  + You may use the Website only if you are 18 or older and can form a binding contract under Indian law. If you are under 18, you may use it only if a parent or lawful guardian agrees to these Terms for you and supervises your use.
   + If you use the Website for a business, you confirm that you are authorised to accept these Terms for that business, and “you” includes the business.
 ]
 
@@ -178,7 +178,7 @@
 
 #clause[Governing law and jurisdiction][
   + These Terms are governed by the laws of India. The courts at #terms.city have exclusive jurisdiction over any dispute arising out of or in connection with them or the Website. This does not affect any right you have under consumer protection law to bring a complaint before a consumer commission.
-  + If any part of these Terms is held invalid or unenforceable, the rest of them continues in force. If we do not enforce a right under these Terms straight away, we have not given it up.
+  + If any part of these Terms is held invalid or unenforceable, the rest of them continue in force. If we do not enforce a right under these Terms straight away, we have not given it up.
 ]
 
 #clause[Contact us][

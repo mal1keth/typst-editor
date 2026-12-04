@@ -61,12 +61,13 @@
 )
 
 // ---------------------------------------------------------------------------
-// What you collect: (category, examples)
+// What you collect: (category, examples). The bracketed sentences describe
+// sample practices: keep them only if they are true for you.
 
 #let data-collected = (
   ("Identity and contact details", "Name, email address, phone number, billing and delivery addresses."),
-  ("Account details", "Login details, order history and preferences. Passwords are stored only in hashed form."),
-  ("Order and payment details", "Items bought, amounts and payment status. Card and UPI details are handled by our payment provider; we do not store full card numbers."),
+  ("Account details", "Login details, order history and preferences. [Passwords are stored only in hashed form.]"),
+  ("Order and payment details", "Items bought, amounts and payment status. [Card and UPI details are handled by our payment provider; we do not store full card numbers.]"),
   ("Device and usage data", "IP address, browser and device type, pages visited and cookie identifiers, collected when you use our services."),
   ("Communications", "Messages you send us and records of your calls or chats with our support team."),
 )
@@ -90,6 +91,14 @@
   ("[Example Logistics Pvt Ltd]", "Delivering orders"),
   ("[Example Mailer Pvt Ltd]", "Sending emails and text messages"),
   ("[Example Analytics Inc.]", "Measuring how our website is used"),
+)
+
+// How you protect personal data. List only the safeguards you actually use.
+#let safeguards = (
+  "[encryption of data in transit]",
+  "[access controls that limit who can see personal data]",
+  "[staff training]",
+  "[contracts that require our Data Processors to protect the data]",
 )
 
 // How long you keep each kind of data: (data, period). Choose periods you
@@ -149,7 +158,7 @@
 
 #clause[Consent and how to withdraw it][
   + Where we rely on your consent, we ask for it with a notice that tells you what data we will process and why. We process the data only for the purposes you have agreed to.
-  + The Act also allows some processing without consent, for certain legitimate uses. For example, when you give us your data voluntarily for a specific purpose, such as your delivery address for an order, and do not tell us you object to its use for that purpose; or when the law requires us to process it.
+  + The Act also allows some processing without consent, for certain legitimate uses. This includes when you give us your data voluntarily for a specific purpose, such as your delivery address for an order, and do not tell us you object to its use for that purpose, and when the law requires us to process it.
   + You may withdraw your consent at any time by #policy.withdraw-how. Withdrawing is as easy as giving consent. It does not affect processing carried out before you withdrew. Some services may not work without the data, and we will tell you if so.
   + When you withdraw consent, we will stop processing the data, and have our Data Processors stop, within a reasonable time, unless the law requires or allows us to keep processing it.
   + You may also give, manage, review or withdraw consent through a Consent Manager registered with the Data Protection Board of India, where we support one.
@@ -189,8 +198,9 @@
 ]
 
 #clause[How we protect it][
-  // List only the safeguards you actually use.
-  + We take reasonable security safeguards to prevent a personal data breach, including encryption of data in transit, access controls, staff training, and contracts that require our Data Processors to protect the data.
+  // The safeguards come from `safeguards` in the data block: list only the
+  // ones you actually use.
+  + We take reasonable security safeguards to prevent a personal data breach, including #safeguards.join(", ", last: " and ").
   + If a personal data breach happens, we will inform the Data Protection Board of India and each person affected, as the Act requires.
 ]
 

@@ -31,7 +31,7 @@
   description: "[a company incorporated in India]",  // or "an individual", "a partnership firm", …
   address: "[Unit 4, Example Industrial Estate, Andheri East, Mumbai 400093]",
   email: "[legal@acmetraders.example]",              // for notices under the agreement
-  signatory: "[Ravi Kumar]",                         // the person signing for this party
+  signatory: "[Ravi Kumar]",                         // the person signing for this party; the same as `name` for an individual
   designation: "[Director]",
 )
 
@@ -150,25 +150,34 @@ Each is a “*Party*” and together they are the “*Parties*”.
   + Subject to #clause-ref(<disputes>), the courts at #agreement.city have exclusive jurisdiction over any matter arising out of or in connection with this Agreement.
 ]
 
+// The General clause's sub-clauses. The last one is printed in one piece
+// with the signatures, so the signatures never sit alone on a page. Add or
+// remove entries as you need; the numbering follows.
+#let general = (
+  [This Agreement is the entire agreement between the Parties about its subject and replaces any earlier agreement or understanding about it.],
+  [Any change to this Agreement must be in writing and signed by both Parties.],
+  [Neither Party may assign or transfer this Agreement without the other Party’s prior written consent.],
+  [Notices under this Agreement must be in writing and delivered by hand, by post to the address given above, or by email to: #party-a.name at #(party-a.email + ";") #party-b.name at #party-b.email. A Party may change its address or email by notice to the other.],
+  [If any part of this Agreement is held invalid or unenforceable, the rest of it continues in force.],
+  [A failure or delay in exercising a right under this Agreement is not a waiver of that right.],
+  [This Agreement may be signed in counterparts, including by electronic signature. Each counterpart is an original, and together they form one agreement.],
+)
+
 #clause[General][
-  + This Agreement is the entire agreement between the Parties about its subject and replaces any earlier agreement or understanding about it.
-  + Any change to this Agreement must be in writing and signed by both Parties.
-  + Neither Party may assign or transfer this Agreement without the other Party’s prior written consent.
-  + Notices under this Agreement must be in writing and delivered by hand, by post to the address given above, or by email to: #party-a.name at #(party-a.email + ";") #party-b.name at #party-b.email. A Party may change its address or email by notice to the other.
-  + If any part of this Agreement is held invalid or unenforceable, the rest of it continues in force.
-  + A failure or delay in exercising a right under this Agreement is not a waiver of that right.
-  + This Agreement may be signed in counterparts, including by electronic signature. Each counterpart is an original, and together they form one agreement.
-]
+  #enum(..general.slice(0, -1))
+  #block(breakable: false, above: 0.75em)[
+    #enum(start: general.len(), general.last())
 
-#v(1em)
+    #v(1.5em)
 
-#block(breakable: false)[
-  Signed by the authorised representatives of the Parties on the dates below.
+    Signed by the Parties, or their authorised representatives, on the dates below.
 
-  #v(0.6em)
+    #v(0.6em)
 
-  #sign-block(
-    (org: party-a.name, name: party-a.signatory, role: party-a.designation, date: true),
-    (org: party-b.name, name: party-b.signatory, role: party-b.designation, date: true),
-  )
+    // An individual signs for themselves, so there is no "For …" line.
+    #sign-block(
+      (org: if party-a.signatory == party-a.name { none } else { party-a.name }, name: party-a.signatory, role: party-a.designation, date: true),
+      (org: if party-b.signatory == party-b.name { none } else { party-b.name }, name: party-b.signatory, role: party-b.designation, date: true),
+    )
+  ]
 ]

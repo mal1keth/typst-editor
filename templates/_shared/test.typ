@@ -112,7 +112,7 @@ Paid #tick \
 #assert.eq(sub-clause-label(3, 2, 3), "(c)")
 #assert.eq(sub-clause-label(3, 2, 1, 4), "(iv)")
 = Unnumbered title
-#clause[First][Body of the first clause.]
+#clause(label: <first>)[First][Body of the first clause.]
 == Unnumbered heading
 #clause(label: <second>)[Second][
   + A sub-clause.
@@ -125,6 +125,9 @@ Paid #tick \
 #assert.eq(plural(30, "day"), "30 days")
 #assert.eq(plural(0, "month"), "0 months")
 Refers to #clause-ref(<second>).
+// clause-ref() prints "clause " and this number.
+#context assert.eq(clause-number(<first>), 1)
+#context assert.eq(clause-number(<second>), 2)
 #context assert.eq(query(<second>).first().func(), heading)
 // A company and an individual: the individual keeps a blank "For" line.
 #assert.eq(type(sign-block((org: "Acme", name: "Ravi Kumar"), (name: "Priya Sharma", role: "Consultant"))), content)

@@ -452,20 +452,24 @@
   body
 }
 
-// "clause 9", for the clause given that label, so references stay right
-// when clauses are added or removed:
-//   #clause(label: <disputes>)[Dispute resolution][...]
-//   Subject to #clause-ref(<disputes>), the courts at Mumbai ...
-// Stops with a readable message if no clause has the label (for example
-// after the clause was deleted but a reference to it was not).
-#let clause-ref(label) = context {
+// The number of the clause that has this label: clause-number(<disputes>)
+// -> 9. Needs context (clause-ref() supplies it). Stops with a readable
+// message if no clause has the label (for example after the clause was
+// deleted but a reference to it was not).
+#let clause-number(label) = {
   let found = query(label)
   assert(
     found.len() > 0,
     message: "no clause has the label " + repr(label) + "; delete the reference to it or put the clause back",
   )
-  "clause " + str(counter(heading).at(found.first().location()).last())
+  counter(heading).at(found.first().location()).last()
 }
+
+// "clause 9", for the clause given that label, so references stay right
+// when clauses are added or removed:
+//   #clause(label: <disputes>)[Dispute resolution][...]
+//   Subject to #clause-ref(<disputes>), the courts at Mumbai ...
+#let clause-ref(label) = context "clause " + str(clause-number(label))
 
 // A count with its unit, in the plural when it is not 1:
 //   plural(1, "day") -> "1 day"     plural(30, "day") -> "30 days"

@@ -84,7 +84,7 @@
   ("[Training material and a final implementation report]", "[30 June 2027]"),
 )
 
-// Fees in rupees, before GST. `basis` says when or how often each is due.
+// Fees in whole rupees, before any GST. `basis` says when or how often each is due.
 #let fees = (
   (description: "[Monthly fee for the services]", basis: "[per month]", amount: 120000),
   (description: "[Fee on acceptance of the recommendations report]", basis: "[one time]", amount: 50000),
@@ -135,7 +135,7 @@ Each is a “*Party*” and together they are the “*Parties*”.
   // Income-tax Act is in force. The section and rate depend on the kind of
   // service and on current rules; do not write them in here. Confirm them
   // with your accountant.
-  + The Client will deduct tax at source (TDS) from its payments as required by the Income-tax Act and the rules under it, pay the tax to the government, and give the Consultant a TDS certificate for each deduction. Tax deducted and paid in this way counts as paid to the Consultant.
+  + The Client will deduct tax at source (TDS) from its payments as required by the Income-tax Act and the rules under it, pay the tax to the government, and give the Consultant TDS certificates as the law requires. Tax deducted and paid in this way counts as paid to the Consultant.
   + If the Client disputes part of an invoice in good faith, it will tell the Consultant in writing with reasons within #plural(agreement.payment-days, "day") of receiving it and pay the undisputed part on time. The Parties will try to settle the disputed part promptly.
 ]
 
@@ -211,28 +211,36 @@ Each is a “*Party*” and together they are the “*Parties*”.
   + Subject to #clause-ref(<disputes>), the courts at #agreement.city have exclusive jurisdiction over any matter arising out of or in connection with this Agreement.
 ]
 
+// The General clause's sub-clauses. The last one is printed in one piece
+// with the signatures, so the signatures never sit alone on a page. Add or
+// remove entries as you need; the numbering follows.
+#let general = (
+  [This Agreement, with Schedule 1, is the entire agreement between the Parties about its subject and replaces any earlier agreement, proposal or understanding about it.],
+  [Any change to this Agreement must be in writing and signed by both Parties.],
+  [Neither Party may assign or transfer this Agreement without the other Party’s prior written consent.],
+  [Notices under this Agreement must be in writing and delivered by hand, by post to the address given above, or by email to: the Client at #(client.email + ";") the Consultant at #consultant.email. A Party may change its address or email by notice to the other.],
+  [If any part of this Agreement is held invalid or unenforceable, the rest of it continues in force.],
+  [A failure or delay in exercising a right under this Agreement is not a waiver of that right.],
+  [This Agreement may be signed in counterparts, including by electronic signature. Each counterpart is an original, and together they form one agreement.],
+)
+
 #clause[General][
-  + This Agreement, with Schedule 1, is the entire agreement between the Parties about its subject and replaces any earlier agreement, proposal or understanding about it.
-  + Any change to this Agreement must be in writing and signed by both Parties.
-  + Neither Party may assign or transfer this Agreement without the other Party’s prior written consent.
-  + Notices under this Agreement must be in writing and delivered by hand, by post to the address given above, or by email to: the Client at #(client.email + ";") the Consultant at #consultant.email. A Party may change its address or email by notice to the other.
-  + If any part of this Agreement is held invalid or unenforceable, the rest of it continues in force.
-  + A failure or delay in exercising a right under this Agreement is not a waiver of that right.
-  + This Agreement may be signed in counterparts, including by electronic signature. Each counterpart is an original, and together they form one agreement.
-]
+  #enum(..general.slice(0, -1))
+  #block(breakable: false, above: 0.75em)[
+    #enum(start: general.len(), general.last())
 
-#v(1em)
+    #v(1.5em)
 
-#block(breakable: false)[
-  Signed by the Parties, or their authorised representatives, on the dates below.
+    Signed by the Parties, or their authorised representatives, on the dates below.
 
-  #v(0.6em)
+    #v(0.6em)
 
-  #sign-block(
-    (org: client.name, name: client.signatory, role: client.designation, date: true),
-    // An individual signs for themselves, so there is no "For …" line.
-    (org: if consultant.signatory == consultant.name { none } else { consultant.name }, name: consultant.signatory, role: consultant.designation, date: true),
-  )
+    #sign-block(
+      (org: client.name, name: client.signatory, role: client.designation, date: true),
+      // An individual signs for themselves, so there is no "For …" line.
+      (org: if consultant.signatory == consultant.name { none } else { consultant.name }, name: consultant.signatory, role: consultant.designation, date: true),
+    )
+  ]
 ]
 
 #pagebreak()
@@ -258,8 +266,8 @@ Each is a “*Party*” and together they are the “*Parties*”.
 #table(
   columns: (1fr, auto, auto),
   align: (left, left, right),
-  table-head([Fee], [When due], [Amount before GST]),
-  ..fees.map(f => (f.description, f.basis, inr(f.amount))).flatten(),
+  table-head([Fee], [When due], if consultant.gstin == none [Amount] else [Amount before GST]),
+  ..fees.map(f => (f.description, f.basis, inr(f.amount, decimals: 0))).flatten(),
 )
 
 Invoiced #agreement.invoicing, and payable within #plural(agreement.payment-days, "day") of a correct invoice. GST is extra where applicable; TDS is deducted as required by law.
