@@ -95,13 +95,20 @@ function ownerIsGuestOrUnknown(projectId: string): boolean {
  * Why a socket may not open `filePath`, or null if it may. A path on disk must
  * be a regular file (a folder is refused, even with its old document still in
  * memory); a path not on disk may be opened only by a real user, whose first
- * save creates it. Throws if the path cannot be checked (e.g. ENOTDIR, a path
- * through a file).
+ * save creates it.
+ * Throws for any stat error but ENOENT (e.g. ENOTDIR, a path through a file,
+ * which Node 22 would report as missing under `throwIfNoEntry: false`).
  */
 function openRefusal(projectId: string, filePath: string): string | null {
-  const stat = statSync(resolveProjectPath(projectId, filePath), { throwIfNoEntry: false });
-  if (stat) return stat.isFile() ? null : NOT_A_FILE_REASON;
-  return ownerIsGuestOrUnknown(projectId) ? FILE_NOT_FOUND_REASON : null;
+  const fullPath = resolveProjectPath(projectId, filePath);
+  let isFile: boolean;
+  try {
+    isFile = statSync(fullPath).isFile();
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException | null)?.code !== "ENOENT") throw err;
+    return ownerIsGuestOrUnknown(projectId) ? FILE_NOT_FOUND_REASON : null;
+  }
+  return isFile ? null : NOT_A_FILE_REASON;
 }
 
 /**
