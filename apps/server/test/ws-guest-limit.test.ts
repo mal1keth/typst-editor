@@ -8,7 +8,7 @@ import { db, schema } from "../src/db/index.js";
 import { GUEST_MAX_FILE_BYTES, GUEST_MAX_PROJECT_BYTES } from "../src/lib/guest.js";
 import { readProjectFile } from "../src/lib/storage.js";
 import { createYjsWebSocket } from "../src/ws/yjs-route.js";
-import { _openDocKeysForTests } from "../src/ws/yjs-server.js";
+import { _openDocKeysForTests, handleYjsConnection } from "../src/ws/yjs-server.js";
 import { authCookie, createGuest, createProject, createUser } from "./helpers.js";
 
 // Documents are saved 5 s after the last edit (yjs-server.ts scheduleSave).
@@ -16,6 +16,7 @@ const SAVE_WAIT_MS = 10_000;
 const TOO_LARGE_REASON = "Document too large. Sign in to store larger documents.";
 const SAVE_FAILED_REASON = "Could not save the file";
 const FILE_UNREADABLE_REASON = "File cannot be opened";
+const NOT_A_FILE_REASON = "Not a file";
 
 // Exactly GUEST_MAX_FILE_BYTES in UTF-8 but half as many characters, so a
 // check that counted characters instead of bytes would let it through.
@@ -231,7 +232,7 @@ describe("guest project-size cap and new files on websocket", () => {
     const c = connect(projectId, await authCookie(guest), "sub");
     const close = await withTimeout(c.closed, 5000, "close");
 
-    expect(close).toEqual({ code: 1008, reason: "File not found" });
+    expect(close).toEqual({ code: 1008, reason: NOT_A_FILE_REASON });
   }, 20_000);
 
   it.concurrent("a real user's socket for a new file opens, and its first save creates the file", async () => {
@@ -280,16 +281,19 @@ describe("a save or an open that the disk refuses", () => {
     return error.mock.calls.filter((args) => args.some((a) => String(a).includes(projectId)));
   }
 
-  /** Exactly one log line for `projectId`: its path and error code, no contents. */
-  function expectOneLogLine(projectId: string, filePath: string, code: string): void {
+  /**
+   * Exactly one log line for `projectId`: its path (quoted, so it cannot
+   * break the line) and error code, and not the document's `contents`.
+   */
+  function expectOneLogLine(projectId: string, filePath: string, code: string, contents: string): void {
     const logged = errorsFor(projectId);
     expect(logged).toHaveLength(1);
     expect(logged[0]).toHaveLength(1);
     const line = String(logged[0][0]);
     expect(line).not.toContain("\n");
-    expect(line).toContain(filePath);
+    expect(line).toContain(JSON.stringify(filePath));
     expect(line).toContain(code);
-    expect(line).not.toContain("Hello");
+    expect(line).not.toContain(contents);
   }
 
   it.concurrent("a guest's file swapped for a folder: the save closes the socket with 1011 and the server stays up", async () => {
@@ -306,7 +310,7 @@ describe("a save or an open that the disk refuses", () => {
     insert(c, "x");
     const close = await withTimeout(c.closed, SAVE_WAIT_MS, "close");
     expect(close).toEqual({ code: 1011, reason: SAVE_FAILED_REASON });
-    expectOneLogLine(projectId, "main.typ", "EISDIR");
+    expectOneLogLine(projectId, "main.typ", "EISDIR", "x= Hello");
     expect(_openDocKeysForTests()).toContain(`${projectId}:main.typ`);
     await expectServerAnswers();
   }, 20_000);
@@ -321,10 +325,10 @@ describe("a save or an open that the disk refuses", () => {
     const create = await request(`/api/projects/${projectId}/files`, cookie, "POST", { path: "x", content: "" });
     expect(create.status).toBe(201);
 
-    insert(c, "y");
+    insert(c, "Unsaved draft");
     const close = await withTimeout(c.closed, SAVE_WAIT_MS, "close");
     expect(close).toEqual({ code: 1011, reason: SAVE_FAILED_REASON });
-    expectOneLogLine(projectId, "x/y.typ", "EEXIST");
+    expectOneLogLine(projectId, "x/y.typ", "EEXIST", "Unsaved draft");
     await expectServerAnswers();
   }, 20_000);
 
@@ -335,8 +339,22 @@ describe("a save or an open that the disk refuses", () => {
     const close = await withTimeout(c.closed, 5000, "close");
 
     expect(close).toEqual({ code: 1008, reason: FILE_UNREADABLE_REASON });
-    expectOneLogLine(projectId, "main.typ/x", "ENOTDIR");
+    expectOneLogLine(projectId, "main.typ/x", "ENOTDIR", "Hello");
     expect(_openDocKeysForTests()).not.toContain(`${projectId}:main.typ/x`);
+  }, 20_000);
+
+  it.concurrent("a newline in a path cannot forge a second log line", async () => {
+    // The route's {.+} pattern does not match a newline (the upgrade gets a
+    // 404), so call the handler directly, as the route does once authorized.
+    const user = await createUser();
+    const projectId = await createProject(user);
+    const filePath = "main.typ/x\nYjs: forged line";
+    const closes: Array<{ code: number; reason: string }> = [];
+    const ws = { close: (code: number, reason: string) => closes.push({ code, reason }) };
+    handleYjsConnection(ws as unknown as Parameters<typeof handleYjsConnection>[0], projectId, filePath, "owner", null);
+
+    expect(closes).toEqual([{ code: 1008, reason: FILE_UNREADABLE_REASON }]);
+    expectOneLogLine(projectId, filePath, "ENOTDIR", "Hello");
   }, 20_000);
 
   it.concurrent("a real user's socket on a folder is refused with 1008", async () => {
@@ -345,9 +363,30 @@ describe("a save or an open that the disk refuses", () => {
     const c = connect(projectId, await authCookie(user), "sub");
     const close = await withTimeout(c.closed, 5000, "close");
 
-    expect(close).toEqual({ code: 1008, reason: FILE_UNREADABLE_REASON });
-    expectOneLogLine(projectId, "sub", "EISDIR");
+    expect(close).toEqual({ code: 1008, reason: NOT_A_FILE_REASON });
+    expect(errorsFor(projectId)).toHaveLength(0);
     expect(_openDocKeysForTests()).not.toContain(`${projectId}:sub`);
+  }, 20_000);
+
+  it.concurrent("a real user's open file swapped for a folder: after the 1011, a reconnect is refused with 1008", async () => {
+    const user = await createUser();
+    const cookie = await authCookie(user);
+    const projectId = await createProject(user);
+    const c = connect(projectId, cookie);
+    await withTimeout(c.synced, 5000, "sync");
+
+    expect((await request(`/api/projects/${projectId}/files/main.typ`, cookie, "DELETE")).status).toBe(200);
+    const mkdir = await request(`/api/projects/${projectId}/files`, cookie, "POST", { path: "main.typ", isDirectory: true });
+    expect(mkdir.status).toBe(201);
+
+    insert(c, "x");
+    expect(await withTimeout(c.closed, SAVE_WAIT_MS, "close")).toEqual({ code: 1011, reason: SAVE_FAILED_REASON });
+
+    // The document is still in memory; the reconnect must not be handed it.
+    expect(_openDocKeysForTests()).toContain(`${projectId}:main.typ`);
+    const again = connect(projectId, cookie);
+    expect(await withTimeout(again.closed, 5000, "reconnect close")).toEqual({ code: 1008, reason: NOT_A_FILE_REASON });
+    expectOneLogLine(projectId, "main.typ", "EISDIR", "x= Hello");
   }, 20_000);
 });
 

@@ -1,3 +1,4 @@
+import { statSync } from "node:fs";
 import * as Y from "yjs";
 import { eq } from "drizzle-orm";
 import { db, schema } from "../db/index.js";
@@ -10,6 +11,7 @@ import {
   projectDirSize,
   projectFileSize,
   readProjectFile,
+  resolveProjectPath,
   writeProjectFile,
 } from "../lib/storage.js";
 import { recordEdit } from "../lib/history.js";
@@ -34,8 +36,10 @@ export const WS_CLOSE_INTERNAL_ERROR = 1011;
 
 /** Close reason when a document cannot be written to disk. */
 const SAVE_FAILED_REASON = "Could not save the file";
-/** Close reason when a socket's path cannot be read as a file. */
+/** Close reason when a socket's path cannot be checked or read. */
 const FILE_UNREADABLE_REASON = "File cannot be opened";
+/** Close reason when a socket's path is on disk but is not a regular file. */
+const NOT_A_FILE_REASON = "Not a file";
 
 /** An error's code (such as "EISDIR") for a one-line log; its name if it has none. */
 function errorCode(err: unknown): string {
@@ -87,10 +91,17 @@ function ownerIsGuestOrUnknown(projectId: string): boolean {
   }
 }
 
-/** Whether a socket may open `filePath`: a guest's file must already exist. */
-function mayOpenFile(projectId: string, filePath: string): boolean {
-  if (projectFileSize(projectId, filePath) !== null) return true;
-  return !ownerIsGuestOrUnknown(projectId);
+/**
+ * Why a socket may not open `filePath`, or null if it may. A path on disk must
+ * be a regular file (a folder is refused, even with its old document still in
+ * memory); a path not on disk may be opened only by a real user, whose first
+ * save creates it. Throws if the path cannot be checked (e.g. ENOTDIR, a path
+ * through a file).
+ */
+function openRefusal(projectId: string, filePath: string): string | null {
+  const stat = statSync(resolveProjectPath(projectId, filePath), { throwIfNoEntry: false });
+  if (stat) return stat.isFile() ? null : NOT_A_FILE_REASON;
+  return ownerIsGuestOrUnknown(projectId) ? FILE_NOT_FOUND_REASON : null;
 }
 
 /**
@@ -230,7 +241,7 @@ function persistDoc(state: DocState) {
     // document in memory, still dirty, so the GC's final persist tries once
     // more.
     console.error(
-      `Yjs: could not save ${state.filePath} in project ${state.projectId} (${errorCode(err)}); closing its sockets`,
+      `Yjs: could not save ${JSON.stringify(state.filePath)} in project ${state.projectId} (${errorCode(err)}); closing its sockets`,
     );
     for (const conn of state.conns) conn.close(WS_CLOSE_INTERNAL_ERROR, SAVE_FAILED_REASON);
     return;
@@ -265,6 +276,12 @@ function scheduleGC(state: DocState) {
     try {
       // Persist final state
       persistDoc(state);
+    } catch (err) {
+      // Runs in a timer: never throw (persistDoc should not, but if it ever
+      // does, log it and still drop the document).
+      console.error(
+        `Yjs: final save of ${JSON.stringify(state.filePath)} in project ${state.projectId} failed (${errorCode(err)})`,
+      );
     } finally {
       if (state.saveTimer) clearTimeout(state.saveTimer);
 
@@ -274,6 +291,22 @@ function scheduleGC(state: DocState) {
       docs.delete(key);
     }
   }, 60000); // 60s after last disconnect
+}
+
+/**
+ * The document for a new socket, or the reason to refuse the socket: see
+ * openRefusal, or FILE_UNREADABLE_REASON if the path cannot be checked or
+ * read (logged).
+ */
+function openDoc(projectId: string, filePath: string): DocState | string {
+  try {
+    return openRefusal(projectId, filePath) ?? getOrCreateDoc(projectId, filePath);
+  } catch (err) {
+    console.error(
+      `Yjs: cannot open ${JSON.stringify(filePath)} in project ${projectId} (${errorCode(err)}); refusing the socket`,
+    );
+    return FILE_UNREADABLE_REASON;
+  }
 }
 
 // ── Project-level presence tracking ───────────────────────────────────
@@ -357,21 +390,11 @@ export function handleYjsConnection(
   userInfo: WsUserInfo | null,
 ) {
   // -- File-level doc state --
-  // Refused if a guest's file is not on disk, or if the path cannot be read
-  // as a file (a folder, or a path through a file): left open, the socket
-  // would hang with no document.
-  let state: DocState | null;
-  try {
-    state = mayOpenFile(projectId, filePath) ? getOrCreateDoc(projectId, filePath) : null;
-  } catch (err) {
-    console.error(
-      `Yjs: cannot open ${filePath} in project ${projectId} (${errorCode(err)}); refusing the socket`,
-    );
-    ws.close(WS_CLOSE_POLICY_VIOLATION, FILE_UNREADABLE_REASON);
-    return;
-  }
-  if (!state) {
-    ws.close(WS_CLOSE_POLICY_VIOLATION, FILE_NOT_FOUND_REASON);
+  // Refused (see openDoc) rather than left open: the socket would hang with
+  // no document.
+  const state = openDoc(projectId, filePath);
+  if (typeof state === "string") {
+    ws.close(WS_CLOSE_POLICY_VIOLATION, state);
     return;
   }
   state.conns.add(ws);
