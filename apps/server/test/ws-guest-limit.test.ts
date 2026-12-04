@@ -7,7 +7,7 @@ import app from "../src/app.js";
 import { db, schema } from "../src/db/index.js";
 import { GUEST_MAX_FILE_BYTES, GUEST_MAX_PROJECT_BYTES } from "../src/lib/guest.js";
 import { readProjectFile } from "../src/lib/storage.js";
-import { createYjsWebSocket } from "../src/ws/yjs-route.js";
+import { createYjsWebSocket, YJS_PROTOCOL_VERSION } from "../src/ws/yjs-route.js";
 import { _openDocKeysForTests, handleYjsConnection } from "../src/ws/yjs-server.js";
 import { authCookie, createGuest, createProject, createUser } from "./helpers.js";
 
@@ -36,7 +36,7 @@ let server: ServerType;
 const open: WebSocket[] = [];
 
 function connect(projectId: string, cookie: string, filePath = "main.typ"): Conn {
-  const ws = new WebSocket(`ws://127.0.0.1:${port}/ws/yjs/${projectId}/${filePath}`, {
+  const ws = new WebSocket(`ws://127.0.0.1:${port}/ws/yjs/${projectId}/${filePath}?v=${YJS_PROTOCOL_VERSION}`, {
     headers: { Cookie: cookie },
   });
   open.push(ws);

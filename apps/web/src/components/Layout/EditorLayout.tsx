@@ -288,6 +288,24 @@ export function EditorLayout({
       // The guest-limit close carries its own reason; ws's frame-size close
       // has none ("" here; the text is chosen when shown).
       (reason) => setDocTooLarge(reason),
+      // The file changed elsewhere while this tab was away, and the tab had
+      // nothing unsaved: show the server's text. A pending HTTP save would
+      // write this tab's older text over it, so it is dropped.
+      (content) => {
+        if (saveTimerRef.current) {
+          clearTimeout(saveTimerRef.current);
+          saveTimerRef.current = null;
+        }
+        contentRef.current = content;
+        setActiveFileContent(content);
+        setEditorResetKey((k) => k + 1);
+        setModifiedFiles((prev) => {
+          if (!prev.has(activeFilePath)) return prev;
+          const next = new Set(prev);
+          next.delete(activeFilePath);
+          return next;
+        });
+      },
     );
 
     collabRef.current = collab;

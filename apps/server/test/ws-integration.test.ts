@@ -8,6 +8,7 @@ import {
   createYjsWebSocket,
   registerYjsRoute,
   MAX_WS_MESSAGE_BYTES,
+  YJS_PROTOCOL_VERSION,
 } from "../src/ws/yjs-route.js";
 import { _openDocKeysForTests } from "../src/ws/yjs-server.js";
 import { readProjectFile } from "../src/lib/storage.js";
@@ -24,12 +25,17 @@ interface Conn {
   ws: WebSocket;
   messages: any[];
   /** Resolves on close. code = WS close code (1006 if the upgrade was refused). */
-  closed: Promise<{ code: number; refused: boolean }>;
+  closed: Promise<{ code: number; reason: string; refused: boolean }>;
   firstMessage: Promise<any>;
 }
 
+/**
+ * Opens a socket on `path`, with the protocol version the web client sends
+ * (`v=`), so a refusal is the server's answer to the rest of the request.
+ */
 function connect(port: number, path: string, cookie?: string): Conn {
-  const ws = new WebSocket(`ws://127.0.0.1:${port}${path}`, {
+  const versioned = `${path}${path.includes("?") ? "&" : "?"}v=${YJS_PROTOCOL_VERSION}`;
+  const ws = new WebSocket(`ws://127.0.0.1:${port}${versioned}`, {
     headers: cookie ? { Cookie: cookie } : {},
   });
   const messages: any[] = [];
@@ -43,8 +49,8 @@ function connect(port: number, path: string, cookie?: string): Conn {
     if (messages.length === 1) resolveFirst(msg);
   });
   ws.on("error", () => {}); // refused upgrades surface as error + close(1006)
-  const closed = new Promise<{ code: number; refused: boolean }>((resolve) => {
-    ws.on("close", (code) => resolve({ code, refused: !opened }));
+  const closed = new Promise<{ code: number; reason: string; refused: boolean }>((resolve) => {
+    ws.on("close", (code, reason) => resolve({ code, reason: reason.toString(), refused: !opened }));
   });
   return { ws, messages, closed, firstMessage };
 }
@@ -143,10 +149,12 @@ describe("allowed connections", () => {
 
 describe("refused connections", () => {
   async function expectRefused(c: Conn, opts: { exactly1008?: boolean } = {}) {
-    const { code, refused } = await withTimeout(c.closed, 3000, "close");
+    const { code, reason, refused } = await withTimeout(c.closed, 3000, "close");
     expect(c.messages).toHaveLength(0);
     if (opts.exactly1008) {
       expect(code).toBe(1008);
+      // Refused by authorization, not by the protocol-version check.
+      expect(reason).toBe("Unauthorized");
     } else {
       // Either closed by policy after upgrade, or upgrade refused at HTTP level.
       expect(code === 1008 || refused).toBe(true);

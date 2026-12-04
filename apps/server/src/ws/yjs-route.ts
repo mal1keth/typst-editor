@@ -6,17 +6,22 @@ import {
   handleYjsConnection,
   MAX_WS_MESSAGE_BYTES,
   WS_CLOSE_POLICY_VIOLATION,
+  YJS_PROTOCOL_VERSION,
 } from "./yjs-server.js";
 
-export { MAX_WS_MESSAGE_BYTES, WS_CLOSE_POLICY_VIOLATION };
+export { MAX_WS_MESSAGE_BYTES, WS_CLOSE_POLICY_VIOLATION, YJS_PROTOCOL_VERSION };
+
+/** Close reason for a socket from a page that runs an older client. */
+const OUT_OF_DATE_REASON = "This page is out of date. Reload it to keep editing.";
 
 /**
  * Register the Yjs collaboration WebSocket route on `app`.
  * Must be called before any SPA catch-all route is registered.
  *
- * Every connection is authorized first (see authorizeWsConnection). A denied
- * connection is closed with 1008 in onOpen before anything is sent, and never
- * reaches handleYjsConnection, so no Y.Doc is created and no file is read.
+ * A connection must speak the current protocol (`?v=`, YJS_PROTOCOL_VERSION)
+ * and be authorized (see authorizeWsConnection). Otherwise it is closed with
+ * 1008 in onOpen before anything is sent, and never reaches
+ * handleYjsConnection, so no Y.Doc is created and no file is read.
  */
 export function registerYjsRoute(
   app: Hono<any, any, any>,
@@ -27,6 +32,17 @@ export function registerYjsRoute(
     upgradeWebSocket(async (c) => {
       const projectId = c.req.param("projectId") ?? "";
       const filePath = c.req.param("filePath") ?? "";
+
+      // Checked before authorization, which it saves. A page with the old
+      // client would double the document's text on its next reconnect; 1008
+      // stops it from reconnecting at all, until it is reloaded.
+      if (c.req.query("v") !== YJS_PROTOCOL_VERSION) {
+        return {
+          onOpen(_evt: any, ws: any) {
+            ws.close(WS_CLOSE_POLICY_VIOLATION, OUT_OF_DATE_REASON);
+          },
+        };
+      }
 
       // Read token from httpOnly cookie (query param fallback for compat)
       const token = getCookie(c, "token") || c.req.query("token");
@@ -49,9 +65,10 @@ export function registerYjsRoute(
       }
 
       const { permission, userInfo } = auth;
+      const session = c.req.query("session");
       return {
         onOpen(_evt: any, ws: any) {
-          handleYjsConnection(ws.raw, projectId, filePath, permission, userInfo);
+          handleYjsConnection(ws.raw, projectId, filePath, permission, userInfo, session);
         },
       };
     })
