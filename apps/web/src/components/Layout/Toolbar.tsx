@@ -77,7 +77,6 @@ export const Toolbar = memo(function Toolbar({
   const showHistory = !!onHistory && !isShared;
   // Guests cannot share or use GitHub (the server refuses both).
   const showShareAndGitHub = !isShared && !isGuest;
-  const status = autoPullStatus ?? (compiling ? "Compiling…" : "");
 
   const githubLabel = (
     <>
@@ -116,14 +115,11 @@ export const Toolbar = memo(function Toolbar({
           Read-only
         </span>
       )}
-      <span
-        role="status"
-        className={cx(
-          "sr-only shrink-0 text-[13px] leading-5 lg:not-sr-only",
-          autoPullStatus ? "text-success" : "text-subtle",
-        )}
-      >
-        {status}
+      {/* Only the GitHub auto-pull reports here. Compiles stay silent: in Live
+          mode the preview just updates, and in Manual mode the Compile
+          button's own loading state is the indication. */}
+      <span role="status" className="sr-only shrink-0 text-[13px] leading-5 text-success lg:not-sr-only">
+        {autoPullStatus ?? ""}
       </span>
 
       <div className="ml-auto flex shrink-0 items-center gap-1.5">

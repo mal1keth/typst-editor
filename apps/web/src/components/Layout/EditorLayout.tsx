@@ -497,7 +497,8 @@ export function EditorLayout({
         showingHistory={showHistory}
         showingGitHub={showGitHub}
         compileMode={compileMode}
-        compiling={compiling}
+        // Live recompiles show nothing in the toolbar; only Manual's Compile button spins.
+        compiling={compileMode === "manual" && compiling}
         readOnly={readOnly}
         isShared={!!shareToken}
         autoPullStatus={autoPullStatus}
