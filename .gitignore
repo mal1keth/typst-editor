@@ -12,3 +12,8 @@ dist
 .claude/
 
 .superpowers/
+
+# Benchmark: generated fixtures, downloaded tools, raw results
+bench/.fixtures/
+bench/.cache/
+bench/results/
