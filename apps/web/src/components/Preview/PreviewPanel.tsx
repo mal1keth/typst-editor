@@ -2,6 +2,7 @@ import { useRef, useState, useCallback, useEffect, useMemo, memo } from "react";
 import { flushSync } from "react-dom";
 import type { TypstRenderer } from "@myriaddreamin/typst.ts";
 import type { PageInfo } from "@myriaddreamin/typst.ts/dist/esm/internal.types.mjs";
+import { perf, type PerfSpan } from "@/lib/perf";
 import { clampZoom, gestureZoom, pointToKeep, scrollToKeep, stepZoomPreset, wheelDeltaPixels, wheelZoomFactor, type KeptPoint } from "./zoom";
 
 interface PreviewPanelProps {
@@ -105,6 +106,8 @@ export const PreviewPanel = memo(function PreviewPanel({
 
   useEffect(() => { updateActivePage(); }, [pages, updateActivePage]);
 
+  useEffect(() => { perf?.activePage(activePageIndex); }, [activePageIndex]);
+
   // The 3 visible page indices
   const visibleSet = useMemo(() => {
     const set = new Set<number>();
@@ -124,13 +127,16 @@ export const PreviewPanel = memo(function PreviewPanel({
     for (const [idx] of pageRefsMap.current) {
       if (!visibleSet.has(idx)) {
         const div = pageRefsMap.current.get(idx);
+        if (perf && div?.firstChild) perf.mark("tp:page-cleared", { page: idx });
         if (div) div.innerHTML = "";
       }
     }
 
     const toRender = Array.from(visibleSet);
+    const batch = perf?.begin("tp:render-batch");
+    const artifactId = perf?.artifactId(artifactContent);
 
-    (async () => {
+    const rendering = (async () => {
       for (const idx of toRender) {
         if (cancelled) return;
 
@@ -146,11 +152,15 @@ export const PreviewPanel = memo(function PreviewPanel({
         canvas.width = cw;
         canvas.height = ch;
 
+        let draw: PerfSpan | undefined;
         try {
           // Yield to main thread between pages so typing/scrolling stays responsive
+          const raf = perf?.begin("tp:render-raf");
           await new Promise<void>(r => requestAnimationFrame(() => r()));
+          raf?.end({ page: idx, artifactId });
           if (cancelled) return;
 
+          draw = perf?.begin("tp:render-page");
           await renderer.renderCanvas({
             format: "vector",
             artifactContent,
@@ -159,6 +169,7 @@ export const PreviewPanel = memo(function PreviewPanel({
             pixelPerPt: PIXEL_PER_PT,
             backgroundColor: "#ffffff",
           });
+          draw?.end({ page: idx, artifactId, ok: true });
 
           if (cancelled) return;
 
@@ -169,11 +180,14 @@ export const PreviewPanel = memo(function PreviewPanel({
           div.innerHTML = "";
           div.style.backgroundColor = "#ffffff";
           div.appendChild(wrapper);
+          perf?.mark("tp:page-attached", { page: idx, artifactId });
         } catch (e) {
+          draw?.end({ page: idx, artifactId, ok: false });
           console.warn(`Page ${idx} render failed:`, e);
         }
       }
     })();
+    if (batch) rendering.then(() => batch.end({ artifactId, pages: toRender, cancelled }));
 
     return () => { cancelled = true; };
   }, [visibleSet, artifactContent, renderer, containerWidth, pages]);
@@ -382,6 +396,7 @@ export const PreviewPanel = memo(function PreviewPanel({
               <div key={i} style={{ marginBottom: PAGE_GAP }}>
                 <div
                   ref={getPageRef(i)}
+                  data-tp-page={perf ? i : undefined}
                   style={{
                     width: containerWidth,
                     height: displayHeight,

@@ -5,6 +5,7 @@ import {
   type ProjectWithFiles,
   type ProjectWithRole,
 } from "@/lib/api";
+import { perf } from "@/lib/perf";
 
 interface ProjectState {
   // Project list
@@ -99,6 +100,7 @@ export const useProjectStore = create<ProjectState>((set, get) => ({
     try {
       let project: ProjectWithFiles;
       let readOnly = false;
+      const load = perf?.begin("tp:project-load");
       if (templateSlug) {
         project = await api.templates.project(templateSlug);
         readOnly = true;
@@ -109,6 +111,7 @@ export const useProjectStore = create<ProjectState>((set, get) => ({
       } else {
         project = await api.projects.get(id);
       }
+      load?.end();
       set({ currentProject: project, loadingProject: false, readOnly });
 
       // Auto-open the main file
@@ -126,6 +129,7 @@ export const useProjectStore = create<ProjectState>((set, get) => ({
 
     try {
       let data: { content: string };
+      const fetchFile = perf?.begin("tp:open-file");
       if (templateSlug) {
         data = await api.templates.fileGet(templateSlug, path);
       } else if (shareToken) {
@@ -133,6 +137,7 @@ export const useProjectStore = create<ProjectState>((set, get) => ({
       } else {
         data = await api.files.get(currentProject.id, path);
       }
+      fetchFile?.end({ path, bytes: data.content.length });
       set({ activeFilePath: path, activeFileContent: data.content });
     } catch {
       set({ activeFilePath: path, activeFileContent: "" });

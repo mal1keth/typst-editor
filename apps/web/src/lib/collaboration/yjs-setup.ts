@@ -1,5 +1,6 @@
 import * as Y from "yjs";
 import type { ChangeSet } from "@codemirror/state";
+import { perf } from "@/lib/perf";
 
 export interface PresenceUser {
   userId: string;
@@ -72,15 +73,19 @@ export function setupCollaboration(
     if (destroyed) return;
     const ws = new WebSocket(wsUrl);
     state.ws = ws;
+    perf?.mark("tp:ws-connect", { path: filePath });
+    let firstSync = perf?.begin("tp:yjs-first-sync");
 
     ws.onopen = () => {
       if (destroyed) return;
+      perf?.mark("tp:ws-open");
       state.connected = true;
       onConnectionChange(true, state.peerCount);
     };
 
     ws.onmessage = (event) => {
       if (destroyed) return;
+      const sync = perf?.begin("tp:yjs-sync");
       try {
         const msg = JSON.parse(event.data);
 
@@ -88,6 +93,11 @@ export function setupCollaboration(
           const update = new Uint8Array(msg.data);
           Y.applyUpdate(doc, update);
           onRemoteUpdate(ytext.toString());
+          if (sync) {
+            sync.end({ bytes: event.data.length, first: !!firstSync });
+            firstSync?.end();
+            firstSync = undefined;
+          }
         } else if (msg.type === "update") {
           const update = new Uint8Array(msg.data);
           Y.applyUpdate(doc, update);
@@ -156,6 +166,7 @@ export function applyLocalChange(
 ) {
   const { doc, ytext, ws } = state;
 
+  const apply = perf?.begin("tp:yjs-local-apply");
   doc.transact(() => {
     let offset = 0;
     changes.iterChanges((fromA, toA, _fromB, _toB, inserted) => {
@@ -173,19 +184,21 @@ export function applyLocalChange(
       offset += insertText.length - deleteLen;
     });
   });
+  apply?.end();
 
   // Debounce: batch multiple keystrokes into one WebSocket send
   if (collabSendTimer) clearTimeout(collabSendTimer);
   collabSendTimer = setTimeout(() => {
     collabSendTimer = null;
     if (ws && ws.readyState === WebSocket.OPEN) {
+      const send = perf?.begin("tp:yjs-send");
       const update = Y.encodeStateAsUpdate(doc);
-      ws.send(
-        JSON.stringify({
-          type: "update",
-          data: Array.from(update),
-        })
-      );
+      const message = JSON.stringify({
+        type: "update",
+        data: Array.from(update),
+      });
+      ws.send(message);
+      send?.end({ bytes: message.length, updateBytes: update.length });
     }
   }, 50);
 }

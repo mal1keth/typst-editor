@@ -20,6 +20,7 @@ import { useMediaQuery } from "@/hooks/useMediaQuery";
 import { pdfFileName } from "@/lib/fileName";
 import { useTypstCompiler, exportPdf, TYPST_VERSION } from "@/hooks/useTypstCompiler";
 import { api } from "@/lib/api";
+import { perf } from "@/lib/perf";
 import {
   setupCollaboration,
   applyLocalChange,
@@ -341,7 +342,9 @@ export function EditorLayout({
         saveTimerRef.current = setTimeout(() => {
           if (activeFilePath) {
             setActiveFileContent(content);
-            saveFile(activeFilePath, content);
+            const save = perf?.begin("tp:http-save");
+            const saving = saveFile(activeFilePath, content);
+            save?.endWhenSettled(saving, { bytes: content.length });
           }
         }, 1500);
       }
