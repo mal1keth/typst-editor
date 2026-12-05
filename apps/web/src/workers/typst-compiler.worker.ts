@@ -8,6 +8,7 @@ import {
   initOptions,
   type TypstCompiler,
 } from "@myriaddreamin/typst.ts";
+import type { WorkerPerf, WorkerResource } from "@/lib/perf";
 
 let compiler: TypstCompiler | null = null;
 let currentVersion: string | null = null;
@@ -15,6 +16,65 @@ let mounted = false;
 
 function wasmUrl(pkg: string, name: string) {
   return `https://cdn.jsdelivr.net/npm/@myriaddreamin/${name}@${pkg}/pkg/${name.replace(/-/g, "_")}_bg.wasm`;
+}
+
+// ---------------------------------------------------------------------------
+// Benchmark timings (see lib/perf.ts): kept only for a message sent with
+// `perf: true`, and returned in its reply. Times are absolute (timeOrigin +
+// now) so the main thread can put them on its own timeline.
+// ---------------------------------------------------------------------------
+const absNow = () => performance.timeOrigin + performance.now();
+const absTime = (t: number) => (t ? performance.timeOrigin + t : 0);
+
+class PerfLog {
+  readonly received = absNow();
+  readonly spans: WorkerPerf["spans"] = [];
+  constructor(readonly seq: number) {}
+
+  begin(name: string) {
+    const start = absNow();
+    return {
+      end: (detail?: Record<string, unknown>) => {
+        this.spans.push({ name, start, end: absNow(), detail });
+      },
+    };
+  }
+
+  /** The reply's `perf` field. Call just before postMessage. */
+  report(): WorkerPerf {
+    // Resource timings since the previous reply; clearing also keeps the buffer from filling.
+    const resources = performance.getEntriesByType("resource") as PerformanceResourceTiming[];
+    performance.clearResourceTimings();
+    return {
+      seq: this.seq,
+      received: this.received,
+      spans: this.spans,
+      resources: resources.map((r): WorkerResource => ({
+        name: r.name,
+        startTime: absTime(r.startTime),
+        requestStart: absTime(r.requestStart),
+        responseStart: absTime(r.responseStart),
+        responseEnd: absTime(r.responseEnd),
+        transferSize: r.transferSize,
+        encodedBodySize: r.encodedBodySize,
+        decodedBodySize: r.decodedBodySize,
+        nextHopProtocol: r.nextHopProtocol,
+      })),
+      posted: absNow(),
+    };
+  }
+}
+
+/** `step` (a typst.ts beforeBuild step), timed as `name` when perf is on. */
+function timedStep(perf: PerfLog | null, name: string, step: initOptions.BeforeBuildFn): initOptions.BeforeBuildFn {
+  if (!perf) return step;
+  const timed: initOptions.BeforeBuildFn = async (stage, ctx) => {
+    const span = perf.begin(name);
+    await step(stage, ctx);
+    span.end();
+  };
+  // Keep typst.ts's markers (_kind, _preloadRemoteFontOptions): they decide which font loaders it adds.
+  return Object.assign(timed, step);
 }
 
 // ---------------------------------------------------------------------------
@@ -107,8 +167,9 @@ function loadBundledFonts(fonts: Promise<Uint8Array[]>): initOptions.BeforeBuild
   };
 }
 
-async function ensureCompiler(version: string): Promise<TypstCompiler> {
+async function ensureCompiler(version: string, perf: PerfLog | null): Promise<TypstCompiler> {
   if (compiler && currentVersion === version) return compiler;
+  const init = perf?.begin("tp:worker:init");
 
   // Version changed or first init — create fresh
   compiler = null;
@@ -130,12 +191,14 @@ async function ensureCompiler(version: string): Promise<TypstCompiler> {
       initOptions.withPackageRegistry(packageRegistry),
       // Naming `assets` here stops typst.ts appending its own default font
       // loader, so the defaults load once, through the prefetcher.
-      initOptions.loadFonts([], { assets: DEFAULT_FONT_ASSETS, fetcher: defaultFontFetcher }),
-      loadBundledFonts(bundledFonts),
+      timedStep(perf, "tp:worker:fonts-default",
+        initOptions.loadFonts([], { assets: DEFAULT_FONT_ASSETS, fetcher: defaultFontFetcher })),
+      timedStep(perf, "tp:worker:fonts-bundled", loadBundledFonts(bundledFonts)),
     ],
   });
 
   compiler = c;
+  init?.end();
   return c;
 }
 
@@ -145,13 +208,28 @@ async function base64ToBytes(b64: string): Promise<Uint8Array> {
   return new Uint8Array(await res.arrayBuffer());
 }
 
+/** tp:worker:mount detail. textBytes counts UTF-16 units (bytes for ASCII);
+ *  binaryBytes is the decoded size, from the base64 length. */
+function mountStats(files: Array<{ content: string; binary: boolean }>) {
+  let textBytes = 0;
+  let binaryBytes = 0;
+  for (const { content, binary } of files) {
+    if (!binary) textBytes += content.length;
+    else binaryBytes += (content.length / 4) * 3 - (content.endsWith("==") ? 2 : content.endsWith("=") ? 1 : 0);
+  }
+  return { files: files.length, textBytes, binaryBytes };
+}
+
 async function doMount(
   c: TypstCompiler,
   projectId: string,
   shareToken?: string,
   templateSlug?: string,
+  perf?: PerfLog | null,
 ): Promise<boolean> {
   if (mounted) return false;
+  const mount = perf?.begin("tp:worker:mount");
+  const filesFetch = perf?.begin("tp:worker:files-fetch");
 
   // Fetch all file contents in a single request with retry for transient failures.
   const url = templateSlug
@@ -173,6 +251,7 @@ async function doMount(
         break;
       }
       data = await res.json();
+      filesFetch?.end();
       break;
     } catch (e) {
       console.error(`Failed to fetch project files (attempt ${attempt + 1}):`, e);
@@ -182,6 +261,7 @@ async function doMount(
     }
   }
 
+  const vfsAdd = perf?.begin("tp:worker:vfs-add");
   if (data) {
     // Deduplicate paths — last occurrence wins (guards against server dupes)
     const seen = new Set<string>();
@@ -204,6 +284,8 @@ async function doMount(
       }
     }
   }
+  vfsAdd?.end();
+  mount?.end(mountStats(data?.files ?? []));
 
   mounted = true;
   return true; // signals "just mounted"
@@ -212,21 +294,24 @@ async function doMount(
 // Message handler — processes compile requests sequentially
 self.onmessage = async (e: MessageEvent) => {
   const msg = e.data;
+  const perf = msg.perf ? new PerfLog(msg.seq) : null;
 
   try {
     if (msg.type === "compile") {
-      const c = await ensureCompiler(msg.version);
+      const c = await ensureCompiler(msg.version, perf);
 
       // Mount files if requested (first compile, or files changed)
       if (msg.needsMount) {
         mounted = false;
       }
-      const justMounted = await doMount(c, msg.projectId, msg.shareToken, msg.templateSlug);
+      const justMounted = await doMount(c, msg.projectId, msg.shareToken, msg.templateSlug, perf);
 
       // Reset after mount to clear accumulated addSource tracking state.
       // This prevents false "duplicate label" errors from typst.ts 0.7.0-rc2.
       if (msg.needsReset || justMounted) {
+        const reset = perf?.begin("tp:worker:reset");
         await c.reset();
+        reset?.end();
       }
 
       // Update active file with latest editor content.
@@ -234,7 +319,9 @@ self.onmessage = async (e: MessageEvent) => {
       // and double-calling addSource() for the same path triggers a WASM bug in
       // typst.ts 0.7.0-rc2 where labels get registered twice.
       if (!justMounted && msg.activeFilePath && msg.activeFileContent !== null) {
+        const addSource = perf?.begin("tp:worker:add-source");
         c.addSource("/" + msg.activeFilePath, msg.activeFileContent);
+        addSource?.end();
       }
 
       // Compile — single pass with diagnostics:"full" to avoid the
@@ -247,22 +334,29 @@ self.onmessage = async (e: MessageEvent) => {
         await c.reset();
       }
 
+      const compile = perf?.begin("tp:worker:compile");
       const compileResult = await c.compile({
         mainFilePath: "/" + msg.mainFilePath,
         root: "/",
         format,
         diagnostics: "full",
       });
+      compile?.end({
+        success: !!compileResult.result,
+        artifactBytes: compileResult.result?.byteLength ?? 0,
+        diagnostics: compileResult.diagnostics?.length ?? 0,
+      });
 
       if (compileResult.result) {
         const result = new Uint8Array(compileResult.result);
         self.postMessage(
-          { id: msg.id, type: "compiled", success: true, result, diagnostics: compileResult.diagnostics ?? [] },
+          { id: msg.id, type: "compiled", success: true, result, diagnostics: compileResult.diagnostics ?? [], ...(perf && { perf: perf.report() }) },
           [result.buffer]
         );
       } else {
         self.postMessage({
           id: msg.id, type: "compiled", success: false, result: null, diagnostics: compileResult.diagnostics ?? [],
+          ...(perf && { perf: perf.report() }),
         });
       }
 
@@ -283,6 +377,6 @@ self.onmessage = async (e: MessageEvent) => {
     if (rawMessages.length > 0) {
       errorMsg = rawMessages.join("\n");
     }
-    self.postMessage({ id: msg.id, type: "error", error: errorMsg });
+    self.postMessage({ id: msg.id, type: "error", error: errorMsg, ...(perf && { perf: perf.report() }) });
   }
 };

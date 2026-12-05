@@ -5,6 +5,7 @@ import {
 } from "@myriaddreamin/typst.ts";
 import type { PageInfo } from "@myriaddreamin/typst.ts/dist/esm/internal.types.mjs";
 import type { FileEntry } from "@/lib/api";
+import { perf } from "@/lib/perf";
 
 // Version must match installed @myriaddreamin/typst-ts-* npm packages.
 // JS bindings are version-specific — WASM from other versions won't load.
@@ -30,10 +31,12 @@ function getRenderer(version: string): Promise<TypstRenderer> {
   if (cached) return cached;
 
   const promise = (async () => {
+    const init = perf?.begin("tp:renderer-init");
     const renderer = createTypstRenderer();
     await renderer.init({
       getModule: () => wasmUrl(version, "typst-ts-renderer"),
     });
+    init?.end();
     return renderer;
   })();
 
@@ -79,6 +82,7 @@ function getWorker(): Worker {
 
   workerInstance.onmessage = (e) => {
     const { id, ...data } = e.data;
+    if (data.perf) perf?.workerReply(data.perf, data.result);
     const handler = workerPending.get(id);
     if (handler) {
       workerPending.delete(id);
@@ -203,13 +207,16 @@ export function useTypstCompiler(
       clearTimeout(timerRef.current);
     }
 
+    perf?.mark("tp:compile-scheduled");
     timerRef.current = setTimeout(async () => {
       if (compileGuardRef.current.busy) {
         compileGuardRef.current.pending = true;
+        perf?.mark("tp:compile-deferred");
         return;
       }
       compileGuardRef.current.busy = true;
       setCompiling(true);
+      const seq = perf?.compileStart(needsMountRef.current, needsResetRef.current || needsMountRef.current) ?? 0;
 
       try {
         const needsMount = needsMountRef.current;
@@ -227,6 +234,7 @@ export function useTypstCompiler(
           format: 0, // vector
           shareToken: shareToken || undefined,
           templateSlug: templateSlug || undefined,
+          ...(perf && { perf: true, seq }),
         });
 
         if (needsMount) needsMountRef.current = false;
@@ -235,28 +243,38 @@ export function useTypstCompiler(
         // If the user typed more while compiling, this result is stale.
         // Skip the expensive main-thread WASM work (page info + render)
         // and let the next compile produce a fresh result.
-        if (compileGuardRef.current.pending) return;
+        if (compileGuardRef.current.pending) {
+          perf?.mark("tp:stale-skip", { seq });
+          return;
+        }
 
         // Wait for the user to stop typing before doing expensive main-thread
         // WASM work (page info extraction + canvas rendering via state update).
         // This keeps the event loop free while the user is actively typing.
         if (typingUntilRef) {
+          const typingWait = perf && Date.now() < typingUntilRef.current ? perf.begin("tp:typing-wait") : null;
           while (Date.now() < typingUntilRef.current) {
             await new Promise(r => setTimeout(r, 50));
             // If a new compile was requested while waiting, bail
-            if (compileGuardRef.current.pending) return;
+            if (compileGuardRef.current.pending) {
+              perf?.mark("tp:stale-skip", { seq });
+              return;
+            }
           }
+          typingWait?.end({ seq });
         }
 
         if (result.success && result.result) {
           const r = await getRenderer(version);
 
+          const pagesInfo = perf?.begin("tp:pages-info");
           let newPages: PageInfo[] | null = null;
           await r.runWithSession(
             { format: "vector", artifactContent: result.result },
             async (session) => { newPages = session.retrievePagesInfo(); }
           );
 
+          perf?.commit({ seq, pagesInfo, artifact: result.result, renderer: r, pages: newPages });
           setArtifactContent(result.result);
           setRenderer(r);
           if (newPages) {
@@ -296,6 +314,7 @@ export function useTypstCompiler(
               .filter((d) => d.severity === "error")
               .map((d) => `${d.path}:${d.range}: ${d.message}`)
               .join("\n") || "Compilation failed";
+          perf?.mark("tp:compile-error", { seq, message: errMsg });
           setError(errMsg);
         }
       } catch (err) {
@@ -308,6 +327,7 @@ export function useTypstCompiler(
           needsResetRef.current = true;
         }
         if (message !== "Worker reset") {
+          perf?.mark("tp:compile-error", { seq, message });
           setError(message);
           setDiagnostics((prev) => [
             ...prev.slice(-49),
