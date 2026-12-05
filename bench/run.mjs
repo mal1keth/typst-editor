@@ -441,7 +441,7 @@ async function main() {
         incremental: args.quick ? 2 : 4,
         log: (s) => log(`  [native] ${s}`),
       });
-      results.native = { file: "native.json", fixtures: r.fixtures.length, typstVersion: r.typstVersion };
+      results.native = { file: "native.json", fixtures: r.fixtures.length, failed: r.fixtures.filter((f) => f.error).map((f) => f.name), typstVersion: r.typstVersion };
     } catch (e) {
       results.native = { error: errorInfo(e, "native") };
       results.errors.push(results.native.error);

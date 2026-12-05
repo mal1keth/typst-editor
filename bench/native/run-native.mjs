@@ -10,8 +10,10 @@
 //
 // What is measured (typst compile --ignore-system-fonts --font-path apps/web/public/fonts/typst
 //                   --timings t.json <main> out.pdf):
-//  * wallMs      process spawn -> exit (includes process start, embedded+Noto font loading, writing the PDF).
-//  * --timings   Chrome-trace JSON (B/E events, ts in microseconds). Top-level span "compile once" wraps
+//  * wallMs      process spawn -> exit of a SEPARATE `typst compile` without --timings (includes process start,
+//                embedded+Noto font loading, writing the PDF; not inflated by writing the trace).
+//  * a fixture that throws is recorded as { name, pages, error } and the loop continues.
+//  * --timings   (a different run than wallMs) Chrome-trace JSON (B/E events, ts in microseconds). Top-level span "compile once" wraps
 //                everything; its children are:
 //                  "compile" = world setup + parsing + evaluation + layout of ALL pages (the part
 //                              typst.ts `compile` also does); it contains "eval" and "layout (n)" sub-spans
@@ -21,43 +23,108 @@
 //                --timings). Includes process start + font loading, like wallMs.
 //  * incrementalMs: warm recompiles measured with `typst watch` (see incremental() below); [] when skipped.
 import { spawn, spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync, existsSync, cpSync } from "node:fs";
+import { closeSync, mkdirSync, mkdtempSync, openSync, readSync, readFileSync, readdirSync, rmSync, writeFileSync, existsSync, cpSync } from "node:fs";
 import { join, resolve } from "node:path";
 import os from "node:os";
 import { ensureTypst, verifiedInfo, FONT_DIR, REPO_ROOT, TYPST_VERSION } from "./typst-bin.mjs";
 
 const COMMON = ["--ignore-system-fonts", "--font-path", FONT_DIR];
 
-/** Compile/export spans (ms) from a typst --timings Chrome-trace file. */
+/**
+ * Compile/export spans (ms) from a typst --timings Chrome-trace file.
+ *
+ * The trace is ONE line of JSON (`[{"name":"x","cat":"typst","ph":"B","ts":1.0,"pid":1,"tid":1,"args":null},...]`)
+ * and reaches several GB for 1,000-page documents, far beyond V8's 512 MB string limit, so it is never
+ * JSON.parse'd: it is read in 8 MB chunks and only each event's name/ph/ts prefix is matched. Memory is
+ * bounded by the chunk size plus the (shallow) open-span stack. Events are assumed to start with
+ * `{"name":"...","cat":"...","ph":"B|E","ts":N` as typst 0.14 writes them; a trace that yields no events throws.
+ */
 export function parseTimings(file) {
-  const ev = JSON.parse(readFileSync(file, "utf8"));
   const spans = { compile: 0, pdf: 0, total: 0 };
   const stack = [];
-  for (const e of ev) {
-    if (e.ph === "B") stack.push(e);
-    else if (e.ph === "E") {
-      const b = stack.pop();
-      const ms = (e.ts - b.ts) / 1000;
-      if (b.name === "compile") spans.compile += ms;
-      else if (b.name === "pdf") spans.pdf += ms;
-      else if (b.name === "compile once") spans.total += ms;
+  const re = /\{"name":"((?:[^"\\]|\\.)*)","cat":"(?:[^"\\]|\\.)*","ph":"([BE])","ts":([0-9.eE+-]+)/g;
+  const START = '{"name":"';
+  const CHUNK = 8 << 20;
+  const fd = openSync(file, "r");
+  let events = 0;
+  try {
+    const buf = Buffer.allocUnsafe(CHUNK);
+    let carry = "";
+    for (;;) {
+      const n = readSync(fd, buf, 0, CHUNK, null);
+      const last = n === 0;
+      // latin1: 1 byte = 1 char, so a chunk boundary can never split a character; names are ASCII anyway
+      const text = carry + buf.toString("latin1", 0, n);
+      // an event may be cut at the chunk end: only scan up to the start of the last (possibly partial) event
+      let end = last ? text.length : text.lastIndexOf(START);
+      if (end <= 0 && !last) { carry = text; continue; }
+      re.lastIndex = 0;
+      const scan = text.slice(0, end);
+      let m;
+      while ((m = re.exec(scan))) {
+        events++;
+        const ts = Number(m[3]);
+        if (m[2] === "B") stack.push({ name: m[1], ts });
+        else {
+          const b = stack.pop();
+          if (!b) continue;
+          const ms = (ts - b.ts) / 1000;
+          if (b.name === "compile") spans.compile += ms;
+          else if (b.name === "pdf") spans.pdf += ms;
+          else if (b.name === "compile once") spans.total += ms;
+        }
+      }
+      carry = text.slice(end);
+      if (last) break;
     }
+  } finally {
+    closeSync(fd);
   }
+  if (!events) throw new Error(`no trace events found in ${file}`);
   return spans;
 }
 
 function median(a) { const s = [...a].sort((x, y) => x - y); return s.length ? (s.length % 2 ? s[(s.length - 1) / 2] : (s[s.length / 2 - 1] + s[s.length / 2]) / 2) : null; }
 const hr = () => Number(process.hrtime.bigint()) / 1e6;
 
-function runOnce(bin, dir, main, tmp) {
-  const tj = join(tmp, "timings.json"), pdf = join(tmp, "out.pdf");
+/** One `typst compile` WITHOUT --timings: the wall time is not inflated by writing a (multi-GB) trace. */
+function wallOnce(bin, dir, main, tmp) {
+  const pdf = join(tmp, "wall.pdf");
   const t0 = hr();
-  const r = spawnSync(bin, ["compile", ...COMMON, "--timings", tj, main, pdf], { cwd: dir, encoding: "utf8", maxBuffer: 64 << 20 });
+  const r = spawnSync(bin, ["compile", ...COMMON, main, pdf], { cwd: dir, encoding: "utf8", maxBuffer: 64 << 20 });
   const wallMs = hr() - t0;
-  if (r.status !== 0) throw new Error(`typst compile failed (${dir}): ${(r.stderr || "").slice(0, 500)}`);
-  const s = parseTimings(tj);
   rmSync(pdf, { force: true });
-  return { wallMs, compileMs: s.compile, exportMs: s.pdf };
+  if (r.status !== 0) throw new Error(`typst compile failed (${dir}): ${(r.stderr || "").slice(0, 500)}`);
+  return wallMs;
+}
+
+/** One `typst compile --timings` run: compile/export spans only (its own wall time includes writing the trace). */
+function timingsOnce(bin, dir, main, tmp) {
+  const tj = join(tmp, "timings.json"), pdf = join(tmp, "out.pdf");
+  const r = spawnSync(bin, ["compile", ...COMMON, "--timings", tj, main, pdf], { cwd: dir, encoding: "utf8", maxBuffer: 64 << 20 });
+  rmSync(pdf, { force: true });
+  try {
+    if (r.status !== 0) throw new Error(`typst compile --timings failed (${dir}): ${(r.stderr || "").slice(0, 500)}`);
+    const s = parseTimings(tj);
+    return { compileMs: s.compile, exportMs: s.pdf };
+  } finally {
+    rmSync(tj, { force: true });
+  }
+}
+
+/**
+ * Per-run results {wallMs, compileMs, exportMs}. wallMs comes from a separate plain compile; compileMs/exportMs
+ * from the --timings compile. Writing the trace is slow for big documents (GBs), so for fixtures with
+ * >= 500 pages the --timings compile runs only min(runs, 2) times (the plain one still runs `runs` times); runs[]
+ * then holds one entry per plain run, with the span values reused (cycled) from the timings runs.
+ */
+function measureRuns(bin, dir, man, runs, tmp) {
+  const timingsRuns = (man.actualPages ?? 0) >= 500 ? Math.min(runs, 2) : runs;
+  const spans = [];
+  for (let i = 0; i < timingsRuns; i++) spans.push(timingsOnce(bin, dir, man.mainFile, tmp));
+  const out = [];
+  for (let i = 0; i < runs; i++) out.push({ wallMs: wallOnce(bin, dir, man.mainFile, tmp), ...spans[i % spans.length] });
+  return out;
 }
 
 function queryOnce(bin, dir, main) {
@@ -143,11 +210,20 @@ export async function runNative(opts = {}) {
   try {
     for (const name of names) {
       const dir = join(fixturesDir, name);
-      const man = JSON.parse(readFileSync(join(dir, "bench-manifest.json"), "utf8"));
-      const entry = { name, pages: man.actualPages, runs: [], compileOnlyMs: [], incrementalMs: [], typstVersion: TYPST_VERSION };
-      for (let i = 0; i < runs; i++) entry.runs.push(runOnce(bin, dir, man.mainFile, tmp));
-      for (let i = 0; i < runs; i++) entry.compileOnlyMs.push(queryOnce(bin, dir, man.mainFile));
-      if (opts.incremental && man.edit?.startLine) entry.incrementalMs = await incremental(bin, dir, man, opts.incremental, tmp);
+      let entry = { name, runs: [], compileOnlyMs: [], incrementalMs: [], typstVersion: TYPST_VERSION };
+      try {
+        const man = JSON.parse(readFileSync(join(dir, "bench-manifest.json"), "utf8"));
+        entry.pages = man.actualPages;
+        entry.runs = measureRuns(bin, dir, man, runs, tmp);
+        for (let i = 0; i < runs; i++) entry.compileOnlyMs.push(queryOnce(bin, dir, man.mainFile));
+        if (opts.incremental && man.edit?.startLine) entry.incrementalMs = await incremental(bin, dir, man, opts.incremental, tmp);
+      } catch (e) {
+        // one failing fixture must not lose the others: record it and carry on
+        entry = { name, pages: entry.pages ?? null, error: String(e?.message ?? e).slice(0, 1000) };
+        log(`${name}: FAILED ${entry.error.split("\n")[0]}`);
+        result.fixtures.push(entry);
+        continue;
+      }
       const r = entry.runs;
       log(`${name}: ${entry.pages} pages  wall ${median(r.map((x) => x.wallMs)).toFixed(0)} ms  compile ${median(r.map((x) => x.compileMs)).toFixed(0)} ms  export ${median(r.map((x) => x.exportMs)).toFixed(0)} ms  compile-only ${median(entry.compileOnlyMs).toFixed(0)} ms${entry.incrementalMs.length ? `  incremental ${median(entry.incrementalMs).toFixed(0)} ms` : ""}`);
       result.fixtures.push(entry);

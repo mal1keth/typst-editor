@@ -50,7 +50,11 @@ downloaded once to `bench/.cache/` and checked against the release's sha256).
    its own Chrome, deleted afterwards): the first visit, over the real CDN (load + memory only).
    Timeouts there are data and are not rerun.
 8. Native baseline: `bench/native/run-native.mjs` (Typst CLI 0.14.2, the Typst inside typst.ts
-   0.7.0-rc2) on the same fixtures -> `native.json`.
+   0.7.0-rc2) on the same fixtures -> `native.json`. Wall time comes from a separate plain
+   `typst compile` (no `--timings`); compile/export spans come from a `--timings` compile whose
+   multi-GB trace is scanned in chunks (never `JSON.parse`d). For fixtures of 500+ pages the
+   `--timings` compile runs at most twice. A fixture that fails is recorded as `{name, error}` and
+   shown in the native table; the other fixtures still run.
 9. `summary.md`, `summary.json`, `charts/*.svg`.
 
 Machine load (load average, free memory, `memory_pressure`, `vm_stat`, swap) is recorded before

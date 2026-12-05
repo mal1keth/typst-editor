@@ -324,6 +324,7 @@ export function summarize(dir) {
     md.push(`native compile = the "compile" span of \`typst compile --timings\` (no PDF export); wall = whole CLI process incl. PDF export; compile-only = wall of \`typst query\` (no export); incremental = \`typst watch\` recompile after a one-letter edit. WASM first = \`tp:worker:compile\` of the load's first compile (median of runs); WASM edit = \`tp:worker:compile\` of the keystroke compiles (pooled median).`, "");
     md.push(table(["fixture", "pages", "native compile", "native wall", "compile-only wall", "native incremental", "WASM first compile", "WASM edit compile", "WASM first / native", "WASM edit / native incr."], native.fixtures.slice().sort((a, b) => names.indexOf(a.name) - names.indexOf(b.name)).map((f) => {
       const o = (S.fixtures[f.name] ??= { kind: kindOf(f.name), pages: f.pages ?? pagesOf(f.name) });
+      if (f.error) { o.nativeError = f.error; return [f.name, num(f.pages ?? o.pages), `FAILED: ${String(f.error).split("\n")[0].slice(0, 120)}`, "-", "-", "-", "-", "-", "-", "-"]; }
       const nc = med(f.runs.map((r) => r.compileMs));
       const inc = med(f.incrementalMs || []);
       const wf = o.load?.firstCompile?.median ?? null;
