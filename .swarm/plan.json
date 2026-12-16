@@ -2690,6 +2690,40 @@
    ],
    "acceptance": "cd tests/parity && PARITY_TARGET=node pnpm exec vitest run test/serving/ test/thumbnails/startup.test.ts test/templates/cross-site.test.ts test/history/recording.test.ts test/guests/cleanup.test.ts && pnpm --filter @typst-editor/parity type-check && pnpm --filter @typst-editor/parity lint",
    "spec": "See .swarm/specs/F-03.md"
+  },
+  {
+   "id": "F-R01",
+   "title": "Start-up and config fixes from the R-01 review",
+   "kind": "fix",
+   "tier": "std",
+   "risk": "normal",
+   "owns": [
+    "rust-server/src/config.rs",
+    "rust-server/src/lib.rs",
+    "rust-server/src/main.rs"
+   ],
+   "reads": [
+    "rust-server/src/config.rs",
+    "rust-server/src/lib.rs",
+    "rust-server/src/main.rs",
+    "rust-server/src/state.rs",
+    "apps/server/src/lib/jwt.ts",
+    "apps/server/src/index.ts"
+   ],
+   "decisions": [
+    "D-002",
+    "D-012",
+    "D-016",
+    "D-019",
+    "D-022",
+    "D-023",
+    "D-025"
+   ],
+   "depends_on": [
+    "R-01"
+   ],
+   "acceptance": "bash .swarm/cargo.sh build && bash .swarm/cargo.sh test",
+   "spec": "See .swarm/specs/F-R01.md"
   }
  ]
 }
