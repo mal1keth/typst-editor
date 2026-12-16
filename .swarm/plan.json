@@ -3013,6 +3013,29 @@
    ],
    "acceptance": "bash .swarm/cargo.sh both && cd tests/parity && PARITY_TARGET=rust pnpm exec vitest run test/templates/",
    "spec": "See .swarm/specs/F-R09.md"
+  },
+  {
+   "id": "F-R10",
+   "title": "CI pins the image's Rust toolchain; Typst version from the Rust Dockerfile",
+   "kind": "fix",
+   "tier": "std",
+   "risk": "normal",
+   "owns": [
+    ".github/workflows/ci.yml",
+    "rust-server/Dockerfile"
+   ],
+   "reads": [
+    ".github/workflows/ci.yml",
+    "rust-server/Dockerfile"
+   ],
+   "decisions": [
+    "D-033"
+   ],
+   "depends_on": [
+    "F-R08"
+   ],
+   "acceptance": "actionlint .github/workflows/ci.yml",
+   "spec": "See .swarm/specs/F-R10.md"
   }
  ]
 }
