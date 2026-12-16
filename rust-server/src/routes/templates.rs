@@ -18,7 +18,7 @@ use crate::security::rate_limit::guest_create_limit;
 use crate::security::same_origin::check_same_origin;
 use crate::state::AppState;
 use crate::templates::{
-    copy_template, find_template, is_valid_template_slug, list_templates, to_template_summary, CopyError,
+    copy_template_for, find_template, is_valid_template_slug, list_templates, to_template_summary, CopyError,
 };
 
 pub fn router() -> Router<AppState> {
@@ -118,10 +118,11 @@ async fn copy(
     let slug = template.template_slug.clone().unwrap_or_default();
 
     if let Some(s) = find_session_user(&state, &headers).await? {
+        // Cheap pre-check; the authoritative check is in the copy's INSERT transaction (D-043).
         if s.is_guest && guest_at_project_limit(&state.db, &s.user_id).await? {
             return Err(guest_limit_error());
         }
-        return match copy_template(&state, &slug, &s.user_id).await {
+        return match copy_template_for(&state, &slug, &s.user_id, s.is_guest).await {
             Ok(p) => Ok((StatusCode::CREATED, Json(json!({ "projectId": p.id }))).into_response()),
             Err(CopyError::NotFound) => Err(gone()),
             Err(CopyError::Other(e)) => Err(e),
@@ -131,7 +132,7 @@ async fn copy(
     guest_create_limit(&state, &headers, Some(peer))?;
 
     let guest_id = create_guest_user(&state.db).await?;
-    let project_id = match copy_template(&state, &slug, &guest_id).await {
+    let project_id = match copy_template_for(&state, &slug, &guest_id, false).await {
         Ok(p) => p.id,
         Err(err) => {
             // Nothing references the new guest yet (copy_template cleans up after itself).

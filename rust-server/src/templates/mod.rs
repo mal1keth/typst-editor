@@ -103,6 +103,30 @@ impl From<AppError> for CopyError {
 
 /// Copies the visible template `slug` into a new project owned by `owner_id`.
 pub async fn copy_template(state: &AppState, slug: &str, owner_id: &str) -> Result<ProjectRow, CopyError> {
+    copy_template_for(state, slug, owner_id, false).await
+}
+
+/// As `copy_template`; `guest` makes the guest project cap part of the INSERT transaction
+/// (D-043). The copy runs in its own task and completes even when the caller is dropped, so a
+/// copied directory is never stranded without its row.
+pub async fn copy_template_for(
+    state: &AppState,
+    slug: &str,
+    owner_id: &str,
+    guest: bool,
+) -> Result<ProjectRow, CopyError> {
+    let (state, slug, owner_id) = (state.clone(), slug.to_string(), owner_id.to_string());
+    tokio::spawn(async move { copy_template_inner(&state, &slug, &owner_id, guest).await })
+        .await
+        .map_err(|e| CopyError::Other(AppError::internal(format!("template copy task failed: {e}"))))?
+}
+
+async fn copy_template_inner(
+    state: &AppState,
+    slug: &str,
+    owner_id: &str,
+    guest: bool,
+) -> Result<ProjectRow, CopyError> {
     let template = find_template(&state.db, slug).await?.ok_or(CopyError::NotFound)?;
     let storage = state.storage.clone();
     let slug = slug.to_string();
@@ -110,6 +134,9 @@ pub async fn copy_template(state: &AppState, slug: &str, owner_id: &str) -> Resu
     let project_id = nanoid::nanoid!();
     let pid = project_id.clone();
     let template_id = template.id.clone();
+    // D-043: the template's guard covers the file-row read and the directory copy, never the
+    // insert into the new project. No other project's guard is awaited while it is held.
+    let template_guard = state.project_locks.lock(&template.id).await;
     let file_rows: Vec<(String, bool, Option<i64>)> = state
         .db
         .call(move |conn| {
@@ -128,11 +155,18 @@ pub async fn copy_template(state: &AppState, slug: &str, owner_id: &str) -> Resu
             .await
             .map_err(|e| CopyError::Other(AppError::internal(format!("template copy task failed: {e}"))))??;
     }
-    let storage2 = storage.clone();
+    drop(template_guard);
     let result = state
         .db
         .call(move |conn| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            if guest {
+                let owned: i64 =
+                    tx.query_row("SELECT count(*) FROM projects WHERE owner_id = ?1", [&owner_id], |r| r.get(0))?;
+                if owned >= crate::guests::GUEST_PROJECT_LIMIT {
+                    return Err(crate::guests::guest_limit_error());
+                }
+            }
             tx.execute(
                 "INSERT INTO projects (id, name, owner_id, main_file, copied_from_template) \
                  VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -150,7 +184,8 @@ pub async fn copy_template(state: &AppState, slug: &str, owner_id: &str) -> Resu
         })
         .await;
     if result.is_err() {
-        let _ = storage2.delete_project_dir(&project_id);
+        // Blocking removal of the partial copy stays off the async runtime.
+        let _ = tokio::task::spawn_blocking(move || storage.delete_project_dir(&project_id)).await;
     }
     result.map_err(CopyError::Other)
 }
@@ -268,6 +303,108 @@ mod tests {
             params![id, owner, slug.is_some(), slug],
         )
         .unwrap();
+    }
+
+    fn seed_template_dir(state: &AppState) {
+        let st = state.storage.clone();
+        st.ensure_project_dir("tpl").unwrap();
+        for n in 0..50 {
+            st.write_file("tpl", &format!("f{n}.typ"), b"hello").unwrap();
+        }
+    }
+
+    fn project_dirs(state: &AppState) -> Vec<String> {
+        std::fs::read_dir(state.storage.projects_dir())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn guest_cap_holds_under_concurrent_copies() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        seed_template_dir(&state);
+        state
+            .db
+            .call(|c| {
+                insert_user(c, "tu", "system", "t", None);
+                insert_user(c, "g", "guest", "g", None);
+                insert_project(c, "tpl", "tu", Some("tpl-slug"));
+                for n in 0..19 {
+                    c.execute("INSERT INTO projects (id, name, owner_id) VALUES (?1, 'p', 'g')", [format!("p{n}")])?;
+                }
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let mut tasks = Vec::new();
+        for _ in 0..10 {
+            let st = state.clone();
+            tasks.push(tokio::spawn(async move { copy_template_for(&st, "tpl-slug", "g", true).await }));
+        }
+        let mut ok = 0;
+        for t in tasks {
+            match t.await.unwrap() {
+                Ok(_) => ok += 1,
+                Err(CopyError::Other(AppError::Json { status, body, .. })) => {
+                    assert_eq!(status, axum::http::StatusCode::FORBIDDEN);
+                    assert_eq!(body["code"], "guest_limit");
+                }
+                Err(CopyError::Other(e)) => panic!("{e:?}"),
+                Err(CopyError::NotFound) => panic!("template vanished"),
+            }
+        }
+        assert_eq!(ok, 1);
+        let owned: i64 = state
+            .db
+            .call(|c| Ok(c.query_row("SELECT count(*) FROM projects WHERE owner_id = 'g'", [], |r| r.get(0))?))
+            .await
+            .unwrap();
+        assert_eq!(owned, 20);
+        // Failed copies leave no directory behind: the template and the one copy.
+        assert_eq!(project_dirs(&state).len(), 2);
+    }
+
+    #[tokio::test]
+    async fn dropped_copy_runs_to_completion() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        seed_template_dir(&state);
+        state
+            .db
+            .call(|c| {
+                insert_user(c, "tu", "system", "t", None);
+                insert_project(c, "tpl", "tu", Some("tpl-slug"));
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let st = state.clone();
+        // Drop the handler future as soon as the new directory appears (mid-copy).
+        tokio::select! {
+            _ = copy_template_for(&st, "tpl-slug", "tu", false) => {}
+            _ = async {
+                while project_dirs(&state).len() < 2 {
+                    tokio::time::sleep(std::time::Duration::from_micros(200)).await;
+                }
+            } => {}
+        }
+        let mut rows = 0i64;
+        for _ in 0..100 {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            rows = state
+                .db
+                .call(|c| Ok(c.query_row("SELECT count(*) FROM projects WHERE copied_from_template IS NOT NULL", [], |r| r.get(0))?))
+                .await
+                .unwrap();
+            if rows > 0 {
+                break;
+            }
+        }
+        let dirs = project_dirs(&state).len();
+        assert!((rows == 1 && dirs == 2) || (rows == 0 && dirs == 1), "rows={rows} dirs={dirs}");
+        assert_eq!(rows, 1, "the copy must finish after the caller is dropped");
     }
 
     #[tokio::test]
