@@ -4,7 +4,7 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <meta name="theme-color" content="#f6f3ee" />
-    <!-- Sets data-theme before first paint; mirrors applyTheme in src/lib/theme.ts. -->
+    <!-- Sets data-theme and data-palette before first paint; mirrors applyTheme and applyPalette in src/lib/theme.ts. -->
     <script>
       (function () {
         try {
@@ -12,11 +12,16 @@
           try { c = localStorage.getItem("theme") || c; } catch (e) {}
           var t = c === "dark" || c === "light" ? c
             : matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+          var p = "paper";
+          try { p = localStorage.getItem("palette") === "slate" ? "slate" : p; } catch (e) {}
           var r = document.documentElement;
+          r.setAttribute("data-palette", p);
           r.setAttribute("data-theme", t);
           r.style.colorScheme = t;
           document.querySelector('meta[name="theme-color"]')
-            .setAttribute("content", t === "dark" ? "#1b1814" : "#f6f3ee");
+            .setAttribute("content", p === "slate"
+              ? (t === "dark" ? "#16191d" : "#eef0f3")
+              : (t === "dark" ? "#1b1814" : "#f6f3ee"));
         } catch (e) {}
       })();
     </script>
