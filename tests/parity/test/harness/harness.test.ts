@@ -53,6 +53,12 @@ describe("server", () => {
     expect(typeof server.output()).toBe("string");
   });
 
+  it("starts the requested target regardless of PARITY_TARGET", async () => {
+    const other = await startServer({ target: "node" });
+    expect(other.target).toBe("node");
+    await other.stop();
+  });
+
   it("lists a seeded project for its owner", async () => {
     const userId = createUser(theDb(), "Owner");
     const projectId = createProject(server, theDb(), userId, { "main.typ": "= Hi" });

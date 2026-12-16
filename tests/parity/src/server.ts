@@ -14,6 +14,7 @@ export interface StartOptions {
   production?: boolean;
   waitForReady?: boolean;
   port?: number;
+  target?: Target; // spawn this server regardless of PARITY_TARGET (default: TARGET)
 }
 export interface ExitInfo {
   code: number | null;
@@ -85,6 +86,7 @@ function healthStatus(port: number): Promise<number> {
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
 export async function startServer(opts: StartOptions = {}): Promise<TestServer> {
+  const target: Target = opts.target ?? TARGET;
   const port = opts.port ?? (await freePort());
   const rootDir = mkdtempSync(join(tmpdir(), "parity-"));
   const sub = (name: string) => {
@@ -128,7 +130,7 @@ export async function startServer(opts: StartOptions = {}): Promise<TestServer> 
   let cmd: string;
   let args: string[];
   let cwd: string;
-  if (TARGET === "node") {
+  if (target === "node") {
     cmd = process.execPath;
     args = ["--import", "tsx", "src/index.ts"];
     cwd = join(REPO_ROOT, "apps/server");
@@ -192,7 +194,7 @@ export async function startServer(opts: StartOptions = {}): Promise<TestServer> 
   };
 
   const server: TestServer = {
-    target: TARGET,
+    target,
     port,
     baseUrl: `http://127.0.0.1:${port}`,
     wsBase: `ws://127.0.0.1:${port}`,
