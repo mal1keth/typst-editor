@@ -64,3 +64,4 @@
 {"leaf": "R-05", "attempt": 1, "model": "sonnet", "status": "done", "wave": "R4"}
 {"leaf": "R-12", "attempt": 1, "model": "sonnet", "status": "done", "wave": "R4"}
 {"leaf": "F-R03", "attempt": 1, "model": "sonnet", "status": "done", "wave": "R-fix"}
+{"merge": "F-R03", "integration_sha": "504516a", "note": "re-verified at 462eb9b with per-worktree build (D-042): 104 unit tests pass; smoke 5/5; cors 6/7"}
