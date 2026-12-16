@@ -119,6 +119,77 @@ HTTP saving stays as before where the collaboration does not write: templates (n
 - When the editor is remounted, the cursor, scroll position and undo history reset. It only happens on a reconnect, when the file changed elsewhere.
 - Multi-user editing stays as limited as before (fact 1): this fix does not make remote edits appear in the editor.
 
+## Wire format v3 (Phase C, 16-17 Dec)
+
+Phase C changed how the Yjs bytes travel. The rules above still hold; this section says what is true now. The code is the reference: `apps/server/src/ws/wire.ts` and `apps/web/src/lib/collaboration/wire.ts` (the two codecs), `apps/server/src/ws/yjs-route.ts`, `yjs-server.ts`, and `yjs-setup.ts`. `apps/server/test/ws-frames.ts` is a third, independent codec written from this description, used by the tests.
+
+### Connect URL
+
+`/ws/yjs/:projectId/:filePath?v=3&session=<id>[&shareToken=<t>][&lineage=<l>&sv=<base64url>]`
+
+- `v` must be `3`. The route checks it before authorization. Any other value, including the old `2`, is closed with 1008 and the reason "This page is out of date. Reload it to keep editing.". A page running the old client does not reconnect.
+- `session` is the tab's session id, as before. `shareToken` is for share-link sessions.
+- `lineage` and `sv` ask for a state-vector sync (below). They are sent together or not at all. The server ignores both if one is missing, if `lineage` is not 1 to 64 characters of `A-Za-z0-9_-`, or if `sv` is longer than 4,096 characters or not base64url. The client leaves them out when its state vector would be longer than 4,096 characters.
+
+### Binary frames
+
+Every Yjs byte travels in a binary frame. A frame is one tag byte, then sections. Each section is a length (u32, big-endian) and that many bytes. There are no other bytes. A header is a UTF-8 JSON object.
+
+| Tag | Name | Direction | Sections |
+| --- | --- | --- | --- |
+| 1 | sync | server to client | header, update, stateVector |
+| 2 | update | client to server | header, update, and for a restore also base |
+| 2 | update | server to client (relay) | header (always `{}`), update |
+
+- The sync header is `{lineage, full, diskHash?, savedSeq?, missing?, readOnly?}`. `full` is `true` when `update` is the whole document and `false` when it is a diff against the `sv` from the URL. `missing` and `readOnly` are left out when false. `stateVector` is `Y.encodeStateVector` of the server's document at that moment. The client uses it as the `base` of a restore.
+- The client's update header is `{seq, ref?}`. `seq` is the tab's local change count after the changes in `update`. `ref` is the restore's disk hash, and is sent only with `base`. A third section, `base`, makes the frame a restore.
+- A relay carries what integrated of another socket's update, as before. It is never sent to a socket before that socket's own sync.
+- `saved`, `restored`, `presence` and `awareness` are unchanged JSON text frames. The client sets `binaryType = "arraybuffer"`. The server accepts a Buffer, an ArrayBuffer or an array of Buffers.
+- A keystroke is about 50 bytes. The 8 MiB limit holds about 3.6 times more document than the JSON form did.
+
+### Incremental sends
+
+- `applyLocalChange` runs its Yjs transaction with an internal origin, `LOCAL`. Updates from the server are applied with another origin, `REMOTE`.
+- Every doc the collaboration holds (the first one and each rebuilt one) listens for `update` and pushes updates with origin `LOCAL` onto a queue.
+- The 50 ms debounce sends `Y.mergeUpdates(queue)` as one frame with the current `seq`, then empties the queue. An empty queue sends nothing.
+- Queue invariant: the queue holds every local change made since the latest of (a handled sync, a send). A handled sync clears the queue before it sends anything, because the diff or restore that follows covers those changes.
+- The client sends nothing before its first sync, and nothing while a restore waits for `restored`. Edits made in that time stay in the queue and go out after `restored` arrives.
+
+### State-vector sync
+
+- The client puts `lineage` and `sv` in the URL only when it would merge the answer: it has synced before, it knows the lineage, no restore is pending, and the `sv` fits. After a 4002 close it leaves them out once.
+- The server answers the socket's first sync with a diff (`full: false`) only when the lineage matches its document and `sv` decodes. Otherwise the sync is full. The sync that follows a refused restore is always full.
+- A client that gets `full: false` in a case where it must rebuild (a restore is pending, or the lineage differs from its own) closes with 4002 "need full sync" and reconnects without `sv`. It then gets a full sync.
+
+### Refusals
+
+A writer's binary frame is either applied or the socket is closed with 1008. Nothing is ignored silently, because ignoring one update and acknowledging the next one's `seq` would mark the first as saved when the server never had it.
+
+- "Update could not be read": a frame with a wrong layout or tag, a section count other than 2 or 3, a header that is not a JSON object, a `seq` that is not a non-negative integer, a `base` that is not a state vector, an update that Yjs cannot apply, or a text frame of type `update`.
+- "Update refers to changes the server does not have": the update leaves part of itself waiting for dependencies. What did integrate is still relayed first.
+- Read-only sockets: every frame is ignored, whatever it holds, and nothing is acknowledged.
+- A restore whose `base` is a valid state vector that is not the server's current one is refused as before: the socket gets a full sync, not a close.
+- Limits are unchanged: 8 MiB per message (`maxPayload`, a second check in the handler, and 1009), the send-buffer limit and the restore limits (1013), the guest caps (1009), 1011 for a failed save.
+
+### What each PR #4 rule became
+
+| PR #4 rule | In v3 |
+| --- | --- |
+| Lineage in `sync`, merge only on a matching lineage | Same. The lineage is also sent in the URL to ask for a diff. |
+| `session` in the URL, per-user key | Same. |
+| `seq` on every `update`, `saved` acknowledgements, `savedSeq` in `sync` | Same. `seq` is in the update frame's header. |
+| Every sync is the whole document | Only a first sync that asked with a matching lineage is a diff; the rest are full. |
+| Update sends the whole state | Sends only the merged local queue. |
+| Restore with `base`, `ref`, `restored` | Same fields, in the frame. `base` is the `stateVector` section of the last sync. |
+| Edits during a restore are held back | Same, as queue entries instead of a full state. |
+| Malformed or unreadable messages were ignored | The socket is closed with 1008 (writers only). |
+| Missing dependencies refused with 1008 | Same. |
+| 8 MiB, 1009, 1013, 1011, 1008 | Same. |
+| 4000 (restore unanswered), 4001 (refused 3 times) | Same. 4002 is new. |
+| `saved`, `restored`, `presence`, `awareness` | Unchanged text frames. |
+
+One thing in the code differs from the Phase C sub-plan (`.swarm/specs/C-subplan.md`): the sub-plan lists "extra bytes" as an unreadable frame. A frame has no extra bytes by construction (the layout is sections to the end), so a bad section length shows up as a bad layout. The code is what this section describes.
+
 ## Tests
 
 `apps/server/test/ws-reconnect.test.ts` drives the real web client module against the real websocket server. A restart is simulated by dropping every socket and in-memory doc and loading the server's modules afresh; GC uses shortened timers. Before the fix, the restart and GC cases failed with doubled text on both the client and disk.
@@ -155,3 +226,11 @@ From the third review:
 17. **A background collaboration that hits the guest cap (1009) is dropped silently,** with its edits: they could not be saved anyway, but nothing says so.
 18. **A share-link writer's typing before the first sync is not kept** when the file is left (no HTTP save, and the text would land at the wrong place; item 7).
 19. **History diffs have no cost limit.** Recording a diff between two very different large texts (two 10k-line files) blocks the server for about a minute; every save and every accepted restore records one. Bound it with the diff library's timeout and store a whole-file diff when it gives up.
+
+From the Phase C cold read (all of them older than Phase C, not fixed):
+
+20. **No check that an update's structs belong to the sender's clientID.** A writer can send structs with another tab's clientID. The server applies them, so that tab's later edits are skipped as already known, yet the server acknowledges them as saved.
+21. **Non-text root types are neither capped nor saved.** An update can create a root type other than the `content` text (a map or an array). It counts nowhere against the size caps and is never written to disk.
+22. **Typing before the first sync lands at wrong offsets** (see items 7 and 18). The binding fix (item 1) is the cure.
+23. **Awareness relay is unlimited.** Any writer can send awareness messages at any rate and size up to 8 MiB, and the server relays each one to every other socket.
+24. **`appliedSeqs` grows for updates that change nothing from fresh sessions.** Each new session id adds an entry, even for a no-op update, until the document is dropped.

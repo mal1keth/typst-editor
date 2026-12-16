@@ -93,6 +93,8 @@ The report suggests making it passive. A trackpad pinch arrives as ctrl+wheel wi
 
 ### Phase C: binary, incremental Yjs (one PR, after the reconnect fix merges)
 
+**Status:** implemented on branch `test/gallant-wing-28e422`, not yet in a merged PR. The reconnect fix (PR #4) has merged. The wire format as built is in `docs/reconnect-duplication-2026-12-04.md`, section "Wire format v3".
+
 - Send each local update from `doc.on('update')` as a binary WebSocket frame, not the full state as JSON.
 - The server applies the update and relays it as is.
 - The first sync and reconnects use state vectors: send only what the other side lacks.
@@ -105,7 +107,7 @@ Keep:
 - the guest size caps;
 - all WebSocket tests, updated for the new framing.
 
-The Rust server (Phase R, paused) must port this protocol. Add a line to `docs/phase-r-session-brief-2026-12-05.md`.
+The Rust server (Phase R, paused) must port this protocol. See "Stable seam" below; `docs/phase-r-session-brief-2026-12-05.md` should point there.
 
 ### Phase D: decide after a full rerun
 
@@ -116,6 +118,50 @@ Run the full `pnpm bench` on a quiet, plugged-in Mac, then choose among:
 - **D3.** Self-host the compiler and renderer WASM with long cache headers, and leave the download out of the compile timeout. First visits are 2.8–5.4 s slower, about 2.6 s of it the jsDelivr download. This is also step one of the click-to-jump plan (`click-to-jump-research.md`), which needs our own build of the compiler WASM, so do it once for both.
 - **D4.** Report the two WASM failures upstream: the tables-1000 `unreachable` trap and the include-1000 `parking_lot` panic. Also try whether a newer typst.ts fixes them. A Typst version change also moves the thumbnail CLI and the templates, so upgrade only as a whole.
 - **D5.** A native compile service only for documents over ~500 pages. If chosen, put it in the Rust server (Phase R): it can embed Typst and send the same vector deltas as B1, so the browser renderer doesn't change.
+
+## Stable seam (for the editor binding fix and Phase R)
+
+Phase C changed the wire and split two big files. It kept the interface that the editor uses. The editor binding fix (follow-up 1 in the reconnect doc) and Phase R can rely on what follows.
+
+### What the editor sees (unchanged)
+
+- `setupCollaboration(projectId, filePath, initialContent, onRemoteUpdate, onConnectionChange, onPresenceChange?, shareToken?, onTooLarge?, onReplaced?, onRestoredOver?)` in `apps/web/src/lib/collaboration/yjs-setup.ts`. It returns a `CollabState` (`doc`, `ytext`, `ws`, `connected`, `peerCount`, `destroy`). `doc` and `ytext` are replaced when the server's copy was rebuilt, so read them from the state each time.
+- `applyLocalChange(state, changes)`: takes a CodeMirror `ChangeSet` and applies only the changed ranges to `state.ytext`, in one transaction. It tags the transaction `LOCAL` internally. Only `LOCAL` updates are sent to the server. The signature and meaning did not change. A binding that writes to the Y.Text itself must also use the `LOCAL` origin, or its edits are not sent (this is the one rule the binding fix has to respect, and it should export the origin for that).
+- The `ui.` callbacks, by name: `onRemoteUpdate(content)`, `onConnectionChange(connected, peerCount)`, `onPresenceChange(users)`, `onTooLarge(reason)`, `onReplaced(content)`, `onRestoredOver()`. They can be swapped while the collaboration runs (`detach` makes them no-ops, `attach` installs new ones).
+- Background collaborations and restores are as in PR #4. A released collaboration with unsaved edits keeps running and retrying (`draining`) and can be taken back by the same file. A restore is sent when the server's document was rebuilt; edits made while it waits stay queued and go out after `restored`.
+- The exports from `yjs-setup.ts` that other code imports (`collaborationSaves`, `flushCollaboration`, `whenSaved`, `hasUnsavedChanges`, `anyUnsavedChanges`, `whenProjectSaved`, `releaseCollaboration`, `discardCollaborations`, `CollabState`, `PresenceUser`) are re-exported from `registry.ts` and have the same behaviour.
+
+### Module split
+
+Client, `apps/web/src/lib/collaboration/`:
+
+- `wire.ts`: the codec. `PROTOCOL_VERSION`, `decodeServerMessage`, `encodeUpdate`, `socketQuery` (the URL query, including `lineage` and `sv`), `frameSize`. It knows the frame layout and nothing about sockets.
+- `registry.ts`: the module-level state and the functions over it. The `live` and `draining` sets, the `controls` map, the save waiters (`whenSaved` and its project-wide form), the unload guard, `register` and `release`.
+- `text.ts`: `randomId` and `replaceText`.
+- `yjs-setup.ts`: the connection itself. Socket, reconnects, sync handling, the send queue, restores, `applyLocalChange`.
+
+Server, `apps/server/src/ws/`:
+
+- `wire.ts`: the codec and the limits. `YJS_PROTOCOL_VERSION`, the message size limit, the close codes, `decodeClientMessage`, `encodeSync`, `encodeUpdate`, `encodeSaved`, `encodeRestored`, `encodePresence`, `encodeAwareness`. It imports nothing from `yjs-server.ts`.
+- `yjs-route.ts`: the route. The version gate (1008 before authorization), authorization, parsing `session`, `lineage` and `sv`.
+- `yjs-server.ts`: documents, sync, update handling, saving, history, GC.
+- `presence.ts`: project-level presence (`joinPresence`, `leavePresence`).
+- `saved-seqs.ts`: the saved seqs that outlive a dropped document (`recordSaved`, `savedSeqOf`, `clearSavedSeqs`).
+- `open-file.ts`: opening a file for a socket: path checks, guest caps, the refusal reasons.
+
+### For Phase R (the Rust server)
+
+The Rust server must speak v3 exactly as specified in the section "Wire format v3 (Phase C, 16-17 Dec)" of `docs/reconnect-duplication-2026-12-04.md`. In particular:
+
+- the connect URL and the refusal of any `v` other than `3` with 1008, before authorization;
+- the binary frame layout (tag byte, then sections of a u32 big-endian length and bytes, no trailing bytes) and the three frame kinds in that section;
+- the apply-or-close rules: a writer's frame is applied (and its `seq` recorded) or the socket is closed with 1008 and one of the two reasons. Never ignore a writer's frame. Read-only sockets are ignored;
+- state-vector diffs only for a matching lineage, only for a socket's first sync, and only when `sv` decodes. Every other sync is full. The lineage is a property of the in-memory document and changes when it is rebuilt;
+- the `saved` rules, saved seqs, restore rules and limits as in the reconnect doc.
+
+`apps/server/test/ws-frames.ts` is the reference for frame encoding. It was written from the frame description without sharing code with the app, so a Rust implementation can be checked against it and against the server tests that use it (`ws-review.test.ts`, `ws-reconnect.test.ts`, and the others that drive raw sockets).
+
+`docs/phase-r-session-brief-2026-12-05.md` is not in this branch. It should point to this section and to the v3 section of the reconnect doc.
 
 ## Risks
 
