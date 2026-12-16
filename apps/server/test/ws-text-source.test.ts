@@ -8,6 +8,7 @@ import { serve, type ServerType } from "@hono/node-server";
 import { Hono } from "hono";
 import WsWebSocket, { type WebSocketServer } from "ws";
 import * as Y from "yjs";
+import { decodeClientFrame, decodeServerFrame, encodeServerSync, flattenServerFrame, type DecodedFrame } from "./ws-frames.js";
 import { readProjectFile, writeProjectFile } from "../src/lib/storage.js";
 import { authCookie, createProject, createUser } from "./helpers.js";
 
@@ -76,6 +77,7 @@ interface ClientMessage {
   replaced?: boolean;
   data?: number[];
   seq?: number;
+  base?: number[];
 }
 
 /** When set, the next sync message arrives with malformed data. */
@@ -99,13 +101,16 @@ class TestSocket extends WsWebSocket {
           this,
           handler &&
             ((event: { data: unknown }) => {
-              const msg = JSON.parse(String(event.data));
+              const decoded = decodeServerFrame(event.data);
+              const msg = flattenServerFrame(decoded);
               this.received.push(msg);
               this.log.push(`handled:${msg.type}`);
               if (corruptNextSync && msg.type === "sync") {
                 corruptNextSync = false;
-                msg.data = [255, 255, 255];
-                handler.call(this, { data: JSON.stringify(msg) });
+                const d = decoded as DecodedFrame;
+                handler.call(this, {
+                  data: encodeServerSync(d.header, new Uint8Array([255, 255, 255]), d.stateVector!),
+                });
               } else {
                 handler.call(this, event);
               }
@@ -116,7 +121,13 @@ class TestSocket extends WsWebSocket {
   }
 
   override send(data: Parameters<WsWebSocket["send"]>[0], ...rest: unknown[]): void {
-    this.sent.push(JSON.parse(String(data)));
+    const frame = decodeClientFrame(data);
+    this.sent.push({
+      type: "update",
+      data: Array.from(frame.update),
+      seq: frame.header.seq as number,
+      base: frame.base ? Array.from(frame.base) : undefined,
+    });
     (super.send as (...args: unknown[]) => void)(data, ...rest);
   }
 }
