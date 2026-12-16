@@ -224,6 +224,7 @@ describe('status', () => {
   });
 
   it('an unreachable repository is reported in the body', async () => {
+    const start = fake.log.length;
     fake.failOn('GET', /\/git\/ref\//, 404, 'Not Found');
     try {
       const res = await request(server, 'GET', statusPath(inSync), { cookie: oCookie });
@@ -234,6 +235,7 @@ describe('status', () => {
         branch: 'main',
         error: 'Cannot reach repository',
       });
+      checkAuth(fake.log.slice(start), 'gho_owner');
     } finally {
       fake.clearFailures();
     }
