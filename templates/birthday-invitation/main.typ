@@ -29,8 +29,8 @@
 // Colours
 
 #let colours = (
-  peach: rgb("#FFDCC4"),           // page gradient, top
-  lilac: rgb("#DDCBF6"),           // page gradient, bottom
+  peach: rgb("#FFDCC4"),           // page background, top
+  lilac: rgb("#DDCBF6"),           // page background, bottom
   grape: rgb("#43205F"),           // all running text, strings, RSVP bar
   white: rgb("#FFFFFF"),
   label: rgb("#A62A4C"),           // WHEN / WHERE labels
@@ -63,8 +63,11 @@
 #let page-h = 210mm
 #let tie = (74mm, 87mm)            // where the strings meet
 
-#set page(width: page-w, height: page-h, margin: 0mm,
-  fill: gradient.linear(colours.peach, colours.lilac, angle: 90deg))
+// Background: 64 stepped bands from peach (top) to lilac (bottom)
+#set page(width: page-w, height: page-h, margin: 0mm, fill: colours.peach,
+  background: stack(..range(64).map(i => rect(width: page-w, height: page-h / 64,
+    stroke: none,
+    fill: color.mix((colours.peach, 100% - i / 63 * 100%), (colours.lilac, i / 63 * 100%))))))
 #set text(font: "Noto Sans", fill: colours.grape, lang: "en", size: 10pt)
 #set par(leading: 0.65em)
 
