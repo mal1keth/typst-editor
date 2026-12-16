@@ -2980,10 +2980,39 @@
    ],
    "depends_on": [
     "F-R06",
+    "F-R09",
     "R-18"
    ],
    "acceptance": "bash .swarm/cargo.sh both && bash .swarm/cargo.sh clippy --locked --all-targets -- -D warnings && actionlint .github/workflows/ci.yml && cd tests/parity && PARITY_MAX_WORKERS=2 PARITY_TARGET=rust pnpm exec vitest run",
    "spec": "See .swarm/specs/F-R08.md"
+  },
+  {
+   "id": "F-R09",
+   "title": "Template copy: atomic guest cap, run to completion, template lock",
+   "kind": "fix",
+   "tier": "std",
+   "risk": "high",
+   "owns": [
+    "rust-server/src/routes/templates.rs",
+    "rust-server/src/templates/mod.rs"
+   ],
+   "reads": [
+    "rust-server/src/routes/templates.rs",
+    "rust-server/src/templates/mod.rs",
+    "rust-server/src/routes/projects.rs",
+    "rust-server/src/locks.rs"
+   ],
+   "decisions": [
+    "D-017",
+    "D-043"
+   ],
+   "depends_on": [
+    "R-15",
+    "F-R07",
+    "F-R05"
+   ],
+   "acceptance": "bash .swarm/cargo.sh both && cd tests/parity && PARITY_TARGET=rust pnpm exec vitest run test/templates/",
+   "spec": "See .swarm/specs/F-R09.md"
   }
  ]
 }
