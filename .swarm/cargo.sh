@@ -20,11 +20,14 @@ inner() {
   if [ ! -d "$target/debug/deps" ] && [ -d "$shared/debug/deps" ]; then
     mkdir -p "$target"
     cp -cR "$shared/debug" "$target/" 2>/dev/null || cp -R "$shared/debug" "$target/"
-    rm -rf "$target"/debug/deps/*typst_editor_server* \
-           "$target"/debug/.fingerprint/typst-editor-server-* \
-           "$target"/debug/incremental/typst_editor_server-* \
-           "$target"/debug/libtypst_editor_server.* \
-           "$target"/debug/typst-editor-server "$target"/debug/typst-editor-server.d
+  fi
+  # This crate's artifacts must come from THIS worktree: whenever the dir was
+  # last used by another worktree (or seeded from the shared dir), drop them.
+  if [ "$(cat "$target/.swarm-owner" 2>/dev/null)" != "$root" ]; then
+    cargo clean -p typst-editor-server --manifest-path "$root/rust-server/Cargo.toml" >/dev/null 2>&1 || true
+    rm -f "$target/debug/typst-editor-server"
+    mkdir -p "$target"
+    printf '%s\n' "$root" > "$target/.swarm-owner"
   fi
   if [ "$sub" = both ]; then
     shift
