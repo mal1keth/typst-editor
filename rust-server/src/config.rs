@@ -39,20 +39,10 @@ pub struct Config {
     pub yjs_gc: Duration,
 }
 
+use crate::http::json::{is_js_space, js_trim};
+
 /// Decide which JWT secret to use (apps/server/src/lib/jwt.ts). In production a real secret
 /// is required: missing, blank, or a known placeholder value is an error.
-/// JavaScript `String.prototype.trim` whitespace: Unicode White_Space plus U+FEFF, not U+0085.
-fn is_js_space(c: char) -> bool {
-    matches!(c,
-        '\u{9}'..='\u{D}' | ' ' | '\u{A0}' | '\u{1680}' | '\u{2000}'..='\u{200A}'
-        | '\u{2028}' | '\u{2029}' | '\u{202F}' | '\u{205F}' | '\u{3000}' | '\u{FEFF}')
-}
-
-/// Same set as http::json::js_trim (D-019).
-fn js_trim(s: &str) -> &str {
-    s.trim_matches(is_js_space)
-}
-
 pub fn resolve_jwt_secret(is_production: bool, value: Option<&str>) -> Result<String, ConfigError> {
     let value = value.unwrap_or("");
     if is_production {
@@ -72,15 +62,13 @@ pub fn resolve_jwt_secret(is_production: bool, value: Option<&str>) -> Result<St
     Ok(if value.is_empty() { DEV_FALLBACK_SECRET.to_string() } else { value.to_string() })
 }
 
-/// The PORT the server listens on (also used by `--healthcheck`): leading digits, else 3000.
-pub fn parse_port(raw: Option<&str>) -> u16 {
-    let digits: String = raw
-        .unwrap_or("")
-        .trim_start()
-        .chars()
-        .take_while(char::is_ascii_digit)
-        .collect();
-    digits.parse::<u16>().ok().filter(|p| *p != 0).unwrap_or(3000)
+/// PORT like Node's `parseInt(process.env.PORT || "3000")`: unset or empty is 3000, else strict.
+/// Used by the server and by `--healthcheck`.
+pub fn port_from_env(raw: Option<&str>) -> Result<u16, ConfigError> {
+    match raw {
+        None | Some("") => Ok(3000),
+        Some(r) => parse_port_strict(r),
+    }
 }
 
 const PORT_ERROR: &str = "PORT must be a number between 0 and 65535";
@@ -159,7 +147,7 @@ impl Config {
         // Like apps/server/src/lib/env.ts envInt: all ASCII digits after trimming, else the default.
         let int_ms = |name: &str, default: u64| -> Duration {
             let ms = get(name)
-                .map(|v| v.trim().to_string())
+                .map(|v| js_trim(&v).to_string())
                 .filter(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()))
                 .and_then(|v| v.parse::<u64>().ok())
                 .unwrap_or(default);
@@ -184,10 +172,7 @@ impl Config {
         let jwt_secret = resolve_jwt_secret(is_production, get("JWT_SECRET").as_deref())?;
 
         Ok(Config {
-            port: match get("PORT") {
-                Some(raw) => parse_port_strict(&raw)?,
-                None => 3000,
-            },
+            port: port_from_env(get("PORT").as_deref())?,
             is_production,
             jwt_secret,
             data_dir: path("DATA_DIR", "data")?,
@@ -302,6 +287,8 @@ mod tests {
         let d = |k: &str, v: &str| cfg(&[(k, v)]).unwrap();
         assert_eq!(d("THUMBNAIL_TIMEOUT_MS", " 150 ").thumbnail_timeout, Duration::from_millis(150));
         assert_eq!(d("THUMBNAIL_TIMEOUT_MS", "0").thumbnail_timeout, Duration::ZERO);
+        assert_eq!(d("YJS_GC_MS", "\u{FEFF}5\u{3000}").yjs_gc, Duration::from_millis(5));
+        assert_eq!(d("YJS_GC_MS", "\u{0085}5").yjs_gc, Duration::from_millis(60_000));
         for bad in ["", "abc", "-5", "1.5", "12ms", "1e3"] {
             assert_eq!(d("THUMBNAIL_TIMEOUT_MS", bad).thumbnail_timeout, Duration::from_millis(20_000), "{bad}");
         }
@@ -325,9 +312,10 @@ mod tests {
         assert_eq!(c.port, 8081);
         assert_eq!(c.data_dir, PathBuf::from("/tmp/xyz"));
         assert_eq!(c.template_owner_github_login.as_deref(), Some("me"));
-        assert_eq!(parse_port(Some("8080abc")), 8080);
-        assert_eq!(parse_port(Some("nope")), 3000);
-        assert_eq!(parse_port(None), 3000);
+        assert_eq!(port_from_env(Some("8080abc")).unwrap(), 8080);
+        assert!(port_from_env(Some("nope")).is_err());
+        assert_eq!(port_from_env(None).unwrap(), 3000);
+        assert_eq!(port_from_env(Some("")).unwrap(), 3000);
         let c = cfg(&[("TEMPLATE_OWNER_GITHUB_LOGIN", "")]).unwrap();
         assert_eq!(c.template_owner_github_login, None);
     }
@@ -370,7 +358,8 @@ mod tests {
         assert_eq!(cfg(&[("PORT", " 42abc")]).unwrap().port, 42);
         assert_eq!(cfg(&[("PORT", "0")]).unwrap().port, 0);
         assert_eq!(cfg(&[]).unwrap().port, 3000);
-        for bad in ["web", "70000", "-1", "", "99999999999999999999999"] {
+        assert_eq!(cfg(&[("PORT", "")]).unwrap().port, 3000);
+        for bad in ["web", "70000", "-1", " ", "99999999999999999999999"] {
             assert_eq!(msg(cfg(&[("PORT", bad)])), "PORT must be a number between 0 and 65535", "{bad}");
         }
     }

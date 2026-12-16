@@ -65,6 +65,9 @@ fn parse_offset(z: &str) -> Option<FixedOffset> {
         _ => return None,
     };
     let body = &z[1..];
+    if !body.is_ascii() {
+        return None;
+    }
     let (h, m) = if let Some((h, m)) = body.split_once(':') {
         (digits(h, 2, 2)?, digits(m, 2, 2)?)
     } else if body.len() == 4 {
@@ -147,5 +150,11 @@ mod tests {
         assert_eq!(iso_from_millis(1_765_879_872_345), "2025-12-16T10:11:12.345Z");
         assert_eq!(iso_from_millis(0), "1970-01-01T00:00:00.000Z");
         assert_eq!(parse_js_date(&s).unwrap().timestamp_millis() / 1000, now_millis() / 1000);
+    }
+
+    #[test]
+    fn non_ascii_offset_is_none() {
+        assert_eq!(parse_js_date("2025-12-16T10:00+1\u{20AC}"), None);
+        assert_eq!(parse_js_date("2025-12-16T10:00+\u{20AC}1"), None);
     }
 }

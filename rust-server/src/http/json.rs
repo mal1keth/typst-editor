@@ -25,6 +25,59 @@ async fn read_all(req: Request) -> Result<Bytes, AppError> {
     }
 }
 
+/// `JSON.parse(utf8 decode)`: one leading BOM stripped, invalid UTF-8 lossy, and `\uD800`-`\uDFFF`
+/// escapes that are not a valid high+low pair become U+FFFD (a lone surrogate written as UTF-8).
+pub fn parse_js_json(bytes: &[u8]) -> Result<Value, serde_json::Error> {
+    let text = String::from_utf8_lossy(bytes);
+    let text = text.strip_prefix('\u{FEFF}').unwrap_or(&text);
+    serde_json::from_str(&fix_lone_surrogates(text))
+}
+
+fn hex4(b: &[u8]) -> Option<u32> {
+    if b.len() < 4 || !b[..4].iter().all(u8::is_ascii_hexdigit) {
+        return None;
+    }
+    u32::from_str_radix(std::str::from_utf8(&b[..4]).ok()?, 16).ok()
+}
+
+fn fix_lone_surrogates(text: &str) -> std::borrow::Cow<'_, str> {
+    if !text.contains("\\u") {
+        return text.into();
+    }
+    let b = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let (mut i, mut start) = (0, 0);
+    while i < b.len() {
+        if b[i] != b'\\' {
+            i += 1;
+            continue;
+        }
+        if b.get(i + 1) == Some(&b'u') {
+            if let Some(cu) = hex4(&b[i + 2..]) {
+                if (0xD800..=0xDFFF).contains(&cu) {
+                    let low = (cu < 0xDC00 && b.get(i + 6) == Some(&b'\\') && b.get(i + 7) == Some(&b'u'))
+                        .then(|| hex4(&b[i + 8..]))
+                        .flatten()
+                        .filter(|l| (0xDC00..=0xDFFF).contains(l));
+                    out.push_str(&text[start..i]);
+                    if low.is_some() {
+                        out.push_str(&text[i..i + 12]);
+                        i += 12;
+                    } else {
+                        out.push('\u{FFFD}');
+                        i += 6;
+                    }
+                    start = i;
+                    continue;
+                }
+            }
+        }
+        i += 2; // skip the escaped character
+    }
+    out.push_str(&text[start..]);
+    out.into()
+}
+
 pub struct JsonBody(pub Value);
 pub struct RawBody(pub Bytes);
 
@@ -32,7 +85,7 @@ impl FromRequest<AppState> for JsonBody {
     type Rejection = AppError;
     async fn from_request(req: Request, _state: &AppState) -> Result<Self, AppError> {
         let bytes = read_all(req).await?;
-        serde_json::from_slice::<Value>(&bytes)
+        parse_js_json(&bytes)
             .map(JsonBody)
             .map_err(|_| AppError::json(StatusCode::BAD_REQUEST, "Malformed JSON body"))
     }
@@ -45,19 +98,20 @@ impl FromRequest<AppState> for RawBody {
     }
 }
 
-/// `body.key` / `body?.key`: null body is a TypeError (500), other non-objects give undefined,
-/// null values count as undefined.
+/// `body.key` / `body?.key` (D-041): absent key or non-object body is `None` (undefined), a JSON
+/// null is `Some(Value::Null)`. A null body is a TypeError (500).
 pub fn field<'a>(body: &'a Value, key: &str) -> Result<Option<&'a Value>, AppError> {
     match body {
         Value::Null => Err(AppError::internal("TypeError: cannot read properties of null")),
-        Value::Object(m) => Ok(m.get(key).filter(|v| !v.is_null())),
+        Value::Object(m) => Ok(m.get(key)),
         _ => Ok(None),
     }
 }
 
+/// A string field; absent or null gives `None`, any other type is a TypeError (500).
 pub fn opt_str<'a>(body: &'a Value, key: &str) -> Result<Option<&'a str>, AppError> {
     match field(body, key)? {
-        None => Ok(None),
+        None | Some(Value::Null) => Ok(None),
         Some(Value::String(s)) => Ok(Some(s.as_str())),
         Some(_) => Err(AppError::internal(format!("TypeError: {key} is not a string"))),
     }
@@ -72,8 +126,15 @@ pub fn truthy(v: Option<&Value>) -> bool {
     }
 }
 
+/// JS `String.prototype.trim` set: Unicode White_Space minus U+0085, plus U+FEFF (D-041).
+pub fn is_js_space(c: char) -> bool {
+    matches!(c,
+        '\u{9}'..='\u{D}' | ' ' | '\u{A0}' | '\u{1680}' | '\u{2000}'..='\u{200A}'
+        | '\u{2028}' | '\u{2029}' | '\u{202F}' | '\u{205F}' | '\u{3000}' | '\u{FEFF}')
+}
+
 pub fn js_trim(s: &str) -> &str {
-    s.trim_matches(|c: char| c.is_whitespace() || c == '\u{FEFF}')
+    s.trim_matches(is_js_space)
 }
 
 pub fn js_len(s: &str) -> usize {
@@ -129,7 +190,7 @@ mod tests {
         assert!(field(&Value::Null, "a").is_err());
         assert!(field(&json!([1]), "a").unwrap().is_none());
         assert!(field(&json!("s"), "a").unwrap().is_none());
-        assert!(field(&json!({"a":null}), "a").unwrap().is_none());
+        assert_eq!(field(&json!({"a":null}), "a").unwrap(), Some(&Value::Null));
         assert!(field(&json!({}), "a").unwrap().is_none());
         assert_eq!(field(&json!({"a":0}), "a").unwrap(), Some(&json!(0)));
     }
@@ -164,9 +225,23 @@ mod tests {
     fn js_string_helpers() {
         assert_eq!(js_trim("\u{FEFF} \u{00A0}\u{2003}a b\n\t\u{3000}"), "a b");
         assert_eq!(js_trim("\u{200B}x"), "\u{200B}x");
+        assert_eq!(js_trim("\u{0085}"), "\u{0085}");
+        assert_eq!(js_trim("\u{FEFF} x "), "x");
         assert_eq!(js_len("abc"), 3);
         assert_eq!(js_len("é"), 1);
         assert_eq!(js_len("😀"), 2);
         assert_eq!(js_to_lower("ÀBC"), "àbc");
+    }
+
+    #[test]
+    fn js_json_parse() {
+        assert_eq!(parse_js_json(b"\xEF\xBB\xBF{\"a\":1}").unwrap(), json!({"a":1}));
+        assert!(parse_js_json(b"\xEF\xBB\xBF\xEF\xBB\xBF{}").is_err());
+        assert_eq!(parse_js_json(b"{\"a\":\"x\xFFy\"}").unwrap(), json!({"a":"x\u{FFFD}y"}));
+        assert_eq!(parse_js_json(br#"{"a":"\uD800"}"#).unwrap(), json!({"a":"\u{FFFD}"}));
+        assert_eq!(parse_js_json(br#"{"a":"\uDC00x\uD800\u0041"}"#).unwrap(), json!({"a":"\u{FFFD}x\u{FFFD}A"}));
+        assert_eq!(parse_js_json(br#"{"a":"\uD83D\uDE00"}"#).unwrap(), json!({"a":"\u{1F600}"}));
+        assert_eq!(parse_js_json(br#"{"a":"\\uD800"}"#).unwrap(), json!({"a":"\\uD800"}));
+        assert_eq!(parse_js_json(br#"{"a":"\uDE00\uD83D"}"#).unwrap(), json!({"a":"\u{FFFD}\u{FFFD}"}));
     }
 }

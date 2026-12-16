@@ -171,8 +171,11 @@ async fn run_with(config: Config, mut signals: Signals) -> Result<(), Box<dyn st
 }
 
 /// `--healthcheck`: GET 127.0.0.1:$PORT/api/health with a 2 s budget; true iff it answers 200.
+/// PORT is parsed exactly like the server does, so an invalid PORT fails the probe.
 pub fn healthcheck() -> bool {
-    let port = config::parse_port(std::env::var("PORT").ok().as_deref());
+    let Ok(port) = config::port_from_env(std::env::var("PORT").ok().as_deref()) else {
+        return false;
+    };
     let timeout = Duration::from_secs(2);
     let probe = || -> std::io::Result<bool> {
         let mut stream = TcpStream::connect_timeout(&SocketAddr::from((Ipv4Addr::LOCALHOST, port)), timeout)?;
