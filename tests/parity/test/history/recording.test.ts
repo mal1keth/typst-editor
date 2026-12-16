@@ -156,7 +156,7 @@ describe("edit history recording", () => {
     const res = await asU("PUT", `/api/projects/${P}/files/same.typ`, { content: "x\n" });
     expect(res.status).toBe(200);
     expect(res.json()).toEqual({ ok: true, path: "same.typ" });
-    await sleep(300);
+    await sleep(2500);
     expect(historyRows(P)).toEqual([]);
   });
 
@@ -192,7 +192,7 @@ describe("edit history recording", () => {
     const P = createProject(server, db, U, {}, { name: "rec-folder" });
     const res = await asU("POST", `/api/projects/${P}/files`, { path: "dir", isDirectory: true });
     expect(res.status).toBe(201);
-    await sleep(300);
+    await sleep(2500);
     expect(historyRows(P)).toEqual([]);
   });
 
@@ -236,7 +236,7 @@ describe("edit history recording", () => {
       const res = await asU("GET", path);
       expect(res.status, path).toBe(200);
     }
-    await sleep(300);
+    await sleep(2500);
     expect(historyRows(P)).toEqual([]);
   });
 

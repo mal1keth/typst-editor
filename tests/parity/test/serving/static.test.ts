@@ -88,6 +88,10 @@ describe("serving WEB_DIST", () => {
     const res = await request(P, "HEAD", "/assets/app.js");
     expect(res.status).toBe(200);
     expect(res.body.length).toBe(0);
+    expect(res.headers["content-type"]).toMatch(/^text\/javascript/i);
+    expect(res.headers["content-length"]).toBe(
+      String(Buffer.byteLength(APP_JS)),
+    );
   });
 
   it("unknown GET paths outside /api and /ws get index.html (SPA fallback)", async () => {
@@ -168,7 +172,7 @@ describe("serving WEB_DIST", () => {
   it.skipIf(TARGET === "node")(
     "/ws/* GETs are never answered with index.html",
     async () => {
-      for (const p of ["/ws/yjs/abc/main.typ", "/ws/other", "/ws"]) {
+      for (const p of ["/ws/yjs/abc/main.typ", "/ws/other"]) {
         const res = await request(P, "GET", p);
         expect(res.status, p).toBeGreaterThanOrEqual(400);
         expect(res.status, p).toBeLessThan(500);

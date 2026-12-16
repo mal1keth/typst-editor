@@ -245,6 +245,9 @@ describe("startup", () => {
     expect(res.json()).toEqual({ error: "Thumbnail not found" });
     expect(regularFiles(join(s5.dataDir, "thumbnails"))).toEqual([]);
     const list = await request(s5, "GET", "/api/templates");
-    expect(list.text).toContain("miss-tpl");
+    expect(list.status).toBe(200);
+    expect(
+      list.json<{ templates: { slug: string }[] }>().templates.map((t) => t.slug),
+    ).toContain("miss-tpl");
   });
 });
