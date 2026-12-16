@@ -533,3 +533,17 @@ the SUFFIX rule wins: it maps to itself + (len(to) − len(from)), i.e. after th
 position keeps its character. Why: a jump targets the clicked character; text typed just before it
 must not pull the cursor off it. W-0's property test encodes this; D-029 contradicted it.
 Applies to: W-3
+
+## D-031: mapOffset rule (supersedes D-025's middle rules, D-029 and D-030)
+Supersedes: D-029, D-030; D-025's "S not overlapping P" and rule order
+Decision: in normalised coordinates, with L = len(from), M = len(to), Δ = M − L,
+P = longest common prefix length and S = longest common suffix length, BOTH computed independently
+(each ≤ min(L, M); S may overlap P), apply in this order:
+1. p ≥ L − S → p + Δ;
+2. else p ≤ P → p;
+3. else → P.
+Line-ending normalisation and the conversions into and out of normalised coordinates stay as D-025.
+Why: edits next to repeated characters are ambiguous; checking the overlapping suffix first keeps every
+character outside any single-region edit (W-0's property test), and where prefix and suffix overlap both
+readings keep the character.
+Applies to: W-3
