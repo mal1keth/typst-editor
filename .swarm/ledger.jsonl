@@ -101,3 +101,4 @@
 {"merge": "F-R08", "integration_sha": "cfb29de", "note": "141 unit; clippy clean; 547/547 on rerun; flake: Address already in use (port race)"}
 {"leaf": "K0-05", "attempt": 1, "model": "sonnet", "status": "done", "wave": "K-fix"}
 {"merge": "F-R10+main", "integration_sha": "7936be3", "note": "server 528; cargo 141; parity node 541/6skip; rust 547"}
+{"incident": "K0-05 commit reverted F-R10 files outside its ownership; planner restored ci.yml and rust-server/Dockerfile from 89a4bbe"}
