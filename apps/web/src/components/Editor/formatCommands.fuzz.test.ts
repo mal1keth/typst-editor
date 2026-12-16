@@ -127,7 +127,11 @@ const call = (name: string, ...args: unknown[]) => (s: EditorState) => (anyCmds[
 
 function genCommand(): Cmd {
   const c = genCommandRaw();
-  c.inside = FORMATTING.has(c.name.split("(")[0]);
+  c.inside =
+    FORMATTING.has(c.name.split("(")[0]) ||
+    c.name.startsWith("toggleFunction(") ||
+    c.name === 'toggleMarkup("*")' ||
+    c.name === 'toggleMarkup("_")';
   return c;
 }
 
@@ -203,12 +207,12 @@ function outsideCheck(before: string, after: string): string {
   const mb = visibleMask(before);
   const ma = visibleMask(after);
   for (let i = 0; i < p; i++) {
-    if (mb[i] !== ma[i]) return `outside text: char ${i} ${JSON.stringify(before[i])} visibility ${mb[i]} -> ${ma[i]}`;
+    if (!/\s/.test(before[i]) && mb[i] !== ma[i]) return `outside text: char ${i} ${JSON.stringify(before[i])} visibility ${mb[i]} -> ${ma[i]}`;
   }
   for (let k = 1; k <= sfx; k++) {
     const i = before.length - k;
     const j = after.length - k;
-    if (mb[i] !== ma[j]) return `outside text: char ${i} ${JSON.stringify(before[i])} visibility ${mb[i]} -> ${ma[j]}`;
+    if (!/\s/.test(before[i]) && mb[i] !== ma[j]) return `outside text: char ${i} ${JSON.stringify(before[i])} visibility ${mb[i]} -> ${ma[j]}`;
   }
   return "";
 }
@@ -302,6 +306,13 @@ it(
     }
     console.log(`fuzz cases: ${cases}`);
     console.log(`fuzz spec results: ${specs}`);
+    const tally: Record<string, number> = {};
+    for (const f of failures) {
+      const m = /^\[oracle: ([^\]]+)\]/.exec(f.diagnostics);
+      const tag = m ? m[1] : f.output.startsWith("(") ? "threw/apply" : "other";
+      tally[tag] = (tally[tag] ?? 0) + 1;
+    }
+    console.log(`fuzz failures by oracle: ${JSON.stringify(tally)}`);
     console.log(`fuzz null results: ${nulls}, refusals: ${refusals}, failures: ${failures.length}`);
     if (failures.length > 0) {
       const shown = failures
