@@ -1,6 +1,6 @@
 import { randomUUID, createHash } from "node:crypto";
 import * as Y from "yjs";
-import { checkUpdate } from "./validate-update.js";
+import { checkUpdate, type CheckOptions, type CheckResult } from "./validate-update.js";
 import { readProjectFile, writeProjectFile } from "../lib/storage.js";
 import { GUEST_DOCUMENT_TOO_LARGE } from "../lib/guest.js";
 import { recordEdit, type FileChange } from "../lib/history.js";
@@ -46,6 +46,8 @@ const INCOMPLETE_UPDATE_REASON = "Update refers to changes the server does not h
 const FOREIGN_CLIENT_REASON = "Update contains another tab's changes";
 const NON_TEXT_REASON = "Update changes something other than the file's text";
 const MALFORMED_UPDATE_REASON = "Update could not be read";
+/** Close reason for every socket of a document dropped by the safety net (D-030 item 6). */
+const DOCUMENT_RESET_REASON = "Document reset; reconnect";
 /** Close reason when a socket has not read what it was sent (see maxSyncBufferedBytes). */
 const SEND_BUFFER_FULL_REASON = "Too much data waiting to be sent; reconnect";
 
@@ -60,6 +62,17 @@ let maxRefusedRestores = 5;
 let refusalWindowMs = 10_000;
 /** A sync is not queued behind more than this many unsent bytes (8 MiB). */
 let maxSyncBufferedBytes = 8 * 1024 * 1024;
+
+/** Client IDs one session may own in one document (D-030 item 4). */
+const MAX_CLIENTS_PER_SESSION = 8;
+
+/** The validator; replaced only by tests, to test the safety net. */
+let validateUpdate: (update: Uint8Array, opts: CheckOptions) => CheckResult = checkUpdate;
+
+/** Test-only: replace the update validator (null: the real one). */
+export function _setValidatorForTests(fn: ((update: Uint8Array, opts: CheckOptions) => CheckResult) | null): void {
+  validateUpdate = fn ?? checkUpdate;
+}
 
 /** Test-only: change the limits above (5 restores in 10 s, and 8 MiB, by default). */
 export function _setYjsLimitsForTests(limits: {
@@ -107,8 +120,10 @@ interface DocState {
    */
   appliedSeqs: Map<string, number>;
   /**
-   * Which session owns each Yjs clientID a writer has used (D-028). The
-   * server's own clientID, which built the doc from disk, is never here.
+   * Which session owns each Yjs clientID a writer has used (D-028), by the
+   * socket's session id alone (D-030 item 5), so a share-link tab whose login
+   * changed keeps its clients. The server's own clientID, which built the doc
+   * from disk, is never here.
    */
   clientOwners: Map<number, string>;
   /** The session of each open socket, to acknowledge its saves. */
@@ -183,6 +198,11 @@ export function _openDocKeysForTests(): string[] {
 /** Test-only: the server's in-memory Y.Doc for a file, if open. */
 export function _docForTests(projectId: string, filePath: string): Y.Doc | undefined {
   return docs.get(getDocKey(projectId, filePath))?.doc;
+}
+
+/** Test-only: a copy of the document's client-ID owners (client → session id). */
+export function _ownersForTests(projectId: string, filePath: string): Map<number, string> {
+  return new Map(docs.get(getDocKey(projectId, filePath))?.clientOwners ?? []);
 }
 
 /** Test-only: the sessions ("userId:session") whose applied seq the document holds. */
@@ -454,6 +474,21 @@ export function flushProjectDocs(projectId: string): void {
   }
 }
 
+/**
+ * Drops a document from memory (its timers cleared, its Y.Doc destroyed).
+ * Only the map's entry for this very document is removed: a document reset by
+ * the safety net may already have a successor under the same key.
+ */
+function dropDoc(state: DocState): void {
+  if (state.saveTimer) clearTimeout(state.saveTimer);
+  if (state.gcTimer) clearTimeout(state.gcTimer);
+  state.saveTimer = null;
+  state.gcTimer = null;
+  state.doc.destroy();
+  const key = getDocKey(state.projectId, state.filePath);
+  if (docs.get(key) === state) docs.delete(key);
+}
+
 function scheduleGC(state: DocState) {
   state.gcTimer = setTimeout(() => {
     try {
@@ -466,12 +501,8 @@ function scheduleGC(state: DocState) {
         `Yjs: final save of ${JSON.stringify(state.filePath)} in project ${state.projectId} failed (${errorCode(err)})`,
       );
     } finally {
-      if (state.saveTimer) clearTimeout(state.saveTimer);
-
       // Remove from memory, even if the persist failed
-      state.doc.destroy();
-      const key = getDocKey(state.projectId, state.filePath);
-      docs.delete(key);
+      dropDoc(state);
     }
   }, gcDelayMs);
 }
@@ -528,6 +559,11 @@ export function handleYjsConnection(
       ? `${userInfo?.userId ?? "anon"}:${requestedSession}`
       : randomUUID();
   state.sessions.set(ws, session);
+  // Who owns client IDs (D-030 item 5): the session id alone, so a change of
+  // login on a share link keeps the tab's clients. A socket without a valid
+  // one owns them under its random session.
+  const owner =
+    requestedSession !== undefined && SESSION_RE.test(requestedSession) ? `sid:${requestedSession}` : session;
   const key = getDocKey(projectId, filePath);
 
   const doc = state.doc;
@@ -604,6 +640,8 @@ export function handleYjsConnection(
   joinPresence(projectId, ws, userInfo);
 
   ws.addEventListener("message", (event) => {
+    // The safety net dropped this socket's document and is closing it.
+    if (docs.get(key) !== state) return;
     // Normally ws's maxPayload (see createYjsWebSocket) rejects oversize
     // messages before they get here; this is a second line of defence.
     if (messageByteLength(event.data) > MAX_WS_MESSAGE_BYTES) {
@@ -658,12 +696,18 @@ export function handleYjsConnection(
         }
 
         const update = msg.data;
-        const checked = checkUpdate(update, {
+        let checked = validateUpdate(update, {
           textKey: "content",
           ownerOf: (c) => state.clientOwners.get(c),
           known: (c) => doc.store.clients.has(c),
-          session,
+          session: owner,
         });
+        if (checked.ok && checked.claims.length > 0) {
+          // A session owns at most MAX_CLIENTS_PER_SESSION client IDs here.
+          let owned = 0;
+          for (const o of state.clientOwners.values()) if (o === owner) owned++;
+          if (owned + checked.claims.length > MAX_CLIENTS_PER_SESSION) checked = { ok: false, reason: "foreign-client" };
+        }
         if (!checked.ok) {
           console.warn(
             `Yjs: refused an update (${checked.reason}) for ${JSON.stringify(filePath)} in project ${projectId}; closing the socket`,
@@ -685,6 +729,7 @@ export function handleYjsConnection(
         const capture = (u: Uint8Array) => {
           integrated = integrated ? Y.mergeUpdates([integrated, u]) : u;
         };
+        const rootsBefore = new Set(doc.share.keys());
         doc.on("update", capture);
         let threw = false;
         try {
@@ -693,6 +738,28 @@ export function handleYjsConnection(
           threw = true;
         } finally {
           doc.off("update", capture);
+        }
+
+        // Safety net (D-030 item 6): the validator let a new root in. The
+        // whole document is suspect, not just this writer's socket: save its
+        // text (only text is saved), close every socket of it and drop it,
+        // so tabs reconnect to a clean rebuild from disk (a new lineage).
+        if ([...doc.share.keys()].some((k) => !rootsBefore.has(k))) {
+          doc.store.pendingStructs = null;
+          doc.store.pendingDs = null;
+          console.error(
+            `Yjs: an update from session ${session} added a root other than the text to ${JSON.stringify(filePath)} in project ${projectId}; the validator missed it. Saving the text and resetting the document`,
+          );
+          try {
+            persistDoc(state);
+          } catch (err) {
+            console.error(
+              `Yjs: save of ${JSON.stringify(filePath)} in project ${projectId} before its reset failed (${errorCode(err)})`,
+            );
+          }
+          dropDoc(state);
+          for (const conn of [...state.conns]) conn.close(WS_CLOSE_TRY_AGAIN_LATER, DOCUMENT_RESET_REASON);
+          return;
         }
 
         // Refuse an update that cannot be read, or whose dependencies the
@@ -709,16 +776,9 @@ export function handleYjsConnection(
           return;
         }
 
-        for (const c of checked.claims) state.clientOwners.set(c, session);
-        // Safety net: nothing but the text root may exist.
-        if ([...doc.share.keys()].some((k) => k !== "content")) {
-          console.error(
-            `Yjs: an update added a root other than the text to ${JSON.stringify(filePath)} in project ${projectId}; the validator missed it`,
-          );
-          broadcastUpdate(integrated);
-          ws.close(WS_CLOSE_POLICY_VIOLATION, NON_TEXT_REASON);
-          return;
-        }
+        // A claim is recorded only for a client whose structs integrated
+        // (D-030 item 4).
+        for (const c of checked.claims) if (doc.store.clients.has(c)) state.clientOwners.set(c, owner);
 
         const textAfter = restore ? ytext.toString() : "";
         // Whether the restore overwrote text its tab had not seen (someone
@@ -768,8 +828,9 @@ export function handleYjsConnection(
     state.conns.delete(ws);
     state.sessions.delete(ws);
 
-    // Schedule GC if no more connections to this file
-    if (state.conns.size === 0) {
+    // Schedule GC if no more connections to this file (not for a document
+    // the safety net already dropped).
+    if (state.conns.size === 0 && docs.get(key) === state) {
       scheduleGC(state);
     }
 

@@ -1,7 +1,15 @@
-// checkUpdate (D-028): ownership of client IDs and text-only content.
-import { describe, it, expect } from "vitest";
+// checkUpdate (D-028): ownership of client IDs and text-only content; and,
+// over bare sockets, the attacks of the D-030 security review (H1-H3, M4),
+// the claim cap and the safety net. validate-update.test.ts tests each rule.
+import { describe, it, expect, vi, beforeAll, afterEach } from "vitest";
 import * as Y from "yjs";
+import { serve, type ServerType } from "@hono/node-server";
+import { Hono } from "hono";
+import WsWebSocket, { type WebSocketServer } from "ws";
 import { checkUpdate } from "../src/ws/validate-update.js";
+import { readProjectFile } from "../src/lib/storage.js";
+import { decodeServerFrame, encodeClientUpdate, flattenServerFrame } from "./ws-frames.js";
+import { authCookie, createProject, createShareLink, createUser } from "./helpers.js";
 
 const SERVER_CLIENT = 1;
 const owners = new Map<number, string>([[100, "me"], [200, "other"]]);
@@ -75,4 +83,292 @@ describe("checkUpdate", () => {
       expect(checkUpdate(updateBy(100, build), opts())).toEqual({ ok: false, reason: "non-text" });
     });
   }
+});
+
+// ── Attacks over bare sockets (D-030) ─────────────────────────────────
+
+type YjsServer = typeof import("../src/ws/yjs-server.js");
+
+const FILE = "main.typ";
+const INITIAL = "Hello world";
+const SLOW = { saveMs: 60_000, gcMs: 60_000 };
+const FOREIGN_CLIENT_REASON = "Update contains another tab's changes";
+const MALFORMED_UPDATE_REASON = "Update could not be read";
+const RESET_REASON = "Document reset; reconnect";
+
+const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+
+async function until(check: () => boolean, label: string, ms = 5000): Promise<void> {
+  const deadline = Date.now() + ms;
+  while (!check()) {
+    if (Date.now() > deadline) throw new Error(`timeout: ${label}`);
+    await sleep(20);
+  }
+}
+
+const disk = (projectId: string) => readProjectFile(projectId, FILE);
+
+interface Running {
+  server: ServerType;
+  wss: WebSocketServer;
+  yjs: YjsServer;
+  port: number;
+}
+let running: Running | null = null;
+
+async function startServer(delays: { saveMs: number; gcMs: number }): Promise<Running> {
+  const { createYjsWebSocket } = await import("../src/ws/yjs-route.js");
+  const yjs: YjsServer = await import("../src/ws/yjs-server.js");
+  yjs._setYjsTimersForTests(delays);
+  const app = new Hono();
+  const { injectWebSocket, wss } = createYjsWebSocket(app);
+  let server!: ServerType;
+  const port = await new Promise<number>((resolve) => {
+    server = serve({ fetch: app.fetch, port: 0, hostname: "127.0.0.1" }, (info) => resolve(info.port));
+  });
+  injectWebSocket(server);
+  running = { server, wss, yjs, port };
+  return running;
+}
+
+async function crash(r: Running): Promise<void> {
+  const closed = new Promise<void>((resolve) => r.server.close(() => resolve()));
+  for (const ws of r.wss.clients) ws.terminate();
+  await sleep(50);
+  r.yjs._dropAllDocsForTests();
+  await Promise.race([closed, sleep(1000)]);
+  vi.resetModules();
+  running = null;
+}
+
+interface ServerMessage {
+  type: string;
+  data?: number[];
+  lineage?: string;
+  seq?: number;
+}
+
+interface Raw {
+  ws: WsWebSocket;
+  messages: ServerMessage[];
+  closed: Promise<{ code: number; reason: string }>;
+}
+
+let ownerId: string;
+let ownerCookie: string;
+
+/**
+ * A bare socket. With `shareToken`, it sends `cookie` only if given (a
+ * logged-in visitor of a share link); otherwise the owner's cookie.
+ */
+function openRaw(r: Running, projectId: string, opts: { session?: string; cookie?: string; shareToken?: string } = {}): Raw {
+  const query = new URLSearchParams({ v: "3" });
+  if (opts.session !== undefined) query.set("session", opts.session);
+  if (opts.shareToken !== undefined) query.set("shareToken", opts.shareToken);
+  const cookie = opts.shareToken === undefined ? (opts.cookie ?? ownerCookie) : opts.cookie;
+  const ws = new WsWebSocket(`ws://127.0.0.1:${r.port}/ws/yjs/${projectId}/${FILE}?${query}`, {
+    headers: cookie === undefined ? {} : { Cookie: cookie },
+  });
+  const messages: ServerMessage[] = [];
+  ws.on("message", (data, isBinary) =>
+    messages.push(flattenServerFrame(decodeServerFrame(data, isBinary)) as ServerMessage),
+  );
+  ws.on("error", () => {});
+  const closed = new Promise<{ code: number; reason: string }>((resolve) =>
+    ws.on("close", (code, reason) => resolve({ code, reason: reason.toString() })),
+  );
+  return { ws, messages, closed };
+}
+
+const ofType = (raw: Raw, type: string) => raw.messages.filter((m) => m.type === type);
+
+async function nth(raw: Raw, type: string, n = 1, ms = 5000): Promise<ServerMessage> {
+  await until(() => ofType(raw, type).length >= n, `${type} #${n}`, ms);
+  return ofType(raw, type)[n - 1];
+}
+
+function sendUpdate(raw: Raw, data: Uint8Array | number[], seq?: number): void {
+  raw.ws.send(encodeClientUpdate({ seq }, data instanceof Uint8Array ? data : new Uint8Array(data)));
+}
+
+function docOf(sync: ServerMessage): Y.Doc {
+  const doc = new Y.Doc();
+  Y.applyUpdate(doc, new Uint8Array(sync.data!));
+  return doc;
+}
+
+/** The update `change` makes to `doc` (which keeps the change). */
+function change(doc: Y.Doc, fn: (text: Y.Text) => void): Uint8Array {
+  const before = Y.encodeStateVector(doc);
+  fn(doc.getText("content"));
+  return Y.encodeStateAsUpdate(doc, before);
+}
+
+/** lib0's varUint, for numbers beyond 32 bits too. */
+function varUint(n: number): number[] {
+  const out: number[] = [];
+  while (n >= 128) {
+    out.push((n % 128) | 128);
+    n = Math.floor(n / 128);
+  }
+  out.push(n);
+  return out;
+}
+
+const elapsedSince = (t: number) => Date.now() - t;
+
+beforeAll(async () => {
+  ownerId = await createUser("Owner");
+  ownerCookie = await authCookie(ownerId);
+});
+
+afterEach(async () => {
+  if (running) {
+    running.yjs._setValidatorForTests?.(null);
+    await crash(running);
+  }
+});
+
+describe("D-030 attacks", () => {
+  it("H1: GC lengths that overflow a client's clock are refused (1008); the doc still syncs", async () => {
+    const projectId = await createProject(ownerId, { [FILE]: INITIAL });
+    const r = await startServer(SLOW);
+    const w = openRaw(r, projectId, { session: "tab-w-012345678" });
+    await nth(w, "sync");
+    const X = 4242;
+    const update = [
+      ...varUint(1), ...varUint(2), ...varUint(X), ...varUint(0),
+      0, ...varUint(2 ** 56),
+      0, ...varUint(2 ** 54),
+      ...varUint(0),
+    ];
+    sendUpdate(w, update, 1);
+    expect(await w.closed).toEqual({ code: 1008, reason: MALFORMED_UPDATE_REASON });
+
+    const fresh = openRaw(r, projectId, { session: "tab-f-012345678" });
+    expect(docOf(await nth(fresh, "sync")).getText("content").toString()).toBe(INITIAL);
+  });
+
+  it("H2: overlapping delete-set ranges are refused within 1 s; a large sorted delete applies in < 2 s", async () => {
+    const projectId = await createProject(ownerId, { [FILE]: INITIAL });
+    const r = await startServer({ saveMs: 200, gcMs: SLOW.gcMs });
+    const v = openRaw(r, projectId, { session: "tab-v-012345678" });
+    const vdoc = docOf(await nth(v, "sync"));
+    sendUpdate(v, change(vdoc, (t) => t.insert(t.length, "x".repeat(20_000))), 1);
+    // Delete every other inserted character: 20k structs under V's client.
+    sendUpdate(v, change(vdoc, (t) => {
+      for (let i = 0; i < 10_000; i++) t.delete(INITIAL.length + i + 1, 1);
+    }), 2);
+    expect((await nth(v, "saved")).seq).toBe(2);
+
+    const N = 10_000;
+    const ranges: number[] = [];
+    for (let i = 0; i < N; i++) ranges.push(...varUint(0), ...varUint(20_000));
+    const attack = [...varUint(0), ...varUint(1), ...varUint(vdoc.clientID), ...varUint(N), ...ranges];
+    const t0 = Date.now();
+    sendUpdate(v, attack, 3);
+    expect(await v.closed).toEqual({ code: 1008, reason: MALFORMED_UPDATE_REASON });
+    const elapsed = elapsedSince(t0);
+    console.log(`H2: overlapping delete set refused in ${elapsed} ms`);
+    expect(elapsed).toBeLessThan(1000);
+
+    // A legitimate select-all delete of a 2 MB text.
+    const big = "0123456789abcdef\n".repeat(Math.ceil((2 * 1024 * 1024) / 17));
+    const p2 = await createProject(ownerId, { [FILE]: big });
+    const b = openRaw(r, p2, { session: "tab-b-012345678" });
+    const bdoc = docOf(await nth(b, "sync", 1, 10_000));
+    const t1 = Date.now();
+    sendUpdate(b, change(bdoc, (t) => t.delete(0, t.length)), 1);
+    expect((await nth(b, "saved", 1, 10_000)).seq).toBe(1);
+    const applied = elapsedSince(t1);
+    console.log(`H2: 2 MB select-all delete saved in ${applied} ms`);
+    expect(r.yjs._docForTests(p2, FILE)!.getText("content").toString()).toBe("");
+    expect(applied).toBeLessThan(2000);
+  });
+
+  it("H3: an update of 10k Skip-only sections is refused (1008) and claims nothing", async () => {
+    const projectId = await createProject(ownerId, { [FILE]: INITIAL });
+    const r = await startServer(SLOW);
+    const w = openRaw(r, projectId, { session: "tab-w-012345678" });
+    await nth(w, "sync");
+    const bytes: number[] = [...varUint(10_000)];
+    for (let i = 0; i < 10_000; i++) bytes.push(...varUint(1), ...varUint(10_000 + i), ...varUint(0), 10, ...varUint(5));
+    bytes.push(...varUint(0));
+    sendUpdate(w, bytes, 1);
+    expect(await w.closed).toEqual({ code: 1008, reason: MALFORMED_UPDATE_REASON });
+    // Nobody had claimed a client before.
+    expect(r.yjs._ownersForTests(projectId, FILE).size).toBe(0);
+  });
+
+  it("M4: a share-link writer reconnecting anonymously under the same session keeps editing", async () => {
+    const projectId = await createProject(ownerId, { [FILE]: INITIAL });
+    const link = await createShareLink(projectId, ownerId, { permission: "write" });
+    const visitorCookie = await authCookie(await createUser("Visitor"));
+    const r = await startServer({ saveMs: 200, gcMs: SLOW.gcMs });
+    const session = "tab-m4-01234567";
+    const a = openRaw(r, projectId, { session, shareToken: link, cookie: visitorCookie });
+    const tab = docOf(await nth(a, "sync"));
+    sendUpdate(a, change(tab, (t) => t.insert(11, "1")), 1);
+    expect((await nth(a, "saved")).seq).toBe(1);
+    a.ws.close();
+    await a.closed;
+
+    // Logged out: the same tab (same Yjs client) reconnects anonymously.
+    const b = openRaw(r, projectId, { session, shareToken: link });
+    Y.applyUpdate(tab, new Uint8Array((await nth(b, "sync")).data!));
+    sendUpdate(b, change(tab, (t) => t.insert(12, "2")), 2);
+    expect((await nth(b, "saved")).seq).toBe(2);
+    expect(disk(projectId)).toBe("Hello world12");
+  });
+
+  it("a session's 9th client ID is refused (1008); its first 8 are applied", async () => {
+    const projectId = await createProject(ownerId, { [FILE]: INITIAL });
+    const r = await startServer({ saveMs: 200, gcMs: SLOW.gcMs });
+    const w = openRaw(r, projectId, { session: "tab-w-012345678" });
+    const sync = await nth(w, "sync");
+    for (let i = 1; i <= 8; i++) {
+      const d = docOf(sync);
+      d.clientID = 5000 + i;
+      sendUpdate(w, change(d, (t) => t.insert(0, String(i % 10))), i);
+      expect((await nth(w, "saved", i)).seq).toBe(i);
+    }
+    const d = docOf(sync);
+    d.clientID = 5009;
+    sendUpdate(w, change(d, (t) => t.insert(0, "9")), 9);
+    expect(await w.closed).toEqual({ code: 1008, reason: FOREIGN_CLIENT_REASON });
+    expect(r.yjs._docForTests(projectId, FILE)!.getText("content").toString()).not.toContain("9");
+  });
+
+  it("safety net: a missed root closes every socket with 1013, keeps the text and drops the doc", async () => {
+    const projectId = await createProject(ownerId, { [FILE]: INITIAL });
+    const r = await startServer({ saveMs: SLOW.saveMs, gcMs: 200 });
+    const v = openRaw(r, projectId, { session: "tab-v-012345678" });
+    const vsync = await nth(v, "sync");
+    const vdoc = docOf(vsync);
+    sendUpdate(v, change(vdoc, (t) => t.insert(11, "!")), 1);
+    const w = openRaw(r, projectId, { session: "tab-w-012345678" });
+    const wdoc = docOf(await nth(w, "sync"));
+    await until(() => r.yjs._docForTests(projectId, FILE)!.getText("content").toString() === "Hello world!", "V's edit");
+
+    r.yjs._setValidatorForTests(() => ({ ok: true, claims: [] }));
+    const before = Y.encodeStateVector(wdoc);
+    wdoc.getMap("x").set("a", 1);
+    sendUpdate(w, Y.encodeStateAsUpdate(wdoc, before), 1);
+    expect(await w.closed).toEqual({ code: 1013, reason: RESET_REASON });
+    expect(await v.closed).toEqual({ code: 1013, reason: RESET_REASON });
+    expect(disk(projectId)).toBe("Hello world!");
+    r.yjs._setValidatorForTests(null);
+
+    const again = openRaw(r, projectId, { session: "tab-v-012345678" });
+    const sync = await nth(again, "sync");
+    expect(sync.lineage).not.toBe(vsync.lineage);
+    const doc = docOf(sync);
+    expect([...doc.share.keys()]).toEqual(["content"]);
+    expect(doc.getText("content").toString()).toBe("Hello world!");
+    const serverDoc = r.yjs._docForTests(projectId, FILE)!;
+    expect([...serverDoc.share.keys()]).toEqual(["content"]);
+    // The old document's GC, scheduled when its sockets closed, leaves the new one alone.
+    await sleep(500);
+    expect(r.yjs._docForTests(projectId, FILE)).toBe(serverDoc);
+  });
 });
