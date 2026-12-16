@@ -12,7 +12,7 @@
  * so when selected they switch to --ink; strings, functions and labels keep
  * their colour (at least 4.8:1 on --selection in both modes).
  */
-import { Prec, StateField, type Extension } from "@codemirror/state";
+import { Prec, StateField, type Extension, type Text } from "@codemirror/state";
 import { EditorView } from "@codemirror/view";
 import { HighlightStyle, Language, LanguageSupport, language, syntaxHighlighting } from "@codemirror/language";
 import { styleTags, tags as t } from "@lezer/highlight";
@@ -120,8 +120,12 @@ const identTags: TagSource = styleTags({
  * offsets with no try/catch, and the wasm parser traps on several edits
  * between reparses. Remote updates and rebind diffs are multi-change, so a
  * trap threw inside ySync's dispatch and the editor diverged and froze.
- * parserSync below never throws: more than one change drops the parser for a
- * full reparse, and any failure of a single edit does the same.
+ * parserSync below never throws. A multi-change transaction is fed as ONE
+ * edit covering first change start to last change end (replaced by the new
+ * text of that span), so the parser keeps its incremental state; any failure
+ * drops the parser for a full reparse. A transaction not starting at the doc
+ * the parser last saw (e.g. via a transaction filter) also drops the parser,
+ * since replaying its edit could apply it twice.
  */
 type ParserInternals = {
   parser?: {
@@ -134,25 +138,40 @@ type ParserInternals = {
 
 function parserSyncField(parser: TypstParser): Extension {
   const p = parser as unknown as ParserInternals;
+  // The doc the parser last saw. A transaction filter can hand the field a
+  // transaction that does not start there; feeding such an edit to the parser
+  // would apply it twice, so the parser is dropped instead.
+  let lastDoc: Text | null = null;
   const field = StateField.define<null>({
-    create: () => null,
+    create(state) {
+      lastDoc = state.doc;
+      return null;
+    },
     update(_value, tr) {
+      const seen = lastDoc;
+      lastDoc = tr.state.doc;
       if (tr.startState.facet(language) !== tr.state.facet(language)) {
         p.clearParser();
         return null;
       }
       if (!tr.docChanged) return null;
-      const changes: [number, number, string][] = [];
-      tr.changes.iterChanges((fromA, toA, _fromB, _toB, inserted) => {
-        changes.push([fromA, toA, inserted.toString()]);
-      });
-      if (changes.length > 1) {
+      if (seen !== tr.startState.doc) {
         p.clearParser();
         return null;
       }
+      const spans: [number, number, number, number][] = [];
+      tr.changes.iterChanges((fromA, toA, fromB, toB) => {
+        spans.push([fromA, toA, fromB, toB]);
+      });
+      if (spans.length === 0) return null;
       try {
-        const [from, to, text] = changes[0];
-        const edits = p.parser?.edit(from, to, text);
+        // Several changes become one covering edit: the span from the first
+        // change's start to the last change's end, replaced by the new text
+        // of that span.
+        const f = spans[0];
+        const l = spans[spans.length - 1];
+        const text = tr.state.doc.sliceString(f[2], l[3]);
+        const edits = p.parser?.edit(f[0], l[1], text);
         if (edits) {
           if (edits.full_update) p.clearTree();
           else for (const e of edits.edits) p.applyTreeEdit(e);

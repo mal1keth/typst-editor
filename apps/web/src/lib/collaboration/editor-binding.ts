@@ -3,6 +3,7 @@ import {
   Annotation,
   ChangeSet,
   Compartment,
+  Prec,
   StateEffect,
   EditorState,
   StateField,
@@ -222,23 +223,53 @@ export function notePresyncSave(view: EditorView, text: string): void {
 }
 
 
+/** What CodeMirror shows for `s`: every "\r" is one line break, so one "\n" of the same length. */
+function mirror(s: string): string {
+  return s.includes("\r") ? s.replace(/\r/g, "\n") : s;
+}
+
 /**
- * D-026: rewrites every "\r\n" to "\n" (deleting the "\r") and every lone "\r" to "\n", in one transaction,
- * working from the end. Returns whether it rewrote anything.
+ * D-026 (amended): deletes the "\r" of every "\r\n" pair, in one transaction from the end. A lone "\r" stays:
+ * CodeMirror shows it as one line break of the same length. Only deletes, so clients doing it at once never double anything.
  */
 function normalizeYText(ytext: Y.Text, origin: unknown): boolean {
   const doc = ytext.doc;
   if (!doc) return false;
   const s = ytext.toString();
-  if (!s.includes("\r")) return false;
+  if (!s.includes("\r\n")) return false;
   doc.transact(() => {
-    for (let i = s.length - 1; i >= 0; i--) {
-      if (s.charCodeAt(i) !== 13) continue;
-      ytext.delete(i, 1);
-      if (s.charCodeAt(i + 1) !== 10) ytext.insert(i, "\n");
+    for (let i = s.length - 2; i >= 0; i--) {
+      if (s.charCodeAt(i) === 13 && s.charCodeAt(i + 1) === 10) ytext.delete(i, 1);
     }
   }, origin);
   return true;
+}
+
+/** D-026: for each "\r\n" lying inside one inserted string of `event`, relative positions of its "\r" and its "\n". */
+function crlfPairsIn(ytext: Y.Text, event: Y.YTextEvent): [Y.RelativePosition, Y.RelativePosition][] {
+  const out: [Y.RelativePosition, Y.RelativePosition][] = [];
+  let idx = 0;
+  for (const d of event.delta) {
+    if (d.retain !== undefined) {
+      idx += d.retain;
+    } else if (d.insert !== undefined) {
+      if (typeof d.insert !== "string") {
+        idx += 1;
+        continue;
+      }
+      const str = d.insert;
+      let k = str.indexOf("\r\n");
+      while (k >= 0) {
+        out.push([
+          Y.createRelativePositionFromTypeIndex(ytext, idx + k),
+          Y.createRelativePositionFromTypeIndex(ytext, idx + k + 1),
+        ]);
+        k = str.indexOf("\r\n", k + 2);
+      }
+      idx += str.length;
+    }
+  }
+  return out;
 }
 
 // D-016: a second divergence within this long after a forced rebind fails the binding.
@@ -256,6 +287,10 @@ export function bindEditor(view: EditorView, source: TextSource, options: BindOp
   let scheduleCheck = null as (() => void) | null;
   // D-025: the editor's text before the first bind, while it has not been offered through onUnmerged.
   let pendingMine = null as string | null;
+  // N5: true when step 2 of the current bind wrote the pre-sync typing into the Y.Text.
+  let wroteToText = false;
+  // N5: a local edit happened since the editor was last known equal to the Y.Text.
+  let localSinceVerified = false;
 
   function reportText(text: string): void {
     try {
@@ -314,6 +349,8 @@ export function bindEditor(view: EditorView, source: TextSource, options: BindOp
         effects: failCompartment.reconfigure([
           EditorState.readOnly.of(true),
           EditorView.editable.of(false),
+          // N6: nothing may change a failed editor's text (format bar, keymaps).
+          Prec.highest(EditorState.changeFilter.of(() => false)),
         ]),
       });
     } catch (e) {
@@ -324,19 +361,28 @@ export function bindEditor(view: EditorView, source: TextSource, options: BindOp
     } catch (e) {
       console.error(e);
     }
-    // D-025: the pre-sync typing never reached the Y.Text.
+    // D-025: the pre-sync typing never reached the Y.Text (unless step 2 wrote it, N5).
+    if (wroteToText) pendingMine = null;
     reportPresync(null);
   }
 
   // D-016: after a successful bind, watch for the editor drifting from the Y.Text.
   function observeDivergence(ytext: Y.Text): void {
     let timer: ReturnType<typeof setTimeout> | null = null;
+    let rewriting = false;
     const current = () => !destroyed && !failed && boundText === ytext;
     const diverged = (why: string) => {
       console.error(`editor-binding: editor and Y.Text diverged (${why})`);
-      // D-025: typing that never reached the Y.Text can be downloaded.
+      // N5: offer the editor's text only if it holds something the Y.Text lacks.
       const editorText = view.state.doc.toString();
-      if (editorText !== ytext.toString()) reportText(editorText);
+      const shared = mirror(ytext.toString());
+      if (
+        localSinceVerified &&
+        editorText !== shared &&
+        diffRanges(editorText, shared).some((r) => r.toA > r.fromA)
+      ) {
+        reportText(editorText);
+      }
       const now = Date.now();
       if (now - lastForced < REBIND_WINDOW_MS) {
         fail(new Error("the editor and the shared text diverged again"));
@@ -346,30 +392,81 @@ export function bindEditor(view: EditorView, source: TextSource, options: BindOp
       boundText = null;
       bind(source.text());
     };
-    const onTextEvent = () => {
-      // Never inside a CodeMirror update: defer.
-      queueMicrotask(() => {
+    // N1: deletes the "\r" of each pair; ySync ignores it (its origin), the UndoManager does not record it.
+    const rewrite = (pairs: [Y.RelativePosition, Y.RelativePosition][]) => {
+      const doc = ytext.doc;
+      if (!doc) return;
+      const at: number[] = [];
+      for (const [a, b] of pairs) {
+        const pa = Y.createAbsolutePositionFromRelativePosition(a, doc);
+        const pb = Y.createAbsolutePositionFromRelativePosition(b, doc);
+        // Both must still exist, side by side: otherwise another client already rewrote the pair.
+        if (pa && pb && pa.type === ytext && pb.type === ytext && pb.index === pa.index + 1) at.push(pa.index);
+      }
+      if (at.length === 0) return;
+      at.sort((x, y) => y - x);
+      const conf = view.state.facet(ySyncFacet) ?? BIND_ORIGIN;
+      const manager = um;
+      const wasTracked = manager?.trackedOrigins.has(conf) ?? false;
+      manager?.trackedOrigins.delete(conf);
+      rewriting = true;
+      try {
+        doc.transact(() => {
+          for (const i of at) ytext.delete(i, 1);
+        }, conf);
+      } finally {
+        rewriting = false;
+          if (wasTracked) manager?.trackedOrigins.add(conf);
+      }
+    };
+    // N3: only the O(1) length check; the whole text is compared once, after the debounce.
+    const check = () => {
+      if (!current()) return;
+      if (view.state.doc.length !== ytext.length) {
+        diverged("length");
+        return;
+      }
+      if (timer !== null) clearTimeout(timer);
+      timer = setTimeout(() => {
+        timer = null;
         if (!current()) return;
+        if (view.state.doc.toString() !== mirror(ytext.toString())) diverged("text");
+        else localSinceVerified = false;
+      }, COMPARE_DEBOUNCE_MS);
+    };
+    // Pairs found by events whose microtask has not run yet; every deferred check rewrites them first.
+    let pending: [Y.RelativePosition, Y.RelativePosition][] = [];
+    const settle = () => {
+      if (!current()) return false;
+      const pairs = pending;
+      pending = [];
+      if (pairs.length > 0) {
         try {
-          // D-026: with ySync's own origin the editor, which already shows "\r" as a line break, is left alone.
-          normalizeYText(ytext, view.state.facet(ySyncFacet) ?? BIND_ORIGIN);
+          rewrite(pairs);
         } catch (e) {
           console.error(e);
         }
-        if (view.state.doc.length !== ytext.length) {
-          diverged("length");
-          return;
+      }
+      return true;
+    };
+    const onTextEvent = (event: Y.YTextEvent) => {
+      if (!rewriting) {
+        try {
+          pending.push(...crlfPairsIn(ytext, event));
+        } catch (e) {
+          console.error(e);
         }
-        if (timer !== null) clearTimeout(timer);
-        timer = setTimeout(() => {
-          timer = null;
-          if (!current()) return;
-          if (view.state.doc.toString() !== ytext.toString()) diverged("text");
-        }, COMPARE_DEBOUNCE_MS);
+      }
+      // Never inside a CodeMirror update: defer.
+      queueMicrotask(() => {
+        if (settle()) check();
       });
     };
     ytext.observe(onTextEvent);
-    scheduleCheck = onTextEvent;
+    scheduleCheck = () =>
+      queueMicrotask(() => {
+        if (settle()) check();
+      });
     stopObserving = () => {
       ytext.unobserve(onTextEvent);
       if (timer !== null) clearTimeout(timer);
@@ -385,6 +482,7 @@ export function bindEditor(view: EditorView, source: TextSource, options: BindOp
     if (pf !== null && !pf.candidates.every((c) => c.changes.empty)) {
       pendingMine = view.state.doc.toString();
     }
+    wroteToText = false;
     unobserve();
     try {
       view.dispatch({ effects: collabCompartment.reconfigure([]) });
@@ -410,12 +508,12 @@ export function bindEditor(view: EditorView, source: TextSource, options: BindOp
     try {
       unmerged = syncEditorToText(ytext);
     } catch (error) {
-      unmerged = true;
+      unmerged = !wroteToText; // N5: typing already in the Y.Text is not lost
       console.error("editor-binding: setting the editor text failed; retrying as one replace", error);
       try {
         const hasField = view.state.field(presyncField, false) != null;
         dispatchBind({
-          changes: { from: 0, to: view.state.doc.length, insert: ytext.toString() },
+          changes: { from: 0, to: view.state.doc.length, insert: mirror(ytext.toString()) },
           effects: hasField ? [presyncEnd.of(null)] : [],
         });
       } catch (error2) {
@@ -426,7 +524,7 @@ export function bindEditor(view: EditorView, source: TextSource, options: BindOp
 
     // D-004: consistency check while still unbound, so nothing is echoed into the Y.Text.
     try {
-      const expected = ytext.toString();
+      const expected = mirror(ytext.toString());
       if (view.state.doc.toString() !== expected) {
         console.error("editor-binding: editor text differs from the Y.Text after binding; forcing it");
         setEditorText(expected);
@@ -435,7 +533,7 @@ export function bindEditor(view: EditorView, source: TextSource, options: BindOp
       fail(error);
       return;
     }
-    if (view.state.doc.toString() !== ytext.toString()) {
+    if (view.state.doc.toString() !== mirror(ytext.toString())) {
       fail(new Error("the editor cannot hold the shared text"));
       return;
     }
@@ -445,7 +543,10 @@ export function bindEditor(view: EditorView, source: TextSource, options: BindOp
 
     // D-001 step 3.
     try {
-      view.dispatch({ effects: collabCompartment.reconfigure(boundExtension(ytext, um, () => scheduleCheck?.())) });
+      view.dispatch({ effects: collabCompartment.reconfigure(boundExtension(ytext, um, () => {
+      localSinceVerified = true;
+      scheduleCheck?.();
+    })) });
     } catch (error) {
       um.destroy();
       um = null;
@@ -453,17 +554,18 @@ export function bindEditor(view: EditorView, source: TextSource, options: BindOp
       return;
     }
     boundText = ytext;
+    localSinceVerified = false;
     observeDivergence(ytext);
 
     // D-025: offer the pre-sync typing if the server's text replaced it.
-    if (unmerged) reportPresync(ytext.toString());
+    if (unmerged) reportPresync(mirror(ytext.toString()));
     pendingMine = null;
   }
 
   /** Step 2. Returns true if the server's text replaced the editor's pre-sync typing (D-019 step 3). */
   function syncEditorToText(ytext: Y.Text): boolean {
     const presync = view.state.field(presyncField, false) ?? null;
-    const theirs = ytext.toString();
+    const theirs = mirror(ytext.toString());
     if (presync === null) {
       setEditorText(theirs);
       return false;
@@ -478,6 +580,7 @@ export function bindEditor(view: EditorView, source: TextSource, options: BindOp
     }
     const writeToText = (changes: ChangeSet) => {
       if (changes.empty) return;
+      wroteToText = true;
       let offset = 0;
       ytext.doc!.transact(() => {
         changes.iterChanges((fromA, toA, _fromB, _toB, inserted) => {

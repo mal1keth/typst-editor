@@ -78,6 +78,9 @@ interface ClientMessage {
   seq?: number;
 }
 
+/** When set, the next sync message arrives with malformed data. */
+let corruptNextSync = false;
+
 /** The browser's WebSocket: sends the owner's cookie and records what the client sent. */
 class TestSocket extends WsWebSocket {
   readonly sent: ClientMessage[] = [];
@@ -99,7 +102,13 @@ class TestSocket extends WsWebSocket {
               const msg = JSON.parse(String(event.data));
               this.received.push(msg);
               this.log.push(`handled:${msg.type}`);
-              handler.call(this, event);
+              if (corruptNextSync && msg.type === "sync") {
+                corruptNextSync = false;
+                msg.data = [255, 255, 255];
+                handler.call(this, { data: JSON.stringify(msg) });
+              } else {
+                handler.call(this, event);
+              }
             }),
         );
       },
@@ -184,6 +193,7 @@ beforeAll(async () => {
 });
 
 afterEach(async () => {
+  corruptNextSync = false;
   vi.restoreAllMocks();
   for (const c of clients.splice(0)) c.destroy();
   if (running) await crash(running);
@@ -414,5 +424,26 @@ describe("textSource and local changes counted from the doc", () => {
     expect(restoredOver).not.toHaveBeenCalled();
     expect(await client.whenSaved(a, 5000)).toBe(true);
     expect(disk(projectId)).toBe("a\nb\nc");
+  });
+
+  it("l. a first sync with malformed data is not handled; the next good sync is", async () => {
+    const projectId = await createProject(ownerId, { [FILE]: INITIAL });
+    await startServer(0, FAST);
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    corruptNextSync = true;
+    const a = openClient(projectId);
+    const listener = vi.fn();
+    client.textSource(a).onSync(listener);
+    const first = a.ws!;
+    await until(() => first.received.some((m) => m.type === "sync"), "corrupted sync received");
+    await sleep(200);
+    expect(client.textSource(a).synced()).toBe(false);
+    expect(listener).not.toHaveBeenCalled();
+    expect(first.sent).toEqual([]);
+    first.terminate();
+    await until(() => a.ws !== first && synced(a), "good sync", RECONNECT_WAIT_MS);
+    expect(client.textSource(a).synced()).toBe(true);
+    expect(listener).toHaveBeenCalledTimes(1);
+    expect(a.ytext.toString()).toBe(INITIAL);
   });
 });

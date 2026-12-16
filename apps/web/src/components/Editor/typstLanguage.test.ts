@@ -149,4 +149,69 @@ describe("Typst language with the parser sync field", () => {
     expect(ya.toString()).toBe("kTitle\n\nSome *text* here.delta");
     expect(view.state.doc.toString()).toBe(ya.toString());
   });
+
+  it("two changes far apart in one local transaction neither throw nor break the tree", () => {
+    const initial = "= Title\n\n" + "Some *text* here and more words follow. ".repeat(3) + "\n#let x = (1, 2)\n";
+    const doc = new Y.Doc();
+    const yt = doc.getText("content");
+    yt.insert(0, initial);
+    const view = makeView(initial);
+    bindEditor(view, fixedSource(yt));
+    tree(view.state);
+    expect(() =>
+      view.dispatch({
+        changes: [
+          { from: 2, to: 7, insert: "Head" },
+          { from: 70, insert: "_new_ " },
+        ],
+      }),
+    ).not.toThrow();
+    expect(yt.toString()).toBe(view.state.doc.toString());
+    expect(tree(view.state)).toBe(freshTree(view.state.doc.toString()));
+    expect(() => view.dispatch({ changes: { from: 1, insert: "=" } })).not.toThrow();
+    expect(tree(view.state)).toBe(freshTree(view.state.doc.toString()));
+  });
+
+  it("30 seeded rounds of 1-6 op remote updates with multibyte text keep editor, Y.Text and tree in step", () => {
+    const a = new Y.Doc();
+    const b = new Y.Doc();
+    const initial = "= Titre é\n\nSome *text* 😀 here.\n#let x = (1, 2)\n";
+    a.getText("content").insert(0, initial);
+    Y.applyUpdate(b, Y.encodeStateAsUpdate(a), REMOTE);
+    const ya = a.getText("content");
+    const yb = b.getText("content");
+    const view = makeView(initial);
+    bindEditor(view, fixedSource(ya));
+    tree(view.state);
+
+    let seed = 12345;
+    const rnd = () => (seed = (seed * 1103515245 + 12345) & 0x7fffffff) / 0x7fffffff;
+    const inserts = ["é", "😀", "\n", "*", "#", "_", "= ", "x", "(", ")"];
+    for (let round = 1; round <= 30; round++) {
+      const n = 1 + Math.floor(rnd() * 6);
+      for (let k = 0; k < n; k++) {
+        const str = yb.toString();
+        const len = str.length;
+        // Positions never fall between the halves of a surrogate pair.
+        const safe = (i: number) =>
+          i <= 0 || i >= len || !(/[\ud800-\udbff]/.test(str[i - 1]) && /[\udc00-\udfff]/.test(str[i]));
+        const pick = () => {
+          let i = Math.floor(rnd() * (len + 1));
+          while (!safe(i)) i++;
+          return i;
+        };
+        if (len > 4 && rnd() < 0.4) {
+          const from = pick();
+          let to = Math.min(len, from + 1 + Math.floor(rnd() * 2));
+          while (!safe(to)) to++;
+          yb.delete(from, to - from);
+        } else {
+          yb.insert(pick(), inserts[Math.floor(rnd() * inserts.length)]);
+        }
+      }
+      expect(() => sync(b, a)).not.toThrow();
+      expect(view.state.doc.toString()).toBe(ya.toString());
+      if (round % 5 === 0) expect(tree(view.state)).toBe(freshTree(view.state.doc.toString()));
+    }
+  });
 });

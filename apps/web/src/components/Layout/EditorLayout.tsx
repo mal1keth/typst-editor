@@ -123,7 +123,7 @@ export function EditorLayout({
   // The editor's binding failed and the editor was made read-only.
   const [syncLost, setSyncLost] = useState(false);
   // This tab's text when its pre-connect edits could not be merged; null if none.
-  const [unmergedText, setUnmergedText] = useState<string | null>(null);
+  const [unmergedTexts, setUnmergedTexts] = useState<string[]>([]);
   const handleSyncLost = useCallback(() => setSyncLost(true), []);
   const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const collabRef = useRef<CollabState | null>(null);
@@ -290,7 +290,7 @@ export function EditorLayout({
     // With no active file there is nothing to be notified about.
     if (!activeFilePath) {
       setSyncLost(false);
-      setUnmergedText(null);
+      setUnmergedTexts([]);
     }
     // Templates are read once over HTTP; they never open a websocket.
     if (!activeFilePath || !currentProject || templateSlug) return;
@@ -300,7 +300,7 @@ export function EditorLayout({
     setDocTooLarge(null);
     setRestoredOverPath(null);
     setSyncLost(false);
-    setUnmergedText(null);
+    setUnmergedTexts([]);
 
     if (collabRef.current) {
       // Unsaved edits keep saving in the background.
@@ -403,6 +403,9 @@ export function EditorLayout({
         if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
         saveTimerRef.current = setTimeout(() => {
           if (activeFilePath) {
+            // Read the latest text now, not the one captured at the keystroke.
+            const content = contentRef.current;
+            if (content === null) return;
             setActiveFileContent(content);
             if (collaborationSaves(collabRef.current)) return;
             // Before the first sync this HTTP save is the only writer; telling
@@ -660,7 +663,7 @@ export function EditorLayout({
           </button>
         </Notice>
       )}
-      {unmergedText !== null && (
+      {unmergedTexts.length > 0 && (
         <Notice tone="warning" className={noticeBar}>
           Some of your edits could not be merged with the shared version, so the shared version was kept.{" "}
           <button
@@ -670,14 +673,16 @@ export function EditorLayout({
               const dot = base.lastIndexOf(".");
               const stem = dot > 0 ? base.slice(0, dot) : base;
               const ext = dot > 0 ? base.slice(dot) : "";
-              const url = URL.createObjectURL(new Blob([unmergedText], { type: "text/plain" }));
-              const a = document.createElement("a");
-              a.href = url;
-              a.download = `${stem}-yours${ext}`;
-              document.body.appendChild(a);
-              a.click();
-              a.remove();
-              setTimeout(() => URL.revokeObjectURL(url), 0);
+              unmergedTexts.forEach((text, i) => {
+                const url = URL.createObjectURL(new Blob([text], { type: "text/plain" }));
+                const a = document.createElement("a");
+                a.href = url;
+                a.download = `${stem}-yours${i === 0 ? "" : `-${i + 1}`}${ext}`;
+                document.body.appendChild(a);
+                a.click();
+                a.remove();
+                setTimeout(() => URL.revokeObjectURL(url), 0);
+              });
             }}
             className="rounded-control font-medium text-accent underline underline-offset-2"
           >
@@ -685,7 +690,7 @@ export function EditorLayout({
           </button>{" "}
           <button
             type="button"
-            onClick={() => setUnmergedText(null)}
+            onClick={() => setUnmergedTexts([])}
             className="rounded-control font-medium text-accent underline underline-offset-2"
           >
             Dismiss
@@ -886,7 +891,7 @@ export function EditorLayout({
                     initialContent={editorInitialContent}
                     onChange={handleChange}
                     onSyncLost={handleSyncLost}
-                    onUnmergedEdits={setUnmergedText}
+                    onUnmergedEdits={(text) => setUnmergedTexts((prev) => [...prev, text])}
                     readOnly={readOnly}
                     collab={
                       collabEntry && collabEntry.projectId === projectId && collabEntry.path === activeFilePath

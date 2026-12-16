@@ -684,6 +684,12 @@ export function setupCollaboration(
             try {
               Y.applyUpdate(state.doc, update, REMOTE_ORIGIN);
             } catch (e) {
+              // A malformed update throws before integrating anything; that
+              // must not count as a handled sync. Rethrow unless the doc now
+              // covers everything the update carried.
+              const have = Y.decodeStateVector(Y.encodeStateVector(state.doc));
+              const need = Y.decodeStateVector(Y.encodeStateVectorFromUpdate(update));
+              for (const [client, clock] of need) if ((have.get(client) ?? 0) < clock) throw e;
               console.error(e);
             }
             const merged = state.ytext.toString();

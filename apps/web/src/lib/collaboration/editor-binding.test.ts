@@ -492,7 +492,7 @@ describe("editor binding", () => {
     bound(view, src, { onError });
     src.isSynced = true;
     src.fireSync();
-    expect(src.ytext.toString()).toBe("a\nb\nc");
+    expect(src.ytext.toString()).toBe("a\nb\rc"); // only the "\r" of the pair is deleted
     expect(text(view)).toBe("a\nb\nc");
     expect(onError).not.toHaveBeenCalled();
 
@@ -501,7 +501,7 @@ describe("editor binding", () => {
     other.getText("t").insert(other.getText("t").length, "x\r\ny");
     net.flush();
     await sleep(1200);
-    expect(src.ytext.toString()).toBe("a\nb\ncx\ny");
+    expect(src.ytext.toString()).toBe("a\nb\rcx\ny");
     expect(text(view)).toBe("a\nb\ncx\ny");
     expect(onError).not.toHaveBeenCalled();
   });
@@ -533,6 +533,227 @@ describe("editor binding", () => {
     expect(text(va)).toBe("a\nb");
     expect(text(vb)).toBe("a\nb");
     expect(onError).not.toHaveBeenCalled();
+  });
+
+  describe("review minors (L-16a)", () => {
+    const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+    const quiet = () => vi.spyOn(console, "error").mockImplementation(() => {});
+
+    it("N1a. a remote CRLF, then undo of the editor's own typing: no divergence, only the typing is undone", async () => {
+      const spy = quiet();
+      try {
+        const docA = makeDoc("ab");
+        const docB = cloneDoc(docA);
+        const net = new Net(docA, docB);
+        const ta = docA.getText("t");
+        const va = mkView("ab");
+        const onUnmerged = vi.fn();
+        const onError = vi.fn();
+        bound(va, new FakeSource(ta), { onUnmerged, onError });
+        type(va, 2, "!");
+        docB.getText("t").insert(1, "x\r\ny");
+        net.flush();
+        await sleep(20);
+        expect(ta.toString()).toBe("ax\nyb!");
+        expect(text(va)).toBe("ax\nyb!");
+        undo(va);
+        await sleep(1200);
+        expect(text(va)).toBe("ax\nyb");
+        expect(ta.toString()).toBe("ax\nyb");
+        expect(onUnmerged).not.toHaveBeenCalled();
+        expect(onError).not.toHaveBeenCalled();
+      } finally {
+        spy.mockRestore();
+      }
+    });
+
+    it("N1b. a remote insert ending in CR just before an existing LF is not a divergence", async () => {
+      const spy = quiet();
+      try {
+        const docA = makeDoc("x\ny");
+        const docB = cloneDoc(docA);
+        const net = new Net(docA, docB);
+        const va = mkView("x\ny");
+        const onUnmerged = vi.fn();
+        const onError = vi.fn();
+        bound(va, new FakeSource(docA.getText("t")), { onUnmerged, onError });
+        docB.getText("t").insert(1, "Q\r");
+        net.flush();
+        await sleep(1200);
+        expect(text(va).length).toBe(docA.getText("t").length);
+        expect(text(va)).toBe("xQ\n\ny");
+        expect(onUnmerged).not.toHaveBeenCalled();
+        expect(onError).not.toHaveBeenCalled();
+      } finally {
+        spy.mockRestore();
+      }
+    });
+
+    it("N1c. two bound docs receiving the same remote CRLF end equal with no CRLF and no doubled break", async () => {
+      const spy = quiet();
+      try {
+        const docA = makeDoc("ab");
+        const docB = cloneDoc(docA);
+        const net = new Net(docA, docB);
+        const va = mkView("ab");
+        const vb = mkView("ab");
+        const onUnmerged = vi.fn();
+        const onError = vi.fn();
+        bound(va, new FakeSource(docA.getText("t")), { onUnmerged, onError });
+        bound(vb, new FakeSource(docB.getText("t")), { onUnmerged, onError });
+        const doc3 = cloneDoc(docA);
+        doc3.getText("t").insert(1, "x\r\ny");
+        const u = Y.encodeStateAsUpdate(doc3);
+        Y.applyUpdate(docA, u, REMOTE);
+        Y.applyUpdate(docB, u, REMOTE);
+        for (let i = 0; i < 3; i++) {
+          await sleep(30);
+          net.flush();
+        }
+        await sleep(1200);
+        net.flush();
+        const ta = docA.getText("t").toString();
+        expect(ta).toBe(docB.getText("t").toString());
+        expect(ta).toBe("ax\nyb");
+        expect(ta.includes("\r")).toBe(false);
+        expect(text(va)).toBe("ax\nyb");
+        expect(text(vb)).toBe("ax\nyb");
+        expect(onUnmerged).not.toHaveBeenCalled();
+        expect(onError).not.toHaveBeenCalled();
+      } finally {
+        spy.mockRestore();
+      }
+    });
+
+    it("N1d. a lone CR received by two bound docs is not doubled", async () => {
+      const spy = quiet();
+      try {
+        const docA = makeDoc("ab");
+        const docB = cloneDoc(docA);
+        const net = new Net(docA, docB);
+        const va = mkView("ab");
+        const vb = mkView("ab");
+        const onUnmerged = vi.fn();
+        const onError = vi.fn();
+        bound(va, new FakeSource(docA.getText("t")), { onUnmerged, onError });
+        bound(vb, new FakeSource(docB.getText("t")), { onUnmerged, onError });
+        const doc3 = cloneDoc(docA);
+        doc3.getText("t").insert(1, "\r");
+        const u = Y.encodeStateAsUpdate(doc3);
+        Y.applyUpdate(docA, u, REMOTE);
+        Y.applyUpdate(docB, u, REMOTE);
+        for (let i = 0; i < 3; i++) {
+          await sleep(30);
+          net.flush();
+        }
+        await sleep(1200);
+        net.flush();
+        const ta = docA.getText("t").toString();
+        expect(ta).toBe(docB.getText("t").toString());
+        expect(ta.length).toBe(3);
+        expect(text(va)).toBe("a\nb");
+        expect(text(vb)).toBe("a\nb");
+        expect(onUnmerged).not.toHaveBeenCalled();
+        expect(onError).not.toHaveBeenCalled();
+      } finally {
+        spy.mockRestore();
+      }
+    });
+
+    it("N5a. a read-only viewer whose remote apply throws once is not offered its stale text", async () => {
+      const spy = quiet();
+      try {
+        let armed = false;
+        const field = StateField.define<null>({
+          create: () => null,
+          update(v, tr) {
+            if (armed && tr.annotation(ySyncAnnotation) !== undefined) {
+              armed = false;
+              throw new Error("boom");
+            }
+            return v;
+          },
+        });
+        const docA = makeDoc("Hello");
+        const docB = cloneDoc(docA);
+        const net = new Net(docA, docB);
+        const view = mkView("Hello", [field], true);
+        const onUnmerged = vi.fn();
+        const onError = vi.fn();
+        bound(view, new FakeSource(docA.getText("t")), { onUnmerged, onError });
+        armed = true;
+        docB.getText("t").insert(0, "R");
+        try {
+          net.flush();
+        } catch {
+          // Yjs rethrows the observer's error.
+        }
+        await sleep(1200);
+        expect(text(view)).toBe("RHello");
+        expect(onUnmerged).not.toHaveBeenCalled();
+        expect(onError).not.toHaveBeenCalled();
+      } finally {
+        spy.mockRestore();
+      }
+    });
+
+    it("N5b. the step-2 retry after the typing was written to the Y.Text offers nothing", () => {
+      const spy = quiet();
+      try {
+        // Server "AAA mid BBB": pre-sync typing at the end is written; the server's own edits come back as 2 hunks.
+        const field = StateField.define<null>({
+          create: () => null,
+          update(v, tr) {
+            if (tr.annotation(bindAnnotation) === true) {
+              let n = 0;
+              tr.changes.iterChanges(() => {
+                n++;
+              });
+              if (n > 1) throw new Error("boom");
+            }
+            return v;
+          },
+        });
+        const doc = makeDoc("XAAA mid BBBY");
+        const yt = doc.getText("t");
+        const src = new FakeSource(yt, false);
+        const view = mkView("AAA mid BBB", [field]);
+        const onUnmerged = vi.fn();
+        const onError = vi.fn();
+        bound(view, src, { onUnmerged, onError });
+        type(view, 11, "!");
+        src.isSynced = true;
+        src.fireSync();
+        expect(yt.toString()).toMatch(/^XAAA mid BBB(!Y|Y!)$/);
+        expect(text(view)).toBe(yt.toString());
+        expect(onUnmerged).not.toHaveBeenCalled();
+        expect(onError).not.toHaveBeenCalled();
+      } finally {
+        spy.mockRestore();
+      }
+    });
+
+    it("N6. a failed editor cannot be changed by a dispatch", () => {
+      const spy = quiet();
+      try {
+        const field = StateField.define<null>({
+          create: () => null,
+          update(v, tr) {
+            if (tr.annotation(bindAnnotation) === true) throw new Error("boom");
+            return v;
+          },
+        });
+        const view = mkView("Hello", [field]);
+        const onError = vi.fn();
+        bound(view, new FakeSource(makeDoc("World").getText("t")), { onError });
+        expect(onError).toHaveBeenCalledTimes(1);
+        const before = text(view);
+        view.dispatch({ changes: { from: 0, insert: "X" } });
+        expect(text(view)).toBe(before);
+      } finally {
+        spy.mockRestore();
+      }
+    });
   });
 
   it("18. pre-sync typing undone after a save: the reverted text wins (D-012)", () => {
