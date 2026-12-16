@@ -71,7 +71,7 @@ mod tests {
                ('c1', 'pa', 'carol', 'la'),
                ('c2', 'pb', 'carol', 'lab'),
                ('c3', 'pb', 'alice', NULL),
-               ('c4', 'pa', 'bob', NULL);
+               ('c4', 'pb', 'bob', NULL);
              INSERT INTO edit_history (id, project_id, user_id, group_id) VALUES
                ('h1', 'pb', 'alice', 'g1'), ('h2', 'pb', 'bob', 'g2'), ('h3', 'pa', 'alice', 'g3');
              INSERT INTO edit_history_files (id, history_id, file_path) VALUES ('hf1', 'h1', 'main.typ'), ('hf3', 'h3', 'main.typ');",
@@ -92,6 +92,8 @@ mod tests {
         assert_eq!(count(&conn, "SELECT COUNT(*) FROM collaborators WHERE user_id='carol'"), 1);
         assert_eq!(count(&conn, "SELECT COUNT(*) FROM collaborators WHERE user_id='alice'"), 0);
         assert_eq!(count(&conn, "SELECT COUNT(*) FROM collaborators WHERE id='c4'"), 1);
+        // A collaborator row on the deleted user's own project goes with the project.
+        assert_eq!(count(&conn, "SELECT COUNT(*) FROM collaborators WHERE id='c1'"), 0);
         // History on other projects is kept with user_id NULL; the deleted project's cascades.
         assert_eq!(count(&conn, "SELECT COUNT(*) FROM edit_history WHERE id='h1' AND user_id IS NULL"), 1);
         assert_eq!(count(&conn, "SELECT COUNT(*) FROM edit_history WHERE id='h2' AND user_id='bob'"), 1);
