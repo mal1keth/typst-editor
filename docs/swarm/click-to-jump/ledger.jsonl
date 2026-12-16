@@ -38,3 +38,4 @@
 {"review": "PR #13", "by": "parent session (Opus)", "findings": "0 critical, 2 important (I1 compile/preview mismatch, I2 fallback before sync), 8 minor"}
 {"leaf": "Y-2", "attempt": 1, "model": "sonnet", "status": "done", "tokens": 26289, "note": "worker returned no report; planner verified diff, type-check, lint, 97+19 tests"}
 {"leaf": "Y-1", "attempt": 1, "model": "sonnet", "status": "done", "tokens": 41799, "note": "jumpState tests 10/15 fail on stub; serial recorded at replaceDoc"}
+{"verify": "after Y-1/Y-2, browser", "by": "planner (Aside)", "result": "pass", "cases": "stale preview +3 typed lines maps +3 (Manual mode, serial unchanged); cross-file into lib.typ and back (mouse click focuses); editor->preview reveal on page 2 with marker"}
