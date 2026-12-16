@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { authCookie } from "../../src/auth.js";
 import { createGuest, createProject, createUser, openDb, type Db } from "../../src/db.js";
-import { request, type Res } from "../../src/http.js";
+import { cookies, request, type Res } from "../../src/http.js";
 import { startServer, stopAll, type TestServer } from "../../src/server.js";
 
 const MAIN = '#import "lib.typ": *\n= Invoice';
@@ -100,7 +100,7 @@ describe("copying a template", () => {
     expect(created.status).toBe(201);
     const cookie = sessionCookie(created);
     expect(cookie).not.toBeNull();
-    expect(created.setCookies.join("\n")).toContain("Max-Age=" + THIRTY_DAYS_S);
+    expect(cookies(created).get("token")?.attrs["max-age"]).toBe(String(THIRTY_DAYS_S));
     const body = created.json<Record<string, unknown>>();
     expect(guestCount()).toBe(guestsBefore + 1);
 

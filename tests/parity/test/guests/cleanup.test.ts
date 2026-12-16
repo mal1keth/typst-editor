@@ -21,11 +21,11 @@ const isoAgo = (ms: number): string => new Date(Date.now() - ms).toISOString();
 const sqliteAgo = (ms: number): string => new Date(Date.now() - ms).toISOString().slice(0, 19).replace("T", " ");
 const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
 
-async function waitUntil(cond: () => boolean, ms = 20000): Promise<void> {
+async function waitUntil(cond: () => boolean, ms = 20000, step = 200): Promise<void> {
   const deadline = Date.now() + ms;
   while (Date.now() < deadline) {
     if (cond()) return;
-    await sleep(200);
+    await sleep(step);
   }
   throw new Error("waitUntil timed out");
 }
@@ -108,6 +108,7 @@ describe("deleteStaleGuests", () => {
     setTimes(db, sqliteUnder, null, sqliteAgo(30 * DAY - 10 * MIN));
 
     const failing = guest();
+    db.prepare("UPDATE users SET auth_provider_id = '!!000-failing' WHERE id = ?").run(failing);
     setTimes(db, failing, isoAgo(31 * DAY), sqliteAgo(40 * DAY));
     db.exec(
       `CREATE TRIGGER parity_block_delete BEFORE DELETE ON users WHEN OLD.id = '${failing}' BEGIN SELECT RAISE(ABORT, 'disk on fire'); END`,
@@ -142,7 +143,11 @@ describe("deleteStaleGuests", () => {
       env: { GUEST_CLEANUP_FIRST_RUN_MS: "500", GUEST_CLEANUP_INTERVAL_MS: "2000" },
     });
     await waitUntil(() => ["g31", "nullOld", "isoOver", "sqliteOver", "doomed"].every((k) => !exists(db, ids[k]!)));
-    await sleep(300);
+    await waitUntil(
+      () => [p1, p2, doomedProject].every((p) => !existsSync(projectDir(server, p))),
+      10000,
+      100,
+    );
   }, T);
 
   afterAll(async () => {
@@ -150,11 +155,11 @@ describe("deleteStaleGuests", () => {
     await stopAll();
   }, T);
 
-  it("deletes a guest idle 31 days with their projects and directories", () => {
+  it("deletes a guest idle 31 days with their projects and directories", async () => {
     expect(exists(db, ids.g31!)).toBe(false);
     expect(db.prepare("SELECT id FROM projects WHERE id IN (?, ?)").all(p1, p2)).toEqual([]);
-    expect(existsSync(projectDir(server, p1))).toBe(false);
-    expect(existsSync(projectDir(server, p2))).toBe(false);
+    await waitUntil(() => !existsSync(projectDir(server, p1)), 10000, 100);
+    await waitUntil(() => !existsSync(projectDir(server, p2)), 10000, 100);
   }, T);
 
   it("keeps a guest idle 29 days", () => {
@@ -185,10 +190,10 @@ describe("deleteStaleGuests", () => {
     expect(exists(db, ids.sqliteUnder!)).toBe(true);
   }, T);
 
-  it("deleteUserCascade removes project rows and directories and leaves other users' data", () => {
+  it("deleteUserCascade removes project rows and directories and leaves other users' data", async () => {
     expect(exists(db, ids.doomed!)).toBe(false);
     expect(db.prepare("SELECT id FROM projects WHERE id = ?").get(doomedProject)).toBeUndefined();
-    expect(existsSync(projectDir(server, doomedProject))).toBe(false);
+    await waitUntil(() => !existsSync(projectDir(server, doomedProject)), 10000, 100);
     expect(db.prepare("SELECT id FROM project_files WHERE project_id = ?").all(doomedProject)).toEqual([]);
     const op = db.prepare("SELECT owner_id FROM projects WHERE id = ?").get(otherProject) as { owner_id: string };
     expect(op.owner_id).toBe(ids.other);

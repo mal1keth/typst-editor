@@ -92,6 +92,11 @@ function expectHtml(res: Res, text: string): void {
   expect(res.text).toBe(text);
 }
 
+function expectHtmlHead(res: Res, label?: string): void {
+  expect(res.status, label).toBe(200);
+  expect(res.headers["content-type"], label).toMatch(/^text\/html/i);
+}
+
 let S: TestServer;
 let S_DESC: TestServer;
 let S_NOTITLE: TestServer;
@@ -203,7 +208,7 @@ describe("metaForPath", () => {
     ];
     for (const p of paths) {
       const res = await page(S, p);
-      expect(res.status, p).toBe(200);
+      expectHtmlHead(res, p);
       expect(res.text, p).toBe(INDEX_HTML);
     }
     const api = await page(S, "/api/templates");
@@ -237,7 +242,7 @@ describe("injectMeta", () => {
 
   it("escapes &, <, > and quotes, and does not expand $ patterns", async () => {
     const res = await page(S, "/templates/tricky-name");
-    expect(res.status).toBe(200);
+    expectHtmlHead(res);
     expect(res.text).toContain(
       "<title>Tom &amp; Jerry's &lt;b&gt;&quot;best&quot;&lt;/b&gt; template · Typst Editor</title>",
     );
@@ -247,10 +252,10 @@ describe("injectMeta", () => {
 
   it("leaves HTML without a <title> or </head> unchanged", async () => {
     const a = await page(S_NOTITLE, "/");
-    expect(a.status).toBe(200);
+    expectHtmlHead(a);
     expect(a.text).toBe("<html><head></head><body></body></html>");
     const b = await page(S_NOHEAD, "/");
-    expect(b.status).toBe(200);
+    expectHtmlHead(b);
     expect(b.text).toBe("<title>X</title><body></body>");
   });
 });
@@ -258,14 +263,17 @@ describe("injectMeta", () => {
 describe("pageMetaHandler", () => {
   it("falls through for paths without metadata", async () => {
     const res = await page(S, "/templates/a/b");
+    expectHtmlHead(res);
     expect(res.text).toBe(INDEX_HTML);
   });
 
   it("reads index.html once and caches it", async () => {
     const first = await page(S_CACHE, "/");
+    expectHtmlHead(first);
     expect(first.text).toContain(GALLERY.title);
     writeFileSync(cacheIndex, "<html><head><title>Changed</title></head></html>");
     const second = await page(S_CACHE, "/templates");
+    expectHtmlHead(second);
     expect(second.text).toContain('<div id="root"></div>');
     expect(second.text).toContain(GALLERY.title);
   });
@@ -285,7 +293,7 @@ describe("setupStaticServing", () => {
     expect(js.status).toBe(200);
     expect(js.text).toBe("console.log('app');");
     const spa = await page(S, "/project/abc");
-    expect(spa.status).toBe(200);
+    expectHtmlHead(spa);
     expect(spa.text).toBe(INDEX_HTML);
     expect(spa.text).not.toContain('name="description"');
     expect((await page(S, "/api/health")).json()).toEqual({ ok: true });
@@ -296,7 +304,7 @@ describe("setupStaticServing", () => {
     db.exec("ALTER TABLE projects RENAME TO projects_parity_renamed");
     try {
       const plain = await page(S, "/templates/mutual-nda");
-      expect(plain.status).toBe(200);
+      expectHtmlHead(plain);
       expect(plain.text).toBe(INDEX_HTML);
       expectHtml(await page(S, "/"), expected(GALLERY));
     } finally {
