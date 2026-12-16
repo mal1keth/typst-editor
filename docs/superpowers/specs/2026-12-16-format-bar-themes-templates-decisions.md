@@ -1238,3 +1238,29 @@ Decision:
   p, li and h is one "outside" block. References read as `@label` for line commands, and heading numbering
   is ignored for them.
 Applies to: X-01, X-02
+
+## D-052: Shrink selections past block markers; three oracle bugs
+Source: X-02's blocked report. The render fuzz had 28 failures left, all in D-049 step 5 (`expectedText`).
+Decision:
+
+**(a) Commands.** A non-empty selection used by an inline command is shrunk, in this order:
+1. trim whitespace and newlines (D-048(a));
+2. if it starts at or inside a line's block marker (a heading `=+ `, a list `- `, an enum `+ ` or `N. `,
+   with any indentation), move its start past the marker and the space after it;
+3. shrink off labels at its ends (D-048(a)).
+
+If what remains is empty, refuse. So triple-clicking a heading or list item and pressing Bold wraps its
+content: `- ‹buy milk›` gives `- *buy milk*`. This replaces X-02's strict refusal of selections that include
+a marker.
+
+**(b) Oracle bugs fixed** (formatCommands.render.fuzz.test.ts, `expectedText`). These correct the oracle;
+they don't relax it.
+1. **References.** A reference's rendered text is unpredictable ("Section 1", "Figure 1"). Detect it by the
+   leaf kind `RefMarker`, or an ancestor `Ref`, not by a leaf of kind `Ref`, which never occurs.
+   - When the expected element's selection contains a reference, check the element's existence and the
+     selection's non-reference text, in order, instead of exact equality.
+2. **Shrunk selections.** Expected text is computed from the selection after (a)'s shrinking: whitespace
+   trimmed, the leading block marker dropped, labels at the ends dropped. This applies to inline raw too.
+3. **Show-rule scope.** A string show rule (`#show "cat": "dog"`) applies only to text after the rule's
+   line, as in Typst. Text before it is expected unchanged.
+Applies to: X-01 (oracle), X-02 (commands)
