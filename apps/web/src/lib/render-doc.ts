@@ -7,98 +7,147 @@ export interface RenderDoc {
   readonly pages: PageInfo[];
   readonly renderer: TypstRenderer;
   readonly closed: boolean;
-  /** Runs fn with the live session and resolves true; resolves false WITHOUT calling fn when closed. */
+  /** Runs fn with the live session and resolves true; resolves false WITHOUT calling fn once the LiveDoc is closed or a later payload was applied. */
   use(fn: (session: RenderSession) => Promise<unknown>): Promise<boolean>;
   /** Idempotent. Marks closed; frees the session as soon as no `use` is running. */
   close(): void;
 }
 
-const chains = new WeakMap<TypstRenderer, Promise<unknown>>();
-/** Every call into a renderer runs here, one at a time: its wasm panics on lock contention. */
-export function runOnRenderer<T>(renderer: TypstRenderer, task: () => Promise<T> | T): Promise<T> {
-  const prev = chains.get(renderer) ?? Promise.resolve();
-  const run = prev.then(task);
-  chains.set(renderer, run.catch(() => undefined));
+let tail: Promise<unknown> = Promise.resolve();
+/**
+ * Every call into a renderer runs here, one at a time: its wasm panics on lock contention. The
+ * chain is shared by all renderers because they share one wasm instance.
+ */
+export function runOnRenderer<T>(_renderer: TypstRenderer, task: () => Promise<T> | T): Promise<T> {
+  const run = tail.then(task);
+  tail = run.catch(() => undefined);
   return run;
 }
 
 let nextId = 0;
 
-function makeDoc(
+export interface LiveDoc {
+  readonly generation: number;
+  readonly version: number;
+  readonly pages: PageInfo[];
+  readonly broken: boolean;
+  readonly closed: boolean;
+  /** Apply a worker payload, prefix included ("diff-v1," or "new,"). Serialised with every draw. */
+  apply(action: "reset" | "merge", payload: Uint8Array): Promise<void>;
+  /** A RenderDoc for the preview; use() draws on the live session, close() is a no-op. */
+  snapshot(artifactId: number): RenderDoc;
+  /** Idempotent; frees the session after queued work. */
+  close(): void;
+}
+
+function makeLive(
   renderer: TypstRenderer,
   session: RenderSession,
-  pages: PageInfo[],
-  artifactId: number | undefined,
-  releaseNow: () => void,
-): RenderDoc {
-  let released = false;
-  const release = () => {
-    if (released) return;
-    released = true;
-    void runOnRenderer(renderer, () => releaseNow());
-  };
-  const id = ++nextId;
+  generation: number,
+  release: () => Promise<unknown>,
+): LiveDoc {
+  let version = 0;
+  let pages: PageInfo[] = [];
+  let broken = false;
   let closed = false;
-  let users = 0;
+  const enqueue = <T>(task: () => Promise<T>): Promise<T> => runOnRenderer(renderer, task);
+  const prefixOk = (payload: Uint8Array): number => {
+    const comma = payload.indexOf(0x2c);
+    if (comma <= 0 || comma >= 16) return -1;
+    const text = String.fromCharCode(...payload.subarray(0, comma));
+    return text === "diff-v1" || text === "new" ? comma : -1;
+  };
   return {
-    id,
-    artifactId: artifactId ?? id,
-    pages,
-    renderer,
+    get generation() {
+      return generation;
+    },
+    get version() {
+      return version;
+    },
+    get pages() {
+      return pages;
+    },
+    get broken() {
+      return broken;
+    },
     get closed() {
       return closed;
     },
-    async use(fn) {
-      if (closed) return false;
-      users++;
-      try {
-        return await runOnRenderer(renderer, async () => {
-          if (closed) return false;
-          await fn(session);
-          return true;
-        });
-      } finally {
-        users--;
-        if (closed && users === 0) release();
-      }
+    apply(action, payload) {
+      if (closed) return Promise.reject(new Error("LiveDoc closed"));
+      return enqueue(async () => {
+        const comma = prefixOk(payload);
+        if (comma < 0) {
+          broken = true;
+          throw new Error("LiveDoc: unknown payload prefix");
+        }
+        try {
+          renderer.manipulateData({
+            renderSession: session,
+            action,
+            data: payload.subarray(comma + 1),
+          });
+        } catch (e) {
+          broken = true;
+          throw e;
+        }
+        pages = session.retrievePagesInfo();
+        version++;
+      });
+    },
+    snapshot(artifactId) {
+      const snapVersion = version;
+      return {
+        id: ++nextId,
+        artifactId,
+        pages,
+        renderer,
+        get closed() {
+          return closed;
+        },
+        use: (fn) =>
+          closed
+            ? Promise.resolve(false)
+            : enqueue(async () => {
+                if (closed || version !== snapVersion) return false;
+                await fn(session);
+                return true;
+              }),
+        close() {},
+      };
     },
     close() {
       if (closed) return;
       closed = true;
-      if (users === 0) release();
+      void enqueue(() => release());
     },
   };
 }
 
-// The artifact is decoded once per compile and the session is held open
-// (typst.ts frees it when the runWithSession callback resolves). `use` counts
-// running users because a session freed mid-draw is a WASM use-after-free.
-export function openRenderDoc(
-  renderer: TypstRenderer,
-  artifact: Uint8Array,
-  artifactId?: number,
-): Promise<RenderDoc> {
+// One mutable session per document, so worker deltas are merged into it instead of decoding
+// the whole document per compile. Every call runs on the renderer's chain: a session must never be
+// mutated while a draw awaits (wasm-bindgen borrow panics or torn pixels).
+export function openLiveDoc(renderer: TypstRenderer, generation: number): Promise<LiveDoc> {
+  // Creating the session touches wasm, so it runs on the chain; the chained task ends once the
+  // session is handed over. The release task waits for typst.ts to actually free the session.
   return runOnRenderer(
     renderer,
     () =>
-      new Promise<RenderDoc>((resolve, reject) => {
-        let release!: () => void;
+      new Promise<LiveDoc>((resolve, reject) => {
+        let releaseNow!: () => void;
         const held = new Promise<void>((r) => {
-          release = r;
+          releaseNow = r;
         });
         let handed = false;
-        renderer
-          .runWithSession({ format: "vector", artifactContent: artifact }, async (session) => {
+        const sessionDone: Promise<unknown> = renderer
+          .runWithSession(async (session) => {
             handed = true;
-            let pages: PageInfo[];
-            try {
-              pages = session.retrievePagesInfo();
-            } catch (e) {
-              reject(e);
-              return; // returning frees it
-            }
-            resolve(makeDoc(renderer, session, pages, artifactId, release));
-            await held; // typst.ts frees the session when this resolves
+            const release = () => {
+              releaseNow();
+              return sessionDone.catch(() => undefined);
+            };
+            resolve(makeLive(renderer, session, generation, release));
+            await held;
           })
           .catch((e) => {
             if (!handed) reject(e);

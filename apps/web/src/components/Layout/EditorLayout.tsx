@@ -153,8 +153,6 @@ export function EditorLayout({
   // Content ref — always has the latest file content, updated by handleChange.
   // Read by the compile hook without triggering re-renders.
   const contentRef = useRef<string | null>(null);
-  // Tracks when the user last typed — compile hook defers rendering until this passes
-  const typingUntilRef = useRef(0);
 
   // Track modified (unsaved) files — stores path → saved content for comparison
   const [modifiedFiles, setModifiedFiles] = useState<Set<string>>(new Set());
@@ -187,7 +185,6 @@ export function EditorLayout({
       contentRef,
       allFiles,
       currentProject?.mainFile,
-      typingUntilRef,
       shareToken,
       templateSlug,
       !loadingProject && loadedKey === loadKey,
@@ -356,7 +353,6 @@ export function EditorLayout({
     (content: string, changes: ChangeSet) => {
       if (replacingRef.current) return;
       contentRef.current = content;
-      typingUntilRef.current = Date.now() + 300;
 
       if (compileMode === 'live') {
         triggerCompile();
