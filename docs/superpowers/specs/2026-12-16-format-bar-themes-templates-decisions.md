@@ -1099,3 +1099,17 @@ Decision:
   formatting commands, so they get oracle (b). `toggleMarkup` with `$` or `` ` `` is literal, so only (a)
   applies.
 Applies to: V-06
+
+## D-047: Whitespace in the outside check; warning-free empty pairs
+Source: V-05's report, and a compile check on Typst 0.15.1: `a ** b` and `a __ b` warn "no text within
+stars/underscores", while `#strong[]`, `#emph[]`, `$$`, ` `` ` and `#underline[]` compile cleanly.
+Decision:
+- **(a) Whitespace.** In D-044(a)'s per-character check, a whitespace character outside the edit span only
+  needs to be the same character in `after`. Its kind (Text, Space or Parbreak) and path are not compared.
+  Non-whitespace characters keep the full kind and path check. This restores headings and bullets added on a
+  blank line between paragraphs. The two tests V-05 changed to "refused" go back to their original
+  expectations: `a\n‸\nb` gives `a\n= ‸\nb` with setHeading(1), and `a\n- ‸\nb` with toggleList("-").
+- **(b) Empty pairs.** For an empty cursor outside a word, bold and italic try `#strong[]` / `#emph[]`, then
+  `#strong[];` / `#emph[];`. They never insert `**` or `__`. The cursor goes inside the brackets. Math, raw
+  and the function wrappers are unchanged.
+Applies to: V-07
