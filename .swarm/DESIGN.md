@@ -474,3 +474,59 @@ Decision: leaf ids are U-xx (UI) and T-xx (templates), so worker branches `swarm
 with other sessions' `swarm/A-*`, `swarm/B-*` and `swarm/C-*` branches. The integration branch is
 `swarm/fun-ui-templates`.
 Applies to: all
+
+## D-018: Line commands map ranges with assoc 1
+Supersedes: the mapping clause of D-004 ("ChangeSet.mapPos, default assoc").
+Decision: setHeading, toggleList and toggleRaw map every selection edge with `changes.mapPos(pos, 1)`. A
+prefix or fence inserted exactly at a cursor or range edge then lands before it. Two examples:
+- setHeading(1) on "‸abc" gives "= ‸abc";
+- fencing "x‹a\nb›" gives "```\nx‹a\nb›\n```".
+Deletions map unambiguously either way.
+Why: the cursor should follow the text the user was on, not stay in front of a marker the command just added.
+Applies to: U-08, U-03
+
+## D-019: Math faces allowed with "fonts"
+Supersedes: the math-faces clause of D-012.
+Decision: when template.json lists "fonts", check.sh also allows `NewCMMath-(Regular|Book|Bold)`, each with
+the optional `-Identity-H` suffix. Typst writes NewCMMath-Bold for maths inside bold text, and typst.ts
+loads that face too.
+Without "fonts", the rule stays exactly NewCM10 Regular/Bold/Italic/BoldItalic, with no math faces. The
+check.sh header comment and the check_fonts comment must say exactly this.
+Applies to: T-03, T-11…T-18
+
+## D-020: Template tooling sees every file a template ships
+Decision:
+- **sync-lib.sh:** a template directory imports lib if any `*.typ` file anywhere under it (recursive), other
+  than its own top-level `lib.typ`, contains the text `lib.typ"`. That matches `"lib.typ"`, `"/lib.typ"` and
+  `"../lib.typ"`. The copy target stays `<slug>/lib.typ`. The header comment says this exactly.
+- **check-web.mjs:** add every `.typ` file under the template directory, recursively, with `addSource`.
+  Every other file (except `template.json`) goes in with `c.mapShadow("/" + relPath, bytes)`, as the
+  editor's worker does for binary files.
+Supersedes: the import test in D-013 and step 3 of D-014.
+Applies to: T-03
+
+## D-021: ₹ is always set in Noto Sans
+Decision: in every new template, any text containing ₹ is set in Noto Sans, whatever the surrounding font.
+Libertinus Serif has ₹ only in Regular, and New Computer Modern lacks it in Bold Italic, so a serif ₹ falls
+back to a foreign font and fails check_fonts.
+Applies to: T-11…T-18
+
+## D-022: The look of the templates is TEMPLATE_DESIGNS.md
+Decision: `.swarm/TEMPLATE_DESIGNS.md` (art direction by the design lead) is binding for the look of
+T-11…T-18: palette, typography, layout, decoration and thumbnail. Implement your template's section as
+written, and its "Conventions" section.
+
+**References:**
+- Comps: `/private/tmp/claude-501/s/362332880261/scratchpad/design/comps/<slug>-p<n>.png`. The text wins
+  where they differ.
+- Rough comp sources: `/private/tmp/claude-501/s/362332880261/scratchpad/design/probe/`. You may read them
+  for drawing technique, but they hard-code content and are not templates.
+
+**Your template must:**
+- follow D-015's structure (data blocks and a `colours` dict at the top; the layout reads only those);
+- use real, made-up sample content, never filler text. The newsletter comp's Latin filler is not
+  acceptable; write short, plausible articles instead.
+
+If a design detail cannot be built under D-015, D-019 or D-021, or differs between Typst 0.14.2, 0.15.1
+and the browser, use the fallback the design names. If there is none, return blocked with the detail.
+Applies to: T-11…T-18
