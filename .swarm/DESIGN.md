@@ -263,3 +263,8 @@ functions with literal strings and never run a build or delete anything; one end
 build.sh with `HOME` and `OUT_DIR` both set to the same fresh temp directory and expects exit 1 with the
 refusal message before any clone, lock or build.
 Applies to: J-8, J-7 (fetch.sh sources it)
+
+## D-015: Release tag target (amends D-013 item 3)
+Decision: `gh release create` passes `--target "$GITHUB_SHA"`, so a manual run (no tag yet) tags the
+commit that was built and tested, not the default branch's head. Accepted from J-7.
+Applies to: J-7

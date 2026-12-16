@@ -8,3 +8,4 @@
 {"leaf": "J-4", "attempt": 1, "model": "sonnet", "status": "done", "tokens": 44255, "wave": 5, "note": "wasm not byte-reproducible across builds"}
 {"leaf": "J-6", "attempt": 1, "model": "sonnet", "status": "done", "tokens": 44215, "wave": 6}
 {"leaf": "J-8", "attempt": 1, "model": "sonnet", "status": "done", "tokens": 22675, "wave": 7, "note": "worker returned no report; planner verified guard tests (4/4), bash -n, diff; full build deferred to J-7 acceptance"}
+{"leaf": "J-7", "attempt": 1, "model": "sonnet", "status": "done", "tokens": 45303, "wave": 8, "note": "adds --target $GITHUB_SHA to gh release create (accepted: a manual run tags the built commit)"}
