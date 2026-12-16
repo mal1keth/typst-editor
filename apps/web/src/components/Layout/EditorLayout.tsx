@@ -17,6 +17,7 @@ import { useProjectStore } from "@/stores/projectStore";
 import { useAuthStore } from "@/stores/authStore";
 import { useMediaQuery } from "@/hooks/useMediaQuery";
 import { pdfFileName } from "@/lib/fileName";
+import { useSourceJump } from "@/hooks/useSourceJump";
 import { useTypstCompiler, exportPdf, TYPST_VERSION } from "@/hooks/useTypstCompiler";
 import { api } from "@/lib/api";
 import { perf } from "@/lib/perf";
@@ -181,7 +182,7 @@ export function EditorLayout({
   }, [editorResetKey]);
 
   const loadKey = `${projectId}|${shareToken ?? ""}|${templateSlug ?? ""}`;
-  const { error, compiling, diagnostics, clearDiagnostics, pages, doc, triggerCompile } =
+  const { error, compiling, diagnostics, clearDiagnostics, pages, doc, triggerCompile, jumpFromClick } =
     useTypstCompiler(
       projectId,
       activeFilePath,
@@ -497,6 +498,7 @@ export function EditorLayout({
 
   const isGuestOrAnonymous = useAuthStore((s) => !s.user || s.user.isGuest);
   const narrow = useMediaQuery(NARROW_QUERY);
+  const sourceJump = useSourceJump({ jumpFromClick, allFiles, activeFilePath, handleOpenFile, narrow, showHistory });
   const [searchParams, setSearchParams] = useSearchParams();
   const viewParam = searchParams.get("view");
   const mobileView: MobileView =
@@ -895,6 +897,8 @@ export function EditorLayout({
                         : null
                     }
                     handleRef={editorHandleRef}
+                    jumpTo={sourceJump.jumpTo}
+                    onJumpApplied={sourceJump.onJumpApplied}
                   />
                 </Panel>
                 {showCompilerOutput && (
@@ -929,6 +933,7 @@ export function EditorLayout({
                 compiling={compiling}
                 pages={pages}
                 doc={doc}
+                onPageClick={sourceJump.onPageClick}
               />
             </Panel>
           </>
