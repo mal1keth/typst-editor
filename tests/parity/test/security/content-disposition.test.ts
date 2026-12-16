@@ -62,16 +62,20 @@ describe("GET /download Content-Disposition", () => {
     const name = "evil\r\nSet-Cookie: pwned=1\r\nX-Injected: yes.typ";
     put(name, "content");
     const res = await download(encodeURIComponent(name));
-    expect([200, 404]).toContain(res.status);
+    // Node answers 404 (Hono's wildcard does not match a newline); a server that serves the file must sanitise the header (D-009).
     expect(res.setCookies).toEqual([]);
     expect(res.headers).not.toHaveProperty("x-injected");
-    const h = res.headers["content-disposition"];
-    if (h !== undefined) {
-      expect(h).not.toMatch(/[\r\n]/);
-      const ext = parse(h).ext;
-      expect(ext).toBeDefined();
-      expect(decodeURIComponent(ext as string)).toBe(name);
-    }
+    if (res.status === 404) return;
+    expect(res.status).toBe(200);
+    expectOctet(res);
+    expect(res.text).toBe("content");
+    const h = res.headers["content-disposition"] ?? "";
+    expect(h.startsWith("attachment;")).toBe(true);
+    expect(h).not.toMatch(/[\r\n]/);
+    expect(parse(h).ascii).toBe("evilSet-Cookie: pwned=1X-Injected: yes.typ");
+    const ext = parse(h).ext;
+    expect(ext).toBeDefined();
+    expect(decodeURIComponent(ext as string)).toBe(name);
   });
 
   it("strips other control characters (tab, ESC) that do reach the route", async () => {

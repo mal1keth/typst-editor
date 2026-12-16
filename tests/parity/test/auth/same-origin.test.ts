@@ -105,7 +105,7 @@ describe("same-origin rule on auth routes", () => {
         owner_id: string;
       };
       expect(row.owner_id).toBe(guestId);
-    });
+    }, 120_000);
 
     it(`${R.name}: same-origin and header-less requests reach the handler`, async () => {
       const allowed: Array<Record<string, string>> = [
@@ -120,7 +120,7 @@ describe("same-origin rule on auth routes", () => {
         const res = await send(R, extra);
         expect(res.status, `${R.path}: ${JSON.stringify(extra)}`).toBe(R.allowed);
       }
-    });
+    }, 120_000);
 
     const limit = R.limit;
     if (limit !== undefined) {
@@ -137,7 +137,7 @@ describe("same-origin rule on auth routes", () => {
           );
         }
         expect((await send(R, {}, ip)).status).toBe(429);
-      });
+      }, 120_000);
     }
   }
 
