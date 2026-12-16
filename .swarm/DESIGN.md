@@ -615,3 +615,81 @@ the gradient is on the page, a rect or text. PDF export and thumbnails are fine;
   gradients black (D-029)". Its header comment lists the rule.
 Supersedes: the gradient clause of D-015 and the invitation's page fill in TEMPLATE_DESIGNS.md.
 Applies to: T-05
+
+## D-030: Format command robustness
+Supersedes: the word-char definition and the unwrap conditions of D-003, the findLabels regex of D-004, and
+insertReference's spacing.
+Decision:
+
+**(a) Word chars.**
+- A word char is `/[\p{L}\p{M}\p{N}]/u`.
+- An apostrophe (`'` or `’`) also counts as a word char when the characters on both sides of it are
+  letters.
+- findLabels uses `/<([\p{L}\p{M}\p{N}_][\p{L}\p{M}\p{N}_\-.:]*)>/gu`.
+
+**(b) Unwrap only real pairs.**
+- **Symmetric markers** (open === close: `*`, `_`, `` ` ``, `$`):
+  - Rule 1(b) applies only if the inner text (the selection without its first and last marker) contains no
+    `open`.
+  - Rule 1(a) applies only if all of these hold:
+    - the selection contains no `open`;
+    - the char before the outer `open` is absent or not a word char;
+    - the char after the outer `close` is absent or not a word char.
+- **Function wrappers** (`#name[` … `]`, including `#text(fill: X)[`): rules 1(a) and 1(b) apply only if
+  the inner text's square brackets balance. Scan left to right: never more `]` than `[`, and equal counts at
+  the end.
+- Otherwise rule 1(c) wraps.
+
+**(c) Empty pair toggles off.**
+- An empty cursor with `open` just before it and `close` just after it deletes both.
+- The cursor goes to `pos - open.length`.
+- This check runs before rules 2 and 3.
+
+**(d) Direction.** Every non-empty range a command returns keeps the original range's anchor/head direction.
+
+**(e) insertReference** adds one space before the inserted text when the char before is a word char, and
+one space after it when the char after the range is a word char. The cursor ends after the label, before
+that trailing space.
+
+**(f) findLabels** blanks out these before matching:
+- line comments (`//` to end of line);
+- block comments (`/* … */`);
+- raw text: fenced blocks between ```` ``` ```` lines, and single-backtick spans.
+
+**(g) toggleList:** a line that is exactly the marker, optionally indented, with nothing after it, counts as
+having the marker. Removing it leaves the indentation.
+Applies to: U-11
+
+## D-031: Format bar menu focus, keyboard and placement
+Supersedes: the menu closing and focus parts of D-005, and the clamping in D-005/D-023.
+Decision:
+
+**(a) Where focus goes on close.**
+- Escape: focus the trigger.
+- Picking an item: focus the editor.
+- Any other close (trigger clicked again, outside click, scroll, resize, focus leaving the menu): if focus is
+  inside the menu at that moment, focus the editor view. Otherwise leave focus alone.
+
+**(b) Leaving the menu.**
+- Tab or Shift+Tab inside a menu: preventDefault, close it, focus the trigger.
+- Focus moving to anything outside the menu and its trigger closes the menu.
+
+**(c) No side effects in state updaters.** Focus calls happen in event handlers or effects, never inside a
+setState updater.
+
+**(d) Placement.**
+- Measure the panel in a layout effect after it renders, then clamp: `left = max(8, min(triggerLeft, innerWidth - 8 - width))`.
+- Re-measure once more if the width changed after moving.
+- If the panel would overflow the bottom, open it above the trigger instead (`top = triggerTop - 4 - height`,
+  at least 8).
+
+**(e) Comment tooltip.** The Comment button's title shows its shortcut: "Comment (⌘/)" on Mac,
+"Comment (Ctrl+/)" elsewhere.
+
+**(f) Accessibility.**
+- The six swatches sit in a `role="group"` with `aria-label="Text colour"`.
+  - Inside the group, ArrowLeft and ArrowRight move between swatches.
+  - ArrowUp and ArrowDown move to the previous or next menu item outside the group.
+  - The visible "Text colour" caption gets `aria-hidden="true"`.
+- The @ menu's empty-state hint gets an id, and the menu element points at it with `aria-describedby`.
+Applies to: U-12

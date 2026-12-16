@@ -414,6 +414,57 @@
       "spec": "Outcome: the birthday invitation looks the same but uses no gradient (D-029), and check.sh rejects gradients in any template.\nBehaviour: (1) birthday-invitation/main.typ: keep page fill colours.peach and draw the 64 stepped bands in page(background: ...) exactly as D-029; nothing else in the layout changes. Render page 1 at 100 ppi before and after and compare: the background must still read as a smooth peach-to-lilac fade. (2) check.sh: add the gradient guard and its header line from D-029. (3) Prove the guard bites: a temporary templates/zz-probe-grad with a gradient fails check.sh with the D-029 message; delete it before committing.\nOut of scope: other templates; check-web.mjs; sync-lib.sh.\nDone when: acceptance passes and the probe output is in the report."
     },
     {
+      "id": "U-11",
+      "title": "Format command robustness",
+      "kind": "fix",
+      "tier": "std",
+      "risk": "high",
+      "owns": [
+        "apps/web/src/components/Editor/formatCommands.ts",
+        "apps/web/src/components/Editor/formatCommands.test.ts"
+      ],
+      "reads": [
+        "apps/web/src/components/Editor/formatCommands.ts",
+        "apps/web/src/components/Editor/formatCommands.test.ts"
+      ],
+      "decisions": [
+        "D-003",
+        "D-004",
+        "D-026",
+        "D-027",
+        "D-030"
+      ],
+      "depends_on": [
+        "U-10"
+      ],
+      "acceptance": "cd apps/web && bash -c 'set -o pipefail; pnpm exec vitest run src/components/Editor/formatCommands.test.ts && pnpm exec tsc --noEmit && pnpm exec eslint src/components/Editor/formatCommands.ts src/components/Editor/formatCommands.test.ts && echo ok'",
+      "spec": "Outcome: formatCommands.ts follows D-030 on top of D-003, D-004, D-026 and D-027, with tests pinning every D-030 rule.\nTests first: add tests to formatCommands.test.ts for each of D-030 (a) to (g), run them and confirm they fail, then fix the code. At minimum: (a) bold with the caret inside \"किताब\" (after \"कि\") wraps the whole word: \"*कि‸ताब*\"; \"cafe\\u0301\" decomposed stays one word; \"don't\" with the caret in \"don\" wraps \"don't\"; findLabels finds \"परिचय\" in \"= परिचय <परिचय>\". (b) select all of \"*Note:* see the *appendix*\" and bold wraps it (no unwrap); select all of \"#strike[old] price #link(\\\"x\\\")[here]\" and strike wraps it; select \"var\" in \"my_var_name\" and italic wraps it (\"my__var__name\" with \"var\" selected inside the new markers) instead of deleting underscores; \"$a$ and $b$\" selected with math wraps. (c) \"a *‸*\" with bold gives \"a ‸\"; \"#underline[‸]\" with underline gives \"‸\". (d) a backward selection stays backward after bold, underline and setTextColour. (e) caret in \"hel‸lo\" with insertReference(\"intro\") gives \"hel @intro‸ lo\". (f) findLabels ignores \"<div>\" inside a fenced raw block, inside `<b>` and inside \"// <x>\" and \"/* <y> */\", while still finding \"<intro>\" elsewhere. (g) toggleList(\"-\") on a line \"-\" alone removes it to \"\"; on \"  -\" gives \"  \".\nKeep every existing test; if an existing test contradicts D-030, report it instead of changing it.\nOut of scope: FormatBar.tsx; other files.\nDone when: acceptance passes. Report the new test names."
+    },
+    {
+      "id": "U-12",
+      "title": "Format bar menu focus, keyboard, placement",
+      "kind": "fix",
+      "tier": "std",
+      "risk": "high",
+      "owns": [
+        "apps/web/src/components/Editor/FormatBar.tsx"
+      ],
+      "reads": [
+        "apps/web/src/components/Editor/FormatBar.tsx",
+        ".swarm/UI_DESIGN.md sections 1.5 and 1.6"
+      ],
+      "decisions": [
+        "D-005",
+        "D-023",
+        "D-031"
+      ],
+      "depends_on": [
+        "U-04"
+      ],
+      "acceptance": "cd apps/web && bash -c 'set -o pipefail; pnpm exec tsc --noEmit && pnpm exec eslint src/components/Editor && pnpm exec vitest run && pnpm run build >/dev/null && grep -q \"aria-describedby\" src/components/Editor/FormatBar.tsx && grep -q \"Text colour\" src/components/Editor/FormatBar.tsx && echo ok'",
+      "spec": "Outcome: the format bar's menus follow D-031 for focus, keyboard and placement; the look (D-023) and commands are unchanged.\nBehaviour: implement D-031 (a) to (f) exactly. Keep the portal, roles, roving tabindex and class strings as they are except where D-031 requires a change. Use a layout effect for measuring; do focus in handlers/effects only.\nOut of scope: formatCommands.ts (another leaf is changing it right now; do not touch it), EditorPanel, keymap, styles.\nDone when: acceptance passes. In the report, list each D-031 point and where it is implemented, and anything you could not check without a browser."
+    },
+    {
       "id": "T-11",
       "title": "Template: Resume",
       "kind": "impl",
