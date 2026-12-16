@@ -7,3 +7,4 @@
 {"leaf": "U-02", "attempt": 1, "model": "sonnet", "status": "done", "tokens": 21575, "wave": 2, "note": "report body was empty; planner re-ran acceptance: ok"}
 {"leaf": "U-08", "attempt": 1, "model": "sonnet", "status": "blocked", "tokens": 25389, "wave": 2, "note": "D-018 end-edge contradiction; answered with D-026"}
 {"leaf": "T-03", "attempt": 1, "model": "sonnet", "status": "done", "tokens": 27623, "wave": 2}
+{"leaf": "U-08", "attempt": 1, "model": "sonnet", "status": "done", "tokens": 29017, "wave": 2, "note": "resumed after D-026 answer"}
