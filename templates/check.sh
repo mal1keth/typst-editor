@@ -11,13 +11,16 @@
 #    built into Typst plus the files in apps/web/public/fonts/typst, system
 #    fonts ignored.
 # 4. No compile prints a warning (this catches unknown fonts), and every PDF
-#    uses only the four New Computer Modern text faces (NewCM10 Regular, Bold,
-#    Italic, Bold Italic), plus the math faces. A template.json "fonts" array
-#    (from "Noto Sans", "Libertinus Serif", "New Computer Modern", "DejaVu Sans
-#    Mono") widens that to the faces of the listed families. Typst does not warn
-#    when a glyph is missing from the chosen font; it falls back to another
-#    font instead, so any other font in the PDF means a missing glyph (or a
-#    font the browser does not have).
+#    uses only allowed fonts. Without "fonts" in template.json: only the four
+#    New Computer Modern text faces (NewCM10 Regular, Bold, Italic, Bold
+#    Italic) and no math faces. With "fonts" (from "Noto Sans", "Libertinus
+#    Serif", "New Computer Modern", "DejaVu Sans Mono"): the list replaces that
+#    default, so only the listed families' Regular/Bold/Italic/BoldItalic faces
+#    (DejaVu: regular, bold, oblique, bold oblique) plus the three math faces
+#    NewCMMath-Regular, -Book and -Bold. Semibold faces are not allowed by this
+#    rule. Typst does not warn when a glyph is missing from the chosen font; it
+#    falls back to another font instead, so any other font in the PDF means a
+#    missing glyph (or a font the browser does not have).
 # 5. No template (nor _shared) imports a package ("@preview/..." or any "@namespace/").
 #
 # Exits non-zero if anything fails. Set CHECK_OUT=<dir> to keep the PDFs.
@@ -73,7 +76,7 @@ compile() {
 # font_regex <family>...: the PDF font name alternatives for the given
 # families, in the form used inside check_fonts' pattern.
 font_regex() {
-  local f out="NewCMMath-(Regular|Book)"
+  local f out="NewCMMath-(Regular|Book|Bold)"
   for f in "$@"; do
     case "$f" in
       "New Computer Modern") out="$out|NewCM10-(Regular|Bold|Italic|BoldItalic)" ;;
@@ -86,9 +89,13 @@ font_regex() {
 }
 
 # check_fonts <pdf> <label> [<alternatives>]: every font embedded in the PDF is
-# an allowed face. Without <alternatives> only New Computer Modern text faces
-# (and the math faces) are allowed. PDF font names look like
-# "ABCDEF+NewCM10-Bold", the composite font adding "-Identity-H".
+# an allowed face. Without <alternatives> (no "fonts" in template.json) only the
+# four NewCM10 text faces (Regular, Bold, Italic, BoldItalic) are allowed, and
+# no math faces. With <alternatives> (from font_regex) that default is replaced:
+# only the listed families' Regular/Bold/Italic/BoldItalic faces (DejaVu:
+# regular, bold, oblique, bold oblique) plus the three math faces
+# NewCMMath-(Regular|Book|Bold); semibold faces are not allowed. PDF font names
+# look like "ABCDEF+NewCM10-Bold", the composite font adding "-Identity-H".
 check_fonts() {
   local pdf="$1" label="$2" allowed="${3:-}" fonts other
   fonts="$(LC_ALL=C grep -a -o '/BaseFont */[A-Za-z0-9+_-]*' "$pdf" | sed 's|^/BaseFont */||' | sort -u)"
