@@ -676,33 +676,86 @@ const VISIBLE = new Set(["Text", "SmartQuote", "Shorthand", "Escape", "MathText"
 const letters = (s: string): string => s.normalize("NFKC").replace(/[^\p{L}\p{N}\p{M}]/gu, "");
 const WORD_CHAR = /[\p{L}\p{N}\p{M}_'’]/u;
 
-/** The range bold..smallCaps act on: the trimmed selection, or the word around a cursor. */
+const LABEL_RE = /<[\p{L}\p{N}_][\p{L}\p{N}_\-.:]*>/gu;
+const BLOCK_MARKER = /^\s*(?:=+|[-+]|\d+\.)\s/;
+
+/**
+ * The range bold..smallCaps and inline raw act on: the word around a cursor, or
+ * the selection shrunk as D-052(a) says: trim whitespace and newlines; move a
+ * start at or inside a line's block marker past the marker and its space;
+ * drop labels (and the whitespace before them) at either end.
+ */
 function targetRange(doc: string, s: Sel): [number, number] {
   let a = Math.min(s.anchor, s.head);
   let b = Math.max(s.anchor, s.head);
   if (a === b) {
-    while (a > 0 && WORD_CHAR.test(doc[a - 1])) a--;
-    while (b < doc.length && WORD_CHAR.test(doc[b])) b++;
+    // An apostrophe is part of a word only between two word characters (don't, not on').
+    const inWord = (i: number): boolean =>
+      i >= 0 && i < doc.length && WORD_CHAR.test(doc[i]) &&
+      (!/['’]/.test(doc[i]) || (i > 0 && /[\p{L}\p{N}\p{M}_]/u.test(doc[i - 1]) && /[\p{L}\p{N}\p{M}_]/u.test(doc[i + 1] ?? "")));
+    while (inWord(a - 1)) a--;
+    while (inWord(b)) b++;
     return [a, b];
   }
-  while (a < b && /\s/.test(doc[a])) a++;
-  while (b > a && /\s/.test(doc[b - 1])) b--;
+  const trim = () => {
+    while (a < b && /\s/.test(doc[a])) a++;
+    while (b > a && /\s/.test(doc[b - 1])) b--;
+  };
+  trim();
+  const lineFrom = doc.lastIndexOf("\n", a - 1) + 1;
+  const marker = BLOCK_MARKER.exec(doc.slice(lineFrom));
+  if (marker && a < lineFrom + marker[0].length) a = Math.min(b, lineFrom + marker[0].length);
+  trim();
+  for (const m of doc.matchAll(LABEL_RE)) {
+    const from = m.index;
+    const to = m.index + m[0].length;
+    if (b > from && b <= to) b = from; // the label at the end
+    if (a >= from && a < to) a = Math.min(b, to); // the label at the start
+    if (a > b) a = b;
+    trim();
+  }
   return [a, b];
 }
 
-/** The rendered text expected inside the new element, or null when it cannot be predicted from the source. */
-function expectedText(doc: string, s: Sel, raw: boolean): string | null {
+/** The rendered text expected inside the new element: exact letters, or (with a reference) its non-reference pieces in order. */
+type Expected = { exact: string } | { pieces: string[] };
+
+function expectedText(doc: string, s: Sel, raw: boolean): Expected | null {
   const [a, b] = targetRange(doc, s);
-  if (raw) return letters(doc.slice(a, b));
-  let out = "";
+  if (raw) return { exact: letters(doc.slice(a, b)) };
+  // D-052(b)3: a string show rule applies only to text after its line.
+  const rules = [...doc.matchAll(/^#show "([^"]+)": "([^"]+)"[^\n]*$/gm)].map((m) => ({ end: m.index + m[0].length, from: m[1], to: m[2] }));
+  const pieces: string[] = [""];
+  let hasRef = false;
   for (const l of leaves(parseTypst(doc))) {
     if (l.to <= a || l.from >= b) continue;
-    if (l.kind === "Ref" || l.kind === "Ident") return null;
+    if (l.kind === "Ident") return null;
+    // D-052(b)1: a reference renders as "Section 1" or "Figure 1": unpredictable.
+    if (l.kind === "RefMarker" || l.path.split("/").includes("Ref")) {
+      hasRef = true;
+      if (pieces[pieces.length - 1] !== "") pieces.push("");
+      continue;
+    }
     if (!VISIBLE.has(l.kind)) continue;
-    out += doc.slice(Math.max(a, l.from), Math.min(b, l.to));
+    let text = doc.slice(Math.max(a, l.from), Math.min(b, l.to));
+    for (const r of rules) if (l.from >= r.end) text = text.replaceAll(r.from, r.to);
+    pieces[pieces.length - 1] += text;
   }
-  if (doc.includes('#show "cat": "dog"')) out = out.replaceAll("cat", "dog");
-  return letters(out);
+  if (!hasRef) return { exact: letters(pieces.join("")) };
+  return { pieces: pieces.map(letters).filter((p) => p !== "") };
+}
+
+/** Whether the element's text matches what is expected. */
+function matchesExpected(text: string, want: Expected): boolean {
+  const got = letters(text);
+  if ("exact" in want) return got === want.exact;
+  let at = 0;
+  for (const p of want.pieces) {
+    const i = got.indexOf(p, at);
+    if (i < 0) return false;
+    at = i + p.length;
+  }
+  return true;
 }
 
 /** The edit touches a #set/#show/#let line or a label. */
@@ -936,7 +989,7 @@ function check(c: Case, before: Rendered, after: Rendered): { category: Category
     return soft(`<${tag}> elements ${JSON.stringify(a)} -> ${JSON.stringify(b)} (expected exactly one added or removed)`);
   }
   const want = expectedText(c.gen.doc, c.sel, tag === "code");
-  if (want !== null && letters(added[0]) !== want) {
+  if (want !== null && !matchesExpected(added[0], want)) {
     return soft(`new <${tag}> holds ${JSON.stringify(added[0])}, expected the text ${JSON.stringify(want)}`);
   }
   return null;
