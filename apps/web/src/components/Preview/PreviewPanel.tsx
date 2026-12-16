@@ -1,16 +1,15 @@
 import { useRef, useState, useCallback, useEffect, useMemo, memo } from "react";
 import { flushSync } from "react-dom";
-import type { TypstRenderer } from "@myriaddreamin/typst.ts";
 import type { PageInfo } from "@myriaddreamin/typst.ts/dist/esm/internal.types.mjs";
 import { perf, type PerfSpan } from "@/lib/perf";
+import type { RenderDoc } from "@/lib/render-doc";
 import { clampZoom, gestureZoom, pointToKeep, scrollToKeep, stepZoomPreset, wheelDeltaPixels, wheelZoomFactor, type KeptPoint } from "./zoom";
 
 interface PreviewPanelProps {
   error: string | null;
   compiling: boolean;
   pages: PageInfo[];
-  artifactContent: Uint8Array | null;
-  renderer: TypstRenderer | null;
+  doc: RenderDoc | null;
 }
 
 const PIXEL_PER_PT = 2;
@@ -31,8 +30,7 @@ export const PreviewPanel = memo(function PreviewPanel({
   error,
   compiling,
   pages,
-  artifactContent,
-  renderer,
+  doc,
 }: PreviewPanelProps) {
   const sectionRef = useRef<HTMLElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
@@ -119,7 +117,7 @@ export const PreviewPanel = memo(function PreviewPanel({
 
   // Render visible pages on main thread
   useEffect(() => {
-    if (!renderer || !artifactContent || containerWidth <= 0 || pages.length === 0) return;
+    if (!doc || containerWidth <= 0 || pages.length === 0) return;
 
     let cancelled = false;
 
@@ -134,7 +132,7 @@ export const PreviewPanel = memo(function PreviewPanel({
 
     const toRender = Array.from(visibleSet);
     const batch = perf?.begin("tp:render-batch");
-    const artifactId = perf?.artifactId(artifactContent);
+    const artifactId = doc.artifactId;
 
     const rendering = (async () => {
       for (const idx of toRender) {
@@ -143,6 +141,8 @@ export const PreviewPanel = memo(function PreviewPanel({
         const page = pages[idx];
         const div = pageRefsMap.current.get(idx);
         if (!div || !page) continue;
+        const docPage = doc.pages[idx];
+        if (!docPage) continue;
 
         const cw = Math.ceil(page.width * PIXEL_PER_PT);
         const ch = Math.ceil(page.height * PIXEL_PER_PT);
@@ -161,15 +161,17 @@ export const PreviewPanel = memo(function PreviewPanel({
           if (cancelled) return;
 
           draw = perf?.begin("tp:render-page");
-          await renderer.renderCanvas({
-            format: "vector",
-            artifactContent,
-            canvas: canvas.getContext("2d")!,
-            pageOffset: page.pageOffset,
-            pixelPerPt: PIXEL_PER_PT,
-            backgroundColor: "#ffffff",
-          });
-          draw?.end({ page: idx, artifactId, ok: true });
+          const drawn = await doc.use((session) =>
+            doc.renderer.renderCanvas({
+              renderSession: session,
+              canvas: canvas.getContext("2d")!,
+              pageOffset: docPage.pageOffset,
+              pixelPerPt: PIXEL_PER_PT,
+              backgroundColor: "#ffffff",
+            }),
+          );
+          draw?.end({ page: idx, artifactId, ok: drawn });
+          if (!drawn) return; // a newer doc replaced this one
 
           if (cancelled) return;
 
@@ -190,7 +192,7 @@ export const PreviewPanel = memo(function PreviewPanel({
     if (batch) rendering.then(() => batch.end({ artifactId, pages: toRender, cancelled }));
 
     return () => { cancelled = true; };
-  }, [visibleSet, artifactContent, renderer, containerWidth, pages]);
+  }, [visibleSet, doc, containerWidth, pages]);
 
   // Stable ref callbacks
   const refCbCache = useRef<Map<number, (el: HTMLDivElement | null) => void>>(new Map());

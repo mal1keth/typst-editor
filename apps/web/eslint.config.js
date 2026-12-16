@@ -20,7 +20,7 @@ export default defineConfig(
   },
   {
     // Build config runs in Node, not the browser.
-    files: ["vite.config.ts"],
+    files: ["vite.config.ts", "test/**/*.mjs"],
     languageOptions: { globals: globals.node },
   },
   {
