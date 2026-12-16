@@ -58,12 +58,12 @@ function pageCount(pdf) {
   return best;
 }
 
-function listTyp(dir, base = dir) {
+function listFiles(dir, base = dir) {
   const out = [];
   for (const name of readdirSync(dir)) {
     const p = path.join(dir, name);
     if (statSync(p).isDirectory()) out.push(...listTyp(p, base));
-    else if (name.endsWith(".typ")) out.push(path.relative(base, p).split(path.sep).join("/"));
+    else out.push(path.relative(base, p).split(path.sep).join("/"));
   }
   return out;
 }
@@ -96,7 +96,10 @@ async function check(slug) {
   }
 
   await c.reset();
-  for (const rel of listTyp(dir)) c.addSource("/" + rel, readFileSync(path.join(dir, rel), "utf8"));
+  for (const rel of listFiles(dir)) {
+    if (rel.endsWith(".typ")) c.addSource("/" + rel, readFileSync(path.join(dir, rel), "utf8"));
+    else if (rel !== "template.json") c.mapShadow("/" + rel, new Uint8Array(readFileSync(path.join(dir, rel))));
+  }
 
   const res = await c.compile({ mainFilePath: "/" + mainFile, format: 1, diagnostics: "full" });
   const diags = res?.diagnostics ?? [];

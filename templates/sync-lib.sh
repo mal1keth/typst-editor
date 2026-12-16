@@ -11,7 +11,9 @@
 #
 # A template directory is any directory under templates/ that holds a
 # template.json and whose name does not start with "_". It imports lib if any
-# of its *.typ files other than lib.typ contains the text "lib.typ".
+# *.typ file anywhere under it (recursive), other than its own top-level
+# lib.typ, contains the text lib.typ" (so "lib.typ", "/lib.typ" and
+# "../lib.typ" all count). The copy target stays <slug>/lib.typ.
 set -euo pipefail
 
 cd "$(dirname "$0")"
@@ -33,14 +35,13 @@ for json in */template.json; do
   case "$dir" in _*) continue ;; esac
 
   imports=0
-  for typ in "$dir"/*.typ; do
-    [ -e "$typ" ] || continue
-    [ "$(basename "$typ")" = "lib.typ" ] && continue
-    if grep -qF '"lib.typ"' "$typ"; then
+  while IFS= read -r typ; do
+    [ "$typ" = "$dir/lib.typ" ] && continue
+    if grep -qF 'lib.typ"' "$typ"; then
       imports=1
       break
     fi
-  done
+  done < <(find "$dir" -type f -name '*.typ')
 
   if [ "$imports" = 0 ]; then
     if [ "$mode" = "--check" ] && [ -e "$dir/lib.typ" ]; then
