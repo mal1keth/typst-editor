@@ -547,3 +547,38 @@ Why: edits next to repeated characters are ambiguous; checking the overlapping s
 character outside any single-region edit (W-0's property test), and where prefix and suffix overlap both
 readings keep the character.
 Applies to: W-3
+
+## D-032: Wiring review fixes (round 3)
+Decision:
+Worker and client (leaf X-1):
+1. `jump-click`: a result whose `package` is not null/undefined → `target: null` (package files are not
+   project files, even when their path matches one).
+2. Text stored in `sources` (and so `compiled`) has a leading U+FEFF removed, as Typst removes it.
+3. After a successful PDF compile, if `sources` differs from `compiled` (a path added, removed, or with
+   different text), call `clear_jump()` and set `compiled = new Map()` (the preview on screen is from
+   an older compile; clicks do nothing until the next preview compile). If they are equal, keep both.
+4. `sendToWorker` starts its timeout at send time for every message type except `compile` and `init`
+   (which keep the "started" scheme). `jumpFromClick` and `locateCursor` use 5000 ms.
+5. `mapOffset` never splits a surrogate pair: P and S are reduced so no boundary falls between a high
+   and a low surrogate in either text, and a result that lands between a pair in `toText` moves back
+   one. New tests in `apps/web/src/lib/textMap.surrogate.test.ts` (W-0's file stays frozen).
+UI (leaf X-2):
+6. useSourceJump drops a click's result unless, when it arrives, the active file is still the one that
+   was active at click time, no newer click happened, and the editor saw no user activity after the
+   click (a local edit via `onChange(…, local=true)` or a select event); EditorLayout tells the hook
+   about local edits with one call (`noteEditorActivity()`).
+7. EditorPanel gets `collabExpected?: boolean` (EditorLayout passes `!templateSlug`, the same condition
+   under which it sets up collaboration). With `collabExpected` and no `collab` yet, a pending jump
+   waits for `collab`, then for its sync. A pending jump is cancelled by any local edit or select event
+   in the editor, and if still pending 2000 ms after it arrived it is applied anyway (offline or slow
+   sockets still get the jump).
+8. `onCursorActivity(offset, getText)` passes a getter; useSourceJump captures the path at event time
+   and calls `getText()` only when the 150 ms debounce fires.
+9. Reveal: if the point is not visible on either axis, scroll vertically so it sits at 35% of the
+   height; scroll horizontally only if it is outside, centring it.
+10. Kept by decision: a jump focuses the editor (the task's explicit requirement, as typst.app does); the
+    PR body says so. The Docker `server` stage also fetches the compiler (kept; harmless, the final image
+    is unchanged).
+Follow-up (PR body): PRs that change compiler inputs leave RELEASE pending, which fails CI/Docker fetch
+until the release is published and pinned; the process needs a CI path for "pin pending".
+Applies to: X-1, X-2
