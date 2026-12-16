@@ -112,7 +112,10 @@ impl Storage {
         if dst.exists() {
             return Err(AppError::internal(format!("Project directory {to} already exists")));
         }
-        copy_tree(&src, &dst)?;
+        if let Err(e) = copy_tree(&src, &dst) {
+            let _ = fs::remove_dir_all(&dst);
+            return Err(e.into());
+        }
         Ok(())
     }
 
@@ -164,13 +167,17 @@ fn walk(current: &Path, prefix: &str, out: &mut Vec<FileEntry>) -> Result<(), Ap
     Ok(())
 }
 
+/// Symlinks are copied as links (same target text), never followed.
 fn copy_tree(src: &Path, dst: &Path) -> std::io::Result<()> {
     fs::create_dir_all(dst)?;
     for item in fs::read_dir(src)? {
         let item = item?;
         let from = item.path();
         let to = dst.join(item.file_name());
-        if fs::metadata(&from)?.is_dir() {
+        let ft = fs::symlink_metadata(&from)?.file_type();
+        if ft.is_symlink() {
+            std::os::unix::fs::symlink(fs::read_link(&from)?, &to)?;
+        } else if ft.is_dir() {
             copy_tree(&from, &to)?;
         } else {
             fs::copy(&from, &to)?;
@@ -292,5 +299,40 @@ mod tests {
         std::os::unix::fs::symlink(d.path().join("projects/p/real"), d.path().join("projects/p/link")).unwrap();
         let paths: Vec<_> = s.list_files("p").unwrap().into_iter().map(|f| f.path).collect();
         assert!(paths.contains(&"link/x.typ".to_string()));
+    }
+
+    #[test]
+    fn copy_project_dir_copies_symlinks_as_links() {
+        let (s, d) = store();
+        let outside = d.path().join("outside.txt");
+        fs::write(&outside, b"secret").unwrap();
+        s.write_file("src", "a.typ", b"x").unwrap();
+        let sd = s.project_dir("src").unwrap();
+        std::os::unix::fs::symlink(".", sd.join("loop")).unwrap();
+        std::os::unix::fs::symlink(&outside, sd.join("out")).unwrap();
+        s.copy_project_dir("src", "dst").unwrap();
+        let dd = s.project_dir("dst").unwrap();
+        assert!(fs::symlink_metadata(dd.join("loop")).unwrap().file_type().is_symlink());
+        assert_eq!(fs::read_link(dd.join("loop")).unwrap(), Path::new("."));
+        assert!(fs::symlink_metadata(dd.join("out")).unwrap().file_type().is_symlink());
+        assert_eq!(fs::read_link(dd.join("out")).unwrap(), outside);
+        assert_eq!(fs::read(dd.join("a.typ")).unwrap(), b"x");
+    }
+
+    #[test]
+    fn copy_project_dir_failure_removes_partial_target() {
+        use std::os::unix::fs::PermissionsExt;
+        let (s, _d) = store();
+        s.write_file("src", "a.typ", b"x").unwrap();
+        s.write_file("src", "locked.typ", b"y").unwrap();
+        let locked = s.project_dir("src").unwrap().join("locked.typ");
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+        let unreadable = fs::File::open(&locked).is_err();
+        let res = s.copy_project_dir("src", "dst");
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o644)).unwrap();
+        if unreadable {
+            assert!(res.is_err());
+            assert!(!s.project_dir("dst").unwrap().exists());
+        }
     }
 }
