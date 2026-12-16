@@ -405,3 +405,13 @@ Applies to: Rust impl leaves R-01..R-19
 Decision: One placeholder leaf (R-19) until the WebSocket milestone; then the root planner re-plans it from the protocol on main at that time (reconnect fix PR #4 at least; Phase C binary updates if merged). Fixed now: yrs Docs use OffsetKind::Utf16 (Options { offset_kind: OffsetKind::Utf16, .. }); doc key projectId:filePath; deny-by-default as close 1008 after the upgrade, never an HTTP error; max message 8 MiB via WebSocketUpgrade::max_message_size plus an explicit Close(1009) when the read fails with a capacity error (tungstenite does not send it); only io::ErrorKind::NotFound means 'missing' on open (Node 22 ENOTDIR note); saves keep Node's fixed-delay semantics (YJS_SAVE_DEBOUNCE_MS from the first change, not restarted).
 Why: The protocol is in flux (inventory section 5); porting this branch's protocol now would be thrown away. The fixed points are protocol-independent and easy to get wrong.
 Applies to: Rust impl leaves R-01..R-19
+
+## D-035: Which 500 bodies are pinned (clarifies D-009)
+Decision: D-009's "the body of a 500 is free" covers only unhandled errors (Node's app.onError
+text `Internal Server Error`). A 500 whose JSON body the route itself builds (e.g. push's
+`{"error": "Push failed: <message>"}`) is pinned like any other JSON body. GitHub error messages
+follow `@octokit/request`: `<message> - <documentation_url>` when the API body has a
+documentation_url, else `<message>` (D-029). The fake GitHub sends a documentation_url on every
+error, as real GitHub does.
+Why: check review of K2-11..K2-15; the UI shows these messages.
+Applies to: K2 fix leaf, R-13 (GitHub routes)

@@ -50,3 +50,4 @@
 {"leaf": "K3-12", "attempt": 1, "model": "sonnet", "status": "done", "wave": 3}
 {"leaf": "K3-09", "attempt": 1, "model": "sonnet", "status": "done", "wave": 3}
 {"leaf": "K3-11", "attempt": 1, "model": "sonnet", "status": "done", "wave": 3}
+{"merge": "batch3", "leaves": 23, "integration_sha": "7a6afb4", "acceptance": "540 pass 4 skip node"}
