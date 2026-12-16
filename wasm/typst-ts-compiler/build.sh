@@ -18,9 +18,15 @@ fi
 
 abspath() {
   case "$1" in
-    /*) printf '%s\n' "$1" ;;
-    *) printf '%s/%s\n' "$PWD" "$1" ;;
+    /*) p="$1" ;;
+    *) p="$PWD/$1" ;;
   esac
+  while [ "${p%/}" != "$p" ]; do p="${p%/}"; done
+  if [ -z "$p" ] || [ "$p" = "$HOME" ] || [ "${HOME%/}" = "$p" ]; then
+    echo "build.sh: refusing path '$1' (resolves to / or \$HOME)" >&2
+    exit 1
+  fi
+  printf '%s\n' "$p"
 }
 TYPST_TS_DIR="$(abspath "${TYPST_TS_DIR:-$HOME/.cache/typst-editor/typst.ts-${commit:0:7}}")"
 CARGO_TARGET_DIR="$(abspath "${CARGO_TARGET_DIR:-$TYPST_TS_DIR/target}")"
@@ -31,11 +37,21 @@ START=$(date +%s)
 # Exclusive lock on the checkout for the whole build.
 mkdir -p "$(dirname "$TYPST_TS_DIR")"
 LOCK="$TYPST_TS_DIR.build-lock"
+mkdir -p "$(dirname "$LOCK")"
 waited=0
-while ! mkdir "$LOCK" 2>/dev/null; do
+while ! mkerr=$(mkdir "$LOCK" 2>&1); do
+  if [ ! -d "$LOCK" ]; then
+    echo "build.sh: cannot create lock $LOCK: $mkerr" >&2
+    exit 1
+  fi
   holder=$(cat "$LOCK/pid" 2>/dev/null || true)
   if [ -n "$holder" ] && ! kill -0 "$holder" 2>/dev/null; then
     echo "build.sh: removing stale lock of dead pid $holder" >&2
+    rm -rf "$LOCK"
+    continue
+  fi
+  if [ -z "$holder" ] && [ -n "$(find "$LOCK" -maxdepth 0 -mmin +10 2>/dev/null)" ]; then
+    echo "build.sh: removing stale pid-less lock older than 10 minutes" >&2
     rm -rf "$LOCK"
     continue
   fi
@@ -48,7 +64,11 @@ done
 echo $$ > "$LOCK/pid"
 TMP_OUT="$OUT_DIR.tmp.$$"
 PATCH="$(mktemp "${TMPDIR:-/tmp}/jump-patch.XXXXXX")"
-trap 'rm -rf "$LOCK" "$TMP_OUT" "$PATCH"' EXIT
+release_lock() {
+  if [ "$(cat "$LOCK/pid" 2>/dev/null || true)" = "$$" ]; then rm -rf "$LOCK"; fi
+  rm -rf "$TMP_OUT" "$PATCH"
+}
+trap release_lock EXIT
 trap 'exit 1' INT TERM HUP
 
 # Snapshot the patch: the hash and the applied bytes are the same copy.
@@ -110,6 +130,12 @@ const info = {
 fs.writeFileSync(out + "/BUILD_INFO.json", JSON.stringify(info, null, 2) + "\n");
 JS
 
+case "$TMP_OUT/" in
+  "$OUT_DIR"/*)
+    echo "build.sh: temp dir $TMP_OUT is inside $OUT_DIR" >&2
+    exit 1
+    ;;
+esac
 mkdir -p "$(dirname "$OUT_DIR")"
 rm -rf "$OUT_DIR"
 mv "$TMP_OUT" "$OUT_DIR"
