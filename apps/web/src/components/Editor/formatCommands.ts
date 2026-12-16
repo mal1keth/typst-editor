@@ -126,12 +126,16 @@ export function setTextColour(state: EditorState, colour: TypstColour): Transact
   let changed = false;
   const spec = state.changeByRange((range) => {
     const { from, to } = range;
-    const before = doc.sliceString(Math.max(0, from - 40), from);
+    // D-027: a cursor inside a word checks the word's range.
+    const word = range.empty ? wordAround(doc, from) : null;
+    const checkFrom = word ? word.from : from;
+    const checkTo = word ? word.to : to;
+    const before = doc.sliceString(Math.max(0, checkFrom - 40), checkFrom);
     const m = COLOUR_OPEN.exec(before);
-    if (m && doc.sliceString(to, to + 1) === "]") {
+    if (m && doc.sliceString(checkTo, checkTo + 1) === "]") {
       const old = m[1]!;
       const diff = colour.length - old.length;
-      const wordFrom = from - 2 - old.length;
+      const wordFrom = checkFrom - 2 - old.length;
       if (diff === 0 && old === colour) return { range };
       changed = true;
       return {
