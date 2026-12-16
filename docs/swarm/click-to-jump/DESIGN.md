@@ -582,3 +582,42 @@ UI (leaf X-2):
 Follow-up (PR body): PRs that change compiler inputs leave RELEASE pending, which fails CI/Docker fetch
 until the release is published and pinned; the process needs a CI path for "pin pending".
 Applies to: X-1, X-2
+
+## Round 4: PR #13 review fixes (2026-12-17)
+
+## D-033: Jumps are tied to the document on screen; fallback corrected on sync; minors
+Decision (worker and client, leaf Y-1):
+1. The worker's jump bookkeeping moves into a pure module `apps/web/src/workers/jumpState.ts` (no
+   typst/DOM imports; the raw wasm object is passed in as `{ jump_from_click, jump_from_cursor, clear_jump }`).
+   It holds `sources`, `compiled` and `serial`, with functions for: mount (clear everything, clear_jump),
+   setting a source (BOM stripped, D-032.2), a successful preview compile (`compiled = new Map(sources)`,
+   `serial = ++counter` where `counter` only ever grows), a successful PDF compile (D-032.3: if sources
+   differ from `compiled` → clear; else unchanged, serial included), a failed or throwing compile (the
+   catch path of a `compile` message: clear, review M6), reset (clear), and answering clicks and cursor
+   lookups (D-023/D-032 rules). "Clear" = `clear_jump()`, `compiled` emptied, `serial = 0`.
+2. The `compiled` reply of every successful preview compile carries `jumpSerial`. useTypstCompiler
+   records the serial of the result it actually commits to the preview (`shownSerialRef`), and
+   `jumpFromClick` sends `serial: shownSerialRef.current`. The worker answers `target: null` when the
+   request's serial differs from the current one or is 0.
+3. Coalescing: the worker records the id of the newest `jump-click` and the newest `jump-cursor`
+   synchronously in `onmessage` (before chaining); when an older one's turn comes it replies `null`/`[]`
+   at once without calling into wasm. useTypstCompiler keeps at most one `locateCursor` in flight; a
+   call made while one is in flight replaces any queued one and is sent when the in-flight one settles
+   (superseded calls resolve `[]`).
+4. Tests (vitest, `jumpState.test.ts`, written first against a stub): with a fake raw object, compile A
+   (serial s1) then compile B (s2): a click carrying s1 gets `null`, s2 gets the target; a PDF compile with
+   equal sources keeps s2; one with different sources clears (any click → null); a throwing compile clears;
+   mount clears; package targets → null; BOM stripping; superseded ids answer without calling raw.
+Decision (UI, leaf Y-2):
+5. Fallback corrected on sync (supersedes D-032.7's last clause): when the 2000 ms fallback applies a
+   jump before the binding has synced, the `onSync` subscription stays; on the first sync, if there was
+   no user activity since the fallback, the cursor is re-mapped from `compiledText` against the synced
+   text and the selection moved again (no second focus, no second flash). Any user activity drops it.
+6. IME: `apply` (both the first placement and the re-placement) cancels instead when `view.composing`.
+7. A pending jump expires 10 s after it was created, and is dropped when the active file changes to a
+   path other than its own or when the history view opens.
+8. Focus: PreviewPanel passes the click's `pointerType` (recorded at pointerdown) to `onPageClick`; the
+   editor takes focus only when it is `"mouse"`. Touch and pen still move the cursor and flash the line.
+Remaining review minors (PR body, not fixed): M4 (sources keeps non-.typ text), M5 (a reveal is dropped
+if its page or width is not ready), M8 (jump handlers swallow wasm traps).
+Applies to: Y-1, Y-2

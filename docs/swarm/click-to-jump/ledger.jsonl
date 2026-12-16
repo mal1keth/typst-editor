@@ -35,3 +35,4 @@
 {"leaf": "X-1", "attempt": 2, "model": "sonnet", "status": "done", "tokens": 26476, "note": "kept a1 WIP, fixed one test assertion; surrogate tests 6/7 fail pre-fix"}
 {"leaf": "X-2", "attempt": 2, "model": "sonnet", "status": "done", "tokens": 28299, "note": "3 fixes to the a1 WIP in EditorPanel"}
 {"verify": "after X-1/X-2, browser", "by": "planner (Aside)", "result": "pass", "cases": "same-file, cross-file into lib.typ with collab, back to main, editor->preview reveal on page 2 with marker, typing does not move the preview"}
+{"review": "PR #13", "by": "parent session (Opus)", "findings": "0 critical, 2 important (I1 compile/preview mismatch, I2 fallback before sync), 8 minor"}

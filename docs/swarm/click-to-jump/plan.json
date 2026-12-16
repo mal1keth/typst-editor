@@ -495,6 +495,54 @@
       ],
       "acceptance": "pnpm --filter @typst-editor/web type-check && pnpm --filter @typst-editor/web lint && bash $HEAVY pnpm --filter @typst-editor/web build && pnpm --filter @typst-editor/web test",
       "spec": "SEE specs/W-5.md"
+    },
+    {
+      "id": "Y-1",
+      "title": "Jump state tied to the shown document; coalescing",
+      "kind": "fix",
+      "tier": "std",
+      "risk": "high",
+      "owns": [
+        "apps/web/src/workers/jumpState.ts",
+        "apps/web/src/workers/jumpState.test.ts",
+        "apps/web/src/workers/typst-compiler.worker.ts",
+        "apps/web/src/hooks/useTypstCompiler.ts"
+      ],
+      "reads": [],
+      "decisions": [
+        "D-023",
+        "D-032",
+        "D-033"
+      ],
+      "depends_on": [
+        "W-5"
+      ],
+      "acceptance": "pnpm --filter @typst-editor/web type-check && pnpm --filter @typst-editor/web lint && pnpm --filter @typst-editor/web test && bash $HEAVY pnpm --filter @typst-editor/web build",
+      "spec": "SEE specs/Y-1.md"
+    },
+    {
+      "id": "Y-2",
+      "title": "Fallback re-placement, IME, expiry, focus",
+      "kind": "fix",
+      "tier": "std",
+      "risk": "high",
+      "owns": [
+        "apps/web/src/components/Editor/EditorPanel.tsx",
+        "apps/web/src/hooks/useSourceJump.ts",
+        "apps/web/src/components/Preview/PreviewPanel.tsx",
+        "apps/web/src/components/Layout/EditorLayout.tsx"
+      ],
+      "reads": [],
+      "decisions": [
+        "D-026",
+        "D-032",
+        "D-033"
+      ],
+      "depends_on": [
+        "W-5"
+      ],
+      "acceptance": "pnpm --filter @typst-editor/web type-check && pnpm --filter @typst-editor/web lint && pnpm --filter @typst-editor/web test && bash $HEAVY pnpm --filter @typst-editor/web build",
+      "spec": "SEE specs/Y-2.md"
     }
   ]
 }
