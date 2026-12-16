@@ -34,5 +34,6 @@
 - Unit tests needing state: copy the pattern in `rust-server/src/state.rs` tests (Config::from_lookup
   with DATA_DIR set to a tempfile dir, then AppState::new). HTTP tests: tower::ServiceExt::oneshot.
 - AppState, Config and Db fields are pub; Db has `from_connection` for tests.
-- Parity against Rust: `bash .swarm/cargo.sh build` first (it copies the binary into your worktree),
-  then `cd tests/parity && PARITY_TARGET=rust pnpm exec vitest run <files>`.
+- Each worktree builds into its own rust-server/target (D-042); the first build in a new worktree
+  cleans this crate from a cloned cache, so it compiles the crate once (deps stay cached).
+- Parity against Rust: `bash .swarm/cargo.sh both` (or `build`) first, then `cd tests/parity && PARITY_TARGET=rust pnpm exec vitest run <files>`.
