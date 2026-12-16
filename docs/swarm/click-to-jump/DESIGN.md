@@ -268,3 +268,85 @@ Applies to: J-8, J-7 (fetch.sh sources it)
 Decision: `gh release create` passes `--target "$GITHUB_SHA"`, so a manual run (no tag yet) tags the
 commit that was built and tested, not the default branch's head. Accepted from J-7.
 Applies to: J-7
+
+## Round 2: PR #8 review fixes (2026-12-17)
+Records now live in `docs/swarm/click-to-jump/`; specs below are `specs/K-*.md`. The heavy lock script is
+outside the repo (path given in each brief). Review: I1–I3 Important, M1–M14 Minor.
+
+## D-016: Output directories are namespaced, and only build outputs are ever deleted (I3)
+Decision:
+1. Env vars are renamed; the generic names are ignored entirely: `TYPST_COMPILER_OUT_DIR` (was `OUT_DIR`,
+   used by build.sh, fetch.sh, pack.sh), `TYPST_COMPILER_PACK_DIR` (was `PACK_DIR`),
+   `TYPST_COMPILER_RELEASE_FILE` (was `RELEASE_FILE`), `TYPST_COMPILER_URL` (unchanged).
+   `TYPST_TS_DIR` and `CARGO_TARGET_DIR` keep their names.
+2. `lib/paths.sh` gains `refuse_protected <name> <abs-path> <protected-abs-path>...`: returns 1 with
+   `<script>: refusing <name>=<path> (it is or contains <protected>)` when the path equals, or is an
+   ancestor of, any protected path. `/` is always refused. Callers pass: the repo root, `$PWD`,
+   `$HOME`, and (for the output dir) `TYPST_TS_DIR` and `CARGO_TARGET_DIR`; (for `TYPST_TS_DIR`) the
+   repo root, `$PWD`, `$HOME`. The old `refuse_dangerous` is replaced by it.
+3. `lib/paths.sh` gains `replaceable_dir <name> <abs-path>`: returns 0 when the path doesn't exist, is
+   an empty directory, or is a directory holding a top-level `BUILD_INFO.json` file and a `pkg/`
+   directory (a previous output); otherwise returns 1 with `<script>: refusing to replace <name>=<path>
+   (not empty and not a previous build output)`. build.sh and fetch.sh check it before any lock, clone,
+   download or build, AND again immediately before deleting.
+4. Replacing the output: build in `mktemp -d "$(dirname "$OUT")/.typst-compiler.XXXXXX"`, then
+   `rm -rf "$OUT" && mv "$TMP" "$OUT"` (documented as "replaced", not "atomically"). fetch.sh takes a
+   lock on the output dir (`"$OUT.lock"`, same mkdir scheme as build.sh's checkout lock).
+5. Tests run only in temp dirs. Refusals of the repo root / `$PWD` / ancestors are tested with a fake
+   repo: a temp copy of `wasm/typst-ts-compiler/` at `<tmp>/repo/wasm/typst-ts-compiler/` (so its ROOT
+   is `<tmp>/repo`), run with `TYPST_COMPILER_OUT_DIR` = `<tmp>/repo`, `<tmp>`, and (with cwd
+   `<tmp>/work`) `<tmp>/work`; plus a non-empty, non-build dir. The real repo and `$HOME` are never used.
+Applies to: K-1
+
+## D-017: A release is identified by all of its build inputs (I1)
+Decision:
+1. New committed file `wasm/typst-ts-compiler/TOOLCHAIN` (`key=value`): `rust=1.89`,
+   `wasm_pack=0.15.1`, `wasm_bindgen=0.2.106`. build.sh fails if `rust` differs from the upstream
+   checkout's `rust-toolchain.toml` channel, or if `wasm-pack --version` differs from `wasm_pack`.
+2. New `lib/inputs.sh` with `inputs_sha256 <compiler-dir>`: for each of `UPSTREAM`, `TOOLCHAIN`,
+   `jump.patch`, `build.sh`, `lib/paths.sh`, `lib/inputs.sh` (in this order) append the line
+   `<relative path> <sha256 of the file>` to a manifest; print sha256 of the manifest text.
+3. `BUILD_INFO.json` gains `inputsSha256` and `inputs` (object path → sha256); keeps `patchSha256`,
+   `upstreamCommit`, `wasmSha256`, `wasmBytes`.
+4. `id12` = first 12 hex of `inputsSha256`; tag `typst-ts-compiler-<id12>`, asset
+   `typst-ts-web-compiler-<id12>.tar.gz`. pack.sh refuses a dist whose `inputsSha256` differs from the
+   current inputs. fetch.sh: pin tag must equal the current `id12` (else exit 2); after extraction
+   `BUILD_INFO.inputsSha256` must equal the current full hash AND `upstreamCommit` the `UPSTREAM`
+   commit (else exit 1). fetch.sh also writes `FETCHED.json` (`{tag, sha256}`) into the output so stage 2
+   can require a verified fetch (M14); build.sh outputs never have it.
+5. The `RELEASE` pin is regenerated for the new id12 with `sha256=` empty; the pin test lives in its
+   own fast file `test/pin.test.mjs` (no build needed) and checks tag/asset/url against
+   `inputs_sha256`.
+Applies to: K-1, K-2
+
+## D-018: Publishing is tied to main and carries provenance (I2)
+Decision (workflow `.github/workflows/typst-compiler-wasm.yml`):
+1. publish `if:` `(github.event_name == 'push' && startsWith(github.ref, 'refs/tags/typst-ts-compiler-')) || (github.event_name == 'workflow_dispatch' && inputs.publish && github.ref == 'refs/heads/main')`.
+2. Publish job, before creating: `TAG` must match `^typst-ts-compiler-[0-9a-f]{12}$`; for tag pushes
+   `REF_NAME` must equal `TAG` and `gh api repos/$GITHUB_REPOSITORY/compare/$GITHUB_SHA...main --jq .status`
+   must be `ahead` or `identical`; if the tag already exists it must point (peeled) at `GITHUB_SHA`;
+   an existing release is refused. `gh release create … --target "$GITHUB_SHA" --latest=false`.
+3. Release notes: BUILD_INFO.json plus `commit`, `ref` and the run URL
+   (`$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID`).
+4. Attestation: `actions/attest-build-provenance` (pinned SHA) on the tarball in the publish job, which
+   alone gets `id-token: write` and `attestations: write` besides `contents: write`. The README tells
+   the pinner to run `gh attestation verify <asset> --repo mal1keth/typst-editor` before committing
+   the sha256.
+5. Not changed here (GitHub settings, owner only; listed in the PR body): a protected
+   `compiler-release` environment with the owner as reviewer, and a tag ruleset for `typst-ts-compiler-*`.
+Applies to: K-2
+
+## D-019: Workflow shape (M3, M4, M8, M9, M10)
+Decision: three jobs. `build` (no `pnpm install`; Node from setup-node only): install the toolchain
+from `TOOLCHAIN` with `rustup toolchain install <rust> --profile minimal -c rust-src -t wasm32-unknown-unknown`,
+`cargo install wasm-pack --locked --version <wasm_pack>` and `cargo install wasm-bindgen-cli --locked
+--version <wasm_bindgen>` (wasm-pack then uses it instead of downloading), build, pack, upload the
+release dir (retention 7 days). `test` (needs build): download, verify the tarball's sha256, unpack into
+`wasm/dist/`, `pnpm install --frozen-lockfile --filter @typst-editor/web... --ignore-scripts` (adjust the
+filter syntax to what pnpm accepts), smoke + all tests. `publish` needs both. Artifact actions bumped to
+their current major, pinned by SHA. PR-only `concurrency` with cancel-in-progress (never on tags). Path
+filters add `apps/web/package.json`, `pnpm-lock.yaml`, `apps/web/public/fonts/typst/**`. `ci.yml` gets
+one fast step running `node --test wasm/typst-ts-compiler/test/build-guards.test.mjs wasm/typst-ts-compiler/test/pin.test.mjs`.
+build.sh passes `--locked` to cargo (after `--`). Binaryen stays downloaded by wasm-pack (listed as
+remaining in the PR body).
+Applies to: K-1 (build.sh `--locked`), K-2

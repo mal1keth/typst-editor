@@ -228,6 +228,60 @@
       ],
       "acceptance": "actionlint .github/workflows/typst-compiler-wasm.yml && bash -n wasm/typst-ts-compiler/pack.sh && bash -n wasm/typst-ts-compiler/fetch.sh && bash .swarm/heavy.sh bash wasm/typst-ts-compiler/build.sh && node --test wasm/typst-ts-compiler/test/*.test.mjs",
       "spec": "SEE .swarm/specs/J-7.md"
+    },
+    {
+      "id": "K-1",
+      "title": "Harden release scripts (I3, I1, script Minors)",
+      "kind": "fix",
+      "tier": "std",
+      "risk": "high",
+      "owns": [
+        "wasm/typst-ts-compiler/build.sh",
+        "wasm/typst-ts-compiler/fetch.sh",
+        "wasm/typst-ts-compiler/pack.sh",
+        "wasm/typst-ts-compiler/lib/",
+        "wasm/typst-ts-compiler/TOOLCHAIN",
+        "wasm/typst-ts-compiler/RELEASE",
+        "wasm/typst-ts-compiler/README.md",
+        "wasm/typst-ts-compiler/test/build-guards.test.mjs",
+        "wasm/typst-ts-compiler/test/fetch.test.mjs",
+        "wasm/typst-ts-compiler/test/pin.test.mjs",
+        ".gitattributes"
+      ],
+      "reads": [],
+      "decisions": [
+        "D-011",
+        "D-016",
+        "D-017",
+        "D-019"
+      ],
+      "depends_on": [
+        "J-7"
+      ],
+      "acceptance": "bash $HEAVY bash wasm/typst-ts-compiler/build.sh && node wasm/typst-ts-compiler/smoke.mjs && node --test wasm/typst-ts-compiler/test/*.test.mjs",
+      "spec": "SEE specs/K-1.md"
+    },
+    {
+      "id": "K-2",
+      "title": "Workflow hardening (I2, workflow Minors)",
+      "kind": "fix",
+      "tier": "std",
+      "risk": "high",
+      "owns": [
+        ".github/workflows/typst-compiler-wasm.yml",
+        ".github/workflows/ci.yml"
+      ],
+      "reads": [],
+      "decisions": [
+        "D-017",
+        "D-018",
+        "D-019"
+      ],
+      "depends_on": [
+        "J-7"
+      ],
+      "acceptance": "actionlint .github/workflows/typst-compiler-wasm.yml .github/workflows/ci.yml",
+      "spec": "SEE specs/K-2.md"
     }
   ]
 }
