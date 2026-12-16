@@ -3,7 +3,7 @@
 
 use axum::extract::{Query, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
-use axum::response::Response;
+use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::Router;
 use serde_json::{json, Value};
@@ -153,8 +153,31 @@ async fn callback(
     }
 
     // State is single use: every response from here on clears the cookies.
-    let mut cookies = clear_cookies();
+    let res = match callback_inner(&state, &headers, code, connect_user_id).await {
+        Ok(res) => res,
+        Err(e) => e.into_response(),
+    };
+    Ok(with_cookies_first(res, clear_cookies()))
+}
+
+/// Sets the clearing cookies ahead of any cookies the response already carries.
+fn with_cookies_first(mut res: Response, clear: Vec<HeaderValue>) -> Response {
+    let existing: Vec<HeaderValue> = res.headers().get_all(header::SET_COOKIE).iter().cloned().collect();
+    res.headers_mut().remove(header::SET_COOKIE);
+    for c in clear.into_iter().chain(existing) {
+        res.headers_mut().append(header::SET_COOKIE, c);
+    }
+    res
+}
+
+async fn callback_inner(
+    state: &AppState,
+    headers: &HeaderMap,
+    code: String,
+    connect_user_id: Option<String>,
+) -> Result<Response, AppError> {
     let cfg = &state.config;
+    let mut cookies: Vec<HeaderValue> = Vec::new();
 
     let token_res = state
         .http
@@ -172,11 +195,7 @@ async fn callback(
     let access_token = match token_data.get("access_token").and_then(Value::as_str) {
         Some(t) if !t.is_empty() => t.to_owned(),
         _ => {
-            let mut e = AppError::json(StatusCode::BAD_REQUEST, "Failed to get access token");
-            for c in cookies {
-                e = e.with_header(header::SET_COOKIE, c);
-            }
-            return Err(e);
+            return Err(AppError::json(StatusCode::BAD_REQUEST, "Failed to get access token"));
         }
     };
 
@@ -243,8 +262,8 @@ async fn callback(
         (uid, "/")
     };
 
-    hand_over_templates_if_owner(&state, &user_id, &login).await;
-    let claimed = claim_from_request(&state, &headers, &user_id).await;
+    hand_over_templates_if_owner(state, &user_id, &login).await;
+    let claimed = claim_from_request(state, headers, &user_id).await;
     let jwt = sign_session(&cfg.jwt_secret, &user_id, Some(&login), SESSION_TTL_SECS);
     if jwt.is_empty() {
         return Err(AppError::internal("failed to sign session token"));
@@ -252,4 +271,46 @@ async fn callback(
     cookies.push(session_cookie(cfg, &jwt, false));
     cookies.extend(claimed.set_cookie);
     Ok(with_cookies(redirect_302(location), cookies))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Config;
+    use axum::body::Body;
+    use axum::http::Request;
+    use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn token_exchange_failure_is_500_and_clears_cookies() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().to_string_lossy().into_owned();
+        let config = Config::from_lookup(move |k| match k {
+            "DATA_DIR" => Some(data.clone()),
+            "GITHUB_OAUTH_URL" => Some("http://127.0.0.1:9".to_string()),
+            _ => None,
+        })
+        .unwrap();
+        let state = AppState::new(config).unwrap();
+        let app = router().with_state(state);
+        let res = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/auth/github/callback?code=c&state=abc")
+                    .header(header::COOKIE, "oauth_state=abc")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let cookies: Vec<String> = res
+            .headers()
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .map(|v| v.to_str().unwrap().to_owned())
+            .collect();
+        assert!(cookies.iter().any(|c| c.starts_with("oauth_state=;")), "{cookies:?}");
+        assert!(cookies.iter().any(|c| c.starts_with("connect_github=;")), "{cookies:?}");
+    }
 }

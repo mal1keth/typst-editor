@@ -8,7 +8,7 @@ use axum::{Json, Router};
 use base64::Engine;
 use rand::RngCore;
 use regex::Regex;
-use rusqlite::{params, OptionalExtension};
+use rusqlite::{params, OptionalExtension, TransactionBehavior};
 use serde_json::{json, Map, Value};
 use std::sync::OnceLock;
 
@@ -33,36 +33,76 @@ pub fn router() -> Router<AppState> {
         .route("/api/shared/{token}/files/{*path}", get(shared_file))
 }
 
-/// Share-link validity (routes/share.ts validateShareToken).
-pub(crate) async fn valid_share_link(db: &Db, token: &str) -> Result<Option<ShareLinkRow>, AppError> {
-    let token = token.to_owned();
-    let link = db
-        .call(move |c| {
-            Ok(c.query_row(
-                &format!("SELECT {SHARE_LINK_COLUMNS} FROM share_links WHERE token = ?1"),
-                [&token],
-                ShareLinkRow::from_row,
-            )
-            .optional()?)
-        })
-        .await?;
-    let Some(link) = link else { return Ok(None) };
+/// Share-link validity (routes/share.ts validateShareToken), on an already-loaded row.
+fn link_is_valid(link: &ShareLinkRow) -> bool {
     if link.is_active != Some(true) {
-        return Ok(None);
+        return false;
     }
     if let Some(exp) = link.expires_at.as_deref().filter(|e| !e.is_empty()) {
         if let Some(d) = parse_js_date(exp) {
             if d.timestamp_millis() < now_millis() {
-                return Ok(None);
+                return false;
             }
         }
     }
     if let Some(max) = link.max_uses.filter(|m| *m != 0) {
         if link.use_count.unwrap_or(0) >= max {
-            return Ok(None);
+            return false;
         }
     }
-    Ok(Some(link))
+    true
+}
+
+fn load_link(c: &rusqlite::Connection, token: &str) -> Result<Option<ShareLinkRow>, AppError> {
+    Ok(c.query_row(
+        &format!("SELECT {SHARE_LINK_COLUMNS} FROM share_links WHERE token = ?1"),
+        [token],
+        ShareLinkRow::from_row,
+    )
+    .optional()?)
+}
+
+pub(crate) async fn valid_share_link(db: &Db, token: &str) -> Result<Option<ShareLinkRow>, AppError> {
+    let token = token.to_owned();
+    let link = db.call(move |c| load_link(c, &token)).await?;
+    Ok(link.filter(link_is_valid))
+}
+
+/// Validation, collaborator insert-or-upgrade and use-count increment in one IMMEDIATE
+/// transaction (D-017). `None` means the link is not usable (nothing was written).
+fn join_tx(c: &mut rusqlite::Connection, token: &str, uid: &str) -> Result<Option<ShareLinkRow>, AppError> {
+    let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let Some(l) = load_link(&tx, token)?.filter(link_is_valid) else {
+        return Ok(None); // dropping tx rolls back
+    };
+    let existing: Option<(String, String)> = tx
+        .query_row(
+            "SELECT id, permission FROM collaborators WHERE project_id = ?1 AND user_id = ?2",
+            [&l.project_id, uid],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    match existing {
+        None => {
+            tx.execute(
+                "INSERT INTO collaborators (id, project_id, user_id, permission, added_via_share_link) \
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![nanoid::nanoid!(), l.project_id, uid, l.permission, l.id],
+            )?;
+        }
+        Some((cid, cur)) => {
+            let new = Permission::parse(&l.permission).map(|p| p.rank());
+            let old = Permission::parse(&cur).map(|p| p.rank());
+            if let (Some(n), Some(o)) = (new, old) {
+                if n > o {
+                    tx.execute("UPDATE collaborators SET permission = ?1 WHERE id = ?2", params![l.permission, cid])?;
+                }
+            }
+        }
+    }
+    tx.execute("UPDATE share_links SET use_count = use_count + 1 WHERE id = ?1", params![l.id])?;
+    tx.commit()?;
+    Ok(Some(l))
 }
 
 fn datetime_re() -> &'static Regex {
@@ -280,47 +320,12 @@ async fn join_share(
 ) -> Result<Json<Value>, AppError> {
     let s = require_auth(&state, &headers).await?;
     forbid_guest(&s)?;
-    let link = valid_share_link(&state.db, &token).await?.ok_or_else(invalid_link)?;
-    let l = link.clone();
     let uid = s.user_id.clone();
-    state
+    let link = state
         .db
-        .call(move |c| {
-            let existing: Option<(String, String)> = c
-                .query_row(
-                    "SELECT id, permission FROM collaborators WHERE project_id = ?1 AND user_id = ?2",
-                    [&l.project_id, &uid],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .optional()?;
-            match existing {
-                None => {
-                    c.execute(
-                        "INSERT INTO collaborators (id, project_id, user_id, permission, added_via_share_link) \
-                         VALUES (?1, ?2, ?3, ?4, ?5)",
-                        params![nanoid::nanoid!(), l.project_id, uid, l.permission, l.id],
-                    )?;
-                }
-                Some((cid, cur)) => {
-                    let new = Permission::parse(&l.permission).map(|p| p.rank());
-                    let old = Permission::parse(&cur).map(|p| p.rank());
-                    if let (Some(n), Some(o)) = (new, old) {
-                        if n > o {
-                            c.execute(
-                                "UPDATE collaborators SET permission = ?1 WHERE id = ?2",
-                                params![l.permission, cid],
-                            )?;
-                        }
-                    }
-                }
-            }
-            c.execute(
-                "UPDATE share_links SET use_count = ?1 WHERE id = ?2",
-                params![l.use_count.unwrap_or(0) + 1, l.id],
-            )?;
-            Ok(())
-        })
-        .await?;
+        .call(move |c| join_tx(c, &token, &uid))
+        .await?
+        .ok_or_else(invalid_link)?;
     Ok(Json(json!({ "projectId": link.project_id, "permission": link.permission })))
 }
 
@@ -369,4 +374,94 @@ async fn shared_file(
     tokio::task::spawn_blocking(move || file_response(&st, &link.project_id, &tail))
         .await
         .map_err(AppError::internal)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Config;
+
+    fn test_state(dir: &std::path::Path) -> AppState {
+        let data = dir.to_string_lossy().into_owned();
+        let config = Config::from_lookup(move |k| (k == "DATA_DIR").then(|| data.clone())).unwrap();
+        AppState::new(config).unwrap()
+    }
+
+    async fn seed(state: &AppState, users: usize, max_uses: i64) {
+        state
+            .db
+            .call(move |c| {
+                c.execute_batch(
+                    "INSERT INTO users (id, auth_provider_id, display_name) VALUES ('owner', 'o', 'Owner');
+                     INSERT INTO projects (id, name, owner_id) VALUES ('p1', 'P', 'owner');",
+                )?;
+                for i in 0..users {
+                    c.execute(
+                        "INSERT INTO users (id, auth_provider_id, display_name) VALUES (?1, ?1, 'U')",
+                        [format!("u{i}")],
+                    )?;
+                }
+                c.execute(
+                    "INSERT INTO share_links (id, project_id, token, permission, created_by, max_uses) \
+                     VALUES ('sl1', 'p1', 'tok', 'write', 'owner', ?1)",
+                    [max_uses],
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn concurrent_joins_respect_max_uses() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        seed(&state, 10, 1).await;
+        let mut tasks = Vec::new();
+        for i in 0..10 {
+            let st = state.clone();
+            tasks.push(tokio::spawn(async move {
+                let uid = format!("u{i}");
+                st.db.call(move |c| join_tx(c, "tok", &uid)).await.unwrap()
+            }));
+        }
+        let mut ok = 0;
+        for t in tasks {
+            if t.await.unwrap().is_some() {
+                ok += 1;
+            }
+        }
+        assert_eq!(ok, 1);
+        let (collabs, uses): (i64, i64) = state
+            .db
+            .call(|c| {
+                Ok((
+                    c.query_row("SELECT count(*) FROM collaborators", [], |r| r.get(0))?,
+                    c.query_row("SELECT use_count FROM share_links WHERE id = 'sl1'", [], |r| r.get(0))?,
+                ))
+            })
+            .await
+            .unwrap();
+        assert_eq!((collabs, uses), (1, 1));
+    }
+
+    #[tokio::test]
+    async fn deactivated_link_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        seed(&state, 1, 0).await;
+        state
+            .db
+            .call(|c| Ok(c.execute("UPDATE share_links SET is_active = 0 WHERE id = 'sl1'", [])?))
+            .await
+            .unwrap();
+        let r = state.db.call(|c| join_tx(c, "tok", "u0")).await.unwrap();
+        assert!(r.is_none());
+        let n: i64 = state
+            .db
+            .call(|c| Ok(c.query_row("SELECT count(*) FROM collaborators", [], |r| r.get(0))?))
+            .await
+            .unwrap();
+        assert_eq!(n, 0);
+    }
 }
