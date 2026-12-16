@@ -1,8 +1,7 @@
 import { useEffect, useCallback, useRef, useState, useMemo, type ReactNode } from "react";
 import { Panel, PanelGroup } from "react-resizable-panels";
 import { Link, useSearchParams } from "react-router";
-import type { ChangeSet } from "@codemirror/state";
-import { EditorPanel } from "@/components/Editor/EditorPanel";
+import { EditorPanel, type EditorHandle } from "@/components/Editor/EditorPanel";
 import { CompilerOutputPanel } from "@/components/Editor/CompilerOutputPanel";
 import { PreviewPanel } from "@/components/Preview/PreviewPanel";
 import { FileTree } from "@/components/FileTree/FileTree";
@@ -21,9 +20,9 @@ import { pdfFileName } from "@/lib/fileName";
 import { useTypstCompiler, exportPdf, TYPST_VERSION } from "@/hooks/useTypstCompiler";
 import { api } from "@/lib/api";
 import { perf } from "@/lib/perf";
+import { normalizeLineEndings } from "@/lib/lineEndings";
 import {
   setupCollaboration,
-  applyLocalChange,
   collaborationSaves,
   whenProjectSaved,
   releaseCollaboration,
@@ -121,13 +120,17 @@ export function EditorLayout({
   // The file whose offline edits, restored on reconnect, replaced a newer
   // version (kept in History); null if none.
   const [restoredOverPath, setRestoredOverPath] = useState<string | null>(null);
+  // The editor's binding failed and the editor was made read-only.
+  const [syncLost, setSyncLost] = useState(false);
+  // This tab's text when its pre-connect edits could not be merged; null if none.
+  const [unmergedTexts, setUnmergedTexts] = useState<string[]>([]);
+  const handleSyncLost = useCallback(() => setSyncLost(true), []);
   const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const collabRef = useRef<CollabState | null>(null);
-  const isRemoteUpdateRef = useRef(false);
-  // Set by onReplaced until the editor remounts with the new text. A
-  // keystroke in between goes to the old editor: it must not reach the
-  // Y.Text (at positions in the old text) or start a save of the old text.
-  const replacingRef = useRef(false);
+  // The mounted editor's handle (tells it about HTTP saves of its text).
+  const editorHandleRef = useRef<EditorHandle | null>(null);
+  // The collaboration of the file being opened, for the editor to bind to.
+  const [collabEntry, setCollabEntry] = useState<{ projectId: string; path: string; collab: CollabState } | null>(null);
 
   const [showCompilerOutput, setShowCompilerOutput] = useState(false);
   const [showHistory, setShowHistory] = useState(false);
@@ -174,9 +177,9 @@ export function EditorLayout({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeFilePath, editorResetKey]);
 
-  // The editor for the latest reset has mounted (its effects run first).
+  // A remounted editor is bound afresh, so a lost-sync notice no longer applies.
   useEffect(() => {
-    replacingRef.current = false;
+    setSyncLost(false);
   }, [editorResetKey]);
 
   const loadKey = `${projectId}|${shareToken ?? ""}|${templateSlug ?? ""}`;
@@ -271,7 +274,10 @@ export function EditorLayout({
       const content = contentRef.current;
       if (path && content !== null && !readOnly && !shareToken) {
         setActiveFileContent(content);
-        if (!collaborationSaves(collabRef.current)) saveFile(path, content);
+        if (!collaborationSaves(collabRef.current)) {
+          editorHandleRef.current?.notePresyncSave(content);
+          saveFile(path, content);
+        }
       }
     }
   }, [saveFile, setActiveFileContent, readOnly, shareToken]);
@@ -281,6 +287,11 @@ export function EditorLayout({
   // it, anonymous viewers wouldn't see live edits and write-link users
   // couldn't push their changes upstream.
   useEffect(() => {
+    // With no active file there is nothing to be notified about.
+    if (!activeFilePath) {
+      setSyncLost(false);
+      setUnmergedTexts([]);
+    }
     // Templates are read once over HTTP; they never open a websocket.
     if (!activeFilePath || !currentProject || templateSlug) return;
 
@@ -288,6 +299,8 @@ export function EditorLayout({
     flushSave();
     setDocTooLarge(null);
     setRestoredOverPath(null);
+    setSyncLost(false);
+    setUnmergedTexts([]);
 
     if (collabRef.current) {
       // Unsaved edits keep saving in the background.
@@ -300,10 +313,8 @@ export function EditorLayout({
       activeFilePath,
       contentRef.current || "",
       (content) => {
-        isRemoteUpdateRef.current = true;
         contentRef.current = content;
         setActiveFileContent(content);
-        isRemoteUpdateRef.current = false;
       },
       (conn) => {
         setConnected(conn);
@@ -317,18 +328,16 @@ export function EditorLayout({
       (reason) => setDocTooLarge(reason),
       // The text changed under this tab while it was away: edits made
       // elsewhere were merged with this tab's, or (with nothing unsaved
-      // here) the server's newer text replaced it. Show it. A pending HTTP
-      // save would write the older text over it, so it is dropped; the
-      // server saves the new text itself.
+      // here) the server's newer text replaced it. The editor binding
+      // already shows it. A pending HTTP save would write the older text
+      // over it, so it is dropped; the server saves the new text itself.
       (content) => {
-        replacingRef.current = true;
         if (saveTimerRef.current) {
           clearTimeout(saveTimerRef.current);
           saveTimerRef.current = null;
         }
         contentRef.current = content;
         setActiveFileContent(content);
-        setEditorResetKey((k) => k + 1);
         setModifiedFiles((prev) => {
           if (!prev.has(activeFilePath)) return prev;
           const next = new Set(prev);
@@ -343,9 +352,11 @@ export function EditorLayout({
     );
 
     collabRef.current = collab;
+    setCollabEntry({ projectId, path: activeFilePath, collab });
 
     return () => {
       releaseCollaboration(collab);
+      setCollabEntry((cur) => (cur?.collab === collab ? null : cur));
       if (collabRef.current === collab) {
         collabRef.current = null;
       }
@@ -353,17 +364,12 @@ export function EditorLayout({
   }, [projectId, activeFilePath, shareToken, templateSlug]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const handleChange = useCallback(
-    (content: string, changes: ChangeSet) => {
-      if (replacingRef.current) return;
+    (content: string, local: boolean) => {
       contentRef.current = content;
-      typingUntilRef.current = Date.now() + 300;
+      if (local) typingUntilRef.current = Date.now() + 300;
 
       if (compileMode === 'live') {
         triggerCompile();
-      }
-
-      if (collabRef.current && !isRemoteUpdateRef.current) {
-        applyLocalChange(collabRef.current, changes);
       }
 
       // Track modification state
@@ -386,19 +392,26 @@ export function EditorLayout({
         });
       }
 
-      // Debounced HTTP save. Skip for read-only and for share-token
-      // sessions — share writers persist through the Yjs WebSocket, and
-      // the HTTP route requires real auth which they don't have. Skipped
-      // too while the collaboration saves the file (checked when the timer
-      // fires): this editor lacks other writers' edits, so writing its text
-      // would drop them. It saves over HTTP before the first sync, if the
-      // socket never syncs, and after a 1008 or 1009 close.
-      if (!readOnly && !shareToken) {
+      // Debounced HTTP save. Skip for read-only and for share-token sessions —
+      // share writers persist through the Yjs WebSocket, and the HTTP route
+      // requires real auth which they don't have. Skipped too while the
+      // collaboration saves the file (checked when the timer fires): the editor
+      // now holds other writers' edits, but the Yjs save is still the only
+      // writer while collaborating. It saves over HTTP before the first sync,
+      // if the socket never syncs, and after a 1008 or 1009 close.
+      if (local && !readOnly && !shareToken) {
         if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
         saveTimerRef.current = setTimeout(() => {
           if (activeFilePath) {
+            // Read the latest text now, not the one captured at the keystroke.
+            const content = contentRef.current;
+            if (content === null) return;
             setActiveFileContent(content);
             if (collaborationSaves(collabRef.current)) return;
+            // Before the first sync this HTTP save is the only writer; telling
+            // the editor lets it rebase typing made after this save, not
+            // before it, onto the server's text (no doubling).
+            editorHandleRef.current?.notePresyncSave(content);
             const save = perf?.begin("tp:http-save");
             const saving = saveFile(activeFilePath, content);
             save?.endWhenSettled(saving, { bytes: content.length });
@@ -445,7 +458,8 @@ export function EditorLayout({
       if (!currentProject) return;
       try {
         const data = await api.files.get(currentProject.id, path);
-        savedContentRef.current.set(path, data.content);
+        const text = normalizeLineEndings(data.content);
+        savedContentRef.current.set(path, text);
         setModifiedFiles((prev) => {
           if (!prev.has(path)) return prev;
           const next = new Set(prev);
@@ -454,8 +468,8 @@ export function EditorLayout({
         });
         // If it's the active file, update content and force editor remount
         if (path === activeFilePath) {
-          setActiveFileContent(data.content);
-          contentRef.current = data.content;
+          setActiveFileContent(text);
+          contentRef.current = text;
           setEditorResetKey((k) => k + 1);
         }
       } catch {
@@ -637,6 +651,52 @@ export function EditorLayout({
           </button>
         </Notice>
       )}
+      {syncLost && (
+        <Notice tone="warning" className={noticeBar}>
+          This editor lost sync with your collaborators and was made read-only. Reload the page to keep editing.{" "}
+          <button
+            type="button"
+            onClick={() => window.location.reload()}
+            className="rounded-control font-medium text-accent underline underline-offset-2"
+          >
+            Reload
+          </button>
+        </Notice>
+      )}
+      {unmergedTexts.length > 0 && (
+        <Notice tone="warning" className={noticeBar}>
+          Some of your edits could not be merged with the shared version, so the shared version was kept.{" "}
+          <button
+            type="button"
+            onClick={() => {
+              const base = (activeFilePath ?? "file").split("/").pop() ?? "file";
+              const dot = base.lastIndexOf(".");
+              const stem = dot > 0 ? base.slice(0, dot) : base;
+              const ext = dot > 0 ? base.slice(dot) : "";
+              unmergedTexts.forEach((text, i) => {
+                const url = URL.createObjectURL(new Blob([text], { type: "text/plain" }));
+                const a = document.createElement("a");
+                a.href = url;
+                a.download = `${stem}-yours${i === 0 ? "" : `-${i + 1}`}${ext}`;
+                document.body.appendChild(a);
+                a.click();
+                a.remove();
+                setTimeout(() => URL.revokeObjectURL(url), 0);
+              });
+            }}
+            className="rounded-control font-medium text-accent underline underline-offset-2"
+          >
+            Download your version
+          </button>{" "}
+          <button
+            type="button"
+            onClick={() => setUnmergedTexts([])}
+            className="rounded-control font-medium text-accent underline underline-offset-2"
+          >
+            Dismiss
+          </button>
+        </Notice>
+      )}
       {narrow && activeFilePath && !showHistory && (
         <div className="flex shrink-0 border-b border-hairline bg-ground px-3 py-2">
           <SegmentedControl
@@ -683,6 +743,7 @@ export function EditorLayout({
                           if (path && content !== null) setActiveFileContent(content);
                         } else if (path && content !== null && !readOnly) {
                           setActiveFileContent(content);
+                          editorHandleRef.current?.notePresyncSave(content);
                           await saveFile(path, content);
                         }
                         if (!(await whenProjectSaved(projectId, PUSH_SAVE_TIMEOUT_MS))) {
@@ -829,7 +890,15 @@ export function EditorLayout({
                     key={`${activeFilePath}:${editorResetKey}`}
                     initialContent={editorInitialContent}
                     onChange={handleChange}
+                    onSyncLost={handleSyncLost}
+                    onUnmergedEdits={(text) => setUnmergedTexts((prev) => [...prev, text])}
                     readOnly={readOnly}
+                    collab={
+                      collabEntry && collabEntry.projectId === projectId && collabEntry.path === activeFilePath
+                        ? collabEntry.collab
+                        : null
+                    }
+                    handleRef={editorHandleRef}
                   />
                 </Panel>
                 {showCompilerOutput && (

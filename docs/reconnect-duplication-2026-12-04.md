@@ -19,7 +19,7 @@ disk after "!":   "Hello world!Hello world"    <- next keystroke, next save
 
 Two facts about this codebase shaped the fix:
 
-1. **CodeMirror is not bound to Yjs.** `EditorPanel` creates its view once from `initialContent`. Remote updates change the Y.Doc, `contentRef` (the preview) and the store, never the visible editor. Local keystrokes are copied into the Y.Text by position (`applyLocalChange`). So the editor and the Y.Text must hold the same text, or the next keystroke lands in the wrong place.
+1. **CodeMirror is not bound to Yjs.** `EditorPanel` creates its view once from `initialContent`. Remote updates change the Y.Doc, `contentRef` (the preview) and the store, never the visible editor. Local keystrokes are copied into the Y.Text by position (`applyLocalChange`). So the editor and the Y.Text must hold the same text, or the next keystroke lands in the wrong place. Fixed on 16 Dec by binding the editor (see `docs/editor-yjs-binding-2026-12-16.md`).
 2. **Owners also saved over HTTP.** `handleChange` wrote the editor's text to disk 1.5 s after typing, alongside the Yjs save (5 s on the server). Share-link writers save only through Yjs. Since the review fixes (16 Dec), a tab whose collaboration has synced no longer does (see "One writer while collaborating").
 
 ## Options weighed
@@ -202,7 +202,7 @@ The review fixes added, in the same file: two writers with two accounts and the 
 
 ## Follow-ups (not in this fix)
 
-1. **Bind CodeMirror to Yjs** (`y-codemirror.next` is already a dependency, unused). Remote edits never reach the visible editor today, and a keystroke after a remote edit is applied at the wrong position. The HTTP save is already off while a collaboration saves the file; the binding would let it go entirely.
+1. **Done (16 Dec):** see `docs/editor-yjs-binding-2026-12-16.md`. **Bind CodeMirror to Yjs** (`y-codemirror.next` is already a dependency, unused). Remote edits never reach the visible editor today, and a keystroke after a remote edit is applied at the wrong position. The HTTP save is already off while a collaboration saves the file; the binding would let it go entirely.
 2. **Then persist the Yjs state (option b)**, so restarts keep CRDT history and the conflict row above disappears.
 3. **External writes don't reach an open Yjs doc.** GitHub pull, file reset and history restore write the file on disk, but the server's in-memory doc and the open tabs keep the old text; the next Yjs save can write the old text back.
 4. **No graceful shutdown.** SIGTERM exits without saving dirty docs (up to 5 s of edits). Clients now restore them on reconnect, but a tab closed during the deploy loses them.
@@ -211,7 +211,7 @@ The review fixes added, in the same file: two writers with two accounts and the 
 From the review of this fix (items M6 to M10, left as they are):
 
 6. **A deleted or renamed file comes back without a keystroke.** After a restart, every signed-in tab that still has the old path open restores its text, because the sync says `missing`. Before the fix this needed a keystroke. A rename leaves two files.
-7. **Other tabs' editors are not refreshed when a restore replaces text.** The server forwards a restore to the other sockets as a plain `update`, and only a `sync` calls `onReplaced`, so their editor and Y.Text differ and their next keystroke lands at the wrong offset (the unbound-editor problem of follow-up 1, now also triggered by restores). Also not handled: a first sync whose text differs from the editor's HTTP-loaded text (`initialContent` is unused), and typing before the first sync, which lands in the empty doc at a place that depends on client ids.
+7. **Other tabs' editors are not refreshed when a restore replaces text.** The server forwards a restore to the other sockets as a plain `update`, and only a `sync` calls `onReplaced`, so their editor and Y.Text differ and their next keystroke lands at the wrong offset (the unbound-editor problem of follow-up 1, now also triggered by restores). The binding (16 Dec, `docs/editor-yjs-binding-2026-12-16.md`) fixes the editor part: other tabs now apply a restore live, the first sync's text replaces the HTTP-loaded text, and typing before the first sync is rebased onto it.
 8. **Nothing retries after a failed save (1011).** The client reconnects and resends, but a resend that changes nothing fires no update event, so no save is scheduled; the doc stays dirty until the next edit or the GC. Nothing is lost (the tab still counts the edits as unsaved).
 9. **Anonymous sessions share one namespace.** Every user without an account is keyed `anon:<session>`. Another anonymous writer who learned a tab's 128-bit session id could mark its edits as saved. The id is not broadcast, so the risk is low.
 10. **Old share-link tabs stop silently at the deploy.** A share-link writer's tab running the JavaScript from before this fix gets 1008, shows only "Offline", and has no HTTP save, so anything typed after the deploy is lost at reload. The old client cannot be changed. **Needs a release note at the deploy**: ask share-link writers to reload open tabs. After a rollback to a server older than this fix, tabs running the new client restore their text on every reconnect (the old server never answers `restored`), re-applying it over others' edits each time, and their GitHub push fails. Ask users to reload after a rollback.
@@ -219,7 +219,7 @@ From the review of this fix (items M6 to M10, left as they are):
 From the second review:
 
 11. **Revert a restore from History.** History keeps the replaced text as a diff with 3 lines of context and no revert action, so getting it back means copying the removed lines by hand. Add a "Revert this restore" action.
-12. **Co-writers are not told when a restore replaces their text,** and their editor is not refreshed (item 7): their next keystrokes land at stale offsets. Binding the editor (item 1) fixes it. The two-writer test types the second writer's edit at the Y.Text offset, not at that writer's editor offset, so it does not exercise this.
+12. **Co-writers are not told when a restore replaces their text,** and their editor is not refreshed (item 7): their next keystrokes land at stale offsets. Binding the editor (item 1) fixes the editor part: co-writers' editors now refresh (16 Dec). The notice part is not fixed. The two-writer test types the second writer's edit at the Y.Text offset, not at that writer's editor offset, so it does not exercise this.
 13. **Connection-level limits.** There is no rate limit on new connections, and a socket's first sync is sent without a buffer check.
 14. **The restore budget is per socket.** A client that reconnects gets a new one. Folding one session's restores within 5 minutes into one History group would bound History per session.
 15. **A released collaboration with unsaved edits retries with no time limit** while the page stays open. Leaving the page is guarded only by the browser's prompt.
@@ -228,7 +228,7 @@ From the third review:
 
 16. **A background collaboration after a failed save (1011) never finishes.** The server schedules no save for a resend that changes nothing (item 8), so the tab keeps retrying and the browser keeps asking before unload until the next edit or the document is dropped.
 17. **A background collaboration that hits the guest cap (1009) is dropped silently,** with its edits: they could not be saved anyway, but nothing says so.
-18. **A share-link writer's typing before the first sync is not kept** when the file is left (no HTTP save, and the text would land at the wrong place; item 7).
+18. **A share-link writer's typing before the first sync is not kept** when the file is left (no HTTP save, and the text would land at the wrong place; item 7). With the editor binding (16 Dec), the typing now reaches the server at the first sync if the writer stays on the file until then.
 19. **History diffs have no cost limit.** Recording a diff between two very different large texts (two 10k-line files) blocks the server for about a minute; every save and every accepted restore records one. Bound it with the diff library's timeout and store a whole-file diff when it gives up.
 
 From the Phase C cold read (all of them older than Phase C, not fixed):

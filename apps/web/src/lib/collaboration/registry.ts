@@ -23,8 +23,10 @@ export interface CollabState {
 
 /** What the functions below reach inside a collaboration. */
 export interface Controls {
-  /** Called by applyLocalChange after it changed the text. */
-  localChange(): void;
+  /** Whether a sync has been handled and the collaboration is not destroyed. */
+  synced(): boolean;
+  /** See textSource. */
+  onSync(listener: () => void): () => void;
   saves(): boolean;
   flush(): void;
   whenSaved(timeoutMs: number): Promise<boolean>;
@@ -83,6 +85,23 @@ export function collaborationSaves(state: CollabState | null): boolean {
 }
 
 /**
+ * What the editor binding (editor-binding.ts) reads: the collaboration's
+ * current Y.Text (a rebuild replaces it), whether it has synced, and a
+ * callback after each handled sync. Returns an unsubscribe function.
+ */
+export function textSource(state: CollabState): {
+  text(): Y.Text;
+  synced(): boolean;
+  onSync(listener: () => void): () => void;
+} {
+  return {
+    text: () => state.ytext,
+    synced: () => controls.get(state)?.synced() ?? false,
+    onSync: (listener) => controls.get(state)?.onSync(listener) ?? (() => {}),
+  };
+}
+
+/**
  * Sends a local change still waiting for the send debounce now, if the
  * socket has synced, is open and no restore awaits its answer. Otherwise the
  * next sync sends it.
@@ -106,8 +125,8 @@ export function whenSaved(state: CollabState, timeoutMs: number): Promise<boolea
  * it holds are written by its own save even if the tab goes). False for a
  * tab that cannot write, and once it has stopped or been destroyed. Before
  * the first sync the HTTP save covers an account's edits, while a share-link
- * writer's typing before its first sync is not kept (it would land at the
- * wrong place; design note follow-up 7).
+ * writer's typing before its first sync lives only in the editor until then
+ * (the editor binding rebases it onto the server's text at the first sync).
  */
 export function hasUnsavedChanges(state: CollabState): boolean {
   return controls.get(state)?.unsaved() ?? false;

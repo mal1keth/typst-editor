@@ -44,6 +44,9 @@ jobs:
       - name: Server tests
         run: pnpm --filter @typst-editor/server test
 
+      - name: Web tests
+        run: pnpm --filter @typst-editor/web test
+
       - name: Type-check server
         run: pnpm --filter @typst-editor/server type-check
 
