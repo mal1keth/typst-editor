@@ -700,3 +700,146 @@ Decision: the format bar's menu panel gets the Tailwind class `w-max` and the in
 width, and moving it does not change it, so D-031(d)'s clamp leaves the 8 px margin. Observed before this:
 a 375 px phone, the @ menu at the end of the bar, right gap 0.
 Applies to: U-13
+
+## D-033: Wrapping never produces markup that breaks or changes meaning
+Source: PR #5 review, I-1 and M-2. Checked against Typst 0.15.1:
+- `foo_*bar*` fails with "unclosed delimiter", while `*foo_bar*` compiles;
+- `a*b*c` does not bold;
+- `my_#emph[var]_name` loses its underscores;
+- `my#strong[var]name` works;
+- `#strong[*Note:* see the *appendix*]` works;
+- `#strong[foo *b]ar* baz` fails.
+Supersedes: the word-char definition in D-030(a), and rules 1(c) and 3 of D-003.
+Decision:
+
+**(a) Word chars.**
+- Base word chars are `/[\p{L}\p{M}\p{N}]/u`.
+- `'`, `’` and `_` also count as word chars when the characters on both sides are base word chars. So
+  `foo_bar`, `user_id` and `x_1` are one word.
+
+**(b) Before wrapping a non-empty range** (rule 1(c), after rules 1(a) and 1(b) were tried), the command
+refuses that range, leaving it unchanged, when any of these hold:
+1. The selected text has an odd count of `*`, of `$`, of `` ` ``, or of "free" `_`. A free `_` is one not
+   between two base word chars.
+2. The selected text's square brackets don't balance (as in D-030(b)).
+3. The char just before `from` is one of `* _ $ `` ` `` and the char before that is a base word char; or the
+   char just after `to` is one of those and the char after that is a base word char.
+4. For symmetric markers only (`*`, `_`, `$`, `` ` ``): the char just before `from` equals `open`, or the
+   char just after `to` equals `close`.
+5. Math (`$`) or inline raw (`` ` ``): the selection contains its own marker, or contains a blank line
+   (`\n[ \t]*\n`). There is no function form for these.
+
+**(c) Function form for bold and italic.** Bold wraps with `#strong[` … `]` and italic with `#emph[` … `]`,
+instead of `*`/`_`, when any of these hold:
+- the selection contains that command's own marker (bold: `*`; italic: a free `_`);
+- the selection contains a blank line;
+- the char just before `from`, or just after `to`, is a base word char (a wrap inside a word).
+Otherwise the markup form is used, as before. Unwrapping (rules 1(a) and 1(b)) still recognises only the
+markup form for `*` and `_`. The function wrappers (underline and the others) unwrap as before.
+
+**(d) Empty cursors.**
+- D-030(c) (an empty pair toggles off) applies only when the char before `open` and the char after `close`
+  are not base word chars.
+- Rule 3 (insert an empty pair) refuses when the char just before the cursor, or the char at it, is one of
+  `* _ $ `` ` ``.
+
+**(e) Unwrap-outside (1(a)) for symmetric markers** additionally requires:
+- the char before the outer `open` is absent, whitespace, or one of `( [ { " ' “ ‘`;
+- the char after the outer `close` is absent, whitespace, or one of `. , ; : ! ? ) ] } " ' ” ’`.
+
+**(f) Return value.** If every range is refused, the command returns null. A refused range is otherwise
+left exactly as it was.
+
+Examples (‹ › is a selection, ‸ a cursor):
+- `foo_b‸ar` with bold gives `*foo_b‸ar*`;
+- `my_‹var›_name` with italic or bold gives null;
+- `my‹var›name` with bold gives `my#strong[‹var›]name`;
+- `‹*Note:* see the *appendix*›` with bold gives `#strong[‹*Note:* see the *appendix*›]`;
+- `‹$a$ and $b$›` with math gives null;
+- `$(a)$‹ and ›$(b)$` with math gives null;
+- `2*‸*3` with bold gives null;
+- `$a$‸$b$` with math gives null;
+- `foo ‹*b›ar* baz` with bold gives null;
+- `_b‸ar_` with bold gives `_*b‸ar*_`.
+Applies to: R-01, R-02
+
+## D-034: Reference insertion, the @ hint and no-op headings
+Source: PR #5 review, M-6 and M-7.
+Decision:
+
+**(a) insertReference.** When the char just before `from` is `@`, insert only the label: no second `@` and
+no leading space. The trailing-space rule of D-030(e) still applies.
+
+**(b) The @ menu's empty-state hint** reads exactly as follows. Every snippet compiles.
+- First line, as text: "No labels in this file yet. Label a figure, then pick it here:"
+- Then, in mono: `#figure(rect(), caption: [A box]) <box>`
+- Then, as text: "Headings need numbering before you can reference them:"
+- Then, in mono: `#set heading(numbering: "1.")`
+The menu's `aria-describedby` keeps pointing at the hint's container.
+
+**(c) setHeading.** A line that has no heading prefix and is asked for level 0 is left alone. If no line
+changes, return null. This restores D-004's "null when nothing changes".
+Applies to: R-01, R-02
+
+## D-035: Sample names that resemble real organisations
+Source: PR #5 review, M-8, plus a web check of every organisation name in the eight templates on
+2026-12-16. These are replaced:
+- in `templates/resume/main.typ`:
+  - "Kirana Kart, Hyderabad" (close to Zepto's former legal name) becomes "Bluebell Bazaar, Hyderabad";
+  - "Paisa Path, Bengaluru" (a personal-finance blog called PaisaPath exists) becomes "Moonlit Mango Labs,
+    Bengaluru";
+  - "Malnad College of Engineering" (a real college in Hassan) becomes "Chamundi Hills College of
+    Engineering", keeping the city;
+  - "Deccan Institute of Design" (close to the real INIFD Deccan) becomes "Western Ghats School of Design",
+    keeping the city;
+  - the project "Namma Bus Board" (close to the real Namma BMTC app) becomes "Pocket Stop";
+- in `templates/certificate/main.typ`: "Aravalli Public School" (real "Aravali Public School"s exist in
+  Rajasthan) becomes "Jharokha Hill School".
+
+Everything else is kept: Studio Tamarind and Kaapi Corner (no real match found), and Peepal Grove, Sunset
+Sounds, Gulmohar Park Amphitheatre and Kochi Coastal Clean-up (generic, fictional context). People's names
+are common names with no other identifiers.
+
+**Each new name keeps** the existing case style (for example upper-cased in headers), and the layout must
+not change page counts.
+Applies to: R-03
+
+## D-036: Tests that compile the commands' output
+Source: PR #5 review, "Tests".
+Decision: new file `apps/web/src/components/Editor/formatCommands.compile.test.ts` (vitest, node environment).
+
+**Compiler set-up.**
+- It uses the typst.ts web compiler from `apps/web`'s node_modules, the same packages and recipe as
+  `templates/check-web.mjs`.
+- It is initialised in `beforeAll` with only the four `apps/web/public/fonts/typst/NotoSans-*.ttf` files.
+  The default font assets are not fetched: no network.
+- Timeouts are 60 s for `beforeAll` and 20 s per test.
+
+**Each case** is an input in the ‹ › ‸ notation, a command, and either "compiles" or "null":
+- First assert that the input document (with the header `#set text(font: "Noto Sans")` prepended) compiles
+  with no error and no warning.
+- For "compiles", the command returns non-null, and the resulting document, with the same header, compiles
+  with no error and no warning.
+- For "null", the command returns null.
+- Use `diagnostics: "full"` and fail with the diagnostics' text.
+
+**At least 45 cases**, covering every exported command and every D-033 example, plus at least:
+- bold, italic, underline and highlight with a cursor in a plain word, in a snake_case word, and in a
+  Devanagari word;
+- a selection inside a sentence and a selection inside a word;
+- the PR review's examples:
+  - `foo_bar`;
+  - the three D-030 lock-ins;
+  - `2**3`;
+  - `$(a)$ and $(b)$`;
+  - partial markup;
+  - two paragraphs, where bold gives `#strong[...]` and math gives null;
+- setHeading 0 to 3 on plain and heading lines;
+- toggleList on/off with `-` and `+`;
+- toggleRaw single-line and multi-line (fence and unfence);
+- setTextColour wrap and replace;
+- insertReference into a document that contains `#figure(rect(), caption: [A box]) <box>`:
+  - after a space;
+  - inside a word;
+  - right after a typed `@`.
+Applies to: R-01
