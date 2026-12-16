@@ -1,5 +1,5 @@
 # Field guide (lessons for workers; planner-maintained, < 60 lines)
-- Node: `export PATH=/Users/z/.nvm/versions/node/v23.8.0/bin:$HOME/.cargo/bin:/opt/homebrew/bin:$PATH`.
+- Node: `export PATH=<node-bin>:$HOME/.cargo/bin:/opt/homebrew/bin:$PATH`.
 - Heavy commands (cargo, wasm-pack, build.sh, web builds) go through `bash .swarm/heavy.sh …`; it may wait minutes for another session's build. That is normal.
 - typst.ts driver: the raw wasm `TypstCompiler` is `driver.compiler`; `init({ getWrapper, getModule })` loads a custom glue + wasm (getModule may return bytes).
 - typst.ts `renderSvg` renders ALL pages (its `window` option is ignored); pages are `<g class="typst-page" transform="translate(0, Y)">`, stacked with no gap.
@@ -11,4 +11,4 @@
 - reflexo_typst::typst doesn't re-export layout/text/World; import from the `typst` crate directly.
 - typst-ide's text hit box is [baseline − font size, baseline]; Typst's default top edge is cap-height, so the first line's baseline sits ~0.7 em below the margin.
 - Typst gives text displayed from a value (`#x`, `#c.name`) the span of that expression; only literal text/strings in markup map to themselves (D-005).
-- The built package from J-2 is at /Users/z/prog/typst-editor/.claude/worktrees/agent-afeca0d81cc088992/wasm/dist/typst-ts-web-compiler (gitignored).
+- The built package from J-2 is at <worktree>/wasm/dist/typst-ts-web-compiler (gitignored).

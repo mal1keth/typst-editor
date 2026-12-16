@@ -12,7 +12,7 @@ to a PR, `.swarm/` moves to `docs/swarm/click-to-jump/` (planner's job), so the 
 
 ## D-001: Integration branch and workflow
 Decision: The integration branch is `feat/preview-click-to-jump` (worktree
-`/Users/z/prog/typst-editor/.claude/worktrees/feat-preview-jump`). Leaf branches are
+`<repo>`). Leaf branches are
 `swarm/<leaf>-a<attempt>`, cut from it. Nothing is pushed. Workers never merge; the merger does.
 `apps/server/data` is never read or written. Fable is never used for implementation.
 Heavy commands (any `cargo`/`wasm-pack` build, any web build) run inside
