@@ -3062,6 +3062,59 @@
    ],
    "acceptance": "pnpm --filter @typst-editor/parity type-check && pnpm --filter @typst-editor/parity lint && cd tests/parity && PARITY_TARGET=node pnpm exec vitest run test/harness/ test/security/body-limit.test.ts",
    "spec": "See .swarm/specs/K0-05.md"
+  },
+  {
+   "id": "K3-14",
+   "title": "Parity: static asset caching and precompressed files (PR #11)",
+   "kind": "check",
+   "tier": "std",
+   "risk": "normal",
+   "owns": [
+    "tests/parity/test/serving/static-cache.test.ts",
+    "tests/parity/test/serving/static.test.ts"
+   ],
+   "reads": [
+    "apps/server/test/static-cache.test.ts",
+    "apps/server/src/app.ts",
+    "tests/parity/test/serving/page-meta.test.ts",
+    "tests/parity/src/"
+   ],
+   "decisions": [
+    "D-003",
+    "D-005",
+    "D-009"
+   ],
+   "depends_on": [
+    "K0-05"
+   ],
+   "acceptance": "cd tests/parity && PARITY_TARGET=node pnpm exec vitest run test/serving/static-cache.test.ts && pnpm --filter @typst-editor/parity type-check && pnpm --filter @typst-editor/parity lint",
+   "spec": "See .swarm/specs/K3-14.md"
+  },
+  {
+   "id": "R-17b",
+   "title": "Rust static serving matches PR #11 (cache headers, precompressed)",
+   "kind": "impl",
+   "tier": "std",
+   "risk": "normal",
+   "owns": [
+    "rust-server/src/serving.rs"
+   ],
+   "reads": [
+    "apps/server/src/app.ts",
+    "rust-server/src/serving.rs",
+    "rust-server/src/html_meta.rs"
+   ],
+   "decisions": [
+    "D-009",
+    "D-022",
+    "D-042"
+   ],
+   "depends_on": [
+    "K3-14",
+    "R-17"
+   ],
+   "acceptance": "bash .swarm/cargo.sh both && cd tests/parity && PARITY_TARGET=rust pnpm exec vitest run test/serving/ test/harness/",
+   "spec": "See .swarm/specs/R-17b.md"
   }
  ]
 }
