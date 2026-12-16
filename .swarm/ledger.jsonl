@@ -2,3 +2,4 @@
 {"leaf": "K0-02", "attempt": 1, "model": "sonnet", "status": "done", "wave": 0, "note": "full server suite timed out under load avg 60-90"}
 {"leaf": "K0-03", "attempt": 1, "model": "sonnet", "status": "done", "wave": 2}
 {"leaf": "K0-04", "attempt": 1, "model": "sonnet", "status": "done", "wave": 2, "note": "ws-guest-limit load timeouts only"}
+{"leaf": "K1-01", "attempt": 1, "model": "sonnet", "status": "done", "wave": 3}
