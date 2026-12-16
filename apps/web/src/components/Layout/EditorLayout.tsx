@@ -24,6 +24,8 @@ import { perf } from "@/lib/perf";
 import {
   setupCollaboration,
   applyLocalChange,
+  collaborationSaves,
+  whenSaved,
   type CollabState,
   type PresenceUser,
 } from "@/lib/collaboration/yjs-setup";
@@ -53,6 +55,10 @@ const mobileViews = [
 /** Shown for close code 1009 when the server sent no reason. */
 const DOC_TOO_LARGE_GUEST = "This document is too large to sync. Sign in to store larger documents.";
 const DOC_TOO_LARGE_USER = "This document is too large to sync.";
+
+/** How long a GitHub push waits for the collaboration to save this tab's edits. */
+const PUSH_SAVE_TIMEOUT_MS = 10_000;
+const PUSH_NOT_SAVED = "Your latest edits are not saved yet, so nothing was pushed. Try again in a moment.";
 
 /** A Notice drawn as a full-width one-line bar under the toolbar. */
 const noticeBar = "shrink-0 rounded-none border-x-0 border-t-0 sm:px-4";
@@ -110,6 +116,9 @@ export function EditorLayout({
   // The server's reason, possibly "", once it closed the document for being
   // too large (code 1009); null otherwise.
   const [docTooLarge, setDocTooLarge] = useState<string | null>(null);
+  // The file whose offline edits, restored on reconnect, replaced a newer
+  // version (kept in History); null if none.
+  const [restoredOverPath, setRestoredOverPath] = useState<string | null>(null);
   const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const collabRef = useRef<CollabState | null>(null);
   const isRemoteUpdateRef = useRef(false);
@@ -246,7 +255,9 @@ export function EditorLayout({
     return () => { cancelled = true; };
   }, [projectId, currentProject?.githubRepoFullName, shareToken, templateSlug, loadProject, resetModifiedState]);
 
-  // Flush pending save immediately (called before file switch / history toggle)
+  // Flush pending save immediately (called before file switch / history
+  // toggle). Not over HTTP while the collaboration saves the file (see
+  // handleChange).
   const flushSave = useCallback(() => {
     if (saveTimerRef.current) {
       clearTimeout(saveTimerRef.current);
@@ -256,7 +267,7 @@ export function EditorLayout({
       const content = contentRef.current;
       if (path && content !== null && !readOnly && !shareToken) {
         setActiveFileContent(content);
-        saveFile(path, content);
+        if (!collaborationSaves(collabRef.current)) saveFile(path, content);
       }
     }
   }, [saveFile, setActiveFileContent, readOnly, shareToken]);
@@ -272,6 +283,7 @@ export function EditorLayout({
     // Flush any pending save from the previous file
     flushSave();
     setDocTooLarge(null);
+    setRestoredOverPath(null);
 
     if (collabRef.current) {
       collabRef.current.destroy();
@@ -319,6 +331,10 @@ export function EditorLayout({
           return next;
         });
       },
+      // This tab's offline edits replaced a newer version on reconnect; the
+      // server kept that version in History. Say so; the editor already
+      // shows this tab's text.
+      () => setRestoredOverPath(activeFilePath),
     );
 
     collabRef.current = collab;
@@ -367,12 +383,17 @@ export function EditorLayout({
 
       // Debounced HTTP save. Skip for read-only and for share-token
       // sessions — share writers persist through the Yjs WebSocket, and
-      // the HTTP route requires real auth which they don't have.
+      // the HTTP route requires real auth which they don't have. Skipped
+      // too while the collaboration saves the file (checked when the timer
+      // fires): this editor lacks other writers' edits, so writing its text
+      // would drop them. It saves over HTTP before the first sync, if the
+      // socket never syncs, and after a 1008 or 1009 close.
       if (!readOnly && !shareToken) {
         if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
         saveTimerRef.current = setTimeout(() => {
           if (activeFilePath) {
             setActiveFileContent(content);
+            if (collaborationSaves(collabRef.current)) return;
             const save = perf?.begin("tp:http-save");
             const saving = saveFile(activeFilePath, content);
             save?.endWhenSettled(saving, { bytes: content.length });
@@ -395,6 +416,14 @@ export function EditorLayout({
     flushSave();
     setShowHistory(prev => !prev);
   }, [flushSave]);
+  // From the restored-over notice: the file's history, newest first, shows
+  // the version the restore replaced.
+  const handleShowFileHistory = useCallback(() => {
+    flushSave();
+    setHistoryFileFilter(activeFilePath);
+    setHistorySelectedFile(activeFilePath);
+    setShowHistory(true);
+  }, [flushSave, activeFilePath]);
   const handleCreateFile = useCallback(
     (path: string, isDir?: boolean) => createFile(path, isDir ? undefined : "", isDir),
     [createFile]
@@ -578,6 +607,30 @@ export function EditorLayout({
           </button>
         </Notice>
       )}
+      {restoredOverPath !== null && restoredOverPath === activeFilePath && (
+        <Notice tone="warning" className={noticeBar}>
+          Your offline changes replaced a newer version of this file. The newer version is kept in the project's
+          History.{" "}
+          {!readOnly && (
+            <>
+              <button
+                type="button"
+                onClick={handleShowFileHistory}
+                className="rounded-control font-medium text-accent underline underline-offset-2"
+              >
+                Show History
+              </button>{" "}
+            </>
+          )}
+          <button
+            type="button"
+            onClick={() => setRestoredOverPath(null)}
+            className="rounded-control font-medium text-accent underline underline-offset-2"
+          >
+            Dismiss
+          </button>
+        </Notice>
+      )}
       {narrow && activeFilePath && !showHistory && (
         <div className="flex shrink-0 border-b border-hairline bg-ground px-3 py-2">
           <SegmentedControl
@@ -614,6 +667,18 @@ export function EditorLayout({
                         }
                         const path = useProjectStore.getState().activeFilePath;
                         const content = contentRef.current;
+                        const collab = collabRef.current;
+                        if (collab && collaborationSaves(collab)) {
+                          // The collaboration writes the file (see
+                          // handleChange): wait for it to save this tab's
+                          // edits. A throw is shown by the panel and stops
+                          // the push from sending older files.
+                          if (path && content !== null) setActiveFileContent(content);
+                          if (!(await whenSaved(collab, PUSH_SAVE_TIMEOUT_MS))) {
+                            throw new Error(PUSH_NOT_SAVED);
+                          }
+                          return;
+                        }
                         if (path && content !== null && !readOnly) {
                           setActiveFileContent(content);
                           await saveFile(path, content);

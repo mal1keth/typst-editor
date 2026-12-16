@@ -9,6 +9,28 @@ import { perf } from "@/lib/perf";
  */
 const PROTOCOL_VERSION = "2";
 
+/**
+ * Delay before the first reconnect after a close. Doubled after each close
+ * that did not get back to a healthy state (see closesInARow), up to
+ * MAX_RECONNECT_MS, with ±20 % jitter so tabs dropped together do not all
+ * come back at once.
+ */
+const RECONNECT_MS = 2000;
+const MAX_RECONNECT_MS = 30_000;
+/**
+ * A restore with no answer (`restored`, or a sync if refused) after this long
+ * is given up: the socket is closed and reopened, and the restore re-done.
+ */
+const RESTORE_TIMEOUT_MS = 5000;
+/**
+ * Refused restores in a row on one socket before it is closed instead of
+ * restoring again. Each refusal costs the server a whole sync.
+ */
+const MAX_REFUSALS = 3;
+/** Close codes this client uses (4000-4999 are free for applications); both reconnect. */
+const CLOSE_RESTORE_TIMED_OUT = 4000;
+const CLOSE_RESTORE_REFUSED = 4001;
+
 export interface PresenceUser {
   userId: string;
   displayName: string;
@@ -30,8 +52,54 @@ export interface CollabState {
   destroy: () => void;
 }
 
-/** Called by applyLocalChange after it changed a collaboration's text. */
-const localChangeHandlers = new WeakMap<CollabState, () => void>();
+/** What the functions below reach inside a collaboration. */
+interface Controls {
+  /** Called by applyLocalChange after it changed the text. */
+  localChange(): void;
+  saves(): boolean;
+  flush(): void;
+  whenSaved(timeoutMs: number): Promise<boolean>;
+}
+
+const controls = new WeakMap<CollabState, Controls>();
+
+/** A whenSaved call waiting for the server to save local changes up to `seq`. */
+interface SaveWaiter {
+  seq: number;
+  resolve: (saved: boolean) => void;
+  timer: ReturnType<typeof setTimeout>;
+}
+
+/**
+ * Whether the collaboration's Yjs save is the only writer of the file from
+ * this tab, so the tab must not also save it over HTTP: from the first sync
+ * until the collaboration stops for good (closed with 1008 or 1009, or
+ * destroyed). A transient drop does not hand writing back to HTTP: the
+ * editor's text lacks other writers' edits, so writing it would drop them,
+ * and this tab's own edits are restored when it reconnects.
+ */
+export function collaborationSaves(state: CollabState | null): boolean {
+  return state !== null && (controls.get(state)?.saves() ?? false);
+}
+
+/**
+ * Sends a local change still waiting for the send debounce now, if the
+ * socket has synced, is open and no restore awaits its answer. Otherwise the
+ * next sync sends it.
+ */
+export function flushCollaboration(state: CollabState): void {
+  controls.get(state)?.flush();
+}
+
+/**
+ * Sends any pending change, then resolves true once every local change made
+ * before the call is on disk (the server acknowledged it); at once if there
+ * is none. Resolves false after `timeoutMs`, or if the collaboration stops
+ * for good or is destroyed first.
+ */
+export function whenSaved(state: CollabState, timeoutMs: number): Promise<boolean> {
+  return controls.get(state)?.whenSaved(timeoutMs) ?? Promise.resolve(false);
+}
 
 /**
  * A random id (32 hex digits). Not crypto.randomUUID, which is missing on
@@ -63,18 +131,41 @@ export function setupCollaboration(
    * the wrong place.
    */
   onReplaced?: (content: string) => void,
+  /**
+   * This tab's restore replaced text it had never seen (another writer's
+   * change, a GitHub pull, an upload). The server keeps the replaced text in
+   * the project's History.
+   */
+  onRestoredOver?: () => void,
 ): CollabState {
   const firstDoc = new Y.Doc();
   // Set by destroy(): a destroyed collaboration never reconnects or calls
   // back, or a late sync could push this file's text into another file.
   let destroyed = false;
+  // Closed with 1008 or 1009: never reconnects.
+  let stopped = false;
   let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  // Closes since the last healthy state (a sync handled with nothing to
+  // restore, or a restore accepted); each one doubles the reconnect delay.
+  let closesInARow = 0;
   // Debounced send of local changes (see applyLocalChange).
   let sendTimer: ReturnType<typeof setTimeout> | null = null;
+  // Whether a sync has been handled. Only the first sync is merged without
+  // a matching lineage: a server that sends none must not be merged into on
+  // a reconnect, or the text doubles.
+  let hasSynced = false;
   // The id of the server's in-memory document this tab last synced with;
-  // null before the first sync. A sync with another id comes from a document
-  // rebuilt from disk, which shares no Yjs history with this tab's.
+  // null before the first sync, or from a server that sends none. A sync
+  // with another id comes from a document rebuilt from disk, which shares no
+  // Yjs history with this tab's.
   let lineage: string | null = null;
+  // The server's hash of the file's text as this tab last knew it on disk
+  // (`diskHash`); null if unknown or not on disk. Sent with a restore as
+  // `ref`, so the server can tell whether the restore replaces text this tab
+  // never saw. Not updated by a sync this tab restores over, nor while a
+  // restore awaits its answer: the restore is judged against the disk the
+  // tab knew before.
+  let diskRef: string | null = null;
   // Local changes so far, and the most of them the server has said are on
   // disk. This tab has unsaved edits exactly when localSeq > confirmedSeq;
   // unlike a Yjs state vector, this also counts deletions.
@@ -95,8 +186,15 @@ export function setupCollaboration(
   let restorePending = false;
   let restoreSeq = 0;
   const heldUpdates: Uint8Array[] = [];
+  // Gives up on a restore with no answer (RESTORE_TIMEOUT_MS).
+  let restoreTimer: ReturnType<typeof setTimeout> | null = null;
+  // Restores refused in a row on the current socket (MAX_REFUSALS).
+  let refusals = 0;
   // False when the server ignores this socket's updates (a read-only link).
   let canWrite = true;
+  // whenSaved calls still waiting for the server to save local changes up
+  // to `seq`.
+  const saveWaiters: SaveWaiter[] = [];
 
   const state: CollabState = {
     doc: firstDoc,
@@ -105,27 +203,29 @@ export function setupCollaboration(
     connected: false,
     peerCount: 0,
     destroy: () => {
+      if (destroyed) return;
+      // A keystroke just before a file switch is still in the debounce;
+      // it goes out ahead of the close.
+      flushSend();
       destroyed = true;
       if (reconnectTimer) {
         clearTimeout(reconnectTimer);
         reconnectTimer = null;
       }
-      if (sendTimer) {
-        clearTimeout(sendTimer);
-        sendTimer = null;
-      }
+      clearRestoreTimer();
       if (state.ws) {
         state.ws.close();
         state.ws = null;
       }
       state.doc.destroy();
+      settleSaveWaiters();
     },
   };
 
   /**
    * Sends `update` on `ws`, tagged with the local changes it includes; with
-   * `base` (the state vector it was built on), as a restore. Returns the
-   * message's length.
+   * `base` (the state vector it was built on), as a restore, which also
+   * carries `ref` (see diskRef) if known. Returns the message's length.
    */
   function sendUpdate(ws: WebSocket, update: Uint8Array, base?: Uint8Array): number {
     const message = JSON.stringify({
@@ -133,9 +233,25 @@ export function setupCollaboration(
       data: Array.from(update),
       seq: localSeq,
       ...(base ? { base: Array.from(base) } : {}),
+      ...(base && diskRef !== null ? { ref: diskRef } : {}),
     });
     ws.send(message);
     return message.length;
+  }
+
+  /**
+   * Sends this tab's state on the current socket. Not yet synced, offline,
+   * or a restore awaits its answer: nothing is sent, and the next sync (or
+   * `restored`) sends what the server lacks.
+   */
+  function sendNow() {
+    const ws = state.ws;
+    if (ws && ws === syncedWs && !restorePending && ws.readyState === WebSocket.OPEN) {
+      const send = perf?.begin("tp:yjs-send");
+      const update = Y.encodeStateAsUpdate(state.doc);
+      const bytes = sendUpdate(ws, update);
+      send?.end({ bytes, updateBytes: update.length });
+    }
   }
 
   // Debounce: batch rapid keystrokes into one WebSocket send. The document
@@ -144,20 +260,65 @@ export function setupCollaboration(
     if (sendTimer) clearTimeout(sendTimer);
     sendTimer = setTimeout(() => {
       sendTimer = null;
-      const ws = state.ws;
-      // Not yet synced, offline, or a restore awaits its answer: sent then.
-      if (ws && ws === syncedWs && !restorePending && ws.readyState === WebSocket.OPEN) {
-        const send = perf?.begin("tp:yjs-send");
-        const update = Y.encodeStateAsUpdate(state.doc);
-        const bytes = sendUpdate(ws, update);
-        send?.end({ bytes, updateBytes: update.length });
-      }
+      sendNow();
     }, 50);
   }
 
-  localChangeHandlers.set(state, () => {
-    localSeq++;
-    scheduleSend();
+  /** Sends a change still waiting for the debounce now. */
+  function flushSend() {
+    if (!sendTimer) return;
+    clearTimeout(sendTimer);
+    sendTimer = null;
+    sendNow();
+  }
+
+  function clearRestoreTimer() {
+    if (restoreTimer) {
+      clearTimeout(restoreTimer);
+      restoreTimer = null;
+    }
+  }
+
+  /**
+   * Resolves the whenSaved calls that are decided: true once the server has
+   * saved their changes, false once the collaboration has stopped.
+   */
+  function settleSaveWaiters() {
+    for (const waiter of [...saveWaiters]) {
+      if (confirmedSeq >= waiter.seq) finishSaveWaiter(waiter, true);
+      else if (destroyed || stopped) finishSaveWaiter(waiter, false);
+    }
+  }
+
+  function finishSaveWaiter(waiter: SaveWaiter, saved: boolean) {
+    const i = saveWaiters.indexOf(waiter);
+    if (i === -1) return;
+    saveWaiters.splice(i, 1);
+    clearTimeout(waiter.timer);
+    waiter.resolve(saved);
+  }
+
+  controls.set(state, {
+    localChange() {
+      localSeq++;
+      scheduleSend();
+    },
+    saves: () => hasSynced && !stopped && !destroyed,
+    flush: flushSend,
+    whenSaved(timeoutMs) {
+      flushSend();
+      const seq = localSeq;
+      if (confirmedSeq >= seq) return Promise.resolve(true);
+      if (destroyed || stopped) return Promise.resolve(false);
+      return new Promise<boolean>((resolve) => {
+        const waiter: SaveWaiter = {
+          seq,
+          resolve,
+          timer: setTimeout(() => finishSaveWaiter(waiter, false), timeoutMs),
+        };
+        saveWaiters.push(waiter);
+      });
+    },
   });
 
   /**
@@ -236,6 +397,18 @@ export function setupCollaboration(
 
         if (msg.type === "sync") {
           const update = new Uint8Array(msg.data);
+          // A second sync on this socket while a restore awaits its answer:
+          // the server refused the restore (its document had moved on).
+          const refused = restorePending && ws === syncedWs;
+          clearRestoreTimer();
+          refusals = refused ? refusals + 1 : 0;
+          if (refusals >= MAX_REFUSALS) {
+            // Others keep changing the document before a restore gets
+            // there. Stop asking on this socket; a new one tries again
+            // after the reconnect delay, which grows with each such close.
+            ws.close(CLOSE_RESTORE_REFUSED, "restore refused repeatedly");
+            return;
+          }
           // This session's changes the server wrote to disk at some point,
           // perhaps acknowledged to a socket that closed first. True whatever
           // the lineage: a rebuilt document is built from the disk.
@@ -244,12 +417,14 @@ export function setupCollaboration(
           }
           canWrite = msg.readOnly !== true;
           const syncLineage: string | null = typeof msg.lineage === "string" ? msg.lineage : null;
-          const firstSync = lineage === null;
-          // Merge only into the server document this tab last synced with,
-          // and not while it may or may not hold a restore of this tab's
-          // text (a refused restore's new sync, or a reconnect before the
-          // answer): the histories might not match.
-          const merge = !restorePending && (firstSync || syncLineage === lineage);
+          const firstSync = !hasSynced;
+          // Merge only into the server document this tab last synced with
+          // (never into one with no lineage, after the first sync), and not
+          // while it may or may not hold a restore of this tab's text (a
+          // refused restore's new sync, or a reconnect before the answer):
+          // the histories might not match.
+          const merge =
+            !restorePending && (firstSync || (syncLineage !== null && syncLineage === lineage));
           restorePending = false;
           heldUpdates.length = 0;
           let restore = false;
@@ -264,6 +439,10 @@ export function setupCollaboration(
           } else {
             ({ restore, replacedWith } = rebuildFrom(update, msg.missing === true));
           }
+          // The tab now holds the server's text, whose disk state it knows;
+          // a restore keeps the old diskRef, to be judged against.
+          if (!restore) diskRef = typeof msg.diskHash === "string" ? msg.diskHash : null;
+          hasSynced = true;
           lineage = syncLineage;
           syncedWs = ws;
 
@@ -273,6 +452,8 @@ export function setupCollaboration(
           if (restore) {
             restorePending = true;
             restoreSeq = localSeq;
+          } else {
+            closesInARow = 0;
           }
           if ((restore || localSeq > confirmedSeq) && ws.readyState === WebSocket.OPEN) {
             if (sendTimer) {
@@ -282,7 +463,18 @@ export function setupCollaboration(
             const serverState = Y.encodeStateVectorFromUpdate(update);
             const diff = Y.encodeStateAsUpdate(state.doc, serverState);
             sendUpdate(ws, diff, restore ? serverState : undefined);
+            if (restore) {
+              // An answer that never comes (lost, or a server-side error)
+              // would leave the tab holding everything back for good.
+              restoreTimer = setTimeout(() => {
+                restoreTimer = null;
+                if (restorePending && state.ws === ws) {
+                  ws.close(CLOSE_RESTORE_TIMED_OUT, "restore timed out");
+                }
+              }, RESTORE_TIMEOUT_MS);
+            }
           }
+          settleSaveWaiters();
           if (replacedWith !== null) onReplaced?.(replacedWith);
           onRemoteUpdate(state.ytext.toString());
           // The sync is handled, merged or rebuilt from; the span includes
@@ -306,14 +498,25 @@ export function setupCollaboration(
         } else if (msg.type === "restored") {
           // The server applied the restore. Edits made since it was sent
           // were held back; send them now.
+          clearRestoreTimer();
           restorePending = false;
+          refusals = 0;
+          closesInARow = 0;
           for (const update of heldUpdates.splice(0)) Y.applyUpdate(state.doc, update);
           if (localSeq > restoreSeq) scheduleSend();
           onRemoteUpdate(state.ytext.toString());
+          // It overwrote text this tab had not seen; the server put that
+          // text in History.
+          if (msg.replaced === true) onRestoredOver?.();
         } else if (msg.type === "saved") {
-          // The server wrote this tab's changes up to msg.seq to disk.
-          if (msg.lineage === lineage && typeof msg.seq === "number") {
-            confirmedSeq = Math.max(confirmedSeq, msg.seq);
+          // The server wrote the document to disk (`diskHash`), with this
+          // tab's changes up to msg.seq if it has any.
+          if (typeof msg.lineage === "string" && msg.lineage === lineage) {
+            if (typeof msg.seq === "number") confirmedSeq = Math.max(confirmedSeq, msg.seq);
+            // While a restore awaits its answer this tab holds its own
+            // text, not what was written.
+            if (!restorePending && typeof msg.diskHash === "string") diskRef = msg.diskHash;
+            settleSaveWaiters();
           }
         } else if (msg.type === "presence") {
           // Project-level presence: array of connected users
@@ -329,6 +532,7 @@ export function setupCollaboration(
 
     ws.onclose = (event) => {
       if (destroyed) return;
+      clearRestoreTimer();
       state.connected = false;
       state.ws = null;
       syncedWs = null;
@@ -338,19 +542,31 @@ export function setupCollaboration(
 
       // 1008 (policy violation) = server refused access, or this page runs
       // an older client than the server's; retrying won't help.
-      if (event.code === 1008) return;
+      if (event.code === 1008) {
+        stopped = true;
+        settleSaveWaiters();
+        return;
+      }
       // 1009 (message too big) = the document is over the size limit; a
       // reconnect would be closed again.
       if (event.code === 1009) {
+        stopped = true;
+        settleSaveWaiters();
         onTooLarge?.(event.reason);
         return;
       }
 
-      // Reconnect after 2s
+      // Any other close reconnects: a drop, a restart, 1011 (a failed
+      // save), 1013 (try again later: too many refused restores, or replies
+      // piling up unread), or this client's own 4000/4001. The delay doubles
+      // with each close until the tab is healthy again.
+      const delay =
+        Math.min(MAX_RECONNECT_MS, RECONNECT_MS * 2 ** closesInARow) * (0.8 + Math.random() * 0.4);
+      closesInARow++;
       reconnectTimer = setTimeout(() => {
         reconnectTimer = null;
         if (!destroyed && !state.ws) connect();
-      }, 2000);
+      }, delay);
     };
 
     ws.onerror = () => {
@@ -435,5 +651,5 @@ export function applyLocalChange(
   });
   apply?.end();
 
-  if (changed) localChangeHandlers.get(state)?.();
+  if (changed) controls.get(state)?.localChange();
 }
