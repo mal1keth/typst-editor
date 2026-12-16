@@ -14,4 +14,8 @@
 {"leaf": "T-12", "attempt": 1, "model": "sonnet", "status": "done", "tokens": 34577, "wave": 3}
 {"leaf": "T-17", "attempt": 1, "model": "sonnet", "status": "done", "tokens": 45497, "wave": 3}
 {"leaf": "T-16", "attempt": 1, "model": "sonnet", "status": "done", "tokens": 47117, "wave": 3}
-{"leaf": "U-03", "attempt": 1, "model": "sonnet", "status": "done", "wave": 3}
+{"leaf": "U-03", "attempt": 1, "model": "sonnet", "status": "done", "tokens": 35326, "wave": 3}
+{"leaf": "T-11", "attempt": 1, "model": "sonnet", "status": "done", "tokens": 38552, "wave": 3}
+{"leaf": "T-13", "attempt": 1, "model": "sonnet", "status": "done", "wave": 3, "note": "exit status hidden by grep; merge acceptance re-checks"}
+{"leaf": "T-15", "attempt": 1, "model": "sonnet", "status": "done", "wave": 3}
+{"leaf": "T-18", "attempt": 1, "model": "sonnet", "status": "done", "wave": 3}

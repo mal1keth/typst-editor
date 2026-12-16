@@ -576,3 +576,28 @@ Decision: `--shadow-page` for Paper light/dark and every Slate light/dark token 
 The Slate dark ground becomes `#14181d`, so D-007's theme colour for slate dark is `#14181d` (in
 `lib/theme.ts` THEME_COLOR and the inline script in `index.html`). Slate light stays `#eef0f3`.
 Applies to: U-05, U-09
+
+## D-027: setTextColour on a cursor inside a word checks the word's range
+Supersedes: the replacement condition of D-003 for empty cursors.
+Decision: for an empty cursor inside a word (D-003 rule 2), setTextColour runs the colour-replacement check
+on the word's range instead of the cursor position. If the text before the word matches
+`/#text\(fill: (red|orange|green|blue|purple|gray)\)\[$/` and the text after it starts with `]`, only the
+colour word is replaced and the cursor stays in the same place in the text. Two examples:
+- `"#text(fill: red)[he‸llo]"` with blue gives `"#text(fill: blue)[he‸llo]"`;
+- with red, it returns null.
+Otherwise D-003 applies unchanged.
+Applies to: U-10
+
+## D-028: Template tooling details
+Supersedes: parts of D-020.
+Decision:
+- **check-web.mjs:**
+  - Its recursive walk must call itself under its current name.
+  - It mirrors the server's `collectTemplateEntries`: it uses `lstat`, skips symbolic links, and skips any
+    file or directory whose name starts with ".".
+- **sync-lib.sh:** a template imports lib if one of its `*.typ` files contains a quoted path whose last
+  segment is exactly `lib.typ`. The file must not itself be named `lib.typ`, at any depth.
+  - Grep with `-E '"(\.\./|/)*lib\.typ"'`. That matches `"lib.typ"`, `"/lib.typ"` and `"../lib.typ"`, and
+    not `"table-lib.typ"` or `"mylib.typ"`.
+  - The copy target stays `<slug>/lib.typ`.
+Applies to: T-04

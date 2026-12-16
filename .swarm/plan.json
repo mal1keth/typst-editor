@@ -339,6 +339,56 @@
       "spec": "Outcome: the gutter resize handle, the file placeholder and the Slate dark theme colour match D-024 and D-025.\nBehaviour: (1) ResizeHandle variant \"gutter\": the handle element classes, the single grip child span and its classes for both orientations, all four states, and hitAreaMargins { coarse: 15, fine: 2 }, exactly as UI_DESIGN.md section 2. The \"line\" variant and every existing prop stay as they are. (2) EditorLayout: only the \"Select a file to edit\" placeholder Panel and its div change, to the D-024 classes (at most 8 changed lines in this file; other sessions edit it). (3) theme.ts and index.html: the slate dark theme colour becomes #14181d; nothing else changes.\nOut of scope: PreviewPanel, tokens.css, any other layout.\nDone when: acceptance passes."
     },
     {
+      "id": "T-04",
+      "title": "Template tooling: recursion, symlinks, import match",
+      "kind": "fix",
+      "tier": "std",
+      "risk": "normal",
+      "owns": [
+        "templates/check-web.mjs",
+        "templates/sync-lib.sh"
+      ],
+      "reads": [
+        "templates/check-web.mjs",
+        "templates/sync-lib.sh",
+        "apps/server/src/lib/templates.ts (collectTemplateEntries only)"
+      ],
+      "decisions": [
+        "D-020",
+        "D-028"
+      ],
+      "depends_on": [
+        "T-03"
+      ],
+      "acceptance": "bash -c 'set -o pipefail; bash templates/sync-lib.sh --check && bash templates/check.sh && TYPST_BIN=\"/private/tmp/claude-501/s/362332880261/scratchpad/typst-0.14.2/typst-aarch64-apple-darwin/typst\" node templates/check-web.mjs && ! compgen -G \"templates/zz-probe*\" >/dev/null && echo ok'",
+      "spec": "Outcome: check-web.mjs and sync-lib.sh follow D-028.\nBehaviour: (1) check-web.mjs: fix the recursive call (it still calls the old name listTyp, which throws on any subdirectory); walk with lstat; skip symbolic links and any entry whose name starts with \".\" (as the server's collectTemplateEntries does); keep everything else as is. (2) sync-lib.sh: the importer test of D-028 (grep -E '\"(\\.\\./|/)*lib\\.typ\"' over *.typ files at any depth, excluding files named lib.typ); keep the copy target and messages; update the header comment.\nProve it with temporary templates/zz-probe-* directories, show the output lines in your report, then delete them: (a) a template with assets/logo.svg and parts/body.typ (main.typ includes the part and shows the image) passes check-web.mjs <slug>; (b) a template whose main.typ imports \"table-lib.typ\" (shipped alongside) and has no lib.typ passes sync-lib.sh --check; (c) a dotfile and a symlink in a probe template are not mounted (a compile that needs them fails, or show the list of mounted paths).\nOut of scope: check.sh; server code.\nDone when: acceptance passes and the three probe results are in the report."
+    },
+    {
+      "id": "U-10",
+      "title": "Colour swap inside a word; selection direction tests",
+      "kind": "fix",
+      "tier": "std",
+      "risk": "normal",
+      "owns": [
+        "apps/web/src/components/Editor/formatCommands.ts",
+        "apps/web/src/components/Editor/formatCommands.test.ts"
+      ],
+      "reads": [
+        "apps/web/src/components/Editor/formatCommands.ts",
+        "apps/web/src/components/Editor/formatCommands.test.ts"
+      ],
+      "decisions": [
+        "D-003",
+        "D-026",
+        "D-027"
+      ],
+      "depends_on": [
+        "U-03"
+      ],
+      "acceptance": "cd apps/web && bash -c 'set -o pipefail; pnpm exec vitest run src/components/Editor/formatCommands.test.ts && pnpm exec tsc --noEmit && pnpm exec eslint src/components/Editor/formatCommands.ts src/components/Editor/formatCommands.test.ts && echo ok'",
+      "spec": "Outcome: setTextColour follows D-027, and the tests pin it and D-026's direction rule.\nBehaviour: (1) Tests first (add to formatCommands.test.ts; keep every existing test): setTextColour blue on \"#text(fill: red)[he‸llo]\" gives \"#text(fill: blue)[he‸llo]\"; red on the same returns null; on \"x he‸llo\" it still wraps the word. For each of setHeading(1), toggleList(\"-\") and toggleRaw on a multi-line range, a backward selection (anchor > head) stays backward after the command; extend the helpers so a test can build and read a backward range (for example a second notation or an explicit anchor/head check), without changing what existing notation means. Run them and confirm the colour tests fail before the fix. (2) Fix setTextColour in formatCommands.ts per D-027; change nothing else in the file.\nOut of scope: other commands' behaviour; FormatBar.\nDone when: acceptance passes (all tests, type-check, lint). Report the new test names."
+    },
+    {
       "id": "T-11",
       "title": "Template: Resume",
       "kind": "impl",
