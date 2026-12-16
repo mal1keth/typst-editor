@@ -25,3 +25,4 @@
 {"leaf": "W-3", "attempt": 1, "model": "sonnet", "status": "done", "tokens": 28072, "wave": "W2", "note": "after D-030 and D-031 answers; 13/13 verified"}
 {"leaf": "W-6", "attempt": 1, "model": "sonnet", "status": "done", "tokens": 26079, "wave": "W3", "note": "fetch also in the server stage (safe; maybe unneeded)"}
 {"leaf": "W-4", "attempt": 1, "model": "sonnet", "status": "done", "tokens": 40396, "wave": "W3"}
+{"verify": "W-4 browser", "by": "planner (Aside)", "result": "pass", "cases": "main.typ word/heading/table cell; lib.typ address line (cross-file, template and collab project); zoom 175% + scroll; stale preview after typing 2 lines (Manual mode) mapped +2 lines; gap click no-op; drag no-op; ctrl+wheel zoom ok", "notes": "header company name and footer note have detached spans (strong(str) / show-rule str): no jump, as in typst.app"}
