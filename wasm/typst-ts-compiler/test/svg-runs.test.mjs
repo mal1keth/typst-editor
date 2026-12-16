@@ -53,3 +53,13 @@ test("glyphPoint of bravo lies in the page above the baseline", () => {
   assert.ok(p.x > 0 && p.x < 300 && p.y > 0 && p.y < 200, JSON.stringify(p));
   assert.ok(p.y >= run.baseline.y - 11 && p.y <= run.baseline.y, `y ${p.y} vs baseline ${run.baseline.y}`);
 });
+
+test("run count matches text groups", async () => {
+  const d = await loadCompiler();
+  mountFixture(d, readFixture("basic"));
+  const { artifact } = await compileVector(d);
+  const svg = await renderSvg(artifact);
+  const rs = parseRuns(svg);
+  assert.equal(rs.length, svg.split("<foreignObject").length - 1);
+  assert.equal(new Set(rs).size, rs.length);
+});
