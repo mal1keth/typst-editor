@@ -257,7 +257,14 @@ function lineStartsWith(after: string, root: TNode, line: TargetLine): string | 
 }
 
 /** D-044(a) per-character check for the given parts; null when fine. */
-function outsideProblem(before: string, after: string, leavesBefore: Leaf[], leavesAfter: Leaf[], parts: EditPart[]): string | null {
+function outsideProblem(
+  before: string,
+  after: string,
+  leavesBefore: Leaf[],
+  leavesAfter: Leaf[],
+  parts: EditPart[],
+  base = 0,
+): string | null {
   const inside = (c: number) => parts.some((p) => p.span.beforeFrom <= c && c < p.span.beforeTo);
   for (const l of leavesBefore) {
     if (l.from === l.to) continue; // an empty node carries no text
@@ -266,12 +273,12 @@ function outsideProblem(before: string, after: string, leavesBefore: Leaf[], lea
       const m = mapOutside(c, parts);
       // D-047(a): whitespace only needs to be the same character.
       if (/\s/.test(before.charAt(c))) {
-        if (after.charAt(m) !== before.charAt(c)) return `text outside the edit changed at ${c}`;
+        if (after.charAt(m) !== before.charAt(c)) return `text outside the edit changed at ${c + base}`;
         continue;
       }
       const a = leafAt(leavesAfter, m);
       if (!a || !sameKind(l.kind, a.kind) || l.path !== a.path) {
-        return `text outside the edit changed meaning at ${c}`;
+        return `text outside the edit changed meaning at ${c + base}`;
       }
     }
   }
@@ -313,6 +320,12 @@ const INLINE_FUNCS = new Set([
 export interface Block {
   /** "p", "ListItem:<depth>", "EnumItem:<depth>", "TermItem:<depth>", "Heading:<level>" or "x". */
   kind: string;
+  /**
+   * D-053(a): the content-block nesting path of the block ("" at the top
+   * level; "/2" in the third block-holding content block of the top level).
+   * Depth and level are measured inside that content block.
+   */
+  scope: string;
   from: number;
   /** End of the block's own content (an item's nested items are their own blocks). */
   to: number;
@@ -335,27 +348,87 @@ function calleeName(call: TNode, text: string): string | null {
   return ident && ident.kind === "Ident" ? text.slice(ident.from, ident.to) : null;
 }
 
+const BLOCK_CHILDREN = new Set(["Parbreak", "ListItem", "EnumItem", "TermItem", "Heading"]);
+
+/** The content blocks a `#` in markup introduces: `#[…]`, or the `[…]` arguments of a call. */
+function contentArgs(next: TNode): TNode[] {
+  if (next.kind === "ContentBlock") return [next];
+  if (next.kind !== "FuncCall") return [];
+  const args = next.children[next.children.length - 1];
+  return args && args.kind === "Args" ? args.children.filter((c) => c.kind === "ContentBlock") : [];
+}
+
+function markupOf(block: TNode): TNode | null {
+  return block.children.find((c) => c.kind === "Markup") ?? null;
+}
+
+/** D-053(a): does this markup hold block-level content (directly, or in a content block it holds)? */
+function holdsBlocks(markup: TNode, text: string): boolean {
+  const kids = markup.children;
+  for (let i = 0; i < kids.length; i++) {
+    const n = kids[i]!;
+    if (BLOCK_CHILDREN.has(n.kind) || isBlockRaw(n, text) || isDisplayEquation(n)) return true;
+    if (n.kind !== "Hash") continue;
+    const next = kids[i + 1];
+    if (!next) continue;
+    if (next.kind === "FuncCall" && !INLINE_FUNCS.has(calleeName(next, text) ?? "")) return true;
+    if (containerArgs(next, text).length > 0) return true;
+  }
+  return false;
+}
+
+/** The content blocks after a `#` that hold block-level content: they are block containers. */
+function containerArgs(next: TNode, text: string): TNode[] {
+  const out: TNode[] = [];
+  for (const cb of contentArgs(next)) {
+    const m = markupOf(cb);
+    if (m && holdsBlocks(m, text)) out.push(cb);
+  }
+  return out;
+}
+
+/** D-053: every content block that holds block-level content (a block container). */
+export function containerBlocks(root: TNode, text: string): TNode[] {
+  remember(text, root);
+  const out: TNode[] = [];
+  walk(root, null, (n) => {
+    if (n.kind !== "ContentBlock") return;
+    const m = markupOf(n);
+    if (m && holdsBlocks(m, text)) out.push(n);
+  });
+  return out;
+}
+
 /** Blocks in document order (by start). */
 export function collectBlocks(root: TNode, text: string): Block[] {
+  remember(text, root);
+  return blocksOf(root, text);
+}
+
+function blocksOf(root: TNode, text: string): Block[] {
   const out: Block[] = [];
-  const visit = (markup: TNode, owner: Block | null, depth: number): void => {
-    let para: Block | null = null;
+  // Typst flattens content blocks: a paragraph runs on into, and out of, a
+  // content block until a parbreak or a block element ends it. So the open
+  // paragraph is shared across content-block boundaries.
+  const state: { para: Block | null } = { para: null };
+  const visit = (markup: TNode, owner: Block | null, depth: number, scope: string): void => {
+    let containers = 0;
     const extend = (from: number, to: number): void => {
       if (owner) {
         owner.to = Math.max(owner.to, to);
         return;
       }
-      if (!para) {
-        para = { kind: "p", from, to, contentFrom: from };
-        out.push(para);
-      } else para.to = to;
+      if (!state.para) {
+        state.para = { kind: "p", scope, from, to, contentFrom: from };
+        out.push(state.para);
+      } else state.para.to = to;
     };
     const kids = markup.children;
     for (let i = 0; i < kids.length; i++) {
       const n = kids[i]!;
       switch (n.kind) {
         case "Parbreak":
-          para = null;
+          state.para = null;
           break;
         case "Space":
         case "Label":
@@ -365,28 +438,30 @@ export function collectBlocks(root: TNode, text: string): Block[] {
         case "ListItem":
         case "EnumItem":
         case "TermItem": {
-          para = null;
+          state.para = null;
           const marker = n.children[0];
           const space = n.children[1];
           const markerEnd = marker ? marker.to : n.from;
           const b: Block = {
             kind: `${n.kind}:${depth + 1}`,
+            scope,
             from: n.from,
             to: markerEnd,
             contentFrom: space && space.kind === "Space" ? space.to : markerEnd,
           };
           out.push(b);
-          for (const c of n.children) if (c.kind === "Markup") visit(c, b, depth + 1);
+          for (const c of n.children) if (c.kind === "Markup") visit(c, b, depth + 1, scope);
           break;
         }
         case "Heading": {
-          para = null;
+          state.para = null;
           const marker = n.children[0];
           const space = n.children[1];
           const level = marker && marker.kind === "HeadingMarker" ? marker.to - marker.from : 0;
           const markerEnd = marker ? marker.to : n.from;
           out.push({
             kind: `Heading:${level}`,
+            scope,
             from: n.from,
             to: n.to,
             contentFrom: space && space.kind === "Space" ? space.to : markerEnd,
@@ -404,8 +479,17 @@ export function collectBlocks(root: TNode, text: string): Block[] {
           i += end === next.to ? 1 : 2;
           if (CODE_STATEMENTS.has(next.kind)) break; // renders nothing
           if (next.kind === "FuncCall" && !INLINE_FUNCS.has(calleeName(next, text) ?? "")) {
-            para = null;
-            out.push({ kind: "x", from: n.from, to: end, contentFrom: n.from });
+            state.para = null;
+            out.push({ kind: "x", scope, from: n.from, to: end, contentFrom: n.from });
+            break;
+          }
+          // D-053(a): a content block holding blocks is a block container.
+          if (containerArgs(next, text).length > 0) {
+            for (const cb of contentArgs(next)) {
+              const m = markupOf(cb);
+              if (m) visit(m, owner, 0, `${scope}/${containers}`);
+              containers++;
+            }
             break;
           }
           extend(n.from, end);
@@ -413,14 +497,19 @@ export function collectBlocks(root: TNode, text: string): Block[] {
         }
         default:
           if (isBlockRaw(n, text) || isDisplayEquation(n)) {
-            para = null;
-            out.push({ kind: "x", from: n.from, to: n.to, contentFrom: n.from });
+            state.para = null;
+            out.push({ kind: "x", scope, from: n.from, to: n.to, contentFrom: n.from });
           } else extend(n.from, n.to);
       }
     }
   };
-  visit(root, null, 0);
+  visit(root, null, 0, "");
   return out.sort((a, b) => a.from - b.from);
+}
+
+/** A block's kind within its content-block scope (D-053(a)). */
+function key(b: Block): string {
+  return b.scope === "" ? b.kind : `${b.scope}|${b.kind}`;
 }
 
 function isLinePart(p: EditPart): boolean {
@@ -448,9 +537,16 @@ function blockIndex(blocks: Block[], length: number): Int32Array {
  * block and a line command's target lines. Blocks that overlap target lines
  * may change (a line command's own lines); nothing may merge into them.
  */
-function blockProblem(before: string, after: string, beforeRoot: TNode, afterRoot: TNode, parts: EditPart[]): string | null {
-  const bb = collectBlocks(beforeRoot, before);
-  const ba = collectBlocks(afterRoot, after);
+function blockProblem(
+  before: string,
+  after: string,
+  beforeRoot: TNode,
+  afterRoot: TNode,
+  parts: EditPart[],
+  base = 0,
+): string | null {
+  const bb = blocksOf(beforeRoot, before);
+  const ba = blocksOf(afterRoot, after);
   const inB = blockIndex(bb, before.length);
   const inA = blockIndex(ba, after.length);
   const lineParts = parts.filter(isLinePart);
@@ -471,8 +567,8 @@ function blockProblem(before: string, after: string, beforeRoot: TNode, afterRoo
     const b = inB[c]!;
     const a = m >= 0 && m < after.length ? inA[m]! : -1;
     if (b >= 0 && target[b]) return note(a, TARGET);
-    if (b < 0 || a < 0) return b === a ? null : `text at ${c} moved ${b < 0 ? "into" : "out of"} a block`;
-    if (bb[b]!.kind !== ba[a]!.kind) return `a ${bb[b]!.kind} block became ${ba[a]!.kind}`;
+    if (b < 0 || a < 0) return b === a ? null : `text at ${c + base} moved ${b < 0 ? "into" : "out of"} a block`;
+    if (key(bb[b]!) !== key(ba[a]!)) return `a ${key(bb[b]!)} block became ${key(ba[a]!)}`;
     const img = image.get(b);
     if (img !== undefined && img !== a) return `a ${bb[b]!.kind} block was split`;
     image.set(b, a);
@@ -509,7 +605,7 @@ function blockProblem(before: string, after: string, beforeRoot: TNode, afterRoo
     .map((b, i) => (!target[i] && !image.has(i) ? i : -1))
     .filter((i) => i >= 0);
   const born = ba.map((_, i) => (!source.has(i) ? i : -1)).filter((i) => i >= 0);
-  const kinds = (bs: Block[], is: number[]) => is.map((i) => bs[i]!.kind).join(" ");
+  const kinds = (bs: Block[], is: number[]) => is.map((i) => key(bs[i]!)).join(" ");
   if (kinds(bb, lost) === kinds(ba, born)) return null;
   // A wrapper that held a whole block may vanish with nothing left in its place.
   const vanish =
@@ -550,10 +646,28 @@ function sameSpan(a: EditSpan, b: EditSpan): boolean {
   return a.beforeFrom === b.beforeFrom && a.beforeTo === b.beforeTo && a.afterFrom === b.afterFrom && a.afterTo === b.afterTo;
 }
 
-export function validateEdit(before: string, after: string, info: EditInfo): Validation {
-  const beforeRoot = parseTypst(before);
-  const afterRoot = parseTypst(after);
+/** D-053(b): the start of the first content block that holds a syntax error, or null. */
+function brokenContentBlockStart(root: TNode, errors: Array<{ from: number; to: number }>): number | null {
+  if (errors.length === 0) return null;
+  let first: number | null = null;
+  walk(root, null, (n) => {
+    if (n.kind !== "ContentBlock" || (first !== null && first <= n.from)) return;
+    if (errors.some((e) => n.from <= e.from && e.to <= n.to)) first = n.from;
+  });
+  return first;
+}
 
+
+/** The checks of D-041, D-044, D-048(c) and D-053 on two parsed texts. `base` only offsets positions in reasons. */
+function validateParsed(
+  before: string,
+  after: string,
+  beforeRoot: TNode,
+  afterRoot: TNode,
+  info: EditInfo,
+  broken: number | null,
+  base: number,
+): Validation {
   // (a) No new errors, and none inside an edit span.
   const errsBefore = collectErrors(beforeRoot);
   const errsAfter = collectErrors(afterRoot);
@@ -561,6 +675,11 @@ export function validateEdit(before: string, after: string, info: EditInfo): Val
   for (const p of info.parts) {
     const hit = errsAfter.find((e) => overlaps(e.from, e.to, p.span.afterFrom, p.span.afterTo));
     if (hit) return fail(`syntax error in the edit: ${hit.message}`);
+  }
+
+  // D-053(b): nothing inside, or after the start of, a content block with a syntax error (an unclosed `[`).
+  if (broken !== null && info.parts.some((p) => p.span.beforeTo > broken || p.span.beforeFrom >= broken)) {
+    return fail("the edit is after an unclosed content block");
   }
 
   // (b) No new comments.
@@ -621,12 +740,12 @@ export function validateEdit(before: string, after: string, info: EditInfo): Val
   }
 
   // D-048(c): block structure outside the edit.
-  const blocks = blockProblem(before, after, beforeRoot, afterRoot, info.parts);
+  const blocks = blockProblem(before, after, beforeRoot, afterRoot, info.parts, base);
   if (blocks) return fail(blocks);
 
   // D-044(a): every character outside the edit keeps its leaf kind and path
   // (D-047(a): whitespace only keeps its character).
-  const problem = outsideProblem(before, after, leavesBefore, leavesAfter, info.parts);
+  const problem = outsideProblem(before, after, leavesBefore, leavesAfter, info.parts, base);
   if (problem) return fail(problem);
   // For wraps, unwraps and replaces, the same check on the minimal diff span
   // (longest common prefix and suffix). When the inserted text ends like the
@@ -638,8 +757,201 @@ export function validateEdit(before: string, after: string, info: EditInfo): Val
   const inline = info.parts.every((p) => p.expect.type === "wrap" || p.expect.type === "unwrap" || p.expect.type === "replace");
   const own = info.parts.length === 1 && sameSpan(info.parts[0]!.span, minimal);
   if (inline && !own) {
-    const p2 = outsideProblem(before, after, leavesBefore, leavesAfter, [{ span: minimal, expect: { type: "replace" } }]);
+    const p2 = outsideProblem(before, after, leavesBefore, leavesAfter, [{ span: minimal, expect: { type: "replace" } }], base);
     if (p2) return fail(`${p2} (minimal diff)`);
   }
   return { ok: true };
+}
+
+/** The whole-document validator: parses all of `before` and `after`. */
+export function validateEditFull(before: string, after: string, info: EditInfo): Validation {
+  const beforeRoot = parseTypst(before);
+  const afterRoot = parseTypst(after);
+  const broken = brokenContentBlockStart(beforeRoot, collectErrors(beforeRoot));
+  return validateParsed(before, after, beforeRoot, afterRoot, info, broken, 0);
+}
+
+// ------------------------------------------------------------ slicing (D-055)
+
+/**
+ * The parsed `before` of the last edit. Every candidate of one click shares
+ * its `before`, and the command context parses the same text first (it calls
+ * collectBlocks and containerBlocks on its whole tree), so one parse serves
+ * the click.
+ */
+interface WholeBefore {
+  text: string;
+  root: TNode;
+  /** D-053(b) on the whole text (undefined: not computed yet). */
+  broken?: number | null;
+  /** Valid cut points: Parbreaks directly in the root Markup, ending at a line start. */
+  cuts?: TNode[];
+}
+let lastBefore: WholeBefore | null = null;
+
+function remember(text: string, root: TNode): void {
+  if (root.kind !== "Markup" || root.from !== 0 || root.to !== text.length) return;
+  if (lastBefore && lastBefore.root === root) return;
+  lastBefore = { text, root };
+}
+
+function wholeBefore(text: string): WholeBefore {
+  if (lastBefore && lastBefore.text === text) return lastBefore;
+  lastBefore = { text, root: parseTypst(text) };
+  return lastBefore;
+}
+
+function brokenOf(w: WholeBefore): number | null {
+  if (w.broken === undefined) w.broken = brokenContentBlockStart(w.root, collectErrors(w.root));
+  return w.broken;
+}
+
+function cutsOf(w: WholeBefore): TNode[] {
+  if (!w.cuts) {
+    // A cut must leave the next block at column 0, so that indentation can't
+    // join it to an item before the cut (and nothing after it is whitespace).
+    w.cuts = w.root.children.filter((n) => n.kind === "Parbreak" && n.from > 0 && n.to < w.text.length && w.text.charAt(n.to - 1) === "\n");
+  }
+  return w.cuts;
+}
+
+function shiftExpect(e: Expectation, d: number): Expectation {
+  switch (e.type) {
+    case "wrap":
+      return { ...e, wrapFrom: e.wrapFrom - d, wrapTo: e.wrapTo - d, selFrom: e.selFrom - d, selTo: e.selTo - d };
+    case "unwrap":
+      return {
+        ...e,
+        contentFrom: e.contentFrom === undefined ? undefined : e.contentFrom - d,
+        contentTo: e.contentTo === undefined ? undefined : e.contentTo - d,
+      };
+    case "lines":
+      return {
+        ...e,
+        lines: e.lines.map((l) => ({
+          ...l,
+          beforeFrom: l.beforeFrom - d,
+          beforeTo: l.beforeTo - d,
+          afterFrom: l.afterFrom - d,
+          afterTo: l.afterTo - d,
+        })),
+      };
+    case "fence":
+      return { ...e, rawFrom: e.rawFrom - d, rawTo: e.rawTo - d };
+    default:
+      return e;
+  }
+}
+
+/** Every position the info names, in `before` and in `after`. */
+function positions(info: EditInfo): { before: number[]; after: number[] } {
+  const b: number[] = [];
+  const a: number[] = [];
+  for (const p of info.parts) {
+    b.push(p.span.beforeFrom, p.span.beforeTo);
+    a.push(p.span.afterFrom, p.span.afterTo);
+    const e = p.expect;
+    if (e.type === "wrap") a.push(e.wrapFrom, e.wrapTo, e.selFrom, e.selTo);
+    else if (e.type === "unwrap") {
+      if (e.contentFrom !== undefined) b.push(e.contentFrom);
+      if (e.contentTo !== undefined) b.push(e.contentTo);
+    } else if (e.type === "lines") {
+      for (const l of e.lines) {
+        b.push(l.beforeFrom, l.beforeTo);
+        a.push(l.afterFrom, l.afterTo);
+      }
+    } else if (e.type === "fence") a.push(e.rawFrom, e.rawTo);
+  }
+  return { before: b, after: a };
+}
+
+/** Same kinds and extents (shifted by d) of the root's top-level children. */
+function sameTop(whole: TNode[], slice: TNode[], d: number): boolean {
+  if (whole.length !== slice.length) return false;
+  for (let i = 0; i < whole.length; i++) {
+    const w = whole[i]!;
+    const s = slice[i]!;
+    if (w.kind !== s.kind || w.from - d !== s.from || w.to - d !== s.to) return false;
+  }
+  return true;
+}
+
+interface Slice {
+  from: number;
+  /** End in `before`; in `after` it is shifted by the length change. */
+  to: number;
+  before: string;
+  after: string;
+  beforeRoot: TNode;
+  afterRoot: TNode;
+  info: EditInfo;
+  broken: number | null;
+}
+
+/**
+ * D-055: the region to parse, or null for the whole document. The region is
+ * the top-level blocks the edit touches plus one on each side, cut at
+ * Parbreaks directly in the root Markup of `before`. The cut Parbreaks are
+ * part of the region, and the region of `after` must start and end with them
+ * as root Parbreaks too; otherwise the edit reaches across a cut.
+ */
+function planSlice(before: string, after: string, info: EditInfo, w: WholeBefore): Slice | null {
+  if (info.parts.length === 0) return null;
+  const pos = positions(info);
+  const lo = Math.min(...pos.before);
+  const hi = Math.max(...pos.before);
+  const cuts = cutsOf(w);
+  const left = cuts.filter((c) => c.to <= lo);
+  const right = cuts.filter((c) => c.from >= hi);
+  const l = left.length >= 2 ? left[left.length - 2]! : null;
+  const r = right.length >= 2 ? right[1]! : null;
+  if (!l && !r) return null;
+  const from = l ? l.from : 0;
+  const to = r ? r.to : before.length;
+  const delta = after.length - before.length;
+  const afterTo = to + delta;
+  if (afterTo < from) return null;
+  // Text outside the region must be unchanged, and the info must lie inside it.
+  if (pos.after.some((p) => p < from || p > afterTo)) return null;
+  if (after.slice(0, from) !== before.slice(0, from) || after.slice(afterTo) !== before.slice(to)) return null;
+  const bText = before.slice(from, to);
+  const aText = after.slice(from, afterTo);
+  const beforeRoot = parseTypst(bText);
+  const top = w.root.children.filter((n) => n.from >= from && n.to <= to);
+  if (!sameTop(top, beforeRoot.children, from)) return null;
+  const afterRoot = parseTypst(aText);
+  const ak = afterRoot.children;
+  const lLen = l ? l.to - l.from : 0;
+  const rLen = r ? r.to - r.from : 0;
+  if (l && !(ak[0]?.kind === "Parbreak" && ak[0].from === 0 && ak[0].to === lLen)) return null;
+  if (r && !(ak[ak.length - 1]?.kind === "Parbreak" && ak[ak.length - 1]!.from === aText.length - rLen)) return null;
+  const broken = brokenOf(w);
+  return {
+    from,
+    to,
+    before: bText,
+    after: aText,
+    beforeRoot,
+    afterRoot,
+    info: { parts: info.parts.map((p) => ({ span: shiftSpan(p.span, from), expect: shiftExpect(p.expect, from) })) },
+    broken: broken === null ? null : broken - from,
+  };
+}
+
+function shiftSpan(s: EditSpan, d: number): EditSpan {
+  return { beforeFrom: s.beforeFrom - d, beforeTo: s.beforeTo - d, afterFrom: s.afterFrom - d, afterTo: s.afterTo - d };
+}
+
+/** D-055: the region of `before` the default validator parses for this edit, or null for the whole document. */
+export function sliceRegion(before: string, after: string, info: EditInfo): { from: number; to: number } | null {
+  const s = planSlice(before, after, info, wholeBefore(before));
+  return s ? { from: s.from, to: s.to } : null;
+}
+
+/** The validator (D-041, D-055): parses only the affected region when it can be cut out safely. */
+export function validateEdit(before: string, after: string, info: EditInfo): Validation {
+  const w = wholeBefore(before);
+  const s = planSlice(before, after, info, w);
+  if (!s) return validateParsed(before, after, w.root, parseTypst(after), info, brokenOf(w), 0);
+  return validateParsed(s.before, s.after, s.beforeRoot, s.afterRoot, s.info, s.broken, s.from);
 }

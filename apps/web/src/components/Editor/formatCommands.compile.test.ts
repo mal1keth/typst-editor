@@ -341,6 +341,35 @@ const cases: Case[] = [
   },
   { name: "bold on a triple-clicked list item (D-052(a))", input: "‹- buy milk\n›- eggs", cmd: bold, expect: "compiles" },
   { name: "toggleList on a #set line is refused", input: "#set text(red)‸\n\nb", cmd: list("-"), expect: "refused" },
+
+  // Y-02 (D-053, I-5): content blocks are block containers.
+  {
+    name: "bold across two bullets inside #[…] is refused",
+    input: "#[\n#set text(size: 9pt)\n- Buy mi‹lk\n- Call› the bank\n- Pay rent\n]",
+    cmd: bold,
+    expect: "refused",
+  },
+  { name: "red across numbered items inside #[…] is refused", input: "#[\n+ First st‹ep\n+ Second› step\n]", cmd: colour("red"), expect: "refused" },
+  { name: "bold across headings inside #[…] is refused", input: "#[\n= Ab‹c\n= De›f\n]", cmd: bold, expect: "refused" },
+  {
+    name: "Normal text on a heading inside #[…] joining a paragraph is refused",
+    input: "#[\n#set text(size: 9pt)\n= Not‸es\nSome body text.\n]",
+    cmd: heading(0),
+    expect: "refused",
+  },
+  { name: "Normal text on a heading inside #[…] before a blank line", input: "#[\n= Not‸es\n\nSome body text.\n]", cmd: heading(0), expect: "compiles" },
+  { name: "numbered list off on a nested item inside #[…] is refused", input: "#[\n+ one\n  + ne‸sted\n+ two\n]", cmd: list("+"), expect: "refused" },
+  { name: "bold on a whole #text(fill: red)[- a\\n- b] is refused", input: "‹#text(fill: red)[- a\n- b]›", cmd: bold, expect: "refused" },
+  { name: "bold on a word in #text(fill: red)[- a\\n- b]", input: "#text(fill: red)[- ‹a›\n- b]", cmd: bold, expect: "compiles" },
+  { name: "bold on a triple-clicked item in #text(fill: red)[…]", input: "#text(fill: red)[\n‹- a\n›- b\n]", cmd: bold, expect: "compiles" },
+  { name: "bold on a word in a bullet inside #[…]", input: "#[\n- Buy ‹milk›\n]", cmd: bold, expect: "compiles" },
+
+  // Y-02 (D-054(a)): quotes and element show rules no longer refuse.
+  { name: "bold on team in team's", input: "the ‹team›'s plan", cmd: bold, expect: "compiles" },
+  { name: "bold on a word inside double quotes", input: 'a "‹customer› retention" plan', cmd: bold, expect: "compiles" },
+  { name: "bold on a word inside single quotes", input: "say '‹hello›' now", cmd: bold, expect: "compiles" },
+  { name: "bold on don in don't", input: "I ‹don›'t know", cmd: bold, expect: "compiles" },
+  { name: "italic under #show emph: strong", input: "#show emph: strong\n\nwo‸rd", cmd: italic, expect: "compiles" },
 ];
 
 describe("format commands compile with the real Typst compiler (D-036)", () => {

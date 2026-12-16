@@ -2,8 +2,10 @@ import { EditorSelection, EditorState } from "@codemirror/state";
 import type { TransactionSpec } from "@codemirror/state";
 import { createTypstCompiler, initOptions } from "@myriaddreamin/typst.ts";
 import { beforeAll, expect, it } from "vitest";
+import { typstLanguage } from "./editorTheme";
 import * as commands from "./formatCommands";
 import { leaves, parseTypst } from "./typstSyntax";
+import type { TNode } from "./typstSyntax";
 
 /**
  * D-049: rendered-output fuzz oracle. Random documents, selections and
@@ -242,7 +244,9 @@ function textOf(n: El | string): string {
   if (n.tag === "br") return " ";
   return n.children.map(textOf).join("");
 }
-const norm = (s: string): string => s.replace(/\s+/g, " ").trim();
+/** D-054(b): HTML resolves smart quotes per element, so every text comparison folds them to one form. */
+const normQuotes = (s: string): string => s.replace(/['‘’‚]/g, "'").replace(/["“”„]/g, '"');
+const norm = (s: string): string => normQuotes(s).replace(/\s+/g, " ").trim();
 
 interface Block {
   kind: string;
@@ -408,18 +412,65 @@ interface Generated {
   labels: string[];
 }
 
+/** A bullet or numbered list, possibly nested (up to depth 2). */
+function listText(ctx: DocContext, enumList: boolean): string {
+  const items: string[] = [];
+  let depth = 0;
+  const nItems = 1 + int(4);
+  for (let k = 0; k < nItems; k++) {
+    depth = k === 0 ? 0 : Math.min(2, Math.max(0, depth + pick([-1, 0, 0, 1])));
+    const marker = enumList ? (chance(0.15) ? `${k + 1}.` : "+") : chance(0.85) ? "-" : "+";
+    items.push(`${"  ".repeat(depth)}${marker} ${sentence(ctx)}`);
+  }
+  return items.join("\n");
+}
+
+/** D-053: block-level content for inside a content block: lists, enums, headings (no labels), paragraphs, blank lines. */
+function innerBlocks(ctx: DocContext, depth: number): string {
+  const n = 2 + int(3);
+  const parts: string[] = [];
+  for (let i = 0; i < n; i++) {
+    const r = rand();
+    if (r < 0.3) parts.push(listText(ctx, false));
+    else if (r < 0.5) parts.push(listText(ctx, true));
+    else if (r < 0.72) parts.push(`${"=".repeat(1 + int(3))} ${sentence(ctx)}`);
+    else if (r < 0.85 && depth < 2) parts.push(contentBlock(ctx, depth + 1, true));
+    else parts.push(sentence(ctx));
+    if (i < n - 1) parts.push(chance(0.6) ? "\n\n" : "\n");
+  }
+  return parts.join("");
+}
+
+/**
+ * D-053: a content block: a scoped `#[…]` holding blocks, `#text(fill: red)[…]`
+ * holding a list, a paragraph with `#box[…]` inline text, or nested `#[ #[ … ] ]`.
+ */
+function contentBlock(ctx: DocContext, depth: number, scopedOnly = false): string {
+  const r = rand();
+  if (scopedOnly || r < 0.45) {
+    const head: string[] = [];
+    if (chance(0.4)) head.push("#set text(size: 9pt)");
+    if (chance(0.15)) head.push("#show emph: strong");
+    return `#[\n${[...head, innerBlocks(ctx, depth)].join("\n")}\n]`;
+  }
+  if (r < 0.65) return `#text(fill: red)[\n${listText(ctx, chance(0.3))}\n]`;
+  if (r < 0.85) return `${sentence(ctx)} #box[${pick(PLAIN_WORDS)} ${pick(WORDS)}] ${sentence(ctx)}`;
+  return `#[\n#[\n${innerBlocks(ctx, depth + 2)}\n]\n]`;
+}
+
 function genStructured(): Generated {
   // Plan the blocks first so references can point at labels anywhere.
   const numbering = chance(0.4);
-  type Plan = { kind: "p" | "h" | "list" | "raw" | "fig" | "rule"; label?: string; rule?: string };
+  type Plan = { kind: "p" | "h" | "list" | "cb" | "raw" | "fig" | "rule"; label?: string; rule?: string };
   const plan: Plan[] = [];
   const nBlocks = 2 + int(5);
   let labelN = 0;
   for (let i = 0; i < nBlocks; i++) {
     const r = rand();
-    if (r < 0.38) plan.push({ kind: "p" });
-    else if (r < 0.58) plan.push({ kind: "h", label: chance(0.6) ? `h${++labelN}` : undefined });
-    else if (r < 0.85) plan.push({ kind: "list" });
+    if (r < 0.3) plan.push({ kind: "p" });
+    else if (r < 0.47) plan.push({ kind: "h", label: chance(0.6) ? `h${++labelN}` : undefined });
+    else if (r < 0.67) plan.push({ kind: "list" });
+    else if (r < 0.87) plan.push({ kind: "cb" });
     else if (r < 0.92) plan.push({ kind: "raw" });
     else plan.push({ kind: "fig", label: `fig${++labelN}` });
   }
@@ -427,6 +478,7 @@ function genStructured(): Generated {
   if (numbering) rules.push('#set heading(numbering: "1.")');
   if (chance(0.4)) rules.push('#show "cat": "dog"');
   if (chance(0.25)) rules.push("#show emph: strong");
+  if (chance(0.1)) rules.push("#show strong: set text(fill: blue)");
   const hasLet = chance(0.25);
   if (hasLet) rules.push("#let name = [Ann]");
   // Rules go at the top or between blocks (before any use of #name).
@@ -457,19 +509,12 @@ function genStructured(): Generated {
       case "fig":
         text = `#figure([Box], caption: [A box]) <${b.label}>`;
         break;
-      case "list": {
-        const items: string[] = [];
-        let depth = 0;
-        const enumList = chance(0.4);
-        const nItems = 1 + int(4);
-        for (let k = 0; k < nItems; k++) {
-          depth = k === 0 ? 0 : Math.min(2, Math.max(0, depth + pick([-1, 0, 0, 1])));
-          const marker = enumList ? (chance(0.15) ? `${k + 1}.` : "+") : chance(0.85) ? "-" : "+";
-          items.push(`${"  ".repeat(depth)}${marker} ${sentence(ctx)}`);
-        }
-        text = items.join("\n");
+      case "list":
+        text = listText(ctx, chance(0.4));
         break;
-      }
+      case "cb":
+        text = contentBlock(ctx, 0);
+        break;
     }
     parts.push(text);
     if (i < plan.length - 1) parts.push(chance(0.75) ? "\n\n" : "\n");
@@ -521,6 +566,37 @@ function sel(a: number, b: number, shape: string): Sel {
   return chance(0.15) ? { anchor: b, head: a, shape } : { anchor: a, head: b, shape };
 }
 
+/** Every ContentBlock node (`[…]`, the brackets included), in document order. */
+function contentBlocks(doc: string): TNode[] {
+  const out: TNode[] = [];
+  const rec = (n: TNode) => {
+    if (n.kind === "ContentBlock") out.push(n);
+    for (const c of n.children) rec(c);
+  };
+  rec(parseTypst(doc));
+  return out;
+}
+
+/** D-053: selections across two items or headings inside a content block, and lines inside one (for line commands). */
+function genContentBlockSelection(doc: string, lines: Line[]): Sel | null {
+  const cbs = contentBlocks(doc);
+  const inside = (cb: TNode) => lines.filter((l) => l.from > cb.from && l.to < cb.to && !isBlank(l));
+  const withLines = cbs.filter((cb) => inside(cb).length > 0);
+  if (withLines.length === 0) return null;
+  const cb = pick(withLines);
+  const ls = inside(cb);
+  const items = ls.filter(isItemOrHeading);
+  if (items.length >= 2 && chance(0.5)) {
+    const i = int(items.length - 1);
+    const j = i + 1 + int(items.length - 1 - i);
+    return sel(between(items[i].from, items[i].to), between(items[j].from, items[j].to), "across items in content block");
+  }
+  const l = items.length > 0 && chance(0.7) ? pick(items) : pick(ls);
+  if (chance(0.3)) return sel(l.from, Math.min(doc.length, l.to + 1), "line in content block (triple-click)");
+  const p = between(l.from, l.to);
+  return sel(p, p, "line in content block");
+}
+
 function genSelection(g: Generated): Sel {
   const doc = g.doc;
   const lines = linesOf(doc);
@@ -541,6 +617,10 @@ function genSelection(g: Generated): Sel {
     const words = [...doc.matchAll(/[^\s]+/g)];
     const w = pick(words);
     return sel(w.index, w.index + w[0].length, "word");
+  }
+  if (chance(0.3)) {
+    const s = genContentBlockSelection(doc, lines);
+    if (s) return s;
   }
   const r = rand();
   if (r < 0.15) {
@@ -627,8 +707,8 @@ const INLINE = [...Object.keys(FORMAT_TAGS), "setTextColour", "math", "toggleRaw
 const LINE = ["setHeading", "toggleList"];
 const ALL_COMMANDS = [...INLINE, ...LINE];
 
-function genCommand(g: Generated): Cmd {
-  const base = pick(ALL_COMMANDS);
+function genCommand(g: Generated, preferLine = false): Cmd {
+  const base = preferLine && chance(0.6) ? pick(LINE) : pick(ALL_COMMANDS);
   if (base in FORMAT_TAGS) return { name: base, base, group: "format", tag: FORMAT_TAGS[base], run: call(base) };
   switch (base) {
     case "setTextColour": {
@@ -656,8 +736,8 @@ function genCommand(g: Generated): Cmd {
 
 // ------------------------------------------------------------------- oracle
 
-type Category = "I-1 paragraph merge" | "I-2 structure" | "I-3 code or label" | "other";
-const CATEGORIES: Category[] = ["I-1 paragraph merge", "I-2 structure", "I-3 code or label", "other"];
+type Category = "I-1 paragraph merge" | "I-2 structure" | "I-3 code or label" | "I-5 content block" | "other";
+const CATEGORIES: Category[] = ["I-1 paragraph merge", "I-2 structure", "I-3 code or label", "I-5 content block", "other"];
 
 interface Case {
   index: number;
@@ -722,9 +802,14 @@ type Expected = { exact: string } | { pieces: string[] };
 
 function expectedText(doc: string, s: Sel, raw: boolean): Expected | null {
   const [a, b] = targetRange(doc, s);
-  if (raw) return { exact: letters(doc.slice(a, b)) };
   // D-052(b)3: a string show rule applies only to text after its line.
   const rules = [...doc.matchAll(/^#show "([^"]+)": "([^"]+)"[^\n]*$/gm)].map((m) => ({ end: m.index + m[0].length, from: m[1], to: m[2] }));
+  if (raw) {
+    // String show rules apply to raw text too (HTML shows `cat` in `<code>` as "dog").
+    let text = doc.slice(a, b);
+    for (const r of rules) if (a >= r.end) text = text.replaceAll(r.from, r.to);
+    return { exact: letters(text) };
+  }
   const pieces: string[] = [""];
   let hasRef = false;
   for (const l of leaves(parseTypst(doc))) {
@@ -756,6 +841,103 @@ function matchesExpected(text: string, want: Expected): boolean {
     at = i + p.length;
   }
   return true;
+}
+
+/** The edited range in the before document: the selection plus the changed span. */
+function editRange(before: string, after: string, s: Sel): [number, number] {
+  let from = Math.min(s.anchor, s.head);
+  let to = Math.max(s.anchor, s.head);
+  if (after !== "" && after !== before) {
+    let p = 0;
+    const max = Math.min(before.length, after.length);
+    while (p < max && before[p] === after[p]) p++;
+    let sfx = 0;
+    while (sfx < max - p && before[before.length - 1 - sfx] === after[after.length - 1 - sfx]) sfx++;
+    from = Math.min(from, p);
+    to = Math.max(to, before.length - sfx);
+  }
+  return [from, to];
+}
+
+/** I-5: the edit lies inside a content block (between its brackets). */
+function inContentBlock(c: Case): boolean {
+  const [from, to] = editRange(c.gen.doc, c.after, c.sel);
+  return contentBlocks(c.gen.doc).some((n) => n.from < from && to < n.to);
+}
+
+/** A failure, tallied as I-5 when its edit lies inside a content block. */
+function failure(c: Case, category: Category, message: string): Failure {
+  return { c, category: inContentBlock(c) ? "I-5 content block" : category, message };
+}
+
+// D-054(c): element show rules. The command's own element, and the HTML tag (fmtKey) of each element.
+const COMMAND_ELEMENT: Record<string, string> = {
+  bold: "strong",
+  italic: "emph",
+  underline: "underline",
+  strike: "strike",
+  highlight: "highlight",
+  superscript: "super",
+  subscript: "sub",
+  smallCaps: "smallcaps",
+  toggleRaw: "raw",
+};
+const ELEMENT_TAG: Record<string, string> = {
+  strong: "strong",
+  emph: "em",
+  underline: "u",
+  strike: "s",
+  highlight: "mark",
+  super: "sup",
+  sub: "sub",
+  smallcaps: "sc",
+  raw: "code",
+};
+const MAPPABLE = new Set(["strong", "emph", "underline", "strike", "highlight", "super", "sub", "smallcaps"]);
+
+/**
+ * The element step 5 expects: the command's tag mapped through the `#show A: B`
+ * rules in effect at the edit (before its line, in the same or an enclosing
+ * scope); "skip" when another show rule targets an element in that chain (a
+ * function, a set rule, a `.where` selector); null when the command has none.
+ */
+function stepFiveTag(c: Case): string | "skip" | null {
+  const tag = c.cmd.tag;
+  if (!tag) return null;
+  const element = COMMAND_ELEMENT[c.cmd.base];
+  if (!element) return tag;
+  const doc = c.gen.doc;
+  const at = Math.min(c.sel.anchor, c.sel.head);
+  const lineStart = doc.lastIndexOf("\n", at - 1) + 1;
+  const simple = new Map<string, string>();
+  const other = new Set<string>();
+  const rec = (n: TNode, scope: TNode) => {
+    if (n.kind === "ShowRule") {
+      if (n.to <= lineStart && scope.from <= at && at <= scope.to) {
+        const text = doc.slice(n.from, n.to);
+        const m = /^#?show\s+([A-Za-z]+)\s*:\s*([A-Za-z]+)\s*$/.exec(text);
+        if (m && MAPPABLE.has(m[1]) && MAPPABLE.has(m[2])) simple.set(m[1], m[2]);
+        else {
+          const target = /^#?show\s+([A-Za-z]+)/.exec(text);
+          if (target) other.add(target[1]);
+        }
+      }
+      return;
+    }
+    const next = n.kind === "ContentBlock" ? n : scope;
+    for (const ch of n.children) rec(ch, next);
+  };
+  const root = parseTypst(doc);
+  rec(root, root);
+  let cur = element;
+  const seen = new Set([cur]);
+  if (other.has(cur)) return "skip";
+  while (simple.has(cur)) {
+    cur = simple.get(cur)!;
+    if (seen.has(cur) || other.has(cur)) return "skip";
+    seen.add(cur);
+  }
+  return ELEMENT_TAG[cur];
 }
 
 /** The edit touches a #set/#show/#let line or a label. */
@@ -812,7 +994,8 @@ const LEAD = /^\s*(?:(?:=+|[-+]|\d+\.)(?:\s+|$))*/;
 function markable(text: string): boolean {
   if (text.trim() === "" || /^\s*```/.test(text)) return false;
   const content = text.slice(LEAD.exec(text)![0].length);
-  return content !== "" && !/^#(set|show|let|import|include|figure)\b/.test(content);
+  // Content-block brackets (D-053): a marker beside them would add text to the enclosing block.
+  return content !== "" && !/^#(set|show|let|import|include|figure|text|box)\b/.test(content) && !/^(#\[|\])/.test(content);
 }
 
 function markLines(doc: string, targets: number[]): string {
@@ -969,8 +1152,9 @@ function check(c: Case, before: Rendered, after: Rendered): { category: Category
     return soft(`text changed in ${changed.length} block(s): ${desc}`);
   }
   // Step 5: exactly one new (or one fewer) matching element, in one block; no other block's formatting changes.
-  const tag = c.cmd.tag;
-  if (!tag) return null;
+  // D-054(c): the expected element, mapped through element show rules.
+  const tag = stepFiveTag(c);
+  if (tag === null || tag === "skip") return null;
   const diffs = AA.map((_, k) => k).filter((k) => !fmtEqual(AA[k], BB[k]));
   const tagDiffs = diffs.filter((k) => {
     const a = AA[k].fmt.get(tag) ?? [];
@@ -988,7 +1172,7 @@ function check(c: Case, before: Rendered, after: Rendered): { category: Category
   if (!(added.length === 1 && removed.length === 0)) {
     return soft(`<${tag}> elements ${JSON.stringify(a)} -> ${JSON.stringify(b)} (expected exactly one added or removed)`);
   }
-  const want = expectedText(c.gen.doc, c.sel, tag === "code");
+  const want = expectedText(c.gen.doc, c.sel, c.cmd.tag === "code");
   if (want !== null && !matchesExpected(added[0], want)) {
     return soft(`new <${tag}> holds ${JSON.stringify(added[0])}, expected the text ${JSON.stringify(want)}`);
   }
@@ -996,6 +1180,26 @@ function check(c: Case, before: Rendered, after: Rendered): { category: Category
 }
 
 // --------------------------------------------------------------------- test
+
+/** Oracle steps 2 to 5 for one spec result, given the before document's CLI result (which must be clean). */
+async function oracle(c: Case, before: CliResult): Promise<{ category: Category; message: string } | null> {
+  const a = await cli(c.after);
+  if (a.problem !== "") return { category: "I-3 code or label", message: `[CLI] ${a.problem}` };
+  const rb = analyse(before.html);
+  const ra = analyse(a.html);
+  return c.cmd.group === "line" ? checkLine(c, rb, ra) : check(c, rb, ra);
+}
+
+const resultKind = (result: unknown): keyof Counts =>
+  result === null || result === undefined
+    ? "nul"
+    : typeof result === "object" && (result as { refused?: unknown }).refused === true
+      ? "refused"
+      : "spec";
+
+const describeFailure = (f: Failure): string =>
+  `[${f.category}] #${f.c.index} ${f.c.cmd.name} selection=${f.c.sel.anchor}..${f.c.sel.head} (${f.c.sel.shape})\n` +
+  `  doc=${JSON.stringify(f.c.gen.doc)}\n  output=${JSON.stringify(f.c.after)}\n  ${f.message}`;
 
 interface Counts {
   spec: number;
@@ -1031,18 +1235,15 @@ it(
     let cases = 0;
 
     const evaluate = async (c: Case, tsDiag: string): Promise<void> => {
-      const fail = (category: Category, message: string) => failures.push({ c, category, message });
+      const fail = (category: Category, message: string) => failures.push(failure(c, category, message));
       if (tsDiag !== "") return void fail("I-3 code or label", `[typst.ts] ${tsDiag}`);
-      const [b, a] = await Promise.all([beforeCache.get(c.gen.doc)!, cli(c.after)]);
+      const b = await beforeCache.get(c.gen.doc)!;
       if (b.problem !== "") {
         beforeRejected++;
         if (beforeRejected === 1) firstBeforeRejection = `${JSON.stringify(c.gen.doc)}: ${b.problem}`;
         return;
       }
-      if (a.problem !== "") return void fail("I-3 code or label", `[CLI] ${a.problem}`);
-      const rb = analyse(b.html);
-      const ra = analyse(a.html);
-      const r = c.cmd.group === "line" ? await checkLine(c, rb, ra) : check(c, rb, ra);
+      const r = await oracle(c, b);
       if (r) fail(r.category, r.message);
     };
 
@@ -1058,7 +1259,7 @@ it(
       for (let k = 0; k < CASES_PER_DOC && cases < CASES; k++) {
         const index = cases++;
         const s = genSelection(gen);
-        let cmd = genCommand(gen);
+        let cmd = genCommand(gen, s.shape.startsWith("line in content block"));
         // D-051(c): multi-line toggleRaw (fence or unfence) is a line command.
         if (cmd.base === "toggleRaw" && spansLines(gen.doc, s)) cmd = { ...cmd, group: "line" };
         const state = EditorState.create({ doc: gen.doc, selection: EditorSelection.single(s.anchor, s.head) });
@@ -1067,22 +1268,17 @@ it(
         try {
           result = cmd.run(state);
         } catch (e) {
-          failures.push({ c, category: "other", message: `threw: ${String(e)}` });
+          failures.push(failure(c, "other", `threw: ${String(e)}`));
           continue;
         }
-        const kind: keyof Counts =
-          result === null || result === undefined
-            ? "nul"
-            : typeof result === "object" && (result as { refused?: unknown }).refused === true
-              ? "refused"
-              : "spec";
+        const kind = resultKind(result);
         bump(overall, cmd.base, kind);
         if (gen.plain) bump(plainCounts, cmd.base, kind);
         if (kind !== "spec") continue;
         try {
           c.after = state.update(result as TransactionSpec).state.doc.toString();
         } catch (e) {
-          failures.push({ c, category: "other", message: `spec did not apply: ${String(e)}` });
+          failures.push(failure(c, "other", `spec did not apply: ${String(e)}`));
           continue;
         }
         const tsDiag = await diagnose(c.after);
@@ -1127,12 +1323,7 @@ it(
     if (limitProblems.length > 0) lines.push(`refusal limits exceeded: ${limitProblems.join("; ")}`);
     const examples: string[] = [];
     for (const cat of CATEGORIES) {
-      for (const f of failures.filter((x) => x.category === cat).slice(0, EXAMPLES)) {
-        examples.push(
-          `[${cat}] #${f.c.index} ${f.c.cmd.name} selection=${f.c.sel.anchor}..${f.c.sel.head} (${f.c.sel.shape})\n` +
-            `  doc=${JSON.stringify(f.c.gen.doc)}\n  output=${JSON.stringify(f.c.after)}\n  ${f.message}`,
-        );
-      }
+      for (const f of failures.filter((x) => x.category === cat).slice(0, EXAMPLES)) examples.push(describeFailure(f));
     }
     console.log(lines.join("\n"));
     if (examples.length > 0) console.log(`examples:\n${examples.join("\n")}`);
@@ -1141,6 +1332,106 @@ it(
       throw new Error(
         `${failures.length} of ${cases} render fuzz cases failed; ${limitProblems.length} refusal limit(s) exceeded; ` +
           `${beforeRejected} case(s) with a before document the CLI rejects.\n${lines.join("\n")}`,
+      );
+    }
+    expect(problems).toBe(0);
+  },
+  240_000,
+);
+
+/**
+ * D-054(d): the double-click metric. Every word of the reviewer's realistic
+ * report, selected as CodeMirror's wordAt range in a state with the editor's
+ * language (one selection), gets bold, italic, underline and setTextColour("blue").
+ * Every spec passes oracle steps 1 to 5; each command refuses at most 8% of words.
+ */
+const DOUBLE_CLICK_LIMIT = 0.08;
+it(
+  "double-click metric: realistic report words (D-054(d))",
+  async () => {
+    const doc = new TextDecoder().decode(node.readFileSync(new URL("./__fixtures__/realistic-report.typ", import.meta.url)));
+    const state0 = EditorState.create({ doc, extensions: [typstLanguage()] });
+    const words: Array<{ from: number; to: number }> = [];
+    const seen = new Set<number>();
+    for (let p = 0; p < doc.length; p++) {
+      const w = state0.wordAt(p);
+      if (!w || seen.has(w.from)) continue;
+      seen.add(w.from);
+      words.push({ from: w.from, to: w.to });
+    }
+    const gen: Generated = { doc, plain: false, labels: [] };
+    const cmds: Cmd[] = [
+      { name: "bold", base: "bold", group: "format", tag: FORMAT_TAGS.bold, run: call("bold") },
+      { name: "italic", base: "italic", group: "format", tag: FORMAT_TAGS.italic, run: call("italic") },
+      { name: "underline", base: "underline", group: "format", tag: FORMAT_TAGS.underline, run: call("underline") },
+      { name: "setTextColour", base: "setTextColour", group: "colour", run: call("setTextColour", "blue") },
+    ];
+    const setup: string[] = [];
+    const beforeDiag = await diagnose(doc);
+    if (beforeDiag !== "") setup.push(`[typst.ts] the fixture does not compile cleanly: ${beforeDiag}`);
+    const before = await cli(doc);
+    if (before.problem !== "") setup.push(`[CLI] the fixture does not compile cleanly: ${before.problem}`);
+    const failures: Failure[] = [];
+    const pending: Array<Promise<void>> = [];
+    const lines: string[] = [];
+    const limitProblems: string[] = [];
+    let index = 0;
+    for (const cmd of cmds) {
+      const counts: Counts = { spec: 0, nul: 0, refused: 0 };
+      for (const w of words) {
+        const sel: Sel = { anchor: w.from, head: w.to, shape: "double-click" };
+        // A fresh language per state, as each editor has its own: the package's incremental parser keeps
+        // the last document it parsed, so sharing one across unrelated states breaks later updates.
+        const state = EditorState.create({ doc, extensions: [typstLanguage()], selection: EditorSelection.single(w.from, w.to) });
+        const c: Case = { index: index++, gen, sel, cmd, after: "" };
+        let result: unknown;
+        try {
+          result = cmd.run(state);
+        } catch (e) {
+          failures.push(failure(c, "other", `threw: ${String(e)}`));
+          continue;
+        }
+        const kind = resultKind(result);
+        counts[kind]++;
+        if (kind !== "spec") continue;
+        try {
+          c.after = state.update(result as TransactionSpec).state.doc.toString();
+        } catch (e) {
+          failures.push(failure(c, "other", `spec did not apply: ${String(e)}`));
+          continue;
+        }
+        const tsDiag = await diagnose(c.after);
+        pending.push(
+          (async () => {
+            if (tsDiag !== "") return void failures.push(failure(c, "I-3 code or label", `[typst.ts] ${tsDiag}`));
+            if (before.problem !== "") return;
+            const r = await oracle(c, before);
+            if (r) failures.push(failure(c, r.category, r.message));
+          })(),
+        );
+      }
+      const pct = words.length === 0 ? 0 : (100 * counts.refused) / words.length;
+      lines.push(`double-click ${cmd.name}: words=${words.length} refused=${counts.refused} refusal rate=${pct.toFixed(1)}%`);
+      if (counts.refused > DOUBLE_CLICK_LIMIT * words.length) {
+        limitProblems.push(`${cmd.name} refuses ${pct.toFixed(1)}% of double-clicked words (limit ${DOUBLE_CLICK_LIMIT * 100}%)`);
+      }
+    }
+    await Promise.all(pending);
+    lines.push(`double-click oracle failures: ${failures.length}`);
+    for (const cat of CATEGORIES) lines.push(`  double-click ${cat}: ${failures.filter((f) => f.category === cat).length}`);
+    lines.push(...setup);
+    if (limitProblems.length > 0) lines.push(`double-click refusal limits exceeded: ${limitProblems.join("; ")}`);
+    console.log(lines.join("\n"));
+    const examples: string[] = [];
+    for (const cat of CATEGORIES) {
+      for (const f of failures.filter((x) => x.category === cat).slice(0, EXAMPLES)) examples.push(describeFailure(f));
+    }
+    if (examples.length > 0) console.log(`double-click examples:\n${examples.join("\n")}`);
+    const problems = failures.length + limitProblems.length + setup.length;
+    if (problems > 0) {
+      throw new Error(
+        `double-click metric: ${failures.length} oracle failure(s); ${limitProblems.length} refusal limit(s) exceeded; ` +
+          `${setup.length} fixture problem(s).\n${lines.join("\n")}`,
       );
     }
     expect(problems).toBe(0);
