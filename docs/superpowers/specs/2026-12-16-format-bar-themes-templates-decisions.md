@@ -843,3 +843,20 @@ Decision: new file `apps/web/src/components/Editor/formatCommands.compile.test.t
   - inside a word;
   - right after a typed `@`.
 Applies to: R-01
+
+## D-037: Which markers count, and lone markers
+Source: R-02's question and a compile check on Typst 0.15.1:
+- `a b*c d` and `#underline[b*c]` compile (a `*` inside a word is literal);
+- `#underline[b *c]`, `***` and `#strong[*]` fail with "unclosed delimiter";
+- `#underline[a_b]` compiles, while `#underline[a _b]` fails.
+Clarifies D-033(b)1.
+Decision:
+- **What counts:** the odd-count check counts free `*` and free `_` (a free marker is one not between two base
+  word chars), and every `$` and every `` ` ``.
+- **Where it applies:** to every wrap command: bold, italic, math, inline raw, the `#name[…]` function
+  wrappers and setTextColour.
+- **Lone markers:** bold on `‹*›` returns null. The old test "wraps a lone marker instead of unwrapping it"
+  now expects null.
+- **insertReference(null) after `@`:** returns null when the char just before `from` is `@`, because there is
+  nothing to insert.
+Applies to: R-02
