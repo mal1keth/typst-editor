@@ -67,12 +67,15 @@ async function settle(check: () => boolean, ms = 3000): Promise<void> {
 
 /** The parts of yjs-setup.ts these tests use. */
 interface ClientCollab {
-  ytext: { toString(): string };
+  doc: { transact(fn: () => void, origin?: unknown): void };
+  ytext: { toString(): string; insert(index: number, text: string): void };
   ws: TestSocket | null;
   connected: boolean;
   destroy(): void;
 }
 interface ClientModule {
+  LOCAL_ORIGIN: unknown;
+  REMOTE_ORIGIN: unknown;
   setupCollaboration(
     projectId: string,
     filePath: string,
@@ -608,6 +611,51 @@ describe("restoring the tab's text into a rebuilt document", () => {
     } finally {
       warn.mockRestore();
     }
+  });
+});
+
+describe("writes made straight to the Y.Text", () => {
+  it("any origin but REMOTE_ORIGIN is sent and saved; REMOTE_ORIGIN is not echoed", async () => {
+    const projectId = await createProject(ownerId, { [FILE]: INITIAL });
+    const r = await startServer(0, { saveMs: FAST.saveMs, gcMs: SLOW.gcMs });
+    const { collab: a } = openClient(projectId);
+    await until(() => synced(a), "first sync");
+
+    const sock = a.ws!;
+    a.doc.transact(() => a.ytext.insert(11, "!"), "other");
+    client.flushCollaboration(a);
+    await until(() => savedAck(a), "saved");
+    expect(updatesSent(sock).length).toBeGreaterThan(0);
+    expect(sock.received.find((m) => m.type === "saved")?.seq).toEqual(expect.any(Number));
+    await settle(() => disk(projectId) === "Hello world!");
+    expect(await serverText(r, projectId)).toBe("Hello world!");
+
+    // An apply from the server is never sent back.
+    const sentBefore = updatesSent(sock).length;
+    a.doc.transact(() => a.ytext.insert(12, "?"), client.REMOTE_ORIGIN);
+    client.flushCollaboration(a);
+    await sleep(500);
+    expect(updatesSent(sock).length).toBe(sentBefore);
+    expect(await serverText(r, projectId)).toBe("Hello world!");
+  });
+
+  it("an undo by a Y.UndoManager is sent, and the server's text reflects it", async () => {
+    const projectId = await createProject(ownerId, { [FILE]: INITIAL });
+    const r = await startServer(0, { saveMs: FAST.saveMs, gcMs: SLOW.gcMs });
+    const { collab: a } = openClient(projectId);
+    await until(() => synced(a), "first sync");
+
+    const um = new Y.UndoManager(a.ytext as unknown as Y.Text, { trackedOrigins: new Set(["tracked"]) });
+    a.doc.transact(() => a.ytext.insert(11, "!"), "tracked");
+    client.flushCollaboration(a);
+    await settle(() => disk(projectId) === "Hello world!");
+    expect(await serverText(r, projectId)).toBe("Hello world!");
+
+    um.undo();
+    expect(a.ytext.toString()).toBe(INITIAL);
+    client.flushCollaboration(a);
+    await settle(() => disk(projectId) === INITIAL);
+    expect(await serverText(r, projectId)).toBe(INITIAL);
   });
 });
 

@@ -56,10 +56,10 @@ const RESTORE_SEND_POLL_MS = 250;
 const RESTORE_UPLOAD_MAX_MS = 60_000;
 
 
-/** Origin of this tab's own edits (applyLocalChange); only these are sent incrementally. */
-const LOCAL = { origin: "local" };
+/** Origin of this tab's own edits (applyLocalChange). Any origin but REMOTE_ORIGIN is sent. */
+export const LOCAL_ORIGIN = { origin: "local" };
 /** Origin of everything applied from the server or rebuilt from it. */
-const REMOTE = { origin: "remote" };
+export const REMOTE_ORIGIN = { origin: "remote" };
 
 export function setupCollaboration(
   projectId: string,
@@ -111,10 +111,18 @@ export function setupCollaboration(
   // whether it still belongs to the current UI.
   let attachGen = 0;
   const firstDoc = new Y.Doc();
-  // Local updates since the latest of (a handled sync, a send); sent merged.
+  // Updates not applied from the server since the latest of (a handled sync,
+  // a send); sent merged.
   const queue: Uint8Array[] = [];
   const onDocUpdate = (u: Uint8Array, origin: unknown) => {
-    if (origin === LOCAL) queue.push(u);
+    if (origin === REMOTE_ORIGIN) return;
+    queue.push(u);
+    // applyLocalChange counts its own edits; any other writer (an undo, a
+    // binding) is counted here.
+    if (origin !== LOCAL_ORIGIN) {
+      localSeq++;
+      scheduleSend();
+    }
   };
   firstDoc.on("update", onDocUpdate);
   // Set by destroy(): a destroyed collaboration never reconnects or calls
@@ -372,7 +380,7 @@ export function setupCollaboration(
     const oldDoc = state.doc;
     const tabText = state.ytext.toString();
     const doc = new Y.Doc();
-    Y.applyUpdate(doc, update, REMOTE);
+    Y.applyUpdate(doc, update, REMOTE_ORIGIN);
     const ytext = doc.getText("content");
     const serverText = ytext.toString();
     const unsaved = localSeq > confirmedSeq;
@@ -381,7 +389,7 @@ export function setupCollaboration(
     const restore = canWrite && (unsaved || (missing && tabText !== ""));
 
     if (restore && tabText !== serverText) {
-      doc.transact(() => replaceText(ytext, serverText, tabText), REMOTE);
+      doc.transact(() => replaceText(ytext, serverText, tabText), REMOTE_ORIGIN);
       // No common history to merge with: whatever changed on the server's
       // side since this tab's last save is overwritten.
       console.warn(
@@ -482,13 +490,11 @@ export function setupCollaboration(
           resumeAllowed = true;
           restorePending = false;
           heldUpdates.length = 0;
-          // The diff or restore below carries every local change so far.
-          queue.length = 0;
           let restore = false;
           let replacedWith: string | null = null;
           if (merge) {
             const before = state.ytext.toString();
-            Y.applyUpdate(state.doc, update, REMOTE);
+            Y.applyUpdate(state.doc, update, REMOTE_ORIGIN);
             const merged = state.ytext.toString();
             // Edits made elsewhere while this tab was away. The merge keeps
             // this tab's own, so the editor can take the result.
@@ -496,6 +502,9 @@ export function setupCollaboration(
           } else {
             ({ restore, replacedWith } = rebuildFrom(update, msg.missing));
           }
+          // The diff or restore below carries every local change so far,
+          // including this sync's own writes above.
+          queue.length = 0;
           // The tab now holds the server's text, whose disk state it knows;
           // a restore keeps the old diskRef, to be judged against.
           if (!restore) diskRef = msg.diskHash;
@@ -561,7 +570,7 @@ export function setupCollaboration(
             // would have been refused), so it applies after (`restored`).
             heldUpdates.push(update);
           } else {
-            Y.applyUpdate(state.doc, update, REMOTE);
+            Y.applyUpdate(state.doc, update, REMOTE_ORIGIN);
             ui.onRemoteUpdate(state.ytext.toString());
           }
         } else if (msg.type === "restored") {
@@ -572,7 +581,7 @@ export function setupCollaboration(
           deliveredSeq = Math.max(deliveredSeq, restoreSeq);
           refusals = 0;
           closesInARow = 0;
-          for (const update of heldUpdates.splice(0)) Y.applyUpdate(state.doc, update, REMOTE);
+          for (const update of heldUpdates.splice(0)) Y.applyUpdate(state.doc, update, REMOTE_ORIGIN);
           if (queue.length > 0) scheduleSend();
           ui.onRemoteUpdate(state.ytext.toString());
           // It overwrote text this tab had not seen; the server put that
@@ -689,7 +698,7 @@ export function applyLocalChange(
 
       offset += insertText.length - deleteLen;
     });
-  }, LOCAL);
+  }, LOCAL_ORIGIN);
   apply?.end();
 
   if (changed) controls.get(state)?.localChange();
