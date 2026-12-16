@@ -240,7 +240,7 @@ class TestSocket extends WsWebSocket {
                 const header = { ...d.header };
                 if (stripLineage) delete header.lineage;
                 if (forceDiffSyncs) header.full = false;
-                let stateVector = d.stateVector!;
+                let stateVector: Uint8Array = d.stateVector!;
                 if (corruptNextSyncStateVector) {
                   corruptNextSyncStateVector = false;
                   stateVector = new Uint8Array([255, 255, 255]);
