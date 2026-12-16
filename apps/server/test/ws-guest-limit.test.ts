@@ -60,7 +60,7 @@ function insert(c: Conn, text: string): void {
   const before = Y.encodeStateVector(c.doc);
   c.doc.getText("content").insert(0, text);
   const update = Y.encodeStateAsUpdate(c.doc, before);
-  c.ws.send(encodeClientUpdate({}, update));
+  c.ws.send(encodeClientUpdate({ seq: 1 }, update));
 }
 
 function withTimeout<T>(p: Promise<T>, ms: number, label: string): Promise<T> {

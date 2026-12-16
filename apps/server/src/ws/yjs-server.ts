@@ -172,6 +172,11 @@ export function _openDocKeysForTests(): string[] {
   return [...docs.keys()];
 }
 
+/** Test-only: the server's in-memory Y.Doc for a file, if open. */
+export function _docForTests(projectId: string, filePath: string): Y.Doc | undefined {
+  return docs.get(getDocKey(projectId, filePath))?.doc;
+}
+
 /** Test-only: the sessions ("userId:session") whose applied seq the document holds. */
 export function _appliedSessionsForTests(projectId: string, filePath: string): string[] {
   return [...(docs.get(getDocKey(projectId, filePath))?.appliedSeqs.keys() ?? [])];

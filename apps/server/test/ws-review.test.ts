@@ -450,7 +450,7 @@ describe("a restore that replaces text", () => {
 
 describe("refused restores", () => {
   /** A restore on an empty base: refused by any document with text. */
-  const refused = { type: "update", base: [0], data: [] };
+  const refused = { type: "update", base: [0], data: [], seq: 1 };
 
   it("a loop of refused restores is cut off with 1013 after 5 refused syncs", async () => {
     const projectId = await createProject(ownerId, { [FILE]: INITIAL });
@@ -515,10 +515,29 @@ describe("binary frames", () => {
       if (isBinary && !frame) frame = data as Buffer;
     });
     const sync = await nth(raw, "sync");
-    const doc = docOf(sync);
-    expect(Buffer.from(sync.stateVector!)).toEqual(Buffer.from(Y.encodeStateVector(doc)));
+    const serverDoc = r.yjs._docForTests(projectId, FILE)!;
+    expect(serverDoc).toBeDefined();
+    expect(Buffer.from(sync.stateVector!)).toEqual(Buffer.from(Y.encodeStateVector(serverDoc)));
     expect(sync.full).toBe(true);
-    expect(frame!.length).toBeLessThanOrEqual(sync.data!.length + sync.stateVector!.length + 64 + 256);
+    // tag + 3 section length prefixes + the header's actual bytes (the first section)
+    const headerBytes = frame!.readUInt32BE(1);
+    expect(frame!.length).toBeLessThanOrEqual(
+      sync.data!.length + sync.stateVector!.length + headerBytes + 1 + 3 * 4,
+    );
+  });
+
+  it("a writer's update header without an integer seq is unreadable: 1008", async () => {
+    for (const header of ["{}", '{"seq":"7"}']) {
+      const projectId = await createProject(ownerId, { [FILE]: INITIAL });
+      const r = await startServer(SLOW);
+      const raw = openRaw(r, projectId, { session: "tab-hdr-0123456" });
+      const doc = docOf(await nth(raw, "sync"));
+      const before = Y.encodeStateVector(doc);
+      doc.getText("content").insert(0, "X");
+      raw.ws.send(buildFrame(2, [Buffer.from(header), Y.encodeStateAsUpdate(doc, before)]));
+      expect(await raw.closed, header).toMatchObject({ code: 1008, reason: "Update could not be read" });
+      await crash(r);
+    }
   });
 
   it("a read-only socket's binary update is ignored: no ack, no relay, socket kept", async () => {
@@ -907,7 +926,7 @@ describe("the restore budget", () => {
     const restoreOnce = (i: number) => {
       const base = Y.encodeStateVector(doc);
       doc.getText("content").insert(0, String(i));
-      send(raw, { type: "update", base: Array.from(base), data: Array.from(Y.encodeStateAsUpdate(doc, base)) });
+      send(raw, { type: "update", base: Array.from(base), data: Array.from(Y.encodeStateAsUpdate(doc, base)), seq: i });
     };
     for (let i = 1; i <= 5; i++) {
       restoreOnce(i);

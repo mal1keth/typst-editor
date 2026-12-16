@@ -118,7 +118,7 @@ let loseRestores = false;
 let spoilRestores = false;
 /** Every sync reaches the client marked `full: false`, as if a diff. */
 let forceDiffSyncs = false;
-/** `lineage` is removed from every server message before the client sees it, as from a server that sends none. */
+/** `lineage` is removed from every server message that has one (a sync's header, `saved`) before the client sees it, as from a server that sends none. */
 let stripLineage = false;
 /**
  * The cookie of the client being opened (see openClient); each of its sockets,
@@ -190,6 +190,8 @@ class TestSocket extends WsWebSocket {
   closeCode: number | null = null;
   /** While held, messages from the server wait here for release(). */
   private held = holdNewSockets;
+  /** This socket sent a restore and was held right after, so its answer waited. */
+  restoreHeld = false;
   private readonly queued: Array<() => void> = [];
 
   /** Lets the client handle the messages held so far, and later ones as they come. */
@@ -227,6 +229,10 @@ class TestSocket extends WsWebSocket {
                 handler.call(this, {
                   data: encodeServerSync(header, d.update, d.stateVector!),
                 });
+              } else if (stripLineage && typeof event.data === "string" && "lineage" in msg) {
+                const rest = JSON.parse(event.data) as Record<string, unknown>;
+                delete rest.lineage;
+                handler.call(this, { data: JSON.stringify(rest) });
               } else {
                 handler.call(this, event);
               }
@@ -256,7 +262,10 @@ class TestSocket extends WsWebSocket {
     const restore = msg.type === "update" && msg.base !== undefined;
     this.sent.push(msg);
     this.log.push(restore ? "sent:restore" : `sent:${msg.type}`);
-    if (restore && holdAfterRestore) this.held = true;
+    if (restore && holdAfterRestore) {
+      this.held = true;
+      this.restoreHeld = true;
+    }
     if (restore && loseRestores) return;
     if (restore && spoilRestores) {
       const noSuchState = Y.encodeStateVector(new Map([[1, 1]]));
@@ -2311,9 +2320,20 @@ function rng(seed: number): () => number {
   };
 }
 
+/**
+ * What each seed did, for the summary test: whether a restore was held, and how long it took.
+ * Odd seeds restart the server (every tab's unsent or unsaved edits are lost with it, so the tabs
+ * restore). Even seeds drop the server's documents by GC after every socket closed. In both, tabs
+ * may restore and overwrite one another, so a token may be lost (at most once); the original text
+ * is kept exactly once.
+ */
+const fuzzSeeds = [1, 2, 3, 4, 5];
+const fuzzReport = new Map<number, { kind: string; heldRestore: boolean; ms: number }>();
+
 describe("random typing, drops, restarts and held restores", () => {
-  for (const seed of [1, 2, 3, 4, 5]) {
+  for (const seed of fuzzSeeds) {
     it(`seed ${seed}: every tab and the server end with the same text, each edit once`, async () => {
+      const startedAt = Date.now();
       const random = rng(seed);
       const stepLog: string[] = [];
       const firstSocket = TestSocket.all.length;
@@ -2329,31 +2349,59 @@ describe("random typing, drops, restarts and held restores", () => {
           await until(() => synced(c.collab), "first sync");
         }
         const tokens: string[] = [];
-        let crashes = 0;
+        const typeToken = (tab: Client, atEnd: boolean) => {
+          const text = tab.collab.ytext.toString();
+          const marks = [0, text.length];
+          for (let i = text.indexOf(">"); i !== -1; i = text.indexOf(">", i + 1)) marks.push(i + 1);
+          const at = atEnd ? text.length : marks[Math.floor(random() * marks.length)]!;
+          const token = `<c${tokens.length}>`;
+          tokens.push(token);
+          stepLog.push(`type ${token} at ${at}`);
+          type(tab.collab, at, token);
+        };
+        const restart = seed % 2 === 1;
+        // The server loses its documents at a step fixed by the seed (steps 10 to 22).
+        const lossStep = 10 + ((seed * 3) % 13);
         for (let step = 0; step < 40; step++) {
+          if (step === lossStep) {
+            // Every tab holds an edit the server has not saved; one tab's socket drops.
+            for (const t of tabs) typeToken(t, true);
+            const dropped = tabs[seed % tabs.length]!;
+            stepLog.push(`${step}: drop socket of tab ${seed % tabs.length}`);
+            dropped.collab.ws?.terminate();
+            if (restart) {
+              stepLog.push(`${step}: restart server (restores held)`);
+              holdAfterRestore = true;
+              await crash(r);
+              r = await startServer(r.port, FAST);
+              // A tab types while its restore awaits the answer.
+              await until(
+                () => TestSocket.all.slice(firstSocket).some((s) => s.restoreHeld),
+                "a restore held",
+                RECONNECT_WAIT_MS + 2000,
+              );
+              const holder = tabs.find((t) => t.collab.ws?.restoreHeld) ?? tabs[0]!;
+              stepLog.push(`${step}: typing while the restore of a tab awaits`);
+              typeToken(holder, false);
+            } else {
+              stepLog.push(`${step}: GC drop (every socket closed)`);
+              for (const t of tabs) t.collab.ws?.terminate();
+              await until(() => !r.yjs._openDocKeysForTests().includes(`${projectId}:${FILE}`), "GC");
+            }
+            await sleep(5 + Math.floor(random() * 60));
+            continue;
+          }
           const tab = tabs[Math.floor(random() * tabs.length)]!;
           const roll = random();
           if (roll < 0.6) {
-            const text = tab.collab.ytext.toString();
-            const marks = [0, text.length];
-            for (let i = text.indexOf(">"); i !== -1; i = text.indexOf(">", i + 1)) marks.push(i + 1);
-            const at = marks[Math.floor(random() * marks.length)]!;
-            const token = `<c${tokens.length}>`;
-            tokens.push(token);
-            stepLog.push(`${step}: type ${token} at ${at}`);
-            type(tab.collab, at, token);
+            stepLog.push(`${step}:`);
+            typeToken(tab, false);
           } else if (roll < 0.7) {
             stepLog.push(`${step}: flush`);
             client.flushCollaboration(tab.collab);
           } else if (roll < 0.8) {
             stepLog.push(`${step}: drop socket`);
             tab.collab.ws?.terminate();
-          } else if (roll < 0.85 && seed % 2 === 0 && crashes < 1) {
-            crashes++;
-            stepLog.push(`${step}: restart server`);
-            holdAfterRestore = random() < 0.5;
-            await crash(r);
-            r = await startServer(r.port, FAST);
           } else if (roll < 0.9) {
             stepLog.push(`${step}: release held`);
             holdAfterRestore = false;
@@ -2369,7 +2417,7 @@ describe("random typing, drops, restarts and held restores", () => {
           const server = await serverText(r, projectId);
           return texts.every((t) => t === server);
         };
-        const deadline = Date.now() + 20_000;
+        const deadline = Date.now() + 15_000;
         while (Date.now() < deadline) {
           for (const s of TestSocket.all.slice(firstSocket)) s.release();
           const ready = tabs.every(
@@ -2385,22 +2433,35 @@ describe("random typing, drops, restarts and held restores", () => {
         const server = await serverText(r, projectId);
         const fail = `seed ${seed}\n${stepLog.join("\n")}\nserver: ${server}`;
         for (const t of tabs) expect(t.collab.ytext.toString(), fail).toBe(server);
-        // After a restart, tabs that restore at once can overwrite one
-        // another's edits (by design: a restore replaces the server's text);
-        // what must never happen is a copy of the text.
-        const lossAllowed = crashes > 0;
         const copies = (needle: string) => server.split(needle).length - 1;
-        if (lossAllowed) expect(copies("Hello world"), fail).toBeLessThanOrEqual(1);
-        else expect(copies("Hello world"), fail).toBe(1);
-        for (const token of tokens) {
-          if (lossAllowed) expect(copies(token), `${token}\n${fail}`).toBeLessThanOrEqual(1);
-          else expect(copies(token), `${token}\n${fail}`).toBe(1);
-        }
+        // The original text is never split by a token, and a restore never deletes it.
+        expect(copies("Hello world"), fail).toBe(1);
+        // Every seed loses the server's document, and a tab whose edits the server never had
+        // restores them (also after a GC drop: edits typed while a socket was down). Tabs that
+        // restore at once overwrite one another's edits (by design: a restore replaces the
+        // server's text), so a token may be lost in every seed; what must never happen is a copy.
+        for (const token of tokens) expect(copies(token), `${token}\n${fail}`).toBeLessThanOrEqual(1);
         const closed1008 = TestSocket.all.slice(firstSocket).filter((s) => s.closeCode === 1008);
         expect(closed1008.length, fail).toBe(0);
+        const ms = Date.now() - startedAt;
+        const heldRestore = TestSocket.all.slice(firstSocket).some((s) => s.restoreHeld);
+        fuzzReport.set(seed, { kind: restart ? "restart" : "GC", heldRestore, ms });
+        console.log(
+          `fuzz seed ${seed}: ${restart ? "restart" : "GC drop"} at step ${lossStep}, held restore ${heldRestore}, ${ms} ms`,
+        );
       } finally {
         warn.mockRestore();
       }
     }, 60_000);
   }
+
+  it("the seeds together: a loss in each, at least 3 held restores, within 60 s", () => {
+    expect([...fuzzReport.keys()].sort()).toEqual(fuzzSeeds);
+    const held = [...fuzzReport.values()].filter((e) => e.heldRestore).length;
+    const total = [...fuzzReport.values()].reduce((sum, e) => sum + e.ms, 0);
+    console.log(`fuzz: ${held} seeds held a restore, ${total} ms in all`);
+    expect(held).toBeGreaterThanOrEqual(3);
+    expect(total).toBeLessThanOrEqual(60_000);
+    for (const e of fuzzReport.values()) expect(e.ms).toBeLessThanOrEqual(30_000);
+  });
 });

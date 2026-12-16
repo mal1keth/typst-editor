@@ -141,11 +141,15 @@ export function decodeClientMessage(data: unknown): ClientMessage | null {
     }
     const header = parseHeader(frame.sections[0]);
     if (!header) return { type: "unreadable" };
+    // D-023 apply-or-close: a writer's update carries its change counter.
+    if (typeof header.seq !== "number" || !Number.isInteger(header.seq) || header.seq < 0) {
+      return { type: "unreadable" };
+    }
     const base = frame.sections[2];
     return {
       type: "update",
       data: frame.sections[1],
-      seq: typeof header.seq === "number" ? header.seq : undefined,
+      seq: header.seq,
       base,
       ref: typeof header.ref === "string" ? header.ref : undefined,
     };
