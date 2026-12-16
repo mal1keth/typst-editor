@@ -54,12 +54,12 @@ test("1. bravo char 2 -> main.typ:4 with UTF-16 column", () => {
   });
 });
 
-test("2. string literal jumps to opening quote", () => {
+test("2. displayed value jumps to the expression that shows it", () => {
   const r = clickWord("Delta", 1);
   assert.equal(r.kind, "file");
-  assert.equal(r.path, "main.typ");
-  assert.equal(r.line, 6);
-  assert.equal(r.column, col("main", 6, '"'));
+  assert.equal(r.path, "sub/lib.typ");
+  assert.equal(r.line, 0);
+  assert.equal(r.column, col("lib", 0, "#name") + 1);
 });
 
 test("3. india -> sub/lib.typ", () => {
@@ -71,12 +71,12 @@ test("3. india -> sub/lib.typ", () => {
   assert.equal(r.column, col("lib", 0, "india") + 1);
 });
 
-test("4. Kilo -> string literal in main.typ:3", () => {
+test("4. dict value jumps to the field access that shows it", () => {
   const r = clickWord("Kilo", 1);
   assert.equal(r.kind, "file");
-  assert.equal(r.path, "main.typ");
-  assert.equal(r.line, 3);
-  assert.equal(r.column, col("main", 3, '"'));
+  assert.equal(r.path, "sub/lib.typ");
+  assert.equal(r.line, 1);
+  assert.equal(r.column, col("lib", 1, "#c.name") + 1);
 });
 
 test("5. Client -> sub/lib.typ:1", () => {
@@ -194,4 +194,12 @@ test("16. PDF compile path", async () => {
   const out = await d.compile({ mainFilePath: "/main.typ", root: "/", format: 1, diagnostics: "full" });
   assert.ok(out.result, "pdf compile failed");
   assert.equal(cc.jump_from_click(p.page, p.x, p.y).line, 5);
+});
+
+test("17. direct string literal jumps to its opening quote", () => {
+  const r = clickWord("November", 2);
+  assert.equal(r.kind, "file");
+  assert.equal(r.path, "main.typ");
+  assert.equal(r.line, 12);
+  assert.equal(r.column, col("main", 12, '"'));
 });
