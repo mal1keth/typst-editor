@@ -7,6 +7,14 @@ import { FONT_DIR, ensureTypst } from "../native/typst-bin.mjs";
 import { scrollPreviewToPage, waitQuiet } from "./page-tools.mjs";
 import { run, sleep } from "./util.mjs";
 
+/** Does a perf-log entry acknowledge a save that happened after the last keystroke (`lastKeyT`)? */
+export function saveEntryMatches(entry, lastKeyT) {
+  if (!entry || !(entry.startTime >= lastKeyT)) return null;
+  if (entry.name === "tp:http-save" && entry.detail?.ok === true) return "http";
+  if (entry.name === "tp:yjs-saved" && entry.detail?.seq >= entry.detail?.localSeq) return "yjs";
+  return null;
+}
+
 /** Wait until the app is quiet; with needSave also until the last keystroke was saved. */
 export async function settle(page, { needSave = false, timeoutMs = 120_000 } = {}) {
   const t0 = Date.now();
@@ -15,11 +23,11 @@ export async function settle(page, { needSave = false, timeoutMs = 120_000 } = {
   if (needSave) {
     saved = false;
     for (;;) {
-      const ok = await page.evaluate(() => {
-        const last = window.__tpObs?.keys?.at(-1)?.t ?? 0;
-        return (window.__tpLog || []).some((e) => e.name === "tp:http-save" && e.startTime >= last && e.detail?.ok === true);
-      });
-      if (ok) { saved = true; break; }
+      const last = await page.evaluate(() => window.__tpObs?.keys?.at(-1)?.t ?? 0);
+      const log = await page.evaluate(() => (window.__tpLog || []).filter((e) => e.name === "tp:http-save" || e.name === "tp:yjs-saved"));
+      let how = null;
+      for (const e of log) { how = saveEntryMatches(e, last); if (how) break; }
+      if (how) { saved = how; break; }
       if (Date.now() - t0 >= timeoutMs) break;
       await sleep(100);
     }
