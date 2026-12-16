@@ -107,15 +107,67 @@ branch (decisions D-033 to D-036):
 - **Compile tests:** a new test compiles every command's output with the real Typst compiler.
 
 Left as follow-ups:
-- **Syntax context:** commands ignore code, math, raw text, labels, references and URLs. Wrapping inside
-  `#set text(size: 12pt)` or a URL still produces odd markup. The fix is to consult the Lezer tree.
+- **Syntax context:** commands still don't *choose* behaviour by context. The validator now refuses edits
+  that would break code, URLs, labels or references, so the remaining gap is a usability one, not a
+  correctness one.
 - **Multiple cursors:** the editor doesn't allow them today; the command code handles them, but two cursors
   in one word would double-apply.
 - **Phone keyboards:** untested on real devices: soft-keyboard selection, IME composition, and the bar
   while the keyboard is open.
-- **Raw fences:** `toggleRaw` can pair the closing fence of one block with the opening fence of the next.
 - **Read-only:** read-only safety rests on the mount-time prop only.
 - **Label false positives:** label scanning still uses a regex: labels inside strings and math are offered.
+
+## Second re-review: validate before dispatch (2026-12-16)
+
+The second Opus re-review found three more ways a button could break a document:
+- **Comments:** `*` or `_` next to `/` opened a block comment.
+- **Field access:** `#underline[x]` followed by `.yaml`, `(`, or `[` parsed as a field access or a call.
+- **Colour:** the colour menu skipped the safety rules.
+
+Rather than add more special cases, the format commands were redesigned (decisions D-038 to D-047).
+
+**How a command now works:**
+- It builds candidate edits:
+  - toggling off first, when the selection is inside the command's own node in the syntax tree;
+  - then the inline markup;
+  - then the function form ending in `;`.
+- It checks each candidate with Typst's own parser, the `typst-syntax` wasm that the editor already loads
+  through `codemirror-lang-typst`. A candidate is rejected if any of these hold:
+  - it adds a syntax error or a comment;
+  - it doesn't produce exactly one wrapper node around the selection;
+  - it changes the kind or context of any non-whitespace character outside the edit;
+  - for maths, it creates a multi-letter identifier, which Typst would evaluate as a variable.
+- It dispatches the first valid candidate, or refuses. A refusal shows "Can't format this selection here." in
+  a polite live region under the bar, for buttons, menus and shortcuts alike.
+
+**Fixed along the way:**
+- Removing bold works next to `।`, `—`, `…`, `%` and `-`.
+- Bold removes its own `#strong[…];` again.
+- Multi-line heading and bullet selections are now done cleanly or refused.
+- A selection that splits a Devanagari letter from its vowel sign is refused.
+- Bold or Italic on an empty cursor inserts `#strong[]` / `#emph[]`, which compile without the "no text
+  within stars" warning.
+
+**A new fuzz test** (`formatCommands.fuzz.test.ts`, fixed seed, 2,500 cases):
+- It generates short documents mixing prose, `/`, `.`, `_`, `*`, `$`, backticks, URLs, Devanagari, bullets,
+  headings and existing `#strong[]`.
+- It picks random selections and runs every command.
+- Each edit must compile with typst.ts, leave every non-whitespace character outside the edit visible exactly
+  as before, and, for formatting commands, keep the document's visible text.
+- Before the redesign it failed 688 of 2,500 cases. Now it fails none: 1,287 edits, 32 no-ops and 1,181
+  refusals.
+
+**Trade-offs:**
+- **Refusals:** the fuzz test's selections are deliberately awkward (half a link, part of a code call), so
+  about half of its cases are refused. Ordinary word and phrase selections format as before.
+- **A conservative check:** a second outside check, on the smallest changed span, refuses a few correct edits
+  where the inserted closing text ends with the same character as the selection. One example: a selection
+  ending in `;`.
+- **Maths:** maths wraps only single-letter identifiers, so `$x$` and `$a + b$` work, but `$foo$` is refused.
+- **No maths font offline:** with no maths font loaded offline, the maths cases in the compile and fuzz
+  tests check everything except maths layout.
+
+The branch also merges `origin/main` (the reconnect fix, PR #4) without conflicts.
 
 ## How the work was done
 
