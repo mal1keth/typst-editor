@@ -9,12 +9,40 @@ import {
   type TypstCompiler,
 } from "@myriaddreamin/typst.ts";
 import { compilerWasmUrl } from "@/lib/typst-wasm";
+import { mapOffset } from "@/lib/textMap";
 import type { WorkerPerf, WorkerResource } from "@/lib/perf";
 
 let compiler: TypstCompiler | null = null;
 let compilerInit: Promise<TypstCompiler> | null = null;
 let currentVersion: string | null = null;
 let mounted = false;
+
+// Project text by path (no leading "/"), and the snapshot of it that the last
+// successful compile used: jump offsets refer to `compiled`.
+const sources = new Map<string, string>();
+let compiled = new Map<string, string>();
+
+type RawJump = {
+  jump_from_click(page: number, x: number, y: number): unknown;
+  jump_from_cursor(path: string, offset: number): unknown;
+  clear_jump(): void;
+};
+
+/** The raw wasm TypstCompiler behind the typst.ts driver, if it has the jump API. */
+function rawCompiler(c: TypstCompiler | null): RawJump | null {
+  const raw = (c as unknown as { compiler?: Partial<RawJump> } | null)?.compiler;
+  return raw && typeof raw.jump_from_click === "function" ? (raw as RawJump) : null;
+}
+
+function clearJump(c: TypstCompiler | null) {
+  compiled = new Map();
+  try {
+    const raw = (c as unknown as { compiler?: Partial<RawJump> } | null)?.compiler;
+    raw?.clear_jump?.();
+  } catch {
+    // jump state is best-effort
+  }
+}
 
 type IncrementalServer = Parameters<Parameters<TypstCompiler["withIncrementalServer"]>[0]>[0];
 
@@ -229,6 +257,7 @@ async function ensureCompiler(version: string, perf: PerfLog | null): Promise<Ty
     const c = createTypstCompiler();
     await c.init({
       getModule: () => compilerWasmUrl,
+      getWrapper: () => import("@typst-editor/typst-ts-web-compiler"),
       beforeBuild: [
         initOptions.withAccessModel(accessModel),
         initOptions.withPackageRegistry(packageRegistry),
@@ -311,6 +340,8 @@ async function doMount(
     }
   }
 
+  sources.clear();
+  clearJump(c);
   const vfsAdd = perf?.begin("tp:worker:vfs-add");
   if (data) {
     // Deduplicate paths — last occurrence wins (guards against server dupes)
@@ -331,6 +362,7 @@ async function doMount(
         c.mapShadow(vfsPath, bytes);
       } else {
         c.addSource(vfsPath, file.content);
+        sources.set(file.path, file.content);
       }
     }
   }
@@ -342,7 +374,7 @@ async function doMount(
 }
 
 // Message handler — processes compile requests sequentially
-self.onmessage = async (e: MessageEvent) => {
+async function handleMessage(e: MessageEvent) {
   const msg = e.data;
   const perf = msg.perf ? new PerfLog(msg.seq) : null;
 
@@ -372,6 +404,7 @@ self.onmessage = async (e: MessageEvent) => {
       if (!justMounted && msg.activeFilePath && msg.activeFileContent !== null) {
         const addSource = perf?.begin("tp:worker:add-source");
         c.addSource("/" + msg.activeFilePath, msg.activeFileContent);
+        sources.set(msg.activeFilePath, msg.activeFileContent);
         addSource?.end();
       }
 
@@ -400,6 +433,7 @@ self.onmessage = async (e: MessageEvent) => {
         });
 
         if (compileResult.result) {
+          compiled = new Map(sources);
           const result = new Uint8Array(compileResult.result);
           self.postMessage(
             { id: msg.id, type: "compiled", success: true, result, diagnostics: compileResult.diagnostics ?? [], ...(perf && { perf: perf.report() }) },
@@ -436,6 +470,7 @@ self.onmessage = async (e: MessageEvent) => {
 
         if (compileResult.result) {
           inc.fresh = false;
+          compiled = new Map(sources);
           const out = compileResult.result as Uint8Array;
           const result = out.byteOffset === 0 && out.byteLength === out.buffer.byteLength ? out : new Uint8Array(out);
           self.postMessage(
@@ -451,11 +486,47 @@ self.onmessage = async (e: MessageEvent) => {
         }
       }
 
+    } else if (msg.type === "jump-click") {
+      let target: unknown = null;
+      try {
+        const raw = rawCompiler(compiler);
+        const r = raw?.jump_from_click(msg.page, msg.x, msg.y) as
+          | { kind: string; path?: string; offset?: number; url?: string; page?: number; x?: number; y?: number }
+          | undefined
+          | null;
+        if (r?.kind === "file" && typeof r.path === "string" && typeof r.offset === "number") {
+          const path = r.path.replace(/^\/+/, "");
+          const text = compiled.get(path);
+          if (text !== undefined) target = { kind: "file", path, offset: r.offset, compiledText: text };
+        } else if (r?.kind === "url" && typeof r.url === "string") {
+          target = { kind: "url", url: r.url };
+        } else if (r?.kind === "position") {
+          target = { kind: "position", page: r.page, x: r.x, y: r.y };
+        }
+      } catch {
+        target = null;
+      }
+      self.postMessage({ id: msg.id, type: "jumped", target });
+    } else if (msg.type === "jump-cursor") {
+      let positions: unknown[] = [];
+      try {
+        const raw = rawCompiler(compiler);
+        const text = compiled.get(msg.path);
+        if (raw && text !== undefined) {
+          const o = mapOffset(msg.text, text, msg.offset);
+          const r = raw.jump_from_cursor(msg.path, o);
+          positions = Array.isArray(r) ? r : [];
+        }
+      } catch {
+        positions = [];
+      }
+      self.postMessage({ id: msg.id, type: "located", positions });
     } else if (msg.type === "init") {
       await ensureCompiler(msg.version, perf);
     } else if (msg.type === "reset") {
       // Full reset — discard compiler instance
       dropIncr();
+      clearJump(compiler);
       compiler = null;
       compilerInit = null;
       currentVersion = null;
@@ -475,4 +546,10 @@ self.onmessage = async (e: MessageEvent) => {
     }
     self.postMessage({ id: msg.id, type: "error", error: errorMsg, ...(perf && { perf: perf.report() }) });
   }
+}
+
+// Messages are handled one at a time, in arrival order.
+let chain: Promise<void> = Promise.resolve();
+self.onmessage = (e: MessageEvent) => {
+  chain = chain.then(() => handleMessage(e)).catch(() => {});
 };
