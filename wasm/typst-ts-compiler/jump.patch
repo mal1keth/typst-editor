@@ -208,7 +208,7 @@ index 0000000..f5c4ca1
 +    out.into()
 +}
 diff --git a/packages/compiler/src/lib.rs b/packages/compiler/src/lib.rs
-index b2008d1..fc15d38 100644
+index b2008d1..cb33890 100644
 --- a/packages/compiler/src/lib.rs
 +++ b/packages/compiler/src/lib.rs
 @@ -2,6 +2,7 @@ pub mod builder;
@@ -235,7 +235,7 @@ index b2008d1..fc15d38 100644
          })
      }
  }
-@@ -132,6 +135,49 @@ pub fn get_font_info(buffer: Uint8Array) -> JsValue {
+@@ -132,6 +135,55 @@ pub fn get_font_info(buffer: Uint8Array) -> JsValue {
  #[wasm_bindgen]
  #[allow(non_snake_case)]
  impl TypstCompiler {
@@ -282,10 +282,16 @@ index b2008d1..fc15d38 100644
 +        })
 +    }
 +
++    /// Forget the stored jump state (see D-012): afterwards `jump_from_click` gives `undefined`
++    /// and `jump_from_cursor` gives `[]` until the next successful paged compile.
++    pub fn clear_jump(&self) {
++        *self.jump.borrow_mut() = None;
++    }
++
      pub fn reset(&mut self) -> Result<(), JsValue> {
          // reset the world caches
          self.verse.evict(30);
-@@ -321,6 +367,7 @@ impl TypstCompiler {
+@@ -321,6 +373,7 @@ impl TypstCompiler {
  
          Ok(TypstCompileWorld {
              graph: WorldComputeGraph::new(CompileSnapshot::from_world(world)),
@@ -293,7 +299,7 @@ index b2008d1..fc15d38 100644
          })
      }
  
-@@ -386,6 +433,7 @@ type HtmlCFlag = CFlag<reflexo_typst::TypstHtmlDocument>;
+@@ -386,6 +439,7 @@ type HtmlCFlag = CFlag<reflexo_typst::TypstHtmlDocument>;
  #[wasm_bindgen]
  pub struct TypstCompileWorld {
      graph: Arc<WorldComputeGraph<BrowserCompilerFeat>>,
@@ -301,7 +307,7 @@ index b2008d1..fc15d38 100644
  }
  
  #[wasm_bindgen]
-@@ -519,7 +567,14 @@ impl TypstCompileWorld {
+@@ -519,7 +573,14 @@ impl TypstCompileWorld {
      fn do_compile_paged(&mut self) -> Result<Option<Arc<TypstPagedDocument>>, JsValue> {
          let g = &self.graph;
          let _ = g.provide::<PagedCFlag>(Ok(FlagTask::flag(true)));

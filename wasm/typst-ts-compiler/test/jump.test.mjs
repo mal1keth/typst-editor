@@ -302,3 +302,19 @@ for (const name of ["basic", "boundary"]) {
     }
   });
 }
+
+test("22. clear_jump forgets the document", async () => {
+  const d = await loadCompiler();
+  const cc = raw(d);
+  mountFixture(d, files);
+  const { artifact } = await compileVector(d);
+  assert.ok(artifact);
+  const rs = parseRuns(await renderSvg(artifact));
+  assert.equal(clickIn(cc, rs, "bravo", 2).line, 4);
+  cc.clear_jump();
+  assert.equal(clickIn(cc, rs, "bravo", 2), undefined);
+  assert.deepEqual(cc.jump_from_cursor("main.typ", 0), []);
+  const again = await compileVector(d);
+  assert.ok(again.artifact);
+  assert.equal(clickIn(cc, rs, "bravo", 2).line, 4);
+});
