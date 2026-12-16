@@ -42,3 +42,11 @@
 {"leaf": "K2-10", "attempt": 1, "model": "sonnet", "status": "done", "wave": 3}
 {"leaf": "K3-04", "attempt": 1, "model": "sonnet", "status": "done", "wave": 3}
 {"merge": "batch2", "leaves": 18, "integration_sha": "ed07659", "acceptance": "282/282 node"}
+{"leaf": "K3-05", "attempt": 1, "model": "sonnet", "status": "done", "wave": 3}
+{"leaf": "K3-06", "attempt": 1, "model": "sonnet", "status": "done", "wave": 3}
+{"leaf": "K3-07", "attempt": 1, "model": "sonnet", "status": "done", "wave": 3}
+{"leaf": "K3-10", "attempt": 1, "model": "sonnet", "status": "done", "wave": 3}
+{"leaf": "K3-13", "attempt": 1, "model": "sonnet", "status": "done", "wave": 3}
+{"leaf": "K3-12", "attempt": 1, "model": "sonnet", "status": "done", "wave": 3}
+{"leaf": "K3-09", "attempt": 1, "model": "sonnet", "status": "done", "wave": 3}
+{"leaf": "K3-11", "attempt": 1, "model": "sonnet", "status": "done", "wave": 3}
