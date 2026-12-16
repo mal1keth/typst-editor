@@ -17,3 +17,5 @@
 {"leaf": "K-3", "attempt": 1, "model": "sonnet", "status": "done", "tokens": 62643, "wave": "R2b", "note": "RELEASE typst-ts-compiler-5ccf76da9396; planner re-ran smoke + 56/56"}
 {"design": "W-marker", "model": "fable", "note": "marker and editor flash spec"}
 {"leaf": "W-0", "attempt": 1, "model": "sonnet", "status": "done", "tokens": 32430, "wave": "W1", "note": "30 tests, all fail not implemented (planner verified)"}
+{"leaf": "W-1", "attempt": 1, "model": "sonnet", "status": "done", "tokens": 18492, "wave": "W2", "note": "worker returned no report; planner verified 17/17, type-check, lint"}
+{"leaf": "W-2", "attempt": 1, "model": "sonnet", "status": "failed", "wave": "W2", "note": "API connection error mid-run; partial work saved as WIP e8ac7ac on swarm/W-2-a1; retried as a2"}
