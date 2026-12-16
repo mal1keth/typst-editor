@@ -23,3 +23,5 @@
 {"leaf": "U-10", "attempt": 1, "model": "sonnet", "status": "done", "tokens": 22994, "wave": 4}
 {"leaf": "T-04", "attempt": 1, "model": "sonnet", "status": "done", "tokens": 23126, "wave": 4, "note": "report body was pending; planner ran acceptance and probes: ok"}
 {"leaf": "T-05", "attempt": 1, "model": "sonnet", "status": "done", "wave": 4}
+{"leaf": "U-12", "attempt": 1, "model": "sonnet", "status": "done", "tokens": 31566, "wave": 5}
+{"leaf": "U-11", "attempt": 1, "model": "sonnet", "status": "done", "tokens": 33425, "wave": 5, "note": "planner confirmed the 14 new tests fail on the old code"}
