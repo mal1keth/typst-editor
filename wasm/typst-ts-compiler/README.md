@@ -11,35 +11,59 @@ Fast, needs a published release (see `RELEASE`):
 
     bash wasm/typst-ts-compiler/fetch.sh
 
-It downloads the pinned release asset, verifies its sha256 and that it was built from the current `jump.patch`, and installs it
-atomically into `wasm/dist/typst-ts-web-compiler`. Exit 2 means nothing usable is pinned (no release published yet, or the
-pin is for another patch); exit 1 means the download or a check failed.
+It downloads the pinned release asset, verifies its sha256, that `BUILD_INFO.json` carries the current inputs hash
+(`inputsSha256`) and the `UPSTREAM` commit, and replaces `wasm/dist/typst-ts-web-compiler` with it (remove, then move; not
+atomic). On success it writes `FETCHED.json` (`{tag, sha256}`) into the output, so a later stage can require a verified
+fetch; `build.sh` outputs never have it. Exit 2 means nothing usable is pinned (no release published yet, or the pin is for
+other build inputs); exit 1 means the download, a check, or the output-dir guard failed.
 
 From source:
 
     bash wasm/typst-ts-compiler/build.sh
 
-The script locks the checkout itself (`<TYPST_TS_DIR>.build-lock`), so concurrent builds queue.
+`build.sh` also replaces the output dir (build in a temp dir next to it, then remove and move). The script locks the checkout itself (`<TYPST_TS_DIR>.build-lock`), so concurrent builds queue.
+
+## Release identity
+
+A release is identified by all of its build inputs: `inputs_sha256` (in `lib/inputs.sh`) is the sha256 of a manifest with
+one `<path> <sha256>` line for each of `UPSTREAM`, `TOOLCHAIN`, `jump.patch`, `build.sh`, `lib/paths.sh`, `lib/inputs.sh`.
+`id12` is its first 12 hex digits; the tag is `typst-ts-compiler-<id12>` and the asset `typst-ts-web-compiler-<id12>.tar.gz`.
+Changing any of those six files changes the id and makes the pin stale. `BUILD_INFO.json` records `inputsSha256` and the
+per-file `inputs`; `pack.sh` refuses a build whose `inputsSha256` is not the current one.
+
+`TOOLCHAIN` pins `rust` (must equal the upstream `rust-toolchain.toml` channel), `wasm_pack` (checked against
+`wasm-pack --version`) and `wasm_bindgen` (installed by CI).
 
 ## Publishing a release (owner only)
 
-Run the "Typst compiler wasm" workflow manually with `publish: true`, or push the tag `typst-ts-compiler-<patch12>`
-(`patch12` = first 12 hex of sha256 of `jump.patch`). The workflow builds, tests, packs (`pack.sh`) and creates the
-release; it never overwrites an existing one. Then commit the `tag`, `asset`, `url` and `sha256` lines it prints (job
-summary) as `wasm/typst-ts-compiler/RELEASE`.
+Run the "Typst compiler wasm" workflow manually with `publish: true` (on `main`), or push the tag
+`typst-ts-compiler-<id12>`. The workflow builds, tests, packs (`pack.sh`) and creates the release with a build
+provenance attestation; it never overwrites an existing one. Before committing the release's sha256, verify the asset:
 
-A change to `jump.patch` makes the pin stale until a new release is published and `RELEASE` updated; the test in
-`test/fetch.test.mjs` fails until then.
+    gh attestation verify <asset> --repo mal1keth/typst-editor
+
+Then commit the `tag`, `asset`, `url` and `sha256` lines the workflow prints (job summary) as
+`wasm/typst-ts-compiler/RELEASE`. A change to any build input makes the pin stale until a new release is published and
+`RELEASE` updated; `test/pin.test.mjs` fails until then.
 
 ## Build details
 
 Optional env vars: `TYPST_TS_DIR` (upstream checkout, default `~/.cache/typst-editor/typst.ts-af2047e`),
-`CARGO_TARGET_DIR` (default `$TYPST_TS_DIR/target`), `OUT_DIR` (default `wasm/dist/typst-ts-web-compiler`).
-Trailing slashes are stripped; a path resolving to `/` or `$HOME` is refused.
+`CARGO_TARGET_DIR` (default `$TYPST_TS_DIR/target`), `TYPST_COMPILER_OUT_DIR` (default
+`wasm/dist/typst-ts-web-compiler`; used by `build.sh`, `fetch.sh`, `pack.sh`), `TYPST_COMPILER_PACK_DIR` (`pack.sh`),
+`TYPST_COMPILER_RELEASE_FILE` and `TYPST_COMPILER_URL` (`fetch.sh`). The generic names `OUT_DIR`, `PACK_DIR`, `RELEASE_FILE`
+are ignored.
 
-Output (`wasm/dist/` is git-ignored): `OUT_DIR/pkg/` (glue, `.d.ts`, `typst_ts_web_compiler_bg.wasm`),
-`OUT_DIR/package.json` (private, `@typst-editor/typst-ts-web-compiler`), `OUT_DIR/BUILD_INFO.json`
-(upstream commit, patch and wasm sha256, wasm size; no timestamps, so rebuilds are reproducible).
+Deletion guard: a directory is refused when it is `/`, or equals or contains (is an ancestor of) the repo root, the current
+directory, `$HOME` or, for the output dir, the checkout or cargo target dir. The output dir is only replaced when it is
+missing, empty, or a previous build output (a top-level `BUILD_INFO.json` and `pkg/`); this is checked before any work and
+again right before deleting.
+
+Output (`wasm/dist/` is git-ignored): `<out>/pkg/` (glue, `.d.ts`, `typst_ts_web_compiler_bg.wasm`),
+`<out>/package.json` (private, `@typst-editor/typst-ts-web-compiler`), `<out>/BUILD_INFO.json`
+(upstream commit, inputs hash and per-file hashes, patch and wasm sha256, wasm size). Rebuilds are not byte-reproducible
+(the wasm sha256 differs between builds of the same inputs), so trust comes from the published release asset's sha256, not
+from rebuilding.
 Load it with typst.ts `init({ getWrapper, getModule })` pointing at `pkg/wasm-pack-shim.mjs` and the wasm.
 
 `JUMP_COMPILER_PKG` (used by `smoke.mjs` and the tests) selects the built package to test; it is resolved against the
@@ -76,5 +100,5 @@ jump state; the app calls `clear_jump()` when it remounts a project.
 
 ## Toolchain
 
-rustup (the checkout pins Rust 1.89 via `rust-toolchain.toml`), target `wasm32-unknown-unknown`,
-`wasm-pack`, Node, git.
+rustup (the checkout pins Rust 1.89 via `rust-toolchain.toml`; see `TOOLCHAIN`), target `wasm32-unknown-unknown`,
+`wasm-pack` 0.15.1, Node, git. The cargo build runs with `--locked`.
