@@ -628,3 +628,28 @@ that ends with errors and no result leaves it as is: the preview still shows the
 whose serial and jump state remain valid, so clicks keep working while the source has an error.
 Accepted from Y-1.
 Applies to: Y-1
+
+## Round 5: PR #13 re-review (2026-12-17)
+
+## D-035: Serials are unique per worker and tied to drawn pages; re-placement outlives expiry
+Decision (leaf Z-1: jumpState, useTypstCompiler, useSourceJump, PreviewPanel):
+1. `createJumpState(base?: number)`: the serial counter starts at `base`, defaulting to a random
+   integer in [1, 2^30); serials keep increasing from there. Tests: two default instances issue
+   different first serials; an explicit base is used; serial 0 still means "none".
+2. useTypstCompiler keeps `shownRef = { artifactId, serial }`, set at commit from the committed
+   snapshot's `artifactId` and the result's `jumpSerial`. It is reset to `{ artifactId: -1, serial: 0 }`
+   next to EVERY `resetWorker()` call and on the main-file reset path (review I-1).
+3. `jumpFromClick(page, x, y, artifactId)`: sends `serial: shownRef.serial` only when `artifactId`
+   equals `shownRef.artifactId`, otherwise `serial: 0` (the worker then answers null). PreviewPanel
+   passes, with each click, the artifact id whose canvas the clicked page currently shows (its
+   `drawnRef` entry; -1 when that page has no canvas yet); useSourceJump passes it through (review m1).
+Decision (leaf Z-2: EditorPanel):
+4. When the 2000 ms fallback places a jump before the binding has synced, EditorPanel calls
+   `onJumpApplied(seq)` at once (so the 10 s expiry no longer applies) and keeps the re-placement in a
+   ref (compiledText, offset, its onSync unsubscribe) that ends only on user activity (local edit or
+   select event), on the first sync (after re-placing), when a new jump arrives, or on unmount. The
+   IME rule (D-033.6) still applies to the re-placement. `cancel` reports the jump applied once, not
+   twice (review nit) (review m2).
+Not fixed (PR body): re-placement scrolls the editor back to the target even if the user has scrolled
+away in the meantime (review m3).
+Applies to: Z-1, Z-2

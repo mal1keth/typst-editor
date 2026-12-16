@@ -543,6 +543,53 @@
       ],
       "acceptance": "pnpm --filter @typst-editor/web type-check && pnpm --filter @typst-editor/web lint && pnpm --filter @typst-editor/web test && bash $HEAVY pnpm --filter @typst-editor/web build",
       "spec": "SEE specs/Y-2.md"
+    },
+    {
+      "id": "Z-1",
+      "title": "Unique serials per worker; clicks tied to drawn pages",
+      "kind": "fix",
+      "tier": "std",
+      "risk": "high",
+      "owns": [
+        "apps/web/src/workers/jumpState.ts",
+        "apps/web/src/workers/jumpState.test.ts",
+        "apps/web/src/hooks/useTypstCompiler.ts",
+        "apps/web/src/hooks/useSourceJump.ts",
+        "apps/web/src/components/Preview/PreviewPanel.tsx"
+      ],
+      "reads": [],
+      "decisions": [
+        "D-033",
+        "D-034",
+        "D-035"
+      ],
+      "depends_on": [
+        "Y-1",
+        "Y-2"
+      ],
+      "acceptance": "pnpm --filter @typst-editor/web type-check && pnpm --filter @typst-editor/web lint && pnpm --filter @typst-editor/web test && bash $HEAVY pnpm --filter @typst-editor/web build",
+      "spec": "SEE specs/Z-1.md"
+    },
+    {
+      "id": "Z-2",
+      "title": "Re-placement outlives the 10 s expiry",
+      "kind": "fix",
+      "tier": "std",
+      "risk": "normal",
+      "owns": [
+        "apps/web/src/components/Editor/EditorPanel.tsx"
+      ],
+      "reads": [],
+      "decisions": [
+        "D-033",
+        "D-035"
+      ],
+      "depends_on": [
+        "Y-1",
+        "Y-2"
+      ],
+      "acceptance": "pnpm --filter @typst-editor/web type-check && pnpm --filter @typst-editor/web lint && pnpm --filter @typst-editor/web test && bash $HEAVY pnpm --filter @typst-editor/web build",
+      "spec": "SEE specs/Z-2.md"
     }
   ]
 }
