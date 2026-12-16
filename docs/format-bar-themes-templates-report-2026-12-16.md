@@ -103,4 +103,4 @@ The run used planner-worker-swarm:
 - **Sonnet workers** wrote the code (Haiku for two one-line leaves).
 - **Numbers:** 27 leaves in 28 attempts.
   - One leaf was re-run after its question was answered; one design decision was corrected along the way.
-  - Workers used about 0.97 M tokens, 92% of them on Sonnet.
+  - Logged worker usage is about 0.94 M tokens, 92% of it on Sonnet. A few leaves were logged without token counts.
