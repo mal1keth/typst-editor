@@ -1,4 +1,5 @@
 import { create } from "zustand";
+import { discardCollaborations } from "@/lib/collaboration/yjs-setup";
 import { api, type User } from "@/lib/api";
 
 interface AuthState {
@@ -46,6 +47,8 @@ export const useAuthStore = create<AuthState>((set, get) => ({
   },
 
   logout: async () => {
+    // Nothing keeps a socket open as the signed-out user.
+    discardCollaborations();
     await api.auth.logout();
     set({ user: null });
   },

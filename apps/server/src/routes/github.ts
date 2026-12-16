@@ -16,6 +16,7 @@ import {
 } from "../lib/storage.js";
 import { recordEdit, type FileChange } from "../lib/history.js";
 import { notifyProjectChanged } from "../lib/thumbnails.js";
+import { flushProjectDocs } from "../ws/yjs-server.js";
 import { nanoid } from "nanoid";
 
 const github = new Hono();
@@ -428,6 +429,9 @@ github.post(
     if (!project?.githubRepoFullName) {
       return c.json({ error: "Project not linked to GitHub" }, 400);
     }
+
+    // The push reads files from disk: save open documents first.
+    flushProjectDocs(projectId);
 
     const token = await getUserToken(userId);
     if (!token) return c.json({ error: "GitHub not connected" }, 400);
