@@ -1,11 +1,14 @@
 import type { KeyBinding } from "@codemirror/view";
 import type { EditorView } from "@codemirror/view";
+import { isRefusal } from "./formatResult";
 import { bold, italic, underline, setHeading, type FormatFn } from "./formatCommands";
 
 function run(fn: FormatFn) {
   return (view: EditorView): boolean => {
-    const spec = fn(view.state);
-    if (spec) view.dispatch(spec);
+    const res = fn(view.state);
+    if (res === null) return true;
+    if (isRefusal(res)) view.dom.dispatchEvent(new CustomEvent("tp-format-refused", { bubbles: true }));
+    else view.dispatch(res);
     return true;
   };
 }

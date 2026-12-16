@@ -22,6 +22,7 @@ import {
   type FormatFn,
   type TypstColour,
 } from "./formatCommands";
+import { REFUSAL_MESSAGE, isRefusal, type FormatResult } from "./formatResult";
 import { cx } from "@/components/ui/cx";
 
 const IS_MAC = typeof navigator !== "undefined" && navigator.platform.includes("Mac");
@@ -239,6 +240,31 @@ export function FormatBar({ getView }: { getView: () => EditorView | null }) {
   const [active, setActive] = useState(0);
   const [menu, setMenu] = useState<MenuState | null>(null);
 
+  const [notice, setNotice] = useState("");
+  const noticeTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const showRefusal = useCallback(() => {
+    if (noticeTimer.current) clearTimeout(noticeTimer.current);
+    setNotice(REFUSAL_MESSAGE);
+    noticeTimer.current = setTimeout(() => {
+      noticeTimer.current = null;
+      setNotice("");
+    }, 3000);
+  }, []);
+  useEffect(
+    () => () => {
+      if (noticeTimer.current) clearTimeout(noticeTimer.current);
+    },
+    [],
+  );
+  useEffect(() => {
+    const onRefused = (e: Event) => {
+      const dom = getView()?.dom;
+      if (dom && e.target instanceof Node && dom.contains(e.target)) showRefusal();
+    };
+    document.addEventListener("tp-format-refused", onRefused);
+    return () => document.removeEventListener("tp-format-refused", onRefused);
+  }, [getView, showRefusal]);
+
   const withView = useCallback(
     (fn: (v: EditorView) => void) => {
       const v = getView();
@@ -251,10 +277,12 @@ export function FormatBar({ getView }: { getView: () => EditorView | null }) {
   const runFormat = useCallback(
     (fn: FormatFn) =>
       withView((v) => {
-        const spec = fn(v.state);
-        if (spec) v.dispatch(spec);
+        const res: FormatResult = fn(v.state);
+        if (res === null) return;
+        if (isRefusal(res)) showRefusal();
+        else v.dispatch(res);
       }),
-    [withView],
+    [withView, showRefusal],
   );
 
   const panelRef = useRef<HTMLDivElement>(null);
@@ -428,13 +456,14 @@ export function FormatBar({ getView }: { getView: () => EditorView | null }) {
   }
 
   return (
+    <div className="relative shrink-0">
     <div
       ref={barRef}
       role="toolbar"
       aria-label="Formatting"
       aria-orientation="horizontal"
       onKeyDown={onBarKeyDown}
-      className="flex shrink-0 items-center gap-1.5 overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden [mask-image:linear-gradient(to_right,#000_calc(100%_-_24px),transparent)]"
+      className="flex items-center gap-1.5 overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden [mask-image:linear-gradient(to_right,#000_calc(100%_-_24px),transparent)]"
     >
       <div className={GROUP}>
         {cell(
@@ -565,6 +594,18 @@ export function FormatBar({ getView }: { getView: () => EditorView | null }) {
           {menuBody}
         </Menu>
       )}
+    </div>
+      <div
+        role="status"
+        aria-live="polite"
+        className={
+          notice
+            ? "absolute right-0 top-full z-30 mt-1 rounded-control border border-raised-edge bg-raised px-2 py-1 text-[12px] text-muted shadow-raised"
+            : undefined
+        }
+      >
+        {notice}
+      </div>
     </div>
   );
 }
