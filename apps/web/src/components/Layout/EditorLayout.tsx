@@ -1,8 +1,7 @@
 import { useEffect, useCallback, useRef, useState, useMemo, type ReactNode } from "react";
 import { Panel, PanelGroup } from "react-resizable-panels";
 import { Link, useSearchParams } from "react-router";
-import type { ChangeSet } from "@codemirror/state";
-import { EditorPanel } from "@/components/Editor/EditorPanel";
+import { EditorPanel, type EditorHandle } from "@/components/Editor/EditorPanel";
 import { CompilerOutputPanel } from "@/components/Editor/CompilerOutputPanel";
 import { PreviewPanel } from "@/components/Preview/PreviewPanel";
 import { FileTree } from "@/components/FileTree/FileTree";
@@ -23,7 +22,6 @@ import { api } from "@/lib/api";
 import { perf } from "@/lib/perf";
 import {
   setupCollaboration,
-  applyLocalChange,
   collaborationSaves,
   whenProjectSaved,
   releaseCollaboration,
@@ -122,11 +120,10 @@ export function EditorLayout({
   const [restoredOverPath, setRestoredOverPath] = useState<string | null>(null);
   const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const collabRef = useRef<CollabState | null>(null);
-  const isRemoteUpdateRef = useRef(false);
-  // Set by onReplaced until the editor remounts with the new text. A
-  // keystroke in between goes to the old editor: it must not reach the
-  // Y.Text (at positions in the old text) or start a save of the old text.
-  const replacingRef = useRef(false);
+  // The mounted editor's handle (tells it about HTTP saves of its text).
+  const editorHandleRef = useRef<EditorHandle | null>(null);
+  // The collaboration of the file being opened, for the editor to bind to.
+  const [collabEntry, setCollabEntry] = useState<{ projectId: string; path: string; collab: CollabState } | null>(null);
 
   const [showCompilerOutput, setShowCompilerOutput] = useState(false);
   const [showHistory, setShowHistory] = useState(false);
@@ -172,11 +169,6 @@ export function EditorLayout({
     return content || "";
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeFilePath, editorResetKey]);
-
-  // The editor for the latest reset has mounted (its effects run first).
-  useEffect(() => {
-    replacingRef.current = false;
-  }, [editorResetKey]);
 
   const { error, compiling, diagnostics, clearDiagnostics, pages, artifactContent, renderer, triggerCompile } =
     useTypstCompiler(
@@ -268,7 +260,10 @@ export function EditorLayout({
       const content = contentRef.current;
       if (path && content !== null && !readOnly && !shareToken) {
         setActiveFileContent(content);
-        if (!collaborationSaves(collabRef.current)) saveFile(path, content);
+        if (!collaborationSaves(collabRef.current)) {
+          editorHandleRef.current?.notePresyncSave(content);
+          saveFile(path, content);
+        }
       }
     }
   }, [saveFile, setActiveFileContent, readOnly, shareToken]);
@@ -297,10 +292,8 @@ export function EditorLayout({
       activeFilePath,
       contentRef.current || "",
       (content) => {
-        isRemoteUpdateRef.current = true;
         contentRef.current = content;
         setActiveFileContent(content);
-        isRemoteUpdateRef.current = false;
       },
       (conn) => {
         setConnected(conn);
@@ -314,18 +307,16 @@ export function EditorLayout({
       (reason) => setDocTooLarge(reason),
       // The text changed under this tab while it was away: edits made
       // elsewhere were merged with this tab's, or (with nothing unsaved
-      // here) the server's newer text replaced it. Show it. A pending HTTP
-      // save would write the older text over it, so it is dropped; the
-      // server saves the new text itself.
+      // here) the server's newer text replaced it. The editor binding
+      // already shows it. A pending HTTP save would write the older text
+      // over it, so it is dropped; the server saves the new text itself.
       (content) => {
-        replacingRef.current = true;
         if (saveTimerRef.current) {
           clearTimeout(saveTimerRef.current);
           saveTimerRef.current = null;
         }
         contentRef.current = content;
         setActiveFileContent(content);
-        setEditorResetKey((k) => k + 1);
         setModifiedFiles((prev) => {
           if (!prev.has(activeFilePath)) return prev;
           const next = new Set(prev);
@@ -340,9 +331,11 @@ export function EditorLayout({
     );
 
     collabRef.current = collab;
+    setCollabEntry({ projectId, path: activeFilePath, collab });
 
     return () => {
       releaseCollaboration(collab);
+      setCollabEntry((cur) => (cur?.collab === collab ? null : cur));
       if (collabRef.current === collab) {
         collabRef.current = null;
       }
@@ -350,17 +343,12 @@ export function EditorLayout({
   }, [projectId, activeFilePath, shareToken, templateSlug]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const handleChange = useCallback(
-    (content: string, changes: ChangeSet) => {
-      if (replacingRef.current) return;
+    (content: string) => {
       contentRef.current = content;
       typingUntilRef.current = Date.now() + 300;
 
       if (compileMode === 'live') {
         triggerCompile();
-      }
-
-      if (collabRef.current && !isRemoteUpdateRef.current) {
-        applyLocalChange(collabRef.current, changes);
       }
 
       // Track modification state
@@ -383,19 +371,23 @@ export function EditorLayout({
         });
       }
 
-      // Debounced HTTP save. Skip for read-only and for share-token
-      // sessions — share writers persist through the Yjs WebSocket, and
-      // the HTTP route requires real auth which they don't have. Skipped
-      // too while the collaboration saves the file (checked when the timer
-      // fires): this editor lacks other writers' edits, so writing its text
-      // would drop them. It saves over HTTP before the first sync, if the
-      // socket never syncs, and after a 1008 or 1009 close.
+      // Debounced HTTP save. Skip for read-only and for share-token sessions —
+      // share writers persist through the Yjs WebSocket, and the HTTP route
+      // requires real auth which they don't have. Skipped too while the
+      // collaboration saves the file (checked when the timer fires): the editor
+      // now holds other writers' edits, but the Yjs save is still the only
+      // writer while collaborating. It saves over HTTP before the first sync,
+      // if the socket never syncs, and after a 1008 or 1009 close.
       if (!readOnly && !shareToken) {
         if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
         saveTimerRef.current = setTimeout(() => {
           if (activeFilePath) {
             setActiveFileContent(content);
             if (collaborationSaves(collabRef.current)) return;
+            // Before the first sync this HTTP save is the only writer; telling
+            // the editor lets it rebase typing made after this save, not
+            // before it, onto the server's text (no doubling).
+            editorHandleRef.current?.notePresyncSave(content);
             const save = perf?.begin("tp:http-save");
             const saving = saveFile(activeFilePath, content);
             save?.endWhenSettled(saving, { bytes: content.length });
@@ -680,6 +672,7 @@ export function EditorLayout({
                           if (path && content !== null) setActiveFileContent(content);
                         } else if (path && content !== null && !readOnly) {
                           setActiveFileContent(content);
+                          editorHandleRef.current?.notePresyncSave(content);
                           await saveFile(path, content);
                         }
                         if (!(await whenProjectSaved(projectId, PUSH_SAVE_TIMEOUT_MS))) {
@@ -827,6 +820,12 @@ export function EditorLayout({
                     initialContent={editorInitialContent}
                     onChange={handleChange}
                     readOnly={readOnly}
+                    collab={
+                      collabEntry && collabEntry.projectId === projectId && collabEntry.path === activeFilePath
+                        ? collabEntry.collab
+                        : null
+                    }
+                    handleRef={editorHandleRef}
                   />
                 </Panel>
                 {showCompilerOutput && (
