@@ -16,3 +16,4 @@
 - Run acceptance as `bash -c 'set -o pipefail; <command>'` so a pipe or `tail` cannot hide a failure.
 - Always finish with the JSON report as your final message, even when everything passed; an empty or "pending" report forces the planner to redo your checks.
 - Templates: use `curve`, not `path`; check every page at 100 ppi and page 1 at 50 ppi with both typst versions before you report.
+- Rendering a template by hand: pass `--font-path apps/web/public/fonts/typst --ignore-system-fonts`, or Typst warns "unknown font family: noto sans".

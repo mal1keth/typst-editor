@@ -9,3 +9,9 @@
 {"leaf": "T-03", "attempt": 1, "model": "sonnet", "status": "done", "tokens": 27623, "wave": 2}
 {"leaf": "U-08", "attempt": 1, "model": "sonnet", "status": "done", "tokens": 29017, "wave": 2, "note": "resumed after D-026 answer"}
 {"leaf": "U-09", "attempt": 1, "model": "sonnet", "status": "done", "tokens": 20456, "wave": 3, "note": "report body empty; planner re-ran acceptance: ok"}
+{"leaf": "U-05", "attempt": 1, "model": "sonnet", "status": "done", "tokens": 22134, "wave": 3}
+{"leaf": "T-14", "attempt": 1, "model": "sonnet", "status": "done", "tokens": 33846, "wave": 3}
+{"leaf": "T-12", "attempt": 1, "model": "sonnet", "status": "done", "tokens": 34577, "wave": 3}
+{"leaf": "T-17", "attempt": 1, "model": "sonnet", "status": "done", "tokens": 45497, "wave": 3}
+{"leaf": "T-16", "attempt": 1, "model": "sonnet", "status": "done", "tokens": 47117, "wave": 3}
+{"leaf": "U-03", "attempt": 1, "model": "sonnet", "status": "done", "wave": 3}
