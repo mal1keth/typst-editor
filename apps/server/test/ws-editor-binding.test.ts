@@ -153,8 +153,10 @@ interface CMModules {
 const WEB = fileURLToPath(new URL("../../web/", import.meta.url));
 const CLIENT_MODULE = WEB + "src/lib/collaboration/yjs-setup.ts";
 const BINDING_MODULE = WEB + "src/lib/collaboration/editor-binding.ts";
+const EXTENSIONS_MODULE = WEB + "src/components/Editor/editorExtensions.ts";
 let client: ClientModule;
 let binding: BindingModule;
+let editorExtensions: (opts: { readOnly: boolean }) => unknown[];
 let cm: CMModules;
 
 let ownerId: string;
@@ -320,10 +322,8 @@ function openEditor(
   const view = new cm.EditorView({
     state: cm.EditorState.create({
       doc: opts.initial ?? INITIAL,
-      extensions: [
-        binding.collabEditorExtension(),
-        ...(opts.readOnly ? [cm.EditorState.readOnly.of(true), cm.EditorView.editable.of(false)] : []),
-      ],
+      // The app's own extension list: the Typst language is loaded.
+      extensions: editorExtensions({ readOnly: opts.readOnly ?? false }),
     }),
     parent: document.body,
   });
@@ -403,6 +403,8 @@ beforeAll(async () => {
   };
   client = (await import(/* @vite-ignore */ CLIENT_MODULE)) as ClientModule;
   binding = (await import(/* @vite-ignore */ BINDING_MODULE)) as BindingModule;
+  editorExtensions = ((await import(/* @vite-ignore */ EXTENSIONS_MODULE)) as { editorExtensions: typeof editorExtensions })
+    .editorExtensions;
 });
 
 afterEach(async () => {
@@ -458,22 +460,96 @@ describe("the editor bound to the shared text", () => {
     expect(disk(projectId)).toBe(list[0].text());
   }, 60_000);
 
-  it("a file with CRLF line endings stays aligned", async () => {
+  it("a file with CRLF line endings reads and saves with \\n", async () => {
     const crlf = "l1\r\nl2\r\nl3\r\n";
+    const lf = "l1\nl2\nl3\n";
     const projectId = await createProject(ownerId, { [FILE]: crlf });
-    const { list } = await startAndSync(projectId, FAST, { initial: crlf }, { initial: crlf });
+    const { list } = await startAndSync(projectId, FAST, { initial: lf }, { initial: lf });
     const [a, b] = list;
-    expect(texts(list)).toEqual(texts(list).map(() => ({ editor: crlf, ytext: crlf })));
+    expect(texts(list)).toEqual(texts(list).map(() => ({ editor: lf, ytext: lf })));
 
+    a.type(a.text().indexOf("\n"), "Y");
     a.type(a.text().indexOf("l2"), "X");
-    await until(() => b.text() === "l1\r\nXl2\r\nl3\r\n", "B shows A's edit");
-    b.type(b.text().indexOf("\r\n", b.text().indexOf("l3")), "Y");
+    await until(() => b.text() === "l1Y\nXl2\nl3\n", "B shows A's edits");
+    b.del(b.text().indexOf("l2") + 2, b.text().indexOf("l2") + 3);
 
-    const expected = "l1\r\nXl2\r\nl3Y\r\n";
+    const expected = "l1Y\nXl2l3\n";
     await until(() => converged(list) && disk(projectId) === expected, "convergence and disk", 8000);
     expect(texts(list)).toEqual(texts(list).map(() => ({ editor: expected, ytext: expected })));
     expect(disk(projectId)).toBe(expected);
+    for (const t of [...texts(list).flatMap((x) => [x.editor, x.ytext]), disk(projectId)]) expect(t).not.toContain("\r");
   }, 30_000);
+
+  it("a stream of multi-change edits converges without errors", async () => {
+    const projectId = await createProject(ownerId, { [FILE]: INITIAL });
+    const { list } = await startAndSync(projectId, FAST, {}, {});
+    const [a, b] = list;
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      messageDelayMs = 20;
+      const rand = lcg(4242);
+      for (let i = 0; i < 40; i++) {
+        const length = b.text().length;
+        const count = 2 + Math.floor(rand() * 2);
+        const positions = Array.from({ length: count }, () => Math.floor(rand() * (length + 1))).sort((x, y) => x - y);
+        const changes: Array<{ from: number; to?: number; insert?: string }> = [];
+        let end = -1;
+        for (const at of positions) {
+          if (at < end) continue;
+          if (at < length && rand() < 0.3) {
+            changes.push({ from: at, to: at + 1 });
+            end = at + 1;
+          } else {
+            const n = 1 + Math.floor(rand() * 3);
+            let letters = "";
+            for (let k = 0; k < n; k++) letters += String.fromCharCode(97 + Math.floor(rand() * 26));
+            changes.push({ from: at, insert: letters });
+            end = at;
+          }
+        }
+        b.view.dispatch({ changes, userEvent: "input.type" });
+        await sleep(Math.floor(rand() * 16));
+      }
+      await until(() => converged(list) && disk(projectId) === a.text(), "convergence and disk", 15_000);
+      expect(converged(list)).toBe(true);
+      expect(a.collab.ytext.toString()).toBe(a.text());
+      expect(disk(projectId)).toBe(a.text());
+      expect(error).not.toHaveBeenCalled();
+    } finally {
+      error.mockRestore();
+    }
+  }, 60_000);
+
+  it("a reconnect merges several separate offline edits", async () => {
+    const text = "Hello world, this is a test";
+    const projectId = await createProject(ownerId, { [FILE]: text });
+    const { list } = await startAndSync(projectId, FAST, { initial: text }, { initial: text });
+    const [a, b] = list;
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      holdNewSockets = true;
+      a.collab.ws!.terminate();
+      // A types at three separate places while away (right to left, so the offsets hold).
+      a.type(a.text().length, "<3>");
+      a.type(a.text().indexOf("this"), "<2>");
+      a.type(0, "<1>");
+      // B types at two other places.
+      b.type(b.text().indexOf("a test"), "[2]");
+      b.type(b.text().indexOf(","), "[1]");
+      await until(() => disk(projectId) === b.text() && b.text().includes("[1]") && b.text().includes("[2]"), "B saved");
+
+      holdNewSockets = false;
+      await sleep(100);
+      for (const s of TestSocket.all) s.release();
+      const expected = "<1>Hello world[1], <2>this is [2]a test<3>";
+      await until(() => converged(list) && disk(projectId) === expected, "convergence and disk", 15_000);
+      expect(texts(list)).toEqual(texts(list).map(() => ({ editor: expected, ytext: expected })));
+      expect(disk(projectId)).toBe(expected);
+      expect(error).not.toHaveBeenCalled();
+    } finally {
+      error.mockRestore();
+    }
+  }, 60_000);
 
   it("a remote edit before the cursor keeps the cursor on the same character", async () => {
     const projectId = await createProject(ownerId, { [FILE]: INITIAL });
@@ -597,6 +673,34 @@ describe("the editor bound to the shared text", () => {
     expect(a.text()).toBe("Changed elsewhere!");
   }, 60_000);
 
+  it("the server's text wins after a restart with a two-hunk difference", async () => {
+    const projectId = await createProject(ownerId, { [FILE]: INITIAL });
+    const { r, list } = await startAndSync(projectId, FAST, {});
+    const [a] = list;
+    const view = a.view;
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const before = a.collab.ws;
+      await crash(r);
+      const changed = "Oh, Hello world and more";
+      writeProjectFile(projectId, FILE, changed);
+      await startServer(r.port, FAST);
+      await until(() => !!a.collab.ws && a.collab.ws !== before && a.collab.ws.log.includes("handled:sync"), "resync", RECONNECT_WAIT_MS);
+      await settle(() => a.text() === changed);
+      expect(a.view).toBe(view);
+      expect(a.text()).toBe(changed);
+      expect(a.collab.ytext.toString()).toBe(changed);
+
+      a.type(changed.length, "!");
+      await settle(() => disk(projectId) === changed + "!");
+      expect(disk(projectId)).toBe(changed + "!");
+      expect(a.text()).toBe(changed + "!");
+      expect(error).not.toHaveBeenCalled();
+    } finally {
+      error.mockRestore();
+    }
+  }, 60_000);
+
   it("typing before the first sync is kept once", async () => {
     const projectId = await createProject(ownerId, { [FILE]: INITIAL });
     await startServer(0, FAST);
@@ -604,17 +708,17 @@ describe("the editor bound to the shared text", () => {
     const a = openEditor(projectId, { initial: INITIAL });
     await until(() => !!a.collab.ws, "socket");
     holdNewSockets = false;
-    a.type(11, "!");
+    a.type(6, "big ");
     expect(a.synced()).toBe(false);
     await sleep(100);
     a.collab.ws!.release();
     await until(() => a.synced(), "sync");
 
-    await until(() => a.text() === "Hello world!" && a.collab.ytext.toString() === "Hello world!", "text", 5000);
-    await until(() => disk(projectId) === "Hello world!", "disk", 5000);
-    expect(a.text()).toBe("Hello world!");
-    expect(a.collab.ytext.toString()).toBe("Hello world!");
-    expect(disk(projectId)).toBe("Hello world!");
+    await until(() => a.text() === "Hello big world" && a.collab.ytext.toString() === "Hello big world", "text", 5000);
+    await until(() => disk(projectId) === "Hello big world", "disk", 5000);
+    expect(a.text()).toBe("Hello big world");
+    expect(a.collab.ytext.toString()).toBe("Hello big world");
+    expect(disk(projectId)).toBe("Hello big world");
   }, 30_000);
 
   it("reconnecting to the same document keeps the editor and its cursor", async () => {
