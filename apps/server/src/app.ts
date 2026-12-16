@@ -1,6 +1,6 @@
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
-import { Hono, type MiddlewareHandler } from "hono";
+import { Hono, type Context, type MiddlewareHandler } from "hono";
 import { cors } from "hono/cors";
 import { logger } from "hono/logger";
 import { bodyLimit } from "hono/body-limit";
@@ -96,6 +96,8 @@ export function pageMetaHandler(indexHtmlPath: string): MiddlewareHandler {
         return next();
       }
     }
+    // index.html must be revalidated on every visit: it names the hashed assets.
+    c.header("Cache-Control", "no-cache");
     return c.html(injectMeta(indexHtml, meta));
   };
 }
@@ -111,9 +113,42 @@ export function setupStaticServing(webDist = "../web/dist") {
     app.get("/", pageMeta);
     app.get("/templates", pageMeta);
     app.get("/templates/*", pageMeta);
-    app.use("/*", serveStatic({ root: webDist }));
+    // Files under /assets/ are content-hashed by Vite, so they never change.
+    app.use("/assets/*", async (c, next) => {
+      await next();
+      if (c.res.status === 200 || c.res.status === 304) {
+        c.header("Cache-Control", "public, max-age=31536000, immutable");
+        // The body depends on Accept-Encoding (br/gz sibling or raw), so
+        // shared caches must key on it even when the raw file was served.
+        const vary = c.res.headers.get("Vary") ?? "";
+        if (!/(^|,)\s*(accept-encoding|\*)\s*(,|$)/i.test(vary)) {
+          c.header("Vary", "Accept-Encoding", { append: true });
+        }
+      } else if (c.res.status === 404) {
+        c.header("Cache-Control", "no-store");
+      }
+    });
+    // index.html (served for "/" by the directory lookup, and as the SPA
+    // fallback) is revalidated on every visit.
+    const onFound = (path: string, c: Context) => {
+      if (/(^|[\\/])index\.html(\.br|\.gz)?$/.test(path)) {
+        c.header("Cache-Control", "no-cache");
+      }
+    };
+    app.use("/*", serveStatic({ root: webDist, precompressed: true, onFound }));
+    // A missing hashed asset must be a real 404, not the SPA's index.html.
+    app.get("/assets", (c) => c.notFound());
+    app.get("/assets/*", (c) => c.notFound());
     // SPA fallback: serve index.html for non-API/WS routes
-    app.get("*", serveStatic({ root: webDist, path: "index.html" }));
+    app.get(
+      "*",
+      serveStatic({
+        root: webDist,
+        path: "index.html",
+        precompressed: true,
+        onFound,
+      })
+    );
   }
 }
 
