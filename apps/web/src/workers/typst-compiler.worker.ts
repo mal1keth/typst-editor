@@ -11,6 +11,7 @@ import {
 import type { WorkerPerf, WorkerResource } from "@/lib/perf";
 
 let compiler: TypstCompiler | null = null;
+let compilerInit: Promise<TypstCompiler> | null = null;
 let currentVersion: string | null = null;
 let mounted = false;
 
@@ -169,6 +170,14 @@ function loadBundledFonts(fonts: Promise<Uint8Array[]>): initOptions.BeforeBuild
 
 async function ensureCompiler(version: string, perf: PerfLog | null): Promise<TypstCompiler> {
   if (compiler && currentVersion === version) return compiler;
+  if (compilerInit && currentVersion === version) {
+    const wait = perf?.begin("tp:worker:init");
+    try {
+      return await compilerInit;
+    } finally {
+      wait?.end();
+    }
+  }
   const init = perf?.begin("tp:worker:init");
 
   // Version changed or first init — create fresh
@@ -176,30 +185,38 @@ async function ensureCompiler(version: string, perf: PerfLog | null): Promise<Ty
   mounted = false;
   currentVersion = version;
 
-  const accessModel = new MemoryAccessModel();
-  const packageRegistry = new FetchPackageRegistry(accessModel);
+  const initPromise: Promise<TypstCompiler> = (async () => {
+    const accessModel = new MemoryAccessModel();
+    const packageRegistry = new FetchPackageRegistry(accessModel);
 
-  // Font downloads start here, in parallel with the wasm fetch in c.init().
-  const defaultFontFetcher = prefetchDefaultFonts();
-  const bundledFonts = fetchBundledFonts();
+    // Font downloads start here, in parallel with the wasm fetch in c.init().
+    const defaultFontFetcher = prefetchDefaultFonts();
+    const bundledFonts = fetchBundledFonts();
 
-  const c = createTypstCompiler();
-  await c.init({
-    getModule: () => wasmUrl(version, "typst-ts-web-compiler"),
-    beforeBuild: [
-      initOptions.withAccessModel(accessModel),
-      initOptions.withPackageRegistry(packageRegistry),
-      // Naming `assets` here stops typst.ts appending its own default font
-      // loader, so the defaults load once, through the prefetcher.
-      timedStep(perf, "tp:worker:fonts-default",
-        initOptions.loadFonts([], { assets: DEFAULT_FONT_ASSETS, fetcher: defaultFontFetcher })),
-      timedStep(perf, "tp:worker:fonts-bundled", loadBundledFonts(bundledFonts)),
-    ],
-  });
+    const c = createTypstCompiler();
+    await c.init({
+      getModule: () => wasmUrl(version, "typst-ts-web-compiler"),
+      beforeBuild: [
+        initOptions.withAccessModel(accessModel),
+        initOptions.withPackageRegistry(packageRegistry),
+        // Naming `assets` here stops typst.ts appending its own default font
+        // loader, so the defaults load once, through the prefetcher.
+        timedStep(perf, "tp:worker:fonts-default",
+          initOptions.loadFonts([], { assets: DEFAULT_FONT_ASSETS, fetcher: defaultFontFetcher })),
+        timedStep(perf, "tp:worker:fonts-bundled", loadBundledFonts(bundledFonts)),
+      ],
+    });
 
-  compiler = c;
-  init?.end();
-  return c;
+    compiler = c;
+    init?.end();
+    return c;
+  })();
+  compilerInit = initPromise;
+  try {
+    return await initPromise;
+  } finally {
+    if (compilerInit === initPromise) compilerInit = null;
+  }
 }
 
 /** Decode a base64 string to Uint8Array using fetch (much faster than atob loop). */
@@ -360,9 +377,12 @@ self.onmessage = async (e: MessageEvent) => {
         });
       }
 
+    } else if (msg.type === "init") {
+      await ensureCompiler(msg.version, perf);
     } else if (msg.type === "reset") {
       // Full reset — discard compiler instance
       compiler = null;
+      compilerInit = null;
       currentVersion = null;
       mounted = false;
       self.postMessage({ id: msg.id, type: "reset" });
