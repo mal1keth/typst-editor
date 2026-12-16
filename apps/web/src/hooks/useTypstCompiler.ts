@@ -73,6 +73,7 @@ interface WorkerReply {
   error?: string;
   kind?: "full" | "delta";
   generation?: number;
+  jumpSerial?: number;
   target?: JumpTarget | null;
   positions?: PreviewPosition[];
 }
@@ -214,7 +215,11 @@ export function useTypstCompiler(
     };
   }, []);
 
+  // Worker jump serial of the result committed to the preview (0: none); clicks send it.
+  const shownSerialRef = useRef(0);
+
   const replaceDoc = useCallback((next: RenderDoc | null) => {
+    if (next === null) shownSerialRef.current = 0;
     const prev = docRef.current;
     docRef.current = next;
     setDoc(next);
@@ -402,6 +407,7 @@ export function useTypstCompiler(
           trapRecoveriesRef.current = 0;
           const snap = live.snapshot(perf ? perf.artifactId(result.result) : ++localArtifactIds);
           replaceDoc(snap);
+          shownSerialRef.current = result.jumpSerial ?? 0;
           if (live !== liveRef.current) replaceLive(live); // closes the previous LiveDoc only now
           perf?.commit({ seq, pagesInfo, artifact: result.result, renderer: r, pages: snap.pages, full: result.kind === "full", doc: snap });
           const newPages = snap.pages;
@@ -502,20 +508,45 @@ export function useTypstCompiler(
 
   const jumpFromClick = useCallback(async (page: number, x: number, y: number): Promise<JumpTarget | null> => {
     try {
-      const r = await sendToWorker({ type: "jump-click", page, x, y }, 5000);
+      const r = await sendToWorker({ type: "jump-click", page, x, y, serial: shownSerialRef.current }, 5000);
       return r.target ?? null;
     } catch {
       return null;
     }
   }, []);
 
-  const locateCursor = useCallback(async (path: string, offset: number, text: string): Promise<PreviewPosition[]> => {
-    try {
-      const r = await sendToWorker({ type: "jump-cursor", path, offset, text }, 5000);
-      return r.positions ?? [];
-    } catch {
-      return [];
-    }
+  // At most one jump-cursor request in flight; a newer call replaces any queued one
+  // (superseded calls resolve []).
+  const cursorFlightRef = useRef<{
+    busy: boolean;
+    queued: { args: [string, number, string]; resolve: (p: PreviewPosition[]) => void } | null;
+  }>({ busy: false, queued: null });
+
+  const locateCursor = useCallback((path: string, offset: number, text: string): Promise<PreviewPosition[]> => {
+    const flight = cursorFlightRef.current;
+    return new Promise<PreviewPosition[]>((resolve) => {
+      const run = async (args: [string, number, string], done: (p: PreviewPosition[]) => void) => {
+        flight.busy = true;
+        let out: PreviewPosition[];
+        try {
+          const r = await sendToWorker({ type: "jump-cursor", path: args[0], offset: args[1], text: args[2] }, 5000);
+          out = r.positions ?? [];
+        } catch {
+          out = [];
+        }
+        done(out);
+        const next = flight.queued;
+        flight.queued = null;
+        if (next) void run(next.args, next.resolve);
+        else flight.busy = false;
+      };
+      if (!flight.busy) {
+        void run([path, offset, text], resolve);
+      } else {
+        flight.queued?.resolve([]);
+        flight.queued = { args: [path, offset, text], resolve };
+      }
+    });
   }, []);
 
   return {

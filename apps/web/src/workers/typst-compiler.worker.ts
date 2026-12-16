@@ -9,7 +9,7 @@ import {
   type TypstCompiler,
 } from "@myriaddreamin/typst.ts";
 import { compilerWasmUrl } from "@/lib/typst-wasm";
-import { mapOffset } from "@/lib/textMap";
+import { createJumpState, type RawJump } from "./jumpState";
 import type { WorkerPerf, WorkerResource } from "@/lib/perf";
 
 let compiler: TypstCompiler | null = null;
@@ -17,41 +17,12 @@ let compilerInit: Promise<TypstCompiler> | null = null;
 let currentVersion: string | null = null;
 let mounted = false;
 
-// Project text by path (no leading "/"), and the snapshot of it that the last
-// successful compile used: jump offsets refer to `compiled`.
-const sources = new Map<string, string>();
-let compiled = new Map<string, string>();
-
-type RawJump = {
-  jump_from_click(page: number, x: number, y: number): unknown;
-  jump_from_cursor(path: string, offset: number): unknown;
-  clear_jump(): void;
-};
+const jump = createJumpState();
 
 /** The raw wasm TypstCompiler behind the typst.ts driver, if it has the jump API. */
 function rawCompiler(c: TypstCompiler | null): RawJump | null {
   const raw = (c as unknown as { compiler?: Partial<RawJump> } | null)?.compiler;
   return raw && typeof raw.jump_from_click === "function" ? (raw as RawJump) : null;
-}
-
-function stripBom(text: string): string {
-  return text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
-}
-
-function sameSources(a: Map<string, string>, b: Map<string, string>): boolean {
-  if (a.size !== b.size) return false;
-  for (const [path, text] of a) if (b.get(path) !== text) return false;
-  return true;
-}
-
-function clearJump(c: TypstCompiler | null) {
-  compiled = new Map();
-  try {
-    const raw = (c as unknown as { compiler?: Partial<RawJump> } | null)?.compiler;
-    raw?.clear_jump?.();
-  } catch {
-    // jump state is best-effort
-  }
 }
 
 type IncrementalServer = Parameters<Parameters<TypstCompiler["withIncrementalServer"]>[0]>[0];
@@ -350,8 +321,7 @@ async function doMount(
     }
   }
 
-  sources.clear();
-  clearJump(c);
+  jump.mount(rawCompiler(c));
   const vfsAdd = perf?.begin("tp:worker:vfs-add");
   if (data) {
     // Deduplicate paths — last occurrence wins (guards against server dupes)
@@ -372,7 +342,7 @@ async function doMount(
         c.mapShadow(vfsPath, bytes);
       } else {
         c.addSource(vfsPath, file.content);
-        sources.set(file.path, stripBom(file.content));
+        jump.setSource(file.path, file.content);
       }
     }
   }
@@ -414,7 +384,7 @@ async function handleMessage(e: MessageEvent) {
       if (!justMounted && msg.activeFilePath && msg.activeFileContent !== null) {
         const addSource = perf?.begin("tp:worker:add-source");
         c.addSource("/" + msg.activeFilePath, msg.activeFileContent);
-        sources.set(msg.activeFilePath, stripBom(msg.activeFileContent));
+        jump.setSource(msg.activeFilePath, msg.activeFileContent);
         addSource?.end();
       }
 
@@ -445,7 +415,7 @@ async function handleMessage(e: MessageEvent) {
         if (compileResult.result) {
           // A PDF compile does not refresh the jump state: if the sources moved on since the
           // preview compile, clicks must do nothing until the next preview compile.
-          if (!sameSources(sources, compiled)) clearJump(c);
+          jump.pdfOk(rawCompiler(c));
           const result = new Uint8Array(compileResult.result);
           self.postMessage(
             { id: msg.id, type: "compiled", success: true, result, diagnostics: compileResult.diagnostics ?? [], ...(perf && { perf: perf.report() }) },
@@ -482,11 +452,11 @@ async function handleMessage(e: MessageEvent) {
 
         if (compileResult.result) {
           inc.fresh = false;
-          compiled = new Map(sources);
+          const jumpSerial = jump.compileOk();
           const out = compileResult.result as Uint8Array;
           const result = out.byteOffset === 0 && out.byteLength === out.buffer.byteLength ? out : new Uint8Array(out);
           self.postMessage(
-            { id: msg.id, type: "compiled", success: true, result, kind, generation: inc.generation, diagnostics: [], ...(perf && { perf: perf.report() }) },
+            { id: msg.id, type: "compiled", success: true, result, kind, generation: inc.generation, jumpSerial, diagnostics: [], ...(perf && { perf: perf.report() }) },
             [result.buffer]
           );
         } else {
@@ -499,46 +469,17 @@ async function handleMessage(e: MessageEvent) {
       }
 
     } else if (msg.type === "jump-click") {
-      let target: unknown = null;
-      try {
-        const raw = rawCompiler(compiler);
-        const r = raw?.jump_from_click(msg.page, msg.x, msg.y) as
-          | { kind: string; package?: string | null; path?: string; offset?: number; url?: string; page?: number; x?: number; y?: number }
-          | undefined
-          | null;
-        if (r?.kind === "file" && typeof r.path === "string" && typeof r.offset === "number") {
-          const path = r.path.replace(/^\/+/, "");
-          const text = compiled.get(path);
-          if (r.package == null && text !== undefined) target = { kind: "file", path, offset: r.offset, compiledText: text };
-        } else if (r?.kind === "url" && typeof r.url === "string") {
-          target = { kind: "url", url: r.url };
-        } else if (r?.kind === "position") {
-          target = { kind: "position", page: r.page, x: r.x, y: r.y };
-        }
-      } catch {
-        target = null;
-      }
+      const target = jump.click(rawCompiler(compiler), msg.id, msg.serial, msg.page, msg.x, msg.y);
       self.postMessage({ id: msg.id, type: "jumped", target });
     } else if (msg.type === "jump-cursor") {
-      let positions: unknown[] = [];
-      try {
-        const raw = rawCompiler(compiler);
-        const text = compiled.get(msg.path);
-        if (raw && text !== undefined) {
-          const o = mapOffset(msg.text, text, msg.offset);
-          const r = raw.jump_from_cursor(msg.path, o);
-          positions = Array.isArray(r) ? r : [];
-        }
-      } catch {
-        positions = [];
-      }
+      const positions = jump.cursor(rawCompiler(compiler), msg.id, msg.path, msg.offset, msg.text);
       self.postMessage({ id: msg.id, type: "located", positions });
     } else if (msg.type === "init") {
       await ensureCompiler(msg.version, perf);
     } else if (msg.type === "reset") {
       // Full reset — discard compiler instance
       dropIncr();
-      clearJump(compiler);
+      jump.reset(rawCompiler(compiler));
       compiler = null;
       compilerInit = null;
       currentVersion = null;
@@ -547,6 +488,7 @@ async function handleMessage(e: MessageEvent) {
     }
   } catch (caught) {
     dropIncr();
+    if (msg.type === "compile") jump.compileFailed(rawCompiler(compiler));
     // WASM exceptions may contain raw Rust Debug output like:
     // [SourceDiagnostic { severity: Error, ... message: "...", ... }]
     // Extract human-readable messages from that format.
@@ -563,5 +505,8 @@ async function handleMessage(e: MessageEvent) {
 // Messages are handled one at a time, in arrival order.
 let chain: Promise<void> = Promise.resolve();
 self.onmessage = (e: MessageEvent) => {
+  // Record the newest jump ids synchronously so older queued ones are answered without wasm calls.
+  if (e.data?.type === "jump-click") jump.noteClick(e.data.id);
+  else if (e.data?.type === "jump-cursor") jump.noteCursor(e.data.id);
   chain = chain.then(() => handleMessage(e)).catch(() => {});
 };
