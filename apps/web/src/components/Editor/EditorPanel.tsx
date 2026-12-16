@@ -50,6 +50,7 @@ export const EditorPanel = memo(function EditorPanel({ initialContent, onChange,
   const onCursorRef = useRef(onCursorActivity);
   onCursorRef.current = onCursorActivity;
   const userActivityRef = useRef<() => void>(() => {});
+  const arrivedRef = useRef<{ seq: number; at: number } | null>(null);
   const onUnmergedRef = useRef(onUnmergedEdits);
   onUnmergedRef.current = onUnmergedEdits;
 
@@ -69,13 +70,12 @@ export const EditorPanel = memo(function EditorPanel({ initialContent, onChange,
             }
             if (
               u.selectionSet &&
-              onCursorRef.current &&
               u.transactions.some((t) => t.isUserEvent("select")) &&
               !u.transactions.some((t) => t.annotation(jumpAnnotation))
             ) {
               userActivityRef.current();
               const v = u.view;
-              onCursorRef.current(u.state.selection.main.head, () => v.state.doc.toString());
+              onCursorRef.current?.(u.state.selection.main.head, () => v.state.doc.toString());
             }
           },
         }),
@@ -136,7 +136,11 @@ export const EditorPanel = memo(function EditorPanel({ initialContent, onChange,
       if (userActivityRef.current === cancel) userActivityRef.current = () => {};
     };
     // Any local edit or select event cancels the pending jump.
-    const cancel = () => cleanup();
+    const cancel = () => {
+      if (done) return;
+      cleanup();
+      onJumpAppliedRef.current?.(jumpTo.seq); // drop it so a later collab change cannot revive it
+    };
     const apply = () => {
       if (done || viewRef.current !== view) return;
       cleanup();
@@ -150,8 +154,9 @@ export const EditorPanel = memo(function EditorPanel({ initialContent, onChange,
       onJumpAppliedRef.current?.(jumpTo.seq);
     };
     userActivityRef.current = cancel;
-    // Offline or slow sockets still get the jump.
-    timer = setTimeout(apply, 2000);
+    // Offline or slow sockets still get the jump, 2000 ms after it arrived (not after each re-run).
+    if (arrivedRef.current?.seq !== jumpTo.seq) arrivedRef.current = { seq: jumpTo.seq, at: Date.now() };
+    timer = setTimeout(apply, Math.max(0, arrivedRef.current.at + 2000 - Date.now()));
     if (!collab) {
       if (!collabExpected) apply();
     } else {
