@@ -283,6 +283,20 @@ const cases: Case[] = [
   { name: "italic on two bullets", input: "‹- a\n- b›", cmd: italic, expect: "compiles" },
   { name: "bold on a heading line", input: "‹= Intro›", cmd: bold, expect: "compiles" },
   { name: "bold on a term line", input: "‹/ Term: def›", cmd: bold, expect: "compiles" },
+
+  // D-044: real failures from the first fuzz run.
+  { name: "subscript keeps the ; after a word", input: "= नमस्ते‸snake_case_word;", cmd: subscript, expect: "either" },
+  { name: "italic in an @ref is refused", input: FIGURE + "see @bo‸x here", cmd: italic, expect: "refused" },
+  {
+    name: "insertReference over part of #emph[e]; is refused",
+    input: FIGURE + "a #em‹ph[e];› b",
+    cmd: ref("box"),
+    expect: "refused",
+  },
+  { name: "math on snake_case_word is refused", input: ", snake_case‸_word", cmd: math, expect: "refused" },
+  { name: "math on foo_bar is refused", input: "typst foo‸_bar usr", cmd: math, expect: "refused" },
+  { name: "math on x wraps", input: "a ‸x b", cmd: math, expect: "compiles" },
+  { name: "bold splitting a grapheme is refused", input: "नमस्त‹े›", cmd: bold, expect: "refused" },
 ];
 
 describe("format commands compile with the real Typst compiler (D-036)", () => {

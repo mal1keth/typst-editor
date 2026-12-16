@@ -4,8 +4,8 @@ import type { Leaf, TNode } from "./typstSyntax";
 /**
  * D-041: the validator. A candidate edit is valid only when the real Typst
  * syntax tree (D-038) of the text after it shows no new errors or comments,
- * produces the expected wrapper or line kinds, and leaves every node outside
- * the edit with the same text, kind and path.
+ * produces the expected wrapper or line kinds, and leaves every character
+ * outside the edit in a leaf of the same kind and path (D-044).
  */
 
 /** An edit's span in `before` and the same span in `after`. */
@@ -117,6 +117,16 @@ function lowerBound(list: Leaf[], pos: number): number {
     else hi = mid;
   }
   return lo;
+}
+
+/** The non-empty leaf that contains the character at pos. */
+function leafAt(list: Leaf[], pos: number): Leaf | null {
+  for (let i = lowerBound(list, pos + 1); i < list.length; i++) {
+    const l = list[i]!;
+    if (l.from > pos) return null;
+    if (l.from < l.to) return l;
+  }
+  return null;
 }
 
 /** Typst merges plain text and the spaces in it into one Text leaf. */
@@ -270,6 +280,13 @@ export function validateEdit(before: string, after: string, info: EditInfo): Val
     if (e.type === "wrap") {
       const problem = checkWrap(after, afterRoot, e);
       if (problem) return fail(problem);
+      // D-044(c): multi-letter identifiers are variables, unknown at compile time.
+      if (e.form === "markup" && e.node === "Equation") {
+        const long = leavesAfter.find(
+          (l) => l.kind === "MathIdent" && l.from >= e.wrapFrom && l.to <= e.wrapTo && [...after.slice(l.from, l.to)].length !== 1,
+        );
+        if (long) return fail(`maths identifier "${after.slice(long.from, long.to)}" is not one character`);
+      }
       // Markup that stays markup (strong, emph, function content) keeps its
       // structure: list, heading and other markers inside the selection must
       // not turn into text (M-3). Math and raw change it by design.
@@ -301,15 +318,16 @@ export function validateEdit(before: string, after: string, info: EditInfo): Val
     }
   }
 
-  // (d) Text outside the edit keeps its meaning.
+  // D-044(a): every character outside the edit keeps its leaf kind and path.
+  const inside = (c: number) => info.parts.some((p) => p.span.beforeFrom <= c && c < p.span.beforeTo);
   for (const l of leavesBefore) {
     if (l.from === l.to) continue; // an empty node carries no text
-    const outside = info.parts.every((p) => l.to <= p.span.beforeFrom || l.from >= p.span.beforeTo);
-    if (!outside) continue;
-    const from = mapOutside(l.from, info.parts);
-    const to = from + (l.to - l.from);
-    if (!hasLeaf(leavesAfter, from, to, l.kind, l.path)) {
-      return fail(`text outside the edit changed meaning at ${l.from}`);
+    for (let c = l.from; c < l.to; c++) {
+      if (inside(c)) continue;
+      const a = leafAt(leavesAfter, mapOutside(c, info.parts));
+      if (!a || !sameKind(l.kind, a.kind) || l.path !== a.path) {
+        return fail(`text outside the edit changed meaning at ${c}`);
+      }
     }
   }
   return { ok: true };
