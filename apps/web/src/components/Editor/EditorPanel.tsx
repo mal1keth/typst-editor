@@ -26,6 +26,8 @@ interface EditorPanelProps {
   /** Move the cursor to this offset of the text the preview was compiled from. */
   jumpTo?: { offset: number; compiledText: string; seq: number } | null;
   onJumpApplied?: (seq: number) => void;
+  /** The user moved the cursor (click or keys, not typing or a jump). */
+  onCursorActivity?: (offset: number, text: string) => void;
 }
 
 // React.memo prevents this component from re-rendering when parent state
@@ -33,7 +35,7 @@ interface EditorPanelProps {
 // when initialContent, onChange identity or collab changes. Since onChange uses the
 // onChangeRef pattern, it stays stable — so the editor is fully isolated
 // from compilation/preview updates.
-export const EditorPanel = memo(function EditorPanel({ initialContent, onChange, onSyncLost, onUnmergedEdits, readOnly = false, collab, handleRef, jumpTo, onJumpApplied }: EditorPanelProps) {
+export const EditorPanel = memo(function EditorPanel({ initialContent, onChange, onSyncLost, onUnmergedEdits, readOnly = false, collab, handleRef, jumpTo, onJumpApplied, onCursorActivity }: EditorPanelProps) {
   const containerRef = useRef<HTMLDivElement>(null);
   const viewRef = useRef<EditorView | null>(null);
   const bindingRef = useRef<EditorBinding | null>(null);
@@ -43,6 +45,8 @@ export const EditorPanel = memo(function EditorPanel({ initialContent, onChange,
   onSyncLostRef.current = onSyncLost;
   const onJumpAppliedRef = useRef(onJumpApplied);
   onJumpAppliedRef.current = onJumpApplied;
+  const onCursorRef = useRef(onCursorActivity);
+  onCursorRef.current = onCursorActivity;
   const onUnmergedRef = useRef(onUnmergedEdits);
   onUnmergedRef.current = onUnmergedEdits;
 
@@ -56,6 +60,14 @@ export const EditorPanel = memo(function EditorPanel({ initialContent, onChange,
           readOnly,
           onUpdate: (u) => {
             if (u.docChanged) onChangeRef.current(u.state.doc.toString(), isLocalUpdate(u));
+            if (
+              u.selectionSet &&
+              onCursorRef.current &&
+              u.transactions.some((t) => t.isUserEvent("select")) &&
+              !u.transactions.some((t) => t.annotation(jumpAnnotation))
+            ) {
+              onCursorRef.current(u.state.selection.main.head, u.state.doc.toString());
+            }
           },
         }),
         jumpHighlight(),

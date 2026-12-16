@@ -4,7 +4,8 @@ import type { PageInfo } from "@myriaddreamin/typst.ts/dist/esm/internal.types.m
 import { perf, type PerfSpan } from "@/lib/perf";
 import type { RenderDoc } from "@/lib/render-doc";
 import { cacheByteCap, runEviction, scaleFor, shouldAttach, staleToClear } from "@/lib/page-cache";
-import { clientToPagePoint, type PagePoint } from "./previewPoint";
+import { clientToPagePoint, pagePointToContent, type PagePoint } from "./previewPoint";
+import { JumpMarker } from "./JumpMarker";
 import { clampZoom, gestureZoom, pointToKeep, scrollToKeep, stepZoomPreset, wheelDeltaPixels, wheelZoomFactor, type KeptPoint } from "./zoom";
 
 interface PreviewPanelProps {
@@ -14,6 +15,8 @@ interface PreviewPanelProps {
   doc: RenderDoc | null;
   /** A plain click on a page (Typst pt from the page's top-left). */
   onPageClick?: (p: PagePoint) => void;
+  /** Scroll this point (Typst pt on a page) into view and mark it; a new seq reveals again. */
+  reveal?: { page: number; x: number; y: number; seq: number } | null;
 }
 
 const PIXEL_PER_PT = 2;
@@ -36,6 +39,7 @@ export const PreviewPanel = memo(function PreviewPanel({
   pages,
   doc,
   onPageClick,
+  reveal,
 }: PreviewPanelProps) {
   const sectionRef = useRef<HTMLElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
@@ -58,6 +62,10 @@ export const PreviewPanel = memo(function PreviewPanel({
 
   // Refs to page container divs
   const pageRefsMap = useRef<Map<number, HTMLDivElement>>(new Map());
+  // The jump marker is a plain DOM node in a page div (page redraws wipe the div, so it is re-appended).
+  const markerRef = useRef<JumpMarker | null>(null);
+  if (markerRef.current === null) markerRef.current = new JumpMarker();
+  useEffect(() => () => markerRef.current?.drop(), []);
 
   // Track container width
   useEffect(() => {
@@ -214,6 +222,7 @@ export const PreviewPanel = memo(function PreviewPanel({
         for (const c of div.querySelectorAll("canvas")) { c.width = 0; c.height = 0; }
         if (perf && div.firstChild) perf.mark("tp:page-cleared", { page: idx });
         div.innerHTML = "";
+        markerRef.current?.ensureLast();
       }
       drawn.delete(idx);
     };
@@ -306,6 +315,7 @@ export const PreviewPanel = memo(function PreviewPanel({
         div.innerHTML = "";
         div.style.backgroundColor = "#ffffff";
         div.appendChild(wrapper);
+        markerRef.current?.ensureLast();
         drawn.set(idx, { artifactId, bytes: cw * ch * 4, lastSeen: performance.now(), width: cw, height: ch });
         perf?.mark("tp:page-attached", { page: idx, artifactId });
         evict();
@@ -398,6 +408,7 @@ export const PreviewPanel = memo(function PreviewPanel({
           observerRef.current?.observe(el);
         } else {
           if (prev) {
+            if (markerRef.current?.hostIs(prev)) markerRef.current.drop();
             observerRef.current?.unobserve(prev);
             for (const c of prev.querySelectorAll("canvas")) { c.width = 0; c.height = 0; }
           }
@@ -410,6 +421,33 @@ export const PreviewPanel = memo(function PreviewPanel({
     }
     return cb;
   }, []);
+
+  // Reveal: scroll the point into view if needed, then mark it.
+  const revealedSeqRef = useRef<number | null>(null);
+  useEffect(() => {
+    if (!reveal || revealedSeqRef.current === reveal.seq) return;
+    const el = scrollRef.current;
+    const host = pageRefsMap.current.get(reveal.page);
+    if (!el || !host || containerWidth <= 0) return;
+    const pt = pagePointToContent({
+      page: reveal.page, x: reveal.x, y: reveal.y,
+      pages, layout: pageLayout, padding: PADDING, containerWidth, pixelPerPt: PIXEL_PER_PT,
+    });
+    if (!pt) return;
+    revealedSeqRef.current = reveal.seq;
+    const z = zoomRef.current;
+    const px = pt.left * z;
+    const py = pt.top * z;
+    const margin = 48;
+    if (py < el.scrollTop + margin || py > el.scrollTop + el.clientHeight - margin) {
+      el.scrollTop = Math.max(0, py - el.clientHeight * 0.35);
+    }
+    if (px < el.scrollLeft + margin || px > el.scrollLeft + el.clientWidth - margin) {
+      el.scrollLeft = Math.max(0, px - el.clientWidth * 0.35);
+    }
+    markerRef.current?.show({ page: reveal.page, x: reveal.x, y: reveal.y }, host);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [reveal]);
 
   // Auto-hide overlays after 3s of no scrolling
   const [overlaysVisible, setOverlaysVisible] = useState(true);
@@ -635,7 +673,8 @@ export const PreviewPanel = memo(function PreviewPanel({
                     // The page stays white in both modes, edged by a 1 px hairline.
                     backgroundColor: "#ffffff",
                     boxShadow: "0 0 0 1px var(--hairline)",
-                  }}
+                    "--pt": `${PIXEL_PER_PT * scale}px`,
+                  } as React.CSSProperties}
                 />
               </div>
             );
