@@ -60,7 +60,7 @@ const TRIGGER = "gap-0.5 pl-2 pr-1.5 aria-expanded:bg-ink/[.08] aria-expanded:te
 const GROUP =
   "flex h-7 shrink-0 items-stretch divide-x divide-hairline rounded-control border border-hairline bg-surface pointer-coarse:h-[46px]";
 const PANEL =
-  "fixed z-50 min-w-44 max-w-72 max-h-80 overflow-y-auto overscroll-contain rounded-card border border-raised-edge bg-raised p-1 shadow-raised";
+  "fixed z-50 w-max min-w-44 max-w-72 max-h-80 overflow-y-auto overscroll-contain rounded-card border border-raised-edge bg-raised p-1 shadow-raised";
 const ITEM =
   "flex h-8 w-full items-center justify-between gap-6 rounded-control px-2.5 text-left text-[13px] text-ink hover:bg-ink/[.06] focus-visible:bg-ink/[.06] focus-visible:outline-offset-[-2px] pointer-coarse:h-11";
 const SWATCH_BTN =
@@ -221,7 +221,7 @@ function Menu({ label, trigger, panelRef: ref, describedBy, onClose, focusEditor
       aria-label={label}
       aria-describedby={describedBy}
       className={PANEL}
-      style={{ left: initial.left, top: initial.top }}
+      style={{ left: initial.left, top: initial.top, maxWidth: "calc(100vw - 16px)" }}
       onMouseDown={(e) => e.preventDefault()}
       onKeyDown={onKeyDown}
       onBlur={onBlur}
