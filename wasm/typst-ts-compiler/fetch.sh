@@ -16,20 +16,14 @@ OUT="$(abs_path "${TYPST_COMPILER_OUT_DIR:-$ROOT/wasm/dist/typst-ts-web-compiler
 refuse_protected TYPST_COMPILER_OUT_DIR "$OUT" "$ROOT" "$PWD" "$(abs_path "$HOME")" || exit 1
 replaceable_dir TYPST_COMPILER_OUT_DIR "$OUT" || exit 1
 
-tag="" asset="" url="" sha256=""
 if [ ! -f "$RELEASE_FILE" ]; then
   echo "fetch.sh: pin file $RELEASE_FILE not found" >&2
   exit 2
 fi
-# Parse key=value lines (no sourcing of arbitrary code).
-while IFS='=' read -r k v || [ -n "$k" ]; do
-  case "$k" in
-    tag) tag="$v" ;;
-    asset) asset="$v" ;;
-    url) url="$v" ;;
-    sha256) sha256="$v" ;;
-  esac
-done < "$RELEASE_FILE"
+tag="$(kv_get "$RELEASE_FILE" tag)"
+asset="$(kv_get "$RELEASE_FILE" asset)"
+url="$(kv_get "$RELEASE_FILE" url)"
+sha256="$(kv_get "$RELEASE_FILE" sha256)"
 
 if [ -z "$sha256" ]; then
   echo "fetch.sh: no published release pinned (sha256 empty); build it with wasm/typst-ts-compiler/build.sh" >&2
@@ -49,12 +43,7 @@ if [ -z "$url" ]; then
   exit 2
 fi
 
-commit=""
-while IFS='=' read -r k v || [ -n "$k" ]; do
-  case "$k" in
-    commit) commit="$v" ;;
-  esac
-done < "$HERE/UPSTREAM"
+commit="$(kv_get "$HERE/UPSTREAM" commit)"
 if [ -z "$commit" ]; then
   echo "fetch.sh: UPSTREAM missing or incomplete" >&2
   exit 1
@@ -74,7 +63,7 @@ replaceable_dir TYPST_COMPILER_OUT_DIR "$OUT" || exit 1
 
 WORK="$(mktemp -d "$(dirname "$OUT")/.fetch.XXXXXX")"
 
-if ! curl -fsSL "$url" -o "$WORK/asset.tar.gz"; then
+if ! curl -fsSL --proto '=https,file' --connect-timeout 30 --max-time 900 --max-filesize 209715200 "$url" -o "$WORK/asset.tar.gz"; then
   echo "fetch.sh: download failed: $url" >&2
   exit 1
 fi
