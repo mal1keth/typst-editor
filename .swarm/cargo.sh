@@ -1,35 +1,37 @@
 #!/bin/bash
-# Every cargo command in this swarm goes through here (D-002):
+# Every cargo command in this swarm goes through here (D-002, D-042):
 #   bash .swarm/cargo.sh build | test | check | clippy ... [args]
 #   bash .swarm/cargo.sh both [args]   = build + test under one lock hold
 # - one machine-wide lock (shared with heavy.sh), so builds never overlap;
-# - one shared target dir for all worktrees, so dependencies compile once;
-# - after `build`, the binary is copied into this worktree, where the parity
-#   harness looks for it: rust-server/target/debug/typst-editor-server.
+# - each worktree builds into ITS OWN target dir, rust-server/target (where the
+#   parity harness finds the binary). The first time, it is seeded with an APFS
+#   copy-on-write clone of the shared warm dir, so dependencies are not rebuilt,
+#   and this crate's own artifacts are deleted from the clone, so a worktree can
+#   never pick up another worktree's compiled code (cargo hashes path packages by
+#   their path relative to the workspace, which is the same in every worktree).
 set -u
 root=$(git rev-parse --show-toplevel) || exit 1
-export CARGO_TARGET_DIR="$HOME/.cache/typst-editor/rust-target"
+shared="$HOME/.cache/typst-editor/rust-target"
+target="$root/rust-server/target"
+export CARGO_TARGET_DIR="$target"
 export CARGO_BUILD_JOBS=4
-mkdir -p "$CARGO_TARGET_DIR"
 sub=${1:-}
 inner() {
+  if [ ! -d "$target/debug/deps" ] && [ -d "$shared/debug/deps" ]; then
+    mkdir -p "$target"
+    cp -cR "$shared/debug" "$target/" 2>/dev/null || cp -R "$shared/debug" "$target/"
+    rm -rf "$target"/debug/deps/*typst_editor_server* \
+           "$target"/debug/.fingerprint/typst-editor-server-* \
+           "$target"/debug/incremental/typst_editor_server-* \
+           "$target"/debug/libtypst_editor_server.* \
+           "$target"/debug/typst-editor-server "$target"/debug/typst-editor-server.d
+  fi
   if [ "$sub" = both ]; then
-    # build + test under ONE lock hold (saves a second wait in the queue)
     shift
     cargo build "$@" --manifest-path "$root/rust-server/Cargo.toml" || return $?
     cargo test "$@" --manifest-path "$root/rust-server/Cargo.toml" || return $?
-    sub=build
-    set -- build "$@"
   else
     cargo "$@" --manifest-path "$root/rust-server/Cargo.toml" || return $?
   fi
-  if [ "$sub" = build ]; then
-    profile=debug
-    for a in "$@"; do [ "$a" = --release ] && profile=release; done
-    mkdir -p "$root/rust-server/target/$profile"
-    cp "$CARGO_TARGET_DIR/$profile/typst-editor-server" "$root/rust-server/target/$profile/typst-editor-server.tmp" \
-      && mv -f "$root/rust-server/target/$profile/typst-editor-server.tmp" "$root/rust-server/target/$profile/typst-editor-server"
-  fi
 }
-export -f inner 2>/dev/null
-bash "$root/.swarm/heavy.sh" bash -c "sub='$sub' root='$root'; $(declare -f inner); inner \"\$@\"" inner "$@"
+bash "$root/.swarm/heavy.sh" bash -c "sub='$sub' root='$root' target='$target' shared='$shared'; export CARGO_TARGET_DIR CARGO_BUILD_JOBS; $(declare -f inner); inner \"\$@\"" inner "$@"

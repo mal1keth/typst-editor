@@ -473,3 +473,16 @@ exactly as the Node code does (`!== undefined`, `typeof x !== "boolean"`, zod's 
 (Unicode White_Space minus U+0085, plus U+FEFF) used everywhere, config included.
 Why: Rust review of R-02 (projects.ts isTemplate null → 400; zod's null message).
 Applies to: F-R02 and every route leaf (R-05..R-17)
+
+## D-042: One target dir per worktree (supersedes the shared target dir of D-002)
+Decision: `.swarm/cargo.sh` builds each worktree into its own `rust-server/target`, seeded once by an
+APFS copy-on-write clone (`cp -c`) of the warm shared dir `$HOME/.cache/typst-editor/rust-target`,
+with this crate's own artifacts deleted from the clone. The machine-wide lock and
+`CARGO_BUILD_JOBS=4` stay. A worker whose worktree predates this script runs the integration
+worktree's copy: `bash /Users/z/prog/typst-editor/.claude/worktrees/feat-phase-r-rust-660236/.swarm/cargo.sh
+both` from its own worktree root (the script builds the worktree it is run from).
+Why: cargo hashes a path package by its path relative to the workspace, identical in every worktree,
+so with one shared target dir a worktree could reuse another worktree's compiled crate as fresh. Every
+cargo test / Rust parity result before this decision is re-verified on the integration branch.
+Supersedes: D-002's shared CARGO_TARGET_DIR and binary copy.
+Applies to: every Rust leaf and merge
