@@ -689,8 +689,12 @@ function targetRange(doc: string, s: Sel): [number, number] {
   let a = Math.min(s.anchor, s.head);
   let b = Math.max(s.anchor, s.head);
   if (a === b) {
-    while (a > 0 && WORD_CHAR.test(doc[a - 1])) a--;
-    while (b < doc.length && WORD_CHAR.test(doc[b])) b++;
+    // An apostrophe is part of a word only between two word characters (don't, not on').
+    const inWord = (i: number): boolean =>
+      i >= 0 && i < doc.length && WORD_CHAR.test(doc[i]) &&
+      (!/['’]/.test(doc[i]) || (i > 0 && /[\p{L}\p{N}\p{M}_]/u.test(doc[i - 1]) && /[\p{L}\p{N}\p{M}_]/u.test(doc[i + 1] ?? "")));
+    while (inWord(a - 1)) a--;
+    while (inWord(b)) b++;
     return [a, b];
   }
   const trim = () => {
