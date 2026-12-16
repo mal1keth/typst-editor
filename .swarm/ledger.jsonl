@@ -90,3 +90,5 @@
 {"leaf": "R-17", "attempt": 1, "model": "sonnet", "status": "done", "wave": "R9", "note": "serving all pass; 1 harness test needs R-16 in base"}
 {"merge": "R-15+F-R07", "integration_sha": "ce78dea", "note": "472/473 vs Rust across 43 files"}
 {"merge": "F-R05+R-16+R-17", "integration_sha": "0a2532c", "note": "FULL parity suite vs Rust: 49 files 547/547; 138 unit tests"}
+{"leaf": "F-R06", "attempt": 2, "model": "sonnet", "status": "done", "wave": "R-fix", "note": "resumed after disk-full; cancellation test verified"}
+{"merge": "R-18", "integration_sha": "4b65d73", "note": "CI additive only; 547/547 vs Rust; image unverified (no Docker)"}
