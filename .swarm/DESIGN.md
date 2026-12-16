@@ -433,3 +433,10 @@ itself stays unoptimised for fast rebuilds). The parity harness runs the debug b
 this, bcrypt cost 12 takes seconds per hash and the register-heavy checks time out.
 Why: wave review finding on auth/same-origin.test.ts and rate-limit-other.test.ts.
 Applies to: the first Rust leaf after R-01 that owns Cargo.toml (R-02 gets it as an extra owned file)
+
+## D-038: The harness self-test gates Rust only from R-16
+Decision: `tests/parity/test/harness/` exercises auth, projects and thumbnail routes (it was
+written against Node). Rust leaves before R-16 drop `test/harness/` from their acceptance; R-16
+and later run it. Every other parity file in an acceptance command stays.
+Why: R-02..R-15 cannot pass it before those routes exist; it tests the harness, not the server.
+Applies to: R-02..R-15
