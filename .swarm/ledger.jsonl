@@ -82,3 +82,4 @@
 {"leaf": "R-13", "attempt": 1, "model": "sonnet", "status": "done", "wave": "R8", "note": "421/421 parity vs Rust across 34 files; cleanup: spawn_blocking+block_on workaround for sync.rs closures; github.rs 638 lines"}
 {"leaf": "F-R04", "attempt": 1, "model": "sonnet", "status": "done", "wave": "R-fix"}
 {"merge": "K4-01", "integration_sha": "ad37b66", "note": "node 541 pass/6 skip; rust compat 2/2"}
+{"leaf": "R-15", "attempt": 1, "model": "sonnet", "status": "done", "wave": "R8", "note": "templates all pass except 1 toggle test (R-16); report needed a nudge"}

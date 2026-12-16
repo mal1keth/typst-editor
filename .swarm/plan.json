@@ -2871,6 +2871,92 @@
    ],
    "acceptance": "bash .swarm/cargo.sh both && cd tests/parity && PARITY_TARGET=rust pnpm exec vitest run test/share/ test/auth/oauth.test.ts test/auth/oauth-callback.test.ts",
    "spec": "See .swarm/specs/F-R04.md"
+  },
+  {
+   "id": "F-R05",
+   "title": "Per-project write lock and atomic guest project limit (D-043)",
+   "kind": "fix",
+   "tier": "std",
+   "risk": "high",
+   "owns": [
+    "rust-server/src/locks.rs",
+    "rust-server/src/lib.rs",
+    "rust-server/src/state.rs",
+    "rust-server/src/routes/projects.rs"
+   ],
+   "reads": [
+    "rust-server/src/locks.rs",
+    "rust-server/src/lib.rs",
+    "rust-server/src/state.rs",
+    "rust-server/src/routes/projects.rs"
+   ],
+   "decisions": [
+    "D-017",
+    "D-043"
+   ],
+   "depends_on": [
+    "R-08",
+    "R-09"
+   ],
+   "acceptance": "bash .swarm/cargo.sh both && cd tests/parity && PARITY_TARGET=rust pnpm exec vitest run test/projects/ test/guests/ test/history/",
+   "spec": "See .swarm/specs/F-R05.md"
+  },
+  {
+   "id": "F-R06",
+   "title": "GitHub flows run to completion; owned-item streams",
+   "kind": "fix",
+   "tier": "std",
+   "risk": "high",
+   "owns": [
+    "rust-server/src/github/sync.rs",
+    "rust-server/src/routes/github.rs",
+    "rust-server/src/routes/github_sync_routes.rs",
+    "rust-server/src/routes/mod.rs"
+   ],
+   "reads": [
+    "rust-server/src/github/sync.rs",
+    "rust-server/src/routes/github.rs",
+    "rust-server/src/routes/github_sync_routes.rs",
+    "rust-server/src/routes/mod.rs"
+   ],
+   "decisions": [
+    "D-017",
+    "D-029",
+    "D-043"
+   ],
+   "depends_on": [
+    "R-13",
+    "F-R05"
+   ],
+   "acceptance": "bash .swarm/cargo.sh both && cd tests/parity && PARITY_TARGET=rust pnpm exec vitest run test/github/ test/projects/access.test.ts test/guests/guest-limits.test.ts",
+   "spec": "See .swarm/specs/F-R06.md"
+  },
+  {
+   "id": "F-R07",
+   "title": "History diff memory and DB-lock hygiene; template copy outside the DB lock",
+   "kind": "fix",
+   "tier": "std",
+   "risk": "high",
+   "owns": [
+    "rust-server/src/history/diff.rs",
+    "rust-server/src/history/mod.rs",
+    "rust-server/src/templates/mod.rs"
+   ],
+   "reads": [
+    "rust-server/src/history/diff.rs",
+    "rust-server/src/history/mod.rs",
+    "rust-server/src/templates/mod.rs"
+   ],
+   "decisions": [
+    "D-017",
+    "D-028"
+   ],
+   "depends_on": [
+    "R-11",
+    "R-14"
+   ],
+   "acceptance": "bash .swarm/cargo.sh both && cd tests/parity && PARITY_TARGET=rust pnpm exec vitest run test/history/ test/templates/copy.test.ts test/projects/crud.test.ts",
+   "spec": "See .swarm/specs/F-R07.md"
   }
  ]
 }

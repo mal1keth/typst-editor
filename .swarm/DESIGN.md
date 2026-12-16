@@ -486,3 +486,24 @@ so with one shared target dir a worktree could reuse another worktree's compiled
 cargo test / Rust parity result before this decision is re-verified on the integration branch.
 Supersedes: D-002's shared CARGO_TARGET_DIR and binary copy.
 Applies to: every Rust leaf and merge
+
+## D-043: Per-project write lock (Rust only; restores Node's check-then-write atomicity)
+Decision: new module `rust-server/src/locks.rs`:
+```rust
+#[derive(Clone, Default)]
+pub struct ProjectLocks(Arc<std::sync::Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>>);
+impl ProjectLocks {
+    /// Exclusive per-project guard; entries are dropped once no guard is alive.
+    pub async fn lock(&self, project_id: &str) -> tokio::sync::OwnedMutexGuard<()>;
+}
+```
+`AppState` gains `pub project_locks: ProjectLocks`. Every HTTP route that writes or deletes files of a
+project holds the project's guard across its whole check → read old content → write → history
+sequence: file PUT/POST/DELETE, project DELETE, GitHub import/pull/auto-pull/push, history-free
+writes included. Project creation for guests checks the count and inserts the row in ONE
+`IMMEDIATE` transaction (then writes the starter files; on a file error the row is deleted). The
+WebSocket wave uses the same lock for saves. Never hold a project guard while waiting for another
+project's guard; never hold the DB mutex while acquiring a project guard.
+Why: data-safety review of R-08/R-13 — Node's single-threaded check-then-write had no await in
+between; Rust's spawn_blocking split made the guest caps bypassable by parallel requests.
+Applies to: F-R05, F-R06, the WebSocket wave
