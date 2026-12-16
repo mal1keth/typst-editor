@@ -1,6 +1,6 @@
 import { isolateHistory } from "@codemirror/commands";
 import { EditorSelection, EditorState } from "@codemirror/state";
-import type { SelectionRange } from "@codemirror/state";
+import type { SelectionRange, TransactionSpec } from "@codemirror/state";
 import { describe, expect, it } from "vitest";
 import {
   TYPST_COLOURS,
@@ -22,6 +22,10 @@ import {
   underline,
 } from "./formatCommands";
 import type { FormatFn } from "./formatCommands";
+import { isRefusal } from "./formatResult";
+import type { FormatResult } from "./formatResult";
+import { validateEdit } from "./formatValidate";
+import { collectErrors, parseTypst } from "./typstSyntax";
 
 /**
  * Notation: ‹ › wrap a selection range, ‸ is an empty cursor. Several ranges
@@ -64,18 +68,29 @@ function render(state: EditorState): string {
   return out + doc.slice(last);
 }
 
-/** Applies fn; returns the result in marker notation, or null. */
+/** What run() and docAfter() return for a refusal (D-039). */
+const REFUSED = "REFUSED";
+
+/** The spec of a result that must be a spec. */
+function specOf(r: FormatResult): TransactionSpec {
+  if (r === null || isRefusal(r)) throw new Error(`expected a spec, got ${JSON.stringify(r)}`);
+  return r;
+}
+
+/** Applies fn; returns the result in marker notation, null, or REFUSED. */
 function run(fn: FormatFn, text: string): string | null {
   const spec = fn(make(text));
   if (spec === null) return null;
+  if (isRefusal(spec)) return REFUSED;
   return render(make(text).update(spec).state);
 }
 
-/** Applies fn and returns only the document text (markers stripped). */
+/** Applies fn and returns only the document text (markers stripped), null or REFUSED. */
 function docAfter(fn: FormatFn, text: string): string | null {
   const state = make(text);
   const spec = fn(state);
   if (spec === null) return null;
+  if (isRefusal(spec)) return REFUSED;
   return state.update(spec).state.doc.toString();
 }
 
@@ -124,8 +139,8 @@ describe("toggleMarkup via bold and italic", () => {
     expect(run(bold, "foo_b‸ar")).toBe("*foo_b‸ar*");
   });
 
-  it("wraps a lone marker instead of unwrapping it (1b length guard)", () => {
-    expect(run(bold, "‹*›")).toBeNull();
+  it("refuses a lone marker (no valid wrap exists)", () => {
+    expect(run(bold, "‹*›")).toBe(REFUSED);
   });
 
   it("wraps with underscores for italic", () => {
@@ -250,7 +265,7 @@ describe("selection direction (D-026)", () => {
     const state = makeBackward(text);
     const spec = fn(state);
     if (spec === null) return null;
-    return state.update(spec).state.selection.main;
+    return state.update(specOf(spec)).state.selection.main;
   }
 
   it("keeps a backward range backward for setHeading(1)", () => {
@@ -410,8 +425,8 @@ describe("toggleRaw", () => {
     expect(run(toggleRaw, "‹a\nb›")).toBe("```\n‹a\nb›\n```");
   });
 
-  it("fences again when only the opening fence line is present", () => {
-    expect(run(toggleRaw, "```\nx‹a\nb›")).toBe("```\n```\nx‹a\nb›\n```");
+  it("refuses when only the opening fence line is present (the lines are in an unclosed raw)", () => {
+    expect(run(toggleRaw, "```\nx‹a\nb›")).toBe(REFUSED);
   });
 
   it("fences again when only the closing fence line is present", () => {
@@ -470,7 +485,7 @@ describe("transaction metadata (D-002)", () => {
     const state = make("a ‹bc› d");
     const spec = bold(state);
     expect(spec).not.toBeNull();
-    const tr = state.update(spec!);
+    const tr = state.update(specOf(spec));
     expect(tr.isUserEvent("input.format")).toBe(true);
     expect(tr.annotation(isolateHistory)).toBe("full");
     expect(tr.scrollIntoView).toBe(true);
@@ -499,7 +514,7 @@ describe("D-030 robustness", () => {
   });
 
   it("(b) bold on a selection with inner markers wraps instead of unwrapping", () => {
-    expect(run(bold, "‹*Note:* see the *appendix*›")).toBe("#strong[‹*Note:* see the *appendix*›]");
+    expect(run(bold, "‹*Note:* see the *appendix*›")).toBe("#strong[‹*Note:* see the *appendix*›];");
   });
 
   it("(b) strike on a selection of two strike/link calls wraps", () => {
@@ -509,11 +524,11 @@ describe("D-030 robustness", () => {
   });
 
   it("(b) italic on 'var' inside my_var_name is refused (D-033)", () => {
-    expect(run(italic, "my_‹var›_name")).toBeNull();
+    expect(run(italic, "my_‹var›_name")).toBe(REFUSED);
   });
 
   it("(b) math on '$a$ and $b$' is refused (D-033)", () => {
-    expect(run(math, "‹$a$ and $b$›")).toBeNull();
+    expect(run(math, "‹$a$ and $b$›")).toBe(REFUSED);
   });
 
   it("(c) an empty bold pair toggles off", () => {
@@ -527,7 +542,7 @@ describe("D-030 robustness", () => {
   it("(d) a backward selection stays backward after bold, underline and setTextColour", () => {
     for (const fn of [bold, underline, (s: EditorState) => setTextColour(s, "red")]) {
       const state = back("abc def", 6, 4);
-      const next = state.update(fn(state)!).state;
+      const next = state.update(specOf(fn(state))).state;
       const r = next.selection.main;
       expect(r.anchor).toBeGreaterThan(r.head);
       expect(next.sliceDoc(r.from, r.to)).toBe("de");
@@ -560,47 +575,49 @@ describe("D-033 wrapping never produces broken markup", () => {
   });
 
   it("(b)1 an odd count of * refuses the range", () => {
-    expect(run(bold, "a ‹b *c› d")).toBeNull();
-    expect(run(underline, "a ‹b *c› d")).toBeNull();
-    expect(run(bold, "a ‹b*c› d")).toBe("a #strong[‹b*c›] d");
+    expect(run(bold, "a ‹b *c› d")).toBe(REFUSED);
+    expect(run(underline, "a ‹b *c› d")).toBe(REFUSED);
+    expect(run(bold, "a ‹b*c› d")).toBe("a *‹b*c›* d");
     expect(run(underline, "a ‹b*c› d")).toBe("a #underline[‹b*c›] d");
   });
 
   it("(b)1 an odd count of $ or ` refuses the range", () => {
-    expect(run(math, "a ‹b$c› d")).toBeNull();
-    expect(run(toggleRaw, "a ‹b`c› d")).toBeNull();
+    expect(run(math, "a ‹b$c› d")).toBe(REFUSED);
+    expect(run(toggleRaw, "a ‹b`c› d")).toBe(REFUSED);
   });
 
   it("(b)1 an odd count of free _ refuses the range, a word-internal _ is not free", () => {
-    expect(run(bold, "a ‹b _ c› d")).toBeNull();
+    expect(run(bold, "a ‹b _ c› d")).toBe(REFUSED);
     expect(run(bold, "a ‹foo_bar› d")).toBe("a *‹foo_bar›* d");
   });
 
   it("(b)2 unbalanced square brackets refuse the range", () => {
-    expect(run(bold, "a ‹b ] c› d")).toBeNull();
-    expect(run(underline, "a ‹b [ c› d")).toBeNull();
+    expect(run(bold, "a ‹b ] c› d")).toBe(REFUSED);
+    expect(run(underline, "a ‹b [ c› d")).toBe(REFUSED);
     expect(run(underline, "a ‹b [c] d› e")).toBe("a #underline[‹b [c] d›] e");
   });
 
   it("(b)3 a marker glued to a word before from refuses the range", () => {
-    expect(run(italic, "foo*‹bar›")).toBeNull();
-    expect(run(bold, "a$‹b›")).toBeNull();
+    expect(run(italic, "foo*‹bar›")).toBe(REFUSED);
+    expect(run(bold, "a$‹b›")).toBe(REFUSED);
   });
 
   it("(b)3 a marker glued to a word after to refuses the range", () => {
-    expect(run(bold, "‹bar›_x")).toBeNull();
-    expect(run(italic, "‹bar›$x")).toBeNull();
+    expect(run(bold, "‹bar›_x")).toBe(REFUSED);
+    // The input already has an unclosed equation; the wrap adds no error.
+    expect(run(italic, "‹bar›$x")).toBe("_‹bar›_$x");
   });
 
-  it("(b)4 a symmetric marker equal to open before from, or close after to, refuses the range", () => {
-    expect(run(bold, "a *‹b›")).toBeNull();
-    expect(run(bold, "‹b›* a")).toBeNull();
-    expect(run(math, "$‹a›")).toBeNull();
-    expect(run(math, "$(a)$‹ and ›$(b)$")).toBeNull();
+  it("(b)4 a marker next to the selection: refused unless the result adds no error", () => {
+    // The first two inputs already have an unclosed strong; the wraps add no error.
+    expect(run(bold, "a *‹b›")).toBe("a *#strong[‹b›];");
+    expect(run(bold, "‹b›* a")).toBe("*‹b›** a");
+    expect(run(math, "$‹a›")).toBe(REFUSED);
+    expect(run(math, "$(a)$‹ and ›$(b)$")).toBe(REFUSED);
   });
 
   it("D-037 underline refuses a free * and allows a word-internal *", () => {
-    expect(run(underline, "a ‹b *c› d")).toBeNull();
+    expect(run(underline, "a ‹b *c› d")).toBe(REFUSED);
     expect(run(underline, "a ‹b*c› d")).toBe("a #underline[‹b*c›] d");
   });
 
@@ -608,37 +625,37 @@ describe("D-033 wrapping never produces broken markup", () => {
     expect(run(underline, "a *‹b›* c")).toBe("a *#underline[‹b›]* c");
   });
 
-  it("(b)5 math with its own marker or a blank line refuses the range", () => {
-    expect(run(math, "‹$a$ and $b$›")).toBeNull();
-    expect(run(math, "‹a\n\nb›")).toBeNull();
-    expect(run(math, "‹a\n \t\nb›")).toBeNull();
+  it("(b)5 math with its own marker is refused; a blank line inside an equation is valid", () => {
+    expect(run(math, "‹$a$ and $b$›")).toBe(REFUSED);
+    expect(run(math, "‹a\n\nb›")).toBe("$‹a\n\nb›$");
+    expect(run(math, "‹a\n \t\nb›")).toBe("$‹a\n \t\nb›$");
   });
 
-  it("(b)5 inline raw with a blank line refuses the range", () => {
-    expect(toggleMarkup(make("‹a\n\nb›"), "`", "`")).toBeNull();
+  it("(b)5 inline raw with a blank line is one raw node", () => {
+    expect(run((s) => toggleMarkup(s, "`", "`"), "‹a\n\nb›")).toBe("`‹a\n\nb›`");
   });
 
   it("(c) bold uses #strong[ ] when the selection contains *", () => {
-    expect(run(bold, "‹a *b* c›")).toBe("#strong[‹a *b* c›]");
-    expect(run(bold, "‹*Note:* see the *appendix*›")).toBe("#strong[‹*Note:* see the *appendix*›]");
+    expect(run(bold, "‹a *b* c›")).toBe("#strong[‹a *b* c›];");
+    expect(run(bold, "‹*Note:* see the *appendix*›")).toBe("#strong[‹*Note:* see the *appendix*›];");
   });
 
   it("(c) italic uses #emph[ ] when the selection contains a free _", () => {
-    expect(run(italic, "‹a _b_ c›")).toBe("#emph[‹a _b_ c›]");
+    expect(run(italic, "‹a _b_ c›")).toBe("#emph[‹a _b_ c›];");
   });
 
   it("(c) a blank line selects the function form", () => {
-    expect(run(bold, "‹a\n\nb›")).toBe("#strong[‹a\n\nb›]");
-    expect(run(italic, "‹a\n\nb›")).toBe("#emph[‹a\n\nb›]");
+    expect(run(bold, "‹a\n\nb›")).toBe("#strong[‹a\n\nb›];");
+    expect(run(italic, "‹a\n\nb›")).toBe("#emph[‹a\n\nb›];");
   });
 
   it("(c) a wrap inside a word selects the function form", () => {
-    expect(run(bold, "my‹var›name")).toBe("my#strong[‹var›]name");
-    expect(run(italic, "my‹var›name")).toBe("my#emph[‹var›]name");
+    expect(run(bold, "my‹var›name")).toBe("my#strong[‹var›];name");
+    expect(run(italic, "my‹var›name")).toBe("my#emph[‹var›];name");
   });
 
-  it("(c) a #strong[ ] wrapper is not unwrapped by bold", () => {
-    expect(run(bold, "#strong[‹a›]")).toBe("#strong[*‹a›*]");
+  it("(c) bold removes a #strong[ ] wrapper (M-7)", () => {
+    expect(run(bold, "#strong[‹a›]")).toBe("‹a›");
   });
 
   it("(c) the markup form still unwraps", () => {
@@ -646,45 +663,46 @@ describe("D-033 wrapping never produces broken markup", () => {
     expect(run(italic, "a _‹b›_ c")).toBe("a ‹b› c");
   });
 
-  it("(d) an empty pair next to a word character is not toggled off", () => {
-    expect(run(bold, "x *‸*y")).toBeNull();
-    expect(run(bold, "2*‸*3")).toBeNull();
+  it("(d) an empty pair that Typst parses as strong toggles off, even next to a word", () => {
+    expect(run(bold, "x *‸*y")).toBe("x ‸y");
+    expect(run(bold, "2*‸*3")).toBe("2‸3");
   });
 
   it("(d) an empty pair away from words toggles off", () => {
     expect(run(bold, "a *‸* b")).toBe("a ‸ b");
   });
 
-  it("(d) rule 3 refuses when the char before or at the cursor is a marker", () => {
-    expect(run(bold, "a *‸ b")).toBeNull();
-    expect(run(bold, "a ‸* b")).toBeNull();
-    expect(run(math, "$a$‸$b$")).toBeNull();
-    expect(run(italic, "a `‸ b")).toBeNull();
+  it("(d) an empty pair next to a marker is validated like any other candidate", () => {
+    // The first two inputs already have an unclosed strong; the inserts add no error.
+    expect(run(bold, "a *‸ b")).toBe("a *#strong[‸]; b");
+    expect(run(bold, "a ‸* b")).toBe("a *‸** b");
+    expect(run(math, "$a$‸$b$")).toBe("$a$$‸$$b$");
+    expect(run(italic, "a `‸ b")).toBe(REFUSED);
   });
 
-  it("(e) unwrap outside needs a space or opening punctuation before, closing punctuation after", () => {
+  it("(e) unwrap works wherever the tree has a Strong node", () => {
     expect(run(bold, "(*‹bc›*)")).toBe("(‹bc›)");
     expect(run(bold, "\u201c*‹bc›*\u201d")).toBe("\u201c‹bc›\u201d");
     expect(run(bold, "a *‹bc›*.")).toBe("a ‹bc›.");
-    expect(run(bold, "a-*‹bc›*")).toBeNull();
-    expect(run(bold, "a *‹bc›*-")).toBeNull();
+    expect(run(bold, "a-*‹bc›*")).toBe("a-‹bc›");
+    expect(run(bold, "a *‹bc›*-")).toBe("a ‹bc›-");
   });
 
-  it("(f) a refused range is left alone while others are wrapped", () => {
-    expect(run(bold, "‹a *b› ‹c›")).toBe("‹a *b› *‹c›*");
+  it("(f) one refused range refuses the whole command (D-040 point 5)", () => {
+    expect(run(bold, "‹a *b› ‹c›")).toBe(REFUSED);
   });
 
-  it("(f) the command returns null when every range is refused", () => {
-    expect(run(bold, "‹a *b› ‹c *d›")).toBeNull();
+  it("(f) the command is refused when every range is refused", () => {
+    expect(run(bold, "‹a *b› ‹c *d›")).toBe(REFUSED);
   });
 
-  it("examples: my_‹var›_name gives null for italic and bold", () => {
-    expect(run(italic, "my_‹var›_name")).toBeNull();
-    expect(run(bold, "my_‹var›_name")).toBeNull();
+  it("examples: my_‹var›_name is refused for italic and bold", () => {
+    expect(run(italic, "my_‹var›_name")).toBe(REFUSED);
+    expect(run(bold, "my_‹var›_name")).toBe(REFUSED);
   });
 
-  it("examples: foo ‹*b›ar* baz with bold gives null", () => {
-    expect(run(bold, "foo ‹*b›ar* baz")).toBeNull();
+  it("examples: foo ‹*b›ar* baz with bold is refused", () => {
+    expect(run(bold, "foo ‹*b›ar* baz")).toBe(REFUSED);
   });
 
   it("examples: _b‸ar_ with bold gives _*b‸ar*_", () => {
@@ -715,5 +733,181 @@ describe("D-034 reference insertion and no-op headings", () => {
 
   it("(c) setHeading(0) changes only the lines that have a prefix", () => {
     expect(run((s) => setHeading(s, 0), "‹= a\nb›")).toBe("‹a\nb›");
+  });
+});
+
+describe("D-040 generate, validate, fall back, refuse", () => {
+  const red: FormatFn = (s) => setTextColour(s, "red");
+
+  it("a refusal is { refused: true } with a reason", () => {
+    const r = bold(make("a ‹b *c› d"));
+    expect(r).toMatchObject({ refused: true });
+    expect(isRefusal(r)).toBe(true);
+    expect(typeof (r as { reason: unknown }).reason).toBe("string");
+  });
+
+  it("null still means nothing to do", () => {
+    expect(red(make("#text(fill: red)[he‸llo]"))).toBeNull();
+    expect(setHeading(make("he‸llo"), 0)).toBeNull();
+  });
+
+  it("I-A: bold next to / never makes a comment", () => {
+    expect(run(bold, "and/‹or›")).toBe("and/#strong[‹or›];");
+    expect(run(bold, "‹and›/or")).toBe("#strong[‹and›];/or");
+    expect(run(bold, "/‹usr›/bin")).toBe("/#strong[‹usr›];/bin");
+    expect(run(bold, "and/o‸r")).toBe("and/#strong[o‸r];");
+    expect(run(bold, "/u‸sr/bin")).toBe("/#strong[u‸sr];/bin");
+    expect(run(bold, "‹/usr/bin›")).toBe("#strong[‹/usr/bin›];");
+    expect(run(bold, "‹src/›")).toBe("#strong[‹src/›];");
+    expect(run(bold, "km/‸ x")).toBe("km/#strong[‸]; x");
+  });
+
+  it("I-B: a function wrapper followed by .x, ( or [ ends with ;", () => {
+    expect(run(underline, "‹config›.yaml")).toBe("#underline[‹config›];.yaml");
+    expect(run(underline, "Node.‹js›")).toBe("Node.#underline[‹js›]");
+    expect(run(underline, "‹init›()")).toBe("#underline[‹init›];()");
+    expect(run(underline, "‹item›[0]")).toBe("#underline[‹item›];[0]");
+    expect(run(underline, "con‸fig.yaml")).toBe("#underline[con‸fig];.yaml");
+    expect(run(red, "‹user›(s)")).toBe("#text(fill: red)[‹user›];(s)");
+  });
+
+  it("I-B: bold uses the markup form there", () => {
+    expect(run(bold, "‹config›.yaml")).toBe("*‹config›*.yaml");
+    expect(run(bold, "Node.‹js›")).toBe("Node.*‹js›*");
+    expect(run(bold, "‹init›()")).toBe("*‹init›*()");
+    expect(run(bold, "‹item›[0]")).toBe("*‹item›*[0]");
+  });
+
+  it("I-C: colour wraps the whole snake_case word at a cursor", () => {
+    expect(run(red, "foo_b‸ar")).toBe("#text(fill: red)[foo_b‸ar]");
+  });
+
+  it("I-C: colour refuses what would break the document or restyle text outside", () => {
+    expect(run(red, "foo_‹bar›")).toBe(REFUSED);
+    expect(run(red, "2‸*3")).toBe(REFUSED);
+    expect(run(red, "a #emph[‹b] c›")).toBe(REFUSED);
+  });
+
+  it("M-1: bold toggles off next to danda, dashes, ellipsis, percent and hyphen", () => {
+    expect(run(bold, "यह *कि‸ताब*। है")).toBe("यह कि‸ताब। है");
+    expect(run(bold, "a *wo‸rd*— next")).toBe("a wo‸rd— next");
+    expect(run(bold, "a *wo‸rd*… next")).toBe("a wo‸rd… next");
+    expect(run(bold, "*5‸0*% off")).toBe("5‸0% off");
+    expect(run(bold, "a *wo‸rd*-based")).toBe("a wo‸rd-based");
+    expect(run(italic, "a _wo‸rd_— next")).toBe("a wo‸rd— next");
+  });
+
+  it("M-7: bold removes the #strong[ ] wrapper it inserted, including the ;", () => {
+    expect(run(bold, "#strong[‹x›];")).toBe("‹x›");
+    expect(run(bold, "#strong[x‸]")).toBe("x‸");
+    expect(run(bold, "‹#strong[x];›")).toBe("‹x›");
+    expect(run(bold, "my#strong[v‸ar];name")).toBe("myv‸arname");
+    expect(run(italic, "#emph[‹x›];")).toBe("‹x›");
+  });
+
+  it("M-7: bold twice returns to plain text", () => {
+    const once = make("my‹var›name");
+    const s1 = once.update(specOf(bold(once))).state;
+    const s2 = s1.update(specOf(bold(s1))).state;
+    expect(s2.doc.toString()).toBe("myvarname");
+  });
+
+  it("M-3: line commands on bullets and headings give a clean result or a refusal", () => {
+    const docs = ["‹- a\n- b›", "‹= a\n- b›", "‹- a\n= b›", "‹= a\n= b›", "‹+ a\n- b›", "‹- a\n\n= b\n+ c›"];
+    const fns: FormatFn[] = [
+      (s) => setHeading(s, 0),
+      (s) => setHeading(s, 1),
+      (s) => setHeading(s, 2),
+      (s) => toggleList(s, "-"),
+      (s) => toggleList(s, "+"),
+    ];
+    for (const d of docs) {
+      for (const fn of fns) {
+        const out = docAfter(fn, d);
+        if (out === REFUSED || out === null) continue;
+        expect(collectErrors(parseTypst(out)), `${d} -> ${out}`).toEqual([]);
+      }
+    }
+    expect(run((s) => setHeading(s, 1), "‹- a\n- b›")).toBe(REFUSED);
+    expect(run((s) => setHeading(s, 0), "‹- a\n= b›")).toBe("‹- a\nb›");
+  });
+
+  it("M-3: bold and italic keep bullets and headings by using the function form", () => {
+    expect(run(bold, "‹- a\n- b›")).toBe("#strong[‹- a\n- b›];");
+    expect(run(italic, "‹- a\n- b›")).toBe("#emph[‹- a\n- b›];");
+    expect(run(bold, "‹= Intro›")).toBe("#strong[‹= Intro›];");
+    expect(run(bold, "‹- buy milk›")).toBe("#strong[‹- buy milk›];");
+  });
+
+  it("refuses formatting inside a comment", () => {
+    expect(run(bold, "// a wo‸rd")).toBe(REFUSED);
+  });
+
+  it("toggleRaw unfences by the tree", () => {
+    expect(run(toggleRaw, "```py\nx‹a\nb›\n```")).toBe("x‹a\nb›");
+    expect(run(toggleRaw, "‹a\n```\nb›")).toBe(REFUSED);
+  });
+});
+
+describe("D-041 validateEdit", () => {
+  const span = (beforeFrom: number, beforeTo: number, afterFrom: number, afterTo: number) => ({
+    beforeFrom,
+    beforeTo,
+    afterFrom,
+    afterTo,
+  });
+
+  it("(a) rejects a new syntax error", () => {
+    const v = validateEdit("foo_bar", "foo_*bar*", { parts: [{ span: span(4, 7, 4, 9), expect: { type: "insert" } }] });
+    expect(v.ok).toBe(false);
+  });
+
+  it("(b) rejects a new comment", () => {
+    const v = validateEdit("and/or", "and/*or*", { parts: [{ span: span(4, 6, 4, 8), expect: { type: "insert" } }] });
+    expect(v).toMatchObject({ ok: false, reason: "the edit changes comments" });
+  });
+
+  it("(c) rejects a function call that becomes a field access", () => {
+    const v = validateEdit("c.yaml", "#underline[c].yaml", {
+      parts: [
+        {
+          span: span(0, 1, 0, 13),
+          expect: { type: "wrap", form: "function", name: "underline", wrapFrom: 0, wrapTo: 13, selFrom: 11, selTo: 12 },
+        },
+      ],
+    });
+    expect(v.ok).toBe(false);
+  });
+
+  it("(c) accepts a markup wrap that covers the selection", () => {
+    const v = validateEdit("a bc d", "a *bc* d", {
+      parts: [
+        {
+          span: span(2, 4, 2, 6),
+          expect: { type: "wrap", form: "markup", node: "Strong", wrapFrom: 2, wrapTo: 6, selFrom: 3, selTo: 5 },
+        },
+      ],
+    });
+    expect(v).toEqual({ ok: true });
+  });
+
+  it("(d) rejects emphasis flipping outside the edit", () => {
+    const v = validateEdit("a _b c_ d", "a _b _c_ d", { parts: [{ span: span(5, 5, 5, 6), expect: { type: "insert" } }] });
+    expect(v.ok).toBe(false);
+  });
+
+  it("(e) rejects a line that does not become a heading", () => {
+    const v = validateEdit("- a", "= - a", {
+      parts: [
+        {
+          span: span(0, 3, 0, 5),
+          expect: {
+            type: "lines",
+            lines: [{ beforeFrom: 0, beforeTo: 3, afterFrom: 0, afterTo: 5, kind: { type: "heading", level: 1 } }],
+          },
+        },
+      ],
+    });
+    expect(v.ok).toBe(false);
   });
 });

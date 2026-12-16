@@ -23,6 +23,7 @@ import {
   underline,
 } from "./formatCommands";
 import type { FormatFn } from "./formatCommands";
+import { isRefusal } from "./formatResult";
 
 /**
  * D-036: every case runs a command on an input document and compiles the
@@ -64,24 +65,31 @@ beforeAll(async () => {
   });
 }, 60_000);
 
-/** Compiles `body` under the header; returns the diagnostics' text ("" when clean). */
+const SENTINEL = "SENTINEL-d036";
+
+/**
+ * Compiles `body` under the header; returns the diagnostics' text ("" when
+ * clean). A `#context panic(...)` line is appended (M-2): typst.ts reports
+ * warnings only when a compile fails, and a document that a comment silently
+ * truncated never reaches the panic. So a clean body gives exactly the panic.
+ */
 async function diagnose(body: string): Promise<string> {
   await compiler.reset();
-  compiler.addSource("/main.typ", HEADER + body);
+  compiler.addSource("/main.typ", `${HEADER}${body}\n#context panic("${SENTINEL}")\n`);
   const res = await compiler.compile({ mainFilePath: "/main.typ", format: 1, diagnostics: "full" });
+  const all = res.diagnostics ?? [];
   // The four Noto Sans files have no math table, so typst.ts reports "no font
-  // could be found" for every equation. That is the test set-up, not the
-  // command's output, so it is filtered out; every other diagnostic fails.
-  const diags = (res.diagnostics ?? []).filter((d) => d.message !== "no font could be found");
+  // could be found" for every equation (D-036). That error stops layout, so the
+  // panic is not reached either. Every other diagnostic fails.
+  const noMathFont = all.some((d) => d.message === "no font could be found");
+  const isSentinel = (d: (typeof all)[number]) => (d.message ?? "").includes(SENTINEL);
+  const diags = all.filter((d) => d.message !== "no font could be found" && !isSentinel(d));
   if (diags.length > 0) {
     return diags
       .map((d) => `${d.severity ?? ""} ${d.path ?? ""}${d.range ? ` ${d.range}` : ""}: ${d.message ?? JSON.stringify(d)}`)
       .join("\n");
   }
-  if (!res.result || res.result.length === 0) {
-    // With only the equation font error, no PDF is produced: that is expected.
-    return (res.diagnostics ?? []).length > 0 ? "" : "no compile result";
-  }
+  if (!noMathFont && !all.some(isSentinel)) return "the end of the document was never reached (silent truncation)";
   return "";
 }
 
@@ -106,7 +114,10 @@ interface Case {
   name: string;
   input: string;
   cmd: FormatFn;
-  expect: "compiles" | "null";
+  /** "either": a refusal, or an output that compiles (M-3). */
+  expect: "compiles" | "null" | "refused" | "either";
+  /** The input itself warns (D-033 example "2**3": "no text within stars"); only the output is checked. */
+  inputWarns?: true;
 }
 
 const FIGURE = "#figure(rect(), caption: [A box]) <box>\n\n";
@@ -165,18 +176,18 @@ const cases: Case[] = [
 
   // D-033 and PR review examples.
   { name: "bold, foo_b‸ar", input: "foo_b‸ar", cmd: bold, expect: "compiles" },
-  { name: "italic, my_‹var›_name is refused", input: "my_‹var›_name", cmd: italic, expect: "null" },
-  { name: "bold, my_‹var›_name is refused", input: "my_‹var›_name", cmd: bold, expect: "null" },
+  { name: "italic, my_‹var›_name is refused", input: "my_‹var›_name", cmd: italic, expect: "refused" },
+  { name: "bold, my_‹var›_name is refused", input: "my_‹var›_name", cmd: bold, expect: "refused" },
   { name: "bold, ‹*Note:* see the *appendix*›", input: "‹*Note:* see the *appendix*›", cmd: bold, expect: "compiles" },
-  { name: "math, ‹$a$ and $b$› is refused", input: "‹$a$ and $b$›", cmd: math, expect: "null" },
-  { name: "math, $(a)$‹ and ›$(b)$ is refused", input: "$(a)$‹ and ›$(b)$", cmd: math, expect: "null" },
-  { name: "bold, 2*‸*3 is refused", input: "2*‸*3", cmd: bold, expect: "null" },
-  { name: "math, $a$‸$b$ is refused", input: "$a$‸$b$", cmd: math, expect: "null" },
-  { name: "bold, foo ‹*b›ar* baz is refused", input: "foo ‹*b›ar* baz", cmd: bold, expect: "null" },
+  { name: "math, ‹$a$ and $b$› is refused", input: "‹$a$ and $b$›", cmd: math, expect: "refused" },
+  { name: "math, $(a)$‹ and ›$(b)$ is refused", input: "$(a)$‹ and ›$(b)$", cmd: math, expect: "refused" },
+  { name: "bold, 2*‸*3 removes the empty strong", input: "2*‸*3", cmd: bold, expect: "compiles", inputWarns: true },
+  { name: "math, $a$‸$b$ inserts an empty equation", input: "$a$‸$b$", cmd: math, expect: "compiles" },
+  { name: "bold, foo ‹*b›ar* baz is refused", input: "foo ‹*b›ar* baz", cmd: bold, expect: "refused" },
   { name: "bold, _b‸ar_", input: "_b‸ar_", cmd: bold, expect: "compiles" },
   { name: "bold, two paragraphs", input: "‹one two\n\nthree four›", cmd: bold, expect: "compiles" },
   { name: "italic, two paragraphs", input: "‹one two\n\nthree four›", cmd: italic, expect: "compiles" },
-  { name: "math, two paragraphs is refused", input: "‹one two\n\nthree four›", cmd: math, expect: "null" },
+  { name: "math, two paragraphs of one-letter words", input: "‹a b\n\nc d›", cmd: math, expect: "compiles" },
   { name: "bold, selection containing bold markup", input: "‹a *b* c›", cmd: bold, expect: "compiles" },
   { name: "italic, selection containing italic markup", input: "‹a _b_ c›", cmd: italic, expect: "compiles" },
   { name: "bold, snake_case selection", input: "a ‹foo_bar› b", cmd: bold, expect: "compiles" },
@@ -216,6 +227,62 @@ const cases: Case[] = [
   { name: "insertReference inside a word", input: FIGURE + "hel‸lo", cmd: ref("box"), expect: "compiles" },
   { name: "insertReference right after a typed @", input: FIGURE + "see @‸", cmd: ref("box"), expect: "compiles" },
   { name: "insertReference replacing a selection", input: FIGURE + "see ‹this› now", cmd: ref("box"), expect: "compiles" },
+
+  // I-A: bold next to "/" never makes a comment.
+  { name: "bold, and/‹or›", input: "Pay and/‹or› cash.\n\n= Next", cmd: bold, expect: "compiles" },
+  { name: "bold, ‹and›/or", input: "Pay ‹and›/or cash.", cmd: bold, expect: "compiles" },
+  { name: "bold, /‹usr›/bin", input: "see /‹usr›/bin now", cmd: bold, expect: "compiles" },
+  { name: "bold, cursor in and/o‸r", input: "Pay and/o‸r cash.", cmd: bold, expect: "compiles" },
+  { name: "bold, ‹/usr/bin›", input: "see ‹/usr/bin› now", cmd: bold, expect: "compiles" },
+  { name: "bold, ‹src/›", input: "see ‹src/› now", cmd: bold, expect: "compiles" },
+  { name: "bold, empty pair after km/", input: "5 km/‸ now", cmd: bold, expect: "compiles" },
+  { name: "italic, and/‹or›", input: "Pay and/‹or› cash.", cmd: italic, expect: "compiles" },
+
+  // I-B: function wrappers followed by .x, ( or [.
+  { name: "underline, ‹config›.yaml", input: "edit ‹config›.yaml now", cmd: underline, expect: "compiles" },
+  { name: "underline, cursor in e.g.", input: "e‸.g. this", cmd: underline, expect: "compiles" },
+  { name: "underline, Node.‹js›", input: "use Node.‹js› here", cmd: underline, expect: "compiles" },
+  { name: "highlight, ‹init›()", input: "call ‹init›() first", cmd: highlight, expect: "compiles" },
+  { name: "underline, ‹item›[0]", input: "read ‹item›[0] here", cmd: underline, expect: "compiles" },
+  { name: "bold, ‹config›.yaml", input: "edit ‹config›.yaml now", cmd: bold, expect: "compiles" },
+  { name: "bold, ‹init›()", input: "call ‹init›() first", cmd: bold, expect: "compiles" },
+  { name: "bold, ‹item›[0]", input: "read ‹item›[0] here", cmd: bold, expect: "compiles" },
+  { name: "bold, my‹var›.name", input: "my‹var›.name", cmd: bold, expect: "compiles" },
+  { name: "colour, ‹user›(s)", input: "the ‹user›(s) here", cmd: colour("red"), expect: "compiles" },
+  { name: "colour, cursor in con‸fig.yaml", input: "con‸fig.yaml", cmd: colour("blue"), expect: "compiles" },
+
+  // I-C: colour goes through the same validation.
+  { name: "colour, cursor in foo_b‸ar", input: "a foo_b‸ar b", cmd: colour("red"), expect: "compiles" },
+  { name: "colour, foo_‹bar› is refused", input: "a foo_‹bar› b", cmd: colour("red"), expect: "refused" },
+  { name: "colour, cursor in 2‸*3 is refused", input: "a 2‸*3 b", cmd: colour("red"), expect: "refused" },
+  { name: "colour, a #emph[‹b] c› is refused", input: "a #emph[‹b] c›", cmd: colour("red"), expect: "refused" },
+
+  // M-1: bold and italic toggle off next to punctuation.
+  { name: "bold off before a danda", input: "यह *कि‸ताब*। है", cmd: bold, expect: "compiles" },
+  { name: "bold off before an em dash", input: "a *wo‸rd*— next", cmd: bold, expect: "compiles" },
+  { name: "bold off before an ellipsis", input: "a *wo‸rd*… next", cmd: bold, expect: "compiles" },
+  { name: "bold off before a percent sign", input: "*5‸0*% off", cmd: bold, expect: "compiles" },
+  { name: "bold off before a hyphen", input: "a *wo‸rd*-based", cmd: bold, expect: "compiles" },
+  { name: "italic off before an em dash", input: "a _wo‸rd_— next", cmd: italic, expect: "compiles" },
+
+  // M-7: the bar's own function form toggles off.
+  { name: "bold off on #strong[‹x›];", input: "a #strong[‹x›]; b", cmd: bold, expect: "compiles" },
+  { name: "bold off on #strong[x‸]", input: "a #strong[x‸] b", cmd: bold, expect: "compiles" },
+  { name: "bold off on my#strong[v‸ar];name", input: "my#strong[v‸ar];name", cmd: bold, expect: "compiles" },
+  { name: "italic off on #emph[‹x›];", input: "a #emph[‹x›]; b", cmd: italic, expect: "compiles" },
+
+  // M-3: line commands and wraps on bullets and headings.
+  { name: "setHeading 1 on two bullets", input: "‹- a\n- b›", cmd: heading(1), expect: "either" },
+  { name: "setHeading 2 on a heading and a bullet", input: "‹= a\n- b›", cmd: heading(2), expect: "either" },
+  { name: "setHeading 0 on a bullet and a heading", input: "‹- a\n= b›", cmd: heading(0), expect: "either" },
+  { name: "toggleList - on a bullet and a heading", input: "‹- a\n= b›", cmd: list("-"), expect: "either" },
+  { name: "toggleList + on two headings", input: "‹= a\n= b›", cmd: list("+"), expect: "either" },
+  { name: "toggleList - on mixed lines", input: "‹- a\n\n= b\n+ c›", cmd: list("-"), expect: "either" },
+  { name: "setHeading 1 on mixed lines", input: "‹- a\n\n= b\n+ c›", cmd: heading(1), expect: "either" },
+  { name: "bold on two bullets", input: "‹- a\n- b›", cmd: bold, expect: "compiles" },
+  { name: "italic on two bullets", input: "‹- a\n- b›", cmd: italic, expect: "compiles" },
+  { name: "bold on a heading line", input: "‹= Intro›", cmd: bold, expect: "compiles" },
+  { name: "bold on a term line", input: "‹/ Term: def›", cmd: bold, expect: "compiles" },
 ];
 
 describe("format commands compile with the real Typst compiler (D-036)", () => {
@@ -228,14 +295,24 @@ describe("format commands compile with the real Typst compiler (D-036)", () => {
       `${c.name} (${c.expect})`,
       async () => {
         const state = make(c.input);
-        const before = await diagnose(state.doc.toString());
-        expect(before, `the input document must compile cleanly:\n${before}`).toBe("");
+        if (!c.inputWarns) {
+          const before = await diagnose(state.doc.toString());
+          expect(before, `the input document must compile cleanly:\n${before}`).toBe("");
+        }
         const spec = c.cmd(state);
         if (c.expect === "null") {
           expect(spec).toBeNull();
           return;
         }
+        if (c.expect === "refused") {
+          expect(spec).toMatchObject({ refused: true });
+          return;
+        }
         expect(spec).not.toBeNull();
+        if (isRefusal(spec)) {
+          expect(c.expect, `refused: ${spec.reason}`).toBe("either");
+          return;
+        }
         const after = state.update(spec!).state.doc.toString();
         const diag = await diagnose(after);
         expect(diag, `output ${JSON.stringify(after)} must compile cleanly:\n${diag}`).toBe("");
@@ -250,8 +327,8 @@ describe("format commands compile with the real Typst compiler (D-036)", () => {
       async () => {
         const state = make("a ‹bc› d");
         const spec = setTextColour(state, name);
-        expect(spec).not.toBeNull();
-        const after = state.update(spec!).state.doc.toString();
+        if (spec === null || isRefusal(spec)) throw new Error(`expected a spec, got ${JSON.stringify(spec)}`);
+        const after = state.update(spec).state.doc.toString();
         const diag = await diagnose(after);
         expect(diag, `output ${JSON.stringify(after)} must compile cleanly:\n${diag}`).toBe("");
       },
