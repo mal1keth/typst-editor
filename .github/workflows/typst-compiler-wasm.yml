@@ -39,6 +39,7 @@ jobs:
     outputs:
       tag: ${{ steps.pack.outputs.tag }}
       asset: ${{ steps.pack.outputs.asset }}
+      sha256: ${{ steps.pack.outputs.sha256 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -83,6 +84,7 @@ jobs:
         env:
           TYPST_TS_DIR: ${{ runner.temp }}/typst.ts
           TYPST_COMPILER_OUT_DIR: wasm/dist/typst-ts-web-compiler
+          TYPST_COMPILER_REQUIRE_WASM_BINDGEN: "1"
 
       - name: Pack release asset
         id: pack
@@ -90,7 +92,7 @@ jobs:
           TYPST_COMPILER_PACK_DIR: ${{ runner.temp }}/release
         run: |
           bash wasm/typst-ts-compiler/pack.sh | tee "$RUNNER_TEMP/pack.out"
-          grep -E '^(tag|asset)=' "$RUNNER_TEMP/pack.out" >> "$GITHUB_OUTPUT"
+          grep -E '^(tag|asset|sha256)=' "$RUNNER_TEMP/pack.out" >> "$GITHUB_OUTPUT"
           cp wasm/dist/typst-ts-web-compiler/BUILD_INFO.json "$TYPST_COMPILER_PACK_DIR/BUILD_INFO.json"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -151,6 +153,7 @@ jobs:
     if: (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/typst-ts-compiler-')) || (github.event_name == 'workflow_dispatch' && inputs.publish && github.ref == 'refs/heads/main')
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    environment: compiler-release
     permissions:
       contents: write
       id-token: write
@@ -160,6 +163,25 @@ jobs:
         with:
           name: compiler-release
           path: release
+
+      - name: Verify the tarball checksum
+        env:
+          ASSET: ${{ needs.build.outputs.asset }}
+          SHA256: ${{ needs.build.outputs.sha256 }}
+        run: |
+          if ! [[ "$ASSET" =~ ^typst-ts-web-compiler-[0-9a-f]{12}\.tar\.gz$ ]]; then
+            echo "unexpected asset name: $ASSET" >&2
+            exit 1
+          fi
+          if ! [[ "$SHA256" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "build sha256 output is not 64 lowercase hex: '$SHA256'" >&2
+            exit 1
+          fi
+          actual="$(sha256sum "release/$ASSET" | cut -d' ' -f1)"
+          if [ "$actual" != "$SHA256" ]; then
+            echo "tarball sha256 $actual does not match the built $SHA256" >&2
+            exit 1
+          fi
 
       - name: Check the tag, the commit and existing releases
         env:
@@ -183,7 +205,13 @@ jobs:
               exit 1
             fi
           fi
-          if ref="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" --jq '.object.type + " " + .object.sha' 2>/dev/null)"; then
+          rc=0
+          ref="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" --jq '.object.type + " " + .object.sha' 2>&1)" || rc=$?
+          if [ "$rc" -ne 0 ] && ! printf '%s' "$ref" | grep -q 'HTTP 404'; then
+            echo "tag lookup failed: $ref" >&2
+            exit 1
+          fi
+          if [ "$rc" -eq 0 ]; then
             type="${ref% *}"
             sha="${ref#* }"
             if [ "$type" = tag ]; then
