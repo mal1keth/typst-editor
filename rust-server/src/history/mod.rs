@@ -46,8 +46,80 @@ pub struct RecordEdit {
     pub source: EditSource,
     pub files: Vec<FileChange>,
     pub summary: Option<String>,
+    /// Start a group of its own even for an edit by a user with one in the last 5 minutes (D-039).
+    pub new_group: bool,
 }
 
-pub async fn record_edit(_db: &Db, _edit: RecordEdit) -> Result<(), AppError> {
-    Ok(())
+const GROUP_WINDOW_MS: i64 = 5 * 60 * 1000;
+
+impl DiffType {
+    fn as_str(&self) -> &'static str {
+        match self {
+            DiffType::Create => "create",
+            DiffType::Modify => "modify",
+            DiffType::Delete => "delete",
+        }
+    }
+}
+
+fn unified_diff(f: &FileChange) -> Option<String> {
+    match (f.diff_type, &f.old_content, &f.new_content) {
+        (DiffType::Modify, Some(o), Some(n)) => Some(diff::create_patch(&f.path, o, n)),
+        (DiffType::Create, _, Some(n)) => Some(diff::create_patch(&f.path, "", n)),
+        (DiffType::Delete, Some(o), _) => Some(diff::create_patch(&f.path, o, "")),
+        _ => None,
+    }
+}
+
+/// Record an edit history entry with unified diffs (lib/history.ts recordEdit).
+pub async fn record_edit(db: &Db, edit: RecordEdit) -> Result<(), AppError> {
+    if edit.files.is_empty() {
+        return Ok(());
+    }
+    db.call(move |conn| {
+        let mut group_id: Option<String> = None;
+        if edit.source == EditSource::Edit && !edit.new_group {
+            if let Some(uid) = edit.user_id.as_deref() {
+                let recent: Option<(String, Option<String>)> = conn
+                    .query_row(
+                        "SELECT group_id, created_at FROM edit_history WHERE project_id = ?1 AND user_id = ?2 AND source = 'edit' ORDER BY created_at DESC LIMIT 1",
+                        rusqlite::params![edit.project_id, uid],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .map(Some)
+                    .or_else(|e| match e {
+                        rusqlite::Error::QueryReturnedNoRows => Ok(None),
+                        e => Err(e),
+                    })?;
+                if let Some((gid, created_at)) = recent {
+                    // Node: createdAt! (a NULL would throw); a NULL or unparseable date gives NaN
+                    // there, and NaN < window is false, so a new group.
+                    let created_at = created_at.unwrap_or_default();
+                    let with_z = if created_at.ends_with('Z') { created_at } else { format!("{created_at}Z") };
+                    if let Some(t) = crate::time::parse_js_date(&with_z) {
+                        let elapsed = crate::time::now_millis() - t.timestamp_millis();
+                        if elapsed < GROUP_WINDOW_MS {
+                            group_id = Some(gid);
+                        }
+                    }
+                }
+            }
+        }
+        let group_id = group_id.unwrap_or_else(|| nanoid::nanoid!());
+
+        let history_id = nanoid::nanoid!();
+        let summary = edit.summary.as_deref().filter(|s| !s.is_empty());
+        conn.execute(
+            "INSERT INTO edit_history (id, project_id, user_id, source, summary, group_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            rusqlite::params![history_id, edit.project_id, edit.user_id, edit.source.as_str(), summary, group_id],
+        )?;
+        for f in &edit.files {
+            conn.execute(
+                "INSERT INTO edit_history_files (id, history_id, file_path, diff_type, unified_diff) VALUES (?1, ?2, ?3, ?4, ?5)",
+                rusqlite::params![nanoid::nanoid!(), history_id, f.path, f.diff_type.as_str(), unified_diff(f)],
+            )?;
+        }
+        Ok(())
+    })
+    .await
 }
