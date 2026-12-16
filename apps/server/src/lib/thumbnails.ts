@@ -204,7 +204,7 @@ export async function renderThumbnail(slug: string): Promise<boolean> {
  * Renders `slug` once `delayMs` have passed without another call for the
  * same slug. Renders run one at a time. Timers never keep the process alive.
  */
-export function scheduleThumbnail(slug: string, delayMs = 30_000): void {
+export function scheduleThumbnail(slug: string, delayMs = envInt("THUMBNAIL_DEBOUNCE_MS", 30_000)): void {
   const pending = timers.get(slug);
   if (pending) clearTimeout(pending);
   const timer = setTimeout(() => {
