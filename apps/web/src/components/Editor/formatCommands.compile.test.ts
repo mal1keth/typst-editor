@@ -194,9 +194,9 @@ const cases: Case[] = [
   { name: "math, $a$‸$b$ inserts an empty equation", input: "$a$‸$b$", cmd: math, expect: "compiles" },
   { name: "bold, foo ‹*b›ar* baz is refused", input: "foo ‹*b›ar* baz", cmd: bold, expect: "refused" },
   { name: "bold, _b‸ar_", input: "_b‸ar_", cmd: bold, expect: "compiles" },
-  { name: "bold, two paragraphs", input: "‹one two\n\nthree four›", cmd: bold, expect: "compiles" },
-  { name: "italic, two paragraphs", input: "‹one two\n\nthree four›", cmd: italic, expect: "compiles" },
-  { name: "math, two paragraphs of one-letter words", input: "‹a b\n\nc d›", cmd: math, expect: "compiles" },
+  { name: "bold, two paragraphs (D-048(a))", input: "‹one two\n\nthree four›", cmd: bold, expect: "refused" },
+  { name: "italic, two paragraphs (D-048(a))", input: "‹one two\n\nthree four›", cmd: italic, expect: "refused" },
+  { name: "math, two paragraphs of one-letter words (D-048(a))", input: "‹a b\n\nc d›", cmd: math, expect: "refused" },
   { name: "bold, selection containing bold markup", input: "‹a *b* c›", cmd: bold, expect: "compiles" },
   { name: "italic, selection containing italic markup", input: "‹a _b_ c›", cmd: italic, expect: "compiles" },
   { name: "bold, snake_case selection", input: "a ‹foo_bar› b", cmd: bold, expect: "compiles" },
@@ -288,10 +288,10 @@ const cases: Case[] = [
   { name: "toggleList + on two headings", input: "‹= a\n= b›", cmd: list("+"), expect: "either" },
   { name: "toggleList - on mixed lines", input: "‹- a\n\n= b\n+ c›", cmd: list("-"), expect: "either" },
   { name: "setHeading 1 on mixed lines", input: "‹- a\n\n= b\n+ c›", cmd: heading(1), expect: "either" },
-  { name: "bold on two bullets", input: "‹- a\n- b›", cmd: bold, expect: "compiles" },
-  { name: "italic on two bullets", input: "‹- a\n- b›", cmd: italic, expect: "compiles" },
-  { name: "bold on a heading line", input: "‹= Intro›", cmd: bold, expect: "compiles" },
-  { name: "bold on a term line", input: "‹/ Term: def›", cmd: bold, expect: "compiles" },
+  { name: "bold on two bullets (D-048(a))", input: "‹- a\n- b›", cmd: bold, expect: "refused" },
+  { name: "italic on two bullets (D-048(a))", input: "‹- a\n- b›", cmd: italic, expect: "refused" },
+  { name: "bold on a heading line with its marker (D-052(a))", input: "‹= Intro›", cmd: bold, expect: "compiles" },
+  { name: "bold on a term line with its marker (not a D-052(a) marker)", input: "‹/ Term: def›", cmd: bold, expect: "refused" },
 
   // D-044: real failures from the first fuzz run.
   { name: "subscript keeps the ; after a word", input: "= नमस्ते‸snake_case_word;", cmd: subscript, expect: "either" },
@@ -306,6 +306,41 @@ const cases: Case[] = [
   { name: "math on foo_bar is refused", input: "typst foo‸_bar usr", cmd: math, expect: "refused" },
   { name: "math on x wraps", input: "a ‸x b", cmd: math, expect: "compiles" },
   { name: "bold splitting a grapheme is refused", input: "नमस्त‹े›", cmd: bold, expect: "refused" },
+
+  // X-02 (D-048): the third review's classes.
+  ...[bold, italic, underline, colour("red")].map(
+    (cmd, i): Case => ({
+      name: `triple-clicked paragraph, ${["bold", "italic", "underline", "red"][i]!}`,
+      input: "‹First paragraph.\n›\nSecond paragraph.",
+      cmd,
+      expect: "compiles",
+    }),
+  ),
+  { name: "bold on a blank line is refused", input: "a\n\n‸\n\nb", cmd: bold, expect: "refused" },
+  { name: "bold across two bullets is refused", input: "- it‹em one\n- item› two", cmd: bold, expect: "refused" },
+  { name: "bold across two headings is refused", input: "= Ab‹c\n= De›f", cmd: bold, expect: "refused" },
+  { name: "bold over a #set line is refused", input: "‹#set text(size: 20pt)\nBig› text here.", cmd: bold, expect: "refused" },
+  { name: "underline over a #show line is refused", input: '‹#show "XX": "YY"\nXX›', cmd: underline, expect: "refused" },
+  {
+    name: "bold on a heading with its label",
+    input: '#set heading(numbering: "1.")\n= ‹Introduction <intro>›\nSee @intro.',
+    cmd: bold,
+    expect: "compiles",
+  },
+  {
+    name: "red on a heading with its label",
+    input: '#set heading(numbering: "1.")\n= ‹Introduction <intro>›\nSee @intro.',
+    cmd: colour("red"),
+    expect: "compiles",
+  },
+  {
+    name: "setHeading 0 on a labelled, referenced heading is refused",
+    input: '#set heading(numbering: "1.")\n= Intro‸ <intro>\n\nSee @intro.',
+    cmd: heading(0),
+    expect: "refused",
+  },
+  { name: "bold on a triple-clicked list item (D-052(a))", input: "‹- buy milk\n›- eggs", cmd: bold, expect: "compiles" },
+  { name: "toggleList on a #set line is refused", input: "#set text(red)‸\n\nb", cmd: list("-"), expect: "refused" },
 ];
 
 describe("format commands compile with the real Typst compiler (D-036)", () => {

@@ -59,7 +59,10 @@ export type Expectation =
       selFrom: number;
       selTo: number;
     }
-  | { type: "unwrap" }
+  /** The wrapper's content [contentFrom, contentTo) in `before`, when known: it keeps its blocks. */
+  | { type: "unwrap"; contentFrom?: number; contentTo?: number }
+  /** A fenced raw block's fence lines removed (D-040 point 3): a line command. */
+  | { type: "unfence" }
   | { type: "lines"; lines: TargetLine[] }
   | { type: "fence"; rawFrom: number; rawTo: number }
   | { type: "replace" }
@@ -275,6 +278,264 @@ function outsideProblem(before: string, after: string, leavesBefore: Leaf[], lea
   return null;
 }
 
+// ------------------------------------------------------------ blocks (D-048(c))
+
+/** Code statements: they render nothing and scope over the rest of their markup. */
+export const CODE_STATEMENTS = new Set(["SetRule", "ShowRule", "LetBinding", "ModuleImport", "ModuleInclude"]);
+
+/** Function calls that render inline; any other call in markup (figure, block, …) counts as its own block. */
+const INLINE_FUNCS = new Set([
+  "strong",
+  "emph",
+  "underline",
+  "overline",
+  "strike",
+  "highlight",
+  "super",
+  "sub",
+  "smallcaps",
+  "text",
+  "link",
+  "ref",
+  "box",
+  "raw",
+  "upper",
+  "lower",
+  "h",
+  "linebreak",
+]);
+
+/**
+ * A block of the rendered document (D-048(c)): a paragraph, a list, enum or
+ * term item with its depth, a heading with its level, or "x" for any other
+ * block-level element (a raw block, a display equation, a figure).
+ */
+export interface Block {
+  /** "p", "ListItem:<depth>", "EnumItem:<depth>", "TermItem:<depth>", "Heading:<level>" or "x". */
+  kind: string;
+  from: number;
+  /** End of the block's own content (an item's nested items are their own blocks). */
+  to: number;
+  /** Where the block's content starts: after an item's or heading's marker. */
+  contentFrom: number;
+}
+
+function isBlockRaw(n: TNode, text: string): boolean {
+  return n.kind === "Raw" && text.slice(n.from, n.to).includes("\n");
+}
+
+function isDisplayEquation(n: TNode): boolean {
+  if (n.kind !== "Equation" || n.children.length < 3) return false;
+  return n.children[1]!.kind === "Space" || n.children[n.children.length - 2]!.kind === "Space";
+}
+
+/** The callee name of a FuncCall, or null when it isn't a plain identifier. */
+function calleeName(call: TNode, text: string): string | null {
+  const ident = call.children[0];
+  return ident && ident.kind === "Ident" ? text.slice(ident.from, ident.to) : null;
+}
+
+/** Blocks in document order (by start). */
+export function collectBlocks(root: TNode, text: string): Block[] {
+  const out: Block[] = [];
+  const visit = (markup: TNode, owner: Block | null, depth: number): void => {
+    let para: Block | null = null;
+    const extend = (from: number, to: number): void => {
+      if (owner) {
+        owner.to = Math.max(owner.to, to);
+        return;
+      }
+      if (!para) {
+        para = { kind: "p", from, to, contentFrom: from };
+        out.push(para);
+      } else para.to = to;
+    };
+    const kids = markup.children;
+    for (let i = 0; i < kids.length; i++) {
+      const n = kids[i]!;
+      switch (n.kind) {
+        case "Parbreak":
+          para = null;
+          break;
+        case "Space":
+        case "Label":
+        case "LineComment":
+        case "BlockComment":
+          break;
+        case "ListItem":
+        case "EnumItem":
+        case "TermItem": {
+          para = null;
+          const marker = n.children[0];
+          const space = n.children[1];
+          const markerEnd = marker ? marker.to : n.from;
+          const b: Block = {
+            kind: `${n.kind}:${depth + 1}`,
+            from: n.from,
+            to: markerEnd,
+            contentFrom: space && space.kind === "Space" ? space.to : markerEnd,
+          };
+          out.push(b);
+          for (const c of n.children) if (c.kind === "Markup") visit(c, b, depth + 1);
+          break;
+        }
+        case "Heading": {
+          para = null;
+          const marker = n.children[0];
+          const space = n.children[1];
+          const level = marker && marker.kind === "HeadingMarker" ? marker.to - marker.from : 0;
+          const markerEnd = marker ? marker.to : n.from;
+          out.push({
+            kind: `Heading:${level}`,
+            from: n.from,
+            to: n.to,
+            contentFrom: space && space.kind === "Space" ? space.to : markerEnd,
+          });
+          break;
+        }
+        case "Hash": {
+          const next = kids[i + 1];
+          if (!next) {
+            extend(n.from, n.to);
+            break;
+          }
+          const semi = kids[i + 2];
+          const end = semi && semi.kind === "Semicolon" && semi.from === next.to ? semi.to : next.to;
+          i += end === next.to ? 1 : 2;
+          if (CODE_STATEMENTS.has(next.kind)) break; // renders nothing
+          if (next.kind === "FuncCall" && !INLINE_FUNCS.has(calleeName(next, text) ?? "")) {
+            para = null;
+            out.push({ kind: "x", from: n.from, to: end, contentFrom: n.from });
+            break;
+          }
+          extend(n.from, end);
+          break;
+        }
+        default:
+          if (isBlockRaw(n, text) || isDisplayEquation(n)) {
+            para = null;
+            out.push({ kind: "x", from: n.from, to: n.to, contentFrom: n.from });
+          } else extend(n.from, n.to);
+      }
+    }
+  };
+  visit(root, null, 0);
+  return out.sort((a, b) => a.from - b.from);
+}
+
+function isLinePart(p: EditPart): boolean {
+  return p.expect.type === "lines" || p.expect.type === "fence" || p.expect.type === "unfence";
+}
+
+/** Does [from, to) overlap the span [sf, st) (an empty span counts when it touches)? */
+function touches(from: number, to: number, sf: number, st: number): boolean {
+  if (sf === st) return from <= sf && sf <= to;
+  return from < st && sf < to;
+}
+
+/** For each position, the index of the innermost block whose range holds it (-1: none). */
+function blockIndex(blocks: Block[], length: number): Int32Array {
+  const at = new Int32Array(length).fill(-1);
+  blocks.forEach((b, i) => at.fill(i, b.from, Math.min(b.to, length)));
+  return at;
+}
+
+/**
+ * D-048(c): block structure outside the edit. Every kept non-space character
+ * (outside the edit, or selected text a wrap or unwrap keeps) stays in a
+ * block of the same kind, depth or level; the characters of one block stay
+ * together; and no block of `after` mixes characters of two blocks, or of a
+ * block and a line command's target lines. Blocks that overlap target lines
+ * may change (a line command's own lines); nothing may merge into them.
+ */
+function blockProblem(before: string, after: string, beforeRoot: TNode, afterRoot: TNode, parts: EditPart[]): string | null {
+  const bb = collectBlocks(beforeRoot, before);
+  const ba = collectBlocks(afterRoot, after);
+  const inB = blockIndex(bb, before.length);
+  const inA = blockIndex(ba, after.length);
+  const lineParts = parts.filter(isLinePart);
+  const target = bb.map((b) => lineParts.some((p) => touches(b.from, b.to, p.span.beforeFrom, p.span.beforeTo)));
+  const TARGET = -2;
+  /** after block -> its source (a before block index, or TARGET). */
+  const source = new Map<number, number>();
+  const image = new Map<number, number>();
+  const note = (a: number, src: number): string | null => {
+    if (a < 0) return null;
+    const prev = source.get(a);
+    if (prev !== undefined && prev !== src) return `a ${ba[a]!.kind} block now joins text of two blocks`;
+    source.set(a, src);
+    return null;
+  };
+  const keep = (c: number, m: number): string | null => {
+    if (/\s/.test(before.charAt(c))) return null;
+    const b = inB[c]!;
+    const a = m >= 0 && m < after.length ? inA[m]! : -1;
+    if (b >= 0 && target[b]) return note(a, TARGET);
+    if (b < 0 || a < 0) return b === a ? null : `text at ${c} moved ${b < 0 ? "into" : "out of"} a block`;
+    if (bb[b]!.kind !== ba[a]!.kind) return `a ${bb[b]!.kind} block became ${ba[a]!.kind}`;
+    const img = image.get(b);
+    if (img !== undefined && img !== a) return `a ${bb[b]!.kind} block was split`;
+    image.set(b, a);
+    return note(a, b);
+  };
+  for (let c = 0; c < before.length; c++) {
+    let m: number | null = null;
+    let inside = false;
+    for (const p of parts) {
+      const s = p.span;
+      if (c < s.beforeFrom || c >= s.beforeTo) continue;
+      inside = true;
+      const e = p.expect;
+      if (e.type === "wrap") m = e.selFrom + (c - s.beforeFrom);
+      else if (e.type === "unwrap" && e.contentFrom !== undefined && e.contentTo !== undefined) {
+        if (c >= e.contentFrom && c < e.contentTo) m = s.afterFrom + (c - e.contentFrom);
+      }
+    }
+    if (!inside) m = mapOutside(c, parts);
+    if (m === null) continue;
+    const problem = keep(c, m);
+    if (problem) return problem;
+  }
+  // Text of a line command's target lines.
+  for (const p of lineParts) {
+    for (let m = p.span.afterFrom; m < p.span.afterTo; m++) {
+      if (/\s/.test(after.charAt(m))) continue;
+      const problem = note(inA[m]!, TARGET);
+      if (problem) return problem;
+    }
+  }
+  // Blocks with no kept text: only an edit's own blocks, which must match.
+  const lost = bb
+    .map((b, i) => (!target[i] && !image.has(i) ? i : -1))
+    .filter((i) => i >= 0);
+  const born = ba.map((_, i) => (!source.has(i) ? i : -1)).filter((i) => i >= 0);
+  const kinds = (bs: Block[], is: number[]) => is.map((i) => bs[i]!.kind).join(" ");
+  if (kinds(bb, lost) === kinds(ba, born)) return null;
+  // A wrapper that held a whole block may vanish with nothing left in its place.
+  const vanish =
+    born.length === 0 &&
+    lost.every((i) =>
+      parts.some(
+        (p) =>
+          !isLinePart(p) &&
+          p.span.beforeFrom <= bb[i]!.from &&
+          bb[i]!.to <= p.span.beforeTo &&
+          after.slice(p.span.afterFrom, p.span.afterTo).trim() === "",
+      ),
+    );
+  if (vanish) return null;
+  return `block structure changed: [${kinds(bb, lost)}] -> [${kinds(ba, born)}]`;
+}
+
+/** Code statements and labels, by kind and text: an edit must not add, drop or change any. */
+function scopeSignature(root: TNode, text: string): string {
+  const out: string[] = [];
+  walk(root, null, (n) => {
+    if (CODE_STATEMENTS.has(n.kind) || n.kind === "Label") out.push(`${n.kind}:${text.slice(n.from, n.to)}`);
+  });
+  return out.join("\n");
+}
+
 /** The span between the longest common prefix and suffix of before and after. */
 function minimalSpan(before: string, after: string): EditSpan {
   const max = Math.min(before.length, after.length);
@@ -353,6 +614,15 @@ export function validateEdit(before: string, after: string, info: EditInfo): Val
       if (!ok) return fail("the fence is not one raw block");
     }
   }
+
+  // Code statements and labels are never added, removed or changed.
+  if (scopeSignature(beforeRoot, before) !== scopeSignature(afterRoot, after)) {
+    return fail("the edit changes a code statement or a label");
+  }
+
+  // D-048(c): block structure outside the edit.
+  const blocks = blockProblem(before, after, beforeRoot, afterRoot, info.parts);
+  if (blocks) return fail(blocks);
 
   // D-044(a): every character outside the edit keeps its leaf kind and path
   // (D-047(a): whitespace only keeps its character).

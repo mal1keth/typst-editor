@@ -1,0 +1,1149 @@
+import { EditorSelection, EditorState } from "@codemirror/state";
+import type { TransactionSpec } from "@codemirror/state";
+import { createTypstCompiler, initOptions } from "@myriaddreamin/typst.ts";
+import { beforeAll, expect, it } from "vitest";
+import * as commands from "./formatCommands";
+import { leaves, parseTypst } from "./typstSyntax";
+
+/**
+ * D-049: rendered-output fuzz oracle. Random documents, selections and
+ * commands; every spec a command returns is compiled with typst.ts (D-036,
+ * with the sentinel) and, before and after, with the Typst CLI's HTML export.
+ * The HTML is parsed into blocks (p, li with depth and list type, h with
+ * level) and compared: block kinds, block text, and the one new formatting
+ * element. Results are treated generically: null, { refused: true } or a spec.
+ * The D-043 fuzz file stays as a second, cheaper check.
+ */
+
+// apps/web has no @types/node: Node built-ins are loaded through a variable
+// specifier and minimal local types.
+interface Readable {
+  on(event: "data", cb: (chunk: Uint8Array) => void): void;
+}
+interface Child {
+  stdin: { end(data: string): void };
+  stdout: Readable;
+  stderr: Readable;
+  on(event: "close", cb: (code: number | null) => void): void;
+  on(event: "error", cb: (err: Error) => void): void;
+}
+interface NodeApi {
+  readFileSync(file: URL | string): Uint8Array;
+  existsSync(file: string): boolean;
+  createRequire(url: string): { resolve(id: string): string };
+  spawn(cmd: string, args: string[], opts: { stdio: ["pipe", "pipe", "pipe"] }): Child;
+}
+async function nodeApi(): Promise<NodeApi> {
+  const fsName = "node:fs";
+  const moduleName = "node:module";
+  const cpName = "node:child_process";
+  const fs = (await import(/* @vite-ignore */ fsName)) as Pick<NodeApi, "readFileSync" | "existsSync">;
+  const mod = (await import(/* @vite-ignore */ moduleName)) as Pick<NodeApi, "createRequire">;
+  const cp = (await import(/* @vite-ignore */ cpName)) as Pick<NodeApi, "spawn">;
+  return { readFileSync: fs.readFileSync, existsSync: fs.existsSync, createRequire: mod.createRequire, spawn: cp.spawn };
+}
+const env: Record<string, string | undefined> =
+  (globalThis as unknown as { process?: { env: Record<string, string | undefined> } }).process?.env ?? {};
+
+const HEADER = '#set text(font: "Noto Sans")\n';
+const SENTINEL = "SENTINEL-d049";
+const SEED = 20261217;
+const CASES = 5000;
+const CASES_PER_DOC = 5;
+const POOL = 8;
+/** Failing cases shown per category (FUZZ_EXAMPLES overrides; handy when fixing the commands). */
+const EXAMPLES = Number(env.FUZZ_EXAMPLES ?? 3);
+const FONT_DIR = decodeURIComponent(new URL("../../../public/fonts/typst/", import.meta.url).pathname);
+const HTML_WARNING = "html export is under active development and incomplete";
+
+type Compiler = ReturnType<typeof createTypstCompiler>;
+let compiler: Compiler;
+let node: NodeApi;
+let typstBin: string;
+
+function findTypst(): string {
+  const fromEnv = env.TYPST_BIN;
+  if (fromEnv) {
+    if (!node.existsSync(fromEnv)) throw new Error(`TYPST_BIN is set to ${fromEnv}, but no file exists there`);
+    return fromEnv;
+  }
+  for (const dir of (env.PATH ?? "").split(":")) {
+    if (dir && node.existsSync(`${dir}/typst`)) return `${dir}/typst`;
+  }
+  throw new Error(
+    "The Typst CLI was not found: set TYPST_BIN to the typst binary or put `typst` on PATH. " +
+      "formatCommands.render.fuzz.test.ts needs it for HTML export (D-049) and never skips.",
+  );
+}
+
+/** D-051(a): 0.14's HTML export drops every equation, so the oracle needs 0.15 or newer. */
+async function checkTypstVersion(): Promise<void> {
+  const text = await new Promise<string>((resolve) => {
+    const child = node.spawn(typstBin, ["--version"], { stdio: ["pipe", "pipe", "pipe"] });
+    const out: Uint8Array[] = [];
+    child.stdout.on("data", (c) => out.push(c));
+    child.on("error", (e) => resolve(`error: ${e.message}`));
+    child.on("close", () => resolve(concat(out)));
+    child.stdin.end("");
+  });
+  const m = /typst (\d+)\.(\d+)\./.exec(text);
+  if (!m || (Number(m[1]) === 0 && Number(m[2]) < 15)) {
+    throw new Error(
+      `${typstBin} reports ${JSON.stringify(text.trim())}; the render fuzz test needs Typst 0.15 or newer ` +
+        "(0.14's HTML export drops equations). Set TYPST_BIN to a 0.15 binary.",
+    );
+  }
+}
+
+beforeAll(async () => {
+  node = await nodeApi();
+  typstBin = findTypst();
+  await checkTypstVersion();
+  const req = node.createRequire(import.meta.url);
+  const wasm = node.readFileSync(req.resolve("@myriaddreamin/typst-ts-web-compiler/pkg/typst_ts_web_compiler_bg.wasm"));
+  const fonts = ["Regular", "Bold", "Italic", "BoldItalic"].map(
+    (s) => new Uint8Array(node.readFileSync(new URL(`../../../public/fonts/typst/NotoSans-${s}.ttf`, import.meta.url))),
+  );
+  compiler = createTypstCompiler();
+  await compiler.init({
+    getModule: () => wasm,
+    // assets: false stops typst.ts fetching its default fonts: no network.
+    beforeBuild: [initOptions.loadFonts(fonts, { assets: false })],
+  });
+}, 60_000);
+
+// ------------------------------------------------------------------ typst.ts
+
+/** D-036 compile with the sentinel; "" when clean (the math-font error is the only one allowed). */
+async function diagnose(body: string): Promise<string> {
+  await compiler.reset();
+  compiler.addSource("/main.typ", `${HEADER}${body}\n#context panic("${SENTINEL}")\n`);
+  const res = await compiler.compile({ mainFilePath: "/main.typ", format: 1, diagnostics: "full" });
+  const all = res.diagnostics ?? [];
+  const noMathFont = all.some((d) => d.message === "no font could be found");
+  const isSentinel = (d: (typeof all)[number]) => (d.message ?? "").includes(SENTINEL);
+  const diags = all.filter((d) => d.message !== "no font could be found" && !isSentinel(d));
+  if (diags.length > 0) {
+    return diags
+      .map((d) => `${d.severity ?? ""} ${d.range ? `${d.range} ` : ""}${d.message ?? JSON.stringify(d)}`)
+      .join("\n");
+  }
+  if (!noMathFont && !all.some(isSentinel)) return "the end of the document was never reached (silent truncation)";
+  return "";
+}
+
+// ---------------------------------------------------------------------- CLI
+
+function makePool(n: number): <T>(fn: () => Promise<T>) => Promise<T> {
+  let active = 0;
+  const waiting: Array<() => void> = [];
+  return async <T>(fn: () => Promise<T>): Promise<T> => {
+    while (active >= n) await new Promise<void>((r) => waiting.push(r));
+    active++;
+    try {
+      return await fn();
+    } finally {
+      active--;
+      waiting.shift()?.();
+    }
+  };
+}
+const pool = makePool(POOL);
+
+interface CliResult {
+  /** "" when clean: exit 0 and no diagnostic except the HTML-export warning. */
+  problem: string;
+  html: string;
+}
+
+function concat(chunks: Uint8Array[]): string {
+  let len = 0;
+  for (const c of chunks) len += c.length;
+  const all = new Uint8Array(len);
+  let off = 0;
+  for (const c of chunks) {
+    all.set(c, off);
+    off += c.length;
+  }
+  return new TextDecoder().decode(all);
+}
+
+function cliOnce(body: string): Promise<CliResult> {
+  return new Promise((resolve) => {
+    const args = ["compile", "--features", "html", "--format", "html", "--font-path", FONT_DIR, "--ignore-system-fonts", "-", "-"];
+    const child = node.spawn(typstBin, args, { stdio: ["pipe", "pipe", "pipe"] });
+    const out: Uint8Array[] = [];
+    const err: Uint8Array[] = [];
+    child.stdout.on("data", (c) => out.push(c));
+    child.stderr.on("data", (c) => err.push(c));
+    child.on("error", (e) => resolve({ problem: `cannot run ${typstBin}: ${e.message}`, html: "" }));
+    child.on("close", (code) => {
+      const stderr = concat(err);
+      const diags = stderr
+        .split("\n")
+        .filter((l) => /^(warning|error)\b/.test(l))
+        .filter((l) => !(l.startsWith("warning") && l.includes(HTML_WARNING)));
+      const problems = [...diags];
+      if (code !== 0) problems.unshift(`exit code ${code}`);
+      resolve({ problem: problems.join("; "), html: concat(out) });
+    });
+    child.stdin.end(HEADER + body);
+  });
+}
+const cli = (body: string): Promise<CliResult> => pool(() => cliOnce(body));
+
+// --------------------------------------------------------------------- HTML
+
+interface El {
+  tag: string;
+  attrs: Record<string, string>;
+  children: Array<El | string>;
+}
+const VOID = new Set(["br", "hr", "img", "meta", "link", "input", "wbr", "col", "source", "area", "base", "embed", "param", "track"]);
+
+function decodeEntities(s: string): string {
+  return s.replace(/&(#x[0-9a-fA-F]+|#[0-9]+|amp|lt|gt|quot|apos|nbsp);/g, (_m, e: string) => {
+    if (e[0] === "#") return String.fromCodePoint(e[1] === "x" ? parseInt(e.slice(2), 16) : parseInt(e.slice(1), 10));
+    return ({ amp: "&", lt: "<", gt: ">", quot: '"', apos: "'", nbsp: " " } as Record<string, string>)[e];
+  });
+}
+
+/** A small tokenizer for Typst's well-formed HTML: the <body> only. */
+function parseHtml(html: string): El {
+  const start = html.indexOf("<body>");
+  const end = html.lastIndexOf("</body>");
+  const body = start >= 0 && end > start ? html.slice(start + 6, end) : "";
+  const root: El = { tag: "body", attrs: {}, children: [] };
+  const stack: El[] = [root];
+  const re = /<(\/?)([a-zA-Z][\w-]*)((?:\s+[^\s=>/]+(?:="[^"]*")?)*)\s*(\/?)>|([^<]+)/g;
+  for (const m of body.matchAll(re)) {
+    const top = stack[stack.length - 1];
+    if (m[5] !== undefined) {
+      top.children.push(decodeEntities(m[5]));
+      continue;
+    }
+    const tag = m[2].toLowerCase();
+    if (m[1] === "/") {
+      const i = stack.map((e) => e.tag).lastIndexOf(tag);
+      if (i > 0) stack.length = i;
+      continue;
+    }
+    const attrs: Record<string, string> = {};
+    for (const a of (m[3] ?? "").matchAll(/([^\s=]+)(?:="([^"]*)")?/g)) attrs[a[1]] = decodeEntities(a[2] ?? "");
+    const el: El = { tag, attrs, children: [] };
+    top.children.push(el);
+    if (!VOID.has(tag) && m[4] !== "/") stack.push(el);
+  }
+  return root;
+}
+
+function textOf(n: El | string): string {
+  if (typeof n === "string") return n;
+  if (n.tag === "br") return " ";
+  return n.children.map(textOf).join("");
+}
+const norm = (s: string): string => s.replace(/\s+/g, " ").trim();
+
+interface Block {
+  kind: string;
+  /** Normalised text, with references as rendered. */
+  text: string;
+  /** Text with references as `@label` and heading numbering removed (for line commands). */
+  plain: string;
+  /** Formatting elements directly in this block (not in nested blocks): tag -> texts. */
+  fmt: Map<string, string[]>;
+}
+interface Rendered {
+  blocks: Block[];
+  /** Text and formatting outside every p, li and h (raw blocks, figures, display maths). */
+  outside: Block;
+  /** References and ids, in order. */
+  anchors: string[];
+}
+
+function fmtKey(el: El): string | null {
+  switch (el.tag) {
+    case "strong":
+    case "em":
+    case "s":
+    case "mark":
+    case "sup":
+    case "sub":
+    case "code":
+      return el.tag;
+    case "span": {
+      const style = el.attrs.style ?? "";
+      if (style.includes("underline")) return "u";
+      if (style.includes("small-caps")) return "sc";
+      return null;
+    }
+    default:
+      return null;
+  }
+}
+
+function analyse(html: string): Rendered {
+  const root = parseHtml(html);
+  const blocks: Block[] = [];
+  const anchors: string[] = [];
+  const parts = new Map<Block, { text: string[]; plain: string[] }>();
+  const newBlock = (kind: string): Block => {
+    const b: Block = { kind, text: "", plain: "", fmt: new Map() };
+    parts.set(b, { text: [], plain: [] });
+    return b;
+  };
+  const outside = newBlock("outside");
+  const walk = (n: El | string, cur: Block, lists: string[], parent?: El): void => {
+    if (typeof n === "string") {
+      parts.get(cur)!.text.push(n);
+      parts.get(cur)!.plain.push(n);
+      return;
+    }
+    if (n.attrs.id !== undefined) anchors.push(`#${n.attrs.id}`);
+    let target = cur;
+    const h = /^h([1-6])$/.exec(n.tag);
+    // A paragraph directly inside a list item (a wide list) is part of the item's block.
+    const pInItem = n.tag === "p" && cur.kind.startsWith("li:") && parent?.tag === "li";
+    if ((n.tag === "p" && !pInItem) || n.tag === "li" || h) {
+      const kind = h ? `h${Number(h[1]) - 1}` : n.tag === "li" ? `li:${lists.length}:${lists[lists.length - 1] ?? "?"}` : "p";
+      target = newBlock(kind);
+      blocks.push(target);
+    }
+    if (n.tag === "br") {
+      parts.get(target)!.text.push(" ");
+      parts.get(target)!.plain.push(" ");
+      return;
+    }
+    const key = fmtKey(n);
+    if (key) {
+      const list = target.fmt.get(key) ?? [];
+      list.push(norm(textOf(n)));
+      target.fmt.set(key, list);
+    }
+    if (n.tag === "a") {
+      const href = n.attrs.href ?? "";
+      anchors.push(`${href}|${norm(textOf(n))}`);
+      if (href.startsWith("#")) {
+        parts.get(target)!.text.push(textOf(n));
+        parts.get(target)!.plain.push(`@${href.slice(1)}`);
+        return;
+      }
+    }
+    const nextLists = n.tag === "ul" || n.tag === "ol" ? [...lists, n.tag] : lists;
+    for (const c of n.children) walk(c, target, nextLists, n);
+  };
+  for (const c of root.children) walk(c, outside, []);
+  for (const [b, p] of parts) {
+    b.text = norm(p.text.join(""));
+    b.plain = norm(p.plain.join(""));
+    if (b.kind.startsWith("h")) b.plain = b.plain.replace(/^\d+(\.\d+)*\.?(\s+|$)/, "");
+  }
+  return { blocks, outside, anchors };
+}
+
+// ---------------------------------------------------------------- generator
+
+function mulberry32(seed: number): () => number {
+  let a = seed >>> 0;
+  return () => {
+    a = (a + 0x6d2b79f5) >>> 0;
+    let t = a;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+const rand = mulberry32(SEED);
+const pick = <T>(xs: readonly T[]): T => xs[Math.floor(rand() * xs.length)];
+const int = (n: number): number => Math.floor(rand() * n);
+const chance = (p: number): boolean => rand() < p;
+
+const PLAIN_WORDS = ["hello", "world", "typst", "editor", "alpha", "beta", "the", "a", "sat", "on", "mat", "dog", "नमस्ते", "किताब", "हिन्दी", "भाषा", "don't", "O'Brien"];
+const PLAIN_PUNCT = [".", ",", ";", ":", "!", "?", "'", "-", "।"];
+const WORDS = [...PLAIN_WORDS, "cat", "cat", "foo_bar", "snake_case_word", "my_var_2", "Ananya's"];
+/** The earlier fuzz file's punctuation and markup fragments, plus raw, maths, a URL and escapes. */
+const EXTRA = [
+  "/", ".", ",", ";", ":", "-", "—", "…", "%", "।",
+  "https://x.example/a_b", "usr/bin", "config.yaml", "init()", "item[0]",
+  "*b*", "_e_", "_some cat_", "$x$", "$x^2$", "`c`", "`int x`", "#strong[s]", "#emph[e];", "\\$5", "\\*",
+];
+
+/** One plain-prose sentence: words, spaces and `. , ; : ! ? ' - ।`. */
+function plainProse(): string {
+  const n = 3 + int(10);
+  const out: string[] = [];
+  for (let i = 0; i < n; i++) {
+    let w = pick(PLAIN_WORDS);
+    if (chance(0.25)) w += pick(PLAIN_PUNCT.filter((p) => p !== "-"));
+    out.push(w);
+    if (i < n - 1 && chance(0.08)) out.push("-");
+  }
+  return out.join(" ");
+}
+
+interface DocContext {
+  refs: string[];
+  hasLet: boolean;
+}
+
+function sentence(ctx: DocContext): string {
+  const n = 2 + int(7);
+  const out: string[] = [];
+  for (let i = 0; i < n; i++) {
+    const r = rand();
+    if (r < 0.62) out.push(pick(WORDS) + (chance(0.15) ? pick([".", ",", ";", ":", "!", "?"]) : ""));
+    else if (r < 0.9) out.push(pick(EXTRA));
+    else if (r < 0.96 && ctx.refs.length > 0) out.push(`@${pick(ctx.refs)}`);
+    else if (ctx.hasLet) out.push("#name");
+    else out.push(pick(WORDS));
+  }
+  // A list or heading marker at the start of a paragraph line would change its kind.
+  while (/^([-+]|=|\d+\.)(\s|$)/.test(out[0]) || out[0] === "/") out[0] = pick(PLAIN_WORDS);
+  return out.join(" ");
+}
+
+interface Generated {
+  doc: string;
+  plain: boolean;
+  labels: string[];
+}
+
+function genStructured(): Generated {
+  // Plan the blocks first so references can point at labels anywhere.
+  const numbering = chance(0.4);
+  type Plan = { kind: "p" | "h" | "list" | "raw" | "fig" | "rule"; label?: string; rule?: string };
+  const plan: Plan[] = [];
+  const nBlocks = 2 + int(5);
+  let labelN = 0;
+  for (let i = 0; i < nBlocks; i++) {
+    const r = rand();
+    if (r < 0.38) plan.push({ kind: "p" });
+    else if (r < 0.58) plan.push({ kind: "h", label: chance(0.6) ? `h${++labelN}` : undefined });
+    else if (r < 0.85) plan.push({ kind: "list" });
+    else if (r < 0.92) plan.push({ kind: "raw" });
+    else plan.push({ kind: "fig", label: `fig${++labelN}` });
+  }
+  const rules: string[] = [];
+  if (numbering) rules.push('#set heading(numbering: "1.")');
+  if (chance(0.4)) rules.push('#show "cat": "dog"');
+  if (chance(0.25)) rules.push("#show emph: strong");
+  const hasLet = chance(0.25);
+  if (hasLet) rules.push("#let name = [Ann]");
+  // Rules go at the top or between blocks (before any use of #name).
+  for (const rule of rules) {
+    // Heading numbering must come before any heading a reference points at.
+    const at = rule.startsWith("#let") || rule.startsWith("#set heading") ? 0 : chance(0.5) ? 0 : int(plan.length + 1);
+    plan.splice(at, 0, { kind: "rule", rule });
+  }
+  const labels = plan.filter((b) => b.label && (b.kind === "fig" || numbering)).map((b) => b.label!);
+  const ctx: DocContext = { refs: labels, hasLet };
+  const parts: string[] = [];
+  for (let i = 0; i < plan.length; i++) {
+    const b = plan[i];
+    let text: string;
+    switch (b.kind) {
+      case "rule":
+        text = b.rule!;
+        break;
+      case "p":
+        text = chance(0.3) ? `${sentence(ctx)}\n${sentence(ctx)}` : sentence(ctx);
+        break;
+      case "h":
+        text = `${"=".repeat(1 + int(3))} ${sentence(ctx)}${b.label ? ` <${b.label}>` : ""}`;
+        break;
+      case "raw":
+        text = "```\nlet x = 1\n```";
+        break;
+      case "fig":
+        text = `#figure([Box], caption: [A box]) <${b.label}>`;
+        break;
+      case "list": {
+        const items: string[] = [];
+        let depth = 0;
+        const enumList = chance(0.4);
+        const nItems = 1 + int(4);
+        for (let k = 0; k < nItems; k++) {
+          depth = k === 0 ? 0 : Math.min(2, Math.max(0, depth + pick([-1, 0, 0, 1])));
+          const marker = enumList ? (chance(0.15) ? `${k + 1}.` : "+") : chance(0.85) ? "-" : "+";
+          items.push(`${"  ".repeat(depth)}${marker} ${sentence(ctx)}`);
+        }
+        text = items.join("\n");
+        break;
+      }
+    }
+    parts.push(text);
+    if (i < plan.length - 1) parts.push(chance(0.75) ? "\n\n" : "\n");
+  }
+  return { doc: parts.join(""), plain: false, labels };
+}
+
+function genDoc(): Generated {
+  if (chance(0.3)) return { doc: plainProse(), plain: true, labels: [] };
+  return genStructured();
+}
+
+// --------------------------------------------------------------- selections
+
+interface Line {
+  from: number;
+  to: number;
+  text: string;
+}
+function linesOf(doc: string): Line[] {
+  const out: Line[] = [];
+  let from = 0;
+  for (const text of doc.split("\n")) {
+    out.push({ from, to: from + text.length, text });
+    from += text.length + 1;
+  }
+  return out;
+}
+const isBlank = (l: Line): boolean => l.text.trim() === "";
+/** toggleRaw's rule: a non-empty selection whose lines differ (a selection ending at a line start excludes that line). */
+function spansLines(doc: string, s: { anchor: number; head: number }): boolean {
+  const from = Math.min(s.anchor, s.head);
+  const to = Math.max(s.anchor, s.head);
+  if (from === to) return false;
+  const lines = linesOf(doc);
+  const first = lines.findIndex((l) => l.from <= from && from <= l.to);
+  const last = lines.findIndex((l) => l.from <= to && to <= l.to);
+  return first !== last;
+}
+const isItemOrHeading = (l: Line): boolean => /^\s*([-+]|=+|\d+\.)\s/.test(l.text);
+const between = (a: number, b: number): number => a + int(b - a + 1);
+
+interface Sel {
+  anchor: number;
+  head: number;
+  shape: string;
+}
+function sel(a: number, b: number, shape: string): Sel {
+  return chance(0.15) ? { anchor: b, head: a, shape } : { anchor: a, head: b, shape };
+}
+
+function genSelection(g: Generated): Sel {
+  const doc = g.doc;
+  const lines = linesOf(doc);
+  const nonBlank = lines.filter((l) => !isBlank(l));
+  const randomPos = (): number => int(doc.length + 1);
+  if (g.plain) {
+    const r = rand();
+    if (r < 0.4) {
+      const p = randomPos();
+      return sel(p, p, "cursor");
+    }
+    if (r < 0.75) {
+      const a = randomPos();
+      const b = randomPos();
+      return sel(Math.min(a, b), Math.max(a, b), "range");
+    }
+    if (r < 0.85) return sel(0, doc.length, "whole line");
+    const words = [...doc.matchAll(/[^\s]+/g)];
+    const w = pick(words);
+    return sel(w.index, w.index + w[0].length, "word");
+  }
+  const r = rand();
+  if (r < 0.15) {
+    const l = pick(nonBlank);
+    return sel(l.from, Math.min(doc.length, l.to + 1), "triple-click");
+  }
+  if (r < 0.25) {
+    const idx = lines.indexOf(pick(nonBlank));
+    let a = idx;
+    let b = idx;
+    while (a > 0 && !isBlank(lines[a - 1])) a--;
+    while (b < lines.length - 1 && !isBlank(lines[b + 1])) b++;
+    const end = chance(0.3) ? Math.min(doc.length, lines[b].to + 1) : lines[b].to;
+    return sel(lines[a].from, end, "paragraph");
+  }
+  if (r < 0.4) {
+    const idx = lines.map((l, i) => (isItemOrHeading(l) && lines.slice(i + 1).some(isItemOrHeading) ? i : -1)).filter((i) => i >= 0);
+    if (idx.length > 0) {
+      const i = pick(idx);
+      const j = lines.findIndex((l, k) => k > i && isItemOrHeading(l));
+      return sel(between(lines[i].from, lines[i].to), between(lines[j].from, lines[j].to), "across items");
+    }
+  }
+  if (r < 0.5) {
+    const labels = [...doc.matchAll(/ ?<[\w\-.:]+>/g)];
+    if (labels.length > 0) {
+      const m = pick(labels);
+      const lStart = m.index;
+      const lEnd = m.index + m[0].length;
+      const line = lines.find((l) => l.from <= lStart && lStart <= l.to)!;
+      const textStart = line.from + (/^\s*(=+|[-+]|\d+\.)?\s*/.exec(line.text)?.[0].length ?? 0);
+      const s = rand();
+      if (s < 0.4) return sel(textStart, lEnd, "label (Shift+End)");
+      if (s < 0.6) return sel(lStart + (m[0][0] === " " ? 1 : 0), lEnd, "label");
+      return sel(between(textStart, lStart), between(lStart, lEnd), "label (partial)");
+    }
+  }
+  if (r < 0.58) {
+    const blanks = lines.filter(isBlank);
+    if (blanks.length > 0) {
+      const l = pick(blanks);
+      if (chance(0.5)) return sel(l.from, l.from, "blank line");
+      const next = lines.find((x) => x.from > l.from && !isBlank(x));
+      return sel(l.from, next ? between(next.from, next.to) : l.to, "from a blank line");
+    }
+  }
+  if (r < 0.78) {
+    const p = randomPos();
+    return sel(p, p, "cursor");
+  }
+  const a = randomPos();
+  const b = randomPos();
+  return sel(Math.min(a, b), Math.max(a, b), "range");
+}
+
+// ----------------------------------------------------------------- commands
+
+type Group = "format" | "colour" | "literal" | "line";
+interface Cmd {
+  name: string;
+  base: string;
+  group: Group;
+  /** The HTML element bold..smallCaps and inline raw must add or remove (D-049 step 5). */
+  tag?: string;
+  run: (s: EditorState) => unknown;
+}
+const anyCmds = commands as unknown as Record<string, (...a: unknown[]) => unknown>;
+const call =
+  (name: string, ...args: unknown[]) =>
+  (s: EditorState): unknown =>
+    anyCmds[name](s, ...args);
+
+const FORMAT_TAGS: Record<string, string> = {
+  bold: "strong",
+  italic: "em",
+  underline: "u",
+  strike: "s",
+  highlight: "mark",
+  superscript: "sup",
+  subscript: "sub",
+  smallCaps: "sc",
+};
+const INLINE = [...Object.keys(FORMAT_TAGS), "setTextColour", "math", "toggleRaw", "insertReference"];
+const LINE = ["setHeading", "toggleList"];
+const ALL_COMMANDS = [...INLINE, ...LINE];
+
+function genCommand(g: Generated): Cmd {
+  const base = pick(ALL_COMMANDS);
+  if (base in FORMAT_TAGS) return { name: base, base, group: "format", tag: FORMAT_TAGS[base], run: call(base) };
+  switch (base) {
+    case "setTextColour": {
+      const c = pick(commands.TYPST_COLOURS);
+      return { name: `setTextColour(${c})`, base, group: "colour", run: call(base, c) };
+    }
+    case "math":
+      return { name: base, base, group: "literal", run: call(base) };
+    case "toggleRaw":
+      return { name: base, base, group: "literal", tag: "code", run: call(base) };
+    case "insertReference": {
+      const label = g.labels.length > 0 && chance(0.8) ? pick(g.labels) : null;
+      return { name: `insertReference(${JSON.stringify(label)})`, base, group: "literal", run: call(base, label) };
+    }
+    case "setHeading": {
+      const l = pick([0, 1, 2, 3]);
+      return { name: `setHeading(${l})`, base, group: "line", run: call(base, l) };
+    }
+    default: {
+      const m = pick(["-", "+"]);
+      return { name: `toggleList(${JSON.stringify(m)})`, base, group: "line", run: call(base, m) };
+    }
+  }
+}
+
+// ------------------------------------------------------------------- oracle
+
+type Category = "I-1 paragraph merge" | "I-2 structure" | "I-3 code or label" | "other";
+const CATEGORIES: Category[] = ["I-1 paragraph merge", "I-2 structure", "I-3 code or label", "other"];
+
+interface Case {
+  index: number;
+  gen: Generated;
+  sel: Sel;
+  cmd: Cmd;
+  after: string;
+}
+interface Failure {
+  c: Case;
+  category: Category;
+  message: string;
+}
+
+const VISIBLE = new Set(["Text", "SmartQuote", "Shorthand", "Escape", "MathText", "MathIdent", "RawTrimmed", "Link"]);
+const letters = (s: string): string => s.normalize("NFKC").replace(/[^\p{L}\p{N}\p{M}]/gu, "");
+const WORD_CHAR = /[\p{L}\p{N}\p{M}_'’]/u;
+
+const LABEL_RE = /<[\p{L}\p{N}_][\p{L}\p{N}_\-.:]*>/gu;
+const BLOCK_MARKER = /^\s*(?:=+|[-+]|\d+\.)\s/;
+
+/**
+ * The range bold..smallCaps and inline raw act on: the word around a cursor, or
+ * the selection shrunk as D-052(a) says: trim whitespace and newlines; move a
+ * start at or inside a line's block marker past the marker and its space;
+ * drop labels (and the whitespace before them) at either end.
+ */
+function targetRange(doc: string, s: Sel): [number, number] {
+  let a = Math.min(s.anchor, s.head);
+  let b = Math.max(s.anchor, s.head);
+  if (a === b) {
+    // An apostrophe is part of a word only between two word characters (don't, not on').
+    const inWord = (i: number): boolean =>
+      i >= 0 && i < doc.length && WORD_CHAR.test(doc[i]) &&
+      (!/['’]/.test(doc[i]) || (i > 0 && /[\p{L}\p{N}\p{M}_]/u.test(doc[i - 1]) && /[\p{L}\p{N}\p{M}_]/u.test(doc[i + 1] ?? "")));
+    while (inWord(a - 1)) a--;
+    while (inWord(b)) b++;
+    return [a, b];
+  }
+  const trim = () => {
+    while (a < b && /\s/.test(doc[a])) a++;
+    while (b > a && /\s/.test(doc[b - 1])) b--;
+  };
+  trim();
+  const lineFrom = doc.lastIndexOf("\n", a - 1) + 1;
+  const marker = BLOCK_MARKER.exec(doc.slice(lineFrom));
+  if (marker && a < lineFrom + marker[0].length) a = Math.min(b, lineFrom + marker[0].length);
+  trim();
+  for (const m of doc.matchAll(LABEL_RE)) {
+    const from = m.index;
+    const to = m.index + m[0].length;
+    if (b > from && b <= to) b = from; // the label at the end
+    if (a >= from && a < to) a = Math.min(b, to); // the label at the start
+    if (a > b) a = b;
+    trim();
+  }
+  return [a, b];
+}
+
+/** The rendered text expected inside the new element: exact letters, or (with a reference) its non-reference pieces in order. */
+type Expected = { exact: string } | { pieces: string[] };
+
+function expectedText(doc: string, s: Sel, raw: boolean): Expected | null {
+  const [a, b] = targetRange(doc, s);
+  if (raw) return { exact: letters(doc.slice(a, b)) };
+  // D-052(b)3: a string show rule applies only to text after its line.
+  const rules = [...doc.matchAll(/^#show "([^"]+)": "([^"]+)"[^\n]*$/gm)].map((m) => ({ end: m.index + m[0].length, from: m[1], to: m[2] }));
+  const pieces: string[] = [""];
+  let hasRef = false;
+  for (const l of leaves(parseTypst(doc))) {
+    if (l.to <= a || l.from >= b) continue;
+    if (l.kind === "Ident") return null;
+    // D-052(b)1: a reference renders as "Section 1" or "Figure 1": unpredictable.
+    if (l.kind === "RefMarker" || l.path.split("/").includes("Ref")) {
+      hasRef = true;
+      if (pieces[pieces.length - 1] !== "") pieces.push("");
+      continue;
+    }
+    if (!VISIBLE.has(l.kind)) continue;
+    let text = doc.slice(Math.max(a, l.from), Math.min(b, l.to));
+    for (const r of rules) if (l.from >= r.end) text = text.replaceAll(r.from, r.to);
+    pieces[pieces.length - 1] += text;
+  }
+  if (!hasRef) return { exact: letters(pieces.join("")) };
+  return { pieces: pieces.map(letters).filter((p) => p !== "") };
+}
+
+/** Whether the element's text matches what is expected. */
+function matchesExpected(text: string, want: Expected): boolean {
+  const got = letters(text);
+  if ("exact" in want) return got === want.exact;
+  let at = 0;
+  for (const p of want.pieces) {
+    const i = got.indexOf(p, at);
+    if (i < 0) return false;
+    at = i + p.length;
+  }
+  return true;
+}
+
+/** The edit touches a #set/#show/#let line or a label. */
+function touchesCodeOrLabel(before: string, after: string, s: Sel): boolean {
+  let p = 0;
+  const max = Math.min(before.length, after.length);
+  while (p < max && before[p] === after[p]) p++;
+  let sfx = 0;
+  while (sfx < max - p && before[before.length - 1 - sfx] === after[after.length - 1 - sfx]) sfx++;
+  const from = Math.min(p, s.anchor, s.head);
+  const to = Math.max(before.length - sfx, s.anchor, s.head);
+  for (const l of linesOf(before)) {
+    if (/^\s*#(set|show|let|import|include)\b/.test(l.text) && l.from <= to && from <= l.to) return true;
+  }
+  for (const m of before.matchAll(/<[\w\-.:]+>/g)) {
+    if (m.index <= to && from <= m.index + m[0].length) return true;
+  }
+  return false;
+}
+
+function multisetDiff(a: string[], b: string[]): string[] {
+  const rest = [...b];
+  const out: string[] = [];
+  for (const x of a) {
+    const i = rest.indexOf(x);
+    if (i >= 0) rest.splice(i, 1);
+    else out.push(x);
+  }
+  return out;
+}
+
+function fmtEqual(x: Block, y: Block): boolean {
+  const keys = new Set([...x.fmt.keys(), ...y.fmt.keys()]);
+  for (const k of keys) {
+    const a = x.fmt.get(k) ?? [];
+    const b = y.fmt.get(k) ?? [];
+    if (a.length !== b.length || multisetDiff(a, b).length > 0) return false;
+  }
+  return true;
+}
+
+// D-051(c): line commands (setHeading, toggleList, multi-line toggleRaw).
+// Target lines are found by diffing the source line by line. To learn which
+// rendered blocks hold which target line, the before and after documents are
+// compiled once more with a marker word at the start of each target line's
+// content (MARK<n>MARK, n = the line's index in that document).
+
+const MARK = /XZQ(\d+)QZX/g;
+const markOf = (n: number): string => `XZQ${n}QZX`;
+/** Leading indentation and markers, possibly stacked (`- == Heading`): the marker word goes after them. */
+const LEAD = /^\s*(?:(?:=+|[-+]|\d+\.)(?:\s+|$))*/;
+
+/** A marker would not change the line's structure (no new paragraph, no broken fence or code line). */
+function markable(text: string): boolean {
+  if (text.trim() === "" || /^\s*```/.test(text)) return false;
+  const content = text.slice(LEAD.exec(text)![0].length);
+  return content !== "" && !/^#(set|show|let|import|include|figure)\b/.test(content);
+}
+
+function markLines(doc: string, targets: number[]): string {
+  const lines = doc.split("\n");
+  for (const n of targets) {
+    if (!markable(lines[n])) continue;
+    const lead = LEAD.exec(lines[n])![0];
+    lines[n] = `${lead}${markOf(n)} ${lines[n].slice(lead.length)}`;
+  }
+  return lines.join("\n");
+}
+
+const markersIn = (text: string): number[] => [...text.matchAll(MARK)].map((m) => Number(m[1]));
+
+/** Target lines of before and after: the lines that differ (same line count), or the differing middle. */
+function targetLines(before: string, after: string): { tb: number[]; ta: number[] } {
+  const lb = before.split("\n");
+  const la = after.split("\n");
+  if (lb.length === la.length) {
+    const t = lb.map((_, i) => i).filter((i) => lb[i] !== la[i]);
+    return { tb: t, ta: t };
+  }
+  let p = 0;
+  while (p < Math.min(lb.length, la.length) && lb[p] === la[p]) p++;
+  let s = 0;
+  while (s < Math.min(lb.length, la.length) - p && lb[lb.length - 1 - s] === la[la.length - 1 - s]) s++;
+  const range = (a: number, b: number) => Array.from({ length: Math.max(0, b - a) }, (_, i) => a + i);
+  return { tb: range(p, lb.length - s), ta: range(p, la.length - s) };
+}
+
+const sameBlock = (x: Block, y: Block): boolean => x.kind === y.kind && x.plain === y.plain;
+const describe = (bs: Block[]): string => JSON.stringify(bs.map((x) => `${x.kind} ${x.plain}`));
+
+async function checkLine(c: Case, before: Rendered, after: Rendered): Promise<{ category: Category; message: string } | null> {
+  const { tb, ta } = targetLines(c.gen.doc, c.after);
+  const [mb, ma] = await Promise.all([cli(markLines(c.gen.doc, tb)), cli(markLines(c.after, ta))]);
+  if (mb.problem !== "" || ma.problem !== "") {
+    return { category: "other", message: `[oracle] a marked document did not compile: ${mb.problem || ma.problem}` };
+  }
+  const MB = analyse(mb.html);
+  const MA = analyse(ma.html);
+  const kinds = (r: Rendered) => r.blocks.map((b) => b.kind).join(" ");
+  if (kinds(MB) !== kinds(before) || kinds(MA) !== kinds(after)) {
+    return { category: "other", message: "[oracle] the marker words changed the block structure; cannot map target lines" };
+  }
+  const A = before.blocks;
+  const B = after.blocks;
+  const n = A.length;
+  const m = B.length;
+  // Before blocks that overlap a target line.
+  const T = MB.blocks.map((b, i) => (markersIn(b.text).length > 0 ? i : -1)).filter((i) => i >= 0);
+  let pn: number;
+  let sn: number;
+  if (T.length > 0) {
+    pn = T[0];
+    sn = n - 1 - T[T.length - 1];
+  } else {
+    let lp = 0;
+    while (lp < Math.min(n, m) && sameBlock(A[lp], B[lp])) lp++;
+    pn = lp;
+    sn = n - pn;
+  }
+  // Every block that doesn't overlap a target line stays identical, in order.
+  const prefixOk = pn <= m && A.slice(0, pn).every((x, i) => sameBlock(x, B[i]));
+  const suffixOk = pn + sn <= m && A.slice(n - sn).every((x, i) => sameBlock(x, B[m - sn + i]));
+  const M = B.slice(pn, m - sn);
+  const MM = MA.blocks.slice(pn, m - sn);
+  const midNonTarget = A.slice(pn, n - sn).filter((_, i) => !T.includes(pn + i));
+  let k = 0;
+  for (const x of M) if (k < midNonTarget.length && sameBlock(midNonTarget[k], x)) k++;
+  if (!prefixOk || !suffixOk || k < midNonTarget.length) {
+    const desc = `${describe(A)} -> ${describe(B)}`;
+    return m < n
+      ? { category: "I-1 paragraph merge", message: `a non-target block was merged: ${desc}` }
+      : { category: "I-2 structure", message: `a non-target block changed: ${desc}` };
+  }
+  const base = c.cmd.base;
+  const fence = base === "toggleRaw" && c.after.split("\n").length > c.gen.doc.split("\n").length;
+  const unfence = base === "toggleRaw" && !fence;
+  if (!fence && !unfence && before.outside.plain !== after.outside.plain) {
+    return { category: "other", message: `text outside blocks: ${JSON.stringify(before.outside.plain)} -> ${JSON.stringify(after.outside.plain)}` };
+  }
+  const afterLines = c.after.split("\n");
+  const marked = ta.filter((i) => markable(afterLines[i]));
+  if (fence) {
+    // All target lines become one raw block: no p, li or h holds them any more.
+    const held = MM.filter((b) => markersIn(b.text).some((x) => ta.includes(x)));
+    if (held.length > 0) return { category: "I-2 structure", message: `fenced lines still in blocks: ${describe(held)}` };
+    return null;
+  }
+  if (unfence) return null; // off: target lines may merge with each other; non-target blocks checked above
+  // The target lines' text, without markers, is preserved (concatenated).
+  const tText = A.slice(pn, n - sn).map((x) => x.plain).join("").replace(/\s+/g, "");
+  const mText = M.map((x) => x.plain).join("").replace(/\s+/g, "");
+  if (tText !== mText) return { category: "I-2 structure", message: `target text changed: ${describe(A.slice(pn, n - sn))} -> ${describe(M)}` };
+  let on: boolean;
+  let want: (kind: string) => boolean;
+  if (base === "setHeading") {
+    const level = Number(/\((\d)\)/.exec(c.cmd.name)![1]);
+    on = level > 0;
+    want = (kind) => kind === `h${level}`;
+  } else {
+    const marker = c.cmd.name.includes('"-"') ? "-" : "+";
+    const type = marker === "-" ? "ul" : "ol";
+    on = ta.filter((i) => afterLines[i].trim() !== "").every((i) => afterLines[i].trimStart().startsWith(`${marker} `));
+    want = (kind) => kind.startsWith("li:") && kind.endsWith(`:${type}`);
+  }
+  if (!on) return null;
+  // On: each target line becomes exactly one block of the requested kind.
+  for (const line of marked) {
+    const holders = MA.blocks.filter((b) => markersIn(b.text).includes(line));
+    if (holders.length !== 1 || !want(holders[0].kind) || markersIn(holders[0].text).length !== 1) {
+      return {
+        category: "I-2 structure",
+        message: `target line ${line + 1} is in ${JSON.stringify(holders.map((h) => `${h.kind} ${h.plain}`))}, expected one block of the requested kind`,
+      };
+    }
+  }
+  return null;
+}
+
+function check(c: Case, before: Rendered, after: Rendered): { category: Category; message: string } | null {
+  const A = before.blocks;
+  const B = after.blocks;
+  const kinds = (bs: Block[]) => bs.map((b) => b.kind).join(" ");
+  // Step 3: the same block kinds, in order.
+  if (B.length < A.length) return { category: "I-1 paragraph merge", message: `blocks ${A.length} -> ${B.length}: [${kinds(A)}] -> [${kinds(B)}]` };
+  if (kinds(A) !== kinds(B)) return { category: "I-2 structure", message: `block kinds [${kinds(A)}] -> [${kinds(B)}]` };
+  // Step 4: every block's text stays, except one block for literal commands.
+  const all = (r: Rendered) => [...r.blocks, r.outside];
+  const AA = all(before);
+  const BB = all(after);
+  /** A show rule's effect changed: undoing every string show rule makes the texts equal again. */
+  const showEffectChanged = (): boolean =>
+    AA.some((x, k) => {
+      if (x.text === BB[k].text) return false;
+      let a = x.text;
+      let b = BB[k].text;
+      for (const m of c.gen.doc.matchAll(/^#show "([^"]+)": "([^"]+)"/gm)) {
+        a = a.replaceAll(m[2], m[1]);
+        b = b.replaceAll(m[2], m[1]);
+      }
+      return a === b;
+    });
+  const soft = (message: string): { category: Category; message: string } => {
+    const anchorsChanged = c.cmd.base !== "insertReference" && before.anchors.join("\n") !== after.anchors.join("\n");
+    const code = anchorsChanged || showEffectChanged() || touchesCodeOrLabel(c.gen.doc, c.after, c.sel);
+    return { category: code ? "I-3 code or label" : "other", message };
+  };
+  const changed = AA.map((_, k) => k).filter((k) => AA[k].text !== BB[k].text);
+  const allowed = c.cmd.group === "literal" ? 1 : 0;
+  if (changed.length > allowed) {
+    const desc = changed.map((k) => `${AA[k].kind}: ${JSON.stringify(AA[k].text)} -> ${JSON.stringify(BB[k].text)}`).join("; ");
+    return soft(`text changed in ${changed.length} block(s): ${desc}`);
+  }
+  // Step 5: exactly one new (or one fewer) matching element, in one block; no other block's formatting changes.
+  const tag = c.cmd.tag;
+  if (!tag) return null;
+  const diffs = AA.map((_, k) => k).filter((k) => !fmtEqual(AA[k], BB[k]));
+  const tagDiffs = diffs.filter((k) => {
+    const a = AA[k].fmt.get(tag) ?? [];
+    const b = BB[k].fmt.get(tag) ?? [];
+    return a.length !== b.length || multisetDiff(a, b).length > 0;
+  });
+  if (tagDiffs.length !== 1) return soft(`<${tag}> changed in ${tagDiffs.length} blocks (expected 1)`);
+  const others = diffs.filter((k) => k !== tagDiffs[0]);
+  if (others.length > 0) return soft(`formatting changed in other blocks: ${others.map((k) => AA[k].kind).join(", ")}`);
+  const a = AA[tagDiffs[0]].fmt.get(tag) ?? [];
+  const b = BB[tagDiffs[0]].fmt.get(tag) ?? [];
+  const added = multisetDiff(b, a);
+  const removed = multisetDiff(a, b);
+  if (added.length === 0 && removed.length === 1) return null; // toggled off
+  if (!(added.length === 1 && removed.length === 0)) {
+    return soft(`<${tag}> elements ${JSON.stringify(a)} -> ${JSON.stringify(b)} (expected exactly one added or removed)`);
+  }
+  const want = expectedText(c.gen.doc, c.sel, tag === "code");
+  if (want !== null && !matchesExpected(added[0], want)) {
+    return soft(`new <${tag}> holds ${JSON.stringify(added[0])}, expected the text ${JSON.stringify(want)}`);
+  }
+  return null;
+}
+
+// --------------------------------------------------------------------- test
+
+interface Counts {
+  spec: number;
+  nul: number;
+  refused: number;
+}
+const rate = (c: Counts): string => {
+  const total = c.spec + c.nul + c.refused;
+  return total === 0 ? "n/a" : `${((100 * c.refused) / total).toFixed(1)}%`;
+};
+const refusalFraction = (c: Counts): number => {
+  const total = c.spec + c.nul + c.refused;
+  return total === 0 ? 0 : c.refused / total;
+};
+
+it(
+  "render fuzz: every spec keeps the rendered structure and text (D-049)",
+  async () => {
+    const started = Date.now();
+    const failures: Failure[] = [];
+    const overall = new Map<string, Counts>();
+    const plainCounts = new Map<string, Counts>();
+    const bump = (m: Map<string, Counts>, k: string, f: keyof Counts) => {
+      const c = m.get(k) ?? { spec: 0, nul: 0, refused: 0 };
+      c[f]++;
+      m.set(k, c);
+    };
+    const beforeCache = new Map<string, Promise<CliResult>>();
+    const pending: Array<Promise<void>> = [];
+    let beforeRejected = 0;
+    let firstBeforeRejection = "";
+    let docsRejected = 0;
+    let cases = 0;
+
+    const evaluate = async (c: Case, tsDiag: string): Promise<void> => {
+      const fail = (category: Category, message: string) => failures.push({ c, category, message });
+      if (tsDiag !== "") return void fail("I-3 code or label", `[typst.ts] ${tsDiag}`);
+      const [b, a] = await Promise.all([beforeCache.get(c.gen.doc)!, cli(c.after)]);
+      if (b.problem !== "") {
+        beforeRejected++;
+        if (beforeRejected === 1) firstBeforeRejection = `${JSON.stringify(c.gen.doc)}: ${b.problem}`;
+        return;
+      }
+      if (a.problem !== "") return void fail("I-3 code or label", `[CLI] ${a.problem}`);
+      const rb = analyse(b.html);
+      const ra = analyse(a.html);
+      const r = c.cmd.group === "line" ? await checkLine(c, rb, ra) : check(c, rb, ra);
+      if (r) fail(r.category, r.message);
+    };
+
+    while (cases < CASES) {
+      let gen = genDoc();
+      for (let tries = 0; ; tries++) {
+        if ((await diagnose(gen.doc)) === "") break;
+        docsRejected++;
+        gen = genDoc();
+        if (tries > 1000) throw new Error("cannot generate a clean document");
+      }
+      if (!beforeCache.has(gen.doc)) beforeCache.set(gen.doc, cli(gen.doc));
+      for (let k = 0; k < CASES_PER_DOC && cases < CASES; k++) {
+        const index = cases++;
+        const s = genSelection(gen);
+        let cmd = genCommand(gen);
+        // D-051(c): multi-line toggleRaw (fence or unfence) is a line command.
+        if (cmd.base === "toggleRaw" && spansLines(gen.doc, s)) cmd = { ...cmd, group: "line" };
+        const state = EditorState.create({ doc: gen.doc, selection: EditorSelection.single(s.anchor, s.head) });
+        const c: Case = { index, gen, sel: s, cmd, after: "" };
+        let result: unknown;
+        try {
+          result = cmd.run(state);
+        } catch (e) {
+          failures.push({ c, category: "other", message: `threw: ${String(e)}` });
+          continue;
+        }
+        const kind: keyof Counts =
+          result === null || result === undefined
+            ? "nul"
+            : typeof result === "object" && (result as { refused?: unknown }).refused === true
+              ? "refused"
+              : "spec";
+        bump(overall, cmd.base, kind);
+        if (gen.plain) bump(plainCounts, cmd.base, kind);
+        if (kind !== "spec") continue;
+        try {
+          c.after = state.update(result as TransactionSpec).state.doc.toString();
+        } catch (e) {
+          failures.push({ c, category: "other", message: `spec did not apply: ${String(e)}` });
+          continue;
+        }
+        const tsDiag = await diagnose(c.after);
+        pending.push(evaluate(c, tsDiag));
+      }
+    }
+    await Promise.all(pending);
+
+    // ---------------------------------------------------------------- report
+    const lines: string[] = [];
+    lines.push(`render fuzz cases: ${cases}`);
+    lines.push(`typst: ${typstBin}; documents rejected before use (typst.ts): ${docsRejected}; seconds: ${((Date.now() - started) / 1000).toFixed(1)}`);
+    const sum = (m: Map<string, Counts>): Counts => {
+      const t = { spec: 0, nul: 0, refused: 0 };
+      for (const c of m.values()) {
+        t.spec += c.spec;
+        t.nul += c.nul;
+        t.refused += c.refused;
+      }
+      return t;
+    };
+    const limitProblems: string[] = [];
+    for (const base of ALL_COMMANDS) {
+      const o = overall.get(base) ?? { spec: 0, nul: 0, refused: 0 };
+      const p = plainCounts.get(base) ?? { spec: 0, nul: 0, refused: 0 };
+      lines.push(
+        `  ${base}: spec=${o.spec} null=${o.nul} refused=${o.refused} refusal rate=${rate(o)}` +
+          ` | plain prose: spec=${p.spec} null=${p.nul} refused=${p.refused} refusal rate=${rate(p)}`,
+      );
+      // D-051(d): maths must refuse multi-letter prose words (D-044(c)), so it has no limit; its rate is still reported.
+      const limit = LINE.includes(base) ? 0 : base === "math" ? 1 : 0.35;
+      if (refusalFraction(p) > limit) limitProblems.push(`${base} refuses ${rate(p)} of plain prose (limit ${limit * 100}%)`);
+    }
+    lines.push(`refusal rate overall: ${rate(sum(overall))}; plain prose: ${rate(sum(plainCounts))}`);
+    for (const cat of CATEGORIES) lines.push(`${cat}: ${failures.filter((f) => f.category === cat).length}`);
+    const byCommand = new Map<string, number>();
+    for (const f of failures) byCommand.set(`${f.category} / ${f.c.cmd.base}`, (byCommand.get(`${f.category} / ${f.c.cmd.base}`) ?? 0) + 1);
+    lines.push(`failures by category and command: ${JSON.stringify(Object.fromEntries([...byCommand].sort()))}`);
+    if (beforeRejected > 0) {
+      lines.push(`cases whose before document the CLI rejects (generator problem): ${beforeRejected}; first: ${firstBeforeRejection}`);
+    }
+    if (limitProblems.length > 0) lines.push(`refusal limits exceeded: ${limitProblems.join("; ")}`);
+    const examples: string[] = [];
+    for (const cat of CATEGORIES) {
+      for (const f of failures.filter((x) => x.category === cat).slice(0, EXAMPLES)) {
+        examples.push(
+          `[${cat}] #${f.c.index} ${f.c.cmd.name} selection=${f.c.sel.anchor}..${f.c.sel.head} (${f.c.sel.shape})\n` +
+            `  doc=${JSON.stringify(f.c.gen.doc)}\n  output=${JSON.stringify(f.c.after)}\n  ${f.message}`,
+        );
+      }
+    }
+    console.log(lines.join("\n"));
+    if (examples.length > 0) console.log(`examples:\n${examples.join("\n")}`);
+    const problems = failures.length + limitProblems.length + beforeRejected;
+    if (problems > 0) {
+      throw new Error(
+        `${failures.length} of ${cases} render fuzz cases failed; ${limitProblems.length} refusal limit(s) exceeded; ` +
+          `${beforeRejected} case(s) with a before document the CLI rejects.\n${lines.join("\n")}`,
+      );
+    }
+    expect(problems).toBe(0);
+  },
+  240_000,
+);
