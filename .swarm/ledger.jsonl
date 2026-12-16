@@ -58,3 +58,6 @@
 {"leaf": "F-R01", "attempt": 1, "model": "sonnet", "status": "done", "wave": "R-fix"}
 {"leaf": "R-02", "attempt": 1, "model": "sonnet", "status": "done", "wave": "R2"}
 {"leaf": "R-03", "attempt": 1, "model": "sonnet", "status": "done", "wave": "R2", "note": "smoke logging failures were R-02 not yet in base; verify at merge"}
+{"leaf": "F-R02", "attempt": 1, "model": "sonnet", "status": "done", "wave": "R-fix"}
+{"leaf": "R-03", "attempt": 2, "model": "sonnet", "status": "done", "wave": "R2", "note": "fixture fix"}
+{"leaf": "R-04", "attempt": 1, "model": "sonnet", "status": "done", "wave": "R3"}
