@@ -8,7 +8,7 @@ use axum::response::Response;
 use crate::state::AppState;
 
 fn apply_common(res: &mut Response, allowed: &str, origin: Option<&HeaderValue>) {
-    if origin.map(|o| o.as_bytes()) == Some(allowed.as_bytes()) {
+    if allowed == "*" || origin.map(|o| o.as_bytes()) == Some(allowed.as_bytes()) {
         if let Ok(v) = HeaderValue::from_str(allowed) {
             res.headers_mut().insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, v);
         }
@@ -19,18 +19,22 @@ fn apply_common(res: &mut Response, allowed: &str, origin: Option<&HeaderValue>)
 
 pub async fn cors(State(state): State<AppState>, req: Request, next: Next) -> Response {
     let allowed = state.config.cors_origin.clone();
+    let wildcard = allowed == "*";
     let origin = req.headers().get(header::ORIGIN).cloned();
     if req.method() == Method::OPTIONS {
         let req_headers = req
             .headers()
             .get(header::ACCESS_CONTROL_REQUEST_HEADERS)
             .and_then(|v| v.to_str().ok())
+            .filter(|v| !v.is_empty())
             .map(str::to_string);
         let mut res = Response::new(axum::body::Body::empty());
         *res.status_mut() = StatusCode::NO_CONTENT;
         apply_common(&mut res, &allowed, origin.as_ref());
         let h = res.headers_mut();
-        h.append(header::VARY, HeaderValue::from_static("Origin"));
+        if !wildcard {
+            h.append(header::VARY, HeaderValue::from_static("Origin"));
+        }
         h.insert(
             header::ACCESS_CONTROL_ALLOW_METHODS,
             HeaderValue::from_static("GET,HEAD,PUT,POST,DELETE,PATCH"),
@@ -50,7 +54,9 @@ pub async fn cors(State(state): State<AppState>, req: Request, next: Next) -> Re
     }
     let mut res = next.run(req).await;
     apply_common(&mut res, &allowed, origin.as_ref());
-    res.headers_mut().append(HeaderName::from_static("vary"), HeaderValue::from_static("Origin"));
+    if !wildcard {
+        res.headers_mut().append(HeaderName::from_static("vary"), HeaderValue::from_static("Origin"));
+    }
     res
 }
 
@@ -63,10 +69,15 @@ mod tests {
     use axum::Router;
     use tower::ServiceExt;
 
-    fn app() -> (Router, tempfile::TempDir) {
+    fn app(cors_origin: Option<&'static str>) -> (Router, tempfile::TempDir) {
         let dir = tempfile::tempdir().unwrap();
         let data = dir.path().to_string_lossy().into_owned();
-        let config = crate::config::Config::from_lookup(move |k| (k == "DATA_DIR").then(|| data.clone())).unwrap();
+        let config = crate::config::Config::from_lookup(move |k| match k {
+            "DATA_DIR" => Some(data.clone()),
+            "CORS_ORIGIN" => cors_origin.map(str::to_string),
+            _ => None,
+        })
+        .unwrap();
         let state = AppState::new(config).unwrap();
         let r = Router::new()
             .route("/x", get(|| async { "ok" }))
@@ -76,7 +87,16 @@ mod tests {
     }
 
     async fn send(method: &str, origin: Option<&str>, acrh: Option<&str>) -> Response {
-        let (r, _d) = app();
+        send_with(None, method, origin, acrh).await
+    }
+
+    async fn send_with(
+        cors_origin: Option<&'static str>,
+        method: &str,
+        origin: Option<&str>,
+        acrh: Option<&str>,
+    ) -> Response {
+        let (r, _d) = app(cors_origin);
         let mut b = axum::http::Request::builder().method(method).uri("/x");
         if let Some(o) = origin {
             b = b.header("origin", o);
@@ -121,5 +141,23 @@ mod tests {
         assert_eq!(vary(&res), vec!["Origin"]);
         let res = send("OPTIONS", None, None).await;
         assert_eq!(res.status(), StatusCode::NO_CONTENT);
+    }
+
+    #[tokio::test]
+    async fn empty_request_headers_are_absent() {
+        let res = send("OPTIONS", Some("http://localhost:5173"), Some("")).await;
+        assert!(res.headers().get("access-control-allow-headers").is_none());
+        assert_eq!(vary(&res), vec!["Origin"]);
+    }
+
+    #[tokio::test]
+    async fn wildcard_origin() {
+        for (m, o) in [("GET", Some("http://any.example")), ("GET", None), ("OPTIONS", None)] {
+            let res = send_with(Some("*"), m, o, None).await;
+            assert_eq!(res.headers()["access-control-allow-origin"], "*", "{m}");
+            assert!(vary(&res).is_empty(), "{m}");
+        }
+        let res = send_with(Some("*"), "OPTIONS", Some("http://a.example"), Some("x-a")).await;
+        assert_eq!(vary(&res), vec!["Access-Control-Request-Headers"]);
     }
 }

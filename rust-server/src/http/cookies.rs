@@ -1,6 +1,7 @@
 //! Cookie strings serialised like Hono's setCookie/deleteCookie/getCookie.
 
 use axum::http::{header, HeaderMap, HeaderValue};
+use crate::http::json::js_trim;
 use percent_encoding::{percent_decode_str, utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
 
 /// encodeURIComponent keeps A-Z a-z 0-9 - _ . ! ~ * ' ( )
@@ -45,17 +46,32 @@ pub fn delete_cookie(name: &str) -> HeaderValue {
     HeaderValue::from_str(&format!("{name}=; Max-Age=0; Path=/")).unwrap_or_else(|_| HeaderValue::from_static(""))
 }
 
+/// Hono's `validCookieValueRegEx`: /^[ !#-:<-[\]-~]*$/
+fn valid_cookie_value(v: &str) -> bool {
+    v.chars().all(|c| matches!(c, ' ' | '!' | '#'..=':' | '<'..='[' | ']'..='~'))
+}
+
+/// Like Hono's cookie `parse` for one name: every Cookie header is decoded as latin1 and joined
+/// with "; ", pairs with an invalid value are skipped, the first valid match is percent-decoded.
 pub fn get_cookie(headers: &HeaderMap, name: &str) -> Option<String> {
-    let raw = headers.get(header::COOKIE)?.to_str().ok()?;
-    for pair in raw.split(';') {
-        let pair = pair.trim();
+    let joined = headers
+        .get_all(header::COOKIE)
+        .iter()
+        .map(|v| v.as_bytes().iter().map(|&b| b as char).collect::<String>())
+        .collect::<Vec<_>>()
+        .join("; ");
+    for pair in joined.split(';') {
+        let pair = js_trim(pair);
         let Some(eq) = pair.find('=') else { continue };
-        if &pair[..eq] != name {
+        if js_trim(&pair[..eq]) != name {
             continue;
         }
-        let mut v = pair[eq + 1..].trim();
-        if v.len() >= 2 && v.starts_with('"') && v.ends_with('"') {
-            v = &v[1..v.len() - 1];
+        let mut v = js_trim(&pair[eq + 1..]);
+        if v.starts_with('"') && v.ends_with('"') {
+            v = if v.len() >= 2 { &v[1..v.len() - 1] } else { "" };
+        }
+        if !valid_cookie_value(v) {
+            continue;
         }
         if v.contains('%') {
             return Some(match percent_decode_str(v).decode_utf8() {
@@ -104,5 +120,21 @@ mod tests {
         assert_eq!(get_cookie(&h, "b").as_deref(), Some("%zz"));
         assert_eq!(get_cookie(&h, "tok"), None);
         assert_eq!(get_cookie(&HeaderMap::new(), "a"), None);
+    }
+
+    #[test]
+    fn parse_like_hono() {
+        let get = |hs: &[&[u8]], n: &str| {
+            let mut h = HeaderMap::new();
+            for v in hs {
+                h.append(header::COOKIE, HeaderValue::from_bytes(v).unwrap());
+            }
+            get_cookie(&h, n)
+        };
+        assert_eq!(get(&[b"x=\xe9\xe9; token=ok"], "token").as_deref(), Some("ok"));
+        assert_eq!(get(&[b"a=1", b"token=two"], "token").as_deref(), Some("two"));
+        assert_eq!(get(&[b"token=a\\b; token=good"], "token").as_deref(), Some("good"));
+        assert_eq!(get(&[b"token =x"], "token").as_deref(), Some("x"));
+        assert_eq!(get(&[b"token=\xe9"], "token"), None);
     }
 }
