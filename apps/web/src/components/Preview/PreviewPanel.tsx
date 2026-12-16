@@ -3,6 +3,7 @@ import { flushSync } from "react-dom";
 import type { PageInfo } from "@myriaddreamin/typst.ts/dist/esm/internal.types.mjs";
 import { perf, type PerfSpan } from "@/lib/perf";
 import type { RenderDoc } from "@/lib/render-doc";
+import { cacheByteCap, runEviction, scaleFor, shouldAttach, staleToClear } from "@/lib/page-cache";
 import { clampZoom, gestureZoom, pointToKeep, scrollToKeep, stepZoomPreset, wheelDeltaPixels, wheelZoomFactor, type KeptPoint } from "./zoom";
 
 interface PreviewPanelProps {
@@ -37,6 +38,18 @@ export const PreviewPanel = memo(function PreviewPanel({
   const [zoom, setZoom] = useState(1);
   const [containerWidth, setContainerWidth] = useState(0);
   const [activePageIndex, setActivePageIndex] = useState(0);
+  // Latest width, read when a draw attaches (the width may change while it renders).
+  const containerWidthRef = useRef(0);
+  containerWidthRef.current = containerWidth;
+  // Cache byte cap, computed once on mount.
+  const byteCapRef = useRef<number | null>(null);
+  if (byteCapRef.current === null) {
+    byteCapRef.current = cacheByteCap({
+      coarsePointer: typeof matchMedia === "function" && matchMedia("(pointer: coarse)").matches,
+      viewportWidth: typeof innerWidth === "number" ? innerWidth : 1024,
+      deviceMemory: (navigator as Navigator & { deviceMemory?: number }).deviceMemory,
+    });
+  }
 
   // Refs to page container divs
   const pageRefsMap = useRef<Map<number, HTMLDivElement>>(new Map());
@@ -106,93 +119,267 @@ export const PreviewPanel = memo(function PreviewPanel({
 
   useEffect(() => { perf?.activePage(activePageIndex); }, [activePageIndex]);
 
-  // The 3 visible page indices
-  const visibleSet = useMemo(() => {
-    const set = new Set<number>();
-    for (let i = Math.max(0, activePageIndex - 1); i <= Math.min(pages.length - 1, activePageIndex + 1); i++) {
-      set.add(i);
-    }
-    return set;
-  }, [activePageIndex, pages.length]);
+  // Visible pages come from an IntersectionObserver on the page divs.
+  const visibleRef = useRef<Set<number>>(new Set());
+  // Drawn pages stay in the DOM when scrolled away; capped by evict().
+  const drawnRef = useRef<Map<number, { artifactId: number; bytes: number; lastSeen: number; width: number; height: number }>>(new Map());
+  // Pages being drawn right now: page index -> artifactId. Keeps two passes from drawing one page twice.
+  const inFlightRef = useRef<Map<number, number>>(new Map());
+  // The newest pass's wanted set; a cancelled pass's late attach must evict against this, not its own.
+  const wantedRef = useRef<Set<number>>(new Set());
+  // The doc on screen, so async draws can tell whether theirs is still current.
+  const docRef = useRef(doc);
+  docRef.current = doc;
+  const [visibleVersion, setVisibleVersion] = useState(0);
+  const observerRef = useRef<IntersectionObserver | null>(null);
 
-  // Render visible pages on main thread
+  useEffect(() => {
+    const root = scrollRef.current;
+    if (!root) return;
+    let frame = 0;
+    const bump = () => {
+      if (frame) return;
+      frame = requestAnimationFrame(() => {
+        frame = 0;
+        setVisibleVersion((v) => v + 1);
+      });
+    };
+    const observer = new IntersectionObserver(
+      (entries) => {
+        const now = performance.now();
+        for (const entry of entries) {
+          const idx = Number((entry.target as HTMLElement).dataset.index);
+          if (!Number.isFinite(idx)) continue;
+          if (entry.isIntersecting) visibleRef.current.add(idx);
+          else visibleRef.current.delete(idx);
+        }
+        for (const idx of visibleRef.current) {
+          const d = drawnRef.current.get(idx);
+          if (d) d.lastSeen = now;
+        }
+        bump();
+      },
+      { root, rootMargin: "0px", threshold: 0 },
+    );
+    observerRef.current = observer;
+    for (const el of pageRefsMap.current.values()) observer.observe(el);
+    return () => {
+      observer.disconnect();
+      observerRef.current = null;
+      cancelAnimationFrame(frame);
+    };
+  }, []);
+
+  // Render visible pages, then pages ahead, on the main thread
   useEffect(() => {
     if (!doc || containerWidth <= 0 || pages.length === 0) return;
 
     let cancelled = false;
+    let idleHandle: { kind: "idle" | "timeout"; id: number; resolve: () => void } | null = null;
+    const drawn = drawnRef.current;
 
-    // Clean up non-visible pages
-    for (const [idx] of pageRefsMap.current) {
-      if (!visibleSet.has(idx)) {
-        const div = pageRefsMap.current.get(idx);
-        if (perf && div?.firstChild) perf.mark("tp:page-cleared", { page: idx });
-        if (div) div.innerHTML = "";
+    // Wanted = visible pages plus up to 2 ahead on each side
+    const visible = Array.from(visibleRef.current)
+      .filter((i) => i >= 0 && i < pages.length)
+      .sort((x, y) => x - y);
+    const wanted = new Set<number>(visible);
+    const ahead: number[] = [];
+    if (visible.length === 0) {
+      for (let i = Math.max(0, activePageIndex - 1); i <= Math.min(pages.length - 1, activePageIndex + 1); i++) {
+        wanted.add(i);
+      }
+    } else {
+      const lo = visible[0];
+      const hi = visible[visible.length - 1];
+      for (let k = 1; k <= 2; k++) {
+        if (hi + k <= pages.length - 1) { wanted.add(hi + k); ahead.push(hi + k); }
+      }
+      for (let k = 1; k <= 2; k++) {
+        if (lo - k >= 0) { wanted.add(lo - k); ahead.push(lo - k); }
       }
     }
 
-    const toRender = Array.from(visibleSet);
-    const batch = perf?.begin("tp:render-batch");
     const artifactId = doc.artifactId;
+    wantedRef.current = wanted;
+
+    // Release a page's canvases, then clear its div.
+    const releasePage = (idx: number) => {
+      const div = pageRefsMap.current.get(idx);
+      if (div) {
+        for (const c of div.querySelectorAll("canvas")) { c.width = 0; c.height = 0; }
+        if (perf && div.firstChild) perf.mark("tp:page-cleared", { page: idx });
+        div.innerHTML = "";
+      }
+      drawn.delete(idx);
+    };
+
+    // Pages from an older doc, or of another size, are cleared rather than shown stale.
+    const stale = staleToClear(
+      Array.from(drawn, ([index, d]) => ({ index, artifactId: d.artifactId, width: d.width, height: d.height })),
+      {
+        artifactId,
+        pages: pages.map((p) => ({ width: Math.ceil(p.width * PIXEL_PER_PT), height: Math.ceil(p.height * PIXEL_PER_PT) })),
+      },
+      wanted,
+    );
+    for (const idx of stale) releasePage(idx);
+
+    const needs = (idx: number) => drawn.get(idx)?.artifactId !== artifactId;
+
+    // Draw order is the active page first, then the other visible pages ascending
+    const visibleList = visible.length > 0 ? visible : Array.from(wanted).sort((x, y) => x - y);
+    const pass1 = visibleList.filter(needs);
+    const activeAt = pass1.indexOf(activePageIndex);
+    if (activeAt > 0) {
+      pass1.splice(activeAt, 1);
+      pass1.unshift(activePageIndex);
+    }
+    const visibleSetNow = new Set(visibleList);
+    const pass2 = ahead.filter((i) => !visibleSetNow.has(i) && needs(i));
+    if (pass1.length === 0 && pass2.length === 0) return;
+
+    // Over 24 pages or the byte cap, release the least recently seen unwanted pages
+    const evict = () => {
+      runEviction({
+        entries: Array.from(drawn, ([index, d]) => ({ index, bytes: d.bytes, lastSeen: d.lastSeen })),
+        latestWanted: wantedRef,
+        caps: { maxPages: 24, maxBytes: byteCapRef.current ?? 64 * 1024 * 1024 },
+        release: releasePage,
+      });
+    };
+
+    type DrawResult = "drawn" | "skipped" | "superseded";
+    const inFlight = inFlightRef.current;
+
+    const drawPage = async (idx: number): Promise<DrawResult> => {
+      const page = pages[idx];
+      const div = pageRefsMap.current.get(idx);
+      const docPage = doc.pages[idx];
+      if (!div || !page || !docPage) return "skipped";
+      if (inFlight.get(idx) === artifactId) return "skipped"; // another pass draws it
+
+      const cw = Math.ceil(page.width * PIXEL_PER_PT);
+      const ch = Math.ceil(page.height * PIXEL_PER_PT);
+
+      const canvas = document.createElement("canvas");
+      canvas.width = cw;
+      canvas.height = ch;
+      const ctx2d = canvas.getContext("2d");
+      if (!ctx2d) { canvas.width = 0; canvas.height = 0; return "skipped"; }
+
+      let draw: PerfSpan | undefined;
+      inFlight.set(idx, artifactId);
+      try {
+        draw = perf?.begin("tp:render-page");
+        const ok = await doc.use((session) =>
+          doc.renderer.renderCanvas({
+            renderSession: session,
+            canvas: ctx2d,
+            pageOffset: docPage.pageOffset,
+            pixelPerPt: PIXEL_PER_PT,
+            backgroundColor: "#ffffff",
+          }),
+        );
+        draw?.end({ page: idx, artifactId, ok });
+        if (!ok) { canvas.width = 0; canvas.height = 0; return "superseded"; } // a newer doc replaced this one
+        // Attach even when this pass was cancelled, as long as the doc is still on screen.
+        if (docRef.current !== doc) { canvas.width = 0; canvas.height = 0; return "superseded"; }
+        // The page div may have unmounted or been replaced while the draw ran.
+        const divNow = pageRefsMap.current.get(idx);
+        if (!shouldAttach({ divAtStart: div, divNow, connected: div.isConnected })) {
+          canvas.width = 0;
+          canvas.height = 0;
+          return "skipped";
+        }
+        const scale = scaleFor(containerWidthRef.current > 0 ? containerWidthRef.current : containerWidth, cw);
+
+        const wrapper = document.createElement("div");
+        wrapper.style.cssText = `position:absolute;top:0;left:0;transform-origin:0px 0px;transform:scale(${scale})`;
+        wrapper.appendChild(canvas);
+
+        for (const c of div.querySelectorAll("canvas")) { c.width = 0; c.height = 0; }
+        div.innerHTML = "";
+        div.style.backgroundColor = "#ffffff";
+        div.appendChild(wrapper);
+        drawn.set(idx, { artifactId, bytes: cw * ch * 4, lastSeen: performance.now(), width: cw, height: ch });
+        perf?.mark("tp:page-attached", { page: idx, artifactId });
+        evict();
+        return "drawn";
+      } catch (e) {
+        draw?.end({ page: idx, artifactId, ok: false });
+        console.warn(`Page ${idx} render failed:`, e);
+        return "skipped";
+      } finally {
+        if (inFlight.get(idx) === artifactId) inFlight.delete(idx);
+      }
+    };
+
+    const batch = perf?.begin("tp:render-batch");
+    const drawnNow: number[] = [];
+    let endedEarly = false;
+
+    const waitIdle = () =>
+      new Promise<void>((resolve) => {
+        if (typeof requestIdleCallback === "function") {
+          idleHandle = { kind: "idle", id: requestIdleCallback(() => resolve(), { timeout: 200 }), resolve };
+        } else {
+          idleHandle = { kind: "timeout", id: window.setTimeout(resolve, 16), resolve };
+        }
+      });
 
     const rendering = (async () => {
-      for (const idx of toRender) {
-        if (cancelled) return;
-
-        const page = pages[idx];
-        const div = pageRefsMap.current.get(idx);
-        if (!div || !page) continue;
-        const docPage = doc.pages[idx];
-        if (!docPage) continue;
-
-        const cw = Math.ceil(page.width * PIXEL_PER_PT);
-        const ch = Math.ceil(page.height * PIXEL_PER_PT);
-        const scale = containerWidth / cw;
-
-        const canvas = document.createElement("canvas");
-        canvas.width = cw;
-        canvas.height = ch;
-
-        let draw: PerfSpan | undefined;
-        try {
+      passes: {
+        for (const idx of pass1) {
+          if (cancelled) break passes;
           // Yield to main thread between pages so typing/scrolling stays responsive
           const raf = perf?.begin("tp:render-raf");
-          await new Promise<void>(r => requestAnimationFrame(() => r()));
+          await new Promise<void>((r) => requestAnimationFrame(() => r()));
           raf?.end({ page: idx, artifactId });
-          if (cancelled) return;
-
-          draw = perf?.begin("tp:render-page");
-          const drawn = await doc.use((session) =>
-            doc.renderer.renderCanvas({
-              renderSession: session,
-              canvas: canvas.getContext("2d")!,
-              pageOffset: docPage.pageOffset,
-              pixelPerPt: PIXEL_PER_PT,
-              backgroundColor: "#ffffff",
-            }),
-          );
-          draw?.end({ page: idx, artifactId, ok: drawn });
-          if (!drawn) return; // a newer doc replaced this one
-
-          if (cancelled) return;
-
-          const wrapper = document.createElement("div");
-          wrapper.style.cssText = `position:absolute;top:0;left:0;transform-origin:0px 0px;transform:scale(${scale})`;
-          wrapper.appendChild(canvas);
-
-          div.innerHTML = "";
-          div.style.backgroundColor = "#ffffff";
-          div.appendChild(wrapper);
-          perf?.mark("tp:page-attached", { page: idx, artifactId });
-        } catch (e) {
-          draw?.end({ page: idx, artifactId, ok: false });
-          console.warn(`Page ${idx} render failed:`, e);
+          if (cancelled) break passes;
+          const result = await drawPage(idx);
+          if (result === "drawn") drawnNow.push(idx);
+          else if (result === "superseded") break passes;
         }
+        for (const idx of pass2) {
+          if (cancelled) break passes;
+          await waitIdle();
+          idleHandle = null;
+          if (cancelled) break passes;
+          const result = await drawPage(idx);
+          if (result === "drawn") drawnNow.push(idx);
+          else if (result === "superseded") break passes;
+        }
+        return;
       }
+      endedEarly = true;
     })();
-    if (batch) rendering.then(() => batch.end({ artifactId, pages: toRender, cancelled }));
+    if (batch) {
+      rendering.then(() => batch.end({ artifactId, pages: drawnNow, cancelled: endedEarly || cancelled }));
+    }
 
-    return () => { cancelled = true; };
-  }, [visibleSet, doc, containerWidth, pages]);
+    return () => {
+      cancelled = true;
+      if (idleHandle) {
+        if (idleHandle.kind === "idle") cancelIdleCallback(idleHandle.id);
+        else clearTimeout(idleHandle.id);
+        idleHandle.resolve();
+        idleHandle = null;
+      }
+    };
+  }, [doc, visibleVersion, pages, containerWidth, activePageIndex]);
+
+  // A width change only rescales the drawn pages, no redraw
+  useEffect(() => {
+    if (containerWidth <= 0) return;
+    for (const idx of drawnRef.current.keys()) {
+      const page = pages[idx];
+      const wrapper = pageRefsMap.current.get(idx)?.firstElementChild as HTMLElement | null | undefined;
+      if (!page || !wrapper) continue;
+      const cw = Math.ceil(page.width * PIXEL_PER_PT);
+      wrapper.style.transform = `scale(${containerWidth / cw})`;
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [containerWidth]);
 
   // Stable ref callbacks
   const refCbCache = useRef<Map<number, (el: HTMLDivElement | null) => void>>(new Map());
@@ -200,8 +387,19 @@ export const PreviewPanel = memo(function PreviewPanel({
     let cb = refCbCache.current.get(i);
     if (!cb) {
       cb = (el: HTMLDivElement | null) => {
-        if (el) pageRefsMap.current.set(i, el);
-        else pageRefsMap.current.delete(i);
+        const prev = pageRefsMap.current.get(i);
+        if (el) {
+          pageRefsMap.current.set(i, el);
+          observerRef.current?.observe(el);
+        } else {
+          if (prev) {
+            observerRef.current?.unobserve(prev);
+            for (const c of prev.querySelectorAll("canvas")) { c.width = 0; c.height = 0; }
+          }
+          pageRefsMap.current.delete(i);
+          visibleRef.current.delete(i);
+          drawnRef.current.delete(i);
+        }
       };
       refCbCache.current.set(i, cb);
     }
@@ -398,6 +596,7 @@ export const PreviewPanel = memo(function PreviewPanel({
               <div key={i} style={{ marginBottom: PAGE_GAP }}>
                 <div
                   ref={getPageRef(i)}
+                  data-index={i}
                   data-tp-page={perf ? i : undefined}
                   style={{
                     width: containerWidth,
