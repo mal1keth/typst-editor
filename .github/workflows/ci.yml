@@ -42,27 +42,24 @@ jobs:
         run: pnpm --filter @typst-editor/server test
 
       # formatCommands.render.fuzz.test.ts compiles to HTML with the Typst CLI
-      # (D-049). Installed exactly as in the templates job.
-      - name: Install the Typst CLI pinned in the Dockerfile
+      # (D-049). It needs 0.15 or newer: 0.14's HTML export drops equations
+      # (D-051). Thumbnails and the browser stay on the Dockerfile's 0.14.
+      - name: Install Typst 0.15.1 for the render fuzz test
         run: |
-          version=$(sed -n 's/^ARG TYPST_VERSION=//p' Dockerfile)
-          sha256=$(sed -n 's/^ARG TYPST_SHA256_AMD64=//p' Dockerfile)
-          if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && "$sha256" =~ ^[0-9a-f]{64}$ ]]; then
-            echo "Could not read TYPST_VERSION and TYPST_SHA256_AMD64 from the Dockerfile" >&2
-            exit 1
-          fi
+          version=0.15.1
+          sha256=a6d077d0a95eed5a2eba715b2dae06be954f624ccbf85758a03f389ded33118c
           if [ "$(uname -m)" != x86_64 ]; then
             echo "This step installs the amd64 build; the runner is $(uname -m)" >&2
             exit 1
           fi
           triple=x86_64-unknown-linux-musl
-          curl -fsSL -o "$RUNNER_TEMP/typst.tar.xz" \
+          curl -fsSL -o "$RUNNER_TEMP/typst-html.tar.xz" \
             "https://github.com/typst/typst/releases/download/v${version}/typst-${triple}.tar.xz"
-          echo "${sha256}  $RUNNER_TEMP/typst.tar.xz" | sha256sum -c -
-          tar -xJf "$RUNNER_TEMP/typst.tar.xz" -C "$RUNNER_TEMP"
+          echo "${sha256}  $RUNNER_TEMP/typst-html.tar.xz" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/typst-html"
+          tar -xJf "$RUNNER_TEMP/typst-html.tar.xz" -C "$RUNNER_TEMP/typst-html"
           mkdir -p "$RUNNER_TEMP/bin"
-          install -m 0755 "$RUNNER_TEMP/typst-${triple}/typst" "$RUNNER_TEMP/bin/typst"
-          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+          install -m 0755 "$RUNNER_TEMP/typst-html/typst-${triple}/typst" "$RUNNER_TEMP/bin/typst"
           "$RUNNER_TEMP/bin/typst" --version
 
       - name: Web tests

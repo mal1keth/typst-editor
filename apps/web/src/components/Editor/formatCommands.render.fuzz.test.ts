@@ -76,9 +76,29 @@ function findTypst(): string {
   );
 }
 
+/** D-051(a): 0.14's HTML export drops every equation, so the oracle needs 0.15 or newer. */
+async function checkTypstVersion(): Promise<void> {
+  const text = await new Promise<string>((resolve) => {
+    const child = node.spawn(typstBin, ["--version"], { stdio: ["pipe", "pipe", "pipe"] });
+    const out: Uint8Array[] = [];
+    child.stdout.on("data", (c) => out.push(c));
+    child.on("error", (e) => resolve(`error: ${e.message}`));
+    child.on("close", () => resolve(concat(out)));
+    child.stdin.end("");
+  });
+  const m = /typst (\d+)\.(\d+)\./.exec(text);
+  if (!m || (Number(m[1]) === 0 && Number(m[2]) < 15)) {
+    throw new Error(
+      `${typstBin} reports ${JSON.stringify(text.trim())}; the render fuzz test needs Typst 0.15 or newer ` +
+        "(0.14's HTML export drops equations). Set TYPST_BIN to a 0.15 binary.",
+    );
+  }
+}
+
 beforeAll(async () => {
   node = await nodeApi();
   typstBin = findTypst();
+  await checkTypstVersion();
   const req = node.createRequire(import.meta.url);
   const wasm = node.readFileSync(req.resolve("@myriaddreamin/typst-ts-web-compiler/pkg/typst_ts_web_compiler_bg.wasm"));
   const fonts = ["Regular", "Bold", "Italic", "BoldItalic"].map(
@@ -316,7 +336,7 @@ function analyse(html: string): Rendered {
   for (const [b, p] of parts) {
     b.text = norm(p.text.join(""));
     b.plain = norm(p.plain.join(""));
-    if (b.kind.startsWith("h")) b.plain = b.plain.replace(/^\d+(\.\d+)*\.?\s+/, "");
+    if (b.kind.startsWith("h")) b.plain = b.plain.replace(/^\d+(\.\d+)*\.?(\s+|$)/, "");
   }
   return { blocks, outside, anchors };
 }
@@ -479,6 +499,16 @@ function linesOf(doc: string): Line[] {
   return out;
 }
 const isBlank = (l: Line): boolean => l.text.trim() === "";
+/** toggleRaw's rule: a non-empty selection whose lines differ (a selection ending at a line start excludes that line). */
+function spansLines(doc: string, s: { anchor: number; head: number }): boolean {
+  const from = Math.min(s.anchor, s.head);
+  const to = Math.max(s.anchor, s.head);
+  if (from === to) return false;
+  const lines = linesOf(doc);
+  const first = lines.findIndex((l) => l.from <= from && from <= l.to);
+  const last = lines.findIndex((l) => l.from <= to && to <= l.to);
+  return first !== last;
+}
 const isItemOrHeading = (l: Line): boolean => /^\s*([-+]|=+|\d+\.)\s/.test(l.text);
 const between = (a: number, b: number): number => a + int(b - a + 1);
 
@@ -714,48 +744,144 @@ function fmtEqual(x: Block, y: Block): boolean {
   return true;
 }
 
-/** Line commands: blocks may only change kind or split; their text (references and numbering aside) stays. */
-function checkLine(before: Rendered, after: Rendered): { category: Category; message: string } | null {
+// D-051(c): line commands (setHeading, toggleList, multi-line toggleRaw).
+// Target lines are found by diffing the source line by line. To learn which
+// rendered blocks hold which target line, the before and after documents are
+// compiled once more with a marker word at the start of each target line's
+// content (MARK<n>MARK, n = the line's index in that document).
+
+const MARK = /XZQ(\d+)QZX/g;
+const markOf = (n: number): string => `XZQ${n}QZX`;
+/** Leading indentation and markers, possibly stacked (`- == Heading`): the marker word goes after them. */
+const LEAD = /^\s*(?:(?:=+|[-+]|\d+\.)(?:\s+|$))*/;
+
+/** A marker would not change the line's structure (no new paragraph, no broken fence or code line). */
+function markable(text: string): boolean {
+  if (text.trim() === "" || /^\s*```/.test(text)) return false;
+  const content = text.slice(LEAD.exec(text)![0].length);
+  return content !== "" && !/^#(set|show|let|import|include|figure)\b/.test(content);
+}
+
+function markLines(doc: string, targets: number[]): string {
+  const lines = doc.split("\n");
+  for (const n of targets) {
+    if (!markable(lines[n])) continue;
+    const lead = LEAD.exec(lines[n])![0];
+    lines[n] = `${lead}${markOf(n)} ${lines[n].slice(lead.length)}`;
+  }
+  return lines.join("\n");
+}
+
+const markersIn = (text: string): number[] => [...text.matchAll(MARK)].map((m) => Number(m[1]));
+
+/** Target lines of before and after: the lines that differ (same line count), or the differing middle. */
+function targetLines(before: string, after: string): { tb: number[]; ta: number[] } {
+  const lb = before.split("\n");
+  const la = after.split("\n");
+  if (lb.length === la.length) {
+    const t = lb.map((_, i) => i).filter((i) => lb[i] !== la[i]);
+    return { tb: t, ta: t };
+  }
+  let p = 0;
+  while (p < Math.min(lb.length, la.length) && lb[p] === la[p]) p++;
+  let s = 0;
+  while (s < Math.min(lb.length, la.length) - p && lb[lb.length - 1 - s] === la[la.length - 1 - s]) s++;
+  const range = (a: number, b: number) => Array.from({ length: Math.max(0, b - a) }, (_, i) => a + i);
+  return { tb: range(p, lb.length - s), ta: range(p, la.length - s) };
+}
+
+const sameBlock = (x: Block, y: Block): boolean => x.kind === y.kind && x.plain === y.plain;
+const describe = (bs: Block[]): string => JSON.stringify(bs.map((x) => `${x.kind} ${x.plain}`));
+
+async function checkLine(c: Case, before: Rendered, after: Rendered): Promise<{ category: Category; message: string } | null> {
+  const { tb, ta } = targetLines(c.gen.doc, c.after);
+  const [mb, ma] = await Promise.all([cli(markLines(c.gen.doc, tb)), cli(markLines(c.after, ta))]);
+  if (mb.problem !== "" || ma.problem !== "") {
+    return { category: "other", message: `[oracle] a marked document did not compile: ${mb.problem || ma.problem}` };
+  }
+  const MB = analyse(mb.html);
+  const MA = analyse(ma.html);
+  const kinds = (r: Rendered) => r.blocks.map((b) => b.kind).join(" ");
+  if (kinds(MB) !== kinds(before) || kinds(MA) !== kinds(after)) {
+    return { category: "other", message: "[oracle] the marker words changed the block structure; cannot map target lines" };
+  }
   const A = before.blocks;
   const B = after.blocks;
-  if (B.length < A.length) return { category: "I-1 paragraph merge", message: `blocks ${A.length} -> ${B.length}` };
-  // LCS on (kind, plain text); the unmatched runs between matches are the target blocks.
   const n = A.length;
   const m = B.length;
-  const eq = (i: number, j: number): boolean => A[i].kind === B[j].kind && A[i].plain === B[j].plain;
-  const dp: number[][] = Array.from({ length: n + 1 }, () => new Array<number>(m + 1).fill(0));
-  for (let i = n - 1; i >= 0; i--) {
-    for (let j = m - 1; j >= 0; j--) dp[i][j] = eq(i, j) ? dp[i + 1][j + 1] + 1 : Math.max(dp[i + 1][j], dp[i][j + 1]);
+  // Before blocks that overlap a target line.
+  const T = MB.blocks.map((b, i) => (markersIn(b.text).length > 0 ? i : -1)).filter((i) => i >= 0);
+  let pn: number;
+  let sn: number;
+  if (T.length > 0) {
+    pn = T[0];
+    sn = n - 1 - T[T.length - 1];
+  } else {
+    let lp = 0;
+    while (lp < Math.min(n, m) && sameBlock(A[lp], B[lp])) lp++;
+    pn = lp;
+    sn = n - pn;
   }
-  let i = 0;
-  let j = 0;
-  const runs: Array<{ a: Block[]; b: Block[] }> = [];
-  let run = { a: [] as Block[], b: [] as Block[] };
-  while (i < n || j < m) {
-    if (i < n && j < m && eq(i, j)) {
-      if (run.a.length || run.b.length) runs.push(run);
-      run = { a: [], b: [] };
-      i++;
-      j++;
-    } else if (j < m && (i >= n || dp[i][j + 1] >= dp[i + 1][j])) run.b.push(B[j++]);
-    else run.a.push(A[i++]);
+  // Every block that doesn't overlap a target line stays identical, in order.
+  const prefixOk = pn <= m && A.slice(0, pn).every((x, i) => sameBlock(x, B[i]));
+  const suffixOk = pn + sn <= m && A.slice(n - sn).every((x, i) => sameBlock(x, B[m - sn + i]));
+  const M = B.slice(pn, m - sn);
+  const MM = MA.blocks.slice(pn, m - sn);
+  const midNonTarget = A.slice(pn, n - sn).filter((_, i) => !T.includes(pn + i));
+  let k = 0;
+  for (const x of M) if (k < midNonTarget.length && sameBlock(midNonTarget[k], x)) k++;
+  if (!prefixOk || !suffixOk || k < midNonTarget.length) {
+    const desc = `${describe(A)} -> ${describe(B)}`;
+    return m < n
+      ? { category: "I-1 paragraph merge", message: `a non-target block was merged: ${desc}` }
+      : { category: "I-2 structure", message: `a non-target block changed: ${desc}` };
   }
-  if (run.a.length || run.b.length) runs.push(run);
-  for (const r of runs) {
-    const ta = r.a.map((x) => x.plain).join(" ").replace(/\s+/g, "");
-    const tb = r.b.map((x) => x.plain).join(" ").replace(/\s+/g, "");
-    const desc = `${JSON.stringify(r.a.map((x) => `${x.kind} ${x.plain}`))} -> ${JSON.stringify(r.b.map((x) => `${x.kind} ${x.plain}`))}`;
-    if (r.b.length < r.a.length) return { category: "I-1 paragraph merge", message: `blocks joined: ${desc}` };
-    if (ta !== tb) return { category: "I-2 structure", message: `target blocks' text changed: ${desc}` };
-  }
-  if (before.outside.plain !== after.outside.plain) {
+  const base = c.cmd.base;
+  const fence = base === "toggleRaw" && c.after.split("\n").length > c.gen.doc.split("\n").length;
+  const unfence = base === "toggleRaw" && !fence;
+  if (!fence && !unfence && before.outside.plain !== after.outside.plain) {
     return { category: "other", message: `text outside blocks: ${JSON.stringify(before.outside.plain)} -> ${JSON.stringify(after.outside.plain)}` };
+  }
+  const afterLines = c.after.split("\n");
+  const marked = ta.filter((i) => markable(afterLines[i]));
+  if (fence) {
+    // All target lines become one raw block: no p, li or h holds them any more.
+    const held = MM.filter((b) => markersIn(b.text).some((x) => ta.includes(x)));
+    if (held.length > 0) return { category: "I-2 structure", message: `fenced lines still in blocks: ${describe(held)}` };
+    return null;
+  }
+  if (unfence) return null; // off: target lines may merge with each other; non-target blocks checked above
+  // The target lines' text, without markers, is preserved (concatenated).
+  const tText = A.slice(pn, n - sn).map((x) => x.plain).join("").replace(/\s+/g, "");
+  const mText = M.map((x) => x.plain).join("").replace(/\s+/g, "");
+  if (tText !== mText) return { category: "I-2 structure", message: `target text changed: ${describe(A.slice(pn, n - sn))} -> ${describe(M)}` };
+  let on: boolean;
+  let want: (kind: string) => boolean;
+  if (base === "setHeading") {
+    const level = Number(/\((\d)\)/.exec(c.cmd.name)![1]);
+    on = level > 0;
+    want = (kind) => kind === `h${level}`;
+  } else {
+    const marker = c.cmd.name.includes('"-"') ? "-" : "+";
+    const type = marker === "-" ? "ul" : "ol";
+    on = ta.filter((i) => afterLines[i].trim() !== "").every((i) => afterLines[i].trimStart().startsWith(`${marker} `));
+    want = (kind) => kind.startsWith("li:") && kind.endsWith(`:${type}`);
+  }
+  if (!on) return null;
+  // On: each target line becomes exactly one block of the requested kind.
+  for (const line of marked) {
+    const holders = MA.blocks.filter((b) => markersIn(b.text).includes(line));
+    if (holders.length !== 1 || !want(holders[0].kind) || markersIn(holders[0].text).length !== 1) {
+      return {
+        category: "I-2 structure",
+        message: `target line ${line + 1} is in ${JSON.stringify(holders.map((h) => `${h.kind} ${h.plain}`))}, expected one block of the requested kind`,
+      };
+    }
   }
   return null;
 }
 
 function check(c: Case, before: Rendered, after: Rendered): { category: Category; message: string } | null {
-  if (c.cmd.group === "line") return checkLine(before, after);
   const A = before.blocks;
   const B = after.blocks;
   const kinds = (bs: Block[]) => bs.map((b) => b.kind).join(" ");
@@ -792,9 +918,6 @@ function check(c: Case, before: Rendered, after: Rendered): { category: Category
   // Step 5: exactly one new (or one fewer) matching element, in one block; no other block's formatting changes.
   const tag = c.cmd.tag;
   if (!tag) return null;
-  const s = c.sel;
-  const multiLine = c.gen.doc.slice(Math.min(s.anchor, s.head), Math.max(s.anchor, s.head)).includes("\n");
-  if (c.cmd.base === "toggleRaw" && multiLine) return null; // a fence, not inline raw
   const diffs = AA.map((_, k) => k).filter((k) => !fmtEqual(AA[k], BB[k]));
   const tagDiffs = diffs.filter((k) => {
     const a = AA[k].fmt.get(tag) ?? [];
@@ -864,7 +987,9 @@ it(
         return;
       }
       if (a.problem !== "") return void fail("I-3 code or label", `[CLI] ${a.problem}`);
-      const r = check(c, analyse(b.html), analyse(a.html));
+      const rb = analyse(b.html);
+      const ra = analyse(a.html);
+      const r = c.cmd.group === "line" ? await checkLine(c, rb, ra) : check(c, rb, ra);
       if (r) fail(r.category, r.message);
     };
 
@@ -880,7 +1005,9 @@ it(
       for (let k = 0; k < CASES_PER_DOC && cases < CASES; k++) {
         const index = cases++;
         const s = genSelection(gen);
-        const cmd = genCommand(gen);
+        let cmd = genCommand(gen);
+        // D-051(c): multi-line toggleRaw (fence or unfence) is a line command.
+        if (cmd.base === "toggleRaw" && spansLines(gen.doc, s)) cmd = { ...cmd, group: "line" };
         const state = EditorState.create({ doc: gen.doc, selection: EditorSelection.single(s.anchor, s.head) });
         const c: Case = { index, gen, sel: s, cmd, after: "" };
         let result: unknown;
@@ -932,7 +1059,8 @@ it(
         `  ${base}: spec=${o.spec} null=${o.nul} refused=${o.refused} refusal rate=${rate(o)}` +
           ` | plain prose: spec=${p.spec} null=${p.nul} refused=${p.refused} refusal rate=${rate(p)}`,
       );
-      const limit = LINE.includes(base) ? 0 : 0.35;
+      // D-051(d): maths must refuse multi-letter prose words (D-044(c)), so it has no limit; its rate is still reported.
+      const limit = LINE.includes(base) ? 0 : base === "math" ? 1 : 0.35;
       if (refusalFraction(p) > limit) limitProblems.push(`${base} refuses ${rate(p)} of plain prose (limit ${limit * 100}%)`);
     }
     lines.push(`refusal rate overall: ${rate(sum(overall))}; plain prose: ${rate(sum(plainCounts))}`);
