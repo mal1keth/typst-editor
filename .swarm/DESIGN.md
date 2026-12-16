@@ -464,3 +464,12 @@ local time in JS), Rust treats it as UTC. Production runs in a container whose T
 agree there; parity tests run both servers with an inherited TZ and never pin offset-less inputs.
 Why: R-03 worker question; chrono has no "local = server TZ" parity without a TZ database.
 Applies to: R-03 (time.rs), R-10 (share expiry), R-11 (history)
+
+## D-041: JSON field access keeps null apart from missing (amends D-019)
+Decision: `http::json::field(&body, "name")` returns `Option<&serde_json::Value>`: `None` only
+when the key is absent (JS `undefined`), `Some(&Value::Null)` for a JSON `null`. Handlers compare
+exactly as the Node code does (`!== undefined`, `typeof x !== "boolean"`, zod's `received null`).
+`opt_str`/`truthy` keep their JS semantics on top of it. `js_trim` is the single JS trim set
+(Unicode White_Space minus U+0085, plus U+FEFF) used everywhere, config included.
+Why: Rust review of R-02 (projects.ts isTemplate null → 400; zod's null message).
+Applies to: F-R02 and every route leaf (R-05..R-17)

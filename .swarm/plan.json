@@ -1844,9 +1844,11 @@
     "D-017",
     "D-018",
     "D-024",
-    "D-038"
+    "D-038",
+    "D-041"
    ],
    "depends_on": [
+    "F-R02",
     "K0-03",
     "K1-01",
     "R-02",
@@ -1884,9 +1886,11 @@
     "D-018",
     "D-019",
     "D-020",
-    "D-038"
+    "D-038",
+    "D-041"
    ],
    "depends_on": [
+    "F-R02",
     "K0-03",
     "K1-01",
     "K1-03",
@@ -1930,9 +1934,11 @@
     "D-020",
     "D-022",
     "D-024",
-    "D-038"
+    "D-038",
+    "D-041"
    ],
    "depends_on": [
+    "F-R02",
     "K0-03",
     "K1-01",
     "K1-03",
@@ -1982,9 +1988,11 @@
     "D-019",
     "D-027",
     "D-031",
-    "D-038"
+    "D-038",
+    "D-041"
    ],
    "depends_on": [
+    "F-R02",
     "K0-03",
     "K1-01",
     "K1-08",
@@ -2032,9 +2040,11 @@
     "D-015",
     "D-017",
     "D-022",
-    "D-038"
+    "D-038",
+    "D-041"
    ],
    "depends_on": [
+    "F-R02",
     "K0-03",
     "K1-01",
     "K1-02",
@@ -2089,9 +2099,11 @@
     "D-019",
     "D-027",
     "D-030",
-    "D-038"
+    "D-038",
+    "D-041"
    ],
    "depends_on": [
+    "F-R02",
     "K0-03",
     "K1-01",
     "K1-02",
@@ -2148,9 +2160,11 @@
     "D-017",
     "D-027",
     "D-028",
-    "D-038"
+    "D-038",
+    "D-041"
    ],
    "depends_on": [
+    "F-R02",
     "K0-03",
     "K1-01",
     "K1-08",
@@ -2232,9 +2246,11 @@
     "D-018",
     "D-019",
     "D-029",
-    "D-038"
+    "D-038",
+    "D-041"
    ],
    "depends_on": [
+    "F-R02",
     "K0-03",
     "K1-01",
     "K1-02",
@@ -2305,9 +2321,11 @@
     "D-017",
     "D-018",
     "D-022",
-    "D-038"
+    "D-038",
+    "D-041"
    ],
    "depends_on": [
+    "F-R02",
     "K0-03",
     "K1-01",
     "R-04",
@@ -2342,9 +2360,11 @@
     "D-014",
     "D-015",
     "D-018",
-    "D-038"
+    "D-038",
+    "D-041"
    ],
    "depends_on": [
+    "F-R02",
     "K0-03",
     "K1-01",
     "K1-08",
@@ -2393,14 +2413,16 @@
     "D-003",
     "D-004",
     "D-005",
+    "D-008",
     "D-009",
-    "D-026",
     "D-014",
     "D-022",
     "D-025",
-    "D-008"
+    "D-026",
+    "D-041"
    ],
    "depends_on": [
+    "F-R02",
     "K0-03",
     "K1-01",
     "K2-11",
@@ -2454,10 +2476,12 @@
     "D-009",
     "D-020",
     "D-021",
+    "D-022",
     "D-031",
-    "D-022"
+    "D-041"
    ],
    "depends_on": [
+    "F-R02",
     "K0-03",
     "K1-01",
     "K3-01",
@@ -2724,6 +2748,42 @@
    ],
    "acceptance": "bash .swarm/cargo.sh build && bash .swarm/cargo.sh test",
    "spec": "See .swarm/specs/F-R01.md"
+  },
+  {
+   "id": "F-R02",
+   "title": "HTTP-layer and config fixes from the Rust review",
+   "kind": "fix",
+   "tier": "std",
+   "risk": "normal",
+   "owns": [
+    "rust-server/src/http/cookies.rs",
+    "rust-server/src/http/json.rs",
+    "rust-server/src/http/cors.rs",
+    "rust-server/src/config.rs",
+    "rust-server/src/lib.rs",
+    "rust-server/src/time.rs"
+   ],
+   "reads": [
+    "rust-server/src/http/",
+    "rust-server/src/config.rs",
+    "rust-server/src/lib.rs",
+    "rust-server/src/time.rs",
+    "node_modules/.pnpm/hono@*/node_modules/hono/dist/utils/cookie.js",
+    "node_modules/.pnpm/hono@*/node_modules/hono/dist/middleware/cors/index.js"
+   ],
+   "decisions": [
+    "D-019",
+    "D-020",
+    "D-022",
+    "D-041"
+   ],
+   "depends_on": [
+    "F-R01",
+    "R-02",
+    "R-03"
+   ],
+   "acceptance": "bash .swarm/cargo.sh both && cd tests/parity && PARITY_TARGET=rust pnpm exec vitest run test/security/smoke.test.ts",
+   "spec": "See .swarm/specs/F-R02.md"
   }
  ]
 }
