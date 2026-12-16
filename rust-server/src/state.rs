@@ -58,6 +58,7 @@ pub struct AppState {
     pub thumbnails: Thumbnails,
     pub collab: Collab,
     pub shutdown: Shutdown,
+    pub project_locks: crate::locks::ProjectLocks,
 }
 
 impl AppState {
@@ -81,6 +82,7 @@ impl AppState {
             last_seen: Arc::new(LastSeenThrottle::new()),
             collab: Collab::new(),
             shutdown,
+            project_locks: crate::locks::ProjectLocks::default(),
         })
     }
 }
