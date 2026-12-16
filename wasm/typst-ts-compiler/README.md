@@ -21,7 +21,17 @@ From source:
 
     bash wasm/typst-ts-compiler/build.sh
 
-`build.sh` also replaces the output dir (build in a temp dir next to it, then remove and move). The script locks the checkout itself (`<TYPST_TS_DIR>.build-lock`), so concurrent builds queue.
+`build.sh` also replaces the output dir (build in a temp dir next to it, then remove and move) under the output lock
+(`<out>.lock`, as `fetch.sh`). It locks the checkout itself (`<TYPST_TS_DIR>.build-lock`), so concurrent builds queue. It copies
+its six input files first and hashes, parses and applies only those copies, so editing the working tree mid-build cannot
+change what a build records. After applying the patch it requires the `wasm-bindgen` version in the checkout's `Cargo.lock`
+to equal `TOOLCHAIN`'s `wasm_bindgen`; with `TYPST_COMPILER_REQUIRE_WASM_BINDGEN=1` (CI) `wasm-bindgen --version` on `PATH`
+must match too.
+
+Locks are `mkdir` directories holding an `owner` marker (`typst-compiler`) and the owner's `pid`. A lock is only taken over
+when it has the marker and its pid is not running (or it has no pid and is older than 10 minutes); a directory without the
+marker is never deleted (the script exits 1 and names it). `UPSTREAM`, `TOOLCHAIN` and `RELEASE` are plain `key=value` files
+read verbatim by `kv_get` (first `key=` line, value to end of line; no quotes or comments) and never sourced.
 
 ## Release identity
 
@@ -36,15 +46,20 @@ per-file `inputs`; `pack.sh` refuses a build whose `inputsSha256` is not the cur
 
 ## Publishing a release (owner only)
 
-Run the "Typst compiler wasm" workflow manually with `publish: true` (on `main`), or push the tag
-`typst-ts-compiler-<id12>`. The workflow builds, tests, packs (`pack.sh`) and creates the release with a build
-provenance attestation; it never overwrites an existing one. Before committing the release's sha256, verify the asset:
+Order of work when build inputs change:
 
-    gh attestation verify <asset> --repo mal1keth/typst-editor
+1. In the PR that changes an input, commit `RELEASE` with the new `tag`, `asset` and `url` (from the new `id12`) and an
+   empty `sha256=`. `test/pin.test.mjs` checks exactly this; `fetch.sh` exits 2 while `sha256` is empty.
+2. After the PR is merged, run the "Typst compiler wasm" workflow manually with `publish: true` (on `main`), or push the
+   tag `typst-ts-compiler-<id12>`. The workflow builds, tests, packs (`pack.sh`) and creates the release with a build
+   provenance attestation; it never overwrites an existing one.
+3. Before committing the release's sha256, verify the asset:
 
-Then commit the `tag`, `asset`, `url` and `sha256` lines the workflow prints (job summary) as
-`wasm/typst-ts-compiler/RELEASE`. A change to any build input makes the pin stale until a new release is published and
-`RELEASE` updated; `test/pin.test.mjs` fails until then.
+       gh attestation verify <asset> --repo mal1keth/typst-editor \
+         --signer-workflow mal1keth/typst-editor/.github/workflows/typst-compiler-wasm.yml
+
+   and confirm in the output that the source ref is `refs/heads/main` or a `typst-ts-compiler-*` tag.
+4. Commit the `sha256` line the workflow prints (job summary) into `wasm/typst-ts-compiler/RELEASE`.
 
 ## Build details
 
@@ -54,10 +69,11 @@ Optional env vars: `TYPST_TS_DIR` (upstream checkout, default `~/.cache/typst-ed
 `TYPST_COMPILER_RELEASE_FILE` and `TYPST_COMPILER_URL` (`fetch.sh`). The generic names `OUT_DIR`, `PACK_DIR`, `RELEASE_FILE`
 are ignored.
 
-Deletion guard: a directory is refused when it is `/`, or equals or contains (is an ancestor of) the repo root, the current
-directory, `$HOME` or, for the output dir, the checkout or cargo target dir. The output dir is only replaced when it is
-missing, empty, or a previous build output (a top-level `BUILD_INFO.json` and `pkg/`); this is checked before any work and
-again right before deleting.
+Deletion guard (`build.sh`, `fetch.sh`, `pack.sh`): a directory is refused when it is `/`, or equals or contains (is an
+ancestor of) the repo root, the working directory, `$HOME` or, for the output dir, the checkout or cargo target dir. The
+output dir is only replaced when it is missing, empty, or a previous build output (a top-level `BUILD_INFO.json`, a `pkg/`
+directory and a `package.json` named `@typst-editor/typst-ts-web-compiler`); this is checked before any work and again right
+before deleting.
 
 Output (`wasm/dist/` is git-ignored): `<out>/pkg/` (glue, `.d.ts`, `typst_ts_web_compiler_bg.wasm`),
 `<out>/package.json` (private, `@typst-editor/typst-ts-web-compiler`), `<out>/BUILD_INFO.json`

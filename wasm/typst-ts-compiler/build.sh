@@ -5,20 +5,42 @@ set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(cd "$HERE/../.." && pwd)"
 
-repo="" tag="" commit=""
-if [ ! -f "$HERE/UPSTREAM" ]; then
-  echo "build.sh: UPSTREAM missing or incomplete" >&2
-  exit 1
-fi
-. "$HERE/UPSTREAM"
+# Snapshot the six build inputs first; hashing, parsing and applying all use these copies.
+SNAP="$(mktemp -d "${TMPDIR:-/tmp}/typst-compiler-inputs.XXXXXX")"
+mkdir -p "$SNAP/lib"
+for f in UPSTREAM TOOLCHAIN jump.patch build.sh lib/paths.sh lib/inputs.sh; do
+  cp "$HERE/$f" "$SNAP/$f"
+done
+
+LOCK="" OUT_LOCK="" TMP_OUT=""
+release_lock() {
+  if [ -n "$LOCK" ] && [ "$(cat "$LOCK/pid" 2>/dev/null || true)" = "$$" ]; then rm -rf "$LOCK"; fi
+  if [ -n "$OUT_LOCK" ] && [ "$(cat "$OUT_LOCK/pid" 2>/dev/null || true)" = "$$" ]; then rm -rf "$OUT_LOCK"; fi
+  if [ -n "$TMP_OUT" ]; then rm -rf "$TMP_OUT"; fi
+  rm -rf "$SNAP"
+}
+trap release_lock EXIT
+trap 'exit 1' INT TERM HUP
+
+SCRIPT_NAME=build.sh
+. "$SNAP/lib/paths.sh"
+. "$SNAP/lib/inputs.sh"
+
+repo="$(kv_get "$SNAP/UPSTREAM" repo)"
+tag="$(kv_get "$SNAP/UPSTREAM" tag)"
+commit="$(kv_get "$SNAP/UPSTREAM" commit)"
 if [ -z "$repo" ] || [ -z "$tag" ] || [ -z "$commit" ]; then
   echo "build.sh: UPSTREAM missing or incomplete" >&2
   exit 1
 fi
+rust="$(kv_get "$SNAP/TOOLCHAIN" rust)"
+wasm_pack="$(kv_get "$SNAP/TOOLCHAIN" wasm_pack)"
+wasm_bindgen="$(kv_get "$SNAP/TOOLCHAIN" wasm_bindgen)"
+if [ -z "$rust" ] || [ -z "$wasm_pack" ] || [ -z "$wasm_bindgen" ]; then
+  echo "build.sh: TOOLCHAIN missing or incomplete" >&2
+  exit 1
+fi
 
-SCRIPT_NAME=build.sh
-. "$HERE/lib/paths.sh"
-. "$HERE/lib/inputs.sh"
 TYPST_TS_DIR="$(abs_path "${TYPST_TS_DIR:-$HOME/.cache/typst-editor/typst.ts-${commit:0:7}}")"
 CARGO_TARGET_DIR="$(abs_path "${CARGO_TARGET_DIR:-$TYPST_TS_DIR/target}")"
 export CARGO_TARGET_DIR
@@ -31,43 +53,18 @@ replaceable_dir TYPST_COMPILER_OUT_DIR "$OUT" || exit 1
 START=$(date +%s)
 
 # Exclusive lock on the checkout for the whole build.
+acquire_lock "$TYPST_TS_DIR.build-lock" || exit 1
 LOCK="$TYPST_TS_DIR.build-lock"
-acquire_lock "$LOCK" || exit 1
-TMP_OUT=""
-PATCH=""
-release_lock() {
-  if [ "$(cat "$LOCK/pid" 2>/dev/null || true)" = "$$" ]; then rm -rf "$LOCK"; fi
-  if [ -n "$TMP_OUT" ]; then rm -rf "$TMP_OUT"; fi
-  if [ -n "$PATCH" ]; then rm -rf "$PATCH"; fi
-}
-trap release_lock EXIT
-trap 'exit 1' INT TERM HUP
 
-PATCH="$(mktemp "${TMPDIR:-/tmp}/jump-patch.XXXXXX")"
-INPUTS_MANIFEST="$(inputs_manifest "$HERE")"
-INPUTS_SHA="$(inputs_sha256 "$HERE")"
+INPUTS_MANIFEST="$(inputs_manifest "$SNAP")"
+INPUTS_SHA="$(inputs_sha256 "$SNAP")"
+PATCH="$SNAP/jump.patch"
 
-# Toolchain pins (TOOLCHAIN): key=value lines, never sourced.
-rust="" wasm_pack="" wasm_bindgen=""
-while IFS='=' read -r k v || [ -n "$k" ]; do
-  case "$k" in
-    rust) rust="$v" ;;
-    wasm_pack) wasm_pack="$v" ;;
-    wasm_bindgen) wasm_bindgen="$v" ;;
-  esac
-done < "$HERE/TOOLCHAIN"
-if [ -z "$rust" ] || [ -z "$wasm_pack" ] || [ -z "$wasm_bindgen" ]; then
-  echo "build.sh: TOOLCHAIN missing or incomplete" >&2
-  exit 1
-fi
 have_wp="$(wasm-pack --version | awk '{print $2}')"
 if [ "$have_wp" != "$wasm_pack" ]; then
   echo "build.sh: wasm-pack is $have_wp, TOOLCHAIN pins $wasm_pack" >&2
   exit 1
 fi
-
-# Snapshot the patch: the hash and the applied bytes are the same copy.
-cp "$HERE/jump.patch" "$PATCH"
 
 if [ ! -d "$TYPST_TS_DIR" ]; then
   git clone --depth 1 --branch "$tag" "$repo" "$TYPST_TS_DIR"
@@ -89,6 +86,7 @@ git -C "$TYPST_TS_DIR" checkout -- .
 git -C "$TYPST_TS_DIR" clean -fd -- packages/compiler
 rm -rf "$TYPST_TS_DIR/packages/compiler/pkg"
 git -C "$TYPST_TS_DIR" apply "$PATCH"
+check_wasm_bindgen "$wasm_bindgen" "$TYPST_TS_DIR/Cargo.lock" || exit 1
 
 cd "$TYPST_TS_DIR/packages/compiler"
 wasm-pack build --release --target web --scope myriaddreamin -- --locked --no-default-features --features web,misc
@@ -133,7 +131,9 @@ const info = {
 fs.writeFileSync(out + "/BUILD_INFO.json", JSON.stringify(info, null, 2) + "\n");
 JS
 
-# Replace the output (not atomic: rm then mv). Re-check right before deleting.
+# Replace the output (not atomic: rm then mv) under the output lock. Re-check right before deleting.
+acquire_lock "$OUT.lock" || exit 1
+OUT_LOCK="$OUT.lock"
 replaceable_dir TYPST_COMPILER_OUT_DIR "$OUT" || exit 1
 rm -rf "$OUT"
 mv "$TMP_OUT" "$OUT"

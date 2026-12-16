@@ -118,6 +118,7 @@ test("fetch.sh replaces a previous build output", () => {
   const out = path.join(tmp, "out6");
   fs.mkdirSync(path.join(out, "pkg"), { recursive: true });
   fs.writeFileSync(path.join(out, "BUILD_INFO.json"), "{}");
+  fs.writeFileSync(path.join(out, "package.json"), JSON.stringify({ name: "@typst-editor/typst-ts-web-compiler" }));
   fs.writeFileSync(path.join(out, "old.txt"), "old");
   const r = run(FETCH, fetchEnv(writePin("pin-ok", pin), "out6"));
   assert.equal(r.status, 0, r.stderr);
@@ -133,4 +134,29 @@ test("fetch.sh refuses a non-empty directory that is not a build output", () => 
   assert.equal(r.status, 1, r.stderr);
   assert.match(r.stderr, /refusing to replace/);
   assert.equal(fs.readFileSync(path.join(out, "keep.txt"), "utf8"), "keep");
+});
+
+test("fetch.sh leaves a foreign directory at the lock path untouched and exits 1", () => {
+  const out = path.join(tmp, "out8");
+  const lock = `${out}.lock`;
+  fs.mkdirSync(lock);
+  fs.writeFileSync(path.join(lock, "precious.txt"), "keep");
+  const r = run(FETCH, fetchEnv(writePin("pin-ok", pin), "out8"));
+  assert.equal(r.status, 1, r.stderr);
+  assert.ok(r.stderr.includes(lock), r.stderr);
+  assert.equal(fs.readFileSync(path.join(lock, "precious.txt"), "utf8"), "keep");
+  assert.ok(!fs.existsSync(out));
+});
+
+test("fetch.sh takes over a marked lock of a dead pid and removes its own lock", () => {
+  const out = path.join(tmp, "out9");
+  const lock = `${out}.lock`;
+  const dead = spawnSync("bash", ["-c", "echo $$"], { encoding: "utf8" }).stdout.trim();
+  fs.mkdirSync(lock);
+  fs.writeFileSync(path.join(lock, "owner"), "typst-compiler\n");
+  fs.writeFileSync(path.join(lock, "pid"), dead + "\n");
+  const r = run(FETCH, fetchEnv(writePin("pin-ok", pin), "out9"));
+  assert.equal(r.status, 0, r.stderr);
+  assert.ok(fs.existsSync(path.join(out, "FETCHED.json")));
+  assert.ok(!fs.existsSync(lock));
 });
