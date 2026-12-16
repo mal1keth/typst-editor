@@ -1211,3 +1211,30 @@ Decision: if it is simple, the validator parses only the affected top-level bloc
 on each side, instead of the whole document several times per click. If it can't be done with confidence
 that results stay identical, leave it as a listed follow-up.
 Applies to: X-02
+
+## D-051: Render-oracle clarifications
+Clarifies D-049, from X-01's questions.
+Decision:
+- **(a) Typst version.** The render oracle uses Typst 0.15.1. Typst 0.14.2's HTML export drops every
+  equation (with a warning), so maths would go unchecked. The oracle compares two compiles from the same CLI,
+  so the version doesn't bias it. Thumbnails and the browser stay on 0.14.
+  - CI's web test job installs Typst 0.15.1, with a sha256 check, instead of 0.14.2.
+  - The test fails clearly if the CLI is older than 0.15.
+- **(b) insertReference** may change the text of the one block holding the selection, as literal commands
+  do.
+- **(c) Line commands** (setHeading, toggleList, multi-line toggleRaw):
+  - Every block that doesn't overlap a target line must stay identical: kind, level or depth, text, and
+    order.
+  - The target lines' text, without their markers, must be preserved, concatenated.
+  - "On" commands (setHeading(n > 0), a list on, a fence) turn each target line into exactly one block of the
+    requested kind. A fence turns all its target lines into one raw block.
+  - "Off" commands (setHeading(0), a list off, an unfence) may merge target lines with each other, which is
+    what the plain markup means. They must never merge with or re-nest a non-target block.
+  - A merge with a non-target block (for example a heading turned off that joins the next paragraph, or a
+    nested item turned off that joins its parent) is a failure. The command must refuse it.
+- **(d) Maths** is exempt from the 35% plain-prose refusal limit. Refusing multi-letter prose words is
+  required (D-044(c)). Its rate is still reported.
+- **(e) X-01's other choices are accepted.** A `<p>` inside an `<li>` belongs to the item. Text outside
+  p, li and h is one "outside" block. References read as `@label` for line commands, and heading numbering
+  is ignored for them.
+Applies to: X-01, X-02
