@@ -1,9 +1,372 @@
-//! Implemented by R-10.
+//! Share links and anonymous `/api/shared` access (routes/share.ts).
 
-use axum::Router;
+use axum::extract::{OriginalUri, Path, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{delete, get, post};
+use axum::{Json, Router};
+use base64::Engine;
+use rand::RngCore;
+use regex::Regex;
+use rusqlite::{params, OptionalExtension};
+use serde_json::{json, Map, Value};
+use std::sync::OnceLock;
 
+use crate::auth::session::{forbid_guest, require_auth, require_project_access};
+use crate::db::models::{get_project, Permission, ShareLinkRow, SHARE_LINK_COLUMNS};
+use crate::db::Db;
+use crate::error::AppError;
+use crate::http::json::{js_trim, parse_js_json, RawBody};
+use crate::routes::project_read::{all_files_body, file_response, project_with_files};
 use crate::state::AppState;
+use crate::time::{iso_from_millis, now_millis, parse_js_date};
 
 pub fn router() -> Router<AppState> {
     Router::new()
+        .route("/api/projects/{project_id}/shares", post(create_share).get(list_shares))
+        .route("/api/projects/{project_id}/shares/{share_id}", delete(revoke_share))
+        .route("/api/shares/{token}", get(resolve_share))
+        .route("/api/shares/{token}/join", post(join_share))
+        .route("/api/shared/{token}/project", get(shared_project))
+        .route("/api/shared/{token}/files-all", get(shared_files_all))
+        .route("/api/shared/{token}/files/", get(shared_file))
+        .route("/api/shared/{token}/files/{*path}", get(shared_file))
+}
+
+/// Share-link validity (routes/share.ts validateShareToken).
+pub(crate) async fn valid_share_link(db: &Db, token: &str) -> Result<Option<ShareLinkRow>, AppError> {
+    let token = token.to_owned();
+    let link = db
+        .call(move |c| {
+            Ok(c.query_row(
+                &format!("SELECT {SHARE_LINK_COLUMNS} FROM share_links WHERE token = ?1"),
+                [&token],
+                ShareLinkRow::from_row,
+            )
+            .optional()?)
+        })
+        .await?;
+    let Some(link) = link else { return Ok(None) };
+    if link.is_active != Some(true) {
+        return Ok(None);
+    }
+    if let Some(exp) = link.expires_at.as_deref().filter(|e| !e.is_empty()) {
+        if let Some(d) = parse_js_date(exp) {
+            if d.timestamp_millis() < now_millis() {
+                return Ok(None);
+            }
+        }
+    }
+    if let Some(max) = link.max_uses.filter(|m| *m != 0) {
+        if link.use_count.unwrap_or(0) >= max {
+            return Ok(None);
+        }
+    }
+    Ok(Some(link))
+}
+
+fn datetime_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(concat!(
+            r"^((\d\d[2468][048]|\d\d[13579][26]|\d\d0[48]|[02468][048]00|[13579][26]00)-02-29|",
+            r"\d{4}-((0[13578]|1[02])-(0[1-9]|[12]\d|3[01])|(0[469]|11)-(0[1-9]|[12]\d|30)|(02)-(0[1-9]|1\d|2[0-8])))",
+            r"T([01]\d|2[0-3]):[0-5]\d(:[0-5]\d(\.\d+)?)?(Z|([+-]\d{2}:?\d{2}))$"
+        ))
+        .unwrap()
+    })
+}
+
+fn type_name(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+
+struct NewShare {
+    permission: String,
+    expires_at: Option<String>,
+    max_uses: Option<i64>,
+}
+
+/// The zod schema of routes/share.ts, first issue only (D-030). Err is the issue text.
+fn validate_create(input: &Value) -> Result<NewShare, String> {
+    let Value::Object(obj) = input else {
+        return Err(format!("Expected object, received {}", type_name(input)));
+    };
+    let field_err = |f: &str, m: &str| Err(format!("{f}: {m}"));
+
+    let permission = match obj.get("permission") {
+        None => "read".to_string(),
+        Some(Value::String(s)) if s == "read" || s == "write" => s.clone(),
+        Some(Value::String(s)) => {
+            return field_err("permission", &format!("Invalid enum value. Expected 'read' | 'write', received '{s}'"))
+        }
+        Some(v) => {
+            return field_err("permission", &format!("Expected 'read' | 'write', received {}", type_name(v)))
+        }
+    };
+
+    let expires_at = match obj.get("expiresAt") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => {
+            if !datetime_re().is_match(s) {
+                return field_err("expiresAt", "must be an ISO 8601 date-time");
+            }
+            let ms = parse_js_date(s).map(|d| d.timestamp_millis());
+            match ms {
+                Some(ms) if ms > now_millis() => Some(iso_from_millis(ms)),
+                _ => return field_err("expiresAt", "must be in the future"),
+            }
+        }
+        Some(v) => return field_err("expiresAt", &format!("Expected string, received {}", type_name(v))),
+    };
+
+    let max_uses = match obj.get("maxUses") {
+        None | Some(Value::Null) => None,
+        Some(Value::Number(n)) => {
+            let f = n.as_f64().unwrap_or(f64::NAN);
+            if f.fract() != 0.0 {
+                return field_err("maxUses", "Expected integer, received float");
+            }
+            if f <= 0.0 {
+                return field_err("maxUses", "Number must be greater than 0");
+            }
+            Some(n.as_i64().unwrap_or(f as i64))
+        }
+        Some(v) => return field_err("maxUses", &format!("Expected number, received {}", type_name(v))),
+    };
+
+    let unknown: Vec<String> = obj
+        .keys()
+        .filter(|k| !matches!(k.as_str(), "permission" | "expiresAt" | "maxUses"))
+        .map(|k| format!("'{k}'"))
+        .collect();
+    if !unknown.is_empty() {
+        return Err(format!("Unrecognized key(s) in object: {}", unknown.join(", ")));
+    }
+    Ok(NewShare { permission, expires_at, max_uses })
+}
+
+async fn create_share(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(project_id): Path<String>,
+    RawBody(raw): RawBody,
+) -> Result<Response, AppError> {
+    let s = require_auth(&state, &headers).await?;
+    forbid_guest(&s)?;
+    require_project_access(&state, &s, &project_id, Permission::Admin).await?;
+
+    let text = String::from_utf8_lossy(&raw);
+    let input = if js_trim(&text).is_empty() {
+        json!({})
+    } else {
+        parse_js_json(&raw)
+            .map_err(|_| AppError::json(StatusCode::BAD_REQUEST, "Malformed JSON body"))?
+    };
+    let body = match validate_create(&input) {
+        Ok(b) => b,
+        Err(m) => return Err(AppError::json(StatusCode::BAD_REQUEST, format!("Invalid share link: {m}"))),
+    };
+
+    let mut bytes = [0u8; 32];
+    rand::rng().fill_bytes(&mut bytes);
+    let token = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes);
+    let id = nanoid::nanoid!();
+
+    let (i, p, t, perm, u, e, m) = (
+        id.clone(),
+        project_id.clone(),
+        token.clone(),
+        body.permission.clone(),
+        s.user_id.clone(),
+        body.expires_at.clone(),
+        body.max_uses,
+    );
+    state
+        .db
+        .call(move |c| {
+            c.execute(
+                "INSERT INTO share_links (id, project_id, token, permission, created_by, expires_at, max_uses) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![i, p, t, perm, u, e, m],
+            )?;
+            Ok(())
+        })
+        .await?;
+
+    let mut out = Map::new();
+    out.insert("id".into(), json!(id));
+    out.insert("projectId".into(), json!(project_id));
+    out.insert("token".into(), json!(token));
+    out.insert("permission".into(), json!(body.permission));
+    out.insert("createdBy".into(), json!(s.user_id));
+    out.insert("expiresAt".into(), json!(body.expires_at));
+    out.insert("maxUses".into(), json!(body.max_uses));
+    Ok((StatusCode::CREATED, Json(Value::Object(out))).into_response())
+}
+
+async fn list_shares(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(project_id): Path<String>,
+) -> Result<Json<Value>, AppError> {
+    let s = require_auth(&state, &headers).await?;
+    forbid_guest(&s)?;
+    require_project_access(&state, &s, &project_id, Permission::Admin).await?;
+    let links = state
+        .db
+        .call(move |c| {
+            let mut stmt =
+                c.prepare(&format!("SELECT {SHARE_LINK_COLUMNS} FROM share_links WHERE project_id = ?1"))?;
+            let rows = stmt.query_map([&project_id], ShareLinkRow::from_row)?.collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
+        .await?;
+    Ok(Json(serde_json::to_value(links).map_err(AppError::internal)?))
+}
+
+async fn revoke_share(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((project_id, share_id)): Path<(String, String)>,
+) -> Result<Json<Value>, AppError> {
+    let s = require_auth(&state, &headers).await?;
+    forbid_guest(&s)?;
+    require_project_access(&state, &s, &project_id, Permission::Admin).await?;
+    let changes = state
+        .db
+        .call(move |c| {
+            Ok(c.execute(
+                "UPDATE share_links SET is_active = 0 WHERE id = ?1 AND project_id = ?2",
+                params![share_id, project_id],
+            )?)
+        })
+        .await?;
+    if changes == 0 {
+        return Err(AppError::json(StatusCode::NOT_FOUND, "Share link not found"));
+    }
+    Ok(Json(json!({ "ok": true })))
+}
+
+fn invalid_link() -> AppError {
+    AppError::json(StatusCode::NOT_FOUND, "Invalid or expired share link")
+}
+
+async fn resolve_share(State(state): State<AppState>, Path(token): Path<String>) -> Result<Json<Value>, AppError> {
+    let link = valid_share_link(&state.db, &token).await?.ok_or_else(invalid_link)?;
+    let pid = link.project_id.clone();
+    let name: Option<String> = state
+        .db
+        .call(move |c| Ok(c.query_row("SELECT name FROM projects WHERE id = ?1", [&pid], |r| r.get(0)).optional()?))
+        .await?;
+    Ok(Json(json!({
+        "projectId": link.project_id,
+        "projectName": name,
+        "permission": link.permission,
+    })))
+}
+
+async fn join_share(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(token): Path<String>,
+) -> Result<Json<Value>, AppError> {
+    let s = require_auth(&state, &headers).await?;
+    forbid_guest(&s)?;
+    let link = valid_share_link(&state.db, &token).await?.ok_or_else(invalid_link)?;
+    let l = link.clone();
+    let uid = s.user_id.clone();
+    state
+        .db
+        .call(move |c| {
+            let existing: Option<(String, String)> = c
+                .query_row(
+                    "SELECT id, permission FROM collaborators WHERE project_id = ?1 AND user_id = ?2",
+                    [&l.project_id, &uid],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            match existing {
+                None => {
+                    c.execute(
+                        "INSERT INTO collaborators (id, project_id, user_id, permission, added_via_share_link) \
+                         VALUES (?1, ?2, ?3, ?4, ?5)",
+                        params![nanoid::nanoid!(), l.project_id, uid, l.permission, l.id],
+                    )?;
+                }
+                Some((cid, cur)) => {
+                    let new = Permission::parse(&l.permission).map(|p| p.rank());
+                    let old = Permission::parse(&cur).map(|p| p.rank());
+                    if let (Some(n), Some(o)) = (new, old) {
+                        if n > o {
+                            c.execute(
+                                "UPDATE collaborators SET permission = ?1 WHERE id = ?2",
+                                params![l.permission, cid],
+                            )?;
+                        }
+                    }
+                }
+            }
+            c.execute(
+                "UPDATE share_links SET use_count = ?1 WHERE id = ?2",
+                params![l.use_count.unwrap_or(0) + 1, l.id],
+            )?;
+            Ok(())
+        })
+        .await?;
+    Ok(Json(json!({ "projectId": link.project_id, "permission": link.permission })))
+}
+
+fn invalid_share() -> AppError {
+    AppError::json(StatusCode::NOT_FOUND, "Invalid share link")
+}
+
+async fn shared_project(State(state): State<AppState>, Path(token): Path<String>) -> Result<Json<Value>, AppError> {
+    let link = valid_share_link(&state.db, &token).await?.ok_or_else(invalid_share)?;
+    let pid = link.project_id.clone();
+    let project = state.db.call(move |c| Ok(get_project(c, &pid)?)).await?;
+    let project = project.ok_or_else(|| AppError::json(StatusCode::NOT_FOUND, "Project not found"))?;
+    let st = state.clone();
+    let mut v = tokio::task::spawn_blocking(move || project_with_files(&st, &project))
+        .await
+        .map_err(AppError::internal)??;
+    if let Value::Object(m) = &mut v {
+        m.insert("permission".into(), json!(link.permission));
+    }
+    Ok(Json(v))
+}
+
+async fn shared_files_all(State(state): State<AppState>, Path(token): Path<String>) -> Result<Json<Value>, AppError> {
+    let link = valid_share_link(&state.db, &token).await?.ok_or_else(invalid_share)?;
+    let st = state.clone();
+    let v = tokio::task::spawn_blocking(move || all_files_body(&st, &link.project_id))
+        .await
+        .map_err(AppError::internal)??;
+    Ok(Json(v))
+}
+
+async fn shared_file(
+    State(state): State<AppState>,
+    uri: OriginalUri,
+) -> Result<Response, AppError> {
+    // No Path extractor: axum would reject an undecodable tail itself (D-027); split the raw path.
+    let (token, tail) = uri
+        .0
+        .path()
+        .strip_prefix("/api/shared/")
+        .and_then(|r| r.split_once('/'))
+        .map(|(t, rest)| (t.to_owned(), rest.strip_prefix("files/").unwrap_or("").to_owned()))
+        .unwrap_or_default();
+    let link = valid_share_link(&state.db, &token).await?.ok_or_else(invalid_share)?;
+    let st = state.clone();
+    tokio::task::spawn_blocking(move || file_response(&st, &link.project_id, &tail))
+        .await
+        .map_err(AppError::internal)
 }
