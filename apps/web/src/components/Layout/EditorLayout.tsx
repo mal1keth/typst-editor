@@ -361,9 +361,11 @@ export function EditorLayout({
     };
   }, [projectId, activeFilePath, shareToken, templateSlug]); // eslint-disable-line react-hooks/exhaustive-deps
 
+  const noteActivityRef = useRef<() => void>(() => {});
   const handleChange = useCallback(
     (content: string, local: boolean) => {
       contentRef.current = content;
+      if (local) noteActivityRef.current();
 
       if (compileMode === 'live') {
         triggerCompile();
@@ -499,6 +501,7 @@ export function EditorLayout({
   const isGuestOrAnonymous = useAuthStore((s) => !s.user || s.user.isGuest);
   const narrow = useMediaQuery(NARROW_QUERY);
   const sourceJump = useSourceJump({ jumpFromClick, locateCursor, allFiles, activeFilePath, handleOpenFile, narrow, showHistory });
+  noteActivityRef.current = sourceJump.noteEditorActivity;
   const [searchParams, setSearchParams] = useSearchParams();
   const viewParam = searchParams.get("view");
   const mobileView: MobileView =
@@ -896,6 +899,7 @@ export function EditorLayout({
                         ? collabEntry.collab
                         : null
                     }
+                    collabExpected={!templateSlug}
                     handleRef={editorHandleRef}
                     jumpTo={sourceJump.jumpTo}
                     onJumpApplied={sourceJump.onJumpApplied}

@@ -38,11 +38,21 @@ export function useSourceJump({ jumpFromClick, locateCursor, allFiles, activeFil
   const latest = useRef({ allFiles, activeFilePath, handleOpenFile });
   latest.current = { allFiles, activeFilePath, handleOpenFile };
 
+  // Bumped by any user activity in the editor (local edit or select event).
+  const activityRef = useRef(0);
+  const noteEditorActivity = useCallback(() => {
+    activityRef.current++;
+  }, []);
+
   const onPageClick = useCallback(
     (p: PagePoint) => {
       const seq = ++seqRef.current;
+      const clickPath = latest.current.activeFilePath;
+      const clickActivity = activityRef.current;
       void jumpFromClick(p.page, p.x, p.y).then((t) => {
         if (seq !== seqRef.current || !t) return; // a newer click replaced this one
+        // Stale: the user switched file or touched the editor since the click.
+        if (latest.current.activeFilePath !== clickPath || activityRef.current !== clickActivity) return;
         if (t.kind === "position") {
           setReveal({ page: t.page, x: t.x, y: t.y, seq: ++revealSeqRef.current });
           return;
@@ -57,14 +67,15 @@ export function useSourceJump({ jumpFromClick, locateCursor, allFiles, activeFil
     [jumpFromClick],
   );
 
-  const onCursorActivity = useCallback((offset: number, text: string) => {
+  const onCursorActivity = useCallback((offset: number, getText: () => string) => {
+    activityRef.current++;
+    const path = latest.current.activeFilePath;
     const seq = ++cursorSeqRef.current;
     if (cursorTimerRef.current) clearTimeout(cursorTimerRef.current);
     cursorTimerRef.current = setTimeout(() => {
       cursorTimerRef.current = null;
-      const path = latest.current.activeFilePath;
       if (!path) return;
-      void locateRef.current(path, offset, text).then((positions) => {
+      void locateRef.current(path, offset, getText()).then((positions) => {
         const p = positions[0];
         if (seq !== cursorSeqRef.current || !p) return;
         setReveal({ page: p.page, x: p.x, y: p.y, seq: ++revealSeqRef.current });
@@ -99,5 +110,6 @@ export function useSourceJump({ jumpFromClick, locateCursor, allFiles, activeFil
     reveal: enabled ? reveal : null,
     jumpTo,
     onJumpApplied,
+    noteEditorActivity,
   };
 }

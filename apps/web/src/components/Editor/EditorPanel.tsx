@@ -22,12 +22,14 @@ interface EditorPanelProps {
   onUnmergedEdits?: (text: string) => void;
   readOnly?: boolean;
   collab?: CollabState | null;
+  /** Collaboration will be set up (a `collab` may not have arrived yet); a jump waits for it. */
+  collabExpected?: boolean;
   handleRef?: RefObject<EditorHandle | null>;
   /** Move the cursor to this offset of the text the preview was compiled from. */
   jumpTo?: { offset: number; compiledText: string; seq: number } | null;
   onJumpApplied?: (seq: number) => void;
   /** The user moved the cursor (click or keys, not typing or a jump). */
-  onCursorActivity?: (offset: number, text: string) => void;
+  onCursorActivity?: (offset: number, getText: () => string) => void;
 }
 
 // React.memo prevents this component from re-rendering when parent state
@@ -35,7 +37,7 @@ interface EditorPanelProps {
 // when initialContent, onChange identity or collab changes. Since onChange uses the
 // onChangeRef pattern, it stays stable — so the editor is fully isolated
 // from compilation/preview updates.
-export const EditorPanel = memo(function EditorPanel({ initialContent, onChange, onSyncLost, onUnmergedEdits, readOnly = false, collab, handleRef, jumpTo, onJumpApplied, onCursorActivity }: EditorPanelProps) {
+export const EditorPanel = memo(function EditorPanel({ initialContent, onChange, onSyncLost, onUnmergedEdits, readOnly = false, collab, collabExpected = false, handleRef, jumpTo, onJumpApplied, onCursorActivity }: EditorPanelProps) {
   const containerRef = useRef<HTMLDivElement>(null);
   const viewRef = useRef<EditorView | null>(null);
   const bindingRef = useRef<EditorBinding | null>(null);
@@ -47,6 +49,8 @@ export const EditorPanel = memo(function EditorPanel({ initialContent, onChange,
   onJumpAppliedRef.current = onJumpApplied;
   const onCursorRef = useRef(onCursorActivity);
   onCursorRef.current = onCursorActivity;
+  const userActivityRef = useRef<() => void>(() => {});
+  const arrivedRef = useRef<{ seq: number; at: number } | null>(null);
   const onUnmergedRef = useRef(onUnmergedEdits);
   onUnmergedRef.current = onUnmergedEdits;
 
@@ -59,14 +63,19 @@ export const EditorPanel = memo(function EditorPanel({ initialContent, onChange,
         editorExtensions({
           readOnly,
           onUpdate: (u) => {
-            if (u.docChanged) onChangeRef.current(u.state.doc.toString(), isLocalUpdate(u));
+            if (u.docChanged) {
+              const local = isLocalUpdate(u);
+              if (local) userActivityRef.current();
+              onChangeRef.current(u.state.doc.toString(), local);
+            }
             if (
               u.selectionSet &&
-              onCursorRef.current &&
               u.transactions.some((t) => t.isUserEvent("select")) &&
               !u.transactions.some((t) => t.annotation(jumpAnnotation))
             ) {
-              onCursorRef.current(u.state.selection.main.head, u.state.doc.toString());
+              userActivityRef.current();
+              const v = u.view;
+              onCursorRef.current?.(u.state.selection.main.head, () => v.state.doc.toString());
             }
           },
         }),
@@ -115,10 +124,26 @@ export const EditorPanel = memo(function EditorPanel({ initialContent, onChange,
   useEffect(() => {
     const view = viewRef.current;
     if (!view || !jumpTo) return;
-    let cancelled = false;
+    let done = false;
     let unsubscribe: (() => void) | null = null;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const cleanup = () => {
+      done = true;
+      unsubscribe?.();
+      unsubscribe = null;
+      if (timer) clearTimeout(timer);
+      timer = null;
+      if (userActivityRef.current === cancel) userActivityRef.current = () => {};
+    };
+    // Any local edit or select event cancels the pending jump.
+    const cancel = () => {
+      if (done) return;
+      cleanup();
+      onJumpAppliedRef.current?.(jumpTo.seq); // drop it so a later collab change cannot revive it
+    };
     const apply = () => {
-      if (cancelled || viewRef.current !== view) return;
+      if (done || viewRef.current !== view) return;
+      cleanup();
       const pos = mapOffset(jumpTo.compiledText, view.state.doc.toString(), jumpTo.offset);
       view.dispatch({
         selection: { anchor: pos },
@@ -128,8 +153,12 @@ export const EditorPanel = memo(function EditorPanel({ initialContent, onChange,
       view.focus();
       onJumpAppliedRef.current?.(jumpTo.seq);
     };
+    userActivityRef.current = cancel;
+    // Offline or slow sockets still get the jump, 2000 ms after it arrived (not after each re-run).
+    if (arrivedRef.current?.seq !== jumpTo.seq) arrivedRef.current = { seq: jumpTo.seq, at: Date.now() };
+    timer = setTimeout(apply, Math.max(0, arrivedRef.current.at + 2000 - Date.now()));
     if (!collab) {
-      apply();
+      if (!collabExpected) apply();
     } else {
       const src = textSource(collab);
       if (src.synced()) {
@@ -143,11 +172,8 @@ export const EditorPanel = memo(function EditorPanel({ initialContent, onChange,
         });
       }
     }
-    return () => {
-      cancelled = true;
-      unsubscribe?.();
-    };
-  }, [jumpTo, collab]);
+    return cleanup;
+  }, [jumpTo, collab, collabExpected]);
 
   return <div ref={containerRef} className="h-full w-full bg-surface" />;
 });
