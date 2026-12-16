@@ -99,3 +99,5 @@
 {"review": "drop-in readiness", "findings": 3, "note": "doc fixed by planner; ci.yml -> F-R10"}
 {"leaf": "F-R10", "attempt": 1, "model": "sonnet", "status": "done", "wave": "R-fix", "note": "report was a placeholder; planner verified actionlint, version snippets (1.99, 0.14.2), old jobs unchanged"}
 {"merge": "F-R08", "integration_sha": "cfb29de", "note": "141 unit; clippy clean; 547/547 on rerun; flake: Address already in use (port race)"}
+{"leaf": "K0-05", "attempt": 1, "model": "sonnet", "status": "done", "wave": "K-fix"}
+{"merge": "F-R10+main", "integration_sha": "7936be3", "note": "server 528; cargo 141; parity node 541/6skip; rust 547"}
