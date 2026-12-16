@@ -1,4 +1,5 @@
 import { create } from "zustand";
+import { discardCollaborations } from "@/lib/collaboration/yjs-setup";
 import {
   api,
   type Project,
@@ -169,6 +170,8 @@ export const useProjectStore = create<ProjectState>((set, get) => ({
     if (!currentProject || readOnly) return;
 
     await api.files.delete(currentProject.id, path);
+    // A collaboration left saving in the background would recreate the deleted file.
+    discardCollaborations(currentProject.id, path);
     // Update locally instead of full reload
     const files = currentProject.files.filter((f) => f.path !== path && !f.path.startsWith(path + "/"));
     set({

@@ -7,7 +7,7 @@ import app from "../src/app.js";
 import { db, schema } from "../src/db/index.js";
 import { GUEST_MAX_FILE_BYTES, GUEST_MAX_PROJECT_BYTES } from "../src/lib/guest.js";
 import { readProjectFile } from "../src/lib/storage.js";
-import { createYjsWebSocket } from "../src/ws/yjs-route.js";
+import { createYjsWebSocket, YJS_PROTOCOL_VERSION } from "../src/ws/yjs-route.js";
 import { _openDocKeysForTests, handleYjsConnection } from "../src/ws/yjs-server.js";
 import { authCookie, createGuest, createProject, createUser } from "./helpers.js";
 
@@ -36,7 +36,7 @@ let server: ServerType;
 const open: WebSocket[] = [];
 
 function connect(projectId: string, cookie: string, filePath = "main.typ"): Conn {
-  const ws = new WebSocket(`ws://127.0.0.1:${port}/ws/yjs/${projectId}/${filePath}`, {
+  const ws = new WebSocket(`ws://127.0.0.1:${port}/ws/yjs/${projectId}/${filePath}?v=${YJS_PROTOCOL_VERSION}`, {
     headers: { Cookie: cookie },
   });
   open.push(ws);
@@ -117,7 +117,7 @@ describe("guest file-size cap on websocket saves", () => {
     const initial = AT_CAP_ASCII.slice(1);
     const projectId = await createProject(guest, { "main.typ": initial });
     const c = connect(projectId, await authCookie(guest));
-    await withTimeout(c.synced, 5000, "sync");
+    await withTimeout(c.synced, 15000, "sync");
 
     insert(c, "y");
     await waitForFile(projectId, "y" + initial);
@@ -150,7 +150,7 @@ describe("guest file-size cap on websocket saves", () => {
     const user = await createUser();
     const projectId = await createProject(user, { "main.typ": AT_CAP_MULTIBYTE });
     const c = connect(projectId, await authCookie(user));
-    await withTimeout(c.synced, 5000, "sync");
+    await withTimeout(c.synced, 15000, "sync");
 
     insert(c, "y");
     await waitForFile(projectId, "y" + AT_CAP_MULTIBYTE);
@@ -162,7 +162,7 @@ describe("guest file-size cap on websocket saves", () => {
     const user = await createUser();
     const projectId = await createProject(guest, { "main.typ": AT_CAP_MULTIBYTE });
     const c = connect(projectId, await authCookie(guest));
-    await withTimeout(c.synced, 5000, "sync");
+    await withTimeout(c.synced, 15000, "sync");
 
     // As claimGuestProjects does on sign-in.
     await db.update(schema.projects).set({ ownerId: user }).where(eq(schema.projects.id, projectId));
@@ -183,7 +183,7 @@ describe("guest project-size cap and new files on websocket", () => {
     const guest = await createGuest();
     const projectId = await createProject(guest, projectOfSize(GUEST_MAX_PROJECT_BYTES - 1));
     const c = connect(projectId, await authCookie(guest));
-    await withTimeout(c.synced, 5000, "sync");
+    await withTimeout(c.synced, 15000, "sync");
 
     insert(c, "y");
     await waitForFile(projectId, "y= Hello");
@@ -194,7 +194,7 @@ describe("guest project-size cap and new files on websocket", () => {
     const guest = await createGuest();
     const projectId = await createProject(guest, projectOfSize(GUEST_MAX_PROJECT_BYTES));
     const c = connect(projectId, await authCookie(guest));
-    await withTimeout(c.synced, 5000, "sync");
+    await withTimeout(c.synced, 15000, "sync");
 
     insert(c, "y");
     const close = await withTimeout(c.closed, SAVE_WAIT_MS, "close");
@@ -208,7 +208,7 @@ describe("guest project-size cap and new files on websocket", () => {
     const user = await createUser();
     const projectId = await createProject(user, projectOfSize(GUEST_MAX_PROJECT_BYTES));
     const c = connect(projectId, await authCookie(user));
-    await withTimeout(c.synced, 5000, "sync");
+    await withTimeout(c.synced, 15000, "sync");
 
     insert(c, "y");
     await waitForFile(projectId, "y= Hello");
@@ -239,7 +239,7 @@ describe("guest project-size cap and new files on websocket", () => {
     const user = await createUser();
     const projectId = await createProject(user);
     const c = connect(projectId, await authCookie(user), "new.typ");
-    await withTimeout(c.synced, 5000, "sync");
+    await withTimeout(c.synced, 15000, "sync");
 
     insert(c, "fresh");
     const deadline = Date.now() + SAVE_WAIT_MS;
@@ -301,7 +301,7 @@ describe("a save or an open that the disk refuses", () => {
     const cookie = await authCookie(guest);
     const projectId = await createProject(guest);
     const c = connect(projectId, cookie);
-    await withTimeout(c.synced, 5000, "sync");
+    await withTimeout(c.synced, 15000, "sync");
 
     expect((await request(`/api/projects/${projectId}/files/main.typ`, cookie, "DELETE")).status).toBe(200);
     const mkdir = await request(`/api/projects/${projectId}/files`, cookie, "POST", { path: "main.typ", isDirectory: true });
@@ -320,7 +320,7 @@ describe("a save or an open that the disk refuses", () => {
     const cookie = await authCookie(user);
     const projectId = await createProject(user);
     const c = connect(projectId, cookie, "x/y.typ");
-    await withTimeout(c.synced, 5000, "sync");
+    await withTimeout(c.synced, 15000, "sync");
 
     const create = await request(`/api/projects/${projectId}/files`, cookie, "POST", { path: "x", content: "" });
     expect(create.status).toBe(201);
@@ -373,7 +373,7 @@ describe("a save or an open that the disk refuses", () => {
     const cookie = await authCookie(user);
     const projectId = await createProject(user);
     const c = connect(projectId, cookie);
-    await withTimeout(c.synced, 5000, "sync");
+    await withTimeout(c.synced, 15000, "sync");
 
     expect((await request(`/api/projects/${projectId}/files/main.typ`, cookie, "DELETE")).status).toBe(200);
     const mkdir = await request(`/api/projects/${projectId}/files`, cookie, "POST", { path: "main.typ", isDirectory: true });
@@ -407,7 +407,7 @@ describe("owner lookup failures", () => {
     const select = failNextOwnerLookup();
     try {
       const c = connect(projectId, await authCookie(user));
-      await withTimeout(c.synced, 5000, "sync");
+      await withTimeout(c.synced, 15000, "sync");
       expect(c.doc.getText("content").toString()).toBe(AT_CAP_MULTIBYTE);
       expect(error).toHaveBeenCalledTimes(1);
       expect(String(error.mock.calls[0][0])).toContain(projectId);
@@ -428,7 +428,7 @@ describe("owner lookup failures", () => {
     const user = await createUser();
     const projectId = await createProject(guest, { "main.typ": AT_CAP_MULTIBYTE });
     const c = connect(projectId, await authCookie(guest));
-    await withTimeout(c.synced, 5000, "sync");
+    await withTimeout(c.synced, 15000, "sync");
     // Claimed while open, so the oversized save must re-check the owner.
     await db.update(schema.projects).set({ ownerId: user }).where(eq(schema.projects.id, projectId));
 

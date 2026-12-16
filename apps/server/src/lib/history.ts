@@ -22,8 +22,10 @@ export async function recordEdit(opts: {
   source: "edit" | "github_pull" | "file_create" | "file_delete";
   files: FileChange[];
   summary?: string;
+  /** Start a group of its own, even for an edit by a user with one in the last 5 minutes. */
+  newGroup?: boolean;
 }): Promise<void> {
-  const { projectId, userId, source, files, summary } = opts;
+  const { projectId, userId, source, files, summary, newGroup } = opts;
 
   // Skip if no actual file changes
   if (files.length === 0) return;
@@ -31,7 +33,7 @@ export async function recordEdit(opts: {
   // Determine group_id
   let groupId: string;
 
-  if (source === "edit" && userId) {
+  if (source === "edit" && userId && !newGroup) {
     // Check for recent edit by same user — reuse group if within 5 min
     const recent = await db.query.editHistory.findFirst({
       where: and(
@@ -55,7 +57,7 @@ export async function recordEdit(opts: {
       groupId = nanoid();
     }
   } else {
-    // Non-edit sources always get their own group
+    // Non-edit sources (and newGroup) always get their own group
     groupId = nanoid();
   }
 
