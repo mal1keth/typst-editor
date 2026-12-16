@@ -525,3 +525,11 @@ Applies to: W-5, W-4 (editor highlight)
 Decision: when a position satisfies both "≤ P" and "≥ len(from) − S" (a pure insertion exactly at it),
 the first rule wins: it maps 1:1 (stays before the inserted text). Rules are applied in D-025's order.
 Applies to: W-3
+
+## D-030: D-025 tie rule, reversed
+Supersedes: D-029
+Decision: when a position satisfies both "≤ P" and "≥ len(from) − S" (a pure insertion exactly at it),
+the SUFFIX rule wins: it maps to itself + (len(to) − len(from)), i.e. after the inserted text, so the
+position keeps its character. Why: a jump targets the clicked character; text typed just before it
+must not pull the cursor off it. W-0's property test encodes this; D-029 contradicted it.
+Applies to: W-3
