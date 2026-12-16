@@ -58,7 +58,7 @@ export const HistoryDiffView = memo(function HistoryDiffView({ filePath, diffTyp
 
   if (!filePath) {
     return (
-      <div className="flex h-full items-center justify-center text-gray-500">
+      <div className="flex h-full items-center justify-center text-muted">
         Select a file to view changes
       </div>
     );
@@ -66,24 +66,24 @@ export const HistoryDiffView = memo(function HistoryDiffView({ filePath, diffTyp
 
   if (!unifiedDiff) {
     return (
-      <div className="flex h-full flex-col items-center justify-center gap-2 text-gray-500">
+      <div className="flex h-full flex-col items-center justify-center gap-2 text-muted">
         <span className="text-lg">
           {diffType === "create" ? "New file (empty)" : diffType === "delete" ? "File deleted" : "No diff available"}
         </span>
-        <span className="text-sm text-gray-600">{filePath}</span>
+        <span className="text-sm text-subtle">{filePath}</span>
       </div>
     );
   }
 
   return (
-    <div className="flex h-full flex-col bg-gray-950">
-      <div className="flex items-center gap-2 border-b border-gray-800 px-4 py-2">
-        <span className="text-sm font-medium text-gray-200">{filePath}</span>
+    <div className="flex h-full flex-col bg-ground">
+      <div className="flex items-center gap-2 border-b border-hairline px-4 py-2">
+        <span className="text-sm font-medium text-ink">{filePath}</span>
         {diffType && (
           <span className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${
-            diffType === "create" ? "bg-green-900/50 text-green-300" :
-            diffType === "delete" ? "bg-red-900/50 text-red-300" :
-            "bg-blue-900/50 text-blue-300"
+            diffType === "create" ? "bg-diff-add text-success" :
+            diffType === "delete" ? "bg-diff-remove text-danger" :
+            "bg-well text-muted"
           }`}>
             {diffType}
           </span>
@@ -93,7 +93,7 @@ export const HistoryDiffView = memo(function HistoryDiffView({ filePath, diffTyp
         {diffLines.map((line, i) => {
           if (line.type === "header") {
             return (
-              <div key={i} className="bg-blue-950/30 px-4 py-0.5 text-blue-400">
+              <div key={i} className="bg-well px-4 py-0.5 text-muted">
                 {line.content}
               </div>
             );
@@ -102,25 +102,25 @@ export const HistoryDiffView = memo(function HistoryDiffView({ filePath, diffTyp
             <div
               key={i}
               className={`flex ${
-                line.type === "add" ? "bg-green-950/30" :
-                line.type === "remove" ? "bg-red-950/30" : ""
+                line.type === "add" ? "bg-diff-add" :
+                line.type === "remove" ? "bg-diff-remove" : ""
               }`}
             >
-              <span className="w-12 flex-shrink-0 select-none px-2 text-right text-gray-600">
+              <span className="w-12 flex-shrink-0 select-none px-2 text-right text-subtle">
                 {line.oldLineNo ?? ""}
               </span>
-              <span className="w-12 flex-shrink-0 select-none px-2 text-right text-gray-600">
+              <span className="w-12 flex-shrink-0 select-none px-2 text-right text-subtle">
                 {line.newLineNo ?? ""}
               </span>
               <span className={`w-4 flex-shrink-0 select-none text-center ${
-                line.type === "add" ? "text-green-400" :
-                line.type === "remove" ? "text-red-400" : "text-gray-600"
+                line.type === "add" ? "text-success" :
+                line.type === "remove" ? "text-danger" : "text-subtle"
               }`}>
                 {line.type === "add" ? "+" : line.type === "remove" ? "-" : " "}
               </span>
               <span className={`flex-1 whitespace-pre-wrap break-all px-2 ${
-                line.type === "add" ? "text-green-300" :
-                line.type === "remove" ? "text-red-300" : "text-gray-300"
+                line.type === "add" ? "text-success" :
+                line.type === "remove" ? "text-danger" : "text-ink"
               }`}>
                 {line.content}
               </span>

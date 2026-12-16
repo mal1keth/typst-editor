@@ -5,6 +5,7 @@ import {
 } from "@myriaddreamin/typst.ts";
 import type { PageInfo } from "@myriaddreamin/typst.ts/dist/esm/internal.types.mjs";
 import type { FileEntry } from "@/lib/api";
+import { perf } from "@/lib/perf";
 
 // Version must match installed @myriaddreamin/typst-ts-* npm packages.
 // JS bindings are version-specific — WASM from other versions won't load.
@@ -30,10 +31,12 @@ function getRenderer(version: string): Promise<TypstRenderer> {
   if (cached) return cached;
 
   const promise = (async () => {
+    const init = perf?.begin("tp:renderer-init");
     const renderer = createTypstRenderer();
     await renderer.init({
       getModule: () => wasmUrl(version, "typst-ts-renderer"),
     });
+    init?.end();
     return renderer;
   })();
 
@@ -44,8 +47,29 @@ function getRenderer(version: string): Promise<TypstRenderer> {
 // ---------------------------------------------------------------------------
 // Web Worker client — compilation runs off the main thread
 // ---------------------------------------------------------------------------
+/** A compiler diagnostic as typst.ts reports it with `diagnostics: "full"`. */
+interface WorkerDiagnostic {
+  package: string;
+  path: string;
+  severity: string;
+  range: string;
+  message: string;
+}
+
+/** A reply from the compiler worker, minus its request id. */
+interface WorkerReply {
+  type: string;
+  success?: boolean;
+  result?: Uint8Array<ArrayBuffer> | null;
+  diagnostics?: WorkerDiagnostic[];
+  error?: string;
+}
+
 let workerInstance: Worker | null = null;
-let workerPending = new Map<number, { resolve: (v: any) => void; reject: (e: Error) => void }>();
+const workerPending = new Map<
+  number,
+  { resolve: (v: WorkerReply) => void; reject: (e: Error) => void }
+>();
 let workerNextId = 0;
 
 function getWorker(): Worker {
@@ -58,6 +82,7 @@ function getWorker(): Worker {
 
   workerInstance.onmessage = (e) => {
     const { id, ...data } = e.data;
+    if (data.perf) perf?.workerReply(data.perf, data.result);
     const handler = workerPending.get(id);
     if (handler) {
       workerPending.delete(id);
@@ -81,7 +106,7 @@ function getWorker(): Worker {
   return workerInstance;
 }
 
-function sendToWorker(msg: Record<string, any>, timeoutMs = 60000): Promise<any> {
+function sendToWorker(msg: Record<string, unknown>, timeoutMs = 60000): Promise<WorkerReply> {
   return new Promise((resolve, reject) => {
     const id = workerNextId++;
     const timer = setTimeout(() => {
@@ -121,6 +146,7 @@ export function useTypstCompiler(
   mainFilePath?: string,
   typingUntilRef?: { current: number },
   shareToken?: string,
+  templateSlug?: string,
 ) {
   const version = TYPST_VERSION.pkg;
   const [error, setError] = useState<string | null>(null);
@@ -181,13 +207,16 @@ export function useTypstCompiler(
       clearTimeout(timerRef.current);
     }
 
+    perf?.mark("tp:compile-scheduled");
     timerRef.current = setTimeout(async () => {
       if (compileGuardRef.current.busy) {
         compileGuardRef.current.pending = true;
+        perf?.mark("tp:compile-deferred");
         return;
       }
       compileGuardRef.current.busy = true;
       setCompiling(true);
+      const seq = perf?.compileStart(needsMountRef.current, needsResetRef.current || needsMountRef.current) ?? 0;
 
       try {
         const needsMount = needsMountRef.current;
@@ -204,6 +233,8 @@ export function useTypstCompiler(
           mainFilePath: mainFileRef.current,
           format: 0, // vector
           shareToken: shareToken || undefined,
+          templateSlug: templateSlug || undefined,
+          ...(perf && { perf: true, seq }),
         });
 
         if (needsMount) needsMountRef.current = false;
@@ -212,28 +243,38 @@ export function useTypstCompiler(
         // If the user typed more while compiling, this result is stale.
         // Skip the expensive main-thread WASM work (page info + render)
         // and let the next compile produce a fresh result.
-        if (compileGuardRef.current.pending) return;
+        if (compileGuardRef.current.pending) {
+          perf?.mark("tp:stale-skip", { seq });
+          return;
+        }
 
         // Wait for the user to stop typing before doing expensive main-thread
         // WASM work (page info extraction + canvas rendering via state update).
         // This keeps the event loop free while the user is actively typing.
         if (typingUntilRef) {
+          const typingWait = perf && Date.now() < typingUntilRef.current ? perf.begin("tp:typing-wait") : null;
           while (Date.now() < typingUntilRef.current) {
             await new Promise(r => setTimeout(r, 50));
             // If a new compile was requested while waiting, bail
-            if (compileGuardRef.current.pending) return;
+            if (compileGuardRef.current.pending) {
+              perf?.mark("tp:stale-skip", { seq });
+              return;
+            }
           }
+          typingWait?.end({ seq });
         }
 
         if (result.success && result.result) {
           const r = await getRenderer(version);
 
+          const pagesInfo = perf?.begin("tp:pages-info");
           let newPages: PageInfo[] | null = null;
           await r.runWithSession(
-            { format: "vector" as any, artifactContent: result.result },
+            { format: "vector", artifactContent: result.result },
             async (session) => { newPages = session.retrievePagesInfo(); }
           );
 
+          perf?.commit({ seq, pagesInfo, artifact: result.result, renderer: r, pages: newPages });
           setArtifactContent(result.result);
           setRenderer(r);
           if (newPages) {
@@ -256,7 +297,7 @@ export function useTypstCompiler(
           const diags = result.diagnostics ?? [];
           if (diags.length > 0) {
             const newDiags: CompilerDiagnostic[] = diags.map(
-              (d: any) => ({
+              (d) => ({
                 severity:
                   d.severity === "error"
                     ? ("error" as const)
@@ -270,12 +311,14 @@ export function useTypstCompiler(
 
           const errMsg =
             diags
-              .filter((d: any) => d.severity === "error")
-              .map((d: any) => `${d.path}:${d.range}: ${d.message}`)
+              .filter((d) => d.severity === "error")
+              .map((d) => `${d.path}:${d.range}: ${d.message}`)
               .join("\n") || "Compilation failed";
+          perf?.mark("tp:compile-error", { seq, message: errMsg });
           setError(errMsg);
         }
-      } catch (e: any) {
+      } catch (err) {
+        const e = err as { message?: string } | null;
         const message = e?.message || String(e);
         if (message === "Compile timed out") {
           // Kill the stuck worker so the next compile starts fresh
@@ -284,6 +327,7 @@ export function useTypstCompiler(
           needsResetRef.current = true;
         }
         if (message !== "Worker reset") {
+          perf?.mark("tp:compile-error", { seq, message });
           setError(message);
           setDiagnostics((prev) => [
             ...prev.slice(-49),
@@ -324,6 +368,8 @@ export function useTypstCompiler(
 // ---------------------------------------------------------------------------
 // PDF export — reuses the worker's already-loaded VFS & compiler state.
 // No remount or reset needed — just recompile with format: 1 (PDF).
+// `source` names where the files come from, as for compile, so that a worker
+// that was reset re-mounts a template or share link from the right URL.
 // ---------------------------------------------------------------------------
 export async function exportPdf(
   projectId: string,
@@ -331,6 +377,7 @@ export async function exportPdf(
   filename: string,
   activeFilePath?: string | null,
   activeFileContent?: string | null,
+  source?: { shareToken?: string; templateSlug?: string },
 ) {
   const result = await sendToWorker({
     type: "compile",
@@ -342,13 +389,15 @@ export async function exportPdf(
     needsReset: false,
     mainFilePath: mainFile,
     format: 1, // PDF
+    shareToken: source?.shareToken || undefined,
+    templateSlug: source?.templateSlug || undefined,
   });
 
   if (!result.success || !result.result) {
     const diags = result.diagnostics ?? [];
     const messages = diags
-      .filter((d: any) => d.severity === "error")
-      .map((d: any) => d.message || String(d))
+      .filter((d) => d.severity === "error")
+      .map((d) => d.message || String(d))
       .slice(0, 5); // Show at most 5 errors
     const detail = messages.length > 0
       ? messages.join("\n")

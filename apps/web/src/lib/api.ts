@@ -5,6 +5,19 @@ function encodeFilePath(path: string): string {
   return path.split("/").map(encodeURIComponent).join("/");
 }
 
+/** A failed API request: the server's message, HTTP status and error code. */
+export class ApiError extends Error {
+  readonly status: number;
+  readonly code: string | undefined;
+
+  constructor(message: string, status: number, code?: string) {
+    super(message);
+    this.name = "ApiError";
+    this.status = status;
+    this.code = code;
+  }
+}
+
 async function request<T>(
   path: string,
   options?: RequestInit
@@ -20,7 +33,11 @@ async function request<T>(
 
   if (!res.ok) {
     const err = await res.json().catch(() => ({ error: res.statusText }));
-    throw new Error(err.error || `Request failed: ${res.status}`);
+    throw new ApiError(
+      err.error || `Request failed: ${res.status}`,
+      res.status,
+      typeof err.code === "string" ? err.code : undefined,
+    );
   }
 
   return res.json();
@@ -30,6 +47,8 @@ async function request<T>(
 export const api = {
   auth: {
     me: () => request<User>("/auth/me"),
+    /** Start a guest session; a caller already signed in keeps theirs. */
+    guest: () => request<User>("/auth/guest", { method: "POST" }),
     logout: () => request<{ ok: boolean }>("/auth/logout", { method: "POST" }),
     register: (email: string, password: string, displayName: string) =>
       request<{ ok: boolean; userId: string }>("/auth/register", {
@@ -58,7 +77,8 @@ export const api = {
         body: JSON.stringify({ name }),
       }),
     get: (id: string) => request<ProjectWithFiles>(`/projects/${id}`),
-    update: (id: string, data: { name?: string; mainFile?: string }) =>
+    /** `isTemplate` shows or hides a template project in the gallery (owner only). */
+    update: (id: string, data: { name?: string; mainFile?: string; isTemplate?: boolean }) =>
       request<Project>(`/projects/${id}`, {
         method: "PATCH",
         body: JSON.stringify(data),
@@ -201,6 +221,28 @@ export const api = {
         `/shared/${token}/files/${encodeFilePath(path)}`
       ),
   },
+  // Public templates (no auth required); read routes mirror `shared`.
+  templates: {
+    list: () => request<{ templates: TemplateSummary[] }>("/templates"),
+    project: (slug: string) =>
+      request<ProjectWithFiles & { permission: string; template: TemplateSummary }>(
+        `/templates/${encodeURIComponent(slug)}/project`
+      ),
+    filesAll: (slug: string) =>
+      request<{ files: Array<{ path: string; content: string; binary: boolean }> }>(
+        `/templates/${encodeURIComponent(slug)}/files-all`
+      ),
+    fileGet: (slug: string, path: string) =>
+      request<{ path: string; content: string }>(
+        `/templates/${encodeURIComponent(slug)}/files/${encodeFilePath(path)}`
+      ),
+    /** Copy into the caller's account, creating a guest session if needed. */
+    copy: (slug: string) =>
+      request<{ projectId: string }>(
+        `/templates/${encodeURIComponent(slug)}/copy`,
+        { method: "POST" }
+      ),
+  },
 };
 
 // Types
@@ -215,6 +257,7 @@ export interface User {
   createdAt: string;
   hasPassword: boolean;
   hasGithub: boolean;
+  isGuest: boolean;
 }
 
 export interface Project {
@@ -225,12 +268,30 @@ export interface Project {
   githubRepoFullName: string | null;
   githubBranch: string | null;
   githubLastSyncSha: string | null;
+  isTemplate: boolean;
+  templateSlug: string | null;
+  copiedFromTemplate: string | null;
   createdAt: string;
   updatedAt: string;
 }
 
+export type TemplateCategory = "accounting" | "legal" | "internal";
+
+export interface TemplateSummary {
+  slug: string;
+  name: string;
+  category: TemplateCategory;
+  description: string;
+  order: number;
+  /** Year and month of the last content update, e.g. "2026-12". */
+  updated: string;
+  thumbnailUrl: string;
+}
+
 export interface ProjectWithRole extends Project {
   role: "owner" | "read" | "write" | "admin";
+  /** Name of the template this was copied from (hidden or not); null if none or gone. */
+  copiedFromTemplateName: string | null;
 }
 
 export interface FileEntry {

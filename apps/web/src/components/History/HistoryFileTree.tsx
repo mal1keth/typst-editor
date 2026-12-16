@@ -20,16 +20,16 @@ export const HistoryFileTree = memo(function HistoryFileTree({
 }: Props) {
   if (files.length === 0) {
     return (
-      <div className="flex h-full items-center justify-center text-sm text-gray-500">
+      <div className="flex h-full items-center justify-center text-sm text-muted">
         Select an edit to see changed files
       </div>
     );
   }
 
   return (
-    <div className="flex h-full flex-col bg-gray-900">
-      <div className="border-b border-gray-800 px-3 py-2">
-        <span className="text-xs font-medium text-gray-400">
+    <div className="flex h-full flex-col bg-surface">
+      <div className="border-b border-hairline px-3 py-2">
+        <span className="text-xs font-medium text-muted">
           Changed Files ({files.length})
         </span>
       </div>
@@ -37,17 +37,17 @@ export const HistoryFileTree = memo(function HistoryFileTree({
         {files.map((file) => (
           <div
             key={file.path}
-            className={`group flex items-center gap-2 border-b border-gray-800/50 px-3 py-1.5 cursor-pointer ${
+            className={`group flex items-center gap-2 border-b border-hairline px-3 py-1.5 cursor-pointer ${
               selectedFile === file.path
-                ? "bg-blue-900/30 text-blue-200"
-                : "text-gray-300 hover:bg-gray-800"
+                ? "bg-selection text-ink"
+                : "text-ink hover:bg-ink/[.06]"
             }`}
             onClick={() => onSelectFile(file.path)}
           >
             <span className={`flex-shrink-0 text-[10px] font-medium rounded px-1 py-0.5 ${
-              file.diffType === "create" ? "bg-green-900/50 text-green-400" :
-              file.diffType === "delete" ? "bg-red-900/50 text-red-400" :
-              "bg-blue-900/50 text-blue-400"
+              file.diffType === "create" ? "bg-diff-add text-success" :
+              file.diffType === "delete" ? "bg-diff-remove text-danger" :
+              "bg-well text-muted"
             }`}>
               {file.diffType === "create" ? "A" : file.diffType === "delete" ? "D" : "M"}
             </span>
@@ -58,7 +58,7 @@ export const HistoryFileTree = memo(function HistoryFileTree({
                   e.stopPropagation();
                   onFileHistory(file.path);
                 }}
-                className="hidden group-hover:block flex-shrink-0 text-[10px] text-gray-500 hover:text-gray-300"
+                className="hidden group-hover:block flex-shrink-0 text-[10px] text-muted hover:text-ink"
                 title="View file history"
               >
                 history

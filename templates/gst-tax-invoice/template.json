@@ -1,0 +1,7 @@
+{
+  "name": "GST tax invoice",
+  "category": "accounting",
+  "description": "Tax invoice with CGST and SGST or IGST, HSN/SAC summary and amount in words.",
+  "order": 1,
+  "updated": "2026-12"
+}

@@ -1,0 +1,7 @@
+{
+  "name": "Payment receipt",
+  "category": "accounting",
+  "description": "Receipt for a payment against an invoice, with amount in words and balance due.",
+  "order": 3,
+  "updated": "2026-12"
+}

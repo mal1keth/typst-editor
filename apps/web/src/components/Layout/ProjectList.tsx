@@ -1,186 +1,443 @@
-import { useEffect, useState } from "react";
+import { useEffect, useId, useMemo, useState, type FormEvent, type ReactNode } from "react";
+import { Link } from "react-router";
+import { api, type ProjectWithRole } from "@/lib/api";
+import { formatServerDate, parseServerDate } from "@/lib/dates";
 import { useProjectStore } from "@/stores/projectStore";
 import { useAuthStore } from "@/stores/authStore";
+import { invalidateTemplates } from "@/hooks/useTemplates";
 import { AccountSettings } from "@/components/Auth/AccountSettings";
 import { ImportGitHubDialog } from "@/components/GitHub/ImportGitHubDialog";
+import { PublicNav, SkipLink } from "@/components/Templates/PublicNav";
+import { ActionErrorNotice } from "@/components/Templates/ActionErrorNotice";
+import { GuestBar } from "@/components/Layout/GuestBar";
+import { Button, ButtonLink } from "@/components/ui/Button";
+import { Field } from "@/components/ui/Field";
+import { Notice } from "@/components/ui/Notice";
+import { cx } from "@/components/ui/cx";
 
 interface Props {
   onOpenProject: (id: string) => void;
 }
 
+const DEFAULT_NAME = "Untitled document";
+const SKELETON_ROWS = 4;
+
+/** A row of the project list, as the store holds it. */
+type ListedProject = ProjectWithRole;
+
+const ROLE_LABELS: Record<string, string> = {
+  owner: "Owner",
+  admin: "Admin",
+  write: "Can edit",
+  read: "Can view",
+};
+
+// More than a guest can own; anything outside 1..MAX_CLAIMED is ignored.
+const MAX_CLAIMED = 1000;
+
+/** Documents moved in from a guest session at sign-in (`claimed=<n>`), or 0. */
+function readClaimedCount(): number {
+  const match = /(?:^|;\s*)claimed=(\d{1,4})(?:;|$)/.exec(document.cookie);
+  const count = match ? Number(match[1]) : 0;
+  return count >= 1 && count <= MAX_CLAIMED ? count : 0;
+}
+
+function clearClaimedCookie(): void {
+  document.cookie = "claimed=; Max-Age=0; Path=/; SameSite=Lax";
+}
+
+/** Newest first; rows with no readable date go last. */
+function byUpdatedDesc(a: ListedProject, b: ListedProject): number {
+  const at = parseServerDate(a.updatedAt)?.getTime() ?? 0;
+  const bt = parseServerDate(b.updatedAt)?.getTime() ?? 0;
+  return bt - at;
+}
+
+function Section({ title, children }: { title?: string; children: ReactNode }) {
+  const headingId = useId();
+  return (
+    <section aria-labelledby={title ? headingId : undefined} className="mt-10 first:mt-0">
+      {title && (
+        <h2 id={headingId} className="mb-3 text-base font-semibold text-ink">
+          {title}
+        </h2>
+      )}
+      <ul className="divide-y divide-hairline overflow-hidden rounded-card border border-hairline bg-surface">
+        {children}
+      </ul>
+    </section>
+  );
+}
+
+interface RowProps {
+  project: ListedProject;
+  meta: (string | null | undefined | false)[];
+  badge?: string;
+  trailing?: ReactNode;
+}
+
+/** One document: its name and details link to the editor. */
+function DocumentRow({ project, meta, badge, trailing }: RowProps) {
+  const details = meta.filter(Boolean).join(" · ");
+  return (
+    <li className="flex items-center gap-2 pr-2 hover:bg-ink/[.03] sm:pr-3">
+      <Link
+        to={`/p/${project.id}`}
+        className="flex min-w-0 flex-1 flex-col gap-0.5 rounded-control py-3 pl-4 -outline-offset-2"
+      >
+        <span className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
+          <span className="min-w-0 font-medium break-words text-ink">{project.name}</span>
+          {badge && (
+            <span className="shrink-0 rounded-control border border-hairline px-1.5 text-[12px] leading-5 text-muted">
+              {badge}
+            </span>
+          )}
+        </span>
+        {details && <span className="text-[13px] break-words text-subtle">{details}</span>}
+      </Link>
+      {trailing}
+    </li>
+  );
+}
+
+function SkeletonRows() {
+  return (
+    <>
+      <p role="status" className="sr-only">
+        Loading documents…
+      </p>
+      <ul
+        aria-hidden="true"
+        className="divide-y divide-hairline overflow-hidden rounded-card border border-hairline bg-surface"
+      >
+        {Array.from({ length: SKELETON_ROWS }, (_, i) => (
+          <li key={i} className="flex flex-col gap-2 px-4 py-3.5">
+            <div className="h-4 w-1/3 rounded-control bg-ink/[.07]" />
+            <div className="h-3 w-1/2 rounded-control bg-ink/[.05]" />
+          </li>
+        ))}
+      </ul>
+    </>
+  );
+}
+
+interface SwitchProps {
+  projectName: string;
+  on: boolean;
+  saving: boolean;
+  onToggle: () => void;
+}
+
+/** "Shown in gallery" switch for a template project. */
+function GallerySwitch({ projectName, on, saving, onToggle }: SwitchProps) {
+  return (
+    <button
+      type="button"
+      role="switch"
+      aria-checked={on}
+      aria-label={`Shown in gallery: ${projectName}`}
+      aria-busy={saving || undefined}
+      aria-disabled={saving || undefined}
+      onClick={saving ? undefined : onToggle}
+      className={cx(
+        "inline-flex h-11 shrink-0 items-center gap-2.5 rounded-control px-2 text-[13px] text-muted hover:text-ink",
+        saving && "cursor-progress opacity-70",
+      )}
+    >
+      <span>Shown in gallery</span>
+      <span
+        aria-hidden="true"
+        className={cx(
+          "inline-flex h-5 w-9 items-center rounded-full border",
+          on ? "border-ink bg-ink" : "border-control bg-surface",
+        )}
+      >
+        <span
+          className={cx(
+            "size-3.5 rounded-full transition-transform duration-150 ease-ui",
+            on ? "translate-x-[17px] bg-on-ink" : "translate-x-[2px] bg-control",
+          )}
+        />
+      </span>
+    </button>
+  );
+}
+
+/**
+ * `/` with a session: "Your documents", a create form, and for a template owner the switches
+ * that show or hide each template in the gallery.
+ */
 export function ProjectList({ onOpenProject }: Props) {
-  const { user, logout } = useAuthStore();
+  const user = useAuthStore((s) => s.user);
   const {
     ownedProjects,
     collabProjects,
     loadingList,
+    listError,
     loadProjects,
     createProject,
     deleteProject,
   } = useProjectStore();
+  const isGuest = !!user?.isGuest;
+
+  const [loaded, setLoaded] = useState(false);
+  const [claimedCount] = useState(readClaimedCount);
   const [newName, setNewName] = useState("");
   const [creating, setCreating] = useState(false);
+  const [createError, setCreateError] = useState<unknown>(null);
+  const [rowError, setRowError] = useState<string | null>(null);
+  const [savingId, setSavingId] = useState<string | null>(null);
   const [showSettings, setShowSettings] = useState(false);
   const [showImport, setShowImport] = useState(false);
 
+  // Always load afresh: after sign-in the list holds claimed guest documents.
   useEffect(() => {
-    loadProjects();
+    let active = true;
+    void loadProjects().then(() => {
+      if (active) setLoaded(true);
+    });
+    return () => {
+      active = false;
+    };
   }, [loadProjects]);
 
-  const handleCreate = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!newName.trim()) return;
+  // Show the "added to your account" notice once.
+  useEffect(() => {
+    if (claimedCount > 0) clearClaimedCookie();
+  }, [claimedCount]);
+
+  const templateRows = useMemo(
+    () => ownedProjects.filter((p) => p.templateSlug).sort(byUpdatedDesc),
+    [ownedProjects],
+  );
+  const ownedRows = useMemo(
+    () => ownedProjects.filter((p) => !p.templateSlug).sort(byUpdatedDesc),
+    [ownedProjects],
+  );
+  const sharedRows = useMemo(() => [...collabProjects].sort(byUpdatedDesc), [collabProjects]);
+
+  // The server names the template; nothing is shown once it is gone.
+  const fromTemplate = (p: ListedProject) =>
+    p.copiedFromTemplateName && `From template: ${p.copiedFromTemplateName}`;
+  const lastUpdated = (p: ListedProject) => {
+    const date = formatServerDate(p.updatedAt);
+    // No-break spaces keep "4 Dec 2026" on one line.
+    return date && `Last updated ${date.replace(/ /g, "\u00a0")}`;
+  };
+
+  const handleCreate = async (event: FormEvent) => {
+    event.preventDefault();
     setCreating(true);
+    setCreateError(null);
     try {
-      const project = await createProject(newName.trim());
+      const project = await createProject(newName.trim() || DEFAULT_NAME);
       setNewName("");
       onOpenProject(project.id);
+    } catch (err) {
+      setCreateError(err);
     } finally {
       setCreating(false);
     }
   };
 
+  const handleDelete = async (p: ListedProject) => {
+    // Replaced by an in-app dialog in a later task.
+    if (!confirm(`Delete “${p.name}”? This cannot be undone.`)) return;
+    setRowError(null);
+    try {
+      await deleteProject(p.id);
+    } catch {
+      setRowError(`Could not delete “${p.name}”. Try again.`);
+    }
+  };
+
+  const toggleGallery = async (p: ListedProject) => {
+    setSavingId(p.id);
+    setRowError(null);
+    try {
+      await api.projects.update(p.id, { isTemplate: !p.isTemplate });
+      invalidateTemplates();
+      await loadProjects();
+    } catch {
+      setRowError(`Could not change whether “${p.name}” is shown in the gallery. Try again.`);
+    } finally {
+      setSavingId(null);
+    }
+  };
+
+  const hasDocuments = ownedRows.length > 0 || sharedRows.length > 0;
+  const empty = loaded && !listError && !hasDocuments;
+  const multipleSections = [ownedRows, sharedRows, templateRows].filter((l) => l.length > 0).length > 1;
+  const canImport = !isGuest && !!user?.hasGithub;
+
+  const createForm = (
+    <div className={empty ? "mt-10" : "mt-8"}>
+      <form noValidate onSubmit={handleCreate} className="flex flex-col gap-3 sm:flex-row sm:items-end">
+        <Field
+          label="New document"
+          placeholder={DEFAULT_NAME}
+          value={newName}
+          onChange={(e) => setNewName(e.target.value)}
+          wrapperClassName="sm:flex-1"
+        />
+        <Button
+          type="submit"
+          variant={empty ? "secondary" : "primary"}
+          size="lg"
+          loading={creating}
+          className="sm:h-12"
+        >
+          New document
+        </Button>
+        {canImport && (
+          <Button variant="secondary" size="lg" className="sm:h-12" onClick={() => setShowImport(true)}>
+            Import from GitHub
+          </Button>
+        )}
+      </form>
+      {createError !== null && (
+        <div className="mt-3">
+          <ActionErrorNotice error={createError} fallback="Could not create the document. Try again." />
+        </div>
+      )}
+    </div>
+  );
+
   return (
-    <div className="min-h-screen bg-gray-950 p-8">
-      <div className="mx-auto max-w-3xl">
-        <div className="mb-8 flex items-center justify-between">
-          <h1 className="text-2xl font-bold text-gray-100">Projects</h1>
-          <div className="flex items-center gap-4">
-            <span className="text-sm text-gray-400">{user?.displayName}</span>
-            {user?.avatarUrl && (
-              <img
-                src={user.avatarUrl}
-                alt=""
-                className="h-8 w-8 rounded-full"
-              />
+    <div className="min-h-screen bg-ground text-ink">
+      <SkipLink />
+      <PublicNav current="documents" onOpenSettings={isGuest ? undefined : () => setShowSettings(true)} />
+      {isGuest && <GuestBar />}
+
+      <main id="main" tabIndex={-1} className="mx-auto max-w-[1120px] px-4 pt-10 pb-16 outline-none sm:px-6 sm:pt-14">
+        <div className="max-w-3xl">
+          <div className="flex min-h-11 flex-wrap items-end justify-between gap-4">
+            <h1 className="font-serif text-[30px] leading-[1.15] font-semibold tracking-[-0.015em] sm:text-[34px]">
+              Your documents
+            </h1>
+            {loaded && !empty && (
+              <ButtonLink to="/templates" variant="secondary" size="lg">
+                Browse templates
+              </ButtonLink>
             )}
-            <button
-              onClick={() => setShowSettings(true)}
-              className="rounded px-3 py-1 text-sm text-gray-400 hover:bg-gray-800 hover:text-gray-200"
-            >
-              Settings
-            </button>
-            <button
-              onClick={logout}
-              className="rounded px-3 py-1 text-sm text-gray-400 hover:bg-gray-800 hover:text-gray-200"
-            >
-              Logout
-            </button>
+          </div>
+
+          {claimedCount > 0 && (
+            <Notice tone="success" className="mt-6">
+              {claimedCount === 1
+                ? "1 document from this browser was added to your account."
+                : `${claimedCount} documents from this browser were added to your account.`}
+            </Notice>
+          )}
+
+          {/* Only once loaded, so the form never moves or changes emphasis. */}
+          {loaded && !empty && createForm}
+
+          <div className="mt-10">
+            {!loaded ? (
+              <SkeletonRows />
+            ) : listError ? (
+              <div className="flex flex-col items-start gap-3">
+                <Notice tone="danger">
+                  Your documents could not be loaded. Check your connection and try again.
+                </Notice>
+                <Button size="lg" loading={loadingList} onClick={() => void loadProjects()}>
+                  Retry
+                </Button>
+              </div>
+            ) : (
+              <>
+                {rowError && (
+                  <Notice tone="danger" className="mb-4">
+                    {rowError}
+                  </Notice>
+                )}
+
+                {empty && (
+                  <div className="rounded-card border border-hairline bg-surface px-6 py-10">
+                    <h2 className="font-serif text-[26px] leading-tight font-semibold tracking-[-0.01em]">
+                      Nothing here yet
+                    </h2>
+                    <p className="mt-2 max-w-[48ch] text-muted">
+                      Start from a ready-made template, or create a blank document below.
+                    </p>
+                    <ButtonLink to="/templates" variant="primary" size="lg" className="mt-6">
+                      Browse templates
+                    </ButtonLink>
+                  </div>
+                )}
+                {empty && createForm}
+
+                {ownedRows.length > 0 && (
+                  <Section title={multipleSections ? "Your projects" : undefined}>
+                    {ownedRows.map((p) => (
+                      <DocumentRow
+                        key={p.id}
+                        project={p}
+                        meta={[fromTemplate(p), lastUpdated(p), p.githubRepoFullName]}
+                        trailing={
+                          <button
+                            type="button"
+                            aria-label={`Delete ${p.name}`}
+                            onClick={() => void handleDelete(p)}
+                            className="inline-flex h-9 shrink-0 items-center rounded-control px-2 text-[13px] text-subtle hover:text-danger hover:underline pointer-coarse:h-11"
+                          >
+                            Delete
+                          </button>
+                        }
+                      />
+                    ))}
+                  </Section>
+                )}
+
+                {sharedRows.length > 0 && (
+                  <Section title="Shared with you">
+                    {sharedRows.map((p) => (
+                      <DocumentRow
+                        key={p.id}
+                        project={p}
+                        meta={[ROLE_LABELS[p.role] ?? p.role, fromTemplate(p), lastUpdated(p)]}
+                      />
+                    ))}
+                  </Section>
+                )}
+
+                {templateRows.length > 0 && (
+                  <Section title="Public templates">
+                    {templateRows.map((p) => (
+                      <DocumentRow
+                        key={p.id}
+                        project={p}
+                        badge="Public template"
+                        meta={[lastUpdated(p)]}
+                        trailing={
+                          <GallerySwitch
+                            projectName={p.name}
+                            on={p.isTemplate}
+                            saving={savingId === p.id}
+                            onToggle={() => void toggleGallery(p)}
+                          />
+                        }
+                      />
+                    ))}
+                  </Section>
+                )}
+              </>
+            )}
           </div>
         </div>
+      </main>
 
-        <form onSubmit={handleCreate} className="mb-8 flex gap-2">
-          <input
-            type="text"
-            value={newName}
-            onChange={(e) => setNewName(e.target.value)}
-            placeholder="New project name..."
-            className="flex-1 rounded-lg border border-gray-700 bg-gray-900 px-4 py-2 text-gray-100 placeholder-gray-500 focus:border-blue-500 focus:outline-none"
-          />
-          <button
-            type="submit"
-            disabled={creating || !newName.trim()}
-            className="rounded-lg bg-blue-600 px-4 py-2 font-medium text-white hover:bg-blue-500 disabled:opacity-50"
-          >
-            Create
-          </button>
-          {user?.hasGithub && (
-            <button
-              type="button"
-              onClick={() => setShowImport(true)}
-              className="rounded-lg border border-gray-700 px-4 py-2 text-sm font-medium text-gray-300 hover:bg-gray-800"
-            >
-              Import from GitHub
-            </button>
-          )}
-        </form>
-
-        {loadingList ? (
-          <p className="text-gray-400">Loading...</p>
-        ) : (
-          <>
-            {ownedProjects.length === 0 && collabProjects.length === 0 && (
-              <p className="text-gray-500">No projects yet. Create one above.</p>
-            )}
-
-            {ownedProjects.length > 0 && (
-              <div className="mb-8">
-                <h2 className="mb-3 text-sm font-semibold uppercase tracking-wider text-gray-500">
-                  Your Projects
-                </h2>
-                <div className="space-y-2">
-                  {ownedProjects.map((p) => (
-                    <div
-                      key={p.id}
-                      className="flex items-center justify-between rounded-lg border border-gray-800 bg-gray-900 p-4 transition hover:border-gray-700"
-                    >
-                      <button
-                        onClick={() => onOpenProject(p.id)}
-                        className="flex-1 text-left"
-                      >
-                        <span className="font-medium text-gray-100">
-                          {p.name}
-                        </span>
-                        {p.githubRepoFullName && (
-                          <span className="ml-2 text-xs text-gray-500">
-                            {p.githubRepoFullName}
-                          </span>
-                        )}
-                      </button>
-                      <button
-                        onClick={() => {
-                          if (confirm(`Delete "${p.name}"?`)) deleteProject(p.id);
-                        }}
-                        className="ml-4 text-sm text-gray-500 hover:text-red-400"
-                      >
-                        Delete
-                      </button>
-                    </div>
-                  ))}
-                </div>
-              </div>
-            )}
-
-            {collabProjects.length > 0 && (
-              <div>
-                <h2 className="mb-3 text-sm font-semibold uppercase tracking-wider text-gray-500">
-                  Shared with you
-                </h2>
-                <div className="space-y-2">
-                  {collabProjects.map((p) => (
-                    <button
-                      key={p.id}
-                      onClick={() => onOpenProject(p.id)}
-                      className="w-full rounded-lg border border-gray-800 bg-gray-900 p-4 text-left transition hover:border-gray-700"
-                    >
-                      <span className="font-medium text-gray-100">
-                        {p.name}
-                      </span>
-                      <span className="ml-2 rounded bg-gray-800 px-2 py-0.5 text-xs text-gray-400">
-                        {p.role}
-                      </span>
-                    </button>
-                  ))}
-                </div>
-              </div>
-            )}
-          </>
-        )}
-      </div>
-
-      {showSettings && user && (
-        <AccountSettings
-          user={user}
-          onClose={() => setShowSettings(false)}
-        />
+      {showSettings && user && !isGuest && (
+        <AccountSettings user={user} onClose={() => setShowSettings(false)} />
       )}
 
-      {showImport && (
+      {showImport && canImport && (
         <ImportGitHubDialog
           onClose={() => setShowImport(false)}
           onImported={(projectId) => {
             setShowImport(false);
-            loadProjects();
+            void loadProjects();
             onOpenProject(projectId);
           }}
         />

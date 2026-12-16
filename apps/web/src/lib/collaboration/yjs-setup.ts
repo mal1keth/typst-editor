@@ -1,5 +1,6 @@
 import * as Y from "yjs";
 import type { ChangeSet } from "@codemirror/state";
+import { perf } from "@/lib/perf";
 
 export interface PresenceUser {
   userId: string;
@@ -25,9 +26,18 @@ export function setupCollaboration(
   onConnectionChange: (connected: boolean, peerCount: number) => void,
   onPresenceChange?: (users: PresenceUser[]) => void,
   shareToken?: string,
+  /**
+   * The server closed the document for being too large (code 1009); no
+   * retry. `reason` is the server's close reason, which may be empty.
+   */
+  onTooLarge?: (reason: string) => void,
 ): CollabState {
   const doc = new Y.Doc();
   const ytext = doc.getText("content");
+  // Set by destroy(): a destroyed collaboration never reconnects or calls
+  // back, or a late sync could push this file's text into another file.
+  let destroyed = false;
+  let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
 
   const state: CollabState = {
     doc,
@@ -36,6 +46,11 @@ export function setupCollaboration(
     connected: false,
     peerCount: 0,
     destroy: () => {
+      destroyed = true;
+      if (reconnectTimer) {
+        clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+      }
       if (state.ws) {
         state.ws.close();
         state.ws = null;
@@ -55,15 +70,22 @@ export function setupCollaboration(
     : baseUrl;
 
   function connect() {
+    if (destroyed) return;
     const ws = new WebSocket(wsUrl);
     state.ws = ws;
+    perf?.mark("tp:ws-connect", { path: filePath });
+    let firstSync = perf?.begin("tp:yjs-first-sync");
 
     ws.onopen = () => {
+      if (destroyed) return;
+      perf?.mark("tp:ws-open");
       state.connected = true;
       onConnectionChange(true, state.peerCount);
     };
 
     ws.onmessage = (event) => {
+      if (destroyed) return;
+      const sync = perf?.begin("tp:yjs-sync");
       try {
         const msg = JSON.parse(event.data);
 
@@ -71,6 +93,11 @@ export function setupCollaboration(
           const update = new Uint8Array(msg.data);
           Y.applyUpdate(doc, update);
           onRemoteUpdate(ytext.toString());
+          if (sync) {
+            sync.end({ bytes: event.data.length, first: !!firstSync });
+            firstSync?.end();
+            firstSync = undefined;
+          }
         } else if (msg.type === "update") {
           const update = new Uint8Array(msg.data);
           Y.applyUpdate(doc, update);
@@ -87,15 +114,26 @@ export function setupCollaboration(
       }
     };
 
-    ws.onclose = () => {
+    ws.onclose = (event) => {
+      if (destroyed) return;
       state.connected = false;
       state.ws = null;
       onConnectionChange(false, 0);
       onPresenceChange?.([]);
 
+      // 1008 (policy violation) = server refused access; retrying won't help.
+      if (event.code === 1008) return;
+      // 1009 (message too big) = the document is over the size limit; a
+      // reconnect would be closed again.
+      if (event.code === 1009) {
+        onTooLarge?.(event.reason);
+        return;
+      }
+
       // Reconnect after 2s
-      setTimeout(() => {
-        if (!state.ws) connect();
+      reconnectTimer = setTimeout(() => {
+        reconnectTimer = null;
+        if (!destroyed && !state.ws) connect();
       }, 2000);
     };
 
@@ -128,6 +166,7 @@ export function applyLocalChange(
 ) {
   const { doc, ytext, ws } = state;
 
+  const apply = perf?.begin("tp:yjs-local-apply");
   doc.transact(() => {
     let offset = 0;
     changes.iterChanges((fromA, toA, _fromB, _toB, inserted) => {
@@ -145,19 +184,21 @@ export function applyLocalChange(
       offset += insertText.length - deleteLen;
     });
   });
+  apply?.end();
 
   // Debounce: batch multiple keystrokes into one WebSocket send
   if (collabSendTimer) clearTimeout(collabSendTimer);
   collabSendTimer = setTimeout(() => {
     collabSendTimer = null;
     if (ws && ws.readyState === WebSocket.OPEN) {
+      const send = perf?.begin("tp:yjs-send");
       const update = Y.encodeStateAsUpdate(doc);
-      ws.send(
-        JSON.stringify({
-          type: "update",
-          data: Array.from(update),
-        })
-      );
+      const message = JSON.stringify({
+        type: "update",
+        data: Array.from(update),
+      });
+      ws.send(message);
+      send?.end({ bytes: message.length, updateBytes: update.length });
     }
   }, 50);
 }

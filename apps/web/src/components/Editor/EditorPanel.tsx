@@ -2,9 +2,8 @@ import { useRef, useEffect, memo } from "react";
 import { EditorState, type ChangeSet } from "@codemirror/state";
 import { EditorView, keymap, lineNumbers, highlightActiveLine, highlightActiveLineGutter } from "@codemirror/view";
 import { defaultKeymap, history, historyKeymap, indentWithTab } from "@codemirror/commands";
-import { syntaxHighlighting, defaultHighlightStyle, bracketMatching, indentOnInput } from "@codemirror/language";
-import { oneDark } from "@codemirror/theme-one-dark";
-import { typst } from "codemirror-lang-typst";
+import { bracketMatching, indentOnInput } from "@codemirror/language";
+import { paperTheme, paperHighlight, typstLanguage } from "./editorTheme";
 
 interface EditorPanelProps {
   initialContent: string;
@@ -41,16 +40,25 @@ export const EditorPanel = memo(function EditorPanel({ initialContent, onChange,
         history(),
         bracketMatching(),
         indentOnInput(),
-        syntaxHighlighting(defaultHighlightStyle, { fallback: true }),
-        oneDark,
-        typst(),
+        paperTheme,
+        paperHighlight,
+        typstLanguage(),
         keymap.of([...defaultKeymap, ...historyKeymap, indentWithTab]),
         updateListener,
         EditorState.readOnly.of(readOnly),
         EditorView.editable.of(!readOnly),
+        // Named, and reachable with Tab even when read-only (not editable).
+        EditorView.contentAttributes.of({ "aria-label": "Code", tabindex: "0" }),
         EditorView.theme({
           "&": { height: "100%" },
           ".cm-scroller": { overflow: "auto" },
+          // CodeMirror's own dotted focus outline is clipped by the panel;
+          // draw the app's focus ring inside the pane instead.
+          "&.cm-focused": { outline: "none" },
+          "&:has(.cm-content:focus-visible)": {
+            outline: "2px solid var(--accent)",
+            outlineOffset: "-2px",
+          },
         }),
       ],
     });
@@ -68,5 +76,5 @@ export const EditorPanel = memo(function EditorPanel({ initialContent, onChange,
     };
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
-  return <div ref={containerRef} className="h-full w-full" />;
+  return <div ref={containerRef} className="h-full w-full bg-surface" />;
 });
