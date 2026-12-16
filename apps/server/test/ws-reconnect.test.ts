@@ -127,6 +127,8 @@ let loseRestores = false;
 let spoilRestores = false;
 /** Every sync reaches the client marked `full: false`, as if a diff. */
 let forceDiffSyncs = false;
+/** The next sync reaches the client with an undecodable state vector, then this clears itself. */
+let corruptNextSyncStateVector = false;
 /** `lineage` is removed from every server message that has one (a sync's header, `saved`) before the client sees it, as from a server that sends none. */
 let stripLineage = false;
 /**
@@ -230,13 +232,21 @@ class TestSocket extends WsWebSocket {
               const decoded = decodeServerFrame(event.data);
               const msg = flattenServerFrame(decoded);
               this.log.push(`handled:${msg.type}`);
-              if ((stripLineage || forceDiffSyncs) && msg.type === "sync") {
+              if (
+                (stripLineage || forceDiffSyncs || corruptNextSyncStateVector) &&
+                msg.type === "sync"
+              ) {
                 const d = decoded as DecodedFrame;
                 const header = { ...d.header };
                 if (stripLineage) delete header.lineage;
                 if (forceDiffSyncs) header.full = false;
+                let stateVector = d.stateVector!;
+                if (corruptNextSyncStateVector) {
+                  corruptNextSyncStateVector = false;
+                  stateVector = new Uint8Array([255, 255, 255]);
+                }
                 handler.call(this, {
-                  data: encodeServerSync(header, d.update, d.stateVector!),
+                  data: encodeServerSync(header, d.update, stateVector),
                 });
               } else if (stripLineage && typeof event.data === "string" && "lineage" in msg) {
                 const rest = JSON.parse(event.data) as Record<string, unknown>;
@@ -506,6 +516,7 @@ afterEach(async () => {
   spoilRestores = false;
   stripLineage = false;
   forceDiffSyncs = false;
+  corruptNextSyncStateVector = false;
   cookieBySession.clear();
   if (running) await crash(running);
 });
@@ -2621,4 +2632,49 @@ describe("sends around the sync handler", () => {
     // Discard the tab so its foreign structs never reach the server.
     collab.destroy();
   });
+});
+
+describe("a sync the client cannot handle", () => {
+  it("closes the socket, then a full sync delivers every edit once", async () => {
+    const projectId = await createProject(ownerId, { [FILE]: INITIAL });
+    const r = await startServer(0, { saveMs: FAST.saveMs, gcMs: SLOW.gcMs });
+    const { collab } = openClient(projectId);
+    await until(() => synced(collab), "first sync");
+
+    const before = collab.ws!;
+    before.terminate();
+    await until(() => collab.ws === null, "disconnected");
+    type(collab, 11, "!");
+    corruptNextSyncStateVector = true;
+
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      await until(
+        () => {
+          const last = TestSocket.all[TestSocket.all.length - 1]!;
+          return last !== before && last.closeCode !== null;
+        },
+        "the client closes the socket with the bad sync",
+        RECONNECT_WAIT_MS,
+      );
+      const bad = TestSocket.all[TestSocket.all.length - 1]!;
+      expect(bad.closeCode).toBe(4002);
+      expect(bad.sent).toEqual([]);
+      expect(error).toHaveBeenCalled();
+
+      await until(() => collab.ws === null, "disconnected");
+      type(collab, 12, "?");
+
+      await until(() => resynced(collab, bad), "the next sync", 12_000);
+      await settle(() => disk(projectId) === "Hello world!?");
+      expect({ ytext: collab.ytext.toString(), disk: disk(projectId) }).toEqual({
+        ytext: "Hello world!?",
+        disk: "Hello world!?",
+      });
+      expect(await serverText(r, projectId)).toBe("Hello world!?");
+      expect(TestSocket.all.some((s) => s.closeCode === 1008)).toBe(false);
+    } finally {
+      error.mockRestore();
+    }
+  }, 30_000);
 });
