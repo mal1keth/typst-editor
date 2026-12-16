@@ -4,3 +4,4 @@
 {"review": "J-2", "lens": "evidence", "model": "opus", "tokens": 103449, "verdict": "verified"}
 {"review": "J-2", "lens": "spec", "model": "opus", "tokens": 118625, "verdict": "pass"}
 {"review": "J-2", "lens": "cold-read", "model": "opus", "tokens": 198529, "findings": "3 important (char boundary, stale slot, build.sh add -N), 9 minor"}
+{"leaf": "J-5", "attempt": 1, "model": "sonnet", "status": "done", "tokens": 31598, "wave": 4}
