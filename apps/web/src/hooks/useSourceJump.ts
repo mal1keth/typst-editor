@@ -7,6 +7,7 @@ export interface PendingJump {
   offset: number;
   compiledText: string;
   seq: number;
+  focus: boolean;
 }
 
 export interface Reveal {
@@ -45,7 +46,7 @@ export function useSourceJump({ jumpFromClick, locateCursor, allFiles, activeFil
   }, []);
 
   const onPageClick = useCallback(
-    (p: PagePoint) => {
+    (p: PagePoint, pointerType: string) => {
       const seq = ++seqRef.current;
       const clickPath = latest.current.activeFilePath;
       const clickActivity = activityRef.current;
@@ -61,7 +62,7 @@ export function useSourceJump({ jumpFromClick, locateCursor, allFiles, activeFil
         const cur = latest.current;
         if (!cur.allFiles.some((f) => f.path === t.path)) return;
         if (t.path !== cur.activeFilePath) cur.handleOpenFile(t.path);
-        setPendingJump({ path: t.path, offset: t.offset, compiledText: t.compiledText, seq });
+        setPendingJump({ path: t.path, offset: t.offset, compiledText: t.compiledText, seq, focus: pointerType === "mouse" });
       });
     },
     [jumpFromClick],
@@ -98,10 +99,23 @@ export function useSourceJump({ jumpFromClick, locateCursor, allFiles, activeFil
   const jumpTo = useMemo(
     () =>
       pendingJump && pendingJump.path === activeFilePath
-        ? { offset: pendingJump.offset, compiledText: pendingJump.compiledText, seq: pendingJump.seq }
+        ? { offset: pendingJump.offset, compiledText: pendingJump.compiledText, seq: pendingJump.seq, focus: pendingJump.focus }
         : null,
     [pendingJump, activeFilePath],
   );
+
+  // A pending jump expires 10 s after it was created.
+  useEffect(() => {
+    if (!pendingJump) return;
+    const seq = pendingJump.seq;
+    const t = setTimeout(() => setPendingJump((j) => (j && j.seq === seq ? null : j)), 10_000);
+    return () => clearTimeout(t);
+  }, [pendingJump]);
+
+  // Dropped when the active file becomes another path than its own, or the history view opens.
+  useEffect(() => {
+    setPendingJump((j) => (j && (showHistory || (activeFilePath !== null && j.path !== activeFilePath)) ? null : j));
+  }, [activeFilePath, showHistory]);
 
   const enabled = !(narrow || showHistory);
   return {

@@ -26,7 +26,7 @@ interface EditorPanelProps {
   collabExpected?: boolean;
   handleRef?: RefObject<EditorHandle | null>;
   /** Move the cursor to this offset of the text the preview was compiled from. */
-  jumpTo?: { offset: number; compiledText: string; seq: number } | null;
+  jumpTo?: { offset: number; compiledText: string; seq: number; focus: boolean } | null;
   onJumpApplied?: (seq: number) => void;
   /** The user moved the cursor (click or keys, not typing or a jump). */
   onCursorActivity?: (offset: number, getText: () => string) => void;
@@ -125,15 +125,20 @@ export const EditorPanel = memo(function EditorPanel({ initialContent, onChange,
     const view = viewRef.current;
     if (!view || !jumpTo) return;
     let done = false;
+    // The 2000 ms fallback placed the jump before the first sync; waiting to re-place it on sync.
+    let replacing = false;
     let unsubscribe: (() => void) | null = null;
     let timer: ReturnType<typeof setTimeout> | null = null;
     const cleanup = () => {
+      const wasReplacing = replacing;
       done = true;
+      replacing = false;
       unsubscribe?.();
       unsubscribe = null;
       if (timer) clearTimeout(timer);
       timer = null;
       if (userActivityRef.current === cancel) userActivityRef.current = () => {};
+      if (wasReplacing) onJumpAppliedRef.current?.(jumpTo.seq);
     };
     // Any local edit or select event cancels the pending jump.
     const cancel = () => {
@@ -141,22 +146,47 @@ export const EditorPanel = memo(function EditorPanel({ initialContent, onChange,
       cleanup();
       onJumpAppliedRef.current?.(jumpTo.seq); // drop it so a later collab change cannot revive it
     };
-    const apply = () => {
-      if (done || viewRef.current !== view) return;
-      cleanup();
+    const place = (first: boolean) => {
       const pos = mapOffset(jumpTo.compiledText, view.state.doc.toString(), jumpTo.offset);
       view.dispatch({
         selection: { anchor: pos },
-        effects: [EditorView.scrollIntoView(pos, { y: "center" }), setJumpLine.of(pos)],
+        effects: first ? [EditorView.scrollIntoView(pos, { y: "center" }), setJumpLine.of(pos)] : [EditorView.scrollIntoView(pos, { y: "center" })],
         annotations: jumpAnnotation.of(true),
       });
-      view.focus();
+      if (first && jumpTo.focus) view.focus();
+    };
+    const apply = (fallback = false) => {
+      if (done || viewRef.current !== view) return;
+      if (view.composing) {
+        cancel();
+        return;
+      }
+      if (fallback && collab && !textSource(collab).synced()) {
+        // Keep the onSync subscription; re-place once on the first sync.
+        if (timer) clearTimeout(timer);
+        timer = null;
+        replacing = true;
+        place(true);
+        return;
+      }
+      cleanup();
+      place(true);
+      onJumpAppliedRef.current?.(jumpTo.seq);
+    };
+    const replace = () => {
+      if (done || !replacing || viewRef.current !== view) return;
+      if (view.composing) {
+        cancel();
+        return;
+      }
+      cleanup();
+      place(false);
       onJumpAppliedRef.current?.(jumpTo.seq);
     };
     userActivityRef.current = cancel;
     // Offline or slow sockets still get the jump, 2000 ms after it arrived (not after each re-run).
     if (arrivedRef.current?.seq !== jumpTo.seq) arrivedRef.current = { seq: jumpTo.seq, at: Date.now() };
-    timer = setTimeout(apply, Math.max(0, arrivedRef.current.at + 2000 - Date.now()));
+    timer = setTimeout(() => apply(true), Math.max(0, arrivedRef.current.at + 2000 - Date.now()));
     if (!collab) {
       if (!collabExpected) apply();
     } else {
@@ -168,7 +198,7 @@ export const EditorPanel = memo(function EditorPanel({ initialContent, onChange,
           if (!src.synced()) return;
           unsubscribe?.();
           unsubscribe = null;
-          queueMicrotask(apply);
+          queueMicrotask(replacing ? replace : apply);
         });
       }
     }
