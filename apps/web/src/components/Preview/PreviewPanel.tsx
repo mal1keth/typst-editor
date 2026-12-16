@@ -106,9 +106,9 @@ export const PreviewPanel = memo(function PreviewPanel({
 
   useEffect(() => { perf?.activePage(activePageIndex); }, [activePageIndex]);
 
-  // D-016: visible pages come from an IntersectionObserver on the page divs.
+  // Visible pages come from an IntersectionObserver on the page divs.
   const visibleRef = useRef<Set<number>>(new Set());
-  // D-016: drawn pages stay in the DOM when scrolled away; capped by evict().
+  // Drawn pages stay in the DOM when scrolled away; capped by evict().
   const drawnRef = useRef<Map<number, { artifactId: number; bytes: number; lastSeen: number }>>(new Map());
   // Pages being drawn right now: page index -> artifactId. Keeps two passes from drawing one page twice.
   const inFlightRef = useRef<Map<number, number>>(new Map());
@@ -163,7 +163,7 @@ export const PreviewPanel = memo(function PreviewPanel({
     let idleHandle: { kind: "idle" | "timeout"; id: number; resolve: () => void } | null = null;
     const drawn = drawnRef.current;
 
-    // D-016: wanted = visible pages plus up to 2 ahead on each side
+    // Wanted = visible pages plus up to 2 ahead on each side
     const visible = Array.from(visibleRef.current)
       .filter((i) => i >= 0 && i < pages.length)
       .sort((x, y) => x - y);
@@ -187,7 +187,7 @@ export const PreviewPanel = memo(function PreviewPanel({
     const artifactId = doc.artifactId;
     const needs = (idx: number) => drawn.get(idx)?.artifactId !== artifactId;
 
-    // D-016: draw order is the active page first, then the other visible pages ascending
+    // Draw order is the active page first, then the other visible pages ascending
     const visibleList = visible.length > 0 ? visible : Array.from(wanted).sort((x, y) => x - y);
     const pass1 = visibleList.filter(needs);
     const activeAt = pass1.indexOf(activePageIndex);
@@ -199,7 +199,7 @@ export const PreviewPanel = memo(function PreviewPanel({
     const pass2 = ahead.filter((i) => !visibleSetNow.has(i) && needs(i));
     if (pass1.length === 0 && pass2.length === 0) return;
 
-    // D-016: over 24 pages or 200 MB, clear the least recently seen unwanted pages
+    // Over 24 pages or 200 MB, clear the least recently seen unwanted pages
     const evict = () => {
       for (;;) {
         let total = 0;
@@ -329,7 +329,7 @@ export const PreviewPanel = memo(function PreviewPanel({
     };
   }, [doc, visibleVersion, pages, containerWidth, activePageIndex]);
 
-  // D-016: a width change only rescales the drawn pages, no redraw
+  // A width change only rescales the drawn pages, no redraw
   useEffect(() => {
     if (containerWidth <= 0) return;
     for (const idx of drawnRef.current.keys()) {
