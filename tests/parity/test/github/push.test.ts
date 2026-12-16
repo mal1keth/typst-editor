@@ -150,7 +150,7 @@ describe('POST /api/github/projects/:id/github/push', () => {
     expect(readFileSync(join(dir, 'same.typ'), 'utf8')).toBe('same\n');
     expect(readFileSync(join(dir, 'new.typ'), 'utf8')).toBe('new\n');
     expect(readFileSync(join(dir, 'img/logo.png')).equals(PNG10)).toBe(true);
-    await sleep(300);
+    await sleep(2500);
     const n = db.prepare('SELECT COUNT(*) AS n FROM edit_history WHERE project_id = ?').get(P) as {
       n: number;
     };
@@ -162,6 +162,7 @@ describe('POST /api/github/projects/:id/github/push', () => {
     const c = fake.commit('octo/fresh', 'main', { 'main.typ': 'a\n' });
     const P = linked('Fresh', 'octo/fresh', { 'main.typ': 'b\n' });
     freshProject = P;
+    const start = fake.log.length;
     const res = await post(P, { commitMessage: 'm' });
     expect(res.status).toBe(200);
     expect(res.json()).toEqual({
@@ -171,6 +172,7 @@ describe('POST /api/github/projects/:id/github/push', () => {
       deletedFiles: 0,
     });
     expect(fake.createdCommits.at(-1)!.parents).toEqual([c]);
+    checkAuth(fake.log.slice(start));
   });
 
   it('refuses when the remote moved since the last sync', async () => {
@@ -217,6 +219,15 @@ describe('POST /api/github/projects/:id/github/push', () => {
     expect(res.status).toBe(400);
     expect(res.json()).toEqual({ error: 'Project not linked to GitHub' });
 
+    // without a token: the message check, then the link check, both before the token check
+    addCollaborator(db, unlinked, N, 'write');
+    const resA = await post(unlinked, { commitMessage: 'm' }, noTokenCookie);
+    expect(resA.status).toBe(400);
+    expect(resA.json()).toEqual({ error: 'Project not linked to GitHub' });
+    const resB = await post(unlinked, {}, noTokenCookie);
+    expect(resB.status).toBe(400);
+    expect(resB.json()).toEqual({ error: 'Commit message required' });
+
     expect(freshProject).not.toBe('');
     addCollaborator(db, freshProject, N, 'write');
     const res2 = await post(freshProject, { commitMessage: 'm' }, noTokenCookie);
@@ -229,6 +240,7 @@ describe('POST /api/github/projects/:id/github/push', () => {
     fake.addRepo('octo/err');
     const c = fake.commit('octo/err', 'main', { 'main.typ': 'a\n' });
     const P = linked('Err', 'octo/err', { 'main.typ': 'b\n' }, c);
+    const start = fake.log.length;
     try {
       fake.failOn('GET', /\/git\/ref\//, 404, 'Branch not found');
       const res = await post(P, { commitMessage: 'm' });
@@ -237,7 +249,6 @@ describe('POST /api/github/projects/:id/github/push', () => {
     } finally {
       fake.clearFailures();
     }
-    const start = fake.log.length;
     try {
       fake.failOn('POST', /\/git\/trees$/, 422, 'Invalid tree');
       const res = await post(P, { commitMessage: 'm' });

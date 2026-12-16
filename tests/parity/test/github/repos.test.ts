@@ -69,9 +69,11 @@ describe('GET /api/github/repos', () => {
 
   it('an empty list', async () => {
     fake.userRepos = [];
+    const start = fake.log.length;
     const res = await request(server, 'GET', '/api/github/repos', { cookie: ownerCookie });
     expect(res.status).toBe(200);
     expect(res.json()).toEqual([]);
+    checkAuth(fake.log.slice(start));
   });
 
   it('needs a token and a session', async () => {
@@ -123,12 +125,15 @@ describe('GET /api/github/repos/:owner/:repo/check', () => {
   it('a repository without .typ files', async () => {
     fake.addRepo('octo/plain');
     fake.commit('octo/plain', 'main', { 'README.md': 'r\n' });
+    const start = fake.log.length;
     const res = await request(server, 'GET', '/api/github/repos/octo/plain/check', { cookie: ownerCookie });
     expect(res.status).toBe(200);
     expect(res.json()).toEqual({ hasTypFiles: false, typFiles: [], defaultBranch: 'main', totalFiles: 1 });
+    checkAuth(fake.log.slice(start));
   });
 
   it('unreachable repositories are 403', async () => {
+    const start = fake.log.length;
     const missing = await request(server, 'GET', '/api/github/repos/octo/missing/check', { cookie: ownerCookie });
     expect(missing.status).toBe(403);
     expect(missing.json()).toEqual({ error: 'Cannot access repository' });
@@ -141,5 +146,6 @@ describe('GET /api/github/repos/:owner/:repo/check', () => {
     const nt = await request(server, 'GET', '/api/github/repos/octo/check/check', { cookie: noTokenCookie });
     expect(nt.status).toBe(400);
     expect(nt.json()).toEqual({ error: 'GitHub not connected' });
+    checkAuth(fake.log.slice(start));
   });
 });

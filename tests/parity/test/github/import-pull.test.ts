@@ -190,7 +190,7 @@ describe('import', () => {
       { path: 'refs.bib', is_directory: 0 },
     ]);
 
-    await sleep(300);
+    await sleep(2500);
     expect(
       (
         db.prepare('SELECT COUNT(*) AS n FROM edit_history WHERE project_id = ?').get(id) as {
@@ -252,6 +252,7 @@ describe('import', () => {
     fake.addRepo('octo/upper');
     fake.commit('octo/upper', 'main', { 'UPPER.TYP': 'u\n' });
 
+    const start = fake.log.length;
     const r1 = await doImport(oCookie, { repoFullName: 'octo/nomain' });
     expect(r1.status).toBe(201);
     expect(r1.json()).toEqual({
@@ -284,9 +285,11 @@ describe('import', () => {
       typFileCount: 0,
       mainFile: 'main.typ',
     });
+    checkAuth(fake.log.slice(start), OWNER_TOKEN);
   });
 
   it('rejects bad requests', async () => {
+    const start = fake.log.length;
     const oBefore = projectCount(O);
     const nBefore = projectCount(N);
 
@@ -308,6 +311,7 @@ describe('import', () => {
 
     expect(projectCount(O)).toBe(oBefore);
     expect(projectCount(N)).toBe(nBefore);
+    checkAuth(fake.log.slice(start), OWNER_TOKEN);
   });
 });
 
@@ -431,6 +435,13 @@ describe('pull', () => {
     expect(res.status).toBe(400);
     expect(res.json()).toEqual({ error: 'Project not linked to GitHub' });
     expect(fake.log.slice(start)).toHaveLength(0);
+
+    // the link check comes before the token check
+    addCollaborator(db, P, N, 'write');
+    const res2 = await doPull(nCookie, P);
+    expect(res2.status).toBe(400);
+    expect(res2.json()).toEqual({ error: 'Project not linked to GitHub' });
+    expect(fake.log.slice(start)).toHaveLength(0);
   });
 
   it('a missing branch means main; branch names may contain a slash', async () => {
@@ -450,6 +461,7 @@ describe('pull', () => {
         .slice(start)
         .some((r) => r.method === 'GET' && decodedRef(r.path) === 'heads/main'),
     ).toBe(true);
+    checkAuth(fake.log.slice(start), OWNER_TOKEN);
 
     fake.addRepo('octo/slash');
     const cs = fake.commit('octo/slash', 'feature/x', { 'main.typ': 'x\n' });
@@ -469,5 +481,6 @@ describe('pull', () => {
         .slice(start)
         .some((r) => r.method === 'GET' && decodedRef(r.path) === 'heads/feature/x'),
     ).toBe(true);
+    checkAuth(fake.log.slice(start), OWNER_TOKEN);
   });
 });

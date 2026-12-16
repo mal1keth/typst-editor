@@ -65,7 +65,11 @@ export function decodedRef(path: string): string | null {
   return m ? decodeURIComponent(m[1]) : null;
 }
 
-const NOT_FOUND: Reply = { status: 404, json: { message: 'Not Found' } };
+const DOC_URL = 'https://docs.github.com/rest';
+const NOT_FOUND: Reply = {
+  status: 404,
+  json: { message: 'Not Found', documentation_url: DOC_URL },
+};
 
 export class FakeGithub {
   readonly repos = new Map<string, FakeRepo>();
@@ -151,7 +155,7 @@ export class FakeGithub {
     });
     const p = req.path.split('?')[0];
     const rule = this.failures.find((r) => r.method === req.method && r.pathPattern.test(p));
-    if (rule) return { status: rule.status, json: { message: rule.message } };
+    if (rule) return { status: rule.status, json: { message: rule.message, documentation_url: DOC_URL } };
 
     let m: RegExpExecArray | null;
     const repoOf = (mm: RegExpExecArray): FakeRepo | undefined =>
@@ -172,7 +176,10 @@ export class FakeGithub {
       if ((m = /\/repos\/([^/]+)\/([^/]+)\/git\/trees\/([^/]+)$/.exec(p))) {
         const entries = repoOf(m)?.trees.get(m[3]);
         if (!entries) return NOT_FOUND;
-        return { json: { sha: m[3], tree: entries, truncated: false } };
+        const out = req.query.has('recursive')
+          ? entries
+          : entries.filter((e) => !e.path.includes('/'));
+        return { json: { sha: m[3], tree: out, truncated: false } };
       }
       if ((m = /\/repos\/([^/]+)\/([^/]+)\/git\/blobs\/([^/]+)$/.exec(p))) {
         const bytes = repoOf(m)?.blobs.get(m[3]);
@@ -217,6 +224,38 @@ export class FakeGithub {
         const b = JSON.parse(req.body) as { base_tree?: string; tree: CreatedTree['tree'] };
         const sha = sha1Hex('newtree:' + req.body);
         this.createdTrees.push({ repo: repo.fullName, sha, base_tree: b.base_tree, tree: b.tree });
+        const files = new Map<string, TreeEntry>();
+        for (const e of (b.base_tree ? repo.trees.get(b.base_tree) : undefined) ?? []) {
+          if (e.type === 'blob') files.set(e.path, e);
+        }
+        for (const e of b.tree) {
+          if (e.sha === null) files.delete(e.path);
+          else if (e.type !== 'tree') {
+            files.set(e.path, {
+              path: e.path,
+              mode: e.mode,
+              type: 'blob',
+              sha: e.sha,
+              size: repo.blobs.get(e.sha)?.length,
+            });
+          }
+        }
+        const entries: TreeEntry[] = [...files.values()];
+        const dirs = new Set<string>();
+        for (const path of files.keys()) {
+          const parts = path.split('/');
+          for (let i = 1; i < parts.length; i++) dirs.add(parts.slice(0, i).join('/'));
+        }
+        for (const dir of dirs) {
+          entries.push({
+            path: dir,
+            mode: '040000',
+            type: 'tree',
+            sha: sha1Hex(`dir:${repo.fullName}:${dir}:${sha}`),
+          });
+        }
+        entries.sort((x, y) => (x.path < y.path ? -1 : x.path > y.path ? 1 : 0));
+        repo.trees.set(sha, entries);
         return { status: 201, json: { sha, tree: [], truncated: false } };
       }
       if ((m = /\/repos\/([^/]+)\/([^/]+)\/git\/commits$/.exec(p))) {
@@ -225,6 +264,8 @@ export class FakeGithub {
         const b = JSON.parse(req.body) as { message: string; tree: string; parents: string[] };
         const sha = sha1Hex('newcommit:' + req.body);
         repo.commitTrees.set(sha, b.tree);
+        const treeEntries = repo.trees.get(b.tree);
+        if (treeEntries) repo.trees.set(sha, treeEntries);
         this.createdCommits.push({
           repo: repo.fullName,
           sha,

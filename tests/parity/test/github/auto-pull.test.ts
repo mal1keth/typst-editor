@@ -103,6 +103,10 @@ describe('POST /api/github/projects/:id/github/auto-pull', () => {
     let res = await auto(unlinked, ownerCookie);
     expect(res.status).toBe(200);
     expect(res.json()).toEqual({ pulled: false, reason: 'not-linked' });
+    const unlinkedNoToken = createProject(server, db, noTokenId, { 'main.typ': 'x\n' }, { name: 'UnlinkedNT' });
+    res = await auto(unlinkedNoToken, noTokenCookie);
+    expect(res.status).toBe(200);
+    expect(res.json()).toEqual({ pulled: false, reason: 'not-linked' });
 
     fake.addRepo('octo/sync');
     const noToken = createProject(server, db, noTokenId, { 'main.typ': 'x\n' }, {
@@ -270,20 +274,22 @@ describe('POST /api/github/projects/:id/github/auto-pull', () => {
       githubBranch: 'main',
       githubLastSyncSha: zero,
     });
+    const start = fake.log.length;
     try {
       fake.failOn('GET', /\/git\/ref\//, 404, 'Branch not found');
       let res = await auto(P, ownerCookie);
       expect(res.status).toBe(200);
-      expect(res.json()).toEqual({ pulled: false, reason: 'error', error: 'Branch not found' });
+      expect(res.json()).toEqual({ pulled: false, reason: 'error', error: 'Branch not found - https://docs.github.com/rest' });
       fake.clearFailures();
 
       fake.failOn('GET', /\/git\/trees\//, 404, 'Tree gone');
       res = await auto(P, ownerCookie);
       expect(res.status).toBe(200);
-      expect(res.json()).toEqual({ pulled: false, reason: 'error', error: 'Tree gone' });
+      expect(res.json()).toEqual({ pulled: false, reason: 'error', error: 'Tree gone - https://docs.github.com/rest' });
     } finally {
       fake.clearFailures();
     }
+    checkAuth(fake.log.slice(start));
     expect(lastSync(P)).toBe(zero);
     expect(diskText(projectDir(server, P))['main.typ']).toBe('mine\n');
   });
