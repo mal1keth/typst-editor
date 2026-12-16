@@ -2810,6 +2810,38 @@
    ],
    "acceptance": "bash .swarm/cargo.sh both && cd tests/parity && PARITY_TARGET=rust pnpm exec vitest run test/security/smoke.test.ts",
    "spec": "See .swarm/specs/F-R03.md"
+  },
+  {
+   "id": "K4-01",
+   "title": "Cross-server data compatibility (Node and Rust on one data dir)",
+   "kind": "check",
+   "tier": "std",
+   "risk": "high",
+   "owns": [
+    "tests/parity/src/server.ts",
+    "tests/parity/test/harness/harness.test.ts",
+    "tests/parity/test/compat/"
+   ],
+   "reads": [
+    "tests/parity/src/",
+    "apps/server/src/routes/auth.ts",
+    "apps/server/src/routes/projects.ts",
+    "apps/server/src/routes/share.ts"
+   ],
+   "decisions": [
+    "D-003",
+    "D-005",
+    "D-009",
+    "D-042"
+   ],
+   "depends_on": [
+    "R-06",
+    "R-08",
+    "R-10",
+    "R-11"
+   ],
+   "acceptance": "pnpm --filter @typst-editor/parity type-check && pnpm --filter @typst-editor/parity lint && bash .swarm/cargo.sh build && cd tests/parity && PARITY_TARGET=node pnpm exec vitest run test/compat/ test/harness/ && PARITY_TARGET=rust pnpm exec vitest run test/compat/",
+   "spec": "See .swarm/specs/K4-01.md"
   }
  ]
 }
