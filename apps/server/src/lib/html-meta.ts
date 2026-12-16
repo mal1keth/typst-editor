@@ -39,6 +39,11 @@ const CATEGORY_META: Record<TemplateCategory, PageMeta> = {
     description:
       "Employee handbooks, onboarding checklists, meeting minutes, SOPs and leave policies. Edit in your browser and download the PDF. No account needed.",
   },
+  personal: {
+    title: `Personal templates · ${SITE_NAME}`,
+    description:
+      "Resumes, certificates, posters, invitations, menus, newsletters, slides and worksheets in colour. Edit in your browser and download the PDF. No account needed.",
+  },
 };
 
 /**

@@ -3,7 +3,8 @@
 #
 #   bash templates/check.sh
 #
-# 1. Every <slug>/lib.typ is identical to _shared/lib.typ (sync-lib.sh --check).
+# 1. Every <slug>/lib.typ is identical to _shared/lib.typ, and only templates
+#    that import it have one (sync-lib.sh --check).
 # 2. _shared/test.typ compiles (its asserts test the helpers).
 # 3. Every <slug>/template.json is valid and every <slug>/main.typ (or the
 #    file named by mainFile) compiles with only the app's fonts: the fonts
@@ -11,9 +12,12 @@
 #    fonts ignored.
 # 4. No compile prints a warning (this catches unknown fonts), and every PDF
 #    uses only the four New Computer Modern text faces (NewCM10 Regular, Bold,
-#    Italic, Bold Italic). Typst does not warn when a glyph is missing from the
-#    chosen font; it falls back to another font instead, so any other font in
-#    the PDF means a missing glyph (or a font the browser does not have).
+#    Italic, Bold Italic), plus the math faces. A template.json "fonts" array
+#    (from "Noto Sans", "Libertinus Serif", "New Computer Modern", "DejaVu Sans
+#    Mono") widens that to the faces of the listed families. Typst does not warn
+#    when a glyph is missing from the chosen font; it falls back to another
+#    font instead, so any other font in the PDF means a missing glyph (or a
+#    font the browser does not have).
 # 5. No template (nor _shared) imports a package ("@preview/..." or any "@namespace/").
 #
 # Exits non-zero if anything fails. Set CHECK_OUT=<dir> to keep the PDFs.
@@ -66,26 +70,45 @@ compile() {
   return 0
 }
 
-# check_fonts <pdf> <label>: every font embedded in the PDF is a New Computer
-# Modern text face. PDF font names look like "ABCDEF+NewCM10-Bold", the
-# composite font adding "-Identity-H".
+# font_regex <family>...: the PDF font name alternatives for the given
+# families, in the form used inside check_fonts' pattern.
+font_regex() {
+  local f out="NewCMMath-(Regular|Book)"
+  for f in "$@"; do
+    case "$f" in
+      "New Computer Modern") out="$out|NewCM10-(Regular|Bold|Italic|BoldItalic)" ;;
+      "Noto Sans") out="$out|NotoSans-(Regular|Bold|Italic|BoldItalic)" ;;
+      "Libertinus Serif") out="$out|LibertinusSerif-(Regular|Bold|Italic|BoldItalic)" ;;
+      "DejaVu Sans Mono") out="$out|DejaVuSansMono(-Bold|-Oblique|-BoldOblique)?" ;;
+    esac
+  done
+  printf '%s' "$out"
+}
+
+# check_fonts <pdf> <label> [<alternatives>]: every font embedded in the PDF is
+# an allowed face. Without <alternatives> only New Computer Modern text faces
+# (and the math faces) are allowed. PDF font names look like
+# "ABCDEF+NewCM10-Bold", the composite font adding "-Identity-H".
 check_fonts() {
-  local pdf="$1" label="$2" fonts other
+  local pdf="$1" label="$2" allowed="${3:-}" fonts other
   fonts="$(LC_ALL=C grep -a -o '/BaseFont */[A-Za-z0-9+_-]*' "$pdf" | sed 's|^/BaseFont */||' | sort -u)"
   if [ -z "$fonts" ]; then
     fail "$label: no fonts found in the PDF"
     return
   fi
-  other="$(grep -Ev '^[A-Z]{6}\+NewCM10-(Regular|Bold|Italic|BoldItalic)(-Identity-H)?$' <<<"$fonts" || true)"
+  if [ -z "$allowed" ]; then
+    allowed="NewCM10-(Regular|Bold|Italic|BoldItalic)"
+  fi
+  other="$(grep -Ev "^[A-Z]{6}\+($allowed)(-Identity-H)?\$" <<<"$fonts" || true)"
   if [ -n "$other" ]; then
-    fail "$label: uses fonts other than New Computer Modern (a glyph is missing from it, or another font is named):"
+    fail "$label: uses fonts outside the allowed set (a glyph is missing from the font, or another font is named):"
     printf '  %s\n' $other >&2
   fi
 }
 
 # 1. Shared helper copies.
 if ! bash "$templates_dir/sync-lib.sh" --check; then
-  fail "lib.typ copies differ from templates/_shared/lib.typ"
+  fail "lib.typ copies differ from templates/_shared/lib.typ, or a template has one it does not import"
 fi
 
 # 2. Helper tests (the file also renders the drawn marks, so its fonts are
@@ -108,8 +131,9 @@ for json in "$templates_dir"/*/template.json; do
   case "$slug" in _*) continue ;; esac
   count=$((count + 1))
 
-  # Validate template.json; prints the main file name on success.
-  main_file="$(node -e '
+  # Validate template.json; prints the main file name on success, then the
+  # "fonts" families (one per line) when the template lists any.
+  validated="$(node -e '
     const fs = require("fs");
     const file = process.argv[1];
     const errors = [];
@@ -117,19 +141,34 @@ for json in "$templates_dir"/*/template.json; do
     try { t = JSON.parse(fs.readFileSync(file, "utf8")); }
     catch (e) { console.error("invalid JSON: " + e.message); process.exit(1); }
     if (typeof t.name !== "string" || t.name.trim() === "") errors.push("name must be a non-empty string");
-    if (!["accounting", "legal", "internal"].includes(t.category)) errors.push("category must be accounting, legal or internal");
+    if (!["accounting", "legal", "internal", "personal"].includes(t.category)) errors.push("category must be accounting, legal, internal or personal");
     if (typeof t.description !== "string" || t.description.trim() === "") errors.push("description must be a non-empty string");
     else if ([...t.description].length > 90) errors.push("description is " + [...t.description].length + " characters (max 90)");
     if (typeof t.order !== "number" || !Number.isFinite(t.order)) errors.push("order must be a number");
     if (typeof t.updated !== "string" || !/^\d{4}-(0[1-9]|1[0-2])$/.test(t.updated)) errors.push("updated must be YYYY-MM");
     if (t.mainFile !== undefined && (typeof t.mainFile !== "string" || t.mainFile === "")) errors.push("mainFile must be a non-empty string when set");
+    if (t.fonts !== undefined) {
+      const allowed = ["Noto Sans", "Libertinus Serif", "New Computer Modern", "DejaVu Sans Mono"];
+      if (!Array.isArray(t.fonts) || t.fonts.length === 0) errors.push("fonts must be a non-empty array when set");
+      else {
+        for (const f of t.fonts) if (!allowed.includes(f)) errors.push("fonts: " + JSON.stringify(f) + " is not one of " + allowed.join(", "));
+        if (new Set(t.fonts).size !== t.fonts.length) errors.push("fonts must not repeat a family");
+      }
+    }
     if (errors.length) { console.error(errors.join("\n")); process.exit(1); }
-    process.stdout.write(t.mainFile || "main.typ");
+    process.stdout.write([t.mainFile || "main.typ", ...(t.fonts || [])].join("\n"));
   ' "$json" 2>&1)"
   if [ $? -ne 0 ]; then
     fail "templates/$slug/template.json:"
-    printf '%s\n' "$main_file" | sed 's/^/  /' >&2
+    printf '%s\n' "$validated" | sed 's/^/  /' >&2
     continue
+  fi
+  main_file="$(head -n 1 <<<"$validated")"
+  font_alternatives=""
+  if [ "$(wc -l <<<"$validated")" -gt 1 ]; then
+    families=()
+    while IFS= read -r family; do families+=("$family"); done < <(tail -n +2 <<<"$validated")
+    font_alternatives="$(font_regex "${families[@]}")"
   fi
 
   if [ ! -f "$dir/$main_file" ]; then
@@ -145,7 +184,7 @@ for json in "$templates_dir"/*/template.json; do
   pdf="$out_dir/$slug.pdf"
   if compile "$dir" "$dir/$main_file" "$pdf"; then
     before=$failures
-    check_fonts "$pdf" "templates/$slug"
+    check_fonts "$pdf" "templates/$slug" "$font_alternatives"
     [ $failures -eq $before ] && echo "ok   $slug"
   fi
 done
