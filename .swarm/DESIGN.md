@@ -210,3 +210,56 @@ Decision:
    `jump_from_cursor` is never freed (pass only project paths); build.sh's lock is a best-effort
    mkdir lock (races only if a build is SIGKILLed while others wait).
 Applies to: J-6, later app leaves
+
+## D-013: CI release workflow, pin file and fetch script (refines D-008)
+Decision:
+1. Workflow `.github/workflows/typst-compiler-wasm.yml`, name `Typst compiler wasm`. Triggers:
+   `pull_request` with `paths: [wasm/typst-ts-compiler/**, .github/workflows/typst-compiler-wasm.yml]`
+   (build + test only), `workflow_dispatch` with a boolean input `publish` (default `false`), and
+   `push: tags: ['typst-ts-compiler-*']`. A release is created ONLY by a tag push or by a manual run
+   with `publish: true`. Top-level `permissions: contents: read`; the publish job alone gets
+   `contents: write`. Style as `.github/workflows/ci.yml`: `ubuntu-24.04`, actions pinned by full SHA
+   with a `# vX` comment (reuse ci.yml's checkout/pnpm/setup-node pins), `persist-credentials: false`,
+   `defaults.run.shell: bash`. No cache action (release builds are rare; keep the pinned surface small).
+2. Job `build` (timeout 120 min): checkout; pnpm + Node 22 + `pnpm install --frozen-lockfile`;
+   `rustup target add wasm32-unknown-unknown --toolchain 1.89`; `cargo install wasm-pack --locked
+   --version 0.15.1`; `TYPST_TS_DIR=$RUNNER_TEMP/typst.ts bash wasm/typst-ts-compiler/build.sh`;
+   `node wasm/typst-ts-compiler/smoke.mjs`; `node --test wasm/typst-ts-compiler/test/*.test.mjs`;
+   then `bash wasm/typst-ts-compiler/pack.sh` which writes `$RUNNER_TEMP/release/<asset>` and
+   `<asset>.sha256` and prints `tag=…`, `asset=…`, `sha256=…` (also appended to `$GITHUB_STEP_SUMMARY`
+   as the exact RELEASE lines to commit); upload `$RUNNER_TEMP/release/` with actions/upload-artifact
+   (pinned SHA).
+3. Job `publish` (needs build; `if: startsWith(github.ref, 'refs/tags/typst-ts-compiler-') || (github.event_name == 'workflow_dispatch' && inputs.publish)`):
+   download the artifact; when triggered by a tag, fail unless the tag equals the computed `tag`;
+   `gh release create "$tag" <asset> <asset>.sha256 --repo "$GITHUB_REPOSITORY" --title "$tag"
+   --notes "<BUILD_INFO.json contents>"` with `GH_TOKEN: ${{ github.token }}`; if the release already
+   exists, fail (never overwrite an asset).
+4. Names: `patch12` = first 12 hex of sha256(jump.patch). `tag` = `typst-ts-compiler-<patch12>`,
+   `asset` = `typst-ts-web-compiler-<patch12>.tar.gz` (gzip tarball whose single top directory is
+   `typst-ts-web-compiler/`, the contents of `wasm/dist/typst-ts-web-compiler/`).
+5. Pin file `wasm/typst-ts-compiler/RELEASE` (shell-sourceable `key=value` lines): `tag=`, `asset=`,
+   `url=https://github.com/mal1keth/typst-editor/releases/download/<tag>/<asset>`, `sha256=`.
+   Until the owner publishes the first release, `sha256=` is empty (pending).
+6. `wasm/typst-ts-compiler/fetch.sh` (bash, `set -euo pipefail`), env: `RELEASE_FILE` (default the pin
+   file), `OUT_DIR` (default `<repo>/wasm/dist/typst-ts-web-compiler`), `TYPST_COMPILER_URL` (override of
+   `url`, for tests; `file://` allowed). Steps: source the pin; exit 2 with `fetch.sh: no published
+   release pinned (sha256 empty); build it with wasm/typst-ts-compiler/build.sh` when `sha256` is empty;
+   exit 2 if `tag` ≠ `typst-ts-compiler-<patch12 of the current jump.patch>` (pin is for another patch);
+   download with `curl -fsSL` to a temp file; verify sha256 (`shasum -a 256` or `sha256sum`), exit 1 on
+   mismatch; extract to a temp dir; check `BUILD_INFO.json`'s `patchSha256` equals the current patch's
+   full sha256, exit 1 otherwise; replace `OUT_DIR` atomically (same path rules as build.sh: absolute,
+   no trailing slash, never `/` or `$HOME`); print `fetched: <OUT_DIR> (<tag>)`.
+7. `pack.sh` lives next to build.sh, reads `wasm/dist/typst-ts-web-compiler` (or `OUT_DIR`) and
+   `PACK_DIR` (default `$RUNNER_TEMP/release`, falling back to a `mktemp -d` when unset).
+Applies to: J-7
+
+## D-014: build.sh path guards are a sourced library
+Decision: The path normalisation and refusal logic moves from build.sh into
+`wasm/typst-ts-compiler/lib/paths.sh`, sourced by build.sh and fetch.sh. Functions:
+`abs_path <path>` (absolute, trailing slashes stripped, relative to `$PWD`; prints the result) and
+`refuse_dangerous <name> <abs-path>` (exits/returns 1 with `<script>: refusing <name>=<path>` on stderr
+when the path is `/` or equals `$HOME` after normalisation). Tested in isolation: the tests call these
+functions with literal strings and never run a build or delete anything; one end-to-end test runs
+build.sh with `HOME` and `OUT_DIR` both set to the same fresh temp directory and expects exit 1 with the
+refusal message before any clone, lock or build.
+Applies to: J-8, J-7 (fetch.sh sources it)

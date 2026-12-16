@@ -171,6 +171,63 @@
       ],
       "acceptance": "bash .swarm/heavy.sh bash wasm/typst-ts-compiler/build.sh && node wasm/typst-ts-compiler/smoke.mjs && node --test wasm/typst-ts-compiler/test/*.test.mjs",
       "spec": "SEE .swarm/specs/J-6.md"
+    },
+    {
+      "id": "J-8",
+      "title": "Move build.sh path guards into lib/paths.sh; test them safely",
+      "kind": "fix",
+      "tier": "std",
+      "risk": "normal",
+      "owns": [
+        "wasm/typst-ts-compiler/lib/paths.sh",
+        "wasm/typst-ts-compiler/build.sh",
+        "wasm/typst-ts-compiler/test/build-guards.test.mjs"
+      ],
+      "reads": [
+        "wasm/typst-ts-compiler/build.sh"
+      ],
+      "decisions": [
+        "D-001",
+        "D-014"
+      ],
+      "depends_on": [
+        "J-6"
+      ],
+      "acceptance": "node --test wasm/typst-ts-compiler/test/build-guards.test.mjs && bash -n wasm/typst-ts-compiler/build.sh && bash -n wasm/typst-ts-compiler/lib/paths.sh && bash .swarm/heavy.sh bash wasm/typst-ts-compiler/build.sh && node --test wasm/typst-ts-compiler/test/*.test.mjs",
+      "spec": "SEE .swarm/specs/J-8.md"
+    },
+    {
+      "id": "J-7",
+      "title": "CI release workflow, pack.sh, fetch.sh, RELEASE pin, README",
+      "kind": "impl",
+      "tier": "std",
+      "risk": "high",
+      "owns": [
+        ".github/workflows/typst-compiler-wasm.yml",
+        "wasm/typst-ts-compiler/pack.sh",
+        "wasm/typst-ts-compiler/fetch.sh",
+        "wasm/typst-ts-compiler/RELEASE",
+        "wasm/typst-ts-compiler/test/fetch.test.mjs",
+        "wasm/typst-ts-compiler/README.md"
+      ],
+      "reads": [
+        ".github/workflows/ci.yml",
+        "wasm/typst-ts-compiler/build.sh",
+        "wasm/typst-ts-compiler/lib/paths.sh",
+        "wasm/typst-ts-compiler/README.md"
+      ],
+      "decisions": [
+        "D-001",
+        "D-008",
+        "D-011",
+        "D-013",
+        "D-014"
+      ],
+      "depends_on": [
+        "J-8"
+      ],
+      "acceptance": "actionlint .github/workflows/typst-compiler-wasm.yml && bash -n wasm/typst-ts-compiler/pack.sh && bash -n wasm/typst-ts-compiler/fetch.sh && bash .swarm/heavy.sh bash wasm/typst-ts-compiler/build.sh && node --test wasm/typst-ts-compiler/test/*.test.mjs",
+      "spec": "SEE .swarm/specs/J-7.md"
     }
   ]
 }
