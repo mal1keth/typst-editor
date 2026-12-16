@@ -520,3 +520,8 @@ Applies to: W-6
    events off). A `position` jump from D-026.2 uses the same prop.
 4. The marker and the editor target highlight look exactly as `specs/W-marker.md` says (Fable's design).
 Applies to: W-5, W-4 (editor highlight)
+
+## D-029: D-025 tie rule
+Decision: when a position satisfies both "≤ P" and "≥ len(from) − S" (a pure insertion exactly at it),
+the first rule wins: it maps 1:1 (stays before the inserted text). Rules are applied in D-025's order.
+Applies to: W-3
