@@ -37,3 +37,5 @@
 - Each worktree builds into its own rust-server/target (D-042); the first build in a new worktree
   cleans this crate from a cloned cache, so it compiles the crate once (deps stay cached).
 - Parity against Rust: `bash .swarm/cargo.sh both` (or `build`) first, then `cd tests/parity && PARITY_TARGET=rust pnpm exec vitest run <files>`.
+- Disk is tight (D-044): when your leaf is done, `rm -rf rust-server/target/debug/incremental` in your
+  worktree; never copy target dirs; the planner deletes your target dir after the merge.

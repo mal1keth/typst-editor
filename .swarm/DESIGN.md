@@ -507,3 +507,13 @@ project's guard; never hold the DB mutex while acquiring a project guard.
 Why: data-safety review of R-08/R-13 — Node's single-threaded check-then-write had no await in
 between; Rust's spawn_blocking split made the guest caps bypassable by parallel requests.
 Applies to: F-R05, F-R06, the WebSocket wave
+
+## D-044: Disk hygiene for Rust builds
+Decision: (1) After a leaf's branch is merged, the planner deletes that worker's
+`rust-server/target`. (2) `rust-server/Cargo.toml` builds the crate itself with
+`[profile.dev] debug = "line-tables-only"` and `incremental = false`, while
+`[profile.dev.package."*"]` keeps `opt-level = 2` and `debug = true` for dependencies, so the
+shared dependency cache stays valid (leaf F-R08). (3) At most three Rust builds exist at once.
+Why: per-worktree targets (D-042) grew to ~3 GB of the crate's own debug artifacts each and filled the
+Mac's disk (2026-12-17), stopping every session's tools.
+Applies to: every Rust leaf and merge
