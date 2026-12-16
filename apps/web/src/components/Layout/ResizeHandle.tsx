@@ -23,20 +23,21 @@ export function ResizeHandle({ orientation, label, hidden = false, variant = "li
     return (
       <PanelResizeHandle
         aria-label={label}
-        hitAreaMargins={{ coarse: 15, fine: 5.5 }}
+        hitAreaMargins={{ coarse: 15, fine: 2 }}
         disabled={hidden}
         className={cx(
-          "group relative shrink-0 bg-transparent",
+          "group shrink-0 bg-transparent focus-visible:outline-hidden",
+          hidden ? "hidden" : "flex items-center justify-center",
           vertical ? "w-2" : "h-2",
-          hidden && "hidden",
         )}
       >
-        <div
-          aria-hidden
+        <span
+          aria-hidden="true"
           className={cx(
-            "absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 rounded-full bg-transparent",
-            vertical ? "h-8 w-0.5" : "h-0.5 w-8",
-            "group-data-[resize-handle-state=hover]:bg-control group-data-[resize-handle-state=drag]:bg-accent group-focus-visible:bg-accent",
+            "rounded-full bg-hairline group-data-[resize-handle-state=hover]:bg-control group-data-[resize-handle-state=drag]:bg-accent group-focus-visible:bg-accent",
+            vertical
+              ? "h-8 w-0.5 group-focus-visible:h-12 group-focus-visible:w-1"
+              : "h-0.5 w-8 group-focus-visible:h-1 group-focus-visible:w-12",
           )}
         />
       </PanelResizeHandle>

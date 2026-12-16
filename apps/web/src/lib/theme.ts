@@ -25,7 +25,7 @@ const STORAGE_KEY = "theme";
 const PALETTE_KEY = "palette";
 const THEME_COLOR: Record<PaletteChoice, Record<ResolvedTheme, string>> = {
   paper: { light: "#f6f3ee", dark: "#1b1814" },
-  slate: { light: "#eef0f3", dark: "#16191d" },
+  slate: { light: "#eef0f3", dark: "#14181d" },
 };
 const DARK_QUERY = "(prefers-color-scheme: dark)";
 

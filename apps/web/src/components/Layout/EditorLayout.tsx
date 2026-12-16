@@ -772,8 +772,8 @@ export function EditorLayout({
             </Panel>
           </>
         ) : (
-          <Panel id="editor" order={2} defaultSize={mainSize}>
-            <div className="flex h-full items-center justify-center bg-surface text-[13px] text-subtle">
+          <Panel id="editor" order={2} defaultSize={mainSize} className="p-2">
+            <div className="flex h-full items-center justify-center rounded-card border border-hairline bg-surface text-[13px] text-subtle">
               Select a file to edit
             </div>
           </Panel>
