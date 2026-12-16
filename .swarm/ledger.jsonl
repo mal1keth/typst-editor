@@ -85,3 +85,7 @@
 {"leaf": "R-15", "attempt": 1, "model": "sonnet", "status": "done", "wave": "R8", "note": "templates all pass except 1 toggle test (R-16); report needed a nudge"}
 {"leaf": "F-R07", "attempt": 1, "model": "sonnet", "status": "done", "wave": "R-fix", "note": "copy tests need R-15 in base"}
 {"merge": "R-13+F-R04", "integration_sha": "064572f", "note": "35 files 423/423 vs Rust (security/auth/guests/projects/share/history/github/compat)"}
+{"leaf": "F-R05", "attempt": 1, "model": "sonnet", "status": "done", "wave": "R-fix", "note": "concurrency tests verified to fail without the fix"}
+{"leaf": "R-16", "attempt": 1, "model": "sonnet", "status": "done", "wave": "R9", "note": "18 files 141/141 vs Rust incl. harness"}
+{"leaf": "R-17", "attempt": 1, "model": "sonnet", "status": "done", "wave": "R9", "note": "serving all pass; 1 harness test needs R-16 in base"}
+{"merge": "R-15+F-R07", "integration_sha": "ce78dea", "note": "472/473 vs Rust across 43 files"}
