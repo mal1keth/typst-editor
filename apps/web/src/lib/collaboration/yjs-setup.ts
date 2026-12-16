@@ -583,7 +583,8 @@ export function setupCollaboration(
     const oldDoc = state.doc;
     const tabText = state.ytext.toString();
     const doc = new Y.Doc();
-    Y.applyUpdate(doc, update);
+    // Every update that came from the server is applied with REMOTE_ORIGIN.
+    Y.applyUpdate(doc, update, REMOTE_ORIGIN);
     const ytext = doc.getText("content");
     const serverText = ytext.toString();
     const unsaved = localSeq > confirmedSeq;
@@ -679,7 +680,12 @@ export function setupCollaboration(
           let replacedWith: string | null = null;
           if (merge) {
             const before = state.ytext.toString();
-            Y.applyUpdate(state.doc, update, REMOTE_ORIGIN);
+            // Yjs integrates the update before calling observers and rethrows their errors afterwards, so the handling below must still run.
+            try {
+              Y.applyUpdate(state.doc, update, REMOTE_ORIGIN);
+            } catch (e) {
+              console.error(e);
+            }
             const merged = state.ytext.toString();
             // Edits made elsewhere while this tab was away. The merge keeps
             // this tab's own, so the editor can take the result.
@@ -762,7 +768,11 @@ export function setupCollaboration(
             // would have been refused), so it applies after (`restored`).
             heldUpdates.push(update);
           } else {
-            Y.applyUpdate(state.doc, update, REMOTE_ORIGIN);
+            try {
+              Y.applyUpdate(state.doc, update, REMOTE_ORIGIN);
+            } catch (e) {
+              console.error(e);
+            }
             ui.onRemoteUpdate(state.ytext.toString());
           }
         } else if (msg.type === "restored") {
@@ -773,7 +783,13 @@ export function setupCollaboration(
           deliveredSeq = Math.max(deliveredSeq, restoreSeq);
           refusals = 0;
           closesInARow = 0;
-          for (const update of heldUpdates.splice(0)) Y.applyUpdate(state.doc, update, REMOTE_ORIGIN);
+          for (const update of heldUpdates.splice(0)) {
+            try {
+              Y.applyUpdate(state.doc, update, REMOTE_ORIGIN);
+            } catch (e) {
+              console.error(e);
+            }
+          }
           if (localSeq > restoreSeq) scheduleSend();
           ui.onRemoteUpdate(state.ytext.toString());
           // It overwrote text this tab had not seen; the server put that
@@ -796,7 +812,8 @@ export function setupCollaboration(
           ui.onConnectionChange(state.connected, users.length);
           ui.onPresenceChange?.(users);
         }
-      } catch {
+      } catch (e) {
+        console.error(e);
         // Ignore malformed messages
       }
     };

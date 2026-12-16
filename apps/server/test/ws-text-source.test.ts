@@ -48,12 +48,18 @@ interface ClientModule {
     initialContent: string,
     onRemoteUpdate: (content: string) => void,
     onConnectionChange: (connected: boolean, peerCount: number) => void,
+    onPresenceChange?: undefined,
+    shareToken?: undefined,
+    onTooLarge?: undefined,
+    onReplaced?: undefined,
+    onRestoredOver?: () => void,
   ): ClientCollab;
   applyLocalChange(state: ClientCollab, changes: unknown): void;
   whenSaved(state: ClientCollab, timeoutMs: number): Promise<boolean>;
   hasUnsavedChanges(state: ClientCollab): boolean;
   anyUnsavedChanges(): boolean;
   textSource(state: ClientCollab): TextSource;
+  collaborationSaves(state: ClientCollab | null): boolean;
 }
 
 // A computed path, so that the server's type-check (rootDir apps/server, no
@@ -67,6 +73,7 @@ let ownerCookie: string;
 
 interface ClientMessage {
   type: string;
+  replaced?: boolean;
   data?: number[];
   seq?: number;
 }
@@ -76,6 +83,8 @@ class TestSocket extends WsWebSocket {
   readonly sent: ClientMessage[] = [];
   /** "handled:<type>", in the order the client handled them. */
   readonly log: string[] = [];
+  /** The server's messages, as the client received them. */
+  readonly received: ClientMessage[] = [];
 
   constructor(url: string) {
     super(url, { headers: { Cookie: ownerCookie } });
@@ -87,7 +96,9 @@ class TestSocket extends WsWebSocket {
           this,
           handler &&
             ((event: { data: unknown }) => {
-              this.log.push(`handled:${JSON.parse(String(event.data)).type}`);
+              const msg = JSON.parse(String(event.data));
+              this.received.push(msg);
+              this.log.push(`handled:${msg.type}`);
               handler.call(this, event);
             }),
         );
@@ -103,8 +114,8 @@ class TestSocket extends WsWebSocket {
 
 const clients: ClientCollab[] = [];
 
-function openClient(projectId: string): ClientCollab {
-  const collab = client.setupCollaboration(projectId, FILE, "", () => {}, () => {});
+function openClient(projectId: string, onRemoteUpdate: (content: string) => void = () => {}): ClientCollab {
+  const collab = client.setupCollaboration(projectId, FILE, "", onRemoteUpdate, () => {});
   clients.push(collab);
   return collab;
 }
@@ -224,6 +235,8 @@ describe("textSource and local changes counted from the doc", () => {
       RECONNECT_WAIT_MS,
     );
     expect(client.hasUnsavedChanges(a)).toBe(false);
+    // Besides its restore, the rebuilt tab sent no update of its own.
+    expect(updatesSent(a.ws!)).toHaveLength(1);
   });
 
   it("c. a write into the Y.Text with a custom origin reaches the disk", async () => {
@@ -327,5 +340,79 @@ describe("textSource and local changes counted from the doc", () => {
     await until(() => updatesSent(a.ws!).length === 2, "second update");
     const [first, second] = updatesSent(a.ws!);
     expect(second.seq! - first.seq!).toBe(1);
+  });
+
+  it("j. an observer that throws does not stop a sync", async () => {
+    const projectId = await createProject(ownerId, { [FILE]: INITIAL });
+    await startServer(0, FAST);
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const a = openClient(projectId);
+    a.ytext.observe(() => {
+      throw new Error("boom");
+    });
+    const listener = vi.fn();
+    client.textSource(a).onSync(listener);
+    await until(() => synced(a), "first sync");
+    expect(client.collaborationSaves(a)).toBe(true);
+    expect(client.textSource(a).synced()).toBe(true);
+    expect(listener).toHaveBeenCalled();
+    const b = openClient(projectId);
+    await until(() => synced(b), "B sync");
+    type(b, 11, "!");
+    await until(() => a.ytext.toString() === "Hello world!", "A shows B's edit");
+  });
+
+  it("k. the same observer during an update message", async () => {
+    const projectId = await createProject(ownerId, { [FILE]: INITIAL });
+    await startServer(0, FAST);
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const remote: string[] = [];
+    const a = openClient(projectId, (content) => remote.push(content));
+    await until(() => synced(a), "A sync");
+    a.ytext.observe(() => {
+      throw new Error("boom");
+    });
+    const b = openClient(projectId);
+    await until(() => synced(b), "B sync");
+    type(b, 11, "!");
+    await until(() => a.ytext.toString() === "Hello world!", "A shows B's edit");
+    await until(() => remote.includes("Hello world!"), "onRemoteUpdate called");
+  });
+
+  it("l. a CRLF file is normalised to \\n and saved without \\r", async () => {
+    const projectId = await createProject(ownerId, { [FILE]: "l1\r\nl2\r\n" });
+    await startServer(0, FAST);
+    const a = openClient(projectId);
+    await until(() => synced(a), "first sync");
+    expect(a.ytext.toString()).toBe("l1\nl2\n");
+    type(a, 6, "l3\n");
+    expect(await client.whenSaved(a, 5000)).toBe(true);
+    expect(disk(projectId)).toBe("l1\nl2\nl3\n");
+  });
+
+  it("m. a CRLF file with an unsaved edit restores without 'replaced' after a crash", async () => {
+    const projectId = await createProject(ownerId, { [FILE]: "a\r\nb\r\n" });
+    const r = await startServer(0, SLOW);
+    const restoredOver = vi.fn();
+    const a = client.setupCollaboration(
+      projectId, FILE, "", () => {}, () => {}, undefined, undefined, undefined, undefined, restoredOver,
+    );
+    clients.push(a);
+    await until(() => synced(a), "first sync");
+    expect(a.ytext.toString()).toBe("a\nb\n");
+    type(a, 4, "c");
+    await until(() => a.ws!.sent.some((m) => m.type === "update"), "edit sent");
+    await sleep(100);
+
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    const before = a.ws;
+    await crash(r);
+    await startServer(r.port, FAST);
+    await until(() => a.ws !== before && !!a.ws && a.ws.log.includes("handled:restored"), "restored", RECONNECT_WAIT_MS);
+    const restored = a.ws!.received.find((m) => m.type === "restored");
+    expect(restored?.replaced ?? false).toBe(false);
+    expect(restoredOver).not.toHaveBeenCalled();
+    expect(await client.whenSaved(a, 5000)).toBe(true);
+    expect(disk(projectId)).toBe("a\nb\nc");
   });
 });
