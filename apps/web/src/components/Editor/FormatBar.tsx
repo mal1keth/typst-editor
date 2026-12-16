@@ -22,6 +22,7 @@ import {
   type FormatFn,
   type TypstColour,
 } from "./formatCommands";
+import { isRefusal } from "./formatResult";
 import { cx } from "@/components/ui/cx";
 
 const IS_MAC = typeof navigator !== "undefined" && navigator.platform.includes("Mac");
@@ -252,7 +253,8 @@ export function FormatBar({ getView }: { getView: () => EditorView | null }) {
     (fn: FormatFn) =>
       withView((v) => {
         const spec = fn(v.state);
-        if (spec) v.dispatch(spec);
+        // SWARM-PATCH(V-02): commands now return FormatResult; dispatch only specs (V-04 adds the refusal UI).
+        if (spec && !isRefusal(spec)) v.dispatch(spec);
       }),
     [withView],
   );

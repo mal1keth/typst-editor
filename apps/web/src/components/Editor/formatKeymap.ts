@@ -1,11 +1,13 @@
 import type { KeyBinding } from "@codemirror/view";
 import type { EditorView } from "@codemirror/view";
 import { bold, italic, underline, setHeading, type FormatFn } from "./formatCommands";
+import { isRefusal } from "./formatResult";
 
 function run(fn: FormatFn) {
   return (view: EditorView): boolean => {
     const spec = fn(view.state);
-    if (spec) view.dispatch(spec);
+    // SWARM-PATCH(V-02): commands now return FormatResult; dispatch only specs (V-04 adds the refusal UI).
+    if (spec && !isRefusal(spec)) view.dispatch(spec);
     return true;
   };
 }

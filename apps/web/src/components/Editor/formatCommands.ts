@@ -1,18 +1,32 @@
 import { isolateHistory } from "@codemirror/commands";
 import { EditorSelection } from "@codemirror/state";
-import type { ChangeSpec, EditorState, SelectionRange, Text, TransactionSpec } from "@codemirror/state";
+import type { ChangeSet, EditorState, SelectionRange, Text, TransactionSpec } from "@codemirror/state";
+import type { FormatRefusal, FormatResult } from "./formatResult";
+import { validateEdit } from "./formatValidate";
+import type { EditPart, EditSpan, Expectation, LineKind, TargetLine } from "./formatValidate";
+import { parseTypst } from "./typstSyntax";
+import type { TNode } from "./typstSyntax";
 
-export type FormatFn = (state: EditorState) => TransactionSpec | null;
+/**
+ * Format commands (D-040): every command builds candidate edits, validates
+ * each against the real Typst syntax tree (D-041, formatValidate.ts),
+ * dispatches the first valid one, and otherwise returns a refusal (D-039).
+ */
+
+export type FormatFn = (state: EditorState) => FormatResult;
 export type TypstColour = "red" | "orange" | "green" | "blue" | "purple" | "gray";
 
 export const TYPST_COLOURS: readonly TypstColour[] = ["red", "orange", "green", "blue", "purple", "gray"];
 
 const WORD_CHAR = /[\p{L}\p{M}\p{N}]/u;
-const MARKERS = ["*", "_", "$", "`"];
 
 /** D-002 metadata, shared by every non-null spec. */
 function meta(): Pick<TransactionSpec, "userEvent" | "annotations" | "scrollIntoView"> {
   return { userEvent: "input.format", annotations: isolateHistory.of("full"), scrollIntoView: true };
+}
+
+function refusal(reason: string): FormatRefusal {
+  return { refused: true, reason };
 }
 
 function charBefore(doc: Text, pos: number): string {
@@ -37,7 +51,7 @@ function isWord(ch: string): boolean {
 }
 
 function isJoiner(ch: string): boolean {
-  return ch === "'" || ch === "\u2019" || ch === "_";
+  return ch === "'" || ch === "’" || ch === "_";
 }
 
 /** D-033(a): is the char just before pos a word char? */
@@ -54,7 +68,7 @@ function wordAfter(doc: Text, pos: number): boolean {
   return isWord(ch);
 }
 
-/** The maximal run of word chars touching pos, or null. */
+/** The maximal run of word chars touching pos, or null (D-003 rule 2). */
 function wordAround(doc: Text, pos: number): { from: number; to: number } | null {
   if (!wordBefore(doc, pos) && !wordAfter(doc, pos)) return null;
   let from = pos;
@@ -69,253 +83,378 @@ function dirRange(like: SelectionRange, a: number, b: number): SelectionRange {
   return like.anchor > like.head ? EditorSelection.range(b, a) : EditorSelection.range(a, b);
 }
 
-function bracketsBalance(text: string): boolean {
-  let depth = 0;
-  for (const ch of text) {
-    if (ch === "[") depth += 1;
-    else if (ch === "]") {
-      depth -= 1;
-      if (depth < 0) return false;
-    }
+/** Maps a range through cs: lower edge forward, upper edge backward, direction kept. */
+function mapRange(range: SelectionRange, cs: ChangeSet): SelectionRange {
+  if (range.empty) return EditorSelection.cursor(cs.mapPos(range.from, 1));
+  const lo = cs.mapPos(range.from, 1);
+  const hi = Math.max(lo, cs.mapPos(range.to, -1));
+  return dirRange(range, lo, hi);
+}
+
+// ---------------------------------------------------------------- candidates
+
+interface Change {
+  from: number;
+  to: number;
+  insert: string;
+}
+
+/** One candidate edit for one range, in the coordinates of the original doc. */
+interface Edit {
+  changes: Change[];
+  /** The edit's span in the original doc. */
+  from: number;
+  to: number;
+  expect(span: EditSpan): Expectation;
+  select(cs: ChangeSet, span: EditSpan): SelectionRange;
+}
+
+type Outcome = { type: "none" } | { type: "refuse"; reason: string } | { type: "edit"; edit: Edit };
+
+function buildParts(cs: ChangeSet, edits: Edit[]): { parts: EditPart[]; spans: EditSpan[] } {
+  const spans = edits.map((e) => ({
+    beforeFrom: e.from,
+    beforeTo: e.to,
+    afterFrom: cs.mapPos(e.from, -1),
+    afterTo: cs.mapPos(e.to, 1),
+  }));
+  return { parts: edits.map((e, i) => ({ span: spans[i]!, expect: e.expect(spans[i]!) })), spans };
+}
+
+function changeSetOf(state: EditorState, edits: Edit[]): ChangeSet {
+  const all = edits.flatMap((e) => e.changes).sort((a, b) => a.from - b.from || a.to - b.to);
+  return state.changes(all);
+}
+
+/** D-041 on a set of edits applied together. */
+function check(state: EditorState, edits: Edit[]): { ok: true } | { ok: false; reason: string } {
+  const cs = changeSetOf(state, edits);
+  const before = state.doc.toString();
+  const after = cs.apply(state.doc).toString();
+  return validateEdit(before, after, { parts: buildParts(cs, edits).parts });
+}
+
+/** D-040: the first valid candidate, or a refusal. */
+function firstValid(state: EditorState, candidates: Edit[]): Outcome {
+  let reason = "no candidate";
+  for (const c of candidates) {
+    const v = check(state, [c]);
+    if (v.ok) return { type: "edit", edit: c };
+    reason = v.reason;
   }
-  return depth === 0;
+  return { type: "refuse", reason };
 }
 
-/** D-030(b): may the markers around/inside `inner` be unwrapped? */
-function innerOk(open: string, close: string, inner: string): boolean {
-  return open === close ? !inner.includes(open) : bracketsBalance(inner);
-}
-
-const BEFORE_OK = new Set(["(", "[", "{", '"', "'", "\u201c", "\u2018"]);
-const AFTER_OK = new Set([".", ",", ";", ":", "!", "?", ")", "]", "}", '"', "'", "\u201d", "\u2019"]);
-
-/** D-003 rule 1(a) with D-030(b) and D-033(e) conditions. */
-function canUnwrapOutside(doc: Text, from: number, to: number, open: string, close: string): boolean {
-  if (doc.sliceString(Math.max(0, from - open.length), from) !== open) return false;
-  if (doc.sliceString(to, to + close.length) !== close) return false;
-  if (!innerOk(open, close, doc.sliceString(from, to))) return false;
-  if (open === close) {
-    const b = charBefore(doc, from - open.length);
-    const a = charAfter(doc, to + close.length);
-    if (b !== "" && !/\s/.test(b) && !BEFORE_OK.has(b)) return false;
-    if (a !== "" && !/\s/.test(a) && !AFTER_OK.has(a)) return false;
+/** D-040 point 5: combine every range's edit, validate once, build the spec. */
+function finish(state: EditorState, outcomes: Outcome[]): FormatResult {
+  const refused = outcomes.find((o) => o.type === "refuse");
+  if (refused && refused.type === "refuse") return refusal(refused.reason);
+  const edits = outcomes.flatMap((o) => (o.type === "edit" ? [o.edit] : []));
+  if (edits.length === 0) return null;
+  if (edits.length > 1) {
+    const v = check(state, edits);
+    if (!v.ok) return refusal(v.reason);
   }
-  return true;
-}
-
-function countOf(text: string, ch: string): number {
-  return text.split(ch).length - 1;
-}
-
-/** Number of `ch` not between two base word chars. */
-function freeCount(text: string, ch: string): number {
-  const chars = Array.from(text);
-  let n = 0;
-  chars.forEach((c, i) => {
-    if (c !== ch) return;
-    if (!(isWord(chars[i - 1] ?? "") && isWord(chars[i + 1] ?? ""))) n += 1;
+  const cs = changeSetOf(state, edits);
+  const { spans } = buildParts(cs, edits);
+  let k = 0;
+  const ranges = state.selection.ranges.map((r, i) => {
+    const o = outcomes[i]!;
+    if (o.type !== "edit") return mapRange(r, cs);
+    const span = spans[k++]!;
+    return o.edit.select(cs, span);
   });
-  return n;
+  return {
+    changes: cs,
+    selection: EditorSelection.create(ranges, state.selection.mainIndex),
+    ...meta(),
+  };
 }
 
-/** D-037: odd count of free `*`, free `_`, `$` or `` ` ``. */
-function oddMarkers(text: string): boolean {
-  return (
-    freeCount(text, "*") % 2 === 1 ||
-    freeCount(text, "_") % 2 === 1 ||
-    countOf(text, "$") % 2 === 1 ||
-    countOf(text, "`") % 2 === 1
-  );
+// ---------------------------------------------------------------- tree helpers
+
+function walk(node: TNode, parent: TNode | null, fn: (n: TNode, parent: TNode | null) => void): void {
+  fn(node, parent);
+  for (const c of node.children) walk(c, node, fn);
 }
 
-/** D-033(b): must wrapping doc[from, to) be refused? */
-function refuseWrap(doc: Text, from: number, to: number, open: string, close: string): boolean {
-  const text = doc.sliceString(from, to);
-  const sym = open === close;
-  if (oddMarkers(text)) return true;
-  if (!bracketsBalance(text)) return true;
-  const b = charBefore(doc, from);
-  const a = charAfter(doc, to);
-  if (MARKERS.includes(b) && isWord(charBefore(doc, from - b.length))) return true;
-  if (MARKERS.includes(a) && isWord(charAfter(doc, to + a.length))) return true;
-  if (sym) {
-    if (b === open || a === close) return true;
-    if ((open === "$" || open === "`") && (text.includes(open) || /\n[ \t]*\n/.test(text))) return true;
-  }
-  return false;
+/** A node of a command's own kind (D-040 point 1). */
+interface OwnNode {
+  /** The whole wrapper, including a `;` after a function call's `]`. */
+  outerFrom: number;
+  outerTo: number;
+  /** Ends a selection may have to count as selecting the whole wrapper. */
+  exactEnds: number[];
+  contentFrom: number;
+  contentTo: number;
 }
 
-/** D-033(c): the markers to wrap doc[from, to) with. */
-function wrapMarkers(doc: Text, from: number, to: number, open: string, close: string): [string, string] {
-  if (open !== "*" && open !== "_") return [open, close];
-  const text = doc.sliceString(from, to);
-  const own = open === "*" ? text.includes("*") : freeCount(text, "_") > 0;
-  if (own || /\n[ \t]*\n/.test(text) || isWord(charBefore(doc, from)) || isWord(charAfter(doc, to))) {
-    return open === "*" ? ["#strong[", "]"] : ["#emph[", "]"];
-  }
-  return [open, close];
-}
+type MarkupKind = "Strong" | "Emph" | "Equation" | "Raw";
 
-function wrapRanges(state: EditorState, open: string, close: string): TransactionSpec | null {
-  const doc = state.doc;
-  let changed = false;
-  const spec = state.changeByRange((range) => {
-    const { from, to } = range;
-    const done = <T,>(r: T): T => {
-      changed = true;
-      return r;
-    };
-    if (!range.empty) {
-      if (canUnwrapOutside(doc, from, to, open, close)) {
-        return done({
-          changes: [
-            { from: from - open.length, to: from },
-            { from: to, to: to + close.length },
-          ],
-          range: dirRange(range, from - open.length, to - open.length),
-        });
-      }
-      const text = doc.sliceString(from, to);
-      if (
-        text.length >= open.length + close.length &&
-        text.startsWith(open) &&
-        text.endsWith(close) &&
-        innerOk(open, close, text.slice(open.length, text.length - close.length))
-      ) {
-        return done({
-          changes: [
-            { from, to: from + open.length },
-            { from: to - close.length, to },
-          ],
-          range: dirRange(range, from, to - open.length - close.length),
-        });
-      }
-      if (refuseWrap(doc, from, to, open, close)) return { range };
-      const [o, c] = wrapMarkers(doc, from, to, open, close);
-      return done({
-        changes: [
-          { from, insert: o },
-          { from: to, insert: c },
-        ],
-        range: dirRange(range, from + o.length, to + o.length),
-      });
+function markupNodes(root: TNode, kind: MarkupKind): OwnNode[] {
+  const out: OwnNode[] = [];
+  walk(root, null, (n) => {
+    if (n.kind !== kind || n.children.length < 2) return;
+    const first = n.children[0]!;
+    const last = n.children[n.children.length - 1]!;
+    if (kind === "Strong" && (first.kind !== "Star" || last.kind !== "Star")) return;
+    if (kind === "Emph" && (first.kind !== "Underscore" || last.kind !== "Underscore")) return;
+    if (kind === "Equation") {
+      if (first.kind !== "Dollar" || last.kind !== "Dollar") return;
+      if (n.children[1]!.kind === "Space" || n.children[n.children.length - 2]!.kind === "Space") return;
     }
-    const pos = from;
-    // D-030(c) / D-033(d): an empty pair toggles off, unless glued to a word.
-    if (
-      pos >= open.length &&
-      doc.sliceString(pos - open.length, pos) === open &&
-      doc.sliceString(pos, pos + close.length) === close &&
-      !isWord(charBefore(doc, pos - open.length)) &&
-      !isWord(charAfter(doc, pos + close.length))
-    ) {
-      return done({
-        changes: { from: pos - open.length, to: pos + close.length },
-        range: EditorSelection.cursor(pos - open.length),
-      });
+    if (kind === "Raw" && (first.kind !== "RawDelim" || last.kind !== "RawDelim" || first.to - first.from !== 1)) {
+      return;
     }
-    const word = wordAround(doc, pos);
-    if (word) {
-      if (canUnwrapOutside(doc, word.from, word.to, open, close)) {
-        return done({
-          changes: [
-            { from: word.from - open.length, to: word.from },
-            { from: word.to, to: word.to + close.length },
-          ],
-          range: EditorSelection.cursor(pos - open.length),
-        });
-      }
-      if (refuseWrap(doc, word.from, word.to, open, close)) return { range };
-      const [o, c] = wrapMarkers(doc, word.from, word.to, open, close);
-      return done({
-        changes: [
-          { from: word.from, insert: o },
-          { from: word.to, insert: c },
-        ],
-        range: EditorSelection.cursor(pos + o.length),
-      });
-    }
-    if (MARKERS.includes(charBefore(doc, pos)) || MARKERS.includes(charAfter(doc, pos))) return { range };
-    return done({
-      changes: { from: pos, insert: open + close },
-      range: EditorSelection.cursor(pos + open.length),
+    out.push({
+      outerFrom: n.from,
+      outerTo: n.to,
+      exactEnds: [n.to],
+      contentFrom: first.to,
+      contentTo: last.from,
     });
   });
-  if (!changed) return null;
-  return { ...spec, ...meta() };
+  return out;
 }
 
-export function toggleMarkup(state: EditorState, open: string, close: string): TransactionSpec | null {
-  return wrapRanges(state, open, close);
+interface CallNode extends OwnNode {
+  call: TNode;
 }
 
-export function toggleFunction(state: EditorState, name: string): TransactionSpec | null {
-  return wrapRanges(state, `#${name}[`, "]");
-}
-
-const COLOUR_OPEN = /#text\(fill: (red|orange|green|blue|purple|gray)\)\[$/;
-
-export function setTextColour(state: EditorState, colour: TypstColour): TransactionSpec | null {
-  const doc = state.doc;
-  const open = `#text(fill: ${colour})[`;
-  let changed = false;
-  const spec = state.changeByRange((range) => {
-    const { from, to } = range;
-    // D-027: a cursor inside a word checks the word's range.
-    const word = range.empty ? wordAround(doc, from) : null;
-    const checkFrom = word ? word.from : from;
-    const checkTo = word ? word.to : to;
-    const before = doc.sliceString(Math.max(0, checkFrom - 40), checkFrom);
-    const m = COLOUR_OPEN.exec(before);
-    if (m && doc.sliceString(checkTo, checkTo + 1) === "]") {
-      const old = m[1]!;
-      const diff = colour.length - old.length;
-      const wordFrom = checkFrom - 2 - old.length;
-      if (diff === 0 && old === colour) return { range };
-      changed = true;
-      return {
-        changes: { from: wordFrom, to: wordFrom + old.length, insert: colour },
-        range: EditorSelection.range(range.anchor + diff, range.head + diff), // direction kept
-      };
-    }
-    const wrapped = wrapRange(state, range, open, "]");
-    if (!wrapped) return { range };
-    changed = true;
-    return wrapped;
+/** `#name[…]` calls in markup whose only argument is the content block. */
+function callNodes(root: TNode, text: string, name: string, plain: boolean): CallNode[] {
+  const out: CallNode[] = [];
+  walk(root, null, (n) => {
+    if (n.kind !== "Markup") return;
+    n.children.forEach((hash, i) => {
+      if (hash.kind !== "Hash") return;
+      const call = n.children[i + 1];
+      if (!call || call.kind !== "FuncCall" || call.from !== hash.to) return;
+      const ident = call.children[0];
+      if (!ident || ident.kind !== "Ident" || text.slice(ident.from, ident.to) !== name) return;
+      const args = call.children[call.children.length - 1];
+      if (!args || args.kind !== "Args") return;
+      if (plain && args.children.length !== 1) return;
+      const block = args.children[args.children.length - 1];
+      if (!block || block.kind !== "ContentBlock") return;
+      const lb = block.children[0];
+      const rb = block.children[block.children.length - 1];
+      if (!lb || !rb || lb.kind !== "LeftBracket" || rb.kind !== "RightBracket" || lb === rb) return;
+      const semi = n.children[i + 2];
+      const end = semi && semi.kind === "Semicolon" && semi.from === call.to ? semi.to : call.to;
+      out.push({
+        call,
+        outerFrom: hash.from,
+        outerTo: end,
+        exactEnds: [call.to, end],
+        contentFrom: lb.to,
+        contentTo: rb.from,
+      });
+    });
   });
-  if (!changed) return null;
-  return { ...spec, ...meta() };
+  return out;
 }
 
-/** Rule 1(c), 2 (wrap only) and 3 for a single range. */
-function wrapRange(state: EditorState, range: SelectionRange, open: string, close: string) {
-  const doc = state.doc;
-  const { from, to } = range;
-  if (!range.empty) {
-    if (oddMarkers(doc.sliceString(from, to))) return null;
-    return {
-      changes: [
-        { from, insert: open },
-        { from: to, insert: close },
-      ],
-      range: dirRange(range, from + open.length, to + open.length),
-    };
+/** The target of a range: the selection, the word at a cursor, or the cursor. */
+function targetOf(doc: Text, range: SelectionRange): { from: number; to: number; word: boolean } {
+  if (!range.empty) return { from: range.from, to: range.to, word: false };
+  const w = wordAround(doc, range.from);
+  return w ? { ...w, word: true } : { from: range.from, to: range.from, word: false };
+}
+
+/** The innermost node whose content holds the target (or that a selection exactly covers). */
+function innermost<T extends OwnNode>(
+  nodes: T[],
+  range: SelectionRange,
+  t: { from: number; to: number },
+  exact: boolean,
+): T | null {
+  let best: T | null = null;
+  for (const n of nodes) {
+    const inside = n.contentFrom <= t.from && t.to <= n.contentTo;
+    const whole = exact && !range.empty && range.from === n.outerFrom && n.exactEnds.includes(range.to);
+    if (!inside && !whole) continue;
+    if (!best || n.outerTo - n.outerFrom < best.outerTo - best.outerFrom) best = n;
   }
-  const word = wordAround(doc, from);
-  if (word) {
-    if (oddMarkers(doc.sliceString(word.from, word.to))) return null;
-    return {
-      changes: [
-        { from: word.from, insert: open },
-        { from: word.to, insert: close },
-      ],
-      range: EditorSelection.cursor(from + open.length),
-    };
-  }
+  return best;
+}
+
+// ---------------------------------------------------------------- wrap commands
+
+type Form =
+  | { form: "markup"; node: MarkupKind; open: string; close: string }
+  | { form: "function"; name: string; open: string; close: string };
+
+interface WrapCommand {
+  ownMarkup: MarkupKind | null;
+  ownFunction: string | null;
+  forms: Form[];
+}
+
+/** D-040 point 1: remove the wrapper of `node`; the content stays. */
+function unwrapEdit(range: SelectionRange, node: OwnNode): Edit {
+  const changes: Change[] = [
+    { from: node.outerFrom, to: node.contentFrom, insert: "" },
+    { from: node.contentTo, to: node.outerTo, insert: "" },
+  ];
   return {
-    changes: { from, insert: open + close },
-    range: EditorSelection.cursor(from + open.length),
+    changes,
+    from: node.outerFrom,
+    to: node.outerTo,
+    expect: () => ({ type: "unwrap" }),
+    select: (cs) => mapRange(range, cs),
   };
+}
+
+/** D-040 point 2: wrap [from, to] with one form. */
+function wrapEdit(range: SelectionRange, from: number, to: number, f: Form): Edit {
+  const changes: Change[] =
+    from === to
+      ? [{ from, to, insert: f.open + f.close }]
+      : [
+          { from, to: from, insert: f.open },
+          { from: to, to, insert: f.close },
+        ];
+  const closeCore = f.close.endsWith(";") ? f.close.slice(0, -1) : f.close;
+  const positions = (span: EditSpan) => {
+    const selFrom = span.afterFrom + f.open.length;
+    const selTo = selFrom + (to - from);
+    return { wrapFrom: span.afterFrom, selFrom, selTo, wrapTo: selTo + closeCore.length };
+  };
+  return {
+    changes,
+    from,
+    to,
+    expect: (span) => {
+      const p = positions(span);
+      return f.form === "markup"
+        ? { type: "wrap", form: "markup", node: f.node, ...p }
+        : { type: "wrap", form: "function", name: f.name, ...p };
+    },
+    select: (_cs, span) => {
+      const p = positions(span);
+      if (!range.empty) return dirRange(range, p.selFrom, p.selTo);
+      return EditorSelection.cursor(p.selFrom + (range.from - from));
+    },
+  };
+}
+
+function runWrap(state: EditorState, cmd: WrapCommand): FormatResult {
+  const doc = state.doc;
+  const text = doc.toString();
+  const root = parseTypst(text);
+  const own: OwnNode[] = [
+    ...(cmd.ownMarkup ? markupNodes(root, cmd.ownMarkup) : []),
+    ...(cmd.ownFunction ? callNodes(root, text, cmd.ownFunction, true) : []),
+  ];
+  const outcomes = state.selection.ranges.map((range): Outcome => {
+    const t = targetOf(doc, range);
+    const node = innermost(own, range, t, true);
+    if (node) return firstValid(state, [unwrapEdit(range, node)]);
+    return firstValid(
+      state,
+      cmd.forms.map((f) => wrapEdit(range, t.from, t.to, f)),
+    );
+  });
+  return finish(state, outcomes);
+}
+
+const MARKUP_COMMANDS: Record<string, WrapCommand> = {
+  "*": {
+    ownMarkup: "Strong",
+    ownFunction: "strong",
+    forms: [
+      { form: "markup", node: "Strong", open: "*", close: "*" },
+      { form: "function", name: "strong", open: "#strong[", close: "];" },
+    ],
+  },
+  _: {
+    ownMarkup: "Emph",
+    ownFunction: "emph",
+    forms: [
+      { form: "markup", node: "Emph", open: "_", close: "_" },
+      { form: "function", name: "emph", open: "#emph[", close: "];" },
+    ],
+  },
+  $: { ownMarkup: "Equation", ownFunction: null, forms: [{ form: "markup", node: "Equation", open: "$", close: "$" }] },
+  "`": { ownMarkup: "Raw", ownFunction: null, forms: [{ form: "markup", node: "Raw", open: "`", close: "`" }] },
+};
+
+/** Bold (`*`), italic (`_`), math (`$`) or inline raw (`` ` ``). */
+export function toggleMarkup(state: EditorState, open: string, close: string): FormatResult {
+  const cmd = open === close ? MARKUP_COMMANDS[open] : undefined;
+  if (!cmd) return refusal(`unsupported marker ${open}`);
+  return runWrap(state, cmd);
+}
+
+export function toggleFunction(state: EditorState, name: string): FormatResult {
+  const open = `#${name}[`;
+  return runWrap(state, {
+    ownMarkup: null,
+    ownFunction: name,
+    forms: [
+      { form: "function", name, open, close: "]" },
+      { form: "function", name, open, close: "];" },
+    ],
+  });
+}
+
+interface ColourNode extends OwnNode {
+  identFrom: number;
+  identTo: number;
+  colour: string;
+}
+
+/** `#text(fill: C)[…]` calls with one of the bar's colours. */
+function colourNodes(root: TNode, text: string): ColourNode[] {
+  const out: ColourNode[] = [];
+  for (const n of callNodes(root, text, "text", false)) {
+    const args = n.call.children[n.call.children.length - 1]!;
+    const kinds = args.children.map((c) => c.kind);
+    if (kinds.join(",") !== "LeftParen,Named,RightParen,ContentBlock") continue;
+    const named = args.children[1]!;
+    const key = named.children[0];
+    const value = named.children[named.children.length - 1];
+    if (!key || !value || text.slice(key.from, key.to) !== "fill" || value.kind !== "Ident") continue;
+    const colour = text.slice(value.from, value.to);
+    if (!(TYPST_COLOURS as readonly string[]).includes(colour)) continue;
+    out.push({ ...n, identFrom: value.from, identTo: value.to, colour });
+  }
+  return out;
+}
+
+export function setTextColour(state: EditorState, colour: TypstColour): FormatResult {
+  const doc = state.doc;
+  const text = doc.toString();
+  const root = parseTypst(text);
+  const wrappers = colourNodes(root, text);
+  const open = `#text(fill: ${colour})[`;
+  const forms: Form[] = [
+    { form: "function", name: "text", open, close: "]" },
+    { form: "function", name: "text", open, close: "];" },
+  ];
+  const outcomes = state.selection.ranges.map((range): Outcome => {
+    const t = targetOf(doc, range);
+    // D-040 point 2 / D-027: inside an existing colour wrapper, replace only the colour.
+    const node = innermost(wrappers, range, t, false);
+    if (node) {
+      if (node.colour === colour) return { type: "none" };
+      return firstValid(state, [
+        {
+          changes: [{ from: node.identFrom, to: node.identTo, insert: colour }],
+          from: node.identFrom,
+          to: node.identTo,
+          expect: () => ({ type: "replace" }),
+          select: (cs) => mapRange(range, cs),
+        },
+      ]);
+    }
+    return firstValid(
+      state,
+      forms.map((f) => wrapEdit(range, t.from, t.to, f)),
+    );
+  });
+  return finish(state, outcomes);
 }
 
 // ---------------------------------------------------------------- line commands
@@ -336,27 +475,69 @@ function touchedLines(state: EditorState): number[] {
   return [...set].sort((a, b) => a - b);
 }
 
-/** Builds the spec for a list of changes, mapping selections per D-026. */
-function lineSpec(state: EditorState, changes: ChangeSpec[]): TransactionSpec {
-  const cs = state.changes(changes);
-  const ranges = state.selection.ranges.map((r) => {
-    if (r.empty) return EditorSelection.cursor(cs.mapPos(r.from, 1));
-    const lo = cs.mapPos(r.from, 1);
-    const hi = cs.mapPos(r.to, -1);
-    return r.anchor > r.head ? EditorSelection.range(hi, lo) : EditorSelection.range(lo, hi);
-  });
-  return {
-    changes: cs,
-    selection: EditorSelection.create(ranges, state.selection.mainIndex),
-    ...meta(),
-  };
+/** The selection after line changes, mapped per D-026. */
+function lineSelection(state: EditorState, cs: ChangeSet): TransactionSpec["selection"] {
+  const ranges = state.selection.ranges.map((r) => mapRange(r, cs));
+  return EditorSelection.create(ranges, state.selection.mainIndex);
 }
 
-export function setHeading(state: EditorState, level: 0 | 1 | 2 | 3): TransactionSpec | null {
+/**
+ * D-040 point 3: one candidate. `targets` maps a changed line number to the
+ * kind it must have afterwards; extra parts (fences) are validated with it.
+ */
+function lineCommand(
+  state: EditorState,
+  changes: Change[],
+  targets: Map<number, LineKind>,
+  extra: Array<{ from: number; to: number; expect: (cs: ChangeSet) => Expectation }> = [],
+): FormatResult {
+  if (changes.length === 0) return null;
+  const doc = state.doc;
+  const sorted = [...changes].sort((a, b) => a.from - b.from || a.to - b.to);
+  const cs = state.changes(sorted);
+  const nums = [...targets.keys()].sort((a, b) => a - b);
+  const parts: EditPart[] = [];
+  let i = 0;
+  while (i < nums.length) {
+    let j = i;
+    while (j + 1 < nums.length && nums[j + 1] === nums[j]! + 1) j++;
+    const first = doc.line(nums[i]!);
+    const last = doc.line(nums[j]!);
+    const lines: TargetLine[] = nums.slice(i, j + 1).map((n) => {
+      const l = doc.line(n);
+      return {
+        beforeFrom: l.from,
+        beforeTo: l.to,
+        afterFrom: cs.mapPos(l.from, -1),
+        afterTo: cs.mapPos(l.to, 1),
+        kind: targets.get(n)!,
+      };
+    });
+    parts.push({
+      span: { beforeFrom: first.from, beforeTo: last.to, afterFrom: cs.mapPos(first.from, -1), afterTo: cs.mapPos(last.to, 1) },
+      expect: { type: "lines", lines },
+    });
+    i = j + 1;
+  }
+  for (const x of extra) {
+    parts.push({
+      span: { beforeFrom: x.from, beforeTo: x.to, afterFrom: cs.mapPos(x.from, -1), afterTo: cs.mapPos(x.to, 1) },
+      expect: x.expect(cs),
+    });
+  }
+  parts.sort((a, b) => a.span.beforeFrom - b.span.beforeFrom);
+  const v = validateEdit(doc.toString(), cs.apply(doc).toString(), { parts });
+  if (!v.ok) return refusal(v.reason);
+  return { changes: cs, selection: lineSelection(state, cs), ...meta() };
+}
+
+export function setHeading(state: EditorState, level: 0 | 1 | 2 | 3): FormatResult {
   const lines = touchedLines(state);
   const multi = lines.length > 1;
   const prefix = level > 0 ? "=".repeat(level) + " " : "";
-  const changes: ChangeSpec[] = [];
+  const kind: LineKind = level > 0 ? { type: "heading", level } : { type: "plain" };
+  const changes: Change[] = [];
+  const targets = new Map<number, LineKind>();
   for (const n of lines) {
     const line = state.doc.line(n);
     if (multi && /^\s*$/.test(line.text)) continue;
@@ -366,18 +547,23 @@ export function setHeading(state: EditorState, level: 0 | 1 | 2 | 3): Transactio
     const oldLen = m ? m[0].length - indent : 0;
     if (m && line.text.slice(indent, indent + oldLen) === prefix) continue;
     changes.push({ from: line.from + indent, to: line.from + indent + oldLen, insert: prefix });
+    targets.set(n, kind);
   }
-  if (changes.length === 0) return null;
-  return lineSpec(state, changes);
+  return lineCommand(state, changes, targets);
 }
 
-export function toggleList(state: EditorState, marker: "-" | "+"): TransactionSpec | null {
+export function toggleList(state: EditorState, marker: "-" | "+"): FormatResult {
   const lines = touchedLines(state).map((n) => state.doc.line(n));
   const targets = lines.filter((l) => !/^\s*$/.test(l.text));
   const insert = marker + " ";
-  const changes: ChangeSpec[] = [];
+  const listKind: LineKind = marker === "-" ? { type: "list" } : { type: "enum" };
+  const changes: Change[] = [];
+  const kinds = new Map<number, LineKind>();
   if (targets.length === 0) {
-    for (const l of lines) changes.push({ from: l.from, insert });
+    for (const l of lines) {
+      changes.push({ from: l.from, to: l.from, insert });
+      kinds.set(l.number, listKind);
+    }
   } else {
     const escaped = marker.replace(/[-+]/g, "\\$&");
     const removeRe = new RegExp(`^\\s*${escaped}(?:\\s|$)`);
@@ -385,7 +571,8 @@ export function toggleList(state: EditorState, marker: "-" | "+"): TransactionSp
       for (const l of targets) {
         const indent = /^\s*/.exec(l.text)![0].length;
         const hasSpace = /\s/.test(l.text.charAt(indent + 1));
-        changes.push({ from: l.from + indent, to: l.from + indent + (hasSpace ? 2 : 1) });
+        changes.push({ from: l.from + indent, to: l.from + indent + (hasSpace ? 2 : 1), insert: "" });
+        kinds.set(l.number, { type: "plain" });
       }
     } else {
       for (const l of targets) {
@@ -396,16 +583,52 @@ export function toggleList(state: EditorState, marker: "-" | "+"): TransactionSp
           changes.push({ from: l.from + indent, to: l.from + m[0].length, insert });
         } else {
           const indent = /^\s*/.exec(l.text)![0].length;
-          changes.push({ from: l.from + indent, insert });
+          changes.push({ from: l.from + indent, to: l.from + indent, insert });
         }
+        kinds.set(l.number, listKind);
       }
     }
   }
-  if (changes.length === 0) return null;
-  return lineSpec(state, changes);
+  return lineCommand(state, changes, kinds);
 }
 
-export function toggleRaw(state: EditorState): TransactionSpec | null {
+/** A fenced raw block whose fences sit on their own lines. */
+interface Fence {
+  openFrom: number;
+  openTo: number;
+  closeFrom: number;
+  closeTo: number;
+  /** Lines strictly between the fences. */
+  firstLine: number;
+  lastLine: number;
+}
+
+function fences(doc: Text, root: TNode): Fence[] {
+  const out: Fence[] = [];
+  walk(root, null, (n) => {
+    const first = n.children[0];
+    const last = n.children[n.children.length - 1];
+    if (n.kind !== "Raw" || !first || !last || first === last) return;
+    if (first.kind !== "RawDelim" || first.to - first.from < 3 || last.kind !== "RawDelim") return;
+    const open = doc.lineAt(n.from);
+    const close = doc.lineAt(n.to);
+    if (open.number >= close.number) return;
+    if (!/^[ \t]*$/.test(doc.sliceString(open.from, n.from))) return;
+    if (!/^`{3,}[^\s`]*[ \t]*$/.test(doc.sliceString(n.from, open.to))) return;
+    if (!/^[ \t]*`{3,}$/.test(doc.sliceString(close.from, n.to)) || n.to !== close.to) return;
+    out.push({
+      openFrom: open.from,
+      openTo: open.to,
+      closeFrom: close.from,
+      closeTo: close.to,
+      firstLine: open.number + 1,
+      lastLine: close.number - 1,
+    });
+  });
+  return out;
+}
+
+export function toggleRaw(state: EditorState): FormatResult {
   const doc = state.doc;
   // Line spans (1-based, inclusive) of every non-empty multi-line range.
   const spans: Array<[number, number]> = [];
@@ -425,40 +648,68 @@ export function toggleRaw(state: EditorState): TransactionSpec | null {
     if (top && s[0] <= top[1]) top[1] = Math.max(top[1], s[1]);
     else merged.push([s[0], s[1]]);
   }
-  const changes: ChangeSpec[] = [];
+  const root = parseTypst(doc.toString());
+  const blocks = fences(doc, root);
+  const changes: Change[] = [];
+  const extra: Array<{ from: number; to: number; expect: (cs: ChangeSet) => Expectation }> = [];
   for (const [a, b] of merged) {
     const first = doc.line(a);
     const last = doc.line(b);
-    const prev = a > 1 ? doc.line(a - 1) : null;
-    const next = b < doc.lines ? doc.line(b + 1) : null;
-    if (prev && next && /^```[^\s`]*$/.test(prev.text) && next.text === "```") {
-      changes.push({ from: prev.from, to: first.from });
-      changes.push({ from: last.to, to: next.to });
-    } else {
-      changes.push({ from: first.from, insert: "```\n" });
-      changes.push({ from: last.to, insert: "\n```" });
+    // D-040 point 3: unfence only when the lines lie in one fenced Raw node.
+    const fence = blocks.find((f) => f.firstLine <= a && b <= f.lastLine);
+    if (fence) {
+      changes.push({ from: fence.openFrom, to: fence.openTo + 1, insert: "" });
+      changes.push({ from: fence.closeFrom - 1, to: fence.closeTo, insert: "" });
+      extra.push({ from: fence.openFrom, to: fence.closeTo, expect: () => ({ type: "unwrap" }) });
+      continue;
     }
+    const inRaw = pathKinds(root, first.from, last.to).includes("Raw");
+    if (inRaw) return refusal("the lines are inside raw text");
+    changes.push({ from: first.from, to: first.from, insert: "```\n" });
+    changes.push({ from: last.to, to: last.to, insert: "\n```" });
+    extra.push({
+      from: first.from,
+      to: last.to,
+      expect: (cs) => ({ type: "fence", rawFrom: cs.mapPos(first.from, -1), rawTo: cs.mapPos(last.to, 1) }),
+    });
   }
-  return lineSpec(state, changes);
+  return lineCommand(state, changes, new Map(), extra);
 }
 
-export function insertReference(state: EditorState, label: string | null): TransactionSpec | null {
+/** Kinds of every node that contains [from, to]. */
+function pathKinds(root: TNode, from: number, to: number): string[] {
+  const out: string[] = [];
+  let cur: TNode | undefined = root;
+  while (cur) {
+    out.push(cur.kind);
+    cur = cur.children.find((c) => c.from <= from && to <= c.to && !(c.from === from && c.to === from));
+  }
+  return out;
+}
+
+// ---------------------------------------------------------------- references
+
+export function insertReference(state: EditorState, label: string | null): FormatResult {
   const doc = state.doc;
-  let changed = false;
-  const spec = state.changeByRange((range) => {
+  const outcomes = state.selection.ranges.map((range): Outcome => {
     const afterAt = charBefore(doc, range.from) === "@";
-    if (afterAt && label === null) return { range }; // D-037: nothing to insert
-    changed = true;
+    if (afterAt && label === null) return { type: "none" }; // nothing to insert
     const base = afterAt ? label! : "@" + (label ?? "");
     const pre = !afterAt && wordBefore(doc, range.from) ? " " : "";
     const post = wordAfter(doc, range.to) ? " " : "";
-    return {
-      changes: { from: range.from, to: range.to, insert: pre + base + post },
-      range: EditorSelection.cursor(range.from + pre.length + base.length),
-    };
+    return firstValid(state, [
+      {
+        changes: [{ from: range.from, to: range.to, insert: pre + base + post }],
+        // After a typed @, the @ becomes part of the reference: it is in the edit's span.
+        from: afterAt ? range.from - 1 : range.from,
+        to: range.to,
+        expect: () => ({ type: "insert" }),
+        select: (_cs, span) =>
+          EditorSelection.cursor(span.afterFrom + (afterAt ? 1 : 0) + pre.length + base.length),
+      },
+    ]);
   });
-  if (!changed) return null;
-  return { ...spec, ...meta() };
+  return finish(state, outcomes);
 }
 
 /** D-030(f): blank out comments and raw text so labels inside them are ignored. */
