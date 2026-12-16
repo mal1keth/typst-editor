@@ -1037,3 +1037,54 @@ A document is kept only if it compiles cleanly; otherwise draw another.
 
 **Runtime.** It runs in the normal web test suite, with a timeout of at most 180 s.
 Applies to: V-03
+
+## D-044: Stricter validation (from the first fuzz run)
+Source: the fuzz run at 374399a, which had 124 failures out of 2,500.
+Supersedes: D-041(d).
+Decision:
+
+**(a) Character-level outside check.** Replaces the leaf-level D-041(d).
+- For every character position `c` in `before` that lies outside the candidate's edit span, map it into
+  `after`: unchanged before the span, shifted by the length change after it.
+- The leaf containing `c` in `before` and the leaf containing the mapped position in `after` must have:
+  - the same kind, treating Text and Space as one kind;
+  - the same ancestor path.
+- This covers leaves that straddle the edit boundary, so it catches each of these:
+  - a `;` that shared a Text leaf with the word and became the `#sub[…];` terminator;
+  - an edit that splits an `@ref`, a link, a label or a code identifier.
+
+**(b) Grapheme boundaries.** Using `Intl.Segmenter(undefined, { granularity: "grapheme" })`, a non-empty
+selection whose `from` or `to` falls inside a grapheme cluster (for example between a Devanagari consonant
+and its vowel sign) is refused. Cursor-in-word ranges are always whole words.
+
+**(c) Maths wraps.** A `$x$` candidate is valid only if every `MathIdent` leaf inside the new `Equation` is
+exactly one character. Multi-letter identifiers are evaluated as variables, so `$foo_bar$` fails with
+"unknown variable" at compile time, which the syntax tree can't see.
+
+**(d)** D-041 (a), (b), (c) and (e) stand.
+Applies to: V-05
+
+## D-045: Fuzz oracle (refines D-043)
+Supersedes: oracle 2 of D-043.
+Decision:
+
+**Edit span.** Compute it independently of the validator: the longest common prefix `p` and suffix `s` of
+`before` and `after` give `[p, before.length - s)` in `before` and `[p, after.length - s)` in `after`.
+
+**(a) Outside text, for every command.** Each character outside the span must be equally visible or
+invisible in both documents, and must be the same character.
+- "Visible" means inside a leaf of a visible kind: Text, SmartQuote, Shorthand, Escape, MathText,
+  MathIdent, RawTrimmed, Link or Ref, and not inside a comment.
+- This catches truncation, comments and swallowed characters.
+
+**(b) Inside text, for formatting commands** (bold, italic, underline, strike, highlight, superscript,
+subscript, small caps, setTextColour, setHeading, toggleList): the visible non-whitespace text of the whole
+document must also be equal (the original D-043 oracle 2).
+
+**(c) Literal commands.** For math, inline raw and toggleRaw (fence and unfence) only (a) applies, because
+these deliberately show source text literally or as maths.
+
+**(d) insertReference:** only (a) and compile.
+
+**Unchanged:** the compile oracle, the seed, the case counts and the failure printing.
+Applies to: V-06
