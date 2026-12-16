@@ -149,10 +149,10 @@ Every Yjs byte travels in a binary frame. A frame is one tag byte, then sections
 
 ### Incremental sends
 
-- `applyLocalChange` runs its Yjs transaction with an internal origin, `LOCAL`. Updates from the server are applied with another origin, `REMOTE`.
-- Every doc the collaboration holds (the first one and each rebuilt one) listens for `update` and pushes updates with origin `LOCAL` onto a queue.
+- Updates from the server (a sync merge, a relay, held updates, a rebuild from the server's state) are applied with the origin `REMOTE_ORIGIN`. Our own writes use `LOCAL_ORIGIN`, but sending does not depend on it (D-027).
+- Every doc the collaboration holds (the first one and each rebuilt one) listens for `update` and queues every update whose origin is not `REMOTE_ORIGIN`. This is a deny-list, not only `LOCAL`: `y-codemirror` writes with its own origin and `Y.UndoManager` applies undo and redo with itself as origin, and an allow-list would never send them.
 - The 50 ms debounce sends `Y.mergeUpdates(queue)` as one frame with the current `seq`, then empties the queue. An empty queue sends nothing.
-- Queue invariant: the queue holds every local change made since the latest of (a handled sync, a send). A handled sync clears the queue before it sends anything, because the diff or restore that follows covers those changes.
+- Queue invariant: the queue holds every local change made since the latest of (a handled sync, a send). A handled sync clears the queue before it sends anything, because the diff or restore that follows covers those changes (after the handler's own local writes, which that message carries).
 - The client sends nothing before its first sync, and nothing while a restore waits for `restored`. Edits made in that time stay in the queue and go out after `restored` arrives.
 
 ### State-vector sync
@@ -167,8 +167,10 @@ A writer's binary frame is either applied or the socket is closed with 1008. Not
 
 - "Update could not be read": a frame with a wrong layout or tag, a section count other than 2 or 3, a header that is not a JSON object, a `seq` that is not a non-negative integer, a `base` that is not a state vector, an update that Yjs cannot apply, or a text frame of type `update`.
 - "Update refers to changes the server does not have": the update leaves part of itself waiting for dependencies. What did integrate is still relayed first.
-- "Update contains another tab's changes" (fixed, D-028; was follow-up 20): a struct (item, GC or skip) under a Yjs clientID that another session owns, or that the document already has but no session owns (the server's own, which built the doc from disk). A tab claims a clientID the document has not seen, once its update is applied. Delete sets may name any client. Owners live with the in-memory doc. Checked before anything is applied: no seq, no ack, no relay.
-- "Update changes something other than the file's text" (fixed, D-028; was follow-up 21): any item whose content is not a string or a deletion, that has a map key, or whose parent is not the `content` root. After every apply, a root other than `content` in the doc is logged and closes the sender with the same reason. Restores are checked the same way.
+- "Update contains another tab's changes" (D-028, D-030): a struct (item or GC) under a Yjs clientID that another session owns, or that the document already has but no session owns (the server's own, which built the doc from disk). A tab claims a clientID the document has not seen, but the claim is recorded only after the apply, and only if the doc's state vector then has an entry for it. A session owns at most 8 clientIDs per doc; a 9th claim is refused with this same reason. Ownership is keyed by the socket's session id alone, not user plus session, so a share-link tab whose login changed between reconnects keeps its clientIDs. Delete sets may name any client. Owners live with the in-memory doc. Checked before anything is applied: no seq, no ack, no relay.
+- "Update changes something other than the file's text" (D-028): any item whose content is not a string or a deletion (format, embed, type, any, JSON, binary, doc), that has a map key, or whose parent is not the `content` root (another root, or a parent given by ID: a nested type). Restores go through every check.
+- "Update could not be read" also covers the structural limits of D-030, checked before applying: a Skip struct (the web client never sends one), a struct whose `clock + length` passes 2^31, more than 4 distinct struct clients in one update, GC lengths summing past 8,388,608, delete-set ranges that overlap or are out of order within a client, a range ending past 2^31, or more than 100,000 delete-set ranges in one update.
+- Safety net: the validator is the only gate, so after every apply (and on the threw or incomplete path) the server compares the doc's root keys with those from before. If a key other than `content` appeared, it logs an error with the session, saves the text (only text is saved), closes every socket of that doc with 1013 "Document reset; reconnect" and drops the in-memory doc. Tabs reconnect to a clean rebuild with a new lineage. It never applies an update and then closes only the sender.
 - Read-only sockets: every frame is ignored, whatever it holds, and nothing is acknowledged.
 - A restore whose `base` is a valid state vector that is not the server's current one is refused as before: the socket gets a full sync, not a close.
 - Limits are unchanged: 8 MiB per message (`maxPayload`, a second check in the handler, and 1009), the send-buffer limit and the restore limits (1013), the guest caps (1009), 1011 for a failed save.
@@ -234,3 +236,10 @@ From the Phase C cold read (all of them older than Phase C, not fixed):
 22. **Typing before the first sync lands at wrong offsets** (see items 7 and 18). The binding fix (item 1) is the cure.
 23. **Awareness relay is unlimited.** Any writer can send awareness messages at any rate and size up to 8 MiB, and the server relays each one to every other socket.
 24. **`appliedSeqs` grows for updates that change nothing from fresh sessions.** Each new session id adds an entry, even for a no-op update, until the document is dropped.
+
+From the security reviews (D-028, D-030), also left as they are:
+
+11. **Pre-sync typing offsets** (see item 7): typing before the first sync still lands at a place that depends on client ids.
+12. **Awareness relay is unlimited.** Awareness frames from writers are relayed without a size or rate limit beyond the 8 MiB message limit.
+13. **`appliedSeqs` grows for no-op updates.** An update that changes nothing still records a seq for its session.
+14. **Refusal reasons are shared.** The 9th-claim refusal reuses "Update contains another tab's changes", and every structural limit reuses "Update could not be read", so a tab cannot tell a limit from a bug. Ownership does not survive the 1013 reset: tabs reconnect with new clientIDs and claim again, so the claim cap counts per in-memory doc, not per session over time.

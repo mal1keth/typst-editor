@@ -85,6 +85,35 @@ describe("checkUpdate", () => {
   }
 });
 
+describe("checkUpdate: text-only rules, one at a time (D-028, D-030)", () => {
+  const str = (x: string) => [x.length, ...new TextEncoder().encode(x)];
+  /** One Item of client 100 at clock 0, no origins, parent the text root. */
+  const rootItem = (info: number, afterParent: number[], content: number[]) =>
+    new Uint8Array([1, 1, 100, 0, info, 1, ...str("content"), ...afterParent, ...content, 0]);
+
+  it("sanity: a hand-built string item is accepted", () => {
+    expect(checkUpdate(rootItem(4, [], [...str("a")]), opts()).ok).toBe(true);
+  });
+  it("refuses an item with a parentSub", () => {
+    expect(checkUpdate(rootItem(4 | 32, str("k"), str("a")), opts())).toEqual({ ok: false, reason: "non-text" });
+  });
+  it("refuses an item whose parent is an ID (a nested type)", () => {
+    const d = new Y.Doc();
+    d.clientID = 100;
+    const nested = new Y.Text();
+    d.getMap("x").set("t", nested);
+    const before = Y.encodeStateVector(d);
+    nested.insert(0, "abc");
+    expect(checkUpdate(Y.encodeStateAsUpdate(d, before), opts())).toEqual({ ok: false, reason: "non-text" });
+  });
+  it("refuses ContentAny inside the text", () => {
+    expect(checkUpdate(rootItem(8, [], [1, 125, 5]), opts())).toEqual({ ok: false, reason: "non-text" });
+  });
+  it("refuses ContentType inside the text", () => {
+    expect(checkUpdate(rootItem(7, [], [0]), opts())).toEqual({ ok: false, reason: "non-text" });
+  });
+});
+
 // ── Attacks over bare sockets (D-030) ─────────────────────────────────
 
 type YjsServer = typeof import("../src/ws/yjs-server.js");
@@ -370,5 +399,57 @@ describe("D-030 attacks", () => {
     // The old document's GC, scheduled when its sockets closed, leaves the new one alone.
     await sleep(500);
     expect(r.yjs._docForTests(projectId, FILE)).toBe(serverDoc);
+  });
+
+  it("an update under the server's own client ID is refused (1008); the text is unchanged", async () => {
+    const projectId = await createProject(ownerId, { [FILE]: INITIAL });
+    const r = await startServer(SLOW);
+    const w = openRaw(r, projectId, { session: "tab-w-012345678" });
+    const doc = docOf(await nth(w, "sync"));
+    const serverDoc = r.yjs._docForTests(projectId, FILE)!;
+    doc.clientID = serverDoc.clientID;
+    sendUpdate(w, change(doc, (t) => t.insert(11, "!")), 1);
+    expect(await w.closed).toEqual({ code: 1008, reason: FOREIGN_CLIENT_REASON });
+    expect(serverDoc.getText("content").toString()).toBe(INITIAL);
+    expect(ofType(w, "saved")).toHaveLength(0);
+  });
+
+  describe("restores go through every check", () => {
+    const NON_TEXT_REASON = "Update changes something other than the file's text";
+
+    async function restoring(session: string, build: (doc: Y.Doc, ownerOfOtherTab: number) => void, reason: string) {
+      const projectId = await createProject(ownerId, { [FILE]: INITIAL });
+      const r = await startServer({ saveMs: 200, gcMs: SLOW.gcMs });
+      // Another tab edits first, so it owns a client ID the restoring tab must not use.
+      const other = openRaw(r, projectId, { session: "tab-o-012345678" });
+      const otherDoc = docOf(await nth(other, "sync"));
+      sendUpdate(other, change(otherDoc, (t) => t.insert(11, "!")), 1);
+      expect((await nth(other, "saved")).seq).toBe(1);
+
+      const w = openRaw(r, projectId, { session });
+      const doc = docOf(await nth(w, "sync"));
+      const base = Y.encodeStateVector(doc);
+      build(doc, otherDoc.clientID);
+      raw(w, Y.encodeStateAsUpdate(doc, base), base);
+      expect(await w.closed).toEqual({ code: 1008, reason });
+      const serverDoc = r.yjs._docForTests(projectId, FILE)!;
+      expect([...serverDoc.share.keys()]).toEqual(["content"]);
+      expect(serverDoc.getText("content").toString()).toBe("Hello world!");
+      expect(ofType(w, "restored")).toHaveLength(0);
+    }
+    const raw = (w: Raw, update: Uint8Array, base: Uint8Array) => w.ws.send(encodeClientUpdate({ seq: 1 }, update, base));
+
+    it("one carrying a struct of another tab's client is refused", async () => {
+      await restoring("tab-w-012345678", (doc, otherClient) => {
+        doc.clientID = otherClient;
+        doc.getText("content").insert(0, "x");
+      }, FOREIGN_CLIENT_REASON);
+    });
+
+    it("one carrying something other than text is refused", async () => {
+      await restoring("tab-w-012345678", (doc) => {
+        doc.getMap("x").set("a", 1);
+      }, NON_TEXT_REASON);
+    });
   });
 });

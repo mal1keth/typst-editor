@@ -761,19 +761,21 @@ describe("incomplete updates", () => {
 const MALFORMED_UPDATE_REASON = "Update could not be read";
 
 describe("updates that cannot be read", () => {
-  it("an update cut short after its dependencies is refused; nobody else is blamed", async () => {
+  it("an update with a missing dependency leaves nothing pending; nobody else is blamed", async () => {
     const projectId = await createProject(ownerId, { [FILE]: INITIAL });
     const r = await startServer({ saveMs: FAST.saveMs, gcMs: SLOW.gcMs });
     const a = openRaw(r, projectId, { session: "tab-a-012345678" });
     const b = openRaw(r, projectId, { session: "tab-b-012345678" });
     const [, bSync] = await Promise.all([nth(a, "sync"), nth(b, "sync")]);
 
-    const cut = sameClientGap().data.slice(0, -1);
-    expect(() => Y.applyUpdate(new Y.Doc(), new Uint8Array(cut))).toThrow();
+    // Structs of the sender's own client starting above the server's state for it.
+    const gap = new Uint8Array(sameClientGap().data);
+    expect(Y.decodeUpdate(gap).structs[0].id.clock).toBeGreaterThan(0);
 
-    send(a, { type: "update", data: Array.from(cut), seq: 1 });
-    expect(await a.closed).toEqual({ code: 1008, reason: MALFORMED_UPDATE_REASON });
+    send(a, { type: "update", data: Array.from(gap), seq: 1 });
+    expect(await a.closed).toEqual({ code: 1008, reason: INCOMPLETE_UPDATE_REASON });
     expect(ofType(a, "saved")).toHaveLength(0);
+    expect(r.yjs._docForTests(projectId, FILE)!.store.pendingStructs).toBeNull();
 
     // An honest update from a socket opened before it is acknowledged, not refused.
     send(b, edit(docOf(bSync), (t) => t.insert(11, "!"), 7));

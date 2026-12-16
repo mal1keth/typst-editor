@@ -1017,6 +1017,16 @@ describe("sessions", () => {
       // The resent change is under tab one's clientID: D-028 closes this socket, and nothing is acknowledged.
       expect(await secondClosed).toEqual({ code: 1008, reason: "Update contains another tab's changes" });
       expect(await savedSeqFor(r, projectId, "guest-tab-one", { cookie })).toBeUndefined();
+
+      // The session that owns the client ID resends the same change on a new
+      // socket: nothing new, so it is skipped as known, and the diskBehind
+      // guard keeps it from being acknowledged as saved.
+      const third = openRaw(r, projectId, { session: "guest-tab-one", cookie });
+      expect((await third.next("sync")).savedSeq).toBeUndefined();
+      third.ws.send(encodeClientUpdate({ seq: 1 }, update));
+      await expect(third.next("saved", 700)).rejects.toThrow("timeout");
+      expect(third.ws.readyState).toBe(WsWebSocket.OPEN);
+      third.ws.terminate();
       expect(readProjectFile(projectId, FILE)).toBe(atCap);
     } finally {
       warn.mockRestore();
