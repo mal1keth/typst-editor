@@ -8,6 +8,7 @@ import type { FileEntry } from "@/lib/api";
 import { perf } from "@/lib/perf";
 import { rendererWasmUrl } from "@/lib/typst-wasm";
 import { compileDelay, trapAction } from "@/lib/compile-schedule";
+import type { JumpTarget, PreviewPosition } from "@/lib/jump";
 import { openLiveDoc, runOnRenderer, type LiveDoc, type RenderDoc } from "@/lib/render-doc";
 
 // Version must match installed @myriaddreamin/typst-ts-* npm packages.
@@ -72,6 +73,8 @@ interface WorkerReply {
   error?: string;
   kind?: "full" | "delta";
   generation?: number;
+  target?: JumpTarget | null;
+  positions?: PreviewPosition[];
 }
 
 /** Ids for snapshots when perf is off: unique and increasing across LiveDocs (the preview decides which pages are current by artifactId). */
@@ -488,6 +491,24 @@ export function useTypstCompiler(
 
   const clearDiagnostics = useCallback(() => setDiagnostics([]), []);
 
+  const jumpFromClick = useCallback(async (page: number, x: number, y: number): Promise<JumpTarget | null> => {
+    try {
+      const r = await sendToWorker({ type: "jump-click", page, x, y }, 10_000);
+      return r.target ?? null;
+    } catch {
+      return null;
+    }
+  }, []);
+
+  const locateCursor = useCallback(async (path: string, offset: number, text: string): Promise<PreviewPosition[]> => {
+    try {
+      const r = await sendToWorker({ type: "jump-cursor", path, offset, text }, 10_000);
+      return r.positions ?? [];
+    } catch {
+      return [];
+    }
+  }, []);
+
   return {
     error,
     compiling,
@@ -496,6 +517,8 @@ export function useTypstCompiler(
     pages,
     doc,
     triggerCompile,
+    jumpFromClick,
+    locateCursor,
   };
 }
 
