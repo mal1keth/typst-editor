@@ -3,7 +3,7 @@ import { flushSync } from "react-dom";
 import type { PageInfo } from "@myriaddreamin/typst.ts/dist/esm/internal.types.mjs";
 import { perf, type PerfSpan } from "@/lib/perf";
 import type { RenderDoc } from "@/lib/render-doc";
-import { cacheByteCap, pickEvictions, scaleFor, shouldAttach, staleToClear } from "@/lib/page-cache";
+import { cacheByteCap, runEviction, scaleFor, shouldAttach, staleToClear } from "@/lib/page-cache";
 import { clampZoom, gestureZoom, pointToKeep, scrollToKeep, stepZoomPreset, wheelDeltaPixels, wheelZoomFactor, type KeptPoint } from "./zoom";
 
 interface PreviewPanelProps {
@@ -125,6 +125,8 @@ export const PreviewPanel = memo(function PreviewPanel({
   const drawnRef = useRef<Map<number, { artifactId: number; bytes: number; lastSeen: number; width: number; height: number }>>(new Map());
   // Pages being drawn right now: page index -> artifactId. Keeps two passes from drawing one page twice.
   const inFlightRef = useRef<Map<number, number>>(new Map());
+  // The newest pass's wanted set; a cancelled pass's late attach must evict against this, not its own.
+  const wantedRef = useRef<Set<number>>(new Set());
   // The doc on screen, so async draws can tell whether theirs is still current.
   const docRef = useRef(doc);
   docRef.current = doc;
@@ -198,6 +200,7 @@ export const PreviewPanel = memo(function PreviewPanel({
     }
 
     const artifactId = doc.artifactId;
+    wantedRef.current = wanted;
 
     // Release a page's canvases, then clear its div.
     const releasePage = (idx: number) => {
@@ -237,12 +240,12 @@ export const PreviewPanel = memo(function PreviewPanel({
 
     // Over 24 pages or the byte cap, release the least recently seen unwanted pages
     const evict = () => {
-      const victims = pickEvictions(
-        Array.from(drawn, ([index, d]) => ({ index, bytes: d.bytes, lastSeen: d.lastSeen })),
-        wanted,
-        { maxPages: 24, maxBytes: byteCapRef.current ?? 64 * 1024 * 1024 },
-      );
-      for (const v of victims) releasePage(v);
+      runEviction({
+        entries: Array.from(drawn, ([index, d]) => ({ index, bytes: d.bytes, lastSeen: d.lastSeen })),
+        latestWanted: wantedRef,
+        caps: { maxPages: 24, maxBytes: byteCapRef.current ?? 64 * 1024 * 1024 },
+        release: releasePage,
+      });
     };
 
     type DrawResult = "drawn" | "skipped" | "superseded";
@@ -294,6 +297,7 @@ export const PreviewPanel = memo(function PreviewPanel({
         wrapper.style.cssText = `position:absolute;top:0;left:0;transform-origin:0px 0px;transform:scale(${scale})`;
         wrapper.appendChild(canvas);
 
+        for (const c of div.querySelectorAll("canvas")) { c.width = 0; c.height = 0; }
         div.innerHTML = "";
         div.style.backgroundColor = "#ffffff";
         div.appendChild(wrapper);
@@ -388,7 +392,10 @@ export const PreviewPanel = memo(function PreviewPanel({
           pageRefsMap.current.set(i, el);
           observerRef.current?.observe(el);
         } else {
-          if (prev) observerRef.current?.unobserve(prev);
+          if (prev) {
+            observerRef.current?.unobserve(prev);
+            for (const c of prev.querySelectorAll("canvas")) { c.width = 0; c.height = 0; }
+          }
           pageRefsMap.current.delete(i);
           visibleRef.current.delete(i);
           drawnRef.current.delete(i);

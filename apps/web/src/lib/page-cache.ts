@@ -37,7 +37,7 @@ export function pickEvictions(
   return out;
 }
 
-/** Cached pages that must be cleared: another artifact's (unless wanted), or a different page size. */
+/** Cached pages that must be cleared: one whose index no longer exists, or (unless wanted) another artifact's or a different page size. */
 export function staleToClear(
   entries: Array<{ index: number; artifactId: number; width: number; height: number }>,
   current: { artifactId: number; pages: Array<{ width: number; height: number }> },
@@ -46,8 +46,23 @@ export function staleToClear(
   const out: number[] = [];
   for (const e of entries) {
     const p = current.pages[e.index];
-    const sizeDiffers = !p || p.width !== e.width || p.height !== e.height;
-    if ((e.artifactId !== current.artifactId && !wanted.has(e.index)) || sizeDiffers) out.push(e.index);
+    const sizeDiffers = !!p && (p.width !== e.width || p.height !== e.height);
+    // A wanted page keeps its canvas until the redraw replaces it, even if its size changed.
+    if (!p || (!wanted.has(e.index) && (e.artifactId !== current.artifactId || sizeDiffers))) out.push(e.index);
   }
   return out;
+}
+
+/**
+ * The eviction step of a draw pass. A pass that was cancelled can still attach
+ * late; it must protect the newest pass's wanted set (`latestWanted.current`),
+ * not its own stale one.
+ */
+export function runEviction(opts: {
+  entries: Array<{ index: number; bytes: number; lastSeen: number }>;
+  latestWanted: { current: Set<number> };
+  caps: { maxPages: number; maxBytes: number };
+  release: (index: number) => void;
+}): void {
+  for (const v of pickEvictions(opts.entries, opts.latestWanted.current, opts.caps)) opts.release(v);
 }
