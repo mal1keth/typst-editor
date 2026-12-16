@@ -203,3 +203,102 @@ test("17. direct string literal jumps to its opening quote", () => {
   assert.equal(r.line, 12);
   assert.equal(r.column, col("main", 12, '"'));
 });
+
+// ---- boundary / validation / consistency ----
+
+const filesOf = (name) => {
+  const m = readFixture(name);
+  return new Map([...m].map(([k, v]) => [k, v.split("\n")]));
+};
+const offsetIn = (ls, line, column) => {
+  let n = 0;
+  for (let i = 0; i < line; i++) n += ls[i].length + 1;
+  return n + column;
+};
+async function boundaryDriver(name = "boundary") {
+  const d = await loadCompiler();
+  const cc = raw(d);
+  mountFixture(d, readFixture(name));
+  const { artifact } = await compileVector(d);
+  assert.ok(artifact, `compile of ${name} failed`);
+  const svg = await renderSvg(artifact);
+  return { cc, rs: parseRuns(svg), pageCount: svg.split('class="typst-page"').length - 1 };
+}
+
+test("18. mid-character offsets are floored to the character", async () => {
+  const { cc, rs } = await boundaryDriver();
+  const ls = filesOf("boundary").get("main.typ");
+  const { run } = findWord(rs, "IXYZ");
+  const p = glyphPoint(run, 1, 0.25);
+  const r = cc.jump_from_click(p.page, p.x, p.y);
+  const column = ls[2].indexOf("ı");
+  assert.ok(r, "no result");
+  assert.equal(r.kind, "file");
+  assert.equal(r.path, "main.typ");
+  assert.equal(r.line, 2);
+  assert.equal(r.column, column);
+  assert.equal(r.offset, offsetIn(ls, 2, column));
+});
+
+test("19. non-integer or negative page and offset are rejected", () => {
+  const { run, charIndex } = findWord(runs, "bravo");
+  const p = glyphPoint(run, charIndex + 2, 0.25);
+  assert.equal(c.jump_from_click(NaN, p.x, p.y), undefined);
+  assert.equal(c.jump_from_click(0.5, p.x, p.y), undefined);
+  assert.equal(c.jump_from_click(-1, p.x, p.y), undefined);
+  assert.deepEqual(c.jump_from_cursor("main.typ", -1), []);
+  assert.deepEqual(c.jump_from_cursor("main.typ", NaN), []);
+  assert.deepEqual(c.jump_from_cursor("main.typ", 1.5), []);
+});
+
+test("20. a link to a page that does not exist gives undefined", async () => {
+  const { cc, rs } = await boundaryDriver();
+  const { run, charIndex } = findWord(rs, "yankee");
+  const p = glyphPoint(run, charIndex + 1, 0.25);
+  assert.equal(cc.jump_from_click(p.page, p.x, p.y), undefined);
+});
+
+for (const name of ["basic", "boundary"]) {
+  test(`21. every click result is internally consistent (${name})`, async () => {
+    const { cc, pageCount } = await boundaryDriver(name);
+    const fl = filesOf(name);
+    const counts = { file: 0, position: 0, url: 0 };
+    for (let pg = 0; pg < pageCount; pg++) {
+      for (let x = 0; x < 300; x += 2) {
+        for (let y = 0; y < 200; y += 2) {
+          const r = cc.jump_from_click(pg, x, y);
+          if (!r) continue;
+          const bad = (why) =>
+            assert.fail(`${name} page ${pg} x ${x} y ${y}: ${why}: ${JSON.stringify(r)}`);
+          counts[r.kind] = (counts[r.kind] ?? 0) + 1;
+          if (r.kind === "file") {
+            const ls = fl.get(r.path);
+            if (!ls) bad("unknown path");
+            if (r.package !== null) bad("package not null");
+            for (const k of ["offset", "line", "column"]) if (!Number.isInteger(r[k])) bad(`${k} not integer`);
+            if (!(r.line >= 0 && r.line < ls.length)) bad("line out of range");
+            if (!(r.column >= 0 && r.column <= ls[r.line].length)) bad("column out of range");
+            if (r.offset !== offsetIn(ls, r.line, r.column)) bad("offset inconsistent");
+          } else if (r.kind === "position") {
+            if (!(r.page >= 0 && r.page < pageCount)) bad("page out of range");
+          } else if (r.kind === "url") {
+            if (typeof r.url !== "string") bad("url not string");
+          }
+        }
+      }
+    }
+    assert.ok(counts.file >= 50, `${name}: only ${counts.file} file results`);
+    for (const [path, text] of readFixture(name)) {
+      if (path !== "main.typ") continue;
+      for (let o = 0; o <= text.length; o++) {
+        const res = cc.jump_from_cursor("main.typ", o);
+        assert.ok(Array.isArray(res), `${name} offset ${o}: not an array`);
+        for (const q of res) {
+          const ok = Number.isInteger(q.page) && q.page >= 0 && q.page < pageCount &&
+            Number.isFinite(q.x) && q.x >= 0 && q.x <= 300 && Number.isFinite(q.y) && q.y >= 0 && q.y <= 200;
+          assert.ok(ok, `${name} cursor offset ${o}: ${JSON.stringify(q)}`);
+        }
+      }
+    }
+  });
+}

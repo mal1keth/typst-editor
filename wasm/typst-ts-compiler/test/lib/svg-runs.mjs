@@ -96,7 +96,7 @@ export function parseRuns(svg) {
         e.run.text = decode(e.fo.text);
         e.run.box = e.fo.box;
       }
-      if (e && e.run && e.run.box) {
+      if (e && e.ownsRun && e.run.box) {
         const r = e.run;
         r.baseline = apply(r.toPage, 0, 0);
         delete r._tf;
@@ -118,6 +118,7 @@ export function parseRuns(svg) {
     const here = entry.isPage ? tf : multiply(acc, tf);
     entry.acc = here;
     if (name === "g" && a.class && a.class.split(/\s+/).includes("typst-text") && page >= 0) {
+      entry.ownsRun = true;
       entry.run = { page, text: "", toPage: here, glyphX: [], box: null, baseline: null };
     }
     const parentRun = [...stack].reverse().find((s) => s.run)?.run;
