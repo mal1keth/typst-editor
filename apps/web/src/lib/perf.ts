@@ -305,3 +305,4 @@ export type Perf = ReturnType<typeof createPerf>;
 
 /** The instrumentation, or null when the flag is off (the default). */
 export const perf: Perf | null = flagOn() ? createPerf() : null;
+if (perf) void import("./perf-reference").then((m) => m.installReference());

@@ -38,6 +38,9 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
+      - name: Compiler release script checks
+        run: node --test wasm/typst-ts-compiler/test/build-guards.test.mjs wasm/typst-ts-compiler/test/pin.test.mjs
+
       - name: Server tests
         run: pnpm --filter @typst-editor/server test
 

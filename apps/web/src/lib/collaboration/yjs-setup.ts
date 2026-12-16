@@ -799,7 +799,10 @@ export function setupCollaboration(
           // The server wrote the document to disk (`diskHash`), with this
           // tab's changes up to msg.seq if it has any.
           if (typeof msg.lineage === "string" && msg.lineage === lineage) {
-            if (typeof msg.seq === "number") confirmedSeq = Math.max(confirmedSeq, msg.seq);
+            if (typeof msg.seq === "number") {
+              confirmedSeq = Math.max(confirmedSeq, msg.seq);
+              perf?.mark("tp:yjs-saved", { seq: msg.seq, localSeq });
+            }
             // While a restore awaits its answer this tab holds its own
             // text, not what was written.
             if (!restorePending && typeof msg.diskHash === "string") diskRef = msg.diskHash;
