@@ -440,3 +440,20 @@ written against Node). Rust leaves before R-16 drop `test/harness/` from their a
 and later run it. Every other parity file in an acceptance command stays.
 Why: R-02..R-15 cannot pass it before those routes exist; it tests the harness, not the server.
 Applies to: R-02..R-15
+
+## D-039: What main's PR #4 (reconnect fix) changes for the Rust port
+Decision: PR #4 is on main and merged into the integration branch. HTTP-visible effects:
+- `recordEdit` gains `newGroup?: boolean` (start a group of its own even within 5 minutes; used by
+  the WebSocket save path). Amends D-014: `RecordEdit` gains `pub new_group: bool`; R-11 adds the
+  field and honours it (`source == Edit && user_id.is_some() && !new_group` reuses a recent group);
+  every HTTP caller passes `false`.
+- `POST /api/github/push` calls `flushProjectDocs(projectId)` after the link check and before the
+  token check, so open WebSocket documents are saved before files are read. Rust R-13 calls
+  `state.collab.flush_project(&project_id).await` at the same point (a stub that returns at once
+  until the WebSocket wave; add it to `ws::Collab` as `pub async fn flush_project(&self, project_id:
+  &str)` if R-01's stub lacks it).
+- The WebSocket protocol itself (v2: lineage, sessions, seq/saved acks, based restores, `?v=2`) is
+  ported in the WebSocket wave, after the perf plan's Phase C (protocol v3, binary incremental
+  updates) and the editor-binding fix land on main (owner's instruction, 2026-12-16).
+Why: keep the Rust port aligned with main's Node server.
+Applies to: R-11, R-13, R-19
