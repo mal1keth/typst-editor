@@ -350,3 +350,43 @@ one fast step running `node --test wasm/typst-ts-compiler/test/build-guards.test
 build.sh passes `--locked` to cargo (after `--`). Binaryen stays downloaded by wasm-pack (listed as
 remaining in the PR body).
 Applies to: K-1 (build.sh `--locked`), K-2
+
+## D-020: Round-2 review follow-ups (all Minor)
+Decision (scripts, leaf K-3):
+1. Locks (`acquire_lock` in lib/paths.sh): right after `mkdir "$lock"` write `pid` and a marker file
+   `owner` containing `typst-compiler`. A lock is taken over only if it has that marker AND (its pid is
+   not running per `ps -p <pid>`, which also sees other users' processes, OR it has no pid and is older
+   than 10 minutes). A lock dir without the marker is never deleted: exit 1 naming the path. If
+   removing a stale lock fails: exit 1 (never loop without sleeping).
+2. build.sh also takes `"$OUT.lock"` (same scheme as fetch.sh) around its final check-and-replace.
+3. `replaceable_dir` additionally requires `package.json` whose `name` is
+   `@typst-editor/typst-ts-web-compiler` (read with `node -e`).
+4. One `key=value` reader in lib (`kv_get <file> <key>`: first `key=` line, value verbatim to end of
+   line, no quote or comment processing) is used for UPSTREAM, TOOLCHAIN and RELEASE by every script;
+   build.sh no longer sources UPSTREAM.
+5. sha256 always via stdin (`shasum -a 256 < file` / `sha256sum < file`, first field).
+6. build.sh copies the six input files into its temp dir first and computes `inputsSha256`,
+   `patchSha256` and applies the patch from those copies.
+7. After applying the patch, build.sh fails unless TOOLCHAIN `wasm_bindgen` equals the `wasm-bindgen`
+   version in the checkout's Cargo.lock; with `TYPST_COMPILER_REQUIRE_WASM_BINDGEN=1` it also fails
+   unless `wasm-bindgen --version` on PATH reports that version (CI sets it).
+8. fetch.sh's curl: `--proto '=https,file' --connect-timeout 30 --max-time 900 --max-filesize 209715200`.
+9. Tests: the "ignores OUT_DIR" test is made able to fail (fetch.sh with `OUT_DIR=<fake repo root>` and
+   an empty-sha256 pin must exit 2 without "refusing"); a HOME-only refusal case; lock-marker cases
+   (a foreign dir at the lock path is left untouched and the script exits 1; a marked lock with a dead
+   pid is taken over); the new replaceable_dir rule; the kv reader with quotes/comments kept verbatim.
+10. README: the pin workflow order (commit RELEASE with the new tag/asset/url and empty sha256 in the
+    PR that changes inputs; publish after merge; then commit the sha256); the attestation check adds
+    `--signer-workflow mal1keth/typst-editor/.github/workflows/typst-compiler-wasm.yml` and tells the
+    pinner to confirm the source ref is `refs/heads/main` or a `typst-ts-compiler-*` tag; fetch.sh's
+    guard wording (it protects the repo root, the working directory and `$HOME`).
+Decision (workflow, leaf K-4):
+11. Build job outputs `sha256` (from pack.sh's `sha256=` line); publish verifies the downloaded
+    tarball's sha256 equals it before attesting or creating anything.
+12. The tag lookup distinguishes 404 (tag absent) from any other failure (fail the job).
+13. publish gets `environment: compiler-release` (GitHub creates it unprotected; the owner adds
+    protection later, see the PR body).
+14. The build step sets `TYPST_COMPILER_REQUIRE_WASM_BINDGEN: "1"`.
+Not fixed (PR body): artifact tampering by the test job is limited by 11 but the test job can still
+read the runtime token; a tag ruleset is the real fix for workflows edited on non-main refs; binaryen.
+Applies to: K-3, K-4

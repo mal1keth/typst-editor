@@ -11,3 +11,5 @@
 {"leaf": "J-7", "attempt": 1, "model": "sonnet", "status": "done", "tokens": 45303, "wave": 8, "note": "adds --target $GITHUB_SHA to gh release create (accepted: a manual run tags the built commit)"}
 {"leaf": "K-2", "attempt": 1, "model": "sonnet", "status": "done", "tokens": 32759, "wave": "R2", "note": "planner verified actionlint, D-018 if:, action pins vs tag list"}
 {"leaf": "K-1", "attempt": 1, "model": "sonnet", "status": "done", "tokens": 60464, "wave": "R2", "note": "planner verified 47/47, bash -n, RELEASE typst-ts-compiler-61baf75f212b"}
+{"review": "R2", "lens": "spec", "model": "opus", "verdict": "pass", "findings": "6 minor"}
+{"review": "R2", "lens": "cold-read", "model": "opus", "findings": "14 minor, 0 important"}
