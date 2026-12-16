@@ -1,6 +1,6 @@
 {
   "goal": "A patched typst.ts 0.7.0-rc2 web compiler that exports Typst's jump_from_click / jump_from_cursor, built reproducibly from a patch, with offline known-answer checks (wave 1 of preview click-to-jump).",
-  "integration_branch": "feat/preview-click-to-jump",
+  "integration_branch": "feat/click-to-jump-wiring",
   "acceptance": "bash .swarm/heavy.sh bash wasm/typst-ts-compiler/build.sh && node wasm/typst-ts-compiler/smoke.mjs && node --test wasm/typst-ts-compiler/test/*.test.mjs",
   "megafile_max_lines": 800,
   "verification": "strong",
@@ -331,6 +331,170 @@
       ],
       "acceptance": "actionlint .github/workflows/typst-compiler-wasm.yml",
       "spec": "SEE specs/K-4.md"
+    },
+    {
+      "id": "W-0",
+      "title": "Tests first: click maths and offset mapping",
+      "kind": "check",
+      "tier": "std",
+      "risk": "high",
+      "owns": [
+        "apps/web/src/components/Preview/previewPoint.test.ts",
+        "apps/web/src/lib/textMap.test.ts",
+        "apps/web/src/components/Preview/previewPoint.ts",
+        "apps/web/src/lib/textMap.ts"
+      ],
+      "reads": [],
+      "decisions": [
+        "D-024",
+        "D-025"
+      ],
+      "depends_on": [],
+      "acceptance": "see specs/W-0.md",
+      "spec": "SEE specs/W-0.md"
+    },
+    {
+      "id": "W-1",
+      "title": "Implement previewPoint.ts",
+      "kind": "impl",
+      "tier": "std",
+      "risk": "normal",
+      "owns": [
+        "apps/web/src/components/Preview/previewPoint.ts"
+      ],
+      "reads": [],
+      "decisions": [
+        "D-024"
+      ],
+      "depends_on": [
+        "W-0"
+      ],
+      "acceptance": "pnpm --filter @typst-editor/web exec vitest run src/components/Preview/previewPoint.test.ts",
+      "spec": "SEE specs/W-1.md"
+    },
+    {
+      "id": "W-3",
+      "title": "Implement textMap.ts",
+      "kind": "impl",
+      "tier": "std",
+      "risk": "normal",
+      "owns": [
+        "apps/web/src/lib/textMap.ts"
+      ],
+      "reads": [],
+      "decisions": [
+        "D-025"
+      ],
+      "depends_on": [
+        "W-0"
+      ],
+      "acceptance": "pnpm --filter @typst-editor/web exec vitest run src/lib/textMap.test.ts",
+      "spec": "SEE specs/W-3.md"
+    },
+    {
+      "id": "W-2",
+      "title": "Load our compiler; worker jump protocol; hook functions",
+      "kind": "impl",
+      "tier": "std",
+      "risk": "high",
+      "owns": [
+        "apps/web/src/workers/typst-compiler.worker.ts",
+        "apps/web/src/hooks/useTypstCompiler.ts",
+        "apps/web/src/lib/typst-wasm.ts",
+        "apps/web/src/lib/jump.ts",
+        "apps/web/package.json",
+        "pnpm-lock.yaml"
+      ],
+      "reads": [],
+      "decisions": [
+        "D-022",
+        "D-023",
+        "D-025"
+      ],
+      "depends_on": [
+        "W-0"
+      ],
+      "acceptance": "pnpm --filter @typst-editor/web type-check && pnpm --filter @typst-editor/web lint && bash $HEAVY pnpm --filter @typst-editor/web build && pnpm --filter @typst-editor/web test",
+      "spec": "SEE specs/W-2.md"
+    },
+    {
+      "id": "W-4",
+      "title": "Preview click to editor",
+      "kind": "impl",
+      "tier": "std",
+      "risk": "high",
+      "owns": [
+        "apps/web/src/hooks/useSourceJump.ts",
+        "apps/web/src/components/Preview/PreviewPanel.tsx",
+        "apps/web/src/components/Editor/EditorPanel.tsx",
+        "apps/web/src/components/Editor/jumpHighlight.ts",
+        "apps/web/src/components/Layout/EditorLayout.tsx"
+      ],
+      "reads": [],
+      "decisions": [
+        "D-023",
+        "D-024",
+        "D-025",
+        "D-026",
+        "D-028"
+      ],
+      "depends_on": [
+        "W-1",
+        "W-2",
+        "W-3"
+      ],
+      "acceptance": "pnpm --filter @typst-editor/web type-check && pnpm --filter @typst-editor/web lint && bash $HEAVY pnpm --filter @typst-editor/web build && pnpm --filter @typst-editor/web test",
+      "spec": "SEE specs/W-4.md"
+    },
+    {
+      "id": "W-6",
+      "title": "Ship the compiler with the app; record D-021",
+      "kind": "impl",
+      "tier": "std",
+      "risk": "high",
+      "owns": [
+        ".github/workflows/ci.yml",
+        ".github/workflows/typst-compiler-wasm.yml",
+        "Dockerfile",
+        ".dockerignore",
+        "README.md",
+        "wasm/typst-ts-compiler/README.md"
+      ],
+      "reads": [],
+      "decisions": [
+        "D-021",
+        "D-022",
+        "D-027"
+      ],
+      "depends_on": [
+        "W-2"
+      ],
+      "acceptance": "actionlint .github/workflows/*.yml",
+      "spec": "SEE specs/W-6.md"
+    },
+    {
+      "id": "W-5",
+      "title": "Code to preview with the marker",
+      "kind": "impl",
+      "tier": "std",
+      "risk": "high",
+      "owns": [
+        "apps/web/src/hooks/useSourceJump.ts",
+        "apps/web/src/components/Preview/PreviewPanel.tsx",
+        "apps/web/src/components/Preview/JumpMarker.tsx",
+        "apps/web/src/components/Editor/EditorPanel.tsx",
+        "apps/web/src/components/Layout/EditorLayout.tsx"
+      ],
+      "reads": [],
+      "decisions": [
+        "D-024",
+        "D-028"
+      ],
+      "depends_on": [
+        "W-4"
+      ],
+      "acceptance": "pnpm --filter @typst-editor/web type-check && pnpm --filter @typst-editor/web lint && bash $HEAVY pnpm --filter @typst-editor/web build && pnpm --filter @typst-editor/web test",
+      "spec": "SEE specs/W-5.md"
     }
   ]
 }
