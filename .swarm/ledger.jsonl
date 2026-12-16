@@ -25,3 +25,4 @@
 {"leaf": "T-05", "attempt": 1, "model": "sonnet", "status": "done", "wave": 4}
 {"leaf": "U-12", "attempt": 1, "model": "sonnet", "status": "done", "tokens": 31566, "wave": 5}
 {"leaf": "U-11", "attempt": 1, "model": "sonnet", "status": "done", "tokens": 33425, "wave": 5, "note": "planner confirmed the 14 new tests fail on the old code"}
+{"leaf": "U-13", "attempt": 1, "model": "haiku", "status": "done", "wave": 6}
