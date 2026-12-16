@@ -601,3 +601,17 @@ Decision:
     not `"table-lib.typ"` or `"mylib.typ"`.
   - The copy target stays `<slug>/lib.typ`.
 Applies to: T-04
+
+## D-029: No gradients in templates
+Decision: the editor's live preview (typst.ts canvas renderer) paints any gradient fill solid black, whether
+the gradient is on the page, a rect or text. PDF export and thumbnails are fine; the preview is not.
+- Templates must not use `gradient.` at all. Where a design asks for a gradient, draw it as stepped solid
+  bands.
+- birthday-invitation: draw its background in `page(background: ...)` as 64 equal-height full-width rects.
+  Band i (0 to 63) gets `color.mix((colours.peach, 100% - t), (colours.lilac, t))` with t = i / 63 × 100%.
+  The page fill stays `colours.peach` as a base.
+- `check.sh` fails any template whose `.typ` files contain `gradient.` (outside comments is not required:
+  any occurrence fails), with the message "templates/<slug> uses a gradient; the editor preview paints
+  gradients black (D-029)". Its header comment lists the rule.
+Supersedes: the gradient clause of D-015 and the invitation's page fill in TEMPLATE_DESIGNS.md.
+Applies to: T-05
