@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { statSync } from "node:fs";
 import * as Y from "yjs";
 import { eq } from "drizzle-orm";
@@ -23,6 +24,17 @@ export interface WsUserInfo {
   displayName: string;
   avatarUrl: string | null;
 }
+
+// ── Protocol version ──────────────────────────────────────────────────
+/**
+ * The collaboration protocol the web client must speak, sent as `?v=` on the
+ * socket URL (yjs-route.ts refuses any other). Version 2 added the `session`
+ * query parameter, the document's lineage and `savedSeq` to `sync`, `seq` to
+ * `update`, and the `saved` message; a client without them would double the
+ * text when it reconnects to a rebuilt document. The web client has its own
+ * copy of this number (yjs-setup.ts).
+ */
+export const YJS_PROTOCOL_VERSION = "2";
 
 // ── Incoming message size limit ───────────────────────────────────────
 /** Largest incoming WebSocket message accepted (8 MiB). */
@@ -92,23 +104,23 @@ function ownerIsGuestOrUnknown(projectId: string): boolean {
 }
 
 /**
- * Why a socket may not open `filePath`, or null if it may. A path on disk must
- * be a regular file (a folder is refused, even with its old document still in
- * memory); a path not on disk may be opened only by a real user, whose first
- * save creates it.
+ * Why a socket may not open `filePath` (`refusal`, null if it may), and
+ * whether the path is on disk. A path on disk must be a regular file (a
+ * folder is refused, even with its old document still in memory); a path not
+ * on disk may be opened only by a real user, whose first save creates it.
  * Throws for any stat error but ENOENT (e.g. ENOTDIR, a path through a file,
  * which Node 22 would report as missing under `throwIfNoEntry: false`).
  */
-function openRefusal(projectId: string, filePath: string): string | null {
+function openRefusal(projectId: string, filePath: string): { refusal: string | null; onDisk: boolean } {
   const fullPath = resolveProjectPath(projectId, filePath);
   let isFile: boolean;
   try {
     isFile = statSync(fullPath).isFile();
   } catch (err) {
     if ((err as NodeJS.ErrnoException | null)?.code !== "ENOENT") throw err;
-    return ownerIsGuestOrUnknown(projectId) ? FILE_NOT_FOUND_REASON : null;
+    return { refusal: ownerIsGuestOrUnknown(projectId) ? FILE_NOT_FOUND_REASON : null, onDisk: false };
   }
-  return isFile ? null : NOT_A_FILE_REASON;
+  return { refusal: isFile ? null : NOT_A_FILE_REASON, onDisk: true };
 }
 
 /**
@@ -135,7 +147,22 @@ function overGuestCaps(state: DocState, content: string): boolean {
 // ── Per-document state (file-level collaboration) ─────────────────────
 interface DocState {
   doc: Y.Doc;
+  /**
+   * Random id of this in-memory document, sent in `sync`. A document rebuilt
+   * from disk (after a restart or a GC) gets a new one, so a client can tell
+   * it apart from the one it last synced with: the two share no Yjs history
+   * and must not be merged.
+   */
+  lineage: string;
   conns: Set<WebSocket>;
+  /**
+   * Each session's last applied `seq` (its tab's change counter). Kept when
+   * the session's socket closes: the next save, or the GC's final one, still
+   * writes those changes, and records them in savedSeqs.
+   */
+  appliedSeqs: Map<string, number>;
+  /** The session of each open socket, to acknowledge its saves. */
+  sessions: Map<WebSocket, string>;
   dirty: boolean;
   projectId: string;
   filePath: string;
@@ -145,13 +172,111 @@ interface DocState {
   previousContent: string | null;
   /** The project's owner was a guest when last checked (see overGuestCaps). */
   ownerIsGuest: boolean;
+  /**
+   * The disk does not have the document's text though `dirty` is false: the
+   * file was not on disk when the document was built, or a save was skipped
+   * (over a guest cap), and nothing has been written since.
+   */
+  diskBehind: boolean;
 }
 
 const docs = new Map<string, DocState>();
 
+/**
+ * For each document key, each session's changes known to be on disk:
+ * session → highest seq written. A session is one tab's collaboration on one
+ * file, across its reconnects. Kept when the document is dropped from memory,
+ * so a tab whose socket closed before its `saved` message learns it from its
+ * next sync; lost on a restart. Both levels list the least recently updated
+ * entry first: at most maxSavedSeqsDocs documents, each with at most
+ * MAX_SAVED_SESSIONS_PER_DOC sessions.
+ */
+const savedSeqs = new Map<string, Map<string, number>>();
+const MAX_SAVED_SESSIONS_PER_DOC = 100;
+/** Changed only by tests. */
+let maxSavedSeqsDocs = 10_000;
+
+/** A session id a client may choose (the web client sends 32 hex digits). */
+const SESSION_RE = /^[A-Za-z0-9_-]{8,64}$/;
+
+/** Records that `session`'s changes up to `seq` are on disk. */
+function recordSaved(key: string, session: string, seq: number): void {
+  let saved = savedSeqs.get(key);
+  if (!saved) {
+    saved = new Map();
+    savedSeqs.set(key, saved);
+  }
+  const previous = saved.get(session);
+  if (previous !== undefined && previous >= seq) return;
+  // Deleted and set again, so both maps stay in order of last update.
+  saved.delete(session);
+  saved.set(session, seq);
+  dropOldest(saved, MAX_SAVED_SESSIONS_PER_DOC);
+  savedSeqs.delete(key);
+  savedSeqs.set(key, saved);
+  dropOldest(savedSeqs, maxSavedSeqsDocs);
+}
+
+/** Drops `map`'s first (least recently updated) entries beyond `max`. */
+function dropOldest(map: Map<string, unknown>, max: number): void {
+  for (const key of map.keys()) {
+    if (map.size <= max) return;
+    map.delete(key);
+  }
+}
+
+/** Test-only: lower the number of documents savedSeqs remembers (10,000 by default). */
+export function _setSavedSeqsDocLimitForTests(max: number): void {
+  maxSavedSeqsDocs = max;
+}
+
+/** Whether two decoded state vectors (client id → clock) are equal. */
+function sameStateVector(a: Map<number, number>, b: Map<number, number>): boolean {
+  if (a.size !== b.size) return false;
+  for (const [client, clock] of a) {
+    if (b.get(client) !== clock) return false;
+  }
+  return true;
+}
+
+/** Tells `conn` that its session's changes up to `seq` are on disk. */
+function sendSaved(conn: WebSocket, state: DocState, seq: number): void {
+  conn.send(JSON.stringify({ type: "saved", lineage: state.lineage, seq }));
+}
+
+/** How long after an edit a document is saved. Changed only by tests. */
+let saveDelayMs = 5000;
+/** How long after its last socket closes a document is dropped from memory. Changed only by tests. */
+let gcDelayMs = 60_000;
+
 /** Test-only: keys ("projectId:filePath") of the Y.Docs currently in memory. */
 export function _openDocKeysForTests(): string[] {
   return [...docs.keys()];
+}
+
+/** Test-only: shorten the save and GC delays (5 s and 60 s by default). */
+export function _setYjsTimersForTests(delays: { saveMs?: number; gcMs?: number }): void {
+  if (delays.saveMs !== undefined) saveDelayMs = delays.saveMs;
+  if (delays.gcMs !== undefined) gcDelayMs = delays.gcMs;
+}
+
+/**
+ * Test-only: forget every document as a crash would, unsaved changes
+ * included, and what was known about each session's saves. Their timers are
+ * cleared and they are marked clean, so nothing from them can be written
+ * later (say by a GC that a late socket close schedules).
+ */
+export function _dropAllDocsForTests(): void {
+  for (const state of docs.values()) {
+    if (state.saveTimer) clearTimeout(state.saveTimer);
+    if (state.gcTimer) clearTimeout(state.gcTimer);
+    state.saveTimer = null;
+    state.gcTimer = null;
+    state.dirty = false;
+    state.doc.destroy();
+  }
+  docs.clear();
+  savedSeqs.clear();
 }
 
 function getDocKey(projectId: string, filePath: string): string {
@@ -174,7 +299,10 @@ function getOrCreateDoc(projectId: string, filePath: string): DocState {
 
     state = {
       doc,
+      lineage: randomUUID(),
       conns: new Set(),
+      appliedSeqs: new Map(),
+      sessions: new Map(),
       dirty: false,
       projectId,
       filePath,
@@ -183,6 +311,7 @@ function getOrCreateDoc(projectId: string, filePath: string): DocState {
       recentEditors: new Map(),
       previousContent: content ?? "",
       ownerIsGuest: ownerIsGuestOrUnknown(projectId),
+      diskBehind: content === null,
     };
 
     // Track changes
@@ -208,7 +337,7 @@ function scheduleSave(state: DocState) {
   state.saveTimer = setTimeout(() => {
     persistDoc(state);
     state.saveTimer = null;
-  }, 5000);
+  }, saveDelayMs);
 }
 
 function persistDoc(state: DocState) {
@@ -233,6 +362,7 @@ function persistDoc(state: DocState) {
   if (overCap) {
     // Not written. Clear dirty so the GC's final persist does not retry it.
     state.dirty = false;
+    state.diskBehind = true;
     console.warn(
       `Yjs: not saving ${state.filePath} in guest project ${state.projectId}: over a guest storage limit`,
     );
@@ -252,6 +382,17 @@ function persistDoc(state: DocState) {
     );
     for (const conn of state.conns) conn.close(WS_CLOSE_INTERNAL_ERROR, SAVE_FAILED_REASON);
     return;
+  }
+
+  // Record each session's changes as on disk, and tell each open socket
+  // about its own. Nothing has run since the text was read, so the seqs
+  // describe the text written. A tab uses this to know whether it holds edits
+  // the disk may not have.
+  const key = getDocKey(state.projectId, state.filePath);
+  for (const [session, seq] of state.appliedSeqs) recordSaved(key, session, seq);
+  for (const [conn, session] of state.sessions) {
+    const seq = state.appliedSeqs.get(session);
+    if (seq !== undefined && conn.readyState === 1) sendSaved(conn, state, seq);
   }
 
   // Record edit history if content actually changed and we have editors
@@ -275,6 +416,7 @@ function persistDoc(state: DocState) {
   state.previousContent = newContent;
   state.recentEditors.clear();
   state.dirty = false;
+  state.diskBehind = false;
   notifyProjectChanged(state.projectId);
 }
 
@@ -297,17 +439,18 @@ function scheduleGC(state: DocState) {
       const key = getDocKey(state.projectId, state.filePath);
       docs.delete(key);
     }
-  }, 60000); // 60s after last disconnect
+  }, gcDelayMs);
 }
 
 /**
- * The document for a new socket, or the reason to refuse the socket: see
- * openRefusal, or FILE_UNREADABLE_REASON if the path cannot be checked or
- * read (logged).
+ * The document for a new socket and whether its file is missing from disk,
+ * or the reason to refuse the socket: see openRefusal, or
+ * FILE_UNREADABLE_REASON if the path cannot be checked or read (logged).
  */
-function openDoc(projectId: string, filePath: string): DocState | string {
+function openDoc(projectId: string, filePath: string): { state: DocState; missing: boolean } | string {
   try {
-    return openRefusal(projectId, filePath) ?? getOrCreateDoc(projectId, filePath);
+    const { refusal, onDisk } = openRefusal(projectId, filePath);
+    return refusal ?? { state: getOrCreateDoc(projectId, filePath), missing: !onDisk };
   } catch (err) {
     console.error(
       `Yjs: cannot open ${JSON.stringify(filePath)} in project ${projectId} (${errorCode(err)}); refusing the socket`,
@@ -395,27 +538,51 @@ export function handleYjsConnection(
   filePath: string,
   permission: string,
   userInfo: WsUserInfo | null,
+  /** The tab's session id from the socket URL, if any (see savedSeqs). */
+  requestedSession?: string,
 ) {
   // -- File-level doc state --
   // Refused (see openDoc) rather than left open: the socket would hang with
   // no document.
-  const state = openDoc(projectId, filePath);
-  if (typeof state === "string") {
-    ws.close(WS_CLOSE_POLICY_VIOLATION, state);
+  const opened = openDoc(projectId, filePath);
+  if (typeof opened === "string") {
+    ws.close(WS_CLOSE_POLICY_VIOLATION, opened);
     return;
   }
+  const { state, missing } = opened;
   state.conns.add(ws);
+  // The client's id is scoped to its user, so another user who learns it
+  // cannot change what this one is told. An id that is not one a client
+  // would choose is replaced by a new one: this socket's saves are still
+  // acknowledged, but a later socket is not told of them.
+  const session =
+    requestedSession !== undefined && SESSION_RE.test(requestedSession)
+      ? `${userInfo?.userId ?? "anon"}:${requestedSession}`
+      : randomUUID();
+  state.sessions.set(ws, session);
+  const key = getDocKey(projectId, filePath);
 
   const doc = state.doc;
 
-  // Send initial sync
-  const encoder = Y.encodeStateAsUpdate(doc);
-  ws.send(
-    JSON.stringify({
-      type: "sync",
-      data: Array.from(encoder),
-    })
-  );
+  /** The document's whole state, and what this socket needs to know to use it. */
+  function sendSync() {
+    ws.send(
+      JSON.stringify({
+        type: "sync",
+        data: Array.from(Y.encodeStateAsUpdate(doc)),
+        lineage: state.lineage,
+        // This session's changes known to be on disk, from earlier sockets.
+        savedSeq: savedSeqs.get(key)?.get(session),
+        // The file was not on disk when this socket opened (deleted or
+        // renamed elsewhere, or not created yet).
+        missing: missing || undefined,
+        // This socket's updates are ignored, so it must not wait on one.
+        readOnly: permission === "read" || undefined,
+      })
+    );
+  }
+
+  sendSync();
 
   // -- Project-level presence --
   const presence = getOrCreatePresence(projectId);
@@ -436,6 +603,22 @@ export function handleYjsConnection(
         // Reject updates from read-only users
         if (permission === "read") return;
 
+        // A restore (`base` set): the client's text written over the state
+        // it synced. Applied on any other state, it could keep two copies of
+        // the text, so it is refused and the client gets the current state
+        // to restore onto instead.
+        const restore = msg.base !== undefined;
+        if (
+          restore &&
+          !sameStateVector(
+            Y.decodeStateVector(new Uint8Array(msg.base)),
+            Y.decodeStateVector(Y.encodeStateVector(doc)),
+          )
+        ) {
+          sendSync();
+          return;
+        }
+
         // Track who made this edit for history attribution
         if (userInfo) {
           state.recentEditors.set(userInfo.userId, userInfo);
@@ -443,6 +626,16 @@ export function handleYjsConnection(
 
         const update = new Uint8Array(msg.data);
         Y.applyUpdate(doc, update);
+        if (typeof msg.seq === "number") {
+          state.appliedSeqs.set(session, Math.max(state.appliedSeqs.get(session) ?? 0, msg.seq));
+          if (!state.dirty && !state.diskBehind) {
+            // The update changed nothing and the disk has the document's
+            // text, so no save will run to acknowledge it: do it now.
+            recordSaved(key, session, msg.seq);
+            sendSaved(ws, state, msg.seq);
+          }
+          // Otherwise the next successful save acknowledges it (persistDoc).
+        }
 
         // Broadcast to other clients on the same file
         for (const conn of state.conns) {
@@ -455,6 +648,7 @@ export function handleYjsConnection(
             );
           }
         }
+        if (restore) ws.send(JSON.stringify({ type: "restored" }));
       } else if (msg.type === "awareness") {
         // Broadcast awareness to all other clients on the same file
         for (const conn of state.conns) {
@@ -471,6 +665,7 @@ export function handleYjsConnection(
   ws.addEventListener("close", () => {
     // -- File-level cleanup --
     state.conns.delete(ws);
+    state.sessions.delete(ws);
 
     // Schedule GC if no more connections to this file
     if (state.conns.size === 0) {
