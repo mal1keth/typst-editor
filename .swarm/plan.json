@@ -1,0 +1,36 @@
+{
+  "goal": "Make rust-server a drop-in replacement for apps/server, proven by a black-box parity suite (tests/parity) that passes against both servers",
+  "integration_branch": "test/feat-phase-r-rust-660236",
+  "acceptance": "pnpm --filter @typst-editor/server test && pnpm --filter @typst-editor/parity test:node && pnpm -r --if-present run type-check && pnpm -r --if-present run lint",
+  "megafile_max_lines": 800,
+  "verification": "strong",
+  "frozen": ["tests/parity/src/", "tests/parity/test/"],
+  "leaves": [
+    {
+      "id": "K0-01",
+      "title": "Parity harness scaffold (tests/parity)",
+      "kind": "check",
+      "tier": "std",
+      "risk": "high",
+      "owns": ["tests/parity/", "pnpm-workspace.yaml", "pnpm-lock.yaml"],
+      "reads": [".swarm/DESIGN.md", "apps/server/test/helpers.ts", "apps/server/test/setup.ts", "apps/server/package.json", "apps/server/eslint.config.js", "apps/server/src/lib/jwt.ts", "apps/server/src/db/init.ts", "apps/server/src/lib/thumbnails.ts"],
+      "decisions": ["D-001", "D-002", "D-003", "D-004", "D-005"],
+      "depends_on": [],
+      "acceptance": "pnpm install --frozen-lockfile && pnpm --filter @typst-editor/parity type-check && pnpm --filter @typst-editor/parity lint && pnpm --filter @typst-editor/parity test:node",
+      "spec": "See .swarm/specs/K0-01.md"
+    },
+    {
+      "id": "K0-02",
+      "title": "Node test hooks (D-004) in apps/server",
+      "kind": "impl",
+      "tier": "std",
+      "risk": "normal",
+      "owns": ["apps/server/src/lib/env.ts", "apps/server/src/routes/auth.ts", "apps/server/src/routes/github.ts", "apps/server/src/lib/cleanup.ts", "apps/server/src/lib/thumbnails.ts", "apps/server/src/index.ts", "apps/server/src/app.ts", "apps/server/test/test-hooks.test.ts"],
+      "reads": [".swarm/DESIGN.md"],
+      "decisions": ["D-001", "D-004"],
+      "depends_on": [],
+      "acceptance": "pnpm --filter @typst-editor/server test && pnpm --filter @typst-editor/server type-check && pnpm --filter @typst-editor/server lint",
+      "spec": "See .swarm/specs/K0-02.md"
+    }
+  ]
+}
