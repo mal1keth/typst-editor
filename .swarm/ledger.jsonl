@@ -63,3 +63,4 @@
 {"leaf": "R-04", "attempt": 1, "model": "sonnet", "status": "done", "wave": "R3"}
 {"leaf": "R-05", "attempt": 1, "model": "sonnet", "status": "done", "wave": "R4"}
 {"leaf": "R-12", "attempt": 1, "model": "sonnet", "status": "done", "wave": "R4"}
+{"leaf": "F-R03", "attempt": 1, "model": "sonnet", "status": "done", "wave": "R-fix"}
