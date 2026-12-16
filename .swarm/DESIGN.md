@@ -1,0 +1,123 @@
+# Swarm design log: preview click-to-jump (own typst.ts compiler build)
+
+Goal: clicking text in the live preview moves the editor cursor to that text's source, exactly as the
+Typst web app does, using Typst's own `typst_ide::jump_from_click` compiled into a patched typst.ts
+web compiler. Wave 1 (this file's J-leaves) builds and checks the patched compiler. The app wiring
+(worker, preview click, editor cursor) is a later wave, cut after the perf-fix branch
+`test/gallant-wing-28e422` merges, because that branch rewrites the same files.
+
+Only the root planner writes this file. A changed decision gets a new ID that says `Supersedes: D-xxx`.
+Note: the perf-fix swarm also keeps a `.swarm/` directory on its own branch. Before this branch goes
+to a PR, `.swarm/` moves to `docs/swarm/click-to-jump/` (planner's job), so the two never conflict.
+
+## D-001: Integration branch and workflow
+Decision: The integration branch is `feat/preview-click-to-jump` (worktree
+`/Users/z/prog/typst-editor/.claude/worktrees/feat-preview-jump`). Leaf branches are
+`swarm/<leaf>-a<attempt>`, cut from it. Nothing is pushed. Workers never merge; the merger does.
+`apps/server/data` is never read or written. Fable is never used for implementation.
+Heavy commands (any `cargo`/`wasm-pack` build, any web build) run inside
+`bash .swarm/heavy.sh <command…>`, a lock shared with other sessions on this Mac
+(`/tmp/typst-editor-heavy.lock`); this Mac swaps when two builds run at once.
+Why: owner's instructions; other sessions build on the same machine.
+Applies to: all leaves
+
+## D-002: The fork is a patch plus a reproducible build script
+Decision: Our compiler is upstream typst.ts at tag `v0.7.0-rc2`
+(commit `af2047eb986155ca5171a2370db359e5f4aa1404`, Typst 0.14.2, typst git rev `951788c`) plus one
+patch. Nothing from upstream is vendored into this repo. Files (all under `wasm/typst-ts-compiler/`):
+- `UPSTREAM`: three lines: `repo=https://github.com/Myriad-Dreamin/typst.ts.git`, `tag=v0.7.0-rc2`,
+  `commit=af2047eb986155ca5171a2370db359e5f4aa1404`.
+- `jump.patch`: output of `git diff` in the upstream checkout (paths relative to its root), touching
+  only `packages/compiler/Cargo.toml`, `packages/compiler/src/lib.rs`, a new
+  `packages/compiler/src/jump.rs`, and `Cargo.lock` (whatever cargo changes by itself).
+- `build.sh` (bash, `set -euo pipefail`), environment (all optional):
+  `TYPST_TS_DIR` (default `$HOME/.cache/typst-editor/typst.ts-af2047e`),
+  `CARGO_TARGET_DIR` (default `$TYPST_TS_DIR/target`),
+  `OUT_DIR` (default `<repo root>/wasm/dist/typst-ts-web-compiler`). Steps:
+  1. If `TYPST_TS_DIR` doesn't exist: `git clone --depth 1 --branch v0.7.0-rc2 <repo> "$TYPST_TS_DIR"`.
+     Fail unless `git -C "$TYPST_TS_DIR" rev-parse HEAD` equals the pinned commit.
+  2. Reset it to pristine (`git checkout -- .` and `git clean -fd -- packages/compiler`), then
+     `git apply` the patch (fail loudly if it doesn't apply).
+  3. In `packages/compiler`: `wasm-pack build --release --target web --scope myriaddreamin --
+     --no-default-features --features web,misc`, then `node ../tools/wasm-debundle.mjs`.
+     (Upstream's own `build` script, plus `--release` spelled out.)
+  4. Assemble `OUT_DIR` from scratch: `OUT_DIR/pkg/` gets `wasm-pack-shim.mjs`,
+     `wasm-pack-shim.d.mts`, `typst_ts_web_compiler.mjs`, `typst_ts_web_compiler.d.ts`,
+     `typst_ts_web_compiler_bg.wasm`, `typst_ts_web_compiler_bg.wasm.d.ts` from
+     `packages/compiler/pkg/`; `OUT_DIR/package.json` is upstream's `packages/compiler/package.json`
+     with `name` = `@typst-editor/typst-ts-web-compiler`, `version` = `0.7.0-rc2-jump.1`,
+     `"private": true`, and `scripts`/`devDependencies` removed (keep `exports`, `files`, `module`,
+     `types`, `type`); `OUT_DIR/BUILD_INFO.json` =
+     `{ "upstreamCommit", "patchSha256", "wasmSha256", "wasmBytes" }` (no timestamps: reproducible).
+  5. Print the wasm path and size.
+- `wasm/dist/` is git-ignored (add `wasm/dist/` to the root `.gitignore`).
+The JS glue must match the wasm, so the app will load our glue with typst.ts's
+`init({ getWrapper: () => import(<our pkg>), getModule: () => <our wasm url> })`; no npm override,
+so tools that pin the stock build (the perf reference oracle) keep the stock glue.
+Why: a patch is reviewable and rebases onto later typst.ts tags; nothing large enters git.
+Applies to: J-1, J-2
+
+## D-003: The jump API added to the compiler (wasm-bindgen, on `TypstCompiler`)
+Decision: Two methods on the existing `#[wasm_bindgen] impl TypstCompiler` (JS names are the Rust names):
+```rust
+pub fn jump_from_click(&self, page: u32, x: f64, y: f64) -> Result<JsValue, JsValue>;
+pub fn jump_from_cursor(&self, path: String, utf16_offset: u32) -> Result<JsValue, JsValue>;
+```
+State: the last successfully compiled paged document and the world it was compiled in.
+- `TypstCompiler` gains a private field `jump: Rc<RefCell<Option<JumpState>>>`
+  (`struct JumpState { graph: Arc<WorldComputeGraph<BrowserCompilerFeat>>, doc: Arc<TypstPagedDocument> }`),
+  created empty in `TypstCompiler::new`.
+- `TypstCompiler::snapshot` hands a clone of that `Rc` to the `TypstCompileWorld` it creates
+  (new private field). `TypstCompileWorld::do_compile_paged`, whenever it returns `Some(doc)`,
+  stores `JumpState { graph: self.graph.clone(), doc }` in the slot. Every compile path goes
+  through it (`get_artifact` for vector and PDF, `incr_compile`, `compile(0, ..)`, `query`).
+  A compile that fails leaves the slot unchanged. `reset()` leaves it unchanged.
+- `jump_from_click(page, x, y)`: `page` is 0-based, `x`/`y` are Typst pt from the page's
+  top-left. Returns `undefined` when nothing was compiled yet, the page doesn't exist, or
+  `typst_ide::jump_from_click(world, &doc, &doc.pages[page].frame, Point::new(Abs::pt(x), Abs::pt(y)))`
+  is `None`. Otherwise a plain JS object:
+  - `Jump::File(id, byte)` → `{ kind: "file", path, package, offset, line, column }` where
+    `path` = `id.vpath().as_rootless_path()` with `/` separators (e.g. `"main.typ"`, `"sub/lib.typ"`);
+    `package` = `null` for project files, else the package spec's Display (`"@preview/name:1.2.3"`);
+    with `lines = source.lines()` of `world.source(id)`: `offset` = `lines.byte_to_utf16(byte)`,
+    `line` = `lines.byte_to_line(byte)` (0-based),
+    `column` = `offset - lines.byte_to_utf16(lines.line_to_byte(line))` (0-based, UTF-16 units).
+    If any of these is `None` (byte past the end), clamp `byte` to the source length first.
+  - `Jump::Url(url)` → `{ kind: "url", url: url.as_str() }`.
+  - `Jump::Position(pos)` → `{ kind: "position", page: pos.page.get() - 1, x: pos.point.x.to_pt(), y: pos.point.y.to_pt() }`.
+- `jump_from_cursor(path, utf16_offset)`: `path` is a rootless project path like `"sub/lib.typ"`
+  (a leading `/` is stripped). Returns a JS array (possibly empty, never `undefined`) of
+  `{ page, x, y }` (0-based page, pt) from `typst_ide::jump_from_cursor(&doc, &source, byte)`,
+  where `source` = `world.source(FileId::new(None, VirtualPath::new(path)))` and
+  `byte` = `lines.utf16_to_byte(utf16_offset)` (clamped to the source length when `None`).
+  Nothing compiled, or the file isn't in the world → `[]`.
+- The world passed to typst-ide is a private newtype in `jump.rs`
+  (`struct IdeView<'a>(&'a dyn typst::World)`) implementing `typst::World` by delegating all seven
+  methods (`library`, `book`, `main`, `source`, `file`, `font`, `today`) and
+  `typst_ide::IdeWorld` with `upcast` returning `self`. The `&dyn World` is `&state.graph.snap.world`.
+- Neither method panics on any input (NaN/negative/huge coordinates, unknown paths, empty documents):
+  no `unwrap`/`expect`/indexing that can fail.
+- `typst-ide` is added to `packages/compiler/Cargo.toml` as `typst-ide.workspace = true`
+  (already in the workspace, patched to the same typst git tag as `typst`).
+Why: `typst_ide::jump_from_click` is exactly what the Typst web app uses (Str literals jump to the
+literal's start, markup text to the clicked glyph). Storing the state inside the compiler means the
+worker needs no new protocol to hand documents around; UTF-16 offsets are what CodeMirror uses.
+Applies to: J-1, J-2, later app leaves
+
+## D-004: Known-answer checks for the jump API (Node, offline)
+Decision: `wasm/typst-ts-compiler/test/` holds `node:test` suites run with
+`node --test wasm/typst-ts-compiler/test/` from the repo root. They load the compiler package from
+`process.env.JUMP_COMPILER_PKG` (default `wasm/dist/typst-ts-web-compiler`), using the typst.ts driver
+and renderer from `apps/web/node_modules/@myriaddreamin/` (stock 0.7.0-rc2):
+`createTypstCompiler().init({ getWrapper: () => import(<pkg>/pkg/wasm-pack-shim.mjs), getModule: () => readFileSync(<pkg>/pkg/typst_ts_web_compiler_bg.wasm), beforeBuild: [loadFonts(<Noto Sans bytes>, { assets: false }), withAccessModel(new MemoryAccessModel())] })`.
+Fonts: only `apps/web/public/fonts/typst/NotoSans-*.ttf`; fixtures `#set text(font: "Noto Sans")`;
+no network, no math. The raw wasm object is the driver's `compiler` property (`driver.compiler`).
+Click targets come from the stock renderer's SVG (`renderSvg({ format: "vector", artifactContent })`),
+never from the jump API itself: a text run is a `g.typst-text` element whose accumulated
+`transform` maps run units to page pt, with one `<use x=…>` per glyph (1:1 with characters for
+Noto Sans text without ligatures) and the run text in its `foreignObject`. A click at 25% of a
+glyph's advance must land exactly on that character's offset (typst-ide moves to the next
+character only past half the glyph).
+The suites must fail against the stock compiler (no `jump_from_click`), and are frozen once merged:
+no impl leaf may change them.
+Applies to: J-1 (writes them), J-2 (must pass them after merge)
