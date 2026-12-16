@@ -171,6 +171,15 @@ const cases: Case[] = [
   { name: "smallCaps, selection", input: "a ‹bc› d", cmd: smallCaps, expect: "compiles" },
   { name: "math, selection", input: "a ‹x› b", cmd: math, expect: "compiles" },
   { name: "math, cursor outside a word", input: "a ‸ b", cmd: math, expect: "compiles" },
+  // D-047(b): an empty bold or italic is #strong[] / #emph[], which compiles without the "no text within" warning.
+  { name: "bold, cursor outside a word (D-047(b))", input: "a ‸ b", cmd: bold, expect: "compiles" },
+  { name: "italic, cursor outside a word (D-047(b))", input: "a ‸ b", cmd: italic, expect: "compiles" },
+  // D-047(a): a heading or bullet on a blank line between paragraphs.
+  { name: "setHeading 1 on a blank line between paragraphs (D-047(a))", input: "a\n‸\nb", cmd: (s) => setHeading(s, 1), expect: "compiles" },
+  { name: "toggleList on a blank line between paragraphs (D-047(a))", input: "a\n‸\nb", cmd: (s) => toggleList(s, "-"), expect: "compiles" },
+  // V-07 fuzz #1802 and #51: the close ends like the selection.
+  { name: "highlight over tem[0] in a list item (fuzz #1802)", input: "+ i‹tem[0]›", cmd: highlight, expect: "compiles" },
+  { name: "bold over a selection ending in ; (fuzz #51)", input: "usr/bi‹n / _e_ /\n- ;›", cmd: bold, expect: "either" },
   { name: "toggleMarkup with * wraps", input: "a ‹bc› d", cmd: (s) => toggleMarkup(s, "*", "*"), expect: "compiles" },
   { name: "toggleFunction with emph wraps", input: "a ‹bc› d", cmd: (s) => toggleFunction(s, "emph"), expect: "compiles" },
 

@@ -253,6 +253,42 @@ function lineStartsWith(after: string, root: TNode, line: TargetLine): string | 
   return null;
 }
 
+/** D-044(a) per-character check for the given parts; null when fine. */
+function outsideProblem(before: string, after: string, leavesBefore: Leaf[], leavesAfter: Leaf[], parts: EditPart[]): string | null {
+  const inside = (c: number) => parts.some((p) => p.span.beforeFrom <= c && c < p.span.beforeTo);
+  for (const l of leavesBefore) {
+    if (l.from === l.to) continue; // an empty node carries no text
+    for (let c = l.from; c < l.to; c++) {
+      if (inside(c)) continue;
+      const m = mapOutside(c, parts);
+      // D-047(a): whitespace only needs to be the same character.
+      if (/\s/.test(before.charAt(c))) {
+        if (after.charAt(m) !== before.charAt(c)) return `text outside the edit changed at ${c}`;
+        continue;
+      }
+      const a = leafAt(leavesAfter, m);
+      if (!a || !sameKind(l.kind, a.kind) || l.path !== a.path) {
+        return `text outside the edit changed meaning at ${c}`;
+      }
+    }
+  }
+  return null;
+}
+
+/** The span between the longest common prefix and suffix of before and after. */
+function minimalSpan(before: string, after: string): EditSpan {
+  const max = Math.min(before.length, after.length);
+  let p = 0;
+  while (p < max && before.charCodeAt(p) === after.charCodeAt(p)) p++;
+  let s = 0;
+  while (s < max - p && before.charCodeAt(before.length - 1 - s) === after.charCodeAt(after.length - 1 - s)) s++;
+  return { beforeFrom: p, beforeTo: before.length - s, afterFrom: p, afterTo: after.length - s };
+}
+
+function sameSpan(a: EditSpan, b: EditSpan): boolean {
+  return a.beforeFrom === b.beforeFrom && a.beforeTo === b.beforeTo && a.afterFrom === b.afterFrom && a.afterTo === b.afterTo;
+}
+
 export function validateEdit(before: string, after: string, info: EditInfo): Validation {
   const beforeRoot = parseTypst(before);
   const afterRoot = parseTypst(after);
@@ -318,17 +354,22 @@ export function validateEdit(before: string, after: string, info: EditInfo): Val
     }
   }
 
-  // D-044(a): every character outside the edit keeps its leaf kind and path.
-  const inside = (c: number) => info.parts.some((p) => p.span.beforeFrom <= c && c < p.span.beforeTo);
-  for (const l of leavesBefore) {
-    if (l.from === l.to) continue; // an empty node carries no text
-    for (let c = l.from; c < l.to; c++) {
-      if (inside(c)) continue;
-      const a = leafAt(leavesAfter, mapOutside(c, info.parts));
-      if (!a || !sameKind(l.kind, a.kind) || l.path !== a.path) {
-        return fail(`text outside the edit changed meaning at ${c}`);
-      }
-    }
+  // D-044(a): every character outside the edit keeps its leaf kind and path
+  // (D-047(a): whitespace only keeps its character).
+  const problem = outsideProblem(before, after, leavesBefore, leavesAfter, info.parts);
+  if (problem) return fail(problem);
+  // For wraps, unwraps and replaces, the same check on the minimal diff span
+  // (longest common prefix and suffix). When the inserted text ends like the
+  // selection (`]` after `[0]`, `;` after `;`), the minimal diff reads the
+  // selection's last character as outside the edit; it must keep its meaning
+  // under that reading too. (Line commands and inserts change the kind of
+  // their own lines or text by design.)
+  const minimal = minimalSpan(before, after);
+  const inline = info.parts.every((p) => p.expect.type === "wrap" || p.expect.type === "unwrap" || p.expect.type === "replace");
+  const own = info.parts.length === 1 && sameSpan(info.parts[0]!.span, minimal);
+  if (inline && !own) {
+    const p2 = outsideProblem(before, after, leavesBefore, leavesAfter, [{ span: minimal, expect: { type: "replace" } }]);
+    if (p2) return fail(`${p2} (minimal diff)`);
   }
   return { ok: true };
 }

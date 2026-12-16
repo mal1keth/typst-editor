@@ -115,8 +115,9 @@ describe("toggleMarkup via bold and italic", () => {
     expect(run(bold, "a *b‸c* d")).toBe("a b‸c d");
   });
 
-  it("inserts an empty pair with the cursor between when outside a word", () => {
-    expect(run(bold, "a ‸ d")).toBe("a *‸* d");
+  it("inserts an empty #strong[] with the cursor inside when outside a word (D-047(b))", () => {
+    expect(run(bold, "a ‸ d")).toBe("a #strong[‸] d");
+    expect(run(italic, "a ‸ d")).toBe("a #emph[‸] d");
   });
 
   it("handles a non-ASCII word", () => {
@@ -310,8 +311,8 @@ describe("setHeading", () => {
     expect(run(h(1), "x‹a\n\nb›")).toBe("= x‹a\n\n= b›");
   });
 
-  it("refuses a single blank line between paragraphs (D-044(a): the Parbreak becomes two Spaces)", () => {
-    expect(docAfter(h(1), "a\n‸\nb")).toBe(REFUSED);
+  it("gives a single blank line the prefix", () => {
+    expect(docAfter(h(1), "a\n‸\nb")).toBe("a\n= \nb");
   });
 
   it("returns null when the line is already at that level", () => {
@@ -371,8 +372,8 @@ describe("toggleList", () => {
     expect(run(dash, "x‹a\n\nb›")).toBe("- x‹a\n\n- b›");
   });
 
-  it("refuses a blank line between paragraphs (D-044(a): the Parbreak becomes two Spaces)", () => {
-    expect(run(dash, "a\n‸\nb")).toBe(REFUSED);
+  it("inserts a marker on a blank line, cursor after it", () => {
+    expect(run(dash, "a\n‸\nb")).toBe("a\n- ‸\nb");
   });
 
   it("touches a line once when two ranges are on it", () => {
@@ -674,8 +675,8 @@ describe("D-033 wrapping never produces broken markup", () => {
 
   it("(d) an empty pair next to a marker is validated like any other candidate", () => {
     // The first two inputs already have an unclosed strong; the inserts add no error.
-    expect(run(bold, "a *‸ b")).toBe("a *#strong[‸]; b");
-    expect(run(bold, "a ‸* b")).toBe("a *‸** b");
+    expect(run(bold, "a *‸ b")).toBe("a *#strong[‸] b");
+    expect(run(bold, "a ‸* b")).toBe("a #strong[‸]* b");
     expect(run(math, "$a$‸$b$")).toBe("$a$$‸$$b$");
     expect(run(italic, "a `‸ b")).toBe(REFUSED);
   });
@@ -763,7 +764,7 @@ describe("D-040 generate, validate, fall back, refuse", () => {
     expect(run(bold, "/u‸sr/bin")).toBe("/#strong[u‸sr];/bin");
     expect(run(bold, "‹/usr/bin›")).toBe("#strong[‹/usr/bin›];");
     expect(run(bold, "‹src/›")).toBe("#strong[‹src/›];");
-    expect(run(bold, "km/‸ x")).toBe("km/#strong[‸]; x");
+    expect(run(bold, "km/‸ x")).toBe("km/#strong[‸] x");
   });
 
   it("I-B: a function wrapper followed by .x, ( or [ ends with ;", () => {
@@ -964,6 +965,28 @@ describe("D-044 stricter validation (from the first fuzz run)", () => {
         {
           span: { beforeFrom: 0, beforeTo: 2, afterFrom: 0, afterTo: 4 },
           expect: { type: "wrap", form: "markup", node: "Equation", wrapFrom: 0, wrapTo: 4, selFrom: 1, selTo: 3 },
+        },
+      ],
+    });
+    expect(v.ok).toBe(false);
+  });
+});
+
+describe("V-07: the outside check under the minimal diff", () => {
+  it("highlight over tem[0] keeps the ] as text: the close gets a ; (fuzz #1802)", () => {
+    expect(run(highlight, "+ i‹tem[0]›")).toBe("+ i#highlight[‹tem[0]›];");
+  });
+
+  it("bold over a selection ending in ; is refused: #strong[…;]; reads the ; as a terminator (fuzz #51)", () => {
+    expect(run(bold, "= usr/bin ,\nusr/bi‹n / _e_ /\n- ;›")).toBe(REFUSED);
+  });
+
+  it("validateEdit checks the minimal diff span for wraps", () => {
+    const v = validateEdit("a[0]", "#highlight[a[0]]", {
+      parts: [
+        {
+          span: { beforeFrom: 0, beforeTo: 4, afterFrom: 0, afterTo: 16 },
+          expect: { type: "wrap", form: "function", name: "highlight", wrapFrom: 0, wrapTo: 16, selFrom: 11, selTo: 15 },
         },
       ],
     });

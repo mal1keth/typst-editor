@@ -308,6 +308,8 @@ interface WrapCommand {
   ownMarkup: MarkupKind | null;
   ownFunction: string | null;
   forms: Form[];
+  /** D-047(b): forms for an empty cursor outside a word (default: `forms`). */
+  emptyForms?: Form[];
 }
 
 /** D-040 point 1: remove the wrapper of `node`; the content stays. */
@@ -371,9 +373,10 @@ function runWrap(state: EditorState, cmd: WrapCommand): FormatResult {
     const t = targetOf(doc, range);
     const node = innermost(own, range, t, true);
     if (node) return firstValid(state, [unwrapEdit(range, node)]);
+    const forms = t.from === t.to && cmd.emptyForms ? cmd.emptyForms : cmd.forms;
     return firstValid(
       state,
-      cmd.forms.map((f) => wrapEdit(range, t.from, t.to, f)),
+      forms.map((f) => wrapEdit(range, t.from, t.to, f)),
     );
   });
   return finish(state, outcomes);
@@ -387,12 +390,22 @@ const MARKUP_COMMANDS: Record<string, WrapCommand> = {
       { form: "markup", node: "Strong", open: "*", close: "*" },
       { form: "function", name: "strong", open: "#strong[", close: "];" },
     ],
+    // D-047(b): `**` warns "no text within stars".
+    emptyForms: [
+      { form: "function", name: "strong", open: "#strong[", close: "]" },
+      { form: "function", name: "strong", open: "#strong[", close: "];" },
+    ],
   },
   _: {
     ownMarkup: "Emph",
     ownFunction: "emph",
     forms: [
       { form: "markup", node: "Emph", open: "_", close: "_" },
+      { form: "function", name: "emph", open: "#emph[", close: "];" },
+    ],
+    // D-047(b): `__` warns "no text within underscores".
+    emptyForms: [
+      { form: "function", name: "emph", open: "#emph[", close: "]" },
       { form: "function", name: "emph", open: "#emph[", close: "];" },
     ],
   },
