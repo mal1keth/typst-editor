@@ -355,6 +355,14 @@ function inlineTarget(ctx: Ctx, doc: Text, range: SelectionRange, expandWord: bo
     while (from < to && isSpace(text[from])) from++;
     while (to > from && isSpace(text[to - 1])) to--;
     if (from === to) return "the selection holds only whitespace";
+    // D-052(a): a start at or inside a line's block marker moves past the marker and its space.
+    const line = doc.lineAt(from);
+    const m = /^[ \t]*(?:=+|-|\+|\d+\.)(?:[ \t]|$)/.exec(line.text);
+    if (m && from < line.from + m[0].length) {
+      from = line.from + m[0].length;
+      while (from < to && isSpace(text[from])) from++;
+      if (from >= to) return "the selection holds only a marker";
+    }
   }
   // Labels are never wrapped or moved: shrink the target off a label at either end.
   for (const l of ctx.labels) {

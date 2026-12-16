@@ -840,11 +840,16 @@ describe("D-040 generate, validate, fall back, refuse", () => {
     expect(run((s) => setHeading(s, 0), "‹- a\n= b›")).toBe("‹- a\nb›");
   });
 
-  it("M-3 under D-048(a): a selection holding a bullet or heading marker is refused; its text is wrapped", () => {
+  it("M-3 under D-048(a) and D-052(a): a selection's leading marker is skipped; two items are refused", () => {
     expect(run(bold, "‹- a\n- b›")).toBe(REFUSED);
     expect(run(italic, "‹- a\n- b›")).toBe(REFUSED);
-    expect(run(bold, "‹= Intro›")).toBe(REFUSED);
-    expect(run(bold, "‹- buy milk›")).toBe(REFUSED);
+    expect(run(bold, "‹= Intro›")).toBe("= *‹Intro›*");
+    expect(run(bold, "‹- buy milk›")).toBe("- *‹buy milk›*");
+    expect(run(bold, "‹- buy milk\n›- eggs")).toBe("- *‹buy milk›*\n- eggs");
+    expect(run(underline, "  ‹+ one›")).toBe("  + #underline[‹one›]");
+    expect(run(bold, "‹12. step›")).toBe("12. *‹step›*");
+    expect(run(bold, "-‹ › x")).toBe(REFUSED);
+    expect(run(bold, "‹- ›")).toBe(REFUSED);
     expect(run(bold, "= ‹Intro›")).toBe("= *‹Intro›*");
     expect(run(bold, "- ‹buy milk›")).toBe("- *‹buy milk›*");
   });

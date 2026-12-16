@@ -290,8 +290,8 @@ const cases: Case[] = [
   { name: "setHeading 1 on mixed lines", input: "‹- a\n\n= b\n+ c›", cmd: heading(1), expect: "either" },
   { name: "bold on two bullets (D-048(a))", input: "‹- a\n- b›", cmd: bold, expect: "refused" },
   { name: "italic on two bullets (D-048(a))", input: "‹- a\n- b›", cmd: italic, expect: "refused" },
-  { name: "bold on a heading line with its marker (D-048(a))", input: "‹= Intro›", cmd: bold, expect: "refused" },
-  { name: "bold on a term line with its marker (D-048(a))", input: "‹/ Term: def›", cmd: bold, expect: "refused" },
+  { name: "bold on a heading line with its marker (D-052(a))", input: "‹= Intro›", cmd: bold, expect: "compiles" },
+  { name: "bold on a term line with its marker (not a D-052(a) marker)", input: "‹/ Term: def›", cmd: bold, expect: "refused" },
 
   // D-044: real failures from the first fuzz run.
   { name: "subscript keeps the ; after a word", input: "= नमस्ते‸snake_case_word;", cmd: subscript, expect: "either" },
@@ -339,6 +339,7 @@ const cases: Case[] = [
     cmd: heading(0),
     expect: "refused",
   },
+  { name: "bold on a triple-clicked list item (D-052(a))", input: "‹- buy milk\n›- eggs", cmd: bold, expect: "compiles" },
   { name: "toggleList on a #set line is refused", input: "#set text(red)‸\n\nb", cmd: list("-"), expect: "refused" },
 ];
 
