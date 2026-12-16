@@ -16,22 +16,14 @@ if [ -z "$repo" ] || [ -z "$tag" ] || [ -z "$commit" ]; then
   exit 1
 fi
 
-abspath() {
-  case "$1" in
-    /*) p="$1" ;;
-    *) p="$PWD/$1" ;;
-  esac
-  while [ "${p%/}" != "$p" ]; do p="${p%/}"; done
-  if [ -z "$p" ] || [ "$p" = "$HOME" ] || [ "${HOME%/}" = "$p" ]; then
-    echo "build.sh: refusing path '$1' (resolves to / or \$HOME)" >&2
-    exit 1
-  fi
-  printf '%s\n' "$p"
-}
-TYPST_TS_DIR="$(abspath "${TYPST_TS_DIR:-$HOME/.cache/typst-editor/typst.ts-${commit:0:7}}")"
-CARGO_TARGET_DIR="$(abspath "${CARGO_TARGET_DIR:-$TYPST_TS_DIR/target}")"
+. "$HERE/lib/paths.sh"
+TYPST_TS_DIR="$(abs_path "${TYPST_TS_DIR:-$HOME/.cache/typst-editor/typst.ts-${commit:0:7}}")"
+CARGO_TARGET_DIR="$(abs_path "${CARGO_TARGET_DIR:-$TYPST_TS_DIR/target}")"
 export CARGO_TARGET_DIR
-OUT_DIR="$(abspath "${OUT_DIR:-$ROOT/wasm/dist/typst-ts-web-compiler}")"
+OUT_DIR="$(abs_path "${OUT_DIR:-$ROOT/wasm/dist/typst-ts-web-compiler}")"
+refuse_dangerous TYPST_TS_DIR "$TYPST_TS_DIR" || exit 1
+refuse_dangerous CARGO_TARGET_DIR "$CARGO_TARGET_DIR" || exit 1
+refuse_dangerous OUT_DIR "$OUT_DIR" || exit 1
 START=$(date +%s)
 
 # Exclusive lock on the checkout for the whole build.
