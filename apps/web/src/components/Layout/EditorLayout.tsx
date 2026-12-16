@@ -96,6 +96,7 @@ export function EditorLayout({
 }: Props) {
   const {
     currentProject,
+    loadedKey,
     activeFilePath,
     loadingProject,
     readOnly,
@@ -178,6 +179,7 @@ export function EditorLayout({
     replacingRef.current = false;
   }, [editorResetKey]);
 
+  const loadKey = `${projectId}|${shareToken ?? ""}|${templateSlug ?? ""}`;
   const { error, compiling, diagnostics, clearDiagnostics, pages, doc, triggerCompile } =
     useTypstCompiler(
       projectId,
@@ -188,7 +190,7 @@ export function EditorLayout({
       typingUntilRef,
       shareToken,
       templateSlug,
-      !!currentProject,
+      !loadingProject && loadedKey === loadKey,
     );
 
   // Persist compile mode
