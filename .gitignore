@@ -22,3 +22,6 @@ bench/results/
 tests/parity/.vitest/
 
 wasm/dist/
+
+# planner-worker swarm bookkeeping (kept on the swarm integration branch only)
+.swarm/
