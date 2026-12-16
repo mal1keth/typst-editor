@@ -29,7 +29,7 @@ function toRaw(raw: string, norm: number): number {
 
 /**
  * Maps a cursor offset in `fromText` to the corresponding offset in `toText`
- * (D-025, tie rule D-029). Pure and O(n).
+ * (D-025, tie rule D-030: the suffix rule wins). Pure and O(n).
  */
 export function mapOffset(fromText: string, toText: string, offset: number): number {
   const o = Number.isFinite(offset) ? Math.min(Math.max(Math.trunc(offset), 0), fromText.length) : 0;
@@ -49,8 +49,8 @@ export function mapOffset(fromText: string, toText: string, offset: number): num
   }
 
   let mapped: number;
-  if (pos <= p) mapped = pos;
-  else if (pos >= from.length - s) mapped = pos + (to.length - from.length);
+  if (pos >= from.length - s) mapped = pos + (to.length - from.length);
+  else if (pos <= p) mapped = pos;
   else mapped = p;
   mapped = Math.min(Math.max(mapped, 0), to.length);
   return toRaw(toText, mapped);
