@@ -34,6 +34,7 @@ pub fn git_blob_sha(bytes: &[u8]) -> String {
     h.finalize().iter().map(|b| format!("{b:02x}")).collect()
 }
 
+#[derive(Clone)]
 struct TreeItem {
     path: String,
     sha: String,
@@ -148,10 +149,13 @@ pub async fn full_import(
             .await?;
     }
 
-    let results: Vec<Option<FileChange>> = futures_util::stream::iter(blobs.iter())
-        .map(|item| async move {
-            let (change, size) = fetch_and_write(state, gh, owner, repo, item, project_id).await?;
-            let (pid, path) = (project_id.to_string(), item.path.clone());
+    let results: Vec<Option<FileChange>> = futures_util::stream::iter(blobs.iter().cloned())
+        .map(|item| {
+            let (state, gh) = (state.clone(), gh.clone());
+            let (owner, repo, project_id) = (owner.to_string(), repo.to_string(), project_id.to_string());
+            async move {
+            let (change, size) = fetch_and_write(&state, &gh, &owner, &repo, &item, &project_id).await?;
+            let (pid, path) = (project_id, item.path);
             state
                 .db
                 .call(move |c| {
@@ -163,6 +167,7 @@ pub async fn full_import(
                 })
                 .await?;
             Ok::<_, AppError>(change)
+            }
         })
         .buffer_unordered(5)
         .try_collect()
@@ -213,15 +218,21 @@ pub async fn incremental_pull(
         }
     }
 
-    let changed: Vec<&TreeItem> =
-        new_blobs.iter().filter(|b| old_blobs.get(&b.path).map(|s| s.as_str()) != Some(b.sha.as_str())).collect();
+    let changed: Vec<TreeItem> = new_blobs
+        .iter()
+        .filter(|b| old_blobs.get(&b.path).map(|s| s.as_str()) != Some(b.sha.as_str()))
+        .cloned()
+        .collect();
     let new_paths: HashSet<String> = new_blobs.iter().map(|b| b.path.clone()).collect();
     let deleted: Vec<String> = old_order.into_iter().filter(|p| !new_paths.contains(p)).collect();
 
-    let results: Vec<Option<FileChange>> = futures_util::stream::iter(changed.iter().copied())
-        .map(|item| async move {
-            let (change, size) = fetch_and_write(state, gh, owner, repo, item, project_id).await?;
-            let (pid, path) = (project_id.to_string(), item.path.clone());
+    let results: Vec<Option<FileChange>> = futures_util::stream::iter(changed.clone())
+        .map(|item| {
+            let (state, gh) = (state.clone(), gh.clone());
+            let (owner, repo, project_id) = (owner.to_string(), repo.to_string(), project_id.to_string());
+            async move {
+            let (change, size) = fetch_and_write(&state, &gh, &owner, &repo, &item, &project_id).await?;
+            let (pid, path) = (project_id, item.path);
             state
                 .db
                 .call(move |c| {
@@ -245,6 +256,7 @@ pub async fn incremental_pull(
                 })
                 .await?;
             Ok::<_, AppError>(change)
+            }
         })
         .buffer_unordered(5)
         .try_collect()

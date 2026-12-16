@@ -2,6 +2,7 @@
 
 pub mod auth;
 pub mod github;
+pub mod github_sync_routes;
 pub mod guest;
 pub mod health;
 pub mod history;
