@@ -1,11 +1,123 @@
-use crate::config::Config;
-use crate::db::DbPool;
-use crate::ws::yrs_server::CollabRooms;
+//! Shared application state (D-016): one cheap-to-clone handle, no global statics.
+
 use std::sync::Arc;
+use std::time::Duration;
+
+use tokio::sync::watch;
+
+use crate::auth::last_seen::LastSeenThrottle;
+use crate::config::Config;
+use crate::db::{self, Db};
+use crate::error::AppError;
+use crate::security::rate_limit::FixedWindowStore;
+use crate::storage::Storage;
+use crate::thumbnails::Thumbnails;
+use crate::ws::Collab;
+
+/// Process-wide shutdown signal: background jobs and sockets watch it.
+#[derive(Clone)]
+pub struct Shutdown {
+    tx: Arc<watch::Sender<bool>>,
+}
+
+impl Shutdown {
+    pub fn new() -> Shutdown {
+        Shutdown { tx: Arc::new(watch::channel(false).0) }
+    }
+
+    pub fn trigger(&self) {
+        self.tx.send_replace(true);
+    }
+
+    pub fn is_triggered(&self) -> bool {
+        *self.tx.borrow()
+    }
+
+    /// Resolves once `trigger` has been called (immediately if it already was).
+    pub async fn wait(&self) {
+        let mut rx = self.tx.subscribe();
+        // The sender lives in `self`, so the channel cannot close while we wait.
+        let _ = rx.wait_for(|triggered| *triggered).await;
+    }
+}
+
+impl Default for Shutdown {
+    fn default() -> Self {
+        Shutdown::new()
+    }
+}
 
 #[derive(Clone)]
 pub struct AppState {
-    pub db: DbPool,
     pub config: Arc<Config>,
-    pub rooms: CollabRooms,
+    pub db: Db,
+    pub storage: Storage,
+    pub http: reqwest::Client,
+    pub rate_limits: Arc<FixedWindowStore>,
+    pub last_seen: Arc<LastSeenThrottle>,
+    pub thumbnails: Thumbnails,
+    pub collab: Collab,
+    pub shutdown: Shutdown,
+}
+
+impl AppState {
+    /// Open (and migrate) the database and build every per-process component.
+    pub fn new(config: Config) -> Result<AppState, AppError> {
+        let config = Arc::new(config);
+        let db = db::open(&config.data_dir)?;
+        let shutdown = Shutdown::new();
+        let http = reqwest::Client::builder()
+            .user_agent("typst-editor")
+            .timeout(Duration::from_secs(30))
+            .build()
+            .map_err(AppError::internal)?;
+        Ok(AppState {
+            storage: Storage::new(&config.data_dir),
+            thumbnails: Thumbnails::new(config.clone(), db.clone(), shutdown.clone()),
+            config,
+            db,
+            http,
+            rate_limits: Arc::new(FixedWindowStore::new()),
+            last_seen: Arc::new(LastSeenThrottle::new()),
+            collab: Collab::new(),
+            shutdown,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    pub(crate) fn test_state(dir: &std::path::Path) -> AppState {
+        let data = dir.to_string_lossy().into_owned();
+        let config = Config::from_lookup(move |k| (k == "DATA_DIR").then(|| data.clone())).unwrap();
+        AppState::new(config).unwrap()
+    }
+
+    #[tokio::test]
+    async fn shutdown_trigger_wakes_waiters() {
+        let s = Shutdown::new();
+        assert!(!s.is_triggered());
+        let s2 = s.clone();
+        let waiter = tokio::spawn(async move { s2.wait().await });
+        s.trigger();
+        assert!(s.is_triggered());
+        tokio::time::timeout(Duration::from_secs(2), waiter).await.unwrap().unwrap();
+        // Already triggered: wait returns at once.
+        tokio::time::timeout(Duration::from_secs(2), s.wait()).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn state_opens_database_under_data_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        assert!(dir.path().join("db.sqlite").is_file());
+        let n: i64 = state
+            .db
+            .call(|c| Ok(c.query_row("SELECT count(*) FROM users", [], |r| r.get(0))?))
+            .await
+            .unwrap();
+        assert_eq!(n, 0);
+    }
 }

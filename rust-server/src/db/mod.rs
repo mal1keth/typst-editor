@@ -1,35 +1,59 @@
+//! SQLite access: one connection behind a mutex, like Node's single better-sqlite3 handle (D-017).
+
 pub mod models;
 pub mod schema;
+pub mod users;
 
-use r2d2::Pool;
-use r2d2_sqlite::SqliteConnectionManager;
-use rusqlite::params;
+use std::path::Path;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
 
-pub type DbPool = Pool<SqliteConnectionManager>;
+use rusqlite::Connection;
 
-pub fn create_pool(data_dir: &str) -> DbPool {
-    std::fs::create_dir_all(data_dir).expect("Failed to create data directory");
+use crate::error::AppError;
 
-    let db_path = std::path::Path::new(data_dir)
-        .parent()
-        .unwrap_or(std::path::Path::new("."))
-        .join("editor.db");
+#[derive(Clone)]
+pub struct Db(Arc<Mutex<Connection>>);
 
-    let manager = SqliteConnectionManager::file(&db_path);
-    let pool = Pool::builder()
-        .max_size(10)
-        .build(manager)
-        .expect("Failed to create database pool");
-
-    // Configure SQLite
-    {
-        let conn = pool.get().expect("Failed to get connection");
-        conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;")
-            .expect("Failed to set pragmas");
+impl Db {
+    pub fn from_connection(conn: Connection) -> Db {
+        Db(Arc::new(Mutex::new(conn)))
     }
 
-    // Run migrations
-    schema::create_tables(&pool);
+    fn lock(&self) -> MutexGuard<'_, Connection> {
+        // A panic in another closure must not take the database down with it.
+        self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
 
-    pool
+    /// Run `f` on a blocking thread with the connection.
+    pub async fn call<R: Send + 'static>(
+        &self,
+        f: impl FnOnce(&mut Connection) -> Result<R, AppError> + Send + 'static,
+    ) -> Result<R, AppError> {
+        let db = self.clone();
+        tokio::task::spawn_blocking(move || db.call_blocking(f))
+            .await
+            .map_err(AppError::internal)?
+    }
+
+    /// Run `f` on the current thread (for code already on a blocking thread).
+    pub fn call_blocking<R>(
+        &self,
+        f: impl FnOnce(&mut Connection) -> Result<R, AppError>,
+    ) -> Result<R, AppError> {
+        let mut guard = self.lock();
+        f(&mut guard)
+    }
+}
+
+/// Create `data_dir` and `data_dir/projects`, open `data_dir/db.sqlite`, set the PRAGMAs and
+/// bring the schema to the current shape.
+pub fn open(data_dir: &Path) -> Result<Db, AppError> {
+    std::fs::create_dir_all(data_dir.join("projects"))?;
+    let conn = Connection::open(data_dir.join("db.sqlite"))?;
+    conn.busy_timeout(Duration::from_millis(5000))?;
+    conn.query_row("PRAGMA journal_mode = WAL", [], |row| row.get::<_, String>(0))?;
+    conn.pragma_update(None, "foreign_keys", "ON")?;
+    schema::migrate(&conn)?;
+    Ok(Db::from_connection(conn))
 }

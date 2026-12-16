@@ -1,0 +1,176 @@
+//! typst-editor server: library crate; `main.rs` is a thin binary around `run`.
+
+pub mod auth;
+pub mod claim;
+pub mod cleanup;
+pub mod config;
+pub mod db;
+pub mod error;
+pub mod github;
+pub mod guests;
+pub mod history;
+pub mod html_meta;
+pub mod http;
+pub mod routes;
+pub mod security;
+pub mod serving;
+pub mod state;
+pub mod storage;
+pub mod templates;
+pub mod thumbnails;
+pub mod time;
+pub mod ws;
+
+use std::future::pending;
+use std::io::{Read, Write};
+use std::net::{Ipv4Addr, SocketAddr, TcpStream};
+use std::time::Duration;
+
+use axum::extract::DefaultBodyLimit;
+use axum::middleware::{from_fn, from_fn_with_state};
+use axum::Router;
+use tokio::signal::unix::{signal, Signal, SignalKind};
+
+use crate::config::Config;
+use crate::state::{AppState, Shutdown};
+
+/// How long in-flight requests get after a signal, then the Yjs flush cap, then the hard cap.
+const DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+const FLUSH_TIMEOUT: Duration = Duration::from_secs(2);
+const HARD_CAP: Duration = Duration::from_secs(8);
+
+pub fn build_app(state: AppState) -> Router {
+    let router = routes::router();
+    let router = serving::apply(router, &state);
+    router
+        .method_not_allowed_fallback(http::fallback_404)
+        .layer(DefaultBodyLimit::disable())
+        .layer(from_fn(security::body_limit::limit_api_bodies))
+        .layer(from_fn_with_state(state.clone(), http::cors::cors))
+        .layer(from_fn(http::logging::log_requests))
+        .with_state(state)
+}
+
+async fn recv(sig: &mut Option<Signal>) {
+    match sig {
+        Some(s) => {
+            s.recv().await;
+        }
+        None => pending::<()>().await,
+    }
+}
+
+/// On the first SIGTERM/SIGINT trigger the shutdown; a second one, or 8 s, exits at once.
+async fn watch_signals(shutdown: Shutdown) {
+    let mut term = signal(SignalKind::terminate()).map_err(|e| tracing::error!("SIGTERM handler: {e}")).ok();
+    let mut int = signal(SignalKind::interrupt()).map_err(|e| tracing::error!("SIGINT handler: {e}")).ok();
+    tokio::select! { _ = recv(&mut term) => {}, _ = recv(&mut int) => {} }
+    tracing::info!("Shutting down");
+    shutdown.trigger();
+    tokio::select! {
+        _ = recv(&mut term) => tracing::warn!("Second signal, exiting now"),
+        _ = recv(&mut int) => tracing::warn!("Second signal, exiting now"),
+        _ = tokio::time::sleep(HARD_CAP) => tracing::warn!("Shutdown took too long, exiting"),
+    }
+    std::process::exit(1);
+}
+
+pub async fn run(config: Config) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let port = config.port;
+    let state = AppState::new(config)?;
+
+    // A failure only logs: the editor must start without templates.
+    match templates::seed_templates(&state).await {
+        Ok(r) => tracing::info!(
+            "Templates: {} created, {} already present, {} invalid",
+            r.created.len(),
+            r.skipped.len(),
+            r.invalid.len()
+        ),
+        Err(e) => tracing::error!("Templates: seeding failed {e}"),
+    }
+
+    // Thumbnails start in the background: this must never delay or break start-up.
+    let thumbnails = state.thumbnails.clone();
+    tokio::spawn(async move { thumbnails.start().await });
+
+    cleanup::start_cleanup_job(state.clone());
+
+    let app = build_app(state.clone());
+    let listener = tokio::net::TcpListener::bind(SocketAddr::from((Ipv4Addr::UNSPECIFIED, port))).await?;
+    tracing::info!("Server starting on port {port}");
+    tracing::info!("Server running at http://localhost:{port}");
+
+    tokio::spawn(watch_signals(state.shutdown.clone()));
+
+    let graceful = state.shutdown.clone();
+    let drain = state.shutdown.clone();
+    let serve = axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>())
+        .with_graceful_shutdown(async move { graceful.wait().await });
+    tokio::select! {
+        result = serve => result?,
+        _ = async move { drain.wait().await; tokio::time::sleep(DRAIN_TIMEOUT).await } => {
+            tracing::warn!("In-flight requests did not finish in {}s", DRAIN_TIMEOUT.as_secs());
+        }
+    }
+
+    if tokio::time::timeout(FLUSH_TIMEOUT, state.collab.flush_all()).await.is_err() {
+        tracing::warn!("Flushing documents timed out");
+    }
+    Ok(())
+}
+
+/// `--healthcheck`: GET 127.0.0.1:$PORT/api/health with a 2 s budget; true iff it answers 200.
+pub fn healthcheck() -> bool {
+    let port = config::parse_port(std::env::var("PORT").ok().as_deref());
+    let timeout = Duration::from_secs(2);
+    let probe = || -> std::io::Result<bool> {
+        let mut stream = TcpStream::connect_timeout(&SocketAddr::from((Ipv4Addr::LOCALHOST, port)), timeout)?;
+        stream.set_read_timeout(Some(timeout))?;
+        stream.set_write_timeout(Some(timeout))?;
+        stream.write_all(b"GET /api/health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")?;
+        let mut head = [0u8; 12];
+        stream.read_exact(&mut head)?;
+        Ok(&head == b"HTTP/1.1 200")
+    };
+    probe().unwrap_or(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::Body;
+    use axum::http::{header, Method, Request, StatusCode};
+    use http_body_util::BodyExt;
+    use tower::ServiceExt;
+
+    fn app(dir: &std::path::Path) -> Router {
+        let data = dir.to_string_lossy().into_owned();
+        let config = Config::from_lookup(move |k| (k == "DATA_DIR").then(|| data.clone())).unwrap();
+        build_app(AppState::new(config).unwrap())
+    }
+
+    #[tokio::test]
+    async fn health_answers_ok() {
+        let dir = tempfile::tempdir().unwrap();
+        let req = Request::builder().method(Method::GET).uri("/api/health").body(Body::empty()).unwrap();
+        let res = app(dir.path()).oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(res.headers()[header::CONTENT_TYPE], "application/json");
+        let body = res.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(&body[..], br#"{"ok":true}"#);
+    }
+
+    #[tokio::test]
+    async fn unknown_route_and_wrong_method_are_hono_404s() {
+        let dir = tempfile::tempdir().unwrap();
+        for (m, p) in [(Method::GET, "/nope"), (Method::POST, "/api/health"), (Method::GET, "/api/projects")] {
+            let req = Request::builder().method(m).uri(p).body(Body::empty()).unwrap();
+            let res = app(dir.path()).oneshot(req).await.unwrap();
+            assert_eq!(res.status(), StatusCode::NOT_FOUND, "{p}");
+            assert_eq!(res.headers()[header::CONTENT_TYPE], "text/plain; charset=UTF-8");
+            let body = res.into_body().collect().await.unwrap().to_bytes();
+            assert_eq!(&body[..], b"404 Not Found");
+        }
+    }
+}
