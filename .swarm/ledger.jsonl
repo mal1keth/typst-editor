@@ -65,3 +65,4 @@
 {"leaf": "R-12", "attempt": 1, "model": "sonnet", "status": "done", "wave": "R4"}
 {"leaf": "F-R03", "attempt": 1, "model": "sonnet", "status": "done", "wave": "R-fix"}
 {"merge": "F-R03", "integration_sha": "504516a", "note": "re-verified at 462eb9b with per-worktree build (D-042): 104 unit tests pass; smoke 5/5; cors 6/7"}
+{"leaf": "R-08", "attempt": 1, "model": "sonnet", "status": "done", "wave": "R5", "note": "3 parity fails need R-11 history"}
