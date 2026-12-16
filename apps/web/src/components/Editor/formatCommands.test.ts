@@ -107,6 +107,26 @@ describe("toggleMarkup via bold and italic", () => {
     expect(run(bold, "na‸ïve")).toBe("*na‸ïve*");
   });
 
+  it("wraps the word for a cursor at the word end", () => {
+    expect(run(bold, "a word‸ b")).toBe("a *word‸* b");
+  });
+
+  it("wraps the word for a cursor at the word start", () => {
+    expect(run(bold, "a ‸word b")).toBe("a *‸word* b");
+  });
+
+  it("treats digits as word characters", () => {
+    expect(run(bold, "a 12‸3 b")).toBe("a *12‸3* b");
+  });
+
+  it("does not treat underscore as a word character", () => {
+    expect(run(bold, "foo_b‸ar")).toBe("foo_*b‸ar*");
+  });
+
+  it("wraps a lone marker instead of unwrapping it (1b length guard)", () => {
+    expect(run(bold, "‹*›")).toBe("*‹*›*");
+  });
+
   it("wraps with underscores for italic", () => {
     expect(run(italic, "a ‹bc› d")).toBe("a _‹bc›_ d");
   });
@@ -179,6 +199,20 @@ describe("setTextColour", () => {
     );
   });
 
+  it("never unwraps: nests a new wrapper around a selected wrapper", () => {
+    expect(run((s) => setTextColour(s, "blue"), "‹#text(fill: blue)[bc]›")).toBe(
+      "#text(fill: blue)[‹#text(fill: blue)[bc]›]",
+    );
+  });
+
+  it("wraps the word around a cursor inside a word", () => {
+    expect(run((s) => setTextColour(s, "red"), "a b‸c d")).toBe("a #text(fill: red)[b‸c] d");
+  });
+
+  it("returns null when the colour is already set", () => {
+    expect(run((s) => setTextColour(s, "blue"), "#text(fill: blue)[‹bc›]")).toBeNull();
+  });
+
   it("inserts a wrapper with the cursor inside when outside a word", () => {
     expect(run((s) => setTextColour(s, "green"), "a ‸ d")).toBe("a #text(fill: green)[‸] d");
   });
@@ -213,6 +247,26 @@ describe("setHeading", () => {
 
   it("returns null when the line is already at that level", () => {
     expect(run(h(1), "= he‸llo")).toBeNull();
+  });
+
+  it("touches a line once when two ranges are on it", () => {
+    expect(run(h(1), "a‸b‸c")).toBe("= a‸b‸c");
+  });
+
+  it("maps two ranges on two lines", () => {
+    expect(run(h(1), "a‸b\nc‸d")).toBe("= a‸b\n= c‸d");
+  });
+
+  it("does not treat =x as a heading", () => {
+    expect(docAfter(h(1), "=x‸")).toBe("= =x");
+  });
+
+  it("treats a bare == line as a heading", () => {
+    expect(docAfter(h(1), "==‸")).toBe("= ");
+  });
+
+  it("puts the cursor after the prefix (D-026)", () => {
+    expect(run(h(1), "‸abc")).toBe("= ‸abc");
   });
 
   it("excludes the next line when the selection ends at its column 0", () => {
@@ -252,6 +306,30 @@ describe("toggleList", () => {
     expect(run(dash, "a\n‸\nb")).toBe("a\n- ‸\nb");
   });
 
+  it("touches a line once when two ranges are on it", () => {
+    expect(run(dash, "a‸b‸c")).toBe("- a‸b‸c");
+  });
+
+  it("maps two ranges on two lines", () => {
+    expect(run(dash, "a‸b\nc‸d")).toBe("- a‸b\n- c‸d");
+  });
+
+  it("removal deletes the marker and exactly one following space", () => {
+    expect(docAfter(dash, "-  a‸")).toBe(" a");
+  });
+
+  it("removal keeps the indentation", () => {
+    expect(docAfter(dash, "  - a‸")).toBe("  a");
+  });
+
+  it("insertion keeps the indentation", () => {
+    expect(docAfter(dash, "  a‸")).toBe("  - a");
+  });
+
+  it("puts the cursor after the marker (D-026)", () => {
+    expect(run(dash, "‸abc")).toBe("- ‸abc");
+  });
+
   it("excludes the next line when the selection ends at its column 0", () => {
     expect(run(dash, "x‹a\nb\n›c")).toBe("- x‹a\n- b\n›c");
   });
@@ -263,15 +341,27 @@ describe("toggleRaw", () => {
   });
 
   it("fences a multi-line selection", () => {
-    expect(docAfter(toggleRaw, "x‹a\nb›")).toBe("```\nxa\nb\n```");
+    expect(run(toggleRaw, "x‹a\nb›")).toBe("```\nx‹a\nb›\n```");
   });
 
   it("unfences a fenced selection", () => {
-    expect(docAfter(toggleRaw, "```\nx‹a\nb›\n```")).toBe("xa\nb");
+    expect(run(toggleRaw, "```\nx‹a\nb›\n```")).toBe("x‹a\nb›");
   });
 
   it("unfences a fence with a language tag", () => {
     expect(docAfter(toggleRaw, "```typ\nx‹a\nb›\n```")).toBe("xa\nb");
+  });
+
+  it("fences a range that spans whole lines (D-026)", () => {
+    expect(run(toggleRaw, "‹a\nb›")).toBe("```\n‹a\nb›\n```");
+  });
+
+  it("fences again when only the opening fence line is present", () => {
+    expect(run(toggleRaw, "```\nx‹a\nb›")).toBe("```\n```\nx‹a\nb›\n```");
+  });
+
+  it("fences again when only the closing fence line is present", () => {
+    expect(run(toggleRaw, "x‹a\nb›\n```")).toBe("```\nx‹a\nb›\n```\n```");
   });
 });
 
