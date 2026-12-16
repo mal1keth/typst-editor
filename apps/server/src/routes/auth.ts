@@ -6,6 +6,7 @@ import { eq, and } from "drizzle-orm";
 import { timingSafeEqual } from "node:crypto";
 import { signToken, signConnectToken, verifyConnectToken } from "../lib/jwt.js";
 import { setAuthCookie } from "../lib/auth-cookie.js";
+import { envUrl } from "../lib/env.js";
 import { claimFromRequest, clearClaimedCookie } from "../lib/claim.js";
 import { createGuestUser, issueGuestSession } from "../lib/guest.js";
 import { handOverTemplates, isTemplateOwnerLogin } from "../lib/templates.js";
@@ -262,7 +263,7 @@ auth.get("/github", (c) => {
     state,
   });
 
-  return c.redirect(`https://github.com/login/oauth/authorize?${params}`);
+  return c.redirect(`${envUrl("GITHUB_OAUTH_URL", "https://github.com")}/login/oauth/authorize?${params}`);
 });
 
 // Connect GitHub to existing account (authenticated user)
@@ -281,7 +282,7 @@ auth.get("/connect-github", requireAuth, forbidGuest, async (c) => {
     state,
   });
 
-  return c.redirect(`https://github.com/login/oauth/authorize?${params}`);
+  return c.redirect(`${envUrl("GITHUB_OAUTH_URL", "https://github.com")}/login/oauth/authorize?${params}`);
 });
 
 /**
@@ -338,7 +339,7 @@ auth.get("/github/callback", async (c) => {
   clearOAuthCookies(c);
 
   const tokenRes = await fetch(
-    "https://github.com/login/oauth/access_token",
+    `${envUrl("GITHUB_OAUTH_URL", "https://github.com")}/login/oauth/access_token`,
     {
       method: "POST",
       headers: {
@@ -361,7 +362,7 @@ auth.get("/github/callback", async (c) => {
     return c.json({ error: "Failed to get access token" }, 400);
   }
 
-  const userRes = await fetch("https://api.github.com/user", {
+  const userRes = await fetch(`${envUrl("GITHUB_API_URL", "https://api.github.com")}/user`, {
     headers: { Authorization: `Bearer ${tokenData.access_token}` },
   });
   const githubUser = (await userRes.json()) as {

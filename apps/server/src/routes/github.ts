@@ -14,6 +14,7 @@ import {
   ensureProjectDir,
   deleteProjectDir,
 } from "../lib/storage.js";
+import { envUrl } from "../lib/env.js";
 import { recordEdit, type FileChange } from "../lib/history.js";
 import { notifyProjectChanged } from "../lib/thumbnails.js";
 import { nanoid } from "nanoid";
@@ -43,7 +44,7 @@ async function concurrentMap<T, R>(
 }
 
 function getOctokit(token: string) {
-  return new Octokit({ auth: token });
+  return new Octokit({ auth: token, baseUrl: envUrl("GITHUB_API_URL", "https://api.github.com") });
 }
 
 async function getUserToken(userId: string): Promise<string | null> {
