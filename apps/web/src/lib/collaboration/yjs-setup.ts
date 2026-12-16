@@ -35,6 +35,9 @@ const RESTORE_SEND_POLL_MS = 250;
 // A half-open connection never drains its buffer, so stop waiting for it.
 const RESTORE_UPLOAD_MAX_MS = 60_000;
 
+/** Origin of updates from the server, so no Y.UndoManager (whose default tracked origin is null) mistakes them for this tab's edits. */
+const REMOTE_ORIGIN = { remote: true };
+
 export interface PresenceUser {
   userId: string;
   displayName: string;
@@ -58,8 +61,10 @@ export interface CollabState {
 
 /** What the functions below reach inside a collaboration. */
 interface Controls {
-  /** Called by applyLocalChange after it changed the text. */
-  localChange(): void;
+  /** Whether a sync has been handled and the collaboration is not destroyed. */
+  synced(): boolean;
+  /** See textSource. */
+  onSync(listener: () => void): () => void;
   saves(): boolean;
   flush(): void;
   whenSaved(timeoutMs: number): Promise<boolean>;
@@ -118,6 +123,23 @@ export function collaborationSaves(state: CollabState | null): boolean {
 }
 
 /**
+ * What the editor binding (editor-binding.ts) reads: the collaboration's
+ * current Y.Text (a rebuild replaces it), whether it has synced, and a
+ * callback after each handled sync. Returns an unsubscribe function.
+ */
+export function textSource(state: CollabState): {
+  text(): Y.Text;
+  synced(): boolean;
+  onSync(listener: () => void): () => void;
+} {
+  return {
+    text: () => state.ytext,
+    synced: () => controls.get(state)?.synced() ?? false,
+    onSync: (listener) => controls.get(state)?.onSync(listener) ?? (() => {}),
+  };
+}
+
+/**
  * Sends a local change still waiting for the send debounce now, if the
  * socket has synced, is open and no restore awaits its answer. Otherwise the
  * next sync sends it.
@@ -141,8 +163,8 @@ export function whenSaved(state: CollabState, timeoutMs: number): Promise<boolea
  * it holds are written by its own save even if the tab goes). False for a
  * tab that cannot write, and once it has stopped or been destroyed. Before
  * the first sync the HTTP save covers an account's edits, while a share-link
- * writer's typing before its first sync is not kept (it would land at the
- * wrong place; design note follow-up 7).
+ * writer's typing before its first sync lives only in the editor until then
+ * (the editor binding rebases it onto the server's text at the first sync).
  */
 export function hasUnsavedChanges(state: CollabState): boolean {
   return controls.get(state)?.unsaved() ?? false;
@@ -255,9 +277,8 @@ export function setupCollaboration(
   /**
    * The text changed under this tab while it was away: the file changed
    * elsewhere and this tab had nothing unsaved, or edits made elsewhere were
-   * merged with this tab's on reconnect. The editor is not bound to the
-   * Y.Text, so it must be reset to `content` or the next keystroke lands in
-   * the wrong place.
+   * merged with this tab's on reconnect. The editor binding (editor-binding.ts)
+   * already shows the new text; the UI uses this to drop a pending HTTP save.
    */
   onReplaced?: (content: string) => void,
   /**
@@ -305,6 +326,8 @@ export function setupCollaboration(
   // a matching lineage: a server that sends none must not be merged into on
   // a reconnect, or the text doubles.
   let hasSynced = false;
+  // Called after each handled sync (see textSource); cleared on destroy.
+  const syncListeners = new Set<() => void>();
   // The id of the server's in-memory document this tab last synced with;
   // null before the first sync, or from a server that sends none. A sync
   // with another id comes from a document rebuilt from disk, which shares no
@@ -365,6 +388,7 @@ export function setupCollaboration(
       // it goes out ahead of the close.
       flushSend();
       destroyed = true;
+      syncListeners.clear();
       if (reconnectTimer) {
         clearTimeout(reconnectTimer);
         reconnectTimer = null;
@@ -463,9 +487,13 @@ export function setupCollaboration(
   }
 
   controls.set(state, {
-    localChange() {
-      localSeq++;
-      scheduleSend();
+    synced: () => hasSynced && !destroyed,
+    onSync(listener) {
+      if (destroyed) return () => {};
+      syncListeners.add(listener);
+      return () => {
+        syncListeners.delete(listener);
+      };
     },
     saves: () => hasSynced && !stopped && !destroyed,
     unsaved: () =>
@@ -528,6 +556,17 @@ export function setupCollaboration(
     },
   });
 
+  // Every local write counts (the editor binding, undo and redo,
+  // applyLocalChange); remote ones (applied with tr.local false) do not.
+  function trackLocalChanges(doc: Y.Doc) {
+    doc.on("update", (_update: Uint8Array, _origin: unknown, _doc: Y.Doc, tr: Y.Transaction) => {
+      if (destroyed || !tr.local) return;
+      localSeq++;
+      scheduleSend();
+    });
+  }
+  trackLocalChanges(firstDoc);
+
   /**
    * Replaces the document with one built from the server's `update`, which
    * may share no history with this tab's: merging the two could keep both
@@ -563,6 +602,7 @@ export function setupCollaboration(
       );
     }
 
+    trackLocalChanges(doc);
     state.doc = doc;
     state.ytext = ytext;
     oldDoc.destroy();
@@ -639,7 +679,7 @@ export function setupCollaboration(
           let replacedWith: string | null = null;
           if (merge) {
             const before = state.ytext.toString();
-            Y.applyUpdate(state.doc, update);
+            Y.applyUpdate(state.doc, update, REMOTE_ORIGIN);
             const merged = state.ytext.toString();
             // Edits made elsewhere while this tab was away. The merge keeps
             // this tab's own, so the editor can take the result.
@@ -653,6 +693,16 @@ export function setupCollaboration(
           hasSynced = true;
           lineage = syncLineage;
           syncedWs = ws;
+          // The editor binding (editor-binding.ts) rebinds to a new Y.Text, or
+          // writes typing from before the first sync into it; anything it
+          // writes is sent below.
+          for (const listener of [...syncListeners]) {
+            try {
+              listener();
+            } catch (e) {
+              console.error(e);
+            }
+          }
 
           // Send what the server lacks: edits made while offline, or (after
           // a rebuild) this tab's text, as a restore. A restore is sent even
@@ -712,7 +762,7 @@ export function setupCollaboration(
             // would have been refused), so it applies after (`restored`).
             heldUpdates.push(update);
           } else {
-            Y.applyUpdate(state.doc, update);
+            Y.applyUpdate(state.doc, update, REMOTE_ORIGIN);
             ui.onRemoteUpdate(state.ytext.toString());
           }
         } else if (msg.type === "restored") {
@@ -723,7 +773,7 @@ export function setupCollaboration(
           deliveredSeq = Math.max(deliveredSeq, restoreSeq);
           refusals = 0;
           closesInARow = 0;
-          for (const update of heldUpdates.splice(0)) Y.applyUpdate(state.doc, update);
+          for (const update of heldUpdates.splice(0)) Y.applyUpdate(state.doc, update, REMOTE_ORIGIN);
           if (localSeq > restoreSeq) scheduleSend();
           ui.onRemoteUpdate(state.ytext.toString());
           // It overwrote text this tab had not seen; the server put that
@@ -841,15 +891,15 @@ function isLowSurrogate(code: number): boolean {
 /**
  * Apply local changes using CodeMirror's ChangeSet for minimal CRDT diffs.
  * Instead of delete-all/insert-all, we apply only the changed ranges.
- * The state encoding + WebSocket send is debounced (50ms) so rapid
- * keystrokes are batched into a single update.
+ * It only writes: the collaboration counts and sends the change (debounced,
+ * 50ms, so rapid keystrokes batch into one update) from the doc's update
+ * event.
  */
 export function applyLocalChange(
   state: CollabState,
   changes: ChangeSet
 ) {
   const { doc, ytext } = state;
-  let changed = false;
 
   const apply = perf?.begin("tp:yjs-local-apply");
   doc.transact(() => {
@@ -860,18 +910,14 @@ export function applyLocalChange(
 
       if (deleteLen > 0) {
         ytext.delete(adjustedPos, deleteLen);
-        changed = true;
       }
       const insertText = inserted.toString();
       if (insertText.length > 0) {
         ytext.insert(adjustedPos, insertText);
-        changed = true;
       }
 
       offset += insertText.length - deleteLen;
     });
   });
   apply?.end();
-
-  if (changed) controls.get(state)?.localChange();
 }
