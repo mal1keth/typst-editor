@@ -6,12 +6,15 @@ import {
 import type { PageInfo } from "@myriaddreamin/typst.ts/dist/esm/internal.types.mjs";
 import type { FileEntry } from "@/lib/api";
 import { perf } from "@/lib/perf";
-import { compileDelay, shouldWaitForTyping } from "@/lib/compile-schedule";
-import { openRenderDoc, type RenderDoc } from "@/lib/render-doc";
+import { compileDelay, trapAction } from "@/lib/compile-schedule";
+import { openLiveDoc, runOnRenderer, type LiveDoc, type RenderDoc } from "@/lib/render-doc";
 
 // Version must match installed @myriaddreamin/typst-ts-* npm packages.
 // JS bindings are version-specific — WASM from other versions won't load.
 export const TYPST_VERSION = { pkg: "0.7.0-rc2", label: "0.14" } as const;
+
+// A trapped WASM instance cannot be reused, so the worker is replaced.
+const TRAP = /unreachable|RuntimeError|memory access out of bounds|panicked|recursive use of an object/i;
 
 export interface CompilerDiagnostic {
   severity: "error" | "warning";
@@ -35,9 +38,11 @@ function getRenderer(version: string): Promise<TypstRenderer> {
   const promise = (async () => {
     const init = perf?.begin("tp:renderer-init");
     const renderer = createTypstRenderer();
-    await renderer.init({
-      getModule: () => wasmUrl(version, "typst-ts-renderer"),
-    });
+    await runOnRenderer(renderer, () =>
+      renderer.init({
+        getModule: () => wasmUrl(version, "typst-ts-renderer"),
+      }),
+    );
     init?.end();
     return renderer;
   })();
@@ -68,7 +73,12 @@ interface WorkerReply {
   result?: Uint8Array<ArrayBuffer> | null;
   diagnostics?: WorkerDiagnostic[];
   error?: string;
+  kind?: "full" | "delta";
+  generation?: number;
 }
+
+/** Ids for snapshots when perf is off: unique and increasing across LiveDocs (the preview decides which pages are current by artifactId). */
+let localArtifactIds = 0;
 
 let workerInstance: Worker | null = null;
 const workerPending = new Map<
@@ -154,7 +164,6 @@ export function useTypstCompiler(
   contentRef: { current: string | null },
   allFiles: FileEntry[],
   mainFilePath?: string,
-  typingUntilRef?: { current: number },
   shareToken?: string,
   templateSlug?: string,
   projectReady: boolean = true,
@@ -166,6 +175,8 @@ export function useTypstCompiler(
   const [pages, setPages] = useState<PageInfo[]>([]);
   const [doc, setDoc] = useState<RenderDoc | null>(null);
   const docRef = useRef<RenderDoc | null>(null);
+  const liveRef = useRef<LiveDoc | null>(null);
+  const forceFullRef = useRef(true);
   const aliveRef = useRef(true);
 
   useEffect(() => {
@@ -174,6 +185,8 @@ export function useTypstCompiler(
       aliveRef.current = false;
       docRef.current?.close();
       docRef.current = null;
+      liveRef.current?.close();
+      liveRef.current = null;
     };
   }, []);
 
@@ -181,6 +194,12 @@ export function useTypstCompiler(
     const prev = docRef.current;
     docRef.current = next;
     setDoc(next);
+    if (prev && prev !== next) prev.close();
+  }, []);
+
+  const replaceLive = useCallback((next: LiveDoc | null) => {
+    const prev = liveRef.current;
+    liveRef.current = next;
     if (prev && prev !== next) prev.close();
   }, []);
 
@@ -200,7 +219,8 @@ export function useTypstCompiler(
   const waitingForProjectRef = useRef(false);
   const compiledSinceResetRef = useRef(false);
   const lastCompileMsRef = useRef<number | null>(null);
-  const lastMainThreadMsRef = useRef<number | null>(null);
+  const fullFailuresRef = useRef(0);
+  const trapRecoveriesRef = useRef(0);
   const mainFileRunsRef = useRef(0);
 
   const activeFilePathRef = useRef(activeFilePath);
@@ -229,12 +249,14 @@ export function useTypstCompiler(
       resetWorker();
       rendererCache.clear();
       replaceDoc(null);
+      replaceLive(null);
+      forceFullRef.current = true;
       compiledSinceResetRef.current = false;
     }
     needsMountRef.current = true;
     needsResetRef.current = true;
     setCompileSeq((s) => s + 1);
-  }, [mainFile, replaceDoc]);
+  }, [mainFile, replaceDoc, replaceLive]);
 
   // Start compiler + renderer initialisation at mount, before the project is known
   useEffect(() => {
@@ -286,6 +308,8 @@ export function useTypstCompiler(
 
         compiledSinceResetRef.current = true;
         const t0 = performance.now();
+        const forceFull = forceFullRef.current || !liveRef.current || liveRef.current.broken;
+        forceFullRef.current = false;
         const result = await sendToWorker({
           type: "compile",
           version: version,
@@ -294,6 +318,7 @@ export function useTypstCompiler(
           activeFilePath: activeFilePathRef.current,
           activeFileContent: contentRef.current,
           needsReset: needsReset || needsMount,
+          forceFull,
           mainFilePath: mainFileRef.current,
           format: 0, // vector
           shareToken: shareToken || undefined,
@@ -306,41 +331,56 @@ export function useTypstCompiler(
         if (needsMount) needsMountRef.current = false;
         if (needsReset) needsResetRef.current = false;
 
-        // If the user typed more while compiling, this result is stale.
-        // Skip the expensive main-thread WASM work (page info + render)
-        // and let the next compile produce a fresh result.
-        if (compileGuardRef.current.pending) {
-          perf?.mark("tp:stale-skip", { seq });
-          return;
-        }
-
-        // Wait for the user to stop typing before doing expensive main-thread
-        // WASM work (page info extraction + canvas rendering via state update).
-        // This keeps the event loop free while the user is actively typing.
-        if (typingUntilRef && shouldWaitForTyping(lastMainThreadMsRef.current)) {
-          const typingWait = perf && Date.now() < typingUntilRef.current ? perf.begin("tp:typing-wait") : null;
-          while (Date.now() < typingUntilRef.current) {
-            await new Promise(r => setTimeout(r, 50));
-            // If a new compile was requested while waiting, bail
-            if (compileGuardRef.current.pending) {
-              perf?.mark("tp:stale-skip", { seq });
-              return;
-            }
-          }
-          typingWait?.end({ seq });
-        }
-
         if (result.success && result.result) {
           const r = await getRenderer(version);
-
           const pagesInfo = perf?.begin("tp:pages-info");
-          const tOpen = performance.now();
-          const next = await openRenderDoc(r, result.result, perf?.artifactId(result.result));
-          lastMainThreadMsRef.current = performance.now() - tOpen;
-          if (!aliveRef.current) { next.close(); return; }
-          replaceDoc(next);
-          perf?.commit({ seq, pagesInfo, artifact: result.result, renderer: r, pages: next.pages });
-          const newPages = next.pages;
+          let live: LiveDoc | null = null;
+          let fullFailed = false;
+          if (result.kind === "full") {
+            let next: LiveDoc | null = null;
+            try {
+              next = await openLiveDoc(r, result.generation ?? 0);
+              await next.apply("reset", result.result);
+              live = next;
+            } catch (e) {
+              next?.close();
+              fullFailed = true;
+              console.warn("Preview update failed (full document):", e);
+            }
+          } else {
+            const cur = liveRef.current;
+            if (cur && !cur.broken && cur.generation === result.generation) {
+              try {
+                await cur.apply("merge", result.result);
+                live = cur;
+              } catch (e) {
+                console.warn("Preview update failed (delta); asking for the whole document:", e);
+              }
+            }
+          }
+          if (!aliveRef.current) {
+            if (live && live !== liveRef.current) live.close();
+            return;
+          }
+          if (!live) {
+            forceFullRef.current = true;
+            if (fullFailed && ++fullFailuresRef.current >= 2) {
+              const message = "Preview could not be updated: the compiled document could not be loaded";
+              perf?.mark("tp:compile-error", { seq, message });
+              setError(message);
+              return; // no automatic retry; the next keystroke or compile request tries again (full)
+            }
+            perf?.mark("tp:stale-skip", { seq, reason: "need-full" });
+            compileGuardRef.current.pending = true;
+            return;
+          }
+          fullFailuresRef.current = 0;
+          trapRecoveriesRef.current = 0;
+          const snap = live.snapshot(perf ? perf.artifactId(result.result) : ++localArtifactIds);
+          replaceDoc(snap);
+          if (live !== liveRef.current) replaceLive(live); // closes the previous LiveDoc only now
+          perf?.commit({ seq, pagesInfo, artifact: result.result, renderer: r, pages: snap.pages, full: result.kind === "full", doc: snap });
+          const newPages = snap.pages;
           setPages((prev) => {
             if (
               prev.length === newPages.length &&
@@ -355,6 +395,11 @@ export function useTypstCompiler(
           });
           setError(null);
         } else {
+          // If the user typed more while compiling, this result is stale.
+          if (compileGuardRef.current.pending) {
+            perf?.mark("tp:stale-skip", { seq });
+            return;
+          }
           // Compilation failed — show diagnostics
           const diags = result.diagnostics ?? [];
           if (diags.length > 0) {
@@ -382,6 +427,21 @@ export function useTypstCompiler(
       } catch (err) {
         const e = err as { message?: string } | null;
         const message = e?.message || String(e);
+        forceFullRef.current = true;
+        if (TRAP.test(message)) {
+          const action = trapAction(trapRecoveriesRef.current);
+          trapRecoveriesRef.current++;
+          resetWorker();
+          needsMountRef.current = true;
+          needsResetRef.current = true;
+          forceFullRef.current = true;
+          compiledSinceResetRef.current = false;
+          perf?.mark("tp:compiler-trap", { seq, message, recovery: trapRecoveriesRef.current });
+          if (action.autoRecompile) {
+            compileGuardRef.current.pending = true;
+            return;
+          }
+        }
         if (message === "Compile timed out") {
           // Kill the stuck worker so the next compile starts fresh
           resetWorker();
