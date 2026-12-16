@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
+import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import type { EditorView } from "@codemirror/view";
 import { toggleComment } from "@codemirror/commands";
@@ -104,66 +104,114 @@ interface MenuState {
 interface MenuProps {
   label: string;
   trigger: HTMLElement;
-  onClose: (refocusTrigger: boolean) => void;
+  panelRef: React.RefObject<HTMLDivElement | null>;
+  describedBy?: string;
+  onClose: () => void;
+  focusEditor: () => void;
   children: ReactNode;
 }
 
-function Menu({ label, trigger, onClose, children }: MenuProps) {
-  const ref = useRef<HTMLDivElement>(null);
-  const [pos, setPos] = useState<{ left: number; top: number }>(() => {
+const GROUP_SEL = '[role="group"]';
+
+function Menu({ label, trigger, panelRef: ref, describedBy, onClose, focusEditor, children }: MenuProps) {
+  const [initial] = useState<{ left: number; top: number }>(() => {
     const r = trigger.getBoundingClientRect();
     return { left: r.left, top: r.bottom + 4 };
   });
 
+  // D-031 (d): measure after render, clamp horizontally, flip above if it would overflow the bottom.
   useLayoutEffect(() => {
     const el = ref.current;
     if (!el) return;
     const r = trigger.getBoundingClientRect();
-    const w = el.offsetWidth;
-    const h = el.offsetHeight;
-    const left = Math.max(8, Math.min(r.left, window.innerWidth - w - 8));
-    const top = Math.max(8, Math.min(r.bottom + 4, window.innerHeight - h - 8));
-    setPos({ left, top });
+    const place = () => {
+      const w = el.offsetWidth;
+      const h = el.offsetHeight;
+      const left = Math.max(8, Math.min(r.left, window.innerWidth - 8 - w));
+      let top = r.bottom + 4;
+      if (top + h > window.innerHeight - 8) top = Math.max(8, r.top - 4 - h);
+      el.style.left = `${left}px`;
+      el.style.top = `${top}px`;
+      return w;
+    };
+    const w0 = place();
+    if (el.offsetWidth !== w0) place();
     el.querySelector<HTMLElement>('[role="menuitem"]')?.focus({ preventScroll: true });
-  }, [trigger]);
+  }, [trigger, ref]);
 
+  // D-031 (a): any non-escape, non-pick close sends focus to the editor only if focus is inside the menu.
   useEffect(() => {
+    const closeOther = () => {
+      if (ref.current?.contains(document.activeElement)) focusEditor();
+      onClose();
+    };
     const down = (e: MouseEvent | TouchEvent) => {
       const t = e.target as Node;
       if (ref.current?.contains(t) || trigger.contains(t)) return;
-      onClose(false);
+      closeOther();
     };
     const scroll = (e: Event) => {
       if (ref.current && e.target instanceof Node && ref.current.contains(e.target)) return;
-      onClose(false);
+      closeOther();
     };
-    const resize = () => onClose(false);
     document.addEventListener("mousedown", down);
     document.addEventListener("touchstart", down);
     window.addEventListener("scroll", scroll, true);
-    window.addEventListener("resize", resize);
+    window.addEventListener("resize", closeOther);
     return () => {
       document.removeEventListener("mousedown", down);
       document.removeEventListener("touchstart", down);
       window.removeEventListener("scroll", scroll, true);
-      window.removeEventListener("resize", resize);
+      window.removeEventListener("resize", closeOther);
     };
-  }, [trigger, onClose]);
+  }, [trigger, onClose, focusEditor, ref]);
 
   const onKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
     if (e.key === "Escape") {
       e.preventDefault();
       e.stopPropagation();
-      onClose(true);
+      trigger.focus();
+      onClose();
+      return;
+    }
+    if (e.key === "Tab") {
+      e.preventDefault();
+      trigger.focus();
+      onClose();
+      return;
+    }
+    const active = document.activeElement as HTMLElement | null;
+    const group = active?.closest<HTMLElement>(GROUP_SEL) ?? null;
+    if (group && ref.current?.contains(group) && (e.key === "ArrowLeft" || e.key === "ArrowRight")) {
+      e.preventDefault();
+      const sw = Array.from(group.querySelectorAll<HTMLElement>('[role="menuitem"]'));
+      const i = sw.indexOf(active as HTMLElement);
+      const n = e.key === "ArrowRight" ? (i + 1) % sw.length : (i - 1 + sw.length) % sw.length;
+      sw[n].focus();
       return;
     }
     if (e.key !== "ArrowDown" && e.key !== "ArrowUp") return;
     e.preventDefault();
-    const items = Array.from(ref.current?.querySelectorAll<HTMLElement>('[role="menuitem"]') ?? []);
-    if (items.length === 0) return;
-    const i = items.indexOf(document.activeElement as HTMLElement);
-    const next = e.key === "ArrowDown" ? (i + 1) % items.length : (i - 1 + items.length) % items.length;
-    items[next].focus();
+    // The swatch group is a single stop in vertical navigation.
+    const stops = Array.from(ref.current?.querySelectorAll<HTMLElement>('[role="menuitem"]') ?? []).filter(
+      (it) => {
+        const g = it.closest(GROUP_SEL);
+        return !g || g.querySelector('[role="menuitem"]') === it;
+      },
+    );
+    if (stops.length === 0) return;
+    const cur = group ? (group.querySelector('[role="menuitem"]') as HTMLElement) : active;
+    const i = stops.indexOf(cur as HTMLElement);
+    const next = e.key === "ArrowDown" ? (i + 1) % stops.length : (i - 1 + stops.length) % stops.length;
+    stops[next].focus();
+  };
+
+  // D-031 (b): focus moving outside the menu and its trigger closes it (focus already left, so leave it alone).
+  const onBlur = (e: React.FocusEvent<HTMLDivElement>) => {
+    const to = e.relatedTarget as Node | null;
+    if (!to) return;
+    if (ref.current?.contains(to) || trigger.contains(to)) return;
+    onClose();
   };
 
   return createPortal(
@@ -171,10 +219,12 @@ function Menu({ label, trigger, onClose, children }: MenuProps) {
       ref={ref}
       role="menu"
       aria-label={label}
+      aria-describedby={describedBy}
       className={PANEL}
-      style={{ left: pos.left, top: pos.top }}
+      style={{ left: initial.left, top: initial.top }}
       onMouseDown={(e) => e.preventDefault()}
       onKeyDown={onKeyDown}
+      onBlur={onBlur}
     >
       {children}
     </div>,
@@ -207,12 +257,10 @@ export function FormatBar({ getView }: { getView: () => EditorView | null }) {
     [withView],
   );
 
-  const closeMenu = useCallback((refocus: boolean) => {
-    setMenu((m) => {
-      if (m && refocus) m.trigger.focus();
-      return null;
-    });
-  }, []);
+  const panelRef = useRef<HTMLDivElement>(null);
+  const hintId = useId();
+  const closeMenu = useCallback(() => setMenu(null), []);
+  const focusEditor = useCallback(() => getView()?.focus(), [getView]);
 
   const pick = (fn: () => void) => {
     setMenu(null);
@@ -221,6 +269,7 @@ export function FormatBar({ getView }: { getView: () => EditorView | null }) {
 
   const openMenu = (kind: MenuKind, trigger: HTMLElement) => {
     if (menu?.kind === kind) {
+      if (panelRef.current?.contains(document.activeElement)) focusEditor();
       setMenu(null);
       return;
     }
@@ -312,8 +361,10 @@ export function FormatBar({ getView }: { getView: () => EditorView | null }) {
           </span>
         ))}
         <Separator />
-        <p className="px-2.5 pt-1 text-[13px] leading-5 text-subtle">Text colour</p>
-        <div className="flex gap-0.5 px-0.5">
+        <p aria-hidden="true" className="px-2.5 pt-1 text-[13px] leading-5 text-subtle">
+          Text colour
+        </p>
+        <div role="group" aria-label="Text colour" className="flex gap-0.5 px-0.5">
           {TYPST_COLOURS.map((c) => (
             <button
               key={c}
@@ -350,7 +401,7 @@ export function FormatBar({ getView }: { getView: () => EditorView | null }) {
         <Separator />
         {menu.labels.length === 0 ? (
           <>
-            <p className="max-w-60 px-2.5 py-1.5 text-[13px] leading-5 text-subtle">
+            <p id={hintId} className="max-w-60 px-2.5 py-1.5 text-[13px] leading-5 text-subtle">
               No labels in this file yet. Add one after a heading:
             </p>
             <p className="px-2.5 pb-1.5 font-mono text-[13px] leading-5 text-muted">= Intro &lt;intro&gt;</p>
@@ -483,7 +534,7 @@ export function FormatBar({ getView }: { getView: () => EditorView | null }) {
       <div className={GROUP}>
         {cell(
           "Comment",
-          null,
+          shortcut("/"),
           () =>
             withView((v) => {
               toggleComment(v);
@@ -495,7 +546,14 @@ export function FormatBar({ getView }: { getView: () => EditorView | null }) {
       </div>
       <span aria-hidden="true" className="w-[18px] shrink-0" />
       {menu && (
-        <Menu label={menuLabel} trigger={menu.trigger} onClose={closeMenu}>
+        <Menu
+          label={menuLabel}
+          trigger={menu.trigger}
+          panelRef={panelRef}
+          describedBy={menu.kind === "ref" && menu.labels.length === 0 ? hintId : undefined}
+          onClose={closeMenu}
+          focusEditor={focusEditor}
+        >
           {menuBody}
         </Menu>
       )}
