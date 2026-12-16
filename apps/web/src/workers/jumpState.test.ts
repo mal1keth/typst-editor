@@ -160,3 +160,21 @@ describe("jumpState coalescing", () => {
     expect(s.cursor(raw, 6, "main.typ", 1, "hello")).toHaveLength(1);
   });
 });
+
+describe("jumpState base serial (D-035.1)", () => {
+  it("two default instances issue different first serials", () => {
+    const firsts = new Set<number>();
+    for (let i = 0; i < 5; i++) firsts.add(createJumpState().compileOk());
+    expect(firsts.size).toBeGreaterThan(1);
+    for (const f of firsts) {
+      expect(f).toBeGreaterThanOrEqual(1);
+      expect(f).toBeLessThan(2 ** 30 + 1);
+    }
+  });
+  it("uses an explicit base", () => {
+    const s = createJumpState(100);
+    expect(s.compileOk()).toBe(100);
+    expect(s.compileOk()).toBe(101);
+    expect(s.serial).toBe(101);
+  });
+});

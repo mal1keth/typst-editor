@@ -14,7 +14,7 @@ interface PreviewPanelProps {
   pages: PageInfo[];
   doc: RenderDoc | null;
   /** A plain click on a page (Typst pt from the page's top-left). */
-  onPageClick?: (p: PagePoint, pointerType: string) => void;
+  onPageClick?: (p: PagePoint, pointerType: string, artifactId: number) => void;
   /** Scroll this point (Typst pt on a page) into view and mark it; a new seq reveals again. */
   reveal?: { page: number; x: number; y: number; seq: number } | null;
 }
@@ -646,7 +646,7 @@ export const PreviewPanel = memo(function PreviewPanel({
             zoom: zoomRef.current,
             pages, layout: pageLayout, padding: PADDING, containerWidth, pixelPerPt: PIXEL_PER_PT,
           });
-          if (pt) onPageClick(pt, down.pointerType);
+          if (pt) onPageClick(pt, down.pointerType, drawnRef.current.get(pt.page)?.artifactId ?? -1);
         } : undefined}
       >
       {pages.length > 0 && containerWidth > 0 && (
