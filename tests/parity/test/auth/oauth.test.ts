@@ -289,7 +289,10 @@ describe("starting the OAuth flow", () => {
     expect(value).toMatch(/^[A-Za-z0-9_-]{21}$/);
     expectAuthorize(res.headers.location, value);
     const second = await request(server, "GET", "/api/auth/github");
-    expect(cookies(second).get("oauth_state")?.value).not.toBe(value);
+    expect(second.status).toBe(302);
+    const secondValue = cookies(second).get("oauth_state")?.value;
+    expect(secondValue).toBeTruthy();
+    expect(secondValue).not.toBe(value);
     notContacted();
   });
 

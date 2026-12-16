@@ -62,16 +62,14 @@ describe("GET /download Content-Disposition", () => {
     const name = "evil\r\nSet-Cookie: pwned=1\r\nX-Injected: yes.typ";
     put(name, "content");
     const res = await download(encodeURIComponent(name));
-    expect([200, 404]).toContain(res.status);
+    // Node answers 404 here (Hono's router does not match a path with a decoded CR/LF), not 200:
+    // the plain-text default not-found response, with no Content-Disposition at all.
+    expect(res.status).toBe(404);
+    expect(res.headers["content-type"]).toBe("text/plain; charset=UTF-8");
+    expect(res.text).toBe("404 Not Found");
+    expect(res.headers["content-disposition"]).toBeUndefined();
     expect(res.setCookies).toEqual([]);
     expect(res.headers).not.toHaveProperty("x-injected");
-    const h = res.headers["content-disposition"];
-    if (h !== undefined) {
-      expect(h).not.toMatch(/[\r\n]/);
-      const ext = parse(h).ext;
-      expect(ext).toBeDefined();
-      expect(decodeURIComponent(ext as string)).toBe(name);
-    }
   });
 
   it("strips other control characters (tab, ESC) that do reach the route", async () => {

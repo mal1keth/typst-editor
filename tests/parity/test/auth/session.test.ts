@@ -173,6 +173,14 @@ describe("GET /api/auth/dev-login (non-production)", () => {
     const b = await request(D, "GET", "/api/auth/me", {
       cookie: `token=${cookies(second).get("token")?.value ?? ""}`,
     });
+    expect(first.status).toBe(302);
+    expect(second.status).toBe(302);
+    expect(cookies(first).get("token")?.value).toBeTruthy();
+    expect(cookies(second).get("token")?.value).toBeTruthy();
+    expect(a.status).toBe(200);
+    expect(b.status).toBe(200);
+    expect(typeof (a.json() as { id: unknown }).id).toBe("string");
+    expect(typeof (b.json() as { id: unknown }).id).toBe("string");
     expect((b.json() as { id: string }).id).toBe((a.json() as { id: string }).id);
     const count = theDb()
       .prepare("SELECT count(*) AS n FROM users WHERE auth_provider = 'dev'")

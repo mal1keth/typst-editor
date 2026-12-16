@@ -228,7 +228,9 @@ describe("GitHub OAuth callback", () => {
 
   it("uses the login as display name when GitHub has no name", async () => {
     ghUser = gh(9002, "nameless", null, "https://example.invalid/n.png", null);
-    await cb("code=abc&state=s6", "oauth_state=s6");
+    const res = await cb("code=abc&state=s6", "oauth_state=s6");
+    expect(res.status).toBe(302);
+    expect(res.headers["location"]).toBe("/");
     const u = byGh(9002);
     expect(u.display_name).toBe("nameless");
     expect(u.email).toBeNull();

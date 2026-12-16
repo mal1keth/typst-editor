@@ -79,6 +79,7 @@ describe("CORS headers", () => {
 
   it("a preflight from another origin gets no Access-Control-Allow-Origin", async () => {
     const res = await preflight(EVIL);
+    expect(res.status).toBe(204);
     expect(res.headers["access-control-allow-origin"]).toBeUndefined();
   });
 
