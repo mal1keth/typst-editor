@@ -5,12 +5,33 @@ wasm `TypstCompiler`: `jump_from_click(page, x, y)`, `jump_from_cursor(path, utf
 (preview click to source, and source cursor to preview position, via `typst-ide`). Nothing from
 upstream is vendored; the build clones it.
 
-## Build
+## Getting the compiler
+
+Fast, needs a published release (see `RELEASE`):
+
+    bash wasm/typst-ts-compiler/fetch.sh
+
+It downloads the pinned release asset, verifies its sha256 and that it was built from the current `jump.patch`, and installs it
+atomically into `wasm/dist/typst-ts-web-compiler`. Exit 2 means nothing usable is pinned (no release published yet, or the
+pin is for another patch); exit 1 means the download or a check failed.
+
+From source:
 
     bash wasm/typst-ts-compiler/build.sh
 
-The script locks the checkout itself (`<TYPST_TS_DIR>.build-lock`), so concurrent builds queue. In this repo's swarm runs only,
-wrap it as `bash .swarm/heavy.sh bash wasm/typst-ts-compiler/build.sh` (machine-wide lock).
+The script locks the checkout itself (`<TYPST_TS_DIR>.build-lock`), so concurrent builds queue.
+
+## Publishing a release (owner only)
+
+Run the "Typst compiler wasm" workflow manually with `publish: true`, or push the tag `typst-ts-compiler-<patch12>`
+(`patch12` = first 12 hex of sha256 of `jump.patch`). The workflow builds, tests, packs (`pack.sh`) and creates the
+release; it never overwrites an existing one. Then commit the `tag`, `asset`, `url` and `sha256` lines it prints (job
+summary) as `wasm/typst-ts-compiler/RELEASE`.
+
+A change to `jump.patch` makes the pin stale until a new release is published and `RELEASE` updated; the test in
+`test/fetch.test.mjs` fails until then.
+
+## Build details
 
 Optional env vars: `TYPST_TS_DIR` (upstream checkout, default `~/.cache/typst-editor/typst.ts-af2047e`),
 `CARGO_TARGET_DIR` (default `$TYPST_TS_DIR/target`), `OUT_DIR` (default `wasm/dist/typst-ts-web-compiler`).

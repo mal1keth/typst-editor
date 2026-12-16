@@ -1,0 +1,109 @@
+name: Typst compiler wasm
+
+on:
+  pull_request:
+    paths:
+      - wasm/typst-ts-compiler/**
+      - .github/workflows/typst-compiler-wasm.yml
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish a GitHub release for the built compiler
+        type: boolean
+        default: false
+  push:
+    tags:
+      - 'typst-ts-compiler-*'
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    name: Build and test the patched compiler
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    outputs:
+      tag: ${{ steps.pack.outputs.tag }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # No version here: the action reads "packageManager" from package.json.
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Add wasm target
+        run: rustup target add wasm32-unknown-unknown --toolchain 1.89
+
+      - name: Install wasm-pack
+        run: cargo install wasm-pack --locked --version 0.15.1
+
+      - name: Build compiler
+        run: bash wasm/typst-ts-compiler/build.sh
+        env:
+          TYPST_TS_DIR: ${{ runner.temp }}/typst.ts
+
+      - name: Smoke test
+        run: node wasm/typst-ts-compiler/smoke.mjs
+
+      - name: Tests
+        run: node --test wasm/typst-ts-compiler/test/*.test.mjs
+
+      - name: Pack release asset
+        id: pack
+        run: |
+          bash wasm/typst-ts-compiler/pack.sh | tee "$RUNNER_TEMP/pack.out"
+          grep '^tag=' "$RUNNER_TEMP/pack.out" >> "$GITHUB_OUTPUT"
+          cp wasm/dist/typst-ts-web-compiler/BUILD_INFO.json "$RUNNER_TEMP/release/BUILD_INFO.json"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: compiler-release
+          path: ${{ runner.temp }}/release/
+          if-no-files-found: error
+
+  publish:
+    name: Publish release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/typst-ts-compiler-') || (github.event_name == 'workflow_dispatch' && inputs.publish)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: compiler-release
+          path: release
+
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.build.outputs.tag }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          if [ "$REF_TYPE" = tag ] && [ "$REF_NAME" != "$TAG" ]; then
+            echo "tag $REF_NAME does not match the built patch ($TAG)" >&2
+            exit 1
+          fi
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "release $TAG already exists; refusing to overwrite" >&2
+            exit 1
+          fi
+          asset="$(cd release && ls typst-ts-web-compiler-*.tar.gz)"
+          gh release create "$TAG" "release/$asset" "release/$asset.sha256" \
+            --repo "$GITHUB_REPOSITORY" --title "$TAG" --target "$GITHUB_SHA" \
+            --notes "$(cat release/BUILD_INFO.json)"
