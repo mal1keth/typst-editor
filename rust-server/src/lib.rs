@@ -11,6 +11,7 @@ pub mod guests;
 pub mod history;
 pub mod html_meta;
 pub mod http;
+pub mod locks;
 pub mod routes;
 pub mod security;
 pub mod serving;

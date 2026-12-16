@@ -14,7 +14,7 @@ use serde_json::{json, Value};
 use crate::auth::session::{require_auth, require_project_access};
 use crate::db::models::{get_project, Permission, ProjectRow, PROJECT_COLUMNS};
 use crate::error::AppError;
-use crate::guests::{guest_at_project_limit, guest_limit_error, guest_write_limit_error};
+use crate::guests::{guest_at_project_limit, GUEST_PROJECT_LIMIT, guest_limit_error, guest_write_limit_error};
 use crate::history::{record_edit, DiffType, EditSource, FileChange, RecordEdit};
 use crate::http::json::{field, js_trim, opt_str, truthy, JsonBody};
 use crate::routes::project_read::{all_files_body, file_response, project_with_files};
@@ -243,17 +243,19 @@ async fn create_project(
     let id = nanoid::nanoid!();
     // Validate before the insert (D-031 b): no orphan row for an unsafe mainFile.
     resolve_project_path(state.storage.projects_dir(), &id, Some(&main_file))?;
-    let (st, i, f, text) = (state.storage.clone(), id.clone(), main_file.clone(), starter_document(&name));
-    blocking(move || {
-        st.ensure_project_dir(&i)?;
-        st.write_file(&i, &f, text.as_bytes())
-    })
-    .await?;
-    let (i, n, o, f) = (id.clone(), name, s.user_id.clone(), main_file);
-    let inserted = state
+    // D-043: a guest's count check and the INSERT are one IMMEDIATE transaction.
+    let (i, n, o, f, guest) = (id.clone(), name.clone(), s.user_id.clone(), main_file.clone(), s.is_guest);
+    state
         .db
         .call(move |c| {
-            let tx = c.transaction()?;
+            let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            if guest {
+                let owned: i64 =
+                    tx.query_row("SELECT count(*) FROM projects WHERE owner_id = ?1", [&o], |r| r.get(0))?;
+                if owned >= GUEST_PROJECT_LIMIT {
+                    return Err(guest_limit_error());
+                }
+            }
             tx.execute(
                 "INSERT INTO projects (id, name, owner_id, main_file) VALUES (?1, ?2, ?3, ?4)",
                 params![i, n, o, f],
@@ -265,8 +267,22 @@ async fn create_project(
             tx.commit()?;
             Ok(())
         })
-        .await;
-    if let Err(e) = inserted {
+        .await?;
+    let (st, i, f, text) = (state.storage.clone(), id.clone(), main_file, starter_document(&name));
+    let written = blocking(move || {
+        st.ensure_project_dir(&i)?;
+        st.write_file(&i, &f, text.as_bytes())
+    })
+    .await;
+    if let Err(e) = written {
+        let i = id.clone();
+        let _ = state
+            .db
+            .call(move |c| {
+                c.execute("DELETE FROM projects WHERE id = ?1", [i])?;
+                Ok(())
+            })
+            .await;
         let st = state.storage.clone();
         let _ = blocking(move || st.delete_project_dir(&id)).await;
         return Err(e);
@@ -354,6 +370,7 @@ async fn delete_project(
 ) -> Result<Json<Value>, AppError> {
     let s = require_auth(&state, &headers).await?;
     require_project_access(&state, &s, &id, Permission::Owner).await?;
+    let _guard = state.project_locks.lock(&id).await;
     let i = id.clone();
     state
         .db
@@ -427,6 +444,7 @@ async fn put_file(
     let s = require_auth(&state, &headers).await?;
     require_project_access(&state, &s, &id, Permission::Write).await?;
     let file_path = file_path_from(&uri, &id, "files")?;
+    let _guard = state.project_locks.lock(&id).await;
     let content = field(&body, "content")?;
     if s.is_guest {
         let bytes = match content {
@@ -500,6 +518,7 @@ async fn create_file(
         Some(p) if !p.is_empty() => p.to_owned(),
         _ => return Err(bad("Path is required")),
     };
+    let _guard = state.project_locks.lock(&id).await;
     let is_dir = truthy(field(&body, "isDirectory")?);
     let content_field = field(&body, "content")?;
     let size = if truthy(content_field) { content_or_empty(content_field)?.len() as i64 } else { 0 };
@@ -551,6 +570,7 @@ async fn delete_file(
     let s = require_auth(&state, &headers).await?;
     require_project_access(&state, &s, &id, Permission::Write).await?;
     let file_path = file_path_from(&uri, &id, "files")?;
+    let _guard = state.project_locks.lock(&id).await;
     // A folder is removed recursively (D-009 K2-BUG-2); Node answers 500 reading it as text.
     let (st, i, p) = (state.storage.clone(), id.clone(), file_path.clone());
     let (is_dir, old) = blocking(move || {
@@ -663,5 +683,168 @@ Start writing here.
         let lit = r##""a\\b\"c`$<@[]_ \u{1}""##;
         assert_eq!(starter_document(ctl), NODE_MY_ESSAY.replace("\"My essay\"", lit));
         assert_eq!(typst_string("\u{7f}\u{2028}\u{2029}\u{1f}"), "\"\\u{7f}\\u{2028}\\u{2029}\\u{1f}\"");
+    }
+
+    // ---- D-043 concurrency tests ----
+    use crate::auth::jwt::{sign_session, SESSION_TTL_SECS};
+    use crate::config::Config;
+    use axum::body::Body;
+    use axum::http::Request;
+    use http_body_util::BodyExt;
+    use tower::ServiceExt;
+
+    fn test_state(dir: &std::path::Path) -> AppState {
+        let data = dir.to_string_lossy().into_owned();
+        let config = Config::from_lookup(move |k| (k == "DATA_DIR").then(|| data.clone())).unwrap();
+        AppState::new(config).unwrap()
+    }
+
+    async fn sql(st: &AppState, q: &'static str) {
+        st.db.call(move |c| Ok(c.execute_batch(q)?)).await.unwrap();
+    }
+
+    async fn send(st: &AppState, method: &str, uri: &str, user: &str, body: String) -> (u16, Value) {
+        let token = sign_session(&st.config.jwt_secret, user, None, SESSION_TTL_SECS);
+        let req = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("authorization", format!("Bearer {token}"))
+            .header("content-type", "application/json")
+            .body(Body::from(body))
+            .unwrap();
+        let res = router().with_state(st.clone()).oneshot(req).await.unwrap();
+        let status = res.status().as_u16();
+        let bytes = res.into_body().collect().await.unwrap().to_bytes();
+        (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_guest_writes_cannot_exceed_the_project_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = test_state(dir.path());
+        sql(&st, "INSERT INTO users (id, auth_provider, auth_provider_id, display_name) VALUES ('g','guest','g','G'); \
+                  INSERT INTO projects (id, name, owner_id, main_file) VALUES ('p','P','g','main.typ')").await;
+        st.storage.ensure_project_dir("p").unwrap();
+        for n in 0..3 {
+            st.storage.write_file("p", &format!("big{n}.txt"), &vec![b'x'; 5 * 1024 * 1024]).unwrap();
+        }
+        let mb = "a".repeat(1024 * 1024);
+        let mut tasks = Vec::new();
+        for n in 0..10 {
+            let (st, mb) = (st.clone(), mb.clone());
+            tasks.push(tokio::spawn(async move {
+                let body = json!({ "content": mb }).to_string();
+                send(&st, "PUT", &format!("/api/projects/p/files/f{n}.txt"), "g", body).await
+            }));
+        }
+        let (mut ok, mut rejected) = (0, 0);
+        for t in tasks {
+            let (status, body) = t.await.unwrap();
+            match status {
+                200 => ok += 1,
+                413 => {
+                    assert_eq!(body["code"], "guest_project_limit");
+                    rejected += 1;
+                }
+                other => panic!("unexpected status {other}"),
+            }
+        }
+        let total = st.storage.project_dir_size("p").unwrap();
+        assert!(total <= crate::guests::GUEST_MAX_PROJECT_BYTES, "total {total} exceeds the cap");
+        assert_eq!((ok, rejected), (5, 5));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_guest_creates_stop_at_the_project_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = test_state(dir.path());
+        sql(&st, "INSERT INTO users (id, auth_provider, auth_provider_id, display_name) VALUES ('g','guest','g','G')").await;
+        for n in 0..19 {
+            let i = format!("pre{n}");
+            st.db
+                .call(move |c| {
+                    c.execute(
+                        "INSERT INTO projects (id, name, owner_id, main_file) VALUES (?1, 'P', 'g', 'main.typ')",
+                        [i],
+                    )?;
+                    Ok(())
+                })
+                .await
+                .unwrap();
+        }
+        let mut tasks = Vec::new();
+        for _ in 0..10 {
+            let st = st.clone();
+            tasks.push(tokio::spawn(async move {
+                send(&st, "POST", "/api/projects", "g", json!({ "name": "n" }).to_string()).await
+            }));
+        }
+        let (mut created, mut refused) = (0, 0);
+        for t in tasks {
+            let (status, body) = t.await.unwrap();
+            match status {
+                201 => created += 1,
+                403 => {
+                    assert_eq!(body["code"], "guest_limit");
+                    refused += 1;
+                }
+                other => panic!("unexpected status {other}"),
+            }
+        }
+        assert_eq!((created, refused), (1, 9));
+        let n: i64 = st
+            .db
+            .call(|c| Ok(c.query_row("SELECT count(*) FROM projects WHERE owner_id='g'", [], |r| r.get(0))?))
+            .await
+            .unwrap();
+        assert_eq!(n, 20);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_puts_chain_their_history_diffs() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = test_state(dir.path());
+        sql(&st, "INSERT INTO users (id, auth_provider, auth_provider_id, display_name) VALUES ('u','github','u','U'); \
+                  INSERT INTO projects (id, name, owner_id, main_file) VALUES ('p','P','u','main.typ')").await;
+        st.storage.ensure_project_dir("p").unwrap();
+        st.storage.write_file("p", "main.typ", b"v0").unwrap();
+        let mut tasks = Vec::new();
+        for n in 1..=8 {
+            let st = st.clone();
+            tasks.push(tokio::spawn(async move {
+                send(&st, "PUT", "/api/projects/p/files/main.typ", "u", json!({ "content": format!("v{n}") }).to_string())
+                    .await
+            }));
+        }
+        for t in tasks {
+            assert_eq!(t.await.unwrap().0, 200);
+        }
+        let diffs: Vec<String> = st
+            .db
+            .call(|c| {
+                let mut q = c.prepare("SELECT unified_diff FROM edit_history_files")?;
+                let rows = q.query_map([], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+                Ok(rows)
+            })
+            .await
+            .unwrap();
+        assert_eq!(diffs.len(), 8);
+        let pick = |d: &str, sign: char| -> String {
+            d.lines()
+                .find(|l| l.starts_with(sign) && l[1..].starts_with('v'))
+                .map(|l| l[1..].to_owned())
+                .unwrap()
+        };
+        let mut olds: Vec<String> = diffs.iter().map(|d| pick(d, '-')).collect();
+        let news: Vec<String> = diffs.iter().map(|d| pick(d, '+')).collect();
+        olds.sort();
+        olds.dedup();
+        assert_eq!(olds.len(), 8, "every diff must start from a different content");
+        for o in &olds {
+            assert!(o == "v0" || news.contains(o), "{o} is not the result of an earlier write");
+        }
+        let on_disk = st.storage.read_text("p", "main.typ").unwrap().unwrap();
+        assert!(news.contains(&on_disk));
+        assert!(!olds.contains(&on_disk), "the last diff must end at the content on disk");
     }
 }
