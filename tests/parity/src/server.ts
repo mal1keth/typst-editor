@@ -184,7 +184,7 @@ async function startOnce(opts: StartOptions, port: number, retryable: boolean): 
     if (!existsSync(cmd)) {
       rmSync(rootDir, { recursive: true, force: true });
       throw new Error(
-        `Rust server binary not found at ${cmd}; run bash .swarm/cargo.sh build`,
+        `Rust server binary not found at ${cmd}; build it with "cargo build --manifest-path rust-server/Cargo.toml" or set RUST_SERVER_BIN`,
       );
     }
   }
