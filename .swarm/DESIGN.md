@@ -1,0 +1,476 @@
+# Swarm decision log: fun-ui-templates
+
+Source design (approved by the owner 2026-12-16):
+docs/superpowers/specs/2026-12-16-format-bar-slate-fun-templates-design.md.
+Only the root planner writes this file. Workers cite decisions in code as `// D-0xx` where it matters.
+
+## D-001: formatCommands.ts contract
+Decision: new file `apps/web/src/components/Editor/formatCommands.ts`. It holds pure functions over
+`EditorState` and never touches a view. It exports exactly:
+```ts
+import type { EditorState, TransactionSpec } from "@codemirror/state";
+export type FormatFn = (state: EditorState) => TransactionSpec | null;
+export type TypstColour = "red" | "orange" | "green" | "blue" | "purple" | "gray";
+export const TYPST_COLOURS: readonly TypstColour[]; // in that order
+export function toggleMarkup(state: EditorState, open: string, close: string): TransactionSpec | null;
+export function toggleFunction(state: EditorState, name: string): TransactionSpec | null; // "#name[" … "]"
+export function setTextColour(state: EditorState, colour: TypstColour): TransactionSpec | null;
+export function setHeading(state: EditorState, level: 0 | 1 | 2 | 3): TransactionSpec | null;
+export function toggleList(state: EditorState, marker: "-" | "+"): TransactionSpec | null;
+export function toggleRaw(state: EditorState): TransactionSpec | null;
+export function insertReference(state: EditorState, label: string | null): TransactionSpec | null;
+export function findLabels(text: string): string[];
+export const bold: FormatFn;        // toggleMarkup(s, "*", "*")
+export const italic: FormatFn;      // toggleMarkup(s, "_", "_")
+export const underline: FormatFn;   // toggleFunction(s, "underline")
+export const strike: FormatFn;      // toggleFunction(s, "strike")
+export const highlight: FormatFn;   // toggleFunction(s, "highlight")
+export const superscript: FormatFn; // toggleFunction(s, "super")
+export const subscript: FormatFn;   // toggleFunction(s, "sub")
+export const smallCaps: FormatFn;   // toggleFunction(s, "smallcaps")
+export const math: FormatFn;        // toggleMarkup(s, "$", "$")
+```
+A function returns `null` only when it would change nothing. Every non-null result is a full spec built with
+`state.changeByRange` (or `state.changes` for the line commands), carrying D-002's metadata.
+Why: the bar, the keymap and the tests all code against one contract.
+Applies to: U-01, U-03, U-04
+
+## D-002: Transaction metadata
+Decision: every non-null `TransactionSpec` from formatCommands includes:
+- `userEvent: "input.format"`;
+- `annotations: isolateHistory.of("full")` (from `@codemirror/commands`), so one command is one undo step;
+- `scrollIntoView: true`.
+
+Dispatching on the view is the only way an edit happens. The existing update listener then forwards it to
+Yjs exactly like typing. Never write to Yjs or the store directly.
+Applies to: U-01, U-03, U-04
+
+## D-003: Wrapping rules
+Decision: these apply to toggleMarkup, toggleFunction and setTextColour, per selection range.
+- `open`/`close` for toggleFunction are `#${name}[` and `]`.
+- "Word char" means `/[\p{L}\p{N}]/u`.
+
+1. **Non-empty range [from, to):**
+   - (a) **Unwrap outside:** if `doc[from-open.length, from) === open` and
+     `doc[to, to+close.length) === close`, delete both markers. The new range is
+     `[from-open.length, to-open.length]`.
+   - (b) **Unwrap inside:** otherwise, if the selected text starts with `open`, ends with `close`, and
+     `length >= open.length + close.length`, delete those markers. The new range is
+     `[from, to-open.length-close.length]`.
+   - (c) **Wrap:** otherwise, insert `open` at `from` and `close` at `to`. The new range is
+     `[from+open.length, to+open.length]`, i.e. the original text, still selected.
+2. **Empty range inside a word:** the cursor at pos touches a word char (the char before or the char at pos).
+   - The word is the maximal run of word chars that contains it.
+   - Apply 1(a) or 1(c) to the word's range. 1(b) cannot apply to a word.
+   - The result is an empty cursor at the same place in the text: `pos-open.length` after unwrapping,
+     `pos+open.length` after wrapping.
+3. **Empty range outside a word:** insert `open+close` at pos. The cursor goes to `pos+open.length`.
+
+**setTextColour(c):**
+- If the text just before `from` matches `/#text\(fill: (red|orange|green|blue|purple|gray)\)\[$/` and the
+  text at `to` starts with `]`, replace only the colour word. The range keeps covering the same text, so it
+  shifts by the length difference.
+- Otherwise wrap like toggleFunction, with `open = "#text(fill: " + c + ")["`, following rules 1(c), 2 and 3.
+  (Unwrapping by colour is not offered.)
+Applies to: U-01, U-03
+
+## D-004: Line commands (heading, list, raw)
+Decision:
+
+**Touched lines:** every line from `lineAt(from)` to `lineAt(to)` of each range, except that a line where
+`to === line.from` and `to > from` is excluded. Duplicates across ranges are merged. Ranges are mapped
+through the changes (`ChangeSet.mapPos`, default assoc).
+
+**setHeading(level):**
+- For each touched line, strip a leading `/^(\s*)(=+)(?:\s+|$)/` (keep the indentation), then, if level > 0,
+  insert `"=".repeat(level) + " "` after the indentation.
+- When more than one line is touched, blank lines are skipped. A single blank line does get the prefix.
+- Return null if no line changes.
+
+**toggleList(marker):** non-blank touched lines are the targets.
+- If every target matches `/^\s*` + escaped marker + `\s/`, remove the marker and exactly one following
+  space.
+- Otherwise, on each target, replace an existing `/^(\s*)(-|\+|\d+\.)\s+/` marker and its spaces with
+  `marker + " "`, or insert `marker + " "` after the indentation.
+- If there are no targets (only blank lines), insert `marker + " "` at the cursor's line start. The cursor
+  ends after it.
+
+**toggleRaw:**
+- If a non-empty range spans more than one line, it becomes fenced:
+  - **Unwrap:** if the line just before the first touched line is exactly ```` ``` ```` (or starts with
+    ```` ``` ```` followed by a language tag) and the line just after the last touched line is exactly
+    ```` ``` ````, delete both fence lines, including their line breaks.
+  - **Wrap:** otherwise insert ```` ```\n ```` at the first touched line's start and ```` \n``` ```` at the
+    last touched line's end.
+- Otherwise behave exactly as `toggleMarkup(state, "`", "`")`.
+
+**insertReference(label):**
+- Replace each range with `"@" + label`, or with `"@"` when label is null.
+- Prefix one space if the char before `from` is a word char.
+- The cursor ends after the inserted text.
+
+**findLabels(text):**
+- Matches of `/<([\p{L}\p{N}_][\p{L}\p{N}_\-.:]*)>/gu`, group 1.
+- Unique, in first-seen order, at most 50.
+Applies to: U-01, U-03
+
+## D-005: Format bar UI
+Decision:
+
+**Files:**
+- `apps/web/src/components/Editor/FormatBar.tsx`, exporting
+  `function FormatBar(props: { getView: () => EditorView | null }): JSX.Element`.
+- `apps/web/src/components/Editor/formatKeymap.ts`, exporting `const formatKeymap: KeyBinding[]`.
+
+**Running a command:** `const v = getView(); if (!v) return; const spec = fn(v.state); if (spec) v.dispatch(spec); v.focus();`.
+- Every button has `onMouseDown={(e) => e.preventDefault()}`, so the editor keeps its selection.
+
+**Comment:** the button runs `toggleComment` from `@codemirror/commands` on the view, then focuses it.
+
+**Groups, left to right, with a gap of 8 px:**
+1. [Ag ▾] — a menu titled "Text style":
+   - Strikethrough, Highlight, Superscript, Subscript, Small caps;
+   - then a "Text colour" row with six swatch buttons, aria-labels "Red" … "Gray". Their dot colours are
+     Typst's named colours: red #ff4136, orange #ff851b, green #2ecc40, blue #0074d9, purple #b10dc9,
+     gray #aaaaaa.
+2. [B] [I] [U].
+3. [H ▾] [Bullet list] [Numbered list] [Σ math] [<> code] [@ ▾].
+   - The H menu: Normal text, Heading 1, Heading 2, Heading 3, each showing its shortcut.
+   - The @ menu: an "Insert @" item, then one item per label from `findLabels(view.state.doc.toString())`,
+     computed when the menu opens and shown in the mono font.
+     - With no labels, the item list is followed by the hint "No labels in this file yet. Add one after a
+       heading: = Intro <intro>".
+4. [Comment].
+
+**Look:**
+- Bar: `role="toolbar" aria-label="Formatting" aria-orientation="horizontal"`, classes
+  `flex h-9 shrink-0 items-center gap-2 overflow-x-auto pointer-coarse:h-12`.
+- Groups: `flex shrink-0 items-stretch divide-x divide-hairline overflow-hidden rounded-control border border-hairline bg-surface`.
+- Buttons: `inline-flex h-7 min-w-7 items-center justify-center px-1.5 text-[13px] text-ink hover:bg-ink/[.06] pointer-coarse:h-11 pointer-coarse:min-w-11`.
+  - Each has an `aria-label` and a `title` with its shortcut: "Bold (⌘B)" on Mac
+    (`navigator.platform.includes("Mac")`), "Bold (Ctrl+B)" elsewhere.
+  - Menu triggers have `aria-haspopup="menu"` and `aria-expanded`.
+
+**Glyphs:**
+- Letters, in the UI font: "Ag" at 12 px, bold "B", italic "I", underlined "U", "H", "Σ", "@".
+- Inline 16 px SVGs (stroke currentColor, strokeWidth 1.6) for:
+  - bullet list (three dots plus lines);
+  - numbered list;
+  - code (`<` `>` chevrons);
+  - comment (speech bubble);
+  - the small ▾ chevron on menu triggers.
+
+**Keyboard (roving tabindex):**
+- Exactly one button has `tabIndex 0`, the last one focused (initially the first); the rest have -1.
+- ArrowLeft/ArrowRight move with wrap-around; Home and End jump to the ends.
+
+**Menus:**
+- They render through a React portal into `document.body`.
+- Position: `position: fixed`, at the trigger's `getBoundingClientRect()` bottom + 4 px, left-aligned,
+  clamped inside the viewport with an 8 px margin. Classes:
+  `z-50 min-w-44 rounded-card border border-raised-edge bg-raised p-1 shadow-raised`.
+- `role="menu"`, with items `role="menuitem"` (swatches too).
+- On open, focus goes to the first item. ArrowUp/ArrowDown move, with wrap-around.
+- Escape closes the menu and focuses the trigger.
+- It also closes on:
+  - a click outside it;
+  - window scroll or resize;
+  - picking an item (the item's command runs, then the editor is focused).
+
+**Keymap (`formatKeymap`):**
+- Mod-b bold, Mod-i italic, Mod-u underline.
+- Mod-Alt-0 / Mod-Alt-1 / Mod-Alt-2 / Mod-Alt-3 → setHeading 0/1/2/3.
+- Each `run` dispatches the spec if it is non-null and returns true.
+
+**EditorPanel:**
+- It adds `Prec.high(keymap.of(formatKeymap))` before the default keymaps, only when not readOnly.
+- Its root becomes `<div className="flex h-full w-full flex-col gap-2">`, holding
+  `{!readOnly && <FormatBar getView={() => viewRef.current} />}`, then the CodeMirror container
+  `<div ref={containerRef} className="min-h-0 flex-1 overflow-hidden rounded-card border border-hairline bg-surface" />`.
+- The editor theme gets `"&": { height: "100%", borderRadius: "calc(var(--radius-card) - 1px)" }`.
+- `EditorPanel` stays `memo` with the same props.
+Applies to: U-04
+
+## D-006: Pane frames
+Decision (class-level edits only; other sessions' branches touch these files):
+
+**EditorLayout.tsx:**
+- The editor `Panel` (id "editor", the one holding EditorPanel) gets `className={cx("p-2", !narrow && "pr-0", hideCode && "hidden")}`.
+- The preview `Panel` gets `className={cx("p-2", !narrow && "pl-0", hidePreview && "hidden")}`.
+- The ResizeHandle between them gets `variant="gutter"`.
+- Inside the editor's vertical PanelGroup:
+  - the handle above the compiler output gets `variant="gutter"`;
+  - `CompilerOutputPanel` is wrapped in
+    `<div className="h-full overflow-hidden rounded-card border border-hairline bg-surface">`.
+- Nothing else in the file changes. The "Select a file" placeholder and the history view are untouched.
+
+**ResizeHandle.tsx:**
+- New optional prop `variant?: "line" | "gutter"`, default `"line"`, which is today's look, unchanged.
+- `"gutter"`:
+  - The handle is 8 px wide or tall (`w-2` / `h-2`) and transparent.
+  - A centred 2 px indicator bar (`rounded-full`, 32 px long) shows only when the handle state is hover
+    (`bg-control`) or drag (`bg-accent`), or on `focus-visible` (`bg-accent`).
+
+**PreviewPanel.tsx:**
+- The scroll container's className gains `rounded-card`. It stays `bg-well`.
+- The page div's `boxShadow` becomes `"var(--shadow-page, 0 0 0 1px var(--hairline))"`.
+- No other change: the zoom maths, overlays and PADDING stay as they are.
+Applies to: U-07, U-05 (defines --shadow-page)
+
+## D-007: Palette mechanism
+Decision:
+
+**Attributes on `<html>`:**
+- `data-palette="paper|slate"` next to the existing `data-theme="light|dark"`.
+- Paper is the default. A missing attribute means Paper.
+
+**lib/theme.ts adds:**
+```ts
+export type PaletteChoice = "paper" | "slate";
+export const PALETTES: readonly { value: PaletteChoice; label: string }[]; // Paper, Slate
+export function getPaletteChoice(): PaletteChoice;   // localStorage "palette", default "paper"; page choice wins, as for the mode
+export function setPaletteChoice(choice: PaletteChoice): void; // store (try/catch), apply, notify
+export function subscribePaletteChoice(listener: () => void): () => void;
+export function applyPalette(choice: PaletteChoice): void; // sets dataset.palette, refreshes theme-color
+```
+
+**Theme colour meta:**
+- `THEME_COLOR` becomes keyed by palette, then by mode.
+  - paper: light #f6f3ee, dark #1b1814.
+  - slate: light #eef0f3, dark #16191d.
+- `setDocumentTheme` reads the current palette from `document.documentElement.dataset.palette`.
+
+**Startup:**
+- `main.tsx` calls `applyPalette(getPaletteChoice())` next to `applyTheme`.
+- The inline script in `index.html` also reads `localStorage.palette` (only "paper" or "slate", else
+  "paper") and sets `data-palette` before paint.
+  - It picks the theme-color from the same four values.
+  - Keep the comment saying the script mirrors theme.ts.
+
+**Picker:** new `apps/web/src/components/ui/PaletteSwitch.tsx`.
+- Same markup and classes as ThemeSwitch: a native radio group with options Paper and Slate.
+- Props `{ label?: string = "Theme"; className?: string }`.
+
+**Where it appears:** wherever ThemeSwitch appears (Toolbar More menu, PublicNav theme menu, AccountSettings).
+- PaletteSwitch shows first, with the visible heading "Theme".
+- ThemeSwitch follows, with the visible heading "Mode" (pass `label="Mode"`).
+- In AccountSettings the existing "Appearance" heading stays. Show PaletteSwitch above ThemeSwitch inside
+  it, labelled "Theme" and "Mode".
+
+**Out of scope:** cross-tab sync.
+Applies to: U-06
+
+## D-008: Slate tokens and --shadow-page
+Decision: tokens.css keeps every existing block unchanged, plus:
+- `--shadow-page` added inside the Paper light block:
+  `0 0 0 1px var(--hairline), 0 1px 2px rgb(31 27 22 / 0.06), 0 6px 16px -6px rgb(31 27 22 / 0.18)`.
+- `--shadow-page` added inside the Paper dark block: `0 0 0 1px var(--hairline), 0 6px 18px -6px rgb(0 0 0 / 0.55)`.
+- Two new blocks.
+
+**Slate light.** Selector:
+`[data-palette="slate"][data-theme="light"], [data-palette="slate"] [data-theme="light"]`.
+```
+color-scheme: light; --ground:#eef0f3; --surface:#ffffff; --raised:#ffffff; --well:#e3e6eb; --ink:#1b1f24;
+--on-ink:#eef0f3; --muted:#4a525c; --subtle:#5d6670; --hairline:rgb(27 31 36 / 0.12); --control:#767e88;
+--accent:#0f6b78; --danger:#b3261e; --success:#2e6b3a; --warning:#8a5a00; --selection:#d3e3ee;
+--diff-add:#e5efe6; --diff-remove:#f6e5e3; --syntax-keyword:#6d28d9; --syntax-string:var(--success);
+--syntax-comment:var(--subtle); --syntax-fn:#0f6b78;
+--shadow-raised:0 1px 2px rgb(27 31 36 / 0.08), 0 8px 24px -6px rgb(27 31 36 / 0.14); --raised-edge:transparent;
+--shadow-page:0 0 0 1px var(--hairline), 0 1px 2px rgb(27 31 36 / 0.06), 0 6px 16px -6px rgb(27 31 36 / 0.18);
+```
+
+**Slate dark.** Selector: `[data-palette="slate"][data-theme="dark"], [data-palette="slate"] [data-theme="dark"]`.
+```
+color-scheme: dark; --ground:#16191d; --surface:#1d2126; --raised:#252a30; --well:#23282e; --ink:#e6e9ed;
+--on-ink:#16191d; --muted:#aab2bc; --subtle:#939ca7; --hairline:rgb(230 233 237 / 0.14); --control:#707883;
+--accent:#6cc5d1; --danger:#f28b82; --success:#8fd19e; --warning:#e6b45a; --selection:#34404d;
+--diff-add:#22302a; --diff-remove:#3a2725; --syntax-keyword:#c4a7ff; --syntax-string:var(--success);
+--syntax-comment:var(--subtle); --syntax-fn:#6cc5d1; --shadow-raised:none; --raised-edge:var(--hairline);
+--shadow-page:0 0 0 1px var(--hairline), 0 6px 18px -6px rgb(0 0 0 / 0.55);
+```
+
+Update the header comment of tokens.css to mention `data-palette`.
+Applies to: U-05, U-02 (the test reads these), U-07
+
+## D-009: Contrast test
+Decision: `apps/web/src/styles/tokens.contrast.test.ts` (vitest, node environment) reads
+`process.env.TOKENS_CSS ?? <apps/web>/src/styles/tokens.css`.
+
+**Parsing:**
+- Parse rule blocks `selectorList { decls }`. Comments are stripped and selectors split on commas and
+  trimmed.
+
+**Resolving one palette and mode:**
+1. Start from the block whose selector list contains `[data-theme="light"]` alone (Paper light).
+2. If the mode is dark, overlay the block whose selector list contains `[data-theme="dark"]` alone.
+3. Overlay every block whose selector list contains `[data-palette="<p>"][data-theme="<mode>"]`.
+4. Resolve `var(--x)` recursively.
+
+**Coverage:** palettes `["paper", "slate"]`, modes `["light", "dark"]`.
+- Each `describe`/`it` name includes the palette and the mode, so `-t paper` and `-t slate` select them.
+- For "slate", assert that at least one slate block was found.
+
+**Pairs, by WCAG 2.x relative luminance** (only `#rrggbb` is needed; fail on any unparseable value in a
+checked pair):
+- (a) ≥ 4.5: ink, muted, subtle, accent, danger, success, warning, syntax-keyword, syntax-string,
+  syntax-fn, syntax-comment, each on ground, surface, raised and well.
+- (b) ≥ 4.5: ink, syntax-string and syntax-fn on selection.
+- (c) ≥ 4.5: on-ink on ink.
+- (d) ≥ 4.5: ink on diff-add and on diff-remove.
+- (e) ≥ 3: control on ground and on surface.
+
+Failure messages name the palette, mode, pair and measured ratio.
+Applies to: U-02, U-05
+
+## D-010: Web test runner
+Decision:
+- `apps/web/package.json` gets the devDependency `"vitest": "^5.1.2"` (the server's version) and the script
+  `"test": "vitest run"`.
+- New `apps/web/vitest.config.ts`:
+  `defineConfig({ resolve: { alias: { "@": path.resolve(__dirname, "./src") } }, test: { environment: "node", include: ["src/**/*.test.ts"] } })`
+  from "vitest/config".
+- Test files live next to their code as `*.test.ts`.
+- `.github/workflows/ci.yml` gets the step `- name: Web tests` / `run: pnpm --filter @typst-editor/web test`,
+  right after "Server tests".
+- Update `pnpm-lock.yaml` with `pnpm install`.
+Applies to: U-01
+
+## D-011: "personal" template category
+Decision:
+
+**Server:**
+- `apps/server/src/lib/templates.ts`: `TEMPLATE_CATEGORIES = ["accounting", "legal", "internal", "personal"]`.
+- `apps/server/src/lib/html-meta.ts` CATEGORY_META gains `personal` with:
+  - title `Personal templates · ${SITE_NAME}`;
+  - description "Resumes, certificates, posters, invitations, menus, newsletters, slides and worksheets in colour. Edit in your browser and download the PDF. No account needed."
+- GALLERY_META is unchanged.
+- `apps/server/test/html-meta.test.ts`'s category loop includes "personal".
+
+**Web:**
+- `apps/web/src/lib/api.ts`: `TemplateCategory` adds `"personal"`.
+- `apps/web/src/lib/templates.ts`: append `{ key: "personal", label: "Personal" }`. `templateNote` returns null
+  for it, which is already the default branch.
+
+**check.sh:** its JSON validation accepts "personal".
+Applies to: T-00, T-11…T-18
+
+## D-012: template.json "fonts" and check.sh font rule
+Decision: `template.json` may have an optional `"fonts"`.
+- It is a non-empty array of unique strings from: "Noto Sans", "Libertinus Serif", "New Computer Modern",
+  "DejaVu Sans Mono".
+- check.sh validates it. The server ignores it (zod strips unknown keys); don't change the server schema.
+
+**check_fonts** (PDF BaseFont names are a 6-letter subset prefix + name, optionally with `-Identity-H`):
+- **Without "fonts":** today's rule exactly (NewCM10 Regular/Bold/Italic/BoldItalic only).
+- **With "fonts":** allowed names are the listed families' faces:
+  - New Computer Modern → `NewCM10-(Regular|Bold|Italic|BoldItalic)`;
+  - Noto Sans → `NotoSans-(Regular|Bold|Italic|BoldItalic)`;
+  - Libertinus Serif → `LibertinusSerif-(Regular|Bold|Italic|BoldItalic)`;
+  - DejaVu Sans Mono → `DejaVuSansMono(-Bold|-Oblique|-BoldOblique)?`;
+  - plus, always, the math faces `NewCMMath-(Regular|Book)`.
+- Verify the real names Typst 0.14.2 and 0.15.1 write by compiling a probe document. If they differ from
+  these patterns, use the real names and say so in the report.
+- Semibold Libertinus is deliberately not allowed: the browser's font set lacks it.
+Applies to: T-00, T-11…T-18
+
+## D-013: lib.typ only where imported
+Decision: a template directory "imports lib" if and only if any of its `*.typ` files other than `lib.typ`
+contains the text `"lib.typ"`.
+- `sync-lib.sh` (sync mode) copies `_shared/lib.typ` only into importers.
+- `sync-lib.sh --check` fails when an importer's copy differs or is missing, and also when a non-importer
+  has a `lib.typ`. The message is: "templates/<slug>/lib.typ exists but no file imports it".
+- The 15 existing templates all import it, so nothing changes for them.
+Applies to: T-00, T-11…T-18
+
+## D-014: templates/check-web.mjs
+Decision: `node templates/check-web.mjs [slug ...]` compiles the templates (all when no slug is given) with
+the browser's compiler, in Node.
+1. Load the compiler from apps/web's node_modules (resolve from `apps/web/package.json` with `createRequire`):
+   - typst.ts: `@myriaddreamin/typst.ts` (ESM `createTypstCompiler`, `initOptions`);
+   - the wasm bytes: `@myriaddreamin/typst-ts-web-compiler/pkg/typst_ts_web_compiler_bg.wasm`.
+2. Initialise: `c.init({ getModule: () => wasmBytes, beforeBuild: [initOptions.loadFonts(bundled, { assets: ["text"] })] })`.
+   - `bundled` = the bytes of the four `apps/web/public/fonts/typst/NotoSans-*.ttf` files.
+   - The "text" assets are typst.ts's default fonts, fetched from jsDelivr (network needed), the same as the
+     worker.
+3. For each template:
+   - Call `c.reset()`.
+   - Add every `.typ` file under the template directory with `c.addSource("/" + relPath, text)`.
+   - Compile `{ mainFilePath: "/" + mainFile, format: 1, diagnostics: "full" }` (1 = PDF). `mainFile` comes
+     from template.json, default main.typ.
+   - **Fail** on a thrown error, a missing result, or any diagnostic (error or warning). Print the
+     diagnostics.
+4. **Page count:** from the PDF text (latin1), the `/Count N` of the object with `/Type /Pages` that has no
+   `/Parent`. The largest `/Count` is acceptable.
+5. **CLI baseline:**
+   - Run `${TYPST_BIN:-typst} compile --root <dir> --font-path apps/web/public/fonts/typst --ignore-system-fonts <dir>/<mainFile> <tmp>.pdf`.
+   - Count its pages the same way. Fail if the counts differ.
+6. **Output:**
+   - one line per template: `ok   <slug>  web <n>, cli <m> pages` or `FAIL <slug>: <reason>`;
+   - then the summary, and exit code 1 if anything failed.
+   - Temp files go in `os.tmpdir()` and are removed.
+
+The wasm-bindgen "deprecated parameters" console line is harmless.
+Applies to: T-01, T-11…T-18
+
+## D-015: Rules for the eight new templates
+Decision: each is `templates/<slug>/` with exactly `template.json` and `main.typ`. No lib.typ, no other files.
+
+**template.json:**
+```
+{ "name": "...", "category": "personal", "description": "<= 90 chars", "order": <n>, "updated": "2026-12", "fonts": [...] }
+```
+
+**main.typ:**
+- **Header comment,** in the style of the existing templates:
+  - first line: `// <Name>`;
+  - then a blank comment line and what to fill in;
+  - then "All names, places and numbers here are made up."
+- **Data and colours:**
+  - Next come the data blocks (`#let` dictionaries/arrays) and a `#let colours = (...)` palette dict, so a
+    user can restyle by editing one place.
+  - The layout after them reads only those values.
+- **Text:** `#set text(lang: "en")`.
+- **Fonts:**
+  - Only the families in its `fonts`, at weights "regular" and "bold" only. No semibold, medium, light or
+    numeric weights other than 400/700.
+  - Styles: normal or italic.
+- **Characters:**
+  - Only U+0020–007E, U+00A0–017F, U+2010–2027, U+2030–203A, U+20A8, U+20B9 (₹), U+2122, U+2212.
+  - No arrows, no ✓/✗, no stars/hearts or emoji as text: draw them with `polygon`, `curve`, `circle`,
+    `ellipse`, `rect` or `line`.
+- **Forbidden:**
+  - `image()`, `read()`, `datetime.today()`;
+  - any import or package;
+  - anything that differs between runs.
+- **Randomness:** pseudo-random decoration uses a fixed-seed LCG, e.g. `s = calc.rem(s * 1103515245 + 12345, 2147483648)`.
+- **Compatibility:**
+  - It must compile with no warnings on Typst 0.14.2 (thumbnails), Typst 0.15.1 (the owner's CLI) and the
+    browser compiler (check-web.mjs), with the same page count.
+  - Use `curve` (not the deprecated `path`) and `gradient.linear/radial`.
+- **Sample content:**
+  - Made-up but realistic, and Indian-flavoured where natural (names, ₹ prices, cities).
+  - `.example` email domains and URLs; phone numbers `+91 00000 00000`.
+- **Thumbnail:** it must look good at 50 ppi (the thumbnail). Render
+  `typst compile --format png --pages 1 --ppi 50 main.typ /tmp/<slug>-thumb.png` and look at the image.
+  - The title must be readable at that size.
+  - Also render every page at 100 ppi and look for overlaps, overflow, clipped text and unintended page breaks.
+  - Fix what you find.
+- **Character:** colourful and playful, with its own palette and personality, unlike the sober LaTeX look of
+  the existing templates.
+Applies to: T-11…T-18
+
+## D-016: Landscape thumbnails in gallery cards
+Decision: in `apps/web/src/components/Templates/TemplateCard.tsx`:
+- Keep a `landscape` boolean state, set in the img `onLoad` from `naturalWidth > naturalHeight`.
+- **Landscape:** the img classes become
+  `absolute inset-x-3 top-1/2 h-auto w-[calc(100%-1.5rem)] -translate-y-1/2 bg-white shadow-[0_0_0_1px_var(--hairline)]`.
+  The whole page shows, centred on the well.
+- **Otherwise:** today's classes, unchanged.
+- No other change.
+Applies to: T-02
+
+## D-017: Branch and leaf naming
+Decision: leaf ids are U-xx (UI) and T-xx (templates), so worker branches `swarm/<id>-a<n>` never collide
+with other sessions' `swarm/A-*`, `swarm/B-*` and `swarm/C-*` branches. The integration branch is
+`swarm/fun-ui-templates`.
+Applies to: all

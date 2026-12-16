@@ -1,0 +1,471 @@
+{
+  "goal": "typst.app-style format bar, page frame, Slate theme and eight colourful Personal templates, per docs/superpowers/specs/2026-12-16-format-bar-slate-fun-templates-design.md",
+  "integration_branch": "swarm/fun-ui-templates",
+  "acceptance": "pnpm --filter @typst-editor/web test && pnpm --filter @typst-editor/web type-check && pnpm -r --if-present run lint && pnpm --filter @typst-editor/web build && pnpm --filter @typst-editor/server test && pnpm --filter @typst-editor/server type-check && bash templates/check.sh && PATH=\"/private/tmp/claude-501/s/362332880261/scratchpad/typst-0.14.2/typst-aarch64-apple-darwin:$PATH\" bash templates/check.sh && TYPST_BIN=\"/private/tmp/claude-501/s/362332880261/scratchpad/typst-0.14.2/typst-aarch64-apple-darwin/typst\" node templates/check-web.mjs",
+  "megafile_max_lines": 800,
+  "verification": "partial",
+  "frozen": [
+    "apps/web/src/components/Editor/formatCommands.test.ts",
+    "apps/web/src/styles/tokens.contrast.test.ts"
+  ],
+  "leaves": [
+    {
+      "id": "U-01",
+      "title": "Web test runner and format command tests",
+      "kind": "check",
+      "tier": "std",
+      "risk": "normal",
+      "owns": [
+        "apps/web/package.json",
+        "pnpm-lock.yaml",
+        "apps/web/vitest.config.ts",
+        "apps/web/src/components/Editor/formatCommands.test.ts",
+        "apps/web/src/components/Editor/formatCommands.ts",
+        ".github/workflows/ci.yml"
+      ],
+      "reads": [
+        "apps/web/package.json",
+        "apps/web/tsconfig.json",
+        "apps/server/vitest.config.ts",
+        ".github/workflows/ci.yml"
+      ],
+      "decisions": [
+        "D-001",
+        "D-002",
+        "D-003",
+        "D-004",
+        "D-010"
+      ],
+      "depends_on": [],
+      "acceptance": "cd apps/web && pnpm exec tsc --noEmit && pnpm exec eslint src/components/Editor/formatCommands.test.ts src/components/Editor/formatCommands.ts && (pnpm exec vitest run src/components/Editor/formatCommands.test.ts --reporter=json --outputFile=/tmp/swarm-U-01.json >/dev/null 2>&1; true) && node -e 'const r=require(\"/tmp/swarm-U-01.json\"); console.log(\"total\", r.numTotalTests, \"passed\", r.numPassedTests); process.exit(r.numTotalTests >= 35 && r.numPassedTests === 0 ? 0 : 1)'",
+      "spec": "Outcome: apps/web has a vitest test runner (D-010) and a thorough test file for the format commands written from the decisions alone, plus a stub formatCommands.ts whose every export throws, so the tests compile and all fail until U-03 implements them.\nContract: formatCommands.ts exports exactly the D-001 names and types; every function body is `throw new Error(\"not implemented\")`; `export const TYPST_COLOURS: readonly TypstColour[] = [];`; the FormatFn consts are functions that throw.\nTests (formatCommands.test.ts, at least 35 `it` cases):\n- Write a helper that builds an EditorState from a string where `‹` and `›` mark a selection range (anchor, head) and `‸` marks an empty cursor; several ranges are allowed (use EditorState.allowMultipleSelections). A second helper applies a FormatFn and renders the resulting doc with the same markers, or returns null if the function returned null. Expected values are written in that notation, e.g. expect(run(bold, \"a ‹bc› d\")).toBe(\"a *‹bc›* d\").\n- Cover every rule of D-003 and D-004, at minimum: bold wrap selection; bold unwrap outside (1a); bold unwrap inside (1b); bold on a cursor inside a word (wrap word, cursor kept in place); bold on a cursor inside an already bold word (unwrap); bold on a cursor outside any word (insert ** with cursor between); a non-ASCII word (\"naïve\"); italic wrap; underline wrap and both unwraps; strike, highlight, superscript (\"super\"), subscript (\"sub\") and smallCaps (\"smallcaps\") wraps; math wrap; two ranges wrapped at once; setTextColour wrap, colour replacement inside an existing #text(fill: …)[…], and insert on a cursor outside a word; TYPST_COLOURS order; setHeading 1 on a plain line, 1 to 2, 0 removes, keeps indentation, multi-line skips blank lines, a single blank line gets the prefix, null when already at that level; toggleList add on two lines, remove when all have it, convert \"+ \" and \"1. \" to \"- \", skips blank lines, blank-line insert; the touched-lines rule (a selection ending at column 0 of the next line excludes that line); toggleRaw single-line wrap, multi-line fence, unfence; insertReference with a label, with null, and the leading space after a word char; findLabels order, uniqueness, the 50 cap, and that \"<>\" and \"< a>\" are not labels.\n- One test checks D-002 on a transaction built from a non-null result: tr.isUserEvent(\"input.format\") is true, tr.annotation(isolateHistory) === \"full\", and tr.scrollIntoView is true.\nAlso D-010: add vitest, the test script, vitest.config.ts and the CI step; run `pnpm install` at the repo root so pnpm-lock.yaml updates.\nOut of scope: implementing the commands; any UI; other test files.\nDone when: acceptance passes (type-check and lint clean, at least 35 tests, all failing against the stub). Report the test count."
+    },
+    {
+      "id": "U-02",
+      "title": "Token contrast test",
+      "kind": "check",
+      "tier": "std",
+      "risk": "normal",
+      "owns": [
+        "apps/web/src/styles/tokens.contrast.test.ts"
+      ],
+      "reads": [
+        "apps/web/src/styles/tokens.css",
+        "apps/web/vitest.config.ts"
+      ],
+      "decisions": [
+        "D-008",
+        "D-009"
+      ],
+      "depends_on": [
+        "U-01"
+      ],
+      "acceptance": "cd apps/web && pnpm exec tsc --noEmit && pnpm exec eslint src/styles/tokens.contrast.test.ts && pnpm exec vitest run src/styles/tokens.contrast.test.ts -t paper && ! pnpm exec vitest run src/styles/tokens.contrast.test.ts -t slate >/dev/null 2>&1 && cp src/styles/tokens.css /tmp/swarm-U-02-mut.css && sed -i '' -e 's/--subtle: #6b6257;/--subtle: #a9a39b;/' /tmp/swarm-U-02-mut.css && ! TOKENS_CSS=/tmp/swarm-U-02-mut.css pnpm exec vitest run src/styles/tokens.contrast.test.ts -t paper >/dev/null 2>&1",
+      "spec": "Outcome: apps/web/src/styles/tokens.contrast.test.ts implements D-009 exactly.\nBehaviour: (1) Reads process.env.TOKENS_CSS or the real tokens.css next to the test (fileURLToPath(new URL(\"./tokens.css\", import.meta.url))). (2) A small parser for this file's shape: strip /* */ comments, split rule blocks, split selector lists on commas, parse `--name: value;` declarations (values may contain spaces, commas and parentheses). (3) Resolution order and var() resolution as D-009. (4) For each palette in [\"paper\", \"slate\"] and mode in [\"light\", \"dark\"], a describe named `${palette} ${mode}`, with one `it` per pair group (a)…(e) whose name includes the palette and mode. (5) WCAG relative luminance from #rrggbb; failure messages name palette, mode, foreground, background and the ratio to 2 decimals. (6) For slate, the first assertion is that a slate block exists, so -t slate fails today.\nOut of scope: changing tokens.css (U-05 adds Slate); any other file.\nDone when: the acceptance passes: paper passes today, slate fails today, and a mutated Paper --subtle makes paper fail."
+    },
+    {
+      "id": "U-03",
+      "title": "Format commands",
+      "kind": "impl",
+      "tier": "std",
+      "risk": "high",
+      "owns": [
+        "apps/web/src/components/Editor/formatCommands.ts"
+      ],
+      "reads": [
+        "apps/web/src/components/Editor/formatCommands.test.ts"
+      ],
+      "decisions": [
+        "D-001",
+        "D-002",
+        "D-003",
+        "D-004"
+      ],
+      "depends_on": [
+        "U-01"
+      ],
+      "acceptance": "cd apps/web && pnpm exec vitest run src/components/Editor/formatCommands.test.ts && pnpm exec tsc --noEmit && pnpm exec eslint src/components/Editor/formatCommands.ts",
+      "spec": "Outcome: apps/web/src/components/Editor/formatCommands.ts implements D-001 to D-004, replacing the stub, and every test in formatCommands.test.ts passes.\nContract: exactly the D-001 exports. Imports only from @codemirror/state and @codemirror/commands (isolateHistory).\nBehaviour: as D-002, D-003 and D-004, which are binding. Use state.changeByRange for the per-range commands (markup, function, colour, reference, single-line raw) so every range gets its own new range; for the line commands build one ChangeSet with state.changes([...]) over the merged touched lines and map each range with changes.mapPos. A small shared helper may add D-002's metadata. Pure functions: no DOM, no view.\nOut of scope: the test file is frozen: never edit it. If a test contradicts the decisions, return blocked with the test name and the conflicting rule. No UI.\nDone when: acceptance passes."
+    },
+    {
+      "id": "U-04",
+      "title": "Format bar and keymap in the editor",
+      "kind": "impl",
+      "tier": "std",
+      "risk": "high",
+      "owns": [
+        "apps/web/src/components/Editor/FormatBar.tsx",
+        "apps/web/src/components/Editor/formatKeymap.ts",
+        "apps/web/src/components/Editor/EditorPanel.tsx"
+      ],
+      "reads": [
+        "apps/web/src/components/Editor/EditorPanel.tsx",
+        "apps/web/src/components/Editor/formatCommands.ts",
+        "apps/web/src/components/Layout/ToolbarMenu.tsx",
+        "apps/web/src/components/ui/Button.tsx"
+      ],
+      "decisions": [
+        "D-001",
+        "D-002",
+        "D-005"
+      ],
+      "depends_on": [
+        "U-03"
+      ],
+      "acceptance": "cd apps/web && pnpm exec tsc --noEmit && pnpm exec eslint src/components/Editor && pnpm exec vitest run && pnpm run build >/dev/null && echo build-ok",
+      "spec": "Outcome: a typst.app-style format bar sits above the code, built exactly to D-005, with the keyboard shortcuts, and EditorPanel hosts it.\nContract: FormatBar.tsx exports `function FormatBar(props: { getView: () => EditorView | null })`; formatKeymap.ts exports `const formatKeymap: KeyBinding[]`. EditorPanel keeps its props and memo.\nBehaviour (numbered, all from D-005): (1) The four groups and their buttons in order, labels, titles with platform-specific shortcut text. (2) onMouseDown preventDefault on every button and menu item; after a command the editor is focused. (3) Roving tabindex with ArrowLeft/Right/Home/End. (4) Menus in a portal, fixed-positioned under their trigger and clamped to the viewport; role menu/menuitem; focus moves into the menu; ArrowUp/Down; Escape returns focus to the trigger; outside click, scroll and resize close it. (5) Ag menu with the five styles and six colour swatches; H menu with four levels and shortcut hints; @ menu computed on open, with \"Insert @\" and the empty-state hint. (6) Comment button uses toggleComment. (7) Keymap Mod-b/i/u and Mod-Alt-0..3 at Prec.high, added only when not readOnly. (8) Read-only editors render no bar. (9) Touch sizes via pointer-coarse classes; the bar scrolls sideways when narrow. (10) Use only theme tokens (bg-surface, border-hairline, text-ink, bg-raised, shadow-raised, raised-edge…); no hard-coded colours except the six swatch dots.\nOut of scope: formatCommands.ts (frozen contract; if it is missing something, return blocked); EditorLayout, Toolbar, PreviewPanel; new dependencies.\nDone when: acceptance passes. Note in the report anything you could not check without a browser."
+    },
+    {
+      "id": "U-05",
+      "title": "Slate tokens and page shadow",
+      "kind": "impl",
+      "tier": "std",
+      "risk": "normal",
+      "owns": [
+        "apps/web/src/styles/tokens.css"
+      ],
+      "reads": [
+        "apps/web/src/styles/tokens.css"
+      ],
+      "decisions": [
+        "D-007",
+        "D-008",
+        "D-009"
+      ],
+      "depends_on": [
+        "U-02"
+      ],
+      "acceptance": "cd apps/web && pnpm exec vitest run src/styles/tokens.contrast.test.ts",
+      "spec": "Outcome: tokens.css holds the Slate light and dark blocks and --shadow-page for all four palette-mode combinations, exactly as D-008, and the contrast test passes for paper and slate.\nBehaviour: (1) Existing Paper values unchanged; add only --shadow-page to the two Paper blocks. (2) The two Slate blocks with the D-008 selectors and values, written in the file's existing style (one declaration per line, grouped like the Paper blocks, with the same comments where they apply). (3) Update the header comment: mode is data-theme, palette is data-palette (paper default, slate), both set before paint by index.html and lib/theme.ts. (4) If the contrast test fails on a D-008 value, do not change the value: return blocked with the failing pair and ratio.\nOut of scope: globals.css, components, the test file.\nDone when: acceptance passes."
+    },
+    {
+      "id": "U-06",
+      "title": "Palette choice and picker",
+      "kind": "impl",
+      "tier": "std",
+      "risk": "normal",
+      "owns": [
+        "apps/web/src/lib/theme.ts",
+        "apps/web/index.html",
+        "apps/web/src/main.tsx",
+        "apps/web/src/components/ui/PaletteSwitch.tsx",
+        "apps/web/src/components/Layout/Toolbar.tsx",
+        "apps/web/src/components/Templates/PublicNav.tsx",
+        "apps/web/src/components/Auth/AccountSettings.tsx"
+      ],
+      "reads": [
+        "apps/web/src/lib/theme.ts",
+        "apps/web/index.html",
+        "apps/web/src/components/ui/ThemeSwitch.tsx"
+      ],
+      "decisions": [
+        "D-007"
+      ],
+      "depends_on": [],
+      "acceptance": "cd apps/web && pnpm exec tsc --noEmit && pnpm exec eslint src && pnpm run build >/dev/null && grep -q 'data-palette' index.html && grep -q 'PaletteSwitch' src/components/Layout/Toolbar.tsx && grep -q 'PaletteSwitch' src/components/Templates/PublicNav.tsx && grep -q 'PaletteSwitch' src/components/Auth/AccountSettings.tsx && echo ok",
+      "spec": "Outcome: users can choose the Paper or Slate palette next to Light/Dark/System; the choice persists and applies before first paint, exactly as D-007.\nContract: the theme.ts exports in D-007; PaletteSwitch props { label?: string; className?: string }.\nBehaviour: (1) theme.ts mirrors the existing mode code: page choice wins over storage, storage access in try/catch, listeners notified on set. (2) THEME_COLOR keyed by palette then mode with the four D-007 values; setDocumentTheme uses the current palette; applyPalette refreshes the meta for the current mode. (3) index.html's inline script sets data-palette (validated, default paper) and uses the palette-aware theme-color; keep it tiny and keep its comment in step. (4) main.tsx applies the palette at startup. (5) PaletteSwitch copies ThemeSwitch's markup and classes. (6) Toolbar More menu, PublicNav theme menu and AccountSettings show PaletteSwitch (\"Theme\") above ThemeSwitch (\"Mode\"), as D-007 says; keep existing spacing patterns.\nOut of scope: tokens.css (U-05); ThemeSwitch.tsx itself (pass label props instead); the dev /__ui page; cross-tab sync.\nDone when: acceptance passes."
+    },
+    {
+      "id": "U-07",
+      "title": "Pane frames: gutters, code card, preview frame",
+      "kind": "impl",
+      "tier": "std",
+      "risk": "normal",
+      "owns": [
+        "apps/web/src/components/Layout/EditorLayout.tsx",
+        "apps/web/src/components/Layout/ResizeHandle.tsx",
+        "apps/web/src/components/Preview/PreviewPanel.tsx"
+      ],
+      "reads": [
+        "apps/web/src/components/Layout/ResizeHandle.tsx"
+      ],
+      "decisions": [
+        "D-006"
+      ],
+      "depends_on": [],
+      "acceptance": "cd apps/web && pnpm exec tsc --noEmit && pnpm exec eslint src/components/Layout src/components/Preview && pnpm run build >/dev/null && test $(git diff swarm/fun-ui-templates --numstat -- src/components/Layout/EditorLayout.tsx src/components/Preview/PreviewPanel.tsx | awk '{s+=$1+$2} END {print s+0}') -le 40 && echo ok",
+      "spec": "Outcome: the code and preview panes sit on the ground colour with 8 px gutters, the compiler output is a card, the preview is a rounded grey frame with shadowed pages, and the handle between panes is a see-through gutter, exactly as D-006.\nBehaviour: (1) EditorLayout: only the className changes D-006 lists (use the file's cx import, adding it if missing), the two variant=\"gutter\" props, and the CompilerOutputPanel wrapper div. Find the panels by their ids (\"editor\", \"preview\", \"compiler-output\"); the editor Panel that holds EditorPanel is the one with id \"editor\" inside the activeFilePath branch, not the placeholder. (2) ResizeHandle: the variant prop as D-006; \"line\" renders exactly as today. Keep the hit areas and the disabled/hidden behaviour. (3) PreviewPanel: add rounded-card to the scroll container and change the page boxShadow string; nothing else. (4) EditorLayout and PreviewPanel together change at most 40 lines (other sessions edit these files; small diffs merge cleanly).\nOut of scope: EditorPanel (U-04 makes the code card), tokens.css (U-05 defines --shadow-page; the fallback in D-006 covers the gap), any zoom or layout logic.\nDone when: acceptance passes."
+    },
+    {
+      "id": "T-00",
+      "title": "Personal category, fonts field, lib.typ rule",
+      "kind": "impl",
+      "tier": "std",
+      "risk": "normal",
+      "owns": [
+        "apps/server/src/lib/templates.ts",
+        "apps/server/src/lib/html-meta.ts",
+        "apps/server/test/html-meta.test.ts",
+        "apps/web/src/lib/api.ts",
+        "apps/web/src/lib/templates.ts",
+        "templates/check.sh",
+        "templates/sync-lib.sh"
+      ],
+      "reads": [
+        "templates/check.sh",
+        "templates/sync-lib.sh"
+      ],
+      "decisions": [
+        "D-011",
+        "D-012",
+        "D-013"
+      ],
+      "depends_on": [],
+      "acceptance": "bash templates/check.sh && PATH=\"/private/tmp/claude-501/s/362332880261/scratchpad/typst-0.14.2/typst-aarch64-apple-darwin:$PATH\" bash templates/check.sh && bash templates/sync-lib.sh --check && ! ls -d templates/zz-probe* 2>/dev/null && pnpm --filter @typst-editor/server test 2>&1 | tail -n 5 && pnpm --filter @typst-editor/server type-check && pnpm --filter @typst-editor/web type-check",
+      "spec": "Outcome: the \"personal\" category exists everywhere categories are listed (D-011); template.json may carry \"fonts\" and check.sh enforces it (D-012); lib.typ is only required where imported (D-013).\nBehaviour: (1) D-011 changes, server and web. (2) check.sh: accept \"personal\"; validate \"fonts\" in the node JSON check (non-empty, unique, from the four families); pass the allowed-font regex for each template into check_fonts; without \"fonts\", exactly today's rule. Probe the real PDF BaseFont names for Noto Sans, Libertinus Serif (Regular/Bold/Italic/BoldItalic), DejaVu Sans Mono and New Computer Modern Math with both `typst` (0.15.1) and /private/tmp/claude-501/s/362332880261/scratchpad/typst-0.14.2/typst-aarch64-apple-darwin/typst (0.14.2) before writing the regexes. Update check.sh's header comment (points 1 and 4) to describe the new rules. (3) sync-lib.sh as D-013, including its header comment. (4) Prove the rules bite with temporary template directories templates/zz-probe-ok, zz-probe-badfont, zz-probe-badlib, zz-probe-badjson: a personal template listing \"Noto Sans\" that uses it (passes); one that uses Libertinus Serif without listing it (fails check_fonts); one with an unused lib.typ (fails sync-lib --check); one with \"fonts\": [\"Comic Sans\"] (fails validation). Show the relevant output lines in your report, then delete every zz-probe directory before committing.\nOut of scope: the server zod schema (it ignores \"fonts\"); any template's files; gallery UI.\nDone when: acceptance passes and the four probe results are in the report."
+    },
+    {
+      "id": "T-01",
+      "title": "Browser-compiler check for templates",
+      "kind": "impl",
+      "tier": "std",
+      "risk": "high",
+      "owns": [
+        "templates/check-web.mjs"
+      ],
+      "reads": [
+        "apps/web/src/workers/typst-compiler.worker.ts",
+        "templates/check.sh"
+      ],
+      "decisions": [
+        "D-014"
+      ],
+      "depends_on": [],
+      "acceptance": "TYPST_BIN=\"/private/tmp/claude-501/s/362332880261/scratchpad/typst-0.14.2/typst-aarch64-apple-darwin/typst\" node templates/check-web.mjs && node templates/check-web.mjs quotation mutual-nda",
+      "spec": "Outcome: templates/check-web.mjs implements D-014: it compiles templates with the same typst.ts web compiler wasm and fonts as the editor's worker, in Node, and compares page counts with the Typst CLI.\nBehaviour: as D-014, numbered there. Known-good recipe (verified by the planner): createTypstCompiler() from apps/web/node_modules/@myriaddreamin/typst.ts (ESM), init with getModule returning the wasm bytes and beforeBuild [initOptions.loadFonts(bundledFontBytes, { assets: [\"text\"] })]; compile with format: 1 returns { result: Uint8Array PDF, diagnostics }; the PDF has \"/Type /Pages … /Count N\". Compile templates one at a time on one compiler instance (reset between). Keep it dependency-free (Node 22 built-ins only) and add a header comment like check.sh's (usage, what it checks, network needed for the default fonts).\nOut of scope: changing check.sh, CI or the worker.\nDone when: acceptance passes on all 15 existing templates with Typst 0.14.2 as the baseline, and on two with the PATH typst (0.15.1). Report each template's page counts."
+    },
+    {
+      "id": "T-02",
+      "title": "Landscape thumbnails in gallery cards",
+      "kind": "impl",
+      "tier": "lite",
+      "risk": "normal",
+      "owns": [
+        "apps/web/src/components/Templates/TemplateCard.tsx"
+      ],
+      "reads": [],
+      "decisions": [
+        "D-016"
+      ],
+      "depends_on": [],
+      "acceptance": "cd apps/web && pnpm exec tsc --noEmit && pnpm exec eslint src/components/Templates/TemplateCard.tsx && grep -q naturalWidth src/components/Templates/TemplateCard.tsx && echo ok",
+      "spec": "Outcome: TemplateCard shows a landscape thumbnail whole, centred on the well, as D-016; portrait thumbnails look exactly as today.\nBehaviour: (1) useState landscape=false; img onLoad sets it from e.currentTarget.naturalWidth > naturalHeight. (2) img className: the D-016 classes when landscape, today's classes otherwise (use the existing cx helper from \"@/components/ui/cx\"). (3) Nothing else changes.\nOut of scope: everything else.\nDone when: acceptance passes."
+    },
+    {
+      "id": "T-11",
+      "title": "Template: Resume",
+      "kind": "impl",
+      "tier": "std",
+      "risk": "normal",
+      "owns": [
+        "templates/resume/"
+      ],
+      "reads": [
+        "templates/payment-receipt/main.typ",
+        "templates/payment-receipt/template.json"
+      ],
+      "decisions": [
+        "D-011",
+        "D-012",
+        "D-013",
+        "D-014",
+        "D-015"
+      ],
+      "depends_on": [
+        "T-00",
+        "T-01"
+      ],
+      "acceptance": "bash templates/check.sh && PATH=\"/private/tmp/claude-501/s/362332880261/scratchpad/typst-0.14.2/typst-aarch64-apple-darwin:$PATH\" bash templates/check.sh && TYPST_BIN=\"/private/tmp/claude-501/s/362332880261/scratchpad/typst-0.14.2/typst-aarch64-apple-darwin/typst\" node templates/check-web.mjs resume && node templates/check-web.mjs resume",
+      "spec": "Outcome: a new colourful template in templates/resume/ (template.json + main.typ only), following D-015 exactly.\ntemplate.json: name \"Resume\", category \"personal\", order 1, updated \"2026-12\", a description of at most 90 characters that says what it is, and \"fonts\" listing exactly the families main.typ uses (D-012).\nPage: A4 portrait. Pages: exactly 1.\nWhat it is: Two columns. A coloured sidebar (about 32% wide, full height) with an initials disc in place of a photo, contact details, skills with drawn proficiency bars, and languages. A main column with the name large, a one-line role, a short summary, an experience timeline with drawn dots and a connecting line, education, and two projects.\nPalette idea: deep teal sidebar (#0f5c63-ish) with coral accents (#ff7a59-ish) on white (you may adjust shades for legibility; keep the character).\nBehaviour: (1) Everything a user would change sits in the data blocks and the colours dict at the top; the layout below reads only those. (2) Sample content is made up, realistic and fills the page as a real one would (no lorem ipsum). (3) It looks good as a 50 ppi thumbnail: render page 1 at 50 ppi and look at it, then every page at 100 ppi, and fix overlaps, overflow, clipped or crowded text and stray page breaks. (4) The acceptance command runs check.sh with Typst 0.15.1 and 0.14.2 and the browser compiler; all must pass with no warnings and the same page count.\nOut of scope: any file outside templates/resume/; lib.typ (do not create one, D-013); fonts not in D-012; packages; images.\nDone when: the acceptance command exits 0 and you have looked at the rendered pages. In your report's summary, describe the design in one sentence and list the fonts and main colours."
+    },
+    {
+      "id": "T-12",
+      "title": "Template: Certificate",
+      "kind": "impl",
+      "tier": "std",
+      "risk": "normal",
+      "owns": [
+        "templates/certificate/"
+      ],
+      "reads": [
+        "templates/payment-receipt/main.typ",
+        "templates/payment-receipt/template.json"
+      ],
+      "decisions": [
+        "D-011",
+        "D-012",
+        "D-013",
+        "D-014",
+        "D-015"
+      ],
+      "depends_on": [
+        "T-00",
+        "T-01"
+      ],
+      "acceptance": "bash templates/check.sh && PATH=\"/private/tmp/claude-501/s/362332880261/scratchpad/typst-0.14.2/typst-aarch64-apple-darwin:$PATH\" bash templates/check.sh && TYPST_BIN=\"/private/tmp/claude-501/s/362332880261/scratchpad/typst-0.14.2/typst-aarch64-apple-darwin/typst\" node templates/check-web.mjs certificate && node templates/check-web.mjs certificate",
+      "spec": "Outcome: a new colourful template in templates/certificate/ (template.json + main.typ only), following D-015 exactly.\ntemplate.json: name \"Certificate\", category \"personal\", order 2, updated \"2026-12\", a description of at most 90 characters that says what it is, and \"fonts\" listing exactly the families main.typ uses (D-012).\nPage: A4 landscape: #set page(paper: \"a4\", flipped: true). Pages: exactly 1.\nWhat it is: A certificate of achievement. A drawn double border with corner ornaments made of curves, the heading \"Certificate of achievement\", \"This is presented to\", the recipient's name very large, a one-line reason, the date and place, two signature lines with names and roles, and a seal drawn as a rosette (a circle with a zig-zag polygon edge and ribbon tails).\nPalette idea: navy (#1f2a5a-ish) and gold (#c9a227-ish) on warm white (you may adjust shades for legibility; keep the character).\nBehaviour: (1) Everything a user would change sits in the data blocks and the colours dict at the top; the layout below reads only those. (2) Sample content is made up, realistic and fills the page as a real one would (no lorem ipsum). (3) It looks good as a 50 ppi thumbnail: render page 1 at 50 ppi and look at it, then every page at 100 ppi, and fix overlaps, overflow, clipped or crowded text and stray page breaks. (4) The acceptance command runs check.sh with Typst 0.15.1 and 0.14.2 and the browser compiler; all must pass with no warnings and the same page count.\nOut of scope: any file outside templates/certificate/; lib.typ (do not create one, D-013); fonts not in D-012; packages; images.\nDone when: the acceptance command exits 0 and you have looked at the rendered pages. In your report's summary, describe the design in one sentence and list the fonts and main colours."
+    },
+    {
+      "id": "T-13",
+      "title": "Template: Event poster",
+      "kind": "impl",
+      "tier": "std",
+      "risk": "normal",
+      "owns": [
+        "templates/event-poster/"
+      ],
+      "reads": [
+        "templates/payment-receipt/main.typ",
+        "templates/payment-receipt/template.json"
+      ],
+      "decisions": [
+        "D-011",
+        "D-012",
+        "D-013",
+        "D-014",
+        "D-015"
+      ],
+      "depends_on": [
+        "T-00",
+        "T-01"
+      ],
+      "acceptance": "bash templates/check.sh && PATH=\"/private/tmp/claude-501/s/362332880261/scratchpad/typst-0.14.2/typst-aarch64-apple-darwin:$PATH\" bash templates/check.sh && TYPST_BIN=\"/private/tmp/claude-501/s/362332880261/scratchpad/typst-0.14.2/typst-aarch64-apple-darwin/typst\" node templates/check-web.mjs event-poster && node templates/check-web.mjs event-poster",
+      "spec": "Outcome: a new colourful template in templates/event-poster/ (template.json + main.typ only), following D-015 exactly.\ntemplate.json: name \"Event poster\", category \"personal\", order 3, updated \"2026-12\", a description of at most 90 characters that says what it is, and \"fonts\" listing exactly the families main.typ uses (D-012).\nPage: A4 portrait. Pages: exactly 1.\nWhat it is: A bold poster for a made-up community music evening. A geometric composition of large overlapping circles, half-circles and diagonal stripes (drawn shapes) across the top half, a huge two-line event title, a block with date, time and venue, a short line-up, ticket price in ₹ and a call to action strip at the bottom with a made-up .example web address.\nPalette idea: hot magenta, sunny yellow and deep ink (#1b1b3a-ish) with an off-white ground (you may adjust shades for legibility; keep the character).\nBehaviour: (1) Everything a user would change sits in the data blocks and the colours dict at the top; the layout below reads only those. (2) Sample content is made up, realistic and fills the page as a real one would (no lorem ipsum). (3) It looks good as a 50 ppi thumbnail: render page 1 at 50 ppi and look at it, then every page at 100 ppi, and fix overlaps, overflow, clipped or crowded text and stray page breaks. (4) The acceptance command runs check.sh with Typst 0.15.1 and 0.14.2 and the browser compiler; all must pass with no warnings and the same page count.\nOut of scope: any file outside templates/event-poster/; lib.typ (do not create one, D-013); fonts not in D-012; packages; images.\nDone when: the acceptance command exits 0 and you have looked at the rendered pages. In your report's summary, describe the design in one sentence and list the fonts and main colours."
+    },
+    {
+      "id": "T-14",
+      "title": "Template: Birthday invitation",
+      "kind": "impl",
+      "tier": "std",
+      "risk": "normal",
+      "owns": [
+        "templates/birthday-invitation/"
+      ],
+      "reads": [
+        "templates/payment-receipt/main.typ",
+        "templates/payment-receipt/template.json"
+      ],
+      "decisions": [
+        "D-011",
+        "D-012",
+        "D-013",
+        "D-014",
+        "D-015"
+      ],
+      "depends_on": [
+        "T-00",
+        "T-01"
+      ],
+      "acceptance": "bash templates/check.sh && PATH=\"/private/tmp/claude-501/s/362332880261/scratchpad/typst-0.14.2/typst-aarch64-apple-darwin:$PATH\" bash templates/check.sh && TYPST_BIN=\"/private/tmp/claude-501/s/362332880261/scratchpad/typst-0.14.2/typst-aarch64-apple-darwin/typst\" node templates/check-web.mjs birthday-invitation && node templates/check-web.mjs birthday-invitation",
+      "spec": "Outcome: a new colourful template in templates/birthday-invitation/ (template.json + main.typ only), following D-015 exactly.\ntemplate.json: name \"Birthday invitation\", category \"personal\", order 4, updated \"2026-12\", a description of at most 90 characters that says what it is, and \"fonts\" listing exactly the families main.typ uses (D-012).\nPage: A5 portrait. Pages: exactly 1.\nWhat it is: A playful kids' birthday party invitation. Confetti (small rotated rects and circles) scattered by a fixed-seed generator, three balloons drawn with ellipses, small knot triangles and curve strings, a heading \"You're invited!\", the child's name and the age they are turning as a big number, a when/where block, a theme line and RSVP details.\nPalette idea: pastel gradient background (peach to lilac) with bright confetti colours (you may adjust shades for legibility; keep the character).\nBehaviour: (1) Everything a user would change sits in the data blocks and the colours dict at the top; the layout below reads only those. (2) Sample content is made up, realistic and fills the page as a real one would (no lorem ipsum). (3) It looks good as a 50 ppi thumbnail: render page 1 at 50 ppi and look at it, then every page at 100 ppi, and fix overlaps, overflow, clipped or crowded text and stray page breaks. (4) The acceptance command runs check.sh with Typst 0.15.1 and 0.14.2 and the browser compiler; all must pass with no warnings and the same page count.\nOut of scope: any file outside templates/birthday-invitation/; lib.typ (do not create one, D-013); fonts not in D-012; packages; images.\nDone when: the acceptance command exits 0 and you have looked at the rendered pages. In your report's summary, describe the design in one sentence and list the fonts and main colours."
+    },
+    {
+      "id": "T-15",
+      "title": "Template: Cafe menu",
+      "kind": "impl",
+      "tier": "std",
+      "risk": "normal",
+      "owns": [
+        "templates/cafe-menu/"
+      ],
+      "reads": [
+        "templates/payment-receipt/main.typ",
+        "templates/payment-receipt/template.json"
+      ],
+      "decisions": [
+        "D-011",
+        "D-012",
+        "D-013",
+        "D-014",
+        "D-015"
+      ],
+      "depends_on": [
+        "T-00",
+        "T-01"
+      ],
+      "acceptance": "bash templates/check.sh && PATH=\"/private/tmp/claude-501/s/362332880261/scratchpad/typst-0.14.2/typst-aarch64-apple-darwin:$PATH\" bash templates/check.sh && TYPST_BIN=\"/private/tmp/claude-501/s/362332880261/scratchpad/typst-0.14.2/typst-aarch64-apple-darwin/typst\" node templates/check-web.mjs cafe-menu && node templates/check-web.mjs cafe-menu",
+      "spec": "Outcome: a new colourful template in templates/cafe-menu/ (template.json + main.typ only), following D-015 exactly.\ntemplate.json: name \"Cafe menu\", category \"personal\", order 5, updated \"2026-12\", a description of at most 90 characters that says what it is, and \"fonts\" listing exactly the families main.typ uses (D-012).\nPage: A4 portrait. Pages: 1 or 2.\nWhat it is: A cafe menu. A banner with the cafe's name and a tagline, sections Coffee, Tea, Bites and Desserts, each item with a name, a one-line description, dotted leaders and a price in ₹, small veg markers drawn as a square with a dot (green for veg, brown-red for egg), and a footer with opening hours and a made-up address.\nPalette idea: warm terracotta (#c0533a-ish), cream and coffee brown (you may adjust shades for legibility; keep the character).\nBehaviour: (1) Everything a user would change sits in the data blocks and the colours dict at the top; the layout below reads only those. (2) Sample content is made up, realistic and fills the page as a real one would (no lorem ipsum). (3) It looks good as a 50 ppi thumbnail: render page 1 at 50 ppi and look at it, then every page at 100 ppi, and fix overlaps, overflow, clipped or crowded text and stray page breaks. (4) The acceptance command runs check.sh with Typst 0.15.1 and 0.14.2 and the browser compiler; all must pass with no warnings and the same page count.\nOut of scope: any file outside templates/cafe-menu/; lib.typ (do not create one, D-013); fonts not in D-012; packages; images.\nDone when: the acceptance command exits 0 and you have looked at the rendered pages. In your report's summary, describe the design in one sentence and list the fonts and main colours."
+    },
+    {
+      "id": "T-16",
+      "title": "Template: Newsletter",
+      "kind": "impl",
+      "tier": "std",
+      "risk": "normal",
+      "owns": [
+        "templates/newsletter/"
+      ],
+      "reads": [
+        "templates/payment-receipt/main.typ",
+        "templates/payment-receipt/template.json"
+      ],
+      "decisions": [
+        "D-011",
+        "D-012",
+        "D-013",
+        "D-014",
+        "D-015"
+      ],
+      "depends_on": [
+        "T-00",
+        "T-01"
+      ],
+      "acceptance": "bash templates/check.sh && PATH=\"/private/tmp/claude-501/s/362332880261/scratchpad/typst-0.14.2/typst-aarch64-apple-darwin:$PATH\" bash templates/check.sh && TYPST_BIN=\"/private/tmp/claude-501/s/362332880261/scratchpad/typst-0.14.2/typst-aarch64-apple-darwin/typst\" node templates/check-web.mjs newsletter && node templates/check-web.mjs newsletter",
+      "spec": "Outcome: a new colourful template in templates/newsletter/ (template.json + main.typ only), following D-015 exactly.\ntemplate.json: name \"Newsletter\", category \"personal\", order 6, updated \"2026-12\", a description of at most 90 characters that says what it is, and \"fonts\" listing exactly the families main.typ uses (D-012).\nPage: A4 portrait. Pages: exactly 2.\nWhat it is: A monthly community or school newsletter. A masthead with the title, issue number and month, a lead story with a large headline, the rest in two columns, coloured section headers (News, Events, Spotlight, Notices), a 'This month' sidebar box with dates, a pull quote, and a footer with contact details.\nPalette idea: leaf green and sky blue accents on white, with a dark green masthead (you may adjust shades for legibility; keep the character).\nBehaviour: (1) Everything a user would change sits in the data blocks and the colours dict at the top; the layout below reads only those. (2) Sample content is made up, realistic and fills the page as a real one would (no lorem ipsum). (3) It looks good as a 50 ppi thumbnail: render page 1 at 50 ppi and look at it, then every page at 100 ppi, and fix overlaps, overflow, clipped or crowded text and stray page breaks. (4) The acceptance command runs check.sh with Typst 0.15.1 and 0.14.2 and the browser compiler; all must pass with no warnings and the same page count.\nOut of scope: any file outside templates/newsletter/; lib.typ (do not create one, D-013); fonts not in D-012; packages; images.\nDone when: the acceptance command exits 0 and you have looked at the rendered pages. In your report's summary, describe the design in one sentence and list the fonts and main colours."
+    },
+    {
+      "id": "T-17",
+      "title": "Template: Slides",
+      "kind": "impl",
+      "tier": "std",
+      "risk": "normal",
+      "owns": [
+        "templates/slides/"
+      ],
+      "reads": [
+        "templates/payment-receipt/main.typ",
+        "templates/payment-receipt/template.json"
+      ],
+      "decisions": [
+        "D-011",
+        "D-012",
+        "D-013",
+        "D-014",
+        "D-015"
+      ],
+      "depends_on": [
+        "T-00",
+        "T-01"
+      ],
+      "acceptance": "bash templates/check.sh && PATH=\"/private/tmp/claude-501/s/362332880261/scratchpad/typst-0.14.2/typst-aarch64-apple-darwin:$PATH\" bash templates/check.sh && TYPST_BIN=\"/private/tmp/claude-501/s/362332880261/scratchpad/typst-0.14.2/typst-aarch64-apple-darwin/typst\" node templates/check-web.mjs slides && node templates/check-web.mjs slides",
+      "spec": "Outcome: a new colourful template in templates/slides/ (template.json + main.typ only), following D-015 exactly.\ntemplate.json: name \"Slides\", category \"personal\", order 7, updated \"2026-12\", a description of at most 90 characters that says what it is, and \"fonts\" listing exactly the families main.typ uses (D-012).\nPage: #set page(paper: \"presentation-16-9\"). Pages: exactly 6 (one slide per page).\nWhat it is: A slide deck built without packages: define a `slide(title: none, body)` helper in the file. Slides: (1) title slide with the talk title, speaker and date over a bold colour block; (2) agenda; (3) a content slide with bullets; (4) a two-column slide (text and a simple drawn bar chart from a data array); (5) a big-number slide; (6) a thank-you slide with contact details. Every slide except the title has a colour bar and a slide number.\nPalette idea: indigo (#3b3b98-ish) with an orange accent (#ff9f1c-ish) on white (you may adjust shades for legibility; keep the character).\nBehaviour: (1) Everything a user would change sits in the data blocks and the colours dict at the top; the layout below reads only those. (2) Sample content is made up, realistic and fills the page as a real one would (no lorem ipsum). (3) It looks good as a 50 ppi thumbnail: render page 1 at 50 ppi and look at it, then every page at 100 ppi, and fix overlaps, overflow, clipped or crowded text and stray page breaks. (4) The acceptance command runs check.sh with Typst 0.15.1 and 0.14.2 and the browser compiler; all must pass with no warnings and the same page count.\nOut of scope: any file outside templates/slides/; lib.typ (do not create one, D-013); fonts not in D-012; packages; images.\nDone when: the acceptance command exits 0 and you have looked at the rendered pages. In your report's summary, describe the design in one sentence and list the fonts and main colours."
+    },
+    {
+      "id": "T-18",
+      "title": "Template: Kids' maths worksheet",
+      "kind": "impl",
+      "tier": "std",
+      "risk": "normal",
+      "owns": [
+        "templates/kids-worksheet/"
+      ],
+      "reads": [
+        "templates/payment-receipt/main.typ",
+        "templates/payment-receipt/template.json"
+      ],
+      "decisions": [
+        "D-011",
+        "D-012",
+        "D-013",
+        "D-014",
+        "D-015"
+      ],
+      "depends_on": [
+        "T-00",
+        "T-01"
+      ],
+      "acceptance": "bash templates/check.sh && PATH=\"/private/tmp/claude-501/s/362332880261/scratchpad/typst-0.14.2/typst-aarch64-apple-darwin:$PATH\" bash templates/check.sh && TYPST_BIN=\"/private/tmp/claude-501/s/362332880261/scratchpad/typst-0.14.2/typst-aarch64-apple-darwin/typst\" node templates/check-web.mjs kids-worksheet && node templates/check-web.mjs kids-worksheet",
+      "spec": "Outcome: a new colourful template in templates/kids-worksheet/ (template.json + main.typ only), following D-015 exactly.\ntemplate.json: name \"Kids' maths worksheet\", category \"personal\", order 8, updated \"2026-12\", a description of at most 90 characters that says what it is, and \"fonts\" listing exactly the families main.typ uses (D-012).\nPage: A4 portrait. Pages: 1 or 2.\nWhat it is: A friendly maths practice sheet for ages 6 to 8: a title 'Maths fun!', name and date lines, ten addition and subtraction sums with big rounded answer boxes, a counting exercise with groups of drawn shapes (circles, triangles, squares), a 'colour the shape' task with outlined shapes, and a 'How did you do?' row of five drawn stars to colour in. Generous sizes for small hands.\nPalette idea: primary colours (red, yellow, blue, green) in soft tints, rounded shapes, thick outlines (you may adjust shades for legibility; keep the character).\nBehaviour: (1) Everything a user would change sits in the data blocks and the colours dict at the top; the layout below reads only those. (2) Sample content is made up, realistic and fills the page as a real one would (no lorem ipsum). (3) It looks good as a 50 ppi thumbnail: render page 1 at 50 ppi and look at it, then every page at 100 ppi, and fix overlaps, overflow, clipped or crowded text and stray page breaks. (4) The acceptance command runs check.sh with Typst 0.15.1 and 0.14.2 and the browser compiler; all must pass with no warnings and the same page count.\nOut of scope: any file outside templates/kids-worksheet/; lib.typ (do not create one, D-013); fonts not in D-012; packages; images.\nDone when: the acceptance command exits 0 and you have looked at the rendered pages. In your report's summary, describe the design in one sentence and list the fonts and main colours."
+    }
+  ]
+}
