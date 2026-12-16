@@ -22,3 +22,5 @@
 {"leaf": "W-2", "attempt": 2, "model": "sonnet", "status": "done", "tokens": 25542, "wave": "W2", "note": "kept the a1 WIP; planner reviewed worker, reset order, hook"}
 {"leaf": "W-3", "attempt": 1, "model": "sonnet", "status": "blocked", "tokens": 23035, "wave": "W2", "note": "D-029 contradicted the property test; planner reversed it as D-030"}
 {"leaf": "W-3", "attempt": 1, "model": "sonnet", "status": "blocked", "wave": "W2", "note": "second block: D-025 S-not-overlapping-P; planner wrote D-031"}
+{"leaf": "W-3", "attempt": 1, "model": "sonnet", "status": "done", "tokens": 28072, "wave": "W2", "note": "after D-030 and D-031 answers; 13/13 verified"}
+{"leaf": "W-6", "attempt": 1, "model": "sonnet", "status": "done", "tokens": 26079, "wave": "W3", "note": "fetch also in the server stage (safe; maybe unneeded)"}
