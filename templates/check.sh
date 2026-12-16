@@ -22,6 +22,8 @@
 #    falls back to another font instead, so any other font in the PDF means a
 #    missing glyph (or a font the browser does not have).
 # 5. No template (nor _shared) imports a package ("@preview/..." or any "@namespace/").
+# 6. No template .typ file contains "gradient." (the editor preview paints
+#    gradients black; draw stepped solid bands instead, D-029).
 #
 # Exits non-zero if anything fails. Set CHECK_OUT=<dir> to keep the PDFs.
 set -uo pipefail
@@ -185,6 +187,11 @@ for json in "$templates_dir"/*/template.json; do
 
   if grep -rqE --include='*.typ' '"@[A-Za-z0-9_-]+/' "$dir"; then
     fail "templates/$slug imports a package (\"@preview/...\"); templates must work offline"
+    continue
+  fi
+
+  if grep -rqF --include='*.typ' 'gradient.' "$dir"; then
+    fail "templates/$slug uses a gradient; the editor preview paints gradients black (D-029)"
     continue
   fi
 
