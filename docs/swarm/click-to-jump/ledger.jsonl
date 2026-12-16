@@ -42,3 +42,4 @@
 {"review": "PR #13 re-review", "by": "parent session (Opus)", "findings": "1 important (serial collision after worker restart), 3 minor"}
 {"leaf": "Z-1", "attempt": 1, "model": "sonnet", "status": "done", "tokens": 30163, "note": "2 new tests failed pre-change; 3 resetWorker sites + replaceDoc(null) reset shownRef"}
 {"leaf": "Z-2", "attempt": 1, "model": "sonnet", "status": "done", "tokens": 23289, "note": "planner reviewed effect order and fallback hand-off"}
+{"verify": "after Z-1/Z-2, browser", "by": "planner (Aside)", "result": "pass", "cases": "normal click (artifact match), stale preview +1 line, cross-file into lib.typ"}
