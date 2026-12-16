@@ -93,7 +93,7 @@ The report suggests making it passive. A trackpad pinch arrives as ctrl+wheel wi
 
 ### Phase C: binary, incremental Yjs (one PR, after the reconnect fix merges)
 
-**Status:** implemented on branch `test/gallant-wing-28e422`, not yet in a merged PR. The reconnect fix (PR #4) has merged. The wire format as built is in `docs/reconnect-duplication-2026-12-04.md`, section "Wire format v3".
+**Status:** implemented on branch `perf/phase-c` (PR pending), on top of the editor binding (PR #7). The reconnect fix (PR #4) has merged. The wire format as built is in `docs/reconnect-duplication-2026-12-04.md`, section "Wire format v3".
 
 - Send each local update from `doc.on('update')` as a binary WebSocket frame, not the full state as JSON.
 - The server applies the update and relays it as is.
@@ -121,15 +121,17 @@ Run the full `pnpm bench` on a quiet, plugged-in Mac, then choose among:
 
 ## Stable seam (for the editor binding fix and Phase R)
 
-Phase C changed the wire and split two big files. It kept the interface that the editor uses. The editor binding fix (follow-up 1 in the reconnect doc) and Phase R can rely on what follows.
+Phase C changed the wire and split two big files. It kept the interface that the editor uses. The editor binding fix (follow-up 1 in the reconnect doc) has merged (PR #7), and Phase C builds on it. The binding and Phase R can rely on what follows.
 
-### What the editor sees (unchanged)
+### What the editor sees (as of the binding)
 
 - `setupCollaboration(projectId, filePath, initialContent, onRemoteUpdate, onConnectionChange, onPresenceChange?, shareToken?, onTooLarge?, onReplaced?, onRestoredOver?)` in `apps/web/src/lib/collaboration/yjs-setup.ts`. It returns a `CollabState` (`doc`, `ytext`, `ws`, `connected`, `peerCount`, `destroy`). `doc` and `ytext` are replaced when the server's copy was rebuilt, so read them from the state each time.
-- `applyLocalChange(state, changes)`: takes a CodeMirror `ChangeSet` and applies only the changed ranges to `state.ytext`, in one transaction. It tags the transaction `LOCAL_ORIGIN` internally. The signature and meaning did not change. Every update not applied with `REMOTE_ORIGIN` is sent; server applies must use `REMOTE_ORIGIN` (exported from `yjs-setup.ts`, as is `LOCAL_ORIGIN`).
+- `applyLocalChange(state, changes)`: takes a CodeMirror `ChangeSet` and applies only the changed ranges to `state.ytext`, in one transaction. It tags the transaction `LOCAL_ORIGIN` internally. The signature and meaning did not change, but it only writes: the collaboration counts and sends from the doc's `update` event, not from `applyLocalChange`.
+- The send rule: every local transaction is sent and counted, whatever its origin, except `RESTORE_ORIGIN`. That is the origin of the rebuild's own text replacement, which goes out only inside its base-checked restore. Nothing applied from the server is sent. Server applies still pass `REMOTE_ORIGIN`, so that undo managers can tell them apart. `REMOTE_ORIGIN`, `LOCAL_ORIGIN` and `RESTORE_ORIGIN` are exported from `yjs-setup.ts`.
+- `textSource(state)`: returns `text()` (the current Y.Text, which a rebuild replaces), `synced()` and `onSync(listener)`. Listeners run after the sync is merged or rebuilt and before the diff or restore is sent, so that message carries their writes. Other sends wait until the sync handler is done.
 - The `ui.` callbacks, by name: `onRemoteUpdate(content)`, `onConnectionChange(connected, peerCount)`, `onPresenceChange(users)`, `onTooLarge(reason)`, `onReplaced(content)`, `onRestoredOver()`. They can be swapped while the collaboration runs (`detach` makes them no-ops, `attach` installs new ones).
 - Background collaborations and restores are as in PR #4. A released collaboration with unsaved edits keeps running and retrying (`draining`) and can be taken back by the same file. A restore is sent when the server's document was rebuilt; edits made while it waits stay queued and go out after `restored`.
-- The exports from `yjs-setup.ts` that other code imports (`collaborationSaves`, `flushCollaboration`, `whenSaved`, `hasUnsavedChanges`, `anyUnsavedChanges`, `whenProjectSaved`, `releaseCollaboration`, `discardCollaborations`, `CollabState`, `PresenceUser`) are re-exported from `registry.ts` and have the same behaviour.
+- The exports from `yjs-setup.ts` that other code imports (`collaborationSaves`, `flushCollaboration`, `whenSaved`, `hasUnsavedChanges`, `anyUnsavedChanges`, `whenProjectSaved`, `releaseCollaboration`, `discardCollaborations`, `textSource`, `CollabState`, `PresenceUser`) are re-exported from `registry.ts` and have the same behaviour.
 
 ### Module split
 

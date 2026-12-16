@@ -149,10 +149,11 @@ Every Yjs byte travels in a binary frame. A frame is one tag byte, then sections
 
 ### Incremental sends
 
-- Updates from the server (a sync merge, a relay, held updates, a rebuild from the server's state) are applied with the origin `REMOTE_ORIGIN`. Our own writes use `LOCAL_ORIGIN`, but sending does not depend on it (D-027).
-- Every doc the collaboration holds (the first one and each rebuilt one) listens for `update` and queues every update whose origin is not `REMOTE_ORIGIN`. This is a deny-list, not only `LOCAL`: `y-codemirror` writes with its own origin and `Y.UndoManager` applies undo and redo with itself as origin, and an allow-list would never send them.
+- Updates from the server (a sync merge, a relay, held updates, a rebuild from the server's state) are applied with the origin `REMOTE_ORIGIN`. Our own writes use `LOCAL_ORIGIN`, but sending does not depend on it.
+- Every doc the collaboration holds (the first one and each rebuilt one) listens for `update`. The send rule: every local transaction is queued, counted and sent, whatever its origin, except `RESTORE_ORIGIN`. That is the origin of the rebuild's own text replacement, which goes out only inside its base-checked restore. Ignored are updates after destroy, updates that are not local (everything `Y.applyUpdate` integrates), those with `REMOTE_ORIGIN` and those with `RESTORE_ORIGIN`. This is a deny-list, not only `LOCAL`: `y-codemirror` writes with its own origin and `Y.UndoManager` applies undo and redo with itself as origin, and an allow-list would never send them.
+- `applyLocalChange` only writes; the count and the send come from the doc's `update` event.
 - The 50 ms debounce sends `Y.mergeUpdates(queue)` as one frame with the current `seq`, then empties the queue. An empty queue sends nothing.
-- Queue invariant: the queue holds every local change made since the latest of (a handled sync, a send). A handled sync clears the queue before it sends anything, because the diff or restore that follows covers those changes (after the handler's own local writes, which that message carries).
+- Queue invariant: the queue holds every local change made since the latest of (a handled sync, a send). The sync handler runs in this order: merge or rebuild; mark synced, set the lineage and the synced socket; run the sync listeners (`textSource(state).onSync`); clear the queue, because the diff or restore that follows covers those changes, including the listeners' writes; then decide on a restore and send. While the handler runs, no other send goes out.
 - The client sends nothing before its first sync, and nothing while a restore waits for `restored`. Edits made in that time stay in the queue and go out after `restored` arrives.
 
 ### State-vector sync
@@ -167,9 +168,9 @@ A writer's binary frame is either applied or the socket is closed with 1008. Not
 
 - "Update could not be read": a frame with a wrong layout or tag, a section count other than 2 or 3, a header that is not a JSON object, a `seq` that is not a non-negative integer, a `base` that is not a state vector, an update that Yjs cannot apply, or a text frame of type `update`.
 - "Update refers to changes the server does not have": the update leaves part of itself waiting for dependencies. What did integrate is still relayed first.
-- "Update contains another tab's changes" (D-028, D-030): a struct (item or GC) under a Yjs clientID that another session owns, or that the document already has but no session owns (the server's own, which built the doc from disk). A tab claims a clientID the document has not seen, but the claim is recorded only after the apply, and only if the doc's state vector then has an entry for it. A session owns at most 8 clientIDs per doc; a 9th claim is refused with this same reason. Ownership is keyed by the socket's session id alone, not user plus session, so a share-link tab whose login changed between reconnects keeps its clientIDs. Delete sets may name any client. Owners live with the in-memory doc. Checked before anything is applied: no seq, no ack, no relay.
-- "Update changes something other than the file's text" (D-028): any item whose content is not a string or a deletion (format, embed, type, any, JSON, binary, doc), that has a map key, or whose parent is not the `content` root (another root, or a parent given by ID: a nested type). Restores go through every check.
-- "Update could not be read" also covers the structural limits of D-030, checked before applying: a Skip struct (the web client never sends one), a struct whose `clock + length` passes 2^31, more than 4 distinct struct clients in one update, GC lengths summing past 8,388,608, delete-set ranges that overlap or are out of order within a client, or a range ending past 2^31. The number of delete-set ranges is not capped (D-031): a reconnecting tab's diff carries the whole document's delete set, so a cap refused honest tabs on documents with many deletions. Any single validation and apply over 1,000 ms is logged with the session, project and file.
+- "Update contains another tab's changes": a struct (item or GC) under a Yjs clientID that another session owns, or that the document already has but no session owns (the server's own, which built the doc from disk). A tab claims a clientID the document has not seen, but the claim is recorded only after the apply, and only if the doc's state vector then has an entry for it. A session owns at most 8 clientIDs per doc; a 9th claim is refused with this same reason. Ownership is keyed by the socket's session id alone, not user plus session, so a share-link tab whose login changed between reconnects keeps its clientIDs. Delete sets may name any client. Owners live with the in-memory doc. Checked before anything is applied: no seq, no ack, no relay.
+- "Update changes something other than the file's text" : any item whose content is not a string or a deletion (format, embed, type, any, JSON, binary, doc), that has a map key, or whose parent is not the `content` root (another root, or a parent given by ID: a nested type). Restores go through every check.
+- "Update could not be read" also covers the structural limits, checked before applying: a Skip struct (the web client never sends one), a struct whose `clock + length` passes 2^31, more than 4 distinct struct clients in one update, GC lengths summing past 8,388,608, delete-set ranges that overlap or are out of order within a client, or a range ending past 2^31. The number of delete-set ranges is not capped: a reconnecting tab's diff carries the whole document's delete set, so a cap refused honest tabs on documents with many deletions. Any single validation and apply over 1,000 ms is logged with the session, project and file.
 - Safety net: the validator is the only gate, so after every apply (and on the threw or incomplete path) the server compares the doc's root keys with those from before. If a key other than `content` appeared, it logs an error with the session, saves the text (only text is saved), closes every socket of that doc with 1013 "Document reset; reconnect" and drops the in-memory doc. Tabs reconnect to a clean rebuild with a new lineage. It never applies an update and then closes only the sender.
 - Read-only sockets: every frame is ignored, whatever it holds, and nothing is acknowledged.
 - A restore whose `base` is a valid state vector that is not the server's current one is refused as before: the socket gets a full sync, not a close.
@@ -192,7 +193,7 @@ A writer's binary frame is either applied or the socket is closed with 1008. Not
 | 4000 (restore unanswered), 4001 (refused 3 times) | Same. 4002 is new. |
 | `saved`, `restored`, `presence`, `awareness` | Unchanged text frames. |
 
-One thing in the code differs from the Phase C sub-plan (`.swarm/specs/C-subplan.md`): the sub-plan lists "extra bytes" as an unreadable frame. A frame has no extra bytes by construction (the layout is sections to the end), so a bad section length shows up as a bad layout. The code is what this section describes.
+One thing in the code differs from the Phase C plan: the plan listed "extra bytes" as an unreadable frame. A frame has no extra bytes by construction (the layout is sections to the end), so a bad section length shows up as a bad layout. The code is what this section describes.
 
 ## Tests
 
@@ -202,7 +203,7 @@ The review fixes added, in the same file: two writers with two accounts and the 
 
 ## Follow-ups (not in this fix)
 
-1. **Done (16 Dec):** see `docs/editor-yjs-binding-2026-12-16.md`. **Bind CodeMirror to Yjs** (`y-codemirror.next` is already a dependency, unused). Remote edits never reach the visible editor today, and a keystroke after a remote edit is applied at the wrong position. The HTTP save is already off while a collaboration saves the file; the binding would let it go entirely.
+1. **Done by PR #7 (16 Dec):** see `docs/editor-yjs-binding-2026-12-16.md`. **Bind CodeMirror to Yjs** (`y-codemirror.next` is already a dependency, unused). Remote edits never reach the visible editor today, and a keystroke after a remote edit is applied at the wrong position. The HTTP save is already off while a collaboration saves the file; the binding would let it go entirely.
 2. **Then persist the Yjs state (option b)**, so restarts keep CRDT history and the conflict row above disappears.
 3. **External writes don't reach an open Yjs doc.** GitHub pull, file reset and history restore write the file on disk, but the server's in-memory doc and the open tabs keep the old text; the next Yjs save can write the old text back.
 4. **No graceful shutdown.** SIGTERM exits without saving dirty docs (up to 5 s of edits). Clients now restore them on reconnect, but a tab closed during the deploy loses them.
@@ -231,19 +232,19 @@ From the third review:
 18. **A share-link writer's typing before the first sync is not kept** when the file is left (no HTTP save, and the text would land at the wrong place; item 7). With the editor binding (16 Dec), the typing now reaches the server at the first sync if the writer stays on the file until then.
 19. **History diffs have no cost limit.** Recording a diff between two very different large texts (two 10k-line files) blocks the server for about a minute; every save and every accepted restore records one. Bound it with the diff library's timeout and store a whole-file diff when it gives up.
 
-From the Phase C cold read (all of them older than Phase C, not fixed):
+From the Phase C cold read (all of them older than Phase C, not fixed; item 20 is cured by the binding, PR #7):
 
-22. **Typing before the first sync lands at wrong offsets** (see items 7 and 18). The binding fix (item 1) is the cure.
-23. **Awareness relay is unlimited.** Any writer can send awareness messages at any rate and size up to 8 MiB, and the server relays each one to every other socket.
-24. **`appliedSeqs` grows for updates that change nothing from fresh sessions.** Each new session id adds an entry, even for a no-op update, until the document is dropped.
+20. **Typing before the first sync lands at wrong offsets** (see items 7 and 18). The editor binding (item 1) cures it: done by PR #7.
+21. **Awareness relay is unlimited.** Any writer can send awareness messages at any rate and size up to 8 MiB, and the server relays each one to every other socket.
+22. **`appliedSeqs` grows for updates that change nothing from fresh sessions.** Each new session id adds an entry, even for a no-op update, until the document is dropped.
 
-From the security reviews (D-028, D-030), also left as they are:
+From the security reviews (also left as they are:
 
-11. **Pre-sync typing offsets** (see item 7): typing before the first sync still lands at a place that depends on client ids.
-12. **Awareness relay is unlimited.** Awareness frames from writers are relayed without a size or rate limit beyond the 8 MiB message limit.
-13. **`appliedSeqs` grows for no-op updates.** An update that changes nothing still records a seq for its session.
-14. **Refusal reasons are shared.** The 9th-claim refusal reuses "Update contains another tab's changes", and every structural limit reuses "Update could not be read", so a tab cannot tell a limit from a bug. Ownership does not survive the 1013 reset: tabs reconnect with new clientIDs and claim again, so the claim cap counts per in-memory doc, not per session over time.
+23. **Pre-sync typing offsets** (see item 7): typing before the first sync lands at a place that depends on client ids. Since PR #7 the binding rebases it onto the first sync's text, so this is mostly handled.
+24. **Awareness relay is unlimited.** Awareness frames from writers are relayed without a size or rate limit beyond the 8 MiB message limit.
+25. **`appliedSeqs` grows for no-op updates.** An update that changes nothing still records a seq for its session.
+26. **Refusal reasons are shared.** The 9th-claim refusal reuses "Update contains another tab's changes", and every structural limit reuses "Update could not be read", so a tab cannot tell a limit from a bug. Ownership does not survive the 1013 reset: tabs reconnect with new clientIDs and claim again, so the claim cap counts per in-memory doc, not per session over time.
 
-From the third security review (D-031, D-033), still open:
+From the third security review , still open:
 
-15. **An authenticated writer can still make the server do disproportionate work.** A per-writer CPU budget and per-document struct and client caps were tried (D-031) and rolled back (D-033): they throttled honest typists. Measured: a keystroke's apply cost grows with the doc's struct count (0.02 ms at 400 structs, 58 ms at 537k); a split-heavy delete set on a fragmented doc costs 2k ranges 3.1 s and 20k ranges 37 s on ~800k structs; splitting into 1-character structs amplifies memory about 100x. Direction: compaction (persist and reset past ~100k structs), a split-cost pre-check, budgets per project rather than per share token, and no backoff reset after a 1013. The exposure is the same as before Phase C.
+27. **An authenticated writer can still make the server do disproportionate work.** A per-writer CPU budget and per-document struct and client caps were tried and rolled back: they throttled honest typists. Measured: a keystroke's apply cost grows with the doc's struct count (0.02 ms at 400 structs, 58 ms at 537k); a split-heavy delete set on a fragmented doc costs 2k ranges 3.1 s and 20k ranges 37 s on ~800k structs; splitting into 1-character structs amplifies memory about 100x. Direction: compaction (persist and reset past ~100k structs), a split-cost pre-check, budgets per project rather than per share token, and no backoff reset after a 1013. The exposure is the same as before Phase C.

@@ -8,7 +8,7 @@ Follow-up 1 of `docs/reconnect-duplication-2026-12-04.md`: bind CodeMirror to th
 
 ## Why y-codemirror.next's yCollab (D-001)
 
-- `yCollab(ytext, null, { undoManager })` only reads and writes a Y.Text. It does not care how updates reach the doc, so the JSON protocol is untouched and the planned binary protocol (perf Phase C) keeps working. Nothing depends on the wire format.
+- `yCollab(ytext, null, { undoManager })` only reads and writes a Y.Text. It does not care how updates reach the doc, so the binding does not depend on the wire format. It was written against the JSON protocol and kept working when perf Phase C replaced it with v3 (binary frames, incremental sends).
 - Awareness is passed as `null`, so the project-level presence stays as it was.
 - Its Y.UndoManager integration (selection restored on undo) is tested upstream.
 - Its one misfit: a plugin binds one Y.Text for its whole life, while `yjs-setup` replaces the whole Y.Doc when the server's copy was rebuilt. So the binding rebinds in place instead of remounting the editor, which keeps focus and scroll.
@@ -25,7 +25,7 @@ The previous UndoManager is destroyed after step 1. Binding the same Y.Text agai
 
 ## Undo tracks only this editor's edits (D-002)
 
-The UndoManager is created with `trackedOrigins: new Set()`. The default set contains `null`, and remote updates used to be applied with `Y.applyUpdate(doc, update)`, whose origin is `null`, so undo would have undone collaborators' edits. Remote updates now carry an explicit `REMOTE_ORIGIN` as well (D-006).
+The UndoManager is created with `trackedOrigins: new Set()`. The default set contains `null`, and remote updates used to be applied with `Y.applyUpdate(doc, update)`, whose origin is `null`, so undo would have undone collaborators' edits. Remote updates now carry an explicit `REMOTE_ORIGIN` as well (D-006). `REMOTE_ORIGIN` is exported from `yjs-setup.ts`, with `LOCAL_ORIGIN` and `RESTORE_ORIGIN`, so other code can tell server applies apart.
 
 The format bar sets CodeMirror's `isolateHistory` annotation to start a new undo step. Yjs does not read it, so two small plugins bridge it: `isolateBefore` and `isolateAfter` call `um.stopCapturing()` for "before"/"full" and "after"/"full". They sit before and after `yCollab` in the compartment, so the call happens before and after the change is written into the Y.Text.
 
@@ -71,8 +71,9 @@ A paste or drop is its own undo step: `isolateBefore` and `isolateAfter` also st
 
 ## What changed in yjs-setup
 
-- `textSource(state)` (D-003) returns `text()` (the current Y.Text, which a rebuild replaces), `synced()` and `onSync(listener)`. Listeners run synchronously in the `sync` handler after the socket is marked synced, so their local writes go out in the same "send what the server lacks" step. A listener that throws is logged and cannot break sync handling. `yjs-setup` does not import from `editor-binding`.
-- Local changes are counted from the Y.Doc (D-006): `trackLocalChanges(doc)` listens to `update` events with `transaction.local`. Writes by the plugin, by undo and by D-005 are therefore counted and sent, and `applyLocalChange` no longer counts them itself.
+- `textSource(state)` (D-003) returns `text()` (the current Y.Text, which a rebuild replaces), `synced()` and `onSync(listener)`. Listeners run synchronously in the `sync` handler after the socket is marked synced, so their local writes go out in the same diff or restore. In Phase C the handler merges or rebuilds, runs the listeners, clears the send queue (the diff or restore carries the listeners' writes), then decides on the restore and sends. While the handler runs, no other send goes out. A listener that throws is logged and cannot break sync handling. `yjs-setup` does not import from `editor-binding`.
+- Local changes are counted from the Y.Doc (D-006): `trackLocalChanges(doc)` listens to `update` events with `transaction.local`. Writes by the plugin, by undo and by D-005 are therefore counted and sent, and `applyLocalChange` no longer counts them itself. With Phase C (v3, incremental sends) the rule is: every local transaction is sent and counted, whatever its origin, except `RESTORE_ORIGIN`, the origin of the rebuild's own text replacement, which goes out only inside its base-checked restore. Updates from the server are never sent.
+- The review's rules for the rebuild (N10) are implemented in Phase C: the `RESTORE_ORIGIN` exception above, and sends held until the sync handler finishes.
 
 ## Tests
 
