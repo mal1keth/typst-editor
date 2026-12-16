@@ -457,3 +457,10 @@ Decision: PR #4 is on main and merged into the integration branch. HTTP-visible 
   updates) and the editor-binding fix land on main (owner's instruction, 2026-12-16).
 Why: keep the Rust port aligned with main's Node server.
 Applies to: R-11, R-13, R-19
+
+## D-040: JS date parsing assumes the server runs in UTC
+Decision: where Node parses a date-time string with no offset (`new Date("2026-12-01T10:00:00")`,
+local time in JS), Rust treats it as UTC. Production runs in a container whose TZ is UTC, so the two
+agree there; parity tests run both servers with an inherited TZ and never pin offset-less inputs.
+Why: R-03 worker question; chrono has no "local = server TZ" parity without a TZ database.
+Applies to: R-03 (time.rs), R-10 (share expiry), R-11 (history)
