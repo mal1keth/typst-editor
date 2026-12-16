@@ -2784,6 +2784,32 @@
    ],
    "acceptance": "bash .swarm/cargo.sh both && cd tests/parity && PARITY_TARGET=rust pnpm exec vitest run test/security/smoke.test.ts",
    "spec": "See .swarm/specs/F-R02.md"
+  },
+  {
+   "id": "F-R03",
+   "title": "Security fixes from the R-04 review",
+   "kind": "fix",
+   "tier": "std",
+   "risk": "high",
+   "owns": [
+    "rust-server/src/security/rate_limit.rs",
+    "rust-server/src/storage.rs"
+   ],
+   "reads": [
+    "rust-server/src/security/rate_limit.rs",
+    "rust-server/src/storage.rs",
+    "apps/server/src/middleware/rate-limit.ts",
+    "apps/server/src/lib/storage.ts"
+   ],
+   "decisions": [
+    "D-002",
+    "D-020"
+   ],
+   "depends_on": [
+    "R-04"
+   ],
+   "acceptance": "bash .swarm/cargo.sh both && cd tests/parity && PARITY_TARGET=rust pnpm exec vitest run test/security/smoke.test.ts",
+   "spec": "See .swarm/specs/F-R03.md"
   }
  ]
 }
