@@ -56,7 +56,11 @@ const RESTORE_SEND_POLL_MS = 250;
 // A half-open connection never drains its buffer, so stop waiting for it.
 const RESTORE_UPLOAD_MAX_MS = 60_000;
 
-/** Origin of this tab's own edits (applyLocalChange). Any origin but REMOTE_ORIGIN is sent. */
+/**
+ * Origin of this tab's own edits (applyLocalChange). Every local transaction
+ * is sent and counted whatever its origin, except RESTORE_ORIGIN; nothing
+ * applied from the server is sent.
+ */
 export const LOCAL_ORIGIN = { origin: "local" };
 /**
  * Origin of everything applied from the server or rebuilt from it, so no
@@ -64,6 +68,8 @@ export const LOCAL_ORIGIN = { origin: "local" };
  * tab's edits.
  */
 export const REMOTE_ORIGIN = { origin: "remote" };
+/** This tab's text written over a rebuilt document; sent only inside the restore. */
+export const RESTORE_ORIGIN = { origin: "restore" };
 
 export function setupCollaboration(
   projectId: string,
@@ -118,10 +124,11 @@ export function setupCollaboration(
   // a send); sent merged.
   const queue: Uint8Array[] = [];
   // Every local write is queued and counted once, whatever its origin (the
-  // editor binding, undo and redo, applyLocalChange). Updates applied from
-  // the server (tr.local false, or REMOTE_ORIGIN) are not.
+  // editor binding, undo and redo, applyLocalChange), except RESTORE_ORIGIN
+  // (sent only inside the restore). Updates applied from the server
+  // (tr.local false, or REMOTE_ORIGIN) are not.
   const onDocUpdate = (u: Uint8Array, origin: unknown, _doc: Y.Doc, tr: Y.Transaction) => {
-    if (destroyed || !tr.local || origin === REMOTE_ORIGIN) return;
+    if (destroyed || !tr.local || origin === REMOTE_ORIGIN || origin === RESTORE_ORIGIN) return;
     queue.push(u);
     localSeq++;
     scheduleSend();
@@ -174,6 +181,9 @@ export function setupCollaboration(
   // sent, and the server's edits wait in heldUpdates. Kept across a
   // reconnect: the server may or may not have applied it.
   let restorePending = false;
+  // True while the sync handler runs its listeners and what follows: sendNow
+  // keeps the queue, so nothing goes out ahead of the restore.
+  let handlingSync = false;
   let restoreSeq = 0;
   // The most of localSeq passed to the current socket.
   let deliveredSeq = 0;
@@ -244,6 +254,7 @@ export function setupCollaboration(
    * kept), and the next sync (or `restored`) sends what the server lacks.
    */
   function sendNow() {
+    if (handlingSync) return;
     const ws = state.ws;
     if (ws && ws === syncedWs && !restorePending && ws.readyState === WebSocket.OPEN) {
       if (queue.length === 0) return;
@@ -399,7 +410,7 @@ export function setupCollaboration(
     const restore = canWrite && (unsaved || (missing && tabText !== ""));
 
     if (restore && tabText !== serverText) {
-      doc.transact(() => replaceText(ytext, serverText, tabText), REMOTE_ORIGIN);
+      doc.transact(() => replaceText(ytext, serverText, tabText), RESTORE_ORIGIN);
       // No common history to merge with: whatever changed on the server's
       // side since this tab's last save is overwritten.
       console.warn(
@@ -529,69 +540,77 @@ export function setupCollaboration(
           hasSynced = true;
           lineage = syncLineage;
           syncedWs = ws;
-          // The editor binding (editor-binding.ts) rebinds to a new Y.Text, or
-          // writes typing from before the first sync into it; anything it
-          // writes is sent below.
-          for (const listener of [...syncListeners]) {
-            try {
-              listener();
-            } catch (e) {
-              console.error(e);
+          // Listener writes and synchronous flushes must not go out before the
+          // restore decided below: the send is held until this handler is done.
+          handlingSync = true;
+          try {
+            // The editor binding (editor-binding.ts) rebinds to a new Y.Text, or
+            // writes typing from before the first sync into it; anything it
+            // writes is sent below.
+            for (const listener of [...syncListeners]) {
+              try {
+                listener();
+              } catch (e) {
+                console.error(e);
+              }
             }
-          }
-          // The diff or restore below carries every local change so far,
-          // including this sync's own writes above and the listeners'.
-          queue.length = 0;
+            // The diff or restore below carries every local change so far,
+            // including this sync's own writes above and the listeners'.
+            queue.length = 0;
 
-          // Send what the server lacks: edits made while offline, or (after
-          // a rebuild) this tab's text, as a restore. A restore is sent even
-          // if the texts match, so that its seq is acknowledged.
-          if (restore) {
-            restorePending = true;
-            restoreSeq = localSeq;
-          } else {
-            closesInARow = 0;
-          }
-          if ((restore || localSeq > confirmedSeq) && ws.readyState === WebSocket.OPEN) {
-            if (sendTimer) {
-              clearTimeout(sendTimer);
-              sendTimer = null;
-            }
-            const serverState = msg.stateVector;
-            const diff = Y.encodeStateAsUpdate(state.doc, serverState);
-            sendUpdate(ws, diff, restore ? serverState : undefined);
+            // Send what the server lacks: edits made while offline, or (after
+            // a rebuild) this tab's text, as a restore. A restore is sent even
+            // if the texts match, so that its seq is acknowledged.
             if (restore) {
-              // An answer that never comes (lost, or a server-side error)
-              // would leave the tab holding everything back for good.
-              // The timeout starts once the restore has left: a large one on
-              // a slow uplink can take longer than the timeout to upload.
-              const pollStart = Date.now();
-              restorePoll = setInterval(() => {
-                if (!restorePending || state.ws !== ws || destroyed) {
-                  clearRestoreTimer();
-                  return;
-                }
-                if (ws.bufferedAmount !== 0 && Date.now() - pollStart < RESTORE_UPLOAD_MAX_MS) return;
-                clearInterval(restorePoll!);
-                restorePoll = null;
-                restoreTimer = setTimeout(() => {
-                  restoreTimer = null;
-                  if (restorePending && state.ws === ws) {
-                    ws.close(CLOSE_RESTORE_TIMED_OUT, "restore timed out");
-                  }
-                }, RESTORE_TIMEOUT_MS);
-              }, RESTORE_SEND_POLL_MS);
+              restorePending = true;
+              restoreSeq = localSeq;
+            } else {
+              closesInARow = 0;
             }
-          }
-          settleSaveWaiters();
-          if (replacedWith !== null) ui.onReplaced?.(replacedWith);
-          ui.onRemoteUpdate(state.ytext.toString());
-          // The sync is handled, merged or rebuilt from; the span includes
-          // the send of what the server lacked.
-          if (sync) {
-            sync.end({ bytes: frameSize(event.data), first: !!firstSyncSpan });
-            firstSyncSpan?.end();
-            firstSyncSpan = undefined;
+            if ((restore || localSeq > confirmedSeq) && ws.readyState === WebSocket.OPEN) {
+              if (sendTimer) {
+                clearTimeout(sendTimer);
+                sendTimer = null;
+              }
+              const serverState = msg.stateVector;
+              const diff = Y.encodeStateAsUpdate(state.doc, serverState);
+              sendUpdate(ws, diff, restore ? serverState : undefined);
+              if (restore) {
+                // An answer that never comes (lost, or a server-side error)
+                // would leave the tab holding everything back for good.
+                // The timeout starts once the restore has left: a large one on
+                // a slow uplink can take longer than the timeout to upload.
+                const pollStart = Date.now();
+                restorePoll = setInterval(() => {
+                  if (!restorePending || state.ws !== ws || destroyed) {
+                    clearRestoreTimer();
+                    return;
+                  }
+                  if (ws.bufferedAmount !== 0 && Date.now() - pollStart < RESTORE_UPLOAD_MAX_MS) return;
+                  clearInterval(restorePoll!);
+                  restorePoll = null;
+                  restoreTimer = setTimeout(() => {
+                    restoreTimer = null;
+                    if (restorePending && state.ws === ws) {
+                      ws.close(CLOSE_RESTORE_TIMED_OUT, "restore timed out");
+                    }
+                  }, RESTORE_TIMEOUT_MS);
+                }, RESTORE_SEND_POLL_MS);
+              }
+            }
+            settleSaveWaiters();
+            if (replacedWith !== null) ui.onReplaced?.(replacedWith);
+            ui.onRemoteUpdate(state.ytext.toString());
+            // The sync is handled, merged or rebuilt from; the span includes
+            // the send of what the server lacked.
+            if (sync) {
+              sync.end({ bytes: frameSize(event.data), first: !!firstSyncSpan });
+              firstSyncSpan?.end();
+              firstSyncSpan = undefined;
+            }
+          } finally {
+            handlingSync = false;
+            if (queue.length > 0) scheduleSend();
           }
         } else if (msg.type === "update") {
           const update = msg.data;

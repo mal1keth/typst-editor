@@ -76,6 +76,12 @@ interface ClientCollab {
 interface ClientModule {
   LOCAL_ORIGIN: unknown;
   REMOTE_ORIGIN: unknown;
+  RESTORE_ORIGIN: unknown;
+  textSource(state: ClientCollab): {
+    text(): unknown;
+    synced(): boolean;
+    onSync(listener: () => void): () => void;
+  };
   setupCollaboration(
     projectId: string,
     filePath: string,
@@ -2524,5 +2530,95 @@ describe("random typing, drops, restarts and held restores", () => {
     expect(held).toBeGreaterThanOrEqual(3);
     expect(total).toBeLessThanOrEqual(60_000);
     for (const e of fuzzReport.values()) expect(e.ms).toBeLessThanOrEqual(30_000);
+  });
+});
+
+describe("sends around the sync handler", () => {
+  it("a sync listener that writes and flushes: only the diff goes out, and the text has one X", async () => {
+    const projectId = await createProject(ownerId, { [FILE]: INITIAL });
+    const r = await startServer(0, FAST);
+    const { collab } = openClient(projectId);
+    let armed = true;
+    client.textSource(collab).onSync(() => {
+      if (!armed) return;
+      armed = false;
+      collab.doc.transact(() => collab.ytext.insert(0, "X"), "listener");
+      client.flushCollaboration(collab);
+    });
+    await until(() => synced(collab), "first sync");
+    await settle(() => disk(projectId) === "XHello world");
+    await sleep(300);
+
+    expect(updatesSent(collab.ws!)).toHaveLength(1);
+    expect(collab.ytext.toString()).toBe("XHello world");
+    expect(await serverText(r, projectId)).toBe("XHello world");
+    expect(disk(projectId)).toBe("XHello world");
+  });
+
+  it("a listener that writes and flushes during a restoring sync: the restore goes first", async () => {
+    const projectId = await createProject(ownerId, { [FILE]: INITIAL });
+    const r = await startServer(0, FAST);
+    const { collab } = openClient(projectId);
+    await until(() => synced(collab), "first sync");
+    let armed = false;
+    client.textSource(collab).onSync(() => {
+      if (!armed) return;
+      armed = false;
+      collab.doc.transact(() => collab.ytext.insert(0, "X"), "listener");
+      client.flushCollaboration(collab);
+    });
+
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const before = collab.ws;
+      await crash(r);
+      await until(() => collab.ws === null, "disconnected");
+      type(collab, 11, "!");
+      armed = true;
+
+      const r2 = await startServer(r.port, FAST);
+      await until(() => resynced(collab, before), "reconnect", RECONNECT_WAIT_MS);
+      const socket = collab.ws!;
+      await until(() => socket.log.includes("handled:restored"), "restored", RECONNECT_WAIT_MS);
+      expect(socket.log).toContain("sent:restore");
+      const firstSend = socket.log.findIndex((e) => e.startsWith("sent:"));
+      expect(socket.log[firstSend]).toBe("sent:restore");
+      expect(socket.log.indexOf("sent:update")).toBe(-1);
+
+      const text = collab.ytext.toString();
+      expect(text.split("X")).toHaveLength(2);
+      expect(text).toContain("Hello world!");
+      expect(await serverText(r2, projectId)).toBe(text);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it("a RESTORE_ORIGIN write and a non-local update are never sent", async () => {
+    const projectId = await createProject(ownerId, { [FILE]: INITIAL });
+    await startServer(0, SLOW);
+    const { collab } = openClient(projectId);
+    await until(() => synced(collab), "first sync");
+    const socket = collab.ws!;
+    const doc = collab.doc as unknown as Y.Doc;
+
+    collab.doc.transact(() => collab.ytext.insert(0, "R"), client.RESTORE_ORIGIN);
+    client.flushCollaboration(collab);
+    await sleep(500);
+    expect(updatesSent(socket)).toHaveLength(0);
+    expect(client.hasUnsavedChanges(collab)).toBe(false);
+
+    const o = new Y.Doc();
+    Y.applyUpdate(o, Y.encodeStateAsUpdate(doc));
+    o.getText("content").insert(0, "Z");
+    const u = Y.encodeStateAsUpdate(o, Y.encodeStateVector(doc));
+    Y.applyUpdate(doc, u, "other");
+    expect(collab.ytext.toString()).toContain("Z");
+    client.flushCollaboration(collab);
+    await sleep(500);
+    expect(updatesSent(socket)).toHaveLength(0);
+
+    // Discard the tab so its foreign structs never reach the server.
+    collab.destroy();
   });
 });
