@@ -13,3 +13,6 @@
 - Server tests are timing-sensitive under load (rate-limit, templates-routes, ws-guest-limit); timeouts there are not caused by web or template leaves. Don't chase them; report them.
 - The pnpm "Unsupported engine" warning (Node 23.8) is harmless.
 - formatCommands.ts stub starts with a file-level eslint-disable; the implementer removes it.
+- Run acceptance as `bash -c 'set -o pipefail; <command>'` so a pipe or `tail` cannot hide a failure.
+- Always finish with the JSON report as your final message, even when everything passed; an empty or "pending" report forces the planner to redo your checks.
+- Templates: use `curve`, not `path`; check every page at 100 ppi and page 1 at 50 ppi with both typst versions before you report.
