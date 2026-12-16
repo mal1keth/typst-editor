@@ -66,6 +66,9 @@ let maxSyncBufferedBytes = 8 * 1024 * 1024;
 /** Client IDs one session may own in one document (D-030 item 4). */
 const MAX_CLIENTS_PER_SESSION = 8;
 
+/** A single validation and apply slower than this is logged (D-031 item 4, D-033). */
+const SLOW_UPDATE_MS = 1000;
+
 /** The validator; replaced only by tests, to test the safety net. */
 let validateUpdate: (update: Uint8Array, opts: CheckOptions) => CheckResult = checkUpdate;
 
@@ -695,123 +698,137 @@ export function handleYjsConnection(
           return;
         }
 
-        const update = msg.data;
-        let checked = validateUpdate(update, {
-          textKey: "content",
-          ownerOf: (c) => state.clientOwners.get(c),
-          known: (c) => doc.store.clients.has(c),
-          session: owner,
-        });
-        if (checked.ok && checked.claims.length > 0) {
-          // A session owns at most MAX_CLIENTS_PER_SESSION client IDs here.
-          let owned = 0;
-          for (const o of state.clientOwners.values()) if (o === owner) owned++;
-          if (owned + checked.claims.length > MAX_CLIENTS_PER_SESSION) checked = { ok: false, reason: "foreign-client" };
-        }
-        if (!checked.ok) {
-          console.warn(
-            `Yjs: refused an update (${checked.reason}) for ${JSON.stringify(filePath)} in project ${projectId}; closing the socket`,
-          );
-          ws.close(
-            WS_CLOSE_POLICY_VIOLATION,
-            checked.reason === "foreign-client"
-              ? FOREIGN_CLIENT_REASON
-              : checked.reason === "non-text"
-                ? NON_TEXT_REASON
-                : MALFORMED_UPDATE_REASON,
-          );
-          return;
-        }
-        const ytext = doc.getText("content");
-        const textBefore = restore ? ytext.toString() : "";
-        // Capture what integrates: that, not the raw message, is relayed.
-        let integrated = null as Uint8Array | null;
-        const capture = (u: Uint8Array) => {
-          integrated = integrated ? Y.mergeUpdates([integrated, u]) : u;
-        };
-        const rootsBefore = new Set(doc.share.keys());
-        doc.on("update", capture);
-        let threw = false;
+        // Time validation and apply: a slow one is logged (D-031 item 4, D-033).
+        const started = performance.now();
+        /** Validation + apply time, set once the update is applied. */
+        let workMs: number | undefined;
         try {
-          Y.applyUpdate(doc, update);
-        } catch {
-          threw = true;
-        } finally {
-          doc.off("update", capture);
-        }
-
-        // Safety net (D-030 item 6): the validator let a new root in. The
-        // whole document is suspect, not just this writer's socket: save its
-        // text (only text is saved), close every socket of it and drop it,
-        // so tabs reconnect to a clean rebuild from disk (a new lineage).
-        if ([...doc.share.keys()].some((k) => !rootsBefore.has(k))) {
-          doc.store.pendingStructs = null;
-          doc.store.pendingDs = null;
-          console.error(
-            `Yjs: an update from session ${session} added a root other than the text to ${JSON.stringify(filePath)} in project ${projectId}; the validator missed it. Saving the text and resetting the document`,
-          );
+          const update = msg.data;
+          let checked = validateUpdate(update, {
+            textKey: "content",
+            ownerOf: (c) => state.clientOwners.get(c),
+            known: (c) => doc.store.clients.has(c),
+            session: owner,
+          });
+          if (checked.ok && checked.claims.length > 0) {
+            // A session owns at most MAX_CLIENTS_PER_SESSION client IDs here.
+            let owned = 0;
+            for (const o of state.clientOwners.values()) if (o === owner) owned++;
+            if (owned + checked.claims.length > MAX_CLIENTS_PER_SESSION) checked = { ok: false, reason: "foreign-client" };
+          }
+          if (!checked.ok) {
+            console.warn(
+              `Yjs: refused an update (${checked.reason}) for ${JSON.stringify(filePath)} in project ${projectId}; closing the socket`,
+            );
+            ws.close(
+              WS_CLOSE_POLICY_VIOLATION,
+              checked.reason === "foreign-client"
+                ? FOREIGN_CLIENT_REASON
+                : checked.reason === "non-text"
+                  ? NON_TEXT_REASON
+                  : MALFORMED_UPDATE_REASON,
+            );
+            return;
+          }
+          const ytext = doc.getText("content");
+          const textBefore = restore ? ytext.toString() : "";
+          // Capture what integrates: that, not the raw message, is relayed.
+          let integrated = null as Uint8Array | null;
+          const capture = (u: Uint8Array) => {
+            integrated = integrated ? Y.mergeUpdates([integrated, u]) : u;
+          };
+          const rootsBefore = new Set(doc.share.keys());
+          doc.on("update", capture);
+          let threw = false;
           try {
-            persistDoc(state);
-          } catch (err) {
+            Y.applyUpdate(doc, update);
+          } catch {
+            threw = true;
+          } finally {
+            doc.off("update", capture);
+            workMs = performance.now() - started;
+          }
+
+          // Safety net (D-030 item 6): the validator let a new root in. The
+          // whole document is suspect, not just this writer's socket: save its
+          // text (only text is saved), close every socket of it and drop it,
+          // so tabs reconnect to a clean rebuild from disk (a new lineage).
+          if ([...doc.share.keys()].some((k) => !rootsBefore.has(k))) {
+            doc.store.pendingStructs = null;
+            doc.store.pendingDs = null;
             console.error(
-              `Yjs: save of ${JSON.stringify(filePath)} in project ${projectId} before its reset failed (${errorCode(err)})`,
+              `Yjs: an update from session ${session} added a root other than the text to ${JSON.stringify(filePath)} in project ${projectId}; the validator missed it. Saving the text and resetting the document`,
+            );
+            try {
+              persistDoc(state);
+            } catch (err) {
+              console.error(
+                `Yjs: save of ${JSON.stringify(filePath)} in project ${projectId} before its reset failed (${errorCode(err)})`,
+              );
+            }
+            dropDoc(state);
+            for (const conn of [...state.conns]) conn.close(WS_CLOSE_TRY_AGAIN_LATER, DOCUMENT_RESET_REASON);
+            return;
+          }
+
+          // Refuse an update that cannot be read, or whose dependencies the
+          // server lacks: held back, it would block every later save
+          // acknowledgement and restore.
+          if (threw || !fullyIntegrated(doc)) {
+            doc.store.pendingStructs = null;
+            doc.store.pendingDs = null;
+            broadcastUpdate(integrated);
+            console.warn(
+              `Yjs: refused ${threw ? "a malformed update" : "an update with missing dependencies"} for ${JSON.stringify(filePath)} in project ${projectId}; closing the socket`,
+            );
+            ws.close(WS_CLOSE_POLICY_VIOLATION, threw ? MALFORMED_UPDATE_REASON : INCOMPLETE_UPDATE_REASON);
+            return;
+          }
+
+          // A claim is recorded only for a client whose structs integrated
+          // (D-030 item 4).
+          for (const c of checked.claims) if (doc.store.clients.has(c)) state.clientOwners.set(c, owner);
+
+          const textAfter = restore ? ytext.toString() : "";
+          // Whether the restore overwrote text its tab had not seen (someone
+          // else's change, a GitHub pull, an upload): text other than the
+          // disk's as the tab last knew it (`ref`). Not so after a restart
+          // that lost only the tab's last keystrokes: the server's text is
+          // then the last save the tab saw.
+          const replaced =
+            textBefore !== textAfter &&
+            textBefore !== "" &&
+            (msg.ref === undefined || textHash(textBefore) !== msg.ref);
+          if (textBefore !== textAfter) {
+            // A restore that changed the text: in history at once (see recordRestore).
+            recordRestore(state, textBefore, textAfter, userInfo, replaced);
+          } else if (userInfo) {
+            // Track who made this edit for history attribution
+            state.recentEditors.set(userInfo.userId, userInfo);
+          }
+          if (msg.seq !== undefined) {
+            state.appliedSeqs.set(session, Math.max(state.appliedSeqs.get(session) ?? 0, msg.seq));
+            if (!state.dirty && !state.diskBehind && fullyIntegrated(doc)) {
+              // The update changed nothing, Yjs holds nothing back, and the
+              // disk has the document's text, so no save will run to
+              // acknowledge it: do it now.
+              recordSaved(key, session, msg.seq);
+              sendSaved(ws, state, msg.seq);
+            }
+            // Otherwise the next successful save acknowledges it (persistDoc),
+            // once nothing is held back.
+          }
+
+          broadcastUpdate(integrated);
+          if (restore) ws.send(encodeRestored(replaced));
+        } finally {
+          const ms = workMs ?? performance.now() - started;
+          if (ms > SLOW_UPDATE_MS) {
+            console.warn(
+              `Yjs: an update from session ${session} took ${Math.round(ms)} ms to check and apply for ${JSON.stringify(filePath)} in project ${projectId}`,
             );
           }
-          dropDoc(state);
-          for (const conn of [...state.conns]) conn.close(WS_CLOSE_TRY_AGAIN_LATER, DOCUMENT_RESET_REASON);
-          return;
         }
-
-        // Refuse an update that cannot be read, or whose dependencies the
-        // server lacks: held back, it would block every later save
-        // acknowledgement and restore.
-        if (threw || !fullyIntegrated(doc)) {
-          doc.store.pendingStructs = null;
-          doc.store.pendingDs = null;
-          broadcastUpdate(integrated);
-          console.warn(
-            `Yjs: refused ${threw ? "a malformed update" : "an update with missing dependencies"} for ${JSON.stringify(filePath)} in project ${projectId}; closing the socket`,
-          );
-          ws.close(WS_CLOSE_POLICY_VIOLATION, threw ? MALFORMED_UPDATE_REASON : INCOMPLETE_UPDATE_REASON);
-          return;
-        }
-
-        // A claim is recorded only for a client whose structs integrated
-        // (D-030 item 4).
-        for (const c of checked.claims) if (doc.store.clients.has(c)) state.clientOwners.set(c, owner);
-
-        const textAfter = restore ? ytext.toString() : "";
-        // Whether the restore overwrote text its tab had not seen (someone
-        // else's change, a GitHub pull, an upload): text other than the
-        // disk's as the tab last knew it (`ref`). Not so after a restart
-        // that lost only the tab's last keystrokes: the server's text is
-        // then the last save the tab saw.
-        const replaced =
-          textBefore !== textAfter &&
-          textBefore !== "" &&
-          (msg.ref === undefined || textHash(textBefore) !== msg.ref);
-        if (textBefore !== textAfter) {
-          // A restore that changed the text: in history at once (see recordRestore).
-          recordRestore(state, textBefore, textAfter, userInfo, replaced);
-        } else if (userInfo) {
-          // Track who made this edit for history attribution
-          state.recentEditors.set(userInfo.userId, userInfo);
-        }
-        if (msg.seq !== undefined) {
-          state.appliedSeqs.set(session, Math.max(state.appliedSeqs.get(session) ?? 0, msg.seq));
-          if (!state.dirty && !state.diskBehind && fullyIntegrated(doc)) {
-            // The update changed nothing, Yjs holds nothing back, and the
-            // disk has the document's text, so no save will run to
-            // acknowledge it: do it now.
-            recordSaved(key, session, msg.seq);
-            sendSaved(ws, state, msg.seq);
-          }
-          // Otherwise the next successful save acknowledges it (persistDoc),
-          // once nothing is held back.
-        }
-
-        broadcastUpdate(integrated);
-        if (restore) ws.send(encodeRestored(replaced));
       } else if (msg.type === "awareness") {
         // Relay awareness to the other sockets on this file, through the
         // same buffer limit as updates; read-only sockets may not send it.

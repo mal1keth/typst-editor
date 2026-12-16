@@ -1,5 +1,5 @@
 // Structural checks on a writer's update, before anything is applied (D-028,
-// D-030): bounded structure, a tab may only add structs under a client ID it
+// D-030, D-031): bounded structure, a tab may only add structs under a client ID it
 // owns, and only text.
 import * as Y from "yjs";
 
@@ -24,24 +24,19 @@ export const MAX_CLOCK = 2 ** 31;
 export const MAX_STRUCT_CLIENTS = 4;
 /** Sum of the lengths of one update's GC structs. */
 export const MAX_GC_LENGTH = 8_388_608;
-/** Deleted ranges one update may hold, over all clients. */
-export const MAX_DELETE_RANGES = 100_000;
-
 type DeleteSet = ReturnType<typeof Y.decodeUpdate>["ds"];
 
 const UNREADABLE: CheckResult = { ok: false, reason: "unreadable" };
 
 /**
  * Whether a delete set is well formed: per client, ranges strictly increasing
- * and not overlapping, every range ending at or before MAX_CLOCK, and at most
- * MAX_DELETE_RANGES ranges in all. Overlapping ranges cost ranges × structs
- * to apply.
+ * and not overlapping, and every range ending at or before MAX_CLOCK.
+ * Overlapping ranges cost ranges × structs to apply. The number of ranges is
+ * not capped (D-031 item 1): a reconnecting tab's diff carries the whole
+ * document's delete set (D-033).
  */
 function deleteSetOk(ds: DeleteSet): boolean {
-  let ranges = 0;
   for (const items of ds.clients.values()) {
-    ranges += items.length;
-    if (ranges > MAX_DELETE_RANGES) return false;
     let end = 0;
     for (const { clock, len } of items) {
       if (clock < end) return false;

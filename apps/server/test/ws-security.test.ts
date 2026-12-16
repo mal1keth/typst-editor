@@ -453,3 +453,52 @@ describe("D-030 attacks", () => {
     });
   });
 });
+
+// ── Delete-set false positive (D-031 item 1, kept by D-033) ──────────────────────────────────────────
+
+describe("D-031 false positive (D-033)", () => {
+  /** Deleted ranges in the document's delete set, over all clients. */
+  function deletedRanges(doc: Y.Doc): number {
+    let n = 0;
+    for (const items of Y.decodeUpdate(Y.encodeStateAsUpdate(doc)).ds.clients.values()) n += items.length;
+    return n;
+  }
+
+  it("false positive: an offline tab's reconnect diff on a doc with > 100k deleted ranges is accepted and acknowledged", async () => {
+    const N = 240_000;
+    const projectId = await createProject(ownerId, { [FILE]: "ab".repeat(N / 2) });
+    const link = await createShareLink(projectId, ownerId, { permission: "write" });
+    const r = await startServer({ saveMs: 200, gcMs: SLOW.gcMs });
+    // A share-link writer deletes every other character of the file, in
+    // updates of 40k ranges each (each under the old 100k cap). Built by hand:
+    // a Yjs transaction of 40k deletes takes a minute on the client.
+    const a = openRaw(r, projectId, { session: "tab-a-012345678", shareToken: link });
+    const adoc = docOf(await nth(a, "sync", 1, 10_000));
+    const [fileClient] = [...adoc.store.clients.keys()];
+    for (let batch = 0; batch < 3; batch++) {
+      const ranges: number[] = [];
+      for (let k = batch * 40_000; k < (batch + 1) * 40_000; k++) ranges.push(...varUint(2 * k + 1), ...varUint(1));
+      sendUpdate(a, [...varUint(0), ...varUint(1), ...varUint(fileClient), ...varUint(40_000), ...ranges], batch + 1);
+    }
+    await until(() => ofType(a, "saved").some((m) => m.seq === 3), "A's deletes saved", 30_000);
+    const serverDoc = r.yjs._docForTests(projectId, FILE)!;
+    expect(deletedRanges(serverDoc)).toBeGreaterThan(100_000);
+
+    // The owner's tab syncs, loses its socket, types, and reconnects on the
+    // same lineage: it sends everything the server's state vector lacks.
+    const b = openRaw(r, projectId, { session: "tab-b-012345678" });
+    const bdoc = docOf(await nth(b, "sync", 1, 10_000));
+    const serverSv = Y.encodeStateVector(bdoc);
+    b.ws.close();
+    await b.closed;
+    bdoc.getText("content").insert(0, "x");
+    const b2 = openRaw(r, projectId, { session: "tab-b-012345678" });
+    await nth(b2, "sync", 1, 10_000);
+    sendUpdate(b2, Y.encodeStateAsUpdate(bdoc, serverSv), 1);
+    expect(await Promise.race([
+      until(() => ofType(b2, "saved").some((m) => m.seq === 1), "B's diff saved", 10_000).then(() => "saved"),
+      b2.closed.then((c) => `closed ${c.code} ${c.reason}`),
+    ])).toBe("saved");
+    expect(serverDoc.getText("content").toString().startsWith("xa")).toBe(true);
+  }, 60_000);
+});

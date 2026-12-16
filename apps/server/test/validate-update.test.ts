@@ -1,11 +1,11 @@
 // checkUpdate's D-030 rules, one by one (accept and refuse): Skip structs,
-// clock bounds, struct clients, GC lengths and delete sets.
+// clock bounds, struct clients, GC lengths and delete sets (D-031: no cap on
+// the number of deleted ranges).
 import { describe, it, expect } from "vitest";
 import * as Y from "yjs";
 import {
   checkUpdate,
   MAX_CLOCK,
-  MAX_DELETE_RANGES,
   MAX_GC_LENGTH,
   MAX_STRUCT_CLIENTS,
 } from "../src/ws/validate-update.js";
@@ -166,10 +166,8 @@ describe("delete sets", () => {
     expect(checkUpdate(ds([[0, 2 ** 56]]), opts)).toEqual(UNREADABLE);
   });
   const spread = (n: number): Array<[number, number]> => Array.from({ length: n }, (_, i) => [2 * i, 1]);
-  it(`accepts ${MAX_DELETE_RANGES} ranges and refuses one more, over all clients`, () => {
-    expect(checkUpdate(ds(spread(MAX_DELETE_RANGES)), opts).ok).toBe(true);
-    const half = MAX_DELETE_RANGES / 2;
-    expect(checkUpdate(update([], [[3, spread(half)], [4, spread(half + 1)]]), opts)).toEqual(UNREADABLE);
+  it("accepts 200,000 sorted ranges over two clients (no cap on the count, D-031 item 1)", () => {
+    expect(checkUpdate(update([], [[3, spread(100_000)], [4, spread(100_000)]]), opts)).toEqual({ ok: true, claims: [] });
   });
   it("refuses a delete set cut short", () => {
     const u = ds([[0, 1], [2, 1]]);
