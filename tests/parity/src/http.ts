@@ -58,13 +58,22 @@ export function request(
   if (payload && !hasLength) headers["content-length"] = String(payload.length);
 
   return new Promise<Res>((resolve, reject) => {
+    let settled = false;
+    let gotResponse = false;
+    let broken = false;
+    let pending: NodeJS.Timeout | undefined;
+    const done = (fn: () => void) => {
+      if (settled) return;
+      settled = true;
+      if (pending) clearTimeout(pending);
+      fn();
+    };
     const req = http.request(
       { host: "127.0.0.1", port: server.port, method, path, headers },
       (res) => {
+        gotResponse = true;
         const chunks: Buffer[] = [];
-        res.on("data", (c: Buffer) => chunks.push(c));
-        res.on("error", reject);
-        res.on("end", () => {
+        const finish = () => {
           const body = Buffer.concat(chunks);
           const out: Record<string, string> = {};
           let setCookies: string[] = [];
@@ -78,24 +87,48 @@ export function request(
             }
           }
           const text = body.toString("utf-8");
-          resolve({
-            status: res.statusCode ?? 0,
-            headers: out,
-            setCookies,
-            body,
-            text,
-            json<T = unknown>(): T {
-              try {
-                return JSON.parse(text) as T;
-              } catch {
-                throw new Error(`Response body is not JSON: ${text}`);
-              }
-            },
-          });
+          done(() =>
+            resolve({
+              status: res.statusCode ?? 0,
+              headers: out,
+              setCookies,
+              body,
+              text,
+              json<T = unknown>(): T {
+                try {
+                  return JSON.parse(text) as T;
+                } catch {
+                  throw new Error(`Response body is not JSON: ${text}`);
+                }
+              },
+            }),
+          );
+        };
+        res.on("data", (c: Buffer) => chunks.push(c));
+        res.on("error", (err: NodeJS.ErrnoException) => {
+          // After a broken pipe the socket may close mid-body: keep what arrived.
+          if (broken || err.code === "ECONNRESET" || err.code === "EPIPE") finish();
+          else done(() => reject(err));
         });
+        res.on("aborted", () => {
+          if (broken) finish();
+        });
+        res.on("close", () => {
+          if (broken) finish();
+        });
+        res.on("end", finish);
       },
     );
-    req.on("error", reject);
+    req.on("error", (err: NodeJS.ErrnoException) => {
+      if (err.code === "EPIPE" || err.code === "ECONNRESET") {
+        broken = true;
+        if (gotResponse) return; // the response handler settles the promise
+        // Broken pipe while writing the body: give a response up to 1 s to show up.
+        pending ??= setTimeout(() => done(() => reject(err)), 1000);
+        return;
+      }
+      done(() => reject(err));
+    });
     if (payload) req.write(payload);
     req.end();
   });

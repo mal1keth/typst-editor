@@ -30,8 +30,7 @@ RUN cargo build --locked --release --manifest-path rust-server/Cargo.toml \
 # 0.7.0-rc2), so thumbnails match what users see in the editor. Static musl
 # build from the official GitHub release, checked against the sha256 digests
 # in the release metadata. When typst.ts moves, bump the version and both
-# digests together. CI reads these ARG lines: the docker-rust job checks the image's CLI version
-# against TYPST_VERSION here (the templates job reads the root Dockerfile's).
+# digests together. CI reads these ARG lines to install the same CLI.
 FROM node:22-slim AS typst-cli
 ARG TARGETARCH
 ARG TYPST_VERSION=0.14.2

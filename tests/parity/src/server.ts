@@ -85,9 +85,52 @@ function healthStatus(port: number): Promise<number> {
 
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
+/** Thrown by a start attempt whose server died on a port collision (retryable). */
+export class AddrInUseError extends Error {
+  constructor(
+    message: string,
+    readonly dataDir?: string,
+  ) {
+    super(message);
+  }
+}
+
+/**
+ * Runs `attempt(port)` with a harness-chosen port; retries (fresh port) only on AddrInUseError,
+ * up to `maxAttempts` attempts in total. Any other error propagates at once.
+ */
+export async function retryOnAddrInUse<T>(
+  attempt: (port: number, previous: AddrInUseError | undefined) => Promise<T>,
+  pickPort: () => Promise<number> = freePort,
+  maxAttempts = 3,
+): Promise<T> {
+  let previous: AddrInUseError | undefined;
+  for (let n = 1; ; n++) {
+    try {
+      return await attempt(await pickPort(), previous);
+    } catch (err) {
+      if (!(err instanceof AddrInUseError) || n >= maxAttempts) throw err;
+      previous = err;
+    }
+  }
+}
+
 export async function startServer(opts: StartOptions = {}): Promise<TestServer> {
+  // An explicit port is never retried.
+  if (opts.port !== undefined) return startOnce(opts, opts.port, false);
+  return retryOnAddrInUse((port, previous) =>
+    startOnce(
+      previous?.dataDir !== undefined && opts.dataDir === undefined
+        ? { ...opts, dataDir: previous.dataDir }
+        : opts,
+      port,
+      true,
+    ),
+  );
+}
+
+async function startOnce(opts: StartOptions, port: number, retryable: boolean): Promise<TestServer> {
   const target: Target = opts.target ?? TARGET;
-  const port = opts.port ?? (await freePort());
   const rootDir = mkdtempSync(join(tmpdir(), "parity-"));
   const sub = (name: string) => {
     const p = join(rootDir, name);
@@ -216,7 +259,12 @@ export async function startServer(opts: StartOptions = {}): Promise<TestServer> 
     const deadline = Date.now() + 30_000;
     const fail = async (why: string): Promise<never> => {
       await stop("SIGKILL").catch(() => undefined);
-      throw new Error(`${why}\n--- server output (last 2000 chars) ---\n${out.slice(-2000)}`);
+      const msg = `${why}\n--- server output (last 2000 chars) ---\n${out.slice(-2000)}`;
+      if (retryable && why.startsWith("Server exited") && /EADDRINUSE|Address already in use/i.test(out)) {
+        // Keep this attempt's root (it holds the data dir the retry reuses); stopAll removes it.
+        throw new AddrInUseError(msg, dataDir);
+      }
+      throw new Error(msg);
     };
     for (;;) {
       if (exitInfo) await fail("Server exited before becoming ready");

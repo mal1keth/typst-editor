@@ -1,5 +1,6 @@
 import { execFile, spawn } from "node:child_process";
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
+import net from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { promisify } from "node:util";
@@ -10,7 +11,7 @@ import { createProject, createUser, openDb, type Db } from "../../src/db.js";
 import { writeFakeTypst } from "../../src/fake-typst.js";
 import { startGithubMock } from "../../src/github-mock.js";
 import { cookies, request, type Res } from "../../src/http.js";
-import { startServer, stopAll, type TestServer } from "../../src/server.js";
+import { AddrInUseError, retryOnAddrInUse, startServer, stopAll, type TestServer } from "../../src/server.js";
 
 const execFileP = promisify(execFile);
 const PNG_SIG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
@@ -356,5 +357,92 @@ describe("lifecycle", () => {
     expect(second).toEqual(first);
     await stopAll();
     expect(existsSync(root)).toBe(false);
+  });
+});
+
+describe("harness robustness", () => {
+  it("an explicit port that is taken fails and is not retried", async () => {
+    const socks = new Set<net.Socket>();
+    const blocker = net.createServer((sk) => {
+      socks.add(sk);
+      sk.on("error", () => undefined);
+    });
+    await new Promise<void>((r) => blocker.listen(0, r)); // all interfaces, like the server
+    const port = (blocker.address() as net.AddressInfo).port;
+    try {
+      await expect(startServer({ port })).rejects.toThrow(/exited before becoming ready|did not become ready/);
+    } finally {
+      for (const sk of socks) sk.destroy();
+      await new Promise<void>((r) => blocker.close(() => r()));
+    }
+  });
+
+  it("retryOnAddrInUse retries a collision with a fresh port, up to 3 attempts", async () => {
+    const ports = [1, 2, 3, 4];
+    const seen: number[] = [];
+    const res = await retryOnAddrInUse(
+      async (port) => {
+        seen.push(port);
+        if (port < 3) throw new AddrInUseError("in use");
+        return port;
+      },
+      async () => ports.shift() as number,
+    );
+    expect(res).toBe(3);
+    expect(seen).toEqual([1, 2, 3]);
+
+    let calls = 0;
+    await expect(
+      retryOnAddrInUse(
+        async () => {
+          calls++;
+          throw new AddrInUseError("in use");
+        },
+        async () => 9,
+      ),
+    ).rejects.toBeInstanceOf(AddrInUseError);
+    expect(calls).toBe(3);
+  });
+
+  it("retryOnAddrInUse does not retry any other failure", async () => {
+    let calls = 0;
+    await expect(
+      retryOnAddrInUse(
+        async () => {
+          calls++;
+          throw new Error("boom");
+        },
+        async () => 9,
+      ),
+    ).rejects.toThrow("boom");
+    expect(calls).toBe(1);
+  });
+
+  it("request() resolves with a 413 sent before the socket is destroyed mid-body", async () => {
+    const raw = net.createServer((sock) => {
+      let buf = "";
+      sock.on("error", () => undefined);
+      sock.on("data", (d) => {
+        buf += d.toString("latin1");
+        if (!buf.includes("\r\n\r\n")) return;
+        const body = '{"error":"too large"}';
+        sock.write(
+          `HTTP/1.1 413 Payload Too Large\r\ncontent-type: application/json\r\ncontent-length: ${body.length}\r\nconnection: close\r\n\r\n${body}`,
+          () => setTimeout(() => sock.destroy(), 100),
+        );
+        sock.removeAllListeners("data");
+        sock.pause(); // stop reading, so the client stays blocked sending its 10 MiB
+      });
+    });
+    await new Promise<void>((r) => raw.listen(0, "127.0.0.1", r));
+    const port = (raw.address() as net.AddressInfo).port;
+    try {
+      const fake = { port } as unknown as TestServer;
+      const res = await request(fake, "POST", "/x", { body: Buffer.alloc(10 * 1024 * 1024, 97) });
+      expect(res.status).toBe(413);
+      expect(res.json()).toEqual({ error: "too large" });
+    } finally {
+      await new Promise<void>((r) => raw.close(() => r()));
+    }
   });
 });
