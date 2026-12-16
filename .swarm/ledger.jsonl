@@ -6,3 +6,4 @@
 {"review": "J-2", "lens": "cold-read", "model": "opus", "tokens": 198529, "findings": "3 important (char boundary, stale slot, build.sh add -N), 9 minor"}
 {"leaf": "J-5", "attempt": 1, "model": "sonnet", "status": "done", "tokens": 31598, "wave": 4}
 {"leaf": "J-4", "attempt": 1, "model": "sonnet", "status": "done", "tokens": 44255, "wave": 5, "note": "wasm not byte-reproducible across builds"}
+{"leaf": "J-6", "attempt": 1, "model": "sonnet", "status": "done", "tokens": 44215, "wave": 6}
