@@ -4,6 +4,9 @@ import { EditorView } from "@codemirror/view";
 import { bindEditor, isLocalUpdate, notePresyncSave, type EditorBinding } from "@/lib/collaboration/editor-binding";
 import { textSource, type CollabState } from "@/lib/collaboration/yjs-setup";
 import { editorExtensions } from "./editorExtensions";
+import { jumpHighlight, setJumpLine } from "./jumpHighlight";
+import { jumpAnnotation } from "@/lib/jump";
+import { mapOffset } from "@/lib/textMap";
 
 export interface EditorHandle {
   /** The editor's text was just sent in an HTTP save before the collaboration's first sync. */
@@ -20,6 +23,9 @@ interface EditorPanelProps {
   readOnly?: boolean;
   collab?: CollabState | null;
   handleRef?: RefObject<EditorHandle | null>;
+  /** Move the cursor to this offset of the text the preview was compiled from. */
+  jumpTo?: { offset: number; compiledText: string; seq: number } | null;
+  onJumpApplied?: (seq: number) => void;
 }
 
 // React.memo prevents this component from re-rendering when parent state
@@ -27,7 +33,7 @@ interface EditorPanelProps {
 // when initialContent, onChange identity or collab changes. Since onChange uses the
 // onChangeRef pattern, it stays stable — so the editor is fully isolated
 // from compilation/preview updates.
-export const EditorPanel = memo(function EditorPanel({ initialContent, onChange, onSyncLost, onUnmergedEdits, readOnly = false, collab, handleRef }: EditorPanelProps) {
+export const EditorPanel = memo(function EditorPanel({ initialContent, onChange, onSyncLost, onUnmergedEdits, readOnly = false, collab, handleRef, jumpTo, onJumpApplied }: EditorPanelProps) {
   const containerRef = useRef<HTMLDivElement>(null);
   const viewRef = useRef<EditorView | null>(null);
   const bindingRef = useRef<EditorBinding | null>(null);
@@ -35,6 +41,8 @@ export const EditorPanel = memo(function EditorPanel({ initialContent, onChange,
   onChangeRef.current = onChange;
   const onSyncLostRef = useRef(onSyncLost);
   onSyncLostRef.current = onSyncLost;
+  const onJumpAppliedRef = useRef(onJumpApplied);
+  onJumpAppliedRef.current = onJumpApplied;
   const onUnmergedRef = useRef(onUnmergedEdits);
   onUnmergedRef.current = onUnmergedEdits;
 
@@ -43,12 +51,15 @@ export const EditorPanel = memo(function EditorPanel({ initialContent, onChange,
 
     const state = EditorState.create({
       doc: initialContent,
-      extensions: editorExtensions({
-        readOnly,
-        onUpdate: (u) => {
-          if (u.docChanged) onChangeRef.current(u.state.doc.toString(), isLocalUpdate(u));
-        },
-      }),
+      extensions: [
+        editorExtensions({
+          readOnly,
+          onUpdate: (u) => {
+            if (u.docChanged) onChangeRef.current(u.state.doc.toString(), isLocalUpdate(u));
+          },
+        }),
+        jumpHighlight(),
+      ],
     });
 
     const view = new EditorView({
@@ -87,6 +98,44 @@ export const EditorPanel = memo(function EditorPanel({ initialContent, onChange,
       if (bindingRef.current === binding) bindingRef.current = null;
     };
   }, [collab]);
+
+  // Declared after the binding effect so its own sync transaction runs first.
+  useEffect(() => {
+    const view = viewRef.current;
+    if (!view || !jumpTo) return;
+    let cancelled = false;
+    let unsubscribe: (() => void) | null = null;
+    const apply = () => {
+      if (cancelled || viewRef.current !== view) return;
+      const pos = mapOffset(jumpTo.compiledText, view.state.doc.toString(), jumpTo.offset);
+      view.dispatch({
+        selection: { anchor: pos },
+        effects: [EditorView.scrollIntoView(pos, { y: "center" }), setJumpLine.of(pos)],
+        annotations: jumpAnnotation.of(true),
+      });
+      view.focus();
+      onJumpAppliedRef.current?.(jumpTo.seq);
+    };
+    if (!collab) {
+      apply();
+    } else {
+      const src = textSource(collab);
+      if (src.synced()) {
+        apply();
+      } else {
+        unsubscribe = src.onSync(() => {
+          if (!src.synced()) return;
+          unsubscribe?.();
+          unsubscribe = null;
+          queueMicrotask(apply);
+        });
+      }
+    }
+    return () => {
+      cancelled = true;
+      unsubscribe?.();
+    };
+  }, [jumpTo, collab]);
 
   return <div ref={containerRef} className="h-full w-full bg-surface" />;
 });

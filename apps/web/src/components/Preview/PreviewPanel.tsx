@@ -4,6 +4,7 @@ import type { PageInfo } from "@myriaddreamin/typst.ts/dist/esm/internal.types.m
 import { perf, type PerfSpan } from "@/lib/perf";
 import type { RenderDoc } from "@/lib/render-doc";
 import { cacheByteCap, runEviction, scaleFor, shouldAttach, staleToClear } from "@/lib/page-cache";
+import { clientToPagePoint, type PagePoint } from "./previewPoint";
 import { clampZoom, gestureZoom, pointToKeep, scrollToKeep, stepZoomPreset, wheelDeltaPixels, wheelZoomFactor, type KeptPoint } from "./zoom";
 
 interface PreviewPanelProps {
@@ -11,6 +12,8 @@ interface PreviewPanelProps {
   compiling: boolean;
   pages: PageInfo[];
   doc: RenderDoc | null;
+  /** A plain click on a page (Typst pt from the page's top-left). */
+  onPageClick?: (p: PagePoint) => void;
 }
 
 const PIXEL_PER_PT = 2;
@@ -32,10 +35,12 @@ export const PreviewPanel = memo(function PreviewPanel({
   compiling,
   pages,
   doc,
+  onPageClick,
 }: PreviewPanelProps) {
   const sectionRef = useRef<HTMLElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
   const [zoom, setZoom] = useState(1);
+  const downRef = useRef<{ x: number; y: number } | null>(null);
   const [containerWidth, setContainerWidth] = useState(0);
   const [activePageIndex, setActivePageIndex] = useState(0);
   // Latest width, read when a draw attaches (the width may change while it renders).
@@ -583,7 +588,31 @@ export const PreviewPanel = memo(function PreviewPanel({
       )}
 
       {/* Scrollable content */}
-      <div ref={scrollRef} tabIndex={0} className="h-full w-full overflow-auto bg-well focus-visible:outline-offset-[-2px]">
+      <div
+        ref={scrollRef}
+        tabIndex={0}
+        className="h-full w-full overflow-auto bg-well focus-visible:outline-offset-[-2px]"
+        onPointerDown={onPageClick ? (e) => { downRef.current = { x: e.clientX, y: e.clientY }; } : undefined}
+        onClick={onPageClick ? (e) => {
+          const down = downRef.current;
+          const el = scrollRef.current;
+          if (!down || !el || e.button !== 0 || e.ctrlKey || e.metaKey || e.altKey || e.shiftKey) return;
+          if (Math.hypot(e.clientX - down.x, e.clientY - down.y) > 4) return;
+          const sel = window.getSelection();
+          if (sel && !sel.isCollapsed) return;
+          const rect = el.getBoundingClientRect();
+          const pt = clientToPagePoint({
+            clientX: e.clientX, clientY: e.clientY,
+            rectLeft: rect.left, rectTop: rect.top,
+            clientLeft: el.clientLeft, clientTop: el.clientTop,
+            clientWidth: el.clientWidth, clientHeight: el.clientHeight,
+            scrollLeft: el.scrollLeft, scrollTop: el.scrollTop,
+            zoom: zoomRef.current,
+            pages, layout: pageLayout, padding: PADDING, containerWidth, pixelPerPt: PIXEL_PER_PT,
+          });
+          if (pt) onPageClick(pt);
+        } : undefined}
+      >
       {pages.length > 0 && containerWidth > 0 && (
         <div style={{ zoom: zoom !== 1 ? zoom : undefined, padding: PADDING, minHeight: totalHeight }}>
           {pages.map((page, i) => {
