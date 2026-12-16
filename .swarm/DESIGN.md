@@ -145,3 +145,46 @@ Decision: `node --test <dir>/` fails on Node 23.8 (treated as one module). Every
 `node --test wasm/typst-ts-compiler/test/*.test.mjs` instead. Review and verification passes run as
 Opus subagents (owner's rule, 2026-12-16); code comes from Sonnet workers; Fable only for visual design.
 Applies to: all leaves
+
+## D-008: How the patched compiler ships (owner's choice, 2026-12-16: CI release asset)
+Decision: A GitHub Actions workflow builds the wasm from `wasm/typst-ts-compiler/` (only when that
+directory changes, or on manual dispatch) and attaches it to a GitHub release on
+mal1keth/typst-editor tagged `typst-ts-compiler-<first 12 hex of patchSha256>`, as one tarball of
+`wasm/dist/typst-ts-web-compiler/` plus its sha256. A committed pin file names the URL and sha256;
+a fetch script downloads and verifies it into `wasm/dist/typst-ts-web-compiler/`. Docker, CI and local
+dev use the fetch script; `build.sh` stays the from-source path. Nothing large enters git.
+Pushing branches, creating releases and opening PRs still need the owner's go-ahead.
+Exact file names and the workflow are decided when that leaf is planned.
+Applies to: later shipping leaf
+
+## D-009: Hardening the jump API (supersedes D-003's parameter types)
+Supersedes: D-003 (signatures only; return shapes unchanged)
+Decision:
+1. Signatures: `jump_from_click(&self, page: f64, x: f64, y: f64)` and
+   `jump_from_cursor(&self, path: String, utf16_offset: f64)`. A `page` or `utf16_offset` that is not
+   finite, negative, or not an integer → `undefined` (click) / `[]` (cursor). (The wasm-bindgen glue
+   would silently turn NaN/undefined into 0 for `u32`.)
+2. Every byte offset from typst-ide is floored to a char boundary of the source text before any
+   conversion (`while !text.is_char_boundary(b) { b -= 1 }`, after clamping to `text.len()`).
+   typst-ide can return mid-character bytes (text transforms such as `upper` change byte lengths).
+   The result must always satisfy: `offset` == UTF-16 offset of (`line`, `column`) in the file.
+3. If `world.source(id)` fails for a `Jump::File`, return `undefined` (never a 0/0/0 result).
+4. A `Jump::Position` whose page is not in the document → `undefined`.
+5. The jump methods clone the `Arc`s out of the slot and drop the `RefCell` borrow before calling
+   into typst-ide (a JS callback re-entering a compile must not hit a BorrowMutError).
+6. Documented contract (doc comments on both methods): the state is the last successful paged
+   compile of ANY kind (vector, incremental, PDF, query); paths are root-relative and assume the
+   compile root `/`; callers pass only known project paths (FileId interning is never freed).
+Applies to: J-4, J-5, later app leaves
+
+## D-010: The app maps positions between the editor and the compiled text (no Rust change)
+Decision: The worker keeps, for the jump state, a copy of the exact text of every source as of the
+last successful compile (any format; it mirrors what it fed `addSource`). A jump request carries the
+editor's current text of the file involved; the worker maps offsets between the compiled text and the
+current text with a common-prefix/common-suffix diff (positions before the changed region map 1:1,
+after it shift by the length delta, inside it clamp to the region's start). Cursor→preview and
+preview→cursor both go through this mapping. Only project file paths are ever passed to
+`jump_from_cursor`.
+Why: the cold-read review showed edits made while compiles fail would otherwise land offsets in the
+wrong text; the worker already knows exactly what it compiled.
+Applies to: later app leaves

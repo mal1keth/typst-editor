@@ -5,3 +5,10 @@
 - typst.ts `renderSvg` renders ALL pages (its `window` option is ignored); pages are `<g class="typst-page" transform="translate(0, Y)">`, stacked with no gap.
 - Noto Sans draws one glyph per character; Libertinus (typst.ts default) uses ligatures (ffi = 1 glyph) and typst.ts emits no data-liga-len.
 - The stock compiler's `get_ast` panics the wasm on a path the VFS can't read; never probe unknown paths.
+- `node --test <dir>/` fails on Node 23.8: always `node --test wasm/typst-ts-compiler/test/*.test.mjs`.
+- Cold release build of the compiler ≈ 21 min; incremental rebuild ≈ 45 s. Iterate with `cargo check` under heavy.sh: `bash .swarm/heavy.sh bash -c 'cd $HOME/.cache/typst-editor/typst.ts-af2047e && CARGO_TARGET_DIR=$HOME/.cache/typst-editor/typst.ts-af2047e/target cargo check -p typst-ts-web-compiler --target wasm32-unknown-unknown --no-default-features --features web,misc 2>&1 | tail -40'`.
+- typst.ts project FileIds carry the synthetic package `@ws/p0:0.0.0` (namespace `ws`); report it as null.
+- reflexo_typst::typst doesn't re-export layout/text/World; import from the `typst` crate directly.
+- typst-ide's text hit box is [baseline − font size, baseline]; Typst's default top edge is cap-height, so the first line's baseline sits ~0.7 em below the margin.
+- Typst gives text displayed from a value (`#x`, `#c.name`) the span of that expression; only literal text/strings in markup map to themselves (D-005).
+- The built package from J-2 is at /Users/z/prog/typst-editor/.claude/worktrees/agent-afeca0d81cc088992/wasm/dist/typst-ts-web-compiler (gitignored).

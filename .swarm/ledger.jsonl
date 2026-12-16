@@ -1,2 +1,6 @@
 {"leaf": "J-1", "attempt": 1, "model": "sonnet", "status": "done", "tokens": 88862, "wave": 1}
 {"leaf": "J-2", "attempt": 1, "model": "sonnet", "status": "blocked", "tokens": 126700, "wave": 2, "note": "blocked on J-1 tests 2 and 4 (planner error, D-005)"}
+{"leaf": "J-3", "attempt": 1, "model": "sonnet", "status": "done", "tokens": 73491, "wave": 3}
+{"review": "J-2", "lens": "evidence", "model": "opus", "tokens": 103449, "verdict": "verified"}
+{"review": "J-2", "lens": "spec", "model": "opus", "tokens": 118625, "verdict": "pass"}
+{"review": "J-2", "lens": "cold-read", "model": "opus", "tokens": 198529, "findings": "3 important (char boundary, stale slot, build.sh add -N), 9 minor"}

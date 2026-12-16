@@ -87,6 +87,63 @@
       ],
       "acceptance": "JUMP_COMPILER_PKG=$J2_DIST node --test wasm/typst-ts-compiler/test/*.test.mjs",
       "spec": "SEE .swarm/specs/J-3.md"
+    },
+    {
+      "id": "J-5",
+      "title": "Extend the frozen jump suite: offset consistency, char boundaries, input validation; fix run duplication",
+      "kind": "check",
+      "tier": "std",
+      "risk": "high",
+      "owns": [
+        "wasm/typst-ts-compiler/test/"
+      ],
+      "reads": [
+        "wasm/typst-ts-compiler/test/jump.test.mjs",
+        "wasm/typst-ts-compiler/test/lib/svg-runs.mjs",
+        "wasm/typst-ts-compiler/test/svg-runs.test.mjs",
+        "wasm/typst-ts-compiler/test/lib/load.mjs"
+      ],
+      "decisions": [
+        "D-004",
+        "D-005",
+        "D-007",
+        "D-009"
+      ],
+      "depends_on": [
+        "J-3"
+      ],
+      "acceptance": "SEE .swarm/specs/J-5.md (Done when)",
+      "spec": "SEE .swarm/specs/J-5.md"
+    },
+    {
+      "id": "J-4",
+      "title": "Harden jump.rs per D-009; fix build.sh and README per review",
+      "kind": "fix",
+      "tier": "std",
+      "risk": "high",
+      "owns": [
+        "wasm/typst-ts-compiler/jump.patch",
+        "wasm/typst-ts-compiler/build.sh",
+        "wasm/typst-ts-compiler/README.md",
+        "wasm/typst-ts-compiler/smoke.mjs"
+      ],
+      "reads": [
+        "$HOME/.cache/typst-editor/typst.ts-af2047e/packages/compiler/src/jump.rs",
+        "wasm/typst-ts-compiler/build.sh",
+        "wasm/typst-ts-compiler/README.md"
+      ],
+      "decisions": [
+        "D-001",
+        "D-002",
+        "D-003",
+        "D-006",
+        "D-009"
+      ],
+      "depends_on": [
+        "J-5"
+      ],
+      "acceptance": "bash .swarm/heavy.sh bash wasm/typst-ts-compiler/build.sh && node wasm/typst-ts-compiler/smoke.mjs && node --test wasm/typst-ts-compiler/test/*.test.mjs",
+      "spec": "SEE .swarm/specs/J-4.md"
     }
   ]
 }
