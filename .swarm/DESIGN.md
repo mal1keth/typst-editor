@@ -693,3 +693,10 @@ setState updater.
   - The visible "Text colour" caption gets `aria-hidden="true"`.
 - The @ menu's empty-state hint gets an id, and the menu element points at it with `aria-describedby`.
 Applies to: U-12
+
+## D-032: Menu panel width does not depend on its position
+Decision: the format bar's menu panel gets the Tailwind class `w-max` and the inline style
+`maxWidth: "calc(100vw - 16px)"`. Its existing min-w and max-w classes stay. Its width is then its content
+width, and moving it does not change it, so D-031(d)'s clamp leaves the 8 px margin. Observed before this:
+a 375 px phone, the @ menu at the end of the bar, right gap 0.
+Applies to: U-13

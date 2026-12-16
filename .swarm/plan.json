@@ -465,6 +465,28 @@
       "spec": "Outcome: the format bar's menus follow D-031 for focus, keyboard and placement; the look (D-023) and commands are unchanged.\nBehaviour: implement D-031 (a) to (f) exactly. Keep the portal, roles, roving tabindex and class strings as they are except where D-031 requires a change. Use a layout effect for measuring; do focus in handlers/effects only.\nOut of scope: formatCommands.ts (another leaf is changing it right now; do not touch it), EditorPanel, keymap, styles.\nDone when: acceptance passes. In the report, list each D-031 point and where it is implemented, and anything you could not check without a browser."
     },
     {
+      "id": "U-13",
+      "title": "Menu width independent of position",
+      "kind": "fix",
+      "tier": "lite",
+      "risk": "normal",
+      "owns": [
+        "apps/web/src/components/Editor/FormatBar.tsx"
+      ],
+      "reads": [
+        "apps/web/src/components/Editor/FormatBar.tsx"
+      ],
+      "decisions": [
+        "D-031",
+        "D-032"
+      ],
+      "depends_on": [
+        "U-12"
+      ],
+      "acceptance": "cd apps/web && bash -c 'set -o pipefail; pnpm exec tsc --noEmit && pnpm exec eslint src/components/Editor/FormatBar.tsx && grep -q \"w-max\" src/components/Editor/FormatBar.tsx && grep -q \"100vw - 16px\" src/components/Editor/FormatBar.tsx && echo ok'",
+      "spec": "Outcome: the menu panel in FormatBar.tsx has the class w-max and the inline style maxWidth \"calc(100vw - 16px)\" (D-032), merged into the panel's existing className and style. Nothing else changes.\nOut of scope: everything else.\nDone when: acceptance passes."
+    },
+    {
       "id": "T-11",
       "title": "Template: Resume",
       "kind": "impl",
