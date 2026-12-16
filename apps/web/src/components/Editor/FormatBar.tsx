@@ -402,9 +402,17 @@ export function FormatBar({ getView }: { getView: () => EditorView | null }) {
         {menu.labels.length === 0 ? (
           <>
             <p id={hintId} className="max-w-60 px-2.5 py-1.5 text-[13px] leading-5 text-subtle">
-              No labels in this file yet. Add one after a heading:
+              No labels in this file yet. Label a figure, then pick it here:
             </p>
-            <p className="px-2.5 pb-1.5 font-mono text-[13px] leading-5 text-muted">= Intro &lt;intro&gt;</p>
+            <p className="px-2.5 pb-1.5 font-mono text-[13px] leading-5 text-muted">
+              #figure(rect(), caption: [A box]) &lt;box&gt;
+            </p>
+            <p className="max-w-60 px-2.5 py-1.5 text-[13px] leading-5 text-subtle">
+              Headings need numbering before you can reference them:
+            </p>
+            <p className="px-2.5 pb-1.5 font-mono text-[13px] leading-5 text-muted">
+              {'#set heading(numbering: "1.")'}
+            </p>
           </>
         ) : (
           menu.labels.map((l) => (

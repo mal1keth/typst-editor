@@ -125,7 +125,7 @@ describe("toggleMarkup via bold and italic", () => {
   });
 
   it("wraps a lone marker instead of unwrapping it (1b length guard)", () => {
-    expect(run(bold, "‹*›")).toBe("*‹*›*");
+    expect(run(bold, "‹*›")).toBeNull();
   });
 
   it("wraps with underscores for italic", () => {
@@ -560,8 +560,10 @@ describe("D-033 wrapping never produces broken markup", () => {
   });
 
   it("(b)1 an odd count of * refuses the range", () => {
-    expect(run(bold, "a ‹b*c› d")).toBeNull();
-    expect(run(underline, "a ‹b*c› d")).not.toBeNull();
+    expect(run(bold, "a ‹b *c› d")).toBeNull();
+    expect(run(underline, "a ‹b *c› d")).toBeNull();
+    expect(run(bold, "a ‹b*c› d")).toBe("a #strong[‹b*c›] d");
+    expect(run(underline, "a ‹b*c› d")).toBe("a #underline[‹b*c›] d");
   });
 
   it("(b)1 an odd count of $ or ` refuses the range", () => {
@@ -595,6 +597,11 @@ describe("D-033 wrapping never produces broken markup", () => {
     expect(run(bold, "‹b›* a")).toBeNull();
     expect(run(math, "$‹a›")).toBeNull();
     expect(run(math, "$(a)$‹ and ›$(b)$")).toBeNull();
+  });
+
+  it("D-037 underline refuses a free * and allows a word-internal *", () => {
+    expect(run(underline, "a ‹b *c› d")).toBeNull();
+    expect(run(underline, "a ‹b*c› d")).toBe("a #underline[‹b*c›] d");
   });
 
   it("(b)4 does not apply to function wrappers", () => {
@@ -664,11 +671,11 @@ describe("D-033 wrapping never produces broken markup", () => {
   });
 
   it("(f) a refused range is left alone while others are wrapped", () => {
-    expect(run(bold, "‹a*b› ‹c›")).toBe("‹a*b› *‹c›*");
+    expect(run(bold, "‹a *b› ‹c›")).toBe("‹a *b› *‹c›*");
   });
 
   it("(f) the command returns null when every range is refused", () => {
-    expect(run(bold, "‹a*b› ‹c*d›")).toBeNull();
+    expect(run(bold, "‹a *b› ‹c *d›")).toBeNull();
   });
 
   it("examples: my_‹var›_name gives null for italic and bold", () => {
@@ -695,6 +702,10 @@ describe("D-034 reference insertion and no-op headings", () => {
 
   it("(a) the trailing-space rule still applies after @", () => {
     expect(run(ref("intro"), "@‸x")).toBe("@intro‸ x");
+  });
+
+  it("(a) insertReference(null) right after @ returns null", () => {
+    expect(run(ref(null), "@‸")).toBeNull();
   });
 
   it("(c) setHeading(0) on a plain line returns null", () => {
