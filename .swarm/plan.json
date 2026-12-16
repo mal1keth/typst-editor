@@ -22,7 +22,11 @@
         "apps/web/node_modules/@myriaddreamin/typst.ts/dist/esm/compiler.d.mts",
         "apps/web/node_modules/@myriaddreamin/typst-ts-web-compiler/pkg/wasm-pack-shim.mjs"
       ],
-      "decisions": ["D-001", "D-003", "D-004"],
+      "decisions": [
+        "D-001",
+        "D-003",
+        "D-004"
+      ],
       "depends_on": [],
       "acceptance": "bash -c 'set -e; for f in wasm/typst-ts-compiler/test/*.mjs wasm/typst-ts-compiler/test/lib/*.mjs; do node --check \"$f\"; done; node --test wasm/typst-ts-compiler/test/svg-runs.test.mjs; out=$(JUMP_COMPILER_PKG=apps/web/node_modules/@myriaddreamin/typst-ts-web-compiler node --test wasm/typst-ts-compiler/test/jump.test.mjs 2>&1) && { echo \"jump tests passed against the stock compiler: they do not bite\"; exit 1; }; echo \"$out\" | grep -q \"jump_from_click is not a function\"'",
       "spec": "SEE .swarm/specs/J-1.md"
@@ -46,9 +50,15 @@
         "$HOME/.cache/typst-editor/typst.ts-af2047e/packages/compiler/Cargo.toml",
         "$HOME/.cargo/git/checkouts/typst-a1cd3ade704ca26e/951788c/crates/typst-ide/src/jump.rs"
       ],
-      "decisions": ["D-001", "D-002", "D-003"],
-      "depends_on": [],
-      "acceptance": "bash .swarm/heavy.sh bash wasm/typst-ts-compiler/build.sh && node wasm/typst-ts-compiler/smoke.mjs",
+      "decisions": [
+        "D-001",
+        "D-002",
+        "D-003"
+      ],
+      "depends_on": [
+        "J-1"
+      ],
+      "acceptance": "bash .swarm/heavy.sh bash wasm/typst-ts-compiler/build.sh && node wasm/typst-ts-compiler/smoke.mjs && node --test wasm/typst-ts-compiler/test/",
       "spec": "SEE .swarm/specs/J-2.md"
     }
   ]
