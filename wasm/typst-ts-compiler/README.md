@@ -19,16 +19,26 @@ Output (`wasm/dist/` is git-ignored): `OUT_DIR/pkg/` (glue, `.d.ts`, `typst_ts_w
 (upstream commit, patch and wasm sha256, wasm size; no timestamps, so rebuilds are reproducible).
 Load it with typst.ts `init({ getWrapper, getModule })` pointing at `pkg/wasm-pack-shim.mjs` and the wasm.
 
-Check: `node wasm/typst-ts-compiler/smoke.mjs && node --test wasm/typst-ts-compiler/test/`.
+Check: `node wasm/typst-ts-compiler/smoke.mjs && node --test wasm/typst-ts-compiler/test/*.test.mjs` (the glob form; `node --test <dir>/` fails on Node 23.8).
 
 ## Regenerating the patch
 
-`build.sh` resets the checkout and re-applies the patch, so capture edits first:
+`build.sh` resets the checkout (`git reset`, `checkout`, `clean`), so any edit not captured into
+`jump.patch` is lost. Edit in the checkout, then capture:
 
-    git -C "$HOME/.cache/typst-editor/typst.ts-af2047e" diff > wasm/typst-ts-compiler/jump.patch
+    C="$HOME/.cache/typst-editor/typst.ts-af2047e"
+    git -C "$C" add -N packages/compiler/src/jump.rs   # only for a new file
+    git -C "$C" diff > wasm/typst-ts-compiler/jump.patch
+    git -C "$C" reset -q
 
-Only `packages/compiler/{Cargo.toml,src/lib.rs,src/jump.rs}` and `Cargo.lock` may change. New
-files must be `git add -N`'d in the checkout to appear in the diff.
+Only `packages/compiler/{Cargo.toml,src/lib.rs,src/jump.rs}` and `Cargo.lock` may change.
+
+## Contract caveats (D-009)
+
+The jump state is the last successful paged compile of any kind (vector, incremental, PDF, query), not
+necessarily the one the caller last displayed. Paths are root-relative and assume the compile root `/`.
+Callers must pass only known project paths: typst's FileId interning is never freed, so arbitrary
+paths leak. `page` and `utf16_offset` must be finite non-negative integers (else `undefined` / `[]`).
 
 ## Toolchain
 

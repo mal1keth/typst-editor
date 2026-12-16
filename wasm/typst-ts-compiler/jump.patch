@@ -24,10 +24,10 @@ index d26e794..6af2fa0 100644
  [dev-dependencies]
 diff --git a/packages/compiler/src/jump.rs b/packages/compiler/src/jump.rs
 new file mode 100644
-index 0000000..e148eec
+index 0000000..f5c4ca1
 --- /dev/null
 +++ b/packages/compiler/src/jump.rs
-@@ -0,0 +1,154 @@
+@@ -0,0 +1,179 @@
 +//! Source <-> preview jumps backed by `typst-ide`.
 +
 +use std::cell::RefCell;
@@ -47,6 +47,7 @@ index 0000000..e148eec
 +use crate::{BrowserCompilerFeat, TypstPagedDocument, WorldComputeGraph};
 +
 +/// The last successfully compiled paged document and the world it came from.
++#[derive(Clone)]
 +pub(crate) struct JumpState {
 +    pub graph: Arc<WorldComputeGraph<BrowserCompilerFeat>>,
 +    pub doc: Arc<TypstPagedDocument>,
@@ -90,23 +91,41 @@ index 0000000..e148eec
 +    let _ = js_sys::Reflect::set(obj, &JsValue::from_str(key), &value);
 +}
 +
-+pub(crate) fn click(state: &JumpState, page: u32, x: f64, y: f64) -> JsValue {
++/// Clamp `byte` to `text.len()`, then step back to a char boundary.
++fn floor_boundary(text: &str, byte: usize) -> usize {
++    let mut b = byte.min(text.len());
++    while b > 0 && !text.is_char_boundary(b) {
++        b -= 1;
++    }
++    b
++}
++
++pub(crate) fn click(
++    graph: &Arc<WorldComputeGraph<BrowserCompilerFeat>>,
++    doc: &Arc<TypstPagedDocument>,
++    page: usize,
++    x: f64,
++    y: f64,
++) -> JsValue {
 +    if !x.is_finite() || !y.is_finite() {
 +        return JsValue::UNDEFINED;
 +    }
-+    let Some(page) = state.doc.pages.get(page as usize) else {
++    let Some(page) = doc.pages.get(page) else {
 +        return JsValue::UNDEFINED;
 +    };
-+    let world: &dyn World = &state.graph.snap.world;
++    let world: &dyn World = &graph.snap.world;
 +    let view = IdeView(world);
 +    let point = Point::new(Abs::pt(x), Abs::pt(y));
-+    let Some(jump) = typst_ide::jump_from_click(&view, &state.doc, &page.frame, point) else {
++    let Some(jump) = typst_ide::jump_from_click(&view, doc, &page.frame, point) else {
 +        return JsValue::UNDEFINED;
 +    };
 +
 +    let obj = js_sys::Object::new();
 +    match jump {
 +        Jump::File(id, byte) => {
++            let Ok(source) = world.source(id) else {
++                return JsValue::UNDEFINED;
++            };
 +            set(&obj, "kind", JsValue::from_str("file"));
 +            let path = id
 +                .vpath()
@@ -121,18 +140,15 @@ index 0000000..e148eec
 +            };
 +            set(&obj, "package", package);
 +
-+            let (mut offset, mut line, mut column) = (0usize, 0usize, 0usize);
-+            if let Ok(source) = world.source(id) {
-+                let lines = source.lines();
-+                let byte = byte.min(lines.len_bytes());
-+                offset = lines.byte_to_utf16(byte).unwrap_or(0);
-+                line = lines.byte_to_line(byte).unwrap_or(0);
-+                let line_start = lines
-+                    .line_to_byte(line)
-+                    .and_then(|b| lines.byte_to_utf16(b))
-+                    .unwrap_or(0);
-+                column = offset.saturating_sub(line_start);
-+            }
++            let lines = source.lines();
++            let byte = floor_boundary(source.text(), byte);
++            let offset = lines.byte_to_utf16(byte).unwrap_or(0);
++            let line = lines.byte_to_line(byte).unwrap_or(0);
++            let line_start = lines
++                .line_to_byte(line)
++                .and_then(|b| lines.byte_to_utf16(b))
++                .unwrap_or(0);
++            let column = offset.saturating_sub(line_start);
 +            set(&obj, "offset", JsValue::from_f64(offset as f64));
 +            set(&obj, "line", JsValue::from_f64(line as f64));
 +            set(&obj, "column", JsValue::from_f64(column as f64));
@@ -142,12 +158,11 @@ index 0000000..e148eec
 +            set(&obj, "url", JsValue::from_str(url.as_str()));
 +        }
 +        Jump::Position(pos) => {
++            if pos.page.get() > doc.pages.len() {
++                return JsValue::UNDEFINED;
++            }
 +            set(&obj, "kind", JsValue::from_str("position"));
-+            set(
-+                &obj,
-+                "page",
-+                JsValue::from_f64((pos.page.get() - 1) as f64),
-+            );
++            set(&obj, "page", JsValue::from_f64((pos.page.get() - 1) as f64));
 +            set(&obj, "x", JsValue::from_f64(pos.point.x.to_pt()));
 +            set(&obj, "y", JsValue::from_f64(pos.point.y.to_pt()));
 +        }
@@ -155,21 +170,31 @@ index 0000000..e148eec
 +    obj.into()
 +}
 +
-+pub(crate) fn cursor(state: &JumpState, path: &str, utf16_offset: u32) -> JsValue {
++pub(crate) fn cursor(
++    graph: &Arc<WorldComputeGraph<BrowserCompilerFeat>>,
++    doc: &Arc<TypstPagedDocument>,
++    path: &str,
++    utf16_offset: usize,
++) -> JsValue {
 +    let out = js_sys::Array::new();
-+    let world: &dyn World = &state.graph.snap.world;
++    let world: &dyn World = &graph.snap.world;
 +    let path = path.strip_prefix('/').unwrap_or(path);
 +    // Project files live in the main file's synthetic workspace package.
-+    let package = world.main().package().filter(|p| p.namespace == "ws").cloned();
++    let package = world
++        .main()
++        .package()
++        .filter(|p| p.namespace == "ws")
++        .cloned();
 +    let id = FileId::new(package, VirtualPath::new(path));
 +    let Ok(source) = world.source(id) else {
 +        return out.into();
 +    };
 +    let lines = source.lines();
 +    let byte = lines
-+        .utf16_to_byte(utf16_offset as usize)
++        .utf16_to_byte(utf16_offset)
 +        .unwrap_or_else(|| lines.len_bytes());
-+    for pos in typst_ide::jump_from_cursor(&state.doc, &source, byte) {
++    let byte = floor_boundary(source.text(), byte);
++    for pos in typst_ide::jump_from_cursor(doc, &source, byte) {
 +        let obj = js_sys::Object::new();
 +        set(
 +            &obj,
@@ -183,7 +208,7 @@ index 0000000..e148eec
 +    out.into()
 +}
 diff --git a/packages/compiler/src/lib.rs b/packages/compiler/src/lib.rs
-index b2008d1..d1fb5d1 100644
+index b2008d1..fc15d38 100644
 --- a/packages/compiler/src/lib.rs
 +++ b/packages/compiler/src/lib.rs
 @@ -2,6 +2,7 @@ pub mod builder;
@@ -210,20 +235,49 @@ index b2008d1..d1fb5d1 100644
          })
      }
  }
-@@ -132,6 +135,20 @@ pub fn get_font_info(buffer: Uint8Array) -> JsValue {
+@@ -132,6 +135,49 @@ pub fn get_font_info(buffer: Uint8Array) -> JsValue {
  #[wasm_bindgen]
  #[allow(non_snake_case)]
  impl TypstCompiler {
-+    pub fn jump_from_click(&self, page: u32, x: f64, y: f64) -> Result<JsValue, JsValue> {
-+        Ok(match self.jump.borrow().as_ref() {
-+            Some(s) => jump::click(s, page, x, y),
++    /// Map a click on the preview to a source location (or URL / page position).
++    ///
++    /// `page` is the zero-based page index (must be a finite non-negative integer, otherwise
++    /// `undefined`); `x`/`y` are in points within that page. Returns `undefined` when nothing
++    /// is hit. The state is the last successful paged compile of ANY kind (vector, incremental,
++    /// PDF, query). Paths are root-relative and assume the compile root `/`; callers pass only
++    /// known project paths (FileId interning is never freed).
++    pub fn jump_from_click(&self, page: f64, x: f64, y: f64) -> Result<JsValue, JsValue> {
++        if !page.is_finite() || page < 0.0 || page.fract() != 0.0 {
++            return Ok(JsValue::UNDEFINED);
++        }
++        let state = self
++            .jump
++            .borrow()
++            .as_ref()
++            .map(|s| (s.graph.clone(), s.doc.clone()));
++        Ok(match state {
++            Some((graph, doc)) => jump::click(&graph, &doc, page as usize, x, y),
 +            None => JsValue::UNDEFINED,
 +        })
 +    }
 +
-+    pub fn jump_from_cursor(&self, path: String, utf16_offset: u32) -> Result<JsValue, JsValue> {
-+        Ok(match self.jump.borrow().as_ref() {
-+            Some(s) => jump::cursor(s, &path, utf16_offset),
++    /// Map a source cursor to preview positions (`[]` when none).
++    ///
++    /// `utf16_offset` must be a finite non-negative integer, otherwise `[]`. The state is the
++    /// last successful paged compile of ANY kind (vector, incremental, PDF, query). Paths are
++    /// root-relative and assume the compile root `/`; callers pass only known project paths
++    /// (FileId interning is never freed).
++    pub fn jump_from_cursor(&self, path: String, utf16_offset: f64) -> Result<JsValue, JsValue> {
++        if !utf16_offset.is_finite() || utf16_offset < 0.0 || utf16_offset.fract() != 0.0 {
++            return Ok(js_sys::Array::new().into());
++        }
++        let state = self
++            .jump
++            .borrow()
++            .as_ref()
++            .map(|s| (s.graph.clone(), s.doc.clone()));
++        Ok(match state {
++            Some((graph, doc)) => jump::cursor(&graph, &doc, &path, utf16_offset as usize),
 +            None => js_sys::Array::new().into(),
 +        })
 +    }
@@ -231,7 +285,7 @@ index b2008d1..d1fb5d1 100644
      pub fn reset(&mut self) -> Result<(), JsValue> {
          // reset the world caches
          self.verse.evict(30);
-@@ -321,6 +338,7 @@ impl TypstCompiler {
+@@ -321,6 +367,7 @@ impl TypstCompiler {
  
          Ok(TypstCompileWorld {
              graph: WorldComputeGraph::new(CompileSnapshot::from_world(world)),
@@ -239,7 +293,7 @@ index b2008d1..d1fb5d1 100644
          })
      }
  
-@@ -386,6 +404,7 @@ type HtmlCFlag = CFlag<reflexo_typst::TypstHtmlDocument>;
+@@ -386,6 +433,7 @@ type HtmlCFlag = CFlag<reflexo_typst::TypstHtmlDocument>;
  #[wasm_bindgen]
  pub struct TypstCompileWorld {
      graph: Arc<WorldComputeGraph<BrowserCompilerFeat>>,
@@ -247,7 +301,7 @@ index b2008d1..d1fb5d1 100644
  }
  
  #[wasm_bindgen]
-@@ -519,7 +538,14 @@ impl TypstCompileWorld {
+@@ -519,7 +567,14 @@ impl TypstCompileWorld {
      fn do_compile_paged(&mut self) -> Result<Option<Arc<TypstPagedDocument>>, JsValue> {
          let g = &self.graph;
          let _ = g.provide::<PagedCFlag>(Ok(FlagTask::flag(true)));
