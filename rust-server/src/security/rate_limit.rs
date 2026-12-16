@@ -162,7 +162,10 @@ pub fn client_ip(headers: &HeaderMap, peer: Option<SocketAddr>) -> String {
             return ip_bucket(real);
         }
     }
-    if let Some(xff) = header_text(headers, "x-forwarded-for") {
+    let lines: Vec<&str> =
+        headers.get_all("x-forwarded-for").iter().filter_map(|v| v.to_str().ok()).collect();
+    if !lines.is_empty() {
+        let xff = lines.join(", ");
         if let Some(last) = xff.split(',').map(js_trim).filter(|s| !s.is_empty()).next_back() {
             return ip_bucket(last);
         }
@@ -185,8 +188,25 @@ fn hit_rules(state: &AppState, checks: &[Check]) -> Result<(), AppError> {
         .map_err(|s| refuse(s, "Too many requests. Please try again later."))
 }
 
+const MAX_KEY_PART: usize = 128;
+
+/// The variable part of a key, bounded: over 128 bytes it becomes `#` + hex SHA-1.
+fn bounded_key_part(part: &str) -> String {
+    if part.len() <= MAX_KEY_PART {
+        return part.to_string();
+    }
+    use sha1::{Digest, Sha1};
+    let digest = Sha1::digest(part.as_bytes());
+    let mut out = String::with_capacity(41);
+    out.push('#');
+    for b in digest.iter() {
+        out.push_str(&format!("{b:02x}"));
+    }
+    out
+}
+
 fn ip_check(prefix: &str, headers: &HeaderMap, peer: Option<SocketAddr>, limit: u32, window_ms: u64) -> Check {
-    Check { key: format!("{prefix}:{}", client_ip(headers, peer)), limit, window_ms }
+    Check { key: format!("{prefix}:{}", bounded_key_part(&client_ip(headers, peer))), limit, window_ms }
 }
 
 pub fn login_limit(
@@ -200,7 +220,7 @@ pub fn login_limit(
         let email = js_to_lower(js_trim(email));
         if !email.is_empty() {
             checks.push(Check {
-                key: format!("login-email:{email}"),
+                key: format!("login-email:{}", bounded_key_part(&email)),
                 limit: LOGIN_EMAIL_LIMIT,
                 window_ms: LOGIN_WINDOW_MS,
             });
@@ -323,5 +343,39 @@ mod tests {
         assert_eq!(client_ip(&h, Some(peer)), "2.2.2.2");
         h.insert("x-real-ip", " 3.3.3.3 ".parse().unwrap());
         assert_eq!(client_ip(&h, Some(peer)), "3.3.3.3");
+    }
+
+    #[test]
+    fn client_ip_joins_all_forwarded_for_lines() {
+        let mut h = HeaderMap::new();
+        h.append("x-forwarded-for", "attacker".parse().unwrap());
+        h.append("x-forwarded-for", "1.2.3.4".parse().unwrap());
+        assert_eq!(client_ip(&h, None), "1.2.3.4");
+        let c = ip_check("register-ip", &h, None, 10, 1000);
+        assert_eq!(c.key, "register-ip:1.2.3.4");
+    }
+
+    #[test]
+    fn long_key_parts_are_hashed() {
+        let mut h = HeaderMap::new();
+        h.insert("x-real-ip", "1.2.3.4".parse().unwrap());
+        let long_a = format!("{}@x.com", "a".repeat(10 * 1024));
+        let long_b = format!("{}@x.com", "b".repeat(10 * 1024));
+        let key = |email: &str| {
+            let state_checks = vec![ip_check("login-ip", &h, None, 10, 1000)];
+            let _ = state_checks;
+            format!("login-email:{}", bounded_key_part(email))
+        };
+        let (ka, kb) = (key(&long_a), key(&long_b));
+        assert_ne!(ka, kb);
+        assert!(ka.len() <= 150 && kb.len() <= 150);
+        assert!(ka.starts_with("login-email:#"));
+        assert_eq!(key("bob@example.com"), "login-email:bob@example.com");
+        let exact = "e".repeat(128);
+        assert_eq!(bounded_key_part(&exact), exact);
+        assert_ne!(bounded_key_part(&"e".repeat(129)), "e".repeat(129));
+        let mut h2 = HeaderMap::new();
+        h2.insert("x-real-ip", "9".repeat(5000).parse().unwrap());
+        assert!(ip_check("register-ip", &h2, None, 10, 1000).key.len() <= 150);
     }
 }
