@@ -58,23 +58,28 @@ const SAVE_FAILED_REASON = "Could not save the file";
 const FILE_UNREADABLE_REASON = "File cannot be opened";
 /** Close reason when a socket's path is on disk but is not a regular file. */
 const NOT_A_FILE_REASON = "Not a file";
-/** Close reason when a socket's restores are refused too often (see maxRefusedRestores). */
-const TOO_MANY_REFUSALS_REASON = "Too many refused restores; reconnect";
+/** Close reason when a socket sends too many restores (see maxRefusedRestores). */
+const TOO_MANY_RESTORES_REASON = "Too many restores; reconnect";
+/** Close reason when an update refers to changes the server does not have. */
+const INCOMPLETE_UPDATE_REASON = "Update refers to changes the server does not have";
+/** Close reason when an update throws while it is applied. */
+const MALFORMED_UPDATE_REASON = "Update could not be read";
 /** Close reason when a socket has not read what it was sent (see maxSyncBufferedBytes). */
 const SEND_BUFFER_FULL_REASON = "Too much data waiting to be sent; reconnect";
 
 // ── Limits on full syncs ──────────────────────────────────────────────
 // A refused restore is answered with a sync: the whole document, in reply to
-// a message of a few bytes. These bound what one socket can make the server
-// build and queue that way. Changed only by tests.
+// a message of a few bytes, and an accepted one writes history entries. These
+// bound what one socket can make the server build, queue and record that way.
+// Changed only by tests.
 
-/** More refused restores than this within refusalWindowMs close the socket. */
+/** More restores (refused or accepted) than this within refusalWindowMs close the socket. */
 let maxRefusedRestores = 5;
 let refusalWindowMs = 10_000;
 /** A sync is not queued behind more than this many unsent bytes (8 MiB). */
 let maxSyncBufferedBytes = 8 * 1024 * 1024;
 
-/** Test-only: change the limits above (5 refusals in 10 s, and 8 MiB, by default). */
+/** Test-only: change the limits above (5 restores in 10 s, and 8 MiB, by default). */
 export function _setYjsLimitsForTests(limits: {
   refusedRestores?: number;
   refusalWindowMs?: number;
@@ -291,8 +296,9 @@ function sameStateVector(a: Map<number, number>, b: Map<number, number>): boolea
 
 /**
  * Whether every update applied to `doc` is in its text. Yjs holds back an
- * update whose dependencies have not arrived; its sender's changes are then
- * not in the text, so no save may acknowledge them.
+ * update whose dependencies have not arrived. Updates that are incomplete or
+ * cannot be read are refused at the door, so this is a
+ * defensive check: no save may acknowledge changes that are not in the text.
  */
 function fullyIntegrated(doc: Y.Doc): boolean {
   return doc.store.pendingStructs === null && doc.store.pendingDs === null;
@@ -507,7 +513,7 @@ function persistDoc(state: DocState) {
   notifyProjectChanged(state.projectId);
 }
 
-/** History summary of a restore that changed the text. */
+/** History summary of a restore that replaced text its tab had not seen. */
 const RESTORE_SUMMARY = "Offline edits restored over newer text";
 
 /**
@@ -515,11 +521,19 @@ const RESTORE_SUMMARY = "Offline edits restored over newer text";
  * `textBefore` to `textAfter`, before any save writes it, so the text it
  * replaced can be got back (a save would record nothing for an anonymous
  * writer, and fold the restore into other edits). First any edits since the
- * last save, attributed as persistDoc would; then the restore, by its sender,
- * in a group of its own. The next save's diff starts from the restored text.
+ * last save, attributed as persistDoc would; then the restore, by its sender.
+ * When it `replaced` unseen text it is labelled and in a group of its own;
+ * otherwise (a restart lost only the tab's own keystrokes) it is an ordinary
+ * edit. The next save's diff starts from the restored text.
  * Fire-and-forget, like persistDoc's; failures are logged.
  */
-function recordRestore(state: DocState, textBefore: string, textAfter: string, userInfo: WsUserInfo | null): void {
+function recordRestore(
+  state: DocState,
+  textBefore: string,
+  textAfter: string,
+  userInfo: WsUserInfo | null,
+  replaced: boolean,
+): void {
   const { projectId, filePath, previousContent } = state;
   const firstEditor = state.recentEditors.values().next().value;
   state.previousContent = textAfter;
@@ -548,12 +562,32 @@ function recordRestore(state: DocState, textBefore: string, textAfter: string, u
         projectId,
         userId: userInfo?.userId ?? null,
         source: "edit",
-        summary: RESTORE_SUMMARY,
-        newGroup: true,
+        ...(replaced ? { summary: RESTORE_SUMMARY, newGroup: true } : {}),
         files: change(textBefore, textAfter),
       }),
     )
     .catch(logFailure);
+}
+
+/**
+ * Saves every unsaved document of a project now. A push reads the files on
+ * disk, which lag the in-memory documents by the save delay.
+ */
+export function flushProjectDocs(projectId: string): void {
+  for (const state of docs.values()) {
+    if (state.projectId !== projectId || !state.dirty) continue;
+    if (state.saveTimer) {
+      clearTimeout(state.saveTimer);
+      state.saveTimer = null;
+    }
+    try {
+      persistDoc(state);
+    } catch (err) {
+      console.error(
+        `Yjs: flush of ${JSON.stringify(state.filePath)} in project ${projectId} failed (${errorCode(err)})`,
+      );
+    }
+  }
 }
 
 function scheduleGC(state: DocState) {
@@ -700,8 +734,8 @@ export function handleYjsConnection(
 
   const doc = state.doc;
 
-  /** When this socket's recent restores were refused (Date.now()), oldest first. */
-  const refusals: number[] = [];
+  /** When this socket's recent restores arrived (Date.now()), oldest first. */
+  const restores: number[] = [];
 
   /**
    * The document's whole state, and what this socket needs to know to use it.
@@ -729,6 +763,27 @@ export function handleYjsConnection(
         readOnly: permission === "read" || undefined,
       })
     );
+  }
+
+
+  /**
+   * Sends the part of an update that integrated to the other sockets on this
+   * file; one that has not read what it was sent is closed instead.
+   */
+  function broadcast(payload: string): void {
+    for (const conn of state.conns) {
+      if (conn === ws || conn.readyState !== 1) continue;
+      if (conn.bufferedAmount > maxSyncBufferedBytes) {
+        conn.close(WS_CLOSE_TRY_AGAIN_LATER, SEND_BUFFER_FULL_REASON);
+        continue;
+      }
+      conn.send(payload);
+    }
+  }
+
+  function broadcastUpdate(integrated: Uint8Array | null): void {
+    if (!integrated) return;
+    broadcast(JSON.stringify({ type: "update", data: Array.from(integrated) }));
   }
 
   sendSync();
@@ -759,6 +814,17 @@ export function handleYjsConnection(
         // the text, so it is refused and the client gets the current state
         // to restore onto instead.
         const restore = msg.base !== undefined;
+        if (restore) {
+          // Every restore counts, refused or accepted: each costs a full sync
+          // or history entries. An honest tab sends at most 3 per socket (it closes itself on its 3rd refusal).
+          const now = Date.now();
+          while (restores.length > 0 && restores[0] <= now - refusalWindowMs) restores.shift();
+          if (restores.length >= maxRefusedRestores) {
+            ws.close(WS_CLOSE_TRY_AGAIN_LATER, TOO_MANY_RESTORES_REASON);
+            return;
+          }
+          restores.push(now);
+        }
         if (
           restore &&
           !sameStateVector(
@@ -766,16 +832,6 @@ export function handleYjsConnection(
             Y.decodeStateVector(Y.encodeStateVector(doc)),
           )
         ) {
-          // Each refusal costs a full sync. An honest tab is refused only
-          // when another edit beats its restore, so one refused more often
-          // than that in a short time is closed instead.
-          const now = Date.now();
-          while (refusals.length > 0 && refusals[0] <= now - refusalWindowMs) refusals.shift();
-          if (refusals.length >= maxRefusedRestores) {
-            ws.close(WS_CLOSE_TRY_AGAIN_LATER, TOO_MANY_REFUSALS_REASON);
-            return;
-          }
-          refusals.push(now);
           sendSync();
           return;
         }
@@ -783,11 +839,48 @@ export function handleYjsConnection(
         const update = new Uint8Array(msg.data);
         const ytext = doc.getText("content");
         const textBefore = restore ? ytext.toString() : "";
-        Y.applyUpdate(doc, update);
+        // Capture what integrates: that, not the raw message, is relayed.
+        let integrated = null as Uint8Array | null;
+        const capture = (u: Uint8Array) => {
+          integrated = integrated ? Y.mergeUpdates([integrated, u]) : u;
+        };
+        doc.on("update", capture);
+        let threw = false;
+        try {
+          Y.applyUpdate(doc, update);
+        } catch {
+          threw = true;
+        } finally {
+          doc.off("update", capture);
+        }
+
+        // Refuse an update that cannot be read, or whose dependencies the
+        // server lacks: held back, it would block every later save
+        // acknowledgement and restore.
+        if (threw || !fullyIntegrated(doc)) {
+          doc.store.pendingStructs = null;
+          doc.store.pendingDs = null;
+          broadcastUpdate(integrated);
+          console.warn(
+            `Yjs: refused ${threw ? "a malformed update" : "an update with missing dependencies"} for ${JSON.stringify(filePath)} in project ${projectId}; closing the socket`,
+          );
+          ws.close(WS_CLOSE_POLICY_VIOLATION, threw ? MALFORMED_UPDATE_REASON : INCOMPLETE_UPDATE_REASON);
+          return;
+        }
+
         const textAfter = restore ? ytext.toString() : "";
+        // Whether the restore overwrote text its tab had not seen (someone
+        // else's change, a GitHub pull, an upload): text other than the
+        // disk's as the tab last knew it (`ref`). Not so after a restart
+        // that lost only the tab's last keystrokes: the server's text is
+        // then the last save the tab saw.
+        const replaced =
+          textBefore !== textAfter &&
+          textBefore !== "" &&
+          (typeof msg.ref !== "string" || textHash(textBefore) !== msg.ref);
         if (textBefore !== textAfter) {
           // A restore that changed the text: in history at once (see recordRestore).
-          recordRestore(state, textBefore, textAfter, userInfo);
+          recordRestore(state, textBefore, textAfter, userInfo, replaced);
         } else if (userInfo) {
           // Track who made this edit for history attribution
           state.recentEditors.set(userInfo.userId, userInfo);
@@ -805,36 +898,13 @@ export function handleYjsConnection(
           // once nothing is held back.
         }
 
-        // Broadcast to other clients on the same file
-        for (const conn of state.conns) {
-          if (conn !== ws && conn.readyState === 1) {
-            conn.send(
-              JSON.stringify({
-                type: "update",
-                data: Array.from(update),
-              })
-            );
-          }
-        }
-        if (restore) {
-          // Whether the restore overwrote text its tab had not seen (someone
-          // else's change, a GitHub pull, an upload): text other than the
-          // disk's as the tab last knew it (`ref`). Not so after a restart
-          // that lost only the tab's last keystrokes: the server's text is
-          // then the last save the tab saw.
-          const replaced =
-            textBefore !== textAfter &&
-            textBefore !== "" &&
-            (typeof msg.ref !== "string" || textHash(textBefore) !== msg.ref);
-          ws.send(JSON.stringify({ type: "restored", replaced }));
-        }
+        broadcastUpdate(integrated);
+        if (restore) ws.send(JSON.stringify({ type: "restored", replaced }));
       } else if (msg.type === "awareness") {
-        // Broadcast awareness to all other clients on the same file
-        for (const conn of state.conns) {
-          if (conn !== ws && conn.readyState === 1) {
-            conn.send(JSON.stringify(msg));
-          }
-        }
+        // Relay awareness to the other sockets on this file, through the
+        // same buffer limit as updates; read-only sockets may not send it.
+        if (permission === "read") return;
+        broadcast(JSON.stringify(msg));
       }
     } catch {
       // Ignore malformed messages

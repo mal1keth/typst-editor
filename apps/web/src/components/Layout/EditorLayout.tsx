@@ -25,7 +25,8 @@ import {
   setupCollaboration,
   applyLocalChange,
   collaborationSaves,
-  whenSaved,
+  whenProjectSaved,
+  releaseCollaboration,
   type CollabState,
   type PresenceUser,
 } from "@/lib/collaboration/yjs-setup";
@@ -286,7 +287,8 @@ export function EditorLayout({
     setRestoredOverPath(null);
 
     if (collabRef.current) {
-      collabRef.current.destroy();
+      // Unsaved edits keep saving in the background.
+      releaseCollaboration(collabRef.current);
       collabRef.current = null;
     }
 
@@ -340,7 +342,7 @@ export function EditorLayout({
     collabRef.current = collab;
 
     return () => {
-      collab.destroy();
+      releaseCollaboration(collab);
       if (collabRef.current === collab) {
         collabRef.current = null;
       }
@@ -609,9 +611,10 @@ export function EditorLayout({
       )}
       {restoredOverPath !== null && restoredOverPath === activeFilePath && (
         <Notice tone="warning" className={noticeBar}>
-          Your offline changes replaced a newer version of this file. The newer version is kept in the project's
-          History.{" "}
-          {!readOnly && (
+          {shareToken
+            ? "Your offline changes replaced a newer version of this file. The project's owner can find the newer version in History."
+            : "Your offline changes replaced a newer version of this file. The newer version is kept in the project's History."}{" "}
+          {!readOnly && !shareToken && (
             <>
               <button
                 type="button"
@@ -667,21 +670,20 @@ export function EditorLayout({
                         }
                         const path = useProjectStore.getState().activeFilePath;
                         const content = contentRef.current;
-                        const collab = collabRef.current;
-                        if (collab && collaborationSaves(collab)) {
-                          // The collaboration writes the file (see
-                          // handleChange): wait for it to save this tab's
-                          // edits. A throw is shown by the panel and stops
-                          // the push from sending older files.
+                        // A collaboration that saves writes this tab's file
+                        // itself (see handleChange), so skip the HTTP save.
+                        // Either way, wait for every collaboration of the
+                        // project, including files left with unsaved edits.
+                        // A throw is shown by the panel and stops the push
+                        // from sending older files.
+                        if (collaborationSaves(collabRef.current)) {
                           if (path && content !== null) setActiveFileContent(content);
-                          if (!(await whenSaved(collab, PUSH_SAVE_TIMEOUT_MS))) {
-                            throw new Error(PUSH_NOT_SAVED);
-                          }
-                          return;
-                        }
-                        if (path && content !== null && !readOnly) {
+                        } else if (path && content !== null && !readOnly) {
                           setActiveFileContent(content);
                           await saveFile(path, content);
+                        }
+                        if (!(await whenProjectSaved(projectId, PUSH_SAVE_TIMEOUT_MS))) {
+                          throw new Error(PUSH_NOT_SAVED);
                         }
                       }}
                       onPullComplete={async () => {

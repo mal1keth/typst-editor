@@ -30,6 +30,10 @@ const MAX_REFUSALS = 3;
 /** Close codes this client uses (4000-4999 are free for applications); both reconnect. */
 const CLOSE_RESTORE_TIMED_OUT = 4000;
 const CLOSE_RESTORE_REFUSED = 4001;
+/** How often to check whether a sent restore has left the socket's buffer. */
+const RESTORE_SEND_POLL_MS = 250;
+// A half-open connection never drains its buffer, so stop waiting for it.
+const RESTORE_UPLOAD_MAX_MS = 60_000;
 
 export interface PresenceUser {
   userId: string;
@@ -59,9 +63,40 @@ interface Controls {
   saves(): boolean;
   flush(): void;
   whenSaved(timeoutMs: number): Promise<boolean>;
+  /** Unsaved local changes that a destroy would lose. */
+  unsaved(): boolean;
+  /** Unsaved changes, whether or not the server already holds them. */
+  needsSave(): boolean;
+  projectId: string;
+  filePath: string;
+  /** Increments and returns the drain generation. */
+  nextDrainGen(): number;
+  drainGen(): number;
+  isDestroyed(): boolean;
+  /** Turns every UI callback into a no-op (the collaboration keeps running). */
+  detach(): void;
+  /** Installs new UI callbacks on a draining collaboration. */
+  attach(newUi: Ui, initialContent: string): void;
+  /** `${projectId}\n${filePath}\n${shareToken ?? ""}` */
+  key: string;
+}
+
+/** The UI callbacks of one collaboration, swapped on detach and attach. */
+interface Ui {
+  onRemoteUpdate: (content: string) => void;
+  onConnectionChange: (connected: boolean, peerCount: number) => void;
+  onPresenceChange?: (users: PresenceUser[]) => void;
+  onTooLarge?: (reason: string) => void;
+  onReplaced?: (content: string) => void;
+  onRestoredOver?: () => void;
 }
 
 const controls = new WeakMap<CollabState, Controls>();
+// Every collaboration not yet destroyed, attached or draining.
+const live = new Set<CollabState>();
+// Collaborations released with unsaved changes, still trying to save them.
+const draining = new Map<string, CollabState>();
+let unloadGuardInstalled = false;
 
 /** A whenSaved call waiting for the server to save local changes up to `seq`. */
 interface SaveWaiter {
@@ -102,6 +137,100 @@ export function whenSaved(state: CollabState, timeoutMs: number): Promise<boolea
 }
 
 /**
+ * Whether the collaboration holds changes the server might not have (edits
+ * it holds are written by its own save even if the tab goes). False for a
+ * tab that cannot write, and once it has stopped or been destroyed. Before
+ * the first sync the HTTP save covers an account's edits, while a share-link
+ * writer's typing before its first sync is not kept (it would land at the
+ * wrong place; design note follow-up 7).
+ */
+export function hasUnsavedChanges(state: CollabState): boolean {
+  return controls.get(state)?.unsaved() ?? false;
+}
+
+/**
+ * Resolves true once every live collaboration of the project (attached or
+ * draining) has had its changes saved; false if one times out.
+ */
+export async function whenProjectSaved(projectId: string, timeoutMs: number): Promise<boolean> {
+  const pending = [...live].filter((s) => {
+    const c = controls.get(s);
+    return c?.projectId === projectId && c.needsSave();
+  });
+  const results = await Promise.all(pending.map((s) => whenSaved(s, timeoutMs)));
+  return results.every(Boolean);
+}
+
+/**
+ * Destroys live collaborations (attached or draining): all with no
+ * arguments, a project's with `projectId`, or one file and anything under it
+ * with `path`.
+ */
+export function discardCollaborations(projectId?: string, path?: string): void {
+  for (const state of [...live]) {
+    const c = controls.get(state);
+    if (!c) continue;
+    const match =
+      projectId === undefined ||
+      (c.projectId === projectId &&
+        (path === undefined || c.filePath === path || c.filePath.startsWith(path + "/")));
+    if (!match) continue;
+    if (draining.get(c.key) === state) draining.delete(c.key);
+    state.destroy();
+  }
+}
+
+/** Whether any collaboration, attached or draining, has unsaved changes. */
+export function anyUnsavedChanges(): boolean {
+  return [...live].some(hasUnsavedChanges);
+}
+
+// What the editor calls when it leaves a file. Edits made while the
+// socket was down live only in the collaboration, so one with unsaved changes
+// keeps running (detached from the UI) until the server has saved them, or
+// until the same file is opened again and takes it over.
+export function releaseCollaboration(state: CollabState): void {
+  const c = controls.get(state);
+  if (!c || c.isDestroyed() || draining.get(c.key) === state) return;
+  flushCollaboration(state);
+  if (!hasUnsavedChanges(state)) {
+    state.destroy();
+    return;
+  }
+  c.detach();
+  draining.set(c.key, state);
+  void drain(state, c.key, c.nextDrainGen());
+}
+
+// How often the drain loop rechecks for unsaved changes.
+const DRAIN_CHECK_MS = 5000;
+
+async function drain(state: CollabState, key: string, gen: number): Promise<void> {
+  const c = controls.get(state);
+  while (c && gen === c.drainGen()) {
+    await whenSaved(state, DRAIN_CHECK_MS);
+    if (gen !== c.drainGen()) return;
+    if (!hasUnsavedChanges(state)) {
+      if (draining.get(key) === state) draining.delete(key);
+      state.destroy();
+      return;
+    }
+  }
+}
+
+function installUnloadGuard() {
+  if (unloadGuardInstalled) return;
+  if (typeof window === "undefined" || typeof window.addEventListener !== "function") return;
+  unloadGuardInstalled = true;
+  window.addEventListener("beforeunload", (event) => {
+    if (anyUnsavedChanges()) {
+      event.preventDefault();
+      event.returnValue = "";
+    }
+  });
+}
+
+/**
  * A random id (32 hex digits). Not crypto.randomUUID, which is missing on
  * plain-http pages such as the dev server opened by its LAN address.
  */
@@ -138,6 +267,28 @@ export function setupCollaboration(
    */
   onRestoredOver?: () => void,
 ): CollabState {
+  const key = `${projectId}\n${filePath}\n${shareToken ?? ""}`;
+  const newUi: Ui = {
+    onRemoteUpdate,
+    onConnectionChange,
+    onPresenceChange,
+    onTooLarge,
+    onReplaced,
+    onRestoredOver,
+  };
+  installUnloadGuard();
+  const existing = draining.get(key);
+  if (existing) {
+    // The same file is open again: take over the collaboration that still
+    // holds its unsaved edits instead of starting a second one.
+    draining.delete(key);
+    controls.get(existing)!.attach(newUi, initialContent);
+    return existing;
+  }
+  const ui: Ui = { ...newUi };
+  // Bumped on every attach and detach, so a late attach callback can tell
+  // whether it still belongs to the current UI.
+  let attachGen = 0;
   const firstDoc = new Y.Doc();
   // Set by destroy(): a destroyed collaboration never reconnects or calls
   // back, or a late sync could push this file's text into another file.
@@ -185,9 +336,15 @@ export function setupCollaboration(
   // reconnect: the server may or may not have applied it.
   let restorePending = false;
   let restoreSeq = 0;
+  // The most of localSeq passed to the current socket.
+  let deliveredSeq = 0;
+  // Bumped on every release and attach, so an older drain loop stops.
+  let drainGen = 0;
   const heldUpdates: Uint8Array[] = [];
-  // Gives up on a restore with no answer (RESTORE_TIMEOUT_MS).
+  // Gives up on a restore with no answer (RESTORE_TIMEOUT_MS); armed once the
+  // restore has left the socket's buffer (restorePoll watches for that).
   let restoreTimer: ReturnType<typeof setTimeout> | null = null;
+  let restorePoll: ReturnType<typeof setInterval> | null = null;
   // Restores refused in a row on the current socket (MAX_REFUSALS).
   let refusals = 0;
   // False when the server ignores this socket's updates (a read-only link).
@@ -218,9 +375,11 @@ export function setupCollaboration(
         state.ws = null;
       }
       state.doc.destroy();
+      live.delete(state);
       settleSaveWaiters();
     },
   };
+  live.add(state);
 
   /**
    * Sends `update` on `ws`, tagged with the local changes it includes; with
@@ -236,6 +395,7 @@ export function setupCollaboration(
       ...(base && diskRef !== null ? { ref: diskRef } : {}),
     });
     ws.send(message);
+    if (!base) deliveredSeq = Math.max(deliveredSeq, localSeq);
     return message.length;
   }
 
@@ -273,6 +433,10 @@ export function setupCollaboration(
   }
 
   function clearRestoreTimer() {
+    if (restorePoll) {
+      clearInterval(restorePoll);
+      restorePoll = null;
+    }
     if (restoreTimer) {
       clearTimeout(restoreTimer);
       restoreTimer = null;
@@ -304,6 +468,49 @@ export function setupCollaboration(
       scheduleSend();
     },
     saves: () => hasSynced && !stopped && !destroyed,
+    unsaved: () =>
+      hasSynced &&
+      canWrite &&
+      !stopped &&
+      !destroyed &&
+      localSeq > confirmedSeq &&
+      !(
+        state.ws !== null &&
+        state.ws === syncedWs &&
+        state.ws.readyState === WebSocket.OPEN &&
+        !restorePending &&
+        localSeq <= deliveredSeq &&
+        state.ws.bufferedAmount === 0
+      ),
+    needsSave: () => hasSynced && canWrite && !stopped && !destroyed && localSeq > confirmedSeq,
+    projectId,
+    filePath,
+    nextDrainGen: () => ++drainGen,
+    drainGen: () => drainGen,
+    isDestroyed: () => destroyed,
+    key,
+    detach() {
+      attachGen++;
+      ui.onRemoteUpdate = () => {};
+      ui.onConnectionChange = () => {};
+      ui.onPresenceChange = undefined;
+      ui.onTooLarge = undefined;
+      ui.onReplaced = undefined;
+      ui.onRestoredOver = undefined;
+    },
+    attach(newUi, initialContent) {
+      Object.assign(ui, newUi);
+      drainGen++;
+      const gen = ++attachGen;
+      // After the caller has stored the returned state.
+      setTimeout(() => {
+        if (destroyed || gen !== attachGen) return;
+        ui.onConnectionChange(state.connected, state.peerCount);
+        const text = state.ytext.toString();
+        if (text !== initialContent) ui.onReplaced?.(text);
+        ui.onRemoteUpdate(text);
+      }, 0);
+    },
     flush: flushSend,
     whenSaved(timeoutMs) {
       flushSend();
@@ -386,7 +593,7 @@ export function setupCollaboration(
       if (destroyed) return;
       perf?.mark("tp:ws-open");
       state.connected = true;
-      onConnectionChange(true, state.peerCount);
+      ui.onConnectionChange(true, state.peerCount);
     };
 
     ws.onmessage = (event) => {
@@ -406,6 +613,7 @@ export function setupCollaboration(
             // Others keep changing the document before a restore gets
             // there. Stop asking on this socket; a new one tries again
             // after the reconnect delay, which grows with each such close.
+            sync?.end();
             ws.close(CLOSE_RESTORE_REFUSED, "restore refused repeatedly");
             return;
           }
@@ -466,17 +674,29 @@ export function setupCollaboration(
             if (restore) {
               // An answer that never comes (lost, or a server-side error)
               // would leave the tab holding everything back for good.
-              restoreTimer = setTimeout(() => {
-                restoreTimer = null;
-                if (restorePending && state.ws === ws) {
-                  ws.close(CLOSE_RESTORE_TIMED_OUT, "restore timed out");
+              // The timeout starts once the restore has left: a large one on
+              // a slow uplink can take longer than the timeout to upload.
+              const pollStart = Date.now();
+              restorePoll = setInterval(() => {
+                if (!restorePending || state.ws !== ws || destroyed) {
+                  clearRestoreTimer();
+                  return;
                 }
-              }, RESTORE_TIMEOUT_MS);
+                if (ws.bufferedAmount !== 0 && Date.now() - pollStart < RESTORE_UPLOAD_MAX_MS) return;
+                clearInterval(restorePoll!);
+                restorePoll = null;
+                restoreTimer = setTimeout(() => {
+                  restoreTimer = null;
+                  if (restorePending && state.ws === ws) {
+                    ws.close(CLOSE_RESTORE_TIMED_OUT, "restore timed out");
+                  }
+                }, RESTORE_TIMEOUT_MS);
+              }, RESTORE_SEND_POLL_MS);
             }
           }
           settleSaveWaiters();
-          if (replacedWith !== null) onReplaced?.(replacedWith);
-          onRemoteUpdate(state.ytext.toString());
+          if (replacedWith !== null) ui.onReplaced?.(replacedWith);
+          ui.onRemoteUpdate(state.ytext.toString());
           // The sync is handled, merged or rebuilt from; the span includes
           // the send of what the server lacked.
           if (sync) {
@@ -493,21 +713,22 @@ export function setupCollaboration(
             heldUpdates.push(update);
           } else {
             Y.applyUpdate(state.doc, update);
-            onRemoteUpdate(state.ytext.toString());
+            ui.onRemoteUpdate(state.ytext.toString());
           }
         } else if (msg.type === "restored") {
           // The server applied the restore. Edits made since it was sent
           // were held back; send them now.
           clearRestoreTimer();
           restorePending = false;
+          deliveredSeq = Math.max(deliveredSeq, restoreSeq);
           refusals = 0;
           closesInARow = 0;
           for (const update of heldUpdates.splice(0)) Y.applyUpdate(state.doc, update);
           if (localSeq > restoreSeq) scheduleSend();
-          onRemoteUpdate(state.ytext.toString());
+          ui.onRemoteUpdate(state.ytext.toString());
           // It overwrote text this tab had not seen; the server put that
           // text in History.
-          if (msg.replaced === true) onRestoredOver?.();
+          if (msg.replaced === true) ui.onRestoredOver?.();
         } else if (msg.type === "saved") {
           // The server wrote the document to disk (`diskHash`), with this
           // tab's changes up to msg.seq if it has any.
@@ -522,8 +743,8 @@ export function setupCollaboration(
           // Project-level presence: array of connected users
           const users: PresenceUser[] = msg.users ?? [];
           state.peerCount = users.length;
-          onConnectionChange(state.connected, users.length);
-          onPresenceChange?.(users);
+          ui.onConnectionChange(state.connected, users.length);
+          ui.onPresenceChange?.(users);
         }
       } catch {
         // Ignore malformed messages
@@ -531,14 +752,15 @@ export function setupCollaboration(
     };
 
     ws.onclose = (event) => {
+      deliveredSeq = confirmedSeq;
       if (destroyed) return;
       clearRestoreTimer();
       state.connected = false;
       state.ws = null;
       syncedWs = null;
       heldUpdates.length = 0;
-      onConnectionChange(false, 0);
-      onPresenceChange?.([]);
+      ui.onConnectionChange(false, 0);
+      ui.onPresenceChange?.([]);
 
       // 1008 (policy violation) = server refused access, or this page runs
       // an older client than the server's; retrying won't help.
@@ -552,7 +774,7 @@ export function setupCollaboration(
       if (event.code === 1009) {
         stopped = true;
         settleSaveWaiters();
-        onTooLarge?.(event.reason);
+        ui.onTooLarge?.(event.reason);
         return;
       }
 

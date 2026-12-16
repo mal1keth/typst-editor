@@ -12,7 +12,8 @@ import * as Y from "yjs";
 import { applyPatch } from "diff";
 import { eq } from "drizzle-orm";
 import { db, schema } from "../src/db/index.js";
-import { readProjectFile } from "../src/lib/storage.js";
+import { statSync } from "node:fs";
+import { readProjectFile, resolveProjectPath } from "../src/lib/storage.js";
 import { addCollaborator, authCookie, createProject, createShareLink, createUser } from "./helpers.js";
 
 // notifyProjectChanged is the last thing a save does; making it throw once
@@ -41,7 +42,8 @@ const FAST = { saveMs: 200, gcMs: 200 };
 /** Long enough that nothing is saved or dropped during a test. */
 const SLOW = { saveMs: 60_000, gcMs: 60_000 };
 const RESTORE_SUMMARY = "Offline edits restored over newer text";
-const TOO_MANY_REFUSALS_REASON = "Too many refused restores; reconnect";
+const TOO_MANY_RESTORES_REASON = "Too many restores; reconnect";
+const INCOMPLETE_UPDATE_REASON = "Update refers to changes the server does not have";
 const SEND_BUFFER_FULL_REASON = "Too much data waiting to be sent; reconnect";
 
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
@@ -204,6 +206,39 @@ function restore(sync: ServerMessage, text: string, extra: { seq?: number; ref?:
 /** An empty update with a seq: changes nothing, so a clean document acknowledges it at once. */
 function noop(seq: number) {
   return { type: "update", data: Array.from(Y.encodeStateAsUpdate(new Y.Doc())), seq };
+}
+
+/**
+ * Two changes by one client, the second after the first, and only the second
+ * sent: it refers to a struct the server never had.
+ */
+function sameClientGap(): { type: "update"; data: number[] } {
+  const d = new Y.Doc();
+  d.clientID = 555;
+  d.getText("content").insert(0, "x");
+  const svAfterU1 = Y.encodeStateVector(d);
+  d.getText("content").insert(1, "y");
+  return { type: "update", data: Array.from(Y.encodeStateAsUpdate(d, svAfterU1)) };
+}
+
+/** Only the struct of a client that refers to another client's, which was never sent. */
+function missingOrigin(): { type: "update"; data: number[] } {
+  const x = new Y.Doc();
+  x.clientID = 1001;
+  x.getText("content").insert(0, "a");
+  const y = new Y.Doc();
+  y.clientID = 1002;
+  Y.applyUpdate(y, Y.encodeStateAsUpdate(x));
+  y.getText("content").insert(1, "b");
+  return { type: "update", data: Array.from(Y.encodeStateAsUpdate(y, Y.encodeStateVector(x))) };
+}
+
+/** An update from a third client that integrates on any document. */
+function integrableInsert(text: string): number[] {
+  const z = new Y.Doc();
+  z.clientID = 777;
+  z.getText("content").insert(0, text);
+  return Array.from(Y.encodeStateAsUpdate(z));
 }
 
 // ── History ───────────────────────────────────────────────────────────
@@ -407,7 +442,7 @@ describe("refused restores", () => {
     await nth(raw, "sync");
     for (let i = 0; i < 20; i++) send(raw, refused);
 
-    expect(await raw.closed).toEqual({ code: 1013, reason: TOO_MANY_REFUSALS_REASON });
+    expect(await raw.closed).toEqual({ code: 1013, reason: TOO_MANY_RESTORES_REASON });
     expect(ofType(raw, "sync")).toHaveLength(1 + 5);
     expect(r.yjs.WS_CLOSE_TRY_AGAIN_LATER).toBe(1013);
   });
@@ -427,7 +462,7 @@ describe("refused restores", () => {
     expect(raw.ws.readyState).toBe(WsWebSocket.OPEN);
 
     send(raw, refused); // a sixth within the window
-    expect(await raw.closed).toEqual({ code: 1013, reason: TOO_MANY_REFUSALS_REASON });
+    expect(await raw.closed).toEqual({ code: 1013, reason: TOO_MANY_RESTORES_REASON });
     expect(ofType(raw, "sync")).toHaveLength(11);
   });
 
@@ -476,32 +511,20 @@ describe("updates the server cannot use", () => {
     expect(raw.ws.readyState).toBe(WsWebSocket.OPEN);
   });
 
-  it("an update with missing dependencies is not acknowledged until they arrive", async () => {
+  it("an update with missing dependencies closes the socket with 1008 and is never acknowledged", async () => {
     const projectId = await createProject(ownerId, { [FILE]: INITIAL });
     const r = await startServer({ saveMs: FAST.saveMs, gcMs: SLOW.gcMs });
     const a = openRaw(r, projectId, { session: "tab-a-012345678" });
-    const doc = docOf(await nth(a, "sync"));
-    const first = edit(doc, (t) => t.insert(0, "A"));
-    const second = edit(doc, (t) => t.insert(1, "B")); // after "A": needs `first`
-
-    send(a, { ...second, seq: 2 });
-    await sleep(300);
+    await nth(a, "sync");
+    send(a, { ...sameClientGap(), seq: 2 });
+    expect(await a.closed).toEqual({ code: 1008, reason: INCOMPLETE_UPDATE_REASON });
     expect(ofType(a, "saved")).toHaveLength(0);
 
-    // Another tab's save while Yjs holds `second` back: written and reported,
-    // but no seq is acknowledged.
+    // Another tab's save is unaffected: it is acknowledged with its seq.
     const b = openRaw(r, projectId, { session: "tab-b-012345678" });
     send(b, edit(docOf(await nth(b, "sync")), (t) => t.insert(11, "!"), 1));
     await until(() => disk(projectId) === "Hello world!", "B's edit saved");
-    expect(await nth(b, "saved")).not.toHaveProperty("seq");
-    expect(await nth(a, "saved")).not.toHaveProperty("seq");
-
-    // The missing update arrives: both apply, and the next save acknowledges
-    // everything it wrote.
-    send(a, { ...first, seq: 1 });
-    await until(() => disk(projectId) === "ABHello world!", "both saved");
-    expect((await nth(a, "saved", 2)).seq).toBe(2);
-    expect((await nth(b, "saved", 2)).seq).toBe(1);
+    expect((await nth(b, "saved")).seq).toBe(1);
   });
 });
 
@@ -561,5 +584,336 @@ describe("the save timer", () => {
     } finally {
       error.mockRestore();
     }
+  });
+});
+
+// ── incomplete updates are refused at the door ─────────────────
+
+describe("incomplete updates", () => {
+  it("a same-client gap (only the second of two changes) closes the socket with 1008, unacknowledged", async () => {
+    const projectId = await createProject(ownerId, { [FILE]: INITIAL });
+    const r = await startServer({ saveMs: FAST.saveMs, gcMs: SLOW.gcMs });
+    const raw = openRaw(r, projectId, { session: "tab-gap-0123456" });
+    await nth(raw, "sync");
+    send(raw, { ...sameClientGap(), seq: 1 });
+    expect(await raw.closed).toEqual({ code: 1008, reason: INCOMPLETE_UPDATE_REASON });
+    expect(ofType(raw, "saved")).toHaveLength(0);
+  });
+
+  it("a struct whose origin from another client is missing closes the socket with 1008", async () => {
+    const projectId = await createProject(ownerId, { [FILE]: INITIAL });
+    const r = await startServer({ saveMs: FAST.saveMs, gcMs: SLOW.gcMs });
+    const raw = openRaw(r, projectId, { session: "tab-orig-012345" });
+    await nth(raw, "sync");
+    send(raw, { ...missingOrigin(), seq: 1 });
+    expect(await raw.closed).toEqual({ code: 1008, reason: INCOMPLETE_UPDATE_REASON });
+    expect(ofType(raw, "saved")).toHaveLength(0);
+  });
+
+  it.each<[string, () => { type: "update"; data: number[] }]>([
+    ["a same-client gap", sameClientGap],
+    ["a missing cross-client origin", missingOrigin],
+  ])("after %s, other sockets are unaffected and restores still work", async (_label, poison) => {
+    const projectId = await createProject(ownerId, { [FILE]: INITIAL });
+    const r = await startServer({ saveMs: FAST.saveMs, gcMs: SLOW.gcMs });
+    const bad = openRaw(r, projectId, { session: "tab-bad-0123456" });
+    const b = openRaw(r, projectId, { session: "tab-b-012345678" });
+    await Promise.all([nth(bad, "sync"), nth(b, "sync")]);
+
+    send(bad, { ...poison(), seq: 1 });
+    expect((await bad.closed).code).toBe(1008);
+    await sleep(300);
+    expect(ofType(b, "update")).toHaveLength(0);
+
+    // An honest update is acknowledged with its seq.
+    send(b, edit(docOf(ofType(b, "sync")[0]), (t) => t.insert(11, "!"), 1));
+    await until(() => disk(projectId) === "Hello world!", "B's edit saved");
+    expect((await nth(b, "saved")).seq).toBe(1);
+
+    // A restore on a fresh sync is accepted, not answered with another sync.
+    const c = openRaw(r, projectId, { session: "tab-c-012345678" });
+    const sync = await nth(c, "sync");
+    const doc = docOf(sync);
+    const base = Y.encodeStateVectorFromUpdate(new Uint8Array(sync.data!));
+    const ytext = doc.getText("content");
+    ytext.delete(0, ytext.length);
+    ytext.insert(0, "Restored");
+    send(c, { type: "update", base: Array.from(base), data: Array.from(Y.encodeStateAsUpdate(doc, base)), seq: 1 });
+    expect((await nth(c, "restored")).replaced).toBeDefined();
+    expect(ofType(c, "sync")).toHaveLength(1);
+  });
+
+  it("a partly integrable update: the sender is closed, and others get only what integrated", async () => {
+    const projectId = await createProject(ownerId, { [FILE]: INITIAL });
+    const r = await startServer({ saveMs: FAST.saveMs, gcMs: SLOW.gcMs });
+    const bad = openRaw(r, projectId, { session: "tab-bad-0123456" });
+    const b = openRaw(r, projectId, { session: "tab-b-012345678" });
+    await Promise.all([nth(bad, "sync"), nth(b, "sync")]);
+    const bDoc = docOf(ofType(b, "sync")[0]);
+
+    const merged = Y.mergeUpdates([new Uint8Array(integrableInsert("z")), new Uint8Array(sameClientGap().data)]);
+    send(bad, { type: "update", data: Array.from(merged), seq: 1 });
+    expect((await bad.closed).code).toBe(1008);
+    await nth(b, "update");
+    await sleep(300);
+    expect(ofType(b, "update")).toHaveLength(1);
+
+    Y.applyUpdate(bDoc, new Uint8Array(ofType(b, "update")[0].data!));
+    expect(textOf(bDoc)).toContain("z");
+    expect(textOf(bDoc).replace("z", "")).toBe(INITIAL);
+  });
+});
+
+// ── an update that throws closes only its sender ───────────────
+
+const MALFORMED_UPDATE_REASON = "Update could not be read";
+
+describe("updates that cannot be read", () => {
+  it("an update cut short after its dependencies is refused; nobody else is blamed", async () => {
+    const projectId = await createProject(ownerId, { [FILE]: INITIAL });
+    const r = await startServer({ saveMs: FAST.saveMs, gcMs: SLOW.gcMs });
+    const a = openRaw(r, projectId, { session: "tab-a-012345678" });
+    const b = openRaw(r, projectId, { session: "tab-b-012345678" });
+    const [, bSync] = await Promise.all([nth(a, "sync"), nth(b, "sync")]);
+
+    const cut = sameClientGap().data.slice(0, -1);
+    expect(() => Y.applyUpdate(new Y.Doc(), new Uint8Array(cut))).toThrow();
+
+    send(a, { type: "update", data: cut, seq: 1 });
+    expect(await a.closed).toEqual({ code: 1008, reason: MALFORMED_UPDATE_REASON });
+    expect(ofType(a, "saved")).toHaveLength(0);
+
+    // An honest update from a socket opened before it is acknowledged, not refused.
+    send(b, edit(docOf(bSync), (t) => t.insert(11, "!"), 7));
+    expect((await nth(b, "saved")).seq).toBe(7);
+    expect(b.ws.readyState).toBe(WsWebSocket.OPEN);
+
+    // A restore from a new socket is accepted.
+    const c = openRaw(r, projectId, { session: "tab-c-012345678" });
+    const cSync = await nth(c, "sync");
+    const base = Y.encodeStateVectorFromUpdate(new Uint8Array(cSync.data!));
+    expect(base.length).toBeGreaterThan(0);
+    send(c, restore(cSync, "Hello again", { seq: 1 }));
+    await nth(c, "restored");
+    expect(c.ws.readyState).toBe(WsWebSocket.OPEN);
+
+    // A socket that syncs afterwards and sends its full state is not poisoned.
+    const d = openRaw(r, projectId, { session: "tab-d-012345678" });
+    const dDoc = docOf(await nth(d, "sync"));
+    send(d, { type: "update", data: Array.from(Y.encodeStateAsUpdate(dDoc)), seq: 3 });
+    expect((await nth(d, "saved")).seq).toBe(3);
+    expect(d.ws.readyState).toBe(WsWebSocket.OPEN);
+  });
+
+  it("garbage bytes close the sender with 1008; the server keeps serving others", async () => {
+    const projectId = await createProject(ownerId, { [FILE]: INITIAL });
+    const r = await startServer({ saveMs: FAST.saveMs, gcMs: SLOW.gcMs });
+    const a = openRaw(r, projectId, { session: "tab-a-012345678" });
+    const b = openRaw(r, projectId, { session: "tab-b-012345678" });
+    const [, bSync] = await Promise.all([nth(a, "sync"), nth(b, "sync")]);
+
+    const garbage = [255, 255, 255, 255];
+    expect(() => Y.applyUpdate(new Y.Doc(), new Uint8Array(garbage))).toThrow();
+    send(a, { type: "update", data: garbage, seq: 1 });
+    expect(await a.closed).toEqual({ code: 1008, reason: MALFORMED_UPDATE_REASON });
+
+    send(b, edit(docOf(bSync), (t) => t.insert(11, "!"), 2));
+    expect((await nth(b, "saved")).seq).toBe(2);
+    expect(b.ws.readyState).toBe(WsWebSocket.OPEN);
+  });
+});
+
+// ── awareness has the update relay's limits ────────────────────
+
+describe("awareness relay", () => {
+  const aware = { type: "awareness", data: [1, 2, 3] };
+
+  it("a read-only socket's awareness is not relayed; a writer's is", async () => {
+    const projectId = await createProject(ownerId, { [FILE]: INITIAL });
+    const readLink = await createShareLink(projectId, ownerId, { permission: "read" });
+    const r = await startServer(SLOW);
+    const viewer = openRaw(r, projectId, { shareToken: readLink });
+    const writer = openRaw(r, projectId, { session: "tab-writer-0123" });
+    const other = openRaw(r, projectId, { session: "tab-other-01234" });
+    await Promise.all([viewer, writer, other].map((s) => nth(s, "sync")));
+
+    send(viewer, aware);
+    await sleep(300);
+    expect(ofType(writer, "awareness")).toHaveLength(0);
+    expect(ofType(other, "awareness")).toHaveLength(0);
+
+    send(writer, aware);
+    await nth(other, "awareness");
+    expect(ofType(writer, "awareness")).toHaveLength(0);
+  });
+
+  it("a recipient that does not read is closed with 1013; the sender is not", async () => {
+    const projectId = await createProject(ownerId, { [FILE]: INITIAL });
+    const r = await startServer(SLOW);
+    try {
+      r.yjs._setYjsLimitsForTests({ syncBufferedBytes: 64 * 1024 });
+      const a = openRaw(r, projectId, { session: "tab-a-012345678" });
+      const b = openRaw(r, projectId, { session: "tab-b-012345678" });
+      await Promise.all([nth(a, "sync"), nth(b, "sync")]);
+
+      b.ws.pause();
+      const big = Array.from({ length: 40 * 1024 }, () => 7);
+      for (let i = 0; i < 60; i++) send(a, { type: "awareness", data: big });
+      await sleep(500);
+      b.ws.resume();
+
+      expect(await b.closed).toEqual({ code: 1013, reason: SEND_BUFFER_FULL_REASON });
+      expect(a.ws.readyState).toBe(WsWebSocket.OPEN);
+    } finally {
+      r.yjs._setYjsLimitsForTests({ syncBufferedBytes: 8 * 1024 * 1024 });
+    }
+  }, 30_000);
+});
+
+// ── the broadcast is what integrated ───────────────────────────
+
+describe("broadcasts", () => {
+  it("relay what integrated, not the raw message; a repeated full state relays nothing", async () => {
+    const big = "Hello world\n".repeat(850); // about 10 KB
+    const projectId = await createProject(ownerId, { [FILE]: big });
+    const r = await startServer(SLOW);
+    const a = openRaw(r, projectId, { session: "tab-a-012345678" });
+    const b = openRaw(r, projectId, { session: "tab-b-012345678" });
+    const [aSync, bSync] = await Promise.all([nth(a, "sync"), nth(b, "sync")]);
+    const aDoc = docOf(aSync);
+    const bDoc = docOf(bSync);
+
+    aDoc.getText("content").insert(5, "Q");
+    const full = Array.from(Y.encodeStateAsUpdate(aDoc));
+    send(a, { type: "update", data: full, seq: 1 });
+    const relayed = await nth(b, "update");
+    expect(relayed.data!.length).toBeLessThan(full.length / 2);
+    Y.applyUpdate(bDoc, new Uint8Array(relayed.data!));
+    expect(textOf(bDoc)).toBe(textOf(aDoc));
+
+    send(a, { type: "update", data: full, seq: 2 });
+    await sleep(300);
+    expect(ofType(b, "update")).toHaveLength(1);
+  });
+
+  it("a socket that does not read its broadcasts is closed with 1013; the sender is not", async () => {
+    const projectId = await createProject(ownerId, { [FILE]: INITIAL });
+    const r = await startServer(SLOW);
+    try {
+      r.yjs._setYjsLimitsForTests({ syncBufferedBytes: 64 * 1024 });
+      const a = openRaw(r, projectId, { session: "tab-a-012345678" });
+      const b = openRaw(r, projectId, { session: "tab-b-012345678" });
+      const [aSync] = await Promise.all([nth(a, "sync"), nth(b, "sync")]);
+      const aDoc = docOf(aSync);
+
+      b.ws.pause();
+      // Each broadcast is about 160 KB of JSON; the kernel's buffers fill, then the server's.
+      for (let i = 0; i < 60; i++) {
+        const text = String.fromCharCode(97 + (i % 26)).repeat(40 * 1024);
+        send(a, edit(aDoc, (t) => t.insert(0, text), i + 1));
+      }
+      await sleep(500);
+      b.ws.resume();
+
+      expect(await b.closed).toEqual({ code: 1013, reason: SEND_BUFFER_FULL_REASON });
+      expect(a.ws.readyState).toBe(WsWebSocket.OPEN);
+    } finally {
+      r.yjs._setYjsLimitsForTests({ syncBufferedBytes: 8 * 1024 * 1024 });
+    }
+  }, 30_000);
+});
+
+// ── every restore counts ───────────────────────────────────────
+
+describe("the restore budget", () => {
+  it("5 accepted restores are served; the 6th closes the socket with 1013", async () => {
+    const projectId = await createProject(ownerId, { [FILE]: INITIAL });
+    const r = await startServer(SLOW);
+    const raw = openRaw(r, projectId, { session: "tab-many-012345" });
+    const doc = docOf(await nth(raw, "sync"));
+    const restoreOnce = (i: number) => {
+      const base = Y.encodeStateVector(doc);
+      doc.getText("content").insert(0, String(i));
+      send(raw, { type: "update", base: Array.from(base), data: Array.from(Y.encodeStateAsUpdate(doc, base)) });
+    };
+    for (let i = 1; i <= 5; i++) {
+      restoreOnce(i);
+      await nth(raw, "restored", i);
+    }
+    expect(ofType(raw, "sync")).toHaveLength(1);
+
+    restoreOnce(6);
+    expect(await raw.closed).toEqual({ code: 1013, reason: TOO_MANY_RESTORES_REASON });
+    expect(ofType(raw, "restored")).toHaveLength(5);
+  });
+});
+
+// ── restore history labelling ──────────────────────────────────
+
+describe("restore history", () => {
+  it("a restore over the text it last saw is an ordinary edit; without a ref it is labelled and grouped", async () => {
+    // With a ref equal to the server's text (the disk's, taken from the sync).
+    const seen = await createProject(ownerId, { [FILE]: INITIAL });
+    const r = await startServer(SLOW);
+    const a = openRaw(r, seen, { session: "tab-seen-012345" });
+    const aSync = await nth(a, "sync");
+    send(a, restore(aSync, "Hello world!", { seq: 1, ref: aSync.diskHash }));
+    expect((await nth(a, "restored")).replaced).toBe(false);
+    await until(() => historyOf(seen).length === 1, "one history entry");
+    const [plain] = historyOf(seen);
+    expect(plain).toMatchObject({ userId: ownerId, source: "edit", summary: null });
+    expect(patched(INITIAL, plain)).toBe("Hello world!");
+
+    // The same restore with no ref, after someone else's unsaved typing.
+    const unseen = await createProject(ownerId, { [FILE]: INITIAL });
+    const t = openRaw(r, unseen);
+    send(t, edit(docOf(await nth(t, "sync")), (text) => text.insert(0, "X"), 1));
+    const b = openRaw(r, unseen, { session: "tab-unseen-01234" });
+    const bSync = await nth(b, "sync");
+    send(b, restore(bSync, "Hello world!", { seq: 1 }));
+    expect((await nth(b, "restored")).replaced).toBe(true);
+    await until(() => historyOf(unseen).length === 2, "two history entries");
+    const entries = historyOf(unseen);
+    const typed = entries.find((e) => e.summary === null)!;
+    const restored = entries.find((e) => e.summary === RESTORE_SUMMARY)!;
+    expect(restored).toBeDefined();
+    expect(restored.groupId).not.toBe(typed.groupId);
+  });
+});
+
+// ── flush a project's documents ────────────────────────────────
+
+describe("flushProjectDocs", () => {
+  it("saves the project's dirty documents at once, and only those", async () => {
+    const projectId = await createProject(ownerId, { [FILE]: INITIAL });
+    const other = await createProject(ownerId, { [FILE]: INITIAL });
+    const r = await startServer(SLOW); // no save timer runs during the test
+    r.yjs._setYjsTimersForTests({ saveMs: 60_000 });
+
+    const w = openRaw(r, projectId, { session: "tab-w-012345678" });
+    const watcher = openRaw(r, projectId, { session: "tab-watch-01234" });
+    const o = openRaw(r, other, { session: "tab-o-012345678" });
+    const oWatcher = openRaw(r, other, { session: "tab-ow-01234567" });
+    const [wSync] = await Promise.all([nth(w, "sync"), nth(watcher, "sync"), nth(o, "sync"), nth(oWatcher, "sync")]);
+    send(w, edit(docOf(wSync), (t) => t.insert(11, "!"), 1));
+    send(o, edit(docOf(await nth(o, "sync")), (t) => t.insert(11, "?"), 1));
+    await Promise.all([nth(watcher, "update"), nth(oWatcher, "update")]); // both applied
+    expect(disk(projectId)).toBe(INITIAL);
+
+    r.yjs.flushProjectDocs(projectId);
+    expect(disk(projectId)).toBe("Hello world!");
+    expect(disk(other)).toBe(INITIAL);
+    const saved = await nth(w, "saved");
+    expect(saved.seq).toBe(1);
+    expect(saved.diskHash).toBe(hash("Hello world!"));
+
+    // Nothing dirty: nothing written.
+    const path = resolveProjectPath(projectId, FILE);
+    const before = statSync(path).mtimeMs;
+    await sleep(50);
+    r.yjs.flushProjectDocs(projectId);
+    expect(disk(projectId)).toBe("Hello world!");
+    expect(statSync(path).mtimeMs).toBe(before);
+    expect(disk(other)).toBe(INITIAL);
   });
 });

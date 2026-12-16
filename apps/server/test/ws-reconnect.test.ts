@@ -81,6 +81,11 @@ interface ClientModule {
   collaborationSaves(state: ClientCollab | null): boolean;
   flushCollaboration(state: ClientCollab): void;
   whenSaved(state: ClientCollab, timeoutMs: number): Promise<boolean>;
+  hasUnsavedChanges(state: ClientCollab): boolean;
+  anyUnsavedChanges(): boolean;
+  releaseCollaboration(state: ClientCollab): void;
+  whenProjectSaved(projectId: string, timeoutMs: number): Promise<boolean>;
+  discardCollaborations(projectId?: string, path?: string): void;
 }
 
 // A computed path, so that the server's type-check (rootDir apps/server, no
@@ -160,6 +165,8 @@ interface ClientMessage {
  * handled each message from the server.
  */
 class TestSocket extends WsWebSocket {
+  /** Every socket the client opened, in order. */
+  static readonly all: TestSocket[] = [];
   /** Messages from the server, in order of arrival. */
   readonly received: ServerMessage[] = [];
   /** Messages the client sent. */
@@ -181,6 +188,7 @@ class TestSocket extends WsWebSocket {
   constructor(url: string) {
     const cookie = cookieFor(url);
     super(url, { headers: cookie === null ? {} : { Cookie: cookie } });
+    TestSocket.all.push(this);
     this.on("message", (data) => this.received.push(JSON.parse(String(data))));
     this.on("close", (code) => {
       this.closeCode = code;
@@ -1800,5 +1808,289 @@ describe("a server that sends no lineage", () => {
     } finally {
       warn.mockRestore();
     }
+  });
+});
+
+describe("edits survive leaving a file", () => {
+  /** A synced tab, then a server that goes down; "Hello world offline" is typed into the tab. */
+  async function offlineTab(): Promise<{
+    projectId: string;
+    r: Running;
+    a: ClientCollab;
+  }> {
+    const projectId = await createProject(ownerId, { [FILE]: INITIAL });
+    const r = await startServer(0, FAST);
+    const { collab: a } = openClient(projectId);
+    await until(() => synced(a), "first sync");
+    await crash(r);
+    await until(() => a.ws === null, "disconnected");
+    type(a, 11, " offline");
+    return { projectId, r, a };
+  }
+
+  const EXPECTED = "Hello world offline";
+
+  it("socket down, typed, file left: the edits are saved once the server is back, then the tab closes", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const { projectId, r, a } = await offlineTab();
+      expect(client.hasUnsavedChanges(a)).toBe(true);
+      expect(client.anyUnsavedChanges()).toBe(true);
+      client.releaseCollaboration(a);
+      expect(client.anyUnsavedChanges()).toBe(true); // draining, not destroyed
+
+      await startServer(r.port, FAST);
+      await until(() => disk(projectId) === EXPECTED, "edits on disk", 20_000);
+      await until(() => !client.anyUnsavedChanges(), "nothing unsaved", 5000);
+      const last = TestSocket.all.at(-1)!;
+      await until(() => last.readyState === WsWebSocket.CLOSED, "socket closed", 5000);
+      const opened = TestSocket.all.length;
+      await sleep(3000);
+      expect(TestSocket.all.length).toBe(opened); // no reconnect
+      expect(a.ws === null || a.ws.readyState === WsWebSocket.CLOSED).toBe(true);
+      expect(disk(projectId)).toBe(EXPECTED);
+    } finally {
+      warn.mockRestore();
+    }
+  }, 40_000);
+
+  it("reopened while draining: the same tab is taken over, with the edits, and only one socket is open", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const { projectId, r, a } = await offlineTab();
+      client.releaseCollaboration(a);
+
+      const replaced: string[] = [];
+      const remote: string[] = [];
+      const connection: boolean[] = [];
+      const b = client.setupCollaboration(
+        projectId,
+        FILE,
+        INITIAL, // the old disk text
+        (text) => remote.push(text),
+        (connected) => connection.push(connected),
+        undefined,
+        undefined,
+        undefined,
+        (text) => replaced.push(text),
+      );
+      expect(b).toBe(a);
+      await sleep(50);
+      expect(replaced).toEqual([EXPECTED]);
+      expect(remote).toEqual([EXPECTED]);
+      expect(connection).toEqual([false]);
+
+      const r2 = await startServer(r.port, FAST);
+      await until(() => disk(projectId) === EXPECTED, "edits on disk", 20_000);
+      await until(() => !client.anyUnsavedChanges(), "nothing unsaved", 5000);
+      expect(r2.wss.clients.size).toBe(1);
+      expect(r2.yjs._openDocKeysForTests()).toEqual([`${projectId}:${FILE}`]);
+      expect(disk(projectId)).toBe(EXPECTED);
+      expect(b.ytext.toString()).toBe(EXPECTED);
+    } finally {
+      warn.mockRestore();
+    }
+  }, 40_000);
+
+  it("nothing unsaved: the tab is destroyed at once and a later setup makes a new one", async () => {
+    const projectId = await createProject(ownerId, { [FILE]: INITIAL });
+    await startServer(0, FAST);
+    const { collab: a } = openClient(projectId);
+    await until(() => synced(a), "first sync");
+    const socket = a.ws!;
+    expect(client.hasUnsavedChanges(a)).toBe(false);
+
+    client.releaseCollaboration(a);
+    expect([WsWebSocket.CLOSING, WsWebSocket.CLOSED]).toContain(socket.readyState);
+    expect(client.anyUnsavedChanges()).toBe(false);
+    await until(() => socket.readyState === WsWebSocket.CLOSED, "socket closed", 1000);
+
+    const b = client.setupCollaboration(projectId, FILE, INITIAL, () => {}, () => {});
+    clients.push(b);
+    expect(b).not.toBe(a);
+  });
+
+  it("never synced: nothing to drain, the tab is destroyed at once and never connects again", async () => {
+    const projectId = await createProject(ownerId, { [FILE]: INITIAL });
+    const r = await startServer(0, FAST);
+    await crash(r); // the server is down before the tab opens
+    const { collab: a } = openClient(projectId);
+    type(a, 11, " offline");
+    expect(client.hasUnsavedChanges(a)).toBe(false); // the HTTP save covers this
+    client.releaseCollaboration(a);
+    expect(client.anyUnsavedChanges()).toBe(false);
+    const opened = TestSocket.all.length;
+
+    const r2 = await startServer(r.port, FAST);
+    await sleep(3000);
+    expect(TestSocket.all.length).toBe(opened);
+    expect(r2.wss.clients.size).toBe(0);
+  }, 20_000);
+
+  it("beforeunload: asks to stay while a released tab has unsaved edits, not after they are saved", async () => {
+    const listeners: Array<(event: unknown) => void> = [];
+    const shim = browserWindow as Record<string, unknown>;
+    shim.addEventListener = (type: string, listener: (event: unknown) => void) => {
+      if (type === "beforeunload") listeners.push(listener);
+    };
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const fire = () => {
+      const event = { preventDefault: vi.fn(), returnValue: undefined as unknown };
+      for (const l of listeners) l(event);
+      return event;
+    };
+    try {
+      const { projectId, r, a } = await offlineTab();
+      // Installed by the first setupCollaboration after addEventListener appeared (offlineTab's).
+      expect(listeners.length).toBeGreaterThan(0);
+      client.releaseCollaboration(a);
+
+      const during = fire();
+      expect(during.preventDefault).toHaveBeenCalled();
+      expect(during.returnValue).toBe("");
+
+      await startServer(r.port, FAST);
+      await until(() => disk(projectId) === EXPECTED, "edits on disk", 20_000);
+      await until(() => !client.anyUnsavedChanges(), "nothing unsaved", 5000);
+      const after = fire();
+      expect(after.preventDefault).not.toHaveBeenCalled();
+      expect(after.returnValue).toBeUndefined();
+    } finally {
+      warn.mockRestore();
+      delete shim.addEventListener;
+    }
+  }, 40_000);
+});
+
+describe("unsaved means the server might not have it", () => {
+  const warnQuiet = () => vi.spyOn(console, "warn").mockImplementation(() => {});
+
+  /** A synced tab, then a server that goes down; " offline" is typed into the tab. */
+  async function offlineTab(): Promise<{ projectId: string; r: Running; a: ClientCollab }> {
+    const projectId = await createProject(ownerId, { [FILE]: INITIAL });
+    const r = await startServer(0, FAST);
+    const { collab: a } = openClient(projectId);
+    await until(() => synced(a), "first sync");
+    await crash(r);
+    await until(() => a.ws === null, "disconnected");
+    type(a, 11, " offline");
+    return { projectId, r, a };
+  }
+
+  it("typing the server already holds is not unsaved; release destroys at once and the server still writes it", async () => {
+    const projectId = await createProject(ownerId, { [FILE]: INITIAL });
+    await startServer(0, { saveMs: 60_000, gcMs: 200 });
+    const { collab: a } = openClient(projectId);
+    await until(() => synced(a), "first sync");
+    const socket = a.ws!;
+    type(a, 11, "!");
+    await until(() => updatesSent(socket).length > 0, "update sent", 3000);
+    await sleep(200);
+    expect(socket.readyState).toBe(WsWebSocket.OPEN);
+    expect(disk(projectId)).toBe(INITIAL); // the server has not saved
+    expect(client.hasUnsavedChanges(a)).toBe(false);
+    expect(client.anyUnsavedChanges()).toBe(false);
+
+    client.releaseCollaboration(a);
+    expect([WsWebSocket.CLOSING, WsWebSocket.CLOSED]).toContain(socket.readyState);
+    await until(() => socket.readyState === WsWebSocket.CLOSED, "socket closed", 1000);
+    const b = client.setupCollaboration(projectId, FILE, INITIAL, () => {}, () => {});
+    clients.push(b);
+    expect(b).not.toBe(a);
+    b.destroy(); // so the server's document has no tab and its GC runs
+    await until(() => disk(projectId) === "Hello world!", "server wrote the text", 10_000);
+  }, 30_000);
+
+  it("a read-only tab with local typing has nothing unsaved", async () => {
+    const projectId = await createProject(ownerId, { [FILE]: INITIAL });
+    const readLink = await createShareLink(projectId, ownerId, { permission: "read" });
+    await startServer(0, FAST);
+    const v = openClient(projectId, { shareToken: readLink });
+    await until(() => synced(v.collab), "first sync");
+    type(v.collab, 11, "!");
+    expect(client.hasUnsavedChanges(v.collab)).toBe(false);
+    expect(client.anyUnsavedChanges()).toBe(false);
+  });
+
+  it("released, taken over, typed again and released again: both edits reach the disk before the tab is destroyed", async () => {
+    const warn = warnQuiet();
+    try {
+      const { projectId, r, a } = await offlineTab(); // edit 1
+      client.releaseCollaboration(a);
+      const b = client.setupCollaboration(projectId, FILE, INITIAL, () => {}, () => {});
+      expect(b).toBe(a);
+      type(b, 19, " again"); // edit 2
+      client.releaseCollaboration(b);
+      expect(client.anyUnsavedChanges()).toBe(true);
+
+      const FINAL = "Hello world offline again";
+      const before = TestSocket.all.length;
+      await startServer(r.port, FAST);
+      const deadline = Date.now() + 20_000;
+      while (disk(projectId) !== FINAL && Date.now() < deadline) {
+        // Until the disk has edit 2, no socket of the collaboration is closed.
+        for (const s of TestSocket.all.slice(before)) expect(s.readyState).not.toBe(WsWebSocket.CLOSED);
+        await sleep(10);
+      }
+      expect(disk(projectId)).toBe(FINAL);
+      await until(() => !client.anyUnsavedChanges(), "nothing unsaved", 10_000);
+      expect(disk(projectId)).toBe(FINAL);
+      expect(b.ytext.toString()).toBe(FINAL);
+      const last = TestSocket.all.at(-1)!;
+      await until(() => last.readyState === WsWebSocket.CLOSED, "socket closed after the save", 10_000);
+    } finally {
+      warn.mockRestore();
+    }
+  }, 60_000);
+
+  it("whenProjectSaved waits for a draining collaboration", async () => {
+    const warn = warnQuiet();
+    try {
+      const { projectId, r, a } = await offlineTab();
+      expect(await client.whenProjectSaved("a-project-with-nothing", 500)).toBe(true);
+      client.releaseCollaboration(a);
+      expect(await client.whenProjectSaved(projectId, 500)).toBe(false);
+
+      await startServer(r.port, FAST);
+      await until(() => disk(projectId) === "Hello world offline", "edits on disk", 20_000);
+      expect(await client.whenProjectSaved(projectId, 10_000)).toBe(true);
+    } finally {
+      warn.mockRestore();
+    }
+  }, 40_000);
+
+  it("discarding a draining collaboration drops its edits and it never reconnects", async () => {
+    const warn = warnQuiet();
+    try {
+      const { projectId, r, a } = await offlineTab();
+      client.releaseCollaboration(a);
+      expect(client.anyUnsavedChanges()).toBe(true);
+      client.discardCollaborations(projectId, FILE);
+      expect(client.anyUnsavedChanges()).toBe(false);
+      expect(client.hasUnsavedChanges(a)).toBe(false);
+      const opened = TestSocket.all.length;
+
+      const r2 = await startServer(r.port, FAST);
+      await sleep(3000);
+      expect(TestSocket.all.length).toBe(opened);
+      expect(r2.wss.clients.size).toBe(0);
+      expect(disk(projectId)).toBe(INITIAL);
+    } finally {
+      warn.mockRestore();
+    }
+  }, 30_000);
+
+  it("discardCollaborations() with no arguments destroys a live attached tab", async () => {
+    const projectId = await createProject(ownerId, { [FILE]: INITIAL });
+    await startServer(0, FAST);
+    const { collab: a } = openClient(projectId);
+    await until(() => synced(a), "first sync");
+    const socket = a.ws!;
+    client.discardCollaborations();
+    await until(() => socket.readyState === WsWebSocket.CLOSED, "socket closed", 2000);
+    expect(client.collaborationSaves(a)).toBe(false);
+    const b = client.setupCollaboration(projectId, FILE, INITIAL, () => {}, () => {});
+    clients.push(b);
+    expect(b).not.toBe(a);
   });
 });
