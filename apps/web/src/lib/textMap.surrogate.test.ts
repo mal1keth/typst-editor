@@ -30,7 +30,10 @@ describe("mapOffset surrogate pairs", () => {
 
   it("identity still holds with astral characters", () => {
     const t = "x😀😀y";
-    for (let o = 0; o <= t.length; o++) expect(mapOffset(t, t, o)).toBe(o);
+    for (let o = 0; o <= t.length; o++) {
+      // An offset inside a pair has no valid position in the result: it moves back one.
+      expect(mapOffset(t, t, o)).toBe(splitsPair(t, o) ? o - 1 : o);
+    }
   });
 
   it("keeps offsets before and after the change", () => {
