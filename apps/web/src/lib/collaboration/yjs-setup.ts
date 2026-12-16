@@ -208,7 +208,7 @@ export function setupCollaboration(
     });
     ws.send(message);
     if (!base) deliveredSeq = Math.max(deliveredSeq, localSeq);
-    return message.length;
+    return message.byteLength;
   }
 
   /**
@@ -393,6 +393,7 @@ export function setupCollaboration(
   function connect() {
     if (destroyed) return;
     const ws = new WebSocket(wsUrl);
+    ws.binaryType = "arraybuffer";
     state.ws = ws;
     perf?.mark("tp:ws-connect", { path: filePath });
     // From this socket's creation to its first sync (ended in onmessage).
@@ -478,7 +479,7 @@ export function setupCollaboration(
               clearTimeout(sendTimer);
               sendTimer = null;
             }
-            const serverState = Y.encodeStateVectorFromUpdate(update);
+            const serverState = msg.stateVector;
             const diff = Y.encodeStateAsUpdate(state.doc, serverState);
             sendUpdate(ws, diff, restore ? serverState : undefined);
             if (restore) {

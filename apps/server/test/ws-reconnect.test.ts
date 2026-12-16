@@ -9,6 +9,14 @@ import { serve, type ServerType } from "@hono/node-server";
 import { Hono } from "hono";
 import WsWebSocket, { type WebSocketServer } from "ws";
 import * as Y from "yjs";
+import {
+  type DecodedFrame,
+  decodeClientFrame,
+  decodeServerFrame,
+  encodeClientUpdate,
+  encodeServerSync,
+  flattenServerFrame,
+} from "./ws-frames.js";
 import { GUEST_MAX_FILE_BYTES } from "../src/lib/guest.js";
 import { deleteProjectFile, readProjectFile, writeProjectFile } from "../src/lib/storage.js";
 import {
@@ -189,7 +197,9 @@ class TestSocket extends WsWebSocket {
     const cookie = cookieFor(url);
     super(url, { headers: cookie === null ? {} : { Cookie: cookie } });
     TestSocket.all.push(this);
-    this.on("message", (data) => this.received.push(JSON.parse(String(data))));
+    this.on("message", (data, isBinary) =>
+      this.received.push(flattenServerFrame(decodeServerFrame(data, isBinary)) as ServerMessage),
+    );
     this.on("close", (code) => {
       this.closeCode = code;
     });
@@ -201,11 +211,16 @@ class TestSocket extends WsWebSocket {
           handler &&
           ((event: { data: unknown }) => {
             const run = () => {
-              const msg = JSON.parse(String(event.data));
+              const decoded = decodeServerFrame(event.data);
+              const msg = flattenServerFrame(decoded);
               this.log.push(`handled:${msg.type}`);
-              if (stripLineage && "lineage" in msg) {
-                delete msg.lineage;
-                handler.call(this, { data: JSON.stringify(msg) });
+              if (stripLineage && msg.type === "sync") {
+                const d = decoded as DecodedFrame;
+                const header = { ...d.header };
+                delete header.lineage;
+                handler.call(this, {
+                  data: encodeServerSync(header, d.update, d.stateVector!),
+                });
               } else {
                 handler.call(this, event);
               }
@@ -223,7 +238,14 @@ class TestSocket extends WsWebSocket {
   }
 
   override send(data: Parameters<WsWebSocket["send"]>[0], ...rest: unknown[]): void {
-    const msg: ClientMessage = JSON.parse(String(data));
+    const frame = decodeClientFrame(data);
+    const msg: ClientMessage = {
+      type: "update",
+      data: Array.from(frame.update),
+      seq: frame.header.seq as number,
+      base: frame.base ? Array.from(frame.base) : undefined,
+      ref: frame.header.ref as string | undefined,
+    };
     const restore = msg.type === "update" && msg.base !== undefined;
     this.sent.push(msg);
     this.log.push(restore ? "sent:restore" : `sent:${msg.type}`);
@@ -231,7 +253,11 @@ class TestSocket extends WsWebSocket {
     if (restore && loseRestores) return;
     if (restore && spoilRestores) {
       const noSuchState = Y.encodeStateVector(new Map([[1, 1]]));
-      data = JSON.stringify({ ...msg, base: Array.from(noSuchState) });
+      data = encodeClientUpdate(
+        { seq: msg.seq!, ref: msg.ref },
+        frame.update,
+        noSuchState,
+      );
     }
     (super.send as (...args: unknown[]) => void)(data, ...rest);
   }
@@ -390,14 +416,14 @@ interface RawOptions {
 /** A bare socket with the current protocol version. */
 function openRaw(r: Running, projectId: string, opts: RawOptions = {}): RawSocket {
   const { session, cookie = ownerCookie, file = FILE } = opts;
-  const query = session === undefined ? "v=2" : `v=2&session=${encodeURIComponent(session)}`;
+  const query = session === undefined ? "v=3" : `v=3&session=${encodeURIComponent(session)}`;
   const ws = new WsWebSocket(`ws://127.0.0.1:${r.port}/ws/yjs/${projectId}/${file}?${query}`, {
     headers: { Cookie: cookie },
   });
   const messages: ServerMessage[] = [];
   const waiting: Array<{ type: string; resolve: (msg: ServerMessage) => void }> = [];
-  ws.on("message", (data) => {
-    const msg: ServerMessage = JSON.parse(String(data));
+  ws.on("message", (data, isBinary) => {
+    const msg = flattenServerFrame(decodeServerFrame(data, isBinary)) as ServerMessage;
     messages.push(msg);
     for (const w of waiting.filter((w) => w.type === msg.type)) {
       waiting.splice(waiting.indexOf(w), 1);
@@ -844,7 +870,7 @@ describe("sessions", () => {
     try {
       await raw.next("sync");
       const empty = Y.encodeStateAsUpdate(new Y.Doc());
-      raw.ws.send(JSON.stringify({ type: "update", data: Array.from(empty), seq }));
+      raw.ws.send(encodeClientUpdate({ seq }, empty));
       expect((await raw.next("saved")).seq).toBe(seq);
     } finally {
       raw.ws.terminate();
@@ -908,7 +934,7 @@ describe("sessions", () => {
       const before = Y.encodeStateVector(doc);
       doc.getText("content").insert(0, "y");
       const update = Y.encodeStateAsUpdate(doc, before);
-      first.ws.send(JSON.stringify({ type: "update", data: Array.from(update), seq: 1 }));
+      first.ws.send(encodeClientUpdate({ seq: 1 }, update));
       const code = await new Promise<number>((resolve) => first.ws.on("close", resolve));
       expect(code).toBe(1009);
 
@@ -916,7 +942,7 @@ describe("sessions", () => {
       // the same change must not be acknowledged.
       const second = openRaw(r, projectId, { session: "guest-tab-two", cookie });
       expect((await second.next("sync")).savedSeq).toBeUndefined();
-      second.ws.send(JSON.stringify({ type: "update", data: Array.from(update), seq: 1 }));
+      second.ws.send(encodeClientUpdate({ seq: 1 }, update));
       await expect(second.next("saved", 500)).rejects.toThrow("timeout");
       second.ws.terminate();
       expect(await savedSeqFor(r, projectId, "guest-tab-one", { cookie })).toBeUndefined();
@@ -947,12 +973,12 @@ describe("sessions", () => {
       const sync = await raw.next("sync");
       expect(sync.missing).toBe(true);
       const empty = Y.encodeStateAsUpdate(new Y.Doc());
-      raw.ws.send(JSON.stringify({ type: "update", data: Array.from(empty), seq: 1 }));
+      raw.ws.send(encodeClientUpdate({ seq: 1 }, empty));
       await expect(raw.next("saved", 500)).rejects.toThrow("timeout");
 
       const doc = new Y.Doc();
       doc.getText("content").insert(0, "new");
-      raw.ws.send(JSON.stringify({ type: "update", data: Array.from(Y.encodeStateAsUpdate(doc)), seq: 2 }));
+      raw.ws.send(encodeClientUpdate({ seq: 2 }, Y.encodeStateAsUpdate(doc)));
       expect((await raw.next("saved")).seq).toBe(2);
       expect(readProjectFile(projectId, "new.typ")).toBe("new");
     } finally {
@@ -1329,6 +1355,7 @@ describe("protocol version", () => {
   it.each([
     ["no version", ""],
     ["an older version", "?v=1"],
+    ["the previous version (2)", "?v=2&session=tab-old-0123456"],
   ])("a socket with %s is closed with 1008 before anything is sent", async (_label, query) => {
     const projectId = await createProject(ownerId, { [FILE]: INITIAL });
     const r = await startServer(0, FAST);

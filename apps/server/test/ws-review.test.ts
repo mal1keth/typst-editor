@@ -14,6 +14,7 @@ import { eq } from "drizzle-orm";
 import { db, schema } from "../src/db/index.js";
 import { statSync } from "node:fs";
 import { readProjectFile, resolveProjectPath } from "../src/lib/storage.js";
+import { decodeServerFrame, encodeClientUpdate, flattenServerFrame, buildFrame } from "./ws-frames.js";
 import { addCollaborator, authCookie, createProject, createShareLink, createUser } from "./helpers.js";
 
 // notifyProjectChanged is the last thing a save does; making it throw once
@@ -115,6 +116,8 @@ interface ServerMessage {
   missing?: boolean;
   seq?: number;
   replaced?: boolean;
+  full?: boolean;
+  stateVector?: Uint8Array;
 }
 
 interface Raw {
@@ -141,14 +144,16 @@ let ownerCookie: string;
 /** A bare socket with the current protocol version. */
 function openRaw(r: Running, projectId: string, opts: RawOptions = {}): Raw {
   const { session, shareToken, file = FILE } = opts;
-  const query = new URLSearchParams({ v: "2" });
+  const query = new URLSearchParams({ v: "3" });
   if (session !== undefined) query.set("session", session);
   if (shareToken !== undefined) query.set("shareToken", shareToken);
   const ws = new WsWebSocket(`ws://127.0.0.1:${r.port}/ws/yjs/${projectId}/${file}?${query}`, {
     headers: shareToken === undefined ? { Cookie: opts.cookie ?? ownerCookie } : {},
   });
   const messages: ServerMessage[] = [];
-  ws.on("message", (data) => messages.push(JSON.parse(String(data))));
+  ws.on("message", (data, isBinary) =>
+    messages.push(flattenServerFrame(decodeServerFrame(data, isBinary)) as ServerMessage),
+  );
   ws.on("error", () => {});
   const closed = new Promise<{ code: number; reason: string }>((resolve) =>
     ws.on("close", (code, reason) => resolve({ code, reason: reason.toString() })),
@@ -164,7 +169,19 @@ async function nth(raw: Raw, type: string, n = 1, ms = 5000): Promise<ServerMess
   return ofType(raw, type)[n - 1];
 }
 
+/** Sends a message: an `update` as a binary frame, anything else as JSON text. */
 function send(raw: Raw, msg: unknown): void {
+  const m = msg as { type: string; data?: number[]; base?: number[]; seq?: number; ref?: string };
+  if (m.type === "update") {
+    raw.ws.send(
+      encodeClientUpdate(
+        { seq: m.seq, ...(m.ref !== undefined ? { ref: m.ref } : {}) },
+        new Uint8Array(m.data!),
+        m.base ? new Uint8Array(m.base) : undefined,
+      ),
+    );
+    return;
+  }
   raw.ws.send(JSON.stringify(msg));
 }
 
@@ -486,29 +503,85 @@ describe("refused restores", () => {
   }, 30_000);
 });
 
+// ── v=3 binary frames ─────────────────────────────────────────────────
+
+describe("binary frames", () => {
+  it("the sync's stateVector is the server document's, and its size is the update's plus a small frame", async () => {
+    const projectId = await createProject(ownerId, { [FILE]: INITIAL });
+    const r = await startServer(SLOW);
+    const raw = openRaw(r, projectId, { session: "tab-sv-012345678" });
+    let frame: Buffer | undefined;
+    raw.ws.on("message", (data, isBinary) => {
+      if (isBinary && !frame) frame = data as Buffer;
+    });
+    const sync = await nth(raw, "sync");
+    const doc = docOf(sync);
+    expect(Buffer.from(sync.stateVector!)).toEqual(Buffer.from(Y.encodeStateVector(doc)));
+    expect(sync.full).toBe(true);
+    expect(frame!.length).toBeLessThanOrEqual(sync.data!.length + sync.stateVector!.length + 64 + 256);
+  });
+
+  it("a read-only socket's binary update is ignored: no ack, no relay, socket kept", async () => {
+    const projectId = await createProject(ownerId, { [FILE]: INITIAL });
+    const readLink = await createShareLink(projectId, ownerId, { permission: "read" });
+    const r = await startServer(SLOW);
+    const viewer = openRaw(r, projectId, { shareToken: readLink });
+    const writer = openRaw(r, projectId, { session: "tab-writer-0123" });
+    const sync = await nth(viewer, "sync");
+    await nth(writer, "sync");
+    send(viewer, edit(docOf(sync), (t) => t.insert(0, "HACK"), 1));
+    viewer.ws.send(Buffer.from([9, 9, 9]));
+    await sleep(300);
+    expect(ofType(writer, "update")).toHaveLength(0);
+    expect(ofType(viewer, "saved")).toHaveLength(0);
+    expect(viewer.ws.readyState).toBe(WsWebSocket.OPEN);
+  });
+
+  it("a v=2 or versionless socket is refused before anything is sent", async () => {
+    const projectId = await createProject(ownerId, { [FILE]: INITIAL });
+    const r = await startServer(SLOW);
+    for (const query of ["v=2&session=tab-old-0123456", "session=tab-old-0123456"]) {
+      const ws = new WsWebSocket(`ws://127.0.0.1:${r.port}/ws/yjs/${projectId}/${FILE}?${query}`, {
+        headers: { Cookie: ownerCookie },
+      });
+      let received = 0;
+      ws.on("message", () => received++);
+      const close = await new Promise<{ code: number; reason: string }>((resolve) =>
+        ws.on("close", (code, reason) => resolve({ code, reason: reason.toString() })),
+      );
+      expect(close).toEqual({ code: 1008, reason: "This page is out of date. Reload it to keep editing." });
+      expect(received).toBe(0);
+    }
+  });
+});
+
 // ── M3: malformed and incomplete updates ──────────────────────────────
 
 describe("updates the server cannot use", () => {
-  it("an update whose data or base is not an array is ignored, and the socket keeps working", async () => {
+  it("an unreadable update or base closes the sender with 1008", async () => {
     const projectId = await createProject(ownerId, { [FILE]: INITIAL });
     const r = await startServer(SLOW);
-    const raw = openRaw(r, projectId, { session: "tab-bad-0123456" });
-    const sync = await nth(raw, "sync");
-
-    // Before the check, `new Uint8Array(2)` was a valid empty update (and was
-    // acknowledged), and `new Uint8Array(1)` an empty base (and was refused).
-    send(raw, { type: "update", data: 2, seq: 1 });
-    send(raw, { type: "update", data: "ab", seq: 2 });
-    send(raw, { type: "update", data: { length: 2 }, seq: 3 });
-    send(raw, { type: "update", base: 1, data: [0, 0], seq: 4 });
-    send(raw, { type: "update", base: "ab", data: [0, 0], seq: 5 });
-    send(raw, { type: "update", base: null, data: [0, 0], seq: 6 });
-    await sleep(300);
-    expect(raw.messages.map((m) => m.type).filter((t) => t !== "presence")).toEqual(["sync"]);
-
-    send(raw, noop(7));
-    expect(await nth(raw, "saved")).toEqual({ type: "saved", lineage: sync.lineage, diskHash: hash(INITIAL), seq: 7 });
-    expect(raw.ws.readyState).toBe(WsWebSocket.OPEN);
+    const header = Buffer.from(JSON.stringify({ seq: 1 }));
+    const good = Y.encodeStateAsUpdate(new Y.Doc());
+    const frames: Array<[string, Buffer | string]> = [
+      ["unknown tag", buildFrame(9, [header, good])],
+      ["one section", buildFrame(2, [header])],
+      ["four sections", buildFrame(2, [header, good, good, good])],
+      ["header not JSON", buildFrame(2, [Buffer.from("nope"), good])],
+      ["header not an object", buildFrame(2, [Buffer.from("[1]"), good])],
+      ["trailing bytes", Buffer.concat([buildFrame(2, [header, good]), Buffer.from([7])])],
+      ["truncated section", buildFrame(2, [header, good]).subarray(0, -1)],
+      ["unreadable base", buildFrame(2, [header, good, Buffer.from([255, 255, 255, 255])])],
+      ["empty frame", Buffer.alloc(0)],
+      ["update as a text frame", JSON.stringify({ type: "update", data: Array.from(good), seq: 1 })],
+    ];
+    for (const [label, frame] of frames) {
+      const raw = openRaw(r, projectId, { session: "tab-bad-0123456" });
+      await nth(raw, "sync");
+      raw.ws.send(frame);
+      expect(await raw.closed, label).toEqual({ code: 1008, reason: MALFORMED_UPDATE_REASON });
+      expect(ofType(raw, "saved"), label).toHaveLength(0);
+    }
   });
 
   it("an update with missing dependencies closes the socket with 1008 and is never acknowledged", async () => {
@@ -679,7 +752,7 @@ describe("updates that cannot be read", () => {
     const cut = sameClientGap().data.slice(0, -1);
     expect(() => Y.applyUpdate(new Y.Doc(), new Uint8Array(cut))).toThrow();
 
-    send(a, { type: "update", data: cut, seq: 1 });
+    send(a, { type: "update", data: Array.from(cut), seq: 1 });
     expect(await a.closed).toEqual({ code: 1008, reason: MALFORMED_UPDATE_REASON });
     expect(ofType(a, "saved")).toHaveLength(0);
 

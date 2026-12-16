@@ -529,6 +529,7 @@ export function handleYjsConnection(
     ws.send(
       encodeSync({
         data: Y.encodeStateAsUpdate(doc),
+        stateVector: Y.encodeStateVector(doc),
         lineage: state.lineage,
         // The text on disk as this document knows it (see DocState.diskHash).
         diskHash: state.diskHash,
@@ -545,7 +546,7 @@ export function handleYjsConnection(
    * Sends the part of an update that integrated to the other sockets on this
    * file; one that has not read what it was sent is closed instead.
    */
-  function broadcast(payload: string): void {
+  function broadcast(payload: string | Uint8Array): void {
     for (const conn of state.conns) {
       if (conn === ws || conn.readyState !== 1) continue;
       if (conn.bufferedAmount > maxSyncBufferedBytes) {
@@ -577,6 +578,13 @@ export function handleYjsConnection(
       const msg = decodeClientMessage(event.data);
       if (!msg) return;
 
+      if (msg.type === "unreadable") {
+        // Read-only sockets' frames are ignored, whatever they hold.
+        if (permission === "read") return;
+        ws.close(WS_CLOSE_POLICY_VIOLATION, MALFORMED_UPDATE_REASON);
+        return;
+      }
+
       if (msg.type === "update") {
         // Reject updates from read-only users
         if (permission === "read") return;
@@ -596,13 +604,19 @@ export function handleYjsConnection(
           }
           restores.push(now);
         }
-        if (
-          restore &&
-          !sameStateVector(
-            Y.decodeStateVector(msg.base!),
-            Y.decodeStateVector(Y.encodeStateVector(doc)),
-          )
-        ) {
+        let baseMatches = true;
+        if (restore) {
+          try {
+            baseMatches = sameStateVector(
+              Y.decodeStateVector(msg.base!),
+              Y.decodeStateVector(Y.encodeStateVector(doc)),
+            );
+          } catch {
+            ws.close(WS_CLOSE_POLICY_VIOLATION, MALFORMED_UPDATE_REASON);
+            return;
+          }
+        }
+        if (!baseMatches) {
           sendSync();
           return;
         }

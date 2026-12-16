@@ -1,4 +1,5 @@
 import { describe, it, expect, beforeAll, afterAll } from "vitest";
+import { decodeServerFrame, encodeClientUpdate, flattenServerFrame } from "./ws-frames.js";
 import { Hono } from "hono";
 import { serve, type ServerType } from "@hono/node-server";
 import { createNodeWebSocket } from "@hono/node-ws";
@@ -49,8 +50,8 @@ function connect(port: number, path: string, cookie?: string): Conn {
   let resolveFirst!: (m: ServerMessage) => void;
   const firstMessage = new Promise<ServerMessage>((r) => (resolveFirst = r));
   ws.on("open", () => (opened = true));
-  ws.on("message", (data) => {
-    const msg = JSON.parse(String(data));
+  ws.on("message", (data, isBinary) => {
+    const msg = flattenServerFrame(decodeServerFrame(data, isBinary)) as ServerMessage;
     messages.push(msg);
     if (messages.length === 1) resolveFirst(msg);
   });
@@ -145,7 +146,7 @@ describe("allowed connections", () => {
     const d = new Y.Doc();
     Y.applyUpdate(d, new Uint8Array(sync.data));
     d.getText("content").insert(0, "HACKED ");
-    reader.ws.send(JSON.stringify({ type: "update", data: Array.from(Y.encodeStateAsUpdate(d)) }));
+    reader.ws.send(encodeClientUpdate({}, Y.encodeStateAsUpdate(d)));
     await sleep(300);
     expect(owner.messages.filter((m) => m.type === "update")).toHaveLength(0);
 

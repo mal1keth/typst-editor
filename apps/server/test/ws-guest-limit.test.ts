@@ -9,6 +9,7 @@ import { GUEST_MAX_FILE_BYTES, GUEST_MAX_PROJECT_BYTES } from "../src/lib/guest.
 import { readProjectFile } from "../src/lib/storage.js";
 import { createYjsWebSocket, YJS_PROTOCOL_VERSION } from "../src/ws/yjs-route.js";
 import { _openDocKeysForTests, handleYjsConnection } from "../src/ws/yjs-server.js";
+import { decodeServerFrame, encodeClientUpdate, type DecodedFrame } from "./ws-frames.js";
 import { authCookie, createGuest, createProject, createUser } from "./helpers.js";
 
 // Documents are saved 5 s after the last edit (yjs-server.ts scheduleSave).
@@ -44,7 +45,7 @@ function connect(projectId: string, cookie: string, filePath = "main.typ"): Conn
   const doc = new Y.Doc();
   const synced = new Promise<void>((resolve) =>
     ws.once("message", (data) => {
-      Y.applyUpdate(doc, new Uint8Array(JSON.parse(String(data)).data));
+      Y.applyUpdate(doc, (decodeServerFrame(data, true) as DecodedFrame).update);
       resolve();
     }),
   );
@@ -59,7 +60,7 @@ function insert(c: Conn, text: string): void {
   const before = Y.encodeStateVector(c.doc);
   c.doc.getText("content").insert(0, text);
   const update = Y.encodeStateAsUpdate(c.doc, before);
-  c.ws.send(JSON.stringify({ type: "update", data: Array.from(update) }));
+  c.ws.send(encodeClientUpdate({}, update));
 }
 
 function withTimeout<T>(p: Promise<T>, ms: number, label: string): Promise<T> {
