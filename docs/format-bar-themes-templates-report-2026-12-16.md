@@ -169,6 +169,70 @@ Rather than add more special cases, the format commands were redesigned (decisio
 
 The branch also merges `origin/main` (the reconnect fix, PR #4) without conflicts.
 
+## Third review: narrower scope and a rendered-output oracle (2026-12-17)
+
+The third review found that the per-character check still let some structural changes through:
+- triple-clicking a paragraph and pressing Bold merged it with the next one;
+- a selection across two bullets re-nested them;
+- wrapping a `#set` line cut its scope;
+- Bold on a heading with a label detached the label.
+
+It also found that the fuzz test couldn't see any of these.
+
+**The scope is narrower now (D-048, D-052):**
+- **Inline commands:** bold, italic, the wrappers, colour, maths, inline raw and reference work inside a
+  single paragraph, list item or heading. A selection is trimmed of whitespace, moved past a leading `=`,
+  `-`, `+` or `N.` marker, and shrunk off labels. If it still crosses a block, touches a
+  `#set`/`#show`/`#let`/`#import`/`#include` line, or has a label in the middle, the command refuses.
+  Triple-clicking a heading or bullet and pressing Bold wraps its content.
+- **Line commands:** headings and lists change only each line's marker.
+- **The validator** also checks that every block outside the edit keeps its kind, depth and level, at its
+  mapped position.
+
+**A new oracle,** `formatCommands.render.fuzz.test.ts` (D-049, D-051, D-052):
+- It compiles the document before and after each edit with the Typst CLI's HTML export (Typst 0.15.1; CI
+  installs it with a checksum) and compares the rendered blocks: paragraphs, list items with depth, headings
+  with level, and their text.
+- It also checks that the edit adds or removes exactly one formatting element holding the selected text, and
+  that typst.ts compiles the result with no warnings.
+- Its generator covers blank lines, nested and numbered lists, labelled headings, `#set`/`#show`/`#let`
+  lines with visible show rules, references, URLs, raw text and maths.
+- Before the fixes it caught every review class on the old code: 100 paragraph merges, 506 structure changes
+  and 166 code-or-label breaks.
+- Now none of its 5,000 cases fail.
+
+**Refusal rates (all cases / plain prose):**
+
+| Command | All cases | Plain prose |
+|---|---|---|
+| Bold | 50.4% | 10.3% |
+| Italic | 50.7% | 11.0% |
+| Underline | 52.5% | 15.9% |
+| Strike | 43.1% | 6.7% |
+| Highlight | 43.5% | 11.5% |
+| Superscript | 46.9% | 10.1% |
+| Subscript | 52.0% | 16.8% |
+| Small caps | 44.2% | 8.3% |
+| Colour | 51.9% | 13.3% |
+| Code | 40.7% | 9.3% |
+| Reference | 53.2% | 10.5% |
+| Heading | 36.8% | 0% |
+| List | 39.9% | 0% |
+| Maths | 97.0% | 95.7% |
+
+- On plain prose every inline command refuses less than the 35% limit. Line commands never refuse plain prose.
+- Maths is exempt: it refuses multi-letter words by design.
+- The "all cases" figures are high because the generator deliberately aims at awkward selections across
+  markup.
+
+**Still open:**
+- **Validator parsing:** it still parses the whole document for each candidate (D-050, a follow-up).
+- **Term lines:** `/ Term: …` stay refused.
+- **Merged main:** the branch merges `origin/main` again (PR #6, the performance work). The only conflict
+  was the web `test` script, which now runs both vitest and the new `node --test` render test.
+- **PR #7 (the Yjs editor binding):** still open. When it merges, `main` gets merged here, and "one undo
+  per click" is re-checked with `Y.UndoManager`.
+
 ## How the work was done
 
 The run used planner-worker-swarm:
