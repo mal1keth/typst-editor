@@ -14,7 +14,7 @@ interface PreviewPanelProps {
   pages: PageInfo[];
   doc: RenderDoc | null;
   /** A plain click on a page (Typst pt from the page's top-left). */
-  onPageClick?: (p: PagePoint) => void;
+  onPageClick?: (p: PagePoint, pointerType: string) => void;
   /** Scroll this point (Typst pt on a page) into view and mark it; a new seq reveals again. */
   reveal?: { page: number; x: number; y: number; seq: number } | null;
 }
@@ -44,7 +44,7 @@ export const PreviewPanel = memo(function PreviewPanel({
   const sectionRef = useRef<HTMLElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
   const [zoom, setZoom] = useState(1);
-  const downRef = useRef<{ x: number; y: number } | null>(null);
+  const downRef = useRef<{ x: number; y: number; pointerType: string } | null>(null);
   const [containerWidth, setContainerWidth] = useState(0);
   const [activePageIndex, setActivePageIndex] = useState(0);
   // Latest width, read when a draw attaches (the width may change while it renders).
@@ -628,7 +628,7 @@ export const PreviewPanel = memo(function PreviewPanel({
         ref={scrollRef}
         tabIndex={0}
         className="h-full w-full overflow-auto bg-well focus-visible:outline-offset-[-2px]"
-        onPointerDown={onPageClick ? (e) => { downRef.current = { x: e.clientX, y: e.clientY }; } : undefined}
+        onPointerDown={onPageClick ? (e) => { downRef.current = { x: e.clientX, y: e.clientY, pointerType: e.pointerType }; } : undefined}
         onClick={onPageClick ? (e) => {
           const down = downRef.current;
           const el = scrollRef.current;
@@ -646,7 +646,7 @@ export const PreviewPanel = memo(function PreviewPanel({
             zoom: zoomRef.current,
             pages, layout: pageLayout, padding: PADDING, containerWidth, pixelPerPt: PIXEL_PER_PT,
           });
-          if (pt) onPageClick(pt);
+          if (pt) onPageClick(pt, down.pointerType);
         } : undefined}
       >
       {pages.length > 0 && containerWidth > 0 && (
