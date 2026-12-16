@@ -131,16 +131,25 @@ function sendToWorker(msg: Record<string, unknown>, timeoutMs = 60000): Promise<
     const id = workerNextId++;
     // Two phases: the compiler download/instantiate gets INIT_TIMEOUT_MS; the
     // compile timeout only starts once the worker reports "started".
-    let timer: ReturnType<typeof setTimeout> = setTimeout(() => {
-      if (workerPending.has(id)) {
-        workerPending.delete(id);
-        reject(new Error("Compiler load timed out"));
-      }
-    }, INIT_TIMEOUT_MS);
+    const startedScheme = msg.type === "compile" || msg.type === "init";
+    let timer: ReturnType<typeof setTimeout> = startedScheme
+      ? setTimeout(() => {
+          if (workerPending.has(id)) {
+            workerPending.delete(id);
+            reject(new Error("Compiler load timed out"));
+          }
+        }, INIT_TIMEOUT_MS)
+      : setTimeout(() => {
+          if (workerPending.has(id)) {
+            workerPending.delete(id);
+            reject(new Error("Worker request timed out"));
+          }
+        }, timeoutMs);
     workerPending.set(id, {
       resolve: (v) => { clearTimeout(timer); resolve(v); },
       reject: (e) => { clearTimeout(timer); reject(e); },
       onStarted: () => {
+        if (!startedScheme) return;
         clearTimeout(timer);
         timer = setTimeout(() => {
           if (workerPending.has(id)) {
@@ -493,7 +502,7 @@ export function useTypstCompiler(
 
   const jumpFromClick = useCallback(async (page: number, x: number, y: number): Promise<JumpTarget | null> => {
     try {
-      const r = await sendToWorker({ type: "jump-click", page, x, y }, 10_000);
+      const r = await sendToWorker({ type: "jump-click", page, x, y }, 5000);
       return r.target ?? null;
     } catch {
       return null;
@@ -502,7 +511,7 @@ export function useTypstCompiler(
 
   const locateCursor = useCallback(async (path: string, offset: number, text: string): Promise<PreviewPosition[]> => {
     try {
-      const r = await sendToWorker({ type: "jump-cursor", path, offset, text }, 10_000);
+      const r = await sendToWorker({ type: "jump-cursor", path, offset, text }, 5000);
       return r.positions ?? [];
     } catch {
       return [];

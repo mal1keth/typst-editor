@@ -34,6 +34,16 @@ function rawCompiler(c: TypstCompiler | null): RawJump | null {
   return raw && typeof raw.jump_from_click === "function" ? (raw as RawJump) : null;
 }
 
+function stripBom(text: string): string {
+  return text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
+}
+
+function sameSources(a: Map<string, string>, b: Map<string, string>): boolean {
+  if (a.size !== b.size) return false;
+  for (const [path, text] of a) if (b.get(path) !== text) return false;
+  return true;
+}
+
 function clearJump(c: TypstCompiler | null) {
   compiled = new Map();
   try {
@@ -362,7 +372,7 @@ async function doMount(
         c.mapShadow(vfsPath, bytes);
       } else {
         c.addSource(vfsPath, file.content);
-        sources.set(file.path, file.content);
+        sources.set(file.path, stripBom(file.content));
       }
     }
   }
@@ -404,7 +414,7 @@ async function handleMessage(e: MessageEvent) {
       if (!justMounted && msg.activeFilePath && msg.activeFileContent !== null) {
         const addSource = perf?.begin("tp:worker:add-source");
         c.addSource("/" + msg.activeFilePath, msg.activeFileContent);
-        sources.set(msg.activeFilePath, msg.activeFileContent);
+        sources.set(msg.activeFilePath, stripBom(msg.activeFileContent));
         addSource?.end();
       }
 
@@ -433,7 +443,9 @@ async function handleMessage(e: MessageEvent) {
         });
 
         if (compileResult.result) {
-          compiled = new Map(sources);
+          // A PDF compile does not refresh the jump state: if the sources moved on since the
+          // preview compile, clicks must do nothing until the next preview compile.
+          if (!sameSources(sources, compiled)) clearJump(c);
           const result = new Uint8Array(compileResult.result);
           self.postMessage(
             { id: msg.id, type: "compiled", success: true, result, diagnostics: compileResult.diagnostics ?? [], ...(perf && { perf: perf.report() }) },
@@ -491,13 +503,13 @@ async function handleMessage(e: MessageEvent) {
       try {
         const raw = rawCompiler(compiler);
         const r = raw?.jump_from_click(msg.page, msg.x, msg.y) as
-          | { kind: string; path?: string; offset?: number; url?: string; page?: number; x?: number; y?: number }
+          | { kind: string; package?: string | null; path?: string; offset?: number; url?: string; page?: number; x?: number; y?: number }
           | undefined
           | null;
         if (r?.kind === "file" && typeof r.path === "string" && typeof r.offset === "number") {
           const path = r.path.replace(/^\/+/, "");
           const text = compiled.get(path);
-          if (text !== undefined) target = { kind: "file", path, offset: r.offset, compiledText: text };
+          if (r.package == null && text !== undefined) target = { kind: "file", path, offset: r.offset, compiledText: text };
         } else if (r?.kind === "url" && typeof r.url === "string") {
           target = { kind: "url", url: r.url };
         } else if (r?.kind === "position") {
