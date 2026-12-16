@@ -196,3 +196,17 @@ wasm-opt and is not investigated). `BUILD_INFO.wasmSha256` is informational. Tru
 CI builds the release once and the committed pin holds that asset's sha256; `patchSha256` identifies
 which patch a build came from.
 Applies to: later shipping leaf
+
+## D-012: Explicit clear, offset-based positioning
+Decision:
+1. Add `#[wasm_bindgen] pub fn clear_jump(&self)` on `TypstCompiler`: empties the slot (frees the
+   retained world and document). `reset()` still does not clear it (the worker resets before many
+   compiles while the preview keeps showing the last document). The app worker calls `clear_jump()`
+   whenever it (re)mounts a project's files.
+2. Apps position the editor cursor by `offset` (UTF-16, mapped per D-010), never by `line`/`column`:
+   Typst's `Lines` also breaks lines at VT, FF, NEL, U+2028 and U+2029, CodeMirror does not.
+   `line`/`column` stay in the result as information.
+3. Known and accepted (documented in the README, not fixed): `FileId` interning in
+   `jump_from_cursor` is never freed (pass only project paths); build.sh's lock is a best-effort
+   mkdir lock (races only if a build is SIGKILLed while others wait).
+Applies to: J-6, later app leaves
