@@ -166,7 +166,7 @@ pub fn client_ip(headers: &HeaderMap, peer: Option<SocketAddr>) -> String {
         headers.get_all("x-forwarded-for").iter().filter_map(|v| v.to_str().ok()).collect();
     if !lines.is_empty() {
         let xff = lines.join(", ");
-        if let Some(last) = xff.split(',').map(js_trim).filter(|s| !s.is_empty()).next_back() {
+        if let Some(last) = xff.split(',').map(js_trim).rfind(|s| !s.is_empty()) {
             return ip_bucket(last);
         }
     }

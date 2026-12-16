@@ -180,6 +180,7 @@ pub(super) fn push_message(body: &Value) -> Result<String, AppError> {
     Ok(message)
 }
 
+#[allow(clippy::result_large_err)] // AppError is large; boxing would touch every caller
 async fn push_inner(
     state: &AppState,
     gh: &GithubClient,
@@ -211,7 +212,7 @@ async fn push_inner(
     let (st, pid) = (state.storage.clone(), project_id.to_string());
     let plan = tokio::task::spawn_blocking(move || plan_push(&st, &pid, &remote))
         .await
-        .map_err(|e| AppError::internal(e))??;
+        .map_err(AppError::internal)??;
     if plan.changed.is_empty() && plan.deleted.is_empty() {
         return Err(PushErr::App(AppError::json(StatusCode::BAD_REQUEST, "Nothing to push — all files match remote.")));
     }
@@ -224,7 +225,7 @@ async fn push_inner(
                 let p = path.clone();
                 let content = tokio::task::spawn_blocking(move || st.read_bytes(&pid, &p))
                     .await
-                    .map_err(|e| AppError::internal(e))??;
+                    .map_err(AppError::internal)??;
                 let Some(content) = content else { return Ok::<_, PushErr>(None) };
                 let b64 = base64::engine::general_purpose::STANDARD.encode(&content);
                 let blob = gh.create_blob(owner, repo, &b64).await?;
@@ -240,7 +241,7 @@ async fn push_inner(
     }
     let tree = gh.create_tree(owner, repo, Value::Array(tree_entries), &base_tree).await?;
     let tree_sha = str_of(&tree, "sha").unwrap_or("").to_string();
-    let commit = gh.create_commit(owner, repo, message, &tree_sha, &[parent.clone()]).await?;
+    let commit = gh.create_commit(owner, repo, message, &tree_sha, std::slice::from_ref(&parent)).await?;
     let commit_sha = str_of(&commit, "sha").unwrap_or("").to_string();
     gh.update_ref(owner, repo, &format!("heads/{branch}"), &commit_sha).await?;
     set_sync(state, project_id, &commit_sha).await?;

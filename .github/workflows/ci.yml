@@ -117,10 +117,8 @@ jobs:
       - name: Test
         run: cargo test --locked
 
-      # No -D warnings yet: clippy reports 8 warnings in the library today
-      # (a later fix leaf cleans them, then this gains -- -D warnings).
       - name: Clippy
-        run: cargo clippy --locked
+        run: cargo clippy --locked --all-targets -- -D warnings
 
   parity:
     name: Parity suite (Node and Rust)
