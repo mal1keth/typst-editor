@@ -92,6 +92,31 @@ the owner on 2026-12-16. Everything below is on branch `feat/format-bar-themes-t
 - **Swarm files:** the decision log and the two design specs are in `docs/superpowers/specs/` (`2026-12-16-*-decisions.md`, `*-ui-design.md`, `*-art-direction.md`).
   The build plan, ledger and field guide were scratch and are not in the repo.
 
+## After the PR review (2026-12-16)
+
+An independent Opus review of PR #5 found one Important issue and eleven Minor ones. These are fixed on the
+branch (decisions D-033 to D-036):
+- **Underscores:** `_` inside a word counts as part of it, so Bold in `foo_bar` gives `*foo_bar*`.
+- **Wrapping never breaks markup:** when markup would break or change meaning, the commands use
+  `#strong[…]`/`#emph[…]` or do nothing.
+- **Unwrap joins nothing:** unwrapping no longer merges neighbouring equations or `2**3`.
+- **Reference menu:** picking a label after a typed `@` no longer gives `@@label`, and the empty-state hint
+  suggests a figure label (with the heading-numbering note).
+- **No empty edits:** "Normal text" on a plain line does nothing.
+- **Sample names:** five names that resembled real organisations were renamed (D-035).
+- **Compile tests:** a new test compiles every command's output with the real Typst compiler.
+
+Left as follow-ups:
+- **Syntax context:** commands ignore code, math, raw text, labels, references and URLs. Wrapping inside
+  `#set text(size: 12pt)` or a URL still produces odd markup. The fix is to consult the Lezer tree.
+- **Multiple cursors:** the editor doesn't allow them today; the command code handles them, but two cursors
+  in one word would double-apply.
+- **Phone keyboards:** untested on real devices: soft-keyboard selection, IME composition, and the bar
+  while the keyboard is open.
+- **Raw fences:** `toggleRaw` can pair the closing fence of one block with the opening fence of the next.
+- **Read-only:** read-only safety rests on the mount-time prop only.
+- **Label false positives:** label scanning still uses a regex: labels inside strings and math are offered.
+
 ## How the work was done
 
 The run used planner-worker-swarm:
