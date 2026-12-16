@@ -40,3 +40,5 @@
 {"leaf": "Y-1", "attempt": 1, "model": "sonnet", "status": "done", "tokens": 41799, "note": "jumpState tests 10/15 fail on stub; serial recorded at replaceDoc"}
 {"verify": "after Y-1/Y-2, browser", "by": "planner (Aside)", "result": "pass", "cases": "stale preview +3 typed lines maps +3 (Manual mode, serial unchanged); cross-file into lib.typ and back (mouse click focuses); editor->preview reveal on page 2 with marker"}
 {"review": "PR #13 re-review", "by": "parent session (Opus)", "findings": "1 important (serial collision after worker restart), 3 minor"}
+{"leaf": "Z-1", "attempt": 1, "model": "sonnet", "status": "done", "tokens": 30163, "note": "2 new tests failed pre-change; 3 resetWorker sites + replaceDoc(null) reset shownRef"}
+{"leaf": "Z-2", "attempt": 1, "model": "sonnet", "status": "done", "tokens": 23289, "note": "planner reviewed effect order and fallback hand-off"}
