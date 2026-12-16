@@ -88,6 +88,7 @@ function getWorker(): Worker {
   workerInstance.onmessage = (e) => {
     const { id, ...data } = e.data;
     if (data.perf) perf?.workerReply(data.perf, data.result);
+    if (id === -1 && data.type === "error") console.warn("Compiler prewarm failed:", data.error);
     const handler = workerPending.get(id);
     if (handler) {
       workerPending.delete(id);
@@ -337,8 +338,8 @@ export function useTypstCompiler(
           const next = await openRenderDoc(r, result.result, perf?.artifactId(result.result));
           lastMainThreadMsRef.current = performance.now() - tOpen;
           if (!aliveRef.current) { next.close(); return; }
-          perf?.commit({ seq, pagesInfo, artifact: result.result, renderer: r, pages: next.pages });
           replaceDoc(next);
+          perf?.commit({ seq, pagesInfo, artifact: result.result, renderer: r, pages: next.pages });
           const newPages = next.pages;
           setPages((prev) => {
             if (

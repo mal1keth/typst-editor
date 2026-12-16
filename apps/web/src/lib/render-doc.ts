@@ -13,6 +13,15 @@ export interface RenderDoc {
   close(): void;
 }
 
+const chains = new WeakMap<TypstRenderer, Promise<unknown>>();
+/** Every call into a renderer runs here, one at a time: its wasm panics on lock contention. */
+export function runOnRenderer<T>(renderer: TypstRenderer, task: () => Promise<T> | T): Promise<T> {
+  const prev = chains.get(renderer) ?? Promise.resolve();
+  const run = prev.then(task);
+  chains.set(renderer, run.catch(() => undefined));
+  return run;
+}
+
 let nextId = 0;
 
 function makeDoc(
@@ -20,8 +29,14 @@ function makeDoc(
   session: RenderSession,
   pages: PageInfo[],
   artifactId: number | undefined,
-  release: () => void,
+  releaseNow: () => void,
 ): RenderDoc {
+  let released = false;
+  const release = () => {
+    if (released) return;
+    released = true;
+    void runOnRenderer(renderer, () => releaseNow());
+  };
   const id = ++nextId;
   let closed = false;
   let users = 0;
@@ -37,8 +52,11 @@ function makeDoc(
       if (closed) return false;
       users++;
       try {
-        await fn(session);
-        return true;
+        return await runOnRenderer(renderer, async () => {
+          if (closed) return false;
+          await fn(session);
+          return true;
+        });
       } finally {
         users--;
         if (closed && users === 0) release();
@@ -60,28 +78,32 @@ export function openRenderDoc(
   artifact: Uint8Array,
   artifactId?: number,
 ): Promise<RenderDoc> {
-  return new Promise<RenderDoc>((resolve, reject) => {
-    let release!: () => void;
-    const held = new Promise<void>((r) => {
-      release = r;
-    });
-    let handed = false;
-    renderer
-      .runWithSession({ format: "vector", artifactContent: artifact }, async (session) => {
-        handed = true;
-        let pages: PageInfo[];
-        try {
-          pages = session.retrievePagesInfo();
-        } catch (e) {
-          reject(e);
-          return; // returning frees it
-        }
-        resolve(makeDoc(renderer, session, pages, artifactId, release));
-        await held; // typst.ts frees the session when this resolves
-      })
-      .catch((e) => {
-        if (!handed) reject(e);
-        else console.warn("Render session failed:", e);
-      });
-  });
+  return runOnRenderer(
+    renderer,
+    () =>
+      new Promise<RenderDoc>((resolve, reject) => {
+        let release!: () => void;
+        const held = new Promise<void>((r) => {
+          release = r;
+        });
+        let handed = false;
+        renderer
+          .runWithSession({ format: "vector", artifactContent: artifact }, async (session) => {
+            handed = true;
+            let pages: PageInfo[];
+            try {
+              pages = session.retrievePagesInfo();
+            } catch (e) {
+              reject(e);
+              return; // returning frees it
+            }
+            resolve(makeDoc(renderer, session, pages, artifactId, release));
+            await held; // typst.ts frees the session when this resolves
+          })
+          .catch((e) => {
+            if (!handed) reject(e);
+            else console.warn("Render session failed:", e);
+          });
+      }),
+  );
 }
