@@ -15,7 +15,7 @@
 // worker does. Dependency-free (Node built-ins only). Exits 1 on any failure.
 import { createRequire } from "node:module";
 import { pathToFileURL, fileURLToPath } from "node:url";
-import { readFileSync, readdirSync, statSync, existsSync, mkdtempSync, rmSync } from "node:fs";
+import { readFileSync, readdirSync, statSync, lstatSync, existsSync, mkdtempSync, rmSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -58,12 +58,16 @@ function pageCount(pdf) {
   return best;
 }
 
+// Mirrors the server's collectTemplateEntries: lstat, no symbolic links, no dotfiles.
 function listFiles(dir, base = dir) {
   const out = [];
-  for (const name of readdirSync(dir)) {
+  for (const name of readdirSync(dir).sort()) {
+    if (name.startsWith(".")) continue;
     const p = path.join(dir, name);
-    if (statSync(p).isDirectory()) out.push(...listTyp(p, base));
-    else out.push(path.relative(base, p).split(path.sep).join("/"));
+    const st = lstatSync(p);
+    if (st.isSymbolicLink()) continue;
+    if (st.isDirectory()) out.push(...listFiles(p, base));
+    else if (st.isFile()) out.push(path.relative(base, p).split(path.sep).join("/"));
   }
   return out;
 }
