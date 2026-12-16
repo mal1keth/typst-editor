@@ -10,6 +10,29 @@ export interface Res {
   json<T = unknown>(): T;
 }
 
+export function cookies(
+  res: Res,
+): Map<string, { value: string; attrs: Record<string, string | true> }> {
+  const out = new Map<string, { value: string; attrs: Record<string, string | true> }>();
+  for (const line of res.setCookies) {
+    const parts = line.split(";");
+    const first = parts[0] ?? "";
+    const eq = first.indexOf("=");
+    const name = (eq < 0 ? first : first.slice(0, eq)).trim();
+    const value = eq < 0 ? "" : first.slice(eq + 1).trim();
+    const attrs: Record<string, string | true> = {};
+    for (const raw of parts.slice(1)) {
+      const part = raw.trim();
+      if (part === "") continue;
+      const i = part.indexOf("=");
+      if (i < 0) attrs[part.toLowerCase()] = true;
+      else attrs[part.slice(0, i).trim().toLowerCase()] = part.slice(i + 1).trim();
+    }
+    out.set(name, { value, attrs });
+  }
+  return out;
+}
+
 export function request(
   server: TestServer,
   method: string,
@@ -30,7 +53,9 @@ export function request(
   } else if (opts.body !== undefined) {
     payload = typeof opts.body === "string" ? Buffer.from(opts.body) : opts.body;
   }
-  if (payload) headers["content-length"] = String(payload.length);
+  // A caller-supplied content-length (any case) is sent unchanged and none is added (D-007).
+  const hasLength = Object.keys(headers).some((k) => k.toLowerCase() === "content-length");
+  if (payload && !hasLength) headers["content-length"] = String(payload.length);
 
   return new Promise<Res>((resolve, reject) => {
     const req = http.request(

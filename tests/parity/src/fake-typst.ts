@@ -26,9 +26,17 @@ const fs = require("node:fs");
 const cfg = ${config};
 const b = cfg.behaviour;
 if (cfg.argvLog) {
+  const keys = ["TYPST_PACKAGE_PATH", "TYPST_PACKAGE_CACHE_PATH", "HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "NO_PROXY", "https_proxy", "http_proxy", "all_proxy", "no_proxy"];
+  const env = {};
+  for (const k of keys) env[k] = process.env[k] === undefined ? null : process.env[k];
+  let packagePathEntries = null;
+  const pp = process.env.TYPST_PACKAGE_PATH;
+  if (pp && fs.existsSync(pp)) {
+    try { packagePathEntries = fs.readdirSync(pp); } catch { packagePathEntries = null; }
+  }
   fs.appendFileSync(
     cfg.argvLog,
-    JSON.stringify({ argv: process.argv.slice(2), env: process.env, cwd: process.cwd() }) + "\\n",
+    JSON.stringify({ pid: process.pid, cwd: process.cwd(), args: process.argv.slice(2), env, packagePathEntries }) + "\\n",
   );
 }
 const out = process.argv[process.argv.length - 1];
