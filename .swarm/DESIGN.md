@@ -191,3 +191,94 @@ Decision: The Node server on the integration branch is the reference implementat
    the planner may change them.
 Why: a differential oracle is the strongest check available; freezing stops workers weakening it.
 Applies to: all leaves
+
+## D-006: Who ports what (overlaps between areas)
+Decision:
+- `apps/server/test/routes-path.test.ts` → K1-07 only. K2-03/K2-06 add only cases it lacks.
+- Auth parts of `templates-routes.test.ts`: K1 owns everything without a template copy (K1-15:
+  same-origin on every /api/auth route incl. `auth/guest`, `register and login: cross-site safety`;
+  K1-16: POST /api/auth/guest). K3-04 owns only what involves `POST /api/templates/:slug/copy`:
+  the copy entries of the cross-site loop and the guest-create quota shared by copy and
+  /api/auth/guest.
+- The full DB schema snapshot (columns, types, defaults, NOT NULL, FKs, named indexes, WAL, fresh
+  and upgraded DBs) → K3-08 only. K1-01 checks only that the 7 tables exist and a seeded user reads
+  back.
+- The WebSocket parts of every Node test file (incl. templates-routes' authorizeWsConnection
+  cases and guest-limits' WS caps) → the WebSocket wave.
+Why: one owner per assertion; two snapshots of the same thing drift apart.
+Applies to: K1-01, K1-07, K1-15, K1-16, K2-03, K2-06, K3-04, K3-08
+
+## D-007: Harness additions (leaf K0-03) and what checks may use
+Decision:
+1. `tests/parity/src/http.ts` adds
+   `export function cookies(res: Res): Map<string, { value: string; attrs: Record<string, string | true> }>`:
+   from `res.setCookies`, split each line on `;`; the first part is `name=value`, split at the first
+   `=`, both trimmed; each further non-empty trimmed part `k=v` sets `attrs[k.toLowerCase()] =
+   v.trim()`, a bare `k` sets `attrs[k.toLowerCase()] = true`; a later line with the same name
+   replaces an earlier one. Check leaves use this export instead of a local copy.
+2. `request()`: if `opts.headers` has `content-length` (any case), send it unchanged and add none.
+3. GitHub mock paths: `on()` patterns and `requests[].path` see the raw request path as received,
+   with the `/api` or `/oauth` prefix and percent-encoding kept (`heads%2Fmain`), query excluded
+   (handlers get it as `query`).
+4. Fake Typst log line (supersedes the argvLog line format of D-003): appended synchronously
+   BEFORE the behaviour acts (so a hang is logged), one JSON object per run:
+   `{"pid": number, "cwd": string, "args": string[] (process.argv.slice(2)), "env": {TYPST_PACKAGE_PATH,
+   TYPST_PACKAGE_CACHE_PATH, HTTPS_PROXY, HTTP_PROXY, ALL_PROXY, NO_PROXY, https_proxy, http_proxy,
+   all_proxy, no_proxy: string | null}, "packagePathEntries": string[] | null}` (readdir of
+   TYPST_PACKAGE_PATH if it exists, else null).
+5. Check files may: import `jose` directly (crafted tokens: backdated, expired, HS512, alg none,
+   connect tokens); run raw SQL through the `Db` handle (seeding rows the helpers lack, assertions,
+   aging timestamps); create SQLite triggers (`RAISE(ABORT, ...)`) to inject a DB failure, dropping
+   them afterwards. Both servers must survive a schema change made by another connection.
+6. Rate-limit and guest-create buckets are per process and cannot be reset: every check file uses
+   one server per bucket-sensitive group, a fresh `x-real-ip` (from a per-file counter) for every
+   bucket-charging request, and fresh emails.
+Why: shared helpers keep strictness identical across files; the subplanners needed these.
+Applies to: K0-03 and every check leaf
+
+## D-008: THUMBNAIL_DEBOUNCE_MS (addition to D-004)
+Decision: `THUMBNAIL_DEBOUNCE_MS` (default `30000`): the delay `notifyProjectChanged` /
+`scheduleThumbnail` uses for edit-triggered re-renders; a new change for the same template restarts
+it. Start-up renders and "made visible" renders keep delay 0. Node gets it in leaf K0-04
+(`apps/server/src/lib/thumbnails.ts`, via `envInt`, read at call time); Rust reads it in Config.
+Why: otherwise every re-render test waits over 30 s.
+Applies to: K0-04, K3-11, the Rust thumbnails leaf
+
+## D-009: What parity pins, and what it leaves free
+Decision:
+- **Pinned exactly:** status codes and JSON bodies (incl. validation message texts such as the zod
+  wording of share-link errors), Set-Cookie attribute sets (session `{Max-Age 604800 | 2592000 for
+  guests, Path=/, HttpOnly, SameSite=Lax}` + `Secure` in production; `oauth_state`/
+  `connect_github` Max-Age 600 with the same flags; `claimed` Max-Age 120, Path=/, SameSite=Lax, not
+  HttpOnly; a cleared cookie is exactly `name=; Max-Age=0; Path=/` with no Expires), the JWT format
+  (HS256; session payload `{userId, githubLogin?, iat, exp}`, exp − iat = 604800 users / 2592000
+  guests; connect payload `{userId, state, purpose: "connect-github", iat, exp}`, 600 s), bcrypt
+  (verify `$2a$`/`$2b$` of any cost; new hashes as Node writes them), id formats (nanoid 21; share
+  tokens 43-char base64url of 32 random bytes), timestamp formats (SQLite `datetime('now')` defaults
+  `YYYY-MM-DD HH:MM:SS`; ISO `…T…sssZ` where Node writes `new Date().toISOString()`), stored unified
+  diffs in jsdiff 8 `createPatch(path, old, new, "", "", { context: 3 })` format (headers, always-counted
+  hunk headers, `\ No newline at end of file`), the manual-pull history oddity (a full import records
+  every blob as `create`).
+- **Free:** log wording, format and levels (checks assert only that a request path does or does not
+  appear in `output()`); the body of a 500 (status only); list order where Node has no ORDER BY
+  (checks sort); outgoing GitHub calls beyond what GitHub needs (auth scheme `token`/`Bearer`,
+  non-empty User-Agent, `recursive` on tree reads, `sort=updated&per_page=50` on the repo list,
+  base64 blobs, `"sha": null` for deletions); when history rows are written, as long as they are
+  committed within 2 s of the response.
+- **Node bugs Rust does not copy** (tests are `it.skipIf(TARGET === "node")`, inventory rows):
+  K2-BUG-1 malformed percent-encoding on owner file/download/history routes → Rust 400
+  `{"error":"Invalid path"}`; K2-BUG-2 DELETE of a folder → Rust removes it recursively, 200
+  `{"ok":true}`; K3-BUG-1 the production SPA fallback answers unknown `/api/*`, `/api` and `/ws/*`
+  (no upgrade) with index.html → Rust 404 for `/api*`, a 4xx for `/ws/*`. Malformed JSON bodies
+  (Node 500) are not pinned; Rust answers 400.
+- Rust parses JSON request bodies whatever their Content-Type, as Node's `c.req.json()` does.
+- cwd-relative defaults (`TYPST_FONT_DIR` `../web/public/fonts/typst`, `TEMPLATES_DIR`, `WEB_DIST`)
+  resolve against the process cwd exactly as Node's `path.resolve(process.cwd(), …)`.
+Why: drop-in on the same database and browser sessions in both directions, without copying bugs.
+Applies to: every check leaf and every Rust impl leaf
+
+## D-010: Hook values used by checks
+Decision: checks set D-004/D-008 hooks only to integers in [1, 2147483647]. Behaviour for 0 or
+larger values is unspecified (Node's timers treat them specially) and is never asserted.
+Why: wave-0 cold-read review; keeps the two servers comparable.
+Applies to: every check leaf

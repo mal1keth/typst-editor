@@ -1,0 +1,862 @@
+{
+  "proposed_decisions": [
+    {
+      "question": "Which crate versions does the Rust server move to?",
+      "proposal": "P-crate-versions. Cargo.toml: axum 0.8.9 (features ws, macros); tower 0.5.3; tower-http 0.6.11 (feature fs; 0.7.1 is current, but 0.6 is the line axum 0.8.9 is built and tested against); tokio 1.54 (rt-multi-thread, macros, net, fs, process, signal, time, sync, io-util); yrs 0.28.2; rusqlite 0.44.0 (bundled) with no pool, per P-db-access (if a pool is chosen instead the pair is rusqlite 0.43.0 + r2d2_sqlite 0.38.0 + r2d2 0.8.10: r2d2_sqlite 0.38 requires rusqlite ^0.43); jsonwebtoken 12.0.0 (default-features = false, features = [\"rust_crypto\"]: HS256 only, no aws-lc, no PEM); bcrypt 0.19.3; rand 0.9.5 (nanoid 0.5 depends on rand ^0.9; 0.10.5 is current but would compile a second rand); nanoid 0.5.0; thiserror 2.0.21; reqwest 0.12.28 (default-features = false, features = [\"json\", \"rustls-tls\"]); serde 1; serde_json 1.0.157 (feature preserve_order); base64 0.23.1 (same as jsonwebtoken 12); sha1 0.11 (git blob SHAs, later the v2 diskHash); chrono 0.4.46 (default-features = false, features clock, std); percent-encoding 2.3.2; http-body-util 0.1.5; futures-util 0.3.34; regex 1.13; indexmap 2.15; tracing 0.1 + tracing-subscriber 0.3.24 (fmt, env-filter). Dev: tempfile 3.27. Removed: axum-extra, argon2, dotenvy, r2d2, r2d2_sqlite, tower 0.4. rust-version = \"1.88\" (jsonwebtoken 12 and bcrypt 0.19 use edition 2024); keep edition 2021. Cargo.lock committed; Docker and CI build with --locked.",
+      "why": "Checked with cargo search / the crates.io index on 2026-12-16. The brief asks to upgrade while nothing depends on the old APIs. reqwest 0.13.5 is current, but its rustls feature pulls aws-lc-rs (a C/CMake build in the Docker builder) and rustls-platform-verifier (needs the system CA store in the runtime image); 0.12.28's rustls-tls uses ring and bundled webpki roots, so the image needs neither OpenSSL nor a CA package. The same reasoning picks jsonwebtoken's rust_crypto provider. rand 0.9 avoids two rand versions."
+    },
+    {
+      "question": "How is the crate split so Rust unit tests can live next to the code?",
+      "proposal": "P-lib-bin. Library crate typst_editor_server (src/lib.rs) exposing pub fn build_app(state: AppState) -> axum::Router and pub async fn run(config: Config); Config::from_env() and Config::from_lookup(impl Fn(&str) -> Option<String>) in src/config.rs. src/main.rs stays under 60 lines: --healthcheck, tracing init, Config::from_env (print 'Error: <msg>' and exit 1 on failure), runtime, run(). Binary name stays typst-editor-server (what .swarm/cargo.sh copies and the harness runs).",
+      "why": "Unit tests (#[cfg(test)] next to each module) replace the UNIT_ONLY Node tests (D-005.3) and can build an AppState or a Router without a process. from_lookup tests every config rule without touching the process environment."
+    },
+    {
+      "question": "What module layout keeps files under ~600 lines and gives each leaf exclusive files?",
+      "proposal": "P-module-layout. src/: main.rs, lib.rs, config.rs, state.rs, error.rs, time.rs, storage.rs, guests.rs, claim.rs, cleanup.rs, html_meta.rs, serving.rs; http/{mod,logging,cors,json,cookies}.rs; db/{mod,schema,models,users}.rs; security/{mod,paths,rate_limit,same_origin,body_limit,content_disposition}.rs; auth/{mod,jwt,password,session,last_seen}.rs; history/{mod,diff}.rs; templates/{mod,seed}.rs; thumbnails/{mod,render}.rs; github/{mod,sync}.rs; ws/mod.rs; routes/{mod,health,auth,oauth,guest,projects,project_read,history,share,github,templates}.rs (one per Node route group; routes/auth.ts is split into auth.rs, oauth.rs and guest.rs; history routes get their own file). Every routes::<x>::router() declares FULL paths (e.g. /api/projects/{project_id}/shares) and routes::router() merges them; no Router::nest, so handlers see the same path Node's c.req.path does. R-01 creates every file (stubs) so later leaves own disjoint files.",
+      "why": "Mirrors apps/server/src (routes/, lib/, middleware/ -> security/ + auth/), keeps the biggest Node files (github.ts 864, projects.ts 748, auth.ts 534 lines) split below 600 lines in Rust, and gives the swarm checker disjoint owns sets."
+    },
+    {
+      "question": "How do leaves that run earlier call code that later leaves write (claim, history, thumbnails, template hand-over, cleanup, WebSocket flush)?",
+      "proposal": "P-module-contracts. R-01 writes stubs with these exact signatures; the owning leaf replaces the body only. history/mod.rs: enum EditSource {Edit, GithubPull, FileCreate, FileDelete} (as_str edit|github_pull|file_create|file_delete); enum DiffType {Create, Modify, Delete}; struct FileChange {path: String, diff_type: DiffType, old_content: Option<String>, new_content: Option<String>}; struct RecordEdit {project_id: String, user_id: Option<String>, source: EditSource, files: Vec<FileChange>, summary: Option<String>}; pub async fn record_edit(db: &Db, edit: RecordEdit) -> Result<(), AppError> (stub Ok). thumbnails/mod.rs: #[derive(Clone)] pub struct Thumbnails with new(config: Arc<Config>, db: Db, shutdown: Shutdown), async fn start(&self), fn notify_project_changed(&self, project_id: &str), fn register_template_project(&self, project_id: &str, slug: &str), fn unregister_template_project(&self, project_id: &str), fn schedule(&self, slug: &str, delay: Duration), fn thumbnail_file(&self, slug: &str) -> Result<PathBuf, AppError> (stub: no-ops; thumbnail_file returns <DATA_DIR>/thumbnails/<slug>.png). claim.rs: pub struct Claimed {pub moved: usize, pub set_cookie: Option<HeaderValue>}; pub async fn claim_from_request(state: &AppState, headers: &HeaderMap, user_id: &str) -> Claimed (stub 0/None). templates/mod.rs: pub async fn hand_over_templates_if_owner(state: &AppState, user_id: &str, github_login: &str) (stub no-op); templates/seed.rs: pub struct SeedReport {created, skipped, invalid: Vec<String>}; pub async fn seed_templates(state: &AppState) -> Result<SeedReport, AppError> (stub empty), re-exported from templates. cleanup.rs: pub fn start_cleanup_job(state: AppState) (stub no-op). ws/mod.rs: #[derive(Clone)] pub struct Collab with new(), async fn flush_all(&self); pub fn router() -> Router<AppState> (empty). serving.rs: pub fn apply(router: Router<AppState>, state: &AppState) -> Router<AppState>. security/body_limit.rs: pub async fn limit_api_bodies(req: Request, next: Next) -> Response; http/logging.rs: pub async fn log_requests(req: Request, next: Next) -> Response; http/cors.rs: pub async fn cors(State(state): State<AppState>, req: Request, next: Next) -> Response (stubs pass through). FixedWindowStore::new(), LastSeenThrottle::new(), Storage::new(data_dir: &Path) exist from R-01.",
+      "why": "Node wires these as direct calls (routes/projects.ts:394 notifyProjectChanged, :398 recordEdit, routes/auth.ts:139 claimFromRequest, :401 handOverTemplatesIfOwner); fixed signatures let the auth, projects and GitHub leaves finish and pass their areas before the callee leaves land."
+    },
+    {
+      "question": "How are Node's per-route middleware chains (same-origin, rate limit, auth, forbidGuest, project access) expressed in axum?",
+      "proposal": "P-middleware-style. As explicit calls at the top of each handler, in Node's order: security::same_origin::check_same_origin(&headers, &cfg)?; security::rate_limit::login_limit(..)?; let s = auth::session::require_auth(&state, &headers).await?; auth::session::forbid_guest(&s)?; auth::session::require_project_access(&state, &s, &id, Permission::Read).await?. Only the global layers (request log, CORS, /api body limit) are tower layers. Handlers take HeaderMap, ConnectInfo<SocketAddr>, OriginalUri, Path and the body extractor (JsonBody/RawBody) last.",
+      "why": "The order is observable (a cross-site request must not be charged to the rate limit; set-password is charged before auth; login's email key comes from the body before the handler parses it), and explicit calls make it reviewable line by line against the Node route. axum layer and extractor ordering is easy to get subtly wrong."
+    },
+    {
+      "question": "What is the shared application state?",
+      "proposal": "P-shared-state. #[derive(Clone)] pub struct AppState { config: Arc<Config>, db: Db, storage: Storage, http: reqwest::Client (user agent typst-editor, 30 s timeout), rate_limits: Arc<FixedWindowStore>, last_seen: Arc<LastSeenThrottle>, thumbnails: Thumbnails, collab: ws::Collab, shutdown: Shutdown } with AppState::new(config) -> Result<AppState, AppError> (opens and migrates the DB). Shutdown wraps tokio::sync::watch (trigger, is_triggered, async wait). All per-process state Node keeps in module globals (rate-limit store, last-seen map, thumbnail registry and timers, Yjs docs and presence) lives here, not in statics.",
+      "why": "One cheap-to-clone handle for handlers and background tasks; no global statics means unit tests can build independent states."
+    },
+    {
+      "question": "How does async code reach SQLite: a pool + spawn_blocking, or a single Mutex<Connection>?",
+      "proposal": "P-db-access. A single rusqlite::Connection behind std::sync::Mutex: #[derive(Clone)] pub struct Db(Arc<Mutex<Connection>>) with pub async fn call<R: Send + 'static>(&self, f: impl FnOnce(&mut Connection) -> Result<R, AppError> + Send + 'static) -> Result<R, AppError> running f in tokio::task::spawn_blocking, and call_blocking for code already on a blocking thread. A poisoned mutex is recovered (into_inner). PRAGMAs on open: journal_mode = WAL, foreign_keys = ON, busy_timeout = 5000. Read-modify-write sequences (claim, cleanup re-check + delete, template create/copy, share join) use transaction_with_behavior(Immediate) inside one call. Never hold the DB across network I/O (the closure is synchronous, so the compiler enforces it); GitHub imports write per file.",
+      "why": "Node uses exactly one synchronous better-sqlite3 connection (db/index.ts:13), so every statement is serialised; a pool would run statements in parallel, which Node never does (a read could land inside another request's write transaction), and reintroduces the per-connection PRAGMA bug the current Rust pool has (foreign_keys off on 9 of 10 connections). SQLite allows one writer anyway; this app's load (one VPS) gains nothing from parallel readers. busy_timeout covers the parity harness writing the same file through better-sqlite3. It also drops r2d2 and the rusqlite 0.43 pin."
+    },
+    {
+      "question": "What is the error type, and what do error bodies look like?",
+      "proposal": "P-error-type. thiserror 2: pub enum AppError { Json { status: StatusCode, body: serde_json::Value, headers: HeaderMap }, Internal(String) }, constructors json(status, msg) -> {\"error\": msg}, json_code(status, msg, code) -> {\"error\": msg, \"code\": code}, invalid_path() -> 400 {\"error\":\"Invalid path\"}, body_too_large() -> 413 {\"error\":\"Request body too large\"}, internal(impl Display), and with_header(name, value) (Retry-After, Set-Cookie on refusals). Internal is logged at ERROR with its message and answers 500 text/plain 'Internal Server Error' (Node app.onError, app.ts:54-71); internal text never reaches the client. From<rusqlite::Error>, From<std::io::Error> -> Internal.",
+      "why": "Every Node error body is {\"error\": \"...\"} (sometimes with code or extra fields such as localSha/remoteSha), and unexpected errors are a plain-text 500. The current Rust error leaks SQL error text in JSON 500s."
+    },
+    {
+      "question": "How are JSON request bodies parsed?",
+      "proposal": "P-json-body. Extractor JsonBody(serde_json::Value): reads the body whatever the Content-Type (Hono's c.req.json() ignores it); empty or malformed -> AppError::internal (Node throws -> 500 text); a length-limit overflow -> 413. RawBody(Bytes) for routes that read text (share create). Field access through JS-semantics helpers in http/json.rs: field() (JSON null body -> 500 like a TypeError; non-object -> undefined), opt_str() (non-string where Node calls a string method -> 500), truthy(), js_trim() (Unicode White_Space + U+FEFF), js_len() (UTF-16 units). No typed serde structs for request bodies.",
+      "why": "axum's Json<T> answers 415 without application/json and 400/422 plain text on bad JSON or wrong types, none of which Node does; Node's outcomes come from JS truthiness and optional chaining, which these helpers reproduce."
+    },
+    {
+      "question": "Which framework-level HTTP behaviours must the Rust server copy from Hono?",
+      "proposal": "P-http-compat. (1) Unknown route and wrong method -> 404, Content-Type text/plain; charset=UTF-8, body '404 Not Found' (Router::fallback + method_not_allowed_fallback). (2) Redirects 302 (http::redirect_302), never axum's 307. (3) Cookies serialised like hono: name=<encodeURIComponent(value)>; Max-Age=n; Path=/; HttpOnly; Secure; SameSite=Lax, deletion name=; Max-Age=0; Path=/, one Set-Cookie header per cookie. (4) CORS as a hand-written middleware matching hono cors({origin, credentials:true}) exactly (inventory section 7), not tower-http's CorsLayer. (5) DefaultBodyLimit disabled; our own 10 MiB /api limit applies. (6) Empty wildcard tails (/files/) get their own route so they answer 400 'File path required' like Hono.",
+      "why": "Each is a visible difference the parity suite can hit (status codes, headers, cookie attributes); tower-http's CorsLayer cannot express hono's always-on Allow-Credentials and panics on the current configuration."
+    },
+    {
+      "question": "What does the request log look like?",
+      "proposal": "P-request-log. Same lines as hono logger(): '<-- GET /path' when a request arrives and '--> GET /path 200 3ms' when it completes (elapsed 'Nms' under 1 s, else rounded 'Ns'), path WITHOUT the query string, nothing for exactly /api/health (WebSocket upgrades are logged like any GET). Emitted with tracing::info!(target: \"http\"); tracing-subscriber fmt without timestamps or ANSI colours (Docker/journald add the time), filter from RUST_LOG, default 'info'. Other log lines keep Node's texts (e.g. 'Server running at http://localhost:<port>', 'Templates: N created, ...', 'Thumbnails: ...', 'Cleanup: ...').",
+      "why": "Method and path are required; health checks every 30 s are excluded as in Node (app.ts:19-23). Node logs query strings, which puts ?token=<JWT>, ?shareToken= and OAuth ?code= in its log; Rust deliberately does not (P-node-bugs-not-copied)."
+    },
+    {
+      "question": "What does Config hold, and how are the D-004 hooks read?",
+      "proposal": "P-config. Config { port: u16 (PORT, 3000), is_production (NODE_ENV == \"production\"), jwt_secret (lib/jwt.ts:12-31 rules and messages; refuse to start in production), data_dir (P-data-dir), base_url and cors_origin (default http://localhost:5173), github_client_id/secret (default \"\"), github_oauth_url (https://github.com) and github_api_url (https://api.github.com) with trailing '/' trimmed, web_dist (\"../web/dist\"), templates_dir (\"../../templates\"), typst_font_dir (\"../web/public/fonts/typst\") all resolved against the cwd at start with std::path::absolute like Node's path.resolve, template_owner_github_login (empty -> None), typst_bin (\"typst\"), and Durations guest_cleanup_first_run (300000 ms), guest_cleanup_interval (86400000), thumbnail_timeout (20000), thumbnail_debounce (30000, P-thumbnail-debounce-hook), yjs_save_debounce (5000), yjs_gc (60000) }. Hook values parse exactly as the Node hook leaf (K0-02) parses them; proposal for both: decimal integer milliseconds >= 0, anything else refuses to start naming the variable. Read once at start; nothing else reads the environment. No .env loading.",
+      "why": "D-004 requires both servers to honour the hooks with production defaults. A from-scratch child env in the harness (D-003) only works if the server never reads a .env file (the current Rust code does, via dotenvy)."
+    },
+    {
+      "question": "What are DATA_DIR's (and the other paths') defaults in Rust?",
+      "proposal": "P-data-dir. DATA_DIR unset -> <cwd>/data. The Rust image sets WORKDIR /app/apps/server and ENV DATA_DIR=/app/apps/server/data explicitly, so the live volume mount (docker-compose.yml:8) is used unchanged. Inside DATA_DIR the layout is Node's: db.sqlite, projects/<id>/, thumbnails/. The other cwd-relative defaults keep Node's literal strings.",
+      "why": "Node's default is anchored to its source file (apps/server/data); a Rust binary has no source tree, and baking a build path in would point at the builder's filesystem. With the image's WORKDIR the cwd-relative default equals Node's Docker default exactly; in dev the harness always sets DATA_DIR, and D-001 forbids touching apps/server/data anyway, so a different dev default is safer, not worse. The inventory row stays 'different (dev only)' and documents it."
+    },
+    {
+      "question": "How exactly does Rust stay token-compatible with jose?",
+      "proposal": "P-jwt. jsonwebtoken with Header { alg: HS256, typ: None } (the header serialises to {\"alg\":\"HS256\"} like jose), claims serialised in jose's order (userId, githubLogin if Some, iat, exp; connect token: userId, state, purpose, iat, exp). Validation::new(HS256) with leeway 0, required_spec_claims empty, validate_exp true, validate_nbf true, no audience; after decoding into serde_json::Map: reject if the key 'purpose' exists (even null) for sessions; userId must be a non-empty string. Lifetimes 7 d / 30 d (guest) / 10 min (connect).",
+      "why": "Existing cookies must keep working after cut-over and before it (both servers can verify each other's tokens during the parallel run); jose rejects connect tokens as sessions (lib/jwt.ts:64), which the current Rust code does not, and jose has no clock leeway."
+    },
+    {
+      "question": "How does Rust shut down?",
+      "proposal": "P-graceful-shutdown. On SIGTERM or SIGINT: Shutdown::trigger (background jobs stop, thumbnail renders are killed via kill_on_drop, open WebSockets are closed with 1001 once the WS milestone exists), axum's with_graceful_shutdown stops accepting and waits for in-flight requests up to 5 s, then collab.flush_all() writes every dirty doc (the same persist path as a timed save, 2 s cap), then exit 0. Hard cap 8 s from the signal (the harness SIGKILLs at 10 s, D-003). A second signal exits at once.",
+      "why": "Node has no shutdown handling: SIGTERM loses up to 5 s of Yjs edits, and as PID 1 in Docker it ignores SIGTERM until Docker's SIGKILL. The brief requires Rust to shut down cleanly; this is a Rust-only improvement, so parity tests must not compare exit codes or signals between targets."
+    },
+    {
+      "question": "How do thumbnails run the Typst CLI?",
+      "proposal": "P-thumbnail-process. tokio::process::Command::new(&config.typst_bin) with Node's argv (lib/thumbnails.ts:159-176), current_dir = project dir, stdin null, stdout/stderr piped, env = the server's environment plus TYPST_PACKAGE_PATH and TYPST_PACKAGE_CACHE_PATH = <DATA_DIR>/thumbnails/.typst-packages (removed and recreated before each render), HTTPS_PROXY/HTTP_PROXY/ALL_PROXY and lower-case variants = http://127.0.0.1:9, NO_PROXY/no_proxy = \"\", kill_on_drop(true). Read both pipes concurrently, each capped at 1 MiB (over the cap: start_kill(), failure, like execFile's maxBuffer). tokio::time::timeout(config.thumbnail_timeout): on expiry start_kill() (SIGKILL), wait, reason 'timed out after N s'. Spawn NotFound -> 'Typst CLI not found' warning once per process. One render at a time (a single worker task on an mpsc queue); per-slug debounce with a generation counter.",
+      "why": "Matches execFile's timeout + killSignal SIGKILL + maxBuffer (lib/thumbnails.ts:95-118) without a shell; kill_on_drop guarantees no orphaned typst process when the server stops or a task is cancelled."
+    },
+    {
+      "question": "Should the 30 s thumbnail debounce get a test hook?",
+      "proposal": "P-thumbnail-debounce-hook. New D-004 row: THUMBNAIL_DEBOUNCE_MS, default 30000, the delay notifyProjectChanged uses (lib/thumbnails.ts:207). Delay 0 call sites (seeding, visibility on, start-up) stay 0.",
+      "why": "Node test/thumbnails.test.ts 'scheduleThumbnail coalesces repeated calls', 'debounces each slug separately' and 're-renders a template after its owner saves a file through the API' use fake timers; black-box they would each wait 30 s. Needs a new D-entry (D-004 says more hooks only by a new D-entry) and the Node hook leaf to add it."
+    },
+    {
+      "question": "How are percent-encoded file paths in URLs decoded?",
+      "proposal": "P-path-decoding. Handlers take the raw path (OriginalUri), strip the route prefix themselves, and decode the tail once with a strict decoder: '%' must be followed by two hex digits, the decoded bytes must be valid UTF-8, '+' stays '+'; any violation -> 400 {\"error\":\"Invalid path\"}. Then security::paths validation. Path segments that are ids (project id, token, slug, share id, group id) use axum's Path extraction.",
+      "why": "Hono decodes the path (decodeURI, %25 preserved) and the route then applies decodeURIComponent: the net effect is one strict decode. axum's own wildcard decoding rejects invalid UTF-8 with its own text and differs on malformed sequences; routes-path tests pin 400 {\"error\":\"Invalid path\"} for malformed input on /api/shared/... ."
+    },
+    {
+      "question": "How are history diffs made identical to Node's?",
+      "proposal": "P-unified-diff. Port jsdiff 8.0.3 (node_modules/.pnpm/diff@8.0.3/.../libesm: diff/base.js, diff/line.js, patch/create.js; ~550 lines of JS) into history/diff.rs rather than using the similar crate, and prove it with known-answer vectors generated from the real package (rust-server/tests/fixtures/jsdiff-vectors.json + its generator script): byte-for-byte equal unified_diff text.",
+      "why": "unified_diff is stored in edit_history_files and shown by the web client; old rows (Node) and new rows (Rust) live side by side. A different Myers implementation produces different but valid hunks on ambiguous inputs (repeated lines) and different headers ('Index:', '====', '--- name\\t'); a direct port plus vectors removes that risk."
+    },
+    {
+      "question": "How does the GitHub client mirror Octokit?",
+      "proposal": "P-github-client. One GithubClient over reqwest with base GITHUB_API_URL; the same method, path and query per call as Octokit (git/ref/{ref} with the ref percent-encoded: heads%2Fmain; recursive=true or 1 as each call passes it); headers authorization: token <t>, accept: application/vnd.github.v3+json, user-agent typst-editor, x-github-api-version 2022-11-28; every non-2xx is an error whose message follows @octokit/request toErrorMessage; no retries and no throttling. Parity tests must not make the GitHub mock answer 5xx or 429 (Octokit's retry plugin retries 5xx three times with 1/4/9 s waits; doNotRetry 400, 401, 403, 404, 410, 422, 451). The check leaves should freeze request paths only after reading them off the mock's log for Node.",
+      "why": "The current Rust client never checks HTTP status (a GitHub 404 JSON is treated as success) and builds different URLs. Retrying would only matter against the real GitHub; copying it is not worth the timing nondeterminism in tests."
+    },
+    {
+      "question": "How strictly does share-link validation copy zod?",
+      "proposal": "P-share-validation. Same accept/reject set as the zod schema (routes/share.ts:16-27): object only; unknown keys refused; permission read|write default read; expiresAt null/absent or a string matching zod's datetime-with-offset regex (zod 3.25.76 types.js datetimeRegex: seconds optional, Z or +-HH[:]MM, leap years checked) and in the future, stored as toISOString(); maxUses null/absent or a positive integer. Error text 'Invalid share link: <field>: <message>' with zod-like messages; parity tests pin status 400 + JSON + string error, not the message.",
+      "why": "Node test/share-links.test.ts pins exactly that (status, JSON, a string); reproducing zod's message catalogue verbatim buys nothing."
+    },
+    {
+      "question": "Which Node behaviours should Rust deliberately not copy (each needs an inventory note and an it.skipIf(TARGET === \"node\") test, D-005.1)?",
+      "proposal": "P-node-bugs-not-copied. (1) Request log includes query strings (leaks JWTs and share tokens): Rust logs the path only. (2) Malformed percent-encoding on /api/projects/:id/{files,download,history/file}/* is a 500 in Node (uncaught URIError): Rust answers 400 {\"error\":\"Invalid path\"} as Node already does on /api/shared and /api/templates. (3) Graceful shutdown with a flush (Rust-only). (4) POST /api/projects with an unsafe mainFile: both answer 400 'Invalid path', but Node leaves the project row behind; Rust validates first. Proposed to KEEP as Node does: the production SPA fallback answering unknown GET /api/* with index.html, JSON parse errors as 500 text, a duplicate POST /files path as 500 after writing, Octokit-thrown errors as 500 text.",
+      "why": "(1) and (2) are security/robustness defects with no client depending on them; the others are harmless to copy and cost nothing to keep identical."
+    },
+    {
+      "question": "Where do data-compatibility parity tests live?",
+      "proposal": "P-data-area. Add an area tests/parity/test/data/ (a D-003 amendment): schema on a fresh DB, upgrade of a pre-Release-1 db.sqlite, idempotent restart on the same dataDir, column/index names (Node test/schema-templates.test.ts), DB file name and projects/<id>/ layout. JWT and bcrypt cross-compatibility stay in auth/. If rejected, schema-templates maps to security/ and every acceptance command that lists test/data/ uses the schema file under test/security/ instead.",
+      "why": "The brief's first milestone is 'security and data compatibility'; a separate area lets the data leaves (R-01..R-03) run their parity checks before the routes that the security tests need exist."
+    },
+    {
+      "question": "Where do cross-route checks go so an area passes as soon as its own routes exist?",
+      "proposal": "P-area-placement (affects the check subplanners). The guest-forbidden rows of Node test/guest-limits.test.ts go to the area of the route they call (share/ for share create/list/revoke/join, github/ for /api/github/*, auth/ for set-password and connect-github); guests/ keeps the project limit, size caps, claim, cleanup, /me and POST /guest. The cross-site register/login tests of templates-routes.test.ts go to security/; its WebSocket isolation test to ws/.",
+      "why": "Otherwise guests/ cannot pass until the GitHub routes exist, which serialises the whole plan behind the biggest leaf."
+    },
+    {
+      "question": "What does each Rust leaf's acceptance run?",
+      "proposal": "P-acceptance-areas. Each leaf runs cargo build + cargo test + the parity areas that are complete once it lands (its own area plus earlier complete areas as a regression check), e.g. R-08 runs smoke, data, projects; R-10 runs share and security (security needs the auth, project-file and shared routes). Leaves with no complete area run smoke (R-01, R-02) or smoke + data (R-03..R-06, R-12, R-14). vitest's file filter 'smoke' selects the K0-01 smoke test wherever it lives.",
+      "why": "The caller's template is per area, but several areas (security, guests) exercise routes from several leaves; running an area before its routes exist would make acceptance fail for reasons outside the leaf."
+    },
+    {
+      "question": "What does the Rust Docker image look like?",
+      "proposal": "P-docker-image. rust-server/Dockerfile built from the repo root (docker build -f rust-server/Dockerfile .) with rust-server/Dockerfile.dockerignore: stage 1 web build (as Dockerfile:8-20), stage 2 cargo build --locked --release in rust:1.99-slim-bookworm pinned by digest, stage 3 the Typst CLI stage copied from Dockerfile:41-59 (same ARGs and digests, so CI's grep keeps working), final debian:bookworm-slim (setpriv is in util-linux, which slim has) with user app uid/gid 1000, binary /usr/local/bin/typst-editor-server, /app/apps/web/dist, /app/templates, WORKDIR /app/apps/server, ENV NODE_ENV=production PORT=3000 DATA_DIR=/app/apps/server/data TYPST_FONT_DIR=/app/apps/web/dist/fonts/typst TEMPLATES_DIR=/app/templates WEB_DIST=/app/apps/web/dist, the data dir owned by 1000, entrypoint = docker-entrypoint.sh with uid/gid 1000 instead of the name node, HEALTHCHECK with the same timings running 'typst-editor-server --healthcheck' (a 2 s std::net::TcpStream GET of 127.0.0.1:$PORT/api/health; exit 0 iff 200). No curl, no Node, no OpenSSL.",
+      "why": "Same volume path, same uid, same entrypoint semantics as the Node image, so step 2 of the cut-over (second container on a copy of the volume) needs no data change; a built-in probe replaces node -e fetch."
+    },
+    {
+      "question": "When and how is the WebSocket ported?",
+      "proposal": "P-ws-later. One placeholder leaf (R-19) until the WebSocket milestone; then the root planner re-plans it from the protocol on main at that time (reconnect fix PR #4 at least; Phase C binary updates if merged). Fixed now: yrs Docs use OffsetKind::Utf16 (Options { offset_kind: OffsetKind::Utf16, .. }); doc key projectId:filePath; deny-by-default as close 1008 after the upgrade, never an HTTP error; max message 8 MiB via WebSocketUpgrade::max_message_size plus an explicit Close(1009) when the read fails with a capacity error (tungstenite does not send it); only io::ErrorKind::NotFound means 'missing' on open (Node 22 ENOTDIR note); saves keep Node's fixed-delay semantics (YJS_SAVE_DEBOUNCE_MS from the first change, not restarted).",
+      "why": "The protocol is in flux (inventory section 5); porting this branch's protocol now would be thrown away. The fixed points are protocol-independent and easy to get wrong."
+    }
+  ],
+  "leaves": [
+    {
+      "id": "R-01",
+      "title": "Skeleton: crate upgrade, lib/bin split, config, state, errors, DB + schema, health, stubs",
+      "kind": "impl",
+      "tier": "std",
+      "risk": "high",
+      "owns": [
+        "rust-server/"
+      ],
+      "reads": [
+        ".swarm/DESIGN.md",
+        "docs/phase-r-parity-inventory.md (sections 0, 1a, 2, 7)",
+        "apps/server/src/index.ts",
+        "apps/server/src/app.ts",
+        "apps/server/src/db/init.ts",
+        "apps/server/src/db/index.ts",
+        "apps/server/src/lib/jwt.ts",
+        "apps/server/test/jwt-secret.test.ts",
+        "rust-server/Cargo.toml",
+        "rust-server/src/db/schema.rs"
+      ],
+      "decisions": [
+        "D-001",
+        "D-002",
+        "D-003",
+        "D-004",
+        "D-005",
+        "P-crate-versions",
+        "P-lib-bin",
+        "P-module-layout",
+        "P-module-contracts",
+        "P-shared-state",
+        "P-db-access",
+        "P-error-type",
+        "P-config",
+        "P-data-dir",
+        "P-graceful-shutdown",
+        "P-http-compat",
+        "P-request-log",
+        "P-docker-image"
+      ],
+      "depends_on": [],
+      "acceptance": "bash .swarm/cargo.sh build && bash .swarm/cargo.sh test && cd tests/parity && PARITY_TARGET=rust pnpm exec vitest run smoke",
+      "spec": "**Outcome:** rust-server/ is rebuilt as a library plus a thin binary on the crate set of P-crate-versions. run() opens <DATA_DIR>/db.sqlite with Node's exact schema, serves GET /api/health, wires every later route group and background job through stubs with fixed signatures (P-module-contracts), and shuts down cleanly on SIGTERM/SIGINT. Every old module is deleted; its code stays readable with `git show a4bf284:rust-server/src/<file>` (later leaves name what to salvage).\n\n**Contract:**\n1. Cargo.toml exactly per P-crate-versions; `[lib] name = \"typst_editor_server\"`, `[[bin]] name = \"typst-editor-server\" path = \"src/main.rs\"`, `rust-version = \"1.88\"`; regenerate and keep Cargo.lock.\n2. Create every file of P-module-layout now. A file another leaf implements starts with `//! Implemented by R-NN.` and contains only the stubs listed here.\n3. lib.rs: `pub fn build_app(state: AppState) -> axum::Router` = routes::router() → serving::apply(_, &state) → .method_not_allowed_fallback(http::fallback_404) → .layer(DefaultBodyLimit::disable()) → .layer(from_fn(security::body_limit::limit_api_bodies)) → .layer(from_fn_with_state(state.clone(), http::cors::cors)) → .layer(from_fn(http::logging::log_requests)) (outermost) → .with_state(state). `pub async fn run(config: Config) -> Result<(), Box<dyn std::error::Error + Send + Sync>>`, in Node's order (index.ts:10-46): AppState::new (opens + migrates) → templates::seed_templates(&state).await, then log `Templates: {c} created, {s} already present, {i} invalid` (Err: log `Templates: seeding failed {e}` and continue) → a spawned task running a clone of state.thumbnails' start().await → cleanup::start_cleanup_job(state.clone()) → bind 0.0.0.0:{port} → log `Server starting on port {port}` and `Server running at http://localhost:{port}` → axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()).with_graceful_shutdown(..) per P-graceful-shutdown → state.collab.flush_all().await.\n4. main.rs (≤ 60 lines): `--healthcheck` (P-docker-image) else tracing per P-request-log, Config::from_env() (Err → eprintln!(\"Error: {e}\"), exit 1), multi-thread runtime, run (Err → log, exit 1).\n5. config.rs: Config, ConfigError, from_env, from_lookup per P-config.\n6. state.rs: AppState and Shutdown per P-shared-state; AppState::new(config) -> Result<AppState, AppError>.\n7. error.rs per P-error-type. db/mod.rs: Db per P-db-access; `pub fn open(data_dir: &Path) -> Result<Db, AppError>` (mkdir -p data_dir and data_dir/projects, open data_dir/db.sqlite, PRAGMAs, schema::migrate). db/schema.rs: `pub fn migrate(conn: &rusqlite::Connection) -> rusqlite::Result<()>` = db/init.ts:31-138 statement for statement (same DDL text and names) with `add_column_if_missing` using PRAGMA table_info.\n8. routes/mod.rs: `pub fn router() -> Router<AppState>` merging health, auth, oauth, guest, projects, history, share, github, templates and ws::router(). routes/health.rs: GET /api/health → 200 {\"ok\":true}. http/mod.rs: `pub async fn fallback_404() -> Response` (404, text/plain; charset=UTF-8, `404 Not Found`) and `pub fn redirect_302(location: &str) -> Response`.\n9. Stubs exactly as P-module-contracts; every other routes::<x>::router() returns an empty Router<AppState>; serving::apply returns `router.fallback(http::fallback_404)`.\n\n**Behaviour:**\n1. Start-up refuses only on config errors (JWT messages exactly lib/jwt.ts:19-26), DB open/migrate errors and bind errors.\n2. migrate is idempotent and only additive; never DROP or rename anything (the live volume).\n3. Shutdown never takes more than 8 s.\n4. No unwrap()/expect() outside main.rs and tests.\n\n**Out of scope:** routes other than health; real logging/CORS/cookies (R-02); security middleware (R-04); WebSocket (R-19).\n\n**Done when:** acceptance passes; unit tests: Config (every case of apps/server/test/jwt-secret.test.ts, defaults, hook parsing, trailing-slash trimming), schema (migrate twice is a no-op; a DB created with the a4bf284 DDL of rust-server/src/db/schema.rs gains every column and index of db/init.ts; PRAGMA foreign_keys = 1 on the connection), fallback_404 body and content type."
+    },
+    {
+      "id": "R-02",
+      "title": "HTTP layer: request log, CORS, cookies, lenient JSON bodies, JS string helpers",
+      "kind": "impl",
+      "tier": "std",
+      "risk": "normal",
+      "owns": [
+        "rust-server/src/http/"
+      ],
+      "reads": [
+        ".swarm/DESIGN.md",
+        "docs/phase-r-parity-inventory.md (sections 4a, 7)",
+        "apps/server/src/app.ts",
+        "node_modules/.pnpm/hono@4.12.5/node_modules/hono/dist/middleware/cors/index.js",
+        "node_modules/.pnpm/hono@4.12.5/node_modules/hono/dist/middleware/logger/index.js",
+        "node_modules/.pnpm/hono@4.12.5/node_modules/hono/dist/utils/cookie.js",
+        "apps/server/test/health-log.test.ts"
+      ],
+      "decisions": [
+        "D-001",
+        "D-002",
+        "D-003",
+        "D-004",
+        "D-005",
+        "P-http-compat",
+        "P-json-body",
+        "P-request-log",
+        "P-error-type",
+        "P-node-bugs-not-copied"
+      ],
+      "depends_on": [
+        "R-01"
+      ],
+      "acceptance": "bash .swarm/cargo.sh build && bash .swarm/cargo.sh test && cd tests/parity && PARITY_TARGET=rust pnpm exec vitest run smoke",
+      "spec": "**Outcome:** the cross-cutting HTTP behaviour matches Hono: request log, CORS, 404s and redirects, cookie strings, lenient JSON bodies and the JS-semantics helpers every route leaf uses.\n\n**Contract:**\n- http/logging.rs: `pub async fn log_requests(req: Request, next: Next) -> Response`.\n- http/cors.rs: `pub async fn cors(State(state): State<AppState>, req: Request, next: Next) -> Response`.\n- http/cookies.rs: `pub struct CookieOpts { pub max_age: Option<i64>, pub http_only: bool, pub secure: bool, pub same_site_lax: bool }`; `pub fn set_cookie(name: &str, value: &str, opts: &CookieOpts) -> HeaderValue`; `pub fn delete_cookie(name: &str) -> HeaderValue`; `pub fn get_cookie(headers: &HeaderMap, name: &str) -> Option<String>`.\n- http/json.rs: `pub struct JsonBody(pub serde_json::Value)` and `pub struct RawBody(pub axum::body::Bytes)` (both FromRequest<AppState>); `pub fn field<'a>(body: &'a Value, key: &str) -> Result<Option<&'a Value>, AppError>`; `pub fn opt_str<'a>(body: &'a Value, key: &str) -> Result<Option<&'a str>, AppError>`; `pub fn truthy(v: Option<&Value>) -> bool`; `pub fn js_trim(s: &str) -> &str`; `pub fn js_len(s: &str) -> usize`; `pub fn js_to_lower(s: &str) -> String`.\n- http/mod.rs keeps fallback_404 and redirect_302 (302, Location, empty body).\n\n**Behaviour:**\n1. Log per P-request-log: `<-- {METHOD} {path}` before, `--> {METHOD} {path} {status} {elapsed}` after; elapsed `{n}ms` below 1000 ms else `{round(n/1000)}s`; path = URI path without query; skip exactly `/api/health`.\n2. CORS exactly hono cors({origin: CORS_ORIGIN, credentials: true}): Access-Control-Allow-Origin = CORS_ORIGIN only when the request Origin equals it; Access-Control-Allow-Credentials: true on every response; any OPTIONS → 204 with no body before routing, with Vary: Origin, Access-Control-Allow-Methods: GET,HEAD,PUT,POST,DELETE,PATCH, and, when the request has Access-Control-Request-Headers, Access-Control-Allow-Headers = it split on `\\s*,\\s*` and joined with `,` plus Vary: Access-Control-Request-Headers; other methods get Vary: Origin appended after the handler.\n3. set_cookie: `name=<encodeURIComponent(value)>; Max-Age=<n>; Path=/; HttpOnly; Secure; SameSite=Lax` in that order, omitting unset parts. delete_cookie: `name=; Max-Age=0; Path=/`. get_cookie like hono's parse: split on `;`, trim, first exact name match, surrounding double quotes stripped, percent-decoded when it contains `%` (raw on failure).\n4. JsonBody reads the whole body whatever the Content-Type; an http_body_util::LengthLimitError anywhere in the error source chain → AppError::body_too_large(); empty or malformed JSON → AppError::internal (500 text, like c.req.json() throwing). RawBody: same, no parsing.\n5. field: JSON null body → Err(internal) (JS TypeError); other non-object → Ok(None); null value → Ok(None). opt_str: string → Some; missing/null → None; other types → Err(internal). truthy: false for missing, null, false, 0, \"\"; true otherwise. js_trim: Unicode White_Space plus U+FEFF. js_len: UTF-16 code units. js_to_lower: str::to_lowercase.\n\n**Out of scope:** route handlers; the body-limit middleware (R-04).\n\n**Done when:** acceptance passes; unit tests: each cookie string against literal hono output (session 7 d with and without Secure, guest 30 d, claimed 120 s non-HttpOnly, deletion), CORS on OPTIONS and GET with matching, other and no Origin, log line text, every JS helper case above."
+    },
+    {
+      "id": "R-03",
+      "title": "Data shapes: row models, timestamps, user deletion",
+      "kind": "impl",
+      "tier": "std",
+      "risk": "normal",
+      "owns": [
+        "rust-server/src/db/models.rs",
+        "rust-server/src/db/users.rs",
+        "rust-server/src/time.rs",
+        "rust-server/src/db/schema.rs"
+      ],
+      "reads": [
+        ".swarm/DESIGN.md",
+        "docs/phase-r-parity-inventory.md (section 1)",
+        "apps/server/src/db/schema.ts",
+        "apps/server/src/lib/users.ts",
+        "apps/server/src/lib/history.ts",
+        "apps/server/test/claim.test.ts",
+        "apps/server/test/schema-templates.test.ts"
+      ],
+      "decisions": [
+        "D-001",
+        "D-002",
+        "D-003",
+        "D-004",
+        "D-005",
+        "P-db-access",
+        "P-data-area",
+        "P-error-type"
+      ],
+      "depends_on": [
+        "R-01"
+      ],
+      "acceptance": "bash .swarm/cargo.sh build && bash .swarm/cargo.sh test && cd tests/parity && PARITY_TARGET=rust pnpm exec vitest run smoke test/data/",
+      "spec": "**Outcome:** row types that serialise to Node's JSON shapes, Node's timestamp formats, and the user-deletion routine shared by claim and cleanup.\n\n**Contract:**\n- time.rs: `pub fn now_iso() -> String` (JS toISOString: `2026-12-16T10:11:12.345Z`); `pub fn iso_from_millis(ms: i64) -> String`; `pub fn now_millis() -> i64`; `pub fn parse_js_date(s: &str) -> Option<chrono::DateTime<chrono::Utc>>` accepting ISO 8601 date-times with `Z` or `±HH:MM`/`±HHMM` (seconds and fraction optional), date-only `YYYY-MM-DD` (UTC midnight, as JS), and `YYYY-MM-DD HH:MM:SS[.fff]Z` (SQLite time with Z appended, lib/history.ts:46-48).\n- db/models.rs: `#[derive(Debug, Clone, Serialize)] #[serde(rename_all = \"camelCase\")] pub struct ProjectRow` with the 16 columns in Drizzle order (db/schema.ts:20-41: id, name, owner_id, main_file, github_repo_full_name, github_branch, github_last_sync_sha, is_template: bool, template_slug, template_category, template_description, template_order: Option<i64>, template_updated, copied_from_template, created_at, updated_at); `pub const PROJECT_COLUMNS: &str` (matching SELECT list); `ProjectRow::from_row(&rusqlite::Row) -> rusqlite::Result<Self>`; `pub fn get_project(conn: &Connection, id: &str) -> rusqlite::Result<Option<ProjectRow>>`. Same pattern: ShareLinkRow (db/schema.ts:65-82 order; is_active: Option<bool>), CollaboratorRow, UserRow (all 13 columns incl. last_seen_at; NOT Serialize: holds the GitHub token and password hash). `#[derive(Serialize)] pub struct FileEntry { path: String, is_directory: bool, size_bytes: u64 }` camelCase. `pub enum Permission { Read, Write, Admin, Owner }` with rank() (1..4), as_str(), parse(&str) -> Option<Self>.\n- db/users.rs: `pub fn delete_user_rows(tx: &rusqlite::Transaction, user_id: &str) -> rusqlite::Result<Vec<String>>` = lib/users.ts:16-53 in the same order, returning the deleted project ids (directories are the caller's).\n\n**Behaviour:**\n1. SQLite 0/1 → JSON false/true; NULL is_active → null.\n2. JSON key order follows the struct (serde_json preserve_order keeps it through Value merges such as {...row, files}).\n3. If the data-area tests expose a schema mismatch, fix db/schema.rs here.\n\n**Out of scope:** routes; directory removal (R-04 storage).\n\n**Done when:** acceptance passes; unit tests: parse_js_date for each format and for junk (None), now_iso shape, delete_user_rows on an in-memory DB (Node test/claim.test.ts 'deleteUserCascade' cases: other users' data untouched, unknown user is a no-op, collaborators who joined through a deleted link keep access, history rows keep with user_id NULL) — these replace that UNIT_ONLY row."
+    },
+    {
+      "id": "R-04",
+      "title": "Security primitives and storage: path helper, strict decoding, rate limits, same-origin, body limit, Content-Disposition",
+      "kind": "impl",
+      "tier": "std",
+      "risk": "high",
+      "owns": [
+        "rust-server/src/security/",
+        "rust-server/src/storage.rs"
+      ],
+      "reads": [
+        ".swarm/DESIGN.md",
+        "docs/phase-r-parity-inventory.md (sections 3a, 4a)",
+        "apps/server/src/lib/storage.ts",
+        "apps/server/src/middleware/rate-limit.ts",
+        "apps/server/src/middleware/same-origin.ts",
+        "apps/server/src/lib/content-disposition.ts",
+        "apps/server/src/app.ts",
+        "apps/server/test/storage.test.ts",
+        "apps/server/test/rate-limit.test.ts",
+        "apps/server/test/content-disposition.test.ts",
+        "apps/server/test/routes-path.test.ts"
+      ],
+      "decisions": [
+        "D-001",
+        "D-002",
+        "D-003",
+        "D-004",
+        "D-005",
+        "P-path-decoding",
+        "P-error-type",
+        "P-shared-state",
+        "P-node-bugs-not-copied"
+      ],
+      "depends_on": [
+        "R-01",
+        "R-03"
+      ],
+      "acceptance": "bash .swarm/cargo.sh build && bash .swarm/cargo.sh test && cd tests/parity && PARITY_TARGET=rust pnpm exec vitest run smoke test/data/",
+      "spec": "**Outcome:** the Phase 0 primitives every route leaf calls, plus Node's file operations built on the single path helper. Salvage only the directory walk of rust-server/src/storage/mod.rs at a4bf284.\n\n**Contract:**\n- security/paths.rs: `pub const MAX_PROJECT_ID_LENGTH: usize = 64`; `pub fn is_valid_project_id(id: &str) -> bool`; `pub fn assert_safe_relative_path(p: &str) -> Result<(), AppError>`; `pub fn resolve_project_path(projects_dir: &Path, project_id: &str, file_path: Option<&str>) -> Result<PathBuf, AppError>`; `pub fn decode_path_tail(raw: &str) -> Result<String, AppError>`. Every failure is AppError::invalid_path().\n- storage.rs: `#[derive(Clone)] pub struct Storage` with new(data_dir: &Path), data_dir(), projects_dir(), project_dir(id), ensure_project_dir(id), write_file(id, path, &[u8]), read_text(id, path) -> Result<Option<String>> (lossy UTF-8 like readFileSync utf-8), read_bytes(id, path) -> Result<Option<Vec<u8>>>, file_size(id, path) -> Result<Option<u64>> (regular files only; only NotFound is None), delete(id, path) -> Result<bool>, create_dir(id, path), delete_project_dir(id), copy_project_dir(from, to), list_files(id) -> Result<Vec<FileEntry>>, project_dir_size(id) -> Result<u64>, remove_project_dirs(&self, ids: &[String]) (logs `Could not remove the directory of deleted project <id>`, never fails). All synchronous; callers move tree walks and large I/O to spawn_blocking.\n- security/rate_limit.rs: `pub struct FixedWindowStore` (new(), with_clock(Box<dyn Fn() -> u64 + Send + Sync>), with_limits(max_keys, sweep_interval_ms) for tests, `hit(&self, checks: &[Check]) -> Result<(), u64>` where Err carries Retry-After seconds); `pub struct Check { pub key: String, pub limit: u32, pub window_ms: u64 }`; `pub fn ip_bucket(ip: &str) -> String`; `pub fn client_ip(headers: &HeaderMap, peer: Option<SocketAddr>) -> String`; route helpers returning Result<(), AppError>: `login_limit(state: &AppState, headers: &HeaderMap, peer: Option<SocketAddr>, email: Option<&str>)`, `register_limit(state, headers, peer)`, `set_password_limit(state, headers, peer)`, `guest_create_limit(state, headers, peer)`.\n- security/same_origin.rs: `pub fn check_same_origin(headers: &HeaderMap, cors_origin: &str) -> Result<(), AppError>`.\n- security/body_limit.rs: `pub const MAX_REQUEST_BODY_BYTES: usize = 10 * 1024 * 1024`; `limit_api_bodies` (signature from R-01).\n- security/content_disposition.rs: `pub fn content_disposition(file_name: &str) -> String`.\n\n**Behaviour:**\n1. Path rules exactly lib/storage.ts:20-79 (inventory 4a 'Path safety'); input is never rewritten (notes..old.typ stays).\n2. decode_path_tail per P-path-decoding.\n3. Storage mirrors lib/storage.ts:81-199 one for one: list_files follows symlinks (statSync) and recurses; delete removes directories recursively; copy_project_dir refuses a missing source or an existing target.\n4. Rate limiter exactly middleware/rate-limit.ts: limits and windows of :7-15; keys `login-ip:`, `login-email:`, `register-ip:`, `set-password-ip:`, `guest-create-ip:`; lazy 60 s sweep; 10,000 keys with oldest-first eviction (insertion-ordered map, re-inserted when a window restarts); charge only when every check passes; Retry-After = max(1, ceil(ms/1000)). 429 bodies: rules → `Too many requests. Please try again later.`; guest creation → `Too many new documents from your network. Try again later or sign in.`; both with the Retry-After header. Email key = js_to_lower(js_trim(email)), skipped when empty or absent.\n5. client_ip exactly :173-188; ip_bucket exactly :129-158 (IPv6 → first four groups, lowercase hex without leading zeros, `::/64`; IPv4, IPv4-mapped IPv6 and non-IPs returned unchanged).\n6. Same-origin exactly middleware/same-origin.ts:29-43; refusal 403 `Cross-site request refused`.\n7. Body limit only for paths starting `/api/`: Content-Length above the max → 413 immediately; otherwise wrap the body in http_body_util::Limited (R-02's extractors map the overflow to 413).\n8. content_disposition exactly lib/content-disposition.ts:9-25.\n\n**Out of scope:** calling these from routes (each route leaf does); DB access.\n\n**Done when:** acceptance passes; unit tests replace these UNIT_ONLY rows: storage.test.ts (resolveProjectPath cases, copyProjectDir cases), rate-limit.test.ts (FixedWindowStore cases, ipBucket cases, 'restores access once the window has passed' with an injected clock), content-disposition.test.ts (contentDisposition() cases), guest-limits.test.ts projectDirSize; plus decode_path_tail on `bad%E0%A4%A.typ`, `%zz.typ`, `50%.typ` (errors), `a%2Fb`, `50%25.typ`, `%2e%2e%2Fx` (decode; the last then fails the path check)."
+    },
+    {
+      "id": "R-05",
+      "title": "Auth core: JWT (jose-compatible), bcrypt, sessions, last-seen, project access, guest helpers",
+      "kind": "impl",
+      "tier": "std",
+      "risk": "high",
+      "owns": [
+        "rust-server/src/auth/",
+        "rust-server/src/guests.rs"
+      ],
+      "reads": [
+        ".swarm/DESIGN.md",
+        "docs/phase-r-parity-inventory.md (sections 1b, 1c, 3b, 4a)",
+        "apps/server/src/lib/jwt.ts",
+        "apps/server/src/lib/password.ts",
+        "apps/server/src/lib/auth-cookie.ts",
+        "apps/server/src/lib/guest.ts",
+        "apps/server/src/middleware/auth.ts",
+        "apps/server/src/middleware/guest.ts",
+        "apps/server/src/middleware/permissions.ts",
+        "apps/server/src/routes/projects.ts (lines 88-102)",
+        "apps/server/test/guest-auth.test.ts",
+        "apps/server/test/oauth.test.ts"
+      ],
+      "decisions": [
+        "D-001",
+        "D-002",
+        "D-003",
+        "D-004",
+        "D-005",
+        "P-jwt",
+        "P-db-access",
+        "P-error-type",
+        "P-shared-state",
+        "P-middleware-style"
+      ],
+      "depends_on": [
+        "R-02",
+        "R-03",
+        "R-04"
+      ],
+      "acceptance": "bash .swarm/cargo.sh build && bash .swarm/cargo.sh test && cd tests/parity && PARITY_TARGET=rust pnpm exec vitest run smoke test/data/",
+      "spec": "**Outcome:** sessions exactly as Node has them: jose-compatible JWTs (existing cookies keep working), bcrypt hashes compatible with bcryptjs both ways, require_auth / find_session_user with the user check, last-seen throttle and guest flag, forbid_guest, require_project_access, and the guest helpers.\n\n**Contract:**\n- auth/jwt.rs: `pub const SESSION_TTL_SECS: i64 = 604_800; pub const GUEST_TTL_SECS: i64 = 2_592_000; pub const CONNECT_TTL_SECS: i64 = 600`; `pub struct SessionClaims { pub user_id: String, pub github_login: Option<String>, pub iat: Option<i64> }`; `pub fn sign_session(secret: &str, user_id: &str, github_login: Option<&str>, ttl_secs: i64) -> String`; `pub fn verify_session(secret: &str, token: &str) -> Option<SessionClaims>`; `pub fn sign_connect(secret: &str, user_id: &str, state: &str) -> String`; `pub fn verify_connect(secret: &str, token: &str) -> Option<(String, String)>`.\n- auth/password.rs: `pub async fn hash_password(pw: &str) -> Result<String, AppError>` (bcrypt cost 12 in spawn_blocking); `pub async fn verify_password(pw: &str, hash: &str) -> bool`; `pub fn validate_password_strength(pw: &str) -> Option<&'static str>`.\n- auth/last_seen.rs: `LastSeenThrottle` (new(), with_limits(max_entries, interval_ms) for tests); `pub async fn touch_last_seen(state: &AppState, user_id: &str)`.\n- auth/session.rs: `pub struct Session { pub user_id: String, pub github_login: Option<String>, pub iat: Option<i64>, pub is_guest: bool }`; `pub fn read_session_token(headers: &HeaderMap) -> Option<String>`; `pub async fn find_session_user(state: &AppState, headers: &HeaderMap) -> Result<Option<Session>, AppError>`; `pub async fn require_auth(state: &AppState, headers: &HeaderMap) -> Result<Session, AppError>`; `pub fn forbid_guest(s: &Session) -> Result<(), AppError>`; `pub async fn require_project_access(state: &AppState, s: &Session, project_id: &str, min: Permission) -> Result<Permission, AppError>`.\n- guests.rs: GUEST_PROJECT_LIMIT = 20, GUEST_MAX_FILE_BYTES = 5 MiB, GUEST_MAX_PROJECT_BYTES = 20 MiB, GUEST_MAX_IDLE_DAYS = 30, GUEST_FILE_TOO_LARGE and GUEST_DOCUMENT_TOO_LARGE (texts of lib/guest.ts:14-16); `pub fn guest_limit_error() -> AppError`; `pub async fn guest_at_project_limit(db: &Db, user_id: &str) -> Result<bool, AppError>`; `pub fn guest_write_limit_error(storage: &Storage, project_id: &str, file_path: &str, new_bytes: u64) -> Result<Option<AppError>, AppError>`; `pub async fn create_guest_user(db: &Db) -> Result<String, AppError>`; `pub fn session_cookie(config: &Config, jwt: &str, guest: bool) -> HeaderValue`; `pub fn issue_guest_session(config: &Config, user_id: &str) -> HeaderValue`; `pub fn slide_guest_session(config: &Config, s: &Session) -> Option<HeaderValue>`.\n\n**Behaviour:**\n1. JWT per P-jwt; connect token per lib/jwt.ts:77-97.\n2. bcrypt::hash(pw, 12) (`$2b$`); verify accepts `$2a$/$2b$/$2y$`; any error → false. Strength messages exactly lib/password.ts:17-18, counted with http::json::js_len.\n3. require_auth exactly middleware/auth.ts:98-117 (401 `Unauthorized` / `Invalid token`; a missing user row → Set-Cookie delete token + 401 `Unauthorized`); find_session_user :90-96; both touch last-seen only for an existing user; is_guest = auth_provider == \"guest\". read_session_token: non-empty `token` cookie, else the Authorization header with its first `Bearer ` removed (JS replace).\n4. Last-seen exactly middleware/auth.ts:15-65 (insertion-ordered map; ISO time via time::iso_from_millis; on DB error forget the user and log `Failed to update last_seen_at:`).\n5. require_project_access: salvage rust-server/src/middleware/permissions.rs at a4bf284 (logic and messages already match middleware/permissions.ts), async through Db::call.\n6. forbid_guest → 403 {\"error\":\"Sign in to use this feature\",\"code\":\"guest_forbidden\"}. guest_limit_error → 403 {\"error\":\"Sign in to create more documents\",\"code\":\"guest_limit\"}. guest_write_limit_error = routes/projects.ts:92-102 (413 with code guest_file_limit / guest_project_limit). create_guest_user = lib/guest.ts:34-43.\n7. session_cookie: `token`, HttpOnly, SameSite=Lax, Secure iff production, Max-Age 604800 (2592000 for guests) via http::cookies. slide_guest_session: guest and (iat None or now − iat > 86400 s) → new 30-day guest token cookie (routes/auth.ts:468-475).\n\n**Out of scope:** routes.\n\n**Done when:** acceptance passes; unit tests: a token minted by jose (generate once with `node -e` using apps/server/node_modules/jose and the parity test secret; paste token, payload and secret into the test) verifies; our token verifies with jose (same script, pasted result); connect tokens refused as sessions and vice versa; expired and `purpose: null` tokens refused; a bcryptjs `$2a$` and `$2b$` vector verifies and our hash verifies with bcryptjs (vectors generated the same way); UTF-16 strength cases; the last-seen eviction, hour-expiry and failed-write cases of guest-auth.test.ts (UNIT_ONLY); slide boundary at 86400 s."
+    },
+    {
+      "id": "R-06",
+      "title": "Auth routes: register, login, set-password, logout, dev-login, me",
+      "kind": "impl",
+      "tier": "std",
+      "risk": "normal",
+      "owns": [
+        "rust-server/src/routes/auth.rs"
+      ],
+      "reads": [
+        ".swarm/DESIGN.md",
+        "docs/phase-r-parity-inventory.md (section 4b)",
+        "apps/server/src/routes/auth.ts",
+        "apps/server/test/templates-routes.test.ts (lines 655-721)",
+        "apps/server/test/rate-limit.test.ts"
+      ],
+      "decisions": [
+        "D-001",
+        "D-002",
+        "D-003",
+        "D-004",
+        "D-005",
+        "P-middleware-style",
+        "P-json-body",
+        "P-http-compat",
+        "P-error-type",
+        "P-module-contracts"
+      ],
+      "depends_on": [
+        "R-05"
+      ],
+      "acceptance": "bash .swarm/cargo.sh build && bash .swarm/cargo.sh test && cd tests/parity && PARITY_TARGET=rust pnpm exec vitest run smoke test/data/",
+      "spec": "**Outcome:** the local-account part of /api/auth behaves as Node (inventory 4b). Salvage SQL from rust-server/src/routes/auth_routes.rs at a4bf284 where it matches.\n\n**Contract:** routes/auth.rs: `pub fn router() -> Router<AppState>` with POST /api/auth/register, POST /api/auth/login, POST /api/auth/set-password, POST /api/auth/logout, GET /api/auth/dev-login, GET /api/auth/me; `pub(crate) struct UpsertUser { auth_provider, auth_provider_id, email: Option<String>, github_id: Option<i64>, github_login: Option<String>, display_name, avatar_url: Option<String>, github_access_token: Option<String> }`; `pub(crate) async fn upsert_user(db: &Db, u: UpsertUser) -> Result<String, AppError>` (routes/auth.ts:34-79, updated_at = now_iso()); `pub(crate) async fn me_body(db: &Db, user_id: &str, is_guest: bool) -> Result<Option<serde_json::Value>, AppError>` (:478-502, keys id, authProvider, email, githubLogin, githubId, displayName, avatarUrl, createdAt, hasPassword, hasGithub, isGuest).\n\n**Behaviour:**\n1. Order at the top of each handler (P-middleware-style): register: check_same_origin → register_limit → JsonBody. login: check_same_origin → RawBody; email for the limiter = body.email when the body parses as a JSON object with a string email, else none → login_limit → then parse (malformed → 500 text). set-password: set_password_limit → require_auth → forbid_guest → JsonBody.\n2. register = :86-143: required checks via opt_str + js_trim with the exact 400 text; email = js_to_lower(js_trim); regex `^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$` where `\\s` also covers U+FEFF → 400 `Invalid email format`; strength; 409 when an `email` user has that email; insert (auth_provider email, auth_provider_id = email, password_hash); claim::claim_from_request; session cookie (7 d) plus the claimed cookie when Some; 201 {\"ok\":true,\"userId\":id}.\n3. login = :145-175: first user with that email in any provider; no user, no hash or wrong password → 401 `Invalid email or password`; claim; token with githubLogin when set; 200 {\"ok\":true}.\n4. set-password = :177-215 in this order: user (404 `User not found`), if a hash exists: currentPassword missing → 400 `Current password required`, wrong → 401 `Current password is incorrect`; then strength (400); then hash and updated_at = now_iso(); 200 {\"ok\":true}.\n5. logout = :441-445: check_same_origin; delete `token` and `claimed`; 200 {\"ok\":true}.\n6. dev-login = :448-464: production → 404 `Not available`; else upsert_user (dev, \"1\", Dev User, github_login dev-user, github_id 1; an existing row is updated like Node's upsert); token with githubLogin dev-user; redirect_302(\"/\").\n7. me = :504-512: require_auth; me_body None → 404 `User not found`; slide_guest_session header when due; 200 body.\n\n**Out of scope:** OAuth (R-07), POST /api/auth/guest (R-09), claim internals (stub until R-09).\n\n**Done when:** acceptance passes and the auth-area files that do not need OAuth pass when run by hand (`PARITY_TARGET=rust pnpm exec vitest run test/auth/` may still fail on the OAuth file until R-07)."
+    },
+    {
+      "id": "R-07",
+      "title": "GitHub OAuth routes with state check and signed connect cookie",
+      "kind": "impl",
+      "tier": "std",
+      "risk": "normal",
+      "owns": [
+        "rust-server/src/routes/oauth.rs"
+      ],
+      "reads": [
+        ".swarm/DESIGN.md",
+        "docs/phase-r-parity-inventory.md (sections 1c, 3a, 4b)",
+        "apps/server/src/routes/auth.ts (lines 217-430)",
+        "apps/server/src/lib/jwt.ts",
+        "apps/server/test/oauth.test.ts",
+        "apps/server/test/claim.test.ts"
+      ],
+      "decisions": [
+        "D-001",
+        "D-002",
+        "D-003",
+        "D-004",
+        "D-005",
+        "P-jwt",
+        "P-http-compat",
+        "P-middleware-style",
+        "P-module-contracts",
+        "P-config"
+      ],
+      "depends_on": [
+        "R-06"
+      ],
+      "acceptance": "bash .swarm/cargo.sh build && bash .swarm/cargo.sh test && cd tests/parity && PARITY_TARGET=rust pnpm exec vitest run smoke test/data/ test/auth/",
+      "spec": "**Outcome:** GitHub sign-in and connect-GitHub exactly as Node, including the Phase 0 fixes, against GITHUB_OAUTH_URL / GITHUB_API_URL (D-004).\n\n**Contract:** routes/oauth.rs: `pub fn router() -> Router<AppState>` with GET /api/auth/github, GET /api/auth/connect-github, GET /api/auth/github/callback.\n\n**Behaviour:**\n1. Authorize URL = `{github_oauth_url}/login/oauth/authorize?` + query in URLSearchParams form and order: client_id, redirect_uri = `{base_url}/api/auth/github/callback`, scope = `repo user:email`, state (application/x-www-form-urlencoded: space → `+`, `:` and `/` percent-encoded). http::redirect_302.\n2. /github: delete `connect_github` and `connect_github_user_id`; set `oauth_state` = nanoid (HttpOnly, SameSite=Lax, Max-Age 600, Secure iff production). /connect-github: require_auth → forbid_guest; delete `connect_github_user_id`; set `connect_github` = sign_connect(user, state) and `oauth_state` (same attributes).\n3. Callback checks in this order, each clearing the three cookies first: code or state missing → 400 `Missing code or state`; oauth_state cookie missing or not equal (constant-time; different length = unequal) → 400 `Invalid OAuth state`; `connect_github_user_id` present → 400 `Invalid connect request`; `connect_github` present but verify_connect fails or its state differs → 400 `Invalid connect request`. Then clear the three cookies (single use) and only then contact GitHub.\n4. POST `{github_oauth_url}/login/oauth/access_token` with JSON {client_id, client_secret, code} and Accept: application/json; no access_token → 400 `Failed to get access token`. GET `{github_api_url}/user` with `Authorization: Bearer <token>`. Network or JSON failures → AppError::internal (500 text).\n5. Connect flow = :376-410: a `github` user with auth_provider_id = GitHub id that is not the connecting user → 302 `/?error=github_already_linked`; else update github_id, github_login, github_access_token, avatar_url, updated_at = now_iso(); templates::hand_over_templates_if_owner; claim::claim_from_request; session cookie with githubLogin; 302 `/?github_connected=true`.\n6. Login flow = :412-429: upsert_user (github, id as decimal string, email, github_id, login, display name = name or login, avatar, token); hand-over; claim; cookie; 302 `/`.\n7. One Set-Cookie header per cookie (deletions, session, claimed).\n\n**Out of scope:** hand-over internals (stub until R-14), claim internals (stub until R-09).\n\n**Done when:** acceptance (adds test/auth/) passes."
+    },
+    {
+      "id": "R-08",
+      "title": "Projects: CRUD, file routes, files-all, download, starter document, read helpers",
+      "kind": "impl",
+      "tier": "std",
+      "risk": "normal",
+      "owns": [
+        "rust-server/src/routes/projects.rs",
+        "rust-server/src/routes/project_read.rs"
+      ],
+      "reads": [
+        ".swarm/DESIGN.md",
+        "docs/phase-r-parity-inventory.md (section 4c)",
+        "apps/server/src/routes/projects.ts (lines 1-571)",
+        "apps/server/src/routes/project-read.ts",
+        "apps/server/test/guest-limits.test.ts",
+        "apps/server/test/project-starter.test.ts",
+        "apps/server/test/template-toggle.test.ts",
+        "apps/server/test/content-disposition.test.ts"
+      ],
+      "decisions": [
+        "D-001",
+        "D-002",
+        "D-003",
+        "D-004",
+        "D-005",
+        "P-middleware-style",
+        "P-json-body",
+        "P-path-decoding",
+        "P-module-contracts",
+        "P-node-bugs-not-copied",
+        "P-error-type"
+      ],
+      "depends_on": [
+        "R-05"
+      ],
+      "acceptance": "bash .swarm/cargo.sh build && bash .swarm/cargo.sh test && cd tests/parity && PARITY_TARGET=rust pnpm exec vitest run smoke test/data/ test/projects/",
+      "spec": "**Outcome:** project CRUD, file routes, files-all and download exactly as Node (inventory 4c), with guest caps, the starter document, history and thumbnail calls (stubs until R-11/R-16), and the read helpers shared with the share and template routes. Salvage SQL from rust-server/src/routes/project_routes.rs at a4bf284 where it matches.\n\n**Contract:**\n- routes/projects.rs: `pub fn router() -> Router<AppState>` with GET|POST /api/projects; GET|PATCH|DELETE /api/projects/{project_id}; GET /api/projects/{project_id}/files-all; POST /api/projects/{project_id}/files; GET|PUT|DELETE /api/projects/{project_id}/files/{*path} and the same on /api/projects/{project_id}/files/ (empty tail → 400); GET /api/projects/{project_id}/download/{*path} (+ empty tail); `pub fn starter_document(name: &str) -> String`.\n- routes/project_read.rs: `pub fn project_with_files(state: &AppState, row: &ProjectRow) -> Result<serde_json::Value, AppError>`; `pub fn all_files_body(state: &AppState, project_id: &str) -> Result<serde_json::Value, AppError>`; `pub fn build_vfs_file_list(storage: &Storage, project_id: &str, files: &[FileEntry]) -> Result<Vec<serde_json::Value>, AppError>`; `pub fn file_response(state: &AppState, project_id: &str, encoded_tail: &str) -> Response` (shared/template variant: malformed encoding → 400 `Invalid path`).\n\n**Behaviour:**\n1. Each handler: require_auth, then require_project_access with Node's level, then its checks in Node's order.\n2. File path = OriginalUri path minus `/api/projects/<id>/files/` (or `download/`), through decode_path_tail (malformed → 400 `Invalid path`: P-node-bugs-not-copied 2); empty → 400 `File path required`; then storage validation (400 `Invalid path`).\n3. starter_document byte-identical to routes/projects.ts:37-81 (typstString: `\\` and `\"` backslash-escaped; U+0000-U+001F, U+007F, U+2028, U+2029 as `\\u{<lowercase hex>}`).\n4. POST /api/projects = :155-199: guest at limit → guests::guest_limit_error(); name via opt_str + js_trim → 400 `Name is required`; mainFile = body.mainFile when truthy else `main.typ`; validate mainFile before the insert (P-node-bugs-not-copied 4); insert, write starter, project_files row with size 0; 201 ProjectRow.\n5. GET list :105-152 (copiedFromTemplateName, role); GET one :202-216; PATCH :220-270 (isTemplate not a JSON boolean → 400 `isTemplate must be true or false`; no slug → 400 `Not a template`; truthy name (js_trim) / mainFile only; updated_at = now_iso() only when something changed; then thumbnails.notify_project_changed on a mainFile change, register_template_project + schedule(slug, 0) on true, unregister_template_project on false); DELETE :273-284.\n6. files-all :286-330; GET file :335-369 (binary list .png .jpg .jpeg .gif .pdf .svg .ttf .otf .woff .woff2, case-insensitive); PUT :372-439 (guest caps on UTF-8 bytes; read old text; write; notify; history::record_edit `edit` create/modify when changed, awaited, error logged and ignored; upsert project_files with UTF-8 size and last_modified = now_iso(); missing content → 500 text); POST files :442-495 (directory → create_dir; file → caps, write content-or-\"\", notify, history file_create; insert row; duplicate → 500 text after the write); DELETE file :498-542; download :545-571 with content_disposition(last `/` segment).\n\n**Out of scope:** history routes (R-11), share routes (R-10), template routes (R-15).\n\n**Done when:** acceptance (adds test/projects/) passes; unit test: starter_document equals Node's output for the three names of test/project-starter.test.ts (generate once with node, paste)."
+    },
+    {
+      "id": "R-09",
+      "title": "Guests: claim on sign-in, idle-guest cleanup, POST /api/auth/guest",
+      "kind": "impl",
+      "tier": "std",
+      "risk": "high",
+      "owns": [
+        "rust-server/src/claim.rs",
+        "rust-server/src/cleanup.rs",
+        "rust-server/src/routes/guest.rs"
+      ],
+      "reads": [
+        ".swarm/DESIGN.md",
+        "docs/phase-r-parity-inventory.md (sections 3b, 6)",
+        "apps/server/src/lib/claim.ts",
+        "apps/server/src/lib/cleanup.ts",
+        "apps/server/src/lib/users.ts",
+        "apps/server/src/routes/auth.ts (lines 466-532)",
+        "apps/server/test/claim.test.ts",
+        "apps/server/test/cleanup.test.ts",
+        "apps/server/test/guest-auth.test.ts"
+      ],
+      "decisions": [
+        "D-001",
+        "D-002",
+        "D-003",
+        "D-004",
+        "D-005",
+        "P-db-access",
+        "P-module-contracts",
+        "P-config",
+        "P-area-placement",
+        "P-middleware-style"
+      ],
+      "depends_on": [
+        "R-07",
+        "R-08"
+      ],
+      "acceptance": "bash .swarm/cargo.sh build && bash .swarm/cargo.sh test && cd tests/parity && PARITY_TARGET=rust pnpm exec vitest run smoke test/data/ test/auth/ test/projects/ test/guests/",
+      "spec": "**Outcome:** guest claiming on register/login/GitHub sign-in, the idle-guest cleanup job and POST /api/auth/guest exactly as Node (inventory 3b, 6).\n\n**Contract:**\n- claim.rs: `pub async fn claim_guest_projects(state: &AppState, guest_id: &str, user_id: &str) -> Result<usize, AppError>`; claim_from_request (signature from R-01).\n- cleanup.rs: `pub async fn delete_stale_guests(state: &AppState, now_ms: i64) -> Result<usize, AppError>`; start_cleanup_job (signature from R-01).\n- routes/guest.rs: `pub fn router() -> Router<AppState>` with POST /api/auth/guest.\n\n**Behaviour:**\n1. claim_guest_projects = lib/claim.ts:24-57: same id → 0; one IMMEDIATE transaction: guest row must have auth_provider guest, target must exist and not be a guest (else 0, nothing changes); move projects (count = changes); move edit_history.user_id; db::users::delete_user_rows(guest); after commit storage.remove_project_dirs. claim_from_request = :65-87: reads only the `token` cookie, verify_session, never fails (log `Claim: could not move guest documents on sign-in`, return 0); moved > 0 → `claimed=<n>` (not HttpOnly, SameSite=Lax, Max-Age 120, Secure iff production).\n2. delete_stale_guests = lib/cleanup.ts:21-61: cutoff = iso_from_millis(now − 30 d); select ids WHERE auth_provider = 'guest' AND julianday(coalesce(last_seen_at, created_at)) < julianday(?); per id an IMMEDIATE transaction re-checks the same condition for that id, then delete_user_rows; dirs removed after commit; a failing guest logs `Cleanup: could not delete idle guest <id>` and is skipped; returns the deletions.\n3. start_cleanup_job = :63-83 with config.guest_cleanup_first_run / guest_cleanup_interval (D-004): tokio task, stops on shutdown; logs `Cleanup: removed N idle guests` when N > 0 and `Cleanup: removing idle guests failed` on error.\n4. POST /guest = routes/auth.ts:516-532: check_same_origin; find_session_user → me_body Some → 200 body (+ slide_guest_session); else guest_create_limit → create_guest_user → 201 me_body(guest, true) with issue_guest_session.\n\n**Out of scope:** guest caps on routes (R-08) and on the WebSocket (R-19).\n\n**Done when:** acceptance (adds test/guests/) passes; unit tests replace the UNIT_ONLY rows of cleanup.test.ts (both race tests, using a #[cfg(test)] hook between the select and the per-guest transaction; the timer test with short Durations) and of claim.test.ts ('sign-in still succeeds and nothing moves when claiming fails')."
+    },
+    {
+      "id": "R-10",
+      "title": "Share links and anonymous /api/shared access",
+      "kind": "impl",
+      "tier": "std",
+      "risk": "normal",
+      "owns": [
+        "rust-server/src/routes/share.rs"
+      ],
+      "reads": [
+        ".swarm/DESIGN.md",
+        "docs/phase-r-parity-inventory.md (sections 3a, 4d)",
+        "apps/server/src/routes/share.ts",
+        "apps/server/src/routes/project-read.ts",
+        "apps/server/test/share-links.test.ts",
+        "apps/server/test/routes-path.test.ts",
+        "node_modules/.pnpm/zod@3.25.76/node_modules/zod/v3/types.js (lines 400-431)"
+      ],
+      "decisions": [
+        "D-001",
+        "D-002",
+        "D-003",
+        "D-004",
+        "D-005",
+        "P-share-validation",
+        "P-middleware-style",
+        "P-json-body",
+        "P-path-decoding",
+        "P-error-type"
+      ],
+      "depends_on": [
+        "R-06",
+        "R-08"
+      ],
+      "acceptance": "bash .swarm/cargo.sh build && bash .swarm/cargo.sh test && cd tests/parity && PARITY_TARGET=rust pnpm exec vitest run smoke test/data/ test/projects/ test/share/ test/security/",
+      "spec": "**Outcome:** share-link routes and anonymous /api/shared/:token access exactly as Node, with revoke scoped to its project (inventory 4d). Salvage response shapes from rust-server/src/routes/share_routes.rs at a4bf284.\n\n**Contract:** routes/share.rs: `pub fn router() -> Router<AppState>` with POST|GET /api/projects/{project_id}/shares, DELETE /api/projects/{project_id}/shares/{share_id}, GET /api/shares/{token}, POST /api/shares/{token}/join, GET /api/shared/{token}/project, GET /api/shared/{token}/files-all, GET /api/shared/{token}/files/{*path} (+ empty tail); `pub(crate) async fn valid_share_link(db: &Db, token: &str) -> Result<Option<ShareLinkRow>, AppError>`.\n\n**Behaviour:**\n1. Validity = routes/share.ts:30-40: row exists, is_active truthy, expires_at NULL or not before now (parse_js_date; unparseable → JS Invalid Date compares false → still valid), max_uses NULL or 0 or use_count < max_uses.\n2. Create = :43-85: require_auth → forbid_guest → require_project_access(Admin) → RawBody: blank (js_trim) → {}; JSON error → 400 `Malformed JSON body`; then P-share-validation with this datetime regex: `^((\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-((0[13578]|1[02])-(0[1-9]|[12]\\d|3[01])|(0[469]|11)-(0[1-9]|[12]\\d|30)|(02)-(0[1-9]|1\\d|2[0-8])))T([01]\\d|2[0-3]):[0-5]\\d(:[0-5]\\d(\\.\\d+)?)?(Z|([+-]\\d{2}:?\\d{2}))$`, future check, stored as iso_from_millis; maxUses a JSON number that is a positive integer; error → 400 `Invalid share link: <field>: <message>`; token = 32 random bytes base64url (no padding); 201 {id, projectId, token, permission, createdBy, expiresAt, maxUses}.\n3. List :88-100 (full ShareLinkRow array); revoke :103-128 (UPDATE … WHERE id = ? AND project_id = ?; 0 changes → 404 `Share link not found`); resolve :131-149 (404 `Invalid or expired share link`; projectName null when the project row is gone); join :152-197 (require_auth → forbid_guest; insert collaborator with added_via_share_link, or raise by rank read 1 < write 2 < admin 3; use_count = read value + 1).\n4. /shared/* :202-228 via project_read helpers; 404 `Invalid share link` / `Project not found`.\n\n**Out of scope:** WebSocket share-token access (R-19).\n\n**Done when:** acceptance (adds test/share/ and test/security/) passes."
+    },
+    {
+      "id": "R-11",
+      "title": "Edit history: record_edit, jsdiff-identical patches, history routes",
+      "kind": "impl",
+      "tier": "std",
+      "risk": "high",
+      "owns": [
+        "rust-server/src/history/",
+        "rust-server/src/routes/history.rs",
+        "rust-server/tests/fixtures/jsdiff-vectors.json",
+        "rust-server/tests/fixtures/gen-jsdiff-vectors.mjs"
+      ],
+      "reads": [
+        ".swarm/DESIGN.md",
+        "docs/phase-r-parity-inventory.md (sections 1a, 4c)",
+        "apps/server/src/lib/history.ts",
+        "apps/server/src/routes/projects.ts (lines 573-746)",
+        "node_modules/.pnpm/diff@8.0.3/node_modules/diff/libesm/diff/base.js",
+        "node_modules/.pnpm/diff@8.0.3/node_modules/diff/libesm/diff/line.js",
+        "node_modules/.pnpm/diff@8.0.3/node_modules/diff/libesm/patch/create.js"
+      ],
+      "decisions": [
+        "D-001",
+        "D-002",
+        "D-003",
+        "D-004",
+        "D-005",
+        "P-unified-diff",
+        "P-module-contracts",
+        "P-db-access",
+        "P-path-decoding"
+      ],
+      "depends_on": [
+        "R-08"
+      ],
+      "acceptance": "bash .swarm/cargo.sh build && bash .swarm/cargo.sh test && cd tests/parity && PARITY_TARGET=rust pnpm exec vitest run smoke test/data/ test/projects/ test/history/",
+      "spec": "**Outcome:** history recorded and served exactly as Node: record_edit with 5-minute grouping, unified diffs byte-identical to jsdiff 8.0.3, and the three history routes.\n\n**Contract:**\n- history/mod.rs: the types and record_edit of P-module-contracts, now implemented.\n- history/diff.rs: `pub fn create_patch(file_name: &str, old: &str, new: &str) -> String` = jsdiff `createPatch(fileName, old, new, \"\", \"\", { context: 3 })`.\n- routes/history.rs: `pub fn router() -> Router<AppState>` with GET /api/projects/{project_id}/history, GET /api/projects/{project_id}/history/group/{group_id}, GET /api/projects/{project_id}/history/file/{*path}.\n- rust-server/tests/fixtures/gen-jsdiff-vectors.mjs (node script importing createPatch from the repo's diff@8.0.3) writes rust-server/tests/fixtures/jsdiff-vectors.json: [{name, old, new, patch}].\n\n**Behaviour:**\n1. record_edit = lib/history.ts:19-100 in one Db::call: no files → nothing; group: source Edit with a user → latest `edit` row of that user in that project (ORDER BY created_at DESC LIMIT 1), reuse its group_id when now − created_at (Z appended when missing, parse_js_date) < 300000 ms, else nanoid; other sources always a new group; insert edit_history (created_at by default), then one edit_history_files row per file: Modify with both texts → create_patch(path, old, new); Create with new → create_patch(path, \"\", new); Delete with old → create_patch(path, old, \"\"); otherwise NULL.\n2. create_patch = a direct port of the three JS files (P-unified-diff): jsdiff's diff algorithm with its exact tie-breaking, line tokenisation keeping line endings, hunks with context 3, `\\ No newline at end of file`, header lines `Index: <name>`, 67 `=`, `--- <name>\\t`, `+++ <name>\\t`, `@@ -a,b +c,d @@`.\n3. Routes: SQL copied verbatim from routes/projects.ts:617-633, 638-643, 676-690, 714-731; require_auth + require_project_access(Read); limit = min(parseInt(limit or \"50\"), 200) and offset = parseInt(offset or \"0\") for /history, min(parseInt(limit or \"20\"), 100) for /history/file (parseInt semantics: leading integer prefix; for a non-numeric value check what Node answers and copy it); displayName \"Unknown\" when NULL; the file path tail decoded like file routes.\n\n**Out of scope:** WebSocket history recording (R-19).\n\n**Done when:** acceptance (adds test/history/) passes; jsdiff-vectors.json holds ≥ 40 cases (insert/delete/replace at start, middle and end; CRLF; missing final newline on either side; empty on either side; repeated lines that make the diff ambiguous; non-ASCII) and a unit test compares create_patch with every one byte for byte."
+    },
+    {
+      "id": "R-12",
+      "title": "GitHub client and sync helpers (Octokit-compatible requests, import, incremental pull, push plan)",
+      "kind": "impl",
+      "tier": "std",
+      "risk": "normal",
+      "owns": [
+        "rust-server/src/github/"
+      ],
+      "reads": [
+        ".swarm/DESIGN.md",
+        "docs/phase-r-parity-inventory.md (section 4e)",
+        "apps/server/src/routes/github.ts (lines 1-259, 463-512)",
+        "node_modules/.pnpm/@octokit+request@9.2.4/node_modules/@octokit/request/dist-src/fetch-wrapper.js",
+        "node_modules/.pnpm/@octokit+endpoint@10.1.4/node_modules/@octokit/endpoint/dist-src/util/url-template.js",
+        "rust-server/src/routes/github_routes.rs (at a4bf284)"
+      ],
+      "decisions": [
+        "D-001",
+        "D-002",
+        "D-003",
+        "D-004",
+        "D-005",
+        "P-github-client",
+        "P-db-access",
+        "P-module-contracts",
+        "P-error-type"
+      ],
+      "depends_on": [
+        "R-04",
+        "R-03"
+      ],
+      "acceptance": "bash .swarm/cargo.sh build && bash .swarm/cargo.sh test && cd tests/parity && PARITY_TARGET=rust pnpm exec vitest run smoke test/data/",
+      "spec": "**Outcome:** a GitHub REST client that sends what Octokit sends against GITHUB_API_URL and reports errors like @octokit/request, plus the import / incremental pull / push-plan helpers of routes/github.ts.\n\n**Contract:**\n- github/mod.rs: `pub struct GithubClient` with `new(http: reqwest::Client, api_base: &str, token: &str)`; `pub struct GithubError { pub status: Option<u16>, pub message: String, pub data_message: Option<String> }` (Display = message); async methods returning Result<serde_json::Value, GithubError>: list_repos(), get_repo(owner, repo), get_ref(owner, repo, git_ref), get_tree(owner, repo, sha, recursive: &str), get_blob(owner, repo, sha), get_commit(owner, repo, sha), create_blob(owner, repo, content_b64), create_tree(owner, repo, tree: Value, base_tree: &str), create_commit(owner, repo, message, tree, parents: &[String]), update_ref(owner, repo, git_ref, sha).\n- github/sync.rs: `pub const TEXT_EXTS: &[&str]` (routes/github.ts:57); `pub async fn full_import(state: &AppState, gh: &GithubClient, owner: &str, repo: &str, commit_sha: &str, project_id: &str) -> Result<(usize, Vec<FileChange>), AppError>`; `pub async fn incremental_pull(state, gh, owner, repo, old_sha, new_sha, project_id) -> Result<(usize, Vec<FileChange>), AppError>`; `pub fn git_blob_sha(bytes: &[u8]) -> String`; `pub struct PushPlan { pub changed: Vec<FileEntry>, pub deleted: Vec<String>, pub skipped: Vec<String> }`; `pub fn plan_push(storage: &Storage, project_id: &str, remote_blobs: &HashMap<String, String>) -> Result<PushPlan, AppError>`. GithubError converts into AppError::internal for callers that let it escape.\n\n**Behaviour:**\n1. Requests per P-github-client: GET /user/repos?sort=updated&per_page=50; GET /repos/{owner}/{repo}; GET /repos/{owner}/{repo}/git/ref/{ref}; GET …/git/trees/{sha}?recursive=<as passed: \"true\" for import/pull/check, \"1\" for push>; GET …/git/blobs/{sha}; GET …/git/commits/{sha}; POST …/git/blobs {content, encoding:\"base64\"}; POST …/git/trees {tree, base_tree}; POST …/git/commits {message, tree, parents}; PATCH …/git/refs/{ref} {sha}. Path parameters percent-encoded like Octokit's simple expansion (unreserved A-Z a-z 0-9 - . _ ~ kept; `heads/main` → `heads%2Fmain`). Headers: authorization `token <t>`, accept `application/vnd.github.v3+json`, user-agent `typst-editor`, x-github-api-version `2022-11-28`.\n2. Non-2xx → GithubError: status; data_message = JSON `message`; message = @octokit/request toErrorMessage (string body as is; `message` + `: ` + errors as JSON joined by `, ` when errors is an array; + ` - <documentation_url>` when present; else `Unknown error: <json>`). Transport errors: status None, message = reqwest's text. No retries.\n3. full_import = :60-120: tree first; delete the project dir and its project_files rows; ensure the dir; blobs 5 at a time (futures buffer_unordered(5)); base64 content with whitespace removed; text-file changes collected (old text read before writing); rows for blobs then directories. incremental_pull = :125-259 including the orphan sweep. Each DB write is its own short Db::call; never hold the DB across a request.\n4. git_blob_sha = lowercase hex SHA-1 of `blob <len>\\0<bytes>`. plan_push = :487-512 (files > 50 MiB skipped by size, unchanged when the SHA matches, deletions = remote blob paths not present locally).\n\n**Out of scope:** routes (R-13).\n\n**Done when:** acceptance passes; unit tests: git_blob_sha(\"\") = e69de29bb2d1d6434b8b29ae775ad8c2e48c5391 and git_blob_sha(\"hello\\n\") = ce013625030ba8dba906f756967f9e9ca394464a; ref encoding; toErrorMessage cases; full_import and incremental_pull against a local axum mock started in the test (orphan removal, a local edit to an unchanged file kept, remote deletion applied)."
+    },
+    {
+      "id": "R-13",
+      "title": "GitHub routes",
+      "kind": "impl",
+      "tier": "std",
+      "risk": "high",
+      "owns": [
+        "rust-server/src/routes/github.rs"
+      ],
+      "reads": [
+        ".swarm/DESIGN.md",
+        "docs/phase-r-parity-inventory.md (section 4e)",
+        "apps/server/src/routes/github.ts",
+        "rust-server/src/routes/github_routes.rs (at a4bf284)"
+      ],
+      "decisions": [
+        "D-001",
+        "D-002",
+        "D-003",
+        "D-004",
+        "D-005",
+        "P-github-client",
+        "P-middleware-style",
+        "P-json-body",
+        "P-error-type",
+        "P-area-placement"
+      ],
+      "depends_on": [
+        "R-12",
+        "R-11",
+        "R-05"
+      ],
+      "acceptance": "bash .swarm/cargo.sh build && bash .swarm/cargo.sh test && cd tests/parity && PARITY_TARGET=rust pnpm exec vitest run smoke test/data/ test/history/ test/github/",
+      "spec": "**Outcome:** the nine /api/github routes exactly as Node (inventory 4e).\n\n**Contract:** routes/github.rs: `pub fn router() -> Router<AppState>` with GET /api/github/repos; POST /api/github/projects/{project_id}/github/link, …/unlink, …/pull, …/push, …/auto-pull; GET /api/github/projects/{project_id}/github/status; GET /api/github/repos/{owner}/{repo}/check; POST /api/github/import.\n\n**Behaviour:**\n1. Every handler: require_auth → forbid_guest (routes/github.ts:23-25) → require_project_access where Node has it (link/unlink owner; pull/push/auto-pull write; status read) → body → checks in Node's order (pull/push/status/auto-pull: linked check before the token check).\n2. Token = users.github_access_token, empty or NULL → 400 `GitHub not connected` (auto-pull: 200 {pulled:false, reason:\"no-github-token\"}). owner/repo = the first two `/`-separated parts of the full name; a missing repo part makes the first GitHub call fail like Octokit's missing-parameter error, so the route's catch applies. A body without repoFullName where Node calls .split on it → 500 text.\n3. Error mapping exactly as Node: link and import repo lookup → 403 `Cannot access repository`; check: any failure in its block → 403; push: any failure after the not-linked/token checks → 500 {\"error\":\"Push failed: <data_message or message>\"}; status: getRef failure → 200 {linked:true, repoFullName, branch, error:\"Cannot reach repository\"}; auto-pull: failure → 200 {pulled:false, reason:\"error\", error: <message>}; every other GitHub failure → 500 text.\n4. pull :345-409 (full_import; history github_pull `Pulled N changed files from GitHub` when there are changes; thumbnails.notify_project_changed; sync sha + updated_at = now_iso()); push :412-603 (409 with localSha and remoteSha; plan_push; 400 `Nothing to push — all files match remote.`; blobs 5 at a time; tree with base_tree and sha:null deletions; commit; update_ref; response with skippedFiles only when non-empty); status :606-655; auto-pull :660-728 (incremental when a sync sha exists, else full import; summary `Auto-pulled N changed files from GitHub`); check :731-768; import :771-862 (branch = body.branch or default_branch or main; mainFile rule; no history).\n\n**Out of scope:** OAuth (R-07); GitHub client internals (R-12).\n\n**Done when:** acceptance (adds test/github/) passes."
+    },
+    {
+      "id": "R-14",
+      "title": "Templates core: seeding, ownership, hand-over, list/find/copy",
+      "kind": "impl",
+      "tier": "std",
+      "risk": "normal",
+      "owns": [
+        "rust-server/src/templates/"
+      ],
+      "reads": [
+        ".swarm/DESIGN.md",
+        "docs/phase-r-parity-inventory.md (sections 3c, 6)",
+        "apps/server/src/lib/templates.ts",
+        "apps/server/test/templates-seed.test.ts",
+        "apps/server/test/fixtures/templates/"
+      ],
+      "decisions": [
+        "D-001",
+        "D-002",
+        "D-003",
+        "D-004",
+        "D-005",
+        "P-module-contracts",
+        "P-db-access",
+        "P-error-type",
+        "P-config"
+      ],
+      "depends_on": [
+        "R-04",
+        "R-05"
+      ],
+      "acceptance": "bash .swarm/cargo.sh build && bash .swarm/cargo.sh test && cd tests/parity && PARITY_TARGET=rust pnpm exec vitest run smoke test/data/",
+      "spec": "**Outcome:** template seeding from TEMPLATES_DIR, template ownership and hand-over, and the template queries, exactly as lib/templates.ts.\n\n**Contract:** templates/mod.rs: `pub const TEMPLATE_CATEGORIES: [&str; 3] = [\"accounting\", \"legal\", \"internal\"]`; `pub fn is_valid_template_slug(s: &str) -> bool`; `#[derive(Serialize)] #[serde(rename_all = \"camelCase\")] pub struct TemplateSummary { slug, name, category, description, order: i64, updated, thumbnail_url }`; `pub fn to_template_summary(row: &ProjectRow) -> TemplateSummary`; `pub async fn list_templates(db: &Db) -> Result<Vec<TemplateSummary>, AppError>`; `pub async fn find_template(db: &Db, slug: &str) -> Result<Option<ProjectRow>, AppError>`; `pub enum CopyError { NotFound, Other(AppError) }`; `pub async fn copy_template(state: &AppState, slug: &str, owner_id: &str) -> Result<ProjectRow, CopyError>`; `pub fn is_template_owner_login(config: &Config, login: &str) -> bool`; `pub async fn resolve_template_owner_id(state: &AppState) -> Result<String, AppError>`; `pub async fn hand_over_templates(db: &Db, user_id: &str) -> Result<usize, AppError>`; hand_over_templates_if_owner (signature from R-01). templates/seed.rs: seed_templates + SeedReport (signatures from R-01); `pub fn read_manifest(dir: &Path) -> Result<Manifest, String>`; `pub fn collect_template_entries(dir: &Path) -> std::io::Result<(Vec<String>, Vec<String>)>`.\n\n**Behaviour:** exactly lib/templates.ts:17-383.\n1. Slug: `^[a-z0-9]+(-[a-z0-9]+)*$`, ≤ 64 chars, not a category.\n2. Manifest: name non-empty string, category one of the three, description string, order integer, mainFile optional safe relative path, updated `^\\d{4}-\\d{2}$`; errors `missing template.json`, `template.json is not valid JSON (<msg>)`, field problems as `<path>: <message>` joined by `; ` (wording not pinned).\n3. Entries sorted by name; skip names starting `.`, the root template.json and anything that is neither a regular file nor a directory (lstat: symlinks skipped).\n4. seed (:246-301): missing or non-directory TEMPLATES_DIR → warn `Templates: directory <dir> not found; no templates seeded`, report it as invalid; per sorted entry skip `_*`, `.*`, non-directories; invalid slug → warn `Templates: skipping <slug>: not a valid template slug`; existing slug → skipped (never touched, even when hidden); bad manifest → warn + invalid; create (files first, then one IMMEDIATE transaction for the project row with is_template = 1 and the template columns plus one project_files row per file and directory; directory removed on failure; main file must be among the files: `main file <f> not found`) → thumbnails.register_template_project + schedule(slug, 0).\n5. Owner (:110-130): user with lower(github_login) = lower(TEMPLATE_OWNER_GITHUB_LOGIN), else the system user (auth_provider system, auth_provider_id templates, display name Templates), created on first use. hand_over_templates (:133-142) moves system-owned projects with a slug and sets updated_at = now_iso(). _if_owner logs `Templates: handed N template(s) to <login>` when N > 0 and `Templates: hand-over failed` on error; never fails.\n6. list (:318-324) visible only, ORDER BY template_order, template_slug; find (:327-332) visible only; copy (:341-383): storage.copy_project_dir, then one transaction inserting the project (template name and main file, copied_from_template = slug, not a template) and duplicated project_files rows; directory removed on failure.\n\n**Out of scope:** routes (R-15); page metadata (R-17); thumbnails (R-16).\n\n**Done when:** acceptance passes; unit tests: slug cases of templates-seed.test.ts (UNIT_ONLY) and seeding apps/server/test/fixtures/templates/ into a temp data dir (created/skipped/invalid lists as Node's test expects)."
+    },
+    {
+      "id": "R-15",
+      "title": "Template routes: public reads, thumbnail, per-visitor copy",
+      "kind": "impl",
+      "tier": "std",
+      "risk": "normal",
+      "owns": [
+        "rust-server/src/routes/templates.rs"
+      ],
+      "reads": [
+        ".swarm/DESIGN.md",
+        "docs/phase-r-parity-inventory.md (section 4f)",
+        "apps/server/src/routes/templates.ts",
+        "apps/server/test/templates-routes.test.ts",
+        "apps/server/test/template-toggle.test.ts"
+      ],
+      "decisions": [
+        "D-001",
+        "D-002",
+        "D-003",
+        "D-004",
+        "D-005",
+        "P-middleware-style",
+        "P-module-contracts",
+        "P-error-type",
+        "P-area-placement"
+      ],
+      "depends_on": [
+        "R-14",
+        "R-09"
+      ],
+      "acceptance": "bash .swarm/cargo.sh build && bash .swarm/cargo.sh test && cd tests/parity && PARITY_TARGET=rust pnpm exec vitest run smoke test/data/ test/auth/ test/projects/ test/guests/ test/templates/",
+      "spec": "**Outcome:** the public /api/templates routes exactly as Node (inventory 4f).\n\n**Contract:** routes/templates.rs: `pub fn router() -> Router<AppState>` with GET /api/templates, GET /api/templates/{slug}/project, GET /api/templates/{slug}/files-all, GET /api/templates/{slug}/files/{*path} (+ empty tail), GET /api/templates/{slug}/thumbnail.png, POST /api/templates/{slug}/copy.\n\n**Behaviour:** routes/templates.ts:33-129.\n1. GONE = 404 {\"error\":\"This template is no longer available\"} for an invalid slug, an unknown slug or a hidden template (template lookup before anything else).\n2. /project: project_with_files + ownerId, githubRepoFullName, githubBranch, githubLastSyncSha set to null, permission \"read\", template = to_template_summary(row). /files-all and /files/* via project_read helpers.\n3. /thumbnail.png: read state.thumbnails.thumbnail_file(slug); unreadable → 404 {\"error\":\"Thumbnail not found\"}; 200 image/png with Cache-Control: public, max-age=300.\n4. /copy: check_same_origin → GONE → find_session_user: Some → guest at the 20-project limit → 403 guest_limit; copy_template → 201 {projectId}; NotFound → GONE. None → guest_create_limit (429) → create_guest_user → copy_template; on failure delete the guest row, then GONE or 500 text; on success issue_guest_session cookie and 201 {projectId}.\n\nPOST /api/auth/guest (R-09) shares the per-IP guest quota with copy; the templates-routes test of that runs here.\n\n**Out of scope:** PATCH isTemplate (done in R-08), thumbnails (R-16).\n\n**Done when:** acceptance (adds test/templates/) passes; the template-toggle thumbnail assertions may wait for R-16 if the check leaves put them in thumbnails/ (P-area-placement)."
+    },
+    {
+      "id": "R-16",
+      "title": "Thumbnails: Typst CLI renders, registry, debounce, start-up",
+      "kind": "impl",
+      "tier": "std",
+      "risk": "high",
+      "owns": [
+        "rust-server/src/thumbnails/"
+      ],
+      "reads": [
+        ".swarm/DESIGN.md",
+        "docs/phase-r-parity-inventory.md (section 6)",
+        "apps/server/src/lib/thumbnails.ts",
+        "apps/server/test/thumbnails.test.ts"
+      ],
+      "decisions": [
+        "D-001",
+        "D-002",
+        "D-003",
+        "D-004",
+        "D-005",
+        "P-thumbnail-process",
+        "P-thumbnail-debounce-hook",
+        "P-module-contracts",
+        "P-config",
+        "P-graceful-shutdown"
+      ],
+      "depends_on": [
+        "R-15"
+      ],
+      "acceptance": "bash .swarm/cargo.sh build && bash .swarm/cargo.sh test && cd tests/parity && PARITY_TARGET=rust pnpm exec vitest run smoke test/data/ test/projects/ test/templates/ test/thumbnails/",
+      "spec": "**Outcome:** template thumbnails rendered by the Typst CLI exactly as lib/thumbnails.ts, behind the Thumbnails handle of P-module-contracts.\n\n**Contract:** thumbnails/mod.rs: Thumbnails implemented (registry Mutex<HashMap<project_id, slug>>; per-slug debounce with a generation counter; one render worker task fed by an mpsc channel; all tasks stop on shutdown). thumbnails/render.rs: `pub async fn render_thumbnail(config: &Config, db: &Db, slug: &str) -> bool` and `fn failure_reason(..) -> String`.\n\n**Behaviour:**\n1. thumbnail_file: invalid slug (templates::is_valid_template_slug) → AppError::invalid_path(); else <DATA_DIR>/thumbnails/<slug>.png.\n2. start() = :233-260: remove files matching `^\\..*\\.tmp\\.png$` in the thumbnails dir (warn on failure); register every is_template = 1 project with a valid slug; schedule(slug, 0) when its PNG is missing.\n3. schedule replaces a pending timer for the same slug; notify_project_changed schedules with config.thumbnail_debounce when the project is registered; renders run one at a time in the order their timers fire.\n4. render_thumbnail = :140-201 with P-thumbnail-process: false for an invalid, unknown or hidden slug without running anything; project dir must exist (`the project directory is missing`); main file path checked; package pre-scan (`template imports a Typst package`); mkdir thumbnails; tmp = `.<slug>.<nanoid(8)>.tmp.png`; exact argv `compile --root <dir> --font-path <font dir> --ignore-system-fonts --format png --pages 1 --ppi 50 <mainFile> <tmp>`; no output → `the compiler wrote no output`; size > 2097152 → `the output is N bytes, over the 2097152-byte limit`; rename into place; the tmp file is removed after any failure.\n5. Logging exactly inventory 6 'Failure logging' (missing binary once per process; reason = `timed out after N s` with N = timeout seconds, or the first 3 trimmed non-empty stderr lines joined by ` / `, cut at 300 chars + `…`).\n\n**Out of scope:** the thumbnail route (R-15).\n\n**Done when:** acceptance (adds test/thumbnails/) passes; unit tests: failure_reason truncation, the package pre-scan (size cap, non-.typ files ignored, symlinks not followed), debounce coalescing with short Durations (UNIT_ONLY rows of thumbnails.test.ts that stay unit-only)."
+    },
+    {
+      "id": "R-17",
+      "title": "Serving: static WEB_DIST, SPA fallback, gallery page metadata",
+      "kind": "impl",
+      "tier": "std",
+      "risk": "normal",
+      "owns": [
+        "rust-server/src/serving.rs",
+        "rust-server/src/html_meta.rs",
+        "rust-server/src/http/logging.rs",
+        "rust-server/src/http/cors.rs"
+      ],
+      "reads": [
+        ".swarm/DESIGN.md",
+        "docs/phase-r-parity-inventory.md (section 7)",
+        "apps/server/src/app.ts",
+        "apps/server/src/lib/html-meta.ts",
+        "apps/server/test/html-meta.test.ts",
+        "apps/server/test/health-log.test.ts"
+      ],
+      "decisions": [
+        "D-001",
+        "D-002",
+        "D-003",
+        "D-004",
+        "D-005",
+        "P-http-compat",
+        "P-request-log",
+        "P-node-bugs-not-copied",
+        "P-config"
+      ],
+      "depends_on": [
+        "R-15"
+      ],
+      "acceptance": "bash .swarm/cargo.sh build && bash .swarm/cargo.sh test && cd tests/parity && PARITY_TARGET=rust pnpm exec vitest run smoke test/data/ test/templates/ test/serving/",
+      "spec": "**Outcome:** production static serving with the SPA fallback and gallery page metadata (inventory 7); the request log and CORS confirmed against the serving tests (fix them here if needed).\n\n**Contract:** serving.rs: apply(router, state) (signature from R-01). html_meta.rs: `pub struct PageMeta { pub title: String, pub description: String }`; `pub async fn meta_for_path(db: &Db, path: &str) -> Result<Option<PageMeta>, AppError>`; `pub fn inject_meta(html: &str, meta: &PageMeta) -> String`.\n\n**Behaviour:**\n1. Not production: router.fallback(http::fallback_404).\n2. Production (app.ts:106-118): GET /, /templates and /templates/{*rest} go to the page-meta handler (app.ts:81-101): lookup error → log `Page metadata lookup failed:` and fall through; no metadata → fall through; index.html read once and cached; unreadable → fall through; else 200 text/html with inject_meta. Falling through and every other unmatched request = tower_http ServeDir over config.web_dist (a directory serves its index.html) whose not-found fallback serves web_dist/index.html for GET/HEAD (the SPA fallback; unknown GET /api/* included, as Node: P-node-bugs-not-copied keeps it) and fallback_404 otherwise or when index.html is missing.\n3. meta_for_path and inject_meta exactly lib/html-meta.ts:18-97 (texts, category table, `· Typst Editor` suffix, trailing slashes and `?`/`#` parts ignored, escaping of & < > \", replacement without `$` expansion, unchanged HTML without <title> or </head>).\n\n**Out of scope:** Docker (R-18).\n\n**Done when:** acceptance (adds test/serving/) passes; unit tests replace the html-meta.test.ts rows that stay unit-only (injectMeta cases, the cache, the read failure)."
+    },
+    {
+      "id": "R-18",
+      "title": "Rust Docker image and CI (cargo, parity against both servers, image checks)",
+      "kind": "impl",
+      "tier": "std",
+      "risk": "normal",
+      "owns": [
+        "rust-server/Dockerfile",
+        "rust-server/Dockerfile.dockerignore",
+        "rust-server/docker-entrypoint.sh",
+        ".github/workflows/ci.yml"
+      ],
+      "reads": [
+        ".swarm/DESIGN.md",
+        "docs/phase-r-parity-inventory.md (section 7)",
+        "Dockerfile",
+        ".dockerignore",
+        "docker-entrypoint.sh",
+        "docker-compose.yml",
+        ".github/workflows/ci.yml"
+      ],
+      "decisions": [
+        "D-001",
+        "D-002",
+        "D-003",
+        "D-004",
+        "D-005",
+        "P-docker-image",
+        "P-data-dir",
+        "P-graceful-shutdown",
+        "P-crate-versions"
+      ],
+      "depends_on": [
+        "R-17",
+        "R-16",
+        "R-13",
+        "R-10",
+        "R-09"
+      ],
+      "acceptance": "bash .swarm/cargo.sh build && bash .swarm/cargo.sh test && cd tests/parity && PARITY_TARGET=rust pnpm exec vitest run smoke test/data/ test/security/ test/auth/ test/guests/ test/projects/ test/share/ test/history/ test/github/ test/templates/ test/thumbnails/ test/serving/",
+      "spec": "**Outcome:** a Rust image that drops in for the Node image on the same volume, and CI that builds and tests Rust and runs the parity suite against both servers. Owns non-Rust files only.\n\n**Contract (files):** rust-server/Dockerfile (built from the repo root: `docker build -f rust-server/Dockerfile .`), rust-server/Dockerfile.dockerignore (BuildKit picks it over the root .dockerignore; exclude **/node_modules, **/dist, rust-server/target, apps/server/data, **/*.sqlite*, **/.env*, .claude, .swarm), rust-server/docker-entrypoint.sh, .github/workflows/ci.yml.\n\n**Behaviour:**\n1. Image per P-docker-image: web build stage as Dockerfile:8-20; cargo stage `cargo build --locked --release` in rust:1.99-slim-bookworm pinned by digest; Typst CLI stage copied verbatim from Dockerfile:41-59 (same ARG lines); final debian:bookworm-slim, user app 1000:1000, binary /usr/local/bin/typst-editor-server, /app/apps/web/dist, /app/templates, WORKDIR /app/apps/server, the ENV list of P-docker-image, data dir created owned by 1000, HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --retries=3 CMD [\"typst-editor-server\",\"--healthcheck\"], ENTRYPOINT the copied entrypoint, CMD [\"typst-editor-server\"].\n2. docker-entrypoint.sh: docker-entrypoint.sh with `node` replaced by uid/gid 1000 (find ! -uid 1000 -o ! -gid 1000; chown -h 1000:1000; setpriv --reuid=1000 --regid=1000 --clear-groups; HOME=/tmp or a created home).\n3. CI: keep every existing job unchanged; add `rust` (stable toolchain ≥ 1.88, cargo build/test/clippy --locked with -D warnings, working-directory rust-server), `parity` (pnpm install, build Rust, `pnpm --filter @typst-editor/parity test:node` then `test:rust`), `docker-rust` (build rust-server/Dockerfile; the docker job's volume-takeover and container checks with PID 1 = typst-editor-server, uid 1000, no capabilities; db.sqlite present; templates listed; guest 201; thumbnails rendered; stale temp removed; restart).\n\n**Out of scope:** changing the Node image, docker-compose.yml or deploying (the owner's cut-over steps).\n\n**Done when:** acceptance passes (every area but ws); `docker build -f rust-server/Dockerfile .` succeeds if Docker is installed (run it only through `bash .swarm/heavy.sh`; otherwise say it was not run); the workflow passes actionlint if available."
+    },
+    {
+      "id": "R-19",
+      "title": "WebSocket (placeholder until the protocol settles)",
+      "kind": "impl",
+      "tier": "std",
+      "risk": "normal",
+      "owns": [
+        "rust-server/src/ws/"
+      ],
+      "reads": [
+        ".swarm/DESIGN.md",
+        "docs/phase-r-parity-inventory.md (section 5)",
+        "apps/server/src/ws/",
+        "docs/reconnect-duplication-2026-12-04.md (on origin/fix/reconnect-duplication)"
+      ],
+      "decisions": [
+        "D-001",
+        "D-002",
+        "D-003",
+        "D-004",
+        "D-005",
+        "P-ws-later",
+        "P-graceful-shutdown",
+        "P-module-contracts"
+      ],
+      "depends_on": [
+        "R-18"
+      ],
+      "acceptance": "bash .swarm/cargo.sh build && bash .swarm/cargo.sh test && cd tests/parity && PARITY_TARGET=rust pnpm exec vitest run test/ws/",
+      "spec": "**Placeholder: do not schedule.** The WebSocket protocol is changing: the reconnect fix (PR #4, branch origin/fix/reconnect-duplication: ?v=2 gate, sessions, lineage, seq/saved acks, based restores, 1013 limits) and later the perf plan's Phase C (binary incremental Yjs updates). When the WebSocket milestone starts, the root planner re-plans this leaf from the protocol then on main, using inventory section 5 as the floor and the fixed points of P-ws-later, into roughly five leaves: ws-auth (route /ws/yjs/{project_id}/{*file_path}, deny-by-default close 1008 after the upgrade, cookie/query/share-token credentials, permissions, userInfo), ws-doc-store (doc map keyed projectId:filePath, open refusal with the NotFound-only rule, initial load, fixed-delay save with YJS_SAVE_DEBOUNCE_MS, 1011 on write failure, GC with YJS_GC_MS, history and thumbnail calls, guest caps with 1009, OffsetKind::Utf16), ws-protocol (the messages on main), ws-presence (project-wide presence with names and avatars), ws-shutdown (Collab::flush_all and 1001 closes). Acceptance then: test/ws/."
+    }
+  ],
+  "risks": [
+    "WebSocket target is moving: PR #4 (reconnect fix v2) is open and Phase C will change the wire format again; yrs 0.28 <-> yjs 13.6.29 interop (v1 updates, OffsetKind::Utf16, pending updates, GC) is untested in this repo. Porting before main settles wastes the work; porting late delays the cut-over.",
+    "Data compatibility on the live volume: the current Rust code would open a different DB file (editor.db beside DATA_DIR), use DATA_DIR differently, run 9 of 10 pooled connections without foreign keys, write argon2 hashes Node cannot verify, and write SQLite-format timestamps. Any of these on the real volume breaks rollback to Node; migrations must stay additive and idempotent, and the cut-over must run on a copy (brief step 2). Never run both servers on the same db.sqlite at once: rate limits, last-seen, thumbnails and Yjs docs are per process.",
+    "History diff parity: unified_diff text must equal jsdiff's byte for byte (old and new rows are shown side by side); a port of jsdiff with known-answer vectors is required, and ambiguous inputs are where implementations differ.",
+    "Incidental framework behaviour that clients or tests can observe: 404 vs 405, 302 vs 307, JSON parse errors as 500 text, Hono's always-on Access-Control-Allow-Credentials, cookie attribute strings, Hono's path decoding, zod's datetime regex, Octokit's percent-encoded ref paths (heads%2Fmain), retries on 5xx and error-message format. Each needs to be read off Node rather than guessed; the GitHub check leaves must freeze request paths from the mock's log against Node.",
+    "WebSocket close semantics in axum/tungstenite: a 1008 refusal must come after a successful upgrade (not an HTTP 401), and an oversize message must produce a Close(1009) frame, which tungstenite does not send by itself on a capacity error.",
+    "Thumbnail child-process control: SIGKILL on timeout, per-stream 1 MiB output caps, kill_on_drop at shutdown, no orphaned typst processes, the package-cache directory emptied before each render; fake-typst scripts in the harness are node scripts, so start-up cost of node affects timeout tests.",
+    "Single-connection DB (P-db-access): long transactions (GitHub full import of a large repo, template seeding) block every request while they hold the mutex; the leaves must keep each Db::call short. If the root prefers a pool, every read-modify-write needs BEGIN IMMEDIATE and every connection needs the PRAGMAs, or SQLITE_BUSY and cascade bugs return.",
+    "JS string semantics in validators (UTF-16 lengths, trim including U+FEFF, toLowerCase, \\s) and JS Date parsing (expires_at, history created_at) differ from Rust defaults in edge cases; helpers must be used consistently or the parity suite will find one-off differences late.",
+    "Parity harness timing: wall-clock behaviour (guest cleanup, thumbnail debounce, Yjs save and GC) depends on D-004 hooks that Node does not have yet (K0-02) plus the proposed THUMBNAIL_DEBOUNCE_MS; without them those Node tests stay unit-only and Rust gets no black-box check of them.",
+    "Machine limits (D-002): rusqlite bundled, ring and the yrs build are heavy on a 16 GB Mac shared with other sessions; aws-lc and OpenSSL are avoided on purpose. Leaves must not add C-heavy dependencies without a decision.",
+    "Several Rust leaves are large ports of 500-800-line Node files (routes/projects.ts, routes/github.ts, lib/templates.ts, lib/thumbnails.ts); a Sonnet worker may need an escalation on R-08, R-11, R-13 and R-16. Keep the specs' file:line citations as the source of truth."
+  ]
+}

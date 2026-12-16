@@ -1,0 +1,529 @@
+{
+ "leaves": [
+  {
+   "id": "K3-01",
+   "title": "Templates: public read routes, list order, slug validation",
+   "kind": "check",
+   "tier": "std",
+   "risk": "normal",
+   "owns": [
+    "tests/parity/test/templates/public-reads.test.ts"
+   ],
+   "reads": [
+    "apps/server/test/templates-routes.test.ts",
+    "apps/server/test/templates-seed.test.ts",
+    "apps/server/src/routes/templates.ts",
+    "apps/server/src/lib/templates.ts",
+    "apps/server/src/routes/project-read.ts",
+    "tests/parity/src/db.ts",
+    "tests/parity/src/http.ts"
+   ],
+   "decisions": [
+    "D-001",
+    "D-002",
+    "D-003",
+    "D-004",
+    "D-005"
+   ],
+   "depends_on": [
+    "K0-01",
+    "K0-02"
+   ],
+   "acceptance": "cd tests/parity && PARITY_TARGET=node pnpm exec vitest run test/templates/public-reads.test.ts && pnpm --filter @typst-editor/parity type-check && pnpm --filter @typst-editor/parity lint",
+   "spec": "Outcome: test/templates/public-reads.test.ts ports, black-box, templates-routes.test.ts 'public template reads' (lines 119-212) and templates-seed.test.ts 'listTemplates and findTemplate' (288-319) and 'isValidTemplateSlug' (64-76).\nHarness only (D-003): import from '../../src/server.js', '../../src/db.js', '../../src/auth.js', '../../src/http.js' (only what you use). afterAll: db.close(), await stopAll(). DB access: db.prepare(sql).get/all/run with snake_case columns (apps/server/src/db/init.ts), booleans 0/1; HTTP JSON is camelCase. Strict TS, no any, no new deps, touch only your file.\nSetup: one server, startServer() (non-production, default env); db = openDb(server); owner = createUser(db, 'Template owner'). GONE = { error: 'This template is no longer available' }. PNG_BYTES = Buffer.from([0x89,0x50,0x4e,0x47,0x0d,0x0a,0x1a,0x0a,0x00,0xff,0xfe,0x80]). MAIN = '#import \"lib.typ\": *\\n= Invoice'. makeTemplate(files = { 'main.typ': MAIN, 'lib.typ': '#let x = 1' }, isTemplate = true): n++; slug 'tpl-'+n; name 'Template '+n; id = createProject(server, db, owner, files, { name, isTemplate, templateSlug: slug, templateCategory: 'legal', templateDescription: 'Description '+n, templateOrder: n, templateUpdated: '2026-12' }); for each file run INSERT INTO project_files (id, project_id, path, is_directory, size_bytes) VALUES (?, ?, ?, 0, ?) with randomUUID() (node:crypto) and Buffer.byteLength(content); return { id, slug, name, n }. summary(t) = { slug: t.slug, name: t.name, category: 'legal', description: 'Description '+t.n, order: t.n, updated: '2026-12', thumbnailUrl: '/api/templates/'+t.slug+'/thumbnail.png' }.\ndescribe 'public template reads':\n1. 'lists templates without a cookie': visible = makeTemplate(); hidden = makeTemplate(undefined, false); GET /api/templates (no cookie) -> 200; Object.keys(body) toEqual ['templates']; slugs contain visible.slug and not hidden.slug; the visible entry toEqual summary(visible).\n2. 'serves a template's files without a cookie, and 404s a non-template project's slug or a hidden template': t = makeTemplate(); write PNG_BYTES to join(projectDir(server, t.id), 'images/logo.png') (mkdir -p); UPDATE projects SET github_repo_full_name='owner/private-repo', github_branch='draft', github_last_sync_sha='abc123' WHERE id=t.id.\n (a) GET /api/templates/<slug>/project -> 200; Object.keys(body).sort() toEqual ['copiedFromTemplate','createdAt','files','githubBranch','githubLastSyncSha','githubRepoFullName','id','isTemplate','mainFile','name','ownerId','permission','template','templateCategory','templateDescription','templateOrder','templateSlug','templateUpdated','updatedAt']; id t.id; name t.name; mainFile 'main.typ'; permission 'read'; isTemplate true; templateSlug t.slug; copiedFromTemplate null; ownerId, githubRepoFullName, githubBranch, githubLastSyncSha all null (templates.ts:49-58); res.text contains neither owner nor 'private-repo'; files sorted by path toEqual [{path:'images',isDirectory:true,sizeBytes:0},{path:'images/logo.png',isDirectory:false,sizeBytes:12},{path:'lib.typ',isDirectory:false,sizeBytes:10},{path:'main.typ',isDirectory:false,sizeBytes:Buffer.byteLength(MAIN)}]; template toEqual summary(t).\n (b) GET .../files-all -> 200; files has exactly 3 entries; by path: main.typ toEqual {path:'main.typ',content:MAIN,binary:false}; lib.typ toEqual {path:'lib.typ',content:'#let x = 1',binary:false}; images/logo.png toEqual {path:'images/logo.png',content:PNG_BYTES.toString('base64'),binary:true}.\n (c) GET .../files/main.typ -> 200 toEqual {path:'main.typ',content:MAIN}; .../files/images/logo.png -> 200, content-type starts with 'application/octet-stream', body equals PNG_BYTES; .../files/missing.typ -> 404 {error:'File not found'}; .../files/..%2F..%2Fdb.sqlite -> 400 {error:'Invalid path'}; for bad of ['bad%E0%A4%A.typ','%zz.typ','50%.typ'] (sent raw) -> 400 toEqual {error:'Invalid path'}.\n (d) plain = createProject(server, db, owner, {'main.typ':'secret'}); h = makeTemplate(undefined, false); for slug of [plain, h.slug, 'no-such-template', 'legal'] and sub of ['project','files-all','files/main.typ']: GET /api/templates/<slug>/<sub> -> 404 toEqual GONE.\ndescribe 'listTemplates and findTemplate':\n3. 'listTemplates hides templates with isTemplate = 0 and sorts by order, then slug': base = {templateCategory:'legal', templateDescription:'D', templateUpdated:'2026-12'}; createProject(server, db, owner, undefined, {...base, ...}) for: name 'Third' slug 'list-third' order 3; 'First' 'list-first' 1; 'Hidden' 'list-hidden' 0 isTemplate false; 'Tie B' 'list-tie-b' 2; 'Tie A' 'list-tie-a' 2 (all others isTemplate true); plus createProject(server, db, owner, undefined, {name:'Ordinary'}). GET /api/templates; keep entries whose slug starts with 'list-' -> slugs toEqual ['list-first','list-tie-a','list-tie-b','list-third'] (ORDER BY template_order, template_slug: templates.ts:317-324); the list-first entry toEqual {slug:'list-first',name:'First',category:'legal',description:'D',order:1,updated:'2026-12',thumbnailUrl:'/api/templates/list-first/thumbnail.png'}.\n4. 'findTemplate returns the row for a visible template and null otherwise': visible = createProject(..., {isTemplate:true, templateSlug:'shown', templateCategory:'internal'}); createProject(..., {isTemplate:false, templateSlug:'gone', templateCategory:'internal'}); GET /api/templates/shown/project -> 200 and body.id === visible; /api/templates/gone/project and /api/templates/nope/project -> 404 toEqual GONE.\ndescribe 'isValidTemplateSlug' (templates.ts:76-85):\n5. 'accepts lowercase kebab-case slugs up to 64 characters': for s of ['gst-tax-invoice','nda','a1-b2','x'.repeat(64)]: createProject(server, db, owner, {'main.typ':'= x'}, {name:s, isTemplate:true, templateSlug:s, templateCategory:'legal'}); GET /api/templates/<s>/project -> 200 and body.template.slug === s.\n6. 'rejects other shapes and category names': for s of ['Bad_Slug','-a','a-','a--b','a b','x'.repeat(65),'accounting','legal','internal']: same kind of row (visible, with main.typ); GET /api/templates/<encodeURIComponent(s)>/project and .../files/main.typ -> 404 toEqual GONE.\nOut of scope: copy (K3-02), thumbnails (K3-09). Never assert how rows with invalid slugs appear in GET /api/templates (only seeding/route checks pin slugs)."
+  },
+  {
+   "id": "K3-02",
+   "title": "Templates: copy endpoint (guest creation, limits, byte-exact copy, failure cleanup)",
+   "kind": "check",
+   "tier": "std",
+   "risk": "normal",
+   "owns": [
+    "tests/parity/test/templates/copy.test.ts"
+   ],
+   "reads": [
+    "apps/server/test/templates-routes.test.ts",
+    "apps/server/src/routes/templates.ts",
+    "apps/server/src/lib/templates.ts",
+    "apps/server/src/lib/guest.ts",
+    "apps/server/src/middleware/rate-limit.ts",
+    "tests/parity/src/db.ts",
+    "tests/parity/src/http.ts"
+   ],
+   "decisions": [
+    "D-001",
+    "D-002",
+    "D-003",
+    "D-004",
+    "D-005"
+   ],
+   "depends_on": [
+    "K0-01",
+    "K0-02"
+   ],
+   "acceptance": "cd tests/parity && PARITY_TARGET=node pnpm exec vitest run test/templates/copy.test.ts && pnpm --filter @typst-editor/parity type-check && pnpm --filter @typst-editor/parity lint",
+   "spec": "Outcome: test/templates/copy.test.ts ports templates-routes.test.ts 'copying a template' (214-390 and 443-466; NOT the 'POST /api/auth/guest ...' test, which is K3-04) and 'a copy that fails after the guest is created ...' (570-588), same it names.\nHarness only (D-003): import from '../../src/server.js', '../../src/db.js', '../../src/auth.js', '../../src/http.js'. afterAll: db.close(), await stopAll(). DB: db.prepare(sql).get/all/run, snake_case columns, booleans 0/1; HTTP JSON is camelCase. Strict TS, no any, no new deps, touch only your file.\nRate limits: every copy sends header 'x-real-ip' from newIp() ('10.2.'+hi+'.'+lo from a counter) unless the test fixes an ip; without it all requests share the 127.0.0.1 bucket (rate-limit.ts:173-188). sessionCookie(res): the first res.setCookies entry starting 'token=' whose value before ';' is non-empty, returned as 'token=<value>'; else null.\nSetup: one startServer() (non-production, default env); db = openDb(server); owner = createUser(db,'Template owner'); makeTemplate(files = {'main.typ': MAIN, 'lib.typ': '#let x = 1'}, isTemplate = true) (port of templates-routes.test.ts:42-68): n++; slug 'tpl-'+n; name 'Template '+n; id = createProject(server, db, owner, files, {name, isTemplate, templateSlug: slug, templateCategory:'legal', templateDescription:'Description '+n, templateOrder:n, templateUpdated:'2026-12'}); per file INSERT INTO project_files (id, project_id, path, is_directory, size_bytes) VALUES (?, ?, ?, 0, ?) with randomUUID() (node:crypto) and Buffer.byteLength(content); returns {id, slug, name}. MAIN = '#import \"lib.typ\": *\\n= Invoice'. copy(slug, {cookie?, ip?}) = request(server, 'POST', '/api/templates/'+slug+'/copy', {cookie, headers: {'x-real-ip': ip ?? newIp()}}). guestCount() = SELECT COUNT(*) AS n FROM users WHERE auth_provider='guest'. row(id) = SELECT * FROM projects WHERE id=?. copyAsNewGuest(slug): res = copy(slug) -> expect 201 -> {cookie: sessionCookie(res)!, projectId: res.json().projectId, userId: row(projectId).owner_id}. GONE = {error:'This template is no longer available'}; TOO_MANY = {error:'Too many new documents from your network. Try again later or sign in.'}; GUEST_LIMIT = {error:'Sign in to create more documents', code:'guest_limit'}; GUEST_CREATE_IP_LIMIT = 10; GUEST_PROJECT_LIMIT = 20. PNG_BYTES = Buffer.from([0x89,0x50,0x4e,0x47,0x0d,0x0a,0x1a,0x0a,0x00,0xff,0xfe,0x80]). Files on disk are read with readFileSync(join(projectDir(server, id), path)).\ndescribe 'copying a template':\n1. 'copy without a cookie creates a guest, sets a 30-day cookie and returns a project the guest owns': guestCount +1; res.json() toEqual {projectId: expect.any(String)}; the token Set-Cookie entry contains 'Max-Age=2592000', 'HttpOnly', 'SameSite=Lax' and 'Path=/'; row(projectId) toMatchObject {name: t.name, main_file:'main.typ', copied_from_template: t.slug, is_template:0, template_slug:null, template_category:null, template_description:null, template_order:null, template_updated:null}; owner's users row auth_provider 'guest'; GET /api/auth/me with the cookie -> 200 toMatchObject {id: ownerId, isGuest: true}; GET /api/projects with the cookie -> owned ids toEqual [projectId].\n2. 'copy with a stale cookie (deleted user) creates a fresh guest instead of failing': gone = createGuest(db); stale = await authCookie(gone); DELETE FROM users WHERE id=gone; copy(slug, {cookie: stale}) -> 201; owner_id !== gone and owner is a guest; fresh = sessionCookie(res) is not null and !== stale; GET /api/auth/me with fresh -> toMatchObject {id: owner_id, isGuest: true}; copy with cookie 'token=not-a-jwt' -> 201.\n3. 'copy as a real user creates the project in their account and no guest': user = createUser(db,'Real'); copy with authCookie(user) -> 201; guestCount unchanged; sessionCookie(res) null; row toMatchObject {owner_id: user, name: t.name, copied_from_template: t.slug, is_template: 0}; then guest = createGuest(db); copy with authCookie(guest) -> 201 and its row's owner_id === guest; guestCount === before + 1.\n4. 'copy duplicates files byte-exact and leaves the template untouched after the copy is edited': write PNG_BYTES to the template's images/logo.png on disk; {cookie, projectId} = copyAsNewGuest(t.slug); projectId !== t.id; the copy's main.typ === MAIN, lib.typ === '#let x = 1', images/logo.png bytes equal PNG_BYTES; SELECT path, size_bytes FROM project_files WHERE project_id=? ORDER BY path toEqual [{path:'lib.typ',size_bytes:10},{path:'main.typ',size_bytes:Buffer.byteLength(MAIN)}]; PUT /api/projects/<projectId>/files/main.typ json {content:'= Mine now'} with the cookie -> 200; the copy's main.typ === '= Mine now'; the template's main.typ === MAIN; the template still has 2 project_files rows; row(t.id) toMatchObject {is_template:1, template_slug:t.slug, owner_id: owner}.\n5. 'the 11th guest creation from one IP in an hour gets 429; existing guests can still copy': ip = newIp(); 10 copies from ip -> 201 each (keep the first sessionCookie); before = guestCount(); 11th -> 429 toEqual TOO_MANY; n = Number(res.headers['retry-after']): n > 0 and n <= 3600; sessionCookie null; guestCount === before; from the same ip: copy with the first guest's cookie -> 201; with authCookie(createUser(db,'Real')) -> 201; copy from a new ip -> 201.\n6. 'a guest with 20 projects gets 403 guest_limit': guest = createGuest(db); 19 x createProject(server, db, guest); copy with authCookie(guest) -> 201; again -> 403 toEqual GUEST_LIMIT; SELECT COUNT(*) FROM projects WHERE owner_id=guest -> 20; user = createUser(db,'Prolific') with 20 createProject -> copy with authCookie(user) -> 201.\n7. 'copy of a hidden or deleted template gets 404 with the readable message': hidden = makeTemplate() then UPDATE projects SET is_template=0 WHERE id=hidden.id; deleted = makeTemplate() then DELETE FROM projects WHERE id=deleted.id; before = guestCount(); user = createUser(db,'Real'); for slug of [hidden.slug, deleted.slug, 'never-existed', 'Not_A_Slug']: anonymous copy -> 404 toEqual GONE and sessionCookie null; copy with authCookie(user) -> 404 toEqual GONE. Then guestCount === before and SELECT COUNT(*) FROM projects WHERE owner_id=user -> 0.\ndescribe 'failure':\n8. 'a copy that fails after the guest is created leaves no guest, project, directory or cookie': t = makeTemplate(); rmSync(projectDir(server, t.id), {recursive:true}); before = guestCount(); dirs = readdirSync(join(server.dataDir,'projects')).sort(); anonymous copy -> status 500 (do not assert the body); sessionCookie null; guestCount === before; SELECT COUNT(*) FROM projects WHERE copied_from_template=t.slug -> 0; the projects dir listing toEqual dirs.\nOut of scope: cross-site and POST /api/auth/guest (K3-04); access to copies (K3-03)."
+  },
+  {
+   "id": "K3-03",
+   "title": "Templates: isolation between visitors' copies, template write refusal",
+   "kind": "check",
+   "tier": "std",
+   "risk": "normal",
+   "owns": [
+    "tests/parity/test/templates/isolation.test.ts"
+   ],
+   "reads": [
+    "apps/server/test/templates-routes.test.ts",
+    "apps/server/src/middleware/permissions.ts",
+    "tests/parity/src/db.ts",
+    "tests/parity/src/http.ts"
+   ],
+   "decisions": [
+    "D-001",
+    "D-002",
+    "D-003",
+    "D-004",
+    "D-005"
+   ],
+   "depends_on": [
+    "K0-01",
+    "K0-02"
+   ],
+   "acceptance": "cd tests/parity && PARITY_TARGET=node pnpm exec vitest run test/templates/isolation.test.ts && pnpm --filter @typst-editor/parity type-check && pnpm --filter @typst-editor/parity lint",
+   "spec": "Outcome: test/templates/isolation.test.ts ports templates-routes.test.ts 'isolation between visitors' (468-565) except 'authorizeWsConnection denies ...' (WebSocket; deferred to the ws wave). Same it names.\nHarness only (D-003): import from '../../src/server.js', '../../src/db.js', '../../src/auth.js', '../../src/http.js'. afterAll: db.close(), await stopAll(). DB: db.prepare(sql), snake_case, booleans 0/1. Strict TS, no any, no new deps, touch only your file.\nSetup: one startServer() (non-production, default env); db = openDb(server); owner = createUser(db,'Template owner'). makeTemplate(files = {'main.typ': MAIN, 'lib.typ': '#let x = 1'}, isTemplate = true) (port of templates-routes.test.ts:42-68): n++; slug 'tpl-'+n; name 'Template '+n; id = createProject(server, db, owner, files, {name, isTemplate, templateSlug: slug, templateCategory:'legal', templateDescription:'Description '+n, templateOrder:n, templateUpdated:'2026-12'}); per file INSERT INTO project_files (id, project_id, path, is_directory, size_bytes) VALUES (?, ?, ?, 0, ?) with randomUUID() (node:crypto) and Buffer.byteLength(content); returns {id, slug, name}. MAIN = '#import \"lib.typ\": *\\n= Invoice'. copy(slug, {cookie?, ip?}) = request(server, 'POST', '/api/templates/'+slug+'/copy', {cookie, headers: {'x-real-ip': ip ?? newIp()}}); newIp() = '10.3.'+hi+'.'+lo from a counter; sessionCookie(res) = the first res.setCookies entry starting 'token=' whose value before ';' is non-empty, returned as 'token=<value>', else null; guestCount() = SELECT COUNT(*) AS n FROM users WHERE auth_provider='guest'; row(id) = SELECT * FROM projects WHERE id=?; copyAsNewGuest(slug): res = copy(slug), expect 201, return {cookie: sessionCookie(res)!, projectId: res.json().projectId, userId: row(projectId).owner_id}. Every copy sends a fresh x-real-ip: without it all requests share the 127.0.0.1 rate-limit bucket (rate-limit.ts:173-188).\n1. 'guest A cannot GET, PUT or delete guest B's copy over HTTP (403/404)': t = makeTemplate(); a = copyAsNewGuest(t.slug); b = copyAsNewGuest(t.slug); a.userId !== b.userId. With a.cookie and base = '/api/projects/'+b.projectId, each of these -> status in [403, 404] (use the attempt name as the expect message): GET base; GET base+'/files-all'; GET base+'/files/main.typ'; GET base+'/download/main.typ'; GET base+'/history'; PUT base+'/files/main.typ' json {content:'= Taken over'}; POST base+'/files' json {path:'evil.typ', content:'x'}; PATCH base json {name:'Mine'}; DELETE base+'/files/main.typ'; DELETE base. Then b's main.typ on disk === MAIN; b's evil.typ does not exist; row(b.projectId) toMatchObject {owner_id: b.userId, name: t.name}; GET /api/projects with a.cookie -> owned ids toEqual [a.projectId] and collaborated toEqual [].\n2. 'PUT to a template project's file by a non-owner is refused': t = makeTemplate(); for cookie of [await authCookie(createGuest(db)), await authCookie(createUser(db,'Real'))]: PUT /api/projects/<t.id>/files/main.typ json {content:'= Defaced'} -> 403; the same PUT without a cookie -> 401; the template's main.typ on disk === MAIN; SELECT size_bytes FROM project_files WHERE project_id=? AND path='main.typ' -> Buffer.byteLength(MAIN)."
+  },
+  {
+   "id": "K3-04",
+   "title": "Templates/auth: cross-site refusal and shared guest quota (copy, auth/guest, login, register)",
+   "kind": "check",
+   "tier": "std",
+   "risk": "normal",
+   "owns": [
+    "tests/parity/test/templates/cross-site.test.ts"
+   ],
+   "reads": [
+    "apps/server/test/templates-routes.test.ts",
+    "apps/server/src/middleware/same-origin.ts",
+    "apps/server/src/middleware/rate-limit.ts",
+    "apps/server/src/routes/auth.ts",
+    "tests/parity/src/http.ts",
+    "tests/parity/src/db.ts"
+   ],
+   "decisions": [
+    "D-001",
+    "D-002",
+    "D-003",
+    "D-004",
+    "D-005"
+   ],
+   "depends_on": [
+    "K0-01",
+    "K0-02"
+   ],
+   "acceptance": "cd tests/parity && PARITY_TARGET=node pnpm exec vitest run test/templates/cross-site.test.ts && pnpm --filter @typst-editor/parity type-check && pnpm --filter @typst-editor/parity lint",
+   "spec": "Outcome: test/templates/cross-site.test.ts ports from templates-routes.test.ts: 'POST /api/auth/guest creates one guest session, reuses an existing session, and shares the per-IP limit with copy' (392-441), the loop of cross-site tests in 'failure and cross-site safety' (590-652) and 'register and login: cross-site safety' (655-721). Same describe/it names (the loops generate '<name>: ...').\nHarness only (D-003): '../../src/server.js', '../../src/db.js', '../../src/auth.js', '../../src/http.js'. afterAll: db.close(), await stopAll(). DB: db.prepare(sql), snake_case. Strict TS, no any, no new deps, touch only your file.\nSetup: one startServer() (non-production, default env, so CORS_ORIGIN is 'http://localhost:5173'); db = openDb(server); owner = createUser(db,'Template owner'). makeTemplate(files = {'main.typ': MAIN, 'lib.typ': '#let x = 1'}, isTemplate = true) (port of templates-routes.test.ts:42-68): n++; slug 'tpl-'+n; name 'Template '+n; id = createProject(server, db, owner, files, {name, isTemplate, templateSlug: slug, templateCategory:'legal', templateDescription:'Description '+n, templateOrder:n, templateUpdated:'2026-12'}); per file INSERT INTO project_files (id, project_id, path, is_directory, size_bytes) VALUES (?, ?, ?, 0, ?) with randomUUID() (node:crypto) and Buffer.byteLength(content); returns {id, slug, name}. MAIN = '#import \"lib.typ\": *\\n= Invoice'. copy(slug, {cookie?, ip?}) = request(server, 'POST', '/api/templates/'+slug+'/copy', {cookie, headers: {'x-real-ip': ip ?? newIp()}}); newIp() = '10.4.'+hi+'.'+lo from a counter; sessionCookie(res) = the first res.setCookies entry starting 'token=' whose value before ';' is non-empty, returned as 'token=<value>', else null; guestCount() = SELECT COUNT(*) AS n FROM users WHERE auth_provider='guest'; row(id) = SELECT * FROM projects WHERE id=?; copyAsNewGuest(slug): res = copy(slug), expect 201, return {cookie: sessionCookie(res)!, projectId: res.json().projectId, userId: row(projectId).owner_id}. REFUSED = {error:'Cross-site request refused'}; TOO_MANY = {error:'Too many new documents from your network. Try again later or sign in.'}. Limits (rate-limit.ts:7-15): guest creation 10 per IP per hour (shared by copy and /api/auth/guest), login 10 per IP and 10 per email, register 10 per IP. request() sends no Origin or Sec-Fetch-Site unless given; Host is overridden with headers {host:'editor.example'}. Every request passes its headers object; tests that need one ip reuse it, all others use newIp().\nA. 'POST /api/auth/guest creates one guest session, reuses an existing session, and shares the per-IP limit with copy': startGuest({ip, cookie?}) = POST /api/auth/guest. ip = newIp(); created -> 201 with a token cookie whose Set-Cookie contains 'Max-Age=2592000'; guestCount +1; body toEqual the GET /api/auth/me body for that cookie and toMatchObject {isGuest:true, authProvider:'guest', displayName:'Guest'}; startGuest with that cookie -> 200 and toEqual body, guestCount unchanged; with authCookie(createUser(db,'Real')) -> 200 toMatchObject {id:user, isGuest:false}; a stale cookie (createGuest then DELETE FROM users WHERE id=?) -> 201 and json().id !== the deleted id; t = makeTemplate(); for i = 2..9: (i % 2 ? copy(t.slug, {ip}) : startGuest({ip})) -> 201; then startGuest({ip}) -> 429 toEqual TOO_MANY with Number(retry-after) > 0; copy(t.slug, {ip}) -> 429; startGuest({ip, cookie: first cookie}) -> 200.\nB. for [name, send] of [['copy', (headers, slug) => POST /api/templates/<slug>/copy], ['auth/guest', (headers) => POST /api/auth/guest]], three its each:\n - name+': a cross-site request is refused before any side effect': t = makeTemplate(); victim = authCookie(createUser(db,'Victim')); users/projects counts (SELECT COUNT(*)); attempts (each also gets a fresh x-real-ip): {'sec-fetch-site':'cross-site'}; {'sec-fetch-site':'same-site'}; {'sec-fetch-site':'cross-site', cookie: victim}; {'sec-fetch-site':'cross-site', origin:'http://localhost:5173'}; {origin:'https://evil.example'}; {origin:'null'}; {origin:'https://evil.example', cookie: victim} -> each 403 toEqual REFUSED and res.setCookies is empty; counts unchanged.\n - name+': same-origin and header-less requests are allowed': {}; {'sec-fetch-site':'same-origin'}; {'sec-fetch-site':'same-origin', origin:'https://evil.example'}; {origin:'http://localhost:5173'}; {origin:'https://editor.example', host:'editor.example'} -> each 201 and sessionCookie not null.\n - name+': refused cross-site requests do not use up the per-IP guest quota': one ip: 11 x {'sec-fetch-site':'cross-site'} -> 403; 10 x {'sec-fetch-site':'same-origin'} -> 201; one header-less -> 429.\nC. for [route, limit, allowedStatus] of [['login', 10, 401], ['register', 10, 201]]; body(): login {email:'victim-'+randomUUID()+'@example.com', password:'wrong-password'}, register {email:'new-'+randomUUID()+'@example.com', password:'Str0ng-passw0rd!', displayName:'New'} (a fresh email on every call, so the per-email login bucket never fills); send = POST /api/auth/<route> with json body() and the headers:\n - route+': a cross-site request gets 403, sets no cookie and claims nothing': guest = createGuest(db); p = createProject(server, db, guest); gc = authCookie(guest); attempts {'sec-fetch-site':'cross-site'}; {origin:'https://evil.example'}; {'sec-fetch-site':'cross-site', cookie: gc}; {origin:'https://evil.example', cookie: gc} -> 403 toEqual REFUSED, setCookies empty; row p owner_id still guest.\n - route+': refused cross-site requests do not use up the rate limit': one ip: for i in 0..limit (11 requests) alternate {origin:'https://evil.example'} (odd i) / {'sec-fetch-site':'cross-site'} (even i) -> 403; then limit x {'sec-fetch-site':'same-origin'} -> allowedStatus; then one header-less -> 429.\n - route+': same-origin and header-less requests reach the handler': {}; {'sec-fetch-site':'same-origin'}; {origin:'http://localhost:5173'}; {origin:'https://editor.example', host:'editor.example'} -> allowedStatus."
+  },
+  {
+   "id": "K3-05",
+   "title": "Templates: visibility toggle (PATCH isTemplate) and copiedFromTemplateName",
+   "kind": "check",
+   "tier": "std",
+   "risk": "normal",
+   "owns": [
+    "tests/parity/test/templates/toggle.test.ts"
+   ],
+   "reads": [
+    "apps/server/test/template-toggle.test.ts",
+    "apps/server/src/routes/projects.ts",
+    "apps/server/src/lib/thumbnails.ts",
+    "tests/parity/src/fake-typst.ts",
+    "tests/parity/src/db.ts"
+   ],
+   "decisions": [
+    "D-001",
+    "D-002",
+    "D-003",
+    "D-004",
+    "D-005"
+   ],
+   "depends_on": [
+    "K0-01",
+    "K0-02"
+   ],
+   "acceptance": "cd tests/parity && PARITY_TARGET=node pnpm exec vitest run test/templates/toggle.test.ts && pnpm --filter @typst-editor/parity type-check && pnpm --filter @typst-editor/parity lint",
+   "spec": "Outcome: test/templates/toggle.test.ts ports apps/server/test/template-toggle.test.ts except the describe 'PATCH /api/projects/:projectId mainFile' (K3-11, needs a debounce hook). The vi.mock registry spies become black-box: a render is seen as a call in the fake Typst CLI's log.\nHarness only (D-003): '../../src/server.js', '../../src/db.js', '../../src/auth.js', '../../src/http.js', '../../src/fake-typst.js'. afterAll: db.close(), await stopAll(), rmSync(T). DB: db.prepare(sql), snake_case, booleans 0/1. Strict TS, no any, no new deps, touch only your file.\nLocal helpers: sleep(ms); waitFor(fn, timeoutMs, label) polls fn every 100 ms until truthy, else throws Error('timed out: '+label). Fake Typst log (line format proposed by K3): each line of the argvLog is JSON {pid:number, cwd:string, args:string[], env:Record<string,string|null>, packagePathEntries:string[]|null}; readCalls(log) parses it ([] if the file is missing); callsFor(projectId) = readCalls(L).filter(c => c.args.length >= 14 && realpathOr(c.args[2]) === realpathSync(projectDir(server, projectId))) where realpathOr returns the raw string if realpathSync throws.\nSetup: T = mkdtempSync(join(tmpdir(),'parity-k3-')); L = join(T,'calls.log'); png = writeFakeTypst(join(T,'png'), {kind:'png'}, {argvLog: L}); server = startServer({env:{TYPST_BIN: png}}); owner = createUser(db,'Template owner'). makeTemplate(isTemplate = true): slug 'toggle-'+(++n); createProject(server, db, owner, {'main.typ':'= Hello','alt.typ':'= Alt'}, {name:'Toggle '+n, isTemplate, templateSlug:slug, templateCategory:'legal', templateDescription:'Description '+n, templateOrder:n, templateUpdated:'2026-12'}) -> {id, slug, name}. patch(id, userId, body) = PATCH /api/projects/<id> json body, cookie await authCookie(userId). listedSlugs() = GET /api/templates slugs. copyAs(slug, userId) = POST /api/templates/<slug>/copy, cookie authCookie(userId), headers {'x-real-ip':'10.9.0.1'}. row(id) = SELECT * FROM projects WHERE id=?. GONE = {error:'This template is no longer available'}. PNG_SIG = [0x89,0x50,0x4e,0x47,0x0d,0x0a,0x1a,0x0a].\ndescribe 'PATCH /api/projects/:projectId isTemplate':\n1. 'lets the owner hide a template from the gallery': listed; patch(id, owner, {isTemplate:false}) -> 200 and json().isTemplate === false; not listed; GET /api/templates/<slug>/project -> 404 toEqual GONE; copyAs(slug, createUser(db,'Visitor')) -> 404 toEqual GONE; row is_template 0.\n2. 'lets the owner show a hidden template again and schedules its thumbnail': t = makeTemplate(false); not listed; GET /api/templates/<slug>/thumbnail.png -> 404; patch {isTemplate:true} -> 200; listed; copyAs(slug, visitor) -> 201; waitFor(GET thumbnail.png status 200, 10000); its body starts with PNG_SIG; sleep(500); callsFor(t.id).length === 1 (showing renders at once: projects.ts:255-258 registerTemplateProject + scheduleThumbnail(slug, 0)).\n3. 'refuses anyone but the owner, even an admin collaborator': admin = createUser(db,'Admin'); addCollaborator(db, id, admin, 'admin'); stranger = createUser(db,'Stranger'); each patch {isTemplate:false} -> 403 toEqual {error:'Owner access required'}; row is_template 1; still listed.\n4. 'refuses a project that is not a template': plain = createProject(server, db, owner, {'main.typ':'= Hello'}); for v of [true, false]: patch(plain, owner, {isTemplate:v}) -> 400 toEqual {error:'Not a template'}; row is_template 0; sleep(1000); callsFor(plain) toEqual [].\n5. 'rejects a non-boolean isTemplate without changing anything': for v of ['false', 0, null]: patch {name:'Renamed', isTemplate:v} -> 400 toEqual {error:'isTemplate must be true or false'}; row is_template 1 and name === 'Toggle '+n (unchanged); listed.\n6. 'leaves the registry alone when isTemplate is not sent': patch {name:'Renamed'} -> 200; row name 'Renamed'; sleep(1000); callsFor(id) toEqual [] and GET thumbnail.png -> 404.\ndescribe 'GET /api/projects copiedFromTemplateName' (template-toggle.test.ts:182-224), listAs(userId) = GET /api/projects with authCookie(userId) -> 200 -> [...owned, ...collaborated]:\n7. 'names the template of a copy, also after the template is hidden': t = makeTemplate(); visitor = createUser(db,'Visitor'); copyAs -> 201 {projectId}; patch(t.id, owner, {isTemplate:false}) -> 200; the visitor's entry for projectId has copiedFromTemplate === t.slug and copiedFromTemplateName === row(t.id).name.\n8. 'is null for a project not copied from a template': user = createUser(db,'Plain'); p = createProject(server, db, user); its entry has copiedFromTemplate null and copiedFromTemplateName null.\n9. 'is null once the template's row is gone': t = makeTemplate(); visitor copies -> projectId; DELETE FROM projects WHERE id=t.id; entry copiedFromTemplate === t.slug, copiedFromTemplateName null."
+  },
+  {
+   "id": "K3-06",
+   "title": "Templates: seeding from TEMPLATES_DIR at start-up",
+   "kind": "check",
+   "tier": "std",
+   "risk": "normal",
+   "owns": [
+    "tests/parity/test/templates/seed.test.ts"
+   ],
+   "reads": [
+    "apps/server/test/templates-seed.test.ts",
+    "apps/server/src/lib/templates.ts",
+    "apps/server/src/index.ts",
+    "apps/server/test/fixtures/templates/",
+    "tests/parity/src/server.ts",
+    "tests/parity/src/db.ts"
+   ],
+   "decisions": [
+    "D-001",
+    "D-002",
+    "D-003",
+    "D-004",
+    "D-005"
+   ],
+   "depends_on": [
+    "K0-01",
+    "K0-02"
+   ],
+   "acceptance": "cd tests/parity && PARITY_TARGET=node pnpm exec vitest run test/templates/seed.test.ts && pnpm --filter @typst-editor/parity type-check && pnpm --filter @typst-editor/parity lint",
+   "spec": "Outcome: test/templates/seed.test.ts ports templates-seed.test.ts 'seedTemplates' (78-205) black-box. The test writes template folders into its own temp dir and passes it as TEMPLATES_DIR; seeding runs at start-up (index.ts:12-21, templates.ts:246-301) and is observed through the DB, the project directories and GET /api/templates. Log lines and the {created, skipped, invalid} result are not asserted (UNIT_ONLY).\nHarness only (D-003): '../../src/server.js', '../../src/db.js', '../../src/http.js'. Close a Db before stopping its server; open a new one with openDb on the restarted server. afterAll: close Dbs, await stopAll(), rmSync(T). DB: db.prepare(sql), snake_case, booleans 0/1. Strict TS, no any, no new deps, touch only your file.\nHelpers: T = mkdtempSync(join(tmpdir(),'parity-k3-')). LOGO = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAE0lEQVR4nGP4z8DAwAAh/v//DwAg7gX7B6WHCAAAAABJRU5ErkJggg==', 'base64') (76 bytes). ALPHA_MAIN = '#import \"lib.typ\": *\\n= Alpha\\n#image(\"images/logo.png\")\\n'. OTHER = {name:'Should not seed', category:'internal', description:'Valid manifest, ignored or invalid directory name.', order:9, updated:'2026-12'}. writeFixtures(dir) (mkdir -p each folder; manifests are JSON.stringify of the object) writes exactly: alpha-doc/template.json {name:'Alpha document', category:'accounting', description:'Fixture with a lib file and an image.', order:2, updated:'2026-12'}, alpha-doc/main.typ ALPHA_MAIN, alpha-doc/lib.typ '#let greet = \"hi\"\\n', alpha-doc/images/logo.png LOGO, alpha-doc/.DS_Store 'junk', alpha-doc/link.typ = symlinkSync(join(T,'outside.typ'), ...) after writing join(T,'outside.typ') = '= outside\\n'; beta-doc/template.json {name:'Beta document', category:'legal', description:'Fixture with a custom main file.', order:1, mainFile:'doc.typ', updated:'2026-11'}, beta-doc/doc.typ '= Beta\\n'; _shared/lib.typ '#let shared = 1\\n'; README.md 'not a template\\n'; for d of ['.hidden','legal','Bad_Slug']: d/template.json OTHER and d/main.typ '= x\\n'; broken-manifest/template.json {name:'Broken', category:'marketing', description:'Unknown category.', order:3, updated:'2026-12'} + main.typ '= x\\n'; bad-json/template.json the raw text '{ \"name\": \"Bad JSON\",\\n' + main.typ; no-main/template.json {name:'No main', category:'internal', description:'Manifest names a main file that is missing.', order:4, updated:'2026-12'} and NO main.typ; no-manifest/main.typ only; unsafe-main/template.json {...OTHER, mainFile:'../escape.typ'} + main.typ; bad-updated/template.json {...OTHER, updated:'2026/12'} + main.typ; bad-order/template.json {...OTHER, order:1.5} + main.typ. Returns dir. tplRows(db) = SELECT * FROM projects WHERE template_slug IS NOT NULL ORDER BY template_slug; tplRow(db, slug); systemUsers(db) = SELECT * FROM users WHERE auth_provider='system' AND auth_provider_id='templates'; filesOf(db, id) = SELECT path, is_directory, size_bytes FROM project_files WHERE project_id=? ORDER BY path; restart(s, env) = { await s.stop(); return startServer({dataDir: s.dataDir, env}); }.\ndescribe 'seedTemplates' (beforeAll: F = writeFixtures(join(T,'a')); s = startServer({env:{TEMPLATES_DIR:F}}); tests run in this order):\n1. 'seeds each valid directory once': tplRows slugs toEqual ['alpha-doc','beta-doc'] and SELECT COUNT(*) FROM projects -> 2; alpha toMatchObject {name:'Alpha document', is_template:1, template_category:'accounting', template_description:'Fixture with a lib file and an image.', template_order:2, template_updated:'2026-12', main_file:'main.typ', copied_from_template:null}; beta toMatchObject {name:'Beta document', is_template:1, template_category:'legal', template_order:1, template_updated:'2026-11', main_file:'doc.typ'}; alpha's dir lib.typ === '#let greet = \"hi\"\\n'; filesOf(alpha) toEqual [{path:'images',is_directory:1,size_bytes:0},{path:'images/logo.png',is_directory:0,size_bytes:76},{path:'lib.typ',is_directory:0,size_bytes:18},{path:'main.typ',is_directory:0,size_bytes:Buffer.byteLength(ALPHA_MAIN)}]; filesOf(beta) toEqual [{path:'doc.typ',is_directory:0,size_bytes:7}]; systemUsers has exactly 1 row with display_name 'Templates', and both templates' owner_id is its id.\n2. 'skips _shared, dotfiles, plain files, symlinks and invalid slugs': in alpha's project dir, lstat of 'template.json', '.DS_Store' and 'link.typ' all fail (absent), and filesOf(alpha) has no such paths; no project rows besides the two (so _shared, .hidden, README.md, legal and Bad_Slug were skipped).\n3. 'reports an invalid manifest without throwing': tplRow is undefined for broken-manifest, bad-json, no-main, no-manifest, unsafe-main, bad-updated, bad-order; GET /api/health -> 200.\n4. 'copies binary files byte-exact': alpha's images/logo.png on disk equals LOGO.\n5. 'lists the seeded templates in order': GET /api/templates -> 200 toEqual {templates:[{slug:'beta-doc', name:'Beta document', category:'legal', description:'Fixture with a custom main file.', order:1, updated:'2026-11', thumbnailUrl:'/api/templates/beta-doc/thumbnail.png'}, {slug:'alpha-doc', name:'Alpha document', category:'accounting', description:'Fixture with a lib file and an image.', order:2, updated:'2026-12', thumbnailUrl:'/api/templates/alpha-doc/thumbnail.png'}]}.\n6. 'is idempotent across restarts': before = tplRows; s = restart(s, {TEMPLATES_DIR:F}); tplRows toEqual before (same ids, every column); systemUsers length 1; SELECT COUNT(*) FROM projects -> 2.\ndescribe 'existing slugs':\n7. 'does not overwrite a template edited after seeding': F2 = writeFixtures(join(T,'b')); s2 = startServer({env:{TEMPLATES_DIR:F2}}); before = tplRow('alpha-doc'); write alpha's project main.typ = '= Edited in the app\\n'; write F2/alpha-doc/main.typ = '= Changed in the repo\\n' and F2/alpha-doc/template.json = JSON {name:'Renamed', category:'legal', description:'New.', order:7, updated:'2027-01'}; s2 = restart(s2, {TEMPLATES_DIR:F2}); tplRow('alpha-doc') toEqual before; alpha's main.typ === '= Edited in the app\\n'.\n8. 'never modifies a project whose slug exists, even when it is hidden': s0 = startServer() (default env); o = createUser(db0,'Owner'); hidden = createProject(s0, db0, o, {'main.typ':'= Mine'}, {isTemplate:false, templateSlug:'alpha-doc'}); s0 = restart(s0, {TEMPLATES_DIR: writeFixtures(join(T,'c'))}); tplRow('alpha-doc') toMatchObject {id:hidden, is_template:0, owner_id:o}; its main.typ === '= Mine'; tplRow('beta-doc') is defined.\n9. 'a missing templates directory is not an error': s3 = startServer({env:{TEMPLATES_DIR: join(T,'does-not-exist')}}) becomes ready; GET /api/templates -> 200 toEqual {templates:[]}; SELECT COUNT(*) FROM projects -> 0.\nOut of scope: owners and TEMPLATE_OWNER_GITHUB_LOGIN (K3-07); thumbnails (K3-10)."
+  },
+  {
+   "id": "K3-07",
+   "title": "Templates: owner from TEMPLATE_OWNER_GITHUB_LOGIN and hand-over on GitHub sign-in",
+   "kind": "check",
+   "tier": "std",
+   "risk": "normal",
+   "owns": [
+    "tests/parity/test/templates/seed-ownership.test.ts"
+   ],
+   "reads": [
+    "apps/server/test/templates-seed.test.ts",
+    "apps/server/src/lib/templates.ts",
+    "apps/server/src/routes/auth.ts",
+    "tests/parity/src/github-mock.ts",
+    "tests/parity/src/server.ts",
+    "tests/parity/src/db.ts"
+   ],
+   "decisions": [
+    "D-001",
+    "D-002",
+    "D-003",
+    "D-004",
+    "D-005"
+   ],
+   "depends_on": [
+    "K0-01",
+    "K0-02"
+   ],
+   "acceptance": "cd tests/parity && PARITY_TARGET=node pnpm exec vitest run test/templates/seed-ownership.test.ts && pnpm --filter @typst-editor/parity type-check && pnpm --filter @typst-editor/parity lint",
+   "spec": "Outcome: test/templates/seed-ownership.test.ts ports templates-seed.test.ts 'template ownership' (207-286) black-box: resolveTemplateOwnerId (templates.ts:105-130) is observed through the owner_id of seeded templates, handOverTemplates (132-142) through GET /api/auth/github/callback (auth.ts:291-299, 301-430) against the GitHub mock.\nHarness only (D-003): '../../src/server.js', '../../src/db.js', '../../src/http.js', '../../src/github-mock.js'. afterAll: close Dbs, await stopAll(), await mock.close(), rmSync(T). DB: db.prepare(sql), snake_case. Strict TS, no any, no new deps, touch only your file.\nSetup (beforeAll): T = mkdtempSync(join(tmpdir(),'parity-k3-')); mock = await startGithubMock(); parseCode(req): JSON.parse(req.body).code if that parses to an object with a string code, else new URLSearchParams(req.body).get('code'), else req.query.get('code'), else ''. mock.on('POST', /\\/login\\/oauth\\/access_token$/, req => ({json:{access_token:'tok-'+parseCode(req), token_type:'bearer', scope:'repo,user:email'}})); mock.on('GET', /\\/user$/, req => (req.headers['authorization'] ?? '').endsWith('tok-other') ? {json:{id:5151, login:'someone-else', name:null, avatar_url:'https://example.invalid/b.png', email:null}} : {json:{id:4242, login:'template-owner', name:null, avatar_url:'https://example.invalid/a.png', email:null}}). ENV = {GITHUB_OAUTH_URL: mock.oauthUrl, GITHUB_API_URL: mock.apiUrl}. fixtures(dir, slugs) writes for each slug a folder with template.json JSON {name:'Doc '+slug, category:'legal', description:'', order:<index+1>, updated:'2026-12'} and main.typ '= x\\n'; returns dir. signIn(s, code) = GET /api/auth/github/callback?code=<code>&state=st with cookie 'oauth_state=st' -> expect 302. ownerOf(db, slug) = SELECT owner_id FROM projects WHERE template_slug=?. systemUsers(db) = SELECT * FROM users WHERE auth_provider='system' AND auth_provider_id='templates'. restart(s, env) = { await s.stop(); return startServer({dataDir: s.dataDir, env}); }.\n1. 'uses the system user until the configured owner exists, then sign-in hands the templates over': F = fixtures(join(T,'a'), ['alpha-doc','beta-doc']); s = startServer({env:{...ENV, TEMPLATES_DIR:F, TEMPLATE_OWNER_GITHUB_LOGIN:'template-owner'}}); systemUsers has 1 row, display_name 'Templates'; both ownerOf === its id. other = createUser(db,'Other'); theirs = createProject(s, db, other). signIn(s,'abc'); owner = SELECT * FROM users WHERE github_login='template-owner' -> defined, auth_provider 'github', auth_provider_id '4242'; both ownerOf === owner.id; theirs still owned by other; systemUsers still length 1. signIn(s,'abc') again -> owners unchanged. Then add F/gamma-doc (template.json {name:'Doc gamma-doc', category:'legal', description:'', order:3, updated:'2026-12'}, main.typ) and s = restart(s, same env): ownerOf('gamma-doc') === owner.id; systemUsers length 1.\n2. 'matches the configured owner's GitHub login in any case': s0 = startServer({env:ENV}); u = createUser(db0,'Owner',{authProvider:'github', githubLogin:'template-owner'}); s0 = restart(s0, {...ENV, TEMPLATES_DIR: fixtures(join(T,'b'), ['alpha-doc','beta-doc']), TEMPLATE_OWNER_GITHUB_LOGIN:'Template-OWNER'}); both ownerOf === u; systemUsers length 0.\n3/4. it.each([['the same case','template-owner'],['a different case','TEMPLATE-Owner']])('the GitHub callback hands templates over when the configured owner signs in (%s)'): fresh s = startServer({env:{...ENV, TEMPLATES_DIR: fixtures(join(T,'c-'+configured), ['alpha-doc','beta-doc']), TEMPLATE_OWNER_GITHUB_LOGIN: configured}}); both owned by the system user; signIn(s,'abc'); owner = users row with github_login 'template-owner'; both ownerOf === owner.id.\n5. 'a sign-in by anyone else hands nothing over' (characterisation, auth.ts:291-292): s = startServer({env:{...ENV, TEMPLATES_DIR: fixtures(join(T,'d'), ['alpha-doc']), TEMPLATE_OWNER_GITHUB_LOGIN:'template-owner'}}); signIn(s,'other') -> a users row with github_login 'someone-else' exists; ownerOf('alpha-doc') is still the system user's id.\nOut of scope: other OAuth behaviour (state, cookies, redirects: K1)."
+  },
+  {
+   "id": "K3-08",
+   "title": "Schema: template/guest columns, full schema snapshot, upgrading an old DB",
+   "kind": "check",
+   "tier": "std",
+   "risk": "normal",
+   "owns": [
+    "tests/parity/test/templates/schema.test.ts"
+   ],
+   "reads": [
+    "apps/server/test/schema-templates.test.ts",
+    "apps/server/src/db/init.ts",
+    "apps/server/src/db/index.ts",
+    "tests/parity/src/server.ts",
+    "tests/parity/src/db.ts"
+   ],
+   "decisions": [
+    "D-001",
+    "D-002",
+    "D-003",
+    "D-004",
+    "D-005"
+   ],
+   "depends_on": [
+    "K0-01",
+    "K0-02"
+   ],
+   "acceptance": "cd tests/parity && PARITY_TARGET=node pnpm exec vitest run test/templates/schema.test.ts && pnpm --filter @typst-editor/parity type-check && pnpm --filter @typst-editor/parity lint",
+   "spec": "Outcome: test/templates/schema.test.ts ports apps/server/test/schema-templates.test.ts black-box (the server creates or migrates <dataDir>/db.sqlite at start-up; the test inspects it with its own connection) and adds a full schema snapshot, so a Rust server can open a Node database and the reverse.\nHarness only (D-003): '../../src/server.js', '../../src/db.js', '../../src/auth.js', '../../src/http.js'; import Database from 'better-sqlite3' (a harness devDependency) only to build the old DB. Close Dbs before stopping servers. afterAll: close Dbs, await stopAll(), rmSync the temp dirs you passed as dataDir (stopAll never removes those). Strict TS, no any, no new deps, touch only your file.\nEXPECTED columns per table, as [name, type, notnull, dflt_value, pk] (pragma_table_info; compare sorted by name, ignore cid; dflt_value strings exactly as shown; PK = ['id','TEXT',0,null,1]; DT = \"datetime('now')\"):\nusers: PK, ['auth_provider','TEXT',1,\"'github'\",0], ['auth_provider_id','TEXT',1,null,0], ['email','TEXT',0,null,0], ['github_id','INTEGER',0,null,0], ['github_login','TEXT',0,null,0], ['display_name','TEXT',1,null,0], ['avatar_url','TEXT',0,null,0], ['github_access_token','TEXT',0,null,0], ['password_hash','TEXT',0,null,0], ['created_at','TEXT',0,DT,0], ['updated_at','TEXT',0,DT,0], ['last_seen_at','TEXT',0,null,0].\nprojects: PK, ['name','TEXT',1,null,0], ['owner_id','TEXT',1,null,0], ['main_file','TEXT',1,\"'main.typ'\",0], ['github_repo_full_name','TEXT',0,null,0], ['github_branch','TEXT',0,\"'main'\",0], ['github_last_sync_sha','TEXT',0,null,0], ['created_at','TEXT',0,DT,0], ['updated_at','TEXT',0,DT,0], ['is_template','INTEGER',1,'0',0], ['template_slug','TEXT',0,null,0], ['template_category','TEXT',0,null,0], ['template_description','TEXT',0,null,0], ['template_order','INTEGER',0,null,0], ['template_updated','TEXT',0,null,0], ['copied_from_template','TEXT',0,null,0].\nproject_files: PK, ['project_id','TEXT',1,null,0], ['path','TEXT',1,null,0], ['is_directory','INTEGER',0,'0',0], ['size_bytes','INTEGER',0,null,0], ['last_modified','TEXT',0,DT,0].\nshare_links: PK, ['project_id','TEXT',1,null,0], ['token','TEXT',1,null,0], ['permission','TEXT',1,\"'read'\",0], ['created_by','TEXT',1,null,0], ['expires_at','TEXT',0,null,0], ['max_uses','INTEGER',0,null,0], ['use_count','INTEGER',0,'0',0], ['is_active','INTEGER',0,'1',0], ['created_at','TEXT',0,DT,0].\ncollaborators: PK, ['project_id','TEXT',1,null,0], ['user_id','TEXT',1,null,0], ['permission','TEXT',1,\"'read'\",0], ['added_via_share_link','TEXT',0,null,0], ['created_at','TEXT',0,DT,0].\nedit_history: PK, ['project_id','TEXT',1,null,0], ['user_id','TEXT',0,null,0], ['source','TEXT',1,\"'edit'\",0], ['summary','TEXT',0,null,0], ['group_id','TEXT',1,null,0], ['created_at','TEXT',0,DT,0].\nedit_history_files: PK, ['history_id','TEXT',1,null,0], ['file_path','TEXT',1,null,0], ['diff_type','TEXT',1,\"'modify'\",0], ['unified_diff','TEXT',0,null,0].\nNamed indexes [table, name, unique, columns in seqno order] (pragma_index_list + pragma_index_info): [users, users_provider_idx, 1, auth_provider,auth_provider_id]; [projects, projects_owner_idx, 0, owner_id]; [projects, projects_template_slug_idx, 1, template_slug]; [project_files, files_project_path_idx, 1, project_id,path]; [collaborators, collab_project_user_idx, 1, project_id,user_id]; [edit_history, edit_history_project_idx, 0, project_id,created_at]; [edit_history_files, edit_history_files_idx, 0, history_id]; plus share_links has some unique index whose only column is token.\nForeign keys [from, table, to, on_delete] (pragma_foreign_key_list, sorted by from): users none; projects [owner_id, users, id, NO ACTION]; project_files [project_id, projects, id, CASCADE]; share_links [created_by, users, id, NO ACTION], [project_id, projects, id, CASCADE]; collaborators [added_via_share_link, share_links, id, NO ACTION], [project_id, projects, id, CASCADE], [user_id, users, id, NO ACTION]; edit_history [project_id, projects, id, CASCADE], [user_id, users, id, NO ACTION]; edit_history_files [history_id, edit_history, id, CASCADE].\nLifecycle: beforeAll s = startServer(); db = openDb(s). Test 1 restarts it (db.close(); await s.stop(); s = await startServer({dataDir: s.dataDir}); db = openDb(s)) and tests 2-6 use that server and db; test 7 uses its own server.\nassertSchema(db): every table above exists (other tables are allowed) with exactly these columns, indexes (other indexes allowed) and foreign keys; db.pragma('journal_mode', {simple:true}) === 'wal'.\n1. 'initDb is idempotent': restart s as above; it becomes ready; assertSchema(db).\n2. 'adds template and guest columns': users has last_seen_at and password_hash; projects has is_template, template_slug, template_category, template_description, template_order, template_updated, copied_from_template.\n3. 'template_slug is unique': u = createUser(db); createProject(s, db, u, undefined, {isTemplate:true, templateSlug:'x'}); a second identical call throws /UNIQUE constraint failed: projects.template_slug/.\n4. 'allows many non-template projects (null slug)': two createProject(s, db, u) succeed.\n5. 'createGuest makes a guest user': id = createGuest(db); SELECT auth_provider, auth_provider_id, display_name FROM users WHERE id=? -> 'guest', truthy, 'Guest'.\n6. 'a fresh database has the Node schema': assertSchema(db) on a separate fresh startServer() (open, assert, close).\n7. 'upgrades a pre-existing DB': D = mkdtempSync(join(tmpdir(),'parity-k3-old-')); old = new Database(join(D,'db.sqlite')); old.exec(the SQL of schema-templates.test.ts lines 66-94 verbatim: old users and projects tables, user u1 'Old user' (github, '42'), project p1 'Old project'); old.close(). s7 = startServer({dataDir: D}); db7 = openDb(s7); (use s7/db7 below) users has password_hash and last_seen_at; SELECT name, owner_id, is_template, template_slug FROM projects WHERE id='p1' toEqual {name:'Old project', owner_id:'u1', is_template:0, template_slug:null}; u1 display_name 'Old user'; projects has index projects_template_slug_idx; assertSchema(db7); GET /api/projects with await authCookie('u1') -> 200 and owned ids toEqual ['p1']. Restart on D (stop, startServer({dataDir: D})): ready; assertSchema passes; the p1 row is unchanged."
+  },
+  {
+   "id": "K3-09",
+   "title": "Thumbnails: render arguments, sandbox env, package scan, failures, size cap, timeout kill, thumbnail route",
+   "kind": "check",
+   "tier": "std",
+   "risk": "high",
+   "owns": [
+    "tests/parity/test/thumbnails/render.test.ts"
+   ],
+   "reads": [
+    "apps/server/test/thumbnails.test.ts",
+    "apps/server/src/lib/thumbnails.ts",
+    "apps/server/src/routes/templates.ts",
+    "apps/server/src/routes/projects.ts",
+    "tests/parity/src/fake-typst.ts",
+    "tests/parity/src/server.ts"
+   ],
+   "decisions": [
+    "D-001",
+    "D-002",
+    "D-003",
+    "D-004",
+    "D-005"
+   ],
+   "depends_on": [
+    "K0-01",
+    "K0-02"
+   ],
+   "acceptance": "cd tests/parity && PARITY_TARGET=node pnpm exec vitest run test/thumbnails/render.test.ts && pnpm --filter @typst-editor/parity type-check && pnpm --filter @typst-editor/parity lint",
+   "spec": "Outcome: test/thumbnails/render.test.ts ports thumbnails.test.ts 'renderThumbnail' (160-346) and 'GET /api/templates/:slug/thumbnail.png' (348-377) black-box. A render is triggered by start-up seeding (each new template renders once) or by rerender(slug) = PATCH /api/projects/<id> {isTemplate:false} then {isTemplate:true} as the owner, both 200 (showing a template renders at once: projects.ts:255-258). Log text is never asserted (UNIT_ONLY).\nHarness only (D-003): '../../src/server.js', '../../src/db.js', '../../src/auth.js', '../../src/http.js', '../../src/fake-typst.js'. afterAll: db.close(), await stopAll(), rmSync(T). Strict TS, no any, no new deps, touch only your file.\nLocal helpers: sleep; waitFor(fn, timeoutMs, label) (poll every 100 ms, throw Error('timed out: '+label)). Fake Typst log (line format proposed by K3): each argvLog line is JSON {pid:number, cwd:string, args:string[], env:Record<'TYPST_PACKAGE_PATH'|'TYPST_PACKAGE_CACHE_PATH'|'HTTPS_PROXY'|'HTTP_PROXY'|'ALL_PROXY'|'NO_PROXY'|'https_proxy'|'http_proxy'|'all_proxy'|'no_proxy', string|null>, packagePathEntries:string[]|null}; readCalls(L) ([] if missing); callsFor(slug) = calls with args.length >= 14 and realpathOr(args[2]) === realpathSync(projectDir(server, idOf(slug))) (realpathOr: raw string if realpathSync throws); useTypst(src): copyFileSync(src, CUR+'.tmp'); chmodSync(CUR+'.tmp', 0o755); renameSync(CUR+'.tmp', CUR).\nSetup (beforeAll): T = mkdtempSync(join(tmpdir(),'parity-k3-')); L = join(T,'calls.log'); png = writeFakeTypst(join(T,'b-png'), {kind:'png'}, {argvLog:L}); fail = writeFakeTypst(join(T,'b-fail'), {kind:'fail', stderr:'error: unknown variable: oops'}, {argvLog:L}); over = writeFakeTypst(join(T,'b-over'), {kind:'oversize', bytes: 2*1024*1024+1}, {argvLog:L}); exact = writeFakeTypst(join(T,'b-exact'), {kind:'oversize', bytes: 2*1024*1024}, {argvLog:L}); hang = writeFakeTypst(join(T,'b-hang'), {kind:'hang'}, {argvLog:L}); CUR = join(T,'typst'); useTypst(png); FONTS = join(T,'fonts') (mkdir). TD = join(T,'templates') with folders (template.json = JSON {name:<slug>, category:'legal', description:'', order:<n>, updated:'2026-12'} plus mainFile where given): args-tpl (order 1, mainFile 'doc/main.typ'; doc/main.typ '= Hi\\n', lib.typ ''); pkg-main (2; main.typ '#import \"@preview/x:0.1.0\": *\\n= Hi\\n'); pkg-sub (3; main.typ '#include \"parts/body.typ\"\\n', parts/body.typ '#import \"@preview/x:0.1.0\": thing\\n'); big-scan (4; main.typ '= Hi\\n', big.typ '// '+'x'.repeat(1024*1024)+'\\n#import \"@preview/x:0.1.0\": *\\n', notes.txt '#import \"@preview/x:0.1.0\"\\n'); swap-tpl (5; main.typ '= Swap\\n'). server = startServer({env:{TEMPLATES_DIR:TD, TYPST_BIN:CUR, TYPST_FONT_DIR:FONTS, THUMBNAIL_TIMEOUT_MS:'3000', NO_PROXY:'*', no_proxy:'*'}}); waitFor(GET /api/templates/<s>/thumbnail.png is 200, 15000) for s of args-tpl, big-scan, swap-tpl; sleep(1000). idOf(slug) = SELECT id FROM projects WHERE template_slug=?; cookie = authCookie(owner_id of swap-tpl) (the seeded templates' owner, the system user). THUMBS = join(server.dataDir,'thumbnails'); regularFiles() = sorted names of regular files (lstatSync().isFile()) in THUMBS, [] if THUMBS is missing. PNG_SIG = [0x89,0x50,0x4e,0x47,0x0d,0x0a,0x1a,0x0a]. GONE = {error:'This template is no longer available'}; MISSING = {error:'Thumbnail not found'}. waitNewCall(slug, n0) = waitFor(callsFor(slug).length === n0+1, 10000).\ndescribe 'renderThumbnail' (keep this order):\n1. 'renders with the expected arguments and caches the PNG': callsFor('args-tpl') has exactly 1 call c; realpath(c.cwd) === realpath of the project dir; c.args toEqual ['compile','--root',c.args[2],'--font-path',c.args[4],'--ignore-system-fonts','--format','png','--pages','1','--ppi','50','doc/main.typ',c.args[13]]; realpath(c.args[2]) === realpath of the project dir; realpath(c.args[4]) === realpathSync(FONTS); tmp = c.args[13]: realpathSync(dirname(tmp)) === realpathSync(THUMBS), basename(tmp) !== 'args-tpl.png' and matches /^\\..+\\.tmp\\.png$/ (thumbnails.ts:157); GET /api/templates/args-tpl/thumbnail.png -> 200, content-type 'image/png', cache-control 'public, max-age=300', body equals readFileSync(join(THUMBS,'args-tpl.png')) and starts with PNG_SIG; no name in regularFiles() ends with '.tmp.png'.\n2. 'renders each new template once at start-up': callsFor of args-tpl, big-scan and swap-tpl each has length 1.\n3. 'blocks Typst package loading: both package paths point at one existing, empty directory': mkdir -p join(THUMBS,'.typst-packages','preview','x','0.1.0') and write lib.typ '#let x = 1' in it; n0 = callsFor('swap-tpl').length; rerender('swap-tpl'); waitNewCall; the newest call's env.TYPST_PACKAGE_PATH is a non-empty string, env.TYPST_PACKAGE_CACHE_PATH === env.TYPST_PACKAGE_PATH, packagePathEntries toEqual [] (thumbnails.ts:25-29,78-98).\n4. 'denies the child network access through proxy variables': the args-tpl call (the server's own env had NO_PROXY='*' and no_proxy='*'): env.HTTPS_PROXY, HTTP_PROXY, ALL_PROXY, https_proxy, http_proxy, all_proxy all === 'http://127.0.0.1:9'; env.NO_PROXY === '' and env.no_proxy === ''.\n5/6. for [where, slug] of [['main.typ','pkg-main'], ['an included .typ in a subfolder','pkg-sub']], it('a package import in '+where+' fails the render without running the compiler'): callsFor(slug) toEqual []; GET thumbnail -> 404 toEqual MISSING; write join(THUMBS, slug+'.png') = 'previous png'; rerender(slug); sleep(1500); callsFor(slug) toEqual []; GET -> 200 and text 'previous png'.\n7. 'does not scan .typ files over 1 MB or other file types': callsFor('big-scan') length 1; GET big-scan thumbnail -> 200.\n8. 'returns false when the compiler exits non-zero, keeping the previous PNG': useTypst(fail); write swap-tpl.png = 'previous png'; before = regularFiles(); n0; rerender; waitNewCall; sleep(1000); GET -> 200 text 'previous png'; regularFiles() toEqual before.\n9. 'rejects an output over MAX_THUMBNAIL_BYTES (2 MiB), keeping the previous PNG': same as 8 with useTypst(over).\n10. 'accepts an output of exactly MAX_THUMBNAIL_BYTES': useTypst(exact); rerender; waitFor(GET swap-tpl thumbnail body length === 2097152, 10000).\n11. 'kills the compiler after THUMBNAIL_TIMEOUT_MS even when it ignores SIGTERM, keeping the previous PNG': useTypst(hang) (the hang fake ignores SIGTERM); write swap-tpl.png = 'previous png'; before = regularFiles(); n0; rerender; waitNewCall; pid = newest call pid; sleep(500); process.kill(pid, 0) does not throw; waitFor(() => { try { process.kill(pid, 0); return false; } catch { return true; } }, 12000, 'killed'); GET -> text 'previous png'; regularFiles() toEqual before. The queue is not stuck: useTypst(png); rerender; waitFor(GET body starts with PNG_SIG, 10000).\n12. 'returns false and leaves no file when the binary is missing': rmSync(CUR); rmSync(join(THUMBS,'swap-tpl.png'), {force:true}); n0 = readCalls(L).length; rerender; sleep(2000); GET -> 404 toEqual MISSING; readCalls(L).length === n0; regularFiles() has no 'swap-tpl.png' and nothing ending '.tmp.png'; GET /api/health -> 200. Then useTypst(png).\ndescribe 'GET /api/templates/:slug/thumbnail.png':\n13. 'thumbnail route: 200 image/png when cached, 404 otherwise': owner = owner_id of swap-tpl; createProject(server, db, owner, {'main.typ':'= R'}, {isTemplate:true, templateSlug:'route-thumb', templateCategory:'legal'}) (inserted after start, so never rendered); GET -> 404 toEqual MISSING; mkdir -p THUMBS; write route-thumb.png = Buffer.from([0x89,0x50,0x4e,0x47,0x0d,0x0a,0x1a,0x0a,0x00,0xff]); GET -> 200, content-type 'image/png', cache-control 'public, max-age=300', body equals those bytes.\n14. 'is 404 for unknown, hidden and invalid slugs, even with a PNG on disk': createProject(..., {isTemplate:false, templateSlug:'hidden-thumb', templateCategory:'legal'}); write hidden-thumb.png and orphan.png ('png') in THUMBS; for slug of ['hidden-thumb','orphan','legal','Bad'] -> 404 toEqual GONE; GET /api/templates/..%2Fthumbnails%2Forphan/thumbnail.png (raw) -> 404.\nOut of scope: start-up rules and the default font dir (K3-10); edit-triggered renders (K3-11)."
+  },
+  {
+   "id": "K3-10",
+   "title": "Thumbnails: start-up renders, registration of DB templates, temp-file cleanup, defaults",
+   "kind": "check",
+   "tier": "std",
+   "risk": "normal",
+   "owns": [
+    "tests/parity/test/thumbnails/startup.test.ts"
+   ],
+   "reads": [
+    "apps/server/test/thumbnails.test.ts",
+    "apps/server/src/lib/thumbnails.ts",
+    "apps/server/src/index.ts",
+    "tests/parity/src/fake-typst.ts",
+    "tests/parity/src/server.ts",
+    "tests/parity/src/target.ts"
+   ],
+   "decisions": [
+    "D-001",
+    "D-002",
+    "D-003",
+    "D-004",
+    "D-005"
+   ],
+   "depends_on": [
+    "K0-01",
+    "K0-02"
+   ],
+   "acceptance": "cd tests/parity && PARITY_TARGET=node pnpm exec vitest run test/thumbnails/startup.test.ts && pnpm --filter @typst-editor/parity type-check && pnpm --filter @typst-editor/parity lint",
+   "spec": "Outcome: test/thumbnails/startup.test.ts ports thumbnails.test.ts 'startup' (448-501, without the timer-count halves: K3-11) and the start-up forms of 'defaults the font directory to ../web/public/fonts/typst' (195-200) and 'returns false and leaves no file when the binary is missing' (202-213). Start-up behaviour: index.ts:12-25, thumbnails.ts:232-260.\nHarness only (D-003): '../../src/server.js', '../../src/db.js', '../../src/http.js', '../../src/fake-typst.js', '../../src/target.js'. Close Dbs before stopping servers. afterAll: close Dbs, await stopAll(), rmSync(T). Strict TS, no any, no new deps, touch only your file.\nLocal helpers: sleep(ms); waitFor(fn, timeoutMs, label) polls fn (sync or async) every 100 ms until truthy, else throws Error('timed out: '+label). Fake Typst log (line format proposed by K3): each argvLog line is JSON {pid:number, cwd:string, args:string[], env:Record<'TYPST_PACKAGE_PATH'|'TYPST_PACKAGE_CACHE_PATH'|'HTTPS_PROXY'|'HTTP_PROXY'|'ALL_PROXY'|'NO_PROXY'|'https_proxy'|'http_proxy'|'all_proxy'|'no_proxy', string|null>, packagePathEntries:string[]|null}; interface FakeTypstCall; readCalls(log): FakeTypstCall[] ([] if the file is missing); callsFor(s, log, projectId) = readCalls(log).filter(c => c.args.length >= 14 && realpathOr(c.args[2]) === realpathSync(projectDir(s, projectId))), realpathOr returning the raw string when realpathSync throws; regularFiles(dir) = sorted names of regular files (lstatSync().isFile()) in dir, [] if dir is missing. T = mkdtempSync(join(tmpdir(),'parity-k3-')). tdir(name, entries) writes a templates dir join(T,name) where entries maps slug -> {manifest, files}; manifests are JSON.stringify'd to template.json.\n1. 'seeding renders new templates' thumbnails': L1; png1 = writeFakeTypst(join(T,'b1'), {kind:'png'}, {argvLog:L1}); TD = alpha-doc {name:'Alpha', category:'accounting', description:'', order:1, updated:'2026-12'} + main.typ '= Alpha\\n', beta-doc {name:'Beta', category:'legal', description:'', order:2, mainFile:'doc.typ', updated:'2026-12'} + doc.typ '= Beta\\n'; s = startServer({env:{TEMPLATES_DIR:TD, TYPST_BIN:png1}}); waitFor both thumbnails 200 (15000 each); sleep(1000); callsFor each slug's project has exactly 1 call; beta's call args[12] === 'doc.typ'.\n2. 'startThumbnails renders only the missing PNGs of visible templates already in the DB': s1 = startServer(); db1; o = createUser(db1,'Owner'); with files {'main.typ':'= x\\n'} and templateCategory 'legal': cached = createProject(s1, db1, o, files, {isTemplate:true, templateSlug:'cached-tpl'}); missing = ({isTemplate:true, templateSlug:'missing-tpl'}); hidden = ({isTemplate:false, templateSlug:'hidden-tpl'}); bad = ({isTemplate:true, templateSlug:'Bad_Slug'}); plain = createProject(s1, db1, o, files). TH = join(s1.dataDir,'thumbnails') (mkdir -p): cached-tpl.png 'cached', .old-doc.abcd1234.tmp.png 'partial', kept.png 'kept', notes.tmp.png 'kept too'. db1.close(); await s1.stop(). L2; png2 = writeFakeTypst(join(T,'b2'), {kind:'png'}, {argvLog:L2}); s2 = startServer({dataDir: s1.dataDir, env:{TYPST_BIN: png2}}); db2; waitFor(GET /api/templates/missing-tpl/thumbnail.png is 200, 15000); sleep(1500); readCalls(L2) has exactly 1 call and callsFor(s2, L2, missing) has 1; cached-tpl.png still 'cached'; hidden-tpl.png does not exist and GET /api/templates/hidden-tpl/thumbnail.png -> 404.\n3. 'startThumbnails removes temp files left by an interrupted render' (same s2): waitFor(!existsSync(join(TH,'.old-doc.abcd1234.tmp.png')), 5000); kept.png === 'kept' and notes.tmp.png === 'kept too' (only names matching /^\\..*\\.tmp\\.png$/ are removed: thumbnails.ts:37).\n4. 'defaults the font directory to ../web/public/fonts/typst (relative to the working directory)': L4; png4 = writeFakeTypst(join(T,'b4'), {kind:'png'}, {argvLog:L4}); TD4 = font-tpl {name:'Font', category:'legal', description:'', order:1, updated:'2026-12'} + main.typ '= F\\n'; s4 = startServer({env:{TEMPLATES_DIR:TD4, TYPST_BIN:png4, TYPST_FONT_DIR: undefined}}); waitFor(readCalls(L4).length === 1, 15000); arg = that call's args[4]; cwd = TARGET === 'node' ? join(REPO_ROOT,'apps/server') : join(REPO_ROOT,'rust-server') (the D-003 spawn working directories); isAbsolute(arg) is true and arg === resolve(realpathSync(cwd), '../web/public/fonts/typst').\n5. 'a missing Typst binary does not stop start-up and leaves no file': TD5 = miss-tpl (as font-tpl); s5 = startServer({env:{TEMPLATES_DIR:TD5, TYPST_BIN: join(T,'no-such-typst')}}) becomes ready; sleep(1500); GET /api/templates/miss-tpl/thumbnail.png -> 404 toEqual {error:'Thumbnail not found'}; regularFiles(join(s5.dataDir,'thumbnails')) toEqual []; GET /api/templates lists slug 'miss-tpl'."
+  },
+  {
+   "id": "K3-11",
+   "title": "Thumbnails: debounced re-render after edits, main-file change and GitHub pull",
+   "kind": "check",
+   "tier": "std",
+   "risk": "high",
+   "owns": [
+    "tests/parity/test/thumbnails/refresh.test.ts"
+   ],
+   "reads": [
+    "apps/server/test/thumbnails.test.ts",
+    "apps/server/test/template-toggle.test.ts",
+    "apps/server/src/lib/thumbnails.ts",
+    "apps/server/src/routes/projects.ts",
+    "apps/server/src/routes/github.ts",
+    "tests/parity/src/github-mock.ts",
+    "tests/parity/src/fake-typst.ts"
+   ],
+   "decisions": [
+    "D-001",
+    "D-002",
+    "D-003",
+    "D-004",
+    "D-005"
+   ],
+   "depends_on": [
+    "K0-01",
+    "K0-02"
+   ],
+   "acceptance": "cd tests/parity && PARITY_TARGET=node pnpm exec vitest run test/thumbnails/refresh.test.ts && pnpm --filter @typst-editor/parity type-check && pnpm --filter @typst-editor/parity lint",
+   "spec": "PRECONDITION: needs the THUMBNAIL_DEBOUNCE_MS hook proposed by K3 (Node default 30000 ms, the delay of notifyProjectChanged's scheduleThumbnail: thumbnails.ts:207-230); the root adds its D-number and its Node hook leaf to depends_on before dispatch.\nOutcome: test/thumbnails/refresh.test.ts ports thumbnails.test.ts 'scheduling' (379-446), the registration halves of 'startup' (449-465, 485-488) and template-toggle.test.ts 'PATCH /api/projects/:projectId mainFile' (164-180), and characterises the other change triggers (projects.ts:394, 469, 515; github.ts:383).\nHarness only (D-003): '../../src/server.js', '../../src/db.js', '../../src/auth.js', '../../src/http.js', '../../src/fake-typst.js', '../../src/github-mock.js'. afterAll: close Dbs, await stopAll(), await mock.close(), rmSync(T). Strict TS, no any, no new deps, touch only your file.\nLocal helpers: sleep(ms); waitFor(fn, timeoutMs, label) polls fn (sync or async) every 100 ms until truthy, else throws Error('timed out: '+label). Fake Typst log (line format proposed by K3): each argvLog line is JSON {pid:number, cwd:string, args:string[], env:Record<'TYPST_PACKAGE_PATH'|'TYPST_PACKAGE_CACHE_PATH'|'HTTPS_PROXY'|'HTTP_PROXY'|'ALL_PROXY'|'NO_PROXY'|'https_proxy'|'http_proxy'|'all_proxy'|'no_proxy', string|null>, packagePathEntries:string[]|null}; interface FakeTypstCall; readCalls(log): FakeTypstCall[] ([] if the file is missing); callsFor(s, log, projectId) = readCalls(log).filter(c => c.args.length >= 14 && realpathOr(c.args[2]) === realpathSync(projectDir(s, projectId))), realpathOr returning the raw string when realpathSync throws; regularFiles(dir) = sorted names of regular files (lstatSync().isFile()) in dir, [] if dir is missing.\nSetup (beforeAll): T; L = join(T,'calls.log'); png = writeFakeTypst(join(T,'b'), {kind:'png'}, {argvLog:L}); mock = await startGithubMock() with the handlers of test 9; TD with ref-a, ref-b, ref-gh: template.json {name:'Ref A'|'Ref B'|'Ref GH', category:'legal', description:'', order:1|2|3, updated:'2026-12'}, main.typ '= Ref\\n', alt.typ '= Alt\\n'. server = startServer({env:{TEMPLATES_DIR:TD, TYPST_BIN:png, THUMBNAIL_DEBOUNCE_MS:'1500', GITHUB_API_URL: mock.apiUrl, GITHUB_OAUTH_URL: mock.oauthUrl}}); wait for the three thumbnails (200, 15000 each); sleep(1000). id(slug) from SELECT id FROM projects WHERE template_slug=?; owner = owner_id of ref-a (the system user); cookie = authCookie(owner). calls(s, log, projId) = callsFor(s, log, projId).length.\nexpectRender(s, log, projId, change): n0 = calls(s, log, projId); await change(); sleep(300); calls === n0 (debounced, not immediate); waitFor(calls === n0+1, 10000); sleep(2500); calls === n0+1 (one render). expectNoRender(s, log, projId, change): n0; await change(); sleep(4000); calls === n0. Each change asserts its own status. Tests 1-9 pass (server, L); test 10 passes (s2, L2).\ndescribe 'scheduling':\n1. 're-renders a template after its owner saves a file through the API': expectRender(ref-a, PUT /api/projects/<id>/files/main.typ json {content:'= Changed'} -> 200).\n2. 'scheduleThumbnail coalesces repeated calls into one render': expectRender(ref-a, three PUTs of main.typ back to back with '= 1', '= 2', '= 3', each 200).\n3. 'debounces each slug separately': n0a, n0b; PUT main.typ on ref-a then ref-b (200 each); waitFor both +1 (10000); sleep(2500); each exactly +1.\n4. 'notifyProjectChanged ignores non-template projects': plain = createProject(server, db, owner, {'main.typ':'= P'}); expectNoRender(plain, PUT main.typ -> 200).\n5. 'creating and deleting a file also re-renders a template': expectRender(ref-b, POST /api/projects/<id>/files json {path:'extra.typ', content:'x'} -> 201); expectRender(ref-b, DELETE /api/projects/<id>/files/extra.typ -> 200).\n6. 'a hidden template is not re-rendered after an edit': PATCH ref-b {isTemplate:false} -> 200; expectNoRender(ref-b, PUT main.typ -> 200); n0; PATCH {isTemplate:true} -> 200; waitFor(calls === n0+1, 3000) (immediate, no debounce).\ndescribe 'PATCH /api/projects/:projectId mainFile':\n7. 'refreshes the thumbnail when a template's main file changes': expectRender(ref-a, PATCH {mainFile:'alt.typ'} -> 200); the newest ref-a call has args[12] === 'alt.typ'; SELECT main_file -> 'alt.typ'.\n8. 'does not notify when only the name changes': expectNoRender(ref-a, PATCH {name:'Renamed again'} -> 200).\ndescribe 'GitHub pull':\n9. 'a GitHub pull re-renders the template': UPDATE projects SET github_repo_full_name='parity-owner/parity-repo', github_branch='main' WHERE id=id('ref-gh'); UPDATE users SET github_access_token='gho_parity' WHERE id=owner. Mock handlers (the regexes match the request path, which carries the /api prefix; the ref may arrive as heads/main or heads%2Fmain): GET /\\/repos\\/parity-owner\\/parity-repo\\/git\\/ref\\/heads(\\/|%2F)main$/i -> json {ref:'refs/heads/main', object:{sha:'c0ffee01', type:'commit'}}; GET /\\/repos\\/parity-owner\\/parity-repo\\/git\\/trees\\/c0ffee01$/ -> {sha:'c0ffee01', truncated:false, tree:[{path:'main.typ', mode:'100644', type:'blob', sha:'b10b01', size:9}]}; GET /\\/repos\\/parity-owner\\/parity-repo\\/git\\/blobs\\/b10b01$/ -> {sha:'b10b01', encoding:'base64', content: Buffer.from('= Pulled\\n').toString('base64'), size:9}. expectRender(ref-gh, POST /api/github/projects/<id>/github/pull with cookie -> 200 toEqual {ok:true, commitSha:'c0ffee01', fileCount:1}); ref-gh's main.typ on disk === '= Pulled\\n'.\ndescribe 'startup':\n10. 'templates already in the DB at start-up are registered: an edit re-renders them': s1 = startServer(); db1; o = createUser(db1,'Owner'); vis = createProject(s1, db1, o, {'main.typ':'= V'}, {isTemplate:true, templateSlug:'db-visible', templateCategory:'legal'}); hid = same with isTemplate:false, slug 'db-hidden'; write join(s1.dataDir,'thumbnails','db-visible.png') = 'cached' (mkdir -p) so start-up does not render it; close db1; await s1.stop(); L2; png2 with argvLog L2; s2 = startServer({dataDir: s1.dataDir, env:{TYPST_BIN: png2, THUMBNAIL_DEBOUNCE_MS:'1500'}}); db2; sleep(1500); readCalls(L2) toEqual []; with s2/L2 and authCookie(o): expectRender(vis, PUT main.typ -> 200); expectNoRender(hid, PUT main.typ -> 200).\nOut of scope: WebSocket saves (yjs-server.ts:278) - ws wave; auto-pull (same trigger, not pinned)."
+  },
+  {
+   "id": "K3-12",
+   "title": "Serving: page metadata injected into index.html for /, /templates, categories and templates",
+   "kind": "check",
+   "tier": "std",
+   "risk": "normal",
+   "owns": [
+    "tests/parity/test/serving/page-meta.test.ts"
+   ],
+   "reads": [
+    "apps/server/test/html-meta.test.ts",
+    "apps/server/src/lib/html-meta.ts",
+    "apps/server/src/app.ts",
+    "tests/parity/src/server.ts",
+    "tests/parity/src/db.ts"
+   ],
+   "decisions": [
+    "D-001",
+    "D-002",
+    "D-003",
+    "D-004",
+    "D-005"
+   ],
+   "depends_on": [
+    "K0-01",
+    "K0-02"
+   ],
+   "acceptance": "cd tests/parity && PARITY_TARGET=node pnpm exec vitest run test/serving/page-meta.test.ts && pnpm --filter @typst-editor/parity type-check && pnpm --filter @typst-editor/parity lint",
+   "spec": "Outcome: test/serving/page-meta.test.ts ports apps/server/test/html-meta.test.ts black-box through production servers (startServer({production:true, env:{WEB_DIST: <dir>}})) whose WEB_DIST holds an index.html the test writes. Behaviour: app.ts:73-118 (pageMetaHandler on GET /, /templates, /templates/*; index.html read once and cached; any failure falls through to the static files and the SPA fallback) and html-meta.ts (metaForPath, injectMeta).\nHarness only (D-003): '../../src/server.js', '../../src/db.js', '../../src/http.js'. afterAll: close Dbs, await stopAll(), rmSync(T). Strict TS, no any, no new deps, touch only your file.\nConstants: SITE separator is ' \\u00b7 ' (middle dot). INDEX_HTML = the exact template literal of html-meta.test.ts lines 18-31. GALLERY = {title:'Business document templates for India \\u00b7 Typst Editor', description:'GST invoices, NDAs, offer letters and policies for Indian businesses. Edit in your browser and download the PDF. No account needed.'}. ACCOUNTING = {title:'Accounting templates \\u00b7 Typst Editor', description:'GST tax invoices, quotations, receipts and expense claims for Indian businesses. Edit in your browser and download the PDF. No account needed.'}; LEGAL = {title:'Legal templates \\u00b7 Typst Editor', description:'NDAs, consultancy agreements, offer letters, privacy policies and terms of use for Indian businesses. Edit in your browser and download the PDF. No account needed.'}; INTERNAL = {title:'Internal templates \\u00b7 Typst Editor', description:'Employee handbooks, onboarding checklists, meeting minutes, SOPs and leave policies. Edit in your browser and download the PDF. No account needed.'}. NDA = {title:'Mutual NDA template \\u00b7 Typst Editor', description:'A two-way non-disclosure agreement under Indian law.'}. esc(s) replaces & < > \" with &amp; &lt; &gt; &quot; in that order. expected(meta, html = INDEX_HTML): title = '<title>'+esc(meta.title)+'</title>'; desc = '<meta name=\"description\" content=\"'+esc(meta.description)+'\" />'; w = html.replace(/<title>[\\s\\S]*?<\\/title>/i, () => title); return /<meta\\s+name=[\"']description[\"'][^>]*>/i.test(w) ? w.replace(that regex, () => desc) : w.replace(/<\\/head>/i, () => '  '+desc+'\\n  </head>') (the injectMeta algorithm, html-meta.ts:87-97). page(s, path) = request(s,'GET',path); html assertions also check status 200 and content-type matching /^text\\/html/i.\nServers (T = mkdtempSync(join(tmpdir(),'parity-k3-')); web(name, files) writes a dir under T and returns it): S = WEB_DIST web('main', {index.html: INDEX_HTML, 'assets/app.js': \"console.log('app');\"}); after start, owner = createUser(db,'Template owner') and rows via createProject(S, db, owner, undefined, {...}): {name:'Mutual NDA', isTemplate:true, templateSlug:'mutual-nda', templateCategory:'legal', templateDescription:'A two-way non-disclosure agreement under Indian law.', templateOrder:1, templateUpdated:'2026-12'}; {name:'Hidden one', isTemplate:false, templateSlug:'hidden-one', templateCategory:'internal', templateDescription:'Not in the gallery.', templateOrder:2}; {name:'Tom & Jerry\\'s <b>\"best\"</b>', isTemplate:true, templateSlug:'tricky-name', templateCategory:'accounting', templateDescription:'Quotes \" and <tags> & $& too', templateOrder:3}; {name:'Empty desc', isTemplate:true, templateSlug:'empty-desc', templateCategory:'accounting', templateDescription:'', templateOrder:4}. S_DESC: index.html = INDEX_HTML with '    <meta name=\"description\" content=\"Old words\" />\\n' inserted right after the '<title>Typst Editor</title>\\n' line. S_NOTITLE: index.html '<html><head></head><body></body></html>'. S_NOHEAD: '<title>X</title><body></body>'. S_CACHE: index.html INDEX_HTML. S_NOINDEX: WEB_DIST with only assets/app.js.\ndescribe 'metaForPath':\n1. 'gives the gallery title for / and /templates': for p of ['/','/templates','/templates/','/?ref=x','/templates?q=1'] on S: text === expected(GALLERY).\n2. 'gives a category title for each category': '/templates/accounting' -> expected(ACCOUNTING); '/templates/legal' and '/templates/legal?x=1' -> expected(LEGAL); '/templates/internal/' -> expected(INTERNAL).\n3. 'gives a visible template its name and description': '/templates/mutual-nda', '/templates/mutual-nda/', '/templates/mutual-nda?utm=1' -> expected(NDA); '/templates/empty-desc' -> expected({title:'Empty desc template \\u00b7 Typst Editor', description: GALLERY.description}) (html-meta.ts:66).\n4. 'returns null for unknown or hidden templates and other paths': for p of ['/templates/no-such-template','/templates/hidden-one','/templates/Not_A_Slug','/templates/MUTUAL-NDA','/templates/mutual-nda/extra','/project/abc','/login','/templatesx']: 200 and text === INDEX_HTML (unchanged, via the SPA fallback); GET /api/templates -> 200, content-type /^application\\/json/, json has a templates array.\ndescribe 'injectMeta':\n5. 'replaces the title and adds a description': GET / on S: text contains '<title>'+GALLERY.title+'</title>', not '<title>Typst Editor</title>'; exactly one match of /<meta name=\"description\" content=\"[^\"]*\" \\/>/g; indexOf('name=\"description\"') < indexOf('</head>').\n6. 'replaces an existing description instead of adding a second': GET / on S_DESC: text === expected(GALLERY, its index.html); exactly one 'name=\"description\"'; contains 'content=\"'+GALLERY.description+'\"'.\n7. 'escapes &, <, > and quotes, and does not expand $ patterns': GET /templates/tricky-name on S: contains '<title>Tom &amp; Jerry\\'s &lt;b&gt;&quot;best&quot;&lt;/b&gt; template \\u00b7 Typst Editor</title>' and 'content=\"Quotes &quot; and &lt;tags&gt; &amp; $&amp; too\"'; not '<b>\"best\"</b>'.\n8. 'leaves HTML without a <title> or </head> unchanged': GET / on S_NOTITLE -> 200, text === '<html><head></head><body></body></html>'; on S_NOHEAD -> 200, text === '<title>X</title><body></body>'.\ndescribe 'pageMetaHandler':\n9. 'falls through for paths without metadata': '/templates/a/b' on S -> text === INDEX_HTML.\n10. 'reads index.html once and caches it': GET / on S_CACHE contains GALLERY.title; overwrite its index.html with '<html><head><title>Changed</title></head></html>'; GET /templates on S_CACHE contains '<div id=\"root\"></div>' and GALLERY.title.\n11. 'falls through instead of failing when index.html cannot be read': S_NOINDEX: GET / -> 404; GET /templates -> 404; GET /api/health -> 200 toEqual {ok:true}.\ndescribe 'setupStaticServing' (on S):\n12. 'keeps static files, the SPA fallback and the API working': GET /assets/app.js -> 200 text \"console.log('app');\"; GET /project/abc -> 200, text === INDEX_HTML (no 'name=\"description\"'); GET /api/health -> {ok:true}.\n13. 'serves the plain index.html when the page metadata lookup fails' (run LAST in the file): db.exec('ALTER TABLE projects RENAME TO projects_parity_renamed'); try { GET /templates/mutual-nda -> 200 and text === INDEX_HTML; GET / -> expected(GALLERY) (needs no DB) } finally { db.exec('ALTER TABLE projects_parity_renamed RENAME TO projects') }; then GET /templates/mutual-nda -> expected(NDA) again."
+  },
+  {
+   "id": "K3-13",
+   "title": "Serving: WEB_DIST static files, SPA fallback, traversal, dev mode, no fallback for /api and /ws",
+   "kind": "check",
+   "tier": "std",
+   "risk": "normal",
+   "owns": [
+    "tests/parity/test/serving/static.test.ts"
+   ],
+   "reads": [
+    "apps/server/src/app.ts",
+    "apps/server/src/index.ts",
+    "apps/server/test/html-meta.test.ts",
+    "tests/parity/src/server.ts",
+    "tests/parity/src/http.ts",
+    "tests/parity/src/target.ts"
+   ],
+   "decisions": [
+    "D-001",
+    "D-002",
+    "D-003",
+    "D-004",
+    "D-005"
+   ],
+   "depends_on": [
+    "K0-01",
+    "K0-02"
+   ],
+   "acceptance": "cd tests/parity && PARITY_TARGET=node pnpm exec vitest run test/serving/static.test.ts && pnpm --filter @typst-editor/parity type-check && pnpm --filter @typst-editor/parity lint",
+   "spec": "Outcome: test/serving/static.test.ts characterises serving WEB_DIST (no Node test besides html-meta.test.ts 227-277): app.ts:103-118 (production only: serveStatic({root: WEB_DIST}) for every path, then GET * -> WEB_DIST/index.html) and index.ts:30-34 (the /ws route is registered first).\nHarness only (D-003): '../../src/server.js', '../../src/http.js', '../../src/target.js'. afterAll: await stopAll(), rmSync(T). Strict TS, no any, no new deps, touch only your file.\nSetup: T = mkdtempSync(join(tmpdir(),'parity-k3-')); W = join(T,'web') with index.html = INDEX_HTML (the literal of html-meta.test.ts lines 18-31), assets/app.js \"console.log('app');\", assets/style.css 'body{}', assets/logo.png Buffer.from([0x89,0x50,0x4e,0x47,0x0d,0x0a,0x1a,0x0a,0x00,0xff]), assets/icon.svg '<svg xmlns=\"http://www.w3.org/2000/svg\"/>', assets/typst.wasm Buffer.from([0x00,0x61,0x73,0x6d,0x01,0x00,0x00,0x00]), fonts/typst/Font.woff2 Buffer.from('wOF2fake'); join(T,'secret.txt') = 'parity-secret' (outside W). P = startServer({production:true, env:{WEB_DIST: W}}); DEV = startServer({env:{WEB_DIST: W}}). ROOT_DIV = '<div id=\"root\"></div>'.\n1. 'serves files from WEB_DIST with their content types' (P): /assets/app.js -> 200, body equals the file, content-type /^text\\/javascript/i; /assets/style.css /^text\\/css/i; /assets/logo.png exactly 'image/png'; /assets/icon.svg /^image\\/svg\\+xml/i; /assets/typst.wasm /^application\\/wasm$/i; /fonts/typst/Font.woff2 /^font\\/woff2$/i; /index.html -> 200, /^text\\/html/i, text === INDEX_HTML. Bodies compared as bytes.\n2. 'HEAD on a static file answers 200 without a body' (P): HEAD /assets/app.js -> 200, body length 0.\n3. 'unknown GET paths outside /api and /ws get index.html (SPA fallback)' (P): for p of ['/project/abc','/project/abc/main.typ','/login','/assets/missing.js','/assets','/some/deep/path?x=1','/templatesx'] -> 200, content-type /^text\\/html/i, text === INDEX_HTML.\n4. 'non-GET requests to unknown paths are not answered with index.html' (P): POST /project/abc and PUT /login (no body) -> 404 and text does not contain ROOT_DIV; POST /api/nope -> 404, no ROOT_DIV.\n5. 'never serves files outside WEB_DIST' (P): for raw paths ['/../secret.txt','/assets/..%2f..%2fsecret.txt','/%2e%2e/secret.txt','/assets/%2e%2e/%2e%2e/secret.txt','/..%5csecret.txt'] -> status in [200, 400, 404] and text does not contain 'parity-secret'.\n6. 'the API answers JSON in production' (P): GET /api/health -> 200 toEqual {ok:true}; GET /api/templates -> 200, content-type /^application\\/json/.\n7. 'unknown /api/* GETs are never answered with index.html': it.skipIf(TARGET === 'node') with the comment '// Node bug (parity inventory): the SPA fallback app.get(\"*\") (app.ts:116) answers unknown /api/* and /ws/* GETs with index.html'. P: for p of ['/api/nope','/api','/api/','/api/templates/some-slug/unknown'] -> 404, content-type not /^text\\/html/i, text does not contain ROOT_DIV.\n8. '/ws/* GETs are never answered with index.html': same skipIf and comment. P: for p of ['/ws/yjs/abc/main.typ','/ws/other','/ws'] (plain GET, no upgrade headers) -> status >= 400 and < 500, text does not contain ROOT_DIV.\n9. 'static files are only served in production' (DEV): GET / -> 404; GET /assets/app.js -> 404; GET /project/abc -> 404; GET /api/health -> 200.\nOut of scope: page metadata (K3-12); WebSocket upgrades (ws wave)."
+  }
+ ],
+ "unit_only": [
+  {
+   "node_file": "apps/server/test/thumbnails.test.ts",
+   "test": "returns false and leaves no file when the binary is missing",
+   "why": "Black-box half ported (K3-09 test 12, K3-10 test 5); the 'logged once per process, not once per render' assertion counts console.warn calls, and log lines are not part of parity.",
+   "rust_unit_test": "thumbnails::tests::missing_binary_warns_once (two renders with a nonexistent TYPST_BIN emit the 'Typst CLI not found' warning once)"
+  },
+  {
+   "node_file": "apps/server/test/thumbnails.test.ts",
+   "test": "returns false when the compiler exits non-zero, keeping the previous PNG",
+   "why": "Black-box half ported (K3-09 test 8); the warning text (contains the slug and 'unknown variable: oops', under 600 chars) is a log line.",
+   "rust_unit_test": "thumbnails::tests::failure_reason_is_short (stderr of 5,000+ chars gives the first 3 non-empty trimmed lines joined by ' / ', cut to 300 chars plus an ellipsis; a kill gives 'timed out after N s')"
+  },
+  {
+   "node_file": "apps/server/test/thumbnails.test.ts",
+   "test": "runs the compiler with a 20 s timeout and SIGKILL",
+   "why": "The kill is ported through THUMBNAIL_TIMEOUT_MS (K3-09 test 11); the 20,000 ms default cannot be waited for in a black-box test.",
+   "rust_unit_test": "config::tests::thumbnail_timeout_defaults_to_20s (THUMBNAIL_TIMEOUT_MS unset, empty or invalid gives 20000 ms)"
+  },
+  {
+   "node_file": "apps/server/test/thumbnails.test.ts",
+   "test": "a package import in main.typ fails the render without running the compiler",
+   "why": "Behaviour ported (K3-09 tests 5-7); the scan rules (regex, size limit, file types, symlinks) and the warning text are only partly observable.",
+   "rust_unit_test": "thumbnails::tests::imports_typst_package_scan (matches \"@ns/ in any .typ file recursively; skips files over 1 MiB, non-.typ files and symlinks)"
+  },
+  {
+   "node_file": "apps/server/test/thumbnails.test.ts",
+   "test": "thumbnailFile refuses an invalid slug",
+   "why": "Slugs such as 'a/b', '../x' and '' cannot be sent as one path segment; the route half is ported (K3-09 test 14).",
+   "rust_unit_test": "thumbnails::tests::thumbnail_file_rejects_invalid_slugs (['../x','a/b','','Bad','legal'] are refused; 'gst-invoice' maps to <DATA_DIR>/thumbnails/gst-invoice.png)"
+  },
+  {
+   "node_file": "apps/server/test/templates-seed.test.ts",
+   "test": "rejects other shapes and category names",
+   "why": "'' and '../x' cannot be sent as a slug path segment; the other values are ported through the template routes (K3-01 test 6).",
+   "rust_unit_test": "templates::tests::slug_validation (the full accept and reject lists of templates-seed.test.ts:64-76)"
+  },
+  {
+   "node_file": "apps/server/test/templates-seed.test.ts",
+   "test": "reports an invalid manifest without throwing",
+   "why": "The DB effect is ported (K3-06); the returned {created, skipped, invalid} lists and the warnings are internal or log output.",
+   "rust_unit_test": "templates::seed::tests::reports_created_skipped_invalid (for the K3-06 fixture set: created alpha-doc and beta-doc; invalid lists Bad_Slug, bad-json, bad-order, bad-updated, broken-manifest, legal, no-main, no-manifest, unsafe-main; a missing dir gives invalid [dir]; a second run lists both as skipped)"
+  },
+  {
+   "node_file": "apps/server/test/templates-seed.test.ts",
+   "test": "uses the system user until the configured owner exists, then handOverTemplates moves them",
+   "why": "Ownership moves are ported (K3-07); the returned move counts (2, then 0) are only visible in a log line.",
+   "rust_unit_test": "templates::tests::hand_over_counts (first hand-over returns the number moved, the second returns 0, other users' projects untouched)"
+  }
+ ],
+ "proposed_decisions": [
+  {
+   "question": "How do black-box tests observe edit-triggered thumbnail renders, which Node debounces for a fixed 30 s (thumbnails.ts:207 scheduleThumbnail default, used by notifyProjectChanged)?",
+   "proposal": "New D-004 row THUMBNAIL_DEBOUNCE_MS (default 30000): the delay notifyProjectChanged uses; each new change for the same template restarts it. Start-up and 'show template' renders keep delay 0. Add it to the Node hook leaf (K0-02 or a K0-03) and to the Rust config. K3-11 depends on it.",
+   "why": "Without it, each re-render test waits over 30 s, beyond the 30 s testTimeout; coalescing and per-slug debounce would become UNIT_ONLY.",
+   "affects_other_subtrees": true
+  },
+  {
+   "question": "What does the fake Typst CLI write to its argvLog (K0-01 leaves the line format open)?",
+   "proposal": "One JSON line per run, appended synchronously before the behaviour acts (so a hang is logged too): {pid: process.pid, cwd: process.cwd(), args: process.argv.slice(2), env: {TYPST_PACKAGE_PATH, TYPST_PACKAGE_CACHE_PATH, HTTPS_PROXY, HTTP_PROXY, ALL_PROXY, NO_PROXY, https_proxy, http_proxy, all_proxy, no_proxy: value or null}, packagePathEntries: readdirSync(TYPST_PACKAGE_PATH) if it exists, else null}. png writes the 1x1 PNG to the last argument; oversize writes exactly `bytes` bytes there; fail writes stderr and exits 1 without output; hang ignores SIGTERM (as K0-01 says).",
+   "why": "K3-05/09/10/11 assert argv, cwd, package-dir and proxy env (how 'package fetches blocked' is observable) and use pid to prove the SIGKILL on timeout.",
+   "affects_other_subtrees": true
+  },
+  {
+   "question": "Node's SPA fallback app.get('*') (app.ts:116) answers unknown GET /api/*, /api, /ws/* and plain GET /ws/yjs/... with index.html in production (verified in-process). Is that parity?",
+   "proposal": "Record it as a Node bug in the parity inventory; Rust answers 404 (proposed body {\"error\":\"Not found\"}, not asserted) for unknown /api/* and a 4xx for /ws/* without an upgrade. K3-13 tests 7-8 are it.skipIf(TARGET === 'node') naming that row. Optionally a later Node fix leaf.",
+   "why": "The comment in app.ts says the fallback is for non-API/WS routes; an API client getting HTML 200 for a typo hides errors.",
+   "affects_other_subtrees": true
+  },
+  {
+   "question": "How do cwd-relative defaults behave in Rust (TYPST_FONT_DIR ../web/public/fonts/typst, TEMPLATES_DIR ../../templates, WEB_DIST ../web/dist)?",
+   "proposal": "Rust resolves each to an absolute path against its process cwd exactly as Node (path.resolve(process.cwd(), ...)) and passes absolute paths to typst. K3-10 test 4 pins the font dir with the D-003 spawn cwd per target. TEMPLATES_DIR's default is not tested (it points at the real templates/ only from apps/server).",
+   "why": "Typst runs with cwd = the project dir, so a relative --font-path would silently point elsewhere.",
+   "affects_other_subtrees": true
+  },
+  {
+   "question": "Are server log lines part of parity?",
+   "proposal": "No: parity tests never assert log text or counts (seed summary, thumbnail warnings, hand-over line, 'metadata lookup failed'); those Node assertions become UNIT_ONLY rows. Exception only where a Node test pins a log as the behaviour (e.g. health-log, K1's call).",
+   "why": "Keeps Rust free to log differently; several K3 Node tests spy on console.warn.",
+   "affects_other_subtrees": true
+  },
+  {
+   "question": "Who tests the GitHub-pull thumbnail trigger (github.ts:383)?",
+   "proposal": "K3-11 test 9, with inline mock handlers for getRef, getTree and getBlob (tolerant regexes: ref as heads/main or heads%2Fmain, path prefix /api). K2 reviews the handler shapes and does not duplicate the trigger check; if K2 builds shared GitHub fixtures, K3-11 may switch to them in a later check leaf.",
+   "why": "K2 owns github tests; the trigger itself is a thumbnail behaviour.",
+   "affects_other_subtrees": true
+  },
+  {
+   "question": "Who ports the auth tests that live only in templates-routes.test.ts ('POST /api/auth/guest ...' and 'register and login: cross-site safety')?",
+   "proposal": "K3-04 ports them (test/templates/cross-site.test.ts); K1 does not duplicate them. The root may move the file to test/auth/ if it prefers.",
+   "why": "No other Node test file covers these routes' cross-site refusal and shared guest quota.",
+   "affects_other_subtrees": true
+  },
+  {
+   "question": "Who owns a full DB schema snapshot (tables, columns, defaults, indexes, foreign keys, WAL)?",
+   "proposal": "K3-08 (test/templates/schema.test.ts) owns it, for fresh and upgraded databases; K1/K2 do not repeat it. Extra Rust tables or indexes are allowed; every Node column, named index and foreign key must match exactly.",
+   "why": "Drop-in replacement means each server must open the other's db.sqlite; one owner avoids two diverging snapshots.",
+   "affects_other_subtrees": true
+  },
+  {
+   "question": "Where does templates-routes 'authorizeWsConnection denies guest A on guest B's copy, and denies everyone but the owner on a template project' go?",
+   "proposal": "Deferred to the ws wave as a black-box WebSocket test (close code 1008 for guest A on B's copy; only the owner may open a template project's doc). Not UNIT_ONLY.",
+   "why": "WebSocket tests are out of scope this round.",
+   "affects_other_subtrees": true
+  },
+  {
+   "question": "What do parity tests assert for unexpected server errors (HTTP 500)?",
+   "proposal": "Status only, never the body (Node answers text 'Internal Server Error', app.ts:69-70).",
+   "why": "K3-02 test 8 forces a 500; other subtrees may too.",
+   "affects_other_subtrees": true
+  }
+ ],
+ "risks": [
+  "Rust has no templates, thumbnails, page metadata or static serving yet; every K3 check fails against Rust until those impl leaves land.",
+  "K3-11 cannot run until the THUMBNAIL_DEBOUNCE_MS hook exists in Node; if the root rejects the hook, K3-11 tests must be rewritten with per-test timeouts over 35 s or moved to UNIT_ONLY.",
+  "Timing: K3-05/09/10/11 poll for renders and use fixed quiet windows (1-4 s) to assert that no render happened; under load (3 vitest workers plus Node start-ups via tsx) this can flake. Windows are at least 2x the debounce; a flake should widen them, not drop assertions.",
+  "Node keeps template registration in memory (thumbnails.ts:40, 218-230, 249-260): templates inserted into the DB after start-up are not re-rendered on edit until a restart or a show toggle. K3 tests never rely on that either way, so Rust may register lazily; the inventory should note it.",
+  "K3-09 test 11 uses process.kill(pid, 0): a Rust server that SIGKILLs but never reaps the child leaves a zombie and fails the test (intended: it is a leak).",
+  "K3-12 test 13 renames the projects table under a running server; SQLite rewrites FK references in other tables (they come back quoted). It runs last in its file, but a Rust connection pool with long-lived prepared statements could behave differently from Node.",
+  "Many server starts: K3-06/07/12 each start 4-8 servers (several restarts), roughly 1-2 s each for Node, so these files take 15-30 s.",
+  "Rate limits are per process and cannot be reset: every guest-creating request must carry a fresh x-real-ip, and login tests must use fresh emails, or tests interfere within a file.",
+  "Node renders each new template once at start-up because seeding's delay-0 timers are replaced by startThumbnails before they fire (microtask ordering in index.ts); K3-09 test 2 and K3-10 pin 'exactly once', which Rust must match.",
+  "K3-04 duplicates K1's area (auth routes); if K1 also ports them, the root should drop one."
+ ]
+}

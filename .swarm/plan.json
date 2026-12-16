@@ -1,36 +1,1637 @@
 {
-  "goal": "Make rust-server a drop-in replacement for apps/server, proven by a black-box parity suite (tests/parity) that passes against both servers",
-  "integration_branch": "test/feat-phase-r-rust-660236",
-  "acceptance": "pnpm --filter @typst-editor/server test && pnpm --filter @typst-editor/parity test:node && pnpm -r --if-present run type-check && pnpm -r --if-present run lint",
-  "megafile_max_lines": 800,
-  "verification": "strong",
-  "frozen": ["tests/parity/src/", "tests/parity/test/"],
-  "leaves": [
-    {
-      "id": "K0-01",
-      "title": "Parity harness scaffold (tests/parity)",
-      "kind": "check",
-      "tier": "std",
-      "risk": "high",
-      "owns": ["tests/parity/", "pnpm-workspace.yaml", "pnpm-lock.yaml"],
-      "reads": [".swarm/DESIGN.md", "apps/server/test/helpers.ts", "apps/server/test/setup.ts", "apps/server/package.json", "apps/server/eslint.config.js", "apps/server/src/lib/jwt.ts", "apps/server/src/db/init.ts", "apps/server/src/lib/thumbnails.ts"],
-      "decisions": ["D-001", "D-002", "D-003", "D-004", "D-005"],
-      "depends_on": [],
-      "acceptance": "pnpm install --frozen-lockfile && pnpm --filter @typst-editor/parity type-check && pnpm --filter @typst-editor/parity lint && pnpm --filter @typst-editor/parity test:node",
-      "spec": "See .swarm/specs/K0-01.md"
-    },
-    {
-      "id": "K0-02",
-      "title": "Node test hooks (D-004) in apps/server",
-      "kind": "impl",
-      "tier": "std",
-      "risk": "normal",
-      "owns": ["apps/server/src/lib/env.ts", "apps/server/src/routes/auth.ts", "apps/server/src/routes/github.ts", "apps/server/src/lib/cleanup.ts", "apps/server/src/lib/thumbnails.ts", "apps/server/src/index.ts", "apps/server/src/app.ts", "apps/server/test/test-hooks.test.ts"],
-      "reads": [".swarm/DESIGN.md"],
-      "decisions": ["D-001", "D-004"],
-      "depends_on": [],
-      "acceptance": "pnpm --filter @typst-editor/server test && pnpm --filter @typst-editor/server type-check && pnpm --filter @typst-editor/server lint",
-      "spec": "See .swarm/specs/K0-02.md"
-    }
-  ]
+ "goal": "Make rust-server a drop-in replacement for apps/server, proven by a black-box parity suite (tests/parity) that passes against both servers",
+ "integration_branch": "test/feat-phase-r-rust-660236",
+ "acceptance": "pnpm --filter @typst-editor/server test && pnpm --filter @typst-editor/parity test:node && pnpm -r --if-present run type-check && pnpm -r --if-present run lint",
+ "megafile_max_lines": 800,
+ "verification": "strong",
+ "frozen": [
+  "tests/parity/src/",
+  "tests/parity/test/"
+ ],
+ "leaves": [
+  {
+   "id": "K0-01",
+   "title": "Parity harness scaffold (tests/parity)",
+   "kind": "check",
+   "tier": "std",
+   "risk": "high",
+   "owns": [
+    "tests/parity/",
+    "pnpm-workspace.yaml",
+    "pnpm-lock.yaml"
+   ],
+   "reads": [
+    ".swarm/DESIGN.md",
+    "apps/server/test/helpers.ts",
+    "apps/server/test/setup.ts",
+    "apps/server/package.json",
+    "apps/server/eslint.config.js",
+    "apps/server/src/lib/jwt.ts",
+    "apps/server/src/db/init.ts",
+    "apps/server/src/lib/thumbnails.ts"
+   ],
+   "decisions": [
+    "D-001",
+    "D-002",
+    "D-003",
+    "D-004",
+    "D-005"
+   ],
+   "depends_on": [],
+   "acceptance": "pnpm install --frozen-lockfile && pnpm --filter @typst-editor/parity type-check && pnpm --filter @typst-editor/parity lint && pnpm --filter @typst-editor/parity test:node",
+   "spec": "See .swarm/specs/K0-01.md"
+  },
+  {
+   "id": "K0-02",
+   "title": "Node test hooks (D-004) in apps/server",
+   "kind": "impl",
+   "tier": "std",
+   "risk": "normal",
+   "owns": [
+    "apps/server/src/lib/env.ts",
+    "apps/server/src/routes/auth.ts",
+    "apps/server/src/routes/github.ts",
+    "apps/server/src/lib/cleanup.ts",
+    "apps/server/src/lib/thumbnails.ts",
+    "apps/server/src/index.ts",
+    "apps/server/src/app.ts",
+    "apps/server/test/test-hooks.test.ts"
+   ],
+   "reads": [
+    ".swarm/DESIGN.md"
+   ],
+   "decisions": [
+    "D-001",
+    "D-004"
+   ],
+   "depends_on": [],
+   "acceptance": "pnpm --filter @typst-editor/server test && pnpm --filter @typst-editor/server type-check && pnpm --filter @typst-editor/server lint",
+   "spec": "See .swarm/specs/K0-02.md"
+  },
+  {
+   "id": "K0-03",
+   "title": "Harness additions (D-007) and self-test fixes",
+   "kind": "check",
+   "tier": "std",
+   "risk": "high",
+   "owns": [
+    "tests/parity/src/",
+    "tests/parity/vitest.config.ts",
+    "tests/parity/test/harness/harness.test.ts"
+   ],
+   "reads": [
+    ".swarm/DESIGN.md",
+    "tests/parity/src/"
+   ],
+   "decisions": [
+    "D-003",
+    "D-007"
+   ],
+   "depends_on": [
+    "K0-01"
+   ],
+   "acceptance": "pnpm --filter @typst-editor/parity type-check && pnpm --filter @typst-editor/parity lint && cd tests/parity && PARITY_TARGET=node pnpm exec vitest run test/harness/",
+   "spec": "See .swarm/specs/K0-03.md"
+  },
+  {
+   "id": "K0-04",
+   "title": "Node hook THUMBNAIL_DEBOUNCE_MS (D-008)",
+   "kind": "impl",
+   "tier": "std",
+   "risk": "normal",
+   "owns": [
+    "apps/server/src/lib/thumbnails.ts",
+    "apps/server/test/test-hooks.test.ts"
+   ],
+   "reads": [
+    "apps/server/src/lib/thumbnails.ts",
+    "apps/server/test/thumbnails.test.ts",
+    "apps/server/test/test-hooks.test.ts"
+   ],
+   "decisions": [
+    "D-004",
+    "D-008"
+   ],
+   "depends_on": [
+    "K0-02"
+   ],
+   "acceptance": "pnpm --filter @typst-editor/server test && pnpm --filter @typst-editor/server type-check && pnpm --filter @typst-editor/server lint",
+   "spec": "See .swarm/specs/K0-04.md"
+  },
+  {
+   "id": "K1-01",
+   "title": "Parity: smoke, request logging and DB schema",
+   "kind": "check",
+   "tier": "std",
+   "risk": "normal",
+   "owns": [
+    "tests/parity/test/security/smoke.test.ts"
+   ],
+   "reads": [
+    "apps/server/test/smoke.test.ts",
+    "apps/server/test/health-log.test.ts",
+    "apps/server/src/app.ts",
+    "apps/server/src/db/init.ts",
+    "tests/parity/src/"
+   ],
+   "decisions": [
+    "D-001",
+    "D-002",
+    "D-003",
+    "D-005",
+    "D-006",
+    "D-007",
+    "D-009"
+   ],
+   "depends_on": [
+    "K0-01",
+    "K0-02",
+    "K0-03"
+   ],
+   "acceptance": "cd tests/parity && PARITY_TARGET=node pnpm exec vitest run test/security/smoke.test.ts && pnpm --filter @typst-editor/parity type-check && pnpm --filter @typst-editor/parity lint",
+   "spec": "See .swarm/specs/K1-01.md"
+  },
+  {
+   "id": "K1-02",
+   "title": "Parity: request body size limit",
+   "kind": "check",
+   "tier": "std",
+   "risk": "normal",
+   "owns": [
+    "tests/parity/test/security/body-limit.test.ts"
+   ],
+   "reads": [
+    "apps/server/test/body-limit.test.ts",
+    "apps/server/src/app.ts",
+    "tests/parity/src/"
+   ],
+   "decisions": [
+    "D-001",
+    "D-002",
+    "D-003",
+    "D-005",
+    "D-007",
+    "D-009"
+   ],
+   "depends_on": [
+    "K0-01",
+    "K0-02",
+    "K0-03"
+   ],
+   "acceptance": "cd tests/parity && PARITY_TARGET=node pnpm exec vitest run test/security/body-limit.test.ts && pnpm --filter @typst-editor/parity type-check && pnpm --filter @typst-editor/parity lint",
+   "spec": "See .swarm/specs/K1-02.md"
+  },
+  {
+   "id": "K1-03",
+   "title": "Parity: JWT_SECRET start-up rules",
+   "kind": "check",
+   "tier": "std",
+   "risk": "normal",
+   "owns": [
+    "tests/parity/test/security/jwt-secret.test.ts"
+   ],
+   "reads": [
+    "apps/server/test/jwt-secret.test.ts",
+    "apps/server/src/lib/jwt.ts",
+    "tests/parity/src/"
+   ],
+   "decisions": [
+    "D-001",
+    "D-002",
+    "D-003",
+    "D-004",
+    "D-005",
+    "D-007",
+    "D-009"
+   ],
+   "depends_on": [
+    "K0-01",
+    "K0-02",
+    "K0-03"
+   ],
+   "acceptance": "cd tests/parity && PARITY_TARGET=node pnpm exec vitest run test/security/jwt-secret.test.ts && pnpm --filter @typst-editor/parity type-check && pnpm --filter @typst-editor/parity lint",
+   "spec": "See .swarm/specs/K1-03.md"
+  },
+  {
+   "id": "K1-04",
+   "title": "Parity: session token verification and format",
+   "kind": "check",
+   "tier": "std",
+   "risk": "normal",
+   "owns": [
+    "tests/parity/test/security/jwt-verify.test.ts"
+   ],
+   "reads": [
+    "apps/server/src/lib/jwt.ts",
+    "apps/server/src/middleware/auth.ts",
+    "apps/server/src/routes/auth.ts",
+    "tests/parity/src/"
+   ],
+   "decisions": [
+    "D-001",
+    "D-002",
+    "D-003",
+    "D-005",
+    "D-007",
+    "D-009"
+   ],
+   "depends_on": [
+    "K0-01",
+    "K0-02",
+    "K0-03"
+   ],
+   "acceptance": "cd tests/parity && PARITY_TARGET=node pnpm exec vitest run test/security/jwt-verify.test.ts && pnpm --filter @typst-editor/parity type-check && pnpm --filter @typst-editor/parity lint",
+   "spec": "See .swarm/specs/K1-04.md"
+  },
+  {
+   "id": "K1-05",
+   "title": "Parity: login rate limit",
+   "kind": "check",
+   "tier": "std",
+   "risk": "normal",
+   "owns": [
+    "tests/parity/test/security/rate-limit-login.test.ts"
+   ],
+   "reads": [
+    "apps/server/test/rate-limit.test.ts",
+    "apps/server/src/middleware/rate-limit.ts",
+    "tests/parity/src/"
+   ],
+   "decisions": [
+    "D-001",
+    "D-002",
+    "D-003",
+    "D-005",
+    "D-007",
+    "D-009"
+   ],
+   "depends_on": [
+    "K0-01",
+    "K0-02",
+    "K0-03"
+   ],
+   "acceptance": "cd tests/parity && PARITY_TARGET=node pnpm exec vitest run test/security/rate-limit-login.test.ts && pnpm --filter @typst-editor/parity type-check && pnpm --filter @typst-editor/parity lint",
+   "spec": "See .swarm/specs/K1-05.md"
+  },
+  {
+   "id": "K1-06",
+   "title": "Parity: IPv6 buckets, register and set-password limits",
+   "kind": "check",
+   "tier": "std",
+   "risk": "normal",
+   "owns": [
+    "tests/parity/test/security/rate-limit-other.test.ts"
+   ],
+   "reads": [
+    "apps/server/test/rate-limit.test.ts",
+    "apps/server/src/middleware/rate-limit.ts",
+    "apps/server/src/routes/auth.ts",
+    "tests/parity/src/"
+   ],
+   "decisions": [
+    "D-001",
+    "D-002",
+    "D-003",
+    "D-005",
+    "D-007",
+    "D-009"
+   ],
+   "depends_on": [
+    "K0-01",
+    "K0-02",
+    "K0-03"
+   ],
+   "acceptance": "cd tests/parity && PARITY_TARGET=node pnpm exec vitest run test/security/rate-limit-other.test.ts && pnpm --filter @typst-editor/parity type-check && pnpm --filter @typst-editor/parity lint",
+   "spec": "See .swarm/specs/K1-06.md"
+  },
+  {
+   "id": "K1-07",
+   "title": "Parity: path traversal on file routes",
+   "kind": "check",
+   "tier": "std",
+   "risk": "normal",
+   "owns": [
+    "tests/parity/test/security/routes-path.test.ts"
+   ],
+   "reads": [
+    "apps/server/test/routes-path.test.ts",
+    "apps/server/src/routes/project-read.ts",
+    "apps/server/src/lib/storage.ts",
+    "apps/server/src/app.ts",
+    "tests/parity/src/"
+   ],
+   "decisions": [
+    "D-001",
+    "D-002",
+    "D-003",
+    "D-005",
+    "D-006",
+    "D-007",
+    "D-009"
+   ],
+   "depends_on": [
+    "K0-01",
+    "K0-02",
+    "K0-03"
+   ],
+   "acceptance": "cd tests/parity && PARITY_TARGET=node pnpm exec vitest run test/security/routes-path.test.ts && pnpm --filter @typst-editor/parity type-check && pnpm --filter @typst-editor/parity lint",
+   "spec": "See .swarm/specs/K1-07.md"
+  },
+  {
+   "id": "K1-08",
+   "title": "Parity: storage path rules through the file routes",
+   "kind": "check",
+   "tier": "std",
+   "risk": "normal",
+   "owns": [
+    "tests/parity/test/security/storage.test.ts"
+   ],
+   "reads": [
+    "apps/server/test/storage.test.ts",
+    "apps/server/src/lib/storage.ts",
+    "apps/server/src/routes/projects.ts",
+    "tests/parity/src/"
+   ],
+   "decisions": [
+    "D-001",
+    "D-002",
+    "D-003",
+    "D-005",
+    "D-007",
+    "D-009"
+   ],
+   "depends_on": [
+    "K0-01",
+    "K0-02",
+    "K0-03"
+   ],
+   "acceptance": "cd tests/parity && PARITY_TARGET=node pnpm exec vitest run test/security/storage.test.ts && pnpm --filter @typst-editor/parity type-check && pnpm --filter @typst-editor/parity lint",
+   "spec": "See .swarm/specs/K1-08.md"
+  },
+  {
+   "id": "K1-09",
+   "title": "Parity: Content-Disposition on downloads",
+   "kind": "check",
+   "tier": "std",
+   "risk": "normal",
+   "owns": [
+    "tests/parity/test/security/content-disposition.test.ts"
+   ],
+   "reads": [
+    "apps/server/test/content-disposition.test.ts",
+    "apps/server/src/lib/content-disposition.ts",
+    "apps/server/src/routes/projects.ts",
+    "tests/parity/src/"
+   ],
+   "decisions": [
+    "D-001",
+    "D-002",
+    "D-003",
+    "D-005",
+    "D-007",
+    "D-009"
+   ],
+   "depends_on": [
+    "K0-01",
+    "K0-02",
+    "K0-03"
+   ],
+   "acceptance": "cd tests/parity && PARITY_TARGET=node pnpm exec vitest run test/security/content-disposition.test.ts && pnpm --filter @typst-editor/parity type-check && pnpm --filter @typst-editor/parity lint",
+   "spec": "See .swarm/specs/K1-09.md"
+  },
+  {
+   "id": "K1-10",
+   "title": "Parity: CORS headers",
+   "kind": "check",
+   "tier": "std",
+   "risk": "normal",
+   "owns": [
+    "tests/parity/test/security/cors.test.ts"
+   ],
+   "reads": [
+    "apps/server/src/app.ts",
+    "apps/server/src/middleware/same-origin.ts",
+    "tests/parity/src/"
+   ],
+   "decisions": [
+    "D-001",
+    "D-002",
+    "D-003",
+    "D-005",
+    "D-007",
+    "D-009"
+   ],
+   "depends_on": [
+    "K0-01",
+    "K0-02",
+    "K0-03"
+   ],
+   "acceptance": "cd tests/parity && PARITY_TARGET=node pnpm exec vitest run test/security/cors.test.ts && pnpm --filter @typst-editor/parity type-check && pnpm --filter @typst-editor/parity lint",
+   "spec": "See .swarm/specs/K1-10.md"
+  },
+  {
+   "id": "K1-11",
+   "title": "Parity: GitHub OAuth state and connect checks",
+   "kind": "check",
+   "tier": "std",
+   "risk": "normal",
+   "owns": [
+    "tests/parity/test/auth/oauth.test.ts"
+   ],
+   "reads": [
+    "apps/server/test/oauth.test.ts",
+    "apps/server/src/routes/auth.ts",
+    "apps/server/src/lib/jwt.ts",
+    "tests/parity/src/"
+   ],
+   "decisions": [
+    "D-001",
+    "D-002",
+    "D-003",
+    "D-004",
+    "D-005",
+    "D-007",
+    "D-009"
+   ],
+   "depends_on": [
+    "K0-01",
+    "K0-02",
+    "K0-03"
+   ],
+   "acceptance": "cd tests/parity && PARITY_TARGET=node pnpm exec vitest run test/auth/oauth.test.ts && pnpm --filter @typst-editor/parity type-check && pnpm --filter @typst-editor/parity lint",
+   "spec": "See .swarm/specs/K1-11.md"
+  },
+  {
+   "id": "K1-12",
+   "title": "Parity: GitHub OAuth callback behaviour",
+   "kind": "check",
+   "tier": "std",
+   "risk": "normal",
+   "owns": [
+    "tests/parity/test/auth/oauth-callback.test.ts"
+   ],
+   "reads": [
+    "apps/server/src/routes/auth.ts",
+    "apps/server/src/lib/jwt.ts",
+    "tests/parity/src/"
+   ],
+   "decisions": [
+    "D-001",
+    "D-002",
+    "D-003",
+    "D-004",
+    "D-005",
+    "D-007",
+    "D-009"
+   ],
+   "depends_on": [
+    "K0-01",
+    "K0-02",
+    "K0-03"
+   ],
+   "acceptance": "cd tests/parity && PARITY_TARGET=node pnpm exec vitest run test/auth/oauth-callback.test.ts && pnpm --filter @typst-editor/parity type-check && pnpm --filter @typst-editor/parity lint",
+   "spec": "See .swarm/specs/K1-12.md"
+  },
+  {
+   "id": "K1-13",
+   "title": "Parity: register, login and set-password",
+   "kind": "check",
+   "tier": "std",
+   "risk": "normal",
+   "owns": [
+    "tests/parity/test/auth/password-auth.test.ts"
+   ],
+   "reads": [
+    "apps/server/src/routes/auth.ts",
+    "apps/server/src/lib/password.ts",
+    "tests/parity/src/"
+   ],
+   "decisions": [
+    "D-001",
+    "D-002",
+    "D-003",
+    "D-005",
+    "D-007",
+    "D-009"
+   ],
+   "depends_on": [
+    "K0-01",
+    "K0-02",
+    "K0-03"
+   ],
+   "acceptance": "cd tests/parity && PARITY_TARGET=node pnpm exec vitest run test/auth/password-auth.test.ts && pnpm --filter @typst-editor/parity type-check && pnpm --filter @typst-editor/parity lint",
+   "spec": "See .swarm/specs/K1-13.md"
+  },
+  {
+   "id": "K1-14",
+   "title": "Parity: /me, /logout, /dev-login and production cookies",
+   "kind": "check",
+   "tier": "std",
+   "risk": "normal",
+   "owns": [
+    "tests/parity/test/auth/session.test.ts"
+   ],
+   "reads": [
+    "apps/server/src/routes/auth.ts",
+    "apps/server/src/lib/auth-cookie.ts",
+    "apps/server/src/lib/claim.ts",
+    "tests/parity/src/"
+   ],
+   "decisions": [
+    "D-001",
+    "D-002",
+    "D-003",
+    "D-004",
+    "D-005",
+    "D-007",
+    "D-009"
+   ],
+   "depends_on": [
+    "K0-01",
+    "K0-02",
+    "K0-03"
+   ],
+   "acceptance": "cd tests/parity && PARITY_TARGET=node pnpm exec vitest run test/auth/session.test.ts && pnpm --filter @typst-editor/parity type-check && pnpm --filter @typst-editor/parity lint",
+   "spec": "See .swarm/specs/K1-14.md"
+  },
+  {
+   "id": "K1-15",
+   "title": "Parity: same-origin rule on auth routes",
+   "kind": "check",
+   "tier": "std",
+   "risk": "normal",
+   "owns": [
+    "tests/parity/test/auth/same-origin.test.ts"
+   ],
+   "reads": [
+    "apps/server/test/templates-routes.test.ts",
+    "apps/server/src/middleware/same-origin.ts",
+    "apps/server/src/routes/auth.ts",
+    "tests/parity/src/"
+   ],
+   "decisions": [
+    "D-001",
+    "D-002",
+    "D-003",
+    "D-005",
+    "D-006",
+    "D-007",
+    "D-009"
+   ],
+   "depends_on": [
+    "K0-01",
+    "K0-02",
+    "K0-03"
+   ],
+   "acceptance": "cd tests/parity && PARITY_TARGET=node pnpm exec vitest run test/auth/same-origin.test.ts && pnpm --filter @typst-editor/parity type-check && pnpm --filter @typst-editor/parity lint",
+   "spec": "See .swarm/specs/K1-15.md"
+  },
+  {
+   "id": "K1-16",
+   "title": "Parity: guest identity, last_seen_at, sliding cookie, POST /guest",
+   "kind": "check",
+   "tier": "std",
+   "risk": "normal",
+   "owns": [
+    "tests/parity/test/guests/guest-auth.test.ts"
+   ],
+   "reads": [
+    "apps/server/test/guest-auth.test.ts",
+    "apps/server/test/templates-routes.test.ts",
+    "apps/server/src/middleware/auth.ts",
+    "apps/server/src/routes/auth.ts",
+    "apps/server/src/lib/guest.ts",
+    "tests/parity/src/"
+   ],
+   "decisions": [
+    "D-001",
+    "D-002",
+    "D-003",
+    "D-005",
+    "D-006",
+    "D-007",
+    "D-009"
+   ],
+   "depends_on": [
+    "K0-01",
+    "K0-02",
+    "K0-03"
+   ],
+   "acceptance": "cd tests/parity && PARITY_TARGET=node pnpm exec vitest run test/guests/guest-auth.test.ts && pnpm --filter @typst-editor/parity type-check && pnpm --filter @typst-editor/parity lint",
+   "spec": "See .swarm/specs/K1-16.md"
+  },
+  {
+   "id": "K1-17",
+   "title": "Parity: guest-forbidden routes and guest storage limits",
+   "kind": "check",
+   "tier": "std",
+   "risk": "normal",
+   "owns": [
+    "tests/parity/test/guests/guest-limits.test.ts"
+   ],
+   "reads": [
+    "apps/server/test/guest-limits.test.ts",
+    "apps/server/src/lib/guest.ts",
+    "apps/server/src/routes/projects.ts",
+    "tests/parity/src/"
+   ],
+   "decisions": [
+    "D-001",
+    "D-002",
+    "D-003",
+    "D-005",
+    "D-007",
+    "D-009"
+   ],
+   "depends_on": [
+    "K0-01",
+    "K0-02",
+    "K0-03"
+   ],
+   "acceptance": "cd tests/parity && PARITY_TARGET=node pnpm exec vitest run test/guests/guest-limits.test.ts && pnpm --filter @typst-editor/parity type-check && pnpm --filter @typst-editor/parity lint",
+   "spec": "See .swarm/specs/K1-17.md"
+  },
+  {
+   "id": "K1-18",
+   "title": "Parity: claiming guest documents on sign-in, logout",
+   "kind": "check",
+   "tier": "std",
+   "risk": "high",
+   "owns": [
+    "tests/parity/test/guests/claim.test.ts"
+   ],
+   "reads": [
+    "apps/server/test/claim.test.ts",
+    "apps/server/src/lib/claim.ts",
+    "apps/server/src/lib/users.ts",
+    "apps/server/src/routes/auth.ts",
+    "tests/parity/src/"
+   ],
+   "decisions": [
+    "D-001",
+    "D-002",
+    "D-003",
+    "D-004",
+    "D-005",
+    "D-007",
+    "D-009"
+   ],
+   "depends_on": [
+    "K0-01",
+    "K0-02",
+    "K0-03"
+   ],
+   "acceptance": "cd tests/parity && PARITY_TARGET=node pnpm exec vitest run test/guests/claim.test.ts && pnpm --filter @typst-editor/parity type-check && pnpm --filter @typst-editor/parity lint",
+   "spec": "See .swarm/specs/K1-18.md"
+  },
+  {
+   "id": "K1-19",
+   "title": "Parity: idle-guest cleanup job",
+   "kind": "check",
+   "tier": "std",
+   "risk": "high",
+   "owns": [
+    "tests/parity/test/guests/cleanup.test.ts"
+   ],
+   "reads": [
+    "apps/server/test/cleanup.test.ts",
+    "apps/server/test/claim.test.ts",
+    "apps/server/src/lib/cleanup.ts",
+    "apps/server/src/lib/users.ts",
+    "tests/parity/src/"
+   ],
+   "decisions": [
+    "D-001",
+    "D-002",
+    "D-003",
+    "D-004",
+    "D-005",
+    "D-007",
+    "D-009"
+   ],
+   "depends_on": [
+    "K0-01",
+    "K0-02",
+    "K0-03"
+   ],
+   "acceptance": "cd tests/parity && PARITY_TARGET=node pnpm exec vitest run test/guests/cleanup.test.ts && pnpm --filter @typst-editor/parity type-check && pnpm --filter @typst-editor/parity lint",
+   "spec": "See .swarm/specs/K1-19.md"
+  },
+  {
+   "id": "K2-01",
+   "title": "Port project-starter: blank document starter",
+   "kind": "check",
+   "tier": "std",
+   "risk": "normal",
+   "owns": [
+    "tests/parity/test/projects/starter.test.ts"
+   ],
+   "reads": [
+    "apps/server/test/project-starter.test.ts",
+    "apps/server/src/routes/projects.ts",
+    "tests/parity/src/"
+   ],
+   "decisions": [
+    "D-001",
+    "D-002",
+    "D-003",
+    "D-005",
+    "D-007",
+    "D-009"
+   ],
+   "depends_on": [
+    "K0-01",
+    "K0-02",
+    "K0-03"
+   ],
+   "acceptance": "cd tests/parity && PARITY_TARGET=node pnpm exec vitest run test/projects/starter.test.ts && pnpm --filter @typst-editor/parity type-check && pnpm --filter @typst-editor/parity lint",
+   "spec": "See .swarm/specs/K2-01.md"
+  },
+  {
+   "id": "K2-02",
+   "title": "Characterise project create/get/update/delete/list",
+   "kind": "check",
+   "tier": "std",
+   "risk": "normal",
+   "owns": [
+    "tests/parity/test/projects/crud.test.ts"
+   ],
+   "reads": [
+    "apps/server/src/routes/projects.ts",
+    "apps/server/src/middleware/permissions.ts",
+    "apps/server/src/db/schema.ts",
+    "tests/parity/src/"
+   ],
+   "decisions": [
+    "D-001",
+    "D-002",
+    "D-003",
+    "D-005",
+    "D-007",
+    "D-009"
+   ],
+   "depends_on": [
+    "K0-01",
+    "K0-02",
+    "K0-03"
+   ],
+   "acceptance": "cd tests/parity && PARITY_TARGET=node pnpm exec vitest run test/projects/crud.test.ts && pnpm --filter @typst-editor/parity type-check && pnpm --filter @typst-editor/parity lint",
+   "spec": "See .swarm/specs/K2-02.md"
+  },
+  {
+   "id": "K2-03",
+   "title": "Characterise file read/save/create/delete",
+   "kind": "check",
+   "tier": "std",
+   "risk": "normal",
+   "owns": [
+    "tests/parity/test/projects/files.test.ts"
+   ],
+   "reads": [
+    "apps/server/src/routes/projects.ts",
+    "apps/server/src/lib/storage.ts",
+    "apps/server/test/routes-path.test.ts",
+    "tests/parity/src/"
+   ],
+   "decisions": [
+    "D-001",
+    "D-002",
+    "D-003",
+    "D-005",
+    "D-006",
+    "D-007",
+    "D-009"
+   ],
+   "depends_on": [
+    "K0-01",
+    "K0-02",
+    "K0-03"
+   ],
+   "acceptance": "cd tests/parity && PARITY_TARGET=node pnpm exec vitest run test/projects/files.test.ts && pnpm --filter @typst-editor/parity type-check && pnpm --filter @typst-editor/parity lint",
+   "spec": "See .swarm/specs/K2-03.md"
+  },
+  {
+   "id": "K2-04",
+   "title": "Characterise files-all (compiler VFS) and download",
+   "kind": "check",
+   "tier": "std",
+   "risk": "normal",
+   "owns": [
+    "tests/parity/test/projects/files-all-download.test.ts"
+   ],
+   "reads": [
+    "apps/server/src/routes/projects.ts",
+    "apps/server/src/lib/content-disposition.ts",
+    "tests/parity/src/"
+   ],
+   "decisions": [
+    "D-001",
+    "D-002",
+    "D-003",
+    "D-005",
+    "D-007",
+    "D-009"
+   ],
+   "depends_on": [
+    "K0-01",
+    "K0-02",
+    "K0-03"
+   ],
+   "acceptance": "cd tests/parity && PARITY_TARGET=node pnpm exec vitest run test/projects/files-all-download.test.ts && pnpm --filter @typst-editor/parity type-check && pnpm --filter @typst-editor/parity lint",
+   "spec": "See .swarm/specs/K2-04.md"
+  },
+  {
+   "id": "K2-05",
+   "title": "Access matrix for every project-scoped route",
+   "kind": "check",
+   "tier": "std",
+   "risk": "normal",
+   "owns": [
+    "tests/parity/test/projects/access.test.ts"
+   ],
+   "reads": [
+    "apps/server/src/middleware/permissions.ts",
+    "apps/server/src/middleware/auth.ts",
+    "apps/server/src/routes/projects.ts",
+    "apps/server/src/routes/share.ts",
+    "apps/server/src/routes/github.ts",
+    "tests/parity/src/"
+   ],
+   "decisions": [
+    "D-001",
+    "D-002",
+    "D-003",
+    "D-005",
+    "D-007",
+    "D-009"
+   ],
+   "depends_on": [
+    "K0-01",
+    "K0-02",
+    "K0-03"
+   ],
+   "acceptance": "cd tests/parity && PARITY_TARGET=node pnpm exec vitest run test/projects/access.test.ts && pnpm --filter @typst-editor/parity type-check && pnpm --filter @typst-editor/parity lint",
+   "spec": "See .swarm/specs/K2-05.md"
+  },
+  {
+   "id": "K2-06",
+   "title": "Path validation gaps and two Node file-route bugs",
+   "kind": "check",
+   "tier": "std",
+   "risk": "normal",
+   "owns": [
+    "tests/parity/test/projects/file-paths.test.ts"
+   ],
+   "reads": [
+    "apps/server/src/lib/storage.ts",
+    "apps/server/src/routes/projects.ts",
+    "apps/server/src/routes/project-read.ts",
+    "apps/server/test/routes-path.test.ts",
+    "tests/parity/src/"
+   ],
+   "decisions": [
+    "D-001",
+    "D-002",
+    "D-003",
+    "D-005",
+    "D-006",
+    "D-007",
+    "D-009"
+   ],
+   "depends_on": [
+    "K0-01",
+    "K0-02",
+    "K0-03"
+   ],
+   "acceptance": "cd tests/parity && PARITY_TARGET=node pnpm exec vitest run test/projects/file-paths.test.ts && pnpm --filter @typst-editor/parity type-check && pnpm --filter @typst-editor/parity lint",
+   "spec": "See .swarm/specs/K2-06.md"
+  },
+  {
+   "id": "K2-07",
+   "title": "Port share-links: revoke scope, create validation, listing",
+   "kind": "check",
+   "tier": "std",
+   "risk": "normal",
+   "owns": [
+    "tests/parity/test/share/share-links.test.ts"
+   ],
+   "reads": [
+    "apps/server/test/share-links.test.ts",
+    "apps/server/src/routes/share.ts",
+    "tests/parity/src/"
+   ],
+   "decisions": [
+    "D-001",
+    "D-002",
+    "D-003",
+    "D-005",
+    "D-007",
+    "D-009"
+   ],
+   "depends_on": [
+    "K0-01",
+    "K0-02",
+    "K0-03"
+   ],
+   "acceptance": "cd tests/parity && PARITY_TARGET=node pnpm exec vitest run test/share/share-links.test.ts && pnpm --filter @typst-editor/parity type-check && pnpm --filter @typst-editor/parity lint",
+   "spec": "See .swarm/specs/K2-07.md"
+  },
+  {
+   "id": "K2-08",
+   "title": "Characterise share resolve, join and anonymous /api/shared reads",
+   "kind": "check",
+   "tier": "std",
+   "risk": "normal",
+   "owns": [
+    "tests/parity/test/share/share-access.test.ts"
+   ],
+   "reads": [
+    "apps/server/src/routes/share.ts",
+    "apps/server/src/routes/project-read.ts",
+    "tests/parity/src/"
+   ],
+   "decisions": [
+    "D-001",
+    "D-002",
+    "D-003",
+    "D-005",
+    "D-007",
+    "D-009"
+   ],
+   "depends_on": [
+    "K0-01",
+    "K0-02",
+    "K0-03"
+   ],
+   "acceptance": "cd tests/parity && PARITY_TARGET=node pnpm exec vitest run test/share/share-access.test.ts && pnpm --filter @typst-editor/parity type-check && pnpm --filter @typst-editor/parity lint",
+   "spec": "See .swarm/specs/K2-08.md"
+  },
+  {
+   "id": "K2-09",
+   "title": "Characterise when edit history is recorded",
+   "kind": "check",
+   "tier": "std",
+   "risk": "normal",
+   "owns": [
+    "tests/parity/test/history/recording.test.ts"
+   ],
+   "reads": [
+    "apps/server/src/lib/history.ts",
+    "apps/server/src/routes/projects.ts",
+    "tests/parity/src/"
+   ],
+   "decisions": [
+    "D-001",
+    "D-002",
+    "D-003",
+    "D-005",
+    "D-007",
+    "D-009"
+   ],
+   "depends_on": [
+    "K0-01",
+    "K0-02",
+    "K0-03"
+   ],
+   "acceptance": "cd tests/parity && PARITY_TARGET=node pnpm exec vitest run test/history/recording.test.ts && pnpm --filter @typst-editor/parity type-check && pnpm --filter @typst-editor/parity lint",
+   "spec": "See .swarm/specs/K2-09.md"
+  },
+  {
+   "id": "K2-10",
+   "title": "Characterise history grouping and the three history routes",
+   "kind": "check",
+   "tier": "std",
+   "risk": "normal",
+   "owns": [
+    "tests/parity/test/history/grouping.test.ts"
+   ],
+   "reads": [
+    "apps/server/src/lib/history.ts",
+    "apps/server/src/routes/projects.ts",
+    "tests/parity/src/"
+   ],
+   "decisions": [
+    "D-001",
+    "D-002",
+    "D-003",
+    "D-004",
+    "D-005",
+    "D-007",
+    "D-009"
+   ],
+   "depends_on": [
+    "K0-01",
+    "K0-02",
+    "K0-03"
+   ],
+   "acceptance": "cd tests/parity && PARITY_TARGET=node pnpm exec vitest run test/history/grouping.test.ts && pnpm --filter @typst-editor/parity type-check && pnpm --filter @typst-editor/parity lint",
+   "spec": "See .swarm/specs/K2-10.md"
+  },
+  {
+   "id": "K2-11",
+   "title": "FakeGithub helper + repos list and repo check",
+   "kind": "check",
+   "tier": "std",
+   "risk": "high",
+   "owns": [
+    "tests/parity/test/github/fake-github.ts",
+    "tests/parity/test/github/repos.test.ts"
+   ],
+   "reads": [
+    "apps/server/src/routes/github.ts",
+    "tests/parity/src/github-mock.ts",
+    "tests/parity/src/"
+   ],
+   "decisions": [
+    "D-001",
+    "D-002",
+    "D-003",
+    "D-004",
+    "D-005",
+    "D-007",
+    "D-009"
+   ],
+   "depends_on": [
+    "K0-01",
+    "K0-02",
+    "K0-03"
+   ],
+   "acceptance": "cd tests/parity && PARITY_TARGET=node pnpm exec vitest run test/github/repos.test.ts && pnpm --filter @typst-editor/parity type-check && pnpm --filter @typst-editor/parity lint",
+   "spec": "See .swarm/specs/K2-11.md"
+  },
+  {
+   "id": "K2-12",
+   "title": "Characterise GitHub link, unlink and status",
+   "kind": "check",
+   "tier": "std",
+   "risk": "normal",
+   "owns": [
+    "tests/parity/test/github/link-status.test.ts"
+   ],
+   "reads": [
+    "apps/server/src/routes/github.ts",
+    "tests/parity/test/github/fake-github.ts",
+    "tests/parity/src/"
+   ],
+   "decisions": [
+    "D-001",
+    "D-002",
+    "D-003",
+    "D-004",
+    "D-005",
+    "D-007",
+    "D-009"
+   ],
+   "depends_on": [
+    "K0-01",
+    "K0-02",
+    "K0-03",
+    "K2-11"
+   ],
+   "acceptance": "cd tests/parity && PARITY_TARGET=node pnpm exec vitest run test/github/link-status.test.ts && pnpm --filter @typst-editor/parity type-check && pnpm --filter @typst-editor/parity lint",
+   "spec": "See .swarm/specs/K2-12.md"
+  },
+  {
+   "id": "K2-13",
+   "title": "Characterise GitHub import and manual pull",
+   "kind": "check",
+   "tier": "std",
+   "risk": "normal",
+   "owns": [
+    "tests/parity/test/github/import-pull.test.ts"
+   ],
+   "reads": [
+    "apps/server/src/routes/github.ts",
+    "apps/server/src/lib/history.ts",
+    "tests/parity/test/github/fake-github.ts",
+    "tests/parity/src/"
+   ],
+   "decisions": [
+    "D-001",
+    "D-002",
+    "D-003",
+    "D-004",
+    "D-005",
+    "D-007",
+    "D-009"
+   ],
+   "depends_on": [
+    "K0-01",
+    "K0-02",
+    "K0-03",
+    "K2-11"
+   ],
+   "acceptance": "cd tests/parity && PARITY_TARGET=node pnpm exec vitest run test/github/import-pull.test.ts && pnpm --filter @typst-editor/parity type-check && pnpm --filter @typst-editor/parity lint",
+   "spec": "See .swarm/specs/K2-13.md"
+  },
+  {
+   "id": "K2-14",
+   "title": "Characterise GitHub auto-pull (full and incremental)",
+   "kind": "check",
+   "tier": "std",
+   "risk": "normal",
+   "owns": [
+    "tests/parity/test/github/auto-pull.test.ts"
+   ],
+   "reads": [
+    "apps/server/src/routes/github.ts",
+    "apps/server/src/lib/history.ts",
+    "tests/parity/test/github/fake-github.ts",
+    "tests/parity/src/"
+   ],
+   "decisions": [
+    "D-001",
+    "D-002",
+    "D-003",
+    "D-004",
+    "D-005",
+    "D-007",
+    "D-009"
+   ],
+   "depends_on": [
+    "K0-01",
+    "K0-02",
+    "K0-03",
+    "K2-11"
+   ],
+   "acceptance": "cd tests/parity && PARITY_TARGET=node pnpm exec vitest run test/github/auto-pull.test.ts && pnpm --filter @typst-editor/parity type-check && pnpm --filter @typst-editor/parity lint",
+   "spec": "See .swarm/specs/K2-14.md"
+  },
+  {
+   "id": "K2-15",
+   "title": "Characterise GitHub push",
+   "kind": "check",
+   "tier": "std",
+   "risk": "normal",
+   "owns": [
+    "tests/parity/test/github/push.test.ts"
+   ],
+   "reads": [
+    "apps/server/src/routes/github.ts",
+    "tests/parity/test/github/fake-github.ts",
+    "tests/parity/src/"
+   ],
+   "decisions": [
+    "D-001",
+    "D-002",
+    "D-003",
+    "D-004",
+    "D-005",
+    "D-007",
+    "D-009"
+   ],
+   "depends_on": [
+    "K0-01",
+    "K0-02",
+    "K0-03",
+    "K2-11"
+   ],
+   "acceptance": "cd tests/parity && PARITY_TARGET=node pnpm exec vitest run test/github/push.test.ts && pnpm --filter @typst-editor/parity type-check && pnpm --filter @typst-editor/parity lint",
+   "spec": "See .swarm/specs/K2-15.md"
+  },
+  {
+   "id": "K3-01",
+   "title": "Templates: public read routes, list order, slug validation",
+   "kind": "check",
+   "tier": "std",
+   "risk": "normal",
+   "owns": [
+    "tests/parity/test/templates/public-reads.test.ts"
+   ],
+   "reads": [
+    "apps/server/test/templates-routes.test.ts",
+    "apps/server/test/templates-seed.test.ts",
+    "apps/server/src/routes/templates.ts",
+    "apps/server/src/lib/templates.ts",
+    "apps/server/src/routes/project-read.ts",
+    "tests/parity/src/db.ts",
+    "tests/parity/src/http.ts"
+   ],
+   "decisions": [
+    "D-001",
+    "D-002",
+    "D-003",
+    "D-004",
+    "D-005",
+    "D-007",
+    "D-009"
+   ],
+   "depends_on": [
+    "K0-01",
+    "K0-02",
+    "K0-03"
+   ],
+   "acceptance": "cd tests/parity && PARITY_TARGET=node pnpm exec vitest run test/templates/public-reads.test.ts && pnpm --filter @typst-editor/parity type-check && pnpm --filter @typst-editor/parity lint",
+   "spec": "See .swarm/specs/K3-01.md"
+  },
+  {
+   "id": "K3-02",
+   "title": "Templates: copy endpoint (guest creation, limits, byte-exact copy, failure cleanup)",
+   "kind": "check",
+   "tier": "std",
+   "risk": "normal",
+   "owns": [
+    "tests/parity/test/templates/copy.test.ts"
+   ],
+   "reads": [
+    "apps/server/test/templates-routes.test.ts",
+    "apps/server/src/routes/templates.ts",
+    "apps/server/src/lib/templates.ts",
+    "apps/server/src/lib/guest.ts",
+    "apps/server/src/middleware/rate-limit.ts",
+    "tests/parity/src/db.ts",
+    "tests/parity/src/http.ts"
+   ],
+   "decisions": [
+    "D-001",
+    "D-002",
+    "D-003",
+    "D-004",
+    "D-005",
+    "D-007",
+    "D-009"
+   ],
+   "depends_on": [
+    "K0-01",
+    "K0-02",
+    "K0-03"
+   ],
+   "acceptance": "cd tests/parity && PARITY_TARGET=node pnpm exec vitest run test/templates/copy.test.ts && pnpm --filter @typst-editor/parity type-check && pnpm --filter @typst-editor/parity lint",
+   "spec": "See .swarm/specs/K3-02.md"
+  },
+  {
+   "id": "K3-03",
+   "title": "Templates: isolation between visitors' copies, template write refusal",
+   "kind": "check",
+   "tier": "std",
+   "risk": "normal",
+   "owns": [
+    "tests/parity/test/templates/isolation.test.ts"
+   ],
+   "reads": [
+    "apps/server/test/templates-routes.test.ts",
+    "apps/server/src/middleware/permissions.ts",
+    "tests/parity/src/db.ts",
+    "tests/parity/src/http.ts"
+   ],
+   "decisions": [
+    "D-001",
+    "D-002",
+    "D-003",
+    "D-004",
+    "D-005",
+    "D-007",
+    "D-009"
+   ],
+   "depends_on": [
+    "K0-01",
+    "K0-02",
+    "K0-03"
+   ],
+   "acceptance": "cd tests/parity && PARITY_TARGET=node pnpm exec vitest run test/templates/isolation.test.ts && pnpm --filter @typst-editor/parity type-check && pnpm --filter @typst-editor/parity lint",
+   "spec": "See .swarm/specs/K3-03.md"
+  },
+  {
+   "id": "K3-04",
+   "title": "Templates/auth: cross-site refusal and shared guest quota (copy, auth/guest, login, register)",
+   "kind": "check",
+   "tier": "std",
+   "risk": "normal",
+   "owns": [
+    "tests/parity/test/templates/cross-site.test.ts"
+   ],
+   "reads": [
+    "apps/server/test/templates-routes.test.ts",
+    "apps/server/src/middleware/same-origin.ts",
+    "apps/server/src/middleware/rate-limit.ts",
+    "apps/server/src/routes/auth.ts",
+    "tests/parity/src/http.ts",
+    "tests/parity/src/db.ts"
+   ],
+   "decisions": [
+    "D-001",
+    "D-002",
+    "D-003",
+    "D-004",
+    "D-005",
+    "D-006",
+    "D-007",
+    "D-009"
+   ],
+   "depends_on": [
+    "K0-01",
+    "K0-02",
+    "K0-03"
+   ],
+   "acceptance": "cd tests/parity && PARITY_TARGET=node pnpm exec vitest run test/templates/cross-site.test.ts && pnpm --filter @typst-editor/parity type-check && pnpm --filter @typst-editor/parity lint",
+   "spec": "See .swarm/specs/K3-04.md"
+  },
+  {
+   "id": "K3-05",
+   "title": "Templates: visibility toggle (PATCH isTemplate) and copiedFromTemplateName",
+   "kind": "check",
+   "tier": "std",
+   "risk": "normal",
+   "owns": [
+    "tests/parity/test/templates/toggle.test.ts"
+   ],
+   "reads": [
+    "apps/server/test/template-toggle.test.ts",
+    "apps/server/src/routes/projects.ts",
+    "apps/server/src/lib/thumbnails.ts",
+    "tests/parity/src/fake-typst.ts",
+    "tests/parity/src/db.ts"
+   ],
+   "decisions": [
+    "D-001",
+    "D-002",
+    "D-003",
+    "D-004",
+    "D-005",
+    "D-007",
+    "D-009"
+   ],
+   "depends_on": [
+    "K0-01",
+    "K0-02",
+    "K0-03"
+   ],
+   "acceptance": "cd tests/parity && PARITY_TARGET=node pnpm exec vitest run test/templates/toggle.test.ts && pnpm --filter @typst-editor/parity type-check && pnpm --filter @typst-editor/parity lint",
+   "spec": "See .swarm/specs/K3-05.md"
+  },
+  {
+   "id": "K3-06",
+   "title": "Templates: seeding from TEMPLATES_DIR at start-up",
+   "kind": "check",
+   "tier": "std",
+   "risk": "normal",
+   "owns": [
+    "tests/parity/test/templates/seed.test.ts"
+   ],
+   "reads": [
+    "apps/server/test/templates-seed.test.ts",
+    "apps/server/src/lib/templates.ts",
+    "apps/server/src/index.ts",
+    "apps/server/test/fixtures/templates/",
+    "tests/parity/src/server.ts",
+    "tests/parity/src/db.ts"
+   ],
+   "decisions": [
+    "D-001",
+    "D-002",
+    "D-003",
+    "D-004",
+    "D-005",
+    "D-007",
+    "D-009"
+   ],
+   "depends_on": [
+    "K0-01",
+    "K0-02",
+    "K0-03"
+   ],
+   "acceptance": "cd tests/parity && PARITY_TARGET=node pnpm exec vitest run test/templates/seed.test.ts && pnpm --filter @typst-editor/parity type-check && pnpm --filter @typst-editor/parity lint",
+   "spec": "See .swarm/specs/K3-06.md"
+  },
+  {
+   "id": "K3-07",
+   "title": "Templates: owner from TEMPLATE_OWNER_GITHUB_LOGIN and hand-over on GitHub sign-in",
+   "kind": "check",
+   "tier": "std",
+   "risk": "normal",
+   "owns": [
+    "tests/parity/test/templates/seed-ownership.test.ts"
+   ],
+   "reads": [
+    "apps/server/test/templates-seed.test.ts",
+    "apps/server/src/lib/templates.ts",
+    "apps/server/src/routes/auth.ts",
+    "tests/parity/src/github-mock.ts",
+    "tests/parity/src/server.ts",
+    "tests/parity/src/db.ts"
+   ],
+   "decisions": [
+    "D-001",
+    "D-002",
+    "D-003",
+    "D-004",
+    "D-005",
+    "D-007",
+    "D-009"
+   ],
+   "depends_on": [
+    "K0-01",
+    "K0-02",
+    "K0-03"
+   ],
+   "acceptance": "cd tests/parity && PARITY_TARGET=node pnpm exec vitest run test/templates/seed-ownership.test.ts && pnpm --filter @typst-editor/parity type-check && pnpm --filter @typst-editor/parity lint",
+   "spec": "See .swarm/specs/K3-07.md"
+  },
+  {
+   "id": "K3-08",
+   "title": "Schema: template/guest columns, full schema snapshot, upgrading an old DB",
+   "kind": "check",
+   "tier": "std",
+   "risk": "normal",
+   "owns": [
+    "tests/parity/test/templates/schema.test.ts"
+   ],
+   "reads": [
+    "apps/server/test/schema-templates.test.ts",
+    "apps/server/src/db/init.ts",
+    "apps/server/src/db/index.ts",
+    "tests/parity/src/server.ts",
+    "tests/parity/src/db.ts"
+   ],
+   "decisions": [
+    "D-001",
+    "D-002",
+    "D-003",
+    "D-004",
+    "D-005",
+    "D-006",
+    "D-007",
+    "D-009"
+   ],
+   "depends_on": [
+    "K0-01",
+    "K0-02",
+    "K0-03"
+   ],
+   "acceptance": "cd tests/parity && PARITY_TARGET=node pnpm exec vitest run test/templates/schema.test.ts && pnpm --filter @typst-editor/parity type-check && pnpm --filter @typst-editor/parity lint",
+   "spec": "See .swarm/specs/K3-08.md"
+  },
+  {
+   "id": "K3-09",
+   "title": "Thumbnails: render arguments, sandbox env, package scan, failures, size cap, timeout kill, thumbnail route",
+   "kind": "check",
+   "tier": "std",
+   "risk": "high",
+   "owns": [
+    "tests/parity/test/thumbnails/render.test.ts"
+   ],
+   "reads": [
+    "apps/server/test/thumbnails.test.ts",
+    "apps/server/src/lib/thumbnails.ts",
+    "apps/server/src/routes/templates.ts",
+    "apps/server/src/routes/projects.ts",
+    "tests/parity/src/fake-typst.ts",
+    "tests/parity/src/server.ts"
+   ],
+   "decisions": [
+    "D-001",
+    "D-002",
+    "D-003",
+    "D-004",
+    "D-005",
+    "D-007",
+    "D-009"
+   ],
+   "depends_on": [
+    "K0-01",
+    "K0-02",
+    "K0-03"
+   ],
+   "acceptance": "cd tests/parity && PARITY_TARGET=node pnpm exec vitest run test/thumbnails/render.test.ts && pnpm --filter @typst-editor/parity type-check && pnpm --filter @typst-editor/parity lint",
+   "spec": "See .swarm/specs/K3-09.md"
+  },
+  {
+   "id": "K3-10",
+   "title": "Thumbnails: start-up renders, registration of DB templates, temp-file cleanup, defaults",
+   "kind": "check",
+   "tier": "std",
+   "risk": "normal",
+   "owns": [
+    "tests/parity/test/thumbnails/startup.test.ts"
+   ],
+   "reads": [
+    "apps/server/test/thumbnails.test.ts",
+    "apps/server/src/lib/thumbnails.ts",
+    "apps/server/src/index.ts",
+    "tests/parity/src/fake-typst.ts",
+    "tests/parity/src/server.ts",
+    "tests/parity/src/target.ts"
+   ],
+   "decisions": [
+    "D-001",
+    "D-002",
+    "D-003",
+    "D-004",
+    "D-005",
+    "D-007",
+    "D-009"
+   ],
+   "depends_on": [
+    "K0-01",
+    "K0-02",
+    "K0-03"
+   ],
+   "acceptance": "cd tests/parity && PARITY_TARGET=node pnpm exec vitest run test/thumbnails/startup.test.ts && pnpm --filter @typst-editor/parity type-check && pnpm --filter @typst-editor/parity lint",
+   "spec": "See .swarm/specs/K3-10.md"
+  },
+  {
+   "id": "K3-11",
+   "title": "Thumbnails: debounced re-render after edits, main-file change and GitHub pull",
+   "kind": "check",
+   "tier": "std",
+   "risk": "high",
+   "owns": [
+    "tests/parity/test/thumbnails/refresh.test.ts"
+   ],
+   "reads": [
+    "apps/server/test/thumbnails.test.ts",
+    "apps/server/test/template-toggle.test.ts",
+    "apps/server/src/lib/thumbnails.ts",
+    "apps/server/src/routes/projects.ts",
+    "apps/server/src/routes/github.ts",
+    "tests/parity/src/github-mock.ts",
+    "tests/parity/src/fake-typst.ts"
+   ],
+   "decisions": [
+    "D-001",
+    "D-002",
+    "D-003",
+    "D-004",
+    "D-005",
+    "D-007",
+    "D-008",
+    "D-009"
+   ],
+   "depends_on": [
+    "K0-01",
+    "K0-02",
+    "K0-03",
+    "K0-04"
+   ],
+   "acceptance": "cd tests/parity && PARITY_TARGET=node pnpm exec vitest run test/thumbnails/refresh.test.ts && pnpm --filter @typst-editor/parity type-check && pnpm --filter @typst-editor/parity lint",
+   "spec": "See .swarm/specs/K3-11.md"
+  },
+  {
+   "id": "K3-12",
+   "title": "Serving: page metadata injected into index.html for /, /templates, categories and templates",
+   "kind": "check",
+   "tier": "std",
+   "risk": "normal",
+   "owns": [
+    "tests/parity/test/serving/page-meta.test.ts"
+   ],
+   "reads": [
+    "apps/server/test/html-meta.test.ts",
+    "apps/server/src/lib/html-meta.ts",
+    "apps/server/src/app.ts",
+    "tests/parity/src/server.ts",
+    "tests/parity/src/db.ts"
+   ],
+   "decisions": [
+    "D-001",
+    "D-002",
+    "D-003",
+    "D-004",
+    "D-005",
+    "D-007",
+    "D-009"
+   ],
+   "depends_on": [
+    "K0-01",
+    "K0-02",
+    "K0-03"
+   ],
+   "acceptance": "cd tests/parity && PARITY_TARGET=node pnpm exec vitest run test/serving/page-meta.test.ts && pnpm --filter @typst-editor/parity type-check && pnpm --filter @typst-editor/parity lint",
+   "spec": "See .swarm/specs/K3-12.md"
+  },
+  {
+   "id": "K3-13",
+   "title": "Serving: WEB_DIST static files, SPA fallback, traversal, dev mode, no fallback for /api and /ws",
+   "kind": "check",
+   "tier": "std",
+   "risk": "normal",
+   "owns": [
+    "tests/parity/test/serving/static.test.ts"
+   ],
+   "reads": [
+    "apps/server/src/app.ts",
+    "apps/server/src/index.ts",
+    "apps/server/test/html-meta.test.ts",
+    "tests/parity/src/server.ts",
+    "tests/parity/src/http.ts",
+    "tests/parity/src/target.ts"
+   ],
+   "decisions": [
+    "D-001",
+    "D-002",
+    "D-003",
+    "D-004",
+    "D-005",
+    "D-007",
+    "D-009"
+   ],
+   "depends_on": [
+    "K0-01",
+    "K0-02",
+    "K0-03"
+   ],
+   "acceptance": "cd tests/parity && PARITY_TARGET=node pnpm exec vitest run test/serving/static.test.ts && pnpm --filter @typst-editor/parity type-check && pnpm --filter @typst-editor/parity lint",
+   "spec": "See .swarm/specs/K3-13.md"
+  }
+ ]
 }
