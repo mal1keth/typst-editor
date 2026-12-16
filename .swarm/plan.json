@@ -2638,6 +2638,41 @@
    ],
    "acceptance": "cd tests/parity && PARITY_TARGET=node pnpm exec vitest run test/auth/ test/security/ && pnpm --filter @typst-editor/parity type-check && pnpm --filter @typst-editor/parity lint",
    "spec": "See .swarm/specs/F-02.md"
+  },
+  {
+   "id": "F-03",
+   "title": "Check fixes from the batch-3 review",
+   "kind": "fix",
+   "tier": "std",
+   "risk": "normal",
+   "owns": [
+    "tests/parity/test/serving/static.test.ts",
+    "tests/parity/test/serving/page-meta.test.ts",
+    "tests/parity/test/thumbnails/startup.test.ts",
+    "tests/parity/test/templates/cross-site.test.ts",
+    "tests/parity/test/history/recording.test.ts",
+    "tests/parity/test/guests/cleanup.test.ts"
+   ],
+   "reads": [
+    "apps/server/src/app.ts",
+    "apps/server/src/lib/cleanup.ts"
+   ],
+   "decisions": [
+    "D-003",
+    "D-005",
+    "D-007",
+    "D-009"
+   ],
+   "depends_on": [
+    "K3-13",
+    "K3-12",
+    "K3-10",
+    "K3-04",
+    "K2-09",
+    "K1-19"
+   ],
+   "acceptance": "cd tests/parity && PARITY_TARGET=node pnpm exec vitest run test/serving/ test/thumbnails/startup.test.ts test/templates/cross-site.test.ts test/history/recording.test.ts test/guests/cleanup.test.ts && pnpm --filter @typst-editor/parity type-check && pnpm --filter @typst-editor/parity lint",
+   "spec": "See .swarm/specs/F-03.md"
   }
  ]
 }
