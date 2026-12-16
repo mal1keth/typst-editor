@@ -1,8 +1,10 @@
+> Design reference from the 2026-12-16 build. Paths under `/private/tmp/...` (mocks, comps, screenshots) were working files and are not kept; the text is the source.
+
 # UI design: format bar, pane frames and Slate
 
 Date: 2026-12-16. Author: product design. For the root planner of `fun-ui-templates`.
 
-Sections 1, 2 and 3 replace the visual parts of D-005, D-006 and D-008 in `.swarm/DESIGN.md`. Everything
+Sections 1, 2 and 3 replace the visual parts of D-005, D-006 and D-008 in `docs/superpowers/specs/2026-12-16-format-bar-themes-templates-decisions.md`. Everything
 in those decisions about commands, keyboard handling, portals, ARIA roles and data attributes stays as
 drafted. Where a visual decision needs a behaviour or markup change, the line starts with **Behaviour:**
 and section 6 lists them all.

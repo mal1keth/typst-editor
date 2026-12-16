@@ -1,6 +1,8 @@
+> Design reference from the 2026-12-16 build. Paths under `/private/tmp/...` (mocks, comps, screenshots) were working files and are not kept; the text is the source.
+
 # Design specs: the eight "Personal" templates
 
-Art direction for T-11…T-18. The technical rules are D-015 in `.swarm/DESIGN.md`; this file decides the look.
+Art direction for T-11…T-18. The technical rules are D-015 in `docs/superpowers/specs/2026-12-16-format-bar-themes-templates-decisions.md`; this file decides the look.
 Implement each section as written. If something cannot be built as specified, report it; do not improvise.
 
 ## Conventions used in every section

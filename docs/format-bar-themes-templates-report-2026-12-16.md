@@ -1,8 +1,7 @@
 # Format bar, page frame, Slate theme and Personal templates: report (2026-12-16)
 
 The design is in `docs/superpowers/specs/2026-12-16-format-bar-slate-fun-templates-design.md`, approved by
-the owner on 2026-12-16. Everything below is on branch `swarm/fun-ui-templates`, which `test/sad-davinci-fc265c`
-also points to. It was cut from `origin/main` (Release 1). Nothing is pushed.
+the owner on 2026-12-16. Everything below is on branch `feat/format-bar-themes-templates`, cut from `origin/main` (Release 1).
 
 ## What was built
 
@@ -90,16 +89,16 @@ also points to. It was cut from `origin/main` (Release 1). Nothing is pushed.
 - **Reference menu:** when scanning for labels, it treats a line with `https://` as a comment.
 - **Placeholder-highlight commit:** `a1e3ad6` (placeholder highlighting in `lib.typ`) is only on local
   `feat/templates-paper`, not on `main`.
-- **Swarm files:** the `.swarm/` folder (decision log, plan, design specs, ledger) is committed on this
-  branch. Drop it or keep it before a PR, as the owner prefers.
+- **Swarm files:** the decision log and the two design specs are in `docs/superpowers/specs/` (`2026-12-16-*-decisions.md`, `*-ui-design.md`, `*-art-direction.md`).
+  The build plan, ledger and field guide were scratch and are not in the repo.
 
 ## How the work was done
 
 The run used planner-worker-swarm:
 - **Opus** planned, recorded 32 decisions, reviewed and verified.
 - **Fable** made the aesthetic calls:
-  - the look of the eight templates (`.swarm/TEMPLATE_DESIGNS.md`);
-  - the format bar, frames and Slate palette (`.swarm/UI_DESIGN.md`).
+  - the look of the eight templates (`docs/superpowers/specs/2026-12-16-personal-templates-art-direction.md`);
+  - the format bar, frames and Slate palette (`docs/superpowers/specs/2026-12-16-format-bar-frames-slate-ui-design.md`).
 - **Sonnet workers** wrote the code (Haiku for two one-line leaves).
 - **Numbers:** 27 leaves in 28 attempts.
   - One leaf was re-run after its question was answered; one design decision was corrected along the way.

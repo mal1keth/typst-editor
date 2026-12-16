@@ -173,7 +173,7 @@ Add one after a heading: `= Intro <intro>`".
 ### Slate colours
 
 Final values (updated 2026-12-16): the design lead retuned the draft palette during the build. The table
-below is what `tokens.css` holds, and `.swarm/UI_DESIGN.md` section 3 is the source.
+below is what `tokens.css` holds, and `docs/superpowers/specs/2026-12-16-format-bar-frames-slate-ui-design.md` section 3 is the source.
 
 | Token | Light | Dark |
 |---|---|---|

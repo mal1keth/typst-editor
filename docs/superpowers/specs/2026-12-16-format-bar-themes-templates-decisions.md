@@ -1,8 +1,8 @@
-# Swarm decision log: fun-ui-templates
+# Decision log: format bar, page frame, Slate theme and Personal templates
 
 Source design (approved by the owner 2026-12-16):
 docs/superpowers/specs/2026-12-16-format-bar-slate-fun-templates-design.md.
-Only the root planner writes this file. Workers cite decisions in code as `// D-0xx` where it matters.
+Code comments and test names cite these decisions as `D-0xx`. Later decisions supersede earlier ones where they say so. Leaf ids (U-xx, T-xx) and scratch paths below refer to the build run and its working files, which are not kept.
 
 ## D-001: formatCommands.ts contract
 Decision: new file `apps/web/src/components/Editor/formatCommands.ts`. It holds pure functions over
@@ -512,7 +512,7 @@ back to a foreign font and fails check_fonts.
 Applies to: T-11…T-18
 
 ## D-022: The look of the templates is TEMPLATE_DESIGNS.md
-Decision: `.swarm/TEMPLATE_DESIGNS.md` (art direction by the design lead) is binding for the look of
+Decision: `docs/superpowers/specs/2026-12-16-personal-templates-art-direction.md` (art direction by the design lead) is binding for the look of
 T-11…T-18: palette, typography, layout, decoration and thumbnail. Implement your template's section as
 written, and its "Conventions" section.
 
@@ -550,7 +550,7 @@ Applies to: U-08, U-03
 
 ## D-023: Format bar visuals are UI_DESIGN.md section 1
 Supersedes: the "Look", "Glyphs" and menu-class parts of D-005.
-Decision: `.swarm/UI_DESIGN.md` (by the design lead) section 1 (1.1 to 1.7) is binding for the format bar's
+Decision: `docs/superpowers/specs/2026-12-16-format-bar-frames-slate-ui-design.md` (by the design lead) section 1 (1.1 to 1.7) is binding for the format bar's
 look: sizes, classes, glyphs, states, menus, touch and narrow panes, and EditorPanel. That includes the
 trailing spacer span and the hidden scrollbar with a right-edge fade.
 Everything else in D-005 stands: commands, keymap, roving tabindex, portals, ARIA and focus handling.
@@ -572,7 +572,7 @@ Applies to: U-09
 ## D-025: Slate tokens are UI_DESIGN.md section 3
 Supersedes: D-008's values. Selectors, structure and the header-comment update stand.
 Decision: `--shadow-page` for Paper light/dark and every Slate light/dark token take the exact values in
-`.swarm/UI_DESIGN.md` sections 3.1 to 3.3.
+`docs/superpowers/specs/2026-12-16-format-bar-frames-slate-ui-design.md` sections 3.1 to 3.3.
 The Slate dark ground becomes `#14181d`, so D-007's theme colour for slate dark is `#14181d` (in
 `lib/theme.ts` THEME_COLOR and the inline script in `index.html`). Slate light stays `#eef0f3`.
 Applies to: U-05, U-09

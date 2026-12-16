@@ -17,3 +17,6 @@ dist
 bench/.fixtures/
 bench/.cache/
 bench/results/
+
+# Planner-worker swarm scratch (plan, ledger, field guide)
+.swarm/
