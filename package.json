@@ -6,9 +6,11 @@
     "dev": "turbo dev",
     "build": "turbo build",
     "lint": "turbo lint",
-    "type-check": "turbo type-check"
+    "type-check": "turbo type-check",
+    "bench": "node bench/run.mjs"
   },
   "devDependencies": {
+    "playwright-core": "^1.65.2",
     "turbo": "^2"
   }
 }
