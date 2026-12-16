@@ -3,3 +3,8 @@
 {"leaf": "K0-03", "attempt": 1, "model": "sonnet", "status": "done", "wave": 2}
 {"leaf": "K0-04", "attempt": 1, "model": "sonnet", "status": "done", "wave": 2, "note": "ws-guest-limit load timeouts only"}
 {"leaf": "K1-01", "attempt": 1, "model": "sonnet", "status": "done", "wave": 3}
+{"leaf": "K3-01", "attempt": 1, "model": "sonnet", "status": "done", "wave": 3}
+{"leaf": "K2-11", "attempt": 1, "model": "sonnet", "status": "done", "wave": 3}
+{"leaf": "K2-02", "attempt": 1, "model": "sonnet", "status": "done", "wave": 3}
+{"leaf": "K3-08", "attempt": 1, "model": "sonnet", "status": "done", "wave": 3}
+{"leaf": "K1-13", "attempt": 1, "model": "sonnet", "status": "done", "wave": 3}
