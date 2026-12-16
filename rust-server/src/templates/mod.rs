@@ -109,43 +109,49 @@ pub async fn copy_template(state: &AppState, slug: &str, owner_id: &str) -> Resu
     let owner_id = owner_id.to_string();
     let project_id = nanoid::nanoid!();
     let pid = project_id.clone();
+    let template_id = template.id.clone();
+    let file_rows: Vec<(String, bool, Option<i64>)> = state
+        .db
+        .call(move |conn| {
+            let mut stmt =
+                conn.prepare("SELECT path, is_directory, size_bytes FROM project_files WHERE project_id = ?1")?;
+            let rows = stmt.query_map([&template_id], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, Option<bool>>(1)?.unwrap_or(false), r.get(2)?))
+            })?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        })
+        .await?;
+    // Copy the directory on a blocking thread, outside the DB mutex.
+    {
+        let (storage, from, to) = (storage.clone(), template.id.clone(), pid.clone());
+        tokio::task::spawn_blocking(move || storage.copy_project_dir(&from, &to))
+            .await
+            .map_err(|e| CopyError::Other(AppError::internal(format!("template copy task failed: {e}"))))??;
+    }
+    let storage2 = storage.clone();
     let result = state
         .db
         .call(move |conn| {
-            let file_rows: Vec<(String, bool, Option<i64>)> = {
-                let mut stmt = conn.prepare(
-                    "SELECT path, is_directory, size_bytes FROM project_files WHERE project_id = ?1",
-                )?;
-                let rows = stmt.query_map([&template.id], |r| {
-                    Ok((r.get::<_, String>(0)?, r.get::<_, Option<bool>>(1)?.unwrap_or(false), r.get(2)?))
-                })?;
-                rows.collect::<rusqlite::Result<_>>()?
-            };
-            let outcome: Result<ProjectRow, AppError> = (|| {
-                storage.copy_project_dir(&template.id, &pid)?;
-                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            tx.execute(
+                "INSERT INTO projects (id, name, owner_id, main_file, copied_from_template) \
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![pid, template.name, owner_id, template.main_file, slug],
+            )?;
+            for (path, is_dir, size) in &file_rows {
                 tx.execute(
-                    "INSERT INTO projects (id, name, owner_id, main_file, copied_from_template) \
+                    "INSERT INTO project_files (id, project_id, path, is_directory, size_bytes) \
                      VALUES (?1, ?2, ?3, ?4, ?5)",
-                    params![pid, template.name, owner_id, template.main_file, slug],
+                    params![nanoid::nanoid!(), pid, path, is_dir, size],
                 )?;
-                for (path, is_dir, size) in &file_rows {
-                    tx.execute(
-                        "INSERT INTO project_files (id, project_id, path, is_directory, size_bytes) \
-                         VALUES (?1, ?2, ?3, ?4, ?5)",
-                        params![nanoid::nanoid!(), pid, path, is_dir, size],
-                    )?;
-                }
-                tx.commit()?;
-                crate::db::models::get_project(conn, &pid)?
-                    .ok_or_else(|| AppError::internal("copied project vanished"))
-            })();
-            if outcome.is_err() {
-                let _ = storage.delete_project_dir(&pid);
             }
-            outcome
+            tx.commit()?;
+            crate::db::models::get_project(conn, &pid)?.ok_or_else(|| AppError::internal("copied project vanished"))
         })
         .await;
+    if result.is_err() {
+        let _ = storage2.delete_project_dir(&project_id);
+    }
     result.map_err(CopyError::Other)
 }
 
