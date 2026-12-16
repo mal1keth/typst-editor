@@ -71,4 +71,26 @@ describe("static asset caching", () => {
     expect(root.status).toBe(200);
     expect(root.headers.get("cache-control")).toBe("no-cache");
   });
+
+  it("answers a missing hashed asset with 404, never cached as immutable", async () => {
+    for (const method of ["GET", "HEAD"]) {
+      const res = await app.request("/assets/does-not-exist-abc123.js", { method });
+      expect(res.status).toBe(404);
+      expect(res.headers.get("content-type") ?? "").not.toMatch(/html/);
+      expect(res.headers.get("cache-control") ?? "").not.toContain("immutable");
+    }
+  });
+
+  it("sends Vary: Accept-Encoding on assets with and without a compressed variant", async () => {
+    const withBr = await app.request("/assets/app-abc123.js", {
+      headers: { "Accept-Encoding": "br" },
+    });
+    expect(withBr.headers.get("content-encoding")).toBe("br");
+    expect(withBr.headers.get("vary")).toMatch(/Accept-Encoding/i);
+
+    const without = await app.request("/assets/app-abc123.js");
+    expect(without.status).toBe(200);
+    expect(without.headers.get("content-encoding")).toBeNull();
+    expect(without.headers.get("vary")).toMatch(/Accept-Encoding/i);
+  });
 });
