@@ -180,7 +180,7 @@ fn remove_stale_temp_files(dir: &std::path::Path) -> std::io::Result<()> {
     for entry in entries {
         let entry = entry?;
         let name = entry.file_name().to_string_lossy().into_owned();
-        if name.starts_with('.') && name.ends_with(".tmp.png") && name.len() >= ".tmp.png".len() + 1 {
+        if name.starts_with('.') && name.ends_with(".tmp.png") && name.len() > ".tmp.png".len() {
             let _ = std::fs::remove_file(entry.path());
         }
     }

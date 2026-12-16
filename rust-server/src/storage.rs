@@ -69,7 +69,7 @@ impl Storage {
     pub fn file_size(&self, id: &str, path: &str) -> Result<Option<u64>, AppError> {
         let full = self.file_path(id, path)?;
         match fs::metadata(full) {
-            Ok(m) => Ok(m.is_file().then(|| m.len())),
+            Ok(m) => Ok(m.is_file().then_some(m.len())),
             Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
             Err(e) => Err(e.into()),
         }

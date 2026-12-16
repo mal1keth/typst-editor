@@ -102,6 +102,7 @@ impl From<AppError> for CopyError {
 }
 
 /// Copies the visible template `slug` into a new project owned by `owner_id`.
+#[allow(clippy::result_large_err)] // AppError is large; boxing would touch every caller
 pub async fn copy_template(state: &AppState, slug: &str, owner_id: &str) -> Result<ProjectRow, CopyError> {
     copy_template_for(state, slug, owner_id, false).await
 }
@@ -109,6 +110,7 @@ pub async fn copy_template(state: &AppState, slug: &str, owner_id: &str) -> Resu
 /// As `copy_template`; `guest` makes the guest project cap part of the INSERT transaction
 /// (D-043). The copy runs in its own task and completes even when the caller is dropped, so a
 /// copied directory is never stranded without its row.
+#[allow(clippy::result_large_err)] // AppError is large; boxing would touch every caller
 pub async fn copy_template_for(
     state: &AppState,
     slug: &str,
@@ -121,6 +123,7 @@ pub async fn copy_template_for(
         .map_err(|e| CopyError::Other(AppError::internal(format!("template copy task failed: {e}"))))?
 }
 
+#[allow(clippy::result_large_err)] // AppError is large; boxing would touch every caller
 async fn copy_template_inner(
     state: &AppState,
     slug: &str,
@@ -461,7 +464,10 @@ mod tests {
         assert!(is_template_owner_login(&state.config, "meowner"));
         assert!(!is_template_owner_login(&state.config, "x"));
         let system = resolve_template_owner_id(&state).await.unwrap();
-        state.db.call(|c| Ok(insert_user(c, "own", "github", "9", Some("meOWNER")))).await.unwrap();
+        state.db.call(|c| {
+            insert_user(c, "own", "github", "9", Some("meOWNER"));
+            Ok(())
+        }).await.unwrap();
         assert_eq!(resolve_template_owner_id(&state).await.unwrap(), "own");
         assert_ne!(system, "own");
     }
