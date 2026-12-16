@@ -25,3 +25,13 @@
 - Rate-limit buckets live per server process: use a fresh `x-real-ip` per bucket-charging request
   and fresh emails (D-007 item 6), or you get spurious 429s.
 - `GET /api/projects` answers `{ owned: [...], collaborated: [...] }`, not an array.
+
+## Rust (from R-01)
+- The cargo lock queue can be 15+ minutes (other sessions' builds and benches). Never wrap
+  `.swarm/cargo.sh` in `timeout`; run it in the foreground and wait. Use `cargo.sh check` while iterating.
+- Piped output (`| tail`) stays empty until cargo finishes; that is normal.
+- Unit tests needing state: copy the pattern in `rust-server/src/state.rs` tests (Config::from_lookup
+  with DATA_DIR set to a tempfile dir, then AppState::new). HTTP tests: tower::ServiceExt::oneshot.
+- AppState, Config and Db fields are pub; Db has `from_connection` for tests.
+- Parity against Rust: `bash .swarm/cargo.sh build` first (it copies the binary into your worktree),
+  then `cd tests/parity && PARITY_TARGET=rust pnpm exec vitest run <files>`.

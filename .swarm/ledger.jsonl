@@ -54,3 +54,4 @@
 {"leaf": "F-02", "attempt": 2, "model": "sonnet", "status": "done", "wave": "fix", "note": "round 2: CR/LF 404-or-sanitised-200 ruling"}
 {"leaf": "F-01", "attempt": 1, "model": "sonnet", "status": "done", "wave": "fix"}
 {"leaf": "F-03", "attempt": 1, "model": "sonnet", "status": "done", "wave": "fix"}
+{"leaf": "R-01", "attempt": 1, "model": "sonnet", "status": "done", "wave": "R1"}

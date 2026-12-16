@@ -1687,6 +1687,8 @@
    "tier": "std",
    "risk": "normal",
    "owns": [
+    "rust-server/Cargo.lock",
+    "rust-server/Cargo.toml",
     "rust-server/src/http/"
    ],
    "reads": [
@@ -1705,11 +1707,12 @@
     "D-004",
     "D-005",
     "D-009",
-    "D-020",
-    "D-019",
-    "D-021",
     "D-018",
-    "D-031"
+    "D-019",
+    "D-020",
+    "D-021",
+    "D-031",
+    "D-037"
    ],
    "depends_on": [
     "K0-03",
