@@ -415,3 +415,21 @@ documentation_url, else `<message>` (D-029). The fake GitHub sends a documentati
 error, as real GitHub does.
 Why: check review of K2-11..K2-15; the UI shows these messages.
 Applies to: K2 fix leaf, R-13 (GitHub routes)
+
+## D-036: Outgoing GitHub calls: what is required (corrects D-009's wording)
+Decision: D-009's "free" list wrongly named things the K2 checks deliberately REQUIRE. Required in
+every outgoing GitHub call: an Authorization of `token <t>` or `Bearer <t>` (case-insensitive),
+a non-empty User-Agent. Required per call: the `recursive` query parameter on tree reads;
+`sort=updated` and `per_page=50` on the repo list; `"encoding": "base64"` on created blobs; a new
+tree built with `base_tree` plus a `"sha": null` entry per deleted path. Free: the Accept header,
+`recursive`'s value, call order, concurrency, `%2F`-encoding of the ref.
+Supersedes: the outgoing-GitHub clause of D-009.
+Why: wave review; the K2 subplanner's proposal said "require", and real GitHub semantics need them.
+Applies to: K2-11..K2-15 and their fix leaf, R-12, R-13
+
+## D-037: Rust debug builds optimise dependencies
+Decision: `rust-server/Cargo.toml` gets `[profile.dev.package."*"] opt-level = 2` (the crate
+itself stays unoptimised for fast rebuilds). The parity harness runs the debug binary; without
+this, bcrypt cost 12 takes seconds per hash and the register-heavy checks time out.
+Why: wave review finding on auth/same-origin.test.ts and rate-limit-other.test.ts.
+Applies to: the first Rust leaf after R-01 that owns Cargo.toml (R-02 gets it as an extra owned file)

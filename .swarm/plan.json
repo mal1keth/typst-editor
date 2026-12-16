@@ -2573,6 +2573,71 @@
    ],
    "acceptance": "bash .swarm/cargo.sh build && bash .swarm/cargo.sh test && cd tests/parity && PARITY_TARGET=rust pnpm exec vitest run test/ws/",
    "spec": "See .swarm/specs/R-19.md"
+  },
+  {
+   "id": "F-01",
+   "title": "GitHub check fixes (review of K2-11..K2-15)",
+   "kind": "fix",
+   "tier": "std",
+   "risk": "normal",
+   "owns": [
+    "tests/parity/test/github/"
+   ],
+   "reads": [
+    "tests/parity/test/github/",
+    "apps/server/src/routes/github.ts"
+   ],
+   "decisions": [
+    "D-003",
+    "D-005",
+    "D-007",
+    "D-009",
+    "D-035",
+    "D-036"
+   ],
+   "depends_on": [
+    "K2-11",
+    "K2-12",
+    "K2-13",
+    "K2-14",
+    "K2-15"
+   ],
+   "acceptance": "cd tests/parity && PARITY_TARGET=node pnpm exec vitest run test/github/ && pnpm --filter @typst-editor/parity type-check && pnpm --filter @typst-editor/parity lint",
+   "spec": "See .swarm/specs/F-01.md"
+  },
+  {
+   "id": "F-02",
+   "title": "auth/security check fixes (review of K1)",
+   "kind": "fix",
+   "tier": "std",
+   "risk": "normal",
+   "owns": [
+    "tests/parity/test/auth/session.test.ts",
+    "tests/parity/test/auth/oauth.test.ts",
+    "tests/parity/test/auth/oauth-callback.test.ts",
+    "tests/parity/test/security/cors.test.ts",
+    "tests/parity/test/security/content-disposition.test.ts",
+    "tests/parity/test/auth/same-origin.test.ts"
+   ],
+   "reads": [
+    "apps/server/src/routes/auth.ts"
+   ],
+   "decisions": [
+    "D-003",
+    "D-005",
+    "D-007",
+    "D-009"
+   ],
+   "depends_on": [
+    "K1-09",
+    "K1-10",
+    "K1-11",
+    "K1-12",
+    "K1-14",
+    "K1-15"
+   ],
+   "acceptance": "cd tests/parity && PARITY_TARGET=node pnpm exec vitest run test/auth/ test/security/ && pnpm --filter @typst-editor/parity type-check && pnpm --filter @typst-editor/parity lint",
+   "spec": "See .swarm/specs/F-02.md"
   }
  ]
 }
