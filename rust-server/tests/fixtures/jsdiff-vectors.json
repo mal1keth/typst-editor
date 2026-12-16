@@ -1,0 +1,1059 @@
+[
+ {
+  "name": "identical",
+  "file": "main.typ",
+  "old": "line 1\nline 2\nline 3\nline 4\nline 5\nline 6\nline 7\nline 8\nline 9\nline 10\nline 11\nline 12\nline 13\nline 14\nline 15\nline 16\nline 17\nline 18\nline 19\nline 20\n",
+  "new": "line 1\nline 2\nline 3\nline 4\nline 5\nline 6\nline 7\nline 8\nline 9\nline 10\nline 11\nline 12\nline 13\nline 14\nline 15\nline 16\nline 17\nline 18\nline 19\nline 20\n",
+  "patch": "Index: main.typ\n===================================================================\n--- main.typ\t\n+++ main.typ\t\n"
+ },
+ {
+  "name": "both empty",
+  "file": "main.typ",
+  "old": "",
+  "new": "",
+  "patch": "Index: main.typ\n===================================================================\n--- main.typ\t\n+++ main.typ\t\n"
+ },
+ {
+  "name": "empty to text",
+  "file": "main.typ",
+  "old": "",
+  "new": "hello\nworld\n",
+  "patch": "Index: main.typ\n===================================================================\n--- main.typ\t\n+++ main.typ\t\n@@ -0,0 +1,2 @@\n+hello\n+world\n"
+ },
+ {
+  "name": "text to empty",
+  "file": "main.typ",
+  "old": "hello\nworld\n",
+  "new": "",
+  "patch": "Index: main.typ\n===================================================================\n--- main.typ\t\n+++ main.typ\t\n@@ -1,2 +0,0 @@\n-hello\n-world\n"
+ },
+ {
+  "name": "empty to text no final newline",
+  "file": "main.typ",
+  "old": "",
+  "new": "hello",
+  "patch": "Index: main.typ\n===================================================================\n--- main.typ\t\n+++ main.typ\t\n@@ -0,0 +1,1 @@\n+hello\n\\ No newline at end of file\n"
+ },
+ {
+  "name": "text no final newline to empty",
+  "file": "main.typ",
+  "old": "hello",
+  "new": "",
+  "patch": "Index: main.typ\n===================================================================\n--- main.typ\t\n+++ main.typ\t\n@@ -1,1 +0,0 @@\n-hello\n\\ No newline at end of file\n"
+ },
+ {
+  "name": "insert at start",
+  "file": "main.typ",
+  "old": "line 1\nline 2\nline 3\nline 4\nline 5\nline 6\nline 7\nline 8\nline 9\nline 10\nline 11\nline 12\nline 13\nline 14\nline 15\nline 16\nline 17\nline 18\nline 19\nline 20\n",
+  "new": "inserted\nline 1\nline 2\nline 3\nline 4\nline 5\nline 6\nline 7\nline 8\nline 9\nline 10\nline 11\nline 12\nline 13\nline 14\nline 15\nline 16\nline 17\nline 18\nline 19\nline 20\n",
+  "patch": "Index: main.typ\n===================================================================\n--- main.typ\t\n+++ main.typ\t\n@@ -1,3 +1,4 @@\n+inserted\n line 1\n line 2\n line 3\n"
+ },
+ {
+  "name": "insert in middle",
+  "file": "main.typ",
+  "old": "line 1\nline 2\nline 3\nline 4\nline 5\nline 6\nline 7\nline 8\nline 9\nline 10\nline 11\nline 12\nline 13\nline 14\nline 15\nline 16\nline 17\nline 18\nline 19\nline 20\n",
+  "new": "line 1\nline 2\nline 3\nline 4\nline 5\nline 6\nline 7\nline 8\nline 9\nline 10\nmiddle\nline 11\nline 12\nline 13\nline 14\nline 15\nline 16\nline 17\nline 18\nline 19\nline 20",
+  "patch": "Index: main.typ\n===================================================================\n--- main.typ\t\n+++ main.typ\t\n@@ -8,6 +8,7 @@\n line 8\n line 9\n line 10\n+middle\n line 11\n line 12\n line 13\n@@ -17,4 +18,4 @@\n line 17\n line 18\n line 19\n-line 20\n+line 20\n\\ No newline at end of file\n"
+ },
+ {
+  "name": "insert at end",
+  "file": "main.typ",
+  "old": "line 1\nline 2\nline 3\nline 4\nline 5\nline 6\nline 7\nline 8\nline 9\nline 10\nline 11\nline 12\nline 13\nline 14\nline 15\nline 16\nline 17\nline 18\nline 19\nline 20\n",
+  "new": "line 1\nline 2\nline 3\nline 4\nline 5\nline 6\nline 7\nline 8\nline 9\nline 10\nline 11\nline 12\nline 13\nline 14\nline 15\nline 16\nline 17\nline 18\nline 19\nline 20\ntail\n",
+  "patch": "Index: main.typ\n===================================================================\n--- main.typ\t\n+++ main.typ\t\n@@ -18,3 +18,4 @@\n line 18\n line 19\n line 20\n+tail\n"
+ },
+ {
+  "name": "delete at start",
+  "file": "main.typ",
+  "old": "line 1\nline 2\nline 3\nline 4\nline 5\nline 6\nline 7\nline 8\nline 9\nline 10\nline 11\nline 12\nline 13\nline 14\nline 15\nline 16\nline 17\nline 18\nline 19\nline 20\n",
+  "new": "line 2\nline 3\nline 4\nline 5\nline 6\nline 7\nline 8\nline 9\nline 10\nline 11\nline 12\nline 13\nline 14\nline 15\nline 16\nline 17\nline 18\nline 19\nline 20",
+  "patch": "Index: main.typ\n===================================================================\n--- main.typ\t\n+++ main.typ\t\n@@ -1,4 +1,3 @@\n-line 1\n line 2\n line 3\n line 4\n@@ -17,4 +16,4 @@\n line 17\n line 18\n line 19\n-line 20\n+line 20\n\\ No newline at end of file\n"
+ },
+ {
+  "name": "delete in middle",
+  "file": "main.typ",
+  "old": "line 1\nline 2\nline 3\nline 4\nline 5\nline 6\nline 7\nline 8\nline 9\nline 10\nline 11\nline 12\nline 13\nline 14\nline 15\nline 16\nline 17\nline 18\nline 19\nline 20\n",
+  "new": "line 1\nline 2\nline 3\nline 4\nline 5\nline 6\nline 7\nline 8\nline 9\nline 11\nline 12\nline 13\nline 14\nline 15\nline 16\nline 17\nline 18\nline 19\nline 20",
+  "patch": "Index: main.typ\n===================================================================\n--- main.typ\t\n+++ main.typ\t\n@@ -7,7 +7,6 @@\n line 7\n line 8\n line 9\n-line 10\n line 11\n line 12\n line 13\n@@ -17,4 +16,4 @@\n line 17\n line 18\n line 19\n-line 20\n+line 20\n\\ No newline at end of file\n"
+ },
+ {
+  "name": "delete at end",
+  "file": "main.typ",
+  "old": "line 1\nline 2\nline 3\nline 4\nline 5\nline 6\nline 7\nline 8\nline 9\nline 10\nline 11\nline 12\nline 13\nline 14\nline 15\nline 16\nline 17\nline 18\nline 19\nline 20\n",
+  "new": "line 1\nline 2\nline 3\nline 4\nline 5\nline 6\nline 7\nline 8\nline 9\nline 10\nline 11\nline 12\nline 13\nline 14\nline 15\nline 16\nline 17\nline 18\nline 19\n",
+  "patch": "Index: main.typ\n===================================================================\n--- main.typ\t\n+++ main.typ\t\n@@ -17,4 +17,3 @@\n line 17\n line 18\n line 19\n-line 20\n"
+ },
+ {
+  "name": "replace at start",
+  "file": "main.typ",
+  "old": "line 1\nline 2\nline 3\nline 4\nline 5\nline 6\nline 7\nline 8\nline 9\nline 10\nline 11\nline 12\nline 13\nline 14\nline 15\nline 16\nline 17\nline 18\nline 19\nline 20\n",
+  "new": "FIRST\nline 2\nline 3\nline 4\nline 5\nline 6\nline 7\nline 8\nline 9\nline 10\nline 11\nline 12\nline 13\nline 14\nline 15\nline 16\nline 17\nline 18\nline 19\nline 20",
+  "patch": "Index: main.typ\n===================================================================\n--- main.typ\t\n+++ main.typ\t\n@@ -1,4 +1,4 @@\n-line 1\n+FIRST\n line 2\n line 3\n line 4\n@@ -17,4 +17,4 @@\n line 17\n line 18\n line 19\n-line 20\n+line 20\n\\ No newline at end of file\n"
+ },
+ {
+  "name": "replace in middle",
+  "file": "main.typ",
+  "old": "line 1\nline 2\nline 3\nline 4\nline 5\nline 6\nline 7\nline 8\nline 9\nline 10\nline 11\nline 12\nline 13\nline 14\nline 15\nline 16\nline 17\nline 18\nline 19\nline 20\n",
+  "new": "line 1\nline 2\nline 3\nline 4\nline 5\nline 6\nline 7\nline 8\nline 9\nMIDDLE\nline 11\nline 12\nline 13\nline 14\nline 15\nline 16\nline 17\nline 18\nline 19\nline 20",
+  "patch": "Index: main.typ\n===================================================================\n--- main.typ\t\n+++ main.typ\t\n@@ -7,7 +7,7 @@\n line 7\n line 8\n line 9\n-line 10\n+MIDDLE\n line 11\n line 12\n line 13\n@@ -17,4 +17,4 @@\n line 17\n line 18\n line 19\n-line 20\n+line 20\n\\ No newline at end of file\n"
+ },
+ {
+  "name": "replace at end",
+  "file": "main.typ",
+  "old": "line 1\nline 2\nline 3\nline 4\nline 5\nline 6\nline 7\nline 8\nline 9\nline 10\nline 11\nline 12\nline 13\nline 14\nline 15\nline 16\nline 17\nline 18\nline 19\nline 20\n",
+  "new": "line 1\nline 2\nline 3\nline 4\nline 5\nline 6\nline 7\nline 8\nline 9\nline 10\nline 11\nline 12\nline 13\nline 14\nline 15\nline 16\nline 17\nline 18\nLAST\nline 20\n",
+  "patch": "Index: main.typ\n===================================================================\n--- main.typ\t\n+++ main.typ\t\n@@ -16,5 +16,5 @@\n line 16\n line 17\n line 18\n-line 19\n+LAST\n line 20\n"
+ },
+ {
+  "name": "two distant changes",
+  "file": "main.typ",
+  "old": "line 1\nline 2\nline 3\nline 4\nline 5\nline 6\nline 7\nline 8\nline 9\nline 10\nline 11\nline 12\nline 13\nline 14\nline 15\nline 16\nline 17\nline 18\nline 19\nline 20\n",
+  "new": "line 1\nline 2\nA\nline 4\nline 5\nline 6\nline 7\nline 8\nline 9\nline 10\nline 11\nline 12\nline 13\nline 14\nline 15\nline 16\nline 17\nB\nline 19\nline 20",
+  "patch": "Index: main.typ\n===================================================================\n--- main.typ\t\n+++ main.typ\t\n@@ -1,6 +1,6 @@\n line 1\n line 2\n-line 3\n+A\n line 4\n line 5\n line 6\n@@ -15,6 +15,6 @@\n line 15\n line 16\n line 17\n-line 18\n+B\n line 19\n-line 20\n+line 20\n\\ No newline at end of file\n"
+ },
+ {
+  "name": "two close changes merge",
+  "file": "main.typ",
+  "old": "line 1\nline 2\nline 3\nline 4\nline 5\nline 6\nline 7\nline 8\nline 9\nline 10\nline 11\nline 12\nline 13\nline 14\nline 15\nline 16\nline 17\nline 18\nline 19\nline 20\n",
+  "new": "line 1\nline 2\nline 3\nline 4\nline 5\nline 6\nline 7\nline 8\nA\nline 10\nline 11\nB\nline 13\nline 14\nline 15\nline 16\nline 17\nline 18\nline 19\nline 20",
+  "patch": "Index: main.typ\n===================================================================\n--- main.typ\t\n+++ main.typ\t\n@@ -6,10 +6,10 @@\n line 6\n line 7\n line 8\n-line 9\n+A\n line 10\n line 11\n-line 12\n+B\n line 13\n line 14\n line 15\n@@ -17,4 +17,4 @@\n line 17\n line 18\n line 19\n-line 20\n+line 20\n\\ No newline at end of file\n"
+ },
+ {
+  "name": "two changes six lines apart",
+  "file": "main.typ",
+  "old": "line 1\nline 2\nline 3\nline 4\nline 5\nline 6\nline 7\nline 8\nline 9\nline 10\nline 11\nline 12\nline 13\nline 14\nline 15\nline 16\nline 17\nline 18\nline 19\nline 20\n",
+  "new": "line 1\nline 2\nline 3\nline 4\nline 5\nA\nline 7\nline 8\nline 9\nline 10\nline 11\nline 12\nB\nline 14\nline 15\nline 16\nline 17\nline 18\nline 19\nline 20",
+  "patch": "Index: main.typ\n===================================================================\n--- main.typ\t\n+++ main.typ\t\n@@ -3,18 +3,18 @@\n line 3\n line 4\n line 5\n-line 6\n+A\n line 7\n line 8\n line 9\n line 10\n line 11\n line 12\n-line 13\n+B\n line 14\n line 15\n line 16\n line 17\n line 18\n line 19\n-line 20\n+line 20\n\\ No newline at end of file\n"
+ },
+ {
+  "name": "two changes seven lines apart",
+  "file": "main.typ",
+  "old": "line 1\nline 2\nline 3\nline 4\nline 5\nline 6\nline 7\nline 8\nline 9\nline 10\nline 11\nline 12\nline 13\nline 14\nline 15\nline 16\nline 17\nline 18\nline 19\nline 20\n",
+  "new": "line 1\nline 2\nline 3\nline 4\nline 5\nA\nline 7\nline 8\nline 9\nline 10\nline 11\nline 12\nline 13\nB\nline 15\nline 16\nline 17\nline 18\nline 19\nline 20",
+  "patch": "Index: main.typ\n===================================================================\n--- main.typ\t\n+++ main.typ\t\n@@ -3,7 +3,7 @@\n line 3\n line 4\n line 5\n-line 6\n+A\n line 7\n line 8\n line 9\n@@ -11,10 +11,10 @@\n line 11\n line 12\n line 13\n-line 14\n+B\n line 15\n line 16\n line 17\n line 18\n line 19\n-line 20\n+line 20\n\\ No newline at end of file\n"
+ },
+ {
+  "name": "missing final newline on old",
+  "file": "main.typ",
+  "old": "a\nb\nc",
+  "new": "a\nb\nc\n",
+  "patch": "Index: main.typ\n===================================================================\n--- main.typ\t\n+++ main.typ\t\n@@ -1,3 +1,3 @@\n a\n b\n-c\n\\ No newline at end of file\n+c\n"
+ },
+ {
+  "name": "missing final newline on new",
+  "file": "main.typ",
+  "old": "a\nb\nc\n",
+  "new": "a\nb\nc",
+  "patch": "Index: main.typ\n===================================================================\n--- main.typ\t\n+++ main.typ\t\n@@ -1,3 +1,3 @@\n a\n b\n-c\n+c\n\\ No newline at end of file\n"
+ },
+ {
+  "name": "missing final newline on both, changed",
+  "file": "main.typ",
+  "old": "a\nb\nc",
+  "new": "a\nB\nc",
+  "patch": "Index: main.typ\n===================================================================\n--- main.typ\t\n+++ main.typ\t\n@@ -1,3 +1,3 @@\n a\n-b\n+B\n c\n\\ No newline at end of file\n"
+ },
+ {
+  "name": "missing final newline on both, same last line changed",
+  "file": "main.typ",
+  "old": "a\nb\nc",
+  "new": "a\nb\nd",
+  "patch": "Index: main.typ\n===================================================================\n--- main.typ\t\n+++ main.typ\t\n@@ -1,3 +1,3 @@\n a\n b\n-c\n\\ No newline at end of file\n+d\n\\ No newline at end of file\n"
+ },
+ {
+  "name": "single line no newline",
+  "file": "main.typ",
+  "old": "x",
+  "new": "y",
+  "patch": "Index: main.typ\n===================================================================\n--- main.typ\t\n+++ main.typ\t\n@@ -1,1 +1,1 @@\n-x\n\\ No newline at end of file\n+y\n\\ No newline at end of file\n"
+ },
+ {
+  "name": "single line newline",
+  "file": "main.typ",
+  "old": "x\n",
+  "new": "y\n",
+  "patch": "Index: main.typ\n===================================================================\n--- main.typ\t\n+++ main.typ\t\n@@ -1,1 +1,1 @@\n-x\n+y\n"
+ },
+ {
+  "name": "only newlines",
+  "file": "main.typ",
+  "old": "\n\n\n",
+  "new": "\n\n",
+  "patch": "Index: main.typ\n===================================================================\n--- main.typ\t\n+++ main.typ\t\n@@ -1,3 +1,2 @@\n \n \n-\n"
+ },
+ {
+  "name": "blank lines inserted",
+  "file": "main.typ",
+  "old": "a\nb\n",
+  "new": "a\n\n\nb\n",
+  "patch": "Index: main.typ\n===================================================================\n--- main.typ\t\n+++ main.typ\t\n@@ -1,2 +1,4 @@\n a\n+\n+\n b\n"
+ },
+ {
+  "name": "CRLF both",
+  "file": "main.typ",
+  "old": "a\r\nb\r\nc\r\n",
+  "new": "a\r\nB\r\nc\r\n",
+  "patch": "Index: main.typ\n===================================================================\n--- main.typ\t\n+++ main.typ\t\n@@ -1,3 +1,3 @@\n a\r\n-b\r\n+B\r\n c\r\n"
+ },
+ {
+  "name": "CRLF to LF",
+  "file": "main.typ",
+  "old": "a\r\nb\r\nc\r\n",
+  "new": "a\nb\nc\n",
+  "patch": "Index: main.typ\n===================================================================\n--- main.typ\t\n+++ main.typ\t\n@@ -1,3 +1,3 @@\n-a\r\n-b\r\n-c\r\n+a\n+b\n+c\n"
+ },
+ {
+  "name": "LF to CRLF",
+  "file": "main.typ",
+  "old": "a\nb\nc\n",
+  "new": "a\r\nb\r\nc\r\n",
+  "patch": "Index: main.typ\n===================================================================\n--- main.typ\t\n+++ main.typ\t\n@@ -1,3 +1,3 @@\n-a\n-b\n-c\n+a\r\n+b\r\n+c\r\n"
+ },
+ {
+  "name": "CRLF missing final newline",
+  "file": "main.typ",
+  "old": "a\r\nb\r\nc",
+  "new": "a\r\nb\r\nc\r\n",
+  "patch": "Index: main.typ\n===================================================================\n--- main.typ\t\n+++ main.typ\t\n@@ -1,3 +1,3 @@\n a\r\n b\r\n-c\n\\ No newline at end of file\n+c\r\n"
+ },
+ {
+  "name": "lone CR",
+  "file": "main.typ",
+  "old": "a\rb\nc\n",
+  "new": "a\rb\nd\n",
+  "patch": "Index: main.typ\n===================================================================\n--- main.typ\t\n+++ main.typ\t\n@@ -1,2 +1,2 @@\n a\rb\n-c\n+d\n"
+ },
+ {
+  "name": "trailing whitespace",
+  "file": "main.typ",
+  "old": "a \nb\n",
+  "new": "a\nb\n",
+  "patch": "Index: main.typ\n===================================================================\n--- main.typ\t\n+++ main.typ\t\n@@ -1,2 +1,2 @@\n-a \n+a\n b\n"
+ },
+ {
+  "name": "non-ASCII",
+  "file": "main.typ",
+  "old": "héllo\nwörld\n日本語\n",
+  "new": "héllo\nwörld!\n日本語\n",
+  "patch": "Index: main.typ\n===================================================================\n--- main.typ\t\n+++ main.typ\t\n@@ -1,3 +1,3 @@\n héllo\n-wörld\n+wörld!\n 日本語\n"
+ },
+ {
+  "name": "emoji and astral",
+  "file": "main.typ",
+  "old": "😀\nb\n𝒳\n",
+  "new": "😀\nc\n𝒳\n",
+  "patch": "Index: main.typ\n===================================================================\n--- main.typ\t\n+++ main.typ\t\n@@ -1,3 +1,3 @@\n 😀\n-b\n+c\n 𝒳\n"
+ },
+ {
+  "name": "non-ASCII file name",
+  "file": "Übung/日本.typ",
+  "old": "a\n",
+  "new": "b\n",
+  "patch": "Index: Übung/日本.typ\n===================================================================\n--- Übung/日本.typ\t\n+++ Übung/日本.typ\t\n@@ -1,1 +1,1 @@\n-a\n+b\n"
+ },
+ {
+  "name": "file name with spaces",
+  "file": "my folder/my file.typ",
+  "old": "a\n",
+  "new": "b\n",
+  "patch": "Index: my folder/my file.typ\n===================================================================\n--- my folder/my file.typ\t\n+++ my folder/my file.typ\t\n@@ -1,1 +1,1 @@\n-a\n+b\n"
+ },
+ {
+  "name": "repeated lines ambiguous 1",
+  "file": "main.typ",
+  "old": "a\na\na\na\n",
+  "new": "a\na\n",
+  "patch": "Index: main.typ\n===================================================================\n--- main.typ\t\n+++ main.typ\t\n@@ -1,4 +1,2 @@\n a\n a\n-a\n-a\n"
+ },
+ {
+  "name": "repeated lines ambiguous 2",
+  "file": "main.typ",
+  "old": "a\nb\na\nb\na\nb\n",
+  "new": "b\na\nb\na\n",
+  "patch": "Index: main.typ\n===================================================================\n--- main.typ\t\n+++ main.typ\t\n@@ -1,6 +1,4 @@\n-a\n b\n a\n b\n a\n-b\n"
+ },
+ {
+  "name": "repeated lines ambiguous 3",
+  "file": "main.typ",
+  "old": "x\ny\nx\ny\nx\n",
+  "new": "y\nx\ny\nx\ny\n",
+  "patch": "Index: main.typ\n===================================================================\n--- main.typ\t\n+++ main.typ\t\n@@ -1,5 +1,5 @@\n-x\n y\n x\n y\n x\n+y\n"
+ },
+ {
+  "name": "repeated lines insert among duplicates",
+  "file": "main.typ",
+  "old": "a\na\na\n",
+  "new": "a\na\na\na\n",
+  "patch": "Index: main.typ\n===================================================================\n--- main.typ\t\n+++ main.typ\t\n@@ -1,3 +1,4 @@\n a\n a\n a\n+a\n"
+ },
+ {
+  "name": "repeated blocks",
+  "file": "main.typ",
+  "old": "{\n}\n{\n}\n{\n}\n",
+  "new": "{\n}\n{\nx\n}\n{\n}\n",
+  "patch": "Index: main.typ\n===================================================================\n--- main.typ\t\n+++ main.typ\t\n@@ -1,6 +1,7 @@\n {\n }\n {\n+x\n }\n {\n }\n"
+ },
+ {
+  "name": "swap two lines",
+  "file": "main.typ",
+  "old": "one\ntwo\nthree\nfour\n",
+  "new": "one\nthree\ntwo\nfour\n",
+  "patch": "Index: main.typ\n===================================================================\n--- main.typ\t\n+++ main.typ\t\n@@ -1,4 +1,4 @@\n one\n-two\n three\n+two\n four\n"
+ },
+ {
+  "name": "move block",
+  "file": "main.typ",
+  "old": "line 1\nline 2\nline 3\nline 4\nline 5\nline 6\nline 7\nline 8\nline 9\nline 10\nline 11\nline 12\n",
+  "new": "line 1\nline 5\nline 6\nline 7\nline 8\nline 9\nline 10\nline 11\nline 12\nline 2\nline 3\nline 4\n",
+  "patch": "Index: main.typ\n===================================================================\n--- main.typ\t\n+++ main.typ\t\n@@ -1,7 +1,4 @@\n line 1\n-line 2\n-line 3\n-line 4\n line 5\n line 6\n line 7\n@@ -10,3 +7,6 @@\n line 10\n line 11\n line 12\n+line 2\n+line 3\n+line 4\n"
+ },
+ {
+  "name": "complete rewrite",
+  "file": "main.typ",
+  "old": "line 1\nline 2\nline 3\nline 4\nline 5\nline 6\nline 7\nline 8\n",
+  "new": "other 1\nother 2\nother 3\nother 4\nother 5\nother 6\nother 7\nother 8\n",
+  "patch": "Index: main.typ\n===================================================================\n--- main.typ\t\n+++ main.typ\t\n@@ -1,8 +1,8 @@\n-line 1\n-line 2\n-line 3\n-line 4\n-line 5\n-line 6\n-line 7\n-line 8\n+other 1\n+other 2\n+other 3\n+other 4\n+other 5\n+other 6\n+other 7\n+other 8\n"
+ },
+ {
+  "name": "typst document",
+  "file": "main.typ",
+  "old": "#set page(width: 10cm)\n= Title\n\nSome text.\n\n#lorem(20)\n",
+  "new": "#set page(width: 12cm)\n= Title\n\nSome text here.\n\n#lorem(20)\n\n== More\n",
+  "patch": "Index: main.typ\n===================================================================\n--- main.typ\t\n+++ main.typ\t\n@@ -1,6 +1,8 @@\n-#set page(width: 10cm)\n+#set page(width: 12cm)\n = Title\n \n-Some text.\n+Some text here.\n \n #lorem(20)\n+\n+== More\n"
+ },
+ {
+  "name": "long common prefix and suffix",
+  "file": "main.typ",
+  "old": "line 1\nline 2\nline 3\nline 4\nline 5\nline 6\nline 7\nline 8\nline 9\nline 10\nline 11\nline 12\nline 13\nline 14\nline 15\nline 16\nline 17\nline 18\nline 19\nline 20\nline 21\nline 22\nline 23\nline 24\nline 25\nline 26\nline 27\nline 28\nline 29\nline 30\nline 31\nline 32\nline 33\nline 34\nline 35\nline 36\nline 37\nline 38\nline 39\nline 40\nline 41\nline 42\nline 43\nline 44\nline 45\nline 46\nline 47\nline 48\nline 49\nline 50\nline 51\nline 52\nline 53\nline 54\nline 55\nline 56\nline 57\nline 58\nline 59\nline 60\nline 61\nline 62\nline 63\nline 64\nline 65\nline 66\nline 67\nline 68\nline 69\nline 70\nline 71\nline 72\nline 73\nline 74\nline 75\nline 76\nline 77\nline 78\nline 79\nline 80\nline 81\nline 82\nline 83\nline 84\nline 85\nline 86\nline 87\nline 88\nline 89\nline 90\nline 91\nline 92\nline 93\nline 94\nline 95\nline 96\nline 97\nline 98\nline 99\nline 100\n",
+  "new": "line 1\nline 2\nline 3\nline 4\nline 5\nline 6\nline 7\nline 8\nline 9\nline 10\nline 11\nline 12\nline 13\nline 14\nline 15\nline 16\nline 17\nline 18\nline 19\nline 20\nline 21\nline 22\nline 23\nline 24\nline 25\nline 26\nline 27\nline 28\nline 29\nline 30\nline 31\nline 32\nline 33\nline 34\nline 35\nline 36\nline 37\nline 38\nline 39\nline 40\nline 41\nline 42\nline 43\nline 44\nline 45\nline 46\nline 47\nline 48\nline 49\nline fifty\nline 51\nline 52\nline 53\nline 54\nline 55\nline 56\nline 57\nline 58\nline 59\nline 60\nline 61\nline 62\nline 63\nline 64\nline 65\nline 66\nline 67\nline 68\nline 69\nline 70\nline 71\nline 72\nline 73\nline 74\nline 75\nline 76\nline 77\nline 78\nline 79\nline 80\nline 81\nline 82\nline 83\nline 84\nline 85\nline 86\nline 87\nline 88\nline 89\nline 90\nline 91\nline 92\nline 93\nline 94\nline 95\nline 96\nline 97\nline 98\nline 99\nline 100\n",
+  "patch": "Index: main.typ\n===================================================================\n--- main.typ\t\n+++ main.typ\t\n@@ -47,7 +47,7 @@\n line 47\n line 48\n line 49\n-line 50\n+line fifty\n line 51\n line 52\n line 53\n"
+ },
+ {
+  "name": "many scattered edits",
+  "file": "main.typ",
+  "old": "line 1\nline 2\nline 3\nline 4\nline 5\nline 6\nline 7\nline 8\nline 9\nline 10\nline 11\nline 12\nline 13\nline 14\nline 15\nline 16\nline 17\nline 18\nline 19\nline 20\nline 21\nline 22\nline 23\nline 24\nline 25\nline 26\nline 27\nline 28\nline 29\nline 30\nline 31\nline 32\nline 33\nline 34\nline 35\nline 36\nline 37\nline 38\nline 39\nline 40\nline 41\nline 42\nline 43\nline 44\nline 45\nline 46\nline 47\nline 48\nline 49\nline 50\nline 51\nline 52\nline 53\nline 54\nline 55\nline 56\nline 57\nline 58\nline 59\nline 60\n",
+  "new": "line 1\nline 2\nline 3\nline 4 edited\nline 5\nline 6\nline 7\nline 8\nline 9\nline 10\nline 11 edited\nline 12\nline 13\nline 14\nline 15\nline 16\nline 17\nline 18 edited\nline 19\nline 20\nline 21\nline 22\nline 23\nline 24\nline 25 edited\nline 26\nline 27\nline 28\nline 29\nline 30\nline 31\nline 32 edited\nline 33\nline 34\nline 35\nline 36\nline 37\nline 38\nline 39 edited\nline 40\nline 41\nline 42\nline 43\nline 44\nline 45\nline 46 edited\nline 47\nline 48\nline 49\nline 50\nline 51\nline 52\nline 53 edited\nline 54\nline 55\nline 56\nline 57\nline 58\nline 59\nline 60 edited\n",
+  "patch": "Index: main.typ\n===================================================================\n--- main.typ\t\n+++ main.typ\t\n@@ -1,60 +1,60 @@\n line 1\n line 2\n line 3\n-line 4\n+line 4 edited\n line 5\n line 6\n line 7\n line 8\n line 9\n line 10\n-line 11\n+line 11 edited\n line 12\n line 13\n line 14\n line 15\n line 16\n line 17\n-line 18\n+line 18 edited\n line 19\n line 20\n line 21\n line 22\n line 23\n line 24\n-line 25\n+line 25 edited\n line 26\n line 27\n line 28\n line 29\n line 30\n line 31\n-line 32\n+line 32 edited\n line 33\n line 34\n line 35\n line 36\n line 37\n line 38\n-line 39\n+line 39 edited\n line 40\n line 41\n line 42\n line 43\n line 44\n line 45\n-line 46\n+line 46 edited\n line 47\n line 48\n line 49\n line 50\n line 51\n line 52\n-line 53\n+line 53 edited\n line 54\n line 55\n line 56\n line 57\n line 58\n line 59\n-line 60\n+line 60 edited\n"
+ },
+ {
+  "name": "delete whole middle",
+  "file": "main.typ",
+  "old": "line 1\nline 2\nline 3\nline 4\nline 5\nline 6\nline 7\nline 8\nline 9\nline 10\nline 11\nline 12\nline 13\nline 14\nline 15\nline 16\nline 17\nline 18\nline 19\nline 20\nline 21\nline 22\nline 23\nline 24\nline 25\nline 26\nline 27\nline 28\nline 29\nline 30\n",
+  "new": "line 1\nline 2\nline 3\nline 4\nline 5\nline 26\nline 27\nline 28\nline 29\nline 30\n",
+  "patch": "Index: main.typ\n===================================================================\n--- main.typ\t\n+++ main.typ\t\n@@ -3,26 +3,6 @@\n line 3\n line 4\n line 5\n-line 6\n-line 7\n-line 8\n-line 9\n-line 10\n-line 11\n-line 12\n-line 13\n-line 14\n-line 15\n-line 16\n-line 17\n-line 18\n-line 19\n-line 20\n-line 21\n-line 22\n-line 23\n-line 24\n-line 25\n line 26\n line 27\n line 28\n"
+ },
+ {
+  "name": "create from nothing",
+  "file": "new/file.typ",
+  "old": "",
+  "new": "line 1\nline 2\nline 3\nline 4\nline 5\n",
+  "patch": "Index: new/file.typ\n===================================================================\n--- new/file.typ\t\n+++ new/file.typ\t\n@@ -0,0 +1,5 @@\n+line 1\n+line 2\n+line 3\n+line 4\n+line 5\n"
+ },
+ {
+  "name": "delete to nothing",
+  "file": "old/file.typ",
+  "old": "line 1\nline 2\nline 3\nline 4\nline 5\n",
+  "new": "",
+  "patch": "Index: old/file.typ\n===================================================================\n--- old/file.typ\t\n+++ old/file.typ\t\n@@ -1,5 +0,0 @@\n-line 1\n-line 2\n-line 3\n-line 4\n-line 5\n"
+ },
+ {
+  "name": "fuzz 0",
+  "file": "main.typ",
+  "old": "\nx\n\n\na\nx\n\nx\n\n",
+  "new": "a\nc\nb\nb",
+  "patch": "Index: main.typ\n===================================================================\n--- main.typ\t\n+++ main.typ\t\n@@ -1,9 +1,4 @@\n-\n-x\n-\n-\n a\n-x\n-\n-x\n-\n+c\n+b\n+b\n\\ No newline at end of file\n"
+ },
+ {
+  "name": "fuzz 1",
+  "file": "main.typ",
+  "old": "x\na\nc\n\nb\nb\nb\nx\nx\nc\nc",
+  "new": "a\nb\nb\nc\nx\nc\n\nb\nc\nx\nx\n",
+  "patch": "Index: main.typ\n===================================================================\n--- main.typ\t\n+++ main.typ\t\n@@ -1,11 +1,11 @@\n-x\n a\n+b\n+b\n c\n+x\n+c\n \n b\n-b\n-b\n+c\n x\n x\n-c\n-c\n\\ No newline at end of file\n"
+ },
+ {
+  "name": "fuzz 2",
+  "file": "main.typ",
+  "old": "x\n\na\nc\n",
+  "new": "b\n",
+  "patch": "Index: main.typ\n===================================================================\n--- main.typ\t\n+++ main.typ\t\n@@ -1,4 +1,1 @@\n-x\n-\n-a\n-c\n+b\n"
+ },
+ {
+  "name": "fuzz 3",
+  "file": "main.typ",
+  "old": "b\nc\nc\nx\nc\na\nb\na\n\n",
+  "new": "\n",
+  "patch": "Index: main.typ\n===================================================================\n--- main.typ\t\n+++ main.typ\t\n@@ -1,9 +1,1 @@\n-b\n-c\n-c\n-x\n-c\n-a\n-b\n-a\n \n"
+ },
+ {
+  "name": "fuzz 4",
+  "file": "main.typ",
+  "old": "b\nx\nc\n",
+  "new": "\n\na\nc\nc\nc\n",
+  "patch": "Index: main.typ\n===================================================================\n--- main.typ\t\n+++ main.typ\t\n@@ -1,3 +1,6 @@\n-b\n-x\n+\n+\n+a\n c\n+c\n+c\n"
+ },
+ {
+  "name": "fuzz 5",
+  "file": "main.typ",
+  "old": "x\nb\nc\nx\n",
+  "new": "\n\nb\nx\n\nb\n\nx\n",
+  "patch": "Index: main.typ\n===================================================================\n--- main.typ\t\n+++ main.typ\t\n@@ -1,4 +1,8 @@\n+\n+\n+b\n x\n+\n b\n-c\n+\n x\n"
+ },
+ {
+  "name": "fuzz 6",
+  "file": "main.typ",
+  "old": "c\n\nx\nc\n\na\n",
+  "new": "b\nc\nx\nb\nx\nb\nx\nc\nc\na\nb\n\nx\n",
+  "patch": "Index: main.typ\n===================================================================\n--- main.typ\t\n+++ main.typ\t\n@@ -1,6 +1,13 @@\n+b\n c\n-\n x\n+b\n+x\n+b\n+x\n c\n-\n+c\n a\n+b\n+\n+x\n"
+ },
+ {
+  "name": "fuzz 7",
+  "file": "main.typ",
+  "old": "c\nx\nb\na\nb\nc\n\n\n\nc\n",
+  "new": "a\nc\nb\n\nc\nb\n\nb\nb\nb\nb\na\n",
+  "patch": "Index: main.typ\n===================================================================\n--- main.typ\t\n+++ main.typ\t\n@@ -1,10 +1,12 @@\n-c\n-x\n-b\n a\n-b\n c\n+b\n \n-\n-\n c\n+b\n+\n+b\n+b\n+b\n+b\n+a\n"
+ },
+ {
+  "name": "fuzz 8",
+  "file": "main.typ",
+  "old": "\nc\nx\nx\nb\nc\nc",
+  "new": "b",
+  "patch": "Index: main.typ\n===================================================================\n--- main.typ\t\n+++ main.typ\t\n@@ -1,7 +1,1 @@\n-\n-c\n-x\n-x\n-b\n-c\n-c\n\\ No newline at end of file\n+b\n\\ No newline at end of file\n"
+ },
+ {
+  "name": "fuzz 9",
+  "file": "main.typ",
+  "old": "\n",
+  "new": "a\na\na\n\n\n",
+  "patch": "Index: main.typ\n===================================================================\n--- main.typ\t\n+++ main.typ\t\n@@ -1,1 +1,5 @@\n+a\n+a\n+a\n \n+\n"
+ },
+ {
+  "name": "fuzz 10",
+  "file": "main.typ",
+  "old": "b\nc\nx\nb\na\nx\nb\nx\nb\n",
+  "new": "x\nb\n\n",
+  "patch": "Index: main.typ\n===================================================================\n--- main.typ\t\n+++ main.typ\t\n@@ -1,9 +1,3 @@\n-b\n-c\n x\n b\n-a\n-x\n-b\n-x\n-b\n+\n"
+ },
+ {
+  "name": "fuzz 11",
+  "file": "main.typ",
+  "old": "b\nc\n\nc",
+  "new": "b\na\n\na\na\nc\nc\nb\n\n",
+  "patch": "Index: main.typ\n===================================================================\n--- main.typ\t\n+++ main.typ\t\n@@ -1,4 +1,9 @@\n b\n+a\n+\n+a\n+a\n c\n+c\n+b\n \n-c\n\\ No newline at end of file\n"
+ },
+ {
+  "name": "fuzz 12",
+  "file": "main.typ",
+  "old": "b\nc\nc\nc\nb\nx\nx\n\n",
+  "new": "b\na\nc\nb\nx",
+  "patch": "Index: main.typ\n===================================================================\n--- main.typ\t\n+++ main.typ\t\n@@ -1,8 +1,5 @@\n b\n+a\n c\n-c\n-c\n b\n-x\n-x\n-\n+x\n\\ No newline at end of file\n"
+ },
+ {
+  "name": "fuzz 13",
+  "file": "main.typ",
+  "old": "c\nb\na\nx\nb\nx\n\nx\n\nc\n\nx\nb\n",
+  "new": "\nc\na\nx\n\na\n\nb\nx\n\n",
+  "patch": "Index: main.typ\n===================================================================\n--- main.typ\t\n+++ main.typ\t\n@@ -1,13 +1,10 @@\n+\n c\n-b\n a\n x\n-b\n-x\n \n-x\n+a\n \n-c\n-\n-x\n b\n+x\n+\n"
+ },
+ {
+  "name": "fuzz 14",
+  "file": "main.typ",
+  "old": "x\nb\na\nb\nx\n\nb\nb\nx\n\n\n\na\n",
+  "new": "\nb\na\na\nb\nb\nc\nc\na\nb\n",
+  "patch": "Index: main.typ\n===================================================================\n--- main.typ\t\n+++ main.typ\t\n@@ -1,13 +1,10 @@\n-x\n+\n b\n a\n+a\n b\n-x\n-\n b\n-b\n-x\n-\n-\n-\n+c\n+c\n a\n+b\n"
+ },
+ {
+  "name": "fuzz 15",
+  "file": "main.typ",
+  "old": "a\nb\n\nc\n\nc\na\nx\nc\n\n\nb\n",
+  "new": "c\n",
+  "patch": "Index: main.typ\n===================================================================\n--- main.typ\t\n+++ main.typ\t\n@@ -1,12 +1,1 @@\n-a\n-b\n-\n c\n-\n-c\n-a\n-x\n-c\n-\n-\n-b\n"
+ },
+ {
+  "name": "fuzz 16",
+  "file": "main.typ",
+  "old": "a\nx\n\n\nb\na\n\nx\nc\nc\n",
+  "new": "c\n\nc\nc\n\n\nb\nb\na\na\nx\nc\nb\n",
+  "patch": "Index: main.typ\n===================================================================\n--- main.typ\t\n+++ main.typ\t\n@@ -1,10 +1,13 @@\n-a\n-x\n+c\n \n+c\n+c\n \n+\n b\n+b\n a\n-\n+a\n x\n c\n-c\n+b\n"
+ },
+ {
+  "name": "fuzz 17",
+  "file": "main.typ",
+  "old": "\n",
+  "new": "c\nx\n\n\nx\nx\n\n\na\n\nb\n\nc",
+  "patch": "Index: main.typ\n===================================================================\n--- main.typ\t\n+++ main.typ\t\n@@ -1,1 +1,13 @@\n+c\n+x\n \n+\n+x\n+x\n+\n+\n+a\n+\n+b\n+\n+c\n\\ No newline at end of file\n"
+ },
+ {
+  "name": "fuzz 18",
+  "file": "main.typ",
+  "old": "a\n\na\na\nx\nc\nc\na\nx\nc\n\nx\n",
+  "new": "b\nb\n\na\na\nx\nc\nx\n\nb\na",
+  "patch": "Index: main.typ\n===================================================================\n--- main.typ\t\n+++ main.typ\t\n@@ -1,12 +1,11 @@\n-a\n+b\n+b\n \n a\n a\n x\n c\n-c\n-a\n x\n-c\n \n-x\n+b\n+a\n\\ No newline at end of file\n"
+ },
+ {
+  "name": "fuzz 19",
+  "file": "main.typ",
+  "old": "c\n",
+  "new": "b\nb\na\na\na\nb\nx\na\nc\n",
+  "patch": "Index: main.typ\n===================================================================\n--- main.typ\t\n+++ main.typ\t\n@@ -1,1 +1,9 @@\n+b\n+b\n+a\n+a\n+a\n+b\n+x\n+a\n c\n"
+ },
+ {
+  "name": "fuzz 20",
+  "file": "main.typ",
+  "old": "\n\nc\na\na\na\n\nx\n\nb\nc\nb\n",
+  "new": "b\nb\nb\nc\nc\na\na\nx\na\nc\n",
+  "patch": "Index: main.typ\n===================================================================\n--- main.typ\t\n+++ main.typ\t\n@@ -1,12 +1,10 @@\n-\n-\n+b\n+b\n+b\n c\n+c\n a\n a\n-a\n-\n x\n-\n-b\n+a\n c\n-b\n"
+ },
+ {
+  "name": "fuzz 21",
+  "file": "main.typ",
+  "old": "a\na\nb\nx\n\nb\nx\nb\na\nb\n\nc\nc",
+  "new": "c\na\nc\nx\n\nx\n",
+  "patch": "Index: main.typ\n===================================================================\n--- main.typ\t\n+++ main.typ\t\n@@ -1,13 +1,6 @@\n+c\n a\n-a\n-b\n+c\n x\n \n-b\n x\n-b\n-a\n-b\n-\n-c\n-c\n\\ No newline at end of file\n"
+ },
+ {
+  "name": "fuzz 22",
+  "file": "main.typ",
+  "old": "a\nc\nb\nc\nx\n",
+  "new": "x\nx\nc\nb\nc\nx\n",
+  "patch": "Index: main.typ\n===================================================================\n--- main.typ\t\n+++ main.typ\t\n@@ -1,4 +1,5 @@\n-a\n+x\n+x\n c\n b\n c\n"
+ },
+ {
+  "name": "fuzz 23",
+  "file": "main.typ",
+  "old": "x\nx\na\nc\n\nb\nc",
+  "new": "b",
+  "patch": "Index: main.typ\n===================================================================\n--- main.typ\t\n+++ main.typ\t\n@@ -1,7 +1,1 @@\n-x\n-x\n-a\n-c\n-\n-b\n-c\n\\ No newline at end of file\n+b\n\\ No newline at end of file\n"
+ },
+ {
+  "name": "fuzz 24",
+  "file": "main.typ",
+  "old": "\n",
+  "new": "a\n\nb\nx\nb\nx\nb\nb\nc\nb\nb\n",
+  "patch": "Index: main.typ\n===================================================================\n--- main.typ\t\n+++ main.typ\t\n@@ -1,1 +1,11 @@\n+a\n \n+b\n+x\n+b\n+x\n+b\n+b\n+c\n+b\n+b\n"
+ },
+ {
+  "name": "fuzz 25",
+  "file": "main.typ",
+  "old": "\n\n\nx\n\nb\n\na\nc\nb\n",
+  "new": "x\nc\n\nx\nc\n\n",
+  "patch": "Index: main.typ\n===================================================================\n--- main.typ\t\n+++ main.typ\t\n@@ -1,10 +1,6 @@\n-\n-\n-\n x\n+c\n \n-b\n-\n-a\n+x\n c\n-b\n+\n"
+ },
+ {
+  "name": "fuzz 26",
+  "file": "main.typ",
+  "old": "x\na\na\nb\nb\na\nb\nc\n",
+  "new": "c\na\nx\na\nc\na\nb\nb",
+  "patch": "Index: main.typ\n===================================================================\n--- main.typ\t\n+++ main.typ\t\n@@ -1,8 +1,8 @@\n+c\n+a\n x\n a\n+c\n a\n b\n-b\n-a\n-b\n-c\n+b\n\\ No newline at end of file\n"
+ },
+ {
+  "name": "fuzz 27",
+  "file": "main.typ",
+  "old": "\n",
+  "new": "c\nx\nc\nx",
+  "patch": "Index: main.typ\n===================================================================\n--- main.typ\t\n+++ main.typ\t\n@@ -1,1 +1,4 @@\n-\n+c\n+x\n+c\n+x\n\\ No newline at end of file\n"
+ },
+ {
+  "name": "fuzz 28",
+  "file": "main.typ",
+  "old": "c",
+  "new": "\nx\nb\n\na\n\n",
+  "patch": "Index: main.typ\n===================================================================\n--- main.typ\t\n+++ main.typ\t\n@@ -1,1 +1,6 @@\n-c\n\\ No newline at end of file\n+\n+x\n+b\n+\n+a\n+\n"
+ },
+ {
+  "name": "fuzz 29",
+  "file": "main.typ",
+  "old": "a\nb\nb\nx\nb\na\n",
+  "new": "x\n\nx\na\nx\na\n",
+  "patch": "Index: main.typ\n===================================================================\n--- main.typ\t\n+++ main.typ\t\n@@ -1,6 +1,6 @@\n+x\n+\n+x\n a\n-b\n-b\n x\n-b\n a\n"
+ },
+ {
+  "name": "fuzz 30",
+  "file": "main.typ",
+  "old": "c\nc\nx\n\nb\nx\nb\nx\n\nx\n\n",
+  "new": "",
+  "patch": "Index: main.typ\n===================================================================\n--- main.typ\t\n+++ main.typ\t\n@@ -1,11 +0,0 @@\n-c\n-c\n-x\n-\n-b\n-x\n-b\n-x\n-\n-x\n-\n"
+ },
+ {
+  "name": "fuzz 31",
+  "file": "main.typ",
+  "old": "b\na\na\na\nb\nx\nb\n\nb\nb\n\nc\nc",
+  "new": "b\nb\nx\n\nb\na\n",
+  "patch": "Index: main.typ\n===================================================================\n--- main.typ\t\n+++ main.typ\t\n@@ -1,13 +1,6 @@\n b\n-a\n-a\n-a\n b\n x\n-b\n \n b\n-b\n-\n-c\n-c\n\\ No newline at end of file\n+a\n"
+ },
+ {
+  "name": "fuzz 32",
+  "file": "main.typ",
+  "old": "c\n\na\nb\nc\nx\nx\nx\na",
+  "new": "c\nx\nx\nx\na\nx\na\n\n\n",
+  "patch": "Index: main.typ\n===================================================================\n--- main.typ\t\n+++ main.typ\t\n@@ -1,9 +1,9 @@\n c\n-\n-a\n-b\n-c\n x\n x\n x\n-a\n\\ No newline at end of file\n+a\n+x\n+a\n+\n+\n"
+ },
+ {
+  "name": "fuzz 33",
+  "file": "main.typ",
+  "old": "b\nb\nx\n\n\n\nb\nb\n\nx\n\nb\n",
+  "new": "x\n\nc\na\nx",
+  "patch": "Index: main.typ\n===================================================================\n--- main.typ\t\n+++ main.typ\t\n@@ -1,12 +1,5 @@\n-b\n-b\n x\n \n-\n-\n-b\n-b\n-\n-x\n-\n-b\n+c\n+a\n+x\n\\ No newline at end of file\n"
+ },
+ {
+  "name": "fuzz 34",
+  "file": "main.typ",
+  "old": "c\na\n\nx\nx\nb\n\n\n",
+  "new": "\n",
+  "patch": "Index: main.typ\n===================================================================\n--- main.typ\t\n+++ main.typ\t\n@@ -1,8 +1,1 @@\n-c\n-a\n \n-x\n-x\n-b\n-\n-\n"
+ },
+ {
+  "name": "fuzz 35",
+  "file": "main.typ",
+  "old": "c\na\nc\nc\nb\nb\nc\nx\n",
+  "new": "\n",
+  "patch": "Index: main.typ\n===================================================================\n--- main.typ\t\n+++ main.typ\t\n@@ -1,8 +1,1 @@\n-c\n-a\n-c\n-c\n-b\n-b\n-c\n-x\n+\n"
+ },
+ {
+  "name": "fuzz 36",
+  "file": "main.typ",
+  "old": "\nx\n\n\nb\nb\nb\nb\nc\nx\na\n",
+  "new": "x\n\nc\n\nc\nx\nx\nb\nb\na\na\na\n",
+  "patch": "Index: main.typ\n===================================================================\n--- main.typ\t\n+++ main.typ\t\n@@ -1,11 +1,12 @@\n-\n x\n \n+c\n \n-b\n-b\n-b\n-b\n c\n x\n+x\n+b\n+b\n a\n+a\n+a\n"
+ },
+ {
+  "name": "fuzz 37",
+  "file": "main.typ",
+  "old": "\nb\n\nb\n\nc\nx\nb\n\nc\nb\n",
+  "new": "",
+  "patch": "Index: main.typ\n===================================================================\n--- main.typ\t\n+++ main.typ\t\n@@ -1,11 +0,0 @@\n-\n-b\n-\n-b\n-\n-c\n-x\n-b\n-\n-c\n-b\n"
+ },
+ {
+  "name": "fuzz 38",
+  "file": "main.typ",
+  "old": "c\nx\nx\nx\n\nc\nx\n\n\nx",
+  "new": "\n",
+  "patch": "Index: main.typ\n===================================================================\n--- main.typ\t\n+++ main.typ\t\n@@ -1,10 +1,1 @@\n-c\n-x\n-x\n-x\n \n-c\n-x\n-\n-\n-x\n\\ No newline at end of file\n"
+ },
+ {
+  "name": "fuzz 39",
+  "file": "main.typ",
+  "old": "a\nc\nb\na\n\nb\n",
+  "new": "c\nb\na\nb\n\na\nb\nc\nb\nc\n\n",
+  "patch": "Index: main.typ\n===================================================================\n--- main.typ\t\n+++ main.typ\t\n@@ -1,6 +1,11 @@\n-a\n c\n b\n a\n+b\n \n+a\n b\n+c\n+b\n+c\n+\n"
+ },
+ {
+  "name": "fuzz 40",
+  "file": "main.typ",
+  "old": "b\nc\nc\nc\nb\nb\nb\n",
+  "new": "a\nc\nx\nc\nc\na\nc\na",
+  "patch": "Index: main.typ\n===================================================================\n--- main.typ\t\n+++ main.typ\t\n@@ -1,7 +1,8 @@\n-b\n+a\n c\n+x\n c\n c\n-b\n-b\n-b\n+a\n+c\n+a\n\\ No newline at end of file\n"
+ },
+ {
+  "name": "fuzz 41",
+  "file": "main.typ",
+  "old": "b\na\nx\na\nb\n\na\nc\n\na\n\nx\n",
+  "new": "c\n",
+  "patch": "Index: main.typ\n===================================================================\n--- main.typ\t\n+++ main.typ\t\n@@ -1,12 +1,1 @@\n-b\n-a\n-x\n-a\n-b\n-\n-a\n c\n-\n-a\n-\n-x\n"
+ },
+ {
+  "name": "fuzz 42",
+  "file": "main.typ",
+  "old": "\n",
+  "new": "\na\na\nb\nx\na\nc",
+  "patch": "Index: main.typ\n===================================================================\n--- main.typ\t\n+++ main.typ\t\n@@ -1,1 +1,7 @@\n \n+a\n+a\n+b\n+x\n+a\n+c\n\\ No newline at end of file\n"
+ },
+ {
+  "name": "fuzz 43",
+  "file": "main.typ",
+  "old": "\n\nx\nc\na\nc\na\na\na\nc\n",
+  "new": "a\na",
+  "patch": "Index: main.typ\n===================================================================\n--- main.typ\t\n+++ main.typ\t\n@@ -1,10 +1,2 @@\n-\n-\n-x\n-c\n a\n-c\n-a\n-a\n-a\n-c\n+a\n\\ No newline at end of file\n"
+ },
+ {
+  "name": "fuzz 44",
+  "file": "main.typ",
+  "old": "\n",
+  "new": "\nx\nc\n\nb\na\n\na\n",
+  "patch": "Index: main.typ\n===================================================================\n--- main.typ\t\n+++ main.typ\t\n@@ -1,1 +1,8 @@\n \n+x\n+c\n+\n+b\n+a\n+\n+a\n"
+ },
+ {
+  "name": "fuzz 45",
+  "file": "main.typ",
+  "old": "\nx\nb\na\n",
+  "new": "\n",
+  "patch": "Index: main.typ\n===================================================================\n--- main.typ\t\n+++ main.typ\t\n@@ -1,4 +1,1 @@\n \n-x\n-b\n-a\n"
+ },
+ {
+  "name": "fuzz 46",
+  "file": "main.typ",
+  "old": "a\nc\n\nx\nc\nx\nb\nc\nb\na\nc\nc\n",
+  "new": "\n",
+  "patch": "Index: main.typ\n===================================================================\n--- main.typ\t\n+++ main.typ\t\n@@ -1,12 +1,1 @@\n-a\n-c\n \n-x\n-c\n-x\n-b\n-c\n-b\n-a\n-c\n-c\n"
+ },
+ {
+  "name": "fuzz 47",
+  "file": "main.typ",
+  "old": "c\nx\nb\nb\n\nb\nc\nb\n\na\n\nx\n",
+  "new": "a\nc\n",
+  "patch": "Index: main.typ\n===================================================================\n--- main.typ\t\n+++ main.typ\t\n@@ -1,12 +1,2 @@\n-c\n-x\n-b\n-b\n-\n-b\n-c\n-b\n-\n a\n-\n-x\n+c\n"
+ },
+ {
+  "name": "fuzz 48",
+  "file": "main.typ",
+  "old": "\nx\nb\na",
+  "new": "x\nx",
+  "patch": "Index: main.typ\n===================================================================\n--- main.typ\t\n+++ main.typ\t\n@@ -1,4 +1,2 @@\n-\n x\n-b\n-a\n\\ No newline at end of file\n+x\n\\ No newline at end of file\n"
+ },
+ {
+  "name": "fuzz 49",
+  "file": "main.typ",
+  "old": "\nc\n\n\na\nc\nx\nc\nc\n",
+  "new": "b\na\na\n\na\n\n\nx\n\nb\na\na\n",
+  "patch": "Index: main.typ\n===================================================================\n--- main.typ\t\n+++ main.typ\t\n@@ -1,9 +1,12 @@\n+b\n+a\n+a\n \n-c\n+a\n \n \n-a\n-c\n x\n-c\n-c\n+\n+b\n+a\n+a\n"
+ },
+ {
+  "name": "fuzz 50",
+  "file": "main.typ",
+  "old": "a\nc\n",
+  "new": "\nb\n\nc\na\n",
+  "patch": "Index: main.typ\n===================================================================\n--- main.typ\t\n+++ main.typ\t\n@@ -1,2 +1,5 @@\n-a\n+\n+b\n+\n c\n+a\n"
+ },
+ {
+  "name": "fuzz 51",
+  "file": "main.typ",
+  "old": "c\n",
+  "new": "b",
+  "patch": "Index: main.typ\n===================================================================\n--- main.typ\t\n+++ main.typ\t\n@@ -1,1 +1,1 @@\n-c\n+b\n\\ No newline at end of file\n"
+ },
+ {
+  "name": "fuzz 52",
+  "file": "main.typ",
+  "old": "a\nx\n\nc\nb\nx\n\nx\nx\nc\nx\n",
+  "new": "\na\nc\nb\n\na\nc\nb\nx\na",
+  "patch": "Index: main.typ\n===================================================================\n--- main.typ\t\n+++ main.typ\t\n@@ -1,11 +1,10 @@\n-a\n-x\n \n+a\n c\n b\n-x\n \n-x\n-x\n+a\n c\n+b\n x\n+a\n\\ No newline at end of file\n"
+ },
+ {
+  "name": "fuzz 53",
+  "file": "main.typ",
+  "old": "\nx\nx\nb\nc\nb\n\n",
+  "new": "x\nc\na\nb\n\na\n\nb",
+  "patch": "Index: main.typ\n===================================================================\n--- main.typ\t\n+++ main.typ\t\n@@ -1,7 +1,8 @@\n-\n x\n-x\n-b\n c\n+a\n b\n \n+a\n+\n+b\n\\ No newline at end of file\n"
+ },
+ {
+  "name": "fuzz 54",
+  "file": "main.typ",
+  "old": "\na\nx\nx\na\nc\n\nc\nb\nc\nc\na\na",
+  "new": "a\n",
+  "patch": "Index: main.typ\n===================================================================\n--- main.typ\t\n+++ main.typ\t\n@@ -1,13 +1,1 @@\n-\n a\n-x\n-x\n-a\n-c\n-\n-c\n-b\n-c\n-c\n-a\n-a\n\\ No newline at end of file\n"
+ },
+ {
+  "name": "fuzz 55",
+  "file": "main.typ",
+  "old": "\nc\n\n\na\n\n\n",
+  "new": "x\n\nc\n\na\nb\n",
+  "patch": "Index: main.typ\n===================================================================\n--- main.typ\t\n+++ main.typ\t\n@@ -1,7 +1,6 @@\n+x\n \n c\n \n-\n a\n-\n-\n+b\n"
+ },
+ {
+  "name": "fuzz 56",
+  "file": "main.typ",
+  "old": "c\na\n\na\nc",
+  "new": "c\nb\nb\nx\n\nc\nc\nc\n\n\nc\nc",
+  "patch": "Index: main.typ\n===================================================================\n--- main.typ\t\n+++ main.typ\t\n@@ -1,5 +1,12 @@\n c\n-a\n+b\n+b\n+x\n \n-a\n+c\n+c\n+c\n+\n+\n+c\n c\n\\ No newline at end of file\n"
+ },
+ {
+  "name": "fuzz 57",
+  "file": "main.typ",
+  "old": "x\nb\nb\nx\nc\nb\n",
+  "new": "c\nc\nb\nc\nx",
+  "patch": "Index: main.typ\n===================================================================\n--- main.typ\t\n+++ main.typ\t\n@@ -1,6 +1,5 @@\n-x\n-b\n-b\n-x\n c\n+c\n b\n+c\n+x\n\\ No newline at end of file\n"
+ },
+ {
+  "name": "fuzz 58",
+  "file": "main.typ",
+  "old": "c\nc\n\nb\nb\na\nb\nx",
+  "new": "a\nx\nb\na\nx\n\nx\n",
+  "patch": "Index: main.typ\n===================================================================\n--- main.typ\t\n+++ main.typ\t\n@@ -1,8 +1,7 @@\n-c\n-c\n-\n-b\n-b\n a\n+x\n b\n-x\n\\ No newline at end of file\n+a\n+x\n+\n+x\n"
+ },
+ {
+  "name": "fuzz 59",
+  "file": "main.typ",
+  "old": "a\nc\nx\nc\n\nc\na\nx\nc\n\n\nb\n",
+  "new": "b\n",
+  "patch": "Index: main.typ\n===================================================================\n--- main.typ\t\n+++ main.typ\t\n@@ -1,12 +1,1 @@\n-a\n-c\n-x\n-c\n-\n-c\n-a\n-x\n-c\n-\n-\n b\n"
+ },
+ {
+  "name": "fuzz 60",
+  "file": "main.typ",
+  "old": "x\na\nx\nc\nb\na\nc\na\nb\na\na\n",
+  "new": "\nb\n\na\nc\nx\nb\n",
+  "patch": "Index: main.typ\n===================================================================\n--- main.typ\t\n+++ main.typ\t\n@@ -1,11 +1,7 @@\n-x\n-a\n-x\n-c\n+\n b\n+\n a\n c\n-a\n+x\n b\n-a\n-a\n"
+ },
+ {
+  "name": "fuzz 61",
+  "file": "main.typ",
+  "old": "c\nb\nb\nb\nb\n\nx\nb\nx\n",
+  "new": "c\nb\n\nc\nc\nx\nc\n\nb\na\na\nc\n",
+  "patch": "Index: main.typ\n===================================================================\n--- main.typ\t\n+++ main.typ\t\n@@ -1,9 +1,12 @@\n c\n b\n-b\n-b\n-b\n \n+c\n+c\n x\n+c\n+\n b\n-x\n+a\n+a\n+c\n"
+ },
+ {
+  "name": "fuzz 62",
+  "file": "main.typ",
+  "old": "x\na\n\nc",
+  "new": "c\na\nc\na\nc\n\nx\nc\nb\nb\nc",
+  "patch": "Index: main.typ\n===================================================================\n--- main.typ\t\n+++ main.typ\t\n@@ -1,4 +1,11 @@\n-x\n+c\n a\n+c\n+a\n+c\n \n+x\n+c\n+b\n+b\n c\n\\ No newline at end of file\n"
+ },
+ {
+  "name": "fuzz 63",
+  "file": "main.typ",
+  "old": "\nc\nc\na\nc",
+  "new": "x\na",
+  "patch": "Index: main.typ\n===================================================================\n--- main.typ\t\n+++ main.typ\t\n@@ -1,5 +1,2 @@\n-\n-c\n-c\n-a\n-c\n\\ No newline at end of file\n+x\n+a\n\\ No newline at end of file\n"
+ },
+ {
+  "name": "fuzz 64",
+  "file": "main.typ",
+  "old": "x\nb\nx\nx\n\nb\na",
+  "new": "b\na\nc",
+  "patch": "Index: main.typ\n===================================================================\n--- main.typ\t\n+++ main.typ\t\n@@ -1,7 +1,3 @@\n-x\n b\n-x\n-x\n-\n-b\n-a\n\\ No newline at end of file\n+a\n+c\n\\ No newline at end of file\n"
+ },
+ {
+  "name": "fuzz 65",
+  "file": "main.typ",
+  "old": "x\nc\n",
+  "new": "a\nc\nb\nx\nx\n\nc\na\na\na\na\n",
+  "patch": "Index: main.typ\n===================================================================\n--- main.typ\t\n+++ main.typ\t\n@@ -1,2 +1,11 @@\n+a\n+c\n+b\n x\n+x\n+\n c\n+a\n+a\n+a\n+a\n"
+ },
+ {
+  "name": "fuzz 66",
+  "file": "main.typ",
+  "old": "\n",
+  "new": "a\n",
+  "patch": "Index: main.typ\n===================================================================\n--- main.typ\t\n+++ main.typ\t\n@@ -1,1 +1,1 @@\n-\n+a\n"
+ },
+ {
+  "name": "fuzz 67",
+  "file": "main.typ",
+  "old": "x\n\na\nb\nc\nx\n\n",
+  "new": "a\nc\nc\nb\n",
+  "patch": "Index: main.typ\n===================================================================\n--- main.typ\t\n+++ main.typ\t\n@@ -1,7 +1,4 @@\n-x\n-\n a\n-b\n c\n-x\n-\n+c\n+b\n"
+ },
+ {
+  "name": "fuzz 68",
+  "file": "main.typ",
+  "old": "b\nc\nc\n\na\na\nc\nc\n\na\nx\nx\n",
+  "new": "a\nc\nb\nx\n",
+  "patch": "Index: main.typ\n===================================================================\n--- main.typ\t\n+++ main.typ\t\n@@ -1,12 +1,4 @@\n-b\n-c\n-c\n-\n a\n-a\n c\n-c\n-\n-a\n+b\n x\n-x\n"
+ },
+ {
+  "name": "fuzz 69",
+  "file": "main.typ",
+  "old": "\n",
+  "new": "c\n\na\nx\nb\n\n\nx\nx\na\nc\nc\n\n",
+  "patch": "Index: main.typ\n===================================================================\n--- main.typ\t\n+++ main.typ\t\n@@ -1,1 +1,13 @@\n+c\n \n+a\n+x\n+b\n+\n+\n+x\n+x\n+a\n+c\n+c\n+\n"
+ },
+ {
+  "name": "fuzz 70",
+  "file": "main.typ",
+  "old": "\n\nc\nb",
+  "new": "x\nx\n\nb\nx\na\n",
+  "patch": "Index: main.typ\n===================================================================\n--- main.typ\t\n+++ main.typ\t\n@@ -1,4 +1,6 @@\n+x\n+x\n \n-\n-c\n-b\n\\ No newline at end of file\n+b\n+x\n+a\n"
+ },
+ {
+  "name": "fuzz 71",
+  "file": "main.typ",
+  "old": "x\n\n",
+  "new": "\na\na\na\na\n\na\nc\na\na\na\n",
+  "patch": "Index: main.typ\n===================================================================\n--- main.typ\t\n+++ main.typ\t\n@@ -1,2 +1,11 @@\n-x\n \n+a\n+a\n+a\n+a\n+\n+a\n+c\n+a\n+a\n+a\n"
+ },
+ {
+  "name": "fuzz 72",
+  "file": "main.typ",
+  "old": "b\nx\n\na\n\na\na\n\na\n",
+  "new": "x\na\nc\na\n",
+  "patch": "Index: main.typ\n===================================================================\n--- main.typ\t\n+++ main.typ\t\n@@ -1,9 +1,4 @@\n-b\n x\n-\n a\n-\n+c\n a\n-a\n-\n-a\n"
+ },
+ {
+  "name": "fuzz 73",
+  "file": "main.typ",
+  "old": "",
+  "new": "c\nc\nc\nc\nc\na\na\nc\nb\na\nb\nb\n",
+  "patch": "Index: main.typ\n===================================================================\n--- main.typ\t\n+++ main.typ\t\n@@ -0,0 +1,12 @@\n+c\n+c\n+c\n+c\n+c\n+a\n+a\n+c\n+b\n+a\n+b\n+b\n"
+ },
+ {
+  "name": "fuzz 74",
+  "file": "main.typ",
+  "old": "c\n\na\nx\na\nx\n",
+  "new": "x\nb\n\na\na\n\nx\nc\nx\nx\nc\na\na\n",
+  "patch": "Index: main.typ\n===================================================================\n--- main.typ\t\n+++ main.typ\t\n@@ -1,6 +1,13 @@\n-c\n+x\n+b\n \n a\n-x\n a\n+\n x\n+c\n+x\n+x\n+c\n+a\n+a\n"
+ },
+ {
+  "name": "fuzz 75",
+  "file": "main.typ",
+  "old": "\na\nx\nb\nb\nx\nx\n\nx\n\n\nb\nb",
+  "new": "c\na\nc\nc\nb\n\na\n\nb\nc\nc\na\n\n",
+  "patch": "Index: main.typ\n===================================================================\n--- main.typ\t\n+++ main.typ\t\n@@ -1,13 +1,13 @@\n-\n+c\n a\n-x\n+c\n+c\n b\n-b\n-x\n-x\n \n-x\n+a\n \n-\n b\n-b\n\\ No newline at end of file\n+c\n+c\n+a\n+\n"
+ },
+ {
+  "name": "fuzz 76",
+  "file": "main.typ",
+  "old": "b\na\nc\nb\n\n",
+  "new": "a\n\nc\nx\nb\na\nx\na\na\nx\na\nc\nx\n",
+  "patch": "Index: main.typ\n===================================================================\n--- main.typ\t\n+++ main.typ\t\n@@ -1,5 +1,13 @@\n-b\n a\n+\n c\n+x\n b\n-\n+a\n+x\n+a\n+a\n+x\n+a\n+c\n+x\n"
+ },
+ {
+  "name": "fuzz 77",
+  "file": "main.typ",
+  "old": "x\na\na\n\n\nb\nc\na\nx\na\n",
+  "new": "x\nb\nc\na\n\nb\n\na\n\n\nx\n",
+  "patch": "Index: main.typ\n===================================================================\n--- main.typ\t\n+++ main.typ\t\n@@ -1,10 +1,11 @@\n x\n+b\n+c\n a\n-a\n \n-\n b\n-c\n+\n a\n+\n+\n x\n-a\n"
+ },
+ {
+  "name": "fuzz 78",
+  "file": "main.typ",
+  "old": "c\nx\nx\n\n\n",
+  "new": "\na\na\n\n\n",
+  "patch": "Index: main.typ\n===================================================================\n--- main.typ\t\n+++ main.typ\t\n@@ -1,5 +1,5 @@\n-c\n-x\n-x\n \n+a\n+a\n \n+\n"
+ },
+ {
+  "name": "fuzz 79",
+  "file": "main.typ",
+  "old": "\nc\nc\nb\nx\n\n\n\n",
+  "new": "\nx\nc\nb",
+  "patch": "Index: main.typ\n===================================================================\n--- main.typ\t\n+++ main.typ\t\n@@ -1,8 +1,4 @@\n \n-c\n-c\n-b\n x\n-\n-\n-\n+c\n+b\n\\ No newline at end of file\n"
+ },
+ {
+  "name": "fuzz long 0",
+  "file": "main.typ",
+  "old": "x\na\nx\nc\n\na\n\nx\nb\nx\na\nb\nx\n\nb\n\nc\nb\na\nb\na\nc\nb\nb\n\nx\nx\n\na\nc\nx\nb\nc\na\n",
+  "new": "x\na\nx\nc\n\na\n\nx\nb\nx\na\nb\nx\n\nb\n\nc\nb\na\nb\na\nb\nb\n\n\nx\nx\n\nx\nc\nx\nb\nc\na\nx",
+  "patch": "Index: main.typ\n===================================================================\n--- main.typ\t\n+++ main.typ\t\n@@ -19,16 +19,17 @@\n a\n b\n a\n-c\n b\n b\n \n+\n x\n x\n \n-a\n+x\n c\n x\n b\n c\n a\n+x\n\\ No newline at end of file\n"
+ },
+ {
+  "name": "fuzz long 1",
+  "file": "main.typ",
+  "old": "\nc\nc\nc\nc\n\nb\nc\n\nc\nc\nb\nx\nb\nx\n\n\n\nb\na\na\na\nb\nb\n\nb\na\n\n\nc\nb\nb\nx\nb\n\nc\nb\n\nb\nx\na\n\nb\n\n",
+  "new": "\nc\nc\n\nc\n\nb\nc\n\nc\na\nb\nx\nb\nx\n\n\nb\nb\na\na\na\nb\nb\n\nb\na\n\n\nc\nb\nb\nx\nb\nb\nc\nb\n\nb\nx\na\n\nb\n\n",
+  "patch": "Index: main.typ\n===================================================================\n--- main.typ\t\n+++ main.typ\t\n@@ -1,22 +1,22 @@\n \n c\n c\n+\n c\n-c\n \n b\n c\n \n c\n-c\n+a\n b\n x\n b\n x\n \n \n-\n b\n+b\n a\n a\n a\n@@ -32,7 +32,7 @@\n b\n x\n b\n-\n+b\n c\n b\n \n"
+ },
+ {
+  "name": "fuzz long 2",
+  "file": "main.typ",
+  "old": "x\nb\nx\nb\nb\n\nb\nx\nc\na\na\na\nb\nx\nb\nc\nx\nb\na\na\nx\nb\nx\nx\nb\nx\na\n\nc\nb\nb\n\na\na\nb\na\na\nx\n\nc\nb\n",
+  "new": "x\nb\nx\nb\nb\nx\nb\nx\nc\na\na\na\nb\nx\nb\na\nx\nb\na\na\nx\nb\nx\nx\nb\nx\na\n\na\nb\nb\n\na\na\nb\na\nb\nx\n\nc\nb\n",
+  "patch": "Index: main.typ\n===================================================================\n--- main.typ\t\n+++ main.typ\t\n@@ -3,7 +3,7 @@\n x\n b\n b\n-\n+x\n b\n x\n c\n@@ -13,7 +13,7 @@\n b\n x\n b\n-c\n+a\n x\n b\n a\n@@ -26,7 +26,7 @@\n x\n a\n \n-c\n+a\n b\n b\n \n@@ -34,7 +34,7 @@\n a\n b\n a\n-a\n+b\n x\n \n c\n"
+ },
+ {
+  "name": "fuzz long 3",
+  "file": "main.typ",
+  "old": "\nb\na\n\nx\na\nc\nb\nc\nb\nx\nc\nc\na\nc\nx\nx\na\na\na\na\na\nb\nx\n\na\na\n\n\nx\n\na\nx\nx\n",
+  "new": "\nb\na\n\nx\na\nc\nb\nc\nb\nb\nc\nc\na\n\nx\nx\na\na\na\na\na\nb\na\n\nx\na\n\n\nx\n\na\nx\nx\n",
+  "patch": "Index: main.typ\n===================================================================\n--- main.typ\t\n+++ main.typ\t\n@@ -8,11 +8,11 @@\n b\n c\n b\n-x\n+b\n c\n c\n a\n-c\n+\n x\n x\n a\n@@ -21,10 +21,10 @@\n a\n a\n b\n-x\n+a\n \n+x\n a\n-a\n \n \n x\n"
+ },
+ {
+  "name": "fuzz long 4",
+  "file": "main.typ",
+  "old": "c\na\nx\n\nc\nb\nc\nx\n\n\n\n\na\nb\na\nx\nx\n\nx\nb\nc\nb\na\nx\n\na\n\na\n\nx\nx\nc\na\nc\nb\na\n\na\nb\na\n\nx\na\n\na\nx\nb\n",
+  "new": "c\na\nx\n\nc\nb\nc\nx\n\n\n\n\na\nb\na\nx\nx\n\nx\nb\nc\nx\na\nx\n\na\n\na\n\nx\nx\nc\na\nc\nc\na\n\na\na\na\n\nx\na\n\na\nx\nb\n",
+  "patch": "Index: main.typ\n===================================================================\n--- main.typ\t\n+++ main.typ\t\n@@ -19,7 +19,7 @@\n x\n b\n c\n-b\n+x\n a\n x\n \n@@ -32,12 +32,12 @@\n c\n a\n c\n-b\n+c\n a\n \n a\n-b\n a\n+a\n \n x\n a\n"
+ },
+ {
+  "name": "fuzz long 5",
+  "file": "main.typ",
+  "old": "a\nb\nx\nb\na\na\n\n\nb\na\na\nx\nx\nc\na\nc\nb\na\nx\na\nc\nb\nb\na\nb\n\nx\n\nx\na\n\n\nc\n",
+  "new": "a\nb\nx\nb\na\na\n\n\nb\na\na\nx\nx\nc\na\nc\nb\na\nx\na\nc\nb\nb\na\nb\n\nx\n\nx\na\n\nb\na\nx",
+  "patch": "Index: main.typ\n===================================================================\n--- main.typ\t\n+++ main.typ\t\n@@ -29,5 +29,6 @@\n x\n a\n \n-\n-c\n+b\n+a\n+x\n\\ No newline at end of file\n"
+ },
+ {
+  "name": "fuzz long 6",
+  "file": "main.typ",
+  "old": "c\nb\nb\nc\n\nb\na\nx\nb\nx\n\na\n\n\nb\nx\nc\nb\nx\nb\na\n\n\nc\na\na\nb\n\na\nc\nx\na\nx\n\na\n",
+  "new": "c\nb\nb\nc\n\nb\na\nx\nb\nx\n\na\n\na\nb\nx\nc\nb\nx\nb\n\n\n\nc\na\na\nx\n\na\nc\nx\na\nx\n\nc\n",
+  "patch": "Index: main.typ\n===================================================================\n--- main.typ\t\n+++ main.typ\t\n@@ -11,20 +11,20 @@\n \n a\n \n-\n+a\n b\n x\n c\n b\n x\n b\n-a\n \n \n+\n c\n a\n a\n-b\n+x\n \n a\n c\n@@ -32,4 +32,4 @@\n a\n x\n \n-a\n+c\n"
+ },
+ {
+  "name": "fuzz long 7",
+  "file": "main.typ",
+  "old": "a\nb\n\nc\nc\nx\nx\na\nx\n\na\nb\na\nc\n\n\na\nc\nb\na\na\nc\nx\nb\n\nb\n\nx\nc\nc\nc\nb\na\na\nc\nb\nb\n",
+  "new": "b\nb\nc\nc\nc\nx\nx\na\nx\n\na\nb\na\nc\n\n\na\nc\nb\na\na\nc\nc\nb\n\nb\n\nx\nc\nc\nc\nb\na\na\nc\nb\nb\n",
+  "patch": "Index: main.typ\n===================================================================\n--- main.typ\t\n+++ main.typ\t\n@@ -1,8 +1,8 @@\n-a\n b\n-\n+b\n c\n c\n+c\n x\n x\n a\n@@ -20,7 +20,7 @@\n a\n a\n c\n-x\n+c\n b\n \n b\n"
+ },
+ {
+  "name": "fuzz long 8",
+  "file": "main.typ",
+  "old": "b\nb\n\nx\nx\na\nb\n\nb\nb\nx\nc\n\nx\n\n\nb\nx\nx\na\na\nc\nx\nc\nc\nc\nb\nc\nx\nx\nx\nb\n\n\nx\nb\nc\nc\nc\n",
+  "new": "b\nb\n\nx\n\na\nb\n\nb\nb\nx\nc\n\nx\n\n\nb\nx\nx\na\n\nc\nx\nc\nc\nc\nb\nc\nx\nx\nx\nb\nc\na\nx\nb\nc\nc\nc\n",
+  "patch": "Index: main.typ\n===================================================================\n--- main.typ\t\n+++ main.typ\t\n@@ -2,7 +2,7 @@\n b\n \n x\n-x\n+\n a\n b\n \n@@ -18,7 +18,7 @@\n x\n x\n a\n-a\n+\n c\n x\n c\n@@ -30,8 +30,8 @@\n x\n x\n b\n-\n-\n+c\n+a\n x\n b\n c\n"
+ },
+ {
+  "name": "fuzz long 9",
+  "file": "main.typ",
+  "old": "c\na\nb\na\nb\nx\n\n\nx\nx\nc\nc\nc\nb\nc\nx\n\nc\na\nb\nc\nx\nx\nb\nx\nx\nx\na\nc\nb\nx\na\n\nb\nc\nx\n\n\nx\nc\n",
+  "new": "\na\nb\na\nb\nx\n\n\nx\nx\nc\nc\nc\nb\nc\nx\n\nc\na\nc\nc\nx\nx\nb\nx\nx\nx\na\nc\nb\nx\na\n\nb\nc\nb\n\n\nx\nc\n",
+  "patch": "Index: main.typ\n===================================================================\n--- main.typ\t\n+++ main.typ\t\n@@ -1,4 +1,4 @@\n-c\n+\n a\n b\n a\n@@ -17,8 +17,8 @@\n \n c\n a\n-b\n c\n+c\n x\n x\n b\n@@ -33,7 +33,7 @@\n \n b\n c\n-x\n+b\n \n \n x\n"
+ },
+ {
+  "name": "fuzz long 10",
+  "file": "main.typ",
+  "old": "c\nb\n\nc\nb\nc\na\na\n\nc\nc\nc\nc\nb\nx\n\na\n\nc\nb\na\nb\na\nx\nx\nb\nx\nb\nc\na\nc\nx\nx\n\nb\nb\nb\n",
+  "new": "c\nb\n\nc\nb\nc\na\na\n\nc\nc\nc\nc\nb\nx\nc\na\n\nc\nb\na\nb\na\na\nx\nb\nx\nb\nc\na\nc\nx\nx\n\nb\na\nb\n",
+  "patch": "Index: main.typ\n===================================================================\n--- main.typ\t\n+++ main.typ\t\n@@ -13,7 +13,7 @@\n c\n b\n x\n-\n+c\n a\n \n c\n@@ -21,8 +21,8 @@\n a\n b\n a\n+a\n x\n-x\n b\n x\n b\n@@ -33,5 +33,5 @@\n x\n \n b\n+a\n b\n-b\n"
+ },
+ {
+  "name": "fuzz long 11",
+  "file": "main.typ",
+  "old": "a\nc\nx\n\na\n\nb\nc\nb\nx\na\nx\nx\na\na\nx\na\nb\na\n\n\nc\nb\n\na\nc\n\nb\nx\n\na\n\nx\n",
+  "new": "a\nc\nx\n\nc\n\nb\nc\nb\nx\na\nx\nx\na\na\nx\na\nb\na\n\n\nc\nb\n\n\nc\n\nb\nx\n\nx\n\na\n",
+  "patch": "Index: main.typ\n===================================================================\n--- main.typ\t\n+++ main.typ\t\n@@ -2,7 +2,7 @@\n c\n x\n \n-a\n+c\n \n b\n c\n@@ -22,12 +22,12 @@\n c\n b\n \n-a\n+\n c\n \n b\n x\n \n-a\n-\n x\n+\n+a\n"
+ },
+ {
+  "name": "fuzz long 12",
+  "file": "main.typ",
+  "old": "c\n\nc\nc\n\nb\n\nc\n\nb\nx\nx\na\nc\nc\n\nb\n\na\nc\na\n\n\nc\n\nb\nb\na\nc\na\nc\nb\nb\na\nx\na\na\na\nb\n\na\nc\nx\n",
+  "new": "c\n\nc\n\n\nb\n\nc\n\nb\nx\nx\na\nc\nc\n\nb\n\na\nc\na\n\na\nc\n\nb\nb\na\nc\na\nc\nb\nb\na\nx\na\na\na\nb\n\na\nc\nx\n",
+  "patch": "Index: main.typ\n===================================================================\n--- main.typ\t\n+++ main.typ\t\n@@ -1,8 +1,8 @@\n c\n \n c\n-c\n \n+\n b\n \n c\n@@ -20,7 +20,7 @@\n c\n a\n \n-\n+a\n c\n \n b\n"
+ },
+ {
+  "name": "fuzz long 13",
+  "file": "main.typ",
+  "old": "\na\na\n\nb\nc\nb\n\nx\nx\nc\nb\n\na\na\nx\nc\nx\na\nx\nb\nb\nx\na\nx\nc\n\na\nx\n\n\nx\na\n\n\nx\nc\nx\n\n",
+  "new": "\na\na\n\nb\nc\nb\n\nx\nx\na\nb\n\na\na\nx\nc\nx\na\nx\nb\nb\nb\na\nx\nc\nb\na\nc\n\n\nx\na\n\n\nx\nc\nx\n\n",
+  "patch": "Index: main.typ\n===================================================================\n--- main.typ\t\n+++ main.typ\t\n@@ -8,7 +8,7 @@\n \n x\n x\n-c\n+a\n b\n \n a\n@@ -20,13 +20,13 @@\n x\n b\n b\n-x\n+b\n a\n x\n c\n-\n+b\n a\n-x\n+c\n \n \n x\n"
+ },
+ {
+  "name": "fuzz long 14",
+  "file": "main.typ",
+  "old": "a\na\nb\n\na\nc\nb\nb\nc\nx\nc\na\na\nb\n\na\nb\nx\nb\n\na\nc\nc\n\n\nx\nc\n\na\n\nb\nx\na\nc\n\nx\n\n\n\n\nb\n\na\nc\nx\n",
+  "new": "a\na\nb\n\na\nc\nb\nb\nc\nc\nc\na\na\nb\n\na\nb\nx\nb\n\na\nc\nc\n\n\nx\nc\n\na\n\n\nx\na\nc\n\nx\n\n\n\n\nb\n\na\n\nx\n",
+  "patch": "Index: main.typ\n===================================================================\n--- main.typ\t\n+++ main.typ\t\n@@ -7,8 +7,8 @@\n b\n b\n c\n-x\n c\n+c\n a\n a\n b\n@@ -28,7 +28,7 @@\n \n a\n \n-b\n+\n x\n a\n c\n@@ -41,5 +41,5 @@\n b\n \n a\n-c\n+\n x\n"
+ },
+ {
+  "name": "fuzz long 15",
+  "file": "main.typ",
+  "old": "a\na\nb\nc\nc\nx\nc\n\na\nb\nb\nb\n\nx\nc\na\na\nb\nc\nx\nc\nb\na\nx\nx\nc\nx\na\na\na\n\nx\na\n\nc\nb\nb\nb\nx\na\nx\nx\nb\na\nb\n",
+  "new": "a\na\nb\nc\nc\n\nc\n\na\nb\nb\nb\n\nx\nc\na\na\n\nc\nx\nc\nb\na\nx\nx\nc\nx\na\na\na\n\nx\na\n\nc\nb\nb\nb\na\n\nx\nx\nb\na\nb\n",
+  "patch": "Index: main.typ\n===================================================================\n--- main.typ\t\n+++ main.typ\t\n@@ -3,7 +3,7 @@\n b\n c\n c\n-x\n+\n c\n \n a\n@@ -15,7 +15,7 @@\n c\n a\n a\n-b\n+\n c\n x\n c\n@@ -36,8 +36,8 @@\n b\n b\n b\n-x\n a\n+\n x\n x\n b\n"
+ },
+ {
+  "name": "fuzz long 16",
+  "file": "main.typ",
+  "old": "a\nb\nc\nx\nx\nx\nc\n\nb\n\na\n\nx\nx\nc\nb\na\nx\n\na\n\nb\nx\na\na\n\n\nx\na\n\n\nc\nx\nc\nx\nb\nb\nx\na\n\nb\nc\na\nx\nc\nc\nc\n\n\n",
+  "new": "a\nb\nc\nx\nx\nx\nc\n\nb\n\na\n\nx\nx\n\nb\nb\nx\n\na\nx\nb\nx\na\na\n\n\nx\na\n\n\nc\nx\nc\nx\nb\nb\nx\na\n\nb\nc\na\nb\nc\nc\nc\n\n\n",
+  "patch": "Index: main.typ\n===================================================================\n--- main.typ\t\n+++ main.typ\t\n@@ -12,13 +12,13 @@\n \n x\n x\n-c\n+\n b\n-a\n+b\n x\n \n a\n-\n+x\n b\n x\n a\n@@ -41,7 +41,7 @@\n b\n c\n a\n-x\n+b\n c\n c\n c\n"
+ },
+ {
+  "name": "fuzz long 17",
+  "file": "main.typ",
+  "old": "b\nc\nb\na\nb\na\nx\na\nc\nx\na\nc\n\nb\n\n\n\n\nx\na\nx\na\na\n\na\na\n\na\nb\na\nb\n\n\na\nc\na\nx\nc\nx\na\n",
+  "new": "b\nc\nb\na\nb\na\nb\na\nc\nx\na\nc\n\nb\n\n\n\n\nb\na\nx\na\na\n\na\na\n\n\nb\na\nb\n\n\na\nc\na\nx\nc\nx\nx\n",
+  "patch": "Index: main.typ\n===================================================================\n--- main.typ\t\n+++ main.typ\t\n@@ -4,7 +4,7 @@\n a\n b\n a\n-x\n+b\n a\n c\n x\n@@ -16,7 +16,7 @@\n \n \n \n-x\n+b\n a\n x\n a\n@@ -25,7 +25,7 @@\n a\n a\n \n-a\n+\n b\n a\n b\n@@ -37,4 +37,4 @@\n x\n c\n x\n-a\n+x\n"
+ },
+ {
+  "name": "fuzz long 18",
+  "file": "main.typ",
+  "old": "x\na\na\n\n\nx\nx\n\na\nc\nb\nx\n\n\n\nx\n\nb\nx\n\nx\nc\nc\nb\nb\n\na\nx\nc\nc\nc\na\n",
+  "new": "x\na\na\nx\n\nx\nx\n\na\nc\nb\nx\n\n\n\nx\n\nb\nx\nb\nx\nc\nc\nb\nb\n\nb\nx\nc\nc\nc\na\n",
+  "patch": "Index: main.typ\n===================================================================\n--- main.typ\t\n+++ main.typ\t\n@@ -1,8 +1,8 @@\n x\n a\n a\n+x\n \n-\n x\n x\n \n@@ -17,14 +17,14 @@\n \n b\n x\n-\n+b\n x\n c\n c\n b\n b\n \n-a\n+b\n x\n c\n c\n"
+ },
+ {
+  "name": "fuzz long 19",
+  "file": "main.typ",
+  "old": "x\na\nb\nb\nx\na\nx\na\na\nx\na\na\nx\nx\na\n\nx\nb\nb\nx\nb\nx\n\nb\na\na\nc\nx\nx\nc\n\na\nx\nx\nc\n\nc\na\na\nc\nc\nb\nx\n\n\n",
+  "new": "x\na\nb\nb\nx\na\nx\na\na\nx\na\na\nx\nx\na\nc\nx\nb\nb\nx\nb\nx\n\nb\na\na\nc\nx\nx\nc\n\na\nb\nx\nc\n\n\na\na\nc\nc\nb\nx\n\n\n",
+  "patch": "Index: main.typ\n===================================================================\n--- main.typ\t\n+++ main.typ\t\n@@ -13,7 +13,7 @@\n x\n x\n a\n-\n+c\n x\n b\n b\n@@ -30,11 +30,11 @@\n c\n \n a\n+b\n x\n-x\n c\n \n-c\n+\n a\n a\n c\n"
+ }
+]

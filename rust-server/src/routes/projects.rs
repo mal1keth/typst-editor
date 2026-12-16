@@ -1,6 +1,5 @@
 //! Project CRUD and file routes (routes/projects.ts:105-571). History routes are R-11's.
 
-use std::collections::HashMap;
 use std::time::Duration;
 
 use axum::extract::{OriginalUri, Path, State};
@@ -99,6 +98,18 @@ async fn blocking<R: Send + 'static>(
 
 fn bad(msg: &str) -> AppError {
     AppError::json(StatusCode::BAD_REQUEST, msg)
+}
+
+// SWARM-PATCH(R-11): axum's Path extractor rejects a malformed wildcard tail with its own text
+// (400 "Invalid URL"); the file routes need D-027's 400 {"error":"Invalid path"}, so the id is
+// read from the raw path here.
+fn project_id_from_uri(uri: &OriginalUri) -> String {
+    uri.0
+        .path()
+        .strip_prefix("/api/projects/")
+        .and_then(|r| r.split('/').next())
+        .map(|seg| percent_encoding::percent_decode_str(seg).decode_utf8_lossy().into_owned())
+        .unwrap_or_default()
 }
 
 /// The raw tail of the request path after `/api/projects/<id>/<kind>/`.
@@ -370,10 +381,9 @@ async fn files_all(
 async fn get_file(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Path(params): Path<HashMap<String, String>>,
     uri: OriginalUri,
 ) -> Result<Response, AppError> {
-    let id = params.get("project_id").cloned().unwrap_or_default();
+    let id = project_id_from_uri(&uri);
     let s = require_auth(&state, &headers).await?;
     require_project_access(&state, &s, &id, Permission::Read).await?;
     let tail = raw_tail(&uri, &id, "files").to_owned();
@@ -389,6 +399,8 @@ async fn record(state: &AppState, project_id: &str, user_id: &str, source: EditS
         source,
         files: vec![change],
         summary: None,
+        // SWARM-PATCH(R-11): RecordEdit gained new_group (D-039); false = Node's default
+        new_group: false,
     };
     if let Err(e) = record_edit(&state.db, edit).await {
         tracing::warn!("Could not record edit history for {project_id}: {e}");
@@ -408,11 +420,10 @@ fn content_or_empty(v: Option<&Value>) -> Result<String, AppError> {
 async fn put_file(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Path(params): Path<HashMap<String, String>>,
     uri: OriginalUri,
     JsonBody(body): JsonBody,
 ) -> Result<Json<Value>, AppError> {
-    let id = params.get("project_id").cloned().unwrap_or_default();
+    let id = project_id_from_uri(&uri);
     let s = require_auth(&state, &headers).await?;
     require_project_access(&state, &s, &id, Permission::Write).await?;
     let file_path = file_path_from(&uri, &id, "files")?;
@@ -534,10 +545,9 @@ async fn create_file(
 async fn delete_file(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Path(params): Path<HashMap<String, String>>,
     uri: OriginalUri,
 ) -> Result<Json<Value>, AppError> {
-    let id = params.get("project_id").cloned().unwrap_or_default();
+    let id = project_id_from_uri(&uri);
     let s = require_auth(&state, &headers).await?;
     require_project_access(&state, &s, &id, Permission::Write).await?;
     let file_path = file_path_from(&uri, &id, "files")?;
@@ -586,10 +596,9 @@ async fn delete_file(
 async fn download(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Path(params): Path<HashMap<String, String>>,
     uri: OriginalUri,
 ) -> Result<Response, AppError> {
-    let id = params.get("project_id").cloned().unwrap_or_default();
+    let id = project_id_from_uri(&uri);
     let s = require_auth(&state, &headers).await?;
     require_project_access(&state, &s, &id, Permission::Read).await?;
     let file_path = file_path_from(&uri, &id, "download")?;
