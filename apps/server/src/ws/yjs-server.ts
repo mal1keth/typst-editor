@@ -364,8 +364,11 @@ function getOrCreateDoc(projectId: string, filePath: string): DocState {
     const doc = new Y.Doc();
     const ytext = doc.getText("content");
 
-    // Load initial content from disk
-    const content = readProjectFile(projectId, filePath);
+    // Load initial content from disk. Line endings are normalised to "\n"
+    // once, here (D-021): the Y.Text, previousContent and diskHash all use the
+    // normalised text, so a CRLF file is not seen as diverging at a restore.
+    const raw = readProjectFile(projectId, filePath);
+    const content = raw === null ? null : raw.replace(/\r\n?/g, "\n");
     if (content) {
       ytext.insert(0, content);
     }
