@@ -79,3 +79,6 @@
 {"merge": "R-11", "integration_sha": "6ca80d6", "note": "security/share/projects/history 251/258 vs Rust; 7 = GitHub routes (R-13)"}
 {"merge": "R-09", "integration_sha": "7bdaa22", "note": "371/387 vs Rust; all 16 fails = GitHub routes (R-13)"}
 {"leaf": "K4-01", "attempt": 2, "model": "sonnet", "status": "done", "wave": "K4", "note": "cross-server compat passes both directions"}
+{"leaf": "R-13", "attempt": 1, "model": "sonnet", "status": "done", "wave": "R8", "note": "421/421 parity vs Rust across 34 files; cleanup: spawn_blocking+block_on workaround for sync.rs closures; github.rs 638 lines"}
+{"leaf": "F-R04", "attempt": 1, "model": "sonnet", "status": "done", "wave": "R-fix"}
+{"merge": "K4-01", "integration_sha": "ad37b66", "note": "node 541 pass/6 skip; rust compat 2/2"}
