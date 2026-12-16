@@ -1113,3 +1113,101 @@ Decision:
   `#strong[];` / `#emph[];`. They never insert `**` or `__`. The cursor goes inside the brackets. Math, raw
   and the function wrappers are unchanged.
 Applies to: V-07
+
+## D-048: Narrow scope: inline commands stay inside one block, line commands touch only markers
+Source: the third review of PR #5 (I-1 to I-3). The coordinator decided to narrow the scope instead of
+adding special cases.
+Decision:
+
+**(a) Inline commands work within a single block.** These are bold, italic, underline, strike, highlight,
+setTextColour, superscript, subscript, small caps, inline raw, math and insertReference. A block is the
+content of one paragraph, one list item, one enum item or one heading.
+- **Trim first:** trim leading and trailing whitespace and newlines from a non-empty selection. This covers
+  triple-click.
+- **One block only:** if the trimmed selection still crosses a block boundary, refuse.
+- **Code statements:** never wrap any part of a code statement (a SetRule, ShowRule, LetBinding,
+  ModuleImport or ModuleInclude node, or its line). Refuse.
+- **Labels:** never wrap or move a label. If the selection overlaps a Label node at its start or end, shrink
+  it to exclude the label and any whitespace before it. If the label is in the middle, refuse.
+- **Blank lines:** a cursor on a blank line refuses.
+
+**(b) Line commands work line by line:** setHeading levels and Normal text, bullets and numbers.
+- They change only each target line's marker (`=…`, `- `, `+ `, `N. `).
+- The rest of every line stays byte-identical.
+- No other text is inserted, removed or moved.
+
+**(c) The validator also checks block structure** (adds to D-041/D-044):
+- Outside the edit, the document must keep the same paragraphs, list and enum items (each with the same
+  nesting depth) and headings (each with the same level).
+- Each must sit at its mapped start position. Compare by mapped start position, not by kind names in order.
+Applies to: X-02
+
+## D-049: Rendered-output fuzz oracle
+Source: the third review, I-4. Checked: the Typst CLI's HTML export (`typst compile --features html
+--format html`, 0.14.2 and 0.15.1) gives semantic structure:
+- `<p>`, nested `<ul>`/`<ol>`/`<li>`, and `<hN>` for headings (`<h2>` for a level-1 heading), with
+  numbering text;
+- `<strong>`, `<em>`, `<s>`, `<mark>`, `<sup>`, `<sub>`, `<code>`, MathML;
+- `<span style="text-decoration: underline">` and `<span style="font-variant-caps: small-caps">`;
+- `<a>` for references and links;
+- the effects of show rules such as `#show "cat": "dog"`.
+Text colour is not shown. Each compile takes about 10 ms.
+Decision: new `apps/web/src/components/Editor/formatCommands.render.fuzz.test.ts`. The D-043 fuzz file
+stays as a second, cheaper check.
+
+**Typst binary.** The CLI is found from `TYPST_BIN`, or `typst` on PATH. If neither exists, the test fails
+with a clear message; it never skips. CI's web test job installs Typst 0.14.2, the same way the templates job
+does.
+
+**Generator.** A fixed seed, at least 5,000 cases. Documents mix:
+- plain prose paragraphs and blank lines;
+- nested bullet lists and numbered lists;
+- headings with labels (`= Intro <intro>`), with `#set heading(numbering: "1.")` present in some documents;
+- `#set`/`#show`/`#let` lines, with show rules whose effect is visible in HTML (`#show "cat": "dog"`,
+  `#show emph: strong`);
+- `@refs` to existing labels, URLs, raw blocks and inline raw, and maths;
+- Devanagari, snake_case and the earlier punctuation set.
+
+Selections include:
+- triple-click shapes (a whole line plus its newline);
+- whole paragraphs;
+- ranges across two list items or headings;
+- labels;
+- blank lines;
+- cursors and random ranges.
+
+**Oracle,** for every spec result:
+1. **typst.ts compile:** the edited document compiles with typst.ts as in D-036, including a final
+   `#context panic(SENTINEL)` line so warnings surface. No errors, and no warnings except the D-036
+   math-font one.
+2. **CLI HTML:** compile both documents with the CLI to HTML. Ignore only the "html export is under active
+   development" warning; any other warning or error fails.
+3. **Blocks:** parse each HTML into blocks, in document order. Each block has a kind (`p`, `li` with depth
+   and list type, or `h` with level) and normalised text content. The sequence of block kinds must be
+   identical.
+4. **Text:** every block's text must be identical, except that literal commands (math, inline raw,
+   toggleRaw) may change the text of the one block that holds the selection.
+5. **One new formatting node:** for bold, italic, underline, strike, highlight, superscript, subscript, small
+   caps and inline raw, the block holding the selection gains exactly one new matching element (`strong`,
+   `em`, underline span, `s`, `mark`, `sup`, `sub`, small-caps span, `code`). Its text equals the trimmed
+   selection, or the cursor's word.
+   - toggling off removes exactly one such element;
+   - line commands change only the target blocks' kind or level;
+   - setTextColour gets 1 to 4, since colour isn't visible in HTML.
+
+**Refusal rate.**
+- Report the refusal rate per command.
+- On the plain-prose subset (single-paragraph documents of words, spaces and `. , ; : ! ? ' - ।`, with
+  selections inside the paragraph), the refusal rate of each inline command must be at most 35%. Line
+  commands must refuse 0%.
+- The test fails if either limit is exceeded.
+
+**Runtime.** Before documents are compiled once and cached. CLI compiles run in parallel (a pool of 8). The
+test may take at most 240 s.
+Applies to: X-01, X-02
+
+## D-050: Parse only the affected blocks (performance)
+Decision: if it is simple, the validator parses only the affected top-level blocks plus one block of margin
+on each side, instead of the whole document several times per click. If it can't be done with confidence
+that results stay identical, leave it as a listed follow-up.
+Applies to: X-02
