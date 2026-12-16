@@ -1,0 +1,392 @@
+# Swarm design log: preview click-to-jump (own typst.ts compiler build)
+
+Goal: clicking text in the live preview moves the editor cursor to that text's source, exactly as the
+Typst web app does, using Typst's own `typst_ide::jump_from_click` compiled into a patched typst.ts
+web compiler. Wave 1 (this file's J-leaves) builds and checks the patched compiler. The app wiring
+(worker, preview click, editor cursor) is a later wave, cut after the perf-fix branch
+`test/gallant-wing-28e422` merges, because that branch rewrites the same files.
+
+Only the root planner writes this file. A changed decision gets a new ID that says `Supersedes: D-xxx`.
+Note: the perf-fix swarm also keeps a `.swarm/` directory on its own branch. Before this branch goes
+to a PR, `.swarm/` moves to `docs/swarm/click-to-jump/` (planner's job), so the two never conflict.
+
+## D-001: Integration branch and workflow
+Decision: The integration branch is `feat/preview-click-to-jump` (worktree
+`<repo>`). Leaf branches are
+`swarm/<leaf>-a<attempt>`, cut from it. Nothing is pushed. Workers never merge; the merger does.
+`apps/server/data` is never read or written. Fable is never used for implementation.
+Heavy commands (any `cargo`/`wasm-pack` build, any web build) run inside
+`bash .swarm/heavy.sh <command…>`, a lock shared with other sessions on this Mac
+(`/tmp/typst-editor-heavy.lock`); this Mac swaps when two builds run at once.
+Why: owner's instructions; other sessions build on the same machine.
+Applies to: all leaves
+
+## D-002: The fork is a patch plus a reproducible build script
+Decision: Our compiler is upstream typst.ts at tag `v0.7.0-rc2`
+(commit `af2047eb986155ca5171a2370db359e5f4aa1404`, Typst 0.14.2, typst git rev `951788c`) plus one
+patch. Nothing from upstream is vendored into this repo. Files (all under `wasm/typst-ts-compiler/`):
+- `UPSTREAM`: three lines: `repo=https://github.com/Myriad-Dreamin/typst.ts.git`, `tag=v0.7.0-rc2`,
+  `commit=af2047eb986155ca5171a2370db359e5f4aa1404`.
+- `jump.patch`: output of `git diff` in the upstream checkout (paths relative to its root), touching
+  only `packages/compiler/Cargo.toml`, `packages/compiler/src/lib.rs`, a new
+  `packages/compiler/src/jump.rs`, and `Cargo.lock` (whatever cargo changes by itself).
+- `build.sh` (bash, `set -euo pipefail`), environment (all optional):
+  `TYPST_TS_DIR` (default `$HOME/.cache/typst-editor/typst.ts-af2047e`),
+  `CARGO_TARGET_DIR` (default `$TYPST_TS_DIR/target`),
+  `OUT_DIR` (default `<repo root>/wasm/dist/typst-ts-web-compiler`). Steps:
+  1. If `TYPST_TS_DIR` doesn't exist: `git clone --depth 1 --branch v0.7.0-rc2 <repo> "$TYPST_TS_DIR"`.
+     Fail unless `git -C "$TYPST_TS_DIR" rev-parse HEAD` equals the pinned commit.
+  2. Reset it to pristine (`git checkout -- .` and `git clean -fd -- packages/compiler`), then
+     `git apply` the patch (fail loudly if it doesn't apply).
+  3. In `packages/compiler`: `wasm-pack build --release --target web --scope myriaddreamin --
+     --no-default-features --features web,misc`, then `node ../tools/wasm-debundle.mjs`.
+     (Upstream's own `build` script, plus `--release` spelled out.)
+  4. Assemble `OUT_DIR` from scratch: `OUT_DIR/pkg/` gets `wasm-pack-shim.mjs`,
+     `wasm-pack-shim.d.mts`, `typst_ts_web_compiler.mjs`, `typst_ts_web_compiler.d.ts`,
+     `typst_ts_web_compiler_bg.wasm`, `typst_ts_web_compiler_bg.wasm.d.ts` from
+     `packages/compiler/pkg/`; `OUT_DIR/package.json` is upstream's `packages/compiler/package.json`
+     with `name` = `@typst-editor/typst-ts-web-compiler`, `version` = `0.7.0-rc2-jump.1`,
+     `"private": true`, and `scripts`/`devDependencies` removed (keep `exports`, `files`, `module`,
+     `types`, `type`); `OUT_DIR/BUILD_INFO.json` =
+     `{ "upstreamCommit", "patchSha256", "wasmSha256", "wasmBytes" }` (no timestamps: reproducible).
+  5. Print the wasm path and size.
+- `wasm/dist/` is git-ignored (add `wasm/dist/` to the root `.gitignore`).
+The JS glue must match the wasm, so the app will load our glue with typst.ts's
+`init({ getWrapper: () => import(<our pkg>), getModule: () => <our wasm url> })`; no npm override,
+so tools that pin the stock build (the perf reference oracle) keep the stock glue.
+Why: a patch is reviewable and rebases onto later typst.ts tags; nothing large enters git.
+Applies to: J-1, J-2
+
+## D-003: The jump API added to the compiler (wasm-bindgen, on `TypstCompiler`)
+Decision: Two methods on the existing `#[wasm_bindgen] impl TypstCompiler` (JS names are the Rust names):
+```rust
+pub fn jump_from_click(&self, page: u32, x: f64, y: f64) -> Result<JsValue, JsValue>;
+pub fn jump_from_cursor(&self, path: String, utf16_offset: u32) -> Result<JsValue, JsValue>;
+```
+State: the last successfully compiled paged document and the world it was compiled in.
+- `TypstCompiler` gains a private field `jump: Rc<RefCell<Option<JumpState>>>`
+  (`struct JumpState { graph: Arc<WorldComputeGraph<BrowserCompilerFeat>>, doc: Arc<TypstPagedDocument> }`),
+  created empty in `TypstCompiler::new`.
+- `TypstCompiler::snapshot` hands a clone of that `Rc` to the `TypstCompileWorld` it creates
+  (new private field). `TypstCompileWorld::do_compile_paged`, whenever it returns `Some(doc)`,
+  stores `JumpState { graph: self.graph.clone(), doc }` in the slot. Every compile path goes
+  through it (`get_artifact` for vector and PDF, `incr_compile`, `compile(0, ..)`, `query`).
+  A compile that fails leaves the slot unchanged. `reset()` leaves it unchanged.
+- `jump_from_click(page, x, y)`: `page` is 0-based, `x`/`y` are Typst pt from the page's
+  top-left. Returns `undefined` when nothing was compiled yet, the page doesn't exist, or
+  `typst_ide::jump_from_click(world, &doc, &doc.pages[page].frame, Point::new(Abs::pt(x), Abs::pt(y)))`
+  is `None`. Otherwise a plain JS object:
+  - `Jump::File(id, byte)` → `{ kind: "file", path, package, offset, line, column }` where
+    `path` = `id.vpath().as_rootless_path()` with `/` separators (e.g. `"main.typ"`, `"sub/lib.typ"`);
+    `package` = `null` for project files, else the package spec's Display (`"@preview/name:1.2.3"`);
+    with `lines = source.lines()` of `world.source(id)`: `offset` = `lines.byte_to_utf16(byte)`,
+    `line` = `lines.byte_to_line(byte)` (0-based),
+    `column` = `offset - lines.byte_to_utf16(lines.line_to_byte(line))` (0-based, UTF-16 units).
+    If any of these is `None` (byte past the end), clamp `byte` to the source length first.
+  - `Jump::Url(url)` → `{ kind: "url", url: url.as_str() }`.
+  - `Jump::Position(pos)` → `{ kind: "position", page: pos.page.get() - 1, x: pos.point.x.to_pt(), y: pos.point.y.to_pt() }`.
+- `jump_from_cursor(path, utf16_offset)`: `path` is a rootless project path like `"sub/lib.typ"`
+  (a leading `/` is stripped). Returns a JS array (possibly empty, never `undefined`) of
+  `{ page, x, y }` (0-based page, pt) from `typst_ide::jump_from_cursor(&doc, &source, byte)`,
+  where `source` = `world.source(FileId::new(None, VirtualPath::new(path)))` and
+  `byte` = `lines.utf16_to_byte(utf16_offset)` (clamped to the source length when `None`).
+  Nothing compiled, or the file isn't in the world → `[]`.
+- The world passed to typst-ide is a private newtype in `jump.rs`
+  (`struct IdeView<'a>(&'a dyn typst::World)`) implementing `typst::World` by delegating all seven
+  methods (`library`, `book`, `main`, `source`, `file`, `font`, `today`) and
+  `typst_ide::IdeWorld` with `upcast` returning `self`. The `&dyn World` is `&state.graph.snap.world`.
+- Neither method panics on any input (NaN/negative/huge coordinates, unknown paths, empty documents):
+  no `unwrap`/`expect`/indexing that can fail.
+- `typst-ide` is added to `packages/compiler/Cargo.toml` as `typst-ide.workspace = true`
+  (already in the workspace, patched to the same typst git tag as `typst`).
+Why: `typst_ide::jump_from_click` is exactly what the Typst web app uses (Str literals jump to the
+literal's start, markup text to the clicked glyph). Storing the state inside the compiler means the
+worker needs no new protocol to hand documents around; UTF-16 offsets are what CodeMirror uses.
+Applies to: J-1, J-2, later app leaves
+
+## D-004: Known-answer checks for the jump API (Node, offline)
+Decision: `wasm/typst-ts-compiler/test/` holds `node:test` suites run with
+`node --test wasm/typst-ts-compiler/test/` from the repo root. They load the compiler package from
+`process.env.JUMP_COMPILER_PKG` (default `wasm/dist/typst-ts-web-compiler`), using the typst.ts driver
+and renderer from `apps/web/node_modules/@myriaddreamin/` (stock 0.7.0-rc2):
+`createTypstCompiler().init({ getWrapper: () => import(<pkg>/pkg/wasm-pack-shim.mjs), getModule: () => readFileSync(<pkg>/pkg/typst_ts_web_compiler_bg.wasm), beforeBuild: [loadFonts(<Noto Sans bytes>, { assets: false }), withAccessModel(new MemoryAccessModel())] })`.
+Fonts: only `apps/web/public/fonts/typst/NotoSans-*.ttf`; fixtures `#set text(font: "Noto Sans")`;
+no network, no math. The raw wasm object is the driver's `compiler` property (`driver.compiler`).
+Click targets come from the stock renderer's SVG (`renderSvg({ format: "vector", artifactContent })`),
+never from the jump API itself: a text run is a `g.typst-text` element whose accumulated
+`transform` maps run units to page pt, with one `<use x=…>` per glyph (1:1 with characters for
+Noto Sans text without ligatures) and the run text in its `foreignObject`. A click at 25% of a
+glyph's advance must land exactly on that character's offset (typst-ide moves to the next
+character only past half the glyph).
+The suites must fail against the stock compiler (no `jump_from_click`), and are frozen once merged:
+no impl leaf may change them.
+Applies to: J-1 (writes them), J-2 (must pass them after merge)
+
+## D-005: Text shown from a value jumps to the expression that shows it
+Supersedes: the D-003/D-004 claim that a string literal passed elsewhere is the jump target.
+Decision: Typst gives displayed values the span of the displaying markup expression
+(`typst-eval/src/markup.rs:74`: `value.display().spanned(expr.span())`), and typst-ide follows
+that span. So text from `#name` or `#c.name` jumps to that expression (the identifier after `#`, e.g.
+`sub/lib.typ` `[Hello *#name*…` → the `n` of `name`), not to where the string was written.
+Only a string literal written directly in markup (`#"Mike November"`) jumps to its opening quote.
+This is Typst's (and typst.app's) behaviour; we add no span tracking of our own. Making a click on
+a template value open the value's definition is a possible later feature, not part of the fork.
+Applies to: J-3, later app leaves
+
+## D-006: Project files carry reflexo's synthetic workspace package
+Decision: In typst.ts, project files' `FileId`s carry the synthetic package `@ws/p0:0.0.0` (namespace
+`ws`). `jump_from_click` reports `package: null` for namespace `ws` and the package spec string for
+real packages; `jump_from_cursor` builds its `FileId` with the main file's package (so project paths
+resolve). Accepted as implemented in J-2.
+Applies to: J-2, later app leaves
+
+## D-007: How the suites are run
+Decision: `node --test <dir>/` fails on Node 23.8 (treated as one module). Every command runs
+`node --test wasm/typst-ts-compiler/test/*.test.mjs` instead. Review and verification passes run as
+Opus subagents (owner's rule, 2026-12-16); code comes from Sonnet workers; Fable only for visual design.
+Applies to: all leaves
+
+## D-008: How the patched compiler ships (owner's choice, 2026-12-16: CI release asset)
+Decision: A GitHub Actions workflow builds the wasm from `wasm/typst-ts-compiler/` (only when that
+directory changes, or on manual dispatch) and attaches it to a GitHub release on
+mal1keth/typst-editor tagged `typst-ts-compiler-<first 12 hex of patchSha256>`, as one tarball of
+`wasm/dist/typst-ts-web-compiler/` plus its sha256. A committed pin file names the URL and sha256;
+a fetch script downloads and verifies it into `wasm/dist/typst-ts-web-compiler/`. Docker, CI and local
+dev use the fetch script; `build.sh` stays the from-source path. Nothing large enters git.
+Pushing branches, creating releases and opening PRs still need the owner's go-ahead.
+Exact file names and the workflow are decided when that leaf is planned.
+Applies to: later shipping leaf
+
+## D-009: Hardening the jump API (supersedes D-003's parameter types)
+Supersedes: D-003 (signatures only; return shapes unchanged)
+Decision:
+1. Signatures: `jump_from_click(&self, page: f64, x: f64, y: f64)` and
+   `jump_from_cursor(&self, path: String, utf16_offset: f64)`. A `page` or `utf16_offset` that is not
+   finite, negative, or not an integer → `undefined` (click) / `[]` (cursor). (The wasm-bindgen glue
+   would silently turn NaN/undefined into 0 for `u32`.)
+2. Every byte offset from typst-ide is floored to a char boundary of the source text before any
+   conversion (`while !text.is_char_boundary(b) { b -= 1 }`, after clamping to `text.len()`).
+   typst-ide can return mid-character bytes (text transforms such as `upper` change byte lengths).
+   The result must always satisfy: `offset` == UTF-16 offset of (`line`, `column`) in the file.
+3. If `world.source(id)` fails for a `Jump::File`, return `undefined` (never a 0/0/0 result).
+4. A `Jump::Position` whose page is not in the document → `undefined`.
+5. The jump methods clone the `Arc`s out of the slot and drop the `RefCell` borrow before calling
+   into typst-ide (a JS callback re-entering a compile must not hit a BorrowMutError).
+6. Documented contract (doc comments on both methods): the state is the last successful paged
+   compile of ANY kind (vector, incremental, PDF, query); paths are root-relative and assume the
+   compile root `/`; callers pass only known project paths (FileId interning is never freed).
+Applies to: J-4, J-5, later app leaves
+
+## D-010: The app maps positions between the editor and the compiled text (no Rust change)
+Decision: The worker keeps, for the jump state, a copy of the exact text of every source as of the
+last successful compile (any format; it mirrors what it fed `addSource`). A jump request carries the
+editor's current text of the file involved; the worker maps offsets between the compiled text and the
+current text with a common-prefix/common-suffix diff (positions before the changed region map 1:1,
+after it shift by the length delta, inside it clamp to the region's start). Cursor→preview and
+preview→cursor both go through this mapping. Only project file paths are ever passed to
+`jump_from_cursor`.
+Why: the cold-read review showed edits made while compiles fail would otherwise land offsets in the
+wrong text; the worker already knows exactly what it compiled.
+Applies to: later app leaves
+
+## D-011: The wasm build is not byte-reproducible
+Decision: Rebuilding the same patch gives the same size but a different `wasmSha256` every time (no
+build timestamp is embedded; the source of the nondeterminism is somewhere in rustc / wasm-bindgen /
+wasm-opt and is not investigated). `BUILD_INFO.wasmSha256` is informational. Trust comes from D-008:
+CI builds the release once and the committed pin holds that asset's sha256; `patchSha256` identifies
+which patch a build came from.
+Applies to: later shipping leaf
+
+## D-012: Explicit clear, offset-based positioning
+Decision:
+1. Add `#[wasm_bindgen] pub fn clear_jump(&self)` on `TypstCompiler`: empties the slot (frees the
+   retained world and document). `reset()` still does not clear it (the worker resets before many
+   compiles while the preview keeps showing the last document). The app worker calls `clear_jump()`
+   whenever it (re)mounts a project's files.
+2. Apps position the editor cursor by `offset` (UTF-16, mapped per D-010), never by `line`/`column`:
+   Typst's `Lines` also breaks lines at VT, FF, NEL, U+2028 and U+2029, CodeMirror does not.
+   `line`/`column` stay in the result as information.
+3. Known and accepted (documented in the README, not fixed): `FileId` interning in
+   `jump_from_cursor` is never freed (pass only project paths); build.sh's lock is a best-effort
+   mkdir lock (races only if a build is SIGKILLed while others wait).
+Applies to: J-6, later app leaves
+
+## D-013: CI release workflow, pin file and fetch script (refines D-008)
+Decision:
+1. Workflow `.github/workflows/typst-compiler-wasm.yml`, name `Typst compiler wasm`. Triggers:
+   `pull_request` with `paths: [wasm/typst-ts-compiler/**, .github/workflows/typst-compiler-wasm.yml]`
+   (build + test only), `workflow_dispatch` with a boolean input `publish` (default `false`), and
+   `push: tags: ['typst-ts-compiler-*']`. A release is created ONLY by a tag push or by a manual run
+   with `publish: true`. Top-level `permissions: contents: read`; the publish job alone gets
+   `contents: write`. Style as `.github/workflows/ci.yml`: `ubuntu-24.04`, actions pinned by full SHA
+   with a `# vX` comment (reuse ci.yml's checkout/pnpm/setup-node pins), `persist-credentials: false`,
+   `defaults.run.shell: bash`. No cache action (release builds are rare; keep the pinned surface small).
+2. Job `build` (timeout 120 min): checkout; pnpm + Node 22 + `pnpm install --frozen-lockfile`;
+   `rustup target add wasm32-unknown-unknown --toolchain 1.89`; `cargo install wasm-pack --locked
+   --version 0.15.1`; `TYPST_TS_DIR=$RUNNER_TEMP/typst.ts bash wasm/typst-ts-compiler/build.sh`;
+   `node wasm/typst-ts-compiler/smoke.mjs`; `node --test wasm/typst-ts-compiler/test/*.test.mjs`;
+   then `bash wasm/typst-ts-compiler/pack.sh` which writes `$RUNNER_TEMP/release/<asset>` and
+   `<asset>.sha256` and prints `tag=…`, `asset=…`, `sha256=…` (also appended to `$GITHUB_STEP_SUMMARY`
+   as the exact RELEASE lines to commit); upload `$RUNNER_TEMP/release/` with actions/upload-artifact
+   (pinned SHA).
+3. Job `publish` (needs build; `if: startsWith(github.ref, 'refs/tags/typst-ts-compiler-') || (github.event_name == 'workflow_dispatch' && inputs.publish)`):
+   download the artifact; when triggered by a tag, fail unless the tag equals the computed `tag`;
+   `gh release create "$tag" <asset> <asset>.sha256 --repo "$GITHUB_REPOSITORY" --title "$tag"
+   --notes "<BUILD_INFO.json contents>"` with `GH_TOKEN: ${{ github.token }}`; if the release already
+   exists, fail (never overwrite an asset).
+4. Names: `patch12` = first 12 hex of sha256(jump.patch). `tag` = `typst-ts-compiler-<patch12>`,
+   `asset` = `typst-ts-web-compiler-<patch12>.tar.gz` (gzip tarball whose single top directory is
+   `typst-ts-web-compiler/`, the contents of `wasm/dist/typst-ts-web-compiler/`).
+5. Pin file `wasm/typst-ts-compiler/RELEASE` (shell-sourceable `key=value` lines): `tag=`, `asset=`,
+   `url=https://github.com/mal1keth/typst-editor/releases/download/<tag>/<asset>`, `sha256=`.
+   Until the owner publishes the first release, `sha256=` is empty (pending).
+6. `wasm/typst-ts-compiler/fetch.sh` (bash, `set -euo pipefail`), env: `RELEASE_FILE` (default the pin
+   file), `OUT_DIR` (default `<repo>/wasm/dist/typst-ts-web-compiler`), `TYPST_COMPILER_URL` (override of
+   `url`, for tests; `file://` allowed). Steps: source the pin; exit 2 with `fetch.sh: no published
+   release pinned (sha256 empty); build it with wasm/typst-ts-compiler/build.sh` when `sha256` is empty;
+   exit 2 if `tag` ≠ `typst-ts-compiler-<patch12 of the current jump.patch>` (pin is for another patch);
+   download with `curl -fsSL` to a temp file; verify sha256 (`shasum -a 256` or `sha256sum`), exit 1 on
+   mismatch; extract to a temp dir; check `BUILD_INFO.json`'s `patchSha256` equals the current patch's
+   full sha256, exit 1 otherwise; replace `OUT_DIR` atomically (same path rules as build.sh: absolute,
+   no trailing slash, never `/` or `$HOME`); print `fetched: <OUT_DIR> (<tag>)`.
+7. `pack.sh` lives next to build.sh, reads `wasm/dist/typst-ts-web-compiler` (or `OUT_DIR`) and
+   `PACK_DIR` (default `$RUNNER_TEMP/release`, falling back to a `mktemp -d` when unset).
+Applies to: J-7
+
+## D-014: build.sh path guards are a sourced library
+Decision: The path normalisation and refusal logic moves from build.sh into
+`wasm/typst-ts-compiler/lib/paths.sh`, sourced by build.sh and fetch.sh. Functions:
+`abs_path <path>` (absolute, trailing slashes stripped, relative to `$PWD`; prints the result) and
+`refuse_dangerous <name> <abs-path>` (exits/returns 1 with `<script>: refusing <name>=<path>` on stderr
+when the path is `/` or equals `$HOME` after normalisation). Tested in isolation: the tests call these
+functions with literal strings and never run a build or delete anything; one end-to-end test runs
+build.sh with `HOME` and `OUT_DIR` both set to the same fresh temp directory and expects exit 1 with the
+refusal message before any clone, lock or build.
+Applies to: J-8, J-7 (fetch.sh sources it)
+
+## D-015: Release tag target (amends D-013 item 3)
+Decision: `gh release create` passes `--target "$GITHUB_SHA"`, so a manual run (no tag yet) tags the
+commit that was built and tested, not the default branch's head. Accepted from J-7.
+Applies to: J-7
+
+## Round 2: PR #8 review fixes (2026-12-17)
+Records now live in `docs/swarm/click-to-jump/`; specs below are `specs/K-*.md`. The heavy lock script is
+outside the repo (path given in each brief). Review: I1–I3 Important, M1–M14 Minor.
+
+## D-016: Output directories are namespaced, and only build outputs are ever deleted (I3)
+Decision:
+1. Env vars are renamed; the generic names are ignored entirely: `TYPST_COMPILER_OUT_DIR` (was `OUT_DIR`,
+   used by build.sh, fetch.sh, pack.sh), `TYPST_COMPILER_PACK_DIR` (was `PACK_DIR`),
+   `TYPST_COMPILER_RELEASE_FILE` (was `RELEASE_FILE`), `TYPST_COMPILER_URL` (unchanged).
+   `TYPST_TS_DIR` and `CARGO_TARGET_DIR` keep their names.
+2. `lib/paths.sh` gains `refuse_protected <name> <abs-path> <protected-abs-path>...`: returns 1 with
+   `<script>: refusing <name>=<path> (it is or contains <protected>)` when the path equals, or is an
+   ancestor of, any protected path. `/` is always refused. Callers pass: the repo root, `$PWD`,
+   `$HOME`, and (for the output dir) `TYPST_TS_DIR` and `CARGO_TARGET_DIR`; (for `TYPST_TS_DIR`) the
+   repo root, `$PWD`, `$HOME`. The old `refuse_dangerous` is replaced by it.
+3. `lib/paths.sh` gains `replaceable_dir <name> <abs-path>`: returns 0 when the path doesn't exist, is
+   an empty directory, or is a directory holding a top-level `BUILD_INFO.json` file and a `pkg/`
+   directory (a previous output); otherwise returns 1 with `<script>: refusing to replace <name>=<path>
+   (not empty and not a previous build output)`. build.sh and fetch.sh check it before any lock, clone,
+   download or build, AND again immediately before deleting.
+4. Replacing the output: build in `mktemp -d "$(dirname "$OUT")/.typst-compiler.XXXXXX"`, then
+   `rm -rf "$OUT" && mv "$TMP" "$OUT"` (documented as "replaced", not "atomically"). fetch.sh takes a
+   lock on the output dir (`"$OUT.lock"`, same mkdir scheme as build.sh's checkout lock).
+5. Tests run only in temp dirs. Refusals of the repo root / `$PWD` / ancestors are tested with a fake
+   repo: a temp copy of `wasm/typst-ts-compiler/` at `<tmp>/repo/wasm/typst-ts-compiler/` (so its ROOT
+   is `<tmp>/repo`), run with `TYPST_COMPILER_OUT_DIR` = `<tmp>/repo`, `<tmp>`, and (with cwd
+   `<tmp>/work`) `<tmp>/work`; plus a non-empty, non-build dir. The real repo and `$HOME` are never used.
+Applies to: K-1
+
+## D-017: A release is identified by all of its build inputs (I1)
+Decision:
+1. New committed file `wasm/typst-ts-compiler/TOOLCHAIN` (`key=value`): `rust=1.89`,
+   `wasm_pack=0.15.1`, `wasm_bindgen=0.2.106`. build.sh fails if `rust` differs from the upstream
+   checkout's `rust-toolchain.toml` channel, or if `wasm-pack --version` differs from `wasm_pack`.
+2. New `lib/inputs.sh` with `inputs_sha256 <compiler-dir>`: for each of `UPSTREAM`, `TOOLCHAIN`,
+   `jump.patch`, `build.sh`, `lib/paths.sh`, `lib/inputs.sh` (in this order) append the line
+   `<relative path> <sha256 of the file>` to a manifest; print sha256 of the manifest text.
+3. `BUILD_INFO.json` gains `inputsSha256` and `inputs` (object path → sha256); keeps `patchSha256`,
+   `upstreamCommit`, `wasmSha256`, `wasmBytes`.
+4. `id12` = first 12 hex of `inputsSha256`; tag `typst-ts-compiler-<id12>`, asset
+   `typst-ts-web-compiler-<id12>.tar.gz`. pack.sh refuses a dist whose `inputsSha256` differs from the
+   current inputs. fetch.sh: pin tag must equal the current `id12` (else exit 2); after extraction
+   `BUILD_INFO.inputsSha256` must equal the current full hash AND `upstreamCommit` the `UPSTREAM`
+   commit (else exit 1). fetch.sh also writes `FETCHED.json` (`{tag, sha256}`) into the output so stage 2
+   can require a verified fetch (M14); build.sh outputs never have it.
+5. The `RELEASE` pin is regenerated for the new id12 with `sha256=` empty; the pin test lives in its
+   own fast file `test/pin.test.mjs` (no build needed) and checks tag/asset/url against
+   `inputs_sha256`.
+Applies to: K-1, K-2
+
+## D-018: Publishing is tied to main and carries provenance (I2)
+Decision (workflow `.github/workflows/typst-compiler-wasm.yml`):
+1. publish `if:` `(github.event_name == 'push' && startsWith(github.ref, 'refs/tags/typst-ts-compiler-')) || (github.event_name == 'workflow_dispatch' && inputs.publish && github.ref == 'refs/heads/main')`.
+2. Publish job, before creating: `TAG` must match `^typst-ts-compiler-[0-9a-f]{12}$`; for tag pushes
+   `REF_NAME` must equal `TAG` and `gh api repos/$GITHUB_REPOSITORY/compare/$GITHUB_SHA...main --jq .status`
+   must be `ahead` or `identical`; if the tag already exists it must point (peeled) at `GITHUB_SHA`;
+   an existing release is refused. `gh release create … --target "$GITHUB_SHA" --latest=false`.
+3. Release notes: BUILD_INFO.json plus `commit`, `ref` and the run URL
+   (`$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID`).
+4. Attestation: `actions/attest-build-provenance` (pinned SHA) on the tarball in the publish job, which
+   alone gets `id-token: write` and `attestations: write` besides `contents: write`. The README tells
+   the pinner to run `gh attestation verify <asset> --repo mal1keth/typst-editor` before committing
+   the sha256.
+5. Not changed here (GitHub settings, owner only; listed in the PR body): a protected
+   `compiler-release` environment with the owner as reviewer, and a tag ruleset for `typst-ts-compiler-*`.
+Applies to: K-2
+
+## D-019: Workflow shape (M3, M4, M8, M9, M10)
+Decision: three jobs. `build` (no `pnpm install`; Node from setup-node only): install the toolchain
+from `TOOLCHAIN` with `rustup toolchain install <rust> --profile minimal -c rust-src -t wasm32-unknown-unknown`,
+`cargo install wasm-pack --locked --version <wasm_pack>` and `cargo install wasm-bindgen-cli --locked
+--version <wasm_bindgen>` (wasm-pack then uses it instead of downloading), build, pack, upload the
+release dir (retention 7 days). `test` (needs build): download, verify the tarball's sha256, unpack into
+`wasm/dist/`, `pnpm install --frozen-lockfile --filter @typst-editor/web... --ignore-scripts` (adjust the
+filter syntax to what pnpm accepts), smoke + all tests. `publish` needs both. Artifact actions bumped to
+their current major, pinned by SHA. PR-only `concurrency` with cancel-in-progress (never on tags). Path
+filters add `apps/web/package.json`, `pnpm-lock.yaml`, `apps/web/public/fonts/typst/**`. `ci.yml` gets
+one fast step running `node --test wasm/typst-ts-compiler/test/build-guards.test.mjs wasm/typst-ts-compiler/test/pin.test.mjs`.
+build.sh passes `--locked` to cargo (after `--`). Binaryen stays downloaded by wasm-pack (listed as
+remaining in the PR body).
+Applies to: K-1 (build.sh `--locked`), K-2
+
+## D-020: Round-2 review follow-ups (all Minor)
+Decision (scripts, leaf K-3):
+1. Locks (`acquire_lock` in lib/paths.sh): right after `mkdir "$lock"` write `pid` and a marker file
+   `owner` containing `typst-compiler`. A lock is taken over only if it has that marker AND (its pid is
+   not running per `ps -p <pid>`, which also sees other users' processes, OR it has no pid and is older
+   than 10 minutes). A lock dir without the marker is never deleted: exit 1 naming the path. If
+   removing a stale lock fails: exit 1 (never loop without sleeping).
+2. build.sh also takes `"$OUT.lock"` (same scheme as fetch.sh) around its final check-and-replace.
+3. `replaceable_dir` additionally requires `package.json` whose `name` is
+   `@typst-editor/typst-ts-web-compiler` (read with `node -e`).
+4. One `key=value` reader in lib (`kv_get <file> <key>`: first `key=` line, value verbatim to end of
+   line, no quote or comment processing) is used for UPSTREAM, TOOLCHAIN and RELEASE by every script;
+   build.sh no longer sources UPSTREAM.
+5. sha256 always via stdin (`shasum -a 256 < file` / `sha256sum < file`, first field).
+6. build.sh copies the six input files into its temp dir first and computes `inputsSha256`,
+   `patchSha256` and applies the patch from those copies.
+7. After applying the patch, build.sh fails unless TOOLCHAIN `wasm_bindgen` equals the `wasm-bindgen`
+   version in the checkout's Cargo.lock; with `TYPST_COMPILER_REQUIRE_WASM_BINDGEN=1` it also fails
+   unless `wasm-bindgen --version` on PATH reports that version (CI sets it).
+8. fetch.sh's curl: `--proto '=https,file' --connect-timeout 30 --max-time 900 --max-filesize 209715200`.
+9. Tests: the "ignores OUT_DIR" test is made able to fail (fetch.sh with `OUT_DIR=<fake repo root>` and
+   an empty-sha256 pin must exit 2 without "refusing"); a HOME-only refusal case; lock-marker cases
+   (a foreign dir at the lock path is left untouched and the script exits 1; a marked lock with a dead
+   pid is taken over); the new replaceable_dir rule; the kv reader with quotes/comments kept verbatim.
+10. README: the pin workflow order (commit RELEASE with the new tag/asset/url and empty sha256 in the
+    PR that changes inputs; publish after merge; then commit the sha256); the attestation check adds
+    `--signer-workflow mal1keth/typst-editor/.github/workflows/typst-compiler-wasm.yml` and tells the
+    pinner to confirm the source ref is `refs/heads/main` or a `typst-ts-compiler-*` tag; fetch.sh's
+    guard wording (it protects the repo root, the working directory and `$HOME`).
+Decision (workflow, leaf K-4):
+11. Build job outputs `sha256` (from pack.sh's `sha256=` line); publish verifies the downloaded
+    tarball's sha256 equals it before attesting or creating anything.
+12. The tag lookup distinguishes 404 (tag absent) from any other failure (fail the job).
+13. publish gets `environment: compiler-release` (GitHub creates it unprotected; the owner adds
+    protection later, see the PR body).
+14. The build step sets `TYPST_COMPILER_REQUIRE_WASM_BINDGEN: "1"`.
+Not fixed (PR body): artifact tampering by the test job is limited by 11 but the test job can still
+read the runtime token; a tag ruleset is the real fix for workflows edited on non-main refs; binaryen.
+Applies to: K-3, K-4

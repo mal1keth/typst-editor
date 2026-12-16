@@ -67,7 +67,7 @@ export function summarize(dir) {
   };
   const kindOf = (n) => fixtureMeta.get(n)?.kind ?? n.split("-")[0];
 
-  const S = { generatedAt: new Date().toISOString(), source: dir, startedAt: results.startedAt, config: results.config, machine: results.machine, fixtures: {}, outliers: results.outliers, errors: results.errors };
+  const S = { generatedAt: new Date().toISOString(), source: dir, startedAt: results.startedAt, config: results.config, machine: results.machine, fixtures: {}, outliers: results.outliers, checks: results.checks ?? null, errors: results.errors };
   const md = [];
 
   // ---- overview
@@ -412,6 +412,20 @@ export function summarize(dir) {
     md.push("");
   }
   S.charts = charts;
+
+  // ---- checks (verify, drift)
+  const checks = results.checks;
+  if (checks?.total > 0) {
+    for (const it of checks.items) {
+      const fx = results.runs.find((r) => r.id === it.run)?.fixture;
+      if (!fx) continue;
+      const o = (S.fixtures[fx] ??= { kind: kindOf(fx), pages: pagesOf(fx) });
+      if (!it.ok) o.checks = "FAIL";
+      else o.checks ??= "pass";
+    }
+    md.push(`## Checks`, "", `Passed ${checks.total - checks.failed} of ${checks.total}.`, "");
+    md.push(table(["run", "step", "result", "reason"], checks.items.map((it) => [it.run, it.step, it.ok ? "pass" : "FAIL", String(it.reason ?? "").replace(/\|/g, "/").replace(/\n/g, " ").slice(0, 300)])), "");
+  }
 
   const markdown = md.join("\n");
   writeFileSync(join(dir, "summary.md"), markdown);

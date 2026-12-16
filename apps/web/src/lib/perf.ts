@@ -15,6 +15,7 @@
  */
 import type { TypstRenderer } from "@myriaddreamin/typst.ts";
 import type { PageInfo } from "@myriaddreamin/typst.ts/dist/esm/internal.types.mjs";
+import { openLiveDoc, type RenderDoc } from "./render-doc";
 
 type Detail = Record<string, unknown>;
 
@@ -52,14 +53,15 @@ export interface WorkerPerf {
 }
 
 export interface PerfProbe {
-  /** The latest committed artifact. */
+  /** The latest committed payload (a delta, or the whole artifact for a full compile). */
   state(): { artifactId: number; artifactBytes: number; pageCount: number; activePage: number };
-  /** ms to create (decode) and free a render session of the artifact, n times. */
+  /** ms to open a LiveDoc, apply the latest full payload to it ("reset") and close it, n times. */
   decode(n?: number): Promise<number[]>;
   /**
    * ms per page to draw `pages` into a detached canvas at 2 px/pt: "per-call"
-   * as the preview does (a new session per renderCanvas call), or
-   * "shared-session" (one session for all the pages, not counted).
+   * (per page: open a LiveDoc, apply the latest full payload, draw, close: all
+   * counted), or "shared-session" (draw on the preview's live session, the
+   * latest committed snapshot).
    */
   draw(pages: number[], mode: "per-call" | "shared-session"): Promise<number[]>;
 }
@@ -116,11 +118,13 @@ function createPerf() {
   /** The latest committed artifact, for the probe. */
   const latest: {
     artifact: Uint8Array | null;
+    lastFull: Uint8Array | null;
+    doc: RenderDoc | null;
     artifactId: number;
     renderer: TypstRenderer | null;
     pages: PageInfo[];
     activePage: number;
-  } = { artifact: null, artifactId: 0, renderer: null, pages: [], activePage: 0 };
+  } = { artifact: null, lastFull: null, doc: null, artifactId: 0, renderer: null, pages: [], activePage: 0 };
 
   const workerResources: (WorkerResource & { seq: number })[] = [];
   window.__tpWorkerResources = workerResources;
@@ -203,6 +207,8 @@ function createPerf() {
       artifact: Uint8Array;
       renderer: TypstRenderer;
       pages: PageInfo[] | null;
+      full?: boolean;
+      doc?: RenderDoc;
     }) {
       const detail = {
         seq: c.seq,
@@ -213,6 +219,8 @@ function createPerf() {
       c.pagesInfo?.end(detail);
       mark("tp:artifact-commit", detail);
       latest.artifact = c.artifact;
+      if (c.full) latest.lastFull = c.artifact;
+      if (c.doc) latest.doc = c.doc;
       latest.artifactId = detail.artifactId;
       latest.renderer = c.renderer;
       if (c.pages) latest.pages = c.pages;
@@ -226,8 +234,8 @@ function createPerf() {
   };
 
   const committed = () => {
-    if (!latest.renderer || !latest.artifact) throw new Error("no artifact committed yet");
-    return { renderer: latest.renderer, artifact: latest.artifact };
+    if (!latest.renderer || !latest.lastFull) throw new Error("no full payload yet");
+    return { renderer: latest.renderer, lastFull: latest.lastFull };
   };
 
   const detachedCanvas = (page: PageInfo) => {
@@ -252,47 +260,61 @@ function createPerf() {
     }),
 
     async decode(n = 3) {
-      const { renderer, artifact } = committed();
+      const { renderer, lastFull } = committed();
       const ms: number[] = [];
       for (let i = 0; i < n; i++) {
         const t = performance.now();
-        await renderer.runWithSession({ format: "vector", artifactContent: artifact }, async () => {});
+        const d = await openLiveDoc(renderer, 0);
+        try {
+          await d.apply("reset", lastFull);
+        } finally {
+          d.close();
+        }
         ms.push(performance.now() - t);
       }
       return ms;
     },
 
     async draw(pages, mode) {
-      const { renderer, artifact } = committed();
+      const { renderer, lastFull } = committed();
       const targets = pages.map((i) => ({ page: pageAt(i), canvas: detachedCanvas(pageAt(i)) }));
       const ms: number[] = [];
       if (mode === "per-call") {
         for (const { page, canvas } of targets) {
           const t = performance.now();
-          await renderer.renderCanvas({
-            format: "vector",
-            artifactContent: artifact,
-            canvas,
-            pageOffset: page.pageOffset,
-            pixelPerPt: PROBE_PIXEL_PER_PT,
-            backgroundColor: PROBE_BACKGROUND,
-          });
+          const d = await openLiveDoc(renderer, 0);
+          try {
+            await d.apply("reset", lastFull);
+            await d.snapshot(0).use((s) =>
+              renderer.renderCanvas({
+                renderSession: s,
+                canvas,
+                pageOffset: page.pageOffset,
+                pixelPerPt: PROBE_PIXEL_PER_PT,
+                backgroundColor: PROBE_BACKGROUND,
+              }),
+            );
+          } finally {
+            d.close();
+          }
           ms.push(performance.now() - t);
         }
       } else {
-        await renderer.runWithSession({ format: "vector", artifactContent: artifact }, async (renderSession) => {
-          for (const { page, canvas } of targets) {
-            const t = performance.now();
-            await renderer.renderCanvas({
-              renderSession,
+        if (!latest.doc) throw new Error("no document committed yet");
+        for (const { page, canvas } of targets) {
+          const t = performance.now();
+          const ok = await latest.doc?.use((s) =>
+            renderer.renderCanvas({
+              renderSession: s,
               canvas,
               pageOffset: page.pageOffset,
               pixelPerPt: PROBE_PIXEL_PER_PT,
               backgroundColor: PROBE_BACKGROUND,
-            });
-            ms.push(performance.now() - t);
-          }
-        });
+            }),
+          );
+          if (!ok) throw new Error("doc closed or superseded");
+          ms.push(performance.now() - t);
+        }
       }
       return ms;
     },
@@ -305,3 +327,4 @@ export type Perf = ReturnType<typeof createPerf>;
 
 /** The instrumentation, or null when the flag is off (the default). */
 export const perf: Perf | null = flagOn() ? createPerf() : null;
+if (perf) void import("./perf-reference").then((m) => m.installReference());

@@ -10,6 +10,7 @@ import { mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } from "node:
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { HELP, parseArgs } from "./lib/args.mjs";
+import { checkTemplateRoute, scenarioVerify } from "./lib/checks.mjs";
 import { BenchBrowser, DEVICE_SCALE_FACTOR, VIEWPORT, pageTargetId, playwrightVersion } from "./lib/browser.mjs";
 import { FIXTURES_DIR, defaultRuns, ensureFixtures, fixturePages, scrollRunsFor, wantedNames } from "./lib/fixtures.mjs";
 import { machineInfo, machineLoad } from "./lib/machine.mjs";
@@ -19,7 +20,7 @@ import { BENCH_DIR, REPO_ROOT, errorInfo, hashString, log, median, round, timest
 import { performance } from "node:perf_hooks";
 import { summarize } from "./summarize.mjs";
 
-const BROWSER_SCENARIOS = ["load", "edit", "scroll", "zoom", "memory", "probe"];
+const BROWSER_SCENARIOS = ["load", "edit", "scroll", "zoom", "memory", "probe", "verify", "drift"];
 const BROWSER_LOST = "browser disconnected";
 const OUTLIER_FACTOR = 1.5;
 // A run during which the machine slept or the processes were suspended this long is rerun.
@@ -64,6 +65,7 @@ const results = {
   native: null,
   outliers: { count: 0, reruns: [] },
   browserRestarts: [],
+  checks: { total: 0, failed: 0, items: [] },
   errors: [],
 };
 
@@ -159,6 +161,17 @@ async function step(run, name, fn, capMs) {
   }
 }
 
+/** Record one check step (also when it threw) in results.checks. */
+function recordCheck(run, step) {
+  if (!(step in run)) return;
+  const r = run[step];
+  const ok = r?.ok === true;
+  const reason = r?.error?.message ?? (r?.reasons ?? []).join("; ") ?? "";
+  results.checks.items.push({ run: run.id, step, ok, reason });
+  results.checks.total++;
+  if (!ok) results.checks.failed++;
+}
+
 async function runOnce({ ctx, fixture, runIndex, group, cache, scenarios, trace, rerunOf = null }) {
   const run = {
     id: `${fixture.name}#${group}${runIndex}${rerunOf ? "r" : ""}`,
@@ -206,6 +219,10 @@ async function runOnce({ ctx, fixture, runIndex, group, cache, scenarios, trace,
       run.aborted = "app has no tp: instrumentation (perf flag not honoured?)";
     }
     const has = (s) => scenarios.includes(s);
+    if (has("verify") && !run.aborted) {
+      await step(run, "verifyLoad", () => scenarioVerify({ page, fixture, server, projectId, outDir, runId: run.id, phase: "load" }), 10 * 60_000);
+      recordCheck(run, "verifyLoad");
+    }
     if (has("memory")) await step(run, "memoryLoad", () => scenarioMemory({ page, cdp, bb, targetId }), 60_000);
     if (has("edit")) await step(run, "edit", () => scenarioEdit({ page, fixture, server, timeOrigin }), 45 * 60_000);
     if (has("scroll")) {
@@ -215,6 +232,14 @@ async function runOnce({ ctx, fixture, runIndex, group, cache, scenarios, trace,
     if (has("zoom")) await step(run, "zoom", () => scenarioZoom({ page }), 5 * 60_000);
     if (has("memory")) await step(run, "memoryEnd", () => scenarioMemory({ page, cdp, bb, targetId }), 60_000);
     if (has("probe")) await step(run, "probe", () => scenarioProbe({ page }), 240_000);
+    if (has("verify") && !run.aborted) {
+      await step(run, "verifyEnd", () => scenarioVerify({ page, fixture, server, projectId, outDir, runId: run.id, phase: "end" }), 10 * 60_000);
+      recordCheck(run, "verifyEnd");
+    }
+    if (has("drift") && !run.aborted) {
+      await step(run, "drift", async () => (await import("./lib/drift.mjs")).scenarioDrift({ page, fixture, server, projectId, outDir, runId: run.id, edits: args.driftEdits, every: args.driftEvery }), 60 * 60_000);
+      recordCheck(run, "drift");
+    }
     // Page clock (monotonic; pauses while the machine sleeps) vs wall clock since navigation.
     if (timeOrigin) {
       try {
@@ -228,6 +253,15 @@ async function runOnce({ ctx, fixture, runIndex, group, cache, scenarios, trace,
     run.aborted ??= e.message.split("\n")[0];
   } finally {
     if (bb && !bb.connected) { run.aborted = BROWSER_LOST; run.browserDisconnectedAt = bb.disconnectedAt; }
+    if (group === "main") {
+      const wanted = [...(scenarios.includes("verify") ? ["verifyLoad", "verifyEnd"] : []), ...(scenarios.includes("drift") ? ["drift"] : [])];
+      for (const s of wanted) {
+        if (results.checks.items.some((c) => c.run === run.id && c.step === s)) continue;
+        results.checks.items.push({ run: run.id, step: s, ok: false, reason: "not run: " + (run.aborted ?? "unknown") });
+        results.checks.total++;
+        results.checks.failed++;
+      }
+    }
     if (page) { try { await withTimeout(page.close(), 20_000, "page.close"); } catch (e) { run.errors.push(errorInfo(e, "page.close")); } }
     if (projectId) server.removeProjectFiles(projectId);
     run.machineAfter = await machineLoad();
@@ -246,6 +280,10 @@ async function runOnce({ ctx, fixture, runIndex, group, cache, scenarios, trace,
     (run.scroll?.blank ? `, scroll blank p50 ${run.scroll.blank.blankPerPage.median ?? "-"} ms` : "") +
     (run.aborted ? `  [aborted: ${run.aborted}]` : "") +
     (run.sleptMs > SLEEP_THRESHOLD_MS ? `  [machine slept/suspended ${Math.round(run.sleptMs / 1000)} s]` : "") +
+    (() => {
+      const cs = results.checks.items.filter((c) => c.run === run.id);
+      return cs.length ? `, checks ${cs.filter((c) => c.ok).length}/${cs.length}` : "";
+    })() +
     (run.errors.length ? `  [${run.errors.length} error(s)]` : ""),
   );
   return run;
@@ -381,7 +419,7 @@ async function main() {
       throw new Error("--skip-build given but apps/web/dist/index.html does not exist");
     }
 
-    server = new BenchServer({ logFile: join(outDir, "server.log") });
+    server = new BenchServer({ logFile: join(outDir, "server.log"), templates: args.scenarios.includes("verify") ? ["mutual-nda"] : [] });
     await server.start();
     await server.register();
     results.server = { port: server.port, baseURL: server.baseURL };
@@ -404,6 +442,21 @@ async function main() {
         }
         save();
       }
+    }
+
+    if (browserScenarios.includes("verify") && bb) {
+      let tr;
+      try {
+        tr = await withTimeout(checkTemplateRoute({ ctx: bb.context, server, outDir }), 5 * 60_000, "templateRoute");
+      } catch (e) {
+        tr = { ok: false, reasons: [errorInfo(e, "templateRoute").message], counts: null, pages: [] };
+      }
+      results.templateRoute = tr;
+      results.checks.items.push({ run: "template-route", step: "templateRoute", ok: tr.ok, reason: tr.reasons.join("; ") });
+      results.checks.total++;
+      if (!tr.ok) results.checks.failed++;
+      log(`template route /templates/mutual-nda: ${tr.ok ? "pass" : "FAIL"}${tr.ok ? "" : ` (${tr.reasons.join("; ")})`}`);
+      save();
     }
 
     // Cold scenario: every run is a first visit (fresh profile, empty disk cache); one Chrome at a time.
@@ -455,6 +508,14 @@ async function main() {
   const { markdown } = summarize(outDir);
   log(`wrote ${join(outDir, "summary.md")}`);
   console.log("\n" + markdown.split("\n## ").slice(0, 3).join("\n## "));
+  if (results.checks.total > 0) {
+    if (results.checks.failed > 0) {
+      log(`CHECKS FAILED: ${results.checks.failed} of ${results.checks.total}`);
+      if (!process.exitCode) process.exitCode = 3;
+    } else {
+      log(`CHECKS PASSED: ${results.checks.total}`);
+    }
+  }
 }
 
 main()

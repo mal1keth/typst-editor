@@ -20,3 +20,5 @@ bench/results/
 
 # vitest cache
 tests/parity/.vitest/
+
+wasm/dist/

@@ -11,8 +11,24 @@ import {
 import type { WorkerPerf, WorkerResource } from "@/lib/perf";
 
 let compiler: TypstCompiler | null = null;
+let compilerInit: Promise<TypstCompiler> | null = null;
 let currentVersion: string | null = null;
 let mounted = false;
+
+type IncrementalServer = Parameters<Parameters<TypstCompiler["withIncrementalServer"]>[0]>[0];
+
+const GEN_BASE = Math.floor(Math.random() * 1e9);
+let genCounter = 0;
+let incr: { srv: IncrementalServer; release: () => void; generation: number; fresh: boolean } | null = null;
+
+function newGeneration() {
+  return GEN_BASE + ++genCounter;
+}
+
+function dropIncr() {
+  incr?.release();
+  incr = null;
+}
 
 function wasmUrl(pkg: string, name: string) {
   return `https://cdn.jsdelivr.net/npm/@myriaddreamin/${name}@${pkg}/pkg/${name.replace(/-/g, "_")}_bg.wasm`;
@@ -167,39 +183,76 @@ function loadBundledFonts(fonts: Promise<Uint8Array[]>): initOptions.BeforeBuild
   };
 }
 
+// Previews compile through one held IncrementalServer, so each compile
+// returns a delta instead of the whole artifact. The server is dropped on any
+// exception (and whenever the compiler is replaced): its state may be
+// inconsistent after a failure, so the next compile starts from a fresh server.
+async function ensureIncr(c: TypstCompiler) {
+  if (incr) return incr;
+  let releaseFn!: () => void;
+  const srv = await new Promise<IncrementalServer>((resolve, reject) => {
+    let handed = false;
+    c.withIncrementalServer(async (s) => {
+      handed = true;
+      s.setAttachDebugInfo(false);
+      resolve(s);
+      await new Promise<void>((r) => { releaseFn = r; });
+    }).catch((e) => { if (!handed) reject(e); });
+  });
+  incr = { srv, release: releaseFn, generation: newGeneration(), fresh: true };
+  return incr;
+}
+
 async function ensureCompiler(version: string, perf: PerfLog | null): Promise<TypstCompiler> {
   if (compiler && currentVersion === version) return compiler;
+  if (compilerInit && currentVersion === version) {
+    const wait = perf?.begin("tp:worker:init");
+    try {
+      return await compilerInit;
+    } finally {
+      wait?.end();
+    }
+  }
   const init = perf?.begin("tp:worker:init");
 
   // Version changed or first init — create fresh
+  dropIncr();
   compiler = null;
   mounted = false;
   currentVersion = version;
 
-  const accessModel = new MemoryAccessModel();
-  const packageRegistry = new FetchPackageRegistry(accessModel);
+  const initPromise: Promise<TypstCompiler> = (async () => {
+    const accessModel = new MemoryAccessModel();
+    const packageRegistry = new FetchPackageRegistry(accessModel);
 
-  // Font downloads start here, in parallel with the wasm fetch in c.init().
-  const defaultFontFetcher = prefetchDefaultFonts();
-  const bundledFonts = fetchBundledFonts();
+    // Font downloads start here, in parallel with the wasm fetch in c.init().
+    const defaultFontFetcher = prefetchDefaultFonts();
+    const bundledFonts = fetchBundledFonts();
 
-  const c = createTypstCompiler();
-  await c.init({
-    getModule: () => wasmUrl(version, "typst-ts-web-compiler"),
-    beforeBuild: [
-      initOptions.withAccessModel(accessModel),
-      initOptions.withPackageRegistry(packageRegistry),
-      // Naming `assets` here stops typst.ts appending its own default font
-      // loader, so the defaults load once, through the prefetcher.
-      timedStep(perf, "tp:worker:fonts-default",
-        initOptions.loadFonts([], { assets: DEFAULT_FONT_ASSETS, fetcher: defaultFontFetcher })),
-      timedStep(perf, "tp:worker:fonts-bundled", loadBundledFonts(bundledFonts)),
-    ],
-  });
+    const c = createTypstCompiler();
+    await c.init({
+      getModule: () => wasmUrl(version, "typst-ts-web-compiler"),
+      beforeBuild: [
+        initOptions.withAccessModel(accessModel),
+        initOptions.withPackageRegistry(packageRegistry),
+        // Naming `assets` here stops typst.ts appending its own default font
+        // loader, so the defaults load once, through the prefetcher.
+        timedStep(perf, "tp:worker:fonts-default",
+          initOptions.loadFonts([], { assets: DEFAULT_FONT_ASSETS, fetcher: defaultFontFetcher })),
+        timedStep(perf, "tp:worker:fonts-bundled", loadBundledFonts(bundledFonts)),
+      ],
+    });
 
-  compiler = c;
-  init?.end();
-  return c;
+    compiler = c;
+    init?.end();
+    return c;
+  })();
+  compilerInit = initPromise;
+  try {
+    return await initPromise;
+  } finally {
+    if (compilerInit === initPromise) compilerInit = null;
+  }
 }
 
 /** Decode a base64 string to Uint8Array using fetch (much faster than atob loop). */
@@ -334,40 +387,85 @@ self.onmessage = async (e: MessageEvent) => {
         await c.reset();
       }
 
-      const compile = perf?.begin("tp:worker:compile");
-      const compileResult = await c.compile({
-        mainFilePath: "/" + msg.mainFilePath,
-        root: "/",
-        format,
-        diagnostics: "full",
-      });
-      compile?.end({
-        success: !!compileResult.result,
-        artifactBytes: compileResult.result?.byteLength ?? 0,
-        diagnostics: compileResult.diagnostics?.length ?? 0,
-      });
-
-      if (compileResult.result) {
-        const result = new Uint8Array(compileResult.result);
-        self.postMessage(
-          { id: msg.id, type: "compiled", success: true, result, diagnostics: compileResult.diagnostics ?? [], ...(perf && { perf: perf.report() }) },
-          [result.buffer]
-        );
-      } else {
-        self.postMessage({
-          id: msg.id, type: "compiled", success: false, result: null, diagnostics: compileResult.diagnostics ?? [],
-          ...(perf && { perf: perf.report() }),
+      if (format === 1) {
+        const compile = perf?.begin("tp:worker:compile");
+        const compileResult = await c.compile({
+          mainFilePath: "/" + msg.mainFilePath,
+          root: "/",
+          format,
+          diagnostics: "full",
         });
+        compile?.end({
+          success: !!compileResult.result,
+          artifactBytes: compileResult.result?.byteLength ?? 0,
+          diagnostics: compileResult.diagnostics?.length ?? 0,
+        });
+
+        if (compileResult.result) {
+          const result = new Uint8Array(compileResult.result);
+          self.postMessage(
+            { id: msg.id, type: "compiled", success: true, result, diagnostics: compileResult.diagnostics ?? [], ...(perf && { perf: perf.report() }) },
+            [result.buffer]
+          );
+        } else {
+          self.postMessage({
+            id: msg.id, type: "compiled", success: false, result: null, diagnostics: compileResult.diagnostics ?? [],
+            ...(perf && { perf: perf.report() }),
+          });
+        }
+      } else {
+        const inc = await ensureIncr(c);
+        if (!inc.fresh && (msg.forceFull || msg.needsReset || justMounted)) {
+          inc.srv.reset();
+          inc.srv.setAttachDebugInfo(false);
+          inc.generation = newGeneration();
+          inc.fresh = true;
+        }
+        const kind = inc.fresh ? "full" : "delta";
+        const compile = perf?.begin("tp:worker:compile");
+        const compileResult = await c.compile({
+          mainFilePath: "/" + msg.mainFilePath,
+          root: "/",
+          incrementalServer: inc.srv,
+          diagnostics: "full",
+        });
+        compile?.end({
+          success: !!compileResult.result,
+          artifactBytes: compileResult.result?.byteLength ?? 0,
+          diagnostics: compileResult.diagnostics?.length ?? 0,
+          kind,
+        });
+
+        if (compileResult.result) {
+          inc.fresh = false;
+          const out = compileResult.result as Uint8Array;
+          const result = out.byteOffset === 0 && out.byteLength === out.buffer.byteLength ? out : new Uint8Array(out);
+          self.postMessage(
+            { id: msg.id, type: "compiled", success: true, result, kind, generation: inc.generation, diagnostics: [], ...(perf && { perf: perf.report() }) },
+            [result.buffer]
+          );
+        } else {
+          self.postMessage({
+            id: msg.id, type: "compiled", success: false, result: null, diagnostics: compileResult.diagnostics ?? [],
+            generation: inc.generation,
+            ...(perf && { perf: perf.report() }),
+          });
+        }
       }
 
+    } else if (msg.type === "init") {
+      await ensureCompiler(msg.version, perf);
     } else if (msg.type === "reset") {
       // Full reset — discard compiler instance
+      dropIncr();
       compiler = null;
+      compilerInit = null;
       currentVersion = null;
       mounted = false;
       self.postMessage({ id: msg.id, type: "reset" });
     }
   } catch (caught) {
+    dropIncr();
     // WASM exceptions may contain raw Rust Debug output like:
     // [SourceDiagnostic { severity: Error, ... message: "...", ... }]
     // Extract human-readable messages from that format.

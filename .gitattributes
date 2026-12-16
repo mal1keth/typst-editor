@@ -1,0 +1,6 @@
+wasm/typst-ts-compiler/jump.patch eol=lf
+wasm/typst-ts-compiler/RELEASE eol=lf
+wasm/typst-ts-compiler/UPSTREAM eol=lf
+wasm/typst-ts-compiler/TOOLCHAIN eol=lf
+wasm/typst-ts-compiler/**/*.sh eol=lf
+wasm/typst-ts-compiler/*.sh eol=lf
