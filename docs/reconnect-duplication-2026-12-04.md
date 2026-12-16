@@ -167,6 +167,8 @@ A writer's binary frame is either applied or the socket is closed with 1008. Not
 
 - "Update could not be read": a frame with a wrong layout or tag, a section count other than 2 or 3, a header that is not a JSON object, a `seq` that is not a non-negative integer, a `base` that is not a state vector, an update that Yjs cannot apply, or a text frame of type `update`.
 - "Update refers to changes the server does not have": the update leaves part of itself waiting for dependencies. What did integrate is still relayed first.
+- "Update contains another tab's changes" (fixed, D-028; was follow-up 20): a struct (item, GC or skip) under a Yjs clientID that another session owns, or that the document already has but no session owns (the server's own, which built the doc from disk). A tab claims a clientID the document has not seen, once its update is applied. Delete sets may name any client. Owners live with the in-memory doc. Checked before anything is applied: no seq, no ack, no relay.
+- "Update changes something other than the file's text" (fixed, D-028; was follow-up 21): any item whose content is not a string or a deletion, that has a map key, or whose parent is not the `content` root. After every apply, a root other than `content` in the doc is logged and closes the sender with the same reason. Restores are checked the same way.
 - Read-only sockets: every frame is ignored, whatever it holds, and nothing is acknowledged.
 - A restore whose `base` is a valid state vector that is not the server's current one is refused as before: the socket gets a full sync, not a close.
 - Limits are unchanged: 8 MiB per message (`maxPayload`, a second check in the handler, and 1009), the send-buffer limit and the restore limits (1013), the guest caps (1009), 1011 for a failed save.
@@ -229,8 +231,6 @@ From the third review:
 
 From the Phase C cold read (all of them older than Phase C, not fixed):
 
-20. **No check that an update's structs belong to the sender's clientID.** A writer can send structs with another tab's clientID. The server applies them, so that tab's later edits are skipped as already known, yet the server acknowledges them as saved.
-21. **Non-text root types are neither capped nor saved.** An update can create a root type other than the `content` text (a map or an array). It counts nowhere against the size caps and is never written to disk.
 22. **Typing before the first sync lands at wrong offsets** (see items 7 and 18). The binding fix (item 1) is the cure.
 23. **Awareness relay is unlimited.** Any writer can send awareness messages at any rate and size up to 8 MiB, and the server relays each one to every other socket.
 24. **`appliedSeqs` grows for updates that change nothing from fresh sessions.** Each new session id adds an entry, even for a no-op update, until the document is dropped.

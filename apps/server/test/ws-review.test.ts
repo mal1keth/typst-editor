@@ -789,10 +789,11 @@ describe("updates that cannot be read", () => {
     await nth(c, "restored");
     expect(c.ws.readyState).toBe(WsWebSocket.OPEN);
 
-    // A socket that syncs afterwards and sends its full state is not poisoned.
+    // A socket that syncs afterwards and sends its own edit is not poisoned.
+    // (Not its "full state": that holds the server's own structs, which D-028 refuses.)
     const d = openRaw(r, projectId, { session: "tab-d-012345678" });
     const dDoc = docOf(await nth(d, "sync"));
-    send(d, { type: "update", data: Array.from(Y.encodeStateAsUpdate(dDoc)), seq: 3 });
+    send(d, edit(dDoc, (t) => t.insert(0, "d"), 3));
     expect((await nth(d, "saved")).seq).toBe(3);
     expect(d.ws.readyState).toBe(WsWebSocket.OPEN);
   });
@@ -875,17 +876,28 @@ describe("broadcasts", () => {
     const aDoc = docOf(aSync);
     const bDoc = docOf(bSync);
 
-    aDoc.getText("content").insert(5, "Q");
-    const full = Array.from(Y.encodeStateAsUpdate(aDoc));
-    send(a, { type: "update", data: full, seq: 1 });
-    const relayed = await nth(b, "update");
-    expect(relayed.data!.length).toBeLessThan(full.length / 2);
+    // X is sent and integrated; then A sends ONE update merging X and Y (all
+    // under A's own clientID, as D-028 requires). Only Y integrates, so only
+    // Y is relayed, not the raw message.
+    const aText = aDoc.getText("content");
+    const svStart = Y.encodeStateVector(aDoc);
+    aText.insert(5, "Q");
+    const updateX = Y.encodeStateAsUpdate(aDoc, svStart);
+    send(a, { type: "update", data: Array.from(updateX), seq: 1 });
+    Y.applyUpdate(bDoc, new Uint8Array((await nth(b, "update")).data!));
+    const svX = Y.encodeStateVector(aDoc);
+    aText.insert(0, "R".repeat(200));
+    const updateY = Y.encodeStateAsUpdate(aDoc, svX);
+    const full = Array.from(Y.mergeUpdates([updateX, updateY]));
+    send(a, { type: "update", data: full, seq: 2 });
+    const relayed = await nth(b, "update", 2);
+    expect(relayed.data!.length).toBeLessThan(full.length);
     Y.applyUpdate(bDoc, new Uint8Array(relayed.data!));
     expect(textOf(bDoc)).toBe(textOf(aDoc));
 
-    send(a, { type: "update", data: full, seq: 2 });
+    send(a, { type: "update", data: full, seq: 3 });
     await sleep(300);
-    expect(ofType(b, "update")).toHaveLength(1);
+    expect(ofType(b, "update")).toHaveLength(2);
   });
 
   it("a socket that does not read its broadcasts is closed with 1013; the sender is not", async () => {
@@ -1007,5 +1019,84 @@ describe("flushProjectDocs", () => {
     expect(disk(projectId)).toBe("Hello world!");
     expect(statSync(path).mtimeMs).toBe(before);
     expect(disk(other)).toBe(INITIAL);
+  });
+});
+
+// ── C-sec (D-028): a tab's own changes only, and only text ────────────
+
+const FOREIGN_CLIENT_REASON = "Update contains another tab's changes";
+const NON_TEXT_REASON = "Update changes something other than the file's text";
+
+function varUint(n: number): number[] {
+  const out: number[] = [];
+  while (n > 127) {
+    out.push(128 | (n & 127));
+    n = Math.floor(n / 128);
+  }
+  out.push(n);
+  return out;
+}
+
+/** A v1 update holding one GC struct: `len` clocks of `client`, from `clock`; no deletes. */
+function gcUpdate(client: number, clock: number, len: number): number[] {
+  return [...varUint(1), ...varUint(1), ...varUint(client), ...varUint(clock), 0, ...varUint(len), 0];
+}
+
+describe("client-ID ownership and text-only updates", () => {
+  /** Server text of the file, from the in-memory document. */
+  const serverText = (r: Running, projectId: string) => r.yjs._docForTests(projectId, FILE)!.getText("content").toString();
+
+  it("a tab cannot occupy another tab's clock range: W is closed 1008 and V's keystroke still lands", async () => {
+    const projectId = await createProject(ownerId, { [FILE]: INITIAL });
+    const r = await startServer({ saveMs: FAST.saveMs, gcMs: SLOW.gcMs });
+    const v = openRaw(r, projectId, { session: "tab-v-012345678" });
+    const vdoc = docOf(await nth(v, "sync"));
+    send(v, edit(vdoc, (t) => t.insert(11, "1"), 1));
+    await nth(v, "saved");
+    const w = openRaw(r, projectId, { session: "tab-w-012345678" });
+    await nth(w, "sync");
+    const vClock = Y.decodeStateVector(Y.encodeStateVector(vdoc)).get(vdoc.clientID)!;
+    send(w, { type: "update", data: gcUpdate(vdoc.clientID, vClock, 1000), seq: 1 });
+    expect(await w.closed).toEqual({ code: 1008, reason: FOREIGN_CLIENT_REASON });
+    expect(ofType(w, "saved")).toHaveLength(0);
+
+    // Before the fix: V's next keystroke was acknowledged but missing from the
+    // server's text (its clock was already "known" through W's GC).
+    send(v, edit(vdoc, (t) => t.insert(12, "2"), 2));
+    await until(() => disk(projectId) === "Hello world12", "V's keystroke saved");
+    expect(serverText(r, projectId)).toBe("Hello world12");
+    expect((await nth(v, "saved", 2)).seq).toBe(2);
+  });
+
+  it("non-text updates are refused: 1008, no relay, no new roots, no growth, and V keeps editing", async () => {
+    const projectId = await createProject(ownerId, { [FILE]: INITIAL });
+    const r = await startServer({ saveMs: FAST.saveMs, gcMs: SLOW.gcMs });
+    const v = openRaw(r, projectId, { session: "tab-v-012345678" });
+    const vdoc = docOf(await nth(v, "sync"));
+    const serverDoc = r.yjs._docForTests(projectId, FILE)!;
+    const sizeBefore = Y.encodeStateAsUpdate(serverDoc).length;
+    const relaysBefore = ofType(v, "update").length;
+
+    const attacks: Array<[string, (d: Y.Doc) => void]> = [
+      ["root map", (d) => d.getMap("x").set("a", 1)],
+      ["format", (d) => d.getText("content").insert(0, "a", { bold: true })],
+      ["embed", (d) => d.getText("content").insertEmbed(0, { a: 1 })],
+    ];
+    for (let i = 0; i < 21; i++) {
+      const [label, make] = attacks[i % 3];
+      const d = docOf(await nth(v, "sync"));
+      make(d);
+      const w = openRaw(r, projectId, { session: `tab-w-${String(i).padStart(10, "0")}` });
+      await nth(w, "sync");
+      send(w, { type: "update", data: Array.from(Y.encodeStateAsUpdate(d, Y.encodeStateVector(docOf(await nth(w, "sync"))))), seq: 1 });
+      expect(await w.closed, label).toEqual({ code: 1008, reason: NON_TEXT_REASON });
+    }
+    expect(ofType(v, "update")).toHaveLength(relaysBefore);
+    expect([...serverDoc.share.keys()]).toEqual(["content"]);
+    expect(Y.encodeStateAsUpdate(serverDoc).length).toBe(sizeBefore);
+
+    send(v, edit(vdoc, (t) => t.insert(11, "!"), 1));
+    await until(() => disk(projectId) === "Hello world!", "V's edit saved");
+    expect((await nth(v, "saved")).seq).toBe(1);
   });
 });

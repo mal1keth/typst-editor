@@ -1,5 +1,6 @@
 import { randomUUID, createHash } from "node:crypto";
 import * as Y from "yjs";
+import { checkUpdate } from "./validate-update.js";
 import { readProjectFile, writeProjectFile } from "../lib/storage.js";
 import { GUEST_DOCUMENT_TOO_LARGE } from "../lib/guest.js";
 import { recordEdit, type FileChange } from "../lib/history.js";
@@ -42,6 +43,8 @@ const TOO_MANY_RESTORES_REASON = "Too many restores; reconnect";
 /** Close reason when an update refers to changes the server does not have. */
 const INCOMPLETE_UPDATE_REASON = "Update refers to changes the server does not have";
 /** Close reason when an update throws while it is applied. */
+const FOREIGN_CLIENT_REASON = "Update contains another tab's changes";
+const NON_TEXT_REASON = "Update changes something other than the file's text";
 const MALFORMED_UPDATE_REASON = "Update could not be read";
 /** Close reason when a socket has not read what it was sent (see maxSyncBufferedBytes). */
 const SEND_BUFFER_FULL_REASON = "Too much data waiting to be sent; reconnect";
@@ -103,6 +106,11 @@ interface DocState {
    * the session from here.
    */
   appliedSeqs: Map<string, number>;
+  /**
+   * Which session owns each Yjs clientID a writer has used (D-028). The
+   * server's own clientID, which built the doc from disk, is never here.
+   */
+  clientOwners: Map<number, string>;
   /** The session of each open socket, to acknowledge its saves. */
   sessions: Map<WebSocket, string>;
   dirty: boolean;
@@ -230,6 +238,7 @@ function getOrCreateDoc(projectId: string, filePath: string): DocState {
       lineage: randomUUID(),
       conns: new Set(),
       appliedSeqs: new Map(),
+      clientOwners: new Map(),
       sessions: new Map(),
       dirty: false,
       projectId,
@@ -649,6 +658,26 @@ export function handleYjsConnection(
         }
 
         const update = msg.data;
+        const checked = checkUpdate(update, {
+          textKey: "content",
+          ownerOf: (c) => state.clientOwners.get(c),
+          known: (c) => doc.store.clients.has(c),
+          session,
+        });
+        if (!checked.ok) {
+          console.warn(
+            `Yjs: refused an update (${checked.reason}) for ${JSON.stringify(filePath)} in project ${projectId}; closing the socket`,
+          );
+          ws.close(
+            WS_CLOSE_POLICY_VIOLATION,
+            checked.reason === "foreign-client"
+              ? FOREIGN_CLIENT_REASON
+              : checked.reason === "non-text"
+                ? NON_TEXT_REASON
+                : MALFORMED_UPDATE_REASON,
+          );
+          return;
+        }
         const ytext = doc.getText("content");
         const textBefore = restore ? ytext.toString() : "";
         // Capture what integrates: that, not the raw message, is relayed.
@@ -677,6 +706,17 @@ export function handleYjsConnection(
             `Yjs: refused ${threw ? "a malformed update" : "an update with missing dependencies"} for ${JSON.stringify(filePath)} in project ${projectId}; closing the socket`,
           );
           ws.close(WS_CLOSE_POLICY_VIOLATION, threw ? MALFORMED_UPDATE_REASON : INCOMPLETE_UPDATE_REASON);
+          return;
+        }
+
+        for (const c of checked.claims) state.clientOwners.set(c, session);
+        // Safety net: nothing but the text root may exist.
+        if ([...doc.share.keys()].some((k) => k !== "content")) {
+          console.error(
+            `Yjs: an update added a root other than the text to ${JSON.stringify(filePath)} in project ${projectId}; the validator missed it`,
+          );
+          broadcastUpdate(integrated);
+          ws.close(WS_CLOSE_POLICY_VIOLATION, NON_TEXT_REASON);
           return;
         }
 

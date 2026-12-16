@@ -1010,9 +1010,12 @@ describe("sessions", () => {
       // the same change must not be acknowledged.
       const second = openRaw(r, projectId, { session: "guest-tab-two", cookie });
       expect((await second.next("sync")).savedSeq).toBeUndefined();
+      const secondClosed = new Promise<{ code: number; reason: string }>((resolve) =>
+        second.ws.on("close", (code, reason) => resolve({ code, reason: reason.toString() })),
+      );
       second.ws.send(encodeClientUpdate({ seq: 1 }, update));
-      await expect(second.next("saved", 500)).rejects.toThrow("timeout");
-      second.ws.terminate();
+      // The resent change is under tab one's clientID: D-028 closes this socket, and nothing is acknowledged.
+      expect(await secondClosed).toEqual({ code: 1008, reason: "Update contains another tab's changes" });
       expect(await savedSeqFor(r, projectId, "guest-tab-one", { cookie })).toBeUndefined();
       expect(readProjectFile(projectId, FILE)).toBe(atCap);
     } finally {
