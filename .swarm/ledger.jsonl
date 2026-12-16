@@ -97,3 +97,5 @@
 {"merge": "F-R09", "integration_sha": "0ad2662", "note": "141 unit; 547/547 vs Rust"}
 {"leaf": "F-R08", "attempt": 1, "model": "sonnet", "status": "done", "wave": "R-fix", "note": "deps rebuilt by profile change; refresh shared cache after merge"}
 {"review": "drop-in readiness", "findings": 3, "note": "doc fixed by planner; ci.yml -> F-R10"}
+{"leaf": "F-R10", "attempt": 1, "model": "sonnet", "status": "done", "wave": "R-fix", "note": "report was a placeholder; planner verified actionlint, version snippets (1.99, 0.14.2), old jobs unchanged"}
+{"merge": "F-R08", "integration_sha": "cfb29de", "note": "141 unit; clippy clean; 547/547 on rerun; flake: Address already in use (port race)"}

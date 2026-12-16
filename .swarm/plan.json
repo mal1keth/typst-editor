@@ -3036,6 +3036,32 @@
    ],
    "acceptance": "actionlint .github/workflows/ci.yml",
    "spec": "See .swarm/specs/F-R10.md"
+  },
+  {
+   "id": "K0-05",
+   "title": "Harness robustness: port collisions, late responses after a broken pipe",
+   "kind": "check",
+   "tier": "std",
+   "risk": "normal",
+   "owns": [
+    "tests/parity/src/server.ts",
+    "tests/parity/src/http.ts",
+    "tests/parity/test/harness/harness.test.ts"
+   ],
+   "reads": [
+    "tests/parity/src/server.ts",
+    "tests/parity/src/http.ts",
+    "tests/parity/test/security/body-limit.test.ts"
+   ],
+   "decisions": [
+    "D-003",
+    "D-007"
+   ],
+   "depends_on": [
+    "K4-01"
+   ],
+   "acceptance": "pnpm --filter @typst-editor/parity type-check && pnpm --filter @typst-editor/parity lint && cd tests/parity && PARITY_TARGET=node pnpm exec vitest run test/harness/ test/security/body-limit.test.ts",
+   "spec": "See .swarm/specs/K0-05.md"
   }
  ]
 }
