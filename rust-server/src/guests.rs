@@ -1,1 +1,181 @@
-//! Implemented by R-05.
+//! Guest accounts: limits, errors, creation and session cookies (lib/guest.ts, lib/auth-cookie.ts).
+
+use axum::http::{HeaderValue, StatusCode};
+
+use crate::auth::jwt::{sign_session, GUEST_TTL_SECS, SESSION_TTL_SECS};
+use crate::auth::session::Session;
+use crate::config::Config;
+use crate::db::Db;
+use crate::error::AppError;
+use crate::http::cookies::{set_cookie, CookieOpts};
+use crate::storage::Storage;
+use crate::time::now_millis;
+
+pub const GUEST_PROJECT_LIMIT: i64 = 20;
+pub const GUEST_MAX_FILE_BYTES: u64 = 5 * 1024 * 1024;
+pub const GUEST_MAX_PROJECT_BYTES: u64 = 20 * 1024 * 1024;
+pub const GUEST_MAX_IDLE_DAYS: i64 = 30;
+
+pub const GUEST_FILE_TOO_LARGE: &str = "File too large. Sign in to upload larger files.";
+pub const GUEST_DOCUMENT_TOO_LARGE: &str = "Document too large. Sign in to store larger documents.";
+
+/// A guest slides to a fresh token once theirs is over a day old.
+const GUEST_REISSUE_AFTER_S: f64 = 24.0 * 60.0 * 60.0;
+
+pub fn guest_limit_error() -> AppError {
+    AppError::json_code(StatusCode::FORBIDDEN, "Sign in to create more documents", "guest_limit")
+}
+
+/// Whether this guest already owns GUEST_PROJECT_LIMIT projects.
+pub async fn guest_at_project_limit(db: &Db, user_id: &str) -> Result<bool, AppError> {
+    let id = user_id.to_owned();
+    let owned: i64 = db
+        .call(move |c| Ok(c.query_row("SELECT count(*) FROM projects WHERE owner_id = ?1", [id], |r| r.get(0))?))
+        .await?;
+    Ok(owned >= GUEST_PROJECT_LIMIT)
+}
+
+/// The 413 to send if a guest's write of `new_bytes` to `file_path` breaks a storage limit.
+/// The project total counts the file being replaced out and the new content in.
+pub fn guest_write_limit_error(
+    storage: &Storage,
+    project_id: &str,
+    file_path: &str,
+    new_bytes: u64,
+) -> Result<Option<AppError>, AppError> {
+    if new_bytes > GUEST_MAX_FILE_BYTES {
+        return Ok(Some(AppError::json_code(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            GUEST_FILE_TOO_LARGE,
+            "guest_file_limit",
+        )));
+    }
+    let replaced = storage.file_size(project_id, file_path)?.unwrap_or(0);
+    let total = storage.project_dir_size(project_id)?;
+    if (total.saturating_sub(replaced) as u128) + (new_bytes as u128) > GUEST_MAX_PROJECT_BYTES as u128 {
+        return Ok(Some(AppError::json_code(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            GUEST_DOCUMENT_TOO_LARGE,
+            "guest_project_limit",
+        )));
+    }
+    Ok(None)
+}
+
+/// Create a guest account (a real users row) and return its id.
+pub async fn create_guest_user(db: &Db) -> Result<String, AppError> {
+    let id = nanoid::nanoid!();
+    let (i, p) = (id.clone(), nanoid::nanoid!());
+    db.call(move |c| {
+        c.execute(
+            "INSERT INTO users (id, auth_provider, auth_provider_id, display_name) VALUES (?1, 'guest', ?2, 'Guest')",
+            rusqlite::params![i, p],
+        )?;
+        Ok(())
+    })
+    .await?;
+    Ok(id)
+}
+
+/// The `token` Set-Cookie value: 7 days, or 30 for guests.
+pub fn session_cookie(config: &Config, jwt: &str, guest: bool) -> HeaderValue {
+    let ttl = if guest { GUEST_TTL_SECS } else { SESSION_TTL_SECS };
+    set_cookie(
+        "token",
+        jwt,
+        &CookieOpts { max_age: Some(ttl), http_only: true, secure: config.is_production, same_site_lax: true },
+    )
+}
+
+/// A fresh 30-day guest token as a cookie.
+pub fn issue_guest_session(config: &Config, user_id: &str) -> HeaderValue {
+    let jwt = sign_session(&config.jwt_secret, user_id, None, GUEST_TTL_SECS);
+    session_cookie(config, &jwt, true)
+}
+
+/// For a guest whose token is over a day old (or has no iat): the renewed cookie.
+pub fn slide_guest_session(config: &Config, s: &Session) -> Option<HeaderValue> {
+    let due = match s.iat {
+        None => true,
+        Some(iat) => now_millis() as f64 / 1000.0 - iat as f64 > GUEST_REISSUE_AFTER_S,
+    };
+    (s.is_guest && due).then(|| issue_guest_session(config, &s.user_id))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cfg(prod: bool) -> Config {
+        Config::from_lookup(move |k| match k {
+            "NODE_ENV" if prod => Some("production".into()),
+            "JWT_SECRET" => Some("a-real-secret".into()),
+            _ => None,
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn cookies_and_sliding() {
+        assert_eq!(
+            session_cookie(&cfg(false), "t", false).to_str().unwrap(),
+            "token=t; Max-Age=604800; Path=/; HttpOnly; SameSite=Lax"
+        );
+        let g = session_cookie(&cfg(true), "t", true);
+        assert!(g.to_str().unwrap().contains("Max-Age=2592000") && g.to_str().unwrap().contains("; Secure"));
+        let now = now_millis() / 1000;
+        let s = |guest, iat| Session { user_id: "u".into(), github_login: None, iat, is_guest: guest };
+        let c = cfg(false);
+        assert!(slide_guest_session(&c, &s(true, None)).is_some());
+        assert!(slide_guest_session(&c, &s(true, Some(now - 86_401))).is_some());
+        assert!(slide_guest_session(&c, &s(true, Some(now - 3600))).is_none());
+        assert!(slide_guest_session(&c, &s(false, None)).is_none());
+    }
+
+    #[test]
+    fn write_limits() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = Storage::new(dir.path());
+        st.ensure_project_dir("p").unwrap();
+        let body = |e: Option<AppError>| match e.unwrap() {
+            AppError::Json { status, body, .. } => (status.as_u16(), body["code"].as_str().unwrap().to_owned()),
+            _ => panic!(),
+        };
+        assert_eq!(body(guest_write_limit_error(&st, "p", "a.typ", GUEST_MAX_FILE_BYTES + 1).unwrap()), (413, "guest_file_limit".into()));
+        assert!(guest_write_limit_error(&st, "p", "a.typ", GUEST_MAX_FILE_BYTES).unwrap().is_none());
+        for i in 0..4 {
+            st.write_file("p", &format!("f{i}.bin"), &vec![0u8; GUEST_MAX_FILE_BYTES as usize]).unwrap();
+        }
+        // 20 MiB used: replacing one of the files with the same size fits, a new file does not.
+        assert!(guest_write_limit_error(&st, "p", "f0.bin", GUEST_MAX_FILE_BYTES).unwrap().is_none());
+        assert_eq!(body(guest_write_limit_error(&st, "p", "new.typ", 1).unwrap()), (413, "guest_project_limit".into()));
+    }
+
+    #[tokio::test]
+    async fn guest_creation_and_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().to_string_lossy().into_owned();
+        let st = crate::state::AppState::new(Config::from_lookup(move |k| (k == "DATA_DIR").then(|| data.clone())).unwrap()).unwrap();
+        let id = create_guest_user(&st.db).await.unwrap();
+        assert_eq!(id.len(), 21);
+        assert!(!guest_at_project_limit(&st.db, &id).await.unwrap());
+        let i = id.clone();
+        st.db
+            .call(move |c| {
+                for n in 0..GUEST_PROJECT_LIMIT {
+                    c.execute("INSERT INTO projects (id, name, owner_id) VALUES (?1, 'p', ?2)", rusqlite::params![format!("p{n}"), i])?;
+                }
+                Ok(())
+            })
+            .await
+            .unwrap();
+        assert!(guest_at_project_limit(&st.db, &id).await.unwrap());
+        match guest_limit_error() {
+            AppError::Json { status, body, .. } => {
+                assert_eq!(status, 403);
+                assert_eq!(body["code"], "guest_limit");
+            }
+            _ => panic!(),
+        }
+    }
+}
