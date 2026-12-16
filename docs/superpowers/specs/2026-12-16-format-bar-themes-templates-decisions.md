@@ -860,3 +860,180 @@ Decision:
 - **insertReference(null) after `@`:** returns null when the char just before `from` is `@`, because there is
   nothing to insert.
 Applies to: R-02
+
+## D-038: Typst syntax access for format commands
+Source: PR #5 second re-review (I-A, I-B, I-C); the owner's coordinator asked for a
+generate → validate → fall back → refuse design.
+Facts:
+- `codemirror-lang-typst` 0.4.0 ships Typst's own parser (`typst-syntax`) as wasm:
+  `wasm/typst_syntax.js` exports `TypstWasmParser`.
+  - `new TypstWasmParser(text).tree()` returns `{ kind: number, length, erroneous?, error?: { message }, children }`.
+  - Lengths are UTF-16 code units (verified with Devanagari text).
+  - `TypstWasmParser.get_node_types()` returns `[name, id]` pairs ("Error", "LineComment", "BlockComment",
+    "Markup", "Text", "Strong", "Emph", "FuncCall", "FieldAccess", "Semicolon", …).
+  - Each parser must be `free()`d.
+- The parser loads in vitest with `vite-plugin-wasm` and `server.deps.inline: ["codemirror-lang-typst"]`
+  (verified).
+Decision:
+
+**Module.** New `apps/web/src/components/Editor/typstSyntax.ts`.
+- It imports `TypstWasmParser` through the alias `typst-syntax-wasm`, which both `vite.config.ts` and
+  `vitest.config.ts` resolve to `<apps/web>/node_modules/codemirror-lang-typst/wasm/typst_syntax.js`.
+- `vitest.config.ts` gets `plugins: [wasm()]` and `test.server.deps.inline: ["codemirror-lang-typst"]`.
+
+**Exports:**
+```ts
+export interface TNode { kind: string; from: number; to: number; error: string | null; children: TNode[] }
+export function parseTypst(text: string): TNode;   // absolute UTF-16 offsets; names via get_node_types; always frees the parser
+export function collectErrors(root: TNode): { from: number; to: number; message: string }[];
+export function collectComments(root: TNode): { from: number; to: number }[];   // LineComment and BlockComment
+export interface Leaf { from: number; to: number; kind: string; path: string }  // path = ancestor kinds below the root, joined by "/"
+export function leaves(root: TNode): Leaf[];
+export function pathTo(root: TNode, from: number, to: number): TNode[];  // root … deepest node with node.from <= from && to <= node.to
+```
+
+**Tests** (`typstSyntax.test.ts`):
+- `x *ab* y` has a Strong at 2..6;
+- `foo_*bar*` has the error "unclosed delimiter";
+- `and/*or*` has a BlockComment;
+- `#underline[c].yaml` has a FieldAccess whose child is a FuncCall;
+- `#strong[x];y` gives a FuncCall followed by a Semicolon;
+- offsets in `कि *ताब*` are correct.
+Applies to: V-01
+
+## D-039: Format results can be a refusal
+Supersedes: the return type in D-001.
+Decision: new file `apps/web/src/components/Editor/formatResult.ts`:
+```ts
+import type { TransactionSpec } from "@codemirror/state";
+export interface FormatRefusal { refused: true; reason: string }
+export type FormatResult = TransactionSpec | FormatRefusal | null;
+export function isRefusal(r: FormatResult): r is FormatRefusal;
+export const REFUSAL_MESSAGE = "Can't format this selection here.";
+```
+- `null` means there was nothing to do.
+- A refusal means the command could not produce valid markup here, and the UI must say so.
+- A spec is dispatched.
+- Every format command (and `FormatFn`) returns `FormatResult`.
+Applies to: V-01, V-02, V-04
+
+## D-040: Generate, validate, fall back, refuse
+Supersedes: D-003's rules 1(a), 1(b) and 3 for deciding unwraps, and D-030(b)/(c), D-033(b)-(e) and D-037.
+Kept: D-002 metadata, D-003 rule 2 (a cursor in a word acts on the word), D-033(a) word chars, D-026 and
+D-030(d) direction, D-027 colour-in-word, D-030(e)-(g) and D-034.
+Decision: every command builds candidate edits, validates each with D-041 in order, and dispatches the
+first valid one. If none is valid, it returns a refusal.
+
+**1. Toggle off (tried first).**
+- Parse the document. If the selection, or the cursor or word, lies inside the content of a node of the
+  command's own kind, the only candidate is removing that node's wrapper. The node kinds are:
+  - bold: `Strong`, or a `FuncCall` named `strong`;
+  - italic: `Emph`, or a `FuncCall` named `emph`;
+  - function wrappers: a `FuncCall` with that name;
+  - math: an inline `Equation`;
+  - inline raw: an inline `Raw`.
+- To remove the wrapper, delete the markers, or `#name[` and `]` plus a `;` directly after the `]`. The
+  content stays.
+- This makes the bar's own `#strong[…]` toggle off (M-7), and works next to `।`, `—`, `…`, `%` and `-` (M-1).
+
+**2. Wrap candidates, in order:**
+- bold and italic: `*x*` / `_x_`, then `#strong[x];` / `#emph[x];`;
+- underline, strike, highlight, superscript, subscript and small caps: `#name[x]`, then `#name[x];`;
+- setTextColour:
+  - inside an existing `#text(fill: C)[…]` (the selection or word is inside its content), replace only C;
+  - otherwise `#text(fill: c)[x]`, then `#text(fill: c)[x];`;
+- math: `$x$` only;
+- inline raw: `` `x` `` only;
+- empty cursor outside a word: the empty pair (`**`, `__`, `$$`, ` `` `, `#name[]`). Then the function form
+  with `;`, where one exists.
+
+**3. Line commands** (setHeading, toggleList, multi-line toggleRaw): one candidate each, as in D-004 and
+D-026.
+- For toggleRaw, an unfence is decided by the tree: the selection must lie in one fenced `Raw` node, and its
+  own fence lines are removed (fixes M-4).
+- If validation fails, refuse. A multi-bullet or heading selection that can't be done cleanly is refused
+  (M-3).
+
+**4. insertReference:** one candidate (D-030(e), D-034). Validate it, and refuse if it fails.
+
+**5. Several ranges:** build the combined edit and validate it once. If it is invalid, refuse the whole
+command.
+Applies to: V-02
+
+## D-041: The validator
+Decision: `validateEdit(before: string, after: string, info)` lives in a new
+`apps/web/src/components/Editor/formatValidate.ts`.
+- `info` gives the edit's span in `before`, the same span in `after`, and the expectation: a wrap with its
+  selection and form, an unwrap, a line command with its target lines and expected line kinds, a replace, or
+  an insert.
+- It parses `before` and `after` with D-038.
+- A candidate is valid only if all of these hold:
+  - **(a) No new errors:** `collectErrors(after).length <= collectErrors(before).length`, and no error lies
+    inside the edit span in `after`.
+  - **(b) No new comments:** the comment count and the total comment length are unchanged (fixes I-A).
+  - **(c) Wraps produce exactly one wrapper node.**
+    - *Markup form:* a `Strong`, `Emph`, inline `Equation` or inline `Raw` node exactly covers the
+      wrapper, and its parent is a `Markup` node.
+    - *Function form:* a `Hash` leaf at the wrapper start is followed by a `FuncCall` node that ends at the
+      `]`. Its parent is `Markup`, not `FieldAccess`, `FuncCall` or anything else (fixes I-B).
+    - *Either form:* the content of that node (the `Markup` inside the delimiters or content block) covers
+      exactly the selected text.
+  - **(d) Text outside the edit keeps its meaning.** Take every leaf of `before` that ends at or before the
+    edit start, or starts at or after the edit end. Map its position into `after`. It must have the same
+    text, kind and path in `after`. (A comment swallowing text, or emphasis flipping across the document,
+    fails this.)
+  - **(e) Line commands produce the expected kind on every target line.**
+    - Each target line begins with the expected kind: `Heading` of level n, `ListItem`, `EnumItem`, plain
+      text, or the fence.
+    - Its text leaves, minus the markers, read the same as before.
+    - Lines that aren't targets pass (d).
+Applies to: V-02
+
+## D-042: Visible feedback when a command refuses
+Decision: in `FormatBar.tsx`:
+- A `role="status" aria-live="polite"` element always exists, empty when idle.
+- When a button, menu item or shortcut gets a refusal, it shows `REFUSAL_MESSAGE` for 3 s.
+- Placement: the bar's root becomes `relative`, and the message sits under the bar's right end:
+  `absolute right-0 top-full z-30 mt-1 rounded-control border border-raised-edge bg-raised px-2 py-1 text-[12px] text-muted shadow-raised`.
+- Shortcuts: `formatKeymap.ts`, on a refusal, dispatches `new CustomEvent("tp-format-refused", { bubbles: true })`
+  on `view.dom`. FormatBar listens on `document` and shows the message when `getView()?.dom` contains the
+  event target.
+- Editor focus is unchanged.
+- No silent failures (M-5).
+Applies to: V-04
+
+## D-043: Fuzz test
+Decision: new `apps/web/src/components/Editor/formatCommands.fuzz.test.ts`.
+
+**Randomness.** A fixed-seed PRNG (mulberry32, seed 20261216).
+
+**Cases.** At least 2,000 (2,500 by default). The test logs `fuzz cases: N` and `fuzz spec results: M`.
+
+**Documents.** Each document is 1 to 4 lines. Fragments are drawn from:
+- ASCII words and Devanagari words;
+- snake_case words;
+- the punctuation `/ . , ; : - — … % ।`;
+- URLs (`https://x.example/a_b`);
+- `usr/bin`, `config.yaml`, `init()`, `item[0]`;
+- `*b*`, `_e_`, `$x$`, `` `c` ``, `#strong[s]`, `#emph[e];`;
+- line prefixes `- `, `+ ` and `= `.
+
+A document is kept only if it compiles cleanly; otherwise draw another.
+
+**Selection and command.**
+- The selection is a random empty cursor or range, never splitting a surrogate pair.
+- The command is a random exported command, with random arguments for colour, level, marker and label.
+
+**Oracle.**
+- `null` or a refusal passes.
+- A spec is applied, and the result must:
+  1. compile with the typst.ts compiler offline, with Noto Sans, as in D-036, with no error and no
+     warning (ignoring only the "no font could be found" math-font error);
+  2. keep the same visible non-whitespace text in document order as before. Visible text is the
+     concatenated text of leaves of kinds `Text`, `SmartQuote`, `Shorthand`, `Escape`, `MathText`,
+     `MathIdent`, `RawTrimmed`, `Link` and `Ref`, outside comments. insertReference cases check only rule 1.
+
+**Failures** print the case index, document, selection, command, output and diagnostics.
+
+**Runtime.** It runs in the normal web test suite, with a timeout of at most 180 s.
+Applies to: V-03
