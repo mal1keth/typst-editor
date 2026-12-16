@@ -50,10 +50,18 @@ export function mapOffset(fromText: string, toText: string, offset: number): num
     s++;
   }
 
+  // Never put a boundary between a high and a low surrogate in either text.
+  const isHigh = (c: number) => c >= 0xd800 && c <= 0xdbff;
+  const isLow = (c: number) => c >= 0xdc00 && c <= 0xdfff;
+  if (p > 0 && isHigh(from.charCodeAt(p - 1))) p--;
+  if (s > 0 && isLow(from.charCodeAt(from.length - s))) s--;
+  if (s > 0 && isLow(to.charCodeAt(to.length - s))) s--;
+
   let mapped: number;
   if (pos >= from.length - s) mapped = pos + (to.length - from.length);
   else if (pos <= p) mapped = pos;
   else mapped = p;
   mapped = Math.min(Math.max(mapped, 0), to.length);
+  if (mapped > 0 && mapped < to.length && isHigh(to.charCodeAt(mapped - 1)) && isLow(to.charCodeAt(mapped))) mapped--;
   return toRaw(toText, mapped);
 }
