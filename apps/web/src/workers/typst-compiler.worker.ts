@@ -417,6 +417,7 @@ self.onmessage = async (e: MessageEvent) => {
         const inc = await ensureIncr(c);
         if (!inc.fresh && (msg.forceFull || msg.needsReset || justMounted)) {
           inc.srv.reset();
+          inc.srv.setAttachDebugInfo(false);
           inc.generation = newGeneration();
           inc.fresh = true;
         }

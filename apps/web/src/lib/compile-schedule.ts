@@ -15,3 +15,8 @@ export function compileDelay(lastCompileMs: number | null, first: boolean): numb
     Math.max(COMPILE_DELAY_MIN_MS, Math.round(lastCompileMs * COMPILE_DELAY_FACTOR)),
   );
 }
+
+/** What to do after a compiler trap: the worker is always replaced; an automatic recompile happens for the first two traps in a row. */
+export function trapAction(recoveriesSoFar: number): { resetWorker: true; autoRecompile: boolean } {
+  return { resetWorker: true, autoRecompile: recoveriesSoFar < 2 };
+}
