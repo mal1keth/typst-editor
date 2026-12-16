@@ -12,9 +12,9 @@
  * so when selected they switch to --ink; strings, functions and labels keep
  * their colour (at least 4.8:1 on --selection in both modes).
  */
-import type { Extension } from "@codemirror/state";
+import { Prec, StateField, type Extension } from "@codemirror/state";
 import { EditorView } from "@codemirror/view";
-import { HighlightStyle, Language, LanguageSupport, syntaxHighlighting } from "@codemirror/language";
+import { HighlightStyle, Language, LanguageSupport, language, syntaxHighlighting } from "@codemirror/language";
 import { styleTags, tags as t } from "@lezer/highlight";
 import { typst, typstHighlight, TypstParser } from "codemirror-lang-typst";
 
@@ -114,11 +114,63 @@ const identTags: TagSource = styleTags({
   Ident: t.variableName,
 });
 
-export function typstLanguage(): LanguageSupport {
+/*
+ * Why the package's parser.updateListener() is not used (C1 of the PR #7
+ * review): it replays every change of a transaction at start-document
+ * offsets with no try/catch, and the wasm parser traps on several edits
+ * between reparses. Remote updates and rebind diffs are multi-change, so a
+ * trap threw inside ySync's dispatch and the editor diverged and froze.
+ * parserSync below never throws: more than one change drops the parser for a
+ * full reparse, and any failure of a single edit does the same.
+ */
+type ParserInternals = {
+  parser?: {
+    edit(from: number, to: number, text: string): { full_update?: boolean; edits: unknown[] } | null | undefined;
+  } | null;
+  clearParser(): void;
+  clearTree(): void;
+  applyTreeEdit(edit: unknown): void;
+};
+
+function parserSyncField(parser: TypstParser): Extension {
+  const p = parser as unknown as ParserInternals;
+  const field = StateField.define<null>({
+    create: () => null,
+    update(_value, tr) {
+      if (tr.startState.facet(language) !== tr.state.facet(language)) {
+        p.clearParser();
+        return null;
+      }
+      if (!tr.docChanged) return null;
+      const changes: [number, number, string][] = [];
+      tr.changes.iterChanges((fromA, toA, _fromB, _toB, inserted) => {
+        changes.push([fromA, toA, inserted.toString()]);
+      });
+      if (changes.length > 1) {
+        p.clearParser();
+        return null;
+      }
+      try {
+        const [from, to, text] = changes[0];
+        const edits = p.parser?.edit(from, to, text);
+        if (edits) {
+          if (edits.full_update) p.clearTree();
+          else for (const e of edits.edits) p.applyTreeEdit(e);
+        }
+      } catch {
+        p.clearParser();
+      }
+      return null;
+    },
+  });
+  return Prec.highest(field);
+}
+
+export function typstLanguage(): Extension {
   const parser = new TypstParserCtor((type) =>
     type.name === "Ident" ? identTags(type) : typstHighlight(type),
   );
   // Language data (comment tokens) exactly as the package defines it.
   const data = typst().language.data;
-  return new LanguageSupport(new Language(data, parser, [parser.updateListener()], "typst"));
+  return [parserSyncField(parser), new LanguageSupport(new Language(data, parser, [], "typst"))];
 }
