@@ -24,7 +24,10 @@ fn now_secs() -> i64 {
 
 fn sign_map(secret: &str, claims: Map<String, Value>) -> String {
     let header = Header { typ: None, ..Header::new(Algorithm::HS256) };
-    encode(&header, &claims, &EncodingKey::from_secret(secret.as_bytes())).unwrap_or_default()
+    match EncodingKey::from_secret(secret.as_bytes()) {
+        Ok(key) => encode(&header, &claims, &key).unwrap_or_default(),
+        Err(_) => String::new(),
+    }
 }
 
 fn session_map(user_id: &str, github_login: Option<&str>, iat: i64, exp: i64) -> Map<String, Value> {
@@ -50,7 +53,8 @@ fn decode_claims(secret: &str, token: &str) -> Option<Map<String, Value>> {
     v.validate_nbf = true;
     v.validate_aud = false;
     v.required_spec_claims.clear();
-    let data = decode::<Map<String, Value>>(token, &DecodingKey::from_secret(secret.as_bytes()), &v).ok()?;
+    let key = DecodingKey::from_secret(secret.as_bytes()).ok()?;
+    let data = decode::<Map<String, Value>>(token, &key, &v).ok()?;
     let m = data.claims;
     // jose: a token whose exp is not yet in the future (exp <= now) is expired.
     if let Some(exp) = m.get("exp") {
