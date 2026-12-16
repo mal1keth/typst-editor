@@ -32,3 +32,5 @@
 {"review": "wiring", "lens": "cold-read", "model": "opus", "findings": "4 important (package filter, unbounded pre-sync pending jump, timeout never armed, focus moves to editor), 6 minor"}
 {"leaf": "X-1", "attempt": 1, "model": "sonnet", "status": "failed", "note": "API connection error; WIP 9a501e0 saved; retried as a2"}
 {"leaf": "X-2", "attempt": 1, "model": "sonnet", "status": "failed", "note": "API connection error; WIP c0d2a17 saved; retried as a2"}
+{"leaf": "X-1", "attempt": 2, "model": "sonnet", "status": "done", "tokens": 26476, "note": "kept a1 WIP, fixed one test assertion; surrogate tests 6/7 fail pre-fix"}
+{"leaf": "X-2", "attempt": 2, "model": "sonnet", "status": "done", "tokens": 28299, "note": "3 fixes to the a1 WIP in EditorPanel"}
