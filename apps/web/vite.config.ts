@@ -4,12 +4,47 @@ import tailwindcss from "@tailwindcss/vite";
 import wasm from "vite-plugin-wasm";
 import topLevelAwait from "vite-plugin-top-level-await";
 import path from "path";
+import fs from "fs";
+import zlib from "zlib";
+
+// Write .br/.gz siblings of the big assets so the server can serve them precompressed.
+const precompressAssets = {
+  name: "precompress-assets",
+  apply: "build" as const,
+  closeBundle() {
+    const dir = path.resolve(__dirname, "dist/assets");
+    if (!fs.existsSync(dir)) return;
+    let count = 0;
+    let before = 0;
+    let after = 0;
+    for (const name of fs.readdirSync(dir)) {
+      if (!/\.(wasm|js|css|svg)$/.test(name)) continue;
+      const file = path.join(dir, name);
+      const buf = fs.readFileSync(file);
+      if (buf.length <= 1024) continue;
+      const br = zlib.brotliCompressSync(buf, {
+        params: {
+          [zlib.constants.BROTLI_PARAM_QUALITY]: 9,
+          [zlib.constants.BROTLI_PARAM_SIZE_HINT]: buf.length,
+        },
+      });
+      const gz = zlib.gzipSync(buf, { level: 9 });
+      fs.writeFileSync(file + ".br", br);
+      fs.writeFileSync(file + ".gz", gz);
+      count++;
+      before += buf.length;
+      after += br.length;
+    }
+    console.log(`precompress-assets: ${count} files, ${before} -> ${after} bytes (br)`);
+  },
+};
+
 
 // Where the dev server proxies /api and /ws (override to run against another port).
 const apiTarget = process.env.VITE_API_TARGET || "http://localhost:3000";
 
 export default defineConfig({
-  plugins: [react(), tailwindcss(), wasm(), topLevelAwait()],
+  plugins: [react(), tailwindcss(), wasm(), topLevelAwait(), precompressAssets],
   worker: {
     format: "es",
     plugins: () => [wasm(), topLevelAwait()],
