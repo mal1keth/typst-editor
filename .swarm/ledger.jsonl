@@ -19,3 +19,4 @@
 {"leaf": "T-13", "attempt": 1, "model": "sonnet", "status": "done", "wave": 3, "note": "exit status hidden by grep; merge acceptance re-checks"}
 {"leaf": "T-15", "attempt": 1, "model": "sonnet", "status": "done", "wave": 3}
 {"leaf": "T-18", "attempt": 1, "model": "sonnet", "status": "done", "wave": 3}
+{"leaf": "U-04", "attempt": 1, "model": "sonnet", "status": "done", "tokens": 36052, "wave": 4}
