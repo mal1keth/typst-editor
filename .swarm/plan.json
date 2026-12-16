@@ -1,7 +1,7 @@
 {
   "goal": "A patched typst.ts 0.7.0-rc2 web compiler that exports Typst's jump_from_click / jump_from_cursor, built reproducibly from a patch, with offline known-answer checks (wave 1 of preview click-to-jump).",
   "integration_branch": "feat/preview-click-to-jump",
-  "acceptance": "bash .swarm/heavy.sh bash wasm/typst-ts-compiler/build.sh && node --test wasm/typst-ts-compiler/test/",
+  "acceptance": "bash .swarm/heavy.sh bash wasm/typst-ts-compiler/build.sh && node wasm/typst-ts-compiler/smoke.mjs && node --test wasm/typst-ts-compiler/test/*.test.mjs",
   "megafile_max_lines": 800,
   "verification": "strong",
   "frozen": [
@@ -53,13 +53,40 @@
       "decisions": [
         "D-001",
         "D-002",
-        "D-003"
+        "D-003",
+        "D-006"
       ],
       "depends_on": [
         "J-1"
       ],
-      "acceptance": "bash .swarm/heavy.sh bash wasm/typst-ts-compiler/build.sh && node wasm/typst-ts-compiler/smoke.mjs && node --test wasm/typst-ts-compiler/test/",
+      "acceptance": "bash .swarm/heavy.sh bash wasm/typst-ts-compiler/build.sh && node wasm/typst-ts-compiler/smoke.mjs && node --test wasm/typst-ts-compiler/test/*.test.mjs",
       "spec": "SEE .swarm/specs/J-2.md"
+    },
+    {
+      "id": "J-3",
+      "title": "Fix jump tests 2 and 4 per D-005; add a direct-literal case",
+      "kind": "fix",
+      "tier": "std",
+      "risk": "normal",
+      "owns": [
+        "wasm/typst-ts-compiler/test/jump.test.mjs",
+        "wasm/typst-ts-compiler/test/fixtures/basic/main.typ"
+      ],
+      "reads": [
+        "wasm/typst-ts-compiler/test/jump.test.mjs",
+        "wasm/typst-ts-compiler/test/fixtures/basic/main.typ",
+        "wasm/typst-ts-compiler/test/fixtures/basic/sub/lib.typ"
+      ],
+      "decisions": [
+        "D-004",
+        "D-005",
+        "D-007"
+      ],
+      "depends_on": [
+        "J-2"
+      ],
+      "acceptance": "JUMP_COMPILER_PKG=$J2_DIST node --test wasm/typst-ts-compiler/test/*.test.mjs",
+      "spec": "SEE .swarm/specs/J-3.md"
     }
   ]
 }

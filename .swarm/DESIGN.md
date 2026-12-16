@@ -121,3 +121,27 @@ character only past half the glyph).
 The suites must fail against the stock compiler (no `jump_from_click`), and are frozen once merged:
 no impl leaf may change them.
 Applies to: J-1 (writes them), J-2 (must pass them after merge)
+
+## D-005: Text shown from a value jumps to the expression that shows it
+Supersedes: the D-003/D-004 claim that a string literal passed elsewhere is the jump target.
+Decision: Typst gives displayed values the span of the displaying markup expression
+(`typst-eval/src/markup.rs:74`: `value.display().spanned(expr.span())`), and typst-ide follows
+that span. So text from `#name` or `#c.name` jumps to that expression (the identifier after `#`, e.g.
+`sub/lib.typ` `[Hello *#name*…` → the `n` of `name`), not to where the string was written.
+Only a string literal written directly in markup (`#"Mike November"`) jumps to its opening quote.
+This is Typst's (and typst.app's) behaviour; we add no span tracking of our own. Making a click on
+a template value open the value's definition is a possible later feature, not part of the fork.
+Applies to: J-3, later app leaves
+
+## D-006: Project files carry reflexo's synthetic workspace package
+Decision: In typst.ts, project files' `FileId`s carry the synthetic package `@ws/p0:0.0.0` (namespace
+`ws`). `jump_from_click` reports `package: null` for namespace `ws` and the package spec string for
+real packages; `jump_from_cursor` builds its `FileId` with the main file's package (so project paths
+resolve). Accepted as implemented in J-2.
+Applies to: J-2, later app leaves
+
+## D-007: How the suites are run
+Decision: `node --test <dir>/` fails on Node 23.8 (treated as one module). Every command runs
+`node --test wasm/typst-ts-compiler/test/*.test.mjs` instead. Review and verification passes run as
+Opus subagents (owner's rule, 2026-12-16); code comes from Sonnet workers; Fable only for visual design.
+Applies to: all leaves
