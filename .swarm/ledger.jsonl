@@ -76,3 +76,4 @@
 {"merge": "R-10", "integration_sha": "42435cd", "note": "security+share parity 172/172 vs Rust"}
 {"leaf": "R-11", "attempt": 1, "model": "sonnet", "status": "done", "wave": "R6", "note": "151 jsdiff KATs; parity 104/104; SWARM-PATCH projects.rs accepted (D-027)"}
 {"leaf": "R-09", "attempt": 1, "model": "sonnet", "status": "done", "wave": "R7", "note": "guests/auth/security pass; only fails needed R-11"}
+{"merge": "R-11", "integration_sha": "6ca80d6", "note": "security/share/projects/history 251/258 vs Rust; 7 = GitHub routes (R-13)"}
