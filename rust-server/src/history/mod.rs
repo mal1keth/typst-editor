@@ -76,6 +76,8 @@ pub async fn record_edit(db: &Db, edit: RecordEdit) -> Result<(), AppError> {
     if edit.files.is_empty() {
         return Ok(());
     }
+    // Diffs can be huge: compute them before taking the DB mutex.
+    let diffs: Vec<Option<String>> = edit.files.iter().map(unified_diff).collect();
     db.call(move |conn| {
         let mut group_id: Option<String> = None;
         if edit.source == EditSource::Edit && !edit.new_group {
@@ -113,10 +115,10 @@ pub async fn record_edit(db: &Db, edit: RecordEdit) -> Result<(), AppError> {
             "INSERT INTO edit_history (id, project_id, user_id, source, summary, group_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             rusqlite::params![history_id, edit.project_id, edit.user_id, edit.source.as_str(), summary, group_id],
         )?;
-        for f in &edit.files {
+        for (f, diff) in edit.files.iter().zip(diffs.iter()) {
             conn.execute(
                 "INSERT INTO edit_history_files (id, history_id, file_path, diff_type, unified_diff) VALUES (?1, ?2, ?3, ?4, ?5)",
-                rusqlite::params![nanoid::nanoid!(), history_id, f.path, f.diff_type.as_str(), unified_diff(f)],
+                rusqlite::params![nanoid::nanoid!(), history_id, f.path, f.diff_type.as_str(), diff],
             )?;
         }
         Ok(())

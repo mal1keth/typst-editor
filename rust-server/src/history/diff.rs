@@ -21,38 +21,65 @@ fn tokenize(value: &str) -> Vec<&str> {
     out
 }
 
-#[derive(Clone, Copy)]
+use std::rc::Rc;
+
+/// jsdiff's `lastComponent` linked list: nodes are freed once no live path reaches them.
 struct Component {
     count: usize,
     added: bool,
     removed: bool,
-    previous: Option<usize>,
+    previous: Option<Rc<Component>>,
 }
 
-#[derive(Clone, Copy)]
+#[cfg(test)]
+thread_local! {
+    static LIVE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static PEAK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+impl Component {
+    fn new(count: usize, added: bool, removed: bool, previous: Option<Rc<Component>>) -> Rc<Component> {
+        #[cfg(test)]
+        LIVE.with(|l| {
+            l.set(l.get() + 1);
+            PEAK.with(|p| p.set(p.get().max(l.get())));
+        });
+        Rc::new(Component { count, added, removed, previous })
+    }
+}
+
+impl Drop for Component {
+    fn drop(&mut self) {
+        #[cfg(test)]
+        LIVE.with(|l| l.set(l.get() - 1));
+        // Iterative tail drop so long chains cannot overflow the stack.
+        let mut next = self.previous.take();
+        while let Some(rc) = next {
+            match Rc::try_unwrap(rc) {
+                Ok(mut c) => next = c.previous.take(),
+                Err(_) => break,
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
 struct Path {
     old_pos: i64,
-    last: Option<usize>,
+    last: Option<Rc<Component>>,
 }
 
-fn add_to_path(arena: &mut Vec<Component>, path: Path, added: bool, removed: bool, inc: i64) -> Path {
-    let comp = match path.last.map(|i| arena[i]) {
+fn add_to_path(path: &Path, added: bool, removed: bool, inc: i64) -> Path {
+    let comp = match &path.last {
         Some(last) if last.added == added && last.removed == removed => {
-            Component { count: last.count + 1, added, removed, previous: last.previous }
+            Component::new(last.count + 1, added, removed, last.previous.clone())
         }
-        _ => Component { count: 1, added, removed, previous: path.last },
+        _ => Component::new(1, added, removed, path.last.clone()),
     };
-    arena.push(comp);
-    Path { old_pos: path.old_pos + inc, last: Some(arena.len() - 1) }
+    Path { old_pos: path.old_pos + inc, last: Some(comp) }
 }
 
-fn extract_common(
-    arena: &mut Vec<Component>,
-    base: &mut Path,
-    new_t: &[&str],
-    old_t: &[&str],
-    diagonal: i64,
-) -> i64 {
+fn extract_common(base: &mut Path, new_t: &[&str], old_t: &[&str], diagonal: i64) -> i64 {
     let (new_len, old_len) = (new_t.len() as i64, old_t.len() as i64);
     let mut old_pos = base.old_pos;
     let mut new_pos = old_pos - diagonal;
@@ -63,38 +90,36 @@ fn extract_common(
         common += 1;
     }
     if common > 0 {
-        arena.push(Component { count: common, added: false, removed: false, previous: base.last });
-        base.last = Some(arena.len() - 1);
+        base.last = Some(Component::new(common, false, false, base.last.take()));
     }
     base.old_pos = old_pos;
     new_pos
 }
 
+fn finish(last: Option<Rc<Component>>) -> Vec<(usize, bool, bool)> {
+    let mut v = Vec::new();
+    let mut cur = last.as_deref();
+    while let Some(c) = cur {
+        v.push((c.count, c.added, c.removed));
+        cur = c.previous.as_deref();
+    }
+    v.reverse();
+    v
+}
+
 /// Components in order: (count, added, removed).
 fn diff_lines(old_t: &[&str], new_t: &[&str]) -> Vec<(usize, bool, bool)> {
     let (new_len, old_len) = (new_t.len() as i64, old_t.len() as i64);
-    let mut arena: Vec<Component> = Vec::new();
-    let finish = |arena: &Vec<Component>, last: Option<usize>| {
-        let mut v = Vec::new();
-        let mut cur = last;
-        while let Some(i) = cur {
-            let c = arena[i];
-            v.push((c.count, c.added, c.removed));
-            cur = c.previous;
-        }
-        v.reverse();
-        v
-    };
-
     let span = (new_len + old_len) as usize;
     let offset = span as i64 + 2;
+    // One slot per diagonal (O(N+M)); slots are emptied as paths die so components are freed.
     let mut best: Vec<Option<Path>> = vec![None; 2 * span + 5];
     let idx = |d: i64| (d + offset) as usize;
 
     let mut seed = Path { old_pos: -1, last: None };
-    let new_pos = extract_common(&mut arena, &mut seed, new_t, old_t, 0);
+    let new_pos = extract_common(&mut seed, new_t, old_t, 0);
     if seed.old_pos + 1 >= old_len && new_pos + 1 >= new_len {
-        return finish(&arena, seed.last);
+        return finish(seed.last);
     }
     best[idx(0)] = Some(seed);
 
@@ -105,33 +130,33 @@ fn diff_lines(old_t: &[&str], new_t: &[&str]) -> Vec<(usize, bool, bool)> {
     while edit_length <= max_edit {
         let mut d = std::cmp::max(min_diag, -edit_length);
         while d <= std::cmp::min(max_diag, edit_length) {
-            let remove_path = best[idx(d - 1)];
-            let add_path = best[idx(d + 1)];
-            if remove_path.is_some() {
-                best[idx(d - 1)] = None;
-            }
+            let remove_path = best[idx(d - 1)].take();
+            let add_path = best[idx(d + 1)].clone();
             let mut can_add = false;
-            if let Some(a) = add_path {
+            if let Some(a) = &add_path {
                 let add_new_pos = a.old_pos - d;
                 can_add = 0 <= add_new_pos && add_new_pos < new_len;
             }
-            let can_remove = remove_path.is_some_and(|r| r.old_pos + 1 < old_len);
+            let can_remove = remove_path.as_ref().is_some_and(|r| r.old_pos + 1 < old_len);
             if !can_add && !can_remove {
                 best[idx(d)] = None;
                 d += 2;
                 continue;
             }
-            let mut base = if !can_remove || (can_add && remove_path.unwrap().old_pos < add_path.unwrap().old_pos) {
-                add_to_path(&mut arena, add_path.unwrap(), true, false, 0)
+            let mut base = if !can_remove
+                || (can_add && remove_path.as_ref().unwrap().old_pos < add_path.as_ref().unwrap().old_pos)
+            {
+                add_to_path(add_path.as_ref().unwrap(), true, false, 0)
             } else {
-                add_to_path(&mut arena, remove_path.unwrap(), false, true, 1)
+                add_to_path(remove_path.as_ref().unwrap(), false, true, 1)
             };
-            let new_pos = extract_common(&mut arena, &mut base, new_t, old_t, d);
+            let new_pos = extract_common(&mut base, new_t, old_t, d);
             if base.old_pos + 1 >= old_len && new_pos + 1 >= new_len {
-                return finish(&arena, base.last);
+                return finish(base.last);
             }
+            let base_old_pos = base.old_pos;
             best[idx(d)] = Some(base);
-            if base.old_pos + 1 >= old_len {
+            if base_old_pos + 1 >= old_len {
                 max_diag = std::cmp::min(max_diag, d - 1);
             }
             if new_pos + 1 >= new_len {
@@ -287,5 +312,20 @@ mod tests {
             }
         }
         assert!(bad.is_empty(), "mismatching vectors: {bad:?}");
+    }
+
+    #[test]
+    fn huge_all_different_diff_keeps_live_components_linear() {
+        let n = 10_000;
+        let old: String = (0..n).map(|i| format!("old line {i}\n")).collect();
+        let new: String = (0..n).map(|i| format!("new line {i}\n")).collect();
+        LIVE.with(|l| l.set(0));
+        PEAK.with(|p| p.set(0));
+        let patch = create_patch("f.typ", &old, &new);
+        assert!(patch.starts_with("Index: f.typ\n"));
+        assert!(patch.contains(&format!("@@ -1,{n} +1,{n} @@")));
+        let peak = PEAK.with(|p| p.get());
+        assert!(peak <= 8 * (2 * n), "peak live components {peak} not O(N+M)");
+        assert_eq!(LIVE.with(|l| l.get()), 0, "components leaked");
     }
 }
