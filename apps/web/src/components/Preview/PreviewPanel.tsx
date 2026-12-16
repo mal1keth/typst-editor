@@ -3,6 +3,7 @@ import { flushSync } from "react-dom";
 import type { PageInfo } from "@myriaddreamin/typst.ts/dist/esm/internal.types.mjs";
 import { perf, type PerfSpan } from "@/lib/perf";
 import type { RenderDoc } from "@/lib/render-doc";
+import { cacheByteCap, pickEvictions, scaleFor, shouldAttach, staleToClear } from "@/lib/page-cache";
 import { clampZoom, gestureZoom, pointToKeep, scrollToKeep, stepZoomPreset, wheelDeltaPixels, wheelZoomFactor, type KeptPoint } from "./zoom";
 
 interface PreviewPanelProps {
@@ -37,6 +38,18 @@ export const PreviewPanel = memo(function PreviewPanel({
   const [zoom, setZoom] = useState(1);
   const [containerWidth, setContainerWidth] = useState(0);
   const [activePageIndex, setActivePageIndex] = useState(0);
+  // Latest width, read when a draw attaches (the width may change while it renders).
+  const containerWidthRef = useRef(0);
+  containerWidthRef.current = containerWidth;
+  // Cache byte cap, computed once on mount.
+  const byteCapRef = useRef<number | null>(null);
+  if (byteCapRef.current === null) {
+    byteCapRef.current = cacheByteCap({
+      coarsePointer: typeof matchMedia === "function" && matchMedia("(pointer: coarse)").matches,
+      viewportWidth: typeof innerWidth === "number" ? innerWidth : 1024,
+      deviceMemory: (navigator as Navigator & { deviceMemory?: number }).deviceMemory,
+    });
+  }
 
   // Refs to page container divs
   const pageRefsMap = useRef<Map<number, HTMLDivElement>>(new Map());
@@ -109,7 +122,7 @@ export const PreviewPanel = memo(function PreviewPanel({
   // Visible pages come from an IntersectionObserver on the page divs.
   const visibleRef = useRef<Set<number>>(new Set());
   // Drawn pages stay in the DOM when scrolled away; capped by evict().
-  const drawnRef = useRef<Map<number, { artifactId: number; bytes: number; lastSeen: number }>>(new Map());
+  const drawnRef = useRef<Map<number, { artifactId: number; bytes: number; lastSeen: number; width: number; height: number }>>(new Map());
   // Pages being drawn right now: page index -> artifactId. Keeps two passes from drawing one page twice.
   const inFlightRef = useRef<Map<number, number>>(new Map());
   // The doc on screen, so async draws can tell whether theirs is still current.
@@ -185,6 +198,29 @@ export const PreviewPanel = memo(function PreviewPanel({
     }
 
     const artifactId = doc.artifactId;
+
+    // Release a page's canvases, then clear its div.
+    const releasePage = (idx: number) => {
+      const div = pageRefsMap.current.get(idx);
+      if (div) {
+        for (const c of div.querySelectorAll("canvas")) { c.width = 0; c.height = 0; }
+        if (perf && div.firstChild) perf.mark("tp:page-cleared", { page: idx });
+        div.innerHTML = "";
+      }
+      drawn.delete(idx);
+    };
+
+    // Pages from an older doc, or of another size, are cleared rather than shown stale.
+    const stale = staleToClear(
+      Array.from(drawn, ([index, d]) => ({ index, artifactId: d.artifactId, width: d.width, height: d.height })),
+      {
+        artifactId,
+        pages: pages.map((p) => ({ width: Math.ceil(p.width * PIXEL_PER_PT), height: Math.ceil(p.height * PIXEL_PER_PT) })),
+      },
+      wanted,
+    );
+    for (const idx of stale) releasePage(idx);
+
     const needs = (idx: number) => drawn.get(idx)?.artifactId !== artifactId;
 
     // Draw order is the active page first, then the other visible pages ascending
@@ -199,24 +235,14 @@ export const PreviewPanel = memo(function PreviewPanel({
     const pass2 = ahead.filter((i) => !visibleSetNow.has(i) && needs(i));
     if (pass1.length === 0 && pass2.length === 0) return;
 
-    // Over 24 pages or 200 MB, clear the least recently seen unwanted pages
+    // Over 24 pages or the byte cap, release the least recently seen unwanted pages
     const evict = () => {
-      for (;;) {
-        let total = 0;
-        for (const d of drawn.values()) total += d.bytes;
-        if (drawn.size <= 24 && total <= 200 * 1024 * 1024) return;
-        let victim = -1;
-        let oldest = Infinity;
-        for (const [i, d] of drawn) {
-          if (wanted.has(i)) continue;
-          if (d.lastSeen < oldest) { oldest = d.lastSeen; victim = i; }
-        }
-        if (victim < 0) return;
-        const div = pageRefsMap.current.get(victim);
-        if (perf && div?.firstChild) perf.mark("tp:page-cleared", { page: victim });
-        if (div) div.innerHTML = "";
-        drawn.delete(victim);
-      }
+      const victims = pickEvictions(
+        Array.from(drawn, ([index, d]) => ({ index, bytes: d.bytes, lastSeen: d.lastSeen })),
+        wanted,
+        { maxPages: 24, maxBytes: byteCapRef.current ?? 64 * 1024 * 1024 },
+      );
+      for (const v of victims) releasePage(v);
     };
 
     type DrawResult = "drawn" | "skipped" | "superseded";
@@ -231,11 +257,12 @@ export const PreviewPanel = memo(function PreviewPanel({
 
       const cw = Math.ceil(page.width * PIXEL_PER_PT);
       const ch = Math.ceil(page.height * PIXEL_PER_PT);
-      const scale = containerWidth / cw;
 
       const canvas = document.createElement("canvas");
       canvas.width = cw;
       canvas.height = ch;
+      const ctx2d = canvas.getContext("2d");
+      if (!ctx2d) { canvas.width = 0; canvas.height = 0; return "skipped"; }
 
       let draw: PerfSpan | undefined;
       inFlight.set(idx, artifactId);
@@ -244,16 +271,24 @@ export const PreviewPanel = memo(function PreviewPanel({
         const ok = await doc.use((session) =>
           doc.renderer.renderCanvas({
             renderSession: session,
-            canvas: canvas.getContext("2d")!,
+            canvas: ctx2d,
             pageOffset: docPage.pageOffset,
             pixelPerPt: PIXEL_PER_PT,
             backgroundColor: "#ffffff",
           }),
         );
         draw?.end({ page: idx, artifactId, ok });
-        if (!ok) return "superseded"; // a newer doc replaced this one
+        if (!ok) { canvas.width = 0; canvas.height = 0; return "superseded"; } // a newer doc replaced this one
         // Attach even when this pass was cancelled, as long as the doc is still on screen.
-        if (docRef.current !== doc) return "superseded";
+        if (docRef.current !== doc) { canvas.width = 0; canvas.height = 0; return "superseded"; }
+        // The page div may have unmounted or been replaced while the draw ran.
+        const divNow = pageRefsMap.current.get(idx);
+        if (!shouldAttach({ divAtStart: div, divNow, connected: div.isConnected })) {
+          canvas.width = 0;
+          canvas.height = 0;
+          return "skipped";
+        }
+        const scale = scaleFor(containerWidthRef.current > 0 ? containerWidthRef.current : containerWidth, cw);
 
         const wrapper = document.createElement("div");
         wrapper.style.cssText = `position:absolute;top:0;left:0;transform-origin:0px 0px;transform:scale(${scale})`;
@@ -262,7 +297,7 @@ export const PreviewPanel = memo(function PreviewPanel({
         div.innerHTML = "";
         div.style.backgroundColor = "#ffffff";
         div.appendChild(wrapper);
-        drawn.set(idx, { artifactId, bytes: cw * ch * 4, lastSeen: performance.now() });
+        drawn.set(idx, { artifactId, bytes: cw * ch * 4, lastSeen: performance.now(), width: cw, height: ch });
         perf?.mark("tp:page-attached", { page: idx, artifactId });
         evict();
         return "drawn";
