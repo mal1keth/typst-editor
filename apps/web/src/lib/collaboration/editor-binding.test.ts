@@ -1,13 +1,17 @@
-// @vitest-environment jsdom
-import { afterEach, describe, expect, it } from "vitest";
+import "@/test/dom";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import * as Y from "yjs";
-import { EditorState } from "@codemirror/state";
+import { EditorState, StateField, type Transaction } from "@codemirror/state";
+import { ySyncAnnotation } from "y-codemirror.next";
+import { editorExtensions } from "@/components/Editor/editorExtensions";
 import { EditorView, runScopeHandlers } from "@codemirror/view";
 import { isolateHistory } from "@codemirror/commands";
 import {
+  bindAnnotation,
   bindEditor,
-  collabEditorExtension,
+  isLocalUpdate,
   notePresyncSave,
+  type BindOptions,
   type EditorBinding,
   type TextSource,
 } from "./editor-binding";
@@ -110,17 +114,17 @@ function countLocalUpdates(doc: Y.Doc) {
 const views: EditorView[] = [];
 const bindings: EditorBinding[] = [];
 
-function mkView(doc: string, extra: import("@codemirror/state").Extension = []) {
+function mkView(doc: string, extra: import("@codemirror/state").Extension[] = [], readOnly = false) {
   const view = new EditorView({
-    state: EditorState.create({ doc, extensions: [collabEditorExtension(), extra] }),
+    state: EditorState.create({ doc, extensions: [...editorExtensions({ readOnly }), ...extra] }),
     parent: document.body,
   });
   views.push(view);
   return view;
 }
 
-function bound(view: EditorView, source: TextSource) {
-  const b = bindEditor(view, source);
+function bound(view: EditorView, source: TextSource, options?: BindOptions) {
+  const b = bindEditor(view, source, options);
   bindings.push(b);
   return b;
 }
@@ -338,12 +342,11 @@ describe("editor binding", () => {
     const doc = makeDoc("Hello");
     const src = new FakeSource(doc.getText("t"));
     let count = 0;
-    const view = mkView(
-      "Hello",
+    const view = mkView("Hello", [
       EditorView.updateListener.of((u) => {
         count += u.transactions.length;
       }),
-    );
+    ]);
     bound(view, src);
     type(view, 5, "!");
     const before = count;
@@ -467,37 +470,69 @@ describe("editor binding", () => {
     const docA = makeDoc("Hello");
     const docB = cloneDoc(docA);
     const net = new Net(docA, docB);
-    const view = mkView("Hello", EditorState.readOnly.of(true));
+    const view = mkView("Hello", [], true);
     bound(view, new FakeSource(docA.getText("t")));
     docB.getText("t").insert(5, "!");
     net.flush();
     expect(text(view)).toBe("Hello!");
   });
 
-  it("17. CRLF text stays aligned between the editor and the Y.Text", () => {
-    const initial = "l1\r\nl2\r\nl3\r\nl4";
-    const errors: unknown[][] = [];
-    const orig = console.error;
-    console.error = (...args: unknown[]) => {
-      errors.push(args);
-    };
-    try {
-      const { net, ta, tb, va } = pair(initial);
-      expect(text(va)).toBe(initial);
-      expect(ta.toString()).toBe(initial);
-      type(va, initial.indexOf("l3"), "X");
-      expect(ta.toString()).toBe("l1\r\nl2\r\nXl3\r\nl4");
-      expect(text(va)).toBe(ta.toString());
-      net.flush();
-      tb.insert(tb.length, "\r\nnew");
-      net.flush();
-      expect(text(va)).toBe("l1\r\nl2\r\nXl3\r\nl4\r\nnew");
-      expect(ta.toString()).toBe(text(va));
-      expect(tb.toString()).toBe(text(va));
-    } finally {
-      console.error = orig;
-    }
-    expect(errors).toEqual([]);
+  it("17. a pasted CRLF reaches the Y.Text as a plain line break", () => {
+    const { ta, va } = pair("ab");
+    va.dispatch({ changes: { from: 1, insert: "x\r\ny" }, userEvent: "input.paste" });
+    expect(ta.toString()).toBe("ax\nyb");
+    expect(text(va)).toBe("ax\nyb");
+  });
+
+  it("17b. a Y.Text holding CR or CRLF is rewritten on bind and when it arrives (D-026)", async () => {
+    const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+    const src = new FakeSource(makeDoc("a\r\nb\rc").getText("t"), false);
+    const view = mkView("a");
+    const onError = vi.fn();
+    bound(view, src, { onError });
+    src.isSynced = true;
+    src.fireSync();
+    expect(src.ytext.toString()).toBe("a\nb\nc");
+    expect(text(view)).toBe("a\nb\nc");
+    expect(onError).not.toHaveBeenCalled();
+
+    const other = cloneDoc(src.ytext.doc!);
+    const net = new Net(src.ytext.doc!, other);
+    other.getText("t").insert(other.getText("t").length, "x\r\ny");
+    net.flush();
+    await sleep(1200);
+    expect(src.ytext.toString()).toBe("a\nb\ncx\ny");
+    expect(text(view)).toBe("a\nb\ncx\ny");
+    expect(onError).not.toHaveBeenCalled();
+  });
+
+  it("17c. two docs normalising the same CRLF concurrently end equal, with no doubled break (D-026)", async () => {
+    const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+    const docA = makeDoc("a");
+    const docB = cloneDoc(docA);
+    const net = new Net(docA, docB);
+    const va = mkView("a");
+    const vb = mkView("a");
+    const onError = vi.fn();
+    bound(va, new FakeSource(docA.getText("t")), { onError });
+    bound(vb, new FakeSource(docB.getText("t")), { onError });
+    // A third doc brings the CRLF to both at once.
+    const doc3 = cloneDoc(docA);
+    doc3.getText("t").insert(1, "\r\nb");
+    const u = Y.encodeStateAsUpdate(doc3);
+    Y.applyUpdate(docA, u, REMOTE);
+    Y.applyUpdate(docB, u, REMOTE);
+    await sleep(50);
+    net.flush();
+    await sleep(50);
+    net.flush();
+    await sleep(1200);
+    net.flush();
+    expect(docA.getText("t").toString()).toBe("a\nb");
+    expect(docB.getText("t").toString()).toBe("a\nb");
+    expect(text(va)).toBe("a\nb");
+    expect(text(vb)).toBe("a\nb");
+    expect(onError).not.toHaveBeenCalled();
   });
 
   it("18. pre-sync typing undone after a save: the reverted text wins (D-012)", () => {
@@ -588,5 +623,418 @@ describe("editor binding", () => {
       binding.destroy();
       view.destroy();
     }
+  }, 60_000);
+
+  describe("robustness (D-016)", () => {
+    const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+    const throwingField = (when: (tr: Transaction) => boolean) =>
+      StateField.define<null>({
+        create: () => null,
+        update(v, tr) {
+          if (when(tr)) throw new Error("boom");
+          return v;
+        },
+      });
+    const changeCount = (tr: Transaction) => {
+      let n = 0;
+      tr.changes.iterChanges(() => {
+        n++;
+      });
+      return n;
+    };
+    const quiet = () => vi.spyOn(console, "error").mockImplementation(() => {});
+
+    it("a. a two-hunk rebind that throws falls back to one full replace and ends bound", () => {
+      const spy = quiet();
+      try {
+        const field = throwingField((tr) => tr.annotation(bindAnnotation) === true && changeCount(tr) > 1);
+        const src = new FakeSource(makeDoc("AAA mid BBB").getText("t"));
+        const view = mkView("AAA mid BBB", [field]);
+        const onError = vi.fn();
+        bound(view, src, { onError });
+        const newDoc = makeDoc("AXA mid BXB");
+        src.ytext = newDoc.getText("t");
+        src.fireSync();
+        expect(text(view)).toBe("AXA mid BXB");
+        expect(onError).not.toHaveBeenCalled();
+        type(view, 11, "!");
+        expect(newDoc.getText("t").toString()).toBe("AXA mid BXB!");
+      } finally {
+        spy.mockRestore();
+      }
+    });
+
+    it("b. a field that throws on every bind transaction fails the binding", () => {
+      const spy = quiet();
+      try {
+        const field = throwingField((tr) => tr.annotation(bindAnnotation) === true);
+        const view = mkView("Hello", [field]);
+        const onError = vi.fn();
+        bound(view, new FakeSource(makeDoc("World").getText("t")), { onError });
+        expect(onError).toHaveBeenCalledTimes(1);
+        expect(view.state.readOnly).toBe(true);
+        expect(view.state.facet(EditorView.editable)).toBe(false);
+      } finally {
+        spy.mockRestore();
+      }
+    });
+
+    it("c. a single throw while applying a remote change is repaired by one rebind", async () => {
+      const spy = quiet();
+      try {
+        let armed = false;
+        const field = throwingField((tr) => {
+          if (armed && tr.annotation(ySyncAnnotation) !== undefined) {
+            armed = false;
+            return true;
+          }
+          return false;
+        });
+        const docA = makeDoc("Hello");
+        const docB = cloneDoc(docA);
+        const net = new Net(docA, docB);
+        const view = mkView("Hello", [field]);
+        const onError = vi.fn();
+        bound(view, new FakeSource(docA.getText("t")), { onError });
+        armed = true;
+        docB.getText("t").insert(0, "R");
+        try {
+          net.flush();
+        } catch {
+          // Yjs rethrows the observer's error.
+        }
+        await sleep(1100);
+        expect(text(view)).toBe(docA.getText("t").toString());
+        expect(text(view)).toBe("RHello");
+        type(view, 6, "!");
+        expect(docA.getText("t").toString()).toBe("RHello!");
+        expect(onError).not.toHaveBeenCalled();
+      } finally {
+        spy.mockRestore();
+      }
+    });
+
+    it("d. a field that throws on every remote change fails the second divergence", async () => {
+      const spy = quiet();
+      try {
+        const field = throwingField((tr) => tr.annotation(ySyncAnnotation) !== undefined);
+        const docA = makeDoc("Hello");
+        const docB = cloneDoc(docA);
+        const net = new Net(docA, docB);
+        const view = mkView("Hello", [field]);
+        const onError = vi.fn();
+        bound(view, new FakeSource(docA.getText("t")), { onError });
+        for (const ch of ["1", "2"]) {
+          docB.getText("t").insert(0, ch);
+          try {
+            net.flush();
+          } catch {
+            // Yjs rethrows the observer's error.
+          }
+          await sleep(1100);
+        }
+        expect(onError).toHaveBeenCalledTimes(1);
+        expect(view.state.readOnly).toBe(true);
+      } finally {
+        spy.mockRestore();
+      }
+    });
+  });
+
+  describe("review fixes round 2 (D-023, D-025)", () => {
+    const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+    const throwingField = (when: (tr: Transaction) => boolean) =>
+      StateField.define<null>({
+        create: () => null,
+        update(v, tr) {
+          if (when(tr)) throw new Error("boom");
+          return v;
+        },
+      });
+    const quiet = () => vi.spyOn(console, "error").mockImplementation(() => {});
+    const changeCount = (tr: Transaction) => {
+      let n = 0;
+      tr.changes.iterChanges(() => {
+        n++;
+      });
+      return n;
+    };
+
+    it("D-023a. after fail() undo does not touch the Y.Text and no observer is left", async () => {
+      const spy = quiet();
+      try {
+        const field = throwingField((tr) => tr.annotation(ySyncAnnotation) !== undefined);
+        const docA = makeDoc("Hello");
+        const docB = cloneDoc(docA);
+        const net = new Net(docA, docB);
+        const ytA = docA.getText("t");
+        const view = mkView("Hello", [field]);
+        const onError = vi.fn();
+        bound(view, new FakeSource(ytA), { onError });
+        type(view, 5, "!");
+        for (const ch of ["1", "2"]) {
+          docB.getText("t").insert(0, ch);
+          try {
+            net.flush();
+          } catch {
+            // Yjs rethrows the observer's error.
+          }
+          await sleep(1100);
+        }
+        expect(onError).toHaveBeenCalledTimes(1);
+        const before = ytA.toString();
+        undo(view);
+        expect(ytA.toString()).toBe(before);
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        expect((ytA as any)._eH.l.length).toBe(0);
+      } finally {
+        spy.mockRestore();
+      }
+    });
+
+    function presyncAmbiguous(extra: import("@codemirror/state").Extension[], onUnmerged = vi.fn()) {
+      const doc = makeDoc("AAA mid BBB!");
+      const yt = doc.getText("t");
+      const src = new FakeSource(yt, false);
+      const view = mkView("AAA mid BBB", extra);
+      const onError = vi.fn();
+      bound(view, src, { onUnmerged, onError });
+      type(view, 0, "x");
+      notePresyncSave(view, text(view));
+      type(view, 1, "y");
+      const mine = text(view);
+      src.isSynced = true;
+      src.fireSync();
+      return { view, yt, onUnmerged, onError, mine };
+    }
+
+    it("D-025a. a throwing multi-range step 2 retries as the server's text and reports the typing", () => {
+      const spy = quiet();
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+      try {
+        const field = throwingField((tr) => tr.annotation(bindAnnotation) === true && changeCount(tr) > 1);
+        const { view, yt, onUnmerged, onError, mine } = presyncAmbiguous([field]);
+        expect(text(view)).toBe("AAA mid BBB!");
+        expect(yt.toString()).toBe("AAA mid BBB!");
+        expect(onUnmerged).toHaveBeenCalledTimes(1);
+        expect(onUnmerged).toHaveBeenCalledWith(mine);
+        expect(onError).not.toHaveBeenCalled();
+      } finally {
+        spy.mockRestore();
+        warn.mockRestore();
+      }
+    });
+
+    it("D-025b. a field throwing on every bind transaction reports the error and the typing", () => {
+      const spy = quiet();
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+      try {
+        const field = throwingField((tr) => tr.annotation(bindAnnotation) === true);
+        const { onUnmerged, onError, mine } = presyncAmbiguous([field]);
+        expect(onError).toHaveBeenCalledTimes(1);
+        expect(onUnmerged).toHaveBeenCalledTimes(1);
+        expect(onUnmerged).toHaveBeenCalledWith(mine);
+      } finally {
+        spy.mockRestore();
+        warn.mockRestore();
+      }
+    });
+
+    it("D-025c. a crashed ySync is repaired by a rebind and the lost keystroke is offered", async () => {
+      const spy = quiet();
+      try {
+        const doc = makeDoc("Hello");
+        const yt = doc.getText("t");
+        const view = mkView("Hello");
+        const onUnmerged = vi.fn();
+        const onError = vi.fn();
+        bound(view, new FakeSource(yt), { onUnmerged, onError });
+        vi.spyOn(yt, "insert").mockImplementationOnce(() => {
+          throw new Error("ySync crashed");
+        });
+        type(view, 5, "!");
+        expect(text(view)).toBe("Hello!");
+        expect(yt.toString()).toBe("Hello");
+        await sleep(1200);
+        expect(text(view)).toBe(yt.toString());
+        expect(onUnmerged).toHaveBeenCalledTimes(1);
+        expect(onUnmerged).toHaveBeenCalledWith("Hello!");
+        expect(onError).not.toHaveBeenCalled();
+      } finally {
+        spy.mockRestore();
+      }
+    });
+  });
+
+  describe("pre-sync exact-base rule (D-019)", () => {
+    function run(opts: {
+      initial: string;
+      edits: (view: EditorView) => void;
+      server: string;
+    }) {
+      const doc = makeDoc(opts.server);
+      const yt = doc.getText("t");
+      const src = new FakeSource(yt, false);
+      const view = mkView(opts.initial);
+      const onUnmerged = vi.fn();
+      bound(view, src, { onUnmerged });
+      opts.edits(view);
+      src.isSynced = true;
+      src.fireSync();
+      return { view, yt, onUnmerged };
+    }
+
+    it("1. saved snapshot, none equals the server: the server wins and the typing is reported", () => {
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+      try {
+        const { view, yt, onUnmerged } = run({
+          initial: "",
+          edits: (v) => {
+            type(v, 0, "hello world");
+            notePresyncSave(v, "hello world");
+          },
+          server: "world",
+        });
+        expect(text(view)).toBe("world");
+        expect(yt.toString()).toBe("world");
+        expect(onUnmerged).toHaveBeenCalledTimes(1);
+        expect(onUnmerged).toHaveBeenCalledWith("hello world");
+      } finally {
+        warn.mockRestore();
+      }
+    });
+
+    it("2. the server contains the typing but the text still differs: reported (D-023)", () => {
+      const { view, yt, onUnmerged } = run({
+        initial: "",
+        edits: (v) => {
+          type(v, 0, "hello world");
+          notePresyncSave(v, "hello world");
+        },
+        server: "hello world!",
+      });
+      expect(text(view)).toBe("hello world!");
+      expect(yt.toString()).toBe("hello world!");
+      expect(onUnmerged).toHaveBeenCalledTimes(1);
+      expect(onUnmerged).toHaveBeenCalledWith("hello world");
+    });
+
+    it("2b. a pre-sync deletion the server never saw is reported (D-023)", () => {
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+      try {
+        const { view, yt, onUnmerged } = run({
+          initial: "alpha beta gamma",
+          edits: (v) => {
+            v.dispatch({ changes: { from: 10, to: 16 }, userEvent: "delete.backward" });
+            notePresyncSave(v, "alpha beta");
+          },
+          server: "alpha beta gamma delta",
+        });
+        expect(text(view)).toBe("alpha beta gamma delta");
+        expect(yt.toString()).toBe("alpha beta gamma delta");
+        expect(onUnmerged).toHaveBeenCalledTimes(1);
+        expect(onUnmerged).toHaveBeenCalledWith("alpha beta");
+      } finally {
+        warn.mockRestore();
+      }
+    });
+
+    it("3. the server equals the saved snapshot: only the later typing is written", () => {
+      const { view, yt, onUnmerged } = run({
+        initial: "Title\n",
+        edits: (v) => {
+          type(v, 6, "para one\n");
+          notePresyncSave(v, text(v));
+          type(v, text(v).length, "para two\n");
+        },
+        server: "Title\npara one\n",
+      });
+      expect(text(view)).toBe("Title\npara one\npara two\n");
+      expect(yt.toString()).toBe("Title\npara one\npara two\n");
+      expect(onUnmerged).not.toHaveBeenCalled();
+    });
+
+    it("4. the server equals the saved snapshot and nothing followed", () => {
+      const { view, yt } = run({
+        initial: "ab",
+        edits: (v) => {
+          type(v, 2, "c");
+          notePresyncSave(v, "abc");
+        },
+        server: "abc",
+      });
+      expect(text(view)).toBe("abc");
+      expect(yt.toString()).toBe("abc");
+    });
+
+    it("5. no save: a 3-way rebase onto the server's change", () => {
+      const { view, yt } = run({
+        initial: "Hello world",
+        edits: (v) => type(v, 11, "!"),
+        server: "> Hello world",
+      });
+      expect(text(view)).toBe("> Hello world!");
+      expect(yt.toString()).toBe("> Hello world!");
+    });
+  });
+
+  it("M2. isLocalUpdate tells remote and bind changes from typing", () => {
+    const kinds: boolean[] = [];
+    const docA = makeDoc("Hello");
+    const docB = cloneDoc(docA);
+    const net = new Net(docA, docB);
+    const src = new FakeSource(docA.getText("t"), false);
+    const view = mkView("Hello", [
+      EditorView.updateListener.of((u) => {
+        if (u.docChanged) kinds.push(isLocalUpdate(u));
+      }),
+    ]);
+    bound(view, src);
+    src.isSynced = true;
+    src.fireSync();
+    kinds.length = 0;
+    docB.getText("t").insert(5, "!");
+    net.flush();
+    expect(kinds).toEqual([false]);
+    kinds.length = 0;
+    src.ytext = makeDoc("Other").getText("t");
+    src.fireSync();
+    expect(kinds).toEqual([false]);
+    kinds.length = 0;
+    type(view, 5, "x");
+    expect(kinds).toEqual([true]);
+  });
+
+  it("M3. a paste is its own undo step", () => {
+    const { va } = pair("");
+    type(va, 0, "a");
+    type(va, 1, "b");
+    va.dispatch({ changes: { from: 2, insert: "XYZ" }, userEvent: "input.paste" });
+    expect(text(va)).toBe("abXYZ");
+    undo(va);
+    expect(text(va)).toBe("ab");
+  });
+  it("D-022. undo after a remote change is a local update; the remote one is not", () => {
+    const kinds: boolean[] = [];
+    const docA = makeDoc("Hello");
+    const docB = cloneDoc(docA);
+    const net = new Net(docA, docB);
+    const view = mkView("Hello", [
+      EditorView.updateListener.of((u) => {
+        if (u.docChanged) kinds.push(isLocalUpdate(u));
+      }),
+    ]);
+    bound(view, new FakeSource(docA.getText("t")));
+    docB.getText("t").insert(0, "R");
+    net.flush();
+    type(view, 6, "!");
+    kinds.length = 0;
+    undo(view);
+    expect(text(view)).toBe("RHello");
+    expect(kinds).toEqual([true]);
+    kinds.length = 0;
+    docB.getText("t").insert(0, "S");
+    net.flush();
+    expect(kinds).toEqual([false]);
   });
 });

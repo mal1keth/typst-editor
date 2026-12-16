@@ -20,6 +20,7 @@ import { pdfFileName } from "@/lib/fileName";
 import { useTypstCompiler, exportPdf, TYPST_VERSION } from "@/hooks/useTypstCompiler";
 import { api } from "@/lib/api";
 import { perf } from "@/lib/perf";
+import { normalizeLineEndings } from "@/lib/lineEndings";
 import {
   setupCollaboration,
   collaborationSaves,
@@ -118,6 +119,11 @@ export function EditorLayout({
   // The file whose offline edits, restored on reconnect, replaced a newer
   // version (kept in History); null if none.
   const [restoredOverPath, setRestoredOverPath] = useState<string | null>(null);
+  // The editor's binding failed and the editor was made read-only.
+  const [syncLost, setSyncLost] = useState(false);
+  // This tab's text when its pre-connect edits could not be merged; null if none.
+  const [unmergedText, setUnmergedText] = useState<string | null>(null);
+  const handleSyncLost = useCallback(() => setSyncLost(true), []);
   const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const collabRef = useRef<CollabState | null>(null);
   // The mounted editor's handle (tells it about HTTP saves of its text).
@@ -169,6 +175,11 @@ export function EditorLayout({
     return content || "";
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeFilePath, editorResetKey]);
+
+  // A remounted editor is bound afresh, so a lost-sync notice no longer applies.
+  useEffect(() => {
+    setSyncLost(false);
+  }, [editorResetKey]);
 
   const { error, compiling, diagnostics, clearDiagnostics, pages, artifactContent, renderer, triggerCompile } =
     useTypstCompiler(
@@ -273,6 +284,11 @@ export function EditorLayout({
   // it, anonymous viewers wouldn't see live edits and write-link users
   // couldn't push their changes upstream.
   useEffect(() => {
+    // With no active file there is nothing to be notified about.
+    if (!activeFilePath) {
+      setSyncLost(false);
+      setUnmergedText(null);
+    }
     // Templates are read once over HTTP; they never open a websocket.
     if (!activeFilePath || !currentProject || templateSlug) return;
 
@@ -280,6 +296,8 @@ export function EditorLayout({
     flushSave();
     setDocTooLarge(null);
     setRestoredOverPath(null);
+    setSyncLost(false);
+    setUnmergedText(null);
 
     if (collabRef.current) {
       // Unsaved edits keep saving in the background.
@@ -343,9 +361,9 @@ export function EditorLayout({
   }, [projectId, activeFilePath, shareToken, templateSlug]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const handleChange = useCallback(
-    (content: string) => {
+    (content: string, local: boolean) => {
       contentRef.current = content;
-      typingUntilRef.current = Date.now() + 300;
+      if (local) typingUntilRef.current = Date.now() + 300;
 
       if (compileMode === 'live') {
         triggerCompile();
@@ -378,7 +396,7 @@ export function EditorLayout({
       // now holds other writers' edits, but the Yjs save is still the only
       // writer while collaborating. It saves over HTTP before the first sync,
       // if the socket never syncs, and after a 1008 or 1009 close.
-      if (!readOnly && !shareToken) {
+      if (local && !readOnly && !shareToken) {
         if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
         saveTimerRef.current = setTimeout(() => {
           if (activeFilePath) {
@@ -434,7 +452,8 @@ export function EditorLayout({
       if (!currentProject) return;
       try {
         const data = await api.files.get(currentProject.id, path);
-        savedContentRef.current.set(path, data.content);
+        const text = normalizeLineEndings(data.content);
+        savedContentRef.current.set(path, text);
         setModifiedFiles((prev) => {
           if (!prev.has(path)) return prev;
           const next = new Set(prev);
@@ -443,8 +462,8 @@ export function EditorLayout({
         });
         // If it's the active file, update content and force editor remount
         if (path === activeFilePath) {
-          setActiveFileContent(data.content);
-          contentRef.current = data.content;
+          setActiveFileContent(text);
+          contentRef.current = text;
           setEditorResetKey((k) => k + 1);
         }
       } catch {
@@ -620,6 +639,50 @@ export function EditorLayout({
           <button
             type="button"
             onClick={() => setRestoredOverPath(null)}
+            className="rounded-control font-medium text-accent underline underline-offset-2"
+          >
+            Dismiss
+          </button>
+        </Notice>
+      )}
+      {syncLost && (
+        <Notice tone="warning" className={noticeBar}>
+          This editor lost sync with your collaborators and was made read-only. Reload the page to keep editing.{" "}
+          <button
+            type="button"
+            onClick={() => window.location.reload()}
+            className="rounded-control font-medium text-accent underline underline-offset-2"
+          >
+            Reload
+          </button>
+        </Notice>
+      )}
+      {unmergedText !== null && (
+        <Notice tone="warning" className={noticeBar}>
+          Some of your edits could not be merged with the shared version, so the shared version was kept.{" "}
+          <button
+            type="button"
+            onClick={() => {
+              const base = (activeFilePath ?? "file").split("/").pop() ?? "file";
+              const dot = base.lastIndexOf(".");
+              const stem = dot > 0 ? base.slice(0, dot) : base;
+              const ext = dot > 0 ? base.slice(dot) : "";
+              const url = URL.createObjectURL(new Blob([unmergedText], { type: "text/plain" }));
+              const a = document.createElement("a");
+              a.href = url;
+              a.download = `${stem}-yours${ext}`;
+              document.body.appendChild(a);
+              a.click();
+              a.remove();
+              setTimeout(() => URL.revokeObjectURL(url), 0);
+            }}
+            className="rounded-control font-medium text-accent underline underline-offset-2"
+          >
+            Download your version
+          </button>{" "}
+          <button
+            type="button"
+            onClick={() => setUnmergedText(null)}
             className="rounded-control font-medium text-accent underline underline-offset-2"
           >
             Dismiss
@@ -819,6 +882,8 @@ export function EditorLayout({
                     key={`${activeFilePath}:${editorResetKey}`}
                     initialContent={editorInitialContent}
                     onChange={handleChange}
+                    onSyncLost={handleSyncLost}
+                    onUnmergedEdits={setUnmergedText}
                     readOnly={readOnly}
                     collab={
                       collabEntry && collabEntry.projectId === projectId && collabEntry.path === activeFilePath

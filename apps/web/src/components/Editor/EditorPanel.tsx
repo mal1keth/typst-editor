@@ -1,11 +1,9 @@
 import { useRef, useEffect, memo, type RefObject } from "react";
 import { EditorState } from "@codemirror/state";
-import { EditorView, keymap, lineNumbers, highlightActiveLine, highlightActiveLineGutter } from "@codemirror/view";
-import { defaultKeymap, indentWithTab } from "@codemirror/commands";
-import { bracketMatching, indentOnInput } from "@codemirror/language";
-import { bindEditor, collabEditorExtension, notePresyncSave, type EditorBinding } from "@/lib/collaboration/editor-binding";
+import { EditorView } from "@codemirror/view";
+import { bindEditor, isLocalUpdate, notePresyncSave, type EditorBinding } from "@/lib/collaboration/editor-binding";
 import { textSource, type CollabState } from "@/lib/collaboration/yjs-setup";
-import { paperTheme, paperHighlight, typstLanguage } from "./editorTheme";
+import { editorExtensions } from "./editorExtensions";
 
 export interface EditorHandle {
   /** The editor's text was just sent in an HTTP save before the collaboration's first sync. */
@@ -14,7 +12,11 @@ export interface EditorHandle {
 
 interface EditorPanelProps {
   initialContent: string;
-  onChange: (content: string) => void;
+  onChange: (content: string, local: boolean) => void;
+  /** The binding failed and the editor was made read-only. */
+  onSyncLost?: () => void;
+  /** Edits made before connecting could not be merged; the text is this tab's version. */
+  onUnmergedEdits?: (text: string) => void;
   readOnly?: boolean;
   collab?: CollabState | null;
   handleRef?: RefObject<EditorHandle | null>;
@@ -25,52 +27,28 @@ interface EditorPanelProps {
 // when initialContent, onChange identity or collab changes. Since onChange uses the
 // onChangeRef pattern, it stays stable — so the editor is fully isolated
 // from compilation/preview updates.
-export const EditorPanel = memo(function EditorPanel({ initialContent, onChange, readOnly = false, collab, handleRef }: EditorPanelProps) {
+export const EditorPanel = memo(function EditorPanel({ initialContent, onChange, onSyncLost, onUnmergedEdits, readOnly = false, collab, handleRef }: EditorPanelProps) {
   const containerRef = useRef<HTMLDivElement>(null);
   const viewRef = useRef<EditorView | null>(null);
   const bindingRef = useRef<EditorBinding | null>(null);
   const onChangeRef = useRef(onChange);
   onChangeRef.current = onChange;
+  const onSyncLostRef = useRef(onSyncLost);
+  onSyncLostRef.current = onSyncLost;
+  const onUnmergedRef = useRef(onUnmergedEdits);
+  onUnmergedRef.current = onUnmergedEdits;
 
   useEffect(() => {
     if (!containerRef.current) return;
 
-    const updateListener = EditorView.updateListener.of((update) => {
-      if (update.docChanged) {
-        onChangeRef.current(update.state.doc.toString());
-      }
-    });
-
     const state = EditorState.create({
       doc: initialContent,
-      extensions: [
-        lineNumbers(),
-        highlightActiveLine(),
-        highlightActiveLineGutter(),
-        bracketMatching(),
-        indentOnInput(),
-        paperTheme,
-        paperHighlight,
-        typstLanguage(),
-        collabEditorExtension(),
-        keymap.of([...defaultKeymap, indentWithTab]),
-        updateListener,
-        EditorState.readOnly.of(readOnly),
-        EditorView.editable.of(!readOnly),
-        // Named, and reachable with Tab even when read-only (not editable).
-        EditorView.contentAttributes.of({ "aria-label": "Code", tabindex: "0" }),
-        EditorView.theme({
-          "&": { height: "100%" },
-          ".cm-scroller": { overflow: "auto" },
-          // CodeMirror's own dotted focus outline is clipped by the panel;
-          // draw the app's focus ring inside the pane instead.
-          "&.cm-focused": { outline: "none" },
-          "&:has(.cm-content:focus-visible)": {
-            outline: "2px solid var(--accent)",
-            outlineOffset: "-2px",
-          },
-        }),
-      ],
+      extensions: editorExtensions({
+        readOnly,
+        onUpdate: (u) => {
+          if (u.docChanged) onChangeRef.current(u.state.doc.toString(), isLocalUpdate(u));
+        },
+      }),
     });
 
     const view = new EditorView({
@@ -99,7 +77,10 @@ export const EditorPanel = memo(function EditorPanel({ initialContent, onChange,
   useEffect(() => {
     const view = viewRef.current;
     if (!view || !collab) return;
-    const binding = bindEditor(view, textSource(collab));
+    const binding = bindEditor(view, textSource(collab), {
+      onError: () => onSyncLostRef.current?.(),
+      onUnmerged: (text) => onUnmergedRef.current?.(text),
+    });
     bindingRef.current = binding;
     return () => {
       binding.destroy();
