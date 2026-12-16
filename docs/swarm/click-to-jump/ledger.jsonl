@@ -24,3 +24,4 @@
 {"leaf": "W-3", "attempt": 1, "model": "sonnet", "status": "blocked", "wave": "W2", "note": "second block: D-025 S-not-overlapping-P; planner wrote D-031"}
 {"leaf": "W-3", "attempt": 1, "model": "sonnet", "status": "done", "tokens": 28072, "wave": "W2", "note": "after D-030 and D-031 answers; 13/13 verified"}
 {"leaf": "W-6", "attempt": 1, "model": "sonnet", "status": "done", "tokens": 26079, "wave": "W3", "note": "fetch also in the server stage (safe; maybe unneeded)"}
+{"leaf": "W-4", "attempt": 1, "model": "sonnet", "status": "done", "tokens": 40396, "wave": "W3"}
