@@ -1,7 +1,21 @@
 import path from "node:path";
 import { defineConfig } from "vitest/config";
+import wasm from "vite-plugin-wasm";
 
 export default defineConfig({
-  resolve: { alias: { "@": path.resolve(__dirname, "./src") } },
-  test: { environment: "node", include: ["src/**/*.test.ts"] },
+  plugins: [wasm()],
+  resolve: {
+    alias: {
+      "@": path.resolve(__dirname, "./src"),
+      "typst-syntax-wasm": path.resolve(
+        __dirname,
+        "node_modules/codemirror-lang-typst/wasm/typst_syntax.js",
+      ),
+    },
+  },
+  test: {
+    environment: "node",
+    include: ["src/**/*.test.ts"],
+    server: { deps: { inline: ["codemirror-lang-typst"] } },
+  },
 });

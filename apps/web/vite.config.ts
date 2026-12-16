@@ -17,6 +17,10 @@ export default defineConfig({
   resolve: {
     alias: {
       "@": path.resolve(__dirname, "./src"),
+      "typst-syntax-wasm": path.resolve(
+        __dirname,
+        "node_modules/codemirror-lang-typst/wasm/typst_syntax.js",
+      ),
     },
   },
   optimizeDeps: {
