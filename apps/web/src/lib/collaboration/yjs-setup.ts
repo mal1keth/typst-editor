@@ -1,13 +1,31 @@
 import * as Y from "yjs";
 import type { ChangeSet } from "@codemirror/state";
 import { perf } from "@/lib/perf";
+import {
+  controls,
+  installUnloadGuard,
+  register,
+  takeDraining,
+  unregisterLive,
+  type CollabState,
+  type PresenceUser,
+  type SaveWaiter,
+  type Ui,
+} from "./registry";
+import { decodeServerMessage, encodeUpdate, frameSize, socketQuery } from "./wire";
+import { randomId, replaceText } from "./text";
 
-/**
- * The collaboration protocol this client speaks, sent as `?v=` on the socket
- * URL. Must match YJS_PROTOCOL_VERSION in apps/server/src/ws/yjs-server.ts;
- * the server closes a socket with any other version with 1008.
- */
-const PROTOCOL_VERSION = "2";
+export {
+  anyUnsavedChanges,
+  collaborationSaves,
+  discardCollaborations,
+  flushCollaboration,
+  hasUnsavedChanges,
+  releaseCollaboration,
+  whenProjectSaved,
+  whenSaved,
+} from "./registry";
+export type { CollabState, PresenceUser } from "./registry";
 
 /**
  * Delay before the first reconnect after a close. Doubled after each close
@@ -35,209 +53,6 @@ const RESTORE_SEND_POLL_MS = 250;
 // A half-open connection never drains its buffer, so stop waiting for it.
 const RESTORE_UPLOAD_MAX_MS = 60_000;
 
-export interface PresenceUser {
-  userId: string;
-  displayName: string;
-  avatarUrl: string | null;
-  anonymous?: boolean;
-}
-
-export interface CollabState {
-  /**
-   * The document and its text. Both are replaced when the server's copy was
-   * rebuilt (after a restart, or after it dropped an idle document), so read
-   * them from this object when needed rather than keeping them.
-   */
-  doc: Y.Doc;
-  ytext: Y.Text;
-  ws: WebSocket | null;
-  connected: boolean;
-  peerCount: number;
-  destroy: () => void;
-}
-
-/** What the functions below reach inside a collaboration. */
-interface Controls {
-  /** Called by applyLocalChange after it changed the text. */
-  localChange(): void;
-  saves(): boolean;
-  flush(): void;
-  whenSaved(timeoutMs: number): Promise<boolean>;
-  /** Unsaved local changes that a destroy would lose. */
-  unsaved(): boolean;
-  /** Unsaved changes, whether or not the server already holds them. */
-  needsSave(): boolean;
-  projectId: string;
-  filePath: string;
-  /** Increments and returns the drain generation. */
-  nextDrainGen(): number;
-  drainGen(): number;
-  isDestroyed(): boolean;
-  /** Turns every UI callback into a no-op (the collaboration keeps running). */
-  detach(): void;
-  /** Installs new UI callbacks on a draining collaboration. */
-  attach(newUi: Ui, initialContent: string): void;
-  /** `${projectId}\n${filePath}\n${shareToken ?? ""}` */
-  key: string;
-}
-
-/** The UI callbacks of one collaboration, swapped on detach and attach. */
-interface Ui {
-  onRemoteUpdate: (content: string) => void;
-  onConnectionChange: (connected: boolean, peerCount: number) => void;
-  onPresenceChange?: (users: PresenceUser[]) => void;
-  onTooLarge?: (reason: string) => void;
-  onReplaced?: (content: string) => void;
-  onRestoredOver?: () => void;
-}
-
-const controls = new WeakMap<CollabState, Controls>();
-// Every collaboration not yet destroyed, attached or draining.
-const live = new Set<CollabState>();
-// Collaborations released with unsaved changes, still trying to save them.
-const draining = new Map<string, CollabState>();
-let unloadGuardInstalled = false;
-
-/** A whenSaved call waiting for the server to save local changes up to `seq`. */
-interface SaveWaiter {
-  seq: number;
-  resolve: (saved: boolean) => void;
-  timer: ReturnType<typeof setTimeout>;
-}
-
-/**
- * Whether the collaboration's Yjs save is the only writer of the file from
- * this tab, so the tab must not also save it over HTTP: from the first sync
- * until the collaboration stops for good (closed with 1008 or 1009, or
- * destroyed). A transient drop does not hand writing back to HTTP: the
- * editor's text lacks other writers' edits, so writing it would drop them,
- * and this tab's own edits are restored when it reconnects.
- */
-export function collaborationSaves(state: CollabState | null): boolean {
-  return state !== null && (controls.get(state)?.saves() ?? false);
-}
-
-/**
- * Sends a local change still waiting for the send debounce now, if the
- * socket has synced, is open and no restore awaits its answer. Otherwise the
- * next sync sends it.
- */
-export function flushCollaboration(state: CollabState): void {
-  controls.get(state)?.flush();
-}
-
-/**
- * Sends any pending change, then resolves true once every local change made
- * before the call is on disk (the server acknowledged it); at once if there
- * is none. Resolves false after `timeoutMs`, or if the collaboration stops
- * for good or is destroyed first.
- */
-export function whenSaved(state: CollabState, timeoutMs: number): Promise<boolean> {
-  return controls.get(state)?.whenSaved(timeoutMs) ?? Promise.resolve(false);
-}
-
-/**
- * Whether the collaboration holds changes the server might not have (edits
- * it holds are written by its own save even if the tab goes). False for a
- * tab that cannot write, and once it has stopped or been destroyed. Before
- * the first sync the HTTP save covers an account's edits, while a share-link
- * writer's typing before its first sync is not kept (it would land at the
- * wrong place; design note follow-up 7).
- */
-export function hasUnsavedChanges(state: CollabState): boolean {
-  return controls.get(state)?.unsaved() ?? false;
-}
-
-/**
- * Resolves true once every live collaboration of the project (attached or
- * draining) has had its changes saved; false if one times out.
- */
-export async function whenProjectSaved(projectId: string, timeoutMs: number): Promise<boolean> {
-  const pending = [...live].filter((s) => {
-    const c = controls.get(s);
-    return c?.projectId === projectId && c.needsSave();
-  });
-  const results = await Promise.all(pending.map((s) => whenSaved(s, timeoutMs)));
-  return results.every(Boolean);
-}
-
-/**
- * Destroys live collaborations (attached or draining): all with no
- * arguments, a project's with `projectId`, or one file and anything under it
- * with `path`.
- */
-export function discardCollaborations(projectId?: string, path?: string): void {
-  for (const state of [...live]) {
-    const c = controls.get(state);
-    if (!c) continue;
-    const match =
-      projectId === undefined ||
-      (c.projectId === projectId &&
-        (path === undefined || c.filePath === path || c.filePath.startsWith(path + "/")));
-    if (!match) continue;
-    if (draining.get(c.key) === state) draining.delete(c.key);
-    state.destroy();
-  }
-}
-
-/** Whether any collaboration, attached or draining, has unsaved changes. */
-export function anyUnsavedChanges(): boolean {
-  return [...live].some(hasUnsavedChanges);
-}
-
-// What the editor calls when it leaves a file. Edits made while the
-// socket was down live only in the collaboration, so one with unsaved changes
-// keeps running (detached from the UI) until the server has saved them, or
-// until the same file is opened again and takes it over.
-export function releaseCollaboration(state: CollabState): void {
-  const c = controls.get(state);
-  if (!c || c.isDestroyed() || draining.get(c.key) === state) return;
-  flushCollaboration(state);
-  if (!hasUnsavedChanges(state)) {
-    state.destroy();
-    return;
-  }
-  c.detach();
-  draining.set(c.key, state);
-  void drain(state, c.key, c.nextDrainGen());
-}
-
-// How often the drain loop rechecks for unsaved changes.
-const DRAIN_CHECK_MS = 5000;
-
-async function drain(state: CollabState, key: string, gen: number): Promise<void> {
-  const c = controls.get(state);
-  while (c && gen === c.drainGen()) {
-    await whenSaved(state, DRAIN_CHECK_MS);
-    if (gen !== c.drainGen()) return;
-    if (!hasUnsavedChanges(state)) {
-      if (draining.get(key) === state) draining.delete(key);
-      state.destroy();
-      return;
-    }
-  }
-}
-
-function installUnloadGuard() {
-  if (unloadGuardInstalled) return;
-  if (typeof window === "undefined" || typeof window.addEventListener !== "function") return;
-  unloadGuardInstalled = true;
-  window.addEventListener("beforeunload", (event) => {
-    if (anyUnsavedChanges()) {
-      event.preventDefault();
-      event.returnValue = "";
-    }
-  });
-}
-
-/**
- * A random id (32 hex digits). Not crypto.randomUUID, which is missing on
- * plain-http pages such as the dev server opened by its LAN address.
- */
-function randomId(): string {
-  const bytes = crypto.getRandomValues(new Uint8Array(16));
-  return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
-}
 
 export function setupCollaboration(
   projectId: string,
@@ -277,11 +92,10 @@ export function setupCollaboration(
     onRestoredOver,
   };
   installUnloadGuard();
-  const existing = draining.get(key);
+  const existing = takeDraining(key);
   if (existing) {
     // The same file is open again: take over the collaboration that still
     // holds its unsaved edits instead of starting a second one.
-    draining.delete(key);
     controls.get(existing)!.attach(newUi, initialContent);
     return existing;
   }
@@ -375,11 +189,10 @@ export function setupCollaboration(
         state.ws = null;
       }
       state.doc.destroy();
-      live.delete(state);
+      unregisterLive(state);
       settleSaveWaiters();
     },
   };
-  live.add(state);
 
   /**
    * Sends `update` on `ws`, tagged with the local changes it includes; with
@@ -387,12 +200,11 @@ export function setupCollaboration(
    * carries `ref` (see diskRef) if known. Returns the message's length.
    */
   function sendUpdate(ws: WebSocket, update: Uint8Array, base?: Uint8Array): number {
-    const message = JSON.stringify({
-      type: "update",
-      data: Array.from(update),
+    const message = encodeUpdate({
+      data: update,
       seq: localSeq,
-      ...(base ? { base: Array.from(base) } : {}),
-      ...(base && diskRef !== null ? { ref: diskRef } : {}),
+      base,
+      ref: diskRef ?? undefined,
     });
     ws.send(message);
     if (!base) deliveredSeq = Math.max(deliveredSeq, localSeq);
@@ -462,7 +274,7 @@ export function setupCollaboration(
     waiter.resolve(saved);
   }
 
-  controls.set(state, {
+  register(state, {
     localChange() {
       localSeq++;
       scheduleSend();
@@ -576,10 +388,7 @@ export function setupCollaboration(
   // can grant permission based on the link.
   const wsProtocol = window.location.protocol === "https:" ? "wss:" : "ws:";
   const baseUrl = `${wsProtocol}//${window.location.host}/ws/yjs/${projectId}/${encodeURIComponent(filePath)}`;
-  const query = `v=${PROTOCOL_VERSION}&session=${session}`;
-  const wsUrl = shareToken
-    ? `${baseUrl}?${query}&shareToken=${encodeURIComponent(shareToken)}`
-    : `${baseUrl}?${query}`;
+  const wsUrl = `${baseUrl}?${socketQuery(session, shareToken)}`;
 
   function connect() {
     if (destroyed) return;
@@ -600,10 +409,11 @@ export function setupCollaboration(
       if (destroyed) return;
       const sync = perf?.begin("tp:yjs-sync");
       try {
-        const msg = JSON.parse(event.data);
+        const msg = decodeServerMessage(event.data);
+        if (!msg) return;
 
         if (msg.type === "sync") {
-          const update = new Uint8Array(msg.data);
+          const update = msg.data;
           // A second sync on this socket while a restore awaits its answer:
           // the server refused the restore (its document had moved on).
           const refused = restorePending && ws === syncedWs;
@@ -620,11 +430,11 @@ export function setupCollaboration(
           // This session's changes the server wrote to disk at some point,
           // perhaps acknowledged to a socket that closed first. True whatever
           // the lineage: a rebuilt document is built from the disk.
-          if (typeof msg.savedSeq === "number") {
+          if (msg.savedSeq !== undefined) {
             confirmedSeq = Math.max(confirmedSeq, msg.savedSeq);
           }
-          canWrite = msg.readOnly !== true;
-          const syncLineage: string | null = typeof msg.lineage === "string" ? msg.lineage : null;
+          canWrite = !msg.readOnly;
+          const syncLineage: string | null = msg.lineage;
           const firstSync = !hasSynced;
           // Merge only into the server document this tab last synced with
           // (never into one with no lineage, after the first sync), and not
@@ -645,11 +455,11 @@ export function setupCollaboration(
             // this tab's own, so the editor can take the result.
             if (!firstSync && merged !== before) replacedWith = merged;
           } else {
-            ({ restore, replacedWith } = rebuildFrom(update, msg.missing === true));
+            ({ restore, replacedWith } = rebuildFrom(update, msg.missing));
           }
           // The tab now holds the server's text, whose disk state it knows;
           // a restore keeps the old diskRef, to be judged against.
-          if (!restore) diskRef = typeof msg.diskHash === "string" ? msg.diskHash : null;
+          if (!restore) diskRef = msg.diskHash;
           hasSynced = true;
           lineage = syncLineage;
           syncedWs = ws;
@@ -700,12 +510,12 @@ export function setupCollaboration(
           // The sync is handled, merged or rebuilt from; the span includes
           // the send of what the server lacked.
           if (sync) {
-            sync.end({ bytes: event.data.length, first: !!firstSyncSpan });
+            sync.end({ bytes: frameSize(event.data), first: !!firstSyncSpan });
             firstSyncSpan?.end();
             firstSyncSpan = undefined;
           }
         } else if (msg.type === "update") {
-          const update = new Uint8Array(msg.data);
+          const update = msg.data;
           if (restorePending) {
             // If the restore is refused, the new sync includes this. If it
             // is applied, this came first and added nothing (or the restore
@@ -728,23 +538,23 @@ export function setupCollaboration(
           ui.onRemoteUpdate(state.ytext.toString());
           // It overwrote text this tab had not seen; the server put that
           // text in History.
-          if (msg.replaced === true) ui.onRestoredOver?.();
+          if (msg.replaced) ui.onRestoredOver?.();
         } else if (msg.type === "saved") {
           // The server wrote the document to disk (`diskHash`), with this
           // tab's changes up to msg.seq if it has any.
-          if (typeof msg.lineage === "string" && msg.lineage === lineage) {
-            if (typeof msg.seq === "number") {
+          if (msg.lineage !== null && msg.lineage === lineage) {
+            if (msg.seq !== undefined) {
               confirmedSeq = Math.max(confirmedSeq, msg.seq);
               perf?.mark("tp:yjs-saved", { seq: msg.seq, localSeq });
             }
             // While a restore awaits its answer this tab holds its own
             // text, not what was written.
-            if (!restorePending && typeof msg.diskHash === "string") diskRef = msg.diskHash;
+            if (!restorePending && msg.diskHash !== null) diskRef = msg.diskHash;
             settleSaveWaiters();
           }
         } else if (msg.type === "presence") {
           // Project-level presence: array of connected users
-          const users: PresenceUser[] = msg.users ?? [];
+          const users: PresenceUser[] = msg.users;
           state.peerCount = users.length;
           ui.onConnectionChange(state.connected, users.length);
           ui.onPresenceChange?.(users);
@@ -806,39 +616,6 @@ export function setupCollaboration(
   connect();
 
   return state;
-}
-
-/**
- * Edits `ytext`, whose text is `from`, into `to` with at most one delete and
- * one insert: the common prefix and suffix are kept. Neither boundary splits
- * a UTF-16 surrogate pair, which Yjs would encode as two broken characters.
- */
-function replaceText(ytext: Y.Text, from: string, to: string) {
-  const max = Math.min(from.length, to.length);
-  let start = 0;
-  while (start < max && from.charCodeAt(start) === to.charCodeAt(start)) start++;
-  if (start > 0 && isHighSurrogate(from.charCodeAt(start - 1))) start--;
-  let end = 0;
-  while (
-    end < max - start &&
-    from.charCodeAt(from.length - 1 - end) === to.charCodeAt(to.length - 1 - end)
-  ) {
-    end++;
-  }
-  if (end > 0 && isLowSurrogate(from.charCodeAt(from.length - end))) end--;
-
-  const deleteLen = from.length - start - end;
-  if (deleteLen > 0) ytext.delete(start, deleteLen);
-  const insertText = to.slice(start, to.length - end);
-  if (insertText.length > 0) ytext.insert(start, insertText);
-}
-
-function isHighSurrogate(code: number): boolean {
-  return code >= 0xd800 && code <= 0xdbff;
-}
-
-function isLowSurrogate(code: number): boolean {
-  return code >= 0xdc00 && code <= 0xdfff;
 }
 
 /**

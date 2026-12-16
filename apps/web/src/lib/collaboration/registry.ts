@@ -1,0 +1,214 @@
+import type * as Y from "yjs";
+
+export interface PresenceUser {
+  userId: string;
+  displayName: string;
+  avatarUrl: string | null;
+  anonymous?: boolean;
+}
+
+export interface CollabState {
+  /**
+   * The document and its text. Both are replaced when the server's copy was
+   * rebuilt (after a restart, or after it dropped an idle document), so read
+   * them from this object when needed rather than keeping them.
+   */
+  doc: Y.Doc;
+  ytext: Y.Text;
+  ws: WebSocket | null;
+  connected: boolean;
+  peerCount: number;
+  destroy: () => void;
+}
+
+/** What the functions below reach inside a collaboration. */
+export interface Controls {
+  /** Called by applyLocalChange after it changed the text. */
+  localChange(): void;
+  saves(): boolean;
+  flush(): void;
+  whenSaved(timeoutMs: number): Promise<boolean>;
+  /** Unsaved local changes that a destroy would lose. */
+  unsaved(): boolean;
+  /** Unsaved changes, whether or not the server already holds them. */
+  needsSave(): boolean;
+  projectId: string;
+  filePath: string;
+  /** Increments and returns the drain generation. */
+  nextDrainGen(): number;
+  drainGen(): number;
+  isDestroyed(): boolean;
+  /** Turns every UI callback into a no-op (the collaboration keeps running). */
+  detach(): void;
+  /** Installs new UI callbacks on a draining collaboration. */
+  attach(newUi: Ui, initialContent: string): void;
+  /** `${projectId}\n${filePath}\n${shareToken ?? ""}` */
+  key: string;
+}
+
+/** The UI callbacks of one collaboration, swapped on detach and attach. */
+export interface Ui {
+  onRemoteUpdate: (content: string) => void;
+  onConnectionChange: (connected: boolean, peerCount: number) => void;
+  onPresenceChange?: (users: PresenceUser[]) => void;
+  onTooLarge?: (reason: string) => void;
+  onReplaced?: (content: string) => void;
+  onRestoredOver?: () => void;
+}
+
+export const controls = new WeakMap<CollabState, Controls>();
+// Every collaboration not yet destroyed, attached or draining.
+export const live = new Set<CollabState>();
+// Collaborations released with unsaved changes, still trying to save them.
+export const draining = new Map<string, CollabState>();
+let unloadGuardInstalled = false;
+
+/** A whenSaved call waiting for the server to save local changes up to `seq`. */
+export interface SaveWaiter {
+  seq: number;
+  resolve: (saved: boolean) => void;
+  timer: ReturnType<typeof setTimeout>;
+}
+
+/**
+ * Whether the collaboration's Yjs save is the only writer of the file from
+ * this tab, so the tab must not also save it over HTTP: from the first sync
+ * until the collaboration stops for good (closed with 1008 or 1009, or
+ * destroyed). A transient drop does not hand writing back to HTTP: the
+ * editor's text lacks other writers' edits, so writing it would drop them,
+ * and this tab's own edits are restored when it reconnects.
+ */
+export function collaborationSaves(state: CollabState | null): boolean {
+  return state !== null && (controls.get(state)?.saves() ?? false);
+}
+
+/**
+ * Sends a local change still waiting for the send debounce now, if the
+ * socket has synced, is open and no restore awaits its answer. Otherwise the
+ * next sync sends it.
+ */
+export function flushCollaboration(state: CollabState): void {
+  controls.get(state)?.flush();
+}
+
+/**
+ * Sends any pending change, then resolves true once every local change made
+ * before the call is on disk (the server acknowledged it); at once if there
+ * is none. Resolves false after `timeoutMs`, or if the collaboration stops
+ * for good or is destroyed first.
+ */
+export function whenSaved(state: CollabState, timeoutMs: number): Promise<boolean> {
+  return controls.get(state)?.whenSaved(timeoutMs) ?? Promise.resolve(false);
+}
+
+/**
+ * Whether the collaboration holds changes the server might not have (edits
+ * it holds are written by its own save even if the tab goes). False for a
+ * tab that cannot write, and once it has stopped or been destroyed. Before
+ * the first sync the HTTP save covers an account's edits, while a share-link
+ * writer's typing before its first sync is not kept (it would land at the
+ * wrong place; design note follow-up 7).
+ */
+export function hasUnsavedChanges(state: CollabState): boolean {
+  return controls.get(state)?.unsaved() ?? false;
+}
+
+/**
+ * Resolves true once every live collaboration of the project (attached or
+ * draining) has had its changes saved; false if one times out.
+ */
+export async function whenProjectSaved(projectId: string, timeoutMs: number): Promise<boolean> {
+  const pending = [...live].filter((s) => {
+    const c = controls.get(s);
+    return c?.projectId === projectId && c.needsSave();
+  });
+  const results = await Promise.all(pending.map((s) => whenSaved(s, timeoutMs)));
+  return results.every(Boolean);
+}
+
+/**
+ * Destroys live collaborations (attached or draining): all with no
+ * arguments, a project's with `projectId`, or one file and anything under it
+ * with `path`.
+ */
+export function discardCollaborations(projectId?: string, path?: string): void {
+  for (const state of [...live]) {
+    const c = controls.get(state);
+    if (!c) continue;
+    const match =
+      projectId === undefined ||
+      (c.projectId === projectId &&
+        (path === undefined || c.filePath === path || c.filePath.startsWith(path + "/")));
+    if (!match) continue;
+    if (draining.get(c.key) === state) draining.delete(c.key);
+    state.destroy();
+  }
+}
+
+/** Whether any collaboration, attached or draining, has unsaved changes. */
+export function anyUnsavedChanges(): boolean {
+  return [...live].some(hasUnsavedChanges);
+}
+
+// What the editor calls when it leaves a file. Edits made while the
+// socket was down live only in the collaboration, so one with unsaved changes
+// keeps running (detached from the UI) until the server has saved them, or
+// until the same file is opened again and takes it over.
+export function releaseCollaboration(state: CollabState): void {
+  const c = controls.get(state);
+  if (!c || c.isDestroyed() || draining.get(c.key) === state) return;
+  flushCollaboration(state);
+  if (!hasUnsavedChanges(state)) {
+    state.destroy();
+    return;
+  }
+  c.detach();
+  draining.set(c.key, state);
+  void drain(state, c.key, c.nextDrainGen());
+}
+
+// How often the drain loop rechecks for unsaved changes.
+const DRAIN_CHECK_MS = 5000;
+
+async function drain(state: CollabState, key: string, gen: number): Promise<void> {
+  const c = controls.get(state);
+  while (c && gen === c.drainGen()) {
+    await whenSaved(state, DRAIN_CHECK_MS);
+    if (gen !== c.drainGen()) return;
+    if (!hasUnsavedChanges(state)) {
+      if (draining.get(key) === state) draining.delete(key);
+      state.destroy();
+      return;
+    }
+  }
+}
+
+export function installUnloadGuard() {
+  if (unloadGuardInstalled) return;
+  if (typeof window === "undefined" || typeof window.addEventListener !== "function") return;
+  unloadGuardInstalled = true;
+  window.addEventListener("beforeunload", (event) => {
+    if (anyUnsavedChanges()) {
+      event.preventDefault();
+      event.returnValue = "";
+    }
+  });
+}
+
+/** Starts tracking a new collaboration: its controls, and the live set. */
+export function register(state: CollabState, c: Controls): void {
+  live.add(state);
+  controls.set(state, c);
+}
+
+/** Stops tracking a destroyed collaboration in the live set. */
+export function unregisterLive(state: CollabState): void {
+  live.delete(state);
+}
+
+/** Removes and returns the draining collaboration for `key`, if any. */
+export function takeDraining(key: string): CollabState | undefined {
+  const existing = draining.get(key);
+  if (existing) draining.delete(key);
+  return existing;
+}
