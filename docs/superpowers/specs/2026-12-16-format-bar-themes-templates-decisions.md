@@ -1332,3 +1332,19 @@ Decision:
 - **Fallback.** If equivalence can't be reached, keep whole-document parsing, report why, and leave the timing
   as a follow-up.
 Applies to: Y-03
+
+## D-056: The timing bound applies to the validator
+Clarifies D-055, from Y-03's question.
+Facts: on a 550,000-character document, sliced validation gives identical decisions on 5,678 candidates
+(2,963 of them sliced) and cuts the validator's time per click from about 218 ms to about 3 ms. A whole bold
+click falls from about 299 ms to about 82 ms. The rest is `formatCommands`' own whole-document parse for its
+command context, which is outside this change.
+Decision:
+- **What is asserted.** The timing test asserts the bound on the validator's time per click: the median,
+  over 20 bold clicks, of the time spent inside `validateEdit`, below 50 ms or 25% of the whole-document
+  validator time, whichever is larger.
+- **What is printed.** Both whole-click medians are printed but not asserted.
+- **Follow-up.** Removing the context parse (reusing the editor's syntax tree, or slicing the command
+  context too) is a listed follow-up.
+- **Default.** The sliced validator becomes the default.
+Applies to: Y-03
