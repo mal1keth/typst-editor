@@ -1,6 +1,6 @@
-import { useCallback, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { PagePoint } from "@/components/Preview/previewPoint";
-import type { JumpTarget } from "@/lib/jump";
+import type { JumpTarget, PreviewPosition } from "@/lib/jump";
 
 export interface PendingJump {
   path: string;
@@ -9,7 +9,15 @@ export interface PendingJump {
   seq: number;
 }
 
+export interface Reveal {
+  page: number;
+  x: number;
+  y: number;
+  seq: number;
+}
+
 interface Options {
+  locateCursor: (path: string, offset: number, text: string) => Promise<PreviewPosition[]>;
   jumpFromClick: (page: number, x: number, y: number) => Promise<JumpTarget | null>;
   allFiles: { path: string }[];
   activeFilePath: string | null;
@@ -18,9 +26,15 @@ interface Options {
   showHistory: boolean;
 }
 
-export function useSourceJump({ jumpFromClick, allFiles, activeFilePath, handleOpenFile, narrow, showHistory }: Options) {
+export function useSourceJump({ jumpFromClick, locateCursor, allFiles, activeFilePath, handleOpenFile, narrow, showHistory }: Options) {
   const [pendingJump, setPendingJump] = useState<PendingJump | null>(null);
+  const [reveal, setReveal] = useState<Reveal | null>(null);
   const seqRef = useRef(0);
+  const revealSeqRef = useRef(0);
+  const cursorSeqRef = useRef(0);
+  const cursorTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const locateRef = useRef(locateCursor);
+  locateRef.current = locateCursor;
   const latest = useRef({ allFiles, activeFilePath, handleOpenFile });
   latest.current = { allFiles, activeFilePath, handleOpenFile };
 
@@ -28,7 +42,12 @@ export function useSourceJump({ jumpFromClick, allFiles, activeFilePath, handleO
     (p: PagePoint) => {
       const seq = ++seqRef.current;
       void jumpFromClick(p.page, p.x, p.y).then((t) => {
-        if (seq !== seqRef.current || !t || t.kind !== "file") return; // a newer click replaced this one
+        if (seq !== seqRef.current || !t) return; // a newer click replaced this one
+        if (t.kind === "position") {
+          setReveal({ page: t.page, x: t.x, y: t.y, seq: ++revealSeqRef.current });
+          return;
+        }
+        if (t.kind !== "file") return;
         const cur = latest.current;
         if (!cur.allFiles.some((f) => f.path === t.path)) return;
         if (t.path !== cur.activeFilePath) cur.handleOpenFile(t.path);
@@ -36,6 +55,29 @@ export function useSourceJump({ jumpFromClick, allFiles, activeFilePath, handleO
       });
     },
     [jumpFromClick],
+  );
+
+  const onCursorActivity = useCallback((offset: number, text: string) => {
+    const seq = ++cursorSeqRef.current;
+    if (cursorTimerRef.current) clearTimeout(cursorTimerRef.current);
+    cursorTimerRef.current = setTimeout(() => {
+      cursorTimerRef.current = null;
+      const path = latest.current.activeFilePath;
+      if (!path) return;
+      void locateRef.current(path, offset, text).then((positions) => {
+        const p = positions[0];
+        if (seq !== cursorSeqRef.current || !p) return;
+        setReveal({ page: p.page, x: p.x, y: p.y, seq: ++revealSeqRef.current });
+      }, () => {});
+    }, 150);
+  }, []);
+
+  useEffect(
+    () => () => {
+      if (cursorTimerRef.current) clearTimeout(cursorTimerRef.current);
+      cursorSeqRef.current++;
+    },
+    [],
   );
 
   const onJumpApplied = useCallback((seq: number) => {
@@ -50,5 +92,12 @@ export function useSourceJump({ jumpFromClick, allFiles, activeFilePath, handleO
     [pendingJump, activeFilePath],
   );
 
-  return { onPageClick: narrow || showHistory ? undefined : onPageClick, jumpTo, onJumpApplied };
+  const enabled = !(narrow || showHistory);
+  return {
+    onPageClick: enabled ? onPageClick : undefined,
+    onCursorActivity: enabled ? onCursorActivity : undefined,
+    reveal: enabled ? reveal : null,
+    jumpTo,
+    onJumpApplied,
+  };
 }

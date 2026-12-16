@@ -182,7 +182,7 @@ export function EditorLayout({
   }, [editorResetKey]);
 
   const loadKey = `${projectId}|${shareToken ?? ""}|${templateSlug ?? ""}`;
-  const { error, compiling, diagnostics, clearDiagnostics, pages, doc, triggerCompile, jumpFromClick } =
+  const { error, compiling, diagnostics, clearDiagnostics, pages, doc, triggerCompile, jumpFromClick, locateCursor } =
     useTypstCompiler(
       projectId,
       activeFilePath,
@@ -498,7 +498,7 @@ export function EditorLayout({
 
   const isGuestOrAnonymous = useAuthStore((s) => !s.user || s.user.isGuest);
   const narrow = useMediaQuery(NARROW_QUERY);
-  const sourceJump = useSourceJump({ jumpFromClick, allFiles, activeFilePath, handleOpenFile, narrow, showHistory });
+  const sourceJump = useSourceJump({ jumpFromClick, locateCursor, allFiles, activeFilePath, handleOpenFile, narrow, showHistory });
   const [searchParams, setSearchParams] = useSearchParams();
   const viewParam = searchParams.get("view");
   const mobileView: MobileView =
@@ -899,6 +899,7 @@ export function EditorLayout({
                     handleRef={editorHandleRef}
                     jumpTo={sourceJump.jumpTo}
                     onJumpApplied={sourceJump.onJumpApplied}
+                    onCursorActivity={sourceJump.onCursorActivity}
                   />
                 </Panel>
                 {showCompilerOutput && (
@@ -934,6 +935,7 @@ export function EditorLayout({
                 pages={pages}
                 doc={doc}
                 onPageClick={sourceJump.onPageClick}
+                reveal={sourceJump.reveal}
               />
             </Panel>
           </>
