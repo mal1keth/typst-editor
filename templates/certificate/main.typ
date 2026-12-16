@@ -10,7 +10,7 @@
 // The school (printed small above the title)
 
 #let school = (
-  name: "Aravalli Public School",
+  name: "Jharokha Hill School",
   city: "Jaipur",
 )
 

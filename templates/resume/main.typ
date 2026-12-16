@@ -48,7 +48,7 @@
 #let jobs = (
   (
     title: "Senior Product Designer",
-    employer: "Paisa Path, Bengaluru",
+    employer: "Moonlit Mango Labs, Bengaluru",
     dates: "2022 – now",
     bullets: (
       "Led the redesign of the bill-splitting flow, lifting completed splits by 31 percent in six months.",
@@ -58,7 +58,7 @@
   ),
   (
     title: "Product Designer",
-    employer: "Kirana Kart, Hyderabad",
+    employer: "Bluebell Bazaar, Hyderabad",
     dates: "2019 – 2022",
     bullets: (
       "Designed the shopkeeper app in Telugu, Hindi and English for 40,000 small stores.",
@@ -80,12 +80,12 @@
 #let education = (
   (
     degree: "M.Des, Interaction Design",
-    institution: "Deccan Institute of Design, Pune",
+    institution: "Western Ghats School of Design, Pune",
     dates: "2015 – 2017",
   ),
   (
     degree: "B.Tech, Computer Science",
-    institution: "Malnad College of Engineering, Mysuru",
+    institution: "Chamundi Hills College of Engineering, Mysuru",
     dates: "2011 – 2015",
   ),
 )
@@ -93,7 +93,7 @@
 // Two projects, side by side
 #let projects = (
   (
-    title: "Namma Bus Board",
+    title: "Pocket Stop",
     text: "A pocket timetable for Bengaluru city buses that works offline. 12,000 riders use it every month.",
   ),
   (
