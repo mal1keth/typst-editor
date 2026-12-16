@@ -93,3 +93,4 @@
 {"leaf": "F-R06", "attempt": 2, "model": "sonnet", "status": "done", "wave": "R-fix", "note": "resumed after disk-full; cancellation test verified"}
 {"merge": "R-18", "integration_sha": "4b65d73", "note": "CI additive only; 547/547 vs Rust; image unverified (no Docker)"}
 {"merge": "F-R06", "integration_sha": "1a4c3aa", "note": "139 unit; 547/547 vs Rust"}
+{"leaf": "F-R09", "attempt": 1, "model": "sonnet", "status": "done", "wave": "R-fix", "note": "tests verified to fail without fixes; parked: dropped handler may leave an idle guest row (cleaned after 30 days)"}
