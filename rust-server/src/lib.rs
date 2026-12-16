@@ -51,43 +51,90 @@ pub fn build_app(state: AppState) -> Router {
         .with_state(state)
 }
 
-async fn recv(sig: &mut Option<Signal>) {
-    match sig {
-        Some(s) => {
-            s.recv().await;
+/// SIGTERM and SIGINT listeners. Registered first thing in `run`, so a signal that arrives
+/// during start-up is queued and not lost. `manual` lets tests inject a signal.
+pub struct Signals {
+    term: Option<Signal>,
+    int: Option<Signal>,
+    manual: tokio::sync::mpsc::UnboundedReceiver<()>,
+}
+
+impl Signals {
+    fn register() -> Signals {
+        let term = signal(SignalKind::terminate()).map_err(|e| tracing::error!("SIGTERM handler: {e}")).ok();
+        let int = signal(SignalKind::interrupt()).map_err(|e| tracing::error!("SIGINT handler: {e}")).ok();
+        // The sender is dropped at once: the manual branch then never fires.
+        let (_, manual) = tokio::sync::mpsc::unbounded_channel();
+        Signals { term, int, manual }
+    }
+
+    /// Resolves on the next signal.
+    async fn next(&mut self) {
+        async fn recv(sig: &mut Option<Signal>) {
+            match sig {
+                Some(s) => {
+                    s.recv().await;
+                }
+                None => pending::<()>().await,
+            }
         }
-        None => pending::<()>().await,
+        let manual = async {
+            if self.manual.recv().await.is_none() {
+                pending::<()>().await
+            }
+        };
+        tokio::select! { _ = recv(&mut self.term) => {}, _ = recv(&mut self.int) => {}, _ = manual => {} }
     }
 }
 
-/// On the first SIGTERM/SIGINT trigger the shutdown; a second one, or 8 s, exits at once.
-async fn watch_signals(shutdown: Shutdown) {
-    let mut term = signal(SignalKind::terminate()).map_err(|e| tracing::error!("SIGTERM handler: {e}")).ok();
-    let mut int = signal(SignalKind::interrupt()).map_err(|e| tracing::error!("SIGINT handler: {e}")).ok();
-    tokio::select! { _ = recv(&mut term) => {}, _ = recv(&mut int) => {} }
+/// On the first signal trigger the shutdown; a second one, or 8 s, exits at once.
+async fn watch_signals(shutdown: Shutdown, mut signals: Signals) {
+    signals.next().await;
     tracing::info!("Shutting down");
     shutdown.trigger();
     tokio::select! {
-        _ = recv(&mut term) => tracing::warn!("Second signal, exiting now"),
-        _ = recv(&mut int) => tracing::warn!("Second signal, exiting now"),
+        _ = signals.next() => tracing::warn!("Second signal, exiting now"),
         _ = tokio::time::sleep(HARD_CAP) => tracing::warn!("Shutdown took too long, exiting"),
     }
     std::process::exit(1);
 }
 
 pub async fn run(config: Config) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    // Signals first (D-025): nothing below may run before the listeners exist.
+    run_with(config, Signals::register()).await
+}
+
+async fn run_with(config: Config, mut signals: Signals) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let port = config.port;
     let state = AppState::new(config)?;
 
-    // A failure only logs: the editor must start without templates.
-    match templates::seed_templates(&state).await {
-        Ok(r) => tracing::info!(
-            "Templates: {} created, {} already present, {} invalid",
-            r.created.len(),
-            r.skipped.len(),
-            r.invalid.len()
-        ),
-        Err(e) => tracing::error!("Templates: seeding failed {e}"),
+    // A signal that already arrived stops start-up before any further work.
+    tokio::select! {
+        biased;
+        _ = signals.next() => {
+            tracing::info!("Shutting down");
+            state.shutdown.trigger();
+            return Ok(());
+        }
+        _ = std::future::ready(()) => {}
+    }
+    tokio::spawn(watch_signals(state.shutdown.clone(), signals));
+
+    // A failure only logs: the editor must start without templates. A signal stops it at its next await.
+    tokio::select! {
+        _ = state.shutdown.wait() => {}
+        seeded = templates::seed_templates(&state) => match seeded {
+            Ok(r) => tracing::info!(
+                "Templates: {} created, {} already present, {} invalid",
+                r.created.len(),
+                r.skipped.len(),
+                r.invalid.len()
+            ),
+            Err(e) => tracing::error!("Templates: seeding failed {e}"),
+        },
+    }
+    if state.shutdown.is_triggered() {
+        return Ok(());
     }
 
     // Thumbnails start in the background: this must never delay or break start-up.
@@ -97,11 +144,14 @@ pub async fn run(config: Config) -> Result<(), Box<dyn std::error::Error + Send 
     cleanup::start_cleanup_job(state.clone());
 
     let app = build_app(state.clone());
-    let listener = tokio::net::TcpListener::bind(SocketAddr::from((Ipv4Addr::UNSPECIFIED, port))).await?;
+    let bind = tokio::net::TcpListener::bind(SocketAddr::from((Ipv4Addr::UNSPECIFIED, port)));
+    let listener = tokio::select! {
+        _ = state.shutdown.wait() => return Ok(()),
+        bound = bind => bound?,
+    };
+    let port = listener.local_addr()?.port();
     tracing::info!("Server starting on port {port}");
     tracing::info!("Server running at http://localhost:{port}");
-
-    tokio::spawn(watch_signals(state.shutdown.clone()));
 
     let graceful = state.shutdown.clone();
     let drain = state.shutdown.clone();
@@ -148,6 +198,24 @@ mod tests {
         let data = dir.to_string_lossy().into_owned();
         let config = Config::from_lookup(move |k| (k == "DATA_DIR").then(|| data.clone())).unwrap();
         build_app(AppState::new(config).unwrap())
+    }
+
+    // A signal queued before start-up work begins makes `run_with` return Ok(()) before it
+    // seeds, spawns jobs or binds: port 1 would fail to bind (or collide), so Ok proves no bind.
+    #[tokio::test]
+    async fn signal_during_startup_returns_ok_without_binding() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().to_string_lossy().into_owned();
+        let config = Config::from_lookup(move |k| match k {
+            "DATA_DIR" => Some(data.clone()),
+            "PORT" => Some("1".into()),
+            _ => None,
+        })
+        .unwrap();
+        let (tx, manual) = tokio::sync::mpsc::unbounded_channel();
+        tx.send(()).unwrap();
+        let signals = Signals { term: None, int: None, manual };
+        run_with(config, signals).await.unwrap();
     }
 
     #[tokio::test]

@@ -1,6 +1,7 @@
 //! Process configuration, read once at start-up (D-022). Nothing else reads the environment.
 
-use std::path::PathBuf;
+use std::ffi::OsString;
+use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
 const DEV_FALLBACK_SECRET: &str = "dev-secret-change-in-production";
@@ -40,15 +41,27 @@ pub struct Config {
 
 /// Decide which JWT secret to use (apps/server/src/lib/jwt.ts). In production a real secret
 /// is required: missing, blank, or a known placeholder value is an error.
+/// JavaScript `String.prototype.trim` whitespace: Unicode White_Space plus U+FEFF, not U+0085.
+fn is_js_space(c: char) -> bool {
+    matches!(c,
+        '\u{9}'..='\u{D}' | ' ' | '\u{A0}' | '\u{1680}' | '\u{2000}'..='\u{200A}'
+        | '\u{2028}' | '\u{2029}' | '\u{202F}' | '\u{205F}' | '\u{3000}' | '\u{FEFF}')
+}
+
+/// Same set as http::json::js_trim (D-019).
+fn js_trim(s: &str) -> &str {
+    s.trim_matches(is_js_space)
+}
+
 pub fn resolve_jwt_secret(is_production: bool, value: Option<&str>) -> Result<String, ConfigError> {
     let value = value.unwrap_or("");
     if is_production {
-        if value.trim().is_empty() {
+        if js_trim(value).is_empty() {
             return Err(ConfigError::Invalid(
                 "JWT_SECRET must be set to a strong random value when NODE_ENV=production".into(),
             ));
         }
-        if KNOWN_DEFAULT_SECRETS.contains(&value.trim()) {
+        if KNOWN_DEFAULT_SECRETS.contains(&js_trim(value)) {
             return Err(ConfigError::Invalid(
                 "JWT_SECRET is set to a known placeholder value; set a strong random secret when NODE_ENV=production"
                     .into(),
@@ -70,9 +83,73 @@ pub fn parse_port(raw: Option<&str>) -> u16 {
     digits.parse::<u16>().ok().filter(|p| *p != 0).unwrap_or(3000)
 }
 
+const PORT_ERROR: &str = "PORT must be a number between 0 and 65535";
+
+/// Parse PORT like Node's `parseInt(raw, 10)`: leading whitespace, optional sign, leading
+/// decimal digits, the rest ignored. NaN or outside 0..=65535 is an error.
+pub fn parse_port_strict(raw: &str) -> Result<u16, ConfigError> {
+    let err = || ConfigError::Invalid(PORT_ERROR.into());
+    let rest = raw.trim_start_matches(is_js_space);
+    let (negative, rest) = match rest.as_bytes().first() {
+        Some(b'-') => (true, &rest[1..]),
+        Some(b'+') => (false, &rest[1..]),
+        _ => (false, rest),
+    };
+    let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+    if digits.is_empty() {
+        return Err(err());
+    }
+    let n: u64 = digits.parse().map_err(|_| err())?;
+    if n == 0 {
+        return Ok(0);
+    }
+    if negative {
+        return Err(err());
+    }
+    u16::try_from(n).map_err(|_| err())
+}
+
+/// Every variable `from_lookup` reads.
+const ENV_NAMES: [&str; 21] = [
+    "PORT", "NODE_ENV", "JWT_SECRET", "DATA_DIR", "BASE_URL", "CORS_ORIGIN", "GITHUB_CLIENT_ID",
+    "GITHUB_CLIENT_SECRET", "GITHUB_OAUTH_URL", "GITHUB_API_URL", "WEB_DIST", "TEMPLATES_DIR",
+    "TYPST_FONT_DIR", "TEMPLATE_OWNER_GITHUB_LOGIN", "TYPST_BIN", "GUEST_CLEANUP_FIRST_RUN_MS",
+    "GUEST_CLEANUP_INTERVAL_MS", "THUMBNAIL_TIMEOUT_MS",
+    "THUMBNAIL_DEBOUNCE_MS", "YJS_SAVE_DEBOUNCE_MS", "YJS_GC_MS",
+];
+
+/// A variable that is set but not valid UTF-8 is a config error naming it.
+fn check_utf8(get_os: impl Fn(&str) -> Option<OsString>) -> Result<(), ConfigError> {
+    for name in ENV_NAMES.iter() {
+        if let Some(v) = get_os(name) {
+            if v.to_str().is_none() {
+                return Err(ConfigError::Invalid(format!("{name} is not valid UTF-8")));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Like Node's `path.resolve(cwd, raw)`: absolute, then lexically normalised.
+fn resolve_path(cwd: &Path, raw: &str) -> PathBuf {
+    let joined = cwd.join(raw); // an absolute `raw` replaces cwd
+    let mut out = PathBuf::from("/");
+    for comp in joined.components() {
+        match comp {
+            Component::Normal(seg) => out.push(seg),
+            Component::ParentDir => {
+                out.pop();
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
 impl Config {
     pub fn from_env() -> Result<Config, ConfigError> {
-        Config::from_lookup(|name| std::env::var(name).ok())
+        check_utf8(|name| std::env::var_os(name))?;
+        Config::from_lookup(|name| std::env::var_os(name).and_then(|v| v.into_string().ok()))
     }
 
     pub fn from_lookup(get: impl Fn(&str) -> Option<String>) -> Result<Config, ConfigError> {
@@ -98,15 +175,19 @@ impl Config {
         // Like path.resolve(process.cwd(), raw).
         let path = |name: &str, default: &str| -> Result<PathBuf, ConfigError> {
             let raw = text(name, default);
-            std::path::absolute(&raw)
-                .map_err(|e| ConfigError::Invalid(format!("cannot resolve {name} ({raw}): {e}")))
+            let cwd = std::env::current_dir()
+                .map_err(|e| ConfigError::Invalid(format!("cannot resolve {name} ({raw}): {e}")))?;
+            Ok(resolve_path(&cwd, &raw))
         };
 
         let is_production = get("NODE_ENV").as_deref() == Some("production");
         let jwt_secret = resolve_jwt_secret(is_production, get("JWT_SECRET").as_deref())?;
 
         Ok(Config {
-            port: parse_port(get("PORT").as_deref()),
+            port: match get("PORT") {
+                Some(raw) => parse_port_strict(&raw)?,
+                None => 3000,
+            },
             is_production,
             jwt_secret,
             data_dir: path("DATA_DIR", "data")?,
@@ -209,9 +290,11 @@ mod tests {
         assert_eq!(c.yjs_gc, Duration::from_millis(60_000));
         let cwd = std::env::current_dir().unwrap();
         assert_eq!(c.data_dir, cwd.join("data"));
-        assert!(c.web_dist.is_absolute() && c.web_dist.ends_with("../web/dist"));
-        assert!(c.templates_dir.ends_with("../../templates"));
-        assert!(c.typst_font_dir.ends_with("../web/public/fonts/typst"));
+        assert!(c.web_dist.is_absolute());
+        assert_eq!(c.web_dist, resolve_path(&cwd, "../web/dist"));
+        assert!(!c.web_dist.to_string_lossy().contains(".."));
+        assert_eq!(c.templates_dir, resolve_path(&cwd, "../../templates"));
+        assert_eq!(c.typst_font_dir, resolve_path(&cwd, "../web/public/fonts/typst"));
     }
 
     #[test]
@@ -247,5 +330,48 @@ mod tests {
         assert_eq!(parse_port(None), 3000);
         let c = cfg(&[("TEMPLATE_OWNER_GITHUB_LOGIN", "")]).unwrap();
         assert_eq!(c.template_owner_github_login, None);
+    }
+
+    #[test]
+    fn non_utf8_env_is_an_error() {
+        use std::os::unix::ffi::OsStringExt;
+        let bad = |name: &'static str| {
+            move |n: &str| (n == name).then(|| OsString::from_vec(vec![0x66, 0xff, 0x6f]))
+        };
+        assert_eq!(check_utf8(bad("DATA_DIR")).unwrap_err().to_string(), "DATA_DIR is not valid UTF-8");
+        assert_eq!(check_utf8(bad("PORT")).unwrap_err().to_string(), "PORT is not valid UTF-8");
+        assert!(check_utf8(|_| None).is_ok());
+        assert!(check_utf8(|n| (n == "PORT").then(|| OsString::from("3000"))).is_ok());
+    }
+
+    #[test]
+    fn lexical_normalisation() {
+        assert_eq!(resolve_path(Path::new("/x"), "/srv/link/../data"), PathBuf::from("/srv/data"));
+        assert_eq!(resolve_path(Path::new("/x"), "a/./b/"), PathBuf::from("/x/a/b"));
+        assert_eq!(resolve_path(Path::new("/x"), "/../.."), PathBuf::from("/"));
+        assert_eq!(resolve_path(Path::new("/x/y"), "../web/dist"), PathBuf::from("/x/web/dist"));
+        assert_eq!(cfg(&[("DATA_DIR", "/srv/link/../data/")]).unwrap().data_dir, PathBuf::from("/srv/data"));
+    }
+
+    #[test]
+    fn js_trim_set() {
+        assert_eq!(
+            msg(prod(Some("\u{FEFF}change-me-in-production"))),
+            "JWT_SECRET is set to a known placeholder value; set a strong random secret when NODE_ENV=production"
+        );
+        assert!(msg(prod(Some("\u{FEFF}"))).starts_with("JWT_SECRET must be set"));
+        assert!(msg(prod(Some("\u{3000}\u{2028}"))).starts_with("JWT_SECRET must be set"));
+        assert_eq!(prod(Some("\u{0085}")).unwrap().jwt_secret, "\u{0085}");
+    }
+
+    #[test]
+    fn port_parsing() {
+        assert_eq!(cfg(&[("PORT", "3001")]).unwrap().port, 3001);
+        assert_eq!(cfg(&[("PORT", " 42abc")]).unwrap().port, 42);
+        assert_eq!(cfg(&[("PORT", "0")]).unwrap().port, 0);
+        assert_eq!(cfg(&[]).unwrap().port, 3000);
+        for bad in ["web", "70000", "-1", "", "99999999999999999999999"] {
+            assert_eq!(msg(cfg(&[("PORT", bad)])), "PORT must be a number between 0 and 65535", "{bad}");
+        }
     }
 }
