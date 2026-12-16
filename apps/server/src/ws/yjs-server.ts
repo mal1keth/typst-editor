@@ -489,6 +489,11 @@ export function handleYjsConnection(
   userInfo: WsUserInfo | null,
   /** The tab's session id from the socket URL, if any (see savedSeqs). */
   requestedSession?: string,
+  /**
+   * The lineage and state vector the tab last synced with (from the socket
+   * URL). Only the socket's first sync may use it, and only as a diff.
+   */
+  resume?: { lineage: string; sv: Uint8Array },
 ) {
   // -- File-level doc state --
   // Refused (see openDoc) rather than left open: the socket would hang with
@@ -515,6 +520,7 @@ export function handleYjsConnection(
 
   /** When this socket's recent restores arrived (Date.now()), oldest first. */
   const restores: number[] = [];
+  let resumeLeft = resume;
 
   /**
    * The document's whole state, and what this socket needs to know to use it.
@@ -522,15 +528,31 @@ export function handleYjsConnection(
    * sent is closed instead (the first sync goes on an empty buffer).
    */
   function sendSync() {
+    // Only the first sync of a socket can be a diff, and only for the document
+    // the tab last synced with and a readable state vector.
+    let since: Uint8Array | undefined;
+    if (resumeLeft) {
+      const r = resumeLeft;
+      resumeLeft = undefined;
+      if (r.lineage === state.lineage) {
+        try {
+          Y.decodeStateVector(r.sv);
+          since = r.sv;
+        } catch {
+          since = undefined;
+        }
+      }
+    }
     if (ws.bufferedAmount > maxSyncBufferedBytes) {
       ws.close(WS_CLOSE_TRY_AGAIN_LATER, SEND_BUFFER_FULL_REASON);
       return;
     }
     ws.send(
       encodeSync({
-        data: Y.encodeStateAsUpdate(doc),
+        data: since ? Y.encodeStateAsUpdate(doc, since) : Y.encodeStateAsUpdate(doc),
         stateVector: Y.encodeStateVector(doc),
         lineage: state.lineage,
+        full: since === undefined,
         // The text on disk as this document knows it (see DocState.diskHash).
         diskHash: state.diskHash,
         savedSeq: savedSeqOf(key, session),

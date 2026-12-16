@@ -19,6 +19,8 @@ export type ServerMessage =
       stateVector: Uint8Array;
       savedSeq: number | undefined;
       readOnly: boolean;
+      /** False: `data` is a diff against the state vector this tab sent in the URL. */
+      full: boolean;
       lineage: string | null;
       missing: boolean;
       diskHash: string | null;
@@ -78,6 +80,7 @@ function decodeBinary(data: ArrayBuffer | ArrayBufferView): ServerMessage | null
       stateVector: sections[2],
       savedSeq: typeof header.savedSeq === "number" ? header.savedSeq : undefined,
       readOnly: header.readOnly === true,
+      full: header.full !== false,
       lineage: typeof header.lineage === "string" ? header.lineage : null,
       missing: header.missing === true,
       diskHash: typeof header.diskHash === "string" ? header.diskHash : null,
@@ -160,7 +163,27 @@ export function frameSize(frame: unknown): number {
  * token of an anonymous share-link session, which the server grants
  * permission from.
  */
-export function socketQuery(session: string, shareToken?: string): string {
-  const query = `v=${PROTOCOL_VERSION}&session=${session}`;
-  return shareToken ? `${query}&shareToken=${encodeURIComponent(shareToken)}` : query;
+export function socketQuery(
+  session: string,
+  shareToken?: string,
+  resume?: { lineage: string; sv: Uint8Array },
+): string {
+  let query = `v=${PROTOCOL_VERSION}&session=${session}`;
+  if (shareToken) query += `&shareToken=${encodeURIComponent(shareToken)}`;
+  if (resume) {
+    const sv = base64url(resume.sv);
+    if (sv.length <= MAX_SV_CHARS) query += `&lineage=${encodeURIComponent(resume.lineage)}&sv=${sv}`;
+  }
+  return query;
+}
+
+/** Longest `sv` the URL carries; a longer one is left out (a full sync follows). */
+const MAX_SV_CHARS = 4096;
+
+function base64url(bytes: Uint8Array): string {
+  let binary = "";
+  for (let i = 0; i < bytes.length; i += 0x8000) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  }
+  return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 }

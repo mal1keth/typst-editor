@@ -116,6 +116,8 @@ let holdAfterRestore = false;
 let loseRestores = false;
 /** Based updates (restores) reach the server with a base no document has, so it refuses them. */
 let spoilRestores = false;
+/** Every sync reaches the client marked `full: false`, as if a diff. */
+let forceDiffSyncs = false;
 /** `lineage` is removed from every server message before the client sees it, as from a server that sends none. */
 let stripLineage = false;
 /**
@@ -153,6 +155,7 @@ interface ServerMessage {
   diskHash?: string;
   seq?: number;
   replaced?: boolean;
+  full?: boolean;
 }
 
 /**
@@ -216,10 +219,11 @@ class TestSocket extends WsWebSocket {
               const decoded = decodeServerFrame(event.data);
               const msg = flattenServerFrame(decoded);
               this.log.push(`handled:${msg.type}`);
-              if (stripLineage && msg.type === "sync") {
+              if ((stripLineage || forceDiffSyncs) && msg.type === "sync") {
                 const d = decoded as DecodedFrame;
                 const header = { ...d.header };
-                delete header.lineage;
+                if (stripLineage) delete header.lineage;
+                if (forceDiffSyncs) header.full = false;
                 handler.call(this, {
                   data: encodeServerSync(header, d.update, d.stateVector!),
                 });
@@ -414,12 +418,15 @@ interface RawOptions {
   cookie?: string;
   /** FILE by default. */
   file?: string;
+  /** Extra query parameters, such as `lineage=..&sv=..`. */
+  extra?: string;
 }
 
 /** A bare socket with the current protocol version. */
 function openRaw(r: Running, projectId: string, opts: RawOptions = {}): RawSocket {
   const { session, cookie = ownerCookie, file = FILE } = opts;
-  const query = session === undefined ? "v=3" : `v=3&session=${encodeURIComponent(session)}`;
+  const base = session === undefined ? "v=3" : `v=3&session=${encodeURIComponent(session)}`;
+  const query = opts.extra ? `${base}&${opts.extra}` : base;
   const ws = new WsWebSocket(`ws://127.0.0.1:${r.port}/ws/yjs/${projectId}/${file}?${query}`, {
     headers: { Cookie: cookie },
   });
@@ -480,6 +487,7 @@ afterEach(async () => {
   loseRestores = false;
   spoilRestores = false;
   stripLineage = false;
+  forceDiffSyncs = false;
   cookieBySession.clear();
   if (running) await crash(running);
 });
@@ -1838,6 +1846,153 @@ describe("a server that sends no lineage", () => {
     } finally {
       warn.mockRestore();
     }
+  });
+});
+
+describe("state-vector sync on reconnect", () => {
+  const BIG = "lorem ipsum dolor sit amet ".repeat(10_000); // 270 KB
+  const queryOf = (socket: TestSocket) => new URL(socket.url).searchParams;
+  const svOf = (doc: Y.Doc) => Buffer.from(Y.encodeStateVector(doc)).toString("base64url");
+  const firstSync = (socket: TestSocket) => socket.received.find((m) => m.type === "sync")!;
+
+  it("a tab a few edits behind gets a small diff, and merges it", async () => {
+    const projectId = await createProject(ownerId, { [FILE]: BIG });
+    await startServer(0, SLOW);
+    const a = openClient(projectId);
+    await until(() => synced(a.collab), "first sync");
+    const full = firstSync(a.collab.ws!);
+    expect(full.full).toBe(true);
+    expect(full.data.length).toBeGreaterThan(200_000);
+    const b = openClient(projectId);
+    await until(() => synced(b.collab), "b synced");
+
+    const first = a.collab.ws!;
+    first.terminate();
+    type(b.collab, 0, "AB");
+    type(b.collab, 5, "CD");
+    await until(() => resynced(a.collab, first), "reconnect", RECONNECT_WAIT_MS);
+
+    const url = queryOf(a.collab.ws!);
+    expect(url.get("lineage")).toBe(full.lineage);
+    expect(url.get("sv")).toBeTruthy();
+    const diff = firstSync(a.collab.ws!);
+    expect(diff.full).toBe(false);
+    expect(diff.data.length).toBeLessThan(full.data.length * 0.25);
+    expect(a.collab.ytext.toString()).toBe(b.collab.ytext.toString());
+    expect(a.collab.ytext.toString().startsWith("AB")).toBe(true);
+    expect(a.replaced).toHaveLength(1);
+  });
+
+  it("a new lineage, a null lineage or a pending restore: the next socket asks for no diff", async () => {
+    const projectId = await createProject(ownerId, { [FILE]: INITIAL });
+    const r = await startServer(0, FAST);
+    const a = openClient(projectId);
+    await until(() => synced(a.collab), "first sync");
+
+    // The server's document is rebuilt: the tab's sv names a lineage the server does not have.
+    const s1 = a.collab.ws!;
+    await crash(r);
+    await startServer(r.port, FAST);
+    await until(() => resynced(a.collab, s1), "reconnect after restart", RECONNECT_WAIT_MS);
+    expect(queryOf(a.collab.ws!).get("lineage")).toBe(firstSync(s1).lineage);
+    expect(firstSync(a.collab.ws!).full).toBe(true);
+    expect(firstSync(a.collab.ws!).lineage).not.toBe(firstSync(s1).lineage);
+
+    // A pending restore: nothing to resume from.
+    loseRestores = true;
+    type(a.collab, 11, "!");
+    await until(() => a.collab.ws!.log.includes("sent:update"), "edit sent");
+    const r2 = running!;
+    const s2 = a.collab.ws!;
+    await crash(r2);
+    await startServer(r2.port, SLOW);
+    await until(() => resynced(a.collab, s2), "second reconnect", RECONNECT_WAIT_MS);
+    await until(() => a.collab.ws!.log.includes("sent:restore"), "restore sent");
+    const s3 = a.collab.ws!;
+    s3.terminate();
+    await until(() => a.collab.ws !== s3 && a.collab.ws !== null, "third socket", BACKOFF_RECONNECT_WAIT_MS);
+    expect(queryOf(a.collab.ws!).has("sv")).toBe(false);
+    expect(queryOf(a.collab.ws!).has("lineage")).toBe(false);
+    await until(() => synced(a.collab), "third sync");
+    expect(firstSync(a.collab.ws!).full).toBe(true);
+  });
+
+  it("a server that sends no lineage: the next socket asks for no diff", async () => {
+    stripLineage = true;
+    const projectId = await createProject(ownerId, { [FILE]: INITIAL });
+    await startServer(0, SLOW);
+    const a = openClient(projectId);
+    await until(() => synced(a.collab), "first sync");
+    const first = a.collab.ws!;
+    first.terminate();
+    await until(() => resynced(a.collab, first), "reconnect", RECONNECT_WAIT_MS);
+    expect(queryOf(a.collab.ws!).has("sv")).toBe(false);
+    expect(firstSync(a.collab.ws!).full).toBe(true);
+  });
+
+  it("a garbage or oversized sv, or another lineage, gets a full sync and no error", async () => {
+    const projectId = await createProject(ownerId, { [FILE]: BIG });
+    const r = await startServer(0, SLOW);
+    const probe = openRaw(r, projectId);
+    const base = await probe.next("sync");
+    expect(base.full).toBe(true);
+    const lineage = base.lineage!;
+    const good = svOf(new Y.Doc());
+    const truncated = Buffer.from([5]).toString("base64url");
+    const cases: Array<[string, string]> = [
+      ["garbage sv", `lineage=${lineage}&sv=${truncated}`],
+      ["non-base64url sv", `lineage=${lineage}&sv=!!!!`],
+      ["oversized sv", `lineage=${lineage}&sv=${"A".repeat(4097)}`],
+      ["another lineage", `lineage=someotherlineage&sv=${good}`],
+      ["sv without lineage", `sv=${good}`],
+    ];
+    for (const [label, extra] of cases) {
+      const raw = openRaw(r, projectId, { extra });
+      const sync = await raw.next("sync");
+      expect([label, sync.full]).toEqual([label, true]);
+      expect(sync.data.length).toBe(base.data.length);
+      raw.ws.close();
+    }
+    // The valid one is a diff of an empty state vector: everything, but marked not full.
+    const ok = openRaw(r, projectId, { extra: `lineage=${lineage}&sv=${good}` });
+    const sync = await ok.next("sync");
+    expect(sync.full).toBe(false);
+    // Only the first sync of a socket can be a diff: a refused restore is answered in full.
+    const syncs: boolean[] = [];
+    ok.ws.on("message", (data, isBinary) => {
+      const m = flattenServerFrame(decodeServerFrame(data, isBinary)) as ServerMessage;
+      if (m.type === "sync") syncs.push(m.full === true);
+    });
+    ok.ws.send(encodeClientUpdate({ seq: 1 }, Y.encodeStateAsUpdate(new Y.Doc()), Y.encodeStateVector(new Y.Doc())));
+    await until(() => syncs.length > 0, "the refused restore's sync");
+    expect(syncs[0]).toBe(true);
+    ok.ws.close();
+    probe.ws.close();
+  });
+
+  it("a diff the tab cannot merge: closes with 4002, and the next connect has no sv", async () => {
+    const projectId = await createProject(ownerId, { [FILE]: INITIAL });
+    const r = await startServer(0, FAST);
+    const a = openClient(projectId);
+    await until(() => synced(a.collab), "first sync");
+    forceDiffSyncs = true;
+    const s1 = a.collab.ws!;
+    const count = TestSocket.all.length;
+    await crash(r); // a new lineage: the shimmed diff is not for this tab's document
+    await startServer(r.port, FAST);
+    await until(() => TestSocket.all.length > count && TestSocket.all[count].closeCode !== null, "closed", RECONNECT_WAIT_MS + 3000);
+    const s2 = TestSocket.all[count];
+    expect(s2).not.toBe(s1);
+    expect(queryOf(s2).has("sv")).toBe(true);
+    expect(s2.closeCode).toBe(4002);
+    forceDiffSyncs = false;
+    await until(() => a.collab.ws !== s2 && a.collab.ws !== null, "next socket", RECONNECT_WAIT_MS);
+    const s3 = a.collab.ws!;
+    expect(queryOf(s3).has("sv")).toBe(false);
+    expect(queryOf(s3).has("lineage")).toBe(false);
+    await until(() => synced(a.collab), "full sync");
+    expect(firstSync(s3).full).toBe(true);
+    expect(a.collab.ytext.toString()).toBe(INITIAL);
   });
 });
 

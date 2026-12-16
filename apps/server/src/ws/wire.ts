@@ -168,6 +168,8 @@ export function encodeSync(m: {
   data: Uint8Array;
   stateVector: Uint8Array;
   lineage: string;
+  /** False: `data` is only what the socket's state vector lacked (state-vector sync). */
+  full: boolean;
   /** The text on disk as the document knows it. */
   diskHash: string | undefined;
   /** This session's changes known to be on disk, from earlier sockets. */
@@ -179,7 +181,7 @@ export function encodeSync(m: {
 }): Buffer {
   const header = JSON.stringify({
     lineage: m.lineage,
-    full: true,
+    full: m.full,
     diskHash: m.diskHash,
     savedSeq: m.savedSeq,
     missing: m.missing || undefined,

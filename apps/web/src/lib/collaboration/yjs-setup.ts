@@ -48,6 +48,8 @@ const MAX_REFUSALS = 3;
 /** Close codes this client uses (4000-4999 are free for applications); both reconnect. */
 const CLOSE_RESTORE_TIMED_OUT = 4000;
 const CLOSE_RESTORE_REFUSED = 4001;
+/** A diff sync arrived that this tab cannot merge; the next connect asks for a full one. */
+const CLOSE_NEED_FULL_SYNC = 4002;
 /** How often to check whether a sent restore has left the socket's buffer. */
 const RESTORE_SEND_POLL_MS = 250;
 // A half-open connection never drains its buffer, so stop waiting for it.
@@ -404,11 +406,20 @@ export function setupCollaboration(
   // can grant permission based on the link.
   const wsProtocol = window.location.protocol === "https:" ? "wss:" : "ws:";
   const baseUrl = `${wsProtocol}//${window.location.host}/ws/yjs/${projectId}/${encodeURIComponent(filePath)}`;
-  const wsUrl = `${baseUrl}?${socketQuery(session, shareToken)}`;
+  // Whether the next sync would be merged into this tab's document; false
+  // after a diff this tab could not merge (4002), until a full sync is handled.
+  let resumeAllowed = true;
+  function currentUrl(): string {
+    const resume =
+      resumeAllowed && hasSynced && lineage !== null && !restorePending
+        ? { lineage, sv: Y.encodeStateVector(state.doc) }
+        : undefined;
+    return `${baseUrl}?${socketQuery(session, shareToken, resume)}`;
+  }
 
   function connect() {
     if (destroyed) return;
-    const ws = new WebSocket(wsUrl);
+    const ws = new WebSocket(currentUrl());
     ws.binaryType = "arraybuffer";
     state.ws = ws;
     perf?.mark("tp:ws-connect", { path: filePath });
@@ -460,6 +471,15 @@ export function setupCollaboration(
           // the histories might not match.
           const merge =
             !restorePending && (firstSync || (syncLineage !== null && syncLineage === lineage));
+          if (!msg.full && !merge) {
+            // A diff only makes sense merged into the document it was built
+            // against; ask for a full sync on the next socket.
+            resumeAllowed = false;
+            sync?.end();
+            ws.close(CLOSE_NEED_FULL_SYNC, "need full sync");
+            return;
+          }
+          resumeAllowed = true;
           restorePending = false;
           heldUpdates.length = 0;
           // The diff or restore below carries every local change so far.
@@ -612,7 +632,7 @@ export function setupCollaboration(
 
       // Any other close reconnects: a drop, a restart, 1011 (a failed
       // save), 1013 (try again later: too many refused restores, or replies
-      // piling up unread), or this client's own 4000/4001. The delay doubles
+      // piling up unread), or this client's own 4000/4001/4002. The delay doubles
       // with each close until the tab is healthy again.
       const delay =
         Math.min(MAX_RECONNECT_MS, RECONNECT_MS * 2 ** closesInARow) * (0.8 + Math.random() * 0.4);
