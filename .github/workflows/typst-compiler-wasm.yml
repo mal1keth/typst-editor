@@ -5,6 +5,9 @@ on:
     paths:
       - wasm/typst-ts-compiler/**
       - .github/workflows/typst-compiler-wasm.yml
+      - apps/web/package.json
+      - pnpm-lock.yaml
+      - apps/web/public/fonts/typst/**
   workflow_dispatch:
     inputs:
       publish:
@@ -18,17 +21,90 @@ on:
 permissions:
   contents: read
 
+# A new push to a pull request cancels its running build; tag and manual runs
+# are never cancelled.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 defaults:
   run:
     shell: bash
 
 jobs:
   build:
-    name: Build and test the patched compiler
+    name: Build the patched compiler
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     outputs:
       tag: ${{ steps.pack.outputs.tag }}
+      asset: ${{ steps.pack.outputs.asset }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Node comes from setup-node only: the build installs no pnpm packages.
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+
+      - name: Read the toolchain pins
+        id: toolchain
+        run: |
+          f=wasm/typst-ts-compiler/TOOLCHAIN
+          for key in rust wasm_pack wasm_bindgen; do
+            value="$(grep "^$key=" "$f" | cut -d= -f2-)"
+            if [ -z "$value" ]; then
+              echo "no $key in $f" >&2
+              exit 1
+            fi
+            echo "$key=$value" >> "$GITHUB_OUTPUT"
+          done
+
+      - name: Install the Rust toolchain
+        env:
+          RUST: ${{ steps.toolchain.outputs.rust }}
+        run: rustup toolchain install "$RUST" --profile minimal -c rust-src -t wasm32-unknown-unknown
+
+      - name: Install wasm-pack
+        env:
+          WASM_PACK: ${{ steps.toolchain.outputs.wasm_pack }}
+        run: cargo install wasm-pack --locked --version "$WASM_PACK"
+
+      # wasm-pack uses this one instead of downloading its own.
+      - name: Install wasm-bindgen-cli
+        env:
+          WASM_BINDGEN: ${{ steps.toolchain.outputs.wasm_bindgen }}
+        run: cargo install wasm-bindgen-cli --locked --version "$WASM_BINDGEN"
+
+      - name: Build compiler
+        run: bash wasm/typst-ts-compiler/build.sh
+        env:
+          TYPST_TS_DIR: ${{ runner.temp }}/typst.ts
+          TYPST_COMPILER_OUT_DIR: wasm/dist/typst-ts-web-compiler
+
+      - name: Pack release asset
+        id: pack
+        env:
+          TYPST_COMPILER_PACK_DIR: ${{ runner.temp }}/release
+        run: |
+          bash wasm/typst-ts-compiler/pack.sh | tee "$RUNNER_TEMP/pack.out"
+          grep -E '^(tag|asset)=' "$RUNNER_TEMP/pack.out" >> "$GITHUB_OUTPUT"
+          cp wasm/dist/typst-ts-web-compiler/BUILD_INFO.json "$TYPST_COMPILER_PACK_DIR/BUILD_INFO.json"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: compiler-release
+          path: ${{ runner.temp }}/release/
+          if-no-files-found: error
+          retention-days: 7
+
+  test:
+    name: Test the built compiler
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -41,19 +117,27 @@ jobs:
         with:
           node-version: 22
 
-      - name: Install dependencies
-        run: pnpm install --frozen-lockfile
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: compiler-release
+          path: ${{ runner.temp }}/download
 
-      - name: Add wasm target
-        run: rustup target add wasm32-unknown-unknown --toolchain 1.89
-
-      - name: Install wasm-pack
-        run: cargo install wasm-pack --locked --version 0.15.1
-
-      - name: Build compiler
-        run: bash wasm/typst-ts-compiler/build.sh
+      - name: Verify and unpack the tarball
         env:
-          TYPST_TS_DIR: ${{ runner.temp }}/typst.ts
+          ASSET: ${{ needs.build.outputs.asset }}
+        run: |
+          if ! [[ "$ASSET" =~ ^typst-ts-web-compiler-[0-9a-f]{12}\.tar\.gz$ ]]; then
+            echo "unexpected asset name: $ASSET" >&2
+            exit 1
+          fi
+          (cd "$RUNNER_TEMP/download" && sha256sum -c "$ASSET.sha256")
+          mkdir -p wasm/dist
+          tar -xzf "$RUNNER_TEMP/download/$ASSET" -C wasm/dist
+          test -d wasm/dist/typst-ts-web-compiler
+
+      # Only the web package's dependencies, and none of their install scripts.
+      - name: Install web dependencies
+        run: pnpm install --frozen-lockfile --ignore-scripts --filter "@typst-editor/web..."
 
       - name: Smoke test
         run: node wasm/typst-ts-compiler/smoke.mjs
@@ -61,49 +145,82 @@ jobs:
       - name: Tests
         run: node --test wasm/typst-ts-compiler/test/*.test.mjs
 
-      - name: Pack release asset
-        id: pack
-        run: |
-          bash wasm/typst-ts-compiler/pack.sh | tee "$RUNNER_TEMP/pack.out"
-          grep '^tag=' "$RUNNER_TEMP/pack.out" >> "$GITHUB_OUTPUT"
-          cp wasm/dist/typst-ts-web-compiler/BUILD_INFO.json "$RUNNER_TEMP/release/BUILD_INFO.json"
-
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: compiler-release
-          path: ${{ runner.temp }}/release/
-          if-no-files-found: error
-
   publish:
     name: Publish release
-    needs: build
-    if: startsWith(github.ref, 'refs/tags/typst-ts-compiler-') || (github.event_name == 'workflow_dispatch' && inputs.publish)
+    needs: [build, test]
+    if: (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/typst-ts-compiler-')) || (github.event_name == 'workflow_dispatch' && inputs.publish && github.ref == 'refs/heads/main')
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     steps:
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: compiler-release
           path: release
 
-      - name: Create release
+      - name: Check the tag, the commit and existing releases
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.build.outputs.tag }}
-          REF_TYPE: ${{ github.ref_type }}
+          EVENT_NAME: ${{ github.event_name }}
           REF_NAME: ${{ github.ref_name }}
         run: |
-          if [ "$REF_TYPE" = tag ] && [ "$REF_NAME" != "$TAG" ]; then
-            echo "tag $REF_NAME does not match the built patch ($TAG)" >&2
+          if ! [[ "$TAG" =~ ^typst-ts-compiler-[0-9a-f]{12}$ ]]; then
+            echo "built tag '$TAG' is not typst-ts-compiler-<12 hex>" >&2
             exit 1
+          fi
+          if [ "$EVENT_NAME" = push ]; then
+            if [ "$REF_NAME" != "$TAG" ]; then
+              echo "tag $REF_NAME does not match the built compiler ($TAG)" >&2
+              exit 1
+            fi
+            status="$(gh api "repos/$GITHUB_REPOSITORY/compare/$GITHUB_SHA...main" --jq .status)"
+            if [ "$status" != ahead ] && [ "$status" != identical ]; then
+              echo "commit $GITHUB_SHA is not on main (compare status: $status)" >&2
+              exit 1
+            fi
+          fi
+          if ref="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" --jq '.object.type + " " + .object.sha' 2>/dev/null)"; then
+            type="${ref% *}"
+            sha="${ref#* }"
+            if [ "$type" = tag ]; then
+              sha="$(gh api "repos/$GITHUB_REPOSITORY/git/tags/$sha" --jq .object.sha)"
+            fi
+            if [ "$sha" != "$GITHUB_SHA" ]; then
+              echo "tag $TAG points at $sha, not at $GITHUB_SHA" >&2
+              exit 1
+            fi
           fi
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             echo "release $TAG already exists; refusing to overwrite" >&2
             exit 1
           fi
-          asset="$(cd release && ls typst-ts-web-compiler-*.tar.gz)"
-          gh release create "$TAG" "release/$asset" "release/$asset.sha256" \
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: release/typst-ts-web-compiler-*.tar.gz
+
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.build.outputs.tag }}
+          ASSET: ${{ needs.build.outputs.asset }}
+          REF: ${{ github.ref }}
+        run: |
+          {
+            echo "commit: $GITHUB_SHA"
+            echo "ref: $REF"
+            echo "run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+            echo
+            echo '```json'
+            cat release/BUILD_INFO.json
+            echo
+            echo '```'
+          } > "$RUNNER_TEMP/notes.md"
+          gh release create "$TAG" "release/$ASSET" "release/$ASSET.sha256" \
             --repo "$GITHUB_REPOSITORY" --title "$TAG" --target "$GITHUB_SHA" \
-            --notes "$(cat release/BUILD_INFO.json)"
+            --latest=false --notes-file "$RUNNER_TEMP/notes.md"
