@@ -1,9 +1,658 @@
-//! Implemented by R-08.
+//! Project CRUD and file routes (routes/projects.ts:105-571). History routes are R-11's.
 
-use axum::Router;
+use std::collections::HashMap;
+use std::time::Duration;
 
+use axum::extract::{OriginalUri, Path, State};
+use axum::http::header::{self, HeaderValue};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::get;
+use axum::{Json, Router};
+use rusqlite::{params, OptionalExtension};
+use serde_json::{json, Value};
+
+use crate::auth::session::{require_auth, require_project_access};
+use crate::db::models::{get_project, Permission, ProjectRow, PROJECT_COLUMNS};
+use crate::error::AppError;
+use crate::guests::{guest_at_project_limit, guest_limit_error, guest_write_limit_error};
+use crate::history::{record_edit, DiffType, EditSource, FileChange, RecordEdit};
+use crate::http::json::{field, js_trim, opt_str, truthy, JsonBody};
+use crate::routes::project_read::{all_files_body, file_response, project_with_files};
+use crate::security::content_disposition::content_disposition;
+use crate::security::paths::{decode_path_tail, resolve_project_path};
 use crate::state::AppState;
+use crate::time::now_iso;
+
+/// Name as a Typst string literal: `\` and `"` escaped, other control characters written as
+/// `\u{..}`, so it cannot end the string or run markup.
+fn typst_string(text: &str) -> String {
+    let mut out = String::from("\"");
+    for c in text.chars() {
+        match c {
+            '\\' | '"' => {
+                out.push('\\');
+                out.push(c);
+            }
+            '\u{0}'..='\u{1f}' | '\u{7f}' | '\u{2028}' | '\u{2029}' => {
+                out.push_str(&format!("\\u{{{:x}}}", c as u32));
+            }
+            _ => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// The text of a new blank document (routes/projects.ts:37-81).
+pub fn starter_document(name: &str) -> String {
+    STARTER_TEMPLATE.replace("@@TITLE@@", &typst_string(name))
+}
+
+const STARTER_TEMPLATE: &str = r####"#set document(title: @@TITLE@@)
+#set page(paper: "a4", margin: 1in, numbering: "1", footer-descent: 30pt - 10pt * 0.683)
+#set text(font: ("New Computer Modern", "Libertinus Serif"), size: 10pt, number-type: "lining", fill: black, lang: "en", region: "IN", hyphenate: true, overhang: false)
+#set par(justify: true, leading: (1.2 - 0.683) * 1em, spacing: (1.2 - 0.683) * 1em, first-line-indent: 1.5em)
+#set block(spacing: 1.2em)
+#set heading(numbering: "1.1")
+// LaTeX heading sizes, line heights and spacing: (size, line, above, below).
+#let sizes = ((14.4pt, 18pt, 15.07pt, 9.9pt), (12pt, 14pt, 13.99pt, 6.46pt), (10pt, 12pt, 13.99pt, 6.46pt))
+#show heading: it => {
+  let (size, line, above, below) = sizes.at(calc.min(it.level, 3) - 1)
+  block(above: above + line - size * 0.683, below: below + 12pt - 10pt * 0.683, sticky: true, {
+    set text(size: size, weight: "bold", hyphenate: false)
+    set par(justify: false, first-line-indent: 0pt, leading: line - size * 0.683)
+    if it.numbering != none { counter(heading).display(it.numbering); h(1em) }
+    it.body
+  })
+}
+
+// The title, set like the templates' title-block.
+#v(52pt - 17.28pt * 0.683)
+#align(center, block(below: 15pt + 12pt - 10pt * 0.683, {
+  set par(justify: false, first-line-indent: 0pt, leading: 22pt - 17.28pt * 0.683)
+  text(size: 17.28pt, @@TITLE@@)
+}))
+
+= Introduction
+
+Start writing here.
+"####;
 
 pub fn router() -> Router<AppState> {
     Router::new()
+        .route("/api/projects", get(list_projects).post(create_project))
+        .route("/api/projects/{project_id}", get(get_one).patch(patch_project).delete(delete_project))
+        .route("/api/projects/{project_id}/files-all", get(files_all))
+        .route("/api/projects/{project_id}/files", axum::routing::post(create_file))
+        .route("/api/projects/{project_id}/files/", get(get_file).put(put_file).delete(delete_file))
+        .route("/api/projects/{project_id}/files/{*path}", get(get_file).put(put_file).delete(delete_file))
+        .route("/api/projects/{project_id}/download/", get(download))
+        .route("/api/projects/{project_id}/download/{*path}", get(download))
+}
+
+async fn blocking<R: Send + 'static>(
+    f: impl FnOnce() -> Result<R, AppError> + Send + 'static,
+) -> Result<R, AppError> {
+    tokio::task::spawn_blocking(f).await.map_err(AppError::internal)?
+}
+
+fn bad(msg: &str) -> AppError {
+    AppError::json(StatusCode::BAD_REQUEST, msg)
+}
+
+/// The raw tail of the request path after `/api/projects/<id>/<kind>/`.
+fn raw_tail<'a>(uri: &'a OriginalUri, id: &str, kind: &str) -> &'a str {
+    let prefix = format!("/api/projects/{id}/{kind}/");
+    uri.0.path().strip_prefix(prefix.as_str()).unwrap_or("")
+}
+
+/// Decoded, non-empty file path from the request path.
+fn file_path_from(uri: &OriginalUri, id: &str, kind: &str) -> Result<String, AppError> {
+    let p = decode_path_tail(raw_tail(uri, id, kind))?;
+    if p.is_empty() {
+        return Err(bad("File path required"));
+    }
+    Ok(p)
+}
+
+fn project_value(row: &ProjectRow) -> Result<Value, AppError> {
+    serde_json::to_value(row).map_err(AppError::internal)
+}
+
+async fn load_project(state: &AppState, id: &str) -> Result<ProjectRow, AppError> {
+    let id = id.to_owned();
+    let row = state.db.call(move |c| Ok(get_project(c, &id)?)).await?;
+    row.ok_or_else(|| AppError::json(StatusCode::NOT_FOUND, "Project not found"))
+}
+
+fn placeholders(n: usize) -> String {
+    vec!["?"; n].join(",")
+}
+
+async fn list_projects(State(state): State<AppState>, headers: HeaderMap) -> Result<Json<Value>, AppError> {
+    let s = require_auth(&state, &headers).await?;
+    let uid = s.user_id.clone();
+    let (owned, collabs, collaborated, names) = state
+        .db
+        .call(move |c| {
+            let sql = format!("SELECT {PROJECT_COLUMNS} FROM projects WHERE owner_id = ?1");
+            let owned = c
+                .prepare(&sql)?
+                .query_map([&uid], ProjectRow::from_row)?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            let collabs = c
+                .prepare("SELECT project_id, permission FROM collaborators WHERE user_id = ?1")?
+                .query_map([&uid], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            let mut collaborated = Vec::new();
+            if !collabs.is_empty() {
+                let sql = format!(
+                    "SELECT {PROJECT_COLUMNS} FROM projects WHERE id IN ({})",
+                    placeholders(collabs.len())
+                );
+                collaborated = c
+                    .prepare(&sql)?
+                    .query_map(rusqlite::params_from_iter(collabs.iter().map(|x| &x.0)), ProjectRow::from_row)?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+            }
+            let mut slugs: Vec<String> = Vec::new();
+            for p in owned.iter().chain(collaborated.iter()) {
+                if let Some(t) = p.copied_from_template.as_ref().filter(|t| !t.is_empty()) {
+                    if !slugs.contains(t) {
+                        slugs.push(t.clone());
+                    }
+                }
+            }
+            let mut names = std::collections::HashMap::new();
+            if !slugs.is_empty() {
+                let sql = format!(
+                    "SELECT template_slug, name FROM projects WHERE template_slug IN ({})",
+                    placeholders(slugs.len())
+                );
+                let rows = c
+                    .prepare(&sql)?
+                    .query_map(rusqlite::params_from_iter(slugs.iter()), |r| {
+                        Ok((r.get::<_, Option<String>>(0)?, r.get::<_, String>(1)?))
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                for (slug, name) in rows {
+                    if let Some(slug) = slug.filter(|s| !s.is_empty()) {
+                        names.insert(slug, name);
+                    }
+                }
+            }
+            Ok((owned, collabs, collaborated, names))
+        })
+        .await?;
+    let decorate = |p: &ProjectRow, role: &str| -> Result<Value, AppError> {
+        let mut v = project_value(p)?;
+        let tname = p
+            .copied_from_template
+            .as_ref()
+            .filter(|t| !t.is_empty())
+            .and_then(|t| names.get(t))
+            .map_or(Value::Null, |n| Value::String(n.clone()));
+        if let Value::Object(m) = &mut v {
+            m.insert("copiedFromTemplateName".into(), tname);
+            m.insert("role".into(), Value::String(role.into()));
+        }
+        Ok(v)
+    };
+    let owned: Vec<Value> = owned.iter().map(|p| decorate(p, "owner")).collect::<Result<_, _>>()?;
+    let collaborated: Vec<Value> = collaborated
+        .iter()
+        .map(|p| {
+            let role = collabs.iter().find(|c| c.0 == p.id).map_or("read", |c| c.1.as_str());
+            decorate(p, role)
+        })
+        .collect::<Result<_, _>>()?;
+    Ok(Json(json!({ "owned": owned, "collaborated": collaborated })))
+}
+
+async fn create_project(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    JsonBody(body): JsonBody,
+) -> Result<(StatusCode, Json<Value>), AppError> {
+    let s = require_auth(&state, &headers).await?;
+    if s.is_guest && guest_at_project_limit(&state.db, &s.user_id).await? {
+        return Err(guest_limit_error());
+    }
+    let name = match opt_str(&body, "name")?.map(js_trim) {
+        Some(n) if !n.is_empty() => n.to_owned(),
+        _ => return Err(bad("Name is required")),
+    };
+    let main_file = match field(&body, "mainFile")? {
+        v if !truthy(v) => "main.typ".to_owned(),
+        Some(Value::String(f)) => f.clone(),
+        Some(_) => return Err(AppError::internal("TypeError: mainFile is not a string")),
+        None => unreachable!(),
+    };
+    let id = nanoid::nanoid!();
+    // Validate before the insert (D-031 b): no orphan row for an unsafe mainFile.
+    resolve_project_path(state.storage.projects_dir(), &id, Some(&main_file))?;
+    let (st, i, f, text) = (state.storage.clone(), id.clone(), main_file.clone(), starter_document(&name));
+    blocking(move || {
+        st.ensure_project_dir(&i)?;
+        st.write_file(&i, &f, text.as_bytes())
+    })
+    .await?;
+    let (i, n, o, f) = (id.clone(), name, s.user_id.clone(), main_file);
+    let inserted = state
+        .db
+        .call(move |c| {
+            let tx = c.transaction()?;
+            tx.execute(
+                "INSERT INTO projects (id, name, owner_id, main_file) VALUES (?1, ?2, ?3, ?4)",
+                params![i, n, o, f],
+            )?;
+            tx.execute(
+                "INSERT INTO project_files (id, project_id, path, is_directory, size_bytes) VALUES (?1, ?2, ?3, 0, 0)",
+                params![nanoid::nanoid!(), i, f],
+            )?;
+            tx.commit()?;
+            Ok(())
+        })
+        .await;
+    if let Err(e) = inserted {
+        let st = state.storage.clone();
+        let _ = blocking(move || st.delete_project_dir(&id)).await;
+        return Err(e);
+    }
+    let project = load_project(&state, &id).await?;
+    Ok((StatusCode::CREATED, Json(project_value(&project)?)))
+}
+
+async fn get_one(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, AppError> {
+    let s = require_auth(&state, &headers).await?;
+    require_project_access(&state, &s, &id, Permission::Read).await?;
+    let project = load_project(&state, &id).await?;
+    let st = state.clone();
+    Ok(Json(blocking(move || project_with_files(&st, &project)).await?))
+}
+
+async fn patch_project(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    JsonBody(body): JsonBody,
+) -> Result<Json<Value>, AppError> {
+    let s = require_auth(&state, &headers).await?;
+    require_project_access(&state, &s, &id, Permission::Owner).await?;
+    let project = load_project(&state, &id).await?;
+    let slug = project.template_slug.clone().filter(|s| !s.is_empty());
+
+    let visibility = match field(&body, "isTemplate")? {
+        None => None,
+        Some(Value::Bool(b)) => {
+            if slug.is_none() {
+                return Err(bad("Not a template"));
+            }
+            Some(*b)
+        }
+        Some(_) => return Err(bad("isTemplate must be true or false")),
+    };
+    let name = match field(&body, "name")? {
+        v if !truthy(v) => None,
+        Some(Value::String(n)) => Some(js_trim(n).to_owned()),
+        _ => return Err(AppError::internal("TypeError: name.trim is not a function")),
+    };
+    let main_file = match field(&body, "mainFile")? {
+        v if !truthy(v) => None,
+        Some(Value::String(f)) => Some(f.clone()),
+        _ => return Err(AppError::internal("TypeError: mainFile is not a string")),
+    };
+    if name.is_some() || main_file.is_some() || visibility.is_some() {
+        let (i, n, m, v) = (id.clone(), name, main_file.clone(), visibility);
+        state
+            .db
+            .call(move |c| {
+                c.execute(
+                    "UPDATE projects SET name = COALESCE(?1, name), main_file = COALESCE(?2, main_file), \
+                     is_template = COALESCE(?3, is_template), updated_at = ?4 WHERE id = ?5",
+                    params![n, m, v, now_iso(), i],
+                )?;
+                Ok(())
+            })
+            .await?;
+    }
+    if main_file.is_some() {
+        state.thumbnails.notify_project_changed(&id);
+    }
+    if let (Some(visible), Some(slug)) = (visibility, slug.as_deref()) {
+        if visible {
+            state.thumbnails.register_template_project(&id, slug);
+            state.thumbnails.schedule(slug, Duration::ZERO);
+        } else {
+            state.thumbnails.unregister_template_project(&id);
+        }
+    }
+    let updated = load_project(&state, &id).await?;
+    Ok(Json(project_value(&updated)?))
+}
+
+async fn delete_project(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, AppError> {
+    let s = require_auth(&state, &headers).await?;
+    require_project_access(&state, &s, &id, Permission::Owner).await?;
+    let i = id.clone();
+    state
+        .db
+        .call(move |c| {
+            c.execute("DELETE FROM projects WHERE id = ?1", [i])?;
+            Ok(())
+        })
+        .await?;
+    let st = state.storage.clone();
+    blocking(move || st.delete_project_dir(&id)).await?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn files_all(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, AppError> {
+    let s = require_auth(&state, &headers).await?;
+    require_project_access(&state, &s, &id, Permission::Read).await?;
+    let st = state.clone();
+    Ok(Json(blocking(move || all_files_body(&st, &id)).await?))
+}
+
+async fn get_file(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(params): Path<HashMap<String, String>>,
+    uri: OriginalUri,
+) -> Result<Response, AppError> {
+    let id = params.get("project_id").cloned().unwrap_or_default();
+    let s = require_auth(&state, &headers).await?;
+    require_project_access(&state, &s, &id, Permission::Read).await?;
+    let tail = raw_tail(&uri, &id, "files").to_owned();
+    let st = state.clone();
+    tokio::task::spawn_blocking(move || file_response(&st, &id, &tail)).await.map_err(AppError::internal)
+}
+
+/// Record a history entry; a failure is logged and ignored (Node: best effort).
+async fn record(state: &AppState, project_id: &str, user_id: &str, source: EditSource, change: FileChange) {
+    let edit = RecordEdit {
+        project_id: project_id.to_owned(),
+        user_id: Some(user_id.to_owned()),
+        source,
+        files: vec![change],
+        summary: None,
+    };
+    if let Err(e) = record_edit(&state.db, edit).await {
+        tracing::warn!("Could not record edit history for {project_id}: {e}");
+    }
+}
+
+/// The string `content`, or None when absent/null/falsy as `body.content || ""` would be.
+/// Anything else that is not a string would make Node throw (500).
+fn content_or_empty(v: Option<&Value>) -> Result<String, AppError> {
+    match v {
+        v if !truthy(v) => Ok(String::new()),
+        Some(Value::String(s)) => Ok(s.clone()),
+        _ => Err(AppError::internal("TypeError: content is not a string")),
+    }
+}
+
+async fn put_file(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(params): Path<HashMap<String, String>>,
+    uri: OriginalUri,
+    JsonBody(body): JsonBody,
+) -> Result<Json<Value>, AppError> {
+    let id = params.get("project_id").cloned().unwrap_or_default();
+    let s = require_auth(&state, &headers).await?;
+    require_project_access(&state, &s, &id, Permission::Write).await?;
+    let file_path = file_path_from(&uri, &id, "files")?;
+    let content = field(&body, "content")?;
+    if s.is_guest {
+        let bytes = match content {
+            None | Some(Value::Null) => 0,
+            Some(Value::String(c)) => c.len() as u64,
+            Some(_) => return Err(AppError::internal("TypeError: content is not a string")),
+        };
+        let (st, i, p) = (state.storage.clone(), id.clone(), file_path.clone());
+        if let Some(e) = blocking(move || guest_write_limit_error(&st, &i, &p, bytes)).await? {
+            return Err(e);
+        }
+    }
+    let (st, i, p) = (state.storage.clone(), id.clone(), file_path.clone());
+    let old = blocking(move || st.read_text(&i, &p)).await?;
+    let Some(Value::String(content)) = content else {
+        return Err(AppError::internal("TypeError: content is not a string"));
+    };
+    let content = content.clone();
+    let (st, i, p, c) = (state.storage.clone(), id.clone(), file_path.clone(), content.clone());
+    blocking(move || st.write_file(&i, &p, c.as_bytes())).await?;
+    state.thumbnails.notify_project_changed(&id);
+
+    if old.as_deref() != Some(content.as_str()) {
+        let diff_type = if old.is_some() { DiffType::Modify } else { DiffType::Create };
+        let change = FileChange {
+            path: file_path.clone(),
+            diff_type,
+            old_content: old,
+            new_content: Some(content.clone()),
+        };
+        record(&state, &id, &s.user_id, EditSource::Edit, change).await;
+    }
+
+    let (i, p, size) = (id.clone(), file_path.clone(), content.len() as i64);
+    state
+        .db
+        .call(move |c| {
+            let existing: Option<String> = c
+                .query_row(
+                    "SELECT id FROM project_files WHERE project_id = ?1 AND path = ?2",
+                    [&i, &p],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            match existing {
+                Some(fid) => c.execute(
+                    "UPDATE project_files SET size_bytes = ?1, last_modified = ?2 WHERE id = ?3",
+                    params![size, now_iso(), fid],
+                )?,
+                None => c.execute(
+                    "INSERT INTO project_files (id, project_id, path, is_directory, size_bytes) \
+                     VALUES (?1, ?2, ?3, 0, ?4)",
+                    params![nanoid::nanoid!(), i, p, size],
+                )?,
+            };
+            Ok(())
+        })
+        .await?;
+    Ok(Json(json!({ "ok": true, "path": file_path })))
+}
+
+async fn create_file(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    JsonBody(body): JsonBody,
+) -> Result<(StatusCode, Json<Value>), AppError> {
+    let s = require_auth(&state, &headers).await?;
+    require_project_access(&state, &s, &id, Permission::Write).await?;
+    let file_path = match opt_str(&body, "path")?.map(js_trim) {
+        Some(p) if !p.is_empty() => p.to_owned(),
+        _ => return Err(bad("Path is required")),
+    };
+    let is_dir = truthy(field(&body, "isDirectory")?);
+    let content_field = field(&body, "content")?;
+    let size = if truthy(content_field) { content_or_empty(content_field)?.len() as i64 } else { 0 };
+
+    if is_dir {
+        let (st, i, p) = (state.storage.clone(), id.clone(), file_path.clone());
+        blocking(move || st.create_dir(&i, &p)).await?;
+    } else {
+        let content = content_or_empty(content_field)?;
+        if s.is_guest {
+            let (st, i, p, n) = (state.storage.clone(), id.clone(), file_path.clone(), content.len() as u64);
+            if let Some(e) = blocking(move || guest_write_limit_error(&st, &i, &p, n)).await? {
+                return Err(e);
+            }
+        }
+        let (st, i, p, c) = (state.storage.clone(), id.clone(), file_path.clone(), content.clone());
+        blocking(move || st.write_file(&i, &p, c.as_bytes())).await?;
+        state.thumbnails.notify_project_changed(&id);
+        let change = FileChange {
+            path: file_path.clone(),
+            diff_type: DiffType::Create,
+            old_content: None,
+            new_content: Some(content),
+        };
+        record(&state, &id, &s.user_id, EditSource::FileCreate, change).await;
+    }
+
+    let (i, p) = (id.clone(), file_path.clone());
+    state
+        .db
+        .call(move |c| {
+            c.execute(
+                "INSERT INTO project_files (id, project_id, path, is_directory, size_bytes) \
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![nanoid::nanoid!(), i, p, is_dir, size],
+            )?;
+            Ok(())
+        })
+        .await?;
+    Ok((StatusCode::CREATED, Json(json!({ "ok": true, "path": file_path }))))
+}
+
+async fn delete_file(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(params): Path<HashMap<String, String>>,
+    uri: OriginalUri,
+) -> Result<Json<Value>, AppError> {
+    let id = params.get("project_id").cloned().unwrap_or_default();
+    let s = require_auth(&state, &headers).await?;
+    require_project_access(&state, &s, &id, Permission::Write).await?;
+    let file_path = file_path_from(&uri, &id, "files")?;
+    // A folder is removed recursively (D-009 K2-BUG-2); Node answers 500 reading it as text.
+    let (st, i, p) = (state.storage.clone(), id.clone(), file_path.clone());
+    let (is_dir, old) = blocking(move || {
+        let full = resolve_project_path(st.projects_dir(), &i, Some(&p))?;
+        if full.is_dir() {
+            return Ok((true, None));
+        }
+        Ok((false, st.read_text(&i, &p)?))
+    })
+    .await?;
+    let (st, i, p) = (state.storage.clone(), id.clone(), file_path.clone());
+    blocking(move || st.delete(&i, &p).map(|_| ())).await?;
+    state.thumbnails.notify_project_changed(&id);
+    if !is_dir {
+        let change = FileChange {
+            path: file_path.clone(),
+            diff_type: DiffType::Delete,
+            old_content: old,
+            new_content: None,
+        };
+        record(&state, &id, &s.user_id, EditSource::FileDelete, change).await;
+    }
+    let (i, p) = (id.clone(), file_path.clone());
+    state
+        .db
+        .call(move |c| {
+            if is_dir {
+                let prefix = format!("{}/", p.trim_end_matches('/'));
+                c.execute(
+                    "DELETE FROM project_files WHERE project_id = ?1 AND \
+                     (path = ?2 OR substr(path, 1, length(?3)) = ?3)",
+                    params![i, p, prefix],
+                )?;
+            } else {
+                c.execute("DELETE FROM project_files WHERE project_id = ?1 AND path = ?2", params![i, p])?;
+            }
+            Ok(())
+        })
+        .await?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn download(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(params): Path<HashMap<String, String>>,
+    uri: OriginalUri,
+) -> Result<Response, AppError> {
+    let id = params.get("project_id").cloned().unwrap_or_default();
+    let s = require_auth(&state, &headers).await?;
+    require_project_access(&state, &s, &id, Permission::Read).await?;
+    let file_path = file_path_from(&uri, &id, "download")?;
+    let (st, i, p) = (state.storage.clone(), id, file_path.clone());
+    let Some(bytes) = blocking(move || st.read_bytes(&i, &p)).await? else {
+        return Err(AppError::json(StatusCode::NOT_FOUND, "File not found"));
+    };
+    let name = match file_path.rsplit('/').next() {
+        Some(n) if !n.is_empty() => n,
+        _ => file_path.as_str(),
+    };
+    let mut res = bytes.into_response();
+    res.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("application/octet-stream"));
+    res.headers_mut().insert(
+        header::CONTENT_DISPOSITION,
+        HeaderValue::from_str(&content_disposition(name)).map_err(AppError::internal)?,
+    );
+    Ok(res)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const NODE_MY_ESSAY: &str = r####"#set document(title: "My essay")
+#set page(paper: "a4", margin: 1in, numbering: "1", footer-descent: 30pt - 10pt * 0.683)
+#set text(font: ("New Computer Modern", "Libertinus Serif"), size: 10pt, number-type: "lining", fill: black, lang: "en", region: "IN", hyphenate: true, overhang: false)
+#set par(justify: true, leading: (1.2 - 0.683) * 1em, spacing: (1.2 - 0.683) * 1em, first-line-indent: 1.5em)
+#set block(spacing: 1.2em)
+#set heading(numbering: "1.1")
+// LaTeX heading sizes, line heights and spacing: (size, line, above, below).
+#let sizes = ((14.4pt, 18pt, 15.07pt, 9.9pt), (12pt, 14pt, 13.99pt, 6.46pt), (10pt, 12pt, 13.99pt, 6.46pt))
+#show heading: it => {
+  let (size, line, above, below) = sizes.at(calc.min(it.level, 3) - 1)
+  block(above: above + line - size * 0.683, below: below + 12pt - 10pt * 0.683, sticky: true, {
+    set text(size: size, weight: "bold", hyphenate: false)
+    set par(justify: false, first-line-indent: 0pt, leading: line - size * 0.683)
+    if it.numbering != none { counter(heading).display(it.numbering); h(1em) }
+    it.body
+  })
+}
+
+// The title, set like the templates' title-block.
+#v(52pt - 17.28pt * 0.683)
+#align(center, block(below: 15pt + 12pt - 10pt * 0.683, {
+  set par(justify: false, first-line-indent: 0pt, leading: 22pt - 17.28pt * 0.683)
+  text(size: 17.28pt, "My essay")
+}))
+
+= Introduction
+
+Start writing here.
+"####;
+
+    #[test]
+    fn starter_document_equals_nodes_output() {
+        assert_eq!(starter_document("My essay"), NODE_MY_ESSAY);
+        let hostile = r##"#panic("x") *bold*"##;
+        let lit = r##""#panic(\"x\") *bold*""##;
+        assert_eq!(starter_document(hostile), NODE_MY_ESSAY.replace("\"My essay\"", lit));
+        let ctl = "a\\b\"c`$<@[]_ \u{1}";
+        let lit = r##""a\\b\"c`$<@[]_ \u{1}""##;
+        assert_eq!(starter_document(ctl), NODE_MY_ESSAY.replace("\"My essay\"", lit));
+        assert_eq!(typst_string("\u{7f}\u{2028}\u{2029}\u{1f}"), "\"\\u{7f}\\u{2028}\\u{2029}\\u{1f}\"");
+    }
 }
