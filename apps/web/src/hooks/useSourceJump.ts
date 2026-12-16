@@ -19,7 +19,7 @@ export interface Reveal {
 
 interface Options {
   locateCursor: (path: string, offset: number, text: string) => Promise<PreviewPosition[]>;
-  jumpFromClick: (page: number, x: number, y: number) => Promise<JumpTarget | null>;
+  jumpFromClick: (page: number, x: number, y: number, artifactId: number) => Promise<JumpTarget | null>;
   allFiles: { path: string }[];
   activeFilePath: string | null;
   handleOpenFile: (path: string) => void;
@@ -46,11 +46,11 @@ export function useSourceJump({ jumpFromClick, locateCursor, allFiles, activeFil
   }, []);
 
   const onPageClick = useCallback(
-    (p: PagePoint, pointerType: string) => {
+    (p: PagePoint, pointerType: string, artifactId: number) => {
       const seq = ++seqRef.current;
       const clickPath = latest.current.activeFilePath;
       const clickActivity = activityRef.current;
-      void jumpFromClick(p.page, p.x, p.y).then((t) => {
+      void jumpFromClick(p.page, p.x, p.y, artifactId).then((t) => {
         if (seq !== seqRef.current || !t) return; // a newer click replaced this one
         // Stale: the user switched file or touched the editor since the click.
         if (latest.current.activeFilePath !== clickPath || activityRef.current !== clickActivity) return;

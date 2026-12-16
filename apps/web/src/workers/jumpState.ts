@@ -39,11 +39,11 @@ function sameSources(a: Map<string, string>, b: Map<string, string>): boolean {
   return true;
 }
 
-export function createJumpState(): JumpState {
+export function createJumpState(base: number = 1 + Math.floor(Math.random() * (2 ** 30 - 1))): JumpState {
   const sources = new Map<string, string>();
   let compiled = new Map<string, string>();
   let serial = 0;
-  let counter = 0;
+  let counter = base - 1;
   let newestClick: number | null = null;
   let newestCursor: number | null = null;
 

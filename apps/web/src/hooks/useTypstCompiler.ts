@@ -216,10 +216,10 @@ export function useTypstCompiler(
   }, []);
 
   // Worker jump serial of the result committed to the preview (0: none); clicks send it.
-  const shownSerialRef = useRef(0);
+  const shownRef = useRef({ artifactId: -1, serial: 0 });
 
   const replaceDoc = useCallback((next: RenderDoc | null) => {
-    if (next === null) shownSerialRef.current = 0;
+    if (next === null) shownRef.current = { artifactId: -1, serial: 0 };
     const prev = docRef.current;
     docRef.current = next;
     setDoc(next);
@@ -276,6 +276,7 @@ export function useTypstCompiler(
     const first = mainFileRunsRef.current++ === 0;
     if (first || compiledSinceResetRef.current) {
       resetWorker();
+      shownRef.current = { artifactId: -1, serial: 0 };
       rendererCache.clear();
       replaceDoc(null);
       replaceLive(null);
@@ -407,7 +408,7 @@ export function useTypstCompiler(
           trapRecoveriesRef.current = 0;
           const snap = live.snapshot(perf ? perf.artifactId(result.result) : ++localArtifactIds);
           replaceDoc(snap);
-          shownSerialRef.current = result.jumpSerial ?? 0;
+          shownRef.current = { artifactId: snap.artifactId, serial: result.jumpSerial ?? 0 };
           if (live !== liveRef.current) replaceLive(live); // closes the previous LiveDoc only now
           perf?.commit({ seq, pagesInfo, artifact: result.result, renderer: r, pages: snap.pages, full: result.kind === "full", doc: snap });
           const newPages = snap.pages;
@@ -462,6 +463,8 @@ export function useTypstCompiler(
           const action = trapAction(trapRecoveriesRef.current);
           trapRecoveriesRef.current++;
           resetWorker();
+          shownRef.current = { artifactId: -1, serial: 0 };
+      shownRef.current = { artifactId: -1, serial: 0 };
           needsMountRef.current = true;
           needsResetRef.current = true;
           forceFullRef.current = true;
@@ -475,6 +478,8 @@ export function useTypstCompiler(
         if (message === "Compile timed out" || message === "Compiler load timed out") {
           // Kill the stuck worker so the next compile starts fresh
           resetWorker();
+          shownRef.current = { artifactId: -1, serial: 0 };
+      shownRef.current = { artifactId: -1, serial: 0 };
           compiledSinceResetRef.current = false;
           needsMountRef.current = true;
           needsResetRef.current = true;
@@ -506,9 +511,11 @@ export function useTypstCompiler(
 
   const clearDiagnostics = useCallback(() => setDiagnostics([]), []);
 
-  const jumpFromClick = useCallback(async (page: number, x: number, y: number): Promise<JumpTarget | null> => {
+  const jumpFromClick = useCallback(async (page: number, x: number, y: number, artifactId: number): Promise<JumpTarget | null> => {
     try {
-      const r = await sendToWorker({ type: "jump-click", page, x, y, serial: shownSerialRef.current }, 5000);
+      const shown = shownRef.current;
+      const serial = artifactId === shown.artifactId ? shown.serial : 0;
+      const r = await sendToWorker({ type: "jump-click", page, x, y, serial }, 5000);
       return r.target ?? null;
     } catch {
       return null;
