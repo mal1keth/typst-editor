@@ -115,8 +115,9 @@ describe("toggleMarkup via bold and italic", () => {
     expect(run(bold, "a *b‸c* d")).toBe("a b‸c d");
   });
 
-  it("inserts an empty pair with the cursor between when outside a word", () => {
-    expect(run(bold, "a ‸ d")).toBe("a *‸* d");
+  it("inserts an empty #strong[] with the cursor inside when outside a word (D-047(b))", () => {
+    expect(run(bold, "a ‸ d")).toBe("a #strong[‸] d");
+    expect(run(italic, "a ‸ d")).toBe("a #emph[‸] d");
   });
 
   it("handles a non-ASCII word", () => {
@@ -674,8 +675,8 @@ describe("D-033 wrapping never produces broken markup", () => {
 
   it("(d) an empty pair next to a marker is validated like any other candidate", () => {
     // The first two inputs already have an unclosed strong; the inserts add no error.
-    expect(run(bold, "a *‸ b")).toBe("a *#strong[‸]; b");
-    expect(run(bold, "a ‸* b")).toBe("a *‸** b");
+    expect(run(bold, "a *‸ b")).toBe("a *#strong[‸] b");
+    expect(run(bold, "a ‸* b")).toBe("a #strong[‸]* b");
     expect(run(math, "$a$‸$b$")).toBe("$a$$‸$$b$");
     expect(run(italic, "a `‸ b")).toBe(REFUSED);
   });
@@ -718,8 +719,12 @@ describe("D-034 reference insertion and no-op headings", () => {
     expect(run(ref("intro"), "see @‸")).toBe("see @intro‸");
   });
 
-  it("(a) the trailing-space rule still applies after @", () => {
-    expect(run(ref("intro"), "@‸x")).toBe("@intro‸ x");
+  it("(a) the trailing-space rule still applies after a word", () => {
+    expect(run(ref("intro"), "see‸x")).toBe("see @intro‸ x");
+  });
+
+  it("(a) after @ directly before a word, the ref would split @x, so it is refused (D-044(a))", () => {
+    expect(run(ref("intro"), "@‸x")).toBe(REFUSED);
   });
 
   it("(a) insertReference(null) right after @ returns null", () => {
@@ -759,7 +764,7 @@ describe("D-040 generate, validate, fall back, refuse", () => {
     expect(run(bold, "/u‸sr/bin")).toBe("/#strong[u‸sr];/bin");
     expect(run(bold, "‹/usr/bin›")).toBe("#strong[‹/usr/bin›];");
     expect(run(bold, "‹src/›")).toBe("#strong[‹src/›];");
-    expect(run(bold, "km/‸ x")).toBe("km/#strong[‸]; x");
+    expect(run(bold, "km/‸ x")).toBe("km/#strong[‸] x");
   });
 
   it("I-B: a function wrapper followed by .x, ( or [ ends with ;", () => {
@@ -905,6 +910,83 @@ describe("D-041 validateEdit", () => {
             type: "lines",
             lines: [{ beforeFrom: 0, beforeTo: 3, afterFrom: 0, afterTo: 5, kind: { type: "heading", level: 1 } }],
           },
+        },
+      ],
+    });
+    expect(v.ok).toBe(false);
+  });
+});
+
+describe("D-044 stricter validation (from the first fuzz run)", () => {
+  it("(a) subscript on a word followed by ; keeps the ; (fuzz #31)", () => {
+    const out = docAfter(subscript, "= नमस्ते‸snake_case_word;");
+    expect(out).toBe("= #sub[नमस्तेsnake_case_word];;");
+  });
+
+  it("(a) italic with the cursor in an @ref is refused", () => {
+    expect(run(italic, "see @bo‸x here")).toBe(REFUSED);
+  });
+
+  it("(a) insertReference over part of #emph[e]; is refused (fuzz #234)", () => {
+    expect(run((s) => insertReference(s, "box"), "a #em‹ph[e];› b")).toBe(REFUSED);
+  });
+
+  it("(c) math on a multi-letter word is refused (fuzz #150, #109)", () => {
+    expect(run(math, ", snake_case‸_word")).toBe(REFUSED);
+    expect(run(math, "typst foo‸_bar usr")).toBe(REFUSED);
+    expect(run(math, "typst ‸typst")).toBe(REFUSED);
+  });
+
+  it("(c) math on one letter still wraps", () => {
+    expect(docAfter(math, "a ‸x b")).toBe("a $x$ b");
+  });
+
+  it("(b) a selection that splits a grapheme cluster is refused", () => {
+    expect(run(bold, "नमस्त‹े›")).toBe(REFUSED);
+    expect(run(bold, "‹नमस्त›े")).toBe(REFUSED);
+    expect(run(bold, "‹नमस्ते›")).toBe("*‹नमस्ते›*");
+  });
+
+  it("(a) validateEdit rejects a Text leaf that straddles the edit and changes kind", () => {
+    const v = validateEdit("word;", "#sub[word];", {
+      parts: [
+        {
+          span: { beforeFrom: 0, beforeTo: 4, afterFrom: 0, afterTo: 10 },
+          expect: { type: "wrap", form: "function", name: "sub", wrapFrom: 0, wrapTo: 10, selFrom: 5, selTo: 9 },
+        },
+      ],
+    });
+    expect(v.ok).toBe(false);
+  });
+
+  it("(c) validateEdit rejects a multi-letter MathIdent", () => {
+    const v = validateEdit("ab", "$ab$", {
+      parts: [
+        {
+          span: { beforeFrom: 0, beforeTo: 2, afterFrom: 0, afterTo: 4 },
+          expect: { type: "wrap", form: "markup", node: "Equation", wrapFrom: 0, wrapTo: 4, selFrom: 1, selTo: 3 },
+        },
+      ],
+    });
+    expect(v.ok).toBe(false);
+  });
+});
+
+describe("V-07: the outside check under the minimal diff", () => {
+  it("highlight over tem[0] keeps the ] as text: the close gets a ; (fuzz #1802)", () => {
+    expect(run(highlight, "+ i‹tem[0]›")).toBe("+ i#highlight[‹tem[0]›];");
+  });
+
+  it("bold over a selection ending in ; is refused: #strong[…;]; reads the ; as a terminator (fuzz #51)", () => {
+    expect(run(bold, "= usr/bin ,\nusr/bi‹n / _e_ /\n- ;›")).toBe(REFUSED);
+  });
+
+  it("validateEdit checks the minimal diff span for wraps", () => {
+    const v = validateEdit("a[0]", "#highlight[a[0]]", {
+      parts: [
+        {
+          span: { beforeFrom: 0, beforeTo: 4, afterFrom: 0, afterTo: 16 },
+          expect: { type: "wrap", form: "function", name: "highlight", wrapFrom: 0, wrapTo: 16, selFrom: 11, selTo: 15 },
         },
       ],
     });

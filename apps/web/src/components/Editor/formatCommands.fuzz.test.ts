@@ -119,11 +119,23 @@ function genSelection(doc: string): { anchor: number; head: number } {
   return rand() < 0.5 ? { anchor: Math.min(a, b), head: Math.max(a, b) } : { anchor: Math.max(a, b), head: Math.min(a, b) };
 }
 
-type Cmd = { name: string; run: (s: EditorState) => unknown; reference: boolean };
+type Cmd = { name: string; run: (s: EditorState) => unknown; reference: boolean; inside?: boolean };
+/** D-045 (b): formatting commands also keep the whole-document visible text. */
+const FORMATTING = new Set(["bold", "italic", "underline", "strike", "highlight", "superscript", "subscript", "smallCaps", "setTextColour", "setHeading", "toggleList"]);
 const anyCmds = commands as unknown as Record<string, unknown>;
 const call = (name: string, ...args: unknown[]) => (s: EditorState) => (anyCmds[name] as (...a: unknown[]) => unknown)(s, ...args);
 
 function genCommand(): Cmd {
+  const c = genCommandRaw();
+  c.inside =
+    FORMATTING.has(c.name.split("(")[0]) ||
+    c.name.startsWith("toggleFunction(") ||
+    c.name === 'toggleMarkup("*")' ||
+    c.name === 'toggleMarkup("_")';
+  return c;
+}
+
+function genCommandRaw(): Cmd {
   const simple = ["bold", "italic", "underline", "strike", "highlight", "superscript", "subscript", "smallCaps", "math"];
   const kinds = [...simple, "toggleMarkup", "toggleFunction", "setTextColour", "setHeading", "toggleList", "toggleRaw", "insertReference"];
   const kind = pick(kinds);
@@ -170,6 +182,39 @@ function visibleText(doc: string): string {
     out += doc.slice(l.from, l.to);
   }
   return out.replace(/\s+/g, "");
+}
+
+/** Per-character visibility of `doc` (D-045): inside a visible leaf, not inside a comment. */
+function visibleMask(doc: string): boolean[] {
+  const root = parseTypst(doc);
+  const comments = collectComments(root);
+  const mask: boolean[] = new Array<boolean>(doc.length).fill(false);
+  for (const l of leaves(root)) {
+    if (!VISIBLE.has(l.kind)) continue;
+    if (comments.some((c) => c.from <= l.from && l.to <= c.to)) continue;
+    for (let i = l.from; i < l.to && i < doc.length; i++) mask[i] = true;
+  }
+  return mask;
+}
+
+/** D-045 (a): characters outside the edit span keep identity and visibility. "" when fine. */
+function outsideCheck(before: string, after: string): string {
+  let p = 0;
+  const max = Math.min(before.length, after.length);
+  while (p < max && before[p] === after[p]) p++;
+  let sfx = 0;
+  while (sfx < max - p && before[before.length - 1 - sfx] === after[after.length - 1 - sfx]) sfx++;
+  const mb = visibleMask(before);
+  const ma = visibleMask(after);
+  for (let i = 0; i < p; i++) {
+    if (!/\s/.test(before[i]) && mb[i] !== ma[i]) return `outside text: char ${i} ${JSON.stringify(before[i])} visibility ${mb[i]} -> ${ma[i]}`;
+  }
+  for (let k = 1; k <= sfx; k++) {
+    const i = before.length - k;
+    const j = after.length - k;
+    if (!/\s/.test(before[i]) && mb[i] !== ma[j]) return `outside text: char ${i} ${JSON.stringify(before[i])} visibility ${mb[i]} -> ${ma[j]}`;
+  }
+  return "";
 }
 
 function isRefusal(r: unknown): boolean {
@@ -239,16 +284,21 @@ it(
         }
         const diag = await diagnose(output);
         if (diag !== "") {
-          failures.push({ index, doc: caseDoc, selection, command: cmd.name, output, diagnostics: diag });
+          failures.push({ index, doc: caseDoc, selection, command: cmd.name, output, diagnostics: `[oracle: compile] ${diag}` });
           continue;
         }
-        if (!cmd.reference) {
-          const before = visibleText(doc);
+        const outside = outsideCheck(caseDoc, output);
+        if (outside !== "") {
+          failures.push({ index, doc: caseDoc, selection, command: cmd.name, output, diagnostics: `[oracle: outside-text (a)] ${outside}` });
+          continue;
+        }
+        if (cmd.inside) {
+          const before = visibleText(caseDoc);
           const after = visibleText(output);
           if (before !== after) {
             failures.push({
-              index, doc, selection, command: cmd.name, output,
-              diagnostics: `visible text changed: ${JSON.stringify(before)} -> ${JSON.stringify(after)}`,
+              index, doc: caseDoc, selection, command: cmd.name, output,
+              diagnostics: `[oracle: visible-text (b)] ${JSON.stringify(before)} -> ${JSON.stringify(after)}`,
             });
           }
         }
@@ -256,6 +306,13 @@ it(
     }
     console.log(`fuzz cases: ${cases}`);
     console.log(`fuzz spec results: ${specs}`);
+    const tally: Record<string, number> = {};
+    for (const f of failures) {
+      const m = /^\[oracle: ([^\]]+)\]/.exec(f.diagnostics);
+      const tag = m ? m[1] : f.output.startsWith("(") ? "threw/apply" : "other";
+      tally[tag] = (tally[tag] ?? 0) + 1;
+    }
+    console.log(`fuzz failures by oracle: ${JSON.stringify(tally)}`);
     console.log(`fuzz null results: ${nulls}, refusals: ${refusals}, failures: ${failures.length}`);
     if (failures.length > 0) {
       const shown = failures

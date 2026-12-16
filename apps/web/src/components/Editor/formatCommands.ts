@@ -78,6 +78,25 @@ function wordAround(doc: Text, pos: number): { from: number; to: number } | null
   return { from, to };
 }
 
+const GRAPHEMES = new Intl.Segmenter(undefined, { granularity: "grapheme" });
+
+/** D-044(b): is pos a grapheme-cluster boundary? */
+function graphemeBoundary(doc: Text, pos: number): boolean {
+  const line = doc.lineAt(pos);
+  if (pos === line.from || pos === line.to) return true;
+  const offset = pos - line.from;
+  for (const seg of GRAPHEMES.segment(line.text)) {
+    if (seg.index === offset) return true;
+    if (seg.index > offset) return false;
+  }
+  return false;
+}
+
+/** D-044(b): a non-empty selection must start and end on grapheme boundaries. */
+function splitsGrapheme(doc: Text, range: SelectionRange): boolean {
+  return !range.empty && (!graphemeBoundary(doc, range.from) || !graphemeBoundary(doc, range.to));
+}
+
 /** A range from a to b (a <= b) with the direction of `like` (D-030(d)). */
 function dirRange(like: SelectionRange, a: number, b: number): SelectionRange {
   return like.anchor > like.head ? EditorSelection.range(b, a) : EditorSelection.range(a, b);
@@ -289,6 +308,8 @@ interface WrapCommand {
   ownMarkup: MarkupKind | null;
   ownFunction: string | null;
   forms: Form[];
+  /** D-047(b): forms for an empty cursor outside a word (default: `forms`). */
+  emptyForms?: Form[];
 }
 
 /** D-040 point 1: remove the wrapper of `node`; the content stays. */
@@ -348,12 +369,14 @@ function runWrap(state: EditorState, cmd: WrapCommand): FormatResult {
     ...(cmd.ownFunction ? callNodes(root, text, cmd.ownFunction, true) : []),
   ];
   const outcomes = state.selection.ranges.map((range): Outcome => {
+    if (splitsGrapheme(doc, range)) return { type: "refuse", reason: "the selection splits a character" };
     const t = targetOf(doc, range);
     const node = innermost(own, range, t, true);
     if (node) return firstValid(state, [unwrapEdit(range, node)]);
+    const forms = t.from === t.to && cmd.emptyForms ? cmd.emptyForms : cmd.forms;
     return firstValid(
       state,
-      cmd.forms.map((f) => wrapEdit(range, t.from, t.to, f)),
+      forms.map((f) => wrapEdit(range, t.from, t.to, f)),
     );
   });
   return finish(state, outcomes);
@@ -367,12 +390,22 @@ const MARKUP_COMMANDS: Record<string, WrapCommand> = {
       { form: "markup", node: "Strong", open: "*", close: "*" },
       { form: "function", name: "strong", open: "#strong[", close: "];" },
     ],
+    // D-047(b): `**` warns "no text within stars".
+    emptyForms: [
+      { form: "function", name: "strong", open: "#strong[", close: "]" },
+      { form: "function", name: "strong", open: "#strong[", close: "];" },
+    ],
   },
   _: {
     ownMarkup: "Emph",
     ownFunction: "emph",
     forms: [
       { form: "markup", node: "Emph", open: "_", close: "_" },
+      { form: "function", name: "emph", open: "#emph[", close: "];" },
+    ],
+    // D-047(b): `__` warns "no text within underscores".
+    emptyForms: [
+      { form: "function", name: "emph", open: "#emph[", close: "]" },
       { form: "function", name: "emph", open: "#emph[", close: "];" },
     ],
   },
@@ -434,6 +467,7 @@ export function setTextColour(state: EditorState, colour: TypstColour): FormatRe
     { form: "function", name: "text", open, close: "];" },
   ];
   const outcomes = state.selection.ranges.map((range): Outcome => {
+    if (splitsGrapheme(doc, range)) return { type: "refuse", reason: "the selection splits a character" };
     const t = targetOf(doc, range);
     // D-040 point 2 / D-027: inside an existing colour wrapper, replace only the colour.
     const node = innermost(wrappers, range, t, false);
@@ -692,6 +726,7 @@ function pathKinds(root: TNode, from: number, to: number): string[] {
 export function insertReference(state: EditorState, label: string | null): FormatResult {
   const doc = state.doc;
   const outcomes = state.selection.ranges.map((range): Outcome => {
+    if (splitsGrapheme(doc, range)) return { type: "refuse", reason: "the selection splits a character" };
     const afterAt = charBefore(doc, range.from) === "@";
     if (afterAt && label === null) return { type: "none" }; // nothing to insert
     const base = afterAt ? label! : "@" + (label ?? "");

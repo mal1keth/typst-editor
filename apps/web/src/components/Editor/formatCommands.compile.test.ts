@@ -171,6 +171,15 @@ const cases: Case[] = [
   { name: "smallCaps, selection", input: "a ‹bc› d", cmd: smallCaps, expect: "compiles" },
   { name: "math, selection", input: "a ‹x› b", cmd: math, expect: "compiles" },
   { name: "math, cursor outside a word", input: "a ‸ b", cmd: math, expect: "compiles" },
+  // D-047(b): an empty bold or italic is #strong[] / #emph[], which compiles without the "no text within" warning.
+  { name: "bold, cursor outside a word (D-047(b))", input: "a ‸ b", cmd: bold, expect: "compiles" },
+  { name: "italic, cursor outside a word (D-047(b))", input: "a ‸ b", cmd: italic, expect: "compiles" },
+  // D-047(a): a heading or bullet on a blank line between paragraphs.
+  { name: "setHeading 1 on a blank line between paragraphs (D-047(a))", input: "a\n‸\nb", cmd: (s) => setHeading(s, 1), expect: "compiles" },
+  { name: "toggleList on a blank line between paragraphs (D-047(a))", input: "a\n‸\nb", cmd: (s) => toggleList(s, "-"), expect: "compiles" },
+  // V-07 fuzz #1802 and #51: the close ends like the selection.
+  { name: "highlight over tem[0] in a list item (fuzz #1802)", input: "+ i‹tem[0]›", cmd: highlight, expect: "compiles" },
+  { name: "bold over a selection ending in ; (fuzz #51)", input: "usr/bi‹n / _e_ /\n- ;›", cmd: bold, expect: "either" },
   { name: "toggleMarkup with * wraps", input: "a ‹bc› d", cmd: (s) => toggleMarkup(s, "*", "*"), expect: "compiles" },
   { name: "toggleFunction with emph wraps", input: "a ‹bc› d", cmd: (s) => toggleFunction(s, "emph"), expect: "compiles" },
 
@@ -283,6 +292,20 @@ const cases: Case[] = [
   { name: "italic on two bullets", input: "‹- a\n- b›", cmd: italic, expect: "compiles" },
   { name: "bold on a heading line", input: "‹= Intro›", cmd: bold, expect: "compiles" },
   { name: "bold on a term line", input: "‹/ Term: def›", cmd: bold, expect: "compiles" },
+
+  // D-044: real failures from the first fuzz run.
+  { name: "subscript keeps the ; after a word", input: "= नमस्ते‸snake_case_word;", cmd: subscript, expect: "either" },
+  { name: "italic in an @ref is refused", input: FIGURE + "see @bo‸x here", cmd: italic, expect: "refused" },
+  {
+    name: "insertReference over part of #emph[e]; is refused",
+    input: FIGURE + "a #em‹ph[e];› b",
+    cmd: ref("box"),
+    expect: "refused",
+  },
+  { name: "math on snake_case_word is refused", input: ", snake_case‸_word", cmd: math, expect: "refused" },
+  { name: "math on foo_bar is refused", input: "typst foo‸_bar usr", cmd: math, expect: "refused" },
+  { name: "math on x wraps", input: "a ‸x b", cmd: math, expect: "compiles" },
+  { name: "bold splitting a grapheme is refused", input: "नमस्त‹े›", cmd: bold, expect: "refused" },
 ];
 
 describe("format commands compile with the real Typst compiler (D-036)", () => {
