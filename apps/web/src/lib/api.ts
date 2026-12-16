@@ -275,7 +275,7 @@ export interface Project {
   updatedAt: string;
 }
 
-export type TemplateCategory = "accounting" | "legal" | "internal";
+export type TemplateCategory = "accounting" | "legal" | "internal" | "personal";
 
 export interface TemplateSummary {
   slug: string;

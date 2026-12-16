@@ -5,6 +5,7 @@ export const TEMPLATE_CATEGORIES: readonly { key: TemplateCategory; label: strin
   { key: "accounting", label: "Accounting" },
   { key: "legal", label: "Legal" },
   { key: "internal", label: "Internal" },
+  { key: "personal", label: "Personal" },
 ];
 
 export function isTemplateCategory(value: string | undefined): value is TemplateCategory {

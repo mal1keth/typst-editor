@@ -82,7 +82,7 @@ describe("metaForPath", () => {
     expect((await metaForPath("/templates/legal"))?.title).toBe("Legal templates · Typst Editor");
     expect((await metaForPath("/templates/internal/"))?.title).toBe("Internal templates · Typst Editor");
     expect((await metaForPath("/templates/legal?x=1"))?.title).toBe("Legal templates · Typst Editor");
-    for (const category of ["accounting", "legal", "internal"]) {
+    for (const category of ["accounting", "legal", "internal", "personal"]) {
       const meta = await metaForPath(`/templates/${category}`);
       expect(meta?.description).toMatch(/\S/);
       expect(meta?.description).not.toBe(GALLERY.description);
