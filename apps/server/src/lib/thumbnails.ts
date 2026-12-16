@@ -5,6 +5,7 @@ import { and, eq, isNotNull } from "drizzle-orm";
 import { nanoid } from "nanoid";
 import { db, schema } from "../db/index.js";
 import { dataDir, InvalidPathError, resolveProjectPath } from "./storage.js";
+import { envInt } from "./env.js";
 import { findTemplate, isValidTemplateSlug } from "./templates.js";
 
 /**
@@ -14,7 +15,6 @@ import { findTemplate, isValidTemplateSlug } from "./templates.js";
  * whenever its project changes; failures keep the previous PNG.
  */
 
-const RENDER_TIMEOUT_MS = 20_000;
 const MAX_OUTPUT_BYTES = 1024 * 1024;
 const MAX_REASON_LINES = 3;
 const MAX_REASON_CHARS = 300;
@@ -103,7 +103,7 @@ function runTypst(bin: string, args: string[], cwd: string): Promise<void> {
       {
         cwd,
         env: renderEnv(),
-        timeout: RENDER_TIMEOUT_MS,
+        timeout: envInt("THUMBNAIL_TIMEOUT_MS", 20_000),
         // A child that ignores SIGTERM must not stall the render queue.
         killSignal: "SIGKILL",
         maxBuffer: MAX_OUTPUT_BYTES,
@@ -120,7 +120,7 @@ function runTypst(bin: string, args: string[], cwd: string): Promise<void> {
 /** A short, single-line reason for a failed render: the first lines of stderr. */
 function failureReason(err: Error | ExecError): string {
   if (!("fromTypst" in err)) return err.message;
-  if (err.killed) return `timed out after ${RENDER_TIMEOUT_MS / 1000} s`;
+  if (err.killed) return `timed out after ${envInt("THUMBNAIL_TIMEOUT_MS", 20_000) / 1000} s`;
   const lines = (err.stderr ?? "")
     .split("\n")
     .map((line) => line.trim())
