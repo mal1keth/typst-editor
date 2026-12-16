@@ -188,3 +188,11 @@ preview→cursor both go through this mapping. Only project file paths are ever 
 Why: the cold-read review showed edits made while compiles fail would otherwise land offsets in the
 wrong text; the worker already knows exactly what it compiled.
 Applies to: later app leaves
+
+## D-011: The wasm build is not byte-reproducible
+Decision: Rebuilding the same patch gives the same size but a different `wasmSha256` every time (no
+build timestamp is embedded; the source of the nondeterminism is somewhere in rustc / wasm-bindgen /
+wasm-opt and is not investigated). `BUILD_INFO.wasmSha256` is informational. Trust comes from D-008:
+CI builds the release once and the committed pin holds that asset's sha256; `patchSha256` identifies
+which patch a build came from.
+Applies to: later shipping leaf
