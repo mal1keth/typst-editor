@@ -1,6 +1,7 @@
 // In-app reference oracle: a fresh, independent full render the bench
 // compares the preview against. Loaded only when the perf flag is on. It must
 // not import the code it checks (compile hook, preview, app worker).
+import { runOnRenderer } from "./render-doc";
 import { createTypstRenderer, type TypstRenderer } from "@myriaddreamin/typst.ts";
 import type { PageInfo } from "@myriaddreamin/typst.ts/dist/esm/internal.types.mjs";
 
@@ -119,8 +120,10 @@ async function prepare(req: { source: ReferenceSource; mainFile: string }): Prom
     if (!reply.ok) return fail(reply.error);
     const r = await getRenderer();
     const artifact = reply.artifact;
-    const pages = await r.runWithSession({ format: "vector", artifactContent: artifact }, async (s) =>
-      s.retrievePagesInfo(),
+    const pages = await runOnRenderer(r, () =>
+      r.runWithSession({ format: "vector", artifactContent: artifact }, async (s) =>
+        s.retrievePagesInfo(),
+      ),
     );
     prepared = { artifact, pages };
     return { ok: true, pageCount: pages.length, compileMs: reply.compileMs, totalMs: performance.now() - t0 };
@@ -162,14 +165,17 @@ async function comparePage(
     refCanvas.height = H;
     const refCtx = refCanvas.getContext("2d")!;
     const r = await getRenderer();
-    await r.renderCanvas({
-      format: "vector",
-      artifactContent: prepared.artifact,
-      canvas: refCtx,
-      pageOffset: info.pageOffset,
-      pixelPerPt: PIXEL_PER_PT,
-      backgroundColor: "#ffffff",
-    });
+    const artifact = prepared.artifact;
+    await runOnRenderer(r, () =>
+      r.renderCanvas({
+        format: "vector",
+        artifactContent: artifact,
+        canvas: refCtx,
+        pageOffset: info.pageOffset,
+        pixelPerPt: PIXEL_PER_PT,
+        backgroundColor: "#ffffff",
+      }),
+    );
 
     const previewCanvas = document.querySelector<HTMLCanvasElement>(
       `section[aria-label="Preview"] [data-tp-page="${index}"] canvas`,

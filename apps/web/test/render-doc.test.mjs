@@ -142,3 +142,56 @@ test("close frees the session before the next chained task starts", async () => 
   await runOnRenderer(r, () => { log.push("next"); });
   assert.deepEqual(log, ["free", "next"]);
 });
+
+function probeRenderer() {
+  const r = {
+    state: "empty",
+    failMergeNow: false,
+    failPagesNow: false,
+    async runWithSession(fn) {
+      await fn({
+        retrievePagesInfo: () => {
+          if (r.failPagesNow) throw new Error("pages boom");
+          return [{ pageOffset: 0, width: 100, height: 100 }];
+        },
+      });
+    },
+    manipulateData({ action, data }) {
+      const text = new TextDecoder().decode(data);
+      if (action === "merge" && r.failMergeNow) {
+        r.state = "torn:" + text;
+        throw new Error("merge boom");
+      }
+      r.state = text;
+    },
+  };
+  return r;
+}
+
+test("a failed merge breaks the LiveDoc and the old snapshot no longer draws", async () => {
+  const r = probeRenderer();
+  const live = await openLiveDoc(r, 1);
+  await live.apply("reset", payload("new"));
+  const snap = live.snapshot(1);
+  r.failMergeNow = true;
+  await assert.rejects(live.apply("merge", payload("diff-v1")));
+  assert.equal(live.broken, true);
+  let called = false;
+  assert.equal(await snap.use(async () => { called = true; }), false);
+  assert.equal(called, false);
+  live.close();
+});
+
+test("retrievePagesInfo throwing after a merge breaks the LiveDoc and use resolves false", async () => {
+  const r = probeRenderer();
+  const live = await openLiveDoc(r, 1);
+  await live.apply("reset", payload("new"));
+  const snap = live.snapshot(1);
+  r.failPagesNow = true;
+  await assert.rejects(live.apply("merge", payload("diff-v1")));
+  assert.equal(live.broken, true);
+  let called = false;
+  assert.equal(await snap.use(async () => { called = true; }), false);
+  assert.equal(called, false);
+  live.close();
+});

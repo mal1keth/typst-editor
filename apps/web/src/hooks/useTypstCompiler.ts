@@ -6,8 +6,8 @@ import {
 import type { PageInfo } from "@myriaddreamin/typst.ts/dist/esm/internal.types.mjs";
 import type { FileEntry } from "@/lib/api";
 import { perf } from "@/lib/perf";
-import { compileDelay } from "@/lib/compile-schedule";
-import { openLiveDoc, type LiveDoc, type RenderDoc } from "@/lib/render-doc";
+import { compileDelay, trapAction } from "@/lib/compile-schedule";
+import { openLiveDoc, runOnRenderer, type LiveDoc, type RenderDoc } from "@/lib/render-doc";
 
 // Version must match installed @myriaddreamin/typst-ts-* npm packages.
 // JS bindings are version-specific — WASM from other versions won't load.
@@ -38,9 +38,11 @@ function getRenderer(version: string): Promise<TypstRenderer> {
   const promise = (async () => {
     const init = perf?.begin("tp:renderer-init");
     const renderer = createTypstRenderer();
-    await renderer.init({
-      getModule: () => wasmUrl(version, "typst-ts-renderer"),
-    });
+    await runOnRenderer(renderer, () =>
+      renderer.init({
+        getModule: () => wasmUrl(version, "typst-ts-renderer"),
+      }),
+    );
     init?.end();
     return renderer;
   })();
@@ -376,8 +378,8 @@ export function useTypstCompiler(
           trapRecoveriesRef.current = 0;
           const snap = live.snapshot(perf ? perf.artifactId(result.result) : ++localArtifactIds);
           replaceDoc(snap);
-          perf?.commit({ seq, pagesInfo, artifact: result.result, renderer: r, pages: snap.pages, full: result.kind === "full", doc: snap });
           if (live !== liveRef.current) replaceLive(live); // closes the previous LiveDoc only now
+          perf?.commit({ seq, pagesInfo, artifact: result.result, renderer: r, pages: snap.pages, full: result.kind === "full", doc: snap });
           const newPages = snap.pages;
           setPages((prev) => {
             if (
@@ -426,7 +428,8 @@ export function useTypstCompiler(
         const e = err as { message?: string } | null;
         const message = e?.message || String(e);
         forceFullRef.current = true;
-        if (TRAP.test(message) && trapRecoveriesRef.current < 2) {
+        if (TRAP.test(message)) {
+          const action = trapAction(trapRecoveriesRef.current);
           trapRecoveriesRef.current++;
           resetWorker();
           needsMountRef.current = true;
@@ -434,8 +437,10 @@ export function useTypstCompiler(
           forceFullRef.current = true;
           compiledSinceResetRef.current = false;
           perf?.mark("tp:compiler-trap", { seq, message, recovery: trapRecoveriesRef.current });
-          compileGuardRef.current.pending = true;
-          return;
+          if (action.autoRecompile) {
+            compileGuardRef.current.pending = true;
+            return;
+          }
         }
         if (message === "Compile timed out") {
           // Kill the stuck worker so the next compile starts fresh

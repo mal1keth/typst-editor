@@ -7,9 +7,9 @@ export interface RenderDoc {
   readonly pages: PageInfo[];
   readonly renderer: TypstRenderer;
   readonly closed: boolean;
-  /** Runs fn with the live session and resolves true; resolves false WITHOUT calling fn once the LiveDoc is closed or a later payload was applied. */
+  /** Runs fn with the live session and resolves true; resolves false WITHOUT calling fn once the LiveDoc is closed or broken, or a later payload was applied. */
   use(fn: (session: RenderSession) => Promise<unknown>): Promise<boolean>;
-  /** Idempotent. Marks closed; frees the session as soon as no `use` is running. */
+  /** No-op for snapshots: the LiveDoc owns the session and frees it. */
   close(): void;
 }
 
@@ -87,11 +87,11 @@ function makeLive(
             action,
             data: payload.subarray(comma + 1),
           });
+          pages = session.retrievePagesInfo();
         } catch (e) {
           broken = true;
           throw e;
         }
-        pages = session.retrievePagesInfo();
         version++;
       });
     },
@@ -109,7 +109,7 @@ function makeLive(
           closed
             ? Promise.resolve(false)
             : enqueue(async () => {
-                if (closed || version !== snapVersion) return false;
+                if (closed || broken || version !== snapVersion) return false;
                 await fn(session);
                 return true;
               }),
