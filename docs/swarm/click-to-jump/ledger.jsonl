@@ -30,3 +30,5 @@
 {"verify": "W-5 browser", "by": "planner (Aside)", "result": "pass", "cases": "editor click far down scrolls preview to 35% and shows the marker under the text node start (32x3 px, #1d5fa8, aria-hidden, one); gone after ~1.5 s; ArrowDown moves it without scrolling; typing never reveals; preview->code jump does not bounce a reveal; page-2 target scrolls and the marker survives the canvas attach"}
 {"review": "wiring", "lens": "spec", "model": "opus", "verdict": "fail", "findings": "3 important (jump timeout never armed; cross-file jump applied before collab set; package results not filtered), 4 minor"}
 {"review": "wiring", "lens": "cold-read", "model": "opus", "findings": "4 important (package filter, unbounded pre-sync pending jump, timeout never armed, focus moves to editor), 6 minor"}
+{"leaf": "X-1", "attempt": 1, "model": "sonnet", "status": "failed", "note": "API connection error; WIP 9a501e0 saved; retried as a2"}
+{"leaf": "X-2", "attempt": 1, "model": "sonnet", "status": "failed", "note": "API connection error; WIP c0d2a17 saved; retried as a2"}
