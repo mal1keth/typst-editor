@@ -216,6 +216,59 @@ describe("setTextColour", () => {
   it("inserts a wrapper with the cursor inside when outside a word", () => {
     expect(run((s) => setTextColour(s, "green"), "a ‸ d")).toBe("a #text(fill: green)[‸] d");
   });
+
+  it("swaps the colour for a cursor inside a word of a wrapper (D-027)", () => {
+    expect(run((s) => setTextColour(s, "blue"), "#text(fill: red)[he‸llo]")).toBe(
+      "#text(fill: blue)[he‸llo]",
+    );
+  });
+
+  it("returns null for a cursor inside a word of a wrapper with that colour (D-027)", () => {
+    expect(run((s) => setTextColour(s, "red"), "#text(fill: red)[he‸llo]")).toBeNull();
+  });
+
+  it("still wraps the word when no colour wrapper surrounds it", () => {
+    expect(run((s) => setTextColour(s, "blue"), "x he‸llo")).toBe(
+      "x #text(fill: blue)[he‸llo]",
+    );
+  });
+});
+
+describe("selection direction (D-026)", () => {
+  /** Builds a backward selection (anchor > head) over the ‹ › range. */
+  function makeBackward(text: string): EditorState {
+    const fwd = make(text);
+    const r = fwd.selection.main;
+    return EditorState.create({
+      doc: fwd.doc,
+      selection: EditorSelection.single(r.to, r.from),
+    });
+  }
+
+  function after(fn: FormatFn, text: string): SelectionRange | null {
+    const state = makeBackward(text);
+    const spec = fn(state);
+    if (spec === null) return null;
+    return state.update(spec).state.selection.main;
+  }
+
+  it("keeps a backward range backward for setHeading(1)", () => {
+    const fwd = after((s) => setHeading(s, 1), "‹a\nb›");
+    expect(fwd).not.toBeNull();
+    expect(fwd!.anchor).toBeGreaterThan(fwd!.head);
+  });
+
+  it("keeps a backward range backward for toggleList", () => {
+    const r = after((s) => toggleList(s, "-"), "‹a\nb›");
+    expect(r).not.toBeNull();
+    expect(r!.anchor).toBeGreaterThan(r!.head);
+  });
+
+  it("keeps a backward range backward for toggleRaw", () => {
+    const r = after(toggleRaw, "‹a\nb›");
+    expect(r).not.toBeNull();
+    expect(r!.anchor).toBeGreaterThan(r!.head);
+  });
 });
 
 describe("setHeading", () => {
