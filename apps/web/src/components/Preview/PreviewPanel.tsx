@@ -383,7 +383,7 @@ export const PreviewPanel = memo(function PreviewPanel({
       )}
 
       {/* Scrollable content */}
-      <div ref={scrollRef} tabIndex={0} className="h-full w-full overflow-auto bg-well focus-visible:outline-offset-[-2px]">
+      <div ref={scrollRef} tabIndex={0} className="h-full w-full overflow-auto rounded-card bg-well focus-visible:outline-offset-[-2px]">
       {pages.length > 0 && containerWidth > 0 && (
         <div style={{ zoom: zoom !== 1 ? zoom : undefined, padding: PADDING, minHeight: totalHeight }}>
           {pages.map((page, i) => {
@@ -404,7 +404,7 @@ export const PreviewPanel = memo(function PreviewPanel({
                     overflow: "hidden",
                     // The page stays white in both modes, edged by a 1 px hairline.
                     backgroundColor: "#ffffff",
-                    boxShadow: "0 0 0 1px var(--hairline)",
+                    boxShadow: "var(--shadow-page, 0 0 0 1px var(--hairline))",
                   }}
                 />
               </div>
