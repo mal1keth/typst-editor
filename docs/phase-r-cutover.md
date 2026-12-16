@@ -25,7 +25,8 @@ Each step below is the owner's call, asked first. Nothing here has been done yet
 
 ## 2. Rust beside Node, on a copy
 
-- [ ] Build `rust-server/Dockerfile` on the VPS (or pull the CI-built image).
+- [ ] Build `rust-server/Dockerfile` on the VPS (`docker build -f rust-server/Dockerfile .`). CI builds
+      the same image to test it but does not publish it.
 - [ ] Copy the backup into a new volume and run the Rust image as a second container on a spare
       port, with the same `JWT_SECRET`, `GITHUB_*`, `BASE_URL`, `CORS_ORIGIN` and
       `TEMPLATE_OWNER_GITHUB_LOGIN`. `DATA_DIR` is set in the image.
@@ -35,8 +36,8 @@ Each step below is the owner's call, asked first. Nothing here has been done yet
 
 ## 3. Parity and a manual pass against the copy
 
-- [ ] Run `tests/parity` against the Rust container (`PARITY_TARGET=rust` with
-      `RUST_SERVER_BIN` replaced by the container URL; or rely on CI's run of the same commit).
+- [ ] Rely on CI's `parity` job for the same commit (the suite spawns the server itself; it has no
+      mode that attaches to a running container), and do the manual pass below against the copy.
 - [ ] Manual pass in a browser: edit, save, reload, compile, share link, guest copy of a template,
       GitHub pull/push on a test repo, WebSocket editing in two tabs.
 
