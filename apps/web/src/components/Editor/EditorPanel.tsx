@@ -50,6 +50,15 @@ export const EditorPanel = memo(function EditorPanel({ initialContent, onChange,
   const onCursorRef = useRef(onCursorActivity);
   onCursorRef.current = onCursorActivity;
   const userActivityRef = useRef<() => void>(() => {});
+  // A fallback-placed jump waiting to be re-placed on the first sync; independent of the jumpTo prop.
+  const replRef = useRef<{ compiledText: string; offset: number; unsubscribe: () => void } | null>(null);
+  const endReplacement = () => {
+    replRef.current?.unsubscribe();
+    replRef.current = null;
+    if (userActivityRef.current === endReplacementFn.current) userActivityRef.current = () => {};
+  };
+  const endReplacementFn = useRef(endReplacement);
+  endReplacementFn.current = endReplacement;
   const arrivedRef = useRef<{ seq: number; at: number } | null>(null);
   const onUnmergedRef = useRef(onUnmergedEdits);
   onUnmergedRef.current = onUnmergedEdits;
@@ -98,6 +107,7 @@ export const EditorPanel = memo(function EditorPanel({ initialContent, onChange,
     if (handleRef) handleRef.current = handle;
 
     return () => {
+      endReplacementFn.current();
       bindingRef.current?.destroy();
       bindingRef.current = null;
       if (handleRef && handleRef.current === handle) handleRef.current = null;
@@ -124,21 +134,17 @@ export const EditorPanel = memo(function EditorPanel({ initialContent, onChange,
   useEffect(() => {
     const view = viewRef.current;
     if (!view || !jumpTo) return;
+    endReplacementFn.current(); // a new jump supersedes any waiting re-placement
     let done = false;
-    // The 2000 ms fallback placed the jump before the first sync; waiting to re-place it on sync.
-    let replacing = false;
     let unsubscribe: (() => void) | null = null;
     let timer: ReturnType<typeof setTimeout> | null = null;
     const cleanup = () => {
-      const wasReplacing = replacing;
       done = true;
-      replacing = false;
       unsubscribe?.();
       unsubscribe = null;
       if (timer) clearTimeout(timer);
       timer = null;
       if (userActivityRef.current === cancel) userActivityRef.current = () => {};
-      if (wasReplacing) onJumpAppliedRef.current?.(jumpTo.seq);
     };
     // Any local edit or select event cancels the pending jump.
     const cancel = () => {
@@ -162,25 +168,36 @@ export const EditorPanel = memo(function EditorPanel({ initialContent, onChange,
         return;
       }
       if (fallback && collab && !textSource(collab).synced()) {
-        // Keep the onSync subscription; re-place once on the first sync.
-        if (timer) clearTimeout(timer);
-        timer = null;
-        replacing = true;
+        // Hand the re-placement to a ref so it outlives this jump's expiry; report the jump applied now.
+        const src = textSource(collab);
+        cleanup();
         place(true);
+        const repl = {
+          compiledText: jumpTo.compiledText,
+          offset: jumpTo.offset,
+          unsubscribe: () => {},
+        };
+        repl.unsubscribe = src.onSync(() => {
+          if (!src.synced() || replRef.current !== repl) return;
+          queueMicrotask(() => {
+            if (replRef.current !== repl || viewRef.current !== view) return;
+            endReplacementFn.current();
+            if (view.composing) return;
+            const pos = mapOffset(repl.compiledText, view.state.doc.toString(), repl.offset);
+            view.dispatch({
+              selection: { anchor: pos },
+              effects: [EditorView.scrollIntoView(pos, { y: "center" })],
+              annotations: jumpAnnotation.of(true),
+            });
+          });
+        });
+        replRef.current = repl;
+        userActivityRef.current = endReplacementFn.current;
+        onJumpAppliedRef.current?.(jumpTo.seq);
         return;
       }
       cleanup();
       place(true);
-      onJumpAppliedRef.current?.(jumpTo.seq);
-    };
-    const replace = () => {
-      if (done || !replacing || viewRef.current !== view) return;
-      if (view.composing) {
-        cancel();
-        return;
-      }
-      cleanup();
-      place(false);
       onJumpAppliedRef.current?.(jumpTo.seq);
     };
     userActivityRef.current = cancel;
@@ -198,7 +215,7 @@ export const EditorPanel = memo(function EditorPanel({ initialContent, onChange,
           if (!src.synced()) return;
           unsubscribe?.();
           unsubscribe = null;
-          queueMicrotask(replacing ? replace : apply);
+          queueMicrotask(() => apply());
         });
       }
     }
