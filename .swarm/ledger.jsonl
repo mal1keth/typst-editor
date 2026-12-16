@@ -69,3 +69,4 @@
 {"merge": "R-08", "integration_sha": "7c000ad", "note": "105 unit; parity fails only on R-10/R-11/R-13 routes"}
 {"leaf": "R-14", "attempt": 1, "model": "sonnet", "status": "done", "wave": "R5"}
 {"leaf": "R-06", "attempt": 1, "model": "sonnet", "status": "done", "wave": "R5", "note": "session 8/10: 2 tests need R-07/R-09 routes"}
+{"merge": "R-06", "integration_sha": "bd0780b", "note": "security+auth parity 146/157 vs Rust; rest need R-07/R-09/R-10"}
