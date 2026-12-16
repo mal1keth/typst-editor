@@ -313,6 +313,12 @@ const INLINE_FUNCS = new Set([
 export interface Block {
   /** "p", "ListItem:<depth>", "EnumItem:<depth>", "TermItem:<depth>", "Heading:<level>" or "x". */
   kind: string;
+  /**
+   * D-053(a): the content-block nesting path of the block ("" at the top
+   * level; "/2" in the third block-holding content block of the top level).
+   * Depth and level are measured inside that content block.
+   */
+  scope: string;
   from: number;
   /** End of the block's own content (an item's nested items are their own blocks). */
   to: number;
@@ -335,27 +341,81 @@ function calleeName(call: TNode, text: string): string | null {
   return ident && ident.kind === "Ident" ? text.slice(ident.from, ident.to) : null;
 }
 
+const BLOCK_CHILDREN = new Set(["Parbreak", "ListItem", "EnumItem", "TermItem", "Heading"]);
+
+/** The content blocks a `#` in markup introduces: `#[…]`, or the `[…]` arguments of a call. */
+function contentArgs(next: TNode): TNode[] {
+  if (next.kind === "ContentBlock") return [next];
+  if (next.kind !== "FuncCall") return [];
+  const args = next.children[next.children.length - 1];
+  return args && args.kind === "Args" ? args.children.filter((c) => c.kind === "ContentBlock") : [];
+}
+
+function markupOf(block: TNode): TNode | null {
+  return block.children.find((c) => c.kind === "Markup") ?? null;
+}
+
+/** D-053(a): does this markup hold block-level content (directly, or in a content block it holds)? */
+function holdsBlocks(markup: TNode, text: string): boolean {
+  const kids = markup.children;
+  for (let i = 0; i < kids.length; i++) {
+    const n = kids[i]!;
+    if (BLOCK_CHILDREN.has(n.kind) || isBlockRaw(n, text) || isDisplayEquation(n)) return true;
+    if (n.kind !== "Hash") continue;
+    const next = kids[i + 1];
+    if (!next) continue;
+    if (next.kind === "FuncCall" && !INLINE_FUNCS.has(calleeName(next, text) ?? "")) return true;
+    if (containerArgs(next, text).length > 0) return true;
+  }
+  return false;
+}
+
+/** The content blocks after a `#` that hold block-level content: they are block containers. */
+function containerArgs(next: TNode, text: string): TNode[] {
+  const out: TNode[] = [];
+  for (const cb of contentArgs(next)) {
+    const m = markupOf(cb);
+    if (m && holdsBlocks(m, text)) out.push(cb);
+  }
+  return out;
+}
+
+/** D-053: every content block that holds block-level content (a block container). */
+export function containerBlocks(root: TNode, text: string): TNode[] {
+  const out: TNode[] = [];
+  walk(root, null, (n) => {
+    if (n.kind !== "ContentBlock") return;
+    const m = markupOf(n);
+    if (m && holdsBlocks(m, text)) out.push(n);
+  });
+  return out;
+}
+
 /** Blocks in document order (by start). */
 export function collectBlocks(root: TNode, text: string): Block[] {
   const out: Block[] = [];
-  const visit = (markup: TNode, owner: Block | null, depth: number): void => {
-    let para: Block | null = null;
+  // Typst flattens content blocks: a paragraph runs on into, and out of, a
+  // content block until a parbreak or a block element ends it. So the open
+  // paragraph is shared across content-block boundaries.
+  const state: { para: Block | null } = { para: null };
+  const visit = (markup: TNode, owner: Block | null, depth: number, scope: string): void => {
+    let containers = 0;
     const extend = (from: number, to: number): void => {
       if (owner) {
         owner.to = Math.max(owner.to, to);
         return;
       }
-      if (!para) {
-        para = { kind: "p", from, to, contentFrom: from };
-        out.push(para);
-      } else para.to = to;
+      if (!state.para) {
+        state.para = { kind: "p", scope, from, to, contentFrom: from };
+        out.push(state.para);
+      } else state.para.to = to;
     };
     const kids = markup.children;
     for (let i = 0; i < kids.length; i++) {
       const n = kids[i]!;
       switch (n.kind) {
         case "Parbreak":
-          para = null;
+          state.para = null;
           break;
         case "Space":
         case "Label":
@@ -365,28 +425,30 @@ export function collectBlocks(root: TNode, text: string): Block[] {
         case "ListItem":
         case "EnumItem":
         case "TermItem": {
-          para = null;
+          state.para = null;
           const marker = n.children[0];
           const space = n.children[1];
           const markerEnd = marker ? marker.to : n.from;
           const b: Block = {
             kind: `${n.kind}:${depth + 1}`,
+            scope,
             from: n.from,
             to: markerEnd,
             contentFrom: space && space.kind === "Space" ? space.to : markerEnd,
           };
           out.push(b);
-          for (const c of n.children) if (c.kind === "Markup") visit(c, b, depth + 1);
+          for (const c of n.children) if (c.kind === "Markup") visit(c, b, depth + 1, scope);
           break;
         }
         case "Heading": {
-          para = null;
+          state.para = null;
           const marker = n.children[0];
           const space = n.children[1];
           const level = marker && marker.kind === "HeadingMarker" ? marker.to - marker.from : 0;
           const markerEnd = marker ? marker.to : n.from;
           out.push({
             kind: `Heading:${level}`,
+            scope,
             from: n.from,
             to: n.to,
             contentFrom: space && space.kind === "Space" ? space.to : markerEnd,
@@ -404,8 +466,17 @@ export function collectBlocks(root: TNode, text: string): Block[] {
           i += end === next.to ? 1 : 2;
           if (CODE_STATEMENTS.has(next.kind)) break; // renders nothing
           if (next.kind === "FuncCall" && !INLINE_FUNCS.has(calleeName(next, text) ?? "")) {
-            para = null;
-            out.push({ kind: "x", from: n.from, to: end, contentFrom: n.from });
+            state.para = null;
+            out.push({ kind: "x", scope, from: n.from, to: end, contentFrom: n.from });
+            break;
+          }
+          // D-053(a): a content block holding blocks is a block container.
+          if (containerArgs(next, text).length > 0) {
+            for (const cb of contentArgs(next)) {
+              const m = markupOf(cb);
+              if (m) visit(m, owner, 0, `${scope}/${containers}`);
+              containers++;
+            }
             break;
           }
           extend(n.from, end);
@@ -413,14 +484,19 @@ export function collectBlocks(root: TNode, text: string): Block[] {
         }
         default:
           if (isBlockRaw(n, text) || isDisplayEquation(n)) {
-            para = null;
-            out.push({ kind: "x", from: n.from, to: n.to, contentFrom: n.from });
+            state.para = null;
+            out.push({ kind: "x", scope, from: n.from, to: n.to, contentFrom: n.from });
           } else extend(n.from, n.to);
       }
     }
   };
-  visit(root, null, 0);
+  visit(root, null, 0, "");
   return out.sort((a, b) => a.from - b.from);
+}
+
+/** A block's kind within its content-block scope (D-053(a)). */
+function key(b: Block): string {
+  return b.scope === "" ? b.kind : `${b.scope}|${b.kind}`;
 }
 
 function isLinePart(p: EditPart): boolean {
@@ -472,7 +548,7 @@ function blockProblem(before: string, after: string, beforeRoot: TNode, afterRoo
     const a = m >= 0 && m < after.length ? inA[m]! : -1;
     if (b >= 0 && target[b]) return note(a, TARGET);
     if (b < 0 || a < 0) return b === a ? null : `text at ${c} moved ${b < 0 ? "into" : "out of"} a block`;
-    if (bb[b]!.kind !== ba[a]!.kind) return `a ${bb[b]!.kind} block became ${ba[a]!.kind}`;
+    if (key(bb[b]!) !== key(ba[a]!)) return `a ${key(bb[b]!)} block became ${key(ba[a]!)}`;
     const img = image.get(b);
     if (img !== undefined && img !== a) return `a ${bb[b]!.kind} block was split`;
     image.set(b, a);
@@ -509,7 +585,7 @@ function blockProblem(before: string, after: string, beforeRoot: TNode, afterRoo
     .map((b, i) => (!target[i] && !image.has(i) ? i : -1))
     .filter((i) => i >= 0);
   const born = ba.map((_, i) => (!source.has(i) ? i : -1)).filter((i) => i >= 0);
-  const kinds = (bs: Block[], is: number[]) => is.map((i) => bs[i]!.kind).join(" ");
+  const kinds = (bs: Block[], is: number[]) => is.map((i) => key(bs[i]!)).join(" ");
   if (kinds(bb, lost) === kinds(ba, born)) return null;
   // A wrapper that held a whole block may vanish with nothing left in its place.
   const vanish =
@@ -550,6 +626,17 @@ function sameSpan(a: EditSpan, b: EditSpan): boolean {
   return a.beforeFrom === b.beforeFrom && a.beforeTo === b.beforeTo && a.afterFrom === b.afterFrom && a.afterTo === b.afterTo;
 }
 
+/** D-053(b): the start of the first content block that holds a syntax error, or null. */
+function brokenContentBlockStart(root: TNode, errors: Array<{ from: number; to: number }>): number | null {
+  if (errors.length === 0) return null;
+  let first: number | null = null;
+  walk(root, null, (n) => {
+    if (n.kind !== "ContentBlock" || (first !== null && first <= n.from)) return;
+    if (errors.some((e) => n.from <= e.from && e.to <= n.to)) first = n.from;
+  });
+  return first;
+}
+
 export function validateEdit(before: string, after: string, info: EditInfo): Validation {
   const beforeRoot = parseTypst(before);
   const afterRoot = parseTypst(after);
@@ -561,6 +648,12 @@ export function validateEdit(before: string, after: string, info: EditInfo): Val
   for (const p of info.parts) {
     const hit = errsAfter.find((e) => overlaps(e.from, e.to, p.span.afterFrom, p.span.afterTo));
     if (hit) return fail(`syntax error in the edit: ${hit.message}`);
+  }
+
+  // D-053(b): nothing inside, or after the start of, a content block with a syntax error (an unclosed `[`).
+  const broken = brokenContentBlockStart(beforeRoot, errsBefore);
+  if (broken !== null && info.parts.some((p) => p.span.beforeTo > broken || p.span.beforeFrom >= broken)) {
+    return fail("the edit is after an unclosed content block");
   }
 
   // (b) No new comments.

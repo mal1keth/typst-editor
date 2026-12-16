@@ -1073,9 +1073,11 @@ describe("D-048(a): inline commands stay inside one block", () => {
     expect(run(bold, "a \\‹$›5")).toBe(REFUSED);
   });
 
-  it("an edge next to a smart quote refuses (the quote could flip)", () => {
-    expect(run(superscript, "O‹'Bri›en")).toBe(REFUSED);
-    expect(run(italic, "alpha‹' bha›")).toBe(REFUSED);
+  it("D-054(a): a word next to a quote is accepted", () => {
+    expect(run(bold, "the ‹team›'s plan")).toBe("the *‹team›*'s plan");
+    expect(run(bold, 'a "‹customer› retention" plan')).toBe('a "*‹customer›* retention" plan');
+    expect(run(bold, "say '‹hello›' now")).toBe("say '*‹hello›*' now");
+    expect(run(bold, "I ‹don›'t know")).toBe("I *‹don›*'t know");
     expect(run(bold, "‹O'Brien›")).toBe("*‹O'Brien›*");
   });
 
@@ -1084,13 +1086,76 @@ describe("D-048(a): inline commands stay inside one block", () => {
     expect(run(bold, '#show "cat": "dog"\n\n‹cat› sat')).toBe('#show "cat": "dog"\n\n*‹cat›* sat');
   });
 
-  it("a show rule on the command's own element refuses the command", () => {
-    expect(run(italic, "#show emph: strong\n\nwo‸rd")).toBe(REFUSED);
+  it("D-054(a): a show rule on the command's own element does not refuse the command", () => {
+    expect(run(italic, "#show emph: strong\n\nwo‸rd")).toBe("#show emph: strong\n\n_wo‸rd_");
     expect(run(bold, "#show emph: strong\n\nwo‸rd")).toBe("#show emph: strong\n\n*wo‸rd*");
+    expect(run(bold, "#show strong: set text(fill: blue)\n\n‹word›")).toBe("#show strong: set text(fill: blue)\n\n*‹word›*");
   });
 
   it("a cursor after a line's trailing space still inserts a reference", () => {
     expect(run((s) => insertReference(s, "x"), "see ‸")).toBe("see @x‸");
+  });
+});
+
+describe("D-053: content blocks are block containers (I-5)", () => {
+  const red: FormatFn = (s) => setTextColour(s, "red");
+  const h0: FormatFn = (s) => setHeading(s, 0);
+  const plus: FormatFn = (s) => toggleList(s, "+");
+  const dash: FormatFn = (s) => toggleList(s, "-");
+
+  it("bold or red across two bullets inside #[…] refuses", () => {
+    const doc = "#[\n#set text(size: 9pt)\n- Buy mi‹lk\n- Call› the bank\n- Pay rent\n]";
+    expect(run(bold, doc)).toBe(REFUSED);
+    expect(run(red, doc)).toBe(REFUSED);
+  });
+
+  it("a selection across numbered items inside #[…] refuses", () => {
+    expect(run(bold, "#[\n+ First st‹ep\n+ Second› step\n+ Third step\n]")).toBe(REFUSED);
+    expect(run(underline, "#[\n1. First st‹ep\n2. Second› step\n]")).toBe(REFUSED);
+  });
+
+  it("a selection across headings inside #[…] refuses", () => {
+    expect(run(bold, "#[\n= Ab‹c\n= De›f\n]")).toBe(REFUSED);
+  });
+
+  it("a word inside a block in a content block still wraps", () => {
+    expect(run(bold, "#[\n- Buy ‹milk›\n]")).toBe("#[\n- Buy *‹milk›*\n]");
+    expect(run(bold, "a #[b‸c] d")).toBe("a #[*b‸c*] d");
+  });
+
+  it("Normal text on a heading inside #[…] that would join a paragraph refuses (D-053(c))", () => {
+    expect(run(h0, "#[\n#set text(size: 9pt)\n= Not‸es\nSome body text.\n]")).toBe(REFUSED);
+    // Typst flattens content blocks: text after the `]` would join the heading's text too.
+    expect(run(h0, "#[\n= Not‸es\n]\nSome body text.")).toBe(REFUSED);
+    expect(run(h0, "intro\n#[\n= He‸ad\n]")).toBe(REFUSED);
+    expect(run(h0, "#[\n= Not‸es\n\nSome body text.\n]")).toBe("#[\nNot‸es\n\nSome body text.\n]");
+  });
+
+  it("a nested item turned off inside #[…] that would join its parent refuses", () => {
+    expect(run(plus, "#[\n+ one\n  + ne‸sted\n+ two\n]")).toBe(REFUSED);
+  });
+
+  it("a line command on a content block's bracket line refuses", () => {
+    expect(run(dash, "#[\n- a\n‸]")).toBe(REFUSED);
+    expect(run(dash, "#[\nb‸\n]")).toBe("#[\n- b‸\n]");
+  });
+
+  it("selections over a whole #text(fill: red)[- a\\n- b] refuse; a word in one of its items wraps", () => {
+    expect(run(bold, "‹#text(fill: red)[- a\n- b]›")).toBe(REFUSED);
+    expect(run(bold, "#text(fill: red)[‹- a\n- b›]")).toBe(REFUSED);
+    expect(run(italic, "x ‹#text(fill: red)[\n- a\n- b\n]›")).toBe(REFUSED);
+    expect(run(bold, "#text(fill: red)[- ‹a›\n- b]")).toBe("#text(fill: red)[- *‹a›*\n- b]");
+    expect(run(bold, "#text(fill: red)[\n‹- a\n›- b\n]")).toBe("#text(fill: red)[\n- *‹a›*\n- b\n]");
+  });
+
+  it("an empty wrapper before a block-holding content block refuses (it would be a paragraph of its own)", () => {
+    expect(run(strike, "a\n‸#text(fill: red)[\n- x\n]")).toBe(REFUSED);
+    expect(run(strike, "‸#text(fill: red)[- x]")).toBe(REFUSED);
+  });
+
+  it("D-053(b): an edit after an unclosed [ refuses; one before it does not", () => {
+    expect(run(bold, "x\n#[\n- a ‹b›\n")).toBe(REFUSED);
+    expect(run(bold, "‹x›\n#[\n- a b\n")).toBe("*‹x›*\n#[\n- a b\n");
   });
 });
 

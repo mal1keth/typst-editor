@@ -2,7 +2,7 @@ import { isolateHistory } from "@codemirror/commands";
 import { EditorSelection } from "@codemirror/state";
 import type { ChangeSet, EditorState, SelectionRange, Text, TransactionSpec } from "@codemirror/state";
 import type { FormatRefusal, FormatResult } from "./formatResult";
-import { CODE_STATEMENTS, collectBlocks, validateEdit } from "./formatValidate";
+import { CODE_STATEMENTS, collectBlocks, containerBlocks, validateEdit } from "./formatValidate";
 import type { Block, EditPart, EditSpan, Expectation, LineKind, TargetLine } from "./formatValidate";
 import { leaves, parseTypst, pathTo } from "./typstSyntax";
 import type { Leaf, TNode } from "./typstSyntax";
@@ -288,8 +288,8 @@ interface Ctx {
   codeLines: Array<[number, number]>;
   /** Strings that a `#show "…": …` rule replaces. */
   showStrings: string[];
-  /** Element selectors of show rules (`#show emph: strong` gives "emph"). */
-  showTargets: Set<string>;
+  /** D-053(c): positions of the brackets of content blocks that hold blocks. */
+  brackets: number[];
 }
 
 function context(doc: Text): Ctx {
@@ -298,7 +298,6 @@ function context(doc: Text): Ctx {
   const labels: TNode[] = [];
   const codeLines: Array<[number, number]> = [];
   const showStrings: string[] = [];
-  const showTargets = new Set<string>();
   walk(root, null, (n) => {
     if (n.kind === "Label") labels.push(n);
     if (CODE_STATEMENTS.has(n.kind)) codeLines.push([doc.lineAt(n.from).from, doc.lineAt(n.to).to]);
@@ -309,11 +308,12 @@ function context(doc: Text): Ctx {
       if (selector.kind === "Str") {
         const value = src.slice(1, -1);
         if (value !== "") showStrings.push(value);
-      } else showTargets.add(src);
+      }
     }
   });
   const all = leaves(root).filter((l) => l.from < l.to);
-  return { text, root, leaves: all, blocks: collectBlocks(root, text), labels, codeLines, showStrings, showTargets };
+  const brackets = containerBlocks(root, text).flatMap((cb) => [cb.from, cb.to - 1]);
+  return { text, root, leaves: all, blocks: collectBlocks(root, text), labels, codeLines, showStrings, brackets };
 }
 
 /** The leaf holding the character at pos, or null. */
@@ -393,12 +393,6 @@ function inlineTarget(ctx: Ctx, doc: Text, range: SelectionRange, expandWord: bo
   for (const pos of from === to ? [] : [from, to]) {
     const l = leafAt(ctx, pos);
     if (l && l.from < pos && l.kind !== "Text" && l.kind !== "Space") return `the selection splits a ${l.kind}`;
-  }
-  // Typst picks a smart quote's direction from its neighbours: an edge next to one can flip it.
-  for (const pos of from === to ? [from] : [from, to]) {
-    if (leafAt(ctx, pos - 1)?.kind === "SmartQuote" || leafAt(ctx, pos)?.kind === "SmartQuote") {
-      return "the selection's edge is next to a quote";
-    }
   }
   // Formatting part of a string that a show rule replaces stops the replacement.
   for (const str of ctx.showStrings) {
@@ -495,15 +489,10 @@ function wrapEdit(range: SelectionRange, from: number, to: number, f: Form): Edi
   };
 }
 
-/** The element function a command produces (a show rule on it changes what the command renders). */
-const ELEMENTS: Record<MarkupKind, string> = { Strong: "strong", Emph: "emph", Equation: "math.equation", Raw: "raw" };
-
 function runWrap(state: EditorState, cmd: WrapCommand): FormatResult {
   const doc = state.doc;
   const ctx = context(doc);
   const { text, root } = ctx;
-  const element = cmd.ownFunction ?? (cmd.ownMarkup ? ELEMENTS[cmd.ownMarkup] : null);
-  if (element && ctx.showTargets.has(element)) return refusal(`a show rule restyles ${element}`);
   const own: OwnNode[] = [
     ...(cmd.ownMarkup ? markupNodes(root, cmd.ownMarkup) : []),
     ...(cmd.ownFunction ? callNodes(root, text, cmd.ownFunction, true) : []),
@@ -719,6 +708,7 @@ function lineRefusal(ctx: Ctx, lines: Array<{ from: number; to: number }>, keeps
   for (const l of lines) {
     if (ctx.codeLines.some(([a, b]) => l.from <= b && a <= l.to)) return "the line holds a code statement";
     if (ctx.blocks.some((b) => b.kind === "x" && b.from <= l.to && l.from <= b.to)) return "the line is part of a raw block, figure or equation";
+    if (ctx.brackets.some((p) => l.from <= p && p < l.to)) return "the line holds a content block's bracket";
     if (!keepsLabels(l) && ctx.labels.some((x) => l.from <= x.from && x.to <= l.to)) return "the line holds a label";
   }
   return null;
