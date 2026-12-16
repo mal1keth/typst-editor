@@ -1264,3 +1264,71 @@ they don't relax it.
 3. **Show-rule scope.** A string show rule (`#show "cat": "dog"`) applies only to text after the rule's
    line, as in Typst. Text before it is expected unchanged.
 Applies to: X-01 (oracle), X-02 (commands)
+
+## D-053: Content blocks are block containers
+Source: the fourth review of PR #5, I-5. `collectBlocks` treats a content block (`#[…]`, `#text(…)[…]`,
+`#box[…]`, any function's `[…]` argument) as part of one paragraph, so structure inside it goes unchecked.
+Decision:
+- **(a) Recursion.** When a ContentBlock's Markup holds block-level children (a Parbreak, ListItem,
+  EnumItem, Heading or TermItem), `collectBlocks` recurses into it.
+  - Its children become blocks of their own, keyed by their content-block nesting path, with list depth and
+    heading level measured inside that block.
+  - A ContentBlock with only inline content stays part of the enclosing paragraph.
+  - The single-block rule for inline commands (D-048(a)) and the validator's structure check (D-048(c)) both
+    use these blocks.
+- **(b) Unclosed `[`.** Any edit whose span lies inside, or after the start of, a ContentBlock that has a
+  syntax error (an unclosed `[`) is refused.
+- **(c) Line commands** inside a content block follow D-048(b) and D-051(c) with the block-container
+  structure. For example, "Normal text" on a heading inside `#[…]` that would join the next paragraph is
+  refused.
+Applies to: Y-02
+
+## D-054: Quotes and element show rules belong in the oracle, not the product
+Source: the fourth review, I-6 and N-8. Typst's HTML export resolves smart quotes per element, and shows
+`#show emph: strong` as `<strong>`. The app's renderer (typst.ts PDF and canvas) shows neither difference:
+570 refused selections gave identical PDF text.
+Decision:
+- **(a) Product.** Delete the smart-quote refusal and the refusal of a command whose own element is the
+  target of an element show rule. Both block common edits for no rendering reason. Add tests:
+  - Bold on `team` in `team's`;
+  - Bold on a word inside `"…"` and inside `'…'`;
+  - Bold on `don` in `don't`;
+  - italic in a document with `#show emph: strong`.
+  All of these are accepted.
+- **(b) Oracle: quotes.** Every text comparison normalises quote characters (`' ‘ ’ ‚ " “ ” „` to one
+  single-quote and one double-quote form) before comparing.
+- **(c) Oracle: element show rules.** When element show rules of the form `#show A: B` (both of strong,
+  emph, underline, strike, highlight, super, sub, smallcaps) are in effect at the edit, which means before
+  its line and in the same scope, the expected element in step 5 is mapped through them.
+  - Map through the chain: `emph` with `#show emph: strong` expects `strong`.
+  - Any other show rule on the command's element (a function, a `set` in the rule, a selector with `.where`)
+    skips step 5's element-kind check for that case. The structure and text checks still run.
+- **(d) Double-click metric.** The realistic report the reviewer wrote becomes a fixture:
+  `apps/web/src/components/Editor/__fixtures__/realistic-report.typ`.
+  - For every word, the selection is CodeMirror's `EditorState.wordAt` range, built with the editor's real
+    extensions (no multiple selections). Bold, italic, underline and setTextColour each run on it.
+  - The render fuzz test reports the refusal rate for each.
+  - The test fails if any of those four refuses more than 8% of words.
+  - Every accepted result must pass the oracle (steps 1 to 5).
+Applies to: Y-01 (oracle), Y-02 (product)
+
+## D-055: Partial parsing, with an equivalence guarantee (was D-050)
+Supersedes: D-050.
+Decision:
+- **Slicing.** The validator parses only the affected region. That region is the top-level blocks overlapping
+  the edit, plus one top-level block on each side, cut at top-level Parbreak boundaries of `before`.
+  - A cut is valid only where the boundary is a Parbreak directly in the root Markup: not inside a content
+    block, raw, equation or code.
+  - If there are no valid cut points, parse the whole document.
+- **Equivalence test.** A new test, `formatValidate.equivalence.test.ts`, runs every candidate the D-043 and
+  render fuzz generators produce (at least 5,000) through the sliced and the whole-document validator. The
+  two decisions must be identical.
+- **Timing.**
+  - Measure the time per click on a 550,000-character document (the realistic report repeated) for bold on
+    one word, with and without slicing.
+  - Report the median of 20 clicks.
+  - The test asserts the sliced median is below 50 ms on CI hardware, or 25% of the whole-document time,
+    whichever is larger.
+- **Fallback.** If equivalence can't be reached, keep whole-document parsing, report why, and leave the timing
+  as a follow-up.
+Applies to: Y-03
