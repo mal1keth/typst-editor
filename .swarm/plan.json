@@ -1632,6 +1632,947 @@
    ],
    "acceptance": "cd tests/parity && PARITY_TARGET=node pnpm exec vitest run test/serving/static.test.ts && pnpm --filter @typst-editor/parity type-check && pnpm --filter @typst-editor/parity lint",
    "spec": "See .swarm/specs/K3-13.md"
+  },
+  {
+   "id": "R-01",
+   "title": "Skeleton: crate upgrade, lib/bin split, config, state, errors, DB + schema, health, stubs",
+   "kind": "impl",
+   "tier": "std",
+   "risk": "high",
+   "owns": [
+    "rust-server/"
+   ],
+   "reads": [
+    ".swarm/DESIGN.md",
+    "docs/phase-r-parity-inventory.md (sections 0, 1a, 2, 7)",
+    "apps/server/src/index.ts",
+    "apps/server/src/app.ts",
+    "apps/server/src/db/init.ts",
+    "apps/server/src/db/index.ts",
+    "apps/server/src/lib/jwt.ts",
+    "apps/server/test/jwt-secret.test.ts",
+    "rust-server/Cargo.toml",
+    "rust-server/src/db/schema.rs"
+   ],
+   "decisions": [
+    "D-001",
+    "D-002",
+    "D-003",
+    "D-004",
+    "D-005",
+    "D-009",
+    "D-011",
+    "D-012",
+    "D-013",
+    "D-014",
+    "D-016",
+    "D-017",
+    "D-018",
+    "D-022",
+    "D-023",
+    "D-025",
+    "D-020",
+    "D-021",
+    "D-033",
+    "D-008"
+   ],
+   "depends_on": [],
+   "acceptance": "bash .swarm/cargo.sh build && bash .swarm/cargo.sh test",
+   "spec": "See .swarm/specs/R-01.md"
+  },
+  {
+   "id": "R-02",
+   "title": "HTTP layer: request log, CORS, cookies, lenient JSON bodies, JS string helpers",
+   "kind": "impl",
+   "tier": "std",
+   "risk": "normal",
+   "owns": [
+    "rust-server/src/http/"
+   ],
+   "reads": [
+    ".swarm/DESIGN.md",
+    "docs/phase-r-parity-inventory.md (sections 4a, 7)",
+    "apps/server/src/app.ts",
+    "node_modules/.pnpm/hono@4.12.5/node_modules/hono/dist/middleware/cors/index.js",
+    "node_modules/.pnpm/hono@4.12.5/node_modules/hono/dist/middleware/logger/index.js",
+    "node_modules/.pnpm/hono@4.12.5/node_modules/hono/dist/utils/cookie.js",
+    "apps/server/test/health-log.test.ts"
+   ],
+   "decisions": [
+    "D-001",
+    "D-002",
+    "D-003",
+    "D-004",
+    "D-005",
+    "D-009",
+    "D-020",
+    "D-019",
+    "D-021",
+    "D-018",
+    "D-031"
+   ],
+   "depends_on": [
+    "K0-03",
+    "K1-01",
+    "R-01"
+   ],
+   "acceptance": "bash .swarm/cargo.sh build && bash .swarm/cargo.sh test && cd tests/parity && PARITY_TARGET=rust pnpm exec vitest run test/harness/ test/security/smoke.test.ts",
+   "spec": "See .swarm/specs/R-02.md"
+  },
+  {
+   "id": "R-03",
+   "title": "Data shapes: row models, timestamps, user deletion",
+   "kind": "impl",
+   "tier": "std",
+   "risk": "normal",
+   "owns": [
+    "rust-server/src/db/models.rs",
+    "rust-server/src/db/users.rs",
+    "rust-server/src/time.rs",
+    "rust-server/src/db/schema.rs"
+   ],
+   "reads": [
+    ".swarm/DESIGN.md",
+    "docs/phase-r-parity-inventory.md (section 1)",
+    "apps/server/src/db/schema.ts",
+    "apps/server/src/lib/users.ts",
+    "apps/server/src/lib/history.ts",
+    "apps/server/test/claim.test.ts",
+    "apps/server/test/schema-templates.test.ts"
+   ],
+   "decisions": [
+    "D-001",
+    "D-002",
+    "D-003",
+    "D-004",
+    "D-005",
+    "D-009",
+    "D-017",
+    "D-018"
+   ],
+   "depends_on": [
+    "K0-03",
+    "K1-01",
+    "R-01"
+   ],
+   "acceptance": "bash .swarm/cargo.sh build && bash .swarm/cargo.sh test && cd tests/parity && PARITY_TARGET=rust pnpm exec vitest run test/harness/ test/security/smoke.test.ts",
+   "spec": "See .swarm/specs/R-03.md"
+  },
+  {
+   "id": "R-04",
+   "title": "Security primitives and storage: path helper, strict decoding, rate limits, same-origin, body limit, Content-Disposition",
+   "kind": "impl",
+   "tier": "std",
+   "risk": "high",
+   "owns": [
+    "rust-server/src/security/",
+    "rust-server/src/storage.rs"
+   ],
+   "reads": [
+    ".swarm/DESIGN.md",
+    "docs/phase-r-parity-inventory.md (sections 3a, 4a)",
+    "apps/server/src/lib/storage.ts",
+    "apps/server/src/middleware/rate-limit.ts",
+    "apps/server/src/middleware/same-origin.ts",
+    "apps/server/src/lib/content-disposition.ts",
+    "apps/server/src/app.ts",
+    "apps/server/test/storage.test.ts",
+    "apps/server/test/rate-limit.test.ts",
+    "apps/server/test/content-disposition.test.ts",
+    "apps/server/test/routes-path.test.ts"
+   ],
+   "decisions": [
+    "D-001",
+    "D-002",
+    "D-003",
+    "D-004",
+    "D-005",
+    "D-009",
+    "D-027",
+    "D-018",
+    "D-016",
+    "D-031"
+   ],
+   "depends_on": [
+    "K0-03",
+    "K1-01",
+    "R-01",
+    "R-03"
+   ],
+   "acceptance": "bash .swarm/cargo.sh build && bash .swarm/cargo.sh test && cd tests/parity && PARITY_TARGET=rust pnpm exec vitest run test/harness/ test/security/smoke.test.ts",
+   "spec": "See .swarm/specs/R-04.md"
+  },
+  {
+   "id": "R-05",
+   "title": "Auth core: JWT (jose-compatible), bcrypt, sessions, last-seen, project access, guest helpers",
+   "kind": "impl",
+   "tier": "std",
+   "risk": "high",
+   "owns": [
+    "rust-server/src/auth/",
+    "rust-server/src/guests.rs"
+   ],
+   "reads": [
+    ".swarm/DESIGN.md",
+    "docs/phase-r-parity-inventory.md (sections 1b, 1c, 3b, 4a)",
+    "apps/server/src/lib/jwt.ts",
+    "apps/server/src/lib/password.ts",
+    "apps/server/src/lib/auth-cookie.ts",
+    "apps/server/src/lib/guest.ts",
+    "apps/server/src/middleware/auth.ts",
+    "apps/server/src/middleware/guest.ts",
+    "apps/server/src/middleware/permissions.ts",
+    "apps/server/src/routes/projects.ts (lines 88-102)",
+    "apps/server/test/guest-auth.test.ts",
+    "apps/server/test/oauth.test.ts"
+   ],
+   "decisions": [
+    "D-001",
+    "D-002",
+    "D-003",
+    "D-004",
+    "D-005",
+    "D-009",
+    "D-024",
+    "D-017",
+    "D-018",
+    "D-016",
+    "D-015"
+   ],
+   "depends_on": [
+    "K0-03",
+    "K1-01",
+    "R-02",
+    "R-03",
+    "R-04"
+   ],
+   "acceptance": "bash .swarm/cargo.sh build && bash .swarm/cargo.sh test && cd tests/parity && PARITY_TARGET=rust pnpm exec vitest run test/harness/ test/security/smoke.test.ts",
+   "spec": "See .swarm/specs/R-05.md"
+  },
+  {
+   "id": "R-06",
+   "title": "Auth routes: register, login, set-password, logout, dev-login, me",
+   "kind": "impl",
+   "tier": "std",
+   "risk": "normal",
+   "owns": [
+    "rust-server/src/routes/auth.rs"
+   ],
+   "reads": [
+    ".swarm/DESIGN.md",
+    "docs/phase-r-parity-inventory.md (section 4b)",
+    "apps/server/src/routes/auth.ts",
+    "apps/server/test/templates-routes.test.ts (lines 655-721)",
+    "apps/server/test/rate-limit.test.ts"
+   ],
+   "decisions": [
+    "D-001",
+    "D-002",
+    "D-003",
+    "D-004",
+    "D-005",
+    "D-009",
+    "D-015",
+    "D-019",
+    "D-020",
+    "D-018",
+    "D-014"
+   ],
+   "depends_on": [
+    "K0-03",
+    "K1-01",
+    "K1-03",
+    "K1-04",
+    "K1-05",
+    "K1-06",
+    "K1-10",
+    "K1-13",
+    "K1-14",
+    "R-05"
+   ],
+   "acceptance": "bash .swarm/cargo.sh build && bash .swarm/cargo.sh test && cd tests/parity && PARITY_TARGET=rust pnpm exec vitest run test/harness/ test/security/smoke.test.ts test/security/jwt-secret.test.ts test/security/jwt-verify.test.ts test/security/rate-limit-login.test.ts test/security/rate-limit-other.test.ts test/security/cors.test.ts test/auth/password-auth.test.ts test/auth/session.test.ts",
+   "spec": "See .swarm/specs/R-06.md"
+  },
+  {
+   "id": "R-07",
+   "title": "GitHub OAuth routes with state check and signed connect cookie",
+   "kind": "impl",
+   "tier": "std",
+   "risk": "normal",
+   "owns": [
+    "rust-server/src/routes/oauth.rs"
+   ],
+   "reads": [
+    ".swarm/DESIGN.md",
+    "docs/phase-r-parity-inventory.md (sections 1c, 3a, 4b)",
+    "apps/server/src/routes/auth.ts (lines 217-430)",
+    "apps/server/src/lib/jwt.ts",
+    "apps/server/test/oauth.test.ts",
+    "apps/server/test/claim.test.ts"
+   ],
+   "decisions": [
+    "D-001",
+    "D-002",
+    "D-003",
+    "D-004",
+    "D-005",
+    "D-009",
+    "D-024",
+    "D-020",
+    "D-015",
+    "D-014",
+    "D-022"
+   ],
+   "depends_on": [
+    "K0-03",
+    "K1-01",
+    "K1-03",
+    "K1-04",
+    "K1-05",
+    "K1-06",
+    "K1-10",
+    "K1-11",
+    "K1-12",
+    "K1-13",
+    "K1-14",
+    "R-06"
+   ],
+   "acceptance": "bash .swarm/cargo.sh build && bash .swarm/cargo.sh test && cd tests/parity && PARITY_TARGET=rust pnpm exec vitest run test/harness/ test/security/smoke.test.ts test/security/jwt-secret.test.ts test/security/jwt-verify.test.ts test/security/rate-limit-login.test.ts test/security/rate-limit-other.test.ts test/security/cors.test.ts test/auth/password-auth.test.ts test/auth/session.test.ts test/auth/oauth.test.ts test/auth/oauth-callback.test.ts",
+   "spec": "See .swarm/specs/R-07.md"
+  },
+  {
+   "id": "R-08",
+   "title": "Projects: CRUD, file routes, files-all, download, starter document, read helpers",
+   "kind": "impl",
+   "tier": "std",
+   "risk": "normal",
+   "owns": [
+    "rust-server/src/routes/projects.rs",
+    "rust-server/src/routes/project_read.rs"
+   ],
+   "reads": [
+    ".swarm/DESIGN.md",
+    "docs/phase-r-parity-inventory.md (section 4c)",
+    "apps/server/src/routes/projects.ts (lines 1-571)",
+    "apps/server/src/routes/project-read.ts",
+    "apps/server/test/guest-limits.test.ts",
+    "apps/server/test/project-starter.test.ts",
+    "apps/server/test/template-toggle.test.ts",
+    "apps/server/test/content-disposition.test.ts"
+   ],
+   "decisions": [
+    "D-001",
+    "D-002",
+    "D-003",
+    "D-004",
+    "D-005",
+    "D-009",
+    "D-015",
+    "D-019",
+    "D-027",
+    "D-014",
+    "D-031",
+    "D-018"
+   ],
+   "depends_on": [
+    "K0-03",
+    "K1-01",
+    "K1-08",
+    "K1-09",
+    "K2-01",
+    "K2-02",
+    "K2-03",
+    "K2-04",
+    "K2-06",
+    "R-05"
+   ],
+   "acceptance": "bash .swarm/cargo.sh build && bash .swarm/cargo.sh test && cd tests/parity && PARITY_TARGET=rust pnpm exec vitest run test/harness/ test/security/smoke.test.ts test/projects/starter.test.ts test/projects/crud.test.ts test/projects/files.test.ts test/projects/files-all-download.test.ts test/projects/file-paths.test.ts test/security/storage.test.ts test/security/content-disposition.test.ts",
+   "spec": "See .swarm/specs/R-08.md"
+  },
+  {
+   "id": "R-09",
+   "title": "Guests: claim on sign-in, idle-guest cleanup, POST /api/auth/guest",
+   "kind": "impl",
+   "tier": "std",
+   "risk": "high",
+   "owns": [
+    "rust-server/src/claim.rs",
+    "rust-server/src/cleanup.rs",
+    "rust-server/src/routes/guest.rs"
+   ],
+   "reads": [
+    ".swarm/DESIGN.md",
+    "docs/phase-r-parity-inventory.md (sections 3b, 6)",
+    "apps/server/src/lib/claim.ts",
+    "apps/server/src/lib/cleanup.ts",
+    "apps/server/src/lib/users.ts",
+    "apps/server/src/routes/auth.ts (lines 466-532)",
+    "apps/server/test/claim.test.ts",
+    "apps/server/test/cleanup.test.ts",
+    "apps/server/test/guest-auth.test.ts"
+   ],
+   "decisions": [
+    "D-001",
+    "D-002",
+    "D-003",
+    "D-004",
+    "D-005",
+    "D-009",
+    "D-017",
+    "D-014",
+    "D-022",
+    "D-015"
+   ],
+   "depends_on": [
+    "K0-03",
+    "K1-01",
+    "K1-02",
+    "K1-08",
+    "K1-09",
+    "K1-11",
+    "K1-12",
+    "K1-13",
+    "K1-14",
+    "K1-15",
+    "K1-16",
+    "K1-18",
+    "K1-19",
+    "K2-01",
+    "K2-02",
+    "K2-03",
+    "K2-04",
+    "K2-06",
+    "R-07",
+    "R-08"
+   ],
+   "acceptance": "bash .swarm/cargo.sh build && bash .swarm/cargo.sh test && cd tests/parity && PARITY_TARGET=rust pnpm exec vitest run test/harness/ test/security/smoke.test.ts test/auth/ test/projects/starter.test.ts test/projects/crud.test.ts test/projects/files.test.ts test/projects/files-all-download.test.ts test/projects/file-paths.test.ts test/security/storage.test.ts test/security/content-disposition.test.ts test/guests/guest-auth.test.ts test/guests/claim.test.ts test/guests/cleanup.test.ts test/security/body-limit.test.ts",
+   "spec": "See .swarm/specs/R-09.md"
+  },
+  {
+   "id": "R-10",
+   "title": "Share links and anonymous /api/shared access",
+   "kind": "impl",
+   "tier": "std",
+   "risk": "normal",
+   "owns": [
+    "rust-server/src/routes/share.rs"
+   ],
+   "reads": [
+    ".swarm/DESIGN.md",
+    "docs/phase-r-parity-inventory.md (sections 3a, 4d)",
+    "apps/server/src/routes/share.ts",
+    "apps/server/src/routes/project-read.ts",
+    "apps/server/test/share-links.test.ts",
+    "apps/server/test/routes-path.test.ts",
+    "node_modules/.pnpm/zod@3.25.76/node_modules/zod/v3/types.js (lines 400-431)"
+   ],
+   "decisions": [
+    "D-001",
+    "D-002",
+    "D-003",
+    "D-004",
+    "D-005",
+    "D-009",
+    "D-030",
+    "D-015",
+    "D-019",
+    "D-027",
+    "D-018"
+   ],
+   "depends_on": [
+    "K0-03",
+    "K1-01",
+    "K1-02",
+    "K1-03",
+    "K1-04",
+    "K1-05",
+    "K1-06",
+    "K1-07",
+    "K1-08",
+    "K1-09",
+    "K1-10",
+    "K2-01",
+    "K2-02",
+    "K2-03",
+    "K2-04",
+    "K2-06",
+    "K2-07",
+    "K2-08",
+    "R-06",
+    "R-08"
+   ],
+   "acceptance": "bash .swarm/cargo.sh build && bash .swarm/cargo.sh test && cd tests/parity && PARITY_TARGET=rust pnpm exec vitest run test/harness/ test/security/ test/share/ test/projects/starter.test.ts test/projects/crud.test.ts test/projects/files.test.ts test/projects/files-all-download.test.ts test/projects/file-paths.test.ts",
+   "spec": "See .swarm/specs/R-10.md"
+  },
+  {
+   "id": "R-11",
+   "title": "Edit history: record_edit, jsdiff-identical patches, history routes",
+   "kind": "impl",
+   "tier": "std",
+   "risk": "high",
+   "owns": [
+    "rust-server/src/history/",
+    "rust-server/src/routes/history.rs",
+    "rust-server/tests/fixtures/jsdiff-vectors.json",
+    "rust-server/tests/fixtures/gen-jsdiff-vectors.mjs"
+   ],
+   "reads": [
+    ".swarm/DESIGN.md",
+    "docs/phase-r-parity-inventory.md (sections 1a, 4c)",
+    "apps/server/src/lib/history.ts",
+    "apps/server/src/routes/projects.ts (lines 573-746)",
+    "node_modules/.pnpm/diff@8.0.3/node_modules/diff/libesm/diff/base.js",
+    "node_modules/.pnpm/diff@8.0.3/node_modules/diff/libesm/diff/line.js",
+    "node_modules/.pnpm/diff@8.0.3/node_modules/diff/libesm/patch/create.js"
+   ],
+   "decisions": [
+    "D-001",
+    "D-002",
+    "D-003",
+    "D-004",
+    "D-005",
+    "D-009",
+    "D-028",
+    "D-014",
+    "D-017",
+    "D-027"
+   ],
+   "depends_on": [
+    "K0-03",
+    "K1-01",
+    "K1-08",
+    "K1-09",
+    "K2-01",
+    "K2-02",
+    "K2-03",
+    "K2-04",
+    "K2-06",
+    "K2-09",
+    "K2-10",
+    "R-08"
+   ],
+   "acceptance": "bash .swarm/cargo.sh build && bash .swarm/cargo.sh test && cd tests/parity && PARITY_TARGET=rust pnpm exec vitest run test/harness/ test/security/smoke.test.ts test/projects/starter.test.ts test/projects/crud.test.ts test/projects/files.test.ts test/projects/files-all-download.test.ts test/projects/file-paths.test.ts test/security/storage.test.ts test/security/content-disposition.test.ts test/history/",
+   "spec": "See .swarm/specs/R-11.md"
+  },
+  {
+   "id": "R-12",
+   "title": "GitHub client and sync helpers (Octokit-compatible requests, import, incremental pull, push plan)",
+   "kind": "impl",
+   "tier": "std",
+   "risk": "normal",
+   "owns": [
+    "rust-server/src/github/"
+   ],
+   "reads": [
+    ".swarm/DESIGN.md",
+    "docs/phase-r-parity-inventory.md (section 4e)",
+    "apps/server/src/routes/github.ts (lines 1-259, 463-512)",
+    "node_modules/.pnpm/@octokit+request@9.2.4/node_modules/@octokit/request/dist-src/fetch-wrapper.js",
+    "node_modules/.pnpm/@octokit+endpoint@10.1.4/node_modules/@octokit/endpoint/dist-src/util/url-template.js",
+    "rust-server/src/routes/github_routes.rs (at a4bf284)"
+   ],
+   "decisions": [
+    "D-001",
+    "D-002",
+    "D-003",
+    "D-004",
+    "D-005",
+    "D-009",
+    "D-029",
+    "D-017",
+    "D-014",
+    "D-018"
+   ],
+   "depends_on": [
+    "K0-03",
+    "K1-01",
+    "R-03",
+    "R-04"
+   ],
+   "acceptance": "bash .swarm/cargo.sh build && bash .swarm/cargo.sh test && cd tests/parity && PARITY_TARGET=rust pnpm exec vitest run test/harness/ test/security/smoke.test.ts",
+   "spec": "See .swarm/specs/R-12.md"
+  },
+  {
+   "id": "R-13",
+   "title": "GitHub routes",
+   "kind": "impl",
+   "tier": "std",
+   "risk": "high",
+   "owns": [
+    "rust-server/src/routes/github.rs"
+   ],
+   "reads": [
+    ".swarm/DESIGN.md",
+    "docs/phase-r-parity-inventory.md (section 4e)",
+    "apps/server/src/routes/github.ts",
+    "rust-server/src/routes/github_routes.rs (at a4bf284)"
+   ],
+   "decisions": [
+    "D-001",
+    "D-002",
+    "D-003",
+    "D-004",
+    "D-005",
+    "D-009",
+    "D-029",
+    "D-015",
+    "D-019",
+    "D-018"
+   ],
+   "depends_on": [
+    "K0-03",
+    "K1-01",
+    "K1-02",
+    "K1-03",
+    "K1-04",
+    "K1-05",
+    "K1-06",
+    "K1-07",
+    "K1-08",
+    "K1-09",
+    "K1-10",
+    "K1-11",
+    "K1-12",
+    "K1-13",
+    "K1-14",
+    "K1-15",
+    "K1-16",
+    "K1-17",
+    "K1-18",
+    "K1-19",
+    "K2-01",
+    "K2-02",
+    "K2-03",
+    "K2-04",
+    "K2-05",
+    "K2-06",
+    "K2-07",
+    "K2-08",
+    "K2-09",
+    "K2-10",
+    "K2-11",
+    "K2-12",
+    "K2-13",
+    "K2-14",
+    "K2-15",
+    "R-09",
+    "R-10",
+    "R-11",
+    "R-12"
+   ],
+   "acceptance": "bash .swarm/cargo.sh build && bash .swarm/cargo.sh test && cd tests/parity && PARITY_TARGET=rust pnpm exec vitest run test/harness/ test/security/ test/auth/ test/guests/ test/projects/ test/share/ test/history/ test/github/",
+   "spec": "See .swarm/specs/R-13.md"
+  },
+  {
+   "id": "R-14",
+   "title": "Templates core: seeding, ownership, hand-over, list/find/copy",
+   "kind": "impl",
+   "tier": "std",
+   "risk": "normal",
+   "owns": [
+    "rust-server/src/templates/"
+   ],
+   "reads": [
+    ".swarm/DESIGN.md",
+    "docs/phase-r-parity-inventory.md (sections 3c, 6)",
+    "apps/server/src/lib/templates.ts",
+    "apps/server/test/templates-seed.test.ts",
+    "apps/server/test/fixtures/templates/"
+   ],
+   "decisions": [
+    "D-001",
+    "D-002",
+    "D-003",
+    "D-004",
+    "D-005",
+    "D-009",
+    "D-014",
+    "D-017",
+    "D-018",
+    "D-022"
+   ],
+   "depends_on": [
+    "K0-03",
+    "K1-01",
+    "R-04",
+    "R-05"
+   ],
+   "acceptance": "bash .swarm/cargo.sh build && bash .swarm/cargo.sh test && cd tests/parity && PARITY_TARGET=rust pnpm exec vitest run test/harness/ test/security/smoke.test.ts",
+   "spec": "See .swarm/specs/R-14.md"
+  },
+  {
+   "id": "R-15",
+   "title": "Template routes: public reads, thumbnail, per-visitor copy",
+   "kind": "impl",
+   "tier": "std",
+   "risk": "normal",
+   "owns": [
+    "rust-server/src/routes/templates.rs"
+   ],
+   "reads": [
+    ".swarm/DESIGN.md",
+    "docs/phase-r-parity-inventory.md (section 4f)",
+    "apps/server/src/routes/templates.ts",
+    "apps/server/test/templates-routes.test.ts",
+    "apps/server/test/template-toggle.test.ts"
+   ],
+   "decisions": [
+    "D-001",
+    "D-002",
+    "D-003",
+    "D-004",
+    "D-005",
+    "D-009",
+    "D-015",
+    "D-014",
+    "D-018"
+   ],
+   "depends_on": [
+    "K0-03",
+    "K1-01",
+    "K1-08",
+    "K1-09",
+    "K1-11",
+    "K1-12",
+    "K1-13",
+    "K1-14",
+    "K1-15",
+    "K2-01",
+    "K2-02",
+    "K2-03",
+    "K2-04",
+    "K2-06",
+    "K3-01",
+    "K3-02",
+    "K3-03",
+    "K3-04",
+    "K3-06",
+    "K3-07",
+    "K3-08",
+    "R-09",
+    "R-14"
+   ],
+   "acceptance": "bash .swarm/cargo.sh build && bash .swarm/cargo.sh test && cd tests/parity && PARITY_TARGET=rust pnpm exec vitest run test/harness/ test/security/smoke.test.ts test/auth/ test/projects/starter.test.ts test/projects/crud.test.ts test/projects/files.test.ts test/projects/files-all-download.test.ts test/projects/file-paths.test.ts test/security/storage.test.ts test/security/content-disposition.test.ts test/templates/public-reads.test.ts test/templates/copy.test.ts test/templates/isolation.test.ts test/templates/cross-site.test.ts test/templates/seed.test.ts test/templates/seed-ownership.test.ts test/templates/schema.test.ts",
+   "spec": "See .swarm/specs/R-15.md"
+  },
+  {
+   "id": "R-16",
+   "title": "Thumbnails: Typst CLI renders, registry, debounce, start-up",
+   "kind": "impl",
+   "tier": "std",
+   "risk": "high",
+   "owns": [
+    "rust-server/src/thumbnails/"
+   ],
+   "reads": [
+    ".swarm/DESIGN.md",
+    "docs/phase-r-parity-inventory.md (section 6)",
+    "apps/server/src/lib/thumbnails.ts",
+    "apps/server/test/thumbnails.test.ts"
+   ],
+   "decisions": [
+    "D-001",
+    "D-002",
+    "D-003",
+    "D-004",
+    "D-005",
+    "D-009",
+    "D-026",
+    "D-014",
+    "D-022",
+    "D-025",
+    "D-008"
+   ],
+   "depends_on": [
+    "K0-03",
+    "K1-01",
+    "K2-11",
+    "K2-12",
+    "K2-13",
+    "K2-14",
+    "K2-15",
+    "K3-01",
+    "K3-02",
+    "K3-03",
+    "K3-04",
+    "K3-05",
+    "K3-06",
+    "K3-07",
+    "K3-08",
+    "K3-09",
+    "K3-10",
+    "K3-11",
+    "R-13",
+    "R-15"
+   ],
+   "acceptance": "bash .swarm/cargo.sh build && bash .swarm/cargo.sh test && cd tests/parity && PARITY_TARGET=rust pnpm exec vitest run test/harness/ test/security/smoke.test.ts test/github/ test/templates/ test/thumbnails/",
+   "spec": "See .swarm/specs/R-16.md"
+  },
+  {
+   "id": "R-17",
+   "title": "Serving: static WEB_DIST, SPA fallback, gallery page metadata",
+   "kind": "impl",
+   "tier": "std",
+   "risk": "normal",
+   "owns": [
+    "rust-server/src/serving.rs",
+    "rust-server/src/html_meta.rs",
+    "rust-server/src/http/logging.rs",
+    "rust-server/src/http/cors.rs"
+   ],
+   "reads": [
+    ".swarm/DESIGN.md",
+    "docs/phase-r-parity-inventory.md (section 7)",
+    "apps/server/src/app.ts",
+    "apps/server/src/lib/html-meta.ts",
+    "apps/server/test/html-meta.test.ts",
+    "apps/server/test/health-log.test.ts"
+   ],
+   "decisions": [
+    "D-001",
+    "D-002",
+    "D-003",
+    "D-004",
+    "D-005",
+    "D-009",
+    "D-020",
+    "D-021",
+    "D-031",
+    "D-022"
+   ],
+   "depends_on": [
+    "K0-03",
+    "K1-01",
+    "K3-01",
+    "K3-12",
+    "K3-13",
+    "R-15"
+   ],
+   "acceptance": "bash .swarm/cargo.sh build && bash .swarm/cargo.sh test && cd tests/parity && PARITY_TARGET=rust pnpm exec vitest run test/harness/ test/security/smoke.test.ts test/serving/ test/templates/public-reads.test.ts",
+   "spec": "See .swarm/specs/R-17.md"
+  },
+  {
+   "id": "R-18",
+   "title": "Rust Docker image and CI (cargo, parity against both servers, image checks)",
+   "kind": "impl",
+   "tier": "std",
+   "risk": "normal",
+   "owns": [
+    "rust-server/Dockerfile",
+    "rust-server/Dockerfile.dockerignore",
+    "rust-server/docker-entrypoint.sh",
+    ".github/workflows/ci.yml"
+   ],
+   "reads": [
+    ".swarm/DESIGN.md",
+    "docs/phase-r-parity-inventory.md (section 7)",
+    "Dockerfile",
+    ".dockerignore",
+    "docker-entrypoint.sh",
+    "docker-compose.yml",
+    ".github/workflows/ci.yml"
+   ],
+   "decisions": [
+    "D-001",
+    "D-002",
+    "D-003",
+    "D-004",
+    "D-005",
+    "D-009",
+    "D-033",
+    "D-023",
+    "D-025",
+    "D-011"
+   ],
+   "depends_on": [
+    "K0-03",
+    "K1-01",
+    "K1-02",
+    "K1-03",
+    "K1-04",
+    "K1-05",
+    "K1-06",
+    "K1-07",
+    "K1-08",
+    "K1-09",
+    "K1-10",
+    "K1-11",
+    "K1-12",
+    "K1-13",
+    "K1-14",
+    "K1-15",
+    "K1-16",
+    "K1-17",
+    "K1-18",
+    "K1-19",
+    "K2-01",
+    "K2-02",
+    "K2-03",
+    "K2-04",
+    "K2-05",
+    "K2-06",
+    "K2-07",
+    "K2-08",
+    "K2-09",
+    "K2-10",
+    "K2-11",
+    "K2-12",
+    "K2-13",
+    "K2-14",
+    "K2-15",
+    "K3-01",
+    "K3-02",
+    "K3-03",
+    "K3-04",
+    "K3-05",
+    "K3-06",
+    "K3-07",
+    "K3-08",
+    "K3-09",
+    "K3-10",
+    "K3-11",
+    "K3-12",
+    "K3-13",
+    "R-09",
+    "R-10",
+    "R-13",
+    "R-16",
+    "R-17"
+   ],
+   "acceptance": "bash .swarm/cargo.sh build && bash .swarm/cargo.sh test && cd tests/parity && PARITY_TARGET=rust pnpm exec vitest run test/harness/ test/security/ test/auth/ test/guests/ test/projects/ test/share/ test/history/ test/github/ test/templates/ test/thumbnails/ test/serving/",
+   "spec": "See .swarm/specs/R-18.md"
+  },
+  {
+   "id": "R-19",
+   "title": "WebSocket (placeholder until the protocol settles)",
+   "kind": "impl",
+   "tier": "std",
+   "risk": "normal",
+   "owns": [
+    "rust-server/src/ws/"
+   ],
+   "reads": [
+    ".swarm/DESIGN.md",
+    "docs/phase-r-parity-inventory.md (section 5)",
+    "apps/server/src/ws/",
+    "docs/reconnect-duplication-2026-12-04.md (on origin/fix/reconnect-duplication)"
+   ],
+   "decisions": [
+    "D-001",
+    "D-002",
+    "D-003",
+    "D-004",
+    "D-005",
+    "D-009",
+    "D-034",
+    "D-025",
+    "D-014"
+   ],
+   "depends_on": [
+    "R-18"
+   ],
+   "acceptance": "bash .swarm/cargo.sh build && bash .swarm/cargo.sh test && cd tests/parity && PARITY_TARGET=rust pnpm exec vitest run test/ws/",
+   "spec": "See .swarm/specs/R-19.md"
   }
  ]
 }
