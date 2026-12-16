@@ -13,6 +13,9 @@ impl Collab {
     }
 
     pub async fn flush_all(&self) {}
+
+    // SWARM-PATCH(R-13): D-039 push flushes open docs first; no-op until R-19 implements it.
+    pub async fn flush_project(&self, _project_id: &str) {}
 }
 
 impl Default for Collab {
