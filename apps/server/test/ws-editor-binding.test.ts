@@ -10,6 +10,7 @@ import { describe, it, expect, vi, beforeAll, afterEach } from "vitest";
 import { serve, type ServerType } from "@hono/node-server";
 import { Hono } from "hono";
 import WsWebSocket, { type WebSocketServer } from "ws";
+import { decodeClientFrame, decodeServerFrame, flattenServerFrame } from "./ws-frames.js";
 import { readProjectFile, writeProjectFile } from "../src/lib/storage.js";
 import { authCookie, createProject, createShareLink, createUser } from "./helpers.js";
 
@@ -185,9 +186,12 @@ const onmessageAttribute = Object.getOwnPropertyDescriptor(WsWebSocket.prototype
 
 interface ServerMessage {
   type: string;
+  data?: number[];
 }
 interface ClientMessage {
   type: string;
+  data?: number[];
+  seq?: number;
   base?: number[];
 }
 
@@ -209,7 +213,9 @@ class TestSocket extends WsWebSocket {
     const cookie = cookieFor(url);
     super(url, { headers: cookie === null ? {} : { Cookie: cookie } });
     TestSocket.all.push(this);
-    this.on("message", (data) => this.received.push(JSON.parse(String(data))));
+    this.on("message", (data, isBinary) =>
+      this.received.push(flattenServerFrame(decodeServerFrame(data, isBinary))),
+    );
     Object.defineProperty(this, "onmessage", {
       get: () => onmessageAttribute.get!.call(this),
       set: (handler: ((event: { data: unknown }) => void) | null) => {
@@ -217,7 +223,7 @@ class TestSocket extends WsWebSocket {
           handler &&
           ((event: { data: unknown }) => {
             const run = () => {
-              this.log.push(`handled:${JSON.parse(String(event.data)).type}`);
+              this.log.push(`handled:${flattenServerFrame(decodeServerFrame(event.data)).type}`);
               handler.call(this, event);
             };
             const deliver = () => {
@@ -233,7 +239,13 @@ class TestSocket extends WsWebSocket {
   }
 
   override send(data: Parameters<WsWebSocket["send"]>[0], ...rest: unknown[]): void {
-    const msg: ClientMessage = JSON.parse(String(data));
+    const frame = decodeClientFrame(data);
+    const msg: ClientMessage = {
+      type: "update",
+      data: Array.from(frame.update),
+      seq: frame.header.seq as number,
+      base: frame.base ? Array.from(frame.base) : undefined,
+    };
     this.sent.push(msg);
     this.log.push(msg.type === "update" && msg.base !== undefined ? "sent:restore" : `sent:${msg.type}`);
     (super.send as (...args: unknown[]) => void)(data, ...rest);
