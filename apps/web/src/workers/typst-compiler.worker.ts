@@ -8,6 +8,7 @@ import {
   initOptions,
   type TypstCompiler,
 } from "@myriaddreamin/typst.ts";
+import { compilerWasmUrl } from "@/lib/typst-wasm";
 import type { WorkerPerf, WorkerResource } from "@/lib/perf";
 
 let compiler: TypstCompiler | null = null;
@@ -28,10 +29,6 @@ function newGeneration() {
 function dropIncr() {
   incr?.release();
   incr = null;
-}
-
-function wasmUrl(pkg: string, name: string) {
-  return `https://cdn.jsdelivr.net/npm/@myriaddreamin/${name}@${pkg}/pkg/${name.replace(/-/g, "_")}_bg.wasm`;
 }
 
 // ---------------------------------------------------------------------------
@@ -231,7 +228,7 @@ async function ensureCompiler(version: string, perf: PerfLog | null): Promise<Ty
 
     const c = createTypstCompiler();
     await c.init({
-      getModule: () => wasmUrl(version, "typst-ts-web-compiler"),
+      getModule: () => compilerWasmUrl,
       beforeBuild: [
         initOptions.withAccessModel(accessModel),
         initOptions.withPackageRegistry(packageRegistry),
@@ -352,6 +349,7 @@ self.onmessage = async (e: MessageEvent) => {
   try {
     if (msg.type === "compile") {
       const c = await ensureCompiler(msg.version, perf);
+      self.postMessage({ id: msg.id, type: "started" });
 
       // Mount files if requested (first compile, or files changed)
       if (msg.needsMount) {

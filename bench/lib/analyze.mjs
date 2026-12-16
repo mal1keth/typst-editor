@@ -35,8 +35,8 @@ export function summarizeLoaf(loaf = [], longtask = []) {
   };
 }
 
-const COMPILER_WASM = /typst_ts_web_compiler_bg\.wasm/;
-const RENDERER_WASM = /typst_ts_renderer_bg\.wasm/;
+const COMPILER_WASM = /typst_ts_web_compiler_bg[^/]*\.wasm/;
+const RENDERER_WASM = /typst_ts_renderer_bg[^/]*\.wasm/;
 
 /** Shape resource timing entries and classify them (cdn vs same-origin, kind). */
 export function shapeResources(list = [], host) {
