@@ -475,3 +475,75 @@ describe("transaction metadata (D-002)", () => {
     expect(tr.scrollIntoView).toBe(true);
   });
 });
+
+describe("D-030 robustness", () => {
+  function back(text: string, anchor: number, head: number): EditorState {
+    return EditorState.create({ doc: text, selection: EditorSelection.single(anchor, head) });
+  }
+
+  it("(a) bold with the caret inside a Devanagari word wraps the whole word", () => {
+    expect(run(bold, "कि‸ताब")).toBe("*कि‸ताब*");
+  });
+
+  it("(a) a decomposed accent stays one word", () => {
+    expect(run(bold, "café‸")).toBe("*café‸*");
+  });
+
+  it("(a) an apostrophe between letters belongs to the word", () => {
+    expect(run(bold, "don‸'t")).toBe("*don‸'t*");
+  });
+
+  it("(a) findLabels finds a Devanagari label", () => {
+    expect(findLabels("= परिचय <परिचय>")).toEqual(["परिचय"]);
+  });
+
+  it("(b) bold on a selection with inner markers wraps instead of unwrapping", () => {
+    expect(docAfter(bold, "‹*Note:* see the *appendix*›")).toBe("**Note:* see the *appendix**");
+  });
+
+  it("(b) strike on a selection of two strike/link calls wraps", () => {
+    expect(docAfter(strike, '‹#strike[old] price #link("x")[here]›')).toBe(
+      '#strike[#strike[old] price #link("x")[here]]',
+    );
+  });
+
+  it("(b) italic on 'var' inside my_var_name wraps", () => {
+    expect(run(italic, "my_‹var›_name")).toBe("my__‹var›__name");
+  });
+
+  it("(b) math on '$a$ and $b$' wraps", () => {
+    expect(docAfter(math, "‹$a$ and $b$›")).toBe("$$a$ and $b$$");
+  });
+
+  it("(c) an empty bold pair toggles off", () => {
+    expect(run(bold, "a *‸*")).toBe("a ‸");
+  });
+
+  it("(c) an empty function pair toggles off", () => {
+    expect(run(underline, "#underline[‸]")).toBe("‸");
+  });
+
+  it("(d) a backward selection stays backward after bold, underline and setTextColour", () => {
+    for (const fn of [bold, underline, (s: EditorState) => setTextColour(s, "red")]) {
+      const state = back("abc def", 6, 4);
+      const next = state.update(fn(state)!).state;
+      const r = next.selection.main;
+      expect(r.anchor).toBeGreaterThan(r.head);
+      expect(next.sliceDoc(r.from, r.to)).toBe("de");
+    }
+  });
+
+  it("(e) insertReference inside a word spaces both sides", () => {
+    expect(run((s) => insertReference(s, "intro"), "hel‸lo")).toBe("hel @intro‸ lo");
+  });
+
+  it("(f) findLabels ignores labels in raw blocks, spans and comments", () => {
+    const text = "```\n<div>\n```\n`<b>`\n// <x>\n/* <y> */\n<intro>";
+    expect(findLabels(text)).toEqual(["intro"]);
+  });
+
+  it("(g) toggleList removes a bare marker line", () => {
+    expect(docAfter((s) => toggleList(s, "-"), "‸-")).toBe("");
+    expect(docAfter((s) => toggleList(s, "-"), "  ‸-")).toBe("  ");
+  });
+});

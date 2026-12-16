@@ -7,7 +7,8 @@ export type TypstColour = "red" | "orange" | "green" | "blue" | "purple" | "gray
 
 export const TYPST_COLOURS: readonly TypstColour[] = ["red", "orange", "green", "blue", "purple", "gray"];
 
-const WORD_CHAR = /[\p{L}\p{N}]/u;
+const WORD_CHAR = /[\p{L}\p{M}\p{N}]/u;
+const LETTER = /\p{L}/u;
 
 /** D-002 metadata, shared by every non-null spec. */
 function meta(): Pick<TransactionSpec, "userEvent" | "annotations" | "scrollIntoView"> {
@@ -34,14 +35,70 @@ function isWord(ch: string): boolean {
   return ch !== "" && WORD_CHAR.test(ch);
 }
 
+function isLetter(ch: string): boolean {
+  return ch !== "" && LETTER.test(ch);
+}
+
+function isApostrophe(ch: string): boolean {
+  return ch === "'" || ch === "\u2019";
+}
+
+/** D-030(a): is the char just before pos a word char? */
+function wordBefore(doc: Text, pos: number): boolean {
+  const ch = charBefore(doc, pos);
+  if (isApostrophe(ch)) return isLetter(charBefore(doc, pos - ch.length)) && isLetter(charAfter(doc, pos));
+  return isWord(ch);
+}
+
+/** D-030(a): is the char at pos a word char? */
+function wordAfter(doc: Text, pos: number): boolean {
+  const ch = charAfter(doc, pos);
+  if (isApostrophe(ch)) return isLetter(charBefore(doc, pos)) && isLetter(charAfter(doc, pos + ch.length));
+  return isWord(ch);
+}
+
 /** The maximal run of word chars touching pos, or null. */
 function wordAround(doc: Text, pos: number): { from: number; to: number } | null {
-  if (!isWord(charBefore(doc, pos)) && !isWord(charAfter(doc, pos))) return null;
+  if (!wordBefore(doc, pos) && !wordAfter(doc, pos)) return null;
   let from = pos;
-  while (isWord(charBefore(doc, from))) from -= charBefore(doc, from).length;
+  while (wordBefore(doc, from)) from -= charBefore(doc, from).length;
   let to = pos;
-  while (isWord(charAfter(doc, to))) to += charAfter(doc, to).length;
+  while (wordAfter(doc, to)) to += charAfter(doc, to).length;
   return { from, to };
+}
+
+/** A range from a to b (a <= b) with the direction of `like` (D-030(d)). */
+function dirRange(like: SelectionRange, a: number, b: number): SelectionRange {
+  return like.anchor > like.head ? EditorSelection.range(b, a) : EditorSelection.range(a, b);
+}
+
+function bracketsBalance(text: string): boolean {
+  let depth = 0;
+  for (const ch of text) {
+    if (ch === "[") depth += 1;
+    else if (ch === "]") {
+      depth -= 1;
+      if (depth < 0) return false;
+    }
+  }
+  return depth === 0;
+}
+
+/** D-030(b): may the markers around/inside `inner` be unwrapped? */
+function innerOk(open: string, close: string, inner: string): boolean {
+  return open === close ? !inner.includes(open) : bracketsBalance(inner);
+}
+
+/** D-003 rule 1(a) with D-030(b) conditions; returns the outer markers' extent or false. */
+function canUnwrapOutside(doc: Text, from: number, to: number, open: string, close: string): boolean {
+  if (doc.sliceString(Math.max(0, from - open.length), from) !== open) return false;
+  if (doc.sliceString(to, to + close.length) !== close) return false;
+  if (!innerOk(open, close, doc.sliceString(from, to))) return false;
+  if (open === close) {
+    if (wordBefore(doc, from - open.length)) return false;
+    if (wordAfter(doc, to + close.length)) return false;
+  }
+  return true;
 }
 
 function wrapRanges(state: EditorState, open: string, close: string): TransactionSpec {
@@ -49,26 +106,28 @@ function wrapRanges(state: EditorState, open: string, close: string): Transactio
   const spec = state.changeByRange((range) => {
     const { from, to } = range;
     if (!range.empty) {
-      if (
-        doc.sliceString(Math.max(0, from - open.length), from) === open &&
-        doc.sliceString(to, to + close.length) === close
-      ) {
+      if (canUnwrapOutside(doc, from, to, open, close)) {
         return {
           changes: [
             { from: from - open.length, to: from },
             { from: to, to: to + close.length },
           ],
-          range: EditorSelection.range(from - open.length, to - open.length),
+          range: dirRange(range, from - open.length, to - open.length),
         };
       }
       const text = doc.sliceString(from, to);
-      if (text.length >= open.length + close.length && text.startsWith(open) && text.endsWith(close)) {
+      if (
+        text.length >= open.length + close.length &&
+        text.startsWith(open) &&
+        text.endsWith(close) &&
+        innerOk(open, close, text.slice(open.length, text.length - close.length))
+      ) {
         return {
           changes: [
             { from, to: from + open.length },
             { from: to - close.length, to },
           ],
-          range: EditorSelection.range(from, to - open.length - close.length),
+          range: dirRange(range, from, to - open.length - close.length),
         };
       }
       return {
@@ -76,16 +135,24 @@ function wrapRanges(state: EditorState, open: string, close: string): Transactio
           { from, insert: open },
           { from: to, insert: close },
         ],
-        range: EditorSelection.range(from + open.length, to + open.length),
+        range: dirRange(range, from + open.length, to + open.length),
       };
     }
     const pos = from;
+    // D-030(c): an empty pair toggles off.
+    if (
+      pos >= open.length &&
+      doc.sliceString(pos - open.length, pos) === open &&
+      doc.sliceString(pos, pos + close.length) === close
+    ) {
+      return {
+        changes: { from: pos - open.length, to: pos + close.length },
+        range: EditorSelection.cursor(pos - open.length),
+      };
+    }
     const word = wordAround(doc, pos);
     if (word) {
-      if (
-        doc.sliceString(Math.max(0, word.from - open.length), word.from) === open &&
-        doc.sliceString(word.to, word.to + close.length) === close
-      ) {
+      if (canUnwrapOutside(doc, word.from, word.to, open, close)) {
         return {
           changes: [
             { from: word.from - open.length, to: word.from },
@@ -140,7 +207,7 @@ export function setTextColour(state: EditorState, colour: TypstColour): Transact
       changed = true;
       return {
         changes: { from: wordFrom, to: wordFrom + old.length, insert: colour },
-        range: EditorSelection.range(range.anchor + diff, range.head + diff),
+        range: EditorSelection.range(range.anchor + diff, range.head + diff), // direction kept
       };
     }
     changed = true;
@@ -160,7 +227,7 @@ function wrapRange(state: EditorState, range: SelectionRange, open: string, clos
         { from, insert: open },
         { from: to, insert: close },
       ],
-      range: EditorSelection.range(from + open.length, to + open.length),
+      range: dirRange(range, from + open.length, to + open.length),
     };
   }
   const word = wordAround(doc, from);
@@ -240,15 +307,16 @@ export function toggleList(state: EditorState, marker: "-" | "+"): TransactionSp
     for (const l of lines) changes.push({ from: l.from, insert });
   } else {
     const escaped = marker.replace(/[-+]/g, "\\$&");
-    const removeRe = new RegExp(`^\\s*${escaped}\\s`);
+    const removeRe = new RegExp(`^\\s*${escaped}(?:\\s|$)`);
     if (targets.every((l) => removeRe.test(l.text))) {
       for (const l of targets) {
         const indent = /^\s*/.exec(l.text)![0].length;
-        changes.push({ from: l.from + indent, to: l.from + indent + 2 });
+        const hasSpace = /\s/.test(l.text.charAt(indent + 1));
+        changes.push({ from: l.from + indent, to: l.from + indent + (hasSpace ? 2 : 1) });
       }
     } else {
       for (const l of targets) {
-        const m = /^(\s*)(-|\+|\d+\.)\s+/.exec(l.text);
+        const m = /^(\s*)(-|\+|\d+\.)(?:\s+|$)/.exec(l.text);
         if (m) {
           const indent = m[1]!.length;
           if (l.text.slice(indent, m[0].length) === insert) continue;
@@ -303,19 +371,26 @@ export function toggleRaw(state: EditorState): TransactionSpec | null {
 
 export function insertReference(state: EditorState, label: string | null): TransactionSpec | null {
   const base = "@" + (label ?? "");
+  const doc = state.doc;
   const spec = state.changeByRange((range) => {
-    const text = (isWord(charBefore(state.doc, range.from)) ? " " : "") + base;
+    const pre = wordBefore(doc, range.from) ? " " : "";
+    const post = wordAfter(doc, range.to) ? " " : "";
     return {
-      changes: { from: range.from, to: range.to, insert: text },
-      range: EditorSelection.cursor(range.from + text.length),
+      changes: { from: range.from, to: range.to, insert: pre + base + post },
+      range: EditorSelection.cursor(range.from + pre.length + base.length),
     };
   });
   return { ...spec, ...meta() };
 }
 
+/** D-030(f): blank out comments and raw text so labels inside them are ignored. */
+function blankNonMarkup(text: string): string {
+  return text.replace(/\/\/[^\n]*|\/\*[\s\S]*?(?:\*\/|$)|```[\s\S]*?(?:```|$)|`[^`\n]*`/g, " ");
+}
+
 export function findLabels(text: string): string[] {
   const seen = new Set<string>();
-  for (const m of text.matchAll(/<([\p{L}\p{N}_][\p{L}\p{N}_\-.:]*)>/gu)) {
+  for (const m of blankNonMarkup(text).matchAll(/<([\p{L}\p{M}\p{N}_][\p{L}\p{M}\p{N}_\-.:]*)>/gu)) {
     seen.add(m[1]!);
     if (seen.size >= 50) break;
   }
