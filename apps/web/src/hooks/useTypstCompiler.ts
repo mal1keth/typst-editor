@@ -464,7 +464,6 @@ export function useTypstCompiler(
           trapRecoveriesRef.current++;
           resetWorker();
           shownRef.current = { artifactId: -1, serial: 0 };
-      shownRef.current = { artifactId: -1, serial: 0 };
           needsMountRef.current = true;
           needsResetRef.current = true;
           forceFullRef.current = true;
@@ -479,7 +478,6 @@ export function useTypstCompiler(
           // Kill the stuck worker so the next compile starts fresh
           resetWorker();
           shownRef.current = { artifactId: -1, serial: 0 };
-      shownRef.current = { artifactId: -1, serial: 0 };
           compiledSinceResetRef.current = false;
           needsMountRef.current = true;
           needsResetRef.current = true;
