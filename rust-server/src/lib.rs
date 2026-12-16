@@ -235,7 +235,8 @@ mod tests {
     #[tokio::test]
     async fn unknown_route_and_wrong_method_are_hono_404s() {
         let dir = tempfile::tempdir().unwrap();
-        for (m, p) in [(Method::GET, "/nope"), (Method::POST, "/api/health"), (Method::GET, "/api/projects")] {
+        // SWARM-PATCH(R-08): /api/projects is routed now; use an unrouted path
+        for (m, p) in [(Method::GET, "/nope"), (Method::POST, "/api/health"), (Method::GET, "/api/nope")] {
             let req = Request::builder().method(m).uri(p).body(Body::empty()).unwrap();
             let res = app(dir.path()).oneshot(req).await.unwrap();
             assert_eq!(res.status(), StatusCode::NOT_FOUND, "{p}");
