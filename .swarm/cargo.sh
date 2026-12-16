@@ -34,7 +34,17 @@ inner() {
     cargo build "$@" --manifest-path "$root/rust-server/Cargo.toml" || return $?
     cargo test "$@" --manifest-path "$root/rust-server/Cargo.toml" || return $?
   else
-    cargo "$@" --manifest-path "$root/rust-server/Cargo.toml" || return $?
+    # --manifest-path must come before a `--` separator (e.g. clippy -- -D warnings).
+    local pre=() post=() seen=0
+    for a in "$@"; do
+      if [ $seen = 0 ] && [ "$a" = "--" ]; then seen=1; continue; fi
+      if [ $seen = 0 ]; then pre+=("$a"); else post+=("$a"); fi
+    done
+    if [ $seen = 1 ]; then
+      cargo "${pre[@]}" --manifest-path "$root/rust-server/Cargo.toml" -- "${post[@]}" || return $?
+    else
+      cargo "${pre[@]}" --manifest-path "$root/rust-server/Cargo.toml" || return $?
+    fi
   fi
 }
 bash "$root/.swarm/heavy.sh" bash -c "sub='$sub' root='$root' target='$target' shared='$shared'; export CARGO_TARGET_DIR CARGO_BUILD_JOBS; $(declare -f inner); inner \"\$@\"" inner "$@"
