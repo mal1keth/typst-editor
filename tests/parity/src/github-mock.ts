@@ -43,7 +43,11 @@ export async function startGithubMock(): Promise<GithubMock> {
         if (v !== undefined) headers[k.toLowerCase()] = Array.isArray(v) ? v.join(", ") : v;
       }
       const body = Buffer.concat(chunks).toString("utf-8");
-      const path = url.pathname;
+      // Path matching rule (D-007): the raw path part of req.url as received (prefix and
+      // percent-encoding kept, e.g. "heads%2Fmain"), query excluded (handlers get it as `query`).
+      const rawUrl = req.url ?? "/";
+      const qIdx = rawUrl.indexOf("?");
+      const path = qIdx < 0 ? rawUrl : rawUrl.slice(0, qIdx);
       requests.push({ method, path, headers, body });
 
       const match = handlers.find(
@@ -56,7 +60,15 @@ export async function startGithubMock(): Promise<GithubMock> {
         res.end(JSON.stringify({ message: "Not Found" }));
         return;
       }
-      const out = match.handler({ method, path, query: url.searchParams, headers, body });
+      let out: MockResponse;
+      try {
+        out = match.handler({ method, path, query: url.searchParams, headers, body });
+      } catch (err) {
+        out = {
+          status: 500,
+          json: { message: err instanceof Error ? err.message : String(err) },
+        };
+      }
       const outHeaders: Record<string, string> = { ...out.headers };
       let payload = out.body ?? "";
       if (out.json !== undefined) {

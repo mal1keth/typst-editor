@@ -39,14 +39,23 @@ export function createUser(
     passwordHash?: string;
     lastSeenAt?: string;
     avatarUrl?: string;
+    authProviderId?: string;
+    githubAccessToken?: string;
   } = {},
 ): string {
   const id = nanoid();
+  const authProvider = opts.authProvider ?? "local";
+  let defaultProviderId = id;
+  if (authProvider === "email" && opts.email !== undefined) defaultProviderId = opts.email;
+  else if (authProvider === "github" && opts.githubId !== undefined) {
+    defaultProviderId = String(opts.githubId);
+  }
   insert(db, "users", {
     id,
-    auth_provider: opts.authProvider ?? "local",
-    auth_provider_id: id,
+    auth_provider: authProvider,
+    auth_provider_id: opts.authProviderId ?? defaultProviderId,
     display_name: displayName,
+    github_access_token: opts.githubAccessToken,
     github_login: opts.githubLogin,
     github_id: opts.githubId,
     email: opts.email,

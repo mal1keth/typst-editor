@@ -35,8 +35,23 @@ interface Running {
   server: TestServer;
   stop: () => Promise<ExitInfo>;
   rootDir: string;
+  pid: number | undefined;
 }
 const running = new Set<Running>();
+
+function killGroup(pid: number | undefined, signal: NodeJS.Signals): void {
+  if (pid === undefined) return;
+  try {
+    process.kill(-pid, signal);
+  } catch {
+    // ESRCH: the group is already gone.
+  }
+}
+
+/** Synchronous safety net: SIGKILL every tracked server's process group. */
+export function killTrackedGroups(): void {
+  for (const e of running) killGroup(e.pid, "SIGKILL");
+}
 
 function freePort(): Promise<number> {
   return new Promise((resolve, reject) => {
@@ -129,11 +144,18 @@ export async function startServer(opts: StartOptions = {}): Promise<TestServer> 
     }
   }
 
-  const child: ChildProcess = spawn(cmd, args, { cwd, env, stdio: ["ignore", "pipe", "pipe"] });
+  const child: ChildProcess = spawn(cmd, args, {
+    cwd,
+    env,
+    stdio: ["ignore", "pipe", "pipe"],
+    detached: true,
+  });
   let out = "";
   child.stdout?.on("data", (d: Buffer) => (out += d.toString("utf-8")));
   child.stderr?.on("data", (d: Buffer) => (out += d.toString("utf-8")));
 
+  // `exitInfo` is set when the process exits; `exited` resolves on `close`, once stdout/stderr
+  // are drained.
   let exitInfo: ExitInfo | null = null;
   const exited = new Promise<ExitInfo>((resolve) => {
     child.on("error", (err) => {
@@ -143,19 +165,25 @@ export async function startServer(opts: StartOptions = {}): Promise<TestServer> 
     });
     child.on("exit", (code, signal) => {
       exitInfo = { code, signal };
+    });
+    child.on("close", (code, signal) => {
+      exitInfo ??= { code, signal };
       resolve(exitInfo);
     });
   });
+  const pid = child.pid;
 
   let stopping: Promise<ExitInfo> | null = null;
   const stop = (signal: NodeJS.Signals = "SIGTERM"): Promise<ExitInfo> => {
-    if (exitInfo) return Promise.resolve(exitInfo);
     if (stopping) return stopping;
     stopping = (async () => {
-      child.kill(signal);
-      const timer = setTimeout(() => child.kill("SIGKILL"), 10_000);
+      killGroup(pid, signal);
+      const timer = setTimeout(() => killGroup(pid, "SIGKILL"), 10_000);
       try {
-        return await exited;
+        const info = await exited;
+        // Reap anything the server left behind (e.g. a hung fake Typst).
+        killGroup(pid, "SIGKILL");
+        return info;
       } finally {
         clearTimeout(timer);
       }
@@ -178,6 +206,7 @@ export async function startServer(opts: StartOptions = {}): Promise<TestServer> 
     server,
     stop,
     rootDir,
+    pid,
   };
   running.add(entry);
 
@@ -189,7 +218,11 @@ export async function startServer(opts: StartOptions = {}): Promise<TestServer> 
     };
     for (;;) {
       if (exitInfo) await fail("Server exited before becoming ready");
-      if ((await healthStatus(port)) === 200) break;
+      if ((await healthStatus(port)) === 200) {
+        // The 200 must come from this child, not another process on the port.
+        if (exitInfo) await fail("Server exited before becoming ready");
+        break;
+      }
       if (Date.now() > deadline) await fail("Server did not become ready within 30 s");
       await sleep(100);
     }
