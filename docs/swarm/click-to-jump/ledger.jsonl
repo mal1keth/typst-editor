@@ -37,3 +37,4 @@
 {"verify": "after X-1/X-2, browser", "by": "planner (Aside)", "result": "pass", "cases": "same-file, cross-file into lib.typ with collab, back to main, editor->preview reveal on page 2 with marker, typing does not move the preview"}
 {"review": "PR #13", "by": "parent session (Opus)", "findings": "0 critical, 2 important (I1 compile/preview mismatch, I2 fallback before sync), 8 minor"}
 {"leaf": "Y-2", "attempt": 1, "model": "sonnet", "status": "done", "tokens": 26289, "note": "worker returned no report; planner verified diff, type-check, lint, 97+19 tests"}
+{"leaf": "Y-1", "attempt": 1, "model": "sonnet", "status": "done", "tokens": 41799, "note": "jumpState tests 10/15 fail on stub; serial recorded at replaceDoc"}

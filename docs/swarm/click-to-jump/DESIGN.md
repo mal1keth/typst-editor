@@ -621,3 +621,10 @@ Decision (UI, leaf Y-2):
 Remaining review minors (PR body, not fixed): M4 (sources keeps non-.typ text), M5 (a reveal is dropped
 if its page or width is not ready), M8 (jump handlers swallow wasm traps).
 Applies to: Y-1, Y-2
+
+## D-034: Which compile failures clear the jump state (clarifies D-033.1)
+Decision: only a compile message that THROWS (its catch path) clears the jump state. A preview compile
+that ends with errors and no result leaves it as is: the preview still shows the last good document,
+whose serial and jump state remain valid, so clicks keep working while the source has an error.
+Accepted from Y-1.
+Applies to: Y-1
