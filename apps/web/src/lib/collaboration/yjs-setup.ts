@@ -54,6 +54,11 @@ const RESTORE_SEND_POLL_MS = 250;
 const RESTORE_UPLOAD_MAX_MS = 60_000;
 
 
+/** Origin of this tab's own edits (applyLocalChange); only these are sent incrementally. */
+const LOCAL = { origin: "local" };
+/** Origin of everything applied from the server or rebuilt from it. */
+const REMOTE = { origin: "remote" };
+
 export function setupCollaboration(
   projectId: string,
   filePath: string,
@@ -104,6 +109,12 @@ export function setupCollaboration(
   // whether it still belongs to the current UI.
   let attachGen = 0;
   const firstDoc = new Y.Doc();
+  // Local updates since the latest of (a handled sync, a send); sent merged.
+  const queue: Uint8Array[] = [];
+  const onDocUpdate = (u: Uint8Array, origin: unknown) => {
+    if (origin === LOCAL) queue.push(u);
+  };
+  firstDoc.on("update", onDocUpdate);
   // Set by destroy(): a destroyed collaboration never reconnects or calls
   // back, or a late sync could push this file's text into another file.
   let destroyed = false;
@@ -188,6 +199,7 @@ export function setupCollaboration(
         state.ws.close();
         state.ws = null;
       }
+      state.doc.off("update", onDocUpdate);
       state.doc.destroy();
       unregisterLive(state);
       settleSaveWaiters();
@@ -212,15 +224,17 @@ export function setupCollaboration(
   }
 
   /**
-   * Sends this tab's state on the current socket. Not yet synced, offline,
-   * or a restore awaits its answer: nothing is sent, and the next sync (or
-   * `restored`) sends what the server lacks.
+   * Sends the queued local changes on the current socket. Not yet synced,
+   * offline, or a restore awaits its answer: nothing is sent (the queue is
+   * kept), and the next sync (or `restored`) sends what the server lacks.
    */
   function sendNow() {
     const ws = state.ws;
     if (ws && ws === syncedWs && !restorePending && ws.readyState === WebSocket.OPEN) {
+      if (queue.length === 0) return;
       const send = perf?.begin("tp:yjs-send");
-      const update = Y.encodeStateAsUpdate(state.doc);
+      const update = Y.mergeUpdates(queue);
+      queue.length = 0;
       const bytes = sendUpdate(ws, update);
       send?.end({ bytes, updateBytes: update.length });
     }
@@ -356,7 +370,7 @@ export function setupCollaboration(
     const oldDoc = state.doc;
     const tabText = state.ytext.toString();
     const doc = new Y.Doc();
-    Y.applyUpdate(doc, update);
+    Y.applyUpdate(doc, update, REMOTE);
     const ytext = doc.getText("content");
     const serverText = ytext.toString();
     const unsaved = localSeq > confirmedSeq;
@@ -365,7 +379,7 @@ export function setupCollaboration(
     const restore = canWrite && (unsaved || (missing && tabText !== ""));
 
     if (restore && tabText !== serverText) {
-      doc.transact(() => replaceText(ytext, serverText, tabText));
+      doc.transact(() => replaceText(ytext, serverText, tabText), REMOTE);
       // No common history to merge with: whatever changed on the server's
       // side since this tab's last save is overwritten.
       console.warn(
@@ -375,6 +389,8 @@ export function setupCollaboration(
       );
     }
 
+    oldDoc.off("update", onDocUpdate);
+    doc.on("update", onDocUpdate);
     state.doc = doc;
     state.ytext = ytext;
     oldDoc.destroy();
@@ -446,11 +462,13 @@ export function setupCollaboration(
             !restorePending && (firstSync || (syncLineage !== null && syncLineage === lineage));
           restorePending = false;
           heldUpdates.length = 0;
+          // The diff or restore below carries every local change so far.
+          queue.length = 0;
           let restore = false;
           let replacedWith: string | null = null;
           if (merge) {
             const before = state.ytext.toString();
-            Y.applyUpdate(state.doc, update);
+            Y.applyUpdate(state.doc, update, REMOTE);
             const merged = state.ytext.toString();
             // Edits made elsewhere while this tab was away. The merge keeps
             // this tab's own, so the editor can take the result.
@@ -523,7 +541,7 @@ export function setupCollaboration(
             // would have been refused), so it applies after (`restored`).
             heldUpdates.push(update);
           } else {
-            Y.applyUpdate(state.doc, update);
+            Y.applyUpdate(state.doc, update, REMOTE);
             ui.onRemoteUpdate(state.ytext.toString());
           }
         } else if (msg.type === "restored") {
@@ -534,8 +552,8 @@ export function setupCollaboration(
           deliveredSeq = Math.max(deliveredSeq, restoreSeq);
           refusals = 0;
           closesInARow = 0;
-          for (const update of heldUpdates.splice(0)) Y.applyUpdate(state.doc, update);
-          if (localSeq > restoreSeq) scheduleSend();
+          for (const update of heldUpdates.splice(0)) Y.applyUpdate(state.doc, update, REMOTE);
+          if (queue.length > 0) scheduleSend();
           ui.onRemoteUpdate(state.ytext.toString());
           // It overwrote text this tab had not seen; the server put that
           // text in History.
@@ -651,7 +669,7 @@ export function applyLocalChange(
 
       offset += insertText.length - deleteLen;
     });
-  });
+  }, LOCAL);
   apply?.end();
 
   if (changed) controls.get(state)?.localChange();

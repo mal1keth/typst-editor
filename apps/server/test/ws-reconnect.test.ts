@@ -165,6 +165,8 @@ interface ClientMessage {
   seq?: number;
   base?: number[];
   ref?: string;
+  /** The frame's size on the wire. */
+  bytes?: number;
 }
 
 /**
@@ -245,6 +247,7 @@ class TestSocket extends WsWebSocket {
       seq: frame.header.seq as number,
       base: frame.base ? Array.from(frame.base) : undefined,
       ref: frame.header.ref as string | undefined,
+      bytes: (data as { byteLength?: number }).byteLength,
     };
     const restore = msg.type === "update" && msg.base !== undefined;
     this.sent.push(msg);
@@ -2120,4 +2123,129 @@ describe("unsaved means the server might not have it", () => {
     clients.push(b);
     expect(b).not.toBe(a);
   });
+});
+
+describe("each local change is sent on its own", () => {
+  it("on a 2 MB document, a keystroke's frame is under 1 KB", async () => {
+    const line = "The quick brown fox jumps over the lazy dog, again and again.\n";
+    const big = line.repeat(Math.ceil((2 * 1024 * 1024) / line.length));
+    const projectId = await createProject(ownerId, { [FILE]: big });
+    await startServer(0, SLOW);
+    const a = openClient(projectId);
+    await until(() => synced(a.collab), "first sync", 15000);
+    const socket = a.collab.ws!;
+    for (let i = 0; i < 5; i++) {
+      type(a.collab, 1000 + i, "k");
+      await until(() => updatesSent(socket).length === i + 1, "keystroke sent");
+    }
+    const sizes = updatesSent(socket).map((m) => m.bytes!);
+    expect(sizes.every((b) => b < 1024), `frame sizes ${sizes}`).toBe(true);
+    expect(a.collab.ytext.toString().length).toBe(big.length + 5);
+  }, 60_000);
+});
+
+/** A small seeded generator (mulberry32). */
+function rng(seed: number): () => number {
+  let a = seed >>> 0;
+  return () => {
+    a = (a + 0x6d2b79f5) >>> 0;
+    let t = a;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+describe("random typing, drops, restarts and held restores", () => {
+  for (const seed of [1, 2, 3, 4, 5]) {
+    it(`seed ${seed}: every tab and the server end with the same text, each edit once`, async () => {
+      const random = rng(seed);
+      const stepLog: string[] = [];
+      const firstSocket = TestSocket.all.length;
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+      try {
+        const projectId = await createProject(ownerId, { [FILE]: INITIAL });
+        let r = await startServer(0, FAST);
+        const count = 2 + Math.floor(random() * 2);
+        const tabs: Client[] = [];
+        for (let i = 0; i < count; i++) {
+          const c = openClient(projectId);
+          tabs.push(c);
+          await until(() => synced(c.collab), "first sync");
+        }
+        const tokens: string[] = [];
+        let crashes = 0;
+        for (let step = 0; step < 40; step++) {
+          const tab = tabs[Math.floor(random() * tabs.length)]!;
+          const roll = random();
+          if (roll < 0.6) {
+            const text = tab.collab.ytext.toString();
+            const marks = [0, text.length];
+            for (let i = text.indexOf(">"); i !== -1; i = text.indexOf(">", i + 1)) marks.push(i + 1);
+            const at = marks[Math.floor(random() * marks.length)]!;
+            const token = `<c${tokens.length}>`;
+            tokens.push(token);
+            stepLog.push(`${step}: type ${token} at ${at}`);
+            type(tab.collab, at, token);
+          } else if (roll < 0.7) {
+            stepLog.push(`${step}: flush`);
+            client.flushCollaboration(tab.collab);
+          } else if (roll < 0.8) {
+            stepLog.push(`${step}: drop socket`);
+            tab.collab.ws?.terminate();
+          } else if (roll < 0.85 && seed % 2 === 0 && crashes < 1) {
+            crashes++;
+            stepLog.push(`${step}: restart server`);
+            holdAfterRestore = random() < 0.5;
+            await crash(r);
+            r = await startServer(r.port, FAST);
+          } else if (roll < 0.9) {
+            stepLog.push(`${step}: release held`);
+            holdAfterRestore = false;
+            for (const s of TestSocket.all.slice(firstSocket)) s.release();
+          }
+          await sleep(5 + Math.floor(random() * 60));
+        }
+        holdAfterRestore = false;
+        for (const s of TestSocket.all.slice(firstSocket)) s.release();
+
+        const allIn = async () => {
+          const texts = tabs.map((t) => t.collab.ytext.toString());
+          const server = await serverText(r, projectId);
+          return texts.every((t) => t === server);
+        };
+        const deadline = Date.now() + 20_000;
+        while (Date.now() < deadline) {
+          for (const s of TestSocket.all.slice(firstSocket)) s.release();
+          const ready = tabs.every(
+            (t) => t.collab.ws?.readyState === 1 && synced(t.collab) && !client.hasUnsavedChanges(t.collab),
+          );
+          if (ready && (await allIn())) break;
+          await sleep(200);
+        }
+        await sleep(300);
+        for (const s of TestSocket.all.slice(firstSocket)) s.release();
+        await settle(() => false, 300);
+
+        const server = await serverText(r, projectId);
+        const fail = `seed ${seed}\n${stepLog.join("\n")}\nserver: ${server}`;
+        for (const t of tabs) expect(t.collab.ytext.toString(), fail).toBe(server);
+        // After a restart, tabs that restore at once can overwrite one
+        // another's edits (by design: a restore replaces the server's text);
+        // what must never happen is a copy of the text.
+        const lossAllowed = crashes > 0;
+        const copies = (needle: string) => server.split(needle).length - 1;
+        if (lossAllowed) expect(copies("Hello world"), fail).toBeLessThanOrEqual(1);
+        else expect(copies("Hello world"), fail).toBe(1);
+        for (const token of tokens) {
+          if (lossAllowed) expect(copies(token), `${token}\n${fail}`).toBeLessThanOrEqual(1);
+          else expect(copies(token), `${token}\n${fail}`).toBe(1);
+        }
+        const closed1008 = TestSocket.all.slice(firstSocket).filter((s) => s.closeCode === 1008);
+        expect(closed1008.length, fail).toBe(0);
+      } finally {
+        warn.mockRestore();
+      }
+    }, 60_000);
+  }
 });
