@@ -83,6 +83,15 @@ and after every run and listed per run in the summary. Keep the machine otherwis
 Scroll runs by default only on run 1 for 1000-page fixtures, runs 1-2 for 300 pages, every run
 for smaller ones.
 
+### Checks (verify, drift)
+
+Two opt-in scenarios (not in the default set; add them with `--scenarios`, e.g. `--scenarios load,verify`) turn the benchmark into a pass/fail check:
+
+- `verify` compares the preview of the first and last page with a fresh reference render (`window.__tpReference`, in-app) right after load and again at the end of the run, checks that the page counts of preview, indicator, reference, Typst CLI (and the fixture manifest) agree, and that zooming in twice and resetting leaves page 0 pixel-identical.
+- `drift` edits the document repeatedly and compares with the reference every N edits.
+
+Flags: `--drift-edits N` (default 50), `--drift-every N` (default 10). Fixtures over 500 pages are skipped. Results go to `results.checks` and the `## Checks` section of summary.md; the run prints `CHECKS PASSED` or `CHECKS FAILED` and exits with code 3 when a check failed. PNGs of mismatching pages (preview, reference, diff) are written to `<results>/checks/`. Cold runs never run checks. `verify` and `drift` load a second renderer and scroll/zoom the page, so timing and memory numbers must come from runs without them. The save signal that `needSave` waits for is either the HTTP save or the collaboration's save acknowledgement (`tp:yjs-saved`). With `verify`, a template-route check also loads the public `/templates/mutual-nda` page and compares its preview with a reference render.
+
 ## Output
 
 `bench/results/<timestamp>/` (gitignored):

@@ -96,6 +96,7 @@ export function EditorLayout({
 }: Props) {
   const {
     currentProject,
+    loadedKey,
     activeFilePath,
     loadingProject,
     readOnly,
@@ -178,7 +179,8 @@ export function EditorLayout({
     replacingRef.current = false;
   }, [editorResetKey]);
 
-  const { error, compiling, diagnostics, clearDiagnostics, pages, artifactContent, renderer, triggerCompile } =
+  const loadKey = `${projectId}|${shareToken ?? ""}|${templateSlug ?? ""}`;
+  const { error, compiling, diagnostics, clearDiagnostics, pages, doc, triggerCompile } =
     useTypstCompiler(
       projectId,
       activeFilePath,
@@ -188,6 +190,7 @@ export function EditorLayout({
       typingUntilRef,
       shareToken,
       templateSlug,
+      !loadingProject && loadedKey === loadKey,
     );
 
   // Persist compile mode
@@ -521,7 +524,7 @@ export function EditorLayout({
   const headerTools: EditorHeaderTools = {
     exportPdf: handleExportPdf,
     exportingPdf,
-    canExport: !!artifactContent,
+    canExport: !!doc,
     errorCount: error ? 1 : 0,
     showingErrors: showCompilerOutput,
     toggleErrors: handleErrorsButton,
@@ -860,8 +863,7 @@ export function EditorLayout({
                 error={error}
                 compiling={compiling}
                 pages={pages}
-                artifactContent={artifactContent}
-                renderer={renderer}
+                doc={doc}
               />
             </Panel>
           </>

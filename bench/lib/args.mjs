@@ -2,6 +2,8 @@
 import { ALL_KINDS, ALL_SIZES } from "./fixtures.mjs";
 
 export const ALL_SCENARIOS = ["load", "cold", "edit", "scroll", "zoom", "memory", "probe", "native"];
+// Opt-in scenarios: pass/fail checks, not part of the default set.
+export const CHECK_SCENARIOS = ["verify", "drift"];
 
 export const HELP = `Usage: pnpm bench [flags]        (node bench/run.mjs)
 
@@ -9,7 +11,8 @@ export const HELP = `Usage: pnpm bench [flags]        (node bench/run.mjs)
   --sizes 10,100,...    fixture sizes (default ${ALL_SIZES.join(",")})
   --kinds prose,...     fixture kinds (default ${ALL_KINDS.join(",")})
   --only a,b            exact fixture names (overrides --sizes/--kinds), e.g. prose-300,template-mutual-nda
-  --scenarios list      subset of ${ALL_SCENARIOS.join(",")} (default all)
+  --scenarios list      subset of ${ALL_SCENARIOS.join(",")} (default all);
+                        opt-in checks: ${CHECK_SCENARIOS.join(",")} (verify, drift: exit code 3 on failure)
   --headed              show the browser (default headless)
   --trace a,b           record CDP traces of run 1's load and scroll for these fixtures
   --skip-build          do not run the web build (apps/web/dist must exist)
@@ -19,6 +22,8 @@ export const HELP = `Usage: pnpm bench [flags]        (node bench/run.mjs)
   --cold-fixtures a,b   cold-scenario fixtures (default template-employee-handbook,prose-100,prose-1000)
   --native-runs N       runs per fixture for the native baseline (default 5; --quick 2)
   --scroll-speed PX     wheel scroll target speed in CSS px/s (default 3000)
+  --drift-edits N       edits of the drift scenario (default 50)
+  --drift-every N       compare with the reference every N edits (default 10)
   --fixtures-dir DIR    where fixtures live / are generated (default bench/.fixtures)
   --help
 `;
@@ -44,6 +49,8 @@ export function parseArgs(argv) {
     nativeRuns: null,
     scrollSpeed: 3000,
     fixturesDir: null,
+    driftEdits: 50,
+    driftEvery: 10,
     help: false,
   };
   const need = (i, flag) => {
@@ -70,12 +77,14 @@ export function parseArgs(argv) {
       case "--cold-fixtures": a.coldFixtures = list(val()); break;
       case "--native-runs": a.nativeRuns = positiveInt(val(), flag); break;
       case "--scroll-speed": a.scrollSpeed = positiveInt(val(), flag); break;
+      case "--drift-edits": a.driftEdits = positiveInt(val(), flag); break;
+      case "--drift-every": a.driftEvery = positiveInt(val(), flag); break;
       case "--fixtures-dir": a.fixturesDir = val(); break;
       case "--help": case "-h": a.help = true; break;
       default: throw new Error(`unknown flag ${flag} (see --help)`);
     }
   }
-  for (const s of a.scenarios) if (!ALL_SCENARIOS.includes(s)) throw new Error(`unknown scenario "${s}" (known: ${ALL_SCENARIOS.join(", ")})`);
+  for (const s of a.scenarios) if (!ALL_SCENARIOS.includes(s) && !CHECK_SCENARIOS.includes(s)) throw new Error(`unknown scenario "${s}" (known: ${[...ALL_SCENARIOS, ...CHECK_SCENARIOS].join(", ")})`);
   for (const k of a.kinds || []) if (!ALL_KINDS.includes(k)) throw new Error(`unknown kind "${k}" (known: ${ALL_KINDS.join(", ")})`);
 
   if (a.quick) {

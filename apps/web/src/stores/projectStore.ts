@@ -18,6 +18,8 @@ interface ProjectState {
 
   // Current project
   currentProject: ProjectWithFiles | null;
+  /** Key (id|shareToken|templateSlug) of the load that produced currentProject; null while loading. */
+  loadedKey: string | null;
   activeFilePath: string | null;
   activeFileContent: string | null;
   loadingProject: boolean;
@@ -50,6 +52,7 @@ export const useProjectStore = create<ProjectState>((set, get) => ({
   loadingList: false,
   listError: false,
   currentProject: null,
+  loadedKey: null,
   activeFilePath: null,
   activeFileContent: null,
   loadingProject: false,
@@ -90,6 +93,7 @@ export const useProjectStore = create<ProjectState>((set, get) => ({
       loadingProject: true,
       loadError: null,
       currentProject: null,
+      loadedKey: null,
       activeFilePath: null,
       activeFileContent: null,
       shareToken: shareToken || null,
@@ -113,7 +117,12 @@ export const useProjectStore = create<ProjectState>((set, get) => ({
         project = await api.projects.get(id);
       }
       load?.end();
-      set({ currentProject: project, loadingProject: false, readOnly });
+      set({
+        currentProject: project,
+        loadedKey: `${id}|${shareToken ?? ""}|${templateSlug ?? ""}`,
+        loadingProject: false,
+        readOnly,
+      });
 
       // Auto-open the main file
       if (project.mainFile) {
