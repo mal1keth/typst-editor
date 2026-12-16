@@ -2636,6 +2636,7 @@ describe("sends around the sync handler", () => {
 
 describe("a sync the client cannot handle", () => {
   it("closes the socket, then a full sync delivers every edit once", async () => {
+    const firstSocket = TestSocket.all.length;
     const projectId = await createProject(ownerId, { [FILE]: INITIAL });
     const r = await startServer(0, { saveMs: FAST.saveMs, gcMs: SLOW.gcMs });
     const { collab } = openClient(projectId);
@@ -2672,7 +2673,7 @@ describe("a sync the client cannot handle", () => {
         disk: "Hello world!?",
       });
       expect(await serverText(r, projectId)).toBe("Hello world!?");
-      expect(TestSocket.all.some((s) => s.closeCode === 1008)).toBe(false);
+      expect(TestSocket.all.slice(firstSocket).some((s) => s.closeCode === 1008)).toBe(false);
     } finally {
       error.mockRestore();
     }
