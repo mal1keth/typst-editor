@@ -113,9 +113,17 @@ jobs:
         with:
           persist-credentials: false
 
-      # Stable is at least the crate's rust-version (1.88).
-      - name: Install the stable Rust toolchain
-        run: rustup toolchain install stable --profile minimal --component clippy --no-self-update && rustup default stable
+      # The same toolchain the image builds with: the FROM rust:<version> line.
+      - name: Install the Rust toolchain pinned in rust-server/Dockerfile
+        run: |
+          version=$(sed -n 's/^FROM rust:\([0-9][0-9.]*\)-.*/\1/p' "$GITHUB_WORKSPACE/rust-server/Dockerfile" | head -n 1)
+          if ! [[ "$version" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?$ ]]; then
+            echo "Could not read the Rust version (FROM rust:<version>-...) from rust-server/Dockerfile" >&2
+            exit 1
+          fi
+          rustup toolchain install "$version" --profile minimal --component clippy --no-self-update
+          rustup default "$version"
+          rustc --version
 
       - name: Build
         run: cargo build --locked
@@ -145,8 +153,17 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
-      - name: Install the stable Rust toolchain
-        run: rustup toolchain install stable --profile minimal --no-self-update && rustup default stable
+      # The same toolchain the image builds with: the FROM rust:<version> line.
+      - name: Install the Rust toolchain pinned in rust-server/Dockerfile
+        run: |
+          version=$(sed -n 's/^FROM rust:\([0-9][0-9.]*\)-.*/\1/p' "$GITHUB_WORKSPACE/rust-server/Dockerfile" | head -n 1)
+          if ! [[ "$version" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?$ ]]; then
+            echo "Could not read the Rust version (FROM rust:<version>-...) from rust-server/Dockerfile" >&2
+            exit 1
+          fi
+          rustup toolchain install "$version" --profile minimal --no-self-update
+          rustup default "$version"
+          rustc --version
 
       # The harness looks for rust-server/target/debug/typst-editor-server.
       - name: Build the Rust server
@@ -413,8 +430,10 @@ jobs:
           # volume; the root-owned stale temp file is cleaned up.
           typst_version=$(docker exec --user 1000:1000 "$c" typst --version)
           echo "$typst_version"
-          [[ "$typst_version" == "typst $(sed -n 's/^ARG TYPST_VERSION=//p' Dockerfile)"* ]] \
-            || fail "the image's Typst CLI is not the Dockerfile's version"
+          want=$(sed -n 's/^ARG TYPST_VERSION=//p' rust-server/Dockerfile)
+          [[ "$want" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "no ARG TYPST_VERSION=<x.y.z> line in rust-server/Dockerfile"
+          [[ "$typst_version" == "typst $want"* ]] \
+            || fail "the image's Typst CLI is not rust-server/Dockerfile's version ($want)"
           n=0
           for _ in $(seq 60); do
             n=$(docker exec "$c" find "$DATA/thumbnails" -maxdepth 1 -name '[!.]*.png' | wc -l)
