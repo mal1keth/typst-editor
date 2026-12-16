@@ -1088,3 +1088,14 @@ these deliberately show source text literally or as maths.
 
 **Unchanged:** the compile oracle, the seed, the case counts and the failure printing.
 Applies to: V-06
+
+## D-046: Fuzz oracle clarifications
+Clarifies D-045.
+Decision:
+- **(a) Whitespace.** Oracle (a) checks visibility only for non-whitespace characters outside the span.
+  Whitespace characters only need to be the same character. Typst's parser splits a space out of a Text leaf
+  into a Space leaf when markup is inserted next to it, and both render the same.
+- **(b) Generic commands.** `toggleMarkup` with `*` or `_`, and `toggleFunction` with any name, count as
+  formatting commands, so they get oracle (b). `toggleMarkup` with `$` or `` ` `` is literal, so only (a)
+  applies.
+Applies to: V-06
