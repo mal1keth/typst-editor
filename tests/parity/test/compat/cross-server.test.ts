@@ -118,6 +118,7 @@ describe.skipIf(TARGET !== "rust")("cross-server data compatibility", () => {
 
         const B = await startServer({ target: second, dataDir });
         let historyA = 0;
+        let afterB: Answer | undefined;
         try {
           const paths: Record<string, [string, string | undefined]> = {
             me: ["/api/auth/me", T],
@@ -145,9 +146,19 @@ describe.skipIf(TARGET !== "rust")("cross-server data compatibility", () => {
             json: { content: "= Edited on B\n" },
           });
           expect(edit.status).toBe(200);
-          const after = await historyAfter(B, `/api/projects/${P}/history`, T, historyA + 1);
-          expect(after.status).toBe(200);
-          expect(groupCount(after)).toBe(historyA + 1);
+          // history timestamps have 1 s resolution and the list has no tie-break: keep "newest" unambiguous
+          await new Promise((r) => setTimeout(r, 1100));
+          const create = await request(B, "POST", `/api/projects/${P}/files`, {
+            cookie: T,
+            json: { path: "from-b.typ", content: "= B\n" },
+          });
+          expect(create.status).toBe(201);
+          afterB = await historyAfter(B, `/api/projects/${P}/history`, T, historyA + 1);
+          expect(afterB.status).toBe(200);
+          expect(groupCount(afterB)).toBe(historyA + 1);
+          const newest = (afterB.body as { source: string; changedFiles: { path: string }[] }[])[0];
+          expect(newest?.source).toBe("file_create");
+          expect(newest?.changedFiles.map((f) => f.path)).toContain("from-b.typ");
         } finally {
           await B.stop();
         }
@@ -163,7 +174,7 @@ describe.skipIf(TARGET !== "rust")("cross-server data compatibility", () => {
           expect(file.status).toBe(200);
           expect(JSON.stringify(file.json())).toContain("= Edited on B\\n");
           const hist = await ask(A2, `/api/projects/${P}/history`, T);
-          expect(groupCount(hist)).toBe(historyA + 1);
+          expect(hist).toEqual(afterB);
         } finally {
           await A2.stop();
         }
