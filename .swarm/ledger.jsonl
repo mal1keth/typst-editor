@@ -70,3 +70,4 @@
 {"leaf": "R-14", "attempt": 1, "model": "sonnet", "status": "done", "wave": "R5"}
 {"leaf": "R-06", "attempt": 1, "model": "sonnet", "status": "done", "wave": "R5", "note": "session 8/10: 2 tests need R-07/R-09 routes"}
 {"merge": "R-06", "integration_sha": "bd0780b", "note": "security+auth parity 146/157 vs Rust; rest need R-07/R-09/R-10"}
+{"leaf": "R-07", "attempt": 1, "model": "sonnet", "status": "done", "wave": "R6", "note": "1 test needs R-09 guest route"}
