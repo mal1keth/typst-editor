@@ -2842,6 +2842,35 @@
    ],
    "acceptance": "pnpm --filter @typst-editor/parity type-check && pnpm --filter @typst-editor/parity lint && bash .swarm/cargo.sh build && cd tests/parity && PARITY_TARGET=node pnpm exec vitest run test/compat/ test/harness/ && PARITY_TARGET=rust pnpm exec vitest run test/compat/",
    "spec": "See .swarm/specs/K4-01.md"
+  },
+  {
+   "id": "F-R04",
+   "title": "Share-join atomicity and OAuth cookie clearing",
+   "kind": "fix",
+   "tier": "std",
+   "risk": "high",
+   "owns": [
+    "rust-server/src/routes/share.rs",
+    "rust-server/src/routes/oauth.rs"
+   ],
+   "reads": [
+    "rust-server/src/routes/share.rs",
+    "rust-server/src/routes/oauth.rs",
+    "rust-server/src/db/mod.rs",
+    "apps/server/src/routes/share.ts",
+    "apps/server/src/routes/auth.ts"
+   ],
+   "decisions": [
+    "D-017",
+    "D-018",
+    "D-042"
+   ],
+   "depends_on": [
+    "R-07",
+    "R-10"
+   ],
+   "acceptance": "bash .swarm/cargo.sh both && cd tests/parity && PARITY_TARGET=rust pnpm exec vitest run test/share/ test/auth/oauth.test.ts test/auth/oauth-callback.test.ts",
+   "spec": "See .swarm/specs/F-R04.md"
   }
  ]
 }
