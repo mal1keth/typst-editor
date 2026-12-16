@@ -80,7 +80,7 @@
         "D-002",
         "D-003",
         "D-004",
-        "D-018"
+        "D-026"
       ],
       "depends_on": [
         "U-01",
@@ -101,6 +101,7 @@
         "apps/web/src/components/Editor/EditorPanel.tsx"
       ],
       "reads": [
+        ".swarm/UI_DESIGN.md section 1",
         "apps/web/src/components/Editor/EditorPanel.tsx",
         "apps/web/src/components/Editor/formatCommands.ts",
         "apps/web/src/components/Layout/ToolbarMenu.tsx",
@@ -109,13 +110,14 @@
       "decisions": [
         "D-001",
         "D-002",
-        "D-005"
+        "D-005",
+        "D-023"
       ],
       "depends_on": [
         "U-03"
       ],
       "acceptance": "cd apps/web && pnpm exec tsc --noEmit && pnpm exec eslint src/components/Editor && pnpm exec vitest run && pnpm run build >/dev/null && echo build-ok",
-      "spec": "Outcome: a typst.app-style format bar sits above the code, built exactly to D-005, with the keyboard shortcuts, and EditorPanel hosts it.\nContract: FormatBar.tsx exports `function FormatBar(props: { getView: () => EditorView | null })`; formatKeymap.ts exports `const formatKeymap: KeyBinding[]`. EditorPanel keeps its props and memo.\nBehaviour (numbered, all from D-005): (1) The four groups and their buttons in order, labels, titles with platform-specific shortcut text. (2) onMouseDown preventDefault on every button and menu item; after a command the editor is focused. (3) Roving tabindex with ArrowLeft/Right/Home/End. (4) Menus in a portal, fixed-positioned under their trigger and clamped to the viewport; role menu/menuitem; focus moves into the menu; ArrowUp/Down; Escape returns focus to the trigger; outside click, scroll and resize close it. (5) Ag menu with the five styles and six colour swatches; H menu with four levels and shortcut hints; @ menu computed on open, with \"Insert @\" and the empty-state hint. (6) Comment button uses toggleComment. (7) Keymap Mod-b/i/u and Mod-Alt-0..3 at Prec.high, added only when not readOnly. (8) Read-only editors render no bar. (9) Touch sizes via pointer-coarse classes; the bar scrolls sideways when narrow. (10) Use only theme tokens (bg-surface, border-hairline, text-ink, bg-raised, shadow-raised, raised-edge…); no hard-coded colours except the six swatch dots.\nOut of scope: formatCommands.ts (frozen contract; if it is missing something, return blocked); EditorLayout, Toolbar, PreviewPanel; new dependencies.\nDone when: acceptance passes. Note in the report anything you could not check without a browser."
+      "spec": "Outcome: a typst.app-style format bar sits above the code, with behaviour exactly per D-005 and look exactly per D-023 (.swarm/UI_DESIGN.md section 1), with the keyboard shortcuts, and EditorPanel hosts it.\nContract: FormatBar.tsx exports `function FormatBar(props: { getView: () => EditorView | null })`; formatKeymap.ts exports `const formatKeymap: KeyBinding[]`. EditorPanel keeps its props and memo.\nBehaviour (numbered, all from D-005): (1) The four groups and their buttons in order, labels, titles with platform-specific shortcut text. (2) onMouseDown preventDefault on every button and menu item; after a command the editor is focused. (3) Roving tabindex with ArrowLeft/Right/Home/End. (4) Menus in a portal, fixed-positioned under their trigger and clamped to the viewport; role menu/menuitem; focus moves into the menu; ArrowUp/Down; Escape returns focus to the trigger; outside click, scroll and resize close it. (5) Ag menu with the five styles and six colour swatches; H menu with four levels and shortcut hints; @ menu computed on open, with \"Insert @\" and the empty-state hint. (6) Comment button uses toggleComment. (7) Keymap Mod-b/i/u and Mod-Alt-0..3 at Prec.high, added only when not readOnly. (8) Read-only editors render no bar. (9) Touch sizes via pointer-coarse classes; the bar scrolls sideways when narrow. (10) Use only theme tokens (bg-surface, border-hairline, text-ink, bg-raised, shadow-raised, raised-edge…); no hard-coded colours except the six swatch dots.\nOut of scope: formatCommands.ts (frozen contract; if it is missing something, return blocked); EditorLayout, Toolbar, PreviewPanel; new dependencies.\nDone when: acceptance passes. Note in the report anything you could not check without a browser."
     },
     {
       "id": "U-05",
@@ -127,18 +129,20 @@
         "apps/web/src/styles/tokens.css"
       ],
       "reads": [
-        "apps/web/src/styles/tokens.css"
+        "apps/web/src/styles/tokens.css",
+        ".swarm/UI_DESIGN.md section 3"
       ],
       "decisions": [
         "D-007",
         "D-008",
-        "D-009"
+        "D-009",
+        "D-025"
       ],
       "depends_on": [
         "U-02"
       ],
       "acceptance": "cd apps/web && pnpm exec vitest run src/styles/tokens.contrast.test.ts",
-      "spec": "Outcome: tokens.css holds the Slate light and dark blocks and --shadow-page for all four palette-mode combinations, exactly as D-008, and the contrast test passes for paper and slate.\nBehaviour: (1) Existing Paper values unchanged; add only --shadow-page to the two Paper blocks. (2) The two Slate blocks with the D-008 selectors and values, written in the file's existing style (one declaration per line, grouped like the Paper blocks, with the same comments where they apply). (3) Update the header comment: mode is data-theme, palette is data-palette (paper default, slate), both set before paint by index.html and lib/theme.ts. (4) If the contrast test fails on a D-008 value, do not change the value: return blocked with the failing pair and ratio.\nOut of scope: globals.css, components, the test file.\nDone when: acceptance passes."
+      "spec": "Outcome: tokens.css holds the Slate light and dark blocks and --shadow-page for all four palette-mode combinations, with D-008's selectors and structure and D-025's values (.swarm/UI_DESIGN.md sections 3.1 to 3.3), and the contrast test passes for paper and slate.\nBehaviour: (1) Existing Paper values unchanged; add only --shadow-page to the two Paper blocks. (2) The two Slate blocks with the D-008 selectors and the D-025 values, written in the file's existing style (one declaration per line, grouped like the Paper blocks, with the same comments where they apply). (3) Update the header comment: mode is data-theme, palette is data-palette (paper default, slate), both set before paint by index.html and lib/theme.ts. (4) If the contrast test fails on a D-025 value, do not change the value: return blocked with the failing pair and ratio.\nOut of scope: globals.css, components, the test file.\nDone when: acceptance passes."
     },
     {
       "id": "U-06",
@@ -270,13 +274,13 @@
         "D-002",
         "D-003",
         "D-004",
-        "D-018"
+        "D-026"
       ],
       "depends_on": [
         "U-01"
       ],
       "acceptance": "cd apps/web && pnpm exec tsc --noEmit && pnpm exec eslint src/components/Editor/formatCommands.test.ts && (pnpm exec vitest run src/components/Editor/formatCommands.test.ts --reporter=json --outputFile=/tmp/swarm-U-08.json >/dev/null 2>&1; true) && node -e 'const r=require(\"/tmp/swarm-U-08.json\"); console.log(\"total\", r.numTotalTests, \"passed\", r.numPassedTests); process.exit(r.numTotalTests >= 72 && r.numPassedTests === 0 ? 0 : 1)'",
-      "spec": "Outcome: formatCommands.test.ts pins every rule of D-003, D-004 and D-018 (reviewers found gaps). Keep the existing helpers and tests; add tests and tighten the ones listed. formatCommands.ts is still a throwing stub, so every test must still fail.\nAdd at least these cases (expected values follow the decisions literally; use the file's ‹ › ‸ notation):\n(1) Cursor at a word's end and start: bold on \"a word‸ b\" gives \"a *word‸* b\"; bold on \"a ‸word b\" gives \"a *‸word* b\". (2) Digits are word chars, \"_\" is not: bold on \"a 12‸3 b\" gives \"a *12‸3* b\"; bold on \"foo_b‸ar\" gives \"foo_*b‸ar*\". (3) The 1(b) length guard: bold on \"‹*›\" wraps it: \"*‹*›*\". (4) setTextColour never unwraps: blue on \"‹#text(fill: blue)[bc]›\" nests a new wrapper around the selection; setTextColour on a cursor inside a word wraps the word; choosing the colour already set (\"#text(fill: blue)[‹bc›]\" with blue) returns null. (5) Line commands with two ranges on the same line touch it once (setHeading(1) on \"a‸b‸c\" gives one \"= \"; toggleList likewise); two ranges on two lines are both mapped (assert the selection). (6) toggleList removal deletes the marker and exactly one following space (\"-  a\" gives \" a\") and keeps indentation (\"  - a\" gives \"  a\"); insertion keeps indentation (\"  a\" gives \"  - a\"). (7) setHeading: \"=x\" is not a heading (setHeading(1) gives \"= =x\"); a bare \"==\" line is one (setHeading(1) gives \"= \"). (8) toggleRaw does not unfence when only one fence line is present (it fences again). (9) D-018: setHeading(1) on \"‸abc\" gives \"= ‸abc\"; toggleList(\"-\") on \"‸abc\" gives \"- ‸abc\"; fencing \"‹a\\nb›\" gives \"```\\n‹a\\nb›\\n```\".\nTighten: the existing fence and unfence tests must assert the selection, not only the text (\"x‹a\\nb›\" ↔ \"```\\nx‹a\\nb›\\n```\").\nOut of scope: formatCommands.ts (stays a stub), other files.\nDone when: acceptance passes: at least 72 tests, all failing against the stub, type-check and lint clean."
+      "spec": "Outcome: formatCommands.test.ts pins every rule of D-003, D-004 and D-018 (reviewers found gaps). Keep the existing helpers and tests; add tests and tighten the ones listed. formatCommands.ts is still a throwing stub, so every test must still fail.\nAdd at least these cases (expected values follow the decisions literally; use the file's ‹ › ‸ notation):\n(1) Cursor at a word's end and start: bold on \"a word‸ b\" gives \"a *word‸* b\"; bold on \"a ‸word b\" gives \"a *‸word* b\". (2) Digits are word chars, \"_\" is not: bold on \"a 12‸3 b\" gives \"a *12‸3* b\"; bold on \"foo_b‸ar\" gives \"foo_*b‸ar*\". (3) The 1(b) length guard: bold on \"‹*›\" wraps it: \"*‹*›*\". (4) setTextColour never unwraps: blue on \"‹#text(fill: blue)[bc]›\" nests a new wrapper around the selection; setTextColour on a cursor inside a word wraps the word; choosing the colour already set (\"#text(fill: blue)[‹bc›]\" with blue) returns null. (5) Line commands with two ranges on the same line touch it once (setHeading(1) on \"a‸b‸c\" gives one \"= \"; toggleList likewise); two ranges on two lines are both mapped (assert the selection). (6) toggleList removal deletes the marker and exactly one following space (\"-  a\" gives \" a\") and keeps indentation (\"  - a\" gives \"  a\"); insertion keeps indentation (\"  a\" gives \"  - a\"). (7) setHeading: \"=x\" is not a heading (setHeading(1) gives \"= =x\"); a bare \"==\" line is one (setHeading(1) gives \"= \"). (8) toggleRaw does not unfence when only one fence line is present (it fences again). (9) D-026: setHeading(1) on \"‸abc\" gives \"= ‸abc\"; toggleList(\"-\") on \"‸abc\" gives \"- ‸abc\"; fencing \"‹a\\nb›\" gives \"```\\n‹a\\nb›\\n```\".\nTighten: the existing fence and unfence tests must assert the selection, not only the text (\"x‹a\\nb›\" ↔ \"```\\nx‹a\\nb›\\n```\").\nOut of scope: formatCommands.ts (stays a stub), other files.\nDone when: acceptance passes: at least 72 tests, all failing against the stub, type-check and lint clean."
     },
     {
       "id": "T-03",
@@ -307,6 +311,32 @@
       ],
       "acceptance": "bash -c 'set -o pipefail; bash templates/check.sh && PATH=\"/private/tmp/claude-501/s/362332880261/scratchpad/typst-0.14.2/typst-aarch64-apple-darwin:$PATH\" bash templates/check.sh && bash templates/sync-lib.sh --check && TYPST_BIN=\"/private/tmp/claude-501/s/362332880261/scratchpad/typst-0.14.2/typst-aarch64-apple-darwin/typst\" node templates/check-web.mjs && ! compgen -G \"templates/zz-probe*\" >/dev/null && echo ok'",
       "spec": "Outcome: the template tooling matches D-019 and D-020, and its comments describe the real rules.\nBehaviour: (1) check.sh: when \"fonts\" is listed, the math faces are NewCMMath-(Regular|Book|Bold) (D-019). Rewrite the header comment (points 1 and 4) and the check_fonts comment so they say exactly: without \"fonts\", only the four NewCM10 text faces and no math faces; with \"fonts\", the list replaces that default: only the listed families' Regular/Bold/Italic/BoldItalic faces (DejaVu: regular, bold, oblique, bold oblique) plus the three math faces. Semibold faces are not allowed by this rule. (2) sync-lib.sh: the importer test of D-020 (recursive, matches lib.typ\" so \"/lib.typ\" and \"../lib.typ\" count); update its header comment. (3) check-web.mjs: add .typ files recursively and mount every other file except template.json with mapShadow (D-020).\nProve it with temporary templates under templates/zz-probe-* and show the output lines in your report, then delete them: (a) a personal template with \"fonts\": [\"Noto Sans\"] whose body has *Total: $x^2$* passes check.sh with both Typst versions; (b) a template whose main.typ imports \"/lib.typ\" passes sync-lib --check with an up-to-date lib.typ and fails with a stale one; (c) a template that ships a small hand-written logo.svg and uses #image(\"logo.svg\") passes check-web.mjs <slug>.\nOut of scope: changing what the 15 existing templates contain; server code.\nDone when: acceptance passes and the three probe results are in the report."
+    },
+    {
+      "id": "U-09",
+      "title": "Gutter grip, placeholder card, Slate dark theme colour",
+      "kind": "fix",
+      "tier": "std",
+      "risk": "normal",
+      "owns": [
+        "apps/web/src/components/Layout/ResizeHandle.tsx",
+        "apps/web/src/components/Layout/EditorLayout.tsx",
+        "apps/web/src/lib/theme.ts",
+        "apps/web/index.html"
+      ],
+      "reads": [
+        ".swarm/UI_DESIGN.md section 2",
+        "apps/web/src/components/Layout/ResizeHandle.tsx"
+      ],
+      "decisions": [
+        "D-006",
+        "D-007",
+        "D-024",
+        "D-025"
+      ],
+      "depends_on": [],
+      "acceptance": "cd apps/web && pnpm exec tsc --noEmit && pnpm exec eslint src/components/Layout src/lib/theme.ts && pnpm run build >/dev/null && grep -q '#14181d' index.html && grep -q '#14181d' src/lib/theme.ts && ! grep -q '#16191d' index.html src/lib/theme.ts && test $(git diff swarm/fun-ui-templates --numstat -- src/components/Layout/EditorLayout.tsx | awk '{s+=$1+$2} END {print s+0}') -le 8 && echo ok",
+      "spec": "Outcome: the gutter resize handle, the file placeholder and the Slate dark theme colour match D-024 and D-025.\nBehaviour: (1) ResizeHandle variant \"gutter\": the handle element classes, the single grip child span and its classes for both orientations, all four states, and hitAreaMargins { coarse: 15, fine: 2 }, exactly as UI_DESIGN.md section 2. The \"line\" variant and every existing prop stay as they are. (2) EditorLayout: only the \"Select a file to edit\" placeholder Panel and its div change, to the D-024 classes (at most 8 changed lines in this file; other sessions edit it). (3) theme.ts and index.html: the slate dark theme colour becomes #14181d; nothing else changes.\nOut of scope: PreviewPanel, tokens.css, any other layout.\nDone when: acceptance passes."
     },
     {
       "id": "T-11",

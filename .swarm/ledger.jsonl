@@ -5,3 +5,4 @@
 {"leaf": "U-06", "attempt": 1, "model": "sonnet", "status": "done", "tokens": 83539, "wave": 1}
 {"leaf": "T-00", "attempt": 1, "model": "sonnet", "status": "done", "wave": 1, "note": "server tests flaked under load"}
 {"leaf": "U-02", "attempt": 1, "model": "sonnet", "status": "done", "tokens": 21575, "wave": 2, "note": "report body was empty; planner re-ran acceptance: ok"}
+{"leaf": "U-08", "attempt": 1, "model": "sonnet", "status": "blocked", "tokens": 25389, "wave": 2, "note": "D-018 end-edge contradiction; answered with D-026"}

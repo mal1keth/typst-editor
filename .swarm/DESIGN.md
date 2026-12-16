@@ -530,3 +530,49 @@ written, and its "Conventions" section.
 If a design detail cannot be built under D-015, D-019 or D-021, or differs between Typst 0.14.2, 0.15.1
 and the browser, use the fallback the design names. If there is none, return blocked with the detail.
 Applies to: T-11…T-18
+
+## D-026: Line commands map a range's start forward and its end backward
+Supersedes: D-018.
+Decision: setHeading, toggleList and toggleRaw map selection edges through their changes like this:
+- an empty cursor maps with `changes.mapPos(pos, 1)`;
+- in a non-empty range, the lower edge (`from`) maps with `mapPos(from, 1)` and the upper edge (`to`) with
+  `mapPos(to, -1)`.
+- The anchor/head direction is preserved: if `anchor > head`, the anchor is the upper edge.
+
+So text inserted exactly at a range's start lands before the range, and text inserted exactly at its end
+lands after it. Examples:
+- setHeading(1) on "‸abc" gives "= ‸abc";
+- toggleList("-") on "‸abc" gives "- ‸abc";
+- fencing "‹a\nb›" gives "```\n‹a\nb›\n```";
+- fencing "x‹a\nb›" gives "```\nx‹a\nb›\n```".
+Why: D-018 used assoc 1 for both edges, which pushed a range ending at a line end past the closing fence.
+Applies to: U-08, U-03
+
+## D-023: Format bar visuals are UI_DESIGN.md section 1
+Supersedes: the "Look", "Glyphs" and menu-class parts of D-005.
+Decision: `.swarm/UI_DESIGN.md` (by the design lead) section 1 (1.1 to 1.7) is binding for the format bar's
+look: sizes, classes, glyphs, states, menus, touch and narrow panes, and EditorPanel. That includes the
+trailing spacer span and the hidden scrollbar with a right-edge fade.
+Everything else in D-005 stands: commands, keymap, roving tabindex, portals, ARIA and focus handling.
+- Reference screenshots: `/private/tmp/claude-501/s/362332880261/scratchpad/design/shots/` (2x-bar-*.png,
+  phone-*.png).
+- Reference mock: `/private/tmp/claude-501/s/362332880261/scratchpad/design/mock/index.html`.
+The text wins where they differ.
+Applies to: U-04
+
+## D-024: Pane frames are UI_DESIGN.md section 2
+Supersedes: the visual values in D-006. The EditorLayout and PreviewPanel edits already merged (U-07) match
+section 2. What is still to do:
+- **ResizeHandle `variant="gutter"`:** exactly section 2's handle and grip classes, states and
+  `hitAreaMargins={{ coarse: 15, fine: 2 }}`.
+- **The "Select a file to edit" placeholder:** its `Panel` gets `className="p-2"`, and its div becomes
+  `flex h-full items-center justify-center rounded-card border border-hairline bg-surface text-[13px] text-subtle`.
+Applies to: U-09
+
+## D-025: Slate tokens are UI_DESIGN.md section 3
+Supersedes: D-008's values. Selectors, structure and the header-comment update stand.
+Decision: `--shadow-page` for Paper light/dark and every Slate light/dark token take the exact values in
+`.swarm/UI_DESIGN.md` sections 3.1 to 3.3.
+The Slate dark ground becomes `#14181d`, so D-007's theme colour for slate dark is `#14181d` (in
+`lib/theme.ts` THEME_COLOR and the inline script in `index.html`). Slate light stays `#eef0f3`.
+Applies to: U-05, U-09
