@@ -47,7 +47,8 @@ export function classifyPath(method, path) {
 }
 
 export class BenchServer {
-  constructor({ logFile }) {
+  constructor({ logFile, templates = [] }) {
+    this.templates = templates;
     this.logFile = logFile;
     this.lines = []; // {at: epoch ms, text, req?}
     this.child = null;
@@ -64,6 +65,7 @@ export class BenchServer {
     this.baseURL = `http://localhost:${this.port}`;
     this.dataDir = mkdtempSync(join(tmpdir(), "tp-bench-data-"));
     this.templatesDir = mkdtempSync(join(tmpdir(), "tp-bench-templates-"));
+    for (const slug of this.templates) cpSync(join(REPO_ROOT, "templates", slug), join(this.templatesDir, slug), { recursive: true });
     const env = {
       ...process.env,
       NODE_ENV: "production",
