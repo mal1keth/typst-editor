@@ -1,8 +1,10 @@
 import { useRef, useEffect, memo } from "react";
-import { EditorState, type ChangeSet } from "@codemirror/state";
+import { EditorState, Prec, type ChangeSet } from "@codemirror/state";
 import { EditorView, keymap, lineNumbers, highlightActiveLine, highlightActiveLineGutter } from "@codemirror/view";
 import { defaultKeymap, history, historyKeymap, indentWithTab } from "@codemirror/commands";
 import { bracketMatching, indentOnInput } from "@codemirror/language";
+import { FormatBar } from "./FormatBar";
+import { formatKeymap } from "./formatKeymap";
 import { paperTheme, paperHighlight, typstLanguage } from "./editorTheme";
 
 interface EditorPanelProps {
@@ -43,6 +45,7 @@ export const EditorPanel = memo(function EditorPanel({ initialContent, onChange,
         paperTheme,
         paperHighlight,
         typstLanguage(),
+        ...(readOnly ? [] : [Prec.high(keymap.of(formatKeymap))]),
         keymap.of([...defaultKeymap, ...historyKeymap, indentWithTab]),
         updateListener,
         EditorState.readOnly.of(readOnly),
@@ -50,7 +53,7 @@ export const EditorPanel = memo(function EditorPanel({ initialContent, onChange,
         // Named, and reachable with Tab even when read-only (not editable).
         EditorView.contentAttributes.of({ "aria-label": "Code", tabindex: "0" }),
         EditorView.theme({
-          "&": { height: "100%" },
+          "&": { height: "100%", borderRadius: "calc(var(--radius-card) - 1px)" },
           ".cm-scroller": { overflow: "auto" },
           // CodeMirror's own dotted focus outline is clipped by the panel;
           // draw the app's focus ring inside the pane instead.
@@ -76,5 +79,13 @@ export const EditorPanel = memo(function EditorPanel({ initialContent, onChange,
     };
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
-  return <div ref={containerRef} className="h-full w-full bg-surface" />;
+  return (
+    <div className="flex h-full w-full flex-col gap-2">
+      {!readOnly && <FormatBar getView={() => viewRef.current} />}
+      <div
+        ref={containerRef}
+        className="min-h-0 flex-1 overflow-hidden rounded-card border border-hairline bg-surface"
+      />
+    </div>
+  );
 });
