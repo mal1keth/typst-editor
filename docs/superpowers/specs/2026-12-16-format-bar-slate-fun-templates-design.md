@@ -172,38 +172,50 @@ Add one after a heading: `= Intro <intro>`".
 
 ### Slate colours
 
+Final values (updated 2026-12-16): the design lead retuned the draft palette during the build. The table
+below is what `tokens.css` holds, and `.swarm/UI_DESIGN.md` section 3 is the source.
+
 | Token | Light | Dark |
 |---|---|---|
-| ground | #eef0f3 | #16191d |
-| surface | #ffffff | #1d2126 |
-| raised | #ffffff | #252a30 |
-| well | #e3e6eb | #23282e |
-| ink | #1b1f24 | #e6e9ed |
-| on-ink | #eef0f3 | #16191d |
-| muted | #4a525c | #aab2bc |
-| subtle | #5d6670 | #939ca7 |
-| hairline | rgb(27 31 36 / .12) | rgb(230 233 237 / .14) |
-| control | 3:1 against surface and ground (builder picks within the grey ramp) | same rule |
-| accent | #0f6b78 | #6cc5d1 |
-| danger | #b3261e | #f28b82 |
-| success / syntax-string | #2e6b3a | #8fd19e |
-| warning | #8a5a00 | #e6b45a |
-| selection | #d3e3ee | #34404d |
-| syntax-keyword | #6d28d9 | #c4a7ff |
-| syntax-fn | #0f6b78 | #6cc5d1 |
-| syntax-comment | = subtle | = subtle |
-| diff-add / diff-remove | pale green / pale red that keep ink at ≥ 4.5 | same rule |
+| ground | #eef0f3 | #14181d |
+| surface | #ffffff | #1b2025 |
+| raised | #ffffff | #272c32 |
+| well (preview frame) | #dfe3e8 | #22272d |
+| ink | #1a1e24 | #e4e8ed |
+| on-ink | #ffffff | #14181d |
+| muted | #49515b | #a9b2be |
+| subtle / syntax-comment | #59616c | #959fac |
+| hairline | rgb(26 30 36 / .12) | rgb(228 232 237 / .14) |
+| control | #7c848e | #6b7480 |
+| accent | #076874 | #5ecad8 |
+| danger | #b3241f | #f58c7f |
+| success / syntax-string | #1b6c36 | #86d29b |
+| warning | #845500 | #e9b860 |
+| selection | #cde9ef | #224349 |
+| syntax-keyword | #a92963 | #f193b7 |
+| syntax-fn | #335ab4 | #8eb1f1 |
+| diff-add / diff-remove | #e0f2e4 / #fbe6e4 | #193220 / #3f2221 |
 
-**Measured** (WCAG ratio, lowest of surface and ground):
-- **Light:** ink 14.51, muted 6.93, subtle 5.11, accent 5.42, danger 5.73, success 5.61, warning 5.19,
-  keyword 6.22.
-- **Dark:** ink 13.29, muted 7.55, subtle 5.82, accent 8.13, danger 6.77, success 9.08, warning 8.51,
-  keyword 7.95.
+`--shadow-page` exists in all four themes: a hairline ring, a contact shadow and a soft drop shadow.
 
-**On the selection colour**, comment and danger are below 4.5 in dark (3.80 and 4.43). The editor already
-switches those to ink when they're selected. Strings, functions and keywords stay at ≥ 4.71.
+**Measured** (WCAG ratio, lowest of ground, surface, raised and well):
+- **Light:** ink 12.97, muted 6.23, subtle 4.86, accent 5.02, danger 5.10, success 5.02, warning 4.96,
+  keyword 5.11, function 4.99.
+- **Dark:** ink 11.43, muted 6.56, subtle 5.24, accent 7.31, danger 5.98, success 7.84, warning 7.69,
+  keyword 6.43, function 6.50.
+- **On the selection colour:**
+  - **Light:** ink 13.14, string 5.08, function 5.05.
+  - **Dark:** ink 8.67, string 5.95, function 4.93.
+  - Comments in Slate dark are 3.98 on the selection. The editor already switches comments to ink when
+    they're selected.
+- **Controls:** 3.31 / 3.78 (light) and 3.76 / 3.46 (dark) on ground / surface.
 
-A new test parses `tokens.css` and checks these pairs for every palette and mode.
+`apps/web/src/styles/tokens.contrast.test.ts` parses `tokens.css` and checks these pairs for every palette
+and mode.
+
+**No gradients in templates:** the editor's live preview (the typst.ts canvas renderer) paints any gradient
+fill black. PDF export and thumbnails are unaffected. Templates draw fades as stepped solid bands instead,
+and `check.sh` rejects `gradient.`.
 
 ## 4. Fun templates
 
