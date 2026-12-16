@@ -74,3 +74,4 @@
 {"merge": "R-07", "integration_sha": "e2dd4ad", "note": "auth parity 63/67, rest need R-09"}
 {"leaf": "R-10", "attempt": 1, "model": "sonnet", "status": "done", "wave": "R6", "note": "share+security all pass; 3 fails need R-11; 1 body-limit EPIPE flake in combined run"}
 {"merge": "R-10", "integration_sha": "42435cd", "note": "security+share parity 172/172 vs Rust"}
+{"leaf": "R-11", "attempt": 1, "model": "sonnet", "status": "done", "wave": "R6", "note": "151 jsdiff KATs; parity 104/104; SWARM-PATCH projects.rs accepted (D-027)"}
