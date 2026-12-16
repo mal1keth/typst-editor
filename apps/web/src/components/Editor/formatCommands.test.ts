@@ -17,6 +17,7 @@ import {
   subscript,
   superscript,
   toggleList,
+  toggleMarkup,
   toggleRaw,
   underline,
 } from "./formatCommands";
@@ -119,12 +120,12 @@ describe("toggleMarkup via bold and italic", () => {
     expect(run(bold, "a 12‸3 b")).toBe("a *12‸3* b");
   });
 
-  it("does not treat underscore as a word character", () => {
-    expect(run(bold, "foo_b‸ar")).toBe("foo_*b‸ar*");
+  it("treats an underscore between word characters as part of the word (D-033(a))", () => {
+    expect(run(bold, "foo_b‸ar")).toBe("*foo_b‸ar*");
   });
 
   it("wraps a lone marker instead of unwrapping it (1b length guard)", () => {
-    expect(run(bold, "‹*›")).toBe("*‹*›*");
+    expect(run(bold, "‹*›")).toBeNull();
   });
 
   it("wraps with underscores for italic", () => {
@@ -498,7 +499,7 @@ describe("D-030 robustness", () => {
   });
 
   it("(b) bold on a selection with inner markers wraps instead of unwrapping", () => {
-    expect(docAfter(bold, "‹*Note:* see the *appendix*›")).toBe("**Note:* see the *appendix**");
+    expect(run(bold, "‹*Note:* see the *appendix*›")).toBe("#strong[‹*Note:* see the *appendix*›]");
   });
 
   it("(b) strike on a selection of two strike/link calls wraps", () => {
@@ -507,12 +508,12 @@ describe("D-030 robustness", () => {
     );
   });
 
-  it("(b) italic on 'var' inside my_var_name wraps", () => {
-    expect(run(italic, "my_‹var›_name")).toBe("my__‹var›__name");
+  it("(b) italic on 'var' inside my_var_name is refused (D-033)", () => {
+    expect(run(italic, "my_‹var›_name")).toBeNull();
   });
 
-  it("(b) math on '$a$ and $b$' wraps", () => {
-    expect(docAfter(math, "‹$a$ and $b$›")).toBe("$$a$ and $b$$");
+  it("(b) math on '$a$ and $b$' is refused (D-033)", () => {
+    expect(run(math, "‹$a$ and $b$›")).toBeNull();
   });
 
   it("(c) an empty bold pair toggles off", () => {
@@ -545,5 +546,174 @@ describe("D-030 robustness", () => {
   it("(g) toggleList removes a bare marker line", () => {
     expect(docAfter((s) => toggleList(s, "-"), "‸-")).toBe("");
     expect(docAfter((s) => toggleList(s, "-"), "  ‸-")).toBe("  ");
+  });
+});
+
+describe("D-033 wrapping never produces broken markup", () => {
+  it("(a) foo_bar, user_id and x_1 are one word", () => {
+    expect(run(bold, "us‸er_id")).toBe("*us‸er_id*");
+    expect(run(bold, "‸x_1")).toBe("*‸x_1*");
+  });
+
+  it("(a) a curly apostrophe between letters belongs to the word", () => {
+    expect(run(bold, "don‸\u2019t")).toBe("*don‸\u2019t*");
+  });
+
+  it("(b)1 an odd count of * refuses the range", () => {
+    expect(run(bold, "a ‹b *c› d")).toBeNull();
+    expect(run(underline, "a ‹b *c› d")).toBeNull();
+    expect(run(bold, "a ‹b*c› d")).toBe("a #strong[‹b*c›] d");
+    expect(run(underline, "a ‹b*c› d")).toBe("a #underline[‹b*c›] d");
+  });
+
+  it("(b)1 an odd count of $ or ` refuses the range", () => {
+    expect(run(math, "a ‹b$c› d")).toBeNull();
+    expect(run(toggleRaw, "a ‹b`c› d")).toBeNull();
+  });
+
+  it("(b)1 an odd count of free _ refuses the range, a word-internal _ is not free", () => {
+    expect(run(bold, "a ‹b _ c› d")).toBeNull();
+    expect(run(bold, "a ‹foo_bar› d")).toBe("a *‹foo_bar›* d");
+  });
+
+  it("(b)2 unbalanced square brackets refuse the range", () => {
+    expect(run(bold, "a ‹b ] c› d")).toBeNull();
+    expect(run(underline, "a ‹b [ c› d")).toBeNull();
+    expect(run(underline, "a ‹b [c] d› e")).toBe("a #underline[‹b [c] d›] e");
+  });
+
+  it("(b)3 a marker glued to a word before from refuses the range", () => {
+    expect(run(italic, "foo*‹bar›")).toBeNull();
+    expect(run(bold, "a$‹b›")).toBeNull();
+  });
+
+  it("(b)3 a marker glued to a word after to refuses the range", () => {
+    expect(run(bold, "‹bar›_x")).toBeNull();
+    expect(run(italic, "‹bar›$x")).toBeNull();
+  });
+
+  it("(b)4 a symmetric marker equal to open before from, or close after to, refuses the range", () => {
+    expect(run(bold, "a *‹b›")).toBeNull();
+    expect(run(bold, "‹b›* a")).toBeNull();
+    expect(run(math, "$‹a›")).toBeNull();
+    expect(run(math, "$(a)$‹ and ›$(b)$")).toBeNull();
+  });
+
+  it("D-037 underline refuses a free * and allows a word-internal *", () => {
+    expect(run(underline, "a ‹b *c› d")).toBeNull();
+    expect(run(underline, "a ‹b*c› d")).toBe("a #underline[‹b*c›] d");
+  });
+
+  it("(b)4 does not apply to function wrappers", () => {
+    expect(run(underline, "a *‹b›* c")).toBe("a *#underline[‹b›]* c");
+  });
+
+  it("(b)5 math with its own marker or a blank line refuses the range", () => {
+    expect(run(math, "‹$a$ and $b$›")).toBeNull();
+    expect(run(math, "‹a\n\nb›")).toBeNull();
+    expect(run(math, "‹a\n \t\nb›")).toBeNull();
+  });
+
+  it("(b)5 inline raw with a blank line refuses the range", () => {
+    expect(toggleMarkup(make("‹a\n\nb›"), "`", "`")).toBeNull();
+  });
+
+  it("(c) bold uses #strong[ ] when the selection contains *", () => {
+    expect(run(bold, "‹a *b* c›")).toBe("#strong[‹a *b* c›]");
+    expect(run(bold, "‹*Note:* see the *appendix*›")).toBe("#strong[‹*Note:* see the *appendix*›]");
+  });
+
+  it("(c) italic uses #emph[ ] when the selection contains a free _", () => {
+    expect(run(italic, "‹a _b_ c›")).toBe("#emph[‹a _b_ c›]");
+  });
+
+  it("(c) a blank line selects the function form", () => {
+    expect(run(bold, "‹a\n\nb›")).toBe("#strong[‹a\n\nb›]");
+    expect(run(italic, "‹a\n\nb›")).toBe("#emph[‹a\n\nb›]");
+  });
+
+  it("(c) a wrap inside a word selects the function form", () => {
+    expect(run(bold, "my‹var›name")).toBe("my#strong[‹var›]name");
+    expect(run(italic, "my‹var›name")).toBe("my#emph[‹var›]name");
+  });
+
+  it("(c) a #strong[ ] wrapper is not unwrapped by bold", () => {
+    expect(run(bold, "#strong[‹a›]")).toBe("#strong[*‹a›*]");
+  });
+
+  it("(c) the markup form still unwraps", () => {
+    expect(run(bold, "a *‹b›* c")).toBe("a ‹b› c");
+    expect(run(italic, "a _‹b›_ c")).toBe("a ‹b› c");
+  });
+
+  it("(d) an empty pair next to a word character is not toggled off", () => {
+    expect(run(bold, "x *‸*y")).toBeNull();
+    expect(run(bold, "2*‸*3")).toBeNull();
+  });
+
+  it("(d) an empty pair away from words toggles off", () => {
+    expect(run(bold, "a *‸* b")).toBe("a ‸ b");
+  });
+
+  it("(d) rule 3 refuses when the char before or at the cursor is a marker", () => {
+    expect(run(bold, "a *‸ b")).toBeNull();
+    expect(run(bold, "a ‸* b")).toBeNull();
+    expect(run(math, "$a$‸$b$")).toBeNull();
+    expect(run(italic, "a `‸ b")).toBeNull();
+  });
+
+  it("(e) unwrap outside needs a space or opening punctuation before, closing punctuation after", () => {
+    expect(run(bold, "(*‹bc›*)")).toBe("(‹bc›)");
+    expect(run(bold, "\u201c*‹bc›*\u201d")).toBe("\u201c‹bc›\u201d");
+    expect(run(bold, "a *‹bc›*.")).toBe("a ‹bc›.");
+    expect(run(bold, "a-*‹bc›*")).toBeNull();
+    expect(run(bold, "a *‹bc›*-")).toBeNull();
+  });
+
+  it("(f) a refused range is left alone while others are wrapped", () => {
+    expect(run(bold, "‹a *b› ‹c›")).toBe("‹a *b› *‹c›*");
+  });
+
+  it("(f) the command returns null when every range is refused", () => {
+    expect(run(bold, "‹a *b› ‹c *d›")).toBeNull();
+  });
+
+  it("examples: my_‹var›_name gives null for italic and bold", () => {
+    expect(run(italic, "my_‹var›_name")).toBeNull();
+    expect(run(bold, "my_‹var›_name")).toBeNull();
+  });
+
+  it("examples: foo ‹*b›ar* baz with bold gives null", () => {
+    expect(run(bold, "foo ‹*b›ar* baz")).toBeNull();
+  });
+
+  it("examples: _b‸ar_ with bold gives _*b‸ar*_", () => {
+    expect(run(bold, "_b‸ar_")).toBe("_*b‸ar*_");
+  });
+});
+
+describe("D-034 reference insertion and no-op headings", () => {
+  const ref = (label: string | null): FormatFn => (s) => insertReference(s, label);
+
+  it("(a) after a typed @ only the label is inserted", () => {
+    expect(run(ref("intro"), "@‸")).toBe("@intro‸");
+    expect(run(ref("intro"), "see @‸")).toBe("see @intro‸");
+  });
+
+  it("(a) the trailing-space rule still applies after @", () => {
+    expect(run(ref("intro"), "@‸x")).toBe("@intro‸ x");
+  });
+
+  it("(a) insertReference(null) right after @ returns null", () => {
+    expect(run(ref(null), "@‸")).toBeNull();
+  });
+
+  it("(c) setHeading(0) on a plain line returns null", () => {
+    expect(run((s) => setHeading(s, 0), "he‸llo")).toBeNull();
+    expect(run((s) => setHeading(s, 0), "‹a\nb›")).toBeNull();
+  });
+
+  it("(c) setHeading(0) changes only the lines that have a prefix", () => {
+    expect(run((s) => setHeading(s, 0), "‹= a\nb›")).toBe("‹a\nb›");
   });
 });
