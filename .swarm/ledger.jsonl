@@ -26,3 +26,19 @@
 {"leaf": "K2-14", "attempt": 1, "model": "sonnet", "status": "done", "wave": 4}
 {"leaf": "K2-15", "attempt": 1, "model": "sonnet", "status": "done", "wave": 4}
 {"leaf": "K1-15", "attempt": 1, "model": "sonnet", "status": "done", "wave": 3}
+{"leaf": "K1-16", "attempt": 1, "model": "sonnet", "status": "done", "wave": 3}
+{"leaf": "K2-04", "attempt": 1, "model": "sonnet", "status": "done", "wave": 3}
+{"leaf": "K1-18", "attempt": 1, "model": "sonnet", "status": "done", "wave": 3}
+{"leaf": "K1-17", "attempt": 1, "model": "sonnet", "status": "done", "wave": 3}
+{"leaf": "K1-19", "attempt": 1, "model": "sonnet", "status": "done", "wave": 3}
+{"leaf": "K2-03", "attempt": 1, "model": "sonnet", "status": "done", "wave": 3}
+{"leaf": "K2-05", "attempt": 1, "model": "sonnet", "status": "done", "wave": 3}
+{"leaf": "K2-06", "attempt": 1, "model": "sonnet", "status": "done", "wave": 3}
+{"leaf": "K2-07", "attempt": 1, "model": "sonnet", "status": "done", "wave": 3}
+{"leaf": "K2-08", "attempt": 1, "model": "sonnet", "status": "done", "wave": 3}
+{"leaf": "K2-09", "attempt": 1, "model": "sonnet", "status": "done", "wave": 3}
+{"leaf": "K3-03", "attempt": 1, "model": "sonnet", "status": "done", "wave": 3}
+{"leaf": "K3-02", "attempt": 1, "model": "sonnet", "status": "done", "wave": 3}
+{"leaf": "K2-10", "attempt": 1, "model": "sonnet", "status": "done", "wave": 3}
+{"leaf": "K3-04", "attempt": 1, "model": "sonnet", "status": "done", "wave": 3}
+{"merge": "batch2", "leaves": 18, "integration_sha": "ed07659", "acceptance": "282/282 node"}
