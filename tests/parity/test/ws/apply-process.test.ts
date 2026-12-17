@@ -1,9 +1,10 @@
 // The killable apply process, the §3.5 refusals and the Soft ceiling, over a socket (plan §2.5, §3.4,
 // §3.5, §5.2 WS-11, §8.1 WS-11; D-048, D-051). Rust only: Node v2 has no apply process, no cost
 // bounds and no ceilings. Every server here sets YJS_TEST_LIMITS (C8) so the deadlines and limits
-// are small enough for fast tests. The attack is Phase C's `mergePairs(150_000)` from
-// crdt-bench/shapes.ts, whose base ("Hello world" under the builders' server client) the attacker
-// installs itself on an empty file.
+// are small enough for fast tests. The attack is crdt-bench/shapes.ts's `freshReplaceAll(10_000,
+// "descending")` (D-082.3): a replace-all written last-to-first over a fresh 1 MB document, which the
+// chunked block list does not speed up (split_str scans from the block start: 6.6 s in release). Its
+// base (1 MB of prose under the builders' server client) the attacker installs itself on an empty file.
 import { execFileSync } from "node:child_process";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -31,13 +32,16 @@ const COMPACTED = { code: 1013, reason: "Document compacted; reconnect" };
 const BIG = "1000000000000000000";
 
 interface Shapes {
-  SERVER_CLIENT: number;
-  mergePairs(n: number): { updates: Uint8Array[] };
+  freshReplaceAll(occurrences: number, order: "descending" | "ascending"): { base: Y.Doc; updates: Uint8Array[] };
 }
 const SHAPES_MODULE = join(REPO_ROOT, "apps/server/scripts/crdt-bench/shapes.ts");
 
 let shapes: Shapes;
 let attack: Uint8Array;
+/** The attack's base: 1 MB of prose under the builders' server client, as one update. */
+let base: Uint8Array;
+/** The base's first 64 chars: present in the text once the base is installed. */
+let baseMark: string;
 /** kill: every cost bound lifted, a 50 ms apply deadline, so the attack reaches the apply process and is killed. */
 let kill: TestServer;
 /** plain: the default bounds, so the attack is refused by its estimate. */
@@ -52,7 +56,11 @@ const conns: WsConn[] = [];
 beforeAll(async () => {
   if (NODE) return;
   shapes = (await import(/* @vite-ignore */ SHAPES_MODULE)) as Shapes;
-  attack = shapes.mergePairs(150_000).updates[0];
+  const built = shapes.freshReplaceAll(10_000, "descending");
+  expect(built.updates).toHaveLength(1);
+  attack = built.updates[0];
+  base = Y.encodeStateAsUpdate(built.base);
+  baseMark = built.base.getText("content").toString().slice(0, 64);
   const lifted = [
     "max_new_structs",
     "max_new_ranges",
@@ -100,14 +108,6 @@ async function setup(server: TestServer, files: Record<string, string>) {
   return { db, projectId, owner: await authCookie(owner), attacker: await authCookie(attacker) };
 }
 
-/** The attack's base: "Hello world" under the builders' server client, from an empty document. */
-function attackBase(): Uint8Array {
-  const doc = new Y.Doc();
-  doc.clientID = shapes.SERVER_CLIENT;
-  doc.getText("content").insert(0, "Hello world");
-  return Y.encodeStateAsUpdate(doc);
-}
-
 /** Sends `text` typed at `at` on `doc` (kept in step) as one frame with `seq`. */
 function typeFrame(conn: WsConn, doc: Y.Doc, at: number, text: string, seq: number): void {
   const before = Y.encodeStateVector(doc);
@@ -115,12 +115,12 @@ function typeFrame(conn: WsConn, doc: Y.Doc, at: number, text: string, seq: numb
   conn.sendRaw(updateFrame(Y.encodeStateAsUpdate(doc, before), { seq }));
 }
 
-/** The attacker installs the base, waits until it is applied, then sends `mergePairs(150_000)`. */
+/** The attacker installs the base, waits until it is applied, then sends the last-to-first replace-all. */
 async function runAttack(server: TestServer, projectId: string, cookie: string, send = true): Promise<WsConn> {
   const a = open(server, projectId, cookie);
   await a.next("sync", { ms: 10_000 });
-  a.sendRaw(updateFrame(attackBase(), { seq: 1 }));
-  await until(async () => (await serverText(server, projectId, "main.typ", { cookie })).includes("Hello world"), "base installed", 10_000);
+  a.sendRaw(updateFrame(base, { seq: 1 }));
+  await until(async () => (await serverText(server, projectId, "main.typ", { cookie })).includes(baseMark), "base installed", 10_000);
   if (send) a.sendRaw(updateFrame(attack, { seq: 2 }));
   return a;
 }
@@ -139,7 +139,7 @@ function workerPids(server: TestServer): string[] {
 }
 
 describe.skipIf(NODE)("the apply process (Rust only)", () => {
-  it("kills mergePairs(150k) installed on an empty file: every socket 1013, a new lineage, the sender in debt, the honest tab loses nothing", async () => {
+  it("kills a last-to-first replace-all (10k over 1 MB) installed on an empty file: every socket 1013, a new lineage, the sender in debt, the honest tab loses nothing", async () => {
     const p = await setup(kill, { "main.typ": "" });
     const honest = open(kill, p.projectId, p.owner);
     const first = await honest.next("sync", { ms: 10_000 });
@@ -158,8 +158,8 @@ describe.skipIf(NODE)("the apply process (Rust only)", () => {
     expect(sync.lineage).not.toBe(first.lineage);
     const text = docText(syncDoc(sync));
     expect(text).toContain("honest ");
-    expect(text).toContain("Hello world");
-    expect(text).not.toMatch(/ab/);
+    expect(text).toContain(baseMark);
+    expect(text).not.toMatch(/barbaz/);
 
     // A kill puts the sender's identity in debt: its next connect is refused after the upgrade.
     const back = open(kill, p.projectId, p.attacker);

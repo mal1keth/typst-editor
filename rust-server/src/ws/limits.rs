@@ -3,12 +3,12 @@
 //! rust-server/docs/ws-limits.md gives each one's measurement and margin. The rules WS-13 found no
 //! value for at a 250 ms deadline were resolved by D-068 (2 s deadline, C2's two limits raised to
 //! match). EST-1 recalibrated C1-C5 after the chunked block list (yrs's third patch): every C2
-//! limit is again 125 ms / k with ≥ 2 × honest. Implemented by WS-03.
+//! limit is again 125 ms / k with ≥ 2 × honest; D-082 set the deadline to 600 ms. Implemented by WS-03.
 //!
 //! Sources (D-059): Node v2 yjs-server.ts:78-81 (restores, sync buffer), Phase C apply-cost.ts:117-149
 //! (counts, covered structs, reset window), validate-update.ts:26-28 (4 clients; 2³¹ is
 //! `scan::MAX_CLOCK`), yjs-server.ts:85 (8 claims), :88 (slow log), apply-budget.ts:34-47
-//! (budgets), apply-pool.ts:24 (250 ms, raised to 2 s by D-068.1). Yjs-internal cost numbers are re-measured on yrs (R4).
+//! (budgets), apply-pool.ts:24 (250 ms, raised to 2 s by D-068.1, 600 ms by D-082). Yjs-internal cost numbers are re-measured on yrs (R4).
 
 use std::time::Duration;
 
@@ -266,8 +266,8 @@ impl Limits {
             shutdown_guard_wait: Duration::from_secs(1),
 
             apply_workers: config.apply_workers(),
-            // D-068.1: 2,000 ms by default (`YJS_APPLY_DEADLINE_MS`): honest replace-all fits at more
-            // than 4 × slowdown (C7); was Phase C's 250 ms.
+            // D-082.1: 600 ms by default (`YJS_APPLY_DEADLINE_MS`): C7 needs 4 × the largest honest
+            // apply at 4 × slowdown (142 ms) = 569 ms; was 2,000 ms (D-068.1), Phase C's 250 ms before.
             apply_deadline: config.yjs_apply_deadline,
             job_deadline: Duration::from_secs(2),
             load_deadline: Duration::from_secs(30),
@@ -357,7 +357,7 @@ mod tests {
         assert_eq!((l.max_new_struct_clients, l.max_claims_per_session, l.slow_update), (4, 8, Duration::from_secs(1)));
         assert_eq!((l.max_new_structs, l.max_new_ranges, l.max_covered), (150_000, 250_000, 1_700_000));
         assert_eq!((l.bytes_per_struct, l.soft_structs, l.hard_structs), (191, 600_663, 1_001_105));
-        // EST-1: C2's limits on the chunked block list (the deadline stays D-068.1's 2 s).
+        // EST-1: C2's limits on the chunked block list; D-082.1's 600 ms deadline.
         assert_eq!((l.max_integration_steps, l.max_merge_moves, l.reset_window), (1_000_000, 180_000_000, Duration::from_secs(10)));
         assert_eq!(l.max_bytes_moved, 4_900_000_000);
         assert_eq!((l.session_capacity_ms, l.session_refill_ms, l.identity_capacity_ms, l.identity_refill_ms), (2_000.0, 200.0, 6_000.0, 600.0));
@@ -365,7 +365,7 @@ mod tests {
         assert_eq!((l.process_capacity_ms, l.process_refill_ms, l.process_spend_window), (10_000.0 * cores, 700.0 * cores, Duration::from_secs(10)));
         assert_eq!((l.refusals_to_stop, l.refusal_window, l.bucket_idle_drop), (3, Duration::from_secs(300), Duration::from_secs(600)));
         assert_eq!((l.kills_to_cooldown, l.kill_window, l.kill_cooldown), (2, Duration::from_secs(300), Duration::from_secs(300)));
-        assert_eq!((l.apply_deadline, l.saved_seq_sessions, l.saved_seq_docs), (Duration::from_millis(2_000), 100, 10_000));
+        assert_eq!((l.apply_deadline, l.saved_seq_sessions, l.saved_seq_docs), (Duration::from_millis(600), 100, 10_000));
         // D-068.2: the memory budget default is 1536 MiB.
         assert_eq!(l.memory_budget_bytes, 1536 * 1024 * 1024);
         // D-068.3: session and identity budgets charge the reduced part of a v2 frame.

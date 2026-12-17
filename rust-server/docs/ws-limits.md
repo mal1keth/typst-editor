@@ -6,7 +6,8 @@ yrs. Each section gives the constant, its value, how it was measured, and its ma
 (C-D044). Those are marked **unresolved**: the planner decides. D-068 resolved them: see
 [D-068 decisions](#d-068-decisions), which supersedes the "unresolved" values in the tables below.
 After the chunked block list, EST-1 recalibrated them again: see
-[After the chunked block list (EST-1)](#after-the-chunked-block-list-est-1), which supersedes both.
+[After the chunked block list (EST-1)](#after-the-chunked-block-list-est-1), which supersedes both,
+and [D-082](#d-082-apply-deadline-600-ms) for the apply deadline it led to.
 
 ## After the chunked block list (EST-1)
 
@@ -100,7 +101,7 @@ by the scan term: 8.0 × 10¹⁰ and 3.2 × 10¹¹; apply 1,653 and 6,586 ms).
 required it to stay over the limit through the list term, and `cost.rs`'s
 `in_frame_delete_splits_50k_is_over_by_the_list_term` and `tests/parity/test/ws/validation.test.ts`
 ("inFrameDeleteSplits(50k) is refused by bytes moved") assert that. No value satisfies both that and
-C2's ≥ 2 × honest rule (1.43 × 10⁹ < 1.57 × 10⁹). **Open for the planner.**
+C2's ≥ 2 × honest rule (1.43 × 10⁹ < 1.57 × 10⁹). D-082.2 resolved it: see [D-082](#d-082-apply-deadline-600-ms).
 
 ### C3-C6
 
@@ -113,9 +114,10 @@ C2's ≥ 2 × honest rule (1.43 × 10⁹ < 1.57 × 10⁹). **Open for the planne
 - C6 keystroke on V2_MAX: parse p50 27.6 / p99 30.5 ms, admit 20.5 / 22.4 ms (one run's p99 42.3),
   total 48.2 / 51.7 ms (that run's p99 70.0); all 603 frames admitted in both runs. The budgets stay Phase C's × cores (D-070).
 
-### C7: the apply deadline (not chosen here)
+### C7: the apply deadline
 
-The default stays **2,000 ms** (D-068.1); the planner picks the value (D-082). Measured (worse run):
+EST-1 measured these numbers and left the choice to the planner. D-082 set the default to 600 ms: see
+[D-082](#d-082-apply-deadline-600-ms). Measured (worse run):
 
 - Largest must-accept honest apply: **35.5 ms at 1×** (undo select-all on the 50k-edit doc), so
   **142.2 ms at 4×**. Next: replace-all 10,000 14.7 ms (59 ms at 4×), replace-all 9,000 on 30k edits
@@ -143,6 +145,49 @@ cost about 1 s before the kill at any deadline up to that. `job_deadline` 2 s (k
 use the new formula, and the fresh 1 MB doc's replace-all 10,000 is over `max_bytes_moved` through the
 scan term last-to-first (≥ 4.9 × 10⁹ bytes scanned) and 20× under first-to-last; the scan term stops
 counting once over. `limits.rs`'s defaults test asserts the new values.
+
+## D-082: apply deadline 600 ms
+
+D-082 settled C7 from the EST-1 table above, and the D-064 conflict.
+
+**The choice.** The default `YJS_APPLY_DEADLINE_MS` is **600 ms** (was 2,000 ms, D-068.1; Phase C's
+250 ms before that). It stays env-tunable (D-069). The rule: C7 needs at least 4 × the largest
+must-accept honest apply at 4× slowdown, 4 × 142.2 ms = 569 ms (undo select-all on the 50k-edit doc,
+35.5 ms at 1×). 600 ms is the next round value above that, and it is 3.3× tighter than 2 s.
+
+| Deadline | Margin over must-accept at 4× (142.2 ms) | Margin over may-refuse at 4× (213.1 ms) | Honest rows killed at 4× | Slowdown at which the must-accept row is first killed | Slowest admitted attack (108.7 ms at 1×) killed from |
+|---:|---:|---:|---|---:|---:|
+| 250 ms | 1.76× | 1.17× | none | 7.0× | 2.3× slowdown |
+| 500 ms | 3.52× | 2.35× | none | 14× | 4.6× |
+| 569 ms (strict C7) | 4.0× | 2.67× | none | 16× | 5.2× |
+| **600 ms (D-082)** | **4.2×** | **2.8×** | **none** | **about 17×** | **5.5×** |
+| 2,000 ms (D-068.1) | 14× | 9.4× | none | 56× | 18× |
+
+At 600 ms an admitted attack frame burns at most 600 ms of apply-process CPU before the kill (D-048),
+and the slowest one the limits admit (wideDelete(1.5M), 109 ms at 1×) is killed only on a machine
+5.5× slower than the M1. `job_deadline` (2 s) and `load_deadline` (30 s) keep their values.
+
+**D-064's list-term row is superseded (D-082.2).** On the chunked list `inFrameDeleteSplits(50k)` is
+linear (36 ms; estimate 1.43 × 10⁹, under `max_bytes_moved` 4.9 × 10⁹), and C2 needs
+`max_bytes_moved` ≥ 1.57 × 10⁹, so no valid limit refuses it. Its tests now assert that it is under every
+limit and applied. The list-term refusal moves to `inFrameDeleteSplits(150k)`, measured at
+**5.61 × 10⁹** bytes moved (list term 5,610,698,836; string term 300,000; nothing scanned): over
+`max_bytes_moved`, while its 150,000 structs and ranges are at or under the count caps and every other
+term is under.
+
+**The kill tests (D-082.3).** `tests/parity/test/ws/apply-process.test.ts`'s four tests that send the
+attack now use `freshReplaceAll(10_000, "descending")`: a last-to-first replace-all over a fresh 1 MB
+document, which the chunked list does not speed up (6.6 s in release, through `split_str`'s scan). The
+kill server lifts every cost limit, so the deadline is what stops it; under the default limits the
+scan term refuses it by estimate.
+
+### Tests
+
+- `config.rs`: the `YJS_APPLY_DEADLINE_MS` default is 600 ms; `limits.rs`'s defaults test asserts it.
+- `cost.rs`: `in_frame_delete_splits_50k_is_under_every_limit_and_applied` (under every limit, then
+  applied: the text is 100,001 "a") and `in_frame_delete_splits_150k_is_over_by_the_list_term`.
+- `validation.test.ts`: "inFrameDeleteSplits(50k) is under every limit: applied, saved and relayed" and
+  "inFrameDeleteSplits(150k) is refused by bytes moved (the list term)".
 
 ## D-068 decisions
 
@@ -185,7 +230,7 @@ top of them in tests.
 
 | Variable | Default | Values | Bad value |
 |---|---|---|---|
-| `YJS_APPLY_DEADLINE_MS` | 2000 | all ASCII digits after trimming, in ms; feeds `Limits::apply_deadline` | the default, as every integer variable |
+| `YJS_APPLY_DEADLINE_MS` | 600 (D-082; 2000 under D-068.1) | all ASCII digits after trimming, in ms; feeds `Limits::apply_deadline` | the default, as every integer variable |
 | `YJS_MEMORY_BUDGET_MB` | 1536 | all ASCII digits after trimming | the default |
 | `YJS_V2_CHARGE` | `reduced` | `reduced` (D-068.3) or `full` (session and identity charged the whole frame: parse + scan + reduce + estimate + apply, Phase C's strict posture); trimmed, case-sensitive | the default, with a warning in the log |
 | `YJS_PROCESS_BUDGET_CORES` | the machine's `available_parallelism` | an integer ≥ 1 after trimming (D-022); D-070 multiplies the process bucket (10,000 ms capacity, 700 ms/s refill) by it, so 4 cores give 40,000 ms and 2,800 ms/s | the default, with a warning in the log |

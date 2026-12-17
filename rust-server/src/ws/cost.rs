@@ -1058,7 +1058,7 @@ mod tests {
     };
     use crate::ws::scan::{reduce, scan_update_v1, KnownDeletes};
     use yrs::updates::decoder::Decode;
-    use yrs::{Doc, ReadTxn, StateVector, Text, Transact, Update};
+    use yrs::{Doc, GetString, ReadTxn, StateVector, Text, Transact, Update};
 
     fn limits() -> Limits {
         Limits::from_config(&Config::from_lookup(|_| None).unwrap())
@@ -1317,16 +1317,39 @@ mod tests {
         assert!(e.merge_moves < 1_000 + 150_000, "{e:?}");
     }
 
-    // D-046.1's list term: the inFrameDeleteSplits shape is over the bytes-moved limit.
+    // D-082.2 (supersedes D-064's list-term row): on the chunked block list inFrameDeleteSplits(50k)
+    // is linear (36 ms in release) and under every limit, so it is applied.
     #[test]
-    fn in_frame_delete_splits_50k_is_over_by_the_list_term() {
+    fn in_frame_delete_splits_50k_is_under_every_limit_and_applied() {
         let (doc, u) = prepared(in_frame_delete_splits(50_000));
+        let (e, m) = est_caps(&doc, &u[0], Caps::NONE);
+        let l = limits();
+        assert!(m.list <= l.max_bytes_moved, "{m:?}");
+        assert!(m.string < l.max_bytes_moved / 1_000, "{m:?}");
+        assert!(e.new_structs <= l.max_new_structs && e.new_ranges <= l.max_new_ranges, "{e:?}");
+        assert!(e.bytes_moved <= l.max_bytes_moved, "{e:?}");
+        assert!(e.integration_steps <= l.max_integration_steps && e.covered <= l.max_covered, "{e:?}");
+        assert!(e.merge_moves <= l.max_merge_moves, "{e:?}");
+        assert!(!over(&e, &l), "{e:?}");
+        apply(&doc, &u[0]);
+        let text = doc.get_or_insert_text(TEXT_KEY);
+        assert_eq!(text.get_string(&doc.transact()), "a".repeat(2 * 50_000 + 1));
+    }
+
+    // D-082.2: the list-term refusal moves to inFrameDeleteSplits(150k): its 150k splits of one
+    // client's list estimate 5.6e9 bytes, over max_bytes_moved (4.9e9), with every other term under.
+    #[test]
+    fn in_frame_delete_splits_150k_is_over_by_the_list_term() {
+        let (doc, u) = prepared(in_frame_delete_splits(150_000));
         let (e, m) = est_caps(&doc, &u[0], Caps::NONE);
         let l = limits();
         assert!(m.list > l.max_bytes_moved, "{m:?}");
         assert!(m.string < l.max_bytes_moved / 1_000, "{m:?}");
+        assert_eq!(m.scanned, 0, "ascending cuts");
         assert!(over(&e, &l));
+        assert!(e.new_structs <= l.max_new_structs && e.new_ranges <= l.max_new_ranges, "{e:?}");
         assert!(e.integration_steps <= l.max_integration_steps && e.covered <= l.max_covered, "{e:?}");
+        assert!(e.merge_moves <= l.max_merge_moves, "{e:?}");
     }
 
     // MS:283-288: one server item of 2n + 10 chars, and one delete range per second char.
