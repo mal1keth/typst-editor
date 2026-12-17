@@ -38,10 +38,12 @@ impl Actor {
         let (cancel_tx, cancel_rx) = oneshot::channel::<()>();
         let deps = self.env.persist.clone();
         let (project_id, file_path) = (job.project_id.clone(), job.file_path.clone());
-        // D-076 (amended): at a Shutdown ending the guard is awaited at most
-        // `shutdown_guard_wait`; past it the text goes to a recovery file, never the live file.
-        let shutdown_wait = matches!(self.phase, Phase::Unloading { why: Ending::Shutdown, .. })
-            .then_some(self.env.limits.shutdown_guard_wait);
+        // D-084 (amends D-076 amended): once shutdown starts (at a Shutdown ending: from the
+        // start), the guard is awaited at most `shutdown_guard_wait`, whatever the ending (Live,
+        // Gc, Reset, Compact); past it the text goes to a recovery file, never the live file.
+        let ending_shutdown = matches!(self.phase, Phase::Unloading { why: Ending::Shutdown, .. });
+        let shutdown = self.env.persist.shutdown.clone();
+        let guard_wait = self.env.limits.shutdown_guard_wait;
         let recovered = Arc::new(AtomicBool::new(false));
         let recovered_task = recovered.clone();
         #[cfg(test)]
@@ -51,11 +53,11 @@ impl Actor {
                 let r = match lock {
                 LockMode::HeldByCaller => persist::run(&deps, job).await,
                 LockMode::Acquire => {
-                    let wait = async {
-                        match shutdown_wait {
-                            Some(d) => tokio::time::sleep(d).await,
-                            None => std::future::pending().await,
+                    let wait = async move {
+                        if !ending_shutdown {
+                            shutdown.wait().await;
                         }
+                        tokio::time::sleep(guard_wait).await;
                     };
                     let guard = tokio::select! {
                         biased;
@@ -72,7 +74,7 @@ impl Actor {
                             r
                         }
                         Guard::TimedOut => {
-                            if write_recovery(&deps, job, shutdown_wait.unwrap_or_default()).await {
+                            if write_recovery(&deps, job, guard_wait).await {
                                 recovered_task.store(true, Ordering::SeqCst);
                             }
                             // The live file is not written: no ack, no history.
@@ -311,28 +313,45 @@ fn decode_recovery_path(encoded: &str) -> String {
     encoded.replace("%2F", "/").replace("%25", "%")
 }
 
+/// D-085.1: an encoded path longer than this gets a hashed name (`%h<hash>`) and a sidecar.
+const RECOVERY_NAME_MAX: usize = 150;
+/// D-085.3: recovery files older than this are deleted by the startup scan (one WARN each).
+const RECOVERY_KEEP_DAYS: u64 = 30;
+/// The prefix of a hashed name; the encoder never emits a bare `%`, so no readable name has it.
+const HASHED_PREFIX: &str = "%h";
+
 fn unix_ms() -> u128 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis())
 }
 
-/// Writes `text` to `DATA_DIR/recovery/<project_id>/<encoded path>.<unix-ms>.typ`, outside the
-/// project tree, atomically: a temp file in the same directory, fsync, rename (then the
-/// directory is synced). Returns the recovery path.
-pub fn write_recovery_file(
-    data_dir: &std::path::Path,
-    project_id: &str,
-    file_path: &str,
-    text: &str,
-) -> std::io::Result<std::path::PathBuf> {
+/// The file name stem (without `.<ms>.typ`) of `file_path`'s recovery files: the encoded path,
+/// or `%h` and the first 32 hex digits of its SHA-256 when the encoded path is over 150 B.
+fn recovery_stem(file_path: &str) -> (String, bool) {
+    let encoded = encode_recovery_path(file_path);
+    if encoded.len() <= RECOVERY_NAME_MAX {
+        return (encoded, false);
+    }
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(file_path.as_bytes());
+    let hex: String = digest.iter().take(16).map(|b| format!("{b:02x}")).collect();
+    (format!("{HASHED_PREFIX}{hex}"), true)
+}
+
+/// Best-effort fsync of a directory (its entries survive a crash).
+fn sync_dir(dir: &std::path::Path) {
+    if let Ok(d) = std::fs::File::open(dir) {
+        let _ = d.sync_all();
+    }
+}
+
+/// `bytes` to `dir/name` atomically: a temp file in `dir`, fsync, rename, then `dir` is synced.
+fn write_atomic(dir: &std::path::Path, name: &str, bytes: &[u8]) -> std::io::Result<std::path::PathBuf> {
     use std::io::Write;
-    let dir = data_dir.join("recovery").join(project_id);
-    std::fs::create_dir_all(&dir)?;
-    let name = format!("{}.{}.typ", encode_recovery_path(file_path), unix_ms());
-    let path = dir.join(&name);
+    let path = dir.join(name);
     let tmp = dir.join(format!(".{name}.{:016x}.tmp", rand::random::<u64>()));
     let written = (|| {
         let mut f = std::fs::File::create(&tmp)?;
-        f.write_all(text.as_bytes())?;
+        f.write_all(bytes)?;
         f.sync_all()?;
         drop(f);
         std::fs::rename(&tmp, &path)
@@ -341,37 +360,110 @@ pub fn write_recovery_file(
         let _ = std::fs::remove_file(&tmp);
         return Err(e);
     }
-    if let Ok(d) = std::fs::File::open(&dir) {
-        let _ = d.sync_all();
-    }
+    sync_dir(dir);
     Ok(path)
 }
 
-/// The startup scan (D-076 amended, item 2): one WARN line per file under `DATA_DIR/recovery/`
-/// (project, file, path, age). Returns how many it found.
+/// Writes `text` to `DATA_DIR/recovery/<project_id>/<encoded path>.<unix-ms>.typ`, outside the
+/// project tree, atomically (D-076 amended). A long path (D-085.1) is named
+/// `%h<hash>.<unix-ms>.typ`, with the canonical path in the sidecar `%h<hash>.<unix-ms>.path`,
+/// written first. The new directories are synced (D-085.2). Returns the recovery path.
+pub fn write_recovery_file(
+    data_dir: &std::path::Path,
+    project_id: &str,
+    file_path: &str,
+    text: &str,
+) -> std::io::Result<std::path::PathBuf> {
+    let root = data_dir.join(crate::storage::RECOVERY_DIR);
+    let dir = root.join(project_id);
+    std::fs::create_dir_all(&dir)?;
+    for d in [&dir, &root, data_dir] {
+        sync_dir(d);
+    }
+    let (stem, hashed) = recovery_stem(file_path);
+    let ms = unix_ms();
+    if hashed {
+        write_atomic(&dir, &format!("{stem}.{ms}.path"), file_path.as_bytes())?;
+    }
+    write_atomic(&dir, &format!("{stem}.{ms}.typ"), text.as_bytes())
+}
+
+/// The startup scan (D-076 amended, item 2; D-085.3): one WARN line per recovery file under
+/// `DATA_DIR/recovery/` (project, file, path, age), one per `.tmp` leftover; files older than 30
+/// days are deleted (one WARN each), then empty project directories. Returns how many `.typ`
+/// recovery files it kept.
 pub fn scan_recovery(data_dir: &std::path::Path) -> usize {
-    let root = data_dir.join("recovery");
+    let root = data_dir.join(crate::storage::RECOVERY_DIR);
     let Ok(projects) = std::fs::read_dir(&root) else { return 0 };
     let now = unix_ms();
+    let keep_ms = u128::from(RECOVERY_KEEP_DAYS) * 24 * 3600 * 1000;
     let mut found = 0;
     for project in projects.flatten() {
-        let Ok(files) = std::fs::read_dir(project.path()) else { continue };
+        let dir = project.path();
+        let Ok(files) = std::fs::read_dir(&dir) else { continue };
         let project_id = project.file_name().to_string_lossy().into_owned();
+        let expire = |path: &std::path::Path, age_ms: u128| {
+            match std::fs::remove_file(path) {
+                Ok(()) => tracing::warn!(
+                    "Yjs: deleted recovery file {} of project {project_id} ({} days old; they are kept {RECOVERY_KEEP_DAYS} days)",
+                    path.display(),
+                    age_ms / (24 * 3600 * 1000)
+                ),
+                Err(e) => tracing::warn!(
+                    "Yjs: could not delete recovery file {} of project {project_id}, older than {RECOVERY_KEEP_DAYS} days: {e}",
+                    path.display()
+                ),
+            }
+        };
         for f in files.flatten() {
             let name = f.file_name().to_string_lossy().into_owned();
-            let Some(stem) = name.strip_suffix(".typ") else { continue };
+            let path = f.path();
+            if name.ends_with(".tmp") {
+                let age_ms = f
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(|t| t.elapsed().ok())
+                    .map_or(0, |d| d.as_millis());
+                if age_ms > keep_ms {
+                    expire(&path, age_ms);
+                    continue;
+                }
+                tracing::warn!(
+                    "Yjs: incomplete recovery file {} in project {project_id}: a shutdown stopped while writing it; it may hold the only copy of unsaved edits",
+                    path.display()
+                );
+                continue;
+            }
+            let (stem, is_typ) = match (name.strip_suffix(".typ"), name.strip_suffix(".path")) {
+                (Some(s), _) => (s, true),
+                (None, Some(s)) => (s, false),
+                _ => continue,
+            };
             let Some((encoded, ms)) = stem.rsplit_once('.') else { continue };
             let Ok(ms) = ms.parse::<u128>() else { continue };
-            if name.starts_with('.') && name.ends_with(".tmp") {
+            let age_ms = now.saturating_sub(ms);
+            if age_ms > keep_ms {
+                expire(&path, age_ms);
+                continue;
+            }
+            if !is_typ {
                 continue;
             }
             found += 1;
-            let age_s = now.saturating_sub(ms) / 1000;
+            let file = if encoded.starts_with(HASHED_PREFIX) {
+                std::fs::read_to_string(dir.join(format!("{stem}.path"))).unwrap_or_else(|_| "unknown path".to_owned())
+            } else {
+                decode_recovery_path(encoded)
+            };
             tracing::warn!(
-                "Yjs: recovery file for {:?} in project {project_id} at {} ({age_s} s old): unsaved edits from a shutdown",
-                decode_recovery_path(encoded),
-                f.path().display()
+                "Yjs: recovery file for {file:?} in project {project_id} at {} ({} s old): unsaved edits from a shutdown",
+                path.display(),
+                age_ms / 1000
             );
+        }
+        if std::fs::read_dir(&dir).is_ok_and(|mut d| d.next().is_none()) {
+            let _ = std::fs::remove_dir(&dir);
         }
     }
     found
