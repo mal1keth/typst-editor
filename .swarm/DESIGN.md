@@ -850,3 +850,5 @@ The joiner's initial sync is queued unchecked (O4, as in Node), and on a large d
 1013 SEND_BUFFER_FULL: 6 parity rows failed, all pinned on Node, which never applies the send rule to a joiner's
 initial messages. **Decision:** the joiner's own presence list goes out unchecked, like its sync. Broadcasts to
 other members, and leave broadcasts, use `send_checked`. This is a translation of Node's behaviour.
+
+**D-068 confirmed (coordinating session, relaying Adi: "u choose for now, can improve later"):** the 2 s default stands; the strict posture stays one env change away. Re-tightening after the yrs-replace-all patch is a separate decision here.
