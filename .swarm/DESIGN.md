@@ -874,3 +874,30 @@ at 109 ms (435 ms at 4×). **Decisions:**
    - bytes_per_struct 191;
    - the new `bytes_scanned` term (SCAN_WEIGHT 64), which refuses the last-to-first replace-all and
      descendingOriginSplits.
+
+## D-083 to D-090: WS review round 2 (plan `rust-server/docs/ws-review-fixes-plan-2.md`), decided 2026-12-17
+The re-verification of 7736dc1 (N0 Critical, N1-N10) is answered by the plan's proposals, **accepted as
+recommended**:
+- **D-083 (N0, N9)** Every frame has a floor cost: at least 512 permits; at most 1,024 frames in flight per
+  socket; a 20 µs minimum charge (Rust-only). Spend records are bucketed in 100 ms slots, O(1) per identity.
+  This amends D-071.1/.2/.4.
+- **D-084 (N2)** Once shutdown starts, every save waiting for a project guard has a bounded wait (Live, GC,
+  Reset and Compact endings too), through `PersistDeps.shutdown`. It amends "D-076 amended".
+- **D-085 (N7, N8)** Recovery file names are hashed when long, with a sidecar holding the full path. `.tmp`
+  leftovers are reported, directories are fsynced, files expire after 30 days (logged), and a project's
+  recovery files are deleted with the project.
+- **D-086 (N3, N6)** Budget identities are per link token, with a cap of 4× per minter across its links.
+  Read-only links get separate `read:` identities, and their connects are gated. **Replaces D-077.**
+  Holders of the same link share that link's cooldown: the link is the unit of trust.
+- **D-087 (N5)** A presence broadcast closes a member only past `sync_buffer_bytes` plus what that member's own
+  connect queued, so tabs still downloading are never closed by another tab's join. **Replaces D-081.** Memory
+  stays bounded, unlike Node's no-check.
+- **D-088 (N1, N10)** No frame is applied after a revoke: revoked links are remembered, the reader's `select!`
+  is biased, and the actor drops queued frames from revoked sockets. Amends D-079.
+- **D-089 (N10, E3)** The ledger counts frames waiting for permits; only documents can refuse growth. Another
+  tenant's in-flight bytes never tip refuses_growth for your document.
+- **D-090 (D-080)** The env var names for the in-flight caps and the awareness bucket, as the plan lists them.
+  RF2-06 runs after EST-1 merges.
+
+Also amended as the plan states: D-074 (strikes keyed per D-086), D-078.1 and D-071.*.
+**Follow-up, not now:** a per-identity socket cap (M8) goes in the cut-over doc.
