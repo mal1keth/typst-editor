@@ -109,3 +109,5 @@
 {"leaf": "R-17c", "attempt": 1, "status": "done", "branch": "swarm/R-R-17c-a1", "commit": "d69b02d", "note": "cargo 147; node serving 38+2s; rust full 569/569; empty-file 416 test passes on old (old already 416) kept as guard"}
 {"verification": "840396e", "note": "server 534 (ws-guest-limit flake, 18/18 alone); cargo 147 clippy 0; parity node 563+6s/569, rust 569/569; actionlint ok; type-check ok; lint 0 err 2 web warnings"}
 {"leaf": "R-17d", "attempt": 1, "status": "done", "branch": "swarm/R-R-17d-a1", "commit": "9ad7ca1", "note": "3 unit tests fail on reverted logic; parity HEAD+Range passes on both"}
+{"leaf": "CB-2", "attempt": 1, "status": "done", "branch": "swarm/R-CB-2-a1", "commit": "2beb459", "note": "planner fix f2befcc: commit inside timed region"}
+{"leaf": "CB-1", "attempt": 1, "status": "done", "branch": "swarm/R-CB-1-a1", "commit": "fe45827", "note": "base 500017 structs, 6.1 MB; 7 attack scenarios"}
