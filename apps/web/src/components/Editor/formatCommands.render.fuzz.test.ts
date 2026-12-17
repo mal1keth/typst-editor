@@ -352,7 +352,8 @@ function analyse(html: string): Rendered {
   for (const [b, p] of parts) {
     b.text = norm(p.text.join(""));
     b.plain = norm(p.plain.join(""));
-    if (b.kind.startsWith("h")) b.plain = b.plain.replace(/^\d+(\.\d+)*\.?(\s+|$)/, "");
+    // Numbering may run straight into the heading's text (`1.0.1.@loc`, an empty first child).
+    if (b.kind.startsWith("h")) b.plain = b.plain.replace(/^\d+(\.\d+)*(\.?(\s+|$)|\.(?=\S))/, "");
   }
   return { blocks, outside, anchors };
 }
