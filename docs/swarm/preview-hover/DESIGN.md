@@ -108,3 +108,21 @@ Note (H-1): a group's clip is tested against the point in the group's own frame 
 transform), as typst-render applies it; typst-ide 0.14 tests it before the transform. They differ only
 for groups with both a clip and a non-identity transform. typst-ide is a git dependency
 (~/.cargo/git/checkouts/typst-*/951788c/crates/typst-ide).
+
+Note (H-0): the SVG oracle's text box leaves out the descender, so test 5 (rotated) compares the three
+edges that do not depend on it and requires the descender side to extend 0.2–0.5 em past the oracle.
+The test loader has only Noto Sans (no math font), so the fixture has no equation; test 8 is a nested,
+inset group instead.
+
+## Results (2026-12-17)
+- Checks: web type-check 0, lint 0 (2 existing warnings), vitest 147/147 in 11 files plus node 19/19;
+  compiler tests 65/65 (jump, text-at, svg-runs, build-guards, fetch) against the local build of this
+  branch's patch (inputs ee5d1e55a902); web build 0.
+- `test/pin.test.mjs` fails until a release is published for the new inputs: `RELEASE` still names
+  typst-ts-compiler-5ccf76da9396; CI's "Build the patched compiler" job builds ee5d1e55a902, and after it
+  is published `RELEASE` must be updated (tag and sha256). With the old release the app keeps working:
+  the worker replies `unsupported` and hover stays off.
+- Browser (Aside, local dev server, fixture shaped like a private 57-page project): hovering a theorem's
+  text turns that run #f75c2f while the neighbouring math (separate text items) and the yellow box stay
+  as they are; moves inside the box send no hit-test (0 for 10 moves); moving onto new text sends one
+  each; leaving the preview and scrolling clear it.
