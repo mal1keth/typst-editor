@@ -156,3 +156,4 @@
 {"leaf": "RF-04", "attempt": 1, "status": "done", "branch": "swarm/R-RF-04-a1", "commit": "dcfd29e", "note": "ws lib 180; parity ws 276; second-strike/history-during-save/unreadable-file red on base then green; validation D-066 peek via 2nd account (owner now charged a full budget by the strike)"}
 {"leaf": "WS-14", "attempt": 2, "status": "stopped", "branch": "swarm/R-WS-14-a2", "commit": "f4f29fc", "note": "paused again for the yrs chunked block-list patch, estimator fix and recalibration (EST-1); WIP has the server.ts release-profile change"}
 {"verification": "604edee", "note": "review fixes: rust parity 867/867; node 801+66s; cargo 360+12; clippy; server 538; actionlint"}
+{"leaf": "EST-1", "attempt": 1, "status": "blocked", "branch": "swarm/R-EST-1-a1", "commit": "2b8f313", "note": "estimator + scan term + recalibration done; blocked on D-064 (inFrameDeleteSplits 50k now linear 36 ms) and kill tests (mergePairs too fast); -> D-082 (600 ms) and attempt 2"}

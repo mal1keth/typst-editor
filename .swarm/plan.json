@@ -4284,38 +4284,6 @@
    "spec": "See .swarm/specs/RF-05.md"
   },
   {
-   "id": "EST-1",
-   "title": "Estimator for the chunked block list + offset-proportional split cost; recalibrate (C1-C7)",
-   "kind": "fix",
-   "tier": "opus",
-   "risk": "high",
-   "owns": [
-    "rust-server/src/ws/cost.rs",
-    "rust-server/src/ws/limits.rs (constants only)",
-    "rust-server/docs/ws-limits.md",
-    "rust-server/examples/crdt_bench.rs and apps/server/scripts/crdt-bench/{run,fixtures,shapes}.ts (only what calibration needs; keep existing outputs identical)"
-   ],
-   "reads": [
-    "/Users/z/Library/Application Support/Claude/side-session-notes/local_e35bba42-6c5e-4202-a4a4-8ec5ae7b495d/yrs-block-list-handover.md (the patch session's handover: root cause, numbers, the split_str O(offset) finding)",
-    "rust-server/docs/yrs-block-list.md and rust-server/vendor/yrs/src/block_store.rs (the chunked ClientBlockList: what insert, split and drain now cost)",
-    "rust-server/src/ws/cost.rs (today's list term = 24 B memmove per element after the insertion point; string term per D-046.1/D-064)",
-    "rust-server/docs/ws-limits.md (WS-13's method and run.ts --calib)",
-    "D-046, D-060 K1, D-064, D-066, D-068..D-070"
-   ],
-   "decisions": [
-    "D-068",
-    "D-046",
-    "D-064",
-    "D-066",
-    "D-069",
-    "D-070",
-    "D-059"
-   ],
-   "depends_on": [],
-   "acceptance": "bash .swarm/cargo.sh build && bash .swarm/cargo.sh test && bash .swarm/cargo.sh clippy --all-targets -- -D warnings && cd tests/parity && PARITY_TARGET=rust PARITY_MAX_WORKERS=2 pnpm exec vitest run test/ws/",
-   "spec": "See .swarm/specs/EST-1.md"
-  },
-  {
    "id": "WS-14",
    "title": "WS acceptance: attack, latency, memory; port docs; cut-over and inventory",
    "kind": "check",
@@ -4359,6 +4327,42 @@
    ],
    "acceptance": "bash .swarm/cargo.sh both && bash .swarm/cargo.sh clippy --all-targets -- -D warnings && cd tests/parity && PARITY_TARGET=rust PARITY_MAX_WORKERS=2 pnpm exec vitest run test/ws/ && PARITY_WS_LATENCY=1 PARITY_TARGET=rust pnpm exec vitest run test/ws/latency.test.ts && PARITY_TARGET=node PARITY_MAX_WORKERS=2 pnpm exec vitest run test/ws/",
    "spec": "See .swarm/specs/WS-14.md"
+  },
+  {
+   "id": "EST-1",
+   "title": "Estimator for the chunked block list + offset-proportional split cost; recalibrate (C1-C7)",
+   "kind": "fix",
+   "tier": "opus",
+   "risk": "high",
+   "owns": [
+    "rust-server/src/ws/cost.rs",
+    "rust-server/src/ws/limits.rs (constants only)",
+    "rust-server/docs/ws-limits.md",
+    "rust-server/examples/crdt_bench.rs and apps/server/scripts/crdt-bench/{run,fixtures,shapes}.ts (only what calibration needs; keep existing outputs identical)",
+    "rust-server/src/config.rs (only the YJS_APPLY_DEADLINE_MS default -> 600 and its test)",
+    "tests/parity/test/ws/validation.test.ts (only the D-064 inFrameDeleteSplits row)",
+    "tests/parity/test/ws/apply-process.test.ts (only the attack used by the four kill tests)"
+   ],
+   "reads": [
+    "/Users/z/Library/Application Support/Claude/side-session-notes/local_e35bba42-6c5e-4202-a4a4-8ec5ae7b495d/yrs-block-list-handover.md (the patch session's handover: root cause, numbers, the split_str O(offset) finding)",
+    "rust-server/docs/yrs-block-list.md and rust-server/vendor/yrs/src/block_store.rs (the chunked ClientBlockList: what insert, split and drain now cost)",
+    "rust-server/src/ws/cost.rs (today's list term = 24 B memmove per element after the insertion point; string term per D-046.1/D-064)",
+    "rust-server/docs/ws-limits.md (WS-13's method and run.ts --calib)",
+    "D-046, D-060 K1, D-064, D-066, D-068..D-070"
+   ],
+   "decisions": [
+    "D-046",
+    "D-059",
+    "D-064",
+    "D-066",
+    "D-068",
+    "D-069",
+    "D-070",
+    "D-082"
+   ],
+   "depends_on": [],
+   "acceptance": "bash .swarm/cargo.sh build && bash .swarm/cargo.sh test && bash .swarm/cargo.sh clippy --all-targets -- -D warnings && cd tests/parity && PARITY_TARGET=rust PARITY_MAX_WORKERS=2 pnpm exec vitest run test/ws/",
+   "spec": "See .swarm/specs/EST-1.md"
   }
  ]
 }

@@ -5,3 +5,10 @@ The yrs block list is now chunked (third vendored patch, `rust-server/vendor/yrs
 4. **Deadline: do NOT pick it.** Report, from your measurements: the largest must-accept honest apply at 1× and at 4×; the C7 strict value (≥ 4 × that at 4×); and what 250 ms, 500 ms and your strict value would each leave as margin and refuse. The planner decides (it will be D-082). Keep the default at 2000 ms in this leaf.
 5. ws-limits.md: a new section 'After the chunked block list (EST-1)' with the model, the fits, the new limits and the deadline table from item 4.
 All of test/ws/ must stay green on Rust.
+
+## Attempt 2: apply D-082 (read it in the brief)
+Your attempt-1 WIP (2b8f313) has the estimator, the scan term, the recalibrated limits and the deadline table — keep them. Now:
+1. Default apply deadline 600 ms (config.rs default + its test; ws-limits.md: a 'D-082' section with the table and the choice).
+2. D-064's inFrameDeleteSplits(50k): the unit test and validation.test.ts:413 now assert it is under every limit and applied within the deadline. Measure inFrameDeleteSplits(150k): if over max_bytes_moved, add a unit test (and optionally a Rust-only parity row) that it is refused by the list term; if not, note it.
+3. The four apply-process.test.ts kill tests: switch their attack to a last-to-first replace-all over a fresh 1 MB document (add a builder in shapes.ts if missing), cost limits lifted as today, so the deadline kills it; keep every assertion. Run them under HEAVY_EXCLUSIVE.
+Acceptance as before; all of test/ws/ must pass on Rust.

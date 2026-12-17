@@ -32,6 +32,9 @@ Kind: fix
 - rust-server/src/ws/limits.rs (constants only)
 - rust-server/docs/ws-limits.md
 - rust-server/examples/crdt_bench.rs and apps/server/scripts/crdt-bench/{run,fixtures,shapes}.ts (only what calibration needs; keep existing outputs identical)
+- rust-server/src/config.rs (only the YJS_APPLY_DEADLINE_MS default -> 600 and its test)
+- tests/parity/test/ws/validation.test.ts (only the D-064 inFrameDeleteSplits row)
+- tests/parity/test/ws/apply-process.test.ts (only the attack used by the four kill tests)
 
 ## Read first (and nothing more than the task needs)
 - /Users/z/Library/Application Support/Claude/side-session-notes/local_e35bba42-6c5e-4202-a4a4-8ec5ae7b495d/yrs-block-list-handover.md (the patch session's handover: root cause, numbers, the split_str O(offset) finding)
@@ -54,34 +57,14 @@ The yrs block list is now chunked (third vendored patch, `rust-server/vendor/yrs
 5. ws-limits.md: a new section 'After the chunked block list (EST-1)' with the model, the fits, the new limits and the deadline table from item 4.
 All of test/ws/ must stay green on Rust.
 
+## Attempt 2: apply D-082 (read it in the brief)
+Your attempt-1 WIP (2b8f313) has the estimator, the scan term, the recalibrated limits and the deadline table — keep them. Now:
+1. Default apply deadline 600 ms (config.rs default + its test; ws-limits.md: a 'D-082' section with the table and the choice).
+2. D-064's inFrameDeleteSplits(50k): the unit test and validation.test.ts:413 now assert it is under every limit and applied within the deadline. Measure inFrameDeleteSplits(150k): if over max_bytes_moved, add a unit test (and optionally a Rust-only parity row) that it is refused by the list term; if not, note it.
+3. The four apply-process.test.ts kill tests: switch their attack to a last-to-first replace-all over a fresh 1 MB document (add a builder in shapes.ts if missing), cost limits lifted as today, so the deadline kills it; keep every assertion. Run them under HEAVY_EXCLUSIVE.
+Acceptance as before; all of test/ws/ must pass on Rust.
+
 ## Binding decisions (do not reinterpret)
-## D-068: Resolving WS-13's calibration conflicts: never refuse honest work, even on a 4× slower machine
-WS-13 found that Phase C's rules can't all hold on yrs. Honest replace-alls apply in 112-205 ms on the M1
-(4× = up to 822 ms), but the 250 ms deadline and the bytes-moved and merge limits that fit it refuse them,
-and under v2 a refusal resets the document. In v2 each keystroke frame carries the whole document: on a
-V2_MAX document that is about 47-56 ms of JSON parse plus scan, which the copied session budgets throttle
-after about 26 s of typing at 1×, or 2 s at 4×. The owner's rule (coordinating session): limits must not
-refuse honest work on a machine 2-4× slower. **Decisions:**
-1. **Apply deadline 2,000 ms** (was 250). Honest work fits at more than 4× slowdown. The C2 rules then hold:
-   `max_bytes_moved` = 2.5 × 10¹⁰ (≥ 2 × honest 2.35 × 10¹⁰; 2 s ÷ 30.3 ps/B = 6.6 × 10¹⁰) and
-   `max_merge_moves` = 6 × 10⁸ (≥ 2 × honest 5.5 × 10⁸; 2 s ÷ 0.405 ns = 4.9 × 10⁹). Other limits keep
-   WS-13's values. An attack frame can now burn up to 2 s of **apply-process** CPU before the kill
-   (D-048: the server's main loop and other documents' actors are not blocked). The first kill costs the
-   identity a full budget, and the second starts the 5-minute cooldown (D-062, K2).
-2. **`YJS_MEMORY_BUDGET_MB` default 1536** (was 1024; C5 needs 1,524 MiB for 2 at HARD plus 8 at V2_MAX). It
-   is configurable, and the cut-over sizes it to the VPS. Relief (unload idle, drop mirrors, refuse growth)
-   handles pressure.
-3. **v2 budget charging.** The session and identity budgets are charged a frame's reduce + estimate + apply
-   time, not the JSON parse and scan of v2's whole-state frame, which the protocol makes every honest
-   client pay. A frame that carries **no new content** after reduction (a repeated state) is charged its
-   full time, parse and scan included. The process-wide budget (AB:42-43) still charges every frame's full
-   time and sheds load when the server as a whole is overloaded. Node v2 in production today has no budget
-   at all.
-4. **Follow-ups, not in wave B:** a cheaper v2 frame parse (27 ms per 7.8 MB of JSON today); a yrs patch
-   that batches block-list inserts (honest replace-all is list-term-bound), with D-047 as precedent; and
-   warming KnownDeletes at load (the first frame re-sends every delete range).
-
-
 ## D-046: The Rust WebSocket port bounds the bytes an update will move, before applying it
 **Context:** `rust-server/docs/yrs-deletesplits.md` (YP-1). yrs's cost on split-heavy frames is driven by
 **bytes moved**, not ranges: (a) the string term, Σ over cuts of the bytes the split copies (unpatched
@@ -104,6 +87,30 @@ the M1 Pro (80 is the worst fit). Ranges alone mispredict by orders of magnitude
    killed), because an estimator can be wrong in ways an attacker finds first.
 4. A parity-style test for the port feeds every attack shape of `measure-apply-cost.ts` and asserts
    each is either applied within budget or refused, never applied over budget.
+
+
+## D-059: The WebSocket port is a translation, not a new design (owner's direction, 2026-12-17)
+Each wave-B leaf **ports existing code, function by function**, and names its source by file and function:
+- **Protocol and persistence (plan §1-2)** come from the Node server on main: `apps/server/src/ws/yjs-server.ts`,
+  `yjs-route.ts`, `authorize.ts` and the functions they call. That covers the handshake, lineage, based restores,
+  save acks, 1013/1008 limits, persistence and debounce timings, and close codes.
+- **Protections (plan §3)** come from the Phase C code on the local branch `perf/phase-c` @ 5508129 (worktree
+  `.claude/worktrees/perf-phase-c`), not only from its handover doc: `apps/server/src/ws/validate*`,
+  `apply-cost.ts`, `apply-budget.ts`, `authorize.ts` (minter identity), the log redaction and the
+  history-diff bounds. `delete-drops-doc` comes from `fix/delete-drops-doc` @ 70f304b.
+- **Their tests are translated too**, into Rust unit tests or parity tests: `ws-cost.test.ts`,
+  `ws-budget.test.ts`, `ws-reconnect.test.ts`, `apply-cost.test.ts` and the rest. They encode edge cases
+  that the attack passes already found.
+- **Redesigned, and only these:**
+  - mechanisms that exist only in Node: worker_threads mirrors (replaced by D-048's process mirror), the
+    integrate guard on Yjs internals, and the main-thread re-apply;
+  - cost numbers that depend on Yjs internals, which are recalibrated for yrs.
+
+  Where Rust's structure (actor threads) forces a difference, the observable behaviour stays identical,
+  and the leaf says so. The plan's §8 lists every source to translate and every redesigned part.
+This refines D-052. Phase C's estimator terms are translated wherever yrs exposes the inputs, through
+D-053's `inspect` (extended if needed). A term is dropped only when it measures a Yjs internal that yrs
+doesn't have, and the leaf says so.
 
 
 ## D-064: With the patched yrs, deleteSplits is cheap and must be ACCEPTED (corrects WS-09's brief)
@@ -137,6 +144,33 @@ The D-046 "deleteSplits bound" is met by the patch and the patched string formul
    frames.rs and tightens the apply-process test.
 
 
+## D-068: Resolving WS-13's calibration conflicts: never refuse honest work, even on a 4× slower machine
+WS-13 found that Phase C's rules can't all hold on yrs. Honest replace-alls apply in 112-205 ms on the M1
+(4× = up to 822 ms), but the 250 ms deadline and the bytes-moved and merge limits that fit it refuse them,
+and under v2 a refusal resets the document. In v2 each keystroke frame carries the whole document: on a
+V2_MAX document that is about 47-56 ms of JSON parse plus scan, which the copied session budgets throttle
+after about 26 s of typing at 1×, or 2 s at 4×. The owner's rule (coordinating session): limits must not
+refuse honest work on a machine 2-4× slower. **Decisions:**
+1. **Apply deadline 2,000 ms** (was 250). Honest work fits at more than 4× slowdown. The C2 rules then hold:
+   `max_bytes_moved` = 2.5 × 10¹⁰ (≥ 2 × honest 2.35 × 10¹⁰; 2 s ÷ 30.3 ps/B = 6.6 × 10¹⁰) and
+   `max_merge_moves` = 6 × 10⁸ (≥ 2 × honest 5.5 × 10⁸; 2 s ÷ 0.405 ns = 4.9 × 10⁹). Other limits keep
+   WS-13's values. An attack frame can now burn up to 2 s of **apply-process** CPU before the kill
+   (D-048: the server's main loop and other documents' actors are not blocked). The first kill costs the
+   identity a full budget, and the second starts the 5-minute cooldown (D-062, K2).
+2. **`YJS_MEMORY_BUDGET_MB` default 1536** (was 1024; C5 needs 1,524 MiB for 2 at HARD plus 8 at V2_MAX). It
+   is configurable, and the cut-over sizes it to the VPS. Relief (unload idle, drop mirrors, refuse growth)
+   handles pressure.
+3. **v2 budget charging.** The session and identity budgets are charged a frame's reduce + estimate + apply
+   time, not the JSON parse and scan of v2's whole-state frame, which the protocol makes every honest
+   client pay. A frame that carries **no new content** after reduction (a repeated state) is charged its
+   full time, parse and scan included. The process-wide budget (AB:42-43) still charges every frame's full
+   time and sheds load when the server as a whole is overloaded. Node v2 in production today has no budget
+   at all.
+4. **Follow-ups, not in wave B:** a cheaper v2 frame parse (27 ms per 7.8 MB of JSON today); a yrs patch
+   that batches block-list inserts (honest replace-all is list-term-bound), with D-047 as precedent; and
+   warming KnownDeletes at load (the first frame re-sends every delete range).
+
+
 ## D-069: D-068 is approved, with two conditions (coordinating session, 2026-12-17)
 1. **Tunable in production:** `YJS_APPLY_DEADLINE_MS` (default 2000), `YJS_MEMORY_BUDGET_MB` (default 1536) and
    `YJS_V2_CHARGE` (`reduced` by default, or `full` for the strict Phase C charging) are real env vars (WS-13b).
@@ -166,28 +200,27 @@ VPS, rather than relying on detection. WS-14's sustained-attack test reports hon
 and 4, so the value can be picked from numbers.
 
 
-## D-059: The WebSocket port is a translation, not a new design (owner's direction, 2026-12-17)
-Each wave-B leaf **ports existing code, function by function**, and names its source by file and function:
-- **Protocol and persistence (plan §1-2)** come from the Node server on main: `apps/server/src/ws/yjs-server.ts`,
-  `yjs-route.ts`, `authorize.ts` and the functions they call. That covers the handshake, lineage, based restores,
-  save acks, 1013/1008 limits, persistence and debounce timings, and close codes.
-- **Protections (plan §3)** come from the Phase C code on the local branch `perf/phase-c` @ 5508129 (worktree
-  `.claude/worktrees/perf-phase-c`), not only from its handover doc: `apps/server/src/ws/validate*`,
-  `apply-cost.ts`, `apply-budget.ts`, `authorize.ts` (minter identity), the log redaction and the
-  history-diff bounds. `delete-drops-doc` comes from `fix/delete-drops-doc` @ 70f304b.
-- **Their tests are translated too**, into Rust unit tests or parity tests: `ws-cost.test.ts`,
-  `ws-budget.test.ts`, `ws-reconnect.test.ts`, `apply-cost.test.ts` and the rest. They encode edge cases
-  that the attack passes already found.
-- **Redesigned, and only these:**
-  - mechanisms that exist only in Node: worker_threads mirrors (replaced by D-048's process mirror), the
-    integrate guard on Yjs internals, and the main-thread re-apply;
-  - cost numbers that depend on Yjs internals, which are recalibrated for yrs.
-
-  Where Rust's structure (actor threads) forces a difference, the observable behaviour stays identical,
-  and the leaf says so. The plan's §8 lists every source to translate and every redesigned part.
-This refines D-052. Phase C's estimator terms are translated wherever yrs exposes the inputs, through
-D-053's `inspect` (extended if needed). A term is dropped only when it measures a Yjs internal that yrs
-doesn't have, and the leaf says so.
+## D-082: Apply deadline 600 ms, and D-064's inFrameDeleteSplits requirement is superseded (from EST-1)
+EST-1 recalibrated on the chunked block list (two exclusive runs). The largest must-accept honest apply is
+35.5 ms at 1× and 142 ms at 4× (undo select-all, 50k-edit doc). Phase C's C7 rule (deadline ≥ 4 × the largest
+honest apply at 4×) needs at least 569 ms. The slowest attack the recalibrated limits admit is wideDelete(1.5M)
+at 109 ms (435 ms at 4×). **Decisions:**
+1. **Default `YJS_APPLY_DEADLINE_MS` = 600** (was 2000, D-068.1). It meets C7 with a 4.2× margin at 4× (the first
+   honest kill would come at about 16× slowdown), and it is 3.3× tighter than 2 s, as the coordinating session
+   asked. It stays env-tunable (D-069).
+2. **D-064's "inFrameDeleteSplits(50k) stays over the limit through the list term" is superseded.** On the
+   chunked list that shape is linear (36 ms; estimate 1.43e9, under max_bytes_moved 4.9e9), and C2 needs
+   max_bytes_moved ≥ 1.57e9, so no valid limit refuses it. Its tests now assert: under every limit, and applied
+   within the deadline. A list-term refusal test moves to a shape that really is over: inFrameDeleteSplits(150k),
+   if its measured estimate is above the limit; otherwise the test is dropped with a note.
+3. **The kill tests** in apply-process.test.ts use an attack that the chunked list doesn't speed up: a last-to-first
+   replace-all over a fresh 1 MB document (6.6 s), with cost limits lifted in those tests so the deadline is what
+   stops it. descendingOriginSplits(50k) (3.3 s) is the fallback.
+4. EST-1's other recalibrated values stand:
+   - max_bytes_moved 4.9e9, max_merge_moves 1.8e8, max_covered 1.7e6, max_integration_steps 1e6;
+   - bytes_per_struct 191;
+   - the new `bytes_scanned` term (SCAN_WEIGHT 64), which refuses the last-to-first replace-all and
+     descendingOriginSplits.
 
 
 ## Field guide
@@ -249,3 +282,4 @@ doesn't have, and the leaf says so.
 - Use UNIQUE log names (e.g. $TMPDIR/<leaf-id>-both.log): scratch dirs may be shared with sibling workers.
 - `cargo.sh test --lib ws::` needs the server binary for mirror:: tests: run `bash .swarm/cargo.sh build` first.
 - `cargo.sh both <args>` passes args to build too: run `cargo.sh build` then `cargo.sh test --lib ws::x` separately.
+- heavy.sh now allows 2 heavy jobs at once (slot 1 = /tmp/typst-editor-heavy.lock, slot 2 = .lock.2; cargo capped at 4 jobs). **Timing-sensitive runs (benchmarks, latency, RSS, calibration, attack acceptance) must use `HEAVY_EXCLUSIVE=1 bash .swarm/heavy.sh …`** so no parallel build skews them.
