@@ -1,11 +1,12 @@
 //! Every number of the WebSocket protections (plan §3), the deadlines (§2.5) and the test hooks
-//! (PROPOSED D-055). Values marked "placeholder" are set by the calibration leaf (WS-13, §3.6).
-//! Implemented by WS-03.
+//! (PROPOSED D-055). The Yjs-dependent numbers were calibrated for yrs by WS-13 (§3.6, C1-C7):
+//! rust-server/docs/ws-limits.md gives each one's measurement and margin, and the rules no value
+//! could satisfy (those numbers are left as they were, marked "unresolved"). Implemented by WS-03.
 //!
 //! Sources (D-059): Node v2 yjs-server.ts:78-81 (restores, sync buffer), Phase C apply-cost.ts:117-149
 //! (counts, covered structs, reset window), validate-update.ts:26-28 (4 clients; 2³¹ is
 //! `scan::MAX_CLOCK`), yjs-server.ts:85 (8 claims), :88 (slow log), apply-budget.ts:34-47
-//! (budgets), apply-pool.ts:24 (250 ms). Yjs-internal cost numbers are placeholders (R4).
+//! (budgets), apply-pool.ts:24 (250 ms). Yjs-internal cost numbers are re-measured on yrs (R4).
 
 use std::time::Duration;
 
@@ -35,17 +36,18 @@ pub struct Limits {
     /// One frame's parse, checks and apply slower than this is logged, with `session_tag` (PY:88).
     pub slow_update: Duration,
 
-    // Cost (§3.2), placeholders until C2.
+    // Cost (§3.2), calibrated by C1-C2 (ws-limits.md). Counts are Phase C's (D-066.1).
     pub max_new_structs: u64,
     pub max_new_ranges: u64,
+    /// Unresolved (C2): no value is both safe and ≥ 2 × honest replace-all (ws-limits.md).
     pub max_bytes_moved: u64,
     pub max_covered: u64,
-    /// Placeholder until §3.6 C2.
     pub max_integration_steps: u64,
-    /// Placeholder until §3.6 C2.
+    /// Unresolved (C2): as `max_bytes_moved` (ws-limits.md).
     pub max_merge_moves: u64,
 
-    // Budgets (§3.3), placeholders until C6; capacity in ms, refill in ms per second.
+    // Budgets (§3.3), copied from Phase C (K3); C6 checks honest typing against them.
+    // Capacity in ms, refill in ms per second.
     pub session_capacity_ms: f64,
     pub session_refill_ms: f64,
     pub identity_capacity_ms: f64,
@@ -63,7 +65,7 @@ pub struct Limits {
     pub kill_cooldown: Duration,
     pub bucket_idle_drop: Duration,
 
-    // Ceilings (§3.4), placeholders until C3-C5.
+    // Ceilings (§3.4), calibrated by C3-C5 (ws-limits.md).
     /// Estimated bytes per struct (B_STRUCT).
     pub bytes_per_struct: u64,
     pub soft_structs: u64,
@@ -80,7 +82,7 @@ pub struct Limits {
     /// Doc keys remembered for `reset_window` (LRU).
     pub reset_keys: usize,
 
-    // Apply process pool (§2.5), placeholders until C7.
+    // Apply process pool (§2.5); C7 checks the deadlines (ws-limits.md).
     pub apply_workers: usize,
     pub apply_deadline: Duration,
     pub job_deadline: Duration,
@@ -182,7 +184,9 @@ impl Limits {
             max_new_structs: 150_000,
             max_new_ranges: 250_000,
             max_bytes_moved: 3_125_000_000,
-            max_covered: 800_000,
+            // C2: 125 ms / 68.4 ns per covered block (wideDelete), floored to 2 digits.
+            max_covered: 1_800_000,
+            // C2: 125 ms / 117 ns per step (rightNullEarlyOrigin), floored to 2 digits.
             max_integration_steps: 1_000_000,
             max_merge_moves: 300_000_000,
 
@@ -200,9 +204,12 @@ impl Limits {
             kill_cooldown: Duration::from_secs(5 * 60),
             bucket_idle_drop: Duration::from_secs(10 * 60),
 
-            bytes_per_struct: 200,
-            soft_structs: 750_000,
-            hard_structs: 1_250_000,
+            // C5: yrs heap per struct minus text, worst of 200k, 500k and 1M structs.
+            bytes_per_struct: 214,
+            // C4: 3 × and 5 × V2_MAX = 200,221 structs (C3: the largest whole-state frame
+            // within 8 MiB of JSON).
+            soft_structs: 600_663,
+            hard_structs: 1_001_105,
             memory_budget_bytes: config.yjs_memory_budget_mb.saturating_mul(1024 * 1024),
             compact_quiet: Duration::from_secs(5),
             compact_interval: Duration::from_secs(10 * 60),
@@ -261,7 +268,7 @@ mod tests {
         assert_eq!(l.refusals_to_stop, 1);
         assert_eq!(l.max_message_bytes, 1024);
         // Untouched fields keep their defaults.
-        assert_eq!(l.max_covered, 800_000);
+        assert_eq!(l.max_covered, 1_800_000);
         assert_eq!(l.job_deadline, Duration::from_secs(2));
     }
 
@@ -296,7 +303,8 @@ mod tests {
         let l = limits("");
         assert_eq!((l.max_restores, l.restore_window, l.sync_buffer_bytes), (5, Duration::from_secs(10), 8 * 1024 * 1024));
         assert_eq!((l.max_new_struct_clients, l.max_claims_per_session, l.slow_update), (4, 8, Duration::from_secs(1)));
-        assert_eq!((l.max_new_structs, l.max_new_ranges, l.max_covered), (150_000, 250_000, 800_000));
+        assert_eq!((l.max_new_structs, l.max_new_ranges, l.max_covered), (150_000, 250_000, 1_800_000));
+        assert_eq!((l.bytes_per_struct, l.soft_structs, l.hard_structs), (214, 600_663, 1_001_105));
         assert_eq!((l.max_integration_steps, l.max_merge_moves, l.reset_window), (1_000_000, 300_000_000, Duration::from_secs(10)));
         assert_eq!((l.session_capacity_ms, l.session_refill_ms, l.identity_capacity_ms, l.identity_refill_ms), (2_000.0, 200.0, 6_000.0, 600.0));
         assert_eq!((l.process_capacity_ms, l.process_refill_ms, l.process_spend_window), (10_000.0, 700.0, Duration::from_secs(10)));
