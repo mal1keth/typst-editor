@@ -770,3 +770,14 @@ refuse honest work on a machine 2-4× slower. **Decisions:**
 4. **Follow-ups, not in wave B:** a cheaper v2 frame parse (27 ms per 7.8 MB of JSON today); a yrs patch
    that batches block-list inserts (honest replace-all is list-term-bound), with D-047 as precedent; and
    warming KnownDeletes at load (the first frame re-sends every delete range).
+
+## D-069: D-068 is approved, with two conditions (coordinating session, 2026-12-17)
+1. **Tunable in production:** `YJS_APPLY_DEADLINE_MS` (default 2000), `YJS_MEMORY_BUDGET_MB` (default 1536) and
+   `YJS_V2_CHARGE` (`reduced` by default, or `full` for the strict Phase C charging) are real env vars (WS-13b).
+   Their defaults are documented in `docs/phase-r-cutover.md` (WS-14), so the posture can be tightened on the
+   VPS without a rebuild. If Adi prefers the strict posture, the switch is `YJS_APPLY_DEADLINE_MS=250` plus
+   `YJS_V2_CHARGE=full`.
+2. **WS-14 measures the 2 s case under a VPS-like 4× slowdown.** During a sustained attack in which several
+   identities hit the deadline and keep the apply processes busy, honest documents on other apply processes
+   keep their keystroke round trip within the stated bound. Process-wide shedding must kick in before a
+   4-core VPS saturates.
