@@ -187,7 +187,9 @@ function cliOnce(body: string): Promise<CliResult> {
         .filter((l) => /^(warning|error)\b/.test(l))
         .filter((l) => !(l.startsWith("warning") && l.includes(HTML_WARNING)))
         // D-057(e): HTML export drops shapes (`#box[#rect(…)]`); the box element stays, so the oracle still sees the paragraph.
-        .filter((l) => !(l.startsWith("warning") && l.includes("was ignored during HTML export")));
+        .filter((l) => !(l.startsWith("warning") && l.includes("was ignored during HTML export")))
+        // D-058(d): MathML export drops underline(x) in maths (an export limit; the oracle does not judge it).
+        .filter((l) => !(l.startsWith("warning") && l.includes("was ignored during MathML export")));
       const problems = [...diags];
       if (code !== 0) problems.unshift(`exit code ${code}`);
       resolve({ problem: problems.join("; "), html: concat(out) });
@@ -260,6 +262,8 @@ interface Block {
   plain: string;
   /** Formatting elements directly in this block (not in nested blocks): tag -> texts. */
   fmt: Map<string, string[]>;
+  /** D-058(c): the kind of the list item a heading sits in (`- = Title`). */
+  within?: string;
 }
 interface Rendered {
   blocks: Block[];
@@ -318,6 +322,7 @@ function analyse(html: string): Rendered {
     if ((n.tag === "p" && !pInItem) || n.tag === "li" || h) {
       const kind = h ? `h${Number(h[1]) - 1}` : n.tag === "li" ? `li:${lists.length}:${lists[lists.length - 1] ?? "?"}` : "p";
       target = newBlock(kind);
+      if (h && cur.kind.startsWith("li:")) target.within = cur.kind;
       blocks.push(target);
     }
     if (n.tag === "br") {
@@ -377,6 +382,9 @@ const EXTRA = [
   "/", ".", ",", ";", ":", "-", "—", "…", "%", "।",
   "https://x.example/a_b", "usr/bin", "config.yaml", "init()", "item[0]",
   "*b*", "_e_", "_some cat_", "$x$", "$x^2$", "`c`", "`int x`", "#strong[s]", "#emph[e];", "\\$5", "\\*",
+  // D-058: multi-word wrappers (partial selections extend them), maths with several letters, a longer URL and raw.
+  "*bold text*", "_some words_", "#underline[under line]", "#highlight[marked words]", "$x + y$", "$a b + c$",
+  "https://wiki.example.com/ops", "`code here`",
 ];
 
 /** One plain-prose sentence: words, spaces and `. , ; : ! ? ' - ।`. */
@@ -640,11 +648,82 @@ function genContentBlockSelection(doc: string, lines: Line[]): Sel | null {
   return sel(p, p, "line in content block");
 }
 
+/** Leaves that are markup delimiters: a cursor next to one "touches markup" (D-058(g)). */
+const DELIM_LEAVES = new Set(["Star", "Underscore", "Dollar", "RawDelim", "Hash", "LeftBracket", "RightBracket"]);
+/** D-058(e)(f): elements a partial selection snaps to or extends. */
+const PARTIAL_NODES = new Set(["Strong", "Emph", "FuncCall", "Raw", "Ref", "Link"]);
+
+/** The nodes and leaves of a document, flattened, with their ranges (a FuncCall's range includes its `#`). */
+function flatNodes(doc: string): Array<{ kind: string; from: number; to: number }> {
+  const out: Array<{ kind: string; from: number; to: number }> = [];
+  const rec = (n: TNode) => {
+    const from = n.kind === "FuncCall" && doc[n.from - 1] === "#" ? n.from - 1 : n.from;
+    out.push({ kind: n.kind, from, to: n.to });
+    for (const c of n.children) rec(c);
+  };
+  rec(parseTypst(doc));
+  return out;
+}
+
+/**
+ * D-058 situations: a cursor touching markup, a selection partly inside a
+ * link, reference, raw or wrapper, a selection or cursor inside maths, and a
+ * selection across paragraphs (from inside one block to inside a later one).
+ */
+function genD058Selection(doc: string, lines: Line[]): Sel | null {
+  const nodes = flatNodes(doc);
+  const lineEnd = (p: number) => {
+    const e = doc.indexOf("\n", p);
+    return e < 0 ? doc.length : e;
+  };
+  const lineStart = (p: number) => doc.lastIndexOf("\n", p - 1) + 1;
+  const r = int(4);
+  if (r === 0) {
+    const delims = leaves(parseTypst(doc)).filter((l) => DELIM_LEAVES.has(l.kind));
+    if (delims.length === 0) return null;
+    const l = pick(delims);
+    const p = chance(0.5) ? l.from : l.to;
+    return sel(p, p, "cursor touching markup");
+  }
+  if (r === 1) {
+    const els = nodes.filter((n) => PARTIAL_NODES.has(n.kind) && n.to - n.from >= 3 && !doc.slice(n.from, n.to).includes("\n"));
+    if (els.length === 0) return null;
+    const n = pick(els);
+    const inside = between(n.from + 1, n.to - 1);
+    const s = rand();
+    if (s < 0.4) return sel(inside, between(n.to, lineEnd(n.to)), `partly inside ${n.kind} (end outside)`);
+    if (s < 0.8) return sel(between(lineStart(n.from), n.from), inside, `partly inside ${n.kind} (start outside)`);
+    const other = between(n.from + 1, n.to - 1);
+    return sel(Math.min(inside, other), Math.max(inside, other), `inside ${n.kind}`);
+  }
+  if (r === 2) {
+    const eqs = nodes.filter((n) => n.kind === "Equation");
+    if (eqs.length === 0) return null;
+    const eq = pick(eqs);
+    const atoms = leaves(parseTypst(doc)).filter((l) => (l.kind === "MathText" || l.kind === "MathIdent") && l.from > eq.from && l.to < eq.to);
+    if (atoms.length > 0 && chance(0.7)) {
+      const a = pick(atoms);
+      return sel(a.from, a.to, "maths atom");
+    }
+    const p = between(eq.from + 1, eq.to - 1);
+    return chance(0.5) ? sel(p, p, "cursor in maths") : sel(p, between(p, eq.to - 1), "range in maths");
+  }
+  const blocks = lines.filter((l) => !isBlank(l));
+  const pairs = blocks.flatMap((l, i) => blocks.slice(i + 1).filter((m) => lines.slice(lines.indexOf(l) + 1, lines.indexOf(m)).some(isBlank)).map((m) => [l, m] as const));
+  if (pairs.length === 0) return null;
+  const [x, y] = pick(pairs);
+  return sel(between(x.from, x.to), between(y.from, y.to), "across paragraphs");
+}
+
 function genSelection(g: Generated): Sel {
   const doc = g.doc;
   const lines = linesOf(doc);
   const nonBlank = lines.filter((l) => !isBlank(l));
   const randomPos = (): number => int(doc.length + 1);
+  if (!g.plain && chance(0.3)) {
+    const s = genD058Selection(doc, lines);
+    if (s) return s;
+  }
   if (g.plain) {
     const r = rand();
     if (r < 0.4) {
@@ -819,9 +898,11 @@ function targetRange(doc: string, s: Sel): [number, number] {
   let a = Math.min(s.anchor, s.head);
   let b = Math.max(s.anchor, s.head);
   if (a === b) {
+    // D-058(g): an emphasis delimiter `_` is markup, not part of a word (`‸_e_` touches markup).
+    const delims = new Set(leaves(parseTypst(doc)).filter((l) => l.kind === "Underscore").map((l) => l.from));
     // An apostrophe is part of a word only between two word characters (don't, not on').
     const inWord = (i: number): boolean =>
-      i >= 0 && i < doc.length && WORD_CHAR.test(doc[i]) &&
+      i >= 0 && i < doc.length && WORD_CHAR.test(doc[i]) && !delims.has(i) &&
       (!/['’]/.test(doc[i]) || (i > 0 && /[\p{L}\p{N}\p{M}_]/u.test(doc[i - 1]) && /[\p{L}\p{N}\p{M}_]/u.test(doc[i + 1] ?? "")));
     while (inWord(a - 1)) a--;
     while (inWord(b)) b++;
@@ -850,8 +931,11 @@ function targetRange(doc: string, s: Sel): [number, number] {
 /** The rendered text expected inside the new element: exact letters, or (with a reference) its non-reference pieces in order. */
 type Expected = { exact: string } | { pieces: string[] };
 
-function expectedText(doc: string, s: Sel, raw: boolean): Expected | null {
-  const [a, b] = targetRange(doc, s);
+function expectedText(doc: string, s: Sel, raw: boolean, range?: [number, number]): Expected | null {
+  const [a, b] = range ?? targetRange(doc, s);
+  // D-058(a): lines holding only a code statement are skipped by a cross-block command.
+  const codeLines = linesOf(doc).filter((l) => /^\s*#(set|show|let|import|include)\b/.test(l.text));
+  const onCodeLine = (p: number) => codeLines.some((l) => l.from <= p && p <= l.to);
   // D-052(b)3: a string show rule applies only to text after its line.
   const rules = [...doc.matchAll(/^#show "([^"]+)": "([^"]+)"[^\n]*$/gm)].map((m) => ({ end: m.index + m[0].length, from: m[1], to: m[2] }));
   if (raw) {
@@ -864,6 +948,7 @@ function expectedText(doc: string, s: Sel, raw: boolean): Expected | null {
   let hasRef = false;
   for (const l of leaves(parseTypst(doc))) {
     if (l.to <= a || l.from >= b) continue;
+    if (doc.slice(a, b).includes("\n") && onCodeLine(l.from)) continue;
     if (l.kind === "Ident") return null;
     // D-052(b)1: a reference renders as "Section 1" or "Figure 1": unpredictable.
     if (l.kind === "RefMarker" || l.path.split("/").includes("Ref")) {
@@ -1157,12 +1242,135 @@ async function checkLine(c: Case, before: Rendered, after: Rendered): Promise<{ 
   // On: each target line becomes exactly one block of the requested kind.
   for (const line of marked) {
     const holders = MA.blocks.filter((b) => markersIn(b.text).includes(line));
-    if (holders.length !== 1 || !want(holders[0].kind) || markersIn(holders[0].text).length !== 1) {
+    // D-058(c): a list marker on a heading gives a list item holding the heading (`- = Title`).
+    const kindOk = (h: Block) => want(h.kind) || (h.within !== undefined && want(h.within));
+    if (holders.length !== 1 || !kindOk(holders[0]) || markersIn(holders[0].text).length !== 1) {
       return {
         category: "I-2 structure",
         message: `target line ${line + 1} is in ${JSON.stringify(holders.map((h) => `${h.kind} ${h.plain}`))}, expected one block of the requested kind`,
       };
     }
+  }
+  return null;
+}
+
+// ---------------------------------------------------------- D-058 intent
+
+/** Cases the oracle accepts without judging their formatting, by reason (reset per test, printed). */
+const notJudged = new Map<string, number>();
+const noteNotJudged = (why: string): void => void notJudged.set(why, (notJudged.get(why) ?? 0) + 1);
+
+/** D-058(e): the wrappers of each command's own kind: a markup node and/or a function name. */
+const SAME_KIND: Record<string, { node?: string; fn: string }> = {
+  bold: { node: "Strong", fn: "strong" },
+  italic: { node: "Emph", fn: "emph" },
+  underline: { fn: "underline" },
+  strike: { fn: "strike" },
+  highlight: { fn: "highlight" },
+  superscript: { fn: "super" },
+  subscript: { fn: "sub" },
+  smallCaps: { fn: "smallcaps" },
+};
+
+/**
+ * D-058(e)(f): the range a command acts on once a selection that partly covers
+ * a link, reference or inline raw snaps to the whole element, and one that
+ * partly covers a wrapper of the command's own kind extends to the union.
+ * Repeated until stable. A selection wholly inside a wrapper is not extended
+ * (that is toggling off).
+ */
+function snappedRange(doc: string, range: [number, number], base: string): [number, number] {
+  let [a, b] = range;
+  if (a === b) return range;
+  const els: Array<{ from: number; to: number; wrap: boolean }> = [];
+  const kind = SAME_KIND[base];
+  const rec = (n: TNode) => {
+    if (n.kind === "Raw" || n.kind === "Ref" || n.kind === "Link") els.push({ from: n.from, to: n.to, wrap: false });
+    if (kind?.node && n.kind === kind.node) els.push({ from: n.from, to: n.to, wrap: true });
+    const callee = n.children[0];
+    if (kind && n.kind === "FuncCall" && callee?.kind === "Ident" && doc.slice(callee.from, callee.to) === kind.fn) {
+      els.push({ from: doc[n.from - 1] === "#" ? n.from - 1 : n.from, to: n.to, wrap: true });
+    }
+    for (const ch of n.children) rec(ch);
+  };
+  rec(parseTypst(doc));
+  for (let changed = true; changed; ) {
+    changed = false;
+    for (const e of els) {
+      const snap = e.wrap
+        ? (e.from < a && a < e.to && b > e.to) || (e.from < b && b < e.to && a < e.from)
+        : a < e.to && b > e.from && !(a <= e.from && b >= e.to);
+      if (snap) {
+        a = Math.min(a, e.from);
+        b = Math.max(b, e.to);
+        changed = true;
+      }
+    }
+  }
+  return [a, b];
+}
+
+/** D-058(d): the selection (or cursor) lies strictly inside an equation. */
+function inMaths(doc: string, s: Sel): boolean {
+  const a = Math.min(s.anchor, s.head);
+  const b = Math.max(s.anchor, s.head);
+  return flatNodes(doc).some((n) => n.kind === "Equation" && n.from < a && b < n.to);
+}
+
+/** A Mathematical Alphanumeric Symbol in a bold alphabet (HTML export renders `bold(x)` as 𝒙). */
+function isBoldMath(ch: string): boolean {
+  const cp = ch.codePointAt(0)!;
+  const ranges: Array<[number, number]> = [
+    [0x1d400, 0x1d433], [0x1d468, 0x1d49b], [0x1d4d0, 0x1d503], [0x1d56c, 0x1d59f], [0x1d5d4, 0x1d607],
+    [0x1d63c, 0x1d66f], [0x1d6a8, 0x1d6e1], [0x1d71c, 0x1d755], [0x1d756, 0x1d7c9], [0x1d7ce, 0x1d7d7], [0x1d7ec, 0x1d7f5],
+  ];
+  return ranges.some(([lo, hi]) => lo <= cp && cp <= hi);
+}
+
+/**
+ * D-058(d): bold, italic and underline inside maths use maths functions. HTML
+ * export shows maths as MathML with styled letters: `bold(x)` renders as 𝒙,
+ * so bold is judged (exactly the selected letters turn bold, or bold ones turn
+ * plain); `italic(x)` and `underline(x)` render the same as `x`, so those are
+ * not judged beyond "nothing else changed".
+ */
+function checkMaths(c: Case, AA: Block[], BB: Block[]): { category: Category; message: string } | null {
+  const fold = (t: string) => t.normalize("NFKC");
+  const changed = AA.map((_, k) => k).filter((k) => AA[k].text !== BB[k].text);
+  const bad = changed.filter((k) => fold(AA[k].text) !== fold(BB[k].text));
+  if (bad.length > 0) {
+    const desc = bad.map((k) => `${AA[k].kind}: ${JSON.stringify(AA[k].text)} -> ${JSON.stringify(BB[k].text)}`).join("; ");
+    return { category: "other", message: `maths (D-058(d)): text changed beyond letter styles: ${desc}` };
+  }
+  const fmtDiffs = AA.map((_, k) => k).filter((k) => !fmtEqual(AA[k], BB[k]));
+  if (fmtDiffs.length > 0) return { category: "other", message: `maths (D-058(d)): formatting elements changed in ${fmtDiffs.map((k) => AA[k].kind).join(", ")}` };
+  if (c.cmd.base !== "bold") {
+    noteNotJudged(`maths ${c.cmd.base}: HTML export renders ${c.cmd.base}(x) like x`);
+    return null;
+  }
+  const want = expectedText(c.gen.doc, c.sel, false);
+  if (changed.length === 0) {
+    if (want !== null && "exact" in want && want.exact !== "") return { category: "other", message: "maths bold (D-058(d)): nothing turned bold" };
+    noteNotJudged("maths bold on symbols without a bold form");
+    return null;
+  }
+  if (changed.length !== 1) return { category: "other", message: `maths bold (D-058(d)): ${changed.length} blocks changed (expected 1)` };
+  const x = [...AA[changed[0]].text];
+  const y = [...BB[changed[0]].text];
+  if (x.length !== y.length) return { category: "other", message: "maths bold (D-058(d)): the maths changed shape" };
+  const at = x.map((_, i) => i).filter((i) => x[i] !== y[i]);
+  const on = at.every((i) => !isBoldMath(x[i]) && isBoldMath(y[i]));
+  const off = at.every((i) => isBoldMath(x[i]) && !isBoldMath(y[i]));
+  if (!on && !off) return { category: "other", message: `maths bold (D-058(d)): letters changed style both ways: ${JSON.stringify(x.join(""))} -> ${JSON.stringify(y.join(""))}` };
+  if (off || want === null) return null;
+  const got = letters(at.map((i) => y[i]).join(""));
+  if ("exact" in want && got !== want.exact) {
+    const [a, b] = targetRange(c.gen.doc, c.sel);
+    if (leaves(parseTypst(c.gen.doc)).some((l) => l.kind === "MathIdent" && l.to > a && l.from < b)) {
+      noteNotJudged("maths bold on a named symbol (alpha renders as α)");
+      return null;
+    }
+    return { category: "other", message: `maths bold (D-058(d)): ${JSON.stringify(got)} turned bold, expected ${JSON.stringify(want.exact)}` };
   }
   return null;
 }
@@ -1178,6 +1386,7 @@ function check(c: Case, before: Rendered, after: Rendered): { category: Category
   const all = (r: Rendered) => [...r.blocks, r.outside];
   const AA = all(before);
   const BB = all(after);
+  if (["bold", "italic", "underline"].includes(c.cmd.base) && inMaths(c.gen.doc, c.sel)) return checkMaths(c, AA, BB);
   /** A show rule's effect changed: undoing every string show rule makes the texts equal again. */
   const showEffectChanged = (): boolean =>
     AA.some((x, k) => {
@@ -1201,44 +1410,127 @@ function check(c: Case, before: Rendered, after: Rendered): { category: Category
     const desc = changed.map((k) => `${AA[k].kind}: ${JSON.stringify(AA[k].text)} -> ${JSON.stringify(BB[k].text)}`).join("; ");
     return soft(`text changed in ${changed.length} block(s): ${desc}`);
   }
-  // Step 5: exactly one new (or one fewer) matching element, in one block; no other block's formatting changes.
+  const doc = c.gen.doc;
+  const [ta, tb] = targetRange(doc, c.sel);
+  // D-058(g): a bare cursor that isn't inside a word gets an empty wrapper, and nothing else renders differently.
+  if (c.cmd.group === "format" && c.sel.anchor === c.sel.head && ta === tb) {
+    const cur = c.sel.anchor;
+    const pure = c.after.length > doc.length && c.after.startsWith(doc.slice(0, cur)) && c.after.endsWith(doc.slice(cur));
+    if (!pure) return soft(`expected an empty wrapper inserted at the cursor (D-058(g)), got another edit`);
+    for (let k = 0; k < AA.length; k++) {
+      const keys = new Set([...AA[k].fmt.keys(), ...BB[k].fmt.keys()]);
+      for (const key of keys) {
+        const x = AA[k].fmt.get(key) ?? [];
+        const y = BB[k].fmt.get(key) ?? [];
+        if (multisetDiff(x, y).length > 0 || multisetDiff(y, x).some((t) => t !== "")) {
+          return soft(`expected only an empty wrapper (D-058(g)); <${key}> ${JSON.stringify(x)} -> ${JSON.stringify(y)} in ${AA[k].kind}`);
+        }
+      }
+    }
+    return null;
+  }
+  // Step 5: one new (or one fewer) matching element per block the command acts on, and no other formatting changes.
   // D-054(c): the expected element, mapped through element show rules.
   const tag = stepFiveTag(c);
   if (tag === null || tag === "skip") return null;
+  // D-058(a): a selection across blocks formats each block's selected text, so several blocks may change.
+  const multi = ta < tb && doc.slice(ta, tb).includes("\n");
   const diffs = AA.map((_, k) => k).filter((k) => !fmtEqual(AA[k], BB[k]));
   const tagDiffs = diffs.filter((k) => {
     const a = AA[k].fmt.get(tag) ?? [];
     const b = BB[k].fmt.get(tag) ?? [];
     return a.length !== b.length || multisetDiff(a, b).length > 0;
   });
-  if (tagDiffs.length !== 1) return soft(`<${tag}> changed in ${tagDiffs.length} blocks (expected 1)`);
-  const others = diffs.filter((k) => k !== tagDiffs[0]);
+  if (tagDiffs.length === 0 || (!multi && tagDiffs.length !== 1)) {
+    return soft(`<${tag}> changed in ${tagDiffs.length} blocks (expected ${multi ? "one or more, one per block (D-058(a))" : "1"})`);
+  }
+  const others = diffs.filter((k) => !tagDiffs.includes(k));
   if (others.length > 0) return soft(`formatting changed in other blocks: ${others.map((k) => AA[k].kind).join(", ")}`);
-  const a = AA[tagDiffs[0]].fmt.get(tag) ?? [];
-  const b = BB[tagDiffs[0]].fmt.get(tag) ?? [];
-  const added = multisetDiff(b, a);
-  const removed = multisetDiff(a, b);
-  if (added.length === 0 && removed.length === 1) return null; // toggled off
-  if (!(added.length === 1 && removed.length === 0)) {
-    return soft(`<${tag}> elements ${JSON.stringify(a)} -> ${JSON.stringify(b)} (expected exactly one added or removed)`);
+  // Per block: one removed (off), one added (on), or one added that absorbs the same-kind wrappers it extends (D-058(e)).
+  const addedTexts: string[] = [];
+  let offs = 0;
+  for (const k of tagDiffs) {
+    const a = AA[k].fmt.get(tag) ?? [];
+    const b = BB[k].fmt.get(tag) ?? [];
+    const added = multisetDiff(b, a);
+    const removed = multisetDiff(a, b);
+    if (added.length === 0 && removed.length === 1) {
+      offs++;
+      continue;
+    }
+    const extend = added.length === 1 && removed.length > 0 && removed.every((r) => letters(added[0]).includes(letters(r)));
+    if (!(added.length === 1 && (removed.length === 0 || extend))) {
+      return soft(`<${tag}> elements ${JSON.stringify(a)} -> ${JSON.stringify(b)} in ${AA[k].kind} (expected exactly one added or removed)`);
+    }
+    addedTexts.push(added[0]);
   }
-  const want = expectedText(c.gen.doc, c.sel, c.cmd.tag === "code");
-  if (want !== null && !matchesExpected(added[0], want)) {
-    return soft(`new <${tag}> holds ${JSON.stringify(added[0])}, expected the text ${JSON.stringify(want)}`);
+  if (offs > 0 && addedTexts.length > 0) return soft(`<${tag}> toggled off in ${offs} block(s) and on in ${addedTexts.length} (D-058(a) toggles all one way)`);
+  if (offs > 0) return null; // toggled off
+  const raw = c.cmd.tag === "code";
+  // D-058(e)(f): the union with a partly selected wrapper, or the whole link, reference or raw.
+  const ranges: Array<[number, number]> = [snappedRange(doc, [ta, tb], c.cmd.base)];
+  // A bare cursor inside a word in a link or raw: the word, or the whole element.
+  if (c.sel.anchor === c.sel.head) ranges.push([ta, tb]);
+  const wants = ranges.map((r) => expectedText(doc, c.sel, raw, r));
+  if (wants.some((w) => w === null)) return null;
+  const got = addedTexts.join(" ");
+  if (wants.some((w) => matchesExpected(got, w!))) return null;
+  const want = wants[0]!;
+  if (multi) {
+    // D-058(a) mixed: segments already formatted stay; each gap between the new elements' text was formatted before.
+    if (!("exact" in want)) {
+      noteNotJudged("a cross-block selection with references and already formatted segments");
+      return null;
+    }
+    const had = letters(AA.flatMap((x) => x.fmt.get(tag) ?? []).join(""));
+    const gaps: string[] = [];
+    let at = 0;
+    let ok = true;
+    for (const t of addedTexts.map(letters)) {
+      const i = want.exact.indexOf(t, at);
+      if (i < 0) {
+        ok = false;
+        break;
+      }
+      if (i > at) gaps.push(want.exact.slice(at, i));
+      at = i + t.length;
+    }
+    if (at < want.exact.length) gaps.push(want.exact.slice(at));
+    if (ok && gaps.every((g) => had.includes(g))) return null;
   }
-  return null;
+  return soft(`new <${tag}> holds ${JSON.stringify(addedTexts)}, expected the text ${JSON.stringify(want)}`);
 }
 
 // --------------------------------------------------------------------- test
 
+/**
+ * D-058(g): an empty wrapper at a bare cursor (`**`, as typst.app inserts) makes Typst warn "no text within
+ * stars" until the user types into it. That warning alone is allowed for a pure insertion at a bare cursor.
+ */
+function onlyEmptyWrapperWarning(c: Case, problem: string): boolean {
+  const cur = c.sel.anchor;
+  if (c.sel.anchor !== c.sel.head || c.cmd.group !== "format") return false;
+  if (!(c.after.length > c.gen.doc.length && c.after.startsWith(c.gen.doc.slice(0, cur)) && c.after.endsWith(c.gen.doc.slice(cur)))) return false;
+  const parts = problem.split(/\n|; /).filter((p) => p.trim() !== "");
+  return parts.length > 0 && parts.every((p) => /^\s*warning\b.*no text within (stars|underscores)/.test(p));
+}
+
 /** Oracle steps 2 to 5 for one spec result, given the before document's CLI result (which must be clean). */
 async function oracle(c: Case, before: CliResult): Promise<{ category: Category; message: string } | null> {
   const a = await cli(c.after);
-  if (a.problem !== "") return { category: "I-3 code or label", message: `[CLI] ${a.problem}` };
+  if (a.problem !== "" && !onlyEmptyWrapperWarning(c, a.problem)) return { category: "I-3 code or label", message: `[CLI] ${a.problem}` };
   const rb = analyse(before.html);
   const ra = analyse(a.html);
   return c.cmd.group === "line" ? checkLine(c, rb, ra) : check(c, rb, ra);
 }
+
+/** A refusal reason with quoted names, positions and block lists folded, so equal reasons count together. */
+const normReason = (r: unknown): string =>
+  typeof r === "string"
+    ? r.replace(/"[^"]*"|`[^`]*`/g, "\"…\"").replace(/\d+/g, "N").replace(/\[[^\]]*\]/g, "[…]")
+    : "(no reason)";
+const topReasons = (m: Map<string, number>): string =>
+  "\n" + [...m].sort((a, b) => b[1] - a[1]).slice(0, 15).map(([r, n]) => `    ${n}  ${r}`).join("\n");
 
 const resultKind = (result: unknown): keyof Counts =>
   result === null || result === undefined
@@ -1283,10 +1575,13 @@ it(
     let firstBeforeRejection = "";
     let docsRejected = 0;
     let cases = 0;
+    notJudged.clear();
+    const reasonsOverall = new Map<string, number>();
+    const reasonsPlain = new Map<string, number>();
 
     const evaluate = async (c: Case, tsDiag: string): Promise<void> => {
       const fail = (category: Category, message: string) => failures.push(failure(c, category, message));
-      if (tsDiag !== "") return void fail("I-3 code or label", `[typst.ts] ${tsDiag}`);
+      if (tsDiag !== "" && !onlyEmptyWrapperWarning(c, tsDiag)) return void fail("I-3 code or label", `[typst.ts] ${tsDiag}`);
       const b = await beforeCache.get(c.gen.doc)!;
       if (b.problem !== "") {
         beforeRejected++;
@@ -1324,6 +1619,11 @@ it(
         const kind = resultKind(result);
         bump(overall, cmd.base, kind);
         if (gen.plain) bump(plainCounts, cmd.base, kind);
+        if (kind === "refused") {
+          const why = normReason((result as { reason?: unknown }).reason);
+          reasonsOverall.set(why, (reasonsOverall.get(why) ?? 0) + 1);
+          if (gen.plain) reasonsPlain.set(why, (reasonsPlain.get(why) ?? 0) + 1);
+        }
         if (kind !== "spec") continue;
         try {
           c.after = state.update(result as TransactionSpec).state.doc.toString();
@@ -1363,6 +1663,9 @@ it(
       if (refusalFraction(p) > limit) limitProblems.push(`${base} refuses ${rate(p)} of plain prose (limit ${limit * 100}%)`);
     }
     lines.push(`refusal rate overall: ${rate(sum(overall))}; plain prose: ${rate(sum(plainCounts))}`);
+    lines.push(`refusals by reason, plain prose (top 15): ${topReasons(reasonsPlain)}`);
+    lines.push(`refusals by reason, overall (top 15): ${topReasons(reasonsOverall)}`);
+    lines.push(`accepted but not judged (D-058): ${JSON.stringify(Object.fromEntries(notJudged))}`);
     for (const cat of CATEGORIES) lines.push(`${cat}: ${failures.filter((f) => f.category === cat).length}`);
     const byCommand = new Map<string, number>();
     for (const f of failures) byCommand.set(`${f.category} / ${f.c.cmd.base}`, (byCommand.get(`${f.category} / ${f.c.cmd.base}`) ?? 0) + 1);
@@ -1388,6 +1691,85 @@ it(
   },
   240_000,
 );
+
+
+/**
+ * D-058: the oracle judges each new behaviour by its intent. The table's
+ * intended outputs must pass, and wrong outputs (including Z-04's inner-word
+ * target at a cursor touching markup) must fail. Independent of the commands.
+ */
+it("oracle self-check: D-058 intended outputs pass, wrong ones fail", async () => {
+  const cmdOf = (base: string, arg?: unknown): Cmd => {
+    if (base in FORMAT_TAGS) return { name: base, base, group: "format", tag: FORMAT_TAGS[base], run: call(base) };
+    if (base === "setHeading") return { name: `setHeading(${String(arg)})`, base, group: "line", run: call(base, arg) };
+    return { name: `toggleList(${JSON.stringify(arg)})`, base, group: "line", run: call(base, arg) };
+  };
+  const parse = (text: string): { doc: string; s: Sel } => {
+    let doc = "";
+    let anchor = -1;
+    let head = -1;
+    for (const ch of text) {
+      if (ch === "«") anchor = doc.length;
+      else if (ch === "»") head = doc.length;
+      else if (ch === "‸") anchor = head = doc.length;
+      else doc += ch;
+    }
+    return { doc, s: { anchor, head, shape: "self-check" } };
+  };
+  const REF = '#set heading(numbering: "1.")\n= Plan <plan>\n\n';
+  // [command, argument, input, output, should pass]
+  const rows: Array<[string, unknown, string, string, boolean]> = [
+    ["bold", null, "First paragraph «here.\n\nSecond» paragraph here.", "First paragraph *here.*\n\n*Second* paragraph here.", true],
+    ["bold", null, "- «one\n- two»", "- *one*\n- *two*", true],
+    ["bold", null, "= «Title\nBody» text.", "= *Title*\n*Body* text.", true],
+    ["bold", null, "«*a*\n\n*b*»", "a\n\nb", true],
+    ["bold", null, "«*a*\n\nb»", "*a*\n\n*b*", true],
+    ["underline", null, "«one\n\n#set text(size: 12pt)\n\ntwo»", "#underline[one]\n\n#set text(size: 12pt)\n\n#underline[two]", true],
+    ["bold", null, "First paragraph «here.\n\nSecond» paragraph here.", "First paragraph *here.*\n\nSecond paragraph here.", false],
+    ["bold", null, "First paragraph «here.\n\nSecond» paragraph here.", "First paragraph *here. Second* paragraph here.", false],
+    ["setHeading", 0, "= Introduc‸tion\n#lorem(12)", "Introduction\n\n#lorem(12)", true],
+    ["setHeading", 0, "#lorem(5)\n= Ti‸tle", "#lorem(5)\n\nTitle", true],
+    ["toggleList", "-", "- Fir‸st point\n#lorem(8)", "First point\n\n#lorem(8)", true],
+    ["setHeading", 0, "= Ti‸tle\n#box[\n- a\n- b\n]", "Title\n\n#box[\n- a\n- b\n]", true],
+    ["setHeading", 0, "= Ti‸tle\n\nBody.", "Title\n\nBody.", true],
+    ["setHeading", 0, "= Introduc‸tion\n#lorem(12)", "Introduction\n#lorem(12)", false],
+    ["toggleList", "-", "= Ti‸tle\nBody text.", "- = Title\nBody text.", true],
+    ["bold", null, "Sum $«x» + y$ done.", "Sum $bold(x) + y$ done.", true],
+    ["bold", null, "Sum $bold(«x») + y$ done.", "Sum $x + y$ done.", true],
+    ["italic", null, "Sum $«x» + y$ done.", "Sum $italic(x) + y$ done.", true],
+    ["underline", null, "Sum $«x» + y$ done.", "Sum $underline(x) + y$ done.", true],
+    ["bold", null, "Sum $«x» + y$ done.", "Sum $bold(x + y)$ done.", false],
+    ["bold", null, "Some *bold «text* here».", "Some *bold text here*.", true],
+    ["bold", null, "«Some *bold» text* here.", "*Some bold text* here.", true],
+    ["bold", null, "Some *bold «text* here».", "Some *bold* *text here*.", false],
+    ["bold", null, "Use `code «here»` now.", "Use *`code here`* now.", true],
+    ["bold", null, "Use `code «here»` now.", "Use `code` *here* now.", false],
+    ["bold", null, "See https://wiki.exa«mple».com/ops now.", "See #strong[https://wiki.example.com/ops] now.", true],
+    ["bold", null, `${REF}see @pl«an» for`, `${REF}see *@plan* for`, true],
+    ["bold", null, "x ‸_e_ y", "x **_e_ y", true],
+    ["bold", null, "x ‸_e_ y", "x #strong[]_e_ y", true],
+    ["bold", null, "x ‸_e_ y", "x _*e*_ y", false], // Z-04's inner-word target: wrong under D-058(g)
+    ["bold", null, "a ‸ b", "a ** b", true],
+    ["bold", null, "I do‸n't know.", "I *don't* know.", true],
+    ["bold", null, "#figure([Box], caption: [A b‸ox])", "#figure([Box], caption: [A *box*])", true],
+    ["toggleList", "-", "#text(fill: red)[\n- on f‸oo\n]", "#text(fill: red)[\non foo\n]", true],
+  ];
+  const wrong: string[] = [];
+  await Promise.all(
+    rows.map(async ([base, arg, input, output, pass], i) => {
+      const { doc, s } = parse(input);
+      const c: Case = { index: i, gen: { doc, plain: false, labels: [] }, sel: s, cmd: cmdOf(base, arg), after: output };
+      const before = await cli(doc);
+      if (before.problem !== "") return void wrong.push(`#${i} the input does not compile: ${before.problem}`);
+      const tsDiag = await diagnose(output);
+      const r = tsDiag !== "" && !onlyEmptyWrapperWarning(c, tsDiag) ? { category: "I-3 code or label", message: `[typst.ts] ${tsDiag}` } : await oracle(c, before);
+      if (pass && r) wrong.push(`#${i} ${base} ${JSON.stringify(input)} -> ${JSON.stringify(output)} should pass: ${r.message}`);
+      if (!pass && !r) wrong.push(`#${i} ${base} ${JSON.stringify(input)} -> ${JSON.stringify(output)} should fail`);
+    }),
+  );
+  console.log(`self-check not judged: ${JSON.stringify(Object.fromEntries(notJudged))}`);
+  expect(wrong).toEqual([]);
+}, 60_000);
 
 /**
  * D-054(d): the double-click metric. Every word of the reviewer's realistic
