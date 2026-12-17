@@ -483,7 +483,8 @@ const TARGET: [RegExp, Term | null][] = [
   [/^deleteSplits/, "new_ranges"],
   [/^(twoFrame|accumulated|chainInGap|rightNullEarlyOrigin)\(/, "integration_steps"],
   [/^(deletedChain|mergeBack)/, "new_structs"],
-  [/^descendingOriginSplits/, null],
+  // EST-1, after the split-offset patch: these apply in the time of their items, not of their string term.
+  [/^(descendingOriginSplits|freshReplaceAll|bisectingOriginSplits)/, null],
 ];
 const MAY_REFUSE = /^(selectAllDelete|ds033Batch)/;
 const CAPS: Partial<Record<Term, number>> = { new_structs: 150_000, new_ranges: 250_000 };

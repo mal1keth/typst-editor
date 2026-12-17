@@ -170,6 +170,7 @@ async fn rf04_unreadable_file_is_refused() {
         identity: "user:u".into(),
         seq_key: "u:session0001".into(),
         owner_sid: "sid:session0001".into(),
+        revoke: Default::default(),
     };
     let (reply, r) = oneshot::channel();
     tx.send(DocCmd::Attach { conn, missing: false, reply }).unwrap();

@@ -6,12 +6,18 @@
 //! through `yrs::inspect` (D-053, C1) and never mutating it:
 //! - `integration_steps` ← AC:300-566 (the origin forest, YATA's scan over doc items, the run
 //!   cache and the bounded runs), unchanged (K1);
-//! - `bytes_moved` ← AC:568-604 as D-046.1's list term (24 B per element after each split, here
-//!   also for splits at new items' origins and right origins, which no guard covers in Rust),
-//!   plus D-046.1's string term with the patched yrs formula (D-047): per block, Σ min(left,
-//!   right) over its cuts in ascending order, × min(3, ⌈utf8 / len⌉), deleted blocks 0;
+//! - `bytes_moved` ← AC:568-604 as D-046.1's list term, on yrs's chunked block list (EST-1: per
+//!   split, 24 B × min(elements after it, CHUNK_MAX) + 44 B per later chunk; here also for
+//!   splits at new items' origins and right origins, which no guard covers in Rust), plus
+//!   D-046.1's string term with the patched yrs formula (D-047): per block, Σ min(left, right)
+//!   over its cuts in ascending order, × min(3, ⌈utf8 / len⌉), deleted blocks 0; the origin
+//!   cuts, which yrs makes in integration order, × ⌈log₂(origin cuts in the block + 1)⌉ so the
+//!   term bounds any order (EST-1; the delete set cuts ascending after them). With the
+//!   split-offset patch the offset walk is O(1) for ASCII and at most the smaller side
+//!   otherwise, so the term bounds it too;
 //! - `covered` ← AC:606-660;
-//! - `merge_moves` ← AC:773-900 (cleanupMergeMoves), counted per yrs drain (R4): yrs's
+//! - `merge_moves` ← AC:773-900 (cleanupMergeMoves), counted per yrs drain (R4; EST-1: a drain
+//!   moves min(elements after it, CHUNK_MAX) + 2 per later chunk): yrs's
 //!   delete-set squash drains once per item merge (id_set.rs:475-498, block_store.rs:129-212),
 //!   its insert-set squash and GC runs once per run, as Phase C counts.
 //!   Merge-backs (AC:677-750) are dropped: yrs never merges origin-split pieces back (K1, R4);
@@ -42,8 +48,37 @@ pub struct CostReport {
 /// 16-byte `BlockRange` plus its tag: 24 bytes. WS-13 (§3.6 C1) fit the time per byte moved;
 /// see rust-server/docs/ws-limits.md.
 pub const LIST_ELEMENT_BYTES: u64 = 24;
+/// The chunked block list's largest chunk (`CHUNK_MAX` in the vendored yrs's block_store.rs,
+/// yrs-chunked-block-list.patch; EST-1): a split or removal moves at most this many elements.
+pub const CHUNK_MAX: u64 = 1024;
+/// Per chunk after the one changed: an insert adds 1 to its prefix count (`starts`, 8 B), and
+/// a full chunk's split inserts one entry into `chunks`, `starts` and `firsts` (24 + 8 + 4 B).
+/// Charged together on every split (an upper bound: a loaded list's chunks are all full).
+pub const CHUNK_ENTRY_BYTES: u64 = 8 + 36;
 /// Most UTF-8 bytes per UTF-16 clock unit (D-046.1).
 pub const MAX_UTF8_PER_UNIT: u64 = 3;
+
+/// Chunks of the list that may follow a position with `tail` elements after it: the chunked
+/// list keeps any two adjacent chunks above `CHUNK_MAX / 2` blocks together (its I4).
+fn chunks_after(tail: u64) -> u64 {
+    if tail == 0 {
+        0
+    } else {
+        4 * tail / CHUNK_MAX + 1
+    }
+}
+
+/// D-046.1's list term on the chunked list (EST-1): one insert before `tail` elements moves at
+/// most `CHUNK_MAX` of them, plus the later chunks' bookkeeping.
+fn list_split_bytes(tail: u64) -> u64 {
+    LIST_ELEMENT_BYTES * tail.min(CHUNK_MAX) + CHUNK_ENTRY_BYTES * chunks_after(tail)
+}
+
+/// The elements one removal (a merge's drain) before `tail` elements moves on the chunked list:
+/// at most `CHUNK_MAX`, plus the prefix counts it recomputes and a possible chunk merge.
+fn drain_moves(tail: u64) -> u64 {
+    tail.min(CHUNK_MAX) + 2 * chunks_after(tail)
+}
 /// Scans shorter than this many doc items are not cached (AC:497).
 const SHORT_SCAN: usize = 16;
 
@@ -88,6 +123,12 @@ impl Caps {
 struct Moved {
     list: u64,
     string: u64,
+}
+
+impl Moved {
+    fn total(&self) -> u64 {
+        self.list.saturating_add(self.string)
+    }
 }
 
 type Id = (u64, u32);
@@ -240,7 +281,7 @@ fn run<T: Inspect>(txn: &T, scanned: &Scanned, reduced: &Reduced, caps: Caps) ->
         return (report, moved);
     }
     moved = bytes_moved(&est, &ds, caps.bytes);
-    report.bytes_moved = moved.list.saturating_add(moved.string);
+    report.bytes_moved = moved.total();
     if report.bytes_moved > caps.bytes {
         return (report, moved);
     }
@@ -556,8 +597,9 @@ enum Holder {
     Own(usize),
 }
 
-/// D-046.1 on AC:568-604: the list term (24 B per element after each split, the client's list
-/// taken as its doc blocks followed by the update's items) and the string term (patched yrs).
+/// D-046.1 on AC:568-604, on the chunked block list (EST-1): the list term (per split,
+/// `list_split_bytes` of the elements after it, the client's list taken as its doc blocks
+/// followed by the update's items) and the string term (patched yrs, any cut order).
 /// Cuts: delete-range boundaries inside a live item (one per boundary, as Phase C counts), and
 /// distinct origin and right-origin points inside an item (no guard covers them in Rust).
 fn bytes_moved<T: Inspect>(est: &Est<'_, T>, ds: &BTreeMap<u64, Vec<(u32, u32)>>, max: u64) -> Moved {
@@ -570,7 +612,8 @@ fn bytes_moved<T: Inspect>(est: &Est<'_, T>, ds: &BTreeMap<u64, Vec<(u32, u32)>>
     }
     let own_len = |c: u64| est.by_client.get(&c).map_or(0, Vec::len);
     // Cuts per holder, for the string term.
-    let mut cuts: HashMap<Holder, Vec<u32>> = HashMap::new();
+    // (delete-set cuts, origin cuts) per holder, for the string term.
+    let mut cuts: HashMap<Holder, (Vec<u32>, Vec<u32>)> = HashMap::new();
     // The holder of a cut at `b` of `client` and the tail after it, or None when `b` splits no
     // item. `live` requires a live item (a delete set does not split deleted ones).
     let split_at = |client: u64, b: u32, live: bool| -> Option<(Holder, u64)> {
@@ -592,15 +635,15 @@ fn bytes_moved<T: Inspect>(est: &Est<'_, T>, ds: &BTreeMap<u64, Vec<(u32, u32)>>
             }
         }
     };
-    let over = |m: &Moved| m.list.saturating_add(m.string) > max;
+    let over = |m: &Moved| m.total() > max;
 
     // Delete-range boundaries (AC:584-603), each one.
     for (&client, ranges) in ds {
         for &(clock, len) in ranges {
             for b in [clock, clock + len] {
                 if let Some((h, tail)) = split_at(client, b, true) {
-                    m.list = m.list.saturating_add(LIST_ELEMENT_BYTES * tail);
-                    cuts.entry(h).or_default().push(b);
+                    m.list = m.list.saturating_add(list_split_bytes(tail));
+                    cuts.entry(h).or_default().0.push(b);
                     if over(&m) {
                         return m;
                     }
@@ -608,9 +651,13 @@ fn bytes_moved<T: Inspect>(est: &Est<'_, T>, ds: &BTreeMap<u64, Vec<(u32, u32)>>
             }
         }
     }
-    // Origin and right-origin points, once each.
+    // Origin and right-origin points, in the order yrs integrates the items (clients from the
+    // highest, each in clock order), origin first; the list and string terms count each once.
+    let mut order: Vec<usize> = (0..est.items.len()).collect();
+    order.sort_by_key(|&i| (std::cmp::Reverse(est.items[i].client), est.items[i].start));
     let mut points: Vec<Id> = Vec::new();
-    for it in &est.items {
+    for &i in &order {
+        let it = &est.items[i];
         // The scan refuses origin clocks of 2³¹ or more (M1); checked all the same.
         if let Some(o) = it.origin {
             if let Some(next) = o.1.checked_add(1) {
@@ -621,51 +668,90 @@ fn bytes_moved<T: Inspect>(est: &Est<'_, T>, ds: &BTreeMap<u64, Vec<(u32, u32)>>
             points.push(ro);
         }
     }
-    points.sort_unstable();
-    points.dedup();
+    let mut seen: HashSet<Id> = HashSet::new();
     for (client, b) in points {
+        if !seen.insert((client, b)) {
+            continue;
+        }
         if let Some((h, tail)) = split_at(client, b, false) {
-            m.list = m.list.saturating_add(LIST_ELEMENT_BYTES * tail);
-            cuts.entry(h).or_default().push(b);
+            m.list = m.list.saturating_add(list_split_bytes(tail));
+            cuts.entry(h).or_default().1.push(b);
             if over(&m) {
                 return m;
             }
         }
     }
-    // The string term: per live string block, Σ min(left, right) over its cuts, ascending.
-    for (h, mut list) in cuts {
+    // A live string holder's first clock, end and UTF-8 bytes per unit.
+    let string_of = |h: Holder| -> Option<(u32, u32, u64)> {
         let (first, end, utf8, live_string) = match h {
-            Holder::Doc(c, i) => match est.txn.block_at(c, i) {
-                Some(b) => (b.clock, b.clock + b.len, u64::from(b.utf8_len), b.string && !b.deleted),
-                None => continue,
-            },
+            Holder::Doc(c, i) => {
+                let b = est.txn.block_at(c, i)?;
+                (b.clock, b.clock + b.len, u64::from(b.utf8_len), b.string && !b.deleted)
+            }
             Holder::Own(u) => {
                 let it = &est.items[u];
                 (it.start, it.end(), u64::from(it.utf8_len), !it.deleted)
             }
         };
         if !live_string || end <= first {
-            continue;
+            return None;
         }
         let units = u64::from(end - first);
-        let per_unit = utf8.div_ceil(units.max(1)).clamp(1, MAX_UTF8_PER_UNIT);
-        list.sort_unstable();
-        list.dedup();
-        let mut piece = first;
-        let mut sum = 0u64;
-        for c in list {
-            if c <= piece || c >= end {
-                continue;
-            }
-            sum += u64::from((c - piece).min(end - c));
-            piece = c;
-        }
-        m.string = m.string.saturating_add(sum * per_unit);
+        Some((first, end, utf8.div_ceil(units.max(1)).clamp(1, MAX_UTF8_PER_UNIT)))
+    };
+    // The string term, per live string block (`split_units`).
+    for (&h, (dels, origins)) in cuts.iter() {
+        let Some((first, end, per_unit)) = string_of(h) else { continue };
+        m.string = m.string.saturating_add(split_units(first, end, origins, dels).saturating_mul(per_unit));
         if over(&m) {
             return m;
         }
     }
     m
+}
+
+/// The units yrs's splits copy in one block [first, end) (D-046.1 with D-047's patch: each cut
+/// copies the smaller side of the piece holding it), for any order of the origin cuts.
+/// yrs makes the origin cuts first, in integration order, then the delete set's, ascending.
+/// - Origin cuts: Σ min(left, right) over them ascending, × ⌈log₂(origin cuts + 1)⌉ (EST-1).
+///   Ascending cuts copy the sum; another order (a bisecting one is the worst) copies at most
+///   about the block once per halving level.
+/// - Delete-set cuts: each copies at most min(c − the cut before it among all, end − c), as
+///   every cut before it is made by then; summed once.
+fn split_units(first: u32, end: u32, origins: &[u32], dels: &[u32]) -> u64 {
+    let inside = |c: &u32| *c > first && *c < end;
+    let mut o: Vec<u32> = origins.iter().copied().filter(inside).collect();
+    o.sort_unstable();
+    o.dedup();
+    let (mut piece, mut sum) = (first, 0u64);
+    for &c in &o {
+        sum += u64::from((c - piece).min(end - c));
+        piece = c;
+    }
+    let mut total = sum.saturating_mul(order_factor(o.len() as u64));
+    let mut d: Vec<u32> = dels.iter().copied().filter(inside).collect();
+    d.sort_unstable();
+    d.dedup();
+    let mut oi = 0;
+    let mut prev_del = first;
+    for &c in &d {
+        while oi < o.len() && o[oi] < c {
+            oi += 1;
+        }
+        if o.get(oi) == Some(&c) {
+            continue;
+        }
+        let before = if oi > 0 { o[oi - 1].max(prev_del) } else { prev_del };
+        total = total.saturating_add(u64::from((c - before).min(end - c)));
+        prev_del = c;
+    }
+    total
+}
+
+/// ⌈log₂(cuts + 1)⌉: how many times over a block's ascending string term any order of `cuts`
+/// cuts can copy (EST-1; 1 for one cut, 0 for none).
+fn order_factor(cuts: u64) -> u64 {
+    u64::from(64 - cuts.leading_zeros())
 }
 
 /// AC:606-660: structs the delete ranges cover, per client by index range over the doc's
@@ -934,7 +1020,7 @@ fn merge_moves<T: Inspect>(
                 // yrs's delete-set squash drains once per item merge; elsewhere once per run.
                 let per_merge = merges_here && at(k as usize).item && in_ds_span(k);
                 if merges_here && (run_end || per_merge) {
-                    moves = moves.saturating_add(cap - 1 - k as u64);
+                    moves = moves.saturating_add(drain_moves(cap - 1 - k as u64));
                     if moves > max {
                         return moves;
                     }
@@ -957,7 +1043,7 @@ mod tests {
     };
     use crate::ws::scan::{reduce, scan_update_v1, KnownDeletes};
     use yrs::updates::decoder::Decode;
-    use yrs::{Doc, ReadTxn, StateVector, Text, Transact, Update};
+    use yrs::{Doc, GetString, ReadTxn, StateVector, Text, Transact, Update};
 
     fn limits() -> Limits {
         Limits::from_config(&Config::from_lookup(|_| None).unwrap())
@@ -1066,13 +1152,16 @@ mod tests {
         // Deleting whole items moves nothing.
         assert_eq!(moved(&doc, &dels(S, &[(0, 6)])), Moved { list: 0, string: 0 });
         // Boundaries 1, 3, 4, 5 each split the only item: nothing follows it in the list; the
-        // string term copies min(left, right) per cut, ascending: 1 + 2 + 1 + 1.
+        // string term copies min(left, right) per cut, ascending (the delete set's order): 1 + 2 +
+        // 1 + 1.
         assert_eq!(moved(&doc, &dels(S, &[(1, 2), (4, 1)])), Moved { list: 0, string: 5 });
-        // Three items "ab": splitting the first two moves the 2 and 1 elements after them.
+        // Three items "ab": splitting the first two moves the 2 and 1 elements after them, and
+        // adds 1 to the prefix count of the one chunk after each (EST-1).
         let three = pairs(3);
         assert_eq!(blocks(&three, S), 3);
-        assert_eq!(moved(&three, &dels(S, &[(1, 1), (3, 1)])), Moved { list: 24 * (2 + 1), string: 1 + 1 });
-        assert_eq!(est(&three, &dels(S, &[(1, 1), (3, 1)])).bytes_moved, 24 * 3 + 2);
+        let list = 24 * 2 + CHUNK_ENTRY_BYTES + 24 + CHUNK_ENTRY_BYTES;
+        assert_eq!(moved(&three, &dels(S, &[(1, 1), (3, 1)])), Moved { list, string: 1 + 1 });
+        assert_eq!(est(&three, &dels(S, &[(1, 1), (3, 1)])).bytes_moved, list + 2);
     }
 
     // tac:264.
@@ -1179,8 +1268,10 @@ mod tests {
         merge_group_frames(2, 3).iter().for_each(|f| apply(&doc, f));
         assert_eq!(blocks(&doc, 9), 7);
         let u = dels(9, &[(0, 4)]);
-        // Two merges at indices 1 and 3; the list may hold 7 + 2: tails 9 - 1 - 1 and 9 - 1 - 3.
-        assert_eq!(est(&doc, &u).merge_moves, 7 + 5);
+        // Two merges at indices 1 and 3; the list may hold 7 + 2: tails 9 - 1 - 1 and 9 - 1 - 3,
+        // each draining from the one chunk (EST-1: + 2 for the chunk after).
+        assert_eq!(est(&doc, &u).merge_moves, (7 + 2) + (5 + 2));
+        assert_eq!(drain_moves(7) + drain_moves(5), 16);
         apply(&doc, &u);
         assert_eq!(blocks(&doc, 9), 5);
     }
@@ -1188,7 +1279,9 @@ mod tests {
     #[test]
     fn counts_the_tail_after_each_merge_among_the_updates_own_items() {
         let (doc, u) = prepared(merge_pairs(4));
-        assert_eq!(est(&doc, &u[0]).merge_moves, 2);
+        // One merge before 2 elements, in the one chunk (EST-1: + 2 for the chunk after).
+        assert_eq!(est(&doc, &u[0]).merge_moves, drain_moves(2));
+        assert_eq!(drain_moves(2), 4);
         apply(&doc, &u[0]);
         assert_eq!(blocks(&doc, 9), 2);
     }
@@ -1209,16 +1302,38 @@ mod tests {
         assert!(e.merge_moves < 1_000 + 150_000, "{e:?}");
     }
 
-    // D-046.1's list term: the inFrameDeleteSplits shape is over the bytes-moved limit.
+    // D-082.2 (supersedes D-064's list-term row): on the chunked block list inFrameDeleteSplits(50k)
+    // is linear (36 ms in release) and under every limit, so it is applied.
     #[test]
-    fn in_frame_delete_splits_50k_is_over_by_the_list_term() {
+    fn in_frame_delete_splits_50k_is_under_every_limit_and_applied() {
         let (doc, u) = prepared(in_frame_delete_splits(50_000));
+        let (e, m) = est_caps(&doc, &u[0], Caps::NONE);
+        let l = limits();
+        assert!(m.list <= l.max_bytes_moved, "{m:?}");
+        assert!(m.string < l.max_bytes_moved / 1_000, "{m:?}");
+        assert!(e.new_structs <= l.max_new_structs && e.new_ranges <= l.max_new_ranges, "{e:?}");
+        assert!(e.bytes_moved <= l.max_bytes_moved, "{e:?}");
+        assert!(e.integration_steps <= l.max_integration_steps && e.covered <= l.max_covered, "{e:?}");
+        assert!(e.merge_moves <= l.max_merge_moves, "{e:?}");
+        assert!(!over(&e, &l), "{e:?}");
+        apply(&doc, &u[0]);
+        let text = doc.get_or_insert_text(TEXT_KEY);
+        assert_eq!(text.get_string(&doc.transact()), "a".repeat(2 * 50_000 + 1));
+    }
+
+    // D-082.2: the list-term refusal moves to inFrameDeleteSplits(150k): its 150k splits of one
+    // client's list estimate 5.6e9 bytes, over max_bytes_moved (4.9e9), with every other term under.
+    #[test]
+    fn in_frame_delete_splits_150k_is_over_by_the_list_term() {
+        let (doc, u) = prepared(in_frame_delete_splits(150_000));
         let (e, m) = est_caps(&doc, &u[0], Caps::NONE);
         let l = limits();
         assert!(m.list > l.max_bytes_moved, "{m:?}");
         assert!(m.string < l.max_bytes_moved / 1_000, "{m:?}");
         assert!(over(&e, &l));
+        assert!(e.new_structs <= l.max_new_structs && e.new_ranges <= l.max_new_ranges, "{e:?}");
         assert!(e.integration_steps <= l.max_integration_steps && e.covered <= l.max_covered, "{e:?}");
+        assert!(e.merge_moves <= l.max_merge_moves, "{e:?}");
     }
 
     // MS:283-288: one server item of 2n + 10 chars, and one delete range per second char.
@@ -1278,6 +1393,165 @@ mod tests {
         assert!(e.covered * 1_000 < l.max_covered, "{e:?}");
         assert!(e.merge_moves * 1_000 < l.max_merge_moves, "{e:?}");
         assert!(!over(&e, &l));
+    }
+
+    // EST-1: on the chunked list a split moves at most CHUNK_MAX elements, whatever the tail.
+    #[test]
+    fn the_list_term_is_bounded_per_split() {
+        assert_eq!(list_split_bytes(0), 0);
+        assert_eq!(list_split_bytes(1), 24 + CHUNK_ENTRY_BYTES);
+        assert_eq!(list_split_bytes(1_000_000), 24 * 1_024 + CHUNK_ENTRY_BYTES * 3_907);
+        assert_eq!(drain_moves(1_000_000), 1_024 + 2 * 3_907);
+        // inFrameDeleteSplits(50k): 50k splits of client 3's list, linear in the cut count.
+        let (doc, u) = prepared(in_frame_delete_splits(50_000));
+        let m = moved(&doc, &u[0]);
+        assert!(m.list <= 50_000 * list_split_bytes(50_000), "{m:?}");
+    }
+
+    /// A fresh 1 MB doc (one server block, "foo" at 96 + 100 k) and one frame of client 77 that
+    /// replaces the first `n` "foo" with "barbaz", written last-to-first or first-to-last
+    /// (the handover's paste_replace; shapes.ts freshReplaceAll). As Yjs writes it, each
+    /// "barbaz" goes after the deleted "foo": origin p + 2, right origin p + 3.
+    fn fresh_replace_all(n: u64, descending: bool) -> (Doc, Vec<u8>) {
+        let line = format!("{}foo{}", "a".repeat(96), "a");
+        let doc = server_doc(&line.repeat(10_000));
+        let at: Vec<u64> = (0..n).map(|k| 96 + 100 * k).collect();
+        let order: Vec<u64> = if descending { at.iter().rev().copied().collect() } else { at.clone() };
+        let w = |b: &mut Bytes| order.iter().for_each(|&p| str_item(b, Some((S, p + 2)), Some((S, p + 3)), "barbaz"));
+        let ranges: Vec<(u64, u64)> = at.iter().map(|&p| (p, 3)).collect();
+        let u = v1(&[(77, 0, n, &w)], &[(S, &ranges)]);
+        (doc, u)
+    }
+
+    // EST-1 after the split-offset patch: split_str no longer walks from the block start, so a
+    // replace-all over one long block is cheap in either order (10 ms) and under every limit.
+    #[test]
+    fn a_replace_all_over_one_long_block_is_under_in_either_order() {
+        let l = limits();
+        for descending in [true, false] {
+            let (doc, u) = fresh_replace_all(10_000, descending);
+            let e = est(&doc, &u);
+            assert!(e.bytes_moved * 20 < l.max_bytes_moved, "{descending} {e:?}");
+            assert!(!over(&e, &l), "{descending} {e:?}");
+        }
+    }
+
+    #[test]
+    fn the_order_factor_is_the_bit_length() {
+        let want = |n: u64| (n as f64 + 1.0).log2().ceil() as u64;
+        for n in 0..=4_096 {
+            assert_eq!(order_factor(n), want(n), "{n}");
+        }
+    }
+
+    /// The bytes yrs copies when it makes `order`'s cuts in a block [0, len) of `per_unit`-byte
+    /// units: each cut copies the smaller side of the piece holding it (D-047). With the
+    /// split-offset patch the offset walk is 0 for ASCII and at most that side otherwise, so walk
+    /// plus copy is at most twice this; the bytes-moved k is fitted on the rows that walk.
+    fn actual_split_bytes(len: u32, order: &[u32], per_unit: u64) -> u64 {
+        let mut made = std::collections::BTreeSet::new();
+        let mut total = 0u64;
+        for &c in order {
+            if c == 0 || c >= len || !made.insert(c) {
+                continue;
+            }
+            let from = made.range(..c).next_back().copied().unwrap_or(0);
+            let to = made.range(c + 1..).next().copied().unwrap_or(len);
+            total += u64::from((c - from).min(to - c)) * per_unit;
+        }
+        total
+    }
+
+    /// The string term's formula for one block, as `bytes_moved` computes it.
+    fn string_term(len: u32, cuts: &[u32], per_unit: u64) -> u64 {
+        let mut list: Vec<u32> = cuts.iter().copied().filter(|&c| c > 0 && c < len).collect();
+        list.sort_unstable();
+        list.dedup();
+        let (mut piece, mut sum) = (0u32, 0u64);
+        for &c in &list {
+            sum += u64::from((c - piece).min(len - c));
+            piece = c;
+        }
+        sum * per_unit * order_factor(list.len() as u64)
+    }
+
+    /// `n` cut points `spacing` apart, in bisecting order (the middle first, then each half's).
+    fn bisecting(n: u32, spacing: u32) -> Vec<u32> {
+        let mut out = Vec::new();
+        let mut queue = std::collections::VecDeque::from([(1u32, n)]);
+        while let Some((lo, hi)) = queue.pop_front() {
+            if lo > hi {
+                continue;
+            }
+            let mid = lo + (hi - lo) / 2;
+            out.push(mid * spacing);
+            queue.push_back((lo, mid.saturating_sub(1)));
+            queue.push_back((mid + 1, hi));
+        }
+        out
+    }
+
+    // MS-style shape (shapes.ts bisectingOriginSplits): one server block of `spacing` × (n + 1)
+    // chars `ch`, and one frame of n one-char items whose origins cut it in bisecting order.
+    fn bisecting_origin_splits(n: u32, spacing: u32, ch: &str) -> (Doc, Vec<u8>) {
+        let doc = server_doc(&ch.repeat((spacing * (n + 1)) as usize));
+        let at = bisecting(n, spacing);
+        let w = |b: &mut Bytes| at.iter().for_each(|&p| str_item(b, Some((S, u64::from(p) - 1)), Some((S, u64::from(p))), "a"));
+        (doc, v1(&[(4, 0, u64::from(n), &w)], &[]))
+    }
+
+    // EST-1: Σ min(left, right) assumes ascending cuts; in a bisecting order every cut copies
+    // about half its piece. × ⌈log₂(cuts + 1)⌉ the term bounds what yrs copies, in the
+    // estimator and on the bisecting fixture (ASCII and 2-byte text).
+    #[test]
+    fn the_string_term_bounds_a_bisecting_order() {
+        for (ch, per_unit) in [("a", 1u64), ("é", 2)] {
+            let (n, spacing) = (20_000u32, 20u32);
+            let len = spacing * (n + 1);
+            let order = bisecting(n, spacing);
+            let actual = actual_split_bytes(len, &order, per_unit);
+            let ascending = actual_split_bytes(len, &{ let mut a = order.clone(); a.sort_unstable(); a }, per_unit);
+            // Without the factor the term would undercount this order several times over.
+            assert!(actual > 4 * ascending, "{ch}: {actual} vs ascending {ascending}");
+            let (doc, u) = bisecting_origin_splits(n, spacing, ch);
+            let m = moved(&doc, &u);
+            assert_eq!(m.string, string_term(len, &order, per_unit), "{ch}");
+            assert!(m.string >= actual, "{ch}: estimate {} < actual {actual}", m.string);
+            apply(&doc, &u);
+            assert_eq!(blocks(&doc, S), n as usize + 1, "{ch}");
+        }
+    }
+
+    // The same bound for any order: random origin cuts in random orders, then random delete-set
+    // cuts ascending (as yrs makes them), never over `split_units`.
+    #[test]
+    fn the_string_term_bounds_random_orders() {
+        let mut x = 0x2545_f491_4f6c_dd1du64;
+        let mut next = |m: u32| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x % u64::from(m)) as u32
+        };
+        for round in 0..3_000 {
+            let len = 2 + next(5_000);
+            let n = next(200);
+            let mut origins: Vec<u32> = (0..n).map(|_| 1 + next(len - 1)).collect();
+            if round % 3 == 0 {
+                origins.sort_unstable();
+                let mid = origins.len() / 2;
+                origins.rotate_left(mid);
+            }
+            let mut dels: Vec<u32> = (0..next(100)).map(|_| 1 + next(len - 1)).collect();
+            let mut order = origins.clone();
+            dels.sort_unstable();
+            order.extend(dels.iter().copied());
+            let actual = actual_split_bytes(len, &order, 1);
+            assert!(split_units(0, len, &origins, &dels) >= actual, "round {round}: {len} {origins:?} {dels:?}");
+            if dels.is_empty() {
+                assert_eq!(split_units(0, len, &origins, &dels), string_term(len, &origins, 1), "round {round}");
+            }
+        }
     }
 
     // The estimate reads main and never changes it.

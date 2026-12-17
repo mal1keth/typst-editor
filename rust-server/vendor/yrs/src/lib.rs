@@ -648,6 +648,10 @@ pub mod sync;
 #[cfg(test)]
 mod test_utils;
 #[cfg(test)]
+mod block_store_tests;
+#[cfg(test)]
+mod split_offset_tests;
+#[cfg(test)]
 mod tests;
 mod transact;
 pub mod undo;

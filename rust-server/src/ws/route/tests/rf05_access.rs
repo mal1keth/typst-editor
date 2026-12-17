@@ -8,19 +8,36 @@ use crate::ws::types::ConnInit;
 use tokio::sync::oneshot;
 use yrs::{Text, Transact};
 
-/// I8 (D-077): link holders are charged to `links:<minter>`, never to the minter's own bucket.
+/// I8 (D-077, now D-086): link holders are charged to their link's identity
+/// `links:<minter>:<linkId>`, never to the minter's own bucket, nor to the minter's other links.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rf05_link_spend_never_slows_the_minter() {
     let w = real(100).await;
+    // A second write link of `writer`.
+    w.state
+        .db
+        .call(|c| {
+            c.execute(
+                "INSERT INTO share_links (id, project_id, token, permission, created_by, expires_at, max_uses, use_count, is_active)
+                 VALUES ('l10', 'proj1', 'wl10', 'write', 'writer', NULL, NULL, 0, 1)",
+                [],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
     // Two kills start the cooldown of the link identity (the minter of `wl` is `writer`).
     for _ in 0..2 {
-        w.collab.budgets().note_kill("sid", "links:writer");
+        w.collab.budgets().note_kill("sid", "links:writer:l2");
     }
-    assert!(w.collab.budgets().in_cooldown("links:writer"));
+    assert!(w.collab.budgets().in_cooldown("links:writer:l2"));
     assert!(!w.collab.budgets().in_cooldown("user:writer"));
     // The link holder is cut off ...
     let mut holder = w.open_as("main.typ", "v=2&session=holderAAAA1&shareToken=wl", None).await;
     assert_eq!(next_json(&mut holder, "sync").await, Err((CLOSE_TRY_AGAIN, SLOW_DOWN.to_owned())));
+    // ... a holder of the minter's other write link is not ...
+    let mut other = w.open_as("main.typ", "v=2&session=holderAAAA9&shareToken=wl10", None).await;
+    next_json(&mut other, "sync").await.expect("another link of the minter connects");
     // ... and the minter's own socket edits on.
     let mut own = w.open_as("main.typ", "v=2&session=writerAAAA1", Some("writer")).await;
     let sync = next_json(&mut own, "sync").await.expect("the minter connects");

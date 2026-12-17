@@ -384,7 +384,7 @@ async fn attach_gives_sync_then_presence_and_conn_details() {
         a.text().await,
         r#"{"type":"presence","users":[{"userId":"owner","displayName":"Owner","avatarUrl":"https://a/o.png"}]}"#
     );
-    // A read link: read permission, the minter's identity, a random session.
+    // A read link: read permission, the link's read identity (D-086), a random session.
     let decision = w.decide(&format!("/ws/yjs/{PROJECT}/ro.typ"), &format!("{V2}&shareToken=rl"), None).await;
     let mut r = start(&w.collab, decision);
     assert_eq!(r.text().await, r#"{"type":"sync","gen":2}"#);
@@ -392,7 +392,8 @@ async fn attach_gives_sync_then_presence_and_conn_details() {
     assert!(a.text().await.contains(r#""displayName":"Anonymous""#));
     let log = w.log();
     assert!(log[0].starts_with("attach 1 proj1:main.typ conn=1 missing=false perm=Owner id=user:owner seq=owner:tab-0001 owner=sid:tab-0001"), "{log:?}");
-    assert!(log[1].starts_with("attach 2 proj1:ro.typ conn=2 missing=false perm=Read id=links:owner seq="), "{log:?}");
+    // SWARM-PATCH(RF2-02): D-086 gives an anonymous read link `read:link:<linkId>`, not `links:<minter>`.
+    assert!(log[1].starts_with("attach 2 proj1:ro.typ conn=2 missing=false perm=Read id=read:link:l1 seq="), "{log:?}");
     // A second socket on the same file joins the same actor.
     let mut b = w.open("main.typ", V2, Some("writer")).await;
     assert_eq!(b.text().await, r#"{"type":"sync","gen":1}"#);
@@ -594,3 +595,7 @@ fn max_message_is_8_mib() {
 mod rf_helpers;
 mod rf02_socket;
 mod rf05_access;
+mod rf2_socket;
+mod rf2_pool;
+mod rf2_access;
+mod rf2_presence;

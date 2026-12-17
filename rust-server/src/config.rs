@@ -66,7 +66,7 @@ pub struct Config {
     pub yjs_sync_buffer_bytes: u64,
     /// The live documents' memory budget (`YJS_MEMORY_BUDGET_MB`, D-058.4; default 1536, D-068.2).
     pub yjs_memory_budget_mb: u64,
-    /// The apply deadline (`YJS_APPLY_DEADLINE_MS`, D-068.1; default 2,000 ms). Feeds
+    /// The apply deadline (`YJS_APPLY_DEADLINE_MS`, D-082.1; default 600 ms, was 2,000 under D-068.1). Feeds
     /// `Limits::apply_deadline`.
     pub yjs_apply_deadline: Duration,
     /// What a v2 update frame charges the session and identity budgets (`YJS_V2_CHARGE`, D-068.3).
@@ -75,6 +75,12 @@ pub struct Config {
     pub yjs_apply_workers: usize,
     /// `YJS_PROCESS_BUDGET_CORES` (D-070): 0 means auto (`available_parallelism`).
     pub yjs_process_budget_cores: usize,
+    /// In-flight frame caps and the awareness bucket (D-080, D-090). Feed `Limits::defaults`.
+    pub yjs_socket_inflight_bytes: u64,
+    pub yjs_doc_inflight_bytes: u64,
+    pub yjs_process_inflight_bytes: u64,
+    pub yjs_awareness_burst_bytes: u64,
+    pub yjs_awareness_refill_bytes: u64,
     /// Rust-only test hook (`YJS_TEST_LIMITS`): comma-separated `field=value` overrides of
     /// `ws::limits::Limits`, applied by `Limits::from_config`. Default "".
     pub yjs_test_limits: String,
@@ -139,7 +145,7 @@ pub fn parse_port_strict(raw: &str) -> Result<u16, ConfigError> {
 }
 
 /// Every variable `from_lookup` reads.
-const ENV_NAMES: [&str; 29] = [
+const ENV_NAMES: [&str; 34] = [
     "PORT", "NODE_ENV", "JWT_SECRET", "DATA_DIR", "BASE_URL", "CORS_ORIGIN", "GITHUB_CLIENT_ID",
     "GITHUB_CLIENT_SECRET", "GITHUB_OAUTH_URL", "GITHUB_API_URL", "WEB_DIST", "TEMPLATES_DIR",
     "TYPST_FONT_DIR", "TEMPLATE_OWNER_GITHUB_LOGIN", "TYPST_BIN", "GUEST_CLEANUP_FIRST_RUN_MS",
@@ -147,6 +153,8 @@ const ENV_NAMES: [&str; 29] = [
     "THUMBNAIL_DEBOUNCE_MS", "YJS_SAVE_DEBOUNCE_MS", "YJS_GC_MS", "YJS_RESTORE_WINDOW_MS",
     "YJS_SYNC_BUFFER_BYTES", "YJS_MEMORY_BUDGET_MB", "YJS_APPLY_WORKERS",
     "YJS_APPLY_DEADLINE_MS", "YJS_V2_CHARGE", "YJS_PROCESS_BUDGET_CORES", "YJS_TEST_LIMITS",
+    "YJS_SOCKET_INFLIGHT_BYTES", "YJS_DOC_INFLIGHT_BYTES", "YJS_PROCESS_INFLIGHT_BYTES",
+    "YJS_AWARENESS_BURST_BYTES", "YJS_AWARENESS_REFILL_BYTES",
 ];
 
 /// `YJS_APPLY_WORKERS=0` (auto): min(2, cores - 1), at least 1 (D-058.4).
@@ -199,6 +207,19 @@ impl Config {
                 .filter(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()))
                 .and_then(|v| v.parse::<u64>().ok())
                 .unwrap_or(default)
+        };
+        // D-090: an integer >= 1 by D-022's rules; unset is the default, 0 or invalid warns and is the default.
+        let int_pos = |name: &str, default: u64| -> u64 {
+            match get(name) {
+                None => default,
+                Some(raw) => match int(name, 0) {
+                    0 => {
+                        tracing::warn!("{name}={raw:?} is not an integer >= 1; using {default}");
+                        default
+                    }
+                    n => n,
+                },
+            }
         };
         let int_ms = |name: &str, default: u64| -> Duration { Duration::from_millis(int(name, default)) };
         // Like envUrl: trailing slashes removed, unset or empty -> default.
@@ -270,9 +291,14 @@ impl Config {
             yjs_sync_buffer_bytes: int("YJS_SYNC_BUFFER_BYTES", 8_388_608),
             yjs_memory_budget_mb: int("YJS_MEMORY_BUDGET_MB", 1536),
             yjs_apply_workers: usize::try_from(int("YJS_APPLY_WORKERS", 0)).unwrap_or(0),
-            yjs_apply_deadline: int_ms("YJS_APPLY_DEADLINE_MS", 2_000),
+            yjs_apply_deadline: int_ms("YJS_APPLY_DEADLINE_MS", 600),
             yjs_v2_charge,
             yjs_process_budget_cores,
+            yjs_socket_inflight_bytes: int_pos("YJS_SOCKET_INFLIGHT_BYTES", 16 * 1024 * 1024),
+            yjs_doc_inflight_bytes: int_pos("YJS_DOC_INFLIGHT_BYTES", 32 * 1024 * 1024),
+            yjs_process_inflight_bytes: int_pos("YJS_PROCESS_INFLIGHT_BYTES", 256 * 1024 * 1024),
+            yjs_awareness_burst_bytes: int_pos("YJS_AWARENESS_BURST_BYTES", 8 * 1024 * 1024),
+            yjs_awareness_refill_bytes: int_pos("YJS_AWARENESS_REFILL_BYTES", 64 * 1024),
             yjs_test_limits: get("YJS_TEST_LIMITS").unwrap_or_default(),
         })
     }
@@ -438,11 +464,42 @@ mod tests {
         assert_eq!(cfg(&[("YJS_RESTORE_WINDOW_MS", "0")]).unwrap().yjs_restore_window, Duration::ZERO);
     }
 
+    // D-090: the in-flight caps and the awareness bucket: default, valid, and bad (0 included).
+    #[test]
+    fn d090_inflight_env_default_valid_and_bad() {
+        let names = [
+            "YJS_SOCKET_INFLIGHT_BYTES",
+            "YJS_DOC_INFLIGHT_BYTES",
+            "YJS_PROCESS_INFLIGHT_BYTES",
+            "YJS_AWARENESS_BURST_BYTES",
+            "YJS_AWARENESS_REFILL_BYTES",
+        ];
+        let get = |c: &Config| {
+            [
+                c.yjs_socket_inflight_bytes,
+                c.yjs_doc_inflight_bytes,
+                c.yjs_process_inflight_bytes,
+                c.yjs_awareness_burst_bytes,
+                c.yjs_awareness_refill_bytes,
+            ]
+        };
+        let defaults = [16 << 20, 32 << 20, 256 << 20, 8 << 20, 64 * 1024];
+        assert_eq!(get(&cfg(&[]).unwrap()), defaults);
+        for (i, name) in names.iter().enumerate() {
+            let mut want = defaults;
+            want[i] = 4096;
+            assert_eq!(get(&cfg(&[(name, " 4096 ")]).unwrap()), want, "{name}");
+            for bad in ["", "0", "abc", "-5", "1.5", "2k", "1e3", "99999999999999999999999"] {
+                assert_eq!(get(&cfg(&[(name, bad)]).unwrap()), defaults, "{name}={bad}");
+            }
+        }
+    }
+
     // D-068, tunable on the VPS: each variable's default, a valid value and bad values.
     #[test]
     fn d068_tunables_default_valid_and_bad() {
         let c = cfg(&[]).unwrap();
-        assert_eq!(c.yjs_apply_deadline, Duration::from_millis(2_000));
+        assert_eq!(c.yjs_apply_deadline, Duration::from_millis(600));
         assert_eq!(c.yjs_memory_budget_mb, 1536);
         assert_eq!(c.yjs_v2_charge, V2Charge::Reduced);
         let c = cfg(&[("YJS_APPLY_DEADLINE_MS", " 750 "), ("YJS_MEMORY_BUDGET_MB", "4096"), ("YJS_V2_CHARGE", " full ")])
@@ -454,7 +511,7 @@ mod tests {
         assert_eq!(cfg(&[("YJS_V2_CHARGE", "")]).unwrap().yjs_v2_charge, V2Charge::Reduced);
         for bad in ["", "abc", "-5", "1.5", "2k", "1e3", "99999999999999999999999"] {
             let c = cfg(&[("YJS_APPLY_DEADLINE_MS", bad), ("YJS_MEMORY_BUDGET_MB", bad)]).unwrap();
-            assert_eq!(c.yjs_apply_deadline, Duration::from_millis(2_000), "{bad}");
+            assert_eq!(c.yjs_apply_deadline, Duration::from_millis(600), "{bad}");
             assert_eq!(c.yjs_memory_budget_mb, 1536, "{bad}");
         }
         // A bad mode falls back to the default (with a warning), as bad integers do.

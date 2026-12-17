@@ -1,8 +1,19 @@
 //! Who may open a `/ws/yjs` socket, and with what permission (H4).
 //!
 //! Translated from Node v2's authorize.ts (`RANK`, `higher` au:18-24, `authorizeWsConnection`
-//! au:39-112) with Phase C's minter identity (PA:17, :69, :110-113, :117; PY:608): the budget
-//! identity is `user:<userId>`, else `links:<link.created_by>` (D-077).
+//! au:39-112) with Phase C's minter identity (PA:17, :69, :110-113, :117; PY:608), keyed per link
+//! (D-086, replacing D-077). The budget identity comes from the final permission, the user and the
+//! matched link:
+//!
+//! | socket | identity | parent (budget.rs) |
+//! |---|---|---|
+//! | permission ≥ Write, a user | `user:<userId>` | none |
+//! | permission ≥ Write, anonymous (link ≥ Write) | `links:<minter>:<linkId>` | `links:<minter>` |
+//! | permission Read, a user | `read:user:<userId>` | none |
+//! | permission Read, anonymous | `read:link:<linkId>` | none |
+//!
+//! Holders of one link share its identity (the link is the unit of trust); a minter's links share
+//! a parent capped at 4× (D-086.2); read sockets never share a writer's identity (D-086.3).
 
 use std::path::Path;
 
@@ -22,8 +33,8 @@ pub struct WsAuth {
     pub permission: Permission,
     /// The token's user, even when only the share link gave the permission.
     pub user: Option<WsUser>,
-    /// Budget identity: `user:<userId>`, else `links:<link.created_by>` (D-077: all of a
-    /// minter's links share one bucket, separate from the minter's own).
+    /// Budget identity (D-086, see the module doc): `user:<userId>` / `links:<minter>:<linkId>`
+    /// for writers, `read:user:<userId>` / `read:link:<linkId>` for readers.
     pub identity: String,
     /// The share link that raised the permission above the user's own (D-079); None when the
     /// permission came from the user alone.
@@ -124,7 +135,9 @@ pub async fn authorize_ws(
             }
         }
 
-        let mut minter = None;
+        // The matched link (id, minter), kept apart from `link_id` (D-079: only a link that
+        // raised the permission is revoked with it).
+        let mut matched = None;
         let mut link_id = None;
         if let Some(share_token) = share_token {
             let link = c
@@ -140,16 +153,19 @@ pub async fn authorize_ws(
                     link_id = Some(link.id.clone());
                 }
                 permission = higher(permission, link_permission);
-                minter = Some(link.created_by);
+                matched = Some((link.id, link.created_by));
             }
         }
 
         let Some(permission) = permission else { return Ok(None) };
-        // Phase C's `userInfo?.userId ?? shareMinterId`, with link holders in their own bucket
-        // (D-077); a permission always has one of them.
-        let identity = match (&user, minter) {
+        // Phase C's `userInfo?.userId ?? shareMinterId`, keyed per link and split by permission
+        // (D-086); a permission always has a user or a link.
+        let read = permission == Permission::Read;
+        let identity = match (&user, matched) {
+            (Some(u), _) if read => format!("read:user:{}", u.user_id),
             (Some(u), _) => format!("user:{}", u.user_id),
-            (None, Some(m)) => format!("links:{m}"),
+            (None, Some((id, _))) if read => format!("read:link:{id}"),
+            (None, Some((id, minter))) => format!("links:{minter}:{id}"),
             (None, None) => return Ok(None),
         };
         Ok(Some(WsAuth { permission, user, identity, link_id }))
@@ -232,7 +248,8 @@ pub(crate) mod tests {
         );
         assert_eq!(owner.identity, "user:owner");
         assert_eq!(perm(&auth(&s, PROJECT, "main.typ", Some(&jwt(&s, "writer")), None).await), Some(Permission::Write));
-        assert_eq!(perm(&auth(&s, PROJECT, "main.typ", Some(&jwt(&s, "reader")), None).await), Some(Permission::Read));
+        let reader = auth(&s, PROJECT, "main.typ", Some(&jwt(&s, "reader")), None).await.unwrap();
+        assert_eq!((reader.permission, reader.identity.as_str()), (Permission::Read, "read:user:reader"));
         // Denied: a stranger, no credentials, a garbage JWT, a user that does not exist, empty
         // credentials, a project that does not exist.
         assert_eq!(auth(&s, PROJECT, "main.typ", Some(&jwt(&s, "stranger")), None).await, None);
@@ -253,20 +270,21 @@ pub(crate) mod tests {
         let s = state(dir.path());
         seed(&s).await;
         // tau's shareMinterId asserts: anonymous + read, anonymous + write, invalid JWT + read.
+        // D-086: a read link is `read:link:<linkId>`, a write link `links:<minter>:<linkId>`.
         let r = auth(&s, PROJECT, "main.typ", None, Some("rl")).await;
         assert_eq!(
             r,
-            Some(WsAuth { permission: Permission::Read, user: None, identity: "links:owner".into(), link_id: Some("l1".into()) })
+            Some(WsAuth { permission: Permission::Read, user: None, identity: "read:link:l1".into(), link_id: Some("l1".into()) })
         );
         let w = auth(&s, PROJECT, "main.typ", None, Some("wl")).await;
         assert_eq!(
             w,
-            Some(WsAuth { permission: Permission::Write, user: None, identity: "links:writer".into(), link_id: Some("l2".into()) })
+            Some(WsAuth { permission: Permission::Write, user: None, identity: "links:writer:l2".into(), link_id: Some("l2".into()) })
         );
         let r = auth(&s, PROJECT, "main.typ", Some("expired.or.invalid"), Some("rl")).await;
         assert_eq!(
             r,
-            Some(WsAuth { permission: Permission::Read, user: None, identity: "links:owner".into(), link_id: Some("l1".into()) })
+            Some(WsAuth { permission: Permission::Read, user: None, identity: "read:link:l1".into(), link_id: Some("l1".into()) })
         );
 
         for bad in ["ol", "nope", "off", "exp", "max", "bad"] {
@@ -283,15 +301,47 @@ pub(crate) mod tests {
             .unwrap();
         assert_eq!(uses, 1);
 
-        // A stranger with a valid link keeps its user info and its own identity.
+        // A stranger with a valid read link keeps its user info and its own (read) identity.
         let st = auth(&s, PROJECT, "main.typ", Some(&jwt(&s, "stranger")), Some("rl")).await.unwrap();
-        assert_eq!((st.permission, st.identity.as_str()), (Permission::Read, "user:stranger"));
+        assert_eq!((st.permission, st.identity.as_str()), (Permission::Read, "read:user:stranger"));
         assert_eq!(st.user.unwrap().display_name, "Stranger");
         assert_eq!(auth(&s, PROJECT, "main.typ", Some(&jwt(&s, "stranger")), Some("ol")).await, None);
         // The higher permission wins.
         assert_eq!(perm(&auth(&s, PROJECT, "main.typ", Some(&jwt(&s, "reader")), Some("wl")).await), Some(Permission::Write));
         assert_eq!(perm(&auth(&s, PROJECT, "main.typ", Some(&jwt(&s, "writer")), Some("rl")).await), Some(Permission::Write));
         assert_eq!(perm(&auth(&s, PROJECT, "main.typ", Some(&jwt(&s, "owner")), Some("rl")).await), Some(Permission::Owner));
+    }
+
+    /// D-086: the identity follows the final permission, the user and the matched link.
+    #[tokio::test]
+    async fn d086_identity_table() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = state(dir.path());
+        seed(&s).await;
+        let id = |a: Option<WsAuth>| a.map(|a| (a.permission, a.identity, a.link_id));
+        let (reader, owner, stranger) = (jwt(&s, "reader"), jwt(&s, "owner"), jwt(&s, "stranger"));
+        type Case<'a> = (Option<&'a str>, Option<&'a str>, Permission, &'a str, Option<&'a str>);
+        let cases: [Case; 7] = [
+            (None, Some("rl"), Permission::Read, "read:link:l1", Some("l1")),
+            (None, Some("wl"), Permission::Write, "links:writer:l2", Some("l2")),
+            (Some("bad.jwt.token"), Some("rl"), Permission::Read, "read:link:l1", Some("l1")),
+            (Some(&stranger), Some("rl"), Permission::Read, "read:user:stranger", Some("l1")),
+            (Some(&reader), None, Permission::Read, "read:user:reader", None),
+            (Some(&reader), Some("wl"), Permission::Write, "user:reader", Some("l2")),
+            (Some(&owner), None, Permission::Owner, "user:owner", None),
+        ];
+        for (token, share, p, identity, link) in cases {
+            assert_eq!(
+                id(auth(&s, PROJECT, "main.typ", token, share).await),
+                Some((p, identity.to_owned(), link.map(str::to_owned))),
+                "{token:?} {share:?}"
+            );
+        }
+        // The owner's socket that merely carries a link keeps its own identity, and no link_id.
+        assert_eq!(
+            id(auth(&s, PROJECT, "main.typ", Some(&owner), Some("rl")).await),
+            Some((Permission::Owner, "user:owner".to_owned(), None))
+        );
     }
 
     #[tokio::test]

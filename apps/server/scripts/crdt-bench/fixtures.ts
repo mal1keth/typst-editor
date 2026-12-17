@@ -11,9 +11,11 @@ import {
   deleteSplits,
   deletedChain,
   descendingOriginSplits,
+  bisectingOriginSplits,
   ds033Batch,
   exactRangeMerges,
   fragmentedTo,
+  freshReplaceAll,
   frontSplits,
   inFrameDeleteSplits,
   largeUndo,
@@ -204,6 +206,14 @@ export const CALIB_CASES: CalibCase[] = [
   cc("delete splits of 50k scattered items (items first)", "attack", "twoFrameDeleteSplits(50_000)", () => twoFrameDeleteSplits(50_000)),
   cc("in-frame delete splits N=50k (one frame)", "attack", "inFrameDeleteSplits(50_000)", () => inFrameDeleteSplits(50_000)),
   cc("descending origin splits N=50k (not estimated)", "attack", "descendingOriginSplits(50_000)", () => descendingOriginSplits(50_000)),
+  // EST-1: split_str's offset scan (yrs-block-list.md §10), both orders.
+  cc("fresh 1 MB doc: replace-all 1,000 last-to-first", "attack", 'freshReplaceAll(1_000, "descending")', () => freshReplaceAll(1_000, "descending")),
+  cc("fresh 1 MB doc: replace-all 5,000 last-to-first", "attack", 'freshReplaceAll(5_000, "descending")', () => freshReplaceAll(5_000, "descending")),
+  cc("fresh 1 MB doc: replace-all 10,000 last-to-first", "attack", 'freshReplaceAll(10_000, "descending")', () => freshReplaceAll(10_000, "descending")),
+  cc("honest: fresh 1 MB doc, replace-all 10,000 first-to-last", "honest", 'freshReplaceAll(10_000, "ascending")', () => freshReplaceAll(10_000, "ascending")),
+  // EST-1: the string term's order factor, on the worst (bisecting) cut order; ASCII and 2-byte text.
+  cc("bisecting origin splits N=50k over 1 MB (ASCII)", "attack", "bisectingOriginSplits(50_000)", () => bisectingOriginSplits(50_000)),
+  cc("bisecting origin splits N=50k over 1 MB (2-byte)", "attack", 'bisectingOriginSplits(50_000, 20, "é")', () => bisectingOriginSplits(50_000, 20, "é")),
 ];
 
 /** C3: the document sizes measured, and the v2 client's 8 MiB message cap. */

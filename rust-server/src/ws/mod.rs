@@ -152,6 +152,7 @@ fn dup(conn: &ConnInit) -> ConnInit {
         identity: conn.identity.clone(),
         seq_key: conn.seq_key.clone(),
         owner_sid: conn.owner_sid.clone(),
+        revoke: conn.revoke.clone(),
     }
 }
 
@@ -241,6 +242,7 @@ fn spawn_doc_actor(spawn: ActorSpawn) {
             storage: d.storage.clone(),
             locks: d.locks.clone(),
             thumbnails: d.thumbnails.clone(),
+            shutdown: d.shutdown.clone(),
         },
         budgets: collab.inner.budgets.clone(),
         saved_seqs: collab.inner.saved_seqs.clone(),

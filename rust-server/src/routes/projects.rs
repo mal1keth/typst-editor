@@ -383,6 +383,12 @@ async fn delete_project(
     let st = state.storage.clone();
     let dropped = id.clone();
     blocking(move || st.delete_project_dir(&id)).await?;
+    // D-085.4: its recovery files go with it; a failure is logged, never the request's.
+    let st = state.storage.clone();
+    let rid = dropped.clone();
+    if let Err(e) = blocking(move || st.delete_recovery_dir(&rid)).await {
+        tracing::warn!("Could not remove the recovery files of deleted project {dropped}: {e}");
+    }
     // The directory is gone: no open document may save it back (§2.6).
     state.collab.discard(&dropped, None).await;
     Ok(Json(json!({ "ok": true })))

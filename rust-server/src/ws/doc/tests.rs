@@ -77,6 +77,7 @@ fn spawn_doc(w: &World, gen: u64, save_ms: u64, gc_ms: u64, limits: &str) -> mps
             storage: w.st.storage.clone(),
             locks: w.st.project_locks.clone(),
             thumbnails: w.st.thumbnails.clone(),
+            shutdown: w.st.shutdown.clone(),
         },
         saved_seqs: Arc::new(Mutex::new(SavedSeqs::new(100))),
         ledger: MemoryLedger::new(1 << 30),
@@ -104,6 +105,7 @@ async fn attach(tx: &mpsc::UnboundedSender<DocCmd>, id: u64, user: Option<&str>,
         identity: format!("user:{}", user.unwrap_or("x")),
         seq_key: format!("{}:session{id:04}", user.unwrap_or("anon")),
         owner_sid: format!("sid:session{id:04}"),
+        revoke: Default::default(),
     };
     let (reply, r) = oneshot::channel();
     tx.send(DocCmd::Attach { conn, missing: false, reply }).unwrap();
@@ -587,6 +589,7 @@ fn spawn_at(w: &World, project: &str, file: &str, save_ms: u64) -> mpsc::Unbound
             storage: w.st.storage.clone(),
             locks: w.st.project_locks.clone(),
             thumbnails: w.st.thumbnails.clone(),
+            shutdown: w.st.shutdown.clone(),
         },
         saved_seqs: Arc::new(Mutex::new(SavedSeqs::new(100))),
         ledger: MemoryLedger::new(1 << 30),
@@ -705,6 +708,7 @@ async fn open_error_log_line_escapes_newlines() {
         identity: "user:u".into(),
         seq_key: "u:session0001".into(),
         owner_sid: "session0001".into(),
+        revoke: Default::default(),
     };
     let refused = w.st.collab.open("pnewline", "main.typ/x\nYjs: forged line", conn).await;
     assert_eq!(refused.err(), Some((proto::CLOSE_POLICY, proto::CANNOT_OPEN)));
@@ -768,3 +772,6 @@ mod rf_helpers;
 mod rf01_frames;
 mod rf03_actor;
 mod rf04_refusals;
+mod rf2_actor;
+mod rf2_recovery;
+mod rf2_budget;

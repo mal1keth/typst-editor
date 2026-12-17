@@ -6,11 +6,18 @@ published from y-crdt commit `1c77e8b456828535ed7e71284cd43a14c5d9c237` (path `y
 under the MIT License. `LICENSE` in this directory is the licence text from the root of the y-crdt
 repository at that commit.
 
-**Modified** by two patches. On 2026-12-17 this copy was changed by `../yrs-split-smaller-side.patch`, in
+**Modified** by four patches. On 2026-12-17 this copy was changed by `../yrs-split-smaller-side.patch`, in
 `src/block.rs` only. When a string block is split, only the smaller side is copied and the larger side
 keeps its buffer. This makes many ascending cuts of one block linear instead of quadratic. The patch
 also adds tests. On the same date `../yrs-inspect.patch` changed `src/lib.rs` and `src/transaction.rs`
 and added `src/inspect.rs`: a read-only `inspect` module (block counts, lengths, string sizes, GC flag, origins, right neighbour and root start per
-client) and `TransactionMut::clear_pending`, with tests. Everything else is unchanged from the
+client) and `TransactionMut::clear_pending`, with tests. `../yrs-chunked-block-list.patch` changed
+`src/block_store.rs`, `src/lib.rs` and `src/store.rs` and added `src/block_store_tests.rs`. The per-client
+block list is stored in chunks of up to 1,024 blocks instead of one `Vec`, so a split or a squash no
+longer moves every later block of that client. Two encode loops in `src/store.rs` iterate over the list
+instead of indexing it. The patch adds tests. `../yrs-split-offset.patch` changed `src/block.rs` and
+`src/lib.rs` and added `src/split_offset_tests.rs`. When a string block is split, the cut is found from the item's
+stored UTF-16 length: in O(1) for an ASCII block, otherwise by walking from the nearer end of the string instead of
+always from the start. The patch adds tests. Encodings are unchanged. Everything else is unchanged from the
 published crate. `../README.md` describes how
 to verify that and how to drop the copy once upstream ships an equivalent fix.

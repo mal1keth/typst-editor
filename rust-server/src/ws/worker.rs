@@ -8,9 +8,14 @@
 //! Replies: LOAD → LOADED(u64 structs), or APPLIED with the error bit if the state does not
 //! decode or apply; APPLY → PHASE just before `apply_update`, then APPLIED(u8 flags, u64
 //! structs), or DROPPED if this process holds no mirror of the document; DROP → DROPPED.
+//!
+//! Test hook (debug builds only, EST-1): `YJS_TEST_APPLY_DELAY_MS` = `<ms>` or `<ms>:<min_bytes>`
+//! makes APPLY sleep that long after PHASE, inside the deadline, for updates of at least
+//! `min_bytes` bytes (0 when absent), so the kill tests have a deterministic slow apply.
 
 use std::collections::HashMap;
 use std::io::{self, BufReader, BufWriter, Write};
+use std::time::Duration;
 
 use yrs::inspect::Inspect;
 use yrs::updates::decoder::Decode;
@@ -22,6 +27,26 @@ use super::ipc::{self, Frame};
 pub const FLAG_PENDING: u8 = 1;
 /// APPLIED flag: the update did not decode or apply.
 pub const FLAG_ERROR: u8 = 2;
+
+/// The test hook's variable; the pool passes it to the apply process in debug builds only.
+pub const TEST_APPLY_DELAY_ENV: &str = "YJS_TEST_APPLY_DELAY_MS";
+
+/// The test hook's delay and the smallest update it applies to, from `get` (the environment).
+/// Compiled out of release builds: there it is always None, whatever the environment.
+fn test_apply_delay(get: impl Fn(&str) -> Option<String>) -> Option<(Duration, usize)> {
+    #[cfg(debug_assertions)]
+    {
+        let v = get(TEST_APPLY_DELAY_ENV)?;
+        let (ms, min) = v.trim().split_once(':').unwrap_or((v.trim(), "0"));
+        let ms: u64 = ms.trim().parse().ok().filter(|&ms| ms > 0)?;
+        Some((Duration::from_millis(ms), min.trim().parse().ok()?))
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        let _ = get;
+        None
+    }
+}
 
 /// Serve frames on stdin/stdout until EOF; the process exit code.
 pub fn run() -> i32 {
@@ -40,6 +65,7 @@ pub fn run() -> i32 {
 
 fn serve(input: &mut impl io::Read, output: &mut impl Write) -> io::Result<()> {
     let mut mirrors: HashMap<u64, Doc> = HashMap::new();
+    let delay = test_apply_delay(|k| std::env::var(k).ok());
     while let Some(frame) = ipc::read_frame(input)? {
         let reply = |op: u8, payload: Vec<u8>| Frame { op, job: frame.job, doc: frame.doc, payload };
         let out = match frame.op {
@@ -58,7 +84,11 @@ fn serve(input: &mut impl io::Read, output: &mut impl Write) -> io::Result<()> {
                 Some(doc) => {
                     let (flags, structs) = apply(doc, &frame.payload, || {
                         ipc::write_frame(output, &reply(ipc::OP_PHASE, Vec::new()))?;
-                        output.flush()
+                        output.flush()?;
+                        if let Some((d, _)) = delay.filter(|&(_, min)| frame.payload.len() >= min) {
+                            std::thread::sleep(d);
+                        }
+                        Ok(())
                     })?;
                     reply(ipc::OP_APPLIED, applied(flags, structs))
                 }
@@ -117,4 +147,25 @@ fn apply(doc: &Doc, update: &[u8], phase: impl FnOnce() -> io::Result<()>) -> io
     // The commit (cleanup merges, the costly part of some frames) runs at drop, inside the deadline.
     drop(txn);
     Ok((flags, doc.transact().total_blocks()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // EST-1: the apply-delay hook exists only in debug builds; release builds ignore the variable.
+    #[test]
+    fn the_apply_delay_hook_is_debug_only() {
+        let get = |v: &'static str| move |k: &str| (k == TEST_APPLY_DELAY_ENV).then(|| v.to_string());
+        let want = |d: Option<(Duration, usize)>| if cfg!(debug_assertions) { d } else { None };
+        assert_eq!(test_apply_delay(get("2000")), want(Some((Duration::from_millis(2000), 0))));
+        assert_eq!(test_apply_delay(get(" 2000:100000 ")), want(Some((Duration::from_millis(2000), 100_000))));
+        assert_eq!(test_apply_delay(get("0")), None);
+        assert_eq!(test_apply_delay(get("x")), None);
+        assert_eq!(test_apply_delay(|_| None), None);
+        // The gate is a cfg in the source, not a runtime check.
+        let src = include_str!("worker.rs");
+        let body = &src[src.find("fn test_apply_delay(").unwrap()..src.find("/// Serve frames").unwrap()];
+        assert!(body.contains("#[cfg(debug_assertions)]") && body.contains("#[cfg(not(debug_assertions))]"));
+    }
 }

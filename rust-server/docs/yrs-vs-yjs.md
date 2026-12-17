@@ -91,6 +91,122 @@ Machine load was 6-11 on 8 cores, so timing differences under about 10% are nois
   including the edit-trace and compatibility data-set tests, and 34 doctests. The patch adds tests and
   fails none.
 
+## The yrs patch for block-list splits: before and after
+
+A third patch to the vendored yrs makes the per-client block list a chunked list (up to 1,024 blocks per
+chunk), so a split or a squash no longer moves every later block. It fixes the cost of many splits in one
+transaction, such as an honest replace-all. The root cause, the design and the costs are in
+`rust-server/docs/yrs-block-list.md`; the patch itself is `rust-server/vendor/yrs-chunked-block-list.patch`.
+"Before" here is yrs with the first two patches; "after" adds this one.
+
+Same harness and fixtures as above, Yjs 13.6.29, release builds, Apple M1 Pro (8 cores). The 1-minute
+machine load during the runs was 3.8-4.1 (typing), 3.4-3.8 (load), 3.2-4.2 (attacks); the calibration rows
+below ran at 3.6-7.0 (median 5.3). Other sessions were running, so differences under about 10% are noise.
+
+| Measure | Yjs | yrs before | yrs after | before ÷ after |
+|---|---:|---:|---:|---:|
+| typing p50 per update | 2.92 us | 0.88 us | 0.88 us | 1.00 |
+| typing p99 | 74.75 us | 33.83 us | 5.25 us | 6.44 |
+| typing max | 4,514 us | 414.75 us | 14.54 us | 28.52 |
+| typing total (5,000 keystrokes) | 30.93 ms | 9.49 ms | 4.84 ms | 1.96 |
+| load of the 500k-struct doc (median of 7) | 862.87 ms | 364.36 ms | 281.02 ms | 1.30 |
+| encode full update | 93.95 ms | 15.41 ms | 16.00 ms | 0.96 |
+| **merge pairs, one fresh frame of 150k items**, apply | 1,831.0 ms | 1,337.3 ms | **47.7 ms** | **28.01** |
+| **merge groups 75k + tail 150k, then one delete range**, apply | 11,507.3 ms | 7,974.7 ms | **35.6 ms** | **223.84** |
+| **in-frame delete splits, N=50k**, apply | 609.0 ms | 669.6 ms | **39.4 ms** | **16.98** |
+| delete splits, 500k ranges, apply | 943.1 ms | 286.5 ms | 233.1 ms | 1.23 |
+| wide delete over 500k unmergeable items, apply | 85.9 ms | 36.1 ms | 45.9 ms | 0.79 |
+| wide delete over 3M unmergeable items, apply | 591.3 ms | 206.7 ms | 228.7 ms | 0.90 |
+| merge-back of split pieces, m=150k, apply | 3,928.1 ms | 52.8 ms | 49.6 ms | 1.06 |
+| doc RSS (500k-struct doc loaded) | 260.9 MiB | 145.8 MiB | 131.1 MiB | 1.11 |
+| doc heap | 110.7 MiB | 98.1 MiB | 91.6 MiB | 1.07 |
+
+Honest calibration rows (apply ms, median of 3 fresh processes):
+
+| Measure | yrs before | yrs after | before ÷ after |
+|---|---:|---:|---:|
+| **replace-all 9,000 on a 30k-edit doc** | 215.48 | **12.59** | **17.12** |
+| replace-all 10,000 | 115.33 | 13.77 | 8.38 |
+| replace-all 1,000 | 13.85 | 1.40 | 9.89 |
+| undo select-all, 50k-edit doc | 97.43 | 35.78 | 2.72 |
+| undo select-all, 10k-edit doc | 9.74 | 7.04 | 1.38 |
+| select-all delete, 330k-struct doc | 1,338.80 | 53.04 | 25.24 |
+| select-all delete, 100k-struct doc | 132.86 | 14.42 | 9.21 |
+| restore (replaceText) | 9.46 | 2.98 | 3.17 |
+| 240k-char doc, deletes batch 1 / 2 / 3 | 19.00 / 20.44 / 21.30 | 18.02 / 18.16 / 18.37 | 1.05 / 1.13 / 1.16 |
+
+- **Honest replace-all gains.** Replace-all 9,000 on a 30k-edit doc goes from 215 to 12.6 ms (17x) and
+  replace-all 10,000 from 115 to 13.8 ms (8.4x). Yjs takes 1,024 ms on the 9,000 case. Before the patch
+  the time grew 4x per doubling of the number of splits; after it, 2x.
+- **Merge attacks.** The shapes that were quadratic in the block list fall by 17x to 224x (table above); the
+  merge groups 100k + tail 400k then 100k exact ranges case goes from 26,546 to 68 ms. The other attack rows
+  (two-frame siblings, chain-in-gap, rightOrigin null, the 100-frame sibling series) are unchanged within
+  1-4%.
+- **Residual slowdowns.** Wide deletes over 500k, 1.5M and 3M unmergeable items are 8-10% slower in the
+  calibration run (33.6 to 36.5, 101 to 110, 201 to 223 ms), and 1M one-character ContentDeleted is 9%
+  slower (200 to 219 ms). The default table's fresh-process run showed 36.1 to 45.9 ms for 500k, noisier.
+  The cause is loops outside the list type that walk it by index through the lookup hint; see section 9 of
+  `yrs-block-list.md`.
+- **Memory.** Live heap holding the 500k-struct doc fell from 98.1 to 91.6 MiB and RSS from 145.8 to
+  131.1 MiB (the old `Vec` growth slack goes away). Each client's list struct grows from 24 to 88 bytes,
+  plus 36 bytes per chunk of up to 1,024 blocks. Peak RSS of the attack runs is lower or within 1%. Not
+  yet measured on Linux.
+- **Tests and byte identity.** Frozen checks pinned on the unpatched code (a model test, a sequential
+  test, four document-level shapes with pinned v1 and v2 hashes) pass unchanged on the patch. All 56
+  benchmark fixtures end in identical v1 and v2 full-state encodings, state vectors and text. yrs's full
+  upstream suite with all three patches: 439 unit tests passed, 1 ignored (upstream's own), 34 doctests;
+  the patch adds 15 tests and fails none.
+
+## The yrs patch for string split offsets: before and after
+
+A fourth patch to the vendored yrs finds the cut of a string block from the item's stored UTF-16 length: in
+O(1) for an ASCII block, and otherwise by walking from the nearer end. It fixes the cost of many cuts of one
+long block taken from the end towards the start, such as a replace-all written last to first by another
+client. The root cause, the design and the tests are in `rust-server/docs/yrs-split-offset.md`; the patch
+itself is `rust-server/vendor/yrs-split-offset.patch`. "Before" here is yrs with the first three patches;
+"after" adds this one.
+
+Conditions: Yjs 13.6.29, release builds, Apple M1 Pro (8 cores). Timing runs held the machine-wide lock
+exclusively. Paste-replace rows: median of 3 in one process, machine load 3.3-9.3 at the start; the full
+table ran at load 2.3-3.3 and the calibration rows at 1.5-2.9. Differences under about 10% are noise.
+
+Paste replace (a fresh document holds one block of about 1 MB; another client replaces the first k "foo"
+with "barbaz" in one transaction), apply ms:
+
+| text | order | k | Yjs | yrs before | yrs after | before ÷ after |
+|---|---|---:|---:|---:|---:|---:|
+| ASCII | descending | 1,000 | 6.36 | 64.49 | 1.91 | 34 |
+| ASCII | descending | 5,000 | 21.07 | 1,614.96 | 5.16 | 313 |
+| ASCII | descending | 10,000 | 40.12 | 6,430.02 | **10.34** | **622** |
+| ASCII | ascending | 1,000 | 6.57 | 0.98 | 1.01 | 0.97 |
+| ASCII | ascending | 5,000 | 19.08 | 4.99 | 3.64 | 1.37 |
+| ASCII | ascending | 10,000 | 34.20 | 10.29 | 7.52 | 1.37 |
+| mixed | descending | 1,000 | 6.47 | 57.72 | 1.17 | 49 |
+| mixed | descending | 5,000 | 20.56 | 1,423.61 | 6.28 | 227 |
+| mixed | descending | 10,000 | 40.21 | 5,637.78 | **11.56** | **488** |
+| mixed | ascending | 1,000 | 6.51 | 0.93 | 0.83 | 1.12 |
+| mixed | ascending | 5,000 | 18.97 | 4.74 | 4.26 | 1.11 |
+| mixed | ascending | 10,000 | 33.97 | 9.78 | 8.73 | 1.12 |
+
+"Mixed" has 2-, 3- and 4-byte characters. Before, the descending time grows about 4x per doubling of k;
+after, about 2x, within 1.4x of ascending. All runs of a row end in the same text hash, and yrs before and
+after give identical v1 state hashes.
+
+Regression check. Full table (default fixtures), before to after: typing p50 0.88 to 0.88 us, p99 5.54 to
+5.54 us, max 59.3 to 14.6 us (the maximum of 4,735 samples, noisy); load 290.5 to 282.3 ms; encode full
+update 16.04 to 15.66 ms; merge pairs 150k 48.1 to 48.2 ms; merge groups 75k + 150k 34.3 to 34.4 ms;
+in-frame delete splits 50k 36.5 to 37.2 ms; delete splits 500k 229.2 to 228.6 ms; wide delete 500k 36.5 to
+36.3 ms; wide delete 3M 226.0 to 223.8 ms; merge-back m=150k 49.3 to 48.8 ms. Doc RSS (131.0 MiB) and heap
+(91.6 MiB) are identical. Every before ÷ after ratio is 0.98-1.03 except typing max. Text hashes: no
+mismatches.
+
+Calibration rows (apply ms, median of 3 fresh processes): 47 of 48 are within 0.98-1.06 or faster, with
+identical text hashes. Notable: descending origin splits n=50k (the "not estimated" attack) 3,323.76 to 26.65
+(125x); replace-all 10,000 13.28 to 10.91; replace-all 1,000 1.35 to 1.13; honest replace-all 9,000 on a
+30k-edit doc 11.19 to 10.22; paste 2 MB 0.72 to 0.59; offline 10,000 edits 1.65 to 1.49. Unchanged: undo
+select-all 50k 32.45 to 32.56; select-all delete 330k 50.95 to 50.95; wide delete 3M 216.21 to 216.31;
+two-frame siblings 20k 25,172.82 to 25,113.76.
+
 ## Method
 
 - **Same bytes in both.** `apps/server/scripts/crdt-bench/fixtures.ts` generates every input once,

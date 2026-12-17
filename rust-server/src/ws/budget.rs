@@ -4,8 +4,14 @@
 //! function. The clock is injected (`Budgets::with_clock`, milliseconds since an arbitrary origin) in place of
 //! the TS functions' `now` parameters, so unit tests are deterministic. The default numbers come from
 //! `Limits` (copied from AB:34-47, see limits.rs).
+//!
+//! D-086 (replaces D-077): identities are per link (authorize.rs). A write link's identity
+//! `links:<minter>:<linkId>` has a parent `links:<minter>` ([parent]) that is charged everything its
+//! links are, with [MINTER_FACTOR] × the identity capacity and refill, and records their kills with a
+//! threshold of [MINTER_KILLS_FACTOR] × `kills_to_cooldown`; its debt or cooldown refuses all the
+//! minter's links. Spend records (N9, D-083.5) coalesce into [SPEND_SLOT_MS] slots per identity.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 
@@ -135,14 +141,31 @@ struct ProcessBucket {
 
 const SWEEP_EVERY_MS: f64 = 60_000.0; // AB:68
 
+/// D-083.5: one identity's charges within this many ms share one spend record.
+const SPEND_SLOT_MS: f64 = 100.0;
+
+/// D-086.2: a minter's parent bucket has this many times an identity's capacity and refill.
+const MINTER_FACTOR: f64 = 4.0;
+
+/// D-086.2: a minter's parent cools down after this many times `kills_to_cooldown` kills.
+const MINTER_KILLS_FACTOR: usize = 4;
+
+/// D-086: the parent of a write link's identity `links:<minter>:<linkId>` is `links:<minter>`; no
+/// other identity (users, `read:` identities, a bare `links:<minter>`) has one.
+fn parent(id: &str) -> Option<String> {
+    let (minter, _link) = id.strip_prefix("links:")?.rsplit_once(':')?;
+    Some(format!("links:{minter}"))
+}
+
 #[derive(Debug)]
 struct State {
     p: Params,
     sessions: HashMap<String, Bucket>,
     identities: HashMap<String, Bucket>,
     process: ProcessBucket,
-    /// Each identity's charges (time, ms) within `spend_window` (AB:62).
-    spends: HashMap<String, Vec<(f64, f64)>>,
+    /// Each identity's charges within `spend_window` (AB:62), coalesced into `SPEND_SLOT_MS` slots
+    /// of (slot start, ms) (N9, D-083.5).
+    spends: HashMap<String, VecDeque<(f64, f64)>>,
     /// Each identity's recent kill times (AB:64).
     kills: HashMap<String, Vec<f64>>,
     /// When each identity's cooldown ends (AB:66).
@@ -208,16 +231,24 @@ impl State {
         }
     }
 
-    /// AB:137-141.
+    /// AB:137-141, coalesced (N9, D-083.5): a charge within `SPEND_SLOT_MS` of the newest slot's
+    /// start adds to it, so an identity holds at most window / slot + 1 records.
     fn note_spend(&mut self, identity: &str, ms: f64, now: f64) {
-        self.spends.entry(identity.to_string()).or_default().push((now, ms));
+        let list = self.spends.entry(identity.to_string()).or_default();
+        match list.back_mut() {
+            Some(slot) if now - slot.0 < SPEND_SLOT_MS => slot.1 += ms,
+            _ => list.push_back((now, ms)),
+        }
     }
 
-    /// AB:144-156: an identity's total charges within the spend window (dropping older ones).
+    /// AB:144-156: an identity's total charges within the spend window (dropping older slots; a
+    /// slot leaves the window by its start, so the sum moves by at most `SPEND_SLOT_MS` at the edge).
     fn recent_spend(&mut self, identity: &str, now: f64) -> f64 {
         let Some(list) = self.spends.get_mut(identity) else { return 0.0 };
         let w = self.p.spend_window;
-        list.retain(|(t, _)| now - t < w);
+        while list.front().is_some_and(|(t, _)| now - t >= w) {
+            list.pop_front();
+        }
         if list.is_empty() {
             self.spends.remove(identity);
             return 0.0;
@@ -255,12 +286,47 @@ impl State {
         }
     }
 
-    /// AB:236-240.
+    /// Spend `ms` from `identity`'s bucket and from its parent's (D-086.2: 4 × the capacity and
+    /// refill). True when either went below zero.
+    fn spend_identity(&mut self, identity: &str, ms: f64, now: f64) -> bool {
+        let p = self.p;
+        let over = spend(&mut self.identities, identity, p.identity_capacity, p.identity_refill, ms, now);
+        let parent_over = match parent(identity) {
+            Some(parent) => spend(
+                &mut self.identities,
+                &parent,
+                p.identity_capacity * MINTER_FACTOR,
+                p.identity_refill * MINTER_FACTOR,
+                ms,
+                now,
+            ),
+            None => false,
+        };
+        over || parent_over
+    }
+
+    /// AB:236-240; the parent pays the identity's capacity too (D-086.2).
     fn charge_full_capacity(&mut self, sid: &str, identity: &str, now: f64) {
         self.sweep(now);
         let p = self.p;
         spend(&mut self.sessions, sid, p.session_capacity, p.session_refill, p.session_capacity, now);
-        spend(&mut self.identities, identity, p.identity_capacity, p.identity_refill, p.identity_capacity, now);
+        self.spend_identity(identity, p.identity_capacity, now);
+    }
+
+    /// Record a kill of `identity` and start its cooldown once `threshold` kills fall in the
+    /// window (AB:185-195). True when it did.
+    fn record_kill(&mut self, identity: &str, threshold: usize, now: f64) -> bool {
+        let kw = self.p.kill_window;
+        let mut recent: Vec<f64> = self.kills.remove(identity).unwrap_or_default();
+        recent.retain(|t| now - t < kw);
+        recent.push(now);
+        let n = recent.len();
+        self.kills.insert(identity.to_string(), recent);
+        if n >= threshold {
+            self.cooldowns.insert(identity.to_string(), now + self.p.cooldown);
+            return true;
+        }
+        false
     }
 
     /// The strike a budget close of this session counts (AB:222-225, 257-260).
@@ -290,6 +356,13 @@ impl State {
             || self.overloaded_for(identity, now)
         {
             return Err(BudgetRefusal::SlowDown);
+        }
+        // D-086.2: the minter's parent in debt or cooldown refuses all of its links.
+        if let Some(parent) = parent(identity) {
+            let (cap, refill) = (p.identity_capacity * MINTER_FACTOR, p.identity_refill * MINTER_FACTOR);
+            if refilled(&self.identities, &parent, cap, refill, now) < 0.0 || self.in_cooldown(&parent, now) {
+                return Err(BudgetRefusal::SlowDown);
+            }
         }
         Ok(())
     }
@@ -403,7 +476,7 @@ impl Budgets {
         st.sweep(now);
         let p = st.p;
         let s_over = spend(&mut st.sessions, sid, p.session_capacity, p.session_refill, ms, now);
-        let i_over = spend(&mut st.identities, identity, p.identity_capacity, p.identity_refill, ms, now);
+        let i_over = st.spend_identity(identity, ms, now);
         st.charge_process(process_ms, now);
         st.note_spend(identity, process_ms, now);
         if s_over {
@@ -423,26 +496,22 @@ impl Budgets {
         st.sweep(now);
         st.charge_process(ms, now);
         let Some(identity) = identity else { return };
-        let p = st.p;
-        spend(&mut st.identities, identity, p.identity_capacity, p.identity_refill, ms, now);
+        st.spend_identity(identity, ms, now);
         st.note_spend(identity, ms, now);
     }
 
     /// A frame of this session got its apply process killed (AB:185-195 `noteKill`): the first kill in the
     /// window charges the session and identity a full capacity each (SlowDown); the
-    /// `kills_to_cooldown`-th starts the cooldown (Stop).
+    /// `kills_to_cooldown`-th starts the cooldown (Stop). D-086.2: the kill is recorded on the
+    /// identity's parent too, whose cooldown starts at `MINTER_KILLS_FACTOR` × `kills_to_cooldown`;
+    /// Stop when either cooled down.
     pub fn note_kill(&self, sid: &str, identity: &str) -> BudgetRefusal {
         let now = (self.clock)();
         let mut st = self.lock();
-        let kw = st.p.kill_window;
-        let mut recent: Vec<f64> = st.kills.remove(identity).unwrap_or_default();
-        recent.retain(|t| now - t < kw);
-        recent.push(now);
-        let n = recent.len();
-        st.kills.insert(identity.to_string(), recent);
-        if n >= st.p.kills_to_cooldown {
-            let until = now + st.p.cooldown;
-            st.cooldowns.insert(identity.to_string(), until);
+        let k = st.p.kills_to_cooldown;
+        let own = st.record_kill(identity, k, now);
+        let minter = parent(identity).is_some_and(|parent| st.record_kill(&parent, k * MINTER_KILLS_FACTOR, now));
+        if own || minter {
             return BudgetRefusal::Stop;
         }
         st.charge_full_capacity(sid, identity, now);
@@ -465,6 +534,12 @@ impl Budgets {
     pub fn sizes(&self) -> (usize, usize) {
         let st = self.lock();
         (st.sessions.len(), st.identities.len())
+    }
+
+    /// N9: how many spend records `id` holds.
+    #[cfg(test)]
+    fn spend_entries(&self, id: &str) -> usize {
+        self.lock().spends.get(id).map_or(0, VecDeque::len)
     }
 }
 
@@ -731,6 +806,102 @@ mod tests {
         assert_eq!(b.charge("s2", "u2", 1.0), Ok(()));
         assert_eq!(b.sizes(), (1, 1));
         assert!(b.admit_connect("u").is_ok());
+    }
+
+    // N9 (D-083.5): spend records coalesce into 100 ms slots per identity; the sum is unchanged.
+    #[test]
+    fn spends_coalesce_per_slot() {
+        let (t, b) = make(|l| l.process_capacity_ms = 1e12);
+        // 10,000 charges in 1 s of the clock: ten per millisecond.
+        for _ in 0..1_000 {
+            for _ in 0..10 {
+                b.charge_rebuild(Some("u"), 0.5);
+            }
+            advance(&t, 1);
+        }
+        assert!(b.spend_entries("u") <= 11, "{} entries", b.spend_entries("u"));
+        let now = t.load(Ordering::SeqCst) as f64;
+        assert_eq!(b.lock().recent_spend("u", now), 5_000.0);
+        advance(&t, 10_000);
+        let now = t.load(Ordering::SeqCst) as f64;
+        assert_eq!(b.lock().recent_spend("u", now), 0.0);
+        assert_eq!(b.spend_entries("u"), 0);
+    }
+
+    // D-086.1: one link's strikes cool that link only; the minter's other links and own account
+    // stay admitted, and one link alone never cools its parent.
+    #[test]
+    fn links_strikes_cool_one_link_only() {
+        let (_t, b) = make(|_| {});
+        assert_eq!(b.note_kill("s1", "links:owner:l1"), BudgetRefusal::SlowDown);
+        assert_eq!(b.note_kill("s2", "links:owner:l1"), BudgetRefusal::Stop);
+        assert!(b.in_cooldown("links:owner:l1"));
+        assert_eq!(b.admit_connect("links:owner:l1"), Err(BudgetRefusal::SlowDown), "holders of one link share it");
+        assert_eq!(b.admit_connect("links:owner:l2"), Ok(()));
+        assert_eq!(b.admit_frame("s3", "links:owner:l2"), Ok(()));
+        assert!(!b.in_cooldown("links:owner"));
+        assert_eq!(b.admit_connect("user:owner"), Ok(()));
+    }
+
+    // D-086.2: kills of a minter's links count on its parent, which cools at 4 × 2 = 8: then every
+    // link of that minter is refused, another minter's are not.
+    #[test]
+    fn minter_cap_cools_every_link() {
+        let (_t, b) = make(|_| {});
+        for l in ["l1", "l2", "l3", "l4"] {
+            let id = format!("links:m:{l}");
+            assert_eq!(b.note_kill("s", &id), BudgetRefusal::SlowDown, "{l}");
+            assert_eq!(b.note_kill("s", &id), BudgetRefusal::Stop, "{l}");
+        }
+        assert!(b.in_cooldown("links:m"));
+        assert_eq!(b.admit_connect("links:m:l5"), Err(BudgetRefusal::SlowDown));
+        assert_eq!(b.admit_frame("s5", "links:m:l5"), Err(BudgetRefusal::SlowDown));
+        assert_eq!(b.admit_connect("links:other:l6"), Ok(()));
+        assert_eq!(b.admit_connect("user:m"), Ok(()));
+    }
+
+    // D-086.2: the parent bucket is 4 × the identity's: one link overdrawn leaves the others
+    // admitted; four links' worth refuses a fifth.
+    #[test]
+    fn minter_bucket_is_4x() {
+        let (_t, b) = make(|l| {
+            l.identity_capacity_ms = 10.0;
+            l.identity_refill_ms = 0.0;
+        });
+        assert_eq!(b.charge("s1", "links:m:l1", 11.0), Err(BudgetRefusal::SlowDown));
+        assert_eq!(b.admit_connect("links:m:l1"), Err(BudgetRefusal::SlowDown));
+        assert_eq!(b.admit_connect("links:m:l2"), Ok(()));
+        for (n, l) in ["l2", "l3", "l4"].iter().enumerate() {
+            assert_eq!(b.admit_connect(&format!("links:m:{l}")), Ok(()), "{l}");
+            let r = b.charge(&format!("s{n}"), &format!("links:m:{l}"), 10.0);
+            assert_eq!(r.is_err(), *l == "l4", "{l}: only the charge that overdraws the parent is refused");
+        }
+        assert_eq!(b.admit_connect("links:m:l5"), Err(BudgetRefusal::SlowDown));
+        assert_eq!(b.admit_connect("links:other:l1"), Ok(()));
+        assert_eq!(b.admit_connect("user:m"), Ok(()));
+    }
+
+    // D-086.3: users, `read:` identities and a bare `links:<minter>` have no parent; a read
+    // identity's kills and debt touch nobody else.
+    #[test]
+    fn read_identities_have_no_parent() {
+        assert_eq!(parent("links:m:l1").as_deref(), Some("links:m"));
+        for id in ["read:link:l1", "read:user:u", "user:u", "links:m", "anything"] {
+            assert_eq!(parent(id), None, "{id}");
+        }
+        let (_t, b) = make(|l| {
+            l.identity_capacity_ms = 10.0;
+            l.identity_refill_ms = 0.0;
+        });
+        assert_eq!(b.note_kill("s", "read:link:l1"), BudgetRefusal::SlowDown);
+        assert_eq!(b.note_kill("s", "read:link:l1"), BudgetRefusal::Stop);
+        assert_eq!(b.charge("s", "read:user:u", 20.0), Err(BudgetRefusal::SlowDown));
+        assert_eq!(b.admit_connect("read:link:l1"), Err(BudgetRefusal::SlowDown));
+        assert_eq!(b.admit_connect("read:user:u"), Err(BudgetRefusal::SlowDown));
+        for other in ["user:u", "read:link:l2", "links:m:l1", "links:m"] {
+            assert_eq!(b.admit_connect(other), Ok(()), "{other}");
+        }
+        assert_eq!(b.sizes().1, 2, "no parent bucket was made");
     }
 
     // RF-01 (D-078.2): the awareness byte bucket.

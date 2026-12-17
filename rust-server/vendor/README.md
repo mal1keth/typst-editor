@@ -35,6 +35,52 @@
     that refers to missing data leaves nothing behind.
   Tests are in `src/inspect.rs`. Apply both in order with `git apply yrs-split-smaller-side.patch`
   then `git apply yrs-inspect.patch` inside the pristine crate.
+- **Third patch: chunked block list**, `yrs-chunked-block-list.patch`. It touches `src/block_store.rs`, `src/block_store_tests.rs` (new),
+  `src/lib.rs` and `src/store.rs`.
+  - **Why:** a profile of replace-all 9,000 on a 30k-edit document (213-224 ms) put 94% of the samples in
+    `memmove`, from `BlockStore::split_block` (49.5%) and `Store::materialize` (49.1%): every split
+    inserts into one `Vec` per client and moves every later block, so k splits on n blocks cost O(k n).
+  - **Design:** `ClientBlockList` (`src/block_store.rs`) stores the blocks in chunks of at most 1,024
+    (8 under `cfg(test)`), with prefix counts, each chunk's first clock and a lookup hint. An insert or a
+    removal moves at most one chunk plus a prefix update, wherever it happens. The API and the block
+    sequence are unchanged; two encode loops in `src/store.rs` iterate instead of indexing. Details in
+    `rust-server/docs/yrs-block-list.md`.
+  - **Byte-identity proof:** the frozen checks in `src/block_store_tests.rs` (a model test of every list
+    operation, a 5,000-block sequential test, four document-level shapes with pinned v1 and v2 state
+    hashes) were written and pinned on the unpatched code and run unchanged on the patch. The 56 benchmark
+    fixtures end in identical v1 and v2 full-state encodings, state vectors and text before and after.
+  - **Tests:** yrs's upstream suite at `1c77e8b` with all three patches: 439 unit tests passed, 1 ignored
+    (upstream's own `#[ignore]`), 34 doctests. With the first two patches it is 424 + 1 ignored + 34, so
+    the patch adds 15 tests and fails none. The suite also passes with the test chunk size set to the
+    production 1,024. The chunk tests pass under Miri.
+  - **Apply:** after the two others, `git apply yrs-chunked-block-list.patch` inside the crate; for
+    upstream, `git apply --directory=yrs yrs-chunked-block-list.patch` in a y-crdt checkout.
+  - **Standalone:** it touches `src/block_store.rs`, `src/block_store_tests.rs` (new), `src/lib.rs` and
+    `src/store.rs`, and `git apply --check` succeeds both on the crate with the other two patches and on
+    the pristine commit `1c77e8b` alone.
+- **Fourth patch: split offsets**, `yrs-split-offset.patch`. It touches `src/block.rs`, `src/lib.rs` and
+  `src/split_offset_tests.rs` (new).
+  - **Why:** a profile of a paste replace (one ~1 MB ASCII string block; another client replaces the first
+    10,000 "foo" with "barbaz" in one transaction, last to first; 6.4-6.6 s per apply) put 99.9% of the 11,448
+    samples inside `apply_update` in `split_str`, which converts a UTF-16 offset to a byte offset by walking
+    the string from its start. 11,427 samples came through `ItemContent::splice` from `Item::split_off`,
+    `Store::materialize` and `Update::integrate`. k cuts of one block cost O(k L).
+  - **Design:** `Item::split_off` and `Item::trim` pass the item's `len` (its string's UTF-16 length) to a new
+    `ItemContent::splice_item`, which calls `split_str_utf16`. If the string's byte length equals that
+    length, every character is ASCII and the cut is at the byte `offset`, in O(1). Otherwise the walk starts at
+    the nearer end, so it covers at most min(p, L - p) units and never more than the bytes the smaller-side copy
+    already copies. `ItemContent::splice` keeps its signature. Details in `rust-server/docs/yrs-split-offset.md`.
+  - **Byte-identity proof:** the frozen checks in `src/split_offset_tests.rs` were written and pinned on the
+    unpatched code and run unchanged on the patch. All 68 benchmark fixtures end in identical v1 and v2
+    full-state encodings, state vectors and text before and after.
+  - **Tests:** yrs's upstream suite at `1c77e8b` with all four patches: 451 unit tests passed, 1 ignored
+    (upstream's own `#[ignore]`), 34 doctests. With the first three patches it is 439 + 1 ignored + 34, so
+    the patch adds 12 tests (8 frozen, 4 in `src/block.rs`) and fails none.
+  - **Apply:** after the other three, `git apply yrs-split-offset.patch` inside the crate; for upstream,
+    `git apply --directory=yrs yrs-split-offset.patch` in a y-crdt checkout.
+  - **Standalone:** it does not apply on its own. `git apply --check` on the pristine crate plus only
+    `yrs-split-smaller-side.patch` fails in `src/lib.rs` (hunk at line 650: it needs the context the third
+    patch adds there); the `src/block.rs` part applies. It applies on the crate with all three other patches.
 - **Tests:** `cargo test --release --manifest-path rust-server/vendor/yrs/Cargo.toml --lib --
   --skip compatibility_tests --skip edit_traces_tests` (the skipped tests read data files that
   the crates.io package does not ship).

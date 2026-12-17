@@ -1,0 +1,32 @@
+//! RF2-02: access (N3, N6; D-086)
+
+use super::rf_helpers::*;
+use super::*;
+use crate::ws::protocol::SLOW_DOWN;
+
+/// N6, D-086.3: a read socket is gated at connect on its own `read:` identity: a read link in
+/// debt is refused before any sync.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rf2_read_link_in_debt_is_refused_at_connect() {
+    let w = real_with(100, "identity_capacity_ms=1,identity_refill_ms=0").await;
+    assert_eq!(w.collab.budgets().charge("sid", "read:link:l1", 10.0), Err(BudgetRefusal::SlowDown));
+    let mut r = w.open_as("main.typ", "v=2&session=readerAAAA1&shareToken=rl", None).await;
+    assert_eq!(next_json(&mut r, "sync").await, Err((CLOSE_TRY_AGAIN, SLOW_DOWN.to_owned())));
+    // A write link of the same project has its own identity and connects.
+    let mut wl = w.open_as("main.typ", "v=2&session=holderAAAA1&shareToken=wl", None).await;
+    next_json(&mut wl, "sync").await.expect("the write link is not the read link's debt");
+}
+
+/// Phase C's K3 under D-086.3: a user in cooldown still reads, because its read socket is
+/// `read:user:<id>`, not the writer identity in cooldown.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rf2_read_socket_of_a_user_in_cooldown_connects() {
+    let w = real(100).await;
+    for _ in 0..2 {
+        w.collab.budgets().note_kill("sid", "user:reader");
+    }
+    assert!(w.collab.budgets().in_cooldown("user:reader"));
+    let mut r = w.open_as("main.typ", "v=2&session=readerAAAA2", Some("reader")).await;
+    let sync = next_json(&mut r, "sync").await.expect("the reader in cooldown still syncs");
+    assert_eq!(sync["readOnly"], true);
+}
