@@ -3185,6 +3185,43 @@
    ],
    "acceptance": "bash .swarm/cargo.sh both && cd tests/parity && PARITY_TARGET=node pnpm exec vitest run test/serving/static-cache.test.ts && PARITY_TARGET=rust pnpm exec vitest run test/serving/ test/harness/ && pnpm --filter @typst-editor/parity type-check && pnpm --filter @typst-editor/parity lint",
    "spec": "See .swarm/specs/R-17d.md"
+  },
+  {
+   "id": "CB-1",
+   "title": "CRDT bench: Yjs side (shapes, fixtures, Yjs runner, orchestrator)",
+   "kind": "bench",
+   "tier": "std",
+   "risk": "normal",
+   "owns": [
+    "apps/server/scripts/crdt-bench/"
+   ],
+   "reads": [
+    "perf/phase-c:apps/server/scripts/measure-apply-cost.ts (via git show)",
+    "bench/lib/server.mjs (how the Node server is started)",
+    "apps/server/package.json"
+   ],
+   "decisions": [],
+   "depends_on": [],
+   "acceptance": "cd apps/server && node --import tsx scripts/crdt-bench/run.ts --fix $TMPDIR/crdt-bench-cb1 --timeout 120 && pnpm --filter @typst-editor/server lint",
+   "spec": "See .swarm/specs/CB-shared.md and .swarm/specs/CB-1.md"
+  },
+  {
+   "id": "CB-2",
+   "title": "CRDT bench: yrs runner (rust-server/examples/crdt_bench.rs)",
+   "kind": "bench",
+   "tier": "std",
+   "risk": "normal",
+   "owns": [
+    "rust-server/examples/crdt_bench.rs"
+   ],
+   "reads": [
+    "rust-server/Cargo.toml",
+    "rust-server/src/ws/ (how the server uses yrs, if present)"
+   ],
+   "decisions": [],
+   "depends_on": [],
+   "acceptance": "bash .swarm/cargo.sh build --release --example crdt_bench && bash .swarm/cargo.sh test --example crdt_bench && bash .swarm/cargo.sh clippy --example crdt_bench -- -D warnings",
+   "spec": "See .swarm/specs/CB-shared.md and .swarm/specs/CB-2.md"
   }
  ]
 }
