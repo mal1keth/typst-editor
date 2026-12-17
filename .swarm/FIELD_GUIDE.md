@@ -50,3 +50,4 @@
 - tests/parity/test/ws/reconnect.test.ts takes ~3 min on Node; run WS parity files in the background.
 - cargo.sh output is buffered and long: redirect to a log file and grep it; run in the background if it may exceed ~2 min.
 - ws/persist.rs `run()` already calls thumbnails.notify_project_changed after a write: callers (the doc actor) must not notify again.
+- yrs gotchas: get_or_insert_text() while a read txn is open on the same doc deadlocks (take the TextRef first); Update::state_vector() only covers clients starting at clock 0 (use state_vector_lower() for starts).
