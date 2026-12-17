@@ -133,7 +133,8 @@ describe.skipIf(RUST_ONLY)("live text (Rust only: Node reads the disk)", () => {
     const res = await request(server, "PUT", `/api/projects/${p}/files/main.typ`, { cookie, json: { content: "replaced" } });
     expect(res.status).toBe(200);
     expect(disk(p)).toBe("replaced");
-    const diffs = historyDiffs(p, "file_edit").concat(historyDiffs(p, "manual_save"));
+    // A PUT records source "edit" on both servers ("file_edit" and "manual_save" are no source).
+    const diffs = historyDiffs(p, "edit");
     expect(diffs.join("\n")).toContain("LIVE base");
   });
 });

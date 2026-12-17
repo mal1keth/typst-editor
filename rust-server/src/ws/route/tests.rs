@@ -577,3 +577,15 @@ async fn the_http_facing_calls_reach_the_right_documents() {
     let mut again = w.open("main.typ", V2, Some("owner")).await;
     assert_eq!(again.text().await, r#"{"type":"sync","gen":5}"#);
 }
+
+/// UNIT_ONLY ws-integration:228: MAX_WS_MESSAGE_BYTES is 8 MiB, and `upgrade` gives that one
+/// limit to both `max_message_size` and `max_frame_size`.
+#[test]
+fn max_message_is_8_mib() {
+    let config = crate::config::Config::from_lookup(|_| None).unwrap();
+    let limits = crate::ws::limits::Limits::from_config(&config);
+    assert_eq!(limits.max_message_bytes, 8 * 1024 * 1024);
+    let src = include_str!("../route.rs");
+    assert!(src.contains("ws.max_message_size(max).max_frame_size(max)"));
+    assert!(src.contains("let max = state.collab.limits().max_message_bytes;"));
+}

@@ -1,8 +1,10 @@
 //! A document actor's saves (plan §2.4, L2-L4): `persistDoc` (ys:430-518) through
 //! `persist::run`, `flushProjectDocs` (ys:580-595) for one document, and the history entries.
 
+use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 
+use futures_util::FutureExt;
 use tokio::sync::oneshot;
 
 use super::super::persist::{self, LockMode, PersistJob, PersistResult};
@@ -34,8 +36,12 @@ impl Actor {
         };
         let (cancel_tx, cancel_rx) = oneshot::channel::<()>();
         let deps = self.env.persist.clone();
+        let (project_id, file_path) = (job.project_id.clone(), job.file_path.clone());
+        #[cfg(test)]
+        let hook_project = project_id.clone();
         self.env.handle.spawn(async move {
-            let result = match lock {
+            let work = async move {
+                let r = match lock {
                 LockMode::HeldByCaller => persist::run(&deps, job).await,
                 LockMode::Acquire => {
                     let guard = tokio::select! {
@@ -52,6 +58,22 @@ impl Actor {
                             r
                         }
                     }
+                }
+                };
+                #[cfg(test)]
+                tests_hook::after_save(&hook_project, &r);
+                r
+            };
+            // A panic inside the save must not leave the actor waiting for it (ws-review:563,
+            // Node's "never throw" in its save timer): one log line, the document stays dirty, and
+            // the next save writes again.
+            let result = match AssertUnwindSafe(work).catch_unwind().await {
+                Ok(r) => r,
+                Err(_) => {
+                    tracing::error!(
+                        "Yjs: saving {file_path:?} in project {project_id} failed unexpectedly; the next save tries again"
+                    );
+                    PersistResult::CapCheckFailed
                 }
             };
             let _ = tx.send(DocCmd::PersistDone { job: job_id, result });
@@ -201,6 +223,34 @@ impl Actor {
             }],
             summary: summary.map(str::to_owned),
             new_group,
+        }
+    }
+}
+
+/// Test seam: a failing step after a save's write (ws-review:563's throw in the thumbnail
+/// notification), armed per project.
+#[cfg(test)]
+pub(super) mod tests_hook {
+    use std::sync::Mutex;
+
+    use super::PersistResult;
+
+    static FAIL_AFTER_WRITE: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+    /// The next written save of `project_id` panics after its write.
+    pub fn fail_after_write(project_id: &str) {
+        FAIL_AFTER_WRITE.lock().unwrap().push(project_id.to_owned());
+    }
+
+    pub fn after_save(project_id: &str, r: &PersistResult) {
+        if *r != PersistResult::Written {
+            return;
+        }
+        let mut armed = FAIL_AFTER_WRITE.lock().unwrap();
+        if let Some(i) = armed.iter().position(|p| p == project_id) {
+            armed.remove(i);
+            drop(armed);
+            panic!("injected failure after the write");
         }
     }
 }

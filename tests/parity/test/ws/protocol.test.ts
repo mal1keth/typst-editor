@@ -720,8 +720,10 @@ describe("awareness relay", () => {
     await Promise.all([nth(a, "sync"), nth(b, "sync")]);
 
     b.pause();
-    const big = Array.from({ length: 40 * 1024 }, () => 7);
-    for (let i = 0; i < 60; i++) a.send({ type: "awareness", data: big });
+    // Each frame stays under 64 KiB (about 41 KB of JSON): Rust drops larger awareness frames, an
+    // intentional difference that is not pinned (plan §1 C9, §4; D-056).
+    const big = Array.from({ length: 20 * 1024 }, () => 7);
+    for (let i = 0; i < 120; i++) a.send({ type: "awareness", data: big });
     await sleep(500);
     b.resume();
 

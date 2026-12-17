@@ -64,7 +64,6 @@ pub(crate) fn push_text(out: &mpsc::UnboundedSender<Out>, queued: &AtomicUsize, 
 
 /// S1/S2's send rule: a socket with more than `limit` bytes queued is closed 1013 instead of
 /// being sent `text`. False when it was closed.
-#[allow(dead_code)] // for the document actor's S1/S2 sends (WS-08b, wired by WS-08c)
 pub(crate) fn send_checked(out: &mpsc::UnboundedSender<Out>, queued: &AtomicUsize, text: Arc<str>, limit: u64) -> bool {
     if queued.load(Ordering::SeqCst) as u64 > limit {
         let _ = out.send(Out::Close(CLOSE_TRY_AGAIN, SEND_BUFFER_FULL.into()));
@@ -127,7 +126,6 @@ pub(crate) async fn prepare(state: &AppState, path: &str, query: Option<&str>, h
 }
 
 /// `GET /ws/yjs/{project_id}/{*rest}` (H1). Messages and frames over 8 MiB fail the read (H5).
-#[allow(dead_code)] // mounted by WS-08c
 pub(crate) async fn upgrade(
     State(state): State<AppState>,
     OriginalUri(uri): OriginalUri,
@@ -218,7 +216,8 @@ fn is_capacity_error(e: &axum::Error) -> bool {
 /// frames are read as UTF-8, as `String(event.data)` does); read-only sockets' frames are
 /// dropped (C1: not observable). A message over the limit is closed 1009 (ys:800-807, and the
 /// transport's capacity error); shutdown closes 1001. Nothing is forwarded after a close.
-async fn read_loop<S>(stream: &mut S, collab: &Collab, conn: &Conn, out: &mpsc::UnboundedSender<Out>)
+/// True when the transport failed the read for size: the stream cannot be read any more.
+async fn read_loop<S>(stream: &mut S, collab: &Collab, conn: &Conn, out: &mpsc::UnboundedSender<Out>) -> bool
 where
     S: Stream<Item = Result<Message, axum::Error>> + Unpin,
 {
@@ -235,12 +234,13 @@ where
             }
         };
         let text = match msg {
-            None => break,
+            None => return false,
             Some(Err(e)) => {
-                if is_capacity_error(&e) && !closing {
+                let too_big = is_capacity_error(&e);
+                if too_big && !closing {
                     let _ = out.send(Out::Close(CLOSE_TOO_BIG, MESSAGE_TOO_BIG.into()));
                 }
-                break;
+                return too_big;
             }
             Some(Ok(Message::Text(t))) => t.as_str().to_owned(),
             Some(Ok(Message::Binary(b))) => String::from_utf8_lossy(&b).into_owned(),
@@ -281,12 +281,18 @@ where
             let _ = tokio::time::timeout(CLOSE_LINGER, async { while stream.next().await.is_some() {} }).await;
         }
         Ok(conn) => {
-            read_loop(&mut stream, &collab, &conn, &out).await;
+            let too_big = read_loop(&mut stream, &collab, &conn, &out).await;
             let _ = conn.doc.send(DocCmd::Detach { conn_id: conn.id });
             collab.presence().leave(&conn.project_id, conn.id);
             drop(out);
             drop(conn);
             let _ = writer.await;
+            if too_big {
+                // The rest of the oversize message stays unread (the transport stopped reading):
+                // dropping the connection now would reset it before the client reads the 1009.
+                // Hold it open a while, as Node's ws keeps reading after its close (H5).
+                tokio::time::sleep(CLOSE_LINGER).await;
+            }
         }
     }
 }

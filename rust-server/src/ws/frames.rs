@@ -335,11 +335,7 @@ impl Actor {
             if j == from || self.conns[j].closed {
                 continue;
             }
-            if self.over_buffer(j) {
-                self.close(j, CLOSE_TRY_AGAIN, proto::SEND_BUFFER_FULL);
-                continue;
-            }
-            self.send(j, msg);
+            self.send_checked(j, msg);
         }
     }
 }

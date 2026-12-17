@@ -28,7 +28,6 @@ mod tests;
 
 use std::collections::VecDeque;
 use std::panic::AssertUnwindSafe;
-use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -411,17 +410,26 @@ impl Actor {
         self.conns.iter().position(|c| c.id == conn_id)
     }
 
-    /// Every outbound text goes through here (and every close through `close`), so WS-08c can
-    /// route both through the socket layer's helpers. `queued` counts bytes enqueued and not yet
-    /// written; the writer subtracts after each send.
+    /// Every outbound text goes through the socket layer's `push_text`, which counts it in
+    /// `queued` (the writer subtracts after each send); every close goes through `close`.
     fn send(&self, i: usize, msg: &Arc<str>) {
         let c = &self.conns[i];
         if c.closed {
             return;
         }
-        c.queued.fetch_add(msg.len(), Ordering::SeqCst);
-        if c.out.send(Out::Text(msg.clone())).is_err() {
-            c.queued.fetch_sub(msg.len(), Ordering::SeqCst);
+        super::route::push_text(&c.out, &c.queued, msg.clone());
+    }
+
+    /// S1/S2's rule through the socket layer's `send_checked`: a socket with more than
+    /// `sync_buffer_bytes` queued is closed 1013 instead (and marked closed).
+    fn send_checked(&mut self, i: usize, msg: &Arc<str>) {
+        let limit = self.env.limits.sync_buffer_bytes;
+        let c = &mut self.conns[i];
+        if c.closed {
+            return;
+        }
+        if !super::route::send_checked(&c.out, &c.queued, msg.clone(), limit) {
+            c.closed = true;
         }
     }
 
@@ -440,20 +448,13 @@ impl Actor {
         }
     }
 
-    fn over_buffer(&self, i: usize) -> bool {
-        self.conns[i].queued.load(Ordering::SeqCst) as u64 > self.env.limits.sync_buffer_bytes
-    }
-
     /// S1 (ys:749-770): the whole state, or 1013 for a socket that has not read what it was sent.
     fn send_sync(&mut self, i: usize) {
-        if self.over_buffer(i) {
-            return self.close(i, CLOSE_TRY_AGAIN, proto::SEND_BUFFER_FULL);
-        }
         let data = self.sync_data();
         let c = &self.conns[i];
         let saved = self.lock_saved().get(&self.key, &c.seq_key);
         let msg = proto::sync_msg(&data, &self.lineage, self.disk_hash.as_deref(), saved, c.missing, c.read_only);
-        self.send(i, &Arc::from(msg));
+        self.send_checked(i, &Arc::from(msg));
     }
 
     /// `bytes_json` of main's state, cached per version (HO:158).
