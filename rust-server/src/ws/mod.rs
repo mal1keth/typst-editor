@@ -10,6 +10,8 @@ pub mod authorize;
 pub mod budget;
 pub mod ceilings;
 pub mod cost;
+// SWARM-PATCH(WS-08b): declare the document actor (doc.rs, frames.rs); WS-08a owns this file.
+pub mod doc;
 pub mod ipc;
 pub mod limits;
 pub mod mirror;
