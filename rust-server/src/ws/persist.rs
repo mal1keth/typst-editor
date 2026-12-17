@@ -56,6 +56,7 @@ pub struct PersistDeps {
     pub storage: Storage,
     pub locks: ProjectLocks,
     pub thumbnails: Thumbnails,
+    pub shutdown: crate::state::Shutdown,
 }
 
 /// A short errno-like name for a failed write (logging only).
@@ -253,6 +254,7 @@ mod tests {
             storage: st.storage.clone(),
             locks: st.project_locks.clone(),
             thumbnails: st.thumbnails.clone(),
+            shutdown: st.shutdown.clone(),
         }
     }
 

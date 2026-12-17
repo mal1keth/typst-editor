@@ -18,6 +18,7 @@ fn spawn_at_with(w: &World, project: &str, file: &str, save_ms: u64, limits: &st
             storage: w.st.storage.clone(),
             locks: w.st.project_locks.clone(),
             thumbnails: w.st.thumbnails.clone(),
+            shutdown: w.st.shutdown.clone(),
         },
         saved_seqs: Arc::new(Mutex::new(SavedSeqs::new(100))),
         ledger: MemoryLedger::new(1 << 30),

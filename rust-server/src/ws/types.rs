@@ -40,12 +40,14 @@ pub struct ConnInit {
     pub queued: Arc<AtomicUsize>,
     pub permission: Permission,
     pub user: Option<WsUser>,
-    /// Budget identity: `user:<userId>` or `user:<link.created_by>` (H4).
+    /// Budget identity (D-086): `user:<userId>`, `link:<token>` (anonymous editor link), `read:<token>` (read-only link).
     pub identity: String,
     /// savedSeqs session key (H6).
     pub seq_key: String,
     /// Client-id ownership key (PROPOSED D-050).
     pub owner_sid: String,
+    /// Cancelled when the link that raised the permission is revoked (D-079/D-088).
+    pub revoke: tokio_util::sync::CancellationToken,
 }
 
 /// Memory permits held while a frame is queued or being processed; released on drop.

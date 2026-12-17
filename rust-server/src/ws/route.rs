@@ -190,6 +190,7 @@ async fn connect(
     let user_id = a.auth.user.as_ref().map(|u| u.user_id.as_str());
     let (seq_key, owner_sid) = session_keys(user_id, a.session.as_deref());
     let id = collab.next_conn_id();
+    let revoke = CancellationToken::new();
     let init = ConnInit {
         id,
         out: out.clone(),
@@ -199,9 +200,9 @@ async fn connect(
         identity: a.auth.identity.clone(),
         seq_key,
         owner_sid,
+        revoke: revoke.clone(),
     };
     let doc = collab.open(&a.project_id, &a.file_path, init).await?;
-    let revoke = CancellationToken::new();
     collab.presence().join(&a.project_id, id, a.auth.user, out.clone(), queued.clone(), a.auth.link_id, revoke.clone());
     let socket_cap = collab.limits().socket_inflight_bytes.min(Semaphore::MAX_PERMITS as u64);
     let socket = (Arc::new(Semaphore::new(socket_cap as usize)), socket_cap);
