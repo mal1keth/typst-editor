@@ -1,0 +1,345 @@
+//! The writer-frame path of a document actor (plan §2.3, §3.5; C1-C9, S2).
+//!
+//! Translated from Node v2's yjs-server.ts frame handler (ys:800-916) with `broadcast` and
+//! `broadcastUpdate` (:772-791) and `recordRestore` (:534-574); from Phase C (perf/phase-c)
+//! the frame gate (PY:730-743: frames of a dropped document or a closing socket are dropped,
+//! writers pass `admit_frame` before parsing), the root safety net (PY:872, :920-928), claims
+//! committed only for clients present after the apply (PY:944-959) and the charge of each
+//! update frame past C3/C4, refused ones too (PY:993-1005). Validation, cost, budgets, the
+//! ceilings and the mirror are called through their modules (WS-09, WS-10, WS-11 fill them).
+//!
+//! Where the actor forces a difference: main applies only after the mirror proved the update
+//! (§2.5), and what integrated is `TransactionMut::encode_update_v1` instead of Yjs's merged
+//! "update" events; the messages and closes are the same, in the same order.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Instant;
+
+use yrs::updates::decoder::Decode;
+use yrs::updates::encoder::Encode;
+use yrs::{ReadTxn, Transact, Update};
+
+use super::super::budget::BudgetRefusal;
+use super::super::ceilings::{classify, Growth};
+use super::super::mirror::Proof;
+use super::super::persist::text_hash;
+use super::super::protocol::{self as proto, ClientFrame, CLOSE_POLICY, CLOSE_TRY_AGAIN};
+use super::super::scan::{decode_state_vector, scan_update_v1, TEXT_KEY};
+use super::super::sessions::session_tag;
+use super::super::validate::{self, Verdict};
+use super::{Actor, Ending};
+
+/// History summary of a restore that replaced text its tab had not seen (ys:520).
+const RESTORE_SUMMARY: &str = "Offline edits restored over newer text";
+
+/// The state vector of a transaction as a map (C4).
+fn sv_map<T: ReadTxn>(txn: &T) -> HashMap<u64, u32> {
+    txn.state_vector().iter().map(|(c, clock)| (c.get(), *clock)).collect()
+}
+
+/// What main's apply did (step 6).
+struct Applied {
+    integrated: Option<Vec<u8>>,
+    failed: bool,
+    pending: bool,
+    bad_root: bool,
+}
+
+impl Actor {
+    /// One frame from socket `conn_id` (PY:730-743, ys:800-916).
+    pub(super) fn on_frame(&mut self, conn_id: u64, text: &str) {
+        let Some(i) = self.idx(conn_id) else { return };
+        // Read-only frames are dropped unparsed (C1); so are a closed socket's (HO:101).
+        if self.conns[i].closed || self.conns[i].read_only {
+            return;
+        }
+        // A writer in debt: its frame is not even parsed.
+        let c = &self.conns[i];
+        if let Err(r) = self.env.budgets.admit_frame(&c.seq_key, &c.identity) {
+            return self.budget_close(i, r);
+        }
+        match proto::parse_client_frame(text) {
+            ClientFrame::Ignore => {}
+            // C9: relayed to the file's other sockets; larger frames dropped (PROPOSED D-056).
+            ClientFrame::Awareness { json, len } => {
+                if len <= self.env.limits.max_awareness_bytes {
+                    self.broadcast(i, &Arc::from(json));
+                }
+            }
+            ClientFrame::Update { data, base, seq, ref_, bad_bytes } => {
+                if bad_bytes {
+                    // C2, PROPOSED D-056: an element that is not a number.
+                    return self.close(i, CLOSE_POLICY, proto::MALFORMED);
+                }
+                self.on_update(i, data, base, seq, ref_);
+            }
+        }
+    }
+
+    /// A refusal by the budgets (§3.3).
+    fn budget_close(&mut self, i: usize, r: BudgetRefusal) {
+        let code = match r {
+            BudgetRefusal::SlowDown => CLOSE_TRY_AGAIN,
+            BudgetRefusal::Stop => CLOSE_POLICY,
+        };
+        self.close(i, code, proto::SLOW_DOWN);
+    }
+
+    /// C3, C4, then the timed and charged path (§2.3 steps 3-7).
+    fn on_update(&mut self, i: usize, data: Vec<u8>, base: Option<Vec<u8>>, seq: Option<f64>, ref_: Option<String>) {
+        let restore = base.is_some();
+        if restore {
+            // C3: every restore counts, refused or accepted.
+            let now = Instant::now();
+            let window = self.env.limits.restore_window;
+            let r = &mut self.conns[i].restores;
+            while r.front().is_some_and(|t| now.duration_since(*t) >= window) {
+                r.pop_front();
+            }
+            if r.len() >= self.env.limits.max_restores {
+                return self.close(i, CLOSE_TRY_AGAIN, proto::TOO_MANY_RESTORES);
+            }
+            r.push_back(now);
+        }
+        if let Some(base) = base {
+            // C4: a restore applies only onto the state its tab synced (PY:796's byte-equal path).
+            let (sv_bytes, sv) = {
+                let txn = self.doc.transact();
+                (txn.state_vector().encode_v1(), sv_map(&txn))
+            };
+            if base != sv_bytes {
+                match decode_state_vector(&base) {
+                    // An undecodable base: the frame is ignored (it still counted).
+                    None => return,
+                    Some(b) if b != sv => return self.send_sync(i),
+                    Some(_) => {}
+                }
+            }
+        }
+        let started = Instant::now();
+        let conn_id = self.conns[i].id;
+        self.update_path(i, &data, restore, seq, ref_);
+        let ms = started.elapsed().as_secs_f64() * 1000.0;
+        let Some(i) = self.idx(conn_id) else { return };
+        let c = &self.conns[i];
+        if started.elapsed() > self.env.limits.slow_update {
+            tracing::warn!(
+                "Yjs: an update from session {} took {} ms to check and apply for {:?} in project {}",
+                session_tag(&c.seq_key),
+                ms.round(),
+                self.env.file_path,
+                self.env.project_id
+            );
+        }
+        // Refused frames are charged too (their time up to the refusal).
+        if let Err(r) = self.env.budgets.charge(&c.seq_key, &c.identity, ms) {
+            self.budget_close(i, r);
+        }
+    }
+
+    /// §2.3 steps 3-7 for one update frame of socket `i`.
+    fn update_path(&mut self, i: usize, data: &[u8], restore: bool, seq: Option<f64>, ref_: Option<String>) {
+        let text_before = if restore { self.current_text() } else { String::new() };
+        // Step 3: scan, reduce, ownership and cost against main.
+        let verdict = {
+            let txn = self.doc.transact();
+            let sv = sv_map(&txn);
+            validate::admit(&txn, data, &sv, &self.known, &self.owners, &self.conns[i].owner_sid, &self.env.limits)
+        };
+        let (update, claims, new_ds) = match verdict {
+            Verdict::Invalid(reason) => {
+                tracing::warn!(
+                    "Yjs: refused an update ({reason}) for {:?} in project {}; closing the socket",
+                    self.env.file_path,
+                    self.env.project_id
+                );
+                return self.close(i, CLOSE_POLICY, reason);
+            }
+            Verdict::TooCostly => return self.refuse_costly(i, "was estimated too costly to apply"),
+            Verdict::Nothing => return self.finish_update(i, restore, text_before, None, seq, ref_),
+            Verdict::Apply { update, claims, new_ds } => (update, claims, new_ds),
+        };
+        // Step 4: past the hard ceiling, nothing that adds structs is applied.
+        if classify(self.structs, self.est_bytes, &self.env.limits) == Growth::Hard
+            && scan_update_v1(&update).map_or(true, |s| !s.structs.is_empty())
+        {
+            return self.refuse_costly(i, "would grow the document past its ceiling");
+        }
+        // Step 5: the mirror applies it within the deadline first (§2.5).
+        match self.prove(i, &update) {
+            Proof::Applied => {}
+            Proof::Error => {
+                self.mirror.drop_mirror();
+                self.reload_mirror();
+                return self.close(i, CLOSE_POLICY, proto::MALFORMED);
+            }
+            Proof::Killed => {
+                // The sender is closed by §3.5; its debt bars its next frames and connects.
+                let c = &self.conns[i];
+                let _ = self.env.budgets.note_kill(&c.seq_key, &c.identity);
+                return self.refuse_costly(i, "ran past the apply deadline");
+            }
+            Proof::Busy | Proof::Missing { .. } => return self.close(i, CLOSE_TRY_AGAIN, proto::SERVER_BUSY),
+        }
+        // Step 6: main.
+        let Ok(decoded) = Update::decode_v1(&update) else {
+            return self.close(i, CLOSE_POLICY, proto::MALFORMED);
+        };
+        let applied = self.apply_main(decoded);
+        if applied.integrated.is_some() {
+            self.version += 1;
+            self.dirty = true;
+            self.schedule_save();
+        }
+        self.after_commit();
+        if applied.bad_root {
+            // Safety net (PY:920-928): the whole document is suspect, whatever the reset window.
+            tracing::error!(
+                "Yjs: an update from session {} added a root other than the text to {:?} in project {}; resetting it",
+                session_tag(&self.conns[i].seq_key),
+                self.env.file_path,
+                self.env.project_id
+            );
+            return self.begin_unload(Ending::Reset);
+        }
+        if applied.failed || applied.pending {
+            // C5: relay what integrated, close the sender, no seq.
+            if let Some(u) = &applied.integrated {
+                self.broadcast(i, &Arc::from(proto::update_msg(u)));
+            }
+            tracing::warn!(
+                "Yjs: refused {} for {:?} in project {}; closing the socket",
+                if applied.failed { "a malformed update" } else { "an update with missing dependencies" },
+                self.env.file_path,
+                self.env.project_id
+            );
+            let reason = if applied.failed { proto::MALFORMED } else { proto::INCOMPLETE };
+            return self.close(i, CLOSE_POLICY, reason);
+        }
+        let sv_after = sv_map(&self.doc.transact());
+        // A claim is recorded only for a client whose structs integrated (PY:944-959).
+        let present: Vec<u64> = claims.into_iter().filter(|c| sv_after.contains_key(c)).collect();
+        let sid = self.conns[i].owner_sid.clone();
+        self.owners.commit_claims(&sid, &present, self.env.limits.max_claims_per_session);
+        self.known.add_clamped(&new_ds, &sv_after);
+        self.finish_update(i, restore, text_before, applied.integrated, seq, ref_);
+    }
+
+    /// Step 5 with C6's `Missing`: rebuild the mirror (charged to whoever lost it), prove once
+    /// more; a second `Missing` counts as Busy.
+    fn prove(&mut self, i: usize, update: &[u8]) -> Proof {
+        let identity = self.conns[i].identity.clone();
+        match self.mirror.prove(update, Some(identity.clone())) {
+            Proof::Missing { charge_to } => {
+                let t = Instant::now();
+                self.reload_mirror();
+                let ms = t.elapsed().as_secs_f64() * 1000.0;
+                self.env.budgets.charge_rebuild(charge_to.as_deref(), ms);
+                match self.mirror.prove(update, Some(identity)) {
+                    Proof::Missing { .. } => Proof::Busy,
+                    p => p,
+                }
+            }
+            p => p,
+        }
+    }
+
+    /// Step 6: apply on main and capture what integrated (transaction.rs:650).
+    fn apply_main(&mut self, update: Update) -> Applied {
+        let mut txn = self.doc.transact_mut();
+        let failed = txn.apply_update(update).is_err();
+        let changed = txn.state_vector() != *txn.before_state() || !txn.delete_set().is_empty();
+        let integrated = changed.then(|| txn.encode_update_v1());
+        let pending = txn.has_missing_updates();
+        let bad_root = txn.root_refs().any(|(name, _)| name != TEXT_KEY);
+        if failed || pending || bad_root {
+            txn.clear_pending();
+        }
+        Applied { integrated, failed, pending, bad_root }
+    }
+
+    /// C6, C7, C8 (ys:874-906).
+    fn finish_update(
+        &mut self,
+        i: usize,
+        restore: bool,
+        before: String,
+        integrated: Option<Vec<u8>>,
+        seq: Option<f64>,
+        ref_: Option<String>,
+    ) {
+        let after = if restore { self.current_text() } else { String::new() };
+        // Whether the restore overwrote text its tab had not seen (ys:878-881).
+        let replaced = before != after && !before.is_empty() && ref_.is_none_or(|r| text_hash(&before) != r);
+        if before != after {
+            let user = self.conns[i].user.as_ref().map(|u| u.user_id.clone());
+            self.record_restore(&before, &after, user, replaced);
+        } else if let Some(u) = self.conns[i].user.clone() {
+            if !self.recent_editors.iter().any(|e| e.user_id == u.user_id) {
+                self.recent_editors.push(u);
+            }
+        }
+        if let Some(n) = seq {
+            let key = self.conns[i].seq_key.clone();
+            match self.applied_seqs.iter_mut().find(|(k, _)| *k == key) {
+                Some((_, v)) => *v = v.max(n),
+                None => self.applied_seqs.push((key.clone(), 0f64.max(n))),
+            }
+            // C7: nothing changed, nothing held back, the disk has the text, no save in flight.
+            if !self.dirty && !self.disk_behind && self.inflight.is_none() {
+                self.lock_saved().record(&self.key, &key, n);
+                let msg = proto::saved_msg(&self.lineage, self.disk_hash.as_deref(), Some(n));
+                self.send(i, &Arc::from(msg));
+            }
+        }
+        if let Some(u) = integrated {
+            self.broadcast(i, &Arc::from(proto::update_msg(&u)));
+        }
+        if restore {
+            self.send(i, &Arc::from(proto::restored_msg(replaced)));
+        }
+    }
+
+    /// `recordRestore` (ys:534-574): the unsaved part by the first editor, then the restore.
+    fn record_restore(&mut self, before: &str, after: &str, user: Option<String>, replaced: bool) {
+        let previous = std::mem::replace(&mut self.previous_content, after.to_owned());
+        self.epoch += 1;
+        let first = self.recent_editors.first().map(|u| u.user_id.clone());
+        self.recent_editors.clear();
+        let unsaved = (previous != before).then(|| self.edit(first, &previous, before, None, false));
+        let summary = replaced.then_some(RESTORE_SUMMARY);
+        let restore = self.edit(user, before, after, summary, replaced);
+        self.history.restore(unsaved, restore);
+    }
+
+    /// §3.5: reset the document at most once per `reset_window` per key, else 1013 the sender.
+    fn refuse_costly(&mut self, i: usize, what: &str) {
+        tracing::warn!(
+            "Yjs: refused an update from session {} to {:?} in project {} that {what}",
+            session_tag(&self.conns[i].seq_key),
+            self.env.file_path,
+            self.env.project_id
+        );
+        if self.env.registry.claim_reset(&self.key) {
+            self.begin_unload(Ending::Reset);
+        } else {
+            self.close(i, CLOSE_TRY_AGAIN, proto::TOO_COSTLY);
+        }
+    }
+
+    /// S2, C9 (ys:772-786): to the file's other sockets; one that has not read what it was sent
+    /// is closed 1013 instead. The sender is never checked.
+    fn broadcast(&mut self, from: usize, msg: &Arc<str>) {
+        for j in 0..self.conns.len() {
+            if j == from || self.conns[j].closed {
+                continue;
+            }
+            if self.over_buffer(j) {
+                self.close(j, CLOSE_TRY_AGAIN, proto::SEND_BUFFER_FULL);
+                continue;
+            }
+            self.send(j, msg);
+        }
+    }
+}
