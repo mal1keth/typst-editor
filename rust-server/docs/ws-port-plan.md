@@ -415,3 +415,219 @@ the web app; vitest alias `@` → `apps/web/src`. Restart = `stop("SIGKILL")` + 
 5. `fix/delete-drops-doc` is built on v3: backport it to v2 Node so the test is shared, or keep it Rust-only?
 6. Cut-over step 2 runs Rust on a copy of the volume: confirm no two running servers ever serve one project's live
    documents at once (they would fork the text).
+
+## 8. Translation map (D-059)
+Short names, besides the header's. `ys`/`yr`/`au` are cited at the integration HEAD 67f9381: WS-02 added an import at
+ys:20, so ys lines ≥ 20 are one more than in §1-§4 (eb408f6). Phase C @ 5508129, `apps/server/src/ws/`: `PY`
+yjs-server.ts, `AC` apply-cost.ts, `AB` apply-budget.ts, `VU` validate-update.ts, `AP` apply-pool.ts, `AW`
+apply-worker.ts, `PA` authorize.ts, `WI` wire.ts; `HI` src/lib/history.ts, `APP` src/app.ts, `MS`
+scripts/measure-apply-cost.ts. Its open-file.ts, presence.ts and saved-seqs.ts move ys code unchanged, so ys is cited.
+`fix/delete-drops-doc` @ 70f304b: `DY` src/ws/yjs-server.ts, `DP` src/routes/projects.ts, `DU` src/lib/users.ts. Tests
+(`apps/server/test/` @ 5508129): `tc` ws-cost, `tb` ws-budget, `tr` ws-reconnect, `tac` apply-cost, `tvu`
+validate-update, `ts` ws-security, `tap` apply-pool, `trv` ws-review, `tau` ws-authorize, `thp` history-patch, `tlg`
+logging; `tdl` ws-delete @ 70f304b. Targets: `u` = Rust unit test in the named file; `p:x` = parity
+`tests/parity/test/ws/x.test.ts`; `R` = Rust only (`it.skipIf(TARGET === "node")`); `×` = not translatable. **v3!**
+marks Phase C code that assumes v3 framing; its v2 mapping follows. D-049/D-050 first reduce each v2 frame to a v3-like
+increment, so below "the update" always means the reduced update, estimated against main.
+
+Rules for every translated Phase C socket test:
+- **Frames.** v3 binary frames (ws-frames.ts) → `updateFrame(update, {seq, base, ref})` (tests/parity/src/ws.ts:181).
+- **4003 → D-051.** v3's cost close (4003 to the sender; a reset only for a refused restore, PY:721-728) becomes §3.5:
+  if the doc key's last reset is older than `reset_window`, every socket gets 1013 DOC_RESET and the next sync has a
+  new lineage; otherwise only the sender gets 1013 TOO_COSTLY. v3's sender-only rule is not translated: a v2 tab would
+  re-send the same state forever (HO:24).
+- **Seeding** (replaces `_docForTests` + `Y.applyUpdate`: tc:157, tb:141, tr:2800). The file is created empty; the
+  attacker's session sends `Y.encodeStateAsUpdate(base)` in frames of ≤ 4 struct clients, each awaited to its `saved`
+  seq. A seed over a limit raises that limit in the test's `YJS_TEST_LIMITS` (C8), and the test says so.
+- **Seams.** `_setYjsLimitsForTests({cost})`, `_setBudgetForTests` → `YJS_TEST_LIMITS` at server start (R). Server text
+  → `serverText` (ws.ts:193); "same document" (`toBe(doc)`) → same lineage in a fresh sync; `_ownersForTests` → a `u`
+  test of `Owners`; assertions on console output are dropped (logs are not pinned).
+
+### 8.1 Per-leaf translation table
+**WS-03.** protocol.rs: `parse_client_frame` ← ys:808-814 (parse, type, read-only drop :812/:910, arrays), :843
+(ToUint8), :884 (ref), :892 (seq); `sync_msg` ← ys:754-769, `update_msg` ← :788-791, `saved_msg` ← :312-314,
+`restored_msg` ← :906, `presence_msg` ← :698; constants ← ys:38-69, :126, yr:15, :62, PY:64-68, WI:46, DY's
+FILE_DELETED_REASON. **v3!** WI:66-180 (binary frames; integer seq, WI:160) → not ported; v2 keeps C1, C2, C7.
+scan.rs: `scan_update_v1` ← AC:34-107 (scanUpdate), VU:39-49 (deleteSetOk), VU:66-72 (Skip, GC, empty, 2³¹);
+`decode_state_vector` ← ys:290-296; `reduce`/`KnownDeletes`: no source (D-049), straddlers as AC:259-267. **v3!** AC's
+counts (AC:53-102) and VU's client cap (VU:73-74) count a v3 frame → the reduced update (WS-09). sessions.rs:
+`session_keys` ← ys:732-736, PY:635-636 (owner = `sid:<sid>` when the sid matches ys:256, else the socket's UUID);
+`SavedSeqs` ← ys:250-282; `session_tag` (C7) ← PY:527-529. limits.rs ← ys:78-81, AC:117-149, VU:26-28, PY:85, :88,
+AB:34-47, AP:24; `kills_to_cooldown` 2 (K2); C3's two fields.
+- Tests: tac:108-191 (5) → u scan.rs, with a `#[cfg(test)] pub(crate) mod v1w` porting MS:19, :71-123 (`v1`, `strItem`,
+  `delItem`), :256-263 (`siblings`, `twoFrame`), :466-482 (`mergePairs`), :574-583 (`mergeBack`) and `serverDoc` as a yrs
+  doc of client 1,000,000 (WS-09 reuses it); tvu (26 of 29) → u scan.rs, tvu:120-133 → WS-09; ts:45, :61, :73-118 (GC,
+  unreadable, 7 forbidden contents, 5 text-only rules) → u scan.rs. Updates built with `Y.Doc` become yrs-built bytes
+  (`offset_kind: Utf16`, fixed client ids).
+- Structural: invalid UTF-8 in a string is Malformed (yrs cannot decode it; Yjs substitutes U+FFFD). Unpinned.
+
+**WS-04** is redesigned (R1). Kept from AP/AW: per-document FIFO (AP:235-289); a kill fails the job in flight and loses
+every mirror of that process, each reload charged to the killer (AP:190-210) → C5's `Missing{charge_to}`; the first load
+is charged to nobody (AP:262-266); shutdown ends every job (AP:386-402); LOAD and APPLY clear pending structs and APPLY
+reports them (AW:98-104, :120-126; APPLIED bit0). Tests → `tests/ws_pool.rs`: tap:106 (state equals an in-process doc;
+the first apply after `load` is not `Missing`); tap:134 (bit0, then the next apply integrates); tap:169 (`drop_doc`, then
+`Missing{charge_to: None}`); tap:194 (mergePairs, oneRangeMerges, mergeBack: `Killed` within deadline + 150 ms or
+`Applied` within the deadline, never later, D-046.4); tap:244 (order kept; the next apply returns
+`Missing{charge_to: Some("user:attacker")}`); tap:299 (p50 < 20 ms over 200 one-char applies). × tap:116 (validation is
+on the actor, WS-09), tap:146 (Yjs wedge, R5), tap:157 (no worker encode, D-048), tap:276 (no heap cap).
+
+**WS-05.** `owner_is_guest_or_unknown` ← ys:129-151; `run`'s guest-cap step ← ys:182-192; `run` ← ys:430-518 without
+the socket closes (the actor sends them); `text_hash` ← ys:99-101; `normalize_eol` ← ys:372; `HistoryQueue::save` ←
+ys:495-511, `restore` ← ys:534-574 (strict order :563-573). PY:344-347's reset save is a `PersistJob` the actor builds
+while clean. Tests: §5.2's list; Phase C adds none. Structural: timers become actor messages.
+
+**WS-06.** §4's rows; the write-failure case swaps the file for a folder on disk, as 70f304b's 4221516 does in
+ws-guest-limit, because a Rust HTTP DELETE now closes the tab 1008 first (D-054).
+
+**WS-07.** §4's rows, plus → p:protocol (both targets): ts:611 (oversized non-matching base → sync, no close), ts:620
+(matching base accepted), tc:571 (a read-only socket's malformed or long frames close nothing); → p:reconnect (both):
+tr:2438-2573 (seeds 1-5, summary) through web-client.ts; a seed failing on Node v2 makes the leaf report `blocked` (Node
+is the oracle). × (v3 only): trv:509, :529, :543, :559, :580 (in v2 an undecodable base is ignored, ys:832-841, :913-915);
+tr:661-700, :1966-2100, :2397-2414, :2574-2758 (v3 send rule, sv sync, 4002, client wedge). trv:764 restates main's
+"cut short" test (§4). Phase C hunks of ws-integration, ws-guest-limit, ws-text-source, ws-editor-binding only switch
+to v3 frames: covered by §4.
+
+**WS-08.** route.rs ← yr:26-79, :85-94, and PY:607-612: a writer whose identity fails `admit_connect` gets 1013
+SLOW_DOWN after auth and before `Collab::open` (it wins over O1). authorize.rs ← au:18-24, :39-112, PA:17, :69,
+:110-113, :117: identity `user:<userId>`, else `user:<link.created_by>` (PY:608); PY:644's `session:` fallback is
+unreachable (`created_by` NOT NULL, apps/server/src/db/schema.ts:74-76). presence.rs ← ys:638-705, :796-798, :928-934. mod.rs:
+`flush_project` ← ys:580-595, `flush_locked(.., path)` ← DY:471-491, `discard` ← DY:499-510. doc.rs ← ys:195-237,
+:360-411 (O2), :413-428 (L2), :597-617 (L4), :624-634 with :161-171 (O1), :918-935 (L1); PY:516-524 (only this
+generation's entry is removed); PY:540-552 (Reset: save even if clean, drop, close all 1013); DY's `dropped` (:282, :322,
+:514, :676, :879): a discarded document saves nothing, serves no frame, arms no GC. frames.rs ← ys:749-791 (S1, S2),
+:800-916 (C1-C9); PY:730-743 (frames of a dropped document or a closing socket are dropped; writers pass `admit_frame`
+before parsing); PY:872, :920-928 (after main's apply, a root other than "content" in `txn.root_refs()` → Reset with
+DOC_RESET, whatever the window); PY:944-959 (claims committed only for clients present after the apply); PY:993-1005
+(each update frame past C3/C4 is charged its time, refused ones too; over 1,000 ms it logs `session_tag`).
+- Tests: §4's UNIT_ONLY rows; tau's 3 `shareMinterId` asserts → u authorize.rs; the root net → u frames.rs on a doc fed
+  a non-content root directly (ts:391 itself ×: it needs `_setValidatorForTests`); p:shutdown.
+- Structural: one actor thread per document instead of one event loop; the closes and their order are the same.
+
+**WS-09.** validate.rs `admit` ← VU:57-102: client cap VU:68-75 on new-struct clients, ownership VU:78-90 with known =
+an SV entry (PY:844); content is scan.rs's. Order PY:819-864 (scan error, counts, client cap, ownership, estimate)
+except K8. `Owners::commit_claims` ← PY:949-959 (8 per session, oldest first). cost.rs `estimate` ← AC:243-664 on
+AC:255-267's sliced view: AC:300-566 → `integration_steps`; AC:568-604 → the list term of `bytes_moved` (24 B per tail
+element, plus origin cuts, which no guard covers in Rust); AC:606-660 → `covered`; AC:773-900 → `merge_moves`, counted
+per yrs drain (R4); AC:677-750 dropped (R4); AC:205-213 → `Verdict::TooCostly`. Needs C1-C3.
+- Tests: u cost.rs (yrs docs, `v1w`): tac:194 (counts only), :217 (hand-built rows), :264, :271-311 (mergeBack(4) leaves 5 blocks in yrs,
+  `merge_moves` 0), :313-355, :357-394, :460; u validate.rs: tvu:120-133, ts:31-64 (ownership); p:validation R:
+  ts:262-436 but :391 (H1, H2, H3, M4, M1, server client), :437-478, :479-528 (D-033), :550, :565, trv:1051, :1074, tb:368,
+  tc:226-296 (twoFrame, chainInGap, rightNullEarlyOrigin, inFrameDeleteSplits, frontSplits, over counts). ×: ts:573.
+
+**WS-10.** budget.rs ← AB:50-271: `admit_connect` = inDebt(null) (AB:248-271: identity debt, cooldown, overload);
+`admit_frame` = inDebt(session) with its strike (AB:253-261); `charge` = chargeApplyTime (AB:210-229); `note_kill` =
+AB:185-195 (first kill in 5 min: chargeFullCapacity AB:236-240 → SlowDown; second: cooldown → Stop); `charge_rebuild`
+(C4) = AB:198-204; sweep AB:111-122; overloadedFor AB:159-167; process bucket AB:125-135; clock injected like AB's
+`now` parameters. Tests: tb:171, :218, :251, :273, :317, :388 → p:budget R, each with its `_setBudgetForTests` values
+as `YJS_TEST_LIMITS`; tb:273's `overloadedFor` asserts, tb:295's `noteKill`/`inCooldown` asserts, tb:307 → u budget.rs.
+
+**WS-11.** mirror.rs: no source (R1-R3). Resets ← AC:181-203 (claimCostReset, noteCostReset → `Collab.resets`);
+PY:721-728 **v3!** → D-051; PY:890-904 (overrun) → `note_kill` and §3.5, no forced reset (R2). Ceilings: R8. Tests →
+p:apply-process R: tc:298-308 (estimate-refused or killed); tc:310 in v2 form (junk over the counts resets; a second in
+the window closes only its sender; on a server started with `reset_window=1` each one resets); tc:361 (an honest tab with an unsaved
+edit gets its text back once; web-client); tc:457 with mergePairs(150,000) killed (every socket 1013, the sender in
+debt, the honest tab loses nothing); tr:2834 with `max_new_structs=1` (the tab's 2-struct frame resets the doc, its
+restore lands, "XHello worldY" on server and disk); tb:295 (two kills by one identity → its next connect 1013).
+
+**WS-12.** DP:500-524 → projects.rs `delete_file` (:564): `flush_locked` before the read, `discard` after `st.delete`;
+DP:274-283 → `delete_project` (:366); DU:57-61 → cleanup.rs:67 and claim.rs:57, `discard` per id after
+`remove_project_dirs`; APP:22-23 (redactShareToken) → http/logging.rs `log_requests` (K5). Tests: tdl:92-168 (7) →
+p:live-text R (tdl:113's `_openDocKeysForTests` → a fresh sync on a new lineage; tdl:153 through guest cleanup with
+`GUEST_CLEANUP_FIRST_RUN_MS`; tdl:163 through the history route); tlg:7, :24 → u logging.rs.
+
+**WS-13.** MS:584-636 (CASES) in `crdt_bench estimate`; MS:638-639 (STEP_NS, MOVE_NS) → C1, per term, integration
+steps and merge moves included. tac:194 (timing ratio), :203, :217 (shape rows), :241, :395-432, :522-568 (soundness) → checks in
+ws-limits.md: each attack over a limit or killed; honest ≤ ½ limit, except select-all deletes of ≥ 100k structs, which
+the reset recovers; estimate ≥ measured cost.
+
+**WS-14.** tc:405-455 (merge-back shapes), tc:519-543 (honest, 8), tb:421-488 (5), tr:2846, :2881, :2918 → p:attack R
+or p:latency R, under D-046.4's rule; HO:165-177.
+
+**D-057 leaf** (after wave B): HI:17-163 (splitLines, filePatch, wholeFilePatch) → history/diff.rs; thp:34-210 (9) → u
+diff.rs (equality rows against tests/fixtures/jsdiff-vectors.json, timing rows in `--release`). See K7.
+
+### 8.2 Redesigned parts (complete list)
+- **R1 worker_threads mirrors** (AP:1-402, AW:1-156) → D-048's process mirror. Validation and estimate move from the
+  worker (AW:68-87) to the actor, before `prove`; lineage-hash slots (AP:122-144) → struct-count placement, quarantine,
+  LARGE; the `encode` op (AP:349-357, AW:136-145) and `ping` go (syncs encode on main); V8 heap caps (AP:26, :146-150)
+  → none, the MemoryLedger bounds memory; one job timer (AP:223-233) → apply 250 ms from PHASE, job 2 s (HO:128-131).
+- **R2 integrate guard and pre-image** (AC:902-973, PY:876-904) → the kill deadline. Main never holds part of an update:
+  no pre-image save, no forced reset, so a kill within `reset_window` of the last reset closes only the sender (D-051),
+  where PY:891-903 always resets.
+- **R3 main-thread re-apply** (HO:119, on 9d91e3a) → main applies after the mirror, on its own actor thread (fact 5);
+  determinism (fact 4) makes that apply cost what the mirror proved.
+- **R4 cost constants on Yjs internals:**
+
+| Phase C | Yjs internal | yrs replacement | `inspect` |
+|---|---|---|---|
+| MAX_STRUCTS 150k, MAX_DS_RANGES 250k (AC:118-119) | decode + integrate per item, range | the same counts, reduced update | not needed |
+| MAX_INTEGRATION_STEPS 1M (AC:121) | YATA scan, Item.integrate | `resolve_conflict` (block.rs:924-983), same loop plus a HashSet insert and a `get_item` search per step | C1 extension |
+| MAX_SPLIT_MOVES 250M (AC:127) | array splice per delete-set split | list term (Vec insert, block_store.rs:89, :468; origin splits, store.rs:324) + D-046's string term | exists |
+| MAX_MERGE_MOVES 300M (AC:137) | one splice per merge run, merge-backs | `try_squash_with` drains per item merge, per GC run (id_set.rs:475-498, block_store.rs:129-212); insert-set and `merge_blocks` squashes drain per run (block_store.rs:222-252, transaction.rs:1122-1146); no merge-back (`materialize` never queues the pieces, store.rs:302-330) | C1 extension |
+| MAX_COVERED_STRUCTS 800k (AC:145) | delete-set visit per struct | delete-set apply (transaction.rs:690-760), GC, squash | exists |
+| APPLY_DEADLINE_MS 1,000 (AC:147), 250 (AP:24) | guard; worker timer | 250 ms from PHASE (§3.6 C7) | – |
+| STEP_NS 100, MOVE_NS 2 (MS:638-639) | Yjs ns per unit | §3.6 C1, per term | – |
+
+  Copied unchanged (not Yjs internals): 2³¹ and 4 clients (VU:26-28), 8 claims (PY:85), reset window 10 s (AC:149),
+  slow log 1 s (PY:88), 5 restores per 10 s, 8 MiB sync buffer, budgets (AB:34-47).
+- **R5 wedge detection** (PY:531-534, :906-914; AW:60-62, :94-97) reads Yjs's `_transactionCleanups`, which yrs lacks. A
+  yrs panic in the worker ends that process → `Proof::Error` (1008 MALFORMED, mirror reloaded); main is untouched.
+- **R6 v3-only code:** WI:66-180, PY:651-685 (resume sync), Phase C yr:17-27 (parseResume), PY:752-758 (64 KiB text cap
+  → D-056 drops awareness > 64 KiB: v2 updates are text frames), PY:798-806 (base length cut, 1008 on an undecodable
+  base → v2 C4, ys:832-841; PY:796's byte-equal fast path is kept, with the same result).
+- **R7 in-process seams** with no Rust counterpart: `_setValidatorForTests` (PY:90-102), `_setPoolForTests`,
+  `_docForTests`, `_ownersForTests` → the rules at the top of §8.
+- **R8 not in the 5508129 sources** (designed from HO; `swarm/WA-WIRE-a1` @ 9d91e3a is a reference, not a D-059 source):
+  size ceilings, the MemoryLedger, quarantine, LARGE placement, idle drops, sync-encode charging (HO:158), live text.
+
+### 8.3 Contract impact
+WS-01 is merged (f6b2f9f), so each change amends its stubs:
+- **C1** vendor/yrs `inspect`: `BlockInfo` gains `pub gc: bool` (Block::GC; `deleted` stays true), `pub origin:
+  Option<(u64, u32)>`, `pub right_origin: Option<(u64, u32)>`, `pub right: Option<(u64, u32)>` (the id of `Item::right`),
+  all None for GC; `Inspect` gains `fn root_start(&self, name: &str) -> Option<(u64, u32)>` (the named root's first
+  item). A second commit on `yrs-inspect.patch`, with tests.
+- **C2** scan.rs: `pub struct Scanned{pub structs: Vec<StructHead>, pub ds: Vec<(u64, u32, u32)>}`; `pub struct
+  StructHead{pub client: u64, pub clock: u32, pub len: u32, pub origin: Option<(u64, u32)>, pub right_origin:
+  Option<(u64, u32)>, pub deleted: bool, pub utf8_len: u32}`; `Reduced` gains `pub kept: Vec<usize>` (into `structs`).
+- **C3** cost.rs: `CostReport` gains `pub integration_steps: u64, pub merge_moves: u64`; `Limits` gains `pub
+  max_integration_steps: u64` (1,000,000) and `pub max_merge_moves: u64` (300,000,000), placeholders until §3.6 C2.
+- **C4** budget.rs: `pub fn charge_rebuild(&self, identity: Option<&str>, ms: f64)`.
+- **C5** pool.rs: `pub async fn apply(&self, doc: u64, identity: Option<Arc<str>>, update: Arc<[u8]>) -> ApplyOutcome`;
+  `ApplyOutcome::Missing{charge_to: Option<Arc<str>>}`: the identity whose job killed the process that held the
+  mirror; None after a drop or before any load.
+- **C6** mirror.rs: `prove(&mut self, update: &[u8], identity: Option<Arc<str>>) -> Proof`; `Proof` gains
+  `Missing{charge_to: Option<Arc<str>>}` and derives `Clone`, not `Copy`. On `Missing` the actor times `ensure_loaded`
+  (with main's rebuild), calls `charge_rebuild`, and proves once more; a second `Missing` counts as Busy.
+- **C7** sessions.rs: `pub fn session_tag(session: &str) -> String` (the first 12 hex digits of SHA-256, PY:527-529).
+- **C8** config.rs: `pub yjs_test_limits: String` from `YJS_TEST_LIMITS` (default ""). `Limits::from_config` applies its
+  comma-separated `field=value` pairs: field = a `Limits` field name; value all ASCII digits (D-022), in ms for a
+  Duration, as that number for an f64; unknown fields and bad values are ignored. Rust only: tests that set it are R.
+
+Nothing else changes: `Verdict`, `admit`, `Owners`, the `Collab` API and `ConnInit.identity` translate as they are.
+
+### 8.4 Corrections to earlier sections
+- **K1 (D-052, §3.2; the main one).** Integration steps (AC:300-566) and cleanup merge moves (AC:773-900) are
+  translatable through C1, so they are estimated; only merge-backs (AC:677-750) drop, because yrs never merges
+  origin-split pieces back. §3.2 gains both terms (C3); §3.6 C1 measures them. Still unestimated: descending origin
+  splits (HO:48) and what the 250 ms deadline bounds.
+- **K2 (§3.3, limits.rs).** The second kill by one identity in 5 min, not the third, starts the cooldown (AB:189-191):
+  `kills_to_cooldown` 2. A first kill charges the session and the identity one full capacity (AB:193, :236-240).
+- **K3 (§3.3, §2.3).** The connect check covers writers only and runs before `Collab::open` (PY:607-612). Each writer
+  update frame past C3/C4 is charged, refused ones too (PY:814-1005); awareness, read-only frames and C3/C4 exits are
+  not (sync encodes: R8). The process overload refusal (AB:159-167) applies at connect and per frame. Budget numbers
+  are copied (AB:34-47; they bound measured ms, not Yjs internals): §3.6 C6 checks that honest workloads fit, and
+  reports, instead of re-deriving them.
+- **K4 (§5.2).** crdt-bench/shapes.ts on main has 8 of MS's builders, and B3's parity tests need the rest. Proposed leaf
+  **WS-15 Shapes** (std, B1): owns `apps/server/scripts/crdt-bench/shapes.ts` and ports MS:19-583 verbatim, keeping the
+  existing exports; parity imports it by a computed-path dynamic import, as web-client.ts does. Acceptance: `cd
+  apps/server && pnpm exec eslint scripts/crdt-bench && node --import tsx scripts/crdt-bench/fixtures.ts "$TMPDIR/cb"
+  --force`. WS-13 drops shapes.ts from its owns.
+- **K5 (§5.2).** WS-12 also owns `rust-server/src/http/logging.rs` (APP:22-23's redaction; Rust already logs no query
+  string, logging.rs:26-36).
+- **K6 (§5.2).** C1-C8 need a contract-amendment leaf before WS-03 and WS-04 start. Proposed **WS-01b** (std): owns
+  vendor/yrs/src/inspect.rs, vendor/yrs-inspect.patch, config.rs and the signatures in
+  ws/{scan,cost,budget,pool,mirror,sessions,limits}.rs; acceptance: WS-01's.
+- **K7 (D-057).** The history-diff leaf translates HI:8-163, jsdiff's 100 ms timeout (HI:8) included, which diff.rs
+  lacks. A timed-out diff's output depends on speed, so parity pins only diffs that finish.
+- **K8 (§2.3 step 3).** Phase C checks the counts before clocks, delete-set order and the client cap (PY:819-860); the
+  single scan reports those first, as Malformed. Only a frame that breaks two rules gets another code; accepted, unpinned.

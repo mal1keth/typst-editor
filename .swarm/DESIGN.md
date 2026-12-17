@@ -627,3 +627,23 @@ Each wave-B leaf **ports existing code, function by function**, and names its so
 This refines D-052. Phase C's estimator terms are translated wherever yrs exposes the inputs, through
 D-053's `inspect` (extended if needed). A term is dropped only when it measures a Yjs internal that yrs
 doesn't have, and the leaf says so.
+
+## D-060: The translation map (plan §8) is accepted (2026-12-17)
+- **Contract amendments C1-C8 (§8.3) are accepted.** Leaf **WS-01b** applies them to the merged WS-01 stubs
+  before WS-03 and WS-04 start. C1 extends the yrs inspect patch with gc, origin, right_origin, right and
+  root_start, in a second commit on `yrs-inspect.patch`. C8 adds the Rust-only `YJS_TEST_LIMITS` hook, which
+  replaces Phase C's in-process seams; parity tests that set it run against Rust only.
+- **Corrections K1-K8 (§8.4) are accepted.**
+  - K1 amends D-052 again: yrs runs the same YATA loop and cleanup merges as Yjs, so Phase C's integration-steps
+    and merge-moves terms are translated and estimated. Only the merge-back term drops (yrs has no merge-back).
+  - K2: `kills_to_cooldown` is 2, as in Phase C.
+  - K3: budget numbers are copied from Phase C, not re-derived; WS-13 checks that honest workloads fit them.
+  - K4: new leaf **WS-15** ports Phase C's attack and honest builders into crdt-bench/shapes.ts, in wave B1.
+  - K5: WS-12 also owns `rust-server/src/http/logging.rs` (the redaction).
+  - K7: D-057's history-diff leaf includes jsdiff's 100 ms timeout.
+  - K8: the scan reports in Phase C's order; a frame that breaks two rules is unpinned.
+- **The v2 refusals stay as D-051 says.** Phase C's sender-only close for over-count frames depends on v3's
+  4003 handling, so it is not translated. **No forced reset after a kill (R2):** with the lockstep mirror, main
+  never applies a killed frame.
+- WS-07 translates Phase C's five random-typing seed tests into parity reconnect tests. If a seed fails on Node
+  v2, the leaf reports blocked.
