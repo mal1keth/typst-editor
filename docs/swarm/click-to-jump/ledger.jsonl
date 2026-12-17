@@ -62,3 +62,6 @@
 {"leaf": "V-5", "attempt": 1, "model": "sonnet", "status": "done", "tokens": 25424, "wave": 6, "note": "13 EditorPanel tests adapted from the independent review; flash case passes after F-2"}
 {"verify": "D-039 browser (Aside, local fixture shaped like a private 57-page project)", "by": "planner", "result": "pass", "cases": "cross-file median 27 ms (0 latency), 25 ms (200 ms emulated); stale compiled text corrected by sync, cursor on the right line, no unmerged notice"}
 {"checks": "fix/jump-sync-rescroll after D-039..D-042", "result": "type-check 0, lint 0 (2 existing warnings), vitest 201/201 in 15 files, node 19/19, build 0"}
+{"leaf": "K-impl", "attempt": 1, "model": "sonnet", "status": "done", "tokens": 47242, "wave": 7}
+{"leaf": "K-1", "attempt": 1, "model": "sonnet", "status": "done", "tokens": 39056, "wave": 7, "note": "28 tests; bites: retry give-up, no online, no immediate synced each fail"}
+{"leaf": "K-2", "attempt": 1, "model": "sonnet", "status": "done", "tokens": 45059, "wave": 7, "note": "7 tests; bites: readOnly-only lock and stale-snapshot save (C1 doubling) fail"}

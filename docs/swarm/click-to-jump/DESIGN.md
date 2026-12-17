@@ -1045,3 +1045,22 @@ in that window are ignored; a notice explains a lock longer than 1.5 s.
 5. Review M5 (display only): in a "trust" session (read-only, share link, template) whose collaboration
    never syncs, the compiled text stays on screen. Nothing is saved from it. Accepted.
 Applies to: K-1..K-6
+
+## D-044: Blocked input shows the lock notice at once (review of D-043)
+Decision:
+1. `EditorPanel` prop `onLockedInput?: () => void`. While `locked`: a `beforeinput` event on
+   `view.contentDOM` calls it (typing, paste, drop, delete: CodeMirror's readOnly turns these into no
+   transaction at all), and the lock's change filter calls it (through `queueMicrotask`, at most once per
+   transaction) when it drops a transaction that has changes (format bar, commands). Not called when
+   unlocked. The listener is added and removed with the lock.
+2. `useInstantOpen` adds `noteLockedInput(): void` and output `notice: boolean` = `locked && (lockedLong ||
+   inputTried)`, where `inputTried` is set by `noteLockedInput()` while locked and cleared when unlocked;
+   `noteLockedInput()` while unlocked does nothing. `lockedLong` stays as in D-043.3.
+3. EditorLayout passes `onLockedInput={instant.noteLockedInput}` and shows the notice when `instant.notice`
+   (instead of `instant.lockedLong`).
+4. Required evidence: a keypress (`beforeinput`) during the lock calls `onLockedInput`, shows the notice
+   (hook) and changes nothing; a format-bar-like dispatch during the lock is dropped and calls it; the
+   collab's first sync gets through the filter and the mismatch remount shows the server text unlocked;
+   after unlock, undo cannot step back into the compiled text (sync path: the binding's replacement is not
+   undoable; remount path: a fresh editor has no history of it).
+Applies to: K-3, K-4

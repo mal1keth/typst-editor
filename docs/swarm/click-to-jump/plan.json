@@ -950,6 +950,50 @@
       "depends_on": [],
       "acceptance": "bite per spec; web lint",
       "spec": "SEE specs/K-2.md"
+    },
+    {
+      "id": "K-3",
+      "title": "Checks for D-044",
+      "kind": "check",
+      "tier": "std",
+      "risk": "normal",
+      "owns": [
+        "apps/web/src/components/Editor/EditorPanel.lock.test.ts",
+        "apps/web/src/hooks/useInstantOpen.test.ts"
+      ],
+      "reads": [],
+      "decisions": [
+        "D-043",
+        "D-044"
+      ],
+      "depends_on": [
+        "K-1",
+        "K-2"
+      ],
+      "acceptance": "bite per spec; web lint",
+      "spec": "SEE specs/K-3.md"
+    },
+    {
+      "id": "K-4",
+      "title": "Blocked input shows the lock notice at once",
+      "kind": "fix",
+      "tier": "std",
+      "risk": "normal",
+      "owns": [
+        "apps/web/src/components/Editor/EditorPanel.tsx",
+        "apps/web/src/hooks/useInstantOpen.ts",
+        "apps/web/src/components/Layout/EditorLayout.tsx"
+      ],
+      "reads": [],
+      "decisions": [
+        "D-043",
+        "D-044"
+      ],
+      "depends_on": [
+        "K-impl"
+      ],
+      "acceptance": "pnpm --filter @typst-editor/web type-check && pnpm --filter @typst-editor/web lint && pnpm --filter @typst-editor/web test && bash $HEAVY pnpm --filter @typst-editor/web build",
+      "spec": "SEE specs/K-4.md"
     }
   ]
 }
