@@ -3419,6 +3419,97 @@
    "depends_on": [],
    "acceptance": "cd apps/server && pnpm exec vitest run test/test-hooks.test.ts test/ws-review.test.ts test/ws-reconnect.test.ts && cd ../.. && pnpm --filter @typst-editor/parity type-check && pnpm --filter @typst-editor/parity lint && cd tests/parity && PARITY_TARGET=node pnpm exec vitest run test/harness/ws-client.test.ts",
    "spec": "See .swarm/specs/WS-02.md"
+  },
+  {
+   "id": "WS-01b",
+   "title": "Contract amendments C1-C8 (translation map)",
+   "kind": "build",
+   "tier": "std",
+   "risk": "high",
+   "owns": [
+    "rust-server/vendor/yrs/src/inspect.rs",
+    "rust-server/vendor/yrs-inspect.patch",
+    "rust-server/vendor/yrs/NOTICE.md, rust-server/vendor/README.md (only if facts change)",
+    "rust-server/src/config.rs",
+    "signatures/types only in rust-server/src/ws/{scan,cost,budget,pool,mirror,sessions,limits}.rs"
+   ],
+   "reads": [
+    "rust-server/docs/ws-port-plan.md \u00a75.1, \u00a78.3 (C1-C8), \u00a78.4 K6",
+    "the WS-01 stubs in rust-server/src/ws/",
+    "rust-server/vendor/yrs/src/inspect.rs"
+   ],
+   "decisions": [
+    "D-060",
+    "D-059",
+    "D-053",
+    "D-022"
+   ],
+   "depends_on": [
+    "WS-01"
+   ],
+   "acceptance": "bash .swarm/cargo.sh both && bash .swarm/cargo.sh clippy --all-targets -- -D warnings && bash .swarm/heavy.sh env CARGO_TARGET_DIR=$PWD/rust-server/target/yrs-vendor cargo test --release --manifest-path rust-server/vendor/yrs/Cargo.toml --lib -- --skip compatibility_tests --skip edit_traces_tests && cd tests/parity && PARITY_TARGET=rust pnpm exec vitest run test/serving/static.test.ts test/security/smoke.test.ts",
+   "spec": "See .swarm/specs/WS-01b.md"
+  },
+  {
+   "id": "WS-06",
+   "title": "Parity: WS connect, save, sessions",
+   "kind": "check",
+   "tier": "std",
+   "risk": "normal",
+   "owns": [
+    "tests/parity/test/ws/connect.test.ts",
+    "tests/parity/test/ws/save.test.ts",
+    "tests/parity/test/ws/sessions.test.ts",
+    "tests/parity/UNIT_ONLY.md"
+   ],
+   "reads": [
+    "rust-server/docs/ws-port-plan.md \u00a71, \u00a74, \u00a75.2 WS-06, \u00a78.1 WS-06",
+    "tests/parity/src/ws.ts, web-client.ts, server.ts",
+    "apps/server/src/ws/ and its tests (the Node behaviour to pin)"
+   ],
+   "decisions": [
+    "D-059",
+    "D-060",
+    "D-055",
+    "D-003",
+    "D-005",
+    "D-009"
+   ],
+   "depends_on": [
+    "WS-02"
+   ],
+   "acceptance": "pnpm --filter @typst-editor/parity type-check && pnpm --filter @typst-editor/parity lint && cd tests/parity && PARITY_TARGET=node pnpm exec vitest run test/ws/connect.test.ts test/ws/save.test.ts test/ws/sessions.test.ts",
+   "spec": "See .swarm/specs/WS-06.md"
+  },
+  {
+   "id": "WS-07",
+   "title": "Parity: WS protocol, reconnect (incl. Phase C seeds)",
+   "kind": "check",
+   "tier": "opus",
+   "risk": "normal",
+   "owns": [
+    "tests/parity/test/ws/protocol.test.ts",
+    "tests/parity/test/ws/reconnect.test.ts"
+   ],
+   "reads": [
+    "rust-server/docs/ws-port-plan.md \u00a71, \u00a74, \u00a75.2 WS-07, \u00a78.1 WS-07",
+    "tests/parity/src/ws.ts, web-client.ts",
+    "apps/server/src/ws/ and apps/server/test/ws-reconnect.test.ts, ws-review.test.ts",
+    "perf/phase-c's ws-reconnect.test.ts (the five random-typing seeds)"
+   ],
+   "decisions": [
+    "D-059",
+    "D-060",
+    "D-051",
+    "D-055",
+    "D-003",
+    "D-005"
+   ],
+   "depends_on": [
+    "WS-02"
+   ],
+   "acceptance": "pnpm --filter @typst-editor/parity type-check && pnpm --filter @typst-editor/parity lint && cd tests/parity && PARITY_TARGET=node pnpm exec vitest run test/ws/protocol.test.ts test/ws/reconnect.test.ts",
+   "spec": "See .swarm/specs/WS-07.md"
   }
  ]
 }
