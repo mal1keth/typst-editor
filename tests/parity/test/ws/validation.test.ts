@@ -383,25 +383,43 @@ describe.skipIf(TARGET !== "rust")("cost refusals over a socket: D-051's reset, 
   }, 120_000);
 });
 
-describe.skipIf(TARGET !== "rust")("D-064: with the patched yrs, deleteSplits(500k) is cheap and accepted", () => {
-  it("is applied within the deadline, saved, and the text has every other char removed", async () => {
-    // The default limits, but room for the 4 MB frames.
+describe.skipIf(TARGET !== "rust")("D-066: deleteSplits is refused by count above the cap and accepted under it", () => {
+  it("deleteSplits(500k) is refused by range count before any apply, with nothing relayed", async () => {
+    // Default limits (max_new_ranges 250k), but room for the 4 MB frames.
     const w = await boot(["max_message_bytes=134217728"]);
     const b = deleteSplits(500_000);
+    const { projectId, seeder, lineage } = await seeded(w, { base: b.base, prelude: [], updates: [] });
+    const relayed = seeder.count("update");
+    const attacker = await opened(w, projectId, "tab-a-0123456789");
+    const t0 = Date.now();
+    send(attacker.c, b.updates[0], 1);
+    expect(await attacker.c.closed).toEqual({ code: 1013, reason: RESET });
+    expect(await seeder.closed).toEqual({ code: 1013, reason: RESET });
+    console.log(`deleteSplits(500k): refused by count in ${Date.now() - t0} ms`);
+    expect(seeder.count("update")).toBe(relayed);
+    expect(attacker.c.messages.filter((m) => m.type === "saved" && m.seq !== undefined)).toHaveLength(0);
+    const after = await textNow(w, projectId);
+    expect(after.lineage).not.toBe(lineage);
+    expect(after.text).toBe("a".repeat(1_000_010));
+  }, 180_000);
+
+  it("deleteSplits(100k) is under the count cap: applied, saved, every other char removed", async () => {
+    // The parity server is a debug build, so the apply deadline is raised.
+    const w = await boot(["max_message_bytes=134217728", "apply_deadline=10000"]);
+    const b = deleteSplits(100_000);
     const { projectId, seeder } = await seeded(w, { base: b.base, prelude: [], updates: [] });
     const attacker = await opened(w, projectId, "tab-a-0123456789");
     const t0 = Date.now();
     send(attacker.c, b.updates[0], 1);
-    // Refused instead (a close code and reason) fails with that, not with a timeout.
     const refused = attacker.c.closed.then((c) => {
-      throw new Error(`deleteSplits(500k) was refused: ${c.code} "${c.reason}"`);
+      throw new Error(`deleteSplits(100k) was refused: ${c.code} "${c.reason}"`);
     });
     refused.catch(() => {});
-    await Promise.race([until(() => savedUpTo(attacker.c, 1), "deleteSplits(500k) saved", 60_000), refused]);
-    console.log(`deleteSplits(500k): accepted and saved in ${Date.now() - t0} ms`);
+    await Promise.race([until(() => savedUpTo(attacker.c, 1), "deleteSplits(100k) saved", 60_000), refused]);
+    console.log(`deleteSplits(100k): accepted and saved in ${Date.now() - t0} ms`);
     expect(isOpen(attacker.c)).toBe(true);
     expect(isOpen(seeder)).toBe(true);
     await seeder.next("update", { ms: 5000 });
-    expect((await textNow(w, projectId)).text).toBe("a".repeat(500_010));
+    expect((await textNow(w, projectId)).text).toBe("a".repeat(100_010));
   }, 180_000);
 });
