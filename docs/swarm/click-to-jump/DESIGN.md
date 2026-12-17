@@ -789,3 +789,80 @@ helper files and @preview packages, 48 pages; Live mode; 10 rounds each; times f
 Emulated latency adds one delay per request and none for TLS, so it understates the production
 "before" (1426 ms median, where the jump's socket is a new TLS connection). After the fix, production
 should land near its editor-mount median (381 ms; the file GET is the remaining cost).
+
+## Round 8: "make it 1000x faster" (Adi, 2026-12-17)
+
+## D-039: Open a jump's target file at once from the compiled text; verify it in the background
+After D-037 the remaining cross-file cost is the file GET (~330 ms median in production). The jump
+answer already carries the target file's compiled text, which is what the preview shows. The editor
+opens on that text at once and the GET runs in the background as a check. Floor: worker answer +
+editor mount (~30–60 ms in production; same-file jumps are ~26 ms).
+Safety (why this is allowed): the collaboration never sends the editor's initial text (setupCollaboration
+uses it only to compare on re-attach); the binding's first sync diffs the editor to the server text when
+nothing was typed, replays typing when the typed-on base equals the server text (D-019), and otherwise
+keeps the server text and offers the typing as unmerged edits (D-025). The one hazard is the HTTP save
+before the first sync (EditorLayout handleChange/flushSave), which could write typing on a stale base
+over newer server text. So HTTP saves of a file opened this way are held until its text is verified.
+1. New pure module `apps/web/src/lib/openVerifier.ts`:
+   ```ts
+   export const VERIFY_RETRY_MS = 2000;
+   export interface OpenVerifier {
+     openUnverified(path: string, text: string): void;
+     openVerified(path: string): void;
+     markSynced(path: string): void;
+     isVerified(path: string): boolean;
+     requestSave(path: string, content: string): void;
+   }
+   export function createOpenVerifier(opts: {
+     fetchText: (path: string) => Promise<string>;
+     save: (path: string, content: string) => void;
+     onMismatch: (info: { path: string; serverText: string; heldContent: string | null }) => void;
+     normalize?: (s: string) => string; // default: identity
+   }): OpenVerifier;
+   ```
+   - Per path it keeps `{ verified, opened, held, token }`. A path never opened through the verifier is
+     verified (`isVerified` true, `requestSave` saves at once).
+   - `openUnverified(path, text)`: state = unverified, `opened = normalize(text)`, `held = null`, a new
+     token; calls `fetchText(path)`. On resolve with this token still current and the path still
+     unverified: if `normalize(server) === opened` → verified, and a held content is saved
+     (`save(path, held)`) and cleared; else → `onMismatch({ path, serverText: normalize(server),
+     heldContent: held })`, then the path is verified (the caller shows the server text) and `held`
+     cleared. On reject with the token current: one retry after `VERIFY_RETRY_MS` (setTimeout); a
+     second rejection leaves the path unverified (saves stay held).
+   - `openVerified(path)`: verified, held cleared, token bumped (any in-flight check is ignored).
+   - `markSynced(path)`: the collaboration synced: verified, `held` dropped (the collaboration saves
+     now; the binding owns the typing), token bumped.
+   - `requestSave(path, content)`: verified → `save(path, content)`; else `held = content` (latest wins).
+2. `projectStore`: `fetchFileText(path): Promise<string>` (the same API choice as `openFile`:
+   template, share or project; returns `normalizeLineEndings(content)`; rejects on error) and
+   `openFileInstant(path, content)`: synchronously `set({ activeFilePath: path, activeFileContent:
+   normalizeLineEndings(content) })` when a project is loaded. `openFile` uses `fetchFileText`
+   (behaviour unchanged, including the `""` fallback on error).
+3. `useSourceJump`: `handleOpenFile(path: string, compiledText?: string)`; a cross-file jump calls
+   `handleOpenFile(t.path, t.compiledText)`. It keeps the last jump `{ path, offset, compiledText,
+   focus, at }` and exposes `reapply(path)`: if the last jump is for `path` and under 10 s old, it is
+   set pending again with a new seq (so a remounted editor places it again).
+4. EditorLayout:
+   - One verifier per layout (`useState(() => createOpenVerifier(...))`, callbacks read refs).
+     `fetchText = useProjectStore.getState().fetchFileText`; `save = httpSave`; `normalize =
+     normalizeLineEndings`.
+   - `httpSave(path, content)`: the existing body of the save timer after its `collaborationSaves`
+     check: `setActiveFileContent` is NOT part of it; it is `if (collaborationSaves(collabRef.current))
+     return; editorHandleRef.current?.notePresyncSave(content); <perf span>; saveFile(path, content)`
+     — and it returns at once when `path` is no longer the active file and the content would go to the
+     wrong editor handle: in that case it calls `saveFile(path, content)` only (no notePresyncSave).
+   - The save timer and `flushSave` call `verifier.requestSave(path, content)` where they called
+     `saveFile` (keeping their `collaborationSaves` checks first).
+   - `handleOpenFile(path, compiledText?)`: `flushSave()`; with `compiledText` (and a loaded project):
+     `openFileInstant(path, compiledText)` then `verifier.openUnverified(path, compiledText)`; without:
+     `verifier.openVerified(path)` then `openFile(path)` as before.
+   - The collaboration effect subscribes `textSource(collab).onSync` and calls
+     `verifier.markSynced(activeFilePath)` when `synced()` is true; unsubscribes in cleanup.
+   - `onMismatch({ path, serverText, heldContent })`: ignored unless `path` is the active file and the
+     active collaboration has not synced. Else: `const editorText = contentRef.current;` set the store's
+     `activeFileContent` to `serverText`, `contentRef.current = serverText`, bump `editorResetKey`
+     (remount on the server text), and if `editorText !== null && editorText !== serverText &&
+     heldContent !== null` add `editorText` to the unmerged-edits notice (`setUnmergedTexts`); then
+     `sourceJump.reapply(path)`.
+5. Unchanged: same-file jumps; files opened from the tree, tabs or history (they still fetch first).
+Applies to: V-1, V-2

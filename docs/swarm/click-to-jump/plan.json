@@ -7,7 +7,8 @@
   "frozen": [
     "wasm/typst-ts-compiler/test/",
     "apps/web/src/components/Editor/jumpReplacement.test.ts",
-    "apps/web/src/components/Editor/applyJump.test.ts"
+    "apps/web/src/components/Editor/applyJump.test.ts",
+    "apps/web/src/lib/openVerifier.test.ts"
   ],
   "leaves": [
     {
@@ -711,6 +712,52 @@
       ],
       "acceptance": "pnpm --filter @typst-editor/web type-check && pnpm --filter @typst-editor/web lint && pnpm --filter @typst-editor/web test && bash $HEAVY pnpm --filter @typst-editor/web build",
       "spec": "SEE specs/F-1.md"
+    },
+    {
+      "id": "V-1",
+      "title": "Checks for the open verifier",
+      "kind": "check",
+      "tier": "std",
+      "risk": "normal",
+      "owns": [
+        "apps/web/src/lib/openVerifier.test.ts"
+      ],
+      "reads": [],
+      "decisions": [
+        "D-039"
+      ],
+      "depends_on": [
+        "F-1"
+      ],
+      "acceptance": "bite results per spec; web type-check && lint (with stub a)",
+      "spec": "SEE specs/V-1.md"
+    },
+    {
+      "id": "V-2",
+      "title": "Instant open for cross-file jumps",
+      "kind": "fix",
+      "tier": "std",
+      "risk": "high",
+      "owns": [
+        "apps/web/src/lib/openVerifier.ts",
+        "apps/web/src/stores/projectStore.ts",
+        "apps/web/src/hooks/useSourceJump.ts",
+        "apps/web/src/components/Layout/EditorLayout.tsx"
+      ],
+      "reads": [
+        "apps/web/src/lib/collaboration/editor-binding.ts",
+        "apps/web/src/lib/collaboration/yjs-setup.ts"
+      ],
+      "decisions": [
+        "D-036",
+        "D-037",
+        "D-039"
+      ],
+      "depends_on": [
+        "F-1"
+      ],
+      "acceptance": "pnpm --filter @typst-editor/web type-check && pnpm --filter @typst-editor/web lint && pnpm --filter @typst-editor/web test && bash $HEAVY pnpm --filter @typst-editor/web build",
+      "spec": "SEE specs/V-2.md"
     }
   ]
 }
