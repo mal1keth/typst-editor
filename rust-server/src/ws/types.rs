@@ -15,6 +15,18 @@ pub enum Out {
     /// C7's `saved` ack, written as a text. D-096 (X1): at most one waits in a socket's writer; a
     /// newer one replaces it (the latest seq wins), so a writer that never reads cannot pile them up.
     Saved(Arc<str>),
+    /// S1's connect sync as a shared payload (D-121.4, H4): one text on the wire, `head` (this
+    /// socket's fields, then `"data":`), the document's cached `data` shared by every socket
+    /// attached to the same state (never copied), then `tail`.
+    Sync { head: String, shared: Arc<str>, tail: &'static str },
+}
+
+impl Out {
+    /// D-121.4: the bytes a sync counts in its socket's `queued`: its head and tail and one
+    /// in-flight fragment of the shared data (the shared data is counted once, by its document).
+    pub fn sync_queued_bytes(head: &str, shared: &str, tail: &str) -> usize {
+        head.len() + tail.len() + shared.len().min(super::transport::sink::FRAGMENT_BYTES)
+    }
 }
 
 /// Access level on a project; a higher one wins (H4).
@@ -85,4 +97,7 @@ pub enum DocCmd {
     LiveText { reply: oneshot::Sender<Option<String>> },
     Discard { reply: oneshot::Sender<()> },
     Shutdown { reply: oneshot::Sender<()> },
+    /// D-121.3: a cap needs room. Unload now if no socket is attached and nothing is unsaved (no
+    /// changes, no save in flight; so nothing is saved); answers whether the document is gone.
+    Evict { reply: oneshot::Sender<bool> },
 }

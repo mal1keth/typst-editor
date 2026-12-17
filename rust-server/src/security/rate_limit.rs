@@ -1,6 +1,6 @@
 //! Fixed-window rate limits (middleware/rate-limit.ts).
 
-use std::net::{Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -160,25 +160,81 @@ fn header_text<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
     headers.get(name).and_then(|v| v.to_str().ok())
 }
 
-/// X-Real-IP, else the right-most X-Forwarded-For entry, else the socket, else "unknown".
-pub fn client_ip(headers: &HeaderMap, peer: Option<SocketAddr>) -> String {
-    if let Some(real) = header_text(headers, "x-real-ip").map(js_trim) {
-        if !real.is_empty() {
-            return ip_bucket(real);
+/// H5 (D-121.5): the peers whose X-Real-IP / X-Forwarded-For are believed (`TRUSTED_PROXIES`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrustedProxies {
+    nets: Vec<(IpAddr, u8)>,
+}
+
+impl TrustedProxies {
+    /// `127.0.0.1,::1`: Caddy connects over loopback.
+    pub const DEFAULT: &'static str = "127.0.0.1,::1";
+
+    /// Comma-separated IPs or CIDRs (entries trimmed, empty ones skipped); a bad entry is an error.
+    pub fn parse(raw: &str) -> Result<TrustedProxies, String> {
+        let bad = |e: &str| format!("TRUSTED_PROXIES: invalid entry {e:?} (expected an IP or CIDR, comma-separated)");
+        let mut nets = Vec::new();
+        for entry in raw.split(',').map(str::trim).filter(|e| !e.is_empty()) {
+            let (addr, bits) = match entry.split_once('/') {
+                Some((a, b)) => (a, Some(b)),
+                None => (entry, None),
+            };
+            let ip: IpAddr = addr.parse().map_err(|_| bad(entry))?;
+            let max = if ip.is_ipv4() { 32 } else { 128 };
+            let len = match bits {
+                None => max,
+                Some(b) if !b.is_empty() && b.bytes().all(|c| c.is_ascii_digit()) => {
+                    b.parse::<u8>().ok().filter(|n| *n <= max).ok_or_else(|| bad(entry))?
+                }
+                Some(_) => return Err(bad(entry)),
+            };
+            nets.push((ip, len));
+        }
+        Ok(TrustedProxies { nets })
+    }
+
+    pub fn default_list() -> TrustedProxies {
+        TrustedProxies::parse(Self::DEFAULT).expect("default TRUSTED_PROXIES parses")
+    }
+
+    pub fn contains(&self, peer: IpAddr) -> bool {
+        let peer = peer.to_canonical();
+        self.nets.iter().any(|(net, len)| match (net.to_canonical(), peer) {
+            (IpAddr::V4(n), IpAddr::V4(p)) => prefix_eq(&n.octets(), &p.octets(), *len),
+            (IpAddr::V6(n), IpAddr::V6(p)) => prefix_eq(&n.octets(), &p.octets(), *len),
+            _ => false,
+        })
+    }
+}
+
+fn prefix_eq(a: &[u8], b: &[u8], len: u8) -> bool {
+    let (full, rest) = (usize::from(len / 8), len % 8);
+    if a[..full] != b[..full] {
+        return false;
+    }
+    rest == 0 || (a[full] ^ b[full]) >> (8 - rest) == 0
+}
+
+/// When the peer is in `trusted`: X-Real-IP, else the right-most X-Forwarded-For entry; else the
+/// peer address; with no peer, "unknown" (the headers are never believed without a trusted peer).
+pub fn client_ip(headers: &HeaderMap, peer: Option<SocketAddr>, trusted: &TrustedProxies) -> String {
+    let Some(peer) = peer else { return "unknown".to_string() };
+    if trusted.contains(peer.ip()) {
+        if let Some(real) = header_text(headers, "x-real-ip").map(js_trim) {
+            if !real.is_empty() {
+                return ip_bucket(real);
+            }
+        }
+        let lines: Vec<&str> =
+            headers.get_all("x-forwarded-for").iter().filter_map(|v| v.to_str().ok()).collect();
+        if !lines.is_empty() {
+            let xff = lines.join(", ");
+            if let Some(last) = xff.split(',').map(js_trim).rfind(|s| !s.is_empty()) {
+                return ip_bucket(last);
+            }
         }
     }
-    let lines: Vec<&str> =
-        headers.get_all("x-forwarded-for").iter().filter_map(|v| v.to_str().ok()).collect();
-    if !lines.is_empty() {
-        let xff = lines.join(", ");
-        if let Some(last) = xff.split(',').map(js_trim).rfind(|s| !s.is_empty()) {
-            return ip_bucket(last);
-        }
-    }
-    if let Some(peer) = peer {
-        return ip_bucket(&peer.ip().to_string());
-    }
-    "unknown".to_string()
+    ip_bucket(&peer.ip().to_string())
 }
 
 fn refuse(retry_after: u64, msg: &str) -> AppError {
@@ -210,8 +266,16 @@ fn bounded_key_part(part: &str) -> String {
     out
 }
 
-fn ip_check(prefix: &str, headers: &HeaderMap, peer: Option<SocketAddr>, limit: u32, window_ms: u64) -> Check {
-    Check { key: format!("{prefix}:{}", bounded_key_part(&client_ip(headers, peer))), limit, window_ms }
+fn ip_check(
+    state: &AppState,
+    prefix: &str,
+    headers: &HeaderMap,
+    peer: Option<SocketAddr>,
+    limit: u32,
+    window_ms: u64,
+) -> Check {
+    let ip = client_ip(headers, peer, &state.config.trusted_proxies);
+    Check { key: format!("{prefix}:{}", bounded_key_part(&ip)), limit, window_ms }
 }
 
 /// D-107: per-account share-link minting, 60 per hour and 500 per day. Call only once the
@@ -234,7 +298,7 @@ pub fn login_limit(
     peer: Option<SocketAddr>,
     email: Option<&str>,
 ) -> Result<(), AppError> {
-    let mut checks = vec![ip_check("login-ip", headers, peer, LOGIN_IP_LIMIT, LOGIN_WINDOW_MS)];
+    let mut checks = vec![ip_check(state, "login-ip", headers, peer, LOGIN_IP_LIMIT, LOGIN_WINDOW_MS)];
     if let Some(email) = email {
         let email = js_to_lower(js_trim(email));
         if !email.is_empty() {
@@ -249,20 +313,20 @@ pub fn login_limit(
 }
 
 pub fn register_limit(state: &AppState, headers: &HeaderMap, peer: Option<SocketAddr>) -> Result<(), AppError> {
-    hit_rules(state, &[ip_check("register-ip", headers, peer, REGISTER_IP_LIMIT, REGISTER_WINDOW_MS)])
+    hit_rules(state, &[ip_check(state, "register-ip", headers, peer, REGISTER_IP_LIMIT, REGISTER_WINDOW_MS)])
 }
 
 pub fn set_password_limit(state: &AppState, headers: &HeaderMap, peer: Option<SocketAddr>) -> Result<(), AppError> {
     hit_rules(
         state,
-        &[ip_check("set-password-ip", headers, peer, SET_PASSWORD_IP_LIMIT, SET_PASSWORD_WINDOW_MS)],
+        &[ip_check(state, "set-password-ip", headers, peer, SET_PASSWORD_IP_LIMIT, SET_PASSWORD_WINDOW_MS)],
     )
 }
 
 pub fn guest_create_limit(state: &AppState, headers: &HeaderMap, peer: Option<SocketAddr>) -> Result<(), AppError> {
     state
         .rate_limits
-        .hit(&[ip_check("guest-create-ip", headers, peer, GUEST_CREATE_IP_LIMIT, GUEST_CREATE_WINDOW_MS)])
+        .hit(&[ip_check(state, "guest-create-ip", headers, peer, GUEST_CREATE_IP_LIMIT, GUEST_CREATE_WINDOW_MS)])
         .map_err(|s| refuse(s, "Too many new documents from your network. Try again later or sign in."))
 }
 
@@ -350,18 +414,51 @@ mod tests {
         }
     }
 
+    fn tp() -> TrustedProxies {
+        TrustedProxies::default_list()
+    }
+
     #[test]
     fn client_ip_sources() {
         let mut h = HeaderMap::new();
-        let peer: SocketAddr = "9.9.9.9:1234".parse().unwrap();
-        assert_eq!(client_ip(&h, Some(peer)), "9.9.9.9");
-        assert_eq!(client_ip(&h, None), "unknown");
+        let peer: SocketAddr = "127.0.0.1:1234".parse().unwrap();
+        assert_eq!(client_ip(&h, Some(peer), &tp()), "127.0.0.1");
+        assert_eq!(client_ip(&h, None, &tp()), "unknown");
         h.insert("x-forwarded-for", "1.1.1.1, 2.2.2.2 , ".parse().unwrap());
-        assert_eq!(client_ip(&h, Some(peer)), "2.2.2.2");
+        assert_eq!(client_ip(&h, Some(peer), &tp()), "2.2.2.2");
         h.insert("x-real-ip", "  ".parse().unwrap());
-        assert_eq!(client_ip(&h, Some(peer)), "2.2.2.2");
+        assert_eq!(client_ip(&h, Some(peer), &tp()), "2.2.2.2");
         h.insert("x-real-ip", " 3.3.3.3 ".parse().unwrap());
-        assert_eq!(client_ip(&h, Some(peer)), "3.3.3.3");
+        assert_eq!(client_ip(&h, Some(peer), &tp()), "3.3.3.3");
+    }
+
+    #[test]
+    fn forged_headers_from_an_untrusted_peer_are_ignored() {
+        let mut h = HeaderMap::new();
+        h.insert("x-real-ip", "6.6.6.6".parse().unwrap());
+        h.insert("x-forwarded-for", "7.7.7.7".parse().unwrap());
+        let peer: SocketAddr = "9.9.9.9:1234".parse().unwrap();
+        assert_eq!(client_ip(&h, Some(peer), &tp()), "9.9.9.9");
+        // No peer at all: never believed.
+        assert_eq!(client_ip(&h, None, &tp()), "unknown");
+        let trusted: SocketAddr = "[::1]:80".parse().unwrap();
+        assert_eq!(client_ip(&h, Some(trusted), &tp()), "6.6.6.6");
+        let mapped: SocketAddr = "[::ffff:127.0.0.1]:80".parse().unwrap();
+        assert_eq!(client_ip(&h, Some(mapped), &tp()), "6.6.6.6");
+    }
+
+    #[test]
+    fn trusted_proxies_parse_ips_and_cidrs() {
+        let t = TrustedProxies::parse(" 10.0.0.0/8 , 192.168.1.5,fd00::/8 ").unwrap();
+        assert!(t.contains("10.200.3.4".parse().unwrap()));
+        assert!(t.contains("192.168.1.5".parse().unwrap()));
+        assert!(!t.contains("192.168.1.6".parse().unwrap()));
+        assert!(t.contains("fd12::1".parse().unwrap()));
+        assert!(!t.contains("127.0.0.1".parse().unwrap()));
+        assert!(!TrustedProxies::parse("").unwrap().contains("127.0.0.1".parse().unwrap()));
+        assert!(TrustedProxies::parse("10.0.0.0/33").is_err());
+        assert!(TrustedProxies::parse("nope").is_err());
+        assert!(TrustedProxies::parse("1.2.3.4/x").is_err());
     }
 
     #[test]
@@ -369,9 +466,22 @@ mod tests {
         let mut h = HeaderMap::new();
         h.append("x-forwarded-for", "attacker".parse().unwrap());
         h.append("x-forwarded-for", "1.2.3.4".parse().unwrap());
-        assert_eq!(client_ip(&h, None), "1.2.3.4");
-        let c = ip_check("register-ip", &h, None, 10, 1000);
-        assert_eq!(c.key, "register-ip:1.2.3.4");
+        let peer: SocketAddr = "127.0.0.1:1".parse().unwrap();
+        assert_eq!(client_ip(&h, Some(peer), &tp()), "1.2.3.4");
+    }
+
+    #[test]
+    fn http_rate_limit_keys_follow_the_peer_unless_it_is_trusted() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = crate::config::Config::from_lookup(|k| (k == "DATA_DIR").then(|| dir.path().display().to_string()))
+            .unwrap();
+        let state = AppState::new(cfg).unwrap();
+        let mut h = HeaderMap::new();
+        h.insert("x-real-ip", "6.6.6.6".parse().unwrap());
+        let forged: SocketAddr = "9.9.9.9:1".parse().unwrap();
+        let proxy: SocketAddr = "127.0.0.1:1".parse().unwrap();
+        assert_eq!(ip_check(&state, "register-ip", &h, Some(forged), 10, 1000).key, "register-ip:9.9.9.9");
+        assert_eq!(ip_check(&state, "register-ip", &h, Some(proxy), 10, 1000).key, "register-ip:6.6.6.6");
     }
 
     #[test]
@@ -381,8 +491,6 @@ mod tests {
         let long_a = format!("{}@x.com", "a".repeat(10 * 1024));
         let long_b = format!("{}@x.com", "b".repeat(10 * 1024));
         let key = |email: &str| {
-            let state_checks = vec![ip_check("login-ip", &h, None, 10, 1000)];
-            let _ = state_checks;
             format!("login-email:{}", bounded_key_part(email))
         };
         let (ka, kb) = (key(&long_a), key(&long_b));
@@ -395,6 +503,8 @@ mod tests {
         assert_ne!(bounded_key_part(&"e".repeat(129)), "e".repeat(129));
         let mut h2 = HeaderMap::new();
         h2.insert("x-real-ip", "9".repeat(5000).parse().unwrap());
-        assert!(ip_check("register-ip", &h2, None, 10, 1000).key.len() <= 150);
+        let peer: SocketAddr = "127.0.0.1:1".parse().unwrap();
+        let ip = client_ip(&h2, Some(peer), &tp());
+        assert!(format!("register-ip:{}", bounded_key_part(&ip)).len() <= 150);
     }
 }

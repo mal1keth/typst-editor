@@ -75,6 +75,11 @@ pub const WRITER_MISSING_DOCS: usize = 16;
 pub const DOC_OVERHEAD_BYTES: u64 = 64 * 1024;
 /// 1013: the identity holds its cap of live documents.
 pub const TOO_MANY_DOCS: &str = "Too many open documents; close some tabs";
+/// D-121.3: an open unloads at most this many idle clean documents to make room; a cap that
+/// needs more is refused without unloading any.
+pub const DOC_EVICT_BATCH: usize = 16;
+/// D-121.3: rounds of unloading per open before it is refused.
+const DOC_EVICT_ROUNDS: usize = 3;
 
 /// Everything Collab needs from the process.
 pub struct CollabDeps {
@@ -111,6 +116,47 @@ struct DocEntry {
     file_path: String,
     /// The document's charge in the ledger, until the entry leaves the registry.
     _overhead: WaitingBytes,
+    /// D-121.3: the shed key that created it, charged with it until the entry leaves the
+    /// registry; and whether it was opened for a path missing on disk.
+    creator: String,
+    missing: bool,
+    /// Attached sockets (their `DocSlot`s), and when one last attached or detached (LRU).
+    sockets: usize,
+    last_used: Instant,
+    /// The actor's last report (`DocRegistry::note_clean`): nothing unsaved.
+    clean: bool,
+}
+
+/// Which idle clean documents may be unloaded to make room at a cap (D-121.3), and how many
+/// must go.
+#[derive(Debug, Clone, Copy)]
+enum Room {
+    /// The key's own (created) documents; only missing-path ones if `missing`.
+    Own { missing: bool, need: usize },
+    /// Any document (the process cap and headroom).
+    Any { need: usize },
+}
+
+/// Why `entry_for` refused: the close, and the room that would admit the socket.
+struct Refusal {
+    close: (u16, &'static str),
+    room: Room,
+}
+
+/// D-121.3: `key` leaves the registry: its creator's charge goes (the record stays while the
+/// creator's sockets are attached).
+fn uncharge(keys: &mut HashMap<String, HashMap<String, KeyDoc>>, creator: &str, key: &str) {
+    let Some(mine) = keys.get_mut(creator) else { return };
+    if let Some(d) = mine.get_mut(key) {
+        d.created = false;
+        d.missing = false;
+        if d.sockets == 0 {
+            mine.remove(key);
+        }
+    }
+    if mine.is_empty() {
+        keys.remove(creator);
+    }
 }
 
 /// Shared keys (anonymous links) get the larger document cap.
@@ -124,30 +170,39 @@ fn key_doc_cap(shed: &str) -> usize {
     class.min(MAX_LIVE_DOCS / DOC_FAIR_SHARE_DIV)
 }
 
-/// One key's hold on one document (D-116 G2): its attached sockets, and whether it opened the
-/// document for a path missing on disk.
+/// One key's hold on one document (D-116 G2): its attached sockets; whether it created the
+/// live document (D-121.3: charged until the document unloads), and for a path missing on disk.
 #[derive(Default)]
 struct KeyDoc {
     sockets: usize,
+    created: bool,
     missing: bool,
 }
 
 /// A socket's hold on its document for its shed key (D-116 G2), kept by route.rs's `Conn`. On
-/// drop the key's record of the document loses this socket, and goes with the key's last one.
+/// drop the key's record of the document loses this socket, and goes with the key's last one
+/// unless the key created the document (D-121.3); the document's socket count drops too.
 pub(crate) struct DocSlot {
     inner: Weak<Inner>,
     shed: String,
     key: String,
+    gen: u64,
 }
 
 impl Drop for DocSlot {
     fn drop(&mut self) {
         let Some(inner) = self.inner.upgrade() else { return };
+        let mut registry = lock(&inner.registry);
+        if let Some(e) = registry.get_mut(&self.key).filter(|e| e.gen == self.gen) {
+            e.sockets = e.sockets.saturating_sub(1);
+            e.last_used = Instant::now();
+        }
         let mut keys = lock(&inner.key_docs);
+        drop(registry);
         let Some(mine) = keys.get_mut(&self.shed) else { return };
         if let Some(d) = mine.get_mut(&self.key) {
             d.sockets = d.sockets.saturating_sub(1);
-            if d.sockets == 0 {
+            if d.sockets == 0 && !d.created {
                 mine.remove(&self.key);
             }
         }
@@ -165,8 +220,9 @@ struct Inner {
     saved_seqs: Arc<Mutex<SavedSeqs>>,
     presence: Presence,
     registry: Mutex<HashMap<String, DocEntry>>,
-    /// Shed key → the documents its attached sockets hold (D-104, D-116 G2); records leave with
-    /// the key's last socket on a document (`DocSlot`). Locked after the registry.
+    /// Shed key → the documents its attached sockets hold (D-104, D-116 G2) and those it created
+    /// (D-121.3); a record leaves with the key's last socket on the document (`DocSlot`), or with
+    /// the document (`uncharge`) if the key created it. Locked after the registry.
     key_docs: Mutex<HashMap<String, HashMap<String, KeyDoc>>>,
     /// Doc key → when its document was last reset (§3.5), at most `reset_keys`.
     resets: Mutex<HashMap<String, Instant>>,
@@ -242,6 +298,14 @@ impl doc::DocRegistry for ActorRegistry {
     fn release(&self, key: &str, gen: u64) {
         if let Some(inner) = self.0.upgrade() {
             Collab { inner }.remove_entry(key, gen);
+        }
+    }
+
+    fn note_clean(&self, key: &str, gen: u64, clean: bool) {
+        let Some(inner) = self.0.upgrade() else { return };
+        let mut registry = lock(&inner.registry);
+        if let Some(e) = registry.get_mut(key).filter(|e| e.gen == gen) {
+            e.clean = clean;
         }
     }
 
@@ -408,7 +472,9 @@ impl Collab {
     pub(crate) fn remove_entry(&self, key: &str, gen: u64) -> bool {
         let mut registry = lock(&self.inner.registry);
         if registry.get(key).is_some_and(|e| e.gen == gen) {
-            registry.remove(key);
+            if let Some(e) = registry.remove(key) {
+                uncharge(&mut lock(&self.inner.key_docs), &e.creator, key);
+            }
             return true;
         }
         false
@@ -445,8 +511,9 @@ impl Collab {
     /// The live entry for `key`, or a new actor (generation + 1). An entry whose mailbox is
     /// closed, or of generation `skip` (it answered `Gone`), is replaced. Caps count under
     /// `conn`'s shed key (D-116): joining a live document meets only the key's cap; a new one
-    /// also meets the key's missing-path cap, the process cap and the headroom rule. The key's
-    /// record is updated under the registry lock and held by the returned handle's slot.
+    /// also meets the key's missing-path cap, the process cap and the headroom rule. A key is
+    /// charged with the documents it created until they unload (D-121.3). The key's record is
+    /// updated under the registry lock and held by the returned handle's slot.
     fn entry_for(
         &self,
         key: &str,
@@ -455,29 +522,31 @@ impl Collab {
         skip: Option<u64>,
         conn: &ConnInit,
         missing: bool,
-    ) -> Result<(DocHandle, u64), (u16, &'static str)> {
+    ) -> Result<(DocHandle, u64), Refusal> {
         let cap = self.inner.limits.doc_inflight_bytes.min(Semaphore::MAX_PERMITS as u64);
         let shed = budget::shed_key(&conn.identity);
-        let slot = || DocSlot { inner: Arc::downgrade(&self.inner), shed: shed.clone(), key: key.to_owned() };
-        let handle = |tx: &mpsc::UnboundedSender<DocCmd>, inflight: &Arc<Semaphore>| DocHandle {
+        let handle = |tx: &mpsc::UnboundedSender<DocCmd>, inflight: &Arc<Semaphore>, gen: u64| DocHandle {
             tx: tx.clone(),
             inflight: inflight.clone(),
             inflight_cap: cap,
-            slot: slot(),
+            slot: DocSlot { inner: Arc::downgrade(&self.inner), shed: shed.clone(), key: key.to_owned(), gen },
         };
         let key_cap = key_doc_cap(&shed);
+        let too_many = |need: usize, missing: bool| Refusal { close: (CLOSE_TRY_AGAIN, TOO_MANY_DOCS), room: Room::Own { missing, need } };
         let (doc, rx, gen) = {
             let mut registry = lock(&self.inner.registry);
             let mut keys = lock(&self.inner.key_docs);
             let mine = keys.get(&shed);
             let holds = mine.is_some_and(|m| m.contains_key(key));
             let others = mine.map_or(0, |m| m.keys().filter(|k| *k != key).count());
-            if let Some(e) = registry.get(key) {
+            if let Some(e) = registry.get_mut(key) {
                 if !e.tx.is_closed() && Some(e.gen) != skip {
                     if !holds && others >= key_cap {
-                        return Err((CLOSE_TRY_AGAIN, TOO_MANY_DOCS));
+                        return Err(too_many(others + 1 - key_cap, false));
                     }
-                    let doc = (handle(&e.tx, &e.inflight), e.gen);
+                    e.sockets += 1;
+                    e.last_used = Instant::now();
+                    let doc = (handle(&e.tx, &e.inflight, e.gen), e.gen);
                     keys.entry(shed.clone()).or_default().entry(key.to_owned()).or_default().sockets += 1;
                     return Ok(doc);
                 }
@@ -487,28 +556,34 @@ impl Collab {
             let others_total = registry.iter().filter(|(k, e)| k.as_str() != key && !e.tx.is_closed()).count();
             let reader = conn.permission == Permission::Read;
             let missing_cap = if reader { READER_MISSING_DOCS } else { WRITER_MISSING_DOCS };
+            let headroom = (MAX_LIVE_DOCS * DOC_HEADROOM_PCT).div_ceil(100);
             let refusal = if missing && missing_held >= missing_cap {
-                Some(if reader { (CLOSE_POLICY, FILE_NOT_FOUND) } else { (CLOSE_TRY_AGAIN, TOO_MANY_DOCS) })
+                let close = if reader { (CLOSE_POLICY, FILE_NOT_FOUND) } else { (CLOSE_TRY_AGAIN, TOO_MANY_DOCS) };
+                Some(Refusal { close, room: Room::Own { missing: true, need: missing_held + 1 - missing_cap } })
             } else if others >= key_cap {
-                Some((CLOSE_TRY_AGAIN, TOO_MANY_DOCS))
-            } else if others_total >= MAX_LIVE_DOCS
+                Some(too_many(others + 1 - key_cap, false))
+            } else if others_total >= MAX_LIVE_DOCS {
+                Some(Refusal { close: (CLOSE_TRY_AGAIN, SERVER_BUSY), room: Room::Any { need: others_total + 1 - MAX_LIVE_DOCS } })
+            } else if others_total >= headroom && others >= DOC_LIGHT_USER_DOCS {
                 // Headroom: near the process cap only light keys open new documents.
-                || (others_total * 100 >= MAX_LIVE_DOCS * DOC_HEADROOM_PCT && others >= DOC_LIGHT_USER_DOCS)
-            {
-                Some((CLOSE_TRY_AGAIN, SERVER_BUSY))
+                Some(Refusal { close: (CLOSE_TRY_AGAIN, SERVER_BUSY), room: Room::Any { need: others_total + 1 - headroom } })
             } else {
                 None
             };
             if let Some(r) = refusal {
                 return Err(r);
             }
+            if let Some(old) = registry.remove(key) {
+                uncharge(&mut keys, &old.creator, key);
+            }
             let d = keys.entry(shed.clone()).or_default().entry(key.to_owned()).or_default();
             d.sockets += 1;
+            d.created = true;
             d.missing = missing;
             let gen = self.inner.next_gen.fetch_add(1, Ordering::Relaxed) + 1;
             let (tx, rx) = mpsc::unbounded_channel();
             let inflight = Arc::new(Semaphore::new(cap as usize));
-            let doc = handle(&tx, &inflight);
+            let doc = handle(&tx, &inflight, gen);
             let entry = DocEntry {
                 tx,
                 gen,
@@ -516,6 +591,11 @@ impl Collab {
                 project_id: project_id.to_owned(),
                 file_path: file_path.to_owned(),
                 _overhead: self.inner.ledger.note_doc_overhead(DOC_OVERHEAD_BYTES),
+                creator: shed.clone(),
+                missing,
+                sockets: 1,
+                last_used: Instant::now(),
+                clean: true,
             };
             registry.insert(key.to_owned(), entry);
             (doc, rx, gen)
@@ -532,6 +612,52 @@ impl Collab {
         Ok((doc, gen))
     }
 
+    /// D-121.3: makes `room` by unloading idle clean documents (no attached socket, nothing
+    /// unsaved), least recently used first, other than `key` and those already `tried`. False,
+    /// unloading none, if too few are idle and clean (or more than `DOC_EVICT_BATCH` must go).
+    /// The actor re-checks (it unloads only with no socket and nothing unsaved; saves nothing).
+    async fn make_room(&self, room: Room, shed: &str, key: &str, tried: &mut Vec<u64>) -> bool {
+        let need = match room {
+            Room::Own { need, .. } | Room::Any { need } => need,
+        };
+        if need == 0 || need > DOC_EVICT_BATCH {
+            return false;
+        }
+        let victims: Vec<(u64, mpsc::UnboundedSender<DocCmd>)> = {
+            let registry = lock(&self.inner.registry);
+            let mut idle: Vec<(Instant, u64, &mpsc::UnboundedSender<DocCmd>)> = registry
+                .iter()
+                .filter(|(k, e)| {
+                    k.as_str() != key
+                        && e.sockets == 0
+                        && e.clean
+                        && !e.tx.is_closed()
+                        && !tried.contains(&e.gen)
+                        && match room {
+                            Room::Own { missing, .. } => e.creator == shed && (!missing || e.missing),
+                            Room::Any { .. } => true,
+                        }
+                })
+                .map(|(_, e)| (e.last_used, e.gen, &e.tx))
+                .collect();
+            if idle.len() < need {
+                return false;
+            }
+            idle.sort_by_key(|(t, gen, _)| (*t, *gen));
+            idle.into_iter().take(need).map(|(_, gen, tx)| (gen, tx.clone())).collect()
+        };
+        let answers: Vec<_> = victims
+            .into_iter()
+            .filter_map(|(gen, tx)| {
+                tried.push(gen);
+                let (reply, answer) = oneshot::channel();
+                tx.send(DocCmd::Evict { reply }).ok().map(|_| answer)
+            })
+            .collect();
+        join_all(answers).await;
+        true
+    }
+
     /// `openDoc` (§2.2 Open): O1, then Attach to the live document or a new actor; a `Gone`
     /// answer (the actor is unloading) spawns a new one, once. On success the actor has queued
     /// the socket's sync (O4); the returned mailbox takes its frames and its Detach. A `Refused`
@@ -542,9 +668,23 @@ impl Collab {
         let file_path = file_path.as_str();
         let missing = self.open_refusal(project_id, file_path).await?;
         let key = doc_key(project_id, file_path);
+        let shed = budget::shed_key(&conn.identity);
         let mut gone = None;
-        for _ in 0..2 {
-            let (doc, gen) = self.entry_for(&key, project_id, file_path, gone, &conn, missing)?;
+        let (mut rounds, mut tried) = (0, Vec::new());
+        let mut attempts = 0;
+        while attempts < 2 {
+            let (doc, gen) = match self.entry_for(&key, project_id, file_path, gone, &conn, missing) {
+                Ok(d) => d,
+                Err(r) => {
+                    // D-121.3: at a cap, unload idle clean documents before refusing.
+                    rounds += 1;
+                    if rounds > DOC_EVICT_ROUNDS || !self.make_room(r.room, &shed, &key, &mut tried).await {
+                        return Err(r.close);
+                    }
+                    continue;
+                }
+            };
+            attempts += 1;
             let (reply, answer) = oneshot::channel();
             if doc.tx.send(DocCmd::Attach { conn: dup(&conn), missing, reply }).is_ok() {
                 match answer.await {
@@ -569,8 +709,16 @@ impl Collab {
             .filter(|(_, e)| project_id.is_none_or(|p| e.project_id == p) && at_or_under(&e.file_path, path))
             .map(|(k, _)| k.clone())
             .collect();
+        if !remove {
+            return keys.iter().filter_map(|k| registry.get(k).map(|e| e.tx.clone())).collect();
+        }
+        let mut charged = lock(&self.inner.key_docs);
         keys.iter()
-            .filter_map(|k| if remove { registry.remove(k).map(|e| e.tx) } else { registry.get(k).map(|e| e.tx.clone()) })
+            .filter_map(|k| {
+                let e = registry.remove(k)?;
+                uncharge(&mut charged, &e.creator, k);
+                Some(e.tx)
+            })
             .collect()
     }
 
@@ -727,9 +875,17 @@ mod tests {
         _dir: tempfile::TempDir,
         root: std::path::PathBuf,
         collab: Collab,
+        /// Doc keys the fake actor treats as holding unsaved changes (it refuses `Evict`).
+        dirty: Arc<Mutex<std::collections::HashSet<String>>>,
     }
 
     async fn caps_world() -> Caps {
+        world(false).await
+    }
+
+    /// The caps world; `real`: real document actors instead of the fake one, which accepts
+    /// every socket, never unloads by itself, and unloads on `Evict` unless its key is `dirty`.
+    async fn world(real: bool) -> Caps {
         let dir = tempfile::tempdir().unwrap();
         let state = state(dir.path());
         seed(&state).await;
@@ -745,20 +901,44 @@ mod tests {
             shutdown: state.shutdown.clone(),
             pool: None,
         };
-        let collab = Collab::with_spawner(
-            deps,
-            Arc::new(|s: ActorSpawn| {
-                let ActorSpawn { mut rx, .. } = s;
-                tokio::spawn(async move {
-                    while let Some(cmd) = rx.recv().await {
-                        if let DocCmd::Attach { reply, .. } = cmd {
-                            let _ = reply.send(AttachReply::Attached);
+        let dirty: Arc<Mutex<std::collections::HashSet<String>>> = Arc::default();
+        let held = dirty.clone();
+        let collab = if real {
+            Collab::new(deps)
+        } else {
+            Collab::with_spawner(
+                deps,
+                Arc::new(move |s: ActorSpawn| {
+                    let ActorSpawn { mut rx, collab, key, gen, .. } = s;
+                    let weak = Arc::downgrade(&collab.inner);
+                    drop(collab);
+                    let dirty = held.clone();
+                    tokio::spawn(async move {
+                        while let Some(cmd) = rx.recv().await {
+                            match cmd {
+                                DocCmd::Attach { reply, .. } => {
+                                    let _ = reply.send(AttachReply::Attached);
+                                }
+                                DocCmd::Evict { reply } => {
+                                    let clean = !lock(&dirty).contains(&key);
+                                    if clean {
+                                        if let Some(inner) = weak.upgrade() {
+                                            Collab { inner }.remove_entry(&key, gen);
+                                        }
+                                    }
+                                    let _ = reply.send(clean);
+                                    if clean {
+                                        return;
+                                    }
+                                }
+                                _ => {}
+                            }
                         }
-                    }
-                });
-            }),
-        );
-        Caps { _dir: dir, root, collab }
+                    });
+                }),
+            )
+        };
+        Caps { _dir: dir, root, collab, dirty }
     }
 
     /// Writes `prefix0.typ` .. `prefix{n-1}.typ` on disk (existing files).
@@ -769,9 +949,13 @@ mod tests {
     }
 
     fn conn(identity: &str, permission: Permission) -> ConnInit {
+        conn_n(identity, permission, 1)
+    }
+
+    fn conn_n(identity: &str, permission: Permission, id: u64) -> ConnInit {
         let (out, _rx) = mpsc::unbounded_channel::<Out>();
         ConnInit {
-            id: 1,
+            id,
             out,
             queued: Arc::default(),
             permission,
@@ -817,7 +1001,8 @@ mod tests {
         // Another identity has its own four; a writer creates missing files.
         held.push(open(&c, "read:other", Permission::Read, "gone4.typ").await.unwrap());
         held.push(open(&c, "user:w", Permission::Write, "gone5.typ").await.unwrap());
-        // gone1's socket detaches: the slot is free again (D-116 G2), even though it stays live.
+        // gone1's socket detaches: it stays charged to its creator, but is idle and clean, so it is
+        // unloaded to admit the next (D-121.3).
         held.remove(1);
         held.push(open(&c, "read:tok", Permission::Read, "gone6.typ").await.unwrap());
     }
@@ -860,7 +1045,7 @@ mod tests {
         }
         assert_eq!(refusal(&open(&c, "links:abc", Permission::Write, "extra1.typ").await), Some((CLOSE_TRY_AGAIN, TOO_MANY_DOCS)));
         held.push(open(&c, "read:link:abc", Permission::Read, "s0.typ").await.unwrap());
-        // d1's only socket of user:w detaches: user:w has room again.
+        // d1's only socket of user:w detaches: d1 is idle and clean, unloaded to make room (D-121.3).
         held.remove(1);
         held.push(open(&c, "user:w", Permission::Write, "extra2.typ").await.unwrap());
     }
@@ -1015,5 +1200,146 @@ mod tests {
         unload(&c, "l0.typ");
         unload(&c, "l2.typ");
         assert_eq!(c.collab.ledger().total(), before);
+    }
+
+    // ── D-121.3: a document is charged to its creator until it unloads ──
+
+    fn is_live(c: &Caps, file: &str) -> bool {
+        lock(&c.collab.inner.registry).contains_key(&doc_key(PROJECT, file))
+    }
+
+    async fn until(mut f: impl FnMut() -> bool) {
+        for _ in 0..150 {
+            if f() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("condition never held");
+    }
+
+    /// D-121.3 (a), the churn repro at a reduced scale: one key opens 7 missing paths, its
+    /// sockets close, it repeats. The closed documents stay charged to it, so it never holds
+    /// more than 16 missing documents (its own idle ones are unloaded to admit the next), and
+    /// another user is always served.
+    #[tokio::test]
+    async fn churning_missing_paths_never_holds_more_than_sixteen_documents() {
+        let c = caps_world().await;
+        let churned = |c: &Caps| lock(&c.collab.inner.registry).values().filter(|e| e.file_path.starts_with("churn/")).count();
+        for round in 0..10 {
+            let mut held = Vec::new();
+            for i in 0..7 {
+                held.push(open(&c, "links:churn", Permission::Write, &format!("churn/{round}/{i}.typ")).await.unwrap());
+            }
+            drop(held);
+            assert!(churned(&c) <= WRITER_MISSING_DOCS, "round {round}: {} live", churned(&c));
+            drop(open(&c, "user:other", Permission::Write, "real.typ").await.unwrap());
+        }
+        // Seventeen at once: the 17th is refused (the sixteen are attached, nothing is idle).
+        let mut held = Vec::new();
+        for i in 0..WRITER_MISSING_DOCS {
+            held.push(open(&c, "links:churn", Permission::Write, &format!("again/{i}.typ")).await.unwrap());
+        }
+        let next = open(&c, "links:churn", Permission::Write, "again/16.typ").await;
+        assert_eq!(refusal(&next), Some((CLOSE_TRY_AGAIN, TOO_MANY_DOCS)));
+        assert_eq!(churned(&c), 0);
+    }
+
+    /// D-121.3 (b): at the process cap, documents with no socket and no unsaved changes are
+    /// unloaded least recently used first, and the newcomer is admitted; a document with unsaved
+    /// changes or an attached socket is never unloaded for this.
+    #[tokio::test]
+    async fn at_the_process_cap_idle_clean_documents_unload_lru_first() {
+        let c = caps_world().await;
+        files(&c, "p", MAX_LIVE_DOCS);
+        files(&c, "late", 3);
+        let headroom = MAX_LIVE_DOCS * DOC_HEADROOM_PCT / 100;
+        let mut held = Vec::new();
+        for n in 0..MAX_LIVE_DOCS {
+            let who = if n < headroom { format!("links:{}", n / FAIR_SHARE) } else { format!("user:l{}", n / (DOC_LIGHT_USER_DOCS - 1)) };
+            held.push(Some(open(&c, &who, Permission::Write, &format!("p{n}.typ")).await.unwrap()));
+        }
+        // Idle, oldest first: p10 (unsaved changes), p11 and p12 (clean); p13 stays attached.
+        lock(&c.dirty).insert(doc_key(PROJECT, "p10.typ"));
+        for n in [10, 11, 12] {
+            held[n] = None;
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        held.push(Some(open(&c, "user:late", Permission::Write, "late0.typ").await.unwrap()));
+        assert!(is_live(&c, "p10.typ") && !is_live(&c, "p11.typ") && is_live(&c, "p12.typ") && is_live(&c, "p13.typ"));
+        held.push(Some(open(&c, "user:late", Permission::Write, "late1.typ").await.unwrap()));
+        assert!(!is_live(&c, "p12.typ"));
+        // Only the document with unsaved changes is idle now: refused, and it stays.
+        assert_eq!(refusal(&open(&c, "user:late", Permission::Write, "late2.typ").await), Some((CLOSE_TRY_AGAIN, SERVER_BUSY)));
+        assert!(is_live(&c, "p10.typ") && is_live(&c, "p13.typ"));
+        assert_eq!(lock(&c.collab.inner.registry).len(), MAX_LIVE_DOCS);
+    }
+
+    fn detach(h: DocHandle, id: u64) {
+        let _ = h.tx.send(DocCmd::Detach { conn_id: id });
+        drop(h);
+    }
+
+    /// A frame inserting `text` from a fresh client.
+    fn insert_frame(text: &str) -> String {
+        use yrs::{ReadTxn, Text, Transact};
+        let d = yrs::Doc::with_client_id(7);
+        let t = d.get_or_insert_text(scan::TEXT_KEY);
+        t.insert(&mut d.transact_mut(), 0, text);
+        let u = d.transact().encode_state_as_update_v1(&yrs::StateVector::default());
+        format!(r#"{{"type":"update","data":{}}}"#, protocol::bytes_json(&u))
+    }
+
+    /// D-121.3 (c): an unedited missing-path document unloads as soon as its last socket leaves
+    /// (the GC delay is 60 s), releasing its creator's charge; an edited one waits for its save.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_unedited_missing_document_unloads_when_its_last_socket_leaves() {
+        let c = world(true).await;
+        let charged = |file: &str| {
+            lock(&c.collab.inner.key_docs).get("user:owner").is_some_and(|m| m.contains_key(&doc_key(PROJECT, file)))
+        };
+        let a = c.collab.open(PROJECT, "new.typ", conn_n("user:owner", Permission::Write, 1)).await.unwrap();
+        let b = c.collab.open(PROJECT, "new.typ", conn_n("user:owner", Permission::Write, 2)).await.unwrap();
+        detach(a, 1);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(is_live(&c, "new.typ"));
+        detach(b, 2);
+        until(|| !is_live(&c, "new.typ")).await;
+        assert!(!charged("new.typ"));
+
+        let e = c.collab.open(PROJECT, "edited.typ", conn_n("user:owner", Permission::Write, 3)).await.unwrap();
+        e.tx.send(DocCmd::Frame { conn_id: 3, text: insert_frame("hi"), permit: Default::default() }).unwrap();
+        assert_eq!(c.collab.live_text(PROJECT, "edited.typ").await.as_deref(), Some("hi"));
+        detach(e, 3);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(is_live(&c, "edited.typ") && charged("edited.typ"));
+        c.collab.flush_all().await;
+    }
+
+    async fn evict(c: &Caps, file: &str) -> bool {
+        let tx = lock(&c.collab.inner.registry).get(&doc_key(PROJECT, file)).map(|e| e.tx.clone()).unwrap();
+        let (reply, answer) = oneshot::channel();
+        tx.send(DocCmd::Evict { reply }).unwrap();
+        answer.await.unwrap()
+    }
+
+    /// D-121.3: the actor unloads on `Evict` only with no socket and nothing unsaved.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_actor_evicts_only_when_idle_and_clean() {
+        let c = world(true).await;
+        let e = c.collab.open(PROJECT, "edited.typ", conn_n("user:owner", Permission::Write, 1)).await.unwrap();
+        e.tx.send(DocCmd::Frame { conn_id: 1, text: insert_frame("hi"), permit: Default::default() }).unwrap();
+        assert_eq!(c.collab.live_text(PROJECT, "edited.typ").await.as_deref(), Some("hi"));
+        detach(e, 1);
+        assert!(!evict(&c, "edited.typ").await, "unsaved changes");
+        let r = c.collab.open(PROJECT, "real.typ", conn_n("user:owner", Permission::Write, 2)).await.unwrap();
+        assert!(!evict(&c, "real.typ").await, "an attached socket");
+        assert!(is_live(&c, "edited.typ") && is_live(&c, "real.typ"));
+        // Saved, the idle document is clean: it unloads.
+        c.collab.flush_project(PROJECT).await;
+        assert!(evict(&c, "edited.typ").await);
+        assert!(!is_live(&c, "edited.typ"));
+        detach(r, 2);
+        c.collab.flush_all().await;
     }
 }

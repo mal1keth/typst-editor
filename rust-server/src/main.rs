@@ -21,6 +21,8 @@ fn main() {
             std::process::exit(1);
         }
     };
+    // D-108.4: leftovers of writes a previous process did not finish.
+    typst_editor_server::storage::clear_write_tmp(&config.data_dir);
     let runtime = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
         Ok(rt) => rt,
         Err(e) => {
@@ -29,7 +31,7 @@ fn main() {
         }
     };
     let result = runtime.block_on(typst_editor_server::run(config));
-    runtime.shutdown_timeout(Duration::from_secs(1));
+    runtime.shutdown_timeout(Duration::from_secs(5));
     if let Err(e) = result {
         tracing::error!("Server failed: {e}");
         std::process::exit(1);

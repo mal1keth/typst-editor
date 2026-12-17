@@ -77,6 +77,68 @@ describe.skipIf(TARGET === "node")("D-102: the write-stall rule (F4)", () => {
     expect(honest.ws.readyState).toBe(1);
   }, 150_000);
 
+  /** A write-link socket (one IP, like D-121.4's repro) that stops reading as soon as it is open. */
+  function stalledWriter(projectId: string, link: string, i: number): WsConn {
+    const c = connect(server, projectId, FILE, { shareToken: link, session: `wstall-${i}-012345`, realIp: "10.46.0.1" });
+    c.ws.once("open", () => c.pause());
+    sockets.push(c);
+    return c;
+  }
+
+  // R6-S (D-121.4, H4): every socket's sync shares the document's data; the write-stall rule still
+  // drops writers that never read, and an honest writer gets the whole sync intact.
+  it("30 write-link sockets that never read a 2 MB document are dropped; an honest writer gets it all", async () => {
+    const text = "w".repeat(2 * MIB);
+    const projectId = createProject(server, db, ownerId, { [FILE]: text });
+    const link = createShareLink(db, projectId, ownerId, { permission: "write" });
+
+    const stalls = Array.from({ length: 30 }, (_, i) => stalledWriter(projectId, link, i + 1));
+    await Promise.all(stalls.map((c) => new Promise<void>((r) => c.ws.once("open", () => r()))));
+
+    const honest = connect(server, projectId, FILE, { shareToken: link, session: "whonest-0123456789", realIp: "10.46.1.1" });
+    sockets.push(honest);
+    const sync = await honest.next("sync", { ms: 60_000 });
+    expect(sync.type).toBe("sync");
+    expect(sync.readOnly).toBeUndefined();
+    expect(typeof sync.lineage).toBe("string");
+    expect(docText(syncDoc(sync))).toBe(text);
+
+    await sleep(STALL_WINDOW_MS + KERNEL_SLACK_MS);
+    for (const c of stalls) c.resume();
+    const closed = await Promise.all(
+      stalls.map((c) => Promise.race([c.closed, sleep(15_000).then(() => ({ code: -1, reason: "still open" }))])),
+    );
+    expect(closed.map((c) => c.code)).toEqual(stalls.map(() => 1006));
+    expect(stalls.map((c) => c.count("sync"))).toEqual(stalls.map(() => 0));
+    expect(honest.ws.readyState).toBe(1);
+  }, 150_000);
+
+  // D-121.4 (H4): the release RSS row of the repro, run only in the final release run
+  // (RUST_SERVER_BIN=rust-server/target/release/typst-editor-server PARITY_FINAL_RUN=1).
+  it.skipIf(process.env.PARITY_FINAL_RUN !== "1")(
+    "[final release run] 200 write-link sockets from one IP that never read a 2 MB document grow RSS by at most 60 MB",
+    async () => {
+      const text = "v".repeat(2 * MIB + 100 * 1024);
+      const projectId = createProject(server, db, ownerId, { [FILE]: text });
+      const link = createShareLink(db, projectId, ownerId, { permission: "write" });
+      const honest = connect(server, projectId, FILE, { shareToken: link, session: "rss-whonest-01234", realIp: "10.47.1.1" });
+      sockets.push(honest);
+      await honest.next("sync", { ms: 60_000 });
+      await sleep(1_000);
+      const before = rssKib(server.port);
+
+      // Four links: each link identity holds at most 64 sockets (D-104's per-identity cap).
+      const links = Array.from({ length: 4 }, () => createShareLink(db, projectId, ownerId, { permission: "write" }));
+      const stalls = Array.from({ length: 200 }, (_, i) => stalledWriter(projectId, links[i % 4]!, 1_000 + i));
+      await Promise.all(stalls.map((c) => new Promise<void>((r) => c.ws.once("open", () => r()))));
+      await sleep(5_000);
+      const during = rssKib(server.port);
+      console.log(`RSS before ${before} KiB, with 200 stalled writers ${during} KiB`);
+      expect(during - before).toBeLessThanOrEqual(60 * 1024);
+    },
+    150_000,
+  );
+
   // D-110/D-112: an RSS row. It needs a release build (RUST_SERVER_BIN) and HEAVY_EXCLUSIVE=1, so it
   // runs only in the final release run on the final tip, never in a leaf's acceptance.
   it.skipIf(process.env.HEAVY_EXCLUSIVE !== "1")(

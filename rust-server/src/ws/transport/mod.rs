@@ -182,7 +182,7 @@ pub(crate) async fn upgrade(State(state): State<AppState>, OriginalUri(uri): Ori
         Err(rejection) => return rejection,
     };
     let peer = parts.extensions.get::<ConnectInfo<SocketAddr>>().map(|c| c.0);
-    let ip = client_ip(&parts.headers, peer);
+    let ip = client_ip(&parts.headers, peer, &state.config.trusted_proxies);
     let collab = state.collab.clone();
     let shared = collab.inner.transport.clone();
     let decision = route::prepare(&state, uri.path(), uri.query(), &parts.headers, peer).await;
@@ -338,7 +338,8 @@ mod tests {
         // A masked 70 KiB frame: 70 KiB of payload, 8 bytes of length and 4 of mask, 2 of header.
         assert_eq!(counters.read(), 70 * 1024 + 14);
         assert_eq!(counters.partial(), 0);
-        server.send(axum::extract::ws::Message::Text("hi".into())).await.unwrap();
+        // SWARM-PATCH(R6-S): `WsSocket` sinks `Outbound` now (D-121.4's shared sync).
+        server.send(sink::Outbound::Msg(axum::extract::ws::Message::Text("hi".into()))).await.unwrap();
         assert_eq!(client.next().await.unwrap().unwrap(), TsMessage::text("hi"));
         assert_eq!(counters.written(), 4);
 

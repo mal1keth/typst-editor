@@ -74,6 +74,10 @@ pub trait DocRegistry: Send + Sync + 'static {
     /// §3.4: the ledger is over budget: run `MemoryLedger::relief` and reach the actors it
     /// names (Unload: a flush and unload; DropMirror: that actor drops its mirror).
     fn relieve(&self) {}
+    /// D-121.3: whether generation `gen` of `key` has nothing unsaved (no changes, no save in
+    /// flight), reported when it changes (a new document starts clean); a cap unloads idle clean
+    /// documents first.
+    fn note_clean(&self, _key: &str, _gen: u64, _clean: bool) {}
 }
 
 /// The process-wide dependencies every actor shares (built once by `Collab`).
@@ -275,6 +279,8 @@ pub(super) struct Actor {
     attach_waiters: Vec<oneshot::Sender<AttachReply>>,
     end_waiters: Vec<oneshot::Sender<()>>,
     done: bool,
+    /// What `DocRegistry::note_clean` was last told (D-121.3).
+    reported_clean: bool,
 }
 
 fn new_doc(client_id: u64) -> (Doc, TextRef) {
@@ -361,6 +367,7 @@ impl Actor {
             attach_waiters: Vec::new(),
             end_waiters: Vec::new(),
             done: false,
+            reported_clean: true,
             env,
         };
         // The opener's Attach follows: until it lands, memory relief must not unload this document.
@@ -377,6 +384,7 @@ impl Actor {
             });
             let Some(cmd) = next else { break };
             a.dispatch(cmd);
+            a.report_clean();
         }
         if !a.done {
             // Every sender is gone (the registry was dropped): nothing can reach this document.
@@ -412,7 +420,38 @@ impl Actor {
                     self.begin_unload(Ending::Shutdown);
                 }
             }
+            DocCmd::Evict { reply } => {
+                let _ = reply.send(self.evict());
+            }
         }
+    }
+
+    /// D-121.3: nothing unsaved (no changes, no save in flight).
+    fn is_clean(&self) -> bool {
+        !self.dirty && self.inflight.is_none()
+    }
+
+    fn report_clean(&mut self) {
+        let clean = self.is_clean();
+        if !self.done && clean != self.reported_clean {
+            self.reported_clean = clean;
+            self.env.registry.note_clean(&self.key, self.env.gen, clean);
+        }
+    }
+
+    /// D-121.3: a cap needs room. A live document with no socket and nothing unsaved unloads
+    /// now (a Gc ending: it saves nothing, being clean); true once it is gone.
+    fn evict(&mut self) -> bool {
+        if self.phase != Phase::Live || !self.conns.is_empty() || !self.is_clean() || !self.pending_flush.is_empty() {
+            return false;
+        }
+        self.begin_unload(Ending::Gc);
+        self.done
+    }
+
+    /// D-121.3: opened for a path missing on disk and never edited (nothing to save).
+    fn unedited_missing(&self) -> bool {
+        self.disk_behind && self.version == 0 && self.is_clean()
     }
 
     // ── Sockets ────────────────────────────────────────────────────────
@@ -451,12 +490,15 @@ impl Actor {
         let _ = reply.send(AttachReply::Attached);
     }
 
-    /// L1: the last socket arms the GC.
+    /// L1: the last socket arms the GC. D-121.3: an unedited missing-path document unloads at
+    /// once instead (it has nothing to save), releasing its creator's charge.
     fn detach(&mut self, conn_id: u64) {
         let Some(i) = self.idx(conn_id) else { return };
         self.conns.remove(i);
         self.env.ledger.set_sockets(self.env.gen, self.conns.len());
-        if self.conns.is_empty() && self.phase == Phase::Live && self.gc_due.is_none() {
+        if self.conns.is_empty() && self.phase == Phase::Live && self.unedited_missing() {
+            self.begin_unload(Ending::Gc);
+        } else if self.conns.is_empty() && self.phase == Phase::Live && self.gc_due.is_none() {
             let at = Instant::now() + self.env.gc_delay;
             let h = self.arm(at, || DocCmd::GcTimer);
             self.gc_due = Some((at, h));
@@ -510,8 +552,30 @@ impl Actor {
         let data = self.sync_data();
         let c = &self.conns[i];
         let saved = self.lock_saved().get(&self.key, &c.seq_key);
-        let msg = proto::sync_msg(&data, &self.lineage, self.disk_hash.as_deref(), saved, c.missing, c.read_only);
-        self.send_checked(i, &Arc::from(msg));
+        // D-121.4 (H4): only the head is this socket's; `data` is the document's shared cache.
+        let head = proto::sync_head(&self.lineage, self.disk_hash.as_deref(), saved, c.missing, c.read_only);
+        self.send_sync_checked(i, head, data);
+    }
+
+    /// `send_checked` for the sync: the same 1013 rule; the socket's `queued` counts the head,
+    /// the tail and one fragment of the shared data (`Out::sync_queued_bytes`).
+    fn send_sync_checked(&mut self, i: usize, head: String, shared: Arc<str>) {
+        use std::sync::atomic::Ordering;
+        let limit = self.env.limits.sync_buffer_bytes;
+        let c = &mut self.conns[i];
+        if c.closed {
+            return;
+        }
+        if c.queued.load(Ordering::SeqCst) as u64 > limit {
+            let _ = c.out.send(Out::Close(CLOSE_TRY_AGAIN, proto::SEND_BUFFER_FULL.into()));
+            c.closed = true;
+            return;
+        }
+        let n = Out::sync_queued_bytes(&head, &shared, proto::SYNC_TAIL);
+        c.queued.fetch_add(n, Ordering::SeqCst);
+        if c.out.send(Out::Sync { head, shared, tail: proto::SYNC_TAIL }).is_err() {
+            c.queued.fetch_sub(n, Ordering::SeqCst);
+        }
     }
 
     /// `bytes_json` of main's state, cached per version (HO:158).
@@ -828,6 +892,10 @@ fn answer_gone(cmd: DocCmd) {
         }
         DocCmd::LiveText { reply } => {
             let _ = reply.send(None);
+        }
+        // Gone already: its entry is released.
+        DocCmd::Evict { reply } => {
+            let _ = reply.send(true);
         }
         _ => {}
     }

@@ -18,6 +18,9 @@ use super::limits::Limits;
 use super::protocol::{MALFORMED, NON_TEXT, OTHER_TAB};
 use super::scan::{reduce, scan_update_v1_capped, KnownDeletes, ScanError};
 
+/// D-124: the scan cap's floor (structs or ranges); its records stay under about 5 MB.
+const SCAN_CAP_FLOOR: u64 = 65_536;
+
 /// Client id → owner_sid of the session that claimed it (PROPOSED D-050).
 #[derive(Debug, Clone, Default)]
 pub struct Owners {
@@ -105,8 +108,10 @@ pub fn admit_timed(
     l: &Limits,
 ) -> (Verdict, std::time::Duration) {
     let started = std::time::Instant::now();
-    // D-108.3: the scan stops at twice the hard struct cap or twice the new-range cap.
-    let cap = |n: u64| usize::try_from(n.saturating_mul(2)).unwrap_or(usize::MAX);
+    // D-108.3: the scan stops at twice the hard struct cap or twice the new-range cap. D-124: never
+    // below SCAN_CAP_FLOOR, so a small configured ceiling is still enforced by the ceiling check
+    // (a reset without a strike, D-074), not pre-empted by the scan.
+    let cap = |n: u64| usize::try_from(n.saturating_mul(2).max(SCAN_CAP_FLOOR)).unwrap_or(usize::MAX);
     let scanned = scan_update_v1_capped(frame, cap(l.hard_structs), cap(l.max_new_ranges));
     let scan = started.elapsed();
     (admit_scanned(txn, scanned, frame, sv, known, owners, sid, l), scan)

@@ -418,7 +418,9 @@ pub fn bytes_json(bytes: &[u8]) -> String {
 }
 
 /// S1: `{type: "sync", data, lineage, diskHash?, savedSeq?, missing?: true, readOnly?: true}`;
-/// `data_json` is `bytes_json` of the document's state.
+/// `data_json` is `bytes_json` of the document's state. The whole message, as Node writes it: the
+/// reference the split form (`sync_head` + data + `SYNC_TAIL`) is checked against.
+#[cfg(test)]
 pub fn sync_msg(
     data_json: &str,
     lineage: &str,
@@ -449,6 +451,34 @@ pub fn sync_msg(
     out.push('}');
     out
 }
+
+/// D-121.4 (H4): S1 split for a shared payload. The per-socket head holds every field but `data`,
+/// then `"data":`; the document's cached `bytes_json` follows (one shared `Arc<str>`), then
+/// `SYNC_TAIL`. Joined, it is the same JSON value as `sync_msg` (key order aside).
+pub fn sync_head(lineage: &str, disk_hash: Option<&str>, saved_seq: Option<f64>, missing: bool, read_only: bool) -> String {
+    let mut out = String::with_capacity(128);
+    out.push_str(r#"{"type":"sync","lineage":"#);
+    write_js_str(&mut out, lineage);
+    if let Some(h) = disk_hash {
+        out.push_str(r#","diskHash":"#);
+        write_js_str(&mut out, h);
+    }
+    if let Some(n) = saved_seq {
+        out.push_str(r#","savedSeq":"#);
+        write_js_num(&mut out, n);
+    }
+    if missing {
+        out.push_str(r#","missing":true"#);
+    }
+    if read_only {
+        out.push_str(r#","readOnly":true"#);
+    }
+    out.push_str(r#","data":"#);
+    out
+}
+
+/// What closes a sync after its `data` (`sync_head`).
+pub const SYNC_TAIL: &str = "}";
 
 /// S2: `{type: "update", data}`.
 pub fn update_msg(update: &[u8]) -> String {
@@ -600,6 +630,31 @@ mod tests {
 
     const S: &str = "a\"b\\c\n\u{1}\u{1f}\u{7f} é 😀 \u{2028}\t\u{8}\u{c}\r/";
     const S_JSON: &str = "\"a\\\"b\\\\c\\n\\u0001\\u001f\u{7f} é 😀 \u{2028}\\t\\b\\f\\r/\"";
+
+    /// R6-S (D-121.4): the split sync (head, then the shared `data`, then the tail) is the same JSON
+    /// value as the whole message, for readers and writers, with and without savedSeq etc.
+    #[test]
+    fn the_split_sync_is_the_same_json_value_as_the_whole_message() {
+        let data = bytes_json(&[0, 1, 127, 128, 255]);
+        type Case<'a> = (&'a str, Option<&'a str>, Option<f64>, bool, bool);
+        let cases: [Case; 5] = [
+            ("L", None, None, false, false),
+            (S, Some("abc"), Some(1.5), true, true),
+            ("lin", Some(S), Some(42.0), false, false),
+            ("lin", None, Some(1e21), false, true),
+            ("lin", Some("h"), None, true, false),
+        ];
+        for (lineage, hash, seq, missing, read_only) in cases {
+            let whole: serde_json::Value =
+                serde_json::from_str(&sync_msg(&data, lineage, hash, seq, missing, read_only)).unwrap();
+            let head = sync_head(lineage, hash, seq, missing, read_only);
+            assert!(head.ends_with(r#""data":"#), "{head}");
+            let joined = format!("{head}{data}{SYNC_TAIL}");
+            let split: serde_json::Value = serde_json::from_str(&joined).unwrap();
+            assert_eq!(split, whole, "{joined}");
+            assert_eq!(joined.len(), sync_msg(&data, lineage, hash, seq, missing, read_only).len());
+        }
+    }
 
     #[test]
     fn builders_match_json_stringify() {

@@ -15,7 +15,9 @@ async fn open_ip(w: &Real, query: &str, user: Option<&str>, ip: &str) -> Client 
         headers.insert(COOKIE, format!("token={}", jwt(&w.state, u)).parse().unwrap());
     }
     headers.insert("x-real-ip", ip.parse().unwrap());
-    let d = prepare(&w.state, &format!("/ws/yjs/{PROJECT}/main.typ"), Some(query), &headers, None).await;
+    // D-121.5: X-Real-IP is believed only from a trusted proxy; the peer is loopback, as Caddy is.
+    let proxy = Some(std::net::SocketAddr::from(([127, 0, 0, 1], 40_000)));
+    let d = prepare(&w.state, &format!("/ws/yjs/{PROJECT}/main.typ"), Some(query), &headers, proxy).await;
     start(&w.collab, d)
 }
 
@@ -77,6 +79,26 @@ async fn r3_reader_connects_are_limited_per_ip() {
     tokio::time::sleep(Duration::from_millis(1_100)).await;
     let mut later = viewer(&w, 5, "10.0.2.1").await;
     next_json(&mut later, "sync").await.expect("refilled");
+}
+
+/// H5 (D-121.5): a forged X-Real-IP from an untrusted peer is ignored; from a trusted peer it is used.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn h5_x_real_ip_is_believed_only_from_a_trusted_peer() {
+    let w = real_with(100, "").await;
+    let mut headers = HeaderMap::new();
+    headers.insert("x-real-ip", "6.6.6.6".parse().unwrap());
+    let ip_for = |peer: &str| {
+        let w = &w;
+        let headers = headers.clone();
+        let peer = std::net::SocketAddr::new(peer.parse().unwrap(), 5000);
+        async move {
+            let q = "v=2&session=viewer000000AAAA&shareToken=rl";
+            let d = prepare(&w.state, &format!("/ws/yjs/{PROJECT}/main.typ"), Some(q), &headers, Some(peer)).await;
+            d.ok().map(|a| a.client_ip)
+        }
+    };
+    assert_eq!(ip_for("10.0.9.1").await.as_deref(), Some("10.0.9.1"));
+    assert_eq!(ip_for("127.0.0.1").await.as_deref(), Some("6.6.6.6"));
 }
 
 /// D-118 G4: with no X-Real-IP the client IP is the TCP peer, so readers from different peers

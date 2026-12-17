@@ -13,6 +13,7 @@ name = "typst-editor-server"
 path = "src/main.rs"
 
 [dependencies]
+libc = "0.2"
 axum = { version = "0.8.9", features = ["ws", "macros"] }
 tower = "0.5.3"
 tokio-tungstenite = "0.29.0"

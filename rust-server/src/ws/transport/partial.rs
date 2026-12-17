@@ -1,14 +1,22 @@
-//! D-101's partial-frame budgets and stall rule, enforced through each socket's `ReadGate`.
+//! D-101's partial-frame budgets and stall rule, with D-121.2's lifetime and eviction,
+//! enforced through each socket's `ReadGate`.
 //!
-//! A socket's partial bytes (read since its last delivered message, `IoCounters::partial`) are
-//! free up to 64 KiB; above that it draws 64 KiB steps from a process budget (256 MiB) and its
-//! IP's budget (64 MiB), each step also held as a ledger charge (`note_doc_overhead`). When a
-//! step can't be drawn the read pauses (TCP backpressure) until a release wakes it; waiters
-//! are served first come, first served. A delivered message releases its draws at once.
+//! A socket's partial bytes (read since its last delivered data message,
+//! `IoCounters::partial`; control frames never deliver one, D-121.1) are free up to 64 KiB;
+//! above that it draws 64 KiB steps from a process budget (256 MiB) and its IP's budget
+//! (16 MiB, D-121.2c), each step also held as a ledger charge (`note_doc_overhead`). A
+//! delivered message releases its draws at once.
+//!
+//! When a step can't be drawn, the holder (not the requester) with the most drawn bytes in the
+//! full budget whose unfinished message is at least 2 s old is evicted: its read fails
+//! (`ConnectionAborted`, the connection drops without a close frame), its draws are released
+//! and the draw is retried. Only if no holder is evictable does the read pause (TCP
+//! backpressure) until a release, or a holder turning evictable, wakes it; waiters are served
+//! first come, first served (D-121.2b).
 //!
 //! Stall rule: while a frame is partial and the gate is polled (not paused by a budget), at
-//! least 16 KiB must arrive within each 30 s, else the read fails (`TimedOut`) and the
-//! connection drops without a close frame.
+//! least 16 KiB must arrive within each 30 s, else the read fails (`TimedOut`). Lifetime: an
+//! unfinished message lives at most 120 s from its first byte, paused or not (D-121.2a).
 
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
@@ -30,7 +38,7 @@ pub(crate) trait ReadGate: Send + Sync {
     /// the reader through `counters.wake_read()`. `Ready(Err)`: drop the connection.
     fn poll_read(&self, cx: &mut Context<'_>, counters: &IoCounters) -> Poll<io::Result<()>>;
 
-    /// A whole message was delivered (`IoCounters::mark_delivered`): release what it drew.
+    /// A whole data message was delivered (`IoCounters::mark_delivered`): release what it drew.
     fn delivered(&self) {}
 }
 
@@ -40,12 +48,17 @@ pub(crate) const PARTIAL_FREE_BYTES: u64 = 64 * 1024;
 pub(crate) const PARTIAL_STEP_BYTES: u64 = 64 * 1024;
 /// D-101 `YJS_PARTIAL_PROCESS_BYTES`: the process budget for partial bytes above the free ones.
 pub(crate) const PARTIAL_PROCESS_BYTES: u64 = 256 * 1024 * 1024;
-/// D-101 `YJS_PARTIAL_PER_IP_BYTES`: one IP's budget for partial bytes above the free ones.
-pub(crate) const PARTIAL_PER_IP_BYTES: u64 = 64 * 1024 * 1024;
+/// D-121.2c `YJS_PARTIAL_PER_IP_BYTES`: one IP's budget for partial bytes above the free ones
+/// (the process budget / 16).
+pub(crate) const PARTIAL_PER_IP_BYTES: u64 = 16 * 1024 * 1024;
 /// D-101 `YJS_PARTIAL_STALL_BYTES`: bytes that must arrive per stall window.
 pub(crate) const PARTIAL_STALL_BYTES: u64 = 16 * 1024;
 /// D-101 `YJS_PARTIAL_STALL_MS`: the stall window.
 pub(crate) const PARTIAL_STALL_WINDOW: Duration = Duration::from_secs(30);
+/// D-121.2a `YJS_PARTIAL_MAX_MS`: an unfinished message's lifetime from its first byte.
+pub(crate) const PARTIAL_MAX_MS: u64 = 120_000;
+/// D-121.2b: an unfinished message at least this old may be evicted to satisfy a draw.
+pub(crate) const PARTIAL_EVICT_AGE: Duration = Duration::from_secs(2);
 
 /// The numbers a `PartialBudget` enforces.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -56,6 +69,10 @@ pub(crate) struct PartialLimits {
     pub per_ip_bytes: u64,
     pub stall_bytes: u64,
     pub stall_window: Duration,
+    /// D-121.2a: an unfinished message's lifetime, paused or not.
+    pub max_lifetime: Duration,
+    /// D-121.2b: the age from which a holder may be evicted.
+    pub evict_age: Duration,
 }
 
 impl PartialLimits {
@@ -66,6 +83,8 @@ impl PartialLimits {
         per_ip_bytes: PARTIAL_PER_IP_BYTES,
         stall_bytes: PARTIAL_STALL_BYTES,
         stall_window: PARTIAL_STALL_WINDOW,
+        max_lifetime: Duration::from_millis(PARTIAL_MAX_MS),
+        evict_age: PARTIAL_EVICT_AGE,
     };
 }
 
@@ -109,50 +128,49 @@ impl Inner {
     }
 }
 
-/// The budgets' use and the sockets waiting for room, oldest first.
+/// The budgets' use, every socket's draws and the sockets waiting for room, oldest first.
 #[derive(Default)]
 struct Pool {
     process: u64,
     per_ip: HashMap<Arc<str>, u64>,
+    holders: HashMap<u64, Holder>,
     waiters: VecDeque<Waiter>,
+}
+
+/// One socket's share of the pool (kept here so another socket's draw can evict it).
+struct Holder {
+    ip: Arc<str>,
+    /// Steps drawn for the unfinished message.
+    steps: u64,
+    /// The ledger charge of each step.
+    charges: Vec<WaitingBytes>,
+    /// When the unfinished message's first byte was seen.
+    started: Option<Instant>,
+    /// Evicted by another socket's draw (D-121.2b): its next read fails.
+    evicted: bool,
+    /// The reader's waker, to wake it when it is evicted.
+    waker: Option<Waker>,
 }
 
 struct Waiter {
     id: u64,
     ip: Arc<str>,
     waker: Waker,
+    /// Queued behind earlier waiters while there was room: once they take it, it is woken to
+    /// look again (it may have to evict).
+    deferred: bool,
 }
+
+/// Why a draw failed: the earliest time a holder in its way turns evictable, if any.
+type Wait = Option<Instant>;
 
 impl Pool {
     fn ip_used(&self, ip: &str) -> u64 {
         self.per_ip.get(ip).copied().unwrap_or(0)
     }
 
-    /// Draws one step for socket `id` from `ip` if the budgets have room and no socket that
-    /// waited longer could draw it; otherwise queues (or re-registers) the socket.
-    fn try_draw(&mut self, l: &PartialLimits, id: u64, ip: &Arc<str>, waker: &Waker) -> bool {
-        let pos = self.waiters.iter().position(|w| w.id == id);
-        let process_room = self.process.saturating_add(l.step_bytes) <= l.process_bytes;
-        let ip_room = |p: &Pool, ip: &str| p.ip_used(ip).saturating_add(l.step_bytes) <= l.per_ip_bytes;
-        let ahead = pos.unwrap_or(self.waiters.len());
-        let earlier_fits = self.waiters.iter().take(ahead).any(|w| ip_room(self, &w.ip));
-        if process_room && ip_room(self, ip) && !earlier_fits {
-            self.process += l.step_bytes;
-            *self.per_ip.entry(ip.clone()).or_insert(0) += l.step_bytes;
-            if let Some(p) = pos {
-                self.waiters.remove(p);
-            }
-            return true;
-        }
-        match pos {
-            Some(p) => self.waiters[p].waker.clone_from(waker),
-            None => self.waiters.push_back(Waiter { id, ip: ip.clone(), waker: waker.clone() }),
-        }
-        false
-    }
-
     /// Returns `steps` steps drawn from `ip`.
-    fn release(&mut self, l: &PartialLimits, ip: &Arc<str>, steps: u64) {
+    fn give_back(&mut self, l: &PartialLimits, ip: &Arc<str>, steps: u64) {
         let bytes = steps.saturating_mul(l.step_bytes);
         self.process = self.process.saturating_sub(bytes);
         if let Some(used) = self.per_ip.get_mut(ip) {
@@ -173,19 +191,119 @@ impl Pool {
         }
     }
 
-    /// The wakers of the oldest waiters that the room now left can serve (one step each).
+    /// Returns everything socket `id` drew and takes it off the waiters; true if anything was
+    /// (so others may now fit).
+    fn release(&mut self, l: &PartialLimits, id: u64) -> bool {
+        let queued = self.forget(id);
+        let Some(h) = self.holders.get_mut(&id) else { return queued };
+        let (ip, steps) = (h.ip.clone(), std::mem::take(&mut h.steps));
+        h.charges.clear();
+        self.give_back(l, &ip, steps);
+        queued || steps > 0
+    }
+
+    /// Draws one step for socket `id` if the budgets have room and no socket that waited
+    /// longer could draw it. Without room, evicts the largest evictable holder in the full
+    /// budget and retries (D-121.2b); if none, queues (or re-registers) the socket. Evicted
+    /// sockets' wakers are pushed to `woken`.
+    fn try_draw(
+        &mut self,
+        l: &PartialLimits,
+        id: u64,
+        now: Instant,
+        waker: &Waker,
+        woken: &mut Vec<Waker>,
+    ) -> Result<(), Wait> {
+        let Some(ip) = self.holders.get(&id).map(|h| h.ip.clone()) else { return Err(None) };
+        let mut evicted_any = false;
+        loop {
+            let pos = self.waiters.iter().position(|w| w.id == id);
+            let process_room = self.process.saturating_add(l.step_bytes) <= l.process_bytes;
+            let ip_room = |p: &Pool, ip: &str| p.ip_used(ip).saturating_add(l.step_bytes) <= l.per_ip_bytes;
+            let this_ip_room = ip_room(self, &ip);
+            if process_room && this_ip_room {
+                // A socket that evicted takes the room it made; otherwise first come, first served.
+                let ahead = pos.unwrap_or(self.waiters.len());
+                let earlier_fits = !evicted_any && self.waiters.iter().take(ahead).any(|w| ip_room(self, &w.ip));
+                if !earlier_fits {
+                    self.process += l.step_bytes;
+                    *self.per_ip.entry(ip.clone()).or_insert(0) += l.step_bytes;
+                    if let Some(p) = pos {
+                        self.waiters.remove(p);
+                    }
+                    if let Some(h) = self.holders.get_mut(&id) {
+                        h.steps += 1;
+                    }
+                    return Ok(());
+                }
+                self.queue(id, &ip, pos, waker, true);
+                return Err(None);
+            }
+            // The full budget: the IP's if it is full (other IPs' draws don't free it), else the process's.
+            let same_ip_only = !this_ip_room;
+            let mut victim: Option<(u64, u64, Instant)> = None;
+            let mut retry_at: Wait = None;
+            for (&hid, h) in &self.holders {
+                if hid == id || h.evicted || h.steps == 0 || (same_ip_only && h.ip != ip) {
+                    continue;
+                }
+                let Some(started) = h.started else { continue };
+                let ripe = started + l.evict_age;
+                if now >= ripe {
+                    let better = match victim {
+                        None => true,
+                        Some((vid, steps, s)) => (h.steps, std::cmp::Reverse(started), std::cmp::Reverse(hid))
+                            > (steps, std::cmp::Reverse(s), std::cmp::Reverse(vid)),
+                    };
+                    if better {
+                        victim = Some((hid, h.steps, started));
+                    }
+                } else {
+                    retry_at = Some(retry_at.map_or(ripe, |r: Instant| r.min(ripe)));
+                }
+            }
+            let Some((vid, _, _)) = victim else {
+                self.queue(id, &ip, pos, waker, false);
+                return Err(retry_at);
+            };
+            self.release(l, vid);
+            if let Some(h) = self.holders.get_mut(&vid) {
+                h.evicted = true;
+                h.started = None;
+                if let Some(w) = h.waker.take() {
+                    woken.push(w);
+                }
+            }
+            evicted_any = true;
+        }
+    }
+
+    fn queue(&mut self, id: u64, ip: &Arc<str>, pos: Option<usize>, waker: &Waker, deferred: bool) {
+        match pos {
+            Some(p) => {
+                let w = &mut self.waiters[p];
+                w.waker.clone_from(waker);
+                w.deferred = deferred;
+            }
+            None => self.waiters.push_back(Waiter { id, ip: ip.clone(), waker: waker.clone(), deferred }),
+        }
+    }
+
+    /// The wakers of the oldest waiters that the room now left can serve (one step each), and
+    /// of the deferred waiters it can't (they look again, and may evict).
     fn wakeable(&self, l: &PartialLimits) -> Vec<Waker> {
         let mut process = self.process;
         let mut per_ip: HashMap<&str, u64> = HashMap::new();
         let mut out = Vec::new();
         for w in &self.waiters {
-            if process.saturating_add(l.step_bytes) > l.process_bytes {
-                break;
-            }
             let used = per_ip.entry(&w.ip).or_insert_with(|| self.ip_used(&w.ip));
-            if used.saturating_add(l.step_bytes) <= l.per_ip_bytes {
+            if process.saturating_add(l.step_bytes) <= l.process_bytes
+                && used.saturating_add(l.step_bytes) <= l.per_ip_bytes
+            {
                 *used += l.step_bytes;
                 process += l.step_bytes;
+                out.push(w.waker.clone());
+            } else if w.deferred {
                 out.push(w.waker.clone());
             }
         }
@@ -194,7 +312,7 @@ impl Pool {
 }
 
 impl PartialBudget {
-    /// D-101's numbers on the wall clock.
+    /// D-101's and D-121's numbers on the wall clock.
     pub(crate) fn new() -> PartialBudget {
         PartialBudget::with_limits(PartialLimits::DEFAULT)
     }
@@ -222,17 +340,18 @@ impl PartialBudget {
 
     /// The gate of one socket from `ip`.
     pub fn gate(&self, ip: &str) -> Arc<dyn ReadGate> {
-        Arc::new(SocketGate {
-            inner: self.inner.clone(),
-            id: self.inner.next_id.fetch_add(1, Ordering::Relaxed),
-            ip: Arc::from(ip),
-            state: Mutex::new(GateState::default()),
-        })
+        let id = self.inner.next_id.fetch_add(1, Ordering::Relaxed);
+        let ip: Arc<str> = Arc::from(ip);
+        self.inner.pool().holders.insert(
+            id,
+            Holder { ip, steps: 0, charges: Vec::new(), started: None, evicted: false, waker: None },
+        );
+        Arc::new(SocketGate { inner: self.inner.clone(), id, state: Mutex::new(GateState::default()) })
     }
 
     /// Bytes drawn from the process budget and from `ip`'s.
     #[cfg(test)]
-    fn used(&self, ip: &str) -> (u64, u64) {
+    pub(crate) fn used(&self, ip: &str) -> (u64, u64) {
         let pool = self.inner.pool();
         (pool.process, pool.ip_used(ip))
     }
@@ -242,21 +361,16 @@ impl PartialBudget {
 struct SocketGate {
     inner: Arc<Inner>,
     id: u64,
-    ip: Arc<str>,
     state: Mutex<GateState>,
 }
 
 #[derive(Default)]
 struct GateState {
-    /// Steps drawn for the partial message.
-    steps: u64,
-    /// The ledger charge of each step.
-    charges: Vec<WaitingBytes>,
     /// The stall window, while a frame is partial.
     window: Option<Window>,
     /// Since when a budget pauses the socket (that time doesn't count against the window).
     paused: Option<Instant>,
-    /// Wakes the reader at the window's deadline, and the deadline it is set for.
+    /// Wakes the reader at the next deadline, and the deadline it is set for.
     timer: Option<(Pin<Box<Sleep>>, Instant)>,
 }
 
@@ -270,100 +384,81 @@ fn timed_out() -> io::Error {
     io::Error::new(io::ErrorKind::TimedOut, "partial frame stalled")
 }
 
+fn too_old() -> io::Error {
+    io::Error::new(io::ErrorKind::TimedOut, "partial frame outlived its lifetime")
+}
+
+fn evicted() -> io::Error {
+    io::Error::new(io::ErrorKind::ConnectionAborted, "partial frame evicted")
+}
+
 impl SocketGate {
     fn state(&self) -> MutexGuard<'_, GateState> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Returns every step drawn and wakes the waiters it makes room for.
-    fn release(&self, st: &mut GateState) {
+    /// Returns every step drawn, forgets the message's start, and wakes the waiters it makes
+    /// room for.
+    fn release(&self) {
         let l = &self.inner.limits;
         let wakers = {
             let mut pool = self.inner.pool();
-            let queued = pool.forget(self.id);
-            if st.steps == 0 && !queued {
+            if let Some(h) = pool.holders.get_mut(&self.id) {
+                h.started = None;
+            }
+            if !pool.release(l, self.id) {
                 return;
             }
-            pool.release(l, &self.ip, st.steps);
             pool.wakeable(l)
         };
-        st.steps = 0;
-        st.charges.clear();
         for w in wakers {
             w.wake();
         }
     }
 
-    /// Draws steps until `partial` is covered; false if a budget is full (queued for a wake).
-    fn draw(&self, st: &mut GateState, partial: u64, waker: &Waker) -> bool {
+    /// Draws steps until `partial` is covered. `Err`: a budget is full and no holder can be
+    /// evicted (queued for a wake; `Some(t)`: a holder in the way turns evictable at `t`).
+    fn draw(&self, partial: u64, now: Instant, waker: &Waker) -> Result<(), Wait> {
         let l = &self.inner.limits;
-        while partial >= l.free_bytes.saturating_add(st.steps.saturating_mul(l.step_bytes)) {
-            let (ok, wakers) = {
-                let mut pool = self.inner.pool();
-                let ok = pool.try_draw(l, self.id, &self.ip, waker);
-                // A waiter served: those behind it may fit too.
-                let wakers = if ok { pool.wakeable(l) } else { Vec::new() };
-                (ok, wakers)
-            };
-            for w in wakers {
-                w.wake();
+        let mut woken = Vec::new();
+        let result = {
+            let mut pool = self.inner.pool();
+            let mut result = Ok(());
+            let mut drew = false;
+            loop {
+                let steps = pool.holders.get(&self.id).map_or(0, |h| h.steps);
+                if partial < l.free_bytes.saturating_add(steps.saturating_mul(l.step_bytes)) {
+                    break;
+                }
+                if let Err(wait) = pool.try_draw(l, self.id, now, waker, &mut woken) {
+                    result = Err(wait);
+                    break;
+                }
+                drew = true;
+                let charge = self.inner.ledger.get().map(|ledger| ledger.note_doc_overhead(l.step_bytes));
+                if let (Some(c), Some(h)) = (charge, pool.holders.get_mut(&self.id)) {
+                    h.charges.push(c);
+                }
             }
-            if !ok {
-                return false;
+            // A waiter served or room made by an eviction: those behind may fit too.
+            if drew || !woken.is_empty() {
+                woken.extend(pool.wakeable(l));
             }
-            st.steps += 1;
-            if let Some(ledger) = self.inner.ledger.get() {
-                st.charges.push(ledger.note_doc_overhead(l.step_bytes));
-            }
-        }
-        true
-    }
-}
-
-impl ReadGate for SocketGate {
-    fn poll_read(&self, cx: &mut Context<'_>, counters: &IoCounters) -> Poll<io::Result<()>> {
-        let l = self.inner.limits;
-        let partial = counters.partial();
-        let read = counters.read();
-        let mut st = self.state();
-        if partial == 0 {
-            // Between messages: nothing to budget or time.
-            st.window = None;
-            st.paused = None;
-            st.timer = None;
-            if st.steps > 0 {
-                self.release(&mut st);
-            }
-            return Poll::Ready(Ok(()));
-        }
-        if !self.draw(&mut st, partial, cx.waker()) {
-            if st.paused.is_none() {
-                st.paused = Some((self.inner.clock)());
-            }
-            st.timer = None;
-            return Poll::Pending;
-        }
-        let mut now = (self.inner.clock)();
-        if let Some(since) = st.paused.take() {
-            if let Some(w) = st.window.as_mut() {
-                w.deadline += now.saturating_duration_since(since);
-            }
-        }
-        let deadline = match st.window.as_mut() {
-            Some(w) if read.saturating_sub(w.read0) >= l.stall_bytes => {
-                *w = Window { read0: read, deadline: now + l.stall_window };
-                w.deadline
-            }
-            Some(w) if now >= w.deadline => return Poll::Ready(Err(timed_out())),
-            Some(w) => w.deadline,
-            None => {
-                let deadline = now + l.stall_window;
-                st.window = Some(Window { read0: read, deadline });
-                deadline
-            }
+            result
         };
-        // Wake the reader at the deadline, in case the peer sends nothing more.
+        for w in woken {
+            w.wake();
+        }
+        result
+    }
+
+    /// Sets the timer for `deadline` and polls it; true if the clock has reached `deadline`.
+    fn arm(&self, st: &mut GateState, cx: &mut Context<'_>, deadline: Instant) -> bool {
         loop {
+            let now = (self.inner.clock)();
+            if now >= deadline {
+                return true;
+            }
             let at = tokio::time::Instant::now() + deadline.saturating_duration_since(now);
             match st.timer.as_mut() {
                 Some((_, d)) if *d == deadline => {}
@@ -373,18 +468,95 @@ impl ReadGate for SocketGate {
                 }
                 None => st.timer = Some((Box::pin(tokio::time::sleep_until(at)), deadline)),
             }
-            let Some((sleep, _)) = st.timer.as_mut() else { break };
+            let Some((sleep, _)) = st.timer.as_mut() else { return false };
             match sleep.as_mut().poll(cx) {
-                Poll::Pending => break,
-                Poll::Ready(()) => {
-                    now = (self.inner.clock)();
-                    if now >= deadline {
-                        return Poll::Ready(Err(timed_out()));
-                    }
-                    // The clock is behind the timer (a test clock): set it again.
-                    st.timer = None;
-                }
+                Poll::Pending => return false,
+                // The clock may be behind the timer (a test clock): check it and set it again.
+                Poll::Ready(()) => st.timer = None,
             }
+        }
+    }
+
+    /// Fails the read: releases the draws first, so others needn't wait for the drop.
+    fn fail(&self, st: &mut GateState, e: io::Error) -> Poll<io::Result<()>> {
+        st.window = None;
+        st.paused = None;
+        st.timer = None;
+        self.release();
+        Poll::Ready(Err(e))
+    }
+}
+
+impl ReadGate for SocketGate {
+    fn poll_read(&self, cx: &mut Context<'_>, counters: &IoCounters) -> Poll<io::Result<()>> {
+        let l = self.inner.limits;
+        let partial = counters.partial();
+        let read = counters.read();
+        let mut st = self.state();
+        let now = (self.inner.clock)();
+        let started = {
+            let mut pool = self.inner.pool();
+            let Some(h) = pool.holders.get_mut(&self.id) else { return Poll::Ready(Err(evicted())) };
+            if h.evicted {
+                drop(pool);
+                return self.fail(&mut st, evicted());
+            }
+            if !h.waker.as_ref().is_some_and(|w| w.will_wake(cx.waker())) {
+                h.waker = Some(cx.waker().clone());
+            }
+            if partial == 0 {
+                None
+            } else {
+                Some(*h.started.get_or_insert(now))
+            }
+        };
+        let Some(started) = started else {
+            // Between messages: nothing to budget or time.
+            st.window = None;
+            st.paused = None;
+            st.timer = None;
+            self.release();
+            return Poll::Ready(Ok(()));
+        };
+        let expires = started + l.max_lifetime;
+        if now >= expires {
+            return self.fail(&mut st, too_old());
+        }
+        if let Err(retry_at) = self.draw(partial, now, cx.waker()) {
+            if st.paused.is_none() {
+                st.paused = Some(now);
+            }
+            // Wake at the end of its lifetime, or when a holder in the way turns evictable.
+            let deadline = retry_at.map_or(expires, |r| r.min(expires));
+            if self.arm(&mut st, cx, deadline) {
+                // Already due: poll again at once.
+                st.timer = None;
+                cx.waker().wake_by_ref();
+            }
+            return Poll::Pending;
+        }
+        if let Some(since) = st.paused.take() {
+            if let Some(w) = st.window.as_mut() {
+                w.deadline += now.saturating_duration_since(since);
+            }
+        }
+        let window = match st.window.as_mut() {
+            Some(w) if read.saturating_sub(w.read0) >= l.stall_bytes => {
+                *w = Window { read0: read, deadline: now + l.stall_window };
+                w.deadline
+            }
+            Some(w) if now >= w.deadline => return self.fail(&mut st, timed_out()),
+            Some(w) => w.deadline,
+            None => {
+                let deadline = now + l.stall_window;
+                st.window = Some(Window { read0: read, deadline });
+                deadline
+            }
+        };
+        // Wake the reader at the next deadline, in case the peer sends nothing more.
+        if self.arm(&mut st, cx, window.min(expires)) {
+            let e = if window <= expires { timed_out() } else { too_old() };
+            return self.fail(&mut st, e);
         }
         Poll::Ready(Ok(()))
     }
@@ -394,14 +566,26 @@ impl ReadGate for SocketGate {
         st.window = None;
         st.paused = None;
         st.timer = None;
-        self.release(&mut st);
+        self.release();
     }
 }
 
 impl Drop for SocketGate {
     fn drop(&mut self) {
-        let mut st = std::mem::take(&mut *self.state());
-        self.release(&mut st);
+        let l = &self.inner.limits;
+        let wakers = {
+            let mut pool = self.inner.pool();
+            let freed = pool.release(l, self.id);
+            pool.holders.remove(&self.id);
+            if freed {
+                pool.wakeable(l)
+            } else {
+                Vec::new()
+            }
+        };
+        for w in wakers {
+            w.wake();
+        }
     }
 }
 
@@ -473,6 +657,10 @@ mod tests {
         fn dropped(&self) -> bool {
             matches!(self.poll(), Poll::Ready(Err(e)) if e.kind() == io::ErrorKind::TimedOut)
         }
+        /// Dropped by D-121.2's eviction (a draw elsewhere took its steps).
+        fn evicted(&self) -> bool {
+            matches!(self.poll(), Poll::Ready(Err(e)) if e.kind() == io::ErrorKind::ConnectionAborted)
+        }
         fn woken(&self) -> bool {
             self.flag.0.swap(false, Ordering::SeqCst)
         }
@@ -503,7 +691,7 @@ mod tests {
     fn the_numbers_are_d101s() {
         let l = PartialLimits::DEFAULT;
         assert_eq!((l.free_bytes, l.step_bytes), (64 * KIB, 64 * KIB));
-        assert_eq!((l.process_bytes, l.per_ip_bytes), (256 * 1024 * KIB, 64 * 1024 * KIB));
+        assert_eq!((l.process_bytes, l.per_ip_bytes), (256 * 1024 * KIB, 16 * 1024 * KIB), "D-121.2c: 16 MiB per IP");
         assert_eq!((l.stall_bytes, l.stall_window), (16 * KIB, Duration::from_secs(30)));
     }
 
@@ -601,7 +789,8 @@ mod tests {
         let budget = PartialBudget::with_clock(PartialLimits::DEFAULT, clock.clock());
         let s = Sock::new(&budget, "a");
         assert!(s.feed(16 * KIB) && s.ready());
-        for _ in 0..5 {
+        // 4 windows: 116 s, within D-121.2a's 120 s lifetime.
+        for _ in 0..4 {
             clock.advance(29);
             s.read(16 * KIB);
             assert!(s.ready());
@@ -614,7 +803,9 @@ mod tests {
     #[tokio::test]
     async fn d_budget_paused_time_does_not_count() {
         let clock = FakeClock::new();
-        let budget = PartialBudget::with_clock(limits(1, 100), clock.clock());
+        // D-121.2b's eviction is off here: this row is about the stall window alone.
+        let l = PartialLimits { evict_age: Duration::from_secs(1_000), ..limits(1, 100) };
+        let budget = PartialBudget::with_clock(l, clock.clock());
         let h = Sock::new(&budget, "h");
         assert!(h.feed(STEP) && h.ready());
         let s = Sock::new(&budget, "s");
@@ -660,5 +851,145 @@ mod tests {
         assert_eq!(ledger.total(), STEP);
         drop(b);
         assert_eq!(ledger.total(), 0);
+    }
+
+    // ── D-121.2 (R6-P): a 120 s lifetime, eviction of the largest old holder, 16 MiB per IP.
+
+    #[tokio::test]
+    async fn h2a_a_paused_partial_message_lives_at_most_120_s() {
+        let clock = FakeClock::new();
+        // No budget at all: past its free bytes the socket is paused for good.
+        let budget = PartialBudget::with_clock(limits(0, 0), clock.clock());
+        let s = Sock::new(&budget, "a");
+        assert!(s.feed(64 * KIB));
+        assert!(!s.ready(), "paused");
+        clock.advance(119);
+        assert!(!s.ready(), "paused 119 s: still alive");
+        clock.advance(2);
+        assert!(s.dropped(), "121 s since its first byte, paused or not");
+    }
+
+    #[tokio::test]
+    async fn h2a_a_trickling_upload_lives_at_most_120_s() {
+        let clock = FakeClock::new();
+        let budget = PartialBudget::with_clock(PartialLimits::DEFAULT, clock.clock());
+        let s = Sock::new(&budget, "a");
+        assert!(s.feed(16 * KIB) && s.ready());
+        for _ in 0..4 {
+            clock.advance(29);
+            s.read(16 * KIB);
+            assert!(s.ready(), "16 KiB per 29 s keeps the stall window");
+        }
+        clock.advance(5);
+        s.read(16 * KIB);
+        assert!(s.dropped(), "121 s since the message's first byte");
+    }
+
+    #[tokio::test]
+    async fn h2a_a_new_message_starts_a_new_lifetime() {
+        let clock = FakeClock::new();
+        let budget = PartialBudget::with_clock(PartialLimits::DEFAULT, clock.clock());
+        let s = Sock::new(&budget, "a");
+        assert!(s.feed(16 * KIB) && s.ready());
+        clock.advance(25);
+        s.read(16 * KIB);
+        s.counters.mark_delivered();
+        clock.advance(100);
+        assert!(s.ready(), "between messages nothing is timed");
+        assert!(s.feed(16 * KIB) && s.ready());
+        clock.advance(25);
+        s.read(16 * KIB);
+        assert!(s.ready(), "the new message is 25 s old");
+    }
+
+    #[tokio::test]
+    async fn h2b_a_full_budget_evicts_the_largest_holder_older_than_2_s() {
+        let clock = FakeClock::new();
+        let budget = PartialBudget::with_clock(limits(4, 100), clock.clock());
+        let big = Sock::new(&budget, "a");
+        assert!(big.feed(3 * STEP) && big.ready(), "3 steps");
+        let small = Sock::new(&budget, "b");
+        assert!(small.feed(STEP) && small.ready(), "1 step: the budget is full");
+        assert_eq!(budget.used("a"), (4 * STEP, 3 * STEP));
+        clock.advance(3);
+        let c = Sock::new(&budget, "c");
+        assert!(c.feed(STEP));
+        assert!(c.ready(), "the newcomer is admitted at once");
+        assert!(big.evicted(), "the largest holder is dropped");
+        assert!(small.ready(), "the smaller holder stays");
+        assert_eq!(budget.used("a"), (2 * STEP, 0), "the evicted holder's draws are released");
+        assert_eq!(budget.used("c"), (2 * STEP, STEP));
+    }
+
+    #[tokio::test]
+    async fn h2b_a_holder_younger_than_2_s_is_not_evicted() {
+        let clock = FakeClock::new();
+        let budget = PartialBudget::with_clock(limits(1, 100), clock.clock());
+        let h = Sock::new(&budget, "h");
+        assert!(h.feed(STEP) && h.ready());
+        clock.advance(1);
+        let c = Sock::new(&budget, "c");
+        assert!(c.feed(STEP));
+        assert!(!c.ready(), "the holder is 1 s old: the newcomer waits");
+        assert!(h.ready(), "not evicted");
+        clock.advance(1);
+        assert!(c.ready(), "2 s old: now it is evicted and the newcomer admitted");
+        assert!(h.evicted());
+    }
+
+    #[tokio::test]
+    async fn h2b_a_full_ip_budget_evicts_within_that_ip() {
+        let clock = FakeClock::new();
+        let budget = PartialBudget::with_clock(limits(100, 2), clock.clock());
+        let y = Sock::new(&budget, "y");
+        assert!(y.feed(2 * STEP) && y.ready(), "y holds as much as x1 will, and is older");
+        clock.advance(1);
+        let x1 = Sock::new(&budget, "x");
+        assert!(x1.feed(2 * STEP) && x1.ready(), "ip x's budget is full");
+        clock.advance(3);
+        let x2 = Sock::new(&budget, "x");
+        assert!(x2.feed(STEP) && x2.ready(), "x2 evicts within its IP");
+        assert!(x1.evicted());
+        assert!(y.ready(), "another IP's holder doesn't free ip x's budget");
+    }
+
+    #[tokio::test]
+    async fn h2b_a_waiter_is_woken_when_a_holder_turns_evictable() {
+        let l = PartialLimits {
+            process_bytes: STEP,
+            evict_age: Duration::from_millis(50),
+            ..PartialLimits::DEFAULT
+        };
+        let budget = PartialBudget::with_limits(l);
+        let h = Sock::new(&budget, "h");
+        assert!(h.feed(STEP) && h.ready());
+        let c = Sock::new(&budget, "c");
+        assert!(c.feed(STEP) && !c.ready(), "the holder is too young");
+        assert!(!c.woken());
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert!(c.woken(), "woken when the holder can be evicted");
+        assert!(c.ready());
+        assert!(h.evicted());
+    }
+
+    #[tokio::test]
+    async fn h2a_the_lifetime_timer_wakes_a_paused_reader() {
+        let l = PartialLimits { max_lifetime: Duration::from_millis(50), ..limits(0, 0) };
+        let budget = PartialBudget::with_limits(l);
+        let s = Sock::new(&budget, "a");
+        assert!(s.feed(64 * KIB) && !s.ready());
+        assert!(!s.woken());
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert!(s.woken(), "woken at the end of its lifetime");
+        assert!(s.dropped());
+    }
+
+    #[test]
+    fn h2_the_numbers_are_d121s() {
+        let l = PartialLimits::DEFAULT;
+        assert_eq!(PARTIAL_MAX_MS, 120_000);
+        assert_eq!(l.max_lifetime, Duration::from_secs(120));
+        assert_eq!(l.evict_age, Duration::from_secs(2));
+        assert_eq!(l.per_ip_bytes, 16 * 1024 * KIB);
     }
 }

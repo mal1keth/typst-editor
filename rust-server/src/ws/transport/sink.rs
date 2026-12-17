@@ -1,14 +1,18 @@
-//! `WsSocket` as the `Sink` of axum `Message`s that `run_socket`'s writer feeds. Plain
+//! `WsSocket` as the `Sink` of `Outbound`s (axum `Message`s, and D-121.4's sync) that `run_socket`'s writer feeds. Plain
 //! conversions, as axum's own `WebSocket` makes them (axum 0.8.9 extract/ws.rs
 //! `into_tungstenite`, MIT), plus D-102's write side:
 //! - a text over `FRAGMENT_BYTES` goes out as one Text frame and Continue frames, split on
 //!   UTF-8 char boundaries, each payload a `Bytes` slice of the shared message (never a copy);
 //!   one frame is handed to tungstenite at a time, so a socket holds at most one fragment
 //!   beyond the shared message;
+//! - D-121.4 (H4): the connect sync (`Outbound::Sync`) is one Text message of three parts: the
+//!   socket's head, the document's shared data and a static tail. Its frames never span two
+//!   parts, so every frame of the shared data is a zero-copy slice of the document's `Arc<str>`;
 //! - the write-stall rule: while output is pending, at least `STALL_MIN_BYTES` must be written
 //!   per `STALL_WINDOW`, else the sink fails (and so does the stream: the connection is
 //!   dropped without a close frame).
 
+use std::collections::VecDeque;
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
@@ -58,10 +62,11 @@ pub(crate) fn shared_text(text: Arc<str>) -> Utf8Bytes {
 }
 
 /// The frames of one fragmented text: Text (FIN=0), then Continue frames, the last with FIN=1.
-/// Each payload is a slice of the message (`Bytes::slice`), at most `max` bytes, cut on a char
-/// boundary.
+/// Each payload is a slice of one of the message's parts (`Bytes::slice`), at most `max` bytes,
+/// cut on a char boundary; no frame spans two parts.
 pub(crate) struct Fragments {
-    rest: Bytes,
+    /// What is left of each part, in order; never empty.
+    parts: VecDeque<Bytes>,
     max: usize,
     first: bool,
 }
@@ -69,7 +74,22 @@ pub(crate) struct Fragments {
 impl Fragments {
     /// `text` must be valid UTF-8; `max` at least 4 (one char).
     pub(crate) fn new(text: Bytes, max: usize) -> Fragments {
-        Fragments { rest: text, max: max.max(4), first: true }
+        Fragments::parts(vec![text], max)
+    }
+
+    /// One text made of `parts` (each valid UTF-8), in order.
+    pub(crate) fn parts(parts: Vec<Bytes>, max: usize) -> Fragments {
+        let mut parts: VecDeque<Bytes> = parts.into_iter().filter(|p| !p.is_empty()).collect();
+        if parts.is_empty() {
+            parts.push_back(Bytes::new());
+        }
+        Fragments { parts, max: max.max(4), first: true }
+    }
+
+    /// The bytes not handed out yet.
+    #[cfg(test)]
+    pub(crate) fn remaining(&self) -> usize {
+        self.parts.iter().map(Bytes::len).sum()
     }
 }
 
@@ -77,18 +97,84 @@ impl Iterator for Fragments {
     type Item = Frame;
 
     fn next(&mut self) -> Option<Frame> {
-        if self.rest.is_empty() && !self.first {
+        while self.parts.len() > 1 && self.parts[0].is_empty() {
+            self.parts.pop_front();
+        }
+        let rest = self.parts.front_mut()?;
+        if rest.is_empty() && !self.first {
             return None;
         }
-        let mut cut = self.max.min(self.rest.len());
+        let mut cut = self.max.min(rest.len());
         // Back off continuation bytes (10xxxxxx) so the cut is a char boundary.
-        while cut < self.rest.len() && cut > 0 && self.rest[cut] & 0xC0 == 0x80 {
+        while cut < rest.len() && cut > 0 && rest[cut] & 0xC0 == 0x80 {
             cut -= 1;
         }
-        let payload = self.rest.split_to(cut);
+        let payload = rest.split_to(cut);
         let opcode = if self.first { Data::Text } else { Data::Continue };
         self.first = false;
-        Some(Frame::message(payload, OpCode::Data(opcode), self.rest.is_empty()))
+        let fin = self.parts.iter().all(Bytes::is_empty);
+        Some(Frame::message(payload, OpCode::Data(opcode), fin))
+    }
+}
+
+/// D-121.4 (H4): S1's connect sync as one text of three parts: the socket's head, the
+/// document's shared data (never copied) and a static tail.
+#[derive(Debug, Clone)]
+pub(crate) struct SyncText {
+    head: String,
+    shared: Arc<str>,
+    tail: &'static str,
+}
+
+impl SyncText {
+    pub(crate) fn new(head: String, shared: Arc<str>, tail: &'static str) -> SyncText {
+        SyncText { head, shared, tail }
+    }
+
+    /// The length of the whole text.
+    pub(crate) fn len(&self) -> usize {
+        self.head.len() + self.shared.len() + self.tail.len()
+    }
+
+    /// The whole text, copied (texts of at most one fragment, and sinks other than `WsSocket`).
+    pub(crate) fn joined(&self) -> String {
+        let mut s = String::with_capacity(self.len());
+        s.push_str(&self.head);
+        s.push_str(&self.shared);
+        s.push_str(self.tail);
+        s
+    }
+
+    /// The frames of the text: the head's, zero-copy slices of the shared data, the tail's.
+    pub(crate) fn fragments(self, max: usize) -> Fragments {
+        let shared = Bytes::from_owner(SharedText(self.shared));
+        Fragments::parts(vec![Bytes::from(self.head), shared, Bytes::from_static(self.tail.as_bytes())], max)
+    }
+}
+
+/// What `run_socket`'s writer hands a socket: a message, or the connect sync in parts.
+#[derive(Debug)]
+pub(crate) enum Outbound {
+    Msg(Message),
+    Sync(SyncText),
+}
+
+impl From<Message> for Outbound {
+    fn from(m: Message) -> Outbound {
+        Outbound::Msg(m)
+    }
+}
+
+impl From<SyncText> for Outbound {
+    fn from(s: SyncText) -> Outbound {
+        Outbound::Sync(s)
+    }
+}
+
+/// A sync for a sink of plain messages (the socket layer's test sinks): the joined text.
+impl From<SyncText> for Message {
+    fn from(s: SyncText) -> Message {
+        Message::Text(s.joined().into())
     }
 }
 
@@ -194,7 +280,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin> WsSocket<T> {
     }
 }
 
-impl<T: AsyncRead + AsyncWrite + Unpin> Sink<Message> for WsSocket<T> {
+impl<T: AsyncRead + AsyncWrite + Unpin> Sink<Outbound> for WsSocket<T> {
     type Error = axum::Error;
 
     fn poll_ready(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
@@ -206,22 +292,29 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Sink<Message> for WsSocket<T> {
         r
     }
 
-    fn start_send(self: Pin<&mut Self>, item: Message) -> Result<(), Self::Error> {
+    fn start_send(self: Pin<&mut Self>, item: Outbound) -> Result<(), Self::Error> {
         let this = self.get_mut();
         if this.out.failed {
             return Err(stalled());
         }
-        let item = match item {
-            Message::Text(t) if t.len() > FRAGMENT_BYTES => {
-                let mut frames = Fragments::new(Bytes::from(t), FRAGMENT_BYTES);
-                let first = frames.next().map(TsMessage::Frame);
-                this.out.frames = Some(frames);
-                match first {
-                    Some(f) => f,
-                    None => return Ok(()),
-                }
+        let mut frames = match item {
+            Outbound::Msg(Message::Text(t)) if t.len() > FRAGMENT_BYTES => {
+                Fragments::new(Bytes::from(t), FRAGMENT_BYTES)
             }
-            m => into_tungstenite(m),
+            Outbound::Sync(s) if s.len() > FRAGMENT_BYTES => s.fragments(FRAGMENT_BYTES),
+            Outbound::Sync(s) => {
+                let m = TsMessage::Text(TsUtf8Bytes::from(s.joined()));
+                return Pin::new(&mut this.inner).start_send(m).map_err(axum::Error::new);
+            }
+            Outbound::Msg(m) => {
+                return Pin::new(&mut this.inner).start_send(into_tungstenite(m)).map_err(axum::Error::new);
+            }
+        };
+        let first = frames.next().map(TsMessage::Frame);
+        this.out.frames = Some(frames);
+        let item = match first {
+            Some(f) => f,
+            None => return Ok(()),
         };
         Pin::new(&mut this.inner).start_send(item).map_err(axum::Error::new)
     }
@@ -313,6 +406,36 @@ mod tests {
         assert!(frames.iter().any(|f| f.payload().len() < FRAGMENT_BYTES && !f.header().is_final));
     }
 
+    /// R6-S (D-121.4): a sync's frames: the head, then zero-copy slices of the shared data, then
+    /// the tail; one Text message (Text FIN=0, Continue frames, the last FIN=1), char-boundary cuts.
+    #[test]
+    fn a_sync_is_one_fragmented_text_whose_shared_part_is_sliced_zero_copy() {
+        let shared: Arc<str> = Arc::from(mixed(200 * 1024 + 1));
+        let base = shared.as_ptr() as usize;
+        let head = r#"{"type":"sync","lineage":"L","data":"#.to_owned();
+        let sync = SyncText::new(head.clone(), shared.clone(), "}");
+        assert_eq!(sync.len(), head.len() + shared.len() + 1);
+        let frames: Vec<Frame> = sync.fragments(FRAGMENT_BYTES).collect();
+        assert!(frames.len() >= 8, "{}", frames.len());
+        let mut joined = Vec::new();
+        let mut offset = 0;
+        for (i, f) in frames.iter().enumerate() {
+            let want = if i == 0 { Data::Text } else { Data::Continue };
+            assert_eq!(f.header().opcode, OpCode::Data(want), "frame {i}");
+            assert_eq!(f.header().is_final, i == frames.len() - 1, "frame {i}");
+            let p = f.payload();
+            assert!(!p.is_empty() && p.len() <= FRAGMENT_BYTES, "frame {i}: {}", p.len());
+            assert!(std::str::from_utf8(p).is_ok(), "frame {i} is cut inside a char");
+            if i > 0 && i < frames.len() - 1 {
+                assert_eq!(p.as_ptr() as usize, base + offset, "frame {i} points into the shared data");
+                offset += p.len();
+            }
+            joined.extend_from_slice(p);
+        }
+        assert_eq!(offset, shared.len(), "every byte of the shared data went out as a slice of it");
+        assert_eq!(joined, format!("{head}{shared}}}").as_bytes());
+    }
+
     /// A server socket over `CountingIo` (writer config) on a `capacity`-byte duplex, its client.
     async fn pair(
         capacity: usize,
@@ -331,9 +454,9 @@ mod tests {
         let (mut server, mut client, counters) = pair(1024 * 1024).await;
         let big = mixed(100 * 1024 + 3);
         let at_limit = "z".repeat(FRAGMENT_BYTES);
-        server.send(Message::Text(shared_text(Arc::from(big.as_str())))).await.unwrap();
+        server.send(Outbound::Msg(Message::Text(shared_text(Arc::from(big.as_str()))))).await.unwrap();
         let after_big = counters.written();
-        server.send(Message::Text(shared_text(Arc::from(at_limit.as_str())))).await.unwrap();
+        server.send(Outbound::Msg(Message::Text(shared_text(Arc::from(at_limit.as_str()))))).await.unwrap();
         assert_eq!(client.next().await.unwrap().unwrap(), TsMessage::text(big.clone()));
         assert_eq!(client.next().await.unwrap().unwrap(), TsMessage::text(at_limit.clone()));
         // Fragments of at most 32 KiB carry a 4-byte header each (one 100 KiB frame would carry 10).
@@ -352,7 +475,7 @@ mod tests {
         let started = std::time::Instant::now();
         let sent = tokio::time::timeout(
             Duration::from_secs(10),
-            sink.send(Message::Text(shared_text(Arc::from("q".repeat(1024 * 1024))))),
+            sink.send(Outbound::Msg(Message::Text(shared_text(Arc::from("q".repeat(1024 * 1024)))))),
         )
         .await;
         let err = sent.expect("the write is still pending after 10 s").unwrap_err();
@@ -362,7 +485,56 @@ mod tests {
         let read = tokio::time::timeout(Duration::from_secs(5), reader).await.expect("the reader still waits");
         assert_eq!(read.unwrap(), Some(true));
         // Nothing more is accepted (no close frame either).
-        assert!(sink.send(Message::Close(None)).await.is_err());
+        assert!(sink.send(Outbound::Msg(Message::Close(None))).await.is_err());
+        drop(client);
+    }
+
+    #[tokio::test]
+    async fn a_large_and_a_small_sync_arrive_as_single_texts() {
+        let (mut server, mut client, _) = pair(1024 * 1024).await;
+        let big: Arc<str> = Arc::from(mixed(300 * 1024));
+        let head = r#"{"type":"sync","savedSeq":3,"data":"#;
+        server.send(Outbound::Sync(SyncText::new(head.into(), big.clone(), "}"))).await.unwrap();
+        server.send(Outbound::Sync(SyncText::new(head.into(), Arc::from("[1,2]"), "}"))).await.unwrap();
+        server.send(Outbound::Msg(Message::Text("after".into()))).await.unwrap();
+        assert_eq!(client.next().await.unwrap().unwrap(), TsMessage::text(format!("{head}{big}}}")));
+        assert_eq!(client.next().await.unwrap().unwrap(), TsMessage::text(format!("{head}[1,2]}}")));
+        assert_eq!(client.next().await.unwrap().unwrap(), TsMessage::text("after"));
+    }
+
+    /// R6-S (D-121.4, H4): a peer that never reads a 2 MiB sync holds at most one fragment of the
+    /// shared data in the socket (beyond what the transport took), never a copy of the whole; once
+    /// the write stalls, the socket lets go of the shared data.
+    #[tokio::test]
+    async fn a_never_reading_peer_holds_at_most_one_fragment_of_the_shared_sync() {
+        let (mut server, client, counters) = pair(64 * 1024).await;
+        server.out = Outgoing::with_limits(Duration::from_millis(600), STALL_MIN_BYTES);
+        let shared: Arc<str> = Arc::from("7".repeat(2 * 1024 * 1024));
+        let head = r#"{"type":"sync","data":"#;
+        let total = head.len() + shared.len() + 1;
+        let pending = tokio::time::timeout(
+            Duration::from_millis(200),
+            server.send(Outbound::Sync(SyncText::new(head.into(), shared.clone(), "}"))),
+        )
+        .await;
+        assert!(pending.is_err(), "the peer never reads: the sync cannot be written");
+        let left = server.out.frames.as_ref().map_or(0, Fragments::remaining);
+        let handed = (total - left) as u64;
+        let written = counters.written();
+        assert!(written > 0 && written < 2 * 64 * 1024, "{written}");
+        assert!(
+            handed <= written + FRAGMENT_BYTES as u64,
+            "{handed} bytes handed to the transport, {written} written: more than one fragment held"
+        );
+        // One owner over the shared data, however many slices were cut: no copy of it.
+        assert_eq!(Arc::strong_count(&shared), 2);
+        let err = tokio::time::timeout(Duration::from_secs(5), futures_util::future::poll_fn(|cx| {
+            Pin::new(&mut server).poll_flush(cx)
+        }))
+        .await
+        .expect("the stall rule did not fire");
+        assert!(err.is_err());
+        assert_eq!(Arc::strong_count(&shared), 1, "the stalled socket still holds the shared data");
         drop(client);
     }
 
@@ -390,7 +562,7 @@ mod tests {
             }
             got
         });
-        tokio::time::timeout(Duration::from_secs(10), server.send(Message::Text(shared_text(Arc::from("s".repeat(len))))))
+        tokio::time::timeout(Duration::from_secs(10), server.send(Outbound::Msg(Message::Text(shared_text(Arc::from("s".repeat(len)))))))
             .await
             .expect("the slow write did not finish")
             .unwrap();

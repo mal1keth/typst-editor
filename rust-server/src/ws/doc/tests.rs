@@ -125,7 +125,13 @@ impl Sock {
             match self.next().await {
                 Out::Close(c, r) => return Err((c, r)),
                 // SWARM-PATCH(R3-C1): C7's ack is `Out::Saved` now (D-096), a text on the wire.
-                Out::Text(t) | Out::Saved(t) => {
+                // SWARM-PATCH(R6-S): the connect sync is `Out::Sync` (D-121.4), one text on the wire.
+                o @ (Out::Text(_) | Out::Saved(_) | Out::Sync { .. }) => {
+                    let t = match o {
+                        Out::Text(t) | Out::Saved(t) => t.to_string(),
+                        Out::Sync { head, shared, tail } => format!("{head}{shared}{tail}"),
+                        Out::Close(..) => unreachable!(),
+                    };
                     let v: Value = serde_json::from_str(&t).unwrap();
                     if v["type"] == kind {
                         return Ok(v);
@@ -772,6 +778,8 @@ async fn refusal_and_failure_log_lines() {
 }
 
 mod rf_helpers;
+// SWARM-PATCH(R6-S): registers the leaf's new test module (D-121.4's shared sync).
+mod r6_sync;
 mod rf01_frames;
 mod rf03_actor;
 mod rf04_refusals;

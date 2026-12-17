@@ -4,6 +4,8 @@
 // D-116 (Rust-only too): the caps count under the shed key (a minter's write links together), a
 // writer keeps 16 missing documents, and a key holds a document only while one of its sockets is
 // attached.
+// D-121.3 (Rust-only too): a document is charged to the key that created it until it unloads, and an
+// unedited missing-path document unloads as soon as its last socket leaves (no 60 s GC delay).
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { authCookie } from "../../src/auth.js";
 import { createProject, createShareLink, createUser, openDb, type Db } from "../../src/db.js";
@@ -113,5 +115,46 @@ describe.skipIf(TARGET === "node")("document caps in the open path (D-104, Rust-
       await new Promise((res) => setTimeout(res, 100));
     }
     expect(last).toBe("synced");
+  });
+
+  it("one key churning missing paths: closed documents unload, it holds at most 16, others are served (D-121.3)", async () => {
+    // The G1-by-churn repro at a reduced scale: open 7 missing paths, wait for their syncs, close, repeat.
+    const churner = createUser(db, "Churner");
+    const projectId = createProject(server, db, churner, { "main.typ": "= Hi" });
+    const cookie = await authCookie(churner);
+    const other = createUser(db, "Bystander");
+    const otherProject = createProject(server, db, other, { "main.typ": "= Mine" });
+    const otherCookie = await authCookie(other);
+    const firstLineage = new Map<string, string | undefined>();
+    for (let round = 0; round < 5; round++) {
+      const socks = Array.from({ length: 7 }, (_, i) => open(projectId, `churn/${round}/${i}.typ`, { cookie }));
+      const syncs = await Promise.all(socks.map((c) => c.next("sync")));
+      if (round === 0) syncs.forEach((s, i) => firstLineage.set(`churn/0/${i}.typ`, s.lineage));
+      for (const c of socks) c.ws.close();
+      await Promise.all(socks.map((c) => c.closed));
+      const o = open(otherProject, "main.typ", { cookie: otherCookie });
+      await o.next("sync");
+      o.ws.close();
+      await o.closed;
+    }
+    // Round 0's documents unloaded when their sockets left: a reopen is a new document (a new
+    // lineage), not one kept live for the GC delay. The server detaches asynchronously: retry briefly.
+    for (const [file, lineage] of firstLineage) {
+      let same = true;
+      for (let attempt = 0; attempt < 30 && same; attempt++) {
+        const c = open(projectId, file, { cookie });
+        same = (await c.next("sync")).lineage === lineage;
+        c.ws.close();
+        await c.closed;
+        if (same) await new Promise((res) => setTimeout(res, 100));
+      }
+      expect(same, file).toBe(false);
+    }
+    // Seventeen at once: sixteen are served, the seventeenth is refused.
+    const socks = Array.from({ length: 17 }, (_, i) => open(projectId, `again/${i}.typ`, { cookie }));
+    const outcomes = await Promise.all(socks.map(outcome));
+    expect(outcomes.filter((o) => o === "synced")).toHaveLength(16);
+    expect(outcomes.filter((o) => o !== "synced")).toEqual(["1013 Too many open documents; close some tabs"]);
+    await open(otherProject, "main.typ", { cookie: otherCookie }).next("sync");
   });
 });

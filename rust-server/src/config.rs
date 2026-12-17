@@ -60,6 +60,8 @@ pub struct Config {
     pub thumbnail_debounce: Duration,
     pub yjs_save_debounce: Duration,
     pub yjs_gc: Duration,
+    /// H5 (D-121.5): peers whose X-Real-IP is believed (`TRUSTED_PROXIES`).
+    pub trusted_proxies: crate::security::rate_limit::TrustedProxies,
     /// C3's restore window (`YJS_RESTORE_WINDOW_MS`, D-055).
     pub yjs_restore_window: Duration,
     /// S1/S2's queued-bytes limit (`YJS_SYNC_BUFFER_BYTES`, D-055).
@@ -299,6 +301,10 @@ impl Config {
             thumbnail_debounce: int_ms("THUMBNAIL_DEBOUNCE_MS", 30_000),
             yjs_save_debounce: int_ms("YJS_SAVE_DEBOUNCE_MS", 5_000),
             yjs_gc: int_ms("YJS_GC_MS", 60_000),
+            trusted_proxies: crate::security::rate_limit::TrustedProxies::parse(
+                &get("TRUSTED_PROXIES").unwrap_or_else(|| crate::security::rate_limit::TrustedProxies::DEFAULT.to_string()),
+            )
+            .map_err(ConfigError::Invalid)?,
             yjs_restore_window: int_ms("YJS_RESTORE_WINDOW_MS", 10_000),
             yjs_sync_buffer_bytes: int("YJS_SYNC_BUFFER_BYTES", 8_388_608),
             yjs_memory_budget_mb: int("YJS_MEMORY_BUDGET_MB", 1536),
@@ -632,5 +638,18 @@ mod tests {
         for bad in ["web", "70000", "-1", " ", "99999999999999999999999"] {
             assert_eq!(msg(cfg(&[("PORT", bad)])), "PORT must be a number between 0 and 65535", "{bad}");
         }
+    }
+
+    #[test]
+    fn trusted_proxies_default_is_loopback_and_bad_entries_fail_start_up() {
+        let c = cfg(&[]).unwrap();
+        assert!(c.trusted_proxies.contains("127.0.0.1".parse().unwrap()));
+        assert!(c.trusted_proxies.contains("::1".parse().unwrap()));
+        assert!(!c.trusted_proxies.contains("10.0.0.1".parse().unwrap()));
+        let c = cfg(&[("TRUSTED_PROXIES", "10.0.0.0/8, 172.16.0.1")]).unwrap();
+        assert!(c.trusted_proxies.contains("10.1.2.3".parse().unwrap()));
+        assert!(!c.trusted_proxies.contains("127.0.0.1".parse().unwrap()));
+        assert!(msg(cfg(&[("TRUSTED_PROXIES", "10.0.0.0/99")])).contains("TRUSTED_PROXIES"));
+        assert!(msg(cfg(&[("TRUSTED_PROXIES", "caddy")])).contains("TRUSTED_PROXIES"));
     }
 }

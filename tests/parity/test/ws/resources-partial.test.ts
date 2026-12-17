@@ -8,10 +8,12 @@ import { execFileSync } from "node:child_process";
 import type { Socket } from "node:net";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import WebSocket from "ws";
+import * as Y from "yjs";
 import { authCookie } from "../../src/auth.js";
 import { createProject, createShareLink, createUser, openDb, type Db } from "../../src/db.js";
 import { startServer, stopAll, type TestServer } from "../../src/server.js";
 import { TARGET } from "../../src/target.js";
+import { connect, syncDoc, updateFrame } from "../../src/ws.js";
 
 const FILE = "main.typ";
 const KIB = 1024;
@@ -106,6 +108,131 @@ describe.skipIf(TARGET === "node")("D-101: stalled partial frames are dropped", 
   }, 60_000);
 });
 
+/** A masked client frame (a zero mask: the payload goes as is); `first` is FIN + opcode. */
+function rawFrame(first: number, payload: Buffer): Buffer {
+  const n = payload.length;
+  const header =
+    n < 126
+      ? Buffer.from([first, 0x80 | n])
+      : n < 65536
+        ? Buffer.from([first, 0x80 | 126, n >> 8, n & 0xff])
+        : (() => {
+            const h = Buffer.alloc(10);
+            h[0] = first;
+            h[1] = 0x80 | 127;
+            h.writeBigUInt64BE(BigInt(n), 2);
+            return h;
+          })();
+  return Buffer.concat([header, Buffer.alloc(4), payload]);
+}
+
+function rawSocket(ws: WebSocket): Socket {
+  return (ws as unknown as { _socket: Socket })._socket;
+}
+
+/** Writes `n` non-final fragments of `size` bytes, each followed by a ping (the H1 repro's shape). */
+async function sendFragmentsWithPings(ws: WebSocket, n: number, size: number): Promise<void> {
+  const socket = rawSocket(ws);
+  const payload = Buffer.alloc(size, 0x79);
+  const ping = rawFrame(0x89, Buffer.from("ping"));
+  for (let i = 0; i < n; i++) {
+    const fragment = rawFrame(i === 0 ? 0x02 : 0x00, payload); // non-final binary, then continuations
+    await new Promise<void>((resolve) => socket.write(Buffer.concat([fragment, ping]), () => resolve()));
+  }
+}
+
+/** Like `sendAllButOneByte`, but the payload buffer is shared between sockets (many 8 MiB frames). */
+function sendAllButOneByteShared(ws: WebSocket, size: number, payload: Buffer): void {
+  const header = Buffer.alloc(14);
+  header[0] = 0x82;
+  header[1] = 0x80 | 127;
+  header.writeBigUInt64BE(BigInt(size), 2);
+  header.writeUInt32BE(0, 10);
+  const socket = rawSocket(ws);
+  socket.write(header);
+  socket.write(payload.subarray(0, size - 1));
+}
+
+/** Resolves with the close, or with `{ code: -1 }` if the socket is still open after `ms`. */
+function closedWithin(c: RawConn, ms: number): Promise<{ code: number; at: number }> {
+  return Promise.race([
+    c.closed,
+    new Promise<{ code: number; at: number }>((r) => setTimeout(() => r({ code: -1, at: Infinity }), ms)),
+  ]);
+}
+
+// D-121 (R6-P): control frames never count as delivery (H1); an unfinished message lives at most
+// 120 s, and a draw that can't be satisfied evicts the largest holder at least 2 s old (H2).
+describe.skipIf(TARGET === "node")("D-121.1/D-121.2: partial frames under ping and budget attacks", () => {
+  let server: TestServer;
+  let db: Db;
+  let ownerId: string;
+  const sockets: WebSocket[] = [];
+
+  beforeAll(async () => {
+    server = await startServer({ env: { YJS_SAVE_DEBOUNCE_MS: "60000", YJS_GC_MS: "60000" } });
+    db = openDb(server);
+    ownerId = createUser(db, "Owner");
+  });
+
+  afterAll(async () => {
+    for (const s of sockets) s.terminate();
+    db?.close();
+    await server?.stop();
+    await stopAll();
+  });
+
+  it("H1: write-link sockets sending fragments with a ping after each, then silent, are all dropped within 35 s", async () => {
+    const projectId = createProject(server, db, ownerId, { [FILE]: "x" });
+    const token = createShareLink(db, projectId, ownerId, { permission: "write" });
+    const IP = "203.0.113.51";
+    const conns = Array.from({ length: 20 }, () => rawConnect(server, projectId, token, IP));
+    for (const c of conns) sockets.push(c.ws);
+    await Promise.all(conns.map((c) => c.sync));
+    await Promise.all(conns.map((c) => sendFragmentsWithPings(c.ws, 8, 60 * KIB)));
+    const sent = Date.now();
+    const closes = await Promise.all(conns.map((c) => closedWithin(c, STALL_MS + SLACK_MS + 2_000)));
+    for (const { code, at } of closes) {
+      expect(code).toBe(1006); // dropped, no close frame
+      expect(at - sent).toBeLessThanOrEqual(STALL_MS + SLACK_MS);
+    }
+  }, 60_000);
+
+  it("H2: with both budgets over-subscribed by stalled frames, an honest writer on another IP gets two 1.2 MB updates relayed within 10 s", async () => {
+    const projectId = createProject(server, db, ownerId, { [FILE]: "x" });
+    const token = createShareLink(db, projectId, ownerId, { permission: "write" });
+    // 17 IPs x 3 sockets x (8 MiB - 1): more than the 256 MiB process budget and each IP's 16 MiB.
+    const payload = Buffer.alloc(8 * MIB, 0x79);
+    const attackers = Array.from({ length: 17 * 3 }, (_, i) =>
+      rawConnect(server, projectId, token, `203.0.113.${100 + Math.floor(i / 3)}`),
+    );
+    for (const c of attackers) sockets.push(c.ws);
+    await Promise.all(attackers.map((c) => c.sync));
+
+    const cookie = await authCookie(ownerId);
+    const writer = connect(server, projectId, FILE, { cookie, realIp: "198.51.100.7" });
+    const reader = connect(server, projectId, FILE, { cookie, realIp: "198.51.100.8" });
+    sockets.push(writer.ws, reader.ws);
+    const doc = syncDoc(await writer.next("sync", { ms: 10_000 }));
+    await reader.next("sync", { ms: 10_000 });
+
+    for (const c of attackers) sendAllButOneByteShared(c.ws, 8 * MIB, payload);
+    // Let the stalled frames fill the budgets.
+    await new Promise((r) => setTimeout(r, 1_000));
+
+    const after = reader.messages.length;
+    const start = Date.now();
+    for (let seq = 1; seq <= 2; seq++) {
+      const before = Y.encodeStateVector(doc);
+      doc.getText("content").insert(0, "y".repeat(330_000));
+      writer.sendRaw(updateFrame(Y.encodeStateAsUpdate(doc, before), { seq }));
+    }
+    const first = await reader.next("update", { after, ms: 10_000 });
+    await reader.next("update", { after: reader.messages.indexOf(first) + 1, ms: Math.max(1, 10_000 - (Date.now() - start)) });
+    expect(Date.now() - start).toBeLessThanOrEqual(10_000);
+  }, 90_000);
+});
+
 /** The server's resident set in bytes (`ps`; the listener's pid from `lsof`). */
 function rssBytes(server: TestServer): number {
   const pid = execFileSync("lsof", ["-t", "-sTCP:LISTEN", `-iTCP:${server.port}`]).toString().trim().split("\n")[0];
@@ -160,5 +287,51 @@ describe.skipIf(TARGET === "node" || process.env.PARITY_FINAL_RUN !== "1")(
       await honest.sync;
       expect(peak - base).toBeLessThanOrEqual(256 * MIB + 20_000_000);
     }, 120_000);
+  },
+);
+
+// FINAL RUN ONLY (D-112): the full H1 repro (D-121.1) on a release build, gated like the row above.
+describe.skipIf(TARGET === "node" || process.env.PARITY_FINAL_RUN !== "1")(
+  "D-121.1 (final run, release): fragments with pings between them stay within the partial budgets",
+  () => {
+    let server: TestServer;
+    let db: Db;
+    let ownerId: string;
+    const sockets: WebSocket[] = [];
+
+    beforeAll(async () => {
+      server = await startServer({ env: { YJS_SAVE_DEBOUNCE_MS: "60000", YJS_GC_MS: "60000" } });
+      db = openDb(server);
+      ownerId = createUser(db, "Owner");
+    });
+
+    afterAll(async () => {
+      for (const s of sockets) s.terminate();
+      db?.close();
+      await server?.stop();
+      await stopAll();
+    });
+
+    it("100 write-link sockets sending ~7.9 MiB as 60 KiB fragments + pings, then silent: RSS bounded, all dropped", async () => {
+      const projectId = createProject(server, db, ownerId, { [FILE]: "x" });
+      const token = createShareLink(db, projectId, ownerId, { permission: "write" });
+      const IP = "203.0.113.61";
+      const conns = Array.from({ length: 100 }, () => rawConnect(server, projectId, token, IP));
+      for (const c of conns) sockets.push(c.ws);
+      await Promise.all(conns.map((c) => c.sync));
+      const base = rssBytes(server);
+      // The writes back up behind the budgets (TCP backpressure): don't wait for them.
+      for (const c of conns) void sendFragmentsWithPings(c.ws, 134, 60 * KIB);
+      const sent = Date.now();
+      let peak = base;
+      while (Date.now() - sent < STALL_MS + SLACK_MS) {
+        peak = Math.max(peak, rssBytes(server));
+        await new Promise((r) => setTimeout(r, 250));
+      }
+      const closes = await Promise.all(conns.map((c) => closedWithin(c, 125_000)));
+      for (const { code } of closes) expect(code).toBe(1006);
+      // One IP's 16 MiB budget + 100 sockets' free 64 KiB, twice over for buffer growth, + 20 MB.
+      expect(peak - base).toBeLessThanOrEqual(2 * (16 * MIB + 100 * 64 * KIB) + 20_000_000);
+    }, 240_000);
   },
 );

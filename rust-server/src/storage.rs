@@ -12,6 +12,25 @@ use crate::security::paths::resolve_project_path;
 /// `DATA_DIR/recovery/<id>/`: the shutdown's recovery files (D-076 amended, D-085).
 pub const RECOVERY_DIR: &str = "recovery";
 
+/// `DATA_DIR/.write-tmp/`: temp files of in-flight atomic writes (D-108.4). Not a project.
+pub const WRITE_TMP_DIR: &str = ".write-tmp";
+
+#[cfg(test)]
+thread_local! {
+    /// Test seam: fail after the temp file is written and before the rename.
+    static FAIL_BEFORE_RENAME: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Removes everything inside `<data_dir>/.write-tmp/` (start-up, D-108.4). Best effort.
+pub fn clear_write_tmp(data_dir: &Path) {
+    let dir = data_dir.join(WRITE_TMP_DIR);
+    let Ok(entries) = fs::read_dir(&dir) else { return };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let _ = if entry.file_type().is_ok_and(|t| t.is_dir()) { fs::remove_dir_all(&path) } else { fs::remove_file(&path) };
+    }
+}
+
 #[derive(Clone)]
 pub struct Storage {
     data_dir: PathBuf,
@@ -51,7 +70,41 @@ impl Storage {
         if let Some(parent) = full.parent() {
             fs::create_dir_all(parent)?;
         }
-        fs::write(full, content)?;
+        self.write_atomic(&full, content)?;
+        Ok(())
+    }
+
+    /// D-108.4: temp file in `<data_dir>/.write-tmp/` (same filesystem), old mode copied, fsync, rename,
+    /// fsync the directory. The temp file is removed on any error.
+    fn write_atomic(&self, full: &Path, content: &[u8]) -> std::io::Result<()> {
+        use std::io::Write;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let tmp_dir = self.data_dir.join(WRITE_TMP_DIR);
+        fs::create_dir_all(&tmp_dir)?;
+        let tmp = tmp_dir.join(format!("{}-{}.tmp", std::process::id(), COUNTER.fetch_add(1, Ordering::Relaxed)));
+        let result = (|| {
+            let mut file = fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+            if let Ok(meta) = fs::metadata(full) {
+                let _ = file.set_permissions(meta.permissions());
+            }
+            file.write_all(content)?;
+            file.sync_all()?;
+            drop(file);
+            #[cfg(test)]
+            if FAIL_BEFORE_RENAME.with(|f| f.get()) {
+                return Err(std::io::Error::other("injected failure before rename"));
+            }
+            fs::rename(&tmp, full)
+        })();
+        if let Err(e) = result {
+            let _ = fs::remove_file(&tmp);
+            return Err(e);
+        }
+        #[cfg(unix)]
+        if let Some(parent) = full.parent() {
+            fs::File::open(parent)?.sync_all()?;
+        }
         Ok(())
     }
 
@@ -209,6 +262,64 @@ mod tests {
     fn store() -> (Storage, tempfile::TempDir) {
         let dir = tempfile::tempdir().unwrap();
         (Storage::new(dir.path()), dir)
+    }
+
+    fn tmp_entries(d: &tempfile::TempDir) -> Vec<String> {
+        match fs::read_dir(d.path().join(WRITE_TMP_DIR)) {
+            Ok(rd) => rd.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect(),
+            Err(_) => Vec::new(),
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_replaces_the_file_atomically() {
+        use std::os::unix::fs::MetadataExt;
+        let (s, d) = store();
+        s.write_file("p", "a.typ", b"old").unwrap();
+        let path = s.project_dir("p").unwrap().join("a.typ");
+        let before = fs::metadata(&path).unwrap().ino();
+        s.write_file("p", "a.typ", b"new").unwrap();
+        assert_ne!(fs::metadata(&path).unwrap().ino(), before, "a write must rename a new file into place");
+        assert_eq!(fs::read(&path).unwrap(), b"new");
+        assert!(tmp_entries(&d).is_empty());
+    }
+
+    #[test]
+    fn failure_between_temp_write_and_rename_keeps_old_content() {
+        let (s, d) = store();
+        s.write_file("p", "a.typ", b"old").unwrap();
+        FAIL_BEFORE_RENAME.with(|f| f.set(true));
+        let r = s.write_file("p", "a.typ", b"new");
+        FAIL_BEFORE_RENAME.with(|f| f.set(false));
+        assert!(r.is_err());
+        assert_eq!(s.read_text("p", "a.typ").unwrap().as_deref(), Some("old"));
+        assert!(tmp_entries(&d).is_empty(), "{:?}", tmp_entries(&d));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_keeps_the_old_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let (s, _d) = store();
+        s.write_file("p", "a.typ", b"old").unwrap();
+        let path = s.project_dir("p").unwrap().join("a.typ");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
+        s.write_file("p", "a.typ", b"new").unwrap();
+        assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o7777, 0o640);
+    }
+
+    #[test]
+    fn startup_clears_write_tmp() {
+        let d = tempfile::tempdir().unwrap();
+        let tmp = d.path().join(WRITE_TMP_DIR);
+        fs::create_dir_all(tmp.join("sub")).unwrap();
+        fs::write(tmp.join("1.tmp"), b"x").unwrap();
+        fs::write(tmp.join("sub/2.tmp"), b"x").unwrap();
+        clear_write_tmp(d.path());
+        assert!(tmp.is_dir());
+        assert_eq!(fs::read_dir(&tmp).unwrap().count(), 0);
+        clear_write_tmp(&d.path().join("missing")); // nothing to clear: no panic
     }
 
     #[test]

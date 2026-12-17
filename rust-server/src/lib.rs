@@ -13,6 +13,7 @@ pub mod html_meta;
 pub mod http;
 pub mod line_endings;
 pub mod locks;
+pub mod memtrim;
 pub mod routes;
 pub mod security;
 pub mod serving;
@@ -144,6 +145,8 @@ async fn run_with(config: Config, mut signals: Signals) -> Result<(), Box<dyn st
     tokio::spawn(async move { thumbnails.start().await });
 
     cleanup::start_cleanup_job(state.clone());
+    // SWARM-PATCH(R4-A1b): the ledger lives in AppState, which main.rs cannot reach; the trim task starts here.
+    memtrim::spawn(state.collab.ledger().clone());
 
     let app = build_app(state.clone());
     let bind = tokio::net::TcpListener::bind(SocketAddr::from((Ipv4Addr::UNSPECIFIED, port)));

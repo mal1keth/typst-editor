@@ -149,7 +149,7 @@ pub(crate) async fn prepare(
     match auth {
         Ok(Some(auth)) => {
             let file_path = canonical_path(&file_path);
-            let client_ip = client_ip(headers, peer);
+            let client_ip = client_ip(headers, peer, &state.config.trusted_proxies);
             Ok(Accepted { project_id, file_path, auth, session: query_param(query, "session"), client_ip })
         }
         Ok(None) => Err(unauthorized),
@@ -305,14 +305,18 @@ impl Backlog {
 /// close sets the deadline `now + close_timeout`, published on `close_at` for the reader, and
 /// the writer gives up at that deadline. Nothing after a close is taken from the queue. There
 /// is no write timeout without a close (Node has none: a slow honest download is never cut).
-pub(super) async fn write_loop<S>(
+///
+/// D-121.4 (H4): `M` is what the sink takes: `Outbound` for the real socket, which writes a sync
+/// with zero-copy slices of its shared data; a plain `Message` sink (tests) gets the joined text.
+pub(super) async fn write_loop<S, M>(
     mut sink: S,
     mut rx: mpsc::UnboundedReceiver<Out>,
     queued: Arc<AtomicUsize>,
     close_timeout: Duration,
     close_at: watch::Sender<Option<Instant>>,
 ) where
-    S: Sink<Message> + Unpin,
+    S: Sink<M> + Unpin,
+    M: From<Message> + From<super::transport::sink::SyncText>,
 {
     let mut backlog = Backlog::default();
     let mut deadline: Option<Instant> = None;
@@ -341,9 +345,15 @@ pub(super) async fn write_loop<S>(
             // backlog's `Saved` ack is a text like any other).
             Out::Text(text) | Out::Saved(text) => {
                 let n = text.len();
-                (Message::Text(super::transport::sink::shared_text(text)), Some(n))
+                (M::from(Message::Text(super::transport::sink::shared_text(text))), Some(n))
             }
-            Out::Close(code, reason) => (Message::Close(Some(CloseFrame { code, reason: reason.into() })), None),
+            // D-121.4: the sync's shared data goes to the sink as is; `queued` holds the head,
+            // the tail and one fragment of it (`Out::sync_queued_bytes`, counted by the sender).
+            Out::Sync { head, shared, tail } => {
+                let n = Out::sync_queued_bytes(&head, &shared, tail);
+                (M::from(super::transport::sink::SyncText::new(head, shared, tail)), Some(n))
+            }
+            Out::Close(code, reason) => (M::from(Message::Close(Some(CloseFrame { code, reason: reason.into() }))), None),
         };
         let send = sink.send(msg);
         tokio::pin!(send);
@@ -521,12 +531,13 @@ where
 
 /// One socket, from open to close. A refusal is a close with nothing before it; an attached
 /// socket is read until it ends, then leaves its document (Detach) and presence (L1).
-pub(crate) async fn run_socket<S>(socket: S, collab: Collab, decision: Result<Accepted, Refusal>)
+pub(crate) async fn run_socket<S, M>(socket: S, collab: Collab, decision: Result<Accepted, Refusal>)
 where
-    S: Stream<Item = Result<Message, axum::Error>> + Sink<Message> + Send + 'static,
-    <S as Sink<Message>>::Error: Send,
+    S: Stream<Item = Result<Message, axum::Error>> + Sink<M> + Send + 'static,
+    <S as Sink<M>>::Error: Send,
+    M: From<Message> + From<super::transport::sink::SyncText> + Send + 'static,
 {
-    let (sink, mut stream) = socket.split();
+    let (sink, mut stream) = socket.split::<M>();
     let (out, rx) = mpsc::unbounded_channel();
     let queued = Arc::new(AtomicUsize::new(0));
     let close_timeout = collab.limits().close_timeout;

@@ -1,7 +1,8 @@
 //! `CountingIo`: the upgraded connection under tungstenite, counting the bytes it reads and
 //! writes (D-101 partial bytes, D-102 write-stall rule). Each read first asks the socket's
 //! `ReadGate` (partial.rs: D-101's budgets and stall rule), which may pause or drop it; a
-//! delivered message tells the gate at once (`mark_delivered`), so its draws are released.
+//! delivered data message tells the gate at once (`mark_delivered`), so its draws are released.
+//! A control frame only takes its own bytes off the partial count (`skip_control`, D-121.1).
 
 use std::io;
 use std::pin::Pin;
@@ -22,7 +23,8 @@ pub(crate) struct IoCounters {
     read: AtomicU64,
     /// Bytes written to the peer.
     written: AtomicU64,
-    /// `read` when the last message was handed to the reader.
+    /// `read` when the last data message was handed to the reader, plus the bytes of the
+    /// control frames read since (never more than `read`).
     delivered: AtomicU64,
     /// The task last polling a read (woken by `wake_read`).
     read_waker: AtomicWaker,
@@ -70,6 +72,21 @@ impl IoCounters {
         self.delivered.store(self.read(), Ordering::SeqCst);
         if let Some(gate) = self.gate.get() {
             gate.delivered();
+        }
+    }
+
+    /// D-121.1: a control frame of `bytes` was read. Only its own bytes stop being partial: a
+    /// data message's fragments around it stay counted, its draws stay drawn and its stall
+    /// window keeps running (the gate isn't told).
+    pub(crate) fn skip_control(&self, bytes: u64) {
+        let read = self.read();
+        let mut d = self.delivered.load(Ordering::SeqCst);
+        loop {
+            let to = d.saturating_add(bytes).min(read).max(d);
+            match self.delivered.compare_exchange(d, to, Ordering::SeqCst, Ordering::SeqCst) {
+                Ok(_) => return,
+                Err(now) => d = now,
+            }
         }
     }
 

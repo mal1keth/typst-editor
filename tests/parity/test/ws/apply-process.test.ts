@@ -87,7 +87,16 @@ beforeAll(async () => {
         YJS_TEST_LIMITS: "soft_structs=20,compact_quiet=600,compact_interval=600000",
       },
     }),
-    startServer({ env: { YJS_TEST_LIMITS: killLimits, YJS_APPLY_WORKERS: "1", YJS_SAVE_DEBOUNCE_MS: "100", ...delay } }),
+    // D-122: pin large_frame_ms far above the attack's prediction, so (D-093.2) its document stays on the
+    // shared process and this server keeps testing the D-062.1 shared-process kill.
+    startServer({
+      env: {
+        YJS_TEST_LIMITS: `${killLimits},large_frame_ms=1000000000`,
+        YJS_APPLY_WORKERS: "1",
+        YJS_SAVE_DEBOUNCE_MS: "100",
+        ...delay,
+      },
+    }),
   ]);
 }, 120_000);
 

@@ -2251,6 +2251,7 @@ dependencies = [
  "hyper-util",
  "indexmap",
  "jsonwebtoken",
+ "libc",
  "nanoid",
  "percent-encoding",
  "rand 0.9.5",
