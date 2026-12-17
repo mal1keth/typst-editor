@@ -103,3 +103,8 @@ always white (#ffffff), so `lighten` turns dark glyphs #f75c2f and leaves the pa
 - `clear()` on pointer leave, on every scroll event of the scroll container, when `zoom` changes, when the
   `pages` array changes, when `textAt` becomes undefined, and on unmount (also `highlight.clear()`).
 - After a page canvas is attached (right after `div.appendChild(wrapper)`), `clearPage(idx)`.
+
+Note (H-1): a group's clip is tested against the point in the group's own frame (after the inverse
+transform), as typst-render applies it; typst-ide 0.14 tests it before the transform. They differ only
+for groups with both a clip and a non-identity transform. typst-ide is a git dependency
+(~/.cargo/git/checkouts/typst-*/951788c/crates/typst-ide).
