@@ -53,6 +53,7 @@ pub fn open(data_dir: &Path) -> Result<Db, AppError> {
     let conn = Connection::open(data_dir.join("db.sqlite"))?;
     conn.busy_timeout(Duration::from_millis(5000))?;
     conn.query_row("PRAGMA journal_mode = WAL", [], |row| row.get::<_, String>(0))?;
+    conn.pragma_update(None, "synchronous", "NORMAL")?;
     conn.pragma_update(None, "foreign_keys", "ON")?;
     schema::migrate(&conn)?;
     Ok(Db::from_connection(conn))
