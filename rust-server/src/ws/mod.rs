@@ -94,6 +94,8 @@ struct Inner {
     registry: Mutex<HashMap<String, DocEntry>>,
     /// Doc key → when its document was last reset (§3.5), at most `reset_keys`.
     resets: Mutex<HashMap<String, Instant>>,
+    /// Doc key → when its document was last compacted (§3.4), at most `reset_keys`.
+    compactions: Mutex<HashMap<String, Instant>>,
     next_gen: AtomicU64,
     next_conn: AtomicU64,
     spawn: SpawnActor,
@@ -158,6 +160,55 @@ impl doc::DocRegistry for ActorRegistry {
         collab.record_reset(key);
         true
     }
+
+    fn last_compaction(&self, key: &str) -> Option<Instant> {
+        let inner = self.0.upgrade()?;
+        let at = lock(&inner.compactions).get(key).copied();
+        at
+    }
+
+    fn record_compaction(&self, key: &str) {
+        let Some(inner) = self.0.upgrade() else { return };
+        let mut compactions = lock(&inner.compactions);
+        compactions.insert(key.to_owned(), Instant::now());
+        while compactions.len() > inner.limits.reset_keys.max(1) {
+            let Some(oldest) = compactions.iter().min_by_key(|(_, t)| **t).map(|(k, _)| k.clone()) else { break };
+            compactions.remove(&oldest);
+        }
+    }
+
+    /// §3.4's memory relief: `Unload` flushes and unloads that actor (its `Shutdown`; it has no
+    /// socket to close); `DropMirror` posts a `QuietTimer`, on which that actor drops its idle
+    /// mirror; `RefuseGrowth` is the frame path's `refuses_growth`.
+    fn relieve(&self) {
+        use self::ceilings::Relief;
+        let Some(inner) = self.0.upgrade() else { return };
+        if !inner.ledger.over_budget() {
+            return;
+        }
+        let plan = inner.ledger.relief(Instant::now(), inner.limits.idle_drop_pressure);
+        if plan.is_empty() {
+            return;
+        }
+        let registry = lock(&inner.registry);
+        let tx_of = |gen: u64| registry.values().find(|e| e.gen == gen).map(|e| e.tx.clone());
+        for step in plan {
+            match step {
+                Relief::Unload(gen) => {
+                    if let Some(tx) = tx_of(gen) {
+                        let (reply, _) = oneshot::channel();
+                        let _ = tx.send(DocCmd::Shutdown { reply });
+                    }
+                }
+                Relief::DropMirror(gen) => {
+                    if let Some(tx) = tx_of(gen) {
+                        let _ = tx.send(DocCmd::QuietTimer);
+                    }
+                }
+                Relief::RefuseGrowth(_) => {}
+            }
+        }
+    }
 }
 
 /// Starts doc.rs's actor for `spawn` (§2.1). If its thread cannot start, the mailbox is
@@ -207,6 +258,7 @@ impl Collab {
             presence: Presence::new(),
             registry: Mutex::new(HashMap::new()),
             resets: Mutex::new(HashMap::new()),
+            compactions: Mutex::new(HashMap::new()),
             next_gen: AtomicU64::new(0),
             next_conn: AtomicU64::new(0),
             limits,

@@ -55,6 +55,15 @@ pub trait DocRegistry: Send + Sync + 'static {
     fn release(&self, key: &str, gen: u64);
     /// §3.5: whether the key's last reset is more than `reset_window` ago; if so, record now.
     fn claim_reset(&self, key: &str) -> bool;
+    /// §3.4: when `key` was last compacted in this process, if it was.
+    fn last_compaction(&self, _key: &str) -> Option<Instant> {
+        None
+    }
+    /// §3.4: records a compaction of `key` now.
+    fn record_compaction(&self, _key: &str) {}
+    /// §3.4: the ledger is over budget: run `MemoryLedger::relief` and reach the actors it
+    /// names (Unload: a flush and unload; DropMirror: that actor drops its mirror).
+    fn relieve(&self) {}
 }
 
 /// The process-wide dependencies every actor shares (built once by `Collab`).
@@ -162,6 +171,8 @@ struct Conn {
 enum Ending {
     Gc,
     Reset,
+    /// §3.4's Soft compaction: a reset closing with "Document compacted; reconnect".
+    Compact,
     Shutdown,
 }
 
@@ -220,6 +231,8 @@ pub(super) struct Actor {
     known: KnownDeletes,
     /// Bumped by every change to main.
     version: u64,
+    /// When an update last changed main (§3.4's quiet moment).
+    last_apply: Option<Instant>,
     mirror: Mirror,
     sync_data: Option<(u64, Arc<str>)>,
     /// Struct count after the last commit, and the estimated bytes (§3.4).
@@ -305,6 +318,7 @@ impl Actor {
             owners: Owners::new(),
             known: KnownDeletes::default(),
             version: 0,
+            last_apply: None,
             mirror,
             sync_data: None,
             structs: 0,
@@ -322,6 +336,8 @@ impl Actor {
             done: false,
             env,
         };
+        // The opener's Attach follows: until it lands, memory relief must not unload this document.
+        a.env.ledger.set_sockets(a.env.gen, 1);
         a.reload_mirror();
         a.after_commit();
         while !a.done {
@@ -392,6 +408,7 @@ impl Actor {
             closed: false,
             restores: VecDeque::new(),
         });
+        self.env.ledger.set_sockets(self.env.gen, self.conns.len());
         self.send_sync(self.conns.len() - 1);
         let _ = reply.send(AttachReply::Attached);
     }
@@ -400,6 +417,7 @@ impl Actor {
     fn detach(&mut self, conn_id: u64) {
         let Some(i) = self.idx(conn_id) else { return };
         self.conns.remove(i);
+        self.env.ledger.set_sockets(self.env.gen, self.conns.len());
         if self.conns.is_empty() && self.phase == Phase::Live && self.gc_due.is_none() {
             let h = self.arm(self.env.gc_delay, || DocCmd::GcTimer);
             self.gc_due = Some((Instant::now() + self.env.gc_delay, h));
@@ -484,8 +502,31 @@ impl Actor {
     fn reload_mirror(&mut self) {
         let doc = &self.doc;
         let encode = || doc.transact().encode_state_as_update_v1(&StateVector::default());
-        if let Some(bytes) = self.mirror.ensure_loaded(&encode) {
+        let loaded = self.mirror.ensure_loaded(&encode);
+        self.note_mirror();
+        // None: no pool, already loaded, or the load failed; main stays as it is.
+        if let Some(bytes) = loaded {
             self.rebuild_main(&bytes);
+        }
+    }
+
+    /// The ledger's view of the mirror (for idle drops under memory pressure, §3.4).
+    fn note_mirror(&self) {
+        self.env.ledger.set_mirror_used(self.env.gen, self.mirror.last_used());
+    }
+
+    /// §3.4's `DropMirror` for this document: the ledger is over budget and its plan names this
+    /// document's idle mirror; it reloads on the next frame.
+    fn drop_idle_mirror(&mut self) {
+        use super::ceilings::Relief;
+        let ledger = &self.env.ledger;
+        if !ledger.over_budget() {
+            return;
+        }
+        let plan = ledger.relief(Instant::now(), self.env.limits.idle_drop_pressure);
+        if plan.contains(&Relief::DropMirror(self.env.gen)) {
+            self.mirror.drop_mirror();
+            self.note_mirror();
         }
     }
 
@@ -520,14 +561,24 @@ impl Actor {
         self.structs = structs;
         self.est_bytes = super::ceilings::estimate_bytes(structs, text_bytes, l) + cached;
         self.env.ledger.set(self.env.gen, self.est_bytes);
-        if super::ceilings::classify(structs, self.est_bytes, l) == super::ceilings::Growth::Soft {
-            // Compaction runs once the document is quiet (WS-11): each change re-arms the timer.
-            if let Some((_, h)) = self.quiet_due.take() {
-                h.abort();
-            }
-            let h = self.arm(l.compact_quiet, || DocCmd::QuietTimer);
-            self.quiet_due = Some((Instant::now() + l.compact_quiet, h));
+        if super::ceilings::classify(structs, self.est_bytes, l) != super::ceilings::Growth::Ok {
+            // Compaction waits for a quiet moment: each change re-arms the timer.
+            self.arm_quiet();
         }
+        // Over the memory budget, relief reaches the actors it names (§3.4). A document with
+        // no socket yet is still loading for its opener.
+        if !self.conns.is_empty() && self.env.ledger.over_budget() {
+            self.env.registry.relieve();
+        }
+    }
+
+    fn arm_quiet(&mut self) {
+        if let Some((_, h)) = self.quiet_due.take() {
+            h.abort();
+        }
+        let after = self.env.limits.compact_quiet;
+        let h = self.arm(after, || DocCmd::QuietTimer);
+        self.quiet_due = Some((Instant::now() + after, h));
     }
 
     // ── Timers ─────────────────────────────────────────────────────────
@@ -580,9 +631,52 @@ impl Actor {
         }
     }
 
-    /// §3.4's Soft compaction belongs to WS-11; the quiet timer only tells it the document is quiet.
+    /// §3.4: past SOFT, compact at a quiet moment (`ceilings::may_compact`); until then the
+    /// timer re-arms. The registry also posts a `QuietTimer` to reach an actor whose idle mirror
+    /// the memory relief drops (a timer that is not due does nothing else).
     fn on_quiet_timer(&mut self) {
-        let _quiet = Self::due(&mut self.quiet_due) && self.phase == Phase::Live;
+        use super::ceilings::{classify, may_compact, Growth, Quiet};
+        if self.phase != Phase::Live {
+            return;
+        }
+        self.drop_idle_mirror();
+        if !Self::due(&mut self.quiet_due) {
+            return;
+        }
+        let growth = classify(self.structs, self.est_bytes, &self.env.limits);
+        if growth == Growth::Ok {
+            return;
+        }
+        let quiet = Quiet {
+            since_apply: self.last_apply.map_or(Duration::MAX, |t| t.elapsed()),
+            dirty: self.dirty,
+            persist_in_flight: self.inflight.is_some(),
+            all_acknowledged: self.all_acknowledged(),
+            since_compaction: self.env.registry.last_compaction(&self.key).map(|t| t.elapsed()),
+        };
+        if may_compact(growth, &quiet, &self.env.limits) {
+            tracing::info!(
+                "Yjs: compacting {:?} in project {} ({} structs)",
+                self.env.file_path,
+                self.env.project_id,
+                self.structs
+            );
+            self.env.registry.record_compaction(&self.key);
+            self.begin_unload(Ending::Compact);
+        } else {
+            self.arm_quiet();
+        }
+    }
+
+    /// Every open session's last applied seq was acknowledged as saved (§3.4).
+    fn all_acknowledged(&self) -> bool {
+        let saved = self.lock_saved();
+        self.conns.iter().filter(|c| !c.closed).all(|c| {
+            self.applied_seqs
+                .iter()
+                .find(|(k, _)| *k == c.seq_key)
+                .is_none_or(|(_, n)| saved.get(&self.key, &c.seq_key).is_some_and(|s| s >= *n))
+        })
     }
 
     fn cancel_timers(&mut self) {
@@ -607,6 +701,7 @@ impl Actor {
         match why {
             Ending::Gc => {}
             Ending::Reset => self.close_all(CLOSE_TRY_AGAIN, proto::DOC_RESET),
+            Ending::Compact => self.close_all(CLOSE_TRY_AGAIN, proto::DOC_COMPACTED),
             Ending::Shutdown => self.close_all(CLOSE_GOING_AWAY, proto::SHUTTING_DOWN),
         }
         self.end();

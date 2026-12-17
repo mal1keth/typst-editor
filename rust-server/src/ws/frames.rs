@@ -28,7 +28,7 @@ use super::super::protocol::{self as proto, ClientFrame, CLOSE_POLICY, CLOSE_TRY
 use super::super::scan::{decode_state_vector, scan_update_v1, TEXT_KEY};
 use super::super::sessions::session_tag;
 use super::super::validate::{self, Verdict};
-use super::{Actor, Ending};
+use super::{Actor, Ending, Phase};
 
 /// History summary of a restore that replaced text its tab had not seen (ys:520).
 const RESTORE_SUMMARY: &str = "Offline edits restored over newer text";
@@ -132,9 +132,12 @@ impl Actor {
                 self.env.project_id
             );
         }
-        // Refused frames are charged too (their time up to the refusal).
+        // Refused frames are charged too (their time up to the refusal). A reset in progress
+        // closes every socket with its own reason (§3.5), the sender's too.
         if let Err(r) = self.env.budgets.charge(&c.seq_key, &c.identity, ms) {
-            self.budget_close(i, r);
+            if self.phase == Phase::Live {
+                self.budget_close(i, r);
+            }
         }
     }
 
@@ -160,8 +163,11 @@ impl Actor {
             Verdict::Nothing => return self.finish_update(i, restore, text_before, None, seq, ref_),
             Verdict::Apply { update, claims, new_ds } => (update, claims, new_ds),
         };
-        // Step 4: past the hard ceiling, nothing that adds structs is applied.
-        if classify(self.structs, self.est_bytes, &self.env.limits) == Growth::Hard
+        // Step 4: past the hard ceiling, nothing that adds structs is applied. Over the memory
+        // budget, growth of the largest document counts as HARD (§3.4).
+        let hard = classify(self.structs, self.est_bytes, &self.env.limits) == Growth::Hard
+            || self.env.ledger.refuses_growth(self.env.gen);
+        if hard
             && scan_update_v1(&update).map_or(true, |s| !s.structs.is_empty())
         {
             return self.refuse_costly(i, "would grow the document past its ceiling");
@@ -188,6 +194,7 @@ impl Actor {
         };
         let applied = self.apply_main(decoded);
         if applied.integrated.is_some() {
+            self.last_apply = Some(Instant::now());
             self.version += 1;
             self.dirty = true;
             self.schedule_save();
@@ -230,17 +237,17 @@ impl Actor {
     /// more; a second `Missing` counts as Busy.
     fn prove(&mut self, i: usize, update: &[u8]) -> Proof {
         let identity = self.conns[i].identity.clone();
-        match self.mirror.prove(update, Some(identity.clone())) {
-            Proof::Missing { charge_to } => {
-                let t = Instant::now();
-                self.reload_mirror();
-                let ms = t.elapsed().as_secs_f64() * 1000.0;
-                self.env.budgets.charge_rebuild(charge_to.as_deref(), ms);
-                match self.mirror.prove(update, Some(identity)) {
-                    Proof::Missing { .. } => Proof::Busy,
-                    p => p,
-                }
-            }
+        let first = self.mirror.prove(update, Some(identity.clone()));
+        self.note_mirror();
+        let Proof::Missing { charge_to } = first else { return first };
+        let t = Instant::now();
+        self.reload_mirror();
+        let ms = t.elapsed().as_secs_f64() * 1000.0;
+        self.env.budgets.charge_rebuild(charge_to.as_deref(), ms);
+        let second = self.mirror.prove(update, Some(identity));
+        self.note_mirror();
+        match second {
+            Proof::Missing { .. } => Proof::Busy,
             p => p,
         }
     }
