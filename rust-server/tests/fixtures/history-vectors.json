@@ -1,0 +1,779 @@
+{
+ "equal": [
+  {
+   "name": "whole 0",
+   "file": "main.typ",
+   "old": "",
+   "new": "x\ny\n",
+   "patch": "Index: main.typ\n===================================================================\n--- main.typ\t\n+++ main.typ\t\n@@ -0,0 +1,2 @@\n+x\n+y\n"
+  },
+  {
+   "name": "whole 1",
+   "file": "main.typ",
+   "old": "x\ny\n",
+   "new": "",
+   "patch": "Index: main.typ\n===================================================================\n--- main.typ\t\n+++ main.typ\t\n@@ -1,2 +0,0 @@\n-x\n-y\n"
+  },
+  {
+   "name": "whole 2",
+   "file": "main.typ",
+   "old": "a\nb",
+   "new": "",
+   "patch": "Index: main.typ\n===================================================================\n--- main.typ\t\n+++ main.typ\t\n@@ -1,2 +0,0 @@\n-a\n-b\n\\ No newline at end of file\n"
+  },
+  {
+   "name": "whole 3",
+   "file": "main.typ",
+   "old": "",
+   "new": "a\nb",
+   "patch": "Index: main.typ\n===================================================================\n--- main.typ\t\n+++ main.typ\t\n@@ -0,0 +1,2 @@\n+a\n+b\n\\ No newline at end of file\n"
+  },
+  {
+   "name": "whole 4",
+   "file": "main.typ",
+   "old": "a\nb\n",
+   "new": "c\nd",
+   "patch": "Index: main.typ\n===================================================================\n--- main.typ\t\n+++ main.typ\t\n@@ -1,2 +1,2 @@\n-a\n-b\n+c\n+d\n\\ No newline at end of file\n"
+  },
+  {
+   "name": "whole 5",
+   "file": "main.typ",
+   "old": "a\nb",
+   "new": "c\nd\n",
+   "patch": "Index: main.typ\n===================================================================\n--- main.typ\t\n+++ main.typ\t\n@@ -1,2 +1,2 @@\n-a\n-b\n\\ No newline at end of file\n+c\n+d\n"
+  },
+  {
+   "name": "whole 6",
+   "file": "main.typ",
+   "old": "a",
+   "new": "b",
+   "patch": "Index: main.typ\n===================================================================\n--- main.typ\t\n+++ main.typ\t\n@@ -1,1 +1,1 @@\n-a\n\\ No newline at end of file\n+b\n\\ No newline at end of file\n"
+  },
+  {
+   "name": "whole 7",
+   "file": "main.typ",
+   "old": "a\n",
+   "new": "b\n",
+   "patch": "Index: main.typ\n===================================================================\n--- main.typ\t\n+++ main.typ\t\n@@ -1,1 +1,1 @@\n-a\n+b\n"
+  },
+  {
+   "name": "whole 8",
+   "file": "main.typ",
+   "old": "a\nb\nc\n",
+   "new": "x\ny",
+   "patch": "Index: main.typ\n===================================================================\n--- main.typ\t\n+++ main.typ\t\n@@ -1,3 +1,2 @@\n-a\n-b\n-c\n+x\n+y\n\\ No newline at end of file\n"
+  },
+  {
+   "name": "whole 9",
+   "file": "main.typ",
+   "old": "same\n",
+   "new": "same\n",
+   "patch": "Index: main.typ\n===================================================================\n--- main.typ\t\n+++ main.typ\t\n"
+  },
+  {
+   "name": "whole one line changed",
+   "file": "main.typ",
+   "old": "a\nb\nc\n",
+   "new": "a\nX\nc\n",
+   "patch": "Index: main.typ\n===================================================================\n--- main.typ\t\n+++ main.typ\t\n@@ -1,3 +1,3 @@\n a\n-b\n+X\n c\n"
+  },
+  {
+   "name": "whole append without newline",
+   "file": "main.typ",
+   "old": "keep\n",
+   "new": "keep\nmore",
+   "patch": "Index: main.typ\n===================================================================\n--- main.typ\t\n+++ main.typ\t\n@@ -1,1 +1,2 @@\n keep\n+more\n\\ No newline at end of file\n"
+  },
+  {
+   "name": "edit at start",
+   "file": "main.typ",
+   "old": "line 0\nline 1\nline 2\nline 3\nline 4\nline 5\nline 6\nline 7\nline 8\nline 9\nline 10\nline 11\nline 12\nline 13\nline 14\nline 15\nline 16\nline 17\nline 18\nline 19\nline 20\nline 21\nline 22\nline 23\nline 24\nline 25\nline 26\nline 27\nline 28\nline 29\nline 30\nline 31\nline 32\nline 33\nline 34\nline 35\nline 36\nline 37\nline 38\nline 39\nline 40\nline 41\nline 42\nline 43\nline 44\nline 45\nline 46\nline 47\nline 48\nline 49\n",
+   "new": "changed\nline 1\nline 2\nline 3\nline 4\nline 5\nline 6\nline 7\nline 8\nline 9\nline 10\nline 11\nline 12\nline 13\nline 14\nline 15\nline 16\nline 17\nline 18\nline 19\nline 20\nline 21\nline 22\nline 23\nline 24\nline 25\nline 26\nline 27\nline 28\nline 29\nline 30\nline 31\nline 32\nline 33\nline 34\nline 35\nline 36\nline 37\nline 38\nline 39\nline 40\nline 41\nline 42\nline 43\nline 44\nline 45\nline 46\nline 47\nline 48\nline 49\n",
+   "patch": "Index: main.typ\n===================================================================\n--- main.typ\t\n+++ main.typ\t\n@@ -1,4 +1,4 @@\n-line 0\n+changed\n line 1\n line 2\n line 3\n"
+  },
+  {
+   "name": "edit in the middle",
+   "file": "main.typ",
+   "old": "line 0\nline 1\nline 2\nline 3\nline 4\nline 5\nline 6\nline 7\nline 8\nline 9\nline 10\nline 11\nline 12\nline 13\nline 14\nline 15\nline 16\nline 17\nline 18\nline 19\nline 20\nline 21\nline 22\nline 23\nline 24\nline 25\nline 26\nline 27\nline 28\nline 29\nline 30\nline 31\nline 32\nline 33\nline 34\nline 35\nline 36\nline 37\nline 38\nline 39\nline 40\nline 41\nline 42\nline 43\nline 44\nline 45\nline 46\nline 47\nline 48\nline 49\n",
+   "new": "line 0\nline 1\nline 2\nline 3\nline 4\nline 5\nline 6\nline 7\nline 8\nline 9\nline 10\nline 11\nline 12\nline 13\nline 14\nline 15\nline 16\nline 17\nline 18\nline 19\nline 20\nline 21\nline 22\nline 23\nline 24\nchanged\nline 26\nline 27\nline 28\nline 29\nline 30\nline 31\nline 32\nline 33\nline 34\nline 35\nline 36\nline 37\nline 38\nline 39\nline 40\nline 41\nline 42\nline 43\nline 44\nline 45\nline 46\nline 47\nline 48\nline 49\n",
+   "patch": "Index: main.typ\n===================================================================\n--- main.typ\t\n+++ main.typ\t\n@@ -23,7 +23,7 @@\n line 22\n line 23\n line 24\n-line 25\n+changed\n line 26\n line 27\n line 28\n"
+  },
+  {
+   "name": "edit at the end",
+   "file": "main.typ",
+   "old": "line 0\nline 1\nline 2\nline 3\nline 4\nline 5\nline 6\nline 7\nline 8\nline 9\nline 10\nline 11\nline 12\nline 13\nline 14\nline 15\nline 16\nline 17\nline 18\nline 19\nline 20\nline 21\nline 22\nline 23\nline 24\nline 25\nline 26\nline 27\nline 28\nline 29\nline 30\nline 31\nline 32\nline 33\nline 34\nline 35\nline 36\nline 37\nline 38\nline 39\nline 40\nline 41\nline 42\nline 43\nline 44\nline 45\nline 46\nline 47\nline 48\nline 49\n",
+   "new": "line 0\nline 1\nline 2\nline 3\nline 4\nline 5\nline 6\nline 7\nline 8\nline 9\nline 10\nline 11\nline 12\nline 13\nline 14\nline 15\nline 16\nline 17\nline 18\nline 19\nline 20\nline 21\nline 22\nline 23\nline 24\nline 25\nline 26\nline 27\nline 28\nline 29\nline 30\nline 31\nline 32\nline 33\nline 34\nline 35\nline 36\nline 37\nline 38\nline 39\nline 40\nline 41\nline 42\nline 43\nline 44\nline 45\nline 46\nline 47\nline 48\nchanged\n",
+   "patch": "Index: main.typ\n===================================================================\n--- main.typ\t\n+++ main.typ\t\n@@ -47,4 +47,4 @@\n line 46\n line 47\n line 48\n-line 49\n+changed\n"
+  },
+  {
+   "name": "multi-hunk",
+   "file": "main.typ",
+   "old": "line 0\nline 1\nline 2\nline 3\nline 4\nline 5\nline 6\nline 7\nline 8\nline 9\nline 10\nline 11\nline 12\nline 13\nline 14\nline 15\nline 16\nline 17\nline 18\nline 19\nline 20\nline 21\nline 22\nline 23\nline 24\nline 25\nline 26\nline 27\nline 28\nline 29\nline 30\nline 31\nline 32\nline 33\nline 34\nline 35\nline 36\nline 37\nline 38\nline 39\nline 40\nline 41\nline 42\nline 43\nline 44\nline 45\nline 46\nline 47\nline 48\nline 49\n",
+   "new": "line 0\nline 1\nline 2\na\nline 4\nline 5\nline 6\nline 7\nline 8\nline 9\nline 10\nline 11\nline 12\nline 13\nline 14\nline 15\nline 16\nline 17\nline 18\nline 19\nzline 20\nline 21\nline 22\nline 23\nline 24\nline 25\nline 26\nline 27\nline 28\nline 29\nline 30\nline 31\nline 32\nline 33\nline 34\nline 35\nline 36\nline 37\nline 38\nline 39\nzline 40\nline 41\nline 42\nline 43\nline 44\nline 45\nline 46\nline 47\nline 48\nline 49\n",
+   "patch": "Index: main.typ\n===================================================================\n--- main.typ\t\n+++ main.typ\t\n@@ -1,7 +1,7 @@\n line 0\n line 1\n line 2\n-line 3\n+a\n line 4\n line 5\n line 6\n@@ -18,7 +18,7 @@\n line 17\n line 18\n line 19\n-line 20\n+zline 20\n line 21\n line 22\n line 23\n@@ -38,7 +38,7 @@\n line 37\n line 38\n line 39\n-line 40\n+zline 40\n line 41\n line 42\n line 43\n"
+  },
+  {
+   "name": "two close hunks",
+   "file": "main.typ",
+   "old": "line 0\nline 1\nline 2\nline 3\nline 4\nline 5\nline 6\nline 7\nline 8\nline 9\nline 10\nline 11\nline 12\nline 13\nline 14\nline 15\nline 16\nline 17\nline 18\nline 19\nline 20\nline 21\nline 22\nline 23\nline 24\nline 25\nline 26\nline 27\nline 28\nline 29\nline 30\nline 31\nline 32\nline 33\nline 34\nline 35\nline 36\nline 37\nline 38\nline 39\nline 40\nline 41\nline 42\nline 43\nline 44\nline 45\nline 46\nline 47\nline 48\nline 49\n",
+   "new": "line 0\nline 1\nline 2\nline 3\nline 4\nline 5\nline 6\nline 7\nline 8\nline 9\na\nline 11\nline 12\nb\nline 14\nline 15\nline 16\nline 17\nline 18\nline 19\nline 20\nline 21\nline 22\nline 23\nline 24\nline 25\nline 26\nline 27\nline 28\nline 29\nline 30\nline 31\nline 32\nline 33\nline 34\nline 35\nline 36\nline 37\nline 38\nline 39\nline 40\nline 41\nline 42\nline 43\nline 44\nline 45\nline 46\nline 47\nline 48\nline 49\n",
+   "patch": "Index: main.typ\n===================================================================\n--- main.typ\t\n+++ main.typ\t\n@@ -8,10 +8,10 @@\n line 7\n line 8\n line 9\n-line 10\n+a\n line 11\n line 12\n-line 13\n+b\n line 14\n line 15\n line 16\n"
+  },
+  {
+   "name": "insert a line",
+   "file": "main.typ",
+   "old": "line 0\nline 1\nline 2\nline 3\nline 4\nline 5\nline 6\nline 7\nline 8\nline 9\nline 10\nline 11\nline 12\nline 13\nline 14\nline 15\nline 16\nline 17\nline 18\nline 19\nline 20\nline 21\nline 22\nline 23\nline 24\nline 25\nline 26\nline 27\nline 28\nline 29\nline 30\nline 31\nline 32\nline 33\nline 34\nline 35\nline 36\nline 37\nline 38\nline 39\nline 40\nline 41\nline 42\nline 43\nline 44\nline 45\nline 46\nline 47\nline 48\nline 49\n",
+   "new": "line 0\nline 1\nline 2\nline 3\nline 4\nline 5\nline 6\nline 7\nnew\nline 8\nline 9\nline 10\nline 11\nline 12\nline 13\nline 14\nline 15\nline 16\nline 17\nline 18\nline 19\nline 20\nline 21\nline 22\nline 23\nline 24\nline 25\nline 26\nline 27\nline 28\nline 29\nline 30\nline 31\nline 32\nline 33\nline 34\nline 35\nline 36\nline 37\nline 38\nline 39\nline 40\nline 41\nline 42\nline 43\nline 44\nline 45\nline 46\nline 47\nline 48\nline 49\n",
+   "patch": "Index: main.typ\n===================================================================\n--- main.typ\t\n+++ main.typ\t\n@@ -6,6 +6,7 @@\n line 5\n line 6\n line 7\n+new\n line 8\n line 9\n line 10\n"
+  },
+  {
+   "name": "delete a line",
+   "file": "main.typ",
+   "old": "line 0\nline 1\nline 2\nline 3\nline 4\nline 5\nline 6\nline 7\nline 8\nline 9\nline 10\nline 11\nline 12\nline 13\nline 14\nline 15\nline 16\nline 17\nline 18\nline 19\nline 20\nline 21\nline 22\nline 23\nline 24\nline 25\nline 26\nline 27\nline 28\nline 29\nline 30\nline 31\nline 32\nline 33\nline 34\nline 35\nline 36\nline 37\nline 38\nline 39\nline 40\nline 41\nline 42\nline 43\nline 44\nline 45\nline 46\nline 47\nline 48\nline 49\n",
+   "new": "line 0\nline 1\nline 2\nline 3\nline 4\nline 5\nline 6\nline 8\nline 9\nline 10\nline 11\nline 12\nline 13\nline 14\nline 15\nline 16\nline 17\nline 18\nline 19\nline 20\nline 21\nline 22\nline 23\nline 24\nline 25\nline 26\nline 27\nline 28\nline 29\nline 30\nline 31\nline 32\nline 33\nline 34\nline 35\nline 36\nline 37\nline 38\nline 39\nline 40\nline 41\nline 42\nline 43\nline 44\nline 45\nline 46\nline 47\nline 48\nline 49\n",
+   "patch": "Index: main.typ\n===================================================================\n--- main.typ\t\n+++ main.typ\t\n@@ -5,7 +5,6 @@\n line 4\n line 5\n line 6\n-line 7\n line 8\n line 9\n line 10\n"
+  },
+  {
+   "name": "empty to text",
+   "file": "main.typ",
+   "old": "",
+   "new": "line 0\nline 1\nline 2\nline 3\nline 4\nline 5\nline 6\nline 7\nline 8\nline 9\nline 10\nline 11\nline 12\nline 13\nline 14\nline 15\nline 16\nline 17\nline 18\nline 19\nline 20\nline 21\nline 22\nline 23\nline 24\nline 25\nline 26\nline 27\nline 28\nline 29\nline 30\nline 31\nline 32\nline 33\nline 34\nline 35\nline 36\nline 37\nline 38\nline 39\nline 40\nline 41\nline 42\nline 43\nline 44\nline 45\nline 46\nline 47\nline 48\nline 49\n",
+   "patch": "Index: main.typ\n===================================================================\n--- main.typ\t\n+++ main.typ\t\n@@ -0,0 +1,50 @@\n+line 0\n+line 1\n+line 2\n+line 3\n+line 4\n+line 5\n+line 6\n+line 7\n+line 8\n+line 9\n+line 10\n+line 11\n+line 12\n+line 13\n+line 14\n+line 15\n+line 16\n+line 17\n+line 18\n+line 19\n+line 20\n+line 21\n+line 22\n+line 23\n+line 24\n+line 25\n+line 26\n+line 27\n+line 28\n+line 29\n+line 30\n+line 31\n+line 32\n+line 33\n+line 34\n+line 35\n+line 36\n+line 37\n+line 38\n+line 39\n+line 40\n+line 41\n+line 42\n+line 43\n+line 44\n+line 45\n+line 46\n+line 47\n+line 48\n+line 49\n"
+  },
+  {
+   "name": "text to empty",
+   "file": "main.typ",
+   "old": "line 0\nline 1\nline 2\nline 3\nline 4\nline 5\nline 6\nline 7\nline 8\nline 9\nline 10\nline 11\nline 12\nline 13\nline 14\nline 15\nline 16\nline 17\nline 18\nline 19\nline 20\nline 21\nline 22\nline 23\nline 24\nline 25\nline 26\nline 27\nline 28\nline 29\nline 30\nline 31\nline 32\nline 33\nline 34\nline 35\nline 36\nline 37\nline 38\nline 39\nline 40\nline 41\nline 42\nline 43\nline 44\nline 45\nline 46\nline 47\nline 48\nline 49\n",
+   "new": "",
+   "patch": "Index: main.typ\n===================================================================\n--- main.typ\t\n+++ main.typ\t\n@@ -1,50 +0,0 @@\n-line 0\n-line 1\n-line 2\n-line 3\n-line 4\n-line 5\n-line 6\n-line 7\n-line 8\n-line 9\n-line 10\n-line 11\n-line 12\n-line 13\n-line 14\n-line 15\n-line 16\n-line 17\n-line 18\n-line 19\n-line 20\n-line 21\n-line 22\n-line 23\n-line 24\n-line 25\n-line 26\n-line 27\n-line 28\n-line 29\n-line 30\n-line 31\n-line 32\n-line 33\n-line 34\n-line 35\n-line 36\n-line 37\n-line 38\n-line 39\n-line 40\n-line 41\n-line 42\n-line 43\n-line 44\n-line 45\n-line 46\n-line 47\n-line 48\n-line 49\n"
+  },
+  {
+   "name": "empty to empty",
+   "file": "main.typ",
+   "old": "",
+   "new": "",
+   "patch": "Index: main.typ\n===================================================================\n--- main.typ\t\n+++ main.typ\t\n"
+  },
+  {
+   "name": "identical",
+   "file": "main.typ",
+   "old": "line 0\nline 1\nline 2\nline 3\nline 4\nline 5\nline 6\nline 7\nline 8\nline 9\nline 10\nline 11\nline 12\nline 13\nline 14\nline 15\nline 16\nline 17\nline 18\nline 19\nline 20\nline 21\nline 22\nline 23\nline 24\nline 25\nline 26\nline 27\nline 28\nline 29\nline 30\nline 31\nline 32\nline 33\nline 34\nline 35\nline 36\nline 37\nline 38\nline 39\nline 40\nline 41\nline 42\nline 43\nline 44\nline 45\nline 46\nline 47\nline 48\nline 49\n",
+   "new": "line 0\nline 1\nline 2\nline 3\nline 4\nline 5\nline 6\nline 7\nline 8\nline 9\nline 10\nline 11\nline 12\nline 13\nline 14\nline 15\nline 16\nline 17\nline 18\nline 19\nline 20\nline 21\nline 22\nline 23\nline 24\nline 25\nline 26\nline 27\nline 28\nline 29\nline 30\nline 31\nline 32\nline 33\nline 34\nline 35\nline 36\nline 37\nline 38\nline 39\nline 40\nline 41\nline 42\nline 43\nline 44\nline 45\nline 46\nline 47\nline 48\nline 49\n",
+   "patch": "Index: main.typ\n===================================================================\n--- main.typ\t\n+++ main.typ\t\n"
+  },
+  {
+   "name": "no trailing newline, both",
+   "file": "main.typ",
+   "old": "line 0\nline 1\nline 2\nline 3\nline 4\nline 5\nline 6\nline 7\nline 8\nline 9\nline 10\nline 11\nline 12\nline 13\nline 14\nline 15\nline 16\nline 17\nline 18\nline 19\nline 20\nline 21\nline 22\nline 23\nline 24\nline 25\nline 26\nline 27\nline 28\nline 29\nline 30\nline 31\nline 32\nline 33\nline 34\nline 35\nline 36\nline 37\nline 38\nline 39\nline 40\nline 41\nline 42\nline 43\nline 44\nline 45\nline 46\nline 47\nline 48\nline 49",
+   "new": "line 0\nline 1\nline 2\nline 3\nline 4\nline 5\nline 6\nline 7\nline 8\nline 9\nline 10\nline 11\nline 12\nline 13\nline 14\nline 15\nline 16\nline 17\nline 18\nline 19\nline 20\nline 21\nline 22\nline 23\nline 24\nline 25\nline 26\nline 27\nline 28\nline 29\nline 30\nline 31\nline 32\nline 33\nline 34\nline 35\nline 36\nline 37\nline 38\nline 39\nline 40\nline 41\nline 42\nline 43\nline 44\nline 45\nline 46\nline 47\nline 48\nchanged",
+   "patch": "Index: main.typ\n===================================================================\n--- main.typ\t\n+++ main.typ\t\n@@ -47,4 +47,4 @@\n line 46\n line 47\n line 48\n-line 49\n\\ No newline at end of file\n+changed\n\\ No newline at end of file\n"
+  },
+  {
+   "name": "no trailing newline, added",
+   "file": "main.typ",
+   "old": "line 0\nline 1\nline 2\nline 3\nline 4\nline 5\nline 6\nline 7\nline 8\nline 9\nline 10\nline 11\nline 12\nline 13\nline 14\nline 15\nline 16\nline 17\nline 18\nline 19\nline 20\nline 21\nline 22\nline 23\nline 24\nline 25\nline 26\nline 27\nline 28\nline 29\nline 30\nline 31\nline 32\nline 33\nline 34\nline 35\nline 36\nline 37\nline 38\nline 39\nline 40\nline 41\nline 42\nline 43\nline 44\nline 45\nline 46\nline 47\nline 48\nline 49\n",
+   "new": "line 0\nline 1\nline 2\nline 3\nline 4\nline 5\nline 6\nline 7\nline 8\nline 9\nline 10\nline 11\nline 12\nline 13\nline 14\nline 15\nline 16\nline 17\nline 18\nline 19\nline 20\nline 21\nline 22\nline 23\nline 24\nline 25\nline 26\nline 27\nline 28\nline 29\nline 30\nline 31\nline 32\nline 33\nline 34\nline 35\nline 36\nline 37\nline 38\nline 39\nline 40\nline 41\nline 42\nline 43\nline 44\nline 45\nline 46\nline 47\nline 48\nline 49",
+   "patch": "Index: main.typ\n===================================================================\n--- main.typ\t\n+++ main.typ\t\n@@ -47,4 +47,4 @@\n line 46\n line 47\n line 48\n-line 49\n+line 49\n\\ No newline at end of file\n"
+  },
+  {
+   "name": "no trailing newline, removed",
+   "file": "main.typ",
+   "old": "line 0\nline 1\nline 2\nline 3\nline 4\nline 5\nline 6\nline 7\nline 8\nline 9\nline 10\nline 11\nline 12\nline 13\nline 14\nline 15\nline 16\nline 17\nline 18\nline 19\nline 20\nline 21\nline 22\nline 23\nline 24\nline 25\nline 26\nline 27\nline 28\nline 29\nline 30\nline 31\nline 32\nline 33\nline 34\nline 35\nline 36\nline 37\nline 38\nline 39\nline 40\nline 41\nline 42\nline 43\nline 44\nline 45\nline 46\nline 47\nline 48\nline 49",
+   "new": "line 0\nline 1\nline 2\nline 3\nline 4\nline 5\nline 6\nline 7\nline 8\nline 9\nline 10\nline 11\nline 12\nline 13\nline 14\nline 15\nline 16\nline 17\nline 18\nline 19\nline 20\nline 21\nline 22\nline 23\nline 24\nline 25\nline 26\nline 27\nline 28\nline 29\nline 30\nline 31\nline 32\nline 33\nline 34\nline 35\nline 36\nline 37\nline 38\nline 39\nline 40\nline 41\nline 42\nline 43\nline 44\nline 45\nline 46\nline 47\nline 48\nline 49\n",
+   "patch": "Index: main.typ\n===================================================================\n--- main.typ\t\n+++ main.typ\t\n@@ -47,4 +47,4 @@\n line 46\n line 47\n line 48\n-line 49\n\\ No newline at end of file\n+line 49\n"
+  },
+  {
+   "name": "no trailing newline, edit before",
+   "file": "main.typ",
+   "old": "line 0\nline 1\nline 2\nline 3\nline 4\nline 5\nline 6\nline 7\nline 8\nline 9\nline 10\nline 11\nline 12\nline 13\nline 14\nline 15\nline 16\nline 17\nline 18\nline 19\nline 20\nline 21\nline 22\nline 23\nline 24\nline 25\nline 26\nline 27\nline 28\nline 29\nline 30\nline 31\nline 32\nline 33\nline 34\nline 35\nline 36\nline 37\nline 38\nline 39\nline 40\nline 41\nline 42\nline 43\nline 44\nline 45\nline 46\nline 47\nline 48\nline 49",
+   "new": "line 0\nline 1\nx\nline 3\nline 4\nline 5\nline 6\nline 7\nline 8\nline 9\nline 10\nline 11\nline 12\nline 13\nline 14\nline 15\nline 16\nline 17\nline 18\nline 19\nline 20\nline 21\nline 22\nline 23\nline 24\nline 25\nline 26\nline 27\nline 28\nline 29\nline 30\nline 31\nline 32\nline 33\nline 34\nline 35\nline 36\nline 37\nline 38\nline 39\nline 40\nline 41\nline 42\nline 43\nline 44\nline 45\nline 46\nline 47\nline 48\nline 49",
+   "patch": "Index: main.typ\n===================================================================\n--- main.typ\t\n+++ main.typ\t\n@@ -1,6 +1,6 @@\n line 0\n line 1\n-line 2\n+x\n line 3\n line 4\n line 5\n"
+  },
+  {
+   "name": "append to a last line",
+   "file": "main.typ",
+   "old": "a\nb",
+   "new": "a\nbc",
+   "patch": "Index: main.typ\n===================================================================\n--- main.typ\t\n+++ main.typ\t\n@@ -1,2 +1,2 @@\n a\n-b\n\\ No newline at end of file\n+bc\n\\ No newline at end of file\n"
+  },
+  {
+   "name": "append lines",
+   "file": "main.typ",
+   "old": "a\nb\n",
+   "new": "a\nb\nc\nd\n",
+   "patch": "Index: main.typ\n===================================================================\n--- main.typ\t\n+++ main.typ\t\n@@ -1,2 +1,4 @@\n a\n b\n+c\n+d\n"
+  },
+  {
+   "name": "prefix of the other",
+   "file": "main.typ",
+   "old": "a\nb",
+   "new": "a\nb\n",
+   "patch": "Index: main.typ\n===================================================================\n--- main.typ\t\n+++ main.typ\t\n@@ -1,2 +1,2 @@\n a\n-b\n\\ No newline at end of file\n+b\n"
+  },
+  {
+   "name": "CRLF",
+   "file": "main.typ",
+   "old": "line 0\r\nline 1\r\nline 2\r\nline 3\r\nline 4\r\nline 5\r\nline 6\r\nline 7\r\nline 8\r\nline 9\r\nline 10\r\nline 11\r\nline 12\r\nline 13\r\nline 14\r\nline 15\r\nline 16\r\nline 17\r\nline 18\r\nline 19\r\nline 20\r\nline 21\r\nline 22\r\nline 23\r\nline 24\r\nline 25\r\nline 26\r\nline 27\r\nline 28\r\nline 29\r\nline 30\r\nline 31\r\nline 32\r\nline 33\r\nline 34\r\nline 35\r\nline 36\r\nline 37\r\nline 38\r\nline 39\r\nline 40\r\nline 41\r\nline 42\r\nline 43\r\nline 44\r\nline 45\r\nline 46\r\nline 47\r\nline 48\r\nline 49\r\n",
+   "new": "line 0\r\nline 1\r\nline 2\r\nline 3\r\nline 4\r\nline 5\r\nline 6\r\nline 7\r\nline 8\r\nline 9\r\nline 10\r\nline 11\r\nline 12\r\nline 13\r\nline 14\r\nline 15\r\nline 16\r\nline 17\r\nline 18\r\nline 19\r\nline 20\r\nline 21\r\nline 22\r\nline 23\r\nline 24\r\nline 25\r\nline 26\r\nline 27\r\nline 28\r\nline 29\r\nchanged\r\nline 31\r\nline 32\r\nline 33\r\nline 34\r\nline 35\r\nline 36\r\nline 37\r\nline 38\r\nline 39\r\nline 40\r\nline 41\r\nline 42\r\nline 43\r\nline 44\r\nline 45\r\nline 46\r\nline 47\r\nline 48\r\nline 49\r\n",
+   "patch": "Index: main.typ\n===================================================================\n--- main.typ\t\n+++ main.typ\t\n@@ -28,7 +28,7 @@\n line 27\r\n line 28\r\n line 29\r\n-line 30\r\n+changed\r\n line 31\r\n line 32\r\n line 33\r\n"
+  },
+  {
+   "name": "CRLF to LF",
+   "file": "main.typ",
+   "old": "line 0\r\nline 1\r\nline 2\r\nline 3\r\nline 4\r\nline 5\r\nline 6\r\nline 7\r\nline 8\r\nline 9\r\nline 10\r\nline 11\r\nline 12\r\nline 13\r\nline 14\r\nline 15\r\nline 16\r\nline 17\r\nline 18\r\nline 19\r\nline 20\r\nline 21\r\nline 22\r\nline 23\r\nline 24\r\nline 25\r\nline 26\r\nline 27\r\nline 28\r\nline 29\r\nline 30\r\nline 31\r\nline 32\r\nline 33\r\nline 34\r\nline 35\r\nline 36\r\nline 37\r\nline 38\r\nline 39\r\nline 40\r\nline 41\r\nline 42\r\nline 43\r\nline 44\r\nline 45\r\nline 46\r\nline 47\r\nline 48\r\nline 49\r\n",
+   "new": "line 0\nline 1\nline 2\nline 3\nline 4\nline 5\nline 6\nline 7\nline 8\nline 9\nline 10\nline 11\nline 12\nline 13\nline 14\nline 15\nline 16\nline 17\nline 18\nline 19\nline 20\nline 21\nline 22\nline 23\nline 24\nline 25\nline 26\nline 27\nline 28\nline 29\nline 30\nline 31\nline 32\nline 33\nline 34\nline 35\nline 36\nline 37\nline 38\nline 39\nline 40\nline 41\nline 42\nline 43\nline 44\nline 45\nline 46\nline 47\nline 48\nline 49\n",
+   "patch": "Index: main.typ\n===================================================================\n--- main.typ\t\n+++ main.typ\t\n@@ -1,50 +1,50 @@\n-line 0\r\n-line 1\r\n-line 2\r\n-line 3\r\n-line 4\r\n-line 5\r\n-line 6\r\n-line 7\r\n-line 8\r\n-line 9\r\n-line 10\r\n-line 11\r\n-line 12\r\n-line 13\r\n-line 14\r\n-line 15\r\n-line 16\r\n-line 17\r\n-line 18\r\n-line 19\r\n-line 20\r\n-line 21\r\n-line 22\r\n-line 23\r\n-line 24\r\n-line 25\r\n-line 26\r\n-line 27\r\n-line 28\r\n-line 29\r\n-line 30\r\n-line 31\r\n-line 32\r\n-line 33\r\n-line 34\r\n-line 35\r\n-line 36\r\n-line 37\r\n-line 38\r\n-line 39\r\n-line 40\r\n-line 41\r\n-line 42\r\n-line 43\r\n-line 44\r\n-line 45\r\n-line 46\r\n-line 47\r\n-line 48\r\n-line 49\r\n+line 0\n+line 1\n+line 2\n+line 3\n+line 4\n+line 5\n+line 6\n+line 7\n+line 8\n+line 9\n+line 10\n+line 11\n+line 12\n+line 13\n+line 14\n+line 15\n+line 16\n+line 17\n+line 18\n+line 19\n+line 20\n+line 21\n+line 22\n+line 23\n+line 24\n+line 25\n+line 26\n+line 27\n+line 28\n+line 29\n+line 30\n+line 31\n+line 32\n+line 33\n+line 34\n+line 35\n+line 36\n+line 37\n+line 38\n+line 39\n+line 40\n+line 41\n+line 42\n+line 43\n+line 44\n+line 45\n+line 46\n+line 47\n+line 48\n+line 49\n"
+  },
+  {
+   "name": "blank lines",
+   "file": "main.typ",
+   "old": "\n\n\na\n\n\n",
+   "new": "\n\n\nb\n\n\n",
+   "patch": "Index: main.typ\n===================================================================\n--- main.typ\t\n+++ main.typ\t\n@@ -1,6 +1,6 @@\n \n \n \n-a\n+b\n \n \n"
+  },
+  {
+   "name": "single chars",
+   "file": "main.typ",
+   "old": "a",
+   "new": "b",
+   "patch": "Index: main.typ\n===================================================================\n--- main.typ\t\n+++ main.typ\t\n@@ -1,1 +1,1 @@\n-a\n\\ No newline at end of file\n+b\n\\ No newline at end of file\n"
+  },
+  {
+   "name": "keeps a real diff when it is quick",
+   "file": "main.typ",
+   "old": "one\ntwo\nthree\n",
+   "new": "one\n2\nthree\n",
+   "patch": "Index: main.typ\n===================================================================\n--- main.typ\t\n+++ main.typ\t\n@@ -1,3 +1,3 @@\n one\n-two\n+2\n three\n"
+  }
+ ],
+ "large": [
+  {
+   "name": "replace-all 1 MB",
+   "over": true,
+   "gen": "replace-all",
+   "sha256": "559852377494b2b98318f3dfe9ffa89b8ebb953f8e42cc2568218c232ac7c8b8",
+   "bytes": 2074746
+  },
+  {
+   "name": "400 KB middle line in 8 MiB",
+   "over": true,
+   "old": [
+    [
+     "ab\n",
+     2796203
+    ]
+   ],
+   "new": [
+    [
+     "ab\n",
+     1000000
+    ],
+    [
+     "Z",
+     400000
+    ],
+    [
+     "\n",
+     1
+    ],
+    [
+     "ab\n",
+     1796202
+    ]
+   ],
+   "sha256": "c6610fcba3708be8672afd851d4c70dd3f558bd270a2d8d1f723d4bca00b3c51",
+   "bytes": 400168
+  },
+  {
+   "name": "emoji middle at the limit",
+   "over": false,
+   "old": [
+    [
+     "head\n",
+     5
+    ],
+    [
+     "😀",
+     131071
+    ],
+    [
+     "x\n",
+     1
+    ],
+    [
+     "tail\n",
+     2
+    ],
+    [
+     "end",
+     1
+    ]
+   ],
+   "new": [
+    [
+     "head\n",
+     5
+    ],
+    [
+     "😁",
+     131071
+    ],
+    [
+     "x\n",
+     1
+    ],
+    [
+     "tail\n",
+     2
+    ],
+    [
+     "end",
+     1
+    ]
+   ],
+   "sha256": "cc554240192789144edbb06a77d053c119e3194a6ac4d6e06158fc7bb3cf2819",
+   "bytes": 1048765
+  },
+  {
+   "name": "emoji middle one over",
+   "over": true,
+   "old": [
+    [
+     "head\n",
+     5
+    ],
+    [
+     "😀",
+     131071
+    ],
+    [
+     "xx\n",
+     1
+    ],
+    [
+     "tail\n",
+     2
+    ],
+    [
+     "end",
+     1
+    ]
+   ],
+   "new": [
+    [
+     "head\n",
+     5
+    ],
+    [
+     "😁",
+     131071
+    ],
+    [
+     "xx\n",
+     1
+    ],
+    [
+     "tail\n",
+     2
+    ],
+    [
+     "end",
+     1
+    ]
+   ],
+   "sha256": "83347b0f54725c9d213465513354cea2f84b9c96a0537a1630ab629ff79855cf",
+   "bytes": 1048767
+  },
+  {
+   "name": "ascii middle at the limit",
+   "over": false,
+   "old": [
+    [
+     "head\n",
+     5
+    ],
+    [
+     "a",
+     262143
+    ],
+    [
+     "\n",
+     1
+    ],
+    [
+     "tail\n",
+     2
+    ],
+    [
+     "end",
+     1
+    ]
+   ],
+   "new": [
+    [
+     "head\n",
+     5
+    ],
+    [
+     "b",
+     262143
+    ],
+    [
+     "\n",
+     1
+    ],
+    [
+     "tail\n",
+     2
+    ],
+    [
+     "end",
+     1
+    ]
+   ],
+   "sha256": "968fdf461c435b01ebec82b44a6d66489892e5d5977cb25a44ca4eec305f6ed2",
+   "bytes": 524481
+  },
+  {
+   "name": "ascii middle one over, new side only",
+   "over": true,
+   "old": [
+    [
+     "head\n",
+     5
+    ],
+    [
+     "a\n",
+     1
+    ],
+    [
+     "tail\n",
+     2
+    ],
+    [
+     "end",
+     1
+    ]
+   ],
+   "new": [
+    [
+     "head\n",
+     5
+    ],
+    [
+     "b",
+     262144
+    ],
+    [
+     "\n",
+     1
+    ],
+    [
+     "tail\n",
+     2
+    ],
+    [
+     "end",
+     1
+    ]
+   ],
+   "sha256": "61c3512430ba3beae024f0fa00f275db8b61614baf7d33e9997510432aefd608",
+   "bytes": 262340
+  },
+  {
+   "name": "over, no suffix, no trailing newline",
+   "over": true,
+   "old": [
+    [
+     "a\n",
+     3
+    ],
+    [
+     "q",
+     300000
+    ]
+   ],
+   "new": [
+    [
+     "a\n",
+     3
+    ],
+    [
+     "r",
+     300000
+    ]
+   ],
+   "sha256": "3389f48030445dab78b47c9fb006a466b0782abc55ef9566d2063f0212a160e8",
+   "bytes": 600197
+  },
+  {
+   "name": "over, create from empty",
+   "over": true,
+   "old": [],
+   "new": [
+    [
+     "new line\n",
+     40000
+    ]
+   ],
+   "sha256": "8c4db51a194317823476328e22c694c9838f36cf362fa2c57d3c0ba0813ce452",
+   "bytes": 400132
+  },
+  {
+   "name": "over, delete to empty",
+   "over": true,
+   "old": [
+    [
+     "old line\n",
+     40000
+    ]
+   ],
+   "new": [],
+   "sha256": "c49a51386cc3a4406500d6c5eab488cbd922335d3df224446fd45fb31b050ad9",
+   "bytes": 400132
+  },
+  {
+   "name": "over, to empty with no newline",
+   "over": true,
+   "old": [
+    [
+     "old line\n",
+     40000
+    ],
+    [
+     "last",
+     1
+    ]
+   ],
+   "new": [],
+   "sha256": "360574573e13fb848679af0c98d6026a7ccdc0c4ee731e2bf7ee154988fab947",
+   "bytes": 400166
+  },
+  {
+   "name": "over, CRLF",
+   "over": true,
+   "old": [
+    [
+     "keep\r\n",
+     4
+    ],
+    [
+     "one\r\n",
+     100000
+    ],
+    [
+     "keep\r\n",
+     4
+    ]
+   ],
+   "new": [
+    [
+     "keep\r\n",
+     4
+    ],
+    [
+     "two\r\n",
+     100000
+    ],
+    [
+     "keep\r\n",
+     4
+    ]
+   ],
+   "sha256": "2fe3066f294382ae2616faeb603429d4c4bf16d9a4ef42dbe6f4d4aa9b025536",
+   "bytes": 1200180
+  },
+  {
+   "name": "over, one-char lines",
+   "over": true,
+   "old": [
+    [
+     "a\n",
+     200000
+    ]
+   ],
+   "new": [
+    [
+     "b\n",
+     200000
+    ]
+   ],
+   "sha256": "48d7984a247c1cc35198cf44f9332eba4d6800f0cb549df0800e0f565f4fd34b",
+   "bytes": 1200138
+  },
+  {
+   "name": "over, suffix reaches into a changed char",
+   "over": true,
+   "old": [
+    [
+     "x\n",
+     1
+    ],
+    [
+     "é\n",
+     1
+    ]
+   ],
+   "new": [
+    [
+     "x\n",
+     1
+    ],
+    [
+     "ê\n",
+     1
+    ],
+    [
+     "Q",
+     300000
+    ],
+    [
+     "\n",
+     1
+    ],
+    [
+     "é\n",
+     1
+    ]
+   ],
+   "sha256": "138f94c08a37dbcc116c1ab3ac473122c0df5ead15ad4bff8664ef32010ee796",
+   "bytes": 300141
+  },
+  {
+   "name": "over, prefix ends inside a surrogate pair",
+   "over": true,
+   "old": [
+    [
+     "a\n",
+     1
+    ],
+    [
+     "😀\n",
+     1
+    ]
+   ],
+   "new": [
+    [
+     "a\n",
+     1
+    ],
+    [
+     "😁\n",
+     1
+    ],
+    [
+     "Q",
+     300000
+    ],
+    [
+     "\n😀\n",
+     1
+    ]
+   ],
+   "sha256": "0afe5a4a07ac20fad853e4c308fa8884dafc3a805569e068a8ff29608c1528f9",
+   "bytes": 300151
+  },
+  {
+   "name": "over, suffix starts inside a surrogate pair",
+   "over": true,
+   "old": [
+    [
+     "a\n",
+     1
+    ],
+    [
+     "Q",
+     300000
+    ],
+    [
+     "\nz😀",
+     1
+    ]
+   ],
+   "new": [
+    [
+     "a\n",
+     1
+    ],
+    [
+     "R",
+     300000
+    ],
+    [
+     "\nz🨀",
+     1
+    ]
+   ],
+   "sha256": "1d1f21b8f5115c87eeb60aa9d6d25e94ddf048373ba2489b7ea3955aec01d48e",
+   "bytes": 600205
+  },
+  {
+   "name": "over, context lines without newline at the end",
+   "over": true,
+   "old": [
+    [
+     "c\n",
+     6
+    ],
+    [
+     "m",
+     300000
+    ],
+    [
+     "\nt\nu",
+     1
+    ]
+   ],
+   "new": [
+    [
+     "c\n",
+     6
+    ],
+    [
+     "n",
+     300000
+    ],
+    [
+     "\nt\nu",
+     1
+    ]
+   ],
+   "sha256": "b83c1b1081ed1c3a0a39b26bdadaa3193160c26066b4f4f2eb1b8dc918728de9",
+   "bytes": 600175
+  },
+  {
+   "name": "over, blank context lines",
+   "over": true,
+   "old": [
+    [
+     "\n",
+     5
+    ],
+    [
+     "m",
+     300000
+    ],
+    [
+     "\n\n\n\n\n",
+     1
+    ]
+   ],
+   "new": [
+    [
+     "\n",
+     5
+    ],
+    [
+     "n",
+     300000
+    ],
+    [
+     "\n\n\n\n\n",
+     1
+    ]
+   ],
+   "sha256": "9dfba88dee7d326588c1e4a4958d093cf857d229d925e927f373aceda47c0160",
+   "bytes": 600144
+  }
+ ]
+}
