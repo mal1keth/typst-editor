@@ -172,7 +172,8 @@ range order plus truncate: still pays the O(offset) UTF-16 scan in `split_str` p
 `merge_blocks`, and covers `apply_delete` only. *Residual (not this shape):* `split_str` scans
 from the start, so descending cuts in one huge block (possible via integration splits) cost
 O(offset) each; a ~10-line follow-up scanning from the end (`chars().rev()` with the stored UTF-16
-`len`) when offset > len/2 makes the mapping O(min) too.
+`len`) when offset > len/2 makes the mapping O(min) too. The fourth patch does this and more (an O(1) cut for ASCII blocks); see
+[yrs-split-offset.md](yrs-split-offset.md).
 
 ## 5. Cost driver and a pre-apply bound
 

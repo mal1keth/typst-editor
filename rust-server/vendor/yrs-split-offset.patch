@@ -1,0 +1,633 @@
+diff --git a/src/block.rs b/src/block.rs
+index e77cdaa..8526b24 100644
+--- a/src/block.rs
++++ b/src/block.rs
+@@ -818,7 +818,7 @@ impl Item {
+         self.origin = self.left.as_deref().map(|b: &Item| b.last_id());
+         self.content = self
+             .content
+-            .splice(offset as usize, OffsetKind::Utf16)
++            .splice_item(offset as usize, OffsetKind::Utf16, self.len)
+             .unwrap();
+         self.len -= offset;
+     }
+@@ -895,7 +895,7 @@ impl Item {
+         let client = self.id.client;
+         let clock = self.id.clock;
+         let len = self.len;
+-        let content = self.content.splice(offset as usize, encoding).unwrap();
++        let content = self.content.splice_item(offset as usize, encoding, self.len).unwrap();
+         self.len = offset;
+         Some(Box::new(Item {
+             id: ID::new(client, clock + offset),
+@@ -1805,6 +1805,55 @@ pub(crate) fn split_str(
+     (Cow::Borrowed(left), Cow::Borrowed(right))
+ }
+ 
++/// Same as `split_str(str, offset, OffsetKind::Utf16)`, for a caller that already knows the
++/// UTF-16 length of `str`. The result is identical (same strings, same `Cow` variants) whenever
++/// `utf16_len` is the UTF-16 length of `str`.
++///
++/// Costs O(1) when `str` is ASCII, otherwise O(min(offset, utf16_len - offset)) chars: the walk
++/// starts from whichever end is nearer to the cut.
++///
++/// A char takes at least as many UTF-8 bytes as UTF-16 units, and exactly as many only when it is
++/// ASCII. So when the byte length equals `utf16_len`, every char is ASCII and the UTF-16 offset
++/// is the byte offset.
++///
++/// The result is identical when `utf16_len` is right. Given a wrong length (an item whose clocks
++/// do not match its content, which upstream's Bytes-offset `Branch::insert_at` path can produce)
++/// it still returns a cut of `str` and never panics.
++pub(crate) fn split_str_utf16(
++    str: &str,
++    offset: usize,
++    utf16_len: usize,
++) -> (Cow<'_, str>, Cow<'_, str>) {
++    let cut = offset.min(str.len());
++    if str.len() == utf16_len && str.is_char_boundary(cut) {
++        // all ASCII: the offset is a byte position (past the end means the end). The boundary
++        // check only matters when `utf16_len` is wrong: then `cut` may fall inside a char, and
++        // we fall through to the walks below instead of panicking in `split_at`.
++        let (left, right) = str.split_at(cut);
++        return (Cow::Borrowed(left), Cow::Borrowed(right));
++    }
++    if offset > utf16_len || offset <= utf16_len - offset {
++        // out of range, or the cut is nearer to the start: walk forward
++        return split_str(str, offset, OffsetKind::Utf16);
++    }
++    // the cut is nearer to the end: walk backwards over the units after the cut
++    let mut remaining = utf16_len - offset;
++    let mut off = str.len();
++    for c in str.chars().rev() {
++        if remaining == 0 {
++            break;
++        }
++        off -= c.len_utf8();
++        if c.len_utf16() > remaining {
++            // the cut is in the middle of a surrogate pair; `off` is where the pair starts
++            return split_surrogate(str, off, c);
++        }
++        remaining -= c.len_utf16();
++    }
++    let (left, right) = str.split_at(off);
++    (Cow::Borrowed(left), Cow::Borrowed(right))
++}
++
+ #[inline(never)]
+ fn split_surrogate(str: &str, off: usize, c: char) -> (Cow<'_, str>, Cow<'_, str>) {
+     const REPLACEMENT: char = '\u{FFFD}';
+@@ -2161,6 +2210,27 @@ impl ItemContent {
+     }
+ 
+     pub(crate) fn splice(&mut self, offset: usize, encoding: OffsetKind) -> Option<ItemContent> {
++        self.splice_inner(offset, encoding, None)
++    }
++
++    /// Same as [ItemContent::splice], for the content of an item whose `len` is `item_len`.
++    /// The item's `len` is the UTF-16 length of its string, which lets a UTF-16 split of a
++    /// string find its cut without walking from the start (see `split_str_utf16`).
++    pub(crate) fn splice_item(
++        &mut self,
++        offset: usize,
++        encoding: OffsetKind,
++        item_len: u32,
++    ) -> Option<ItemContent> {
++        self.splice_inner(offset, encoding, Some(item_len as usize))
++    }
++
++    fn splice_inner(
++        &mut self,
++        offset: usize,
++        encoding: OffsetKind,
++        utf16_len: Option<usize>,
++    ) -> Option<ItemContent> {
+         match self {
+             ItemContent::Any(value) => {
+                 let (left, right) = value.split_at(offset);
+@@ -2171,7 +2241,11 @@ impl ItemContent {
+             }
+             ItemContent::String(string) => {
+                 // compute offset given in unicode code points into byte position
+-                match split_str(&string, offset, encoding) {
++                let split = match (encoding, utf16_len) {
++                    (OffsetKind::Utf16, Some(len)) => split_str_utf16(&string, offset, len),
++                    _ => split_str(&string, offset, encoding),
++                };
++                match split {
+                     (Cow::Borrowed(left), Cow::Borrowed(_)) => {
+                         // Copy only the smaller side, so a split costs O(min(left, right))
+                         // bytes instead of O(left + right).
+@@ -2548,11 +2622,12 @@ impl std::fmt::Display for ItemPtr {
+ 
+ #[cfg(test)]
+ mod test {
+-    use crate::block::{split_str, ItemContent, SplittableString};
++    use crate::block::{split_str, split_str_utf16, ItemContent, SplittableString};
+     use crate::doc::OffsetKind;
+     use crate::encoding::write::Write;
+     use crate::updates::encoder::{Encoder, EncoderV1};
+     use smallstr::SmallString;
++    use std::borrow::Cow;
+     use std::ops::Deref;
+ 
+     #[test]
+@@ -2666,6 +2741,137 @@ mod test {
+         }
+     }
+ 
++    fn same_split(a: (Cow<'_, str>, Cow<'_, str>), b: (Cow<'_, str>, Cow<'_, str>)) -> bool {
++        a.0 == b.0
++            && a.1 == b.1
++            && matches!(a.0, Cow::Borrowed(_)) == matches!(b.0, Cow::Borrowed(_))
++            && matches!(a.1, Cow::Borrowed(_)) == matches!(b.1, Cow::Borrowed(_))
++    }
++
++    #[test]
++    fn split_str_utf16_matches_split_str_exhaustive() {
++        const ALPHABET: [char; 4] = ['a', 'é', '女', '😀'];
++        let mut strings = vec![String::new()];
++        let mut level = vec![String::new()];
++        for _ in 0..6 {
++            let mut next = Vec::new();
++            for s in &level {
++                for c in ALPHABET {
++                    let mut t = s.clone();
++                    t.push(c);
++                    next.push(t);
++                }
++            }
++            strings.extend(next.iter().cloned());
++            level = next;
++        }
++        assert_eq!(strings.len(), 5461);
++        for s in &strings {
++            let len16 = s.encode_utf16().count();
++            for off in 0..=len16 + 2 {
++                assert!(
++                    same_split(
++                        split_str_utf16(s, off, len16),
++                        split_str(s, off, OffsetKind::Utf16)
++                    ),
++                    "{s:?} at {off}"
++                );
++            }
++        }
++    }
++
++    #[test]
++    fn split_str_utf16_never_panics_on_wrong_len() {
++        use std::borrow::Cow;
++        const ALPHABET: [char; 4] = ['a', 'é', '女', '😀'];
++        let mut strings = vec![String::new()];
++        let mut level = vec![String::new()];
++        for _ in 0..4 {
++            let mut next = Vec::new();
++            for s in &level {
++                for c in ALPHABET {
++                    let mut t = s.clone();
++                    t.push(c);
++                    next.push(t);
++                }
++            }
++            strings.extend(next.iter().cloned());
++            level = next;
++        }
++        assert_eq!(strings.len(), 341);
++        for s in &strings {
++            for len in 0..=s.len() + 2 {
++                for off in 0..=s.len() + 2 {
++                    let (l, r) = split_str_utf16(s, off, len);
++                    if let (Cow::Borrowed(l), Cow::Borrowed(r)) = (&l, &r) {
++                        assert_eq!(format!("{l}{r}"), *s, "{s:?} len {len} at {off}");
++                    }
++                }
++            }
++        }
++    }
++
++    #[test]
++    fn split_str_utf16_matches_split_str_random() {
++        const CHARS: [char; 8] = ['a', 'b', ' ', 'é', 'ж', '女', '😀', '𝄞'];
++        let mut rng = fastrand::Rng::with_seed(7);
++        let mut strings: Vec<String> = (0..2000)
++            .map(|_| {
++                let n = rng.usize(0..=300);
++                (0..n).map(|_| CHARS[rng.usize(..CHARS.len())]).collect()
++            })
++            .collect();
++        for _ in 0..200 {
++            let n = rng.usize(0..=3000);
++            strings.push((0..n).map(|_| CHARS[rng.usize(..3)]).collect());
++        }
++        for (i, s) in strings.iter().enumerate() {
++            let len16 = s.encode_utf16().count();
++            let mut offsets = vec![0, len16, len16 / 2];
++            offsets.extend((0..20).map(|_| rng.usize(0..=len16 + 1)));
++            if i < 50 {
++                // every offset inside a surrogate pair
++                let mut at = 0;
++                for c in s.chars() {
++                    if c.len_utf16() == 2 {
++                        offsets.push(at + 1);
++                    }
++                    at += c.len_utf16();
++                }
++            }
++            for off in offsets {
++                assert!(
++                    same_split(
++                        split_str_utf16(s, off, len16),
++                        split_str(s, off, OffsetKind::Utf16)
++                    ),
++                    "string #{i} at {off}"
++                );
++            }
++        }
++    }
++
++    #[test]
++    fn splice_item_matches_splice() {
++        const CHARS: [char; 8] = ['a', 'b', ' ', 'é', 'ж', '女', '😀', '𝄞'];
++        let mut rng = fastrand::Rng::with_seed(8);
++        for _ in 0..500 {
++            let n = rng.usize(2..=300);
++            let s: String = (0..n).map(|_| CHARS[rng.usize(..CHARS.len())]).collect();
++            let len16 = s.encode_utf16().count();
++            if len16 < 2 {
++                continue;
++            }
++            let off = rng.usize(1..len16);
++            let mut a = ItemContent::String(s.as_str().into());
++            let mut b = ItemContent::String(s.as_str().into());
++            let ra = a.splice(off, OffsetKind::Utf16).unwrap();
++            let rb = b.splice_item(off, OffsetKind::Utf16, len16 as u32).unwrap();
++            assert_eq!(a, b, "left of {s:?} at {off}");
++            assert_eq!(ra, rb, "right of {s:?} at {off}");
++        }
++    }
++
+     fn encode_v1_str(s: &str) -> Vec<u8> {
+         let mut encoder = EncoderV1::new();
+         encoder.write_string(s);
+diff --git a/src/lib.rs b/src/lib.rs
+index ffdcef1..f407df9 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -650,6 +650,8 @@ mod test_utils;
+ #[cfg(test)]
+ mod block_store_tests;
+ #[cfg(test)]
++mod split_offset_tests;
++#[cfg(test)]
+ mod tests;
+ mod transact;
+ pub mod undo;
+diff --git a/src/split_offset_tests.rs b/src/split_offset_tests.rs
+new file mode 100644
+index 0000000..30c5133
+--- /dev/null
++++ b/src/split_offset_tests.rs
+@@ -0,0 +1,343 @@
++//! Byte-identity checks for string blocks that are split many times at UTF-16 offsets. Only the
++//! public Doc/Text/Update API and a read-only block walk are used, so these tests must keep
++//! passing unchanged when the way a split converts a UTF-16 offset into a byte offset changes.
++
++use crate::block::{Block, ClientID, ItemContent, ID};
++use crate::updates::decoder::Decode;
++use crate::{Doc, GetString, OffsetKind, Options, ReadTxn, StateVector, Text, Transact, Update};
++use std::collections::BTreeSet;
++
++fn fnv1a64(bytes: &[u8]) -> u64 {
++    let mut h: u64 = 0xcbf29ce484222325;
++    for b in bytes {
++        h ^= *b as u64;
++        h = h.wrapping_mul(0x100000001b3);
++    }
++    h
++}
++
++struct Rng(u64);
++
++impl Rng {
++    fn new(seed: u64) -> Self {
++        Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1)
++    }
++
++    fn next(&mut self) -> u64 {
++        let mut x = self.0;
++        x ^= x >> 12;
++        x ^= x << 25;
++        x ^= x >> 27;
++        self.0 = x;
++        x.wrapping_mul(0x2545_F491_4F6C_DD1D)
++    }
++
++    /// Uniform-ish value in `0..n` (n > 0).
++    fn below(&mut self, n: usize) -> usize {
++        ((self.next() >> 11) % n as u64) as usize
++    }
++}
++
++fn doc(client: u64) -> Doc {
++    Doc::with_options(Options {
++        client_id: ClientID::new(client),
++        offset_kind: OffsetKind::Utf16,
++        ..Options::default()
++    })
++}
++
++fn assert_string_lens(doc: &Doc) {
++    let txn = doc.transact();
++    for (_, list) in txn.store().blocks.iter() {
++        for block in list.iter() {
++            if let Block::Item(item) = block.as_ref() {
++                if let ItemContent::String(s) = &item.content {
++                    assert_eq!(
++                        item.len,
++                        s.as_str().encode_utf16().count() as u32,
++                        "item length does not match its string"
++                    );
++                }
++            }
++        }
++    }
++}
++
++fn pin(doc: &Doc) -> (u64, u64) {
++    let txn = doc.transact();
++    let v1 = txn.encode_state_as_update_v1(&StateVector::default());
++    let v2 = txn.encode_state_as_update_v2(&StateVector::default());
++    (fnv1a64(&v1), fnv1a64(&v2))
++}
++
++fn sync(from: &Doc, to: &Doc) {
++    let sv = to.transact().state_vector();
++    let diff = from.transact().encode_diff_v1(&sv);
++    to.transact_mut()
++        .apply_update(Update::decode_v1(&diff).unwrap())
++        .unwrap();
++}
++
++fn utf16_index(s: &str, byte_pos: usize) -> u32 {
++    s[..byte_pos].encode_utf16().count() as u32
++}
++
++fn text_of(doc: &Doc) -> String {
++    let t = doc.get_or_insert_text("t");
++    let txn = doc.transact();
++    t.get_string(&txn)
++}
++
++fn text_len(doc: &Doc) -> u32 {
++    let t = doc.get_or_insert_text("t");
++    let txn = doc.transact();
++    t.len(&txn)
++}
++
++fn full_v1(doc: &Doc) -> Vec<u8> {
++    doc.transact()
++        .encode_state_as_update_v1(&StateVector::default())
++}
++
++/// Checks (b), (c) on the receiver; returns the pinned hashes.
++fn finish(receiver: &Doc, others: &[&Doc]) -> (u64, u64) {
++    assert_string_lens(receiver);
++    for d in others {
++        assert_string_lens(d);
++    }
++    let v1 = full_v1(receiver);
++    let fresh = doc(9);
++    fresh.get_or_insert_text("t");
++    fresh
++        .transact_mut()
++        .apply_update(Update::decode_v1(&v1).unwrap())
++        .unwrap();
++    assert_eq!(full_v1(&fresh), v1);
++    assert_eq!(text_of(&fresh), text_of(receiver));
++    assert_string_lens(&fresh);
++    pin(receiver)
++}
++
++fn alphabet_string(rng: &mut Rng, alphabet: &[char], n: usize) -> String {
++    (0..n).map(|_| alphabet[rng.below(alphabet.len())]).collect()
++}
++
++fn distinct(rng: &mut Rng, count: usize, lo: u32, hi: u32) -> BTreeSet<u32> {
++    let mut set = BTreeSet::new();
++    while set.len() < count {
++        set.insert(lo + rng.below((hi - lo) as usize) as u32);
++    }
++    set
++}
++
++/// Replaces every "foo" in `base` (inserted as a single block by A) with "barbaz" through B.
++fn replace_all(base: &str, descending: bool) -> (u64, u64) {
++    let a = doc(1);
++    let b = doc(2);
++    let ta = a.get_or_insert_text("t");
++    let tb = b.get_or_insert_text("t");
++    ta.insert(&mut a.transact_mut(), 0, base);
++    sync(&a, &b);
++    let idxs: Vec<u32> = base
++        .match_indices("foo")
++        .map(|(p, _)| utf16_index(base, p))
++        .collect();
++    assert_eq!(idxs.len(), 2000);
++    {
++        let mut txn = b.transact_mut();
++        if descending {
++            for &idx in idxs.iter().rev() {
++                tb.remove_range(&mut txn, idx, 3);
++                tb.insert(&mut txn, idx, "barbaz");
++            }
++        } else {
++            for (k, &idx) in idxs.iter().enumerate() {
++                let idx = idx + 3 * k as u32;
++                tb.remove_range(&mut txn, idx, 3);
++                tb.insert(&mut txn, idx, "barbaz");
++            }
++        }
++    }
++    sync(&b, &a);
++    let expected = base.replace("foo", "barbaz");
++    assert_eq!(text_of(&b), expected);
++    assert_eq!(text_of(&a), expected);
++    finish(&a, &[&b])
++}
++
++fn ascii_base() -> String {
++    (0..2000)
++        .map(|i| format!("{i:05} lorem ipsum dolor sit amet, consectetur foo adipiscing elit, sed do eiusmod tempor in\n"))
++        .collect()
++}
++
++fn mixed_base() -> String {
++    (0..2000)
++        .map(|i| format!("{i:05} zażółć gęślą jaźń 中文 foo 😀 sit amet 𝄞 consectetur\n"))
++        .collect()
++}
++
++const SURROGATE_ALPHABET: [char; 7] = ['a', 'b', ' ', 'é', '女', '😀', '𝄞'];
++
++fn check(name: &str, got: (u64, u64), want: (u64, u64)) {
++    eprintln!("PIN {name}: ({:#018x}, {:#018x})", got.0, got.1);
++    assert_eq!(
++        (format!("{:#018x}", got.0), format!("{:#018x}", got.1)),
++        (format!("{:#018x}", want.0), format!("{:#018x}", want.1)),
++        "pinned hashes differ for {name}"
++    );
++}
++
++const T1: (u64, u64) = (0xee18baa317e05422, 0xcab870e239f1e1c8);
++const T2: (u64, u64) = (0x8816969b41f5872e, 0x034c2b0bcb04af51);
++const T3: (u64, u64) = (0xe8c937660541a862, 0xae43fe1f5880b6a6);
++const T4: (u64, u64) = (0x481685d01ebe2f0a, 0x348865ee9089159f);
++const T5: (u64, u64) = (0x2a96f21bbb85feee, 0x8721c88c4a61be5a);
++const T5_TEXT: u64 = 0x7b2ad64d443723ae;
++const T6: (u64, u64) = (0xdede64d21161fe70, 0xadec72409cbf59f2);
++const T7: (u64, u64) = (0x90d29f0f82fb780c, 0xfe569d61b0394e6e);
++const T8_V1: [u64; 6] = [
++    0xa66cd71d4384120f,
++    0xab701f8725455471,
++    0xbf489bf26ce48896,
++    0x80986c881efd748a,
++    0xcfc0d3e977e0b3d6,
++    0xad9753f6cacfa1f3,
++];
++const T8_V2: [u64; 6] = [
++    0xf2d9a7e49b2997b7,
++    0x1068f10457249466,
++    0xa8482aeb9fdb033a,
++    0x2d2401b5a675f8d0,
++    0x0159961595e1245c,
++    0x004295400101c576,
++];
++
++#[test]
++fn long_ascii_block_replace_all_descending() {
++    check("T1", replace_all(&ascii_base(), true), T1);
++}
++
++#[test]
++fn long_ascii_block_replace_all_ascending() {
++    check("T2", replace_all(&ascii_base(), false), T2);
++}
++
++#[test]
++fn long_mixed_block_replace_all_descending() {
++    check("T3", replace_all(&mixed_base(), true), T3);
++}
++
++#[test]
++fn long_mixed_block_replace_all_ascending() {
++    check("T4", replace_all(&mixed_base(), false), T4);
++}
++
++#[test]
++fn surrogate_pair_delete_splits() {
++    let a = doc(1);
++    let ta = a.get_or_insert_text("t");
++    let mut rng = Rng::new(11);
++    let s = alphabet_string(&mut rng, &SURROGATE_ALPHABET, 4000);
++    ta.insert(&mut a.transact_mut(), 0, &s);
++    let l = text_len(&a);
++    assert_eq!(l as usize, s.encode_utf16().count());
++    let mut rng = Rng::new(12);
++    let clocks = distinct(&mut rng, 400, 0, l);
++    let mut u = Update::new();
++    for c in &clocks {
++        u.delete_set.insert(ID::new(ClientID::new(1), *c), 1);
++    }
++    a.transact_mut().apply_update(u).unwrap();
++    assert_eq!(text_len(&a), l - 400);
++    let text_hash = fnv1a64(text_of(&a).as_bytes());
++    eprintln!("PIN T5_TEXT: {text_hash:#018x}");
++    assert_eq!(format!("{text_hash:#018x}"), format!("{T5_TEXT:#018x}"));
++    check("T5", finish(&a, &[]), T5);
++}
++
++fn insert_x(descending: bool) -> (u64, u64) {
++    let a = doc(1);
++    let b = doc(2);
++    let ta = a.get_or_insert_text("t");
++    let tb = b.get_or_insert_text("t");
++    let mut rng = Rng::new(21);
++    let s = alphabet_string(&mut rng, &SURROGATE_ALPHABET, 3000);
++    ta.insert(&mut a.transact_mut(), 0, &s);
++    sync(&a, &b);
++    let len = text_len(&b);
++    let mut rng = Rng::new(22);
++    let idxs = distinct(&mut rng, 300, 1, len);
++    {
++        let mut txn = b.transact_mut();
++        if descending {
++            for &idx in idxs.iter().rev() {
++                tb.insert(&mut txn, idx, "x");
++            }
++        } else {
++            for (k, &idx) in idxs.iter().enumerate() {
++                tb.insert(&mut txn, idx + k as u32, "x");
++            }
++        }
++    }
++    sync(&b, &a);
++    assert_eq!(text_of(&a), text_of(&b));
++    assert_eq!(text_len(&a), len + 300);
++    finish(&a, &[&b])
++}
++
++#[test]
++fn surrogate_pair_insert_splits_descending() {
++    check("T6", insert_x(true), T6);
++}
++
++#[test]
++fn surrogate_pair_insert_splits_ascending() {
++    check("T7", insert_x(false), T7);
++}
++
++#[test]
++fn random_split_edits() {
++    let mut v1s = [0u64; 6];
++    let mut v2s = [0u64; 6];
++    for seed in 1..=6u64 {
++        let alphabet: &[char] = match seed {
++            1 | 2 => &['a', 'b', 'c', ' ', '\n'],
++            3 | 4 => &['a', 'é', 'ж', '€', '女'],
++            _ => &['a', 'é', '女', '😀', '𝄞'],
++        };
++        let a = doc(1);
++        let b = doc(2);
++        let ta = a.get_or_insert_text("t");
++        let tb = b.get_or_insert_text("t");
++        let mut rng = Rng::new(seed);
++        let s = alphabet_string(&mut rng, alphabet, 20_000);
++        ta.insert(&mut a.transact_mut(), 0, &s);
++        sync(&a, &b);
++        {
++            let mut txn = b.transact_mut();
++            for _ in 0..500 {
++                let len = tb.len(&txn) as usize;
++                if rng.below(2) == 0 {
++                    let n = 1 + rng.below(4);
++                    let ins = alphabet_string(&mut rng, alphabet, n);
++                    let idx = rng.below(len + 1) as u32;
++                    tb.insert(&mut txn, idx, &ins);
++                } else {
++                    let n = 1 + rng.below(4);
++                    let idx = rng.below(len - n + 1) as u32;
++                    tb.remove_range(&mut txn, idx, n as u32);
++                }
++            }
++        }
++        sync(&b, &a);
++        assert_eq!(text_of(&a), text_of(&b));
++        let (h1, h2) = finish(&a, &[&b]);
++        v1s[seed as usize - 1] = h1;
++        v2s[seed as usize - 1] = h2;
++    }
++    eprintln!("PIN T8_V1: {v1s:#018x?}");
++    eprintln!("PIN T8_V2: {v2s:#018x?}");
++    assert_eq!(v1s, T8_V1, "pinned v1 hashes differ for T8");
++    assert_eq!(v2s, T8_V2, "pinned v2 hashes differ for T8");
++}
