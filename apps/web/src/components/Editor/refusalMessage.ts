@@ -5,13 +5,14 @@ import { REFUSAL_MESSAGE } from "./formatResult";
  * formatValidate.ts) into a short plain message saying why and, where possible, what to do. Matching is by pattern;
  * an unknown reason gets the generic message.
  */
-export type RefusalCategory = "code" | "label" | "marker" | "maths" | "nothing" | "character" | "structure" | "unknown";
+export type RefusalCategory = "code" | "label" | "marker" | "maths" | "reference" | "nothing" | "character" | "structure" | "unknown";
 
 export const CATEGORY_MESSAGES: Record<RefusalCategory, string> = {
   code: "That's code, not text, so it can't be formatted.",
   label: "Labels can't be formatted.",
   marker: "Select the text, not the list or heading marker.",
   maths: "In maths, a word is read as a variable. Select single letters or an expression.",
+  reference: "A reference can't go inside maths, raw text or code. Move out of it.",
   nothing: "Select some text first.",
   character: "That would split a character. Select whole letters.",
   structure: "That would change the layout around it, so it wasn't applied.",
@@ -20,6 +21,7 @@ export const CATEGORY_MESSAGES: Record<RefusalCategory, string> = {
 
 // Order matters: the first match wins.
 const RULES: [RegExp, RefusalCategory][] = [
+  [/^a reference can't go inside /, "reference"],
   [/^maths identifier /, "maths"],
   [/splits a character/, "character"],
   [/code statement|not in markup/, "code"],
