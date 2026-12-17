@@ -50,7 +50,7 @@ const env: Record<string, string | undefined> =
 const HEADER = '#set text(font: "Noto Sans")\n';
 const SENTINEL = "SENTINEL-d049";
 const SEED = 20261217;
-const CASES = 5000;
+const CASES = Number(env.FUZZ_CASES ?? 5000);
 const CASES_PER_DOC = 5;
 const POOL = 8;
 /** Failing cases shown per category (FUZZ_EXAMPLES overrides; handy when fixing the commands). */
@@ -184,7 +184,9 @@ function cliOnce(body: string): Promise<CliResult> {
       const diags = stderr
         .split("\n")
         .filter((l) => /^(warning|error)\b/.test(l))
-        .filter((l) => !(l.startsWith("warning") && l.includes(HTML_WARNING)));
+        .filter((l) => !(l.startsWith("warning") && l.includes(HTML_WARNING)))
+        // D-057(e): HTML export drops shapes (`#box[#rect(…)]`); the box element stays, so the oracle still sees the paragraph.
+        .filter((l) => !(l.startsWith("warning") && l.includes("was ignored during HTML export")));
       const problems = [...diags];
       if (code !== 0) problems.unshift(`exit code ${code}`);
       resolve({ problem: problems.join("; "), html: concat(out) });
@@ -266,6 +268,7 @@ interface Rendered {
 }
 
 function fmtKey(el: El): string | null {
+  if (el.attrs.role === "doc-noteref") return null; // the footnote marker is not user formatting
   switch (el.tag) {
     case "strong":
     case "em":
@@ -303,6 +306,8 @@ function analyse(html: string): Rendered {
       parts.get(cur)!.plain.push(n);
       return;
     }
+    // D-057(e): footnote entries render at the page bottom: they are not blocks of the flow.
+    if (n.tag === "section" && n.attrs.role === "doc-endnotes") return;
     if (n.attrs.id !== undefined) anchors.push(`#${n.attrs.id}`);
     let target = cur;
     const h = /^h([1-6])$/.exec(n.tag);
@@ -410,6 +415,8 @@ interface Generated {
   doc: string;
   plain: boolean;
   labels: string[];
+  /** D-057(e): the heading or list-item lines that sit next to an I-7 line (a cursor there exercises the join check). */
+  i7?: string[];
 }
 
 /** A bullet or numbered list, possibly nested (up to depth 2). */
@@ -458,16 +465,45 @@ function contentBlock(ctx: DocContext, depth: number, scopedOnly = false): strin
   return `#[\n#[\n${innerBlocks(ctx, depth + 2)}\n]\n]`;
 }
 
+/** D-057(e): lines that render inline (or in their own scope) although they start with a call. */
+function i7Line(usesTag: { v: boolean }): string {
+  const r = int(6);
+  switch (r) {
+    case 0:
+      return chance(0.4) ? "#lorem(5) More text follows." : "#lorem(5)";
+    case 1:
+      return chance(0.6) ? "#footnote[A note.] More text follows." : "#footnote[A note.]";
+    case 2:
+      usesTag.v = true;
+      return chance(0.6) ? "#tag[draft] More text follows." : "#tag[draft]";
+    case 3:
+      return "#box[#rect(width: 2cm, height: 8pt)]";
+    case 4:
+      return "#box[\n- a\n]";
+    default:
+      return "#datetime(year: 2024, month: 1, day: 1).display() is the date.";
+  }
+}
+
+/** A heading or list item with an I-7 line right after it, or right before it (single newline). */
+function i7Pair(ctx: DocContext, usesTag: { v: boolean }, anchors: string[]): string {
+  const anchor = chance(0.5) ? `${"=".repeat(1 + int(2))} ${plainProse()}` : `${chance(0.8) ? "-" : "+"} ${plainProse()}`;
+  anchors.push(anchor);
+  const line = i7Line(usesTag);
+  return chance(0.6) ? `${anchor}\n${line}` : `${line}\n${anchor}`;
+}
+
 function genStructured(): Generated {
   // Plan the blocks first so references can point at labels anywhere.
   const numbering = chance(0.4);
-  type Plan = { kind: "p" | "h" | "list" | "cb" | "raw" | "fig" | "rule"; label?: string; rule?: string };
+  type Plan = { kind: "p" | "h" | "list" | "cb" | "raw" | "fig" | "rule" | "i7"; label?: string; rule?: string };
   const plan: Plan[] = [];
   const nBlocks = 2 + int(5);
   let labelN = 0;
   for (let i = 0; i < nBlocks; i++) {
     const r = rand();
-    if (r < 0.3) plan.push({ kind: "p" });
+    if (chance(0.2)) plan.push({ kind: "i7" });
+    else if (r < 0.3) plan.push({ kind: "p" });
     else if (r < 0.47) plan.push({ kind: "h", label: chance(0.6) ? `h${++labelN}` : undefined });
     else if (r < 0.67) plan.push({ kind: "list" });
     else if (r < 0.87) plan.push({ kind: "cb" });
@@ -490,10 +526,15 @@ function genStructured(): Generated {
   const labels = plan.filter((b) => b.label && (b.kind === "fig" || numbering)).map((b) => b.label!);
   const ctx: DocContext = { refs: labels, hasLet };
   const parts: string[] = [];
+  const usesTag = { v: false };
+  const i7Anchors: string[] = [];
   for (let i = 0; i < plan.length; i++) {
     const b = plan[i];
     let text: string;
     switch (b.kind) {
+      case "i7":
+        text = i7Pair(ctx, usesTag, i7Anchors);
+        break;
       case "rule":
         text = b.rule!;
         break;
@@ -519,7 +560,7 @@ function genStructured(): Generated {
     parts.push(text);
     if (i < plan.length - 1) parts.push(chance(0.75) ? "\n\n" : "\n");
   }
-  return { doc: parts.join(""), plain: false, labels };
+  return { doc: (usesTag.v ? "#let tag(x) = [(#x)]\n\n" : "") + parts.join(""), plain: false, labels, i7: i7Anchors };
 }
 
 function genDoc(): Generated {
@@ -618,6 +659,13 @@ function genSelection(g: Generated): Sel {
     const w = pick(words);
     return sel(w.index, w.index + w[0].length, "word");
   }
+  if (g.i7 && g.i7.length > 0 && chance(0.4)) {
+    const l = lines.find((x) => x.text === pick(g.i7!));
+    if (l) {
+      const p = between(l.from, l.to);
+      return sel(p, p, "i7 anchor");
+    }
+  }
   if (chance(0.3)) {
     const s = genContentBlockSelection(doc, lines);
     if (s) return s;
@@ -708,7 +756,7 @@ const LINE = ["setHeading", "toggleList"];
 const ALL_COMMANDS = [...INLINE, ...LINE];
 
 function genCommand(g: Generated, preferLine = false): Cmd {
-  const base = preferLine && chance(0.6) ? pick(LINE) : pick(ALL_COMMANDS);
+  const base = preferLine && chance(0.75) ? pick(LINE) : pick(ALL_COMMANDS);
   if (base in FORMAT_TAGS) return { name: base, base, group: "format", tag: FORMAT_TAGS[base], run: call(base) };
   switch (base) {
     case "setTextColour": {
@@ -1259,7 +1307,7 @@ it(
       for (let k = 0; k < CASES_PER_DOC && cases < CASES; k++) {
         const index = cases++;
         const s = genSelection(gen);
-        let cmd = genCommand(gen, s.shape.startsWith("line in content block"));
+        let cmd = genCommand(gen, s.shape.startsWith("line in content block") || s.shape === "i7 anchor");
         // D-051(c): multi-line toggleRaw (fence or unfence) is a line command.
         if (cmd.base === "toggleRaw" && spansLines(gen.doc, s)) cmd = { ...cmd, group: "line" };
         const state = EditorState.create({ doc: gen.doc, selection: EditorSelection.single(s.anchor, s.head) });
