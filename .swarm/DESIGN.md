@@ -718,3 +718,19 @@ The behaviour:
   byte-exact as latin1, and if a blob can't be read it logs and pushes the file as it is;
 - the WebSocket save writes back the style recorded when the document was built (D-903(b), through
   `ws/persist.rs`'s eol hook).
+
+## D-066: Correction to D-064, and the close order on a kill (from WS-SOCK's findings)
+1. **The range-count cap stays.** `max_new_ranges` is 250,000, copied from Phase C (K3). The D-047 patch fixed
+   yrs's *cost* on many ranges; it did not make attack-sized frames acceptable. `deleteSplits(500k)` has
+   500,000 new ranges, so `validate::admit` refuses it by count, cheaply and before any apply, exactly as
+   Phase C does. D-064's "must be ACCEPTED" was wrong for that size. What D-064 must still show:
+   - the string term is linear (bytes_moved ≈ 2 × ranges, far under `max_bytes_moved`);
+   - a deleteSplits frame **under** the count cap (for example 100k ranges) is accepted and applied
+     within the deadline. Tests on the debug parity build raise the apply deadline with YJS_TEST_LIMITS;
+     the release-build timing is WS-13's job.
+2. **The close order on a kill.** When the apply deadline kills a frame, every socket on that document,
+   the sender included, is closed with §3.5's reason: "Document reset; reconnect" when the reset is allowed
+   (D-051), otherwise 1013 "Update too costly to apply; reconnect" for the sender. The budget charge
+   (D-062, K2) is applied **after** the closes, so it affects the sender's next connect or frames, not
+   this close's reason. Today the charge runs first and the sender sees "slow down"; WS-11b fixes it in
+   frames.rs and tightens the apply-process test.

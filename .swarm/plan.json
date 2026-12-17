@@ -3977,6 +3977,31 @@
    ],
    "acceptance": "bash .swarm/cargo.sh both && bash .swarm/cargo.sh clippy --all-targets -- -D warnings && cd tests/parity && PARITY_TARGET=rust PARITY_MAX_WORKERS=2 pnpm exec vitest run test/ws/validation.test.ts test/ws/budget.test.ts",
    "spec": "See .swarm/specs/WS-SOCK.md"
+  },
+  {
+   "id": "F-N9b",
+   "title": "WS save of a CRLF file: per-target expectation (D-065 x WS-06)",
+   "kind": "check",
+   "tier": "std",
+   "risk": "normal",
+   "owns": [
+    "tests/parity/test/ws/save.test.ts (row 'K2 ... l. a CRLF file reaches the client as \\n and is saved without \\r' only)"
+   ],
+   "reads": [
+    "tests/parity/test/ws/save.test.ts",
+    "D-065 (N9: the WS save writes back the style recorded at load)",
+    "tests/parity/test/github/line-endings.test.ts (how N9_FIX_ONLY / target checks are written)"
+   ],
+   "decisions": [
+    "D-065",
+    "D-005"
+   ],
+   "depends_on": [
+    "N9-1",
+    "WS-08c"
+   ],
+   "acceptance": "cd tests/parity && pnpm --filter @typst-editor/parity type-check && pnpm --filter @typst-editor/parity lint && PARITY_TARGET=node pnpm exec vitest run test/ws/save.test.ts && PARITY_TARGET=rust pnpm exec vitest run test/ws/save.test.ts",
+   "spec": "See .swarm/specs/F-N9b.md"
   }
  ]
 }
