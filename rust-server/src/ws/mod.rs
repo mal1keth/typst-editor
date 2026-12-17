@@ -22,6 +22,7 @@ pub mod protocol;
 pub mod route;
 pub mod scan;
 pub mod sessions;
+pub mod transport;
 pub mod types;
 pub mod validate;
 pub mod worker;
@@ -44,12 +45,26 @@ use crate::storage::Storage;
 use crate::thumbnails::Thumbnails;
 
 use self::budget::Budgets;
-use self::ceilings::MemoryLedger;
+use self::ceilings::{MemoryLedger, WaitingBytes};
 use self::limits::Limits;
 use self::presence::Presence;
 use self::protocol::{CANNOT_OPEN, CLOSE_POLICY, CLOSE_TRY_AGAIN, FILE_NOT_FOUND, NOT_A_FILE, SERVER_BUSY};
 use self::sessions::SavedSeqs;
-use self::types::{AttachReply, ConnInit, DocCmd};
+use self::types::{AttachReply, ConnInit, DocCmd, Permission};
+
+/// D-104: live documents a read-only identity may hold for paths missing on disk (the fifth
+/// gets 1008 file-not-found). Moves into `Limits` with leaf L0.
+pub const READER_MISSING_DOCS: usize = 4;
+/// D-104: distinct live documents per identity.
+pub const MAX_DOCS_PER_IDENTITY: usize = 64;
+/// D-104: distinct live documents per shared identity (`links:`, `read:link:`).
+pub const MAX_DOCS_PER_SHARED_IDENTITY: usize = 256;
+/// D-104: live documents in the process.
+pub const MAX_LIVE_DOCS: usize = 2_000;
+/// D-104: what each live document is charged in the memory ledger.
+pub const DOC_OVERHEAD_BYTES: u64 = 64 * 1024;
+/// 1013: the identity holds its cap of live documents.
+pub const TOO_MANY_DOCS: &str = "Too many open documents; close some tabs";
 
 /// Everything Collab needs from the process.
 pub struct CollabDeps {
@@ -84,6 +99,13 @@ struct DocEntry {
     inflight: Arc<Semaphore>,
     project_id: String,
     file_path: String,
+    /// The document's charge in the ledger, until the entry leaves the registry.
+    _overhead: WaitingBytes,
+}
+
+/// Shared identities (anonymous links) get the larger document cap.
+fn is_shared_identity(identity: &str) -> bool {
+    identity.starts_with("links:") || identity.starts_with("read:link:")
 }
 
 struct Inner {
@@ -94,6 +116,10 @@ struct Inner {
     saved_seqs: Arc<Mutex<SavedSeqs>>,
     presence: Presence,
     registry: Mutex<HashMap<String, DocEntry>>,
+    /// Identity → the keys of the documents it opened (D-104), each with whether a read-only
+    /// socket opened it for a path missing on disk; pruned against the registry. Locked after
+    /// the registry.
+    identity_docs: Mutex<HashMap<String, HashMap<String, bool>>>,
     /// Doc key → when its document was last reset (§3.5), at most `reset_keys`.
     resets: Mutex<HashMap<String, Instant>>,
     /// Doc key → when its document was last compacted (§3.4), at most `reset_keys`.
@@ -101,6 +127,8 @@ struct Inner {
     next_gen: AtomicU64,
     next_conn: AtomicU64,
     spawn: SpawnActor,
+    /// The socket transport's caps and partial-frame budget (D-101, D-104).
+    transport: Arc<transport::Shared>,
 }
 
 /// The live documents of this process.
@@ -271,6 +299,7 @@ impl Collab {
             saved_seqs: Arc::new(Mutex::new(SavedSeqs::new(limits.saved_seq_docs))),
             presence: Presence::with_limit(limits.sync_buffer_bytes),
             registry: Mutex::new(HashMap::new()),
+            identity_docs: Mutex::new(HashMap::new()),
             resets: Mutex::new(HashMap::new()),
             compactions: Mutex::new(HashMap::new()),
             next_gen: AtomicU64::new(0),
@@ -278,6 +307,7 @@ impl Collab {
             limits,
             deps,
             spawn,
+            transport: Arc::new(transport::Shared::new()),
         };
         Collab { inner: Arc::new(inner) }
     }
@@ -363,26 +393,77 @@ impl Collab {
     }
 
     /// The live entry for `key`, or a new actor (generation + 1). An entry whose mailbox is
-    /// closed, or of generation `skip` (it answered `Gone`), is replaced.
-    fn entry_for(&self, key: &str, project_id: &str, file_path: &str, skip: Option<u64>) -> (DocHandle, u64) {
+    /// closed, or of generation `skip` (it answered `Gone`), is replaced. A new document is
+    /// first checked against D-104's caps for `conn`'s identity and the process; joining a live
+    /// one never is. The identity's set of documents is updated under the registry lock.
+    fn entry_for(
+        &self,
+        key: &str,
+        project_id: &str,
+        file_path: &str,
+        skip: Option<u64>,
+        conn: &ConnInit,
+        missing: bool,
+    ) -> Result<(DocHandle, u64), (u16, &'static str)> {
         let cap = self.inner.limits.doc_inflight_bytes.min(Semaphore::MAX_PERMITS as u64);
         let handle = |tx: &mpsc::UnboundedSender<DocCmd>, inflight: &Arc<Semaphore>| DocHandle {
             tx: tx.clone(),
             inflight: inflight.clone(),
             inflight_cap: cap,
         };
+        let reader_missing = missing && conn.permission == Permission::Read;
         let (doc, rx, gen) = {
             let mut registry = lock(&self.inner.registry);
+            let mut idents = lock(&self.inner.identity_docs);
             if let Some(e) = registry.get(key) {
                 if !e.tx.is_closed() && Some(e.gen) != skip {
-                    return (handle(&e.tx, &e.inflight), e.gen);
+                    let doc = (handle(&e.tx, &e.inflight), e.gen);
+                    idents.entry(conn.identity.clone()).or_default().entry(key.to_owned()).or_insert(false);
+                    return Ok(doc);
                 }
+            }
+            // A new document. Count the identity's other live documents (this key is replaced).
+            let live = |k: &String| k != key && registry.get(k).is_some_and(|e| !e.tx.is_closed());
+            let mine = idents.entry(conn.identity.clone()).or_default();
+            mine.retain(|k, _| live(k) || k == key);
+            let others = mine.keys().filter(|k| *k != key).count();
+            let missing_held = mine.iter().filter(|(k, m)| **m && *k != key).count();
+            let others_total = registry.iter().filter(|(k, e)| k.as_str() != key && !e.tx.is_closed()).count();
+            let identity_cap = if is_shared_identity(&conn.identity) { MAX_DOCS_PER_SHARED_IDENTITY } else { MAX_DOCS_PER_IDENTITY };
+            let refusal = if reader_missing && missing_held >= READER_MISSING_DOCS {
+                Some((CLOSE_POLICY, FILE_NOT_FOUND))
+            } else if others >= identity_cap {
+                Some((CLOSE_TRY_AGAIN, TOO_MANY_DOCS))
+            } else if others_total >= MAX_LIVE_DOCS {
+                Some((CLOSE_TRY_AGAIN, SERVER_BUSY))
+            } else {
+                None
+            };
+            if let Some(r) = refusal {
+                if idents.get(&conn.identity).is_some_and(|m| m.is_empty()) {
+                    idents.remove(&conn.identity);
+                }
+                return Err(r);
+            }
+            idents.entry(conn.identity.clone()).or_default().insert(key.to_owned(), reader_missing);
+            if idents.len() > 4096 {
+                idents.retain(|_, m| {
+                    m.retain(|k, _| registry.get(k).is_some_and(|e| !e.tx.is_closed()) || k == key);
+                    !m.is_empty()
+                });
             }
             let gen = self.inner.next_gen.fetch_add(1, Ordering::Relaxed) + 1;
             let (tx, rx) = mpsc::unbounded_channel();
             let inflight = Arc::new(Semaphore::new(cap as usize));
             let doc = handle(&tx, &inflight);
-            let entry = DocEntry { tx, gen, inflight, project_id: project_id.to_owned(), file_path: file_path.to_owned() };
+            let entry = DocEntry {
+                tx,
+                gen,
+                inflight,
+                project_id: project_id.to_owned(),
+                file_path: file_path.to_owned(),
+                _overhead: self.inner.ledger.note_doc_overhead(DOC_OVERHEAD_BYTES),
+            };
             registry.insert(key.to_owned(), entry);
             (doc, rx, gen)
         };
@@ -395,7 +476,7 @@ impl Collab {
             gen,
             rx,
         });
-        (doc, gen)
+        Ok((doc, gen))
     }
 
     /// `openDoc` (§2.2 Open): O1, then Attach to the live document or a new actor; a `Gone`
@@ -410,7 +491,7 @@ impl Collab {
         let key = doc_key(project_id, file_path);
         let mut gone = None;
         for _ in 0..2 {
-            let (doc, gen) = self.entry_for(&key, project_id, file_path, gone);
+            let (doc, gen) = self.entry_for(&key, project_id, file_path, gone, &conn, missing)?;
             let (reply, answer) = oneshot::channel();
             if doc.tx.send(DocCmd::Attach { conn: dup(&conn), missing, reply }).is_ok() {
                 match answer.await {
@@ -548,7 +629,7 @@ impl Collab {
 /// `GET /ws/yjs/{project}/{*file}` (H1, Node's path shape); every other `/ws/*` path stays a
 /// 404 (D-009).
 pub fn router() -> Router<AppState> {
-    Router::new().route("/ws/yjs/{project}/{*file}", axum::routing::get(route::upgrade))
+    Router::new().route("/ws/yjs/{project}/{*file}", axum::routing::get(transport::upgrade))
 }
 
 #[cfg(test)]
@@ -582,5 +663,138 @@ mod tests {
         ] {
             assert_eq!(canonical_path(p), want, "{p}");
         }
+    }
+
+    // ── D-104 document caps, with a fake actor that accepts every socket ──
+
+    use self::authorize::tests::{seed, state, PROJECT};
+    use self::types::Out;
+
+    struct Caps {
+        _dir: tempfile::TempDir,
+        collab: Collab,
+    }
+
+    async fn caps_world() -> Caps {
+        let dir = tempfile::tempdir().unwrap();
+        let state = state(dir.path());
+        seed(&state).await;
+        std::fs::create_dir_all(state.storage.projects_dir().join(PROJECT)).unwrap();
+        std::fs::write(state.storage.projects_dir().join(PROJECT).join("real.typ"), "x").unwrap();
+        let deps = CollabDeps {
+            config: state.config.clone(),
+            db: state.db.clone(),
+            storage: state.storage.clone(),
+            thumbnails: state.thumbnails.clone(),
+            locks: state.project_locks.clone(),
+            shutdown: state.shutdown.clone(),
+            pool: None,
+        };
+        let collab = Collab::with_spawner(
+            deps,
+            Arc::new(|s: ActorSpawn| {
+                let ActorSpawn { mut rx, .. } = s;
+                tokio::spawn(async move {
+                    while let Some(cmd) = rx.recv().await {
+                        if let DocCmd::Attach { reply, .. } = cmd {
+                            let _ = reply.send(AttachReply::Attached);
+                        }
+                    }
+                });
+            }),
+        );
+        Caps { _dir: dir, collab }
+    }
+
+    fn conn(identity: &str, permission: Permission) -> ConnInit {
+        let (out, _rx) = mpsc::unbounded_channel::<Out>();
+        ConnInit {
+            id: 1,
+            out,
+            queued: Arc::default(),
+            permission,
+            user: None,
+            identity: identity.to_owned(),
+            seq_key: identity.to_owned(),
+            owner_sid: identity.to_owned(),
+            revoke: tokio_util::sync::CancellationToken::new(),
+        }
+    }
+
+    async fn open(c: &Caps, identity: &str, permission: Permission, file: &str) -> Result<(), (u16, &'static str)> {
+        c.collab.open(PROJECT, file, conn(identity, permission)).await.map(|_| ())
+    }
+
+    fn unload(c: &Caps, file: &str) {
+        let key = doc_key(PROJECT, file);
+        let gen = lock(&c.collab.inner.registry).get(&key).unwrap().gen;
+        assert!(c.collab.remove_entry(&key, gen));
+    }
+
+    #[tokio::test]
+    async fn a_reader_keeps_four_missing_documents_and_the_fifth_is_refused() {
+        let c = caps_world().await;
+        for i in 0..READER_MISSING_DOCS {
+            open(&c, "read:tok", Permission::Read, &format!("gone{i}.typ")).await.unwrap();
+        }
+        let fifth = open(&c, "read:tok", Permission::Read, "gone4.typ").await;
+        assert_eq!(fifth, Err((CLOSE_POLICY, FILE_NOT_FOUND)));
+        // The first four stay: joining a live document is never refused, and a real file is fine.
+        open(&c, "read:tok", Permission::Read, "gone0.typ").await.unwrap();
+        open(&c, "read:tok", Permission::Read, "real.typ").await.unwrap();
+        // Another identity has its own four; a writer creates missing files.
+        open(&c, "read:other", Permission::Read, "gone4.typ").await.unwrap();
+        open(&c, "user:w", Permission::Write, "gone5.typ").await.unwrap();
+        // One unloads: the slot is free again.
+        unload(&c, "gone1.typ");
+        open(&c, "read:tok", Permission::Read, "gone4.typ").await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_identity_holds_64_documents_and_a_shared_one_256() {
+        let c = caps_world().await;
+        for i in 0..MAX_DOCS_PER_IDENTITY {
+            open(&c, "user:w", Permission::Write, &format!("d{i}.typ")).await.unwrap();
+        }
+        assert_eq!(open(&c, "user:w", Permission::Write, "extra.typ").await, Err((CLOSE_TRY_AGAIN, TOO_MANY_DOCS)));
+        open(&c, "user:w", Permission::Write, "d0.typ").await.unwrap();
+        open(&c, "user:w2", Permission::Write, "extra.typ").await.unwrap();
+        for i in 0..MAX_DOCS_PER_SHARED_IDENTITY {
+            open(&c, "links:abc", Permission::Write, &format!("s{i}.typ")).await.unwrap();
+        }
+        assert_eq!(open(&c, "links:abc", Permission::Write, "extra2.typ").await, Err((CLOSE_TRY_AGAIN, TOO_MANY_DOCS)));
+        assert_eq!(open(&c, "read:link:abc", Permission::Read, "s0.typ").await, Ok(()));
+        unload(&c, "d1.typ");
+        open(&c, "user:w", Permission::Write, "extra.typ").await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_process_holds_2000_documents() {
+        let c = caps_world().await;
+        for n in 0..MAX_LIVE_DOCS {
+            let who = format!("links:{}", n / 250);
+            open(&c, &who, Permission::Write, &format!("p{n}.typ")).await.unwrap();
+        }
+        assert_eq!(open(&c, "user:late", Permission::Write, "late.typ").await, Err((CLOSE_TRY_AGAIN, SERVER_BUSY)));
+        open(&c, "user:late", Permission::Write, "p0.typ").await.unwrap();
+        unload(&c, "p5.typ");
+        open(&c, "user:late", Permission::Write, "late.typ").await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn each_live_document_is_charged_64_kib_until_it_unloads() {
+        let c = caps_world().await;
+        let before = c.collab.ledger().total();
+        for i in 0..3 {
+            open(&c, "user:w", Permission::Write, &format!("l{i}.typ")).await.unwrap();
+        }
+        // A second socket on a live document is not charged again.
+        open(&c, "user:w", Permission::Write, "l0.typ").await.unwrap();
+        assert_eq!(c.collab.ledger().total(), before + 3 * DOC_OVERHEAD_BYTES);
+        unload(&c, "l1.typ");
+        assert_eq!(c.collab.ledger().total(), before + 2 * DOC_OVERHEAD_BYTES);
+        unload(&c, "l0.typ");
+        unload(&c, "l2.typ");
+        assert_eq!(c.collab.ledger().total(), before);
     }
 }

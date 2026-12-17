@@ -652,6 +652,8 @@ mod block_store_tests;
 #[cfg(test)]
 mod split_offset_tests;
 #[cfg(test)]
+mod squash_surrogate_tests;
+#[cfg(test)]
 mod tests;
 mod transact;
 pub mod undo;

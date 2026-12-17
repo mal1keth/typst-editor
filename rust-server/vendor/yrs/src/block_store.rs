@@ -129,6 +129,18 @@ impl ClientBlockList {
         }
     }
 
+    /// The position after `(c, o)`, or `None` at the end of the list.
+    #[inline]
+    fn next_pos(&self, c: usize, o: usize) -> Option<(usize, usize)> {
+        if o + 1 < self.chunks[c].len() {
+            Some((c, o + 1))
+        } else if c + 1 < self.chunks.len() {
+            Some((c + 1, 0))
+        } else {
+            None
+        }
+    }
+
     /// Removes and drops the blocks in `range`.
     fn remove_range(&mut self, range: Range<usize>) {
         assert!(range.end <= self.len, "range out of bounds");
@@ -491,41 +503,60 @@ impl ClientBlockList {
     /// squashed into its left neighbor. In such case a squash result will be returned in order to
     /// later on rewire left/right neighbor changes that may have occurred as a result of squashing
     /// and block removal.
+    ///
+    /// The run of blocks that can be squashed into one is found first (without changing
+    /// anything), then squashed into its leftmost block from left to right, so each block's
+    /// content is appended once (O(run bytes) copying, with amortised growth of the leftmost
+    /// buffer) and absorbed blocks keep only their own content until they are removed.
     pub(crate) fn squash_left(&mut self, pos: usize) -> usize {
+        // phase 1: find the run, mutating nothing
         let (mut rc, mut ro) = self.locate(pos).unwrap();
-        let mut right = unsafe { &mut *self.chunks[rc][ro].get() };
         let mut i = pos;
         while i > 0 {
             let (lc, lo) = self.prev_pos(rc, ro).unwrap();
-            let left = unsafe { &mut *self.chunks[lc][lo].get() };
+            let left = unsafe { &*self.chunks[lc][lo].get() };
+            let right = unsafe { &*self.chunks[rc][ro].get() };
             if left.is_deleted() == right.is_deleted()
                 && left.same_type(right)
-                && left.try_squash(right)
+                && left.can_squash(right)
             {
-                // update parent's map entry if necessary
-                if let Block::Item(right) = right {
-                    if let Some(parent_sub) = &right.parent_sub {
-                        if let Some(mut parent) = right.parent.as_branch().copied() {
-                            let e = parent.map.get_mut(parent_sub).unwrap();
-                            if &**e == &**right {
-                                *e = left.as_item().unwrap(); // already confirmed they're the same_type
-                            }
-                        }
-                    }
-                }
+                i -= 1;
+                rc = lc;
+                ro = lo;
             } else {
                 break;
             }
-
-            i -= 1;
-            right = left;
-            rc = lc;
-            ro = lo;
         }
 
-        let merged = pos - i;
+        // phase 2: squash the run into block `i`, left to right
+        let mut merged = 0;
+        if i < pos {
+            let (mut c, mut o) = (rc, ro);
+            let left = unsafe { &mut *self.chunks[c][o].get() };
+            for _ in i..pos {
+                (c, o) = self.next_pos(c, o).unwrap();
+                let right = unsafe { &mut *self.chunks[c][o].get() };
+                if left.try_squash(right) {
+                    // update parent's map entry if necessary
+                    if let Block::Item(right) = right {
+                        if let Some(parent_sub) = &right.parent_sub {
+                            if let Some(mut parent) = right.parent.as_branch().copied() {
+                                let e = parent.map.get_mut(parent_sub).unwrap();
+                                if &**e == &**right {
+                                    *e = left.as_item().unwrap(); // already confirmed they're the same_type
+                                }
+                            }
+                        }
+                    }
+                    merged += 1;
+                } else {
+                    debug_assert!(false, "squash run changed between find and merge");
+                    break;
+                }
+            }
+        }
         if merged > 0 {
-            self.remove_range(i + 1..pos + 1);
+            self.remove_range(i + 1..i + merged + 1);
         }
         merged
     }
@@ -1035,5 +1066,40 @@ mod chunk_tests {
         let mut list = ClientBlockList::default();
         list.push(gc(0, 1));
         list.insert(2, gc(1, 1));
+    }
+
+    #[test]
+    fn next_pos_walks_every_block() {
+        let mut list = ClientBlockList::default();
+        for i in 0..30u32 {
+            list.push(gc(i * 2, 2));
+        }
+        // split a few chunks by inserting in the middle
+        for k in 0..4u32 {
+            list.insert(3 + k as usize * 5, gc(1000 + k * 2, 2));
+        }
+        let n = list.len();
+        let mut seen = 0;
+        let mut pos = list.locate(0);
+        while let Some((c, o)) = pos {
+            assert_eq!(list.locate(seen), Some((c, o)));
+            seen += 1;
+            pos = list.next_pos(c, o);
+        }
+        assert_eq!(seen, n);
+    }
+
+    #[test]
+    fn squash_left_merges_a_long_gc_run() {
+        let mut list = ClientBlockList::default();
+        for i in 0..3000u32 {
+            list.push(gc(i, 1));
+        }
+        list.push(Block::Skip(BlockRange::new(ID::new(ClientID::new(1), 3000), 1)));
+        assert_eq!(list.squash_left(2999), 2999);
+        assert_eq!(list.len(), 2);
+        assert!(matches!(&list[0], Block::GC(r) if r.len == 3000));
+        assert!(matches!(&list[1], Block::Skip(_)));
+        list.check_invariants();
     }
 }

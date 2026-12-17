@@ -585,14 +585,16 @@ async fn the_http_facing_calls_reach_the_right_documents() {
 
 /// UNIT_ONLY ws-integration:228: MAX_WS_MESSAGE_BYTES is 8 MiB, and `upgrade` gives that one
 /// limit to both `max_message_size` and `max_frame_size`.
+// SWARM-PATCH(R4-T1a): `upgrade` moved to transport/mod.rs (D-101); a writer's config there
+// takes the same limit for both (checked by value in transport's the_config_follows_the_permission).
 #[test]
 fn max_message_is_8_mib() {
     let config = crate::config::Config::from_lookup(|_| None).unwrap();
     let limits = crate::ws::limits::Limits::from_config(&config);
     assert_eq!(limits.max_message_bytes, 8 * 1024 * 1024);
-    let src = include_str!("../route.rs");
-    assert!(src.contains("ws.max_message_size(max).max_frame_size(max)"));
-    assert!(src.contains("let max = state.collab.limits().max_message_bytes;"));
+    let src = include_str!("../transport/mod.rs");
+    assert!(src.contains(".max_message_size(Some(max))\n        .max_frame_size(Some(max))"));
+    assert!(src.contains("collab.limits().max_message_bytes)"));
 }
 
 mod rf_helpers;

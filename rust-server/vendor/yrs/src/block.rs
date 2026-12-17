@@ -340,6 +340,15 @@ impl Block {
         }
     }
 
+    /// Whether [Block::try_squash] would merge `other` into this block. Changes nothing.
+    pub(crate) fn can_squash(&self, other: &Block) -> bool {
+        match (self, other) {
+            (Block::Item(a), Block::Item(b)) => a.can_squash(b),
+            (Block::Skip(_), Block::Skip(_)) | (Block::GC(_), Block::GC(_)) => true,
+            _ => false,
+        }
+    }
+
     pub(crate) fn splice(&mut self, offset: u32) -> Option<Self> {
         if offset == 0 {
             return None;
@@ -662,16 +671,7 @@ impl ItemPtr {
     /// parent data structure, their IDs are sequenced directly one after another and they point to
     /// each other as their left/right neighbors respectively.
     pub(crate) fn try_squash(&mut self, other: ItemPtr) -> bool {
-        if self.id.client == other.id.client
-            && self.id.clock + self.len() == other.id.clock
-            && other.origin == Some(self.last_id())
-            && self.right_origin == other.right_origin
-            && self.right == Some(other)
-            && self.is_deleted() == other.is_deleted()
-            && (self.redone.is_none() && other.redone.is_none())
-            && (!self.info.is_linked() && !other.info.is_linked()) // linked items cannot be merged
-            && self.content.try_squash(&other.content)
-        {
+        if self.can_squash(&other) && self.content.try_squash(&other.content) {
             // The squashed content is this item's followed by the other's: no need to count it
             // again (for a string, that would be a pass over the whole merged text).
             self.len += other.len;
@@ -744,6 +744,22 @@ impl TryFrom<ItemPtr> for Any {
             ItemContent::String(v) => Ok(v.to_string().into()),
             _ => Err(item),
         }
+    }
+}
+
+impl Item {
+    /// Whether `other`, this item's right neighbour, can be squashed into this item: the
+    /// conditions of [ItemPtr::try_squash]. Changes nothing.
+    pub(crate) fn can_squash(&self, other: &Item) -> bool {
+        self.id.client == other.id.client
+            && self.id.clock + self.len() == other.id.clock
+            && other.origin == Some(self.last_id())
+            && self.right_origin == other.right_origin
+            && self.right == Some(ItemPtr::from(other))
+            && self.is_deleted() == other.is_deleted()
+            && (self.redone.is_none() && other.redone.is_none())
+            && (!self.info.is_linked() && !other.info.is_linked()) // linked items cannot be merged
+            && self.content.can_squash(&other.content)
     }
 }
 
@@ -1781,33 +1797,68 @@ pub(crate) fn split_str(
     offset: usize,
     kind: OffsetKind,
 ) -> (Cow<'_, str>, Cow<'_, str>) {
-    let off = match kind {
-        OffsetKind::Bytes => offset,
-        OffsetKind::Utf16 => {
-            let mut off = 0;
-            let mut i = 0;
-            for c in str.chars() {
-                if i >= offset {
-                    break;
-                }
-                let utf16_len = c.len_utf16();
-                if i + utf16_len > offset {
-                    // offset points in the middle of a surrogate pair
-                    return split_surrogate(str, off, c);
-                }
-                off += c.len_utf8();
-                i += utf16_len;
-            }
-            off
+    match kind {
+        OffsetKind::Bytes => {
+            let (left, right) = str.split_at(offset);
+            (Cow::Borrowed(left), Cow::Borrowed(right))
         }
-    };
-    let (left, right) = str.split_at(off);
-    (Cow::Borrowed(left), Cow::Borrowed(right))
+        OffsetKind::Utf16 => split_at_cut(str, utf16_cut_forward(str, offset)),
+    }
 }
 
-/// Same as `split_str(str, offset, OffsetKind::Utf16)`, for a caller that already knows the
-/// UTF-16 length of `str`. The result is identical (same strings, same `Cow` variants) whenever
-/// `utf16_len` is the UTF-16 length of `str`.
+/// Where a cut falls in a string: see [utf16_cut].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StrCut {
+    /// On a char boundary, at this byte offset.
+    At(usize),
+    /// Inside the surrogate pair of the 4-byte char that starts at this byte offset.
+    InPair(usize),
+}
+
+/// Finds the cut at a UTF-16 `offset` by walking forward from the start of `str`.
+fn utf16_cut_forward(str: &str, offset: usize) -> StrCut {
+    let mut off = 0;
+    let mut i = 0;
+    for c in str.chars() {
+        if i >= offset {
+            break;
+        }
+        let utf16_len = c.len_utf16();
+        if i + utf16_len > offset {
+            // offset points in the middle of a surrogate pair
+            return StrCut::InPair(off);
+        }
+        off += c.len_utf8();
+        i += utf16_len;
+    }
+    StrCut::At(off)
+}
+
+/// Splits `str` at the given `cut`: a boundary cut borrows both sides, a cut inside a surrogate
+/// pair replaces each half of the pair with U+FFFD (see [split_surrogate]).
+fn split_at_cut(str: &str, cut: StrCut) -> (Cow<'_, str>, Cow<'_, str>) {
+    match cut {
+        StrCut::At(off) => {
+            let (left, right) = str.split_at(off);
+            (Cow::Borrowed(left), Cow::Borrowed(right))
+        }
+        StrCut::InPair(off) => split_surrogate(str, off, str[off..].chars().next().unwrap()),
+    }
+}
+
+/// Same as `split_str(str, offset, OffsetKind::Utf16)`, see [utf16_cut].
+#[cfg(test)]
+pub(crate) fn split_str_utf16(
+    str: &str,
+    offset: usize,
+    utf16_len: usize,
+) -> (Cow<'_, str>, Cow<'_, str>) {
+    split_at_cut(str, utf16_cut(str, offset, utf16_len))
+}
+
+/// Where `split_str(str, offset, OffsetKind::Utf16)` cuts `str`, for a caller that already knows
+/// the UTF-16 length of `str`. The result is identical (same cut) whenever `utf16_len` is the
+/// UTF-16 length of `str`.
 ///
 /// Costs O(1) when `str` is ASCII, otherwise O(min(offset, utf16_len - offset)) chars: the walk
 /// starts from whichever end is nearer to the cut.
@@ -1819,22 +1870,17 @@ pub(crate) fn split_str(
 /// The result is identical when `utf16_len` is right. Given a wrong length (an item whose clocks
 /// do not match its content, which upstream's Bytes-offset `Branch::insert_at` path can produce)
 /// it still returns a cut of `str` and never panics.
-pub(crate) fn split_str_utf16(
-    str: &str,
-    offset: usize,
-    utf16_len: usize,
-) -> (Cow<'_, str>, Cow<'_, str>) {
+pub(crate) fn utf16_cut(str: &str, offset: usize, utf16_len: usize) -> StrCut {
     let cut = offset.min(str.len());
     if str.len() == utf16_len && str.is_char_boundary(cut) {
         // all ASCII: the offset is a byte position (past the end means the end). The boundary
         // check only matters when `utf16_len` is wrong: then `cut` may fall inside a char, and
         // we fall through to the walks below instead of panicking in `split_at`.
-        let (left, right) = str.split_at(cut);
-        return (Cow::Borrowed(left), Cow::Borrowed(right));
+        return StrCut::At(cut);
     }
     if offset > utf16_len || offset <= utf16_len - offset {
         // out of range, or the cut is nearer to the start: walk forward
-        return split_str(str, offset, OffsetKind::Utf16);
+        return utf16_cut_forward(str, offset);
     }
     // the cut is nearer to the end: walk backwards over the units after the cut
     let mut remaining = utf16_len - offset;
@@ -1846,12 +1892,11 @@ pub(crate) fn split_str_utf16(
         off -= c.len_utf8();
         if c.len_utf16() > remaining {
             // the cut is in the middle of a surrogate pair; `off` is where the pair starts
-            return split_surrogate(str, off, c);
+            return StrCut::InPair(off);
         }
         remaining -= c.len_utf16();
     }
-    let (left, right) = str.split_at(off);
-    (Cow::Borrowed(left), Cow::Borrowed(right))
+    StrCut::At(off)
 }
 
 #[inline(never)]
@@ -2241,19 +2286,21 @@ impl ItemContent {
             }
             ItemContent::String(string) => {
                 // compute offset given in unicode code points into byte position
-                let split = match (encoding, utf16_len) {
-                    (OffsetKind::Utf16, Some(len)) => split_str_utf16(&string, offset, len),
-                    _ => split_str(&string, offset, encoding),
+                let cut = match (encoding, utf16_len) {
+                    (OffsetKind::Utf16, Some(len)) => utf16_cut(string.as_str(), offset, len),
+                    (OffsetKind::Utf16, None) => utf16_cut_forward(string.as_str(), offset),
+                    (OffsetKind::Bytes, _) => StrCut::At(offset),
                 };
-                match split {
-                    (Cow::Borrowed(left), Cow::Borrowed(_)) => {
+                match cut {
+                    StrCut::At(off) => {
                         // Copy only the smaller side, so a split costs O(min(left, right))
-                        // bytes instead of O(left + right).
-                        let left_len = left.len();
+                        // bytes instead of O(left + right). An invalid Bytes offset panics
+                        // here, as `split_str` did.
+                        let left_len = string.as_str().split_at(off).0.len();
                         let cut = string.start + left_len;
                         if left_len <= string.len_utf8() - left_len {
                             // the left side is smaller: copy it; the right side takes the buffer
-                            let left = SplittableString::from(left);
+                            let left = SplittableString::from(&string.as_str()[..left_len]);
                             let mut right = std::mem::replace(string, left);
                             right.start = cut;
                             right.compact_if_sparse();
@@ -2266,13 +2313,45 @@ impl ItemContent {
                             Some(ItemContent::String(right))
                         }
                     }
-                    (left, right) => {
-                        // offset inside a surrogate pair: both sides are new strings
-                        let left: SplittableString = left.as_ref().into();
-                        let right: SplittableString = right.as_ref().into();
-                        *self = ItemContent::String(left);
-
-                        Some(ItemContent::String(right))
+                    StrCut::InPair(off) => {
+                        // Yjs semantics: the pair becomes U+FFFD on each side. As for a boundary
+                        // cut, only the smaller side is copied; the larger one keeps the buffer.
+                        let pair = string.start + off;
+                        let rest = string.len_utf8() - off - 4;
+                        if off <= rest {
+                            // the left side is smaller: copy it; the right side takes the buffer
+                            let mut left = SmallString::<[u8; 8]>::with_capacity(off + 3);
+                            left.push_str(&string.as_str()[..off]);
+                            left.push_str("\u{FFFD}");
+                            let mut right = std::mem::replace(
+                                string,
+                                SplittableString {
+                                    content: left,
+                                    start: 0,
+                                },
+                            );
+                            // SAFETY: these four bytes held exactly one 4-byte char. One ASCII
+                            // byte followed by a 3-byte char (U+FFFD) keeps the buffer valid
+                            // UTF-8, and the NUL byte lies in the dead prefix, never read.
+                            unsafe { right.content.as_mut_str()[pair..pair + 4].as_bytes_mut() }
+                                .copy_from_slice(&[0x00, 0xEF, 0xBF, 0xBD]);
+                            right.start = pair + 1;
+                            right.compact_if_sparse();
+                            Some(ItemContent::String(right))
+                        } else {
+                            // the right side is smaller: copy it; truncate the left in place
+                            let mut right = SmallString::<[u8; 8]>::with_capacity(3 + rest);
+                            right.push_str("\u{FFFD}");
+                            right.push_str(&string.as_str()[off + 4..]);
+                            string.content.truncate(pair);
+                            // fits in the four freed bytes: no reallocation
+                            string.content.push_str("\u{FFFD}");
+                            string.compact_if_sparse();
+                            Some(ItemContent::String(SplittableString {
+                                content: right,
+                                start: 0,
+                            }))
+                        }
                     }
                 }
             }
@@ -2316,6 +2395,17 @@ impl ItemContent {
             }
             _ => false,
         }
+    }
+
+    /// Whether [ItemContent::try_squash] would merge `other` into this content. Changes nothing.
+    pub(crate) fn can_squash(&self, other: &Self) -> bool {
+        matches!(
+            (self, other),
+            (ItemContent::Any(_), ItemContent::Any(_))
+                | (ItemContent::Deleted(_), ItemContent::Deleted(_))
+                | (ItemContent::JSON(_), ItemContent::JSON(_))
+                | (ItemContent::String(_), ItemContent::String(_))
+        )
     }
 
     pub(crate) fn gc(&mut self, collector: &mut GCCollector) {
@@ -3127,5 +3217,141 @@ mod test {
         assert!(sizes.0 <= 32, "SplittableString grew: {sizes:?}");
         assert!(sizes.1 <= 40, "ItemContent grew: {sizes:?}");
         assert!(sizes.2 <= 168, "Item grew: {sizes:?}");
+    }
+
+    #[test]
+    fn can_squash_matches_try_squash() {
+        use crate::branch::Branch;
+        use crate::types::TypeRef;
+        use crate::{Any, Doc};
+        let make = || {
+            vec![
+                ItemContent::Any(vec![Any::Number(crate::any::Number::Float(1.0))]),
+                ItemContent::Binary(vec![1]),
+                ItemContent::Deleted(2),
+                ItemContent::JSON(vec!["1".to_owned()]),
+                ItemContent::Embed(Any::Null),
+                ItemContent::Format("b".into(), Box::new(Any::Bool(true))),
+                ItemContent::String("ab".into()),
+                ItemContent::Type(Branch::new(TypeRef::Array)),
+                ItemContent::Doc(None, Doc::new()),
+            ]
+        };
+        for a in make() {
+            for b in make() {
+                let expected = a.can_squash(&b);
+                let mut a2 = a.clone();
+                assert_eq!(expected, a2.try_squash(&b), "{:?} + {:?}", a, b);
+            }
+        }
+    }
+
+    #[test]
+    fn utf16_cut_agrees_with_split_str() {
+        use crate::block::{split_at_cut, utf16_cut, utf16_cut_forward, StrCut};
+        let long = "😀".repeat(9);
+        for s in [
+            "",
+            "abc",
+            "Zażółć gęślą jaźń😀 女",
+            "😀",
+            "😀😀a😀",
+            "a😀",
+            "é中😀x😀😀",
+            long.as_str(),
+        ] {
+            let len16 = s.encode_utf16().count();
+            for off in 0..=len16 + 2 {
+                let cut = utf16_cut(s, off, len16);
+                let (l, r) = split_at_cut(s, cut);
+                let (el, er) = split_str(s, off, OffsetKind::Utf16);
+                assert_eq!((&l, &r), (&el, &er), "{s:?} at {off}");
+                assert_eq!(
+                    std::mem::discriminant(&l),
+                    std::mem::discriminant(&el),
+                    "{s:?} at {off}"
+                );
+                assert_eq!(
+                    std::mem::discriminant(&r),
+                    std::mem::discriminant(&er),
+                    "{s:?} at {off}"
+                );
+                assert_eq!(utf16_cut_forward(s, off), cut, "{s:?} at {off}");
+                if let StrCut::InPair(b) = cut {
+                    assert_eq!(s[b..].chars().next().unwrap().len_utf8(), 4);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn surrogate_cut_copies_the_smaller_side() {
+        let pairs = "😀".repeat(1000);
+        let fffd = "\u{FFFD}";
+        let ptr = |c: &ItemContent| match c {
+            ItemContent::String(s) => s.content.as_ptr(),
+            _ => unreachable!(),
+        };
+        let text = |c: &ItemContent| match c {
+            ItemContent::String(s) => s.as_str().to_owned(),
+            _ => unreachable!(),
+        };
+        let len16 = |c: &ItemContent| match c {
+            ItemContent::String(s) => s.len_utf16(),
+            _ => unreachable!(),
+        };
+
+        // (a) left smaller
+        let mut c = ItemContent::String(pairs.as_str().into());
+        let p = ptr(&c);
+        let r = c.splice_item(1, OffsetKind::Utf16, 2000).unwrap();
+        assert_eq!(text(&c), fffd);
+        assert_eq!(text(&r), format!("{fffd}{}", "😀".repeat(999)));
+        assert_eq!(ptr(&r), p);
+        match &r {
+            ItemContent::String(s) => assert_eq!(s.start, 1),
+            _ => unreachable!(),
+        }
+        assert_eq!((len16(&c), len16(&r)), (1, 1999));
+
+        // (b) right smaller
+        let mut c = ItemContent::String(pairs.as_str().into());
+        let p = ptr(&c);
+        let r = c.splice_item(1999, OffsetKind::Utf16, 2000).unwrap();
+        assert_eq!(text(&c), format!("{}{fffd}", "😀".repeat(999)));
+        assert_eq!(ptr(&c), p);
+        assert_eq!(text(&r), fffd);
+        assert_eq!((len16(&c), len16(&r)), (1999, 1));
+
+        // (c) inline strings
+        let mut c = ItemContent::String("😀😀".into());
+        let r = c.splice_item(1, OffsetKind::Utf16, 4).unwrap();
+        assert_eq!((text(&c), text(&r)), (fffd.to_owned(), format!("{fffd}😀")));
+        assert_eq!((len16(&c), len16(&r)), (1, 3));
+        let mut c = ItemContent::String("😀😀".into());
+        let r = c.splice_item(3, OffsetKind::Utf16, 4).unwrap();
+        assert_eq!((text(&c), text(&r)), (format!("😀{fffd}"), fffd.to_owned()));
+        assert_eq!((len16(&c), len16(&r)), (3, 1));
+
+        // (d) a dead prefix
+        let mut c = ItemContent::String(format!("pp{pairs}").as_str().into());
+        let mut r = c.splice_item(2, OffsetKind::Utf16, 2002).unwrap();
+        assert_eq!(text(&c), "pp");
+        match &r {
+            ItemContent::String(s) => assert_eq!(s.start, 2),
+            _ => unreachable!(),
+        }
+        let r2 = r.splice_item(1, OffsetKind::Utf16, 2000).unwrap();
+        assert_eq!(text(&r), fffd);
+        assert_eq!(text(&r2), format!("{fffd}{}", "😀".repeat(999)));
+        assert_eq!((len16(&r), len16(&r2)), (1, 1999));
+        let mut r2 = r2;
+        let r3 = r2.splice_item(1996, OffsetKind::Utf16, 1999).unwrap();
+        assert_eq!(
+            text(&r2),
+            format!("{fffd}{}{fffd}", "😀".repeat(997))
+        );
+        assert_eq!(text(&r3), format!("{fffd}😀"));
+        assert_eq!((len16(&r2), len16(&r3)), (1996, 3));
     }
 }

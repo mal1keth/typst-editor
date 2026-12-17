@@ -136,6 +136,8 @@ pub struct MemoryLedger {
     inflight_cap: u64,
     /// Bytes of frames read and waiting for their in-flight permits (`note_waiting`).
     waiting: Arc<AtomicU64>,
+    // SWARM-PATCH(R4-B2): D-104's per-document charge, apart from `waiting` (a test pins that).
+    overhead: Arc<AtomicU64>,
 }
 
 #[derive(Debug)]
@@ -191,6 +193,7 @@ impl MemoryLedger {
             inflight: Arc::new(Semaphore::new(cap as usize)),
             inflight_cap: cap,
             waiting: Arc::new(AtomicU64::new(0)),
+            overhead: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -210,6 +213,13 @@ impl MemoryLedger {
         WaitingBytes { waiting: self.waiting.clone(), bytes }
     }
 
+    /// SWARM-PATCH(R4-B2): charges `bytes` for a live document (D-104) until the guard drops;
+    /// counted in `total` and `over_budget` like waiting bytes, but not in `waiting_bytes`.
+    pub fn note_doc_overhead(&self, bytes: u64) -> WaitingBytes {
+        self.overhead.fetch_add(bytes, Ordering::SeqCst);
+        WaitingBytes { waiting: self.overhead.clone(), bytes }
+    }
+
     /// Bytes of frames read and waiting for their permits now.
     pub fn waiting_bytes(&self) -> u64 {
         self.waiting.load(Ordering::SeqCst)
@@ -217,7 +227,7 @@ impl MemoryLedger {
 
     /// Bytes of frames in memory and not in any document: in flight plus waiting.
     fn frame_bytes(&self) -> u64 {
-        self.inflight_bytes().saturating_add(self.waiting_bytes())
+        self.inflight_bytes().saturating_add(self.waiting_bytes()).saturating_add(self.overhead.load(Ordering::SeqCst))
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Ledger> {

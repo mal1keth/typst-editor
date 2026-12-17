@@ -65,6 +65,13 @@ export const SCENARIOS: Scenario[] = [
   { name: "wide delete: one range over 500k unmergeable items", builder: "wideDelete(500_000)", build: () => wideDelete(500_000) },
   { name: "wide delete: one range over 3M unmergeable items", builder: "wideDelete(3_000_000)", build: () => wideDelete(3_000_000) },
   { name: "merge-back of split pieces, m=150k", builder: "mergeBack(150_000)", build: () => mergeBack(150_000) },
+  // The fifth yrs patch (round-3 X0 and X4), compared with Yjs in the default table.
+  { name: "chained merge run, one frame of 40k items", builder: "chainedRun(40_000)", build: () => chainedRun(40_000) },
+  {
+    name: "surrogate cuts, 1,000 ranges over 500k emoji",
+    builder: "surrogateCuts(500_000, 1_000)",
+    build: () => surrogateCuts(500_000, 1_000),
+  },
 ];
 
 export const slugOf = (name: string) =>

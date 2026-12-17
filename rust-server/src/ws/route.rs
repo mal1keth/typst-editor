@@ -25,10 +25,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::extract::ws::{CloseFrame, Message, WebSocketUpgrade};
-use axum::extract::{OriginalUri, State};
+use axum::extract::ws::{CloseFrame, Message};
 use axum::http::HeaderMap;
-use axum::response::Response;
 use futures_util::{Sink, SinkExt, Stream, StreamExt};
 use tokio::sync::{mpsc, watch, Semaphore};
 use tokio::time::Instant;
@@ -149,19 +147,6 @@ pub(crate) async fn prepare(state: &AppState, path: &str, query: Option<&str>, h
             Err(unauthorized)
         }
     }
-}
-
-/// `GET /ws/yjs/{project_id}/{*rest}` (H1). Messages and frames over 8 MiB fail the read (H5).
-pub(crate) async fn upgrade(
-    State(state): State<AppState>,
-    OriginalUri(uri): OriginalUri,
-    headers: HeaderMap,
-    ws: WebSocketUpgrade,
-) -> Response {
-    let max = state.collab.limits().max_message_bytes;
-    let decision = prepare(&state, uri.path(), uri.query(), &headers).await;
-    let collab = state.collab.clone();
-    ws.max_message_size(max).max_frame_size(max).on_upgrade(move |socket| run_socket(socket, collab, decision))
 }
 
 /// One in-flight semaphore and its number of permits (D-071.1).

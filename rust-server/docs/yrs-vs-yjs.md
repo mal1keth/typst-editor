@@ -207,6 +207,43 @@ identical text hashes. Notable: descending origin splits n=50k (the "not estimat
 select-all 50k 32.45 to 32.56; select-all delete 330k 50.95 to 50.95; wide delete 3M 216.21 to 216.31;
 two-frame siblings 20k 25,172.82 to 25,113.76.
 
+## The yrs patch for chained merge runs and surrogate cuts: before and after
+
+A fifth patch to the vendored yrs fixes two costs found by the round-3 review of the WebSocket port. The root causes,
+the design and the tests are in `rust-server/docs/yrs-squash-run-surrogate.md`; the patch itself is
+`rust-server/vendor/yrs-squash-run-surrogate.patch`.
+- X0: one frame of n chained one-character items, merged at commit with n²/2 bytes of copying.
+- X4: cuts inside the surrogate pairs of a long emoji block, which copied the whole piece twice.
+
+"Before" is yrs with the first four patches; "after" adds this one. The machine load was 15-30 on 8 cores, so
+differences under about 15% are noise.
+
+The new default-table attacks (`chainedRun` and `surrogateCuts` in `shapes.ts`). The figures are the median of 3
+fresh processes, apply ms per frame, with peak RSS:
+
+| attack | Yjs | yrs before | yrs after | Yjs ÷ after |
+|---|---:|---:|---:|---:|
+| chained merge run, one frame of 40k items (423 KB) | 37.0 ms, 86 MiB | 344.8 ms, 748 MiB | 8.4 ms, 17 MiB | 4.4 |
+| surrogate cuts, 1,000 ranges over 500k emoji (2,975 B) | 1,052 ms, 159 MiB | 347.8 ms, 30 MiB | 0.5 ms, 11 MiB | 2,100 |
+
+In one process, interleaved, median of 5:
+- the chained run takes 102 ms before and 8.1 ms after at 40k items; after the patch it is linear, 31 ms at
+  160k items;
+- the surrogate cuts take 239 ms before and 0.42 ms after at 1,000 ranges.
+
+Peak RSS of a 40k-item run is 1,050 MB before and 12 MB after.
+
+Regression check: only the rows whose code paths the patch touches were rerun (squash at commit, string splits).
+- Typing p50 is 0.88 µs before and 0.92 µs after; p99 is 5.54 µs before and 5.71 µs after.
+- The merge, delete-split and replace-all rows and the calibration rows are within noise or faster.
+- Three rows that looked slower in one pass were rerun interleaved, 5 times each:
+  - merge pairs 150k: 52.8 ms before, 50.5 ms after;
+  - merge-back 150k: 51.1 ms before, 52.0 ms after;
+  - 1M one-char ContentDeleted: 241.5 ms before, 225.4 ms after.
+
+All 80 fixtures end in identical v1 and v2 encodings, state vectors and text before and after, and the text
+hashes match Yjs.
+
 ## Method
 
 - **Same bytes in both.** `apps/server/scripts/crdt-bench/fixtures.ts` generates every input once,

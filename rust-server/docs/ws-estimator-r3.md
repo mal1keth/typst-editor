@@ -1,8 +1,8 @@
 # Estimator after review round 3 (R3-A, D-098)
 
 The round-3 review (`ws-review-round3-ecc540b.md`) found four estimator gaps, X0, X4, X7 and X8.
-D-098 closes X7 and X8 in `cost.rs` and adds interim charges for X0 and X4 until their yrs patch
-lands. This note gives the model, its calibration and the honest check.
+D-098 closes X7 and X8 in `cost.rs` and added interim charges for X0 and X4 (replaced by D-113, below)
+. This note gives the model, its calibration and the honest check.
 [ws-limits.md](ws-limits.md) keeps the limits themselves (PERF-1 owns that file).
 
 ## The model (`rust-server/src/ws/cost.rs`)
@@ -23,22 +23,17 @@ limits stay as they are.
   side, so the string term's copied bytes are charged again at `WALK_WEIGHT = 32`, for 33× in all.
   32 is 0.8 ns per byte (ws-limits.md, "the non-ASCII walk") divided by 25 ps. ASCII blocks are
   unchanged.
-- **X0 (INTERIM, D-098): chained runs.** `merge_copy_bytes` finds runs that yrs's `squash_left`
-  merges right to left. In a run, each item starts where the run ends, its origin is the run's
-  last clock, and it shares the run's right origin. The run includes the client's last doc block
-  if it is a live string, and covers live strings only.
-  - A run r₀ … r_{N−1} copies at most Σ bytes(r_k) × (k + 1). For one-character items that is
-    run_bytes × (N + 1) / 2.
-  - The charge is that sum × `MERGE_COPY_WEIGHT = 16`.
-- **X4 (INTERIM, D-098): surrogate cuts.** The check applies to a block of 4-byte characters
-  only, where UTF-8 bytes = 2 × units. In such a block, a cut at an odd UTF-16 offset from the
-  block's start falls inside a pair, and `split_surrogate` copies the whole piece. Each such cut
-  is charged its piece × 2 bytes per unit × `SURROGATE_WEIGHT = 3`. The piece is:
-  - for an origin cut (any order), at most the block;
-  - for a delete-set cut, from the cut before it to the next origin cut.
-
-Each interim item carries `INTERIM(D-098): remove when the X0/X4 yrs patch merges`. That covers
-the two constants, the two functions and their two call sites.
+- **X0 and X4: D-113 replaced the interim charges.** The fifth yrs patch (merged at `fdc31ad`)
+  fixed both, so `MERGE_COPY_WEIGHT`, `SURROGATE_WEIGHT` and `surrogate_units` are gone.
+  - X0: `chained_run_bytes` still finds the runs `squash_left` merges (each item starts where the
+    run ends, origin = the run's last clock, same right origin; live strings only). The patched
+    squash moves each absorbed block once, plus at most the same again for the doubling growth,
+    so a run is charged 2 x its bytes (in the string term, weight 1). A 150,000-item run is now
+    accepted (the `max_new_structs` limit); one more is refused for new_structs alone.
+  - X4: an in-pair cut is charged as any boundary cut, by the existing string term.
+  - The patch session's numbers: X0 at a 40k run 102 to 8.1 ms and RSS 1,050 to 12 MB, linear;
+    X4 at 1,000 cuts 239 to 0.42 ms. Residual, as in pristine yrs: a run extending a large
+    earlier block of the same client may reallocate it once per frame.
 
 ## Repro tests (all failed on the base 3eb80fb, all pass now)
 
@@ -155,16 +150,6 @@ No honest row is refused. The changes reach only the bytes_moved of honest rows:
 
 ## Open points for the planner
 
-- **X4's detection is by counts only.** `Inspect` gives a block's UTF-8 and UTF-16 lengths, not
-  where its 4-byte characters are. So the interim charge takes "a 4-byte-character run" to mean
-  a block with bytes = 2 × units.
-  - That holds for pure-emoji blocks, and also for pure 2-byte text with no spaces (rare in
-    honest text). It is charged the same way.
-  - An attacker who puts one ASCII character in the emoji item falls outside the check. The
-    odd-offset rule then doesn't apply, and the 30,000× gap remains for that shape.
-  - The yrs patch (smaller-side copy in `split_surrogate`) is the real fix.
-- **X0 leaves memory behind at the admitted maximum.** A 24.7k run still makes about 0.3 GB of
-  transient copies, in the worker and again on main, until the yrs patch lands.
 - **The estimator's own time went up.** The replay adds a sort and a Fenwick tree over the
   frame's cuts. The worst rows:
 

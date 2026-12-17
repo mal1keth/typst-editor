@@ -25,9 +25,9 @@
 //!
 //! - D-098 (round-3 review): the list term replays the frame's cuts in yrs's order, so a cut
 //!   also moves the pieces the frame's earlier cuts made after it (X8); the string term charges
-//!   non-ASCII blocks' offset walk at `WALK_WEIGHT` (X7); and, until the yrs patch for X0 and X4
-//!   merges, two INTERIM(D-098) charges in bytes moved: chained runs' quadratic merge copies
-//!   (`merge_copy_bytes`, X0) and cuts inside surrogate pairs (`surrogate_units`, X4).
+//!   non-ASCII blocks' offset walk at `WALK_WEIGHT` (X7); and D-113 (fifth yrs patch) replaced the interim X0/X4 charges: a chained run's
+//!   squash moves each absorbed block once (`chained_run_bytes` x 2, X0) and a cut inside a surrogate
+//!   pair costs what a boundary cut costs (X4, no extra term).
 //!   Calibration: rust-server/docs/ws-estimator-r3.md.
 //!
 //! Phase C stops counting once a total passes its limit; `estimate_within` does the same with
@@ -68,12 +68,6 @@ pub const MAX_UTF8_PER_UNIT: u64 = 3;
 /// patch), about 0.8 ns per byte against the bytes-moved k of 25 ps: its string term's bytes are
 /// charged 1 + WALK_WEIGHT times. Calibrated in rust-server/docs/ws-estimator-r3.md.
 pub const WALK_WEIGHT: u64 = 32;
-/// INTERIM(D-098): remove when the X0/X4 yrs patch merges. X0's merge copies (allocation and
-/// copy of every absorbed suffix, all held until the drain) per byte, in bytes-moved k.
-pub const MERGE_COPY_WEIGHT: u64 = 16;
-/// INTERIM(D-098): remove when the X0/X4 yrs patch merges. X4's surrogate-split copies (two
-/// owned strings, copied again into the items) per byte of the piece, in bytes-moved k.
-pub const SURROGATE_WEIGHT: u64 = 3;
 
 /// Chunks of the list that may follow a position with `tail` elements after it: the chunked
 /// list keeps any two adjacent chunks above `CHUNK_MAX / 2` blocks together (its I4).
@@ -622,7 +616,7 @@ enum Holder {
 /// D-098 (X8): the cuts are replayed in yrs's order (origin points in integration order, then
 /// the delete set's boundaries, per client ascending), and each new cut's tail also holds the
 /// pieces the frame's earlier cuts made after it. D-098 (X7): non-ASCII blocks add the walk
-/// weight. Then the interim X0 and X4 charges (`merge_copy_bytes`, `surrogate_units`).
+/// weight. Then X0's run charge (`chained_run_bytes`, D-113).
 fn bytes_moved<T: Inspect>(est: &Est<'_, T>, ds: &BTreeMap<u64, Vec<(u32, u32)>>, max: u64) -> Moved {
     let mut m = Moved::default();
     let mut pos_of = vec![0usize; est.items.len()];
@@ -772,64 +766,26 @@ fn bytes_moved<T: Inspect>(est: &Est<'_, T>, ds: &BTreeMap<u64, Vec<(u32, u32)>>
         // most the copied side), at WALK_WEIGHT × the bytes-moved k per byte.
         let walk = if utf8 != units { copied.saturating_mul(WALK_WEIGHT) } else { 0 };
         m.string = m.string.saturating_add(copied).saturating_add(walk);
-        // INTERIM(D-098): remove when the X0/X4 yrs patch merges. X4: a block of 4-byte
-        // characters only (2 UTF-8 bytes per unit) copies the whole piece on a cut inside a pair.
-        if utf8 == 2 * units {
-            let piece_bytes = surrogate_units(first, end, origins, dels).saturating_mul(2);
-            m.string = m.string.saturating_add(piece_bytes.saturating_mul(SURROGATE_WEIGHT));
-        }
         if over(&m) {
             return m;
         }
     }
-    // INTERIM(D-098): remove when the X0/X4 yrs patch merges. X0: runs of chained items.
-    m.string = m.string.saturating_add(merge_copy_bytes(est).saturating_mul(MERGE_COPY_WEIGHT));
+    // X0 (D-113): the patched squash moves each absorbed block once, plus at most the same again
+    // for the doubling growth: 2 x the run's bytes.
+    m.string = m.string.saturating_add(chained_run_bytes(est).saturating_mul(2));
     m
 }
 
-/// INTERIM(D-098): remove when the X0/X4 yrs patch merges. X4: in a block of 4-byte
-/// characters only, a cut at an odd UTF-16 offset from its start falls inside a surrogate pair,
-/// and yrs's `split_surrogate` copies the whole piece holding it (not the smaller side). The
-/// units of those pieces: an origin cut (any order) at most the block; a delete-set cut
-/// (ascending, after every origin cut) from the cut before it to the next origin cut.
-fn surrogate_units(first: u32, end: u32, origins: &[u32], dels: &[u32]) -> u64 {
-    let inside = |c: &u32| *c > first && *c < end;
-    let odd = |c: u32| (c - first) % 2 == 1;
-    let mut o: Vec<u32> = origins.iter().copied().filter(inside).collect();
-    o.sort_unstable();
-    o.dedup();
-    let block = u64::from(end - first);
-    let mut total = (o.iter().filter(|&&c| odd(c)).count() as u64).saturating_mul(block);
-    let mut d: Vec<u32> = dels.iter().copied().filter(inside).collect();
-    d.sort_unstable();
-    d.dedup();
-    let mut prev_del = first;
-    for &c in &d {
-        let j = o.partition_point(|&x| x < c);
-        if o.get(j) == Some(&c) {
-            continue;
-        }
-        if odd(c) {
-            let before = if j > 0 { o[j - 1].max(prev_del) } else { prev_del };
-            let next = o.get(j).copied().unwrap_or(end);
-            total = total.saturating_add(u64::from(next - before));
-        }
-        prev_del = c;
-    }
-    total
-}
-
-/// INTERIM(D-098): remove when the X0/X4 yrs patch merges. X0: yrs's `squash_left` merges a
-/// run of chained items right to left, each left item appending everything merged so far
-/// (`push_str`, after a possible reallocation of its own text). For a run r₀ … r_{N−1} (the
-/// client's last doc block may be r₀) that copies at most Σ bytes(r_k) × (k + 1), about
-/// run_bytes × N / 2 for one-character items. Items chain when each starts where the run ends,
-/// its origin is the run's last clock and its right origin the run's; live strings only
-/// (ContentDeleted merges in O(1)). The delete set is ignored (an upper bound).
-fn merge_copy_bytes<T: Inspect>(est: &Est<'_, T>) -> u64 {
+/// X0 (D-113): the bytes of every chained run yrs's `squash_left` merges. The patched squash
+/// appends each absorbed block once (and at most the same again while the text doubles), so a
+/// run costs about its bytes, charged twice by the caller. Items chain when each starts where
+/// the run ends, its origin is the run's last clock and its right origin the run's (the
+/// client's last doc block may be the run's first item); live strings only (ContentDeleted
+/// merges in O(1)). Runs of one item count nothing. The delete set is ignored (an upper bound).
+fn chained_run_bytes<T: Inspect>(est: &Est<'_, T>) -> u64 {
     let mut total = 0u64;
     for (&client, list) in &est.by_client {
-        // The run so far: its end clock, right origin, length and Σ bytes × (k + 1).
+        // The run so far: its end clock, right origin, length and bytes.
         let mut run: Option<(u32, Option<Id>, u64, u64)> = None;
         let n = est.txn.client_len(client);
         if let Some(b) = n.checked_sub(1).and_then(|i| est.txn.block_at(client, i)) {
@@ -855,7 +811,7 @@ fn merge_copy_bytes<T: Inspect>(est: &Est<'_, T>) -> u64 {
                         && it.origin == Some((client, end - 1))
                         && it.right_origin == ro =>
                 {
-                    run = Some((it.end(), ro, k + 1, sum.saturating_add(bytes.saturating_mul(k + 1))));
+                    run = Some((it.end(), ro, k + 1, sum.saturating_add(bytes)));
                 }
                 _ => {
                     close(run, &mut total);
@@ -1835,17 +1791,25 @@ mod tests {
         (server_doc("Hello world"), v1(&[(9, 0, k, &w)], &[]))
     }
 
-    // X0 (INTERIM(D-098)): the review's 40k run (133 ms, 1.11 GB) and the 150k one are refused.
+    // X0 (D-113): the patched squash moves each absorbed block once, plus at most the same again
+    // for the doubling growth, so a run is charged 2 x its bytes. The review's 40k run and the
+    // honest 150k one (the new_structs limit) are accepted; one struct more is refused for
+    // new_structs alone; the estimate still bounds the bytes the squash moves.
     #[test]
-    fn r3_x0_a_chained_one_char_run_is_refused() {
+    fn r3_x0_a_chained_one_char_run_is_charged_by_its_bytes() {
         let l = limits();
         for k in [40_000u64, 150_000] {
             let (doc, u) = chained_run(k);
             let e = est(&doc, &u);
-            assert!(over(&e, &l), "k={k}: {e:?}");
-            assert_eq!(over_which(&e, &l), vec!["bytes_moved"], "k={k}: {e:?}");
+            assert!(!over(&e, &l), "k={k}: {e:?}");
+            // Each absorbed one-byte block is moved once by the patched squash: the term is at
+            // least those bytes and at most 2 x the run's bytes (plus the bytes of the cuts).
+            assert!(e.bytes_moved >= k, "k={k}: {e:?}");
+            assert!(e.bytes_moved <= 2 * k + 64, "k={k}: {e:?}");
         }
-        // A short run is far under.
+        let (doc, u) = chained_run(150_001);
+        let e = est(&doc, &u);
+        assert_eq!(over_which(&e, &l), vec!["new_structs"], "{e:?}");
         let (doc, u) = chained_run(100);
         assert!(est(&doc, &u).bytes_moved * 1_000 < l.max_bytes_moved);
     }
@@ -1857,20 +1821,25 @@ mod tests {
         (server_doc(&"\u{1F600}".repeat(chars)), dels(S, &r))
     }
 
-    // X4 (INTERIM(D-098)): 1,000 ranges (233 ms in the review) and 2,000 (about 0.47 s) are
-    // refused; the same ranges at even offsets (between pairs) are far under.
+    // X4 (D-113): an in-pair cut costs what a boundary cut costs (the string term). 1,000 and
+    // 2,000 ranges at odd offsets are accepted and cost the same as the same ranges between
+    // pairs; the range-count limit still refuses more.
     #[test]
-    fn r3_x4_cuts_inside_surrogate_pairs_are_refused() {
+    fn r3_x4_cuts_inside_surrogate_pairs_cost_what_boundary_cuts_cost() {
         let l = limits();
+        let even = |n: u64| -> Vec<(u64, u64)> { (0..n).map(|j| (4 * j + 2, 2)).collect() };
         for ranges in [1_000u64, 2_000] {
             let (doc, u) = surrogate_cuts(500_000, ranges);
             let e = est(&doc, &u);
-            assert!(over(&e, &l), "{ranges}: {e:?}");
-            assert_eq!(over_which(&e, &l), vec!["bytes_moved"], "{ranges}: {e:?}");
+            assert!(!over(&e, &l), "{ranges}: {e:?}");
+            let b = est(&doc, &dels(S, &even(ranges)));
+            // Same cut count, so the same cost up to the cut positions' min(left, right) sides.
+            assert!(e.bytes_moved.abs_diff(b.bytes_moved) * 100 <= b.bytes_moved, "{ranges}: {e:?} vs {b:?}");
+            assert!(e.bytes_moved * 100 < l.max_bytes_moved, "{ranges}: {e:?}");
         }
-        let even: Vec<(u64, u64)> = (0..2_000u64).map(|j| (4 * j + 2, 2)).collect();
-        let doc = server_doc(&"\u{1F600}".repeat(500_000));
-        assert!(est(&doc, &dels(S, &even)).bytes_moved * 1_000 < l.max_bytes_moved);
+        let (doc, u) = surrogate_cuts(1_100_000, 250_001);
+        let e = est(&doc, &u);
+        assert!(over_which(&e, &l).contains(&"new_ranges"), "{e:?}");
     }
 
     // The estimate reads main and never changes it.

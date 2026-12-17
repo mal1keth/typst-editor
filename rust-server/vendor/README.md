@@ -81,6 +81,29 @@
   - **Standalone:** it does not apply on its own. `git apply --check` on the pristine crate plus only
     `yrs-split-smaller-side.patch` fails in `src/lib.rs` (hunk at line 650: it needs the context the third
     patch adds there); the `src/block.rs` part applies. It applies on the crate with all three other patches.
+- **Fifth patch: squash runs and surrogate cuts**, `yrs-squash-run-surrogate.patch`. It touches `src/block.rs`,
+  `src/block_store.rs`, `src/lib.rs` and `src/squash_surrogate_tests.rs` (new).
+  - **Why:** two costs found by the round-3 review of the WebSocket port.
+    - X0: one 343 KB frame of 40,000 chained one-character items took 102 ms and peaked at 1.05 GB RSS.
+      `ClientBlockList::squash_left` merged the run from right to left, so every step copied all the text
+      merged so far (n²/2 bytes), and each absorbed block kept its copy until the end.
+    - X4: 1,000 delete ranges cutting inside the surrogate pairs of a 500,000-emoji block took 239 ms.
+      `split_surrogate` copied the whole piece and `splice_inner` copied it again.
+  - **Design:** `squash_left` finds the run first, using `Block::can_squash`, `Item::can_squash` and
+    `ItemContent::can_squash`, the same conditions `try_squash` uses. It then squashes the run into its leftmost
+    block from left to right. Splits find the cut as a `StrCut` (`utf16_cut`, `utf16_cut_forward`) and copy only
+    the smaller side of an in-pair cut. The larger side keeps the buffer, with U+FFFD written over the pair's last
+    three bytes or appended in its place. Details are in `rust-server/docs/yrs-squash-run-surrogate.md`.
+  - **Byte-identity proof:** the `pin` tests in `src/squash_surrogate_tests.rs` (12) were written and pinned on
+    the unpatched code and run unchanged on the patch. All 80 benchmark fixtures end in identical v1 and v2
+    full-state encodings, state vectors and text before and after.
+  - **Regression tests:** the `bound` tests (3) measure heap allocation with a test-only counting allocator. They
+    fail on the unpatched code (301 MB peak for a 20,000-item run; 1.6 GB allocated for 200 in-pair cuts) and
+    pass on the patch.
+  - **Tests:** yrs's upstream suite at `1c77e8b` with all five patches: 471 unit tests passed, 1 ignored, 34
+    doctests. With the first four patches it is 451 + 1 ignored + 34, so the patch adds 20 tests and fails none.
+  - **Apply:** after the other four, `git apply yrs-squash-run-surrogate.patch` inside the crate; for upstream,
+    `git apply --directory=yrs yrs-squash-run-surrogate.patch` in a y-crdt checkout.
 - **Tests:** `cargo test --release --manifest-path rust-server/vendor/yrs/Cargo.toml --lib --
   --skip compatibility_tests --skip edit_traces_tests` (the skipped tests read data files that
   the crates.io package does not ship).
