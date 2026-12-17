@@ -15,3 +15,6 @@ Then the socket tests: tests/parity/test/ws/apply-process.test.ts (plan §5.2 WS
 on an empty file is killed, so every socket gets 1013 and the next sync has a new lineage; a second costly frame
 within 10 s closes only the sender with 1013; a tab on another document keeps editing through the kill; an
 honest restore after a reset is accepted; Soft compaction happens only when quiet).
+
+
+apply-process.test.ts rows are Rust-only (Node v2 has no apply process); use YJS_TEST_LIMITS (C8) to make deadlines/limits small enough for fast tests. All of test/ws/ must stay green on Rust; no collab-worker process may remain (`pgrep -f '[c]ollab-worker'`).
