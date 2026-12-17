@@ -898,3 +898,24 @@ Decision (leaf V-4, EditorLayout + openVerifier):
    of saving.
 4. D-040 items 1–2 (trust mode).
 Applies to: V-4
+Note (V-3): with nothing saved before the first sync (httpSave is held while unverified, so
+`notePresyncSave` never runs), the binding rebases typing made on stale compiled text onto the server
+text (D-019 step 2): it is merged, not offered. Overlapping edits must still never be lost.
+
+## D-042: Independent review of ab26a0c (minors) and the open race
+Decision:
+1. The re-placement dispatch always re-flashes: `effects` is `[EditorView.scrollIntoView(pos, { y:
+   "center" }), setJumpLine.of(pos)]` when it scrolls, else `[setJumpLine.of(pos)]` (replaces D-036.5's
+   "no `effects` key"; jumpHighlight ignores a repeat flash on the same line). Re-placing onto changed
+   text then flashes the right line.
+2. `startJumpReplacement` also starts `setTimeout(() => repl.end(), REPLACEMENT_LIFETIME_MS)`; `end()`
+   clears it (no listeners or relay subscription outlive 10 s without a sync). D-038.1's check stays.
+3. Latest open wins. `projectStore` gains state `openSeq: number` (0 at start). `openFile` and
+   `openFileInstant`, after their `currentProject` check, take `const seq = get().openSeq + 1;
+   set({ openSeq: seq })`; `openFile` applies its result (the fetched text, or the `""` fallback) only
+   if `get().openSeq === seq`. `useSourceJump` reads `useProjectStore.getState().openSeq` at the click
+   and drops the answer if it changed before the answer arrived (a file was opened in between), in
+   addition to its current checks. Two quick cross-file clicks B then C end in C with C's jump.
+4. Tests: the frozen jump tests that pinned D-036.5 are updated by the scheduled fix leaf (F-2); the
+   review's EditorPanel scratch tests become `EditorPanel.test.ts` (V-5); store and hook race tests (V-6).
+Applies to: F-2, S-3, V-5, V-6

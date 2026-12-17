@@ -9,7 +9,10 @@
     "apps/web/src/components/Editor/jumpReplacement.test.ts",
     "apps/web/src/components/Editor/applyJump.test.ts",
     "apps/web/src/lib/openVerifier.test.ts",
-    "apps/web/src/lib/openVerifier.integration.test.ts"
+    "apps/web/src/lib/openVerifier.integration.test.ts",
+    "apps/web/src/components/Editor/EditorPanel.test.ts",
+    "apps/web/src/stores/projectStore.openSeq.test.ts",
+    "apps/web/src/hooks/useSourceJump.race.test.ts"
   ],
   "leaves": [
     {
@@ -803,6 +806,88 @@
       ],
       "acceptance": "pnpm --filter @typst-editor/web type-check && pnpm --filter @typst-editor/web lint && pnpm --filter @typst-editor/web test && bash $HEAVY pnpm --filter @typst-editor/web build",
       "spec": "SEE specs/V-4.md"
+    },
+    {
+      "id": "F-2",
+      "title": "Re-placement re-flashes; lifetime timer",
+      "kind": "fix",
+      "tier": "std",
+      "risk": "normal",
+      "owns": [
+        "apps/web/src/components/Editor/jumpReplacement.ts",
+        "apps/web/src/components/Editor/jumpReplacement.test.ts",
+        "apps/web/src/components/Editor/applyJump.test.ts"
+      ],
+      "reads": [],
+      "decisions": [
+        "D-036",
+        "D-038",
+        "D-042"
+      ],
+      "depends_on": [
+        "V-4"
+      ],
+      "acceptance": "pnpm --filter @typst-editor/web type-check && pnpm --filter @typst-editor/web lint && pnpm --filter @typst-editor/web test && bash $HEAVY pnpm --filter @typst-editor/web build",
+      "spec": "SEE specs/F-2.md"
+    },
+    {
+      "id": "S-3",
+      "title": "Latest open wins",
+      "kind": "fix",
+      "tier": "std",
+      "risk": "normal",
+      "owns": [
+        "apps/web/src/stores/projectStore.ts",
+        "apps/web/src/hooks/useSourceJump.ts"
+      ],
+      "reads": [],
+      "decisions": [
+        "D-039",
+        "D-042"
+      ],
+      "depends_on": [
+        "V-2"
+      ],
+      "acceptance": "pnpm --filter @typst-editor/web type-check && pnpm --filter @typst-editor/web lint && pnpm --filter @typst-editor/web test && bash $HEAVY pnpm --filter @typst-editor/web build",
+      "spec": "SEE specs/S-3.md"
+    },
+    {
+      "id": "V-5",
+      "title": "EditorPanel-level tests",
+      "kind": "check",
+      "tier": "std",
+      "risk": "normal",
+      "owns": [
+        "apps/web/src/components/Editor/EditorPanel.test.ts"
+      ],
+      "reads": [],
+      "decisions": [
+        "D-036",
+        "D-037",
+        "D-038",
+        "D-042"
+      ],
+      "depends_on": [],
+      "acceptance": "file runs; web type-check && lint",
+      "spec": "SEE specs/V-5.md"
+    },
+    {
+      "id": "V-6",
+      "title": "Race tests: latest open wins",
+      "kind": "check",
+      "tier": "std",
+      "risk": "normal",
+      "owns": [
+        "apps/web/src/stores/projectStore.openSeq.test.ts",
+        "apps/web/src/hooks/useSourceJump.race.test.ts"
+      ],
+      "reads": [],
+      "decisions": [
+        "D-042"
+      ],
+      "depends_on": [],
+      "acceptance": "bite vs current; web lint",
+      "spec": "SEE specs/V-6.md"
     }
   ]
 }
