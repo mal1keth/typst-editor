@@ -175,7 +175,8 @@ async fn r3_x1_a_replaced_ack_never_overtakes_what_was_queued_before_it() {
     let want: Vec<(String, Option<u64>)> = vec![
         ("sync".into(), None),
         ("update".into(), None),
-        ("saved".into(), Some(1)),
+        // SWARM-PATCH(R4-H1): the post-save `saved` is an ack now (D-096): it coalesces with the
+        // newer one, which still goes after everything queued before it.
         ("saved".into(), Some(2)),
     ];
     assert_eq!(kinds, want);

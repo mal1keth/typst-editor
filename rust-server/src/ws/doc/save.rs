@@ -201,7 +201,7 @@ impl Actor {
         for i in 0..self.conns.len() {
             let seq = acked.iter().find(|(k, _)| *k == self.conns[i].seq_key).map(|(_, v)| *v);
             let msg = proto::saved_msg(&self.lineage, self.disk_hash.as_deref(), seq);
-            self.send(i, &Arc::from(msg));
+            self.send_ack(i, Arc::from(msg));
         }
         // A restore while this save ran recorded the unsaved text itself (record_restore).
         if f.epoch == self.epoch {

@@ -55,6 +55,9 @@ pub struct FrameParts {
     pub wait_ms: f64,
     /// The frame carried no new content after reduction (a repeated state).
     pub nothing_new: bool,
+    /// D-119.2: the frame is expensive (its prediction was above `large_frame_ms`, D-093.2): while the
+    /// process bucket is in debt, keys that sent an expensive frame in the spend window are shed first.
+    pub expensive: bool,
 }
 
 impl FrameParts {
@@ -200,6 +203,14 @@ pub(crate) fn shed_key(identity: &str) -> String {
     parent(identity).unwrap_or_else(|| identity.to_string())
 }
 
+/// D-119.2: a gate-only frame (no update applied) charged over this many ms is expensive.
+const GATE_EXPENSIVE_MS: f64 = 25.0;
+
+/// D-119.2: whether a gate-only frame charged `ms` is expensive.
+pub fn gate_is_expensive(ms: f64) -> bool {
+    ms > GATE_EXPENSIVE_MS
+}
+
 /// D-094: a read socket's identity (`read:user:<id>` or `read:link:<id>`).
 fn is_reader(identity: &str) -> bool {
     identity.starts_with("read:")
@@ -221,6 +232,9 @@ struct State {
     spends: HashMap<Arc<str>, KeySpend>,
     /// D-106: (total µs, shed key) for every key in `spends`; `last()` is the heaviest.
     spend_order: BTreeSet<(u64, Arc<str>)>,
+    /// D-119.2: (total µs, shed key) for every key in `spends` with expensive spend in the window;
+    /// `last()` is the heaviest expensive sender, shed first.
+    expensive_order: BTreeSet<(u64, Arc<str>)>,
     /// D-106: every spend slot as (slot start, shed key), in time order; drained lazily as slots
     /// leave the window.
     spend_expiry: VecDeque<(f64, Arc<str>)>,
@@ -244,8 +258,10 @@ struct State {
 #[derive(Debug, Default)]
 struct KeySpend {
     total: u64,
-    /// (slot start, µs), oldest first; each has one entry in `State::spend_expiry`.
-    slots: VecDeque<(f64, u64)>,
+    /// D-119.2: the part of `total` spent by expensive frames.
+    expensive: u64,
+    /// (slot start, µs, expensive µs), oldest first; each has one entry in `State::spend_expiry`.
+    slots: VecDeque<(f64, u64, u64)>,
 }
 
 /// D-106: charges arrive as f64 ms; spend is kept in integer µs (no float drift).
@@ -292,8 +308,11 @@ impl State {
     /// AB:125-130.
     fn charge_process(&mut self, ms: f64, now: f64) {
         let at = self.process.at.unwrap_or(now);
-        self.process.level =
-            self.p.process_capacity.min(self.process.level + (now - at) * self.p.process_refill / 1000.0) - ms;
+        // D-119.2: floored at -capacity, so deep debt clears within about capacity × 2 / refill. A
+        // zero capacity (a test setting: every charge sheds) has no floor, or it could never be in debt.
+        let cap = self.p.process_capacity;
+        let level = cap.min(self.process.level + (now - at) * self.p.process_refill / 1000.0) - ms;
+        self.process.level = if cap > 0.0 { level.max(-cap) } else { level };
         self.process.at = Some(now);
         // PERF-1: the level after each charge, for measurements (`RUST_LOG=yjs_budget=debug`).
         tracing::debug!(target: "yjs_budget", "process budget {:.0} ms of {:.0} after {ms:.1} ms", self.process.level, self.p.process_capacity);
@@ -312,8 +331,11 @@ impl State {
     /// AB:137-141, coalesced (N9, D-083.5): a charge within `SPEND_SLOT_MS` of the newest slot's
     /// start adds to it, so an identity holds at most window / slot + 1 records. D-106: the key's
     /// total and its place in `spend_order` move with it; a new slot joins `spend_expiry`.
-    fn note_spend(&mut self, identity: &str, ms: f64, now: f64) {
+    /// D-119.2: an `expensive` charge also counts in the key's expensive spend, which puts the key
+    /// in `expensive_order`.
+    fn note_spend(&mut self, identity: &str, ms: f64, expensive: bool, now: f64) {
         let us = to_us(ms);
+        let exp_us = if expensive { us } else { 0 };
         let key = shed_key(identity);
         let key: Arc<str> = match self.spends.get_key_value(key.as_str()) {
             Some((k, _)) => k.clone(),
@@ -323,14 +345,24 @@ impl State {
         if !e.slots.is_empty() {
             self.spend_order.remove(&(e.total, key.clone()));
         }
+        if e.expensive > 0 {
+            self.expensive_order.remove(&(e.total, key.clone()));
+        }
         match e.slots.back_mut() {
-            Some(slot) if now - slot.0 < SPEND_SLOT_MS => slot.1 += us,
+            Some(slot) if now - slot.0 < SPEND_SLOT_MS => {
+                slot.1 += us;
+                slot.2 += exp_us;
+            }
             _ => {
-                e.slots.push_back((now, us));
+                e.slots.push_back((now, us, exp_us));
                 self.spend_expiry.push_back((now, key.clone()));
             }
         }
         e.total += us;
+        e.expensive += exp_us;
+        if e.expensive > 0 {
+            self.expensive_order.insert((e.total, key.clone()));
+        }
         self.spend_order.insert((e.total, key));
     }
 
@@ -346,12 +378,19 @@ impl State {
             }
             let Some(e) = self.spends.get_mut(&key) else { continue };
             self.spend_order.remove(&(e.total, key.clone()));
-            if let Some((_, us)) = e.slots.pop_front() {
+            if e.expensive > 0 {
+                self.expensive_order.remove(&(e.total, key.clone()));
+            }
+            if let Some((_, us, exp_us)) = e.slots.pop_front() {
                 e.total -= us;
+                e.expensive -= exp_us;
             }
             if e.slots.is_empty() {
                 self.spends.remove(&key);
             } else {
+                if e.expensive > 0 {
+                    self.expensive_order.insert((e.total, key.clone()));
+                }
                 self.spend_order.insert((e.total, key));
             }
         }
@@ -366,18 +405,28 @@ impl State {
 
     /// AB:159-167, comparing [shed_key]s (D-097, X5): a write link is shed as its minter. D-106: my
     /// spend is positive and at least the heaviest's (`spend_order.last()`); ties shed every tied key.
+    /// D-119.2: while any key has expensive spend in the window, only those keys are compared
+    /// (`expensive_order.last()`), so a key that sent only cheap frames is not shed.
     fn overloaded_for(&mut self, identity: &str, now: f64) -> bool {
         if self.process_level(now) >= 0.0 {
             return false;
         }
         self.drain_spends(now);
         let key = shed_key(identity);
-        let Some(mine) = self.spends.get(key.as_str()).map(|e| e.total) else { return false };
+        let Some((mine, my_expensive)) = self.spends.get(key.as_str()).map(|e| (e.total, e.expensive)) else {
+            return false;
+        };
         #[cfg(test)]
         {
             self.visits += 1;
         }
-        mine > 0 && self.spend_order.last().is_some_and(|(max, _)| mine >= *max)
+        if mine == 0 {
+            return false;
+        }
+        match self.expensive_order.last() {
+            Some((max, _)) => my_expensive > 0 && mine >= *max,
+            None => self.spend_order.last().is_some_and(|(max, _)| mine >= *max),
+        }
     }
 
     /// D-094: the reader pool's capacity and refill per second.
@@ -542,6 +591,7 @@ impl Budgets {
             process: ProcessBucket { level: p.process_capacity, at: None },
             spends: HashMap::new(),
             spend_order: BTreeSet::new(),
+            expensive_order: BTreeSet::new(),
             spend_expiry: VecDeque::new(),
             kills: HashMap::new(),
             cooldowns: HashMap::new(),
@@ -649,12 +699,18 @@ impl Budgets {
         }
     }
 
-    /// Charge measured actor-thread milliseconds (AB:210-229 `chargeApplyTime`).
+    /// Charge measured actor-thread milliseconds (AB:210-229 `chargeApplyTime`), as a cheap frame.
     pub fn charge(&self, sid: &str, identity: &str, ms: f64) -> Result<(), BudgetRefusal> {
+        self.charge_marked(sid, identity, ms, false)
+    }
+
+    /// [Budgets::charge], recording whether the frame was expensive (D-119.2; for a gate-only
+    /// frame, [gate_is_expensive]).
+    pub fn charge_marked(&self, sid: &str, identity: &str, ms: f64, expensive: bool) -> Result<(), BudgetRefusal> {
         if is_reader(identity) {
             return self.charge_reader(Some(sid), identity, ms);
         }
-        self.charge_split(sid, identity, ms, ms)
+        self.charge_parts(sid, identity, ms, ms, ms, expensive)
     }
 
     /// Charge one v2 update frame (D-068.3): the session and identity budgets, and the identity's
@@ -663,14 +719,18 @@ impl Budgets {
     /// parse, scan and the wait for an apply slot included.
     pub fn charge_frame(&self, sid: &str, identity: &str, parts: &FrameParts, mode: V2Charge) -> Result<(), BudgetRefusal> {
         let own = parts.session_ms(mode);
-        self.charge_parts(sid, identity, own, parts.full_ms(), own)
+        self.charge_parts(sid, identity, own, parts.full_ms(), own, parts.expensive)
     }
 
-    fn charge_split(&self, sid: &str, identity: &str, ms: f64, process_ms: f64) -> Result<(), BudgetRefusal> {
-        self.charge_parts(sid, identity, ms, process_ms, process_ms)
-    }
-
-    fn charge_parts(&self, sid: &str, identity: &str, ms: f64, process_ms: f64, spent_ms: f64) -> Result<(), BudgetRefusal> {
+    fn charge_parts(
+        &self,
+        sid: &str,
+        identity: &str,
+        ms: f64,
+        process_ms: f64,
+        spent_ms: f64,
+        expensive: bool,
+    ) -> Result<(), BudgetRefusal> {
         let now = (self.clock)();
         let mut st = self.lock();
         st.sweep(now);
@@ -678,7 +738,7 @@ impl Budgets {
         let s_over = spend(&mut st.sessions, sid, p.session_capacity, p.session_refill, ms, now);
         let i_over = st.spend_identity(identity, ms, now);
         st.charge_process(process_ms, now);
-        st.note_spend(identity, spent_ms, now);
+        st.note_spend(identity, spent_ms, expensive, now);
         if s_over || i_over {
             tracing::debug!(target: "yjs_budget", "charge of {ms:.1} ms took {identity} below zero (session {s_over}, identity {i_over})");
         }
@@ -705,7 +765,7 @@ impl Budgets {
         st.charge_process(ms, now);
         let Some(identity) = identity else { return };
         st.spend_identity(identity, ms, now);
-        st.note_spend(identity, ms, now);
+        st.note_spend(identity, ms, false, now);
     }
 
     /// A frame of this session got its apply process killed (AB:185-195 `noteKill`): the first kill in the
@@ -1025,7 +1085,7 @@ mod tests {
             l.process_refill_ms = 0.0;
         });
         // A cheap frame (2 ms of its own) that waited 900 ms behind an attacker's job, in either mode.
-        let waited = FrameParts { parse_ms: 0.5, scan_ms: 0.5, rest_ms: 1.0, wait_ms: 900.0, nothing_new: false };
+        let waited = FrameParts { parse_ms: 0.5, scan_ms: 0.5, rest_ms: 1.0, wait_ms: 900.0, nothing_new: false, expensive: false };
         assert_eq!((waited.own_ms(), waited.full_ms()), (2.0, 902.0));
         assert_eq!((waited.session_ms(V2Charge::Reduced), waited.session_ms(V2Charge::Full)), (1.0, 2.0));
         for mode in [V2Charge::Reduced, V2Charge::Full] {
@@ -1091,6 +1151,90 @@ mod tests {
         let _ = b.charge_frame("a", "attacker", &FrameParts { parse_ms: 40.0, rest_ms: 330.0, ..Default::default() }, V2Charge::Reduced);
         assert!(b.overloaded_for("attacker"));
         assert!(!b.overloaded_for("honest"), "160 frames × 2 ms of own apply < 330 ms");
+    }
+
+    // D-119.2 (a): with the process bucket in debt, the heaviest key that sent only cheap frames is not
+    // shed while a key that sent an expensive frame (predicted above large_frame_ms, or a gate-only
+    // frame charged over 25 ms) has spend in the window; the expensive sender is shed.
+    #[test]
+    fn d119_expensive_senders_are_shed_first() {
+        for gate in [false, true] {
+            let (t, b) = make(|l| {
+                l.process_capacity_ms = 1_000.0;
+                l.process_refill_ms = 0.0;
+            });
+            // An honest account in 4 tabs: 400 cheap frames, 3 ms of own apply each (1,200 ms).
+            for _ in 0..100 {
+                for tab in ["t1", "t2", "t3", "t4"] {
+                    let k = FrameParts { rest_ms: 3.0, ..Default::default() };
+                    let _ = b.charge_frame(tab, "user:honest", &k, V2Charge::Reduced);
+                }
+                advance(&t, 20);
+            }
+            // The attacker's one expensive frame: 300 ms, a quarter of the honest spend.
+            if gate {
+                let _ = b.charge_marked("a", "user:attacker", 300.0, gate_is_expensive(300.0));
+            } else {
+                let big = FrameParts { rest_ms: 300.0, expensive: true, ..Default::default() };
+                let _ = b.charge_frame("a", "user:attacker", &big, V2Charge::Reduced);
+            }
+            assert!(b.overloaded_for("user:attacker"), "gate {gate}: the expensive sender is shed");
+            assert!(!b.overloaded_for("user:honest"), "gate {gate}: the heaviest cheap sender is not");
+            assert_eq!(b.admit_frame("t1", "user:honest"), Ok(()));
+            assert_eq!(b.admit_frame("a", "user:attacker"), Err(BudgetRefusal::SlowDown));
+            // Once the expensive frame leaves the spend window, the heaviest overall is shed again.
+            advance(&t, 10_000);
+            let _ = b.charge_frame("t1", "user:honest", &FrameParts { rest_ms: 3.0, ..Default::default() }, V2Charge::Reduced);
+            let _ = b.charge_frame("a", "user:attacker", &FrameParts { rest_ms: 1.0, ..Default::default() }, V2Charge::Reduced);
+            b.charge_rebuild(None, 5_000.0);
+            assert!(b.overloaded_for("user:honest"), "gate {gate}: no expensive sender left");
+            assert!(!b.overloaded_for("user:attacker"));
+        }
+        // A gate-only frame is expensive only when charged over 25 ms.
+        assert!(!gate_is_expensive(25.0) && gate_is_expensive(25.001));
+    }
+
+    // D-119.2 (b): with no expensive sender in the window, the heaviest overall is shed, as before.
+    #[test]
+    fn d119_without_expensive_senders_the_heaviest_is_shed() {
+        let (_t, b) = make(|l| {
+            l.process_capacity_ms = 100.0;
+            l.process_refill_ms = 0.0;
+        });
+        let _ = b.charge_frame("h", "user:heavy", &FrameParts { rest_ms: 80.0, ..Default::default() }, V2Charge::Reduced);
+        let _ = b.charge_marked("l", "user:light", 25.0, gate_is_expensive(25.0));
+        assert!(b.overloaded_for("user:heavy"));
+        assert!(!b.overloaded_for("user:light"));
+        // Of several expensive senders the heaviest (by total spend) is shed; ties shed every tied key.
+        let _ = b.charge_frame("x", "user:x", &FrameParts { rest_ms: 30.0, expensive: true, ..Default::default() }, V2Charge::Reduced);
+        let _ = b.charge_frame("y", "user:y", &FrameParts { rest_ms: 40.0, expensive: true, ..Default::default() }, V2Charge::Reduced);
+        assert!(b.overloaded_for("user:y"));
+        assert!(!b.overloaded_for("user:x"));
+        assert!(!b.overloaded_for("user:heavy"));
+        let _ = b.charge_frame("x", "user:x", &FrameParts { rest_ms: 10.0, ..Default::default() }, V2Charge::Reduced);
+        assert!(b.overloaded_for("user:y") && b.overloaded_for("user:x"));
+    }
+
+    // D-119.2 (c): the process bucket is floored at -capacity, so deep debt clears within about
+    // capacity × 2 / refill.
+    #[test]
+    fn d119_process_level_never_goes_below_minus_capacity() {
+        let (t, b) = make(|l| {
+            l.process_capacity_ms = 4_000.0;
+            l.process_refill_ms = 1_400.0;
+        });
+        for _ in 0..50 {
+            let _ = b.charge_frame("a", "user:attacker", &FrameParts { rest_ms: 2_000.0, ..Default::default() }, V2Charge::Reduced);
+            let now = t.load(Ordering::SeqCst) as f64;
+            let level = b.lock().process_level(now);
+            assert!(level >= -4_000.0, "{level}");
+            advance(&t, 10);
+        }
+        let now = t.load(Ordering::SeqCst) as f64;
+        assert!(b.lock().process_level(now) < -3_000.0);
+        // 2 × 4,000 / 1,400 ≈ 5.7 s later the debt has cleared.
+        advance(&t, 5_800);
+        assert!(!b.overloaded_for("user:attacker"));
     }
 
     // tb:388 and AB:111-122: idle buckets are dropped by the sweep.
@@ -1379,33 +1523,39 @@ mod tests {
         assert_eq!(b.state.lock().unwrap().awareness.len(), 1, "idle buckets are swept");
     }
 
-    /// The spend records and O(n) `overloaded_for` before D-106, verbatim (f64 ms per slot, every
-    /// identity scanned): the oracle for the index.
+    /// The spend records and O(n) `overloaded_for` before D-106 (f64 ms per slot, every identity
+    /// scanned), with D-119.2's rule added: the oracle for the index. Each slot also holds its
+    /// expensive ms; while any key has expensive spend in the window, only those keys are compared.
     struct OldSpends {
-        spends: HashMap<String, VecDeque<(f64, f64)>>,
+        spends: HashMap<String, VecDeque<(f64, f64, f64)>>,
         window: f64,
     }
 
     impl OldSpends {
-        fn note_spend(&mut self, identity: &str, ms: f64, now: f64) {
+        fn note_spend(&mut self, identity: &str, ms: f64, expensive: bool, now: f64) {
+            let exp = if expensive { ms } else { 0.0 };
             let list = self.spends.entry(shed_key(identity)).or_default();
             match list.back_mut() {
-                Some(slot) if now - slot.0 < SPEND_SLOT_MS => slot.1 += ms,
-                _ => list.push_back((now, ms)),
+                Some(slot) if now - slot.0 < SPEND_SLOT_MS => {
+                    slot.1 += ms;
+                    slot.2 += exp;
+                }
+                _ => list.push_back((now, ms, exp)),
             }
         }
 
-        fn recent_spend(&mut self, identity: &str, now: f64) -> f64 {
-            let Some(list) = self.spends.get_mut(identity) else { return 0.0 };
+        /// (total, expensive) ms within the window.
+        fn recent_spend(&mut self, identity: &str, now: f64) -> (f64, f64) {
+            let Some(list) = self.spends.get_mut(identity) else { return (0.0, 0.0) };
             let w = self.window;
-            while list.front().is_some_and(|(t, _)| now - t >= w) {
+            while list.front().is_some_and(|(t, _, _)| now - t >= w) {
                 list.pop_front();
             }
             if list.is_empty() {
                 self.spends.remove(identity);
-                return 0.0;
+                return (0.0, 0.0);
             }
-            list.iter().map(|(_, ms)| ms).sum()
+            list.iter().fold((0.0, 0.0), |(a, b), (_, ms, exp)| (a + ms, b + exp))
         }
 
         fn overloaded_for(&mut self, process_level: f64, identity: &str, now: f64) -> bool {
@@ -1413,17 +1563,27 @@ mod tests {
                 return false;
             }
             let key = shed_key(identity);
-            let mine = self.recent_spend(&key, now);
+            let (mine, my_exp) = self.recent_spend(&key, now);
             if mine <= 0.0 {
                 return false;
             }
             let others: Vec<String> = self.spends.keys().filter(|k| **k != key).cloned().collect();
+            let mut any_expensive = my_exp > 0.0;
+            let mut heavier_expensive = false;
+            let mut heavier = false;
             for other in others {
-                if self.recent_spend(&other, now) > mine {
-                    return false;
+                let (theirs, their_exp) = self.recent_spend(&other, now);
+                if their_exp > 0.0 {
+                    any_expensive = true;
+                    heavier_expensive |= theirs > mine;
                 }
+                heavier |= theirs > mine;
             }
-            true
+            if any_expensive {
+                my_exp > 0.0 && !heavier_expensive
+            } else {
+                !heavier
+            }
         }
     }
 
@@ -1451,16 +1611,31 @@ mod tests {
                 let id = ids[rng.random_range(0..ids.len())];
                 let ms = rng.random_range(0..2_400u32) as f64 * 0.125;
                 match rng.random_range(0..10u32) {
-                    0..=3 => {
+                    0..=1 => {
                         let _ = b.charge(&format!("s{step}"), id, ms);
                         if !is_reader(id) {
-                            old.note_spend(id, ms, now);
+                            old.note_spend(id, ms, false, now);
                         }
                     }
+                    // D-119.2: gate-only frames (expensive over 25 ms) and update frames, some expensive.
+                    2 => {
+                        let _ = b.charge_marked(&format!("s{step}"), id, ms, gate_is_expensive(ms));
+                        if !is_reader(id) {
+                            old.note_spend(id, ms, gate_is_expensive(ms), now);
+                        }
+                    }
+                    // (Readers never send update frames: their frames are dropped unparsed.)
+                    3 if !is_reader(id) => {
+                        let expensive = rng.random_range(0..4u32) == 0;
+                        let parts = FrameParts { rest_ms: ms, expensive, ..Default::default() };
+                        let _ = b.charge_frame(&format!("s{step}"), id, &parts, V2Charge::Reduced);
+                        old.note_spend(id, ms, expensive, now);
+                    }
+                    3 => {}
                     4 => {
                         b.charge_rebuild(Some(id), ms);
                         if !is_reader(id) {
-                            old.note_spend(id, ms, now);
+                            old.note_spend(id, ms, false, now);
                         }
                     }
                     5 => b.charge_rebuild(None, ms),

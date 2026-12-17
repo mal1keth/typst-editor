@@ -790,3 +790,5 @@ mod rf2_budget;
 mod r3_save;
 // R3-C1: X1 (D-096) and D-108.1.
 mod r3_frames;
+// SWARM-PATCH(R4-H1): registers the leaf's new test module.
+mod r4_h1;

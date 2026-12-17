@@ -21,7 +21,7 @@ use yrs::updates::decoder::Decode;
 use yrs::updates::encoder::Encode;
 use yrs::{ReadTxn, Transact, Update};
 
-use super::super::budget::{BudgetRefusal, FrameParts};
+use super::super::budget::{gate_is_expensive, BudgetRefusal, FrameParts};
 use super::super::limits::predicted_apply_ms;
 use super::super::ceilings::{classify, Growth};
 use super::super::mirror::Proof;
@@ -77,7 +77,8 @@ pub(super) fn frame_parts(parse_ms: f64, total_ms: f64, m: &Measured) -> FramePa
     let (scan_ms, rebuild_ms) = (ms(m.scan), ms(m.rebuild));
     let rest = (total_ms - scan_ms - rebuild_ms).max(0.0);
     let wait_ms = ms(m.wait).min(rest);
-    FrameParts { parse_ms, scan_ms, rest_ms: rest - wait_ms, wait_ms, nothing_new: m.nothing_new }
+    // D-119.2: a frame predicted above large_frame_ms (D-093.2) is expensive in the spend record.
+    FrameParts { parse_ms, scan_ms, rest_ms: rest - wait_ms, wait_ms, nothing_new: m.nothing_new, expensive: m.large }
 }
 
 /// D-083 / D-096: an update frame is charged at least `MIN_GATE_CHARGE` (a Verdict::Nothing frame
@@ -143,8 +144,9 @@ impl Actor {
     /// session, identity and the process; a refusal closes it (a no-op if it is closed already).
     fn charge_gate(&mut self, i: usize, took: Duration) {
         let c = &self.conns[i];
-        let took = took.max(MIN_GATE_CHARGE);
-        if let Err(r) = self.env.budgets.charge(&c.seq_key, &c.identity, took.as_secs_f64() * 1000.0) {
+        let ms = took.max(MIN_GATE_CHARGE).as_secs_f64() * 1000.0;
+        // D-119.2: a gate-only frame charged over 25 ms is expensive.
+        if let Err(r) = self.env.budgets.charge_marked(&c.seq_key, &c.identity, ms, gate_is_expensive(ms)) {
             if !self.conns[i].closed {
                 self.budget_close(i, r);
             }
@@ -491,7 +493,7 @@ impl Actor {
     /// C7's ack (D-096, X1) under S1/S2's rule, as `send_checked`: a socket with more than
     /// `sync_buffer_bytes` queued is closed 1013 instead. Sent as `Out::Saved`, which the writer
     /// coalesces: at most one waits, the latest seq.
-    fn send_ack(&mut self, i: usize, msg: Arc<str>) {
+    pub(super) fn send_ack(&mut self, i: usize, msg: Arc<str>) {
         let c = &self.conns[i];
         if c.closed {
             return;

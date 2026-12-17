@@ -33,7 +33,7 @@
 // unload), with enough idle honest documents there that the attackers' documents all go to process 1. One more typist
 // is placed on process 1 on purpose: its round trips are reported, not bounded (a frame there waits behind the
 // attackers' applies, and behind a kill of up to D-082's 600 ms if one ever comes).
-import { execFileSync, spawn, type ChildProcess } from "node:child_process";
+import { execFileSync, fork, spawn, type ChildProcess } from "node:child_process";
 import { appendFileSync, chmodSync, existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { loadavg, tmpdir } from "node:os";
 import { join } from "node:path";
@@ -326,14 +326,212 @@ interface Attempt {
   ms: number;
 }
 
+// D-119.3: the attack and flood clients run in a child process (plain CommonJS, written to the scratch directory and
+// forked), so the honest typists' round trips are not measured on an event loop busy building, sending and parsing
+// their frames. The child asks this process for each fresh project (one database writer), reports each attempt with
+// its wall-clock time (performance.timeOrigin + performance.now(), converted back here), and on "stop" ends its loops
+// and sends what it counted.
+const CHILD_SOURCE = String.raw`"use strict";
+const { createRequire } = require("node:module");
+const fs = require("node:fs");
+const WebSocket = createRequire(process.env.LATENCY_PARITY_DIR + "/package.json")("ws");
+const cfg = JSON.parse(process.env.LATENCY_CHILD);
+const SLOW_DOWN = ${JSON.stringify(SLOW_DOWN)};
+let running = true;
+let sid = 0;
+let req = 0;
+const pending = new Map();
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const wall = () => performance.timeOrigin + performance.now();
+process.on("message", (m) => {
+  if (m.type === "project") {
+    pending.get(m.req)(m.projectId);
+    pending.delete(m.req);
+  } else if (m.type === "stop") running = false;
+});
+const project = (identity) =>
+  new Promise((resolve) => {
+    pending.set(++req, resolve);
+    process.send({ type: "project", req, identity });
+  });
+function open(projectId, file, cookie, tag) {
+  const session = "tab-" + tag + "-c" + String(++sid).padStart(6, "0");
+  const url = cfg.wsBase + "/ws/yjs/" + projectId + "/" + encodeURIComponent(file) + "?v=2&session=" + encodeURIComponent(session);
+  const ws = new WebSocket(url, { headers: { Cookie: cookie } });
+  const c = { ws, messages: [], waiters: new Set(), closeInfo: null };
+  const wake = () => {
+    for (const w of [...c.waiters]) w();
+  };
+  c.closed = new Promise((resolve) => {
+    const done = (info) => {
+      if (c.closeInfo) return;
+      c.closeInfo = info;
+      resolve(info);
+      wake();
+    };
+    ws.on("close", (code, reason) => done({ code, reason: reason.toString("utf-8") }));
+    ws.on("unexpected-response", (_q, res) => {
+      res.resume();
+      done({ code: 1006, reason: "HTTP " + res.statusCode });
+    });
+    ws.on("error", (err) => done({ code: 1006, reason: String(err.message) }));
+  });
+  ws.on("message", (data) => {
+    try {
+      c.messages.push(JSON.parse(Buffer.isBuffer(data) ? data.toString("utf-8") : Buffer.concat(data).toString("utf-8")));
+    } catch {}
+    wake();
+  });
+  return c;
+}
+// Resolves when pred() holds (true) or after ms (false); re-checked on every message and on the close.
+function until(c, pred, ms) {
+  return new Promise((resolve) => {
+    if (pred()) return resolve(true);
+    const check = () => pred() && finish(true);
+    const timer = setTimeout(() => finish(false), ms);
+    function finish(v) {
+      clearTimeout(timer);
+      c.waiters.delete(check);
+      resolve(v);
+    }
+    c.waiters.add(check);
+  });
+}
+const has = (c, type) => c.messages.some((m) => m.type === type);
+const savedUpTo = (c, seq) => c.messages.some((m) => m.type === "saved" && (m.seq ?? 0) >= seq);
+
+async function attackLoop(id, base, frame, attempts) {
+  while (running) {
+    const projectId = await project(id.i);
+    const c = open(projectId, "main.typ", id.cookie, "atk" + id.i);
+    const t = performance.now();
+    const tw = wall();
+    await until(c, () => has(c, "sync") || c.closeInfo !== null, 60000);
+    if (!has(c, "sync") && c.closeInfo !== null) {
+      attempts.push({ t: tw, identity: id.i, kind: "connect refused", code: c.closeInfo.code, reason: c.closeInfo.reason, ms: performance.now() - t });
+      await sleep(250);
+      continue;
+    }
+    c.ws.send(base);
+    await until(c, () => savedUpTo(c, 1) || c.closeInfo !== null, 60000);
+    if (!savedUpTo(c, 1) && c.closeInfo !== null) {
+      attempts.push({ t: tw, identity: id.i, kind: "seed refused", code: c.closeInfo.code, reason: c.closeInfo.reason, ms: performance.now() - t });
+      continue;
+    }
+    const t0 = performance.now();
+    const t0wall = wall();
+    c.ws.send(frame);
+    const answered = await until(c, () => savedUpTo(c, 2) || c.closeInfo !== null, 60000);
+    const end = savedUpTo(c, 2) ? { code: 0, reason: "applied" } : answered ? c.closeInfo : { code: 0, reason: "no answer" };
+    const ms = performance.now() - t0;
+    const kind =
+      end.reason === "applied"
+        ? "applied"
+        : end.reason === "Document reset; reconnect" || end.reason === "Update too costly to apply; reconnect"
+          ? "killed"
+          : end.reason === SLOW_DOWN
+            ? "frame refused"
+            : end.reason === "Server busy; reconnect"
+              ? "busy"
+              : "other";
+    attempts.push({ t: t0wall, identity: id.i, kind, code: end.code, reason: end.reason, ms });
+    c.ws.terminate();
+  }
+}
+
+const FLOOD_FRAME = '{"type":"x","data":[' + "1,".repeat((8 * 1024 * 1024 - 64) / 2 - 1) + "1]}";
+const flood = { sentMiB: 0, closes: new Map() };
+async function floodLoop(id) {
+  while (running) {
+    const c = open(id.projectId, "f.typ", id.cookie, "flood" + id.i);
+    await until(c, () => has(c, "sync") || c.closeInfo !== null, 60000);
+    const ok = has(c, "sync") && c.closeInfo === null;
+    while (ok && running && c.ws.readyState === 1) {
+      if (c.ws.bufferedAmount < 32 * 1024 * 1024) {
+        c.ws.send(FLOOD_FRAME);
+        flood.sentMiB += 8;
+      }
+      await sleep(5);
+    }
+    const end = await Promise.race([c.closed, sleep(50).then(() => ({ code: 0, reason: "open at stop" }))]);
+    const key = end.code + " " + end.reason;
+    flood.closes.set(key, (flood.closes.get(key) ?? 0) + 1);
+    c.ws.terminate();
+    if (running) await sleep(250);
+  }
+}
+
+(async () => {
+  const attempts = [];
+  let loops;
+  if (cfg.role === "attack") {
+    const base = fs.readFileSync(cfg.baseFile, "utf-8");
+    const frame = fs.readFileSync(cfg.frameFile, "utf-8");
+    loops = cfg.ids.map((id) => attackLoop(id, base, frame, attempts));
+  } else {
+    loops = cfg.ids.map((id) => floodLoop(id));
+  }
+  process.send({ type: "ready" });
+  await Promise.all(loops);
+  process.send({ type: "done", attempts, sentMiB: flood.sentMiB, closes: [...flood.closes] }, () => process.exit(0));
+})();
+`;
+
+interface Clients {
+  child: ChildProcess;
+  done: Promise<ChildDone>;
+  exited: Promise<void>;
+}
+
+interface ChildDone {
+  type: "done";
+  attempts: Attempt[];
+  sentMiB: number;
+  closes: [string, number][];
+}
+
+/** Forks the client child (D-119.3) for `role`; `onProject` answers its requests for a fresh project. */
+async function forkClients(
+  role: "attack" | "flood",
+  wsBase: string,
+  extra: Record<string, unknown>,
+  onProject: (identity: number) => string,
+): Promise<Clients> {
+  const file = join(scratch, "latency-clients.cjs");
+  if (!existsSync(file)) writeFileSync(file, CHILD_SOURCE);
+  const child = fork(file, [], {
+    execArgv: [],
+    env: { ...process.env, LATENCY_PARITY_DIR: join(REPO_ROOT, "tests/parity"), LATENCY_CHILD: JSON.stringify({ role, wsBase, ...extra }) },
+    stdio: ["ignore", "inherit", "inherit", "ipc"],
+  });
+  children.push(child);
+  let ready!: () => void;
+  const isReady = new Promise<void>((r) => (ready = r));
+  const done = new Promise<ChildDone>((resolve, reject) => {
+    child.on("message", (raw) => {
+      const m = raw as { type: string; req?: number; identity?: number };
+      if (m.type === "ready") ready();
+      else if (m.type === "project") child.send({ type: "project", req: m.req, projectId: onProject(m.identity ?? 0) });
+      else if (m.type === "done") resolve(m as ChildDone);
+    });
+    child.on("exit", (code) => reject(new Error(`the ${role} client process exited (${code}) before reporting`)));
+  });
+  done.catch(() => {});
+  const exited = new Promise<void>((r) => child.once("exit", () => r()));
+  await Promise.race([isReady, done]);
+  return { child, done, exited };
+}
+
 /**
  * Attackers: `identities` accounts, each in a loop until `stop()`: a fresh project, the shape's base installed, then
- * mergePairs(150k) (see the header: the costliest admitted frame). A refused connect is retried after 250 ms.
+ * mergePairs(150k) (see the header: the costliest admitted frame). A refused connect is retried after 250 ms. The
+ * clients run in a child process (D-119.3); `attempts` holds what it reported, after `stop()`, with `t` on this
+ * process's performance.now() clock.
  */
 class Attack {
-  readonly attempts: Attempt[] = [];
-  private running = true;
-  private loops: Promise<void>[] = [];
+  attempts: Attempt[] = [];
+  private client: Clients | undefined;
   private readonly shape = mergePairs(150_000);
   private readonly base = Y.encodeStateAsUpdate(this.shape.base);
 
@@ -349,68 +547,36 @@ class Attack {
         return { i, user, cookie: await authCookie(user) };
       }),
     );
-    this.loops = ids.map((id) => this.loop(id));
-  }
-
-  private async loop(id: { i: number; user: string; cookie: string }): Promise<void> {
-    while (this.running) {
-      const projectId = createProject(this.w.server, this.w.db, id.user, { "main.typ": "" });
-      const c = open(this.w, projectId, id.cookie, `atk${id.i}`, "main.typ");
-      const t = performance.now();
-      const first = await Promise.race([c.next("sync", { ms: 60_000 }).then(() => null, () => null), c.closed]);
-      if (first !== null) {
-        this.attempts.push({ t, identity: id.i, kind: "connect refused", code: first.code, reason: first.reason, ms: performance.now() - t });
-        await sleep(250);
-        continue;
-      }
-      c.sendRaw(updateFrame(this.base, { seq: 1 }));
-      const seeded = await Promise.race([until(() => savedUpTo(c, 1), "seed", 60_000).then(() => null, () => null), c.closed]);
-      if (seeded !== null) {
-        this.attempts.push({ t, identity: id.i, kind: "seed refused", code: seeded.code, reason: seeded.reason, ms: performance.now() - t });
-        continue;
-      }
-      const t0 = performance.now();
-      c.sendRaw(updateFrame(this.shape.updates[0], { seq: 2 }));
-      const end = await Promise.race([
-        c.closed,
-        until(() => savedUpTo(c, 2), "attack saved", 60_000).then(
-          () => ({ code: 0, reason: "applied" }),
-          () => ({ code: 0, reason: "no answer" }),
-        ),
-      ]);
-      const ms = performance.now() - t0;
-      const kind: Attempt["kind"] =
-        end.reason === "applied"
-          ? "applied"
-          : end.reason === "Document reset; reconnect" || end.reason === "Update too costly to apply; reconnect"
-            ? "killed"
-            : end.reason === SLOW_DOWN
-              ? "frame refused"
-              : end.reason === "Server busy; reconnect"
-                ? "busy"
-                : "other";
-      this.attempts.push({ t: t0, identity: id.i, kind, code: end.code, reason: end.reason, ms });
-      c.terminate();
-    }
+    const baseFile = join(scratch, `attack-base-${++sid}.json`);
+    const frameFile = join(scratch, `attack-frame-${sid}.json`);
+    writeFileSync(baseFile, updateFrame(this.base, { seq: 1 }));
+    writeFileSync(frameFile, updateFrame(this.shape.updates[0], { seq: 2 }));
+    this.client = await forkClients(
+      "attack",
+      this.w.server.wsBase,
+      { ids: ids.map(({ i, cookie }) => ({ i, cookie })), baseFile, frameFile },
+      (identity) => createProject(this.w.server, this.w.db, ids[identity].user, { "main.typ": "" }),
+    );
   }
 
   async stop(): Promise<void> {
-    this.running = false;
-    await Promise.all(this.loops);
+    if (!this.client) return;
+    this.client.child.send({ type: "stop" });
+    const done = await this.client.done;
+    await this.client.exited;
+    this.attempts = done.attempts.map((a) => ({ ...a, t: a.t - performance.timeOrigin }));
   }
 }
 
 /**
  * N4: `identities` accounts, each streaming 8 MiB frames that carry no update (ignored) to a document of its own,
  * keeping up to 32 MiB unsent in its client, until `stop()`; a closed socket reconnects after 250 ms. Honest frames then
- * wait for in-flight permits (FIFO) behind these 8 MiB acquires.
+ * wait for in-flight permits (FIFO) behind these 8 MiB acquires. The clients run in a child process (D-119.3).
  */
 class Flood {
   sentMiB = 0;
   readonly closes = new Map<string, number>();
-  private running = true;
-  private loops: Promise<void>[] = [];
-  private static readonly FRAME = `{"type":"x","data":[${"1,".repeat((8 * 1024 * 1024 - 64) / 2 - 1)}1]}`;
+  private client: Clients | undefined;
 
   constructor(
     private readonly w: World,
@@ -418,36 +584,24 @@ class Flood {
   ) {}
 
   async start(): Promise<void> {
+    const ids = [];
     for (let i = 0; i < this.identities; i++) {
       const user = createUser(this.w.db, `Flooder ${i}`);
       const cookie = await authCookie(user);
-      this.loops.push(this.loop(i, user, cookie));
+      ids.push({ i, cookie, projectId: createProject(this.w.server, this.w.db, user, { "f.typ": "" }) });
     }
-  }
-
-  private async loop(i: number, user: string, cookie: string): Promise<void> {
-    const projectId = createProject(this.w.server, this.w.db, user, { "f.typ": "" });
-    while (this.running) {
-      const c = open(this.w, projectId, cookie, `flood${i}`, "f.typ");
-      const ok = await Promise.race([c.next("sync", { ms: 60_000 }).then(() => true, () => false), c.closed.then(() => false)]);
-      while (ok && this.running && c.ws.readyState === 1) {
-        if (c.ws.bufferedAmount < 32 * 1024 * 1024) {
-          c.sendRaw(Flood.FRAME);
-          this.sentMiB += 8;
-        }
-        await sleep(5);
-      }
-      const end = await Promise.race([c.closed, sleep(50).then(() => ({ code: 0, reason: "open at stop" }))]);
-      const key = `${end.code} ${end.reason}`;
-      this.closes.set(key, (this.closes.get(key) ?? 0) + 1);
-      c.terminate();
-      if (this.running) await sleep(250);
-    }
+    this.client = await forkClients("flood", this.w.server.wsBase, { ids }, () => {
+      throw new Error("the flood clients need no new project");
+    });
   }
 
   async stop(): Promise<void> {
-    this.running = false;
-    await Promise.all(this.loops);
+    if (!this.client) return;
+    this.client.child.send({ type: "stop" });
+    const done = await this.client.done;
+    await this.client.exited;
+    this.sentMiB = done.sentMiB;
+    for (const [k, n] of done.closes) this.closes.set(k, n);
   }
 
   summary(): string {

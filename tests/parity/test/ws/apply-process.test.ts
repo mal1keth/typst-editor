@@ -58,6 +58,8 @@ let plain: TestServer;
 let kill1: TestServer;
 /** soft: a Soft ceiling of 20 structs and a 600 ms quiet moment. */
 let soft: TestServer;
+/** killLarge: the kill server's limits with a single small apply process and the default large_frame_ms (D-093.2), so the attack is applied, and killed, in LARGE. */
+let killLarge: TestServer;
 const dbs: Db[] = [];
 const conns: WsConn[] = [];
 
@@ -78,7 +80,7 @@ beforeAll(async () => {
   const killLimits = [...lifted, "max_message_bytes=64000000", "apply_deadline=600", "reset_window=60000"].join(",");
   // EST-1: the attack's apply sleeps 2 s (frames of 100 kB or more only), past the 600 ms deadline.
   const delay = { YJS_TEST_APPLY_DELAY_MS: "2000:100000" };
-  [kill, plain, soft, kill1] = await Promise.all([
+  [kill, plain, soft, kill1, killLarge] = await Promise.all([
     startServer({ env: { YJS_TEST_LIMITS: killLimits, ...delay } }),
     startServer({ env: { YJS_TEST_LIMITS: "reset_window=60000" } }),
     startServer({
@@ -97,6 +99,9 @@ beforeAll(async () => {
         ...delay,
       },
     }),
+    // D-122 (PERF-1 attempt 3): large_frame_ms at its default, so the attack frame (predicted far above it) moves its
+    // document to the LARGE process, which the kill then takes down.
+    startServer({ env: { YJS_TEST_LIMITS: killLimits, YJS_APPLY_WORKERS: "1", YJS_SAVE_DEBOUNCE_MS: "100", ...delay } }),
   ]);
 }, 120_000);
 
@@ -262,6 +267,79 @@ describe.skipIf(NODE)("the apply process (Rust only)", () => {
     expect(saved.at(-1)).toBe(seq);
     expect(saved, "saved seqs never go backwards").toEqual([...saved].sort((x, y) => x - y));
     expect(seq).toBeGreaterThanOrEqual(killedAt + 20);
+    const closed = await Promise.race([tab.closed, new Promise<null>((r) => setTimeout(() => r(null), 100))]);
+    expect(closed).toBeNull();
+  }, 120_000);
+
+  // D-122, D-093.2: an attack frame predicted above large_frame_ms is applied in the LARGE process, so its kill takes
+  // down LARGE and not the small process holding the other document, whose tab keeps editing throughout. The next
+  // attack (another identity, another project) gets a new LARGE process: the killed one was replaced.
+  debugOnly("an attack frame on the LARGE process is killed and replaced while a tab on a small-process document keeps editing", async () => {
+    const p = await setup(killLarge, { "main.typ": "", "other.typ": "" });
+    const tab = open(killLarge, p.projectId, p.owner, "other.typ");
+    const tdoc = syncDoc(await tab.next("sync", { ms: 10_000 }));
+    let seq = 0;
+    let typed = "";
+    const type = () => {
+      seq++;
+      const s = `${seq};`;
+      typeFrame(tab, tdoc, typed.length, s, seq);
+      typed += s;
+    };
+    type();
+    await tab.next("saved", { ms: 10_000 });
+    // The tab's document is on the only small apply process; the attacker's base (a few bytes) joins it there.
+    const a = await runAttack(killLarge, p.projectId, p.attacker, false);
+    const small = workerPids(killLarge);
+    expect(small, "one small apply process holds both documents").toHaveLength(1);
+
+    /** Sends the attack on `conn`, typing and sampling the apply processes until the attack's socket closes. */
+    const attackWhileTyping = async (conn: WsConn): Promise<Set<string>> => {
+      conn.sendRaw(updateFrame(attack, { seq: 2 }));
+      let closed = false;
+      void conn.closed.then(() => (closed = true));
+      const seen = new Set<string>();
+      while (!closed && seq < 400) {
+        type();
+        for (const pid of workerPids(killLarge)) if (!small.includes(pid)) seen.add(pid);
+        await new Promise((r) => setTimeout(r, 30));
+      }
+      expect(await conn.closed).toEqual(DOC_RESET);
+      return seen;
+    };
+
+    const firstLarge = await attackWhileTyping(a);
+    expect(firstLarge.size, "the attack ran in a LARGE process").toBeGreaterThan(0);
+    // The kill took LARGE down and left the small process alone.
+    await until(() => workerPids(killLarge).every((pid) => !firstLarge.has(pid)), "the LARGE process is killed", 10_000);
+    expect(workerPids(killLarge)).toContain(small[0]);
+
+    // Another identity's attack on another project: a new LARGE process runs it, and is killed in turn.
+    const q = await setup(killLarge, { "main.typ": "" });
+    const b = await runAttack(killLarge, q.projectId, q.attacker, false);
+    expect(workerPids(killLarge), "the second attacker's base is on the same small process").toEqual(small);
+    const secondLarge = await attackWhileTyping(b);
+    expect(secondLarge.size, "a replacement LARGE process ran the second attack").toBeGreaterThan(0);
+    expect([...secondLarge].some((pid) => firstLarge.has(pid)), "the replacement is a new process").toBe(false);
+    expect(workerPids(killLarge)).toContain(small[0]);
+
+    const killedAt = seq;
+    for (let i = 0; i < 20; i++) {
+      type();
+      await new Promise((r) => setTimeout(r, 30));
+    }
+    await until(
+      async () => (await serverText(killLarge, p.projectId, "other.typ", { cookie: p.owner })) === typed,
+      "every edit on the other document applied",
+      10_000,
+    );
+    // Every frame was acknowledged, in order, up to the last; nothing closed the tab, and its process was never replaced.
+    await until(() => tab.messages.some((m) => m.type === "saved" && m.seq === seq), `saved seq ${seq}`, 10_000);
+    const saved = tab.messages.filter((m) => m.type === "saved").map((m) => m.seq as number);
+    expect(saved.at(-1)).toBe(seq);
+    expect(saved, "saved seqs never go backwards").toEqual([...saved].sort((x, y) => x - y));
+    expect(seq).toBeGreaterThanOrEqual(killedAt + 20);
+    expect(workerPids(killLarge)).toContain(small[0]);
     const closed = await Promise.race([tab.closed, new Promise<null>((r) => setTimeout(() => r(null), 100))]);
     expect(closed).toBeNull();
   }, 120_000);

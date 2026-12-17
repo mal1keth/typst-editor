@@ -3,8 +3,13 @@
 use base64::Engine;
 use sha1::{Digest, Sha1};
 use tokio::runtime::Handle;
-use tokio::sync::mpsc;
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+use tokio::sync::Notify;
 
+use super::budget::Budgets;
 use crate::db::Db;
 use crate::guests::guest_write_limit_error;
 use crate::history::{record_edit, RecordEdit};
@@ -171,17 +176,57 @@ enum HistoryJob {
     Restore(Option<RecordEdit>, RecordEdit),
 }
 
+/// D-108.2: at most this many jobs wait per document; a full queue merges new saves.
+pub const HISTORY_QUEUE_MAX: usize = 64;
+
+struct HistoryShared {
+    jobs: Mutex<VecDeque<HistoryJob>>,
+    wake: Notify,
+    closed: AtomicBool,
+    /// Tests: the worker takes one permit before each job.
+    #[cfg(test)]
+    gate: Mutex<Option<Arc<tokio::sync::Semaphore>>>,
+}
+
 /// A document's history writes, recorded strictly in order (§2.4, C6).
 #[derive(Clone)]
 pub struct HistoryQueue {
-    tx: mpsc::UnboundedSender<HistoryJob>,
+    shared: Arc<HistoryShared>,
+    _guard: Arc<HistoryGuard>,
 }
 
-/// One `record_edit` on a blocking thread, so a large diff never holds a runtime worker.
-async fn record(db: &Db, handle: &Handle, edit: RecordEdit, what: &str) {
+/// Stops the worker once every queue handle is gone (it drains what is queued first).
+struct HistoryGuard(Arc<HistoryShared>);
+
+impl Drop for HistoryGuard {
+    fn drop(&mut self) {
+        self.0.closed.store(true, Ordering::SeqCst);
+        self.0.wake.notify_one();
+    }
+}
+
+/// `later` follows `first` on the same document: the old text of the first, the new text of the last.
+fn merge_saves(first: &mut RecordEdit, later: RecordEdit) {
+    for f in later.files {
+        match first.files.iter_mut().find(|g| g.path == f.path) {
+            Some(g) => g.new_content = f.new_content,
+            None => first.files.push(f),
+        }
+    }
+    if later.summary.is_some() {
+        first.summary = later.summary;
+    }
+    first.new_group |= later.new_group;
+}
+
+/// One `record_edit` on a blocking thread, so a large diff never holds a runtime worker. Its
+/// time goes to the process bucket (D-108.2).
+async fn record(db: &Db, handle: &Handle, budgets: &Budgets, edit: RecordEdit, what: &str) {
     let (db, h) = (db.clone(), handle.clone());
     let project = edit.project_id.clone();
+    let started = Instant::now();
     let res = tokio::task::spawn_blocking(move || h.block_on(record_edit(&db, edit))).await;
+    budgets.charge_rebuild(None, started.elapsed().as_secs_f64() * 1000.0);
     match res {
         Ok(Ok(())) => {}
         Ok(Err(e)) => tracing::error!("Failed to record {what} history in project {project}: {e}"),
@@ -190,34 +235,70 @@ async fn record(db: &Db, handle: &Handle, edit: RecordEdit, what: &str) {
 }
 
 impl HistoryQueue {
-    pub fn new(db: Db, handle: Handle) -> HistoryQueue {
-        let (tx, mut rx) = mpsc::unbounded_channel::<HistoryJob>();
-        let h = handle.clone();
+    pub fn new(db: Db, handle: Handle, budgets: Budgets) -> HistoryQueue {
+        let shared = Arc::new(HistoryShared {
+            jobs: Mutex::new(VecDeque::new()),
+            wake: Notify::new(),
+            closed: AtomicBool::new(false),
+            #[cfg(test)]
+            gate: Mutex::new(None),
+        });
+        let (sh, h) = (shared.clone(), handle.clone());
         handle.spawn(async move {
-            while let Some(job) = rx.recv().await {
+            loop {
+                #[cfg(test)]
+                {
+                    let gate = sh.gate.lock().unwrap().clone();
+                    if let Some(g) = gate {
+                        if let Ok(p) = g.acquire().await {
+                            p.forget();
+                        }
+                    }
+                }
+                let job = sh.jobs.lock().unwrap().pop_front();
+                let Some(job) = job else {
+                    if sh.closed.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    sh.wake.notified().await;
+                    continue;
+                };
                 match job {
-                    HistoryJob::Save(e) => record(&db, &h, e, "edit").await,
+                    HistoryJob::Save(e) => record(&db, &h, &budgets, e, "edit").await,
                     HistoryJob::Restore(unsaved, restore) => {
                         // One after the other, so the entries are stored in this order.
                         if let Some(u) = unsaved {
-                            record(&db, &h, u, "edit").await;
+                            record(&db, &h, &budgets, u, "edit").await;
                         }
-                        record(&db, &h, restore, "restore").await;
+                        record(&db, &h, &budgets, restore, "restore").await;
                     }
                 }
             }
         });
-        HistoryQueue { tx }
+        HistoryQueue { _guard: Arc::new(HistoryGuard(shared.clone())), shared }
     }
 
-    /// Queue the history of a save that changed the text.
+    /// Queue the history of a save that changed the text. With the queue full, it merges into
+    /// the last queued save (if that is the last job; a restore is never merged into or across).
     pub fn save(&self, edit: RecordEdit) {
-        let _ = self.tx.send(HistoryJob::Save(edit));
+        {
+            let mut jobs = self.shared.jobs.lock().unwrap();
+            if jobs.len() >= HISTORY_QUEUE_MAX {
+                if let Some(HistoryJob::Save(last)) = jobs.back_mut() {
+                    merge_saves(last, edit);
+                    return;
+                }
+            }
+            jobs.push_back(HistoryJob::Save(edit));
+        }
+        self.shared.wake.notify_one();
     }
 
     /// Queue a restore: the unsaved part by the first editor (if any), then the restore.
+    /// Restores are bounded by max_restores, so they are never merged or refused.
     pub fn restore(&self, unsaved: Option<RecordEdit>, restore: RecordEdit) {
-        let _ = self.tx.send(HistoryJob::Restore(unsaved, restore));
+        self.shared.jobs.lock().unwrap().push_back(HistoryJob::Restore(unsaved, restore));
+        self.shared.wake.notify_one();
     }
 }
 
@@ -373,7 +454,7 @@ mod tests {
     #[tokio::test]
     async fn history_rows_in_order() {
         let (_d, st) = setup("github");
-        let q = HistoryQueue::new(st.db.clone(), Handle::current());
+        let q = HistoryQueue::new(st.db.clone(), Handle::current(), Budgets::default());
         q.save(change("one\n", "two\n"));
         q.restore(Some(change("two\n", "three\n")), change("three\n", "four\n"));
         q.save(change("four\n", "five\n"));
@@ -398,5 +479,99 @@ mod tests {
         for (d, w) in diffs.iter().zip(want) {
             assert!(d.as_deref().unwrap().contains(w), "{d:?} lacks {w}");
         }
+    }
+
+    fn queued_saves(q: &HistoryQueue) -> Vec<RecordEdit> {
+        q.shared
+            .jobs
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|j| match j {
+                HistoryJob::Save(e) => Some(e.clone()),
+                HistoryJob::Restore(..) => None,
+            })
+            .collect()
+    }
+
+    fn gated(st: &AppState, budgets: Budgets) -> (HistoryQueue, Arc<tokio::sync::Semaphore>) {
+        let q = HistoryQueue::new(st.db.clone(), Handle::current(), budgets);
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        *q.shared.gate.lock().unwrap() = Some(gate.clone());
+        (q, gate)
+    }
+
+    async fn history_rows(st: &AppState) -> Vec<String> {
+        st.db
+            .call(|c| {
+                let mut s = c.prepare("SELECT unified_diff FROM edit_history_files ORDER BY rowid")?;
+                let v = s.query_map([], |r| r.get::<_, String>(0))?.collect::<Result<Vec<_>, _>>()?;
+                Ok(v)
+            })
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn r4_h1_a_thousand_saves_behind_a_blocked_recorder_leave_at_most_64_jobs() {
+        let (_d, st) = setup("github");
+        let (q, gate) = gated(&st, Budgets::default());
+        for i in 0..1000 {
+            q.save(change(&format!("t{i}\n"), &format!("t{}\n", i + 1)));
+        }
+        let saves = queued_saves(&q);
+        assert!(saves.len() <= HISTORY_QUEUE_MAX, "{} jobs", saves.len());
+        let last = saves.last().unwrap().files[0].new_content.clone();
+        assert_eq!(last.as_deref(), Some("t1000\n"));
+        // The merged job keeps the first old text it merged.
+        assert_eq!(saves[HISTORY_QUEUE_MAX - 1].files[0].old_content.as_deref(), Some("t63\n"));
+        gate.add_permits(10_000);
+        for _ in 0..200 {
+            if history_rows(&st).await.len() == HISTORY_QUEUE_MAX {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert_eq!(history_rows(&st).await.len(), HISTORY_QUEUE_MAX);
+    }
+
+    #[tokio::test]
+    async fn r4_h1_a_restore_is_never_merged_into_a_save() {
+        let (_d, st) = setup("github");
+        let (q, _gate) = gated(&st, Budgets::default());
+        for i in 0..HISTORY_QUEUE_MAX {
+            q.save(change(&format!("t{i}\n"), &format!("t{}\n", i + 1)));
+        }
+        q.restore(None, change("x\n", "y\n"));
+        q.save(change("y\n", "z\n"));
+        let jobs = q.shared.jobs.lock().unwrap();
+        assert_eq!(jobs.len(), HISTORY_QUEUE_MAX + 2, "a save never merges across a restore");
+        assert!(matches!(jobs[HISTORY_QUEUE_MAX], HistoryJob::Restore(None, _)));
+        match &jobs[HISTORY_QUEUE_MAX - 1] {
+            HistoryJob::Save(e) => assert_eq!(e.files[0].new_content.as_deref(), Some("t64\n")),
+            HistoryJob::Restore(..) => panic!(),
+        }
+    }
+
+    #[tokio::test]
+    async fn r4_h1_the_record_time_is_charged_to_the_process_bucket() {
+        let (_d, st) = setup("github");
+        let mut l = crate::ws::limits::Limits::from_config(&Config::from_lookup(|_| None).unwrap());
+        l.process_capacity_ms = 100.0;
+        l.process_refill_ms = 0.0;
+        let b = Budgets::with_clock(&l, || 0.0);
+        let q = HistoryQueue::new(st.db.clone(), Handle::current(), b.clone());
+        q.save(change("one\n", "two\n"));
+        for _ in 0..200 {
+            if !history_rows(&st).await.is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        // Spend all but 10 ns of the capacity as an identity: the process bucket is below zero
+        // only if the record's own time was charged to it too (the clock is frozen: no refill).
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        b.charge_rebuild(Some("user:probe"), 99.99999);
+        assert!(b.overloaded_for("user:probe"), "the diff time was not charged");
     }
 }
