@@ -53,3 +53,4 @@
 - yrs gotchas: get_or_insert_text() while a read txn is open on the same doc deadlocks (take the TextRef first); Update::state_vector() only covers clients starting at clock 0 (use state_vector_lower() for starts).
 - Check for leftover workers with `pgrep -f '[c]ollab-worker'` (the bracket keeps it from matching shells whose command text contains the word).
 - Linux CI has 2.5-4 MiB loopback socket buffers (macOS far less): never assume a fixed pause backs data up; use a seq/saved barrier.
+- Use UNIQUE log names (e.g. $TMPDIR/<leaf-id>-both.log): scratch dirs may be shared with sibling workers.

@@ -734,3 +734,13 @@ The behaviour:
    (D-062, K2) is applied **after** the closes, so it affects the sender's next connect or frames, not
    this close's reason. Today the charge runs first and the sender sees "slow down"; WS-11b fixes it in
    frames.rs and tightens the apply-process test.
+
+## D-067: SQLite `synchronous=NORMAL`, matching Node (from CI-2)
+Rust's bundled SQLite runs WAL at `synchronous=FULL`, so every commit costs an fsync. Node's better-sqlite3 is
+built with `SQLITE_DEFAULT_WAL_SYNCHRONOUS=1` and runs at NORMAL, which is what production runs today. FULL
+made multi-commit windows milliseconds wide on Linux (the CI-2 torn read) and adds an fsync to every
+production commit. **Decision:** add `PRAGMA synchronous = NORMAL` to D-017's PRAGMA list. WAL with NORMAL
+survives an application crash, and like Node today it can lose the last commits on a power loss. That is the
+same durability as current production, so this is parity, not a reduction. CI-2's atomic history entry stays
+regardless (one IMMEDIATE transaction per entry). Node's own non-atomic recordEdit is left alone (frozen;
+its gap is under a millisecond).
