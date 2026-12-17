@@ -739,8 +739,8 @@ describe("D-034 reference insertion and no-op headings", () => {
 
   it("(c) setHeading(0) changes only the lines that have a prefix", () => {
     expect(run((s) => setHeading(s, 0), "‹= a\n\nb›")).toBe("‹a\n\nb›");
-    // D-051(c): the heading's text would join the untouched line b.
-    expect(run((s) => setHeading(s, 0), "‹= a\nb›")).toBe(REFUSED);
+    // D-058(b): the heading's text would join the untouched line b, so a blank line keeps it apart.
+    expect(run((s) => setHeading(s, 0), "‹= a\nb›")).toBe("‹a\n\nb›");
   });
 });
 
@@ -1123,11 +1123,12 @@ describe("D-053: content blocks are block containers (I-5)", () => {
     expect(run(bold, "a #[b‸c] d")).toBe("a #[*b‸c*] d");
   });
 
-  it("Normal text on a heading inside #[…] that would join a paragraph refuses (D-053(c))", () => {
+  it("Normal text on a heading inside #[…] that would join a paragraph keeps it apart or refuses (D-053(c), D-058(b))", () => {
     expect(run(h0, "#[\n#set text(size: 9pt)\n= Not‸es\nSome body text.\n]")).toBe(REFUSED);
-    // Typst flattens content blocks: text after the `]` would join the heading's text too.
-    expect(run(h0, "#[\n= Not‸es\n]\nSome body text.")).toBe(REFUSED);
-    expect(run(h0, "intro\n#[\n= He‸ad\n]")).toBe(REFUSED);
+    // Typst flattens content blocks: text after the `]` would join the heading's text too, so (D-058(b))
+    // a blank line keeps it apart; typst renders <p>Notes</p><p>Some body text.</p>.
+    expect(run(h0, "#[\n= Not‸es\n]\nSome body text.")).toBe("#[\nNot‸es\n\n]\nSome body text.");
+    expect(run(h0, "intro\n#[\n= He‸ad\n]")).toBe("intro\n#[\n\nHe‸ad\n]");
     expect(run(h0, "#[\n= Not‸es\n\nSome body text.\n]")).toBe("#[\nNot‸es\n\nSome body text.\n]");
   });
 
@@ -1172,9 +1173,9 @@ describe("D-048(b) and D-051(c): line commands change only markers and never mer
     expect(docAfter(dash, "12.  x‸")).toBe("-  x");
   });
 
-  it("refuses a heading turned off that would join the next paragraph", () => {
-    expect(run(h(0), "= H‸\npara")).toBe(REFUSED);
-    expect(run(h(0), "para\n= H‸")).toBe(REFUSED);
+  it("keeps a heading turned off apart from the next paragraph with a blank line (D-058(b))", () => {
+    expect(run(h(0), "= H‸\npara")).toBe("H‸\n\npara");
+    expect(run(h(0), "para\n= H‸")).toBe("para\n\nH‸");
     expect(docAfter(h(0), "= H‸\n\npara")).toBe("H\n\npara");
   });
 
@@ -1182,8 +1183,8 @@ describe("D-048(b) and D-051(c): line commands change only markers and never mer
     expect(run(dash, "- a\n  - b‸")).toBe(REFUSED);
   });
 
-  it("refuses a list on a heading line, and a heading on a list line", () => {
-    expect(run(dash, "= H‸")).toBe(REFUSED);
+  it("prefixes a list marker on a heading line (D-058(c)), and refuses a heading on a list line", () => {
+    expect(run(dash, "= H‸")).toBe("- = H‸");
     expect(run(h(1), "- it‸em")).toBe(REFUSED);
   });
 
