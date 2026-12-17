@@ -3354,6 +3354,71 @@
    "depends_on": [],
    "acceptance": "bash .swarm/cargo.sh both && bash .swarm/cargo.sh clippy --all-targets -- -D warnings && cd tests/parity && PARITY_TARGET=node pnpm exec vitest run test/serving/page-meta.test.ts test/templates/ && PARITY_TARGET=rust pnpm exec vitest run test/serving/page-meta.test.ts test/templates/",
    "spec": "See .swarm/specs/F-R13.md"
+  },
+  {
+   "id": "WS-01",
+   "title": "WebSocket port scaffold + yrs inspect patch",
+   "kind": "build",
+   "tier": "std",
+   "risk": "high",
+   "owns": [
+    "rust-server/src/ws/ (every file named in plan \u00a75.1, as stubs)",
+    "rust-server/src/config.rs",
+    "rust-server/src/state.rs",
+    "rust-server/src/main.rs",
+    "rust-server/vendor/yrs/src/inspect.rs (new)",
+    "rust-server/vendor/yrs/src/lib.rs",
+    "rust-server/vendor/yrs/src/transaction.rs",
+    "rust-server/vendor/yrs-inspect.patch (new)",
+    "rust-server/vendor/README.md",
+    "rust-server/vendor/yrs/NOTICE.md"
+   ],
+   "reads": [
+    "rust-server/docs/ws-port-plan.md \u00a70, \u00a72, \u00a75.1, \u00a75.2 WS-01",
+    "rust-server/src/ws/ (current scaffold)",
+    "rust-server/src/{config,state,main,lib}.rs",
+    "rust-server/vendor/README.md, NOTICE.md, yrs-split-smaller-side.patch (how the first patch is kept)"
+   ],
+   "decisions": [
+    "D-048..D-057",
+    "D-058",
+    "D-047",
+    "D-022"
+   ],
+   "depends_on": [],
+   "acceptance": "bash .swarm/cargo.sh both && bash .swarm/cargo.sh clippy --all-targets -- -D warnings && bash .swarm/heavy.sh env CARGO_TARGET_DIR=$PWD/rust-server/target/yrs-vendor cargo test --release --manifest-path rust-server/vendor/yrs/Cargo.toml --lib -- --skip compatibility_tests --skip edit_traces_tests && cd tests/parity && PARITY_TARGET=rust pnpm exec vitest run test/serving/static.test.ts test/security/smoke.test.ts",
+   "spec": "See .swarm/specs/WS-01.md"
+  },
+  {
+   "id": "WS-02",
+   "title": "Node WS test hooks + parity WebSocket client",
+   "kind": "check",
+   "tier": "std",
+   "risk": "normal",
+   "owns": [
+    "apps/server/src/ws/yjs-server.ts (the env-initialised constants only)",
+    "apps/server/test/test-hooks.test.ts",
+    "tests/parity/src/ws.ts (new)",
+    "tests/parity/src/web-client.ts (new)",
+    "tests/parity/vitest.config.ts",
+    "tests/parity/test/harness/ws-client.test.ts (new)"
+   ],
+   "reads": [
+    "rust-server/docs/ws-port-plan.md \u00a71, \u00a74, \u00a75.2 WS-02",
+    "apps/server/src/ws/yjs-server.ts",
+    "apps/server/test/test-hooks.test.ts",
+    "tests/parity/src/ (server.ts, http.ts)",
+    "apps/web/src (the Yjs client setup the plan cites, e.g. yjs-setup.ts)"
+   ],
+   "decisions": [
+    "D-055",
+    "D-048..D-057",
+    "D-003",
+    "D-005"
+   ],
+   "depends_on": [],
+   "acceptance": "cd apps/server && pnpm exec vitest run test/test-hooks.test.ts test/ws-review.test.ts test/ws-reconnect.test.ts && cd ../.. && pnpm --filter @typst-editor/parity type-check && pnpm --filter @typst-editor/parity lint && cd tests/parity && PARITY_TARGET=node pnpm exec vitest run test/harness/ws-client.test.ts",
+   "spec": "See .swarm/specs/WS-02.md"
   }
  ]
 }
