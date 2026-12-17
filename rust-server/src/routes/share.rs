@@ -18,8 +18,12 @@ use crate::db::Db;
 use crate::error::AppError;
 use crate::http::json::{js_trim, parse_js_json, RawBody};
 use crate::routes::project_read::{all_files_body, file_response, project_with_files};
+use crate::security::rate_limit::share_mint_limit;
 use crate::state::AppState;
 use crate::time::{iso_from_millis, now_millis, parse_js_date};
+
+/// D-116: most unexpired, unrevoked share links one account may hold.
+pub const SHARE_LINK_MAX_ACTIVE: u32 = 100;
 
 pub fn router() -> Router<AppState> {
     Router::new()
@@ -214,6 +218,26 @@ async fn create_share(
         Ok(b) => b,
         Err(m) => return Err(AppError::json(StatusCode::BAD_REQUEST, format!("Invalid share link: {m}"))),
     };
+
+    let (owner, now_iso) = (s.user_id.clone(), iso_from_millis(now_millis()));
+    let active: i64 = state
+        .db
+        .call(move |c| {
+            Ok(c.query_row(
+                "SELECT count(*) FROM share_links WHERE created_by = ?1 AND is_active = 1 \
+                 AND (expires_at IS NULL OR expires_at = '' OR expires_at > ?2)",
+                params![owner, now_iso],
+                |r| r.get(0),
+            )?)
+        })
+        .await?;
+    if active >= i64::from(SHARE_LINK_MAX_ACTIVE) {
+        return Err(AppError::json(
+            StatusCode::TOO_MANY_REQUESTS,
+            "Too many active share links. Revoke some first.",
+        ));
+    }
+    share_mint_limit(&state, &s.user_id)?;
 
     let mut bytes = [0u8; 32];
     rand::rng().fill_bytes(&mut bytes);
@@ -501,5 +525,117 @@ mod tests {
         assert_eq!(res.status(), StatusCode::OK);
         assert!(on_link.is_cancelled());
         assert!(!on_other.is_cancelled() && !on_none.is_cancelled());
+    }
+
+    async fn mint(state: &AppState, user: &str, project: &str, body: &str) -> Response {
+        use tower::ServiceExt;
+        let jwt = crate::auth::jwt::sign_session(&state.config.jwt_secret, user, None, crate::auth::jwt::SESSION_TTL_SECS);
+        let req = axum::http::Request::builder()
+            .method("POST")
+            .uri(format!("/api/projects/{project}/shares"))
+            .header("authorization", format!("Bearer {jwt}"))
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(body.to_string()))
+            .unwrap();
+        router().with_state(state.clone()).oneshot(req).await.unwrap()
+    }
+
+    async fn body_text(res: Response) -> String {
+        let b = axum::body::to_bytes(res.into_body(), usize::MAX).await.unwrap();
+        String::from_utf8_lossy(&b).into_owned()
+    }
+
+    async fn seed_two_owners(state: &AppState) {
+        state
+            .db
+            .call(|c| {
+                c.execute_batch(
+                    "INSERT INTO users (id, auth_provider_id, display_name) VALUES ('a', 'a', 'A');
+                     INSERT INTO users (id, auth_provider_id, display_name) VALUES ('b', 'b', 'B');
+                     INSERT INTO projects (id, name, owner_id) VALUES ('pa', 'PA', 'a');
+                     INSERT INTO projects (id, name, owner_id) VALUES ('pb', 'PB', 'b');",
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+    }
+
+    /// D-107: the 61st valid mint in an hour is refused; another account still mints; invalid
+    /// requests do not count.
+    #[tokio::test]
+    async fn mint_is_limited_per_account_per_hour() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        seed_two_owners(&state).await;
+        for _ in 0..30 {
+            let bad = mint(&state, "a", "pa", r#"{"permission":"nope"}"#).await;
+            assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
+        }
+        for _ in 0..60 {
+            let ok = mint(&state, "a", "pa", "{}").await;
+            assert_eq!(ok.status(), StatusCode::CREATED);
+            // keep the active count under the D-116 cap
+            state
+                .db
+                .call(|c| Ok(c.execute("UPDATE share_links SET is_active = 0", [])?))
+                .await
+                .unwrap();
+        }
+        let over = mint(&state, "a", "pa", "{}").await;
+        assert_eq!(over.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert!(over.headers().get("retry-after").is_some());
+        assert_eq!(
+            body_text(over).await,
+            r#"{"error":"Too many share links created. Try again later."}"#
+        );
+        let n: i64 = state
+            .db
+            .call(|c| Ok(c.query_row("SELECT count(*) FROM share_links WHERE created_by = 'a'", [], |r| r.get(0))?))
+            .await
+            .unwrap();
+        assert_eq!(n, 60);
+        assert_eq!(mint(&state, "b", "pb", "{}").await.status(), StatusCode::CREATED);
+    }
+
+    /// D-116: at most 100 unexpired, unrevoked links per account; revoking one frees a slot.
+    #[tokio::test]
+    async fn mint_is_capped_at_100_active_links() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        seed_two_owners(&state).await;
+        state
+            .db
+            .call(|c| {
+                for i in 0..100 {
+                    c.execute(
+                        "INSERT INTO share_links (id, project_id, token, permission, created_by) \
+                         VALUES (?1, 'pa', ?1, 'read', 'a')",
+                        [format!("l{i}")],
+                    )?;
+                }
+                // expired and revoked links do not count
+                c.execute(
+                    "INSERT INTO share_links (id, project_id, token, permission, created_by, expires_at) \
+                     VALUES ('old', 'pa', 'old', 'read', 'a', '2001-01-01T00:00:00.000Z')",
+                    [],
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let over = mint(&state, "a", "pa", "{}").await;
+        assert_eq!(over.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(
+            body_text(over).await,
+            r#"{"error":"Too many active share links. Revoke some first."}"#
+        );
+        state
+            .db
+            .call(|c| Ok(c.execute("UPDATE share_links SET is_active = 0 WHERE id = 'l0'", [])?))
+            .await
+            .unwrap();
+        assert_eq!(mint(&state, "a", "pa", "{}").await.status(), StatusCode::CREATED);
+        assert_eq!(mint(&state, "a", "pa", "{}").await.status(), StatusCode::TOO_MANY_REQUESTS);
     }
 }

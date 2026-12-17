@@ -22,6 +22,7 @@ use yrs::updates::encoder::Encode;
 use yrs::{ReadTxn, Transact, Update};
 
 use super::super::budget::{BudgetRefusal, FrameParts};
+use super::super::limits::predicted_apply_ms;
 use super::super::ceilings::{classify, Growth};
 use super::super::mirror::Proof;
 use super::super::persist::text_hash;
@@ -59,14 +60,24 @@ pub(super) struct Measured {
     pub(super) rebuild: Duration,
     /// Nothing new after reduction: charged in full.
     pub(super) nothing_new: bool,
+    /// D-093.1: the time `prove` waited for an apply slot and the pipe, not the mirror's own apply:
+    /// charged to the process bucket only.
+    pub(super) wait: Duration,
+    /// D-093.2: the apply time at 1× the estimate predicted, and whether that placed the frame in
+    /// LARGE (for the `yjs_frame` debug line).
+    pub(super) predicted_ms: f64,
+    pub(super) large: bool,
 }
 
 /// What one update frame is charged (D-068.3): `rest_ms` is the frame's time after the scan, minus
-/// the mirror reload that `prove` already charged to another identity (M5).
+/// the mirror reload that `prove` already charged to another identity (M5) and minus its wait for an
+/// apply slot (D-093.1), which is `wait_ms`.
 pub(super) fn frame_parts(parse_ms: f64, total_ms: f64, m: &Measured) -> FrameParts {
     let ms = |d: Duration| d.as_secs_f64() * 1000.0;
     let (scan_ms, rebuild_ms) = (ms(m.scan), ms(m.rebuild));
-    FrameParts { parse_ms, scan_ms, rest_ms: (total_ms - scan_ms - rebuild_ms).max(0.0), nothing_new: m.nothing_new }
+    let rest = (total_ms - scan_ms - rebuild_ms).max(0.0);
+    let wait_ms = ms(m.wait).min(rest);
+    FrameParts { parse_ms, scan_ms, rest_ms: rest - wait_ms, wait_ms, nothing_new: m.nothing_new }
 }
 
 /// D-083 / D-096: an update frame is charged at least `MIN_GATE_CHARGE` (a Verdict::Nothing frame
@@ -212,6 +223,19 @@ impl Actor {
         LAST_PARTS.lock().unwrap_or_else(|e| e.into_inner()).push((self.env.gen, parts, measured.rebuild));
         let Some(i) = self.idx(conn_id) else { return };
         let c = &self.conns[i];
+        tracing::debug!(
+            target: "yjs_frame",
+            "frame of {} B from session {}: predicted {:.1} ms, large {}, parse {:.1} scan {:.1} rest {:.1} wait {:.1} rebuild {:.1} ms",
+            data.len(),
+            session_tag(&c.seq_key),
+            measured.predicted_ms,
+            measured.large,
+            parts.parse_ms,
+            parts.scan_ms,
+            parts.rest_ms,
+            parts.wait_ms,
+            measured.rebuild.as_secs_f64() * 1000.0
+        );
         if started.elapsed() > self.env.limits.slow_update {
             tracing::warn!(
                 "Yjs: an update from session {} took {} ms to check and apply for {:?} in project {}",
@@ -249,7 +273,7 @@ impl Actor {
         };
         measured.scan = scan;
         measured.nothing_new = matches!(verdict, Verdict::Nothing);
-        let (update, claims, new_ds) = match verdict {
+        let (update, claims, new_ds, large) = match verdict {
             Verdict::Invalid(reason) => {
                 // D-108.1: a refused frame is charged in full (its scan too), as one with nothing new.
                 measured.nothing_new = true;
@@ -269,7 +293,13 @@ impl Actor {
                 return self.refuse_costly(i, "was estimated too costly to apply", Some(strike));
             }
             Verdict::Nothing => return self.finish_update(i, restore, text_before, None, seq, ref_),
-            Verdict::Apply { update, claims, new_ds } => (update, claims, new_ds),
+            Verdict::Apply { update, claims, new_ds, cost } => {
+                // D-093.2: a frame predicted to be expensive is applied in LARGE (or quarantine).
+                measured.predicted_ms = predicted_apply_ms(&cost);
+                let large = measured.predicted_ms > self.env.limits.large_frame_ms;
+                measured.large = large;
+                (update, claims, new_ds, large)
+            }
         };
         // Step 4: past the hard ceiling, nothing that adds structs is applied. Over the memory
         // budget, growth of the largest document counts as HARD (§3.4).
@@ -282,7 +312,7 @@ impl Actor {
             return self.refuse_costly(i, "would grow the document past its ceiling", None);
         }
         // Step 5: the mirror applies it within the deadline first (§2.5).
-        match self.prove(i, &update, measured) {
+        match self.prove(i, &update, large, measured) {
             Proof::Applied => {}
             Proof::Error => {
                 self.mirror.drop_mirror();
@@ -343,10 +373,13 @@ impl Actor {
     }
 
     /// Step 5 with C6's `Missing`: rebuild the mirror (charged to whoever lost it), prove once
-    /// more; a second `Missing` counts as Busy.
-    fn prove(&mut self, i: usize, update: &[u8], measured: &mut Measured) -> Proof {
+    /// more; a second `Missing` counts as Busy. `large` (D-093.2): only in LARGE or quarantine; a
+    /// document on a small slot is `Missing` first and reloads in LARGE, charged to nobody (as a
+    /// LARGE move by struct count, D-062.5). The wait for a slot goes to `measured.wait` (D-093.1).
+    fn prove(&mut self, i: usize, update: &[u8], large: bool, measured: &mut Measured) -> Proof {
         let identity = self.conns[i].identity.clone();
-        let first = self.mirror.prove(update, Some(identity.clone()));
+        let (first, wait) = self.mirror.prove_timed(update, Some(identity.clone()), large);
+        measured.wait += wait;
         self.note_mirror();
         let Proof::Missing { charge_to } = first else { return first };
         let t = Instant::now();
@@ -354,7 +387,8 @@ impl Actor {
         measured.rebuild += t.elapsed();
         let ms = t.elapsed().as_secs_f64() * 1000.0;
         self.env.budgets.charge_rebuild(charge_to.as_deref(), ms);
-        let second = self.mirror.prove(update, Some(identity));
+        let (second, wait) = self.mirror.prove_timed(update, Some(identity), large);
+        measured.wait += wait;
         self.note_mirror();
         match second {
             Proof::Missing { .. } => Proof::Busy,

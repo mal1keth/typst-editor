@@ -21,6 +21,11 @@ const SET_PASSWORD_IP_LIMIT: u32 = 10;
 const GUEST_CREATE_WINDOW_MS: u64 = 60 * 60 * 1000;
 const GUEST_CREATE_IP_LIMIT: u32 = 10;
 
+pub const SHARE_LINK_MINT_PER_HOUR: u32 = 60;
+pub const SHARE_LINK_MINT_PER_DAY: u32 = 500;
+const SHARE_MINT_HOUR_MS: u64 = 60 * 60 * 1000;
+const SHARE_MINT_DAY_MS: u64 = 24 * 60 * 60 * 1000;
+
 pub const RATE_LIMIT_MAX_KEYS: usize = 10_000;
 const SWEEP_INTERVAL_MS: u64 = 60 * 1000;
 
@@ -207,6 +212,20 @@ fn bounded_key_part(part: &str) -> String {
 
 fn ip_check(prefix: &str, headers: &HeaderMap, peer: Option<SocketAddr>, limit: u32, window_ms: u64) -> Check {
     Check { key: format!("{prefix}:{}", bounded_key_part(&client_ip(headers, peer))), limit, window_ms }
+}
+
+/// D-107: per-account share-link minting, 60 per hour and 500 per day. Call only once the
+/// request has validated; both windows are charged together or not at all.
+pub fn share_mint_limit(state: &AppState, user_id: &str) -> Result<(), AppError> {
+    let key = bounded_key_part(user_id);
+    let checks = [
+        Check { key: format!("share-mint-h:{key}"), limit: SHARE_LINK_MINT_PER_HOUR, window_ms: SHARE_MINT_HOUR_MS },
+        Check { key: format!("share-mint-d:{key}"), limit: SHARE_LINK_MINT_PER_DAY, window_ms: SHARE_MINT_DAY_MS },
+    ];
+    state
+        .rate_limits
+        .hit(&checks)
+        .map_err(|s| refuse(s, "Too many share links created. Try again later."))
 }
 
 pub fn login_limit(

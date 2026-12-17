@@ -15,9 +15,33 @@ use std::time::Duration;
 use crate::config::{Config, V2Charge};
 use crate::http::json::js_trim;
 
-/// Phase C's process bucket (AB:42-43), for one core (D-070 multiplies it).
-const PROCESS_CAPACITY_PER_CORE_MS: f64 = 10_000.0;
-const PROCESS_REFILL_PER_CORE_MS: f64 = 700.0;
+/// The process bucket per core (D-070 multiplies it by the cores): D-093.3's capacity of 2,000 ms
+/// (Phase C's AB:42 was 10,000), so overload shows within about 2 s; Phase C's refill (AB:43).
+pub const PROCESS_CAPACITY_PER_CORE_MS: f64 = 2_000.0;
+pub const PROCESS_REFILL_PER_CORE_MS: f64 = 700.0;
+
+/// D-093.2: the time per unit of each §3.2 term at 1×, from the calibration that sized its limit
+/// (ws-limits.md, EST-1's table: each limit is 125 ms / k).
+const NS_PER_BYTE_MOVED: f64 = 0.0252;
+const NS_PER_MERGE_MOVE: f64 = 0.682;
+const NS_PER_COVERED: f64 = 72.5;
+const NS_PER_STEP: f64 = 116.0;
+const NS_PER_NEW_STRUCT: f64 = 496.0;
+const NS_PER_NEW_RANGE: f64 = 1_083.0;
+
+/// D-093.2: the apply time at 1× an estimate predicts, in ms: its costliest term times that term's
+/// k (each k was fitted on a row its term dominates, so the largest product predicts the whole).
+pub fn predicted_apply_ms(r: &super::cost::CostReport) -> f64 {
+    let terms = [
+        r.bytes_moved as f64 * NS_PER_BYTE_MOVED,
+        r.merge_moves as f64 * NS_PER_MERGE_MOVE,
+        r.covered as f64 * NS_PER_COVERED,
+        r.integration_steps as f64 * NS_PER_STEP,
+        r.new_structs as f64 * NS_PER_NEW_STRUCT,
+        r.new_ranges as f64 * NS_PER_NEW_RANGE,
+    ];
+    terms.into_iter().fold(0.0, f64::max) / 1e6
+}
 
 #[derive(Debug, Clone)]
 pub struct Limits {
@@ -117,6 +141,10 @@ pub struct Limits {
     pub load_deadline: Duration,
     /// Mirrors with more structs than this live in the LARGE slot.
     pub large_structs: u64,
+    /// D-093.2: a frame whose estimate predicts more than this many ms of apply at 1×
+    /// ([predicted_apply_ms]) is applied in LARGE (or quarantine), and its document moves there
+    /// (`YJS_LARGE_FRAME_MS`, default 25).
+    pub large_frame_ms: f64,
     pub quarantine_for: Duration,
     pub idle_drop: Duration,
     /// Idle mirrors are dropped after this under memory pressure.
@@ -200,6 +228,7 @@ impl Limits {
                 "job_deadline" => self.job_deadline = ms,
                 "load_deadline" => self.load_deadline = ms,
                 "large_structs" => self.large_structs = n,
+                "large_frame_ms" => self.large_frame_ms = float,
                 "quarantine_for" => self.quarantine_for = ms,
                 "idle_drop" => self.idle_drop = ms,
                 "idle_drop_pressure" => self.idle_drop_pressure = ms,
@@ -240,7 +269,7 @@ impl Limits {
             session_refill_ms: 200.0,
             identity_capacity_ms: 6_000.0,
             identity_refill_ms: 600.0,
-            // D-070: Phase C's single-thread 10,000 ms and 700 ms/s, times the cores.
+            // D-070: per core, times the cores: D-093.3's 2,000 ms capacity, Phase C's 700 ms/s refill.
             process_capacity_ms: PROCESS_CAPACITY_PER_CORE_MS * cores,
             process_refill_ms: PROCESS_REFILL_PER_CORE_MS * cores,
             process_spend_window: Duration::from_secs(10),
@@ -283,6 +312,7 @@ impl Limits {
             job_deadline: Duration::from_secs(2),
             load_deadline: Duration::from_secs(30),
             large_structs: 500_000,
+            large_frame_ms: config.yjs_large_frame_ms as f64,
             quarantine_for: Duration::from_secs(10 * 60),
             idle_drop: Duration::from_secs(10 * 60),
             idle_drop_pressure: Duration::from_secs(30),
@@ -373,7 +403,10 @@ mod tests {
         assert_eq!(l.max_bytes_moved, 4_900_000_000);
         assert_eq!((l.session_capacity_ms, l.session_refill_ms, l.identity_capacity_ms, l.identity_refill_ms), (2_000.0, 200.0, 6_000.0, 600.0));
         let cores = std::thread::available_parallelism().map_or(1, |n| n.get()) as f64;
-        assert_eq!((l.process_capacity_ms, l.process_refill_ms, l.process_spend_window), (10_000.0 * cores, 700.0 * cores, Duration::from_secs(10)));
+        // D-093.3: 2,000 ms of capacity per core (was 10,000).
+        assert_eq!((l.process_capacity_ms, l.process_refill_ms, l.process_spend_window), (2_000.0 * cores, 700.0 * cores, Duration::from_secs(10)));
+        // D-093.2: 25 ms of predicted apply at 1×.
+        assert_eq!(l.large_frame_ms, 25.0);
         assert_eq!((l.refusals_to_stop, l.refusal_window, l.bucket_idle_drop), (3, Duration::from_secs(300), Duration::from_secs(600)));
         assert_eq!((l.kills_to_cooldown, l.kill_window, l.kill_cooldown), (2, Duration::from_secs(300), Duration::from_secs(300)));
         assert_eq!((l.apply_deadline, l.saved_seq_sessions, l.saved_seq_docs), (Duration::from_millis(600), 100, 10_000));
@@ -423,7 +456,7 @@ mod tests {
         assert_eq!(l.doc_inflight_bytes, 7);
     }
 
-    // D-070: the process bucket is Phase C's numbers times the cores.
+    // D-070: the process bucket's per-core numbers times the cores (D-093.3: 2,000 ms capacity per core).
     #[test]
     fn d070_process_budget_scales_with_cores() {
         let env = |pairs: &[(&str, &str)]| {
@@ -432,15 +465,51 @@ mod tests {
         };
         let cores = std::thread::available_parallelism().map_or(1, |n| n.get()) as f64;
         let l = env(&[]);
-        assert_eq!((l.process_capacity_ms, l.process_refill_ms), (10_000.0 * cores, 700.0 * cores));
+        assert_eq!((l.process_capacity_ms, l.process_refill_ms), (2_000.0 * cores, 700.0 * cores));
         let l = env(&[("YJS_PROCESS_BUDGET_CORES", "4")]);
-        assert_eq!((l.process_capacity_ms, l.process_refill_ms), (40_000.0, 2_800.0));
+        assert_eq!((l.process_capacity_ms, l.process_refill_ms), (8_000.0, 2_800.0));
         for bad in ["0", "x", "-2", "1.5"] {
             let l = env(&[("YJS_PROCESS_BUDGET_CORES", bad)]);
-            assert_eq!((l.process_capacity_ms, l.process_refill_ms), (10_000.0 * cores, 700.0 * cores), "{bad}");
+            assert_eq!((l.process_capacity_ms, l.process_refill_ms), (2_000.0 * cores, 700.0 * cores), "{bad}");
         }
         let l = env(&[("YJS_PROCESS_BUDGET_CORES", "4"), ("YJS_TEST_LIMITS", "process_capacity_ms=5,process_refill_ms=3")]);
         assert_eq!((l.process_capacity_ms, l.process_refill_ms), (5.0, 3.0));
+    }
+
+    // D-093.2: YJS_LARGE_FRAME_MS (D-022/D-090: an integer >= 1, else the default) and the override.
+    #[test]
+    fn d093_large_frame_ms_env_and_override() {
+        let env = |pairs: &[(&str, &str)]| {
+            let map: HashMap<String, String> = pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+            Limits::from_config(&Config::from_lookup(move |k| map.get(k).cloned()).unwrap())
+        };
+        assert_eq!(env(&[]).large_frame_ms, 25.0);
+        assert_eq!(env(&[("YJS_LARGE_FRAME_MS", " 40 ")]).large_frame_ms, 40.0);
+        for bad in ["", "0", "x", "-2", "1.5"] {
+            assert_eq!(env(&[("YJS_LARGE_FRAME_MS", bad)]).large_frame_ms, 25.0, "{bad}");
+        }
+        assert_eq!(env(&[("YJS_TEST_LIMITS", "large_frame_ms=7")]).large_frame_ms, 7.0);
+    }
+
+    // D-093.2: an estimate's predicted apply is its costliest term at that term's k; each limit is
+    // 125 ms of its own term.
+    #[test]
+    fn d093_predicted_apply_ms() {
+        use crate::ws::cost::CostReport;
+        let l = limits("");
+        assert_eq!(predicted_apply_ms(&CostReport::default()), 0.0);
+        let at = |r: CostReport| predicted_apply_ms(&r);
+        let near = |got: f64, want: f64| assert!((got - want).abs() < 0.5, "{got} vs {want}");
+        near(at(CostReport { merge_moves: l.max_merge_moves, ..Default::default() }), 122.8);
+        near(at(CostReport { bytes_moved: l.max_bytes_moved, ..Default::default() }), 123.5);
+        near(at(CostReport { covered: l.max_covered, ..Default::default() }), 123.3);
+        near(at(CostReport { integration_steps: l.max_integration_steps, ..Default::default() }), 116.0);
+        // mergePairs(150k)'s 150k structs and about 2/3 of max_merge_moves: well over 25 ms.
+        assert!(at(CostReport { new_structs: 150_000, merge_moves: 120_000_000, ..Default::default() }) > l.large_frame_ms);
+        // A keystroke: far under.
+        assert!(at(CostReport { new_structs: 1, integration_steps: 1, ..Default::default() }) < 0.01);
+        // The largest of the terms, not their sum.
+        near(at(CostReport { new_structs: 10_000, new_ranges: 10_000, ..Default::default() }), 10.83);
     }
 
     #[test]

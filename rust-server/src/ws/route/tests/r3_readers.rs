@@ -127,14 +127,16 @@ async fn r3_empty_reader_pool_refuses_new_readers_only() {
     next_json(&mut open_reader, "update").await.expect("the open reader is served");
 }
 
-/// D-094: shed before writers: with the process bucket in debt, new reader connects get 1013 while
-/// a writer who is not the heaviest spender connects.
+/// D-118 G5 (amends D-115.2; this test asserted the old coupling under R3-C2 as
+/// `r3_process_debt_sheds_new_readers_first`): with the process bucket in debt from a writer's
+/// spend and the reader pool full, a new reader connects; a writer who is not the heaviest spender
+/// connects too.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn r3_process_debt_sheds_new_readers_first() {
+async fn r3_process_debt_does_not_shed_new_readers() {
     let w = real_with(100, "process_capacity_ms=100,process_refill_ms=0").await;
     w.collab.budgets().charge_rebuild(Some("user:writer"), 200.0);
-    let mut refused = viewer(&w, 1, "10.0.4.1").await;
-    assert_eq!(next_json(&mut refused, "sync").await, slow());
+    let mut reader = viewer(&w, 1, "10.0.4.1").await;
+    next_json(&mut reader, "sync").await.expect("a new reader is admitted while the process is in debt");
     let mut owner = open_ip(&w, "v=2&session=ownerAAAA0003", Some("owner"), "10.0.4.1").await;
     next_json(&mut owner, "sync").await.expect("a writer who spent nothing is not shed");
 }

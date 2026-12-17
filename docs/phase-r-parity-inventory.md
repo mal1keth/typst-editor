@@ -6,7 +6,7 @@ Node paths are relative to `apps/server/src/`, Rust paths to `rust-server/src/`,
 
 Status: **done** = Rust matches Node. **missing** = no Rust code for it. **different** = Rust code exists and behaves differently (the Notes say how). **n/a** = not a parity item (listed so nobody looks for it). Rust-only improvements are counted as **missing**: Rust must add them, Node does not have them.
 
-Counts (rows with a status, all sections): **done** 30, **missing** 101, **different** 75, n/a 4.
+Counts (rows with a status, all sections): **done** 50, **missing** 89, **different** 67, n/a 4, after WS-14 marked section 5 done (2026-12-18; on 2026-12-16: done 30, missing 101, different 75). Rows of other sections were not re-checked.
 
 ## 0. Facts that apply to every Rust row
 
@@ -249,36 +249,42 @@ Node calls GitHub through Octokit (`octokit` 4.1.4, which retries 5xx answers an
 
 ## 5. WebSocket (`/ws/yjs/...`) as Node has it on this branch
 
+**Update (WS-14, 2026-12-18):** wave B ported protocol v2 from `main` (D-058.1); every row below is now **done**, with
+the parity file that pins it (`tests/parity/test/ws/`, passing against Node and Rust; Rust-only files skip on Node).
+The Rust column points at `rust-server/src/ws/`; `rust-server/docs/ws-port.md` maps each part to its Node or Phase C
+source, lists the intentional differences (§5) and the full test map (§6). The paragraph below is the original
+2026-12-16 text.
+
 The protocol will change before Rust ports it. The reconnect fix (open PR #4, branch `origin/fix/reconnect-duplication`, design in `docs/reconnect-duplication-2026-12-04.md` on that branch) adds: a `?v=2` gate (no `v=2` → 1008 before authorization), per-tab `?session=` ids, a lineage id per in-memory doc, `seq` on updates, `saved` acknowledgements and `savedSeq`, `missing`/`diskHash` in `sync`, based restores answered by `restored`, history entries for restores, and 1013 limits. Later, the perf plan's Phase C replaces the JSON number arrays with binary incremental Yjs updates. **Rust ports whatever is on `main` when the WebSocket milestone starts**; the rows below describe this branch and are the floor, not the target.
 
 | Item | Node | Rust | Status | Notes |
 |---|---|---|---|---|
-| Route `/ws/yjs/:projectId/:filePath{.+}` (file path may contain `/`) | `ws/yjs-route.ts:25-27` | `main.rs:70` | **different** | Fact 1: never matches. |
-| The upgrade always succeeds; a refused socket is closed with 1008 "Unauthorized" before anything is sent; no doc is created, no file read | `ws/yjs-route.ts:35-49` | — | **missing** | Rust never refuses. |
-| Credentials: cookie `token`, else `?token=` | `ws/yjs-route.ts:32` | `main.rs:84-96` | **different** | Rust reads `?token=` only. |
-| `?shareToken=` | `ws/yjs-route.ts:33` | — | **missing** | |
-| Authorization: project id valid, file path safe (no filesystem access), project exists; a JWT whose user exists → owner, or the collaborator's permission; a share link for this same project that is active, unexpired and under maxUses → the link's permission; both → the higher; neither → refuse | `ws/authorize.ts:39-112` | `main.rs:95-127` | **different** | Rust: no checks; anyone, for any project id, gets `read`; collaborators get their row. |
-| `userInfo {userId, displayName, avatarUrl}` loaded for presence and history | `ws/authorize.ts:71-80` | — | **missing** | |
-| Message cap 8 MiB: `ws` maxPayload closes with 1009; a handler guard closes with 1009 "Message too big" | `ws/yjs-route.ts:68-77`; `ws/yjs-server.ts:29-31, 51-59, 428-431` | — | **missing** | axum defaults: 64 MiB messages, 16 MiB frames. |
-| Opening a path: `stat`; only ENOENT counts as missing; any other stat error → 1008 "File cannot be opened" (logged); on disk but not a regular file → 1008 "Not a file", even when its doc is still in memory; missing and the owner is a guest (or the owner lookup failed) → 1008 "File not found"; missing and a real owner → empty doc, the first save creates the file. On Node 22, `statSync(…, {throwIfNoEntry:false})` hides ENOTDIR, which is why Node calls plain `statSync`; Rust must treat only `io::ErrorKind::NotFound` as missing | `ws/yjs-server.ts:94-112, 303-317` | `ws/yrs_server.rs:27` | **missing** | Rust reads with `read_to_string().ok()`: any error is an empty doc. |
-| Initial message `{"type":"sync","data":[…]}`: the whole doc as a v1 update, bytes as a JSON number array | `ws/yjs-server.ts:411-418` | `ws/yrs_server.rs:119-128` | **done** | |
-| Doc built once per `projectId:filePath` from disk into Y.Text `content` | `ws/yjs-server.ts:157-204` | `ws/yrs_server.rs:23-42, 97-112` | **done** | |
-| `update`: ignored for `read`; applied; relayed as `{"type":"update","data":[…]}` to the file's other open sockets | `ws/yjs-server.ts:435-457` | `ws/yrs_server.rs:161-181` | **done** | |
-| `awareness`: relayed to the file's other open sockets | `ws/yjs-server.ts:458-464` | `ws/yrs_server.rs:183-187` | **done** | Node re-serialises the parsed JSON; Rust forwards the text. |
-| Malformed messages ignored; binary frames parsed as UTF-8 JSON too | `ws/yjs-server.ts:432-468` | `main.rs:163-171` | **different** | Rust drops binary frames. |
-| Save timing: the first change arms one 5 s timer (later changes do not restart it); saves only when dirty | `ws/yjs-server.ts:189-192, 206-212` | `ws/yrs_server.rs:143-151` | **different** | Rust runs a 5 s loop per socket, each persisting. |
-| A failed write closes every socket of the doc with 1011 "Could not save the file" and keeps it dirty | `ws/yjs-server.ts:243-255` | `storage/mod.rs:20-26` | **missing** | Rust swallows write errors. |
-| A save never crashes the process | `ws/yjs-server.ts:220-231, 281-301` | `ws/yrs_server.rs:55-62` | **done** | No panic on the write path. |
-| History on save: text changed and someone edited since the last save → `edit`/modify entry by the first editor | `ws/yjs-server.ts:257-273` | — | **missing** | |
-| Thumbnail refresh on save | `ws/yjs-server.ts:278` | — | **missing** | |
-| GC: 60 s after the last socket closes, a final save, then the doc is destroyed and dropped even if that save failed; a new socket cancels the timer | `ws/yjs-server.ts:197-201, 281-301, 471-479` | `ws/yrs_server.rs:212-229` | **different** | Rust never cancels (it re-checks emptiness when the timer fires) and removes the room after releasing its lock: a socket joining in between is left on an orphaned doc. |
-| Guest caps on saves: owner's guest status cached at open; a save over 5 MB (file) or 20 MB (project, the old file counted out) is not written, all sockets close with 1009 "Document too large. Sign in to store larger documents.", dirty cleared; on a cap hit the owner is looked up again (a claimed project saves); a failed check skips the save and keeps it dirty | `ws/yjs-server.ts:61-133, 219-241` | — | **missing** | |
-| Presence: project-wide `{"type":"presence","users":[{userId, displayName, avatarUrl}…]}`, unique by user, anonymous sockets as one `{userId:"__anonymous__", displayName:"Anonymous" or "<n> anonymous", avatarUrl:null, anonymous:true}`; sent to every socket of the project after each join and leave | `ws/yjs-server.ts:319-388, 420-423, 480-486` | `ws/yrs_server.rs:130-138, 199-207` | **different** | Rust sends a per-file `{"type":"peers","count":n}` that Node does not have. |
-| Log lines quote the path (`JSON.stringify`), so a newline cannot forge a line | `ws/yjs-server.ts:251, 290, 313` | — | **missing** | |
-| Text offsets: Yjs counts UTF-16 code units | yjs 13.6.29 | yrs `Doc::new()` = `OffsetKind::Bytes` | **different** | Matters once the server edits text itself (v2 restores). |
-| Flush dirty docs on SIGTERM | none | — | **missing** | Rust-only improvement. |
-| Reconnect protocol v2 (see above) | PR #4, not on this branch | — | **missing** | Pending; port from `main` at the milestone. |
-| Phase C binary incremental updates | not started | — | n/a | Pending. |
+| Route `/ws/yjs/:projectId/:filePath{.+}` (file path may contain `/`) | `ws/yjs-route.ts:25-27` | `ws/` (wave B; `rust-server/docs/ws-port.md`) | **done** | `connect.test.ts` (nested paths; D-073 canonical paths: `live-text.test.ts`). |
+| The upgrade always succeeds; a refused socket is closed with 1008 "Unauthorized" before anything is sent; no doc is created, no file read | `ws/yjs-route.ts:35-49` | `ws/` (wave B; `rust-server/docs/ws-port.md`) | **done** | `connect.test.ts` (every authorization case as a socket). |
+| Credentials: cookie `token`, else `?token=` | `ws/yjs-route.ts:32` | `ws/` (wave B; `rust-server/docs/ws-port.md`) | **done** | `connect.test.ts`. |
+| `?shareToken=` | `ws/yjs-route.ts:33` | `ws/` (wave B; `rust-server/docs/ws-port.md`) | **done** | `connect.test.ts`, `budget.test.ts` (D-086 per-link budgets). |
+| Authorization: project id valid, file path safe (no filesystem access), project exists; a JWT whose user exists → owner, or the collaborator's permission; a share link for this same project that is active, unexpired and under maxUses → the link's permission; both → the higher; neither → refuse | `ws/authorize.ts:39-112` | `ws/` (wave B; `rust-server/docs/ws-port.md`) | **done** | `connect.test.ts`. |
+| `userInfo {userId, displayName, avatarUrl}` loaded for presence and history | `ws/authorize.ts:71-80` | `ws/` (wave B; `rust-server/docs/ws-port.md`) | **done** | `connect.test.ts`, `protocol.test.ts` (presence), `save.test.ts` (history author). |
+| Message cap 8 MiB: `ws` maxPayload closes with 1009; a handler guard closes with 1009 "Message too big" | `ws/yjs-route.ts:68-77`; `ws/yjs-server.ts:29-31, 51-59, 428-431` | `ws/` (wave B; `rust-server/docs/ws-port.md`) | **done** | `connect.test.ts`, `attack.test.ts` (deleteSplits(500k) and inFrameDeleteSplits(150k) over the cap: 1009). |
+| Opening a path: `stat`; only ENOENT counts as missing; any other stat error → 1008 "File cannot be opened" (logged); on disk but not a regular file → 1008 "Not a file", even when its doc is still in memory; missing and the owner is a guest (or the owner lookup failed) → 1008 "File not found"; missing and a real owner → empty doc, the first save creates the file. On Node 22, `statSync(…, {throwIfNoEntry:false})` hides ENOTDIR, which is why Node calls plain `statSync`; Rust must treat only `io::ErrorKind::NotFound` as missing | `ws/yjs-server.ts:94-112, 303-317` | `ws/` (wave B; `rust-server/docs/ws-port.md`) | **done** | `save.test.ts` ("File cannot be opened", "Not a file", guest-owned missing files). |
+| Initial message `{"type":"sync","data":[…]}`: the whole doc as a v1 update, bytes as a JSON number array | `ws/yjs-server.ts:411-418` | `ws/` (wave B; `rust-server/docs/ws-port.md`) | **done** | `connect.test.ts`. |
+| Doc built once per `projectId:filePath` from disk into Y.Text `content` | `ws/yjs-server.ts:157-204` | `ws/` (wave B; `rust-server/docs/ws-port.md`) | **done** | `connect.test.ts`, `sessions.test.ts`. |
+| `update`: ignored for `read`; applied; relayed as `{"type":"update","data":[…]}` to the file's other open sockets | `ws/yjs-server.ts:435-457` | `ws/` (wave B; `rust-server/docs/ws-port.md`) | **done** | `protocol.test.ts`. |
+| `awareness`: relayed to the file's other open sockets | `ws/yjs-server.ts:458-464` | `ws/` (wave B; `rust-server/docs/ws-port.md`) | **done** | `protocol.test.ts` (awareness > 64 KiB dropped, D-056; the D-078 bucket in `budget.test.ts`). |
+| Malformed messages ignored; binary frames parsed as UTF-8 JSON too | `ws/yjs-server.ts:432-468` | `ws/` (wave B; `rust-server/docs/ws-port.md`) | **done** | `protocol.test.ts`, `connect.test.ts`. |
+| Save timing: the first change arms one 5 s timer (later changes do not restart it); saves only when dirty | `ws/yjs-server.ts:189-192, 206-212` | `ws/` (wave B; `rust-server/docs/ws-port.md`) | **done** | `save.test.ts`. |
+| A failed write closes every socket of the doc with 1011 "Could not save the file" and keeps it dirty | `ws/yjs-server.ts:243-255` | `ws/` (wave B; `rust-server/docs/ws-port.md`) | **done** | `save.test.ts`. |
+| A save never crashes the process | `ws/yjs-server.ts:220-231, 281-301` | `ws/` (wave B; `rust-server/docs/ws-port.md`) | **done** | `save.test.ts`. |
+| History on save: text changed and someone edited since the last save → `edit`/modify entry by the first editor | `ws/yjs-server.ts:257-273` | `ws/` (wave B; `rust-server/docs/ws-port.md`) | **done** | `save.test.ts`. |
+| Thumbnail refresh on save | `ws/yjs-server.ts:278` | `ws/` (wave B; `rust-server/docs/ws-port.md`) | **done** | Rust: `ws/persist.rs` notifies thumbnails after each write; `thumbnails::tests` (UNIT_ONLY.md: the render itself is not a socket-visible event). |
+| GC: 60 s after the last socket closes, a final save, then the doc is destroyed and dropped even if that save failed; a new socket cancels the timer | `ws/yjs-server.ts:197-201, 281-301, 471-479` | `ws/` (wave B; `rust-server/docs/ws-port.md`) | **done** | `save.test.ts`. |
+| Guest caps on saves: owner's guest status cached at open; a save over 5 MB (file) or 20 MB (project, the old file counted out) is not written, all sockets close with 1009 "Document too large. Sign in to store larger documents.", dirty cleared; on a cap hit the owner is looked up again (a claimed project saves); a failed check skips the save and keeps it dirty | `ws/yjs-server.ts:61-133, 219-241` | `ws/` (wave B; `rust-server/docs/ws-port.md`) | **done** | `save.test.ts`, `reconnect.test.ts`. |
+| Presence: project-wide `{"type":"presence","users":[{userId, displayName, avatarUrl}…]}`, unique by user, anonymous sockets as one `{userId:"__anonymous__", displayName:"Anonymous" or "<n> anonymous", avatarUrl:null, anonymous:true}`; sent to every socket of the project after each join and leave | `ws/yjs-server.ts:319-388, 420-423, 480-486` | `ws/` (wave B; `rust-server/docs/ws-port.md`) | **done** | `connect.test.ts`, `protocol.test.ts`; D-087's send rule on broadcasts: `attack.test.ts`. |
+| Log lines quote the path (`JSON.stringify`), so a newline cannot forge a line | `ws/yjs-server.ts:251, 290, 313` | `ws/` (wave B; `rust-server/docs/ws-port.md`) | **done** | Rust unit test `ws::doc::tests::open_error_log_line_escapes_newlines` (log lines are not part of parity). |
+| Text offsets: Yjs counts UTF-16 code units | yjs 13.6.29 | `ws/` (wave B; `rust-server/docs/ws-port.md`) | **done** | Rust builds its documents with UTF-16 offsets (D-048); `reconnect.test.ts` (non-BMP text), `protocol.test.ts` (restores). |
+| Flush dirty docs on SIGTERM | none | `ws/` (wave B; `rust-server/docs/ws-port.md`) | **done** | `shutdown.test.ts` (1001 and the flush), `shutdown-recovery.test.ts` (recovery files, D-076 amended). Rust-only improvement. |
+| Reconnect protocol v2 (see above) | PR #4, not on this branch | `ws/` (wave B; `rust-server/docs/ws-port.md`) | **done** | `sessions.test.ts`, `reconnect.test.ts` (the real web client), `protocol.test.ts`. |
+| Phase C binary incremental updates | not started | — | n/a | Not ported: v3 is not on `main` (D-058.1). |
 
 ## 6. Background jobs
 

@@ -12,7 +12,7 @@
 //! `Handle::block_on` on the server's runtime.
 
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use tokio::runtime::Handle;
 
@@ -86,11 +86,32 @@ impl Mirror {
 
     /// Apply `update` to the mirror within the deadline.
     pub fn prove(&mut self, update: &[u8], identity: Option<Arc<str>>) -> Proof {
+        self.prove_timed(update, identity, false).0
+    }
+
+    /// `prove`, placing the frame by cost (D-093.2: `large` frames apply only in LARGE or
+    /// quarantine; a document on a small slot answers `Missing` and reloads in LARGE), and the
+    /// part of the call that was not this job's own execution (D-093.1): the wait for the slot
+    /// and the pipe when the mirror applied it (the call's time minus the worker's own time), the
+    /// whole call when it was `Missing`; zero otherwise.
+    pub fn prove_timed(&mut self, update: &[u8], identity: Option<Arc<str>>, large: bool) -> (Proof, Duration) {
         let Some(pool) = self.pool.as_ref() else {
-            return Proof::Applied;
+            return (Proof::Applied, Duration::ZERO);
         };
         let update: Arc<[u8]> = Arc::from(update);
-        match self.handle.block_on(pool.apply(self.doc_id, identity, update)) {
+        let started = Instant::now();
+        let outcome = self.handle.block_on(pool.apply_placed(self.doc_id, identity, update, large));
+        let wall = started.elapsed();
+        let wait = match &outcome {
+            ApplyOutcome::Applied { own_ms, .. } => wall.saturating_sub(Duration::from_secs_f64(own_ms.max(0.0) / 1000.0)),
+            ApplyOutcome::Missing { .. } => wall,
+            _ => Duration::ZERO,
+        };
+        (self.settle(pool.clone(), outcome), wait)
+    }
+
+    fn settle(&mut self, pool: ApplyPool, outcome: ApplyOutcome) -> Proof {
+        match outcome {
             ApplyOutcome::Applied { structs, .. } => {
                 self.loaded = true;
                 self.structs = structs;
@@ -399,5 +420,126 @@ pub(crate) mod tests {
         assert_eq!(honest.prove(&u, None), Proof::Busy);
         assert_eq!(honest.ensure_loaded(&|| encode(&h)), None);
         assert_eq!(workers(), Vec::<String>::new());
+    }
+
+    /// The debug-only apply delay (worker.rs) for updates of at least `min_bytes`, in this
+    /// process's environment until the guard drops: every apply process spawned meanwhile inherits
+    /// it (the pool passes it through). The caller holds `serial()`.
+    #[cfg(debug_assertions)]
+    struct ApplyDelay;
+
+    #[cfg(debug_assertions)]
+    impl ApplyDelay {
+        fn set(ms: u64, min_bytes: usize) -> ApplyDelay {
+            std::env::set_var(crate::ws::worker::TEST_APPLY_DELAY_ENV, format!("{ms}:{min_bytes}"));
+            ApplyDelay
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    impl Drop for ApplyDelay {
+        fn drop(&mut self) {
+            std::env::remove_var(crate::ws::worker::TEST_APPLY_DELAY_ENV);
+        }
+    }
+
+    // D-093.1: a cheap frame queued in its slot behind a slow job is charged its own apply, not the
+    // wait: the worker measures the job, and `prove_timed` reports the rest of the call as wait,
+    // which `FrameParts` keeps out of the session, identity and spend record.
+    #[cfg(debug_assertions)]
+    #[test]
+    fn d093_a_cheap_frame_behind_a_slow_job_is_charged_its_own_apply() {
+        use crate::config::V2Charge;
+        use crate::ws::budget::FrameParts;
+        let _serial = serial();
+        let rt = runtime();
+        let mut c = config(Duration::from_secs(5), 1);
+        c.job_deadline = Duration::from_secs(5);
+        let pool = ApplyPool::new(c);
+        const DELAY_MS: u64 = 600;
+        // One small slot: both documents share it; only the 8 KiB frame is delayed.
+        let _delay = ApplyDelay::set(DELAY_MS, 8_000);
+        let mut slow = Mirror::new(Some(pool.clone()), rt.handle().clone(), 1);
+        let mut cheap = Mirror::new(Some(pool.clone()), rt.handle().clone(), 2);
+        let s = rebuilt(&slow.ensure_loaded(&|| encode(&server_doc("Hello world"))).expect("loaded"));
+        let h = rebuilt(&cheap.ensure_loaded(&|| encode(&server_doc("Hello world"))).expect("loaded"));
+        let big = insert(&s, 7, 0, &"y".repeat(10_000));
+        assert!(big.len() >= 8_000);
+        let slow_job = std::thread::spawn(move || {
+            let t = Instant::now();
+            let (proof, wait) = slow.prove_timed(&big, attacker(), false);
+            (proof, wait, t.elapsed())
+        });
+        // Let the slow job reach the worker, then queue the cheap one behind it.
+        std::thread::sleep(Duration::from_millis(150));
+        let u = insert(&h, 8, 0, "x");
+        let t = Instant::now();
+        let (proof, wait) = cheap.prove_timed(&u, Some(Arc::from("user:honest")), false);
+        let wall = t.elapsed();
+        assert_eq!(proof, Proof::Applied);
+        let (slow_proof, slow_wait, slow_wall) = slow_job.join().unwrap();
+        assert_eq!(slow_proof, Proof::Applied);
+        // The cheap frame waited for most of the slow job (~450 ms) and applied in well under 50 ms.
+        assert!(wall >= Duration::from_millis(300), "the cheap frame queued: {wall:?}");
+        let own = wall - wait;
+        assert!(own < Duration::from_millis(50), "own {own:?} of {wall:?}");
+        // The slow job's own time is its delay; it waited for nothing.
+        assert!(slow_wall - slow_wait >= Duration::from_millis(DELAY_MS), "{slow_wall:?} {slow_wait:?}");
+        assert!(slow_wait < Duration::from_millis(50), "{slow_wait:?}");
+        // What the budgets see: the session and identity pay ~own; the process bucket the whole wall.
+        let ms = |d: Duration| d.as_secs_f64() * 1000.0;
+        let parts = FrameParts { rest_ms: ms(own), wait_ms: ms(wait), ..Default::default() };
+        for mode in [V2Charge::Reduced, V2Charge::Full] {
+            assert!(parts.session_ms(mode) < 50.0, "{mode:?}: {}", parts.session_ms(mode));
+        }
+        assert!(parts.own_ms() < 50.0);
+        assert!((parts.full_ms() - ms(wall)).abs() < 1.0);
+        finish(&rt, &pool);
+    }
+
+    // D-093.2: a frame predicted expensive (`large`) is applied in LARGE: its document leaves the
+    // small slot (Missing, then a reload there), so a cheap frame on another document of that small
+    // slot completes while the large frame is still running.
+    #[cfg(debug_assertions)]
+    #[test]
+    fn d093_a_cheap_frame_completes_while_a_large_frame_runs() {
+        let _serial = serial();
+        let rt = runtime();
+        let mut c = config(Duration::from_secs(5), 1);
+        c.job_deadline = Duration::from_secs(5);
+        let pool = ApplyPool::new(c);
+        const DELAY_MS: u64 = 1_000;
+        let _delay = ApplyDelay::set(DELAY_MS, 8_000);
+        let mut heavy = Mirror::new(Some(pool.clone()), rt.handle().clone(), 1);
+        let mut cheap = Mirror::new(Some(pool.clone()), rt.handle().clone(), 2);
+        let s = rebuilt(&heavy.ensure_loaded(&|| encode(&server_doc("Hello world"))).expect("loaded"));
+        let h = rebuilt(&cheap.ensure_loaded(&|| encode(&server_doc("Hello world"))).expect("loaded"));
+        let big = insert(&s, 7, 0, &"y".repeat(10_000));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let large_job = std::thread::spawn(move || {
+            // The actor's step 5: Missing (moved off the small slot), reload in LARGE, prove again.
+            let (first, _) = heavy.prove_timed(&big, attacker(), true);
+            assert_eq!(first, Proof::Missing { charge_to: None });
+            // The LARGE process spawns now (with the delay hook).
+            assert!(heavy.ensure_loaded(&|| encode(&s)).is_some());
+            tx.send(()).unwrap();
+            let t = Instant::now();
+            let (second, _) = heavy.prove_timed(&big, attacker(), true);
+            (second, t.elapsed())
+        });
+        // The cheap document's process is the small slot; the heavy one now lives in LARGE.
+        rx.recv().unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        let u = insert(&h, 8, 0, "x");
+        let t = Instant::now();
+        let (proof, _) = cheap.prove_timed(&u, None, false);
+        let cheap_wall = t.elapsed();
+        assert_eq!(proof, Proof::Applied);
+        assert!(!large_job.is_finished(), "the large frame is still running");
+        assert!(cheap_wall < Duration::from_millis(300), "the cheap frame did not wait: {cheap_wall:?}");
+        let (second, large_wall) = large_job.join().unwrap();
+        assert_eq!(second, Proof::Applied);
+        assert!(large_wall >= Duration::from_millis(DELAY_MS), "{large_wall:?}");
+        finish(&rt, &pool);
     }
 }

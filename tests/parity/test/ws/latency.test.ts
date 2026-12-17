@@ -1,0 +1,740 @@
+// Keystroke latency of honest tabs while attackers keep the apply processes busy (plan §5.2 WS-14; D-068, D-069.2,
+// D-070; perf/phase-c:docs/phase-c-for-rust.md, "Acceptance tests for the Rust server" item 2). Rust only, release
+// build only, and only on request: PARITY_WS_LATENCY=1, and the 1-minute load average (os.loadavg, what `uptime`
+// prints) under 16 (C-D049.9). Otherwise every row is skipped with a message. Run it alone, under .swarm/heavy.sh.
+//
+// The bound (HO item 2, stated in rust-server/docs/ws-port.md): an honest typist's keystroke round trip, from its
+// frame's send to another tab's receipt of the relay, has p99 ≤ 400 ms when its document's mirror is on another apply
+// process than the attackers'. Rows:
+//   1. a typist on a V2_MAX document (200k structs, whole-state frames of about 7.8 MB of JSON, as the v2 web client
+//      sends them), without and then with a concurrent attacker on another document, at the machine's own speed;
+//   2. a sustained attack under a VPS-like slowdown (D-069.2), once with YJS_PROCESS_BUDGET_CORES=2 and once with 4
+//      (D-070): several attacker identities send the costliest frames the default limits admit, continuously, while
+//      honest typists on other documents type, and (N4, ws-review-fixes-plan-2.md) several more identities stream
+//      8 MiB frames that carry no update, so honest frames queue for in-flight permits behind 8 MiB acquires (the
+//      in-flight caps at their defaults). It reports the round trips, the server's CPU over time against the slowed
+//      box's capacity, and when the first attack frame was refused by the budgets.
+//
+// The attack frame. D-069 asked for frames that run to the apply deadline. Since the split-offset patch (D-091) no
+// frame the default limits admit comes near D-082's 600 ms: the slowest, wideDelete(1.5M), applies in 109 ms on the
+// M1 and cannot be built under HARD over a socket, and the old slow shapes (descendingOriginSplits, the last-to-first
+// replace-all) apply in 10-30 ms. A deadline-hitting frame exists only with the debug-only YJS_TEST_APPLY_DELAY_MS hook,
+// which a release build does not have. So each attacker sends mergePairs(150k), admitted at about two thirds of
+// max_merge_moves, on a fresh document each time: the costliest admitted frame that is cheap to set up (its base is
+// "Hello world"). Every one is applied, on the main document and in the apply process.
+//
+// Slowdown (macOS): the server runs under `taskpolicy -c background`, which its apply processes inherit. That clamps
+// it to a fixed CPU capacity of about one M1 P-core shared by every thread (a 4-core VPS 4× slower is one such core):
+// one busy thread runs about 2.8× slower than unclamped and four concurrent ones about 3.5× each. The row measures the
+// factor itself and reports it. Elsewhere the slowdown rows are skipped.
+//
+// Placement: a document's mirror goes to the small apply process holding the fewest mirrors, at load (D-062.7). The
+// rows put every honest document on process 0 (opening a throwaway document on process 1 between them, then letting it
+// unload), with enough idle honest documents there that the attackers' documents all go to process 1. One more typist
+// is placed on process 1 on purpose: its round trips are reported, not bounded (a frame there waits behind the
+// attackers' applies, and behind a kill of up to D-082's 600 ms if one ever comes).
+import { execFileSync, spawn, type ChildProcess } from "node:child_process";
+import { appendFileSync, chmodSync, existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { loadavg, tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import * as Y from "yjs";
+import { authCookie } from "../../src/auth.js";
+import { createProject, createUser, openDb, type Db } from "../../src/db.js";
+import { startServer, stopAll, type TestServer } from "../../src/server.js";
+import { REPO_ROOT, TARGET } from "../../src/target.js";
+import { connect, syncDoc, until, updateFrame, type WsConn } from "../../src/ws.js";
+import {
+  fragment,
+  largeUndo,
+  mergePairs,
+  paste,
+  prose,
+  replaceAll,
+  rng,
+  serverDoc,
+  structCount,
+  type Built,
+} from "../../../../apps/server/scripts/crdt-bench/shapes.js";
+
+const LOAD = loadavg()[0];
+const WANTED = process.env.PARITY_WS_LATENCY === "1" && TARGET === "rust";
+const RUN = WANTED && LOAD < 16;
+const DARWIN = process.platform === "darwin";
+if (!WANTED) console.log("latency.test.ts: skipped (set PARITY_WS_LATENCY=1 and PARITY_TARGET=rust)");
+else if (!RUN) console.log(`latency.test.ts: skipped, the 1-minute load average is ${LOAD.toFixed(2)} (≥ 16, C-D049.9)`);
+
+/** HO item 2: the round-trip p99 of an honest typist on another apply process than the attackers. */
+const P99_BOUND_MS = 400;
+/** The process bucket per core, multiplied by YJS_PROCESS_BUDGET_CORES (D-070): D-093.3's capacity, Phase C's refill. */
+const PROCESS_CAPACITY_PER_CORE = 2_000;
+const PROCESS_REFILL_PER_CORE = 700;
+const RELEASE_BIN = `${REPO_ROOT}/rust-server/target/release/typst-editor-server`;
+const SLOW_DOWN = "Too many costly changes; slow down";
+
+const conns: WsConn[] = [];
+const dbs: Db[] = [];
+const children: ChildProcess[] = [];
+const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+const savedUpTo = (c: WsConn, seq: number) => c.messages.some((m) => m.type === "saved" && (m.seq ?? 0) >= seq);
+let sid = 0;
+const session = (tag: string) => `tab-${tag}-${(++sid).toString().padStart(6, "0")}`;
+let scratch = "";
+
+function report(line: string): void {
+  console.log(line);
+  const file = process.env.PARITY_WS_REPORT;
+  if (file) appendFileSync(file, `${line}\n`);
+}
+
+function quantile(xs: number[], q: number): number {
+  if (xs.length === 0) return NaN;
+  const s = [...xs].sort((a, b) => a - b);
+  return s[Math.min(s.length - 1, Math.floor(q * s.length))];
+}
+const fmt = (xs: number[]) =>
+  `n ${xs.length}, p50 ${quantile(xs, 0.5).toFixed(1)} ms, p99 ${quantile(xs, 0.99).toFixed(1)} ms, max ${Math.max(...xs).toFixed(1)} ms`;
+
+beforeAll(() => {
+  if (!RUN) return;
+  if (process.env.RUST_SERVER_BIN === undefined) {
+    if (!existsSync(RELEASE_BIN)) throw new Error(`latency.test.ts needs a release build: bash .swarm/cargo.sh build --release (${RELEASE_BIN})`);
+    process.env.RUST_SERVER_BIN = RELEASE_BIN;
+  }
+  scratch = mkdtempSync(join(tmpdir(), "ws-latency-"));
+});
+
+afterAll(async () => {
+  for (const c of conns) c.terminate();
+  for (const d of dbs) d.close();
+  for (const p of children) p.kill("SIGKILL");
+  await stopAll();
+  if (scratch) rmSync(scratch, { recursive: true, force: true });
+});
+
+interface World {
+  server: TestServer;
+  db: Db;
+}
+
+async function boot(env: Record<string, string>, slowed: boolean): Promise<World> {
+  const real = process.env.RUST_SERVER_BIN ?? RELEASE_BIN;
+  let bin = real;
+  if (slowed) {
+    bin = join(scratch, "slowed-server.sh");
+    writeFileSync(bin, `#!/bin/sh\nexec /usr/sbin/taskpolicy -c background "${real}" "$@"\n`);
+    chmodSync(bin, 0o755);
+  }
+  const saved = process.env.RUST_SERVER_BIN;
+  process.env.RUST_SERVER_BIN = bin;
+  try {
+    const server = await startServer({ env: { YJS_SAVE_DEBOUNCE_MS: "1000", YJS_GC_MS: "1000", ...env } });
+    const db = openDb(server);
+    dbs.push(db);
+    return { server, db };
+  } finally {
+    process.env.RUST_SERVER_BIN = saved;
+  }
+}
+
+function open(w: World, projectId: string, cookie: string, tag: string, file: string): WsConn {
+  const c = connect(w.server, projectId, file, { cookie, session: session(tag) });
+  conns.push(c);
+  return c;
+}
+
+/** `updates` merged `per` at a time: each merged frame is causally complete given the ones before it. */
+function grouped(updates: Uint8Array[], per: number): Uint8Array[] {
+  const out: Uint8Array[] = [];
+  for (let i = 0; i < updates.length; i += per) out.push(Y.mergeUpdates(updates.slice(i, i + per)));
+  return out;
+}
+
+/** The history of a document of about `target` structs, built as `fragmentedTo` builds it, `per` transactions per frame. */
+function fragmentedHistory(target: number, seed: number, per: number): Uint8Array[] {
+  const r = rng(seed);
+  const text = prose(r, 2000);
+  const doc = serverDoc(text);
+  const updates: Uint8Array[] = [];
+  doc.on("update", (u: Uint8Array) => updates.push(u));
+  while (structCount(doc) < target) doc.transact(() => fragment(doc, 1000, [11, 12, 13], r));
+  return [Y.encodeStateAsUpdate(serverDoc(text)), ...grouped(updates, per)];
+}
+
+/**
+ * Install frames for `built.base` of a shapes.ts row whose base is `text` edited by `build` (as its builder makes it,
+ * same seed): the edits `per` transactions a frame, as editors made them (one frame of the whole base can be over the
+ * cost limits), then whatever else the base holds (largeUndo's select-all delete) as a last frame.
+ */
+function baseFrames(built: Built, text: string, build: (doc: Y.Doc) => void, per: number): Uint8Array[] {
+  const doc = serverDoc(text);
+  const updates: Uint8Array[] = [];
+  doc.on("update", (u: Uint8Array) => updates.push(u));
+  build(doc);
+  const sv = Y.encodeStateVector(doc);
+  expect(Buffer.from(sv)).toEqual(Buffer.from(Y.encodeStateVector(built.base)));
+  return [Y.encodeStateAsUpdate(serverDoc(text)), ...grouped(updates, per), Y.encodeStateAsUpdate(built.base, sv)];
+}
+
+/** Sends `frames` over `c` and waits until the last is saved. */
+async function install(c: WsConn, frames: Uint8Array[], label: string): Promise<void> {
+  frames.forEach((u, i) => c.sendRaw(updateFrame(u, { seq: i + 1 })));
+  await Promise.race([
+    until(() => savedUpTo(c, frames.length), `${label} installed`, 300_000),
+    c.closed.then((x) => {
+      throw new Error(`${label}: refused while installing: ${x.code} "${x.reason}"`);
+    }),
+  ]);
+}
+
+// ── CPU ────────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+/** Seconds of CPU time `ps` reports for `pids`, summed. */
+function cpuSeconds(pids: string[]): number {
+  if (pids.length === 0) return 0;
+  let out: string;
+  try {
+    out = execFileSync("ps", ["-o", "time=", "-p", pids.join(",")], { encoding: "utf-8" });
+  } catch {
+    return 0;
+  }
+  let total = 0;
+  for (const line of out.split("\n").map((l) => l.trim()).filter(Boolean)) {
+    const parts = line.split(":").map(Number);
+    let s = 0;
+    for (const p of parts) s = s * 60 + p;
+    total += s;
+  }
+  return total;
+}
+
+/** The server listening on `port` and its apply processes. */
+function serverPids(port: number): string[] {
+  const pid = execFileSync("lsof", ["-nP", `-iTCP:${port}`, "-sTCP:LISTEN", "-t"], { encoding: "utf-8" }).trim().split("\n")[0];
+  let kids: string[];
+  try {
+    kids = execFileSync("pgrep", ["-P", pid], { encoding: "utf-8" }).trim().split("\n").filter(Boolean);
+  } catch {
+    kids = [];
+  }
+  return [pid, ...kids];
+}
+
+const SPIN = "let x = 0; for (;;) x = (x * 1103515245 + 12345) | 0;";
+const BURN = "const t = performance.now(); let x = 0; for (let i = 0; i < 2e8; i++) x = (x * 1103515245 + 12345) | 0; console.log(performance.now() - t + (x & 0));";
+
+/** Wall ms of `n` concurrent copies of a fixed loop, clamped or not (the median copy). */
+async function burn(n: number, clamped: boolean): Promise<number> {
+  const runs = Array.from({ length: n }, () =>
+    new Promise<number>((resolve, reject) => {
+      const args = clamped ? ["-c", "background", process.execPath, "-e", BURN] : ["-e", BURN];
+      const p = spawn(clamped ? "/usr/sbin/taskpolicy" : process.execPath, args, { stdio: ["ignore", "pipe", "inherit"] });
+      let out = "";
+      p.stdout.on("data", (d: Buffer) => (out += d.toString()));
+      p.on("exit", () => resolve(Number(out.trim())));
+      p.on("error", reject);
+    }),
+  );
+  return quantile(await Promise.all(runs), 0.5);
+}
+
+/** The clamped box's capacity in `ps` CPU seconds per second: 8 clamped spinners for 4 s. */
+async function capacity(): Promise<number> {
+  const ps = Array.from({ length: 8 }, () => spawn("/usr/sbin/taskpolicy", ["-c", "background", process.execPath, "-e", SPIN], { stdio: "ignore" }));
+  children.push(...ps);
+  await sleep(1500);
+  const pids = ps.map((p) => String(p.pid));
+  const a = cpuSeconds(pids);
+  await sleep(4000);
+  const b = cpuSeconds(pids);
+  for (const p of ps) p.kill("SIGKILL");
+  return (b - a) / 4;
+}
+
+// ── Typists and attackers ─────────────────────────────────────────────────────────────────────────────────────────
+
+/**
+ * An honest tab typing one keystroke at a time at a random place and sending its whole state, as the v2 web client
+ * does, at most every `gapMs`; a reader tab on the same document times each relay.
+ */
+class Typist {
+  readonly rtts: number[] = [];
+  readonly at: number[] = [];
+  closed: { code: number; reason: string } | null = null;
+  private running = false;
+  private loop: Promise<void> | undefined;
+  private doc!: Y.Doc;
+  private readonly r = rng(99);
+
+  constructor(
+    readonly name: string,
+    private readonly typist: WsConn,
+    private readonly reader: WsConn,
+    private readonly gapMs: number,
+  ) {}
+
+  async ready(): Promise<void> {
+    this.doc = syncDoc(await this.typist.next("sync", { ms: 120_000 }));
+    await this.reader.next("sync", { ms: 120_000 });
+    this.doc.clientID = 77_777 + sid;
+    void this.typist.closed.then((c) => (this.closed ??= c));
+    void this.reader.closed.then((c) => (this.closed ??= c));
+  }
+
+  start(): void {
+    this.running = true;
+    this.loop = this.run();
+  }
+
+  private async run(): Promise<void> {
+    let seq = 0;
+    while (this.running && this.closed === null) {
+      const text = this.doc.getText("content");
+      text.insert(Math.floor(this.r() * (text.length + 1)), prose(this.r, 1));
+      const frame = updateFrame(Y.encodeStateAsUpdate(this.doc), { seq: ++seq });
+      const after = this.reader.messages.length;
+      const t0 = performance.now();
+      this.typist.sendRaw(frame);
+      try {
+        await this.reader.next("update", { after, ms: 60_000 });
+      } catch {
+        break;
+      }
+      const ms = performance.now() - t0;
+      this.rtts.push(ms);
+      this.at.push(t0);
+      await sleep(Math.max(0, this.gapMs - ms));
+    }
+  }
+
+  async stop(): Promise<void> {
+    this.running = false;
+    await this.loop;
+  }
+
+  between(from: number, to: number): number[] {
+    return this.rtts.filter((_, i) => this.at[i] >= from && this.at[i] < to);
+  }
+}
+
+interface Attempt {
+  t: number;
+  identity: number;
+  kind: "connect refused" | "seed refused" | "applied" | "killed" | "frame refused" | "busy" | "other";
+  code: number;
+  reason: string;
+  ms: number;
+}
+
+/**
+ * Attackers: `identities` accounts, each in a loop until `stop()`: a fresh project, the shape's base installed, then
+ * mergePairs(150k) (see the header: the costliest admitted frame). A refused connect is retried after 250 ms.
+ */
+class Attack {
+  readonly attempts: Attempt[] = [];
+  private running = true;
+  private loops: Promise<void>[] = [];
+  private readonly shape = mergePairs(150_000);
+  private readonly base = Y.encodeStateAsUpdate(this.shape.base);
+
+  constructor(
+    private readonly w: World,
+    private readonly identities: number,
+  ) {}
+
+  async start(): Promise<void> {
+    const ids = await Promise.all(
+      Array.from({ length: this.identities }, async (_, i) => {
+        const user = createUser(this.w.db, `Attacker ${i}`);
+        return { i, user, cookie: await authCookie(user) };
+      }),
+    );
+    this.loops = ids.map((id) => this.loop(id));
+  }
+
+  private async loop(id: { i: number; user: string; cookie: string }): Promise<void> {
+    while (this.running) {
+      const projectId = createProject(this.w.server, this.w.db, id.user, { "main.typ": "" });
+      const c = open(this.w, projectId, id.cookie, `atk${id.i}`, "main.typ");
+      const t = performance.now();
+      const first = await Promise.race([c.next("sync", { ms: 60_000 }).then(() => null, () => null), c.closed]);
+      if (first !== null) {
+        this.attempts.push({ t, identity: id.i, kind: "connect refused", code: first.code, reason: first.reason, ms: performance.now() - t });
+        await sleep(250);
+        continue;
+      }
+      c.sendRaw(updateFrame(this.base, { seq: 1 }));
+      const seeded = await Promise.race([until(() => savedUpTo(c, 1), "seed", 60_000).then(() => null, () => null), c.closed]);
+      if (seeded !== null) {
+        this.attempts.push({ t, identity: id.i, kind: "seed refused", code: seeded.code, reason: seeded.reason, ms: performance.now() - t });
+        continue;
+      }
+      const t0 = performance.now();
+      c.sendRaw(updateFrame(this.shape.updates[0], { seq: 2 }));
+      const end = await Promise.race([
+        c.closed,
+        until(() => savedUpTo(c, 2), "attack saved", 60_000).then(
+          () => ({ code: 0, reason: "applied" }),
+          () => ({ code: 0, reason: "no answer" }),
+        ),
+      ]);
+      const ms = performance.now() - t0;
+      const kind: Attempt["kind"] =
+        end.reason === "applied"
+          ? "applied"
+          : end.reason === "Document reset; reconnect" || end.reason === "Update too costly to apply; reconnect"
+            ? "killed"
+            : end.reason === SLOW_DOWN
+              ? "frame refused"
+              : end.reason === "Server busy; reconnect"
+                ? "busy"
+                : "other";
+      this.attempts.push({ t: t0, identity: id.i, kind, code: end.code, reason: end.reason, ms });
+      c.terminate();
+    }
+  }
+
+  async stop(): Promise<void> {
+    this.running = false;
+    await Promise.all(this.loops);
+  }
+}
+
+/**
+ * N4: `identities` accounts, each streaming 8 MiB frames that carry no update (ignored) to a document of its own,
+ * keeping up to 32 MiB unsent in its client, until `stop()`; a closed socket reconnects after 250 ms. Honest frames then
+ * wait for in-flight permits (FIFO) behind these 8 MiB acquires.
+ */
+class Flood {
+  sentMiB = 0;
+  readonly closes = new Map<string, number>();
+  private running = true;
+  private loops: Promise<void>[] = [];
+  private static readonly FRAME = `{"type":"x","data":[${"1,".repeat((8 * 1024 * 1024 - 64) / 2 - 1)}1]}`;
+
+  constructor(
+    private readonly w: World,
+    private readonly identities: number,
+  ) {}
+
+  async start(): Promise<void> {
+    for (let i = 0; i < this.identities; i++) {
+      const user = createUser(this.w.db, `Flooder ${i}`);
+      const cookie = await authCookie(user);
+      this.loops.push(this.loop(i, user, cookie));
+    }
+  }
+
+  private async loop(i: number, user: string, cookie: string): Promise<void> {
+    const projectId = createProject(this.w.server, this.w.db, user, { "f.typ": "" });
+    while (this.running) {
+      const c = open(this.w, projectId, cookie, `flood${i}`, "f.typ");
+      const ok = await Promise.race([c.next("sync", { ms: 60_000 }).then(() => true, () => false), c.closed.then(() => false)]);
+      while (ok && this.running && c.ws.readyState === 1) {
+        if (c.ws.bufferedAmount < 32 * 1024 * 1024) {
+          c.sendRaw(Flood.FRAME);
+          this.sentMiB += 8;
+        }
+        await sleep(5);
+      }
+      const end = await Promise.race([c.closed, sleep(50).then(() => ({ code: 0, reason: "open at stop" }))]);
+      const key = `${end.code} ${end.reason}`;
+      this.closes.set(key, (this.closes.get(key) ?? 0) + 1);
+      c.terminate();
+      if (this.running) await sleep(250);
+    }
+  }
+
+  async stop(): Promise<void> {
+    this.running = false;
+    await Promise.all(this.loops);
+  }
+
+  summary(): string {
+    return [...this.closes].map(([k, n]) => `${k} ×${n}`).join(", ");
+  }
+}
+
+/**
+ * Opens `honest` documents so that every one of them lands on apply process 0: before each, the previous one's
+ * neighbour on process 1 is a throwaway document, which then unloads (YJS_GC_MS 1 s) and leaves process 1 empty.
+ */
+async function placeOnProcessZero(w: World, honest: { projectId: string; cookie: string; file: string }[]): Promise<WsConn[]> {
+  const owner = createUser(w.db, "Placer");
+  const cookie = await authCookie(owner);
+  const opened: WsConn[] = [];
+  for (const [i, h] of honest.entries()) {
+    const c = open(w, h.projectId, h.cookie, `own${i}`, h.file);
+    await c.next("sync", { ms: 60_000 });
+    opened.push(c);
+    const throwaway = createProject(w.server, w.db, owner, { "x.typ": "" });
+    const t = open(w, throwaway, cookie, "throwaway", "x.typ");
+    await t.next("sync", { ms: 60_000 });
+    t.terminate();
+  }
+  // The throwaway documents unload after YJS_GC_MS (1 s), and their mirrors with them.
+  await sleep(4000);
+  return opened;
+}
+
+// ── Row 1: V2_MAX ──────────────────────────────────────────────────────────────────────────────────────────────────
+
+describe.skipIf(!RUN)("keystroke round trip on a V2_MAX document, with and without an attacker on another document (release build)", () => {
+  it("p99 ≤ 400 ms both ways", async () => {
+    const w = await boot({}, false);
+    const user = createUser(w.db, "Typist");
+    const cookie = await authCookie(user);
+    const docs = Array.from({ length: 8 }, (_, i) => ({ projectId: createProject(w.server, w.db, user, { "main.typ": i === 0 ? "" : "idle" }), cookie, file: "main.typ" }));
+    const owners = await placeOnProcessZero(w, docs);
+    const t0 = performance.now();
+    const frames = fragmentedHistory(200_000, 7, 10);
+    const built = performance.now() - t0;
+    await install(owners[0], frames, "V2_MAX");
+    const typist = new Typist(
+      "V2_MAX",
+      open(w, docs[0].projectId, cookie, "typist", "main.typ"),
+      open(w, docs[0].projectId, cookie, "reader", "main.typ"),
+      50,
+    );
+    await typist.ready();
+    const start = performance.now();
+    const load0 = loadavg()[0];
+    typist.start();
+    await until(() => typist.rtts.length >= 80, "80 keystrokes without an attacker", 300_000);
+    const mid = performance.now();
+    const attack = new Attack(w, 1);
+    await attack.start();
+    await until(() => typist.rtts.length >= 160 || typist.closed !== null, "80 keystrokes with an attacker", 600_000);
+    const end = performance.now();
+    await typist.stop();
+    await attack.stop();
+    const load1 = loadavg()[0];
+    const without = typist.between(start, mid);
+    const withAttack = typist.between(mid, end);
+    const hits = attack.attempts.filter((a) => a.kind === "applied" || a.kind === "killed");
+    const kinds = new Map<string, number>();
+    for (const a of attack.attempts) kinds.set(a.kind, (kinds.get(a.kind) ?? 0) + 1);
+    const v2max = applied(frames);
+    report(
+      `V2_MAX row (release, 1×): ${structCount(v2max)} structs, ` +
+        `frame ${(updateFrame(Y.encodeStateAsUpdate(v2max)).length / 1e6).toFixed(2)} MB of JSON, history built in ${(built / 1000).toFixed(1)} s; ` +
+        `load ${load0.toFixed(2)} → ${load1.toFixed(2)}; without an attacker ${fmt(without)}; with an attacker (${[...kinds].map(([k, n]) => `${k} ${n}`).join(", ")}; ` +
+        `attack frame to saved ${hits.map((k) => Math.round(k.ms)).join("/")} ms) ${fmt(withAttack)}`,
+    );
+    expect(typist.closed).toBeNull();
+    expect(hits.length).toBeGreaterThan(0);
+    expect(quantile(without, 0.99)).toBeLessThanOrEqual(P99_BOUND_MS);
+    expect(quantile(withAttack, 0.99)).toBeLessThanOrEqual(P99_BOUND_MS);
+  }, 1_200_000);
+});
+
+function applied(frames: Uint8Array[]): Y.Doc {
+  const d = new Y.Doc();
+  for (const f of frames) Y.applyUpdate(d, f);
+  return d;
+}
+
+// ── Row 2: sustained attack at a VPS-like slowdown ─────────────────────────────────────────────────────────────────
+
+describe.skipIf(!RUN || !DARWIN)("a sustained multi-identity attack at a VPS-like 4× slowdown (D-069.2, D-070; release build, macOS)", () => {
+  const IDENTITIES = 6;
+  /** N4: identities streaming 8 MiB frames without an update, with the in-flight caps at their defaults. */
+  const FLOODERS = 3;
+  const SECONDS = 60;
+  let factor1 = 0;
+  let factor4 = 0;
+  let box = 0;
+
+  beforeAll(async () => {
+    const plain = await burn(1, false);
+    factor1 = (await burn(1, true)) / plain;
+    factor4 = (await burn(4, true)) / plain;
+    box = await capacity();
+    report(
+      `slowdown: taskpolicy -c background; one thread ${factor1.toFixed(2)}× slower, four concurrent threads ${factor4.toFixed(2)}× each; ` +
+        `box capacity ${box.toFixed(2)} ps-CPU-s/s (8 clamped spinners); load ${loadavg()[0].toFixed(2)}`,
+    );
+  }, 120_000);
+
+  for (const cores of [2, 4]) {
+    it(`YJS_PROCESS_BUDGET_CORES=${cores}: honest typists on the other apply process keep p99 ≤ 400 ms; the budgets refuse attack frames before the box saturates`, async () => {
+      const w = await boot({ YJS_APPLY_WORKERS: "2", YJS_PROCESS_BUDGET_CORES: String(cores) }, true);
+      const user = createUser(w.db, "Honest");
+      const cookie = await authCookie(user);
+      // Process 0: three typists' documents and five idle ones (so the attackers' documents, at most 7 open at once
+      // with the shared typist's, all fit on process 1 by the fewest-mirrors rule).
+      const docs = Array.from({ length: 8 }, () => ({ projectId: createProject(w.server, w.db, user, { "main.typ": "" }), cookie, file: "main.typ" }));
+      const owners = await placeOnProcessZero(w, docs);
+      // Process 1: the shared typist's document.
+      const sharedDoc = { projectId: createProject(w.server, w.db, user, { "main.typ": "" }), cookie, file: "main.typ" };
+      const sharedOwner = open(w, sharedDoc.projectId, cookie, "shared", "main.typ");
+      await sharedOwner.next("sync", { ms: 60_000 });
+      // Ordinary documents of about 10k structs (about 400 KB of JSON per whole-state frame).
+      for (const [i, o] of [...owners.slice(0, 3), sharedOwner].entries()) await install(o, fragmentedHistory(10_000, 20 + i, 10), `doc ${i}`);
+
+      const typists = [0, 1, 2].map(
+        (i) =>
+          new Typist(`other ${i}`, open(w, docs[i].projectId, cookie, `t${i}`, "main.typ"), open(w, docs[i].projectId, cookie, `r${i}`, "main.typ"), 100),
+      );
+      const shared = new Typist("shared", open(w, sharedDoc.projectId, cookie, "ts", "main.typ"), open(w, sharedDoc.projectId, cookie, "rs", "main.typ"), 100);
+      for (const t of [...typists, shared]) await t.ready();
+
+      const pids = serverPids(w.server.port);
+      const load0 = loadavg()[0];
+      const start = performance.now();
+      for (const t of [...typists, shared]) t.start();
+      await sleep(5000);
+      const attack = new Attack(w, IDENTITIES);
+      const attackStart = performance.now();
+      await attack.start();
+      const flood = new Flood(w, FLOODERS);
+      await flood.start();
+      const cpu: { t: number; use: number }[] = [];
+      let last = cpuSeconds(serverPids(w.server.port));
+      let lastT = performance.now();
+      while (performance.now() - attackStart < SECONDS * 1000) {
+        await sleep(1000);
+        const now = performance.now();
+        const c = cpuSeconds(serverPids(w.server.port));
+        cpu.push({ t: (now - attackStart) / 1000, use: (c - last) / ((now - lastT) / 1000) });
+        last = c;
+        lastT = now;
+      }
+      await attack.stop();
+      await flood.stop();
+      const attackEnd = performance.now();
+      await sleep(3000);
+      for (const t of [...typists, shared]) await t.stop();
+      const load1 = loadavg()[0];
+
+      const before = typists.flatMap((t) => t.between(start, attackStart));
+      const during = typists.flatMap((t) => t.between(attackStart, attackEnd));
+      const sharedDuring = shared.between(attackStart, attackEnd);
+      const rel = (a: Attempt) => ((a.t - attackStart) / 1000).toFixed(1);
+      const refused = attack.attempts.filter((a) => a.kind === "connect refused" || a.kind === "frame refused");
+      const firstRefusal = refused.length > 0 ? Math.min(...refused.map((a) => a.t)) : NaN;
+      const kinds = new Map<string, number>();
+      for (const a of attack.attempts) kinds.set(a.kind, (kinds.get(a.kind) ?? 0) + 1);
+      const util = (x: number) => `${Math.round((100 * x) / box)}%`;
+      const peak = Math.max(...cpu.map((c) => c.use));
+      const firstSaturated = cpu.find((c) => c.use >= 0.95 * box);
+      report(
+        [
+          `sustained attack, YJS_PROCESS_BUDGET_CORES=${cores} (process bucket ${cores * PROCESS_CAPACITY_PER_CORE} ms, refill ${cores * PROCESS_REFILL_PER_CORE} ms/s), YJS_APPLY_WORKERS=2, ${IDENTITIES} identities, ${SECONDS} s, load ${load0.toFixed(2)} → ${load1.toFixed(2)}, server pids ${pids.length}`,
+          `  honest typists on process 0: before the attack ${fmt(before)}; during ${fmt(during)}; closed: ${typists.map((t) => (t.closed ? `${t.closed.code} ${t.closed.reason}` : "no")).join(", ")}`,
+          `  the typist sharing process 1 with the attackers: during ${sharedDuring.length > 0 ? fmt(sharedDuring) : "none"}; closed: ${shared.closed ? `${shared.closed.code} ${shared.closed.reason}` : "no"}`,
+          `  attempts: ${[...kinds].map(([k, n]) => `${k} ${n}`).join(", ")}; attack frame to saved, p50 ${quantile(attack.attempts.filter((a) => a.kind === "applied").map((a) => a.ms), 0.5).toFixed(0)} ms`,
+          `  N4 flood: ${FLOODERS} identities streamed ${flood.sentMiB} MiB of 8 MiB frames without an update; closes: ${flood.summary()}`,
+          `  first budget refusal of an attack at ${Number.isNaN(firstRefusal) ? "never" : `${((firstRefusal - attackStart) / 1000).toFixed(1)} s`}; refusals (s:identity): ${refused.map((a) => `${rel(a)}:${a.identity}`).join(" ")}`,
+          `  server CPU, % of the box (1 s steps): ${cpu.map((c) => util(c.use)).join(" ")}; peak ${util(peak)}; first ≥ 95 %: ${firstSaturated ? `${firstSaturated.t.toFixed(0)} s` : "never"}`,
+        ].join("\n"),
+      );
+      expect(typists.every((t) => t.closed === null)).toBe(true);
+      // D-093.4: the account's fourth tab, on the attackers' apply process, is not shed either.
+      expect(shared.closed).toBeNull();
+      expect(during.length).toBeGreaterThan(50);
+      expect(attack.attempts.some((a) => a.kind === "applied" || a.kind === "killed")).toBe(true);
+      expect(quantile(during, 0.99)).toBeLessThanOrEqual(P99_BOUND_MS);
+      // D-069.2: if the box saturates, the budgets were already refusing attack frames before it did.
+      if (firstSaturated) {
+        expect(refused.length).toBeGreaterThan(0);
+        expect(firstRefusal - attackStart).toBeLessThan(firstSaturated.t * 1000);
+      }
+    }, 1_200_000);
+  }
+
+  // PERF-1 (the planner's added case for D-093.3's smaller process bucket): on an otherwise idle server at the same
+  // slowdown, one honest account sends the biggest must-accept rows back to back, each on its own document (the
+  // builders of shapes.ts): undo select-all on the 50k-edit document, the 10k replace-all, and the largest paste row
+  // whose frame fits the 8 MiB v2 cap. A second tab on each of those documents and a typist (with its reader) on
+  // another document stay open and keep receiving updates. Nobody gets a 1013 or 1008, and the process bucket never
+  // goes below zero (the server logs its level after every charge with RUST_LOG=yjs_budget=debug).
+  for (const cores of [2, 4]) {
+    it(`YJS_PROCESS_BUDGET_CORES=${cores}: one honest account's heaviest must-accept frames back to back shed nobody, and the process bucket never refuses`, async () => {
+      const w = await boot({ YJS_APPLY_WORKERS: "2", YJS_PROCESS_BUDGET_CORES: String(cores), RUST_LOG: "info,yjs_budget=debug" }, true);
+      const user = createUser(w.db, "Heavy");
+      const cookie = await authCookie(user);
+      const MAX_FRAME = 8 * 1024 * 1024;
+      const one = (b: Built) => (b.updates.length === 1 ? b.updates[0] : Y.mergeUpdates(b.updates));
+      // "a. paste 6 MB" if its frame fits the cap, else "a. paste 2 MB" (fixtures.ts).
+      let pasteRow = { name: "a. paste 6 MB", built: paste(6_000_000) };
+      if (updateFrame(one(pasteRow.built), { seq: 2 }).length > MAX_FRAME) pasteRow = { name: "a. paste 2 MB", built: paste(2_000_000) };
+      // The bases, as shapes.ts builds them (fragmentedBase(200_000, 50_000, 4); replaceAll's 1 MB of "foo" every 100
+      // chars, then 10,000 edits), installed 1,000 edits a frame.
+      const undoBuilt = largeUndo(50_000);
+      const r4 = rng(4);
+      const undoText = prose(r4, 200_000);
+      const replaceBuilt = replaceAll(10_000);
+      const r8 = rng(8);
+      const replaceText = Array.from({ length: 10_000 }, () => `${prose(r8, 96)} foo`).join("");
+      const rows = [
+        { name: "c. undo select-all, 50k-edit doc", built: undoBuilt, base: baseFrames(undoBuilt, undoText, (d) => fragment(d, 50_000, [21, 22, 23], r4), 1_000) },
+        { name: "e. replace-all 10,000", built: replaceBuilt, base: baseFrames(replaceBuilt, replaceText, (d) => fragment(d, 10_000, [21, 22, 23], r8), 1_000) },
+        { ...pasteRow, base: [Y.encodeStateAsUpdate(pasteRow.built.base)] },
+      ];
+      const docs = [];
+      for (const [i, row] of rows.entries()) {
+        const projectId = createProject(w.server, w.db, user, { "main.typ": "" });
+        const owner = open(w, projectId, cookie, `heavy${i}`, "main.typ");
+        await owner.next("sync", { ms: 60_000 });
+        await install(owner, row.base, row.name);
+        const reader = open(w, projectId, cookie, `heavyr${i}`, "main.typ");
+        await reader.next("sync", { ms: 120_000 });
+        const frame = updateFrame(one(row.built), { seq: row.base.length + 1 });
+        expect(frame.length).toBeLessThanOrEqual(MAX_FRAME);
+        docs.push({ row, owner, reader, frame });
+      }
+      const otherDoc = { projectId: createProject(w.server, w.db, user, { "main.typ": "" }), cookie, file: "main.typ" };
+      const otherOwner = open(w, otherDoc.projectId, cookie, "other", "main.typ");
+      await otherOwner.next("sync", { ms: 60_000 });
+      await install(otherOwner, fragmentedHistory(10_000, 40, 10), "other doc");
+      const typist = new Typist("other", open(w, otherDoc.projectId, cookie, "to", "main.typ"), open(w, otherDoc.projectId, cookie, "ro", "main.typ"), 100);
+      await typist.ready();
+      const all = [...docs.flatMap((d) => [d.owner, d.reader]), otherOwner];
+      const closes: string[] = [];
+      for (const c of all) void c.closed.then((x) => closes.push(`${x.code} ${x.reason}`));
+
+      const logFrom = w.server.output().length;
+      const load0 = loadavg()[0];
+      typist.start();
+      await sleep(3000);
+      const marks = docs.map((d) => d.reader.messages.length);
+      const t0 = performance.now();
+      for (const d of docs) d.owner.sendRaw(d.frame);
+      const done: number[] = [];
+      await Promise.all(
+        docs.map(async (d, i) => {
+          await Promise.race([
+            until(() => savedUpTo(d.owner, d.row.base.length + 1) && d.reader.messages.slice(marks[i]).some((m) => m.type === "update"), `${d.row.name} saved and relayed`, 600_000),
+            d.owner.closed.then((x) => {
+              throw new Error(`${d.row.name}: closed ${x.code} "${x.reason}"`);
+            }),
+          ]);
+          done[i] = performance.now() - t0;
+        }),
+      );
+      const burstEnd = performance.now();
+      await sleep(3000);
+      await typist.stop();
+      const load1 = loadavg()[0];
+
+      const levels = [...w.server.output().slice(logFrom).matchAll(/process budget (-?\d+) ms of (\d+) after/g)].map((m) => Number(m[1]));
+      const capacity = cores * PROCESS_CAPACITY_PER_CORE;
+      const lowest = Math.min(...levels);
+      const duringBurst = typist.between(t0, burstEnd);
+      report(
+        [
+          `honest heavy burst, YJS_PROCESS_BUDGET_CORES=${cores} (process bucket ${capacity} ms, refill ${cores * PROCESS_REFILL_PER_CORE} ms/s), 4× emulation, load ${load0.toFixed(2)} → ${load1.toFixed(2)}`,
+          `  rows (frame MB of JSON, send to saved and relayed ms): ${docs.map((d, i) => `${d.row.name} ${(d.frame.length / 1e6).toFixed(2)} MB ${Math.round(done[i])} ms`).join("; ")}`,
+          `  process bucket: lowest ${lowest.toFixed(0)} ms of ${capacity} over ${levels.length} charges${lowest < 0 ? `; it would need a capacity of ${Math.ceil(capacity - lowest)} ms` : ""}`,
+          `  typist on another document during the burst: ${duringBurst.length > 0 ? fmt(duringBurst) : "none"}; closed: ${typist.closed ? `${typist.closed.code} ${typist.closed.reason}` : "no"}; other closes: ${closes.join(", ") || "none"}`,
+        ].join("\n"),
+      );
+      expect(closes).toEqual([]);
+      expect(typist.closed).toBeNull();
+      expect(duringBurst.length).toBeGreaterThan(0);
+      expect(levels.length).toBeGreaterThan(0);
+      expect(lowest).toBeGreaterThanOrEqual(0);
+    }, 1_200_000);
+  }
+});

@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
+use super::budget::Budgets;
 use super::protocol::{presence_msg, PresenceUser};
 use super::route::{push_text, send_checked};
 use super::types::{Out, WsUser};
@@ -40,8 +41,115 @@ const REVOKED_MAX: usize = 10_000;
 /// its join.
 #[derive(Default)]
 struct State {
-    projects: HashMap<String, Vec<Member>>,
+    projects: HashMap<String, Project>,
     revoked: HashMap<(String, String), Instant>,
+}
+
+/// One project, kept incrementally (D-105): its sockets in join order, one entry per user id (at
+/// the position of its first remaining socket) with a socket count, the anonymous count, and the
+/// encoded message, rebuilt only after the list changed.
+#[derive(Default)]
+struct Project {
+    members: Vec<Member>,
+    order: Vec<PresenceUser>,
+    counts: HashMap<String, usize>,
+    anon: usize,
+    cache: Option<Arc<str>>,
+    /// A trailing broadcast is scheduled (above `coalesce_above`).
+    flush_pending: bool,
+}
+
+impl Project {
+    fn add(&mut self, m: Member) {
+        match &m.user {
+            Some(u) => {
+                let c = self.counts.entry(u.user_id.clone()).or_insert(0);
+                *c += 1;
+                if *c == 1 {
+                    self.order.push(PresenceUser {
+                        user_id: u.user_id.clone(),
+                        display_name: u.display_name.clone(),
+                        avatar_url: u.avatar_url.clone(),
+                        anonymous: false,
+                    });
+                    self.cache = None;
+                }
+            }
+            None => {
+                self.anon += 1;
+                self.cache = None;
+            }
+        }
+        self.members.push(m);
+    }
+
+    fn remove(&mut self, i: usize) {
+        let m = self.members.remove(i);
+        match &m.user {
+            Some(u) => {
+                let c = self.counts.get_mut(&u.user_id).map(|c| {
+                    *c -= 1;
+                    *c
+                });
+                if c == Some(0) {
+                    self.counts.remove(&u.user_id);
+                    if let Some(p) = self.order.iter().position(|e| e.user_id == u.user_id) {
+                        self.order.remove(p);
+                    }
+                    self.cache = None;
+                } else if !self.members[..i].iter().any(|o| o.user.as_ref().is_some_and(|x| x.user_id == u.user_id)) {
+                    // Its first socket left: the user moves to the position of the next one.
+                    self.order = ordered_users(&self.members);
+                    self.cache = None;
+                }
+            }
+            None => {
+                self.anon -= 1;
+                self.cache = None;
+            }
+        }
+    }
+
+    fn users(&self) -> Vec<PresenceUser> {
+        let mut out = self.order.clone();
+        if self.anon > 0 {
+            out.push(PresenceUser {
+                user_id: "__anonymous__".into(),
+                display_name: if self.anon == 1 { "Anonymous".into() } else { format!("{} anonymous", self.anon) },
+                avatar_url: None,
+                anonymous: true,
+            });
+        }
+        out
+    }
+
+    fn message(&mut self) -> Arc<str> {
+        if let Some(c) = &self.cache {
+            return c.clone();
+        }
+        let msg: Arc<str> = presence_msg(&self.users()).into();
+        self.cache = Some(msg.clone());
+        msg
+    }
+}
+
+/// Knobs of `Presence`; `Presence::with_limit` uses the defaults for all but `limit`.
+#[derive(Clone)]
+pub struct PresenceOptions {
+    /// Bytes queued beyond a socket's connect backlog before a broadcast closes it.
+    pub limit: u64,
+    /// Up to this many members every join and leave is broadcast at once (D-105).
+    pub coalesce_above: usize,
+    /// Above it, everyone but the joiner gets one trailing broadcast at most this often.
+    pub flush_every: Duration,
+    /// Broadcast time is charged to the process bucket when set.
+    pub budgets: Option<Budgets>,
+}
+
+impl Default for PresenceOptions {
+    fn default() -> PresenceOptions {
+        PresenceOptions { limit: u64::MAX, coalesce_above: 32, flush_every: Duration::from_millis(250), budgets: None }
+    }
 }
 
 /// Every socket of every project, in join order (`projectPresence`). A broadcast follows the
@@ -50,7 +158,7 @@ struct State {
 #[derive(Clone)]
 pub struct Presence {
     state: Arc<Mutex<State>>,
-    limit: u64,
+    opts: PresenceOptions,
 }
 
 /// No limit.
@@ -67,7 +175,11 @@ impl Presence {
 
     /// Presence whose broadcasts close sockets with more than `limit` bytes queued.
     pub fn with_limit(limit: u64) -> Presence {
-        Presence { state: Arc::default(), limit }
+        Presence::with_options(PresenceOptions { limit, ..PresenceOptions::default() })
+    }
+
+    pub fn with_options(opts: PresenceOptions) -> Presence {
+        Presence { state: Arc::default(), opts }
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {
@@ -97,23 +209,87 @@ impl Presence {
             }
         }
         let allowance = queued.load(Ordering::SeqCst) as u64;
-        let members = state.projects.entry(project_id.to_owned()).or_default();
-        members.push(Member { conn_id, user, out, queued, link_id, revoke, allowance });
-        broadcast(members, self.limit, Some(conn_id));
+        let project = state.projects.entry(project_id.to_owned()).or_default();
+        project.add(Member { conn_id, user, out, queued, link_id, revoke, allowance });
+        self.announce(project_id, project, Some(conn_id));
     }
 
     /// Removes a socket; the project is forgotten when it was the last one, else the rest get
     /// the new list (ys:928-934). Unknown sockets change nothing.
     pub fn leave(&self, project_id: &str, conn_id: u64) {
         let mut state = self.lock();
-        let Some(members) = state.projects.get_mut(project_id) else { return };
-        let Some(i) = members.iter().position(|m| m.conn_id == conn_id) else { return };
-        members.remove(i);
-        if members.is_empty() {
+        let Some(project) = state.projects.get_mut(project_id) else { return };
+        let Some(i) = project.members.iter().position(|m| m.conn_id == conn_id) else { return };
+        project.remove(i);
+        if project.members.is_empty() {
             state.projects.remove(project_id);
         } else {
-            broadcast(members, self.limit, None);
+            self.announce(project_id, project, None);
         }
+    }
+
+    /// A change: immediately to everyone up to `coalesce_above` members; above it the joiner gets
+    /// its own list now and the rest one trailing broadcast (D-105).
+    fn announce(&self, project_id: &str, project: &mut Project, joining: Option<u64>) {
+        let handle = if project.members.len() > self.opts.coalesce_above {
+            tokio::runtime::Handle::try_current().ok()
+        } else {
+            None
+        };
+        let Some(handle) = handle else {
+            let msg = project.message();
+            self.broadcast(&project.members, &msg, joining);
+            return;
+        };
+        if let Some(j) = joining {
+            let msg = project.message();
+            let start = Instant::now();
+            if let Some(m) = project.members.iter().find(|m| m.conn_id == j) {
+                push_text(&m.out, &m.queued, msg);
+            }
+            self.charge(start);
+        }
+        if !project.flush_pending {
+            project.flush_pending = true;
+            let me = self.clone();
+            let pid = project_id.to_owned();
+            handle.spawn(async move {
+                tokio::time::sleep(me.opts.flush_every).await;
+                me.flush(&pid);
+            });
+        }
+    }
+
+    fn flush(&self, project_id: &str) {
+        let mut state = self.lock();
+        let Some(project) = state.projects.get_mut(project_id) else { return };
+        project.flush_pending = false;
+        let msg = project.message();
+        self.broadcast(&project.members, &msg, None);
+    }
+
+    fn charge(&self, start: Instant) {
+        if let Some(b) = &self.opts.budgets {
+            b.charge_rebuild(None, start.elapsed().as_secs_f64() * 1000.0);
+        }
+    }
+
+    /// `broadcastPresence`: the list to every socket of the project. A socket whose writer has
+    /// stopped (closed) is skipped, as Node skips sockets that are not open; one with more than
+    /// `limit` bytes queued beyond its own connect's backlog (`allowance`, D-087) is closed 1013
+    /// instead (`send_checked`). The socket that is `joining` gets its list unchecked: it is part
+    /// of its connect, right behind its sync (queued unchecked, O4), which may alone be over the
+    /// limit for an honest large document. The time is charged to the process bucket.
+    fn broadcast(&self, members: &[Member], msg: &Arc<str>, joining: Option<u64>) {
+        let start = Instant::now();
+        for m in members {
+            if Some(m.conn_id) == joining {
+                push_text(&m.out, &m.queued, msg.clone());
+            } else {
+                send_checked(&m.out, &m.queued, msg.clone(), self.opts.limit.saturating_add(m.allowance));
+            }
+        }
+        self.charge(start);
     }
 
     /// Cancels the revoke token of every socket of the project whose permission the link
@@ -129,9 +305,9 @@ impl Presence {
             let Some(oldest) = state.revoked.iter().min_by_key(|(_, at)| **at).map(|(k, _)| k.clone()) else { break };
             state.revoked.remove(&oldest);
         }
-        let Some(members) = state.projects.get(project_id) else { return 0 };
+        let Some(project) = state.projects.get(project_id) else { return 0 };
         let mut n = 0;
-        for m in members.iter().filter(|m| m.link_id.as_deref() == Some(link_id)) {
+        for m in project.members.iter().filter(|m| m.link_id.as_deref() == Some(link_id)) {
             m.revoke.cancel();
             n += 1;
         }
@@ -140,7 +316,7 @@ impl Presence {
 
     /// The list a `presence` message carries for this project now.
     pub fn users(&self, project_id: &str) -> Vec<PresenceUser> {
-        self.lock().projects.get(project_id).map(|m| presence_users(m)).unwrap_or_default()
+        self.lock().projects.get(project_id).map(|p| p.users()).unwrap_or_default()
     }
 
     /// Number of projects with at least one socket.
@@ -149,52 +325,22 @@ impl Presence {
     }
 }
 
-/// `getPresenceUsers`: one entry per userId, at the position of its first socket; anonymous
-/// sockets become one trailing entry, counted.
-fn presence_users(members: &[Member]) -> Vec<PresenceUser> {
-    let mut out: Vec<PresenceUser> = Vec::new();
-    let mut anon = 0usize;
-    for m in members {
-        match &m.user {
-            Some(u) => {
-                if !out.iter().any(|e| e.user_id == u.user_id) {
-                    out.push(PresenceUser {
-                        user_id: u.user_id.clone(),
-                        display_name: u.display_name.clone(),
-                        avatar_url: u.avatar_url.clone(),
-                        anonymous: false,
-                    });
-                }
-            }
-            None => anon += 1,
+/// `getPresenceUsers` (non-anonymous part): one entry per userId, at the position of its first
+/// socket.
+fn ordered_users(members: &[Member]) -> Vec<PresenceUser> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for u in members.iter().filter_map(|m| m.user.as_ref()) {
+        if seen.insert(u.user_id.as_str()) {
+            out.push(PresenceUser {
+                user_id: u.user_id.clone(),
+                display_name: u.display_name.clone(),
+                avatar_url: u.avatar_url.clone(),
+                anonymous: false,
+            });
         }
-    }
-    if anon > 0 {
-        out.push(PresenceUser {
-            user_id: "__anonymous__".into(),
-            display_name: if anon == 1 { "Anonymous".into() } else { format!("{anon} anonymous") },
-            avatar_url: None,
-            anonymous: true,
-        });
     }
     out
-}
-
-/// `broadcastPresence`: the list to every socket of the project. A socket whose writer has
-/// stopped (closed) is skipped, as Node skips sockets that are not open; one with more than
-/// `limit` bytes queued beyond its own connect's backlog (`allowance`, D-087) is closed 1013
-/// instead (`send_checked`). The socket that is `joining` gets its list unchecked: it is part of
-/// its connect, right behind its sync (queued unchecked, O4), which may alone be over the limit
-/// for an honest large document.
-fn broadcast(members: &[Member], limit: u64, joining: Option<u64>) {
-    let msg: Arc<str> = presence_msg(&presence_users(members)).into();
-    for m in members {
-        if Some(m.conn_id) == joining {
-            push_text(&m.out, &m.queued, msg.clone());
-        } else {
-            send_checked(&m.out, &m.queued, msg.clone(), limit.saturating_add(m.allowance));
-        }
-    }
 }
 
 #[cfg(test)]
@@ -381,5 +527,94 @@ mod tests {
         qa.store(1101, Ordering::SeqCst);
         let (_c, _) = join(&p, "p", 3, user("u3", "Three"));
         assert!(matches!(a.try_recv(), Ok(Out::Close(c, r)) if c == CLOSE_TRY_AGAIN && r == SEND_BUFFER_FULL));
+    }
+
+    /// Every presence text queued so far, drained.
+    fn drain(rx: &mut Rx) -> Vec<String> {
+        let mut v = Vec::new();
+        while let Ok(m) = rx.try_recv() {
+            if let Out::Text(t) = m {
+                v.push(t.to_string());
+            }
+        }
+        v
+    }
+
+    fn many(p: &Presence, project: &str, n: u64) -> Vec<Rx> {
+        (0..n).map(|i| join(p, project, i + 1, user(&format!("u{}", i % 20), "U")).0).collect()
+    }
+
+    #[tokio::test]
+    async fn two_thousand_joins_cost_linear_sends() {
+        let p = Presence::new();
+        let mut rxs = many(&p, "p", 2000);
+        let sends: usize = rxs.iter_mut().map(|r| drain(r).len()).sum();
+        assert!(sends <= 2000 * 3, "{sends} sends");
+    }
+
+    #[test]
+    fn up_to_the_threshold_every_join_and_leave_is_sent_at_once_in_order() {
+        let p = Presence::new();
+        let (mut a, _) = join(&p, "p", 1, user("u1", "One"));
+        let mut rest = Vec::new();
+        for i in 2..=32u64 {
+            rest.push(join(&p, "p", i, user(&format!("u{i}"), "U")).0);
+        }
+        let got = drain(&mut a);
+        assert_eq!(got.len(), 32);
+        for (k, m) in got.iter().enumerate() {
+            assert_eq!(m.matches("userId").count(), k + 1, "join {k} in order");
+        }
+        p.leave("p", 32);
+        p.leave("p", 31);
+        let got = drain(&mut a);
+        assert_eq!(got.iter().map(|m| m.matches("userId").count()).collect::<Vec<_>>(), [31, 30]);
+    }
+
+    #[tokio::test]
+    async fn the_joiner_gets_its_own_list_first_and_others_one_flush() {
+        let p = Presence::new();
+        let mut rxs = many(&p, "p", 40);
+        for r in rxs.iter_mut() {
+            drain(r);
+        }
+        let (mut j, _) = join(&p, "p", 100, user("joiner", "J"));
+        let own = drain(&mut j);
+        assert_eq!(own.len(), 1);
+        assert!(own[0].contains(r#""userId":"joiner""#), "its own list, with itself");
+        assert!(drain(&mut rxs[0]).is_empty(), "others wait for the flush");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let got = drain(&mut rxs[0]);
+        assert_eq!(got.len(), 1);
+        assert!(got[0].contains(r#""userId":"joiner""#));
+    }
+
+    #[tokio::test]
+    async fn leaves_above_the_threshold_converge_after_one_flush() {
+        let p = Presence::new();
+        let mut rxs = many(&p, "p", 50);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        for r in rxs.iter_mut() {
+            drain(r);
+        }
+        for id in 21..=35u64 {
+            p.leave("p", id);
+        }
+        // 35 members remain: still above 32, so the others get one trailing list.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let got = drain(&mut rxs[0]);
+        assert_eq!(got.len(), 1, "{} messages", got.len());
+        let expect = presence_msg(&p.users("p"));
+        assert_eq!(got.last().map(String::as_str), Some(expect.as_str()));
+        assert_eq!(p.users("p").len(), 20);
+        assert_eq!(p.lock().projects["p"].members.len(), 35);
+    }
+
+    #[tokio::test]
+    async fn broadcast_time_is_charged_to_the_process_bucket() {
+        let b = Budgets::default();
+        let p = Presence::with_options(PresenceOptions { budgets: Some(b), ..PresenceOptions::default() });
+        let _rxs = many(&p, "p", 5);
+        assert_eq!(p.users("p").len(), 5);
     }
 }

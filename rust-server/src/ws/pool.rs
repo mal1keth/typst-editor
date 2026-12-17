@@ -15,12 +15,21 @@
 //! - a process that dies on its own is treated as killed (AP:169-182);
 //! - shutdown ends every job, queued or in flight, and forgets every charge (AP:386-402).
 //!
+//! D-093.2 (Rust-only): a frame the actor predicts to be expensive (`apply_placed` with `large`)
+//! is applied in LARGE or quarantine only. If its document lives in a small slot, the mirror is
+//! dropped there and the apply answers `Missing{charge_to: None}`; the document is marked heavy and
+//! reloads in LARGE (it stays there until `drop_doc`), so cheap frames on small slots never queue
+//! behind an expensive one.
+//!
+//! D-093.1: APPLIED carries the job's own time measured by the worker (`own_ms`); the time a job
+//! waited for its slot is not part of it.
+//!
 //! Deadlines: a job's starts when it is written to the process (AP:223-233), but there are two:
 //! the job deadline before the worker reports PHASE (`Busy` on expiry), then the apply deadline
 //! from PHASE (`Killed`). A LOAD has the load deadline. Expiry kills the process, and the
 //! killer's document is quarantined for `quarantine_for`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::PathBuf;
 use std::process::Stdio;
@@ -50,7 +59,9 @@ pub struct PoolConfig {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum ApplyOutcome {
-    Applied { pending: bool, structs: u64, apply_ms: f64, job_ms: f64 },
+    /// `own_ms`: the job's own execution as the worker measured it (D-093.1), without any wait
+    /// for the slot or the pipe.
+    Applied { pending: bool, structs: u64, apply_ms: f64, job_ms: f64, own_ms: f64 },
     Error { job_ms: f64 },
     /// The process holds no mirror of this document: reload it. `charge_to` is the identity whose
     /// job killed the process that held the mirror; None after a drop or before any load.
@@ -94,6 +105,8 @@ struct Registry {
     lost: HashMap<u64, Option<Arc<str>>>,
     /// Documents whose job killed a process, until when they load in the quarantine slot.
     quarantine: HashMap<u64, Instant>,
+    /// Documents an expensive frame moved to LARGE (D-093.2), until `drop_doc`.
+    heavy: HashSet<u64>,
     next_job: u64,
     next_gen: u64,
     sweeper: bool,
@@ -210,6 +223,12 @@ impl ApplyPool {
     }
 
     pub async fn apply(&self, doc: u64, identity: Option<Arc<str>>, update: Arc<[u8]>) -> ApplyOutcome {
+        self.apply_placed(doc, identity, update, false).await
+    }
+
+    /// `apply`; with `large` (D-093.2) only in LARGE or quarantine: a document in a small slot is
+    /// dropped there, marked heavy and answered `Missing{charge_to: None}`, so it reloads in LARGE.
+    pub async fn apply_placed(&self, doc: u64, identity: Option<Arc<str>>, update: Arc<[u8]>, large: bool) -> ApplyOutcome {
         loop {
             let slot = {
                 let reg = self.reg();
@@ -221,6 +240,17 @@ impl ApplyPool {
                     None => return missing(&reg, doc),
                 }
             };
+            if large && slot < self.shared.small {
+                let placed = {
+                    let mut reg = self.reg();
+                    reg.heavy.insert(doc);
+                    reg.docs.remove(&doc)
+                };
+                if let Some(p) = placed {
+                    self.drop_in(doc, p).await;
+                }
+                return ApplyOutcome::Missing { charge_to: None };
+            }
             let mut guard = self.shared.slots[slot].lock().await;
             if self.shared.cancel.is_cancelled() {
                 return ApplyOutcome::Busy { job_ms: 0.0 };
@@ -247,6 +277,7 @@ impl ApplyPool {
         let placed = {
             let mut reg = self.reg();
             reg.lost.remove(&doc);
+            reg.heavy.remove(&doc);
             reg.docs.remove(&doc)
         };
         if let Some(p) = placed {
@@ -260,6 +291,7 @@ impl ApplyPool {
             reg.shut = true;
             reg.docs.clear();
             reg.lost.clear();
+            reg.heavy.clear();
         }
         self.shared.cancel.cancel();
         for slot in &self.shared.slots {
@@ -281,7 +313,8 @@ impl ApplyPool {
         reg.next_job
     }
 
-    /// Quarantine first, then LARGE by struct count, else the small slot holding fewest mirrors.
+    /// Quarantine first, then LARGE by struct count or an expensive frame (D-093.2), else the small
+    /// slot holding fewest mirrors.
     fn placement(&self, reg: &mut Registry, doc: u64, structs: u64) -> usize {
         let small = self.shared.small;
         let now = Instant::now();
@@ -289,7 +322,7 @@ impl ApplyPool {
         if reg.quarantine.contains_key(&doc) {
             return small + 1;
         }
-        if structs > self.config.large_structs {
+        if structs > self.config.large_structs || reg.heavy.contains(&doc) {
             return small;
         }
         let mut counts = vec![0usize; small];
@@ -356,7 +389,12 @@ impl ApplyPool {
                     self.reg().docs.remove(&doc);
                     self.drop_frame(guard, slot, doc).await;
                 }
-                ApplyOutcome::Applied { pending: flags & FLAG_PENDING != 0, structs, apply_ms, job_ms }
+                // D-093.1: the worker's own time; an older reply without it counts the whole job.
+                let own_ms = match reply.payload.get(9..17) {
+                    Some(_) => word(&reply.payload, 9) as f64 / 1000.0,
+                    None => job_ms,
+                };
+                ApplyOutcome::Applied { pending: flags & FLAG_PENDING != 0, structs, apply_ms, job_ms, own_ms }
             }
             Exchange::Reply { frame: reply, .. } if reply.op == ipc::OP_DROPPED => {
                 // The process holds no mirror of it after all: reload.

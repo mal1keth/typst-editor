@@ -88,6 +88,9 @@ pub struct Config {
     pub yjs_reader_ip_burst: u64,
     pub yjs_reader_ip_refill_per_s: u64,
     pub yjs_reader_pool_pct: u64,
+    /// D-093.2: `YJS_LARGE_FRAME_MS`, the predicted apply (ms at 1×) above which a frame goes to the
+    /// LARGE apply process (default 25; an integer >= 1, D-022/D-090). Feeds `Limits::large_frame_ms`.
+    pub yjs_large_frame_ms: u64,
     /// Rust-only test hook (`YJS_TEST_LIMITS`): comma-separated `field=value` overrides of
     /// `ws::limits::Limits`, applied by `Limits::from_config`. Default "".
     pub yjs_test_limits: String,
@@ -152,7 +155,7 @@ pub fn parse_port_strict(raw: &str) -> Result<u16, ConfigError> {
 }
 
 /// Every variable `from_lookup` reads.
-const ENV_NAMES: [&str; 37] = [
+const ENV_NAMES: [&str; 38] = [
     "PORT", "NODE_ENV", "JWT_SECRET", "DATA_DIR", "BASE_URL", "CORS_ORIGIN", "GITHUB_CLIENT_ID",
     "GITHUB_CLIENT_SECRET", "GITHUB_OAUTH_URL", "GITHUB_API_URL", "WEB_DIST", "TEMPLATES_DIR",
     "TYPST_FONT_DIR", "TEMPLATE_OWNER_GITHUB_LOGIN", "TYPST_BIN", "GUEST_CLEANUP_FIRST_RUN_MS",
@@ -163,6 +166,7 @@ const ENV_NAMES: [&str; 37] = [
     "YJS_SOCKET_INFLIGHT_BYTES", "YJS_DOC_INFLIGHT_BYTES", "YJS_PROCESS_INFLIGHT_BYTES",
     "YJS_AWARENESS_BURST_BYTES", "YJS_AWARENESS_REFILL_BYTES",
     "YJS_READER_IP_BURST", "YJS_READER_IP_REFILL_PER_S", "YJS_READER_POOL_PCT",
+    "YJS_LARGE_FRAME_MS",
 ];
 
 /// `YJS_APPLY_WORKERS=0` (auto): min(2, cores - 1), at least 1 (D-058.4).
@@ -310,6 +314,7 @@ impl Config {
             yjs_reader_ip_burst: int_pos("YJS_READER_IP_BURST", 120),
             yjs_reader_ip_refill_per_s: int_pos("YJS_READER_IP_REFILL_PER_S", 3),
             yjs_reader_pool_pct: int_pos("YJS_READER_POOL_PCT", 25).min(100),
+            yjs_large_frame_ms: int_pos("YJS_LARGE_FRAME_MS", 25),
             yjs_test_limits: get("YJS_TEST_LIMITS").unwrap_or_default(),
         })
     }

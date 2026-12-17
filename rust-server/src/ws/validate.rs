@@ -69,7 +69,9 @@ impl Owners {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Verdict {
-    Apply { update: Vec<u8>, claims: Vec<u64>, new_ds: Vec<(u64, u32, u32)> },
+    // SWARM-PATCH(PERF-1): D-093.2 places a frame by its estimate, which only admit computes.
+    /// `cost`: the estimate it passed (D-093.2 places the frame by it).
+    Apply { update: Vec<u8>, claims: Vec<u64>, new_ds: Vec<(u64, u32, u32)>, cost: cost::CostReport },
     /// Nothing new: no apply, go on with C6-C8.
     Nothing,
     /// 1008 with this reason.
@@ -153,7 +155,7 @@ fn admit_scanned(
     if cost::over(&report, l) {
         return Verdict::TooCostly;
     }
-    Verdict::Apply { update: reduced.update, claims, new_ds: reduced.new_ds }
+    Verdict::Apply { update: reduced.update, claims, new_ds: reduced.new_ds, cost: report }
 }
 
 #[cfg(test)]

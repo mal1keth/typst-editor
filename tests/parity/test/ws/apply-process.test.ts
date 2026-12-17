@@ -29,6 +29,13 @@ import {
 } from "../../src/ws.js";
 
 const NODE = TARGET === "node";
+/**
+ * WS-14 (D-091.3): the kill tests need the debug-only YJS_TEST_APPLY_DELAY_MS hook, which a release build does not
+ * have (`worker.rs`, `cfg(debug_assertions)`), so a release-build run (PARITY_RUST_PROFILE=release) skips them.
+ */
+const RELEASE = process.env.PARITY_RUST_PROFILE === "release" || /\/release\//.test(process.env.RUST_SERVER_BIN ?? "");
+const debugOnly = it.skipIf(RELEASE);
+if (RELEASE && !NODE) console.log("apply-process.test.ts: the three kill tests are debug-only (YJS_TEST_APPLY_DELAY_MS, D-091.3): skipped on the release build");
 const DOC_RESET = { code: 1013, reason: "Document reset; reconnect" };
 const TOO_COSTLY = { code: 1013, reason: "Update too costly to apply; reconnect" };
 const SLOW_DOWN = { code: 1013, reason: "Too many costly changes; slow down" };
@@ -146,7 +153,7 @@ function workerPids(server: TestServer): string[] {
 }
 
 describe.skipIf(NODE)("the apply process (Rust only)", () => {
-  it("kills mergePairs(150k + 2) installed on an empty file: every socket 1013, a new lineage, the sender in debt, the honest tab loses nothing", async () => {
+  debugOnly("kills mergePairs(150k + 2) installed on an empty file: every socket 1013, a new lineage, the sender in debt, the honest tab loses nothing", async () => {
     const p = await setup(kill, { "main.typ": "" });
     const honest = open(kill, p.projectId, p.owner);
     const first = await honest.next("sync", { ms: 10_000 });
@@ -173,7 +180,7 @@ describe.skipIf(NODE)("the apply process (Rust only)", () => {
     expect(await back.closed).toEqual(SLOW_DOWN);
   }, 120_000);
 
-  it("a second costly frame within the reset window closes only its sender", async () => {
+  debugOnly("a second costly frame within the reset window closes only its sender", async () => {
     const p = await setup(kill, { "main.typ": "" });
     const a = await runAttack(kill, p.projectId, p.attacker);
     expect(await a.closed).toEqual(DOC_RESET);
@@ -196,7 +203,7 @@ describe.skipIf(NODE)("the apply process (Rust only)", () => {
     expect(closed).toBeNull();
   }, 120_000);
 
-  it("a tab on another document keeps editing through the kill", async () => {
+  debugOnly("a tab on another document keeps editing through the kill", async () => {
     // One apply process (YJS_APPLY_WORKERS=1): the killed document and the other one share it, so
     // the kill takes the other document's mirror down with it (D-062.1).
     const p = await setup(kill1, { "main.typ": "", "other.typ": "" });

@@ -7,7 +7,11 @@
 //!
 //! Replies: LOAD → LOADED(u64 structs), or APPLIED with the error bit if the state does not
 //! decode or apply; APPLY → PHASE just before `apply_update`, then APPLIED(u8 flags, u64
-//! structs), or DROPPED if this process holds no mirror of the document; DROP → DROPPED.
+//! structs, u64 own µs), or DROPPED if this process holds no mirror of the document; DROP → DROPPED.
+//!
+//! D-093.1: `own µs` is the job's own execution in this process, from the frame read to the
+//! commit (decode, apply, cleanup merges): the actor charges its sender that, never the time the
+//! job queued in the slot behind other jobs.
 //!
 //! Test hook (debug builds only, EST-1): `YJS_TEST_APPLY_DELAY_MS` = `<ms>` or `<ms>:<min_bytes>`
 //! makes APPLY sleep that long after PHASE, inside the deadline, for updates of at least
@@ -15,7 +19,7 @@
 
 use std::collections::HashMap;
 use std::io::{self, BufReader, BufWriter, Write};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use yrs::inspect::Inspect;
 use yrs::updates::decoder::Decode;
@@ -76,12 +80,13 @@ fn serve(input: &mut impl io::Read, output: &mut impl Write) -> io::Result<()> {
                         mirrors.insert(frame.doc, doc);
                         reply(ipc::OP_LOADED, structs.to_le_bytes().to_vec())
                     }
-                    None => reply(ipc::OP_APPLIED, applied(FLAG_ERROR, 0)),
+                    None => reply(ipc::OP_APPLIED, applied(FLAG_ERROR, 0, Duration::ZERO)),
                 }
             }
             ipc::OP_APPLY => match mirrors.get(&frame.doc) {
                 None => reply(ipc::OP_DROPPED, Vec::new()),
                 Some(doc) => {
+                    let started = Instant::now();
                     let (flags, structs) = apply(doc, &frame.payload, || {
                         ipc::write_frame(output, &reply(ipc::OP_PHASE, Vec::new()))?;
                         output.flush()?;
@@ -90,7 +95,7 @@ fn serve(input: &mut impl io::Read, output: &mut impl Write) -> io::Result<()> {
                         }
                         Ok(())
                     })?;
-                    reply(ipc::OP_APPLIED, applied(flags, structs))
+                    reply(ipc::OP_APPLIED, applied(flags, structs, started.elapsed()))
                 }
             },
             ipc::OP_DROP => {
@@ -107,10 +112,13 @@ fn serve(input: &mut impl io::Read, output: &mut impl Write) -> io::Result<()> {
     Ok(())
 }
 
-fn applied(flags: u8, structs: u64) -> Vec<u8> {
-    let mut out = Vec::with_capacity(9);
+/// APPLIED's payload: flags, structs, then the job's own time in microseconds (D-093.1).
+fn applied(flags: u8, structs: u64, own: Duration) -> Vec<u8> {
+    let mut out = Vec::with_capacity(17);
     out.push(flags);
     out.extend_from_slice(&structs.to_le_bytes());
+    let us = u64::try_from(own.as_micros()).unwrap_or(u64::MAX);
+    out.extend_from_slice(&us.to_le_bytes());
     out
 }
 

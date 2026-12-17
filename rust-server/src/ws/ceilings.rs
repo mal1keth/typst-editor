@@ -78,6 +78,18 @@ pub struct Usage {
     pub mirror_used: Option<Instant>,
 }
 
+impl Usage {
+    /// D-092: what the document holds in memory: its estimate, and the estimate again while an
+    /// apply process holds its mirror (D-048's lockstep copy).
+    pub fn total(&self) -> u64 {
+        if self.mirror_used.is_some() {
+            self.bytes.saturating_mul(2)
+        } else {
+            self.bytes
+        }
+    }
+}
+
 /// One step of the memory-pressure policy, in the order to take them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Relief {
@@ -90,11 +102,11 @@ pub enum Relief {
 }
 
 /// The memory-pressure policy (§3.4): over `budget`, first unload documents with no sockets,
-/// then drop mirrors idle for `idle_after`, each largest first, until the estimate fits; if it
-/// still does not fit, refuse growth on the largest document left. A dropped mirror is counted
-/// as half its document's estimate (the estimate's factor 2 is main plus mirror).
+/// then drop mirrors idle for `idle_after`, each largest first, until the total fits; if it
+/// still does not fit, refuse growth on the largest document left. D-092: each document counts
+/// with its mirror ([Usage::total]); unloading frees both, dropping a mirror frees its estimate.
 pub fn relief(budget: u64, docs: &[(u64, Usage)], now: Instant, idle_after: Duration) -> Vec<Relief> {
-    let mut total: u64 = docs.iter().map(|(_, u)| u.bytes).fold(0, u64::saturating_add);
+    let mut total: u64 = docs.iter().map(|(_, u)| u.total()).fold(0, u64::saturating_add);
     let mut plan = Vec::new();
     if total <= budget {
         return plan;
@@ -106,7 +118,7 @@ pub fn relief(budget: u64, docs: &[(u64, Usage)], now: Instant, idle_after: Dura
             return plan;
         }
         plan.push(Relief::Unload(doc));
-        total = total.saturating_sub(u.bytes);
+        total = total.saturating_sub(u.total());
     }
     let idle = |u: &Usage| u.mirror_used.is_some_and(|t| now.saturating_duration_since(t) >= idle_after);
     for &&(doc, u) in by_size.iter().filter(|(_, u)| u.sockets > 0 && idle(u)) {
@@ -114,7 +126,7 @@ pub fn relief(budget: u64, docs: &[(u64, Usage)], now: Instant, idle_after: Dura
             return plan;
         }
         plan.push(Relief::DropMirror(doc));
-        total = total.saturating_sub(u.bytes / 2);
+        total = total.saturating_sub(u.total() - u.bytes);
     }
     if total > budget {
         if let Some(&&(doc, _)) = by_size.iter().find(|(_, u)| u.sockets > 0) {
@@ -124,7 +136,8 @@ pub fn relief(budget: u64, docs: &[(u64, Usage)], now: Instant, idle_after: Dura
     plan
 }
 
-/// Estimated bytes of every live document against `YJS_MEMORY_BUDGET_MB`. Clones share one
+/// Estimated bytes of every live document against `YJS_MEMORY_BUDGET_MB`, each counted again while
+/// its mirror is loaded (D-092: `set_mirror_used` adds it, a None removes it). Clones share one
 /// ledger; documents are keyed by their actor generation. The ledger also owns the process's
 /// in-flight frame semaphore (D-071.2): bytes of frames read and not yet dropped by their actor,
 /// and of frames read and still waiting for their permits (D-089), count in `total`,
@@ -147,9 +160,9 @@ struct Ledger {
 }
 
 impl Ledger {
-    /// Σ document estimates.
+    /// Σ document estimates, each twice while its mirror is loaded (D-092).
     fn docs_total(&self) -> u64 {
-        self.docs.values().map(|u| u.bytes).fold(0, u64::saturating_add)
+        self.docs.values().map(Usage::total).fold(0, u64::saturating_add)
     }
 
     fn largest(&self) -> Option<u64> {
@@ -252,7 +265,7 @@ impl MemoryLedger {
         self.lock().docs.remove(&doc);
     }
 
-    /// Σ estimates, plus the bytes in flight and waiting.
+    /// Σ estimates (mirrors included, D-092), plus the bytes in flight and waiting.
     pub fn total(&self) -> u64 {
         self.lock().docs_total().saturating_add(self.frame_bytes())
     }
@@ -386,6 +399,7 @@ mod tests {
         let idle = Some(now - Duration::from_secs(31));
         let busy = Some(now - Duration::from_secs(1));
         let u = |bytes, sockets, mirror_used| Usage { bytes, sockets, mirror_used };
+        // D-092: a document with a loaded mirror counts twice: 600 + 200 + 50 + 400 + 160 = 1,410.
         let docs = [
             (1, u(300, 2, busy)), // the largest, in use
             (2, u(100, 0, idle)), // no sockets
@@ -394,17 +408,22 @@ mod tests {
             (5, u(80, 1, idle)),  // a smaller idle mirror
         ];
         // Under or at the budget: nothing.
-        assert_eq!(relief(730, &docs, now, idle_after), vec![]);
-        // Just over: the largest document with no sockets is enough.
-        assert_eq!(relief(729, &docs, now, idle_after), vec![Relief::Unload(2)]);
-        // Unloads first, largest first, then idle mirrors, largest first.
-        assert_eq!(relief(580, &docs, now, idle_after), vec![Relief::Unload(2), Relief::Unload(3)]);
+        assert_eq!(relief(1_410, &docs, now, idle_after), vec![]);
+        // Just over: the largest document with no sockets is enough (it frees its mirror too: 200).
+        assert_eq!(relief(1_409, &docs, now, idle_after), vec![Relief::Unload(2)]);
+        assert_eq!(relief(1_210, &docs, now, idle_after), vec![Relief::Unload(2)]);
+        // Unloads first, largest first, then idle mirrors, largest first (each frees its estimate).
+        assert_eq!(relief(1_160, &docs, now, idle_after), vec![Relief::Unload(2), Relief::Unload(3)]);
         assert_eq!(
-            relief(579, &docs, now, idle_after),
+            relief(1_159, &docs, now, idle_after),
             vec![Relief::Unload(2), Relief::Unload(3), Relief::DropMirror(4)]
         );
         assert_eq!(
-            relief(479, &docs, now, idle_after),
+            relief(960, &docs, now, idle_after),
+            vec![Relief::Unload(2), Relief::Unload(3), Relief::DropMirror(4)]
+        );
+        assert_eq!(
+            relief(959, &docs, now, idle_after),
             vec![Relief::Unload(2), Relief::Unload(3), Relief::DropMirror(4), Relief::DropMirror(5)]
         );
         // Still over: growth of the largest document left counts as HARD.
@@ -422,7 +441,8 @@ mod tests {
         let fresh = [(4, u(200, 1, busy)), (6, u(10, 1, None))];
         assert_eq!(relief(100, &fresh, now, idle_after), vec![Relief::RefuseGrowth(4)]);
 
-        let ledger = MemoryLedger::new(100);
+        // 1: 90 plus its mirror; 2: 30, no mirror. 210 against 200.
+        let ledger = MemoryLedger::new(200);
         ledger.set(1, 90);
         ledger.set_sockets(1, 1);
         ledger.set(2, 30);
@@ -430,6 +450,63 @@ mod tests {
         assert_eq!(ledger.relief(now, idle_after), vec![Relief::Unload(2)]);
         ledger.set_sockets(2, 1);
         assert_eq!(ledger.relief(now, idle_after), vec![Relief::DropMirror(1)]);
+    }
+
+    // D-092: a loaded mirror adds its document's estimate to the ledger again; dropping it removes
+    // that; relief (unload, then drop idle mirrors, then refuse growth) works on the true total.
+    #[test]
+    fn d092_the_ledger_counts_mirrors() {
+        let now = Instant::now();
+        let idle_after = Duration::from_secs(30);
+        let idle = Some(now - Duration::from_secs(31));
+        let busy = Some(now - Duration::from_secs(1));
+        let ledger = MemoryLedger::new(u64::MAX);
+        let estimates = [100u64, 250, 40, 1_000];
+        for (d, &e) in estimates.iter().enumerate() {
+            ledger.set(d as u64, e);
+            ledger.set_sockets(d as u64, 1);
+        }
+        let sum: u64 = estimates.iter().sum();
+        assert_eq!(ledger.total(), sum, "no mirror loaded");
+        for d in 0..estimates.len() as u64 {
+            ledger.set_mirror_used(d, busy);
+        }
+        assert_eq!(ledger.total(), 2 * sum, "N mirrors loaded: twice the estimates");
+        // A dropped mirror (`Mirror::last_used` None) leaves its document's estimate alone.
+        ledger.set_mirror_used(3, None);
+        assert_eq!(ledger.total(), 2 * sum - 1_000);
+        ledger.set_mirror_used(3, busy);
+        // Unloading a document removes both copies.
+        ledger.remove(1);
+        assert_eq!(ledger.total(), 2 * (sum - 250));
+
+        // Relief on the true total: 2 × (100 + 40 + 1,000) = 2,280 against 1,500. With every socket
+        // open nothing unloads; the idle mirrors go first, largest first (1,000, then 100 if needed),
+        // and only if that is not enough is growth refused.
+        let ledger = MemoryLedger::new(1_500);
+        for (d, e, used) in [(0u64, 100u64, idle), (2, 40, busy), (3, 1_000, idle)] {
+            ledger.set(d, e);
+            ledger.set_sockets(d, 1);
+            ledger.set_mirror_used(d, used);
+        }
+        assert_eq!(ledger.total(), 2_280);
+        assert!(ledger.over_budget());
+        assert!(ledger.refuses_growth(3), "over budget: the largest would refuse growth before relief");
+        assert_eq!(ledger.relief(now, idle_after), vec![Relief::DropMirror(3)]);
+        ledger.set_mirror_used(3, None);
+        assert_eq!(ledger.total(), 1_280);
+        assert!(!ledger.over_budget() && !ledger.refuses_growth(3));
+        // Tighter: both idle mirrors dropped, then growth of the largest refused.
+        let ledger_tight = MemoryLedger::new(1_000);
+        for (d, e, used) in [(0u64, 100u64, idle), (2, 40, busy), (3, 1_000, idle)] {
+            ledger_tight.set(d, e);
+            ledger_tight.set_sockets(d, 1);
+            ledger_tight.set_mirror_used(d, used);
+        }
+        assert_eq!(
+            ledger_tight.relief(now, idle_after),
+            vec![Relief::DropMirror(3), Relief::DropMirror(0), Relief::RefuseGrowth(3)]
+        );
     }
 
     #[test]

@@ -178,13 +178,19 @@ async function startOnce(opts: StartOptions, port: number, retryable: boolean): 
     args = ["--import", "tsx", "src/index.ts"];
     cwd = join(REPO_ROOT, "apps/server");
   } else {
-    cmd = process.env.RUST_SERVER_BIN ?? join(REPO_ROOT, "rust-server/target/debug/typst-editor-server");
+    // PARITY_RUST_PROFILE=release runs the release build (target/release), as the I12a release-build job does.
+    const profile = process.env.PARITY_RUST_PROFILE ?? "debug";
+    if (profile !== "debug" && profile !== "release") {
+      rmSync(rootDir, { recursive: true, force: true });
+      throw new Error(`PARITY_RUST_PROFILE must be "debug" or "release", got "${profile}"`);
+    }
+    cmd = process.env.RUST_SERVER_BIN ?? join(REPO_ROOT, `rust-server/target/${profile}/typst-editor-server`);
     args = [];
     cwd = join(REPO_ROOT, "rust-server");
     if (!existsSync(cmd)) {
       rmSync(rootDir, { recursive: true, force: true });
       throw new Error(
-        `Rust server binary not found at ${cmd}; build it with "cargo build --manifest-path rust-server/Cargo.toml" or set RUST_SERVER_BIN`,
+        `Rust server binary not found at ${cmd}; build it with "cargo build --manifest-path rust-server/Cargo.toml" (add --release for PARITY_RUST_PROFILE=release) or set RUST_SERVER_BIN`,
       );
     }
   }

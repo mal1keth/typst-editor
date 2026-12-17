@@ -99,13 +99,17 @@ fn review_mem_awareness_8mib() {
 #[test]
 fn rf01_frame_parts_excludes_rebuild() {
     use super::super::frames::{frame_parts, Measured};
-    let m = Measured { scan: Duration::from_millis(10), rebuild: Duration::from_millis(30), nothing_new: false };
+    let m = Measured { scan: Duration::from_millis(10), rebuild: Duration::from_millis(30), ..Default::default() };
     let p = frame_parts(5.0, 100.0, &m);
     assert_eq!((p.parse_ms, p.scan_ms, p.rest_ms), (5.0, 10.0, 60.0));
     // Never negative, and without a rebuild the rest is the old `total - scan`.
     assert_eq!(frame_parts(0.0, 20.0, &m).rest_ms, 0.0);
     let plain = Measured { scan: Duration::from_millis(10), ..Default::default() };
     assert_eq!(frame_parts(0.0, 100.0, &plain).rest_ms, 90.0);
+    // D-093.1: the wait for an apply slot leaves the rest for `wait_ms` (the process bucket's only).
+    let waited = Measured { scan: Duration::from_millis(10), wait: Duration::from_millis(70), ..Default::default() };
+    let p = frame_parts(0.0, 100.0, &waited);
+    assert_eq!((p.rest_ms, p.wait_ms, p.full_ms()), (20.0, 70.0, 100.0));
 }
 
 #[test]

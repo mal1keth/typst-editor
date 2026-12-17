@@ -17,10 +17,15 @@
 //! identities never touch the process bucket or the spend records; their cost goes to a reader
 //! pool of `reader_pool_pct` % of the process bucket's capacity and refill, read from the live
 //! `Limits`. New reader connects ([Budgets::admit_reader_connect]) spend a per-client-IP bucket and
-//! are refused while the pool is empty or the process bucket is in debt. `read:link:<id>` has no
-//! cooldown and no debt gate: readers are never locked out as a link class.
+//! are refused while the pool is empty; never because the writers' process bucket is in debt (D-118
+//! G5, amending D-115.2). `read:link:<id>` has no cooldown and no debt gate: readers are never
+//! locked out as a link class.
+//!
+//! D-106 (F3): the heaviest spender is kept in an exact incremental index (totals in integer µs per
+//! [shed_key], ordered in a `BTreeSet`, slots expired from one time-ordered deque), so an admit under
+//! process debt costs O(log n) per expired slot instead of a scan of every identity.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 
@@ -42,25 +47,36 @@ pub struct FrameParts {
     pub parse_ms: f64,
     /// The whole-frame scan (`scan::scan_update_v1`).
     pub scan_ms: f64,
-    /// Everything after the scan: reduce, estimate, the mirror's and main's apply, the replies.
+    /// Everything after the scan: reduce, estimate, the mirror's own apply (as its worker measured
+    /// it, D-093.1), main's apply, the replies.
     pub rest_ms: f64,
+    /// D-093.1: the time the frame waited for its apply slot (behind other jobs) and the pipe. Only
+    /// the process bucket sees it; the session, the identity and the spend record never do.
+    pub wait_ms: f64,
     /// The frame carried no new content after reduction (a repeated state).
     pub nothing_new: bool,
 }
 
 impl FrameParts {
-    /// The frame's whole time: what the process-wide budget is charged (AB:42-43).
+    /// The frame's whole time, its wait for an apply slot included: what the process-wide budget is
+    /// charged (AB:42-43; D-093.1).
     pub fn full_ms(&self) -> f64 {
+        self.own_ms() + self.wait_ms
+    }
+
+    /// The frame's own time (D-093.1): everything but the wait.
+    pub fn own_ms(&self) -> f64 {
         self.parse_ms + self.scan_ms + self.rest_ms
     }
 
     /// What the session and identity budgets are charged (D-068.3): under `Reduced`, the parse and
     /// scan every honest whole-state frame pays are left out, unless the frame had nothing new;
-    /// under `Full`, everything.
+    /// under `Full`, its own time. Never the wait (D-093.1). The identity's spend record, which picks
+    /// whom the process bucket sheds, counts the same: its own apply time (D-093.3).
     pub fn session_ms(&self, mode: V2Charge) -> f64 {
         match mode {
             V2Charge::Reduced if !self.nothing_new => self.rest_ms,
-            _ => self.full_ms(),
+            _ => self.own_ms(),
         }
     }
 }
@@ -200,9 +216,14 @@ struct State {
     sessions: HashMap<String, Bucket>,
     identities: HashMap<String, Bucket>,
     process: ProcessBucket,
-    /// Each identity's charges within `spend_window` (AB:62), coalesced into `SPEND_SLOT_MS` slots
-    /// of (slot start, ms) (N9, D-083.5).
-    spends: HashMap<String, VecDeque<(f64, f64)>>,
+    /// Each [shed_key]'s charges within `spend_window` (AB:62): its total and its slots, coalesced
+    /// into `SPEND_SLOT_MS` slots (N9, D-083.5), in integer µs (D-106).
+    spends: HashMap<Arc<str>, KeySpend>,
+    /// D-106: (total µs, shed key) for every key in `spends`; `last()` is the heaviest.
+    spend_order: BTreeSet<(u64, Arc<str>)>,
+    /// D-106: every spend slot as (slot start, shed key), in time order; drained lazily as slots
+    /// leave the window.
+    spend_expiry: VecDeque<(f64, Arc<str>)>,
     /// Each identity's recent kill times (AB:64).
     kills: HashMap<String, Vec<f64>>,
     /// When each identity's cooldown ends (AB:66).
@@ -214,6 +235,22 @@ struct State {
     /// D-094: the readers' pool; its capacity and refill follow `process_*` × `reader_pool_share`.
     reader_pool: ProcessBucket,
     last_sweep: f64,
+    /// D-106 test probe: spend entries visited by `overloaded_for`.
+    #[cfg(test)]
+    visits: u64,
+}
+
+/// D-106: one shed key's spend within the window, in integer µs.
+#[derive(Debug, Default)]
+struct KeySpend {
+    total: u64,
+    /// (slot start, µs), oldest first; each has one entry in `State::spend_expiry`.
+    slots: VecDeque<(f64, u64)>,
+}
+
+/// D-106: charges arrive as f64 ms; spend is kept in integer µs (no float drift).
+fn to_us(ms: f64) -> u64 {
+    (ms * 1000.0).round() as u64
 }
 
 /// AB:93-109.
@@ -246,10 +283,7 @@ impl State {
         self.identities.retain(|_, b| now - b.at <= idle);
         self.awareness.retain(|_, b| now - b.at <= idle);
         self.reader_ips.retain(|_, b| now - b.at <= idle);
-        let keys: Vec<String> = self.spends.keys().cloned().collect();
-        for k in keys {
-            self.recent_spend(&k, now);
-        }
+        self.drain_spends(now);
         let kw = self.p.kill_window;
         self.kills.retain(|_, list| list.iter().any(|t| now - t < kw));
         self.cooldowns.retain(|_, until| now < *until);
@@ -261,6 +295,8 @@ impl State {
         self.process.level =
             self.p.process_capacity.min(self.process.level + (now - at) * self.p.process_refill / 1000.0) - ms;
         self.process.at = Some(now);
+        // PERF-1: the level after each charge, for measurements (`RUST_LOG=yjs_budget=debug`).
+        tracing::debug!(target: "yjs_budget", "process budget {:.0} ms of {:.0} after {ms:.1} ms", self.process.level, self.p.process_capacity);
     }
 
     /// AB:132-135.
@@ -274,47 +310,74 @@ impl State {
     }
 
     /// AB:137-141, coalesced (N9, D-083.5): a charge within `SPEND_SLOT_MS` of the newest slot's
-    /// start adds to it, so an identity holds at most window / slot + 1 records.
+    /// start adds to it, so an identity holds at most window / slot + 1 records. D-106: the key's
+    /// total and its place in `spend_order` move with it; a new slot joins `spend_expiry`.
     fn note_spend(&mut self, identity: &str, ms: f64, now: f64) {
-        let list = self.spends.entry(shed_key(identity)).or_default();
-        match list.back_mut() {
-            Some(slot) if now - slot.0 < SPEND_SLOT_MS => slot.1 += ms,
-            _ => list.push_back((now, ms)),
+        let us = to_us(ms);
+        let key = shed_key(identity);
+        let key: Arc<str> = match self.spends.get_key_value(key.as_str()) {
+            Some((k, _)) => k.clone(),
+            None => Arc::from(key),
+        };
+        let e = self.spends.entry(key.clone()).or_default();
+        if !e.slots.is_empty() {
+            self.spend_order.remove(&(e.total, key.clone()));
         }
+        match e.slots.back_mut() {
+            Some(slot) if now - slot.0 < SPEND_SLOT_MS => slot.1 += us,
+            _ => {
+                e.slots.push_back((now, us));
+                self.spend_expiry.push_back((now, key.clone()));
+            }
+        }
+        e.total += us;
+        self.spend_order.insert((e.total, key));
     }
 
-    /// AB:144-156: an identity's total charges within the spend window (dropping older slots; a
-    /// slot leaves the window by its start, so the sum moves by at most `SPEND_SLOT_MS` at the edge).
-    fn recent_spend(&mut self, identity: &str, now: f64) -> f64 {
-        let Some(list) = self.spends.get_mut(identity) else { return 0.0 };
+    /// AB:144-156, D-106: drop every slot that has left the spend window (by its start, so a sum moves
+    /// by at most `SPEND_SLOT_MS` at the edge) from its key's total and order, O(log n) per slot.
+    fn drain_spends(&mut self, now: f64) {
         let w = self.p.spend_window;
-        while list.front().is_some_and(|(t, _)| now - t >= w) {
-            list.pop_front();
+        while self.spend_expiry.front().is_some_and(|(t, _)| now - t >= w) {
+            let Some((_, key)) = self.spend_expiry.pop_front() else { break };
+            #[cfg(test)]
+            {
+                self.visits += 1;
+            }
+            let Some(e) = self.spends.get_mut(&key) else { continue };
+            self.spend_order.remove(&(e.total, key.clone()));
+            if let Some((_, us)) = e.slots.pop_front() {
+                e.total -= us;
+            }
+            if e.slots.is_empty() {
+                self.spends.remove(&key);
+            } else {
+                self.spend_order.insert((e.total, key));
+            }
         }
-        if list.is_empty() {
-            self.spends.remove(identity);
-            return 0.0;
-        }
-        list.iter().map(|(_, ms)| ms).sum()
     }
 
-    /// AB:159-167, comparing [shed_key]s (D-097, X5): a write link is shed as its minter.
+    /// AB:144-156: a shed key's total charges within the spend window, in ms. Also read by
+    /// `in_debt`'s yjs_budget debug log (PERF-1), so it is not test-only.
+    fn recent_spend(&mut self, key: &str, now: f64) -> f64 {
+        self.drain_spends(now);
+        self.spends.get(key).map_or(0.0, |e| e.total as f64 / 1000.0)
+    }
+
+    /// AB:159-167, comparing [shed_key]s (D-097, X5): a write link is shed as its minter. D-106: my
+    /// spend is positive and at least the heaviest's (`spend_order.last()`); ties shed every tied key.
     fn overloaded_for(&mut self, identity: &str, now: f64) -> bool {
         if self.process_level(now) >= 0.0 {
             return false;
         }
+        self.drain_spends(now);
         let key = shed_key(identity);
-        let mine = self.recent_spend(&key, now);
-        if mine <= 0.0 {
-            return false;
+        let Some(mine) = self.spends.get(key.as_str()).map(|e| e.total) else { return false };
+        #[cfg(test)]
+        {
+            self.visits += 1;
         }
-        let others: Vec<String> = self.spends.keys().filter(|k| **k != key).cloned().collect();
-        for other in others {
-            if self.recent_spend(&other, now) > mine {
-                return false;
-            }
-        }
-        true
+        mine > 0 && self.spend_order.last().is_some_and(|(max, _)| mine >= *max)
     }
 
     /// D-094: the reader pool's capacity and refill per second.
@@ -412,6 +475,7 @@ impl State {
         let p = self.p;
         if let Some(sid) = sid {
             if refilled(&self.sessions, sid, p.session_capacity, p.session_refill, now) < 0.0 {
+                tracing::debug!(target: "yjs_budget", "refused {identity}: session in debt");
                 // This close is a budget close too: it counts as a strike.
                 return Err(self.strike(sid, now));
             }
@@ -421,10 +485,15 @@ impl State {
         if is_read_link(identity) {
             return Ok(());
         }
-        if refilled(&self.identities, identity, p.identity_capacity, p.identity_refill, now) < 0.0
-            || self.in_cooldown(identity, now)
-            || self.overloaded_for(identity, now)
-        {
+        let level = refilled(&self.identities, identity, p.identity_capacity, p.identity_refill, now);
+        let cooling = self.in_cooldown(identity, now);
+        if level < 0.0 || cooling || self.overloaded_for(identity, now) {
+            tracing::debug!(
+                target: "yjs_budget",
+                "refused {identity}: identity {level:.0} ms, cooldown {cooling}, process {:.0} ms, its spend {:.0} ms",
+                self.process_level(now),
+                self.recent_spend(&shed_key(identity), now)
+            );
             return Err(BudgetRefusal::SlowDown);
         }
         // D-086.2: the minter's parent in debt or cooldown refuses all of its links.
@@ -472,12 +541,16 @@ impl Budgets {
             identities: HashMap::new(),
             process: ProcessBucket { level: p.process_capacity, at: None },
             spends: HashMap::new(),
+            spend_order: BTreeSet::new(),
+            spend_expiry: VecDeque::new(),
             kills: HashMap::new(),
             cooldowns: HashMap::new(),
             awareness: HashMap::new(),
             reader_ips: HashMap::new(),
             reader_pool: ProcessBucket { level: p.process_capacity * p.reader_pool_share, at: None },
             last_sweep: 0.0,
+            #[cfg(test)]
+            visits: 0,
         };
         Budgets { state: Arc::new(Mutex::new(state)), clock }
     }
@@ -502,7 +575,8 @@ impl Budgets {
     }
 
     /// D-094 (amended for NAT): at a read socket's connect. Refused (1013) while the reader pool is
-    /// empty or the process bucket is in debt (readers are shed before writers), then by `ip`'s
+    /// empty, never because the writers' process bucket is in debt (D-118 G5: writers control that
+    /// bucket; the pool already caps readers at its share), then by `ip`'s
     /// reader connect bucket (burst `reader_ip_burst`, refilled `reader_ip_refill_per_s`; one token
     /// per connect, spent only when admitted). A signed-in reader's `read:user:` identity keeps its
     /// own debt gate; a read link's viewers have none.
@@ -511,7 +585,7 @@ impl Budgets {
         let mut st = self.lock();
         st.sweep(now);
         st.in_debt(None, identity, now)?;
-        if st.reader_pool_level(now) <= 0.0 || st.process_level(now) < 0.0 {
+        if st.reader_pool_level(now) <= 0.0 {
             return Err(BudgetRefusal::SlowDown);
         }
         let (cap, refill) = (st.p.reader_ip_burst, st.p.reader_ip_refill);
@@ -583,14 +657,20 @@ impl Budgets {
         self.charge_split(sid, identity, ms, ms)
     }
 
-    /// Charge one v2 update frame (D-068.3): the session and identity budgets
-    /// [FrameParts::session_ms] under `mode`, the process budget (and the identity's recorded
-    /// spend, which picks whom it sheds) the frame's whole time.
+    /// Charge one v2 update frame (D-068.3): the session and identity budgets, and the identity's
+    /// recorded spend (which picks whom the process bucket sheds), [FrameParts::session_ms] under
+    /// `mode`: its own apply time (D-093.1, D-093.3); the process budget the frame's whole time,
+    /// parse, scan and the wait for an apply slot included.
     pub fn charge_frame(&self, sid: &str, identity: &str, parts: &FrameParts, mode: V2Charge) -> Result<(), BudgetRefusal> {
-        self.charge_split(sid, identity, parts.session_ms(mode), parts.full_ms())
+        let own = parts.session_ms(mode);
+        self.charge_parts(sid, identity, own, parts.full_ms(), own)
     }
 
     fn charge_split(&self, sid: &str, identity: &str, ms: f64, process_ms: f64) -> Result<(), BudgetRefusal> {
+        self.charge_parts(sid, identity, ms, process_ms, process_ms)
+    }
+
+    fn charge_parts(&self, sid: &str, identity: &str, ms: f64, process_ms: f64, spent_ms: f64) -> Result<(), BudgetRefusal> {
         let now = (self.clock)();
         let mut st = self.lock();
         st.sweep(now);
@@ -598,7 +678,10 @@ impl Budgets {
         let s_over = spend(&mut st.sessions, sid, p.session_capacity, p.session_refill, ms, now);
         let i_over = st.spend_identity(identity, ms, now);
         st.charge_process(process_ms, now);
-        st.note_spend(identity, process_ms, now);
+        st.note_spend(identity, spent_ms, now);
+        if s_over || i_over {
+            tracing::debug!(target: "yjs_budget", "charge of {ms:.1} ms took {identity} below zero (session {s_over}, identity {i_over})");
+        }
         if s_over {
             return Err(st.strike(sid, now));
         }
@@ -671,7 +754,7 @@ impl Budgets {
     /// N9: how many spend records `id` holds.
     #[cfg(test)]
     fn spend_entries(&self, id: &str) -> usize {
-        self.lock().spends.get(id).map_or(0, VecDeque::len)
+        self.lock().spends.get(id).map_or(0, |e| e.slots.len())
     }
 }
 
@@ -711,10 +794,11 @@ mod tests {
         assert_eq!((p.identity_capacity, p.identity_refill), (6000.0, 600.0));
         // D-070: Limits scales the process bucket by the cores; Params::default stays Phase C's one thread.
         let cores = std::thread::available_parallelism().map_or(1, |n| n.get()) as f64;
-        assert_eq!((p.process_capacity, p.process_refill), (10_000.0 * cores, 700.0 * cores));
+        // D-093.3: 2,000 ms of capacity per core.
+        assert_eq!((p.process_capacity, p.process_refill), (2_000.0 * cores, 700.0 * cores));
         assert_eq!((p.strike_limit, p.kills_to_cooldown), (3, 2));
         assert_eq!((p.strike_window, p.idle, p.spend_window, p.kill_window, p.cooldown), (300_000.0, 600_000.0, 10_000.0, 300_000.0, 300_000.0));
-        let scaled = Params { process_capacity: 10_000.0 * cores, process_refill: 700.0 * cores, ..d };
+        let scaled = Params { process_capacity: 2_000.0 * cores, process_refill: 700.0 * cores, ..d };
         assert_eq!(format!("{p:?}"), format!("{scaled:?}"));
     }
 
@@ -837,7 +921,7 @@ mod tests {
 
     /// WS-13's C6 keystroke on a V2_MAX document at its p99 (ms): parse 30.3, admit 24.5 (most of it the scan).
     fn keystroke(nothing_new: bool) -> FrameParts {
-        FrameParts { parse_ms: 30.3, scan_ms: 20.0, rest_ms: 4.5, nothing_new }
+        FrameParts { parse_ms: 30.3, scan_ms: 20.0, rest_ms: 4.5, nothing_new, ..Default::default() }
     }
 
     #[test]
@@ -857,7 +941,7 @@ mod tests {
         // The process bucket is out of the way here: one 4× typist's whole frames (1,096 ms/s) are more
         // than its 700 ms/s refill, so on its own it would shed this (only) identity after about 25 s.
         let (t, b) = make(|l| l.process_refill_ms = 1_000_000.0);
-        let slow = FrameParts { parse_ms: 4.0 * 30.3, scan_ms: 4.0 * 20.0, rest_ms: 4.0 * 4.5, nothing_new: false };
+        let slow = FrameParts { parse_ms: 4.0 * 30.3, scan_ms: 4.0 * 20.0, rest_ms: 4.0 * 4.5, ..Default::default() };
         for n in 0..3_000 {
             assert_eq!(b.admit_frame("s", "u"), Ok(()), "frame {n}");
             assert_eq!(b.charge_frame("s", "u", &slow, V2Charge::Reduced), Ok(()), "frame {n}");
@@ -892,8 +976,8 @@ mod tests {
         }
     }
 
-    // D-068.3 (3): the process-wide budget charges every frame's whole time, and so does the spend
-    // that picks whom it sheds, while the session pays only the reduced part.
+    // D-068.3 (3): the process-wide budget charges every frame's whole time, while the session, the
+    // identity and the spend that picks whom it sheds (D-093.3) count only the reduced part.
     #[test]
     fn d068_process_budget_charges_the_whole_frame() {
         let (_t, b) = make(|l| {
@@ -918,7 +1002,7 @@ mod tests {
             l.session_capacity_ms = 100.0;
             l.session_refill_ms = 0.0;
         });
-        let parse_scan_only = FrameParts { parse_ms: 30.0, scan_ms: 30.0, rest_ms: 0.0, nothing_new: false };
+        let parse_scan_only = FrameParts { parse_ms: 30.0, scan_ms: 30.0, ..Default::default() };
         // Reduced: parse and scan are free for the session.
         for _ in 0..10 {
             assert_eq!(b.charge_frame("r", "ur", &parse_scan_only, V2Charge::Reduced), Ok(()));
@@ -926,6 +1010,87 @@ mod tests {
         // Full: 60 ms each, so the second frame overdraws the 100 ms session.
         assert_eq!(b.charge_frame("f", "uf", &parse_scan_only, V2Charge::Full), Ok(()));
         assert_eq!(b.charge_frame("f", "uf", &parse_scan_only, V2Charge::Full), Err(BudgetRefusal::SlowDown));
+    }
+
+    // D-093.1: the time a frame waited for its apply slot is charged to the process bucket only: never to
+    // the session, the identity, or the spend record that picks whom the process bucket sheds.
+    #[test]
+    fn d093_queue_wait_is_charged_to_the_process_only() {
+        let (_t, b) = make(|l| {
+            l.session_capacity_ms = 100.0;
+            l.session_refill_ms = 0.0;
+            l.identity_capacity_ms = 100.0;
+            l.identity_refill_ms = 0.0;
+            l.process_capacity_ms = 1_000.0;
+            l.process_refill_ms = 0.0;
+        });
+        // A cheap frame (2 ms of its own) that waited 900 ms behind an attacker's job, in either mode.
+        let waited = FrameParts { parse_ms: 0.5, scan_ms: 0.5, rest_ms: 1.0, wait_ms: 900.0, nothing_new: false };
+        assert_eq!((waited.own_ms(), waited.full_ms()), (2.0, 902.0));
+        assert_eq!((waited.session_ms(V2Charge::Reduced), waited.session_ms(V2Charge::Full)), (1.0, 2.0));
+        for mode in [V2Charge::Reduced, V2Charge::Full] {
+            assert_eq!(b.charge_frame("s", "honest", &waited, mode), Ok(()));
+        }
+        // 2 × 902 ms took the process bucket below zero, but the session and identity paid 3 ms.
+        assert_eq!(b.admit_frame("s", "honest"), Err(BudgetRefusal::SlowDown), "the only spender is shed");
+        // An attacker whose own frames are heavier is the one shed, however long the honest frames waited
+        // (the honest spend record holds 1 + 2 ms, the session charges).
+        assert_eq!(b.charge_frame("a", "attacker", &FrameParts { rest_ms: 50.0, ..Default::default() }, V2Charge::Reduced), Ok(()));
+        assert!(b.overloaded_for("attacker"));
+        assert!(!b.overloaded_for("honest"));
+        assert_eq!(b.admit_frame("s", "honest"), Ok(()));
+    }
+
+    // D-093.3: capacity is cores × 2,000 ms, refill cores × 700 ms/s. A load of one core-second per second
+    // per core beyond the refill (the cores saturated, plus the frames queued behind them) is detected
+    // within about 2 s; the old capacity (cores × 10,000) took 10 s.
+    #[test]
+    fn d093_overload_is_detected_within_about_2_s_of_saturation() {
+        for cores in [2.0_f64, 4.0] {
+            let detect = |capacity_per_core: f64| {
+                let (t, b) = make(|l| {
+                    l.process_capacity_ms = capacity_per_core * cores;
+                    l.process_refill_ms = 700.0 * cores;
+                });
+                // Charged in 10 ms steps: (700 + 1,000) ms per second per core.
+                let per_step = 17.0 * cores;
+                (1..=20_000u64)
+                    .find(|_| {
+                        advance(&t, 10);
+                        let _ = b.charge_frame("s", "attacker", &FrameParts { rest_ms: per_step, ..Default::default() }, V2Charge::Reduced);
+                        b.overloaded_for("attacker")
+                    })
+                    .map(|steps| steps as f64 * 10.0)
+            };
+            let cfg_cores = crate::config::Config::from_lookup(|k| (k == "YJS_PROCESS_BUDGET_CORES").then(|| format!("{cores}"))).unwrap();
+            let l = Limits::from_config(&cfg_cores);
+            assert_eq!((l.process_capacity_ms, l.process_refill_ms), (2_000.0 * cores, 700.0 * cores));
+            let now = detect(2_000.0).expect("detected");
+            assert!((1_900.0..=2_100.0).contains(&now), "cores {cores}: {now} ms");
+            let before = detect(10_000.0).expect("detected");
+            assert!(before >= 9_900.0, "cores {cores}: {before} ms");
+        }
+    }
+
+    // D-093.3, D-093.4: shedding is by own apply time. An honest account typing in 4 tabs sends whole-state
+    // frames whose parse and scan (left out of its charge under `Reduced`, D-068.3) are far more than an
+    // attacker's own; the attacker's apply time is what makes it the heaviest.
+    #[test]
+    fn d093_whole_state_parse_does_not_make_an_honest_typist_the_heaviest() {
+        let (t, b) = make(|l| {
+            l.process_capacity_ms = 1_000.0;
+            l.process_refill_ms = 0.0;
+        });
+        for _ in 0..40 {
+            for tab in ["t1", "t2", "t3", "t4"] {
+                let k = FrameParts { parse_ms: 4.0 * 30.3, scan_ms: 4.0 * 20.0, rest_ms: 4.0 * 0.5, ..Default::default() };
+                assert_eq!(b.charge_frame(tab, "honest", &k, V2Charge::Reduced), Ok(()));
+            }
+            advance(&t, 100);
+        }
+        let _ = b.charge_frame("a", "attacker", &FrameParts { parse_ms: 40.0, rest_ms: 330.0, ..Default::default() }, V2Charge::Reduced);
+        assert!(b.overloaded_for("attacker"));
+        assert!(!b.overloaded_for("honest"), "160 frames × 2 ms of own apply < 330 ms");
     }
 
     // tb:388 and AB:111-122: idle buckets are dropped by the sweep.
@@ -1150,7 +1315,8 @@ mod tests {
     }
 
     // D-094: an empty reader pool refuses NEW reader connects (1013) and refills; writers and the
-    // process bucket never see reader spend; a process bucket in debt refuses readers first.
+    // process bucket never see reader spend. D-118 G5 (amends D-115.2) changed the last part: a
+    // process bucket in debt no longer refuses new readers (it did under R3-C2).
     #[test]
     fn x3_reader_pool_sheds_readers_before_writers() {
         let (t, b) = make(|l| {
@@ -1168,11 +1334,12 @@ mod tests {
         assert_eq!(b.charge("s", "user:w", 900.0), Ok(()), "the process bucket is whole");
         advance(&t, 1_000);
         assert_eq!(b.admit_reader_connect("read:link:l1", "b"), Ok(()), "refilled 25 ms to 15");
-        // The process bucket in debt (a writer's spend): readers are refused, the writer is shed only
-        // as the heaviest spender, and a writer who spent nothing connects.
+        // The process bucket in debt (a writer's spend): a new reader is still admitted (D-118 G5; the
+        // pool holds 15 ms), the writer is shed only as the heaviest spender, and a writer who spent
+        // nothing connects.
         assert_eq!(b.charge("s2", "user:w", 500.0), Ok(()));
         assert!(b.overloaded_for("user:w"));
-        assert_eq!(b.admit_reader_connect("read:link:l1", "c"), Err(BudgetRefusal::SlowDown));
+        assert_eq!(b.admit_reader_connect("read:link:l1", "c"), Ok(()));
         assert_eq!(b.admit_connect("user:other"), Ok(()));
     }
 
@@ -1210,5 +1377,185 @@ mod tests {
         advance(&t, 10 * 60_000 + 1);
         assert!(b.admit_awareness("w", 1));
         assert_eq!(b.state.lock().unwrap().awareness.len(), 1, "idle buckets are swept");
+    }
+
+    /// The spend records and O(n) `overloaded_for` before D-106, verbatim (f64 ms per slot, every
+    /// identity scanned): the oracle for the index.
+    struct OldSpends {
+        spends: HashMap<String, VecDeque<(f64, f64)>>,
+        window: f64,
+    }
+
+    impl OldSpends {
+        fn note_spend(&mut self, identity: &str, ms: f64, now: f64) {
+            let list = self.spends.entry(shed_key(identity)).or_default();
+            match list.back_mut() {
+                Some(slot) if now - slot.0 < SPEND_SLOT_MS => slot.1 += ms,
+                _ => list.push_back((now, ms)),
+            }
+        }
+
+        fn recent_spend(&mut self, identity: &str, now: f64) -> f64 {
+            let Some(list) = self.spends.get_mut(identity) else { return 0.0 };
+            let w = self.window;
+            while list.front().is_some_and(|(t, _)| now - t >= w) {
+                list.pop_front();
+            }
+            if list.is_empty() {
+                self.spends.remove(identity);
+                return 0.0;
+            }
+            list.iter().map(|(_, ms)| ms).sum()
+        }
+
+        fn overloaded_for(&mut self, process_level: f64, identity: &str, now: f64) -> bool {
+            if process_level >= 0.0 {
+                return false;
+            }
+            let key = shed_key(identity);
+            let mine = self.recent_spend(&key, now);
+            if mine <= 0.0 {
+                return false;
+            }
+            let others: Vec<String> = self.spends.keys().filter(|k| **k != key).cloned().collect();
+            for other in others {
+                if self.recent_spend(&other, now) > mine {
+                    return false;
+                }
+            }
+            true
+        }
+    }
+
+    // D-106: the incremental index answers `overloaded_for` exactly as the old scan did, over 10,000
+    // random sequences of charges (users, links of two minters, a bare minter, readers, process-only
+    // rebuilds), clock steps (within a slot, across slots, past the window) and admits.
+    #[test]
+    fn d106_index_matches_the_old_scan() {
+        use rand::{Rng, SeedableRng};
+        let ids = [
+            "user:a", "user:b", "user:c", "user:d", "links:m:l1", "links:m:l2", "links:m:l3", "links:m", "links:n:l1",
+            "links:n:l2", "read:user:r", "read:link:x",
+        ];
+        let mut checks = 0u64;
+        let mut overloaded = 0u64;
+        for seq in 0..10_000u64 {
+            let mut rng = rand::rngs::StdRng::seed_from_u64(seq);
+            let (t, b) = make(|l| {
+                l.process_capacity_ms = 200.0 + (seq % 5) as f64 * 300.0;
+                l.process_refill_ms = (seq % 3) as f64 * 150.0;
+            });
+            let mut old = OldSpends { spends: HashMap::new(), window: b.lock().p.spend_window };
+            for step in 0..40 {
+                let now = t.load(Ordering::SeqCst) as f64;
+                let id = ids[rng.random_range(0..ids.len())];
+                let ms = rng.random_range(0..2_400u32) as f64 * 0.125;
+                match rng.random_range(0..10u32) {
+                    0..=3 => {
+                        let _ = b.charge(&format!("s{step}"), id, ms);
+                        if !is_reader(id) {
+                            old.note_spend(id, ms, now);
+                        }
+                    }
+                    4 => {
+                        b.charge_rebuild(Some(id), ms);
+                        if !is_reader(id) {
+                            old.note_spend(id, ms, now);
+                        }
+                    }
+                    5 => b.charge_rebuild(None, ms),
+                    6 => advance(&t, rng.random_range(0..150)),
+                    7 => advance(&t, rng.random_range(0..4_000)),
+                    _ => {
+                        let mut st = b.lock();
+                        let level = st.process_level(now);
+                        for id in ids {
+                            let want = old.overloaded_for(level, id, now);
+                            assert_eq!(st.overloaded_for(id, now), want, "seq {seq} step {step} {id}");
+                            checks += 1;
+                            overloaded += u64::from(want);
+                        }
+                    }
+                }
+            }
+        }
+        // The sequences exercise both answers.
+        assert!(overloaded > 1_000 && checks - overloaded > 1_000, "{overloaded} of {checks}");
+    }
+
+    /// 50,000 identities with spend in the window, five charged per millisecond (so slots age out
+    /// all the time), the process bucket deep in debt.
+    fn fifty_thousand_spenders() -> (Arc<AtomicU64>, Budgets) {
+        let (t, b) = make(|l| {
+            l.process_capacity_ms = 1_000.0;
+            l.process_refill_ms = 0.0;
+        });
+        for i in 0..50_000u32 {
+            b.charge_rebuild(Some(&format!("user:{i}")), 1.0 + (i % 7) as f64);
+            if i % 5 == 4 {
+                advance(&t, 1);
+            }
+        }
+        (t, b)
+    }
+
+    // D-106 (F3): an admit while the process bucket is in debt visits at most 64 spend entries at
+    // 50,000 identities (the old scan visited every one).
+    #[test]
+    fn d106_admit_in_debt_visits_few_entries_at_50k_identities() {
+        let (t, b) = fifty_thousand_spenders();
+        b.charge_rebuild(Some("user:heavy"), 100.0);
+        let mut next = 50_000u32;
+        for step in 0..2_000u32 {
+            advance(&t, 1);
+            for _ in 0..5 {
+                b.charge_rebuild(Some(&format!("user:{next}")), 1.0 + (next % 7) as f64);
+                next += 1;
+            }
+            let id = if step % 2 == 0 { "user:heavy".to_string() } else { format!("user:{}", next - 1) };
+            b.lock().visits = 0;
+            let admitted = b.admit_frame(&format!("s{step}"), &id);
+            let st = b.lock();
+            assert!(st.spends.len() >= 49_000, "{} identities with spend", st.spends.len());
+            assert!(st.visits <= 64, "step {step}: {} entries visited", st.visits);
+            assert_eq!(admitted.is_err(), id == "user:heavy", "step {step}: only the heaviest is shed");
+        }
+    }
+
+    // D-106 (F3), timing: for the final release run only (D-110.5, D-112), not per leaf:
+    // `cargo test --release ws::budget::tests::d106_admit_timing -- --ignored`. An admit under debt
+    // at 50,000 identities took 7.3 ms with the old scan.
+    #[test]
+    #[ignore = "release-only timing: final-tip run (D-112)"]
+    fn d106_admit_timing_at_50k_identities_release_only() {
+        if cfg!(debug_assertions) {
+            return;
+        }
+        let (_t, b) = fifty_thousand_spenders();
+        b.charge_rebuild(Some("user:heavy"), 100.0);
+        let n = 10_000u32;
+        let start = Instant::now();
+        for i in 0..n {
+            let _ = b.admit_frame("s", if i % 2 == 0 { "user:heavy" } else { "user:49999" });
+        }
+        let per_admit_us = start.elapsed().as_secs_f64() * 1e6 / f64::from(n);
+        assert!(per_admit_us < 20.0, "{per_admit_us:.1} us per admit");
+    }
+
+    // D-118 G5 (amends D-115.2): with the process bucket in debt from writers' spend and the reader
+    // pool full, a new reader is admitted; only the reader pool (or the per-IP bucket) refuses.
+    #[test]
+    fn g5_process_debt_never_refuses_new_readers() {
+        let (_t, b) = make(|l| {
+            l.process_capacity_ms = 1_000.0;
+            l.process_refill_ms = 0.0;
+        });
+        b.charge_rebuild(Some("user:w"), 1_500.0);
+        assert!(b.overloaded_for("user:w"), "the process bucket is in debt");
+        assert_eq!(b.admit_reader_connect("read:link:l1", "a"), Ok(()));
+        assert_eq!(b.admit_reader_connect("read:user:u", "b"), Ok(()));
+        // The pool (250 ms) drained: new readers are refused.
+        b.charge_rebuild(Some("read:link:l1"), 250.0);
+        assert_eq!(b.admit_reader_connect("read:link:l1", "c"), Err(BudgetRefusal::SlowDown));
     }
 }

@@ -9,7 +9,9 @@ After the chunked block list, EST-1 recalibrated them again: see
 [After the chunked block list (EST-1)](#after-the-chunked-block-list-est-1), which supersedes both,
 and [D-082](#d-082-apply-deadline-600-ms) for the apply deadline it led to. yrs's fourth patch (split
 offset) then removed the scan term: see [After the split-offset patch](#after-the-split-offset-patch-est-1-attempt-2),
-which supersedes the scan-term parts of the EST-1 section.
+which supersedes the scan-term parts of the EST-1 section. PERF-1 (D-092, D-093) changed the memory
+ledger, the process bucket's capacity and the placement of expensive frames: see
+[D-092 and D-093](#d-092-and-d-093-perf-1).
 
 ## After the chunked block list (EST-1)
 
@@ -301,7 +303,8 @@ top of them in tests.
 | `YJS_APPLY_DEADLINE_MS` | 600 (D-082; 2000 under D-068.1) | all ASCII digits after trimming, in ms; feeds `Limits::apply_deadline` | the default, as every integer variable |
 | `YJS_MEMORY_BUDGET_MB` | 1536 | all ASCII digits after trimming | the default |
 | `YJS_V2_CHARGE` | `reduced` | `reduced` (D-068.3) or `full` (session and identity charged the whole frame: parse + scan + reduce + estimate + apply, Phase C's strict posture); trimmed, case-sensitive | the default, with a warning in the log |
-| `YJS_PROCESS_BUDGET_CORES` | the machine's `available_parallelism` | an integer ≥ 1 after trimming (D-022); D-070 multiplies the process bucket (10,000 ms capacity, 700 ms/s refill) by it, so 4 cores give 40,000 ms and 2,800 ms/s | the default, with a warning in the log |
+| `YJS_PROCESS_BUDGET_CORES` | the machine's `available_parallelism` | an integer ≥ 1 after trimming (D-022); D-070 multiplies the process bucket by it: 2,000 ms capacity (D-093.3; 10,000 before PERF-1) and 700 ms/s refill per core, so 4 cores give 8,000 ms and 2,800 ms/s | the default, with a warning in the log |
+| `YJS_LARGE_FRAME_MS` | 25 (D-093.2) | an integer ≥ 1 after trimming (D-022, D-090), in ms of predicted apply at 1×; feeds `Limits::large_frame_ms` | the default, with a warning in the log |
 
 ### Follow-ups (D-068.4, not in wave B)
 
@@ -556,3 +559,49 @@ the collaboration limits for the VPS"). On the VPS, with the release build and n
 5. Check `bytes_per_struct` and RSS / heap under glibc (macOS's allocator differs), and set
    `YJS_MEMORY_BUDGET_MB` from the host's free memory and C5's per-document estimates.
 6. Measure the reload of a HARD mirror against `load_deadline`.
+
+## D-092 and D-093 (PERF-1)
+
+WS-14 attempt 3 measured RSS at about 2 × the memory ledger and honest typists shed under a sustained
+attack at 4× (ws-port.md §7). The decisions and what they set:
+
+**D-092: the ledger counts mirror copies.** Each live document is held twice (D-048: the actor's document
+and its lockstep mirror in an apply process). The ledger now counts a document's estimate
+(`estimate_bytes` plus its cached sync) once, and once more while its mirror is loaded
+(`Usage::total`; `Mirror::last_used` is Some exactly while the pool holds the mirror, and the actor
+reports it after every load, prove and drop). Relief keeps its order (unload documents with no socket,
+then drop idle mirrors, then refuse growth of the largest); unloading frees both copies, dropping a mirror
+frees one estimate. `bytes_per_struct` stays 191: with the mirrors counted, the memory row's RSS is within
+the idle server + the budget × 1.6 (ws-port.md §7.3), so it was not re-measured.
+
+**D-093.1: a frame is charged its own apply.** The apply process measures each job from its read to the
+commit and returns it in APPLIED (`own µs`). The actor's frame time minus (the prove call − the worker's
+own time) is what the session and identity are charged (with D-068.3's split) and what the identity's
+spend record counts; the wait for the apply slot and the pipe (`FrameParts::wait_ms`) is charged to the
+process bucket only.
+
+**D-093.2: `large_frame_ms` = 25 ms at 1× (`YJS_LARGE_FRAME_MS`).** A frame's predicted apply is the
+largest of its estimate's terms times that term's k from the EST-1 table above (each k was fitted on a row
+the term dominates, so the largest product predicts the whole; a sum would count one cost several times):
+
+| Term | k (1×) | Term at 25 ms |
+|---|---:|---:|
+| bytes moved | 25.2 ps/B | 9.9 × 10⁸ |
+| merge moves | 0.682 ns | 3.7 × 10⁷ |
+| covered blocks | 72.5 ns | 345 k |
+| integration steps | 116 ns | 216 k |
+| new structs | 496 ns | 50.4 k |
+| new ranges | 1,083 ns | 23.1 k |
+
+A frame predicted over 25 ms is applied in LARGE (or quarantine); if its document's mirror is on a small
+slot, the pool drops it there, marks the document heavy and answers `Missing` (charged to nobody, as a
+LARGE move by struct count); the actor reloads the mirror, which goes to LARGE, and proves the frame there.
+The document stays in LARGE until it is dropped. 25 ms is about a fifth of the 125 ms each limit stands for:
+keystrokes, pastes and the 10k replace-all (about 20 ms predicted) stay on their small slot; undo select-all
+on a 50k-edit document (71,689 new structs, 35.6 ms predicted), mergePairs(150k) and the other admitted attack
+shapes near a limit go to LARGE.
+
+**D-093.3: process capacity = cores × 2,000 ms**, refill cores × 700 ms/s (unchanged). A load of one
+core-second per second per core beyond the refill drains it in 2 s (`d093_overload_is_detected_within_about_2_s_of_saturation`;
+10 s with the old 10,000). Shedding picks the identity with the most own time (D-093.1) in the last 10 s.
+
