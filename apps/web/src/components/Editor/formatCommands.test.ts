@@ -453,6 +453,44 @@ describe("insertReference", () => {
   it("prefixes a space when replacing a selection that follows a word character", () => {
     expect(run(ref("fig"), "ab‹cd›")).toBe("ab @fig‸");
   });
+
+  describe("positions where a reference would not render", () => {
+    const cases: [string, string][] = [
+      ["cursor inside inline maths", "$x^‸$"],
+      ["cursor in inline maths text", "$a + ‸b$"],
+      ["selection inside display maths", "$ ‹a + b› $"],
+      ["selection straddling the maths edge", "see ‹this $x› y$"],
+      ["cursor inside raw", "`co‸de`"],
+      ["cursor inside a raw block", "```\nco‸de\n```"],
+      ["cursor inside a label", "a <la‸bel>"],
+      ["cursor inside a code expression", "#let x = 1\n#(x +‸ 1)"],
+      ["cursor inside a URL", "see https://exa‸mple.com"],
+      ["cursor inside a line comment", "a // no‸te"],
+      ["cursor inside a link string", '#link("https://a‸.b")[text]'],
+    ];
+    for (const [name, input] of cases) {
+      it("refuses: " + name, () => {
+        expect(run(ref("fig1"), input)).toBe(REFUSED);
+      });
+    }
+
+    it("still inserts just after the closing dollar", () => {
+      expect(run(ref("fig1"), "$x$‸")).toBe("$x$@fig1‸");
+      expect(run(ref("fig1"), "$x$ ‸")).toBe("$x$ @fig1‸");
+    });
+
+    it("still inserts just before the opening dollar", () => {
+      expect(run(ref("fig1"), "a ‸$x$")).toBe("a @fig1‸$x$");
+    });
+
+    it("replacing a whole equation is allowed", () => {
+      expect(run(ref("fig1"), "see ‹$x$› now")).toBe("see @fig1‸ now");
+    });
+
+    it("still inserts in text beside maths", () => {
+      expect(run(ref("fig1"), "$x$ and ‸ more")).toBe("$x$ and @fig1‸ more");
+    });
+  });
 });
 
 describe("findLabels", () => {

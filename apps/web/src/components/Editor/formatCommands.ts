@@ -1313,6 +1313,17 @@ function pathKinds(root: TNode, from: number, to: number): string[] {
 
 // ---------------------------------------------------------------- references
 
+/** "maths", "raw text" or "a code string" when [from, to] lies in or partly overlaps one (not when it covers it whole). */
+function insideMathsOrRaw(root: TNode, from: number, to: number): string | null {
+  let found: string | null = null;
+  walk(root, null, (n) => {
+    if (found || (n.kind !== "Equation" && n.kind !== "Raw" && n.kind !== "Str")) return;
+    const overlaps = from === to ? n.from < from && from < n.to : n.from < to && from < n.to;
+    if (overlaps && !(from <= n.from && n.to <= to)) found = n.kind === "Equation" ? "maths" : n.kind === "Raw" ? "raw text" : "a code string";
+  });
+  return found;
+}
+
 export function insertReference(state: EditorState, label: string | null): FormatResult {
   const doc = state.doc;
   const ctx = context(doc);
@@ -1320,6 +1331,8 @@ export function insertReference(state: EditorState, label: string | null): Forma
     const t = inlineTarget(ctx, doc, range, false);
     if (typeof t === "string") return { type: "refuse", reason: t };
     if (splitsGrapheme(doc, t)) return { type: "refuse", reason: "the selection splits a character" };
+    const inside = insideMathsOrRaw(ctx.root, t.from, t.to);
+    if (inside) return { type: "refuse", reason: `a reference can't go inside ${inside}` };
     const afterAt = charBefore(doc, t.from) === "@";
     if (afterAt && label === null) return { type: "none" }; // nothing to insert
     const base = afterAt ? label! : "@" + (label ?? "");
