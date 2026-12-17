@@ -92,14 +92,14 @@ Both use the same heavy lock.
 
 Check with `git branch --list 'swarm/R-WS-*'` and `git worktree list`. A `+` in the branch list means a
 worktree is checked out.
-- **WS-14, acceptance (attack, latency, memory; sustained attack at 4× with budget cores 2 and 4; docs, cut-over, inventory):** branch `swarm/R-WS-14-a1`.
+- **Review fixes (BLOCKING, before WS-14 and any cut-over):** the independent review of the WS port found 1 Critical (C1: unbounded memory via the actor mailbox and unparsed or uncharged frames) and 12 Important (I1-I12) problems. Report: notes folder `ws-review-001b6c6.md`; repro tests: `ws-review-repro.patch`. A subplanner is drafting `rust-server/docs/ws-review-fixes-plan.md` (file-disjoint waves RF-01…, PROPOSED D-071…). WS-14 is paused (WIP 93615fc on `swarm/R-WS-14-a1`).
 - CI-1 and CI-2 are validated on Linux by sending fast-forward candidate commits on `feat/rust-server` to the coordinating session. It pushes them to PR #12 (ci.yml runs only on pull_request and on pushes to main) and reports the Linux parity job (~7 min). Don't set up a local VM.
 
 If a worker is gone (its session ended), see what its branch holds. Commit any WIP in its worktree, then start a
 fresh worker on that branch. Never resume a worker by message (FIELD_GUIDE).
 
 ## Next, in order
-1. **WS-14:** running (see "In flight"). Then a full verification and a new PR head.
+1. **Review fixes:** plan, decide, run waves (see "In flight"). Then WS-14 (restart from 93615fc), a full verification, a new PR head, and a re-review by session `local_0830d00c-6881-4f71-993c-85ea8eb844d7`.
 3. **Wave B3**, briefs to write from plan §5.2 and §8.1 with `mkbrief.py`:
    - WS-09's socket tests (validation.test.ts, Rust-only), plus D-064's deleteSplits-accepted unit test;
    - WS-10's socket tests, after its core lands (budget.test.ts);
