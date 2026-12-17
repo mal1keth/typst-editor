@@ -781,3 +781,15 @@ refuse honest work on a machine 2-4× slower. **Decisions:**
    identities hit the deadline and keep the apply processes busy, honest documents on other apply processes
    keep their keystroke round trip within the stated bound. Process-wide shedding must kick in before a
    4-core VPS saturates.
+
+## D-070: The process-wide budget scales with the cores the server has (from WS-13b)
+Phase C's process bucket (AB:42-43: capacity 10,000 ms, refill 700 ms/s) budgets Node's **single** event-loop
+thread: 700 ms/s is 70% of one core. The Rust server spreads frames over many threads (per-document actors and
+apply processes), so a single-core figure sheds honest load far too early. WS-13b measured a lone honest
+typist on a V2_MAX document at 4× slowdown using about 1,100 ms/s of whole-frame time, which is shed after
+about 25 s. **Decision:** the process bucket's refill and capacity are Phase C's values × the number of cores
+the server may use (`std::thread::available_parallelism`, the same source as `YJS_APPLY_WORKERS` auto). On a
+4-core VPS that is 2,800 ms/s and 40,000 ms. `YJS_PROCESS_BUDGET_CORES` overrides the multiplier (an integer
+≥ 1, D-022 rules) so the VPS can tighten it. Shedding then starts at about 70% of the machine's CPU, which is
+what Phase C intended for its one thread. WS-14 checks that shedding begins before saturation (D-069.2).
+WS-13b's `validate::admit_timed` addition (timing the scan inside admit) is accepted.
