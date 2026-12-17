@@ -6,3 +6,12 @@ Integration leaf (D-061). WS-08a (socket layer, merged) and WS-08b (document act
 5. Flip UNIT_ONLY.md rows marked 'pending WS-08' to the Rust unit tests that now cover them.
 6. The whole parity suite against Rust must stay green (HTTP + WS), and no collab-worker process may be left after the run (`pgrep -f collab-worker`).
 Validation/cost/budget/mirror/ceilings are still stubs (WS-09..11 fill them): tests that need them are not in test/ws/ yet.
+
+## From WS-08b's report (binding facts for the wiring)
+- Entry point: `doc::start(key, project_id, file_path, gen, rx: UnboundedReceiver<DocCmd>, deps: DocDeps, registry: Arc<dyn DocRegistry>) -> io::Result<()>`. `DocDeps` is Clone and holds limits, save_debounce, gc_delay, persist (PersistDeps), budgets, saved_seqs (Arc<Mutex<SavedSeqs>>), ledger, pool and handle. `trait DocRegistry { fn release(&self, key, gen); fn claim_reset(&self, key) -> bool }`. Map `release` to `Collab::remove_entry`. Map `claim_reset` to 08a's resets LRU with reset_window: check, and record now if the reset is allowed.
+- Outbound bytes: 08b routes every send through `Actor::send` (which adds to `queued`), every close through `Actor::close`, and the buffer check through `Actor::over_buffer`. Swap these for 08a's `route::push_text` / `send_checked`; don't wrap them, or bytes are counted twice.
+- An Attach that arrives while the document is unloading is answered `Gone` after the final save and the release. Collab must rebuild the ConnInit for its retry, because the first one was consumed.
+- The actor has an internal channel for its timers and PersistDone, and runs on its own thread with Handle::block_on.
+- D-043: Flush{lock_held: true} cancels a pending Acquire save and writes under the caller's guard (tested).
+- frames.rs is a child of doc (`#[path]`). WS-08b added `pub mod doc;` to mod.rs (SWARM-PATCH comment); keep it.
+- WS-11 hooks: QuietTimer is armed but compaction is a no-op; memory-pressure unload is not triggered.
