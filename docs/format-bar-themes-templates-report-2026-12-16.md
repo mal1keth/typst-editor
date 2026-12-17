@@ -325,6 +325,46 @@ After the fourth-review fixes, at `8bd6558`:
 - Fuzz seed 20261218: heading on a line holding only `#footnote[…]` (the oracle's numbering strip expects a
   space after the number), and raw on a list item inside `#box[…]` (fails before this round too).
 
+## typst.app's rules (D-058, 2026-12-17)
+
+Adi's rule: use the same rules as typst.app unless ours is strictly better. typst.app's buttons never
+refuse; they wrap the selection and leave mistakes to the preview (webapp-issues #324, #661, #821, and a
+Playground check of eleven cases). A refusal breakdown at `4a89775` found 2,390 refusals in 5,000 fuzz
+cases: 81% justified, 62 false, and about 22% of all refusals were selections across blocks.
+
+What changed (branch `feat/toolbar-typst-app-rules`, stacked on PR #5):
+- **Across blocks:** each paragraph, item or heading gets its own wrap, in one undo step (Q-02).
+- **Line commands:** "Normal text" and bullet off add a blank line instead of letting the text join the
+  next paragraph; a list on a heading gives `- = Title`, as typst.app does (Q-03).
+- **Maths:** bold, italic and underline use `bold(x)`, `italic(x)`, `underline(x)` (Q-04).
+- **Wrappers:** a selection partly inside a same-kind wrapper extends it (Q-04).
+- **Links, references, raw:** a partial selection or a cursor inside one formats the whole element (Q-04,
+  Q-08).
+- **Bare cursor outside a word:** an empty wrapper with the cursor inside, as typst.app does. This
+  replaces Z-04's inner-word target (Q-04).
+- **Block-function content:** figure captions and similar content are paragraphs; bullet off on a sole
+  item inside a content block works (Q-05).
+- **References:** "Insert reference" refuses inside maths, raw text and code strings (Q-07).
+- **Refusals say why:** each reason maps to a plain message, e.g. "That's code, not text, so it can't be
+  formatted." Where no correct edit exists, the button refuses with that message; Adi chose this (Q-06).
+- **Oracle:** the render fuzz judges each new behaviour by intent, with a self-check of must-pass and
+  must-fail outputs (Q-01, Q-08).
+
+Results at `7f0715a` (same generator before and after):
+- Render fuzz: 0 of 5,000 fail in every class.
+- Refusal rate: 51.1% → 39.8% over all cases. Plain prose 12.2%, or 6.8% leaving out selections that
+  split a character (the browser can't make those). Double-clicked words: 6.7% → 3.5%.
+- Line commands: setHeading 44.8% → 40.1%, toggleList 56.8% → 16.1%; both 0% on plain prose.
+- Web: 849/849 tests in 26 files, plus 19/19 `node --test`; type-check and lint clean.
+- At `315889e` (only test code changed since): server 526/526 (one load timeout passed alone), build,
+  templates (`check.sh`, `check-web.mjs` 23 ok) and wasm (19/19, smoke OK) pass.
+
+Still refused, with a message: words in code statements, label names, list number markers, the maths
+button on a multi-letter word, whitespace-only selections and a cursor on a blank line.
+
+Follow-ups: maths functions and wrapper extension inside a cross-block segment; an empty wrapper just
+before a footnote shows a space until text is typed.
+
 ## How the work was done
 
 The run used planner-worker-swarm:
