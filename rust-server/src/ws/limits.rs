@@ -1,6 +1,11 @@
 //! Every number of the WebSocket protections (plan §3), the deadlines (§2.5) and the test hooks
 //! (PROPOSED D-055). Values marked "placeholder" are set by the calibration leaf (WS-13, §3.6).
 //! Implemented by WS-03.
+//!
+//! Sources (D-059): Node v2 yjs-server.ts:78-81 (restores, sync buffer), Phase C apply-cost.ts:117-149
+//! (counts, covered structs, reset window), validate-update.ts:26-28 (4 clients; 2³¹ is
+//! `scan::MAX_CLOCK`), yjs-server.ts:85 (8 claims), :88 (slow log), apply-budget.ts:34-47
+//! (budgets), apply-pool.ts:24 (250 ms). Yjs-internal cost numbers are placeholders (R4).
 
 use std::time::Duration;
 
@@ -27,6 +32,8 @@ pub struct Limits {
     // Validation and ownership (§3.1).
     pub max_new_struct_clients: usize,
     pub max_claims_per_session: usize,
+    /// One frame's parse, checks and apply slower than this is logged, with `session_tag` (PY:88).
+    pub slow_update: Duration,
 
     // Cost (§3.2), placeholders until C2.
     pub max_new_structs: u64,
@@ -117,6 +124,7 @@ impl Limits {
                 "saved_seq_docs" => set(&mut self.saved_seq_docs, usize::try_from(n)),
                 "max_new_struct_clients" => set(&mut self.max_new_struct_clients, usize::try_from(n)),
                 "max_claims_per_session" => set(&mut self.max_claims_per_session, usize::try_from(n)),
+                "slow_update" => self.slow_update = ms,
                 "max_new_structs" => self.max_new_structs = n,
                 "max_new_ranges" => self.max_new_ranges = n,
                 "max_bytes_moved" => self.max_bytes_moved = n,
@@ -169,6 +177,7 @@ impl Limits {
 
             max_new_struct_clients: 4,
             max_claims_per_session: 8,
+            slow_update: Duration::from_secs(1),
 
             max_new_structs: 150_000,
             max_new_ranges: 250_000,
@@ -280,6 +289,21 @@ mod tests {
         assert_eq!((l.max_new_ranges, l.max_bytes_moved), (7, 8));
         assert_eq!(l.max_covered, base.max_covered);
         assert_eq!(l.max_new_structs, base.max_new_structs);
+    }
+
+    #[test]
+    fn defaults_are_the_sources_numbers() {
+        let l = limits("");
+        assert_eq!((l.max_restores, l.restore_window, l.sync_buffer_bytes), (5, Duration::from_secs(10), 8 * 1024 * 1024));
+        assert_eq!((l.max_new_struct_clients, l.max_claims_per_session, l.slow_update), (4, 8, Duration::from_secs(1)));
+        assert_eq!((l.max_new_structs, l.max_new_ranges, l.max_covered), (150_000, 250_000, 800_000));
+        assert_eq!((l.max_integration_steps, l.max_merge_moves, l.reset_window), (1_000_000, 300_000_000, Duration::from_secs(10)));
+        assert_eq!((l.session_capacity_ms, l.session_refill_ms, l.identity_capacity_ms, l.identity_refill_ms), (2_000.0, 200.0, 6_000.0, 600.0));
+        assert_eq!((l.process_capacity_ms, l.process_refill_ms, l.process_spend_window), (10_000.0, 700.0, Duration::from_secs(10)));
+        assert_eq!((l.refusals_to_stop, l.refusal_window, l.bucket_idle_drop), (3, Duration::from_secs(300), Duration::from_secs(600)));
+        assert_eq!((l.kills_to_cooldown, l.kill_window, l.kill_cooldown), (2, Duration::from_secs(300), Duration::from_secs(300)));
+        assert_eq!((l.apply_deadline, l.saved_seq_sessions, l.saved_seq_docs), (Duration::from_millis(250), 100, 10_000));
+        assert_eq!(limits("slow_update=5").slow_update, Duration::from_millis(5));
     }
 
     #[test]
