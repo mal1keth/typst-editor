@@ -4075,6 +4075,39 @@
    ],
    "acceptance": "bash .swarm/cargo.sh both && bash .swarm/cargo.sh clippy --all-targets -- -D warnings && cd tests/parity && PARITY_TARGET=rust PARITY_MAX_WORKERS=2 pnpm exec vitest run test/ws/ && PARITY_WS_LATENCY=1 PARITY_TARGET=rust pnpm exec vitest run test/ws/latency.test.ts && PARITY_TARGET=node PARITY_MAX_WORKERS=2 pnpm exec vitest run test/ws/",
    "spec": "See .swarm/specs/WS-14.md"
+  },
+  {
+   "id": "WS-13b",
+   "title": "Apply D-068: deadline, limits, memory default, v2 budget charging",
+   "kind": "fix",
+   "tier": "opus",
+   "risk": "high",
+   "owns": [
+    "rust-server/src/ws/limits.rs",
+    "rust-server/src/config.rs (the YJS_MEMORY_BUDGET_MB default only)",
+    "rust-server/src/ws/frames.rs and rust-server/src/ws/doc/*.rs (the budget-charging step only)",
+    "rust-server/src/ws/budget.rs (only if charging needs a new helper; public API stays)",
+    "rust-server/docs/ws-limits.md (record D-068's values and why)",
+    "tests/parity/test/ws/budget.test.ts (new rows for D-068.3)"
+   ],
+   "reads": [
+    "D-068 (binding), D-062, D-066, D-051 in .swarm/DESIGN.md",
+    "rust-server/docs/ws-limits.md (WS-13's measurements)",
+    "rust-server/src/ws/{frames.rs,doc/,budget.rs,limits.rs}",
+    "perf/phase-c's apply-budget.ts AB:42-43 (process budget semantics)"
+   ],
+   "decisions": [
+    "D-068",
+    "D-062",
+    "D-066",
+    "D-051",
+    "D-058"
+   ],
+   "depends_on": [
+    "WS-13"
+   ],
+   "acceptance": "bash .swarm/cargo.sh both && bash .swarm/cargo.sh clippy --all-targets -- -D warnings && cd tests/parity && PARITY_TARGET=rust PARITY_MAX_WORKERS=2 pnpm exec vitest run test/ws/",
+   "spec": "See .swarm/specs/WS-13b.md"
   }
  ]
 }
