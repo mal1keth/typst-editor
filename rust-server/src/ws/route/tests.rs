@@ -594,3 +594,7 @@ fn max_message_is_8_mib() {
 mod rf_helpers;
 mod rf02_socket;
 mod rf05_access;
+mod rf2_socket;
+mod rf2_pool;
+mod rf2_access;
+mod rf2_presence;

@@ -35,6 +35,7 @@ pub(super) fn spawn_doc_with(
             storage: w.st.storage.clone(),
             locks: w.st.project_locks.clone(),
             thumbnails: w.st.thumbnails.clone(),
+            shutdown: w.st.shutdown.clone(),
         },
         saved_seqs: Arc::new(Mutex::new(SavedSeqs::new(100))),
         ledger: ledger.unwrap_or_else(|| MemoryLedger::new(1 << 30)),
