@@ -82,6 +82,11 @@ Send the SHA to the coordinating session.
   - WS-09: the validation/ownership/cost core. D-064: deleteSplits is accepted with the patched yrs; that unit test goes into WS-09's socket follow-up.
 
 ## In flight (workers launched from the integration branch)
+**Parallel sessions started by the coordinating session (they don't edit `rust-server/src/ws`; this session integrates):**
+- "rust-ws-review" (`local_0830d00c-6881-4f71-993c-85ea8eb844d7`): a read-only multi-lens review of `origin/feat/rust-server`. Its real findings arrive through the coordinating session; fix them as leaves.
+- "yrs-replace-all" (`local_0cde4672-cb64-42eb-b815-58140b10623d`): a second vendored yrs patch for honest replace-all, touching only `rust-server/vendor/**`, the bench and docs, on its own branch. Merge it when it's sent; re-tightening the deadline is this session's call, recorded as a decision.
+Both use the same heavy lock.
+
 Check with `git branch --list 'swarm/R-WS-*'` and `git worktree list`. A `+` in the branch list means a
 worktree is checked out.
 - **WS-13b, apply D-068** (deadline 2 s, bytes and merge limits, memory 1536 MB, v2 budget charging, plus D-069's env vars YJS_APPLY_DEADLINE_MS / YJS_MEMORY_BUDGET_MB / YJS_V2_CHARGE): branch `swarm/R-WS-13b-a1`. D-068 is approved (D-069).
