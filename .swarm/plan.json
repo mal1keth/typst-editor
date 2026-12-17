@@ -4002,6 +4002,43 @@
    ],
    "acceptance": "cd tests/parity && pnpm --filter @typst-editor/parity type-check && pnpm --filter @typst-editor/parity lint && PARITY_TARGET=node pnpm exec vitest run test/ws/save.test.ts && PARITY_TARGET=rust pnpm exec vitest run test/ws/save.test.ts",
    "spec": "See .swarm/specs/F-N9b.md"
+  },
+  {
+   "id": "WS-13",
+   "title": "Calibrate every WS limit for yrs (C1-C7); ws-limits.md",
+   "kind": "bench",
+   "tier": "opus",
+   "risk": "high",
+   "owns": [
+    "rust-server/examples/crdt_bench.rs (add an `estimate` mode and whatever measurements C1-C7 need)",
+    "apps/server/scripts/crdt-bench/fixtures.ts and run.ts (new scenarios/modes only; keep existing outputs identical)",
+    "rust-server/src/ws/limits.rs (the constants)",
+    "rust-server/src/ws/cost.rs (only the LIST_ELEMENT_BYTES constant and similar placeholders WS-09 listed)",
+    "rust-server/docs/ws-limits.md (new)"
+   ],
+   "reads": [
+    "rust-server/docs/ws-port-plan.md \u00a73.2-3.6 (the calibration table C1-C7), \u00a78.2 (which constants are Yjs-dependent), \u00a78.4 K1/K3",
+    "D-046, D-052/D-060 K1, D-062, D-064, D-066",
+    "WS-09's and WS-11's ledger notes (placeholders listed)",
+    "rust-server/docs/yrs-vs-yjs.md (harness method)",
+    "perf/phase-c's docs/phase-c-for-rust.md and DESIGN (how Phase C calibrated its numbers on Yjs)"
+   ],
+   "decisions": [
+    "D-046",
+    "D-060",
+    "D-062",
+    "D-064",
+    "D-066",
+    "D-058",
+    "D-059"
+   ],
+   "depends_on": [
+    "WS-09",
+    "WS-10",
+    "WS-11"
+   ],
+   "acceptance": "bash .swarm/cargo.sh both && bash .swarm/cargo.sh clippy --all-targets -- -D warnings && test -s rust-server/docs/ws-limits.md && cd tests/parity && PARITY_TARGET=rust PARITY_MAX_WORKERS=2 pnpm exec vitest run test/ws/",
+   "spec": "See .swarm/specs/WS-13.md"
   }
  ]
 }
