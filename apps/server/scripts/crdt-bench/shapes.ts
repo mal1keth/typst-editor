@@ -1,11 +1,11 @@
 // Copied from perf/phase-c (commit 4e095f6), apps/server/scripts/measure-apply-cost.ts.
-// Only what the CRDT bench scenarios need; code unchanged.
+// Lines 19-583 verbatim (every attack and honest builder and their helpers; D-059, K4),
+// then structCount and fragmentedTo, which the CRDT bench added. No side effects at import.
 import * as Y from "yjs";
 
 const TEXT_KEY = "content";
 /** The server's own client ID in these docs (the "disk" insert). */
 export const SERVER_CLIENT = 1_000_000;
-
 
 // ---------------------------------------------------------------- bytes ---
 
@@ -186,6 +186,42 @@ export function captured(tab: Y.Doc, fn: () => void): Uint8Array[] {
   return out;
 }
 
+/** Offline typing in bursts: inserts and backspaces, one keystroke per transaction. */
+export function typeOffline(tab: Y.Doc, edits: number, r: () => number, near?: number[]) {
+  const text = tab.getText(TEXT_KEY);
+  let done = 0;
+  while (done < edits) {
+    const at0 = near && near.length > 0 ? near[Math.floor(r() * near.length)] : r() * text.length;
+    let at = Math.min(text.length, Math.floor(at0));
+    const burst = 1 + Math.floor(r() * 20);
+    for (let j = 0; j < burst && done < edits; j++, done++) {
+      if (r() < 0.8 || at === 0) {
+        text.insert(at, prose(r, 1));
+        at++;
+      } else {
+        text.delete(at - 1, 1);
+        at--;
+      }
+    }
+  }
+}
+
+/** As apps/web/src/lib/collaboration/text.ts replaceText (prefix/suffix kept). */
+function replaceText(ytext: Y.Text, from: string, to: string) {
+  const max = Math.min(from.length, to.length);
+  let start = 0;
+  while (start < max && from.charCodeAt(start) === to.charCodeAt(start)) start++;
+  let end = 0;
+  while (end < max - start && from.charCodeAt(from.length - 1 - end) === to.charCodeAt(to.length - 1 - end)) {
+    end++;
+  }
+  const deleteLen = from.length - start - end;
+  if (deleteLen > 0) ytext.delete(start, deleteLen);
+  const insertText = to.slice(start, to.length - end);
+  if (insertText.length > 0) ytext.insert(start, insertText);
+}
+
+// ---------------------------------------------------------------- cases ---
 
 export interface Built {
   /** The server doc before the measured updates (cloned for each run). */
@@ -196,13 +232,66 @@ export interface Built {
   updates: Uint8Array[];
 }
 
+export interface Case {
+  name: string;
+  kind: "honest" | "attack";
+  build: () => Built;
+}
+
 const S = SERVER_CLIENT;
+const sv = (doc: Y.Doc) => Y.encodeStateVector(doc);
+
+/** N one-char items under `client`, all after origin `o` (siblings). */
+export function siblings(client: number, n: number, o: Id, right: Id | null = null, clock = 0): Uint8Array {
+  return v1([{ client, clock, n, write: (b) => { for (let i = 0; i < n; i++) strItem(b, o, right, "a"); } }]);
+}
+
+export function twoFrame(n: number): Built {
+  return { base: serverDoc("x"), prelude: [siblings(1, n, [S, 0])], updates: [siblings(2, n, [S, 0])] };
+}
+
+export function accumulated(updates: number, per: number): Built {
+  const list: Uint8Array[] = [];
+  for (let k = 1; k <= updates; k++) list.push(siblings(k, per, [S, 0]));
+  return { base: serverDoc("x"), prelude: [], updates: list };
+}
+
+export function chainInGap(n: number): Built {
+  // A chain alternating between clients 1 and 3 (so Yjs cannot merge it into
+  // one item) between (S,0) and (S,1); every link's origin is the link before.
+  const id = (k: number): Id => [k % 2 === 0 ? 1 : 3, Math.floor(k / 2)];
+  const links = (parity: number) => ({
+    client: parity === 0 ? 1 : 3,
+    clock: 0,
+    n: Math.floor((n + 1 - parity) / 2),
+    write: (b: Bytes) => {
+      for (let k = parity; k < n; k += 2) strItem(b, k === 0 ? [S, 0] : id(k - 1), [S, 1], "a");
+    },
+  });
+  const chain = v1([links(0), links(1)]);
+  return { base: serverDoc("ab"), prelude: [chain], updates: [siblings(2, n, [S, 0], [S, 1])] };
+}
+
+export function rightNullEarlyOrigin(n: number, edits: number): Built {
+  const r = rng(7);
+  const base = serverDoc(prose(r, 100_000));
+  fragment(base, edits, [11, 12, 13], r);
+  const u = v1([{ client: 2_000_000, clock: 0, n, write: (b) => { for (let i = 0; i < n; i++) strItem(b, [S, i], null, "a"); } }]);
+  return { base, prelude: [], updates: [u] };
+}
 
 export function deleteSplits(ranges: number): Built {
   const base = serverDoc("a".repeat(2 * ranges + 10));
   const list: [number, number][] = [];
   for (let i = 0; i < ranges; i++) list.push([2 * i + 1, 1]);
   return { base, prelude: [], updates: [v1([], [{ client: S, ranges: list }])] };
+}
+
+export function deletedChain(n: number): Built {
+  const u = v1([{ client: 2, clock: 0, n, write: (b) => {
+    for (let i = 0; i < n; i++) delItem(b, i === 0 ? [S, 0] : [2, i - 1], null, 1);
+  } }]);
+  return { base: serverDoc("x"), prelude: [], updates: [u] };
 }
 
 /** Items of length 2 at distinct places, then a delete set splitting each (one frame). */
@@ -214,6 +303,165 @@ export function inFrameDeleteSplits(n: number): Built {
   return { base: serverDoc("a".repeat(n + 1)), prelude: [], updates: [u] };
 }
 
+/** As inFrameDeleteSplits, but the items arrive first and the delete set after. */
+export function twoFrameDeleteSplits(n: number): Built {
+  const items = v1([{ client: 3, clock: 0, n, write: (b) => { for (let i = 0; i < n; i++) strItem(b, [S, i], [S, i + 1], "ab"); } }]);
+  const ds = v1([], [{ client: 3, ranges: Array.from({ length: n }, (_, i) => [2 * i + 1, 1] as [number, number]) }]);
+  return { base: serverDoc("a".repeat(n + 1)), prelude: [items], updates: [ds] };
+}
+
+/** Items whose origins split the disk item from the end backwards. */
+export function descendingOriginSplits(n: number): Built {
+  const u = v1([{ client: 4, clock: 0, n, write: (b) => {
+    for (let i = 0; i < n; i++) {
+      const at = 2 * (n - i);
+      strItem(b, [S, at], [S, at + 1], "a");
+    }
+  } }]);
+  return { base: serverDoc("a".repeat(2 * n + 2)), prelude: [], updates: [u] };
+}
+
+function fragmentedBase(chars: number, edits: number, seed: number): Y.Doc {
+  const r = rng(seed);
+  const base = serverDoc(prose(r, chars));
+  fragment(base, edits, [21, 22, 23], r);
+  return base;
+}
+
+export function paste(chars: number): Built {
+  const r = rng(1);
+  const base = serverDoc(prose(r, 200_000));
+  const tab = tabOf(base);
+  const big = prose(r, chars);
+  const updates = captured(tab, () => tab.getText(TEXT_KEY).insert(100_000, big));
+  return { base, prelude: [], updates };
+}
+
+export function offlineSession(edits: number): Built {
+  const r = rng(2);
+  const base = fragmentedBase(300_000, 2_000, 3);
+  const tab = tabOf(base);
+  const spots = Array.from({ length: Math.max(10, Math.floor(edits / 20)) }, () => r() * 290_000);
+  typeOffline(tab, edits, r, spots);
+  // Others edit near the same places meanwhile.
+  const others = tabOf(base, 31);
+  typeOffline(others, Math.floor(edits / 2), r, spots.map((s) => s + 20));
+  Y.applyUpdate(base, Y.encodeStateAsUpdate(others, sv(base)));
+  return { base, prelude: [], updates: [Y.encodeStateAsUpdate(tab, sv(base))] };
+}
+
+export function largeUndo(edits: number): Built {
+  const base = fragmentedBase(200_000, edits, 4);
+  const tab = tabOf(base);
+  const text = tab.getText(TEXT_KEY);
+  const um = new Y.UndoManager(text);
+  const del = captured(tab, () => text.delete(0, text.length));
+  Y.applyUpdate(base, del[0]);
+  const undo = captured(tab, () => um.undo());
+  return { base, prelude: [], updates: undo };
+}
+
+export function restore(): Built {
+  const r = rng(5);
+  const base = fragmentedBase(500_000, 10_000, 6);
+  const serverText = base.getText(TEXT_KEY).toString();
+  // The tab's text: the server's with scattered changes.
+  const scratch = new Y.Doc();
+  scratch.getText(TEXT_KEY).insert(0, serverText);
+  typeOffline(scratch, 2_000, r);
+  const tabText = scratch.getText(TEXT_KEY).toString();
+  const doc = tabOf(base);
+  replaceText(doc.getText(TEXT_KEY), serverText, tabText);
+  return { base, prelude: [], updates: [Y.encodeStateAsUpdate(doc, sv(base))] };
+}
+
+export function replaceAll(occurrences: number): Built {
+  const r = rng(8);
+  const chunks: string[] = [];
+  const per = Math.floor(1_000_000 / 10_000);
+  for (let i = 0; i < 10_000; i++) chunks.push(prose(r, per - 4) + " foo");
+  const base = serverDoc(chunks.join(""));
+  fragment(base, 10_000, [21, 22, 23], r);
+  const tab = tabOf(base);
+  const text = tab.getText(TEXT_KEY);
+  const s = text.toString();
+  const at: number[] = [];
+  for (let i = s.indexOf("foo"); i >= 0 && at.length < occurrences; i = s.indexOf("foo", i + 3)) at.push(i);
+  const updates = captured(tab, () =>
+    tab.transact(() => {
+      for (let k = at.length - 1; k >= 0; k--) {
+        text.delete(at[k], 3);
+        text.insert(at[k], "barbaz");
+      }
+    }),
+  );
+  return { base, prelude: [], updates };
+}
+
+export function twoTabs(): Built {
+  const r = rng(9);
+  const base = fragmentedBase(300_000, 5_000, 10);
+  const a = tabOf(base);
+  const b = tabOf(base);
+  const spots = Array.from({ length: 100 }, () => r() * 290_000);
+  typeOffline(a, 2_000, rng(11), spots);
+  typeOffline(b, 2_000, rng(11), spots);
+  return { base, prelude: [], updates: [Y.encodeStateAsUpdate(a, sv(base)), Y.encodeStateAsUpdate(b, sv(base))] };
+}
+
+export function sameSpot(): Built {
+  const r = rng(12);
+  const base = fragmentedBase(100_000, 1_000, 13);
+  const tab = tabOf(base);
+  const text = tab.getText(TEXT_KEY);
+  const home = text.toString().indexOf("\n", 50_000) + 1;
+  for (let k = 0; k < 200; k++) {
+    for (let j = 0; j < 5; j++) text.insert(home + j, prose(r, 1));
+  }
+  return { base, prelude: [], updates: [Y.encodeStateAsUpdate(tab, sv(base))] };
+}
+
+/** A doc of `items` separate two-char items of the server client (typed at the front, so none merge). */
+function longArrayDoc(items: number): Y.Doc {
+  const doc = serverDoc("");
+  const text = doc.getText(TEXT_KEY);
+  for (let i = 0; i < items; i++) text.insert(0, "ab");
+  return doc;
+}
+
+/** Delete splits of the first `ranges` items of a long array: every split has a long tail. */
+export function frontSplits(items: number, ranges: number): Built {
+  const list: [number, number][] = [];
+  for (let i = 0; i < ranges; i++) list.push([2 * i + 1, 1]);
+  return { base: longArrayDoc(items), prelude: [], updates: [v1([], [{ client: SERVER_CLIENT, ranges: list }])] };
+}
+
+/** The k-th (0..2) batch of 40k alternate-character deletes in one 240k-char item. */
+export function ds033Batch(k: number): Built {
+  const base = serverDoc("ab".repeat(120_000));
+  const batch = (j: number) => {
+    const ranges: [number, number][] = [];
+    for (let i = j * 40_000; i < (j + 1) * 40_000; i++) ranges.push([2 * i + 1, 1]);
+    return v1([], [{ client: SERVER_CLIENT, ranges }]);
+  };
+  return { base, prelude: Array.from({ length: k }, (_, j) => batch(j)), updates: [batch(k)] };
+}
+
+/**
+ * Pairs of one-char items under one fresh client in one frame: the two of a
+ * pair share a right origin, neighbouring pairs do not, so each pair merges
+ * in transaction cleanup, with one splice moving every struct after it.
+ */
+export function mergePairs(n: number): Built {
+  const u = v1([{ client: 9, clock: 0, n, write: (b) => {
+    for (let k = 0; k < n / 2; k++) {
+      const right: Id | null = k % 2 === 0 ? [S, 5] : null;
+      strItem(b, k === 0 ? [S, 4] : [9, 2 * k - 1], right, "a");
+      strItem(b, [9, 2 * k], right, "b");
+    }
+  } }]);
+  return { base: serverDoc("Hello world"), prelude: [], updates: [u] };
+}
 
 /**
  * Setup frames of 150k items under client 9: `groups` pairs [live char,
@@ -250,6 +498,48 @@ export function oneRangeMerges(groups: number, tail: number): Built {
   };
 }
 
+/** After mergeGroupFrames, one exact delete range per group's live char. */
+export function exactRangeMerges(groups: number, tail: number): Built {
+  const ranges: [number, number][] = [];
+  for (let g = 0; g < groups; g++) ranges.push([2 * g, 1]);
+  return {
+    base: serverDoc("Hello world"),
+    prelude: mergeGroupFrames(groups, tail),
+    updates: [v1([], [{ client: 9, ranges }])],
+  };
+}
+
+/** A tab's select-all delete on a document of about `structs` structs. */
+export function selectAllDelete(structs: number): Built {
+  const base = fragmentedTo(structs);
+  const tab = tabOf(base, 77_777);
+  const text = tab.getText(TEXT_KEY);
+  return { base, prelude: [], updates: captured(tab, () => text.delete(0, text.length)) };
+}
+
+/** A replace-all of `occurrences` on a 1 MB doc fragmented by `edits` edits. */
+export function replaceAllOn(edits: number, occurrences: number): Built {
+  const r = rng(8);
+  const parts: string[] = [];
+  for (let i = 0; i < 10_000; i++) parts.push(prose(r, 96) + " foo");
+  const base = serverDoc(parts.join(""));
+  for (let k = 0; k < edits; k += 10_000) base.transact(() => fragment(base, Math.min(10_000, edits - k), [21, 22, 23], r));
+  const tab = tabOf(base);
+  const text = tab.getText(TEXT_KEY);
+  const str = text.toString();
+  const at: number[] = [];
+  for (let i = str.indexOf("foo"); i >= 0 && at.length < occurrences; i = str.indexOf("foo", i + 3)) at.push(i);
+  const updates = captured(tab, () =>
+    tab.transact(() => {
+      for (let k = at.length - 1; k >= 0; k--) {
+        text.delete(at[k], 3);
+        text.insert(at[k], "barbaz");
+      }
+    }),
+  );
+  return { base, prelude: [], updates };
+}
+
 /**
  * Setup frames of `n` one-char items under client 9 that can never merge
  * (right origins alternate), then one delete range (a few bytes) over them all.
@@ -264,18 +554,6 @@ export function wideDelete(n: number): Built {
   }
   return { base: serverDoc("Hello world"), prelude: frames, updates: [v1([], [{ client: 9, ranges: [[0, n]] }])] };
 }
-
-export function mergePairs(n: number): Built {
-  const u = v1([{ client: 9, clock: 0, n, write: (b) => {
-    for (let k = 0; k < n / 2; k++) {
-      const right: Id | null = k % 2 === 0 ? [S, 5] : null;
-      strItem(b, k === 0 ? [S, 4] : [9, 2 * k - 1], right, "a");
-      strItem(b, [9, 2 * k], right, "b");
-    }
-  } }]);
-  return { base: serverDoc("Hello world"), prelude: [], updates: [u] };
-}
-
 
 /**
  * One fresh frame of `m` items splitting the disk item at ascending clocks:
