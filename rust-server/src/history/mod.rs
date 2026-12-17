@@ -87,6 +87,13 @@ fn normalize_files(files: Vec<FileChange>) -> Vec<FileChange> {
 }
 
 /// Record an edit history entry with unified diffs (lib/history.ts recordEdit).
+///
+/// The entry and its file rows are committed in one transaction (CI-2): committed one statement
+/// at a time, another connection (the parity harness, an sqlite3 shell) could read an entry
+/// whose diff was not there yet, for as long as the next commit took. With synchronous=FULL each
+/// of those commits waits for an fsync, which on Linux takes milliseconds. Node commits them one
+/// by one too, but with no fsync between (better-sqlite3 runs WAL at synchronous=NORMAL), so its
+/// gap is a fraction of a millisecond.
 pub async fn record_edit(db: &Db, mut edit: RecordEdit) -> Result<(), AppError> {
     // D-904: diff text with normalised line endings; drop EOL-only modifies.
     edit.files = normalize_files(std::mem::take(&mut edit.files));
@@ -96,10 +103,12 @@ pub async fn record_edit(db: &Db, mut edit: RecordEdit) -> Result<(), AppError> 
     // Diffs can be huge: compute them before taking the DB mutex.
     let diffs: Vec<Option<String>> = edit.files.iter().map(unified_diff).collect();
     db.call(move |conn| {
+        // Immediate: the group lookup and the inserts see and write one state (D-017).
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let mut group_id: Option<String> = None;
         if edit.source == EditSource::Edit && !edit.new_group {
             if let Some(uid) = edit.user_id.as_deref() {
-                let recent: Option<(String, Option<String>)> = conn
+                let recent: Option<(String, Option<String>)> = tx
                     .query_row(
                         "SELECT group_id, created_at FROM edit_history WHERE project_id = ?1 AND user_id = ?2 AND source = 'edit' ORDER BY created_at DESC LIMIT 1",
                         rusqlite::params![edit.project_id, uid],
@@ -128,17 +137,91 @@ pub async fn record_edit(db: &Db, mut edit: RecordEdit) -> Result<(), AppError> 
 
         let history_id = nanoid::nanoid!();
         let summary = edit.summary.as_deref().filter(|s| !s.is_empty());
-        conn.execute(
+        tx.execute(
             "INSERT INTO edit_history (id, project_id, user_id, source, summary, group_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             rusqlite::params![history_id, edit.project_id, edit.user_id, edit.source.as_str(), summary, group_id],
         )?;
         for (f, diff) in edit.files.iter().zip(diffs.iter()) {
-            conn.execute(
+            tx.execute(
                 "INSERT INTO edit_history_files (id, history_id, file_path, diff_type, unified_diff) VALUES (?1, ?2, ?3, ?4, ?5)",
                 rusqlite::params![nanoid::nanoid!(), history_id, f.path, f.diff_type.as_str(), diff],
             )?;
         }
+        tx.commit()?;
         Ok(())
     })
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rusqlite::Connection;
+
+    fn db() -> (tempfile::TempDir, Db) {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::db::open(dir.path()).unwrap();
+        db.call_blocking(|c| {
+            c.execute(
+                "INSERT INTO users (id, auth_provider, auth_provider_id, display_name) VALUES ('u', 'local', 'u', 'U')",
+                [],
+            )?;
+            c.execute("INSERT INTO projects (id, name, owner_id) VALUES ('p', 'P', 'u')", [])?;
+            Ok(())
+        })
+        .unwrap();
+        (dir, db)
+    }
+
+    fn edit(files: Vec<FileChange>) -> RecordEdit {
+        RecordEdit {
+            project_id: "p".into(),
+            user_id: None,
+            source: EditSource::Edit,
+            files,
+            summary: Some("Offline edits restored over newer text".into()),
+            new_group: true,
+        }
+    }
+
+    fn modify(path: &str, old: &str, new: &str) -> FileChange {
+        FileChange {
+            path: path.into(),
+            diff_type: DiffType::Modify,
+            old_content: Some(old.into()),
+            new_content: Some(new.into()),
+        }
+    }
+
+    fn counts(conn: &Connection) -> (i64, i64) {
+        let n = |sql: &str| conn.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap();
+        (n("SELECT COUNT(*) FROM edit_history"), n("SELECT COUNT(*) FROM edit_history_files"))
+    }
+
+    /// CI-2: the entry and its file rows are one transaction, so another connection never sees
+    /// an entry without its files: a file row that cannot be written leaves nothing behind.
+    #[tokio::test]
+    async fn an_entry_and_its_files_are_committed_together() {
+        let (dir, db) = db();
+        let files = vec![modify("a.typ", "Hello world", "Hello world!"), modify("b.typ", "x", "y")];
+        record_edit(&db, edit(files)).await.unwrap();
+        let reader = Connection::open(dir.path().join("db.sqlite")).unwrap();
+        assert_eq!(counts(&reader), (1, 2));
+
+        // The second file row fails: the entry and the first file row are rolled back.
+        db.call_blocking(|c| {
+            c.execute_batch(
+                "CREATE TEMP TRIGGER fail_b BEFORE INSERT ON edit_history_files WHEN NEW.file_path = 'b.typ' \
+                 BEGIN SELECT RAISE(ABORT, 'no'); END;",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        let files = vec![modify("a.typ", "1", "2"), modify("b.typ", "3", "4")];
+        assert!(record_edit(&db, edit(files)).await.is_err());
+        assert_eq!(counts(&reader), (1, 2));
+        // The connection is usable afterwards (no transaction left open).
+        record_edit(&db, edit(vec![modify("a.typ", "5", "6")])).await.unwrap();
+        assert_eq!(counts(&reader), (2, 3));
+    }
 }
