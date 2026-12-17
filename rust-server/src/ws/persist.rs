@@ -1,7 +1,5 @@
 //! Persistence of a document's text, guest caps and history (plan §2.4, L3). Implemented by WS-05.
 
-use std::borrow::Cow;
-
 use base64::Engine;
 use sha1::{Digest, Sha1};
 use tokio::runtime::Handle;
@@ -14,38 +12,9 @@ use crate::locks::ProjectLocks;
 use crate::storage::Storage;
 use crate::thumbnails::Thumbnails;
 
-/// A file's line endings (N9 hook; until N9 always `Lf`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Eol {
-    Lf,
-    Crlf,
-}
-
-pub fn detect_eol(_raw: &str) -> Eol {
-    Eol::Lf
-}
-
-/// The text as written to disk with `eol` line endings.
-pub fn apply_eol(text: &str, _eol: Eol) -> Cow<'_, str> {
-    Cow::Borrowed(text)
-}
-
-/// `\r\n?` → `\n` (O2).
-pub fn normalize_eol(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut chars = text.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c == '\r' {
-            if chars.peek() == Some(&'\n') {
-                chars.next();
-            }
-            out.push('\n');
-        } else {
-            out.push(c);
-        }
-    }
-    out
-}
+// N9 eol hook (D-065, D-903(b)): the doc records `detect_eol` of the raw file when it is built
+// and writes `apply_eol(text, eol)` back on save; both come from `crate::line_endings`.
+pub use crate::line_endings::{apply_eol, detect_eol, normalize_eol, Eol};
 
 /// SHA-1 of the text, base64url (O2 diskHash).
 pub fn text_hash(text: &str) -> String {
@@ -303,8 +272,10 @@ mod tests {
         assert_eq!(normalize_eol("plain"), "plain");
         assert_eq!(text_hash(""), "2jmj7l5rSw0yVb_vlWAYkK_YBwk");
         assert_eq!(text_hash("abc"), "qZk-NkcGgWq6PiVxeFDCbJzQ2J0");
-        assert_eq!(detect_eol("a\r\nb"), Eol::Lf);
+        assert_eq!(detect_eol("a\r\nb"), Eol::Crlf);
+        assert_eq!(detect_eol("a\nb"), Eol::Lf);
         assert_eq!(apply_eol("a\nb", Eol::Lf), "a\nb");
+        assert_eq!(apply_eol("a\nb", Eol::Crlf), "a\r\nb");
     }
 
     #[tokio::test]

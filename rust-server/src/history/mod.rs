@@ -4,6 +4,7 @@ pub mod diff;
 
 use crate::db::Db;
 use crate::error::AppError;
+use crate::line_endings::normalize_eol;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EditSource {
@@ -71,8 +72,24 @@ fn unified_diff(f: &FileChange) -> Option<String> {
     }
 }
 
+/// history.ts `recordEdit` (N9, D-904): both sides normalised to "\n"; a modify whose sides are
+/// then equal is dropped.
+fn normalize_files(files: Vec<FileChange>) -> Vec<FileChange> {
+    files
+        .into_iter()
+        .map(|f| FileChange {
+            old_content: f.old_content.map(|c| normalize_eol(&c)),
+            new_content: f.new_content.map(|c| normalize_eol(&c)),
+            ..f
+        })
+        .filter(|f| !(f.diff_type == DiffType::Modify && f.old_content == f.new_content))
+        .collect()
+}
+
 /// Record an edit history entry with unified diffs (lib/history.ts recordEdit).
-pub async fn record_edit(db: &Db, edit: RecordEdit) -> Result<(), AppError> {
+pub async fn record_edit(db: &Db, mut edit: RecordEdit) -> Result<(), AppError> {
+    // D-904: diff text with normalised line endings; drop EOL-only modifies.
+    edit.files = normalize_files(std::mem::take(&mut edit.files));
     if edit.files.is_empty() {
         return Ok(());
     }

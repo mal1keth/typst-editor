@@ -12,6 +12,7 @@ use serde_json::{json, Value};
 
 use super::github::{app_msg, client, not_connected, ref_sha, set_sync, str_of, tree_blobs, user_token, Repo};
 use crate::error::AppError;
+use crate::github::push_line_endings::{is_text_path, match_remote_line_endings, PushFile};
 use crate::github::sync::{full_import, incremental_pull, plan_push};
 use crate::github::{GithubClient, GithubError};
 use crate::history::{record_edit, EditSource, RecordEdit};
@@ -209,33 +210,57 @@ async fn push_inner(
     let remote_tree = gh.get_tree(owner, repo, &base_tree, "1").await?;
     let remote: HashMap<String, String> = tree_blobs(&remote_tree).into_iter().collect();
 
-    let (st, pid) = (state.storage.clone(), project_id.to_string());
-    let plan = tokio::task::spawn_blocking(move || plan_push(&st, &pid, &remote))
+    let (st, pid, rb) = (state.storage.clone(), project_id.to_string(), remote.clone());
+    let plan = tokio::task::spawn_blocking(move || plan_push(&st, &pid, &rb))
         .await
         .map_err(AppError::internal)??;
-    if plan.changed.is_empty() && plan.deleted.is_empty() {
+
+    // The changed files' bytes, read once (github.ts reads them while planning); a file gone
+    // since the plan is not pushed.
+    let (st, pid, paths) =
+        (state.storage.clone(), project_id.to_string(), plan.changed.iter().map(|f| f.path.clone()).collect::<Vec<_>>());
+    let changed: Vec<PushFile> = tokio::task::spawn_blocking(move || {
+        let mut out = Vec::with_capacity(paths.len());
+        for path in paths {
+            if let Some(content) = st.read_bytes(&pid, &path)? {
+                out.push(PushFile { path, content });
+            }
+        }
+        Ok::<_, AppError>(out)
+    })
+    .await
+    .map_err(AppError::internal)??;
+    // D-905: restore the CRLF style of files whose remote copy is CRLF.
+    let to_push = match_remote_line_endings(
+        changed,
+        &remote,
+        |sha| async move {
+            let blob = gh.get_blob(owner, repo, &sha).await.map_err(|e| e.status.map_or("Error".to_string(), |s| s.to_string()))?;
+            let b64 = blob.get("content").and_then(|c| c.as_str()).unwrap_or("");
+            let cleaned: String = b64.chars().filter(|c| !c.is_whitespace()).collect();
+            base64::engine::general_purpose::STANDARD
+                .decode(cleaned.as_bytes())
+                .map_err(|_| "Error".to_string())
+        },
+        is_text_path,
+    )
+    .await;
+
+    if to_push.is_empty() && plan.deleted.is_empty() {
         return Err(PushErr::App(AppError::json(StatusCode::BAD_REQUEST, "Nothing to push — all files match remote.")));
     }
 
-    let paths: Vec<String> = plan.changed.iter().map(|f| f.path.clone()).collect();
-    let entries: Vec<Option<Value>> = futures_util::stream::iter(paths)
-        .map(|path| {
-            let (st, pid) = (state.storage.clone(), project_id.to_string());
-            async move {
-                let p = path.clone();
-                let content = tokio::task::spawn_blocking(move || st.read_bytes(&pid, &p))
-                    .await
-                    .map_err(AppError::internal)??;
-                let Some(content) = content else { return Ok::<_, PushErr>(None) };
-                let b64 = base64::engine::general_purpose::STANDARD.encode(&content);
-                let blob = gh.create_blob(owner, repo, &b64).await?;
-                Ok(Some(json!({ "path": path, "mode": "100644", "type": "blob", "sha": blob.get("sha") })))
-            }
+    let changed_count = to_push.len();
+    let entries: Vec<Value> = futures_util::stream::iter(to_push)
+        .map(|file| async move {
+            let b64 = base64::engine::general_purpose::STANDARD.encode(&file.content);
+            let blob = gh.create_blob(owner, repo, &b64).await?;
+            Ok::<_, PushErr>(json!({ "path": file.path, "mode": "100644", "type": "blob", "sha": blob.get("sha") }))
         })
         .buffered(5)
         .try_collect()
         .await?;
-    let mut tree_entries: Vec<Value> = entries.into_iter().flatten().collect();
+    let mut tree_entries: Vec<Value> = entries;
     for dp in &plan.deleted {
         tree_entries.push(json!({ "path": dp, "mode": "100644", "type": "blob", "sha": null }));
     }
@@ -248,7 +273,7 @@ async fn push_inner(
     let mut out = json!({
         "ok": true,
         "commitSha": commit_sha,
-        "changedFiles": plan.changed.len(),
+        "changedFiles": changed_count,
         "deletedFiles": plan.deleted.len(),
     });
     if !plan.skipped.is_empty() {
