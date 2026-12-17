@@ -1459,3 +1459,31 @@ Amended after integration (Q-08):
   functions and (e) wrapper extension don't run per segment yet; such a selection is refused when a
   segment needs them.
 
+
+## D-059: Review minors of PR #5, folded into the D-058 branch
+From the independent review of `8bd6558..ac68c03` (no Critical or Important issues).
+Decision:
+- **(a) The comment button works.** `codemirror-lang-typst` has no `languageDataProp`, so
+  `languageDataAt("commentTokens")` is empty and `toggleComment` does nothing. `typstLanguage()` provides
+  comment tokens through `EditorState.languageData` (line `//`, block `/* */`). The comment edit is
+  dispatched with `isolateHistory.of("full")`, so a click right after typing is its own undo step.
+- **(b) The undo test's capture boundary is real.** `lib0/time` binds `Date.now` at load, so
+  `vi.setSystemTime` doesn't move Yjs's clock. The boundary case sets
+  `um.lastChange -= um.captureTimeout + 100` (or uses real timers), and the comment says so.
+- **(c) `std.`-qualified names count.** `#std.box[…]` and `#std.footnote[…]` get D-057(b)'s own scope;
+  `std.X` matches the block list as `X`. User wrappers such as `#let card(b) = box(stroke: 1pt, b)` are a
+  known gap. Correction to D-057's follow-up note: treating a call as inline does not only refuse more.
+  When a user function puts its content in a box, the validator flattens that content into the flow and
+  can accept a join, e.g. "Title" joining "after." in `= Ti‸tle\n#card[\n- a\n- b\n] after.`
+- **(d) More block-level built-ins.** `rotate`, `scale`, `move`, `skew`, `repeat`, `title`, `layout`,
+  `place.flush` and `polygon.regular` join the block list, each pinned by a known-answer call against the
+  compiler like the others; an entry the compiler disagrees with is dropped with a note.
+- **(e) `owns` is linear.** The owned set is built once per span instead of per position. Bullet off with
+  select-all over 6,000 items must be no slower than it was at round 4 (about 1.0 s), checked by a timing
+  test with the same bound style as D-056.
+- **(f) A cursor touching `*e*` gets an empty wrapper.** This is D-058(g) (typst.app's behaviour) for every
+  command, not only `_…_`; Z-04's inner-word target is gone. A test pins `x ‸*e* y` with strike.
+- **(g) Narrower oracle exemptions.** The "ignored during HTML export" warning is allowed only for the
+  elements known to be dropped (shapes such as `rect`, and `underline` in MathML), and the footnote
+  section is compared, not skipped. Any other ignored element fails.
+Applies to: S-01, S-02, S-03
