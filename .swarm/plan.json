@@ -3715,6 +3715,42 @@
    "depends_on": [],
    "acceptance": "bash .swarm/cargo.sh both && bash .swarm/cargo.sh clippy --all-targets -- -D warnings && cd tests/parity && PARITY_TARGET=rust pnpm exec vitest run test/history/",
    "spec": "See .swarm/specs/HD-1.md"
+  },
+  {
+   "id": "WS-08c",
+   "title": "WS integration: wire socket layer to actor, mount /ws/yjs, parity green on Rust",
+   "kind": "build",
+   "tier": "opus",
+   "risk": "high",
+   "owns": [
+    "rust-server/src/ws/{mod,route,authorize,presence,doc,frames}.rs and their private submodules (doc/*, route/*)",
+    "rust-server/src/lib.rs (the router line that mounts the WS route; nothing else)",
+    "tests/parity/test/ws/shutdown.test.ts (new)",
+    "tests/parity/UNIT_ONLY.md (flip 'pending WS-08' rows to the Rust tests that now cover them)"
+   ],
+   "reads": [
+    "rust-server/docs/ws-port-plan.md \u00a71, \u00a72.1-2.4, \u00a72.7, \u00a75.2 WS-08, \u00a78.1 WS-08",
+    "D-061, D-062 and the WS-08a/WS-08b ledger notes (.swarm/ledger.jsonl)",
+    "rust-server/src/ws/ (both halves)",
+    "tests/parity/test/ws/*.test.ts (226 tests, the yardstick)",
+    "apps/server/src/ws/yjs-server.ts (to resolve any parity failure by reading what Node does)"
+   ],
+   "decisions": [
+    "D-061",
+    "D-062",
+    "D-059",
+    "D-060",
+    "D-048..D-057",
+    "D-058",
+    "D-009",
+    "D-043"
+   ],
+   "depends_on": [
+    "WS-08a",
+    "WS-08b"
+   ],
+   "acceptance": "bash .swarm/cargo.sh both && bash .swarm/cargo.sh clippy --all-targets -- -D warnings && cd tests/parity && PARITY_TARGET=rust PARITY_MAX_WORKERS=2 pnpm exec vitest run test/ws/ && PARITY_TARGET=node pnpm exec vitest run test/ws/shutdown.test.ts && PARITY_TARGET=rust PARITY_MAX_WORKERS=2 pnpm exec vitest run",
+   "spec": "See .swarm/specs/WS-08c.md"
   }
  ]
 }
