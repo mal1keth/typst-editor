@@ -1445,4 +1445,17 @@ Otherwise:
 - **Oracle.** The render fuzz judges each new behaviour by its intent (each block's text formatted; the
   converted line its own block; `x` bold in maths; the union formatted; the whole element formatted; an
   empty wrapper and no other change). Unit tests for every case above fail before the change.
-Applies to: Q-01 … Q-06
+Applies to: Q-01 … Q-08
+Amended after integration (Q-08):
+- **A link, reference or raw span counts as one word.** A bare cursor inside one is "inside a word", so (f)
+  applies and the whole element is formatted; (g)'s empty wrapper would sit inside the URL and break the
+  link.
+- **An empty wrapper may show a space for now.** An empty wrapper inserted just before `#footnote` keeps
+  the space that Typst otherwise removes before the footnote mark. It goes once text is typed into the
+  wrapper, and typst.app's `**` does the same, so it isn't a regression. The oracle allows whitespace-only
+  changes right next to an inserted empty wrapper, and nothing else.
+- **Footnote text is judged.** Edits inside `#footnote[…]` are compared against the footnote's own text.
+- **Follow-up, not this change:** across blocks, each segment gets a plain wrap or unwrap. (d) maths
+  functions and (e) wrapper extension don't run per segment yet; such a selection is refused when a
+  segment needs them.
+
