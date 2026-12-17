@@ -818,7 +818,7 @@ impl Item {
         self.origin = self.left.as_deref().map(|b: &Item| b.last_id());
         self.content = self
             .content
-            .splice(offset as usize, OffsetKind::Utf16)
+            .splice_item(offset as usize, OffsetKind::Utf16, self.len)
             .unwrap();
         self.len -= offset;
     }
@@ -895,7 +895,7 @@ impl Item {
         let client = self.id.client;
         let clock = self.id.clock;
         let len = self.len;
-        let content = self.content.splice(offset as usize, encoding).unwrap();
+        let content = self.content.splice_item(offset as usize, encoding, self.len).unwrap();
         self.len = offset;
         Some(Box::new(Item {
             id: ID::new(client, clock + offset),
@@ -1805,6 +1805,48 @@ pub(crate) fn split_str(
     (Cow::Borrowed(left), Cow::Borrowed(right))
 }
 
+/// Same as `split_str(str, offset, OffsetKind::Utf16)`, for a caller that already knows the
+/// UTF-16 length of `str`. The result is identical (same strings, same `Cow` variants) whenever
+/// `utf16_len` is the UTF-16 length of `str`.
+///
+/// Costs O(1) when `str` is ASCII, otherwise O(min(offset, utf16_len - offset)) chars: the walk
+/// starts from whichever end is nearer to the cut.
+///
+/// A char takes at least as many UTF-8 bytes as UTF-16 units, and exactly as many only when it is
+/// ASCII. So when the byte length equals `utf16_len`, every char is ASCII and the UTF-16 offset
+/// is the byte offset.
+pub(crate) fn split_str_utf16(
+    str: &str,
+    offset: usize,
+    utf16_len: usize,
+) -> (Cow<'_, str>, Cow<'_, str>) {
+    if str.len() == utf16_len {
+        // all ASCII: the offset is a byte position (past the end means the end)
+        let (left, right) = str.split_at(offset.min(str.len()));
+        return (Cow::Borrowed(left), Cow::Borrowed(right));
+    }
+    if offset > utf16_len || offset <= utf16_len - offset {
+        // out of range, or the cut is nearer to the start: walk forward
+        return split_str(str, offset, OffsetKind::Utf16);
+    }
+    // the cut is nearer to the end: walk backwards over the units after the cut
+    let mut remaining = utf16_len - offset;
+    let mut off = str.len();
+    for c in str.chars().rev() {
+        if remaining == 0 {
+            break;
+        }
+        off -= c.len_utf8();
+        if c.len_utf16() > remaining {
+            // the cut is in the middle of a surrogate pair; `off` is where the pair starts
+            return split_surrogate(str, off, c);
+        }
+        remaining -= c.len_utf16();
+    }
+    let (left, right) = str.split_at(off);
+    (Cow::Borrowed(left), Cow::Borrowed(right))
+}
+
 #[inline(never)]
 fn split_surrogate(str: &str, off: usize, c: char) -> (Cow<'_, str>, Cow<'_, str>) {
     const REPLACEMENT: char = '\u{FFFD}';
@@ -2161,6 +2203,27 @@ impl ItemContent {
     }
 
     pub(crate) fn splice(&mut self, offset: usize, encoding: OffsetKind) -> Option<ItemContent> {
+        self.splice_inner(offset, encoding, None)
+    }
+
+    /// Same as [ItemContent::splice], for the content of an item whose `len` is `item_len`.
+    /// The item's `len` is the UTF-16 length of its string, which lets a UTF-16 split of a
+    /// string find its cut without walking from the start (see `split_str_utf16`).
+    pub(crate) fn splice_item(
+        &mut self,
+        offset: usize,
+        encoding: OffsetKind,
+        item_len: u32,
+    ) -> Option<ItemContent> {
+        self.splice_inner(offset, encoding, Some(item_len as usize))
+    }
+
+    fn splice_inner(
+        &mut self,
+        offset: usize,
+        encoding: OffsetKind,
+        utf16_len: Option<usize>,
+    ) -> Option<ItemContent> {
         match self {
             ItemContent::Any(value) => {
                 let (left, right) = value.split_at(offset);
@@ -2171,7 +2234,11 @@ impl ItemContent {
             }
             ItemContent::String(string) => {
                 // compute offset given in unicode code points into byte position
-                match split_str(&string, offset, encoding) {
+                let split = match (encoding, utf16_len) {
+                    (OffsetKind::Utf16, Some(len)) => split_str_utf16(&string, offset, len),
+                    _ => split_str(&string, offset, encoding),
+                };
+                match split {
                     (Cow::Borrowed(left), Cow::Borrowed(_)) => {
                         // Copy only the smaller side, so a split costs O(min(left, right))
                         // bytes instead of O(left + right).
@@ -2548,11 +2615,12 @@ impl std::fmt::Display for ItemPtr {
 
 #[cfg(test)]
 mod test {
-    use crate::block::{split_str, ItemContent, SplittableString};
+    use crate::block::{split_str, split_str_utf16, ItemContent, SplittableString};
     use crate::doc::OffsetKind;
     use crate::encoding::write::Write;
     use crate::updates::encoder::{Encoder, EncoderV1};
     use smallstr::SmallString;
+    use std::borrow::Cow;
     use std::ops::Deref;
 
     #[test]
@@ -2663,6 +2731,106 @@ mod test {
                     String::from_utf16_lossy(&units[offset..]),
                 )
             }
+        }
+    }
+
+    fn same_split(a: (Cow<'_, str>, Cow<'_, str>), b: (Cow<'_, str>, Cow<'_, str>)) -> bool {
+        a.0 == b.0
+            && a.1 == b.1
+            && matches!(a.0, Cow::Borrowed(_)) == matches!(b.0, Cow::Borrowed(_))
+            && matches!(a.1, Cow::Borrowed(_)) == matches!(b.1, Cow::Borrowed(_))
+    }
+
+    #[test]
+    fn split_str_utf16_matches_split_str_exhaustive() {
+        const ALPHABET: [char; 4] = ['a', 'é', '女', '😀'];
+        let mut strings = vec![String::new()];
+        let mut level = vec![String::new()];
+        for _ in 0..6 {
+            let mut next = Vec::new();
+            for s in &level {
+                for c in ALPHABET {
+                    let mut t = s.clone();
+                    t.push(c);
+                    next.push(t);
+                }
+            }
+            strings.extend(next.iter().cloned());
+            level = next;
+        }
+        assert_eq!(strings.len(), 5461);
+        for s in &strings {
+            let len16 = s.encode_utf16().count();
+            for off in 0..=len16 + 2 {
+                assert!(
+                    same_split(
+                        split_str_utf16(s, off, len16),
+                        split_str(s, off, OffsetKind::Utf16)
+                    ),
+                    "{s:?} at {off}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn split_str_utf16_matches_split_str_random() {
+        const CHARS: [char; 8] = ['a', 'b', ' ', 'é', 'ж', '女', '😀', '𝄞'];
+        let mut rng = fastrand::Rng::with_seed(7);
+        let mut strings: Vec<String> = (0..2000)
+            .map(|_| {
+                let n = rng.usize(0..=300);
+                (0..n).map(|_| CHARS[rng.usize(..CHARS.len())]).collect()
+            })
+            .collect();
+        for _ in 0..200 {
+            let n = rng.usize(0..=3000);
+            strings.push((0..n).map(|_| CHARS[rng.usize(..3)]).collect());
+        }
+        for (i, s) in strings.iter().enumerate() {
+            let len16 = s.encode_utf16().count();
+            let mut offsets = vec![0, len16, len16 / 2];
+            offsets.extend((0..20).map(|_| rng.usize(0..=len16 + 1)));
+            if i < 50 {
+                // every offset inside a surrogate pair
+                let mut at = 0;
+                for c in s.chars() {
+                    if c.len_utf16() == 2 {
+                        offsets.push(at + 1);
+                    }
+                    at += c.len_utf16();
+                }
+            }
+            for off in offsets {
+                assert!(
+                    same_split(
+                        split_str_utf16(s, off, len16),
+                        split_str(s, off, OffsetKind::Utf16)
+                    ),
+                    "string #{i} at {off}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn splice_item_matches_splice() {
+        const CHARS: [char; 8] = ['a', 'b', ' ', 'é', 'ж', '女', '😀', '𝄞'];
+        let mut rng = fastrand::Rng::with_seed(8);
+        for _ in 0..500 {
+            let n = rng.usize(2..=300);
+            let s: String = (0..n).map(|_| CHARS[rng.usize(..CHARS.len())]).collect();
+            let len16 = s.encode_utf16().count();
+            if len16 < 2 {
+                continue;
+            }
+            let off = rng.usize(1..len16);
+            let mut a = ItemContent::String(s.as_str().into());
+            let mut b = ItemContent::String(s.as_str().into());
+            let ra = a.splice(off, OffsetKind::Utf16).unwrap();
+            let rb = b.splice_item(off, OffsetKind::Utf16, len16 as u32).unwrap();
+            assert_eq!(a, b, "left of {s:?} at {off}");
+            assert_eq!(ra, rb, "right of {s:?} at {off}");
         }
     }
 
