@@ -1,0 +1,14 @@
+{
+  "goal": "Hovering text in the preview turns it red (#f75c2f), like tinymist's preview",
+  "integration_branch": "feat/preview-hover-red",
+  "acceptance": "pnpm --filter @typst-editor/web type-check && pnpm --filter @typst-editor/web lint && pnpm --filter @typst-editor/web test && node --test wasm/typst-ts-compiler/test/jump.test.mjs wasm/typst-ts-compiler/test/text-at.test.mjs && bash $HEAVY pnpm --filter @typst-editor/web build",
+  "verification": "strong",
+  "frozen": [],
+  "leaves": [
+    {"id": "H-1", "title": "Compiler export text_at", "kind": "impl", "tier": "heavy", "risk": "high",
+     "owns": ["wasm/typst-ts-compiler/jump.patch", "wasm/typst-ts-compiler/README.md"],
+     "reads": ["wasm/typst-ts-compiler/test/jump.test.mjs", "wasm/typst-ts-compiler/test/lib/load.mjs", "wasm/typst-ts-compiler/test/lib/svg-runs.mjs"],
+     "decisions": ["H-001", "H-002"], "depends_on": [],
+     "acceptance": "build.sh, smoke.mjs, jump/svg-runs/build-guards tests exit 0", "spec": "SEE specs/H-1.md"}
+  ]
+}
