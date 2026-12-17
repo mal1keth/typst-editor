@@ -797,3 +797,34 @@ WS-13b's `validate::admit_timed` addition (timing the scan inside admit) is acce
 agent tmux jobs). So the cut-over doc recommends setting `YJS_PROCESS_BUDGET_CORES=2` explicitly on the 4-core
 VPS, rather than relying on detection. WS-14's sustained-attack test reports honest latency at budget cores 2
 and 4, so the value can be picked from numbers.
+
+## D-071 to D-080: The WS review fixes (plan `rust-server/docs/ws-review-fixes-plan.md`), decided 2026-12-17
+The independent review of 001b6c6 (1 Critical, 12 Important, 8 Minor) is answered by the plan's proposals,
+**accepted as recommended**:
+- **D-071 (C1)** Frame memory is bounded by back-pressure per socket, per document and per process (FramePermit
+  in DocCmd::Frame). Sizes are checked before any parse. Every frame is charged, awareness and ignored frames
+  included, and the memory is counted in the ledger.
+- **D-072 (I1)** An actor's death (a panic) closes all of its document's sockets with 1011. Origin clocks of
+  2³¹ or more are refused (the cost.rs:613 panic).
+- **D-073 (I2)** One canonical path per file, applied in route `prepare` and in every Collab entry point, which
+  also fixes the HTTP callers. Canonicalisation keeps `..` segments, so the safety checks still refuse them.
+- **D-074 (I3), option C** Cost strikes per account: only an account's first strike in 5 minutes resets the
+  document; a second within 5 minutes closes only the sender (1013) and starts its cooldown. *User-visible:*
+  a tab that sends two costly frames within 5 minutes is disconnected without resetting the others.
+- **D-075 (I4)** A close is enforced the way Node's `ws` closeTimeout does it: a socket not closed by the peer
+  30 s after our close frame is dropped. There is no other write timeout.
+- **D-076 (I6)** On shutdown, a final save waits at most 1 s for the project guard, then writes without it, so
+  edits beat a stuck GitHub sync. The pool is shut down after the saves. *Risk:* a concurrent sync write could
+  interleave; it is logged.
+- **D-077 (I8)** Anonymous link sockets are charged to their own identity `links:<minter>`, so link holders
+  can never cool the owner down.
+- **D-078 (I9, I10)** Syncs are charged (R8, the handover). Awareness relay is limited by a per-account byte
+  bucket (8 MiB burst); oversized awareness frames are dropped, not closed, which keeps the parity rows.
+- **D-079 (I11)** Revoking a share link closes its open sockets with 1013. No route removes a collaborator,
+  so there is nothing else to revoke.
+- **D-080** The new in-flight caps (per socket, document and process) and the awareness bucket are tunable
+  through env vars, like D-069. Their defaults go in the cut-over doc.
+
+Minors: M1-M5 are fixed in the leaves the plan names. M6 and M8 go to the cut-over doc, and M7 is split as
+the plan says. WS-14 restarts after wave 2, with the I12 items the plan gives it. Its brief gains
+`.github/workflows/ci.yml` and `tests/parity/src/server.ts` for the release-build run.
