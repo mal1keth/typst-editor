@@ -517,3 +517,19 @@ shared dependency cache stays valid (leaf F-R08). (3) At most three Rust builds 
 Why: per-worktree targets (D-042) grew to ~3 GB of the crate's own debug artifacts each and filled the
 Mac's disk (2026-12-17), stopping every session's tools.
 Applies to: every Rust leaf and merge
+
+## D-045: An oversized declared body is drained (bounded) before the 413 (CI flake at 818f13e)
+**Context:** `security/body-limit.test.ts` "rejects an oversized body before authentication" failed once in CI
+against Rust (EPIPE, no response after 5 s); Node passed. Rust answered 413 from `limit_api_bodies`
+without reading the body; hyper then closed the connection with unread bytes in the receive buffer,
+and that close sends a TCP RST that can destroy the 413 before the client reads it. Node's http
+server dumps (reads and discards) an unread request body after the response, so its clients always
+read the 413. Browsers and proxies that send the body before reading the response hit the same race.
+**Decision:** fix the server, not the test. When the declared Content-Length is over the cap:
+- with `Expect: 100-continue`, answer 413 at once without polling the body (hyper then never sends 100,
+  so the client never sends the body);
+- otherwise read and discard the body until it ends, the declared length is consumed, 64 MiB has
+  been read, or 10 s have passed (whichever comes first), then answer the same 413. A client that
+  exceeds the bound gets the 413 and a close, the same as today.
+The chunked over-cap path (no Content-Length, cut off by `Limited`) is unchanged; its test already
+retries resets, and browsers send Content-Length.

@@ -3222,6 +3222,29 @@
    "depends_on": [],
    "acceptance": "bash .swarm/cargo.sh build --release --example crdt_bench && bash .swarm/cargo.sh test --example crdt_bench && bash .swarm/cargo.sh clippy --example crdt_bench -- -D warnings",
    "spec": "See .swarm/specs/CB-shared.md and .swarm/specs/CB-2.md"
+  },
+  {
+   "id": "F-R12",
+   "title": "Drain an oversized declared body before the 413 (D-045)",
+   "kind": "fix",
+   "tier": "std",
+   "risk": "normal",
+   "owns": [
+    "rust-server/src/security/body_limit.rs",
+    "rust-server/tests/body_limit_socket.rs"
+   ],
+   "reads": [
+    "rust-server/src/security/body_limit.rs",
+    "rust-server/src/lib.rs",
+    "tests/parity/test/security/body-limit.test.ts",
+    "tests/parity/src/http.ts"
+   ],
+   "decisions": [
+    "D-045"
+   ],
+   "depends_on": [],
+   "acceptance": "bash .swarm/cargo.sh both && bash .swarm/cargo.sh clippy --all-targets -- -D warnings && cd tests/parity && PARITY_TARGET=node pnpm exec vitest run test/security/ && PARITY_TARGET=rust pnpm exec vitest run test/security/ && for i in $(seq 50); do PARITY_TARGET=rust pnpm exec vitest run test/security/body-limit.test.ts >/dev/null 2>&1 || { echo \"FAIL run $i\"; exit 1; }; done",
+   "spec": "See .swarm/specs/F-R12.md"
   }
  ]
 }
