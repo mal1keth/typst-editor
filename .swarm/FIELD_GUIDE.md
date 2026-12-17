@@ -1,7 +1,8 @@
 # Field guide (lessons for workers; planner-maintained, < 60 lines)
 
 ## Setup in your worktree
-- After SETUP run `pnpm install --frozen-lockfile --prefer-offline` (the store is warm). Node is 23.8
+- After SETUP run `bash wasm/typst-ts-compiler/fetch.sh` (main's D-027: apps/web links the pinned
+  compiler in wasm/dist), then `pnpm install --frozen-lockfile --prefer-offline` (the store is warm). Node is 23.8
   locally (production runs 22); pnpm is 12.26.0 — never another version, never npm or yarn.
 - The shell cwd persists between Bash calls: use absolute paths.
 
@@ -39,3 +40,5 @@
 - Parity against Rust: `bash .swarm/cargo.sh both` (or `build`) first, then `cd tests/parity && PARITY_TARGET=rust pnpm exec vitest run <files>`.
 - Disk is tight (D-044): when your leaf is done, `rm -rf rust-server/target/debug/incremental` in your
   worktree; never copy target dirs; the planner deletes your target dir after the merge.
+- A worker spawned to resume another's work cannot reach that worktree (isolation): commit the WIP
+  there first and have the new worker branch from it.
