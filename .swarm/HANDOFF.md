@@ -62,13 +62,14 @@ Send the SHA to the coordinating session.
   - WS-02: Node test seams and the parity WS client in `tests/parity/src/ws.ts` and `web-client.ts`;
   - WS-03: protocol, scanner and v2 frame reduction;
   - WS-05: persistence;
-  - WS-06 and WS-07: 226 WS parity tests, all green on Node v2.
+  - WS-06 and WS-07: 226 WS parity tests, all green on Node v2;
+  - WS-04: the killable apply pool (D-062);
+  - WS-15: Phase C's builders in crdt-bench `shapes.ts`.
 
 ## In flight (workers launched from the integration branch)
 Check with `git branch --list 'swarm/R-WS-*'` and `git worktree list`. A `+` in the branch list means a
 worktree is checked out.
 - **WS-08b, the document actor** (D-061): branch `swarm/R-WS-08b-a1`. WS-04 is merged (D-062).
-- **WS-15, Phase C's builders in `apps/server/scripts/crdt-bench/shapes.ts`:** branch `swarm/R-WS-15-a1`.
 - **WS-08a, the socket layer** (route, authorize, presence, Collab API; D-061): branch `swarm/R-WS-08a-a1`.
 
 If a worker is gone (its session ended), see what its branch holds. Commit any WIP in its worktree, then start a
