@@ -86,28 +86,28 @@ async fn rf02_server_close_is_enforced() {
 const DIE: &str = r#"{"type":"__rf02_die__"}"#;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Mode {
+pub(super) enum Mode {
     Hold,
     Refuse,
 }
 
 #[derive(Default)]
-struct Seen {
+pub(super) struct Seen {
     held: Mutex<Vec<FramePermit>>,
     frames: AtomicUsize,
     attaches: AtomicUsize,
 }
 
-struct Fake {
+pub(super) struct Fake {
     _dir: tempfile::TempDir,
-    state: AppState,
-    collab: Collab,
-    seen: Arc<Seen>,
+    pub(super) state: AppState,
+    pub(super) collab: Collab,
+    pub(super) seen: Arc<Seen>,
 }
 
 /// Attach answers a sync (or `Refused`); a frame is counted and its permits kept; `DIE` ends the
 /// actor without closing anything, as a panicked actor's thread does.
-fn holding_actor(spawn: ActorSpawn, mode: Mode, seen: Arc<Seen>) {
+pub(super) fn holding_actor(spawn: ActorSpawn, mode: Mode, seen: Arc<Seen>) {
     let ActorSpawn { gen, mut rx, .. } = spawn;
     tokio::spawn(async move {
         let mut conns: Vec<ConnInit> = Vec::new();
@@ -137,7 +137,7 @@ fn holding_actor(spawn: ActorSpawn, mode: Mode, seen: Arc<Seen>) {
     });
 }
 
-async fn fake(test_limits: &str, mode: Mode) -> Fake {
+pub(super) async fn fake(test_limits: &str, mode: Mode) -> Fake {
     let dir = tempfile::tempdir().unwrap();
     let data = dir.path().to_string_lossy().into_owned();
     let limits = test_limits.to_owned();
@@ -169,23 +169,23 @@ async fn fake(test_limits: &str, mode: Mode) -> Fake {
 }
 
 impl Fake {
-    async fn open(&self, file: &str, user: &str) -> Client {
+    pub(super) async fn open(&self, file: &str, user: &str) -> Client {
         let mut headers = HeaderMap::new();
         headers.insert(COOKIE, format!("token={}", jwt(&self.state, user)).parse().unwrap());
         let d = prepare(&self.state, &format!("/ws/yjs/{PROJECT}/{file}"), Some(V2), &headers).await;
         start(&self.collab, d)
     }
     /// Opens `file` and reads its sync and presence.
-    async fn attached(&self, file: &str, user: &str) -> Client {
+    pub(super) async fn attached(&self, file: &str, user: &str) -> Client {
         let mut c = self.open(file, user).await;
         assert!(c.text().await.starts_with(r#"{"type":"sync""#));
         assert!(c.text().await.starts_with(r#"{"type":"presence""#));
         c
     }
-    fn frames(&self) -> usize {
+    pub(super) fn frames(&self) -> usize {
         self.seen.frames.load(Ordering::SeqCst)
     }
-    async fn wait_frames(&self, n: usize) {
+    pub(super) async fn wait_frames(&self, n: usize) {
         for _ in 0..500 {
             if self.frames() >= n {
                 return;
@@ -195,40 +195,42 @@ impl Fake {
         panic!("{} frames, want {n}", self.frames());
     }
     /// The actor drops every frame it holds.
-    fn release(&self) {
+    pub(super) fn release(&self) {
         self.seen.held.lock().unwrap().clear();
     }
 }
 
-/// A frame of exactly 300 bytes.
-fn frame300() -> String {
-    let f = format!(r#"{{"type":"x","p":"{}"}}"#, "a".repeat(300 - 19));
-    assert_eq!(f.len(), 300);
+/// A frame of exactly 600 bytes (over `FRAME_MIN_PERMITS`, so it takes its length).
+pub(super) fn frame600() -> String {
+    let f = format!(r#"{{"type":"x","p":"{}"}}"#, "a".repeat(600 - 19));
+    assert_eq!(f.len(), 600);
     f
 }
 
 /// D-071.1: with `limits`, sockets `a` and `b` (on `files`) send `per` frames each; three are
-/// held (900 bytes) and the rest wait until the actor drops the held ones. The ledger counts
-/// `inflight` bytes: 900, or the whole 1000 when the process semaphore is the short one (tokio
-/// gives a waiting acquire the permits left, and the waiting frame is in memory too).
+/// held (1800 bytes) and the rest wait until the actor drops the held ones. The ledger counts
+/// `inflight` bytes: 1800, or the whole 2000 when the process semaphore is the short one (tokio
+/// gives a waiting acquire the permits left, and the waiting frame is in memory too), and the
+/// waiting frame's 600 bytes as waiting (D-089).
 async fn three_then_the_rest(limits: &str, files: [&str; 2], per: [usize; 2], inflight: u64) {
     let f = fake(limits, Mode::Hold).await;
     let a = f.attached(files[0], "owner").await;
     let b = f.attached(files[1], "writer").await;
     for _ in 0..per[0] {
-        a.send(&frame300());
+        a.send(&frame600());
     }
     for _ in 0..per[1] {
-        b.send(&frame300());
+        b.send(&frame600());
     }
     let total = per[0] + per[1];
     f.wait_frames(3).await;
     tokio::time::sleep(Duration::from_millis(150)).await;
     assert_eq!(f.frames(), 3, "{limits}: the 4th frame waits for permits");
     assert_eq!(f.collab.ledger().inflight_bytes(), inflight, "{limits}");
+    assert_eq!(f.collab.ledger().waiting_bytes(), 600, "{limits}: the 4th frame is read and waiting");
     f.release();
     f.wait_frames(total).await;
-    assert_eq!(f.collab.ledger().inflight_bytes(), 300 * (total as u64 - 3), "{limits}");
+    assert_eq!(f.collab.ledger().inflight_bytes(), 600 * (total as u64 - 3), "{limits}");
     f.release();
     assert_eq!(f.collab.ledger().inflight_bytes(), 0, "{limits}");
 }
@@ -236,17 +238,17 @@ async fn three_then_the_rest(limits: &str, files: [&str; 2], per: [usize; 2], in
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rf02_reader_waits_for_inflight_permits() {
     // The socket's cap: one socket's five frames.
-    three_then_the_rest("socket_inflight_bytes=1000", ["main.typ", "main.typ"], [5, 0], 900).await;
+    three_then_the_rest("socket_inflight_bytes=2000", ["main.typ", "main.typ"], [5, 0], 1800).await;
     // The document's cap: two sockets on one document.
-    three_then_the_rest("doc_inflight_bytes=1000", ["main.typ", "main.typ"], [2, 2], 900).await;
+    three_then_the_rest("doc_inflight_bytes=2000", ["main.typ", "main.typ"], [2, 2], 1800).await;
     // The process's cap: two documents.
-    three_then_the_rest("process_inflight_bytes=1000", ["main.typ", "other.typ"], [2, 2], 1000).await;
+    three_then_the_rest("process_inflight_bytes=2000", ["main.typ", "other.typ"], [2, 2], 2000).await;
 
     // A cap below one frame takes the whole cap: the frame still goes through.
     let f = fake("socket_inflight_bytes=100", Mode::Hold).await;
     let a = f.attached("main.typ", "owner").await;
-    a.send(&frame300());
-    a.send(&frame300());
+    a.send(&frame600());
+    a.send(&frame600());
     f.wait_frames(1).await;
     tokio::time::sleep(Duration::from_millis(150)).await;
     assert_eq!(f.frames(), 1);

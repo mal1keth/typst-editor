@@ -9,10 +9,13 @@
 //! The socket task forwards frames to the document actor as `DocCmd::Frame` and writes the
 //! actor's `Out`s; the writer keeps `queued` (bytes handed to it and not yet written).
 //!
-//! Rust-side redesigns (no Node source): a frame is forwarded only with its bytes' permits from
-//! the socket's, the document's and the process's in-flight semaphores, and the socket is not
-//! read while they are short (D-071.1: Node's `ws` stops reading while `JSON.parse` runs on the
-//! event loop); a document whose actor is gone closes its sockets 1011 (D-072); and a close is
+//! Rust-side redesigns (no Node source): a frame is forwarded only with one of the socket's
+//! `SOCKET_INFLIGHT_FRAMES` frame permits and its bytes' permits (at least `FRAME_MIN_PERMITS`)
+//! from the socket's, the document's and the process's in-flight semaphores, and the socket is
+//! not read while they are short (D-071.1, D-083: Node's `ws` stops reading while `JSON.parse`
+//! runs on the event loop; the floor bounds the actor's mailbox even for empty frames); a frame
+//! waiting for its permits counts in the ledger (D-089); the reader's selects are biased towards
+//! its closes, and a revoked socket's frame is never forwarded (D-088.2); a document whose actor is gone closes its sockets 1011 (D-072); and a close is
 //! enforced as `ws`'s `closeTimeout` does (D-075, ws@8.23.1 websocket.js:660, :1386): the
 //! connection is dropped `close_timeout` after the server's close unless the peer closed first.
 
@@ -48,6 +51,14 @@ const PROTOCOL_VERSION: &str = "2";
 
 /// How long a refused socket waits for the client's answer to its close.
 const CLOSE_LINGER: Duration = Duration::from_secs(2);
+
+/// D-083.1: the fewest permits a frame takes from each byte semaphore (above a queued empty
+/// frame's real cost of about 300 bytes), so the document's and the process's caps bound the
+/// number of queued frames too.
+const FRAME_MIN_PERMITS: u64 = 512;
+
+/// D-083.2: frames in flight per socket (read and not yet dropped by the actor).
+const SOCKET_INFLIGHT_FRAMES: usize = 1024;
 
 /// A close the socket gets instead of a document.
 pub(crate) type Refusal = (u16, &'static str);
@@ -161,6 +172,8 @@ struct Conn {
     project_id: String,
     permission: Permission,
     doc: mpsc::UnboundedSender<DocCmd>,
+    /// The socket's `SOCKET_INFLIGHT_FRAMES` frame permits, taken before any bytes (D-083.2).
+    frames: Arc<Semaphore>,
     /// The in-flight semaphores a frame takes permits from, in this order: the socket's
     /// (`socket_inflight_bytes`), the document's, the process's (the ledger's).
     inflight: [Inflight; 3],
@@ -207,16 +220,22 @@ async fn connect(
     let socket_cap = collab.limits().socket_inflight_bytes.min(Semaphore::MAX_PERMITS as u64);
     let socket = (Arc::new(Semaphore::new(socket_cap as usize)), socket_cap);
     let inflight = [socket, (doc.inflight, doc.inflight_cap), collab.ledger().inflight()];
-    Ok(Conn { id, project_id: a.project_id, permission: a.auth.permission, doc: doc.tx, inflight, revoke })
+    let frames = Arc::new(Semaphore::new(SOCKET_INFLIGHT_FRAMES));
+    Ok(Conn { id, project_id: a.project_id, permission: a.auth.permission, doc: doc.tx, frames, inflight, revoke })
 }
 
-/// D-071.1: permits for a frame of `len` bytes from each semaphore in order, `min(len, cap)`
-/// from each, so a cap below one frame cannot deadlock. Dropping the future releases what it
-/// took. The permits are released when the actor drops the frame's command.
-async fn take_permits(inflight: &[Inflight; 3], len: usize) -> FramePermit {
-    let mut held = Vec::with_capacity(inflight.len());
-    for (sem, cap) in inflight {
-        let n = (len as u64).min(*cap).min(u64::from(u32::MAX)) as u32;
+/// D-071.1, D-083: one of the socket's frame permits first, then permits for a frame of `len`
+/// bytes from each semaphore in order, `min(max(len, FRAME_MIN_PERMITS), cap)` from each, so a
+/// cap below one frame cannot deadlock and an empty frame still costs 512. Dropping the future
+/// releases what it took. The permits are released when the actor drops the frame's command.
+async fn take_permits(conn: &Conn, len: usize) -> FramePermit {
+    let mut held = Vec::with_capacity(conn.inflight.len() + 1);
+    // Our semaphores are never closed.
+    if let Ok(p) = conn.frames.clone().acquire_owned().await {
+        held.push(p);
+    }
+    for (sem, cap) in &conn.inflight {
+        let n = (len as u64).max(FRAME_MIN_PERMITS).min(*cap).min(u64::from(u32::MAX)) as u32;
         if n == 0 {
             continue;
         }
@@ -357,8 +376,10 @@ where
     };
     loop {
         let deadline = c.deadline;
+        // Biased: a close (shutdown, a gone actor, a revoke, the writer's) is seen before the
+        // next frame is read (D-088.2).
         let msg = tokio::select! {
-            msg = stream.next() => msg,
+            biased;
             _ = shutdown.wait(), if !c.stopped => {
                 close(&mut c, CLOSE_GOING_AWAY, SHUTTING_DOWN);
                 continue;
@@ -376,6 +397,7 @@ where
                 continue;
             }
             _ = tokio::time::sleep_until(deadline.unwrap_or_else(Instant::now)), if deadline.is_some() => return false,
+            msg = stream.next() => msg,
         };
         let text = match msg {
             None => return false,
@@ -401,9 +423,11 @@ where
             continue;
         }
         // The socket is not read while the permits are short; a close meanwhile drops the frame.
+        // While it waits, the frame's bytes count in the ledger (D-089).
+        let waiting = collab.ledger().note_waiting(text.len() as u64);
         let permit = loop {
             tokio::select! {
-                p = take_permits(&conn.inflight, text.len()) => break Some(p),
+                biased;
                 _ = shutdown.wait() => {
                     close(&mut c, CLOSE_GOING_AWAY, SHUTTING_DOWN);
                     break None;
@@ -422,9 +446,16 @@ where
                         break None;
                     }
                 }
+                p = take_permits(conn, text.len()) => break Some(p),
             }
         };
+        drop(waiting);
         let Some(permit) = permit else { continue };
+        // A revoke while the permits were taken drops the frame (D-088.2).
+        if conn.revoke.is_cancelled() {
+            close(&mut c, CLOSE_TRY_AGAIN, ACCESS_CHANGED);
+            continue;
+        }
         if conn.doc.send(DocCmd::Frame { conn_id: conn.id, text, permit }).is_err() {
             close(&mut c, CLOSE_INTERNAL, SERVER_ERROR);
         }
