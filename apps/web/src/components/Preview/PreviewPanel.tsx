@@ -6,6 +6,9 @@ import type { RenderDoc } from "@/lib/render-doc";
 import { cacheByteCap, runEviction, scaleFor, shouldAttach, staleToClear } from "@/lib/page-cache";
 import { clientToPagePoint, pagePointToContent, type PagePoint } from "./previewPoint";
 import { JumpMarker } from "./JumpMarker";
+import { createHoverController, type HoverController } from "./hoverController";
+import { HoverHighlight } from "./HoverHighlight";
+import type { TextBox } from "@/lib/jump";
 import { clampZoom, gestureZoom, pointToKeep, scrollToKeep, stepZoomPreset, wheelDeltaPixels, wheelZoomFactor, type KeptPoint } from "./zoom";
 
 interface PreviewPanelProps {
@@ -17,6 +20,8 @@ interface PreviewPanelProps {
   onPageClick?: (p: PagePoint, pointerType: string, artifactId: number) => void;
   /** Scroll this point (Typst pt on a page) into view and mark it; a new seq reveals again. */
   reveal?: { page: number; x: number; y: number; seq: number } | null;
+  /** Hit-test the text item under a page point; undefined turns hover highlighting off. */
+  textAt?: (page: number, x: number, y: number, artifactId: number) => Promise<TextBox | null>;
 }
 
 const PIXEL_PER_PT = 2;
@@ -40,6 +45,7 @@ export const PreviewPanel = memo(function PreviewPanel({
   doc,
   onPageClick,
   reveal,
+  textAt,
 }: PreviewPanelProps) {
   const sectionRef = useRef<HTMLElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
@@ -66,6 +72,47 @@ export const PreviewPanel = memo(function PreviewPanel({
   const markerRef = useRef<JumpMarker | null>(null);
   if (markerRef.current === null) markerRef.current = new JumpMarker();
   useEffect(() => () => markerRef.current?.drop(), []);
+
+  // Hover highlight: one controller and one node per panel.
+  const textAtRef = useRef(textAt);
+  textAtRef.current = textAt;
+  const highlightRef = useRef<HoverHighlight | null>(null);
+  if (highlightRef.current === null) highlightRef.current = new HoverHighlight();
+  const hoverRef = useRef<HoverController | null>(null);
+  if (hoverRef.current === null) {
+    hoverRef.current = createHoverController({
+      hitTest: (page, x, y) =>
+        textAtRef.current?.(page, x, y, drawnRef.current.get(page)?.artifactId ?? -1) ?? Promise.resolve(null),
+      onChange: (hit) => {
+        const host = hit ? pageRefsMap.current.get(hit.page) : undefined;
+        if (hit && host) highlightRef.current?.show(hit, host);
+        else highlightRef.current?.clear();
+      },
+    });
+  }
+  useEffect(
+    () => () => {
+      hoverRef.current?.clear();
+      highlightRef.current?.clear();
+    },
+    [],
+  );
+
+  useEffect(() => {
+    hoverRef.current?.clear();
+  }, [pages, zoom]);
+  useEffect(() => {
+    if (!textAt) hoverRef.current?.clear();
+  }, [textAt]);
+
+  // Any scroll of the container drops the highlight.
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+    const onScrollClear = () => hoverRef.current?.clear();
+    el.addEventListener("scroll", onScrollClear, { passive: true });
+    return () => el.removeEventListener("scroll", onScrollClear);
+  }, []);
 
   // Track container width
   useEffect(() => {
@@ -315,6 +362,7 @@ export const PreviewPanel = memo(function PreviewPanel({
         div.innerHTML = "";
         div.style.backgroundColor = "#ffffff";
         div.appendChild(wrapper);
+        hoverRef.current?.clearPage(idx);
         markerRef.current?.ensureLast();
         drawn.set(idx, { artifactId, bytes: cw * ch * 4, lastSeen: performance.now(), width: cw, height: ch });
         perf?.mark("tp:page-attached", { page: idx, artifactId });
@@ -628,6 +676,27 @@ export const PreviewPanel = memo(function PreviewPanel({
         ref={scrollRef}
         tabIndex={0}
         className="h-full w-full overflow-auto bg-well focus-visible:outline-offset-[-2px]"
+        onPointerMove={(e) => {
+          const el = scrollRef.current;
+          const hover = hoverRef.current;
+          if (!hover) return;
+          if (!textAt || !el || e.pointerType !== "mouse" || e.buttons !== 0) {
+            hover.clear();
+            return;
+          }
+          const rect = el.getBoundingClientRect();
+          const pt = clientToPagePoint({
+            clientX: e.clientX, clientY: e.clientY,
+            rectLeft: rect.left, rectTop: rect.top,
+            clientLeft: el.clientLeft, clientTop: el.clientTop,
+            clientWidth: el.clientWidth, clientHeight: el.clientHeight,
+            scrollLeft: el.scrollLeft, scrollTop: el.scrollTop,
+            zoom: zoomRef.current,
+            pages, layout: pageLayout, padding: PADDING, containerWidth, pixelPerPt: PIXEL_PER_PT,
+          });
+          hover.move(pt ? { page: pt.page, x: pt.x, y: pt.y } : null);
+        }}
+        onPointerLeave={() => hoverRef.current?.clear()}
         onPointerDown={onPageClick ? (e) => { downRef.current = { x: e.clientX, y: e.clientY, pointerType: e.pointerType }; } : undefined}
         onClick={onPageClick ? (e) => {
           const down = downRef.current;

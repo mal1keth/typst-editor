@@ -182,7 +182,7 @@ export function EditorLayout({
   }, [editorResetKey]);
 
   const loadKey = `${projectId}|${shareToken ?? ""}|${templateSlug ?? ""}`;
-  const { error, compiling, diagnostics, clearDiagnostics, pages, doc, triggerCompile, jumpFromClick, locateCursor } =
+  const { error, compiling, diagnostics, clearDiagnostics, pages, doc, triggerCompile, jumpFromClick, locateCursor, textAt } =
     useTypstCompiler(
       projectId,
       activeFilePath,
@@ -939,6 +939,7 @@ export function EditorLayout({
                 pages={pages}
                 doc={doc}
                 onPageClick={sourceJump.onPageClick}
+                textAt={sourceJump.onPageClick ? textAt : undefined}
                 reveal={sourceJump.reveal}
               />
             </Panel>
