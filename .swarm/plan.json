@@ -3265,6 +3265,51 @@
    "depends_on": [],
    "acceptance": "test -s rust-server/docs/yrs-deletesplits.md",
    "spec": "See .swarm/specs/YP-1.md"
+  },
+  {
+   "id": "YP-2",
+   "title": "Patch yrs: a split copies the smaller side (vendored, [patch.crates-io])",
+   "kind": "fix",
+   "tier": "opus",
+   "risk": "high",
+   "owns": [
+    "rust-server/vendor/",
+    "rust-server/Cargo.toml (only the [patch.crates-io] section)",
+    "rust-server/Cargo.lock"
+   ],
+   "reads": [
+    "rust-server/docs/yrs-deletesplits.md",
+    "the vendored yrs src/block.rs (SplittableString, ItemContent::splice, split_str)"
+   ],
+   "decisions": [
+    "D-047",
+    "D-046"
+   ],
+   "depends_on": [
+    "YP-1"
+   ],
+   "acceptance": "bash .swarm/cargo.sh both && bash .swarm/cargo.sh clippy --all-targets -- -D warnings && cd tests/parity && PARITY_TARGET=rust PARITY_MAX_WORKERS=2 pnpm exec vitest run",
+   "spec": "See .swarm/specs/YP-2.md"
+  },
+  {
+   "id": "YP-3",
+   "title": "Bench orchestrator: several yrs builds, interleaved, with machine load",
+   "kind": "bench",
+   "tier": "std",
+   "risk": "normal",
+   "owns": [
+    "apps/server/scripts/crdt-bench/run.ts"
+   ],
+   "reads": [
+    "apps/server/scripts/crdt-bench/run.ts",
+    "rust-server/docs/yrs-vs-yjs.md (Method)"
+   ],
+   "decisions": [],
+   "depends_on": [
+    "YP-1"
+   ],
+   "acceptance": "pnpm --filter @typst-editor/server lint",
+   "spec": "See .swarm/specs/YP-3.md"
   }
  ]
 }

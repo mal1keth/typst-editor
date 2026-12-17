@@ -533,3 +533,35 @@ read the 413. Browsers and proxies that send the body before reading the respons
   exceeds the bound gets the 413 and a close, the same as today.
 The chunked over-cap path (no Content-Length, cut off by `Limited`) is unchanged; its test already
 retries resets, and browsers send Content-Length.
+
+## D-046: The Rust WebSocket port bounds the bytes an update will move, before applying it
+**Context:** `rust-server/docs/yrs-deletesplits.md` (YP-1). yrs's cost on split-heavy frames is driven by
+**bytes moved**, not ranges: (a) the string term, Σ over cuts of the bytes the split copies (unpatched
+yrs 0.28.2: the containing block's bytes right of the cut; with the D-047 patch: min(left, right));
+(b) the list term, Σ over block insertions of 24 B × the blocks after the insertion index in that
+client's block list (shared with Yjs; the inFrameDeleteSplits shape). Measured k ≈ 28-80 ps/byte on
+the M1 Pro (80 is the worst fit). Ranges alone mispredict by orders of magnitude.
+**Decision (for the port; nothing is built now):**
+1. Before applying a frame, the port estimates `bytes_moved = string_term + list_term` without
+   mutating the doc: decode the delete set and the struct headers (O(ranges + structs)), locate each
+   cut with the block list's binary search on the current doc (O(ranges · log blocks)), count structs
+   the same frame creates per client first (deletes may hit them), multiply UTF-16 clocks by up to 3
+   for bytes. The string term uses the formula for the yrs actually linked (patched or not).
+2. Threshold: the frame's predicted CPU, `bytes_moved × 80 ps`, must fit the same per-frame budget as
+   #14's cost limits (whatever #14 merges with), i.e. `bytes_moved ≤ budget_ms × 1.25·10⁷`. A frame
+   over the bound is refused exactly as #14 refuses an over-cost frame. #14's other Yjs-calibrated
+   terms are ported too, and every threshold is re-measured against yrs, not copied.
+3. The bound is a first line, not a substitute for the killable worker: apply still runs in a
+   separate process with a deadline (yrs's `apply_update` cannot be cancelled and a thread cannot be
+   killed), because an estimator can be wrong in ways an attacker finds first.
+4. A parity-style test for the port feeds every attack shape of `measure-apply-cost.ts` and asserts
+   each is either applied within budget or refused, never applied over budget.
+
+## D-047: Carry a yrs patch as a vendored crate under `[patch.crates-io]`
+**Decision:** vendor yrs 0.28.2 exactly as published on crates.io (= y-crdt commit 1c77e8b, path `yrs`)
+into `rust-server/vendor/yrs/`, committed pristine first, then the patch as its own commit, wired with
+`[patch.crates-io] yrs = { path = "vendor/yrs" }`. The dependency line stays `yrs = "0.28.2"`. The
+patch (YP-1 §4: SplittableString gets a live-start offset; a split copies the smaller side) is also kept
+as `rust-server/vendor/yrs-split-smaller-side.patch` for upstreaming. yrs's own tests must pass with the
+patch (same pass set as pristine). When upstream ships the fix, drop the vendor dir and the patch entry.
+Nothing is published without Adi's go-ahead.
