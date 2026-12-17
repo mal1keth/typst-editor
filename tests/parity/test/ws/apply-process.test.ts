@@ -4,6 +4,7 @@
 // are small enough for fast tests. The attack is Phase C's `mergePairs(150_000)` from
 // crdt-bench/shapes.ts, whose base ("Hello world" under the builders' server client) the attacker
 // installs itself on an empty file.
+import { execFileSync } from "node:child_process";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import * as Y from "yjs";
@@ -41,6 +42,8 @@ let attack: Uint8Array;
 let kill: TestServer;
 /** plain: the default bounds, so the attack is refused by its estimate. */
 let plain: TestServer;
+/** kill1: the kill server's limits with a single apply process, so every document shares it. */
+let kill1: TestServer;
 /** soft: a Soft ceiling of 20 structs and a 600 ms quiet moment. */
 let soft: TestServer;
 const dbs: Db[] = [];
@@ -60,12 +63,9 @@ beforeAll(async () => {
     "max_new_struct_clients",
     "process_capacity_ms",
   ].map((f) => `${f}=${BIG}`);
-  [kill, plain, soft] = await Promise.all([
-    startServer({
-      env: {
-        YJS_TEST_LIMITS: [...lifted, "max_message_bytes=64000000", "apply_deadline=50", "reset_window=60000"].join(","),
-      },
-    }),
+  const killLimits = [...lifted, "max_message_bytes=64000000", "apply_deadline=50", "reset_window=60000"].join(",");
+  [kill, plain, soft, kill1] = await Promise.all([
+    startServer({ env: { YJS_TEST_LIMITS: killLimits } }),
     startServer({ env: { YJS_TEST_LIMITS: "reset_window=60000" } }),
     startServer({
       env: {
@@ -73,6 +73,7 @@ beforeAll(async () => {
         YJS_TEST_LIMITS: "soft_structs=20,compact_quiet=600,compact_interval=600000",
       },
     }),
+    startServer({ env: { YJS_TEST_LIMITS: killLimits, YJS_APPLY_WORKERS: "1", YJS_SAVE_DEBOUNCE_MS: "100" } }),
   ]);
 }, 120_000);
 
@@ -115,13 +116,26 @@ function typeFrame(conn: WsConn, doc: Y.Doc, at: number, text: string, seq: numb
 }
 
 /** The attacker installs the base, waits until it is applied, then sends `mergePairs(150_000)`. */
-async function runAttack(server: TestServer, projectId: string, cookie: string): Promise<WsConn> {
+async function runAttack(server: TestServer, projectId: string, cookie: string, send = true): Promise<WsConn> {
   const a = open(server, projectId, cookie);
   await a.next("sync", { ms: 10_000 });
   a.sendRaw(updateFrame(attackBase(), { seq: 1 }));
   await until(async () => (await serverText(server, projectId, "main.typ", { cookie })).includes("Hello world"), "base installed", 10_000);
-  a.sendRaw(updateFrame(attack, { seq: 2 }));
+  if (send) a.sendRaw(updateFrame(attack, { seq: 2 }));
   return a;
+}
+
+/** The pids of the apply processes (children of the server listening on `server`'s port). */
+function workerPids(server: TestServer): string[] {
+  const run = (cmd: string, args: string[]) => {
+    try {
+      return execFileSync(cmd, args, { encoding: "utf8" }).split(/\s+/).filter(Boolean);
+    } catch {
+      return []; // pgrep and lsof exit 1 when nothing matches
+    }
+  };
+  const [pid] = run("lsof", ["-nP", `-iTCP:${server.port}`, "-sTCP:LISTEN", "-t"]);
+  return pid === undefined ? [] : run("pgrep", ["-P", pid, "-f", "collab-worker"]);
 }
 
 describe.skipIf(NODE)("the apply process (Rust only)", () => {
@@ -176,29 +190,55 @@ describe.skipIf(NODE)("the apply process (Rust only)", () => {
   }, 120_000);
 
   it("a tab on another document keeps editing through the kill", async () => {
-    const p = await setup(kill, { "main.typ": "", "other.typ": "" });
-    const tab = open(kill, p.projectId, p.owner, "other.typ");
+    // One apply process (YJS_APPLY_WORKERS=1): the killed document and the other one share it, so
+    // the kill takes the other document's mirror down with it (D-062.1).
+    const p = await setup(kill1, { "main.typ": "", "other.typ": "" });
+    const tab = open(kill1, p.projectId, p.owner, "other.typ");
     const tdoc = syncDoc(await tab.next("sync", { ms: 10_000 }));
-    const a = await runAttack(kill, p.projectId, p.attacker);
     let seq = 0;
     let typed = "";
-    let attackClosed = false;
-    void a.closed.then(() => (attackClosed = true));
-    // Keep typing while the attack is in the apply process, and a little after the kill.
-    while (!attackClosed || seq < 5) {
+    const type = () => {
       seq++;
       const s = `${seq};`;
       typeFrame(tab, tdoc, typed.length, s, seq);
       typed += s;
+    };
+    type();
+    await tab.next("saved", { ms: 10_000 });
+    // The attacker's document is now in the same, only, apply process as the other document.
+    const a = await runAttack(kill1, p.projectId, p.attacker, false);
+    const before = workerPids(kill1);
+    expect(before, "exactly one apply process holds both documents").toHaveLength(1);
+    a.sendRaw(updateFrame(attack, { seq: 2 }));
+    let attackClosed = false;
+    void a.closed.then(() => (attackClosed = true));
+    // Keep typing while the attack is in the apply process, and after the kill.
+    while (!attackClosed && seq < 400) {
+      type();
       await new Promise((r) => setTimeout(r, 30));
-      if (seq > 400) break;
     }
     expect(await a.closed).toEqual(DOC_RESET);
+    // The killed process was the one that held both documents; its replacement has another pid.
+    await until(() => {
+      const now = workerPids(kill1);
+      return now.length >= 1 && !now.includes(before[0]);
+    }, "the killed apply process is replaced", 10_000);
+    const killedAt = seq;
+    for (let i = 0; i < 20; i++) {
+      type();
+      await new Promise((r) => setTimeout(r, 30));
+    }
     await until(
-      async () => (await serverText(kill, p.projectId, "other.typ", { cookie: p.owner })) === typed,
+      async () => (await serverText(kill1, p.projectId, "other.typ", { cookie: p.owner })) === typed,
       "every edit on the other document applied",
       10_000,
     );
+    // Every frame was acknowledged, in order, up to the last, and nothing closed the tab.
+    await until(() => tab.messages.some((m) => m.type === "saved" && m.seq === seq), `saved seq ${seq}`, 10_000);
+    const saved = tab.messages.filter((m) => m.type === "saved").map((m) => m.seq as number);
+    expect(saved.at(-1)).toBe(seq);
+    expect(saved, "saved seqs never go backwards").toEqual([...saved].sort((x, y) => x - y));
+    expect(seq).toBeGreaterThanOrEqual(killedAt + 20);
     const closed = await Promise.race([tab.closed, new Promise<null>((r) => setTimeout(() => r(null), 100))]);
     expect(closed).toBeNull();
   }, 120_000);

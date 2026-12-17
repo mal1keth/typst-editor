@@ -22,7 +22,7 @@ import {
 import { request } from "../../src/http.js";
 import { startServer, stopAll, type TestServer } from "../../src/server.js";
 import { TARGET } from "../../src/target.js";
-import { connect, serverText, syncDoc, until, updateFrame, type WsConn } from "../../src/ws.js";
+import { connect, docText, serverText, syncDoc, until, updateFrame, type WsConn } from "../../src/ws.js";
 
 const RUST_ONLY = TARGET === "node";
 const FILE_DELETED = { code: 1008, reason: "This file was deleted" };
@@ -188,50 +188,109 @@ describe.skipIf(RUST_ONLY)("flush first (Rust only)", () => {
 });
 
 describe.skipIf(RUST_ONLY)("deleting drops the in-memory documents (Rust only; fix/delete-drops-doc 70f304b)", () => {
-  const delFile = (p: string, f: string) => request(server, "DELETE", `/api/projects/${p}/files/${f}`, { cookie });
+  // 70f304b's timings: a save fires 300 ms after an edit and GC after 600 ms, so a drop that does
+  // not happen shows up as the file coming back within the 1,500 ms each "absent" check waits.
+  let srv: TestServer;
+  let ddb: Db;
+  let owner: string;
+  let cookie: string;
+  const WAIT_MS = 1500;
+  const delFile = (p: string, f: string) => request(srv, "DELETE", `/api/projects/${p}/files/${f}`, { cookie });
+  const onDisk = (p: string, f: string) => existsSync(join(projectDir(srv, p), f));
+  /** A new socket on the deleted file starts from nothing: the dropped document's text is gone. */
+  async function expectNoOldText(p: string, f: string): Promise<void> {
+    const again = connect(srv, p, f, { cookie });
+    conns.push(again);
+    const first = await Promise.race([again.next("sync", { ms: 10_000 }), again.closed]);
+    if ("type" in first) expect(docText(syncDoc(first))).not.toContain("edited ");
+    again.terminate();
+  }
+
+  beforeAll(async () => {
+    srv = await startServer({ env: { YJS_SAVE_DEBOUNCE_MS: "300", YJS_GC_MS: "600" } });
+    ddb = openDb(srv);
+    owner = createUser(ddb, "Owner");
+    cookie = await authCookie(owner);
+  }, 90_000);
+  afterAll(() => ddb?.close());
 
   it("a pending save does not write the deleted file back", async () => {
-    const p = createProject(server, db, owner, { "main.typ": "= Hello", "other.typ": "x" });
-    await dirty(server, p, "other.typ", "edited ");
+    const p = createProject(srv, ddb, owner, { "main.typ": "= Hello", "other.typ": "x" });
+    await dirty(srv, p, "other.typ", "edited ", cookie);
     expect((await delFile(p, "other.typ")).status).toBe(200);
-    await sleep(500);
-    expect(existsSync(join(projectDir(server, p), "other.typ"))).toBe(false);
+    await sleep(WAIT_MS);
+    expect(onDisk(p, "other.typ")).toBe(false);
+    await expectNoOldText(p, "other.typ");
+  });
+
+  it("a socketless dirty document waiting for GC does not write the deleted file back", async () => {
+    const p = createProject(srv, ddb, owner, { "main.typ": "= Hello", "other.typ": "x" });
+    const tab = await dirty(srv, p, "other.typ", "edited ", cookie);
+    tab.terminate();
+    await delFile(p, "other.typ");
+    // Before GC runs: a document kept alive would still serve its text to a new socket.
+    await expectNoOldText(p, "other.typ");
+    await sleep(WAIT_MS);
+    expect(onDisk(p, "other.typ")).toBe(false);
+    await expectNoOldText(p, "other.typ");
   });
 
   it("a tab open on the deleted file is closed with 1008 and cannot recreate it", async () => {
-    const p = createProject(server, db, owner, { "main.typ": "= Hello", "other.typ": "x" });
-    const tab = await dirty(server, p, "other.typ", "edited ");
+    const p = createProject(srv, ddb, owner, { "main.typ": "= Hello", "other.typ": "x" });
+    const tab = await dirty(srv, p, "other.typ", "edited ", cookie);
     await delFile(p, "other.typ");
     expect(await tab.closed).toEqual(FILE_DELETED);
-    // A new sync of the deleted file starts from nothing; the old document is gone.
-    await sleep(300);
-    expect(existsSync(join(projectDir(server, p), "other.typ"))).toBe(false);
+    await sleep(WAIT_MS);
+    expect(onDisk(p, "other.typ")).toBe(false);
+  });
+
+  it("a tab on an alias path (%2E/other.typ) is closed FILE_DELETED and the file stays absent", async () => {
+    const p = createProject(srv, ddb, owner, { "main.typ": "= Hello", "other.typ": "x" });
+    const tab = connect(srv, p, "other.typ", { cookie, path: `/ws/yjs/${p}/%2E/other.typ` });
+    conns.push(tab);
+    const doc = syncDoc(await tab.next("sync", { ms: 10_000 }));
+    const before = Y.encodeStateVector(doc);
+    doc.getText("content").insert(0, "edited ");
+    tab.sendRaw(updateFrame(Y.encodeStateAsUpdate(doc, before), { seq: 1 }));
+    await until(async () => (await serverText(srv, p, "other.typ", { cookie })).includes("edited "), "server holds the alias edit");
+    await delFile(p, "other.typ");
+    expect(await tab.closed).toEqual(FILE_DELETED);
+    await sleep(WAIT_MS);
+    expect(onDisk(p, "other.typ")).toBe(false);
   });
 
   it("deleting a folder drops its documents and keeps the folder gone", async () => {
-    const p = createProject(server, db, owner, { "main.typ": "= Hello", "dir/a.typ": "a" });
-    const tab = await dirty(server, p, "dir/a.typ", "edited ");
+    const p = createProject(srv, ddb, owner, { "main.typ": "= Hello", "dir/a.typ": "a" });
+    const tab = await dirty(srv, p, "dir/a.typ", "edited ", cookie);
     expect((await delFile(p, "dir")).status).toBe(200);
     expect(await tab.closed).toEqual(FILE_DELETED);
-    await sleep(300);
-    expect(existsSync(join(projectDir(server, p), "dir"))).toBe(false);
+    await sleep(WAIT_MS);
+    expect(onDisk(p, "dir")).toBe(false);
   });
 
   it("deleting the project leaves no directory behind and closes its sockets", async () => {
-    const p = createProject(server, db, owner, { "main.typ": "= Hello" });
-    const tab = await dirty(server, p, "main.typ", "edited ");
-    expect((await request(server, "DELETE", `/api/projects/${p}`, { cookie })).status).toBe(200);
+    const p = createProject(srv, ddb, owner, { "main.typ": "= Hello" });
+    const tab = await dirty(srv, p, "main.typ", "edited ", cookie);
+    expect((await request(srv, "DELETE", `/api/projects/${p}`, { cookie })).status).toBe(200);
     expect(await tab.closed).toEqual(FILE_DELETED);
-    await sleep(300);
-    expect(existsSync(projectDir(server, p))).toBe(false);
+    await sleep(WAIT_MS);
+    expect(existsSync(projectDir(srv, p))).toBe(false);
   });
 
   it("the delete's history entry holds text edited just before it", async () => {
-    const p = createProject(server, db, owner, { "main.typ": "= Hello", "other.typ": "x" });
-    await dirty(server, p, "other.typ", "justtyped ");
+    const p = createProject(srv, ddb, owner, { "main.typ": "= Hello", "other.typ": "x" });
+    await dirty(srv, p, "other.typ", "justtyped ", cookie);
     await delFile(p, "other.typ");
-    await until(() => historyDiffs(p, "file_delete").length > 0, "delete history entry");
-    expect(historyDiffs(p, "file_delete").join("\n")).toContain("justtyped");
+    const diffs = () =>
+      (
+        ddb
+          .prepare(
+            "SELECT f.unified_diff AS d FROM edit_history h JOIN edit_history_files f ON f.history_id = h.id WHERE h.project_id = ? AND h.source = ?",
+          )
+          .all(p, "file_delete") as { d: string }[]
+      ).map((r) => r.d);
+    await until(() => diffs().length > 0, "delete history entry");
+    expect(diffs().join("\n")).toContain("justtyped");
   });
 });
 
