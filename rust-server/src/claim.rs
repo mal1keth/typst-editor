@@ -55,6 +55,9 @@ pub async fn claim_guest_projects(state: &AppState, guest_id: &str, user_id: &st
         })
         .await?;
     state.storage.remove_project_dirs(&removed);
+    for id in &removed {
+        state.collab.discard(id, None).await;
+    }
     Ok(moved)
 }
 

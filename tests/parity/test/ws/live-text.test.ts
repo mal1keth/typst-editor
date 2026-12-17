@@ -1,0 +1,261 @@
+// Live text, delete-drops-doc and the push flush order (plan §2.6, §5.2 WS-12, D-054, D-058).
+// Node v2 has one of these sites: the GitHub push saves open documents before it checks the token
+// (apps/server/src/routes/github.ts:435), so that row runs on both targets. Every other row is Rust-only,
+// as an intentional difference: live text while a document is dirty (Node reads the disk), files-all,
+// download and template copy flushing first, and delete-drops-doc (fix/delete-drops-doc @ 70f304b,
+// apps/server/test/ws-delete.test.ts, ported to Rust only per D-058.5).
+// Not ported: the claim path (a claim removes no project: the guest owns nothing by then).
+import { existsSync, readFileSync } from "node:fs";
+import { join } from "node:path";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import * as Y from "yjs";
+import { authCookie } from "../../src/auth.js";
+import {
+  createGuest,
+  createProject,
+  createShareLink,
+  createUser,
+  openDb,
+  projectDir,
+  type Db,
+} from "../../src/db.js";
+import { request } from "../../src/http.js";
+import { startServer, stopAll, type TestServer } from "../../src/server.js";
+import { TARGET } from "../../src/target.js";
+import { connect, serverText, syncDoc, until, updateFrame, type WsConn } from "../../src/ws.js";
+
+const RUST_ONLY = TARGET === "node";
+const FILE_DELETED = { code: 1008, reason: "This file was deleted" };
+const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+
+let server: TestServer;
+let db: Db;
+let owner: string;
+let cookie: string;
+const conns: WsConn[] = [];
+
+beforeAll(async () => {
+  // A long save debounce and GC: a document stays dirty until something flushes or drops it.
+  server = await startServer({ env: { YJS_SAVE_DEBOUNCE_MS: "60000", YJS_GC_MS: "60000" } });
+  db = openDb(server);
+  owner = createUser(db, "Owner");
+  cookie = await authCookie(owner);
+}, 90_000);
+
+afterAll(async () => {
+  for (const c of conns) c.terminate();
+  db?.close();
+  await stopAll();
+});
+
+/** Opens `file`, inserts `text` at 0 and waits until the server holds it; the document is then dirty. */
+async function dirty(
+  srv: TestServer,
+  projectId: string,
+  file: string,
+  text: string,
+  who: string = cookie,
+): Promise<WsConn> {
+  const conn = connect(srv, projectId, file, { cookie: who });
+  conns.push(conn);
+  const doc = syncDoc(await conn.next("sync", { ms: 10_000 }));
+  const before = Y.encodeStateVector(doc);
+  doc.getText("content").insert(0, text);
+  conn.sendRaw(updateFrame(Y.encodeStateAsUpdate(doc, before), { seq: 1 }));
+  await until(async () => (await serverText(srv, projectId, file, { cookie: who })).includes(text), `server holds ${text}`);
+  return conn;
+}
+
+const disk = (projectId: string, file = "main.typ") => readFileSync(join(projectDir(server, projectId), file), "utf8");
+const get = (path: string, c: string | undefined = cookie) => request(server, "GET", path, { cookie: c });
+
+function historyDiffs(projectId: string, source: string): string[] {
+  return (
+    db
+      .prepare(
+        "SELECT f.unified_diff AS d FROM edit_history h JOIN edit_history_files f ON f.history_id = h.id WHERE h.project_id = ? AND h.source = ?",
+      )
+      .all(projectId, source) as { d: string }[]
+  ).map((r) => r.d);
+}
+
+describe("push saves open documents before it checks the GitHub token", () => {
+  it("answers 'GitHub not connected' and the edit is on disk", async () => {
+    const noToken = createUser(db, "No token");
+    const noTokenCookie = await authCookie(noToken);
+    const p = createProject(server, db, noToken, { "main.typ": "base" }, { githubRepoFullName: "o/r", githubBranch: "main" });
+    await dirty(server, p, "main.typ", "EDIT ", noTokenCookie);
+    expect(disk(p)).toBe("base");
+    const res = await request(server, "POST", `/api/github/projects/${p}/github/push`, {
+      cookie: noTokenCookie,
+      json: { commitMessage: "m" },
+    });
+    expect(res.status).toBe(400);
+    expect(res.json()).toEqual({ error: "GitHub not connected" });
+    expect(disk(p)).toBe("EDIT base");
+  });
+});
+
+describe.skipIf(RUST_ONLY)("live text (Rust only: Node reads the disk)", () => {
+  it("the owner's file GET answers the dirty document's text; the disk keeps the old text", async () => {
+    const p = createProject(server, db, owner, { "main.typ": "base" });
+    await dirty(server, p, "main.typ", "LIVE ");
+    const res = await get(`/api/projects/${p}/files/main.typ`);
+    expect(res.json()).toEqual({ path: "main.typ", content: "LIVE base" });
+    expect(disk(p)).toBe("base");
+  });
+
+  it("a file without an open document answers from disk", async () => {
+    const p = createProject(server, db, owner, { "main.typ": "base", "other.typ": "o" });
+    await dirty(server, p, "main.typ", "LIVE ");
+    expect((await get(`/api/projects/${p}/files/other.typ`)).json()).toEqual({ path: "other.typ", content: "o" });
+  });
+
+  it("the shared file GET answers the dirty document's text", async () => {
+    const p = createProject(server, db, owner, { "main.typ": "base" });
+    const token = createShareLink(db, p, owner);
+    await dirty(server, p, "main.typ", "LIVE ");
+    const res = await get(`/api/shared/${token}/files/main.typ`, undefined);
+    expect(res.json()).toEqual({ path: "main.typ", content: "LIVE base" });
+  });
+
+  it("the template file GET answers the dirty document's text", async () => {
+    const slug = `live-${Date.now()}`;
+    const p = createProject(server, db, owner, { "main.typ": "base" }, { isTemplate: true, templateSlug: slug });
+    await dirty(server, p, "main.typ", "LIVE ");
+    const res = await get(`/api/templates/${slug}/files/main.typ`, undefined);
+    expect(res.json()).toEqual({ path: "main.typ", content: "LIVE base" });
+  });
+
+  it("PUT keeps 'the document wins' for the disk but records the live text as the old content", async () => {
+    const p = createProject(server, db, owner, { "main.typ": "base" });
+    await dirty(server, p, "main.typ", "LIVE ");
+    const res = await request(server, "PUT", `/api/projects/${p}/files/main.typ`, { cookie, json: { content: "replaced" } });
+    expect(res.status).toBe(200);
+    expect(disk(p)).toBe("replaced");
+    const diffs = historyDiffs(p, "file_edit").concat(historyDiffs(p, "manual_save"));
+    expect(diffs.join("\n")).toContain("LIVE base");
+  });
+});
+
+describe.skipIf(RUST_ONLY)("flush first (Rust only)", () => {
+  it("files-all of the owner saves the dirty document and returns its text", async () => {
+    const p = createProject(server, db, owner, { "main.typ": "base" });
+    await dirty(server, p, "main.typ", "LIVE ");
+    const res = await get(`/api/projects/${p}/files-all`);
+    expect(res.json<{ files: { path: string; content: string }[] }>().files).toEqual([
+      { path: "main.typ", content: "LIVE base", binary: false },
+    ]);
+    expect(disk(p)).toBe("LIVE base");
+  });
+
+  it("shared files-all saves the dirty document", async () => {
+    const p = createProject(server, db, owner, { "main.typ": "base" });
+    const token = createShareLink(db, p, owner);
+    await dirty(server, p, "main.typ", "LIVE ");
+    const res = await get(`/api/shared/${token}/files-all`, undefined);
+    expect(res.json<{ files: { content: string }[] }>().files[0]?.content).toBe("LIVE base");
+    expect(disk(p)).toBe("LIVE base");
+  });
+
+  it("template files-all saves the dirty document", async () => {
+    const slug = `fa-${Date.now()}`;
+    const p = createProject(server, db, owner, { "main.typ": "base" }, { isTemplate: true, templateSlug: slug });
+    await dirty(server, p, "main.typ", "LIVE ");
+    const res = await get(`/api/templates/${slug}/files-all`, undefined);
+    expect(res.json<{ files: { content: string }[] }>().files[0]?.content).toBe("LIVE base");
+    expect(disk(p)).toBe("LIVE base");
+  });
+
+  it("download saves the dirty document and serves its text", async () => {
+    const p = createProject(server, db, owner, { "main.typ": "base" });
+    await dirty(server, p, "main.typ", "LIVE ");
+    const res = await get(`/api/projects/${p}/download/main.typ`);
+    expect(res.text).toBe("LIVE base");
+    expect(disk(p)).toBe("LIVE base");
+  });
+
+  it("a template copy holds the template's dirty text", async () => {
+    const slug = `cp-${Date.now()}`;
+    const p = createProject(server, db, owner, { "main.typ": "base" }, { isTemplate: true, templateSlug: slug });
+    await dirty(server, p, "main.typ", "LIVE ");
+    const res = await request(server, "POST", `/api/templates/${slug}/copy`, { cookie });
+    expect(res.status).toBe(201);
+    const copy = res.json<{ projectId: string }>().projectId;
+    expect(disk(copy)).toBe("LIVE base");
+  });
+});
+
+describe.skipIf(RUST_ONLY)("deleting drops the in-memory documents (Rust only; fix/delete-drops-doc 70f304b)", () => {
+  const delFile = (p: string, f: string) => request(server, "DELETE", `/api/projects/${p}/files/${f}`, { cookie });
+
+  it("a pending save does not write the deleted file back", async () => {
+    const p = createProject(server, db, owner, { "main.typ": "= Hello", "other.typ": "x" });
+    await dirty(server, p, "other.typ", "edited ");
+    expect((await delFile(p, "other.typ")).status).toBe(200);
+    await sleep(500);
+    expect(existsSync(join(projectDir(server, p), "other.typ"))).toBe(false);
+  });
+
+  it("a tab open on the deleted file is closed with 1008 and cannot recreate it", async () => {
+    const p = createProject(server, db, owner, { "main.typ": "= Hello", "other.typ": "x" });
+    const tab = await dirty(server, p, "other.typ", "edited ");
+    await delFile(p, "other.typ");
+    expect(await tab.closed).toEqual(FILE_DELETED);
+    // A new sync of the deleted file starts from nothing; the old document is gone.
+    await sleep(300);
+    expect(existsSync(join(projectDir(server, p), "other.typ"))).toBe(false);
+  });
+
+  it("deleting a folder drops its documents and keeps the folder gone", async () => {
+    const p = createProject(server, db, owner, { "main.typ": "= Hello", "dir/a.typ": "a" });
+    const tab = await dirty(server, p, "dir/a.typ", "edited ");
+    expect((await delFile(p, "dir")).status).toBe(200);
+    expect(await tab.closed).toEqual(FILE_DELETED);
+    await sleep(300);
+    expect(existsSync(join(projectDir(server, p), "dir"))).toBe(false);
+  });
+
+  it("deleting the project leaves no directory behind and closes its sockets", async () => {
+    const p = createProject(server, db, owner, { "main.typ": "= Hello" });
+    const tab = await dirty(server, p, "main.typ", "edited ");
+    expect((await request(server, "DELETE", `/api/projects/${p}`, { cookie })).status).toBe(200);
+    expect(await tab.closed).toEqual(FILE_DELETED);
+    await sleep(300);
+    expect(existsSync(projectDir(server, p))).toBe(false);
+  });
+
+  it("the delete's history entry holds text edited just before it", async () => {
+    const p = createProject(server, db, owner, { "main.typ": "= Hello", "other.typ": "x" });
+    await dirty(server, p, "other.typ", "justtyped ");
+    await delFile(p, "other.typ");
+    await until(() => historyDiffs(p, "file_delete").length > 0, "delete history entry");
+    expect(historyDiffs(p, "file_delete").join("\n")).toContain("justtyped");
+  });
+});
+
+describe.skipIf(RUST_ONLY)("guest cleanup drops the documents (Rust only)", () => {
+  it("a deleted idle guest's project directory is not written back", async () => {
+    const srv = await startServer({
+      env: {
+        YJS_SAVE_DEBOUNCE_MS: "4000",
+        YJS_GC_MS: "60000",
+        GUEST_CLEANUP_FIRST_RUN_MS: "500",
+        GUEST_CLEANUP_INTERVAL_MS: "500",
+      },
+    });
+    const gdb = openDb(srv);
+    try {
+      const guest = createGuest(gdb, { lastSeenAt: new Date().toISOString() });
+      const gp = createProject(srv, gdb, guest, { "main.typ": "base" });
+      const tab = await dirty(srv, gp, "main.typ", "edited ", await authCookie(guest));
+      gdb.prepare("UPDATE users SET last_seen_at = ? WHERE id = ?").run(new Date(Date.now() - 31 * 86400000).toISOString(), guest);
+      await until(() => !existsSync(projectDir(srv, gp)), "cleanup removes the directory", 15_000);
+      expect(await tab.closed).toEqual(FILE_DELETED);
+      await sleep(5000);
+      expect(existsSync(projectDir(srv, gp))).toBe(false);
+    } finally {
+      gdb.close();
+    }
+  }, 60_000);
+});

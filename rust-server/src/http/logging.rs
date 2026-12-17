@@ -15,6 +15,21 @@ pub fn format_elapsed(d: Duration) -> String {
     }
 }
 
+/// Phase C's `redactShareToken`: the token segment after `/s/`, `/api/shares/` and
+/// `/api/shared/` is replaced by `[redacted]`.
+pub fn redact_share_token(path: &str) -> String {
+    for prefix in ["/s/", "/api/shares/", "/api/shared/"] {
+        if let Some(rest) = path.strip_prefix(prefix) {
+            let end = rest.find('/').unwrap_or(rest.len());
+            if end > 0 {
+                return format!("{prefix}[redacted]{}", &rest[end..]);
+            }
+            return path.to_owned();
+        }
+    }
+    path.to_owned()
+}
+
 pub fn line_in(method: &str, path: &str) -> String {
     format!("<-- {method} {path}")
 }
@@ -24,10 +39,11 @@ pub fn line_out(method: &str, path: &str, status: u16, elapsed: Duration) -> Str
 }
 
 pub async fn log_requests(req: Request, next: Next) -> Response {
-    let path = req.uri().path().to_string();
-    if path == "/api/health" {
+    let raw = req.uri().path();
+    if raw == "/api/health" {
         return next.run(req).await;
     }
+    let path = redact_share_token(raw);
     let method = req.method().to_string();
     tracing::info!(target: "http", "{}", line_in(&method, &path));
     let start = Instant::now();
@@ -47,6 +63,23 @@ mod tests {
         assert_eq!(format_elapsed(Duration::from_millis(1000)), "1s");
         assert_eq!(format_elapsed(Duration::from_millis(1499)), "1s");
         assert_eq!(format_elapsed(Duration::from_millis(1500)), "2s");
+    }
+
+    #[test]
+    fn share_tokens_are_redacted() {
+        for (input, want) in [
+            ("/s/TOKEN123", "/s/[redacted]"),
+            ("/api/shares/TOKEN123", "/api/shares/[redacted]"),
+            ("/api/shares/TOKEN123/join", "/api/shares/[redacted]/join"),
+            ("/api/shared/TOKEN123/project", "/api/shared/[redacted]/project"),
+            ("/api/shared/TOKEN123/files-all", "/api/shared/[redacted]/files-all"),
+            ("/api/shared/TOKEN123/files/main.typ", "/api/shared/[redacted]/files/main.typ"),
+            ("/api/projects/abc", "/api/projects/abc"),
+            ("/s/", "/s/"),
+            ("/shared/x", "/shared/x"),
+        ] {
+            assert_eq!(redact_share_token(input), want);
+        }
     }
 
     #[test]

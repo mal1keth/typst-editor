@@ -38,9 +38,16 @@ pub fn project_with_files(state: &AppState, row: &ProjectRow) -> Result<Value, A
 }
 
 /// Body of `…/files-all`: every file the compiler needs.
-pub fn all_files_body(state: &AppState, project_id: &str) -> Result<Value, AppError> {
-    let files = state.storage.list_files(project_id)?;
-    Ok(json!({ "files": build_vfs_file_list(&state.storage, project_id, &files)? }))
+/// Saves the project's dirty documents first (§2.6), so the disk holds their text.
+pub async fn all_files_body(state: &AppState, project_id: &str) -> Result<Value, AppError> {
+    state.collab.flush_project(project_id).await;
+    let (st, id) = (state.clone(), project_id.to_owned());
+    tokio::task::spawn_blocking(move || {
+        let files = st.storage.list_files(&id)?;
+        Ok(json!({ "files": build_vfs_file_list(&st.storage, &id, &files)? }))
+    })
+    .await
+    .map_err(AppError::internal)?
 }
 
 /// The files-all list for the compiler VFS mount.
@@ -71,18 +78,32 @@ pub fn build_vfs_file_list(
 
 /// Answer for `…/files/<encodedPath>`: raw bytes for binary files, `{ path, content }` for text,
 /// 404 when missing, 400 for malformed encoding or an unsafe path.
-pub fn file_response(state: &AppState, project_id: &str, encoded_tail: &str) -> Response {
-    match file_response_inner(state, project_id, encoded_tail) {
+/// A text file whose document is open and dirty answers with the document's text (§2.6).
+pub async fn file_response(state: &AppState, project_id: &str, encoded_tail: &str) -> Response {
+    match file_response_inner(state, project_id, encoded_tail).await {
         Ok(r) => r,
         Err(e) => e.into_response(),
     }
 }
 
-fn file_response_inner(state: &AppState, project_id: &str, encoded_tail: &str) -> Result<Response, AppError> {
+async fn file_response_inner(state: &AppState, project_id: &str, encoded_tail: &str) -> Result<Response, AppError> {
     let file_path = decode_path_tail(encoded_tail)?;
     if file_path.is_empty() {
         return Err(AppError::json(StatusCode::BAD_REQUEST, "File path required"));
     }
+    if !has_ext(&file_path, &BINARY_EXTS) {
+        if let Some(content) = state.collab.live_text(project_id, &file_path).await {
+            return Ok(Json(json!({ "path": file_path, "content": content })).into_response());
+        }
+    }
+    let (st, id) = (state.clone(), project_id.to_owned());
+    tokio::task::spawn_blocking(move || read_file_response(&st, &id, &file_path))
+        .await
+        .map_err(AppError::internal)?
+}
+
+fn read_file_response(state: &AppState, project_id: &str, file_path: &str) -> Result<Response, AppError> {
+    let file_path = file_path.to_owned();
     if has_ext(&file_path, &BINARY_EXTS) {
         let Some(bytes) = state.storage.read_bytes(project_id, &file_path)? else {
             return Err(AppError::json(StatusCode::NOT_FOUND, "File not found"));
