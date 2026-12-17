@@ -3810,6 +3810,38 @@
    ],
    "acceptance": "bash .swarm/cargo.sh both && bash .swarm/cargo.sh clippy --all-targets -- -D warnings",
    "spec": "See .swarm/specs/WS-10.md"
+  },
+  {
+   "id": "WS-11",
+   "title": "Mirror, kills, reset, ceilings (core; socket tests follow WS-08c)",
+   "kind": "build",
+   "tier": "opus",
+   "risk": "high",
+   "owns": [
+    "rust-server/src/ws/mirror.rs",
+    "rust-server/src/ws/ceilings.rs"
+   ],
+   "reads": [
+    "rust-server/docs/ws-port-plan.md \u00a72.5, \u00a73.4, \u00a73.5, \u00a75.2 WS-11, \u00a78.1 WS-11, \u00a78.2 (R1-R3), \u00a78.3 C5/C6",
+    "rust-server/src/ws/{mirror,ceilings,pool,budget,limits,types}.rs",
+    "rust-server/src/ws/doc.rs and doc/ (how the actor calls mirror.prove, ensure_loaded and the ceiling checks; read only)",
+    "D-062 (pool semantics)",
+    "perf/phase-c: the apply-pool/mirror and size/memory sources \u00a78.1 cites"
+   ],
+   "decisions": [
+    "D-048",
+    "D-051",
+    "D-062",
+    "D-059",
+    "D-060",
+    "D-058"
+   ],
+   "depends_on": [
+    "WS-04",
+    "WS-08b"
+   ],
+   "acceptance": "bash .swarm/cargo.sh both && bash .swarm/cargo.sh clippy --all-targets -- -D warnings",
+   "spec": "See .swarm/specs/WS-11.md"
   }
  ]
 }
