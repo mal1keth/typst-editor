@@ -2,7 +2,7 @@
 //!
 //! Translated from Node v2's authorize.ts (`RANK`, `higher` au:18-24, `authorizeWsConnection`
 //! au:39-112) with Phase C's minter identity (PA:17, :69, :110-113, :117; PY:608): the budget
-//! identity is `user:<userId>`, else `user:<link.created_by>`.
+//! identity is `user:<userId>`, else `links:<link.created_by>` (D-077).
 
 use std::path::Path;
 
@@ -22,8 +22,12 @@ pub struct WsAuth {
     pub permission: Permission,
     /// The token's user, even when only the share link gave the permission.
     pub user: Option<WsUser>,
-    /// Budget identity: `user:<userId>`, else `user:<link.created_by>`.
+    /// Budget identity: `user:<userId>`, else `links:<link.created_by>` (D-077: all of a
+    /// minter's links share one bucket, separate from the minter's own).
     pub identity: String,
+    /// The share link that raised the permission above the user's own (D-079); None when the
+    /// permission came from the user alone.
+    pub link_id: Option<String>,
 }
 
 /// `higher`: the higher permission; None loses to anything.
@@ -121,6 +125,7 @@ pub async fn authorize_ws(
         }
 
         let mut minter = None;
+        let mut link_id = None;
         if let Some(share_token) = share_token {
             let link = c
                 .query_row(
@@ -130,19 +135,24 @@ pub async fn authorize_ws(
                 )
                 .optional()?;
             if let Some(link) = link.filter(|l| link_ok(l, &project_id, now_ms)) {
-                permission = higher(permission, parse_permission(&link.permission));
+                let link_permission = parse_permission(&link.permission);
+                if link_permission > permission {
+                    link_id = Some(link.id.clone());
+                }
+                permission = higher(permission, link_permission);
                 minter = Some(link.created_by);
             }
         }
 
         let Some(permission) = permission else { return Ok(None) };
-        // Phase C's `userInfo?.userId ?? shareMinterId`; a permission always has one of them.
+        // Phase C's `userInfo?.userId ?? shareMinterId`, with link holders in their own bucket
+        // (D-077); a permission always has one of them.
         let identity = match (&user, minter) {
             (Some(u), _) => format!("user:{}", u.user_id),
-            (None, Some(m)) => format!("user:{m}"),
+            (None, Some(m)) => format!("links:{m}"),
             (None, None) => return Ok(None),
         };
-        Ok(Some(WsAuth { permission, user, identity }))
+        Ok(Some(WsAuth { permission, user, identity, link_id }))
     })
     .await
 }
@@ -244,11 +254,20 @@ pub(crate) mod tests {
         seed(&s).await;
         // tau's shareMinterId asserts: anonymous + read, anonymous + write, invalid JWT + read.
         let r = auth(&s, PROJECT, "main.typ", None, Some("rl")).await;
-        assert_eq!(r, Some(WsAuth { permission: Permission::Read, user: None, identity: "user:owner".into() }));
+        assert_eq!(
+            r,
+            Some(WsAuth { permission: Permission::Read, user: None, identity: "links:owner".into(), link_id: Some("l1".into()) })
+        );
         let w = auth(&s, PROJECT, "main.typ", None, Some("wl")).await;
-        assert_eq!(w, Some(WsAuth { permission: Permission::Write, user: None, identity: "user:writer".into() }));
+        assert_eq!(
+            w,
+            Some(WsAuth { permission: Permission::Write, user: None, identity: "links:writer".into(), link_id: Some("l2".into()) })
+        );
         let r = auth(&s, PROJECT, "main.typ", Some("expired.or.invalid"), Some("rl")).await;
-        assert_eq!(r, Some(WsAuth { permission: Permission::Read, user: None, identity: "user:owner".into() }));
+        assert_eq!(
+            r,
+            Some(WsAuth { permission: Permission::Read, user: None, identity: "links:owner".into(), link_id: Some("l1".into()) })
+        );
 
         for bad in ["ol", "nope", "off", "exp", "max", "bad"] {
             assert_eq!(auth(&s, PROJECT, "main.typ", None, Some(bad)).await, None, "{bad}");

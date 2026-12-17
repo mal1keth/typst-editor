@@ -280,6 +280,7 @@ async fn revoke_share(
     let s = require_auth(&state, &headers).await?;
     forbid_guest(&s)?;
     require_project_access(&state, &s, &project_id, Permission::Admin).await?;
+    let (revoked_project, revoked_link) = (project_id.clone(), share_id.clone());
     let changes = state
         .db
         .call(move |c| {
@@ -292,6 +293,8 @@ async fn revoke_share(
     if changes == 0 {
         return Err(AppError::json(StatusCode::NOT_FOUND, "Share link not found"));
     }
+    // D-079: the link's open sockets are closed 1013; the reconnect re-authorizes.
+    state.collab.revoke_link(&revoked_project, &revoked_link);
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -376,6 +379,7 @@ async fn shared_file(
 mod tests {
     use super::*;
     use crate::config::Config;
+    use std::sync::Arc;
 
     fn test_state(dir: &std::path::Path) -> AppState {
         let data = dir.to_string_lossy().into_owned();
@@ -459,5 +463,43 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(n, 0);
+    }
+
+    /// D-079: DELETE of a share link cancels the revoke token of a socket it raised, and only
+    /// that link's sockets.
+    #[tokio::test]
+    async fn revoking_a_link_cancels_its_sockets() {
+        use tokio::sync::mpsc;
+        use tokio_util::sync::CancellationToken;
+        use tower::ServiceExt;
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        seed(&state, 0, 0).await;
+        let join = |id: u64, link: Option<&str>| {
+            let (out, _rx) = mpsc::unbounded_channel();
+            let token = CancellationToken::new();
+            state.collab.presence().join(
+                "p1",
+                id,
+                None,
+                out,
+                Arc::default(),
+                link.map(str::to_owned),
+                token.clone(),
+            );
+            token
+        };
+        let (on_link, on_other, on_none) = (join(1, Some("sl1")), join(2, Some("sl2")), join(3, None));
+        let jwt = crate::auth::jwt::sign_session(&state.config.jwt_secret, "owner", None, crate::auth::jwt::SESSION_TTL_SECS);
+        let req = axum::http::Request::builder()
+            .method("DELETE")
+            .uri("/api/projects/p1/shares/sl1")
+            .header("authorization", format!("Bearer {jwt}"))
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let res = router().with_state(state.clone()).oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        assert!(on_link.is_cancelled());
+        assert!(!on_other.is_cancelled() && !on_none.is_cancelled());
     }
 }

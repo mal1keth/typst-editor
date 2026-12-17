@@ -225,6 +225,26 @@ describe.skipIf(TARGET !== "rust")("the budget follows the account, and the proc
     expect(isOpen(seeder)).toBe(true);
   }, 120_000);
 
+  it("a write-link holder cut off for spending leaves the minter's own socket editing (D-077)", async () => {
+    const w = await boot(["identity_capacity_ms=80", "identity_refill_ms=1"]);
+    const projectId = project(w);
+    const seeder = open(w, projectId, "tab-s-0123456789");
+    const sc = serverClientOf(await seeder.next("sync", { ms: 20_000 }));
+    const minter = createUser(w.db, "Minter");
+    addCollaborator(w.db, projectId, minter, "write");
+    const link = createShareLink(w.db, projectId, minter, { permission: "write" });
+    const holder = open(w, projectId, "tab-h-0123456789", { shareToken: link });
+    const own = open(w, projectId, "tab-m-0123456789", { cookie: await authCookie(minter) });
+    await holder.next("sync", { ms: 20_000 });
+    const tab = syncDoc(await own.next("sync", { ms: 20_000 }));
+    for (let k = 0; k < 20; k++) send(holder, batch(sc, k), k + 1);
+    expect(await holder.closed).toEqual(SLOW_CLOSE);
+    // The link's spending is the link identity's, not the minter's own.
+    send(own, type(tab, "x"), 1);
+    await until(() => savedUpTo(own, 1), "minter saved", 20_000);
+    expect(isOpen(own)).toBe(true);
+  }, 120_000);
+
   it("the process bucket sheds only the identity that spent the most", async () => {
     const w = await boot(["process_capacity_ms=15", "process_refill_ms=1"]);
     const projectId = project(w);
@@ -253,14 +273,14 @@ describe.skipIf(TARGET !== "rust")("the budget follows the account, and the proc
     const killerCookie = await authCookie(killer);
     const asKiller = (session: string, id = projectId) =>
       open(w, id, session, { cookie: killerCookie });
-    // The sender is closed 1013: by §3.5's refusal, or (as the server does today) by the debt the kill leaves.
+    // The sender is closed 1013 by the kill itself (D-066.2: §3.5's reason, never the debt the kill leaves).
     const killed = async (session: string) => {
       const c = asKiller(session);
       const sync = await c.next("sync", { ms: 20_000 });
       send(c, batch(serverClientOf(sync), 0), 1);
       const closed = await c.closed;
       expect(closed.code).toBe(1013);
-      expect([RESET, TOO_COSTLY, SLOW_DOWN]).toContain(closed.reason);
+      expect([RESET, TOO_COSTLY]).toContain(closed.reason);
       expect(c.messages.filter((m) => m.type === "saved" && m.seq !== undefined)).toHaveLength(0);
     };
 

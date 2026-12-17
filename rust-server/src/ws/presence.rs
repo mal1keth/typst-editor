@@ -9,6 +9,7 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, Mutex};
 
 use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
 
 use super::protocol::{presence_msg, PresenceUser};
 use super::route::{push_text, send_checked};
@@ -20,6 +21,9 @@ struct Member {
     user: Option<WsUser>,
     out: mpsc::UnboundedSender<Out>,
     queued: Arc<AtomicUsize>,
+    /// The share link that raised its permission (D-079), and the token that closes it.
+    link_id: Option<String>,
+    revoke: CancellationToken,
 }
 
 /// Every socket of every project, in join order (`projectPresence`). A broadcast follows the
@@ -53,6 +57,9 @@ impl Presence {
     }
 
     /// Adds a socket to its project and sends the new list to the whole project (ys:796-798).
+    /// `link_id` is the share link that raised the socket's permission; `revoke` is cancelled
+    /// when that link is revoked (D-079, Rust-only).
+    #[allow(clippy::too_many_arguments)]
     pub fn join(
         &self,
         project_id: &str,
@@ -60,10 +67,12 @@ impl Presence {
         user: Option<WsUser>,
         out: mpsc::UnboundedSender<Out>,
         queued: Arc<AtomicUsize>,
+        link_id: Option<String>,
+        revoke: CancellationToken,
     ) {
         let mut projects = self.lock();
         let members = projects.entry(project_id.to_owned()).or_default();
-        members.push(Member { conn_id, user, out, queued });
+        members.push(Member { conn_id, user, out, queued, link_id, revoke });
         broadcast(members, self.limit, Some(conn_id));
     }
 
@@ -79,6 +88,19 @@ impl Presence {
         } else {
             broadcast(members, self.limit, None);
         }
+    }
+
+    /// Cancels the revoke token of every socket of the project whose permission the link
+    /// raised (D-079); returns how many. Their readers close them 1013 ACCESS_CHANGED.
+    pub fn revoke_link(&self, project_id: &str, link_id: &str) -> usize {
+        let projects = self.lock();
+        let Some(members) = projects.get(project_id) else { return 0 };
+        let mut n = 0;
+        for m in members.iter().filter(|m| m.link_id.as_deref() == Some(link_id)) {
+            m.revoke.cancel();
+            n += 1;
+        }
+        n
     }
 
     /// The list a `presence` message carries for this project now.
@@ -153,7 +175,7 @@ mod tests {
     fn join(p: &Presence, project: &str, id: u64, u: Option<WsUser>) -> (Rx, Arc<AtomicUsize>) {
         let (tx, rx) = mpsc::unbounded_channel();
         let q = Arc::new(AtomicUsize::new(0));
-        p.join(project, id, u, tx, q.clone());
+        p.join(project, id, u, tx, q.clone(), None, CancellationToken::new());
         (rx, q)
     }
 
@@ -257,7 +279,7 @@ mod tests {
         // A joiner's own list is part of its connect: never refused, even behind a large sync.
         let (tx, mut c) = mpsc::unbounded_channel();
         let qc = Arc::new(AtomicUsize::new(1000));
-        p.join("p", 3, user("u3", "Three"), tx, qc.clone());
+        p.join("p", 3, user("u3", "Three"), tx, qc.clone(), None, CancellationToken::new());
         assert!(last(&mut c).is_some());
         assert!(c.try_recv().is_err(), "no close");
     }
