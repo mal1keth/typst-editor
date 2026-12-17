@@ -223,7 +223,12 @@ impl Actor {
                 );
                 return self.close(i, CLOSE_POLICY, reason);
             }
-            Verdict::TooCostly => return self.refuse_costly(i, "was estimated too costly to apply"),
+            Verdict::TooCostly => {
+                // D-074: an estimate refusal is a strike, as a kill is.
+                let c = &self.conns[i];
+                let strike = self.env.budgets.note_kill(&c.seq_key, &c.identity);
+                return self.refuse_costly(i, "was estimated too costly to apply", Some(strike));
+            }
             Verdict::Nothing => return self.finish_update(i, restore, text_before, None, seq, ref_),
             Verdict::Apply { update, claims, new_ds } => (update, claims, new_ds),
         };
@@ -234,7 +239,8 @@ impl Actor {
         if hard
             && scan_update_v1(&update).map_or(true, |s| !s.structs.is_empty())
         {
-            return self.refuse_costly(i, "would grow the document past its ceiling");
+            // D-074: no strike; honest typists reach the ceiling and the reset is the relief.
+            return self.refuse_costly(i, "would grow the document past its ceiling", None);
         }
         // Step 5: the mirror applies it within the deadline first (§2.5).
         match self.prove(i, &update, measured) {
@@ -247,8 +253,8 @@ impl Actor {
             Proof::Killed => {
                 // The sender is closed by §3.5; its debt bars its next frames and connects.
                 let c = &self.conns[i];
-                let _ = self.env.budgets.note_kill(&c.seq_key, &c.identity);
-                return self.refuse_costly(i, "ran past the apply deadline");
+                let strike = self.env.budgets.note_kill(&c.seq_key, &c.identity);
+                return self.refuse_costly(i, "ran past the apply deadline", Some(strike));
             }
             Proof::Busy | Proof::Missing { .. } => return self.close(i, CLOSE_TRY_AGAIN, proto::SERVER_BUSY),
         }
@@ -348,6 +354,12 @@ impl Actor {
             let user = self.conns[i].user.as_ref().map(|u| u.user_id.clone());
             self.record_restore(&before, &after, user, replaced);
         } else if let Some(u) = self.conns[i].user.clone() {
+            // I7: an edit that lands while a save is in flight keeps its editor past that write.
+            if let Some(f) = self.inflight.as_mut() {
+                if !f.edited_after.contains(&u.user_id) {
+                    f.edited_after.push(u.user_id.clone());
+                }
+            }
             if !self.recent_editors.iter().any(|e| e.user_id == u.user_id) {
                 self.recent_editors.push(u);
             }
@@ -385,15 +397,18 @@ impl Actor {
         self.history.restore(unsaved, restore);
     }
 
-    /// §3.5: reset the document at most once per `reset_window` per key, else 1013 the sender.
-    fn refuse_costly(&mut self, i: usize, what: &str) {
+    /// §3.5 with D-074's cost strikes: the document is reset (at most once per `reset_window`
+    /// per key) unless `strike` is the account's second in `kill_window` (`Stop`, which started
+    /// its cooldown); otherwise only the sender is closed 1013. HARD and memory refusals pass
+    /// `None`: no strike, D-051's reset.
+    fn refuse_costly(&mut self, i: usize, what: &str, strike: Option<BudgetRefusal>) {
         tracing::warn!(
             "Yjs: refused an update from session {} to {:?} in project {} that {what}",
             session_tag(&self.conns[i].seq_key),
             self.env.file_path,
             self.env.project_id
         );
-        if self.env.registry.claim_reset(&self.key) {
+        if strike != Some(BudgetRefusal::Stop) && self.env.registry.claim_reset(&self.key) {
             self.begin_unload(Ending::Reset);
         } else {
             self.close(i, CLOSE_TRY_AGAIN, proto::TOO_COSTLY);

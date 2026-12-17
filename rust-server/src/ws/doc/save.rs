@@ -108,6 +108,7 @@ impl Actor {
             seqs: self.applied_seqs.clone(),
             editors: self.recent_editors.iter().map(|u| u.user_id.clone()).collect(),
             first_editor: self.recent_editors.first().map(|u| u.user_id.clone()),
+            edited_after: Vec::new(),
             lock,
             cancel: Some(cancel_tx),
             cancelled: false,
@@ -178,7 +179,14 @@ impl Actor {
             }
             self.previous_content = f.text.clone();
         }
-        self.recent_editors.retain(|u| !f.editors.contains(&u.user_id));
+        // I7 (ys:513, clear at write): only those who edited while this save ran stay, in order.
+        let mut kept = Vec::with_capacity(f.edited_after.len());
+        for id in &f.edited_after {
+            if let Some(k) = self.recent_editors.iter().position(|u| &u.user_id == id) {
+                kept.push(self.recent_editors.swap_remove(k));
+            }
+        }
+        self.recent_editors = kept;
         self.dirty = self.version != f.version;
         self.disk_behind = false;
     }
