@@ -4,6 +4,8 @@ import * as Y from "yjs";
 import { createElement, act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { EditorView } from "@codemirror/view";
+import { undo } from "@codemirror/commands";
+import { yUndoManagerKeymap } from "y-codemirror.next";
 import { notePresyncSave } from "@/lib/collaboration/editor-binding";
 
 vi.mock("@/lib/collaboration/yjs-setup", () => ({
@@ -134,5 +136,73 @@ describe("EditorPanel lock (D-043.2)", () => {
     await flush();
     expect(v.state.doc.toString()).toBe("XYalpha\nbeta\n");
     expect(onUnmerged).not.toHaveBeenCalled();
+  });
+});
+
+describe("EditorPanel lock notice and undo (D-044)", () => {
+  const beforeInput = () => new window.Event("beforeinput", { bubbles: true, cancelable: true });
+  const yUndo = (v: EditorView) => yUndoManagerKeymap.find((k) => k.key === "Mod-z")!.run!(v);
+
+  it("A1. locked: a beforeinput event calls onLockedInput once and changes nothing", async () => {
+    const onLockedInput = vi.fn();
+    const h = await mount({ initialContent: C, locked: true, onLockedInput });
+    const v = h.view();
+    v.contentDOM.dispatchEvent(beforeInput());
+    expect(onLockedInput).toHaveBeenCalledTimes(1);
+    expect(v.state.doc.toString()).toBe(C);
+  });
+
+  it("A2. locked: a format-bar-like dispatch is dropped and calls onLockedInput after a microtask", async () => {
+    const onLockedInput = vi.fn();
+    const h = await mount({ initialContent: C, locked: true, onLockedInput });
+    const v = h.view();
+    v.dispatch({ changes: { from: 0, insert: "B" } });
+    expect(v.state.doc.toString()).toBe(C);
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(onLockedInput).toHaveBeenCalledTimes(1);
+  });
+
+  it("A3. unlocked: beforeinput and typing do not call onLockedInput", async () => {
+    const onLockedInput = vi.fn();
+    const h = await mount({ initialContent: C, locked: false, onLockedInput });
+    const v = h.view();
+    v.contentDOM.dispatchEvent(beforeInput());
+    type(v, 0, "X");
+    await flush();
+    expect(v.state.doc.toString()).toBe("X" + C);
+    expect(onLockedInput).not.toHaveBeenCalled();
+  });
+
+  it("A4. locked collab: first sync gets through; after unlock, y-undo never reaches the compiled text", async () => {
+    const S = "alpha\nbeta gamma\n";
+    const h = await mount({ initialContent: C, locked: true });
+    const v = h.view();
+    const src = new FakeCollabSource();
+    await h.render({ collab: { __src: src } });
+    src.sync(S);
+    await flush();
+    expect(v.state.doc.toString()).toBe(S);
+    await h.render({ locked: false });
+    type(v, 0, "X");
+    expect(v.state.doc.toString()).toBe("X" + S);
+    yUndo(v);
+    expect(v.state.doc.toString()).toBe(S);
+    yUndo(v);
+    expect(v.state.doc.toString()).toBe(S);
+  });
+
+  it("A5. mismatch remount: fresh editor shows the server text; undo cannot reach the compiled text", async () => {
+    const S = "alpha\nbeta gamma\n";
+    const h = await mount({ initialContent: C, locked: true });
+    await h.render({ key: "remount", initialContent: S, locked: false });
+    const v = h.view();
+    expect(v.state.doc.toString()).toBe(S);
+    type(v, 0, "X");
+    expect(v.state.doc.toString()).toBe("X" + S);
+    undo(v);
+    expect(v.state.doc.toString()).toBe(S);
+    undo(v);
+    expect(v.state.doc.toString()).toBe(S);
   });
 });
