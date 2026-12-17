@@ -307,6 +307,12 @@ impl ApplyPool {
         if let Some(path) = std::env::var_os("PATH") {
             cmd.env("PATH", path);
         }
+        // SWARM-PATCH(EST-1): the apply process's env is cleared, so pass the debug-only apply
+        // delay test hook (worker.rs) through, in debug builds only.
+        #[cfg(debug_assertions)]
+        if let Some(v) = std::env::var_os(super::worker::TEST_APPLY_DELAY_ENV) {
+            cmd.env(super::worker::TEST_APPLY_DELAY_ENV, v);
+        }
         cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit()).kill_on_drop(true);
         let mut child = cmd.spawn()?;
         let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {

@@ -321,6 +321,27 @@ export function descendingOriginSplits(n: number): Built {
   return { base: serverDoc("a".repeat(2 * n + 2)), prelude: [], updates: [u] };
 }
 
+/**
+ * EST-1: one server block of `spacing` × (n + 1) chars `ch` (1 UTF-16 unit each), and one frame of
+ * n one-char items whose origins cut it in bisecting order (the middle first, then each half's),
+ * the worst order for D-047's smaller-side copy.
+ */
+export function bisectingOriginSplits(n: number, spacing = 20, ch = "a"): Built {
+  const at: number[] = [];
+  const queue: [number, number][] = [[1, n]];
+  for (let q = 0; q < queue.length; q++) {
+    const [lo, hi] = queue[q];
+    if (lo > hi) continue;
+    const mid = lo + Math.floor((hi - lo) / 2);
+    at.push(mid * spacing);
+    queue.push([lo, mid - 1], [mid + 1, hi]);
+  }
+  const u = v1([{ client: 4, clock: 0, n, write: (b) => {
+    for (const p of at) strItem(b, [S, p - 1], [S, p], "a");
+  } }]);
+  return { base: serverDoc(ch.repeat(spacing * (n + 1))), prelude: [], updates: [u] };
+}
+
 function fragmentedBase(chars: number, edits: number, seed: number): Y.Doc {
   const r = rng(seed);
   const base = serverDoc(prose(r, chars));

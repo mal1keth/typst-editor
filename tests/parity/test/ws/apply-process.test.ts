@@ -1,10 +1,14 @@
 // The killable apply process, the §3.5 refusals and the Soft ceiling, over a socket (plan §2.5, §3.4,
 // §3.5, §5.2 WS-11, §8.1 WS-11; D-048, D-051). Rust only: Node v2 has no apply process, no cost
 // bounds and no ceilings. Every server here sets YJS_TEST_LIMITS (C8) so the deadlines and limits
-// are small enough for fast tests. The attack is crdt-bench/shapes.ts's `freshReplaceAll(10_000,
-// "descending")` (D-082.3): a replace-all written last-to-first over a fresh 1 MB document, which the
-// chunked block list does not speed up (split_str scans from the block start: 6.6 s in release). Its
-// base (1 MB of prose under the builders' server client) the attacker installs itself on an empty file.
+// are small enough for fast tests. The attack is Phase C's `mergePairs`, at 150,002 structs, from
+// crdt-bench/shapes.ts, whose base ("Hello world" under the builders' server client) the attacker
+// installs itself on an empty file. On the chunked block list it applies quickly, so the kill servers
+// make its apply slow deterministically with the debug-only YJS_TEST_APPLY_DELAY_MS hook (EST-1):
+// a 2,000 ms sleep inside the apply of any update of 100 kB or more (the attack is 1.3 MB; the base
+// and the typing frames are a few bytes), against D-082's 600 ms deadline. Its size is 2 structs over
+// max_new_structs (150,000) so that under the default bounds it is still refused before any apply: on the
+// chunked list its merge moves (about 1.5e8) are under max_merge_moves (1.8e8).
 import { execFileSync } from "node:child_process";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -32,19 +36,16 @@ const COMPACTED = { code: 1013, reason: "Document compacted; reconnect" };
 const BIG = "1000000000000000000";
 
 interface Shapes {
-  freshReplaceAll(occurrences: number, order: "descending" | "ascending"): { base: Y.Doc; updates: Uint8Array[] };
+  SERVER_CLIENT: number;
+  mergePairs(n: number): { updates: Uint8Array[] };
 }
 const SHAPES_MODULE = join(REPO_ROOT, "apps/server/scripts/crdt-bench/shapes.ts");
 
 let shapes: Shapes;
 let attack: Uint8Array;
-/** The attack's base: 1 MB of prose under the builders' server client, as one update. */
-let base: Uint8Array;
-/** The base's first 64 chars: present in the text once the base is installed. */
-let baseMark: string;
-/** kill: every cost bound lifted, a 50 ms apply deadline, so the attack reaches the apply process and is killed. */
+/** kill: every cost bound lifted, a 600 ms apply deadline and a 2 s apply delay on the attack, so it reaches the apply process and is killed. */
 let kill: TestServer;
-/** plain: the default bounds, so the attack is refused by its estimate. */
+/** plain: the default bounds, so the attack is refused by its cost (max_new_structs). */
 let plain: TestServer;
 /** kill1: the kill server's limits with a single apply process, so every document shares it. */
 let kill1: TestServer;
@@ -56,11 +57,7 @@ const conns: WsConn[] = [];
 beforeAll(async () => {
   if (NODE) return;
   shapes = (await import(/* @vite-ignore */ SHAPES_MODULE)) as Shapes;
-  const built = shapes.freshReplaceAll(10_000, "descending");
-  expect(built.updates).toHaveLength(1);
-  attack = built.updates[0];
-  base = Y.encodeStateAsUpdate(built.base);
-  baseMark = built.base.getText("content").toString().slice(0, 64);
+  attack = shapes.mergePairs(150_002).updates[0];
   const lifted = [
     "max_new_structs",
     "max_new_ranges",
@@ -71,9 +68,11 @@ beforeAll(async () => {
     "max_new_struct_clients",
     "process_capacity_ms",
   ].map((f) => `${f}=${BIG}`);
-  const killLimits = [...lifted, "max_message_bytes=64000000", "apply_deadline=50", "reset_window=60000"].join(",");
+  const killLimits = [...lifted, "max_message_bytes=64000000", "apply_deadline=600", "reset_window=60000"].join(",");
+  // EST-1: the attack's apply sleeps 2 s (frames of 100 kB or more only), past the 600 ms deadline.
+  const delay = { YJS_TEST_APPLY_DELAY_MS: "2000:100000" };
   [kill, plain, soft, kill1] = await Promise.all([
-    startServer({ env: { YJS_TEST_LIMITS: killLimits } }),
+    startServer({ env: { YJS_TEST_LIMITS: killLimits, ...delay } }),
     startServer({ env: { YJS_TEST_LIMITS: "reset_window=60000" } }),
     startServer({
       env: {
@@ -81,7 +80,7 @@ beforeAll(async () => {
         YJS_TEST_LIMITS: "soft_structs=20,compact_quiet=600,compact_interval=600000",
       },
     }),
-    startServer({ env: { YJS_TEST_LIMITS: killLimits, YJS_APPLY_WORKERS: "1", YJS_SAVE_DEBOUNCE_MS: "100" } }),
+    startServer({ env: { YJS_TEST_LIMITS: killLimits, YJS_APPLY_WORKERS: "1", YJS_SAVE_DEBOUNCE_MS: "100", ...delay } }),
   ]);
 }, 120_000);
 
@@ -108,6 +107,14 @@ async function setup(server: TestServer, files: Record<string, string>) {
   return { db, projectId, owner: await authCookie(owner), attacker: await authCookie(attacker) };
 }
 
+/** The attack's base: "Hello world" under the builders' server client, from an empty document. */
+function attackBase(): Uint8Array {
+  const doc = new Y.Doc();
+  doc.clientID = shapes.SERVER_CLIENT;
+  doc.getText("content").insert(0, "Hello world");
+  return Y.encodeStateAsUpdate(doc);
+}
+
 /** Sends `text` typed at `at` on `doc` (kept in step) as one frame with `seq`. */
 function typeFrame(conn: WsConn, doc: Y.Doc, at: number, text: string, seq: number): void {
   const before = Y.encodeStateVector(doc);
@@ -115,12 +122,12 @@ function typeFrame(conn: WsConn, doc: Y.Doc, at: number, text: string, seq: numb
   conn.sendRaw(updateFrame(Y.encodeStateAsUpdate(doc, before), { seq }));
 }
 
-/** The attacker installs the base, waits until it is applied, then sends the last-to-first replace-all. */
+/** The attacker installs the base, waits until it is applied, then sends `mergePairs(150_002)`. */
 async function runAttack(server: TestServer, projectId: string, cookie: string, send = true): Promise<WsConn> {
   const a = open(server, projectId, cookie);
   await a.next("sync", { ms: 10_000 });
-  a.sendRaw(updateFrame(base, { seq: 1 }));
-  await until(async () => (await serverText(server, projectId, "main.typ", { cookie })).includes(baseMark), "base installed", 10_000);
+  a.sendRaw(updateFrame(attackBase(), { seq: 1 }));
+  await until(async () => (await serverText(server, projectId, "main.typ", { cookie })).includes("Hello world"), "base installed", 10_000);
   if (send) a.sendRaw(updateFrame(attack, { seq: 2 }));
   return a;
 }
@@ -139,7 +146,7 @@ function workerPids(server: TestServer): string[] {
 }
 
 describe.skipIf(NODE)("the apply process (Rust only)", () => {
-  it("kills a last-to-first replace-all (10k over 1 MB) installed on an empty file: every socket 1013, a new lineage, the sender in debt, the honest tab loses nothing", async () => {
+  it("kills mergePairs(150k + 2) installed on an empty file: every socket 1013, a new lineage, the sender in debt, the honest tab loses nothing", async () => {
     const p = await setup(kill, { "main.typ": "" });
     const honest = open(kill, p.projectId, p.owner);
     const first = await honest.next("sync", { ms: 10_000 });
@@ -158,8 +165,8 @@ describe.skipIf(NODE)("the apply process (Rust only)", () => {
     expect(sync.lineage).not.toBe(first.lineage);
     const text = docText(syncDoc(sync));
     expect(text).toContain("honest ");
-    expect(text).toContain(baseMark);
-    expect(text).not.toMatch(/barbaz/);
+    expect(text).toContain("Hello world");
+    expect(text).not.toMatch(/ab/);
 
     // A kill puts the sender's identity in debt: its next connect is refused after the upgrade.
     const back = open(kill, p.projectId, p.attacker);
@@ -254,7 +261,7 @@ describe.skipIf(NODE)("the apply process (Rust only)", () => {
     hdoc.getText("content").insert(docText(hdoc).length, "Y");
     const mine = docText(hdoc);
 
-    // Under the default bounds the attack is refused by its estimate, which resets the document.
+    // Under the default bounds the attack is refused by its cost (its struct count), which resets the document.
     const a = await runAttack(plain, p.projectId, p.attacker);
     expect(await a.closed).toEqual(DOC_RESET);
     expect(await honest.closed).toEqual(DOC_RESET);

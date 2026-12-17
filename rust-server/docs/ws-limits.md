@@ -7,7 +7,9 @@ yrs. Each section gives the constant, its value, how it was measured, and its ma
 [D-068 decisions](#d-068-decisions), which supersedes the "unresolved" values in the tables below.
 After the chunked block list, EST-1 recalibrated them again: see
 [After the chunked block list (EST-1)](#after-the-chunked-block-list-est-1), which supersedes both,
-and [D-082](#d-082-apply-deadline-600-ms) for the apply deadline it led to.
+and [D-082](#d-082-apply-deadline-600-ms) for the apply deadline it led to. yrs's fourth patch (split
+offset) then removed the scan term: see [After the split-offset patch](#after-the-split-offset-patch-est-1-attempt-2),
+which supersedes the scan-term parts of the EST-1 section.
 
 ## After the chunked block list (EST-1)
 
@@ -171,15 +173,14 @@ and the slowest one the limits admit (wideDelete(1.5M), 109 ms at 1×) is killed
 linear (36 ms; estimate 1.43 × 10⁹, under `max_bytes_moved` 4.9 × 10⁹), and C2 needs
 `max_bytes_moved` ≥ 1.57 × 10⁹, so no valid limit refuses it. Its tests now assert that it is under every
 limit and applied. The list-term refusal moves to `inFrameDeleteSplits(150k)`, measured at
-**5.61 × 10⁹** bytes moved (list term 5,610,698,836; string term 300,000; nothing scanned): over
+**5.61 × 10⁹** bytes moved (list term 5,610,698,836; string term 300,000): over
 `max_bytes_moved`, while its 150,000 structs and ranges are at or under the count caps and every other
 term is under.
 
-**The kill tests (D-082.3).** `tests/parity/test/ws/apply-process.test.ts`'s four tests that send the
-attack now use `freshReplaceAll(10_000, "descending")`: a last-to-first replace-all over a fresh 1 MB
-document, which the chunked list does not speed up (6.6 s in release, through `split_str`'s scan). The
-kill server lifts every cost limit, so the deadline is what stops it; under the default limits the
-scan term refuses it by estimate.
+**The kill tests (D-082.3, then the planner's correction).** D-082.3 chose a last-to-first replace-all
+over a fresh 1 MB document as the slow attack; the split-offset patch makes it apply in 10 ms, so the
+kill tests now get a deterministic slow apply from a debug-only hook instead: see
+[After the split-offset patch](#after-the-split-offset-patch-est-1-attempt-2).
 
 ### Tests
 
@@ -188,6 +189,73 @@ scan term refuses it by estimate.
   applied: the text is 100,001 "a") and `in_frame_delete_splits_150k_is_over_by_the_list_term`.
 - `validation.test.ts`: "inFrameDeleteSplits(50k) is under every limit: applied, saved and relayed" and
   "inFrameDeleteSplits(150k) is refused by bytes moved (the list term)".
+
+## After the split-offset patch (EST-1, attempt 2)
+
+yrs's fourth vendored patch (`vendor/yrs-split-offset.patch`, [yrs-split-offset.md](yrs-split-offset.md))
+passes the item's UTF-16 length into the split, so an ASCII cut is O(1) and a non-ASCII one walks from
+the nearer end (at most the smaller side). The last-to-first replace-all 10,000 over a fresh 1 MB doc
+went from 6,586 ms to 10.3 ms, and descendingOriginSplits(50k) from 3,360 ms to 26.9 ms.
+
+**The model.** The scan term, `SCAN_WEIGHT` and `CostReport::bytes_scanned` are removed (the field was
+EST-1's own addition, read only by `crdt_bench`'s report, so no contract changes). The string term now
+holds for any cut order: yrs makes the frame's origin and right-origin cuts first, in integration order,
+then the delete set's, ascending (an IdSet). Per live string block (`cost.rs`, `split_units`):
+
+- origin cuts: Σ min(left, right) over them ascending, × ⌈log₂(origin cuts in the block + 1)⌉. Ascending
+  cuts copy the sum; any other order (bisecting is the worst) copies at most about the block once per
+  halving level;
+- delete-set cuts: each min(c − the cut before it among all cuts, end − c), summed once, since every cut
+  before it is made by then. A delete-only frame (deleteSplits, inFrameDeleteSplits) keeps the linear
+  term D-064 and D-066 describe;
+- × min(3, ⌈utf8 / len⌉) bytes per unit, as before.
+
+`cost.rs` tests: `the_string_term_bounds_a_bisecting_order` (a 20,000-cut bisecting frame over a 420k-char
+block, ASCII and 2-byte: the estimator's term equals the formula and is ≥ the bytes yrs copies, which are
+more than 4× the ascending copy), `the_string_term_bounds_random_orders` (3,000 random origin orders plus
+ascending delete cuts), `the_order_factor_is_the_bit_length`, and
+`a_replace_all_over_one_long_block_is_under_in_either_order` (replaces the two scan-term tests).
+`shapes.ts` gains `bisectingOriginSplits(n, spacing, ch)`, and `fixtures.ts --calib` two rows (50k cuts over
+1 MB, ASCII and 2-byte). `run.ts` no longer fits bytes moved on `freshReplaceAll` and the bisecting rows:
+like descendingOriginSplits, they apply in the time of their items, not of their string term.
+
+**Recalibration.** Two complete `run.ts --calib` runs (release build, `HEAVY_EXCLUSIVE=1`, 3 interleaved
+rounds of fresh processes, medians), run A at load 2.01 / 2.42 / 4.15 during C1, run B at 2.93 / 6.22 /
+8.13 (holds 2.69-6.69 and 2.80-2.87).
+
+| Constant | k (run A / run B) | Rule value (A / B) | Kept | Note |
+|---|---|---|---:|---|
+| `max_bytes_moved` | 25.7 / 25.0 ps/B (inFrameDeleteSplits 50k: 36.9 / 35.8 ms) | 4.8 × 10⁹ / 5.0 × 10⁹ | 4.9 × 10⁹ | D-082.4's value; the worse run gives 4.8 × 10⁹, within the 3% run-to-run spread. ≥ 2 × honest 7.28 × 10⁸ either way; inFrameDeleteSplits(150k), 5.61 × 10⁹, is over both |
+| `max_merge_moves` | 0.667 / 0.634 ns | 1.8 × 10⁸ / 1.9 × 10⁸ | 1.8 × 10⁸ | unchanged |
+| `max_covered` | 72.8 / 72.7 ns | 1.7 × 10⁶ | 1.7 × 10⁶ | unchanged |
+| `max_integration_steps` | 114.8 / 115.4 ns | 1.0 × 10⁶ | 1.0 × 10⁶ | unchanged |
+| `bytes_per_struct` | heap 36.7 / 91.6 / 183.4 MiB at V2_MAX / 500k / HARD (both runs) | 191 | 191 | unchanged |
+
+With the fitted limits, no honest row is refused and no admitted row applies in more than 125 ms (both
+runs). The C6 keystroke on V2_MAX: total p50 47.2 ms, p99 53.9 ms (run A), all frames applied.
+
+**C7.** Largest must-accept honest apply: **36.6 ms at 1×** (run A; 32.6 ms in run B), undo select-all on
+the 50k-edit doc, so **146.3 ms at 4×**, and C7 needs **≥ 585 ms**. 600 ms still meets it (4.1× over the
+honest apply at 4×), so the default stays **600 ms**; no round value under it meets the rule with margin.
+The slowest admitted attack is still wideDelete(1.5M), 108.6 ms (killed from 5.5× slowdown at 600 ms).
+
+**Finding: the non-ASCII walk costs more per byte than a copy.** The bisecting rows apply in 25.6 / 25.1 ms
+(ASCII) and 39.5 / 37.3 ms (2-byte). The 2-byte row's extra 12-14 ms is the walk (`chars()` from the
+nearer end) over about 1.6 × 10⁷ more estimated bytes, about 0.8 ns per byte, 30× the bytes-moved k. The
+string term bounds the walk's bytes, not its time at k. Scaled to the largest such frame (a 6 MB 2-byte
+block, 150k bisecting cuts), the walk is about 45 ms at 1×, so the frame stays well within the 600 ms
+deadline, but its string term under-predicts it. A walk weight on non-ASCII blocks would close it; that
+is the planner's call.
+
+**The kill tests.** `worker.rs` has a test-only hook, compiled only with `debug_assertions`:
+`YJS_TEST_APPLY_DELAY_MS=<ms>[:<min_bytes>]` makes the apply process sleep `ms` after PHASE (inside the
+deadline) for updates of at least `min_bytes` bytes. The pool passes the variable to its children (whose
+environment it clears) in debug builds only; `worker.rs`'s `the_apply_delay_hook_is_debug_only` asserts
+the gate. `apply-process.test.ts`'s kill servers set `2000:100000` with `apply_deadline=600`, so the 1.3 MB
+attack frame is killed while the base and the typing frames apply undelayed. The attack is Phase C's
+`mergePairs` again, at 150,002 structs: on the chunked list its merge moves (1.2 × 10⁸) are under
+`max_merge_moves`, so at 150,000 the default limits admitted it and "accepts an honest restore after a
+reset" (which needs a refusal) timed out; two structs over `max_new_structs` it is refused before any apply.
 
 ## D-068 decisions
 

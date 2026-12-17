@@ -11,6 +11,7 @@ import {
   deleteSplits,
   deletedChain,
   descendingOriginSplits,
+  bisectingOriginSplits,
   ds033Batch,
   exactRangeMerges,
   fragmentedTo,
@@ -210,6 +211,9 @@ export const CALIB_CASES: CalibCase[] = [
   cc("fresh 1 MB doc: replace-all 5,000 last-to-first", "attack", 'freshReplaceAll(5_000, "descending")', () => freshReplaceAll(5_000, "descending")),
   cc("fresh 1 MB doc: replace-all 10,000 last-to-first", "attack", 'freshReplaceAll(10_000, "descending")', () => freshReplaceAll(10_000, "descending")),
   cc("honest: fresh 1 MB doc, replace-all 10,000 first-to-last", "honest", 'freshReplaceAll(10_000, "ascending")', () => freshReplaceAll(10_000, "ascending")),
+  // EST-1: the string term's order factor, on the worst (bisecting) cut order; ASCII and 2-byte text.
+  cc("bisecting origin splits N=50k over 1 MB (ASCII)", "attack", "bisectingOriginSplits(50_000)", () => bisectingOriginSplits(50_000)),
+  cc("bisecting origin splits N=50k over 1 MB (2-byte)", "attack", 'bisectingOriginSplits(50_000, 20, "é")', () => bisectingOriginSplits(50_000, 20, "é")),
 ];
 
 /** C3: the document sizes measured, and the v2 client's 8 MiB message cap. */
