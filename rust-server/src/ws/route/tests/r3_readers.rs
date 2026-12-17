@@ -15,7 +15,7 @@ async fn open_ip(w: &Real, query: &str, user: Option<&str>, ip: &str) -> Client 
         headers.insert(COOKIE, format!("token={}", jwt(&w.state, u)).parse().unwrap());
     }
     headers.insert("x-real-ip", ip.parse().unwrap());
-    let d = prepare(&w.state, &format!("/ws/yjs/{PROJECT}/main.typ"), Some(query), &headers).await;
+    let d = prepare(&w.state, &format!("/ws/yjs/{PROJECT}/main.typ"), Some(query), &headers, None).await;
     start(&w.collab, d)
 }
 
@@ -77,6 +77,29 @@ async fn r3_reader_connects_are_limited_per_ip() {
     tokio::time::sleep(Duration::from_millis(1_100)).await;
     let mut later = viewer(&w, 5, "10.0.2.1").await;
     next_json(&mut later, "sync").await.expect("refilled");
+}
+
+/// D-118 G4: with no X-Real-IP the client IP is the TCP peer, so readers from different peers
+/// have their own buckets (here a burst of 1) instead of all sharing "unknown".
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn g4_readers_without_x_real_ip_are_keyed_by_their_peer() {
+    let w = real_with(100, "reader_ip_burst=1,reader_ip_refill_per_s=1").await;
+    let peer = |ip: &str| Some(std::net::SocketAddr::new(ip.parse().unwrap(), 5000));
+    let at = |n: usize, p: Option<std::net::SocketAddr>| {
+        let w = &w;
+        async move {
+            let q = format!("v=2&session=viewer{n:06}AAAA&shareToken=rl");
+            let d = prepare(&w.state, &format!("/ws/yjs/{PROJECT}/main.typ"), Some(&q), &HeaderMap::new(), p).await;
+            assert_eq!(d.as_ref().ok().map(|a| a.client_ip.clone()), p.map(|p| p.ip().to_string()));
+            start(&w.collab, d)
+        }
+    };
+    let mut first = at(0, peer("10.0.9.1")).await;
+    next_json(&mut first, "sync").await.expect("first peer");
+    let mut other = at(1, peer("10.0.9.2")).await;
+    next_json(&mut other, "sync").await.expect("another peer has its own bucket");
+    let mut again = at(2, peer("10.0.9.1")).await;
+    assert_eq!(next_json(&mut again, "sync").await, slow());
 }
 
 /// D-094: an empty reader pool (25% of the process bucket) refuses NEW reader connects with 1013;

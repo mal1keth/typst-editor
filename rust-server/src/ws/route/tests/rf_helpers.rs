@@ -58,7 +58,7 @@ impl Real {
         if let Some(u) = user {
             headers.insert(COOKIE, format!("token={}", jwt(&self.state, u)).parse().unwrap());
         }
-        let d = prepare(&self.state, &format!("/ws/yjs/{PROJECT}/{raw_file}"), Some(query), &headers).await;
+        let d = prepare(&self.state, &format!("/ws/yjs/{PROJECT}/{raw_file}"), Some(query), &headers, None).await;
         start(&self.collab, d)
     }
     pub(super) fn disk(&self) -> Option<String> {

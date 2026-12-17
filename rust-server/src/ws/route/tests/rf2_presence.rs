@@ -61,6 +61,7 @@ async fn rf2_revoke_during_open_closes_the_socket() {
         &format!("/ws/yjs/{PROJECT}/main.typ"),
         Some("v=2&shareToken=wl&session=anonAAAA1"),
         &HeaderMap::new(),
+        None,
     )
     .await;
     assert_eq!(d.as_ref().ok().and_then(|a| a.auth.link_id.clone()).as_deref(), Some("l2"));

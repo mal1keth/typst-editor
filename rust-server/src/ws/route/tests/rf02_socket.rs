@@ -48,11 +48,11 @@ async fn rf02_dot_segment_alias_is_the_same_document() {
     let mut headers = HeaderMap::new();
     headers.insert(COOKIE, format!("token={}", jwt(&w.state, "owner")).parse().unwrap());
     for (raw, want) in [("%2E/main.typ", "main.typ"), ("main.typ/", "main.typ"), ("a//b.typ", "a/b.typ"), ("./a/./b.typ", "a/b.typ")] {
-        let d = prepare(&w.state, &format!("/ws/yjs/{PROJECT}/{raw}"), Some("v=2"), &headers).await.unwrap();
+        let d = prepare(&w.state, &format!("/ws/yjs/{PROJECT}/{raw}"), Some("v=2"), &headers, None).await.unwrap();
         assert_eq!(d.file_path, want, "{raw}");
     }
     for raw in ["a/../b", "a/..%2Fb", "%2E%2E/main.typ"] {
-        let d = prepare(&w.state, &format!("/ws/yjs/{PROJECT}/{raw}"), Some("v=2"), &headers).await;
+        let d = prepare(&w.state, &format!("/ws/yjs/{PROJECT}/{raw}"), Some("v=2"), &headers, None).await;
         assert_eq!(d.map(|_| ()), Err((CLOSE_POLICY, UNAUTHORIZED)), "{raw}");
     }
 }
@@ -172,7 +172,7 @@ impl Fake {
     pub(super) async fn open(&self, file: &str, user: &str) -> Client {
         let mut headers = HeaderMap::new();
         headers.insert(COOKIE, format!("token={}", jwt(&self.state, user)).parse().unwrap());
-        let d = prepare(&self.state, &format!("/ws/yjs/{PROJECT}/{file}"), Some(V2), &headers).await;
+        let d = prepare(&self.state, &format!("/ws/yjs/{PROJECT}/{file}"), Some(V2), &headers, None).await;
         start(&self.collab, d)
     }
     /// Opens `file` and reads its sync and presence.

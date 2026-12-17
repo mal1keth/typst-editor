@@ -179,7 +179,8 @@ fn parent(id: &str) -> Option<String> {
 
 /// D-097 (X5): the key spend is recorded and compared under: a write link's parent, so a minter's
 /// links are one spender; any other identity itself. (F3/D-106 indexes the same key.)
-fn shed_key(identity: &str) -> String {
+// SWARM-PATCH(R5-B3): pub(crate) so ws/mod.rs keys its document caps by it (D-116).
+pub(crate) fn shed_key(identity: &str) -> String {
     parent(identity).unwrap_or_else(|| identity.to_string())
 }
 

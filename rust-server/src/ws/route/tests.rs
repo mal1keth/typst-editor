@@ -210,7 +210,7 @@ impl World {
         if let Some(u) = cookie_user {
             headers.insert(COOKIE, format!("token={}", jwt(&self.state, u)).parse().unwrap());
         }
-        prepare(&self.state, path, Some(query), &headers).await
+        prepare(&self.state, path, Some(query), &headers, None).await
     }
     async fn open(&self, file: &str, query: &str, user: Option<&str>) -> Client {
         let decision = self.decide(&format!("/ws/yjs/{PROJECT}/{file}"), query, user).await;
@@ -314,10 +314,10 @@ async fn refusals_before_attach_are_1008_unauthorized() {
     let mut headers = HeaderMap::new();
     headers.insert(COOKIE, "token=garbage".parse().unwrap());
     let q = format!("{V2}&token={owner}");
-    assert_eq!(prepare(&w.state, &main, Some(&q), &headers).await.map(|_| ()), unauthorized);
+    assert_eq!(prepare(&w.state, &main, Some(&q), &headers, None).await.map(|_| ()), unauthorized);
     // An empty cookie counts as none.
     headers.insert(COOKIE, "token=".parse().unwrap());
-    assert!(prepare(&w.state, &main, Some(&q), &headers).await.is_ok());
+    assert!(prepare(&w.state, &main, Some(&q), &headers, None).await.is_ok());
     // ?session= is carried as sent.
     let a = w.decide(&main, &format!("{V2}&session=abcdefgh12"), Some("owner")).await.unwrap();
     assert_eq!(a.session.as_deref(), Some("abcdefgh12"));

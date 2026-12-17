@@ -52,15 +52,25 @@ use self::protocol::{CANNOT_OPEN, CLOSE_POLICY, CLOSE_TRY_AGAIN, FILE_NOT_FOUND,
 use self::sessions::SavedSeqs;
 use self::types::{AttachReply, ConnInit, DocCmd, Permission};
 
-/// D-104: live documents a read-only identity may hold for paths missing on disk (the fifth
-/// gets 1008 file-not-found). Moves into `Limits` with leaf L0.
+/// D-104: live documents a read-only key may hold for paths missing on disk (the fifth gets
+/// 1008 file-not-found). These caps move into `Limits` with leaf L0. D-116: every document cap
+/// counts under the socket's shed key (`budget::shed_key`: a minter's write links together).
 pub const READER_MISSING_DOCS: usize = 4;
-/// D-104: distinct live documents per identity.
+/// D-104: distinct live documents per key (`user:`, `read:user:`).
 pub const MAX_DOCS_PER_IDENTITY: usize = 64;
-/// D-104: distinct live documents per shared identity (`links:`, `read:link:`).
+/// D-104: distinct live documents per shared key (`links:<minter>`, `read:link:`).
 pub const MAX_DOCS_PER_SHARED_IDENTITY: usize = 256;
 /// D-104: live documents in the process.
 pub const MAX_LIVE_DOCS: usize = 2_000;
+/// D-116: a key holds at most `MAX_LIVE_DOCS / DOC_FAIR_SHARE_DIV` documents (250 at 2,000).
+pub const DOC_FAIR_SHARE_DIV: usize = 8;
+/// D-116: once the process holds this percentage of `MAX_LIVE_DOCS`, a new document opens only
+/// for a light key.
+pub const DOC_HEADROOM_PCT: usize = 90;
+/// D-116: a key holding fewer documents than this is light (headroom).
+pub const DOC_LIGHT_USER_DOCS: usize = 8;
+/// D-116: live documents a writing key may hold for paths missing on disk.
+pub const WRITER_MISSING_DOCS: usize = 16;
 /// D-104: what each live document is charged in the memory ledger.
 pub const DOC_OVERHEAD_BYTES: u64 = 64 * 1024;
 /// 1013: the identity holds its cap of live documents.
@@ -103,9 +113,48 @@ struct DocEntry {
     _overhead: WaitingBytes,
 }
 
-/// Shared identities (anonymous links) get the larger document cap.
+/// Shared keys (anonymous links) get the larger document cap.
 fn is_shared_identity(identity: &str) -> bool {
     identity.starts_with("links:") || identity.starts_with("read:link:")
+}
+
+/// D-116: the most distinct documents `shed` may hold: its class cap, at most a fair share.
+fn key_doc_cap(shed: &str) -> usize {
+    let class = if is_shared_identity(shed) { MAX_DOCS_PER_SHARED_IDENTITY } else { MAX_DOCS_PER_IDENTITY };
+    class.min(MAX_LIVE_DOCS / DOC_FAIR_SHARE_DIV)
+}
+
+/// One key's hold on one document (D-116 G2): its attached sockets, and whether it opened the
+/// document for a path missing on disk.
+#[derive(Default)]
+struct KeyDoc {
+    sockets: usize,
+    missing: bool,
+}
+
+/// A socket's hold on its document for its shed key (D-116 G2), kept by route.rs's `Conn`. On
+/// drop the key's record of the document loses this socket, and goes with the key's last one.
+pub(crate) struct DocSlot {
+    inner: Weak<Inner>,
+    shed: String,
+    key: String,
+}
+
+impl Drop for DocSlot {
+    fn drop(&mut self) {
+        let Some(inner) = self.inner.upgrade() else { return };
+        let mut keys = lock(&inner.key_docs);
+        let Some(mine) = keys.get_mut(&self.shed) else { return };
+        if let Some(d) = mine.get_mut(&self.key) {
+            d.sockets = d.sockets.saturating_sub(1);
+            if d.sockets == 0 {
+                mine.remove(&self.key);
+            }
+        }
+        if mine.is_empty() {
+            keys.remove(&self.shed);
+        }
+    }
 }
 
 struct Inner {
@@ -116,10 +165,9 @@ struct Inner {
     saved_seqs: Arc<Mutex<SavedSeqs>>,
     presence: Presence,
     registry: Mutex<HashMap<String, DocEntry>>,
-    /// Identity → the keys of the documents it opened (D-104), each with whether a read-only
-    /// socket opened it for a path missing on disk; pruned against the registry. Locked after
-    /// the registry.
-    identity_docs: Mutex<HashMap<String, HashMap<String, bool>>>,
+    /// Shed key → the documents its attached sockets hold (D-104, D-116 G2); records leave with
+    /// the key's last socket on a document (`DocSlot`). Locked after the registry.
+    key_docs: Mutex<HashMap<String, HashMap<String, KeyDoc>>>,
     /// Doc key → when its document was last reset (§3.5), at most `reset_keys`.
     resets: Mutex<HashMap<String, Instant>>,
     /// Doc key → when its document was last compacted (§3.4), at most `reset_keys`.
@@ -141,12 +189,14 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|p| p.into_inner())
 }
 
-/// What a socket gets from `Collab::open`: the document's mailbox and its in-flight semaphore
-/// with that semaphore's number of permits (D-071.1).
+/// What a socket gets from `Collab::open`: the document's mailbox, its in-flight semaphore
+/// with that semaphore's number of permits (D-071.1), and the socket's slot in its key's
+/// documents (D-116 G2), to keep while attached.
 pub(crate) struct DocHandle {
     pub tx: mpsc::UnboundedSender<DocCmd>,
     pub inflight: Arc<Semaphore>,
     pub inflight_cap: u64,
+    pub slot: DocSlot,
 }
 
 /// D-073: the one path of a file: the `/`-separated segments of `p` without empty and `.`
@@ -299,7 +349,7 @@ impl Collab {
             saved_seqs: Arc::new(Mutex::new(SavedSeqs::new(limits.saved_seq_docs))),
             presence: Presence::with_limit(limits.sync_buffer_bytes),
             registry: Mutex::new(HashMap::new()),
-            identity_docs: Mutex::new(HashMap::new()),
+            key_docs: Mutex::new(HashMap::new()),
             resets: Mutex::new(HashMap::new()),
             compactions: Mutex::new(HashMap::new()),
             next_gen: AtomicU64::new(0),
@@ -393,9 +443,10 @@ impl Collab {
     }
 
     /// The live entry for `key`, or a new actor (generation + 1). An entry whose mailbox is
-    /// closed, or of generation `skip` (it answered `Gone`), is replaced. A new document is
-    /// first checked against D-104's caps for `conn`'s identity and the process; joining a live
-    /// one never is. The identity's set of documents is updated under the registry lock.
+    /// closed, or of generation `skip` (it answered `Gone`), is replaced. Caps count under
+    /// `conn`'s shed key (D-116): joining a live document meets only the key's cap; a new one
+    /// also meets the key's missing-path cap, the process cap and the headroom rule. The key's
+    /// record is updated under the registry lock and held by the returned handle's slot.
     fn entry_for(
         &self,
         key: &str,
@@ -406,52 +457,54 @@ impl Collab {
         missing: bool,
     ) -> Result<(DocHandle, u64), (u16, &'static str)> {
         let cap = self.inner.limits.doc_inflight_bytes.min(Semaphore::MAX_PERMITS as u64);
+        let shed = budget::shed_key(&conn.identity);
+        let slot = || DocSlot { inner: Arc::downgrade(&self.inner), shed: shed.clone(), key: key.to_owned() };
         let handle = |tx: &mpsc::UnboundedSender<DocCmd>, inflight: &Arc<Semaphore>| DocHandle {
             tx: tx.clone(),
             inflight: inflight.clone(),
             inflight_cap: cap,
+            slot: slot(),
         };
-        let reader_missing = missing && conn.permission == Permission::Read;
+        let key_cap = key_doc_cap(&shed);
         let (doc, rx, gen) = {
             let mut registry = lock(&self.inner.registry);
-            let mut idents = lock(&self.inner.identity_docs);
+            let mut keys = lock(&self.inner.key_docs);
+            let mine = keys.get(&shed);
+            let holds = mine.is_some_and(|m| m.contains_key(key));
+            let others = mine.map_or(0, |m| m.keys().filter(|k| *k != key).count());
             if let Some(e) = registry.get(key) {
                 if !e.tx.is_closed() && Some(e.gen) != skip {
+                    if !holds && others >= key_cap {
+                        return Err((CLOSE_TRY_AGAIN, TOO_MANY_DOCS));
+                    }
                     let doc = (handle(&e.tx, &e.inflight), e.gen);
-                    idents.entry(conn.identity.clone()).or_default().entry(key.to_owned()).or_insert(false);
+                    keys.entry(shed.clone()).or_default().entry(key.to_owned()).or_default().sockets += 1;
                     return Ok(doc);
                 }
             }
-            // A new document. Count the identity's other live documents (this key is replaced).
-            let live = |k: &String| k != key && registry.get(k).is_some_and(|e| !e.tx.is_closed());
-            let mine = idents.entry(conn.identity.clone()).or_default();
-            mine.retain(|k, _| live(k) || k == key);
-            let others = mine.keys().filter(|k| *k != key).count();
-            let missing_held = mine.iter().filter(|(k, m)| **m && *k != key).count();
+            // A new document (this key's old one, if any, is replaced).
+            let missing_held = mine.map_or(0, |m| m.iter().filter(|(k, d)| d.missing && *k != key).count());
             let others_total = registry.iter().filter(|(k, e)| k.as_str() != key && !e.tx.is_closed()).count();
-            let identity_cap = if is_shared_identity(&conn.identity) { MAX_DOCS_PER_SHARED_IDENTITY } else { MAX_DOCS_PER_IDENTITY };
-            let refusal = if reader_missing && missing_held >= READER_MISSING_DOCS {
-                Some((CLOSE_POLICY, FILE_NOT_FOUND))
-            } else if others >= identity_cap {
+            let reader = conn.permission == Permission::Read;
+            let missing_cap = if reader { READER_MISSING_DOCS } else { WRITER_MISSING_DOCS };
+            let refusal = if missing && missing_held >= missing_cap {
+                Some(if reader { (CLOSE_POLICY, FILE_NOT_FOUND) } else { (CLOSE_TRY_AGAIN, TOO_MANY_DOCS) })
+            } else if others >= key_cap {
                 Some((CLOSE_TRY_AGAIN, TOO_MANY_DOCS))
-            } else if others_total >= MAX_LIVE_DOCS {
+            } else if others_total >= MAX_LIVE_DOCS
+                // Headroom: near the process cap only light keys open new documents.
+                || (others_total * 100 >= MAX_LIVE_DOCS * DOC_HEADROOM_PCT && others >= DOC_LIGHT_USER_DOCS)
+            {
                 Some((CLOSE_TRY_AGAIN, SERVER_BUSY))
             } else {
                 None
             };
             if let Some(r) = refusal {
-                if idents.get(&conn.identity).is_some_and(|m| m.is_empty()) {
-                    idents.remove(&conn.identity);
-                }
                 return Err(r);
             }
-            idents.entry(conn.identity.clone()).or_default().insert(key.to_owned(), reader_missing);
-            if idents.len() > 4096 {
-                idents.retain(|_, m| {
-                    m.retain(|k, _| registry.get(k).is_some_and(|e| !e.tx.is_closed()) || k == key);
-                    !m.is_empty()
-                });
-            }
+            let d = keys.entry(shed.clone()).or_default().entry(key.to_owned()).or_default();
+            d.sockets += 1;
+            d.missing = missing;
             let gen = self.inner.next_gen.fetch_add(1, Ordering::Relaxed) + 1;
             let (tx, rx) = mpsc::unbounded_channel();
             let inflight = Arc::new(Semaphore::new(cap as usize));
@@ -665,13 +718,14 @@ mod tests {
         }
     }
 
-    // ── D-104 document caps, with a fake actor that accepts every socket ──
+    // ── D-104/D-116 document caps, with a fake actor that accepts every socket ──
 
     use self::authorize::tests::{seed, state, PROJECT};
     use self::types::Out;
 
     struct Caps {
         _dir: tempfile::TempDir,
+        root: std::path::PathBuf,
         collab: Collab,
     }
 
@@ -679,8 +733,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let state = state(dir.path());
         seed(&state).await;
-        std::fs::create_dir_all(state.storage.projects_dir().join(PROJECT)).unwrap();
-        std::fs::write(state.storage.projects_dir().join(PROJECT).join("real.typ"), "x").unwrap();
+        let root = state.storage.projects_dir().join(PROJECT);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("real.typ"), "x").unwrap();
         let deps = CollabDeps {
             config: state.config.clone(),
             db: state.db.clone(),
@@ -703,7 +758,14 @@ mod tests {
                 });
             }),
         );
-        Caps { _dir: dir, collab }
+        Caps { _dir: dir, root, collab }
+    }
+
+    /// Writes `prefix0.typ` .. `prefix{n-1}.typ` on disk (existing files).
+    fn files(c: &Caps, prefix: &str, n: usize) {
+        for i in 0..n {
+            std::fs::write(c.root.join(format!("{prefix}{i}.typ")), "x").unwrap();
+        }
     }
 
     fn conn(identity: &str, permission: Permission) -> ConnInit {
@@ -721,8 +783,15 @@ mod tests {
         }
     }
 
-    async fn open(c: &Caps, identity: &str, permission: Permission, file: &str) -> Result<(), (u16, &'static str)> {
-        c.collab.open(PROJECT, file, conn(identity, permission)).await.map(|_| ())
+    type Opened = Result<DocHandle, (u16, &'static str)>;
+
+    /// Opens `file` for a socket of `identity`; the socket stays attached while the handle lives.
+    async fn open(c: &Caps, identity: &str, permission: Permission, file: &str) -> Opened {
+        c.collab.open(PROJECT, file, conn(identity, permission)).await
+    }
+
+    fn refusal(r: &Opened) -> Option<(u16, &'static str)> {
+        r.as_ref().err().copied()
     }
 
     fn unload(c: &Caps, file: &str) {
@@ -731,65 +800,215 @@ mod tests {
         assert!(c.collab.remove_entry(&key, gen));
     }
 
+    const FAIR_SHARE: usize = MAX_LIVE_DOCS / DOC_FAIR_SHARE_DIV;
+
     #[tokio::test]
     async fn a_reader_keeps_four_missing_documents_and_the_fifth_is_refused() {
         let c = caps_world().await;
+        let mut held = Vec::new();
         for i in 0..READER_MISSING_DOCS {
-            open(&c, "read:tok", Permission::Read, &format!("gone{i}.typ")).await.unwrap();
+            held.push(open(&c, "read:tok", Permission::Read, &format!("gone{i}.typ")).await.unwrap());
         }
         let fifth = open(&c, "read:tok", Permission::Read, "gone4.typ").await;
-        assert_eq!(fifth, Err((CLOSE_POLICY, FILE_NOT_FOUND)));
+        assert_eq!(refusal(&fifth), Some((CLOSE_POLICY, FILE_NOT_FOUND)));
         // The first four stay: joining a live document is never refused, and a real file is fine.
-        open(&c, "read:tok", Permission::Read, "gone0.typ").await.unwrap();
-        open(&c, "read:tok", Permission::Read, "real.typ").await.unwrap();
+        held.push(open(&c, "read:tok", Permission::Read, "gone0.typ").await.unwrap());
+        held.push(open(&c, "read:tok", Permission::Read, "real.typ").await.unwrap());
         // Another identity has its own four; a writer creates missing files.
-        open(&c, "read:other", Permission::Read, "gone4.typ").await.unwrap();
-        open(&c, "user:w", Permission::Write, "gone5.typ").await.unwrap();
-        // One unloads: the slot is free again.
-        unload(&c, "gone1.typ");
-        open(&c, "read:tok", Permission::Read, "gone4.typ").await.unwrap();
+        held.push(open(&c, "read:other", Permission::Read, "gone4.typ").await.unwrap());
+        held.push(open(&c, "user:w", Permission::Write, "gone5.typ").await.unwrap());
+        // gone1's socket detaches: the slot is free again (D-116 G2), even though it stays live.
+        held.remove(1);
+        held.push(open(&c, "read:tok", Permission::Read, "gone6.typ").await.unwrap());
+    }
+
+    /// D-116 (d): a reader's fifth missing path is still 1008; a writing key keeps 16 missing
+    /// documents and its 17th is 1013.
+    #[tokio::test]
+    async fn readers_keep_four_missing_documents_and_writers_sixteen() {
+        let c = caps_world().await;
+        let mut held = Vec::new();
+        for i in 0..READER_MISSING_DOCS {
+            held.push(open(&c, "read:user:r", Permission::Read, &format!("rm{i}.typ")).await.unwrap());
+        }
+        let fifth = open(&c, "read:user:r", Permission::Read, "rm4.typ").await;
+        assert_eq!(refusal(&fifth), Some((CLOSE_POLICY, FILE_NOT_FOUND)));
+        for i in 0..WRITER_MISSING_DOCS {
+            held.push(open(&c, "user:w", Permission::Write, &format!("wm{i}.typ")).await.unwrap());
+        }
+        let next = open(&c, "user:w", Permission::Write, "wm16.typ").await;
+        assert_eq!(refusal(&next), Some((CLOSE_TRY_AGAIN, TOO_MANY_DOCS)));
+        // Existing files still open for the writer.
+        held.push(open(&c, "user:w", Permission::Write, "real.typ").await.unwrap());
     }
 
     #[tokio::test]
-    async fn an_identity_holds_64_documents_and_a_shared_one_256() {
+    async fn an_identity_holds_64_documents_and_a_shared_one_its_fair_share() {
         let c = caps_world().await;
+        files(&c, "d", MAX_DOCS_PER_IDENTITY);
+        files(&c, "s", FAIR_SHARE);
+        files(&c, "extra", 3);
+        let mut held = Vec::new();
         for i in 0..MAX_DOCS_PER_IDENTITY {
-            open(&c, "user:w", Permission::Write, &format!("d{i}.typ")).await.unwrap();
+            held.push(open(&c, "user:w", Permission::Write, &format!("d{i}.typ")).await.unwrap());
         }
-        assert_eq!(open(&c, "user:w", Permission::Write, "extra.typ").await, Err((CLOSE_TRY_AGAIN, TOO_MANY_DOCS)));
-        open(&c, "user:w", Permission::Write, "d0.typ").await.unwrap();
-        open(&c, "user:w2", Permission::Write, "extra.typ").await.unwrap();
-        for i in 0..MAX_DOCS_PER_SHARED_IDENTITY {
-            open(&c, "links:abc", Permission::Write, &format!("s{i}.typ")).await.unwrap();
+        assert_eq!(refusal(&open(&c, "user:w", Permission::Write, "extra0.typ").await), Some((CLOSE_TRY_AGAIN, TOO_MANY_DOCS)));
+        held.push(open(&c, "user:w", Permission::Write, "d0.typ").await.unwrap());
+        held.push(open(&c, "user:w2", Permission::Write, "extra0.typ").await.unwrap());
+        for i in 0..FAIR_SHARE {
+            held.push(open(&c, "links:abc", Permission::Write, &format!("s{i}.typ")).await.unwrap());
         }
-        assert_eq!(open(&c, "links:abc", Permission::Write, "extra2.typ").await, Err((CLOSE_TRY_AGAIN, TOO_MANY_DOCS)));
-        assert_eq!(open(&c, "read:link:abc", Permission::Read, "s0.typ").await, Ok(()));
-        unload(&c, "d1.typ");
-        open(&c, "user:w", Permission::Write, "extra.typ").await.unwrap();
+        assert_eq!(refusal(&open(&c, "links:abc", Permission::Write, "extra1.typ").await), Some((CLOSE_TRY_AGAIN, TOO_MANY_DOCS)));
+        held.push(open(&c, "read:link:abc", Permission::Read, "s0.typ").await.unwrap());
+        // d1's only socket of user:w detaches: user:w has room again.
+        held.remove(1);
+        held.push(open(&c, "user:w", Permission::Write, "extra2.typ").await.unwrap());
+    }
+
+    /// D-116 (a), the Critical repro: one account mints 8 write links and opens 256 sockets on
+    /// each to missing paths. The minter is one key: stopped at 16 missing documents and at its
+    /// fair share in total; another user still opens their file.
+    #[tokio::test]
+    async fn a_minters_write_links_share_one_key() {
+        let c = caps_world().await;
+        files(&c, "e", FAIR_SHARE + 8);
+        let mut held = Vec::new();
+        let mut refused = Vec::new();
+        for l in 0..8 {
+            for i in 0..256 {
+                match open(&c, &format!("links:m:l{l}"), Permission::Write, &format!("nope/{l}/{i}.typ")).await {
+                    Ok(h) => held.push(h),
+                    Err(r) => refused.push(r),
+                }
+            }
+        }
+        assert_eq!(held.len(), WRITER_MISSING_DOCS);
+        assert!(refused.iter().all(|r| *r == (CLOSE_TRY_AGAIN, TOO_MANY_DOCS)), "{:?}", refused.first());
+        // Existing files: the minter's links together reach the fair share and stop.
+        let mut opened = 0;
+        for i in 0..FAIR_SHARE + 8 {
+            let who = format!("links:m:l{}", i % 8);
+            match open(&c, &who, Permission::Write, &format!("e{i}.typ")).await {
+                Ok(h) => {
+                    held.push(h);
+                    opened += 1;
+                }
+                Err(r) => assert_eq!(r, (CLOSE_TRY_AGAIN, TOO_MANY_DOCS)),
+            }
+        }
+        assert_eq!(opened + WRITER_MISSING_DOCS, FAIR_SHARE);
+        held.push(open(&c, "user:other", Permission::Write, "real.typ").await.unwrap());
+    }
+
+    /// D-116 (b): a key at its fair share is refused while the process has room; at 90% of
+    /// MAX_LIVE_DOCS only light keys (< 8 documents) open new documents, and joining is free.
+    #[tokio::test]
+    async fn a_fair_share_per_key_and_headroom_for_light_keys() {
+        let c = caps_world().await;
+        files(&c, "f", MAX_LIVE_DOCS);
+        let mut held = Vec::new();
+        let mut n = 0;
+        let mut next = || {
+            n += 1;
+            format!("f{}.typ", n - 1)
+        };
+        for _ in 0..FAIR_SHARE {
+            let f = next();
+            held.push(open(&c, "links:f", Permission::Write, &f).await.unwrap());
+        }
+        let f = next();
+        assert_eq!(refusal(&open(&c, "links:f", Permission::Write, &f).await), Some((CLOSE_TRY_AGAIN, TOO_MANY_DOCS)));
+        let headroom = MAX_LIVE_DOCS * DOC_HEADROOM_PCT / 100;
+        let light = DOC_LIGHT_USER_DOCS - 1;
+        // Fill to the headroom line: whole fair shares, then a heavy key, then a light user.
+        let mut live = FAIR_SHARE;
+        let mut g = 0;
+        while live + FAIR_SHARE <= headroom - light - DOC_LIGHT_USER_DOCS {
+            for _ in 0..FAIR_SHARE {
+                let f = next();
+                held.push(open(&c, &format!("links:g{g}"), Permission::Write, &f).await.unwrap());
+            }
+            live += FAIR_SHARE;
+            g += 1;
+        }
+        while live < headroom - light {
+            let f = next();
+            held.push(open(&c, "links:heavy", Permission::Write, &f).await.unwrap());
+            live += 1;
+        }
+        let mut light_files = Vec::new();
+        for _ in 0..light {
+            let f = next();
+            held.push(open(&c, "user:light", Permission::Write, &f).await.unwrap());
+            light_files.push(f);
+        }
+        assert_eq!(lock(&c.collab.inner.registry).len(), headroom);
+        // The heavy key (>= 8 documents) is refused a new document; the light one is served.
+        let f = next();
+        assert_eq!(refusal(&open(&c, "links:heavy", Permission::Write, &f).await), Some((CLOSE_TRY_AGAIN, SERVER_BUSY)));
+        held.push(open(&c, "user:light", Permission::Write, &f).await.unwrap());
+        // Now user:light holds 8: no longer light.
+        let f = next();
+        assert_eq!(refusal(&open(&c, "user:light", Permission::Write, &f).await), Some((CLOSE_TRY_AGAIN, SERVER_BUSY)));
+        // Joining a live document never meets headroom.
+        held.push(open(&c, "links:heavy", Permission::Write, &light_files[0]).await.unwrap());
+    }
+
+    /// D-116 (c), G2: a key holds a document only while one of its sockets is attached, not
+    /// until the document unloads.
+    #[tokio::test]
+    async fn a_key_releases_a_document_when_its_last_socket_detaches() {
+        let c = caps_world().await;
+        files(&c, "b", MAX_DOCS_PER_IDENTITY + 1);
+        let mut busy = Vec::new();
+        for i in 0..MAX_DOCS_PER_IDENTITY {
+            busy.push(open(&c, "user:other", Permission::Write, &format!("b{i}.typ")).await.unwrap());
+        }
+        let mut mine = Vec::new();
+        for i in 0..MAX_DOCS_PER_IDENTITY {
+            // Two sockets on one document: the record stays until both detach.
+            mine.push(open(&c, "user:w", Permission::Write, &format!("b{i}.typ")).await.unwrap());
+        }
+        mine.push(open(&c, "user:w", Permission::Write, "b0.typ").await.unwrap());
+        let extra = format!("b{MAX_DOCS_PER_IDENTITY}.typ");
+        assert_eq!(refusal(&open(&c, "user:w", Permission::Write, &extra).await), Some((CLOSE_TRY_AGAIN, TOO_MANY_DOCS)));
+        mine.remove(0);
+        assert_eq!(refusal(&open(&c, "user:w", Permission::Write, &extra).await), Some((CLOSE_TRY_AGAIN, TOO_MANY_DOCS)));
+        mine.clear();
+        // Every document is still live (user:other's sockets), yet user:w holds none.
+        assert_eq!(lock(&c.collab.inner.registry).len(), MAX_DOCS_PER_IDENTITY);
+        mine.push(open(&c, "user:w", Permission::Write, &extra).await.unwrap());
+        drop(busy);
     }
 
     #[tokio::test]
     async fn the_process_holds_2000_documents() {
         let c = caps_world().await;
+        files(&c, "p", MAX_LIVE_DOCS + 1);
+        files(&c, "late", 1);
+        let headroom = MAX_LIVE_DOCS * DOC_HEADROOM_PCT / 100;
+        let mut held = Vec::new();
+        // Up to the headroom line in fair shares, then light keys (7 each) up to the cap.
         for n in 0..MAX_LIVE_DOCS {
-            let who = format!("links:{}", n / 250);
-            open(&c, &who, Permission::Write, &format!("p{n}.typ")).await.unwrap();
+            let who = if n < headroom { format!("links:{}", n / FAIR_SHARE) } else { format!("user:l{}", n / (DOC_LIGHT_USER_DOCS - 1)) };
+            held.push(open(&c, &who, Permission::Write, &format!("p{n}.typ")).await.unwrap());
         }
-        assert_eq!(open(&c, "user:late", Permission::Write, "late.typ").await, Err((CLOSE_TRY_AGAIN, SERVER_BUSY)));
-        open(&c, "user:late", Permission::Write, "p0.typ").await.unwrap();
+        assert_eq!(refusal(&open(&c, "user:late", Permission::Write, "late0.typ").await), Some((CLOSE_TRY_AGAIN, SERVER_BUSY)));
+        held.push(open(&c, "user:late", Permission::Write, "p0.typ").await.unwrap());
         unload(&c, "p5.typ");
-        open(&c, "user:late", Permission::Write, "late.typ").await.unwrap();
+        held.push(open(&c, "user:late", Permission::Write, "late0.typ").await.unwrap());
     }
 
     #[tokio::test]
     async fn each_live_document_is_charged_64_kib_until_it_unloads() {
         let c = caps_world().await;
         let before = c.collab.ledger().total();
+        let mut held = Vec::new();
         for i in 0..3 {
-            open(&c, "user:w", Permission::Write, &format!("l{i}.typ")).await.unwrap();
+            held.push(open(&c, "user:w", Permission::Write, &format!("l{i}.typ")).await.unwrap());
         }
         // A second socket on a live document is not charged again.
-        open(&c, "user:w", Permission::Write, "l0.typ").await.unwrap();
+        held.push(open(&c, "user:w", Permission::Write, "l0.typ").await.unwrap());
         assert_eq!(c.collab.ledger().total(), before + 3 * DOC_OVERHEAD_BYTES);
         unload(&c, "l1.typ");
         assert_eq!(c.collab.ledger().total(), before + 2 * DOC_OVERHEAD_BYTES);

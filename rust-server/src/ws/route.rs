@@ -21,6 +21,7 @@
 //! connection is dropped `close_timeout` after the server's close unless the peer closed first.
 
 use std::collections::VecDeque;
+use std::net::SocketAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -71,7 +72,7 @@ pub(crate) struct Accepted {
     pub auth: WsAuth,
     /// `?session=` as sent (H6).
     pub session: Option<String>,
-    /// D-094: the client's IP (X-Real-IP, by D-022's `client_ip`), for the reader connect bucket.
+    /// D-094: the client's IP (X-Real-IP, else the TCP peer, by D-022's `client_ip`, D-118 G4), for the reader connect bucket.
     pub client_ip: String,
 }
 
@@ -117,7 +118,13 @@ fn split_target(path: &str) -> Option<(&str, &str)> {
 /// authorization, H2), then the path, credentials (cookie `token`, else `?token=`, H3) and
 /// `authorize_ws` (H4); an error there denies, as Node's catch does. The file path is then made
 /// canonical (D-073), after the checks, so a `..` segment is still refused.
-pub(crate) async fn prepare(state: &AppState, path: &str, query: Option<&str>, headers: &HeaderMap) -> Result<Accepted, Refusal> {
+pub(crate) async fn prepare(
+    state: &AppState,
+    path: &str,
+    query: Option<&str>,
+    headers: &HeaderMap,
+    peer: Option<SocketAddr>,
+) -> Result<Accepted, Refusal> {
     let query = query.unwrap_or("");
     if query_param(query, "v").as_deref() != Some(PROTOCOL_VERSION) {
         return Err((CLOSE_POLICY, OUT_OF_DATE));
@@ -142,7 +149,7 @@ pub(crate) async fn prepare(state: &AppState, path: &str, query: Option<&str>, h
     match auth {
         Ok(Some(auth)) => {
             let file_path = canonical_path(&file_path);
-            let client_ip = client_ip(headers, None);
+            let client_ip = client_ip(headers, peer);
             Ok(Accepted { project_id, file_path, auth, session: query_param(query, "session"), client_ip })
         }
         Ok(None) => Err(unauthorized),
@@ -169,6 +176,8 @@ struct Conn {
     inflight: [Inflight; 3],
     /// Cancelled when the share link that raised this socket's permission is revoked (D-079).
     revoke: CancellationToken,
+    /// The socket's hold on its document for its shed key, released on drop (D-116 G2).
+    _slot: super::DocSlot,
 }
 
 /// After the route's checks: the shutdown close (§2.7), the connect budget (PY:607-612; every
@@ -218,7 +227,7 @@ async fn connect(
     let socket = (Arc::new(Semaphore::new(socket_cap as usize)), socket_cap);
     let inflight = [socket, (doc.inflight, doc.inflight_cap), collab.ledger().inflight()];
     let frames = Arc::new(Semaphore::new(SOCKET_INFLIGHT_FRAMES));
-    Ok(Conn { id, project_id: a.project_id, permission: a.auth.permission, doc: doc.tx, frames, inflight, revoke })
+    Ok(Conn { id, project_id: a.project_id, permission: a.auth.permission, doc: doc.tx, frames, inflight, revoke, _slot: doc.slot })
 }
 
 /// D-071.1, D-083: one of the socket's frame permits first, then permits for a frame of `len`
@@ -328,7 +337,12 @@ pub(super) async fn write_loop<S>(
             None => return,
         };
         let (msg, text_bytes) = match item {
-            Out::Text(text) | Out::Saved(text) => (Message::Text(text.as_ref().into()), Some(text.len())),
+            // D-102: the payload is the shared `Arc<str>` itself, never a copy (D-096: the
+            // backlog's `Saved` ack is a text like any other).
+            Out::Text(text) | Out::Saved(text) => {
+                let n = text.len();
+                (Message::Text(super::transport::sink::shared_text(text)), Some(n))
+            }
             Out::Close(code, reason) => (Message::Close(Some(CloseFrame { code, reason: reason.into() })), None),
         };
         let send = sink.send(msg);
