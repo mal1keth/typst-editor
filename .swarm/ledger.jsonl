@@ -104,3 +104,4 @@
 {"incident": "K0-05 commit reverted F-R10 files outside its ownership; planner restored ci.yml and rust-server/Dockerfile from 89a4bbe"}
 {"merge": "main (PR #11)", "integration_sha": "838e40e", "note": "server 534; cargo 141; parity rust 551; node 1 fail: static.test.ts /assets/missing.js now 404 (fixed by K3-14)"}
 {"leaf": "K3-14", "attempt": 2, "status": "done", "branch": "swarm/R-K3-14-a2", "commit": "fa42bec", "note": "attempt 1 died (ENOTFOUND), its WIP 8e84c41 resumed by a2; node static-cache 16 tests, serving 35+2 skipped; also removed /assets from SPA list (Node 404)"}
+{"leaf": "F-R11", "attempt": 1, "status": "done", "branch": "swarm/R-F-R11-a1", "commit": "dd1c1c7", "note": "actionlint + web-builder diff re-run by planner: OK; fetch.sh + pnpm install ran in worker"}
