@@ -76,6 +76,7 @@ impl ClientBlockList {
     }
 
     /// Returns `(chunk, offset)` of the block at `index`, or `None` if out of range.
+    #[inline]
     fn locate(&self, index: usize) -> Option<(usize, usize)> {
         let h = self.hint.load(Ordering::Relaxed);
         for c in [h, h.wrapping_add(1), h.wrapping_sub(1)].iter().copied() {
@@ -100,6 +101,7 @@ impl ClientBlockList {
         Some((c, index - self.starts[c]))
     }
 
+    #[inline]
     fn cell(&self, index: usize) -> Option<&UnsafeCell<Block>> {
         let (c, o) = self.locate(index)?;
         Some(&self.chunks[c][o])
@@ -162,11 +164,13 @@ impl ClientBlockList {
         }
     }
 
+    #[inline]
     pub fn last(&self) -> Option<BlockRef<'_>> {
         let cell = self.chunks.last()?.last()?;
         Some(BlockRef::new(cell))
     }
 
+    #[inline]
     pub fn clock(&self) -> u32 {
         match self.last() {
             None => 0,
@@ -174,6 +178,7 @@ impl ClientBlockList {
         }
     }
 
+    #[inline]
     pub(crate) fn get(&self, index: usize) -> Option<BlockRef<'_>> {
         self.cell(index).map(BlockRef::new)
     }
@@ -289,12 +294,29 @@ impl ClientBlockList {
     }
 
     /// Returns a number of blocks stored within this list.
+    #[inline]
     pub fn len(&self) -> usize {
         self.len
     }
 
+    /// Iterates over all blocks in order.
     pub fn iter(&self) -> ClientBlockListIter<'_> {
-        ClientBlockListIter(self.chunks.iter().flatten())
+        self.iter_from(0)
+    }
+
+    /// Iterates over the blocks at indices `start..len()`; empty when `start >= len()`.
+    pub(crate) fn iter_from(&self, start: usize) -> ClientBlockListIter<'_> {
+        if start >= self.len {
+            return ClientBlockListIter {
+                chunks: [].iter(),
+                cur: [].iter(),
+            };
+        }
+        let (c, o) = self.locate(start).unwrap();
+        ClientBlockListIter {
+            chunks: self.chunks[c + 1..].iter(),
+            cur: self.chunks[c][o..].iter(),
+        }
     }
 
     /// Attempts to squash multiple blocks within the given range of indices.
@@ -449,21 +471,28 @@ impl ClientBlockList {
 impl Index<usize> for ClientBlockList {
     type Output = Block;
 
+    #[inline]
     fn index(&self, index: usize) -> &Self::Output {
         unsafe { &*self.cell(index).expect("index out of bounds").get() }
     }
 }
 
-pub(crate) struct ClientBlockListIter<'a>(
-    std::iter::Flatten<std::slice::Iter<'a, Vec<UnsafeCell<Block>>>>,
-);
+pub(crate) struct ClientBlockListIter<'a> {
+    chunks: std::slice::Iter<'a, Vec<UnsafeCell<Block>>>,
+    cur: std::slice::Iter<'a, UnsafeCell<Block>>,
+}
 
 impl<'a> Iterator for ClientBlockListIter<'a> {
     type Item = BlockRef<'a>;
 
+    #[inline]
     fn next(&mut self) -> Option<Self::Item> {
-        let cell = self.0.next()?;
-        Some(BlockRef::new(cell))
+        loop {
+            if let Some(cell) = self.cur.next() {
+                return Some(BlockRef::new(cell));
+            }
+            self.cur = self.chunks.next()?.iter();
+        }
     }
 }
 
@@ -786,6 +815,34 @@ mod chunk_tests {
             assert_eq!(list.len(), model.len());
             assert_eq!(labels(&list), model);
         }
+    }
+
+    #[test]
+    fn iter_from_matches_model() {
+        let mut list = ClientBlockList::default();
+        let mut model: Vec<u32> = Vec::new();
+        for i in 0..100u32 {
+            list.push(gc(i, 1));
+            model.push(i);
+        }
+        let mut state: u64 = 0x9E3779B97F4A7C15;
+        for label in 100..130u32 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            let pos = (state % (model.len() as u64 + 1)) as usize;
+            list.insert(pos, gc(label, 1));
+            model.insert(pos, label);
+        }
+        let len = model.len();
+        for start in 0..=len + 2 {
+            let got: Vec<u32> = list
+                .iter_from(start)
+                .map(|b| b.as_ref().clock_start())
+                .collect();
+            assert_eq!(got, model[start.min(len)..].to_vec());
+        }
+        assert_eq!(labels(&list), model);
     }
 
     #[test]
