@@ -1,6 +1,6 @@
 import { isolateHistory } from "@codemirror/commands";
-import { EditorSelection } from "@codemirror/state";
-import type { ChangeSet, EditorState, SelectionRange, Text, TransactionSpec } from "@codemirror/state";
+import { ChangeSet, EditorSelection } from "@codemirror/state";
+import type { EditorState, SelectionRange, Text, TransactionSpec } from "@codemirror/state";
 import type { FormatRefusal, FormatResult } from "./formatResult";
 import { CODE_STATEMENTS, collectBlocks, containerBlocks, validateEdit } from "./formatValidate";
 import type { Block, EditPart, EditSpan, Expectation, LineKind, TargetLine } from "./formatValidate";
@@ -651,15 +651,22 @@ function touchedLines(state: EditorState): number[] {
   return [...set].sort((a, b) => a - b);
 }
 
-/** The selection after line changes, mapped per D-026. */
-function lineSelection(state: EditorState, cs: ChangeSet): TransactionSpec["selection"] {
-  const ranges = state.selection.ranges.map((r) => mapRange(r, cs));
-  return EditorSelection.create(ranges, state.selection.mainIndex);
+/** A run of consecutive target lines, and its blank-line sides (D-058(b)). */
+interface LineGroup {
+  first: { from: number; to: number };
+  last: { from: number; to: number };
+  lines: number[];
+  /** A blank line is inserted before the first line / after the last line. */
+  before: boolean;
+  after: boolean;
 }
 
 /**
  * D-040 point 3: one candidate. `targets` maps a changed line number to the
  * kind it must have afterwards; extra parts (fences) are validated with it.
+ * D-058(b): when the edit makes a target line's text join a neighbouring
+ * block, a blank line is inserted on the joining side (the fewest sides that
+ * validate), and the edit is validated again.
  */
 function lineCommand(
   state: EditorState,
@@ -670,41 +677,110 @@ function lineCommand(
   if (changes.length === 0) return null;
   const doc = state.doc;
   const sorted = [...changes].sort((a, b) => a.from - b.from || a.to - b.to);
-  const cs = state.changes(sorted);
+  const marks = state.changes(sorted);
   const nums = [...targets.keys()].sort((a, b) => a - b);
-  const parts: EditPart[] = [];
+  const groups: LineGroup[] = [];
   let i = 0;
   while (i < nums.length) {
     let j = i;
     while (j + 1 < nums.length && nums[j + 1] === nums[j]! + 1) j++;
-    const first = doc.line(nums[i]!);
-    const last = doc.line(nums[j]!);
-    const lines: TargetLine[] = nums.slice(i, j + 1).map((n) => {
-      const l = doc.line(n);
-      return {
-        beforeFrom: l.from,
-        beforeTo: l.to,
-        afterFrom: cs.mapPos(l.from, -1),
-        afterTo: cs.mapPos(l.to, 1),
-        kind: targets.get(n)!,
-      };
-    });
-    parts.push({
-      span: { beforeFrom: first.from, beforeTo: last.to, afterFrom: cs.mapPos(first.from, -1), afterTo: cs.mapPos(last.to, 1) },
-      expect: { type: "lines", lines },
-    });
+    groups.push({ first: doc.line(nums[i]!), last: doc.line(nums[j]!), lines: nums.slice(i, j + 1), before: false, after: false });
     i = j + 1;
   }
-  for (const x of extra) {
-    parts.push({
-      span: { beforeFrom: x.from, beforeTo: x.to, afterFrom: cs.mapPos(x.from, -1), afterTo: cs.mapPos(x.to, 1) },
-      expect: x.expect(cs),
+  const attempt = (gs: LineGroup[]): { cs: ChangeSet; v: ReturnType<typeof validateEdit>; map: (p: number, assoc: -1 | 1) => number } => {
+    // Blank lines, in the coordinates after the marker changes.
+    const ins: Change[] = [];
+    const startsAt = new Set<number>();
+    const endsAt = new Set<number>();
+    for (const g of gs) {
+      if (g.before) {
+        const at = marks.mapPos(g.first.from, -1);
+        ins.push({ from: at, to: at, insert: "\n" });
+        startsAt.add(at);
+      }
+      if (g.after) {
+        const at = marks.mapPos(g.last.to, 1);
+        ins.push({ from: at, to: at, insert: "\n" });
+        endsAt.add(at);
+      }
+    }
+    const blanks = ChangeSet.of(ins, marks.newLength);
+    const cs = marks.compose(blanks);
+    // A position at a blank line's insertion point stays on the target line's side.
+    const map = (p: number, assoc: -1 | 1): number => {
+      const m = marks.mapPos(p, assoc);
+      return blanks.mapPos(m, startsAt.has(m) ? 1 : endsAt.has(m) ? -1 : assoc);
+    };
+    const parts: EditPart[] = gs.map((g) => {
+      const lines: TargetLine[] = g.lines.map((n) => {
+        const l = doc.line(n);
+        return { beforeFrom: l.from, beforeTo: l.to, afterFrom: map(l.from, -1), afterTo: map(l.to, 1), kind: targets.get(n)! };
+      });
+      // The span holds the blank lines, so text outside it keeps its offsets.
+      const afterFrom = blanks.mapPos(marks.mapPos(g.first.from, -1), -1);
+      const afterTo = blanks.mapPos(marks.mapPos(g.last.to, 1), 1);
+      return { span: { beforeFrom: g.first.from, beforeTo: g.last.to, afterFrom, afterTo }, expect: { type: "lines", lines } };
     });
+    for (const x of extra) {
+      parts.push({
+        span: { beforeFrom: x.from, beforeTo: x.to, afterFrom: cs.mapPos(x.from, -1), afterTo: cs.mapPos(x.to, 1) },
+        expect: x.expect(cs),
+      });
+    }
+    parts.sort((a, b) => a.span.beforeFrom - b.span.beforeFrom);
+    return { cs, v: validateEdit(doc.toString(), cs.apply(doc).toString(), { parts }), map };
+  };
+  let result = attempt(groups);
+  if (!result.v.ok && extra.length === 0 && /joins text of two blocks/.test(result.v.reason)) {
+    const fixed = withBlankLines(doc, groups, attempt);
+    if (fixed) result = fixed;
   }
-  parts.sort((a, b) => a.span.beforeFrom - b.span.beforeFrom);
-  const v = validateEdit(doc.toString(), cs.apply(doc).toString(), { parts });
-  if (!v.ok) return refusal(v.reason);
-  return { changes: cs, selection: lineSelection(state, cs), ...meta() };
+  if (!result.v.ok) return refusal(result.v.reason);
+  const { cs, map } = result;
+  const ranges = state.selection.ranges.map((r) => {
+    if (r.empty) return EditorSelection.cursor(map(r.from, 1));
+    const lo = map(r.from, 1);
+    return dirRange(r, lo, Math.max(lo, map(r.to, -1)));
+  });
+  return { changes: cs, selection: EditorSelection.create(ranges, state.selection.mainIndex), ...meta() };
+}
+
+/** Most blank-line sides tried one subset at a time; beyond it, all sides at once. */
+const MAX_SIDES = 4;
+
+/**
+ * D-058(b): the first valid attempt with blank lines on the fewest sides. A
+ * side is a candidate when the neighbouring line exists and isn't blank.
+ */
+function withBlankLines<R extends { v: { ok: boolean } }>(doc: Text, groups: LineGroup[], attempt: (gs: LineGroup[]) => R): R | null {
+  const sides: Array<{ g: number; side: "before" | "after" }> = [];
+  groups.forEach((g, k) => {
+    const prev = g.first.from > 0 ? doc.lineAt(g.first.from - 1) : null;
+    const next = g.last.to < doc.length ? doc.lineAt(g.last.to + 1) : null;
+    if (prev && !/^\s*$/.test(prev.text)) sides.push({ g: k, side: "before" });
+    if (next && !/^\s*$/.test(next.text)) sides.push({ g: k, side: "after" });
+  });
+  if (sides.length === 0) return null;
+  const subsets: number[] = [];
+  if (sides.length <= MAX_SIDES) {
+    for (let m = 1; m < 1 << sides.length; m++) subsets.push(m);
+    subsets.sort((a, b) => popcount(a) - popcount(b) || a - b);
+  } else subsets.push(-1);
+  for (const m of subsets) {
+    const gs = groups.map((g) => ({ ...g, before: false, after: false }));
+    sides.forEach((s, k) => {
+      if (m === -1 || m & (1 << k)) gs[s.g]![s.side] = true;
+    });
+    const r = attempt(gs);
+    if (r.v.ok) return r;
+  }
+  return null;
+}
+
+function popcount(m: number): number {
+  let n = 0;
+  for (; m; m &= m - 1) n++;
+  return n;
 }
 
 const HEADING_LINE = /^(\s*)(=+)(?=\s|$)/;
@@ -716,10 +792,17 @@ const TERM_LINE = /^\s*\/\s/;
  * raw block, a figure or a display equation, and never moves a label (unless
  * a heading only changes level). Returns the reason, or null.
  */
-function lineRefusal(ctx: Ctx, lines: Array<{ from: number; to: number }>, keepsLabels: (l: { from: number; to: number }) => boolean): string | null {
+function lineRefusal(
+  ctx: Ctx,
+  lines: Array<{ from: number; to: number }>,
+  keepsLabels: (l: { from: number; to: number }) => boolean,
+  wholeBlocks = false,
+): string | null {
   for (const l of lines) {
     if (ctx.codeLines.some(([a, b]) => l.from <= b && a <= l.to)) return "the line holds a code statement";
-    if (ctx.blocks.some((b) => b.kind === "x" && b.from <= l.to && l.from <= b.to)) return "the line is part of a raw block, figure or equation";
+    // With wholeBlocks, a block that lies within the line is fine (D-058: `- $ x $` is an item holding it).
+    const partOf = (b: Block) => b.kind === "x" && b.from <= l.to && l.from <= b.to && !(wholeBlocks && l.from <= b.from && b.to <= l.to);
+    if (ctx.blocks.some(partOf)) return "the line is part of a raw block, figure or equation";
     if (ctx.brackets.some((p) => l.from <= p && p < l.to)) return "the line holds a content block's bracket";
     if (!keepsLabels(l) && ctx.labels.some((x) => l.from <= x.from && x.to <= l.to)) return "the line holds a label";
   }
@@ -773,9 +856,9 @@ export function toggleList(state: EditorState, marker: "-" | "+"): FormatResult 
       kinds.set(l.number, listKind);
     }
   } else {
-    // D-051(c): a list on a heading or term line nests a block in an item.
-    if (targets.some((l) => HEADING_LINE.test(l.text) || TERM_LINE.test(l.text))) return refusal("the line is a heading");
-    const why = lineRefusal(ctx, targets, () => false);
+    // D-058(c): a list on a heading or term line prefixes the marker, as
+    // typst.app does: `- = Title` is a list item holding the heading.
+    const why = lineRefusal(ctx, targets, () => false, true);
     if (why) return refusal(why);
     const escaped = marker.replace(/[-+]/g, "\\$&");
     const removeRe = new RegExp(`^\\s*${escaped}(?:\\s|$)`);
@@ -783,8 +866,11 @@ export function toggleList(state: EditorState, marker: "-" | "+"): FormatResult 
       for (const l of targets) {
         const indent = /^\s*/.exec(l.text)![0].length;
         const hasSpace = /\s/.test(l.text.charAt(indent + 1));
-        changes.push({ from: l.from + indent, to: l.from + indent + (hasSpace ? 2 : 1), insert: "" });
-        kinds.set(l.number, { type: "plain" });
+        const cut = indent + (hasSpace ? 2 : 1);
+        changes.push({ from: l.from + indent, to: l.from + cut, insert: "" });
+        // D-058(c) undone: `- = Title` off leaves the heading.
+        const h = HEADING_LINE.exec(l.text.slice(cut));
+        kinds.set(l.number, h ? { type: "heading", level: h[2]!.length } : { type: "plain" });
       }
     } else {
       for (const l of targets) {

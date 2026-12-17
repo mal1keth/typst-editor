@@ -82,8 +82,9 @@ describe("D-057: unknown calls are inline; box and footnote content is its own s
   ];
 
   for (const [name, fn, refused, safe, result] of scenarios) {
-    it(`${name}: refuses the join, accepts it with a blank line`, () => {
-      expect(docAfter(fn, refused)).toBe(REFUSED);
+    // D-058(b): the join is no longer refused; the command inserts the blank line itself.
+    it(`${name}: a join gets a blank line, as the safe document has`, () => {
+      expect(docAfter(fn, refused)).toBe(result);
       expect(docAfter(fn, safe)).toBe(result);
     });
   }
@@ -94,9 +95,10 @@ describe("D-057: unknown calls are inline; box and footnote content is its own s
   });
 
   it("raw, math.equation and quote without block: true are inline", () => {
-    expect(docAfter(normal, '= Ti‸tle\n#raw("x") more')).toBe(REFUSED);
-    expect(docAfter(normal, "= Ti‸tle\n#math.equation[x] more")).toBe(REFUSED);
-    expect(docAfter(normal, "= Ti‸tle\n#quote[x] more")).toBe(REFUSED);
+    // D-058(b): the join gets a blank line rather than a refusal.
+    expect(docAfter(normal, '= Ti‸tle\n#raw("x") more')).toBe('Title\n\n#raw("x") more');
+    expect(docAfter(normal, "= Ti‸tle\n#math.equation[x] more")).toBe("Title\n\n#math.equation[x] more");
+    expect(docAfter(normal, "= Ti‸tle\n#quote[x] more")).toBe("Title\n\n#quote[x] more");
     expect(docAfter(normal, "= Ti‸tle\n#quote(block: true)[x]")).toBe("Title\n#quote(block: true)[x]");
   });
 
