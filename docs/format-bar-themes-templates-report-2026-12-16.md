@@ -233,6 +233,98 @@ It also found that the fuzz test couldn't see any of these.
 - **PR #7 (the Yjs editor binding):** still open. When it merges, `main` gets merged here, and "one undo
   per click" is re-checked with `Y.UndoManager`.
 
+## Fourth and fifth reviews (2026-12-17)
+
+Fourth review (`8bd6558`):
+- **I-5:** a content block that holds blocks (`#[…]` or a content argument) is a block container (D-053).
+- **I-6 and N-8:** the quote and show-rule refusals are gone from the product. The oracle normalises smart
+  quotes and follows `#show A: B` chains instead (D-054).
+- **N-1:** the validator parses only the affected top-level blocks (D-055, D-056). Decisions are identical on
+  5,678 candidates, and the validator's time per click on a 550,000-character document fell from about
+  218 ms to 2.9 ms.
+- `origin/main` (PRs #8 and #10) merged in.
+
+Fifth review (`f735301`):
+- **I-7 (D-057):** only known block-level functions close a paragraph. Every other call is inline, including
+  `#lorem`, `#footnote`, user functions and method chains such as `#datetime(…).display()`. The content of
+  `#box[…]` and `#footnote[…]` is its own scope, so text outside never joins the blocks inside.
+  - A known-answer test against the compiler pins the block list (`formatValidate.blockfuncs.test.ts`).
+    `path` was dropped: in Typst 0.15.1 it is the file-path type and renders inline.
+  - The nine scenarios from the review are unit tests and all refuse. Each has a safe variant that is
+    accepted.
+  - One more rule was needed: a block that only encloses the target line, with everything inside it in an
+    inner block, no longer counts as a target. Without it, bullet off on `- a` inside `#box[\n- a\n]` was
+    accepted.
+- **Oracle first:** the render fuzz now writes lines starting with `#lorem(5)`, `#footnote[…]`, a `#let`
+  user function, `#box[#rect(…)]`, `#box[\n- a\n]` and `#datetime(…).display()` next to headings and list
+  items. Before the fix, 106 of 5,000 cases failed (103 paragraph joins); after it, none. The oracle now
+  skips the footnote section, doesn't read a footnote marker as superscript, and accepts HTML export's
+  "ignored" warning for shapes.
+- **Empty wrapper:** the new lines also found that bold or strike with the cursor touching `_e_` inserted
+  an empty `#strong[]` or `#strike[]`. A cursor at the outer edge of emphasis now targets the word just
+  inside, so `x ‸_e_ y` with bold gives `x _*e*_ y`. This covers every wrap command and has 34 unit tests.
+- **Main merged:** PR #7 (Yjs binding), #9 (page cache), #11 (self-hosted wasm) and #13 (click-to-jump).
+  - `EditorPanel` uses main's `editorExtensions()` and `bindEditor`. The format keymap is added at
+    `Prec.high` in the panel when the editor is editable, and the toolbar dispatches through the bound view.
+  - CodeMirror `history()` is not used; undo is `Y.UndoManager`.
+  - `PreviewPanel` keeps click-to-jump and this branch's frame.
+- **One click, one undo step:** `formatUndo.test.ts` builds a bound editor the way the app does and runs
+  ten cases: bold on a selection (two insert points), bold on a cursor, unbold, italic, colour, heading,
+  list over three lines, maths, reference and ⌘B. Each runs twice, with and without a pause after typing.
+  - It checks that the edit reaches `Y.Text`, that the undo stack grows by one, that one undo restores the
+    document as it was before the click, and that redo brings the click back.
+  - The commands already tag each dispatch `isolateHistory: "full"`, which the binding turns into
+    `stopCapturing()`. Removing that tag, or splitting a click into two transactions, fails the test.
+  - The toolbar and the keymap now share `applyFormat` (`formatRun.ts`), so the test runs the click path.
+
+**Checks**
+
+After the fifth-review fixes and the merge of `origin/main` (PRs #7, #9, #11, #13), at `f735301`:
+- **Web:**
+  - 625/625 tests in 18 files, plus 19/19 `node --test`;
+  - render fuzz: 0 of 5,000 fail at the default seed (I-1, I-2, I-3 and I-5 all 0);
+  - sliced and whole validators: 0 differences on 5,666 candidates; validator 2.7 ms per click on a
+    550,000-character document (230 ms whole), a whole bold click 84 ms;
+  - refusal rate 47.8% over all cases, 11.8% on plain prose, 6.7% for double-clicked words on the realistic
+    report; heading and list commands never refuse plain prose;
+  - type-check passes; lint passes with 0 errors and the 2 react-hooks warnings that were already there;
+    build passes.
+- **Server:** type-check passes; 526/526 tests.
+- **Templates:** `check.sh` passes on Typst 0.15.1; Typst 0.14.2 isn't installed on this machine, and no
+  template has changed since `8bd6558`, where it passed; `check-web.mjs` reports all 23 templates ok.
+- **Wasm (PR #10):** build-guards and pin tests 19/19; `smoke.mjs` OK.
+- **Second fuzz seed (20261218):** 2 of 5,000 fail; both are listed under follow-ups.
+- **Not re-checked by hand** in the browser after this merge; the undo and Yjs behaviour is covered by
+  `formatUndo.test.ts`.
+
+After the fourth-review fixes, at `8bd6558`:
+- **Web:** 397/397 tests in 7 files, plus 4/4 `node --test`; render fuzz 0 of 5,000; type-check, lint
+  (0 errors) and build pass.
+- **Server:** 491/491 tests.
+- **Templates:** `check.sh` passes on 0.15.1 and 0.14.2; `check-web.mjs` reports all 23 ok.
+
+**Follow-ups** (the Minors still open after the fifth review, and edge cases):
+- N-2: a second refusal within 3 s isn't announced to screen readers.
+- N-3: unwrap doesn't check the structure inside the wrapper.
+- N-4: a word containing ZWNJ or ZWJ is only partly formatted.
+- N-5: the compile test still drops layout errors in documents that contain an equation.
+- N-6 (M-9): the `aria-describedby` hint covers only the first sentence.
+- N-7: a selection across two blocks refuses every inline command (by design, D-048(a)).
+- N-9, the rest: content inside block functions (`#figure[…]`, `#align[…]`) is still opaque.
+- N-10: numbered list on an explicitly numbered item renumbers it.
+- N-11: triple-click or Shift+End on a `/ Term:` line refuses.
+- N-12: regex show rules aren't protected.
+- N-13: remaining gaps in the render oracle and test setup.
+- N-14: toggleRaw and maths accept quote selections that change the rendered quotes; the oracle can't see it.
+- N-15: container keys are ordinals and content-block brackets count as text, so some refusals are false.
+- N-16: D-053(b) refuses everything after any content block that holds a syntax error.
+- N-17: `#set par` and `#set align` inside an inline-only `#[…]` start paragraphs in Typst; the model keeps one.
+- D-057: shadowed names (`#let figure = …`), show rules that turn an inline element into a block, and user
+  functions that return blocks are judged by name.
+- D-056: drop `formatCommands`' own whole-document parse for its command context.
+- Fuzz seed 20261218: heading on a line holding only `#footnote[…]` (the oracle's numbering strip expects a
+  space after the number), and raw on a list item inside `#box[…]` (fails before this round too).
+
 ## How the work was done
 
 The run used planner-worker-swarm:

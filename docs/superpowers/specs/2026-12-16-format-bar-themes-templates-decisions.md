@@ -1389,3 +1389,12 @@ Decision:
   element into a block (`#show box: block`), and user functions that return blocks are treated by name.
   Treating a block as inline only refuses more, so these are listed rather than fixed.
 Applies to: Z-01, Z-02
+Amended after Z-02:
+- `path` is off the block list. In Typst 0.15.1 it is the file-path type, and `A #path("i.svg") B`
+  renders in one paragraph; the known-answer test pins it as inline.
+- A block that only encloses a line command's target line, with every enclosed position in an inner block,
+  is not a target. Without this, bullet off on `- a` inside `#box[\n- a\n]` was accepted.
+- A box or footnote call counts towards the `/k` scope counter only when an argument holds blocks, which
+  keeps the sliced and whole-document validators identical.
+- Z-01's oracle changes: the footnote section is skipped, a footnote marker isn't a user "sup", and HTML
+  export's "ignored" warning for shapes is allowed.
