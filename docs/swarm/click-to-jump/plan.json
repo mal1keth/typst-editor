@@ -8,7 +8,8 @@
     "wasm/typst-ts-compiler/test/",
     "apps/web/src/components/Editor/jumpReplacement.test.ts",
     "apps/web/src/components/Editor/applyJump.test.ts",
-    "apps/web/src/lib/openVerifier.test.ts"
+    "apps/web/src/lib/openVerifier.test.ts",
+    "apps/web/src/lib/openVerifier.integration.test.ts"
   ],
   "leaves": [
     {
@@ -758,6 +759,28 @@
       ],
       "acceptance": "pnpm --filter @typst-editor/web type-check && pnpm --filter @typst-editor/web lint && pnpm --filter @typst-editor/web test && bash $HEAVY pnpm --filter @typst-editor/web build",
       "spec": "SEE specs/V-2.md"
+    },
+    {
+      "id": "V-3",
+      "title": "Integration checks: stale compiled text, typing, saves",
+      "kind": "check",
+      "tier": "std",
+      "risk": "normal",
+      "owns": [
+        "apps/web/src/lib/openVerifier.integration.test.ts"
+      ],
+      "reads": [
+        "apps/web/src/lib/collaboration/editor-binding.test.ts"
+      ],
+      "decisions": [
+        "D-039",
+        "D-040"
+      ],
+      "depends_on": [
+        "V-2"
+      ],
+      "acceptance": "bite per spec; web type-check && lint",
+      "spec": "SEE specs/V-3.md"
     }
   ]
 }

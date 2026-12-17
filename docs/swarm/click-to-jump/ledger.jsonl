@@ -51,3 +51,4 @@
 {"leaf": "F-1", "attempt": 1, "model": "sonnet", "status": "done", "tokens": 26670, "wave": 3, "note": "jumpReplacement tests 13 -> 21; L2 and K1 failed before the change"}
 {"verify": "after F-1, browser (Aside, local fixture shaped like the production project, 48 pages)", "by": "planner", "result": "pass", "cases": "cross-file median 51 -> 36 ms (0 latency), 453 -> 234 ms (200 ms emulated); same-file 8 -> 7 ms; m3: untouched view stays, wheel before sync not undone (600 ms emulated)"}
 {"checks": "fix/jump-sync-rescroll", "result": "type-check 0, lint 0 (2 existing warnings), vitest 154/154 in 10 files, node 19/19, build 0"}
+{"leaf": "V-1", "attempt": 1, "model": "sonnet", "status": "done", "tokens": 24282, "wave": 4, "note": "15 tests; bite: a 2 fail, b 9 fail, c 2 fail; cherry-picked onto ab26a0c"}

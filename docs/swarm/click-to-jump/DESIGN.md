@@ -866,3 +866,20 @@ over newer server text. So HTTP saves of a file opened this way are held until i
      `sourceJump.reapply(path)`.
 5. Unchanged: same-file jumps; files opened from the tree, tabs or history (they still fetch first).
 Applies to: V-1, V-2
+
+## D-040: Sessions with no HTTP save trust the compiled text; integration checks for stale text
+Decision:
+1. `openVerifier.ts` also exports `export function instantOpenMode(session: { readOnly: boolean;
+   shareToken?: string | null; templateSlug?: string | null }): "verify" | "trust"`: "trust" when
+   `readOnly`, `shareToken` or `templateSlug` is truthy, else "verify". Those sessions never save over
+   HTTP (EditorLayout's save timer requires `!readOnly && !shareToken`; templates are never saved), so
+   nothing could be held and nothing waits on a check.
+2. EditorLayout `handleOpenFile(path, compiledText)`: `openFileInstant(path, compiledText)`, then
+   `verifier.openUnverified(path, compiledText)` in "verify" mode, `verifier.openVerified(path)` in
+   "trust" mode. Stale compiled text in a trust session is corrected by its collaboration's first sync
+   (share links and read-only viewers are collaborative); template text is static.
+3. Required evidence (review of D-039): integration tests with the real `bindEditor` and a Yjs-backed
+   source show that compiled text older than the server's is corrected by the first sync or the GET
+   check, that typing on it is never lost (merged, or offered as unmerged edits / held content), and that
+   no HTTP save ever writes typing made on the stale text.
+Applies to: V-3, V-4
