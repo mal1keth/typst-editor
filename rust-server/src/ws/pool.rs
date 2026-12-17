@@ -20,8 +20,9 @@ pub struct PoolConfig {
 pub enum ApplyOutcome {
     Applied { pending: bool, structs: u64, apply_ms: f64, job_ms: f64 },
     Error { job_ms: f64 },
-    /// The process holds no mirror of this document: reload it.
-    Missing,
+    /// The process holds no mirror of this document: reload it. `charge_to` is the identity whose
+    /// job killed the process that held the mirror; None after a drop or before any load.
+    Missing { charge_to: Option<Arc<str>> },
     Killed { job_ms: f64 },
     Busy { job_ms: f64 },
 }
@@ -49,8 +50,8 @@ impl ApplyPool {
         LoadOutcome::Failed("apply pool not implemented".to_owned())
     }
 
-    pub async fn apply(&self, _doc: u64, _update: Arc<[u8]>) -> ApplyOutcome {
-        ApplyOutcome::Missing
+    pub async fn apply(&self, _doc: u64, _identity: Option<Arc<str>>, _update: Arc<[u8]>) -> ApplyOutcome {
+        ApplyOutcome::Missing { charge_to: None }
     }
 
     pub async fn drop_doc(&self, _doc: u64) {}
