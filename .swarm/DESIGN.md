@@ -604,3 +604,26 @@ Each "PROPOSED D-0xx" in §6 of the plan is **accepted as recommended**:
    listed as an intentional difference.
 6. **Cut-over rule:** two running servers never serve one volume's live documents. Step 2 runs Rust on
    a copy of the volume. At the switch, Node stops (and flushes) before Rust starts on the real volume.
+
+## D-059: The WebSocket port is a translation, not a new design (owner's direction, 2026-12-17)
+Each wave-B leaf **ports existing code, function by function**, and names its source by file and function:
+- **Protocol and persistence (plan §1-2)** come from the Node server on main: `apps/server/src/ws/yjs-server.ts`,
+  `yjs-route.ts`, `authorize.ts` and the functions they call. That covers the handshake, lineage, based restores,
+  save acks, 1013/1008 limits, persistence and debounce timings, and close codes.
+- **Protections (plan §3)** come from the Phase C code on the local branch `perf/phase-c` @ 5508129 (worktree
+  `.claude/worktrees/perf-phase-c`), not only from its handover doc: `apps/server/src/ws/validate*`,
+  `apply-cost.ts`, `apply-budget.ts`, `authorize.ts` (minter identity), the log redaction and the
+  history-diff bounds. `delete-drops-doc` comes from `fix/delete-drops-doc` @ 70f304b.
+- **Their tests are translated too**, into Rust unit tests or parity tests: `ws-cost.test.ts`,
+  `ws-budget.test.ts`, `ws-reconnect.test.ts`, `apply-cost.test.ts` and the rest. They encode edge cases
+  that the attack passes already found.
+- **Redesigned, and only these:**
+  - mechanisms that exist only in Node: worker_threads mirrors (replaced by D-048's process mirror), the
+    integrate guard on Yjs internals, and the main-thread re-apply;
+  - cost numbers that depend on Yjs internals, which are recalibrated for yrs.
+
+  Where Rust's structure (actor threads) forces a difference, the observable behaviour stays identical,
+  and the leaf says so. The plan's §8 lists every source to translate and every redesigned part.
+This refines D-052. Phase C's estimator terms are translated wherever yrs exposes the inputs, through
+D-053's `inspect` (extended if needed). A term is dropped only when it measures a Yjs internal that yrs
+doesn't have, and the leaf says so.
