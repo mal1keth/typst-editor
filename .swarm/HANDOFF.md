@@ -70,7 +70,7 @@ Send the SHA to the coordinating session.
 Check with `git branch --list 'swarm/R-WS-*'` and `git worktree list`. A `+` in the branch list means a
 worktree is checked out.
 - **WS-08b, the document actor** (D-061): branch `swarm/R-WS-08b-a1`. WS-04 is merged (D-062).
-- **HD-1, the history-diff CPU bound** (D-057, translated from Phase C's history.ts): branch `swarm/R-HD-1-a1`.
+- **HD-1, the history-diff CPU bound** (D-057, D-063: jsdiff up to a 256 KiB middle, Phase C's single hunk above): attempt 2, branch `swarm/R-HD-1-a2`.
 - **WS-08a, the socket layer** (route, authorize, presence, Collab API; D-061): branch `swarm/R-WS-08a-a1`.
 
 If a worker is gone (its session ended), see what its branch holds. Commit any WIP in its worktree, then start a
