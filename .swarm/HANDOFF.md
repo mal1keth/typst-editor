@@ -76,6 +76,7 @@ Send the SHA to the coordinating session.
   - WS-13: calibration (C1-C7, `rust-server/docs/ws-limits.md`). Its conflicts are resolved by D-068 (honest work first; deadline 2 s);
   - F-D067: SQLite synchronous=NORMAL (D-067);
   - CI-2: a history entry and its file rows commit atomically (a torn read on Linux fsync);
+  - EST-1: the estimator for the chunked block list, the fourth yrs patch (split offset), the deadline at 600 ms (D-082, re-checked: C7 needs at least 585 ms), and the debug kill hook (D-091);
   - WS-11b: mirror and ceilings wired into the actor; apply-process tests; D-066.2's close order;
   - WS-SOCK: socket tests for validation, cost and budgets (D-066);
   - F-N9b: the CRLF WebSocket-save row asserts per target (D-065);
@@ -85,7 +86,6 @@ Send the SHA to the coordinating session.
   - WS-09: the validation/ownership/cost core. D-064: deleteSplits is accepted with the patched yrs; that unit test goes into WS-09's socket follow-up.
 
 ## In flight (workers launched from the integration branch)
-**Known red on the tip until EST-1 merges:** 3 apply-process.test.ts kill tests time out (mergePairs is too fast since the chunked-list patch). EST-1's D-091 delay hook fixes them.
 **Parallel sessions started by the coordinating session (they don't edit `rust-server/src/ws`; this session integrates):**
 - "rust-ws-review" (`local_0830d00c-6881-4f71-993c-85ea8eb844d7`): a read-only multi-lens review of `origin/feat/rust-server`. Its real findings arrive through the coordinating session; fix them as leaves.
 - "yrs-replace-all" (`local_0cde4672-cb64-42eb-b815-58140b10623d`): a second vendored yrs patch for honest replace-all, touching only `rust-server/vendor/**`, the bench and docs, on its own branch. Merge it when it's sent; re-tightening the deadline is this session's call, recorded as a decision.
@@ -95,12 +95,11 @@ Check with `git branch --list 'swarm/R-WS-*'` and `git worktree list`. A `+` in 
 worktree is checked out.
 - **Review fixes (BLOCKING, before WS-14 and any cut-over).** Plan: `rust-server/docs/ws-review-fixes-plan.md`; decisions D-071 to D-080. Waves: 0 = RF-00 (seams, merged); 1 = RF-01 frame gate, RF-02 socket layer, RF-03 actor (all merged; D-081: the joiner's own presence list is exempt from the send rule); 2 = RF-04, RF-05, RF-06 (all merged). **Review fixes complete.** D-076 is AMENDED: a recovery file, never an unguarded live write. All briefs are in `.swarm/briefs/RF-0*.md`. After each wave, run all of test/ws/ on Rust. WS-14 is paused (WIP 93615fc on `swarm/R-WS-14-a1`); it restarts after wave 2, with `.github/workflows/ci.yml` and `tests/parity/src/server.ts` added to its owns (plan §4).
 - **yrs chunked block list** (from session yrs-replace-all, branch `yrs/replace-all-batch-inserts` @ 11ad9eb) is merged on **`swarm/merge-yrs` @ 804d6f8**, built in a temporary worktree (`$TMPDIR/merge-yrs`) because a verification was running here. Merge `swarm/merge-yrs` into the integration branch once that verification finishes; `.swarm/` there is identical to 604edee.
-- **EST-1 attempt 2** (D-082 and D-091): merge the fourth yrs patch (`yrs/split-str-offset` @ 790cbed), drop `bytes_scanned`, scale the string term by log2 for any cut order, add a debug-only `YJS_TEST_APPLY_DELAY_MS` kill hook in worker.rs, re-check the 600 ms deadline (tighten only). Branch `swarm/R-EST-1-a2`. EST-1 owns cost.rs, the limits.rs constants, ws-limits.md, crdt-bench, config.rs (the deadline default), worker.rs (the hook), the D-064 validation row and the apply-process kill tests until it merges.
 - The review-fix tip 604edee is verified green (Rust 867/867). PR #12 head **7736dc1** (review fixes, no yrs or EST-1) is **pushed**; Linux CI and the re-review (session local_0830d00c) are running on it.
 - **Review round 2** (re-verification of 7736dc1: notes folder `ws-review-fixes-7736dc1.md` and `ws-review-repro-7736dc1.patch`). Plan: `rust-server/docs/ws-review-fixes-plan-2.md`; decisions D-083 to D-090 (D-086 replaces D-077; D-087 replaces D-081). Waves:
   - 0: RF2-00, seams (merged);
   - 1: RF2-01 frame floor (merged; N0 fixed, the RSS gap went from 531 MB to 47 MB), RF2-03 actor and real pool (**running**), RF2-04 shutdown recovery (merged; N2 fixed);
-  - 2: RF2-02 identities (**running**), RF2-05 presence (next free slot), RF2-06 env vars (after EST-1 merges).
+  - 2: RF2-02 identities (**running**), RF2-05 presence (**running**), RF2-06 env vars (next free slot; EST-1 is merged).
   The briefs are `.swarm/briefs/RF2-*.md`. Then WS-14 (attempt 3), then a candidate head for CI and re-review.
 - CI-1 and CI-2 are validated on Linux by sending fast-forward candidate commits on `feat/rust-server` to the coordinating session. It pushes them to PR #12 (ci.yml runs only on pull_request and on pushes to main) and reports the Linux parity job (~7 min). Don't set up a local VM.
 
