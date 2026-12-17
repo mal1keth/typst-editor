@@ -903,3 +903,16 @@ Also amended as the plan states: D-074 (strikes keyed per D-086), D-078.1 and D-
 **Follow-up, not now:** a per-identity socket cap (M8) goes in the cut-over doc.
 
 **D-083..D-090 approved as recorded (coordinating session), judgement calls included.** Added ask: the cut-over doc's operator section says exactly how to find and restore a recovery file (a one-line command) and how the owner learns that one exists (WS-14 attempt 3).
+
+## D-091: The fourth yrs patch (split offset) and what it changes for EST-1
+The `yrs/split-str-offset` @ 790cbed patch (`yrs-split-offset.patch`, applied after the other three): `Item::split_off`
+and `trim` pass the UTF-16 length, so an ASCII cut is O(1) and a non-ASCII walk starts from the nearer end.
+A last-to-first replace-all at 10k goes from 6.4 s to 10.3 ms; descendingOriginSplits(50k) from 3.3 s to 27 ms.
+**Decisions (EST-1 attempt 2):**
+1. EST-1's `bytes_scanned` term is dropped. The string term Σ min(left, right) already bounds walk plus copy
+   (within about 2×).
+2. Each block's string term is scaled by ceil(log2(cuts + 1)), so bisecting cut orders stay bounded. This is
+   checked against a fixture.
+3. The kill tests use a test-only apply delay, `YJS_TEST_APPLY_DELAY_MS`, read by the worker only under
+   `cfg(debug_assertions)`, instead of a slow real shape. The kill machinery stays covered deterministically.
+4. D-082's 600 ms is re-checked on the merged result and may tighten, never loosen. The result is recorded.
