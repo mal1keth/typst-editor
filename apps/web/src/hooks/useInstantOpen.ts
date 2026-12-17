@@ -16,6 +16,8 @@ export function useInstantOpen(opts: {
 }): {
   locked: boolean;
   lockedLong: boolean;
+  notice: boolean;
+  noteLockedInput(): void;
   openInstant(path: string, compiledText: string): void;
   isVerified(path: string): boolean;
   forget(path: string): void;
@@ -83,6 +85,17 @@ export function useInstantOpen(opts: {
     return () => clearTimeout(t);
   }, [locked]);
 
+  const [inputTried, setInputTried] = useState(false);
+  const lockedRef = useRef(locked);
+  lockedRef.current = locked;
+  useEffect(() => {
+    if (!locked) setInputTried(false);
+  }, [locked]);
+  const noteLockedInput = useCallback(() => {
+    if (lockedRef.current) setInputTried(true);
+  }, []);
+  const notice = locked && (lockedLong || inputTried);
+
   const openInstant = useCallback(
     (path: string, compiledText: string) => {
       const cur = optsRef.current;
@@ -106,5 +119,5 @@ export function useInstantOpen(opts: {
     bump();
   }, [verifier, bump]);
 
-  return { locked, lockedLong, openInstant, isVerified, forget, clear };
+  return { locked, lockedLong, notice, noteLockedInput, openInstant, isVerified, forget, clear };
 }
