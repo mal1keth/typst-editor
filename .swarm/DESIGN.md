@@ -565,3 +565,42 @@ patch (YP-1 §4: SplittableString gets a live-start offset; a split copies the s
 as `rust-server/vendor/yrs-split-smaller-side.patch` for upstreaming. yrs's own tests must pass with the
 patch (same pass set as pristine). When upstream ships the fix, drop the vendor dir and the patch entry.
 Nothing is published without Adi's go-ahead.
+
+## D-048..D-057: WebSocket port (wave B), decided by the planner on 2026-12-17
+The plan is `rust-server/docs/ws-port-plan.md` (subplanner draft, accepted with the answers in D-058).
+Each "PROPOSED D-0xx" in §6 of the plan is **accepted as recommended**:
+- **D-048** The authoritative document lives in the server's actor thread. A killable worker process
+  (`--collab-worker`) holds a lockstep mirror and must apply each frame within the deadline before main
+  does. A kill reloads the mirror lazily from main, with no journal.
+- **D-049** Each v2 frame is reduced to what the server lacks before validation, cost and apply.
+- **D-050** Client-id ownership is enforced in v2 now: keyed by the raw sid, 8 claims per session, the
+  oldest evicted.
+- **D-051** The v2 refusal table of §3.5: reset to a new lineage at most once per 10 s per document key,
+  otherwise 1013 for the sender. The reason texts are as written.
+- **D-052** Cost terms are counts, bytes moved (D-046.1) and covered blocks; the apply deadline bounds
+  YATA scans and merges. This amends D-046.2: #14's whole estimator is not ported.
+- **D-053** D-047's vendored yrs patch is extended with read-only `yrs::inspect` and `clear_pending`,
+  as a separate patch file `rust-server/vendor/yrs-inspect.patch`. NOTICE.md lists both patches.
+- **D-054** Live text and HTTP writes as §2.6 describes. Live text is the document's text while it is
+  dirty, otherwise the disk copy. files-all, download and copy flush first. Delete drops the document.
+  PUT, POST and pull keep Node's rule that the document wins.
+- **D-055** Test hooks `YJS_RESTORE_WINDOW_MS` and `YJS_SYNC_BUFFER_BYTES` in both servers (amends
+  D-004). These are test seams, not features, so the Node freeze allows them.
+- **D-056** The unpinned differences of §6 are accepted.
+- **D-057** Bounding the history diff's CPU is a separate fix leaf after wave B. D-028 stays for middles
+  up to 256 KiB.
+
+## D-058: Answers to the WebSocket plan's open questions (§7)
+1. **v2 now.** v3 is not on main, and Phase C stopped in Node (C-D051), so the port speaks today's v2. A
+   later protocol is a separate decision, made by the owner when it comes up. D-039 ("wait for v3") is
+   superseded, and the cut-over doc is updated.
+2. **Live text ships now** in Rust, as an intentional difference. Node is frozen, so PR #17 is not awaited.
+3. **HTTP writes to a live document keep "the document wins"** (Node's rule). Routing them through the
+   document could erase another tab's unsaved edits.
+4. **Sizing defaults:** `YJS_APPLY_WORKERS` 0 = auto (min(2, cores - 1), at least 1) and
+   `YJS_MEMORY_BUDGET_MB` 1024. Both are configurable. The cut-over doc gets a step to set them for the
+   VPS, using its cores and memory as measured there.
+5. **delete-drops-doc stays Rust-only**, because Node is frozen. Its test runs against Rust only and is
+   listed as an intentional difference.
+6. **Cut-over rule:** two running servers never serve one volume's live documents. Step 2 runs Rust on
+   a copy of the volume. At the switch, Node stops (and flushes) before Rust starts on the real volume.
