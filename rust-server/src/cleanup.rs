@@ -65,6 +65,9 @@ async fn delete_stale_guests_with(
             Ok(None) => {}
             Ok(Some(project_ids)) => {
                 state.storage.remove_project_dirs(&project_ids);
+                for id in &project_ids {
+                    state.collab.discard(id, None).await;
+                }
                 deleted += 1;
             }
             Err(e) => tracing::error!("Cleanup: could not delete idle guest {id}: {e}"),

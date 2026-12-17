@@ -3784,6 +3784,132 @@
    ],
    "acceptance": "bash .swarm/cargo.sh both && bash .swarm/cargo.sh clippy --all-targets -- -D warnings && cd tests/parity && PARITY_TARGET=rust PARITY_MAX_WORKERS=2 pnpm exec vitest run test/ws/ && PARITY_TARGET=node pnpm exec vitest run test/ws/shutdown.test.ts && PARITY_TARGET=rust PARITY_MAX_WORKERS=2 pnpm exec vitest run",
    "spec": "See .swarm/specs/WS-08c.md"
+  },
+  {
+   "id": "WS-10",
+   "title": "Budgets (core; socket tests follow WS-08c)",
+   "kind": "build",
+   "tier": "std",
+   "risk": "normal",
+   "owns": [
+    "rust-server/src/ws/budget.rs"
+   ],
+   "reads": [
+    "rust-server/docs/ws-port-plan.md \u00a73.3, \u00a75.2 WS-10, \u00a78.1 WS-10, \u00a78.3 C4, \u00a78.4 K2/K3",
+    "rust-server/src/ws/{budget,limits,types}.rs",
+    "perf/phase-c: apps/server/src/ws/apply-budget.ts and ws-budget.test.ts"
+   ],
+   "decisions": [
+    "D-059",
+    "D-060",
+    "D-051",
+    "D-062"
+   ],
+   "depends_on": [
+    "WS-01b"
+   ],
+   "acceptance": "bash .swarm/cargo.sh both && bash .swarm/cargo.sh clippy --all-targets -- -D warnings",
+   "spec": "See .swarm/specs/WS-10.md"
+  },
+  {
+   "id": "WS-11",
+   "title": "Mirror, kills, reset, ceilings (core; socket tests follow WS-08c)",
+   "kind": "build",
+   "tier": "opus",
+   "risk": "high",
+   "owns": [
+    "rust-server/src/ws/mirror.rs",
+    "rust-server/src/ws/ceilings.rs"
+   ],
+   "reads": [
+    "rust-server/docs/ws-port-plan.md \u00a72.5, \u00a73.4, \u00a73.5, \u00a75.2 WS-11, \u00a78.1 WS-11, \u00a78.2 (R1-R3), \u00a78.3 C5/C6",
+    "rust-server/src/ws/{mirror,ceilings,pool,budget,limits,types}.rs",
+    "rust-server/src/ws/doc.rs and doc/ (how the actor calls mirror.prove, ensure_loaded and the ceiling checks; read only)",
+    "D-062 (pool semantics)",
+    "perf/phase-c: the apply-pool/mirror and size/memory sources \u00a78.1 cites"
+   ],
+   "decisions": [
+    "D-048",
+    "D-051",
+    "D-062",
+    "D-059",
+    "D-060",
+    "D-058"
+   ],
+   "depends_on": [
+    "WS-04",
+    "WS-08b"
+   ],
+   "acceptance": "bash .swarm/cargo.sh both && bash .swarm/cargo.sh clippy --all-targets -- -D warnings",
+   "spec": "See .swarm/specs/WS-11.md"
+  },
+  {
+   "id": "WS-12",
+   "title": "Live text, delete-drops-doc, log redaction, push flush order",
+   "kind": "build",
+   "tier": "std",
+   "risk": "normal",
+   "owns": [
+    "rust-server/src/routes/{projects,project_read,share,templates,github}.rs (only the call sites \u00a72.6/\u00a78.1 name)",
+    "rust-server/src/templates/mod.rs",
+    "rust-server/src/claim.rs",
+    "rust-server/src/cleanup.rs",
+    "rust-server/src/http/logging.rs",
+    "tests/parity/test/ws/live-text.test.ts (new)"
+   ],
+   "reads": [
+    "rust-server/docs/ws-port-plan.md \u00a72.6, \u00a75.2 WS-12, \u00a78.1 WS-12, \u00a78.4 K5",
+    "rust-server/src/ws/mod.rs (the Collab API: live_text, flush_project, flush_locked, discard; do not edit)",
+    "apps/server/src/routes/*.ts and lib/*.ts call sites of flushProjectDocs / getLiveText / dropDoc (Node v2)",
+    "fix/delete-drops-doc @ 70f304b (git show 70f304b:<path>)",
+    "perf/phase-c's log redaction (APP:22-23)"
+   ],
+   "decisions": [
+    "D-054",
+    "D-058",
+    "D-059",
+    "D-060",
+    "D-043"
+   ],
+   "depends_on": [
+    "WS-08a"
+   ],
+   "acceptance": "bash .swarm/cargo.sh both && bash .swarm/cargo.sh clippy --all-targets -- -D warnings && cd tests/parity && PARITY_TARGET=rust pnpm exec vitest run test/projects/ test/share/ test/templates/ test/guests/ test/github/ && PARITY_TARGET=node pnpm exec vitest run test/ws/live-text.test.ts",
+   "spec": "See .swarm/specs/WS-12.md"
+  },
+  {
+   "id": "N9-1",
+   "title": "Line endings (N9), translated from fix/n9-line-endings",
+   "kind": "build",
+   "tier": "opus",
+   "risk": "normal",
+   "owns": [
+    "rust-server/src/line_endings.rs (new) and its lib.rs `mod` line",
+    "the Rust push-repair module (new, next to the GitHub sync code)",
+    "rust-server/src/history/ (the record path only)",
+    "rust-server/src/routes/projects.rs (the PUT path only)",
+    "the Rust GitHub push route (github_sync_routes.rs or wherever run_push lives; the push path only)",
+    "rust-server/src/ws/persist.rs (the eol hook only)",
+    "tests/parity/test/github/line-endings.test.ts (from 6f293d1)"
+   ],
+   "reads": [
+    "`git diff $(git merge-base d9c8aed origin/main) d9c8aed -- apps/server/src` (the Node change to translate, ~150 lines over history.ts, line-endings.ts, push-line-endings.ts, github.ts, projects.ts, yjs-server.ts)",
+    "`git show d9c8aed:docs/line-endings-2026-12-17.md` and `git show d9c8aed:docs/swarm/line-endings/DESIGN.md` (D-901..D-909)",
+    "`git show 6f293d1:tests/parity/test/github/line-endings.test.ts`",
+    "the Rust counterparts of those Node files"
+   ],
+   "decisions": [
+    "D-065",
+    "D-059",
+    "D-054",
+    "D-043"
+   ],
+   "depends_on": [
+    "WS-05",
+    "WS-12"
+   ],
+   "acceptance": "bash .swarm/cargo.sh both && bash .swarm/cargo.sh clippy --all-targets -- -D warnings && cd tests/parity && PARITY_TARGET=rust pnpm exec vitest run test/github/ test/projects/ test/history/ && PARITY_TARGET=node pnpm exec vitest run test/github/line-endings.test.ts",
+   "spec": "See .swarm/specs/N9-1.md"
   }
  ]
 }

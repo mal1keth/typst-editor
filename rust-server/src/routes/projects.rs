@@ -380,7 +380,10 @@ async fn delete_project(
         })
         .await?;
     let st = state.storage.clone();
+    let dropped = id.clone();
     blocking(move || st.delete_project_dir(&id)).await?;
+    // The directory is gone: no open document may save it back (§2.6).
+    state.collab.discard(&dropped, None).await;
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -392,7 +395,7 @@ async fn files_all(
     let s = require_auth(&state, &headers).await?;
     require_project_access(&state, &s, &id, Permission::Read).await?;
     let st = state.clone();
-    Ok(Json(blocking(move || all_files_body(&st, &id)).await?))
+    Ok(Json(all_files_body(&st, &id).await?))
 }
 
 async fn get_file(
@@ -405,7 +408,7 @@ async fn get_file(
     require_project_access(&state, &s, &id, Permission::Read).await?;
     let tail = raw_tail(&uri, &id, "files").to_owned();
     let st = state.clone();
-    tokio::task::spawn_blocking(move || file_response(&st, &id, &tail)).await.map_err(AppError::internal)
+    Ok(file_response(&st, &id, &tail).await)
 }
 
 /// Record a history entry; a failure is logged and ignored (Node: best effort).
@@ -458,7 +461,11 @@ async fn put_file(
         }
     }
     let (st, i, p) = (state.storage.clone(), id.clone(), file_path.clone());
-    let old = blocking(move || st.read_text(&i, &p)).await?;
+    // The open document's text if it is dirty (§2.6), else the disk copy.
+    let old = match state.collab.live_text(&id, &file_path).await {
+        Some(text) => Some(text),
+        None => blocking(move || st.read_text(&i, &p)).await?,
+    };
     let Some(Value::String(content)) = content else {
         return Err(AppError::internal("TypeError: content is not a string"));
     };
@@ -571,6 +578,8 @@ async fn delete_file(
     require_project_access(&state, &s, &id, Permission::Write).await?;
     let file_path = file_path_from(&uri, &id, "files")?;
     let _guard = state.project_locks.lock(&id).await;
+    // Save unsaved edits first so history gets the final text (§2.6).
+    state.collab.flush_locked(&_guard, &id, Some(&file_path)).await;
     // A folder is removed recursively (D-009 K2-BUG-2); Node answers 500 reading it as text.
     let (st, i, p) = (state.storage.clone(), id.clone(), file_path.clone());
     let (is_dir, old) = blocking(move || {
@@ -583,6 +592,8 @@ async fn delete_file(
     .await?;
     let (st, i, p) = (state.storage.clone(), id.clone(), file_path.clone());
     blocking(move || st.delete(&i, &p).map(|_| ())).await?;
+    // Drop the open documents without saving, so no save writes the file back (§2.6).
+    state.collab.discard(&id, Some(&file_path)).await;
     state.thumbnails.notify_project_changed(&id);
     if !is_dir {
         let change = FileChange {
@@ -622,6 +633,7 @@ async fn download(
     let s = require_auth(&state, &headers).await?;
     require_project_access(&state, &s, &id, Permission::Read).await?;
     let file_path = file_path_from(&uri, &id, "download")?;
+    state.collab.flush_project(&id).await;
     let (st, i, p) = (state.storage.clone(), id, file_path.clone());
     let Some(bytes) = blocking(move || st.read_bytes(&i, &p)).await? else {
         return Err(AppError::json(StatusCode::NOT_FOUND, "File not found"));

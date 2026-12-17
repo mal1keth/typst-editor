@@ -65,31 +65,36 @@ Send the SHA to the coordinating session.
   - WS-06 and WS-07: 226 WS parity tests, all green on Node v2;
   - WS-04: the killable apply pool (D-062);
   - WS-15: Phase C's builders in crdt-bench `shapes.ts`;
-  - WS-08a: the socket layer. Its `ActorSpawn` seam in mod.rs answers 1013 until WS-08c wires the actor.
+  - WS-08a: the socket layer;
+  - WS-08b: the document actor (`doc::start`, `DocRegistry`);
+  - HD-1: the history-diff CPU bound (D-057/D-063);
+  - WS-10: the budgets core (unit tests; socket tests after WS-08c);
+  - WS-12: live text, delete-drops-doc, log redaction (live-text.test.ts not yet run on Rust);
+  - WS-11: the mirror/kills/ceilings core (actor wiring = WS-11b, spec in `.swarm/specs/WS-11b.md`);
+  - WS-09: the validation/ownership/cost core. D-064: deleteSplits is accepted with the patched yrs; that unit test goes into WS-09's socket follow-up.
 
 ## In flight (workers launched from the integration branch)
+**Known red test on the integration tip:** `ws::doc::tests::a_reset_gives_every_socket_a_new_lineage`. It is WS-08b's test, written against the old validate stub; WS-08c was told to merge the tip and fix it.
 Check with `git branch --list 'swarm/R-WS-*'` and `git worktree list`. A `+` in the branch list means a
 worktree is checked out.
-- **WS-08b, the document actor** (D-061): branch `swarm/R-WS-08b-a1`. WS-04 is merged (D-062).
-- **WS-09, the validation/ownership/cost core:** branch `swarm/R-WS-09-a1`. It has unit tests only; the socket tests come after WS-08c.
-- **HD-1, the history-diff CPU bound** (D-057, D-063: jsdiff up to a 256 KiB middle, Phase C's single hunk above): attempt 2, branch `swarm/R-HD-1-a2`.
+- **WS-08c, integration:** branch `swarm/R-WS-08c-a1`. It wires 08a to 08b, mounts `/ws/yjs`, and must get the 226 WS parity tests green on Rust.
+
+- **N9-1, line endings (wave C, D-065):** branch `swarm/R-N9-1-a1`. Running in parallel with B's tail, since its files don't overlap WS-08c's.
 
 If a worker is gone (its session ended), see what its branch holds. Commit any WIP in its worktree, then start a
 fresh worker on that branch. Never resume a worker by message (FIELD_GUIDE).
 
 ## Next, in order
-1. **WS-08b, the document actor:** running (see "In flight").
-2. **WS-08c, integration.** Its brief is ready (`.swarm/briefs/WS-08c.md`); start it once WS-08b is merged. Mount `/ws/yjs/...`, wire 08a to 08b, and get
-   `cd tests/parity && PARITY_TARGET=rust pnpm exec vitest run test/ws/` green, plus `shutdown.test.ts`.
+1. **WS-08c:** running (see "In flight").
+2. **After WS-08c:** the B3 leaves below.
 3. **Wave B3**, briefs to write from plan §5.2 and §8.1 with `mkbrief.py`:
-   - WS-09's socket tests, after its core lands (validation.test.ts, Rust-only);
-   - WS-10: budgets;
-   - WS-11: mirror, kills, reset, ceilings;
-   - WS-12: live text, delete-drops-doc, the `http/logging.rs` redaction, and matching Node's "github push
-     flushes docs before the token check".
+   - WS-09's socket tests (validation.test.ts, Rust-only), plus D-064's deleteSplits-accepted unit test;
+   - WS-10's socket tests, after its core lands (budget.test.ts);
+   - WS-11b: wire mirror and ceilings into the actor, plus apply-process.test.ts (`.swarm/specs/WS-11b.md`);
+   - WS-12's Rust run of live-text.test.ts, after WS-08c.
 4. **WS-13**, calibration: recalibrate every limit for yrs and write `rust-server/docs/ws-limits.md`.
 5. **WS-14**, acceptance: attack, latency and memory tests, docs, the cut-over doc and the parity inventory.
-6. **D-057:** running as HD-1 (see "In flight").
+6. **D-057:** done (HD-1).
 7. **C, N9 line endings.**
    - Parity tests: local branch `n9/parity-line-endings` @ 6f293d1 (`tests/parity/test/github/line-endings.test.ts`).
    - Node reference: `fix/n9-line-endings` @ d9c8aed (`docs/line-endings-2026-12-17.md`; D-901 to D-909).

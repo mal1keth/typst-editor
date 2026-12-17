@@ -351,9 +351,7 @@ async fn shared_project(State(state): State<AppState>, Path(token): Path<String>
 async fn shared_files_all(State(state): State<AppState>, Path(token): Path<String>) -> Result<Json<Value>, AppError> {
     let link = valid_share_link(&state.db, &token).await?.ok_or_else(invalid_share)?;
     let st = state.clone();
-    let v = tokio::task::spawn_blocking(move || all_files_body(&st, &link.project_id))
-        .await
-        .map_err(AppError::internal)??;
+    let v = all_files_body(&st, &link.project_id).await?;
     Ok(Json(v))
 }
 
@@ -371,9 +369,7 @@ async fn shared_file(
         .unwrap_or_default();
     let link = valid_share_link(&state.db, &token).await?.ok_or_else(invalid_share)?;
     let st = state.clone();
-    tokio::task::spawn_blocking(move || file_response(&st, &link.project_id, &tail))
-        .await
-        .map_err(AppError::internal)
+    Ok(file_response(&st, &link.project_id, &tail).await)
 }
 
 #[cfg(test)]
