@@ -3333,6 +3333,27 @@
    ],
    "acceptance": "bash .swarm/cargo.sh both && bash .swarm/cargo.sh clippy --all-targets -- -D warnings",
    "spec": "See .swarm/specs/YP-2b.md"
+  },
+  {
+   "id": "F-R13",
+   "title": "Template category personal (main eb408f6)",
+   "kind": "fix",
+   "tier": "std",
+   "risk": "normal",
+   "owns": [
+    "rust-server/src/templates/mod.rs",
+    "rust-server/src/html_meta.rs",
+    "tests/parity/test/serving/page-meta.test.ts",
+    "tests/parity/test/templates/"
+   ],
+   "reads": [
+    "apps/server/src/lib/templates.ts",
+    "apps/server/src/lib/html-meta.ts"
+   ],
+   "decisions": [],
+   "depends_on": [],
+   "acceptance": "bash .swarm/cargo.sh both && bash .swarm/cargo.sh clippy --all-targets -- -D warnings && cd tests/parity && PARITY_TARGET=node pnpm exec vitest run test/serving/page-meta.test.ts test/templates/ && PARITY_TARGET=rust pnpm exec vitest run test/serving/page-meta.test.ts test/templates/",
+   "spec": "See .swarm/specs/F-R13.md"
   }
  ]
 }
