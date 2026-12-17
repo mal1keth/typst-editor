@@ -403,7 +403,8 @@ async fn shutdown_flushes_and_closes_1001() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_reset_gives_every_socket_a_new_lineage() {
     let w = world();
-    let tx = spawn_doc(&w, 1, 60_000, 60_000, "");
+    // At most one new struct per frame: a frame of two text inserts is too costly (§3.5).
+    let tx = spawn_doc(&w, 1, 60_000, 60_000, "max_new_structs=1");
     let mut a = attach(&tx, 1, Some("u"), Permission::Write).await;
     let mut b = attach(&tx, 2, Some("v"), Permission::Write).await;
     let sa = a.next_of("sync").await.unwrap();
@@ -412,10 +413,14 @@ async fn a_reset_gives_every_socket_a_new_lineage() {
     ta.insert(&mut da.transact_mut(), 5, " world");
     send(&tx, &a, frame(&whole(&da), Some(1), None, None));
     b.next_of("update").await.unwrap();
-    // The root safety net: a root other than "content" (PY:920-928).
-    let (dx, _) = client(&sa, 62);
-    dx.get_or_insert_text("other").insert(&mut dx.transact_mut(), 0, "x");
-    send(&tx, &a, frame(&whole(&dx), Some(2), None, None));
+    // A frame that changes only the text but is refused as too costly: the first refusal in the
+    // reset window resets the document (§3.5, PY:540-552).
+    {
+        let mut txn = da.transact_mut();
+        ta.insert(&mut txn, 0, "x");
+        ta.insert(&mut txn, 12, "y");
+    }
+    send(&tx, &a, frame(&whole(&da), Some(2), None, None));
     let reset = Err((1013, proto::DOC_RESET.to_owned()));
     assert_eq!(a.next_of("never").await, reset);
     assert_eq!(b.next_of("never").await, reset);
