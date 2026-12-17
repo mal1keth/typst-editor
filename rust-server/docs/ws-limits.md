@@ -1,0 +1,240 @@
+# WebSocket limits for yrs (WS-13: plan §3.6, C1-C7)
+
+Every number of `rust-server/src/ws/limits.rs` that depends on the CRDT (plan §8.2 R4), measured on
+yrs. Each section gives the constant, its value, how it was measured, and its margin. Where a rule of
+§3.6 has no value that satisfies it, the value is **left as it was** and the conflict is reported
+(C-D044). Those are marked **unresolved**: the planner decides.
+
+## Machine, build and method
+
+- Apple M1 Pro, 8 cores, 16 GiB, macOS 26.2. Release build (`cargo build --release`) of
+  `examples/crdt_bench` and the server, with the vendored yrs 0.28.2 plus D-047's split patch and the
+  inspect patch.
+- Every process ran under `bash .swarm/heavy.sh` (one heavy job on the machine at a time), started by
+  `apps/server/scripts/crdt-bench/run.ts --calib`:
+  ```
+  node --import tsx scripts/crdt-bench/fixtures.ts "$FIX" && node --import tsx scripts/crdt-bench/fixtures.ts "$FIX" --calib
+  bash .swarm/heavy.sh bash -c 'cd apps/server && node --import tsx scripts/crdt-bench/run.ts --fix "$FIX" --calib'
+  ```
+  It runs 3 rounds, each round running every scenario once in a fresh process, so a change of load
+  spreads over all scenarios. It samples the 1-minute load average before each process. Every time
+  below is the median of the 3 processes.
+- Two complete runs. **Run 1:** load 1.47-2.97 (median 1.91) during C1, and 1.47-1.65 during the
+  holds. **Run 2:** another job was finishing when it started, so load was 26.3 for the first few C1
+  processes, then fell to 1.8-3.8 (median 3.67), and was 2.1-2.5 during the holds. The two runs agree
+  within 5% on every row that sets a number (for example, wideDelete(3M) took 196 ms and 205 ms,
+  rightNullEarlyOrigin 4,819 ms and 4,841 ms, replace-all 9,000 200 ms and 205 ms). Where they
+  differ, the worse value is used.
+- **Slowdown assumption (planner, from CI on PR #12).** CI's Linux runners and the production VPS
+  are 2-4× slower than this machine, so honest work is checked at **4× its time here**. Attacks need
+  no such factor: they are bounded by the 250 ms deadline and the kill, and a slower machine costs
+  the attacker more, not us.
+
+### What `crdt_bench` measures (new modes)
+
+- `estimate <dir>` (C1). The doc is loaded from `base.bin` and the prelude is applied. Then, for each
+  measured frame, the server's own code runs against main, through the library API with no shim:
+  `scan::scan_update_v1`, then `scan::reduce` with the delete ranges known so far, then
+  `cost::estimate`, which returns the `CostReport` with no caps. After that the **reduced** update is
+  applied and timed, as the actor applies it: decode, `apply_update` and commit in one write
+  transaction, as `crdt_bench`'s other modes do.
+- `keystroke <dir>` (C6). A tab holding the V2_MAX document types 201 keystrokes, captured in Yjs at
+  random places (seed 99, client 77777, as Phase C's `keystrokeCost`). After each one it sends its
+  **whole state** as a v2 text frame `{"type":"update","data":[…]}`. Each frame is timed through
+  `protocol::parse_client_frame`, then `validate::admit` (scan, reduce, counts, ownership, the
+  estimate) with the default limits, then the apply on a mirror doc and on main.
+- `reload <dir> <server>` (C7). An `ApplyPool` of the real worker (`typst-editor-server
+  --collab-worker`) loads the document. A 6 MB paste is killed by a 1 ms apply deadline, the pool then
+  answers `Missing`, and the mirror is loaded again (respawn and reload).
+- `hold` (C5) is unchanged: live heap (a counting allocator) and RSS after loading a document.
+- `fixtures.ts --calib` writes C1's cases: every row of Phase C's `CASES`
+  (`perf/phase-c:apps/server/scripts/measure-apply-cost.ts:584-632`), in its order, built by
+  `shapes.ts`. It also writes C3's sizes, the V2_MAX document with its keystrokes, and a document at
+  HARD. The default `generate()` and the default `run.ts` output are unchanged.
+
+## C1-C2: cost bounds (§3.2)
+
+**Fit.** Each attack row is charged to the term Phase C built it for:
+
+| Term | Attack rows |
+|---|---|
+| covered | wideDelete |
+| merge moves | mergePairs, oneRangeMerges, exactRangeMerges |
+| bytes moved | frontSplits, twoFrameDeleteSplits, inFrameDeleteSplits |
+| new ranges | deleteSplits (with the patch, its bytes moved are about 2 per range, D-064) |
+| integration steps | twoFrame, accumulated, chainInGap, rightNullEarlyOrigin |
+| new structs | deletedChain, mergeBack (yrs has no merge-backs, K1) |
+| none | descendingOriginSplits (not estimated, K1) |
+
+Each honest frame is charged to its dominant term under the attack fit. k is the worst apply ms per
+unit over the frames charged to the term. Frames under 5 ms are left out, because their time is fixed
+overhead.
+
+**Rule.** L = 125 ms / k, floored to 2 significant digits. 125 ms is half the 250 ms apply deadline,
+so a frame with two terms at their limits still applies within the deadline. Two checks follow:
+
+- §3.6: L ≥ 2 × the largest honest value. Honest means the rows Phase C requires to be accepted.
+  Phase C allows select-all delete and the D-033 batches to be refused and recovered
+  (phase-c-for-rust.md), so they are listed apart.
+- The planner's slowdown check: that honest row's apply × 4 ≤ 250 ms.
+
+`run.ts --calib` prints this table ("C1/C2 fit"). These are run 2's figures, the worse of the two runs:
+
+| Constant | Old | **New** | k (worst row) | 250 ms / k | Largest must-accept honest | 2 × honest | Its apply × 4 | Margin / verdict |
+|---|---:|---:|---|---:|---|---:|---:|---|
+| `max_covered` | 800,000 | **1,800,000** | 68.4 ns/block (wideDelete 3M; run 1 65.4) | 3.66 M | 19,557 (restore) | 39,114 | 36 ms | at L, 123 ms (2.0× under the deadline); 92× the honest maximum; select-all 330k (may refuse) 221,545 is 8× under |
+| `max_integration_steps` | 1,000,000 | **1,000,000** | 117 ns/step (rightNullEarlyOrigin 2k; chain-in-gap 59, siblings 32-63) | 2.14 M | 71,689 (undo select-all, 50k) | 143,378 | 363 ms | at L, 117 ms (2.1×); 14× the honest maximum. The undo row is slow because of bytes moved, not steps (see below) |
+| `max_bytes_moved` | 3,125,000,000 | **3,125,000,000 (unresolved)** | 30.3 ps/B (undo select-all 50k; attacks 19-20 ps) | 8.25 G | 11,737,881,369 (replace-all 9,000 on a 30k-edit doc) | 23.5 G | 822 ms | **no value fits**: the rule gives 4.1 G, but 2 × honest is 23.5 G |
+| `max_merge_moves` | 300,000,000 | **300,000,000 (unresolved)** | 0.405 ns/move (merge groups 75k; run 1 0.386) | 617 M | 273,793,477 (replace-all 9,000 on a 30k-edit doc) | 548 M | 822 ms | **no value fits**: the rule gives 3.0-3.2 × 10⁸, but 2 × honest is 5.5 × 10⁸ |
+| `max_new_structs` (Phase C, D-066.1) | 150,000 | 150,000 | 572 ns/struct (undo select-all 10k; deletedChain 186, mergeBack 316) | 437 k | 71,689 (undo 50k) | 143,378 | 363 ms | at the cap, 86 ms (2.9× under); at 4×, 343 ms, so killed rather than applied |
+| `max_new_ranges` (Phase C, D-066.1) | 250,000 | 250,000 | 542 ns/range (deleteSplits 500k) | 461 k | 9,768 (replace-all 10,000) | 19,536 | 446 ms | at the cap, 135 ms (1.85× under; above the 125 ms half); at 4×, 542 ms, so killed |
+| `LIST_ELEMENT_BYTES` (cost.rs) | 24 | 24 | – | – | – | – | – | It is a size, not a time: yrs's list element is `UnsafeCell<Block>`, which holds `Box<Item>` or a 16-byte `BlockRange` plus a tag, so 24 B. The time per byte is in k above |
+
+Check against every C1 row with these limits (counts at Phase C's caps):
+
+- Admitted rows whose apply passes 125 ms: only `descendingOriginSplits(50k)`, at 3,812 ms. It is not
+  estimated (K1, HO:48), so it is admitted and then killed by the 250 ms deadline (D-046.3).
+- `deleteSplits(100k)` (D-066.1's under-cap row) applies in 48 ms in the release build, and
+  `deleteSplits(500k)` in 271 ms (it is refused by the range count). `inFrameDeleteSplits(50k)`
+  estimates 3.0 × 10¹⁰ bytes moved, so it is over any limit above.
+- Honest rows refused at the "New" values:
+  - e. replace-all 10,000, by bytes moved (4.41 × 10⁹; apply 112 ms);
+  - replace-all 9,000 on a 30k-edit doc, by bytes moved (1.17 × 10¹⁰; apply 205 ms);
+  - select-all delete on 100k and 330k structs (may refuse), by merge moves (5.3 × 10⁸ and
+    5.8 × 10⁹; apply 124 ms and 1,283 ms).
+
+  undo select-all 50k is admitted, but its 2.99 × 10⁹ bytes moved are 96% of `max_bytes_moved`.
+
+**Unresolved (C2, the planner decides).** yrs is genuinely slow on honest replace-alls: the list
+term (24 B × the blocks after each insert) measures their time correctly, at 17-25 ps/B. Every bytes
+limit that keeps an attack frame within the deadline also refuses replace-all 10,000 (Phase C requires
+it to be accepted) and replace-all 9,000 on a 30k-edit doc. Under v2 such a refusal resets the
+document (D-051). The options are not mine to pick:
+
+- (a) Keep a safe bound (4.1 × 10⁹) and accept that large replace-alls reset the document.
+- (b) Raise the bound to 2.35 × 10¹⁰ and rely on the deadline and the kill for attack frames up to it.
+  That is the same outcome as (a) for those frames: a reset.
+- (c) Make replace-all cheaper in yrs. One way is to batch the block-list inserts, a patch like
+  D-047's.
+
+The merge moves conflict comes from the same honest row. Leaving the placeholders as they are keeps
+today's behaviour.
+
+## C3-C4: V2_MAX, SOFT, HARD (§3.4)
+
+C3 builds `fragmentedTo(N)` for N = 25k…250k and measures its v1 bytes, the length of
+`JSON.stringify(Array.from(update))` and its structs (Yjs's count):
+
+| N | structs | v1 bytes | JSON length |
+|---:|---:|---:|---:|
+| 175,000 | 175,564 | 2,083,352 | 6,811,245 |
+| **200,000** | **200,221** | 2,389,334 | **7,806,117** (≤ 8 MiB = 8,388,608) |
+| 225,000 | 226,165 | 2,711,607 | 8,854,584 (> 8 MiB) |
+
+Smaller N scale linearly, at about 39 B of JSON per struct.
+
+| Constant | Old | **New** | How | Margin |
+|---|---:|---:|---|---|
+| V2_MAX (not a constant) | – | 200,221 structs | the largest N whose whole-state JSON fits 8 MiB | between N = 200k and 225k; the 8 MiB cap itself lies at about 214k structs |
+| `soft_structs` | 750,000 | **600,663** | 3 × V2_MAX | the largest honest v2 document is ≤ ⅓ SOFT (HO:139) |
+| `hard_structs` | 1,250,000 | **1,001,105** | 5 × V2_MAX | – |
+
+Exact multiples are kept: 600,000 would put V2_MAX above ⅓ SOFT.
+
+## C5: bytes per struct and the memory budget (§3.4)
+
+`crdt_bench hold`, 3 processes per document (heap is the counting allocator's live bytes; text is
+ASCII, 1 B per char):
+
+| Document | structs | text bytes | heap | RSS | (heap − text) / structs |
+|---|---:|---:|---:|---:|---:|
+| V2_MAX | 200,221 | 327,273 | 41.1 MiB | 63.4 MiB | **213.6 B** |
+| 500k fixture | 500,017 | 823,289 | 98.1 MiB | 145.7 MiB | 204.2 B |
+| at HARD | 1,001,432 | 1,643,592 | 196.5 MiB | 285.2 MiB | 204.1 B |
+| none | 0 | 0 | 0.0 MiB | 5.8 MiB | – |
+
+| Constant | Old | **New** | How | Margin |
+|---|---:|---:|---|---|
+| `bytes_per_struct` (B_STRUCT) | 200 | **214** | the worst of the three, rounded up | heap only. RSS is 1.45-1.55× the heap: allocator slack, which `est` does not count |
+| `YJS_MEMORY_BUDGET_MB` default | 1024 | 1024 (D-058.4) | – | **rule fails, see below** |
+
+**C5 check (fails).** est = 2 × (structs × 214 + text) + the cached sync bytes (taken as the v1 size):
+
+- a document at HARD: 2 × (1,001,105 × 214 + 1,643,592) + 12,392,128 = 423.6 MiB;
+- a document at V2_MAX: 2 × (200,221 × 214 + 327,273) + 2,389,334 = 84.6 MiB.
+
+2 at HARD plus 8 at V2_MAX come to **1,524 MiB, more than 1024**. Within 1024 MiB fit 2 at HARD
+plus 2 at V2_MAX (1,016 MiB), or 1 at HARD plus 7 at V2_MAX (1,016 MiB). Holding the rule's mix
+needs a budget of about 1,525 MiB, or HARD at about 2 × V2_MAX. Both contradict a decided value
+(D-058.4's 1024; C4's 5×), so this is reported, not chosen. In RSS, the true footprint is about
+1.5× est's struct part.
+
+## C6: budgets on a keystroke (§3.3, K3: copied, checked here)
+
+`crdt_bench keystroke` on the V2_MAX document: 200,545 structs, a 2.39 MB frame and 7.82 MB of JSON
+text. Each frame costs (ms, p50 is the median of the 3 runs, p99 the worst run):
+
+| Part | Run 1 p50 / p99 | Run 2 p50 / p99 |
+|---|---:|---:|
+| parse (JSON) | 27.0 / 28.6 | 27.5 / 30.3 |
+| admit (scan, reduce, estimate) | 19.9 / 22.3 | 20.3 / 24.5 |
+| apply, mirror | 0.02 / 0.07 | 0.03 / 0.14 |
+| apply, main | 0.005 / 0.04 | 0.007 / 0.07 |
+| **total** | 47.0 / 50.5 | 47.8 / **55.6** |
+
+All 603 frames were admitted. The first frame after a load re-sends every delete range (the server
+knows none yet): 44,066 new ranges, 65,915 covered, 90 ms. That is far under every limit.
+
+| Constant (Phase C, K3) | Value | Rule (p99 55.6 ms) | Required at 1× | Required at 4× | Verdict |
+|---|---:|---|---:|---:|---|
+| `session_refill_ms` | 200 /s | ≥ 2 × 20/s × p99 | 2,226 | 8,903 | **fails** |
+| `session_capacity_ms` | 2,000 | ≥ 10 × p99 | 556 | 2,226 | fits at 1×; **fails at 4×** |
+| `identity_refill_ms` / `identity_capacity_ms` | 600 / 6,000 | 3 × session | 6,677 / 1,669 | 26,709 / 6,677 | refill **fails** |
+| `process_*` | 10,000 / 700 | – | – | – | – |
+
+The numbers stay Phase C's (K3); the conflict is reported. In v2, every keystroke frame carries the
+whole document, so its cost grows with the document: about 0.28 µs per struct, mostly the JSON parse
+and the scan. A typist at 5 frames/s on a V2_MAX document spends 278 ms/s (1,112 at 4×) against a
+200 ms/s refill. The 2,000 ms capacity runs out after about 26 s of steady typing (about 2 s at 4×),
+and then the server answers 1013 "slow down". With the copied budgets, honest typing passes the rule
+only on documents up to about 18k structs (about 4.5k at 4×). This is the K3 check the plan asked for.
+The fix (budgets that scale, a cheaper v2 parse, or v3's incremental frames) is the planner's call.
+
+## C7: deadlines (§2.5)
+
+| Constant | Old | **New** | Measurement | Verdict |
+|---|---:|---:|---|---|
+| `apply_deadline` | 250 ms | 250 ms (unresolved) | largest must-accept honest apply: 205 ms (replace-all 9,000 on 30k edits); then 112 ms (replace-all 10,000), 91 ms (undo 50k) | the rule wants ≥ 4 × 205 = 821 ms (≥ 3,286 ms at 4×) and ≤ 250 ms: **no value fits**. It would need the largest honest apply ≤ 62 ms (≤ 15.6 ms at 4×). At 4×, those three honest rows are killed by 250 ms |
+| `job_deadline` | 2 s | 2 s | kill: 10.9 ms (V2_MAX), 16 ms (HARD); the apply deadline plus the process kill | fits |
+| `load_deadline` | 30 s | 30 s | respawn and reload of a mirror: 116 ms at V2_MAX, 899 ms at HARD; a cold first load is 123 ms and 909 ms | 33× at HARD (8× at 4×) |
+
+`large_structs` (500k), `quarantine_for`, `idle_drop` and `idle_drop_pressure` have no rule in §3.6
+and are unchanged.
+
+## Not re-measured (copied, not Yjs internals; §8.2 R4)
+
+These are copied: 2³¹ and 4 clients, 8 claims, the reset window of 10 s, the slow log of 1 s, 5
+restores per 10 s, the 8 MiB message and sync buffer, `kills_to_cooldown` 2 (K2), and the budgets
+(K3, checked in C6).
+
+## Tests
+
+No test relied on a replaced placeholder. `limits.rs`'s defaults test now asserts the new
+`max_covered`, `bytes_per_struct`, `soft_structs` and `hard_structs`. `cost.rs` asserts `max_covered
+≥ 2 × 222,000`, which still holds. The parity tests that need small limits set `YJS_TEST_LIMITS` and
+are unaffected.
+
+## Re-measure on the Linux VPS before cut-over
+
+Do this as part of the sizing step of [docs/phase-r-cutover.md](../../docs/phase-r-cutover.md) ("Size
+the collaboration limits for the VPS"). On the VPS, with the release build and nothing else running:
+
+1. `node --import tsx scripts/crdt-bench/fixtures.ts $FIX && … --calib`, then `run.ts --fix $FIX
+   --calib --bin <release crdt_bench> --server-bin <release server>`.
+2. Compare the slowdown against this machine. If any k is more than 4× this file's value, the 4×
+   assumption is wrong: recompute L = 125 ms / k for `max_covered` and `max_integration_steps`.
+3. Check the count caps' time (150k structs, 250k ranges) against the 250 ms deadline.
+4. Check the C6 keystroke p99 against the session and identity buckets.
+5. Check `bytes_per_struct` and RSS / heap under glibc (macOS's allocator differs), and set
+   `YJS_MEMORY_BUDGET_MB` from the host's free memory and C5's per-document estimates.
+6. Measure the reload of a HARD mirror against `load_deadline`.

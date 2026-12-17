@@ -38,7 +38,9 @@ pub struct CostReport {
 }
 
 /// Bytes one element of a client's block list moves when a split or merge shifts it
-/// (D-046.1's list term; a placeholder until WS-13 measures it, §3.6 C1).
+/// (D-046.1's list term). yrs's list element is `UnsafeCell<Block>`, an enum of `Box<Item>` or a
+/// 16-byte `BlockRange` plus its tag: 24 bytes. WS-13 (§3.6 C1) fit the time per byte moved;
+/// see rust-server/docs/ws-limits.md.
 pub const LIST_ELEMENT_BYTES: u64 = 24;
 /// Most UTF-8 bytes per UTF-16 clock unit (D-046.1).
 pub const MAX_UTF8_PER_UNIT: u64 = 3;
