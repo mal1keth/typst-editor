@@ -70,6 +70,8 @@ Send the SHA to the coordinating session.
   - HD-1: the history-diff CPU bound (D-057/D-063);
   - WS-10: the budgets core (unit tests; socket tests after WS-08c);
   - CI-1: the slow-reader tests wait on a seq barrier (Linux socket buffers; Rust already matches Node);
+  - WS-13b: D-068 applied, plus D-069's env vars (YJS_APPLY_DEADLINE_MS, YJS_MEMORY_BUDGET_MB, YJS_V2_CHARGE);
+  - **CI green on Linux at 001b6c6** (PR #12; all jobs);
   - WS-13: calibration (C1-C7, `rust-server/docs/ws-limits.md`). Its conflicts are resolved by D-068 (honest work first; deadline 2 s);
   - F-D067: SQLite synchronous=NORMAL (D-067);
   - CI-2: a history entry and its file rows commit atomically (a torn read on Linux fsync);
@@ -89,15 +91,14 @@ Both use the same heavy lock.
 
 Check with `git branch --list 'swarm/R-WS-*'` and `git worktree list`. A `+` in the branch list means a
 worktree is checked out.
-- **WS-13b, apply D-068** (deadline 2 s, bytes and merge limits, memory 1536 MB, v2 budget charging, plus D-069's env vars YJS_APPLY_DEADLINE_MS / YJS_MEMORY_BUDGET_MB / YJS_V2_CHARGE): branch `swarm/R-WS-13b-a1`. D-068 is approved (D-069).
-- **Linux CI candidate `001b6c6`** (CI-1, CI-2, D-067, WS-11b, the socket tests) went to the coordinating session for PR #12; waiting for its result.
+- **F-D070, the process budget scales with cores:** branch `swarm/R-F-D070-a1`. WS-14 starts after it.
 - CI-1 and CI-2 are validated on Linux by sending fast-forward candidate commits on `feat/rust-server` to the coordinating session. It pushes them to PR #12 (ci.yml runs only on pull_request and on pushes to main) and reports the Linux parity job (~7 min). Don't set up a local VM.
 
 If a worker is gone (its session ended), see what its branch holds. Commit any WIP in its worktree, then start a
 fresh worker on that branch. Never resume a worker by message (FIELD_GUIDE).
 
 ## Next, in order
-1. **WS-13b and the CI result for 001b6c6:** see "In flight".
+1. **F-D070:** see "In flight".
 2. **WS-14:** its brief is ready (`.swarm/briefs/WS-14.md`, extended by D-069 with a sustained attack at 4× slowdown and the env defaults in the cut-over doc); start it after WS-13b. Then a full verification and a new PR head.
 3. **Wave B3**, briefs to write from plan §5.2 and §8.1 with `mkbrief.py`:
    - WS-09's socket tests (validation.test.ts, Rust-only), plus D-064's deleteSplits-accepted unit test;
