@@ -351,6 +351,18 @@ function inlineTarget(ctx: Ctx, doc: Text, range: SelectionRange, expandWord: bo
     if (/^\s*$/.test(doc.lineAt(range.from).text)) return "the cursor is on a blank line";
     const w = expandWord ? wordAround(doc, range.from) : null;
     if (w) ({ from, to, word } = { ...w, word: true });
+    else if (expandWord) {
+      // A cursor touching an emphasis delimiter (`‸_e_`, `_e_‸`) is next to the word just inside it:
+      // format that word, never an empty wrapper beside the emphasis.
+      for (const n of markupNodes(ctx.root, "Emph")) {
+        const edge = n.outerFrom === range.from ? n.contentFrom : n.outerTo === range.from ? n.contentTo : -1;
+        const iw = edge < 0 ? null : wordAround(doc, edge);
+        if (iw && n.contentFrom <= iw.from && iw.to <= n.contentTo) {
+          ({ from, to, word } = { ...iw, word: true });
+          break;
+        }
+      }
+    }
   } else {
     while (from < to && isSpace(text[from])) from++;
     while (to > from && isSpace(text[to - 1])) to--;
