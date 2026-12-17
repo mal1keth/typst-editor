@@ -653,3 +653,139 @@ Decision (leaf Z-2: EditorPanel):
 Not fixed (PR body): re-placement scrolls the editor back to the target even if the user has scrolled
 away in the meantime (review m3).
 Applies to: Z-1, Z-2
+
+## Round 6: review minor m3 (2026-12-17)
+
+## D-036: The sync re-placement scrolls only when the user has not scrolled, within 2000 ms
+Decision: the fallback re-placement of D-035 item 4 moves into a module,
+`apps/web/src/components/Editor/jumpReplacement.ts`, and changes as follows.
+1. API (exact):
+   ```ts
+   export const RESCROLL_WINDOW_MS = 2000;
+   export interface SyncSource { synced(): boolean; onSync(listener: () => void): () => void }
+   export interface JumpReplacementOptions {
+     view: EditorView; source: SyncSource; compiledText: string; offset: number;
+     now?: () => number;   // default Date.now
+     onEnd?: () => void;   // called exactly once, when the replacement ends for any reason
+   }
+   export interface JumpReplacement { noteScroll(): void; end(): void; readonly ended: boolean }
+   export function startJumpReplacement(opts: JumpReplacementOptions): JumpReplacement;
+   ```
+2. `startJumpReplacement` records `placedAt = now()`, subscribes `source.onSync`, and adds DOM
+   listeners that call `noteScroll()`: `wheel`, `touchmove` (both `{ passive: true }`) and
+   `pointerdown` on `view.scrollDOM`; `keydown` on `view.dom`. It never calls `onEnd` or dispatches
+   synchronously.
+3. `noteScroll()` marks that the user has scrolled: the re-placement will not scroll. It does not
+   end the replacement.
+4. `end()`: idempotent. Unsubscribes from `source`, removes the four DOM listeners, sets `ended`, then
+   calls `onEnd` (once in total).
+5. On a sync event: ignored if ended or `!source.synced()`. Otherwise, in a `queueMicrotask` (so the
+   binding's own sync transaction lands first): if ended, nothing; else `end()`; then if
+   `view.composing`, nothing (IME rule, D-033.6); else `pos = mapOffset(compiledText,
+   view.state.doc.toString(), offset)` and ONE `view.dispatch` with `selection: { anchor: pos }`,
+   `annotations: jumpAnnotation.of(true)`, and, only when the user has not scrolled AND
+   `now() - placedAt <= RESCROLL_WINDOW_MS`, `effects: [EditorView.scrollIntoView(pos, { y: "center" })]`.
+   Without the scroll, the spec has no `effects` key at all. No `setJumpLine` (unchanged).
+6. EditorPanel: `replRef` holds the `JumpReplacement`. `endReplacement` = `replRef.current?.end()`.
+   The fallback path starts it after `place(true)` with `source = textSource(collab)` and an `onEnd`
+   that, if `replRef.current` is still this replacement, sets `replRef.current = null` and resets
+   `userActivityRef` to a no-op when it is `endReplacementFn.current`. Local edits and select events
+   still end it (no selection re-placement: the user moved the cursor); a new jump or unmount ends it.
+Why: review m3. A scroll back long after the click, or after the user scrolled, typed or clicked,
+yanks the view away; the selection re-placement is still right while the user has not moved it.
+Applies to: M3-1, M3-2
+
+## Round 7: jump speed for multi-file projects (2026-12-17)
+
+Measured on localhost (fixture: main.typ + 4 included chapters of ~6 KB, 8 pages; Aside clicks; times
+after the click event): same-file jump placed in ~5 ms; cross-file jump in ~45 ms, placed only on the
+new file's first sync (file fetch done +15 ms, socket open +40 ms, sync +45 ms). With 150 ms emulated
+latency: cross-file ~340 ms (fetch +160, socket open +330, sync +338), same-file ~5 ms. Production
+RTT from here is ~200 ms (TCP 0.2 s, TLS 0.4 s), and the jump's WebSocket is a new TLS connection, so a
+cross-file jump there waits ~1 RTT (fetch) + ~3–4 RTT (socket + sync) ≈ 1 s. Compiles never delay a
+jump in practice: at most one compile is in flight (compileGuard) and a running wasm compile cannot be
+interrupted; file switches trigger no compile. So the fix is to stop waiting for the socket.
+
+## D-037: Place a jump at once; re-place on the first sync (supersedes the wait and the 2000 ms fallback)
+Decision: new module `apps/web/src/components/Editor/applyJump.ts`.
+1. API (exact):
+   ```ts
+   export interface SyncRelay {
+     /** Sync events of whichever source is attached; synced() is false while none is. */
+     readonly source: SyncSource;
+     /** Forwards `src`'s sync events until the returned detach is called. */
+     attach(src: SyncSource): () => void;
+   }
+   export function createSyncRelay(): SyncRelay;
+   export interface ApplyJumpOptions {
+     view: EditorView; offset: number; compiledText: string; focus: boolean;
+     /** Sync events of the collaboration this editor is or will be bound to; null when none is expected. */
+     source: SyncSource | null;
+     now?: () => number; onEnd?: () => void; // both passed to startJumpReplacement
+   }
+   export interface ApplyJumpResult { placed: boolean; replacement: JumpReplacement | null }
+   export function applyJump(opts: ApplyJumpOptions): ApplyJumpResult;
+   ```
+   (`SyncSource`, `JumpReplacement`, `startJumpReplacement` come from `./jumpReplacement`.)
+2. `applyJump`: if `view.composing`, nothing (no dispatch, no focus) and `{ placed: false, replacement:
+   null }` (D-033.6: the caller drops the jump). Else `pos = mapOffset(compiledText,
+   view.state.doc.toString(), offset)`; ONE dispatch `{ selection: { anchor: pos }, effects:
+   [EditorView.scrollIntoView(pos, { y: "center" }), setJumpLine.of(pos)], annotations:
+   jumpAnnotation.of(true) }`; then `view.focus()` iff `focus`. Then, iff `source !== null &&
+   !source.synced()`, `replacement = startJumpReplacement({ view, source, compiledText, offset, now,
+   onEnd })` (started after the dispatch, so D-036's 2000 ms window runs from the placement); else null.
+   Returns `{ placed: true, replacement }`.
+3. `createSyncRelay`: `source.synced()` returns the attached source's `synced()`, false when none is
+   attached; `source.onSync(l)` adds `l` to the relay's own listener set and returns its removal (works
+   whether or not a source is attached). `attach(src)` detaches any previous source, subscribes to
+   `src.onSync` (forwarding each event to a copy of the listener set), then, if `src.synced()` is
+   already true, calls the listeners once synchronously (a source that synced before it was attached
+   still triggers a waiting re-placement). The returned detach unsubscribes and makes `synced()` false;
+   calling it twice, or after another attach, does nothing to the newer attachment.
+4. EditorPanel: `const [relay] = useState(createSyncRelay);`. The binding effect attaches
+   `relay.attach(textSource(collab))` right after `bindEditor` (so the binding's own sync listener is
+   registered first) and detaches in its cleanup. The jump effect becomes: return unless view and
+   jumpTo; `replRef.current?.end()`; `applyJump({ view, offset, compiledText, focus, source:
+   collabExpected ? relay.source : null, onEnd })` with the same `onEnd`/`endThis` pattern as D-036.6
+   (store the replacement in `replRef` and set `userActivityRef.current = endThis` only when it is
+   non-null); then `onJumpApplied(seq)` in every case. Deps `[jumpTo, collabExpected, relay]`. Removed:
+   the wait for `collab`/sync, the 2000 ms timer, `arrivedRef`, `done`/`cleanup`/`cancel`, and imports
+   that become unused. Local edits and select events still end a waiting re-placement (D-036.6).
+Why: the wait for the new file's socket and sync costs ~3–4 RTT per cross-file jump in production. The
+binding applies its first sync as a minimal diff (`diffChanges`), so a placement on the fetched text
+survives an unchanged sync, and D-036 re-places it (with m3's scroll rules) when the text did change.
+Applies to: S-1, S-2
+
+Production baseline (a private 57-page project, main.typ 3.8 KB including 8 chapters of 0.2–33 KB that
+each import theorem.typ, macros.typ and diagram.typ, which import 3 @preview packages; Live mode; read-only
+Aside clicks; times from the click event): cross-file n=29, median 1426 ms (best 851, worst 2525);
+step medians: worker answer 14, file fetched 333, editor mounted 381, socket open 1047, sync = placed
+1426. Same-file n=12, median 26 ms (best 4, worst 425: one 331 ms worker answer). No compile was running
+at any of the 41 clicks and none ran during them.
+
+## D-038: Re-placement lifetime, modifier keys, and a once-per-jump guard (cold-read review of D-036/D-037)
+Decision:
+1. `jumpReplacement.ts`: `export const REPLACEMENT_LIFETIME_MS = 10_000;` A sync handled when
+   `now() - placedAt > REPLACEMENT_LIFETIME_MS` ends the replacement without any dispatch (checked in the
+   microtask, before `view.composing`). Same horizon as a pending jump's expiry (D-032.7).
+2. A `keydown` whose `key` is one of "Shift", "Control", "Alt", "Meta", "CapsLock", "Fn", "OS" does not
+   count as scrolling; any other keydown (including one with no `key`) still does (D-036.2).
+3. EditorPanel: `appliedRef = useRef<{ view: EditorView; seq: number } | null>(null)`. The jump effect
+   returns early when `appliedRef.current` has the same view and `jumpTo.seq`; otherwise it runs as in
+   D-037.4 and then sets `appliedRef.current = { view, seq: jumpTo.seq }` (also when not placed). Keyed
+   on the view too, so a remounted editor (StrictMode, reset) still applies the jump.
+4. The comment above `replRef` reads: "A jump placed before the first sync, waiting to be re-placed
+   then (D-036, D-037)."
+Applies to: F-1
+
+Local before/after (synthetic fixture shaped like that project: 8 chapters of the same sizes, the same three
+helper files and @preview packages, 48 pages; Live mode; 10 rounds each; times from the click event):
+| run | cross-file median (best–worst) | same-file median |
+|---|---|---|
+| before, localhost | 51 ms (24–127), n=14 | 8 ms, n=5 |
+| after, localhost | 36 ms (19–123), n=14; placed at editor mount | 7 ms, n=5 |
+| before, 200 ms emulated latency | 453 ms (429–489); placed on sync | 8 ms |
+| after, 200 ms emulated latency | 234 ms (220–275); placed after the fetch, socket opens ~210 ms later | 7 ms |
+Emulated latency adds one delay per request and none for TLS, so it understates the production
+"before" (1426 ms median, where the jump's socket is a new TLS connection). After the fix, production
+should land near its editor-mount median (381 ms; the file GET is the remaining cost).

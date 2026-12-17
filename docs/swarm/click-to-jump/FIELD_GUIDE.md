@@ -12,3 +12,6 @@
 - typst-ide's text hit box is [baseline − font size, baseline]; Typst's default top edge is cap-height, so the first line's baseline sits ~0.7 em below the margin.
 - Typst gives text displayed from a value (`#x`, `#c.name`) the span of that expression; only literal text/strings in markup map to themselves (D-005).
 - The built package from J-2 is at <worktree>/wasm/dist/typst-ts-web-compiler (gitignored).
+- Web tests under `import "@/test/dom"`: build DOM events with `new window.Event(...)`; jsdom rejects Node's global `Event`.
+- macOS BSD `sed -i` needs an argument; use `perl -pi -e` for in-place edits.
+- Never pipe an acceptance chain into `tail` without checking its exit code (`set -o pipefail` or `; echo exit=$?`).
