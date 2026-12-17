@@ -270,13 +270,11 @@ impl Serving {
             let (start, end) = match parse_range(range, size) {
                 Some(r) => r,
                 None => {
-                    return Some(
-                        Response::builder()
-                            .status(StatusCode::RANGE_NOT_SATISFIABLE)
-                            .header(header::CONTENT_RANGE, format!("bytes */{size}"))
-                            .body(Body::empty())
-                            .ok()?,
-                    );
+                    return Response::builder()
+                        .status(StatusCode::RANGE_NOT_SATISFIABLE)
+                        .header(header::CONTENT_RANGE, format!("bytes */{size}"))
+                        .body(Body::empty())
+                        .ok();
                 }
             };
             let len = end - start + 1;
