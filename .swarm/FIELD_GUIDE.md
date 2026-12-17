@@ -55,3 +55,4 @@
 - Linux CI has 2.5-4 MiB loopback socket buffers (macOS far less): never assume a fixed pause backs data up; use a seq/saved barrier.
 - Use UNIQUE log names (e.g. $TMPDIR/<leaf-id>-both.log): scratch dirs may be shared with sibling workers.
 - `cargo.sh test --lib ws::` needs the server binary for mirror:: tests: run `bash .swarm/cargo.sh build` first.
+- `cargo.sh both <args>` passes args to build too: run `cargo.sh build` then `cargo.sh test --lib ws::x` separately.
