@@ -688,3 +688,16 @@ on main. **Decision (option b):**
 
 A timed-out diff, possible only on pathological inputs, may differ from Node, which has no timeout. That is
 an unpinned intentional difference. Phase C's small-middle trim is not translated.
+
+## D-064: With the patched yrs, deleteSplits is cheap and must be ACCEPTED (corrects WS-09's brief)
+WS-09's brief said `deleteSplits(500k)` must exceed its limit through the string term. That was wrong. With
+D-047's patch, ascending cuts copy only the 1-char left side, so D-046.1's patched string term gives
+bytes_moved ≈ 1,000,000 for 500k ranges. That is linear and about 3,000× under `max_bytes_moved`, matching
+the measured 278 ms. The required tests:
+- `deleteSplits(500k)` is under every limit, with bytes_moved within a small constant of the cut count;
+  over a socket, it is accepted and applied within the deadline;
+- `inFrameDeleteSplits(50k)` stays over the limit through the list term;
+- an honest typing frame is far under every limit.
+
+The D-046 "deleteSplits bound" is met by the patch and the patched string formula. The unpatched formula
+(Σ (B − c)) is not used.
