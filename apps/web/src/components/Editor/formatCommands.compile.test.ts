@@ -192,7 +192,7 @@ const cases: Case[] = [
   { name: "math, $(a)$‹ and ›$(b)$ is refused", input: "$(a)$‹ and ›$(b)$", cmd: math, expect: "refused" },
   { name: "bold, 2*‸*3 removes the empty strong", input: "2*‸*3", cmd: bold, expect: "compiles", inputWarns: true },
   { name: "math, $a$‸$b$ inserts an empty equation", input: "$a$‸$b$", cmd: math, expect: "compiles" },
-  { name: "bold, foo ‹*b›ar* baz is refused", input: "foo ‹*b›ar* baz", cmd: bold, expect: "refused" },
+  { name: "bold, foo ‹*b›ar* baz is a no-op: the union is the wrapper (D-058(e))", input: "foo ‹*b›ar* baz", cmd: bold, expect: "null" },
   { name: "bold, _b‸ar_", input: "_b‸ar_", cmd: bold, expect: "compiles" },
   { name: "bold, two paragraphs (D-048(a))", input: "‹one two\n\nthree four›", cmd: bold, expect: "refused" },
   { name: "italic, two paragraphs (D-048(a))", input: "‹one two\n\nthree four›", cmd: italic, expect: "refused" },
@@ -295,7 +295,7 @@ const cases: Case[] = [
 
   // D-044: real failures from the first fuzz run.
   { name: "subscript keeps the ; after a word", input: "= नमस्ते‸snake_case_word;", cmd: subscript, expect: "either" },
-  { name: "italic in an @ref is refused", input: FIGURE + "see @bo‸x here", cmd: italic, expect: "refused" },
+  { name: "italic in an @ref takes the whole reference (D-058(f))", input: FIGURE + "see @bo‸x here", cmd: italic, expect: "compiles" },
   {
     name: "insertReference over part of #emph[e]; is refused",
     input: FIGURE + "a #em‹ph[e];› b",

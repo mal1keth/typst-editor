@@ -514,13 +514,13 @@ describe("D-030 robustness", () => {
     expect(findLabels("= परिचय <परिचय>")).toEqual(["परिचय"]);
   });
 
-  it("(b) bold on a selection with inner markers wraps instead of unwrapping", () => {
-    expect(run(bold, "‹*Note:* see the *appendix*›")).toBe("#strong[‹*Note:* see the *appendix*›];");
+  it("(b) bold on a selection with inner markers merges them into one wrapper (D-058(e))", () => {
+    expect(run(bold, "‹*Note:* see the *appendix*›")).toBe("*‹Note: see the appendix›*");
   });
 
-  it("(b) strike on a selection of two strike/link calls wraps", () => {
+  it("(b) strike on a selection of a strike call and a link merges into one strike (D-058(e))", () => {
     expect(docAfter(strike, '‹#strike[old] price #link("x")[here]›')).toBe(
-      '#strike[#strike[old] price #link("x")[here]]',
+      '#strike[old price #link("x")[here]]',
     );
   });
 
@@ -637,13 +637,13 @@ describe("D-033 wrapping never produces broken markup", () => {
     expect(run((s) => toggleMarkup(s, "`", "`"), "‹a\n\nb›")).toBe(REFUSED);
   });
 
-  it("(c) bold uses #strong[ ] when the selection contains *", () => {
-    expect(run(bold, "‹a *b* c›")).toBe("#strong[‹a *b* c›];");
-    expect(run(bold, "‹*Note:* see the *appendix*›")).toBe("#strong[‹*Note:* see the *appendix*›];");
+  it("(c) bold merges the strong spans inside the selection (D-058(e))", () => {
+    expect(run(bold, "‹a *b* c›")).toBe("*‹a b c›*");
+    expect(run(bold, "‹*Note:* see the *appendix*›")).toBe("*‹Note: see the appendix›*");
   });
 
-  it("(c) italic uses #emph[ ] when the selection contains a free _", () => {
-    expect(run(italic, "‹a _b_ c›")).toBe("#emph[‹a _b_ c›];");
+  it("(c) italic merges the emph spans inside the selection (D-058(e))", () => {
+    expect(run(italic, "‹a _b_ c›")).toBe("_‹a b c›_");
   });
 
   it("(c) a selection across a blank line is refused (D-048(a): two blocks)", () => {
@@ -703,8 +703,8 @@ describe("D-033 wrapping never produces broken markup", () => {
     expect(run(bold, "my_‹var›_name")).toBe(REFUSED);
   });
 
-  it("examples: foo ‹*b›ar* baz with bold is refused", () => {
-    expect(run(bold, "foo ‹*b›ar* baz")).toBe(REFUSED);
+  it("examples: foo ‹*b›ar* baz with bold changes nothing: the union is the wrapper itself (D-058(e))", () => {
+    expect(run(bold, "foo ‹*b›ar* baz")).toBe(null);
   });
 
   it("examples: _b‸ar_ with bold gives _*b‸ar*_", () => {
@@ -933,8 +933,8 @@ describe("D-044 stricter validation (from the first fuzz run)", () => {
     expect(out).toBe("= #sub[नमस्तेsnake_case_word];;");
   });
 
-  it("(a) italic with the cursor in an @ref is refused", () => {
-    expect(run(italic, "see @bo‸x here")).toBe(REFUSED);
+  it("(a) italic with the cursor in an @ref takes the whole reference (D-058(f))", () => {
+    expect(docAfter(italic, "see @bo‸x here")).toBe("see #emph[@box]; here");
   });
 
   it("(a) insertReference over part of #emph[e]; is refused (fuzz #234)", () => {
@@ -1257,7 +1257,7 @@ describe("D-048(c) validateEdit: block structure", () => {
   });
 });
 
-describe("Z-04: a cursor next to emphasis markup never gets an empty wrapper", () => {
+describe("D-058(g) (replaces Z-04): a cursor next to emphasis markup gets an empty wrapper", () => {
   const cmds: [string, FormatFn][] = [
     ["bold", bold],
     ["strike", strike],
@@ -1272,20 +1272,19 @@ describe("Z-04: a cursor next to emphasis markup never gets an empty wrapper", (
   const docs = ["x ‸_e_ y", "x _e_‸ y", "x ‸_some cat_ y", "x _some cat_‸ y"];
   for (const [name, fn] of cmds) {
     for (const d of docs) {
-      it(`${name} on ${JSON.stringify(d)} wraps the emphasis or refuses`, () => {
+      it(`${name} on ${JSON.stringify(d)} leaves the emphasis whole: an empty wrapper beside it, or a refusal`, () => {
         const out = docAfter(fn, d);
         if (out === null || out === REFUSED) return;
-        expect(out).not.toMatch(/#\w+\[\];?|\*\*|``/);
         expect(out).toMatch(/_.*(some|e).*_/);
+        expect(collectErrors(parseTypst(out))).toEqual([]);
       });
     }
   }
 
-  it("bold and strike format the word just inside the emphasis, from either side", () => {
-    expect(docAfter(bold, "x ‸_e_ y")).toBe("x _*e*_ y");
-    expect(docAfter(bold, "x _e_‸ y")).toBe("x _*e*_ y");
-    expect(docAfter(strike, "x _e_‸ y")).toBe("x _#strike[e]_ y");
-    expect(docAfter(bold, "x ‸_some cat_ y")).toBe("x _*some* cat_ y");
-    expect(docAfter(bold, "x _some cat_‸ y")).toBe("x _some *cat*_ y");
+  it("bold and strike put an empty wrapper beside the emphasis, cursor inside", () => {
+    expect(run(bold, "x ‸_e_ y")).toBe("x #strong[‸]_e_ y");
+    expect(run(bold, "x _e_‸ y")).toBe("x _e_#strong[‸] y");
+    expect(run(strike, "x _e_‸ y")).toBe("x _e_#strike[‸] y");
+    expect(run(bold, "x ‸_some cat_ y")).toBe("x #strong[‸]_some cat_ y");
   });
 });
