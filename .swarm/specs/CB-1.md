@@ -50,3 +50,12 @@ Read `.swarm/specs/CB-shared.md` first: it is the contract. Everything goes unde
 apps/server) generates the fixtures and prints the table with the Yjs column filled (the yrs
 column may be empty: CB-2 builds in parallel), lint passes, and the tsc command is clean.
 Report the table and the generated frame sizes in acceptance_tail.
+
+## Attack scenarios (planner, confirmed by the perf session)
+Headline: "merge pairs, one fresh frame of 150k items" `mergePairs(150_000)` (the ~1.45 MB fresh frame;
+builder emits ~1.33 MB) and "merge groups 75k + tail 150k, then one delete range"
+`oneRangeMerges(75_000, 150_000)` (small delete after setup frames). Context:
+"wide delete: one range over 3M unmergeable items" `wideDelete(3_000_000)`,
+"merge-back of split pieces, m=150k" `mergeBack(150_000)`, "in-frame delete splits N=50k (one frame)"
+`inFrameDeleteSplits(50_000)`, "delete splits 500k ranges" `deleteSplits(500_000)`,
+"wide delete: one range over 500k unmergeable items" `wideDelete(500_000)`.
