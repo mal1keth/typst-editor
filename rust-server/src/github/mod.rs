@@ -1,6 +1,7 @@
 //! GitHub REST client that sends what Octokit sends (D-029) and reports errors like
 //! @octokit/request. No retries, no throttling.
 
+pub mod push_line_endings;
 pub mod sync;
 
 use percent_encoding::{utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};

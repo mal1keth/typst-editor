@@ -17,6 +17,7 @@ use crate::error::AppError;
 use crate::guests::{guest_at_project_limit, GUEST_PROJECT_LIMIT, guest_limit_error, guest_write_limit_error};
 use crate::history::{record_edit, DiffType, EditSource, FileChange, RecordEdit};
 use crate::http::json::{field, js_trim, opt_str, truthy, JsonBody};
+use crate::line_endings::{apply_eol, detect_eol};
 use crate::routes::project_read::{all_files_body, file_response, project_with_files};
 use crate::security::content_disposition::content_disposition;
 use crate::security::paths::{decode_path_tail, resolve_project_path};
@@ -449,10 +450,15 @@ async fn put_file(
     let file_path = file_path_from(&uri, &id, "files")?;
     let _guard = state.project_locks.lock(&id).await;
     let content = field(&body, "content")?;
+    let (st, i, p) = (state.storage.clone(), id.clone(), file_path.clone());
+    let disk = blocking(move || st.read_text(&i, &p)).await?;
+    // N9 (D-903, D-909): a string body keeps the line endings of the file it replaces, i.e. the
+    // disk copy's style (the live text below is always "\n").
+    let eol = detect_eol(disk.as_deref().unwrap_or(""));
     if s.is_guest {
         let bytes = match content {
             None | Some(Value::Null) => 0,
-            Some(Value::String(c)) => c.len() as u64,
+            Some(Value::String(c)) => apply_eol(c, eol).len() as u64,
             Some(_) => return Err(AppError::internal("TypeError: content is not a string")),
         };
         let (st, i, p) = (state.storage.clone(), id.clone(), file_path.clone());
@@ -460,16 +466,15 @@ async fn put_file(
             return Err(e);
         }
     }
-    let (st, i, p) = (state.storage.clone(), id.clone(), file_path.clone());
     // The open document's text if it is dirty (§2.6), else the disk copy.
     let old = match state.collab.live_text(&id, &file_path).await {
         Some(text) => Some(text),
-        None => blocking(move || st.read_text(&i, &p)).await?,
+        None => disk,
     };
     let Some(Value::String(content)) = content else {
         return Err(AppError::internal("TypeError: content is not a string"));
     };
-    let content = content.clone();
+    let content = apply_eol(content, eol).into_owned();
     let (st, i, p, c) = (state.storage.clone(), id.clone(), file_path.clone(), content.clone());
     blocking(move || st.write_file(&i, &p, c.as_bytes())).await?;
     state.thumbnails.notify_project_changed(&id);
