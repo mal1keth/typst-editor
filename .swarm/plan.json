@@ -4198,35 +4198,6 @@
    "spec": "See .swarm/specs/RF-02.md"
   },
   {
-   "id": "RF-03",
-   "title": "WS review fixes: actor (I1 actor side, I5, I6 save side, I9 connect sync, M1, M2, I12c relief)",
-   "kind": "fix",
-   "tier": "opus",
-   "risk": "high",
-   "owns": [
-    "exactly the Owns list of RF-03 in rust-server/docs/ws-review-fixes-plan.md \u00a72"
-   ],
-   "reads": [
-    "rust-server/docs/ws-review-fixes-plan.md (\u00a71 findings, \u00a72 your section, \u00a73)",
-    "the review report and repro patch (paths in the spec)",
-    "the files your section owns"
-   ],
-   "decisions": [
-    "D-071 to D-080",
-    "D-059",
-    "D-062",
-    "D-066",
-    "D-068",
-    "D-069",
-    "D-070"
-   ],
-   "depends_on": [
-    "RF-00"
-   ],
-   "acceptance": "bash .swarm/cargo.sh test --lib ws:: && bash .swarm/cargo.sh clippy --all-targets -- -D warnings && bash .swarm/cargo.sh build && cd tests/parity && PARITY_TARGET=rust PARITY_MAX_WORKERS=2 pnpm exec vitest run test/ws/",
-   "spec": "See .swarm/specs/RF-03.md"
-  },
-  {
    "id": "RF-04",
    "title": "WS review fixes: I3 cost strikes (D-074), I7 history during save, M3 actor side, HARD tests",
    "kind": "fix",
@@ -4258,37 +4229,6 @@
    "spec": "See .swarm/specs/RF-04.md"
   },
   {
-   "id": "RF-05",
-   "title": "WS review fixes: I8 link identity, I11 revoke closes sockets, M2 relieve, I6 flush_all, I1 end to end",
-   "kind": "fix",
-   "tier": "std",
-   "risk": "high",
-   "owns": [
-    "exactly the Owns list of RF-05 in rust-server/docs/ws-review-fixes-plan.md \u00a72"
-   ],
-   "reads": [
-    "rust-server/docs/ws-review-fixes-plan.md (\u00a71 findings, \u00a72 your section, \u00a73)",
-    "the review report and repro patch (paths in the spec)",
-    "the files your section owns"
-   ],
-   "decisions": [
-    "D-071 to D-080",
-    "D-059",
-    "D-062",
-    "D-066",
-    "D-068",
-    "D-069",
-    "D-070"
-   ],
-   "depends_on": [
-    "RF-01",
-    "RF-02",
-    "RF-03"
-   ],
-   "acceptance": "bash .swarm/cargo.sh test --lib ws:: && bash .swarm/cargo.sh clippy --all-targets -- -D warnings && bash .swarm/cargo.sh build && cd tests/parity && PARITY_TARGET=rust PARITY_MAX_WORKERS=2 pnpm exec vitest run test/ws/ test/share/",
-   "spec": "See .swarm/specs/RF-05.md"
-  },
-  {
    "id": "RF-06",
    "title": "WS review fixes: I12b delete-drops-doc tests that can fail, I12d two docs in one apply process, M4, awareness parity row",
    "kind": "fix",
@@ -4318,6 +4258,69 @@
    ],
    "acceptance": "bash .swarm/cargo.sh test --lib ws:: && bash .swarm/cargo.sh clippy --all-targets -- -D warnings && bash .swarm/cargo.sh build && cd tests/parity && PARITY_TARGET=rust PARITY_MAX_WORKERS=2 pnpm exec vitest run test/ws/",
    "spec": "See .swarm/specs/RF-06.md"
+  },
+  {
+   "id": "RF-03",
+   "title": "WS review fixes: actor (I1 actor side, I5, I6 save side, I9 connect sync, M1, M2, I12c relief)",
+   "kind": "fix",
+   "tier": "opus",
+   "risk": "high",
+   "owns": [
+    "exactly the Owns list of RF-03 in rust-server/docs/ws-review-fixes-plan.md \u00a72"
+   ],
+   "reads": [
+    "rust-server/docs/ws-review-fixes-plan.md (\u00a71 findings, \u00a72 your section, \u00a73)",
+    "the review report and repro patch (paths in the spec)",
+    "the files your section owns"
+   ],
+   "decisions": [
+    "D-071 to D-080",
+    "D-059",
+    "D-062",
+    "D-066",
+    "D-068",
+    "D-069",
+    "D-070",
+    "D-076 amended"
+   ],
+   "depends_on": [
+    "RF-00"
+   ],
+   "acceptance": "bash .swarm/cargo.sh test --lib ws:: && bash .swarm/cargo.sh clippy --all-targets -- -D warnings && bash .swarm/cargo.sh build && cd tests/parity && PARITY_TARGET=rust PARITY_MAX_WORKERS=2 pnpm exec vitest run test/ws/",
+   "spec": "See .swarm/specs/RF-03.md"
+  },
+  {
+   "id": "RF-05",
+   "title": "WS review fixes: I8 link identity, I11 revoke closes sockets, M2 relieve, I6 flush_all, I1 end to end",
+   "kind": "fix",
+   "tier": "std",
+   "risk": "high",
+   "owns": [
+    "exactly the Owns list of RF-05 in rust-server/docs/ws-review-fixes-plan.md \u00a72",
+    "rust-server/src/state.rs (only a startup scan of DATA_DIR/recovery/ that logs each recovery file, D-076 amended)"
+   ],
+   "reads": [
+    "rust-server/docs/ws-review-fixes-plan.md (\u00a71 findings, \u00a72 your section, \u00a73)",
+    "the review report and repro patch (paths in the spec)",
+    "the files your section owns"
+   ],
+   "decisions": [
+    "D-071 to D-080",
+    "D-059",
+    "D-062",
+    "D-066",
+    "D-068",
+    "D-069",
+    "D-070",
+    "D-076 amended"
+   ],
+   "depends_on": [
+    "RF-01",
+    "RF-02",
+    "RF-03"
+   ],
+   "acceptance": "bash .swarm/cargo.sh test --lib ws:: && bash .swarm/cargo.sh clippy --all-targets -- -D warnings && bash .swarm/cargo.sh build && cd tests/parity && PARITY_TARGET=rust PARITY_MAX_WORKERS=2 pnpm exec vitest run test/ws/ test/share/",
+   "spec": "See .swarm/specs/RF-05.md"
   }
  ]
 }

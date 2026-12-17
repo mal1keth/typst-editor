@@ -828,3 +828,18 @@ The independent review of 001b6c6 (1 Critical, 12 Important, 8 Minor) is answere
 Minors: M1-M5 are fixed in the leaves the plan names. M6 and M8 go to the cut-over doc, and M7 is split as
 the plan says. WS-14 restarts after wave 2, with the I12 items the plan gives it. Its brief gains
 `.github/workflows/ci.yml` and `tests/parity/src/server.ts` for the release-build run.
+
+## D-076 amended (coordinating session): shutdown never writes the live file without the guard
+A GitHub pull holds the project guard while it wipes and rewrites the project folder, so an unguarded write can
+be lost or interleaved. **Replacement for D-076:** on shutdown, a final save waits at most 1 s for the project
+guard. If it gets the guard, it writes normally. If not:
+1. It writes the dirty document's text to `DATA_DIR/recovery/<projectId>/<encoded path>.<unix-ms timestamp>.typ`,
+   outside the project tree and atomically (a temp file in the same directory, fsync, then rename), with one WARN
+   log line naming the project, the file and the recovery path. The encoded path is the canonical path
+   (D-073) with `/` escaped so it's a single filename. The live file is not touched.
+2. On the next start, the server scans `DATA_DIR/recovery/` and logs one WARN line per recovery file (project,
+   file, path, age). Recording a History entry or notice is a later improvement, not needed now.
+
+The test: a dirty document while the project guard is held by another task, then SIGTERM (or Collab::flush_all
+with shutdown). The recovery file must exist with the document's text, and the live file must be byte-for-byte
+unchanged. A second test checks that the startup scan logs it. D-074, D-078 and D-080 are approved as recorded.
