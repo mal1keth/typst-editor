@@ -22,11 +22,11 @@ import { useTypstCompiler, exportPdf, TYPST_VERSION } from "@/hooks/useTypstComp
 import { api } from "@/lib/api";
 import { perf } from "@/lib/perf";
 import { normalizeLineEndings } from "@/lib/lineEndings";
-import { createOpenVerifier, instantOpenMode } from "@/lib/openVerifier";
+import { instantOpenMode } from "@/lib/openVerifier";
+import { useInstantOpen } from "@/hooks/useInstantOpen";
 import {
   setupCollaboration,
   collaborationSaves,
-  textSource,
   whenProjectSaved,
   releaseCollaboration,
   type CollabState,
@@ -167,32 +167,22 @@ export function EditorLayout({
   // Incremented to force editor remount (e.g. after file reset)
   const [editorResetKey, setEditorResetKey] = useState(0);
 
-  // HTTP save of a file's text; held by the verifier while an instantly
-  // opened file is unverified.
-  const httpSaveRef = useRef<(path: string, content: string) => void>(() => {});
-  const onMismatchRef = useRef<(info: { path: string; serverText: string; heldContent: string | null }) => void>(() => {});
-  const [verifier] = useState(() =>
-    createOpenVerifier({
-      fetchText: (path) => useProjectStore.getState().fetchFileText(path),
-      save: (path, content) => httpSaveRef.current(path, content),
-      onMismatch: (info) => onMismatchRef.current(info),
-      normalize: normalizeLineEndings,
-    }),
-  );
-  httpSaveRef.current = (path, content) => {
-    if (path !== useProjectStore.getState().activeFilePath) {
-      void useProjectStore.getState().saveFile(path, content);
-      return;
-    }
-    if (collaborationSaves(collabRef.current)) return;
-    // Before the first sync this HTTP save is the only writer; telling
-    // the editor lets it rebase typing made after this save, not
-    // before it, onto the server's text (no doubling).
-    editorHandleRef.current?.notePresyncSave(content);
-    const span = perf?.begin("tp:http-save");
-    const saving = useProjectStore.getState().saveFile(path, content);
-    span?.endWhenSettled(saving, { bytes: content.length });
-  };
+  // Files opened from compiled text are read-only until checked (D-043).
+  const onMismatchRef = useRef<(path: string, serverText: string) => void>(() => {});
+  const instantClearRef = useRef<() => void>(() => {});
+  const instant = useInstantOpen({
+    projectId,
+    activeFilePath,
+    collab:
+      collabEntry && collabEntry.projectId === projectId && collabEntry.path === activeFilePath
+        ? collabEntry.collab
+        : null,
+    mode: instantOpenMode({ readOnly, shareToken, templateSlug }),
+    openFileInstant,
+    fetchFileText: (_pid, p) => useProjectStore.getState().fetchFileText(p),
+    onMismatch: (path, serverText) => onMismatchRef.current(path, serverText),
+  });
+  instantClearRef.current = instant.clear;
 
   // Stable initial content — only recomputes when switching files or resetting.
   const editorInitialContent = useMemo(() => {
@@ -272,6 +262,7 @@ export function EditorLayout({
           }
           setAutoPullStatus(`Pulled ${result.fileCount} files from GitHub`);
           resetModifiedState();
+          instantClearRef.current();
           // Reload the project to pick up new files
           await loadProject(projectId);
           // Force editor remount so it picks up freshly pulled content
@@ -290,6 +281,21 @@ export function EditorLayout({
     return () => { cancelled = true; };
   }, [projectId, currentProject?.githubRepoFullName, shareToken, templateSlug, loadProject, resetModifiedState]);
 
+  // Save a file's text over HTTP.
+  const saveDirect = useCallback((path: string, content: string) => {
+    if (path !== useProjectStore.getState().activeFilePath) {
+      void useProjectStore.getState().saveFile(path, content);
+      return;
+    }
+    // Before the first sync this HTTP save is the only writer; telling
+    // the editor lets it rebase typing made after this save, not
+    // before it, onto the server's text (no doubling).
+    editorHandleRef.current?.notePresyncSave(content);
+    const span = perf?.begin("tp:http-save");
+    const saving = useProjectStore.getState().saveFile(path, content);
+    span?.endWhenSettled(saving, { bytes: content.length });
+  }, []);
+
   // Flush pending save immediately (called before file switch / history
   // toggle). Not over HTTP while the collaboration saves the file (see
   // handleChange).
@@ -303,11 +309,11 @@ export function EditorLayout({
       if (path && content !== null && !readOnly && !shareToken) {
         setActiveFileContent(content);
         if (!collaborationSaves(collabRef.current)) {
-          verifier.requestSave(path, content);
+          saveDirect(path, content);
         }
       }
     }
-  }, [verifier, setActiveFileContent, readOnly, shareToken]);
+  }, [saveDirect, setActiveFileContent, readOnly, shareToken]);
 
   // Set up collaboration whenever a file is open. Share-link sessions
   // pass the token so the server can grant the link's permission; without
@@ -381,13 +387,7 @@ export function EditorLayout({
     collabRef.current = collab;
     setCollabEntry({ projectId, path: activeFilePath, collab });
 
-    const source = textSource(collab);
-    const unsubscribeSync = source.onSync(() => {
-      if (source.synced()) verifier.markSynced(activeFilePath);
-    });
-
     return () => {
-      unsubscribeSync();
       releaseCollaboration(collab);
       setCollabEntry((cur) => (cur?.collab === collab ? null : cur));
       if (collabRef.current === collab) {
@@ -442,28 +442,25 @@ export function EditorLayout({
             if (content === null) return;
             setActiveFileContent(content);
             if (collaborationSaves(collabRef.current)) return;
-            verifier.requestSave(activeFilePath, content);
+            saveDirect(activeFilePath, content);
           }
         }, 1500);
       }
     },
-    [activeFilePath, verifier, setActiveFileContent, triggerCompile, compileMode, readOnly, shareToken]
+    [activeFilePath, saveDirect, setActiveFileContent, triggerCompile, compileMode, readOnly, shareToken]
   );
 
   const handleOpenFile = useCallback((path: string, compiledText?: string) => {
     flushSave();
     if (compiledText !== undefined && useProjectStore.getState().currentProject) {
-      openFileInstant(path, compiledText);
-      if (instantOpenMode({ readOnly, shareToken, templateSlug }) === "verify") {
-        verifier.openUnverified(path, compiledText);
-      } else {
-        verifier.openVerified(path);
-      }
+      instant.openInstant(path, compiledText);
+    } else if (path === activeFilePath && !instant.isVerified(path)) {
+      return;
     } else {
-      verifier.openVerified(path);
+      instant.forget(path);
       openFile(path);
     }
-  }, [flushSave, openFile, openFileInstant, verifier, readOnly, shareToken, templateSlug]);
+  }, [flushSave, openFile, instant, activeFilePath]);
 
   const handleShare = useCallback(() => setShowShare(true), []);
   const handleToggleGitHub = useCallback(() => setShowGitHub(prev => !prev), []);
@@ -505,6 +502,7 @@ export function EditorLayout({
           return next;
         });
         // If it's the active file, update content and force editor remount
+        instant.forget(path);
         if (path === activeFilePath) {
           setActiveFileContent(text);
           contentRef.current = text;
@@ -514,7 +512,7 @@ export function EditorLayout({
         // Ignore errors
       }
     },
-    [currentProject, activeFilePath, setActiveFileContent]
+    [currentProject, activeFilePath, setActiveFileContent, instant]
   );
 
   const handleExportPdf = useCallback(async () => {
@@ -543,22 +541,10 @@ export function EditorLayout({
   noteActivityRef.current = sourceJump.noteEditorActivity;
   const reapplyRef = useRef(sourceJump.reapply);
   reapplyRef.current = sourceJump.reapply;
-  onMismatchRef.current = ({ path, serverText }) => {
-    if (path !== useProjectStore.getState().activeFilePath) return;
-    const collab = collabRef.current;
-    if (collab && textSource(collab).synced()) return;
-    if (saveTimerRef.current) {
-      clearTimeout(saveTimerRef.current);
-      saveTimerRef.current = null;
-    }
-    const editorText = contentRef.current;
-    const openedText = savedContentRef.current.get(path);
+  onMismatchRef.current = (path, serverText) => {
     useProjectStore.getState().setActiveFileContent(serverText);
     contentRef.current = serverText;
     setEditorResetKey((k) => k + 1);
-    if (editorText !== null && editorText !== serverText && editorText !== openedText) {
-      setUnmergedTexts((prev) => [...prev, editorText]);
-    }
     reapplyRef.current(path);
   };
   const [searchParams, setSearchParams] = useSearchParams();
@@ -656,6 +642,11 @@ export function EditorLayout({
       />}
 
       {notice}
+      {instant.lockedLong && (
+        <Notice className={noticeBar}>
+          Loading the latest version of this file. You can edit it in a moment.
+        </Notice>
+      )}
       {currentProject.isTemplate && !readOnly && (
         <Notice className={noticeBar}>
           Public template. Edits go live for everyone who opens it from now on.
@@ -802,10 +793,6 @@ export function EditorLayout({
                         if (collaborationSaves(collabRef.current)) {
                           if (path && content !== null) setActiveFileContent(content);
                         } else if (path && content !== null && !readOnly) {
-                          if (!verifier.isVerified(path)) {
-                            verifier.requestSave(path, content);
-                            throw new Error("The open file is still loading; push again in a moment.");
-                          }
                           setActiveFileContent(content);
                           editorHandleRef.current?.notePresyncSave(content);
                           await saveFile(path, content);
@@ -822,6 +809,7 @@ export function EditorLayout({
                           saveTimerRef.current = null;
                         }
                         resetModifiedState();
+                        instant.clear();
                         await loadProject(projectId);
                         // Force editor remount so it picks up freshly pulled content
                         // (without this, the editor keeps old content and auto-save writes it back)
@@ -840,7 +828,10 @@ export function EditorLayout({
                       onResetFile={currentProject.githubRepoFullName ? handleResetFile : undefined}
                       {...(!readOnly && !shareToken && {
                         onCreateFile: handleCreateFile,
-                        onDeleteFile: deleteFile,
+                        onDeleteFile: (path: string) => {
+                          instant.forget(path);
+                          return deleteFile(path);
+                        },
                         onSetMainFile: updateMainFile,
                       })}
                     />
@@ -957,6 +948,7 @@ export function EditorLayout({
                     onSyncLost={handleSyncLost}
                     onUnmergedEdits={(text) => setUnmergedTexts((prev) => [...prev, text])}
                     readOnly={readOnly}
+                    locked={instant.locked}
                     collab={
                       collabEntry && collabEntry.projectId === projectId && collabEntry.path === activeFilePath
                         ? collabEntry.collab
