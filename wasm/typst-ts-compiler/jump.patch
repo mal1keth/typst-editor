@@ -24,10 +24,10 @@ index d26e794..6af2fa0 100644
  [dev-dependencies]
 diff --git a/packages/compiler/src/jump.rs b/packages/compiler/src/jump.rs
 new file mode 100644
-index 0000000..f5c4ca1
+index 0000000..acf61d1
 --- /dev/null
 +++ b/packages/compiler/src/jump.rs
-@@ -0,0 +1,179 @@
+@@ -0,0 +1,254 @@
 +//! Source <-> preview jumps backed by `typst-ide`.
 +
 +use std::cell::RefCell;
@@ -36,10 +36,11 @@ index 0000000..f5c4ca1
 +
 +use typst::diag::FileResult;
 +use typst::foundations::{Bytes, Datetime};
-+use typst::layout::{Abs, Point};
++use typst::layout::{Abs, Frame, FrameItem, Point, Transform};
 +use typst::syntax::{FileId, Source, VirtualPath};
 +use typst::text::{Font, FontBook};
 +use typst::utils::LazyHash;
++use typst::visualize::FillRule;
 +use typst::{Library, World};
 +use typst_ide::{IdeWorld, Jump};
 +use wasm_bindgen::JsValue;
@@ -207,8 +208,82 @@ index 0000000..f5c4ca1
 +    }
 +    out.into()
 +}
++
++/// H-002: the page-space box of the topmost text item whose box contains `(x, y)` (pt).
++pub(crate) fn text_at(doc: &Arc<TypstPagedDocument>, page: usize, x: f64, y: f64) -> JsValue {
++    if !x.is_finite() || !y.is_finite() {
++        return JsValue::UNDEFINED;
++    }
++    let Some(page) = doc.pages.get(page) else {
++        return JsValue::UNDEFINED;
++    };
++    let point = Point::new(Abs::pt(x), Abs::pt(y));
++    let Some((x0, y0, x1, y1)) = text_box_in(&page.frame, point, Transform::identity()) else {
++        return JsValue::UNDEFINED;
++    };
++    let (w, h) = (x1 - x0, y1 - y0);
++    if !(w > 0.0 && h > 0.0) || ![x0, y0, w, h].iter().all(|v| v.is_finite()) {
++        return JsValue::UNDEFINED;
++    }
++    let obj = js_sys::Object::new();
++    set(&obj, "x", JsValue::from_f64(x0));
++    set(&obj, "y", JsValue::from_f64(y0));
++    set(&obj, "w", JsValue::from_f64(w));
++    set(&obj, "h", JsValue::from_f64(h));
++    obj.into()
++}
++
++/// Mirrors the traversal of `typst_ide::jump_from_click`: items in reverse order (topmost first),
++/// a group maps the point into its frame and is skipped when its clip misses it. `ts` maps this
++/// frame to page space. Returns the page-space AABB `(x0, y0, x1, y1)` in pt.
++fn text_box_in(frame: &Frame, point: Point, ts: Transform) -> Option<(f64, f64, f64, f64)> {
++    for (pos, item) in frame.items().rev() {
++        match item {
++            FrameItem::Group(group) => {
++                let Some(inv) = group.transform.invert() else {
++                    continue;
++                };
++                let inner = (point - *pos).transform_inf(inv);
++                if let Some(clip) = &group.clip {
++                    if !clip.contains(FillRule::NonZero, inner) {
++                        continue;
++                    }
++                }
++                let child = ts.pre_concat(
++                    Transform::translate(pos.x, pos.y).pre_concat(group.transform),
++                );
++                if let Some(found) = text_box_in(&group.frame, inner, child) {
++                    return Some(found);
++                }
++            }
++            FrameItem::Text(text) => {
++                let metrics = text.font.metrics();
++                let left = pos.x;
++                let right = pos.x + text.width();
++                let top = pos.y - metrics.ascender.at(text.size);
++                let bottom = pos.y + metrics.descender.at(text.size).abs();
++                if point.x >= left && point.x <= right && point.y >= top && point.y <= bottom {
++                    let corners = [
++                        Point::new(left, top),
++                        Point::new(right, top),
++                        Point::new(left, bottom),
++                        Point::new(right, bottom),
++                    ]
++                    .map(|p| p.transform_inf(ts));
++                    let xs = corners.map(|p| p.x.to_pt());
++                    let ys = corners.map(|p| p.y.to_pt());
++                    let min = |v: [f64; 4]| v.into_iter().fold(f64::INFINITY, f64::min);
++                    let max = |v: [f64; 4]| v.into_iter().fold(f64::NEG_INFINITY, f64::max);
++                    return Some((min(xs), min(ys), max(xs), max(ys)));
++                }
++            }
++            _ => {}
++        }
++    }
++    None
++}
 diff --git a/packages/compiler/src/lib.rs b/packages/compiler/src/lib.rs
-index b2008d1..cb33890 100644
+index b2008d1..759af26 100644
 --- a/packages/compiler/src/lib.rs
 +++ b/packages/compiler/src/lib.rs
 @@ -2,6 +2,7 @@ pub mod builder;
@@ -235,7 +310,7 @@ index b2008d1..cb33890 100644
          })
      }
  }
-@@ -132,6 +135,55 @@ pub fn get_font_info(buffer: Uint8Array) -> JsValue {
+@@ -132,6 +135,79 @@ pub fn get_font_info(buffer: Uint8Array) -> JsValue {
  #[wasm_bindgen]
  #[allow(non_snake_case)]
  impl TypstCompiler {
@@ -257,6 +332,30 @@ index b2008d1..cb33890 100644
 +            .map(|s| (s.graph.clone(), s.doc.clone()));
 +        Ok(match state {
 +            Some((graph, doc)) => jump::click(&graph, &doc, page as usize, x, y),
++            None => JsValue::UNDEFINED,
++        })
++    }
++
++    /// H-002: the box of the topmost text item under a preview point.
++    ///
++    /// `page` is the zero-based page index (must be a finite non-negative integer, otherwise
++    /// `undefined`); `x`/`y` are in points within that page (non-finite gives `undefined`).
++    /// Returns `undefined` or `{ x, y, w, h }` (pt, page coordinates, top-left origin, `w > 0`,
++    /// `h > 0`): the axis-aligned page-space box of the topmost text item whose box (position to
++    /// position + width, baseline - ascender to baseline + |descender|) contains the point. Uses
++    /// the same jump state as `jump_from_click` (last successful paged compile of ANY kind;
++    /// `clear_jump()` makes it `undefined`).
++    pub fn text_at(&self, page: f64, x: f64, y: f64) -> Result<JsValue, JsValue> {
++        if !page.is_finite() || page < 0.0 || page.fract() != 0.0 {
++            return Ok(JsValue::UNDEFINED);
++        }
++        let state = self
++            .jump
++            .borrow()
++            .as_ref()
++            .map(|s| s.doc.clone());
++        Ok(match state {
++            Some(doc) => jump::text_at(&doc, page as usize, x, y),
 +            None => JsValue::UNDEFINED,
 +        })
 +    }
@@ -291,7 +390,7 @@ index b2008d1..cb33890 100644
      pub fn reset(&mut self) -> Result<(), JsValue> {
          // reset the world caches
          self.verse.evict(30);
-@@ -321,6 +373,7 @@ impl TypstCompiler {
+@@ -321,6 +397,7 @@ impl TypstCompiler {
  
          Ok(TypstCompileWorld {
              graph: WorldComputeGraph::new(CompileSnapshot::from_world(world)),
@@ -299,7 +398,7 @@ index b2008d1..cb33890 100644
          })
      }
  
-@@ -386,6 +439,7 @@ type HtmlCFlag = CFlag<reflexo_typst::TypstHtmlDocument>;
+@@ -386,6 +463,7 @@ type HtmlCFlag = CFlag<reflexo_typst::TypstHtmlDocument>;
  #[wasm_bindgen]
  pub struct TypstCompileWorld {
      graph: Arc<WorldComputeGraph<BrowserCompilerFeat>>,
@@ -307,7 +406,7 @@ index b2008d1..cb33890 100644
  }
  
  #[wasm_bindgen]
-@@ -519,7 +573,14 @@ impl TypstCompileWorld {
+@@ -519,7 +597,14 @@ impl TypstCompileWorld {
      fn do_compile_paged(&mut self) -> Result<Option<Arc<TypstPagedDocument>>, JsValue> {
          let g = &self.graph;
          let _ = g.provide::<PagedCFlag>(Ok(FlagTask::flag(true)));
