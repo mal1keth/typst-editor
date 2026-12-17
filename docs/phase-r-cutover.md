@@ -75,3 +75,5 @@ Each step below is the owner's call, asked first. Nothing here has been done yet
   416 with `Content-Range: bytes */<size>` (Node 500).
 - Concurrency: Rust serialises writes per project (guest caps can't be raced) and runs GitHub
   syncs to completion if the client disconnects; Node got both for free from its single thread.
+
+Performance of the collaboration core, yrs against Yjs (speed, memory and attack frames, with how to re-run it): `rust-server/docs/yrs-vs-yjs.md`.
