@@ -3751,6 +3751,39 @@
    ],
    "acceptance": "bash .swarm/cargo.sh both && bash .swarm/cargo.sh clippy --all-targets -- -D warnings && cd tests/parity && PARITY_TARGET=rust PARITY_MAX_WORKERS=2 pnpm exec vitest run test/ws/ && PARITY_TARGET=node pnpm exec vitest run test/ws/shutdown.test.ts && PARITY_TARGET=rust PARITY_MAX_WORKERS=2 pnpm exec vitest run",
    "spec": "See .swarm/specs/WS-08c.md"
+  },
+  {
+   "id": "WS-09",
+   "title": "Validation, ownership, cost (core; socket tests follow WS-08c)",
+   "kind": "build",
+   "tier": "opus",
+   "risk": "high",
+   "owns": [
+    "rust-server/src/ws/validate.rs",
+    "rust-server/src/ws/cost.rs"
+   ],
+   "reads": [
+    "rust-server/docs/ws-port-plan.md \u00a73.1, \u00a73.2, \u00a75.2 WS-09, \u00a78.1 WS-09, \u00a78.3 C3, \u00a78.4 K1/K8",
+    "rust-server/src/ws/{validate,cost,scan,limits,types}.rs",
+    "rust-server/vendor/yrs/src/inspect.rs",
+    "perf/phase-c: apps/server/src/ws/validate*.ts, apply-cost.ts, apply-cost.test.ts, ws-cost.test.ts"
+   ],
+   "decisions": [
+    "D-059",
+    "D-060",
+    "D-046",
+    "D-049",
+    "D-050",
+    "D-051",
+    "D-052",
+    "D-053"
+   ],
+   "depends_on": [
+    "WS-03",
+    "WS-01b"
+   ],
+   "acceptance": "bash .swarm/cargo.sh both && bash .swarm/cargo.sh clippy --all-targets -- -D warnings",
+   "spec": "See .swarm/specs/WS-09.md"
   }
  ]
 }
