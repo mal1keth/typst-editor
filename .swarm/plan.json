@@ -4284,51 +4284,6 @@
    "spec": "See .swarm/specs/RF-05.md"
   },
   {
-   "id": "WS-14",
-   "title": "WS acceptance: attack, latency, memory; port docs; cut-over and inventory",
-   "kind": "check",
-   "tier": "opus",
-   "risk": "normal",
-   "owns": [
-    "tests/parity/test/ws/attack.test.ts (new)",
-    "tests/parity/test/ws/latency.test.ts (new)",
-    "rust-server/docs/ws-port.md (new)",
-    "docs/phase-r-cutover.md",
-    "docs/phase-r-parity-inventory.md",
-    ".github/workflows/ci.yml (only a release-build parity step for I12a, if the plan's \u00a74 calls for it)",
-    "tests/parity/src/server.ts (only what the release-build run needs: picking the release binary)",
-    "tests/parity/test/ws/budget.test.ts (only to harden the 'fresh sockets' row's relay race, line ~340)"
-   ],
-   "reads": [
-    "rust-server/docs/ws-port-plan.md \u00a75.2 WS-14, \u00a74, \u00a78 (translation map, redesigns)",
-    "perf/phase-c:docs/phase-c-for-rust.md items HO:165-177 (the acceptance list)",
-    "rust-server/docs/ws-limits.md (WS-13's calibrated limits)",
-    "D-048..D-066 (.swarm/DESIGN.md)",
-    "the WS ledger notes (.swarm/ledger.jsonl) for known gaps"
-   ],
-   "decisions": [
-    "D-051",
-    "D-058",
-    "D-059",
-    "D-060",
-    "D-062",
-    "D-064",
-    "D-066",
-    "D-068",
-    "D-069",
-    "D-070",
-    "D-071 to D-080",
-    "D-076 amended",
-    "D-081"
-   ],
-   "depends_on": [
-    "WS-12",
-    "WS-13"
-   ],
-   "acceptance": "bash .swarm/cargo.sh both && bash .swarm/cargo.sh clippy --all-targets -- -D warnings && cd tests/parity && PARITY_TARGET=rust PARITY_MAX_WORKERS=2 pnpm exec vitest run test/ws/ && PARITY_WS_LATENCY=1 PARITY_TARGET=rust pnpm exec vitest run test/ws/latency.test.ts && PARITY_TARGET=node PARITY_MAX_WORKERS=2 pnpm exec vitest run test/ws/",
-   "spec": "See .swarm/specs/WS-14.md"
-  },
-  {
    "id": "EST-1",
    "title": "Estimator for the chunked block list + offset-proportional split cost; recalibrate (C1-C7)",
    "kind": "fix",
@@ -4543,6 +4498,51 @@
    ],
    "acceptance": "bash .swarm/cargo.sh build && bash .swarm/cargo.sh test --lib ws:: && bash .swarm/cargo.sh clippy --all-targets -- -D warnings && cd tests/parity && PARITY_TARGET=rust PARITY_MAX_WORKERS=2 pnpm exec vitest run test/ws/",
    "spec": "See .swarm/specs/RF2-06.md"
+  },
+  {
+   "id": "WS-14",
+   "title": "WS acceptance: attack, latency, memory; port docs; cut-over and inventory",
+   "kind": "check",
+   "tier": "opus",
+   "risk": "normal",
+   "owns": [
+    "tests/parity/test/ws/attack.test.ts (new)",
+    "tests/parity/test/ws/latency.test.ts (new)",
+    "rust-server/docs/ws-port.md (new)",
+    "docs/phase-r-cutover.md",
+    "docs/phase-r-parity-inventory.md",
+    ".github/workflows/ci.yml (only a release-build parity step for I12a, if the plan's \u00a74 calls for it)",
+    "tests/parity/src/server.ts (only what the release-build run needs: picking the release binary)",
+    "tests/parity/test/ws/budget.test.ts (only to harden the 'fresh sockets' row's relay race, line ~340)"
+   ],
+   "reads": [
+    "rust-server/docs/ws-port-plan.md \u00a75.2 WS-14, \u00a74, \u00a78 (translation map, redesigns)",
+    "perf/phase-c:docs/phase-c-for-rust.md items HO:165-177 (the acceptance list)",
+    "rust-server/docs/ws-limits.md (WS-13's calibrated limits)",
+    "D-048..D-066 (.swarm/DESIGN.md)",
+    "the WS ledger notes (.swarm/ledger.jsonl) for known gaps"
+   ],
+   "decisions": [
+    "D-051",
+    "D-058",
+    "D-059",
+    "D-060",
+    "D-062",
+    "D-064",
+    "D-066",
+    "D-068",
+    "D-069",
+    "D-070",
+    "D-071 to D-080",
+    "D-076 amended",
+    "D-081"
+   ],
+   "depends_on": [
+    "WS-12",
+    "WS-13"
+   ],
+   "acceptance": "bash .swarm/cargo.sh both && bash .swarm/cargo.sh clippy --all-targets -- -D warnings && cd tests/parity && PARITY_TARGET=rust PARITY_MAX_WORKERS=2 pnpm exec vitest run test/ws/ && PARITY_WS_LATENCY=1 PARITY_TARGET=rust pnpm exec vitest run test/ws/latency.test.ts && PARITY_TARGET=node PARITY_MAX_WORKERS=2 pnpm exec vitest run test/ws/",
+   "spec": "See .swarm/specs/WS-14.md"
   }
  ]
 }

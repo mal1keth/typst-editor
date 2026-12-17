@@ -901,3 +901,5 @@ recommended**:
 
 Also amended as the plan states: D-074 (strikes keyed per D-086), D-078.1 and D-071.*.
 **Follow-up, not now:** a per-identity socket cap (M8) goes in the cut-over doc.
+
+**D-083..D-090 approved as recorded (coordinating session), judgement calls included.** Added ask: the cut-over doc's operator section says exactly how to find and restore a recovery file (a one-line command) and how the owner learns that one exists (WS-14 attempt 3).
