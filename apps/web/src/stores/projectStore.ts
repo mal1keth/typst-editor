@@ -40,6 +40,7 @@ interface ProjectState {
   deleteProject: (id: string) => Promise<void>;
   loadProject: (id: string, shareToken?: string, templateSlug?: string) => Promise<void>;
   openFile: (path: string) => Promise<void>;
+  openSeq: number;
   fetchFileText: (path: string) => Promise<string>;
   openFileInstant: (path: string, content: string) => void;
   saveFile: (path: string, content: string) => Promise<void>;
@@ -57,6 +58,7 @@ export const useProjectStore = create<ProjectState>((set, get) => ({
   currentProject: null,
   loadedKey: null,
   activeFilePath: null,
+  openSeq: 0,
   activeFileContent: null,
   loadingProject: false,
   loadError: null,
@@ -154,16 +156,21 @@ export const useProjectStore = create<ProjectState>((set, get) => ({
 
   openFileInstant: (path: string, content: string) => {
     if (!get().currentProject) return;
+    set({ openSeq: get().openSeq + 1 });
     set({ activeFilePath: path, activeFileContent: normalizeLineEndings(content) });
   },
 
   openFile: async (path: string) => {
     if (!get().currentProject) return;
+    const seq = get().openSeq + 1;
+    set({ openSeq: seq });
 
     try {
       const content = await get().fetchFileText(path);
+      if (get().openSeq !== seq) return;
       set({ activeFilePath: path, activeFileContent: content });
     } catch {
+      if (get().openSeq !== seq) return;
       set({ activeFilePath: path, activeFileContent: "" });
     }
   },
