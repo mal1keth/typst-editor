@@ -1,9 +1,11 @@
 // Rust-only socket tests of the measured-time budgets (plan §3.3; WS-10). Node v2 has no budgets, so the whole file is
 // skipped for PARITY_TARGET=node. It translates the socket-level rows of Phase C's ws-budget.test.ts (perf/phase-c @
 // 5508129): a stream of costly updates is cut off (1013, then 1008 for a session that keeps coming back), fresh sessions
-// of one account and two share links minted by one account share a bucket, the process bucket sheds only the identity
-// that spent most, a repeat kill starts a cooldown, an identity in debt is not served, and a read-only socket is never
-// refused at connect (K3: the connect check covers writers only). The small budgets come from YJS_TEST_LIMITS (C8).
+// of one account share a bucket, the process bucket sheds only the identity that spent most, a repeat kill starts a
+// cooldown, and an identity in debt is not served. D-086 (replacing D-077) keys budgets per share link: each link has its
+// own bucket, a minter's links share a parent of four buckets, and read-only sockets have their own `read:` identities,
+// so every connect is gated (read ones too) while a writer's cooldown never refuses its reads (K3). The small budgets
+// come from YJS_TEST_LIMITS (C8).
 // The documents are files on disk (one big item of the server's own client, found from the sync), so no frame of a seeder
 // is charged to the identities under test.
 import { afterAll, describe, expect, it } from "vitest";
@@ -100,6 +102,22 @@ const closedBeforeSync = (c: WsConn): Promise<CloseInfo | null> =>
   Promise.race([c.closed, c.next("sync", { ms: 20_000 }).then(() => null)]);
 
 const SLOW_CLOSE = { code: 1013, reason: SLOW_DOWN };
+
+/** Sends costly batches (from the `from`-th, wrapping around) in rounds of ten until `c` is closed; its close, or null. */
+async function spendUntilClosed(c: WsConn, sc: number, from: number): Promise<CloseInfo | null> {
+  for (let round = 0; round < 20; round++) {
+    for (let i = 1; i <= 10; i++) send(c, batch(sc, (from + round * 10 + i - 1) % BATCHES), round * 10 + i);
+    const closed = await Promise.race([
+      c.closed,
+      until(() => savedUpTo(c, round * 10 + 10), "round saved", 20_000).then(
+        () => null,
+        () => null,
+      ),
+    ]);
+    if (closed) return closed;
+  }
+  return Promise.race([c.closed, sleep(5_000).then(() => null)]);
+}
 
 describe.skipIf(TARGET !== "rust")("a stream of costly updates is cut off", () => {
   it("one session: 1013, then 1013, then 1008 once it has been closed three times; an honest tab keeps editing", async () => {
@@ -205,27 +223,41 @@ describe.skipIf(TARGET !== "rust")("a stream of costly updates is cut off", () =
 });
 
 describe.skipIf(TARGET !== "rust")("the budget follows the account, and the process as a whole", () => {
-  it("two share links minted by one account share one bucket", async () => {
-    const w = await boot(["identity_capacity_ms=80", "identity_refill_ms=1"]);
+  it("each share link has its own bucket; a minter's links share four", async () => {
+    const w = await boot(["identity_capacity_ms=80", "identity_refill_ms=0"]);
     const projectId = project(w);
     const seeder = open(w, projectId, "tab-s-0123456789");
     const sc = serverClientOf(await seeder.next("sync", { ms: 20_000 }));
     const minter = createUser(w.db, "Minter");
-    const linkA = createShareLink(w.db, projectId, minter, { permission: "write" });
-    const linkB = createShareLink(w.db, projectId, minter, { permission: "write" });
+    const [linkA, linkB, linkC, linkD, linkE, linkF] = [1, 2, 3, 4, 5, 6].map(() =>
+      createShareLink(w.db, projectId, minter, { permission: "write" }),
+    );
     const a = open(w, projectId, "tab-a-0123456789", { shareToken: linkA });
     const b = open(w, projectId, "tab-b-0123456789", { shareToken: linkB });
+    const e = open(w, projectId, "tab-e-0123456789", { shareToken: linkE });
     await a.next("sync", { ms: 20_000 });
-    const tab = syncDoc(await b.next("sync", { ms: 20_000 }));
-    for (let k = 0; k < 20; k++) send(a, batch(sc, k), k + 1);
-    expect(await a.closed).toEqual(SLOW_CLOSE);
-    send(b, type(tab, "x"), 1);
-    expect(await b.closed).toEqual(SLOW_CLOSE);
+    const tabB = syncDoc(await b.next("sync", { ms: 20_000 }));
+    const tabE = syncDoc(await e.next("sync", { ms: 20_000 }));
+    // A link that spends its own bucket is cut off ...
+    expect(await spendUntilClosed(a, sc, 0)).toEqual(SLOW_CLOSE);
+    // ... and another link of the same minter edits on.
+    send(b, type(tabB, "x"), 1);
+    await until(() => savedUpTo(b, 1), "link B saved", 20_000);
+    expect(isOpen(b)).toBe(true);
+    // Three more links spend: the minter's parent (four buckets) is drained, whether at their connects or by their frames.
+    for (const [i, link] of [linkC, linkD, linkF].entries()) {
+      const c = open(w, projectId, `tab-c${i}-0123456789`, { shareToken: link });
+      const early = await closedBeforeSync(c);
+      expect(early ?? (await spendUntilClosed(c, sc, 10 * (i + 1)))).toEqual(SLOW_CLOSE);
+    }
+    // Now every link of the minter is refused, even one that never spent.
+    send(e, type(tabE, "y"), 1);
+    expect(await e.closed).toEqual(SLOW_CLOSE);
     // The owner is another account and is not affected.
     expect(isOpen(seeder)).toBe(true);
-  }, 120_000);
+  }, 180_000);
 
-  it("a write-link holder cut off for spending leaves the minter's own socket editing (D-077)", async () => {
+  it("a write-link holder cut off for spending leaves the minter's own socket editing (D-086)", async () => {
     const w = await boot(["identity_capacity_ms=80", "identity_refill_ms=1"]);
     const projectId = project(w);
     const seeder = open(w, projectId, "tab-s-0123456789");
@@ -298,7 +330,7 @@ describe.skipIf(TARGET !== "rust")("the budget follows the account, and the proc
     expect(await refused.closed).toEqual(SLOW_CLOSE);
     expect(refused.messages.filter((m) => m.type === "sync")).toHaveLength(0);
 
-    // Writers only: the same identity may still read another project.
+    // A read socket has its own `read:` identity (D-086): the same account may still read another project.
     const other = createProject(w.server, w.db, w.ownerId, { [FILE]: "Hello" });
     addCollaborator(w.db, other, killer, "read");
     const reader = asKiller("tab-k4-0123456789", other);
@@ -310,6 +342,31 @@ describe.skipIf(TARGET !== "rust")("the budget follows the account, and the proc
     await owner.next("sync", { ms: 20_000 });
     expect(isOpen(owner)).toBe(true);
   }, 120_000);
+
+  it("a read link's connects spend its own bucket and are refused in debt; the minter's write link edits on (N6, D-086)", async () => {
+    const w = await boot(["identity_capacity_ms=20", "identity_refill_ms=0"]);
+    const projectId = createProject(w.server, w.db, w.ownerId, { [FILE]: bigFile, "small.typ": "Hello" });
+    const minter = createUser(w.db, "Minter");
+    const readLink = createShareLink(w.db, projectId, minter, { permission: "read" });
+    const writeLink = createShareLink(w.db, projectId, minter, { permission: "write" });
+    const writer = connect(w.server, projectId, "small.typ", { shareToken: writeLink, session: "tab-w-0123456789" });
+    conns.push(writer);
+    const tab = syncDoc(await writer.next("sync", { ms: 20_000 }));
+    // Each read connect pays its sync encode, to the read link's identity, until it is refused at connect.
+    let refused: CloseInfo | null = null;
+    let tries = 0;
+    for (; tries < 200 && !refused; tries++) {
+      const r = open(w, projectId, `tab-r${tries}-0123456789`, { shareToken: readLink });
+      refused = await closedBeforeSync(r);
+      r.terminate();
+    }
+    console.log(`the read link was refused at connect after ${tries} connects`);
+    expect(refused).toEqual(SLOW_CLOSE);
+    // The reads never touched the write link's bucket or its minter's.
+    send(writer, type(tab, "x"), 1);
+    await until(() => savedUpTo(writer, 1), "writer saved", 20_000);
+    expect(isOpen(writer)).toBe(true);
+  }, 180_000);
 });
 
 describe.skipIf(TARGET !== "rust")("an identity in debt is not served", () => {
@@ -322,9 +379,26 @@ describe.skipIf(TARGET !== "rust")("an identity in debt is not served", () => {
     const early = [1, 2, 3].map((i) => open(w, projectId, `tab-e${i}-0123456789`));
     for (const e of early) await e.next("sync", { ms: 20_000 });
     const watcher = early[0];
+    // A second account's tab: its edit after the spender's close marks the end of the spender's relays.
+    const other = createUser(w.db, "Barrier");
+    addCollaborator(w.db, projectId, other, "write");
+    const barrier = open(w, projectId, "tab-b0-0123456789", { cookie: await authCookie(other) });
+    const barrierTab = syncDoc(await barrier.next("sync", { ms: 20_000 }));
 
     for (let k = 0; k < 20; k++) send(spender, batch(sc, k), k + 1);
     expect(await spender.closed).toEqual(SLOW_CLOSE);
+    // The actor relays in order: once the barrier's edit reaches the watcher, every update the spender got applied has too.
+    send(barrier, type(barrierTab, "z"), 1);
+    await until(
+      () =>
+        watcher.messages.some(
+          (m) =>
+            m.type === "update" &&
+            Y.decodeUpdate(Uint8Array.from(m.data as number[])).structs.some((st) => st.id.client === barrierTab.clientID),
+        ),
+      "the barrier's edit relayed",
+      20_000,
+    );
     const relayed = watcher.count("update");
 
     // Their first frames are near-limit updates; none is applied or relayed.

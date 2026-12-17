@@ -2,8 +2,9 @@
 //!
 //! Translated from Node v2's yjs-route.ts (`registerYjsRoute` yr:26-79, the 8 MiB cap yr:85-94)
 //! and the connect and close parts of yjs-server.ts's `handleYjsConnection` (ys:720-736,
-//! :796-798, :800-807, :918-934), with Phase C's connect budget (PY:607-612): a writer whose
-//! identity fails `admit_connect` is refused after auth and before `Collab::open`.
+//! :796-798, :800-807, :918-934), with Phase C's connect budget (PY:607-612): a socket whose
+//! identity fails `admit_connect` is refused after auth and before `Collab::open` (readers too,
+//! on their own `read:` identity, D-086.3).
 //!
 //! Every refusal before attach is an upgrade followed by a close, never an HTTP error (D-034).
 //! The socket task forwards frames to the document actor as `DocCmd::Frame` and writes the
@@ -181,8 +182,8 @@ struct Conn {
     revoke: CancellationToken,
 }
 
-/// After the route's checks: the shutdown close (§2.7), the connect budget for writers
-/// (PY:607-612), session keys (H6), `Collab::open` (O1-O4), then presence (ys:796-798).
+/// After the route's checks: the shutdown close (§2.7), the connect budget (PY:607-612; every
+/// permission, D-086.3), session keys (H6), `Collab::open` (O1-O4), then presence (ys:796-798).
 async fn connect(
     collab: &Collab,
     decision: Result<Accepted, Refusal>,
@@ -193,12 +194,12 @@ async fn connect(
         return Err((CLOSE_GOING_AWAY, SHUTTING_DOWN));
     }
     let a = decision?;
-    if a.auth.permission != Permission::Read {
-        match collab.budgets().admit_connect(&a.auth.identity) {
-            Ok(()) => {}
-            Err(BudgetRefusal::SlowDown) => return Err((CLOSE_TRY_AGAIN, SLOW_DOWN)),
-            Err(BudgetRefusal::Stop) => return Err((CLOSE_POLICY, SLOW_DOWN)),
-        }
+    // D-086.3: every connect is gated, Read included; a read socket's identity is its own
+    // `read:` one, so a writer's cooldown never refuses it (Phase C's K3).
+    match collab.budgets().admit_connect(&a.auth.identity) {
+        Ok(()) => {}
+        Err(BudgetRefusal::SlowDown) => return Err((CLOSE_TRY_AGAIN, SLOW_DOWN)),
+        Err(BudgetRefusal::Stop) => return Err((CLOSE_POLICY, SLOW_DOWN)),
     }
     let user_id = a.auth.user.as_ref().map(|u| u.user_id.as_str());
     let (seq_key, owner_sid) = session_keys(user_id, a.session.as_deref());
