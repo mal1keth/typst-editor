@@ -59,3 +59,4 @@
 - heavy.sh now allows 2 heavy jobs at once (slot 1 = /tmp/typst-editor-heavy.lock, slot 2 = .lock.2; cargo capped at 4 jobs). **Timing-sensitive runs (benchmarks, latency, RSS, calibration, attack acceptance) must use `HEAVY_EXCLUSIVE=1 bash .swarm/heavy.sh …`** so no parallel build skews them.
 - Don't start a parity run in parallel with cargo build in the same worktree: the server binary is stale or missing then and every test fails at once.
 - Don't edit sources while a queued HEAVY_EXCLUSIVE run waits: cargo builds whatever is on disk when the run starts.
+- `cargo.sh test --lib` takes one test filter only: run `ws::` as a whole.
