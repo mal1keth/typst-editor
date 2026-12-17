@@ -208,6 +208,45 @@ describe("useInstantOpen", () => {
     });
   });
 
+  describe("notice (D-044)", () => {
+    beforeEach(() => {
+      vi.useFakeTimers();
+    });
+
+    it("H1. noteLockedInput while locked shows the notice at once", async () => {
+      const h = await mount();
+      await h.act2(() => h.api().openInstant("a", "T"));
+      await h.render({ activeFilePath: "a" });
+      expect(h.api().notice).toBe(false);
+      await h.act2(() => h.api().noteLockedInput());
+      expect(h.api().locked).toBe(true);
+      expect(h.api().notice).toBe(true);
+    });
+
+    it("H2. unlock clears the notice; noteLockedInput while unlocked keeps it false", async () => {
+      const h = await mount();
+      await h.act2(() => h.api().openInstant("a", "T"));
+      await h.render({ activeFilePath: "a" });
+      await h.act2(() => h.api().noteLockedInput());
+      expect(h.api().notice).toBe(true);
+      await h.settle(h.calls[0], "resolve", "T");
+      expect(h.api().locked).toBe(false);
+      expect(h.api().notice).toBe(false);
+      await h.act2(() => h.api().noteLockedInput());
+      expect(h.api().notice).toBe(false);
+    });
+
+    it("H3. locked and nobody types: notice only after LOCK_NOTICE_MS", async () => {
+      const h = await mount();
+      await h.act2(() => h.api().openInstant("a", "T"));
+      await h.render({ activeFilePath: "a" });
+      await h.act2(() => void vi.advanceTimersByTime(LOCK_NOTICE_MS - 1));
+      expect(h.api().notice).toBe(false);
+      await h.act2(() => void vi.advanceTimersByTime(1));
+      expect(h.api().notice).toBe(true);
+    });
+  });
+
   it("calls nothing when the resolve arrives after unmount", async () => {
     const h = await mount();
     await h.act2(() => h.api().openInstant("a", "T"));
