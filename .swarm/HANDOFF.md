@@ -92,7 +92,7 @@ Both use the same heavy lock.
 
 Check with `git branch --list 'swarm/R-WS-*'` and `git worktree list`. A `+` in the branch list means a
 worktree is checked out.
-- **Review fixes (BLOCKING, before WS-14 and any cut-over):** the independent review of the WS port found 1 Critical (C1: unbounded memory via the actor mailbox and unparsed or uncharged frames) and 12 Important (I1-I12) problems. Report: notes folder `ws-review-001b6c6.md`; repro tests: `ws-review-repro.patch`. A subplanner is drafting `rust-server/docs/ws-review-fixes-plan.md` (file-disjoint waves RF-01…, PROPOSED D-071…). WS-14 is paused (WIP 93615fc on `swarm/R-WS-14-a1`).
+- **Review fixes (BLOCKING, before WS-14 and any cut-over).** Plan: `rust-server/docs/ws-review-fixes-plan.md`; decisions D-071 to D-080. Waves: 0 = RF-00 (seams, **running**, branch `swarm/R-RF-00-a1`); 1 = RF-01 frame gate, RF-02 socket layer, RF-03 actor (in parallel, after RF-00); 2 = RF-04, RF-05, RF-06. All briefs are in `.swarm/briefs/RF-0*.md`. After each wave, run all of test/ws/ on Rust. WS-14 is paused (WIP 93615fc on `swarm/R-WS-14-a1`); it restarts after wave 2, with `.github/workflows/ci.yml` and `tests/parity/src/server.ts` added to its owns (plan §4).
 - CI-1 and CI-2 are validated on Linux by sending fast-forward candidate commits on `feat/rust-server` to the coordinating session. It pushes them to PR #12 (ci.yml runs only on pull_request and on pushes to main) and reports the Linux parity job (~7 min). Don't set up a local VM.
 
 If a worker is gone (its session ended), see what its branch holds. Commit any WIP in its worktree, then start a
