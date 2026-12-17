@@ -642,7 +642,7 @@ export function EditorLayout({
       />}
 
       {notice}
-      {instant.lockedLong && (
+      {instant.notice && (
         <Notice className={noticeBar}>
           Loading the latest version of this file. You can edit it in a moment.
         </Notice>
@@ -949,6 +949,7 @@ export function EditorLayout({
                     onUnmergedEdits={(text) => setUnmergedTexts((prev) => [...prev, text])}
                     readOnly={readOnly}
                     locked={instant.locked}
+                    onLockedInput={instant.noteLockedInput}
                     collab={
                       collabEntry && collabEntry.projectId === projectId && collabEntry.path === activeFilePath
                         ? collabEntry.collab
