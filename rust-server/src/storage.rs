@@ -9,6 +9,9 @@ use crate::db::models::FileEntry;
 use crate::error::AppError;
 use crate::security::paths::resolve_project_path;
 
+/// `DATA_DIR/recovery/<id>/`: the shutdown's recovery files (D-076 amended, D-085).
+pub const RECOVERY_DIR: &str = "recovery";
+
 #[derive(Clone)]
 pub struct Storage {
     data_dir: PathBuf,
@@ -102,6 +105,16 @@ impl Storage {
         Ok(())
     }
 
+    /// Deletes `DATA_DIR/recovery/<id>/` with the project's recovery files (D-085.4); nothing
+    /// there is fine.
+    pub fn delete_recovery_dir(&self, id: &str) -> Result<(), AppError> {
+        let dir = resolve_project_path(&self.data_dir.join(RECOVERY_DIR), id, None)?;
+        if dir.exists() {
+            fs::remove_dir_all(dir)?;
+        }
+        Ok(())
+    }
+
     /// Byte-for-byte copy; the source must exist and the target must not.
     pub fn copy_project_dir(&self, from: &str, to: &str) -> Result<(), AppError> {
         let src = self.project_dir(from)?;
@@ -139,6 +152,9 @@ impl Storage {
         for id in ids {
             if let Err(e) = self.delete_project_dir(id) {
                 tracing::warn!("Could not remove the directory of deleted project {id}: {e}");
+            }
+            if let Err(e) = self.delete_recovery_dir(id) {
+                tracing::warn!("Could not remove the recovery files of deleted project {id}: {e}");
             }
         }
     }
