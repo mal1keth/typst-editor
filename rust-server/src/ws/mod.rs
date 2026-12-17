@@ -28,7 +28,7 @@ pub mod worker;
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::Instant;
 
 use axum::Router;
@@ -64,7 +64,6 @@ pub struct CollabDeps {
 
 /// What a new document actor is given: its mailbox, its key and generation, and the Collab
 /// whose shared parts (saved seqs, budgets, ledger, resets) it uses (§2.1).
-#[allow(dead_code)] // read by the document actor (WS-08b, wired by WS-08c)
 pub(crate) struct ActorSpawn {
     pub collab: Collab,
     pub key: String,
@@ -74,7 +73,7 @@ pub(crate) struct ActorSpawn {
     pub rx: mpsc::UnboundedReceiver<DocCmd>,
 }
 
-/// Starts a document actor (WS-08c wires doc.rs here).
+/// Starts a document actor (`spawn_doc_actor` in production).
 pub(crate) type SpawnActor = Arc<dyn Fn(ActorSpawn) + Send + Sync>;
 
 /// A live document: its mailbox and generation (§2.1 `DocEntry`).
@@ -90,7 +89,7 @@ struct Inner {
     limits: Limits,
     budgets: Budgets,
     ledger: MemoryLedger,
-    saved_seqs: Mutex<SavedSeqs>,
+    saved_seqs: Arc<Mutex<SavedSeqs>>,
     presence: Presence,
     registry: Mutex<HashMap<String, DocEntry>>,
     /// Doc key → when its document was last reset (§3.5), at most `reset_keys`.
@@ -137,15 +136,65 @@ fn dup(conn: &ConnInit) -> ConnInit {
     }
 }
 
-/// Until WS-08c wires doc.rs: no actor runs, so every Attach fails and the socket is told to
-/// come back later.
-fn unwired(spawn: ActorSpawn) {
-    tracing::error!("Yjs: no document actor is wired; {} cannot be opened", spawn.key);
+/// The registry as a document actor sees it (doc.rs `DocRegistry`). Weak, so actors never keep
+/// a dropped Collab alive.
+struct ActorRegistry(Weak<Inner>);
+
+impl doc::DocRegistry for ActorRegistry {
+    fn release(&self, key: &str, gen: u64) {
+        if let Some(inner) = self.0.upgrade() {
+            Collab { inner }.remove_entry(key, gen);
+        }
+    }
+
+    /// §3.5: a reset is allowed if the key's last one is more than `reset_window` ago; an
+    /// allowed one is recorded now.
+    fn claim_reset(&self, key: &str) -> bool {
+        let Some(inner) = self.0.upgrade() else { return false };
+        let collab = Collab { inner };
+        if collab.last_reset(key).is_some_and(|t| t.elapsed() <= collab.limits().reset_window) {
+            return false;
+        }
+        collab.record_reset(key);
+        true
+    }
+}
+
+/// Starts doc.rs's actor for `spawn` (§2.1). If its thread cannot start, the mailbox is
+/// dropped, so the Attach fails and `open` retries once, then refuses the socket.
+fn spawn_doc_actor(spawn: ActorSpawn) {
+    let ActorSpawn { collab, key, project_id, file_path, gen, rx } = spawn;
+    let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        tracing::error!("Yjs: no runtime to serve {key:?}");
+        return;
+    };
+    let d = &collab.inner.deps;
+    let deps = doc::DocDeps {
+        limits: collab.inner.limits.clone(),
+        save_debounce: d.config.yjs_save_debounce,
+        gc_delay: d.config.yjs_gc,
+        persist: persist::PersistDeps {
+            db: d.db.clone(),
+            storage: d.storage.clone(),
+            locks: d.locks.clone(),
+            thumbnails: d.thumbnails.clone(),
+        },
+        budgets: collab.inner.budgets.clone(),
+        saved_seqs: collab.inner.saved_seqs.clone(),
+        ledger: collab.inner.ledger.clone(),
+        pool: d.pool.clone(),
+        handle,
+    };
+    let registry = Arc::new(ActorRegistry(Arc::downgrade(&collab.inner)));
+    if let Err(e) = doc::start(key.clone(), project_id, file_path, gen, rx, deps, registry) {
+        tracing::error!("Yjs: cannot start the actor of {key:?}: {e}");
+        collab.remove_entry(&key, gen);
+    }
 }
 
 impl Collab {
     pub fn new(deps: CollabDeps) -> Collab {
-        Collab::with_spawner(deps, Arc::new(unwired))
+        Collab::with_spawner(deps, Arc::new(spawn_doc_actor))
     }
 
     /// A Collab whose documents are served by actors that `spawn` starts.
@@ -154,7 +203,7 @@ impl Collab {
         let inner = Inner {
             budgets: Budgets::new(&limits),
             ledger: MemoryLedger::new(limits.memory_budget_bytes),
-            saved_seqs: Mutex::new(SavedSeqs::new(limits.saved_seq_docs)),
+            saved_seqs: Arc::new(Mutex::new(SavedSeqs::new(limits.saved_seq_docs))),
             presence: Presence::new(),
             registry: Mutex::new(HashMap::new()),
             resets: Mutex::new(HashMap::new()),
@@ -179,16 +228,6 @@ impl Collab {
         &self.inner.budgets
     }
 
-    #[allow(dead_code)] // used by the document actor (WS-08b, wired by WS-08c)
-    pub(crate) fn ledger(&self) -> &MemoryLedger {
-        &self.inner.ledger
-    }
-
-    #[allow(dead_code)] // used by the document actor (WS-08b, wired by WS-08c)
-    pub(crate) fn saved_seqs(&self) -> MutexGuard<'_, SavedSeqs> {
-        lock(&self.inner.saved_seqs)
-    }
-
     pub(crate) fn presence(&self) -> &Presence {
         &self.inner.presence
     }
@@ -199,13 +238,11 @@ impl Collab {
     }
 
     /// When `key`'s document was last reset (§3.5).
-    #[allow(dead_code)] // used by the document actor (WS-08b, wired by WS-08c)
     pub(crate) fn last_reset(&self, key: &str) -> Option<Instant> {
         lock(&self.inner.resets).get(key).copied()
     }
 
     /// Records a reset of `key` now; the oldest record goes past `reset_keys`.
-    #[allow(dead_code)] // used by the document actor (WS-08b, wired by WS-08c)
     pub(crate) fn record_reset(&self, key: &str) {
         let mut resets = lock(&self.inner.resets);
         resets.insert(key.to_owned(), Instant::now());
@@ -333,9 +370,13 @@ impl Collab {
         join_all(answers).await;
     }
 
-    /// Save every dirty document (shutdown, D-025).
+    /// Shutdown (§2.7, D-025): every document saves if dirty, closes its sockets 1001 and
+    /// unloads; then the apply workers are stopped.
     pub async fn flush_all(&self) {
         Collab::ask_all(self.matching(None, None, false), |reply| DocCmd::Shutdown { reply }).await;
+        if let Some(pool) = &self.inner.deps.pool {
+            pool.shutdown().await;
+        }
     }
 
     /// Save the project's dirty documents; the caller holds no project guard (L6, §2.6).
@@ -368,9 +409,10 @@ impl Collab {
     }
 }
 
-/// `/ws/yjs/...`; empty until WS-08c mounts `route::upgrade`, so `/ws/*` stays a 404 (D-009).
+/// `GET /ws/yjs/{project}/{*file}` (H1, Node's path shape); every other `/ws/*` path stays a
+/// 404 (D-009).
 pub fn router() -> Router<AppState> {
-    Router::new()
+    Router::new().route("/ws/yjs/{project}/{*file}", axum::routing::get(route::upgrade))
 }
 
 #[cfg(test)]
