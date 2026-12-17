@@ -57,3 +57,4 @@
 - `cargo.sh test --lib ws::` needs the server binary for mirror:: tests: run `bash .swarm/cargo.sh build` first.
 - `cargo.sh both <args>` passes args to build too: run `cargo.sh build` then `cargo.sh test --lib ws::x` separately.
 - heavy.sh now allows 2 heavy jobs at once (slot 1 = /tmp/typst-editor-heavy.lock, slot 2 = .lock.2; cargo capped at 4 jobs). **Timing-sensitive runs (benchmarks, latency, RSS, calibration, attack acceptance) must use `HEAVY_EXCLUSIVE=1 bash .swarm/heavy.sh …`** so no parallel build skews them.
+- Don't start a parity run in parallel with cargo build in the same worktree: the server binary is stale or missing then and every test fails at once.
