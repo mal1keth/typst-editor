@@ -44,7 +44,7 @@ interface EditorPanelProps {
 // when initialContent, onChange identity or collab changes. Since onChange uses the
 // onChangeRef pattern, it stays stable — so the editor is fully isolated
 // from compilation/preview updates.
-function lockExtensions(locked: boolean, notify: () => void) {
+function lockExtensions(locked: boolean, notify: () => void, notifySync: () => void) {
   return locked
     ? [
         EditorState.readOnly.of(true),
@@ -59,7 +59,7 @@ function lockExtensions(locked: boolean, notify: () => void) {
         ),
         EditorView.domEventHandlers({
           beforeinput: () => {
-            notify();
+            notifySync();
             return false;
           },
         }),
@@ -92,6 +92,9 @@ export const EditorPanel = memo(function EditorPanel({ initialContent, onChange,
   const notifyLocked = useCallback(() => {
     queueMicrotask(() => onLockedInputRef.current?.());
   }, []);
+  const notifyLockedSync = useCallback(() => {
+    onLockedInputRef.current?.();
+  }, []);
   const onUnmergedRef = useRef(onUnmergedEdits);
   onUnmergedRef.current = onUnmergedEdits;
 
@@ -121,7 +124,7 @@ export const EditorPanel = memo(function EditorPanel({ initialContent, onChange,
           },
         }),
         jumpHighlight(),
-        lockCompartment.of(lockExtensions(lockedRef.current, notifyLocked)),
+        lockCompartment.of(lockExtensions(lockedRef.current, notifyLocked, notifyLockedSync)),
       ],
     });
 
@@ -150,7 +153,7 @@ export const EditorPanel = memo(function EditorPanel({ initialContent, onChange,
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => {
-    viewRef.current?.dispatch({ effects: lockCompartment.reconfigure(lockExtensions(locked, notifyLocked)) });
+    viewRef.current?.dispatch({ effects: lockCompartment.reconfigure(lockExtensions(locked, notifyLocked, notifyLockedSync)) });
   }, [locked, lockCompartment, notifyLocked]);
 
   useEffect(() => {
