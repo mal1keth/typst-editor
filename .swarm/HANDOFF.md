@@ -99,8 +99,8 @@ worktree is checked out.
 - **Review round 2** (re-verification of 7736dc1: notes folder `ws-review-fixes-7736dc1.md` and `ws-review-repro-7736dc1.patch`). Plan: `rust-server/docs/ws-review-fixes-plan-2.md`; decisions D-083 to D-090 (D-086 replaces D-077; D-087 replaces D-081). Waves:
   - 0: RF2-00, seams (merged);
   - 1: RF2-01 frame floor (merged; N0 fixed, the RSS gap went from 531 MB to 47 MB), RF2-03 actor and real pool (merged), RF2-04 shutdown recovery (merged; N2 fixed);
-  - 2: RF2-02 identities (**running**), RF2-05 presence (merged), RF2-06 env vars (merged: YJS_{SOCKET,DOC,PROCESS}_INFLIGHT_BYTES, YJS_AWARENESS_{BURST,REFILL}_BYTES).
-  The briefs are `.swarm/briefs/RF2-*.md`. Then WS-14 (attempt 3), then a candidate head for CI and re-review.
+  - 2: RF2-02 identities (merged), RF2-05 presence (merged), RF2-06 env vars (merged: YJS_{SOCKET,DOC,PROCESS}_INFLIGHT_BYTES, YJS_AWARENESS_{BURST,REFILL}_BYTES).
+  **Round 2 complete.** Next: a full verification of the tip, then a candidate for CI and re-review, with WS-14 attempt 3 (`swarm/R-WS-14-a3`) in parallel.
 - CI-1 and CI-2 are validated on Linux by sending fast-forward candidate commits on `feat/rust-server` to the coordinating session. It pushes them to PR #12 (ci.yml runs only on pull_request and on pushes to main) and reports the Linux parity job (~7 min). Don't set up a local VM.
 
 If a worker is gone (its session ended), see what its branch holds. Commit any WIP in its worktree, then start a
