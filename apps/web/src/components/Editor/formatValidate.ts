@@ -412,6 +412,23 @@ function contentArgs(next: TNode): TNode[] {
   return args && args.kind === "Args" ? args.children.filter((c) => c.kind === "ContentBlock") : [];
 }
 
+/** D-058(h): every content argument of a call, named (`caption: [..]`) or not. */
+function allContentArgs(next: TNode): TNode[] {
+  if (next.kind === "ContentBlock") return [next];
+  if (next.kind !== "FuncCall") return [];
+  const args = next.children[next.children.length - 1];
+  if (!args || args.kind !== "Args") return [];
+  const out: TNode[] = [];
+  for (const c of args.children) {
+    if (c.kind === "ContentBlock") out.push(c);
+    else if (c.kind === "Named") {
+      const v = c.children[c.children.length - 1];
+      if (v && v.kind === "ContentBlock") out.push(v);
+    }
+  }
+  return out;
+}
+
 function markupOf(block: TNode): TNode | null {
   return block.children.find((c) => c.kind === "Markup") ?? null;
 }
@@ -466,7 +483,6 @@ function blocksOf(root: TNode, text: string): Block[] {
   // paragraph is shared across content-block boundaries.
   const state: { para: Block | null } = { para: null };
   const visit = (markup: TNode, owner: Block | null, depth: number, scope: string): void => {
-    let containers = 0;
     const extend = (from: number, to: number): void => {
       if (owner) {
         owner.to = Math.max(owner.to, to);
@@ -535,6 +551,13 @@ function blocksOf(root: TNode, text: string): Block[] {
           if (isBlockCall(next, text)) {
             state.para = null;
             out.push({ kind: "x", scope, from: n.from, to: end, contentFrom: n.from });
+            // D-058(h): each content argument is its own scope of paragraphs
+            // (its text never joins text outside the call).
+            for (const cb of allContentArgs(next)) {
+              const m = markupOf(cb);
+              if (m) visit(m, null, 0, `${scope}/${cb.from}`);
+              state.para = null;
+            }
             break;
           }
           // D-057(b): `#box[…]` and `#footnote[…]` extend the outer paragraph
@@ -543,17 +566,13 @@ function blocksOf(root: TNode, text: string): Block[] {
           // stays open across the call.
           if (next.kind === "FuncCall" && OWN_SCOPE_FUNCS.has(calleeName(next, text) ?? "")) {
             extend(n.from, end);
-            // Only a call with a block-holding argument counts towards the
-            // scope numbering, as for a flattening container below.
-            if (containerArgs(next, text).length === 0) break;
             const open = state.para;
             for (const cb of contentArgs(next)) {
               const m = markupOf(cb);
               if (m && holdsBlocks(m, text)) {
                 state.para = null;
-                visit(m, null, 0, `${scope}/${containers}`);
+                visit(m, null, 0, `${scope}/${cb.from}`);
               }
-              containers++;
             }
             state.para = open;
             break;
@@ -563,8 +582,7 @@ function blocksOf(root: TNode, text: string): Block[] {
           if (containerArgs(next, text).length > 0) {
             for (const cb of contentArgs(next)) {
               const m = markupOf(cb);
-              if (m) visit(m, owner, 0, `${scope}/${containers}`);
-              containers++;
+              if (m) visit(m, owner, 0, `${scope}/${cb.from}`);
             }
             break;
           }
@@ -581,6 +599,39 @@ function blocksOf(root: TNode, text: string): Block[] {
   };
   visit(root, null, 0, "");
   return out.sort((a, b) => a.from - b.from);
+}
+
+/**
+ * A content block's scope is named by the offset of its `[` (D-058(h)), so an
+ * edit that changes whether an earlier content block holds blocks (bullet off
+ * on its only item) doesn't renumber the scopes after it. For `after`, each
+ * offset is mapped back to the same `[` in `before`; a `[` the edit made or
+ * moved into its own text gets a name no `before` scope has.
+ */
+function scopeInBefore(scope: string, before: string, after: string, parts: EditPart[]): string {
+  if (scope === "") return scope;
+  return scope
+    .split("/")
+    .slice(1)
+    .map((seg) => {
+      const a = Number(seg);
+      let c: number | null = null;
+      let delta = 0;
+      let inside = false;
+      for (const p of parts) {
+        const sp = p.span;
+        if (sp.afterTo <= a) delta += sp.beforeTo - sp.beforeFrom - (sp.afterTo - sp.afterFrom);
+        else if (sp.afterFrom <= a) {
+          inside = true;
+          // The same `[` in the span, counted from its start or from its end.
+          for (const cand of [sp.beforeFrom + (a - sp.afterFrom), sp.beforeTo - (sp.afterTo - a)]) {
+            if (cand >= sp.beforeFrom && cand < sp.beforeTo && before.charAt(cand) === "[" && after.charAt(a) === "[") c = cand;
+          }
+        }
+      }
+      return `/${inside ? (c ?? `new${a}`) : a + delta}`;
+    })
+    .join("");
 }
 
 /** A block's kind within its content-block scope (D-053(a)). */
@@ -623,6 +674,7 @@ function blockProblem(
 ): string | null {
   const bb = blocksOf(beforeRoot, before);
   const ba = blocksOf(afterRoot, after);
+  for (const b of ba) b.scope = scopeInBefore(b.scope, before, after, parts);
   const inB = blockIndex(bb, before.length);
   const inA = blockIndex(ba, after.length);
   const lineParts = parts.filter(isLinePart);
@@ -647,11 +699,19 @@ function blockProblem(
     source.set(a, src);
     return null;
   };
+  const pending: Array<[number, number]> = [];
   const keep = (c: number, m: number): string | null => {
     if (/\s/.test(before.charAt(c))) return null;
     const b = inB[c]!;
     const a = m >= 0 && m < after.length ? inA[m]! : -1;
     if (b >= 0 && target[b]) return note(a, TARGET);
+    // D-058(h): the call around a content block that held only the target
+    // (`#text(fill: red)[\n- a\n]`) sits in no block; once the target is
+    // plain text, the call joins the target's own paragraph (checked below).
+    if (b < 0 && a >= 0) {
+      pending.push([a, c]);
+      return null;
+    }
     if (b < 0 || a < 0) return b === a ? null : `text at ${c + base} moved ${b < 0 ? "into" : "out of"} a block`;
     if (key(bb[b]!) !== key(ba[a]!)) return `a ${key(bb[b]!)} block became ${key(ba[a]!)}`;
     const img = image.get(b);
@@ -684,6 +744,9 @@ function blockProblem(
       const problem = note(inA[m]!, TARGET);
       if (problem) return problem;
     }
+  }
+  for (const [a, c] of pending) {
+    if (source.get(a) !== TARGET) return `text at ${c + base} moved into a block`;
   }
   // Blocks with no kept text: only an edit's own blocks, which must match.
   const lost = bb

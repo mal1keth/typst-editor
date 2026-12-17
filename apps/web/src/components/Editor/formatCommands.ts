@@ -719,7 +719,21 @@ const TERM_LINE = /^\s*\/\s/;
 function lineRefusal(ctx: Ctx, lines: Array<{ from: number; to: number }>, keepsLabels: (l: { from: number; to: number }) => boolean): string | null {
   for (const l of lines) {
     if (ctx.codeLines.some(([a, b]) => l.from <= b && a <= l.to)) return "the line holds a code statement";
-    if (ctx.blocks.some((b) => b.kind === "x" && b.from <= l.to && l.from <= b.to)) return "the line is part of a raw block, figure or equation";
+    // D-058(h): a line wholly inside a paragraph, item or heading in the content of a figure, `#block[…]`
+    // and the like is an ordinary line.
+    const inner = (x: Block) =>
+      ctx.blocks.some(
+        (i) =>
+          i.kind !== "x" &&
+          x.from < i.from &&
+          i.to <= x.to &&
+          i.scope.startsWith(x.scope + "/") &&
+          i.from <= l.to &&
+          l.from <= i.to &&
+          /^\s*$/.test(ctx.text.slice(l.from, Math.max(l.from, i.from))) &&
+          /^\s*$/.test(ctx.text.slice(Math.min(l.to, i.to), l.to)),
+      );
+    if (ctx.blocks.some((b) => b.kind === "x" && b.from <= l.to && l.from <= b.to && !inner(b))) return "the line is part of a raw block, figure or equation";
     if (ctx.brackets.some((p) => l.from <= p && p < l.to)) return "the line holds a content block's bracket";
     if (!keepsLabels(l) && ctx.labels.some((x) => l.from <= x.from && x.to <= l.to)) return "the line holds a label";
   }
