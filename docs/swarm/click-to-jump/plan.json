@@ -781,6 +781,28 @@
       ],
       "acceptance": "bite per spec; web type-check && lint",
       "spec": "SEE specs/V-3.md"
+    },
+    {
+      "id": "V-4",
+      "title": "Verifier wiring fixes and trust mode",
+      "kind": "fix",
+      "tier": "std",
+      "risk": "high",
+      "owns": [
+        "apps/web/src/lib/openVerifier.ts",
+        "apps/web/src/components/Layout/EditorLayout.tsx"
+      ],
+      "reads": [],
+      "decisions": [
+        "D-039",
+        "D-040",
+        "D-041"
+      ],
+      "depends_on": [
+        "V-2"
+      ],
+      "acceptance": "pnpm --filter @typst-editor/web type-check && pnpm --filter @typst-editor/web lint && pnpm --filter @typst-editor/web test && bash $HEAVY pnpm --filter @typst-editor/web build",
+      "spec": "SEE specs/V-4.md"
     }
   ]
 }

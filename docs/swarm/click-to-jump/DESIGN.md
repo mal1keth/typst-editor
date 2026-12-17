@@ -883,3 +883,18 @@ Decision:
    check, that typing on it is never lost (merged, or offered as unmerged edits / held content), and that
    no HTTP save ever writes typing made on the stale text.
 Applies to: V-3, V-4
+
+## D-041: Planner review of V-2 (D-039 wiring)
+Decision (leaf V-4, EditorLayout + openVerifier):
+1. `httpSave(path, content)`: the non-active-path branch comes FIRST (`saveFile(path, content)` only);
+   the `collaborationSaves(collabRef.current)` check applies only to the active file. (A held save for a
+   file the user has left must not be skipped because the new file's collaboration saves.)
+2. `onMismatch`: first clear a pending debounced save timer; then report the editor text as unmerged
+   when the user changed it: `editorText !== null && editorText !== serverText && editorText !==
+   savedContentRef.current.get(path)` (the text the editor was opened with), whether or not a save was
+   held. (Typing within the 1.5 s save debounce is otherwise lost on the remount.)
+3. The GitHub-push flush path: when `!verifier.isVerified(path)`, call `verifier.requestSave(path,
+   content)` and throw `new Error("The open file is still loading; push again in a moment.")` instead
+   of saving.
+4. D-040 items 1–2 (trust mode).
+Applies to: V-4
