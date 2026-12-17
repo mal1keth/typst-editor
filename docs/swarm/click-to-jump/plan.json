@@ -12,7 +12,9 @@
     "apps/web/src/lib/openVerifier.integration.test.ts",
     "apps/web/src/components/Editor/EditorPanel.test.ts",
     "apps/web/src/stores/projectStore.openSeq.test.ts",
-    "apps/web/src/hooks/useSourceJump.race.test.ts"
+    "apps/web/src/hooks/useSourceJump.race.test.ts",
+    "apps/web/src/hooks/useInstantOpen.test.ts",
+    "apps/web/src/components/Editor/EditorPanel.lock.test.ts"
   ],
   "leaves": [
     {
@@ -888,6 +890,66 @@
       "depends_on": [],
       "acceptance": "bite vs current; web lint",
       "spec": "SEE specs/V-6.md"
+    },
+    {
+      "id": "K-impl",
+      "title": "Read-only until checked; no held saves",
+      "kind": "fix",
+      "tier": "std",
+      "risk": "high",
+      "owns": [
+        "apps/web/src/lib/openVerifier.ts",
+        "apps/web/src/components/Editor/EditorPanel.tsx",
+        "apps/web/src/hooks/useInstantOpen.ts",
+        "apps/web/src/components/Layout/EditorLayout.tsx"
+      ],
+      "reads": [],
+      "decisions": [
+        "D-043"
+      ],
+      "depends_on": [],
+      "acceptance": "pnpm --filter @typst-editor/web type-check && pnpm --filter @typst-editor/web lint && pnpm --filter @typst-editor/web test && bash $HEAVY pnpm --filter @typst-editor/web build",
+      "spec": "SEE specs/K-impl.md"
+    },
+    {
+      "id": "K-1",
+      "title": "Checks for the verifier and useInstantOpen",
+      "kind": "check",
+      "tier": "std",
+      "risk": "normal",
+      "owns": [
+        "apps/web/src/lib/openVerifier.test.ts",
+        "apps/web/src/hooks/useInstantOpen.test.ts"
+      ],
+      "reads": [
+        "apps/web/src/components/Editor/EditorPanel.test.ts"
+      ],
+      "decisions": [
+        "D-043"
+      ],
+      "depends_on": [],
+      "acceptance": "bite per spec; web lint",
+      "spec": "SEE specs/K-1.md"
+    },
+    {
+      "id": "K-2",
+      "title": "Checks for the editor lock and stale-text integration",
+      "kind": "check",
+      "tier": "std",
+      "risk": "normal",
+      "owns": [
+        "apps/web/src/components/Editor/EditorPanel.lock.test.ts",
+        "apps/web/src/lib/openVerifier.integration.test.ts"
+      ],
+      "reads": [
+        "apps/web/src/components/Editor/EditorPanel.test.ts"
+      ],
+      "decisions": [
+        "D-043"
+      ],
+      "depends_on": [],
+      "acceptance": "bite per spec; web lint",
+      "spec": "SEE specs/K-2.md"
     }
   ]
 }

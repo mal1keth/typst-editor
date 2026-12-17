@@ -931,3 +931,117 @@ With D-039 the cross-file jump no longer depends on the network: the fetch (~212
 (~228 ms) finish after the cursor is placed. Stale compiled text (two lines added on the server first):
 the jump lands at once, the first sync brings the server text, and the re-placement puts the cursor on
 the same sentence two lines lower; no unmerged notice (nothing typed).
+
+## Round 9: independent review of PR #17 (2026-12-17)
+
+## D-043: No held saves. A file opened from compiled text is read-only until checked (supersedes D-039 item 1's held saves and D-041)
+The review found that holding typing made on unverified text cannot be made safe without many special
+cases: C1 (a held snapshot released after more typing doubles text through the binding's rebase), I1
+(held typing dropped on mismatch after leaving the file, on History open, on reopening the path), I2 (the
+tree re-selecting the active unverified file marks it verified), I3 (held forever after two failures; no
+unload guard or unsaved state), M1–M4. Decision: nothing is ever typed on unverified text, so nothing is
+held. Display and cursor placement stay instant (D-039's gain); editing starts when the check passes, which
+is about one GET (≈330 ms median in production), the same moment editing started before D-039. Keys pressed
+in that window are ignored; a notice explains a lock longer than 1.5 s.
+1. `apps/web/src/lib/openVerifier.ts` (rewrite; `instantOpenMode` unchanged):
+   ```ts
+   export const VERIFY_RETRY_BASE_MS = 2000;
+   export const VERIFY_RETRY_MAX_MS = 30_000;
+   export interface OnlineTarget {
+     addEventListener(type: "online", l: () => void): void;
+     removeEventListener(type: "online", l: () => void): void;
+   }
+   export interface OpenVerifier {
+     openUnverified(projectId: string, path: string, text: string): void;
+     markSynced(path: string): void;
+     forget(path: string): void;
+     clear(): void;
+     dispose(): void;
+     isVerified(path: string): boolean;
+   }
+   export function createOpenVerifier(opts: {
+     fetchText: (projectId: string, path: string) => Promise<string>;
+     onVerified: (path: string) => void;
+     onMismatch: (info: { projectId: string; path: string; serverText: string }) => void;
+     normalize?: (s: string) => string;          // default identity
+     online?: OnlineTarget | null;               // default: globalThis.window if it has addEventListener, else null
+     setTimer?: (fn: () => void, ms: number) => unknown;  // default setTimeout
+     clearTimer?: (handle: unknown) => void;              // default clearTimeout
+   }): OpenVerifier;
+   ```
+   - At most one record per path: `{ projectId, opened: normalize(text), token, attempt, timer }`.
+     `isVerified(path)` is `!records.has(path)`.
+   - `openUnverified`: replaces the path's record (new token, attempt 0, cancels its timer) and calls
+     `fetchText(projectId, path)`.
+   - Resolve with the current token and the record present: `normalize(server) === opened` → delete
+     record, `onVerified(path)`; else → delete record, `onMismatch({ projectId, path, serverText:
+     normalize(server) })`.
+   - Reject with the current token: `attempt += 1`; retry after `min(BASE * 2 ** (attempt - 1), MAX)`
+     (2, 4, 8, 16, 30, 30, … s), forever.
+   - An `online` event retries at once every record waiting for a retry (timer cancelled, attempt kept).
+     The listener is added on creation and removed by `dispose`.
+   - `markSynced(path)`: if a record exists, delete it (cancel timer) and `onVerified(path)`.
+   - `forget(path)`: delete the record (cancel timer); no callback. `clear()`: forget all.
+   - `dispose()`: `clear()`, remove the online listener, and from then on no callback ever fires and every
+     method is a no-op (`isVerified` returns true). Idempotent.
+2. `EditorPanel` prop `locked?: boolean` (default false), through a compartment: locked →
+   `[EditorState.readOnly.of(true), Prec.highest(EditorState.changeFilter.of((tr) =>
+   tr.annotation(bindAnnotation) === true || tr.annotation(ySyncAnnotation) !== undefined))]`, else `[]`;
+   reconfigured when the prop changes. Selection, scrolling and jump placements still work; the binding's
+   own and remote transactions still change the text; every other change (typing, paste, format bar,
+   commands) is dropped.
+3. New hook `apps/web/src/hooks/useInstantOpen.ts`:
+   ```ts
+   export const LOCK_NOTICE_MS = 1500;
+   export function useInstantOpen(opts: {
+     projectId: string;
+     activeFilePath: string | null;
+     collab: CollabState | null;            // the active file's collaboration, or null
+     mode: InstantOpenMode;
+     openFileInstant: (path: string, text: string) => void;
+     fetchFileText: (projectId: string, path: string) => Promise<string>;
+     onMismatch: (path: string, serverText: string) => void;
+   }): {
+     locked: boolean;      // activeFilePath !== null && !isVerified(activeFilePath)
+     lockedLong: boolean;  // locked continuously for LOCK_NOTICE_MS
+     openInstant(path: string, compiledText: string): void;
+     isVerified(path: string): boolean;
+     forget(path: string): void;
+     clear(): void;
+   };
+   ```
+   - One verifier per hook instance (`useState` lazy init), disposed on unmount. Callbacks read the
+     latest `opts` through a ref. Verification changes re-render (a version counter in state).
+   - `openInstant(path, text)`: `openFileInstant(path, text)`; mode "verify" → `openUnverified(projectId,
+     path, text)`; mode "trust" → `forget(path)`.
+   - The verifier's `onMismatch(info)`: ignored unless `info.projectId === projectId` and `info.path ===
+     activeFilePath`; else `opts.onMismatch(path, serverText)`.
+   - When `activeFilePath` changes, the previous path's record (if any) is forgotten (nothing can have
+     been typed there).
+   - An effect on `[collab, activeFilePath]` subscribes `textSource(collab).onSync`: when `synced()` →
+     `markSynced(activeFilePath)`; it also calls that at once if `synced()` is already true (review M4);
+     unsubscribes in cleanup.
+   - `lockedLong`: becomes true LOCK_NOTICE_MS after `locked` became true (timer), false when unlocked.
+4. EditorLayout:
+   - Remove the verifier, `httpSave` and every held-save path; the save timer and `flushSave` go back to
+     saving directly (`notePresyncSave(current)` then `saveFile`), as before D-039; their
+     `collaborationSaves` checks stay. Remove the push-flush unverified guard (D-041.3): nothing can be
+     typed on unverified text.
+   - `const instant = useInstantOpen({ projectId, activeFilePath, collab: <the active collab or null>,
+     mode: instantOpenMode({ readOnly, shareToken, templateSlug }), openFileInstant, fetchFileText:
+     (pid, p) => useProjectStore.getState().fetchFileText(p) /* pid checked by the hook */, onMismatch })`.
+     `onMismatch(path, serverText)`: set the store's `activeFileContent` and `contentRef.current` to
+     `serverText`, bump `editorResetKey`, `sourceJump.reapply(path)`.
+   - `handleOpenFile(path, compiledText?)`: `flushSave()`; with `compiledText` and a loaded project →
+     `instant.openInstant(path, compiledText)`; else if `path === activeFilePath &&
+     !instant.isVerified(path)` → return (review I2); else `instant.forget(path); openFile(path)`.
+   - `<EditorPanel locked={instant.locked} …>`; when `instant.lockedLong`, show a notice above the editor
+     (same style as the existing editor notices): "Loading the latest version of this file. You can edit
+     it in a moment."
+   - `handleResetFile` → `instant.forget(path)` before it remounts; `onPullComplete` and the auto-pull
+     success path → `instant.clear()`; file delete → `instant.forget(path)` (review M2).
+   - `projectStore.fetchFileText` is unchanged; the hook passes `projectId` and ignores results for another
+     project (review M1).
+5. Review M5 (display only): in a "trust" session (read-only, share link, template) whose collaboration
+   never syncs, the compiled text stays on screen. Nothing is saved from it. Accepted.
+Applies to: K-1..K-6
