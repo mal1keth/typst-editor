@@ -22,7 +22,8 @@ import {
   type FormatFn,
   type TypstColour,
 } from "./formatCommands";
-import { REFUSAL_MESSAGE, isRefusal, type FormatResult } from "./formatResult";
+import { REFUSAL_MESSAGE } from "./formatResult";
+import { applyFormat } from "./formatRun";
 import { cx } from "@/components/ui/cx";
 
 const IS_MAC = typeof navigator !== "undefined" && navigator.platform.includes("Mac");
@@ -277,10 +278,7 @@ export function FormatBar({ getView }: { getView: () => EditorView | null }) {
   const runFormat = useCallback(
     (fn: FormatFn) =>
       withView((v) => {
-        const res: FormatResult = fn(v.state);
-        if (res === null) return;
-        if (isRefusal(res)) showRefusal();
-        else v.dispatch(res);
+        if (applyFormat(v, fn) === "refused") showRefusal();
       }),
     [withView, showRefusal],
   );
