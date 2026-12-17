@@ -1435,10 +1435,14 @@ Otherwise:
 - **(h) False refusals the breakdown found:** content in block functions (a figure caption) is treated as
   paragraphs (N-9), and bullet off on a sole list item inside a content block is accepted when the oracle
   shows it renders correctly (N-9/N-15).
-- **Still refused, pending Adi's answer:** words in code statements, label names, list number markers, the
-  maths button on a multi-letter word, whitespace-only selections and a cursor on a blank line. typst.app
-  edits these into compile errors or invisible changes.
+- **Still refused, with a message (Adi, 2026-12-17: "Refuse, with message").** Words in code statements,
+  label names, list number markers, the maths button on a multi-letter word, whitespace-only selections and
+  a cursor on a blank line. typst.app edits these into compile errors or invisible changes, so a refusal
+  that says why is strictly better.
+- **(i) Refusals say why.** Today every refusal shows "Can't format this selection here." Each internal
+  reason maps to a short plain message that says why and, where it can, what to do instead (for example
+  code, a label, a list marker, a maths word, nothing selected). Unknown reasons keep the generic message.
 - **Oracle.** The render fuzz judges each new behaviour by its intent (each block's text formatted; the
   converted line its own block; `x` bold in maths; the union formatted; the whole element formatted; an
   empty wrapper and no other change). Unit tests for every case above fail before the change.
-Applies to: Q-01 … Q-05
+Applies to: Q-01 … Q-06
