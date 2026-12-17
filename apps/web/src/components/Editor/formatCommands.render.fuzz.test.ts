@@ -271,6 +271,8 @@ interface Rendered {
   outside: Block;
   /** References and ids, in order. */
   anchors: string[];
+  /** Q-08: one block per footnote entry (judged against the footnote's own text); never list items of the flow. */
+  notes: Block[];
 }
 
 function fmtKey(el: El): string | null {
@@ -298,6 +300,7 @@ function fmtKey(el: El): string | null {
 function analyse(html: string): Rendered {
   const root = parseHtml(html);
   const blocks: Block[] = [];
+  const notes: Block[] = [];
   const anchors: string[] = [];
   const parts = new Map<Block, { text: string[]; plain: string[] }>();
   const newBlock = (kind: string): Block => {
@@ -306,14 +309,38 @@ function analyse(html: string): Rendered {
     return b;
   };
   const outside = newBlock("outside");
-  const walk = (n: El | string, cur: Block, lists: string[], parent?: El): void => {
+  const walk = (n: El | string, cur: Block, lists: string[], parent?: El, inNotes = false): void => {
     if (typeof n === "string") {
       parts.get(cur)!.text.push(n);
       parts.get(cur)!.plain.push(n);
       return;
     }
     // D-057(e): footnote entries render at the page bottom: they are not blocks of the flow.
-    if (n.tag === "section" && n.attrs.role === "doc-endnotes") return;
+    // Q-08: read the section as separate "note" blocks, for judging edits inside footnotes only.
+    if (n.tag === "section" && n.attrs.role === "doc-endnotes") {
+      for (const c of n.children) walk(c, outside, [], n, true);
+      return;
+    }
+    if (inNotes) {
+      let target = cur;
+      if (n.tag === "li") {
+        target = newBlock("note");
+        notes.push(target);
+      }
+      if (n.tag === "br") {
+        parts.get(target)!.text.push(" ");
+        parts.get(target)!.plain.push(" ");
+        return;
+      }
+      const key = fmtKey(n);
+      if (key && target.kind === "note") {
+        const list = target.fmt.get(key) ?? [];
+        list.push(norm(textOf(n)));
+        target.fmt.set(key, list);
+      }
+      for (const c of n.children) walk(c, target, lists, n, true);
+      return;
+    }
     if (n.attrs.id !== undefined) anchors.push(`#${n.attrs.id}`);
     let target = cur;
     const h = /^h([1-6])$/.exec(n.tag);
@@ -355,7 +382,7 @@ function analyse(html: string): Rendered {
     // Numbering may run straight into the heading's text (`1.0.1.@loc`, an empty first child).
     if (b.kind.startsWith("h")) b.plain = b.plain.replace(/^\d+(\.\d+)*(\.?(\s+|$)|\.(?=\S))/, "");
   }
-  return { blocks, outside, anchors };
+  return { blocks, outside, anchors, notes };
 }
 
 // ---------------------------------------------------------------- generator
@@ -889,6 +916,19 @@ const WORD_CHAR = /[\p{L}\p{N}\p{M}_'’]/u;
 const LABEL_RE = /<[\p{L}\p{N}_][\p{L}\p{N}_\-.:]*>/gu;
 const BLOCK_MARKER = /^\s*(?:=+|[-+]|\d+\.)\s/;
 
+/** The link, reference or one-line raw span a position lies strictly inside (D-058 amendment, Q-08), or null. */
+function unitAround(doc: string, pos: number): [number, number] | null {
+  let found: [number, number] | null = null;
+  const rec = (n: TNode) => {
+    if ((n.kind === "Link" || n.kind === "Ref" || n.kind === "Raw") && n.from < pos && pos < n.to && !doc.slice(n.from, n.to).includes("\n")) {
+      found = [n.from, n.to];
+    }
+    for (const ch of n.children) rec(ch);
+  };
+  rec(parseTypst(doc));
+  return found;
+}
+
 /**
  * The range bold..smallCaps and inline raw act on: the word around a cursor, or
  * the selection shrunk as D-052(a) says: trim whitespace and newlines; move a
@@ -899,6 +939,10 @@ function targetRange(doc: string, s: Sel): [number, number] {
   let a = Math.min(s.anchor, s.head);
   let b = Math.max(s.anchor, s.head);
   if (a === b) {
+    // D-058 amendment (Q-08): a bare cursor strictly inside a link, reference or one-line raw span counts as inside a word:
+    // the unit is the whole element.
+    const unit = unitAround(doc, a);
+    if (unit) return unit;
     // D-058(g): an emphasis delimiter `_` is markup, not part of a word (`‸_e_` touches markup).
     const delims = new Set(leaves(parseTypst(doc)).filter((l) => l.kind === "Underscore").map((l) => l.from));
     // An apostrophe is part of a word only between two word characters (don't, not on').
@@ -1376,6 +1420,14 @@ function checkMaths(c: Case, AA: Block[], BB: Block[]): { category: Category; me
   return null;
 }
 
+/** D-058(g): a format command at a bare cursor outside any word, and the edit is a pure insertion at the cursor. */
+function emptyWrapperAtCursor(c: Case, ta: number, tb: number): boolean {
+  if (c.cmd.group !== "format" || c.sel.anchor !== c.sel.head || ta !== tb) return false;
+  const cur = c.sel.anchor;
+  const doc = c.gen.doc;
+  return c.after.length > doc.length && c.after.startsWith(doc.slice(0, cur)) && c.after.endsWith(doc.slice(cur));
+}
+
 function check(c: Case, before: Rendered, after: Rendered): { category: Category; message: string } | null {
   const A = before.blocks;
   const B = after.blocks;
@@ -1384,7 +1436,9 @@ function check(c: Case, before: Rendered, after: Rendered): { category: Category
   if (B.length < A.length) return { category: "I-1 paragraph merge", message: `blocks ${A.length} -> ${B.length}: [${kinds(A)}] -> [${kinds(B)}]` };
   if (kinds(A) !== kinds(B)) return { category: "I-2 structure", message: `block kinds [${kinds(A)}] -> [${kinds(B)}]` };
   // Step 4: every block's text stays, except one block for literal commands.
-  const all = (r: Rendered) => [...r.blocks, r.outside];
+  // Q-08: footnote entries are judged as blocks of their own (when the edit left their number alone).
+  const withNotes = before.notes.length === after.notes.length;
+  const all = (r: Rendered) => [...r.blocks, ...(withNotes ? r.notes : []), r.outside];
   const AA = all(before);
   const BB = all(after);
   if (["bold", "italic", "underline"].includes(c.cmd.base) && inMaths(c.gen.doc, c.sel)) return checkMaths(c, AA, BB);
@@ -1407,12 +1461,16 @@ function check(c: Case, before: Rendered, after: Rendered): { category: Category
   };
   const changed = AA.map((_, k) => k).filter((k) => AA[k].text !== BB[k].text);
   const allowed = c.cmd.group === "literal" ? 1 : 0;
+  const doc = c.gen.doc;
+  const [ta, tb] = targetRange(doc, c.sel);
+  const emptyWrapperCase = emptyWrapperAtCursor(c, ta, tb);
+  // Q-08 (D-058 amendment): next to an inserted empty wrapper, whitespace-only text changes are allowed, and nothing else.
+  const spaceOnly = (k: number) => AA[k].text.replace(/\s+/g, "") === BB[k].text.replace(/\s+/g, "");
+  if (emptyWrapperCase && changed.length === 1 && spaceOnly(changed[0])) changed.length = 0;
   if (changed.length > allowed) {
     const desc = changed.map((k) => `${AA[k].kind}: ${JSON.stringify(AA[k].text)} -> ${JSON.stringify(BB[k].text)}`).join("; ");
     return soft(`text changed in ${changed.length} block(s): ${desc}`);
   }
-  const doc = c.gen.doc;
-  const [ta, tb] = targetRange(doc, c.sel);
   // D-058(g): a bare cursor that isn't inside a word gets an empty wrapper, and nothing else renders differently.
   if (c.cmd.group === "format" && c.sel.anchor === c.sel.head && ta === tb) {
     const cur = c.sel.anchor;
@@ -1549,6 +1607,13 @@ interface Counts {
   nul: number;
   refused: number;
 }
+/** Whether an end of the selection lies inside a grapheme cluster. */
+function splitsGrapheme(doc: string, s: { anchor: number; head: number }): boolean {
+  const seg = new Intl.Segmenter(undefined, { granularity: "grapheme" });
+  const bounds = new Set<number>([doc.length]);
+  for (const g of seg.segment(doc)) bounds.add(g.index);
+  return !bounds.has(s.anchor) || !bounds.has(s.head);
+}
 const rate = (c: Counts): string => {
   const total = c.spec + c.nul + c.refused;
   return total === 0 ? "n/a" : `${((100 * c.refused) / total).toFixed(1)}%`;
@@ -1565,6 +1630,8 @@ it(
     const failures: Failure[] = [];
     const overall = new Map<string, Counts>();
     const plainCounts = new Map<string, Counts>();
+    /** Plain prose without selections that split a grapheme cluster (random offsets the browser cannot produce). */
+    const plainWhole = new Map<string, Counts>();
     const bump = (m: Map<string, Counts>, k: string, f: keyof Counts) => {
       const c = m.get(k) ?? { spec: 0, nul: 0, refused: 0 };
       c[f]++;
@@ -1620,6 +1687,7 @@ it(
         const kind = resultKind(result);
         bump(overall, cmd.base, kind);
         if (gen.plain) bump(plainCounts, cmd.base, kind);
+        if (gen.plain && !splitsGrapheme(gen.doc, s)) bump(plainWhole, cmd.base, kind);
         if (kind === "refused") {
           const why = normReason((result as { reason?: unknown }).reason);
           reasonsOverall.set(why, (reasonsOverall.get(why) ?? 0) + 1);
@@ -1664,6 +1732,7 @@ it(
       if (refusalFraction(p) > limit) limitProblems.push(`${base} refuses ${rate(p)} of plain prose (limit ${limit * 100}%)`);
     }
     lines.push(`refusal rate overall: ${rate(sum(overall))}; plain prose: ${rate(sum(plainCounts))}`);
+    lines.push(`refusal rate, plain prose excluding selections that split a grapheme cluster: ${rate(sum(plainWhole))} (of ${(() => { const t = sum(plainWhole); return t.spec + t.nul + t.refused; })()} cases)`);
     lines.push(`refusals by reason, plain prose (top 15): ${topReasons(reasonsPlain)}`);
     lines.push(`refusals by reason, overall (top 15): ${topReasons(reasonsOverall)}`);
     lines.push(`accepted but not judged (D-058): ${JSON.stringify(Object.fromEntries(notJudged))}`);
@@ -1754,6 +1823,20 @@ it("oracle self-check: D-058 intended outputs pass, wrong ones fail", async () =
     ["bold", null, "I do‸n't know.", "I *don't* know.", true],
     ["bold", null, "#figure([Box], caption: [A b‸ox])", "#figure([Box], caption: [A *box*])", true],
     ["toggleList", "-", "#text(fill: red)[\n- on f‸oo\n]", "#text(fill: red)[\non foo\n]", true],
+    // Q-08: a link, reference or raw span is one word for a bare cursor: the whole element, never an empty wrapper inside it.
+    ["underline", null, "See https:‸//wiki.example.com/ops now.", "See #underline[https://wiki.example.com/ops] now.", true],
+    ["underline", null, "See https:‸//wiki.example.com/ops now.", "See https:#underline[]//wiki.example.com/ops now.", false],
+    ["italic", null, "See https://x.example/a‸_b now.", "See #emph[https://x.example/a_b] now.", true],
+    ["italic", null, "See https://x.example/a‸_b now.", "See https://x.example/a#emph[]_b now.", false],
+    ["bold", null, "Use `co‸de` now.", "Use *`code`* now.", true],
+    ["bold", null, "Use `co‸de` now.", "Use `co#strong[]de` now.", false],
+    // Q-08: footnote text is judged against the footnote's own text.
+    ["superscript", null, "Text#footnote[A n‸ote.] more.", "Text#footnote[A #super[note].] more.", true],
+    ["superscript", null, "Text#footnote[A n‸ote.] more.", "Text#footnote[#super[A] note.] more.", false],
+    ["superscript", null, "Text#footnote[A n‸ote.] more.", "Text#footnote[A #super[nope].] more.", false],
+    // Q-08: whitespace-only changes next to an inserted empty wrapper are allowed; any other change is not.
+    ["superscript", null, "alpha. ‸#footnote[A note.] More text.", "alpha. #super[]#footnote[A note.] More text.", true],
+    ["superscript", null, "alpha. ‸#footnote[A note.] More text.", "alpha. #super[]#footnote[A note.] Mxre text.", false],
   ];
   const wrong: string[] = [];
   await Promise.all(
