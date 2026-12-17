@@ -33,6 +33,10 @@ impl Budgets {
         Ok(())
     }
 
+    /// Charge the milliseconds an actor spent rebuilding main after a lost mirror; no session is
+    /// charged, only the identity (None: nobody).
+    pub fn charge_rebuild(&self, _identity: Option<&str>, _ms: f64) {}
+
     /// A frame of this session got its apply process killed.
     pub fn note_kill(&self, _sid: &str, _identity: &str) -> BudgetRefusal {
         BudgetRefusal::SlowDown

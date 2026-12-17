@@ -5,6 +5,7 @@
 use std::time::Duration;
 
 use crate::config::Config;
+use crate::http::json::js_trim;
 
 #[derive(Debug, Clone)]
 pub struct Limits {
@@ -32,6 +33,10 @@ pub struct Limits {
     pub max_new_ranges: u64,
     pub max_bytes_moved: u64,
     pub max_covered: u64,
+    /// Placeholder until §3.6 C2.
+    pub max_integration_steps: u64,
+    /// Placeholder until §3.6 C2.
+    pub max_merge_moves: u64,
 
     // Budgets (§3.3), placeholders until C6; capacity in ms, refill in ms per second.
     pub session_capacity_ms: f64,
@@ -82,7 +87,77 @@ pub struct Limits {
 }
 
 impl Limits {
+    /// The defaults and `Config`'s hooks, then the `YJS_TEST_LIMITS` overrides (C8, Rust only).
     pub fn from_config(config: &Config) -> Limits {
+        let mut limits = Limits::defaults(config);
+        limits.apply_overrides(&config.yjs_test_limits);
+        limits
+    }
+
+    /// Apply comma-separated `field=value` pairs (C8): `field` is a `Limits` field name; `value`
+    /// is all ASCII digits after trimming (D-022), read in milliseconds for a `Duration` and as
+    /// that number for an `f64`. Unknown fields and bad values are ignored.
+    pub fn apply_overrides(&mut self, spec: &str) {
+        for pair in spec.split(',') {
+            let Some((field, value)) = pair.split_once('=') else { continue };
+            let (field, value) = (js_trim(field), js_trim(value));
+            if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+                continue;
+            }
+            let Ok(n) = value.parse::<u64>() else { continue };
+            let ms = Duration::from_millis(n);
+            let float = n as f64;
+            match field {
+                "max_message_bytes" => set(&mut self.max_message_bytes, usize::try_from(n)),
+                "sync_buffer_bytes" => self.sync_buffer_bytes = n,
+                "restore_window" => self.restore_window = ms,
+                "max_restores" => set(&mut self.max_restores, usize::try_from(n)),
+                "max_awareness_bytes" => set(&mut self.max_awareness_bytes, usize::try_from(n)),
+                "saved_seq_sessions" => set(&mut self.saved_seq_sessions, usize::try_from(n)),
+                "saved_seq_docs" => set(&mut self.saved_seq_docs, usize::try_from(n)),
+                "max_new_struct_clients" => set(&mut self.max_new_struct_clients, usize::try_from(n)),
+                "max_claims_per_session" => set(&mut self.max_claims_per_session, usize::try_from(n)),
+                "max_new_structs" => self.max_new_structs = n,
+                "max_new_ranges" => self.max_new_ranges = n,
+                "max_bytes_moved" => self.max_bytes_moved = n,
+                "max_covered" => self.max_covered = n,
+                "max_integration_steps" => self.max_integration_steps = n,
+                "max_merge_moves" => self.max_merge_moves = n,
+                "session_capacity_ms" => self.session_capacity_ms = float,
+                "session_refill_ms" => self.session_refill_ms = float,
+                "identity_capacity_ms" => self.identity_capacity_ms = float,
+                "identity_refill_ms" => self.identity_refill_ms = float,
+                "process_capacity_ms" => self.process_capacity_ms = float,
+                "process_refill_ms" => self.process_refill_ms = float,
+                "process_spend_window" => self.process_spend_window = ms,
+                "refusals_to_stop" => set(&mut self.refusals_to_stop, u32::try_from(n)),
+                "refusal_window" => self.refusal_window = ms,
+                "kills_to_cooldown" => set(&mut self.kills_to_cooldown, u32::try_from(n)),
+                "kill_window" => self.kill_window = ms,
+                "kill_cooldown" => self.kill_cooldown = ms,
+                "bucket_idle_drop" => self.bucket_idle_drop = ms,
+                "bytes_per_struct" => self.bytes_per_struct = n,
+                "soft_structs" => self.soft_structs = n,
+                "hard_structs" => self.hard_structs = n,
+                "memory_budget_bytes" => self.memory_budget_bytes = n,
+                "compact_quiet" => self.compact_quiet = ms,
+                "compact_interval" => self.compact_interval = ms,
+                "reset_window" => self.reset_window = ms,
+                "reset_keys" => set(&mut self.reset_keys, usize::try_from(n)),
+                "apply_workers" => set(&mut self.apply_workers, usize::try_from(n)),
+                "apply_deadline" => self.apply_deadline = ms,
+                "job_deadline" => self.job_deadline = ms,
+                "load_deadline" => self.load_deadline = ms,
+                "large_structs" => self.large_structs = n,
+                "quarantine_for" => self.quarantine_for = ms,
+                "idle_drop" => self.idle_drop = ms,
+                "idle_drop_pressure" => self.idle_drop_pressure = ms,
+                _ => {}
+            }
+        }
+    }
+
+    fn defaults(config: &Config) -> Limits {
         Limits {
             max_message_bytes: 8 * 1024 * 1024,
             sync_buffer_bytes: config.yjs_sync_buffer_bytes,
@@ -99,6 +174,8 @@ impl Limits {
             max_new_ranges: 250_000,
             max_bytes_moved: 3_125_000_000,
             max_covered: 800_000,
+            max_integration_steps: 1_000_000,
+            max_merge_moves: 300_000_000,
 
             session_capacity_ms: 2_000.0,
             session_refill_ms: 200.0,
@@ -109,7 +186,7 @@ impl Limits {
             process_spend_window: Duration::from_secs(10),
             refusals_to_stop: 3,
             refusal_window: Duration::from_secs(5 * 60),
-            kills_to_cooldown: 3,
+            kills_to_cooldown: 2,
             kill_window: Duration::from_secs(5 * 60),
             kill_cooldown: Duration::from_secs(5 * 60),
             bucket_idle_drop: Duration::from_secs(10 * 60),
@@ -133,5 +210,82 @@ impl Limits {
             idle_drop: Duration::from_secs(10 * 60),
             idle_drop_pressure: Duration::from_secs(30),
         }
+    }
+}
+
+/// Store a converted override; a value that does not fit the field's type is ignored.
+fn set<T, E>(slot: &mut T, v: Result<T, E>) {
+    if let Ok(v) = v {
+        *slot = v;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    fn limits(spec: &str) -> Limits {
+        let map: HashMap<String, String> = [("YJS_TEST_LIMITS".to_string(), spec.to_string())].into();
+        let config = Config::from_lookup(move |k| map.get(k).cloned()).unwrap();
+        Limits::from_config(&config)
+    }
+
+    #[test]
+    fn default_is_empty_and_changes_nothing() {
+        let config = Config::from_lookup(|_| None).unwrap();
+        assert_eq!(config.yjs_test_limits, "");
+        let (a, b) = (Limits::from_config(&config), limits(""));
+        assert_eq!(format!("{a:?}"), format!("{b:?}"));
+    }
+
+    #[test]
+    fn good_pairs_apply_by_type() {
+        let l = limits(
+            "max_new_structs=5,apply_deadline=40,session_capacity_ms=300,max_restores=2,\
+             refusals_to_stop=1,max_message_bytes=1024",
+        );
+        assert_eq!(l.max_new_structs, 5);
+        assert_eq!(l.apply_deadline, Duration::from_millis(40));
+        assert_eq!(l.session_capacity_ms, 300.0);
+        assert_eq!(l.max_restores, 2);
+        assert_eq!(l.refusals_to_stop, 1);
+        assert_eq!(l.max_message_bytes, 1024);
+        // Untouched fields keep their defaults.
+        assert_eq!(l.max_covered, 800_000);
+        assert_eq!(l.job_deadline, Duration::from_secs(2));
+    }
+
+    #[test]
+    fn unknown_fields_are_ignored() {
+        let base = limits("");
+        let l = limits("nope=5,max_covered=9,=3,max_covered");
+        assert_eq!(l.max_covered, 9);
+        assert_eq!(l.max_new_structs, base.max_new_structs);
+    }
+
+    #[test]
+    fn bad_values_are_ignored() {
+        let base = limits("");
+        for spec in [
+            "max_new_structs=", "max_new_structs=-1", "max_new_structs=1.5", "max_new_structs=0x10",
+            "max_new_structs=abc", "max_new_structs=99999999999999999999999", "refusals_to_stop=4294967296",
+            "apply_deadline=1e3", "session_capacity_ms=NaN",
+        ] {
+            let l = limits(spec);
+            assert_eq!(format!("{l:?}"), format!("{base:?}"), "{spec}");
+        }
+        // A bad pair does not stop the good ones around it.
+        let l = limits("max_covered=x,max_new_ranges=7,max_new_structs=1_0,max_bytes_moved=8");
+        assert_eq!((l.max_new_ranges, l.max_bytes_moved), (7, 8));
+        assert_eq!(l.max_covered, base.max_covered);
+        assert_eq!(l.max_new_structs, base.max_new_structs);
+    }
+
+    #[test]
+    fn whitespace_around_pairs_is_trimmed() {
+        let l = limits(" max_covered = 12 , kill_window=1000 ");
+        assert_eq!(l.max_covered, 12);
+        assert_eq!(l.kill_window, Duration::from_millis(1000));
     }
 }

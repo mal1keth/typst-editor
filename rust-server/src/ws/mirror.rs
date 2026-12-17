@@ -1,11 +1,13 @@
 //! The actor side of the killable apply: a lockstep mirror in an apply process (plan §2.5).
 //! Implemented by WS-11.
 
+use std::sync::Arc;
+
 use tokio::runtime::Handle;
 
 use super::pool::ApplyPool;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Proof {
     /// The mirror applied the update in time: main may apply it.
     Applied,
@@ -15,6 +17,9 @@ pub enum Proof {
     Killed,
     /// The job did not start in time: 1013 "Server busy; reconnect".
     Busy,
+    /// The mirror is gone (its process was killed or dropped): the actor rebuilds it with
+    /// `ensure_loaded`, calls `Budgets::charge_rebuild` with `charge_to` and proves once more.
+    Missing { charge_to: Option<Arc<str>> },
 }
 
 /// A document's mirror. With no pool (unit tests) every update is `Applied` and nothing spawns.
@@ -38,7 +43,7 @@ impl Mirror {
     }
 
     /// Apply `update` to the mirror within the deadline.
-    pub fn prove(&mut self, _update: &[u8]) -> Proof {
+    pub fn prove(&mut self, _update: &[u8], _identity: Option<Arc<str>>) -> Proof {
         Proof::Applied
     }
 

@@ -45,6 +45,9 @@ pub struct Config {
     pub yjs_memory_budget_mb: u64,
     /// Small apply-process slots as configured; 0 = auto, see [Config::apply_workers] (D-058.4).
     pub yjs_apply_workers: usize,
+    /// Rust-only test hook (`YJS_TEST_LIMITS`): comma-separated `field=value` overrides of
+    /// `ws::limits::Limits`, applied by `Limits::from_config`. Default "".
+    pub yjs_test_limits: String,
 }
 
 use crate::http::json::{is_js_space, js_trim};
@@ -106,13 +109,14 @@ pub fn parse_port_strict(raw: &str) -> Result<u16, ConfigError> {
 }
 
 /// Every variable `from_lookup` reads.
-const ENV_NAMES: [&str; 25] = [
+const ENV_NAMES: [&str; 26] = [
     "PORT", "NODE_ENV", "JWT_SECRET", "DATA_DIR", "BASE_URL", "CORS_ORIGIN", "GITHUB_CLIENT_ID",
     "GITHUB_CLIENT_SECRET", "GITHUB_OAUTH_URL", "GITHUB_API_URL", "WEB_DIST", "TEMPLATES_DIR",
     "TYPST_FONT_DIR", "TEMPLATE_OWNER_GITHUB_LOGIN", "TYPST_BIN", "GUEST_CLEANUP_FIRST_RUN_MS",
     "GUEST_CLEANUP_INTERVAL_MS", "THUMBNAIL_TIMEOUT_MS",
     "THUMBNAIL_DEBOUNCE_MS", "YJS_SAVE_DEBOUNCE_MS", "YJS_GC_MS", "YJS_RESTORE_WINDOW_MS",
     "YJS_SYNC_BUFFER_BYTES", "YJS_MEMORY_BUDGET_MB", "YJS_APPLY_WORKERS",
+    "YJS_TEST_LIMITS",
 ];
 
 /// `YJS_APPLY_WORKERS=0` (auto): min(2, cores - 1), at least 1 (D-058.4).
@@ -211,6 +215,7 @@ impl Config {
             yjs_sync_buffer_bytes: int("YJS_SYNC_BUFFER_BYTES", 8_388_608),
             yjs_memory_budget_mb: int("YJS_MEMORY_BUDGET_MB", 1024),
             yjs_apply_workers: usize::try_from(int("YJS_APPLY_WORKERS", 0)).unwrap_or(0),
+            yjs_test_limits: get("YJS_TEST_LIMITS").unwrap_or_default(),
         })
     }
 

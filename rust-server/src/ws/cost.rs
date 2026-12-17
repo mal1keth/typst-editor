@@ -8,6 +8,8 @@ pub struct CostReport {
     pub new_ranges: u64,
     pub bytes_moved: u64,
     pub covered: u64,
+    pub integration_steps: u64,
+    pub merge_moves: u64,
 }
 
 /// Estimate the §3.2 terms through `yrs::inspect`, without mutating main.
