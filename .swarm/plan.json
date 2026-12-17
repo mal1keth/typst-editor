@@ -3163,6 +3163,28 @@
    ],
    "acceptance": "bash .swarm/cargo.sh both && bash .swarm/cargo.sh build && test -z \"$(git status --porcelain rust-server/Cargo.lock)\" && cd tests/parity && PARITY_TARGET=node pnpm exec vitest run test/serving/ && PARITY_TARGET=rust pnpm exec vitest run test/serving/ test/harness/ && pnpm --filter @typst-editor/parity type-check && pnpm --filter @typst-editor/parity lint",
    "spec": "See .swarm/specs/R-17c.md"
+  },
+  {
+   "id": "R-17d",
+   "title": "HEAD ignores Range; an oversized range start is unsatisfiable (re-review of R-17c)",
+   "kind": "fix",
+   "tier": "std",
+   "risk": "normal",
+   "owns": [
+    "rust-server/src/serving.rs",
+    "tests/parity/test/serving/static-cache.test.ts"
+   ],
+   "reads": [
+    "rust-server/src/serving.rs"
+   ],
+   "decisions": [
+    "D-009"
+   ],
+   "depends_on": [
+    "R-17c"
+   ],
+   "acceptance": "bash .swarm/cargo.sh both && cd tests/parity && PARITY_TARGET=node pnpm exec vitest run test/serving/static-cache.test.ts && PARITY_TARGET=rust pnpm exec vitest run test/serving/ test/harness/ && pnpm --filter @typst-editor/parity type-check && pnpm --filter @typst-editor/parity lint",
+   "spec": "See .swarm/specs/R-17d.md"
   }
  ]
 }
