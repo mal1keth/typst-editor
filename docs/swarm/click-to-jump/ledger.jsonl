@@ -43,3 +43,11 @@
 {"leaf": "Z-1", "attempt": 1, "model": "sonnet", "status": "done", "tokens": 30163, "note": "2 new tests failed pre-change; 3 resetWorker sites + replaceDoc(null) reset shownRef"}
 {"leaf": "Z-2", "attempt": 1, "model": "sonnet", "status": "done", "tokens": 23289, "note": "planner reviewed effect order and fallback hand-off"}
 {"verify": "after Z-1/Z-2, browser", "by": "planner (Aside)", "result": "pass", "cases": "normal click (artifact match), stale preview +1 line, cross-file into lib.typ"}
+{"leaf": "M3-1", "attempt": 1, "model": "sonnet", "status": "done", "tokens": 32391, "wave": 1, "note": "17 tests; bite: stub a 7 fail, b 12 fail, c 2 fail"}
+{"leaf": "M3-2", "attempt": 1, "model": "sonnet", "status": "done", "tokens": 24796, "wave": 1, "note": "17/17 frozen tests pass after merge (planner ran them)"}
+{"leaf": "S-1", "attempt": 1, "model": "sonnet", "status": "done", "tokens": 31543, "wave": 2, "note": "worker returned a placeholder; planner verified commit 3668ffb and bite: (a) 5 fail, (b) 3 fail, (c) 2 fail"}
+{"leaf": "S-2", "attempt": 1, "model": "sonnet", "status": "done", "tokens": 25105, "wave": 2, "note": "38/38 editor tests after merge"}
+{"review": "cold-read wave 2", "model": "sonnet", "tokens": 27728, "findings": 4, "accepted": "3 low -> F-1 (D-038)", "dropped": "IME nit (matches D-033.6)"}
+{"leaf": "F-1", "attempt": 1, "model": "sonnet", "status": "done", "tokens": 26670, "wave": 3, "note": "jumpReplacement tests 13 -> 21; L2 and K1 failed before the change"}
+{"verify": "after F-1, browser (Aside, local fixture shaped like the production project, 48 pages)", "by": "planner", "result": "pass", "cases": "cross-file median 51 -> 36 ms (0 latency), 453 -> 234 ms (200 ms emulated); same-file 8 -> 7 ms; m3: untouched view stays, wheel before sync not undone (600 ms emulated)"}
+{"checks": "fix/jump-sync-rescroll", "result": "type-check 0, lint 0 (2 existing warnings), vitest 154/154 in 10 files, node 19/19, build 0"}
