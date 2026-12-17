@@ -96,7 +96,11 @@ worktree is checked out.
 - **yrs chunked block list** (from session yrs-replace-all, branch `yrs/replace-all-batch-inserts` @ 11ad9eb) is merged on **`swarm/merge-yrs` @ 804d6f8**, built in a temporary worktree (`$TMPDIR/merge-yrs`) because a verification was running here. Merge `swarm/merge-yrs` into the integration branch once that verification finishes; `.swarm/` there is identical to 604edee.
 - **EST-1 attempt 2** (D-082: deadline 600 ms; D-064 superseded; kill tests use a last-to-first replace-all): branch `swarm/R-EST-1-a2`. Attempt 1 (2b8f313) did the estimator for the chunked list, the bytes_scanned term and recalibration. Then WS-14 resumes (attempt 3, WIP f4f29fc on `swarm/R-WS-14-a2`) after the round-2 waves.
 - The review-fix tip 604edee is verified green (Rust 867/867). PR #12 head **7736dc1** (review fixes, no yrs or EST-1) is **pushed**; Linux CI and the re-review (session local_0830d00c) are running on it.
-- **Review round 2** (re-verification of 7736dc1: notes folder `ws-review-fixes-7736dc1.md` and `ws-review-repro-7736dc1.patch`). N0 is Critical: C1 is still open via empty frames. N1-N10 follow; D-077 and D-081 are to be replaced; D-080's env vars are missing. A subplanner is drafting `rust-server/docs/ws-review-fixes-plan-2.md` (RF2-*, PROPOSED D-083 onward). It runs around EST-1's files, which now include config.rs (the deadline default), the D-064 validation row and the apply-process kill attack. Then waves, then WS-14, then a candidate head for CI and re-review.
+- **Review round 2** (re-verification of 7736dc1: notes folder `ws-review-fixes-7736dc1.md` and `ws-review-repro-7736dc1.patch`). Plan: `rust-server/docs/ws-review-fixes-plan-2.md`; decisions D-083 to D-090 (D-086 replaces D-077; D-087 replaces D-081). Waves:
+  - 0: RF2-00, seams (**running**, `swarm/R-RF2-00-a1`);
+  - 1: RF2-01 frame floor, RF2-03 actor and real pool, RF2-04 shutdown recovery;
+  - 2: RF2-02 identities (after RF2-01), RF2-05 presence, and RF2-06 env vars (after EST-1 merges).
+  The briefs are `.swarm/briefs/RF2-*.md`. Then WS-14 (attempt 3), then a candidate head for CI and re-review.
 - CI-1 and CI-2 are validated on Linux by sending fast-forward candidate commits on `feat/rust-server` to the coordinating session. It pushes them to PR #12 (ci.yml runs only on pull_request and on pushes to main) and reports the Linux parity job (~7 min). Don't set up a local VM.
 
 If a worker is gone (its session ended), see what its branch holds. Commit any WIP in its worktree, then start a
