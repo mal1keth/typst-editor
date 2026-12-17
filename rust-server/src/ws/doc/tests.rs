@@ -174,7 +174,7 @@ fn frame(update: &[u8], seq: Option<u32>, base: Option<&[u8]>, ref_: Option<&str
 }
 
 fn send(tx: &mpsc::UnboundedSender<DocCmd>, s: &Sock, text: String) {
-    tx.send(DocCmd::Frame { conn_id: s.id, text }).unwrap();
+    tx.send(DocCmd::Frame { conn_id: s.id, text, permit: Default::default() }).unwrap();
 }
 
 fn disk(w: &World) -> Option<String> {
@@ -763,3 +763,8 @@ async fn refusal_and_failure_log_lines() {
         shutdown(&tx).await;
     }
 }
+
+mod rf_helpers;
+mod rf01_frames;
+mod rf03_actor;
+mod rf04_refusals;

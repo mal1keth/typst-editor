@@ -27,7 +27,7 @@ use super::protocol::{
     SHUTTING_DOWN, SLOW_DOWN, UNAUTHORIZED,
 };
 use super::sessions::session_keys;
-use super::types::{ConnInit, DocCmd, Out, Permission};
+use super::types::{ConnInit, DocCmd, FramePermit, Out, Permission};
 use super::Collab;
 use crate::http::cookies::get_cookie;
 use crate::security::paths::decode_path_tail;
@@ -257,7 +257,7 @@ where
         if conn.permission == Permission::Read {
             continue;
         }
-        let _ = conn.doc.send(DocCmd::Frame { conn_id: conn.id, text });
+        let _ = conn.doc.send(DocCmd::Frame { conn_id: conn.id, text, permit: FramePermit::default() });
     }
 }
 

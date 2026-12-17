@@ -55,6 +55,8 @@ pub const NON_TEXT: &str = "Update changes something other than the file's text"
 pub const OTHER_TAB: &str = "Update contains another tab's changes";
 pub const SLOW_DOWN: &str = "Too many costly changes; slow down";
 pub const DOC_COMPACTED: &str = "Document compacted; reconnect";
+pub const SERVER_ERROR: &str = "Server error; reconnect";
+pub const ACCESS_CHANGED: &str = "Access changed; reconnect";
 
 // Close reasons of §3.5.
 pub const DOC_RESET: &str = "Document reset; reconnect";

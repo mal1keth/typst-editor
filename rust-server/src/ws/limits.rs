@@ -87,6 +87,22 @@ pub struct Limits {
     /// Doc keys remembered for `reset_window` (LRU).
     pub reset_keys: usize,
 
+    // Frame memory and socket deadlines (review fixes RF-01, RF-02).
+    /// Bytes of frames queued or in process, per socket.
+    pub socket_inflight_bytes: u64,
+    /// The same, per document.
+    pub doc_inflight_bytes: u64,
+    /// The same, per process.
+    pub process_inflight_bytes: u64,
+    /// Awareness bytes a socket may send in a burst.
+    pub awareness_burst_bytes: u64,
+    /// Awareness bytes refilled per second.
+    pub awareness_refill_bytes: u64,
+    /// A socket that does not finish its close handshake within this is dropped.
+    pub close_timeout: Duration,
+    /// How long shutdown waits for the guard.
+    pub shutdown_guard_wait: Duration,
+
     // Apply process pool (§2.5); C7 checks the deadlines (ws-limits.md).
     pub apply_workers: usize,
     /// `YJS_APPLY_DEADLINE_MS` (D-068.1).
@@ -163,6 +179,13 @@ impl Limits {
                 "compact_interval" => self.compact_interval = ms,
                 "reset_window" => self.reset_window = ms,
                 "reset_keys" => set(&mut self.reset_keys, usize::try_from(n)),
+                "socket_inflight_bytes" => self.socket_inflight_bytes = n,
+                "doc_inflight_bytes" => self.doc_inflight_bytes = n,
+                "process_inflight_bytes" => self.process_inflight_bytes = n,
+                "awareness_burst_bytes" => self.awareness_burst_bytes = n,
+                "awareness_refill_bytes" => self.awareness_refill_bytes = n,
+                "close_timeout" => self.close_timeout = ms,
+                "shutdown_guard_wait" => self.shutdown_guard_wait = ms,
                 "apply_workers" => set(&mut self.apply_workers, usize::try_from(n)),
                 "apply_deadline" => self.apply_deadline = ms,
                 "job_deadline" => self.job_deadline = ms,
@@ -229,6 +252,14 @@ impl Limits {
 
             reset_window: Duration::from_secs(10),
             reset_keys: 10_000,
+
+            socket_inflight_bytes: 16 * 1024 * 1024,
+            doc_inflight_bytes: 32 * 1024 * 1024,
+            process_inflight_bytes: 256 * 1024 * 1024,
+            awareness_burst_bytes: 8 * 1024 * 1024,
+            awareness_refill_bytes: 64 * 1024,
+            close_timeout: Duration::from_secs(30),
+            shutdown_guard_wait: Duration::from_secs(1),
 
             apply_workers: config.apply_workers(),
             // D-068.1: 2,000 ms by default (`YJS_APPLY_DEADLINE_MS`): honest replace-all fits at more
@@ -335,6 +366,10 @@ mod tests {
         assert_eq!(l.memory_budget_bytes, 1536 * 1024 * 1024);
         // D-068.3: session and identity budgets charge the reduced part of a v2 frame.
         assert_eq!(l.v2_charge, V2Charge::Reduced);
+        // Review fixes RF-00: frame memory, awareness refill and the socket deadlines.
+        assert_eq!((l.socket_inflight_bytes, l.doc_inflight_bytes, l.process_inflight_bytes), (16 << 20, 32 << 20, 256 << 20));
+        assert_eq!((l.awareness_burst_bytes, l.awareness_refill_bytes), (8 << 20, 64 * 1024));
+        assert_eq!((l.close_timeout, l.shutdown_guard_wait), (Duration::from_secs(30), Duration::from_secs(1)));
         assert_eq!(limits("slow_update=5").slow_update, Duration::from_millis(5));
     }
 
