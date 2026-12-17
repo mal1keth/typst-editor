@@ -675,3 +675,16 @@ leaf that needs a change returns blocked.
 7. A small slot is chosen by fewest mirrors, instead of Phase C's lineage hash.
 
 Note for the actor: count structs on main after the transaction commits, because yrs merges on commit.
+
+## D-063: History diffs follow jsdiff up to 256 KiB; Phase C's single hunk applies above (HD-1)
+HD-1 found that Phase C's `filePatch` (trim the common prefix and suffix, then run jsdiff on the middle plus
+3 context lines) is **not** createPatch-identical on inputs with repeated lines: 2 of 151 vectors differ
+("fuzz long 3" and "fuzz long 4"). Node on main, the parity reference, runs plain jsdiff, and Phase C is not
+on main. **Decision (option b):**
+- a middle (after trimming the common prefix and suffix) over 256 KiB, counted in UTF-16 code units, gets
+  Phase C's single whole-middle hunk, byte-identical to Phase C;
+- otherwise run the full jsdiff algorithm on the whole file, byte-identical to createPatch (D-028), with
+  jsdiff's 100 ms timeout translated as a CPU bound.
+
+A timed-out diff, possible only on pathological inputs, may differ from Node, which has no timeout. That is
+an unpinned intentional difference. Phase C's small-middle trim is not translated.
