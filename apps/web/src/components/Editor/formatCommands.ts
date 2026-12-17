@@ -126,6 +126,8 @@ interface Edit {
   to: number;
   expect(span: EditSpan): Expectation;
   select(cs: ChangeSet, span: EditSpan): SelectionRange;
+  /** A check the validator can't make; returns a reason to reject the candidate. */
+  extraCheck?: (state: EditorState) => string | null;
 }
 
 type Outcome = { type: "none" } | { type: "refuse"; reason: string } | { type: "edit"; edit: Edit };
@@ -158,7 +160,12 @@ function firstValid(state: EditorState, candidates: Edit[]): Outcome {
   let reason = "no candidate";
   for (const c of candidates) {
     const v = check(state, [c]);
-    if (v.ok) return { type: "edit", edit: c };
+    if (v.ok) {
+      const why = c.extraCheck?.(state) ?? null;
+      if (!why) return { type: "edit", edit: c };
+      reason = why;
+      continue;
+    }
     reason = v.reason;
   }
   return { type: "refuse", reason };
@@ -290,6 +297,8 @@ interface Ctx {
   showStrings: string[];
   /** D-053(c): positions of the brackets of content blocks that hold blocks. */
   brackets: number[];
+  /** D-058(f): links, references and inline raw: a partial selection in one snaps to all of it. */
+  atoms: Array<{ from: number; to: number }>;
 }
 
 function context(doc: Text): Ctx {
@@ -298,8 +307,18 @@ function context(doc: Text): Ctx {
   const labels: TNode[] = [];
   const codeLines: Array<[number, number]> = [];
   const showStrings: string[] = [];
-  walk(root, null, (n) => {
+  const atoms: Array<{ from: number; to: number }> = [];
+  walk(root, null, (n, parent) => {
     if (n.kind === "Label") labels.push(n);
+    if (n.kind === "Link" || n.kind === "Ref") atoms.push({ from: n.from, to: n.to });
+    if (n.kind === "Raw" && !text.slice(n.from, n.to).includes("\n")) atoms.push({ from: n.from, to: n.to });
+    if (n.kind === "FuncCall" && parent?.kind === "Markup") {
+      const ident = n.children[0];
+      const prev = parent.children[parent.children.indexOf(n) - 1];
+      if (ident?.kind === "Ident" && text.slice(ident.from, ident.to) === "link" && prev?.kind === "Hash" && prev.to === n.from) {
+        atoms.push({ from: prev.from, to: n.to });
+      }
+    }
     if (CODE_STATEMENTS.has(n.kind)) codeLines.push([doc.lineAt(n.from).from, doc.lineAt(n.to).to]);
     if (n.kind === "ShowRule") {
       const selector = n.children.slice(1).find((c) => c.kind !== "Space" && !c.kind.endsWith("Comment"));
@@ -313,7 +332,7 @@ function context(doc: Text): Ctx {
   });
   const all = leaves(root).filter((l) => l.from < l.to);
   const brackets = containerBlocks(root, text).flatMap((cb) => [cb.from, cb.to - 1]);
-  return { text, root, leaves: all, blocks: collectBlocks(root, text), labels, codeLines, showStrings, brackets };
+  return { text, root, leaves: all, blocks: collectBlocks(root, text), labels, codeLines, showStrings, brackets, atoms };
 }
 
 /** The leaf holding the character at pos, or null. */
@@ -342,7 +361,7 @@ interface Target {
  * The selection is trimmed, shrunk off labels, and must lie within the content
  * of one paragraph, list or enum item, or heading, away from code statements.
  */
-function inlineTarget(ctx: Ctx, doc: Text, range: SelectionRange, expandWord: boolean): Target | string {
+function inlineTarget(ctx: Ctx, doc: Text, range: SelectionRange, expandWord: boolean, snap = false): Target | string {
   const text = ctx.text;
   let from = range.from;
   let to = range.to;
@@ -351,18 +370,7 @@ function inlineTarget(ctx: Ctx, doc: Text, range: SelectionRange, expandWord: bo
     if (/^\s*$/.test(doc.lineAt(range.from).text)) return "the cursor is on a blank line";
     const w = expandWord ? wordAround(doc, range.from) : null;
     if (w) ({ from, to, word } = { ...w, word: true });
-    else if (expandWord) {
-      // A cursor touching an emphasis delimiter (`‸_e_`, `_e_‸`) is next to the word just inside it:
-      // format that word, never an empty wrapper beside the emphasis.
-      for (const n of markupNodes(ctx.root, "Emph")) {
-        const edge = n.outerFrom === range.from ? n.contentFrom : n.outerTo === range.from ? n.contentTo : -1;
-        const iw = edge < 0 ? null : wordAround(doc, edge);
-        if (iw && n.contentFrom <= iw.from && iw.to <= n.contentTo) {
-          ({ from, to, word } = { ...iw, word: true });
-          break;
-        }
-      }
-    }
+    // D-058(g): a cursor outside a word keeps from === to: the command inserts an empty wrapper.
   } else {
     while (from < to && isSpace(text[from])) from++;
     while (to > from && isSpace(text[to - 1])) to--;
@@ -374,6 +382,15 @@ function inlineTarget(ctx: Ctx, doc: Text, range: SelectionRange, expandWord: bo
       from = line.from + m[0].length;
       while (from < to && isSpace(text[from])) from++;
       if (from >= to) return "the selection holds only a marker";
+    }
+  }
+  // D-058(f): an edge strictly inside a link, reference or inline raw takes in the whole element.
+  if (snap) {
+    for (const a of ctx.atoms) {
+      if ((a.from < from && from < a.to) || (a.from < to && to < a.to)) {
+        from = Math.min(from, a.from);
+        to = Math.max(to, a.to);
+      }
     }
   }
   // Labels are never wrapped or moved: shrink the target off a label at either end.
@@ -448,6 +465,8 @@ type Form =
 interface WrapCommand {
   ownMarkup: MarkupKind | null;
   ownFunction: string | null;
+  /** D-058(d): the maths function (`bold(x)`) this command uses inside an equation. */
+  mathFunction?: string;
   forms: Form[];
   /** D-047(b): forms for an empty cursor outside a word (default: `forms`). */
   emptyForms?: Form[];
@@ -501,6 +520,125 @@ function wrapEdit(range: SelectionRange, from: number, to: number, f: Form): Edi
   };
 }
 
+/** D-058(e): the wrapper of `forms[0]`-style `f` over [from, to], replacing the same-kind `nodes` it absorbs. */
+function extendEdit(state: EditorState, nodes: OwnNode[], t: { from: number; to: number }, f: Form): Edit {
+  const from = Math.min(t.from, ...nodes.map((n) => n.outerFrom));
+  const to = Math.max(t.to, ...nodes.map((n) => n.outerTo));
+  const changes: Change[] = [
+    ...nodes.flatMap((n) => [
+      { from: n.outerFrom, to: n.contentFrom, insert: "" },
+      { from: n.contentTo, to: n.outerTo, insert: "" },
+    ]),
+    { from, to: from, insert: f.open },
+    { from: to, to, insert: f.close },
+  ];
+  const closeCore = f.close.endsWith(";") ? f.close.slice(0, -1) : f.close;
+  const removed = nodes.reduce((n, o) => n + (o.contentFrom - o.outerFrom) + (o.outerTo - o.contentTo), 0);
+  return {
+    changes,
+    from,
+    to,
+    expect: () => ({ type: "replace" }),
+    select: (_cs, span) => EditorSelection.range(span.afterFrom + f.open.length, span.afterTo - closeCore.length),
+    // The new wrapper must be a plain wrap of the text left after the old delimiters go.
+    extraCheck: () => {
+      const text = state.doc.toString();
+      let mid = text;
+      for (const c of [...changes].filter((c) => c.insert === "").sort((a, b) => b.from - a.from)) {
+        mid = mid.slice(0, c.from) + mid.slice(c.to);
+      }
+      const midTo = to - removed;
+      const after = mid.slice(0, from) + f.open + mid.slice(from, midTo) + f.close + mid.slice(midTo);
+      const selFrom = from + f.open.length;
+      const selTo = selFrom + (midTo - from);
+      const wrapTo = selTo + closeCore.length;
+      const expect: Expectation =
+        f.form === "markup"
+          ? { type: "wrap", form: "markup", node: f.node, wrapFrom: from, wrapTo, selFrom, selTo }
+          : { type: "wrap", form: "function", name: f.name, wrapFrom: from, wrapTo, selFrom, selTo };
+      const span = { beforeFrom: from, beforeTo: midTo, afterFrom: from, afterTo: after.length - (mid.length - midTo) };
+      const v = validateEdit(mid, after, { parts: [{ span, expect }] });
+      return v.ok ? null : v.reason;
+    },
+  };
+}
+
+/** The inline equation whose content holds [from, to], or null. */
+function equationAround(root: TNode, from: number, to: number): TNode | null {
+  let best: TNode | null = null;
+  walk(root, null, (n) => {
+    if (n.kind !== "Equation" || n.children.length < 3) return;
+    const first = n.children[0]!;
+    const last = n.children[n.children.length - 1]!;
+    if (first.kind !== "Dollar" || last.kind !== "Dollar" || first.to > from || to > last.from) return;
+    if (!best || n.to - n.from < best.to - best.from) best = n;
+  });
+  return best;
+}
+
+/** `name(…)` calls in maths whose only argument is one expression (D-058(d)). */
+function mathCallNodes(root: TNode, text: string, name: string): OwnNode[] {
+  const out: OwnNode[] = [];
+  walk(root, null, (n, parent) => {
+    if (n.kind !== "FuncCall" || !parent || (parent.kind !== "Math" && parent.kind !== "Args")) return;
+    const ident = n.children[0];
+    const args = n.children[n.children.length - 1];
+    if (!ident || ident.kind !== "MathIdent" || text.slice(ident.from, ident.to) !== name) return;
+    if (!args || args.kind !== "Args" || n.children.length !== 2) return;
+    const lp = args.children[0];
+    const rp = args.children[args.children.length - 1];
+    if (!lp || !rp || lp.kind !== "LeftParen" || rp.kind !== "RightParen" || lp === rp) return;
+    if (args.children.some((c) => c.kind === "Comma" || c.kind === "Semicolon" || c.kind === "Named")) return;
+    out.push({ outerFrom: n.from, outerTo: n.to, exactEnds: [n.to], contentFrom: lp.to, contentTo: rp.from });
+  });
+  return out;
+}
+
+/** Why [from, to] can't be the argument of a maths function, or null. */
+function mathProblem(ctx: Ctx, from: number, to: number): string | null {
+  let depth = 0;
+  for (const l of ctx.leaves) {
+    if (l.to <= from || l.from >= to) continue;
+    if (l.kind === "LeftParen") depth++;
+    else if (l.kind === "RightParen" && --depth < 0) return "the selection splits a maths call";
+    else if (depth === 0 && (l.kind === "Comma" || l.kind === "Semicolon" || l.kind === "Hash")) return `the selection holds a ${l.kind} in maths`;
+  }
+  if (depth !== 0) return "the selection splits a maths call";
+  return null;
+}
+
+/** D-058(d): wrap [from, to] in `name(…)` inside maths. */
+function mathWrapEdit(state: EditorState, range: SelectionRange, from: number, to: number, name: string): Edit {
+  const open = `${name}(`;
+  const changes: Change[] =
+    from === to
+      ? [{ from, to, insert: open + ")" }]
+      : [
+          { from, to: from, insert: open },
+          { from: to, to, insert: ")" },
+        ];
+  return {
+    changes,
+    from,
+    to,
+    expect: () => ({ type: "replace" }),
+    select: (_cs, span) => {
+      const selFrom = span.afterFrom + open.length;
+      if (!range.empty) return dirRange(range, selFrom, selFrom + (to - from));
+      return EditorSelection.cursor(selFrom + (range.from - from));
+    },
+    extraCheck: () => {
+      const text = state.doc.toString();
+      const after = text.slice(0, from) + open + text.slice(from, to) + ")" + text.slice(to);
+      const end = to + open.length + 1;
+      const hit = mathCallNodes(parseTypst(after), after, name).find(
+        (n) => n.outerFrom === from && n.outerTo === end && n.contentFrom === from + open.length && n.contentTo === end - 1,
+      );
+      return hit ? null : "the maths call did not parse as one call";
+    },
+  };
+}
+
 function runWrap(state: EditorState, cmd: WrapCommand): FormatResult {
   const doc = state.doc;
   const ctx = context(doc);
@@ -509,18 +647,44 @@ function runWrap(state: EditorState, cmd: WrapCommand): FormatResult {
     ...(cmd.ownMarkup ? markupNodes(root, cmd.ownMarkup) : []),
     ...(cmd.ownFunction ? callNodes(root, text, cmd.ownFunction, true) : []),
   ];
+  const snap = cmd.ownMarkup !== "Equation" && cmd.ownMarkup !== "Raw";
+  const mathOwn = cmd.mathFunction ? mathCallNodes(root, text, cmd.mathFunction) : [];
   const outcomes = state.selection.ranges.map((range): Outcome => {
-    const t = inlineTarget(ctx, doc, range, true);
+    const t = inlineTarget(ctx, doc, range, true, snap);
     if (typeof t === "string") return { type: "refuse", reason: t };
     if (splitsGrapheme(doc, t)) return { type: "refuse", reason: "the selection splits a character" };
+    // D-058(d): bold, italic and underline in maths are maths functions.
+    if (cmd.mathFunction && equationAround(root, t.from, t.to)) {
+      const call = innermost(mathOwn, t, true);
+      if (call) return firstValid(state, [unwrapEdit(range, call)]);
+      const why = mathProblem(ctx, t.from, t.to);
+      if (why) return { type: "refuse", reason: why };
+      if (text.charAt(t.to) === "(") return { type: "refuse", reason: "the selection is a maths function's name" };
+      return firstValid(state, [mathWrapEdit(state, range, t.from, t.to, cmd.mathFunction)]);
+    }
     const node = innermost(own, t, true);
     if (node) return firstValid(state, [unwrapEdit(range, node)]);
     const forms = t.from === t.to && cmd.emptyForms ? cmd.emptyForms : cmd.forms;
+    // D-058(e): a selection partly inside wrappers of this kind (or around them) extends them to the union.
+    const partial = own.filter((n) => n.outerFrom < t.to && t.from < n.outerTo);
+    if (partial.length > 0) {
+      const nodes = partial.filter((n) => !partial.some((o) => o !== n && o.outerFrom <= n.outerFrom && n.outerTo <= o.outerTo));
+      const from = Math.min(t.from, ...nodes.map((n) => n.outerFrom));
+      const to = Math.max(t.to, ...nodes.map((n) => n.outerTo));
+      if (nodes.length === 1 && from === nodes[0]!.outerFrom && to === nodes[0]!.outerTo) return { type: "none" };
+      return firstValid(
+        state,
+        forms.map((f) => extendEdit(state, nodes, t, f)),
+      );
+    }
     return firstValid(
       state,
       forms.map((f) => wrapEdit(range, t.from, t.to, f)),
     );
   });
+  // D-058(e): two ranges may reach the same wrapper; their edits would overlap.
+  const spans = outcomes.flatMap((o) => (o.type === "edit" ? [o.edit] : [])).sort((a, b) => a.from - b.from || a.to - b.to);
+  if (spans.some((e, i) => i > 0 && e.from < spans[i - 1]!.to)) return refusal("two selections reach the same wrapper");
   return finish(state, outcomes);
 }
 
@@ -528,6 +692,7 @@ const MARKUP_COMMANDS: Record<string, WrapCommand> = {
   "*": {
     ownMarkup: "Strong",
     ownFunction: "strong",
+    mathFunction: "bold",
     forms: [
       { form: "markup", node: "Strong", open: "*", close: "*" },
       { form: "function", name: "strong", open: "#strong[", close: "];" },
@@ -541,6 +706,7 @@ const MARKUP_COMMANDS: Record<string, WrapCommand> = {
   _: {
     ownMarkup: "Emph",
     ownFunction: "emph",
+    mathFunction: "italic",
     forms: [
       { form: "markup", node: "Emph", open: "_", close: "_" },
       { form: "function", name: "emph", open: "#emph[", close: "];" },
@@ -567,6 +733,7 @@ export function toggleFunction(state: EditorState, name: string): FormatResult {
   return runWrap(state, {
     ownMarkup: null,
     ownFunction: name,
+    mathFunction: name === "underline" ? "underline" : undefined,
     forms: [
       { form: "function", name, open, close: "]" },
       { form: "function", name, open, close: "];" },
@@ -608,7 +775,7 @@ export function setTextColour(state: EditorState, colour: TypstColour): FormatRe
     { form: "function", name: "text", open, close: "];" },
   ];
   const outcomes = state.selection.ranges.map((range): Outcome => {
-    const t = inlineTarget(ctx, doc, range, true);
+    const t = inlineTarget(ctx, doc, range, true, true);
     if (typeof t === "string") return { type: "refuse", reason: t };
     if (splitsGrapheme(doc, t)) return { type: "refuse", reason: "the selection splits a character" };
     // D-040 point 2 / D-027: inside an existing colour wrapper, replace only the colour.
