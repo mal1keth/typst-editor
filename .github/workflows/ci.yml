@@ -157,6 +157,13 @@ jobs:
           node-version: 22
           cache: pnpm
 
+      # apps/web links the pinned compiler from wasm/dist; fetch.sh verifies
+      # and unpacks it. Never build it here (D-027).
+      - name: Fetch the pinned compiler
+        run: |
+          bash wasm/typst-ts-compiler/fetch.sh
+          test -f wasm/dist/typst-ts-web-compiler/FETCHED.json
+
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 

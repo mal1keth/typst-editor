@@ -14,6 +14,12 @@ COPY tests/parity/package.json tests/parity/
 
 # Build frontend
 FROM pnpm-base AS web-builder
+# apps/web links the pinned, verified compiler from wasm/dist (D-027).
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates curl \
+    && rm -rf /var/lib/apt/lists/*
+COPY wasm/typst-ts-compiler/ wasm/typst-ts-compiler/
+RUN bash wasm/typst-ts-compiler/fetch.sh && test -f wasm/dist/typst-ts-web-compiler/FETCHED.json
 RUN pnpm install --frozen-lockfile
 COPY apps/web/ apps/web/
 RUN pnpm --filter @typst-editor/web build
