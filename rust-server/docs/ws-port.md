@@ -432,12 +432,19 @@ Every number below comes from the single final release run (D-110.5, D-112), one
 machine, and is written here after it. Until then each is a placeholder; earlier numbers in §7 predate rounds 3
 and 4 (and the allocator question) and are superseded by them.
 
+Measured 2026-12-18 on the macOS M1 (8 cores), release build of the integration tip, each row once under
+HEAVY_EXCLUSIVE, 1-minute load below 8 before each row (2.7-7.1). The latency rows ran under the `taskpolicy -c
+background` emulation of a 4× slower VPS, measured at 3.64× (one thread) and 3.73× (four threads); every other row
+ran at the machine's own speed. RSS figures are macOS's allocator; Linux RSS comes from the VPS rehearsal.
+
 | Row | Bound | Result |
 |---|---|---|
-| Honest keystroke round trip with a sustained attack, budget cores 2 and 4, at 4× (`latency.test.ts`) | p99 ≤ 400 ms, no honest tab shed | TBD (final release run) |
-| One honest heavy burst at 4× on an idle server (undo select-all 50k, 10k replace-all, large paste) | no process shedding, no 1013 | TBD (final release run) |
-| D-092 memory row (RSS bound idle + budget × 1.6) | met | TBD (final release run) |
-| Attack rows (`attack.test.ts`) at the default limits | per row in §7.2 | TBD (final release run) |
-| RSS after a spike (`resources-rss.test.ts`, Linux) | at most idle + 40 MB | TBD (final release run) |
-| 100 stalling 8 MiB frames (`resources-partial.test.ts`) | RSS growth ≤ 256 MiB + 20 MB | TBD (final release run) |
-| Write-stall RSS and 1,000 idle read-link sockets (`resources-sync.test.ts`, `resources-caps.test.ts`) | per file | TBD (final release run) |
+| Honest keystroke round trip with a sustained attack, budget cores 2 and 4, at 4× (`latency.test.ts`) | p99 ≤ 400 ms, no honest tab shed | **Fails the p99 bound.** Cores 2: p99 587.0 ms (p50 37.4, max 2202; before the attack p99 38.4), no honest tab shed, first budget refusal at 7.2 s, box first ≥ 95 % at 38 s; load 2.74 → 5.33. Cores 4: p99 976.5 ms (p50 45.3, max 2051), no honest tab shed, first refusal at 30.1 s, box never ≥ 95 % (peak 93 %); load 4.59 → 6.48. Slowdown measured 3.64× (one thread), 3.73× (four) |
+| One honest heavy burst at 4× on an idle server (undo select-all 50k, 10k replace-all, large paste) | no process shedding, no 1013 | Met at cores 2 and 4 (passed; vitest hid the passing rows' timings). Same run and slowdown as above |
+| D-092 memory row (RSS bound idle + budget × 1.6) | met | Met: budget 45 MiB, RSS (server + apply processes) idle 12.2 MiB, at the refusal 41.6 + 32.1 = 73.7 MiB ≤ limit 84.2 MiB; growth refused after 9 frames. Load 6.38, no emulated slowdown |
+| Attack rows (`attack.test.ts`) at the default limits | per row in §7.2 | Met: 29/29 rows (load 6.38, no emulated slowdown). Slowest applied row mergeBack(150k) 516 ms to outcome; other-document typist p99 19.0 ms, max 400.4 ms; empty-frame flood closed 1013 after 110,000 frames in 650 ms; in-flight row peak RSS 101.3 MiB ≤ 204.1, no honest growth refused; I12a replace-all 272 ms, V2_MAX typing p99 82.7 ms |
+| RSS after a spike (`resources-rss.test.ts`, Linux) | at most idle + 40 MB | Not run: Linux-only, skipped on the macOS final run; comes from the VPS rehearsal |
+| 100 stalling 8 MiB frames (`resources-partial.test.ts`) | RSS growth ≤ 256 MiB + 20 MB | Met (passed; the row prints no number), load 7.10. **H1 (fragments + pings) fails:** growth 97,157,120 B against its bound 2 × (16 MiB + 100 × 64 KiB) + 20 MB = 66,661,632 B |
+| Write-stall RSS and 1,000 idle read-link sockets (`resources-sync.test.ts`, `resources-caps.test.ts`) | per file | Met. 200 never-reading writers: 64,672 → 76,736 KiB (+11.8 MiB ≤ 60 MB); 50 never-reading readers: 104,976 → 91,184 KiB (no growth); load 5.91. 1,000 idle read-link sockets ≤ 64 MiB (passed; no number printed), load 6.74 |
+| 32 frames of ~7 MB in flight (`resources-inflight.test.ts`, D-117) | RSS ≤ idle + budget; every frame saved | **Fails:** RSS idle 12.3 MB, peak 123.5 MB (bound 1,548 MB, met), but only 1/32 documents saved (the other 31 gave no `saved`; the row ended at 187 s, not its 600 s wait). Load 6.74 |
+| Rust release tests (`--ignored`) | per test | Met: D-106 admit at 50k identities < 20 µs (10,000 admits and setup in 0.03 s, so ≤ 3 µs each); R3-C1 X1 1M no-op frames RSS 12,704 → 24,032 kB (+11.1 MiB ≤ 30 MB); RF2 busy + empty flood: writer 8M frames in 213 ms, reader control 251 ms, LiveText answered, no closes. Load 3.45-3.72 |

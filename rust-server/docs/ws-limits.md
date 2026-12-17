@@ -631,7 +631,7 @@ Limits-backed ones are the `Limits` fields; `Config` holds the rest.
 | `YJS_GC_MS` | 60000 | ms | D-055 | Interval of the document garbage collection. |
 | `YJS_SOCKET_INFLIGHT_BYTES` | 16 MiB | bytes | D-080, D-090 | Frame bytes queued or in process per socket (Limits `socket_inflight_bytes`). Lower: a socket's sender waits sooner. |
 | `YJS_DOC_INFLIGHT_BYTES` | 32 MiB | bytes | D-080, D-090 | The same per document (`doc_inflight_bytes`). |
-| `YJS_PROCESS_INFLIGHT_BYTES` | 256 MiB | bytes | D-080, D-090, D-117.2 | The same per process (`process_inflight_bytes`), capped at the memory budget / `YJS_INFLIGHT_LEDGER_WEIGHT`. |
+| `YJS_PROCESS_INFLIGHT_BYTES` | 256 MiB | bytes | D-080, D-090, D-117.2, D-126 | The same per process (`process_inflight_bytes`), capped at the memory budget / (2 × `YJS_INFLIGHT_LEDGER_WEIGHT`): 96 MiB at the defaults (D-126). |
 | `YJS_INFLIGHT_LEDGER_WEIGHT` | 8 | times | D-117.1 | A frame in flight counts this many times its bytes in the memory ledger (`inflight_ledger_weight`; parse, scan, reduce and estimate hold about 7x its text). Raise for a safer ledger, lower to admit more frames. |
 | `YJS_AWARENESS_BURST_BYTES` | 8 MiB | bytes | D-080, D-090 | Awareness bytes a socket may send in a burst (`awareness_burst_bytes`). |
 | `YJS_AWARENESS_REFILL_BYTES` | 65536 | bytes per second | D-080, D-090 | Awareness bytes refilled per second (`awareness_refill_bytes`). |

@@ -190,8 +190,8 @@ impl Limits {
     /// The defaults and `Config`'s hooks, then the `YJS_TEST_LIMITS` overrides (C8, Rust only).
     pub fn from_config(config: &Config) -> Limits {
         let mut limits = Limits::defaults(config);
-        // D-117.2: frames in flight are charged 8x, so the process cap is at most budget / 8.
-        limits.process_inflight_bytes = limits.process_inflight_bytes.min(limits.memory_budget_bytes / limits.inflight_ledger_weight.max(1));
+        // D-126 (amends D-117.2): frames in flight are charged `weight` x, so the process cap is at most budget / (2 x weight).
+        limits.process_inflight_bytes = limits.process_inflight_bytes.min(limits.memory_budget_bytes / limits.inflight_ledger_weight.max(1).saturating_mul(2));
         limits.apply_overrides(&config.yjs_test_limits);
         limits
     }
@@ -505,8 +505,8 @@ mod tests {
         // D-068.3: session and identity budgets charge the reduced part of a v2 frame.
         assert_eq!(l.v2_charge, V2Charge::Reduced);
         // Review fixes RF-00: frame memory, awareness refill and the socket deadlines.
-        // D-117.2: the process cap is min(256 MiB, budget / 8) = 192 MiB at the default budget.
-        assert_eq!((l.socket_inflight_bytes, l.doc_inflight_bytes, l.process_inflight_bytes), (16 << 20, 32 << 20, 192 << 20));
+        // D-126 (amends D-117.2): the process cap is min(256 MiB, budget / (2 x weight 8)) = 96 MiB at the default budget.
+        assert_eq!((l.socket_inflight_bytes, l.doc_inflight_bytes, l.process_inflight_bytes), (16 << 20, 32 << 20, 96 << 20));
         assert_eq!((l.awareness_burst_bytes, l.awareness_refill_bytes), (8 << 20, 64 * 1024));
         assert_eq!((l.close_timeout, l.shutdown_guard_wait), (Duration::from_secs(30), Duration::from_secs(1)));
         assert_eq!(limits("slow_update=5").slow_update, Duration::from_millis(5));
@@ -547,18 +547,20 @@ mod tests {
         assert_eq!(l.doc_inflight_bytes, 7);
     }
 
-    // D-117.2: the process in-flight cap defaults to min(configured, memory budget / 8); an explicit
-    // YJS_PROCESS_INFLIGHT_BYTES wins only when smaller; YJS_TEST_LIMITS still wins.
+    // D-126 (amends D-117.2): the process in-flight cap defaults to min(configured, memory budget / (2 x weight));
+    // an explicit YJS_PROCESS_INFLIGHT_BYTES wins only when smaller; YJS_TEST_LIMITS still wins.
     #[test]
-    fn d117_process_inflight_cap_is_at_most_an_eighth_of_the_budget() {
+    fn d126_process_inflight_cap_is_budget_over_twice_the_weight() {
         let env = |pairs: &'static [(&'static str, &'static str)]| {
             let map: HashMap<String, String> = pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
             Limits::from_config(&Config::from_lookup(move |k| map.get(k).cloned()).unwrap())
         };
-        assert_eq!(env(&[("YJS_MEMORY_BUDGET_MB", "64")]).process_inflight_bytes, 8 << 20);
-        assert_eq!(env(&[]).process_inflight_bytes, (1536 << 20) / 8);
+        assert_eq!(env(&[("YJS_MEMORY_BUDGET_MB", "64")]).process_inflight_bytes, 4 << 20);
+        assert_eq!(env(&[]).process_inflight_bytes, 96 << 20);
+        // The cap follows the weight: weight 4 -> budget / 8.
+        assert_eq!(env(&[("YJS_INFLIGHT_LEDGER_WEIGHT", "4")]).process_inflight_bytes, (1536 << 20) / 8);
         assert_eq!(env(&[("YJS_MEMORY_BUDGET_MB", "64"), ("YJS_PROCESS_INFLIGHT_BYTES", "1000")]).process_inflight_bytes, 1000);
-        assert_eq!(env(&[("YJS_MEMORY_BUDGET_MB", "64"), ("YJS_PROCESS_INFLIGHT_BYTES", "104857600")]).process_inflight_bytes, 8 << 20);
+        assert_eq!(env(&[("YJS_MEMORY_BUDGET_MB", "64"), ("YJS_PROCESS_INFLIGHT_BYTES", "104857600")]).process_inflight_bytes, 4 << 20);
         let l = env(&[("YJS_MEMORY_BUDGET_MB", "64"), ("YJS_TEST_LIMITS", "process_inflight_bytes=33554432")]);
         assert_eq!(l.process_inflight_bytes, 32 << 20);
     }

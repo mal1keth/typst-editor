@@ -53,8 +53,8 @@ Each step below is the owner's call, asked first. Nothing here has been done yet
 - **Before switching:** measure the Rust server's RSS on Linux/glibc (the VPS image) with a large document loaded. The yrs patch (D-047) adds 8 bytes per item: about 4% more heap, and 11-16% more RSS on macOS from malloc's size classes. glibc is expected to show only the heap growth. Record the number here.
 - **Before switching:** read RSS on the host after a spike (D-123): open and close a set of large
   documents, wait for them to unload and 15 s, and compare RSS with the idle reading. The row for it
-  (`resources-rss.test.ts`) is Linux-only and runs in the final release run; its result is
-  `TBD (final release run)`. See "Operator environment" below for `MALLOC_ARENA_MAX`.
+  (`resources-rss.test.ts`) is Linux-only, so the final release run (macOS) skipped it: its result
+  comes from the VPS rehearsal. See "Operator environment" below for `MALLOC_ARENA_MAX`.
 - **Before switching:** re-measure the WebSocket limits on the VPS (`rust-server/docs/ws-limits.md`,
   "Re-measure on the Linux VPS before cut-over"), and check the memory budget against the VPS's RSS
   per document (the M1's relief row ran over budget × 1.6: ws-port.md §7).
@@ -164,7 +164,7 @@ see it.
 |---|---|---|
 | `TRUSTED_PROXIES` | default `127.0.0.1,::1` (a comma list of IPs and CIDRs; a bad entry stops the server at start-up) | The server believes `X-Real-IP` only when the TCP peer is in this list (D-121.5); otherwise the client IP is the peer address. Caddy on the same host reaches the container over loopback, so the default fits. **If Caddy reaches the server over anything but loopback (a Docker network address, another host), list its address or CIDR**, or every client shares Caddy's IP: one visitor's rate limit, reader connect bucket and socket cap (256 per IP) then apply to everyone. Check it after the switch (the "rate limits per client" step above) |
 | `YJS_PROCESS_BUDGET_CORES` | `2` on the shared 4-core VPS (D-070) | see the table above |
-| `YJS_MEMORY_BUDGET_MB` | measure first | The ledger counts each live document's estimate twice (document and mirror, D-092), plus sockets (48 KiB each), documents (64 KiB each), partial frames and cached sync. Read RSS on Linux with a large document loaded and leave headroom: the M1's numbers (ws-port.md §7) were taken on macOS and with the earlier allocator, and are re-measured in the final release run (`TBD (final release run)`). Do not raise it past what the host's free memory allows |
+| `YJS_MEMORY_BUDGET_MB` | measure first | The ledger counts each live document's estimate twice (document and mirror, D-092), plus sockets (48 KiB each), documents (64 KiB each), partial frames and cached sync. Read RSS on Linux with a large document loaded and leave headroom: the M1's numbers (ws-port.md §7) were taken on macOS and with the earlier allocator, and the final release run (macOS, system allocator, 2026-12-18) measured the D-092 memory row at RSS 73.7 MiB at the refusal for a 45 MiB budget (limit 84.2 MiB) and 32 in-flight ~7 MB frames at a 123.5 MB peak from 12.3 MB idle; the Linux figure still comes from the VPS rehearsal. Do not raise it past what the host's free memory allows |
 | `YJS_APPLY_WORKERS` | leave at auto (min(2, cores − 1), so 2 on 4 cores) unless RSS says otherwise | each apply process costs idle RSS plus the mirrors it holds; a LARGE and a quarantine process come on demand on top of the count |
 | `MALLOC_ARENA_MAX` | `2` (D-123) | glibc keeps freed memory per thread arena and keeps it after a spike. Limiting arenas to 2 reduces that; the server also calls `malloc_trim(0)` on Linux every 10 s when the memory ledger has fallen at least 64 MiB below its peak since the last trim (no per-frame calls). The allocator is the system one: mimalloc was tried and reverted (D-123). Verify with the RSS-after-spike check above |
 | `YJS_LARGE_FRAME_MS` | default 25 | the predicted apply time (ms at 1×) above which a frame and its document move to a LARGE apply process, so cheap frames on other documents never queue behind it (D-093.2). Lower it only if honest tabs wait behind big edits |
@@ -190,6 +190,9 @@ variables; ws-limits.md says which ones are tunable.
   third refusal is not offered the text. **Behaviour change:** production today runs Node without
   Phase C, which has no cost refusal: such a merge is applied there, slowly. On Rust it is refused,
   so this edge case changes. Tell users to download and reload.
+- **Behind one IP, concurrent unfinished uploads share `YJS_PARTIAL_IP_BYTES` (16 MiB)** (D-121.2c,
+  D-125): two or three users of one NAT sending multi-MB whole-state frames at the same moment wait
+  or are evicted (they reconnect). Raise `YJS_PARTIAL_IP_BYTES` for large NATs.
 - **A writer that alternates edits and non-reading connects can pin memory for up to one stall
   window** (30 s of no 16 KiB progress, D-109, D-102): the shared sync message stays held while its
   socket is pending. The ledger counts it, so relief and growth refusal see it.
@@ -209,7 +212,19 @@ variables; ws-limits.md says which ones are tunable.
   collaborator-removal route. Minting is limited to 60 an hour and 500 a day per account (429), and
   100 active links per account (D-107, D-116).
 - Measured numbers for round 4 (latency with and without attack, attack-row timings, RSS after a
-  spike, partial-frame RSS) come from the single final release run: `TBD (final release run)`.
+  spike, partial-frame RSS) come from the single final release run (macOS M1, release build, 2026-12-18;
+  rust-server/docs/ws-port.md §10 has every row). Latency rows ran under the 4× VPS emulation, measured at
+  3.64× (one thread) and 3.73× (four threads); other rows at the machine's own speed; RSS is macOS's allocator.
+  - **Fails:** honest keystroke p99 with a sustained attack: 587.0 ms at budget cores 2 and 976.5 ms at
+    cores 4 (bound 400 ms); no honest tab was shed, and the budgets refused attack frames before the box
+    saturated.
+  - **Fails:** H1 partial frames (fragments + pings): RSS growth 97.2 MB against a 66.7 MB bound.
+  - **Fails:** 32 ~7 MB frames in flight: RSS peak 123.5 MB is within the bound, but only 1 of 32 saved.
+  - Met: all 29 attack rows, the D-092 memory row (73.7 MiB at the refusal, limit 84.2), the in-flight
+    memory row (peak 101.3 MiB), the honest heavy bursts at 4×, 100 stalling 8 MiB frames, the write-stall
+    and 1,000-idle-socket RSS rows, and the Rust release tests (1M no-op frames +11.1 MiB, admit at 50k
+    identities ≤ 3 µs).
+  - RSS after a spike is Linux-only: from the VPS rehearsal.
 
 ### Budgets per share link (D-086)
 
