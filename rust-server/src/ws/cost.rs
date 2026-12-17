@@ -611,8 +611,11 @@ fn bytes_moved<T: Inspect>(est: &Est<'_, T>, ds: &BTreeMap<u64, Vec<(u32, u32)>>
     // Origin and right-origin points, once each.
     let mut points: Vec<Id> = Vec::new();
     for it in &est.items {
+        // The scan refuses origin clocks of 2³¹ or more (M1); checked all the same.
         if let Some(o) = it.origin {
-            points.push((o.0, o.1 + 1));
+            if let Some(next) = o.1.checked_add(1) {
+                points.push((o.0, next));
+            }
         }
         if let Some(ro) = it.right_origin {
             points.push(ro);
@@ -846,7 +849,7 @@ fn merge_moves<T: Inspect>(
                 return !left.item && !right.item;
             }
             match right.origin {
-                Some(o) if o.0 == client && o.1 + 1 == left.end => {}
+                Some(o) if o.0 == client && o.1.checked_add(1) == Some(left.end) => {}
                 _ => return false,
             }
             if left.right_origin != right.right_origin {
