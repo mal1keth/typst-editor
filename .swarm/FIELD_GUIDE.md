@@ -42,3 +42,5 @@
   worktree; never copy target dirs; the planner deletes your target dir after the merge.
 - A worker spawned to resume another's work cannot reach that worktree (isolation): commit the WIP
   there first and have the new worker branch from it.
+- `cargo.sh both` is build + test only, NOT clippy. CI runs `clippy --all-targets -- -D warnings`:
+  run `bash .swarm/cargo.sh clippy --all-targets -- -D warnings` too before reporting done.
