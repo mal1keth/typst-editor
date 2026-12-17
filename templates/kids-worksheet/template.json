@@ -1,0 +1,8 @@
+{
+  "name": "Kids' maths worksheet",
+  "category": "personal",
+  "description": "A colourful two-page maths worksheet with sums, counting and colouring.",
+  "order": 8,
+  "updated": "2026-12",
+  "fonts": ["Noto Sans"]
+}

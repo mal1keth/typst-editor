@@ -1,0 +1,8 @@
+{
+  "name": "Birthday invitation",
+  "category": "personal",
+  "description": "A one-page A5 kids' party invitation with balloons, confetti and sticker letters.",
+  "order": 4,
+  "updated": "2026-12",
+  "fonts": ["Noto Sans", "Libertinus Serif"]
+}

@@ -11,6 +11,7 @@ import { HistoryView } from "@/components/History/HistoryView";
 import { Toolbar } from "@/components/Layout/Toolbar";
 import { ResizeHandle } from "@/components/Layout/ResizeHandle";
 import { iconButtonClasses } from "@/components/ui/Button";
+import { cx } from "@/components/ui/cx";
 import { Notice } from "@/components/ui/Notice";
 import { SegmentedControl } from "@/components/ui/SegmentedControl";
 import { useProjectStore } from "@/stores/projectStore";
@@ -883,7 +884,7 @@ export function EditorLayout({
               order={2}
               defaultSize={editorSize}
               minSize={20}
-              className={hideCode ? "hidden" : undefined}
+              className={cx("p-2", !narrow && "pr-0", hideCode && "hidden")}
             >
               <PanelGroup direction="vertical" autoSaveId="editor-vertical">
                 <Panel id="editor-code" order={1} defaultSize={showCompilerOutput ? 70 : 100} minSize={30}>
@@ -908,14 +909,16 @@ export function EditorLayout({
                 </Panel>
                 {showCompilerOutput && (
                   <>
-                    <ResizeHandle orientation="horizontal" label="Resize compiler output" />
+                    <ResizeHandle orientation="horizontal" label="Resize compiler output" variant="gutter" />
                     <Panel id="compiler-output" order={2} defaultSize={30} minSize={15}>
-                      <CompilerOutputPanel
-                        diagnostics={diagnostics}
-                        currentError={error}
-                        onClear={clearDiagnostics}
-                        onClose={() => setShowCompilerOutput(false)}
-                      />
+                      <div className="h-full overflow-hidden rounded-card border border-hairline bg-surface">
+                        <CompilerOutputPanel
+                          diagnostics={diagnostics}
+                          currentError={error}
+                          onClear={clearDiagnostics}
+                          onClose={() => setShowCompilerOutput(false)}
+                        />
+                      </div>
                     </Panel>
                   </>
                 )}
@@ -925,13 +928,14 @@ export function EditorLayout({
               orientation="vertical"
               label="Resize code and preview"
               hidden={narrow}
+              variant="gutter"
             />
             <Panel
               id="preview"
               order={3}
               defaultSize={mainSize - editorSize}
               minSize={20}
-              className={hidePreview ? "hidden" : undefined}
+              className={cx("p-2", !narrow && "pl-0", hidePreview && "hidden")}
             >
               <PreviewPanel
                 error={error}
@@ -944,8 +948,8 @@ export function EditorLayout({
             </Panel>
           </>
         ) : (
-          <Panel id="editor" order={2} defaultSize={mainSize}>
-            <div className="flex h-full items-center justify-center bg-surface text-[13px] text-subtle">
+          <Panel id="editor" order={2} defaultSize={mainSize} className="p-2">
+            <div className="flex h-full items-center justify-center rounded-card border border-hairline bg-surface text-[13px] text-subtle">
               Select a file to edit
             </div>
           </Panel>
