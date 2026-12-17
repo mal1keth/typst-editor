@@ -14,6 +14,10 @@ use std::time::Duration;
 use crate::config::{Config, V2Charge};
 use crate::http::json::js_trim;
 
+/// Phase C's process bucket (AB:42-43), for one core (D-070 multiplies it).
+const PROCESS_CAPACITY_PER_CORE_MS: f64 = 10_000.0;
+const PROCESS_REFILL_PER_CORE_MS: f64 = 700.0;
+
 #[derive(Debug, Clone)]
 pub struct Limits {
     // Protocol (§1).
@@ -173,6 +177,7 @@ impl Limits {
     }
 
     fn defaults(config: &Config) -> Limits {
+        let cores = config.process_budget_cores() as f64;
         Limits {
             max_message_bytes: 8 * 1024 * 1024,
             sync_buffer_bytes: config.yjs_sync_buffer_bytes,
@@ -201,8 +206,9 @@ impl Limits {
             session_refill_ms: 200.0,
             identity_capacity_ms: 6_000.0,
             identity_refill_ms: 600.0,
-            process_capacity_ms: 10_000.0,
-            process_refill_ms: 700.0,
+            // D-070: Phase C's single-thread 10,000 ms and 700 ms/s, times the cores.
+            process_capacity_ms: PROCESS_CAPACITY_PER_CORE_MS * cores,
+            process_refill_ms: PROCESS_REFILL_PER_CORE_MS * cores,
             process_spend_window: Duration::from_secs(10),
             refusals_to_stop: 3,
             refusal_window: Duration::from_secs(5 * 60),
@@ -320,7 +326,8 @@ mod tests {
         assert_eq!((l.max_integration_steps, l.max_merge_moves, l.reset_window), (1_000_000, 600_000_000, Duration::from_secs(10)));
         assert_eq!(l.max_bytes_moved, 25_000_000_000);
         assert_eq!((l.session_capacity_ms, l.session_refill_ms, l.identity_capacity_ms, l.identity_refill_ms), (2_000.0, 200.0, 6_000.0, 600.0));
-        assert_eq!((l.process_capacity_ms, l.process_refill_ms, l.process_spend_window), (10_000.0, 700.0, Duration::from_secs(10)));
+        let cores = std::thread::available_parallelism().map_or(1, |n| n.get()) as f64;
+        assert_eq!((l.process_capacity_ms, l.process_refill_ms, l.process_spend_window), (10_000.0 * cores, 700.0 * cores, Duration::from_secs(10)));
         assert_eq!((l.refusals_to_stop, l.refusal_window, l.bucket_idle_drop), (3, Duration::from_secs(300), Duration::from_secs(600)));
         assert_eq!((l.kills_to_cooldown, l.kill_window, l.kill_cooldown), (2, Duration::from_secs(300), Duration::from_secs(300)));
         assert_eq!((l.apply_deadline, l.saved_seq_sessions, l.saved_seq_docs), (Duration::from_millis(2_000), 100, 10_000));
@@ -342,6 +349,26 @@ mod tests {
         assert_eq!((l.apply_deadline, l.v2_charge), (Duration::from_millis(900), V2Charge::Full));
         let l = env(&[("YJS_APPLY_DEADLINE_MS", "900"), ("YJS_TEST_LIMITS", "apply_deadline=40")]);
         assert_eq!(l.apply_deadline, Duration::from_millis(40));
+    }
+
+    // D-070: the process bucket is Phase C's numbers times the cores.
+    #[test]
+    fn d070_process_budget_scales_with_cores() {
+        let env = |pairs: &[(&str, &str)]| {
+            let map: HashMap<String, String> = pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+            Limits::from_config(&Config::from_lookup(move |k| map.get(k).cloned()).unwrap())
+        };
+        let cores = std::thread::available_parallelism().map_or(1, |n| n.get()) as f64;
+        let l = env(&[]);
+        assert_eq!((l.process_capacity_ms, l.process_refill_ms), (10_000.0 * cores, 700.0 * cores));
+        let l = env(&[("YJS_PROCESS_BUDGET_CORES", "4")]);
+        assert_eq!((l.process_capacity_ms, l.process_refill_ms), (40_000.0, 2_800.0));
+        for bad in ["0", "x", "-2", "1.5"] {
+            let l = env(&[("YJS_PROCESS_BUDGET_CORES", bad)]);
+            assert_eq!((l.process_capacity_ms, l.process_refill_ms), (10_000.0 * cores, 700.0 * cores), "{bad}");
+        }
+        let l = env(&[("YJS_PROCESS_BUDGET_CORES", "4"), ("YJS_TEST_LIMITS", "process_capacity_ms=5,process_refill_ms=3")]);
+        assert_eq!((l.process_capacity_ms, l.process_refill_ms), (5.0, 3.0));
     }
 
     #[test]

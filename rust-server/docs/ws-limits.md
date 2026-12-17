@@ -50,6 +50,7 @@ top of them in tests.
 | `YJS_APPLY_DEADLINE_MS` | 2000 | all ASCII digits after trimming, in ms; feeds `Limits::apply_deadline` | the default, as every integer variable |
 | `YJS_MEMORY_BUDGET_MB` | 1536 | all ASCII digits after trimming | the default |
 | `YJS_V2_CHARGE` | `reduced` | `reduced` (D-068.3) or `full` (session and identity charged the whole frame: parse + scan + reduce + estimate + apply, Phase C's strict posture); trimmed, case-sensitive | the default, with a warning in the log |
+| `YJS_PROCESS_BUDGET_CORES` | the machine's `available_parallelism` | an integer ≥ 1 after trimming (D-022); D-070 multiplies the process bucket (10,000 ms capacity, 700 ms/s refill) by it, so 4 cores give 40,000 ms and 2,800 ms/s | the default, with a warning in the log |
 
 ### Follow-ups (D-068.4, not in wave B)
 
