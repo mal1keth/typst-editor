@@ -639,6 +639,15 @@ impl<'doc> TransactionMut<'doc> {
         &mut self.store
     }
 
+    /// Drops the pending update and the pending delete set (local patch, D-053): blocks and
+    /// deletions that could not be integrated because they depend on missing data are discarded
+    /// instead of being kept for a later update. Integrated state is untouched.
+    pub fn clear_pending(&mut self) {
+        let store = self.store_mut();
+        store.pending = None;
+        store.pending_ds = None;
+    }
+
     /// Encodes changes made within the scope of the current transaction using lib0 v1 encoding.
     ///
     /// Document updates are idempotent and commutative. Caveats:
