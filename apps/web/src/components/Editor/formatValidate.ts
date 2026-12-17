@@ -235,14 +235,27 @@ function checkWrap(after: string, root: TNode, e: Extract<Expectation, { type: "
   return found ? null : problem;
 }
 
+const lineItemCache = new WeakMap<TNode, Map<number, TNode>>();
+/**
+ * D-059(e): the first line item (in tree order) starting at each position,
+ * built once per tree rather than walked once per target line.
+ */
+function lineItemsOf(root: TNode): Map<number, TNode> {
+  let m = lineItemCache.get(root);
+  if (m) return m;
+  const items = new Map<number, TNode>();
+  walk(root, null, (n) => {
+    if (LINE_ITEM_KINDS.has(n.kind) && !items.has(n.from)) items.set(n.from, n);
+  });
+  lineItemCache.set(root, items);
+  m = items;
+  return m;
+}
+
 function lineStartsWith(after: string, root: TNode, line: TargetLine): string | null {
   let start = line.afterFrom;
   while (start < line.afterTo && /[ \t]/.test(after.charAt(start))) start++;
-  let item: TNode | null = null;
-  walk(root, null, (n) => {
-    if (!item && n.from === start && LINE_ITEM_KINDS.has(n.kind)) item = n;
-  });
-  const found = item as TNode | null;
+  const found = lineItemsOf(root).get(start) ?? null;
   const k = line.kind;
   if (k.type === "plain") return found ? `line became a ${found.kind}` : null;
   const want = k.type === "heading" ? "Heading" : k.type === "list" ? "ListItem" : "EnumItem";
@@ -327,6 +340,16 @@ export const BLOCK_FUNCS = new Set([
   "line",
   "polygon",
   "curve",
+  // D-059(d)
+  "rotate",
+  "scale",
+  "move",
+  "skew",
+  "repeat",
+  "title",
+  "layout",
+  "place.flush",
+  "polygon.regular",
 ]);
 
 /** D-057(a): calls that are blocks only with a literal `block: true` argument. */
@@ -365,11 +388,6 @@ function isDisplayEquation(n: TNode): boolean {
   return n.children[1]!.kind === "Space" || n.children[n.children.length - 2]!.kind === "Space";
 }
 
-/** The callee name of a FuncCall, or null when it isn't a plain identifier. */
-function calleeName(call: TNode, text: string): string | null {
-  const ident = call.children[0];
-  return ident && ident.kind === "Ident" ? text.slice(ident.from, ident.to) : null;
-}
 
 /** A dotted name (`math.equation`) of identifiers, or null for anything else (a method chain, a call). */
 function dottedName(n: TNode, text: string): string | null {
@@ -380,10 +398,20 @@ function dottedName(n: TNode, text: string): string | null {
   return head !== null && field.kind === "Ident" ? `${head}.${text.slice(field.from, field.to)}` : null;
 }
 
+/**
+ * The built-in a FuncCall names: its full dotted callee (`place.flush`), with
+ * a leading `std.` dropped (D-059(c): `#std.box[…]` is `#box[…]`), or null
+ * when the callee isn't a dotted name of identifiers.
+ */
+function calleeName(call: TNode, text: string): string | null {
+  if (call.kind !== "FuncCall" || !call.children[0]) return null;
+  const name = dottedName(call.children[0], text);
+  return name !== null && name.startsWith("std.") ? name.slice(4) : name;
+}
+
 /** D-057(a): is this node (after a `#` in markup) a call that renders as its own block? */
 function isBlockCall(next: TNode, text: string): boolean {
-  if (next.kind !== "FuncCall" || !next.children[0]) return false;
-  const name = dottedName(next.children[0], text);
+  const name = calleeName(next, text);
   if (name === null) return false;
   if (BLOCK_FUNCS.has(name)) return true;
   if (!BLOCK_WHEN_BLOCK_TRUE.has(name)) return false;
@@ -680,14 +708,22 @@ function blockProblem(
   const lineParts = parts.filter(isLinePart);
   // D-057(b): a block that only encloses the target lines (the paragraph
   // around a `#box[…]` whose own scope holds them) is not a target itself.
-  const owns = (i: number, sf: number, st: number): boolean => {
-    if (sf === st) return true;
-    for (let c = sf; c < st && c < inB.length; c++) if (inB[c] === i) return true;
-    return false;
-  };
-  const target = bb.map((b, i) =>
-    lineParts.some((p) => touches(b.from, b.to, p.span.beforeFrom, p.span.beforeTo) && owns(i, p.span.beforeFrom, p.span.beforeTo)),
-  );
+  // D-059(e): the blocks owning a position of each span are collected once per
+  // span (linear), not rescanned per block.
+  const target = bb.map(() => false);
+  for (const p of lineParts) {
+    const sf = p.span.beforeFrom;
+    const st = p.span.beforeTo;
+    if (sf === st) {
+      bb.forEach((b, i) => {
+        if (touches(b.from, b.to, sf, st)) target[i] = true;
+      });
+      continue;
+    }
+    const owned = new Set<number>();
+    for (let c = sf; c < st && c < inB.length; c++) if (inB[c]! >= 0) owned.add(inB[c]!);
+    for (const i of owned) if (touches(bb[i]!.from, bb[i]!.to, sf, st)) target[i] = true;
+  }
   const TARGET = -2;
   /** after block -> its source (a before block index, or TARGET). */
   const source = new Map<number, number>();

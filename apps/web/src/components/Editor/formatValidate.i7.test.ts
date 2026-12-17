@@ -109,3 +109,62 @@ describe("D-057: unknown calls are inline; box and footnote content is its own s
     expect(docAfter(bold, "#box[\n- ‹a›\n- b\n] after.")).toBe("#box[\n- *a*\n- b\n] after.");
   });
 });
+
+describe("D-059(c): std-qualified names count", () => {
+  it("#std.box holding a list after a heading: the join gets a blank line, as #box does", () => {
+    // Before D-059(c) this was accepted as "Title\n#std.box[…] after.", where "Title" joins "after.".
+    expect(docAfter(normal, "= Ti‸tle\n#std.box[\n- a\n- b\n] after.")).toBe("Title\n\n#std.box[\n- a\n- b\n] after.");
+    expect(docAfter(normal, "= Ti‸tle\n#std.footnote[\n- a\n] after.")).toBe("Title\n\n#std.footnote[\n- a\n] after.");
+  });
+
+  it("std.X matches the block list as X", () => {
+    expect(docAfter(normal, "= Ti‸tle\n#std.figure[x]")).toBe("Title\n#std.figure[x]");
+    expect(docAfter(normal, "= Ti‸tle\n#std.align(center)[x]")).toBe("Title\n#std.align(center)[x]");
+    expect(docAfter(normal, "= Ti‸tle\n#std.place.flush()")).toBe("Title\n#std.place.flush()");
+    // An inline built-in stays inline when qualified.
+    expect(docAfter(normal, "= Ti‸tle\n#std.lorem(3) more")).toBe("Title\n\n#std.lorem(3) more");
+  });
+
+  it("dotted block-list names match on the full name", () => {
+    expect(docAfter(normal, "= Ti‸tle\n#place.flush()")).toBe("Title\n#place.flush()");
+    expect(docAfter(normal, "= Ti‸tle\n#polygon.regular(vertices: 3, size: 1cm)")).toBe("Title\n#polygon.regular(vertices: 3, size: 1cm)");
+  });
+
+  // Known gap, D-059(c): user functions are treated by name, so a wrapper that
+  // puts its content in a box is a flattening container and the validator
+  // accepts "Title" joining "after." (today: "…Title\n#card[…] after."). The
+  // correct result inserts a blank line, as #box does.
+  it.skip("a user function that boxes its content (D-059(c) known gap)", () => {
+    const pre = "#let card(b) = box(stroke: 1pt, b)\n\n";
+    expect(docAfter(normal, `${pre}= Ti‸tle\n#card[\n- a\n- b\n] after.`)).toBe(`${pre}Title\n\n#card[\n- a\n- b\n] after.`);
+  });
+});
+
+describe("D-059(e): bullet off over a long list is linear", () => {
+  const time = (items: number): number => {
+    const doc = Array.from({ length: items }, (_, i) => `- item ${i} text`).join("\n");
+    const times: number[] = [];
+    for (let k = 0; k < 3; k++) {
+      const state = EditorState.create({ doc, selection: EditorSelection.single(0, doc.length) });
+      const t0 = performance.now();
+      const spec = toggleList(state, "-");
+      times.push(performance.now() - t0);
+      expect(spec === null || isRefusal(spec)).toBe(false);
+    }
+    return Math.min(...times);
+  };
+
+  it("select-all over 6,000 items stays below the round-4 time", () => {
+    // Round 4 took about 1.0 s here; before D-059(e) about 1.4 s (owns and the
+    // per-line tree walk in lineStartsWith were quadratic), after about 0.35 s.
+    // As in D-056, the bound is 1.0 s or a multiple of the 1,500-item time,
+    // whichever is larger, so slower CI hardware scales the bound too. The
+    // multiple is 12: the whole click (CodeMirror's mapping included) grows
+    // about 10x for 4x the items here.
+    const small = time(1500);
+    const large = time(6000);
+    const bound = Math.max(1000, 12 * small);
+    console.log(`timing: bullet off, select-all: 1,500 items ${small.toFixed(0)} ms, 6,000 items ${large.toFixed(0)} ms (bound ${bound.toFixed(0)} ms)`);
+    expect(large).toBeLessThan(bound);
+  }, 120_000);
+});
