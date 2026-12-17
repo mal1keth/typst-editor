@@ -41,6 +41,8 @@ Each step below is the owner's call, asked first. Nothing here has been done yet
 - [ ] Manual pass in a browser: edit, save, reload, compile, share link, guest copy of a template,
       GitHub pull/push on a test repo, WebSocket editing in two tabs.
 
+- **Before switching:** measure the Rust server's RSS on Linux/glibc (the VPS image) with a large document loaded. The yrs patch (D-047) adds 8 bytes per item: about 4% more heap, and 11-16% more RSS on macOS from malloc's size classes. glibc is expected to show only the heap growth. Record the number here.
+
 ## 4. Switch
 
 - [ ] Stop the Node container (Node has no SIGTERM flush: up to 5 s of socket edits are not on disk,
