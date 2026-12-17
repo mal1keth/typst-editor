@@ -69,6 +69,8 @@ Send the SHA to the coordinating session.
   - WS-08b: the document actor (`doc::start`, `DocRegistry`);
   - HD-1: the history-diff CPU bound (D-057/D-063);
   - WS-10: the budgets core (unit tests; socket tests after WS-08c);
+  - CI-1: the slow-reader tests wait on a seq barrier (Linux socket buffers; Rust already matches Node);
+  - CI-2: a history entry and its file rows commit atomically (a torn read on Linux fsync);
   - WS-11b: mirror and ceilings wired into the actor; apply-process tests; D-066.2's close order;
   - WS-SOCK: socket tests for validation, cost and budgets (D-066);
   - F-N9b: the CRLF WebSocket-save row asserts per target (D-065);
@@ -81,8 +83,7 @@ Send the SHA to the coordinating session.
 Check with `git branch --list 'swarm/R-WS-*'` and `git worktree list`. A `+` in the branch list means a
 worktree is checked out.
 - **WS-13, calibration (C1-C7), ws-limits.md:** branch `swarm/R-WS-13-a1`. It was told to assume a 4× slower machine (CI and the VPS).
-- **CI-1, the slow-reader 1013 on Linux** (CI failures #2 and #3 at de46ae1; Linux's large socket buffers): branch `swarm/R-CI-1-a1`.
-- **CI-2, restore vs typing ordering** (CI failure #1, wrong text on Linux): branch `swarm/R-CI-2-a1`.
+- **F-D067, SQLite synchronous=NORMAL** (D-067): branch `swarm/R-F-D067-a1`. After it, cut a candidate `feat/rust-server` head for Linux CI.
 - CI-1 and CI-2 are validated on Linux by sending fast-forward candidate commits on `feat/rust-server` to the coordinating session. It pushes them to PR #12 (ci.yml runs only on pull_request and on pushes to main) and reports the Linux parity job (~7 min). Don't set up a local VM.
 
 If a worker is gone (its session ended), see what its branch holds. Commit any WIP in its worktree, then start a
