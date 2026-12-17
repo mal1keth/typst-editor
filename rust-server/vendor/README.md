@@ -35,6 +35,29 @@
     that refers to missing data leaves nothing behind.
   Tests are in `src/inspect.rs`. Apply both in order with `git apply yrs-split-smaller-side.patch`
   then `git apply yrs-inspect.patch` inside the pristine crate.
+- **Third patch: chunked block list**, `yrs-chunked-block-list.patch`. It touches `src/block_store.rs`, `src/block_store_tests.rs` (new),
+  `src/lib.rs` and `src/store.rs`.
+  - **Why:** a profile of replace-all 9,000 on a 30k-edit document (213-224 ms) put 94% of the samples in
+    `memmove`, from `BlockStore::split_block` (49.5%) and `Store::materialize` (49.1%): every split
+    inserts into one `Vec` per client and moves every later block, so k splits on n blocks cost O(k n).
+  - **Design:** `ClientBlockList` (`src/block_store.rs`) stores the blocks in chunks of at most 1,024
+    (8 under `cfg(test)`), with prefix counts, each chunk's first clock and a lookup hint. An insert or a
+    removal moves at most one chunk plus a prefix update, wherever it happens. The API and the block
+    sequence are unchanged; two encode loops in `src/store.rs` iterate instead of indexing. Details in
+    `rust-server/docs/yrs-block-list.md`.
+  - **Byte-identity proof:** the frozen checks in `src/block_store_tests.rs` (a model test of every list
+    operation, a 5,000-block sequential test, four document-level shapes with pinned v1 and v2 state
+    hashes) were written and pinned on the unpatched code and run unchanged on the patch. The 56 benchmark
+    fixtures end in identical v1 and v2 full-state encodings, state vectors and text before and after.
+  - **Tests:** yrs's upstream suite at `1c77e8b` with all three patches: 439 unit tests passed, 1 ignored
+    (upstream's own `#[ignore]`), 34 doctests. With the first two patches it is 424 + 1 ignored + 34, so
+    the patch adds 15 tests and fails none. The suite also passes with the test chunk size set to the
+    production 1,024. The chunk tests pass under Miri.
+  - **Apply:** after the two others, `git apply yrs-chunked-block-list.patch` inside the crate; for
+    upstream, `git apply --directory=yrs yrs-chunked-block-list.patch` in a y-crdt checkout.
+  - **Standalone:** it touches `src/block_store.rs`, `src/block_store_tests.rs` (new), `src/lib.rs` and
+    `src/store.rs`, and `git apply --check` succeeds both on the crate with the other two patches and on
+    the pristine commit `1c77e8b` alone.
 - **Tests:** `cargo test --release --manifest-path rust-server/vendor/yrs/Cargo.toml --lib --
   --skip compatibility_tests --skip edit_traces_tests` (the skipped tests read data files that
   the crates.io package does not ship).
