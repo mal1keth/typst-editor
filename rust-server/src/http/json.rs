@@ -40,7 +40,7 @@ fn hex4(b: &[u8]) -> Option<u32> {
     u32::from_str_radix(std::str::from_utf8(&b[..4]).ok()?, 16).ok()
 }
 
-fn fix_lone_surrogates(text: &str) -> std::borrow::Cow<'_, str> {
+pub fn fix_lone_surrogates(text: &str) -> std::borrow::Cow<'_, str> {
     if !text.contains("\\u") {
         return text.into();
     }

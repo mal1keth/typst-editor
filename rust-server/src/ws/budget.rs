@@ -66,6 +66,9 @@ struct Params {
     kill_window: f64,
     kills_to_cooldown: usize,
     cooldown: f64,
+    /// D-078: the awareness relay's byte bucket per identity.
+    awareness_burst: f64,
+    awareness_refill: f64,
 }
 
 impl Params {
@@ -85,6 +88,8 @@ impl Params {
             kill_window: ms(l.kill_window),
             kills_to_cooldown: l.kills_to_cooldown as usize,
             cooldown: ms(l.kill_cooldown),
+            awareness_burst: l.awareness_burst_bytes as f64,
+            awareness_refill: l.awareness_refill_bytes as f64,
         }
     }
 }
@@ -106,6 +111,8 @@ impl Default for Params {
             kill_window: 5.0 * 60_000.0,  // AB:45
             kills_to_cooldown: 2,         // AB:189
             cooldown: 5.0 * 60_000.0,     // AB:46
+            awareness_burst: 8_388_608.0, // D-078
+            awareness_refill: 65_536.0,   // D-078
         }
     }
 }
@@ -140,6 +147,8 @@ struct State {
     kills: HashMap<String, Vec<f64>>,
     /// When each identity's cooldown ends (AB:66).
     cooldowns: HashMap<String, f64>,
+    /// Each identity's awareness byte bucket (D-078).
+    awareness: HashMap<String, Bucket>,
     last_sweep: f64,
 }
 
@@ -171,6 +180,7 @@ impl State {
         let idle = self.p.idle;
         self.sessions.retain(|_, b| now - b.at <= idle);
         self.identities.retain(|_, b| now - b.at <= idle);
+        self.awareness.retain(|_, b| now - b.at <= idle);
         let keys: Vec<String> = self.spends.keys().cloned().collect();
         for k in keys {
             self.recent_spend(&k, now);
@@ -321,6 +331,7 @@ impl Budgets {
             spends: HashMap::new(),
             kills: HashMap::new(),
             cooldowns: HashMap::new(),
+            awareness: HashMap::new(),
             last_sweep: 0.0,
         };
         Budgets { state: Arc::new(Mutex::new(state)), clock }
@@ -349,6 +360,29 @@ impl Budgets {
     pub fn admit_frame(&self, sid: &str, identity: &str) -> Result<(), BudgetRefusal> {
         let now = (self.clock)();
         self.lock().in_debt(Some(sid), identity, now)
+    }
+
+    /// D-078.2: may `identity` relay an awareness frame of `bytes`? A per-identity byte bucket
+    /// (burst `awareness_burst_bytes`, refilled `awareness_refill_bytes` per second, starting
+    /// full): spends and returns true iff its level covers the frame.
+    pub fn admit_awareness(&self, identity: &str, bytes: u64) -> bool {
+        let now = (self.clock)();
+        let mut st = self.lock();
+        st.sweep(now);
+        let (cap, refill) = (st.p.awareness_burst, st.p.awareness_refill);
+        let b = st
+            .awareness
+            .entry(identity.to_string())
+            .or_insert_with(|| Bucket { level: cap, at: now, strikes: Vec::new() });
+        b.level = cap.min(b.level + (now - b.at) * refill / 1000.0);
+        b.at = now;
+        let cost = bytes as f64;
+        if b.level >= cost {
+            b.level -= cost;
+            true
+        } else {
+            false
+        }
     }
 
     /// Charge measured actor-thread milliseconds (AB:210-229 `chargeApplyTime`).
@@ -697,5 +731,27 @@ mod tests {
         assert_eq!(b.charge("s2", "u2", 1.0), Ok(()));
         assert_eq!(b.sizes(), (1, 1));
         assert!(b.admit_connect("u").is_ok());
+    }
+
+    // RF-01 (D-078.2): the awareness byte bucket.
+    #[test]
+    fn awareness_bucket_burst_refill_and_sweep() {
+        let (t, b) = make(|l| {
+            l.awareness_burst_bytes = 1000;
+            l.awareness_refill_bytes = 100;
+        });
+        assert!(b.admit_awareness("u", 400));
+        assert!(b.admit_awareness("u", 400));
+        assert!(!b.admit_awareness("u", 400), "200 left");
+        assert!(b.admit_awareness("v", 1000), "another identity has its own bucket");
+        assert!(!b.admit_awareness("v", 1));
+        advance(&t, 2_000);
+        assert!(b.admit_awareness("u", 400), "refilled 200 to 400");
+        advance(&t, 60_000);
+        assert!(!b.admit_awareness("u", 1001), "never above the burst");
+        assert!(b.admit_awareness("u", 1000));
+        advance(&t, 10 * 60_000 + 1);
+        assert!(b.admit_awareness("w", 1));
+        assert_eq!(b.state.lock().unwrap().awareness.len(), 1, "idle buckets are swept");
     }
 }
