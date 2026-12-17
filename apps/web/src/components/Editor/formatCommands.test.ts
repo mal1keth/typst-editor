@@ -1256,3 +1256,36 @@ describe("D-048(c) validateEdit: block structure", () => {
     expect(v.ok).toBe(false);
   });
 });
+
+describe("Z-04: a cursor next to emphasis markup never gets an empty wrapper", () => {
+  const cmds: [string, FormatFn][] = [
+    ["bold", bold],
+    ["strike", strike],
+    ["underline", underline],
+    ["highlight", highlight],
+    ["superscript", superscript],
+    ["subscript", subscript],
+    ["smallCaps", smallCaps],
+    ["setTextColour", (s) => setTextColour(s, "red")],
+    ["toggleRaw", (s) => toggleMarkup(s, "`", "`")],
+  ];
+  const docs = ["x ‸_e_ y", "x _e_‸ y", "x ‸_some cat_ y", "x _some cat_‸ y"];
+  for (const [name, fn] of cmds) {
+    for (const d of docs) {
+      it(`${name} on ${JSON.stringify(d)} wraps the emphasis or refuses`, () => {
+        const out = docAfter(fn, d);
+        if (out === null || out === REFUSED) return;
+        expect(out).not.toMatch(/#\w+\[\];?|\*\*|``/);
+        expect(out).toMatch(/_.*(some|e).*_/);
+      });
+    }
+  }
+
+  it("bold and strike format the word just inside the emphasis, from either side", () => {
+    expect(docAfter(bold, "x ‸_e_ y")).toBe("x _*e*_ y");
+    expect(docAfter(bold, "x _e_‸ y")).toBe("x _*e*_ y");
+    expect(docAfter(strike, "x _e_‸ y")).toBe("x _#strike[e]_ y");
+    expect(docAfter(bold, "x ‸_some cat_ y")).toBe("x _*some* cat_ y");
+    expect(docAfter(bold, "x _some cat_‸ y")).toBe("x _some *cat*_ y");
+  });
+});
