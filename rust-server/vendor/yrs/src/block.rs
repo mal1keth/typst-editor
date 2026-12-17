@@ -1582,9 +1582,8 @@ impl Item {
 /// A string block's content. Bytes `[0, start)` of `content` are dead: a split that copied the
 /// (smaller) left side away left them behind while this value kept the buffer. The live string is
 /// `content[start..]`, and every reader goes through [SplittableString::as_str] (or `Deref`), so
-/// the dead prefix is never observable. `start <= len_utf8()` holds after every split
-/// (see [SplittableString::compact_if_sparse]), so the buffer stays within 2x the live bytes.
-#[derive(Clone)]
+/// the dead prefix is never observable. After every split the buffer is at most 2x the live
+/// bytes, dead prefix and spare capacity included (see [SplittableString::compact_if_sparse]).
 pub struct SplittableString {
     content: SmallString<[u8; 8]>,
     start: usize,
@@ -1606,11 +1605,24 @@ impl SplittableString {
         &self.content.as_str()[self.start..]
     }
 
-    /// Copies the live bytes into a fresh buffer when the dead prefix outgrows them, so memory
-    /// stays within 2x the live bytes. Amortised O(1) per byte: the dead bytes were each paid for
-    /// by the split that copied them out.
+    /// Re-stores the live bytes at exact size (and resets `start` to 0) when the heap buffer's
+    /// capacity exceeds 2x the live bytes, whether the excess is a dead prefix (the left side was
+    /// split off) or a truncated tail (the right side was split off). Pristine yrs re-allocated
+    /// both sides at exact size on every split, so this keeps its memory bound within 2x.
+    ///
+    /// Amortised cost: a compaction runs only when `live * 2 < capacity`, and the new buffer has
+    /// capacity `live`, so each compaction of a buffer at least halves its capacity. The copies
+    /// over a buffer's lifetime are therefore bounded by `cap/2 + cap/4 + ... < cap`, i.e.
+    /// O(bytes the buffer was allocated for), never O(splits x bytes).
     fn compact_if_sparse(&mut self) {
-        if self.start > self.len_utf8() {
+        let live = self.len_utf8();
+        let sparse = if self.content.spilled() {
+            live * 2 < self.content.capacity()
+        } else {
+            // inline (at most 8 bytes): nothing to free, only keep `start` small
+            self.start > live
+        };
+        if sparse {
             self.content = SmallString::from_str(self.as_str());
             self.start = 0;
         }
@@ -1662,6 +1674,16 @@ impl SplittableString {
     /// Appends `str` after the live bytes.
     pub fn push_str(&mut self, str: &str) {
         self.content.push_str(str);
+    }
+}
+
+// A clone holds only the live bytes, at exact size, with `start` 0.
+impl Clone for SplittableString {
+    fn clone(&self) -> Self {
+        SplittableString {
+            content: SmallString::from_str(self.as_str()),
+            start: 0,
+        }
     }
 }
 
@@ -2788,5 +2810,116 @@ mod test {
             assert_eq!(model.concat().len(), segs.iter().map(|c| c.len_utf8() as usize).sum::<usize>());
             assert!(dead_prefix_seen > 100, "start > 0 was not exercised");
         }
+    }
+
+    fn heap_string(len: usize) -> ItemContent {
+        let text: String = (0..len).map(|i| (b'a' + (i % 26) as u8) as char).collect();
+        let content = ItemContent::String(text.as_str().into());
+        let ItemContent::String(s) = &content else { unreachable!() };
+        assert!(s.content.spilled());
+        assert_eq!(s.content.capacity(), len);
+        content
+    }
+
+    fn string_of(content: &ItemContent) -> &SplittableString {
+        match content {
+            ItemContent::String(s) => s,
+            other => panic!("not a string: {other:?}"),
+        }
+    }
+
+    /// Guards against the quadratic split coming back: the larger side must keep the original
+    /// buffer (no copy), only the smaller side is a new allocation, and a backspace loop must
+    /// release capacity. White-box and deterministic: pointers and capacities, no timings.
+    #[test]
+    fn split_keeps_larger_side_buffer_and_releases_capacity() {
+        const MIB: usize = 1 << 20;
+
+        // small offset: the right side keeps the buffer, the left side is a new small allocation
+        let mut content = heap_string(MIB);
+        let buf = string_of(&content).content.as_ptr();
+        let right = content.splice(100, OffsetKind::Utf16).unwrap();
+        let (left, right) = (string_of(&content), string_of(&right));
+        assert_eq!(right.content.as_ptr(), buf, "right side was copied");
+        assert_eq!(right.len_utf8(), MIB - 100);
+        assert_eq!(right.start, 100);
+        assert_ne!(left.content.as_ptr(), buf);
+        assert_eq!(left.start, 0);
+        assert_eq!(left.len_utf8(), 100);
+        assert_eq!(left.content.capacity(), 100);
+
+        // offset len - 1: the left side keeps the buffer, the right side is new
+        let mut content = heap_string(MIB);
+        let buf = string_of(&content).content.as_ptr();
+        let right = content.splice(MIB - 1, OffsetKind::Utf16).unwrap();
+        let (left, right) = (string_of(&content), string_of(&right));
+        assert_eq!(left.content.as_ptr(), buf, "left side was copied");
+        assert_eq!(left.start, 0);
+        assert_eq!(left.len_utf8(), MIB - 1);
+        assert_ne!(right.content.as_ptr(), buf);
+        assert_eq!(right.len_utf8(), 1);
+        assert!(!right.content.spilled());
+
+        // backspace loop from the end of a 64 KiB string: 1,000 splits, then on down to empty;
+        // the capacity must stay within 2x the live bytes after every split
+        const LEN: usize = 64 << 10;
+        let mut content = heap_string(LEN);
+        let mut compactions = 0;
+        for i in 1..LEN {
+            let before = string_of(&content).content.as_ptr();
+            let dropped = content.splice(LEN - i, OffsetKind::Utf16).unwrap();
+            assert_eq!(string_of(&dropped).len_utf8(), 1);
+            let s = string_of(&content);
+            assert_eq!(s.len_utf8(), LEN - i);
+            assert!(
+                s.content.capacity() <= 2 * s.len_utf8().max(8),
+                "capacity {} for {} live bytes after {i} splits",
+                s.content.capacity(),
+                s.len_utf8()
+            );
+            if s.content.as_ptr() != before {
+                compactions += 1;
+            }
+            if i == 1_000 {
+                assert_eq!(s.content.as_ptr(), before);
+            }
+        }
+        // each compaction at least halves the capacity: log2(64 Ki / 8) + the move inline
+        assert!(compactions <= 14, "{compactions} compactions");
+        assert_eq!(string_of(&content).as_str(), "a");
+    }
+
+    /// A clone holds only the live bytes, at exact size, with `start` 0.
+    #[test]
+    fn clone_drops_dead_prefix() {
+        let mut content = heap_string(1_000);
+        let right = content.splice(10, OffsetKind::Utf16).unwrap();
+        let s = string_of(&right);
+        assert_eq!(s.start, 10);
+        let c = s.clone();
+        assert_eq!(c.start, 0);
+        assert_eq!(c.as_str(), s.as_str());
+        assert_eq!(c.content.capacity(), 990);
+        assert_ne!(c.content.as_ptr(), s.content.as_ptr());
+    }
+
+    /// The layout cost of the `start` offset. Pristine yrs 0.28.2 (aarch64-apple-darwin):
+    /// SplittableString 24, ItemContent 32, Item 160 bytes; patched: 32, 40, 168. A `u32` start
+    /// would not help: `SmallString` is 24 bytes with 8-byte alignment, so 24 + 4 pads to 32.
+    #[test]
+    fn layout_sizes() {
+        use crate::block::Item;
+        let sizes = (
+            std::mem::size_of::<SplittableString>(),
+            std::mem::size_of::<ItemContent>(),
+            std::mem::size_of::<Item>(),
+        );
+        eprintln!(
+            "sizes: SplittableString {} ItemContent {} Item {}",
+            sizes.0, sizes.1, sizes.2
+        );
+        assert!(sizes.0 <= 32, "SplittableString grew: {sizes:?}");
+        assert!(sizes.1 <= 40, "ItemContent grew: {sizes:?}");
+        assert!(sizes.2 <= 168, "Item grew: {sizes:?}");
     }
 }

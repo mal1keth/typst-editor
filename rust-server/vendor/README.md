@@ -12,6 +12,12 @@
   that cuts one long block n times copies O(n^2) bytes (deleteSplits(500k): ~14 s of CPU).
   The patch gives `SplittableString` a live-start offset and copies only the smaller side of a
   split (`rust-server/docs/yrs-deletesplits.md` sections 3-4). Encodings are byte-identical.
+  After a split a heap buffer whose capacity exceeds 2x its live bytes (dead prefix or truncated
+  tail) is re-stored at exact size, and a clone holds only the live bytes, so memory stays within
+  2x of pristine. Cost: `start: usize` grows `SplittableString` 24 -> 32 B, `ItemContent`
+  32 -> 40 B, `Item` 160 -> 168 B on 64-bit (a `u32` start pads to the same sizes).
+- **Byte-identity proof:** the test `delete_splits_shape_200k` pins the v1 state hash
+  `22f66e4e4afb044b`; the same test run on the pristine commit gives the same hash.
 - **Patch:** `yrs-split-smaller-side.patch` (relative to the crate root; for upstream apply it in
   a y-crdt checkout with `git apply --directory=yrs yrs-split-smaller-side.patch`).
 - **History:** the first commit adds the crate unmodified ("vendor yrs 0.28.2 unmodified"), the
