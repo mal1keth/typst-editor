@@ -1348,3 +1348,44 @@ Decision:
   context too) is a listed follow-up.
 - **Default.** The sliced validator becomes the default.
 Applies to: Y-03
+
+## D-057: Unknown calls are inline; box and footnote content is its own scope (I-7)
+From the round-5 review (I-7).
+Facts:
+- In round 4, any `#call` in markup whose callee was not on `INLINE_FUNCS` became an "x" block and closed the
+  paragraph. In Typst most calls render inline: `#lorem(5)`, `#footnote[…]`, user functions such as
+  `#let tag(x) = [(#x)]`, and method chains such as `#datetime(…).display()`. So "Normal text" on
+  `= Introduc‸tion\n#lorem(12)` was accepted, although the heading text then joins the next paragraph.
+- Y-02 (D-053(a)) visited a `#box[…]` holding blocks as a flattening container that shares the outer
+  paragraph. So `= Ti‸tle\n#box[\n- a\n- b\n]` → Normal text was accepted and renders "• a / Title • b";
+  round 4 refused it.
+Decision:
+- **(a) Block calls are an allowlist; every other call is inline.** A call in markup is an "x" block (and
+  closes the paragraph) only when its callee is a known block-level function: `figure`, `table`, `grid`,
+  `block`, `align`, `place`, `v`, `pagebreak`, `colbreak`, `columns`, `image`, `outline`, `bibliography`,
+  plus `heading`, `par`, `parbreak`, `list`, `enum`, `terms`, `stack`, `pad`, `rect`, `square`, `circle`,
+  `ellipse`, `line`, `polygon`, `path`, `curve`; or it is `raw`, `math.equation` or `quote` with
+  `block: true`. Each entry is pinned by a known-answer test against the pinned compiler: `A #f(…) B`
+  renders A and B in separate paragraphs. An entry the compiler disagrees with is dropped, and the test
+  says why. Any other callee, including user functions, method chains and names the validator can't
+  resolve, extends the current paragraph. The same test pins a sample of inline callees (`lorem`, `box`,
+  `footnote`, `strong`, `h`, `text`, `link`, a user function, `datetime(…).display()`) as sharing A's
+  paragraph.
+- **(b) `#box[…]` and `#footnote[…]` are their own scope.** The call extends the outer paragraph over its
+  whole span, from `#` to its end. Each content argument is visited as its own scope with a fresh paragraph
+  state, so text outside the call never joins blocks inside it, and the outer paragraph stays open across
+  the call, as it does in Typst.
+- **(c) Other inline calls keep D-053(a).** A content argument holding blocks in any other inline call
+  (`#strong[\n- a\n]`, `#tag[\n- a\n]`) is still visited as a flattening container: its blocks sit in the
+  flow.
+- **(d) Tests.** The nine I-7 scenarios from the review become unit tests, each refused. Round 4's box
+  cases keep their round-4 results.
+- **(e) Oracle first.** `genStructured` gains lines that start with `#lorem(5)`, `#footnote[A note.]`, a
+  `#let` user function call, `#box[#rect(width: 2cm, height: 8pt)]`, `#box[\n- a\n]` and
+  `#datetime(year: 2024, month: 1, day: 1).display()`, placed right after headings and list items and on
+  the line before them. Before the fix a 5,000-case run must show accepted joins; after it, every invariant
+  is 0.
+- **Follow-ups, not this round.** Shadowed names (`#let figure = …`), show rules that turn an inline
+  element into a block (`#show box: block`), and user functions that return blocks are treated by name.
+  Treating a block as inline only refuses more, so these are listed rather than fixed.
+Applies to: Z-01, Z-02
