@@ -41,7 +41,7 @@ function writeFixtures(dir: string): string {
 
   manifest("alpha-doc", {
     name: "Alpha document",
-    category: "accounting",
+    category: "personal",
     description: "Fixture with a lib file and an image.",
     order: 2,
     updated: "2026-12",
@@ -178,7 +178,7 @@ describe("seedTemplates", () => {
     expect(alpha).toMatchObject({
       name: "Alpha document",
       is_template: 1,
-      template_category: "accounting",
+      template_category: "personal",
       template_description: "Fixture with a lib file and an image.",
       template_order: 2,
       template_updated: "2026-12",
@@ -260,7 +260,7 @@ describe("seedTemplates", () => {
         {
           slug: "alpha-doc",
           name: "Alpha document",
-          category: "accounting",
+          category: "personal",
           description: "Fixture with a lib file and an image.",
           order: 2,
           updated: "2026-12",
