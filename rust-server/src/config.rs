@@ -73,6 +73,8 @@ pub struct Config {
     pub yjs_v2_charge: V2Charge,
     /// Small apply-process slots as configured; 0 = auto, see [Config::apply_workers] (D-058.4).
     pub yjs_apply_workers: usize,
+    /// `YJS_PROCESS_BUDGET_CORES` (D-070): 0 means auto (`available_parallelism`).
+    pub yjs_process_budget_cores: usize,
     /// Rust-only test hook (`YJS_TEST_LIMITS`): comma-separated `field=value` overrides of
     /// `ws::limits::Limits`, applied by `Limits::from_config`. Default "".
     pub yjs_test_limits: String,
@@ -137,14 +139,14 @@ pub fn parse_port_strict(raw: &str) -> Result<u16, ConfigError> {
 }
 
 /// Every variable `from_lookup` reads.
-const ENV_NAMES: [&str; 28] = [
+const ENV_NAMES: [&str; 29] = [
     "PORT", "NODE_ENV", "JWT_SECRET", "DATA_DIR", "BASE_URL", "CORS_ORIGIN", "GITHUB_CLIENT_ID",
     "GITHUB_CLIENT_SECRET", "GITHUB_OAUTH_URL", "GITHUB_API_URL", "WEB_DIST", "TEMPLATES_DIR",
     "TYPST_FONT_DIR", "TEMPLATE_OWNER_GITHUB_LOGIN", "TYPST_BIN", "GUEST_CLEANUP_FIRST_RUN_MS",
     "GUEST_CLEANUP_INTERVAL_MS", "THUMBNAIL_TIMEOUT_MS",
     "THUMBNAIL_DEBOUNCE_MS", "YJS_SAVE_DEBOUNCE_MS", "YJS_GC_MS", "YJS_RESTORE_WINDOW_MS",
     "YJS_SYNC_BUFFER_BYTES", "YJS_MEMORY_BUDGET_MB", "YJS_APPLY_WORKERS",
-    "YJS_APPLY_DEADLINE_MS", "YJS_V2_CHARGE", "YJS_TEST_LIMITS",
+    "YJS_APPLY_DEADLINE_MS", "YJS_V2_CHARGE", "YJS_PROCESS_BUDGET_CORES", "YJS_TEST_LIMITS",
 ];
 
 /// `YJS_APPLY_WORKERS=0` (auto): min(2, cores - 1), at least 1 (D-058.4).
@@ -223,6 +225,23 @@ impl Config {
             );
             V2Charge::Reduced
         });
+        // D-070: an integer >= 1 by D-022's rules; anything else warns and means auto (0).
+        let cores_raw = get("YJS_PROCESS_BUDGET_CORES");
+        let yjs_process_budget_cores = match cores_raw.as_deref() {
+            None => 0,
+            Some(raw) => {
+                let t = js_trim(raw);
+                match t.bytes().all(|b| b.is_ascii_digit()).then(|| t.parse::<usize>().ok()).flatten() {
+                    Some(n) if n >= 1 => n,
+                    _ => {
+                        tracing::warn!(
+                            "YJS_PROCESS_BUDGET_CORES={raw:?} is not an integer >= 1; using the machine's cores"
+                        );
+                        0
+                    }
+                }
+            }
+        };
         let jwt_secret = resolve_jwt_secret(is_production, get("JWT_SECRET").as_deref())?;
 
         Ok(Config {
@@ -253,8 +272,17 @@ impl Config {
             yjs_apply_workers: usize::try_from(int("YJS_APPLY_WORKERS", 0)).unwrap_or(0),
             yjs_apply_deadline: int_ms("YJS_APPLY_DEADLINE_MS", 2_000),
             yjs_v2_charge,
+            yjs_process_budget_cores,
             yjs_test_limits: get("YJS_TEST_LIMITS").unwrap_or_default(),
         })
+    }
+
+    /// D-070: the multiplier of the process budget, `YJS_PROCESS_BUDGET_CORES` or this machine's cores.
+    pub fn process_budget_cores(&self) -> usize {
+        match self.yjs_process_budget_cores {
+            0 => std::thread::available_parallelism().map_or(1, |n| n.get()),
+            n => n,
+        }
     }
 
     /// Small apply-process slots: `YJS_APPLY_WORKERS`, or [auto_apply_workers] of this machine's
@@ -285,6 +313,15 @@ mod tests {
     }
     fn msg(r: Result<Config, ConfigError>) -> String {
         r.err().map(|e| e.to_string()).unwrap_or_default()
+    }
+
+    #[test]
+    fn process_budget_cores_parses_by_d022() {
+        assert_eq!(cfg(&[]).unwrap().yjs_process_budget_cores, 0);
+        assert_eq!(cfg(&[("YJS_PROCESS_BUDGET_CORES", " 6 ")]).unwrap().process_budget_cores(), 6);
+        for bad in ["0", "-1", "2.5", "x", "", "1e1"] {
+            assert_eq!(cfg(&[("YJS_PROCESS_BUDGET_CORES", bad)]).unwrap().yjs_process_budget_cores, 0, "{bad}");
+        }
     }
 
     #[test]

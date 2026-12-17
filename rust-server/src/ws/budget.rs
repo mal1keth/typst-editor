@@ -468,10 +468,13 @@ mod tests {
         let d = Params::default();
         assert_eq!((p.session_capacity, p.session_refill), (2000.0, 200.0));
         assert_eq!((p.identity_capacity, p.identity_refill), (6000.0, 600.0));
-        assert_eq!((p.process_capacity, p.process_refill), (10_000.0, 700.0));
+        // D-070: Limits scales the process bucket by the cores; Params::default stays Phase C's one thread.
+        let cores = std::thread::available_parallelism().map_or(1, |n| n.get()) as f64;
+        assert_eq!((p.process_capacity, p.process_refill), (10_000.0 * cores, 700.0 * cores));
         assert_eq!((p.strike_limit, p.kills_to_cooldown), (3, 2));
         assert_eq!((p.strike_window, p.idle, p.spend_window, p.kill_window, p.cooldown), (300_000.0, 600_000.0, 10_000.0, 300_000.0, 300_000.0));
-        assert_eq!(format!("{p:?}"), format!("{d:?}"));
+        let scaled = Params { process_capacity: 10_000.0 * cores, process_refill: 700.0 * cores, ..d };
+        assert_eq!(format!("{p:?}"), format!("{scaled:?}"));
     }
 
     // tb:171: a session over its bucket is refused 1013, then 1008 on the third strike.
