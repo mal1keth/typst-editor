@@ -5,7 +5,9 @@
   "megafile_max_lines": 800,
   "verification": "strong",
   "frozen": [
-    "wasm/typst-ts-compiler/test/"
+    "wasm/typst-ts-compiler/test/",
+    "apps/web/src/components/Editor/jumpReplacement.test.ts",
+    "apps/web/src/components/Editor/applyJump.test.ts"
   ],
   "leaves": [
     {
@@ -590,6 +592,125 @@
       ],
       "acceptance": "pnpm --filter @typst-editor/web type-check && pnpm --filter @typst-editor/web lint && pnpm --filter @typst-editor/web test && bash $HEAVY pnpm --filter @typst-editor/web build",
       "spec": "SEE specs/Z-2.md"
+    },
+    {
+      "id": "M3-1",
+      "title": "Checks for the sync re-placement",
+      "kind": "check",
+      "tier": "std",
+      "risk": "normal",
+      "owns": [
+        "apps/web/src/components/Editor/jumpReplacement.test.ts"
+      ],
+      "reads": [
+        "apps/web/src/lib/collaboration/editor-binding.test.ts",
+        "apps/web/src/test/dom.ts",
+        "apps/web/src/lib/jump.ts"
+      ],
+      "decisions": [
+        "D-036"
+      ],
+      "depends_on": [],
+      "acceptance": "bite results per spec; pnpm --filter @typst-editor/web type-check && pnpm --filter @typst-editor/web lint (with stub a)",
+      "spec": "SEE specs/M3-1.md"
+    },
+    {
+      "id": "M3-2",
+      "title": "Sync re-placement module and EditorPanel wiring",
+      "kind": "fix",
+      "tier": "std",
+      "risk": "normal",
+      "owns": [
+        "apps/web/src/components/Editor/jumpReplacement.ts",
+        "apps/web/src/components/Editor/EditorPanel.tsx"
+      ],
+      "reads": [
+        "apps/web/src/lib/textMap.ts",
+        "apps/web/src/lib/jump.ts",
+        "apps/web/src/lib/collaboration/yjs-setup.ts"
+      ],
+      "decisions": [
+        "D-033",
+        "D-035",
+        "D-036"
+      ],
+      "depends_on": [],
+      "acceptance": "pnpm --filter @typst-editor/web type-check && pnpm --filter @typst-editor/web lint && pnpm --filter @typst-editor/web test && bash $HEAVY pnpm --filter @typst-editor/web build",
+      "spec": "SEE specs/M3-2.md"
+    },
+    {
+      "id": "S-1",
+      "title": "Checks for applyJump and the sync relay",
+      "kind": "check",
+      "tier": "std",
+      "risk": "normal",
+      "owns": [
+        "apps/web/src/components/Editor/applyJump.test.ts"
+      ],
+      "reads": [
+        "apps/web/src/components/Editor/jumpReplacement.test.ts",
+        "apps/web/src/components/Editor/jumpHighlight.ts"
+      ],
+      "decisions": [
+        "D-036",
+        "D-037"
+      ],
+      "depends_on": [
+        "M3-1",
+        "M3-2"
+      ],
+      "acceptance": "bite results per spec; web type-check && lint (with stub a)",
+      "spec": "SEE specs/S-1.md"
+    },
+    {
+      "id": "S-2",
+      "title": "applyJump module and EditorPanel without the sync wait",
+      "kind": "fix",
+      "tier": "std",
+      "risk": "high",
+      "owns": [
+        "apps/web/src/components/Editor/applyJump.ts",
+        "apps/web/src/components/Editor/EditorPanel.tsx"
+      ],
+      "reads": [
+        "apps/web/src/components/Editor/jumpReplacement.ts",
+        "apps/web/src/components/Editor/jumpHighlight.ts"
+      ],
+      "decisions": [
+        "D-033",
+        "D-036",
+        "D-037"
+      ],
+      "depends_on": [
+        "M3-1",
+        "M3-2"
+      ],
+      "acceptance": "pnpm --filter @typst-editor/web type-check && pnpm --filter @typst-editor/web lint && pnpm --filter @typst-editor/web test && bash $HEAVY pnpm --filter @typst-editor/web build",
+      "spec": "SEE specs/S-2.md"
+    },
+    {
+      "id": "F-1",
+      "title": "Re-placement lifetime, modifier keys, once-per-jump guard",
+      "kind": "fix",
+      "tier": "std",
+      "risk": "normal",
+      "owns": [
+        "apps/web/src/components/Editor/jumpReplacement.ts",
+        "apps/web/src/components/Editor/jumpReplacement.test.ts",
+        "apps/web/src/components/Editor/EditorPanel.tsx"
+      ],
+      "reads": [],
+      "decisions": [
+        "D-036",
+        "D-037",
+        "D-038"
+      ],
+      "depends_on": [
+        "S-1",
+        "S-2"
+      ],
+      "acceptance": "pnpm --filter @typst-editor/web type-check && pnpm --filter @typst-editor/web lint && pnpm --filter @typst-editor/web test && bash $HEAVY pnpm --filter @typst-editor/web build",
+      "spec": "SEE specs/F-1.md"
     }
   ]
 }

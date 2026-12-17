@@ -2,6 +2,7 @@ import { useId } from "react";
 import { Link, useNavigate } from "react-router";
 import { useAuthStore } from "@/stores/authStore";
 import { useDisclosure } from "@/hooks/useDisclosure";
+import { PaletteSwitch } from "@/components/ui/PaletteSwitch";
 import { ThemeSwitch } from "@/components/ui/ThemeSwitch";
 import { Wordmark } from "@/components/ui/Wordmark";
 import { cx } from "@/components/ui/cx";
@@ -53,7 +54,9 @@ function ThemeMenu() {
         className="absolute top-full right-0 z-40 mt-2 rounded-card border border-raised-edge bg-raised p-3 shadow-raised"
       >
         <p className="mb-2 text-[13px] font-medium text-ink">Theme</p>
-        <ThemeSwitch />
+        <PaletteSwitch />
+        <p className="mt-3 mb-2 text-[13px] font-medium text-ink">Mode</p>
+        <ThemeSwitch label="Mode" />
       </div>
     </div>
   );

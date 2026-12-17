@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { Link } from "react-router";
 import type { TemplateSummary } from "@/lib/api";
+import { cx } from "@/components/ui/cx";
 
 const thumbBox =
   "relative aspect-[210/297] overflow-hidden rounded-control border border-hairline bg-well";
@@ -8,6 +9,7 @@ const thumbBox =
 /** One gallery entry: a single link to the template page. */
 export function TemplateCard({ template }: { template: TemplateSummary }) {
   const [thumbFailed, setThumbFailed] = useState(false);
+  const [landscape, setLandscape] = useState(false);
 
   return (
     <Link
@@ -33,7 +35,14 @@ export function TemplateCard({ template }: { template: TemplateSummary }) {
             loading="lazy"
             decoding="async"
             onError={() => setThumbFailed(true)}
-            className="absolute inset-0 size-full bg-white object-cover object-top"
+            onLoad={(e) =>
+              setLandscape(e.currentTarget.naturalWidth > e.currentTarget.naturalHeight)
+            }
+            className={cx(
+              landscape
+                ? "absolute inset-x-3 top-1/2 h-auto w-[calc(100%-1.5rem)] -translate-y-1/2 bg-white shadow-[0_0_0_1px_var(--hairline)]"
+                : "absolute inset-0 size-full bg-white object-cover object-top",
+            )}
           />
         )}
       </div>

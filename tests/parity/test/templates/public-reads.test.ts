@@ -265,7 +265,7 @@ describe("isValidTemplateSlug", () => {
   });
 
   it("rejects other shapes and category names", async () => {
-    for (const s of ["Bad_Slug", "-a", "a-", "a--b", "a b", "x".repeat(65), "accounting", "legal", "internal"]) {
+    for (const s of ["Bad_Slug", "-a", "a-", "a--b", "a b", "x".repeat(65), "accounting", "legal", "internal", "personal"]) {
       createProject(server, db, owner, { "main.typ": "= x" }, {
         name: s,
         isTemplate: true,

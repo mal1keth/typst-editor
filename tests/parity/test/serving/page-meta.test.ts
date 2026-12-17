@@ -31,6 +31,11 @@ const INTERNAL: Meta = {
   description:
     "Employee handbooks, onboarding checklists, meeting minutes, SOPs and leave policies. Edit in your browser and download the PDF. No account needed.",
 };
+const PERSONAL: Meta = {
+  title: "Personal templates · Typst Editor",
+  description:
+    "Resumes, certificates, posters, invitations, menus, newsletters, slides and worksheets in colour. Edit in your browser and download the PDF. No account needed.",
+};
 const NDA: Meta = {
   title: "Mutual NDA template · Typst Editor",
   description: "A two-way non-disclosure agreement under Indian law.",
@@ -183,6 +188,7 @@ describe("metaForPath", () => {
     expectHtml(await page(S, "/templates/legal"), expected(LEGAL));
     expectHtml(await page(S, "/templates/legal?x=1"), expected(LEGAL));
     expectHtml(await page(S, "/templates/internal/"), expected(INTERNAL));
+    expectHtml(await page(S, "/templates/personal"), expected(PERSONAL));
   });
 
   it("gives a visible template its name and description", async () => {

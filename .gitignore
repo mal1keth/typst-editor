@@ -18,10 +18,10 @@ bench/.fixtures/
 bench/.cache/
 bench/results/
 
+# Planner-worker swarm scratch (plan, ledger, field guide)
+.swarm/
+
 # vitest cache
 tests/parity/.vitest/
 
 wasm/dist/
-
-# planner-worker swarm bookkeeping (kept on the swarm integration branch only)
-.swarm/

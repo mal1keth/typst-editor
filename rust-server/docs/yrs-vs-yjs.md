@@ -42,8 +42,8 @@ Apple M1 Pro, 16 GB, macOS. Node 23.8.0 (production runs Node 22). The yrs side 
 - **The headline attacks are barely cheaper.** On the two shapes behind PR #14, yrs is 1.2× and 1.4×
   faster. One 8-byte delete frame still costs 8.6 s of CPU. The cost comes from the same item
   splitting and merging work that Yjs does, so changing runtime does not remove it.
-- **yrs has a bad case that Yjs does not.** A 2 MB frame of 500k delete ranges, each splitting a
-  block, takes 12.9 s in yrs and 1.2 s in Yjs, 11× slower. PR #14's cost limits were calibrated on
+- **yrs had a bad case that Yjs does not (now patched, see below).** A 2 MB frame of 500k delete
+  ranges, each splitting a block, took 12.9 s in unpatched yrs and 1.2 s in Yjs, 11× slower. PR #14's cost limits were calibrated on
   Yjs. A port must recheck each threshold against yrs timings, and this shape needs its own bound.
 - **The Rust WebSocket port needs the same protections as #14.** It needs the pre-apply cost limits
   and an apply step that can be killed. yrs's `apply_update` cannot be cancelled, and a Rust thread
@@ -51,6 +51,45 @@ Apple M1 Pro, 16 GB, macOS. Node 23.8.0 (production runs Node 22). The yrs side 
   and the document is left mid-transaction. So "killable" in Rust means a separate process holding
   the document mirror, the same design as #14's worker. Running it is also cheaper than Node's
   (1.6 MiB bare process).
+
+## The yrs patch for `deleteSplits` (D-047): before and after
+
+The yrs-only bad case is fixed by a small patch to yrs. It is vendored in `rust-server/vendor/yrs/`
+under `[patch.crates-io]`; `rust-server/vendor/README.md` says where it came from, and the patch
+itself is `rust-server/vendor/yrs-split-smaller-side.patch`. The root cause and the design are in
+`rust-server/docs/yrs-deletesplits.md`. When a text block is cut, only the smaller side is copied.
+
+The same harness ran unpatched yrs 0.28.2 ("old") and the patched build ("new") alternately with Yjs.
+Machine load was 6-11 on 8 cores, so timing differences under about 10% are noise.
+
+| Measure | Yjs | yrs old | yrs new | old ÷ new |
+|---|---:|---:|---:|---:|
+| **delete splits, 500k ranges (1.99 MB)** | 908 ms | 12,350 ms | **278 ms** | **44** |
+| **merge-back of split pieces, m=150k (2.07 MB)** | 3,881 ms | 690 ms | **50 ms** | **13.7** |
+| merge pairs, one fresh frame of 150k items | 1,930 ms | 1,399 ms | 1,378 ms | 1.02 |
+| merge groups 75k + tail 150k, then one delete range | 11,699 ms | 7,340 ms | 7,221 ms | 1.02 |
+| in-frame delete splits, N=50k | 603 ms | 674 ms | 644 ms | 1.05 |
+| wide delete over 500k / 3M unmergeable items | 79 / 575 ms | 33 / 202 ms | 33 / 203 ms | 1.0 |
+| typing: p50 / p99 per update | 2.71 / 72.5 µs | 0.88 / 35.8 µs | 0.88 / 35.8 µs | 1.0 |
+| loading the 500k-struct doc / encoding a full sync | 987 / 112 ms | 395 / 15.5 ms | 410 / 15.4 ms | 0.96 / 1.0 |
+| heap holding the 500k-struct doc | 110.7 MiB | 94.3 MiB | 98.1 MiB | 0.96 |
+| RSS with the 500k-struct doc loaded | 261 MiB | 126 MiB | 142 MiB | 0.89 |
+| peak RSS, wide delete over 3M items | 1,088 MiB | 591 MiB | 684 MiB | 0.87 |
+
+- yrs is now faster than Yjs on every shape measured except in-frame delete splits (0.94×, within noise).
+  `deleteSplits` went from 11× slower than Yjs to 3.3× faster. The final text and the v1 state encoding are
+  byte-identical to unpatched yrs: the 200k-range test pins the hash, and that hash was produced by the
+  unpatched crate.
+- **Cost: memory.** The string type gains an offset, so `SplittableString` grows from 24 to 32 bytes,
+  `ItemContent` from 32 to 40 and `Item` from 160 to 168 (+5%). A `u32` offset doesn't help, because of
+  alignment. Live heap grows by about 4% (8 bytes per item). RSS on macOS grows more, 11-16% on these
+  documents. That is likely the macOS allocator's 16-byte size classes: a 168-byte item lands in the
+  176-byte class, while 160 fit exactly. glibc, used in production, already rounds both sizes to the
+  same 176-byte chunk, so production RSS should grow by about the heap figure. This is not yet measured
+  on Linux.
+- Tests: yrs's full upstream suite at commit 1c77e8b passes with the patch. That is 414 unit tests,
+  including the edit-trace and compatibility data-set tests, and 34 doctests. The patch adds tests and
+  fails none.
 
 ## Method
 

@@ -28,6 +28,7 @@ fn category_meta(category: &str) -> Option<PageMeta> {
         "accounting" => ("Accounting", "GST tax invoices, quotations, receipts and expense claims for Indian businesses. Edit in your browser and download the PDF. No account needed."),
         "legal" => ("Legal", "NDAs, consultancy agreements, offer letters, privacy policies and terms of use for Indian businesses. Edit in your browser and download the PDF. No account needed."),
         "internal" => ("Internal", "Employee handbooks, onboarding checklists, meeting minutes, SOPs and leave policies. Edit in your browser and download the PDF. No account needed."),
+        "personal" => ("Personal", "Resumes, certificates, posters, invitations, menus, newsletters, slides and worksheets in colour. Edit in your browser and download the PDF. No account needed."),
         _ => return None,
     };
     Some(meta(format!("{label} templates · {SITE_NAME}"), description))
