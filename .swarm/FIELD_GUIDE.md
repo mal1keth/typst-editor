@@ -48,3 +48,5 @@
 - Parity WS client: `tests/parity/src/ws.ts` (connect/next/count/syncDoc/updateFrame...) and `web-client.ts` (real web client under Node; restart keeps port + data dir). connect() returns synchronously; a refused upgrade resolves `closed` as {code: 1006, reason: "HTTP <status>"}.
 - `WsConn.next({after})` indexes the whole messages array (not per type): pass `after: conn.messages.length`. Presence is project-wide: build a fresh project per test.
 - tests/parity/test/ws/reconnect.test.ts takes ~3 min on Node; run WS parity files in the background.
+- cargo.sh output is buffered and long: redirect to a log file and grep it; run in the background if it may exceed ~2 min.
+- ws/persist.rs `run()` already calls thumbnails.notify_project_changed after a write: callers (the doc actor) must not notify again.
