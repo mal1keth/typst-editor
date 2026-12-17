@@ -3138,6 +3138,31 @@
    "depends_on": [],
    "acceptance": "actionlint .github/workflows/ci.yml && diff <(sed -n '/^FROM pnpm-base AS web-builder/,/^RUN pnpm install/p' Dockerfile) <(sed -n '/^FROM pnpm-base AS web-builder/,/^RUN pnpm install/p' rust-server/Dockerfile) && bash wasm/typst-ts-compiler/fetch.sh && pnpm install --frozen-lockfile",
    "spec": "See .swarm/specs/F-R11.md"
+  },
+  {
+   "id": "R-17c",
+   "title": "Rust static serving streams files; Range cannot panic (review of R-17b)",
+   "kind": "fix",
+   "tier": "std",
+   "risk": "high",
+   "owns": [
+    "rust-server/src/serving.rs",
+    "rust-server/Cargo.toml",
+    "rust-server/Cargo.lock",
+    "tests/parity/test/serving/static-cache.test.ts"
+   ],
+   "reads": [
+    "rust-server/src/serving.rs",
+    "apps/server/src/app.ts"
+   ],
+   "decisions": [
+    "D-009"
+   ],
+   "depends_on": [
+    "R-17b"
+   ],
+   "acceptance": "bash .swarm/cargo.sh both && bash .swarm/cargo.sh build && test -z \"$(git status --porcelain rust-server/Cargo.lock)\" && cd tests/parity && PARITY_TARGET=node pnpm exec vitest run test/serving/ && PARITY_TARGET=rust pnpm exec vitest run test/serving/ test/harness/ && pnpm --filter @typst-editor/parity type-check && pnpm --filter @typst-editor/parity lint",
+   "spec": "See .swarm/specs/R-17c.md"
   }
  ]
 }
