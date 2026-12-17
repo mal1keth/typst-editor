@@ -3784,6 +3784,32 @@
    ],
    "acceptance": "bash .swarm/cargo.sh both && bash .swarm/cargo.sh clippy --all-targets -- -D warnings && cd tests/parity && PARITY_TARGET=rust PARITY_MAX_WORKERS=2 pnpm exec vitest run test/ws/ && PARITY_TARGET=node pnpm exec vitest run test/ws/shutdown.test.ts && PARITY_TARGET=rust PARITY_MAX_WORKERS=2 pnpm exec vitest run",
    "spec": "See .swarm/specs/WS-08c.md"
+  },
+  {
+   "id": "WS-10",
+   "title": "Budgets (core; socket tests follow WS-08c)",
+   "kind": "build",
+   "tier": "std",
+   "risk": "normal",
+   "owns": [
+    "rust-server/src/ws/budget.rs"
+   ],
+   "reads": [
+    "rust-server/docs/ws-port-plan.md \u00a73.3, \u00a75.2 WS-10, \u00a78.1 WS-10, \u00a78.3 C4, \u00a78.4 K2/K3",
+    "rust-server/src/ws/{budget,limits,types}.rs",
+    "perf/phase-c: apps/server/src/ws/apply-budget.ts and ws-budget.test.ts"
+   ],
+   "decisions": [
+    "D-059",
+    "D-060",
+    "D-051",
+    "D-062"
+   ],
+   "depends_on": [
+    "WS-01b"
+   ],
+   "acceptance": "bash .swarm/cargo.sh both && bash .swarm/cargo.sh clippy --all-targets -- -D warnings",
+   "spec": "See .swarm/specs/WS-10.md"
   }
  ]
 }
