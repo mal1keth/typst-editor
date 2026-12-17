@@ -1216,6 +1216,32 @@ mod tests {
         assert!(e.integration_steps <= l.max_integration_steps && e.covered <= l.max_covered, "{e:?}");
     }
 
+    // MS:283-288: one server item of 2n + 10 chars, and one delete range per second char.
+    fn delete_splits(n: u64) -> Built {
+        let ranges: Vec<(u64, u64)> = (0..n).map(|i| (2 * i + 1, 1)).collect();
+        Built { base: server_doc(&"a".repeat(2 * n as usize + 10)), prelude: vec![], updates: vec![dels(S, &ranges)] }
+    }
+
+    // D-064: with the patched yrs, ascending cuts copy only the 1-char left side, so the string term is
+    // linear in the cut count (about 2 bytes a cut) and deleteSplits(500k) is under every limit.
+    #[test]
+    fn delete_splits_500k_is_under_every_limit() {
+        let n = 500_000;
+        let (doc, u) = prepared(delete_splits(n));
+        let (e, m) = est_caps(&doc, &u[0], Caps::NONE);
+        let l = limits();
+        let cuts = 2 * n; // the boundaries on both sides of every deleted char, bounded by 2 per range
+        assert!(e.bytes_moved >= n, "{e:?}");
+        assert!(e.bytes_moved <= 2 * cuts, "bytes moved within a small constant of the cut count: {e:?} {m:?}");
+        assert!(e.bytes_moved * 1_000 < l.max_bytes_moved, "{e:?}");
+        assert!(e.integration_steps <= l.max_integration_steps, "{e:?}");
+        assert!(e.covered <= l.max_covered, "{e:?}");
+        assert!(e.merge_moves <= l.max_merge_moves, "{e:?}");
+        assert_eq!(e.new_ranges, n);
+        assert!(e.new_ranges <= l.max_new_ranges, "{e:?} vs max_new_ranges {}", l.max_new_ranges);
+        assert!(!over(&e, &l), "{e:?}");
+    }
+
     // An honest tab's typing frame is far under every limit.
     #[test]
     fn an_honest_typing_frame_is_well_under() {
