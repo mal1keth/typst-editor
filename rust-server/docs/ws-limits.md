@@ -3,7 +3,72 @@
 Every number of `rust-server/src/ws/limits.rs` that depends on the CRDT (plan §8.2 R4), measured on
 yrs. Each section gives the constant, its value, how it was measured, and its margin. Where a rule of
 §3.6 has no value that satisfies it, the value is **left as it was** and the conflict is reported
-(C-D044). Those are marked **unresolved**: the planner decides.
+(C-D044). Those are marked **unresolved**: the planner decides. D-068 resolved them: see
+[D-068 decisions](#d-068-decisions), which supersedes the "unresolved" values in the tables below.
+
+## D-068 decisions
+
+The owner's rule: limits must not refuse honest work on a machine 2-4× slower than the M1 these
+numbers were measured on. WS-13b applied it (`limits.rs`, `config.rs`, `budget.rs`, `frames.rs`).
+
+| Constant | WS-13 | **D-068** | Rule it now satisfies |
+|---|---:|---:|---|
+| `apply_deadline` | 250 ms | **2,000 ms** | C7: the largest must-accept honest apply (205 ms, replace-all 9,000 on 30k edits) is 822 ms at 4×, within 2 s, so honest work fits at more than 4× slowdown |
+| `max_bytes_moved` | 3,125,000,000 | **25,000,000,000** | C2 at 2 s: ≥ 2 × honest (2.35 × 10¹⁰), and ≤ 2 s ÷ 30.3 ps/B = 6.6 × 10¹⁰ |
+| `max_merge_moves` | 300,000,000 | **600,000,000** | C2 at 2 s: ≥ 2 × honest (5.5 × 10⁸), and ≤ 2 s ÷ 0.405 ns = 4.9 × 10⁹ |
+| `YJS_MEMORY_BUDGET_MB` default | 1024 | **1536** | C5: 2 documents at HARD plus 8 at V2_MAX need 1,524 MiB |
+| v2 budget charging | the whole frame after the parse | **reduce + estimate + apply** | C6: see below |
+
+Every other limit keeps WS-13's value (`max_covered` and `max_integration_steps` stay sized to 125 ms,
+so they hold with more margin at 2 s; `job_deadline` stays 2 s).
+
+**v2 budget charging (D-068.3).** In v2 every keystroke frame carries the whole document: on a V2_MAX
+document about 27 ms of JSON parse plus about 20 ms of scan (C6), which the copied session budget
+throttled after about 26 s of typing at 1× (about 2 s at 4×). Now the session and identity budgets
+are charged only what follows the scan: reduce, estimate, the mirror's and main's apply and the
+replies (`budget::FrameParts::session_ms`). A frame with **nothing new** after reduction (a repeated
+state) is charged its full time, parse and scan included, so re-sending one state is throttled like
+Phase C's costly stream (1013, then 1008 on the third strike). The process-wide budget (AB:42-43) is
+charged every frame's full time, and so is the identity's recorded spend that picks whom it sheds.
+Node v2 in production today has no budget at all.
+
+One consequence the unit tests show: a single typist at 4× on a V2_MAX document spends about
+1,100 ms/s of whole frames, more than the process bucket's 700 ms/s refill. With nobody else spending,
+the process bucket sheds that identity after about 25 s. At 1× it is about 275 ms/s and fits.
+
+**The trade-off.** An attack frame can now burn up to 2 s of **apply-process** CPU before the kill
+(D-048: the server's main loop and other documents' actors are not blocked). The first kill costs the
+identity a full budget, and the second within 5 minutes starts the 5-minute cooldown (D-062, K2).
+
+### Tunable on the VPS
+
+Real environment variables, read at start-up with D-022's rules; `YJS_TEST_LIMITS` still applies on
+top of them in tests.
+
+| Variable | Default | Values | Bad value |
+|---|---|---|---|
+| `YJS_APPLY_DEADLINE_MS` | 2000 | all ASCII digits after trimming, in ms; feeds `Limits::apply_deadline` | the default, as every integer variable |
+| `YJS_MEMORY_BUDGET_MB` | 1536 | all ASCII digits after trimming | the default |
+| `YJS_V2_CHARGE` | `reduced` | `reduced` (D-068.3) or `full` (session and identity charged the whole frame: parse + scan + reduce + estimate + apply, Phase C's strict posture); trimmed, case-sensitive | the default, with a warning in the log |
+
+### Follow-ups (D-068.4, not in wave B)
+
+- A cheaper v2 frame parse (27 ms per 7.8 MB of JSON today).
+- A yrs patch that batches block-list inserts (honest replace-all is list-term-bound), with D-047 as
+  precedent.
+- Warming `KnownDeletes` at load (the first frame after a load re-sends every delete range).
+
+### Tests
+
+`limits.rs`'s defaults test asserts D-068's values, and a new test checks that the two env variables
+feed `Limits` with `YJS_TEST_LIMITS` on top. `config.rs` tests each variable's default, a valid value
+and bad values. `budget.rs` tests the three charging rules with the injected clock and measured parts,
+and that `full` charges the parse and scan. `tests/parity/test/ws/budget.test.ts` adds three
+Rust-only rows on a 1.2M-character document with the budgets shrunk to a tenth: an honest typist
+sending 40 whole-state keystrokes is never told to slow down, the same typist under
+`YJS_V2_CHARGE=full` is, and a client re-sending one state gets 1013, 1013, then 1008. No parity test
+relied on the 250 ms default deadline: the ones that need a short deadline already set it with
+`YJS_TEST_LIMITS` (`apply_deadline=…`).
 
 ## Machine, build and method
 
@@ -233,8 +298,9 @@ the collaboration limits for the VPS"). On the VPS, with the release build and n
    --calib --bin <release crdt_bench> --server-bin <release server>`.
 2. Compare the slowdown against this machine. If any k is more than 4× this file's value, the 4×
    assumption is wrong: recompute L = 125 ms / k for `max_covered` and `max_integration_steps`.
-3. Check the count caps' time (150k structs, 250k ranges) against the 250 ms deadline.
-4. Check the C6 keystroke p99 against the session and identity buckets.
+3. Check the count caps' time (150k structs, 250k ranges) against the apply deadline (2 s, D-068).
+4. Check the C6 keystroke p99 against the session and identity buckets (since D-068.3, its reduce,
+   estimate and apply part), and its whole time against the process bucket.
 5. Check `bytes_per_struct` and RSS / heap under glibc (macOS's allocator differs), and set
    `YJS_MEMORY_BUDGET_MB` from the host's free memory and C5's per-document estimates.
 6. Measure the reload of a HARD mirror against `load_deadline`.

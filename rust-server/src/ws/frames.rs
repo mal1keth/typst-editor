@@ -14,13 +14,13 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use yrs::updates::decoder::Decode;
 use yrs::updates::encoder::Encode;
 use yrs::{ReadTxn, Transact, Update};
 
-use super::super::budget::BudgetRefusal;
+use super::super::budget::{BudgetRefusal, FrameParts};
 use super::super::ceilings::{classify, Growth};
 use super::super::mirror::Proof;
 use super::super::persist::text_hash;
@@ -36,6 +36,15 @@ const RESTORE_SUMMARY: &str = "Offline edits restored over newer text";
 /// The state vector of a transaction as a map (C4).
 fn sv_map<T: ReadTxn>(txn: &T) -> HashMap<u64, u32> {
     txn.state_vector().iter().map(|(c, clock)| (c.get(), *clock)).collect()
+}
+
+/// What an update frame's path measured for its charge (D-068.3).
+#[derive(Default)]
+struct Measured {
+    /// The whole-frame scan's time.
+    scan: Duration,
+    /// Nothing new after reduction: charged in full.
+    nothing_new: bool,
 }
 
 /// What main's apply did (step 6).
@@ -59,6 +68,7 @@ impl Actor {
         if let Err(r) = self.env.budgets.admit_frame(&c.seq_key, &c.identity) {
             return self.budget_close(i, r);
         }
+        let parse_started = Instant::now();
         match proto::parse_client_frame(text) {
             ClientFrame::Ignore => {}
             // C9: relayed to the file's other sockets; larger frames dropped (PROPOSED D-056).
@@ -72,7 +82,8 @@ impl Actor {
                     // C2, PROPOSED D-056: an element that is not a number.
                     return self.close(i, CLOSE_POLICY, proto::MALFORMED);
                 }
-                self.on_update(i, data, base, seq, ref_);
+                let parse_ms = parse_started.elapsed().as_secs_f64() * 1000.0;
+                self.on_update(i, data, base, seq, ref_, parse_ms);
             }
         }
     }
@@ -87,7 +98,15 @@ impl Actor {
     }
 
     /// C3, C4, then the timed and charged path (§2.3 steps 3-7).
-    fn on_update(&mut self, i: usize, data: Vec<u8>, base: Option<Vec<u8>>, seq: Option<f64>, ref_: Option<String>) {
+    fn on_update(
+        &mut self,
+        i: usize,
+        data: Vec<u8>,
+        base: Option<Vec<u8>>,
+        seq: Option<f64>,
+        ref_: Option<String>,
+        parse_ms: f64,
+    ) {
         let restore = base.is_some();
         if restore {
             // C3: every restore counts, refused or accepted.
@@ -119,8 +138,13 @@ impl Actor {
         }
         let started = Instant::now();
         let conn_id = self.conns[i].id;
-        self.update_path(i, &data, restore, seq, ref_);
+        let mut measured = Measured::default();
+        self.update_path(i, &data, restore, seq, ref_, &mut measured);
         let ms = started.elapsed().as_secs_f64() * 1000.0;
+        // D-068.3: the session and identity budgets are charged by `v2_charge`; the process
+        // budget the whole frame, parse and scan included.
+        let scan_ms = measured.scan.as_secs_f64() * 1000.0;
+        let parts = FrameParts { parse_ms, scan_ms, rest_ms: (ms - scan_ms).max(0.0), nothing_new: measured.nothing_new };
         let Some(i) = self.idx(conn_id) else { return };
         let c = &self.conns[i];
         if started.elapsed() > self.env.limits.slow_update {
@@ -134,7 +158,7 @@ impl Actor {
         }
         // Refused frames are charged too (their time up to the refusal). A reset in progress
         // closes every socket with its own reason (§3.5), the sender's too.
-        if let Err(r) = self.env.budgets.charge(&c.seq_key, &c.identity, ms) {
+        if let Err(r) = self.env.budgets.charge_frame(&c.seq_key, &c.identity, &parts, self.env.limits.v2_charge) {
             if self.phase == Phase::Live {
                 self.budget_close(i, r);
             }
@@ -142,14 +166,24 @@ impl Actor {
     }
 
     /// §2.3 steps 3-7 for one update frame of socket `i`.
-    fn update_path(&mut self, i: usize, data: &[u8], restore: bool, seq: Option<f64>, ref_: Option<String>) {
+    fn update_path(
+        &mut self,
+        i: usize,
+        data: &[u8],
+        restore: bool,
+        seq: Option<f64>,
+        ref_: Option<String>,
+        measured: &mut Measured,
+    ) {
         let text_before = if restore { self.current_text() } else { String::new() };
         // Step 3: scan, reduce, ownership and cost against main.
-        let verdict = {
+        let (verdict, scan) = {
             let txn = self.doc.transact();
             let sv = sv_map(&txn);
-            validate::admit(&txn, data, &sv, &self.known, &self.owners, &self.conns[i].owner_sid, &self.env.limits)
+            validate::admit_timed(&txn, data, &sv, &self.known, &self.owners, &self.conns[i].owner_sid, &self.env.limits)
         };
+        measured.scan = scan;
+        measured.nothing_new = matches!(verdict, Verdict::Nothing);
         let (update, claims, new_ds) = match verdict {
             Verdict::Invalid(reason) => {
                 tracing::warn!(
