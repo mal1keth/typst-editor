@@ -744,3 +744,29 @@ survives an application crash, and like Node today it can lose the last commits 
 same durability as current production, so this is parity, not a reduction. CI-2's atomic history entry stays
 regardless (one IMMEDIATE transaction per entry). Node's own non-atomic recordEdit is left alone (frozen;
 its gap is under a millisecond).
+
+## D-068: Resolving WS-13's calibration conflicts: never refuse honest work, even on a 4× slower machine
+WS-13 found that Phase C's rules can't all hold on yrs. Honest replace-alls apply in 112-205 ms on the M1
+(4× = up to 822 ms), but the 250 ms deadline and the bytes-moved and merge limits that fit it refuse them,
+and under v2 a refusal resets the document. In v2 each keystroke frame carries the whole document: on a
+V2_MAX document that is about 47-56 ms of JSON parse plus scan, which the copied session budgets throttle
+after about 26 s of typing at 1×, or 2 s at 4×. The owner's rule (coordinating session): limits must not
+refuse honest work on a machine 2-4× slower. **Decisions:**
+1. **Apply deadline 2,000 ms** (was 250). Honest work fits at more than 4× slowdown. The C2 rules then hold:
+   `max_bytes_moved` = 2.5 × 10¹⁰ (≥ 2 × honest 2.35 × 10¹⁰; 2 s ÷ 30.3 ps/B = 6.6 × 10¹⁰) and
+   `max_merge_moves` = 6 × 10⁸ (≥ 2 × honest 5.5 × 10⁸; 2 s ÷ 0.405 ns = 4.9 × 10⁹). Other limits keep
+   WS-13's values. An attack frame can now burn up to 2 s of **apply-process** CPU before the kill
+   (D-048: the server's main loop and other documents' actors are not blocked). The first kill costs the
+   identity a full budget, and the second starts the 5-minute cooldown (D-062, K2).
+2. **`YJS_MEMORY_BUDGET_MB` default 1536** (was 1024; C5 needs 1,524 MiB for 2 at HARD plus 8 at V2_MAX). It
+   is configurable, and the cut-over sizes it to the VPS. Relief (unload idle, drop mirrors, refuse growth)
+   handles pressure.
+3. **v2 budget charging.** The session and identity budgets are charged a frame's reduce + estimate + apply
+   time, not the JSON parse and scan of v2's whole-state frame, which the protocol makes every honest
+   client pay. A frame that carries **no new content** after reduction (a repeated state) is charged its
+   full time, parse and scan included. The process-wide budget (AB:42-43) still charges every frame's full
+   time and sheds load when the server as a whole is overloaded. Node v2 in production today has no budget
+   at all.
+4. **Follow-ups, not in wave B:** a cheaper v2 frame parse (27 ms per 7.8 MB of JSON today); a yrs patch
+   that batches block-list inserts (honest replace-all is list-term-bound), with D-047 as precedent; and
+   warming KnownDeletes at load (the first frame re-sends every delete range).
