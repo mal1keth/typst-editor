@@ -3310,6 +3310,29 @@
    ],
    "acceptance": "pnpm --filter @typst-editor/server lint",
    "spec": "See .swarm/specs/YP-3.md"
+  },
+  {
+   "id": "YP-2b",
+   "title": "Review fixes for the yrs split patch",
+   "kind": "fix",
+   "tier": "opus",
+   "risk": "high",
+   "owns": [
+    "rust-server/vendor/yrs/src/block.rs",
+    "rust-server/vendor/yrs-split-smaller-side.patch",
+    "rust-server/vendor/README.md"
+   ],
+   "reads": [
+    "rust-server/vendor/yrs/src/block.rs"
+   ],
+   "decisions": [
+    "D-047"
+   ],
+   "depends_on": [
+    "YP-2"
+   ],
+   "acceptance": "bash .swarm/cargo.sh both && bash .swarm/cargo.sh clippy --all-targets -- -D warnings",
+   "spec": "See .swarm/specs/YP-2b.md"
   }
  ]
 }
