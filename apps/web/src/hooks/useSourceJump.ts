@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { PagePoint } from "@/components/Preview/previewPoint";
 import type { JumpTarget, PreviewPosition } from "@/lib/jump";
+import { useProjectStore } from "@/stores/projectStore";
 
 export interface PendingJump {
   path: string;
@@ -51,10 +52,11 @@ export function useSourceJump({ jumpFromClick, locateCursor, allFiles, activeFil
       const seq = ++seqRef.current;
       const clickPath = latest.current.activeFilePath;
       const clickActivity = activityRef.current;
+      const clickOpenSeq = useProjectStore.getState().openSeq;
       void jumpFromClick(p.page, p.x, p.y, artifactId).then((t) => {
         if (seq !== seqRef.current || !t) return; // a newer click replaced this one
         // Stale: the user switched file or touched the editor since the click.
-        if (latest.current.activeFilePath !== clickPath || activityRef.current !== clickActivity) return;
+        if (latest.current.activeFilePath !== clickPath || activityRef.current !== clickActivity || useProjectStore.getState().openSeq !== clickOpenSeq) return;
         if (t.kind === "position") {
           setReveal({ page: t.page, x: t.x, y: t.y, seq: ++revealSeqRef.current });
           return;
