@@ -257,11 +257,11 @@ impl Limits {
             reset_window: Duration::from_secs(10),
             reset_keys: 10_000,
 
-            socket_inflight_bytes: 16 * 1024 * 1024,
-            doc_inflight_bytes: 32 * 1024 * 1024,
-            process_inflight_bytes: 256 * 1024 * 1024,
-            awareness_burst_bytes: 8 * 1024 * 1024,
-            awareness_refill_bytes: 64 * 1024,
+            socket_inflight_bytes: config.yjs_socket_inflight_bytes,
+            doc_inflight_bytes: config.yjs_doc_inflight_bytes,
+            process_inflight_bytes: config.yjs_process_inflight_bytes,
+            awareness_burst_bytes: config.yjs_awareness_burst_bytes,
+            awareness_refill_bytes: config.yjs_awareness_refill_bytes,
             close_timeout: Duration::from_secs(30),
             shutdown_guard_wait: Duration::from_secs(1),
 
@@ -388,6 +388,28 @@ mod tests {
         assert_eq!((l.apply_deadline, l.v2_charge), (Duration::from_millis(900), V2Charge::Full));
         let l = env(&[("YJS_APPLY_DEADLINE_MS", "900"), ("YJS_TEST_LIMITS", "apply_deadline=40")]);
         assert_eq!(l.apply_deadline, Duration::from_millis(40));
+    }
+
+    // D-090: each env var feeds Limits; YJS_TEST_LIMITS wins.
+    #[test]
+    fn d090_env_feeds_limits() {
+        let env = |pairs: &'static [(&'static str, &'static str)]| {
+            let map: HashMap<String, String> = pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+            Limits::from_config(&Config::from_lookup(move |k| map.get(k).cloned()).unwrap())
+        };
+        let l = env(&[
+            ("YJS_SOCKET_INFLIGHT_BYTES", "1000"),
+            ("YJS_DOC_INFLIGHT_BYTES", "4096"),
+            ("YJS_PROCESS_INFLIGHT_BYTES", "9000"),
+            ("YJS_AWARENESS_BURST_BYTES", "500"),
+            ("YJS_AWARENESS_REFILL_BYTES", "50"),
+        ]);
+        assert_eq!((l.socket_inflight_bytes, l.doc_inflight_bytes, l.process_inflight_bytes), (1000, 4096, 9000));
+        assert_eq!((l.awareness_burst_bytes, l.awareness_refill_bytes), (500, 50));
+        let l = env(&[("YJS_DOC_INFLIGHT_BYTES", "bogus")]);
+        assert_eq!(l.doc_inflight_bytes, 32 << 20);
+        let l = env(&[("YJS_DOC_INFLIGHT_BYTES", "4096"), ("YJS_TEST_LIMITS", "doc_inflight_bytes=7")]);
+        assert_eq!(l.doc_inflight_bytes, 7);
     }
 
     // D-070: the process bucket is Phase C's numbers times the cores.
