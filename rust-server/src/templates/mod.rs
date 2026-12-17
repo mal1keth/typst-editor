@@ -14,7 +14,7 @@ use crate::error::AppError;
 use crate::state::AppState;
 use crate::time::now_iso;
 
-pub const TEMPLATE_CATEGORIES: [&str; 3] = ["accounting", "legal", "internal"];
+pub const TEMPLATE_CATEGORIES: [&str; 4] = ["accounting", "legal", "internal", "personal"];
 
 const MAX_SLUG_LENGTH: usize = 64;
 const SYSTEM_PROVIDER: &str = "system";
@@ -286,7 +286,7 @@ mod tests {
             assert!(is_valid_template_slug(s), "{s}");
         }
         for s in [
-            "", "Bad_Slug", "-a", "a-", "a--b", "a b", "../x", &"x".repeat(65), "accounting", "legal", "internal",
+            "", "Bad_Slug", "-a", "a-", "a--b", "a b", "../x", &"x".repeat(65), "accounting", "legal", "internal", "personal",
         ] {
             assert!(!is_valid_template_slug(s), "{s}");
         }
