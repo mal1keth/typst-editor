@@ -40,6 +40,8 @@ interface ProjectState {
   deleteProject: (id: string) => Promise<void>;
   loadProject: (id: string, shareToken?: string, templateSlug?: string) => Promise<void>;
   openFile: (path: string) => Promise<void>;
+  fetchFileText: (path: string) => Promise<string>;
+  openFileInstant: (path: string, content: string) => void;
   saveFile: (path: string, content: string) => Promise<void>;
   createFile: (path: string, content?: string, isDirectory?: boolean) => Promise<void>;
   deleteFile: (path: string) => Promise<void>;
@@ -134,22 +136,33 @@ export const useProjectStore = create<ProjectState>((set, get) => ({
     }
   },
 
-  openFile: async (path: string) => {
+  fetchFileText: async (path: string) => {
     const { currentProject, shareToken, templateSlug } = get();
-    if (!currentProject) return;
+    if (!currentProject) throw new Error("no project");
+    let data: { content: string };
+    const fetchFile = perf?.begin("tp:open-file");
+    if (templateSlug) {
+      data = await api.templates.fileGet(templateSlug, path);
+    } else if (shareToken) {
+      data = await api.shared.fileGet(shareToken, path);
+    } else {
+      data = await api.files.get(currentProject.id, path);
+    }
+    fetchFile?.end({ path, bytes: data.content.length });
+    return normalizeLineEndings(data.content);
+  },
+
+  openFileInstant: (path: string, content: string) => {
+    if (!get().currentProject) return;
+    set({ activeFilePath: path, activeFileContent: normalizeLineEndings(content) });
+  },
+
+  openFile: async (path: string) => {
+    if (!get().currentProject) return;
 
     try {
-      let data: { content: string };
-      const fetchFile = perf?.begin("tp:open-file");
-      if (templateSlug) {
-        data = await api.templates.fileGet(templateSlug, path);
-      } else if (shareToken) {
-        data = await api.shared.fileGet(shareToken, path);
-      } else {
-        data = await api.files.get(currentProject.id, path);
-      }
-      fetchFile?.end({ path, bytes: data.content.length });
-      set({ activeFilePath: path, activeFileContent: normalizeLineEndings(data.content) });
+      const content = await get().fetchFileText(path);
+      set({ activeFilePath: path, activeFileContent: content });
     } catch {
       set({ activeFilePath: path, activeFileContent: "" });
     }

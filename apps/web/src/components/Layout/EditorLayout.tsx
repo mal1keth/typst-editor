@@ -22,9 +22,11 @@ import { useTypstCompiler, exportPdf, TYPST_VERSION } from "@/hooks/useTypstComp
 import { api } from "@/lib/api";
 import { perf } from "@/lib/perf";
 import { normalizeLineEndings } from "@/lib/lineEndings";
+import { createOpenVerifier } from "@/lib/openVerifier";
 import {
   setupCollaboration,
   collaborationSaves,
+  textSource,
   whenProjectSaved,
   releaseCollaboration,
   type CollabState,
@@ -102,6 +104,7 @@ export function EditorLayout({
     readOnly,
     loadProject,
     openFile,
+    openFileInstant,
     saveFile,
     createFile,
     deleteFile,
@@ -163,6 +166,33 @@ export function EditorLayout({
   const savedContentRef = useRef<Map<string, string>>(new Map());
   // Incremented to force editor remount (e.g. after file reset)
   const [editorResetKey, setEditorResetKey] = useState(0);
+
+  // HTTP save of a file's text; held by the verifier while an instantly
+  // opened file is unverified.
+  const httpSaveRef = useRef<(path: string, content: string) => void>(() => {});
+  const onMismatchRef = useRef<(info: { path: string; serverText: string; heldContent: string | null }) => void>(() => {});
+  const [verifier] = useState(() =>
+    createOpenVerifier({
+      fetchText: (path) => useProjectStore.getState().fetchFileText(path),
+      save: (path, content) => httpSaveRef.current(path, content),
+      onMismatch: (info) => onMismatchRef.current(info),
+      normalize: normalizeLineEndings,
+    }),
+  );
+  httpSaveRef.current = (path, content) => {
+    if (collaborationSaves(collabRef.current)) return;
+    if (path !== useProjectStore.getState().activeFilePath) {
+      void useProjectStore.getState().saveFile(path, content);
+      return;
+    }
+    // Before the first sync this HTTP save is the only writer; telling
+    // the editor lets it rebase typing made after this save, not
+    // before it, onto the server's text (no doubling).
+    editorHandleRef.current?.notePresyncSave(content);
+    const span = perf?.begin("tp:http-save");
+    const saving = useProjectStore.getState().saveFile(path, content);
+    span?.endWhenSettled(saving, { bytes: content.length });
+  };
 
   // Stable initial content — only recomputes when switching files or resetting.
   const editorInitialContent = useMemo(() => {
@@ -273,12 +303,11 @@ export function EditorLayout({
       if (path && content !== null && !readOnly && !shareToken) {
         setActiveFileContent(content);
         if (!collaborationSaves(collabRef.current)) {
-          editorHandleRef.current?.notePresyncSave(content);
-          saveFile(path, content);
+          verifier.requestSave(path, content);
         }
       }
     }
-  }, [saveFile, setActiveFileContent, readOnly, shareToken]);
+  }, [verifier, setActiveFileContent, readOnly, shareToken]);
 
   // Set up collaboration whenever a file is open. Share-link sessions
   // pass the token so the server can grant the link's permission; without
@@ -352,7 +381,13 @@ export function EditorLayout({
     collabRef.current = collab;
     setCollabEntry({ projectId, path: activeFilePath, collab });
 
+    const source = textSource(collab);
+    const unsubscribeSync = source.onSync(() => {
+      if (source.synced()) verifier.markSynced(activeFilePath);
+    });
+
     return () => {
+      unsubscribeSync();
       releaseCollaboration(collab);
       setCollabEntry((cur) => (cur?.collab === collab ? null : cur));
       if (collabRef.current === collab) {
@@ -407,24 +442,24 @@ export function EditorLayout({
             if (content === null) return;
             setActiveFileContent(content);
             if (collaborationSaves(collabRef.current)) return;
-            // Before the first sync this HTTP save is the only writer; telling
-            // the editor lets it rebase typing made after this save, not
-            // before it, onto the server's text (no doubling).
-            editorHandleRef.current?.notePresyncSave(content);
-            const save = perf?.begin("tp:http-save");
-            const saving = saveFile(activeFilePath, content);
-            save?.endWhenSettled(saving, { bytes: content.length });
+            verifier.requestSave(activeFilePath, content);
           }
         }, 1500);
       }
     },
-    [activeFilePath, saveFile, setActiveFileContent, triggerCompile, compileMode, readOnly, shareToken]
+    [activeFilePath, verifier, setActiveFileContent, triggerCompile, compileMode, readOnly, shareToken]
   );
 
-  const handleOpenFile = useCallback((path: string) => {
+  const handleOpenFile = useCallback((path: string, compiledText?: string) => {
     flushSave();
-    openFile(path);
-  }, [flushSave, openFile]);
+    if (compiledText !== undefined && useProjectStore.getState().currentProject) {
+      openFileInstant(path, compiledText);
+      verifier.openUnverified(path, compiledText);
+    } else {
+      verifier.openVerified(path);
+      openFile(path);
+    }
+  }, [flushSave, openFile, openFileInstant, verifier]);
 
   const handleShare = useCallback(() => setShowShare(true), []);
   const handleToggleGitHub = useCallback(() => setShowGitHub(prev => !prev), []);
@@ -502,6 +537,21 @@ export function EditorLayout({
   const narrow = useMediaQuery(NARROW_QUERY);
   const sourceJump = useSourceJump({ jumpFromClick, locateCursor, allFiles, activeFilePath, handleOpenFile, narrow, showHistory });
   noteActivityRef.current = sourceJump.noteEditorActivity;
+  const reapplyRef = useRef(sourceJump.reapply);
+  reapplyRef.current = sourceJump.reapply;
+  onMismatchRef.current = ({ path, serverText, heldContent }) => {
+    if (path !== useProjectStore.getState().activeFilePath) return;
+    const collab = collabRef.current;
+    if (collab && textSource(collab).synced()) return;
+    const editorText = contentRef.current;
+    useProjectStore.getState().setActiveFileContent(serverText);
+    contentRef.current = serverText;
+    setEditorResetKey((k) => k + 1);
+    if (editorText !== null && editorText !== serverText && heldContent !== null) {
+      setUnmergedTexts((prev) => [...prev, editorText]);
+    }
+    reapplyRef.current(path);
+  };
   const [searchParams, setSearchParams] = useSearchParams();
   const viewParam = searchParams.get("view");
   const mobileView: MobileView =
