@@ -1,16 +1,17 @@
 //! Every number of the WebSocket protections (plan §3), the deadlines (§2.5) and the test hooks
 //! (PROPOSED D-055). The Yjs-dependent numbers were calibrated for yrs by WS-13 (§3.6, C1-C7):
-//! rust-server/docs/ws-limits.md gives each one's measurement and margin, and the rules no value
-//! could satisfy (those numbers are left as they were, marked "unresolved"). Implemented by WS-03.
+//! rust-server/docs/ws-limits.md gives each one's measurement and margin. The rules WS-13 found no
+//! value for at a 250 ms deadline were resolved by D-068 (2 s deadline, C2's two limits raised to
+//! match). Implemented by WS-03.
 //!
 //! Sources (D-059): Node v2 yjs-server.ts:78-81 (restores, sync buffer), Phase C apply-cost.ts:117-149
 //! (counts, covered structs, reset window), validate-update.ts:26-28 (4 clients; 2³¹ is
 //! `scan::MAX_CLOCK`), yjs-server.ts:85 (8 claims), :88 (slow log), apply-budget.ts:34-47
-//! (budgets), apply-pool.ts:24 (250 ms). Yjs-internal cost numbers are re-measured on yrs (R4).
+//! (budgets), apply-pool.ts:24 (250 ms, raised to 2 s by D-068.1). Yjs-internal cost numbers are re-measured on yrs (R4).
 
 use std::time::Duration;
 
-use crate::config::Config;
+use crate::config::{Config, V2Charge};
 use crate::http::json::js_trim;
 
 #[derive(Debug, Clone)]
@@ -39,11 +40,11 @@ pub struct Limits {
     // Cost (§3.2), calibrated by C1-C2 (ws-limits.md). Counts are Phase C's (D-066.1).
     pub max_new_structs: u64,
     pub max_new_ranges: u64,
-    /// Unresolved (C2): no value is both safe and ≥ 2 × honest replace-all (ws-limits.md).
+    /// C2 at D-068.1's 2 s deadline: ≥ 2 × honest replace-all (ws-limits.md).
     pub max_bytes_moved: u64,
     pub max_covered: u64,
     pub max_integration_steps: u64,
-    /// Unresolved (C2): as `max_bytes_moved` (ws-limits.md).
+    /// C2 at D-068.1's 2 s deadline: as `max_bytes_moved` (ws-limits.md).
     pub max_merge_moves: u64,
 
     // Budgets (§3.3), copied from Phase C (K3); C6 checks honest typing against them.
@@ -84,6 +85,7 @@ pub struct Limits {
 
     // Apply process pool (§2.5); C7 checks the deadlines (ws-limits.md).
     pub apply_workers: usize,
+    /// `YJS_APPLY_DEADLINE_MS` (D-068.1).
     pub apply_deadline: Duration,
     pub job_deadline: Duration,
     pub load_deadline: Duration,
@@ -93,6 +95,9 @@ pub struct Limits {
     pub idle_drop: Duration,
     /// Idle mirrors are dropped after this under memory pressure.
     pub idle_drop_pressure: Duration,
+
+    /// What a v2 update frame charges the session and identity budgets (`YJS_V2_CHARGE`, D-068.3).
+    pub v2_charge: V2Charge,
 }
 
 impl Limits {
@@ -183,12 +188,14 @@ impl Limits {
 
             max_new_structs: 150_000,
             max_new_ranges: 250_000,
-            max_bytes_moved: 3_125_000_000,
+            // D-068.1: ≥ 2 × honest 2.35e10; 2 s / 30.3 ps per byte = 6.6e10.
+            max_bytes_moved: 25_000_000_000,
             // C2: 125 ms / 68.4 ns per covered block (wideDelete), floored to 2 digits.
             max_covered: 1_800_000,
             // C2: 125 ms / 117 ns per step (rightNullEarlyOrigin), floored to 2 digits.
             max_integration_steps: 1_000_000,
-            max_merge_moves: 300_000_000,
+            // D-068.1: ≥ 2 × honest 5.5e8; 2 s / 0.405 ns per move = 4.9e9.
+            max_merge_moves: 600_000_000,
 
             session_capacity_ms: 2_000.0,
             session_refill_ms: 200.0,
@@ -218,13 +225,17 @@ impl Limits {
             reset_keys: 10_000,
 
             apply_workers: config.apply_workers(),
-            apply_deadline: Duration::from_millis(250),
+            // D-068.1: 2,000 ms by default (`YJS_APPLY_DEADLINE_MS`): honest replace-all fits at more
+            // than 4 × slowdown (C7); was Phase C's 250 ms.
+            apply_deadline: config.yjs_apply_deadline,
             job_deadline: Duration::from_secs(2),
             load_deadline: Duration::from_secs(30),
             large_structs: 500_000,
             quarantine_for: Duration::from_secs(10 * 60),
             idle_drop: Duration::from_secs(10 * 60),
             idle_drop_pressure: Duration::from_secs(30),
+
+            v2_charge: config.yjs_v2_charge,
         }
     }
 }
@@ -305,13 +316,32 @@ mod tests {
         assert_eq!((l.max_new_struct_clients, l.max_claims_per_session, l.slow_update), (4, 8, Duration::from_secs(1)));
         assert_eq!((l.max_new_structs, l.max_new_ranges, l.max_covered), (150_000, 250_000, 1_800_000));
         assert_eq!((l.bytes_per_struct, l.soft_structs, l.hard_structs), (214, 600_663, 1_001_105));
-        assert_eq!((l.max_integration_steps, l.max_merge_moves, l.reset_window), (1_000_000, 300_000_000, Duration::from_secs(10)));
+        // D-068.1: the 2 s deadline and C2's two limits sized to it.
+        assert_eq!((l.max_integration_steps, l.max_merge_moves, l.reset_window), (1_000_000, 600_000_000, Duration::from_secs(10)));
+        assert_eq!(l.max_bytes_moved, 25_000_000_000);
         assert_eq!((l.session_capacity_ms, l.session_refill_ms, l.identity_capacity_ms, l.identity_refill_ms), (2_000.0, 200.0, 6_000.0, 600.0));
         assert_eq!((l.process_capacity_ms, l.process_refill_ms, l.process_spend_window), (10_000.0, 700.0, Duration::from_secs(10)));
         assert_eq!((l.refusals_to_stop, l.refusal_window, l.bucket_idle_drop), (3, Duration::from_secs(300), Duration::from_secs(600)));
         assert_eq!((l.kills_to_cooldown, l.kill_window, l.kill_cooldown), (2, Duration::from_secs(300), Duration::from_secs(300)));
-        assert_eq!((l.apply_deadline, l.saved_seq_sessions, l.saved_seq_docs), (Duration::from_millis(250), 100, 10_000));
+        assert_eq!((l.apply_deadline, l.saved_seq_sessions, l.saved_seq_docs), (Duration::from_millis(2_000), 100, 10_000));
+        // D-068.2: the memory budget default is 1536 MiB.
+        assert_eq!(l.memory_budget_bytes, 1536 * 1024 * 1024);
+        // D-068.3: session and identity budgets charge the reduced part of a v2 frame.
+        assert_eq!(l.v2_charge, V2Charge::Reduced);
         assert_eq!(limits("slow_update=5").slow_update, Duration::from_millis(5));
+    }
+
+    // D-068: YJS_APPLY_DEADLINE_MS and YJS_V2_CHARGE feed Limits; YJS_TEST_LIMITS applies on top.
+    #[test]
+    fn d068_env_feeds_limits_and_test_limits_win() {
+        let env = |pairs: &'static [(&'static str, &'static str)]| {
+            let map: HashMap<String, String> = pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+            Limits::from_config(&Config::from_lookup(move |k| map.get(k).cloned()).unwrap())
+        };
+        let l = env(&[("YJS_APPLY_DEADLINE_MS", "900"), ("YJS_V2_CHARGE", "full")]);
+        assert_eq!((l.apply_deadline, l.v2_charge), (Duration::from_millis(900), V2Charge::Full));
+        let l = env(&[("YJS_APPLY_DEADLINE_MS", "900"), ("YJS_TEST_LIMITS", "apply_deadline=40")]);
+        assert_eq!(l.apply_deadline, Duration::from_millis(40));
     }
 
     #[test]
