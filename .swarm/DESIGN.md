@@ -647,3 +647,16 @@ doesn't have, and the leaf says so.
   never applies a killed frame.
 - WS-07 translates Phase C's five random-typing seed tests into parity reconnect tests. If a seed fails on Node
   v2, the leaf reports blocked.
+
+## D-061: WS-08 is split into three leaves around `types.rs`
+WS-08 (about 2,000 lines) is split along the plan's own seam (§5.2 WS-08: "if split"):
+- **WS-08a**, the socket layer: `ws/{route,authorize,presence,mod}.rs`. Upgrade, auth, presence and the
+  `Collab` API, including §2.6's HTTP-facing calls. Unit-tested against a fake actor that receives `DocCmd`.
+- **WS-08b**, the document actor: `ws/{doc,frames}.rs`. Lifecycle, the §2.3 writer-frame path, restores and
+  lineage, save acks and persistence calls. Unit-tested by driving `DocCmd` directly.
+- **WS-08c**, integration: mounts `/ws/yjs/...` in the router (ending D-009's 404 for that path only), wires
+  08a to 08b, and makes the WS parity suite pass against Rust (`PR test/ws/`) plus `shutdown.test.ts`. It
+  owns all six files above and the router line, and fixes mismatches in either half.
+
+`types.rs` (`Out`, `ConnInit`, `DocCmd`, `WsUser`) is the binding seam. Neither 08a nor 08b changes it; a
+leaf that needs a change returns blocked.

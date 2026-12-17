@@ -3623,6 +3623,72 @@
    "depends_on": [],
    "acceptance": "cd apps/server && pnpm exec eslint scripts/crdt-bench && node --import tsx scripts/crdt-bench/fixtures.ts \"$TMPDIR/cb-ws15\" --force && rm -rf \"$TMPDIR/cb-ws15\"",
    "spec": "See .swarm/specs/WS-15.md"
+  },
+  {
+   "id": "WS-08a",
+   "title": "Socket layer: route, authorize, presence, Collab API",
+   "kind": "build",
+   "tier": "opus",
+   "risk": "high",
+   "owns": [
+    "rust-server/src/ws/route.rs (new)",
+    "rust-server/src/ws/authorize.rs (new)",
+    "rust-server/src/ws/presence.rs (new)",
+    "rust-server/src/ws/mod.rs (bodies; module declarations for the new files)"
+   ],
+   "reads": [
+    "rust-server/docs/ws-port-plan.md \u00a71, \u00a72.1, \u00a72.6, \u00a72.7, \u00a75.1, \u00a75.2 WS-08, \u00a78.1 WS-08",
+    "rust-server/src/ws/{mod,types,sessions,protocol,limits}.rs",
+    "apps/server/src/ws/yjs-route.ts, authorize.ts and the yjs-server.ts connect/presence functions \u00a78.1 cites",
+    "tests/parity/test/ws/connect.test.ts, sessions.test.ts (what the socket layer must satisfy)"
+   ],
+   "decisions": [
+    "D-061",
+    "D-059",
+    "D-060",
+    "D-048..D-057",
+    "D-058",
+    "D-043",
+    "D-009"
+   ],
+   "depends_on": [
+    "WS-03"
+   ],
+   "acceptance": "bash .swarm/cargo.sh both && bash .swarm/cargo.sh clippy --all-targets -- -D warnings",
+   "spec": "See .swarm/specs/WS-08a.md"
+  },
+  {
+   "id": "WS-08b",
+   "title": "Document actor: lifecycle, frame path, restores, saves",
+   "kind": "build",
+   "tier": "opus",
+   "risk": "high",
+   "owns": [
+    "rust-server/src/ws/doc.rs (new; may become doc/*.rs)",
+    "rust-server/src/ws/frames.rs (new)"
+   ],
+   "reads": [
+    "rust-server/docs/ws-port-plan.md \u00a71, \u00a72.2-2.4, \u00a72.6, \u00a72.7, \u00a73.5, \u00a75.1, \u00a75.2 WS-08, \u00a78.1 WS-08",
+    "rust-server/src/ws/{types,scan,protocol,sessions,persist,pool,mirror,validate,cost,budget,ceilings,limits}.rs",
+    "apps/server/src/ws/yjs-server.ts (the document, sync, update, restore, save-ack, GC and persistence functions \u00a78.1 cites)",
+    "tests/parity/test/ws/save.test.ts, protocol.test.ts, reconnect.test.ts (what the actor must satisfy)"
+   ],
+   "decisions": [
+    "D-061",
+    "D-059",
+    "D-060",
+    "D-048..D-057",
+    "D-058",
+    "D-043",
+    "D-047"
+   ],
+   "depends_on": [
+    "WS-03",
+    "WS-04",
+    "WS-05"
+   ],
+   "acceptance": "bash .swarm/cargo.sh both && bash .swarm/cargo.sh clippy --all-targets -- -D warnings",
+   "spec": "See .swarm/specs/WS-08b.md"
   }
  ]
 }
