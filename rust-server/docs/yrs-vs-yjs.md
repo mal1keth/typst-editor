@@ -157,6 +157,56 @@ Honest calibration rows (apply ms, median of 3 fresh processes):
   upstream suite with all three patches: 439 unit tests passed, 1 ignored (upstream's own), 34 doctests;
   the patch adds 15 tests and fails none.
 
+## The yrs patch for string split offsets: before and after
+
+A fourth patch to the vendored yrs finds the cut of a string block from the item's stored UTF-16 length: in
+O(1) for an ASCII block, and otherwise by walking from the nearer end. It fixes the cost of many cuts of one
+long block taken from the end towards the start, such as a replace-all written last to first by another
+client. The root cause, the design and the tests are in `rust-server/docs/yrs-split-offset.md`; the patch
+itself is `rust-server/vendor/yrs-split-offset.patch`. "Before" here is yrs with the first three patches;
+"after" adds this one.
+
+Conditions: Yjs 13.6.29, release builds, Apple M1 Pro (8 cores). Timing runs held the machine-wide lock
+exclusively. Paste-replace rows: median of 3 in one process, machine load 3.3-9.3 at the start; the full
+table ran at load 2.3-3.3 and the calibration rows at 1.5-2.9. Differences under about 10% are noise.
+
+Paste replace (a fresh document holds one block of about 1 MB; another client replaces the first k "foo"
+with "barbaz" in one transaction), apply ms:
+
+| text | order | k | Yjs | yrs before | yrs after | before ÷ after |
+|---|---|---:|---:|---:|---:|---:|
+| ASCII | descending | 1,000 | 6.36 | 64.49 | 1.91 | 34 |
+| ASCII | descending | 5,000 | 21.07 | 1,614.96 | 5.16 | 313 |
+| ASCII | descending | 10,000 | 40.12 | 6,430.02 | **10.34** | **622** |
+| ASCII | ascending | 1,000 | 6.57 | 0.98 | 1.01 | 0.97 |
+| ASCII | ascending | 5,000 | 19.08 | 4.99 | 3.64 | 1.37 |
+| ASCII | ascending | 10,000 | 34.20 | 10.29 | 7.52 | 1.37 |
+| mixed | descending | 1,000 | 6.47 | 57.72 | 1.17 | 49 |
+| mixed | descending | 5,000 | 20.56 | 1,423.61 | 6.28 | 227 |
+| mixed | descending | 10,000 | 40.21 | 5,637.78 | **11.56** | **488** |
+| mixed | ascending | 1,000 | 6.51 | 0.93 | 0.83 | 1.12 |
+| mixed | ascending | 5,000 | 18.97 | 4.74 | 4.26 | 1.11 |
+| mixed | ascending | 10,000 | 33.97 | 9.78 | 8.73 | 1.12 |
+
+"Mixed" has 2-, 3- and 4-byte characters. Before, the descending time grows about 4x per doubling of k;
+after, about 2x, within 1.4x of ascending. All runs of a row end in the same text hash, and yrs before and
+after give identical v1 state hashes.
+
+Regression check. Full table (default fixtures), before to after: typing p50 0.88 to 0.88 us, p99 5.54 to
+5.54 us, max 59.3 to 14.6 us (the maximum of 4,735 samples, noisy); load 290.5 to 282.3 ms; encode full
+update 16.04 to 15.66 ms; merge pairs 150k 48.1 to 48.2 ms; merge groups 75k + 150k 34.3 to 34.4 ms;
+in-frame delete splits 50k 36.5 to 37.2 ms; delete splits 500k 229.2 to 228.6 ms; wide delete 500k 36.5 to
+36.3 ms; wide delete 3M 226.0 to 223.8 ms; merge-back m=150k 49.3 to 48.8 ms. Doc RSS (131.0 MiB) and heap
+(91.6 MiB) are identical. Every before ÷ after ratio is 0.98-1.03 except typing max. Text hashes: no
+mismatches.
+
+Calibration rows (apply ms, median of 3 fresh processes): 47 of 48 are within 0.98-1.06 or faster, with
+identical text hashes. Notable: descending origin splits n=50k (the "not estimated" attack) 3,323.76 to 26.65
+(125x); replace-all 10,000 13.28 to 10.91; replace-all 1,000 1.35 to 1.13; honest replace-all 9,000 on a
+30k-edit doc 11.19 to 10.22; paste 2 MB 0.72 to 0.59; offline 10,000 edits 1.65 to 1.49. Unchanged: undo
+select-all 50k 32.45 to 32.56; select-all delete 330k 50.95 to 50.95; wide delete 3M 216.21 to 216.31;
+two-frame siblings 20k 25,172.82 to 25,113.76.
+
 ## Method
 
 - **Same bytes in both.** `apps/server/scripts/crdt-bench/fixtures.ts` generates every input once,

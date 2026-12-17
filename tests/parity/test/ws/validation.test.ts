@@ -410,9 +410,32 @@ describe.skipIf(TARGET !== "rust")("cost refusals over a socket: D-051's reset, 
     expect(after.text).toBe(before);
   };
 
-  it("inFrameDeleteSplits(50k) is refused by bytes moved (the list term), with nothing relayed", async () => {
+  // D-082.2 (supersedes D-064's list-term row): on the chunked block list inFrameDeleteSplits(50k) is linear and
+  // under every limit, so it is applied within the deadline (BIG raises it: the parity server is a debug build).
+  it("inFrameDeleteSplits(50k) is under every limit: applied, saved and relayed", async () => {
     const w = await boot(BIG);
-    await refusedByEstimate(w, inFrameDeleteSplits(50_000), "in-frame delete splits N=50k");
+    const b = inFrameDeleteSplits(50_000);
+    const { projectId, seeder } = await seeded(w, b);
+    const relayed = seeder.count("update");
+    const attacker = await opened(w, projectId, "tab-a-0123456789");
+    const t0 = Date.now();
+    send(attacker.c, b.updates[0], 1);
+    const refused = attacker.c.closed.then((c) => {
+      throw new Error(`inFrameDeleteSplits(50k) was refused: ${c.code} "${c.reason}"`);
+    });
+    refused.catch(() => {});
+    await Promise.race([until(() => savedUpTo(attacker.c, 1), "inFrameDeleteSplits(50k) saved", 60_000), refused]);
+    console.log(`in-frame delete splits N=50k: accepted and saved in ${Date.now() - t0} ms`);
+    expect(isOpen(attacker.c)).toBe(true);
+    expect(isOpen(seeder)).toBe(true);
+    await until(() => seeder.count("update") > relayed, "the frame relayed", 10_000);
+    expect((await textNow(w, projectId)).text).toBe("a".repeat(2 * 50_000 + 1));
+  }, 120_000);
+
+  // D-082.2: the list-term refusal moves to inFrameDeleteSplits(150k) (estimate 5.6e9 > max_bytes_moved 4.9e9).
+  it("inFrameDeleteSplits(150k) is refused by bytes moved (the list term), with nothing relayed", async () => {
+    const w = await boot(BIG);
+    await refusedByEstimate(w, inFrameDeleteSplits(150_000), "in-frame delete splits N=150k");
   }, 120_000);
 
   it("chain-in-gap (5k) is refused by its integration steps", async () => {

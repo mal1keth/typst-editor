@@ -321,6 +321,27 @@ export function descendingOriginSplits(n: number): Built {
   return { base: serverDoc("a".repeat(2 * n + 2)), prelude: [], updates: [u] };
 }
 
+/**
+ * EST-1: one server block of `spacing` × (n + 1) chars `ch` (1 UTF-16 unit each), and one frame of
+ * n one-char items whose origins cut it in bisecting order (the middle first, then each half's),
+ * the worst order for D-047's smaller-side copy.
+ */
+export function bisectingOriginSplits(n: number, spacing = 20, ch = "a"): Built {
+  const at: number[] = [];
+  const queue: [number, number][] = [[1, n]];
+  for (let q = 0; q < queue.length; q++) {
+    const [lo, hi] = queue[q];
+    if (lo > hi) continue;
+    const mid = lo + Math.floor((hi - lo) / 2);
+    at.push(mid * spacing);
+    queue.push([lo, mid - 1], [mid + 1, hi]);
+  }
+  const u = v1([{ client: 4, clock: 0, n, write: (b) => {
+    for (const p of at) strItem(b, [S, p - 1], [S, p], "a");
+  } }]);
+  return { base: serverDoc(ch.repeat(spacing * (n + 1))), prelude: [], updates: [u] };
+}
+
 function fragmentedBase(chars: number, edits: number, seed: number): Y.Doc {
   const r = rng(seed);
   const base = serverDoc(prose(r, chars));
@@ -534,6 +555,41 @@ export function replaceAllOn(edits: number, occurrences: number): Built {
       for (let k = at.length - 1; k >= 0; k--) {
         text.delete(at[k], 3);
         text.insert(at[k], "barbaz");
+      }
+    }),
+  );
+  return { base, prelude: [], updates };
+}
+
+/**
+ * EST-1 (yrs-block-list.md §10): a replace-all of the first `occurrences` "foo" on a fresh 1 MB
+ * doc (one server block), written last-to-first (`descending`, as replaceAllOn) or first-to-last
+ * (what this app's editor writes). yrs's split_str scans from the block start, so the first
+ * order costs O(occurrences × offset).
+ */
+export function freshReplaceAll(occurrences: number, order: "descending" | "ascending"): Built {
+  const r = rng(8);
+  const parts: string[] = [];
+  for (let i = 0; i < 10_000; i++) parts.push(prose(r, 96) + " foo");
+  const base = serverDoc(parts.join(""));
+  const tab = tabOf(base);
+  const text = tab.getText(TEXT_KEY);
+  const str = text.toString();
+  const at: number[] = [];
+  for (let i = str.indexOf("foo"); i >= 0 && at.length < occurrences; i = str.indexOf("foo", i + 3)) at.push(i);
+  const updates = captured(tab, () =>
+    tab.transact(() => {
+      if (order === "descending") {
+        for (let k = at.length - 1; k >= 0; k--) {
+          text.delete(at[k], 3);
+          text.insert(at[k], "barbaz");
+        }
+      } else {
+        for (let k = 0; k < at.length; k++) {
+          const p = at[k] + 3 * k;
+          text.delete(p, 3);
+          text.insert(p, "barbaz");
+        }
       }
     }),
   );

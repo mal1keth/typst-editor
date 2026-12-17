@@ -66,7 +66,7 @@ pub struct Config {
     pub yjs_sync_buffer_bytes: u64,
     /// The live documents' memory budget (`YJS_MEMORY_BUDGET_MB`, D-058.4; default 1536, D-068.2).
     pub yjs_memory_budget_mb: u64,
-    /// The apply deadline (`YJS_APPLY_DEADLINE_MS`, D-068.1; default 2,000 ms). Feeds
+    /// The apply deadline (`YJS_APPLY_DEADLINE_MS`, D-082.1; default 600 ms, was 2,000 under D-068.1). Feeds
     /// `Limits::apply_deadline`.
     pub yjs_apply_deadline: Duration,
     /// What a v2 update frame charges the session and identity budgets (`YJS_V2_CHARGE`, D-068.3).
@@ -270,7 +270,7 @@ impl Config {
             yjs_sync_buffer_bytes: int("YJS_SYNC_BUFFER_BYTES", 8_388_608),
             yjs_memory_budget_mb: int("YJS_MEMORY_BUDGET_MB", 1536),
             yjs_apply_workers: usize::try_from(int("YJS_APPLY_WORKERS", 0)).unwrap_or(0),
-            yjs_apply_deadline: int_ms("YJS_APPLY_DEADLINE_MS", 2_000),
+            yjs_apply_deadline: int_ms("YJS_APPLY_DEADLINE_MS", 600),
             yjs_v2_charge,
             yjs_process_budget_cores,
             yjs_test_limits: get("YJS_TEST_LIMITS").unwrap_or_default(),
@@ -442,7 +442,7 @@ mod tests {
     #[test]
     fn d068_tunables_default_valid_and_bad() {
         let c = cfg(&[]).unwrap();
-        assert_eq!(c.yjs_apply_deadline, Duration::from_millis(2_000));
+        assert_eq!(c.yjs_apply_deadline, Duration::from_millis(600));
         assert_eq!(c.yjs_memory_budget_mb, 1536);
         assert_eq!(c.yjs_v2_charge, V2Charge::Reduced);
         let c = cfg(&[("YJS_APPLY_DEADLINE_MS", " 750 "), ("YJS_MEMORY_BUDGET_MB", "4096"), ("YJS_V2_CHARGE", " full ")])
@@ -454,7 +454,7 @@ mod tests {
         assert_eq!(cfg(&[("YJS_V2_CHARGE", "")]).unwrap().yjs_v2_charge, V2Charge::Reduced);
         for bad in ["", "abc", "-5", "1.5", "2k", "1e3", "99999999999999999999999"] {
             let c = cfg(&[("YJS_APPLY_DEADLINE_MS", bad), ("YJS_MEMORY_BUDGET_MB", bad)]).unwrap();
-            assert_eq!(c.yjs_apply_deadline, Duration::from_millis(2_000), "{bad}");
+            assert_eq!(c.yjs_apply_deadline, Duration::from_millis(600), "{bad}");
             assert_eq!(c.yjs_memory_budget_mb, 1536, "{bad}");
         }
         // A bad mode falls back to the default (with a warning), as bad integers do.

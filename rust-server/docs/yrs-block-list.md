@@ -152,7 +152,7 @@ remove it. It is not done here, to keep the patch to the list type.
 **Calibration impact.** The covered term's k (68.4 ns per block, from wideDelete 3M) rises by about 10%;
 the new-structs k, from deletedChain, by about 9%. Every other calibration row is unchanged or faster.
 
-## 10. A second, separate quadratic (not fixed here): string offsets
+## 10. A second, separate quadratic (fixed by the fourth patch): string offsets
 
 Splitting a string block at UTF-16 offset p costs O(p): `split_str` (`src/block.rs`) walks `chars()` to
 convert the offset to bytes. Cutting one long block many times from the end towards the start therefore
@@ -171,6 +171,8 @@ This app's editor writes a replace-all in ascending order: `apps/web/src/lib/col
 and `yjs-setup.ts` apply CodeMirror's `iterChanges` with an offset. Honest replace-alls from this app
 therefore take the ascending path. The descending shape can come from other clients only. A possible
 fix, such as an ASCII fast path when the block's byte length equals its UTF-16 length, is a separate patch.
+
+The fourth patch is that fix (`rust-server/vendor/yrs-split-offset.patch`, [yrs-split-offset.md](yrs-split-offset.md)): descending k = 10,000 goes from 6,430 to 10.3 ms.
 
 ## 11. What it means for the server
 
@@ -197,3 +199,5 @@ These are findings for the people who own the estimator and the limits. They are
 - **Not covered.** A replace-all written last-to-first over one long block (section 10). The editor of
   this app does not write that order. Such a frame is bounded only by the apply deadline and the kill,
   because the estimator's `string` part of `bytes_moved` counts copied bytes, not the offset walk.
+  The fourth patch removes that walk: this shape now applies in 10.3 ms (k = 10,000, ASCII); see
+  [yrs-split-offset.md](yrs-split-offset.md).
