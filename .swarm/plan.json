@@ -3842,6 +3842,40 @@
    ],
    "acceptance": "bash .swarm/cargo.sh both && bash .swarm/cargo.sh clippy --all-targets -- -D warnings",
    "spec": "See .swarm/specs/WS-11.md"
+  },
+  {
+   "id": "WS-12",
+   "title": "Live text, delete-drops-doc, log redaction, push flush order",
+   "kind": "build",
+   "tier": "std",
+   "risk": "normal",
+   "owns": [
+    "rust-server/src/routes/{projects,project_read,share,templates,github}.rs (only the call sites \u00a72.6/\u00a78.1 name)",
+    "rust-server/src/templates/mod.rs",
+    "rust-server/src/claim.rs",
+    "rust-server/src/cleanup.rs",
+    "rust-server/src/http/logging.rs",
+    "tests/parity/test/ws/live-text.test.ts (new)"
+   ],
+   "reads": [
+    "rust-server/docs/ws-port-plan.md \u00a72.6, \u00a75.2 WS-12, \u00a78.1 WS-12, \u00a78.4 K5",
+    "rust-server/src/ws/mod.rs (the Collab API: live_text, flush_project, flush_locked, discard; do not edit)",
+    "apps/server/src/routes/*.ts and lib/*.ts call sites of flushProjectDocs / getLiveText / dropDoc (Node v2)",
+    "fix/delete-drops-doc @ 70f304b (git show 70f304b:<path>)",
+    "perf/phase-c's log redaction (APP:22-23)"
+   ],
+   "decisions": [
+    "D-054",
+    "D-058",
+    "D-059",
+    "D-060",
+    "D-043"
+   ],
+   "depends_on": [
+    "WS-08a"
+   ],
+   "acceptance": "bash .swarm/cargo.sh both && bash .swarm/cargo.sh clippy --all-targets -- -D warnings && cd tests/parity && PARITY_TARGET=rust pnpm exec vitest run test/projects/ test/share/ test/templates/ test/guests/ test/github/ && PARITY_TARGET=node pnpm exec vitest run test/ws/live-text.test.ts",
+   "spec": "See .swarm/specs/WS-12.md"
   }
  ]
 }
