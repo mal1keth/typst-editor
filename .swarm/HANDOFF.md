@@ -79,8 +79,6 @@ Check with `git branch --list 'swarm/R-WS-*'` and `git worktree list`. A `+` in 
 worktree is checked out.
 - **WS-08c, integration:** branch `swarm/R-WS-08c-a1`. It wires 08a to 08b, mounts `/ws/yjs`, and must get the 226 WS parity tests green on Rust.
 
-- **N9-1, line endings (wave C, D-065):** branch `swarm/R-N9-1-a1`. Running in parallel with B's tail, since its files don't overlap WS-08c's.
-
 If a worker is gone (its session ended), see what its branch holds. Commit any WIP in its worktree, then start a
 fresh worker on that branch. Never resume a worker by message (FIELD_GUIDE).
 
@@ -95,7 +93,7 @@ fresh worker on that branch. Never resume a worker by message (FIELD_GUIDE).
 4. **WS-13**, calibration: recalibrate every limit for yrs and write `rust-server/docs/ws-limits.md`.
 5. **WS-14**, acceptance: attack, latency and memory tests, docs, the cut-over doc and the parity inventory.
 6. **D-057:** done (HD-1).
-7. **C, N9 line endings.**
+7. **C, N9 line endings: DONE (N9-1, D-065).** It is Rust-only; the details below are kept for reference.
    - Parity tests: local branch `n9/parity-line-endings` @ 6f293d1 (`tests/parity/test/github/line-endings.test.ts`).
    - Node reference: `fix/n9-line-endings` @ d9c8aed (`docs/line-endings-2026-12-17.md`; D-901 to D-909).
    - The WS save hook from D-903(b) is already stubbed in `ws/persist.rs`.
