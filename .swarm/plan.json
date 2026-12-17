@@ -3876,6 +3876,40 @@
    ],
    "acceptance": "bash .swarm/cargo.sh both && bash .swarm/cargo.sh clippy --all-targets -- -D warnings && cd tests/parity && PARITY_TARGET=rust pnpm exec vitest run test/projects/ test/share/ test/templates/ test/guests/ test/github/ && PARITY_TARGET=node pnpm exec vitest run test/ws/live-text.test.ts",
    "spec": "See .swarm/specs/WS-12.md"
+  },
+  {
+   "id": "N9-1",
+   "title": "Line endings (N9), translated from fix/n9-line-endings",
+   "kind": "build",
+   "tier": "opus",
+   "risk": "normal",
+   "owns": [
+    "rust-server/src/line_endings.rs (new) and its lib.rs `mod` line",
+    "the Rust push-repair module (new, next to the GitHub sync code)",
+    "rust-server/src/history/ (the record path only)",
+    "rust-server/src/routes/projects.rs (the PUT path only)",
+    "the Rust GitHub push route (github_sync_routes.rs or wherever run_push lives; the push path only)",
+    "rust-server/src/ws/persist.rs (the eol hook only)",
+    "tests/parity/test/github/line-endings.test.ts (from 6f293d1)"
+   ],
+   "reads": [
+    "`git diff $(git merge-base d9c8aed origin/main) d9c8aed -- apps/server/src` (the Node change to translate, ~150 lines over history.ts, line-endings.ts, push-line-endings.ts, github.ts, projects.ts, yjs-server.ts)",
+    "`git show d9c8aed:docs/line-endings-2026-12-17.md` and `git show d9c8aed:docs/swarm/line-endings/DESIGN.md` (D-901..D-909)",
+    "`git show 6f293d1:tests/parity/test/github/line-endings.test.ts`",
+    "the Rust counterparts of those Node files"
+   ],
+   "decisions": [
+    "D-065",
+    "D-059",
+    "D-054",
+    "D-043"
+   ],
+   "depends_on": [
+    "WS-05",
+    "WS-12"
+   ],
+   "acceptance": "bash .swarm/cargo.sh both && bash .swarm/cargo.sh clippy --all-targets -- -D warnings && cd tests/parity && PARITY_TARGET=rust pnpm exec vitest run test/github/ test/projects/ test/history/ && PARITY_TARGET=node pnpm exec vitest run test/github/line-endings.test.ts",
+   "spec": "See .swarm/specs/N9-1.md"
   }
  ]
 }

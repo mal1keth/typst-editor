@@ -701,3 +701,20 @@ the measured 278 ms. The required tests:
 
 The D-046 "deleteSplits bound" is met by the patch and the patched string formula. The unpatched formula
 (Σ (B − c)) is not used.
+
+## D-065: N9 line endings are translated into Rust only (wave C, leaf N9-1)
+The Node reference is `fix/n9-line-endings` @ d9c8aed (`docs/line-endings-2026-12-17.md`; D-901 to D-909 in
+`docs/swarm/line-endings/DESIGN.md` on that branch). It is not on main, and Node is frozen, so N9 is Rust-only
+behaviour. The parity file comes from `n9/parity-line-endings` @ 6f293d1
+(`tests/parity/test/github/line-endings.test.ts`, 10 tests). They pass on Node with the fix; on Node
+without it, 7 fail. Here they run against Rust; on Node, the 7 rows that depend on the fix are skipped
+(an intentional difference), and the other 3 run on both.
+The behaviour:
+- the disk keeps each file's own line-ending style;
+- the editor, the Y.Text, the disk hash and History use `\n`;
+- an HTTP PUT with a string body is converted to the style of the file it replaces;
+- recordEdit normalises both sides, so an endings-only change records nothing;
+- a push repairs CRLF by matching changed LF files to their remote blobs: at most 5 at a time,
+  byte-exact as latin1, and if a blob can't be read it logs and pushes the file as it is;
+- the WebSocket save writes back the style recorded when the document was built (D-903(b), through
+  `ws/persist.rs`'s eol hook).
