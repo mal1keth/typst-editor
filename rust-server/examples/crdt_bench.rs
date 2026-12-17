@@ -384,7 +384,8 @@ fn run_keystroke(dir: &Path) -> Res<Value> {
             }
         }
         let t = Instant::now();
-        let ClientFrame::Update { data, .. } = parse_client_frame(&text) else {
+        // SWARM-PATCH(RF-01): parse_client_frame gained its max_awareness parameter.
+        let ClientFrame::Update { data, .. } = parse_client_frame(&text, usize::MAX) else {
             return Err(format!("keystroke {k}: frame did not parse"));
         };
         let parse_ms = ms(t);

@@ -16,6 +16,8 @@ pub enum ClientFrame {
     Ignore,
     Update { data: Vec<u8>, base: Option<Vec<u8>>, seq: Option<f64>, ref_: Option<String>, bad_bytes: bool },
     Awareness { json: String, len: usize },
+    /// An awareness frame over the size limit: dropped, never parsed into a `Value` (D-078).
+    AwarenessTooBig { len: usize },
 }
 
 /// One entry of a `presence` message (S5).
@@ -71,8 +73,9 @@ pub const SERVER_BUSY: &str = "Server busy; reconnect";
 /// number sets `bad_bytes` (PROPOSED D-056). `seq` is kept when it is a number, `ref` when it is
 /// a string. Duplicate keys: the last wins. An awareness frame is re-serialised as
 /// `JSON.stringify(msg)` does; `len` is the frame's length in bytes. Read-only senders are the
-/// caller's to drop.
-pub fn parse_client_frame(text: &str) -> ClientFrame {
+/// caller's to drop. An awareness frame longer than `max_awareness` bytes is `AwarenessTooBig`,
+/// decided before any `Value` is built (C1, D-071).
+pub fn parse_client_frame(text: &str, max_awareness: usize) -> ClientFrame {
     // JSON.parse refuses a byte order mark (it is not JSON whitespace).
     if text.starts_with('\u{FEFF}') {
         return ClientFrame::Ignore;
@@ -80,10 +83,12 @@ pub fn parse_client_frame(text: &str) -> ClientFrame {
     let top = match serde_json::from_str::<Top>(text) {
         Ok(top) => top,
         // serde_json refuses lone surrogate escapes, which JSON.parse accepts.
-        Err(_) if text.contains("\\u") => match crate::http::json::parse_js_json(text.as_bytes()) {
-            Ok(v) => Top::deserialize(v).unwrap_or(Top::NotObject),
-            Err(_) => return ClientFrame::Ignore,
-        },
+        Err(_) if text.contains("\\u") => {
+            match serde_json::from_str::<Top>(&crate::http::json::fix_lone_surrogates(text)) {
+                Ok(top) => top,
+                Err(_) => return ClientFrame::Ignore,
+            }
+        }
         Err(_) => return ClientFrame::Ignore,
     };
     let Top::Object(m) = top else { return ClientFrame::Ignore };
@@ -104,6 +109,9 @@ pub fn parse_client_frame(text: &str) -> ClientFrame {
                 _ => None,
             };
             ClientFrame::Update { data, base, seq, ref_, bad_bytes: bad_data || bad_base }
+        }
+        Loose::Str(t) if t == "awareness" && text.len() > max_awareness => {
+            ClientFrame::AwarenessTooBig { len: text.len() }
         }
         Loose::Str(t) if t == "awareness" => match crate::http::json::parse_js_json(text.as_bytes()) {
             Ok(v) => {
@@ -538,7 +546,7 @@ mod tests {
 
     #[test]
     fn update_frames() {
-        let p = parse_client_frame;
+        let p = |t: &str| parse_client_frame(t, usize::MAX);
         assert_eq!(p(r#"{"type":"update","data":[1,2,255]}"#), update(&[1, 2, 255], None, None, None, false));
         assert_eq!(
             p(r#" {"seq":7,"ref":"h","base":[0],"data":[],"type":"update"} "#),
@@ -565,7 +573,7 @@ mod tests {
             r#"{"type":"Update","data":[]}"#, r#"{"type":"sync","data":[]}"#, r#"{"data":[]}"#,
             r#"{"type":"update","data":[]} x"#, r#"{"type":"update","data":[1,]}"#, r#"{"type":["update"],"data":[]}"#,
         ] {
-            assert_eq!(parse_client_frame(text), ClientFrame::Ignore, "{text}");
+            assert_eq!(parse_client_frame(text, usize::MAX), ClientFrame::Ignore, "{text}");
         }
     }
 
@@ -579,7 +587,7 @@ mod tests {
         ] {
             assert_eq!(to_uint8(n), b, "{n}");
         }
-        let f = parse_client_frame(r#"{"type":"update","data":[256,-1,1.9,-1.9,1e20,4294967297,100000000000000000000000]}"#);
+        let f = parse_client_frame(r#"{"type":"update","data":[256,-1,1.9,-1.9,1e20,4294967297,100000000000000000000000]}"#, usize::MAX);
         assert_eq!(f, update(&[0, 255, 1, 255, 0, 1, 0], None, None, None, false));
     }
 
@@ -587,7 +595,7 @@ mod tests {
     fn awareness_is_reserialised_like_json_stringify() {
         let text = r#"{"type":"awareness","b":1.0,"2":[1e2,-0,"xA"],"1":{"z":null,"0":true},"a":2,"b":3,"4294967295":0,"01":1}"#;
         let want = r#"{"1":{"0":true,"z":null},"2":[100,0,"xA"],"type":"awareness","b":3,"a":2,"4294967295":0,"01":1}"#;
-        assert_eq!(parse_client_frame(text), ClientFrame::Awareness { json: want.into(), len: text.len() });
+        assert_eq!(parse_client_frame(text, usize::MAX), ClientFrame::Awareness { json: want.into(), len: text.len() });
     }
 
     const S: &str = "a\"b\\c\n\u{1}\u{1f}\u{7f} é 😀 \u{2028}\t\u{8}\u{c}\r/";
@@ -632,5 +640,27 @@ mod tests {
         ] {
             assert_eq!(js_number(n), s, "{n}");
         }
+    }
+
+    // RF-01 (C1): the size is checked before any `Value` is built.
+    #[test]
+    fn awareness_too_big_boundaries() {
+        let text = r#"{"type":"awareness","a":1}"#;
+        let n = text.len();
+        assert_eq!(parse_client_frame(text, n), ClientFrame::Awareness { json: r#"{"type":"awareness","a":1}"#.into(), len: n });
+        assert_eq!(parse_client_frame(text, n - 1), ClientFrame::AwarenessTooBig { len: n });
+        // Only an awareness frame is judged by it, and a malformed one is still ignored.
+        assert_eq!(parse_client_frame(r#"{"type":"update","data":[]}"#, 1), update(&[], None, None, None, false));
+        assert_eq!(parse_client_frame(r#"{"type":"x","a":"bbbbbbbbbbbb"}"#, 1), ClientFrame::Ignore);
+        assert_eq!(parse_client_frame(r#"{"type":"awareness","a":"#, 1), ClientFrame::Ignore);
+        // A lone surrogate in a too-big awareness frame is judged the same.
+        let sur = r#"{"type":"awareness","a":"\ud800"}"#;
+        assert_eq!(parse_client_frame(sur, 4), ClientFrame::AwarenessTooBig { len: sur.len() });
+    }
+
+    #[test]
+    fn lone_surrogate_update_equals_the_old_result() {
+        let f = parse_client_frame(r#"{"type":"update","data":[1],"seq":2,"ref":"a\ud800b\udc00\ud83d\ude00"}"#, 64);
+        assert_eq!(f, update(&[1], None, Some(2.0), Some("a\u{FFFD}b\u{FFFD}\u{1F600}"), false));
     }
 }

@@ -40,11 +40,22 @@ fn sv_map<T: ReadTxn>(txn: &T) -> HashMap<u64, u32> {
 
 /// What an update frame's path measured for its charge (D-068.3).
 #[derive(Default)]
-struct Measured {
+pub(super) struct Measured {
     /// The whole-frame scan's time.
-    scan: Duration,
+    pub(super) scan: Duration,
+    /// The time `prove` spent reloading a lost mirror: charged to whoever lost it (C6), not to
+    /// this frame (M5).
+    pub(super) rebuild: Duration,
     /// Nothing new after reduction: charged in full.
-    nothing_new: bool,
+    pub(super) nothing_new: bool,
+}
+
+/// What one update frame is charged (D-068.3): `rest_ms` is the frame's time after the scan, minus
+/// the mirror reload that `prove` already charged to another identity (M5).
+pub(super) fn frame_parts(parse_ms: f64, total_ms: f64, m: &Measured) -> FrameParts {
+    let ms = |d: Duration| d.as_secs_f64() * 1000.0;
+    let (scan_ms, rebuild_ms) = (ms(m.scan), ms(m.rebuild));
+    FrameParts { parse_ms, scan_ms, rest_ms: (total_ms - scan_ms - rebuild_ms).max(0.0), nothing_new: m.nothing_new }
 }
 
 /// What main's apply did (step 6).
@@ -69,13 +80,15 @@ impl Actor {
             return self.budget_close(i, r);
         }
         let parse_started = Instant::now();
-        match proto::parse_client_frame(text) {
-            ClientFrame::Ignore => {}
-            // C9: relayed to the file's other sockets; larger frames dropped (PROPOSED D-056).
+        match proto::parse_client_frame(text, self.env.limits.max_awareness_bytes) {
+            // D-071: every frame is charged, the ones that do nothing too (parse plus relay).
+            ClientFrame::Ignore | ClientFrame::AwarenessTooBig { .. } => self.charge_gate(i, parse_started.elapsed()),
+            // C9: relayed to the file's other sockets, up to the account's byte bucket (D-078.2).
             ClientFrame::Awareness { json, len } => {
-                if len <= self.env.limits.max_awareness_bytes {
+                if self.env.budgets.admit_awareness(&self.conns[i].identity, len as u64) {
                     self.broadcast(i, &Arc::from(json));
                 }
+                self.charge_gate(i, parse_started.elapsed());
             }
             ClientFrame::Update { data, base, seq, ref_, bad_bytes } => {
                 if bad_bytes {
@@ -84,6 +97,17 @@ impl Actor {
                 }
                 let parse_ms = parse_started.elapsed().as_secs_f64() * 1000.0;
                 self.on_update(i, data, base, seq, ref_, parse_ms);
+            }
+        }
+    }
+
+    /// Charge socket `i` the time a frame took that carried no update (D-071), in full to its
+    /// session, identity and the process; a refusal closes it (a no-op if it is closed already).
+    fn charge_gate(&mut self, i: usize, took: Duration) {
+        let c = &self.conns[i];
+        if let Err(r) = self.env.budgets.charge(&c.seq_key, &c.identity, took.as_secs_f64() * 1000.0) {
+            if !self.conns[i].closed {
+                self.budget_close(i, r);
             }
         }
     }
@@ -117,7 +141,9 @@ impl Actor {
                 r.pop_front();
             }
             if r.len() >= self.env.limits.max_restores {
-                return self.close(i, CLOSE_TRY_AGAIN, proto::TOO_MANY_RESTORES);
+                self.close(i, CLOSE_TRY_AGAIN, proto::TOO_MANY_RESTORES);
+                // I9: the close is charged too (the parse, in full), after the close's reason is set.
+                return self.charge_gate(i, Duration::from_secs_f64(parse_ms / 1000.0));
             }
             r.push_back(now);
         }
@@ -130,8 +156,13 @@ impl Actor {
             if base != sv_bytes {
                 match decode_state_vector(&base) {
                     // An undecodable base: the frame is ignored (it still counted).
-                    None => return,
-                    Some(b) if b != sv => return self.send_sync(i),
+                    None => return self.charge_gate(i, Duration::from_secs_f64(parse_ms / 1000.0)),
+                    Some(b) if b != sv => {
+                        // I9: the sync a mismatched base earns is charged, with the frame's parse.
+                        let t = Instant::now();
+                        self.send_sync(i);
+                        return self.charge_gate(i, Duration::from_secs_f64(parse_ms / 1000.0) + t.elapsed());
+                    }
                     Some(_) => {}
                 }
             }
@@ -143,8 +174,7 @@ impl Actor {
         let ms = started.elapsed().as_secs_f64() * 1000.0;
         // D-068.3: the session and identity budgets are charged by `v2_charge`; the process
         // budget the whole frame, parse and scan included.
-        let scan_ms = measured.scan.as_secs_f64() * 1000.0;
-        let parts = FrameParts { parse_ms, scan_ms, rest_ms: (ms - scan_ms).max(0.0), nothing_new: measured.nothing_new };
+        let parts = frame_parts(parse_ms, ms, &measured);
         let Some(i) = self.idx(conn_id) else { return };
         let c = &self.conns[i];
         if started.elapsed() > self.env.limits.slow_update {
@@ -207,7 +237,7 @@ impl Actor {
             return self.refuse_costly(i, "would grow the document past its ceiling");
         }
         // Step 5: the mirror applies it within the deadline first (§2.5).
-        match self.prove(i, &update) {
+        match self.prove(i, &update, measured) {
             Proof::Applied => {}
             Proof::Error => {
                 self.mirror.drop_mirror();
@@ -269,13 +299,14 @@ impl Actor {
 
     /// Step 5 with C6's `Missing`: rebuild the mirror (charged to whoever lost it), prove once
     /// more; a second `Missing` counts as Busy.
-    fn prove(&mut self, i: usize, update: &[u8]) -> Proof {
+    fn prove(&mut self, i: usize, update: &[u8], measured: &mut Measured) -> Proof {
         let identity = self.conns[i].identity.clone();
         let first = self.mirror.prove(update, Some(identity.clone()));
         self.note_mirror();
         let Proof::Missing { charge_to } = first else { return first };
         let t = Instant::now();
         self.reload_mirror();
+        measured.rebuild += t.elapsed();
         let ms = t.elapsed().as_secs_f64() * 1000.0;
         self.env.budgets.charge_rebuild(charge_to.as_deref(), ms);
         let second = self.mirror.prove(update, Some(identity));
