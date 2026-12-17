@@ -290,27 +290,50 @@ function outsideProblem(
 /** Code statements: they render nothing and scope over the rest of their markup. */
 export const CODE_STATEMENTS = new Set(["SetRule", "ShowRule", "LetBinding", "ModuleImport", "ModuleInclude"]);
 
-/** Function calls that render inline; any other call in markup (figure, block, …) counts as its own block. */
-const INLINE_FUNCS = new Set([
-  "strong",
-  "emph",
-  "underline",
-  "overline",
-  "strike",
-  "highlight",
-  "super",
-  "sub",
-  "smallcaps",
-  "text",
-  "link",
-  "ref",
-  "box",
-  "raw",
-  "upper",
-  "lower",
-  "h",
-  "linebreak",
+/**
+ * D-057(a): calls in markup that render as their own block (and close the
+ * paragraph). Every other call (user functions, method chains, names the
+ * validator can't resolve) renders inline and extends the paragraph.
+ * Pinned against the compiler by formatValidate.blockfuncs.test.ts.
+ * `path` is not on the list: in Typst 0.15 it is the file-path type, not a
+ * shape, and `A #path("…") B` renders inline in one paragraph.
+ */
+export const BLOCK_FUNCS = new Set([
+  "figure",
+  "table",
+  "grid",
+  "block",
+  "align",
+  "place",
+  "v",
+  "pagebreak",
+  "colbreak",
+  "columns",
+  "image",
+  "outline",
+  "bibliography",
+  "heading",
+  "par",
+  "parbreak",
+  "list",
+  "enum",
+  "terms",
+  "stack",
+  "pad",
+  "rect",
+  "square",
+  "circle",
+  "ellipse",
+  "line",
+  "polygon",
+  "curve",
 ]);
+
+/** D-057(a): calls that are blocks only with a literal `block: true` argument. */
+export const BLOCK_WHEN_BLOCK_TRUE = new Set(["raw", "math.equation", "quote"]);
+
+/** D-057(b): inline calls whose content arguments are each their own scope. */
+const OWN_SCOPE_FUNCS = new Set(["box", "footnote"]);
 
 /**
  * A block of the rendered document (D-048(c)): a paragraph, a list, enum or
@@ -348,6 +371,37 @@ function calleeName(call: TNode, text: string): string | null {
   return ident && ident.kind === "Ident" ? text.slice(ident.from, ident.to) : null;
 }
 
+/** A dotted name (`math.equation`) of identifiers, or null for anything else (a method chain, a call). */
+function dottedName(n: TNode, text: string): string | null {
+  if (n.kind === "Ident") return text.slice(n.from, n.to);
+  if (n.kind !== "FieldAccess" || n.children.length !== 3) return null;
+  const head = dottedName(n.children[0]!, text);
+  const field = n.children[2]!;
+  return head !== null && field.kind === "Ident" ? `${head}.${text.slice(field.from, field.to)}` : null;
+}
+
+/** D-057(a): is this node (after a `#` in markup) a call that renders as its own block? */
+function isBlockCall(next: TNode, text: string): boolean {
+  if (next.kind !== "FuncCall" || !next.children[0]) return false;
+  const name = dottedName(next.children[0], text);
+  if (name === null) return false;
+  if (BLOCK_FUNCS.has(name)) return true;
+  if (!BLOCK_WHEN_BLOCK_TRUE.has(name)) return false;
+  const args = next.children[next.children.length - 1];
+  if (!args || args.kind !== "Args") return false;
+  return args.children.some((a) => {
+    if (a.kind !== "Named") return false;
+    const ident = a.children[0];
+    const value = a.children[a.children.length - 1];
+    return (
+      ident?.kind === "Ident" &&
+      text.slice(ident.from, ident.to) === "block" &&
+      value?.kind === "Bool" &&
+      text.slice(value.from, value.to) === "true"
+    );
+  });
+}
+
 const BLOCK_CHILDREN = new Set(["Parbreak", "ListItem", "EnumItem", "TermItem", "Heading"]);
 
 /** The content blocks a `#` in markup introduces: `#[…]`, or the `[…]` arguments of a call. */
@@ -371,7 +425,7 @@ function holdsBlocks(markup: TNode, text: string): boolean {
     if (n.kind !== "Hash") continue;
     const next = kids[i + 1];
     if (!next) continue;
-    if (next.kind === "FuncCall" && !INLINE_FUNCS.has(calleeName(next, text) ?? "")) return true;
+    if (isBlockCall(next, text)) return true;
     if (containerArgs(next, text).length > 0) return true;
   }
   return false;
@@ -478,12 +532,34 @@ function blocksOf(root: TNode, text: string): Block[] {
           const end = semi && semi.kind === "Semicolon" && semi.from === next.to ? semi.to : next.to;
           i += end === next.to ? 1 : 2;
           if (CODE_STATEMENTS.has(next.kind)) break; // renders nothing
-          if (next.kind === "FuncCall" && !INLINE_FUNCS.has(calleeName(next, text) ?? "")) {
+          if (isBlockCall(next, text)) {
             state.para = null;
             out.push({ kind: "x", scope, from: n.from, to: end, contentFrom: n.from });
             break;
           }
-          // D-053(a): a content block holding blocks is a block container.
+          // D-057(b): `#box[…]` and `#footnote[…]` extend the outer paragraph
+          // over the whole call; each content argument holding blocks is its
+          // own scope with a fresh paragraph state, and the outer paragraph
+          // stays open across the call.
+          if (next.kind === "FuncCall" && OWN_SCOPE_FUNCS.has(calleeName(next, text) ?? "")) {
+            extend(n.from, end);
+            // Only a call with a block-holding argument counts towards the
+            // scope numbering, as for a flattening container below.
+            if (containerArgs(next, text).length === 0) break;
+            const open = state.para;
+            for (const cb of contentArgs(next)) {
+              const m = markupOf(cb);
+              if (m && holdsBlocks(m, text)) {
+                state.para = null;
+                visit(m, null, 0, `${scope}/${containers}`);
+              }
+              containers++;
+            }
+            state.para = open;
+            break;
+          }
+          // D-053(a), D-057(c): any other content block holding blocks is a
+          // flattening block container.
           if (containerArgs(next, text).length > 0) {
             for (const cb of contentArgs(next)) {
               const m = markupOf(cb);
@@ -550,7 +626,16 @@ function blockProblem(
   const inB = blockIndex(bb, before.length);
   const inA = blockIndex(ba, after.length);
   const lineParts = parts.filter(isLinePart);
-  const target = bb.map((b) => lineParts.some((p) => touches(b.from, b.to, p.span.beforeFrom, p.span.beforeTo)));
+  // D-057(b): a block that only encloses the target lines (the paragraph
+  // around a `#box[…]` whose own scope holds them) is not a target itself.
+  const owns = (i: number, sf: number, st: number): boolean => {
+    if (sf === st) return true;
+    for (let c = sf; c < st && c < inB.length; c++) if (inB[c] === i) return true;
+    return false;
+  };
+  const target = bb.map((b, i) =>
+    lineParts.some((p) => touches(b.from, b.to, p.span.beforeFrom, p.span.beforeTo) && owns(i, p.span.beforeFrom, p.span.beforeTo)),
+  );
   const TARGET = -2;
   /** after block -> its source (a before block index, or TARGET). */
   const source = new Map<number, number>();
