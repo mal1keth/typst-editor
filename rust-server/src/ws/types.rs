@@ -12,6 +12,9 @@ use super::persist::PersistResult;
 pub enum Out {
     Text(Arc<str>),
     Close(u16, String),
+    /// C7's `saved` ack, written as a text. D-096 (X1): at most one waits in a socket's writer; a
+    /// newer one replaces it (the latest seq wins), so a writer that never reads cannot pile them up.
+    Saved(Arc<str>),
 }
 
 /// Access level on a project; a higher one wins (H4).

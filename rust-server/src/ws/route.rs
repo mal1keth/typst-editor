@@ -244,13 +244,59 @@ async fn take_permits(conn: &Conn, len: usize) -> FramePermit {
     FramePermit(held)
 }
 
+/// The writer's backlog (D-075) holding at most one `saved` ack (D-096, X1): a newer ack
+/// replaces the waiting one, in its place when nothing was queued after it, otherwise the old one
+/// is dropped (its slot left empty) and the new one goes last, so an ack never overtakes what was
+/// queued before it. The dropped ack's bytes leave `queued`.
+#[derive(Default)]
+struct Backlog {
+    items: VecDeque<Option<Out>>,
+    /// Items popped so far: `items[k]` is item number `popped + k`.
+    popped: u64,
+    /// The number of the ack waiting in `items`, if one does.
+    ack: Option<u64>,
+}
+
+impl Backlog {
+    fn pop(&mut self) -> Option<Out> {
+        loop {
+            let slot = self.items.pop_front()?;
+            self.popped += 1;
+            if self.ack.is_some_and(|n| n < self.popped) {
+                self.ack = None;
+            }
+            if slot.is_some() {
+                return slot;
+            }
+        }
+    }
+
+    fn push(&mut self, item: Out, queued: &AtomicUsize) {
+        if matches!(item, Out::Saved(_)) {
+            if let Some(n) = self.ack.take() {
+                let k = (n - self.popped) as usize;
+                if let Some(Out::Saved(old)) = self.items[k].take() {
+                    queued.fetch_sub(old.len(), Ordering::SeqCst);
+                }
+                if k + 1 == self.items.len() {
+                    self.items[k] = Some(item);
+                    self.ack = Some(n);
+                    return;
+                }
+            }
+            self.ack = Some(self.popped + self.items.len() as u64);
+        }
+        self.items.push_back(Some(item));
+    }
+}
+
 /// Drains the socket's `Out`s in order: a text is written, then its bytes leave `queued`; a
 /// close is written and ends the writer. While a write is pending, the queue is drained into a
 /// local backlog, so a close queued behind a blocked write is seen at once (D-075): the first
 /// close sets the deadline `now + close_timeout`, published on `close_at` for the reader, and
 /// the writer gives up at that deadline. Nothing after a close is taken from the queue. There
 /// is no write timeout without a close (Node has none: a slow honest download is never cut).
-async fn write_loop<S>(
+pub(super) async fn write_loop<S>(
     mut sink: S,
     mut rx: mpsc::UnboundedReceiver<Out>,
     queued: Arc<AtomicUsize>,
@@ -259,7 +305,7 @@ async fn write_loop<S>(
 ) where
     S: Sink<Message> + Unpin,
 {
-    let mut backlog: VecDeque<Out> = VecDeque::new();
+    let mut backlog = Backlog::default();
     let mut deadline: Option<Instant> = None;
     let mut rx_open = true;
     let note = |item: &Out, deadline: &mut Option<Instant>| {
@@ -270,7 +316,7 @@ async fn write_loop<S>(
         }
     };
     loop {
-        let item = match backlog.pop_front() {
+        let item = match backlog.pop() {
             Some(item) => item,
             None if rx_open => match rx.recv().await {
                 Some(item) => {
@@ -282,7 +328,7 @@ async fn write_loop<S>(
             None => return,
         };
         let (msg, text_bytes) = match item {
-            Out::Text(text) => (Message::Text(text.as_ref().into()), Some(text.len())),
+            Out::Text(text) | Out::Saved(text) => (Message::Text(text.as_ref().into()), Some(text.len())),
             Out::Close(code, reason) => (Message::Close(Some(CloseFrame { code, reason: reason.into() })), None),
         };
         let send = sink.send(msg);
@@ -296,7 +342,7 @@ async fn write_loop<S>(
                 next = rx.recv(), if rx_open && until.is_none() => match next {
                     Some(item) => {
                         note(&item, &mut deadline);
-                        backlog.push_back(item);
+                        backlog.push(item, &queued);
                     }
                     None => rx_open = false,
                 },

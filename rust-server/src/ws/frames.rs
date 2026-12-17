@@ -13,6 +13,7 @@
 //! "update" events; the messages and closes are the same, in the same order.
 
 use std::collections::HashMap;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -27,6 +28,7 @@ use super::super::persist::text_hash;
 use super::super::protocol::{self as proto, ClientFrame, CLOSE_POLICY, CLOSE_TRY_AGAIN};
 use super::super::scan::{decode_state_vector, scan_update_v1, TEXT_KEY};
 use super::super::sessions::session_tag;
+use super::super::types::Out;
 use super::super::validate::{self, Verdict};
 use super::{Actor, Ending, Phase};
 
@@ -65,6 +67,14 @@ pub(super) fn frame_parts(parse_ms: f64, total_ms: f64, m: &Measured) -> FramePa
     let ms = |d: Duration| d.as_secs_f64() * 1000.0;
     let (scan_ms, rebuild_ms) = (ms(m.scan), ms(m.rebuild));
     FrameParts { parse_ms, scan_ms, rest_ms: (total_ms - scan_ms - rebuild_ms).max(0.0), nothing_new: m.nothing_new }
+}
+
+/// D-083 / D-096: an update frame is charged at least `MIN_GATE_CHARGE` (a Verdict::Nothing frame
+/// such as `{"type":"update","data":[0,0],"seq":1}` measures a few µs), by the session and
+/// identity under either charge mode and by the process.
+pub(super) fn with_floor(mut parts: FrameParts) -> FrameParts {
+    parts.rest_ms = parts.rest_ms.max(MIN_GATE_CHARGE.as_secs_f64() * 1000.0);
+    parts
 }
 
 /// What main's apply did (step 6).
@@ -197,6 +207,7 @@ impl Actor {
         // D-068.3: the session and identity budgets are charged by `v2_charge`; the process
         // budget the whole frame, parse and scan included.
         let parts = frame_parts(parse_ms, ms, &measured);
+        let parts = with_floor(parts);
         #[cfg(test)]
         LAST_PARTS.lock().unwrap_or_else(|e| e.into_inner()).push((self.env.gen, parts, measured.rebuild));
         let Some(i) = self.idx(conn_id) else { return };
@@ -240,6 +251,8 @@ impl Actor {
         measured.nothing_new = matches!(verdict, Verdict::Nothing);
         let (update, claims, new_ds) = match verdict {
             Verdict::Invalid(reason) => {
+                // D-108.1: a refused frame is charged in full (its scan too), as one with nothing new.
+                measured.nothing_new = true;
                 tracing::warn!(
                     "Yjs: refused an update ({reason}) for {:?} in project {}; closing the socket",
                     self.env.file_path,
@@ -248,6 +261,8 @@ impl Actor {
                 return self.close(i, CLOSE_POLICY, reason);
             }
             Verdict::TooCostly => {
+                // D-108.1: charged in full, as above.
+                measured.nothing_new = true;
                 // D-074: an estimate refusal is a strike, as a kill is.
                 let c = &self.conns[i];
                 let strike = self.env.budgets.note_kill(&c.seq_key, &c.identity);
@@ -398,7 +413,7 @@ impl Actor {
             if !self.dirty && !self.disk_behind && self.inflight.is_none() {
                 self.lock_saved().record(&self.key, &key, n);
                 let msg = proto::saved_msg(&self.lineage, self.disk_hash.as_deref(), Some(n));
-                self.send(i, &Arc::from(msg));
+                self.send_ack(i, Arc::from(msg));
             }
         }
         if let Some(u) = integrated {
@@ -436,6 +451,24 @@ impl Actor {
             self.begin_unload(Ending::Reset);
         } else {
             self.close(i, CLOSE_TRY_AGAIN, proto::TOO_COSTLY);
+        }
+    }
+
+    /// C7's ack (D-096, X1) under S1/S2's rule, as `send_checked`: a socket with more than
+    /// `sync_buffer_bytes` queued is closed 1013 instead. Sent as `Out::Saved`, which the writer
+    /// coalesces: at most one waits, the latest seq.
+    fn send_ack(&mut self, i: usize, msg: Arc<str>) {
+        let c = &self.conns[i];
+        if c.closed {
+            return;
+        }
+        if c.queued.load(Ordering::SeqCst) as u64 > self.env.limits.sync_buffer_bytes {
+            return self.close(i, CLOSE_TRY_AGAIN, proto::SEND_BUFFER_FULL);
+        }
+        let n = msg.len();
+        c.queued.fetch_add(n, Ordering::SeqCst);
+        if c.out.send(Out::Saved(msg)).is_err() {
+            c.queued.fetch_sub(n, Ordering::SeqCst);
         }
     }
 

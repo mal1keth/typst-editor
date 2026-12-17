@@ -124,7 +124,8 @@ impl Sock {
         loop {
             match self.next().await {
                 Out::Close(c, r) => return Err((c, r)),
-                Out::Text(t) => {
+                // SWARM-PATCH(R3-C1): C7's ack is `Out::Saved` now (D-096), a text on the wire.
+                Out::Text(t) | Out::Saved(t) => {
                     let v: Value = serde_json::from_str(&t).unwrap();
                     if v["type"] == kind {
                         return Ok(v);
@@ -779,3 +780,5 @@ mod rf2_recovery;
 mod rf2_budget;
 // SWARM-PATCH(R3-B): registers the leaf's new test module.
 mod r3_save;
+// R3-C1: X1 (D-096) and D-108.1.
+mod r3_frames;
