@@ -1,1 +1,2 @@
 {"leaf": "H-2", "attempt": 1, "model": "sonnet", "status": "done", "wave": 1, "note": "33 tests in 3 files; bite: compile-arrival, in-flight limit, miss radius each fail"}
+{"leaf": "H-3b", "attempt": 1, "model": "sonnet", "status": "done", "wave": 2, "note": "18 frozen tests pass; type-check waits on H-3a textAt"}
