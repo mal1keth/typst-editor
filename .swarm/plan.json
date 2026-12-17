@@ -4512,8 +4512,7 @@
     "docs/phase-r-cutover.md",
     "docs/phase-r-parity-inventory.md",
     ".github/workflows/ci.yml (only a release-build parity step for I12a, if the plan's \u00a74 calls for it)",
-    "tests/parity/src/server.ts (only what the release-build run needs: picking the release binary)",
-    "tests/parity/test/ws/budget.test.ts (only to harden the 'fresh sockets' row's relay race, line ~340)"
+    "tests/parity/src/server.ts (only what the release-build run needs: picking the release binary)"
    ],
    "reads": [
     "rust-server/docs/ws-port-plan.md \u00a75.2 WS-14, \u00a74, \u00a78 (translation map, redesigns)",
@@ -4535,7 +4534,10 @@
     "D-070",
     "D-071 to D-080",
     "D-076 amended",
-    "D-081"
+    "D-081",
+    "D-082",
+    "D-083 to D-090",
+    "D-091"
    ],
    "depends_on": [
     "WS-12",
