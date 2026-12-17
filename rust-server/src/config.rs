@@ -81,6 +81,13 @@ pub struct Config {
     pub yjs_process_inflight_bytes: u64,
     pub yjs_awareness_burst_bytes: u64,
     pub yjs_awareness_refill_bytes: u64,
+    /// D-094 (amended for NAT): the per-client-IP reader connect bucket (`YJS_READER_IP_BURST`,
+    /// default 120; `YJS_READER_IP_REFILL_PER_S`, default 3) and the reader pool's share of the
+    /// process bucket in percent (`YJS_READER_POOL_PCT`, default 25, at most 100). Integers >= 1
+    /// (D-022/D-090). Feed `Limits::reader_*`.
+    pub yjs_reader_ip_burst: u64,
+    pub yjs_reader_ip_refill_per_s: u64,
+    pub yjs_reader_pool_pct: u64,
     /// Rust-only test hook (`YJS_TEST_LIMITS`): comma-separated `field=value` overrides of
     /// `ws::limits::Limits`, applied by `Limits::from_config`. Default "".
     pub yjs_test_limits: String,
@@ -145,7 +152,7 @@ pub fn parse_port_strict(raw: &str) -> Result<u16, ConfigError> {
 }
 
 /// Every variable `from_lookup` reads.
-const ENV_NAMES: [&str; 34] = [
+const ENV_NAMES: [&str; 37] = [
     "PORT", "NODE_ENV", "JWT_SECRET", "DATA_DIR", "BASE_URL", "CORS_ORIGIN", "GITHUB_CLIENT_ID",
     "GITHUB_CLIENT_SECRET", "GITHUB_OAUTH_URL", "GITHUB_API_URL", "WEB_DIST", "TEMPLATES_DIR",
     "TYPST_FONT_DIR", "TEMPLATE_OWNER_GITHUB_LOGIN", "TYPST_BIN", "GUEST_CLEANUP_FIRST_RUN_MS",
@@ -155,6 +162,7 @@ const ENV_NAMES: [&str; 34] = [
     "YJS_APPLY_DEADLINE_MS", "YJS_V2_CHARGE", "YJS_PROCESS_BUDGET_CORES", "YJS_TEST_LIMITS",
     "YJS_SOCKET_INFLIGHT_BYTES", "YJS_DOC_INFLIGHT_BYTES", "YJS_PROCESS_INFLIGHT_BYTES",
     "YJS_AWARENESS_BURST_BYTES", "YJS_AWARENESS_REFILL_BYTES",
+    "YJS_READER_IP_BURST", "YJS_READER_IP_REFILL_PER_S", "YJS_READER_POOL_PCT",
 ];
 
 /// `YJS_APPLY_WORKERS=0` (auto): min(2, cores - 1), at least 1 (D-058.4).
@@ -299,6 +307,9 @@ impl Config {
             yjs_process_inflight_bytes: int_pos("YJS_PROCESS_INFLIGHT_BYTES", 256 * 1024 * 1024),
             yjs_awareness_burst_bytes: int_pos("YJS_AWARENESS_BURST_BYTES", 8 * 1024 * 1024),
             yjs_awareness_refill_bytes: int_pos("YJS_AWARENESS_REFILL_BYTES", 64 * 1024),
+            yjs_reader_ip_burst: int_pos("YJS_READER_IP_BURST", 120),
+            yjs_reader_ip_refill_per_s: int_pos("YJS_READER_IP_REFILL_PER_S", 3),
+            yjs_reader_pool_pct: int_pos("YJS_READER_POOL_PCT", 25).min(100),
             yjs_test_limits: get("YJS_TEST_LIMITS").unwrap_or_default(),
         })
     }
@@ -493,6 +504,25 @@ mod tests {
                 assert_eq!(get(&cfg(&[(name, bad)]).unwrap()), defaults, "{name}={bad}");
             }
         }
+    }
+
+    // D-094 (amended): the reader gate's env vars: default, valid, and bad (0 included); the pool
+    // share is at most 100%.
+    #[test]
+    fn d094_reader_gate_env_default_valid_and_bad() {
+        let names = ["YJS_READER_IP_BURST", "YJS_READER_IP_REFILL_PER_S", "YJS_READER_POOL_PCT"];
+        let get = |c: &Config| [c.yjs_reader_ip_burst, c.yjs_reader_ip_refill_per_s, c.yjs_reader_pool_pct];
+        let defaults = [120, 3, 25];
+        assert_eq!(get(&cfg(&[]).unwrap()), defaults);
+        for (i, name) in names.iter().enumerate() {
+            let mut want = defaults;
+            want[i] = 40;
+            assert_eq!(get(&cfg(&[(name, " 40 ")]).unwrap()), want, "{name}");
+            for bad in ["", "0", "abc", "-5", "1.5", "2k", "99999999999999999999999"] {
+                assert_eq!(get(&cfg(&[(name, bad)]).unwrap()), defaults, "{name}={bad}");
+            }
+        }
+        assert_eq!(cfg(&[("YJS_READER_POOL_PCT", "250")]).unwrap().yjs_reader_pool_pct, 100);
     }
 
     // D-068, tunable on the VPS: each variable's default, a valid value and bad values.

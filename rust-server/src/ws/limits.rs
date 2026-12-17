@@ -99,6 +99,11 @@ pub struct Limits {
     pub awareness_burst_bytes: u64,
     /// Awareness bytes refilled per second.
     pub awareness_refill_bytes: u64,
+    /// D-094 (amended): reader connects per client IP in a burst, and refilled per second.
+    pub reader_ip_burst: u64,
+    pub reader_ip_refill_per_s: u64,
+    /// D-094: the reader pool's share of the process bucket's capacity and refill, in percent.
+    pub reader_pool_pct: u64,
     /// A socket that does not finish its close handshake within this is dropped.
     pub close_timeout: Duration,
     /// How long shutdown waits for the guard.
@@ -185,6 +190,9 @@ impl Limits {
                 "process_inflight_bytes" => self.process_inflight_bytes = n,
                 "awareness_burst_bytes" => self.awareness_burst_bytes = n,
                 "awareness_refill_bytes" => self.awareness_refill_bytes = n,
+                "reader_ip_burst" => self.reader_ip_burst = n,
+                "reader_ip_refill_per_s" => self.reader_ip_refill_per_s = n,
+                "reader_pool_pct" => self.reader_pool_pct = n.min(100),
                 "close_timeout" => self.close_timeout = ms,
                 "shutdown_guard_wait" => self.shutdown_guard_wait = ms,
                 "apply_workers" => set(&mut self.apply_workers, usize::try_from(n)),
@@ -262,6 +270,9 @@ impl Limits {
             process_inflight_bytes: config.yjs_process_inflight_bytes,
             awareness_burst_bytes: config.yjs_awareness_burst_bytes,
             awareness_refill_bytes: config.yjs_awareness_refill_bytes,
+            reader_ip_burst: config.yjs_reader_ip_burst,
+            reader_ip_refill_per_s: config.yjs_reader_ip_refill_per_s,
+            reader_pool_pct: config.yjs_reader_pool_pct,
             close_timeout: Duration::from_secs(30),
             shutdown_guard_wait: Duration::from_secs(1),
 

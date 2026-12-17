@@ -43,6 +43,7 @@ use super::types::{ConnInit, DocCmd, FramePermit, Out, Permission};
 use super::{canonical_path, Collab};
 use crate::http::cookies::get_cookie;
 use crate::security::paths::decode_path_tail;
+use crate::security::rate_limit::client_ip;
 use crate::state::AppState;
 
 /// `YJS_PROTOCOL_VERSION`: what `?v=` must be (H2).
@@ -70,6 +71,8 @@ pub(crate) struct Accepted {
     pub auth: WsAuth,
     /// `?session=` as sent (H6).
     pub session: Option<String>,
+    /// D-094: the client's IP (X-Real-IP, by D-022's `client_ip`), for the reader connect bucket.
+    pub client_ip: String,
 }
 
 /// Hands `text` to a socket's writer and counts its bytes as queued (S1, S2, S5). Nothing is
@@ -139,7 +142,8 @@ pub(crate) async fn prepare(state: &AppState, path: &str, query: Option<&str>, h
     match auth {
         Ok(Some(auth)) => {
             let file_path = canonical_path(&file_path);
-            Ok(Accepted { project_id, file_path, auth, session: query_param(query, "session") })
+            let client_ip = client_ip(headers, None);
+            Ok(Accepted { project_id, file_path, auth, session: query_param(query, "session"), client_ip })
         }
         Ok(None) => Err(unauthorized),
         Err(e) => {
@@ -168,7 +172,8 @@ struct Conn {
 }
 
 /// After the route's checks: the shutdown close (§2.7), the connect budget (PY:607-612; every
-/// permission, D-086.3), session keys (H6), `Collab::open` (O1-O4), then presence (ys:796-798).
+/// permission, D-086.3; readers through the reader gate, D-094), session keys (H6),
+/// `Collab::open` (O1-O4), then presence (ys:796-798).
 async fn connect(
     collab: &Collab,
     decision: Result<Accepted, Refusal>,
@@ -180,8 +185,14 @@ async fn connect(
     }
     let a = decision?;
     // D-086.3: every connect is gated, Read included; a read socket's identity is its own
-    // `read:` one, so a writer's cooldown never refuses it (Phase C's K3).
-    match collab.budgets().admit_connect(&a.auth.identity) {
+    // `read:` one, so a writer's cooldown never refuses it (Phase C's K3). D-094: a reader is
+    // gated per client IP and by the reader pool, never as a read link's class.
+    let admitted = if a.auth.permission == Permission::Read {
+        collab.budgets().admit_reader_connect(&a.auth.identity, &a.client_ip)
+    } else {
+        collab.budgets().admit_connect(&a.auth.identity)
+    };
+    match admitted {
         Ok(()) => {}
         Err(BudgetRefusal::SlowDown) => return Err((CLOSE_TRY_AGAIN, SLOW_DOWN)),
         Err(BudgetRefusal::Stop) => return Err((CLOSE_POLICY, SLOW_DOWN)),

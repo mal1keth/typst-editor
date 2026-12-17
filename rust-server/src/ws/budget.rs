@@ -10,6 +10,15 @@
 //! links are, with [MINTER_FACTOR] × the identity capacity and refill, and records their kills with a
 //! threshold of [MINTER_KILLS_FACTOR] × `kills_to_cooldown`; its debt or cooldown refuses all the
 //! minter's links. Spend records (N9, D-083.5) coalesce into [SPEND_SLOT_MS] slots per identity.
+//!
+//! D-097: at most `kills_to_cooldown` kills per link count toward its parent (X2), and spend is
+//! recorded and compared per [shed_key] (the parent for a write link), so the process bucket sheds
+//! a minter whose spend is spread over many links (X5). D-094 (X3, amended for NAT): `read:`
+//! identities never touch the process bucket or the spend records; their cost goes to a reader
+//! pool of `reader_pool_pct` % of the process bucket's capacity and refill, read from the live
+//! `Limits`. New reader connects ([Budgets::admit_reader_connect]) spend a per-client-IP bucket and
+//! are refused while the pool is empty or the process bucket is in debt. `read:link:<id>` has no
+//! cooldown and no debt gate: readers are never locked out as a link class.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -75,6 +84,11 @@ struct Params {
     /// D-078: the awareness relay's byte bucket per identity.
     awareness_burst: f64,
     awareness_refill: f64,
+    /// D-094: reader connects per client IP in a burst, and refilled per second.
+    reader_ip_burst: f64,
+    reader_ip_refill: f64,
+    /// D-094: the reader pool's share (0..=1) of the process bucket's capacity and refill.
+    reader_pool_share: f64,
 }
 
 impl Params {
@@ -96,6 +110,9 @@ impl Params {
             cooldown: ms(l.kill_cooldown),
             awareness_burst: l.awareness_burst_bytes as f64,
             awareness_refill: l.awareness_refill_bytes as f64,
+            reader_ip_burst: l.reader_ip_burst as f64,
+            reader_ip_refill: l.reader_ip_refill_per_s as f64,
+            reader_pool_share: l.reader_pool_pct.min(100) as f64 / 100.0,
         }
     }
 }
@@ -119,6 +136,9 @@ impl Default for Params {
             cooldown: 5.0 * 60_000.0,     // AB:46
             awareness_burst: 8_388_608.0, // D-078
             awareness_refill: 65_536.0,   // D-078
+            reader_ip_burst: 120.0,       // D-094 (amended)
+            reader_ip_refill: 3.0,        // D-094 (amended)
+            reader_pool_share: 0.25,      // D-094
         }
     }
 }
@@ -157,6 +177,22 @@ fn parent(id: &str) -> Option<String> {
     Some(format!("links:{minter}"))
 }
 
+/// D-097 (X5): the key spend is recorded and compared under: a write link's parent, so a minter's
+/// links are one spender; any other identity itself. (F3/D-106 indexes the same key.)
+fn shed_key(identity: &str) -> String {
+    parent(identity).unwrap_or_else(|| identity.to_string())
+}
+
+/// D-094: a read socket's identity (`read:user:<id>` or `read:link:<id>`).
+fn is_reader(identity: &str) -> bool {
+    identity.starts_with("read:")
+}
+
+/// D-094: an anonymous read link's identity, shared by all its viewers: never cooled or gated.
+fn is_read_link(identity: &str) -> bool {
+    identity.starts_with("read:link:")
+}
+
 #[derive(Debug)]
 struct State {
     p: Params,
@@ -172,6 +208,10 @@ struct State {
     cooldowns: HashMap<String, f64>,
     /// Each identity's awareness byte bucket (D-078).
     awareness: HashMap<String, Bucket>,
+    /// D-094: each client IP's reader connect bucket.
+    reader_ips: HashMap<String, Bucket>,
+    /// D-094: the readers' pool; its capacity and refill follow `process_*` × `reader_pool_share`.
+    reader_pool: ProcessBucket,
     last_sweep: f64,
 }
 
@@ -204,6 +244,7 @@ impl State {
         self.sessions.retain(|_, b| now - b.at <= idle);
         self.identities.retain(|_, b| now - b.at <= idle);
         self.awareness.retain(|_, b| now - b.at <= idle);
+        self.reader_ips.retain(|_, b| now - b.at <= idle);
         let keys: Vec<String> = self.spends.keys().cloned().collect();
         for k in keys {
             self.recent_spend(&k, now);
@@ -234,7 +275,7 @@ impl State {
     /// AB:137-141, coalesced (N9, D-083.5): a charge within `SPEND_SLOT_MS` of the newest slot's
     /// start adds to it, so an identity holds at most window / slot + 1 records.
     fn note_spend(&mut self, identity: &str, ms: f64, now: f64) {
-        let list = self.spends.entry(identity.to_string()).or_default();
+        let list = self.spends.entry(shed_key(identity)).or_default();
         match list.back_mut() {
             Some(slot) if now - slot.0 < SPEND_SLOT_MS => slot.1 += ms,
             _ => list.push_back((now, ms)),
@@ -256,22 +297,45 @@ impl State {
         list.iter().map(|(_, ms)| ms).sum()
     }
 
-    /// AB:159-167.
+    /// AB:159-167, comparing [shed_key]s (D-097, X5): a write link is shed as its minter.
     fn overloaded_for(&mut self, identity: &str, now: f64) -> bool {
         if self.process_level(now) >= 0.0 {
             return false;
         }
-        let mine = self.recent_spend(identity, now);
+        let key = shed_key(identity);
+        let mine = self.recent_spend(&key, now);
         if mine <= 0.0 {
             return false;
         }
-        let others: Vec<String> = self.spends.keys().filter(|k| k.as_str() != identity).cloned().collect();
+        let others: Vec<String> = self.spends.keys().filter(|k| **k != key).cloned().collect();
         for other in others {
             if self.recent_spend(&other, now) > mine {
                 return false;
             }
         }
         true
+    }
+
+    /// D-094: the reader pool's capacity and refill per second.
+    fn reader_pool_params(&self) -> (f64, f64) {
+        (self.p.process_capacity * self.p.reader_pool_share, self.p.process_refill * self.p.reader_pool_share)
+    }
+
+    /// D-094: charge the reader pool (never the process bucket).
+    fn charge_reader_pool(&mut self, ms: f64, now: f64) {
+        let (cap, refill) = self.reader_pool_params();
+        let at = self.reader_pool.at.unwrap_or(now);
+        self.reader_pool.level = cap.min(self.reader_pool.level + (now - at) * refill / 1000.0) - ms;
+        self.reader_pool.at = Some(now);
+    }
+
+    /// D-094: the reader pool's level after refilling.
+    fn reader_pool_level(&self, now: f64) -> f64 {
+        let (cap, refill) = self.reader_pool_params();
+        match self.reader_pool.at {
+            None => cap,
+            Some(at) => cap.min(self.reader_pool.level + (now - at) * refill / 1000.0),
+        }
     }
 
     /// AB:170-178.
@@ -351,6 +415,11 @@ impl State {
                 return Err(self.strike(sid, now));
             }
         }
+        // D-094: a read link's viewers share its identity, so it never refuses them (no debt gate,
+        // no cooldown, no spend); the reader gate is per IP and the reader pool.
+        if is_read_link(identity) {
+            return Ok(());
+        }
         if refilled(&self.identities, identity, p.identity_capacity, p.identity_refill, now) < 0.0
             || self.in_cooldown(identity, now)
             || self.overloaded_for(identity, now)
@@ -405,6 +474,8 @@ impl Budgets {
             kills: HashMap::new(),
             cooldowns: HashMap::new(),
             awareness: HashMap::new(),
+            reader_ips: HashMap::new(),
+            reader_pool: ProcessBucket { level: p.process_capacity * p.reader_pool_share, at: None },
             last_sweep: 0.0,
         };
         Budgets { state: Arc::new(Mutex::new(state)), clock }
@@ -427,6 +498,51 @@ impl Budgets {
     pub fn admit_connect(&self, identity: &str) -> Result<(), BudgetRefusal> {
         let now = (self.clock)();
         self.lock().in_debt(None, identity, now)
+    }
+
+    /// D-094 (amended for NAT): at a read socket's connect. Refused (1013) while the reader pool is
+    /// empty or the process bucket is in debt (readers are shed before writers), then by `ip`'s
+    /// reader connect bucket (burst `reader_ip_burst`, refilled `reader_ip_refill_per_s`; one token
+    /// per connect, spent only when admitted). A signed-in reader's `read:user:` identity keeps its
+    /// own debt gate; a read link's viewers have none.
+    pub fn admit_reader_connect(&self, identity: &str, ip: &str) -> Result<(), BudgetRefusal> {
+        let now = (self.clock)();
+        let mut st = self.lock();
+        st.sweep(now);
+        st.in_debt(None, identity, now)?;
+        if st.reader_pool_level(now) <= 0.0 || st.process_level(now) < 0.0 {
+            return Err(BudgetRefusal::SlowDown);
+        }
+        let (cap, refill) = (st.p.reader_ip_burst, st.p.reader_ip_refill);
+        let b = st
+            .reader_ips
+            .entry(ip.to_string())
+            .or_insert_with(|| Bucket { level: cap, at: now, strikes: Vec::new() });
+        b.level = cap.min(b.level + (now - b.at) * refill / 1000.0);
+        b.at = now;
+        if b.level < 1.0 {
+            return Err(BudgetRefusal::SlowDown);
+        }
+        b.level -= 1.0;
+        Ok(())
+    }
+
+    /// D-094: a reader's charge: its session, a `read:user:` identity's own bucket, and the reader
+    /// pool; never the process bucket or a spend record, so readers never shed a writer.
+    fn charge_reader(&self, sid: Option<&str>, identity: &str, ms: f64) -> Result<(), BudgetRefusal> {
+        let now = (self.clock)();
+        let mut st = self.lock();
+        st.sweep(now);
+        let p = st.p;
+        let s_over = sid.is_some_and(|sid| spend(&mut st.sessions, sid, p.session_capacity, p.session_refill, ms, now));
+        let i_over =
+            !is_read_link(identity) && spend(&mut st.identities, identity, p.identity_capacity, p.identity_refill, ms, now);
+        st.charge_reader_pool(ms, now);
+        match sid {
+            Some(sid) if s_over => Err(st.strike(sid, now)),
+            _ if i_over => Err(BudgetRefusal::SlowDown),
+            _ => Ok(()),
+        }
     }
 
     /// Before a writer frame is handled.
@@ -460,6 +576,9 @@ impl Budgets {
 
     /// Charge measured actor-thread milliseconds (AB:210-229 `chargeApplyTime`).
     pub fn charge(&self, sid: &str, identity: &str, ms: f64) -> Result<(), BudgetRefusal> {
+        if is_reader(identity) {
+            return self.charge_reader(Some(sid), identity, ms);
+        }
         self.charge_split(sid, identity, ms, ms)
     }
 
@@ -491,6 +610,11 @@ impl Budgets {
     /// Charge the milliseconds an actor spent rebuilding main after a lost mirror; no session is
     /// charged, only the identity (None: nobody). AB:198-204 `chargeRebuild`.
     pub fn charge_rebuild(&self, identity: Option<&str>, ms: f64) {
+        if let Some(reader) = identity.filter(|id| is_reader(id)) {
+            // D-094: a reader's connect sync goes to the reader pool.
+            let _ = self.charge_reader(None, reader, ms);
+            return;
+        }
         let now = (self.clock)();
         let mut st = self.lock();
         st.sweep(now);
@@ -504,13 +628,20 @@ impl Budgets {
     /// window charges the session and identity a full capacity each (SlowDown); the
     /// `kills_to_cooldown`-th starts the cooldown (Stop). D-086.2: the kill is recorded on the
     /// identity's parent too, whose cooldown starts at `MINTER_KILLS_FACTOR` × `kills_to_cooldown`;
-    /// Stop when either cooled down.
+    /// Stop when either cooled down. D-097 (X2): a link's kills count toward the parent only while
+    /// the link is below its own threshold and not cooling, so one link adds at most
+    /// `kills_to_cooldown` and the parent needs [MINTER_KILLS_FACTOR] distinct links. D-094: a read
+    /// link records no kills (it has no cooldown).
     pub fn note_kill(&self, sid: &str, identity: &str) -> BudgetRefusal {
         let now = (self.clock)();
         let mut st = self.lock();
         let k = st.p.kills_to_cooldown;
-        let own = st.record_kill(identity, k, now);
-        let minter = parent(identity).is_some_and(|parent| st.record_kill(&parent, k * MINTER_KILLS_FACTOR, now));
+        let kw = st.p.kill_window;
+        let before = st.kills.get(identity).map_or(0, |l| l.iter().filter(|t| now - **t < kw).count());
+        let counts_for_parent = before < k && !st.in_cooldown(identity, now);
+        let own = !is_read_link(identity) && st.record_kill(identity, k, now);
+        let minter = counts_for_parent
+            && parent(identity).is_some_and(|parent| st.record_kill(&parent, k * MINTER_KILLS_FACTOR, now));
         if own || minter {
             return BudgetRefusal::Stop;
         }
@@ -893,15 +1024,169 @@ mod tests {
             l.identity_capacity_ms = 10.0;
             l.identity_refill_ms = 0.0;
         });
+        // D-094 (replacing D-086.3's read-link cooldown): a read link records no kills and is never
+        // refused as a class.
         assert_eq!(b.note_kill("s", "read:link:l1"), BudgetRefusal::SlowDown);
-        assert_eq!(b.note_kill("s", "read:link:l1"), BudgetRefusal::Stop);
+        assert_eq!(b.note_kill("s", "read:link:l1"), BudgetRefusal::SlowDown);
+        assert!(!b.in_cooldown("read:link:l1"));
         assert_eq!(b.charge("s", "read:user:u", 20.0), Err(BudgetRefusal::SlowDown));
-        assert_eq!(b.admit_connect("read:link:l1"), Err(BudgetRefusal::SlowDown));
+        assert_eq!(b.admit_connect("read:link:l1"), Ok(()));
         assert_eq!(b.admit_connect("read:user:u"), Err(BudgetRefusal::SlowDown));
         for other in ["user:u", "read:link:l2", "links:m:l1", "links:m"] {
             assert_eq!(b.admit_connect(other), Ok(()), "{other}");
         }
         assert_eq!(b.sizes().1, 2, "no parent bucket was made");
+    }
+
+    // D-097 (X2): one link's kills count toward its parent at most `kills_to_cooldown` times, so 10
+    // estimate-refused frames on 10 documents at once (all admitted before the first kill lands)
+    // cool that link only; the parent still needs 4 distinct links.
+    #[test]
+    fn x2_one_link_cannot_cool_the_parent() {
+        let (_t, b) = make(|_| {});
+        for _ in 0..10 {
+            b.note_kill("s", "links:owner:lA");
+        }
+        assert!(b.in_cooldown("links:owner:lA"));
+        assert!(!b.in_cooldown("links:owner"), "one link never cools the parent");
+        assert_eq!(b.admit_connect("links:owner:lB"), Ok(()));
+        // Three more links at their threshold make 4 links × 2 = 8: the parent cools.
+        for l in ["lB", "lC"] {
+            b.note_kill("s", &format!("links:owner:{l}"));
+            b.note_kill("s", &format!("links:owner:{l}"));
+        }
+        assert!(!b.in_cooldown("links:owner"), "3 links × 2 = 6 < 8");
+        b.note_kill("s", "links:owner:lD");
+        b.note_kill("s", "links:owner:lD");
+        assert!(b.in_cooldown("links:owner"));
+        assert_eq!(b.admit_connect("links:owner:lE"), Err(BudgetRefusal::SlowDown));
+    }
+
+    // D-097 (X5): process shedding compares parents: spend spread over a minter's links is aggregated,
+    // so the minter is shed, not an honest typist who is merely the heaviest single identity.
+    #[test]
+    fn x5_shedding_compares_parents() {
+        let (_t, b) = make(|l| {
+            l.process_capacity_ms = 100.0;
+            l.process_refill_ms = 0.0;
+        });
+        b.charge_rebuild(Some("user:honest"), 40.0);
+        for l in ["l1", "l2", "l3", "l4", "l5"] {
+            b.charge_rebuild(Some(&format!("links:m:{l}")), 15.0);
+        }
+        // 115 ms spent of 100: the process is in debt. The minter spent 75 across its links.
+        assert!(!b.overloaded_for("user:honest"), "the honest typist is not the heaviest parent");
+        for l in ["l1", "l5", "l9"] {
+            assert!(b.overloaded_for(&format!("links:m:{l}")), "{l}: every link of the heaviest minter is shed");
+        }
+        assert_eq!(b.admit_connect("user:honest"), Ok(()));
+        assert_eq!(b.admit_connect("links:m:l2"), Err(BudgetRefusal::SlowDown));
+    }
+
+    // D-094 (X3): reader spend is charged to the reader pool, never to the process bucket that
+    // writers are shed by: readers cannot push the process into debt and shed a writer.
+    #[test]
+    fn x3_reader_spend_never_sheds_a_writer() {
+        let (_t, b) = make(|l| {
+            l.process_capacity_ms = 100.0;
+            l.process_refill_ms = 0.0;
+        });
+        b.charge_rebuild(Some("user:w"), 90.0);
+        b.charge_rebuild(Some("read:link:l1"), 20.0);
+        assert_eq!(b.charge("r", "read:link:l1", 5.0), Ok(()));
+        assert!(!b.overloaded_for("user:w"), "the readers' 25 ms never reached the process bucket");
+        assert_eq!(b.admit_connect("user:w"), Ok(()));
+    }
+
+    // D-094 (amended for NAT): a reader connect bucket per client IP, burst 120, refill 3/s by default.
+    #[test]
+    fn x3_reader_connects_per_ip_burst_and_refill() {
+        let (t, b) = make(|_| {});
+        for n in 0..120 {
+            assert_eq!(b.admit_reader_connect("read:link:l1", "1.1.1.1"), Ok(()), "connect {n}");
+        }
+        assert_eq!(b.admit_reader_connect("read:link:l1", "1.1.1.1"), Err(BudgetRefusal::SlowDown));
+        assert_eq!(b.admit_reader_connect("read:link:l1", "2.2.2.2"), Ok(()), "another IP");
+        assert_eq!(b.admit_connect("user:w"), Ok(()), "writers are not gated by readers' IPs");
+        advance(&t, 1_000);
+        for _ in 0..3 {
+            assert_eq!(b.admit_reader_connect("read:link:l9", "1.1.1.1"), Ok(()));
+        }
+        assert_eq!(b.admit_reader_connect("read:link:l9", "1.1.1.1"), Err(BudgetRefusal::SlowDown));
+        // 60 viewers behind one IP at once, then each reloading once a minute (1/s < 3/s): none refused.
+        let (t, b) = make(|_| {});
+        for n in 0..60 {
+            assert_eq!(b.admit_reader_connect("read:link:l1", "nat"), Ok(()), "open {n}");
+        }
+        for n in 0..600 {
+            advance(&t, 1_000);
+            assert_eq!(b.admit_reader_connect("read:link:l1", "nat"), Ok(()), "reload {n}");
+        }
+        // Idle IP buckets are swept.
+        advance(&t, 10 * 60_000 + 1);
+        assert_eq!(b.admit_reader_connect("read:link:l1", "other"), Ok(()));
+        assert_eq!(b.state.lock().unwrap().reader_ips.len(), 1);
+    }
+
+    // D-094: the reader pool is 25% of the process bucket's capacity and refill, read from Limits
+    // (PERF-1 changes the capacity; nothing here hard-codes it), and env-tunable.
+    #[test]
+    fn x3_reader_pool_follows_the_process_bucket() {
+        let l = base();
+        let p = Params::from_limits(&l);
+        assert_eq!(l.reader_pool_pct, 25);
+        assert_eq!((p.reader_ip_burst, p.reader_ip_refill), (120.0, 3.0));
+        let b = Budgets::new(&l);
+        let st = b.lock();
+        assert_eq!(st.reader_pool_params(), (l.process_capacity_ms * 0.25, l.process_refill_ms * 0.25));
+        drop(st);
+        let (_t, b) = make(|l| {
+            l.process_capacity_ms = 400.0;
+            l.process_refill_ms = 40.0;
+            l.reader_pool_pct = 50;
+        });
+        assert_eq!(b.lock().reader_pool_params(), (200.0, 20.0));
+    }
+
+    // D-094: an empty reader pool refuses NEW reader connects (1013) and refills; writers and the
+    // process bucket never see reader spend; a process bucket in debt refuses readers first.
+    #[test]
+    fn x3_reader_pool_sheds_readers_before_writers() {
+        let (t, b) = make(|l| {
+            l.process_capacity_ms = 1_000.0;
+            l.process_refill_ms = 100.0;
+        });
+        // Pool: 250 ms, 25 ms/s.
+        b.charge_rebuild(Some("read:link:l1"), 200.0);
+        assert_eq!(b.admit_reader_connect("read:link:l1", "a"), Ok(()));
+        b.charge_rebuild(Some("read:user:u"), 60.0);
+        for id in ["read:link:l1", "read:link:l2", "read:user:v"] {
+            assert_eq!(b.admit_reader_connect(id, "b"), Err(BudgetRefusal::SlowDown), "{id}");
+        }
+        assert_eq!(b.admit_connect("user:w"), Ok(()));
+        assert_eq!(b.charge("s", "user:w", 900.0), Ok(()), "the process bucket is whole");
+        advance(&t, 1_000);
+        assert_eq!(b.admit_reader_connect("read:link:l1", "b"), Ok(()), "refilled 25 ms to 15");
+        // The process bucket in debt (a writer's spend): readers are refused, the writer is shed only
+        // as the heaviest spender, and a writer who spent nothing connects.
+        assert_eq!(b.charge("s2", "user:w", 500.0), Ok(()));
+        assert!(b.overloaded_for("user:w"));
+        assert_eq!(b.admit_reader_connect("read:link:l1", "c"), Err(BudgetRefusal::SlowDown));
+        assert_eq!(b.admit_connect("user:other"), Ok(()));
+    }
+
+    // D-094: a signed-in reader keeps its own `read:user:` debt gate; a read link has none.
+    #[test]
+    fn x3_read_user_keeps_its_gate_read_link_has_none() {
+        let (_t, b) = make(|l| {
+            l.identity_capacity_ms = 10.0;
+            l.identity_refill_ms = 0.0;
+        });
+        assert_eq!(b.charge("s1", "read:user:u", 20.0), Err(BudgetRefusal::SlowDown));
+        assert_eq!(b.charge("s2", "read:link:l1", 20.0), Ok(()));
+        assert_eq!(b.admit_reader_connect("read:user:u", "a"), Err(BudgetRefusal::SlowDown));
+        assert_eq!(b.admit_reader_connect("read:link:l1", "a"), Ok(()));
+        assert_eq!(b.admit_frame("s3", "read:link:l1"), Ok(()));
     }
 
     // RF-01 (D-078.2): the awareness byte bucket.

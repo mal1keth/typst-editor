@@ -37,6 +37,8 @@ export interface ConnectOptions {
    * `/ws/yjs/<projectId>/<encodeURIComponent(file)>`.
    */
   path?: string;
+  /** Sent as `X-Real-IP` (the server's client IP). SWARM-PATCH(R3-C2): the D-094 per-IP reader rows need it. */
+  realIp?: string;
 }
 
 export interface CloseInfo {
@@ -86,7 +88,9 @@ export function connect(
   if (opts.token !== undefined) query.push(`token=${encodeURIComponent(opts.token)}`);
   const path = opts.path ?? `/ws/yjs/${projectId}/${encodeURIComponent(file)}`;
   const url = `${server.wsBase}${path}${query.length > 0 ? `?${query.join("&")}` : ""}`;
-  const ws = new WebSocket(url, { headers: opts.cookie === undefined ? {} : { Cookie: opts.cookie } });
+  const headers: Record<string, string> = opts.cookie === undefined ? {} : { Cookie: opts.cookie };
+  if (opts.realIp !== undefined) headers["X-Real-IP"] = opts.realIp;
+  const ws = new WebSocket(url, { headers });
 
   const messages: ServerMsg[] = [];
   const waiting = new Set<() => void>();

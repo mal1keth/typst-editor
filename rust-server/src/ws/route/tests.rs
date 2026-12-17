@@ -604,3 +604,4 @@ mod rf2_socket;
 mod rf2_pool;
 mod rf2_access;
 mod rf2_presence;
+mod r3_readers;

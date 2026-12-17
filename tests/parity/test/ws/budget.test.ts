@@ -492,3 +492,103 @@ describe.skipIf(TARGET !== "rust")("v2 whole-state frames (D-068.3)", () => {
     expect(await resend(2_000)).toEqual({ code: 1008, reason: SLOW_DOWN });
   }, 180_000);
 });
+
+// D-094 as amended for NAT (R3-C2, X3): readers are never locked out as a link class. Each reader connect spends a
+// per-client-IP bucket (X-Real-IP; burst 120, refill 3/s) and its sync is charged to a reader pool of 25% of the process
+// bucket, shed before writers. The "minute" between reloads is compressed 4× (15 s); the refills are scaled by the same
+// 4× (YJS_READER_IP_REFILL_PER_S 3 -> 12; the process refill, and so the pool's, at 2 cores 1,400 -> 5,600 ms/s), so
+// every ratio of load to refill is the real one. None of these rows needs a release build or HEAVY_EXCLUSIVE.
+const MINUTE = 15_000;
+const COMPRESSED = {
+  env: { YJS_PROCESS_BUDGET_CORES: "2", YJS_READER_IP_REFILL_PER_S: "12" },
+  limits: ["process_refill_ms=5600"],
+};
+const lecture = "Lecture notes. ".repeat(1_500);
+
+/** A viewer of `link` from `ip`: its socket, and its close if it was refused before any sync (else null). */
+async function viewer(w: World, projectId: string, link: string, name: string, ip: string) {
+  const c = connect(w.server, projectId, FILE, { shareToken: link, session: `view-${name}-0123456789`, realIp: ip });
+  conns.push(c);
+  return { c, refused: await closedBeforeSync(c) };
+}
+
+/** Every viewer reloads once, spread evenly over one (compressed) minute; the refusals. */
+async function reloadRound(w: World, projectId: string, link: string, open: WsConn[], ips: string[], round: number) {
+  const refused: (CloseInfo | null)[] = [];
+  const gap = MINUTE / open.length;
+  for (let i = 0; i < open.length; i++) {
+    const started = Date.now();
+    open[i].terminate();
+    const v = await viewer(w, projectId, link, `${round}-${i}`, ips[i]);
+    open[i] = v.c;
+    refused.push(v.refused);
+    await sleep(Math.max(0, gap - (Date.now() - started)));
+  }
+  return refused.filter((r) => r !== null);
+}
+
+/** The teacher types a character every `every` ms until `stop()`; resolves to the edits sent, all of them saved. */
+async function teacherTypes(w: World, projectId: string, every: number, stop: () => boolean): Promise<number> {
+  const teacher = open(w, projectId, "tab-teacher-0123456789");
+  const tab = syncDoc(await teacher.next("sync", { ms: 20_000 }));
+  let seq = 0;
+  while (!stop()) {
+    send(teacher, type(tab, "x"), ++seq);
+    await sleep(every);
+  }
+  await until(() => savedUpTo(teacher, seq), "every teacher edit saved", 20_000);
+  expect(isOpen(teacher)).toBe(true);
+  return seq;
+}
+
+describe.skipIf(TARGET === "node")("readers are never locked out as a link class (D-094 amended, X3)", () => {
+  it("(a) 200 viewers of one read link from distinct IPs, each reloading about once a minute: none refused", async () => {
+    const w = await boot(COMPRESSED.limits, COMPRESSED.env);
+    const projectId = project(w, lecture);
+    const link = createShareLink(w.db, projectId, w.ownerId, { permission: "read" });
+    let done = false;
+    const typing = teacherTypes(w, projectId, 500, () => done);
+    const ips = Array.from({ length: 200 }, (_, i) => `10.20.${i >> 8}.${i & 255}`);
+    const first = await Promise.all(ips.map((ip, i) => viewer(w, projectId, link, `0-${i}`, ip)));
+    expect(first.filter((v) => v.refused !== null)).toEqual([]);
+    const open = first.map((v) => v.c);
+    for (const round of [1, 2]) expect(await reloadRound(w, projectId, link, open, ips, round)).toEqual([]);
+    done = true;
+    console.log(`(a) 200 viewers x 3 connects, none refused; the teacher's ${await typing} edits all saved`);
+  }, 180_000);
+
+  it("(b) 60 viewers behind ONE IP open at once, then each reloads about once a minute: none refused", async () => {
+    const w = await boot(COMPRESSED.limits, COMPRESSED.env);
+    const projectId = project(w, lecture);
+    const link = createShareLink(w.db, projectId, w.ownerId, { permission: "read" });
+    const ips = Array.from({ length: 60 }, () => "203.0.113.7");
+    const first = await Promise.all(ips.map((ip, i) => viewer(w, projectId, link, `0-${i}`, ip)));
+    expect(first.filter((v) => v.refused !== null)).toEqual([]);
+    const open = first.map((v) => v.c);
+    for (const round of [1, 2]) expect(await reloadRound(w, projectId, link, open, ips, round)).toEqual([]);
+  }, 180_000);
+
+  it("(c) a single-IP connect loop on a read link is refused and does not starve writers", async () => {
+    const w = await boot([]);
+    const projectId = project(w);
+    const link = createShareLink(w.db, projectId, w.ownerId, { permission: "read" });
+    let done = false;
+    // The writer edits every 100 ms throughout, which also invalidates the cached sync each loop connect re-encodes.
+    const typing = teacherTypes(w, projectId, 100, () => done);
+    let refused = 0;
+    let served = 0;
+    for (let i = 0; i < 400 && refused < 20; i++) {
+      const v = await viewer(w, projectId, link, `loop-${i}`, "198.51.100.9");
+      if (v.refused === null) served++;
+      else {
+        expect(v.refused).toEqual(SLOW_CLOSE);
+        refused++;
+      }
+      v.c.terminate();
+    }
+    done = true;
+    const edits = await typing;
+    console.log(`(c) the loop was served ${served} times and refused ${refused}; the writer's ${edits} edits all saved`);
+    expect(refused).toBe(20);
+  }, 180_000);
+});
