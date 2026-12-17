@@ -101,8 +101,11 @@ fn apply(doc: &Doc, bytes: &[u8]) -> Res<(f64, bool)> {
     let mut txn = doc.transact_mut();
     let update = Update::decode_v1(bytes).map_err(|e| format!("decode: {e}"))?;
     txn.apply_update(update).map_err(|e| format!("apply: {e}"))?;
-    let elapsed = ms(t);
     let pending = txn.store().pending_update().is_some() || txn.store().pending_ds().is_some();
+    // Commit inside the timed region: yrs does GC and struct merging on commit, which Yjs does
+    // inside applyUpdate (its transaction cleanup).
+    drop(txn);
+    let elapsed = ms(t);
     Ok((elapsed, pending))
 }
 
