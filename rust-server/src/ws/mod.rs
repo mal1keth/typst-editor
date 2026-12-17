@@ -47,7 +47,7 @@ use crate::thumbnails::Thumbnails;
 use self::budget::Budgets;
 use self::ceilings::{MemoryLedger, WaitingBytes};
 use self::limits::Limits;
-use self::presence::Presence;
+use self::presence::{Presence, PresenceOptions};
 use self::protocol::{CANNOT_OPEN, CLOSE_POLICY, CLOSE_TRY_AGAIN, FILE_NOT_FOUND, NOT_A_FILE, SERVER_BUSY};
 use self::sessions::SavedSeqs;
 use self::types::{AttachReply, ConnInit, DocCmd, Permission};
@@ -165,9 +165,9 @@ fn is_shared_identity(identity: &str) -> bool {
 }
 
 /// D-116: the most distinct documents `shed` may hold: its class cap, at most a fair share.
-fn key_doc_cap(shed: &str) -> usize {
-    let class = if is_shared_identity(shed) { MAX_DOCS_PER_SHARED_IDENTITY } else { MAX_DOCS_PER_IDENTITY };
-    class.min(MAX_LIVE_DOCS / DOC_FAIR_SHARE_DIV)
+fn key_doc_cap(shed: &str, l: &Limits) -> usize {
+    let class = if is_shared_identity(shed) { l.max_docs_per_shared_identity } else { l.max_docs_per_identity };
+    class.min(l.max_live_docs / l.doc_fair_share_div.max(1))
 }
 
 /// One key's hold on one document (D-116 G2): its attached sockets; whether it created the
@@ -407,11 +407,18 @@ impl Collab {
     /// A Collab whose documents are served by actors that `spawn` starts.
     pub(crate) fn with_spawner(deps: CollabDeps, spawn: SpawnActor) -> Collab {
         let limits = Limits::from_config(&deps.config);
+        let budgets = Budgets::new(&limits);
+        let transport = Arc::new(transport::Shared::with_limits(&limits));
         let inner = Inner {
-            budgets: Budgets::new(&limits),
+            budgets: budgets.clone(),
             ledger: MemoryLedger::with_inflight(limits.memory_budget_bytes, limits.process_inflight_bytes),
             saved_seqs: Arc::new(Mutex::new(SavedSeqs::new(limits.saved_seq_docs))),
-            presence: Presence::with_limit(limits.sync_buffer_bytes),
+            presence: Presence::with_options(PresenceOptions {
+                limit: limits.sync_buffer_bytes,
+                coalesce_above: limits.presence_coalesce_above,
+                flush_every: limits.presence_flush_every,
+                budgets: Some(budgets.clone()),
+            }),
             registry: Mutex::new(HashMap::new()),
             key_docs: Mutex::new(HashMap::new()),
             resets: Mutex::new(HashMap::new()),
@@ -421,7 +428,7 @@ impl Collab {
             limits,
             deps,
             spawn,
-            transport: Arc::new(transport::Shared::new()),
+            transport,
         };
         Collab { inner: Arc::new(inner) }
     }
@@ -531,7 +538,7 @@ impl Collab {
             inflight_cap: cap,
             slot: DocSlot { inner: Arc::downgrade(&self.inner), shed: shed.clone(), key: key.to_owned(), gen },
         };
-        let key_cap = key_doc_cap(&shed);
+        let key_cap = key_doc_cap(&shed, &self.inner.limits);
         let too_many = |need: usize, missing: bool| Refusal { close: (CLOSE_TRY_AGAIN, TOO_MANY_DOCS), room: Room::Own { missing, need } };
         let (doc, rx, gen) = {
             let mut registry = lock(&self.inner.registry);
@@ -555,16 +562,18 @@ impl Collab {
             let missing_held = mine.map_or(0, |m| m.iter().filter(|(k, d)| d.missing && *k != key).count());
             let others_total = registry.iter().filter(|(k, e)| k.as_str() != key && !e.tx.is_closed()).count();
             let reader = conn.permission == Permission::Read;
-            let missing_cap = if reader { READER_MISSING_DOCS } else { WRITER_MISSING_DOCS };
-            let headroom = (MAX_LIVE_DOCS * DOC_HEADROOM_PCT).div_ceil(100);
+            let l = &self.inner.limits;
+            let missing_cap = if reader { l.reader_missing_docs } else { l.writer_missing_docs };
+            let max_live = l.max_live_docs;
+            let headroom = (max_live * l.doc_headroom_pct).div_ceil(100);
             let refusal = if missing && missing_held >= missing_cap {
                 let close = if reader { (CLOSE_POLICY, FILE_NOT_FOUND) } else { (CLOSE_TRY_AGAIN, TOO_MANY_DOCS) };
                 Some(Refusal { close, room: Room::Own { missing: true, need: missing_held + 1 - missing_cap } })
             } else if others >= key_cap {
                 Some(too_many(others + 1 - key_cap, false))
-            } else if others_total >= MAX_LIVE_DOCS {
-                Some(Refusal { close: (CLOSE_TRY_AGAIN, SERVER_BUSY), room: Room::Any { need: others_total + 1 - MAX_LIVE_DOCS } })
-            } else if others_total >= headroom && others >= DOC_LIGHT_USER_DOCS {
+            } else if others_total >= max_live {
+                Some(Refusal { close: (CLOSE_TRY_AGAIN, SERVER_BUSY), room: Room::Any { need: others_total + 1 - max_live } })
+            } else if others_total >= headroom && others >= l.doc_light_user_docs {
                 // Headroom: near the process cap only light keys open new documents.
                 Some(Refusal { close: (CLOSE_TRY_AGAIN, SERVER_BUSY), room: Room::Any { need: others_total + 1 - headroom } })
             } else {
@@ -590,7 +599,7 @@ impl Collab {
                 inflight,
                 project_id: project_id.to_owned(),
                 file_path: file_path.to_owned(),
-                _overhead: self.inner.ledger.note_doc_overhead(DOC_OVERHEAD_BYTES),
+                _overhead: self.inner.ledger.note_doc_overhead(l.doc_overhead_bytes),
                 creator: shed.clone(),
                 missing,
                 sockets: 1,

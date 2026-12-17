@@ -13,7 +13,7 @@ use crate::ws::ceilings::{MemoryLedger, WaitingBytes};
 /// The close code of a cap refusal (try again later).
 const CLOSE_TRY_AGAIN: u16 = 1013;
 
-/// D-104 `YJS_MAX_SOCKETS_PER_IP`.
+/// D-104 `YJS_MAX_SOCKETS_PER_IP` (the default; `Limits::max_sockets_per_ip` is what applies).
 pub(crate) const MAX_SOCKETS_PER_IP: usize = 256;
 /// D-104 `YJS_MAX_SOCKETS_PER_IDENTITY`.
 pub(crate) const MAX_SOCKETS_PER_IDENTITY: usize = 64;
@@ -42,8 +42,29 @@ fn release(map: &mut HashMap<String, usize>, key: &str) {
     }
 }
 
+/// The numbers a `SocketCaps` enforces (`Limits`' `max_sockets_*` and `socket_overhead_bytes`).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct CapLimits {
+    pub per_ip: usize,
+    pub per_identity: usize,
+    pub per_project: usize,
+    pub overhead_bytes: u64,
+}
+
+impl Default for CapLimits {
+    fn default() -> CapLimits {
+        CapLimits {
+            per_ip: MAX_SOCKETS_PER_IP,
+            per_identity: MAX_SOCKETS_PER_IDENTITY,
+            per_project: MAX_SOCKETS_PER_PROJECT,
+            overhead_bytes: SOCKET_OVERHEAD_BYTES,
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 struct Inner {
+    limits: CapLimits,
     counts: Mutex<Counts>,
     /// Where each socket's charge goes (`attach_ledger`; none in unit tests that leave it out).
     ledger: OnceLock<MemoryLedger>,
@@ -88,8 +109,13 @@ impl Drop for SocketSlot {
 }
 
 impl SocketCaps {
+    #[cfg(test)]
     pub(crate) fn new() -> SocketCaps {
         SocketCaps::default()
+    }
+
+    pub(crate) fn with_limits(limits: CapLimits) -> SocketCaps {
+        SocketCaps { inner: Arc::new(Inner { limits, ..Inner::default() }) }
     }
 
     /// Charges every socket to `ledger` from now on (the process's ledger; the first one stays).
@@ -101,13 +127,13 @@ impl SocketCaps {
     /// identity (`links:…`, `read:link:…`), exempt from the per-identity cap.
     pub fn admit(&self, ip: &str, identity: &str, shared: bool, project: &str) -> Result<SocketSlot, Refusal> {
         let mut c = self.inner.counts();
-        if c.ips.get(ip).copied().unwrap_or(0) >= MAX_SOCKETS_PER_IP {
+        if c.ips.get(ip).copied().unwrap_or(0) >= self.inner.limits.per_ip {
             return Err((CLOSE_TRY_AGAIN, IP_REASON));
         }
-        if !shared && c.identities.get(identity).copied().unwrap_or(0) >= MAX_SOCKETS_PER_IDENTITY {
+        if !shared && c.identities.get(identity).copied().unwrap_or(0) >= self.inner.limits.per_identity {
             return Err((CLOSE_TRY_AGAIN, IDENTITY_REASON));
         }
-        if shared && c.projects.get(project).copied().unwrap_or(0) >= MAX_SOCKETS_PER_PROJECT {
+        if shared && c.projects.get(project).copied().unwrap_or(0) >= self.inner.limits.per_project {
             return Err((CLOSE_TRY_AGAIN, PROJECT_REASON));
         }
         *c.ips.entry(ip.to_string()).or_insert(0) += 1;
@@ -123,7 +149,7 @@ impl SocketCaps {
             ip: ip.to_string(),
             identity: (!shared).then(|| identity.to_string()),
             project: shared.then(|| project.to_string()),
-            _charge: self.inner.ledger.get().map(|l| l.note_doc_overhead(SOCKET_OVERHEAD_BYTES)),
+            _charge: self.inner.ledger.get().map(|l| l.note_doc_overhead(self.inner.limits.overhead_bytes)),
         })
     }
 }

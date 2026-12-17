@@ -176,10 +176,13 @@ enum HistoryJob {
     Restore(Option<RecordEdit>, RecordEdit),
 }
 
-/// D-108.2: at most this many jobs wait per document; a full queue merges new saves.
+/// D-108.2: at most this many jobs wait per document; a full queue merges new saves. The default of
+/// `Limits::history_queue_max` (`YJS_HISTORY_QUEUE_MAX`).
 pub const HISTORY_QUEUE_MAX: usize = 64;
 
 struct HistoryShared {
+    /// `Limits::history_queue_max`.
+    max: usize,
     jobs: Mutex<VecDeque<HistoryJob>>,
     wake: Notify,
     closed: AtomicBool,
@@ -236,7 +239,13 @@ async fn record(db: &Db, handle: &Handle, budgets: &Budgets, edit: RecordEdit, w
 
 impl HistoryQueue {
     pub fn new(db: Db, handle: Handle, budgets: Budgets) -> HistoryQueue {
+        HistoryQueue::with_max(db, handle, budgets, HISTORY_QUEUE_MAX)
+    }
+
+    /// A queue holding at most `max` jobs (`YJS_HISTORY_QUEUE_MAX`).
+    pub fn with_max(db: Db, handle: Handle, budgets: Budgets, max: usize) -> HistoryQueue {
         let shared = Arc::new(HistoryShared {
+            max: max.max(1),
             jobs: Mutex::new(VecDeque::new()),
             wake: Notify::new(),
             closed: AtomicBool::new(false),
@@ -283,7 +292,7 @@ impl HistoryQueue {
     pub fn save(&self, edit: RecordEdit) {
         {
             let mut jobs = self.shared.jobs.lock().unwrap();
-            if jobs.len() >= HISTORY_QUEUE_MAX {
+            if jobs.len() >= self.shared.max {
                 if let Some(HistoryJob::Save(last)) = jobs.back_mut() {
                     merge_saves(last, edit);
                     return;

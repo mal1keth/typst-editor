@@ -231,7 +231,7 @@ async fn create_share(
             )?)
         })
         .await?;
-    if active >= i64::from(SHARE_LINK_MAX_ACTIVE) {
+    if active >= i64::from(state.config.share_link_max_active) {
         return Err(AppError::json(
             StatusCode::TOO_MANY_REQUESTS,
             "Too many active share links. Revoke some first.",

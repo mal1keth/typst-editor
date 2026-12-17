@@ -5,7 +5,8 @@ use std::time::Duration;
 
 use crate::ws::ceilings::MemoryLedger;
 
-/// A fall of this much from the peak (since the last trim) triggers a trim. (L0 wires an env var.)
+/// A fall of this much from the peak (since the last trim) triggers a trim; the default of
+/// `Config::yjs_trim_release_bytes` (`YJS_TRIM_RELEASE_BYTES`).
 pub const TRIM_RELEASE_BYTES: u64 = 64 * 1024 * 1024;
 /// How often the ledger is read.
 pub const CHECK_INTERVAL: Duration = Duration::from_secs(10);
@@ -45,12 +46,12 @@ pub fn trim_now() {
 }
 
 /// Starts the 10 s check on the current runtime. Never trims off Linux, so no task is started there.
-pub fn spawn(ledger: MemoryLedger) {
+pub fn spawn(ledger: MemoryLedger, release_bytes: u64) {
     if !cfg!(target_os = "linux") {
         return;
     }
     tokio::spawn(async move {
-        let mut trimmer = Trimmer::default();
+        let mut trimmer = Trimmer { peak: 0, threshold: release_bytes };
         let mut tick = tokio::time::interval(CHECK_INTERVAL);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {

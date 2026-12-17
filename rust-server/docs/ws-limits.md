@@ -605,3 +605,70 @@ shapes near a limit go to LARGE.
 core-second per second per core beyond the refill drains it in 2 s (`d093_overload_is_detected_within_about_2_s_of_saturation`;
 10 s with the old 10,000). Shedding picks the identity with the most own time (D-093.1) in the last 10 s.
 
+
+## Every operator-facing environment variable (L0)
+
+One table. All are read once at start-up (D-022). Unless the row says otherwise, a value is all ASCII
+digits after trimming and an integer >= 1; anything else (empty, 0, a sign, a fraction, a suffix, too big)
+warns in the log and keeps the default, as D-090 does. Every default is the number the code had before L0.
+Variables marked "Limits" can also be overridden by field name in the Rust-only test hook `YJS_TEST_LIMITS`
+(`field=value`, comma separated; durations in ms): the field is the name in the third column. The
+Limits-backed ones are the `Limits` fields; `Config` holds the rest.
+
+| Variable | Default | Unit | Decision | Raising / lowering it |
+|---|---|---|---|---|
+| `TRUSTED_PROXIES` | `127.0.0.1,::1` | comma-separated IPs and CIDRs | D-121.5 | Peers whose `X-Real-IP` is believed as the client IP (rate limits, socket caps, the reader gate). Set it to the reverse proxy's address, or every client behind it shares the proxy's IP. A bad entry stops start-up. |
+| `MALLOC_ARENA_MAX` | `2` in docker-compose.yml | arenas | D-123 | Read by glibc, not by the server. Fewer arenas return freed memory to the OS sooner (lower RSS after large frames); more arenas reduce allocator lock contention. |
+| `YJS_MEMORY_BUDGET_MB` | 1536 | MiB | D-058.4, D-068.2 | The live documents' memory ledger. Raise it only with the machine's RAM; lower it to shed and compact earlier. |
+| `YJS_PROCESS_BUDGET_CORES` | the machine's cores | cores (>= 1) | D-070 | Multiplies the process time bucket (2,000 ms capacity and 700 ms/s refill per core). Set it to the cores the container really gets. |
+| `YJS_APPLY_WORKERS` | 0 = auto, min(2, cores - 1) | processes | D-058.4 | Small apply-process slots. More run more frames in parallel and use more memory. 0 is valid (auto). |
+| `YJS_APPLY_DEADLINE_MS` | 600 | ms | D-082.1 | A frame's apply is killed past this. Lower tightens the attack bound; raise only if honest large documents are killed. 0 is valid as before L0. |
+| `YJS_LARGE_FRAME_MS` | 25 | ms of predicted apply | D-093.2 | A frame predicted over this is applied in the LARGE process. Lower sends more frames to LARGE. |
+| `YJS_V2_CHARGE` | `reduced` | `reduced` or `full` | D-068.3 | `full` charges session and identity budgets the whole frame (stricter). Anything else warns and keeps `reduced`. |
+| `YJS_RESTORE_WINDOW_MS` | 10000 | ms | D-055 | The window over which restores are counted (5 restores close the socket 1013). 0 is valid. |
+| `YJS_SYNC_BUFFER_BYTES` | 8388608 | bytes | D-055 | Queued bytes past which a socket is closed 1013. Raise for slow clients with large documents. 0 is valid. |
+| `YJS_SAVE_DEBOUNCE_MS` | 5000 | ms | D-055 | Delay between the last edit and the save to disk. |
+| `YJS_GC_MS` | 60000 | ms | D-055 | Interval of the document garbage collection. |
+| `YJS_SOCKET_INFLIGHT_BYTES` | 16 MiB | bytes | D-080, D-090 | Frame bytes queued or in process per socket (Limits `socket_inflight_bytes`). Lower: a socket's sender waits sooner. |
+| `YJS_DOC_INFLIGHT_BYTES` | 32 MiB | bytes | D-080, D-090 | The same per document (`doc_inflight_bytes`). |
+| `YJS_PROCESS_INFLIGHT_BYTES` | 256 MiB | bytes | D-080, D-090, D-117.2 | The same per process (`process_inflight_bytes`), capped at the memory budget / `YJS_INFLIGHT_LEDGER_WEIGHT`. |
+| `YJS_INFLIGHT_LEDGER_WEIGHT` | 8 | times | D-117.1 | A frame in flight counts this many times its bytes in the memory ledger (`inflight_ledger_weight`; parse, scan, reduce and estimate hold about 7x its text). Raise for a safer ledger, lower to admit more frames. |
+| `YJS_AWARENESS_BURST_BYTES` | 8 MiB | bytes | D-080, D-090 | Awareness bytes a socket may send in a burst (`awareness_burst_bytes`). |
+| `YJS_AWARENESS_REFILL_BYTES` | 65536 | bytes per second | D-080, D-090 | Awareness bytes refilled per second (`awareness_refill_bytes`). |
+| `YJS_READER_IP_BURST` | 120 | connects | D-094 | Reader connects per client IP in a burst (`reader_ip_burst`). Raise for many viewers behind one NAT. |
+| `YJS_READER_IP_REFILL_PER_S` | 3 | connects per second | D-094 | Refill of that bucket (`reader_ip_refill_per_s`). |
+| `YJS_READER_POOL_PCT` | 25, at most 100 | percent | D-094 | The reader pool's share of the process bucket (`reader_pool_pct`); a larger value is cut to 100. |
+| `YJS_READER_MAX_MESSAGE_BYTES` | 262144 | bytes | D-101 | A read-only socket's max message and frame (`reader_max_message_bytes`); oversize closes 1009. Keep it above the web client's reader frames (70 KiB in the shared parity row). Writers keep 8 MiB. |
+| `YJS_WS_READ_BUFFER_BYTES` | 16384 | bytes | D-102 | tungstenite's per-socket read buffer (`ws_read_buffer_bytes`). Lower saves memory per socket; raise for fewer reads. |
+| `YJS_WS_FRAGMENT_BYTES` | 32768 | bytes | D-102 | Messages over this go out as fragments (`ws_fragment_bytes`); a socket holds one fragment beyond the shared message. The connect-sync queue accounting (`Out::sync_queued_bytes`) still uses 32 KiB. |
+| `YJS_SOCKET_OVERHEAD_BYTES` | 49152 | bytes | D-102 | Each socket's ledger charge (`socket_overhead_bytes`). |
+| `YJS_PARTIAL_FREE_BYTES` | 65536 | bytes | D-101 | Partial-frame bytes a socket holds without drawing from the partial budgets (`partial_free_bytes`). |
+| `YJS_PARTIAL_BUDGET_BYTES` | 256 MiB | bytes | D-101 | The process budget of partial bytes above the free ones (`partial_budget_bytes`); full means TCP backpressure, never failure. |
+| `YJS_PARTIAL_IP_BYTES` | 16 MiB | bytes | D-121.2c (D-101 said 64 MiB) | One client IP's share of that budget (`partial_ip_bytes`). |
+| `YJS_STALL_MIN_BYTES` | 16384 | bytes | D-101, D-102 | While a message is partial (read) or output is pending (write), at least this many bytes must move per stall window (`stall_min_bytes`), or the connection is dropped without a close frame. One value for both directions. |
+| `YJS_STALL_MS` | 30000 | ms | D-101, D-102 | The stall window (`stall_window`), for both directions. |
+| `YJS_PARTIAL_MAX_MS` | 120000 | ms | D-121.2a | An unfinished message's lifetime from its first byte (`partial_max_lifetime`). |
+| `YJS_PARTIAL_EVICT_AGE_MS` | 2000 | ms | D-121.2b | An unfinished message at least this old may be evicted to satisfy another draw (`partial_evict_age`). |
+| `YJS_MAX_SOCKETS_PER_IP` | 256 | sockets | D-104 | Per client IP, refused 1013 (`max_sockets_per_ip`). |
+| `YJS_MAX_SOCKETS_PER_IDENTITY` | 64 | sockets | D-104 | Per account; shared link identities are exempt (`max_sockets_per_identity`). |
+| `YJS_MAX_SOCKETS_PER_PROJECT` | 1000 | sockets | D-104, D-121.6 | Link sockets per project (`max_sockets_per_project`). |
+| `YJS_READER_MISSING_DOCS` | 4 | documents | D-104 | Live documents a reader may hold for paths missing on disk (`reader_missing_docs`); the next closes 1008. |
+| `YJS_WRITER_MISSING_DOCS` | 16 | documents | D-116 | The same for writers (`writer_missing_docs`), closed 1013. |
+| `YJS_MAX_DOCS_PER_IDENTITY` | 64 | documents | D-104, D-116 | Distinct live documents per shed key (`max_docs_per_identity`). |
+| `YJS_MAX_DOCS_PER_SHARED_IDENTITY` | 256 | documents | D-104, D-116 | The same for shared link identities (`max_docs_per_shared_identity`). |
+| `YJS_MAX_LIVE_DOCS` | 2000 | documents | D-104 | Process live documents (`max_live_docs`), refused 1013 "Server busy". |
+| `YJS_DOC_OVERHEAD_BYTES` | 65536 | bytes | D-104 | Each live document's ledger charge (`doc_overhead_bytes`). |
+| `YJS_DOC_FAIR_SHARE_DIV` | 8 | divisor | D-116 | One key holds at most `YJS_MAX_LIVE_DOCS` / this (`doc_fair_share_div`). |
+| `YJS_DOC_HEADROOM_PCT` | 90, at most 100 | percent | D-116 | Above this share of the live-document cap only light keys open new documents (`doc_headroom_pct`). |
+| `YJS_DOC_LIGHT_USER_DOCS` | 8 | documents | D-116 | A key holding fewer than this is "light" (`doc_light_user_docs`). |
+| `YJS_PRESENCE_COALESCE_ABOVE` | 32 | members | D-105 | Up to this many members, every join and leave is broadcast at once (`presence_coalesce_above`). |
+| `YJS_PRESENCE_FLUSH_MS` | 250 | ms | D-105 | Above that, one trailing broadcast at most this often (`presence_flush_every`); its time is charged to the process bucket. |
+| `YJS_HISTORY_QUEUE_MAX` | 64 | jobs | D-108.2 | History jobs queued per document before a save merges into the last one (`history_queue_max`). |
+| `YJS_TRIM_RELEASE_BYTES` | 64 MiB | bytes | D-123 | The ledger falling this far below its peak triggers `malloc_trim` (Linux only); Config only. |
+| `SHARE_LINK_MINT_PER_HOUR` | 60 | links per account per hour | D-107 | Over it: 429 with Retry-After; Config only. |
+| `SHARE_LINK_MINT_PER_DAY` | 500 | links per account per day | D-107 | The same over a day; Config only. |
+| `SHARE_LINK_MAX_ACTIVE` | 100 | links per project | D-107 | Active share links a project may hold; Config only. |
+| `YJS_TEST_LIMITS` | empty | `field=value,...` | D-055 | Rust-only test hook; not for operators. |
+
+Not in the table: the general settings (`PORT`, `NODE_ENV`, `JWT_SECRET`, `DATA_DIR`, `BASE_URL`,
+`CORS_ORIGIN`, GitHub and typst paths, the thumbnail and cleanup timers) are in docs/phase-r-cutover.md.

@@ -35,11 +35,13 @@ use super::types::Permission;
 use crate::security::rate_limit::client_ip;
 use crate::state::AppState;
 
-/// D-101 `YJS_READER_MAX_MESSAGE_BYTES`: a read-only socket's max message and frame (above
+/// D-101 `YJS_READER_MAX_MESSAGE_BYTES` (the default of `Limits::reader_max_message_bytes`): a read-only socket's max message and frame (above
 /// shared row protocol.test.ts's 70 KiB reader frame).
+#[cfg(test)]
 pub(crate) const READER_MAX_MESSAGE_BYTES: usize = 256 * 1024;
 
 /// D-102 `YJS_WS_READ_BUFFER_BYTES`: tungstenite's read buffer (its default is 128 KiB).
+#[cfg(test)]
 pub(crate) const WS_READ_BUFFER_BYTES: usize = 16 * 1024;
 
 /// D-102: tungstenite's write buffer; 0 writes each message out at once.
@@ -53,20 +55,35 @@ pub(crate) struct Shared {
 }
 
 impl Shared {
-    pub(crate) fn new() -> Shared {
-        Shared { caps: SocketCaps::new(), partial: PartialBudget::new() }
+    /// The caps and the partial budget with `Limits`' numbers.
+    pub(crate) fn with_limits(l: &super::limits::Limits) -> Shared {
+        Shared {
+            caps: SocketCaps::with_limits(caps::CapLimits {
+                per_ip: l.max_sockets_per_ip,
+                per_identity: l.max_sockets_per_identity,
+                per_project: l.max_sockets_per_project,
+                overhead_bytes: l.socket_overhead_bytes,
+            }),
+            partial: PartialBudget::with_limits(partial::PartialLimits::from_limits(l)),
+        }
     }
 }
 
 /// The socket's `WebSocketConfig`, known before the upgrade: writers (Write, Admin, Owner) get
 /// `writer_max` (8 MiB, H5); readers and refused sockets get `READER_MAX_MESSAGE_BYTES`.
+#[cfg(test)]
 pub(crate) fn ws_config(permission: Option<Permission>, writer_max: usize) -> WebSocketConfig {
+    ws_config_with(permission, READER_MAX_MESSAGE_BYTES, WS_READ_BUFFER_BYTES, writer_max)
+}
+
+/// `ws_config` with the process's `Limits` (`YJS_READER_MAX_MESSAGE_BYTES`, `YJS_WS_READ_BUFFER_BYTES`).
+fn ws_config_with(permission: Option<Permission>, reader_max: usize, read_buffer: usize, writer_max: usize) -> WebSocketConfig {
     let max = match permission {
         Some(Permission::Write | Permission::Admin | Permission::Owner) => writer_max,
-        Some(Permission::Read) | None => READER_MAX_MESSAGE_BYTES,
+        Some(Permission::Read) | None => reader_max,
     };
     WebSocketConfig::default()
-        .read_buffer_size(WS_READ_BUFFER_BYTES)
+        .read_buffer_size(read_buffer)
         .write_buffer_size(WS_WRITE_BUFFER_BYTES)
         .max_message_size(Some(max))
         .max_frame_size(Some(max))
@@ -192,7 +209,12 @@ pub(crate) async fn upgrade(State(state): State<AppState>, OriginalUri(uri): Ori
         slot = Some(shared.caps.admit(&ip, identity, is_shared_identity(identity), &a.project_id)?);
         Ok(a)
     });
-    let config = ws_config(decision.as_ref().ok().map(|a| a.auth.permission), collab.limits().max_message_bytes);
+    let l = collab.limits();
+    let config = ws_config_with(
+        decision.as_ref().ok().map(|a| a.auth.permission),
+        l.reader_max_message_bytes,
+        l.ws_read_buffer_bytes,
+        collab.limits().max_message_bytes);
     // SWARM-PATCH(R4-T2): Shared::new() has no ledger; D-101's steps are charged to the process's.
     shared.partial.attach_ledger(collab.ledger());
     shared.caps.attach_ledger(collab.ledger());
@@ -204,7 +226,9 @@ pub(crate) async fn upgrade(State(state): State<AppState>, OriginalUri(uri): Ori
         let socket = WebSocketStream::from_raw_socket(io, Role::Server, Some(config)).await;
         // The socket's place in the caps is held until it ends.
         let _slot = slot;
-        route::run_socket(WsSocket::new(socket, counters), collab, decision).await;
+        let mut socket = WsSocket::new(socket, counters);
+        socket.out = sink::Outgoing::from_limits(collab.limits());
+        route::run_socket(socket, collab, decision).await;
     });
     switching(key.as_ref())
 }

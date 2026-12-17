@@ -93,6 +93,70 @@ pub struct Config {
     /// D-093.2: `YJS_LARGE_FRAME_MS`, the predicted apply (ms at 1×) above which a frame goes to the
     /// LARGE apply process (default 25; an integer >= 1, D-022/D-090). Feeds `Limits::large_frame_ms`.
     pub yjs_large_frame_ms: u64,
+    /// Round-4 limits (D-101..D-123, L0): each an integer >= 1 by D-022/D-090 (bad or 0 warns and
+    /// keeps the default). Defaults are the former constants. Feed `Limits::defaults` (WS) or the route (HTTP).
+    /// `YJS_READER_MAX_MESSAGE_BYTES` (D-101); default 256 * 1024.
+    pub yjs_reader_max_message_bytes: usize,
+    /// `YJS_WS_READ_BUFFER_BYTES` (D-102); default 16 * 1024.
+    pub yjs_ws_read_buffer_bytes: usize,
+    /// `YJS_WS_FRAGMENT_BYTES` (D-102); default 32 * 1024.
+    pub yjs_ws_fragment_bytes: usize,
+    /// `YJS_SOCKET_OVERHEAD_BYTES` (D-102); default 48 * 1024.
+    pub yjs_socket_overhead_bytes: u64,
+    /// `YJS_PARTIAL_FREE_BYTES` (D-101); default 64 * 1024.
+    pub yjs_partial_free_bytes: u64,
+    /// `YJS_PARTIAL_BUDGET_BYTES` (D-101); default 256 * 1024 * 1024.
+    pub yjs_partial_budget_bytes: u64,
+    /// `YJS_PARTIAL_IP_BYTES` (D-121.2c); default 16 * 1024 * 1024.
+    pub yjs_partial_ip_bytes: u64,
+    /// `YJS_STALL_MIN_BYTES` (D-101/D-102); default 16 * 1024.
+    pub yjs_stall_min_bytes: u64,
+    /// `YJS_STALL_MS` (D-101/D-102); default 30000.
+    pub yjs_stall_ms: Duration,
+    /// `YJS_PARTIAL_MAX_MS` (D-121.2a); default 120000.
+    pub yjs_partial_max_ms: Duration,
+    /// `YJS_PARTIAL_EVICT_AGE_MS` (D-121.2b); default 2000.
+    pub yjs_partial_evict_age_ms: Duration,
+    /// `YJS_MAX_SOCKETS_PER_IP` (D-104); default 256.
+    pub yjs_max_sockets_per_ip: usize,
+    /// `YJS_MAX_SOCKETS_PER_IDENTITY` (D-104); default 64.
+    pub yjs_max_sockets_per_identity: usize,
+    /// `YJS_MAX_SOCKETS_PER_PROJECT` (D-104); default 1000.
+    pub yjs_max_sockets_per_project: usize,
+    /// `YJS_READER_MISSING_DOCS` (D-104); default 4.
+    pub yjs_reader_missing_docs: usize,
+    /// `YJS_WRITER_MISSING_DOCS` (D-116); default 16.
+    pub yjs_writer_missing_docs: usize,
+    /// `YJS_MAX_DOCS_PER_IDENTITY` (D-104); default 64.
+    pub yjs_max_docs_per_identity: usize,
+    /// `YJS_MAX_DOCS_PER_SHARED_IDENTITY` (D-104); default 256.
+    pub yjs_max_docs_per_shared_identity: usize,
+    /// `YJS_MAX_LIVE_DOCS` (D-104); default 2000.
+    pub yjs_max_live_docs: usize,
+    /// `YJS_DOC_OVERHEAD_BYTES` (D-104); default 64 * 1024.
+    pub yjs_doc_overhead_bytes: u64,
+    /// `YJS_DOC_FAIR_SHARE_DIV` (D-116); default 8.
+    pub yjs_doc_fair_share_div: usize,
+    /// `YJS_DOC_HEADROOM_PCT` (D-116); default 90.
+    pub yjs_doc_headroom_pct: u64,
+    /// `YJS_DOC_LIGHT_USER_DOCS` (D-116); default 8.
+    pub yjs_doc_light_user_docs: usize,
+    /// `YJS_PRESENCE_COALESCE_ABOVE` (D-105); default 32.
+    pub yjs_presence_coalesce_above: usize,
+    /// `YJS_PRESENCE_FLUSH_MS` (D-105); default 250.
+    pub yjs_presence_flush_ms: Duration,
+    /// `YJS_INFLIGHT_LEDGER_WEIGHT` (D-117.1); default 8.
+    pub yjs_inflight_ledger_weight: u64,
+    /// `YJS_HISTORY_QUEUE_MAX` (D-108.2); default 64.
+    pub yjs_history_queue_max: usize,
+    /// `YJS_TRIM_RELEASE_BYTES` (D-123); default 64 * 1024 * 1024.
+    pub yjs_trim_release_bytes: u64,
+    /// `SHARE_LINK_MINT_PER_HOUR` (D-107); default 60.
+    pub share_link_mint_per_hour: u32,
+    /// `SHARE_LINK_MINT_PER_DAY` (D-107); default 500.
+    pub share_link_mint_per_day: u32,
+    /// `SHARE_LINK_MAX_ACTIVE` (D-107); default 100.
+    pub share_link_max_active: u32,
     /// Rust-only test hook (`YJS_TEST_LIMITS`): comma-separated `field=value` overrides of
     /// `ws::limits::Limits`, applied by `Limits::from_config`. Default "".
     pub yjs_test_limits: String,
@@ -157,7 +221,7 @@ pub fn parse_port_strict(raw: &str) -> Result<u16, ConfigError> {
 }
 
 /// Every variable `from_lookup` reads.
-const ENV_NAMES: [&str; 38] = [
+const ENV_NAMES: [&str; 70] = [
     "PORT", "NODE_ENV", "JWT_SECRET", "DATA_DIR", "BASE_URL", "CORS_ORIGIN", "GITHUB_CLIENT_ID",
     "GITHUB_CLIENT_SECRET", "GITHUB_OAUTH_URL", "GITHUB_API_URL", "WEB_DIST", "TEMPLATES_DIR",
     "TYPST_FONT_DIR", "TEMPLATE_OWNER_GITHUB_LOGIN", "TYPST_BIN", "GUEST_CLEANUP_FIRST_RUN_MS",
@@ -168,7 +232,38 @@ const ENV_NAMES: [&str; 38] = [
     "YJS_SOCKET_INFLIGHT_BYTES", "YJS_DOC_INFLIGHT_BYTES", "YJS_PROCESS_INFLIGHT_BYTES",
     "YJS_AWARENESS_BURST_BYTES", "YJS_AWARENESS_REFILL_BYTES",
     "YJS_READER_IP_BURST", "YJS_READER_IP_REFILL_PER_S", "YJS_READER_POOL_PCT",
-    "YJS_LARGE_FRAME_MS",
+    "YJS_LARGE_FRAME_MS", "TRUSTED_PROXIES",
+    "YJS_READER_MAX_MESSAGE_BYTES",
+    "YJS_WS_READ_BUFFER_BYTES",
+    "YJS_WS_FRAGMENT_BYTES",
+    "YJS_SOCKET_OVERHEAD_BYTES",
+    "YJS_PARTIAL_FREE_BYTES",
+    "YJS_PARTIAL_BUDGET_BYTES",
+    "YJS_PARTIAL_IP_BYTES",
+    "YJS_STALL_MIN_BYTES",
+    "YJS_STALL_MS",
+    "YJS_PARTIAL_MAX_MS",
+    "YJS_PARTIAL_EVICT_AGE_MS",
+    "YJS_MAX_SOCKETS_PER_IP",
+    "YJS_MAX_SOCKETS_PER_IDENTITY",
+    "YJS_MAX_SOCKETS_PER_PROJECT",
+    "YJS_READER_MISSING_DOCS",
+    "YJS_WRITER_MISSING_DOCS",
+    "YJS_MAX_DOCS_PER_IDENTITY",
+    "YJS_MAX_DOCS_PER_SHARED_IDENTITY",
+    "YJS_MAX_LIVE_DOCS",
+    "YJS_DOC_OVERHEAD_BYTES",
+    "YJS_DOC_FAIR_SHARE_DIV",
+    "YJS_DOC_HEADROOM_PCT",
+    "YJS_DOC_LIGHT_USER_DOCS",
+    "YJS_PRESENCE_COALESCE_ABOVE",
+    "YJS_PRESENCE_FLUSH_MS",
+    "YJS_INFLIGHT_LEDGER_WEIGHT",
+    "YJS_HISTORY_QUEUE_MAX",
+    "YJS_TRIM_RELEASE_BYTES",
+    "SHARE_LINK_MINT_PER_HOUR",
+    "SHARE_LINK_MINT_PER_DAY",
+    "SHARE_LINK_MAX_ACTIVE",
 ];
 
 /// `YJS_APPLY_WORKERS=0` (auto): min(2, cores - 1), at least 1 (D-058.4).
@@ -234,6 +329,9 @@ impl Config {
                     n => n,
                 },
             }
+        };
+        let int_usize = |name: &str, default: usize| -> usize {
+            usize::try_from(int_pos(name, default as u64)).unwrap_or(usize::MAX)
         };
         let int_ms = |name: &str, default: u64| -> Duration { Duration::from_millis(int(name, default)) };
         // Like envUrl: trailing slashes removed, unset or empty -> default.
@@ -321,6 +419,37 @@ impl Config {
             yjs_reader_ip_refill_per_s: int_pos("YJS_READER_IP_REFILL_PER_S", 3),
             yjs_reader_pool_pct: int_pos("YJS_READER_POOL_PCT", 25).min(100),
             yjs_large_frame_ms: int_pos("YJS_LARGE_FRAME_MS", 25),
+            yjs_reader_max_message_bytes: int_usize("YJS_READER_MAX_MESSAGE_BYTES", 256 * 1024),
+            yjs_ws_read_buffer_bytes: int_usize("YJS_WS_READ_BUFFER_BYTES", 16 * 1024),
+            yjs_ws_fragment_bytes: int_usize("YJS_WS_FRAGMENT_BYTES", 32 * 1024),
+            yjs_socket_overhead_bytes: int_pos("YJS_SOCKET_OVERHEAD_BYTES", 48 * 1024),
+            yjs_partial_free_bytes: int_pos("YJS_PARTIAL_FREE_BYTES", 64 * 1024),
+            yjs_partial_budget_bytes: int_pos("YJS_PARTIAL_BUDGET_BYTES", 256 * 1024 * 1024),
+            yjs_partial_ip_bytes: int_pos("YJS_PARTIAL_IP_BYTES", 16 * 1024 * 1024),
+            yjs_stall_min_bytes: int_pos("YJS_STALL_MIN_BYTES", 16 * 1024),
+            yjs_stall_ms: Duration::from_millis(int_pos("YJS_STALL_MS", 30_000)),
+            yjs_partial_max_ms: Duration::from_millis(int_pos("YJS_PARTIAL_MAX_MS", 120_000)),
+            yjs_partial_evict_age_ms: Duration::from_millis(int_pos("YJS_PARTIAL_EVICT_AGE_MS", 2_000)),
+            yjs_max_sockets_per_ip: int_usize("YJS_MAX_SOCKETS_PER_IP", 256),
+            yjs_max_sockets_per_identity: int_usize("YJS_MAX_SOCKETS_PER_IDENTITY", 64),
+            yjs_max_sockets_per_project: int_usize("YJS_MAX_SOCKETS_PER_PROJECT", 1_000),
+            yjs_reader_missing_docs: int_usize("YJS_READER_MISSING_DOCS", 4),
+            yjs_writer_missing_docs: int_usize("YJS_WRITER_MISSING_DOCS", 16),
+            yjs_max_docs_per_identity: int_usize("YJS_MAX_DOCS_PER_IDENTITY", 64),
+            yjs_max_docs_per_shared_identity: int_usize("YJS_MAX_DOCS_PER_SHARED_IDENTITY", 256),
+            yjs_max_live_docs: int_usize("YJS_MAX_LIVE_DOCS", 2_000),
+            yjs_doc_overhead_bytes: int_pos("YJS_DOC_OVERHEAD_BYTES", 64 * 1024),
+            yjs_doc_fair_share_div: int_usize("YJS_DOC_FAIR_SHARE_DIV", 8),
+            yjs_doc_headroom_pct: int_pos("YJS_DOC_HEADROOM_PCT", 90).min(100),
+            yjs_doc_light_user_docs: int_usize("YJS_DOC_LIGHT_USER_DOCS", 8),
+            yjs_presence_coalesce_above: int_usize("YJS_PRESENCE_COALESCE_ABOVE", 32),
+            yjs_presence_flush_ms: Duration::from_millis(int_pos("YJS_PRESENCE_FLUSH_MS", 250)),
+            yjs_inflight_ledger_weight: int_pos("YJS_INFLIGHT_LEDGER_WEIGHT", 8),
+            yjs_history_queue_max: int_usize("YJS_HISTORY_QUEUE_MAX", 64),
+            yjs_trim_release_bytes: int_pos("YJS_TRIM_RELEASE_BYTES", 64 * 1024 * 1024),
+            share_link_mint_per_hour: int_pos("SHARE_LINK_MINT_PER_HOUR", 60).min(u64::from(u32::MAX)) as u32,
+            share_link_mint_per_day: int_pos("SHARE_LINK_MINT_PER_DAY", 500).min(u64::from(u32::MAX)) as u32,
+            share_link_max_active: int_pos("SHARE_LINK_MAX_ACTIVE", 100).min(u64::from(u32::MAX)) as u32,
             yjs_test_limits: get("YJS_TEST_LIMITS").unwrap_or_default(),
         })
     }
@@ -534,6 +663,57 @@ mod tests {
             }
         }
         assert_eq!(cfg(&[("YJS_READER_POOL_PCT", "250")]).unwrap().yjs_reader_pool_pct, 100);
+    }
+
+    // L0 (D-101..D-123): each round-4 variable's default (the former constant), a valid value, and
+    // bad values (0 included), which warn and keep the default (D-022/D-090).
+    #[test]
+    fn l0_round4_env_default_valid_and_bad() {
+        type Row = (&'static str, u64, Box<dyn Fn(&Config) -> u64>);
+        let rows: Vec<Row> = vec![
+            ("YJS_READER_MAX_MESSAGE_BYTES", 256 * 1024, Box::new(|c: &Config| c.yjs_reader_max_message_bytes as u64)),
+            ("YJS_WS_READ_BUFFER_BYTES", 16 * 1024, Box::new(|c: &Config| c.yjs_ws_read_buffer_bytes as u64)),
+            ("YJS_WS_FRAGMENT_BYTES", 32 * 1024, Box::new(|c: &Config| c.yjs_ws_fragment_bytes as u64)),
+            ("YJS_SOCKET_OVERHEAD_BYTES", 48 * 1024, Box::new(|c: &Config| c.yjs_socket_overhead_bytes)),
+            ("YJS_PARTIAL_FREE_BYTES", 64 * 1024, Box::new(|c: &Config| c.yjs_partial_free_bytes)),
+            ("YJS_PARTIAL_BUDGET_BYTES", 256 * 1024 * 1024, Box::new(|c: &Config| c.yjs_partial_budget_bytes)),
+            ("YJS_PARTIAL_IP_BYTES", 16 * 1024 * 1024, Box::new(|c: &Config| c.yjs_partial_ip_bytes)),
+            ("YJS_STALL_MIN_BYTES", 16 * 1024, Box::new(|c: &Config| c.yjs_stall_min_bytes)),
+            ("YJS_STALL_MS", 30_000, Box::new(|c: &Config| c.yjs_stall_ms.as_millis() as u64)),
+            ("YJS_PARTIAL_MAX_MS", 120_000, Box::new(|c: &Config| c.yjs_partial_max_ms.as_millis() as u64)),
+            ("YJS_PARTIAL_EVICT_AGE_MS", 2_000, Box::new(|c: &Config| c.yjs_partial_evict_age_ms.as_millis() as u64)),
+            ("YJS_MAX_SOCKETS_PER_IP", 256, Box::new(|c: &Config| c.yjs_max_sockets_per_ip as u64)),
+            ("YJS_MAX_SOCKETS_PER_IDENTITY", 64, Box::new(|c: &Config| c.yjs_max_sockets_per_identity as u64)),
+            ("YJS_MAX_SOCKETS_PER_PROJECT", 1_000, Box::new(|c: &Config| c.yjs_max_sockets_per_project as u64)),
+            ("YJS_READER_MISSING_DOCS", 4, Box::new(|c: &Config| c.yjs_reader_missing_docs as u64)),
+            ("YJS_WRITER_MISSING_DOCS", 16, Box::new(|c: &Config| c.yjs_writer_missing_docs as u64)),
+            ("YJS_MAX_DOCS_PER_IDENTITY", 64, Box::new(|c: &Config| c.yjs_max_docs_per_identity as u64)),
+            ("YJS_MAX_DOCS_PER_SHARED_IDENTITY", 256, Box::new(|c: &Config| c.yjs_max_docs_per_shared_identity as u64)),
+            ("YJS_MAX_LIVE_DOCS", 2_000, Box::new(|c: &Config| c.yjs_max_live_docs as u64)),
+            ("YJS_DOC_OVERHEAD_BYTES", 64 * 1024, Box::new(|c: &Config| c.yjs_doc_overhead_bytes)),
+            ("YJS_DOC_FAIR_SHARE_DIV", 8, Box::new(|c: &Config| c.yjs_doc_fair_share_div as u64)),
+            ("YJS_DOC_HEADROOM_PCT", 90, Box::new(|c: &Config| c.yjs_doc_headroom_pct)),
+            ("YJS_DOC_LIGHT_USER_DOCS", 8, Box::new(|c: &Config| c.yjs_doc_light_user_docs as u64)),
+            ("YJS_PRESENCE_COALESCE_ABOVE", 32, Box::new(|c: &Config| c.yjs_presence_coalesce_above as u64)),
+            ("YJS_PRESENCE_FLUSH_MS", 250, Box::new(|c: &Config| c.yjs_presence_flush_ms.as_millis() as u64)),
+            ("YJS_INFLIGHT_LEDGER_WEIGHT", 8, Box::new(|c: &Config| c.yjs_inflight_ledger_weight)),
+            ("YJS_HISTORY_QUEUE_MAX", 64, Box::new(|c: &Config| c.yjs_history_queue_max as u64)),
+            ("YJS_TRIM_RELEASE_BYTES", 64 * 1024 * 1024, Box::new(|c: &Config| c.yjs_trim_release_bytes)),
+            ("SHARE_LINK_MINT_PER_HOUR", 60, Box::new(|c: &Config| u64::from(c.share_link_mint_per_hour))),
+            ("SHARE_LINK_MINT_PER_DAY", 500, Box::new(|c: &Config| u64::from(c.share_link_mint_per_day))),
+            ("SHARE_LINK_MAX_ACTIVE", 100, Box::new(|c: &Config| u64::from(c.share_link_max_active))),
+        ];
+        assert_eq!(rows.len(), 31);
+        let base = cfg(&[]).unwrap();
+        for (name, default, get) in &rows {
+            assert_eq!(get(&base), *default, "{name} default");
+            assert_eq!(get(&cfg(&[(name, " 40 ")]).unwrap()), 40, "{name} valid");
+            for bad in ["", "0", "abc", "-5", "1.5", "2k", "99999999999999999999999"] {
+                assert_eq!(get(&cfg(&[(name, bad)]).unwrap()), *default, "{name}={bad}");
+                assert!(ENV_NAMES.contains(name));
+            }
+        }
+        assert_eq!(cfg(&[("YJS_DOC_HEADROOM_PCT", "250")]).unwrap().yjs_doc_headroom_pct, 100);
     }
 
     // D-068, tunable on the VPS: each variable's default, a valid value and bad values.

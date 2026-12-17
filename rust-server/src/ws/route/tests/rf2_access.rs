@@ -2,12 +2,13 @@
 
 use super::rf_helpers::*;
 
-/// N6, D-086.3: a read socket is gated at connect on its own `read:` identity: a read link in
-/// debt is refused before any sync.
+/// N6 under D-094 (which replaced D-086.3's read-link gate): a read link's viewer is charged to the
+/// reader pool, not to the link's identity, so the link being in debt never refuses it: the viewer
+/// syncs, and so does a write link of the same project. The reader gate is in r3_readers.rs.
 // SWARM-PATCH(R3-C2): D-094 replaces D-086.3's read-link gate (X3): a read link's spend goes to
 // the reader pool and never refuses its viewers; the reader gate is in r3_readers.rs.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn rf2_read_link_in_debt_is_refused_at_connect() {
+async fn rf2_read_link_viewer_is_charged_and_syncs_despite_debt() {
     let w = real_with(100, "identity_capacity_ms=1,identity_refill_ms=0").await;
     assert_eq!(w.collab.budgets().charge("sid", "read:link:l1", 10.0), Ok(()));
     let mut r = w.open_as("main.typ", "v=2&session=readerAAAA1&shareToken=rl", None).await;

@@ -228,7 +228,14 @@ impl MemoryLedger {
     /// D-117.1: charges a frame of `bytes` at `INFLIGHT_LEDGER_WEIGHT` x its bytes until the
     /// returned permits are dropped (with the frame's `FramePermit`). It never waits.
     pub fn charge_inflight(&self, bytes: u64) -> Vec<OwnedSemaphorePermit> {
-        let mut left = bytes.saturating_mul(INFLIGHT_LEDGER_WEIGHT);
+        self.charge_weighted(bytes.saturating_mul(INFLIGHT_LEDGER_WEIGHT))
+    }
+
+    // SWARM-PATCH(L0): the weight is Limits::inflight_ledger_weight (YJS_INFLIGHT_LEDGER_WEIGHT); the
+    // caller multiplies, `charge_inflight` keeps the default weight for the tests.
+    /// Charges `total` ledger bytes (a frame's bytes times the weight) until the permits are dropped.
+    pub fn charge_weighted(&self, total: u64) -> Vec<OwnedSemaphorePermit> {
+        let mut left = total;
         let mut held = Vec::with_capacity(1);
         while left > 0 {
             let n = left.min(u64::from(u32::MAX)) as u32;

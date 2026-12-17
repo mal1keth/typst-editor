@@ -235,9 +235,9 @@ async fn connect(
 /// bytes from each semaphore in order, `min(max(len, FRAME_MIN_PERMITS), cap)` from each, so a
 /// cap below one frame cannot deadlock and an empty frame still costs 512. Dropping the future
 /// releases what it took. Once every permit is held, the frame's ledger charge of
-/// `INFLIGHT_LEDGER_WEIGHT` x `len` joins them (D-117.1). The permits and the charge are released
+/// `Limits::inflight_ledger_weight` x `len` joins them (D-117.1). The permits and the charge are released
 /// when the actor drops the frame's command.
-async fn take_permits(conn: &Conn, ledger: &MemoryLedger, len: usize) -> FramePermit {
+async fn take_permits(conn: &Conn, ledger: &MemoryLedger, len: usize, weight: u64) -> FramePermit {
     let mut held = Vec::with_capacity(conn.inflight.len() + 2);
     // Our semaphores are never closed.
     if let Ok(p) = conn.frames.clone().acquire_owned().await {
@@ -253,7 +253,7 @@ async fn take_permits(conn: &Conn, ledger: &MemoryLedger, len: usize) -> FramePe
             held.push(p);
         }
     }
-    held.extend(ledger.charge_inflight(len as u64));
+    held.extend(ledger.charge_weighted((len as u64).saturating_mul(weight)));
     FramePermit(held)
 }
 
@@ -517,7 +517,7 @@ where
                         break None;
                     }
                 }
-                p = take_permits(conn, collab.ledger(), text.len()) => break Some(p),
+                p = take_permits(conn, collab.ledger(), text.len(), collab.limits().inflight_ledger_weight) => break Some(p),
             }
         };
         drop(waiting);

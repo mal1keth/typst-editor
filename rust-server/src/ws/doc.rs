@@ -324,7 +324,13 @@ impl Actor {
         }
         let owner_is_guest =
             env.handle.block_on(persist::owner_is_guest_or_unknown(&env.persist.db, &env.project_id));
-        let history = HistoryQueue::new(env.persist.db.clone(), env.handle.clone(), env.budgets.clone());
+        // SWARM-PATCH(L0): the history queue's size is Limits::history_queue_max (YJS_HISTORY_QUEUE_MAX).
+        let history = HistoryQueue::with_max(
+            env.persist.db.clone(),
+            env.handle.clone(),
+            env.budgets.clone(),
+            env.limits.history_queue_max,
+        );
         let mirror = Mirror::new(env.pool.clone(), env.handle.clone(), env.gen);
         let (own, own_rx) = mpsc::unbounded_channel();
         let mut a = Actor {

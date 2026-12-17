@@ -76,6 +76,20 @@ pub(crate) struct PartialLimits {
 }
 
 impl PartialLimits {
+    /// The numbers `Limits` holds (`YJS_PARTIAL_*`, `YJS_STALL_*`); the step stays 64 KiB.
+    pub(crate) fn from_limits(l: &crate::ws::limits::Limits) -> PartialLimits {
+        PartialLimits {
+            free_bytes: l.partial_free_bytes,
+            step_bytes: PARTIAL_STEP_BYTES,
+            process_bytes: l.partial_budget_bytes,
+            per_ip_bytes: l.partial_ip_bytes,
+            stall_bytes: l.stall_min_bytes,
+            stall_window: l.stall_window,
+            max_lifetime: l.partial_max_lifetime,
+            evict_age: l.partial_evict_age,
+        }
+    }
+
     pub(crate) const DEFAULT: PartialLimits = PartialLimits {
         free_bytes: PARTIAL_FREE_BYTES,
         step_bytes: PARTIAL_STEP_BYTES,

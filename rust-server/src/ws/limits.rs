@@ -19,7 +19,7 @@ use crate::http::json::js_trim;
 /// (Phase C's AB:42 was 10,000), so overload shows within about 2 s; Phase C's refill (AB:43).
 pub const PROCESS_CAPACITY_PER_CORE_MS: f64 = 2_000.0;
 pub const PROCESS_REFILL_PER_CORE_MS: f64 = 700.0;
-/// D-117.1: a frame in flight is charged at this many times its bytes in the memory ledger
+/// D-117.1: the default of `Limits::inflight_ledger_weight` (`YJS_INFLIGHT_LEDGER_WEIGHT`): a frame in flight is charged at this many times its bytes in the memory ledger
 /// (parse, scan, reduce and estimate hold about 7x a frame's text).
 pub const INFLIGHT_LEDGER_WEIGHT: u64 = 8;
 
@@ -153,6 +153,35 @@ pub struct Limits {
     /// Idle mirrors are dropped after this under memory pressure.
     pub idle_drop_pressure: Duration,
 
+    // Round-4 limits (L0): transport, sockets, documents, presence, history; each has an env var in `Config`.
+    pub reader_max_message_bytes: usize,
+    pub ws_read_buffer_bytes: usize,
+    pub ws_fragment_bytes: usize,
+    pub socket_overhead_bytes: u64,
+    pub partial_free_bytes: u64,
+    pub partial_budget_bytes: u64,
+    pub partial_ip_bytes: u64,
+    pub stall_min_bytes: u64,
+    pub stall_window: Duration,
+    pub partial_max_lifetime: Duration,
+    pub partial_evict_age: Duration,
+    pub max_sockets_per_ip: usize,
+    pub max_sockets_per_identity: usize,
+    pub max_sockets_per_project: usize,
+    pub reader_missing_docs: usize,
+    pub writer_missing_docs: usize,
+    pub max_docs_per_identity: usize,
+    pub max_docs_per_shared_identity: usize,
+    pub max_live_docs: usize,
+    pub doc_overhead_bytes: u64,
+    pub doc_fair_share_div: usize,
+    pub doc_headroom_pct: usize,
+    pub doc_light_user_docs: usize,
+    pub presence_coalesce_above: usize,
+    pub presence_flush_every: Duration,
+    pub inflight_ledger_weight: u64,
+    pub history_queue_max: usize,
+
     /// What a v2 update frame charges the session and identity budgets (`YJS_V2_CHARGE`, D-068.3).
     pub v2_charge: V2Charge,
 }
@@ -162,7 +191,7 @@ impl Limits {
     pub fn from_config(config: &Config) -> Limits {
         let mut limits = Limits::defaults(config);
         // D-117.2: frames in flight are charged 8x, so the process cap is at most budget / 8.
-        limits.process_inflight_bytes = limits.process_inflight_bytes.min(limits.memory_budget_bytes / INFLIGHT_LEDGER_WEIGHT);
+        limits.process_inflight_bytes = limits.process_inflight_bytes.min(limits.memory_budget_bytes / limits.inflight_ledger_weight.max(1));
         limits.apply_overrides(&config.yjs_test_limits);
         limits
     }
@@ -237,6 +266,33 @@ impl Limits {
                 "quarantine_for" => self.quarantine_for = ms,
                 "idle_drop" => self.idle_drop = ms,
                 "idle_drop_pressure" => self.idle_drop_pressure = ms,
+                "reader_max_message_bytes" => set(&mut self.reader_max_message_bytes, usize::try_from(n)),
+                "ws_read_buffer_bytes" => set(&mut self.ws_read_buffer_bytes, usize::try_from(n)),
+                "ws_fragment_bytes" => set(&mut self.ws_fragment_bytes, usize::try_from(n)),
+                "socket_overhead_bytes" => self.socket_overhead_bytes = n,
+                "partial_free_bytes" => self.partial_free_bytes = n,
+                "partial_budget_bytes" => self.partial_budget_bytes = n,
+                "partial_ip_bytes" => self.partial_ip_bytes = n,
+                "stall_min_bytes" => self.stall_min_bytes = n,
+                "stall_window" => self.stall_window = ms,
+                "partial_max_lifetime" => self.partial_max_lifetime = ms,
+                "partial_evict_age" => self.partial_evict_age = ms,
+                "max_sockets_per_ip" => set(&mut self.max_sockets_per_ip, usize::try_from(n)),
+                "max_sockets_per_identity" => set(&mut self.max_sockets_per_identity, usize::try_from(n)),
+                "max_sockets_per_project" => set(&mut self.max_sockets_per_project, usize::try_from(n)),
+                "reader_missing_docs" => set(&mut self.reader_missing_docs, usize::try_from(n)),
+                "writer_missing_docs" => set(&mut self.writer_missing_docs, usize::try_from(n)),
+                "max_docs_per_identity" => set(&mut self.max_docs_per_identity, usize::try_from(n)),
+                "max_docs_per_shared_identity" => set(&mut self.max_docs_per_shared_identity, usize::try_from(n)),
+                "max_live_docs" => set(&mut self.max_live_docs, usize::try_from(n)),
+                "doc_overhead_bytes" => self.doc_overhead_bytes = n,
+                "doc_fair_share_div" => set(&mut self.doc_fair_share_div, usize::try_from(n)),
+                "doc_headroom_pct" => self.doc_headroom_pct = usize::try_from(n).unwrap_or(100).min(100),
+                "doc_light_user_docs" => set(&mut self.doc_light_user_docs, usize::try_from(n)),
+                "presence_coalesce_above" => set(&mut self.presence_coalesce_above, usize::try_from(n)),
+                "presence_flush_every" => self.presence_flush_every = ms,
+                "inflight_ledger_weight" => self.inflight_ledger_weight = n,
+                "history_queue_max" => set(&mut self.history_queue_max, usize::try_from(n)),
                 _ => {}
             }
         }
@@ -321,6 +377,35 @@ impl Limits {
             quarantine_for: Duration::from_secs(10 * 60),
             idle_drop: Duration::from_secs(10 * 60),
             idle_drop_pressure: Duration::from_secs(30),
+
+
+            reader_max_message_bytes: config.yjs_reader_max_message_bytes,
+            ws_read_buffer_bytes: config.yjs_ws_read_buffer_bytes,
+            ws_fragment_bytes: config.yjs_ws_fragment_bytes,
+            socket_overhead_bytes: config.yjs_socket_overhead_bytes,
+            partial_free_bytes: config.yjs_partial_free_bytes,
+            partial_budget_bytes: config.yjs_partial_budget_bytes,
+            partial_ip_bytes: config.yjs_partial_ip_bytes,
+            stall_min_bytes: config.yjs_stall_min_bytes,
+            stall_window: config.yjs_stall_ms,
+            partial_max_lifetime: config.yjs_partial_max_ms,
+            partial_evict_age: config.yjs_partial_evict_age_ms,
+            max_sockets_per_ip: config.yjs_max_sockets_per_ip,
+            max_sockets_per_identity: config.yjs_max_sockets_per_identity,
+            max_sockets_per_project: config.yjs_max_sockets_per_project,
+            reader_missing_docs: config.yjs_reader_missing_docs,
+            writer_missing_docs: config.yjs_writer_missing_docs,
+            max_docs_per_identity: config.yjs_max_docs_per_identity,
+            max_docs_per_shared_identity: config.yjs_max_docs_per_shared_identity,
+            max_live_docs: config.yjs_max_live_docs,
+            doc_overhead_bytes: config.yjs_doc_overhead_bytes,
+            doc_fair_share_div: config.yjs_doc_fair_share_div,
+            doc_headroom_pct: usize::try_from(config.yjs_doc_headroom_pct).unwrap_or(100),
+            doc_light_user_docs: config.yjs_doc_light_user_docs,
+            presence_coalesce_above: config.yjs_presence_coalesce_above,
+            presence_flush_every: config.yjs_presence_flush_ms,
+            inflight_ledger_weight: config.yjs_inflight_ledger_weight,
+            history_queue_max: config.yjs_history_queue_max,
 
             v2_charge: config.yjs_v2_charge,
         }
@@ -539,5 +624,38 @@ mod tests {
         let l = limits(" max_covered = 12 , kill_window=1000 ");
         assert_eq!(l.max_covered, 12);
         assert_eq!(l.kill_window, Duration::from_millis(1000));
+    }
+    // L0: the round-4 fields default to the former constants and take YJS_TEST_LIMITS overrides by name.
+    #[test]
+    fn l0_round4_fields_default_and_override() {
+        let l = Limits::from_config(&Config::from_lookup(|_| None).unwrap());
+        assert_eq!(l.reader_max_message_bytes, 256 * 1024);
+        assert_eq!(l.ws_fragment_bytes, 32 * 1024);
+        assert_eq!(l.stall_window, Duration::from_secs(30));
+        assert_eq!(l.partial_max_lifetime, Duration::from_millis(120_000));
+        assert_eq!(l.max_live_docs, 2_000);
+        assert_eq!(l.presence_flush_every, Duration::from_millis(250));
+        assert_eq!(l.inflight_ledger_weight, 8);
+        assert_eq!(l.history_queue_max, 64);
+        let mut m = l.clone();
+        m.apply_overrides(
+            "reader_max_message_bytes=1,ws_read_buffer_bytes=2,ws_fragment_bytes=3,socket_overhead_bytes=4,\
+             partial_free_bytes=5,partial_budget_bytes=6,partial_ip_bytes=7,stall_min_bytes=8,stall_window=9,\
+             partial_max_lifetime=10,partial_evict_age=11,max_sockets_per_ip=12,max_sockets_per_identity=13,\
+             max_sockets_per_project=14,reader_missing_docs=15,writer_missing_docs=16,max_docs_per_identity=17,\
+             max_docs_per_shared_identity=18,max_live_docs=19,doc_overhead_bytes=20,doc_fair_share_div=21,\
+             doc_headroom_pct=500,doc_light_user_docs=23,presence_coalesce_above=24,presence_flush_every=25,\
+             inflight_ledger_weight=26,history_queue_max=27",
+        );
+        assert_eq!((m.reader_max_message_bytes, m.ws_read_buffer_bytes, m.ws_fragment_bytes), (1, 2, 3));
+        assert_eq!((m.socket_overhead_bytes, m.partial_free_bytes, m.partial_budget_bytes, m.partial_ip_bytes), (4, 5, 6, 7));
+        assert_eq!((m.stall_min_bytes, m.stall_window), (8, Duration::from_millis(9)));
+        assert_eq!((m.partial_max_lifetime, m.partial_evict_age), (Duration::from_millis(10), Duration::from_millis(11)));
+        assert_eq!((m.max_sockets_per_ip, m.max_sockets_per_identity, m.max_sockets_per_project), (12, 13, 14));
+        assert_eq!((m.reader_missing_docs, m.writer_missing_docs), (15, 16));
+        assert_eq!((m.max_docs_per_identity, m.max_docs_per_shared_identity, m.max_live_docs), (17, 18, 19));
+        assert_eq!((m.doc_overhead_bytes, m.doc_fair_share_div, m.doc_headroom_pct, m.doc_light_user_docs), (20, 21, 100, 23));
+        assert_eq!((m.presence_coalesce_above, m.presence_flush_every), (24, Duration::from_millis(25)));
+        assert_eq!((m.inflight_ledger_weight, m.history_queue_max), (26, 27));
     }
 }

@@ -343,7 +343,7 @@ describe.skipIf(TARGET !== "rust")("the budget follows the account, and the proc
     expect(isOpen(owner)).toBe(true);
   }, 120_000);
 
-  it("a read link's connects spend its own bucket and are refused in debt; the minter's write link edits on (N6, D-086)", async () => {
+  it("readers without X-Real-IP share one IP bucket and are refused past its burst; the minter's write link edits on (N6, D-094)", async () => {
     const w = await boot(["identity_capacity_ms=20", "identity_refill_ms=0"]);
     const projectId = createProject(w.server, w.db, w.ownerId, { [FILE]: bigFile, "small.typ": "Hello" });
     const minter = createUser(w.db, "Minter");

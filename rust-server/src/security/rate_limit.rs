@@ -278,13 +278,13 @@ fn ip_check(
     Check { key: format!("{prefix}:{}", bounded_key_part(&ip)), limit, window_ms }
 }
 
-/// D-107: per-account share-link minting, 60 per hour and 500 per day. Call only once the
+/// D-107: per-account share-link minting, 60 per hour and 500 per day by default (`SHARE_LINK_MINT_PER_HOUR`, `SHARE_LINK_MINT_PER_DAY`). Call only once the
 /// request has validated; both windows are charged together or not at all.
 pub fn share_mint_limit(state: &AppState, user_id: &str) -> Result<(), AppError> {
     let key = bounded_key_part(user_id);
     let checks = [
-        Check { key: format!("share-mint-h:{key}"), limit: SHARE_LINK_MINT_PER_HOUR, window_ms: SHARE_MINT_HOUR_MS },
-        Check { key: format!("share-mint-d:{key}"), limit: SHARE_LINK_MINT_PER_DAY, window_ms: SHARE_MINT_DAY_MS },
+        Check { key: format!("share-mint-h:{key}"), limit: state.config.share_link_mint_per_hour, window_ms: SHARE_MINT_HOUR_MS },
+        Check { key: format!("share-mint-d:{key}"), limit: state.config.share_link_mint_per_day, window_ms: SHARE_MINT_DAY_MS },
     ];
     state
         .rate_limits

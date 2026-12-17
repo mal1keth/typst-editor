@@ -188,6 +188,8 @@ pub(crate) struct Outgoing {
     failed: bool,
     window: Duration,
     min_bytes: u64,
+    /// Texts over this go out fragmented (`YJS_WS_FRAGMENT_BYTES`).
+    fragment_bytes: usize,
 }
 
 impl Default for Outgoing {
@@ -197,9 +199,14 @@ impl Default for Outgoing {
 }
 
 impl Outgoing {
+    /// `Limits`' stall window, minimum and fragment size.
+    pub(crate) fn from_limits(l: &crate::ws::limits::Limits) -> Outgoing {
+        Outgoing { fragment_bytes: l.ws_fragment_bytes.max(1), ..Outgoing::with_limits(l.stall_window, l.stall_min_bytes) }
+    }
+
     /// The write-stall rule with another window and minimum (tests).
     pub(crate) fn with_limits(window: Duration, min_bytes: u64) -> Outgoing {
-        Outgoing { frames: None, stall: None, failed: false, window, min_bytes }
+        Outgoing { frames: None, stall: None, failed: false, window, min_bytes, fragment_bytes: FRAGMENT_BYTES }
     }
 
     /// The write stalled; the connection is to be dropped.
@@ -298,10 +305,10 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Sink<Outbound> for WsSocket<T> {
             return Err(stalled());
         }
         let mut frames = match item {
-            Outbound::Msg(Message::Text(t)) if t.len() > FRAGMENT_BYTES => {
-                Fragments::new(Bytes::from(t), FRAGMENT_BYTES)
+            Outbound::Msg(Message::Text(t)) if t.len() > this.out.fragment_bytes => {
+                Fragments::new(Bytes::from(t), this.out.fragment_bytes)
             }
-            Outbound::Sync(s) if s.len() > FRAGMENT_BYTES => s.fragments(FRAGMENT_BYTES),
+            Outbound::Sync(s) if s.len() > this.out.fragment_bytes => s.fragments(this.out.fragment_bytes),
             Outbound::Sync(s) => {
                 let m = TsMessage::Text(TsUtf8Bytes::from(s.joined()));
                 return Pin::new(&mut this.inner).start_send(m).map_err(axum::Error::new);

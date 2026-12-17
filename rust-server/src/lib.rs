@@ -146,7 +146,8 @@ async fn run_with(config: Config, mut signals: Signals) -> Result<(), Box<dyn st
 
     cleanup::start_cleanup_job(state.clone());
     // SWARM-PATCH(R4-A1b): the ledger lives in AppState, which main.rs cannot reach; the trim task starts here.
-    memtrim::spawn(state.collab.ledger().clone());
+    // SWARM-PATCH(L0): the release threshold is Config::yjs_trim_release_bytes (YJS_TRIM_RELEASE_BYTES).
+    memtrim::spawn(state.collab.ledger().clone(), state.config.yjs_trim_release_bytes);
 
     let app = build_app(state.clone());
     let bind = tokio::net::TcpListener::bind(SocketAddr::from((Ipv4Addr::UNSPECIFIED, port)));
