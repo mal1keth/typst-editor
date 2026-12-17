@@ -199,9 +199,27 @@ describe("precompressed negotiation", () => {
   it("answers a missing hashed asset exactly as Node does", async () => {
     const res = await request(S, "GET", "/assets/does-not-exist-abc123.js");
     expect(res.status).toBe(404);
-    expect(res.headers["content-type"]).toBe("PROBE_CT");
-    expect(res.text).toBe("PROBE_BODY");
+    expect(res.headers["content-type"]).toBe("text/plain; charset=UTF-8");
+    expect(res.text).toBe("404 Not Found");
     expect(res.headers["cache-control"]).toBe("no-store");
+  });
+
+  it("answers a bare /assets and /assets/ with 404 no-store, not the SPA index", async () => {
+    for (const path of ["/assets", "/assets/"]) {
+      const res = await request(S, "GET", path);
+      expect(res.status, path).toBe(404);
+      expect(res.headers["content-type"], path).toBe("text/plain; charset=UTF-8");
+      expect(res.headers["cache-control"], path).toBe("no-store");
+      expect(res.text, path).toBe("404 Not Found");
+    }
+  });
+
+  it("serves the wasm asset as application/wasm with and without gzip", async () => {
+    for (const headers of [undefined, { "accept-encoding": "gzip" }]) {
+      const res = await request(S, "GET", "/assets/mod-def456.wasm", headers ? { headers } : {});
+      expect(res.status).toBe(200);
+      expect(res.headers["content-type"]).toBe("application/wasm");
+    }
   });
 
   it("marks page metadata responses no-cache", async () => {

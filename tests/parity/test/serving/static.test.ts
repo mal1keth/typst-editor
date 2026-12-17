@@ -99,7 +99,6 @@ describe("serving WEB_DIST", () => {
       "/project/abc",
       "/project/abc/main.typ",
       "/login",
-      "/assets",
       "/some/deep/path?x=1",
       "/templatesx",
     ];
