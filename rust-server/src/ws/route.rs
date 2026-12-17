@@ -8,7 +8,15 @@
 //! Every refusal before attach is an upgrade followed by a close, never an HTTP error (D-034).
 //! The socket task forwards frames to the document actor as `DocCmd::Frame` and writes the
 //! actor's `Out`s; the writer keeps `queued` (bytes handed to it and not yet written).
+//!
+//! Rust-side redesigns (no Node source): a frame is forwarded only with its bytes' permits from
+//! the socket's, the document's and the process's in-flight semaphores, and the socket is not
+//! read while they are short (D-071.1: Node's `ws` stops reading while `JSON.parse` runs on the
+//! event loop); a document whose actor is gone closes its sockets 1011 (D-072); and a close is
+//! enforced as `ws`'s `closeTimeout` does (D-075, ws@8.23.1 websocket.js:660, :1386): the
+//! connection is dropped `close_timeout` after the server's close unless the peer closed first.
 
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -18,17 +26,18 @@ use axum::extract::{OriginalUri, State};
 use axum::http::HeaderMap;
 use axum::response::Response;
 use futures_util::{Sink, SinkExt, Stream, StreamExt};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch, Semaphore};
+use tokio::time::Instant;
 
 use super::authorize::{authorize_ws, WsAuth};
 use super::budget::BudgetRefusal;
 use super::protocol::{
-    CLOSE_GOING_AWAY, CLOSE_POLICY, CLOSE_TOO_BIG, CLOSE_TRY_AGAIN, MESSAGE_TOO_BIG, OUT_OF_DATE, SEND_BUFFER_FULL,
-    SHUTTING_DOWN, SLOW_DOWN, UNAUTHORIZED,
+    CLOSE_GOING_AWAY, CLOSE_INTERNAL, CLOSE_POLICY, CLOSE_TOO_BIG, CLOSE_TRY_AGAIN, MESSAGE_TOO_BIG, OUT_OF_DATE,
+    SEND_BUFFER_FULL, SERVER_ERROR, SHUTTING_DOWN, SLOW_DOWN, UNAUTHORIZED,
 };
 use super::sessions::session_keys;
 use super::types::{ConnInit, DocCmd, FramePermit, Out, Permission};
-use super::Collab;
+use super::{canonical_path, Collab};
 use crate::http::cookies::get_cookie;
 use crate::security::paths::decode_path_tail;
 use crate::state::AppState;
@@ -92,7 +101,8 @@ fn split_target(path: &str) -> Option<(&str, &str)> {
 
 /// The checks of `registerYjsRoute` before the socket opens: the version first (it saves the
 /// authorization, H2), then the path, credentials (cookie `token`, else `?token=`, H3) and
-/// `authorize_ws` (H4); an error there denies, as Node's catch does.
+/// `authorize_ws` (H4); an error there denies, as Node's catch does. The file path is then made
+/// canonical (D-073), after the checks, so a `..` segment is still refused.
 pub(crate) async fn prepare(state: &AppState, path: &str, query: Option<&str>, headers: &HeaderMap) -> Result<Accepted, Refusal> {
     let query = query.unwrap_or("");
     if query_param(query, "v").as_deref() != Some(PROTOCOL_VERSION) {
@@ -116,7 +126,10 @@ pub(crate) async fn prepare(state: &AppState, path: &str, query: Option<&str>, h
     )
     .await;
     match auth {
-        Ok(Some(auth)) => Ok(Accepted { project_id, file_path, auth, session: query_param(query, "session") }),
+        Ok(Some(auth)) => {
+            let file_path = canonical_path(&file_path);
+            Ok(Accepted { project_id, file_path, auth, session: query_param(query, "session") })
+        }
         Ok(None) => Err(unauthorized),
         Err(e) => {
             tracing::error!("WebSocket authorization failed: {e}");
@@ -138,12 +151,18 @@ pub(crate) async fn upgrade(
     ws.max_message_size(max).max_frame_size(max).on_upgrade(move |socket| run_socket(socket, collab, decision))
 }
 
+/// One in-flight semaphore and its number of permits (D-071.1).
+type Inflight = (Arc<Semaphore>, u64);
+
 /// A socket attached to its document.
 struct Conn {
     id: u64,
     project_id: String,
     permission: Permission,
     doc: mpsc::UnboundedSender<DocCmd>,
+    /// The in-flight semaphores a frame takes permits from, in this order: the socket's
+    /// (`socket_inflight_bytes`), the document's, the process's (the ledger's).
+    inflight: [Inflight; 3],
 }
 
 /// After the route's checks: the shutdown close (§2.7), the connect budget for writers
@@ -180,29 +199,98 @@ async fn connect(
     };
     let doc = collab.open(&a.project_id, &a.file_path, init).await?;
     collab.presence().join(&a.project_id, id, a.auth.user, out.clone(), queued.clone());
-    Ok(Conn { id, project_id: a.project_id, permission: a.auth.permission, doc })
+    let socket_cap = collab.limits().socket_inflight_bytes.min(Semaphore::MAX_PERMITS as u64);
+    let socket = (Arc::new(Semaphore::new(socket_cap as usize)), socket_cap);
+    let inflight = [socket, (doc.inflight, doc.inflight_cap), collab.ledger().inflight()];
+    Ok(Conn { id, project_id: a.project_id, permission: a.auth.permission, doc: doc.tx, inflight })
 }
 
-/// Drains the socket's `Out`s: a text is written, then its bytes leave `queued`; a close is
-/// written and ends the writer.
-async fn write_loop<S>(mut sink: S, mut rx: mpsc::UnboundedReceiver<Out>, queued: Arc<AtomicUsize>)
-where
+/// D-071.1: permits for a frame of `len` bytes from each semaphore in order, `min(len, cap)`
+/// from each, so a cap below one frame cannot deadlock. Dropping the future releases what it
+/// took. The permits are released when the actor drops the frame's command.
+async fn take_permits(inflight: &[Inflight; 3], len: usize) -> FramePermit {
+    let mut held = Vec::with_capacity(inflight.len());
+    for (sem, cap) in inflight {
+        let n = (len as u64).min(*cap).min(u64::from(u32::MAX)) as u32;
+        if n == 0 {
+            continue;
+        }
+        // Our semaphores are never closed.
+        if let Ok(p) = sem.clone().acquire_many_owned(n).await {
+            held.push(p);
+        }
+    }
+    FramePermit(held)
+}
+
+/// Drains the socket's `Out`s in order: a text is written, then its bytes leave `queued`; a
+/// close is written and ends the writer. While a write is pending, the queue is drained into a
+/// local backlog, so a close queued behind a blocked write is seen at once (D-075): the first
+/// close sets the deadline `now + close_timeout`, published on `close_at` for the reader, and
+/// the writer gives up at that deadline. Nothing after a close is taken from the queue. There
+/// is no write timeout without a close (Node has none: a slow honest download is never cut).
+async fn write_loop<S>(
+    mut sink: S,
+    mut rx: mpsc::UnboundedReceiver<Out>,
+    queued: Arc<AtomicUsize>,
+    close_timeout: Duration,
+    close_at: watch::Sender<Option<Instant>>,
+) where
     S: Sink<Message> + Unpin,
 {
-    while let Some(item) = rx.recv().await {
-        match item {
-            Out::Text(text) => {
-                let n = text.len();
-                let sent = sink.send(Message::Text(text.as_ref().into())).await;
+    let mut backlog: VecDeque<Out> = VecDeque::new();
+    let mut deadline: Option<Instant> = None;
+    let mut rx_open = true;
+    let note = |item: &Out, deadline: &mut Option<Instant>| {
+        if matches!(item, Out::Close(..)) && deadline.is_none() {
+            let at = Instant::now() + close_timeout;
+            *deadline = Some(at);
+            close_at.send_replace(Some(at));
+        }
+    };
+    loop {
+        let item = match backlog.pop_front() {
+            Some(item) => item,
+            None if rx_open => match rx.recv().await {
+                Some(item) => {
+                    note(&item, &mut deadline);
+                    item
+                }
+                None => return,
+            },
+            None => return,
+        };
+        let (msg, text_bytes) = match item {
+            Out::Text(text) => (Message::Text(text.as_ref().into()), Some(text.len())),
+            Out::Close(code, reason) => (Message::Close(Some(CloseFrame { code, reason: reason.into() })), None),
+        };
+        let send = sink.send(msg);
+        tokio::pin!(send);
+        let sent = loop {
+            let until = deadline;
+            tokio::select! {
+                biased;
+                r = &mut send => break Some(r.is_ok()),
+                _ = tokio::time::sleep_until(until.unwrap_or_else(Instant::now)), if until.is_some() => break None,
+                next = rx.recv(), if rx_open && until.is_none() => match next {
+                    Some(item) => {
+                        note(&item, &mut deadline);
+                        backlog.push_back(item);
+                    }
+                    None => rx_open = false,
+                },
+            }
+        };
+        match (sent, text_bytes) {
+            // The close deadline passed before this write finished.
+            (None, _) => return,
+            (Some(ok), Some(n)) => {
                 queued.fetch_sub(n, Ordering::SeqCst);
-                if sent.is_err() {
-                    break;
+                if !ok {
+                    return;
                 }
             }
-            Out::Close(code, reason) => {
-                let _ = sink.send(Message::Close(Some(CloseFrame { code, reason: reason.into() }))).await;
-                break;
-            }
+            (Some(_), None) => return,
         }
     }
 }
@@ -212,32 +300,79 @@ fn is_capacity_error(e: &axum::Error) -> bool {
     e.to_string().starts_with("Space limit exceeded")
 }
 
+/// What the reader knows about the socket's close (D-072, D-075).
+struct Closing {
+    /// No frame is forwarded any more: a close was queued (by the reader or anyone else).
+    stopped: bool,
+    /// When the connection is dropped unless the peer closed first.
+    deadline: Option<Instant>,
+    /// The writer still runs (its close watch is open).
+    watching: bool,
+}
+
+impl Closing {
+    /// The writer's close watch changed (or the writer ended).
+    fn on_watch(&mut self, changed: Result<(), watch::error::RecvError>, rx: &mut watch::Receiver<Option<Instant>>) {
+        if changed.is_err() {
+            self.watching = false;
+        }
+        if let Some(at) = *rx.borrow_and_update() {
+            self.deadline = Some(at);
+            self.stopped = true;
+            self.watching = false;
+        }
+    }
+}
+
 /// Reads the socket until it ends. A frame is forwarded to the document as text (binary
-/// frames are read as UTF-8, as `String(event.data)` does); read-only sockets' frames are
-/// dropped (C1: not observable). A message over the limit is closed 1009 (ys:800-807, and the
-/// transport's capacity error); shutdown closes 1001. Nothing is forwarded after a close.
+/// frames are read as UTF-8, as `String(event.data)` does) with its in-flight permits, which
+/// are taken before the next read (D-071.1); read-only sockets' frames are dropped (C1: not
+/// observable). A message over the limit is closed 1009 (ys:800-807, and the transport's
+/// capacity error); shutdown closes 1001; an actor that is gone (its mailbox closed or a send
+/// failed) closes 1011 SERVER_ERROR (D-072: an actor ending normally queued its own close
+/// first, and the writer ends at the first close). Nothing is forwarded after any close, and
+/// the reader returns at the writer's close deadline (D-075) unless the peer ends first.
 /// True when the transport failed the read for size: the stream cannot be read any more.
-async fn read_loop<S>(stream: &mut S, collab: &Collab, conn: &Conn, out: &mpsc::UnboundedSender<Out>) -> bool
+async fn read_loop<S>(
+    stream: &mut S,
+    collab: &Collab,
+    conn: &Conn,
+    out: &mpsc::UnboundedSender<Out>,
+    mut close_at: watch::Receiver<Option<Instant>>,
+) -> bool
 where
     S: Stream<Item = Result<Message, axum::Error>> + Unpin,
 {
     let max = collab.limits().max_message_bytes;
     let shutdown = collab.deps().shutdown.clone();
-    let mut closing = false;
+    let mut c = Closing { stopped: false, deadline: None, watching: true };
+    let close = |c: &mut Closing, code: u16, reason: &str| {
+        let _ = out.send(Out::Close(code, reason.into()));
+        c.stopped = true;
+    };
     loop {
+        let deadline = c.deadline;
         let msg = tokio::select! {
             msg = stream.next() => msg,
-            _ = shutdown.wait(), if !closing => {
-                let _ = out.send(Out::Close(CLOSE_GOING_AWAY, SHUTTING_DOWN.into()));
-                closing = true;
+            _ = shutdown.wait(), if !c.stopped => {
+                close(&mut c, CLOSE_GOING_AWAY, SHUTTING_DOWN);
                 continue;
             }
+            _ = conn.doc.closed(), if !c.stopped => {
+                close(&mut c, CLOSE_INTERNAL, SERVER_ERROR);
+                continue;
+            }
+            changed = close_at.changed(), if c.watching => {
+                c.on_watch(changed, &mut close_at);
+                continue;
+            }
+            _ = tokio::time::sleep_until(deadline.unwrap_or_else(Instant::now)), if deadline.is_some() => return false,
         };
         let text = match msg {
             None => return false,
             Some(Err(e)) => {
                 let too_big = is_capacity_error(&e);
-                if too_big && !closing {
+                if too_big && !c.stopped {
                     let _ = out.send(Out::Close(CLOSE_TOO_BIG, MESSAGE_TOO_BIG.into()));
                 }
                 return too_big;
@@ -246,18 +381,40 @@ where
             Some(Ok(Message::Binary(b))) => String::from_utf8_lossy(&b).into_owned(),
             Some(Ok(_)) => continue,
         };
-        if closing {
+        if c.stopped {
             continue;
         }
         if text.len() > max {
-            let _ = out.send(Out::Close(CLOSE_TOO_BIG, MESSAGE_TOO_BIG.into()));
-            closing = true;
+            close(&mut c, CLOSE_TOO_BIG, MESSAGE_TOO_BIG);
             continue;
         }
         if conn.permission == Permission::Read {
             continue;
         }
-        let _ = conn.doc.send(DocCmd::Frame { conn_id: conn.id, text, permit: FramePermit::default() });
+        // The socket is not read while the permits are short; a close meanwhile drops the frame.
+        let permit = loop {
+            tokio::select! {
+                p = take_permits(&conn.inflight, text.len()) => break Some(p),
+                _ = shutdown.wait() => {
+                    close(&mut c, CLOSE_GOING_AWAY, SHUTTING_DOWN);
+                    break None;
+                }
+                _ = conn.doc.closed() => {
+                    close(&mut c, CLOSE_INTERNAL, SERVER_ERROR);
+                    break None;
+                }
+                changed = close_at.changed(), if c.watching => {
+                    c.on_watch(changed, &mut close_at);
+                    if c.stopped {
+                        break None;
+                    }
+                }
+            }
+        };
+        let Some(permit) = permit else { continue };
+        if conn.doc.send(DocCmd::Frame { conn_id: conn.id, text, permit }).is_err() {
+            close(&mut c, CLOSE_INTERNAL, SERVER_ERROR);
+        }
     }
 }
 
@@ -271,7 +428,9 @@ where
     let (sink, mut stream) = socket.split();
     let (out, rx) = mpsc::unbounded_channel();
     let queued = Arc::new(AtomicUsize::new(0));
-    let writer = tokio::spawn(write_loop(sink, rx, queued.clone()));
+    let close_timeout = collab.limits().close_timeout;
+    let (close_at, close_rx) = watch::channel(None);
+    let mut writer = tokio::spawn(write_loop(sink, rx, queued.clone(), close_timeout, close_at));
     match connect(&collab, decision, &out, &queued).await {
         Err((code, reason)) => {
             let _ = out.send(Out::Close(code, reason.into()));
@@ -281,12 +440,16 @@ where
             let _ = tokio::time::timeout(CLOSE_LINGER, async { while stream.next().await.is_some() {} }).await;
         }
         Ok(conn) => {
-            let too_big = read_loop(&mut stream, &collab, &conn, &out).await;
+            let too_big = read_loop(&mut stream, &collab, &conn, &out, close_rx).await;
             let _ = conn.doc.send(DocCmd::Detach { conn_id: conn.id });
             collab.presence().leave(&conn.project_id, conn.id);
             drop(out);
             drop(conn);
-            let _ = writer.await;
+            // The writer ends once every sender is gone, or at its close deadline; one still
+            // blocked on a write after `close_timeout` is dropped with the connection.
+            if tokio::time::timeout(close_timeout, &mut writer).await.is_err() {
+                writer.abort();
+            }
             if too_big {
                 // The rest of the oversize message stays unread (the transport stopped reading):
                 // dropping the connection now would reset it before the client reads the 1009.
