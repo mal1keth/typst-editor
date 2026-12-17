@@ -178,6 +178,19 @@ describe("D-058(g): a bare cursor outside a word inserts an empty wrapper", () =
     expect(run(italic, "x ‸_e_ y")).toBe("x #emph[‸]_e_ y");
   });
 
+  it("D-059(f): a cursor touching *e* gets an empty wrapper, never the inner-word target", () => {
+    const red = (s: EditorState) => setTextColour(s, "red");
+    for (const [name, fn, open] of [
+      ["strike", strike, "#strike["],
+      ["underline", underline, "#underline["],
+      ["setTextColour", red, "#text(fill: red)["],
+      ["bold", bold, "#strong["],
+    ] as const) {
+      expect(run(fn, "x ‸*e* y"), name).toBe(`x ${open}‸]*e* y`);
+      expect(run(fn, "x *e*‸ y"), name).toBe(`x *e*${open}‸] y`);
+    }
+  });
+
   it("between spaces", () => {
     expect(run(bold, "a ‸ b")).toBe("a #strong[‸] b");
     expect(run(italic, "a ‸ b")).toBe("a #emph[‸] b");

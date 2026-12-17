@@ -56,6 +56,7 @@ const POOL = 8;
 /** Failing cases shown per category (FUZZ_EXAMPLES overrides; handy when fixing the commands). */
 const EXAMPLES = Number(env.FUZZ_EXAMPLES ?? 3);
 const FONT_DIR = decodeURIComponent(new URL("../../../public/fonts/typst/", import.meta.url).pathname);
+const KNOWN_IGNORED = /^warning: (rect was ignored during HTML export|underline was ignored during MathML export)\s*$/;
 const HTML_WARNING = "html export is under active development and incomplete";
 
 type Compiler = ReturnType<typeof createTypstCompiler>;
@@ -186,10 +187,11 @@ function cliOnce(body: string): Promise<CliResult> {
         .split("\n")
         .filter((l) => /^(warning|error)\b/.test(l))
         .filter((l) => !(l.startsWith("warning") && l.includes(HTML_WARNING)))
-        // D-057(e): HTML export drops shapes (`#box[#rect(…)]`); the box element stays, so the oracle still sees the paragraph.
-        .filter((l) => !(l.startsWith("warning") && l.includes("was ignored during HTML export")))
-        // D-058(d): MathML export drops underline(x) in maths (an export limit; the oracle does not judge it).
-        .filter((l) => !(l.startsWith("warning") && l.includes("was ignored during MathML export")));
+        // D-059(g): only the exports' known drops are exempt. Running the fuzz (1,500 cases) produced exactly:
+        //   "rect was ignored during HTML export"       (D-057(e): `#box[#rect(…)]`; the box element stays)
+        //   "underline was ignored during MathML export" (D-058(d): `underline(x)` in maths)
+        // Any other "ignored" warning (another element, or the same one in another export) fails the case.
+        .filter((l) => !KNOWN_IGNORED.test(l));
       const problems = [...diags];
       if (code !== 0) problems.unshift(`exit code ${code}`);
       resolve({ problem: problems.join("; "), html: concat(out) });
@@ -1437,8 +1439,9 @@ function check(c: Case, before: Rendered, after: Rendered): { category: Category
   if (kinds(A) !== kinds(B)) return { category: "I-2 structure", message: `block kinds [${kinds(A)}] -> [${kinds(B)}]` };
   // Step 4: every block's text stays, except one block for literal commands.
   // Q-08: footnote entries are judged as blocks of their own (when the edit left their number alone).
-  const withNotes = before.notes.length === after.notes.length;
-  const all = (r: Rendered) => [...r.blocks, ...(withNotes ? r.notes : []), r.outside];
+  // D-059(g): the footnote section is always compared: same count, and the same text except the intended edit.
+  if (before.notes.length !== after.notes.length) return { category: "I-2 structure", message: `footnote entries ${before.notes.length} -> ${after.notes.length}` };
+  const all = (r: Rendered) => [...r.blocks, ...r.notes, r.outside];
   const AA = all(before);
   const BB = all(after);
   if (["bold", "italic", "underline"].includes(c.cmd.base) && inMaths(c.gen.doc, c.sel)) return checkMaths(c, AA, BB);
@@ -1837,8 +1840,24 @@ it("oracle self-check: D-058 intended outputs pass, wrong ones fail", async () =
     // Q-08: whitespace-only changes next to an inserted empty wrapper are allowed; any other change is not.
     ["superscript", null, "alpha. ‸#footnote[A note.] More text.", "alpha. #super[]#footnote[A note.] More text.", true],
     ["superscript", null, "alpha. ‸#footnote[A note.] More text.", "alpha. #super[]#footnote[A note.] Mxre text.", false],
+    // D-059(g): the footnote section is compared: an edit elsewhere must not change a footnote's text or drop it.
+    ["bold", null, "«Text» one#footnote[A note.] more.", "*Text* one#footnote[A note.] more.", true],
+    ["bold", null, "«Text» one#footnote[A note.] more.", "*Text* one#footnote[A nxte.] more.", false],
+    ["bold", null, "«Text» one#footnote[A note.] more.", "*Text* one more.", false],
+    // D-059(g): an unexpected element ignored during export fails the case.
+    ["bold", null, "a ‸ b", "a #circle(width: 1em) b", false],
   ];
   const wrong: string[] = [];
+  // D-059(g): the warning filter exempts only the known drops.
+  for (const [src, ok] of [
+    ["#box[#rect(width: 1em)]", true],
+    ["$underline(x)$", true],
+    ["#circle(width: 1em)", false],
+    ["#box[#line(length: 1em)]", false],
+  ] as const) {
+    const r = await cli(src);
+    if (ok !== (r.problem === "")) wrong.push(`warning filter: ${JSON.stringify(src)} ${ok ? "should be exempt" : "should fail"}: ${r.problem}`);
+  }
   await Promise.all(
     rows.map(async ([base, arg, input, output, pass], i) => {
       const { doc, s } = parse(input);
