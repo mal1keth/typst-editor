@@ -3,7 +3,8 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { EditorState } from "@codemirror/state";
 import { EditorView } from "@codemirror/view";
 import { jumpAnnotation } from "@/lib/jump";
-import { startJumpReplacement, type SyncSource } from "./jumpReplacement";
+import { setJumpLine } from "./jumpHighlight";
+import { REPLACEMENT_LIFETIME_MS, startJumpReplacement, type SyncSource } from "./jumpReplacement";
 
 // jsdom lacks layout methods CodeMirror measures with.
 const zeroRect = () =>
@@ -112,7 +113,7 @@ describe("startJumpReplacement (D-036)", () => {
     clock.t = 2500;
     await sync();
     expectReplaced(recs, true);
-    expect((spec().effects as unknown[]).length).toBe(1);
+    expect((spec().effects as unknown[]).length).toBe(2);
     expect(onEnd).toHaveBeenCalledTimes(1);
     expect(repl.ended).toBe(true);
     expect(source.listeners.size).toBe(0);
@@ -130,7 +131,7 @@ describe("startJumpReplacement (D-036)", () => {
     clock.t = 3001;
     await sync();
     expectReplaced(recs, false);
-    expect("effects" in spec()).toBe(false);
+    expect((spec().effects as unknown[]).length).toBe(1);
     expect(onEnd).toHaveBeenCalledTimes(1);
   });
 
@@ -158,8 +159,6 @@ describe("startJumpReplacement (D-036)", () => {
 
   it("end() before the sync stops everything and is idempotent", async () => {
     const { recs, repl, source, onEnd } = setup();
-    const onSync = vi.spyOn(source, "onSync");
-    void onSync;
     const captured = [...source.listeners][0]!;
     repl.end();
     expect(onEnd).toHaveBeenCalledTimes(1);
@@ -260,5 +259,59 @@ describe("startJumpReplacement (D-036)", () => {
     clock.t = 1500;
     await sync();
     expectReplaced(recs, false);
+  });
+});
+
+describe("re-flash and lifetime timer (D-042.1-2)", () => {
+  it("R1: re-placement without scroll has one effect, setJumpLine at pos", async () => {
+    const { clock, sync, spec } = setup();
+    clock.t = 3001;
+    await sync();
+    const effects = spec().effects as { is(t: unknown): boolean; value: unknown }[];
+    expect(effects).toHaveLength(1);
+    expect(effects[0]!.is(setJumpLine)).toBe(true);
+    expect(effects[0]!.value).toBe(6);
+  });
+
+  it("R1: re-placement with scroll has scroll + setJumpLine", async () => {
+    const { clock, sync, spec } = setup();
+    clock.t = 1500;
+    await sync();
+    const effects = spec().effects as { is(t: unknown): boolean; value: unknown }[];
+    expect(effects).toHaveLength(2);
+    expect(sameType(effects[0], EditorView.scrollIntoView(0))).toBe(true);
+    expect(effects[1]!.is(setJumpLine)).toBe(true);
+    expect(effects[1]!.value).toBe(6);
+  });
+
+  it("R2: re-placement onto changed text flashes the new position", async () => {
+    const { view, sync, dispatch } = setup();
+    view.dispatch({ changes: { from: 0, insert: "line\n" } });
+    dispatch.mockClear();
+    await sync();
+    const effects = (dispatch.mock.calls[0]![0] as unknown as { effects: { is(t: unknown): boolean; value: unknown }[] })
+      .effects;
+    const flash = effects.find((e) => e.is(setJumpLine))!;
+    expect(flash.value).toBe(11);
+  });
+
+  it("R3: the lifetime timer ends an unsynced replacement", async () => {
+    vi.useFakeTimers();
+    try {
+      const { recs, repl, source, onEnd, dispatch } = setup();
+      vi.advanceTimersByTime(REPLACEMENT_LIFETIME_MS);
+      expect(repl.ended).toBe(true);
+      expect(onEnd).toHaveBeenCalledTimes(1);
+      expect(source.listeners.size).toBe(0);
+      expect(dispatch).not.toHaveBeenCalled();
+      source.isSynced = true;
+      source.fire();
+      await Promise.resolve();
+      vi.advanceTimersByTime(10);
+      expect(recs).toHaveLength(0);
+      expect(onEnd).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
