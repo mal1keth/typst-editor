@@ -79,7 +79,7 @@ Send the SHA to the coordinating session.
 Check with `git branch --list 'swarm/R-WS-*'` and `git worktree list`. A `+` in the branch list means a
 worktree is checked out.
 - **WS-11b, mirror and ceilings wired into the actor, plus apply-process tests:** branch `swarm/R-WS-11b-a1`.
-- **WS-SOCK, socket tests for validation, cost and budgets, plus D-064's unit test:** branch `swarm/R-WS-SOCK-a1`.
+- **WS-SOCK attempt 2, socket tests for validation, cost and budgets (D-066 corrects D-064):** branch `swarm/R-WS-SOCK-a2`. Attempt 1 found the D-064 error and the kill close order (D-066.2, given to WS-11b).
 
 If a worker is gone (its session ended), see what its branch holds. Commit any WIP in its worktree, then start a
 fresh worker on that branch. Never resume a worker by message (FIELD_GUIDE).
