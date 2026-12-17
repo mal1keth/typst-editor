@@ -70,6 +70,7 @@ Send the SHA to the coordinating session.
 Check with `git branch --list 'swarm/R-WS-*'` and `git worktree list`. A `+` in the branch list means a
 worktree is checked out.
 - **WS-08b, the document actor** (D-061): branch `swarm/R-WS-08b-a1`. WS-04 is merged (D-062).
+- **HD-1, the history-diff CPU bound** (D-057, translated from Phase C's history.ts): branch `swarm/R-HD-1-a1`.
 - **WS-08a, the socket layer** (route, authorize, presence, Collab API; D-061): branch `swarm/R-WS-08a-a1`.
 
 If a worker is gone (its session ended), see what its branch holds. Commit any WIP in its worktree, then start a
@@ -87,7 +88,7 @@ fresh worker on that branch. Never resume a worker by message (FIELD_GUIDE).
      flushes docs before the token check".
 4. **WS-13**, calibration: recalibrate every limit for yrs and write `rust-server/docs/ws-limits.md`.
 5. **WS-14**, acceptance: attack, latency and memory tests, docs, the cut-over doc and the parity inventory.
-6. **D-057:** bound the history diff's CPU (jsdiff's 100 ms timeout; K7).
+6. **D-057:** running as HD-1 (see "In flight").
 7. **C, N9 line endings.**
    - Parity tests: local branch `n9/parity-line-endings` @ 6f293d1 (`tests/parity/test/github/line-endings.test.ts`).
    - Node reference: `fix/n9-line-endings` @ d9c8aed (`docs/line-endings-2026-12-17.md`; D-901 to D-909).
