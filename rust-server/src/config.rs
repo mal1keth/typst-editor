@@ -37,6 +37,14 @@ pub struct Config {
     pub thumbnail_debounce: Duration,
     pub yjs_save_debounce: Duration,
     pub yjs_gc: Duration,
+    /// C3's restore window (`YJS_RESTORE_WINDOW_MS`, D-055).
+    pub yjs_restore_window: Duration,
+    /// S1/S2's queued-bytes limit (`YJS_SYNC_BUFFER_BYTES`, D-055).
+    pub yjs_sync_buffer_bytes: u64,
+    /// The live documents' memory budget (`YJS_MEMORY_BUDGET_MB`, D-058.4).
+    pub yjs_memory_budget_mb: u64,
+    /// Small apply-process slots as configured; 0 = auto, see [Config::apply_workers] (D-058.4).
+    pub yjs_apply_workers: usize,
 }
 
 use crate::http::json::{is_js_space, js_trim};
@@ -98,13 +106,19 @@ pub fn parse_port_strict(raw: &str) -> Result<u16, ConfigError> {
 }
 
 /// Every variable `from_lookup` reads.
-const ENV_NAMES: [&str; 21] = [
+const ENV_NAMES: [&str; 25] = [
     "PORT", "NODE_ENV", "JWT_SECRET", "DATA_DIR", "BASE_URL", "CORS_ORIGIN", "GITHUB_CLIENT_ID",
     "GITHUB_CLIENT_SECRET", "GITHUB_OAUTH_URL", "GITHUB_API_URL", "WEB_DIST", "TEMPLATES_DIR",
     "TYPST_FONT_DIR", "TEMPLATE_OWNER_GITHUB_LOGIN", "TYPST_BIN", "GUEST_CLEANUP_FIRST_RUN_MS",
     "GUEST_CLEANUP_INTERVAL_MS", "THUMBNAIL_TIMEOUT_MS",
-    "THUMBNAIL_DEBOUNCE_MS", "YJS_SAVE_DEBOUNCE_MS", "YJS_GC_MS",
+    "THUMBNAIL_DEBOUNCE_MS", "YJS_SAVE_DEBOUNCE_MS", "YJS_GC_MS", "YJS_RESTORE_WINDOW_MS",
+    "YJS_SYNC_BUFFER_BYTES", "YJS_MEMORY_BUDGET_MB", "YJS_APPLY_WORKERS",
 ];
+
+/// `YJS_APPLY_WORKERS=0` (auto): min(2, cores - 1), at least 1 (D-058.4).
+pub fn auto_apply_workers(cores: usize) -> usize {
+    cores.saturating_sub(1).clamp(1, 2)
+}
 
 /// A variable that is set but not valid UTF-8 is a config error naming it.
 fn check_utf8(get_os: impl Fn(&str) -> Option<OsString>) -> Result<(), ConfigError> {
@@ -145,14 +159,14 @@ impl Config {
             get(name).filter(|v| !v.is_empty()).unwrap_or_else(|| default.to_string())
         };
         // Like apps/server/src/lib/env.ts envInt: all ASCII digits after trimming, else the default.
-        let int_ms = |name: &str, default: u64| -> Duration {
-            let ms = get(name)
+        let int = |name: &str, default: u64| -> u64 {
+            get(name)
                 .map(|v| js_trim(&v).to_string())
                 .filter(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()))
                 .and_then(|v| v.parse::<u64>().ok())
-                .unwrap_or(default);
-            Duration::from_millis(ms)
+                .unwrap_or(default)
         };
+        let int_ms = |name: &str, default: u64| -> Duration { Duration::from_millis(int(name, default)) };
         // Like envUrl: trailing slashes removed, unset or empty -> default.
         let url = |name: &str, default: &str| -> String {
             match get(name).filter(|v| !v.is_empty()) {
@@ -193,7 +207,20 @@ impl Config {
             thumbnail_debounce: int_ms("THUMBNAIL_DEBOUNCE_MS", 30_000),
             yjs_save_debounce: int_ms("YJS_SAVE_DEBOUNCE_MS", 5_000),
             yjs_gc: int_ms("YJS_GC_MS", 60_000),
+            yjs_restore_window: int_ms("YJS_RESTORE_WINDOW_MS", 10_000),
+            yjs_sync_buffer_bytes: int("YJS_SYNC_BUFFER_BYTES", 8_388_608),
+            yjs_memory_budget_mb: int("YJS_MEMORY_BUDGET_MB", 1024),
+            yjs_apply_workers: usize::try_from(int("YJS_APPLY_WORKERS", 0)).unwrap_or(0),
         })
+    }
+
+    /// Small apply-process slots: `YJS_APPLY_WORKERS`, or [auto_apply_workers] of this machine's
+    /// cores when it is 0.
+    pub fn apply_workers(&self) -> usize {
+        match self.yjs_apply_workers {
+            0 => auto_apply_workers(std::thread::available_parallelism().map_or(1, |n| n.get())),
+            n => n,
+        }
     }
 }
 
@@ -294,6 +321,52 @@ mod tests {
         }
         assert_eq!(d("YJS_GC_MS", "7").yjs_gc, Duration::from_millis(7));
         assert_eq!(d("GUEST_CLEANUP_FIRST_RUN_MS", "9").guest_cleanup_first_run, Duration::from_millis(9));
+    }
+
+    #[test]
+    fn yjs_hooks_defaults_and_parsing() {
+        let c = cfg(&[]).unwrap();
+        assert_eq!(c.yjs_restore_window, Duration::from_millis(10_000));
+        assert_eq!(c.yjs_sync_buffer_bytes, 8_388_608);
+        assert_eq!(c.yjs_memory_budget_mb, 1024);
+        assert_eq!(c.yjs_apply_workers, 0);
+        let c = cfg(&[
+            ("YJS_RESTORE_WINDOW_MS", " 250 "),
+            ("YJS_SYNC_BUFFER_BYTES", "4096"),
+            ("YJS_MEMORY_BUDGET_MB", "\u{FEFF}64"),
+            ("YJS_APPLY_WORKERS", "3"),
+        ])
+        .unwrap();
+        assert_eq!(c.yjs_restore_window, Duration::from_millis(250));
+        assert_eq!(c.yjs_sync_buffer_bytes, 4096);
+        assert_eq!(c.yjs_memory_budget_mb, 64);
+        assert_eq!(c.yjs_apply_workers, 3);
+        assert_eq!(c.apply_workers(), 3);
+        for bad in ["", "abc", "-5", "1.5", "2k", "1e3", "99999999999999999999999"] {
+            let c = cfg(&[
+                ("YJS_RESTORE_WINDOW_MS", bad),
+                ("YJS_SYNC_BUFFER_BYTES", bad),
+                ("YJS_MEMORY_BUDGET_MB", bad),
+                ("YJS_APPLY_WORKERS", bad),
+            ])
+            .unwrap();
+            assert_eq!(c.yjs_restore_window, Duration::from_millis(10_000), "{bad}");
+            assert_eq!(c.yjs_sync_buffer_bytes, 8_388_608, "{bad}");
+            assert_eq!(c.yjs_memory_budget_mb, 1024, "{bad}");
+            assert_eq!(c.yjs_apply_workers, 0, "{bad}");
+        }
+        assert_eq!(cfg(&[("YJS_RESTORE_WINDOW_MS", "0")]).unwrap().yjs_restore_window, Duration::ZERO);
+    }
+
+    #[test]
+    fn apply_workers_auto() {
+        assert_eq!(auto_apply_workers(0), 1);
+        assert_eq!(auto_apply_workers(1), 1);
+        assert_eq!(auto_apply_workers(2), 1);
+        assert_eq!(auto_apply_workers(3), 2);
+        assert_eq!(auto_apply_workers(10), 2);
+        let auto = cfg(&[("YJS_APPLY_WORKERS", "0")]).unwrap().apply_workers();
+        assert!((1..=2).contains(&auto));
     }
 
     #[test]

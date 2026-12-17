@@ -4,6 +4,10 @@ use tracing_subscriber::EnvFilter;
 use typst_editor_server::config::Config;
 
 fn main() {
+    // An apply process (ws-port-plan §2.5): no tracing, no config, no runtime.
+    if std::env::args().any(|a| a == "--collab-worker") {
+        std::process::exit(typst_editor_server::ws::worker::run());
+    }
     if std::env::args().any(|a| a == "--healthcheck") {
         std::process::exit(if typst_editor_server::healthcheck() { 0 } else { 1 });
     }

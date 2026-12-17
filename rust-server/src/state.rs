@@ -12,7 +12,9 @@ use crate::error::AppError;
 use crate::security::rate_limit::FixedWindowStore;
 use crate::storage::Storage;
 use crate::thumbnails::Thumbnails;
-use crate::ws::Collab;
+use crate::ws::limits::Limits;
+use crate::ws::pool::{ApplyPool, PoolConfig};
+use crate::ws::{Collab, CollabDeps};
 
 /// Process-wide shutdown signal: background jobs and sockets watch it.
 #[derive(Clone)]
@@ -72,17 +74,41 @@ impl AppState {
             .timeout(Duration::from_secs(30))
             .build()
             .map_err(AppError::internal)?;
+        let storage = Storage::new(&config.data_dir);
+        let thumbnails = Thumbnails::new(config.clone(), db.clone(), shutdown.clone());
+        let project_locks = crate::locks::ProjectLocks::default();
+        // Apply processes are this binary run with `--collab-worker`; they spawn on first use.
+        let limits = Limits::from_config(&config);
+        let pool = ApplyPool::new(PoolConfig {
+            exe: std::env::current_exe().map_err(AppError::internal)?,
+            small_slots: limits.apply_workers,
+            apply_deadline: limits.apply_deadline,
+            job_deadline: limits.job_deadline,
+            load_deadline: limits.load_deadline,
+            large_structs: limits.large_structs,
+            quarantine_for: limits.quarantine_for,
+            idle_drop: limits.idle_drop,
+        });
+        let collab = Collab::new(CollabDeps {
+            config: config.clone(),
+            db: db.clone(),
+            storage: storage.clone(),
+            thumbnails: thumbnails.clone(),
+            locks: project_locks.clone(),
+            shutdown: shutdown.clone(),
+            pool: Some(pool),
+        });
         Ok(AppState {
-            storage: Storage::new(&config.data_dir),
-            thumbnails: Thumbnails::new(config.clone(), db.clone(), shutdown.clone()),
+            storage,
+            thumbnails,
             config,
             db,
             http,
             rate_limits: Arc::new(FixedWindowStore::new()),
             last_seen: Arc::new(LastSeenThrottle::new()),
-            collab: Collab::new(),
+            collab,
             shutdown,
-            project_locks: crate::locks::ProjectLocks::default(),
+            project_locks,
         })
     }
 }
