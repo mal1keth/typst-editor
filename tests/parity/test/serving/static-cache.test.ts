@@ -240,6 +240,14 @@ describe("static ranges, decoded paths and large files", () => {
     expect(res.body.equals(file("assets/plain-4.js").subarray(2, 6))).toBe(true);
   });
 
+  it("HEAD ignores Range: 200 with the full length", async () => {
+    const res = await request(S, "HEAD", "/assets/plain-4.js", { headers: { range: "bytes=0-0" } });
+    expect(res.status).toBe(200);
+    expect(res.headers["content-length"]).toBe(String(size("assets/plain-4.js")));
+    expect(res.headers["content-range"]).toBeUndefined();
+    expect(res.body.length).toBe(0);
+  });
+
   it("classifies /assets on the decoded path", async () => {
     const missing = await request(S, "GET", "/%61ssets/missing.js");
     expect(missing.status).toBe(404);

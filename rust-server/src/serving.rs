@@ -179,7 +179,10 @@ fn parse_int(s: &str) -> Option<u64> {
     let t = s.trim_start();
     let t = t.strip_prefix('+').unwrap_or(t);
     let end = t.bytes().take_while(u8::is_ascii_digit).count();
-    t[..end].parse().ok()
+    if end == 0 {
+        return None;
+    }
+    Some(t[..end].parse().unwrap_or(u64::MAX))
 }
 
 fn accept_encodings(headers: &HeaderMap) -> Vec<String> {
@@ -259,7 +262,8 @@ impl Serving {
         }
         let range = req_headers.get(header::RANGE).and_then(|v| v.to_str().ok()).unwrap_or("");
         let is_head = method == Method::HEAD;
-        let res = if range.is_empty() {
+        // Range applies only to GET (RFC 9110 14.2): HEAD ignores it.
+        let res = if range.is_empty() || is_head {
             let body = if is_head { Body::empty() } else { stream_body(file, size) };
             builder.status(StatusCode::OK).header(header::CONTENT_LENGTH, size).body(body)
         } else {
@@ -450,6 +454,48 @@ mod tests {
         assert_eq!(st, StatusCode::PARTIAL_CONTENT);
         assert_eq!(content_range(&h), "bytes 0-9/10");
         assert_eq!(body, b"0123456789");
+    }
+
+    async fn head(s: &Serving, rel: &str, range: &str) -> (StatusCode, HeaderMap, Vec<u8>) {
+        let mut h = HeaderMap::new();
+        h.insert(header::RANGE, HeaderValue::from_str(range).unwrap());
+        let res = s.serve_file(&h, &Method::HEAD, rel).await.expect("served");
+        let (parts, body) = res.into_parts();
+        let bytes = axum::body::to_bytes(body, usize::MAX).await.unwrap().to_vec();
+        (parts.status, parts.headers, bytes)
+    }
+
+    #[tokio::test]
+    async fn head_ignores_range() {
+        let (data, dist) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        std::fs::write(dist.path().join("a.bin"), b"0123456789").unwrap();
+        let s = serving(data.path(), dist.path());
+        let (st, h, body) = head(&s, "a.bin", "bytes=0-0").await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(h.get(header::CONTENT_LENGTH).unwrap(), "10");
+        assert!(h.get(header::CONTENT_RANGE).is_none());
+        assert!(body.is_empty());
+    }
+
+    #[tokio::test]
+    async fn head_range_on_empty_file_is_200() {
+        let (data, dist) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        std::fs::write(dist.path().join("e.bin"), b"").unwrap();
+        let s = serving(data.path(), dist.path());
+        let (st, h, body) = head(&s, "e.bin", "bytes=0-").await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(h.get(header::CONTENT_LENGTH).unwrap(), "0");
+        assert!(body.is_empty());
+    }
+
+    #[tokio::test]
+    async fn oversized_range_start_is_416() {
+        let (data, dist) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        std::fs::write(dist.path().join("a.bin"), b"0123456789").unwrap();
+        let s = serving(data.path(), dist.path());
+        let (st, h, _) = get(&s, "a.bin", Some("bytes=99999999999999999999-")).await;
+        assert_eq!(st, StatusCode::RANGE_NOT_SATISFIABLE);
+        assert_eq!(content_range(&h), "bytes */10");
     }
 
     #[tokio::test]
