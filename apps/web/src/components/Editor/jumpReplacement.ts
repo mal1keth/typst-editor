@@ -1,6 +1,8 @@
+import type { StateEffect } from "@codemirror/state";
 import { EditorView } from "@codemirror/view";
 import { jumpAnnotation } from "@/lib/jump";
 import { mapOffset } from "@/lib/textMap";
+import { setJumpLine } from "./jumpHighlight";
 
 /** The re-placement scrolls only if it runs within this long of being started. */
 export const RESCROLL_WINDOW_MS = 2000;
@@ -61,12 +63,16 @@ export function startJumpReplacement(opts: JumpReplacementOptions): JumpReplacem
         selection: { anchor: pos },
         annotations: jumpAnnotation.of(true),
       };
+      const effects: StateEffect<unknown>[] = [setJumpLine.of(pos)];
       if (!scrolled && now() - placedAt <= RESCROLL_WINDOW_MS) {
-        spec.effects = [EditorView.scrollIntoView(pos, { y: "center" })];
+        effects.unshift(EditorView.scrollIntoView(pos, { y: "center" }));
       }
+      spec.effects = effects;
       view.dispatch(spec);
     });
   });
+
+  const timer = setTimeout(() => repl.end(), REPLACEMENT_LIFETIME_MS);
 
   const repl: JumpReplacement = {
     noteScroll() {
@@ -75,6 +81,7 @@ export function startJumpReplacement(opts: JumpReplacementOptions): JumpReplacem
     end() {
       if (ended) return;
       ended = true;
+      clearTimeout(timer);
       unsubscribe();
       view.scrollDOM.removeEventListener("wheel", onScrollEvent, passive);
       view.scrollDOM.removeEventListener("touchmove", onScrollEvent, passive);
