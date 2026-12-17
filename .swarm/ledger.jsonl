@@ -114,3 +114,5 @@
 {"leaf": "F-R12", "attempt": 1, "status": "done", "branch": "swarm/R-F-R12-a1", "commit": "b39af49", "note": "old binary 4/50 parity loop failures, fixed 50/50; socket unit test cannot fail on macOS loopback (guard only)"}
 {"leaf": "YP-1", "attempt": 1, "status": "done", "branch": "swarm/R-YP-1-a1", "commit": "edcbf9c", "note": "root cause: ItemContent::splice copies right half (block.rs:2096), 91% memmove; guess (Vec insert) refuted for deleteSplits"}
 {"leaf": "YP-3", "attempt": 1, "status": "done", "branch": "swarm/R-YP-3-a1", "commit": "70f5805", "note": "same-binary smoke: a/b 0.76-1.02 under load 25-76 on 8 cores"}
+{"leaf": "YP-2", "attempt": 1, "status": "done", "branch": "swarm/R-YP-2-a1", "commit": "f481e51", "note": "vendored pristine fadc2ed; deleteSplits 500k 14s -> 306ms; upstream full suite incl. 7 data tests: 409+34 -> 411+34"}
+{"leaf": "YP-2b", "attempt": 1, "status": "done", "branch": "swarm/R-YP-2b-a1", "commit": "915bd50", "note": "capacity compaction, manual Clone, pointer guard test; Item 160->168; hash proven on pristine"}
