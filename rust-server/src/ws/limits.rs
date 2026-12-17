@@ -2,7 +2,8 @@
 //! (PROPOSED D-055). The Yjs-dependent numbers were calibrated for yrs by WS-13 (§3.6, C1-C7):
 //! rust-server/docs/ws-limits.md gives each one's measurement and margin. The rules WS-13 found no
 //! value for at a 250 ms deadline were resolved by D-068 (2 s deadline, C2's two limits raised to
-//! match). Implemented by WS-03.
+//! match). EST-1 recalibrated C1-C5 after the chunked block list (yrs's third patch): every C2
+//! limit is again 125 ms / k with ≥ 2 × honest. Implemented by WS-03.
 //!
 //! Sources (D-059): Node v2 yjs-server.ts:78-81 (restores, sync buffer), Phase C apply-cost.ts:117-149
 //! (counts, covered structs, reset window), validate-update.ts:26-28 (4 clients; 2³¹ is
@@ -44,11 +45,11 @@ pub struct Limits {
     // Cost (§3.2), calibrated by C1-C2 (ws-limits.md). Counts are Phase C's (D-066.1).
     pub max_new_structs: u64,
     pub max_new_ranges: u64,
-    /// C2 at D-068.1's 2 s deadline: ≥ 2 × honest replace-all (ws-limits.md).
+    /// C2 (EST-1): 125 ms / k on the chunked block list, ≥ 2 × honest (ws-limits.md).
     pub max_bytes_moved: u64,
     pub max_covered: u64,
     pub max_integration_steps: u64,
-    /// C2 at D-068.1's 2 s deadline: as `max_bytes_moved` (ws-limits.md).
+    /// C2 (EST-1): as `max_bytes_moved` (ws-limits.md).
     pub max_merge_moves: u64,
 
     // Budgets (§3.3), copied from Phase C (K3); C6 checks honest typing against them.
@@ -216,14 +217,16 @@ impl Limits {
 
             max_new_structs: 150_000,
             max_new_ranges: 250_000,
-            // D-068.1: ≥ 2 × honest 2.35e10; 2 s / 30.3 ps per byte = 6.6e10.
-            max_bytes_moved: 25_000_000_000,
-            // C2: 125 ms / 68.4 ns per covered block (wideDelete), floored to 2 digits.
-            max_covered: 1_800_000,
-            // C2: 125 ms / 117 ns per step (rightNullEarlyOrigin), floored to 2 digits.
+            // EST-1 (chunked block list): 125 ms / 25.2 ps per byte (inFrameDeleteSplits 50k),
+            // floored to 2 digits; ≥ 2 × honest 7.9e8 (replace-all 10,000).
+            max_bytes_moved: 4_900_000_000,
+            // EST-1: 125 ms / 72.5 ns per covered block (wideDelete), floored to 2 digits.
+            max_covered: 1_700_000,
+            // C2: 125 ms / 116 ns per step (rightNullEarlyOrigin), floored to 2 digits.
             max_integration_steps: 1_000_000,
-            // D-068.1: ≥ 2 × honest 5.5e8; 2 s / 0.405 ns per move = 4.9e9.
-            max_merge_moves: 600_000_000,
+            // EST-1: 125 ms / 0.682 ns per move (select-all delete 100k), floored to 2 digits;
+            // ≥ 2 × honest 7.3e6 (replace-all 9,000 on 30k edits).
+            max_merge_moves: 180_000_000,
 
             session_capacity_ms: 2_000.0,
             session_refill_ms: 200.0,
@@ -240,8 +243,9 @@ impl Limits {
             kill_cooldown: Duration::from_secs(5 * 60),
             bucket_idle_drop: Duration::from_secs(10 * 60),
 
-            // C5: yrs heap per struct minus text, worst of 200k, 500k and 1M structs.
-            bytes_per_struct: 214,
+            // C5: yrs heap per struct minus text, worst of 200k, 500k and 1M structs (EST-1:
+            // 190.5 B with the chunked block list, rounded up).
+            bytes_per_struct: 191,
             // C4: 3 × and 5 × V2_MAX = 200,221 structs (C3: the largest whole-state frame
             // within 8 MiB of JSON).
             soft_structs: 600_663,
@@ -316,7 +320,7 @@ mod tests {
         assert_eq!(l.refusals_to_stop, 1);
         assert_eq!(l.max_message_bytes, 1024);
         // Untouched fields keep their defaults.
-        assert_eq!(l.max_covered, 1_800_000);
+        assert_eq!(l.max_covered, 1_700_000);
         assert_eq!(l.job_deadline, Duration::from_secs(2));
     }
 
@@ -351,11 +355,11 @@ mod tests {
         let l = limits("");
         assert_eq!((l.max_restores, l.restore_window, l.sync_buffer_bytes), (5, Duration::from_secs(10), 8 * 1024 * 1024));
         assert_eq!((l.max_new_struct_clients, l.max_claims_per_session, l.slow_update), (4, 8, Duration::from_secs(1)));
-        assert_eq!((l.max_new_structs, l.max_new_ranges, l.max_covered), (150_000, 250_000, 1_800_000));
-        assert_eq!((l.bytes_per_struct, l.soft_structs, l.hard_structs), (214, 600_663, 1_001_105));
-        // D-068.1: the 2 s deadline and C2's two limits sized to it.
-        assert_eq!((l.max_integration_steps, l.max_merge_moves, l.reset_window), (1_000_000, 600_000_000, Duration::from_secs(10)));
-        assert_eq!(l.max_bytes_moved, 25_000_000_000);
+        assert_eq!((l.max_new_structs, l.max_new_ranges, l.max_covered), (150_000, 250_000, 1_700_000));
+        assert_eq!((l.bytes_per_struct, l.soft_structs, l.hard_structs), (191, 600_663, 1_001_105));
+        // EST-1: C2's limits on the chunked block list (the deadline stays D-068.1's 2 s).
+        assert_eq!((l.max_integration_steps, l.max_merge_moves, l.reset_window), (1_000_000, 180_000_000, Duration::from_secs(10)));
+        assert_eq!(l.max_bytes_moved, 4_900_000_000);
         assert_eq!((l.session_capacity_ms, l.session_refill_ms, l.identity_capacity_ms, l.identity_refill_ms), (2_000.0, 200.0, 6_000.0, 600.0));
         let cores = std::thread::available_parallelism().map_or(1, |n| n.get()) as f64;
         assert_eq!((l.process_capacity_ms, l.process_refill_ms, l.process_spend_window), (10_000.0 * cores, 700.0 * cores, Duration::from_secs(10)));

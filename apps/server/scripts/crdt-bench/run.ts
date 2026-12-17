@@ -479,7 +479,7 @@ type Term = (typeof TERMS)[number];
 const TARGET: [RegExp, Term | null][] = [
   [/^wideDelete/, "covered"],
   [/^(mergePairs|oneRangeMerges|exactRangeMerges)/, "merge_moves"],
-  [/^(frontSplits|twoFrameDeleteSplits|inFrameDeleteSplits)/, "bytes_moved"],
+  [/^(frontSplits|twoFrameDeleteSplits|inFrameDeleteSplits|freshReplaceAll)/, "bytes_moved"],
   [/^deleteSplits/, "new_ranges"],
   [/^(twoFrame|accumulated|chainInGap|rightNullEarlyOrigin)\(/, "integration_steps"],
   [/^(deletedChain|mergeBack)/, "new_structs"],

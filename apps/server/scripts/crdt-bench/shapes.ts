@@ -541,6 +541,41 @@ export function replaceAllOn(edits: number, occurrences: number): Built {
 }
 
 /**
+ * EST-1 (yrs-block-list.md §10): a replace-all of the first `occurrences` "foo" on a fresh 1 MB
+ * doc (one server block), written last-to-first (`descending`, as replaceAllOn) or first-to-last
+ * (what this app's editor writes). yrs's split_str scans from the block start, so the first
+ * order costs O(occurrences × offset).
+ */
+export function freshReplaceAll(occurrences: number, order: "descending" | "ascending"): Built {
+  const r = rng(8);
+  const parts: string[] = [];
+  for (let i = 0; i < 10_000; i++) parts.push(prose(r, 96) + " foo");
+  const base = serverDoc(parts.join(""));
+  const tab = tabOf(base);
+  const text = tab.getText(TEXT_KEY);
+  const str = text.toString();
+  const at: number[] = [];
+  for (let i = str.indexOf("foo"); i >= 0 && at.length < occurrences; i = str.indexOf("foo", i + 3)) at.push(i);
+  const updates = captured(tab, () =>
+    tab.transact(() => {
+      if (order === "descending") {
+        for (let k = at.length - 1; k >= 0; k--) {
+          text.delete(at[k], 3);
+          text.insert(at[k], "barbaz");
+        }
+      } else {
+        for (let k = 0; k < at.length; k++) {
+          const p = at[k] + 3 * k;
+          text.delete(p, 3);
+          text.insert(p, "barbaz");
+        }
+      }
+    }),
+  );
+  return { base, prelude: [], updates };
+}
+
+/**
  * Setup frames of `n` one-char items under client 9 that can never merge
  * (right origins alternate), then one delete range (a few bytes) over them all.
  */

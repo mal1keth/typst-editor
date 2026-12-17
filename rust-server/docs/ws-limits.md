@@ -5,6 +5,144 @@ yrs. Each section gives the constant, its value, how it was measured, and its ma
 §3.6 has no value that satisfies it, the value is **left as it was** and the conflict is reported
 (C-D044). Those are marked **unresolved**: the planner decides. D-068 resolved them: see
 [D-068 decisions](#d-068-decisions), which supersedes the "unresolved" values in the tables below.
+After the chunked block list, EST-1 recalibrated them again: see
+[After the chunked block list (EST-1)](#after-the-chunked-block-list-est-1), which supersedes both.
+
+## After the chunked block list (EST-1)
+
+yrs's third vendored patch (`vendor/yrs-chunked-block-list.patch`, [yrs-block-list.md](yrs-block-list.md))
+replaced the per-client `Vec` of blocks with a chunked list. The estimator still charged the old `Vec`
+memmove, so it estimated 1.17 × 10¹⁰ bytes moved for a replace-all that now applies in 12 ms. EST-1
+changes the model in `cost.rs`, re-runs WS-13's calibration and sets the limits from the same rules.
+**This section supersedes the C1-C2, C5 and C7 tables below where they differ.**
+
+### The model
+
+| Term | Before (WS-09) | EST-1 |
+|---|---|---|
+| list term, per split (bytes moved) | 24 B × every element after the split in the client's list | `24 × min(tail, CHUNK_MAX) + 44 × chunks_after(tail)`: a split moves at most one chunk (`CHUNK_MAX` = 1,024 blocks, 24 KiB), and each later chunk costs its prefix count (8 B) plus, on a full chunk's split, one entry in `chunks`, `starts` and `firsts` (36 B; charged on every split, an upper bound) |
+| merge drain (`merge_moves`) | every element after the drain | `min(tail, CHUNK_MAX) + 2 × chunks_after(tail)` (the prefix counts `remove_range` recomputes, and a possible chunk merge) |
+| string term | D-046.1's Σ min(left, right) per cut, ascending (D-047) | unchanged |
+| scan term (new) | not modelled | `SCAN_WEIGHT` (64) × Σ max(0, left − right) × bytes per unit, per cut, in the order yrs cuts |
+
+`chunks_after(tail)` = 4 × tail / 1,024 + 1 (0 when tail is 0): the chunked list keeps any two adjacent
+chunks above 512 blocks together (its I4), so this bounds the chunks after a position.
+
+**The scan term.** `split_str` (vendor `block.rs`) maps a UTF-16 offset to bytes by walking `chars()`
+from the start of the piece that holds the cut, so a cut costs O(left side). The estimator replays the
+cuts in the order yrs makes them (the update's items, clients from the highest and each in clock order,
+the origin then the right origin; then the delete set, per client in ascending clock order) and keeps
+each block's cuts so far in a sorted set, so every cut knows its piece [from, to). Where the left side
+is the smaller one, D-046.1's string term already charges it; the excess, left − right, is charged
+here, × `SCAN_WEIGHT`. Cuts made first-to-last (what this app's editor writes) have their piece start at
+the previous cut and pay nothing; cuts made last-to-first over one long block pay their offset from the
+block start, Σ O(k × L). The walk costs 1.32-1.35 ns per byte (fresh 1 MB doc, replace-all 1,000, 5,000
+and 10,000 last-to-first; descendingOriginSplits 1.34), 52-53× the 25.2 ps of a list-term byte;
+`SCAN_WEIGHT` is 64 (rounded up to a power of two), so the scan rows fit at about 21 ps per weighted
+byte, under the bytes-moved k. `CostReport`
+gains `bytes_scanned` (unweighted, informational; `bytes_moved` includes it × 64).
+
+A side effect: `descendingOriginSplits(50k)`, which WS-13 left "not estimated" (K1), is now refused
+by its scan term (1.6 × 10¹¹ bytes moved; apply 3,360 ms).
+
+Known approximation: cuts that halve a block repeatedly (left ≈ right) are charged only the string
+term for their walk. Their total walk is at most L × log₂ L per block of L bytes, about 2 × 10⁸ bytes for
+an 8 MiB frame (≈ 250 ms at 1.3 ns/B): the deadline bounds it.
+
+### Machine and method
+
+As WS-13 (below): Apple M1 Pro, 8 cores, release build of `crdt_bench` and the server at 804d6f8 plus
+this change, `run.ts --calib` (3 interleaved rounds of fresh processes; each time is the median of 3),
+two complete runs, the worse value used. The numbers below come from two runs under the two-slot
+`heavy.sh` in **exclusive** mode (`HEAVY_EXCLUSIVE=1`, no other heavy job on the machine):
+
+- **Run A:** load 1.97 / 4.23 / 5.55 (min / median / max, 1-min average) during C1, 1.83-2.06 during
+  the holds.
+- **Run B:** load 1.59 / 2.34 / 3.50 during C1, 2.46-3.09 during the holds.
+
+The two runs agree within 10% on every row that sets a number (most within 3%). Two earlier runs under
+the old one-slot `heavy.sh`, which did not exclude a second-slot job, were 1-10% slower (wideDelete(500k)
+40.0 ms against 36.1); they are not used.
+
+`fixtures.ts --calib` gains four rows (`freshReplaceAll` in `shapes.ts`): a fresh 1 MB document (one
+server block, "foo" every ~100 characters) on which a tab replaces the first k "foo" with "barbaz" in one
+transaction, last-to-first (attacks, k = 1,000, 5,000, 10,000) and first-to-last (honest, k = 10,000).
+`run.ts` charges the attack rows to bytes moved. `crdt_bench`'s report adds `bytes_scanned`.
+
+### C1-C2: the fit and the limits
+
+L = floor2(125 ms / k), as WS-13. 125 ms is half of a 250 ms deadline, so the limits hold for any
+deadline the planner picks from 250 ms up (item C7 below), and at today's 2 s.
+
+| Constant | WS-13 / D-068 | **EST-1** | k (worst row, worse run) | Largest must-accept honest | 2 × honest | Its apply × 4 | Verdict |
+|---|---:|---:|---|---|---:|---:|---|
+| `max_bytes_moved` | 25,000,000,000 | **4,900,000,000** | 25.2 ps/B (inFrameDeleteSplits 50k, 36 ms) | 787,109,490 (e. replace-all 10,000) | 1,574,218,980 | 59 ms | fits: 6.2 × the honest maximum |
+| `max_merge_moves` | 600,000,000 | **180,000,000** | 0.682 ns/move (select-all delete 100k, honest; attacks 0.10-0.40) | 7,286,642 (replace-all 9,000 on 30k edits) | 14,573,284 | 49 ms | fits: 25 × the honest maximum; select-all 330k (may refuse) 1.02 × 10⁸ is admitted |
+| `max_covered` | 1,800,000 | **1,700,000** | 72.5 ns/block (wideDelete 1.5M and 3M) | 19,557 (restore) | 39,114 | 11 ms | fits |
+| `max_integration_steps` | 1,000,000 | 1,000,000 | 116 ns/step (rightNullEarlyOrigin 2k) | 71,689 (undo select-all 50k) | 143,378 | 142 ms | fits |
+| `max_new_structs` (Phase C, D-066.1) | 150,000 | 150,000 | 496 ns/struct (undo select-all 50k) | 71,689 | 143,378 | 142 ms | cap: 74 ms at k |
+| `max_new_ranges` (Phase C, D-066.1) | 250,000 | 250,000 | 1,083 ns/range (the honest first-to-last replace-all, whose dominant term under the fit is ranges; its time is its 10k items' integration; deleteSplits 500k is about 485 ns) | 10,000 | 20,000 | 43 ms | cap: 271 ms at the honest row's k, 121 ms at deleteSplits' |
+
+Estimates of the honest rows, before and after: replace-all 9,000 on a 30k-edit doc 1.17 × 10¹⁰ →
+7.55 × 10⁸ bytes moved and 2.74 × 10⁸ → 7.29 × 10⁶ merge moves; replace-all 10,000 4.41 × 10⁹ →
+7.87 × 10⁸; undo select-all 50k 2.99 × 10⁹ → 2.93 × 10⁸; select-all delete 330k 5.8 × 10⁹ → 1.02 × 10⁸
+merge moves. The first-to-last replace-all on the fresh 1 MB doc estimates 6.1 × 10⁷ (80× under).
+
+With these limits, **no honest row is refused** and **no admitted row applies in more than 125 ms**
+(`run.ts`'s two lists are empty). The admitted rows above 62.5 ms are wideDelete(1.5M) at 109 ms and the
+last-to-first replace-all 1,000 at 67 ms. Refused: wideDelete(3M)
+(covered), the merge-group attacks (merge moves), two-frame siblings, chain-in-gap, rightNullEarlyOrigin
+and the later accumulated-siblings frames (steps), deleteSplits(500k) (ranges), deletedChain(1M)
+(structs), descendingOriginSplits(50k) and the last-to-first replace-alls 5,000 and 10,000 (bytes moved,
+by the scan term: 8.0 × 10¹⁰ and 3.2 × 10¹¹; apply 1,653 and 6,586 ms).
+
+**inFrameDeleteSplits(50k) is now admitted** (1.43 × 10⁹ bytes moved; it applies in 36 ms). D-064
+required it to stay over the limit through the list term, and `cost.rs`'s
+`in_frame_delete_splits_50k_is_over_by_the_list_term` and `tests/parity/test/ws/validation.test.ts`
+("inFrameDeleteSplits(50k) is refused by bytes moved") assert that. No value satisfies both that and
+C2's ≥ 2 × honest rule (1.43 × 10⁹ < 1.57 × 10⁹). **Open for the planner.**
+
+### C3-C6
+
+- C3-C4 unchanged: the sizes are Yjs's (V2_MAX 200,221 structs, SOFT 600,663, HARD 1,001,105).
+- C5: the heap per struct fell with the chunked list (no `Vec` doubling slack): 190.5 B at V2_MAX,
+  190.4 B at 500k and at HARD (heap 36.7, 91.6 and 183.4 MiB; RSS 56.3, 131.0 and 255.8 MiB). Both runs
+  agree, in all four runs. **`bytes_per_struct` = 191** (was 214). The C5 check now gives 379.7 MiB per document at HARD
+  and 75.8 MiB at V2_MAX: 2 at HARD plus 8 at V2_MAX need **1,366 MiB**, within D-068.2's 1536 default
+  (and still over 1024).
+- C6 keystroke on V2_MAX: parse p50 27.6 / p99 30.5 ms, admit 20.5 / 22.4 ms (one run's p99 42.3),
+  total 48.2 / 51.7 ms (that run's p99 70.0); all 603 frames admitted in both runs. The budgets stay Phase C's × cores (D-070).
+
+### C7: the apply deadline (not chosen here)
+
+The default stays **2,000 ms** (D-068.1); the planner picks the value (D-082). Measured (worse run):
+
+- Largest must-accept honest apply: **35.5 ms at 1×** (undo select-all on the 50k-edit doc), so
+  **142.2 ms at 4×**. Next: replace-all 10,000 14.7 ms (59 ms at 4×), replace-all 9,000 on 30k edits
+  12.2 ms (49 ms), first-to-last replace-all on a fresh 1 MB doc 10.8 ms (43 ms).
+- Largest may-refuse honest apply: select-all delete 330k, 53.3 ms (213.1 ms at 4×); the D-033 batches
+  17.6 ms (70 ms).
+- C7 strict rule (deadline ≥ 4 × the largest must-accept apply, checked at 4×): **≥ 569 ms**.
+- The slowest admitted frame at 1×: wideDelete(1.5M), 108.7 ms (an attack).
+
+| Deadline | Margin over must-accept at 4× (142.2 ms) | Margin over may-refuse at 4× (213.1 ms) | Honest rows killed at 4× | Slowdown at which the must-accept row is first killed | Slowest admitted attack (108.7 ms at 1×) killed from |
+|---:|---:|---:|---|---:|---:|
+| 250 ms | 1.76× | 1.17× | none | 7.0× | 2.3× slowdown |
+| 500 ms | 3.52× | 2.35× | none | 14× | 4.6× |
+| 569 ms (strict) | 4.0× | 2.67× | none | 16× | 5.2× |
+| 2,000 ms (today) | 14× | 9.4× | none | 56× | 18× |
+
+No deadline in the table refuses an honest row through the estimator: those limits refuse none. A frame
+at two limits at once costs about 250 ms at 1× by construction, so at 4× an attacker's admitted frame can
+cost about 1 s before the kill at any deadline up to that. `job_deadline` 2 s (kill 11-16 ms) and
+`load_deadline` 30 s (reload of a HARD mirror 652-694 ms, 43×; V2_MAX 102-106 ms) keep their values.
+
+### Tests
+
+`cost.rs`: the list term is bounded per split (`list_split_bytes`, `drain_moves`), the hand-built rows
+use the new formula, and the fresh 1 MB doc's replace-all 10,000 is over `max_bytes_moved` through the
+scan term last-to-first (≥ 4.9 × 10⁹ bytes scanned) and 20× under first-to-last; the scan term stops
+counting once over. `limits.rs`'s defaults test asserts the new values.
 
 ## D-068 decisions
 

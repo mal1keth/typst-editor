@@ -253,6 +253,7 @@ fn report_json(r: &CostReport) -> Value {
     json!({
         "new_structs": r.new_structs, "new_ranges": r.new_ranges, "bytes_moved": r.bytes_moved,
         "covered": r.covered, "integration_steps": r.integration_steps, "merge_moves": r.merge_moves,
+        "bytes_scanned": r.bytes_scanned,
     })
 }
 
