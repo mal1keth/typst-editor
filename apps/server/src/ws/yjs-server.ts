@@ -17,6 +17,7 @@ import {
 } from "../lib/storage.js";
 import { recordEdit, type FileChange } from "../lib/history.js";
 import { notifyProjectChanged } from "../lib/thumbnails.js";
+import { envInt } from "../lib/env.js";
 
 // ── User info passed from the WS upgrade handler ──────────────────────
 export interface WsUserInfo {
@@ -71,13 +72,13 @@ const SEND_BUFFER_FULL_REASON = "Too much data waiting to be sent; reconnect";
 // A refused restore is answered with a sync: the whole document, in reply to
 // a message of a few bytes, and an accepted one writes history entries. These
 // bound what one socket can make the server build, queue and record that way.
-// Changed only by tests.
+// Changed only by tests (YJS_RESTORE_WINDOW_MS and YJS_SYNC_BUFFER_BYTES are test seams).
 
 /** More restores (refused or accepted) than this within refusalWindowMs close the socket. */
 let maxRefusedRestores = 5;
-let refusalWindowMs = 10_000;
+let refusalWindowMs = envInt("YJS_RESTORE_WINDOW_MS", 10_000);
 /** A sync is not queued behind more than this many unsent bytes (8 MiB). */
-let maxSyncBufferedBytes = 8 * 1024 * 1024;
+let maxSyncBufferedBytes = envInt("YJS_SYNC_BUFFER_BYTES", 8 * 1024 * 1024);
 
 /** Test-only: change the limits above (5 restores in 10 s, and 8 MiB, by default). */
 export function _setYjsLimitsForTests(limits: {
@@ -313,9 +314,9 @@ function sendSaved(conn: WebSocket, state: DocState, seq: number | undefined): v
 }
 
 /** How long after an edit a document is saved. Changed only by tests. */
-let saveDelayMs = 5000;
+let saveDelayMs = envInt("YJS_SAVE_DEBOUNCE_MS", 5000);
 /** How long after its last socket closes a document is dropped from memory. Changed only by tests. */
-let gcDelayMs = 60_000;
+let gcDelayMs = envInt("YJS_GC_MS", 60_000);
 
 /** Test-only: keys ("projectId:filePath") of the Y.Docs currently in memory. */
 export function _openDocKeysForTests(): string[] {
