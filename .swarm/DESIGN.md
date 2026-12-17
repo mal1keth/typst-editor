@@ -916,3 +916,18 @@ A last-to-first replace-all at 10k goes from 6.4 s to 10.3 ms; descendingOriginS
 3. The kill tests use a test-only apply delay, `YJS_TEST_APPLY_DELAY_MS`, read by the worker only under
    `cfg(debug_assertions)`, instead of a slow real shape. The kill machinery stays covered deterministically.
 4. D-082's 600 ms is re-checked on the merged result and may tighten, never loosen. The result is recorded.
+
+## D-082 re-checked and D-091 results (EST-1 attempt 2, merged)
+- **The deadline stays 600 ms.** With all four yrs patches, the largest must-accept honest apply is 36.6 ms at 1×
+  (146 ms at 4×), so C7 needs at least 585 ms. The limits are unchanged within run-to-run spread (max_bytes_moved
+  4.9e9, merge 1.8e8, covered 1.7e6, steps 1.0e6, bytes_per_struct 191). The slowest admitted attack is
+  wideDelete(1.5M) at 109 ms.
+- **The log2 cut-order factor applies to origin cuts only** (accepted). yrs makes origin cuts first, in any
+  order, then delete-set cuts in ascending order, which the plain term already bounds. Scaling every cut broke
+  D-066's linearity. A randomized test over 3,000 orders shows the estimate bounds the bytes yrs copies.
+- **Follow-up:** the string term bounds a non-ASCII walk's bytes, but not its time (about 0.8 ns per byte
+  against k = 25 ps). The worst case is about 45 ms at 1×, within the deadline. A walk weight for non-ASCII
+  blocks is a later improvement.
+- **Kill tests:** `YJS_TEST_APPLY_DELAY_MS=<ms>[:<min_bytes>]` is debug-only, and the pool passes it to the worker
+  in debug builds only (SWARM-PATCH pool.rs:310). mergePairs at 150,002 structs is refused by count at default
+  limits.
