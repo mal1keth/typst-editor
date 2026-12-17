@@ -70,5 +70,8 @@ Each step below is the owner's call, asked first. Nothing here has been done yet
 - `DELETE` of a folder: Node 500 and keeps it; Rust removes it recursively.
 - Unknown `/api/*` and `/ws/*` paths in production: Node serves index.html; Rust answers 404.
 - Malformed JSON bodies: Node 500; Rust 400.
+- Static-file `Range` requests: a range that ends past the file is clamped (Node sends a 206 with a
+  too-large Content-Length and a short body); an unsatisfiable range or a range on an empty file is
+  416 with `Content-Range: bytes */<size>` (Node 500).
 - Concurrency: Rust serialises writes per project (guest caps can't be raced) and runs GitHub
   syncs to completion if the client disconnects; Node got both for free from its single thread.

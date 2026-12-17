@@ -15,6 +15,12 @@ COPY apps/server/package.json apps/server/
 
 # Build frontend
 FROM pnpm-base AS web-builder
+# apps/web links the pinned, verified compiler from wasm/dist (D-027).
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates curl \
+    && rm -rf /var/lib/apt/lists/*
+COPY wasm/typst-ts-compiler/ wasm/typst-ts-compiler/
+RUN bash wasm/typst-ts-compiler/fetch.sh && test -f wasm/dist/typst-ts-web-compiler/FETCHED.json
 RUN pnpm install --frozen-lockfile
 COPY apps/web/ apps/web/
 RUN pnpm --filter @typst-editor/web build
@@ -25,6 +31,13 @@ RUN pnpm --filter @typst-editor/web build
 # relative symlinks, so /app/node_modules and /app/apps/server/node_modules
 # are copied together and keep these paths.
 FROM pnpm-base AS server
+# The workspace lockfile links the web package's compiler, so the link target
+# must exist for this install too.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates curl \
+    && rm -rf /var/lib/apt/lists/*
+COPY wasm/typst-ts-compiler/ wasm/typst-ts-compiler/
+RUN bash wasm/typst-ts-compiler/fetch.sh && test -f wasm/dist/typst-ts-web-compiler/FETCHED.json
 RUN pnpm install --frozen-lockfile --prod --filter @typst-editor/server
 COPY apps/server/tsconfig.json apps/server/
 COPY apps/server/src/ apps/server/src/

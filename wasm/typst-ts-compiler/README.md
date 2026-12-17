@@ -118,3 +118,9 @@ jump state; the app calls `clear_jump()` when it remounts a project.
 
 rustup (the checkout pins Rust 1.89 via `rust-toolchain.toml`; see `TOOLCHAIN`), target `wasm32-unknown-unknown`,
 `wasm-pack` 0.15.1, Node, git. The cargo build runs with `--locked`.
+
+## Release trust (D-021)
+
+By the owner's choice there is no environment protection and no tag ruleset on the release. The gate is the pin PR:
+before merging it, verify the asset with `gh attestation verify --source-ref refs/heads/main`. The workflow still
+declares `environment: compiler-release`, so protection can be added later without changing it.

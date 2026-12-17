@@ -390,3 +390,266 @@ Decision (workflow, leaf K-4):
 Not fixed (PR body): artifact tampering by the test job is limited by 11 but the test job can still
 read the runtime token; a tag ruleset is the real fix for workflows edited on non-main refs; binaryen.
 Applies to: K-3, K-4
+
+## Round 3: app wiring (planned 2026-12-17 against main @ bb50df6; dispatched after D3 merges)
+Integration branch: `feat/click-to-jump-wiring` (worktree `<repo>/.claude/worktrees/feat-jump-wiring`).
+Supersedes the draft `specs/W-plan.md` (kept for history).
+
+## D-021: Release gate (owner's decision, 2026-12-17)
+Decision: No protection on the `compiler-release` environment and no tag ruleset. The pin PR (which
+commits `RELEASE`'s sha256 after `gh attestation verify … --source-ref refs/heads/main`) is the gate.
+The workflow keeps `environment: compiler-release` so protection can be added later without a
+workflow change. First release: `typst-ts-compiler-5ccf76da9396`, built from main @ 3218a32.
+Applies to: W-6 (README)
+
+## D-022: Loading our compiler in the app
+Decision: apps/web depends on `"@typst-editor/typst-ts-web-compiler": "link:../../wasm/dist/typst-ts-web-compiler"`
+(lockfile regenerated with pnpm 12.26.0). The wasm URL comes from D3's `apps/web/src/lib/typst-wasm.ts`,
+whose `compilerWasmUrl` import becomes `@typst-editor/typst-ts-web-compiler/wasm?url`; the app worker's
+`createTypstCompiler().init` gains `getWrapper: () => import("@typst-editor/typst-ts-web-compiler")`.
+The perf reference oracle keeps the stock jsDelivr build. `wasm/dist/typst-ts-web-compiler` must exist
+before `pnpm install`/type-check/build: run `bash wasm/typst-ts-compiler/fetch.sh` (D-027).
+Applies to: W-2, W-6
+
+## D-023: Worker protocol for jumps
+Decision (apps/web/src/workers/typst-compiler.worker.ts):
+1. Message handling is serialised: every incoming message runs after the previous one finished
+   (a module-level promise chain; each handler keeps its own try/catch and reply). No other change to
+   compile behaviour.
+2. The worker keeps `sources: Map<string, string>` (project path without leading `/` → text): filled
+   for every non-binary file in `doMount` (cleared first), updated whenever `addSource` is called for
+   the active file. After every SUCCESSFUL compile (any format) it snapshots it:
+   `compiled = new Map(sources)`. On (re)mount and on `reset` it calls `compiler.compiler.clear_jump()`
+   (the raw wasm object is the driver's `compiler` property; if absent, skip) and clears `compiled`.
+3. `{ type: "jump-click", id, page, x, y }` → `{ id, type: "jumped", target }` with `target` one of
+   `{ kind: "file", path, offset, compiledText }` (path rootless; `offset` UTF-16 in `compiledText` =
+   `compiled.get(path)`; if that file is not in `compiled` → `null`),
+   `{ kind: "url", url }`, `{ kind: "position", page, x, y }`, or `null` (no compiler, no result, or any
+   error). Calls `raw.jump_from_click(page, x, y)`.
+4. `{ type: "jump-cursor", id, path, offset, text }` → `{ id, type: "located", positions }`:
+   if `path` is not in `compiled` → `[]`; else `o = mapOffset(text, compiled.get(path), offset)` (D-025)
+   and `positions = raw.jump_from_cursor(path, o)` (array of `{page,x,y}`), or `[]` on any error.
+5. Client (useTypstCompiler): the hook returns two more stable functions,
+   `jumpFromClick(page, x, y): Promise<JumpTarget | null>` and
+   `locateCursor(path, offset, text): Promise<{page:number;x:number;y:number}[]>`, using `sendToWorker`
+   with a 10 s timeout; any rejection → `null` / `[]`. They never reset the worker. `JumpTarget` is
+   exported from a new `apps/web/src/lib/jump.ts` (types only plus D-025's import re-export if useful).
+Applies to: W-2
+
+## D-024: Click → page point (`apps/web/src/components/Preview/previewPoint.ts`, pure, no imports)
+```ts
+export interface PagePoint { page: number; x: number; y: number }   // x, y in Typst pt from the page's top-left
+export function clientToPagePoint(i: {
+  clientX: number; clientY: number;
+  rectLeft: number; rectTop: number;          // scroll container getBoundingClientRect()
+  clientLeft: number; clientTop: number;      // its borders
+  clientWidth: number; clientHeight: number;  // excludes scrollbars
+  scrollLeft: number; scrollTop: number;
+  zoom: number; padding: number; containerWidth: number; pixelPerPt: number;
+  pages: { width: number; height: number }[]; // pt
+  layout: { top: number; height: number }[];  // unzoomed px, as PreviewPanel's pageLayout
+}): PagePoint | null
+export function pagePointToContent(i: { page: number; x: number; y: number; padding: number;
+  containerWidth: number; pixelPerPt: number; pages: {width:number;height:number}[];
+  layout: {top:number;height:number}[] }): { left: number; top: number } | null // unzoomed content px (inverse)
+```
+Rules: vx = clientX − rectLeft − clientLeft, vy likewise; outside [0, clientWidth) × [0, clientHeight)
+→ null. cx = (scrollLeft + vx) / zoom, cy = (scrollTop + vy) / zoom. Page i with layout[i].top ≤ cy <
+top + height and padding ≤ cx < padding + containerWidth, else null. cw = ceil(width·pixelPerPt);
+s = containerWidth / cw; x = (cx − padding) / s / pixelPerPt; y = (cy − top) / s / pixelPerPt; null if
+x ∉ [0, width] or y ∉ [0, height]. `pagePointToContent` inverts it: left = padding + x·pixelPerPt·s,
+top = layout[page].top + y·pixelPerPt·s (null for an unknown page). Non-finite input → null.
+Applies to: W-0, W-1, W-4, W-5
+
+## D-025: Offset mapping (`apps/web/src/lib/textMap.ts`, pure)
+`export function mapOffset(fromText: string, toText: string, offset: number): number`. Both texts are
+compared with line endings normalised (`\r\n`→`\n`, lone `\r`→`\n`, as `normalizeLineEndings` in
+`lib/lineEndings.ts`): convert `offset` (clamped to [0, fromText.length]; an offset between `\r` and
+`\n` counts as before the `\r`) into the normalised from-text; find the longest common prefix P and
+suffix S of the normalised texts (S not overlapping P); a position ≤ P maps 1:1; a position ≥
+len(from) − S maps to itself + (len(to) − len(from)); a position inside the changed region maps to P;
+then convert back into raw `toText` coordinates (add one for every `\r\n` before it). Result is an
+integer in [0, toText.length]. Identity when the texts are equal.
+Applies to: W-0, W-3, W-2, W-4
+
+## D-026: Preview → code behaviour
+1. PreviewPanel gets one optional prop `onPageClick?: (p: PagePoint) => void` and calls it from the
+   scroll container's `onClick` when: `e.button === 0`, no ctrl/meta/alt/shift, the pointer moved ≤ 4 CSS
+   px since its `pointerdown` on that container, and `window.getSelection()` is empty or collapsed;
+   point via `clientToPagePoint` with `zoomRef.current`, `pageLayout`, `containerWidth`, `pages`,
+   `PADDING`, `PIXEL_PER_PT`. Nothing else in PreviewPanel changes for W-4.
+2. A new hook `apps/web/src/hooks/useSourceJump.ts` owns the logic: on a page click it calls
+   `jumpFromClick`; `kind "file"` whose path is a project file (in `allFiles`) → if it is not the active
+   file, open it with the same handler the file tree uses (`handleOpenFile`); then set
+   `pendingJump = { path, offset, compiledText, seq }`. `kind "position"` → ask the preview to reveal it
+   (W-5's reveal prop; until W-5 exists, ignore). `kind "url"` and `null` → nothing. A newer click
+   replaces an older pending jump. Disabled when `narrow` (one pane at a time) or while history is shown.
+3. EditorPanel gets `jumpTo?: { offset: number; compiledText: string; seq: number } | null` and
+   `onJumpApplied?: (seq: number) => void`. It applies a jump only when the view exists AND (there is no
+   `collab`, or `textSource(collab).synced()` is true — if not yet, it subscribes with `onSync` and applies
+   on the first sync, after the binding's own transaction: defer with `queueMicrotask`). Apply:
+   `pos = mapOffset(compiledText, view.state.doc.toString(), offset)`; dispatch
+   `{ selection: { anchor: pos }, effects: EditorView.scrollIntoView(pos, { y: "center" }), annotations: jumpAnnotation.of(true) }`,
+   then `view.focus()` and `onJumpApplied(seq)`; plus the editor target highlight from D-028. Works
+   read-only. EditorLayout passes `jumpTo` only when `pendingJump.path === activeFilePath`, clears it on
+   `onJumpApplied`, and adds no other logic (it is a megafile: ≤ 30 changed lines).
+4. `jumpAnnotation` is exported from `apps/web/src/lib/jump.ts`.
+Applies to: W-4
+
+## D-027: Shipping the compiler with the app
+Decision: CI (`ci.yml` checks job and the compiler workflow's test job where it installs web deps) and
+the Dockerfile's `web-builder` stage run `bash wasm/typst-ts-compiler/fetch.sh` before `pnpm install`;
+the Dockerfile installs `curl` and `ca-certificates` in that stage only and copies
+`wasm/typst-ts-compiler/` (not `wasm/dist`). `.dockerignore` must not exclude `wasm/typst-ts-compiler`.
+Never `fetch.sh || build.sh` in Docker or CI (M14): a missing release fails the build. The web build
+requires `wasm/dist/typst-ts-web-compiler/FETCHED.json` in Docker and CI (a check step), so an
+unverified local build can never ship. The root README gets a "Compiler" paragraph: run `fetch.sh` once
+after cloning (or `build.sh` to build from source).
+Applies to: W-6
+
+## D-028: Code → preview behaviour and the marker
+1. EditorPanel gets `onCursorActivity?: (offset: number, text: string) => void`, called from the update
+   listener when `update.selectionSet` and some transaction `isUserEvent("select")` and none carries
+   `jumpAnnotation` (typing does not move the preview).
+2. useSourceJump debounces 150 ms (latest wins), calls `locateCursor(activeFilePath, offset, text)`,
+   takes the first position, and sets `reveal = { page, x, y, seq }`.
+3. PreviewPanel gets `reveal?: { page: number; x: number; y: number; seq: number } | null`: on a new
+   `seq`, if the point (via `pagePointToContent` × zoom, against the scroll container's visible box with a
+   48 px margin) is not visible, scroll so it sits at 35% of the container's height (horizontally only if
+   it is outside); then show the marker designed in `specs/W-marker.md` inside that page div (pointer
+   events off). A `position` jump from D-026.2 uses the same prop.
+4. The marker and the editor target highlight look exactly as `specs/W-marker.md` says (Fable's design).
+Applies to: W-5, W-4 (editor highlight)
+
+## D-029: D-025 tie rule
+Decision: when a position satisfies both "≤ P" and "≥ len(from) − S" (a pure insertion exactly at it),
+the first rule wins: it maps 1:1 (stays before the inserted text). Rules are applied in D-025's order.
+Applies to: W-3
+
+## D-030: D-025 tie rule, reversed
+Supersedes: D-029
+Decision: when a position satisfies both "≤ P" and "≥ len(from) − S" (a pure insertion exactly at it),
+the SUFFIX rule wins: it maps to itself + (len(to) − len(from)), i.e. after the inserted text, so the
+position keeps its character. Why: a jump targets the clicked character; text typed just before it
+must not pull the cursor off it. W-0's property test encodes this; D-029 contradicted it.
+Applies to: W-3
+
+## D-031: mapOffset rule (supersedes D-025's middle rules, D-029 and D-030)
+Supersedes: D-029, D-030; D-025's "S not overlapping P" and rule order
+Decision: in normalised coordinates, with L = len(from), M = len(to), Δ = M − L,
+P = longest common prefix length and S = longest common suffix length, BOTH computed independently
+(each ≤ min(L, M); S may overlap P), apply in this order:
+1. p ≥ L − S → p + Δ;
+2. else p ≤ P → p;
+3. else → P.
+Line-ending normalisation and the conversions into and out of normalised coordinates stay as D-025.
+Why: edits next to repeated characters are ambiguous; checking the overlapping suffix first keeps every
+character outside any single-region edit (W-0's property test), and where prefix and suffix overlap both
+readings keep the character.
+Applies to: W-3
+
+## D-032: Wiring review fixes (round 3)
+Decision:
+Worker and client (leaf X-1):
+1. `jump-click`: a result whose `package` is not null/undefined → `target: null` (package files are not
+   project files, even when their path matches one).
+2. Text stored in `sources` (and so `compiled`) has a leading U+FEFF removed, as Typst removes it.
+3. After a successful PDF compile, if `sources` differs from `compiled` (a path added, removed, or with
+   different text), call `clear_jump()` and set `compiled = new Map()` (the preview on screen is from
+   an older compile; clicks do nothing until the next preview compile). If they are equal, keep both.
+4. `sendToWorker` starts its timeout at send time for every message type except `compile` and `init`
+   (which keep the "started" scheme). `jumpFromClick` and `locateCursor` use 5000 ms.
+5. `mapOffset` never splits a surrogate pair: P and S are reduced so no boundary falls between a high
+   and a low surrogate in either text, and a result that lands between a pair in `toText` moves back
+   one. New tests in `apps/web/src/lib/textMap.surrogate.test.ts` (W-0's file stays frozen).
+UI (leaf X-2):
+6. useSourceJump drops a click's result unless, when it arrives, the active file is still the one that
+   was active at click time, no newer click happened, and the editor saw no user activity after the
+   click (a local edit via `onChange(…, local=true)` or a select event); EditorLayout tells the hook
+   about local edits with one call (`noteEditorActivity()`).
+7. EditorPanel gets `collabExpected?: boolean` (EditorLayout passes `!templateSlug`, the same condition
+   under which it sets up collaboration). With `collabExpected` and no `collab` yet, a pending jump
+   waits for `collab`, then for its sync. A pending jump is cancelled by any local edit or select event
+   in the editor, and if still pending 2000 ms after it arrived it is applied anyway (offline or slow
+   sockets still get the jump).
+8. `onCursorActivity(offset, getText)` passes a getter; useSourceJump captures the path at event time
+   and calls `getText()` only when the 150 ms debounce fires.
+9. Reveal: if the point is not visible on either axis, scroll vertically so it sits at 35% of the
+   height; scroll horizontally only if it is outside, centring it.
+10. Kept by decision: a jump focuses the editor (the task's explicit requirement, as typst.app does); the
+    PR body says so. The Docker `server` stage also fetches the compiler (kept; harmless, the final image
+    is unchanged).
+Follow-up (PR body): PRs that change compiler inputs leave RELEASE pending, which fails CI/Docker fetch
+until the release is published and pinned; the process needs a CI path for "pin pending".
+Applies to: X-1, X-2
+
+## Round 4: PR #13 review fixes (2026-12-17)
+
+## D-033: Jumps are tied to the document on screen; fallback corrected on sync; minors
+Decision (worker and client, leaf Y-1):
+1. The worker's jump bookkeeping moves into a pure module `apps/web/src/workers/jumpState.ts` (no
+   typst/DOM imports; the raw wasm object is passed in as `{ jump_from_click, jump_from_cursor, clear_jump }`).
+   It holds `sources`, `compiled` and `serial`, with functions for: mount (clear everything, clear_jump),
+   setting a source (BOM stripped, D-032.2), a successful preview compile (`compiled = new Map(sources)`,
+   `serial = ++counter` where `counter` only ever grows), a successful PDF compile (D-032.3: if sources
+   differ from `compiled` → clear; else unchanged, serial included), a failed or throwing compile (the
+   catch path of a `compile` message: clear, review M6), reset (clear), and answering clicks and cursor
+   lookups (D-023/D-032 rules). "Clear" = `clear_jump()`, `compiled` emptied, `serial = 0`.
+2. The `compiled` reply of every successful preview compile carries `jumpSerial`. useTypstCompiler
+   records the serial of the result it actually commits to the preview (`shownSerialRef`), and
+   `jumpFromClick` sends `serial: shownSerialRef.current`. The worker answers `target: null` when the
+   request's serial differs from the current one or is 0.
+3. Coalescing: the worker records the id of the newest `jump-click` and the newest `jump-cursor`
+   synchronously in `onmessage` (before chaining); when an older one's turn comes it replies `null`/`[]`
+   at once without calling into wasm. useTypstCompiler keeps at most one `locateCursor` in flight; a
+   call made while one is in flight replaces any queued one and is sent when the in-flight one settles
+   (superseded calls resolve `[]`).
+4. Tests (vitest, `jumpState.test.ts`, written first against a stub): with a fake raw object, compile A
+   (serial s1) then compile B (s2): a click carrying s1 gets `null`, s2 gets the target; a PDF compile with
+   equal sources keeps s2; one with different sources clears (any click → null); a throwing compile clears;
+   mount clears; package targets → null; BOM stripping; superseded ids answer without calling raw.
+Decision (UI, leaf Y-2):
+5. Fallback corrected on sync (supersedes D-032.7's last clause): when the 2000 ms fallback applies a
+   jump before the binding has synced, the `onSync` subscription stays; on the first sync, if there was
+   no user activity since the fallback, the cursor is re-mapped from `compiledText` against the synced
+   text and the selection moved again (no second focus, no second flash). Any user activity drops it.
+6. IME: `apply` (both the first placement and the re-placement) cancels instead when `view.composing`.
+7. A pending jump expires 10 s after it was created, and is dropped when the active file changes to a
+   path other than its own or when the history view opens.
+8. Focus: PreviewPanel passes the click's `pointerType` (recorded at pointerdown) to `onPageClick`; the
+   editor takes focus only when it is `"mouse"`. Touch and pen still move the cursor and flash the line.
+Remaining review minors (PR body, not fixed): M4 (sources keeps non-.typ text), M5 (a reveal is dropped
+if its page or width is not ready), M8 (jump handlers swallow wasm traps).
+Applies to: Y-1, Y-2
+
+## D-034: Which compile failures clear the jump state (clarifies D-033.1)
+Decision: only a compile message that THROWS (its catch path) clears the jump state. A preview compile
+that ends with errors and no result leaves it as is: the preview still shows the last good document,
+whose serial and jump state remain valid, so clicks keep working while the source has an error.
+Accepted from Y-1.
+Applies to: Y-1
+
+## Round 5: PR #13 re-review (2026-12-17)
+
+## D-035: Serials are unique per worker and tied to drawn pages; re-placement outlives expiry
+Decision (leaf Z-1: jumpState, useTypstCompiler, useSourceJump, PreviewPanel):
+1. `createJumpState(base?: number)`: the serial counter starts at `base`, defaulting to a random
+   integer in [1, 2^30); serials keep increasing from there. Tests: two default instances issue
+   different first serials; an explicit base is used; serial 0 still means "none".
+2. useTypstCompiler keeps `shownRef = { artifactId, serial }`, set at commit from the committed
+   snapshot's `artifactId` and the result's `jumpSerial`. It is reset to `{ artifactId: -1, serial: 0 }`
+   next to EVERY `resetWorker()` call and on the main-file reset path (review I-1).
+3. `jumpFromClick(page, x, y, artifactId)`: sends `serial: shownRef.serial` only when `artifactId`
+   equals `shownRef.artifactId`, otherwise `serial: 0` (the worker then answers null). PreviewPanel
+   passes, with each click, the artifact id whose canvas the clicked page currently shows (its
+   `drawnRef` entry; -1 when that page has no canvas yet); useSourceJump passes it through (review m1).
+Decision (leaf Z-2: EditorPanel):
+4. When the 2000 ms fallback places a jump before the binding has synced, EditorPanel calls
+   `onJumpApplied(seq)` at once (so the 10 s expiry no longer applies) and keeps the re-placement in a
+   ref (compiledText, offset, its onSync unsubscribe) that ends only on user activity (local edit or
+   select event), on the first sync (after re-placing), when a new jump arrives, or on unmount. The
+   IME rule (D-033.6) still applies to the re-placement. `cancel` reports the jump applied once, not
+   twice (review nit) (review m2).
+Not fixed (PR body): re-placement scrolls the editor back to the target even if the user has scrolled
+away in the meantime (review m3).
+Applies to: Z-1, Z-2

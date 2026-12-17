@@ -52,6 +52,10 @@ Copy `.env.example` and fill it in. `JWT_SECRET` is required in production: the 
 
 The image includes the Typst CLI (pinned to 0.14.2, the version inside the browser compiler) to render template thumbnails.
 
+### Compiler
+
+The web app links a pinned, attested Typst compiler build from `wasm/dist/`. After cloning, run `bash wasm/typst-ts-compiler/fetch.sh` once (it verifies and unpacks the pinned release); `bash wasm/typst-ts-compiler/build.sh` builds it from source instead. CI and the Docker image always fetch.
+
 ### Behind a proxy
 
 The per-IP rate limits (sign-in, registration, password changes, new guests) key on the `X-Real-IP` header when it is present, so the proxy in front of the server must overwrite it with the client's address. Otherwise a client can send its own `X-Real-IP` on every request and create unlimited guests. With Caddy:
