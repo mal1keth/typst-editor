@@ -14,6 +14,7 @@ const JS = "console.log('hello from the app');".repeat(20);
 const GZ_ONLY = "console.log('only gz');".repeat(30);
 const CSS = "body{color:red;margin:0;padding:0}".repeat(30);
 const PNG = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47]), Buffer.alloc(200, 7)]);
+const BIG = Buffer.from(Array.from({ length: 300 * 1024 }, (_, i) => (Math.imul(i, 2654435761) >>> 13) & 0xff));
 const PLAIN = "console.log('plain');".repeat(10);
 
 const T = mkdtempSync(join(tmpdir(), "parity-static-cache-"));
@@ -49,6 +50,7 @@ beforeAll(async () => {
   put("assets/img-3.png", PNG);
   put("assets/img-3.png.gz", gzipSync(PNG));
   put("assets/plain-4.js", PLAIN);
+  put("assets/big-5.bin", BIG);
 
   S = await startServer({ production: true, env: { WEB_DIST: DIST } });
 
@@ -226,5 +228,31 @@ describe("precompressed negotiation", () => {
     const res = await request(S, "GET", "/templates");
     expect(res.status).toBe(200);
     expect(res.headers["cache-control"]).toBe("no-cache");
+  });
+});
+
+describe("static ranges, decoded paths and large files", () => {
+  it("answers a satisfiable byte range with 206", async () => {
+    const res = await request(S, "GET", "/assets/plain-4.js", { headers: { range: "bytes=2-5" } });
+    expect(res.status).toBe(206);
+    expect(res.headers["content-range"]).toBe(`bytes 2-5/${size("assets/plain-4.js")}`);
+    expect(res.headers["content-length"]).toBe("4");
+    expect(res.body.equals(file("assets/plain-4.js").subarray(2, 6))).toBe(true);
+  });
+
+  it("classifies /assets on the decoded path", async () => {
+    const missing = await request(S, "GET", "/%61ssets/missing.js");
+    expect(missing.status).toBe(404);
+    expect(missing.headers["cache-control"]).toBe("no-store");
+    const hit = await request(S, "GET", "/%61ssets/app-abc123.js");
+    expect(hit.status).toBe(200);
+    expect(hit.headers["cache-control"]).toBe(IMMUTABLE);
+  });
+
+  it("serves a 300 KiB file whole with a matching Content-Length", async () => {
+    const res = await request(S, "GET", "/assets/big-5.bin");
+    expect(res.status).toBe(200);
+    expect(res.headers["content-length"]).toBe(String(BIG.length));
+    expect(res.body.equals(BIG)).toBe(true);
   });
 });

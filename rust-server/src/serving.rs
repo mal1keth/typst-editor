@@ -1,6 +1,7 @@
 //! Production static serving (app.ts:76-118): gallery page metadata, WEB_DIST files and the
 //! SPA fallback.
 
+use std::io::SeekFrom;
 use std::path::PathBuf;
 use std::sync::{Arc, LazyLock};
 
@@ -11,7 +12,9 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::Router;
 use regex::Regex;
+use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio::sync::OnceCell;
+use tokio_util::io::ReaderStream;
 
 use crate::html_meta::{inject_meta, meta_for_path};
 use crate::http;
@@ -120,7 +123,10 @@ fn try_decode_uri(s: &str) -> String {
     let b = s.as_bytes();
     let hex = |i: usize| -> Option<u8> {
         let h = b.get(i + 1..i + 3)?;
-        u8::from_str_radix(std::str::from_utf8(h).ok()?, 16).ok().filter(|_| b[i] == b'%')
+        if b[i] != b'%' || !h.iter().all(u8::is_ascii_hexdigit) {
+            return None;
+        }
+        u8::from_str_radix(std::str::from_utf8(h).ok()?, 16).ok()
     };
     let mut out = String::new();
     let mut i = 0;
@@ -171,6 +177,7 @@ fn has_dotdot(filename: &str) -> bool {
 /// Leading-digits parseInt, as JS: None when there are none.
 fn parse_int(s: &str) -> Option<u64> {
     let t = s.trim_start();
+    let t = t.strip_prefix('+').unwrap_or(t);
     let end = t.bytes().take_while(u8::is_ascii_digit).count();
     t[..end].parse().ok()
 }
@@ -182,6 +189,28 @@ fn accept_encodings(headers: &HeaderMap) -> Vec<String> {
         .filter_map(|v| v.to_str().ok())
         .flat_map(|v| v.split(',').map(|t| t.trim().to_string()).collect::<Vec<_>>())
         .collect()
+}
+
+/// Hono's range parsing, clamped so it can never underflow or index past the end.
+/// None means 416. Node answers 500 for these; 416 is a recorded intentional difference.
+fn parse_range(range: &str, size: u64) -> Option<(u64, u64)> {
+    if size == 0 {
+        return None;
+    }
+    let spec = range.replacen("bytes=", "", 1);
+    let mut parts = spec.split('-');
+    let start = parts.next().and_then(parse_int).unwrap_or(0);
+    let end = parts.next().and_then(parse_int).filter(|n| *n != 0).unwrap_or(size - 1);
+    let end = end.min(size - 1);
+    if start >= size || start > end {
+        return None;
+    }
+    Some((start, end))
+}
+
+/// Streams `len` bytes from the file's current position in 64 KiB chunks.
+fn stream_body(file: tokio::fs::File, len: u64) -> Body {
+    Body::from_stream(ReaderStream::with_capacity(file.take(len), 64 * 1024))
 }
 
 async fn stat_file(path: &std::path::Path) -> Option<std::fs::Metadata> {
@@ -198,7 +227,7 @@ impl Serving {
             path = path.join("index.html");
             meta = stat_file(&path).await;
         }
-        let mut meta = meta?;
+        meta?;
         let path_str = path.to_string_lossy().into_owned();
         let mime = mime_for(&path_str);
         let ctype = mime.clone().unwrap_or_else(|| "application/octet-stream".to_string());
@@ -210,13 +239,18 @@ impl Serving {
                     continue;
                 }
                 let sibling = PathBuf::from(format!("{path_str}{ext}"));
-                if let Some(m) = stat_file(&sibling).await {
+                if stat_file(&sibling).await.is_some() {
                     encoding = Some(token);
-                    meta = m;
                     path = sibling;
                     break;
                 }
             }
+        }
+        // One open handle: size, is-file and the streamed bytes all come from it.
+        let mut file = tokio::fs::File::open(&path).await.ok()?;
+        let meta = file.metadata().await.ok()?;
+        if !meta.is_file() {
+            return None;
         }
         let size = meta.len();
         let mut builder = Response::builder().header(header::CONTENT_TYPE, ctype);
@@ -225,21 +259,13 @@ impl Serving {
         }
         let range = req_headers.get(header::RANGE).and_then(|v| v.to_str().ok()).unwrap_or("");
         let is_head = method == Method::HEAD;
-        let res = if is_head {
-            builder.status(StatusCode::OK).header(header::CONTENT_LENGTH, size).body(Body::empty())
+        let res = if range.is_empty() {
+            let body = if is_head { Body::empty() } else { stream_body(file, size) };
+            builder.status(StatusCode::OK).header(header::CONTENT_LENGTH, size).body(body)
         } else {
-            let data = tokio::fs::read(&path).await.ok()?;
-            if range.is_empty() {
-                builder.status(StatusCode::OK).header(header::CONTENT_LENGTH, size).body(Body::from(data))
-            } else {
-                let spec = range.replacen("bytes=", "", 1);
-                let mut parts = spec.split('-');
-                let start = parts.next().and_then(parse_int).unwrap_or(0);
-                let mut end = parts.next().and_then(parse_int).filter(|n| *n != 0).unwrap_or(size.saturating_sub(1));
-                if size < end.saturating_sub(start) + 1 {
-                    end = size.saturating_sub(1);
-                }
-                if start > end || start >= size {
+            let (start, end) = match parse_range(range, size) {
+                Some(r) => r,
+                None => {
                     return Some(
                         Response::builder()
                             .status(StatusCode::RANGE_NOT_SATISFIABLE)
@@ -248,14 +274,20 @@ impl Serving {
                             .ok()?,
                     );
                 }
-                let chunk = data[start as usize..=end as usize].to_vec();
-                builder
-                    .status(StatusCode::PARTIAL_CONTENT)
-                    .header(header::ACCEPT_RANGES, "bytes")
-                    .header(header::CONTENT_RANGE, format!("bytes {start}-{end}/{size}"))
-                    .header(header::CONTENT_LENGTH, chunk.len())
-                    .body(Body::from(chunk))
-            }
+            };
+            let len = end - start + 1;
+            let body = if is_head {
+                Body::empty()
+            } else {
+                file.seek(SeekFrom::Start(start)).await.ok()?;
+                stream_body(file, len)
+            };
+            builder
+                .status(StatusCode::PARTIAL_CONTENT)
+                .header(header::ACCEPT_RANGES, "bytes")
+                .header(header::CONTENT_RANGE, format!("bytes {start}-{end}/{size}"))
+                .header(header::CONTENT_LENGTH, len)
+                .body(body)
         };
         let mut res = res.ok()?;
         if INDEX_PATH.is_match(&path.to_string_lossy()) {
@@ -271,7 +303,7 @@ impl Serving {
             return http::fallback_404().await;
         }
         let mut res = self.resolve(req.headers(), &method, &path).await;
-        if is_assets(&path) {
+        if is_assets(&try_decode_uri(&path)) {
             Self::asset_headers(&mut res);
         }
         res
@@ -285,7 +317,7 @@ impl Serving {
             }
         }
         // A missing hashed asset must be a real 404, not the SPA's index.html.
-        if is_assets(path) || is_api_or_ws(path) {
+        if is_assets(&filename) || is_api_or_ws(path) {
             return http::fallback_404().await;
         }
         match self.serve_file(headers, method, "index.html").await {
@@ -363,4 +395,105 @@ pub fn apply(router: Router<AppState>, state: &AppState) -> Router<AppState> {
             let s = serving.clone();
             async move { s.static_files(req).await }
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Config;
+
+    fn serving(data: &std::path::Path, dist: &std::path::Path) -> Serving {
+        let (d, w) = (data.to_string_lossy().into_owned(), dist.to_string_lossy().into_owned());
+        let config = Config::from_lookup(move |k| match k {
+            "DATA_DIR" => Some(d.clone()),
+            "WEB_DIST" => Some(w.clone()),
+            _ => None,
+        })
+        .unwrap();
+        let state = AppState::new(config).unwrap();
+        Serving { state, index_path: dist.join("index.html"), index_cache: Arc::new(OnceCell::new()) }
+    }
+
+    async fn get(s: &Serving, rel: &str, range: Option<&str>) -> (StatusCode, HeaderMap, Vec<u8>) {
+        let mut h = HeaderMap::new();
+        if let Some(r) = range {
+            h.insert(header::RANGE, HeaderValue::from_str(r).unwrap());
+        }
+        let res = s.serve_file(&h, &Method::GET, rel).await.expect("served");
+        let (parts, body) = res.into_parts();
+        let bytes = axum::body::to_bytes(body, usize::MAX).await.unwrap().to_vec();
+        (parts.status, parts.headers, bytes)
+    }
+
+    fn content_range(h: &HeaderMap) -> String {
+        h.get(header::CONTENT_RANGE).unwrap().to_str().unwrap().to_string()
+    }
+
+    #[tokio::test]
+    async fn range_end_equal_to_size_is_clamped() {
+        let (data, dist) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        std::fs::write(dist.path().join("a.bin"), b"0123456789").unwrap();
+        let s = serving(data.path(), dist.path());
+        let (st, h, body) = get(&s, "a.bin", Some("bytes=1-10")).await;
+        assert_eq!(st, StatusCode::PARTIAL_CONTENT);
+        assert_eq!(content_range(&h), "bytes 1-9/10");
+        assert_eq!(h.get(header::CONTENT_LENGTH).unwrap(), "9");
+        assert_eq!(body, b"123456789");
+    }
+
+    #[tokio::test]
+    async fn huge_range_end_is_clamped() {
+        let (data, dist) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        std::fs::write(dist.path().join("a.bin"), b"0123456789").unwrap();
+        let s = serving(data.path(), dist.path());
+        let (st, h, body) = get(&s, "a.bin", Some("bytes=0-18446744073709551615")).await;
+        assert_eq!(st, StatusCode::PARTIAL_CONTENT);
+        assert_eq!(content_range(&h), "bytes 0-9/10");
+        assert_eq!(body, b"0123456789");
+    }
+
+    #[tokio::test]
+    async fn range_on_empty_file_is_416() {
+        let (data, dist) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        std::fs::write(dist.path().join("e.bin"), b"").unwrap();
+        let s = serving(data.path(), dist.path());
+        let (st, h, body) = get(&s, "e.bin", Some("bytes=0-")).await;
+        assert_eq!(st, StatusCode::RANGE_NOT_SATISFIABLE);
+        assert_eq!(content_range(&h), "bytes */0");
+        assert!(body.is_empty());
+    }
+
+    #[tokio::test]
+    async fn plus_sign_range_start_is_accepted() {
+        let (data, dist) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        std::fs::write(dist.path().join("a.bin"), b"0123456789").unwrap();
+        let s = serving(data.path(), dist.path());
+        let (st, h, body) = get(&s, "a.bin", Some("bytes=+5-")).await;
+        assert_eq!(st, StatusCode::PARTIAL_CONTENT);
+        assert_eq!(content_range(&h), "bytes 5-9/10");
+        assert_eq!(body, b"56789");
+        assert_eq!(parse_int("+5"), Some(5));
+    }
+
+    #[test]
+    fn percent_plus_hex_is_not_decoded() {
+        assert_eq!(try_decode_uri("/a%+0b"), "/a%+0b");
+        assert_eq!(try_decode_uri("/%61b"), "/ab");
+    }
+
+    #[tokio::test]
+    async fn large_file_streams_whole_and_across_chunk_boundary() {
+        let (data, dist) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let content: Vec<u8> = (0..210_000u32).map(|i| (i.wrapping_mul(2654435761) >> 13) as u8).collect();
+        std::fs::write(dist.path().join("big.bin"), &content).unwrap();
+        let s = serving(data.path(), dist.path());
+        let (st, h, body) = get(&s, "big.bin", None).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(h.get(header::CONTENT_LENGTH).unwrap(), "210000");
+        assert!(body == content);
+        let (st, h, body) = get(&s, "big.bin", Some("bytes=65000-140000")).await;
+        assert_eq!(st, StatusCode::PARTIAL_CONTENT);
+        assert_eq!(content_range(&h), "bytes 65000-140000/210000");
+        assert!(body == content[65000..=140000]);
+    }
 }
