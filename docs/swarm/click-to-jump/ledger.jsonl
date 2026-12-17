@@ -53,3 +53,12 @@
 {"checks": "fix/jump-sync-rescroll", "result": "type-check 0, lint 0 (2 existing warnings), vitest 154/154 in 10 files, node 19/19, build 0"}
 {"leaf": "V-1", "attempt": 1, "model": "sonnet", "status": "done", "tokens": 24282, "wave": 4, "note": "15 tests; bite: a 2 fail, b 9 fail, c 2 fail; cherry-picked onto ab26a0c"}
 {"leaf": "V-2", "attempt": 1, "model": "sonnet", "status": "done", "tokens": 35715, "wave": 4, "note": "planner review found 3 defects -> D-041 / V-4"}
+{"leaf": "V-3", "attempt": 1, "model": "sonnet", "status": "blocked", "tokens": 30072, "wave": 5, "note": "spec test 2 wrong: binding rebases typing (D-019 step 2); planner answered option A + 2b"}
+{"leaf": "V-3", "attempt": 2, "model": "sonnet", "status": "done", "tokens": 34979, "wave": 5, "note": "8 tests; overlapping edit merged by rebase"}
+{"leaf": "V-4", "attempt": 1, "model": "sonnet", "status": "done", "tokens": 30220, "wave": 5}
+{"leaf": "S-3", "attempt": 1, "model": "sonnet", "status": "done", "tokens": 21192, "wave": 6, "note": "worker returned 'pending'; planner verified commit 4d091cb and 7/7 race tests"}
+{"leaf": "V-6", "attempt": 1, "model": "sonnet", "status": "done", "tokens": 24325, "wave": 6, "note": "7 tests; 6 fail without openSeq"}
+{"leaf": "F-2", "attempt": 1, "model": "sonnet", "status": "done", "tokens": 27170, "wave": 6, "note": "+4 tests; 3 frozen assertions updated to D-042.1"}
+{"leaf": "V-5", "attempt": 1, "model": "sonnet", "status": "done", "tokens": 25424, "wave": 6, "note": "13 EditorPanel tests adapted from the independent review; flash case passes after F-2"}
+{"verify": "D-039 browser (Aside, local fixture shaped like a private 57-page project)", "by": "planner", "result": "pass", "cases": "cross-file median 27 ms (0 latency), 25 ms (200 ms emulated); stale compiled text corrected by sync, cursor on the right line, no unmerged notice"}
+{"checks": "fix/jump-sync-rescroll after D-039..D-042", "result": "type-check 0, lint 0 (2 existing warnings), vitest 201/201 in 15 files, node 19/19, build 0"}

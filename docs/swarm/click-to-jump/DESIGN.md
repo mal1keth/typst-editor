@@ -919,3 +919,15 @@ Decision:
 4. Tests: the frozen jump tests that pinned D-036.5 are updated by the scheduled fix leaf (F-2); the
    review's EditorPanel scratch tests become `EditorPanel.test.ts` (V-5); store and hook race tests (V-6).
 Applies to: F-2, S-3, V-5, V-6
+
+D-039 results (local fixture shaped like a private 57-page project: 8 included chapters, 3 helper
+files, the same public packages; times from the click event, medians, n=14 cross-file / 5 same-file):
+| build | localhost cross-file | 200 ms emulated latency cross-file | same-file |
+|---|---|---|---|
+| main before D-036 | 51 ms | 453 ms | 8 ms |
+| D-036..D-038 (PR #15) | 36 ms | 234 ms | 7 ms |
+| D-039..D-042 | 27 ms (13–55) | 25 ms (10–56) | 8 ms |
+With D-039 the cross-file jump no longer depends on the network: the fetch (~212 ms) and the socket
+(~228 ms) finish after the cursor is placed. Stale compiled text (two lines added on the server first):
+the jump lands at once, the first sync brings the server text, and the re-placement puts the cursor on
+the same sentence two lines lower; no unmerged notice (nothing typed).
