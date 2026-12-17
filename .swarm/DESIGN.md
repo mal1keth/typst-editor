@@ -852,3 +852,25 @@ initial messages. **Decision:** the joiner's own presence list goes out unchecke
 other members, and leave broadcasts, use `send_checked`. This is a translation of Node's behaviour.
 
 **D-068 confirmed (coordinating session, relaying Adi: "u choose for now, can improve later"):** the 2 s default stands; the strict posture stays one env change away. Re-tightening after the yrs-replace-all patch is a separate decision here.
+
+## D-082: Apply deadline 600 ms, and D-064's inFrameDeleteSplits requirement is superseded (from EST-1)
+EST-1 recalibrated on the chunked block list (two exclusive runs). The largest must-accept honest apply is
+35.5 ms at 1× and 142 ms at 4× (undo select-all, 50k-edit doc). Phase C's C7 rule (deadline ≥ 4 × the largest
+honest apply at 4×) needs at least 569 ms. The slowest attack the recalibrated limits admit is wideDelete(1.5M)
+at 109 ms (435 ms at 4×). **Decisions:**
+1. **Default `YJS_APPLY_DEADLINE_MS` = 600** (was 2000, D-068.1). It meets C7 with a 4.2× margin at 4× (the first
+   honest kill would come at about 16× slowdown), and it is 3.3× tighter than 2 s, as the coordinating session
+   asked. It stays env-tunable (D-069).
+2. **D-064's "inFrameDeleteSplits(50k) stays over the limit through the list term" is superseded.** On the
+   chunked list that shape is linear (36 ms; estimate 1.43e9, under max_bytes_moved 4.9e9), and C2 needs
+   max_bytes_moved ≥ 1.57e9, so no valid limit refuses it. Its tests now assert: under every limit, and applied
+   within the deadline. A list-term refusal test moves to a shape that really is over: inFrameDeleteSplits(150k),
+   if its measured estimate is above the limit; otherwise the test is dropped with a note.
+3. **The kill tests** in apply-process.test.ts use an attack that the chunked list doesn't speed up: a last-to-first
+   replace-all over a fresh 1 MB document (6.6 s), with cost limits lifted in those tests so the deadline is what
+   stops it. descendingOriginSplits(50k) (3.3 s) is the fallback.
+4. EST-1's other recalibrated values stand:
+   - max_bytes_moved 4.9e9, max_merge_moves 1.8e8, max_covered 1.7e6, max_integration_steps 1e6;
+   - bytes_per_struct 191;
+   - the new `bytes_scanned` term (SCAN_WEIGHT 64), which refuses the last-to-first replace-all and
+     descendingOriginSplits.
