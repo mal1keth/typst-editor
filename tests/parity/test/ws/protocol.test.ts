@@ -724,7 +724,12 @@ describe("awareness relay", () => {
     // intentional difference that is not pinned (plan §1 C9, §4; D-056).
     const big = Array.from({ length: 20 * 1024 }, () => 7);
     for (let i = 0; i < 120; i++) a.send({ type: "awareness", data: big });
-    await sleep(500);
+    // b reads again only once the server has handled every frame (a's frames are handled in
+    // order, and a no-op on a clean document is acknowledged at once). A fixed pause is not
+    // enough: the kernels hold the first few MB on Linux (macOS: under 1 MB), which a server
+    // slower than Node (a debug build) has not filled by then, so b would read it all unclosed.
+    a.send(noop(1));
+    expect((await nth(a, "saved", 1, 20_000)).seq).toBe(1);
     b.resume();
 
     expect(await b.closed).toEqual({ code: 1013, reason: SEND_BUFFER_FULL_REASON });

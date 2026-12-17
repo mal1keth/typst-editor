@@ -1067,7 +1067,11 @@ describe("one writer while collaborating: the HTTP autosave defers to the Yjs sa
         // frames, an intentional difference that is not pinned (plan §1 C9, §4; D-056).
         const big = Array.from({ length: 20 * 1024 }, () => 7);
         for (let i = 0; i < 120; i++) sender.send({ type: "awareness", data: big });
-        await sleep(500);
+        // The tab reads again only once the server has handled every frame (they are handled
+        // in order, and an empty update is acknowledged at once): the kernels hold the first few
+        // MB on Linux, which a server slower than Node (a debug build) has not filled by a timer.
+        sender.send({ type: "update", data: [0, 0], seq: 1 });
+        expect((await sender.next("saved", { ms: 20_000 })).seq).toBe(1);
         before.resume();
       }
       await until(() => a.collab.ws === null, `dropped (${drop})`);
