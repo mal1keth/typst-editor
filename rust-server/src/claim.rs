@@ -26,7 +26,7 @@ pub async fn claim_guest_projects(state: &AppState, guest_id: &str, user_id: &st
         return Ok(0);
     }
     let (g, u) = (guest_id.to_owned(), user_id.to_owned());
-    let (moved, removed) = state
+    let (moved, removed, links) = state
         .db
         .call(move |c| {
             let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -39,21 +39,31 @@ pub async fn claim_guest_projects(state: &AppState, guest_id: &str, user_id: &st
                 }
             };
             if provider(&g)?.as_deref() != Some("guest") {
-                return Ok((0, Vec::new()));
+                return Ok((0, Vec::new(), Vec::new()));
             }
             match provider(&u)? {
-                None => return Ok((0, Vec::new())),
-                Some(p) if p == "guest" => return Ok((0, Vec::new())),
+                None => return Ok((0, Vec::new(), Vec::new())),
+                Some(p) if p == "guest" => return Ok((0, Vec::new(), Vec::new())),
                 Some(_) => {}
             }
             let moved = tx.execute("UPDATE projects SET owner_id = ?1 WHERE owner_id = ?2", params![u, g])?;
             tx.execute("UPDATE edit_history SET user_id = ?1 WHERE user_id = ?2", params![u, g])?;
+            // The guest's share links, which delete_user_rows deletes: revoked below (D-079).
+            let links = {
+                let mut st = tx.prepare("SELECT project_id, id FROM share_links WHERE created_by = ?1")?;
+                let rows = st.query_map(params![g], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+                rows.collect::<rusqlite::Result<Vec<_>>>()?
+            };
             // The guest owns nothing now, so this deletes no projects.
             let removed = delete_user_rows(&tx, &g)?;
             tx.commit()?;
-            Ok((moved, removed))
+            Ok((moved, removed, links))
         })
         .await?;
+    // Deleted links are revoked like any other (D-079, review M-h): their open sockets close 1013.
+    for (project_id, link_id) in &links {
+        state.collab.revoke_link(project_id, link_id);
+    }
     crate::cleanup::remove_and_discard(state, &removed).await;
     Ok(moved)
 }
@@ -173,5 +183,44 @@ mod tests {
         assert_eq!(count(&st, "SELECT count(*) FROM projects WHERE owner_id = 'g1'").await, 2);
         assert_eq!(count(&st, "SELECT count(*) FROM users WHERE id = 'g1'").await, 1);
         assert_eq!(count(&st, "SELECT count(*) FROM edit_history WHERE user_id = 'g1'").await, 1);
+    }
+
+    /// Review M-h (D-079): the share links claiming deletes with the guest are revoked, so the
+    /// sockets they raised close; a link of another user stays.
+    #[tokio::test]
+    async fn claim_revokes_the_guests_deleted_links() {
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::Arc;
+        use tokio_util::sync::CancellationToken;
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(dir.path());
+        seed(&st).await;
+        sql(
+            &st,
+            "INSERT INTO share_links (id, project_id, token, permission, created_by) VALUES
+               ('lg', 'p1', 'tg', 'write', 'g1'), ('lu', 'p1', 'tu', 'write', 'u1');",
+        )
+        .await;
+        let join = |conn_id: u64, link: &str| {
+            let (out, _rx) = tokio::sync::mpsc::unbounded_channel();
+            let token = CancellationToken::new();
+            st.collab.presence().join(
+                "p1",
+                conn_id,
+                None,
+                out,
+                Arc::new(AtomicUsize::new(0)),
+                Some(link.to_owned()),
+                token.clone(),
+            );
+            token
+        };
+        let (by_guest, by_user) = (join(1, "lg"), join(2, "lu"));
+        assert_eq!(claim_guest_projects(&st, "g1", "u1").await.unwrap(), 2);
+        assert_eq!(count(&st, "SELECT count(*) FROM share_links WHERE id = 'lg'").await, 0);
+        assert!(by_guest.is_cancelled(), "the deleted link's socket stays open");
+        assert!(!by_user.is_cancelled());
+        // A socket joining later on the deleted link is refused too (D-088.1).
+        assert!(join(3, "lg").is_cancelled());
     }
 }

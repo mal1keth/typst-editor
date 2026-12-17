@@ -509,16 +509,19 @@ impl Collab {
     /// Save the project's dirty documents; the caller holds no project guard (L6, §2.6).
     pub async fn flush_project(&self, project_id: &str) {
         let txs = self.matching(Some(project_id), None, false);
-        Collab::ask_all(txs, |reply| DocCmd::Flush { lock_held: false, reply }).await;
+        Collab::ask_all(txs, |reply| DocCmd::Flush { held: None, reply }).await;
     }
 
     /// Save the dirty documents of `path` (a file, or everything under `path + "/"`; the whole
     /// project when `None`) under the caller's project guard (§2.6).
     /// The path is made canonical first (D-073), which also serves the HTTP callers.
-    pub async fn flush_locked(&self, _guard: &OwnedMutexGuard<()>, project_id: &str, path: Option<&str>) {
+    /// D-095 (X6): the documents get the guard itself (weakly): a save writes under it only while
+    /// it is held, so a caller dropped mid-flush never leaves a write without the guard.
+    pub async fn flush_locked(&self, guard: &Arc<OwnedMutexGuard<()>>, project_id: &str, path: Option<&str>) {
         let path = path.map(canonical_path);
         let txs = self.matching(Some(project_id), path.as_deref(), false);
-        Collab::ask_all(txs, |reply| DocCmd::Flush { lock_held: true, reply }).await;
+        let held = Arc::downgrade(guard);
+        Collab::ask_all(txs, |reply| DocCmd::Flush { held: Some(held.clone()), reply }).await;
     }
 
     /// The document's text if it is open and dirty, else `None` (read the disk) (§2.6).

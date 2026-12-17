@@ -12,6 +12,10 @@ import {
   deletedChain,
   descendingOriginSplits,
   bisectingOriginSplits,
+  chainedRun,
+  multiBlockBisect,
+  ownSplitsThenRanges,
+  surrogateCuts,
   ds033Batch,
   exactRangeMerges,
   fragmentedTo,
@@ -214,6 +218,18 @@ export const CALIB_CASES: CalibCase[] = [
   // EST-1: the string term's order factor, on the worst (bisecting) cut order; ASCII and 2-byte text.
   cc("bisecting origin splits N=50k over 1 MB (ASCII)", "attack", "bisectingOriginSplits(50_000)", () => bisectingOriginSplits(50_000)),
   cc("bisecting origin splits N=50k over 1 MB (2-byte)", "attack", 'bisectingOriginSplits(50_000, 20, "é")', () => bisectingOriginSplits(50_000, 20, "é")),
+  // R3-A (D-098): the round-3 review's shapes (X7, X8, and X0 and X4 for their interim charges).
+  cc("X7 multi-block bisect 2 x 15k cuts over 2-byte blocks", "attack", 'multiBlockBisect(2, 15_000, 280, "é")', () => multiBlockBisect(2, 15_000, 280, "é")),
+  cc("X7 multi-block bisect 10 x 15k cuts over 2-byte blocks", "attack", 'multiBlockBisect(10, 15_000, 280, "é")', () => multiBlockBisect(10, 15_000, 280, "é")),
+  cc("X7 multi-block bisect 2 x 15k cuts over ASCII blocks", "attack", 'multiBlockBisect(2, 15_000, 280, "a")', () => multiBlockBisect(2, 15_000, 280, "a")),
+  cc("X8 own splits 50k then 50k ranges", "attack", "ownSplitsThenRanges(50_000, 50_000)", () => ownSplitsThenRanges(50_000, 50_000)),
+  cc("X8 own splits 150k then 250k ranges", "attack", "ownSplitsThenRanges(150_000, 250_000)", () => ownSplitsThenRanges(150_000, 250_000)),
+  cc("X0 chained run 10k", "attack", "chainedRun(10_000)", () => chainedRun(10_000)),
+  cc("X0 chained run 20k", "attack", "chainedRun(20_000)", () => chainedRun(20_000)),
+  cc("X0 chained run 40k", "attack", "chainedRun(40_000)", () => chainedRun(40_000)),
+  cc("X4 surrogate cuts 100 ranges over 500k emoji", "attack", "surrogateCuts(500_000, 100)", () => surrogateCuts(500_000, 100)),
+  cc("X4 surrogate cuts 300 ranges over 500k emoji", "attack", "surrogateCuts(500_000, 300)", () => surrogateCuts(500_000, 300)),
+  cc("X4 surrogate cuts 1,000 ranges over 500k emoji", "attack", "surrogateCuts(500_000, 1_000)", () => surrogateCuts(500_000, 1_000)),
 ];
 
 /** C3: the document sizes measured, and the v2 client's 8 MiB message cap. */

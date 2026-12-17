@@ -149,6 +149,8 @@ mod tests {
     #[test]
     fn startup_logs_recovery_files() {
         let dir = tempfile::tempdir().unwrap();
+        // SWARM-PATCH(R3-B): recovery files are written only for an existing project (D-099).
+        std::fs::create_dir_all(dir.path().join("projects").join("proj1")).unwrap();
         let path = crate::ws::doc::write_recovery_file(dir.path(), "proj1", "a/main.typ", "unsaved").unwrap();
         let buf = Buf::default();
         let subscriber = tracing_subscriber::fmt().with_writer(buf.clone()).with_ansi(false).finish();

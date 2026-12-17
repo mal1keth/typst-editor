@@ -74,7 +74,11 @@ pub enum DocCmd {
     GcTimer,
     QuietTimer,
     PersistDone { job: u64, result: PersistResult },
-    Flush { lock_held: bool, reply: oneshot::Sender<()> },
+    /// Save now (§2.6). `held` (D-095, X6): the caller's project guard, as a weak reference to
+    /// it, when the caller holds it (`Collab::flush_locked`); `None` when it does not. The save
+    /// runs under the caller's guard only while that guard is alive (the task keeps it alive while
+    /// it writes); once the caller is gone, the save takes the guard itself.
+    Flush { held: Option<std::sync::Weak<tokio::sync::OwnedMutexGuard<()>>>, reply: oneshot::Sender<()> },
     LiveText { reply: oneshot::Sender<Option<String>> },
     Discard { reply: oneshot::Sender<()> },
     Shutdown { reply: oneshot::Sender<()> },

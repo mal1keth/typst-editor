@@ -156,7 +156,9 @@ fn fake_actor(spawn: ActorSpawn, log: Log, gone: bool) {
                     conns.retain(|c| c.id != conn_id);
                     note(format!("detach {conn_id}"));
                 }
-                DocCmd::Flush { lock_held, reply } => {
+                // SWARM-PATCH(R3-B): the Flush payload is the caller's guard (D-095); logged as before.
+                DocCmd::Flush { held, reply } => {
+                    let lock_held = held.is_some_and(|h| h.strong_count() > 0);
                     note(format!("flush {key} {lock_held}"));
                     let _ = reply.send(());
                 }
@@ -559,7 +561,8 @@ async fn the_http_facing_calls_reach_the_right_documents() {
         ["flush proj1:main.typ false", "flush proj1:dir/a.typ false", "flush proj1:ro.typ false"].map(String::from).into();
     assert_eq!(flushes, want);
 
-    let guard = w.state.project_locks.lock(PROJECT).await;
+    // SWARM-PATCH(R3-B): flush_locked takes the shared guard (D-095).
+    let guard = std::sync::Arc::new(w.state.project_locks.lock(PROJECT).await);
     w.collab.flush_locked(&guard, PROJECT, Some("dir")).await;
     assert_eq!(w.log().last().unwrap(), "flush proj1:dir/a.typ true");
     w.collab.flush_locked(&guard, PROJECT, Some("di")).await;

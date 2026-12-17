@@ -588,7 +588,8 @@ async fn delete_file(
     let s = require_auth(&state, &headers).await?;
     require_project_access(&state, &s, &id, Permission::Write).await?;
     let file_path = file_path_from(&uri, &id, "files")?;
-    let _guard = state.project_locks.lock(&id).await;
+    // Shared with the flush (D-095): a save never outlives it unguarded.
+    let _guard = std::sync::Arc::new(state.project_locks.lock(&id).await);
     // Save unsaved edits first so history gets the final text (§2.6).
     state.collab.flush_locked(&_guard, &id, Some(&file_path)).await;
     // A folder is removed recursively (D-009 K2-BUG-2); Node answers 500 reading it as text.

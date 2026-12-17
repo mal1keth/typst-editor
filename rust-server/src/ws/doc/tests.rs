@@ -500,7 +500,9 @@ async fn a_flush_under_the_callers_guard_writes_without_waiting() {
     send(&tx, &a, frame(&whole(&da), Some(1), None, None));
     tokio::time::sleep(Duration::from_millis(150)).await;
     let (reply, r) = oneshot::channel();
-    tx.send(DocCmd::Flush { lock_held: true, reply }).unwrap();
+    // SWARM-PATCH(R3-B): the Flush payload is the caller's guard (D-095).
+    let guard = Arc::new(guard);
+    tx.send(DocCmd::Flush { held: Some(Arc::downgrade(&guard)), reply }).unwrap();
     tokio::time::timeout(Duration::from_secs(5), r).await.expect("flush answered").unwrap();
     assert_eq!(disk(&w).as_deref(), Some("FHello"));
     drop(guard);
@@ -775,3 +777,5 @@ mod rf04_refusals;
 mod rf2_actor;
 mod rf2_recovery;
 mod rf2_budget;
+// SWARM-PATCH(R3-B): registers the leaf's new test module.
+mod r3_save;

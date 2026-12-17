@@ -201,7 +201,8 @@ enum Phase {
     Unloading { why: Ending, final_due: bool },
 }
 
-type FlushWaiter = (bool, oneshot::Sender<()>);
+// SWARM-PATCH(R3-B): the Flush payload carries the caller's guard (D-095), not a bool.
+type FlushWaiter = (Option<std::sync::Weak<tokio::sync::OwnedMutexGuard<()>>>, oneshot::Sender<()>);
 
 /// The save in flight and the snapshot it writes (§2.4).
 struct InFlight {
@@ -400,7 +401,7 @@ impl Actor {
             DocCmd::GcTimer => self.on_gc_timer(),
             DocCmd::QuietTimer => self.on_quiet_timer(),
             DocCmd::PersistDone { job, result } => self.persist_done(job, result),
-            DocCmd::Flush { lock_held, reply } => self.flush(lock_held, reply),
+            DocCmd::Flush { held, reply } => self.flush(held, reply), // SWARM-PATCH(R3-B): D-095 payload
             DocCmd::LiveText { reply } => {
                 let _ = reply.send(self.dirty.then(|| self.current_text()));
             }

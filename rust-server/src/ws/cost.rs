@@ -23,6 +23,13 @@
 //!   Merge-backs (AC:677-750) are dropped: yrs never merges origin-split pieces back (K1, R4);
 //!   only their split count (`splitsIn`) is kept, for the array's largest length.
 //!
+//! - D-098 (round-3 review): the list term replays the frame's cuts in yrs's order, so a cut
+//!   also moves the pieces the frame's earlier cuts made after it (X8); the string term charges
+//!   non-ASCII blocks' offset walk at `WALK_WEIGHT` (X7); and, until the yrs patch for X0 and X4
+//!   merges, two INTERIM(D-098) charges in bytes moved: chained runs' quadratic merge copies
+//!   (`merge_copy_bytes`, X0) and cuts inside surrogate pairs (`surrogate_units`, X4).
+//!   Calibration: rust-server/docs/ws-estimator-r3.md.
+//!
 //! Phase C stops counting once a total passes its limit; `estimate_within` does the same with
 //! `Limits`, `estimate` counts everything. Every limit is a placeholder for WS-13 (R4, §3.6).
 
@@ -57,6 +64,16 @@ pub const CHUNK_MAX: u64 = 1024;
 pub const CHUNK_ENTRY_BYTES: u64 = 8 + 36;
 /// Most UTF-8 bytes per UTF-16 clock unit (D-046.1).
 pub const MAX_UTF8_PER_UNIT: u64 = 3;
+/// X7 (D-098): a non-ASCII block's split walks `chars()` from the nearer end (the split-offset
+/// patch), about 0.8 ns per byte against the bytes-moved k of 25 ps: its string term's bytes are
+/// charged 1 + WALK_WEIGHT times. Calibrated in rust-server/docs/ws-estimator-r3.md.
+pub const WALK_WEIGHT: u64 = 32;
+/// INTERIM(D-098): remove when the X0/X4 yrs patch merges. X0's merge copies (allocation and
+/// copy of every absorbed suffix, all held until the drain) per byte, in bytes-moved k.
+pub const MERGE_COPY_WEIGHT: u64 = 16;
+/// INTERIM(D-098): remove when the X0/X4 yrs patch merges. X4's surrogate-split copies (two
+/// owned strings, copied again into the items) per byte of the piece, in bytes-moved k.
+pub const SURROGATE_WEIGHT: u64 = 3;
 
 /// Chunks of the list that may follow a position with `tail` elements after it: the chunked
 /// list keeps any two adjacent chunks above `CHUNK_MAX / 2` blocks together (its I4).
@@ -602,6 +619,10 @@ enum Holder {
 /// followed by the update's items) and the string term (patched yrs, any cut order).
 /// Cuts: delete-range boundaries inside a live item (one per boundary, as Phase C counts), and
 /// distinct origin and right-origin points inside an item (no guard covers them in Rust).
+/// D-098 (X8): the cuts are replayed in yrs's order (origin points in integration order, then
+/// the delete set's boundaries, per client ascending), and each new cut's tail also holds the
+/// pieces the frame's earlier cuts made after it. D-098 (X7): non-ASCII blocks add the walk
+/// weight. Then the interim X0 and X4 charges (`merge_copy_bytes`, `surrogate_units`).
 fn bytes_moved<T: Inspect>(est: &Est<'_, T>, ds: &BTreeMap<u64, Vec<(u32, u32)>>, max: u64) -> Moved {
     let mut m = Moved::default();
     let mut pos_of = vec![0usize; est.items.len()];
@@ -611,12 +632,12 @@ fn bytes_moved<T: Inspect>(est: &Est<'_, T>, ds: &BTreeMap<u64, Vec<(u32, u32)>>
         }
     }
     let own_len = |c: u64| est.by_client.get(&c).map_or(0, Vec::len);
-    // Cuts per holder, for the string term.
     // (delete-set cuts, origin cuts) per holder, for the string term.
     let mut cuts: HashMap<Holder, (Vec<u32>, Vec<u32>)> = HashMap::new();
-    // The holder of a cut at `b` of `client` and the tail after it, or None when `b` splits no
-    // item. `live` requires a live item (a delete set does not split deleted ones).
-    let split_at = |client: u64, b: u32, live: bool| -> Option<(Holder, u64)> {
+    // The holder of a cut at `b` of `client`, its index in the client's list (doc blocks, then
+    // the update's items) and the tail after it, or None when `b` splits no item. `live`
+    // requires a live item (a delete set does not split deleted ones).
+    let split_at = |client: u64, b: u32, live: bool| -> Option<(Holder, u64, u64)> {
         if b == 0 {
             return None;
         }
@@ -625,11 +646,12 @@ fn bytes_moved<T: Inspect>(est: &Est<'_, T>, ds: &BTreeMap<u64, Vec<(u32, u32)>>
         if b < est.state(client) {
             let at = est.txn.find_index(client, b)?;
             let s = est.txn.block_at(client, at)?;
-            (!s.gc && !(live && s.deleted) && s.clock < b).then(|| (Holder::Doc(client, at), total - 1 - at as u64))
+            (!s.gc && !(live && s.deleted) && s.clock < b).then(|| (Holder::Doc(client, at), at as u64, total - 1 - at as u64))
         } else {
             match est.resolve((client, b)) {
                 At::Own(u) if est.items[u].start < b && !(live && est.items[u].deleted) => {
-                    Some((Holder::Own(u), total - 1 - (doc_len + pos_of[u]) as u64))
+                    let at = (doc_len + pos_of[u]) as u64;
+                    Some((Holder::Own(u), at, total - 1 - at))
                 }
                 _ => None,
             }
@@ -637,52 +659,94 @@ fn bytes_moved<T: Inspect>(est: &Est<'_, T>, ds: &BTreeMap<u64, Vec<(u32, u32)>>
     };
     let over = |m: &Moved| m.total() > max;
 
-    // Delete-range boundaries (AC:584-603), each one.
+    // The cuts in yrs's order: origin and right-origin points first, in the order yrs
+    // integrates the items (clients from the highest, each in clock order), origin first, each
+    // point once; then the delete-range boundaries (AC:584-603), each one, per client ascending.
+    struct Cut {
+        client: u64,
+        holder: Holder,
+        at: u64,
+        b: u32,
+        tail: u64,
+        del: bool,
+    }
+    let mut events: Vec<Cut> = Vec::new();
+    let mut order: Vec<usize> = (0..est.items.len()).collect();
+    order.sort_by_key(|&i| (std::cmp::Reverse(est.items[i].client), est.items[i].start));
+    let mut seen: HashSet<Id> = HashSet::new();
+    for &i in &order {
+        let it = &est.items[i];
+        // The scan refuses origin clocks of 2³¹ or more (M1); checked all the same.
+        let o = it.origin.and_then(|o| o.1.checked_add(1).map(|next| (o.0, next)));
+        for (client, b) in [o, it.right_origin].into_iter().flatten() {
+            if !seen.insert((client, b)) {
+                continue;
+            }
+            if let Some((holder, at, tail)) = split_at(client, b, false) {
+                events.push(Cut { client, holder, at, b, tail, del: false });
+            }
+        }
+    }
     for (&client, ranges) in ds {
-        for &(clock, len) in ranges {
+        let mut sorted = ranges.clone();
+        sorted.sort_unstable();
+        for (clock, len) in sorted {
             for b in [clock, clock + len] {
-                if let Some((h, tail)) = split_at(client, b, true) {
-                    m.list = m.list.saturating_add(list_split_bytes(tail));
-                    cuts.entry(h).or_default().0.push(b);
-                    if over(&m) {
-                        return m;
-                    }
+                if let Some((holder, at, tail)) = split_at(client, b, true) {
+                    events.push(Cut { client, holder, at, b, tail, del: true });
                 }
             }
         }
     }
-    // Origin and right-origin points, in the order yrs integrates the items (clients from the
-    // highest, each in clock order), origin first; the list and string terms count each once.
-    let mut order: Vec<usize> = (0..est.items.len()).collect();
-    order.sort_by_key(|&i| (std::cmp::Reverse(est.items[i].client), est.items[i].start));
-    let mut points: Vec<Id> = Vec::new();
-    for &i in &order {
-        let it = &est.items[i];
-        // The scan refuses origin clocks of 2³¹ or more (M1); checked all the same.
-        if let Some(o) = it.origin {
-            if let Some(next) = o.1.checked_add(1) {
-                points.push((o.0, next));
+    // X8 (D-098): per client, the cuts made so far, by (index, clock), in a Fenwick tree. A new
+    // cut also moves the pieces made after it; a cut at a point already made splits nothing
+    // more and keeps its Phase C charge.
+    let mut keys: HashMap<u64, Vec<(u64, u32)>> = HashMap::new();
+    for e in &events {
+        keys.entry(e.client).or_default().push((e.at, e.b));
+    }
+    for v in keys.values_mut() {
+        v.sort_unstable();
+        v.dedup();
+    }
+    let mut made: HashMap<u64, (Vec<u64>, Vec<bool>, u64)> = HashMap::new();
+    for e in &events {
+        let k = &keys[&e.client];
+        let pos = k.binary_search(&(e.at, e.b)).expect("every cut has a key");
+        let (tree, set, count) = made.entry(e.client).or_insert_with(|| (vec![0; k.len() + 1], vec![false; k.len()], 0));
+        let tail = if set[pos] {
+            e.tail
+        } else {
+            // Cuts made at keys up to `pos` (Fenwick prefix sum).
+            let mut upto = 0u64;
+            let mut j = pos + 1;
+            while j > 0 {
+                upto += tree[j];
+                j &= j - 1;
             }
+            let after = *count - upto;
+            let mut j = pos + 1;
+            while j < tree.len() {
+                tree[j] += 1;
+                j += j & j.wrapping_neg();
+            }
+            set[pos] = true;
+            *count += 1;
+            e.tail + after
+        };
+        m.list = m.list.saturating_add(list_split_bytes(tail));
+        let c = cuts.entry(e.holder).or_default();
+        if e.del {
+            c.0.push(e.b);
+        } else {
+            c.1.push(e.b);
         }
-        if let Some(ro) = it.right_origin {
-            points.push(ro);
+        if over(&m) {
+            return m;
         }
     }
-    let mut seen: HashSet<Id> = HashSet::new();
-    for (client, b) in points {
-        if !seen.insert((client, b)) {
-            continue;
-        }
-        if let Some((h, tail)) = split_at(client, b, false) {
-            m.list = m.list.saturating_add(list_split_bytes(tail));
-            cuts.entry(h).or_default().1.push(b);
-            if over(&m) {
-                return m;
-            }
-        }
-    }
-    // A live string holder's first clock, end and UTF-8 bytes per unit.
-    let string_of = |h: Holder| -> Option<(u32, u32, u64)> {
+    // A live string holder's first clock, end, UTF-8 bytes and UTF-8 bytes per unit.
+    let string_of = |h: Holder| -> Option<(u32, u32, u64, u64)> {
         let (first, end, utf8, live_string) = match h {
             Holder::Doc(c, i) => {
                 let b = est.txn.block_at(c, i)?;
@@ -697,17 +761,111 @@ fn bytes_moved<T: Inspect>(est: &Est<'_, T>, ds: &BTreeMap<u64, Vec<(u32, u32)>>
             return None;
         }
         let units = u64::from(end - first);
-        Some((first, end, utf8.div_ceil(units.max(1)).clamp(1, MAX_UTF8_PER_UNIT)))
+        Some((first, end, utf8, utf8.div_ceil(units.max(1)).clamp(1, MAX_UTF8_PER_UNIT)))
     };
     // The string term, per live string block (`split_units`).
     for (&h, (dels, origins)) in cuts.iter() {
-        let Some((first, end, per_unit)) = string_of(h) else { continue };
-        m.string = m.string.saturating_add(split_units(first, end, origins, dels).saturating_mul(per_unit));
+        let Some((first, end, utf8, per_unit)) = string_of(h) else { continue };
+        let units = u64::from(end - first);
+        let copied = split_units(first, end, origins, dels).saturating_mul(per_unit);
+        // X7 (D-098): a non-ASCII block's offsets are walked (`chars()` from the nearer end, at
+        // most the copied side), at WALK_WEIGHT × the bytes-moved k per byte.
+        let walk = if utf8 != units { copied.saturating_mul(WALK_WEIGHT) } else { 0 };
+        m.string = m.string.saturating_add(copied).saturating_add(walk);
+        // INTERIM(D-098): remove when the X0/X4 yrs patch merges. X4: a block of 4-byte
+        // characters only (2 UTF-8 bytes per unit) copies the whole piece on a cut inside a pair.
+        if utf8 == 2 * units {
+            let piece_bytes = surrogate_units(first, end, origins, dels).saturating_mul(2);
+            m.string = m.string.saturating_add(piece_bytes.saturating_mul(SURROGATE_WEIGHT));
+        }
         if over(&m) {
             return m;
         }
     }
+    // INTERIM(D-098): remove when the X0/X4 yrs patch merges. X0: runs of chained items.
+    m.string = m.string.saturating_add(merge_copy_bytes(est).saturating_mul(MERGE_COPY_WEIGHT));
     m
+}
+
+/// INTERIM(D-098): remove when the X0/X4 yrs patch merges. X4: in a block of 4-byte
+/// characters only, a cut at an odd UTF-16 offset from its start falls inside a surrogate pair,
+/// and yrs's `split_surrogate` copies the whole piece holding it (not the smaller side). The
+/// units of those pieces: an origin cut (any order) at most the block; a delete-set cut
+/// (ascending, after every origin cut) from the cut before it to the next origin cut.
+fn surrogate_units(first: u32, end: u32, origins: &[u32], dels: &[u32]) -> u64 {
+    let inside = |c: &u32| *c > first && *c < end;
+    let odd = |c: u32| (c - first) % 2 == 1;
+    let mut o: Vec<u32> = origins.iter().copied().filter(inside).collect();
+    o.sort_unstable();
+    o.dedup();
+    let block = u64::from(end - first);
+    let mut total = (o.iter().filter(|&&c| odd(c)).count() as u64).saturating_mul(block);
+    let mut d: Vec<u32> = dels.iter().copied().filter(inside).collect();
+    d.sort_unstable();
+    d.dedup();
+    let mut prev_del = first;
+    for &c in &d {
+        let j = o.partition_point(|&x| x < c);
+        if o.get(j) == Some(&c) {
+            continue;
+        }
+        if odd(c) {
+            let before = if j > 0 { o[j - 1].max(prev_del) } else { prev_del };
+            let next = o.get(j).copied().unwrap_or(end);
+            total = total.saturating_add(u64::from(next - before));
+        }
+        prev_del = c;
+    }
+    total
+}
+
+/// INTERIM(D-098): remove when the X0/X4 yrs patch merges. X0: yrs's `squash_left` merges a
+/// run of chained items right to left, each left item appending everything merged so far
+/// (`push_str`, after a possible reallocation of its own text). For a run r₀ … r_{N−1} (the
+/// client's last doc block may be r₀) that copies at most Σ bytes(r_k) × (k + 1), about
+/// run_bytes × N / 2 for one-character items. Items chain when each starts where the run ends,
+/// its origin is the run's last clock and its right origin the run's; live strings only
+/// (ContentDeleted merges in O(1)). The delete set is ignored (an upper bound).
+fn merge_copy_bytes<T: Inspect>(est: &Est<'_, T>) -> u64 {
+    let mut total = 0u64;
+    for (&client, list) in &est.by_client {
+        // The run so far: its end clock, right origin, length and Σ bytes × (k + 1).
+        let mut run: Option<(u32, Option<Id>, u64, u64)> = None;
+        let n = est.txn.client_len(client);
+        if let Some(b) = n.checked_sub(1).and_then(|i| est.txn.block_at(client, i)) {
+            if b.string && !b.deleted {
+                run = Some((b.clock + b.len, b.right_origin, 1, u64::from(b.utf8_len)));
+            }
+        }
+        let close = |run: Option<(u32, Option<Id>, u64, u64)>, total: &mut u64| {
+            if let Some((_, _, k, sum)) = run {
+                if k >= 2 {
+                    *total = total.saturating_add(sum);
+                }
+            }
+        };
+        for &i in list {
+            let it = &est.items[i];
+            let bytes = u64::from(it.utf8_len);
+            match run {
+                Some((end, ro, k, sum))
+                    if !it.deleted
+                        && it.start == end
+                        && end > 0
+                        && it.origin == Some((client, end - 1))
+                        && it.right_origin == ro =>
+                {
+                    run = Some((it.end(), ro, k + 1, sum.saturating_add(bytes.saturating_mul(k + 1))));
+                }
+                _ => {
+                    close(run, &mut total);
+                    run = (!it.deleted).then_some((it.end(), it.right_origin, 1, bytes));
+                }
+            }
+        }
+        close(run, &mut total);
+    }
+    total
 }
 
 /// The units yrs's splits copy in one block [first, end) (D-046.1 with D-047's patch: each cut
@@ -1431,7 +1589,10 @@ mod tests {
         for descending in [true, false] {
             let (doc, u) = fresh_replace_all(10_000, descending);
             let e = est(&doc, &u);
-            assert!(e.bytes_moved * 20 < l.max_bytes_moved, "{descending} {e:?}");
+            // D-098 (X8): the list term now counts the pieces the frame's own earlier cuts made
+            // (2.6e8 first-to-last, 5.0e8 last-to-first, 6-12 ms at the bytes-moved k, against
+            // the 10 ms apply); the 20× margin of EST-1 rested on their being left out.
+            assert!(e.bytes_moved * 8 < l.max_bytes_moved, "{descending} {e:?}");
             assert!(!over(&e, &l), "{descending} {e:?}");
         }
     }
@@ -1462,8 +1623,15 @@ mod tests {
         total
     }
 
-    /// The string term's formula for one block, as `bytes_moved` computes it.
+    /// The string term's formula for one block of one-unit characters, as `bytes_moved`
+    /// computes it (with D-098's walk weight when they are non-ASCII, `per_unit` > 1).
     fn string_term(len: u32, cuts: &[u32], per_unit: u64) -> u64 {
+        let walk = if per_unit > 1 { 1 + WALK_WEIGHT } else { 1 };
+        copy_term(len, cuts, per_unit) * walk
+    }
+
+    /// The copy part of the string term (EST-1's formula, before D-098's walk weight).
+    fn copy_term(len: u32, cuts: &[u32], per_unit: u64) -> u64 {
         let mut list: Vec<u32> = cuts.iter().copied().filter(|&c| c > 0 && c < len).collect();
         list.sort_unstable();
         list.dedup();
@@ -1552,6 +1720,157 @@ mod tests {
                 assert_eq!(split_units(0, len, &origins, &dels), string_term(len, &origins, 1), "round {round}");
             }
         }
+    }
+
+    // ── Round-3 review shapes (D-098; ws-review-round3-ecc540b.md, shapes.ts) ──────────────
+
+    /// Every limit `e` passes, by name.
+    fn over_which(e: &CostReport, l: &Limits) -> Vec<&'static str> {
+        let mut v = Vec::new();
+        if e.new_structs > l.max_new_structs {
+            v.push("new_structs");
+        }
+        if e.new_ranges > l.max_new_ranges {
+            v.push("new_ranges");
+        }
+        if e.integration_steps > l.max_integration_steps {
+            v.push("integration_steps");
+        }
+        if e.bytes_moved > l.max_bytes_moved {
+            v.push("bytes_moved");
+        }
+        if e.covered > l.max_covered {
+            v.push("covered");
+        }
+        if e.merge_moves > l.max_merge_moves {
+            v.push("merge_moves");
+        }
+        v
+    }
+
+    /// X7 (shapes.ts multiBlockBisect): `blocks` server blocks of `spacing` × (n + 1) chars `ch`
+    /// each (typed at the front, so none merge), and one frame of client 4 whose n one-char items
+    /// per block cut it in bisecting order, block after block.
+    fn multi_block_bisect(blocks: u32, n: u32, spacing: u32, ch: &str) -> (Doc, Vec<u8>) {
+        let doc = server_doc("");
+        let t = doc.get_or_insert_text(TEXT_KEY);
+        let len = spacing * (n + 1);
+        let block = ch.repeat(len as usize);
+        for _ in 0..blocks {
+            t.insert(&mut doc.transact_mut(), 0, &block);
+        }
+        let at = bisecting(n, spacing);
+        let w = |b: &mut Bytes| {
+            for k in 0..blocks {
+                let base = u64::from(k * len);
+                at.iter().for_each(|&p| str_item(b, Some((S, base + u64::from(p) - 1)), Some((S, base + u64::from(p))), "a"));
+            }
+        };
+        (doc, v1(&[(4, 0, u64::from(blocks * n), &w)], &[]))
+    }
+
+    // X7: about 84 MB of 2-byte text in 10 blocks, 15k bisecting cuts each (150k items). The
+    // review puts its walk at about 0.47 s against a 29 ms estimate; the walk weight refuses it
+    // by the string term alone.
+    #[test]
+    fn r3_x7_a_non_ascii_multi_block_bisect_is_refused_by_the_walk_weight() {
+        let (doc, u) = multi_block_bisect(10, 15_000, 280, "é");
+        assert_eq!(blocks(&doc, S), 10);
+        let (e, m) = est_caps(&doc, &u, Caps::NONE);
+        let l = limits();
+        assert_eq!(e.new_structs, 150_000);
+        assert!(m.string > l.max_bytes_moved, "{m:?}");
+        assert!(over(&e, &l), "{e:?} {m:?}");
+        // The same shape in ASCII walks nothing (O(1) offsets): its string term is far under.
+        let (doc, u) = multi_block_bisect(2, 15_000, 280, "a");
+        let m = moved(&doc, &u);
+        assert!(m.string * 10 < l.max_bytes_moved, "{m:?}");
+    }
+
+    /// X8: a fresh doc of one server block; one frame of `n` items of client 4 cutting its upper
+    /// part last-to-first (descendingOriginSplits) and `r` one-char delete ranges in its lower part.
+    fn own_splits_then_ranges(n: u64, r: u64) -> (Doc, Vec<u8>) {
+        let base = 2 * r;
+        let doc = server_doc(&"a".repeat((base + 2 * n + 2) as usize));
+        let w = |b: &mut Bytes| {
+            for i in 0..n {
+                let at = base + 2 * (n - i);
+                str_item(b, Some((S, at)), Some((S, at + 1)), "a");
+            }
+        };
+        let ranges: Vec<(u64, u64)> = (0..r).map(|j| (2 * j + 1, 1)).collect();
+        (doc, v1(&[(4, 0, n, &w)], &[(S, &ranges)]))
+    }
+
+    // X8: the frame's own earlier splits are in the list when a later cut inserts before them.
+    #[test]
+    fn r3_x8_the_list_term_counts_the_frames_own_earlier_splits() {
+        // Three descending cuts of one block (tail 0 before the frame): the second moves the one
+        // piece the first made, the third the two.
+        let (doc, u) = own_splits_then_ranges(3, 0);
+        let want = list_split_bytes(0) + list_split_bytes(1) + list_split_bytes(2);
+        assert_eq!(moved(&doc, &u).list, want);
+        // Ascending cuts each insert after every earlier one: nothing more.
+        let doc = server_doc(&"a".repeat(10));
+        let w = |b: &mut Bytes| (0..3u64).for_each(|i| str_item(b, Some((S, 2 * i + 2)), Some((S, 2 * i + 3)), "a"));
+        assert_eq!(moved(&doc, &v1(&[(4, 0, 3, &w)], &[])).list, 0);
+        // The review's shape: 150k descending cuts, then 250k ranges below all of them.
+        let (doc, u) = own_splits_then_ranges(150_000, 250_000);
+        let (e, m) = est_caps(&doc, &u, Caps::NONE);
+        let l = limits();
+        assert!(e.new_structs <= l.max_new_structs && e.new_ranges <= l.max_new_ranges, "{e:?}");
+        assert!(m.list > l.max_bytes_moved, "{m:?}");
+        assert!(over(&e, &l), "{e:?}");
+    }
+
+    /// X0 (review_merge_run_cost): k one-char items of client 9, item 0 after (S, 4), item j after
+    /// (9, j − 1), all with right origin (S, 5): one run yrs squashes with quadratic copying.
+    fn chained_run(k: u64) -> (Doc, Vec<u8>) {
+        let w = |b: &mut Bytes| {
+            for j in 0..k {
+                let o = if j == 0 { (S, 4) } else { (9, j - 1) };
+                str_item(b, Some(o), Some((S, 5)), "x");
+            }
+        };
+        (server_doc("Hello world"), v1(&[(9, 0, k, &w)], &[]))
+    }
+
+    // X0 (INTERIM(D-098)): the review's 40k run (133 ms, 1.11 GB) and the 150k one are refused.
+    #[test]
+    fn r3_x0_a_chained_one_char_run_is_refused() {
+        let l = limits();
+        for k in [40_000u64, 150_000] {
+            let (doc, u) = chained_run(k);
+            let e = est(&doc, &u);
+            assert!(over(&e, &l), "k={k}: {e:?}");
+            assert_eq!(over_which(&e, &l), vec!["bytes_moved"], "k={k}: {e:?}");
+        }
+        // A short run is far under.
+        let (doc, u) = chained_run(100);
+        assert!(est(&doc, &u).bytes_moved * 1_000 < l.max_bytes_moved);
+    }
+
+    /// X4 (review_surrogate_cuts_cost): one server block of `chars` emoji, and a delete set with
+    /// ranges (4j + 1, 2): both ends of each fall inside a surrogate pair.
+    fn surrogate_cuts(chars: usize, ranges: u64) -> (Doc, Vec<u8>) {
+        let r: Vec<(u64, u64)> = (0..ranges).map(|j| (4 * j + 1, 2)).collect();
+        (server_doc(&"\u{1F600}".repeat(chars)), dels(S, &r))
+    }
+
+    // X4 (INTERIM(D-098)): 1,000 ranges (233 ms in the review) and 2,000 (about 0.47 s) are
+    // refused; the same ranges at even offsets (between pairs) are far under.
+    #[test]
+    fn r3_x4_cuts_inside_surrogate_pairs_are_refused() {
+        let l = limits();
+        for ranges in [1_000u64, 2_000] {
+            let (doc, u) = surrogate_cuts(500_000, ranges);
+            let e = est(&doc, &u);
+            assert!(over(&e, &l), "{ranges}: {e:?}");
+            assert_eq!(over_which(&e, &l), vec!["bytes_moved"], "{ranges}: {e:?}");
+        }
+        let even: Vec<(u64, u64)> = (0..2_000u64).map(|j| (4 * j + 2, 2)).collect();
+        let doc = server_doc(&"\u{1F600}".repeat(500_000));
+        assert!(est(&doc, &dels(S, &even)).bytes_moved * 1_000 < l.max_bytes_moved);
     }
 
     // The estimate reads main and never changes it.

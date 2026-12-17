@@ -3,10 +3,10 @@
 
 use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use futures_util::FutureExt;
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, OwnedMutexGuard};
 
 use super::super::persist::{self, LockMode, PersistDeps, PersistJob, PersistResult};
 use super::super::protocol::{self as proto, CLOSE_INTERNAL, CLOSE_TOO_BIG};
@@ -18,8 +18,15 @@ impl Actor {
     // ── Persistence (§2.4) ─────────────────────────────────────────────
 
     /// Snapshot the document and spawn `persist::run` (ys:430-518). The task holds the project
-    /// guard itself (Acquire) or relies on the flush caller's (HeldByCaller).
+    /// guard itself (Acquire) or the flush caller's (HeldByCaller): D-095 (X6), a HeldByCaller
+    /// save keeps a waiter's guard alive until it has written, and becomes an Acquire save when
+    /// no waiter's guard is alive any more (every such caller is gone).
     pub(super) fn start_persist(&mut self, lock: LockMode, waiters: Vec<FlushWaiter>) {
+        let held: Option<Arc<OwnedMutexGuard<()>>> = match lock {
+            LockMode::HeldByCaller => waiters.iter().find_map(|(h, _)| h.as_ref().and_then(Weak::upgrade)),
+            LockMode::Acquire => None,
+        };
+        let lock = if held.is_some() { LockMode::HeldByCaller } else { LockMode::Acquire };
         let tx = self.own.clone();
         if let Some((_, h)) = self.save_due.take() {
             h.abort();
@@ -46,12 +53,22 @@ impl Actor {
         let guard_wait = self.env.limits.shutdown_guard_wait;
         let recovered = Arc::new(AtomicBool::new(false));
         let recovered_task = recovered.clone();
+        // D-099 (R1): this text is already in a recovery file. The save still tries the guard
+        // (bounded as above) and writes the live file if it gets it; it never writes a second
+        // recovery file of the same version.
+        let already_recovered = self.recovered_version == Some(self.version);
+        let (log_project, log_file) = (project_id.clone(), file_path.clone());
         #[cfg(test)]
         let hook_project = project_id.clone();
         self.env.handle.spawn(async move {
             let work = async move {
                 let r = match lock {
-                LockMode::HeldByCaller => persist::run(&deps, job).await,
+                LockMode::HeldByCaller => {
+                    // The caller's guard, kept alive until the write is done (D-095).
+                    let r = persist::run(&deps, job).await;
+                    drop(held);
+                    r
+                }
                 LockMode::Acquire => {
                     let wait = async move {
                         if !ending_shutdown {
@@ -71,7 +88,19 @@ impl Actor {
                         Guard::Held(g) => {
                             let r = persist::run(&deps, job).await;
                             drop(g);
+                            if already_recovered && r == PersistResult::Written {
+                                tracing::warn!(
+                                    "Yjs: the guard of project {log_project} freed during the shutdown; {log_file:?} was written to the live file too (its recovery file stays)"
+                                );
+                            }
                             r
+                        }
+                        Guard::TimedOut if already_recovered => {
+                            tracing::warn!(
+                                "Yjs: shutdown still could not take the guard of project {log_project} within {} ms; the unsaved edits of {log_file:?} stay in their recovery file",
+                                guard_wait.as_millis()
+                            );
+                            PersistResult::CapCheckFailed
                         }
                         Guard::TimedOut => {
                             if write_recovery(&deps, job, guard_wait).await {
@@ -201,7 +230,8 @@ impl Actor {
         if !self.pending_flush.is_empty() {
             let waiters = std::mem::take(&mut self.pending_flush);
             if self.dirty {
-                let held = waiters.iter().any(|(h, _)| *h);
+                // HeldByCaller only while a waiter's guard is alive (start_persist checks again).
+                let held = waiters.iter().any(|(h, _)| h.as_ref().is_some_and(|h| h.strong_count() > 0));
                 let lock = if held { LockMode::HeldByCaller } else { LockMode::Acquire };
                 return self.start_persist(lock, waiters);
             }
@@ -211,9 +241,10 @@ impl Actor {
         }
         if let Phase::Unloading { why, final_due: true } = self.phase {
             self.phase = Phase::Unloading { why, final_due: false };
-            // A reset saves even a clean document (PY:540-552).
-            let recovered = self.recovered_version == Some(self.version);
-            if (self.dirty && !recovered) || why == Ending::Reset {
+            // A reset saves even a clean document (PY:540-552). D-099 (R1): a version already in
+            // a recovery file is still saved: if the guard frees during the drain, the live file
+            // is written too (start_persist writes no second recovery file).
+            if self.dirty || why == Ending::Reset {
                 return self.start_persist(LockMode::Acquire, Vec::new());
             }
         }
@@ -226,7 +257,10 @@ impl Actor {
     }
 
     /// `flushProjectDocs` (ys:580-595) for one document; answered once the save is done.
-    pub(super) fn flush(&mut self, lock_held: bool, reply: oneshot::Sender<()>) {
+    /// `held` (D-095): the caller's guard, if it holds it; the save writes under it only while it
+    /// is alive, and takes the guard itself once the caller is gone.
+    pub(super) fn flush(&mut self, held: Option<Weak<OwnedMutexGuard<()>>>, reply: oneshot::Sender<()>) {
+        let lock_held = held.as_ref().is_some_and(|h| h.strong_count() > 0);
         if let Some(f) = self.inflight.as_mut() {
             // A save waiting for the guard the caller holds would wait forever: cancel it.
             if lock_held && f.lock == LockMode::Acquire && !f.cancelled {
@@ -235,7 +269,7 @@ impl Actor {
                     let _ = c.send(());
                 }
             }
-            self.pending_flush.push((lock_held, reply));
+            self.pending_flush.push((held, reply));
             return;
         }
         if !self.dirty {
@@ -243,7 +277,7 @@ impl Actor {
             return;
         }
         let lock = if lock_held { LockMode::HeldByCaller } else { LockMode::Acquire };
-        self.start_persist(lock, vec![(lock_held, reply)]);
+        self.start_persist(lock, vec![(held, reply)]);
     }
 
     /// A history entry by `user_id` for this file (ys:494-509, :534-560).
@@ -368,12 +402,23 @@ fn write_atomic(dir: &std::path::Path, name: &str, bytes: &[u8]) -> std::io::Res
 /// project tree, atomically (D-076 amended). A long path (D-085.1) is named
 /// `%h<hash>.<unix-ms>.typ`, with the canonical path in the sidecar `%h<hash>.<unix-ms>.path`,
 /// written first. The new directories are synced (D-085.2). Returns the recovery path.
+/// D-099: a deleted project's recovery directory is never recreated. Nothing is written when
+/// `DATA_DIR/projects/<project_id>` is gone, and a delete racing the write is detected
+/// afterwards (it removes the project directory before the recovery one), and the files just
+/// written are removed again; both are `NotFound` errors.
 pub fn write_recovery_file(
     data_dir: &std::path::Path,
     project_id: &str,
     file_path: &str,
     text: &str,
 ) -> std::io::Result<std::path::PathBuf> {
+    let project_dir = data_dir.join("projects").join(project_id);
+    let deleted = || {
+        std::io::Error::new(std::io::ErrorKind::NotFound, format!("project {project_id} was deleted; no recovery file kept"))
+    };
+    if !project_dir.is_dir() {
+        return Err(deleted());
+    }
     let root = data_dir.join(crate::storage::RECOVERY_DIR);
     let dir = root.join(project_id);
     std::fs::create_dir_all(&dir)?;
@@ -382,24 +427,70 @@ pub fn write_recovery_file(
     }
     let (stem, hashed) = recovery_stem(file_path);
     let ms = unix_ms();
-    if hashed {
-        write_atomic(&dir, &format!("{stem}.{ms}.path"), file_path.as_bytes())?;
+    let mut written = Vec::new();
+    let result = (|| {
+        if hashed {
+            written.push(write_atomic(&dir, &format!("{stem}.{ms}.path"), file_path.as_bytes())?);
+        }
+        let path = write_atomic(&dir, &format!("{stem}.{ms}.typ"), text.as_bytes())?;
+        written.push(path.clone());
+        Ok(path)
+    })();
+    if !project_dir.is_dir() {
+        for p in &written {
+            let _ = std::fs::remove_file(p);
+        }
+        let _ = std::fs::remove_dir(&dir);
+        return Err(deleted());
     }
-    write_atomic(&dir, &format!("{stem}.{ms}.typ"), text.as_bytes())
+    result
 }
 
-/// The startup scan (D-076 amended, item 2; D-085.3): one WARN line per recovery file under
-/// `DATA_DIR/recovery/` (project, file, path, age), one per `.tmp` leftover; files older than 30
-/// days are deleted (one WARN each), then empty project directories. Returns how many `.typ`
-/// recovery files it kept.
+/// D-099: the timestamp in a recovery file's name (`<stem>.<ms>.typ|.path`), with the stem.
+fn name_ms(name: &str) -> Option<(&str, u128)> {
+    let stem = name.strip_suffix(".typ").or_else(|| name.strip_suffix(".path"))?;
+    let (encoded, ms) = stem.rsplit_once('.')?;
+    Some((encoded, ms.parse().ok()?))
+}
+
+/// D-099: the timestamp in a `.tmp` leftover's name (`.<recovery name>.<16 hex>.tmp`), if it has
+/// that shape.
+fn tmp_name_ms(name: &str) -> Option<u128> {
+    let inner = name.strip_prefix('.')?.strip_suffix(".tmp")?;
+    let (target, hex) = inner.rsplit_once('.')?;
+    if hex.len() != 16 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    name_ms(target).map(|(_, ms)| ms)
+}
+
+/// The startup scan (D-076 amended, item 2; D-085.3; D-099): one WARN line per recovery file
+/// under `DATA_DIR/recovery/` (project, file, path, age), one per `.tmp` leftover and one per
+/// orphan `.path` sidecar (no `.typ` beside it). Files whose name's timestamp is over 30 days old
+/// are deleted (one WARN each); a file dated in the future is never deleted (one WARN). Empty
+/// project directories are removed. Symlinks are never followed (one WARN each, left alone).
+/// Returns how many `.typ` recovery files it kept.
 pub fn scan_recovery(data_dir: &std::path::Path) -> usize {
     let root = data_dir.join(crate::storage::RECOVERY_DIR);
+    if std::fs::symlink_metadata(&root).is_ok_and(|m| m.file_type().is_symlink()) {
+        tracing::warn!("Yjs: the recovery directory {} is a symlink; not scanned", root.display());
+        return 0;
+    }
     let Ok(projects) = std::fs::read_dir(&root) else { return 0 };
     let now = unix_ms();
     let keep_ms = u128::from(RECOVERY_KEEP_DAYS) * 24 * 3600 * 1000;
     let mut found = 0;
     for project in projects.flatten() {
         let dir = project.path();
+        // DirEntry::file_type does not follow symlinks.
+        match project.file_type() {
+            Ok(t) if t.is_symlink() => {
+                tracing::warn!("Yjs: skipped {} in the recovery directory: a symlink, not followed", dir.display());
+                continue;
+            }
+            Ok(t) if t.is_dir() => {}
+            _ => continue,
+        }
         let Ok(files) = std::fs::read_dir(&dir) else { continue };
         let project_id = project.file_name().to_string_lossy().into_owned();
         let expire = |path: &std::path::Path, age_ms: u128| {
@@ -415,16 +506,37 @@ pub fn scan_recovery(data_dir: &std::path::Path) -> usize {
                 ),
             }
         };
+        // A name dated after now is never expired (a clock set back, or a forged name): logged.
+        let in_future = |path: &std::path::Path, ms: u128| {
+            let future = ms > now;
+            if future {
+                tracing::warn!(
+                    "Yjs: recovery file {} of project {project_id} is dated {} s in the future; not expired",
+                    path.display(),
+                    (ms - now) / 1000
+                );
+            }
+            future
+        };
         for f in files.flatten() {
             let name = f.file_name().to_string_lossy().into_owned();
             let path = f.path();
+            if f.file_type().is_ok_and(|t| t.is_symlink()) {
+                tracing::warn!("Yjs: skipped {} in the recovery files of project {project_id}: a symlink, not followed", path.display());
+                continue;
+            }
             if name.ends_with(".tmp") {
-                let age_ms = f
-                    .metadata()
-                    .and_then(|m| m.modified())
-                    .ok()
-                    .and_then(|t| t.elapsed().ok())
-                    .map_or(0, |d| d.as_millis());
+                // The name's timestamp (D-099); the modification time for a name of another shape.
+                let age_ms = match tmp_name_ms(&name) {
+                    Some(ms) if in_future(&path, ms) => 0,
+                    Some(ms) => now - ms,
+                    None => f
+                        .metadata()
+                        .and_then(|m| m.modified())
+                        .ok()
+                        .and_then(|t| t.elapsed().ok())
+                        .map_or(0, |d| d.as_millis()),
+                };
                 if age_ms > keep_ms {
                     expire(&path, age_ms);
                     continue;
@@ -435,19 +547,22 @@ pub fn scan_recovery(data_dir: &std::path::Path) -> usize {
                 );
                 continue;
             }
-            let (stem, is_typ) = match (name.strip_suffix(".typ"), name.strip_suffix(".path")) {
-                (Some(s), _) => (s, true),
-                (None, Some(s)) => (s, false),
-                _ => continue,
-            };
-            let Some((encoded, ms)) = stem.rsplit_once('.') else { continue };
-            let Ok(ms) = ms.parse::<u128>() else { continue };
-            let age_ms = now.saturating_sub(ms);
+            let is_typ = name.ends_with(".typ");
+            let Some((encoded, ms)) = name_ms(&name) else { continue };
+            let age_ms = if in_future(&path, ms) { 0 } else { now - ms };
             if age_ms > keep_ms {
                 expire(&path, age_ms);
                 continue;
             }
+            let stem = &name[..name.len() - if is_typ { ".typ".len() } else { ".path".len() }];
             if !is_typ {
+                if std::fs::symlink_metadata(dir.join(format!("{stem}.typ"))).is_err() {
+                    let file = std::fs::read_to_string(&path).unwrap_or_else(|_| "unknown path".to_owned());
+                    tracing::warn!(
+                        "Yjs: orphan recovery sidecar {} of project {project_id} (for {file:?}): its recovery file is missing",
+                        path.display()
+                    );
+                }
                 continue;
             }
             found += 1;

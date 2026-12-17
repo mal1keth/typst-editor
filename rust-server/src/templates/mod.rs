@@ -139,7 +139,8 @@ async fn copy_template_inner(
     let template_id = template.id.clone();
     // D-043: the template's guard covers the file-row read and the directory copy, never the
     // insert into the new project. No other project's guard is awaited while it is held.
-    let template_guard = state.project_locks.lock(&template.id).await;
+    // Shared with the flush (D-095): a save never outlives it unguarded.
+    let template_guard = std::sync::Arc::new(state.project_locks.lock(&template.id).await);
     state.collab.flush_locked(&template_guard, &template.id, None).await;
     let file_rows: Vec<(String, bool, Option<i64>)> = state
         .db

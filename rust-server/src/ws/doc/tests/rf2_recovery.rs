@@ -128,6 +128,8 @@ async fn rf2_long_path_recovery_uses_a_hashed_name() {
     assert!(lines.iter().any(|l| l.contains("WARN") && l.contains(&format!("{long:?}"))), "{lines:?}");
 
     // The boundary: 150 encoded bytes stay readable, 151 are hashed.
+    // R3-B: a recovery file is written only for a project that still exists (D-099).
+    w.st.storage.ensure_project_dir("prf2edge").unwrap();
     let at = "a".repeat(150);
     let p150 = crate::ws::doc::write_recovery_file(&data, "prf2edge", &at, "x").unwrap();
     assert!(p150.file_name().unwrap().to_string_lossy().starts_with(&format!("{at}.")), "{p150:?}");
@@ -177,6 +179,10 @@ async fn rf2_project_delete_removes_recovery() {
     let w = world_at(project, false, &[("main.typ", b"Hello")]);
     let data = w.st.storage.data_dir().to_path_buf();
     let root = data.join(crate::storage::RECOVERY_DIR);
+    // R3-B: a recovery file is written only for a project that still exists (D-099).
+    for p in ["prf2del1", "prf2del2", "prf2keep"] {
+        w.st.storage.ensure_project_dir(p).unwrap();
+    }
     crate::ws::doc::write_recovery_file(&data, "prf2del1", "main.typ", "a").unwrap();
     crate::ws::doc::write_recovery_file(&data, "prf2del2", "main.typ", "b").unwrap();
     crate::ws::doc::write_recovery_file(&data, "prf2keep", "main.typ", "c").unwrap();

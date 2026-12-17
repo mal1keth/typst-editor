@@ -342,6 +342,77 @@ export function bisectingOriginSplits(n: number, spacing = 20, ch = "a"): Built 
   return { base: serverDoc(ch.repeat(spacing * (n + 1))), prelude: [], updates: [u] };
 }
 
+/** Bisecting cut offsets (spacing × 1..n): the middle first, then each half's. */
+function bisectingOffsets(n: number, spacing: number): number[] {
+  const at: number[] = [];
+  const queue: [number, number][] = [[1, n]];
+  for (let q = 0; q < queue.length; q++) {
+    const [lo, hi] = queue[q];
+    if (lo > hi) continue;
+    const mid = lo + Math.floor((hi - lo) / 2);
+    at.push(mid * spacing);
+    queue.push([lo, mid - 1], [mid + 1, hi]);
+  }
+  return at;
+}
+
+/**
+ * R3-A (D-098, X7): `blocks` server blocks of `spacing` × (n + 1) chars `ch` each (typed at the
+ * front, so none merge), and one frame of client 4 whose n one-char items per block cut it in
+ * bisecting order, block after block. The review's shape is (10, 15_000, 280, "é"): about 84 MB.
+ */
+export function multiBlockBisect(blocks: number, n: number, spacing: number, ch: string): Built {
+  const base = serverDoc("");
+  const len = spacing * (n + 1);
+  const block = ch.repeat(len);
+  for (let k = 0; k < blocks; k++) base.getText(TEXT_KEY).insert(0, block);
+  const at = bisectingOffsets(n, spacing);
+  const u = v1([{ client: 4, clock: 0, n: blocks * n, write: (b) => {
+    for (let k = 0; k < blocks; k++) for (const p of at) strItem(b, [S, k * len + p - 1], [S, k * len + p], "a");
+  } }]);
+  return { base, prelude: [], updates: [u] };
+}
+
+/**
+ * R3-A (D-098, X8): one fresh server block; one frame of `n` items of client 4 cutting its upper
+ * part last-to-first (as descendingOriginSplits) and `r` one-char delete ranges in its lower part,
+ * each inserting before every piece the items made.
+ */
+export function ownSplitsThenRanges(n: number, r: number): Built {
+  const lo = 2 * r;
+  const u = v1(
+    [{ client: 4, clock: 0, n, write: (b) => {
+      for (let i = 0; i < n; i++) {
+        const at = lo + 2 * (n - i);
+        strItem(b, [S, at], [S, at + 1], "a");
+      }
+    } }],
+    [{ client: S, ranges: Array.from({ length: r }, (_, j) => [2 * j + 1, 1] as [number, number]) }],
+  );
+  return { base: serverDoc("a".repeat(lo + 2 * n + 2)), prelude: [], updates: [u] };
+}
+
+/**
+ * R3-A (D-098, X0; review_merge_run_cost): k one-char items of client 9, item 0 after (S, 4),
+ * item j after (9, j − 1), all with right origin (S, 5): one run yrs squashes with quadratic copying.
+ */
+export function chainedRun(k: number): Built {
+  const u = v1([{ client: 9, clock: 0, n: k, write: (b) => {
+    for (let j = 0; j < k; j++) strItem(b, j === 0 ? [S, 4] : [9, j - 1], [S, 5], "x");
+  } }]);
+  return { base: serverDoc("Hello world"), prelude: [], updates: [u] };
+}
+
+/**
+ * R3-A (D-098, X4; review_surrogate_cuts_cost): one server block of `chars` emoji and a delete set
+ * of `ranges` ranges (4j + 1, 2): both ends of each fall inside a surrogate pair.
+ */
+export function surrogateCuts(chars: number, ranges: number): Built {
+  const list: [number, number][] = [];
+  for (let j = 0; j < ranges; j++) list.push([4 * j + 1, 2]);
+  return { base: serverDoc("\u{1F600}".repeat(chars)), prelude: [], updates: [v1([], [{ client: S, ranges: list }])] };
+}
+
 function fragmentedBase(chars: number, edits: number, seed: number): Y.Doc {
   const r = rng(seed);
   const base = serverDoc(prose(r, chars));

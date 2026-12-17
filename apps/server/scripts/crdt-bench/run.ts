@@ -485,6 +485,9 @@ const TARGET: [RegExp, Term | null][] = [
   [/^(deletedChain|mergeBack)/, "new_structs"],
   // EST-1, after the split-offset patch: these apply in the time of their items, not of their string term.
   [/^(descendingOriginSplits|freshReplaceAll|bisectingOriginSplits)/, null],
+  // R3-A (D-098): the walk weight, the frame's own splits and the interim X0/X4 charges are all
+  // in bytes moved, so these rows check their weights against its k.
+  [/^(multiBlockBisect|ownSplitsThenRanges|chainedRun|surrogateCuts)\(/, "bytes_moved"],
 ];
 const MAY_REFUSE = /^(selectAllDelete|ds033Batch)/;
 const CAPS: Partial<Record<Term, number>> = { new_structs: 150_000, new_ranges: 250_000 };
