@@ -9,13 +9,40 @@ use std::collections::hash_map::Entry;
 use std::collections::HashMap;
 use std::hash::BuildHasherDefault;
 use std::ops::{Index, Range, RangeInclusive};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::vec::Vec;
 
-/// A resizable list of blocks inserted by a single client.
-#[repr(transparent)]
+/// Largest number of blocks in one chunk.
+#[cfg(not(test))]
+const CHUNK_MAX: usize = 1024;
+/// Small in unit tests so every test exercises many chunks.
+#[cfg(test)]
+const CHUNK_MAX: usize = 8;
+
+/// A list of blocks inserted by a single client, stored as a list of chunks.
+///
+/// The blocks are split into consecutive chunks, kept in order. Invariants:
+/// - I1: no chunk is empty.
+/// - I2: every chunk has at most `CHUNK_MAX` blocks.
+/// - I3: `starts[c]` is the number of blocks before chunk `c`, and `len` is the total.
+/// - I4: any two adjacent chunks hold more than `CHUNK_MAX / 2` blocks together.
+///
+/// A plain `Vec` made every split and every squash an O(n) memmove, so many splits in one
+/// transaction were quadratic. Here a block is inserted into or removed from one small chunk.
+///
+/// Costs: insert and remove are O(`CHUNK_MAX` + number of chunks) whatever the position.
+/// `get` is O(1) for sequential access through the hint, else O(log chunks).
+/// `find_index` is O(log n). I4 bounds the number of chunks by `4 * len / CHUNK_MAX + 1`.
 #[derive(Default)]
 pub(crate) struct ClientBlockList {
-    inner: Vec<UnsafeCell<Block>>,
+    /// Consecutive pieces of the list, in order.
+    chunks: Vec<Vec<UnsafeCell<Block>>>,
+    /// `starts[c]` is the number of blocks in `chunks[..c]`.
+    starts: Vec<usize>,
+    /// Total number of blocks.
+    len: usize,
+    /// Chunk index of the last lookup; only a hint, any value is safe.
+    hint: AtomicUsize,
 }
 
 struct SquashBlockRange {
@@ -27,8 +54,116 @@ unsafe impl Send for ClientBlockList {}
 unsafe impl Sync for ClientBlockList {}
 
 impl ClientBlockList {
+    #[cfg(test)]
+    fn check_invariants(&self) {
+        assert_eq!(self.starts.len(), self.chunks.len());
+        let mut total = 0;
+        for (c, chunk) in self.chunks.iter().enumerate() {
+            assert!(!chunk.is_empty(), "empty chunk {}", c);
+            assert!(chunk.len() <= CHUNK_MAX, "chunk {} too long", c);
+            assert_eq!(self.starts[c], total, "bad start of chunk {}", c);
+            total += chunk.len();
+            if c + 1 < self.chunks.len() {
+                assert!(
+                    chunk.len() + self.chunks[c + 1].len() > CHUNK_MAX / 2,
+                    "chunks {} and {} too small",
+                    c,
+                    c + 1
+                );
+            }
+        }
+        assert_eq!(self.len, total);
+    }
+
+    /// Returns `(chunk, offset)` of the block at `index`, or `None` if out of range.
+    fn locate(&self, index: usize) -> Option<(usize, usize)> {
+        let h = self.hint.load(Ordering::Relaxed);
+        for c in [h, h.wrapping_add(1), h.wrapping_sub(1)].iter().copied() {
+            if c >= self.chunks.len() {
+                continue;
+            }
+            let o = index.wrapping_sub(self.starts[c]);
+            if o < self.chunks[c].len() {
+                if c != h {
+                    self.hint.store(c, Ordering::Relaxed);
+                }
+                return Some((c, o));
+            }
+        }
+        if index >= self.len {
+            return None;
+        }
+        let c = self.starts.partition_point(|&s| s <= index) - 1;
+        if c != h {
+            self.hint.store(c, Ordering::Relaxed);
+        }
+        Some((c, index - self.starts[c]))
+    }
+
+    fn cell(&self, index: usize) -> Option<&UnsafeCell<Block>> {
+        let (c, o) = self.locate(index)?;
+        Some(&self.chunks[c][o])
+    }
+
+    /// Removes and drops the blocks in `range`.
+    fn remove_range(&mut self, range: Range<usize>) {
+        assert!(range.end <= self.len, "range out of bounds");
+        if range.start >= range.end {
+            return;
+        }
+        let (c1, o1) = self.locate(range.start).unwrap();
+        let (c2, o2) = self.locate(range.end - 1).unwrap();
+        if c1 == c2 {
+            self.chunks[c1].drain(o1..=o2);
+            if self.chunks[c1].is_empty() {
+                self.chunks.remove(c1);
+                self.starts.remove(c1);
+            }
+        } else {
+            self.chunks[c2].drain(..=o2);
+            self.chunks[c1].drain(o1..);
+            // chunks strictly between, plus the ends if they are now empty
+            let mut from = c1 + 1;
+            let mut to = c2;
+            if self.chunks[c2].is_empty() {
+                to = c2 + 1;
+            }
+            if self.chunks[c1].is_empty() {
+                from = c1;
+            }
+            self.chunks.drain(from..to);
+            self.starts.drain(from..to);
+        }
+        self.len -= range.end - range.start;
+
+        // restore I4 around the removal point
+        let lo = c1.saturating_sub(1);
+        let mut i = lo;
+        while i + 1 < self.chunks.len() && i <= c1 + 2 {
+            if self.chunks[i].len() + self.chunks[i + 1].len() <= CHUNK_MAX / 2 {
+                let right = self.chunks.remove(i + 1);
+                self.starts.remove(i + 1);
+                self.chunks[i].extend(right);
+            } else {
+                i += 1;
+            }
+        }
+        let mut total = if lo < self.chunks.len() { self.starts[lo] } else { 0 };
+        if lo == 0 {
+            total = 0;
+        }
+        for c in lo..self.chunks.len() {
+            self.starts[c] = total;
+            total += self.chunks[c].len();
+        }
+        #[cfg(test)]
+        if self.chunks.len() <= 128 {
+            self.check_invariants();
+        }
+    }
+
     pub fn last(&self) -> Option<BlockRef<'_>> {
-        let cell = self.inner.last()?;
+        let cell = self.chunks.last()?.last()?;
         Some(BlockRef::new(cell))
     }
 
@@ -40,38 +175,53 @@ impl ClientBlockList {
     }
 
     pub(crate) fn get(&self, index: usize) -> Option<BlockRef<'_>> {
-        let cell = self.inner.get(index)?;
-        Some(BlockRef::new(cell))
+        self.cell(index).map(BlockRef::new)
     }
 
-    /// Given a block's identifier clock value, return an offset under which this block could be
-    /// found using binary search algorithm, or a index under which this block should be inserted.
+    /// Given a block's identifier clock value, return the index of the block that contains it,
+    /// found by binary search, or `None` if no block does.
     pub(crate) fn find_index(&self, clock: u32) -> Option<usize> {
-        let mut left = 0;
-        let mut right = self.inner.len() - 1;
-        let mut block = unsafe { &*self.inner[right].get() };
-        let (mut start, mut end) = block.clock_range();
+        let last = self.chunks.last()?.last()?;
+        let (start, end) = unsafe { &*last.get() }.clock_range();
+        let first = |c: usize| unsafe { &*self.chunks[c][0].get() }.clock_start();
+        let h = self.hint.load(Ordering::Relaxed);
         if start == clock {
             // a common case is to just append a block at the end, so check first if we can do that
-            Some(right)
-        } else if clock > end {
-            None // clock lands past the last block, so no block owns it.
-        } else {
-            let mut mid = ((clock / end) * right as u32) as usize;
-            while left <= right {
-                block = unsafe { &*self.inner[mid].get() };
-                (start, end) = block.clock_range();
-                if start <= clock {
-                    if clock <= end {
-                        return Some(mid);
-                    }
-                    left = mid + 1;
-                } else {
-                    right = mid - 1;
-                }
-                mid = (left + right) / 2;
+            let lc = self.chunks.len() - 1;
+            if h != lc {
+                self.hint.store(lc, Ordering::Relaxed);
             }
-
+            return Some(self.len - 1);
+        }
+        if clock > end {
+            return None; // clock lands past the last block, so no block owns it.
+        }
+        let n = self.chunks.len();
+        let c = if clock >= first(n - 1) {
+            n - 1
+        } else if h + 1 < n && first(h) <= clock && clock < first(h + 1) {
+            h
+        } else {
+            let c = self
+                .chunks
+                .partition_point(|ch| unsafe { &*ch[0].get() }.clock_start() <= clock);
+            if c == 0 {
+                return None;
+            }
+            c - 1
+        };
+        let chunk = &self.chunks[c];
+        let j = chunk.partition_point(|cell| unsafe { &*cell.get() }.clock_start() <= clock);
+        if j == 0 {
+            return None;
+        }
+        let (start, end) = unsafe { &*chunk[j - 1].get() }.clock_range();
+        if start <= clock && clock <= end {
+            if c != h {
+                self.hint.store(c, Ordering::Relaxed);
+            }
+            Some(self.starts[c] + j - 1)
+        } else {
             None
         }
     }
@@ -86,21 +236,65 @@ impl ClientBlockList {
     }
 
     pub(crate) fn insert(&mut self, index: usize, cell: Block) {
-        self.inner.insert(index, UnsafeCell::new(cell));
+        assert!(index <= self.len, "insertion index out of bounds");
+        if index == self.len {
+            self.push(cell);
+            return;
+        }
+        let (mut c, mut o) = self.locate(index).unwrap();
+        if self.chunks[c].len() == CHUNK_MAX {
+            let tail: Vec<_> = self.chunks[c].drain(CHUNK_MAX / 2..).collect();
+            self.chunks.insert(c + 1, tail);
+            self.starts.insert(c + 1, self.starts[c] + CHUNK_MAX / 2);
+            if o > CHUNK_MAX / 2 {
+                c += 1;
+                o -= CHUNK_MAX / 2;
+            }
+        }
+        self.chunks[c].insert(o, UnsafeCell::new(cell));
+        for s in &mut self.starts[c + 1..] {
+            *s += 1;
+        }
+        self.len += 1;
+        #[cfg(test)]
+        if self.chunks.len() <= 128 {
+            self.check_invariants();
+        }
     }
 
     /// Pushes a new block at the end of this block list.
     fn push(&mut self, cell: Block) {
-        self.inner.push(UnsafeCell::new(cell));
+        match self.chunks.last_mut() {
+            Some(last) if last.len() < CHUNK_MAX => last.push(UnsafeCell::new(cell)),
+            _ => {
+                self.chunks.push(vec![UnsafeCell::new(cell)]);
+                self.starts.push(self.len);
+            }
+        }
+        self.len += 1;
+        #[cfg(test)]
+        if self.chunks.len() <= 128 {
+            self.check_invariants();
+        }
+    }
+
+    /// Replaces the block at `index`, dropping the old one.
+    fn set(&mut self, index: usize, block: Block) {
+        let (c, o) = self.locate(index).expect("index out of bounds");
+        self.chunks[c][o] = UnsafeCell::new(block);
+        #[cfg(test)]
+        if self.chunks.len() <= 128 {
+            self.check_invariants();
+        }
     }
 
     /// Returns a number of blocks stored within this list.
     pub fn len(&self) -> usize {
-        self.inner.len()
+        self.len
     }
 
     pub fn iter(&self) -> ClientBlockListIter<'_> {
-        ClientBlockListIter(self.inner.iter())
+        ClientBlockListIter(self.chunks.iter().flatten())
     }
 
     /// Attempts to squash multiple blocks within the given range of indices.
@@ -131,9 +325,8 @@ impl ClientBlockList {
         let mut squash_intervals: Vec<SquashBlockRange> = Vec::new();
 
         for right_index in indices_range.rev() {
-            let (l, r) = self.inner.split_at_mut(right_index);
-            let left = unsafe { &mut *l[l.len() - 1].get() };
-            let right = unsafe { &mut *r[0].get() };
+            let left = unsafe { &mut *self.cell(right_index - 1).unwrap().get() };
+            let right = unsafe { &mut *self.cell(right_index).unwrap().get() };
 
             match (left, right) {
                 (Block::GC(_), Block::GC(_)) => {
@@ -183,11 +376,9 @@ impl ClientBlockList {
             let end_idx = squash_range.range.end;
             assert!(start_idx <= end_idx);
 
-            let (left_slice, right_slice) = self.inner.split_at_mut(end_idx);
-
             // The start_idx - 1 element is the one want to squash into.
-            let left = unsafe { &mut *left_slice[start_idx - 1].get() };
-            let right = unsafe { &*right_slice[0].get() };
+            let left = unsafe { &mut *self.cell(start_idx - 1).unwrap().get() };
+            let right = unsafe { &*self.cell(end_idx).unwrap().get() };
 
             match (left, right) {
                 (Block::GC(left), Block::GC(right)) => {
@@ -210,7 +401,7 @@ impl ClientBlockList {
             }
 
             // Finally, remove the BlockCells in bulk.
-            self.inner.drain(start_idx..=end_idx);
+            self.remove_range(start_idx..end_idx + 1);
         }
     }
 
@@ -220,10 +411,10 @@ impl ClientBlockList {
     /// later on rewire left/right neighbor changes that may have occurred as a result of squashing
     /// and block removal.
     pub(crate) fn squash_left(&mut self, pos: usize) -> usize {
-        let mut right = unsafe { &mut *self.inner[pos].get() };
+        let mut right = unsafe { &mut *self.cell(pos).unwrap().get() };
         let mut i = pos;
         while i > 0 {
-            let left = unsafe { &mut *self.inner[i - 1].get() };
+            let left = unsafe { &mut *self.cell(i - 1).unwrap().get() };
             if left.is_deleted() == right.is_deleted()
                 && left.same_type(right)
                 && left.try_squash(right)
@@ -249,7 +440,7 @@ impl ClientBlockList {
 
         let merged = pos - i;
         if merged > 0 {
-            self.inner.drain(i + 1..=pos);
+            self.remove_range(i + 1..pos + 1);
         }
         merged
     }
@@ -259,11 +450,13 @@ impl Index<usize> for ClientBlockList {
     type Output = Block;
 
     fn index(&self, index: usize) -> &Self::Output {
-        unsafe { &*self.inner[index].get() }
+        unsafe { &*self.cell(index).expect("index out of bounds").get() }
     }
 }
 
-pub(crate) struct ClientBlockListIter<'a>(std::slice::Iter<'a, UnsafeCell<Block>>);
+pub(crate) struct ClientBlockListIter<'a>(
+    std::iter::Flatten<std::slice::Iter<'a, Vec<UnsafeCell<Block>>>>,
+);
 
 impl<'a> Iterator for ClientBlockListIter<'a> {
     type Item = BlockRef<'a>;
@@ -315,7 +508,7 @@ impl BlockStore {
                         // this replaces an integrated skip
                         let clock_start = block.clock_start();
                         let mut index = list.find_index(clock_start).unwrap();
-                        let skip = unsafe { &*list.inner[index].get() };
+                        let skip = unsafe { &*list.cell(index).unwrap().get() };
                         let diff_start = clock_start - skip.clock_start();
                         let diff_end = skip.next_clock() - block.next_clock();
                         if diff_start > 0 {
@@ -326,12 +519,12 @@ impl BlockStore {
                             let mut id = block.id();
                             id.clock += block.len();
                             let skip = Block::Skip(BlockRange::new(id, diff_end));
-                            list.inner.insert(index + 1, UnsafeCell::new(skip));
+                            list.insert(index + 1, skip);
                         }
                         self.skips.remove_range(&block.range());
-                        list.inner[index] = UnsafeCell::new(block);
+                        list.set(index, block);
                     }
-                    _ => list.inner.push(UnsafeCell::new(block)),
+                    _ => list.push(block),
                 }
             }
             Entry::Vacant(e) => {
@@ -483,7 +676,7 @@ impl std::fmt::Debug for ClientBlockList {
 
 impl std::fmt::Display for ClientBlockList {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_list().entries(self.inner.iter()).finish()
+        f.debug_list().entries(self.chunks.iter().flatten()).finish()
     }
 }
 
@@ -500,5 +693,128 @@ impl std::fmt::Display for BlockStore {
             s.field(&k.to_string(), v);
         }
         s.finish()
+    }
+}
+
+#[cfg(test)]
+mod chunk_tests {
+    use super::*;
+
+    fn gc(clock: u32, len: u32) -> Block {
+        Block::GC(BlockRange::new(ID::new(ClientID::new(1), clock), len))
+    }
+
+    fn labels(list: &ClientBlockList) -> Vec<u32> {
+        list.iter().map(|b| b.as_ref().clock_start()).collect()
+    }
+
+    #[test]
+    fn find_index_any_visit_order() {
+        let mut list = ClientBlockList::default();
+        for i in 0..1000u32 {
+            list.push(gc(i * 2, 2));
+        }
+        let check = |c: u32| {
+            let idx = list.find_index(c);
+            assert_eq!(idx, Some((c / 2) as usize));
+            let b = list.get(idx.unwrap()).unwrap();
+            let (s, e) = b.as_ref().clock_range();
+            assert!(s <= c && c <= e);
+        };
+        for c in 0..2000u32 {
+            check(c);
+        }
+        for c in (0..2000u32).rev() {
+            check(c);
+        }
+        for k in 0..2000u32 {
+            check((k * 7919) % 2000);
+        }
+    }
+
+    #[test]
+    fn push_find_get_iter() {
+        let mut list = ClientBlockList::default();
+        for i in 0..100 {
+            list.push(gc(i, 1));
+        }
+        assert_eq!(list.len(), 100);
+        for i in 0..100u32 {
+            assert_eq!(list.find_index(i), Some(i as usize));
+            assert_eq!(list.get(i as usize).unwrap().as_ref().clock_start(), i);
+        }
+        assert_eq!(list.find_index(100), None);
+        assert_eq!(labels(&list), (0..100).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn positional_ops_match_model() {
+        let mut list = ClientBlockList::default();
+        let mut model: Vec<u32> = Vec::new();
+        let mut state: u64 = 0x2545F4914F6CDD1D;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let mut label = 0u32;
+        for _ in 0..3000 {
+            let op = next() % 3;
+            match op {
+                0 => {
+                    let pos = (next() % (model.len() as u64 + 1)) as usize;
+                    list.insert(pos, gc(label, 1));
+                    model.insert(pos, label);
+                    label += 1;
+                }
+                1 if !model.is_empty() => {
+                    let start = (next() % model.len() as u64) as usize;
+                    let n = (next() % 20) as usize;
+                    let end = (start + n).min(model.len());
+                    list.remove_range(start..end);
+                    model.drain(start..end);
+                }
+                _ if !model.is_empty() => {
+                    let pos = (next() % model.len() as u64) as usize;
+                    list.set(pos, gc(label, 1));
+                    model[pos] = label;
+                    label += 1;
+                }
+                _ => {}
+            }
+            assert_eq!(list.len(), model.len());
+            assert_eq!(labels(&list), model);
+        }
+    }
+
+    #[test]
+    fn squash_gc_blocks() {
+        let mut list = ClientBlockList::default();
+        for i in 0..50 {
+            list.push(gc(i, 1));
+        }
+        assert_eq!(list.squash_left(49), 49);
+        assert_eq!(list.len(), 1);
+        match &list[0] {
+            Block::GC(r) => assert_eq!(r.len, 50),
+            _ => panic!("expected a GC block"),
+        }
+    }
+
+    #[test]
+    #[should_panic]
+    fn index_past_end_panics() {
+        let mut list = ClientBlockList::default();
+        list.push(gc(0, 1));
+        let _ = &list[1];
+    }
+
+    #[test]
+    #[should_panic]
+    fn insert_past_end_panics() {
+        let mut list = ClientBlockList::default();
+        list.push(gc(0, 1));
+        list.insert(2, gc(1, 1));
     }
 }
