@@ -70,6 +70,7 @@ Send the SHA to the coordinating session.
   - HD-1: the history-diff CPU bound (D-057/D-063);
   - WS-10: the budgets core (unit tests; socket tests after WS-08c);
   - CI-1: the slow-reader tests wait on a seq barrier (Linux socket buffers; Rust already matches Node);
+  - WS-13: calibration (C1-C7, `rust-server/docs/ws-limits.md`). Its conflicts are resolved by D-068 (honest work first; deadline 2 s);
   - F-D067: SQLite synchronous=NORMAL (D-067);
   - CI-2: a history entry and its file rows commit atomically (a torn read on Linux fsync);
   - WS-11b: mirror and ceilings wired into the actor; apply-process tests; D-066.2's close order;
@@ -83,14 +84,15 @@ Send the SHA to the coordinating session.
 ## In flight (workers launched from the integration branch)
 Check with `git branch --list 'swarm/R-WS-*'` and `git worktree list`. A `+` in the branch list means a
 worktree is checked out.
-- **WS-13, calibration (C1-C7), ws-limits.md:** branch `swarm/R-WS-13-a1`. It was told to assume a 4× slower machine (CI and the VPS).
+- **WS-13b, apply D-068** (deadline 2 s, bytes and merge limits, memory 1536 MB, v2 budget charging): branch `swarm/R-WS-13b-a1`.
+- **Linux CI candidate `001b6c6`** (CI-1, CI-2, D-067, WS-11b, the socket tests) went to the coordinating session for PR #12; waiting for its result.
 - CI-1 and CI-2 are validated on Linux by sending fast-forward candidate commits on `feat/rust-server` to the coordinating session. It pushes them to PR #12 (ci.yml runs only on pull_request and on pushes to main) and reports the Linux parity job (~7 min). Don't set up a local VM.
 
 If a worker is gone (its session ended), see what its branch holds. Commit any WIP in its worktree, then start a
 fresh worker on that branch. Never resume a worker by message (FIELD_GUIDE).
 
 ## Next, in order
-1. **WS-13:** running (see "In flight").
+1. **WS-13b and the CI result for 001b6c6:** see "In flight".
 2. **WS-14:** its brief is ready (`.swarm/briefs/WS-14.md`); start it after WS-13. Then a full verification and a new PR head.
 3. **Wave B3**, briefs to write from plan §5.2 and §8.1 with `mkbrief.py`:
    - WS-09's socket tests (validation.test.ts, Rust-only), plus D-064's deleteSplits-accepted unit test;
