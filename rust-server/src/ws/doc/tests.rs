@@ -500,3 +500,261 @@ async fn a_flush_under_the_callers_guard_writes_without_waiting() {
     assert_eq!(a.next_of("saved").await.unwrap()["seq"], 1);
     shutdown(&tx).await;
 }
+
+// ── UNIT_ONLY rows (tests/parity/UNIT_ONLY.md, WS-08c) ─────────────
+
+/// Every WARN and ERROR event of the process, one formatted record each, so tests can check the
+/// log lines of actor threads and runtime workers alike (a thread-local subscriber sees neither).
+mod logs {
+    use std::sync::{Mutex, OnceLock};
+
+    static RECORDS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+    struct Sink;
+
+    impl std::io::Write for Sink {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            RECORDS.lock().unwrap_or_else(|e| e.into_inner()).push(String::from_utf8_lossy(b).into_owned());
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    pub fn install() {
+        static ONCE: OnceLock<()> = OnceLock::new();
+        ONCE.get_or_init(|| {
+            let sub = tracing_subscriber::fmt()
+                .with_writer(|| Sink)
+                .with_ansi(false)
+                .with_max_level(tracing::Level::WARN)
+                .finish();
+            let _ = tracing::subscriber::set_global_default(sub);
+        });
+    }
+
+    /// The records that contain `marker` (a project id unique to one test).
+    pub fn with(marker: &str) -> Vec<String> {
+        RECORDS.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|r| r.contains(marker)).cloned().collect()
+    }
+}
+
+/// A world with a real user `u` and a guest `g`; `project` is owned by one of them and holds `files`.
+fn world_at(project: &str, guest_owner: bool, files: &[(&str, &[u8])]) -> World {
+    logs::install();
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().to_string_lossy().into_owned();
+    let st = AppState::new(Config::from_lookup(move |k| (k == "DATA_DIR").then(|| data.clone())).unwrap()).unwrap();
+    let (p, owner) = (project.to_owned(), if guest_owner { "g" } else { "u" });
+    st.db
+        .call_blocking(move |c| {
+            c.execute(
+                "INSERT INTO users (id, auth_provider, auth_provider_id, display_name) VALUES ('u', 'github', 'u', 'U')",
+                [],
+            )?;
+            c.execute(
+                "INSERT INTO users (id, auth_provider, auth_provider_id, display_name) VALUES ('g', 'guest', 'g', 'G')",
+                [],
+            )?;
+            c.execute("INSERT INTO projects (id, name, owner_id) VALUES (?1, 'P', ?2)", [p.as_str(), owner])?;
+            Ok(())
+        })
+        .unwrap();
+    st.storage.ensure_project_dir(project).unwrap();
+    for (f, content) in files {
+        st.storage.write_file(project, f, content).unwrap();
+    }
+    let reg = Arc::new(Reg { released: Mutex::default(), resets: Mutex::default(), window: Duration::from_secs(10) });
+    World { _dir: dir, st, reg }
+}
+
+fn spawn_at(w: &World, project: &str, file: &str, save_ms: u64) -> mpsc::UnboundedSender<DocCmd> {
+    let l = Limits::from_config(&w.st.config);
+    let (tx, rx) = mpsc::unbounded_channel();
+    let deps = DocDeps {
+        save_debounce: Duration::from_millis(save_ms),
+        gc_delay: Duration::from_secs(60),
+        budgets: Budgets::new(&l),
+        limits: l,
+        persist: PersistDeps {
+            db: w.st.db.clone(),
+            storage: w.st.storage.clone(),
+            locks: w.st.project_locks.clone(),
+            thumbnails: w.st.thumbnails.clone(),
+        },
+        saved_seqs: Arc::new(Mutex::new(SavedSeqs::new(100))),
+        ledger: MemoryLedger::new(1 << 30),
+        pool: None,
+        handle: Handle::current(),
+    };
+    start(doc_key(project, file), project.into(), file.into(), 1, rx, deps, w.reg.clone()).unwrap();
+    tx
+}
+
+/// Makes every owner lookup fail (`users` disappears) or work again.
+fn break_owner_lookups(w: &World, broken: bool) {
+    let sql = if broken { "ALTER TABLE users RENAME TO users_off" } else { "ALTER TABLE users_off RENAME TO users" };
+    w.st.db.call_blocking(move |c| c.execute_batch(sql).map_err(Into::into)).unwrap();
+}
+
+fn disk_at(w: &World, project: &str, file: &str) -> Option<String> {
+    w.st.storage.read_text(project, file).unwrap()
+}
+
+/// More than the guest project cap on its own: any save of the project is over it.
+fn filler() -> Vec<u8> {
+    vec![b'x'; crate::guests::GUEST_MAX_PROJECT_BYTES as usize]
+}
+
+/// UNIT_ONLY ws-review:563 (Node's throw in a save): a failing step after the write is logged on
+/// one line naming the path and project, nothing hangs, and the next edit is saved.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn panic_in_save_is_logged_once_and_next_edit_saves() {
+    let w = world_at("pthrow", false, &[("main.typ", b"Hello")]);
+    let tx = spawn_at(&w, "pthrow", "main.typ", 100);
+    let mut a = attach(&tx, 1, Some("u"), Permission::Write).await;
+    let sa = a.next_of("sync").await.unwrap();
+    let (da, ta) = client(&sa, 41);
+    super::save::tests_hook::fail_after_write("pthrow");
+    ta.insert(&mut da.transact_mut(), 0, "A");
+    send(&tx, &a, frame(&whole(&da), Some(1), None, None));
+    until(|| !logs::with("pthrow").is_empty()).await;
+    assert_eq!(disk_at(&w, "pthrow", "main.typ").as_deref(), Some("AHello"));
+    let lines = logs::with("pthrow");
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(lines[0].contains("\"main.typ\""), "{}", lines[0]);
+    assert!(!lines[0].trim_end().contains('\n'), "{}", lines[0]);
+
+    ta.insert(&mut da.transact_mut(), 0, "B");
+    send(&tx, &a, frame(&whole(&da), Some(2), None, None));
+    assert_eq!(a.next_of("saved").await.unwrap()["seq"], 2);
+    assert_eq!(disk_at(&w, "pthrow", "main.typ").as_deref(), Some("BAHello"));
+    assert_eq!(logs::with("pthrow").len(), 1);
+    shutdown(&tx).await;
+}
+
+/// UNIT_ONLY ws-guest-limit:403: a failed owner lookup at open counts as a guest owner; the
+/// client is synced, and an oversized save re-checks the owner, finds a real user and writes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn owner_lookup_failure_at_open_assumes_guest() {
+    let w = world_at("popen", false, &[("main.typ", b"Hello"), ("filler.bin", &filler())]);
+    break_owner_lookups(&w, true);
+    let tx = spawn_at(&w, "popen", "main.typ", 100);
+    let mut a = attach(&tx, 1, Some("u"), Permission::Write).await;
+    let sa = a.next_of("sync").await.unwrap();
+    break_owner_lookups(&w, false);
+    let (da, ta) = client(&sa, 42);
+    assert_eq!(text(&da, &ta), "Hello");
+    assert_eq!(logs::with("popen").len(), 1);
+
+    ta.insert(&mut da.transact_mut(), 0, "y");
+    send(&tx, &a, frame(&whole(&da), Some(1), None, None));
+    assert_eq!(a.next_of("saved").await.unwrap()["seq"], 1);
+    assert_eq!(disk_at(&w, "popen", "main.typ").as_deref(), Some("yHello"));
+    assert_eq!(logs::with("popen").len(), 1);
+    shutdown(&tx).await;
+}
+
+/// UNIT_ONLY ws-guest-limit:426: a failed owner re-check at an oversized save skips that save
+/// without closing (still dirty); the next save writes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn owner_lookup_failure_at_save_skips_and_stays_dirty() {
+    let w = world_at("psave", true, &[("main.typ", b"Hello"), ("filler.bin", &filler())]);
+    let tx = spawn_at(&w, "psave", "main.typ", 100);
+    let mut a = attach(&tx, 1, Some("g"), Permission::Write).await;
+    let sa = a.next_of("sync").await.unwrap();
+    // Claimed while open, so the oversized save must re-check the owner.
+    w.st.db.call_blocking(|c| c.execute("UPDATE projects SET owner_id = 'u' WHERE id = 'psave'", []).map_err(Into::into)).unwrap();
+    break_owner_lookups(&w, true);
+    let (da, ta) = client(&sa, 43);
+    ta.insert(&mut da.transact_mut(), 0, "y");
+    send(&tx, &a, frame(&whole(&da), Some(1), None, None));
+    until(|| !logs::with("psave").is_empty()).await;
+    assert_eq!(logs::with("psave").len(), 1);
+    assert_eq!(disk_at(&w, "psave", "main.typ").as_deref(), Some("Hello"));
+    assert!(a.quiet(300).await.is_none(), "no close, no saved");
+    assert_eq!(live_text(&tx).await.as_deref(), Some("yHello"));
+
+    break_owner_lookups(&w, false);
+    ta.insert(&mut da.transact_mut(), 0, "z");
+    send(&tx, &a, frame(&whole(&da), Some(2), None, None));
+    assert_eq!(a.next_of("saved").await.unwrap()["seq"], 2);
+    assert_eq!(disk_at(&w, "psave", "main.typ").as_deref(), Some("zyHello"));
+    assert_eq!(logs::with("psave").len(), 1);
+    shutdown(&tx).await;
+}
+
+/// UNIT_ONLY ws-guest-limit "a newline in a path cannot forge a second log line": a path through
+/// a file is refused 1008 "File cannot be opened" (O1), and its one log line quotes the path.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn open_error_log_line_escapes_newlines() {
+    let w = world_at("pnewline", false, &[("main.typ", b"Hello")]);
+    let (out, _rx) = mpsc::unbounded_channel();
+    let conn = ConnInit {
+        id: 1,
+        out,
+        queued: Arc::new(AtomicUsize::new(0)),
+        permission: Permission::Owner,
+        user: None,
+        identity: "user:u".into(),
+        seq_key: "u:session0001".into(),
+        owner_sid: "session0001".into(),
+    };
+    let refused = w.st.collab.open("pnewline", "main.typ/x\nYjs: forged line", conn).await;
+    assert_eq!(refused.err(), Some((proto::CLOSE_POLICY, proto::CANNOT_OPEN)));
+    let lines = logs::with("pnewline");
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(lines[0].contains(r#""main.typ/x\nYjs: forged line""#), "{}", lines[0]);
+    assert!(!lines[0].trim_end().contains('\n'), "{}", lines[0]);
+}
+
+/// UNIT_ONLY ws-guest-limit's log lines: one warn naming the project for an over-cap save (1009);
+/// one error line with the quoted path and the error code, never the text, for a failed write (1011).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn refusal_and_failure_log_lines() {
+    // Over the guest cap.
+    let w = world_at("pcap", true, &[("main.typ", b"Hello"), ("filler.bin", &filler())]);
+    let tx = spawn_at(&w, "pcap", "main.typ", 100);
+    let mut a = attach(&tx, 1, Some("g"), Permission::Write).await;
+    let sa = a.next_of("sync").await.unwrap();
+    let (da, ta) = client(&sa, 44);
+    ta.insert(&mut da.transact_mut(), 0, "draft-cap-text ");
+    send(&tx, &a, frame(&whole(&da), Some(1), None, None));
+    assert_eq!(a.next_of("saved").await, Err((proto::CLOSE_TOO_BIG, proto::DOC_TOO_LARGE.to_owned())));
+    let lines = logs::with("pcap");
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(lines[0].contains("WARN"), "{}", lines[0]);
+    assert!(!lines[0].contains("draft-cap-text"), "{}", lines[0]);
+    shutdown(&tx).await;
+
+    // The file became a folder (EISDIR), and a parent folder became a file.
+    for (project, file, spoil) in [("peisdir", "main.typ", "main.typ"), ("pparent", "d/a.typ", "d")] {
+        let w = world_at(project, false, &[(file, b"Hello")]);
+        let tx = spawn_at(&w, project, file, 100);
+        let mut a = attach(&tx, 1, Some("u"), Permission::Write).await;
+        let sa = a.next_of("sync").await.unwrap();
+        let root = w.st.storage.projects_dir().join(project);
+        std::fs::remove_dir_all(root.join("d")).ok();
+        std::fs::remove_file(root.join(spoil)).ok();
+        if spoil == "d" {
+            std::fs::write(root.join("d"), b"not a folder").unwrap();
+        } else {
+            std::fs::create_dir(root.join(spoil)).unwrap();
+        }
+        let (da, ta) = client(&sa, 45);
+        ta.insert(&mut da.transact_mut(), 0, "draft-write-text ");
+        send(&tx, &a, frame(&whole(&da), Some(1), None, None));
+        assert_eq!(a.next_of("saved").await, Err((proto::CLOSE_INTERNAL, proto::SAVE_FAILED.to_owned())));
+        let lines = logs::with(project);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].contains("ERROR"), "{}", lines[0]);
+        assert!(lines[0].contains(&format!("{file:?}")), "{}", lines[0]);
+        assert!(lines[0].contains("(E"), "{}", lines[0]);
+        assert!(!lines[0].contains("draft-write-text"), "{}", lines[0]);
+        if spoil == "main.typ" {
+            assert!(lines[0].contains("EISDIR"), "{}", lines[0]);
+        }
+        shutdown(&tx).await;
+    }
+}
