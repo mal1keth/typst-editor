@@ -13,8 +13,8 @@ node bench/summarize.mjs bench/results/<timestamp>   # rebuild summary + charts 
 
 Requirements: Google Chrome installed (`/Applications/Google Chrome.app`; Playwright drives it with
 `channel: "chrome"` and never downloads its own browsers), `pnpm install` done at the repo root
-(for `playwright-core`), network access to cdn.jsdelivr.net (the app loads the typst.ts WASM and
-default fonts from it) and, for fixtures and the native baseline, github.com (Typst CLI 0.14.2 is
+(for `playwright-core`), network access to cdn.jsdelivr.net (the compiler and renderer WASM now come from the
+app server; jsDelivr still serves the default fonts and the reference oracle's own copy of the WASM) and, for fixtures and the native baseline, github.com (Typst CLI 0.14.2 is
 downloaded once to `bench/.cache/` and checked against the release's sha256).
 
 ## What a run does

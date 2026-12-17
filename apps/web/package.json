@@ -7,12 +7,13 @@
     "build": "tsc -b && vite build",
     "lint": "eslint .",
     "type-check": "tsc --noEmit",
-    "preview": "vite preview",
-    "test": "vitest run && node --test test/*.test.mjs"
+    "test": "vitest run && node --test test/*.test.mjs",
+    "preview": "vite preview"
   },
   "dependencies": {
     "@codemirror/commands": "^6",
     "@codemirror/language": "^6",
+    "@codemirror/merge": "^6.13.0",
     "@codemirror/state": "^6",
     "@codemirror/view": "^6",
     "@fontsource-variable/source-serif-4": "^5.3.1",
@@ -20,11 +21,13 @@
     "@myriaddreamin/typst-ts-renderer": "0.7.0-rc2",
     "@myriaddreamin/typst-ts-web-compiler": "0.7.0-rc2",
     "@myriaddreamin/typst.ts": "0.7.0-rc2",
+    "@typst-editor/typst-ts-web-compiler": "link:../../wasm/dist/typst-ts-web-compiler",
     "codemirror-lang-typst": "^0.4.0",
     "react": "^19",
     "react-dom": "^19",
     "react-resizable-panels": "^2",
     "react-router": "^7",
+    "y-codemirror.next": "^0.3.6",
     "yjs": "^13.6.29",
     "zustand": "^5"
   },
@@ -37,6 +40,7 @@
     "eslint": "^10.16.0",
     "eslint-plugin-react-hooks": "^7.1.1",
     "globals": "^17.15.0",
+    "jsdom": "^27",
     "tailwindcss": "^4",
     "typescript": "^5.7",
     "typescript-eslint": "^8.74.0",

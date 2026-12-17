@@ -1,4 +1,5 @@
 import { create } from "zustand";
+import { normalizeLineEndings } from "@/lib/lineEndings";
 import { discardCollaborations } from "@/lib/collaboration/yjs-setup";
 import {
   api,
@@ -148,7 +149,7 @@ export const useProjectStore = create<ProjectState>((set, get) => ({
         data = await api.files.get(currentProject.id, path);
       }
       fetchFile?.end({ path, bytes: data.content.length });
-      set({ activeFilePath: path, activeFileContent: data.content });
+      set({ activeFilePath: path, activeFileContent: normalizeLineEndings(data.content) });
     } catch {
       set({ activeFilePath: path, activeFileContent: "" });
     }

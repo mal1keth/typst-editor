@@ -15,3 +15,31 @@
 {"review": "R2", "lens": "cold-read", "model": "opus", "findings": "14 minor, 0 important"}
 {"leaf": "K-4", "attempt": 1, "model": "sonnet", "status": "done", "tokens": 18832, "wave": "R2b"}
 {"leaf": "K-3", "attempt": 1, "model": "sonnet", "status": "done", "tokens": 62643, "wave": "R2b", "note": "RELEASE typst-ts-compiler-5ccf76da9396; planner re-ran smoke + 56/56"}
+{"design": "W-marker", "model": "fable", "note": "marker and editor flash spec"}
+{"leaf": "W-0", "attempt": 1, "model": "sonnet", "status": "done", "tokens": 32430, "wave": "W1", "note": "30 tests, all fail not implemented (planner verified)"}
+{"leaf": "W-1", "attempt": 1, "model": "sonnet", "status": "done", "tokens": 18492, "wave": "W2", "note": "worker returned no report; planner verified 17/17, type-check, lint"}
+{"leaf": "W-2", "attempt": 1, "model": "sonnet", "status": "failed", "wave": "W2", "note": "API connection error mid-run; partial work saved as WIP e8ac7ac on swarm/W-2-a1; retried as a2"}
+{"leaf": "W-2", "attempt": 2, "model": "sonnet", "status": "done", "tokens": 25542, "wave": "W2", "note": "kept the a1 WIP; planner reviewed worker, reset order, hook"}
+{"leaf": "W-3", "attempt": 1, "model": "sonnet", "status": "blocked", "tokens": 23035, "wave": "W2", "note": "D-029 contradicted the property test; planner reversed it as D-030"}
+{"leaf": "W-3", "attempt": 1, "model": "sonnet", "status": "blocked", "wave": "W2", "note": "second block: D-025 S-not-overlapping-P; planner wrote D-031"}
+{"leaf": "W-3", "attempt": 1, "model": "sonnet", "status": "done", "tokens": 28072, "wave": "W2", "note": "after D-030 and D-031 answers; 13/13 verified"}
+{"leaf": "W-6", "attempt": 1, "model": "sonnet", "status": "done", "tokens": 26079, "wave": "W3", "note": "fetch also in the server stage (safe; maybe unneeded)"}
+{"leaf": "W-4", "attempt": 1, "model": "sonnet", "status": "done", "tokens": 40396, "wave": "W3"}
+{"verify": "W-4 browser", "by": "planner (Aside)", "result": "pass", "cases": "main.typ word/heading/table cell; lib.typ address line (cross-file, template and collab project); zoom 175% + scroll; stale preview after typing 2 lines (Manual mode) mapped +2 lines; gap click no-op; drag no-op; ctrl+wheel zoom ok", "notes": "header company name and footer note have detached spans (strong(str) / show-rule str): no jump, as in typst.app"}
+{"leaf": "W-5", "attempt": 1, "model": "sonnet", "status": "done", "wave": "W4"}
+{"verify": "W-5 browser", "by": "planner (Aside)", "result": "pass", "cases": "editor click far down scrolls preview to 35% and shows the marker under the text node start (32x3 px, #1d5fa8, aria-hidden, one); gone after ~1.5 s; ArrowDown moves it without scrolling; typing never reveals; preview->code jump does not bounce a reveal; page-2 target scrolls and the marker survives the canvas attach"}
+{"review": "wiring", "lens": "spec", "model": "opus", "verdict": "fail", "findings": "3 important (jump timeout never armed; cross-file jump applied before collab set; package results not filtered), 4 minor"}
+{"review": "wiring", "lens": "cold-read", "model": "opus", "findings": "4 important (package filter, unbounded pre-sync pending jump, timeout never armed, focus moves to editor), 6 minor"}
+{"leaf": "X-1", "attempt": 1, "model": "sonnet", "status": "failed", "note": "API connection error; WIP 9a501e0 saved; retried as a2"}
+{"leaf": "X-2", "attempt": 1, "model": "sonnet", "status": "failed", "note": "API connection error; WIP c0d2a17 saved; retried as a2"}
+{"leaf": "X-1", "attempt": 2, "model": "sonnet", "status": "done", "tokens": 26476, "note": "kept a1 WIP, fixed one test assertion; surrogate tests 6/7 fail pre-fix"}
+{"leaf": "X-2", "attempt": 2, "model": "sonnet", "status": "done", "tokens": 28299, "note": "3 fixes to the a1 WIP in EditorPanel"}
+{"verify": "after X-1/X-2, browser", "by": "planner (Aside)", "result": "pass", "cases": "same-file, cross-file into lib.typ with collab, back to main, editor->preview reveal on page 2 with marker, typing does not move the preview"}
+{"review": "PR #13", "by": "parent session (Opus)", "findings": "0 critical, 2 important (I1 compile/preview mismatch, I2 fallback before sync), 8 minor"}
+{"leaf": "Y-2", "attempt": 1, "model": "sonnet", "status": "done", "tokens": 26289, "note": "worker returned no report; planner verified diff, type-check, lint, 97+19 tests"}
+{"leaf": "Y-1", "attempt": 1, "model": "sonnet", "status": "done", "tokens": 41799, "note": "jumpState tests 10/15 fail on stub; serial recorded at replaceDoc"}
+{"verify": "after Y-1/Y-2, browser", "by": "planner (Aside)", "result": "pass", "cases": "stale preview +3 typed lines maps +3 (Manual mode, serial unchanged); cross-file into lib.typ and back (mouse click focuses); editor->preview reveal on page 2 with marker"}
+{"review": "PR #13 re-review", "by": "parent session (Opus)", "findings": "1 important (serial collision after worker restart), 3 minor"}
+{"leaf": "Z-1", "attempt": 1, "model": "sonnet", "status": "done", "tokens": 30163, "note": "2 new tests failed pre-change; 3 resetWorker sites + replaceDoc(null) reset shownRef"}
+{"leaf": "Z-2", "attempt": 1, "model": "sonnet", "status": "done", "tokens": 23289, "note": "planner reviewed effect order and fallback hand-off"}
+{"verify": "after Z-1/Z-2, browser", "by": "planner (Aside)", "result": "pass", "cases": "normal click (artifact match), stale preview +1 line, cross-file into lib.typ"}

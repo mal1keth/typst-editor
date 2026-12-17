@@ -6,12 +6,17 @@ import {
 import type { PageInfo } from "@myriaddreamin/typst.ts/dist/esm/internal.types.mjs";
 import type { FileEntry } from "@/lib/api";
 import { perf } from "@/lib/perf";
-import { compileDelay, shouldWaitForTyping } from "@/lib/compile-schedule";
-import { openRenderDoc, type RenderDoc } from "@/lib/render-doc";
+import { rendererWasmUrl } from "@/lib/typst-wasm";
+import { compileDelay, trapAction } from "@/lib/compile-schedule";
+import type { JumpTarget, PreviewPosition } from "@/lib/jump";
+import { openLiveDoc, runOnRenderer, type LiveDoc, type RenderDoc } from "@/lib/render-doc";
 
 // Version must match installed @myriaddreamin/typst-ts-* npm packages.
 // JS bindings are version-specific — WASM from other versions won't load.
 export const TYPST_VERSION = { pkg: "0.7.0-rc2", label: "0.14" } as const;
+
+// A trapped WASM instance cannot be reused, so the worker is replaced.
+const TRAP = /unreachable|RuntimeError|memory access out of bounds|panicked|recursive use of an object/i;
 
 export interface CompilerDiagnostic {
   severity: "error" | "warning";
@@ -22,10 +27,6 @@ export interface CompilerDiagnostic {
 // ---------------------------------------------------------------------------
 // Renderer cache — stays on main thread for canvas rendering
 // ---------------------------------------------------------------------------
-function wasmUrl(pkg: string, name: string) {
-  return `https://cdn.jsdelivr.net/npm/@myriaddreamin/${name}@${pkg}/pkg/${name.replace(/-/g, "_")}_bg.wasm`;
-}
-
 const rendererCache = new Map<string, Promise<TypstRenderer>>();
 
 function getRenderer(version: string): Promise<TypstRenderer> {
@@ -35,9 +36,11 @@ function getRenderer(version: string): Promise<TypstRenderer> {
   const promise = (async () => {
     const init = perf?.begin("tp:renderer-init");
     const renderer = createTypstRenderer();
-    await renderer.init({
-      getModule: () => wasmUrl(version, "typst-ts-renderer"),
-    });
+    await runOnRenderer(renderer, () =>
+      renderer.init({
+        getModule: () => rendererWasmUrl,
+      }),
+    );
     init?.end();
     return renderer;
   })();
@@ -68,12 +71,20 @@ interface WorkerReply {
   result?: Uint8Array<ArrayBuffer> | null;
   diagnostics?: WorkerDiagnostic[];
   error?: string;
+  kind?: "full" | "delta";
+  generation?: number;
+  jumpSerial?: number;
+  target?: JumpTarget | null;
+  positions?: PreviewPosition[];
 }
+
+/** Ids for snapshots when perf is off: unique and increasing across LiveDocs (the preview decides which pages are current by artifactId). */
+let localArtifactIds = 0;
 
 let workerInstance: Worker | null = null;
 const workerPending = new Map<
   number,
-  { resolve: (v: WorkerReply) => void; reject: (e: Error) => void }
+  { resolve: (v: WorkerReply) => void; reject: (e: Error) => void; onStarted: () => void }
 >();
 let workerNextId = 0;
 
@@ -90,7 +101,9 @@ function getWorker(): Worker {
     if (data.perf) perf?.workerReply(data.perf, data.result);
     if (id === -1 && data.type === "error") console.warn("Compiler prewarm failed:", data.error);
     const handler = workerPending.get(id);
-    if (handler) {
+    if (handler && data.type === "started") {
+      handler.onStarted();
+    } else if (handler) {
       workerPending.delete(id);
       if (data.type === "error") {
         handler.reject(new Error(data.error));
@@ -112,18 +125,40 @@ function getWorker(): Worker {
   return workerInstance;
 }
 
+const INIT_TIMEOUT_MS = 300_000;
+
 function sendToWorker(msg: Record<string, unknown>, timeoutMs = 60000): Promise<WorkerReply> {
   return new Promise((resolve, reject) => {
     const id = workerNextId++;
-    const timer = setTimeout(() => {
-      if (workerPending.has(id)) {
-        workerPending.delete(id);
-        reject(new Error("Compile timed out"));
-      }
-    }, timeoutMs);
+    // Two phases: the compiler download/instantiate gets INIT_TIMEOUT_MS; the
+    // compile timeout only starts once the worker reports "started".
+    const startedScheme = msg.type === "compile" || msg.type === "init";
+    let timer: ReturnType<typeof setTimeout> = startedScheme
+      ? setTimeout(() => {
+          if (workerPending.has(id)) {
+            workerPending.delete(id);
+            reject(new Error("Compiler load timed out"));
+          }
+        }, INIT_TIMEOUT_MS)
+      : setTimeout(() => {
+          if (workerPending.has(id)) {
+            workerPending.delete(id);
+            reject(new Error("Worker request timed out"));
+          }
+        }, timeoutMs);
     workerPending.set(id, {
       resolve: (v) => { clearTimeout(timer); resolve(v); },
       reject: (e) => { clearTimeout(timer); reject(e); },
+      onStarted: () => {
+        if (!startedScheme) return;
+        clearTimeout(timer);
+        timer = setTimeout(() => {
+          if (workerPending.has(id)) {
+            workerPending.delete(id);
+            reject(new Error("Compile timed out"));
+          }
+        }, timeoutMs);
+      },
     });
     getWorker().postMessage({ id, ...msg });
   });
@@ -154,7 +189,6 @@ export function useTypstCompiler(
   contentRef: { current: string | null },
   allFiles: FileEntry[],
   mainFilePath?: string,
-  typingUntilRef?: { current: number },
   shareToken?: string,
   templateSlug?: string,
   projectReady: boolean = true,
@@ -166,6 +200,8 @@ export function useTypstCompiler(
   const [pages, setPages] = useState<PageInfo[]>([]);
   const [doc, setDoc] = useState<RenderDoc | null>(null);
   const docRef = useRef<RenderDoc | null>(null);
+  const liveRef = useRef<LiveDoc | null>(null);
+  const forceFullRef = useRef(true);
   const aliveRef = useRef(true);
 
   useEffect(() => {
@@ -174,13 +210,25 @@ export function useTypstCompiler(
       aliveRef.current = false;
       docRef.current?.close();
       docRef.current = null;
+      liveRef.current?.close();
+      liveRef.current = null;
     };
   }, []);
 
+  // Worker jump serial of the result committed to the preview (0: none); clicks send it.
+  const shownRef = useRef({ artifactId: -1, serial: 0 });
+
   const replaceDoc = useCallback((next: RenderDoc | null) => {
+    if (next === null) shownRef.current = { artifactId: -1, serial: 0 };
     const prev = docRef.current;
     docRef.current = next;
     setDoc(next);
+    if (prev && prev !== next) prev.close();
+  }, []);
+
+  const replaceLive = useCallback((next: LiveDoc | null) => {
+    const prev = liveRef.current;
+    liveRef.current = next;
     if (prev && prev !== next) prev.close();
   }, []);
 
@@ -200,7 +248,8 @@ export function useTypstCompiler(
   const waitingForProjectRef = useRef(false);
   const compiledSinceResetRef = useRef(false);
   const lastCompileMsRef = useRef<number | null>(null);
-  const lastMainThreadMsRef = useRef<number | null>(null);
+  const fullFailuresRef = useRef(0);
+  const trapRecoveriesRef = useRef(0);
   const mainFileRunsRef = useRef(0);
 
   const activeFilePathRef = useRef(activeFilePath);
@@ -227,14 +276,17 @@ export function useTypstCompiler(
     const first = mainFileRunsRef.current++ === 0;
     if (first || compiledSinceResetRef.current) {
       resetWorker();
+      shownRef.current = { artifactId: -1, serial: 0 };
       rendererCache.clear();
       replaceDoc(null);
+      replaceLive(null);
+      forceFullRef.current = true;
       compiledSinceResetRef.current = false;
     }
     needsMountRef.current = true;
     needsResetRef.current = true;
     setCompileSeq((s) => s + 1);
-  }, [mainFile, replaceDoc]);
+  }, [mainFile, replaceDoc, replaceLive]);
 
   // Start compiler + renderer initialisation at mount, before the project is known
   useEffect(() => {
@@ -286,6 +338,8 @@ export function useTypstCompiler(
 
         compiledSinceResetRef.current = true;
         const t0 = performance.now();
+        const forceFull = forceFullRef.current || !liveRef.current || liveRef.current.broken;
+        forceFullRef.current = false;
         const result = await sendToWorker({
           type: "compile",
           version: version,
@@ -294,6 +348,7 @@ export function useTypstCompiler(
           activeFilePath: activeFilePathRef.current,
           activeFileContent: contentRef.current,
           needsReset: needsReset || needsMount,
+          forceFull,
           mainFilePath: mainFileRef.current,
           format: 0, // vector
           shareToken: shareToken || undefined,
@@ -306,41 +361,57 @@ export function useTypstCompiler(
         if (needsMount) needsMountRef.current = false;
         if (needsReset) needsResetRef.current = false;
 
-        // If the user typed more while compiling, this result is stale.
-        // Skip the expensive main-thread WASM work (page info + render)
-        // and let the next compile produce a fresh result.
-        if (compileGuardRef.current.pending) {
-          perf?.mark("tp:stale-skip", { seq });
-          return;
-        }
-
-        // Wait for the user to stop typing before doing expensive main-thread
-        // WASM work (page info extraction + canvas rendering via state update).
-        // This keeps the event loop free while the user is actively typing.
-        if (typingUntilRef && shouldWaitForTyping(lastMainThreadMsRef.current)) {
-          const typingWait = perf && Date.now() < typingUntilRef.current ? perf.begin("tp:typing-wait") : null;
-          while (Date.now() < typingUntilRef.current) {
-            await new Promise(r => setTimeout(r, 50));
-            // If a new compile was requested while waiting, bail
-            if (compileGuardRef.current.pending) {
-              perf?.mark("tp:stale-skip", { seq });
-              return;
-            }
-          }
-          typingWait?.end({ seq });
-        }
-
         if (result.success && result.result) {
           const r = await getRenderer(version);
-
           const pagesInfo = perf?.begin("tp:pages-info");
-          const tOpen = performance.now();
-          const next = await openRenderDoc(r, result.result, perf?.artifactId(result.result));
-          lastMainThreadMsRef.current = performance.now() - tOpen;
-          if (!aliveRef.current) { next.close(); return; }
-          replaceDoc(next);
-          perf?.commit({ seq, pagesInfo, artifact: result.result, renderer: r, pages: next.pages });
-          const newPages = next.pages;
+          let live: LiveDoc | null = null;
+          let fullFailed = false;
+          if (result.kind === "full") {
+            let next: LiveDoc | null = null;
+            try {
+              next = await openLiveDoc(r, result.generation ?? 0);
+              await next.apply("reset", result.result);
+              live = next;
+            } catch (e) {
+              next?.close();
+              fullFailed = true;
+              console.warn("Preview update failed (full document):", e);
+            }
+          } else {
+            const cur = liveRef.current;
+            if (cur && !cur.broken && cur.generation === result.generation) {
+              try {
+                await cur.apply("merge", result.result);
+                live = cur;
+              } catch (e) {
+                console.warn("Preview update failed (delta); asking for the whole document:", e);
+              }
+            }
+          }
+          if (!aliveRef.current) {
+            if (live && live !== liveRef.current) live.close();
+            return;
+          }
+          if (!live) {
+            forceFullRef.current = true;
+            if (fullFailed && ++fullFailuresRef.current >= 2) {
+              const message = "Preview could not be updated: the compiled document could not be loaded";
+              perf?.mark("tp:compile-error", { seq, message });
+              setError(message);
+              return; // no automatic retry; the next keystroke or compile request tries again (full)
+            }
+            perf?.mark("tp:stale-skip", { seq, reason: "need-full" });
+            compileGuardRef.current.pending = true;
+            return;
+          }
+          fullFailuresRef.current = 0;
+          trapRecoveriesRef.current = 0;
+          const snap = live.snapshot(perf ? perf.artifactId(result.result) : ++localArtifactIds);
+          replaceDoc(snap);
+          shownRef.current = { artifactId: snap.artifactId, serial: result.jumpSerial ?? 0 };
+          if (live !== liveRef.current) replaceLive(live); // closes the previous LiveDoc only now
+          perf?.commit({ seq, pagesInfo, artifact: result.result, renderer: r, pages: snap.pages, full: result.kind === "full", doc: snap });
+          const newPages = snap.pages;
           setPages((prev) => {
             if (
               prev.length === newPages.length &&
@@ -355,6 +426,11 @@ export function useTypstCompiler(
           });
           setError(null);
         } else {
+          // If the user typed more while compiling, this result is stale.
+          if (compileGuardRef.current.pending) {
+            perf?.mark("tp:stale-skip", { seq });
+            return;
+          }
           // Compilation failed — show diagnostics
           const diags = result.diagnostics ?? [];
           if (diags.length > 0) {
@@ -382,9 +458,26 @@ export function useTypstCompiler(
       } catch (err) {
         const e = err as { message?: string } | null;
         const message = e?.message || String(e);
-        if (message === "Compile timed out") {
+        forceFullRef.current = true;
+        if (TRAP.test(message)) {
+          const action = trapAction(trapRecoveriesRef.current);
+          trapRecoveriesRef.current++;
+          resetWorker();
+          shownRef.current = { artifactId: -1, serial: 0 };
+          needsMountRef.current = true;
+          needsResetRef.current = true;
+          forceFullRef.current = true;
+          compiledSinceResetRef.current = false;
+          perf?.mark("tp:compiler-trap", { seq, message, recovery: trapRecoveriesRef.current });
+          if (action.autoRecompile) {
+            compileGuardRef.current.pending = true;
+            return;
+          }
+        }
+        if (message === "Compile timed out" || message === "Compiler load timed out") {
           // Kill the stuck worker so the next compile starts fresh
           resetWorker();
+          shownRef.current = { artifactId: -1, serial: 0 };
           compiledSinceResetRef.current = false;
           needsMountRef.current = true;
           needsResetRef.current = true;
@@ -416,6 +509,51 @@ export function useTypstCompiler(
 
   const clearDiagnostics = useCallback(() => setDiagnostics([]), []);
 
+  const jumpFromClick = useCallback(async (page: number, x: number, y: number, artifactId: number): Promise<JumpTarget | null> => {
+    try {
+      const shown = shownRef.current;
+      const serial = artifactId === shown.artifactId ? shown.serial : 0;
+      const r = await sendToWorker({ type: "jump-click", page, x, y, serial }, 5000);
+      return r.target ?? null;
+    } catch {
+      return null;
+    }
+  }, []);
+
+  // At most one jump-cursor request in flight; a newer call replaces any queued one
+  // (superseded calls resolve []).
+  const cursorFlightRef = useRef<{
+    busy: boolean;
+    queued: { args: [string, number, string]; resolve: (p: PreviewPosition[]) => void } | null;
+  }>({ busy: false, queued: null });
+
+  const locateCursor = useCallback((path: string, offset: number, text: string): Promise<PreviewPosition[]> => {
+    const flight = cursorFlightRef.current;
+    return new Promise<PreviewPosition[]>((resolve) => {
+      const run = async (args: [string, number, string], done: (p: PreviewPosition[]) => void) => {
+        flight.busy = true;
+        let out: PreviewPosition[];
+        try {
+          const r = await sendToWorker({ type: "jump-cursor", path: args[0], offset: args[1], text: args[2] }, 5000);
+          out = r.positions ?? [];
+        } catch {
+          out = [];
+        }
+        done(out);
+        const next = flight.queued;
+        flight.queued = null;
+        if (next) void run(next.args, next.resolve);
+        else flight.busy = false;
+      };
+      if (!flight.busy) {
+        void run([path, offset, text], resolve);
+      } else {
+        flight.queued?.resolve([]);
+        flight.queued = { args: [path, offset, text], resolve };
+      }
+    });
+  }, []);
+
   return {
     error,
     compiling,
@@ -424,6 +562,8 @@ export function useTypstCompiler(
     pages,
     doc,
     triggerCompile,
+    jumpFromClick,
+    locateCursor,
   };
 }
 
