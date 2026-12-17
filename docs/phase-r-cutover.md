@@ -11,7 +11,8 @@ Each step below is the owner's call, asked first. Nothing here has been done yet
       from Node, the test map, the acceptance numbers and the known gaps:
       [`rust-server/docs/ws-port.md`](../rust-server/docs/ws-port.md). The limits and their
       calibration: [`rust-server/docs/ws-limits.md`](../rust-server/docs/ws-limits.md). Decisions
-      D-048 to D-091.
+      D-048 to D-124 (rounds 3 and 4, D-092 onward, added: own transport, socket and document caps,
+      reader gate, atomic writes, trusted proxies; indexed in ws-port.md §9).
 - [ ] CI's `parity-release` job (I12a) is green: `test/ws` against the **release** build at the
       default limits, with honest heavy rows (a replace-all, about 60 s of whole-state typing on a
       V2_MAX document) and the six timed history-diff tests. Run locally on the M1 by WS-14 (see
@@ -50,6 +51,10 @@ Each step below is the owner's call, asked first. Nothing here has been done yet
       GitHub pull/push on a test repo, WebSocket editing in two tabs.
 
 - **Before switching:** measure the Rust server's RSS on Linux/glibc (the VPS image) with a large document loaded. The yrs patch (D-047) adds 8 bytes per item: about 4% more heap, and 11-16% more RSS on macOS from malloc's size classes. glibc is expected to show only the heap growth. Record the number here.
+- **Before switching:** read RSS on the host after a spike (D-123): open and close a set of large
+  documents, wait for them to unload and 15 s, and compare RSS with the idle reading. The row for it
+  (`resources-rss.test.ts`) is Linux-only and runs in the final release run; its result is
+  `TBD (final release run)`. See "Operator environment" below for `MALLOC_ARENA_MAX`.
 - **Before switching:** re-measure the WebSocket limits on the VPS (`rust-server/docs/ws-limits.md`,
   "Re-measure on the Linux VPS before cut-over"), and check the memory budget against the VPS's RSS
   per document (the M1's relief row ran over budget × 1.6: ws-port.md §7).
@@ -60,11 +65,23 @@ Each step below is the owner's call, asked first. Nothing here has been done yet
       Node stops before Rust starts on the real volume, so no document is live in both (D-058.6).
 - [ ] **Size the collaboration limits for the VPS** (section "Collaboration limits" below). On the
       shared 4-core VPS, set at least `YJS_PROCESS_BUDGET_CORES=2` and check `YJS_MEMORY_BUDGET_MB`
-      against the host's free memory. Everything else can stay at its default.
+      against the host's free memory. Everything else can stay at its default, except what "Operator
+      environment" below lists (`TRUSTED_PROXIES`, `MALLOC_ARENA_MAX=2`).
 - [ ] Stop the Node container (Node has no SIGTERM flush: up to 5 s of socket edits are not on disk,
       and open tabs restore them on reconnect), run the Rust container
       on the real volume (the same mount path, `/app/apps/server/data`), and point Caddy at it.
 - [ ] Recheck the health endpoint, templates, thumbnails, the socket and rate limits.
+- [ ] Post-cut-over checks (the same day; nothing here is automatic):
+  - a browser check of the live site (sign in, open a project, edit, save, reload, compile);
+  - **two-tab live edit**: open one file in two tabs (two accounts, or a share link in a private
+    window), type in each, and see the text arrive in the other and the "saved" state settle;
+  - **rate limits per client**: from two different networks, check that one client's 429 does not
+    block the other (this fails if `TRUSTED_PROXIES` is wrong, see below);
+  - **RSS after a spike** (D-123): note the container's RSS at idle, open and close a few large
+    documents, and read it again 30 s after the last tab closes (`docker stats`, or `ps` on the
+    host). It should fall back toward the idle value; if it stays high, `MALLOC_ARENA_MAX=2` is
+    probably not set (check `docker compose exec app env`);
+  - `docker compose logs app | grep -E 'recovery file'` is empty (or its entries are understood).
 
 ## 5. Keep Node for one release
 
@@ -75,7 +92,14 @@ Each step below is the owner's call, asked first. Nothing here has been done yet
 ## 6. Rollback (if needed)
 
 - [ ] Stop the Rust container, start the Node container on the same volume, and point Caddy back. No
-      data conversion is needed. If the volume itself is suspect, restore the step-1 backup first.
+      data conversion is needed: the schema is unchanged (checked in the VPS rehearsal), and the
+      cross-server parity test covers the rest. Two Rust-only directories sit in the data directory
+      and are harmless to Node: `.write-tmp/` (not a project: Node lists projects from the database,
+      and neither server treats a dot directory as one) and `recovery/` (Node ignores it; step 6's
+      next bullet says what to do with what is in it).
+- [ ] **Before rolling back, read the recovery folder** (below): a recovery file holds edits that
+      Node will never see. Restore them first (or copy the folder aside), then switch. Node also has
+      no cost refusals, so see "Known limits" for the one edge case whose behaviour changes.
 
 ## 7. After one release
 
@@ -128,6 +152,65 @@ both values. Cores 4 gave the better honest p99. **The recommendation stays `2`*
 because the VPS's other services need their share of its 4 cores and a lower value sheds attackers
 sooner; re-measure on the VPS itself before relying on either, and revisit if honest tabs are shed.
 
+## Operator environment (rounds 3 and 4)
+
+Set or check these on the VPS. The full table of every variable, its default and its trade-off is
+[`rust-server/docs/ws-limits.md`](../rust-server/docs/ws-limits.md); it is the reference, and this
+section lists only what the cut-over must decide. Note that `docker-compose.yml` passes only the
+variables it names: add each one below to the compose `environment:` list or the container will not
+see it.
+
+| Variable | Set it to | Why |
+|---|---|---|
+| `TRUSTED_PROXIES` | default `127.0.0.1,::1` (a comma list of IPs and CIDRs; a bad entry stops the server at start-up) | The server believes `X-Real-IP` only when the TCP peer is in this list (D-121.5); otherwise the client IP is the peer address. Caddy on the same host reaches the container over loopback, so the default fits. **If Caddy reaches the server over anything but loopback (a Docker network address, another host), list its address or CIDR**, or every client shares Caddy's IP: one visitor's rate limit, reader connect bucket and socket cap (256 per IP) then apply to everyone. Check it after the switch (the "rate limits per client" step above) |
+| `YJS_PROCESS_BUDGET_CORES` | `2` on the shared 4-core VPS (D-070) | see the table above |
+| `YJS_MEMORY_BUDGET_MB` | measure first | The ledger counts each live document's estimate twice (document and mirror, D-092), plus sockets (48 KiB each), documents (64 KiB each), partial frames and cached sync. Read RSS on Linux with a large document loaded and leave headroom: the M1's numbers (ws-port.md §7) were taken on macOS and with the earlier allocator, and are re-measured in the final release run (`TBD (final release run)`). Do not raise it past what the host's free memory allows |
+| `YJS_APPLY_WORKERS` | leave at auto (min(2, cores − 1), so 2 on 4 cores) unless RSS says otherwise | each apply process costs idle RSS plus the mirrors it holds; a LARGE and a quarantine process come on demand on top of the count |
+| `MALLOC_ARENA_MAX` | `2` (D-123) | glibc keeps freed memory per thread arena and keeps it after a spike. Limiting arenas to 2 reduces that; the server also calls `malloc_trim(0)` on Linux every 10 s when the memory ledger has fallen at least 64 MiB below its peak since the last trim (no per-frame calls). The allocator is the system one: mimalloc was tried and reverted (D-123). Verify with the RSS-after-spike check above |
+| `YJS_LARGE_FRAME_MS` | default 25 | the predicted apply time (ms at 1×) above which a frame and its document move to a LARGE apply process, so cheap frames on other documents never queue behind it (D-093.2). Lower it only if honest tabs wait behind big edits |
+| `YJS_READER_IP_BURST`, `YJS_READER_IP_REFILL_PER_S`, `YJS_READER_POOL_PCT` | defaults 120, 3, 25 | the reader gate (D-094, D-115, D-118): each client IP may open 120 reader connections in a burst and 3 a second after that; reader connects and syncs are charged to a pool of 25 % of the process bucket, and new reader connects are refused (1013) only when that pool is empty or the IP's bucket is. Writers are never refused by the reader gate, and open readers are not closed by it. Raise the IP values if a large group sits behind one NAT |
+
+Other round-3 and round-4 numbers (partial-frame budgets, the 120 s unfinished-message lifetime, the
+socket and document caps, the presence interval, the share-link mint limits) are listed in
+ws-limits.md and ws-port.md §3. At this commit most of them are fixed constants, not environment
+variables; ws-limits.md says which ones are tunable.
+
+## Known limits and residuals (read before switching)
+
+- **A single offline merge of tens of thousands of fragments can be refused.** The web client sends
+  its whole document state per change (see (c) below). A tab that was offline for a long time and
+  comes back with a very large local change can send one frame the cost bounds refuse, which resets
+  the document (1013 "Document reset; reconnect"). The web client (W-1, D-120) handles this: when a
+  1013 close arrives while the connection has an unacknowledged local send of at least 256 KiB, it
+  counts as a cost refusal, and after **3 consecutive** ones the client stops reconnecting and shows
+  the "Download your version" notice with the tab's text and "This change was too large to merge
+  live. Download your version to keep it, then reload to see the shared document." HTTP autosave
+  stays **off** in that state (a whole-file save could overwrite collaborators' newer edits). Other
+  1013 closes keep the usual backoff. **Gap:** a tab that is detached (offline, not connected) at the
+  third refusal is not offered the text. **Behaviour change:** production today runs Node without
+  Phase C, which has no cost refusal: such a merge is applied there, slowly. On Rust it is refused,
+  so this edge case changes. Tell users to download and reload.
+- **A writer that alternates edits and non-reading connects can pin memory for up to one stall
+  window** (30 s of no 16 KiB progress, D-109, D-102): the shared sync message stays held while its
+  socket is pending. The ledger counts it, so relief and growth refusal see it.
+- **The web client sends its whole document state on every change**: about 300 KB per keystroke on
+  large documents. This is the largest remaining cost per
+  honest typist and drives most of the cost bounds above. An incremental-update client is a
+  **post-cut-over follow-up** (not started).
+- **Control frames count toward the stall rule** (D-121.2): a socket that sends a ping every few
+  seconds while a message is unfinished can keep that fragment alive, but never past the **120 s**
+  lifetime of an unfinished message, after which the connection is dropped. When partial-frame
+  budgets are full, the holder with the most bytes (whose unfinished message is at least 2 s old) is
+  evicted first.
+- **A downgraded writer** (a share link changed from write to read) with more than 256 KiB unsent
+  can be closed 1009 when its client sends its reconnect diff (D-109). A small web fix is
+  later.
+- **Share links:** an expired or used-up link is checked at connect only; there is still no
+  collaborator-removal route. Minting is limited to 60 an hour and 500 a day per account (429), and
+  100 active links per account (D-107, D-116).
+- Measured numbers for round 4 (latency with and without attack, attack-row timings, RSS after a
+  spike, partial-frame RSS) come from the single final release run: `TBD (final release run)`.
+
 ### Budgets per share link (D-086)
 
 Budget identities are per account for signed-in writers, per share link for anonymous writers
@@ -148,15 +231,15 @@ presence broadcast (another tab joining or leaving the project) closes a member 
 plus what the member's own connect queued, so a tab still downloading a large document is never
 closed by someone else's join. Node never checks presence at all.
 
-### Follow-ups recorded for the cut-over (not fixed in wave B)
+### Follow-ups recorded in wave B, and where they ended
 
-- **M6:** the live-file write is not atomic (truncate and write, as Node's `writeFileSync`); a crash
-  mid-write can truncate a file. The fix (temp file, fsync, rename in `storage.rs`, shared with every
-  HTTP write) is a follow-up leaf. Recovery files (below) are already written atomically.
-- **M8:** there is no per-identity cap on sockets or live documents (Node has none either); every
-  socket holds its own copy of its sync while it is sent; read-only sockets can open documents for
-  files that do not exist yet. One account can therefore fill the memory budget, whose relief then
-  unloads idle documents. Recommended follow-up: a per-identity live-document cap.
+- **M6 (live-file write not atomic): fixed in round 4 (D-108.4).** Every live-file write (the
+  collaboration save and every HTTP write) goes to a temp file in `DATA_DIR/.write-tmp/` on the same
+  filesystem, copies the old file's mode, is fsynced, renamed over the file, and the directory is
+  fsynced. A crash leaves the old file or the new one, never half of one.
+- **M8 (no per-identity cap): fixed in round 4 (D-104, D-116, D-121).** There are now caps on sockets
+  per IP, account and (for link identities) project, and on live documents per key, with a fair share
+  and headroom. See ws-port.md §3 and ws-limits.md for the numbers.
 
 ## Recovery files (operator)
 
@@ -175,6 +258,11 @@ atomically (temp file, fsync, rename; the directories are fsynced too). The live
   the sidecar `%h<same hex>.<same ms>.path` (D-085).
 - A `.tmp` file is a recovery file whose write was cut off; it may still hold the only copy of the
   edits.
+
+**`.write-tmp/` is not a recovery folder.** `DATA_DIR/.write-tmp/` holds the temp files of in-flight
+atomic writes (D-108.4). The server empties it at every start-up, and neither Rust nor Node treats it as
+a project. Do not look in it for edits, and do not back it up; if it holds files after a crash they
+are the half-written copies, and the live files are intact.
 
 **How the owner learns one exists.** Only from the server log, today. The shutdown writes one WARN
 line per file ("Yjs: shutdown could not take the guard of project … unsaved edits of "…" written to
@@ -198,6 +286,14 @@ docker compose exec app sh -c 'cd /app/apps/server/data/recovery 2>/dev/null && 
 project's name and owner's email, with `sqlite3` on the host against a copy of the volume's `db.sqlite`:
 `sqlite3 db.sqlite "select p.name, u.email from projects p join users u on u.id = p.owner_id where p.id = '<projectId>'"`;
 the project opens at `<BASE_URL>/p/<projectId>`.)
+
+**A recovery file is kept even when the live file was written too.** If the project's guard frees
+while the shutdown drains, the final save writes the live file as well (D-099), and the recovery file
+stays, with a WARN ("the guard of project … freed during the shutdown; … was written to the live file
+too (its recovery file stays)"). **Warning: restoring a stale recovery file can overwrite newer text.**
+The file may be older than the live file (the live file had those edits, then more edits came after the
+restart). Always read the recovery file and the live file side by side, and check the file's age against
+the project's History, before restoring.
 
 **Restore one.** First compare it with the live file (the edits it holds are newer than the last
 save, but a later edit in the app may have superseded them): open the project and the file, and read

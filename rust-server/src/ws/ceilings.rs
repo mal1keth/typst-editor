@@ -14,9 +14,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use tokio::sync::Semaphore;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
-use super::limits::Limits;
+use super::limits::{Limits, INFLIGHT_LEDGER_WEIGHT};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Growth {
@@ -139,14 +139,18 @@ pub fn relief(budget: u64, docs: &[(u64, Usage)], now: Instant, idle_after: Dura
 /// Estimated bytes of every live document against `YJS_MEMORY_BUDGET_MB`, each counted again while
 /// its mirror is loaded (D-092: `set_mirror_used` adds it, a None removes it). Clones share one
 /// ledger; documents are keyed by their actor generation. The ledger also owns the process's
-/// in-flight frame semaphore (D-071.2): bytes of frames read and not yet dropped by their actor,
-/// and of frames read and still waiting for their permits (D-089), count in `total`,
-/// `over_budget` and `relief`, but never in `refuses_growth`: only documents refuse growth.
+/// in-flight frame semaphore (D-071.2). A frame holding its permits is charged
+/// `INFLIGHT_LEDGER_WEIGHT` x its bytes (D-117.1, `charge_inflight`) until its actor drops it,
+/// and a frame read and still waiting for its permits counts its bytes (D-089); both count in
+/// `total`, `over_budget` and `relief`, but never in `refuses_growth`: only documents refuse growth.
 #[derive(Debug, Clone)]
 pub struct MemoryLedger {
     inner: Arc<Mutex<Ledger>>,
     inflight: Arc<Semaphore>,
     inflight_cap: u64,
+    /// D-117.1: the charge of frames in flight, `INFLIGHT_LEDGER_WEIGHT` x their bytes, as
+    /// permits taken from a semaphore of `Semaphore::MAX_PERMITS` (so they ride in `FramePermit`).
+    charged: Arc<Semaphore>,
     /// Bytes of frames read and waiting for their in-flight permits (`note_waiting`).
     waiting: Arc<AtomicU64>,
     // SWARM-PATCH(R4-B2): D-104's per-document charge, apart from `waiting` (a test pins that).
@@ -205,6 +209,7 @@ impl MemoryLedger {
             inner: Arc::new(Mutex::new(Ledger { budget: budget_bytes, docs: HashMap::new() })),
             inflight: Arc::new(Semaphore::new(cap as usize)),
             inflight_cap: cap,
+            charged: Arc::new(Semaphore::new(Semaphore::MAX_PERMITS)),
             waiting: Arc::new(AtomicU64::new(0)),
             overhead: Arc::new(AtomicU64::new(0)),
         }
@@ -218,6 +223,29 @@ impl MemoryLedger {
     /// Bytes of frames in flight now (permits taken from the process semaphore).
     pub fn inflight_bytes(&self) -> u64 {
         self.inflight_cap.saturating_sub(self.inflight.available_permits() as u64)
+    }
+
+    /// D-117.1: charges a frame of `bytes` at `INFLIGHT_LEDGER_WEIGHT` x its bytes until the
+    /// returned permits are dropped (with the frame's `FramePermit`). It never waits.
+    pub fn charge_inflight(&self, bytes: u64) -> Vec<OwnedSemaphorePermit> {
+        let mut left = bytes.saturating_mul(INFLIGHT_LEDGER_WEIGHT);
+        let mut held = Vec::with_capacity(1);
+        while left > 0 {
+            let n = left.min(u64::from(u32::MAX)) as u32;
+            // The charge semaphore holds `MAX_PERMITS` and is never closed: a frame's charge
+            // (at most 8 x the 8 MiB message limit) cannot run it out.
+            match self.charged.clone().try_acquire_many_owned(n) {
+                Ok(p) => held.push(p),
+                Err(_) => break,
+            }
+            left -= u64::from(n);
+        }
+        held
+    }
+
+    /// D-117.1: the ledger charge of frames in flight now (`INFLIGHT_LEDGER_WEIGHT` x their bytes).
+    pub fn inflight_charge(&self) -> u64 {
+        (Semaphore::MAX_PERMITS - self.charged.available_permits()) as u64
     }
 
     /// Counts `bytes` of a frame read and waiting for its permits until the guard is dropped.
@@ -238,9 +266,10 @@ impl MemoryLedger {
         self.waiting.load(Ordering::SeqCst)
     }
 
-    /// Bytes of frames in memory and not in any document: in flight plus waiting.
+    /// Bytes of frames in memory and not in any document: the in-flight charge (D-117.1, which
+    /// replaces counting the process semaphore's permits at 1x) plus waiting, plus overheads.
     fn frame_bytes(&self) -> u64 {
-        self.inflight_bytes().saturating_add(self.waiting_bytes()).saturating_add(self.overhead.load(Ordering::SeqCst))
+        self.inflight_charge().saturating_add(self.waiting_bytes()).saturating_add(self.overhead.load(Ordering::SeqCst))
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Ledger> {
@@ -265,7 +294,7 @@ impl MemoryLedger {
         self.lock().docs.remove(&doc);
     }
 
-    /// Σ estimates (mirrors included, D-092), plus the bytes in flight and waiting.
+    /// Σ estimates (mirrors included, D-092), plus the in-flight charge and the bytes waiting.
     pub fn total(&self) -> u64 {
         self.lock().docs_total().saturating_add(self.frame_bytes())
     }
@@ -523,22 +552,32 @@ mod tests {
         let permit = sem.clone().try_acquire_many_owned(30).unwrap();
         assert_eq!(ledger.inflight_bytes(), 30);
         assert_eq!(ledger.clone().inflight_bytes(), 30, "clones share the semaphore");
-        assert_eq!(ledger.total(), 110);
+        // D-117.1: the semaphore's permits are not counted; the frame's 8x charge is.
+        assert_eq!(ledger.total(), 80, "no 1x count of the permits");
+        let charge = ledger.charge_inflight(4);
+        assert_eq!(ledger.inflight_charge(), 32);
+        assert_eq!(ledger.clone().inflight_charge(), 32, "clones share the charge");
+        assert_eq!(ledger.total(), 112);
         assert!(ledger.over_budget());
-        // Relief plans against the budget left (70): the socketless document is unloaded.
+        // Relief plans against the budget left (68): the socketless document is unloaded.
         assert_eq!(ledger.relief(now, idle_after), vec![Relief::Unload(1)]);
         drop(permit);
+        drop(charge);
         assert_eq!(ledger.inflight_bytes(), 0);
+        assert_eq!(ledger.inflight_charge(), 0);
         assert!(!ledger.over_budget());
         assert_eq!(ledger.relief(now, idle_after), vec![]);
-        // `new` never makes a reader wait and counts what it lends.
+        // `new` never makes a reader wait; what it lends is charged 8x through `charge_inflight`.
         let open = MemoryLedger::new(10);
         let (sem, cap) = open.inflight();
         assert_eq!(cap, Semaphore::MAX_PERMITS as u64);
         let p = sem.try_acquire_many_owned(8 << 20).unwrap();
         assert_eq!(open.inflight_bytes(), 8 << 20);
+        let c = open.charge_inflight(8 << 20);
+        assert_eq!(open.total(), 64 << 20);
         assert!(open.over_budget());
         drop(p);
+        drop(c);
         assert!(!open.over_budget());
     }
 
@@ -551,9 +590,8 @@ mod tests {
         ledger.set_sockets(1, 1);
         ledger.set(2, 50);
         ledger.set_sockets(2, 1);
-        let (sem, _) = ledger.inflight();
-        let permit = sem.try_acquire_many_owned(200).unwrap();
-        assert!(ledger.over_budget(), "in-flight bytes count in the budget");
+        let permit = ledger.charge_inflight(25);
+        assert!(ledger.over_budget(), "in-flight bytes count in the budget (8x 25)");
         assert!(!ledger.refuses_growth(1), "in-flight bytes never refuse growth");
         assert!(!ledger.refuses_growth(2));
         ledger.set(1, 1100);
@@ -580,17 +618,53 @@ mod tests {
         assert!(!ledger.refuses_growth(1), "waiting bytes never refuse growth");
         // Relief plans against the budget left (70): the socketless document is unloaded.
         assert_eq!(ledger.relief(now, idle_after), vec![Relief::Unload(1)]);
-        let (sem, _) = ledger.inflight();
-        let p = sem.try_acquire_many_owned(10).unwrap();
+        let p = ledger.charge_inflight(10);
         let w2 = ledger.note_waiting(5);
         assert_eq!(ledger.waiting_bytes(), 35);
-        assert_eq!(ledger.total(), 125, "in flight and waiting both count");
+        assert_eq!(ledger.total(), 195, "in flight (8x 10) and waiting both count");
         drop(w);
         assert_eq!(ledger.waiting_bytes(), 5);
         drop(w2);
         drop(p);
         assert_eq!(ledger.waiting_bytes(), 0);
         assert_eq!(ledger.total(), 80);
+        assert!(!ledger.over_budget());
+        assert_eq!(ledger.relief(now, idle_after), vec![]);
+    }
+
+    /// D-117.1: a frame in flight is charged `INFLIGHT_LEDGER_WEIGHT` (8) x its bytes until its
+    /// permits drop; charges past one `acquire_many`'s u32 still count in full.
+    #[test]
+    fn d117_inflight_charge_is_8x_the_frame() {
+        assert_eq!(INFLIGHT_LEDGER_WEIGHT, 8);
+        let ledger = MemoryLedger::with_inflight(64 << 20, 8 << 20);
+        let one = ledger.charge_inflight(1 << 20);
+        assert_eq!((ledger.inflight_charge(), ledger.total()), (8 << 20, 8 << 20));
+        assert_eq!(ledger.inflight_bytes(), 0, "the charge takes no reader permits");
+        let big = ledger.charge_inflight(1 << 30);
+        assert_eq!(ledger.inflight_charge(), (8 << 20) + (8 << 30));
+        drop(big);
+        drop(one);
+        assert_eq!((ledger.inflight_charge(), ledger.total()), (0, 0));
+        assert!(ledger.charge_inflight(0).is_empty());
+    }
+
+    /// D-117.1 with D-089: in-flight charges push the ledger over budget, and relief refuses
+    /// growth on the largest document with sockets, as for any other ledger growth.
+    #[test]
+    fn d117_inflight_charge_drives_relief() {
+        let now = Instant::now();
+        let idle_after = Duration::from_secs(30);
+        let ledger = MemoryLedger::with_inflight(64 << 20, 8 << 20);
+        ledger.set(1, 50 << 20);
+        ledger.set_sockets(1, 1);
+        let a = ledger.charge_inflight(1 << 20);
+        assert!(!ledger.over_budget(), "58 MiB of 64");
+        let b = ledger.charge_inflight(1 << 20);
+        assert!(ledger.over_budget(), "66 MiB of 64");
+        assert_eq!(ledger.relief(now, idle_after), vec![Relief::RefuseGrowth(1)]);
+        assert!(!ledger.refuses_growth(1), "in-flight bytes never refuse growth alone (D-089)");
+        drop((a, b));
         assert!(!ledger.over_budget());
         assert_eq!(ledger.relief(now, idle_after), vec![]);
     }

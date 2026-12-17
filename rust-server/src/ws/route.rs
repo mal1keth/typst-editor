@@ -35,6 +35,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::authorize::{authorize_ws, WsAuth};
 use super::budget::BudgetRefusal;
+use super::ceilings::MemoryLedger;
 use super::protocol::{
     ACCESS_CHANGED, CLOSE_GOING_AWAY, CLOSE_INTERNAL, CLOSE_POLICY, CLOSE_TOO_BIG, CLOSE_TRY_AGAIN, MESSAGE_TOO_BIG, OUT_OF_DATE,
     SEND_BUFFER_FULL, SERVER_ERROR, SHUTTING_DOWN, SLOW_DOWN, UNAUTHORIZED,
@@ -233,9 +234,11 @@ async fn connect(
 /// D-071.1, D-083: one of the socket's frame permits first, then permits for a frame of `len`
 /// bytes from each semaphore in order, `min(max(len, FRAME_MIN_PERMITS), cap)` from each, so a
 /// cap below one frame cannot deadlock and an empty frame still costs 512. Dropping the future
-/// releases what it took. The permits are released when the actor drops the frame's command.
-async fn take_permits(conn: &Conn, len: usize) -> FramePermit {
-    let mut held = Vec::with_capacity(conn.inflight.len() + 1);
+/// releases what it took. Once every permit is held, the frame's ledger charge of
+/// `INFLIGHT_LEDGER_WEIGHT` x `len` joins them (D-117.1). The permits and the charge are released
+/// when the actor drops the frame's command.
+async fn take_permits(conn: &Conn, ledger: &MemoryLedger, len: usize) -> FramePermit {
+    let mut held = Vec::with_capacity(conn.inflight.len() + 2);
     // Our semaphores are never closed.
     if let Ok(p) = conn.frames.clone().acquire_owned().await {
         held.push(p);
@@ -250,6 +253,7 @@ async fn take_permits(conn: &Conn, len: usize) -> FramePermit {
             held.push(p);
         }
     }
+    held.extend(ledger.charge_inflight(len as u64));
     FramePermit(held)
 }
 
@@ -513,7 +517,7 @@ where
                         break None;
                     }
                 }
-                p = take_permits(conn, text.len()) => break Some(p),
+                p = take_permits(conn, collab.ledger(), text.len()) => break Some(p),
             }
         };
         drop(waiting);

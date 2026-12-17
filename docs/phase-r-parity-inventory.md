@@ -286,6 +286,25 @@ The protocol will change before Rust ports it. The reconnect fix (open PR #4, br
 | Reconnect protocol v2 (see above) | PR #4, not on this branch | `ws/` (wave B; `rust-server/docs/ws-port.md`) | **done** | `sessions.test.ts`, `reconnect.test.ts` (the real web client), `protocol.test.ts`. |
 | Phase C binary incremental updates | not started | — | n/a | Not ported: v3 is not on `main` (D-058.1). |
 
+### 5a. Rust-only protections of rounds 3 and 4 (added WS-14d, 2026-12-18)
+
+These rows have no Node counterpart: Node has none of the protection, so each file is
+`describe.skipIf(TARGET === "node")` (some rows only in the final release run, `PARITY_FINAL_RUN=1`). They are not
+parity items; they are listed so nobody looks for the Node side. Decisions: ws-port.md §9.
+
+| Item | Node | Rust | Status | Notes |
+|---|---|---|---|---|
+| Per-permission transport limits: readers' messages and frames capped at 256 KiB (1009), writers 8 MiB, own upgrade (D-101, D-102) | one `ws` `maxPayload` of 8 MiB for every socket | `ws/transport/` | **done** | `resources-transport.test.ts`. Rust-only: Node buffers any frame up to 8 MiB for readers too. |
+| Partial-frame budgets, the 16 KiB per 30 s stall rule, the 120 s unfinished-message lifetime and eviction; control frames never count as delivery (D-101, D-121.1, D-121.2) | none: `ws` holds a partial frame up to 8 MiB with no timer | `ws/transport/partial.rs` | **done** | `resources-partial.test.ts` (stalled readers, H1 pings, H2 oversubscribed budgets; two RSS rows in the final run). A stalled socket is dropped with no close frame. |
+| The write-stall rule and zero-copy fragmented writes; the shared sync payload (D-102, D-121.4) | none: `ws` queues a whole sync per socket | `ws/transport/sink.rs`, `ws/route.rs` | **done** | `resources-sync.test.ts` (sockets that never read are dropped, an honest reader still syncs; RSS rows in the final run). |
+| Socket caps: 256 per IP, 64 per identity (link identities exempt), 1,000 link sockets per project; 48 KiB per socket in the ledger (D-104, D-121.6); `X-Real-IP` trusted only from `TRUSTED_PROXIES` (D-121.5) | none | `ws/transport/caps.rs`, `security/rate_limit.rs` | **done** | `resources-caps.test.ts` (1013 at the 257th socket of an IP and the 65th of an account; RSS of 1,000 idle sockets in the final run). The project cap is unit-tested only. |
+| Document caps by shed key with fair share, headroom and eviction; 4 missing documents per reader, 16 per writer (D-104, D-116, D-121.3) | none (a reader on a deleted file stays allowed) | `ws/mod.rs`, `ws/doc/` | **done** | `resources-open.test.ts`. The shared row `reconnect.test.ts` (reader on a deleted file) stays green on both. |
+| The reader gate: per-IP connect bucket (120, 3/s) and a reader pool (25 %); readers are never locked out as a link class (D-094 amended, D-115, D-118) | none: no reader gating | `ws/budget.rs`, `ws/authorize.rs`, `ws/route.rs` | **done** | `budget.test.ts`, the "readers are never locked out as a link class" describe (Rust only). Replaces D-086's read-link cooldown. |
+| Share-link minting rate limit (60 an hour, 500 a day per account) and 100 active links per account (D-107, D-116) | none | `routes/share.rs`, `security/rate_limit.rs` | **done** | `share/share-mint-limit.test.ts` (Rust only; the active-link cap is unit-tested in `routes::share`). |
+| RSS returns toward idle after a spike: `malloc_trim` on Linux (D-123) | none | `memtrim.rs` | **done** | `resources-rss.test.ts` (Linux, release, `PARITY_FINAL_RUN=1`; a Linux-only unit test runs in CI). |
+| Atomic live-file writes through `DATA_DIR/.write-tmp/` (D-108.4) | `writeFileSync` in place | `storage.rs` | **done** | Rust unit tests (`storage`, `persist`); `save.test.ts` stays green on both. `.write-tmp` is not a project for either server (it matters for a rollback). |
+| Scan caps, history queue limit, presence coalescing, in-flight and estimator changes (D-105, D-108, D-113, D-124) | none | `ws/scan.rs`, `ws/doc/`, `ws/presence.rs`, `ws/cost.rs` | **done** | Rust unit tests; not socket-visible rows. |
+
 ## 6. Background jobs
 
 | Item | Node | Rust | Status | Notes |
