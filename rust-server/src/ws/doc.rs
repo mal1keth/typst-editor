@@ -211,6 +211,9 @@ struct InFlight {
     seqs: Vec<(String, f64)>,
     editors: Vec<String>,
     first_editor: Option<String>,
+    /// I7: users whose edits landed while this save ran, in order; they stay recent editors
+    /// after the write (Node clears recentEditors at write time, ys:513).
+    edited_after: Vec<String>,
     lock: LockMode,
     cancel: Option<oneshot::Sender<()>>,
     cancelled: bool,
@@ -825,16 +828,16 @@ fn answer_gone(cmd: DocCmd) {
     }
 }
 
-/// The file could not be read (ys:624-634): every socket queued so far is refused 1008
-/// "File cannot be opened", then the entry is released.
+/// The file could not be read (ys:624-634): every socket queued so far is answered `Refused`
+/// (the route closes it 1008 "File cannot be opened", with no presence; M3), then the entry is
+/// released.
 fn refuse_all(env: &DocEnv, key: &str, rx: &mut mpsc::UnboundedReceiver<DocCmd>) {
     // The opener's Attach follows the spawn: wait for it, then take what else is queued.
     let first = rx.blocking_recv();
     for cmd in first.into_iter().chain(std::iter::from_fn(|| rx.try_recv().ok())) {
         match cmd {
-            DocCmd::Attach { conn, reply, .. } => {
-                let _ = conn.out.send(Out::Close(proto::CLOSE_POLICY, proto::CANNOT_OPEN.to_owned()));
-                let _ = reply.send(AttachReply::Attached);
+            DocCmd::Attach { reply, .. } => {
+                let _ = reply.send(AttachReply::Refused);
             }
             other => answer_gone(other),
         }
