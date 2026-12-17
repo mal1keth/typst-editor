@@ -70,9 +70,7 @@ async fn project(State(state): State<AppState>, Path(slug): Path<String>) -> Res
 async fn files_all(State(state): State<AppState>, Path(slug): Path<String>) -> Result<Json<Value>, AppError> {
     let template = template_for(&state, &slug).await?;
     let st = state.clone();
-    let v = tokio::task::spawn_blocking(move || all_files_body(&st, &template.id))
-        .await
-        .map_err(AppError::internal)??;
+    let v = all_files_body(&st, &template.id).await?;
     Ok(Json(v))
 }
 
@@ -87,9 +85,7 @@ async fn file(State(state): State<AppState>, uri: OriginalUri) -> Result<Respons
         .unwrap_or_default();
     let template = template_for(&state, &slug).await?;
     let st = state.clone();
-    tokio::task::spawn_blocking(move || file_response(&st, &template.id, &tail))
-        .await
-        .map_err(AppError::internal)
+    Ok(file_response(&st, &template.id, &tail).await)
 }
 
 async fn thumbnail(State(state): State<AppState>, Path(slug): Path<String>) -> Result<Response, AppError> {
