@@ -4363,6 +4363,186 @@
    "depends_on": [],
    "acceptance": "bash .swarm/cargo.sh build && bash .swarm/cargo.sh test && bash .swarm/cargo.sh clippy --all-targets -- -D warnings && cd tests/parity && PARITY_TARGET=rust PARITY_MAX_WORKERS=2 pnpm exec vitest run test/ws/",
    "spec": "See .swarm/specs/EST-1.md"
+  },
+  {
+   "id": "RF2-00",
+   "title": "Round 2 seams (ConnInit.revoke, PersistDeps.shutdown, empty test modules)",
+   "kind": "fix",
+   "tier": "std",
+   "risk": "high",
+   "owns": [
+    "exactly the Owns list of RF2-00 in rust-server/docs/ws-review-fixes-plan-2.md \u00a72"
+   ],
+   "reads": [
+    "rust-server/docs/ws-review-fixes-plan-2.md (\u00a71 findings, \u00a72 your section)",
+    "the re-verification report and repro patch (paths in the spec)",
+    "the files your section owns"
+   ],
+   "decisions": [
+    "D-083 to D-090",
+    "D-071 to D-080",
+    "D-082",
+    "D-059"
+   ],
+   "depends_on": [],
+   "acceptance": "bash .swarm/cargo.sh build && bash .swarm/cargo.sh test --lib ws:: && bash .swarm/cargo.sh clippy --all-targets -- -D warnings && cd tests/parity && PARITY_TARGET=rust PARITY_MAX_WORKERS=2 pnpm exec vitest run test/ws/",
+   "spec": "See .swarm/specs/RF2-00.md"
+  },
+  {
+   "id": "RF2-01",
+   "title": "Round 2: frame floor and ledger (N0 route, N10 ceilings, biased select, E3, D-088.2)",
+   "kind": "fix",
+   "tier": "opus",
+   "risk": "high",
+   "owns": [
+    "exactly the Owns list of RF2-01 in rust-server/docs/ws-review-fixes-plan-2.md \u00a72"
+   ],
+   "reads": [
+    "rust-server/docs/ws-review-fixes-plan-2.md (\u00a71 findings, \u00a72 your section)",
+    "the re-verification report and repro patch (paths in the spec)",
+    "the files your section owns"
+   ],
+   "decisions": [
+    "D-083 to D-090",
+    "D-071 to D-080",
+    "D-082",
+    "D-059"
+   ],
+   "depends_on": [
+    "RF2-00"
+   ],
+   "acceptance": "bash .swarm/cargo.sh build && bash .swarm/cargo.sh test --lib ws:: && bash .swarm/cargo.sh clippy --all-targets -- -D warnings && cd tests/parity && PARITY_TARGET=rust PARITY_MAX_WORKERS=2 pnpm exec vitest run test/ws/",
+   "spec": "See .swarm/specs/RF2-01.md"
+  },
+  {
+   "id": "RF2-03",
+   "title": "Round 2: actor frame path, real-pool tests (D-083.4, D-088.3, N10 frames, E1)",
+   "kind": "fix",
+   "tier": "opus",
+   "risk": "high",
+   "owns": [
+    "exactly the Owns list of RF2-03 in rust-server/docs/ws-review-fixes-plan-2.md \u00a72"
+   ],
+   "reads": [
+    "rust-server/docs/ws-review-fixes-plan-2.md (\u00a71 findings, \u00a72 your section)",
+    "the re-verification report and repro patch (paths in the spec)",
+    "the files your section owns"
+   ],
+   "decisions": [
+    "D-083 to D-090",
+    "D-071 to D-080",
+    "D-082",
+    "D-059"
+   ],
+   "depends_on": [
+    "RF2-00"
+   ],
+   "acceptance": "bash .swarm/cargo.sh build && bash .swarm/cargo.sh test --lib ws:: && bash .swarm/cargo.sh clippy --all-targets -- -D warnings && cd tests/parity && PARITY_TARGET=rust PARITY_MAX_WORKERS=2 pnpm exec vitest run test/ws/",
+   "spec": "See .swarm/specs/RF2-03.md"
+  },
+  {
+   "id": "RF2-04",
+   "title": "Round 2: shutdown recovery (N2, N7, N8, E2; SIGTERM parity test)",
+   "kind": "fix",
+   "tier": "opus",
+   "risk": "high",
+   "owns": [
+    "exactly the Owns list of RF2-04 in rust-server/docs/ws-review-fixes-plan-2.md \u00a72"
+   ],
+   "reads": [
+    "rust-server/docs/ws-review-fixes-plan-2.md (\u00a71 findings, \u00a72 your section)",
+    "the re-verification report and repro patch (paths in the spec)",
+    "the files your section owns"
+   ],
+   "decisions": [
+    "D-083 to D-090",
+    "D-071 to D-080",
+    "D-082",
+    "D-059"
+   ],
+   "depends_on": [
+    "RF2-00"
+   ],
+   "acceptance": "bash .swarm/cargo.sh build && bash .swarm/cargo.sh test --lib ws:: && bash .swarm/cargo.sh clippy --all-targets -- -D warnings && cd tests/parity && PARITY_TARGET=rust PARITY_MAX_WORKERS=2 pnpm exec vitest run test/ws/",
+   "spec": "See .swarm/specs/RF2-04.md"
+  },
+  {
+   "id": "RF2-02",
+   "title": "Round 2: identities, budgets, flake (N3, N6, N9; D-086)",
+   "kind": "fix",
+   "tier": "opus",
+   "risk": "high",
+   "owns": [
+    "exactly the Owns list of RF2-02 in rust-server/docs/ws-review-fixes-plan-2.md \u00a72"
+   ],
+   "reads": [
+    "rust-server/docs/ws-review-fixes-plan-2.md (\u00a71 findings, \u00a72 your section)",
+    "the re-verification report and repro patch (paths in the spec)",
+    "the files your section owns"
+   ],
+   "decisions": [
+    "D-083 to D-090",
+    "D-071 to D-080",
+    "D-082",
+    "D-059"
+   ],
+   "depends_on": [
+    "RF2-01"
+   ],
+   "acceptance": "bash .swarm/cargo.sh build && bash .swarm/cargo.sh test --lib ws:: && bash .swarm/cargo.sh clippy --all-targets -- -D warnings && cd tests/parity && PARITY_TARGET=rust PARITY_MAX_WORKERS=2 pnpm exec vitest run test/ws/",
+   "spec": "See .swarm/specs/RF2-02.md"
+  },
+  {
+   "id": "RF2-05",
+   "title": "Round 2: presence revocation and backlog (D-087, D-088.1)",
+   "kind": "fix",
+   "tier": "opus",
+   "risk": "high",
+   "owns": [
+    "exactly the Owns list of RF2-05 in rust-server/docs/ws-review-fixes-plan-2.md \u00a72"
+   ],
+   "reads": [
+    "rust-server/docs/ws-review-fixes-plan-2.md (\u00a71 findings, \u00a72 your section)",
+    "the re-verification report and repro patch (paths in the spec)",
+    "the files your section owns"
+   ],
+   "decisions": [
+    "D-083 to D-090",
+    "D-071 to D-080",
+    "D-082",
+    "D-059"
+   ],
+   "depends_on": [
+    "RF2-00"
+   ],
+   "acceptance": "bash .swarm/cargo.sh build && bash .swarm/cargo.sh test --lib ws:: && bash .swarm/cargo.sh clippy --all-targets -- -D warnings && cd tests/parity && PARITY_TARGET=rust PARITY_MAX_WORKERS=2 pnpm exec vitest run test/ws/",
+   "spec": "See .swarm/specs/RF2-05.md"
+  },
+  {
+   "id": "RF2-06",
+   "title": "Round 2: D-080 env vars (D-090)",
+   "kind": "fix",
+   "tier": "std",
+   "risk": "high",
+   "owns": [
+    "exactly the Owns list of RF2-06 in rust-server/docs/ws-review-fixes-plan-2.md \u00a72"
+   ],
+   "reads": [
+    "rust-server/docs/ws-review-fixes-plan-2.md (\u00a71 findings, \u00a72 your section)",
+    "the re-verification report and repro patch (paths in the spec)",
+    "the files your section owns"
+   ],
+   "decisions": [
+    "D-083 to D-090",
+    "D-071 to D-080",
+    "D-082",
+    "D-059"
+   ],
+   "depends_on": [
+    "EST-1"
+   ],
+   "acceptance": "bash .swarm/cargo.sh build && bash .swarm/cargo.sh test --lib ws:: && bash .swarm/cargo.sh clippy --all-targets -- -D warnings && cd tests/parity && PARITY_TARGET=rust PARITY_MAX_WORKERS=2 pnpm exec vitest run test/ws/",
+   "spec": "See .swarm/specs/RF2-06.md"
   }
  ]
 }
