@@ -105,3 +105,5 @@
 {"merge": "main (PR #11)", "integration_sha": "838e40e", "note": "server 534; cargo 141; parity rust 551; node 1 fail: static.test.ts /assets/missing.js now 404 (fixed by K3-14)"}
 {"leaf": "K3-14", "attempt": 2, "status": "done", "branch": "swarm/R-K3-14-a2", "commit": "fa42bec", "note": "attempt 1 died (ENOTFOUND), its WIP 8e84c41 resumed by a2; node static-cache 16 tests, serving 35+2 skipped; also removed /assets from SPA list (Node 404)"}
 {"leaf": "F-R11", "attempt": 1, "status": "done", "branch": "swarm/R-F-R11-a1", "commit": "dd1c1c7", "note": "actionlint + web-builder diff re-run by planner: OK; fetch.sh + pnpm install ran in worker"}
+{"leaf": "R-17b", "attempt": 1, "status": "done", "branch": "swarm/R-R-17b-a1", "commit": "8be79d0", "note": "rust parity 566/566; review: Range panic + whole-file buffering -> R-17c"}
+{"leaf": "R-17c", "attempt": 1, "status": "done", "branch": "swarm/R-R-17c-a1", "commit": "d69b02d", "note": "cargo 147; node serving 38+2s; rust full 569/569; empty-file 416 test passes on old (old already 416) kept as guard"}
