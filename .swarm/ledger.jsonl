@@ -120,3 +120,4 @@
 {"leaf": "WS-02", "attempt": 1, "status": "done", "branch": "swarm/R-WS-02-a1", "commit": "47d098e", "note": "Node: 4 envInt seams only; parity ws-client 6/6 node; apps/server ws tests 111 pass (160 s)"}
 {"leaf": "WS-01", "attempt": 1, "status": "done", "branch": "swarm/R-WS-01-a1", "commit": "23e15cf", "note": "inspect patch 21ff435; stubs, no todo!; cargo 154; placeholders SOFT/HARD 750k/1.25M until WS-13"}
 {"leaf": "WS-01b", "attempt": 1, "status": "done", "branch": "swarm/R-WS-01b-a1", "commit": "cd33987", "note": "C1 dd27219; sha2 direct dep (swarm patch, Cargo.toml); YJS_TEST_LIMITS values trimmed; cargo 160"}
+{"leaf": "WS-06", "attempt": 1, "status": "done", "branch": "swarm/R-WS-06-a1", "commit": "ea999f1", "note": "139 tests pass on Node v2; pinned Node quirks (candidates for later decisions): first save of new file = modify; anon write-link editors no history; invalid cookie blocks valid ?token=; WS connect does not bump share use_count"}
