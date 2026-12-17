@@ -79,6 +79,8 @@ Check with `git branch --list 'swarm/R-WS-*'` and `git worktree list`. A `+` in 
 worktree is checked out.
 - **WS-08c, integration:** branch `swarm/R-WS-08c-a1`. It wires 08a to 08b, mounts `/ws/yjs`, and must get the 226 WS parity tests green on Rust.
 
+- **N9-1, line endings (wave C, D-065):** branch `swarm/R-N9-1-a1`. Running in parallel with B's tail, since its files don't overlap WS-08c's.
+
 If a worker is gone (its session ended), see what its branch holds. Commit any WIP in its worktree, then start a
 fresh worker on that branch. Never resume a worker by message (FIELD_GUIDE).
 
