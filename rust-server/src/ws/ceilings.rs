@@ -13,6 +13,8 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use tokio::sync::Semaphore;
+
 use super::limits::Limits;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -122,10 +124,14 @@ pub fn relief(budget: u64, docs: &[(u64, Usage)], now: Instant, idle_after: Dura
 }
 
 /// Estimated bytes of every live document against `YJS_MEMORY_BUDGET_MB`. Clones share one
-/// ledger; documents are keyed by their actor generation.
+/// ledger; documents are keyed by their actor generation. The ledger also owns the process's
+/// in-flight frame semaphore (D-071.2): bytes of frames read and not yet dropped by their actor
+/// count in `total`, `over_budget` and `relief`.
 #[derive(Debug, Clone)]
 pub struct MemoryLedger {
     inner: Arc<Mutex<Ledger>>,
+    inflight: Arc<Semaphore>,
+    inflight_cap: u64,
 }
 
 #[derive(Debug)]
@@ -142,8 +148,30 @@ impl Default for MemoryLedger {
 }
 
 impl MemoryLedger {
+    /// A ledger whose in-flight semaphore never makes a reader wait.
     pub fn new(budget_bytes: u64) -> MemoryLedger {
-        MemoryLedger { inner: Arc::new(Mutex::new(Ledger { budget: budget_bytes, docs: HashMap::new() })) }
+        MemoryLedger::with_inflight(budget_bytes, Semaphore::MAX_PERMITS as u64)
+    }
+
+    /// A ledger whose in-flight semaphore holds `inflight_bytes` permits
+    /// (`process_inflight_bytes`, D-071.1).
+    pub fn with_inflight(budget_bytes: u64, inflight_bytes: u64) -> MemoryLedger {
+        let cap = inflight_bytes.min(Semaphore::MAX_PERMITS as u64);
+        MemoryLedger {
+            inner: Arc::new(Mutex::new(Ledger { budget: budget_bytes, docs: HashMap::new() })),
+            inflight: Arc::new(Semaphore::new(cap as usize)),
+            inflight_cap: cap,
+        }
+    }
+
+    /// The process's in-flight semaphore and its number of permits.
+    pub fn inflight(&self) -> (Arc<Semaphore>, u64) {
+        (self.inflight.clone(), self.inflight_cap)
+    }
+
+    /// Bytes of frames in flight now (permits taken from the process semaphore).
+    pub fn inflight_bytes(&self) -> u64 {
+        self.inflight_cap.saturating_sub(self.inflight.available_permits() as u64)
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Ledger> {
@@ -168,14 +196,14 @@ impl MemoryLedger {
         self.lock().docs.remove(&doc);
     }
 
-    /// Σ estimates.
+    /// Σ estimates, plus the bytes in flight.
     pub fn total(&self) -> u64 {
-        self.lock().docs.values().map(|u| u.bytes).fold(0, u64::saturating_add)
+        self.lock().docs.values().map(|u| u.bytes).fold(self.inflight_bytes(), u64::saturating_add)
     }
 
     pub fn over_budget(&self) -> bool {
         let l = self.lock();
-        l.docs.values().map(|u| u.bytes).fold(0, u64::saturating_add) > l.budget
+        l.docs.values().map(|u| u.bytes).fold(self.inflight_bytes(), u64::saturating_add) > l.budget
     }
 
     /// The document with the largest estimate.
@@ -190,11 +218,12 @@ impl MemoryLedger {
         self.over_budget() && self.largest() == Some(doc)
     }
 
-    /// The memory-pressure plan for the ledger as it stands (`relief`).
+    /// The memory-pressure plan for the ledger as it stands (`relief`), against the budget
+    /// left after the bytes in flight.
     pub fn relief(&self, now: Instant, idle_after: Duration) -> Vec<Relief> {
         let l = self.lock();
         let docs: Vec<(u64, Usage)> = l.docs.iter().map(|(&d, &u)| (d, u)).collect();
-        relief(l.budget, &docs, now, idle_after)
+        relief(l.budget.saturating_sub(self.inflight_bytes()), &docs, now, idle_after)
     }
 }
 
@@ -343,5 +372,38 @@ mod tests {
         assert_eq!(ledger.relief(now, idle_after), vec![Relief::Unload(2)]);
         ledger.set_sockets(2, 1);
         assert_eq!(ledger.relief(now, idle_after), vec![Relief::DropMirror(1)]);
+    }
+
+    #[test]
+    fn inflight_bytes_count_in_the_ledger() {
+        let now = Instant::now();
+        let idle_after = Duration::from_secs(30);
+        let ledger = MemoryLedger::with_inflight(100, 50);
+        let (sem, cap) = ledger.inflight();
+        assert_eq!(cap, 50);
+        assert_eq!(ledger.inflight_bytes(), 0);
+        ledger.set(1, 80);
+        assert_eq!(ledger.total(), 80);
+        assert!(!ledger.over_budget());
+        let permit = sem.clone().try_acquire_many_owned(30).unwrap();
+        assert_eq!(ledger.inflight_bytes(), 30);
+        assert_eq!(ledger.clone().inflight_bytes(), 30, "clones share the semaphore");
+        assert_eq!(ledger.total(), 110);
+        assert!(ledger.over_budget());
+        // Relief plans against the budget left (70): the socketless document is unloaded.
+        assert_eq!(ledger.relief(now, idle_after), vec![Relief::Unload(1)]);
+        drop(permit);
+        assert_eq!(ledger.inflight_bytes(), 0);
+        assert!(!ledger.over_budget());
+        assert_eq!(ledger.relief(now, idle_after), vec![]);
+        // `new` never makes a reader wait and counts what it lends.
+        let open = MemoryLedger::new(10);
+        let (sem, cap) = open.inflight();
+        assert_eq!(cap, Semaphore::MAX_PERMITS as u64);
+        let p = sem.try_acquire_many_owned(8 << 20).unwrap();
+        assert_eq!(open.inflight_bytes(), 8 << 20);
+        assert!(open.over_budget());
+        drop(p);
+        assert!(!open.over_budget());
     }
 }

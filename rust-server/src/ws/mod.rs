@@ -33,7 +33,7 @@ use std::time::Instant;
 
 use axum::Router;
 use futures_util::future::join_all;
-use tokio::sync::{mpsc, oneshot, OwnedMutexGuard};
+use tokio::sync::{mpsc, oneshot, OwnedMutexGuard, Semaphore};
 
 use crate::config::Config;
 use crate::db::Db;
@@ -76,10 +76,12 @@ pub(crate) struct ActorSpawn {
 /// Starts a document actor (`spawn_doc_actor` in production).
 pub(crate) type SpawnActor = Arc<dyn Fn(ActorSpawn) + Send + Sync>;
 
-/// A live document: its mailbox and generation (§2.1 `DocEntry`).
+/// A live document: its mailbox and generation (§2.1 `DocEntry`), and the semaphore of its
+/// frames in flight (`doc_inflight_bytes`, D-071.1).
 struct DocEntry {
     tx: mpsc::UnboundedSender<DocCmd>,
     gen: u64,
+    inflight: Arc<Semaphore>,
     project_id: String,
     file_path: String,
 }
@@ -109,6 +111,21 @@ pub struct Collab {
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// What a socket gets from `Collab::open`: the document's mailbox and its in-flight semaphore
+/// with that semaphore's number of permits (D-071.1).
+pub(crate) struct DocHandle {
+    pub tx: mpsc::UnboundedSender<DocCmd>,
+    pub inflight: Arc<Semaphore>,
+    pub inflight_cap: u64,
+}
+
+/// D-073: the one path of a file: the `/`-separated segments of `p` without empty and `.`
+/// ones. `..` segments are kept, so the path-safety checks still refuse them. Rust-only (Node
+/// keys raw paths): "./main.typ", "main.typ/" and "main.typ" are one document.
+pub(crate) fn canonical_path(p: &str) -> String {
+    p.split('/').filter(|seg| !seg.is_empty() && *seg != ".").collect::<Vec<_>>().join("/")
 }
 
 /// `getDocKey`.
@@ -253,9 +270,9 @@ impl Collab {
         let limits = Limits::from_config(&deps.config);
         let inner = Inner {
             budgets: Budgets::new(&limits),
-            ledger: MemoryLedger::new(limits.memory_budget_bytes),
+            ledger: MemoryLedger::with_inflight(limits.memory_budget_bytes, limits.process_inflight_bytes),
             saved_seqs: Arc::new(Mutex::new(SavedSeqs::new(limits.saved_seq_docs))),
-            presence: Presence::new(),
+            presence: Presence::with_limit(limits.sync_buffer_bytes),
             registry: Mutex::new(HashMap::new()),
             resets: Mutex::new(HashMap::new()),
             compactions: Mutex::new(HashMap::new()),
@@ -282,6 +299,11 @@ impl Collab {
 
     pub(crate) fn presence(&self) -> &Presence {
         &self.inner.presence
+    }
+
+    /// The process's memory ledger (it owns the process's in-flight semaphore, D-071.2).
+    pub(crate) fn ledger(&self) -> &MemoryLedger {
+        &self.inner.ledger
     }
 
     /// A new socket id, unique in this process.
@@ -345,19 +367,27 @@ impl Collab {
 
     /// The live entry for `key`, or a new actor (generation + 1). An entry whose mailbox is
     /// closed, or of generation `skip` (it answered `Gone`), is replaced.
-    fn entry_for(&self, key: &str, project_id: &str, file_path: &str, skip: Option<u64>) -> (mpsc::UnboundedSender<DocCmd>, u64) {
-        let (tx, rx, gen) = {
+    fn entry_for(&self, key: &str, project_id: &str, file_path: &str, skip: Option<u64>) -> (DocHandle, u64) {
+        let cap = self.inner.limits.doc_inflight_bytes.min(Semaphore::MAX_PERMITS as u64);
+        let handle = |tx: &mpsc::UnboundedSender<DocCmd>, inflight: &Arc<Semaphore>| DocHandle {
+            tx: tx.clone(),
+            inflight: inflight.clone(),
+            inflight_cap: cap,
+        };
+        let (doc, rx, gen) = {
             let mut registry = lock(&self.inner.registry);
             if let Some(e) = registry.get(key) {
                 if !e.tx.is_closed() && Some(e.gen) != skip {
-                    return (e.tx.clone(), e.gen);
+                    return (handle(&e.tx, &e.inflight), e.gen);
                 }
             }
             let gen = self.inner.next_gen.fetch_add(1, Ordering::Relaxed) + 1;
             let (tx, rx) = mpsc::unbounded_channel();
-            let entry = DocEntry { tx: tx.clone(), gen, project_id: project_id.to_owned(), file_path: file_path.to_owned() };
+            let inflight = Arc::new(Semaphore::new(cap as usize));
+            let doc = handle(&tx, &inflight);
+            let entry = DocEntry { tx, gen, inflight, project_id: project_id.to_owned(), file_path: file_path.to_owned() };
             registry.insert(key.to_owned(), entry);
-            (tx, rx, gen)
+            (doc, rx, gen)
         };
         // Outside the registry lock: the actor may call back into Collab.
         (self.inner.spawn)(ActorSpawn {
@@ -368,26 +398,29 @@ impl Collab {
             gen,
             rx,
         });
-        (tx, gen)
+        (doc, gen)
     }
 
     /// `openDoc` (§2.2 Open): O1, then Attach to the live document or a new actor; a `Gone`
     /// answer (the actor is unloading) spawns a new one, once. On success the actor has queued
-    /// the socket's sync (O4); the returned mailbox takes its frames and its Detach.
-    pub(crate) async fn open(
-        &self,
-        project_id: &str,
-        file_path: &str,
-        conn: ConnInit,
-    ) -> Result<mpsc::UnboundedSender<DocCmd>, (u16, &'static str)> {
+    /// the socket's sync (O4); the returned mailbox takes its frames and its Detach. A `Refused`
+    /// answer (the file could not be read) is 1008 CANNOT_OPEN, with no retry (M3). The path is
+    /// canonical first (D-073).
+    pub(crate) async fn open(&self, project_id: &str, file_path: &str, conn: ConnInit) -> Result<DocHandle, (u16, &'static str)> {
+        let file_path = canonical_path(file_path);
+        let file_path = file_path.as_str();
         let missing = self.open_refusal(project_id, file_path).await?;
         let key = doc_key(project_id, file_path);
         let mut gone = None;
         for _ in 0..2 {
-            let (tx, gen) = self.entry_for(&key, project_id, file_path, gone);
+            let (doc, gen) = self.entry_for(&key, project_id, file_path, gone);
             let (reply, answer) = oneshot::channel();
-            if tx.send(DocCmd::Attach { conn: dup(&conn), missing, reply }).is_ok() && answer.await == Ok(AttachReply::Attached) {
-                return Ok(tx);
+            if doc.tx.send(DocCmd::Attach { conn: dup(&conn), missing, reply }).is_ok() {
+                match answer.await {
+                    Ok(AttachReply::Attached) => return Ok(doc),
+                    Ok(AttachReply::Refused) => return Err((CLOSE_POLICY, CANNOT_OPEN)),
+                    Ok(AttachReply::Gone) | Err(_) => {}
+                }
             }
             self.remove_entry(&key, gen);
             gone = Some(gen);
@@ -439,14 +472,18 @@ impl Collab {
 
     /// Save the dirty documents of `path` (a file, or everything under `path + "/"`; the whole
     /// project when `None`) under the caller's project guard (§2.6).
+    /// The path is made canonical first (D-073), which also serves the HTTP callers.
     pub async fn flush_locked(&self, _guard: &OwnedMutexGuard<()>, project_id: &str, path: Option<&str>) {
-        let txs = self.matching(Some(project_id), path, false);
+        let path = path.map(canonical_path);
+        let txs = self.matching(Some(project_id), path.as_deref(), false);
         Collab::ask_all(txs, |reply| DocCmd::Flush { lock_held: true, reply }).await;
     }
 
     /// The document's text if it is open and dirty, else `None` (read the disk) (§2.6).
+    /// The path is made canonical first (D-073), which also serves the HTTP callers.
     pub async fn live_text(&self, project_id: &str, file_path: &str) -> Option<String> {
-        let tx = lock(&self.inner.registry).get(&doc_key(project_id, file_path)).map(|e| e.tx.clone())?;
+        let key = doc_key(project_id, &canonical_path(file_path));
+        let tx = lock(&self.inner.registry).get(&key).map(|e| e.tx.clone())?;
         let (reply, answer) = oneshot::channel();
         tx.send(DocCmd::LiveText { reply }).ok()?;
         answer.await.ok().flatten()
@@ -455,8 +492,10 @@ impl Collab {
     /// Drop the documents of `path` (file or directory; the whole project when `None`) without
     /// saving; their sockets get 1008 "This file was deleted" (§2.6). They leave the registry
     /// first, so a socket opened meanwhile gets a new document.
+    /// The path is made canonical first (D-073), which also serves the HTTP callers.
     pub async fn discard(&self, project_id: &str, path: Option<&str>) {
-        let txs = self.matching(Some(project_id), path, true);
+        let path = path.map(canonical_path);
+        let txs = self.matching(Some(project_id), path.as_deref(), true);
         Collab::ask_all(txs, |reply| DocCmd::Discard { reply }).await;
     }
 }
@@ -480,5 +519,23 @@ mod tests {
         assert!(!at_or_under("a.typ", Some("a.typ/x")));
         assert!(!at_or_under("a/b.typ", Some("a/b")));
         assert_eq!(doc_key("p", "a/b.typ"), "p:a/b.typ");
+    }
+
+    #[test]
+    fn canonical_path_drops_empty_and_dot_segments_only() {
+        for (p, want) in [
+            ("main.typ", "main.typ"),
+            ("./main.typ", "main.typ"),
+            ("main.typ/", "main.typ"),
+            ("a//b.typ", "a/b.typ"),
+            ("/a/./b/.", "a/b"),
+            ("a/../b", "a/../b"),
+            ("../x", "../x"),
+            (".hidden/..x", ".hidden/..x"),
+            (".", ""),
+            ("", ""),
+        ] {
+            assert_eq!(canonical_path(p), want, "{p}");
+        }
     }
 }

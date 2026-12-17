@@ -472,7 +472,8 @@ async fn the_writer_counts_queued_bytes_and_the_send_rule_closes_1013() {
     let gate = Arc::new(Gate::default());
     gate.set_closed(true);
     let sink = FakeSocket { inbound, sent: sent_tx, gate: gate.clone() };
-    let writer = tokio::spawn(write_loop(sink, rx, queued.clone()));
+    // SWARM-PATCH(RF-02): write_loop takes the close timeout and its close watch (D-075).
+    let writer = tokio::spawn(write_loop(sink, rx, queued.clone(), Duration::from_secs(30), tokio::sync::watch::channel(None).0));
     let limit = 10u64;
     assert!(send_checked(&out, &queued, "0123456789".into(), limit));
     assert!(send_checked(&out, &queued, "x".into(), limit));
