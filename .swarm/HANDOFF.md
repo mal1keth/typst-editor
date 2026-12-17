@@ -83,7 +83,7 @@ worktree is checked out.
 - **WS-13, calibration (C1-C7), ws-limits.md:** branch `swarm/R-WS-13-a1`. It was told to assume a 4× slower machine (CI and the VPS).
 - **CI-1, the slow-reader 1013 on Linux** (CI failures #2 and #3 at de46ae1; Linux's large socket buffers): branch `swarm/R-CI-1-a1`.
 - **CI-2, restore vs typing ordering** (CI failure #1, wrong text on Linux): branch `swarm/R-CI-2-a1`.
-- CI-1 and CI-2 need a Linux CI run to validate: send a commit to the coordinating session for a throwaway CI branch.
+- CI-1 and CI-2 are validated on Linux by sending fast-forward candidate commits on `feat/rust-server` to the coordinating session. It pushes them to PR #12 (ci.yml runs only on pull_request and on pushes to main) and reports the Linux parity job (~7 min). Don't set up a local VM.
 
 If a worker is gone (its session ended), see what its branch holds. Commit any WIP in its worktree, then start a
 fresh worker on that branch. Never resume a worker by message (FIELD_GUIDE).
