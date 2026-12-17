@@ -392,7 +392,7 @@ async fn attach_gives_sync_then_presence_and_conn_details() {
     assert!(a.text().await.contains(r#""displayName":"Anonymous""#));
     let log = w.log();
     assert!(log[0].starts_with("attach 1 proj1:main.typ conn=1 missing=false perm=Owner id=user:owner seq=owner:tab-0001 owner=sid:tab-0001"), "{log:?}");
-    assert!(log[1].starts_with("attach 2 proj1:ro.typ conn=2 missing=false perm=Read id=user:owner seq="), "{log:?}");
+    assert!(log[1].starts_with("attach 2 proj1:ro.typ conn=2 missing=false perm=Read id=links:owner seq="), "{log:?}");
     // A second socket on the same file joins the same actor.
     let mut b = w.open("main.typ", V2, Some("writer")).await;
     assert_eq!(b.text().await, r#"{"type":"sync","gen":1}"#);

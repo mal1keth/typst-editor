@@ -26,10 +26,10 @@ pub mod types;
 pub mod validate;
 pub mod worker;
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use axum::Router;
 use futures_util::future::join_all;
@@ -194,9 +194,10 @@ impl doc::DocRegistry for ActorRegistry {
         }
     }
 
-    /// §3.4's memory relief: `Unload` flushes and unloads that actor (its `Shutdown`; it has no
-    /// socket to close); `DropMirror` posts a `QuietTimer`, on which that actor drops its idle
-    /// mirror; `RefuseGrowth` is the frame path's `refuses_growth`.
+    /// §3.4's memory relief: `Unload` and `DropMirror` both post a `QuietTimer` (never a
+    /// `Shutdown`): the actor decides on it (M2, `relieve_self`): it unloads only when it has no
+    /// socket (a Gc ending: saved, released, no close), else it drops its idle mirror;
+    /// `RefuseGrowth` is the frame path's `refuses_growth`.
     fn relieve(&self) {
         use self::ceilings::Relief;
         let Some(inner) = self.0.upgrade() else { return };
@@ -211,13 +212,7 @@ impl doc::DocRegistry for ActorRegistry {
         let tx_of = |gen: u64| registry.values().find(|e| e.gen == gen).map(|e| e.tx.clone());
         for step in plan {
             match step {
-                Relief::Unload(gen) => {
-                    if let Some(tx) = tx_of(gen) {
-                        let (reply, _) = oneshot::channel();
-                        let _ = tx.send(DocCmd::Shutdown { reply });
-                    }
-                }
-                Relief::DropMirror(gen) => {
+                Relief::Unload(gen) | Relief::DropMirror(gen) => {
                     if let Some(tx) = tx_of(gen) {
                         let _ = tx.send(DocCmd::QuietTimer);
                     }
@@ -456,12 +451,57 @@ impl Collab {
     }
 
     /// Shutdown (§2.7, D-025): every document saves if dirty, closes its sockets 1001 and
-    /// unloads; then the apply workers are stopped.
+    /// unloads; the apply workers are stopped concurrently (I6), so a save never waits for them
+    /// and a proof in flight answers Busy. Documents unanswered after 1.5 s are logged.
     pub async fn flush_all(&self) {
-        Collab::ask_all(self.matching(None, None, false), |reply| DocCmd::Shutdown { reply }).await;
-        if let Some(pool) = &self.inner.deps.pool {
-            pool.shutdown().await;
-        }
+        self.flush_all_report(Duration::from_millis(1500)).await;
+    }
+
+    /// `flush_all`, returning (and logging at ERROR) the keys of the documents that had not
+    /// answered after `log_after`; it then keeps waiting for them.
+    pub(crate) async fn flush_all_report(&self, log_after: Duration) -> Vec<String> {
+        let targets: Vec<(String, mpsc::UnboundedSender<DocCmd>)> =
+            lock(&self.inner.registry).iter().map(|(k, e)| (k.clone(), e.tx.clone())).collect();
+        let pending: Arc<Mutex<BTreeSet<String>>> = Arc::default();
+        let answers: Vec<_> = targets
+            .into_iter()
+            .filter_map(|(key, tx)| {
+                let (reply, answer) = oneshot::channel();
+                tx.send(DocCmd::Shutdown { reply }).ok()?;
+                lock(&pending).insert(key.clone());
+                let pending = pending.clone();
+                Some(async move {
+                    let _ = answer.await;
+                    lock(&pending).remove(&key);
+                })
+            })
+            .collect();
+        let pool = self.inner.deps.pool.clone();
+        let mut work = Box::pin(async move {
+            let stop = async {
+                if let Some(pool) = &pool {
+                    pool.shutdown().await;
+                }
+            };
+            tokio::join!(join_all(answers), stop);
+        });
+        let unanswered = tokio::select! {
+            _ = &mut work => return Vec::new(),
+            _ = tokio::time::sleep(log_after) => lock(&pending).iter().cloned().collect::<Vec<_>>(),
+        };
+        tracing::error!(
+            "Yjs shutdown: {} document(s) had not saved after {} ms, still waiting: {unanswered:?}",
+            unanswered.len(),
+            log_after.as_millis()
+        );
+        work.await;
+        unanswered
+    }
+
+    /// Closes the sockets of `project_id` whose permission the share link `link_id` raised
+    /// (1013 "Access changed; reconnect", D-079); returns how many. Rust-only.
+    pub fn revoke_link(&self, project_id: &str, link_id: &str) -> usize {
+        self.inner.presence.revoke_link(project_id, link_id)
     }
 
     /// Save the project's dirty documents; the caller holds no project guard (L6, §2.6).

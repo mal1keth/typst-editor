@@ -28,11 +28,12 @@ use axum::response::Response;
 use futures_util::{Sink, SinkExt, Stream, StreamExt};
 use tokio::sync::{mpsc, watch, Semaphore};
 use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
 
 use super::authorize::{authorize_ws, WsAuth};
 use super::budget::BudgetRefusal;
 use super::protocol::{
-    CLOSE_GOING_AWAY, CLOSE_INTERNAL, CLOSE_POLICY, CLOSE_TOO_BIG, CLOSE_TRY_AGAIN, MESSAGE_TOO_BIG, OUT_OF_DATE,
+    ACCESS_CHANGED, CLOSE_GOING_AWAY, CLOSE_INTERNAL, CLOSE_POLICY, CLOSE_TOO_BIG, CLOSE_TRY_AGAIN, MESSAGE_TOO_BIG, OUT_OF_DATE,
     SEND_BUFFER_FULL, SERVER_ERROR, SHUTTING_DOWN, SLOW_DOWN, UNAUTHORIZED,
 };
 use super::sessions::session_keys;
@@ -163,6 +164,8 @@ struct Conn {
     /// The in-flight semaphores a frame takes permits from, in this order: the socket's
     /// (`socket_inflight_bytes`), the document's, the process's (the ledger's).
     inflight: [Inflight; 3],
+    /// Cancelled when the share link that raised this socket's permission is revoked (D-079).
+    revoke: CancellationToken,
 }
 
 /// After the route's checks: the shutdown close (§2.7), the connect budget for writers
@@ -198,11 +201,12 @@ async fn connect(
         owner_sid,
     };
     let doc = collab.open(&a.project_id, &a.file_path, init).await?;
-    collab.presence().join(&a.project_id, id, a.auth.user, out.clone(), queued.clone());
+    let revoke = CancellationToken::new();
+    collab.presence().join(&a.project_id, id, a.auth.user, out.clone(), queued.clone(), a.auth.link_id, revoke.clone());
     let socket_cap = collab.limits().socket_inflight_bytes.min(Semaphore::MAX_PERMITS as u64);
     let socket = (Arc::new(Semaphore::new(socket_cap as usize)), socket_cap);
     let inflight = [socket, (doc.inflight, doc.inflight_cap), collab.ledger().inflight()];
-    Ok(Conn { id, project_id: a.project_id, permission: a.auth.permission, doc: doc.tx, inflight })
+    Ok(Conn { id, project_id: a.project_id, permission: a.auth.permission, doc: doc.tx, inflight, revoke })
 }
 
 /// D-071.1: permits for a frame of `len` bytes from each semaphore in order, `min(len, cap)`
@@ -328,7 +332,7 @@ impl Closing {
 /// frames are read as UTF-8, as `String(event.data)` does) with its in-flight permits, which
 /// are taken before the next read (D-071.1); read-only sockets' frames are dropped (C1: not
 /// observable). A message over the limit is closed 1009 (ys:800-807, and the transport's
-/// capacity error); shutdown closes 1001; an actor that is gone (its mailbox closed or a send
+/// capacity error); shutdown closes 1001; a revoked share link closes 1013 ACCESS_CHANGED (D-079); an actor that is gone (its mailbox closed or a send
 /// failed) closes 1011 SERVER_ERROR (D-072: an actor ending normally queued its own close
 /// first, and the writer ends at the first close). Nothing is forwarded after any close, and
 /// the reader returns at the writer's close deadline (D-075) unless the peer ends first.
@@ -360,6 +364,10 @@ where
             }
             _ = conn.doc.closed(), if !c.stopped => {
                 close(&mut c, CLOSE_INTERNAL, SERVER_ERROR);
+                continue;
+            }
+            _ = conn.revoke.cancelled(), if !c.stopped => {
+                close(&mut c, CLOSE_TRY_AGAIN, ACCESS_CHANGED);
                 continue;
             }
             changed = close_at.changed(), if c.watching => {
@@ -401,6 +409,10 @@ where
                 }
                 _ = conn.doc.closed() => {
                     close(&mut c, CLOSE_INTERNAL, SERVER_ERROR);
+                    break None;
+                }
+                _ = conn.revoke.cancelled() => {
+                    close(&mut c, CLOSE_TRY_AGAIN, ACCESS_CHANGED);
                     break None;
                 }
                 changed = close_at.changed(), if c.watching => {
