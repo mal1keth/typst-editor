@@ -793,3 +793,7 @@ the server may use (`std::thread::available_parallelism`, the same source as `YJ
 ≥ 1, D-022 rules) so the VPS can tighten it. Shedding then starts at about 70% of the machine's CPU, which is
 what Phase C intended for its one thread. WS-14 checks that shedding begins before saturation (D-069.2).
 WS-13b's `validate::admit_timed` addition (timing the scan inside admit) is accepted.
+**D-070 addendum (coordinating session):** the VPS is shared with other services (a Signal bot, the MCP connector,
+agent tmux jobs). So the cut-over doc recommends setting `YJS_PROCESS_BUDGET_CORES=2` explicitly on the 4-core
+VPS, rather than relying on detection. WS-14's sustained-attack test reports honest latency at budget cores 2
+and 4, so the value can be picked from numbers.
