@@ -1,3 +1,5 @@
+import { isolateHistory, toggleComment } from "@codemirror/commands";
+import { Transaction } from "@codemirror/state";
 import type { EditorView } from "@codemirror/view";
 import { isRefusal } from "./formatResult";
 import type { FormatFn } from "./formatCommands";
@@ -20,4 +22,20 @@ export function applyFormatDetailed(
   if (isRefusal(res)) return { status: "refused", reason: res.reason };
   view.dispatch(res);
   return { status: "applied" };
+}
+
+/** The comment button / Mod-/: toggleComment with its transaction isolated, so it is its own undo step. */
+export function toggleCommentIsolated(view: EditorView): boolean {
+  return toggleComment({
+    state: view.state,
+    dispatch: (tr) =>
+      view.dispatch({
+        changes: tr.changes,
+        selection: tr.selection,
+        effects: tr.effects,
+        userEvent: tr.annotation(Transaction.userEvent),
+        annotations: isolateHistory.of("full"),
+        scrollIntoView: tr.scrollIntoView,
+      }),
+  });
 }
