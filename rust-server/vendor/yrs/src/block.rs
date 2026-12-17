@@ -1815,14 +1815,21 @@ pub(crate) fn split_str(
 /// A char takes at least as many UTF-8 bytes as UTF-16 units, and exactly as many only when it is
 /// ASCII. So when the byte length equals `utf16_len`, every char is ASCII and the UTF-16 offset
 /// is the byte offset.
+///
+/// The result is identical when `utf16_len` is right. Given a wrong length (an item whose clocks
+/// do not match its content, which upstream's Bytes-offset `Branch::insert_at` path can produce)
+/// it still returns a cut of `str` and never panics.
 pub(crate) fn split_str_utf16(
     str: &str,
     offset: usize,
     utf16_len: usize,
 ) -> (Cow<'_, str>, Cow<'_, str>) {
-    if str.len() == utf16_len {
-        // all ASCII: the offset is a byte position (past the end means the end)
-        let (left, right) = str.split_at(offset.min(str.len()));
+    let cut = offset.min(str.len());
+    if str.len() == utf16_len && str.is_char_boundary(cut) {
+        // all ASCII: the offset is a byte position (past the end means the end). The boundary
+        // check only matters when `utf16_len` is wrong: then `cut` may fall inside a char, and
+        // we fall through to the walks below instead of panicking in `split_at`.
+        let (left, right) = str.split_at(cut);
         return (Cow::Borrowed(left), Cow::Borrowed(right));
     }
     if offset > utf16_len || offset <= utf16_len - offset {
@@ -2769,6 +2776,37 @@ mod test {
                     ),
                     "{s:?} at {off}"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn split_str_utf16_never_panics_on_wrong_len() {
+        use std::borrow::Cow;
+        const ALPHABET: [char; 4] = ['a', 'é', '女', '😀'];
+        let mut strings = vec![String::new()];
+        let mut level = vec![String::new()];
+        for _ in 0..4 {
+            let mut next = Vec::new();
+            for s in &level {
+                for c in ALPHABET {
+                    let mut t = s.clone();
+                    t.push(c);
+                    next.push(t);
+                }
+            }
+            strings.extend(next.iter().cloned());
+            level = next;
+        }
+        assert_eq!(strings.len(), 341);
+        for s in &strings {
+            for len in 0..=s.len() + 2 {
+                for off in 0..=s.len() + 2 {
+                    let (l, r) = split_str_utf16(s, off, len);
+                    if let (Cow::Borrowed(l), Cow::Borrowed(r)) = (&l, &r) {
+                        assert_eq!(format!("{l}{r}"), *s, "{s:?} len {len} at {off}");
+                    }
+                }
             }
         }
     }
