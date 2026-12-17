@@ -660,3 +660,18 @@ WS-08 (about 2,000 lines) is split along the plan's own seam (§5.2 WS-08: "if s
 
 `types.rs` (`Out`, `ConnInit`, `DocCmd`, `WsUser`) is the binding seam. Neither 08a nor 08b changes it; a
 leaf that needs a change returns blocked.
+
+## D-062: WS-04's pool choices, where the plan was silent (accepted)
+1. A job deadline that expires before PHASE (Busy) kills the process. It is accounted like Phase C's single
+   timeout: the other mirrors are Missing and charged to the job's identity, and the killer's document is
+   quarantined.
+2. A worker that dies or breaks the protocol counts as killed (Phase C's `lost` path).
+3. Shutdown is final: apply returns Busy, load returns Failed, and nothing respawns.
+4. A LOAD that won't decode maps to Failed; an APPLY for a document the worker doesn't hold maps to Missing.
+5. Only an APPLIED report over `large_structs` from a small slot moves the mirror to LARGE; on load, the load
+   hint decides.
+6. The idle-drop sweeper is a lazy tokio task. Dropping mirrors under memory pressure is the actor's job
+   (WS-11).
+7. A small slot is chosen by fewest mirrors, instead of Phase C's lineage hash.
+
+Note for the actor: count structs on main after the transaction commits, because yrs merges on commit.

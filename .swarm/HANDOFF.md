@@ -67,7 +67,7 @@ Send the SHA to the coordinating session.
 ## In flight (workers launched from the integration branch)
 Check with `git branch --list 'swarm/R-WS-*'` and `git worktree list`. A `+` in the branch list means a
 worktree is checked out.
-- **WS-04, the apply process pool** (killable mirror process, D-048): branch `swarm/R-WS-04-a1`.
+- **WS-08b, the document actor** (D-061): branch `swarm/R-WS-08b-a1`. WS-04 is merged (D-062).
 - **WS-15, Phase C's builders in `apps/server/scripts/crdt-bench/shapes.ts`:** branch `swarm/R-WS-15-a1`.
 - **WS-08a, the socket layer** (route, authorize, presence, Collab API; D-061): branch `swarm/R-WS-08a-a1`.
 
@@ -75,7 +75,7 @@ If a worker is gone (its session ended), see what its branch holds. Commit any W
 fresh worker on that branch. Never resume a worker by message (FIELD_GUIDE).
 
 ## Next, in order
-1. **WS-08b, the document actor.** Its brief is ready (`.swarm/briefs/WS-08b.md`). Start it once WS-04 is merged.
+1. **WS-08b, the document actor:** running (see "In flight").
 2. **WS-08c, integration** (write the brief from D-061). Mount `/ws/yjs/...`, wire 08a to 08b, and get
    `cd tests/parity && PARITY_TARGET=rust pnpm exec vitest run test/ws/` green, plus `shutdown.test.ts`.
 3. **Wave B3**, briefs to write from plan §5.2 and §8.1 with `mkbrief.py`:
