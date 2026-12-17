@@ -27,7 +27,10 @@
   (not `src/block.rs`), so each patch applies on its own to the pristine crate. It adds:
   - `yrs::inspect`: a read-only `Inspect` trait on every `ReadTxn` with `client_len`,
     `find_index` (the block holding a clock), `block_at` (`BlockInfo{clock, len, utf8_len,
-    deleted, string}`) and `total_blocks`, for the WebSocket cost estimator. Nothing is mutated.
+    deleted, string, gc, origin, right_origin, right}`), `total_blocks` and `root_start` (the first
+    item of a named root type; C1, added by a second commit "WS-01b: yrs inspect: gc, origin,
+    right_origin, right, root_start", whose diff is appended to the patch file), for the
+    WebSocket cost estimator. Nothing is mutated.
   - `TransactionMut::clear_pending`: drops `store.pending` and `store.pending_ds`, so an update
     that refers to missing data leaves nothing behind.
   Tests are in `src/inspect.rs`. Apply both in order with `git apply yrs-split-smaller-side.patch`

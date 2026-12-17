@@ -6,7 +6,7 @@
 
 use crate::block::{Block, ItemContent};
 use crate::block_store::ClientBlockList;
-use crate::{ClientID, ReadTxn};
+use crate::{ClientID, ReadTxn, ID};
 
 /// Client `c`'s block list. A value outside the 53-bit client range names no client.
 fn client_list<T: ReadTxn>(txn: &T, c: u64) -> Option<&ClientBlockList> {
@@ -29,6 +29,19 @@ pub struct BlockInfo {
     pub deleted: bool,
     /// The block is an item whose content is a string (`ItemContent::String`).
     pub string: bool,
+    /// The block is a GC block (`Block::GC`); `deleted` stays true.
+    pub gc: bool,
+    /// The item's origin id; `None` for a GC block or an item without one.
+    pub origin: Option<(u64, u32)>,
+    /// The item's right-origin id; `None` for a GC block or an item without one.
+    pub right_origin: Option<(u64, u32)>,
+    /// The id of `Item::right`, the item's current right neighbour; `None` for a GC block or
+    /// when it has none.
+    pub right: Option<(u64, u32)>,
+}
+
+fn id_pair(id: &ID) -> (u64, u32) {
+    (id.client.get(), id.clock)
 }
 
 /// Read-only block-store queries, available on every read transaction.
@@ -42,6 +55,9 @@ pub trait Inspect {
     fn block_at(&self, c: u64, i: usize) -> Option<BlockInfo>;
     /// The number of blocks of every client together.
     fn total_blocks(&self) -> u64;
+    /// The id of the first item of the root type `name`, or `None` when the type is unknown or
+    /// empty.
+    fn root_start(&self, name: &str) -> Option<(u64, u32)>;
 }
 
 impl<T: ReadTxn> Inspect for T {
@@ -74,6 +90,14 @@ impl<T: ReadTxn> Inspect for T {
     fn block_at(&self, c: u64, i: usize) -> Option<BlockInfo> {
         let list = client_list(self, c)?;
         let block = list.get(i)?.as_ref();
+        let (origin, right_origin, right) = match block {
+            Block::Item(item) => (
+                item.origin.as_ref().map(id_pair),
+                item.right_origin.as_ref().map(id_pair),
+                item.right.as_deref().map(|r| id_pair(r.id())),
+            ),
+            _ => (None, None, None),
+        };
         let (string, utf8_len) = match block {
             Block::Item(item) => match &item.content {
                 ItemContent::String(s) => (true, s.as_str().len() as u32),
@@ -87,11 +111,20 @@ impl<T: ReadTxn> Inspect for T {
             utf8_len,
             deleted: block.is_deleted(),
             string,
+            gc: matches!(block, Block::GC(_)),
+            origin,
+            right_origin,
+            right,
         })
     }
 
     fn total_blocks(&self) -> u64 {
         self.store().blocks.iter().map(|(_, list)| list.len() as u64).sum()
+    }
+
+    fn root_start(&self, name: &str) -> Option<(u64, u32)> {
+        let branch = self.store().types.get(name)?;
+        branch.start.as_deref().map(|item| id_pair(item.id()))
     }
 }
 
@@ -139,13 +172,33 @@ mod test {
         assert_eq!(txn.total_blocks(), 3);
         assert_eq!(
             txn.block_at(7, 0),
-            Some(BlockInfo { clock: 0, len: 2, utf8_len: 3, deleted: false, string: true })
+            Some(BlockInfo {
+                clock: 0,
+                len: 2,
+                utf8_len: 3,
+                deleted: false,
+                string: true,
+                gc: false,
+                origin: None,
+                right_origin: None,
+                right: Some((7, 2)),
+            })
         );
         let mid = txn.block_at(7, 1).unwrap();
         assert_eq!((mid.clock, mid.len, mid.deleted), (2, 3, true));
         assert_eq!(
             txn.block_at(7, 2),
-            Some(BlockInfo { clock: 5, len: 6, utf8_len: 6, deleted: false, string: true })
+            Some(BlockInfo {
+                clock: 5,
+                len: 6,
+                utf8_len: 6,
+                deleted: false,
+                string: true,
+                gc: false,
+                origin: Some((7, 4)),
+                right_origin: None,
+                right: None,
+            })
         );
         assert_eq!(txn.block_at(7, 3), None);
         let expect = [0, 0, 1, 1, 1, 2, 2, 2, 2, 2, 2];
@@ -245,5 +298,70 @@ mod test {
         txn.clear_pending();
         assert_eq!(text.get_string(&txn), "keep");
         assert_eq!(txn.total_blocks(), 1);
+    }
+
+    #[test]
+    fn origins_right_and_root_start() {
+        let d = doc(6);
+        let text = d.get_or_insert_text("content");
+        assert_eq!(d.transact().root_start("content"), None);
+        assert_eq!(d.transact().root_start("nope"), None);
+        text.insert(&mut d.transact_mut(), 0, "ac");
+        text.insert(&mut d.transact_mut(), 1, "b"); // between a and c: origin a, right-origin c
+        let txn = d.transact();
+        // Blocks: [a (0..1)] [c (1..2)] [b (2..3)]; text order a b c.
+        assert_eq!(txn.client_len(6), 3);
+        let a = txn.block_at(6, 0).unwrap();
+        let c = txn.block_at(6, 1).unwrap();
+        let b = txn.block_at(6, 2).unwrap();
+        assert_eq!((a.origin, a.right_origin, a.right), (None, None, Some((6, 2))));
+        assert_eq!((c.origin, c.right_origin, c.right), (Some((6, 0)), None, None));
+        assert_eq!((b.origin, b.right_origin, b.right), (Some((6, 0)), Some((6, 1)), Some((6, 1))));
+        assert!(!a.gc && !b.gc && !c.gc);
+        assert_eq!(txn.root_start("content"), Some((6, 0)));
+        assert_eq!(txn.root_start("other"), None);
+    }
+
+    #[test]
+    fn root_start_follows_a_leading_insert() {
+        let d = doc(2);
+        let text = d.get_or_insert_text("content");
+        text.insert(&mut d.transact_mut(), 0, "b");
+        text.insert(&mut d.transact_mut(), 0, "a");
+        assert_eq!(d.transact().root_start("content"), Some((2, 1)));
+    }
+
+    #[test]
+    fn gc_block_reports_gc_and_no_ids() {
+        // One GC struct: client 5, clock 0, length 3, empty delete set.
+        let update = [1u8, 1, 5, 0, 0, 3, 0];
+        let d = doc(1);
+        d.transact_mut().apply_update(Update::decode_v1(&update).unwrap()).unwrap();
+        let txn = d.transact();
+        assert_eq!(txn.client_len(5), 1);
+        assert_eq!(
+            txn.block_at(5, 0),
+            Some(BlockInfo {
+                clock: 0,
+                len: 3,
+                utf8_len: 0,
+                deleted: true,
+                string: false,
+                gc: true,
+                origin: None,
+                right_origin: None,
+                right: None,
+            })
+        );
+    }
+
+    #[test]
+    fn non_gc_deleted_block_is_not_gc() {
+        let d = doc(8);
+        let text = d.get_or_insert_text("content");
+        text.insert(&mut d.transact_mut(), 0, "xyz");
+        text.remove_range(&mut d.transact_mut(), 0, 3);
+        let info = d.transact().block_at(8, 0).unwrap();
+        assert!(info.deleted && !info.gc);
     }
 }

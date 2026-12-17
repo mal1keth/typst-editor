@@ -10,7 +10,7 @@ repository at that commit.
 `src/block.rs` only. When a string block is split, only the smaller side is copied and the larger side
 keeps its buffer. This makes many ascending cuts of one block linear instead of quadratic. The patch
 also adds tests. On the same date `../yrs-inspect.patch` changed `src/lib.rs` and `src/transaction.rs`
-and added `src/inspect.rs`: a read-only `inspect` module (block counts, lengths and string sizes per
+and added `src/inspect.rs`: a read-only `inspect` module (block counts, lengths, string sizes, GC flag, origins, right neighbour and root start per
 client) and `TransactionMut::clear_pending`, with tests. Everything else is unchanged from the
 published crate. `../README.md` describes how
 to verify that and how to drop the copy once upstream ships an equivalent fix.
