@@ -627,7 +627,7 @@ export const PreviewPanel = memo(function PreviewPanel({
       <div
         ref={scrollRef}
         tabIndex={0}
-        className="h-full w-full overflow-auto bg-well focus-visible:outline-offset-[-2px]"
+        className="h-full w-full overflow-auto rounded-card bg-well focus-visible:outline-offset-[-2px]"
         onPointerDown={onPageClick ? (e) => { downRef.current = { x: e.clientX, y: e.clientY, pointerType: e.pointerType }; } : undefined}
         onClick={onPageClick ? (e) => {
           const down = downRef.current;
@@ -670,7 +670,7 @@ export const PreviewPanel = memo(function PreviewPanel({
                     overflow: "hidden",
                     // The page stays white in both modes, edged by a 1 px hairline.
                     backgroundColor: "#ffffff",
-                    boxShadow: "0 0 0 1px var(--hairline)",
+                    boxShadow: "var(--shadow-page, 0 0 0 1px var(--hairline))",
                     "--pt": `${PIXEL_PER_PT * scale}px`,
                   } as React.CSSProperties}
                 />

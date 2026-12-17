@@ -2,6 +2,7 @@ import { memo, type MouseEvent } from "react";
 import { useAuthStore } from "@/stores/authStore";
 import { Button } from "@/components/ui/Button";
 import { SegmentedControl } from "@/components/ui/SegmentedControl";
+import { PaletteSwitch } from "@/components/ui/PaletteSwitch";
 import { ThemeSwitch } from "@/components/ui/ThemeSwitch";
 import { cx } from "@/components/ui/cx";
 import { ErrorsButton } from "./ErrorsButton";
@@ -246,7 +247,9 @@ export const Toolbar = memo(function Toolbar({
               </div>
               <div className="px-3 pt-1 pb-1">
                 <p aria-hidden="true" className="mb-1.5 text-[13px] font-medium text-ink">Theme</p>
-                <ThemeSwitch />
+                <PaletteSwitch />
+                <p aria-hidden="true" className="mt-3 mb-1.5 text-[13px] font-medium text-ink">Mode</p>
+                <ThemeSwitch label="Mode" />
               </div>
             </div>
           )}

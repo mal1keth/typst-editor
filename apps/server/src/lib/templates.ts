@@ -14,7 +14,7 @@ import {
 } from "./storage.js";
 import { registerTemplateProject, scheduleThumbnail } from "./thumbnails.js";
 
-export const TEMPLATE_CATEGORIES = ["accounting", "legal", "internal"] as const;
+export const TEMPLATE_CATEGORIES = ["accounting", "legal", "internal", "personal"] as const;
 export type TemplateCategory = (typeof TEMPLATE_CATEGORIES)[number];
 
 /** The contents of `templates/<slug>/template.json`. */

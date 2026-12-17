@@ -20,5 +20,7 @@ bench/results/
 
 # vitest cache
 tests/parity/.vitest/
+# main ignores .swarm/; this swarm integration branch tracks its bookkeeping there on purpose
+# (feat/rust-server, the PR branch, keeps the ignore).
 
 wasm/dist/

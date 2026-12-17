@@ -1,0 +1,8 @@
+{
+  "name": "Certificate",
+  "category": "personal",
+  "description": "A formal landscape certificate with a navy frame, gold borders and a seal.",
+  "order": 2,
+  "updated": "2026-12",
+  "fonts": ["Libertinus Serif", "Noto Sans"]
+}

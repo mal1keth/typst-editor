@@ -1,13 +1,15 @@
 /*
- * Paper design tokens.
+ * Paper and Slate design tokens.
  *
  * Every colour, radius and easing value in the app comes from here. The hex
  * values are the token table in
  * docs/superpowers/specs/2026-12-03-templates-and-paper-redesign-design.md
  * ("Design: the Paper visual system"); change them there first.
  *
- * Mode is chosen only by `data-theme` ("light" | "dark"). The inline script in
- * index.html and lib/theme.ts resolve the "system" choice to one of the two,
+ * Mode is chosen only by `data-theme` ("light" | "dark"). Palette is chosen by
+ * `data-palette` ("paper" default | "slate"); a missing attribute means Paper.
+ * Both are set before paint by the inline script in index.html and by
+ * lib/theme.ts, which also resolve the "system" mode choice to one of the two,
  * so nothing here reads prefers-color-scheme. Light is also the fallback when
  * no attribute is set. `[data-theme]` works on any element, so a subtree can
  * be forced into the other mode (used by the dev-only /__ui page).
@@ -47,6 +49,9 @@
      never branch on the theme. */
   --shadow-raised: 0 1px 2px rgb(31 27 22 / 0.08), 0 8px 24px -6px rgb(31 27 22 / 0.14);
   --raised-edge: transparent;
+
+  /* Page (the paper sheet in the preview): ring, contact shadow, soft drop. */
+  --shadow-page: 0 0 0 1px var(--hairline), 0 1px 2px rgb(31 27 22 / 0.05), 0 8px 20px -8px rgb(31 27 22 / 0.16);
 }
 
 [data-theme="dark"] {
@@ -77,6 +82,72 @@
 
   --shadow-raised: none;
   --raised-edge: var(--hairline);
+
+  --shadow-page: 0 0 0 1px var(--hairline), 0 1px 2px rgb(0 0 0 / 0.25), 0 8px 20px -8px rgb(0 0 0 / 0.45);
+}
+
+[data-palette="slate"][data-theme="light"],
+[data-palette="slate"] [data-theme="light"] {
+  color-scheme: light;
+
+  --ground: #eef0f3;
+  --surface: #ffffff;
+  --raised: #ffffff;
+  --well: #dfe3e8;
+  --ink: #1a1e24;
+  --on-ink: #ffffff;
+  --muted: #49515b;
+  --subtle: #59616c;
+  --hairline: rgb(26 30 36 / 0.12); /* ink #1a1e24 at 12% */
+  --control: #7c848e;
+  --accent: #076874;
+  --danger: #b3241f;
+  --success: #1b6c36;
+  --warning: #845500;
+  --selection: #cde9ef;
+  --diff-add: #e0f2e4;
+  --diff-remove: #fbe6e4;
+
+  --syntax-keyword: #a92963;
+  --syntax-string: var(--success);
+  --syntax-comment: var(--subtle);
+  --syntax-fn: #335ab4;
+
+  --shadow-raised: 0 1px 2px rgb(26 30 36 / 0.06), 0 8px 24px -6px rgb(26 30 36 / 0.16);
+  --raised-edge: rgb(26 30 36 / 0.10);
+  --shadow-page: 0 0 0 1px var(--hairline), 0 1px 2px rgb(26 30 36 / 0.05), 0 8px 20px -8px rgb(26 30 36 / 0.18);
+}
+
+[data-palette="slate"][data-theme="dark"],
+[data-palette="slate"] [data-theme="dark"] {
+  color-scheme: dark;
+
+  --ground: #14181d;
+  --surface: #1b2025;
+  --raised: #272c32;
+  --well: #22272d;
+  --ink: #e4e8ed;
+  --on-ink: #14181d;
+  --muted: #a9b2be;
+  --subtle: #959fac;
+  --hairline: rgb(228 232 237 / 0.14); /* ink #e4e8ed at 14% */
+  --control: #6b7480;
+  --accent: #5ecad8;
+  --danger: #f58c7f;
+  --success: #86d29b;
+  --warning: #e9b860;
+  --selection: #224349;
+  --diff-add: #193220;
+  --diff-remove: #3f2221;
+
+  --syntax-keyword: #f193b7;
+  --syntax-string: var(--success);
+  --syntax-comment: var(--subtle);
+  --syntax-fn: #8eb1f1;
+
+  --shadow-raised: none;
+  --raised-edge: var(--hairline);
+  --shadow-page: 0 0 0 1px var(--hairline), 0 1px 2px rgb(0 0 0 / 0.25), 0 8px 20px -8px rgb(0 0 0 / 0.45);
 }
 
 /* Mode-independent tokens. */

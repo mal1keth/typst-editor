@@ -1,0 +1,8 @@
+{
+  "name": "Cafe menu",
+  "category": "personal",
+  "description": "A warm one-page coffee house menu with a striped awning, prices and veg markers.",
+  "order": 5,
+  "updated": "2026-12",
+  "fonts": ["Libertinus Serif", "Noto Sans"]
+}
