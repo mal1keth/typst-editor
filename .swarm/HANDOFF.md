@@ -69,6 +69,7 @@ Send the SHA to the coordinating session.
   - WS-08b: the document actor (`doc::start`, `DocRegistry`);
   - HD-1: the history-diff CPU bound (D-057/D-063);
   - WS-10: the budgets core (unit tests; socket tests after WS-08c);
+  - WS-11: the mirror/kills/ceilings core (actor wiring = WS-11b, spec in `.swarm/specs/WS-11b.md`);
   - WS-09: the validation/ownership/cost core. D-064: deleteSplits is accepted with the patched yrs; that unit test goes into WS-09's socket follow-up.
 
 ## In flight (workers launched from the integration branch)
@@ -76,7 +77,6 @@ Check with `git branch --list 'swarm/R-WS-*'` and `git worktree list`. A `+` in 
 worktree is checked out.
 - **WS-08c, integration:** branch `swarm/R-WS-08c-a1`. It wires 08a to 08b, mounts `/ws/yjs`, and must get the 226 WS parity tests green on Rust.
 - **WS-12, live text, delete-drops-doc, log redaction, push flush order:** branch `swarm/R-WS-12-a1`. live-text.test.ts runs on Node now and on Rust after WS-08c.
-- **WS-11, the mirror/kills/ceilings core:** branch `swarm/R-WS-11-a1`. It has unit tests only and doesn't edit doc.rs (WS-08c owns it).
 
 If a worker is gone (its session ended), see what its branch holds. Commit any WIP in its worktree, then start a
 fresh worker on that branch. Never resume a worker by message (FIELD_GUIDE).
@@ -87,7 +87,7 @@ fresh worker on that branch. Never resume a worker by message (FIELD_GUIDE).
 3. **Wave B3**, briefs to write from plan §5.2 and §8.1 with `mkbrief.py`:
    - WS-09's socket tests (validation.test.ts, Rust-only), plus D-064's deleteSplits-accepted unit test;
    - WS-10's socket tests, after its core lands (budget.test.ts);
-   - WS-11's socket tests (apply-process.test.ts) and any actor changes it reports;
+   - WS-11b: wire mirror and ceilings into the actor, plus apply-process.test.ts (`.swarm/specs/WS-11b.md`);
    - WS-12's Rust run of live-text.test.ts, after WS-08c.
 4. **WS-13**, calibration: recalibrate every limit for yrs and write `rust-server/docs/ws-limits.md`.
 5. **WS-14**, acceptance: attack, latency and memory tests, docs, the cut-over doc and the parity inventory.
