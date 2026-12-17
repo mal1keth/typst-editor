@@ -20,6 +20,10 @@ const MAX_SAFE: f64 = 9_007_199_254_740_991.0;
 pub struct Scanned {
     pub structs: Vec<StructHead>,
     pub ds: Vec<(u64, u32, u32)>,
+    /// Each struct's byte span in the frame, and the sections: what `reduce` needs (D-117.3:
+    /// built once, by the scan).
+    spans: Vec<(usize, usize)>,
+    sections: Vec<Section>,
 }
 
 /// One struct of a scanned frame: its place in the clock space, its origins, whether it is
@@ -41,6 +45,8 @@ pub enum ScanError {
     Malformed,
     /// 1008 "Update changes something other than the file's text".
     NonText,
+    /// The scan held more structs or delete ranges than its caps (D-108.3): refused as too costly.
+    TooLarge,
 }
 
 use ScanError::{Malformed, NonText};
@@ -90,12 +96,20 @@ impl<'a> Reader<'a> {
 }
 
 /// One struct section of the frame: `count` structs from `first` in `Walk::structs`.
+#[derive(Debug, Clone)]
 struct Section { client: u64, first: usize, count: usize }
 
-/// The scan with what the reducer needs besides: each struct's byte span and its section.
-struct Walk { scanned: Scanned, spans: Vec<(usize, usize)>, sections: Vec<Section> }
+#[cfg(test)]
+thread_local! {
+    /// Test hooks: walks run, and the most structs / ranges any walk held.
+    static WALKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static PEAK_STRUCTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static PEAK_RANGES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
-fn walk(frame: &[u8]) -> Result<Walk, ScanError> {
+fn walk(frame: &[u8], max_structs: usize, max_ranges: usize) -> Result<Scanned, ScanError> {
+    #[cfg(test)]
+    WALKS.with(|c| c.set(c.get() + 1));
     let mut r = Reader { b: frame, pos: 0 };
     let (mut structs, mut spans, mut sections) = (Vec::new(), Vec::new(), Vec::new());
     let (mut over_clock, mut foreign_parent) = (false, false);
@@ -146,6 +160,9 @@ fn walk(frame: &[u8]) -> Result<Walk, ScanError> {
                 let (clock, len, utf8_len) = (clock as u32, len as u32, u32::try_from(utf8_len).unwrap_or(u32::MAX));
                 structs.push(StructHead { client, clock, len, origin, right_origin, deleted, utf8_len });
                 spans.push((start, r.pos));
+                #[cfg(test)]
+                PEAK_STRUCTS.with(|c| c.set(c.get().max(structs.len())));
+                if structs.len() > max_structs { return Err(ScanError::TooLarge) }
             }
             clock = end;
         }
@@ -170,6 +187,9 @@ fn walk(frame: &[u8]) -> Result<Walk, ScanError> {
                 ds_ok = false;
             } else {
                 ds.push((client, clock as u32, len as u32));
+                #[cfg(test)]
+                PEAK_RANGES.with(|c| c.set(c.get().max(ds.len())));
+                if ds.len() > max_ranges { return Err(ScanError::TooLarge) }
             }
             *end = next;
         }
@@ -179,12 +199,18 @@ fn walk(frame: &[u8]) -> Result<Walk, ScanError> {
         (false, true) => return Err(NonText),
         _ => {}
     }
-    Ok(Walk { scanned: Scanned { structs, ds }, spans, sections })
+    Ok(Scanned { structs, ds, spans, sections })
 }
 
 /// Scan a whole v1 update (§3.1).
 pub fn scan_update_v1(frame: &[u8]) -> Result<Scanned, ScanError> {
-    walk(frame).map(|w| w.scanned)
+    walk(frame, usize::MAX, usize::MAX)
+}
+
+/// [scan_update_v1], stopping with `TooLarge` the moment it holds more than `max_structs` structs
+/// or `max_ranges` delete ranges (D-108.3). Under the caps the result is the same.
+pub fn scan_update_v1_capped(frame: &[u8], max_structs: usize, max_ranges: usize) -> Result<Scanned, ScanError> {
+    walk(frame, max_structs, max_ranges)
 }
 
 /// Decode a lib0 state vector (C4): count, then pairs, last wins, trailing bytes ignored.
@@ -277,21 +303,18 @@ fn write_var(out: &mut Vec<u8>, mut v: u64) {
 /// sliced by yrs, as Yjs does, AC:259-267); its bytes are copied. Delete ranges lose the parts
 /// the server is known to have deleted. `frame` must be the bytes `scanned` came from.
 pub fn reduce(scanned: &Scanned, frame: &[u8], sv: &HashMap<u64, u32>, known: &KnownDeletes) -> Reduced {
-    let Ok(w) = walk(frame) else {
-        debug_assert!(false, "reduce: the frame is not the scanned one");
-        return Reduced { update: vec![0, 0], empty: true, ..Reduced::default() };
-    };
-    debug_assert_eq!(w.scanned.structs.len(), scanned.structs.len());
+    debug_assert!(scanned.spans.len() == scanned.structs.len(), "reduce: not a scanned frame");
+    let w = scanned;
     let (mut kept, mut clients, mut body, mut n_sections) = (Vec::new(), Vec::<u64>::new(), Vec::new(), 0u64);
     for sec in &w.sections {
         let have = u64::from(sv.get(&sec.client).copied().unwrap_or(0));
         // Ends increase within a section, so the kept structs are a suffix of it.
         let to = sec.first + sec.count;
-        let ends_past = |i: &usize| u64::from(w.scanned.structs[*i].clock) + u64::from(w.scanned.structs[*i].len) > have;
+        let ends_past = |i: &usize| u64::from(w.structs[*i].clock) + u64::from(w.structs[*i].len) > have;
         let from = (sec.first..to).find(ends_past).unwrap_or(to);
         if from == to { continue }
         n_sections += 1;
-        for v in [(to - from) as u64, sec.client, u64::from(w.scanned.structs[from].clock)] {
+        for v in [(to - from) as u64, sec.client, u64::from(w.structs[from].clock)] {
             write_var(&mut body, v);
         }
         body.extend_from_slice(&frame[w.spans[from].0..w.spans[to - 1].1]);
@@ -489,6 +512,59 @@ mod tests {
     const M: Result<(), ScanError> = Err(Malformed);
     const N: Result<(), ScanError> = Err(NonText);
     fn res(u: &[u8]) -> Result<(), ScanError> { scan_update_v1(u).map(|_| ()) }
+
+    // D-108.3 / D-117.3.
+    /// One section of `n` deleted items (4 bytes each), then `r` delete ranges of one client.
+    fn big_frame(n: u64, r: u64) -> Vec<u8> {
+        let mut b = Bytes::default();
+        b.uint(u64::from(n > 0));
+        if n > 0 {
+            for v in [n, 7, 0] { b.uint(v) }
+            for _ in 0..n { b.u8(0x81); for v in [9, 0, 1] { b.uint(v) } }
+        }
+        b.uint(u64::from(r > 0));
+        if r > 0 {
+            for v in [8, r] { b.uint(v) }
+            for i in 0..r { for v in [2 * i, 1] { b.uint(v) } }
+        }
+        b.0
+    }
+    fn peaks() -> (usize, usize) {
+        (PEAK_STRUCTS.with(|c| c.replace(0)), PEAK_RANGES.with(|c| c.replace(0)))
+    }
+
+    #[test]
+    fn too_many_structs_stops_the_scan_at_cap_plus_one() {
+        peaks();
+        assert_eq!(scan_update_v1_capped(&big_frame(101, 0), 100, 100).unwrap_err(), ScanError::TooLarge);
+        assert_eq!(peaks(), (101, 0));
+    }
+
+    #[test]
+    fn too_many_ranges_stops_the_scan_at_cap_plus_one() {
+        peaks();
+        assert_eq!(scan_update_v1_capped(&big_frame(0, 51), 100, 50).unwrap_err(), ScanError::TooLarge);
+        assert_eq!(peaks(), (0, 51));
+    }
+
+    #[test]
+    fn a_frame_just_under_the_caps_scans_as_before() {
+        let f = big_frame(100, 50);
+        let capped = scan_update_v1_capped(&f, 100, 50).unwrap();
+        let plain = scan_update_v1(&f).unwrap();
+        assert_eq!((capped.structs.len(), capped.ds.len()), (100, 50));
+        assert_eq!((capped.structs, capped.ds), (plain.structs, plain.ds));
+    }
+
+    #[test]
+    fn scan_and_reduce_walk_the_frame_once() {
+        let f = big_frame(10, 3);
+        WALKS.with(|c| c.set(0));
+        let s = scan_update_v1(&f).unwrap();
+        let r = reduce(&s, &f, &HashMap::new(), &KnownDeletes::default());
+        assert_eq!(r.new_structs, 10);
+        assert_eq!(WALKS.with(|c| c.get()), 1);
+    }
 
     #[test]
     fn counts_structs_and_delete_ranges() {

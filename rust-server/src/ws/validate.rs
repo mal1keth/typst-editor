@@ -16,7 +16,7 @@ use std::collections::{HashMap, VecDeque};
 use super::cost;
 use super::limits::Limits;
 use super::protocol::{MALFORMED, NON_TEXT, OTHER_TAB};
-use super::scan::{reduce, scan_update_v1, KnownDeletes, ScanError};
+use super::scan::{reduce, scan_update_v1_capped, KnownDeletes, ScanError};
 
 /// Client id → owner_sid of the session that claimed it (PROPOSED D-050).
 #[derive(Debug, Clone, Default)]
@@ -105,7 +105,9 @@ pub fn admit_timed(
     l: &Limits,
 ) -> (Verdict, std::time::Duration) {
     let started = std::time::Instant::now();
-    let scanned = scan_update_v1(frame);
+    // D-108.3: the scan stops at twice the hard struct cap or twice the new-range cap.
+    let cap = |n: u64| usize::try_from(n.saturating_mul(2)).unwrap_or(usize::MAX);
+    let scanned = scan_update_v1_capped(frame, cap(l.hard_structs), cap(l.max_new_ranges));
     let scan = started.elapsed();
     (admit_scanned(txn, scanned, frame, sv, known, owners, sid, l), scan)
 }
@@ -126,6 +128,7 @@ fn admit_scanned(
         Ok(s) => s,
         Err(ScanError::Malformed) => return Verdict::Invalid(MALFORMED),
         Err(ScanError::NonText) => return Verdict::Invalid(NON_TEXT),
+        Err(ScanError::TooLarge) => return Verdict::TooCostly,
     };
     // D-049: only what the server lacks is validated, estimated and applied.
     let reduced = reduce(&scanned, frame, sv, known);
@@ -208,6 +211,29 @@ mod tests {
             Verdict::Apply { claims, .. } => claims.clone(),
             other => panic!("expected Apply, got {other:?}"),
         }
+    }
+
+    // D-108.3: a frame with more than twice the hard struct (or new-range) cap is refused whole.
+    #[test]
+    fn a_frame_past_twice_the_caps_is_too_costly() {
+        let l = limits();
+        let frame = |n: u64, r: u64| {
+            let mut b = Bytes::default();
+            b.uint(u64::from(n > 0));
+            if n > 0 {
+                for v in [n, 7, 0] { b.uint(v) }
+                for _ in 0..n { b.u8(0x81); for v in [9, 0, 1] { b.uint(v) } }
+            }
+            b.uint(u64::from(r > 0));
+            if r > 0 {
+                for v in [8, r] { b.uint(v) }
+                for i in 0..r { for v in [2 * i, 1] { b.uint(v) } }
+            }
+            b.0
+        };
+        let doc = server_doc("x");
+        assert_eq!(check(&doc, &frame(2 * l.hard_structs + 1, 0), &Owners::new()), Verdict::TooCostly);
+        assert_eq!(check(&doc, &frame(0, 2 * l.max_new_ranges + 1), &Owners::new()), Verdict::TooCostly);
     }
 
     // ts:31-64 (checkUpdate: ownership).
