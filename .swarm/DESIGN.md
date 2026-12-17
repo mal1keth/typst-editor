@@ -843,3 +843,10 @@ guard. If it gets the guard, it writes normally. If not:
 The test: a dirty document while the project guard is held by another task, then SIGTERM (or Collab::flush_all
 with shutdown). The recovery file must exist with the document's text, and the live file must be byte-for-byte
 unchanged. A second test checks that the startup scan logs it. D-074, D-078 and D-080 are approved as recorded.
+
+## D-081: The joining socket's own presence list is exempt from the send rule (from RF-02)
+The joiner's initial sync is queued unchecked (O4, as in Node), and on a large document that sync alone exceeds
+`sync_buffer_bytes`. Applying `send_checked` to the joiner's own presence list therefore closed honest sockets with
+1013 SEND_BUFFER_FULL: 6 parity rows failed, all pinned on Node, which never applies the send rule to a joiner's
+initial messages. **Decision:** the joiner's own presence list goes out unchecked, like its sync. Broadcasts to
+other members, and leave broadcasts, use `send_checked`. This is a translation of Node's behaviour.
