@@ -243,19 +243,22 @@ impl ClientBlockList {
             c - 1
         };
         let chunk = &self.chunks[c];
-        let j = chunk.partition_point(|cell| unsafe { &*cell.get() }.clock_start() <= clock);
-        if j == 0 {
-            return None;
-        }
-        let (start, end) = unsafe { &*chunk[j - 1].get() }.clock_range();
-        if start <= clock && clock <= end {
-            if c != h {
-                self.hint.store(c, Ordering::Relaxed);
+        let (mut lo, mut hi) = (0usize, chunk.len());
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            let (start, end) = unsafe { &*chunk[mid].get() }.clock_range();
+            if clock < start {
+                hi = mid;
+            } else if clock > end {
+                lo = mid + 1;
+            } else {
+                if c != h {
+                    self.hint.store(c, Ordering::Relaxed);
+                }
+                return Some(self.starts[c] + mid);
             }
-            Some(self.starts[c] + j - 1)
-        } else {
-            None
         }
+        None
     }
 
     /// Attempts to find a Block which contains given clock sequence number within current block
@@ -434,6 +437,11 @@ impl ClientBlockList {
             }
         }
 
+        // The intervals are disjoint and come in descending order, and each fix-up reads only
+        // indices `start_idx - 1` and `end_idx`, which lie below every pending removal, so
+        // deferring the removals changes no index a later fix-up reads; adjacent removals
+        // then cost one `remove_range`.
+        let mut pending: Option<(usize, usize)> = None;
         for squash_range in &squash_intervals {
             let start_idx = squash_range.range.start;
             let end_idx = squash_range.range.end;
@@ -463,8 +471,18 @@ impl ClientBlockList {
                 _ => { /* cannot squash incompatible types */ }
             }
 
-            // Finally, remove the BlockCells in bulk.
-            self.remove_range(start_idx..end_idx + 1);
+            // Finally, remove the BlockCells in bulk (deferred and coalesced).
+            match pending {
+                Some((ps, pe)) if end_idx + 1 == ps => pending = Some((start_idx, pe)),
+                Some((ps, pe)) => {
+                    self.remove_range(ps..pe + 1);
+                    pending = Some((start_idx, end_idx));
+                }
+                None => pending = Some((start_idx, end_idx)),
+            }
+        }
+        if let Some((ps, pe)) = pending {
+            self.remove_range(ps..pe + 1);
         }
     }
 
@@ -967,6 +985,40 @@ mod chunk_tests {
             Block::GC(r) => assert_eq!(r.len, 50),
             _ => panic!("expected a GC block"),
         }
+    }
+
+    #[test]
+    fn compaction_coalesces_adjacent_runs() {
+        let mut list = ClientBlockList::default();
+        let mut model: Vec<(u32, u32, bool)> = Vec::new();
+        for i in 0..300u32 {
+            let is_gc = i % 41 != 40;
+            let id = ID::new(ClientID::new(1), i);
+            if is_gc {
+                list.push(Block::GC(BlockRange::new(id, 1)));
+            } else {
+                list.push(Block::Skip(BlockRange::new(id, 1)));
+            }
+            model.push((i, 1, is_gc));
+        }
+        let len = list.len();
+        list.squash_left_range_compaction(1..=len - 1);
+        let mut expected: Vec<(u32, u32, bool)> = Vec::new();
+        for m in model {
+            match expected.last_mut() {
+                Some(last) if last.2 && m.2 => last.1 += m.1,
+                _ => expected.push(m),
+            }
+        }
+        let got: Vec<(u32, u32, bool)> = (0..list.len())
+            .map(|i| {
+                let b = &list[i];
+                let (s, e) = b.clock_range();
+                (s, e - s + 1, matches!(b, Block::GC(_)))
+            })
+            .collect();
+        assert_eq!(got, expected);
+        list.check_invariants();
     }
 
     #[test]
