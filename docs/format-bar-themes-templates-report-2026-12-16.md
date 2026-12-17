@@ -356,14 +356,39 @@ Results at `7f0715a` (same generator before and after):
   split a character (the browser can't make those). Double-clicked words: 6.7% → 3.5%.
 - Line commands: setHeading 44.8% → 40.1%, toggleList 56.8% → 16.1%; both 0% on plain prose.
 - Web: 849/849 tests in 26 files, plus 19/19 `node --test`; type-check and lint clean.
-- At `315889e` (only test code changed since): server 526/526 (one load timeout passed alone), build,
-  templates (`check.sh`, `check-web.mjs` 23 ok) and wasm (19/19, smoke OK) pass.
+- See the D-059 section below for the final checks at `9043fcf`.
 
 Still refused, with a message: words in code statements, label names, list number markers, the maths
 button on a multi-letter word, whitespace-only selections and a cursor on a blank line.
 
 Follow-ups: maths functions and wrapper extension inside a cross-block segment; an empty wrapper just
 before a footnote shows a space until text is typed.
+
+## PR #5 review minors (D-059, 2026-12-17)
+
+The independent review of PR #5 found no Critical or Important issues. Its minors are fixed on this branch,
+after merging `main` (PR #5 and PR #18):
+- **Comment button:** it did nothing, because the Typst grammar declares no comment tokens.
+  `typstLanguage()` now provides `//` and `/* */`, and the button and ⌘/ are each one undo step (S-01).
+- **Undo test:** the "capture boundary" half used `vi.setSystemTime`, which doesn't move Yjs's clock. It now
+  rewinds `lastChange`, and a new test proves the boundary separates two edits (S-01).
+- **`std.`-qualified names:** `#std.box[…]` and `#std.footnote[…]` get their own scope, and `std.X` matches the
+  block list. User wrappers such as `#let card(b) = box(…)` are a known gap, pinned by a skipped test; D-057's
+  note that inline "only refuses more" is corrected (S-02).
+- **More block built-ins:** `rotate`, `scale`, `move`, `skew`, `repeat`, `title`, `layout`, `place.flush` and
+  `polygon.regular`, each confirmed by the compiler (S-02).
+- **Speed:** bullet off with select-all over 6,000 items takes about 0.35 s (it was 1.4–2.2 s). The cost was a
+  per-line tree walk, now cached (S-02).
+- **Empty wrapper next to `*e*`:** pinned by tests for strike, underline, colour and bold; this is D-058(g),
+  typst.app's behaviour (S-03).
+- **Oracle:** the "ignored during export" exemption covers only `rect` (HTML) and `underline` (MathML), and the
+  footnote section is always compared (S-03).
+
+Checks at `9043fcf`:
+- Web: 876 tests pass (1 skipped: the known gap) in 27 files, plus 19/19 `node --test`; render fuzz 0 of
+  5,000 in every class; refusal rate 39.8% overall, 12.2% plain prose (6.8% without character-splitting
+  selections), 3.5% for double-clicked words; type-check and build pass; lint 0 errors.
+- Server: 526/526. Templates: `check.sh` and `check-web.mjs` (23) pass. Wasm: 19/19, smoke OK.
 
 ## How the work was done
 
