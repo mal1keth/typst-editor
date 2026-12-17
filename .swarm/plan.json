@@ -3510,6 +3510,119 @@
    ],
    "acceptance": "pnpm --filter @typst-editor/parity type-check && pnpm --filter @typst-editor/parity lint && cd tests/parity && PARITY_TARGET=node pnpm exec vitest run test/ws/protocol.test.ts test/ws/reconnect.test.ts",
    "spec": "See .swarm/specs/WS-07.md"
+  },
+  {
+   "id": "WS-03",
+   "title": "Protocol, v1 scanner, sessions, limits",
+   "kind": "build",
+   "tier": "opus",
+   "risk": "high",
+   "owns": [
+    "rust-server/src/ws/protocol.rs",
+    "rust-server/src/ws/scan.rs",
+    "rust-server/src/ws/sessions.rs",
+    "rust-server/src/ws/limits.rs"
+   ],
+   "reads": [
+    "rust-server/docs/ws-port-plan.md \u00a71, \u00a73.1, \u00a75.1, \u00a75.2 WS-03, \u00a78.1 WS-03, \u00a78.3, \u00a78.4 K8",
+    "rust-server/src/ws/{protocol,scan,sessions,limits,types}.rs (stubs)",
+    "rust-server/vendor/yrs/src/inspect.rs",
+    "the Node and Phase C sources \u00a78.1 names"
+   ],
+   "decisions": [
+    "D-059",
+    "D-060",
+    "D-049",
+    "D-050",
+    "D-051",
+    "D-048..D-057"
+   ],
+   "depends_on": [
+    "WS-01b"
+   ],
+   "acceptance": "bash .swarm/cargo.sh both && bash .swarm/cargo.sh clippy --all-targets -- -D warnings",
+   "spec": "See .swarm/specs/WS-03.md"
+  },
+  {
+   "id": "WS-04",
+   "title": "Apply process pool (killable mirror process)",
+   "kind": "build",
+   "tier": "opus",
+   "risk": "high",
+   "owns": [
+    "rust-server/src/ws/ipc.rs",
+    "rust-server/src/ws/pool.rs",
+    "rust-server/src/ws/worker.rs",
+    "rust-server/tests/ws_pool.rs (new)"
+   ],
+   "reads": [
+    "rust-server/docs/ws-port-plan.md \u00a72.5, \u00a75.1, \u00a75.2 WS-04, \u00a78.1 WS-04, \u00a78.2 (R1-R3), \u00a78.3 C5",
+    "rust-server/src/ws/{ipc,pool,worker,types}.rs (stubs)",
+    "rust-server/src/main.rs (--collab-worker entry)",
+    "the Phase C apply-pool sources \u00a78.1 names (logic to translate; worker_threads mechanics are redesigned per \u00a78.2)"
+   ],
+   "decisions": [
+    "D-048",
+    "D-059",
+    "D-060",
+    "D-046",
+    "D-058"
+   ],
+   "depends_on": [
+    "WS-01b"
+   ],
+   "acceptance": "bash .swarm/cargo.sh both && bash .swarm/cargo.sh clippy --all-targets -- -D warnings",
+   "spec": "See .swarm/specs/WS-04.md"
+  },
+  {
+   "id": "WS-05",
+   "title": "Persistence (save, history, eol hooks)",
+   "kind": "build",
+   "tier": "std",
+   "risk": "normal",
+   "owns": [
+    "rust-server/src/ws/persist.rs"
+   ],
+   "reads": [
+    "rust-server/docs/ws-port-plan.md \u00a72.4, \u00a75.1, \u00a75.2 WS-05, \u00a78.1 WS-05",
+    "rust-server/src/ws/{persist,types}.rs (stubs)",
+    "rust-server/src/history/ and the existing file write path (how HTTP saves files, caps and history today)",
+    "apps/server/src/ws/yjs-server.ts persistence functions \u00a78.1 names"
+   ],
+   "decisions": [
+    "D-059",
+    "D-060",
+    "D-054",
+    "D-043",
+    "D-028"
+   ],
+   "depends_on": [
+    "WS-01b"
+   ],
+   "acceptance": "bash .swarm/cargo.sh both && bash .swarm/cargo.sh clippy --all-targets -- -D warnings",
+   "spec": "See .swarm/specs/WS-05.md"
+  },
+  {
+   "id": "WS-15",
+   "title": "Phase C attack and honest builders into crdt-bench shapes",
+   "kind": "build",
+   "tier": "std",
+   "risk": "normal",
+   "owns": [
+    "apps/server/scripts/crdt-bench/shapes.ts"
+   ],
+   "reads": [
+    "rust-server/docs/ws-port-plan.md \u00a78.4 K4",
+    "apps/server/scripts/crdt-bench/shapes.ts, fixtures.ts",
+    "perf/phase-c:apps/server/scripts/measure-apply-cost.ts (MS:19-583)"
+   ],
+   "decisions": [
+    "D-059",
+    "D-060"
+   ],
+   "depends_on": [],
+   "acceptance": "cd apps/server && pnpm exec eslint scripts/crdt-bench && node --import tsx scripts/crdt-bench/fixtures.ts \"$TMPDIR/cb-ws15\" --force && rm -rf \"$TMPDIR/cb-ws15\"",
+   "spec": "See .swarm/specs/WS-15.md"
   }
  ]
 }
