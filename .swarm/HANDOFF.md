@@ -23,7 +23,7 @@ D-001 to D-061), `.swarm/FIELD_GUIDE.md` (lessons for workers), `.swarm/ledger.j
 | What | Where |
 |---|---|
 | Integration branch (swarm work, tracks `.swarm/`) | `test/feat-phase-r-rust-660236`, worktree `.claude/worktrees/feat-phase-r-rust-660236`, tip `5cdb0e3` |
-| PR branch (no `.swarm/`) | `feat/rust-server`, worktree `.claude/worktrees/rust-server-pr`. The pushed PR #12 head is `2988af3`; the local head `de46ae1` (WS live, N9, HD-1) was sent to the coordinating session for pushing. |
+| PR branch (no `.swarm/`) | `feat/rust-server`, worktree `.claude/worktrees/rust-server-pr`. The PR #12 head `de46ae1` (WS live, N9, HD-1) is **pushed**. |
 | Shared notes, progress log, test-run screenshots | `~/Library/Application Support/Claude/side-session-notes/local_e35bba42-…/` (`phase-r-progress.md`, `rust-testrun-2026-12-17/`) |
 | Brief builder | `python3 .swarm/mkbrief.py <worktree> <leaf.json>` writes the spec, the brief and the plan.json entry (see the script's docstring) |
 
