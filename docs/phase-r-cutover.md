@@ -4,16 +4,18 @@ Each step below is the owner's call, asked first. Nothing here has been done yet
 
 ## 0. Before any step: the gate
 
-- [ ] **WebSocket ported.** The Rust server does not yet serve `/ws/yjs/...`. It waits for the perf
-      plan's Phase C (binary, incremental Yjs; protocol v3) and the editor-binding fix (PR #7) to land
-      on `main`. Then the WebSocket parity tests are written against Node and Rust ports them. Until
-      then the Rust server cannot replace Node: live editing and share-link writers need the socket.
+- [ ] **WebSocket ported.** The Rust server speaks the current client protocol (v2) on
+      `/ws/yjs/...`, with its own protections: cost bounds, budgets, size and memory ceilings, and
+      a killable apply process. The WebSocket parity tests pass against Node and Rust. This is
+      wave B, `rust-server/docs/ws-port-plan.md`, decisions D-048 to D-058; it is in progress.
+      Until it lands, the Rust server cannot replace Node: two tabs overwrite each other, and
+      share-link writers' edits are not saved.
 - [ ] The branch is merged with current `main`, and CI is green on it. That covers the existing
       jobs plus three new ones: `rust` (build, test, clippy), `parity` (suite against Node, then
       Rust) and `docker-rust` (image build and volume takeover checks). The Rust image has never been
       built: Docker is not installed on the dev Mac, so CI's `docker-rust` job is its first build.
-- [ ] Parity suite green against both servers in CI (today, locally: Node 541 passed and 6 skipped;
-      Rust 547/547).
+- [ ] Parity suite green against both servers in CI (locally on 2026-12-17: Node 564 passed and 6
+      skipped; Rust 570/570, before the WebSocket tests).
 
 ## 1. Back up (VPS)
 
@@ -41,8 +43,15 @@ Each step below is the owner's call, asked first. Nothing here has been done yet
 - [ ] Manual pass in a browser: edit, save, reload, compile, share link, guest copy of a template,
       GitHub pull/push on a test repo, WebSocket editing in two tabs.
 
+- **Before switching:** measure the Rust server's RSS on Linux/glibc (the VPS image) with a large document loaded. The yrs patch (D-047) adds 8 bytes per item: about 4% more heap, and 11-16% more RSS on macOS from malloc's size classes. glibc is expected to show only the heap growth. Record the number here.
+
 ## 4. Switch
 
+- [ ] **Never two servers on one volume.** Step 2's Rust instance runs on a copy. At the switch,
+      Node stops before Rust starts on the real volume, so no document is live in both (D-058.6).
+- [ ] **Size the collaboration limits for the VPS:** `YJS_APPLY_WORKERS` (default auto, min(2,
+      cores - 1)) and `YJS_MEMORY_BUDGET_MB` (default 1024). Use the host's cores and free memory as
+      measured there.
 - [ ] Stop the Node container (Node has no SIGTERM flush: up to 5 s of socket edits are not on disk,
       and open tabs restore them on reconnect), run the Rust container
       on the real volume (the same mount path, `/app/apps/server/data`), and point Caddy at it.

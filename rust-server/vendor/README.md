@@ -22,6 +22,22 @@
   a y-crdt checkout with `git apply --directory=yrs yrs-split-smaller-side.patch`).
 - **History:** the first commit adds the crate unmodified ("vendor yrs 0.28.2 unmodified"), the
   next commit applies the patch, its tests, this README and the patch file.
+- **Second patch (D-053):** `yrs-inspect.patch`, its own commit ("WS-01: yrs inspect and
+  clear_pending"), touches `src/lib.rs`, `src/transaction.rs` and the new `src/inspect.rs` only
+  (not `src/block.rs`), so each patch applies on its own to the pristine crate. It adds:
+  - `yrs::inspect`: a read-only `Inspect` trait on every `ReadTxn` with `client_len`,
+    `find_index` (the block holding a clock), `block_at` (`BlockInfo{clock, len, utf8_len,
+    deleted, string, gc, origin, right_origin, right}`), `total_blocks` and `root_start` (the first
+    item of a named root type; C1, added by a second commit "WS-01b: yrs inspect: gc, origin,
+    right_origin, right, root_start", whose diff is appended to the patch file), for the
+    WebSocket cost estimator. Nothing is mutated.
+  - `TransactionMut::clear_pending`: drops `store.pending` and `store.pending_ds`, so an update
+    that refers to missing data leaves nothing behind.
+  Tests are in `src/inspect.rs`. Apply both in order with `git apply yrs-split-smaller-side.patch`
+  then `git apply yrs-inspect.patch` inside the pristine crate.
+- **Tests:** `cargo test --release --manifest-path rust-server/vendor/yrs/Cargo.toml --lib --
+  --skip compatibility_tests --skip edit_traces_tests` (the skipped tests read data files that
+  the crates.io package does not ship).
 
 ### Verify that the pristine commit matches crates.io
 

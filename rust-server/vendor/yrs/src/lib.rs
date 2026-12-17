@@ -635,6 +635,8 @@ pub mod error;
 mod gc;
 mod ids;
 mod input;
+/// Read-only block-store queries (local patch, D-053).
+pub mod inspect;
 pub mod iter;
 pub mod json_path;
 pub mod observer;

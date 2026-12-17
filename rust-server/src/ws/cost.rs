@@ -1,0 +1,1255 @@
+//! Cost bounds of a reduced update against main (plan §3.2). Implemented by WS-09.
+//!
+//! Translated from Phase C's `estimateApplyCost` (apply-cost.ts:243-664, D-059), on its sliced
+//! view of the update (AC:255-267: structs the document already holds dropped, a straddler's
+//! start moved to the document's clock and its origin to the clock before), reading main only
+//! through `yrs::inspect` (D-053, C1) and never mutating it:
+//! - `integration_steps` ← AC:300-566 (the origin forest, YATA's scan over doc items, the run
+//!   cache and the bounded runs), unchanged (K1);
+//! - `bytes_moved` ← AC:568-604 as D-046.1's list term (24 B per element after each split, here
+//!   also for splits at new items' origins and right origins, which no guard covers in Rust),
+//!   plus D-046.1's string term with the patched yrs formula (D-047): per block, Σ min(left,
+//!   right) over its cuts in ascending order, × min(3, ⌈utf8 / len⌉), deleted blocks 0;
+//! - `covered` ← AC:606-660;
+//! - `merge_moves` ← AC:773-900 (cleanupMergeMoves), counted per yrs drain (R4): yrs's
+//!   delete-set squash drains once per item merge (id_set.rs:475-498, block_store.rs:129-212),
+//!   its insert-set squash and GC runs once per run, as Phase C counts.
+//!   Merge-backs (AC:677-750) are dropped: yrs never merges origin-split pieces back (K1, R4);
+//!   only their split count (`splitsIn`) is kept, for the array's largest length.
+//!
+//! Phase C stops counting once a total passes its limit; `estimate_within` does the same with
+//! `Limits`, `estimate` counts everything. Every limit is a placeholder for WS-13 (R4, §3.6).
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+use yrs::inspect::{BlockInfo, Inspect};
+
+use super::limits::Limits;
+use super::scan::{Reduced, Scanned, TEXT_KEY};
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CostReport {
+    pub new_structs: u64,
+    pub new_ranges: u64,
+    pub bytes_moved: u64,
+    pub covered: u64,
+    pub integration_steps: u64,
+    pub merge_moves: u64,
+}
+
+/// Bytes one element of a client's block list moves when a split or merge shifts it
+/// (D-046.1's list term; a placeholder until WS-13 measures it, §3.6 C1).
+pub const LIST_ELEMENT_BYTES: u64 = 24;
+/// Most UTF-8 bytes per UTF-16 clock unit (D-046.1).
+pub const MAX_UTF8_PER_UNIT: u64 = 3;
+/// Scans shorter than this many doc items are not cached (AC:497).
+const SHORT_SCAN: usize = 16;
+
+/// Estimate the §3.2 terms through `yrs::inspect`, without mutating main.
+pub fn estimate(txn: &yrs::Transaction<'_>, scanned: &Scanned, reduced: &Reduced) -> CostReport {
+    run(txn, scanned, reduced, Caps::NONE).0
+}
+
+/// As `estimate`, but each term stops counting once it passes its limit in `l`, as Phase C's
+/// estimator does (AC:233-235): the terms after it are then 0.
+pub fn estimate_within(txn: &yrs::Transaction<'_>, scanned: &Scanned, reduced: &Reduced, l: &Limits) -> CostReport {
+    run(txn, scanned, reduced, Caps::of(l)).0
+}
+
+/// Whether a report passes any limit of §3.2 (costRefusal, AC:210-213).
+pub fn over(r: &CostReport, l: &Limits) -> bool {
+    r.new_structs > l.max_new_structs
+        || r.new_ranges > l.max_new_ranges
+        || r.integration_steps > l.max_integration_steps
+        || r.bytes_moved > l.max_bytes_moved
+        || r.covered > l.max_covered
+        || r.merge_moves > l.max_merge_moves
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Caps {
+    steps: u64,
+    bytes: u64,
+    covered: u64,
+    merges: u64,
+}
+
+impl Caps {
+    const NONE: Caps = Caps { steps: u64::MAX, bytes: u64::MAX, covered: u64::MAX, merges: u64::MAX };
+    fn of(l: &Limits) -> Caps {
+        Caps { steps: l.max_integration_steps, bytes: l.max_bytes_moved, covered: l.max_covered, merges: l.max_merge_moves }
+    }
+}
+
+/// The two parts of `bytes_moved`, for tests.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Moved {
+    list: u64,
+    string: u64,
+}
+
+type Id = (u64, u32);
+
+/// An update item Yjs (and yrs) will integrate, sliced (AC:255-267).
+#[derive(Debug, Clone, Copy)]
+struct Item {
+    client: u64,
+    clock: u32,
+    len: u32,
+    /// `max(clock, state)`.
+    start: u32,
+    origin: Option<Id>,
+    right_origin: Option<Id>,
+    /// ContentDeleted.
+    deleted: bool,
+    utf8_len: u32,
+    /// The scanned item has neither origin: its parent is the text root.
+    rooted: bool,
+}
+
+impl Item {
+    fn end(&self) -> u32 {
+        self.clock + self.len
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum At {
+    Doc,
+    Missing,
+    Own(usize),
+}
+
+/// A doc block: its client, index in the client's block list, and what `inspect` says.
+#[derive(Debug, Clone, Copy)]
+struct DocBlock {
+    client: u64,
+    index: usize,
+    info: BlockInfo,
+}
+
+struct Est<'a, T: Inspect> {
+    txn: &'a T,
+    items: Vec<Item>,
+    /// Per client, its items sorted by start.
+    by_client: BTreeMap<u64, Vec<usize>>,
+}
+
+impl<T: Inspect> Est<'_, T> {
+    /// The document's clock for `c` (`Y.getState`).
+    fn state(&self, c: u64) -> u32 {
+        let n = self.txn.client_len(c);
+        if n == 0 {
+            return 0;
+        }
+        self.txn.block_at(c, n - 1).map_or(0, |b| b.clock + b.len)
+    }
+
+    fn in_doc(&self, id: Id) -> bool {
+        id.1 < self.state(id.0)
+    }
+
+    /// The update item holding `id`, the document, or neither (AC:281-297).
+    fn resolve(&self, id: Id) -> At {
+        if self.in_doc(id) {
+            return At::Doc;
+        }
+        let Some(list) = self.by_client.get(&id.0) else { return At::Missing };
+        let (mut lo, mut hi) = (0usize, list.len());
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let i = list[mid];
+            if id.1 < self.items[i].start {
+                hi = mid;
+            } else if id.1 >= self.items[i].end() {
+                lo = mid + 1;
+            } else {
+                return At::Own(i);
+            }
+        }
+        At::Missing
+    }
+
+    fn doc_block(&self, id: Id) -> Option<DocBlock> {
+        let index = self.txn.find_index(id.0, id.1)?;
+        Some(DocBlock { client: id.0, index, info: self.txn.block_at(id.0, index)? })
+    }
+
+    fn block(&self, client: u64, index: usize) -> Option<DocBlock> {
+        Some(DocBlock { client, index, info: self.txn.block_at(client, index)? })
+    }
+}
+
+fn run<T: Inspect>(txn: &T, scanned: &Scanned, reduced: &Reduced, caps: Caps) -> (CostReport, Moved) {
+    let mut report = CostReport {
+        new_structs: u64::from(reduced.new_structs),
+        new_ranges: reduced.new_ds.len() as u64,
+        ..CostReport::default()
+    };
+    let mut moved = Moved::default();
+    let mut est = Est { txn, items: Vec::new(), by_client: BTreeMap::new() };
+
+    // Update items that will integrate, with the part already in the doc cut off.
+    for &k in &reduced.kept {
+        let s = scanned.structs[k];
+        let state = est.state(s.client);
+        if s.clock + s.len <= state {
+            continue;
+        }
+        est.items.push(Item {
+            client: s.client,
+            clock: s.clock,
+            len: s.len,
+            start: s.clock.max(state),
+            origin: if s.clock < state { Some((s.client, state - 1)) } else { s.origin },
+            right_origin: s.right_origin,
+            deleted: s.deleted,
+            utf8_len: s.utf8_len,
+            rooted: s.origin.is_none() && s.right_origin.is_none(),
+        });
+    }
+    for (i, it) in est.items.iter().enumerate() {
+        est.by_client.entry(it.client).or_default().push(i);
+    }
+    for list in est.by_client.values_mut() {
+        let items = &est.items;
+        list.sort_by_key(|&i| items[i].start);
+    }
+
+    // The delete set of the reduced update, per client, in its order.
+    let mut ds: BTreeMap<u64, Vec<(u32, u32)>> = BTreeMap::new();
+    for &(c, clock, len) in &reduced.new_ds {
+        ds.entry(c).or_default().push((clock, len));
+    }
+
+    // Origins and right origins inside each client's doc items (mergeBackMoves' splitsIn,
+    // AC:697-712; the merge-backs themselves are dropped, R4).
+    let mut splits_in: HashMap<u64, u64> = HashMap::new();
+    for it in &est.items {
+        for id in [it.origin, it.right_origin].into_iter().flatten() {
+            if est.in_doc(id) {
+                *splits_in.entry(id.0).or_default() += 1;
+            }
+        }
+    }
+
+    report.integration_steps = integration_steps(&est, caps.steps);
+    if report.integration_steps > caps.steps {
+        return (report, moved);
+    }
+    moved = bytes_moved(&est, &ds, caps.bytes);
+    report.bytes_moved = moved.list.saturating_add(moved.string);
+    if report.bytes_moved > caps.bytes {
+        return (report, moved);
+    }
+    report.covered = covered(&est, &ds, caps.covered);
+    if report.covered > caps.covered {
+        return (report, moved);
+    }
+    report.merge_moves = merge_moves(&est, &ds, &splits_in, caps.merges);
+    (report, moved)
+}
+
+/// AC:300-566: items visited by YATA scans, one per integrated item plus the items each scan
+/// may cross. Stops once past `max`.
+fn integration_steps<T: Inspect>(est: &Est<'_, T>, max: u64) -> u64 {
+    let items = &est.items;
+    let n = items.len();
+    const NONE: usize = usize::MAX;
+
+    // Origin forest: nodes 0..n are update items, nodes n.. are anchors (an origin inside a
+    // doc item, or the start of the text).
+    let mut parent = vec![NONE; n];
+    let mut skip = vec![false; n];
+    let mut anchor_key: HashMap<Id, usize> = HashMap::new();
+    let mut anchor_id: Vec<Option<Id>> = Vec::new();
+    let mut start_anchor = NONE;
+    let mut anchor_of = |id: Option<Id>, anchor_id: &mut Vec<Option<Id>>| -> usize {
+        match id {
+            None => {
+                if start_anchor == NONE {
+                    anchor_id.push(None);
+                    start_anchor = n + anchor_id.len() - 1;
+                }
+                start_anchor
+            }
+            Some(id) => *anchor_key.entry(id).or_insert_with(|| {
+                anchor_id.push(Some(id));
+                n + anchor_id.len() - 1
+            }),
+        }
+    };
+    for i in 0..n {
+        let o = items[i].origin;
+        if let Some(ro) = items[i].right_origin {
+            if est.resolve(ro) == At::Missing {
+                skip[i] = true;
+            }
+        }
+        let Some(oid) = o else {
+            parent[i] = anchor_of(None, &mut anchor_id);
+            continue;
+        };
+        match est.resolve(oid) {
+            At::Missing => skip[i] = true,
+            At::Doc => parent[i] = anchor_of(o, &mut anchor_id),
+            At::Own(r) => parent[i] = r,
+        }
+    }
+    let start_anchor = start_anchor;
+    let nodes = n + anchor_id.len();
+
+    // Subtree sizes, leaves first (no recursion: chains can be very long).
+    let mut size = vec![0u64; nodes];
+    let mut pending = vec![0u32; nodes];
+    for i in 0..n {
+        size[i] = 1;
+        if parent[i] != NONE {
+            pending[parent[i]] += 1;
+        }
+    }
+    let mut ready: Vec<usize> = (0..n).filter(|&i| pending[i] == 0).collect();
+    while let Some(v) = ready.pop() {
+        let p = if v < n { parent[v] } else { NONE };
+        if p == NONE {
+            continue;
+        }
+        size[p] += size[v];
+        pending[p] -= 1;
+        if pending[p] == 0 && p < n {
+            ready.push(p);
+        }
+    }
+
+    // Per doc item: its anchors sorted by clock with prefix sums of the update items a scan
+    // crosses there (the subtree, plus the split piece it makes).
+    let mut sorted: Vec<usize> = (n..nodes).filter(|&a| a != start_anchor).collect();
+    sorted.sort_by_key(|&a| anchor_id[a - n]);
+    let mut anchor_item: Vec<Option<(u64, usize)>> = vec![None; anchor_id.len()];
+    for &a in &sorted {
+        let id = anchor_id[a - n].expect("only the start anchor has no id");
+        anchor_item[a - n] = est.txn.find_index(id.0, id.1).map(|ix| (id.0, ix));
+    }
+    let mut sorted_clock = Vec::with_capacity(sorted.len());
+    let mut prefix = vec![0u64; sorted.len() + 1];
+    let mut anchors_in: HashMap<(u64, usize), (usize, usize)> = HashMap::new();
+    for (k, &a) in sorted.iter().enumerate() {
+        sorted_clock.push(anchor_id[a - n].map_or(0, |id| id.1));
+        prefix[k + 1] = prefix[k] + size[a] + 1;
+        if let Some(item) = anchor_item[a - n] {
+            anchors_in.entry(item).and_modify(|r| r.1 = k + 1).or_insert((k, k + 1));
+        }
+    }
+    let lower_bound = |mut from: usize, mut to: usize, v: i64| {
+        while from < to {
+            let m = from + (to - from) / 2;
+            if i64::from(sorted_clock[m]) < v {
+                from = m + 1;
+            } else {
+                to = m;
+            }
+        }
+        from
+    };
+    // Weight of the anchors inside `item` with lo <= clock <= hi.
+    let anchor_weight = |item: (u64, usize), lo: i64, hi: i64| -> u64 {
+        let Some(&(from, to)) = anchors_in.get(&item) else { return 0 };
+        if hi < lo {
+            return 0;
+        }
+        prefix[lower_bound(from, to, hi + 1)] - prefix[lower_bound(from, to, lo)]
+    };
+
+    // Whether an origin-less item lands in the text root (typeOf, AC:418-455). Every parent the
+    // scan admits is the "content" root, so only a broken chain finds none.
+    let root_start = est.txn.root_start(TEXT_KEY);
+    let mut type_memo: Vec<Option<bool>> = vec![None; n];
+    let mut type_of = |i0: usize| -> bool {
+        let mut path = Vec::new();
+        let mut i = i0;
+        let mut found = false;
+        for _ in 0..=n {
+            if let Some(m) = type_memo[i] {
+                found = m;
+                break;
+            }
+            path.push(i);
+            if items[i].rooted {
+                found = true;
+                break;
+            }
+            let Some(rf) = items[i].origin.or(items[i].right_origin) else { break };
+            match est.resolve(rf) {
+                At::Doc => {
+                    found = true;
+                    break;
+                }
+                At::Missing => break,
+                At::Own(r) => i = r,
+            }
+        }
+        for v in path {
+            type_memo[v] = Some(found);
+        }
+        found
+    };
+
+    // YATA's scan over doc items for an item whose origin is a doc item or none (AC:460-516).
+    // The scan's length, or None when it takes more than `max_iter` doc items.
+    let walk = |i: usize, max_iter: Option<usize>, budget: u64, in_text: bool| -> Option<u64> {
+        let it = &items[i];
+        let (o, ro, client) = (it.origin, it.right_origin, it.client);
+        let mut partial_from: Option<u32> = None;
+        let first: Option<DocBlock> = match o {
+            None => {
+                if in_text {
+                    root_start.and_then(|id| est.doc_block(id))
+                } else {
+                    None
+                }
+            }
+            Some(o) => {
+                let (hc, hi) = anchor_item[parent[i] - n]?;
+                let holder = est.block(hc, hi)?;
+                if o.1 < holder.info.clock + holder.info.len - 1 {
+                    partial_from = Some(o.1 + 1);
+                    Some(holder)
+                } else if holder.info.gc {
+                    None
+                } else {
+                    holder.info.right.and_then(|r| est.doc_block(r))
+                }
+            }
+        };
+        let first_key = first.map(|b| (b.client, b.index));
+        // Whether `b` holds the right origin (if that is a doc item).
+        let holds_right =
+            |b: &DocBlock| ro.is_some_and(|r| r.0 == b.client && r.1 >= b.info.clock && r.1 < b.info.clock + b.info.len);
+        let mut visited: HashSet<(u64, usize)> = HashSet::new();
+        let mut prev: Option<DocBlock> = None;
+        let was_visited = |id: Id, prev: &Option<DocBlock>, visited: &HashSet<(u64, usize)>| -> bool {
+            let Some(p) = prev else { return false };
+            if id.0 == p.client && id.1 >= p.info.clock && id.1 < p.info.clock + p.info.len {
+                return true;
+            }
+            !visited.is_empty() && est.txn.find_index(id.0, id.1).is_some_and(|ix| visited.contains(&(id.0, ix)))
+        };
+        let mut run = 0u64;
+        let mut cur = first;
+        let mut iter = 0usize;
+        while let Some(c) = cur {
+            if c.info.gc {
+                break;
+            }
+            if Some(iter) == max_iter {
+                return None;
+            }
+            iter += 1;
+            let at_right = holds_right(&c);
+            let lo = match partial_from {
+                Some(p) if first_key == Some((c.client, c.index)) => i64::from(p),
+                _ => i64::from(c.info.clock),
+            };
+            let hi = if at_right {
+                i64::from(ro.map_or(0, |r| r.1)) - 1
+            } else {
+                i64::from(c.info.clock) + i64::from(c.info.len) - 1
+            };
+            if hi < lo {
+                break; // reached the right origin
+            }
+            run += 1;
+            // A split remainder's origin is the piece before it, here the origin.
+            if lo > i64::from(c.info.clock) || c.info.origin == o {
+                // YATA case 1: the scan ends here when the right origins agree and this
+                // item's client does not sort before the new item's.
+                if c.client >= client && ro == c.info.right_origin {
+                    break;
+                }
+            } else if c.info.origin.is_none_or(|co| !was_visited(co, &prev, &visited)) {
+                break;
+            }
+            if let Some(p) = prev {
+                visited.insert((p.client, p.index));
+            }
+            prev = Some(c);
+            run += anchor_weight((c.client, c.index), lo, hi);
+            if at_right || run > budget {
+                break;
+            }
+            cur = c.info.right.and_then(|r| est.doc_block(r));
+        }
+        Some(run)
+    };
+
+    let mut steps = 0u64;
+    let mut run_cache: HashMap<(u64, Option<Id>, Option<Id>), u64> = HashMap::new();
+    let mut run_of: Vec<Option<u64>> = vec![None; n];
+    let mut in_chain = vec![false; n];
+    for i in 0..n {
+        if skip[i] {
+            continue;
+        }
+        let p = parent[i];
+        let others = size[p].saturating_sub(u64::from(p < n)).saturating_sub(size[i]);
+        let o = items[i].origin;
+        let run = if o.is_none_or(|o| est.resolve(o) == At::Doc) {
+            // An item whose right origin is the first ID of an update item U with the same
+            // origin stops at U: its run is bounded by U's (AC:525-553).
+            let mut chain = Vec::new();
+            let mut j = i;
+            let run = loop {
+                if let Some(r) = run_of[j] {
+                    break r;
+                }
+                let ro = items[j].right_origin;
+                if let Some(At::Own(u)) = ro.map(|ro| est.resolve(ro)) {
+                    if u != j && !in_chain[u] && Some(items[u].start) == ro.map(|r| r.1) && items[u].origin == items[j].origin {
+                        in_chain[j] = true;
+                        chain.push(j);
+                        j = u;
+                        continue;
+                    }
+                }
+                // docRun (AC:517-523): short scans uncached, long ones per client and origins.
+                let budget = max.saturating_sub(steps);
+                let in_text = items[j].origin.is_some() || type_of(j);
+                let r = match walk(j, Some(SHORT_SCAN), budget, in_text) {
+                    Some(r) => r,
+                    None => {
+                        let key = (items[j].client, items[j].origin, items[j].right_origin);
+                        match run_cache.get(&key) {
+                            Some(&r) => r,
+                            None => {
+                                let r = walk(j, None, budget, in_text).unwrap_or(0);
+                                run_cache.insert(key, r);
+                                r
+                            }
+                        }
+                    }
+                };
+                run_of[j] = Some(r);
+                break r;
+            };
+            for k in chain {
+                in_chain[k] = false;
+                run_of[k] = Some(run);
+            }
+            run
+        } else {
+            0
+        };
+        steps = steps.saturating_add(1 + others + run);
+        if steps > max {
+            return steps;
+        }
+    }
+    steps
+}
+
+/// A block a cut may fall in: a doc block (client, index) or an update item.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Holder {
+    Doc(u64, usize),
+    Own(usize),
+}
+
+/// D-046.1 on AC:568-604: the list term (24 B per element after each split, the client's list
+/// taken as its doc blocks followed by the update's items) and the string term (patched yrs).
+/// Cuts: delete-range boundaries inside a live item (one per boundary, as Phase C counts), and
+/// distinct origin and right-origin points inside an item (no guard covers them in Rust).
+fn bytes_moved<T: Inspect>(est: &Est<'_, T>, ds: &BTreeMap<u64, Vec<(u32, u32)>>, max: u64) -> Moved {
+    let mut m = Moved::default();
+    let mut pos_of = vec![0usize; est.items.len()];
+    for list in est.by_client.values() {
+        for (k, &i) in list.iter().enumerate() {
+            pos_of[i] = k;
+        }
+    }
+    let own_len = |c: u64| est.by_client.get(&c).map_or(0, Vec::len);
+    // Cuts per holder, for the string term.
+    let mut cuts: HashMap<Holder, Vec<u32>> = HashMap::new();
+    // The holder of a cut at `b` of `client` and the tail after it, or None when `b` splits no
+    // item. `live` requires a live item (a delete set does not split deleted ones).
+    let split_at = |client: u64, b: u32, live: bool| -> Option<(Holder, u64)> {
+        if b == 0 {
+            return None;
+        }
+        let doc_len = est.txn.client_len(client);
+        let total = (doc_len + own_len(client)) as u64;
+        if b < est.state(client) {
+            let at = est.txn.find_index(client, b)?;
+            let s = est.txn.block_at(client, at)?;
+            (!s.gc && !(live && s.deleted) && s.clock < b).then(|| (Holder::Doc(client, at), total - 1 - at as u64))
+        } else {
+            match est.resolve((client, b)) {
+                At::Own(u) if est.items[u].start < b && !(live && est.items[u].deleted) => {
+                    Some((Holder::Own(u), total - 1 - (doc_len + pos_of[u]) as u64))
+                }
+                _ => None,
+            }
+        }
+    };
+    let over = |m: &Moved| m.list.saturating_add(m.string) > max;
+
+    // Delete-range boundaries (AC:584-603), each one.
+    for (&client, ranges) in ds {
+        for &(clock, len) in ranges {
+            for b in [clock, clock + len] {
+                if let Some((h, tail)) = split_at(client, b, true) {
+                    m.list = m.list.saturating_add(LIST_ELEMENT_BYTES * tail);
+                    cuts.entry(h).or_default().push(b);
+                    if over(&m) {
+                        return m;
+                    }
+                }
+            }
+        }
+    }
+    // Origin and right-origin points, once each.
+    let mut points: Vec<Id> = Vec::new();
+    for it in &est.items {
+        if let Some(o) = it.origin {
+            points.push((o.0, o.1 + 1));
+        }
+        if let Some(ro) = it.right_origin {
+            points.push(ro);
+        }
+    }
+    points.sort_unstable();
+    points.dedup();
+    for (client, b) in points {
+        if let Some((h, tail)) = split_at(client, b, false) {
+            m.list = m.list.saturating_add(LIST_ELEMENT_BYTES * tail);
+            cuts.entry(h).or_default().push(b);
+            if over(&m) {
+                return m;
+            }
+        }
+    }
+    // The string term: per live string block, Σ min(left, right) over its cuts, ascending.
+    for (h, mut list) in cuts {
+        let (first, end, utf8, live_string) = match h {
+            Holder::Doc(c, i) => match est.txn.block_at(c, i) {
+                Some(b) => (b.clock, b.clock + b.len, u64::from(b.utf8_len), b.string && !b.deleted),
+                None => continue,
+            },
+            Holder::Own(u) => {
+                let it = &est.items[u];
+                (it.start, it.end(), u64::from(it.utf8_len), !it.deleted)
+            }
+        };
+        if !live_string || end <= first {
+            continue;
+        }
+        let units = u64::from(end - first);
+        let per_unit = utf8.div_ceil(units.max(1)).clamp(1, MAX_UTF8_PER_UNIT);
+        list.sort_unstable();
+        list.dedup();
+        let mut piece = first;
+        let mut sum = 0u64;
+        for c in list {
+            if c <= piece || c >= end {
+                continue;
+            }
+            sum += u64::from((c - piece).min(end - c));
+            piece = c;
+        }
+        m.string = m.string.saturating_add(sum * per_unit);
+        if over(&m) {
+            return m;
+        }
+    }
+    m
+}
+
+/// AC:606-660: structs the delete ranges cover, per client by index range over the doc's
+/// structs followed by the update's own items; overlapping ranges counted once.
+fn covered<T: Inspect>(est: &Est<'_, T>, ds: &BTreeMap<u64, Vec<(u32, u32)>>, max: u64) -> u64 {
+    let mut total = 0u64;
+    let empty = Vec::new();
+    for (&client, ranges) in ds {
+        let doc_len = est.txn.client_len(client) as u64;
+        let own = est.by_client.get(&client).unwrap_or(&empty);
+        let state = est.state(client);
+        let items = &est.items;
+        // Structs (doc, then own) that start before `clock`.
+        let starting_before = |clock: u64| -> u64 {
+            let k = if clock >= u64::from(state) {
+                doc_len
+            } else {
+                let at = est.txn.find_index(client, clock as u32).unwrap_or(0);
+                let starts_before = est.txn.block_at(client, at).is_some_and(|b| u64::from(b.clock) < clock);
+                at as u64 + u64::from(starts_before)
+            };
+            k + own.partition_point(|&i| u64::from(items[i].start) < clock) as u64
+        };
+        // Structs (doc, then own) that end at or before `clock`.
+        let ending_by = |clock: u64| -> u64 {
+            let k = if clock >= u64::from(state) {
+                doc_len
+            } else {
+                est.txn.find_index(client, clock as u32).unwrap_or(0) as u64
+            };
+            k + own.partition_point(|&i| u64::from(items[i].end()) <= clock) as u64
+        };
+        let mut sorted = ranges.clone();
+        sorted.sort_by_key(|r| r.0);
+        let (mut from, mut to): (i64, i64) = (-1, -1);
+        let flush = |from: i64, to: i64, total: &mut u64| {
+            if to > from {
+                *total += starting_before(to as u64).saturating_sub(ending_by(from as u64));
+            }
+        };
+        for (clock, len) in sorted {
+            let (c, e) = (i64::from(clock), i64::from(clock) + i64::from(len));
+            if c <= to {
+                to = to.max(e);
+            } else {
+                flush(from, to, &mut total);
+                from = c;
+                to = e;
+            }
+        }
+        flush(from, to, &mut total);
+        if total > max {
+            return total;
+        }
+    }
+    total
+}
+
+/// The content of a struct for `canMerge`: other kinds never merge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    String,
+    Deleted,
+    Other,
+}
+
+/// One struct of a client's list as cleanup sees it (doc blocks, then the update's items).
+#[derive(Debug, Clone, Copy)]
+struct Slot {
+    item: bool,
+    clock: u32,
+    first: u32,
+    end: u32,
+    origin: Option<Id>,
+    right_origin: Option<Id>,
+    /// `Item::right`, for doc items only.
+    right: Option<Id>,
+    deleted: bool,
+    kind: Kind,
+}
+
+/// AC:773-900 (cleanupMergeMoves): an upper bound on the list elements moved by the merges of
+/// the transaction's cleanup, per yrs drain (R4). Merge-backs are not counted (dropped, R4).
+fn merge_moves<T: Inspect>(
+    est: &Est<'_, T>,
+    ds: &BTreeMap<u64, Vec<(u32, u32)>>,
+    splits_in: &HashMap<u64, u64>,
+    max: u64,
+) -> u64 {
+    let mut moves = 0u64;
+    let mut clients: Vec<u64> = est.by_client.keys().chain(ds.keys()).copied().collect();
+    clients.sort_unstable();
+    clients.dedup();
+    let empty_own = Vec::new();
+    let empty_ds = Vec::new();
+    for client in clients {
+        let doc_len = est.txn.client_len(client);
+        let own = est.by_client.get(&client).unwrap_or(&empty_own);
+        let total = doc_len + own.len();
+        let state = est.state(client);
+        let ranges = ds.get(&client).unwrap_or(&empty_ds);
+        // The most elements the list may hold: one more per split.
+        let cap = total as u64 + splits_in.get(&client).copied().unwrap_or(0) + 2 * ranges.len() as u64;
+        if total < 2 {
+            continue;
+        }
+
+        // The delete ranges as sorted, disjoint clock intervals.
+        let mut sorted = ranges.clone();
+        sorted.sort_by_key(|r| r.0);
+        let (mut iv_from, mut iv_to): (Vec<u64>, Vec<u64>) = (Vec::new(), Vec::new());
+        for (clock, len) in sorted {
+            let (c, e) = (u64::from(clock), u64::from(clock) + u64::from(len));
+            match iv_to.last_mut() {
+                Some(last) if c <= *last => *last = (*last).max(e),
+                _ => {
+                    iv_from.push(c);
+                    iv_to.push(e);
+                }
+            }
+        }
+        // 0: [a, b) is not deleted by the ranges, 1: wholly, 2: in part.
+        let covered = |a: u64, b: u64| -> u8 {
+            let j = iv_from.partition_point(|&f| f < b);
+            if j == 0 || iv_to[j - 1] <= a {
+                return 0;
+            }
+            if iv_from[j - 1] <= a && iv_to[j - 1] >= b {
+                1
+            } else {
+                2
+            }
+        };
+        let at = |k: usize| -> Slot {
+            if k < doc_len {
+                let b = est.txn.block_at(client, k).expect("index below the client's length");
+                Slot {
+                    item: !b.gc,
+                    clock: b.clock,
+                    first: b.clock,
+                    end: b.clock + b.len,
+                    origin: b.origin,
+                    right_origin: b.right_origin,
+                    right: b.right,
+                    deleted: b.deleted,
+                    kind: if b.deleted {
+                        Kind::Deleted
+                    } else if b.string {
+                        Kind::String
+                    } else {
+                        Kind::Other
+                    },
+                }
+            } else {
+                let it = &est.items[own[k - doc_len]];
+                Slot {
+                    item: true,
+                    clock: it.clock,
+                    first: it.start,
+                    end: it.end(),
+                    origin: it.origin,
+                    right_origin: it.right_origin,
+                    right: None,
+                    deleted: it.deleted,
+                    kind: if it.deleted { Kind::Deleted } else { Kind::String },
+                }
+            }
+        };
+        // 0: live after the apply, 1: deleted, 2: in part.
+        let deleted_after = |s: &Slot| -> u8 {
+            if s.deleted {
+                1
+            } else {
+                covered(u64::from(s.first), u64::from(s.end))
+            }
+        };
+        // Whether the structs at k - 1 and k may merge.
+        let can_merge = |k: usize| -> bool {
+            let (left, right) = (at(k - 1), at(k));
+            if !left.item || !right.item {
+                return !left.item && !right.item;
+            }
+            match right.origin {
+                Some(o) if o.0 == client && o.1 + 1 == left.end => {}
+                _ => return false,
+            }
+            if left.right_origin != right.right_origin {
+                return false;
+            }
+            if k < doc_len && left.right != Some((client, right.clock)) {
+                return false;
+            }
+            let (dl, dr) = (deleted_after(&left), deleted_after(&right));
+            if dl == 2 || dr == 2 {
+                return true;
+            }
+            if dl != dr {
+                return false;
+            }
+            dl == 1 || left.kind == right.kind
+        };
+        // Index of the struct holding `clock` (clamped to the list).
+        let index_of = |clock: u32| -> i64 {
+            if clock < state {
+                return est.txn.find_index(client, clock).map_or(0, |i| i as i64);
+            }
+            let j = own.partition_point(|&i| est.items[i].start <= clock);
+            if j == 0 {
+                doc_len as i64 - 1
+            } else {
+                (doc_len + j - 1) as i64
+            }
+        };
+
+        // Where cleanup scans: [from, to] index intervals, the delete set's ones marked (yrs
+        // drains there per item merge), and its start points.
+        let last = total as i64 - 1;
+        let mut spans: Vec<(i64, i64, bool)> = Vec::new();
+        let mut starts: Vec<i64> = Vec::new();
+        for &(clock, len) in ranges {
+            let to = last.min(index_of(clock + len - 1) + 1);
+            let from = 1.max(index_of(clock));
+            if from > to {
+                continue;
+            }
+            spans.push((from, to, true));
+            starts.push(to);
+        }
+        if !own.is_empty() {
+            spans.push((1.max(doc_len as i64), last, false));
+            starts.push(last);
+        }
+        // The delete set's spans as sorted, disjoint index intervals.
+        let mut ds_spans: Vec<(i64, i64)> = spans.iter().filter(|s| s.2).map(|s| (s.0, s.1)).collect();
+        ds_spans.sort_unstable();
+        let mut disjoint: Vec<(i64, i64)> = Vec::with_capacity(ds_spans.len());
+        for (f, t) in ds_spans {
+            match disjoint.last_mut() {
+                Some(last) if f <= last.1 => last.1 = last.1.max(t),
+                _ => disjoint.push((f, t)),
+            }
+        }
+        spans.sort_by_key(|s| s.0);
+        starts.sort_unstable();
+        let in_ds_span = |k: i64| {
+            let j = disjoint.partition_point(|s| s.0 <= k);
+            j > 0 && disjoint[j - 1].1 >= k
+        };
+        let mut si = 0usize;
+        let mut s = 0usize;
+        while s < spans.len() {
+            let from = spans[s].0;
+            let mut to = spans[s].1;
+            s += 1;
+            while s < spans.len() && spans[s].0 <= to + 1 {
+                to = to.max(spans[s].1);
+                s += 1;
+            }
+            let mut merges_here = can_merge(from as usize);
+            for k in from..=to {
+                let merges_next = k < to && can_merge(k as usize + 1);
+                while si < starts.len() && starts[si] < k {
+                    si += 1;
+                }
+                let run_end = !merges_next || (si < starts.len() && starts[si] == k);
+                // yrs's delete-set squash drains once per item merge; elsewhere once per run.
+                let per_merge = merges_here && at(k as usize).item && in_ds_span(k);
+                if merges_here && (run_end || per_merge) {
+                    moves = moves.saturating_add(cap - 1 - k as u64);
+                    if moves > max {
+                        return moves;
+                    }
+                }
+                merges_here = merges_next;
+            }
+        }
+    }
+    moves
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Config;
+    use crate::ws::scan::v1w::{
+        del_item, merge_back, merge_pairs, server_doc, siblings, str_item, two_frame, v1, ydoc, Built, Bytes, Section,
+        SERVER_CLIENT as S,
+    };
+    use crate::ws::scan::{reduce, scan_update_v1, KnownDeletes};
+    use yrs::updates::decoder::Decode;
+    use yrs::{Doc, ReadTxn, StateVector, Text, Transact, Update};
+
+    fn limits() -> Limits {
+        Limits::from_config(&Config::from_lookup(|_| None).unwrap())
+    }
+    fn sv_of(d: &Doc) -> HashMap<u64, u32> {
+        d.transact().state_vector().iter().map(|(c, k)| (c.get(), *k)).collect()
+    }
+    fn apply(d: &Doc, u: &[u8]) {
+        d.transact_mut().apply_update(Update::decode_v1(u).unwrap()).unwrap()
+    }
+    fn blocks(d: &Doc, c: u64) -> usize {
+        d.transact().client_len(c)
+    }
+    /// The doc a Built case measures against (base plus prelude), and its updates.
+    fn prepared(b: Built) -> (Doc, Vec<Vec<u8>>) {
+        b.prelude.iter().for_each(|p| apply(&b.base, p));
+        (b.base, b.updates)
+    }
+    /// Scan, reduce against `doc` and estimate `frame` within `caps`.
+    fn est_caps(doc: &Doc, frame: &[u8], caps: Caps) -> (CostReport, Moved) {
+        let scanned = scan_update_v1(frame).expect("scannable");
+        let reduced = reduce(&scanned, frame, &sv_of(doc), &KnownDeletes::default());
+        run(&doc.transact(), &scanned, &reduced, caps)
+    }
+    fn est(doc: &Doc, frame: &[u8]) -> CostReport {
+        est_caps(doc, frame, Caps::NONE).0
+    }
+    fn moved(doc: &Doc, frame: &[u8]) -> Moved {
+        est_caps(doc, frame, Caps::NONE).1
+    }
+    fn dels(client: u64, ranges: &[(u64, u64)]) -> Vec<u8> {
+        v1(&[], &[(client, ranges)])
+    }
+    /// A doc whose text is `n` structs "ab" of the server client, each typed at the front
+    /// (clocks 2k, 2k + 1; none merge).
+    fn pairs(n: usize) -> Doc {
+        let doc = server_doc("");
+        let t = doc.get_or_insert_text(TEXT_KEY);
+        for _ in 0..n {
+            t.insert(&mut doc.transact_mut(), 0, "ab");
+        }
+        doc
+    }
+
+    // MS:483-502: client 9's groups [L D] (sharing a right origin, neighbouring groups not),
+    // then a tail of live items, in frames of at most 150k items.
+    fn merge_group_frames(groups: u64, tail: u64) -> Vec<Vec<u8>> {
+        let total = 2 * groups + tail;
+        let right = move |i: u64| {
+            let k = if i < 2 * groups { i / 2 } else { groups + (i - 2 * groups) };
+            if k % 2 == 0 { Some((S, 5)) } else { None }
+        };
+        let mut frames = Vec::new();
+        let mut from = 0;
+        while from < total {
+            let n = 150_000.min(total - from);
+            let w = |b: &mut Bytes| {
+                for i in from..from + n {
+                    let o = if i == 0 { (S, 4) } else { (9, i - 1) };
+                    if i < 2 * groups && i % 2 == 1 {
+                        del_item(b, Some(o), right(i), 1);
+                    } else {
+                        str_item(b, Some(o), right(i), "a");
+                    }
+                }
+            };
+            frames.push(v1(&[(9, from, n, &w)], &[]));
+            from += 150_000;
+        }
+        frames
+    }
+
+    // MS:558-572: n unmergeable items of client 9, then one range over all of them.
+    fn wide_delete(n: u64) -> Built {
+        let w = |b: &mut Bytes| {
+            for i in 0..n {
+                let o = if i == 0 { (S, 4) } else { (9, i - 1) };
+                str_item(b, Some(o), if i % 2 == 1 { Some((S, 5)) } else { None }, "a");
+            }
+        };
+        let prelude = vec![v1(&[(9, 0, n, &w)], &[])];
+        Built { base: server_doc("Hello world"), prelude, updates: vec![dels(9, &[(0, n)])] }
+    }
+
+    // MS:309-316: two-char items at distinct places, and a delete set splitting each, in one frame.
+    fn in_frame_delete_splits(n: u64) -> Built {
+        let w = |b: &mut Bytes| (0..n).for_each(|i| str_item(b, Some((S, i)), Some((S, i + 1)), "ab"));
+        let ranges: Vec<(u64, u64)> = (0..n).map(|i| (2 * i + 1, 1)).collect();
+        let u = v1(&[(3, 0, n, &w)], &[(3, &ranges)]);
+        Built { base: server_doc(&"a".repeat(n as usize + 1)), prelude: vec![], updates: vec![u] }
+    }
+
+    // tac:194 (counts only; the timing rows are WS-13's).
+    #[test]
+    fn catches_the_two_frame_sibling_attack() {
+        let (doc, u) = prepared(two_frame(2_000));
+        let e = est(&doc, &u[0]);
+        assert!(e.integration_steps >= 2 * 2_000 * 1_999, "{e:?}");
+        assert!(over(&e, &limits()));
+    }
+
+    // tac:217, the hand-built rows.
+    #[test]
+    fn delete_ranges_that_split_live_items() {
+        let doc = server_doc("abcdef");
+        // Deleting whole items moves nothing.
+        assert_eq!(moved(&doc, &dels(S, &[(0, 6)])), Moved { list: 0, string: 0 });
+        // Boundaries 1, 3, 4, 5 each split the only item: nothing follows it in the list; the
+        // string term copies min(left, right) per cut, ascending: 1 + 2 + 1 + 1.
+        assert_eq!(moved(&doc, &dels(S, &[(1, 2), (4, 1)])), Moved { list: 0, string: 5 });
+        // Three items "ab": splitting the first two moves the 2 and 1 elements after them.
+        let three = pairs(3);
+        assert_eq!(blocks(&three, S), 3);
+        assert_eq!(moved(&three, &dels(S, &[(1, 1), (3, 1)])), Moved { list: 24 * (2 + 1), string: 1 + 1 });
+        assert_eq!(est(&three, &dels(S, &[(1, 1), (3, 1)])).bytes_moved, 24 * 3 + 2);
+    }
+
+    // tac:264.
+    #[test]
+    fn stops_counting_steps_once_over() {
+        let (doc, u) = prepared(two_frame(3_000));
+        let (e, _) = est_caps(&doc, &u[0], Caps { steps: 10_000, bytes: 10, ..Caps::NONE });
+        assert!(e.integration_steps > 10_000);
+        assert!(e.integration_steps < 20_000, "{e:?}");
+        assert_eq!((e.bytes_moved, e.covered, e.merge_moves), (0, 0, 0));
+    }
+
+    // tac:274-311: merge-backs are not counted (yrs has none); the pieces stay apart.
+    #[test]
+    fn a_bracketed_split_counts_nothing() {
+        let doc = server_doc(&"x".repeat(6));
+        let w = |b: &mut Bytes| {
+            str_item(b, Some((S, 0)), Some((S, 1)), "a");
+            str_item(b, Some((S, 2)), Some((S, 3)), "b");
+        };
+        let u = v1(&[(9, 0, 2, &w)], &[]);
+        assert_eq!(est(&doc, &u).merge_moves, 0);
+        apply(&doc, &u);
+        assert_eq!(blocks(&doc, S), 3);
+    }
+
+    #[test]
+    fn merge_back_4_leaves_5_blocks_and_counts_nothing() {
+        let (doc, u) = prepared(merge_back(4));
+        assert_eq!(blocks(&doc, S), 1);
+        assert_eq!(est(&doc, &u[0]).merge_moves, 0);
+        apply(&doc, &u[0]);
+        assert_eq!(blocks(&doc, S), 5);
+    }
+
+    #[test]
+    fn a_bracket_by_an_item_that_cannot_integrate_counts_nothing() {
+        let doc = server_doc(&"x".repeat(6));
+        let w = |b: &mut Bytes| str_item(b, Some((S, 1)), Some((S, 2)), "a");
+        assert_eq!(est(&doc, &v1(&[(9, 5, 1, &w)], &[])).merge_moves, 0);
+    }
+
+    #[test]
+    fn the_merge_back_shape_moves_no_merges_in_yrs() {
+        for m in [20_000, 50_000] {
+            let (doc, u) = prepared(merge_back(m));
+            let e = est(&doc, &u[0]);
+            assert_eq!(e.merge_moves, 0);
+            assert!(e.merge_moves <= limits().max_merge_moves);
+        }
+    }
+
+    // tac:313-355.
+    fn covered_by(doc: &Doc, ds: &[(u64, u32, u32)]) -> u64 {
+        let reduced = Reduced { new_ds: ds.to_vec(), ..Reduced::default() };
+        run(&doc.transact(), &Scanned::default(), &reduced, Caps::NONE).0.covered
+    }
+
+    #[test]
+    fn counts_the_doc_structs_each_range_covers_overlaps_once() {
+        let doc = pairs(5);
+        assert_eq!(blocks(&doc, S), 5);
+        assert_eq!(covered_by(&doc, &[(S, 0, 10)]), 5);
+        assert_eq!(covered_by(&doc, &[(S, 1, 2)]), 2);
+        // Overlapping ranges (the scan refuses them; the estimator still counts once).
+        assert_eq!(covered_by(&doc, &[(S, 0, 2), (S, 1, 3)]), 2);
+        assert_eq!(covered_by(&doc, &[(S, 0, 1), (S, 4, 1)]), 2);
+        assert_eq!(covered_by(&doc, &[(S, 100, 5)]), 0);
+        assert_eq!(covered_by(&doc, &[(77, 0, 5)]), 0);
+        assert_eq!(est(&doc, &dels(S, &[(0, 10)])).covered, 5);
+    }
+
+    #[test]
+    fn counts_the_updates_own_items_after_the_docs() {
+        let doc = server_doc("x");
+        let items = |b: &mut Bytes| (0..3).for_each(|_| str_item(b, Some((S, 0)), None, "a"));
+        let s: [Section<'_>; 1] = [(9, 0, 3, &items)];
+        assert_eq!(est(&doc, &v1(&s, &[(9, &[(0, 3)])])).covered, 3);
+        assert_eq!(est(&doc, &v1(&s, &[(9, &[(1, 1)])])).covered, 1);
+    }
+
+    #[test]
+    fn refuses_over_max_covered_and_one_wide_range() {
+        let doc = pairs(5);
+        let e = est(&doc, &dels(S, &[(0, 10)]));
+        let mut l = limits();
+        l.max_covered = 5;
+        assert!(!over(&e, &l));
+        l.max_covered = 4;
+        assert!(over(&e, &l));
+        // One few-byte range over unmergeable items: counted per struct.
+        let (doc, u) = prepared(wide_delete(20_000));
+        let wide = est(&doc, &u[0]);
+        assert_eq!(wide.covered, 20_000);
+        l.max_covered = 19_999;
+        assert!(over(&wide, &l));
+        assert!(limits().max_covered >= 2 * 222_000);
+    }
+
+    // tac:357-394.
+    #[test]
+    fn counts_the_tail_after_each_merge_a_delete_range_allows() {
+        let doc = server_doc("Hello world");
+        merge_group_frames(2, 3).iter().for_each(|f| apply(&doc, f));
+        assert_eq!(blocks(&doc, 9), 7);
+        let u = dels(9, &[(0, 4)]);
+        // Two merges at indices 1 and 3; the list may hold 7 + 2: tails 9 - 1 - 1 and 9 - 1 - 3.
+        assert_eq!(est(&doc, &u).merge_moves, 7 + 5);
+        apply(&doc, &u);
+        assert_eq!(blocks(&doc, 9), 5);
+    }
+
+    #[test]
+    fn counts_the_tail_after_each_merge_among_the_updates_own_items() {
+        let (doc, u) = prepared(merge_pairs(4));
+        assert_eq!(est(&doc, &u[0]).merge_moves, 2);
+        apply(&doc, &u[0]);
+        assert_eq!(blocks(&doc, 9), 2);
+    }
+
+    #[test]
+    fn counts_nothing_where_no_neighbours_can_merge() {
+        let doc = pairs(3);
+        assert_eq!(est(&doc, &dels(S, &[(2, 2)])).merge_moves, 0);
+        assert_eq!(est(&server_doc("x"), &siblings(2, 1_000, (S, 0), None, 0)).merge_moves, 0);
+    }
+
+    // tac:460.
+    #[test]
+    fn stops_counting_merges_once_over() {
+        let (doc, u) = prepared(merge_pairs(150_000));
+        let (e, _) = est_caps(&doc, &u[0], Caps { merges: 1_000, ..Caps::NONE });
+        assert!(e.merge_moves > 1_000);
+        assert!(e.merge_moves < 1_000 + 150_000, "{e:?}");
+    }
+
+    // D-046.1's list term: the inFrameDeleteSplits shape is over the bytes-moved limit.
+    #[test]
+    fn in_frame_delete_splits_50k_is_over_by_the_list_term() {
+        let (doc, u) = prepared(in_frame_delete_splits(50_000));
+        let (e, m) = est_caps(&doc, &u[0], Caps::NONE);
+        let l = limits();
+        assert!(m.list > l.max_bytes_moved, "{m:?}");
+        assert!(m.string < l.max_bytes_moved / 1_000, "{m:?}");
+        assert!(over(&e, &l));
+        assert!(e.integration_steps <= l.max_integration_steps && e.covered <= l.max_covered, "{e:?}");
+    }
+
+    // An honest tab's typing frame is far under every limit.
+    #[test]
+    fn an_honest_typing_frame_is_well_under() {
+        let doc = server_doc("Hello world, this is a document.");
+        let tab = ydoc(77);
+        apply(&tab, &doc.transact().encode_state_as_update_v1(&StateVector::default()));
+        let before = tab.transact().state_vector();
+        let t = tab.get_or_insert_text(TEXT_KEY);
+        for (k, ch) in "typed".chars().enumerate() {
+            t.insert(&mut tab.transact_mut(), 6 + k as u32, &ch.to_string());
+        }
+        t.remove_range(&mut tab.transact_mut(), 20, 3);
+        let u = tab.transact().encode_state_as_update_v1(&before);
+        let e = est(&doc, &u);
+        let l = limits();
+        assert!(e.integration_steps * 1_000 < l.max_integration_steps, "{e:?}");
+        assert!(e.bytes_moved * 1_000 < l.max_bytes_moved, "{e:?}");
+        assert!(e.covered * 1_000 < l.max_covered, "{e:?}");
+        assert!(e.merge_moves * 1_000 < l.max_merge_moves, "{e:?}");
+        assert!(!over(&e, &l));
+    }
+
+    // The estimate reads main and never changes it.
+    #[test]
+    fn estimating_does_not_mutate_the_document() {
+        let (doc, u) = prepared(in_frame_delete_splits(1_000));
+        let enc = |d: &Doc| d.transact().encode_state_as_update_v1(&StateVector::default());
+        let before = (enc(&doc), blocks(&doc, S));
+        let scanned = scan_update_v1(&u[0]).unwrap();
+        let reduced = reduce(&scanned, &u[0], &sv_of(&doc), &KnownDeletes::default());
+        let a = estimate(&doc.transact(), &scanned, &reduced);
+        let b = estimate_within(&doc.transact(), &scanned, &reduced, &limits());
+        assert_eq!((enc(&doc), blocks(&doc, S)), before);
+        assert_eq!(a.integration_steps, b.integration_steps);
+        assert_eq!((a.new_structs, a.new_ranges), (1_000, 1_000));
+    }
+}

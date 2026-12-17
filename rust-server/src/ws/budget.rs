@@ -1,0 +1,563 @@
+//! CPU-time token buckets per session, identity and process (plan §3.3). Implemented by WS-10.
+//!
+//! A translation of Phase C's `apps/server/src/ws/apply-budget.ts` (perf/phase-c @ 5508129), function by
+//! function. The clock is injected (`Budgets::with_clock`, milliseconds since an arbitrary origin) in place of
+//! the TS functions' `now` parameters, so unit tests are deterministic. The default numbers come from
+//! `Limits` (copied from AB:34-47, see limits.rs).
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Instant;
+
+use super::limits::Limits;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BudgetRefusal {
+    /// 1013 "Too many costly changes; slow down".
+    SlowDown,
+    /// 1008, same reason.
+    Stop,
+}
+
+/// The numbers of AB:15-32 (`BudgetConfig`).
+#[derive(Debug, Clone, Copy)]
+struct Params {
+    session_capacity: f64,
+    session_refill: f64,
+    identity_capacity: f64,
+    identity_refill: f64,
+    strike_limit: usize,
+    strike_window: f64,
+    idle: f64,
+    process_capacity: f64,
+    process_refill: f64,
+    spend_window: f64,
+    kill_window: f64,
+    kills_to_cooldown: usize,
+    cooldown: f64,
+}
+
+impl Params {
+    fn from_limits(l: &Limits) -> Params {
+        let ms = |d: std::time::Duration| d.as_secs_f64() * 1000.0;
+        Params {
+            session_capacity: l.session_capacity_ms,
+            session_refill: l.session_refill_ms,
+            identity_capacity: l.identity_capacity_ms,
+            identity_refill: l.identity_refill_ms,
+            strike_limit: l.refusals_to_stop as usize,
+            strike_window: ms(l.refusal_window),
+            idle: ms(l.bucket_idle_drop),
+            process_capacity: l.process_capacity_ms,
+            process_refill: l.process_refill_ms,
+            spend_window: ms(l.process_spend_window),
+            kill_window: ms(l.kill_window),
+            kills_to_cooldown: l.kills_to_cooldown as usize,
+            cooldown: ms(l.kill_cooldown),
+        }
+    }
+}
+
+impl Default for Params {
+    /// AB:34-47 (DEFAULT_CONFIG), with K2's `kills_to_cooldown` 2 (AB:189).
+    fn default() -> Params {
+        Params {
+            session_capacity: 2_000.0,    // AB:35
+            session_refill: 200.0,        // AB:36
+            identity_capacity: 6_000.0,   // AB:37
+            identity_refill: 600.0,       // AB:38
+            strike_limit: 3,              // AB:39
+            strike_window: 5.0 * 60_000.0, // AB:40
+            idle: 10.0 * 60_000.0,        // AB:41
+            process_capacity: 10_000.0,   // AB:42
+            process_refill: 700.0,        // AB:43
+            spend_window: 10_000.0,       // AB:44
+            kill_window: 5.0 * 60_000.0,  // AB:45
+            kills_to_cooldown: 2,         // AB:189
+            cooldown: 5.0 * 60_000.0,     // AB:46
+        }
+    }
+}
+
+/// AB:50-55.
+#[derive(Debug)]
+struct Bucket {
+    level: f64,
+    at: f64,
+    /// When this bucket last closed a socket (sessions only).
+    strikes: Vec<f64>,
+}
+
+/// AB:60: the process-wide bucket; `at` None is TS's `at === 0` (untouched).
+#[derive(Debug)]
+struct ProcessBucket {
+    level: f64,
+    at: Option<f64>,
+}
+
+const SWEEP_EVERY_MS: f64 = 60_000.0; // AB:68
+
+#[derive(Debug)]
+struct State {
+    p: Params,
+    sessions: HashMap<String, Bucket>,
+    identities: HashMap<String, Bucket>,
+    process: ProcessBucket,
+    /// Each identity's charges (time, ms) within `spend_window` (AB:62).
+    spends: HashMap<String, Vec<(f64, f64)>>,
+    /// Each identity's recent kill times (AB:64).
+    kills: HashMap<String, Vec<f64>>,
+    /// When each identity's cooldown ends (AB:66).
+    cooldowns: HashMap<String, f64>,
+    last_sweep: f64,
+}
+
+/// AB:93-109.
+fn spend(map: &mut HashMap<String, Bucket>, key: &str, capacity: f64, refill_per_s: f64, cost: f64, now: f64) -> bool {
+    let b = map
+        .entry(key.to_string())
+        .or_insert_with(|| Bucket { level: capacity, at: now, strikes: Vec::new() });
+    b.level = capacity.min(b.level + (now - b.at) * refill_per_s / 1000.0) - cost;
+    b.at = now;
+    b.level < 0.0
+}
+
+/// The bucket's level after refilling, or `capacity` for one never seen (AB:249-252).
+fn refilled(map: &HashMap<String, Bucket>, key: &str, capacity: f64, refill_per_s: f64, now: f64) -> f64 {
+    match map.get(key) {
+        Some(b) => capacity.min(b.level + (now - b.at) * refill_per_s / 1000.0),
+        None => capacity,
+    }
+}
+
+impl State {
+    /// AB:111-122.
+    fn sweep(&mut self, now: f64) {
+        if now - self.last_sweep < SWEEP_EVERY_MS {
+            return;
+        }
+        self.last_sweep = now;
+        let idle = self.p.idle;
+        self.sessions.retain(|_, b| now - b.at <= idle);
+        self.identities.retain(|_, b| now - b.at <= idle);
+        let keys: Vec<String> = self.spends.keys().cloned().collect();
+        for k in keys {
+            self.recent_spend(&k, now);
+        }
+        let kw = self.p.kill_window;
+        self.kills.retain(|_, list| list.iter().any(|t| now - t < kw));
+        self.cooldowns.retain(|_, until| now < *until);
+    }
+
+    /// AB:125-130.
+    fn charge_process(&mut self, ms: f64, now: f64) {
+        let at = self.process.at.unwrap_or(now);
+        self.process.level =
+            self.p.process_capacity.min(self.process.level + (now - at) * self.p.process_refill / 1000.0) - ms;
+        self.process.at = Some(now);
+    }
+
+    /// AB:132-135.
+    fn process_level(&self, now: f64) -> f64 {
+        match self.process.at {
+            None => self.p.process_capacity,
+            Some(at) => {
+                self.p.process_capacity.min(self.process.level + (now - at) * self.p.process_refill / 1000.0)
+            }
+        }
+    }
+
+    /// AB:137-141.
+    fn note_spend(&mut self, identity: &str, ms: f64, now: f64) {
+        self.spends.entry(identity.to_string()).or_default().push((now, ms));
+    }
+
+    /// AB:144-156: an identity's total charges within the spend window (dropping older ones).
+    fn recent_spend(&mut self, identity: &str, now: f64) -> f64 {
+        let Some(list) = self.spends.get_mut(identity) else { return 0.0 };
+        let w = self.p.spend_window;
+        list.retain(|(t, _)| now - t < w);
+        if list.is_empty() {
+            self.spends.remove(identity);
+            return 0.0;
+        }
+        list.iter().map(|(_, ms)| ms).sum()
+    }
+
+    /// AB:159-167.
+    fn overloaded_for(&mut self, identity: &str, now: f64) -> bool {
+        if self.process_level(now) >= 0.0 {
+            return false;
+        }
+        let mine = self.recent_spend(identity, now);
+        if mine <= 0.0 {
+            return false;
+        }
+        let others: Vec<String> = self.spends.keys().filter(|k| k.as_str() != identity).cloned().collect();
+        for other in others {
+            if self.recent_spend(&other, now) > mine {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// AB:170-178.
+    fn in_cooldown(&mut self, identity: &str, now: f64) -> bool {
+        match self.cooldowns.get(identity) {
+            None => false,
+            Some(&until) if now >= until => {
+                self.cooldowns.remove(identity);
+                false
+            }
+            Some(_) => true,
+        }
+    }
+
+    /// AB:236-240.
+    fn charge_full_capacity(&mut self, sid: &str, identity: &str, now: f64) {
+        self.sweep(now);
+        let p = self.p;
+        spend(&mut self.sessions, sid, p.session_capacity, p.session_refill, p.session_capacity, now);
+        spend(&mut self.identities, identity, p.identity_capacity, p.identity_refill, p.identity_capacity, now);
+    }
+
+    /// The strike a budget close of this session counts (AB:222-225, 257-260).
+    fn strike(&mut self, sid: &str, now: f64) -> BudgetRefusal {
+        let (window, limit) = (self.p.strike_window, self.p.strike_limit);
+        let Some(b) = self.sessions.get_mut(sid) else { return BudgetRefusal::SlowDown };
+        b.strikes.retain(|t| now - t < window);
+        b.strikes.push(now);
+        if b.strikes.len() >= limit {
+            BudgetRefusal::Stop
+        } else {
+            BudgetRefusal::SlowDown
+        }
+    }
+
+    /// AB:248-271 (`inDebt`).
+    fn in_debt(&mut self, sid: Option<&str>, identity: &str, now: f64) -> Result<(), BudgetRefusal> {
+        let p = self.p;
+        if let Some(sid) = sid {
+            if refilled(&self.sessions, sid, p.session_capacity, p.session_refill, now) < 0.0 {
+                // This close is a budget close too: it counts as a strike.
+                return Err(self.strike(sid, now));
+            }
+        }
+        if refilled(&self.identities, identity, p.identity_capacity, p.identity_refill, now) < 0.0
+            || self.in_cooldown(identity, now)
+            || self.overloaded_for(identity, now)
+        {
+            return Err(BudgetRefusal::SlowDown);
+        }
+        Ok(())
+    }
+}
+
+type Clock = Arc<dyn Fn() -> f64 + Send + Sync>;
+
+#[derive(Clone)]
+pub struct Budgets {
+    state: Arc<Mutex<State>>,
+    /// Milliseconds since an arbitrary origin; injected for tests.
+    clock: Clock,
+}
+
+impl std::fmt::Debug for Budgets {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Budgets").finish_non_exhaustive()
+    }
+}
+
+impl Default for Budgets {
+    fn default() -> Budgets {
+        Budgets::build(Params::default(), real_clock())
+    }
+}
+
+fn real_clock() -> Clock {
+    let origin = Instant::now();
+    Arc::new(move || origin.elapsed().as_secs_f64() * 1000.0)
+}
+
+impl Budgets {
+    fn build(p: Params, clock: Clock) -> Budgets {
+        let state = State {
+            p,
+            sessions: HashMap::new(),
+            identities: HashMap::new(),
+            process: ProcessBucket { level: p.process_capacity, at: None },
+            spends: HashMap::new(),
+            kills: HashMap::new(),
+            cooldowns: HashMap::new(),
+            last_sweep: 0.0,
+        };
+        Budgets { state: Arc::new(Mutex::new(state)), clock }
+    }
+
+    pub fn new(limits: &Limits) -> Budgets {
+        Budgets::build(Params::from_limits(limits), real_clock())
+    }
+
+    /// Like `new`, with an injected clock in milliseconds (deterministic tests).
+    pub fn with_clock(limits: &Limits, clock: impl Fn() -> f64 + Send + Sync + 'static) -> Budgets {
+        Budgets::build(Params::from_limits(limits), Arc::new(clock))
+    }
+
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// At connect: an identity in debt or cooldown is refused.
+    pub fn admit_connect(&self, identity: &str) -> Result<(), BudgetRefusal> {
+        let now = (self.clock)();
+        self.lock().in_debt(None, identity, now)
+    }
+
+    /// Before a writer frame is handled.
+    pub fn admit_frame(&self, sid: &str, identity: &str) -> Result<(), BudgetRefusal> {
+        let now = (self.clock)();
+        self.lock().in_debt(Some(sid), identity, now)
+    }
+
+    /// Charge measured actor-thread milliseconds (AB:210-229 `chargeApplyTime`).
+    pub fn charge(&self, sid: &str, identity: &str, ms: f64) -> Result<(), BudgetRefusal> {
+        let now = (self.clock)();
+        let mut st = self.lock();
+        st.sweep(now);
+        let p = st.p;
+        let s_over = spend(&mut st.sessions, sid, p.session_capacity, p.session_refill, ms, now);
+        let i_over = spend(&mut st.identities, identity, p.identity_capacity, p.identity_refill, ms, now);
+        st.charge_process(ms, now);
+        st.note_spend(identity, ms, now);
+        if s_over {
+            return Err(st.strike(sid, now));
+        }
+        if i_over {
+            return Err(BudgetRefusal::SlowDown);
+        }
+        Ok(())
+    }
+
+    /// Charge the milliseconds an actor spent rebuilding main after a lost mirror; no session is
+    /// charged, only the identity (None: nobody). AB:198-204 `chargeRebuild`.
+    pub fn charge_rebuild(&self, identity: Option<&str>, ms: f64) {
+        let now = (self.clock)();
+        let mut st = self.lock();
+        st.sweep(now);
+        st.charge_process(ms, now);
+        let Some(identity) = identity else { return };
+        let p = st.p;
+        spend(&mut st.identities, identity, p.identity_capacity, p.identity_refill, ms, now);
+        st.note_spend(identity, ms, now);
+    }
+
+    /// A frame of this session got its apply process killed (AB:185-195 `noteKill`): the first kill in the
+    /// window charges the session and identity a full capacity each (SlowDown); the
+    /// `kills_to_cooldown`-th starts the cooldown (Stop).
+    pub fn note_kill(&self, sid: &str, identity: &str) -> BudgetRefusal {
+        let now = (self.clock)();
+        let mut st = self.lock();
+        let kw = st.p.kill_window;
+        let mut recent: Vec<f64> = st.kills.remove(identity).unwrap_or_default();
+        recent.retain(|t| now - t < kw);
+        recent.push(now);
+        let n = recent.len();
+        st.kills.insert(identity.to_string(), recent);
+        if n >= st.p.kills_to_cooldown {
+            let until = now + st.p.cooldown;
+            st.cooldowns.insert(identity.to_string(), until);
+            return BudgetRefusal::Stop;
+        }
+        st.charge_full_capacity(sid, identity, now);
+        BudgetRefusal::SlowDown
+    }
+
+    /// AB:170-178 `inCooldown`.
+    pub fn in_cooldown(&self, identity: &str) -> bool {
+        let now = (self.clock)();
+        self.lock().in_cooldown(identity, now)
+    }
+
+    /// AB:159-167 `overloadedFor`.
+    pub fn overloaded_for(&self, identity: &str) -> bool {
+        let now = (self.clock)();
+        self.lock().overloaded_for(identity, now)
+    }
+
+    /// AB:89-91 `_budgetSizesForTests`: (sessions, identities) held.
+    pub fn sizes(&self) -> (usize, usize) {
+        let st = self.lock();
+        (st.sessions.len(), st.identities.len())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    /// A manual clock in whole milliseconds.
+    fn clock() -> (Arc<AtomicU64>, impl Fn() -> f64 + Send + Sync + 'static) {
+        let t = Arc::new(AtomicU64::new(1_000));
+        let t2 = t.clone();
+        (t, move || t2.load(Ordering::SeqCst) as f64)
+    }
+
+    fn base() -> Limits {
+        let config = crate::config::Config::from_lookup(|_| None).unwrap();
+        Limits::from_config(&config)
+    }
+
+    fn make(f: impl FnOnce(&mut Limits)) -> (Arc<AtomicU64>, Budgets) {
+        let mut l = base();
+        f(&mut l);
+        let (t, c) = clock();
+        (t, Budgets::with_clock(&l, c))
+    }
+
+    fn advance(t: &AtomicU64, ms: u64) {
+        t.fetch_add(ms, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn defaults_are_phase_c_numbers() {
+        let p = Params::from_limits(&base());
+        let d = Params::default();
+        assert_eq!((p.session_capacity, p.session_refill), (2000.0, 200.0));
+        assert_eq!((p.identity_capacity, p.identity_refill), (6000.0, 600.0));
+        assert_eq!((p.process_capacity, p.process_refill), (10_000.0, 700.0));
+        assert_eq!((p.strike_limit, p.kills_to_cooldown), (3, 2));
+        assert_eq!((p.strike_window, p.idle, p.spend_window, p.kill_window, p.cooldown), (300_000.0, 600_000.0, 10_000.0, 300_000.0, 300_000.0));
+        assert_eq!(format!("{p:?}"), format!("{d:?}"));
+    }
+
+    // tb:171: a session over its bucket is refused 1013, then 1008 on the third strike.
+    #[test]
+    fn session_bucket_refuses_then_stops() {
+        let (t, b) = make(|l| {
+            l.session_capacity_ms = 120.0;
+            l.session_refill_ms = 5.0;
+        });
+        assert_eq!(b.charge("s", "u", 100.0), Ok(()));
+        assert_eq!(b.charge("s", "u", 100.0), Err(BudgetRefusal::SlowDown));
+        advance(&t, 1);
+        // In debt: refused before any work, each refusal a strike.
+        assert_eq!(b.admit_frame("s", "u"), Err(BudgetRefusal::SlowDown));
+        assert_eq!(b.admit_frame("s", "u"), Err(BudgetRefusal::Stop));
+        // Another session of the same account is unaffected (identity has room).
+        assert_eq!(b.admit_frame("s2", "u"), Ok(()));
+    }
+
+    // tb:218 and tb:252: the identity bucket is shared by fresh sessions and recovers as it refills.
+    #[test]
+    fn identity_bucket_shared_and_refills() {
+        let (t, b) = make(|l| {
+            l.identity_capacity_ms = 80.0;
+            l.identity_refill_ms = 20.0;
+        });
+        assert_eq!(b.charge("a", "u", 70.0), Ok(()));
+        assert_eq!(b.charge("b", "u", 70.0), Err(BudgetRefusal::SlowDown));
+        assert_eq!(b.admit_connect("u"), Err(BudgetRefusal::SlowDown));
+        assert_eq!(b.admit_frame("c", "u"), Err(BudgetRefusal::SlowDown));
+        assert_eq!(b.admit_connect("other"), Ok(()));
+        // Level -60: 3 s at 20 ms/s is back to 0, which is no longer below zero.
+        advance(&t, 3_000);
+        assert_eq!(b.admit_connect("u"), Ok(()));
+    }
+
+    // tb:273: the process bucket sheds only the identity that spent the most.
+    #[test]
+    fn process_bucket_sheds_the_biggest_spender() {
+        let (_t, b) = make(|l| {
+            l.process_capacity_ms = 15.0;
+            l.process_refill_ms = 1.0;
+        });
+        assert!(!b.overloaded_for("heavy"));
+        assert_eq!(b.charge("h", "heavy", 10.0), Ok(()));
+        assert_eq!(b.charge("l", "light", 1.0), Ok(()));
+        assert!(!b.overloaded_for("heavy"));
+        assert_eq!(b.charge("h", "heavy", 10.0), Ok(()));
+        assert!(b.overloaded_for("heavy"));
+        assert!(!b.overloaded_for("light"));
+        assert!(!b.overloaded_for("nobody"));
+        assert_eq!(b.admit_connect("heavy"), Err(BudgetRefusal::SlowDown));
+        assert_eq!(b.admit_connect("light"), Ok(()));
+    }
+
+    #[test]
+    fn spend_outside_window_does_not_count() {
+        let (t, b) = make(|l| {
+            l.process_capacity_ms = 10.0;
+            l.process_refill_ms = 0.0;
+        });
+        b.charge_rebuild(Some("old"), 30.0);
+        advance(&t, 11_000);
+        b.charge_rebuild(Some("new"), 1.0);
+        assert!(b.overloaded_for("new"));
+        assert!(!b.overloaded_for("old"));
+    }
+
+    // tb:295: a repeat kill puts the identity in cooldown (K2: two kills); the first charges full capacity.
+    #[test]
+    fn repeat_kill_cooldown() {
+        let (t, b) = make(|_| {});
+        assert_eq!(b.note_kill("s", "u"), BudgetRefusal::SlowDown);
+        assert!(!b.in_cooldown("u"));
+        // The first kill charged the session and identity a full capacity: both in debt at zero.
+        assert_eq!(b.charge("s", "u", 1.0), Err(BudgetRefusal::SlowDown));
+        advance(&t, 1_000);
+        assert_eq!(b.note_kill("s", "u"), BudgetRefusal::Stop);
+        assert!(b.in_cooldown("u"));
+        assert_eq!(b.admit_connect("u"), Err(BudgetRefusal::SlowDown));
+        advance(&t, 5 * 60_000);
+        assert!(!b.in_cooldown("u"));
+        assert_eq!(b.admit_connect("u"), Ok(()));
+    }
+
+    #[test]
+    fn kills_outside_window_do_not_escalate() {
+        let (t, b) = make(|_| {});
+        assert_eq!(b.note_kill("s", "u"), BudgetRefusal::SlowDown);
+        advance(&t, 5 * 60_000 + 1);
+        assert_eq!(b.note_kill("s", "u"), BudgetRefusal::SlowDown);
+        assert!(!b.in_cooldown("u"));
+    }
+
+    // tb:307: rebuild time charged to no identity touches only the process bucket.
+    #[test]
+    fn rebuild_without_identity_touches_only_process() {
+        let (_t, b) = make(|l| {
+            l.process_capacity_ms = 10.0;
+            l.process_refill_ms = 1.0;
+        });
+        b.charge_rebuild(None, 50.0);
+        assert!(!b.overloaded_for("user:nobody"));
+        assert_eq!(b.sizes(), (0, 0));
+        b.charge_rebuild(Some("user:someone"), 5.0);
+        assert!(b.overloaded_for("user:someone"));
+    }
+
+    // tb:317: a charge above capacity from a fresh bucket is refused; frames in debt also strike.
+    #[test]
+    fn strikes_expire_after_window() {
+        let (t, b) = make(|l| l.session_capacity_ms = 10.0);
+        assert_eq!(b.charge("s", "u", 20.0), Err(BudgetRefusal::SlowDown));
+        assert_eq!(b.charge("s", "u", 20.0), Err(BudgetRefusal::SlowDown));
+        advance(&t, 5 * 60_000 + 10);
+        // Both old strikes are out of the window; the bucket has refilled, so a new overspend is strike 1.
+        assert_eq!(b.charge("s", "u", 20.0), Err(BudgetRefusal::SlowDown));
+    }
+
+    // tb:388 and AB:111-122: idle buckets are dropped by the sweep.
+    #[test]
+    fn idle_buckets_are_dropped() {
+        let (t, b) = make(|_| {});
+        assert_eq!(b.charge("s", "u", 1.0), Ok(()));
+        assert_eq!(b.sizes(), (1, 1));
+        advance(&t, 10 * 60_000 + 1);
+        assert_eq!(b.charge("s2", "u2", 1.0), Ok(()));
+        assert_eq!(b.sizes(), (1, 1));
+        assert!(b.admit_connect("u").is_ok());
+    }
+}
