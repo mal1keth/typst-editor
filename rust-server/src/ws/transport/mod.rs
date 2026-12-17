@@ -193,6 +193,8 @@ pub(crate) async fn upgrade(State(state): State<AppState>, OriginalUri(uri): Ori
         Ok(a)
     });
     let config = ws_config(decision.as_ref().ok().map(|a| a.auth.permission), collab.limits().max_message_bytes);
+    // SWARM-PATCH(R4-T2): Shared::new() has no ledger; D-101's steps are charged to the process's.
+    shared.partial.attach_ledger(collab.ledger());
     let gate = shared.partial.gate(&ip);
     tokio::spawn(async move {
         let Ok(upgraded) = on_upgrade.await else { return };

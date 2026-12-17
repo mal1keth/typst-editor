@@ -1,11 +1,12 @@
 //! `CountingIo`: the upgraded connection under tungstenite, counting the bytes it reads and
-//! writes (D-101 partial bytes, D-102 write-stall rule). R4-T1a counts only; nothing here
-//! refuses, pauses or drops (T2 and T3 enforce through the `ReadGate` and the counters).
+//! writes (D-101 partial bytes, D-102 write-stall rule). Each read first asks the socket's
+//! `ReadGate` (partial.rs: D-101's budgets and stall rule), which may pause or drop it; a
+//! delivered message tells the gate at once (`mark_delivered`), so its draws are released.
 
 use std::io;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll, Waker};
 
 use futures_util::task::AtomicWaker;
@@ -15,7 +16,7 @@ use super::partial::ReadGate;
 
 /// One connection's byte counts, shared between its `CountingIo`, its stream adapter and
 /// whatever budget it draws from.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub(crate) struct IoCounters {
     /// Bytes read from the peer.
     read: AtomicU64,
@@ -27,6 +28,18 @@ pub(crate) struct IoCounters {
     read_waker: AtomicWaker,
     /// The task last polling a write (woken by `wake_write`).
     write_waker: AtomicWaker,
+    /// The gate this connection reads through, told of each delivered message (D-101).
+    gate: OnceLock<Arc<dyn ReadGate>>,
+}
+
+impl std::fmt::Debug for IoCounters {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("IoCounters")
+            .field("read", &self.read())
+            .field("written", &self.written())
+            .field("partial", &self.partial())
+            .finish_non_exhaustive()
+    }
 }
 
 impl IoCounters {
@@ -47,18 +60,26 @@ impl IoCounters {
 
     /// D-101's partial bytes: read since the last message was delivered (read-ahead may
     /// undercount by one read buffer).
-    #[allow(dead_code)] // R4-T1a: a hook for T2/T3 (D-101, D-102); counted, not enforced yet.
     pub(crate) fn partial(&self) -> u64 {
         self.read().saturating_sub(self.delivered.load(Ordering::SeqCst))
     }
 
-    /// A whole message was handed to the reader: nothing read so far is partial any more.
+    /// A whole message was handed to the reader: nothing read so far is partial any more, and
+    /// the gate releases what the message drew (D-101).
     pub(crate) fn mark_delivered(&self) {
         self.delivered.store(self.read(), Ordering::SeqCst);
+        if let Some(gate) = self.gate.get() {
+            gate.delivered();
+        }
+    }
+
+    /// The gate to tell of delivered messages (the first one set stays).
+    pub(super) fn attach_gate(&self, gate: Arc<dyn ReadGate>) {
+        let _ = self.gate.set(gate);
     }
 
     /// Wakes the task paused in a read (a budget that paused it has room again).
-    #[allow(dead_code)] // R4-T1a: a hook for T2/T3 (D-101, D-102); counted, not enforced yet.
+    #[allow(dead_code)] // A hook for budgets that keep the counters (partial.rs keeps wakers).
     pub(crate) fn wake_read(&self) {
         self.read_waker.wake();
     }
@@ -77,7 +98,7 @@ impl IoCounters {
         self.write_waker.register(w);
     }
 
-    fn add_read(&self, n: usize) {
+    pub(super) fn add_read(&self, n: usize) {
         self.read.fetch_add(n as u64, Ordering::SeqCst);
     }
 
@@ -95,6 +116,7 @@ pub(crate) struct CountingIo<T> {
 
 impl<T> CountingIo<T> {
     pub(crate) fn new(inner: T, counters: Arc<IoCounters>, gate: Arc<dyn ReadGate>) -> CountingIo<T> {
+        counters.attach_gate(gate.clone());
         CountingIo { inner, counters, gate }
     }
 }
