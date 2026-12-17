@@ -179,6 +179,9 @@ struct Conn {
     closed: bool,
     /// When its recent restores arrived, oldest first (C3).
     restores: VecDeque<Instant>,
+    /// Cancelled when the link that raised its permission is revoked: its frames still queued in
+    /// the mailbox are dropped (D-088.3).
+    revoke: tokio_util::sync::CancellationToken,
 }
 
 /// Why the document is being unloaded.
@@ -434,6 +437,7 @@ impl Actor {
             missing,
             closed: false,
             restores: VecDeque::new(),
+            revoke: conn.revoke,
         });
         self.env.ledger.set_sockets(self.env.gen, self.conns.len());
         // D-078.1: the connect sync is charged to the identity and the process; it never
