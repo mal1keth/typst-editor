@@ -88,3 +88,11 @@ export function createOpenVerifier(opts: {
     },
   };
 }
+
+export function instantOpenMode(session: {
+  readOnly: boolean;
+  shareToken?: string | null;
+  templateSlug?: string | null;
+}): "verify" | "trust" {
+  return session.readOnly || session.shareToken || session.templateSlug ? "trust" : "verify";
+}

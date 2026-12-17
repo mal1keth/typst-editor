@@ -22,7 +22,7 @@ import { useTypstCompiler, exportPdf, TYPST_VERSION } from "@/hooks/useTypstComp
 import { api } from "@/lib/api";
 import { perf } from "@/lib/perf";
 import { normalizeLineEndings } from "@/lib/lineEndings";
-import { createOpenVerifier } from "@/lib/openVerifier";
+import { createOpenVerifier, instantOpenMode } from "@/lib/openVerifier";
 import {
   setupCollaboration,
   collaborationSaves,
@@ -180,11 +180,11 @@ export function EditorLayout({
     }),
   );
   httpSaveRef.current = (path, content) => {
-    if (collaborationSaves(collabRef.current)) return;
     if (path !== useProjectStore.getState().activeFilePath) {
       void useProjectStore.getState().saveFile(path, content);
       return;
     }
+    if (collaborationSaves(collabRef.current)) return;
     // Before the first sync this HTTP save is the only writer; telling
     // the editor lets it rebase typing made after this save, not
     // before it, onto the server's text (no doubling).
@@ -454,12 +454,16 @@ export function EditorLayout({
     flushSave();
     if (compiledText !== undefined && useProjectStore.getState().currentProject) {
       openFileInstant(path, compiledText);
-      verifier.openUnverified(path, compiledText);
+      if (instantOpenMode({ readOnly, shareToken, templateSlug }) === "verify") {
+        verifier.openUnverified(path, compiledText);
+      } else {
+        verifier.openVerified(path);
+      }
     } else {
       verifier.openVerified(path);
       openFile(path);
     }
-  }, [flushSave, openFile, openFileInstant, verifier]);
+  }, [flushSave, openFile, openFileInstant, verifier, readOnly, shareToken, templateSlug]);
 
   const handleShare = useCallback(() => setShowShare(true), []);
   const handleToggleGitHub = useCallback(() => setShowGitHub(prev => !prev), []);
@@ -539,15 +543,20 @@ export function EditorLayout({
   noteActivityRef.current = sourceJump.noteEditorActivity;
   const reapplyRef = useRef(sourceJump.reapply);
   reapplyRef.current = sourceJump.reapply;
-  onMismatchRef.current = ({ path, serverText, heldContent }) => {
+  onMismatchRef.current = ({ path, serverText }) => {
     if (path !== useProjectStore.getState().activeFilePath) return;
     const collab = collabRef.current;
     if (collab && textSource(collab).synced()) return;
+    if (saveTimerRef.current) {
+      clearTimeout(saveTimerRef.current);
+      saveTimerRef.current = null;
+    }
     const editorText = contentRef.current;
+    const openedText = savedContentRef.current.get(path);
     useProjectStore.getState().setActiveFileContent(serverText);
     contentRef.current = serverText;
     setEditorResetKey((k) => k + 1);
-    if (editorText !== null && editorText !== serverText && heldContent !== null) {
+    if (editorText !== null && editorText !== serverText && editorText !== openedText) {
       setUnmergedTexts((prev) => [...prev, editorText]);
     }
     reapplyRef.current(path);
@@ -793,6 +802,10 @@ export function EditorLayout({
                         if (collaborationSaves(collabRef.current)) {
                           if (path && content !== null) setActiveFileContent(content);
                         } else if (path && content !== null && !readOnly) {
+                          if (!verifier.isVerified(path)) {
+                            verifier.requestSave(path, content);
+                            throw new Error("The open file is still loading; push again in a moment.");
+                          }
                           setActiveFileContent(content);
                           editorHandleRef.current?.notePresyncSave(content);
                           await saveFile(path, content);
