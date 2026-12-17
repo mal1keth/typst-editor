@@ -1,10 +1,10 @@
 // CRDT bench orchestrator (contract: .swarm/specs/CB-shared.md).
-// node --import tsx scripts/crdt-bench/run.ts [--fix dir] [--bin path] [--server-bin path] [--timeout s] [--out file]
+// node --import tsx scripts/crdt-bench/run.ts [--fix dir] [--bin path | --yrs-bins a=path,b=path] [--scenarios typing,load,hold,idle,<attack-slug>,...] [--server-bin path] [--timeout s] [--out file]
 import { spawn, type ChildProcess } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
-import { tmpdir } from "node:os";
+import { cpus, loadavg, tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { generate } from "./fixtures.js";
@@ -17,7 +17,18 @@ function arg(name: string, dflt: string): string {
   return i >= 0 && process.argv[i + 1] ? process.argv[i + 1] : dflt;
 }
 const FIX = resolve(arg("--fix", join(process.env.TMPDIR ?? tmpdir(), "crdt-bench")));
-const BIN = resolve(arg("--bin", "../../rust-server/target/release/examples/crdt_bench"));
+const DEFAULT_BIN = "../../rust-server/target/release/examples/crdt_bench";
+// --yrs-bins name=path[,name=path...]; --bin <path> is shorthand for yrs=<path>.
+const BINS: { name: string; path: string }[] = (
+  process.argv.includes("--yrs-bins") ? arg("--yrs-bins", "").split(",").filter(Boolean) : [`yrs=${arg("--bin", DEFAULT_BIN)}`]
+).map((e) => {
+  const i = e.indexOf("=");
+  if (i <= 0) throw new Error(`bad --yrs-bins entry (want name=path): ${e}`);
+  return { name: e.slice(0, i), path: resolve(e.slice(i + 1)) };
+});
+if (new Set(BINS.map((b) => b.name)).size !== BINS.length || BINS.some((b) => b.name === "yjs")) throw new Error("--yrs-bins names must be unique and not 'yjs'");
+const SCEN = process.argv.includes("--scenarios") ? new Set(arg("--scenarios", "").split(",").filter(Boolean)) : undefined;
+const want = (k: string) => !SCEN || SCEN.has(k);
 const SERVER_BIN = resolve(arg("--server-bin", "../../rust-server/target/release/typst-editor-server"));
 const TIMEOUT = Number(arg("--timeout", "180"));
 const OUT = arg("--out", join(FIX, "results.json"));
@@ -57,13 +68,21 @@ function runProc(cmd: string, args: string[]): Promise<Res> {
   });
 }
 
-const runtimes: { name: "yjs" | "yrs"; cmd: string; args: string[] }[] = [
-  { name: "yjs", cmd: process.execPath, args: ["--expose-gc", join(HERE, "yjs.mjs")] },
-];
-if (existsSync(BIN)) runtimes.push({ name: "yrs", cmd: BIN, args: [] });
-else console.error(`crdt_bench not found at ${BIN}: yrs column left empty`);
+type Runtime = { name: string; kind: "yjs" | "yrs"; cmd: string; args: string[] };
+const runtimes: Runtime[] = [{ name: "yjs", kind: "yjs", cmd: process.execPath, args: ["--expose-gc", join(HERE, "yjs.mjs")] }];
+for (const b of BINS) {
+  if (existsSync(b.path)) runtimes.push({ name: b.name, kind: "yrs", cmd: b.path, args: [] });
+  else console.error(`crdt_bench not found at ${b.path}: ${b.name} column left empty`);
+}
+const yrsRts = runtimes.filter((r) => r.kind === "yrs");
 
-async function hold(rt: (typeof runtimes)[number], target: string) {
+// Machine load sampled before each process, per table section.
+const loadSamples: Record<string, { runtime: string; loadavg1: number; cpus: number }[]> = {};
+function sample(section: string, rt: Runtime) {
+  (loadSamples[section] ??= []).push({ runtime: rt.name, loadavg1: loadavg()[0], cpus: cpus().length });
+}
+
+async function hold(rt: Runtime, target: string) {
   const child = spawn(rt.cmd, [...rt.args, "hold", target], { stdio: ["ignore", "pipe", "ignore"] });
   const ready = await new Promise<Json | null>((res) => {
     let buf = "";
@@ -159,59 +178,99 @@ async function main() {
   );
   // Order as the scenario list (insertion order of generated dirs is alphabetical): use SCENARIOS order.
   const { SCENARIOS, slugOf } = await import("./fixtures.js");
-  const slugs = SCENARIOS.map((s) => slugOf(s.name)).filter((s) => attackDirs.includes(s));
+  const allSlugs = SCENARIOS.map((s) => slugOf(s.name)).filter((s) => attackDirs.includes(s));
+  const slugs = allSlugs.filter((s) => want(s));
+  if (SCEN) {
+    const known = new Set(["typing", "load", "hold", "idle", ...allSlugs]);
+    for (const k of SCEN) if (!known.has(k)) throw new Error(`unknown scenario: ${k}`);
+  }
 
   const results: Record<string, Json> = {};
-  for (const rt of runtimes) {
-    const R: Json = { typing: [], attacks: {} };
-    results[rt.name] = R;
-    console.error(`[${rt.name}] typing`);
-    for (let i = 0; i < 3; i++) (R.typing as Res[]).push(await runProc(rt.cmd, [...rt.args, "typing", FIX]));
-    console.error(`[${rt.name}] load`);
-    R.load = await runProc(rt.cmd, [...rt.args, "load", FIX, "7"]);
-    for (const s of slugs) {
-      console.error(`[${rt.name}] attack ${s}`);
-      const runs: Res[] = [];
-      for (let i = 0; i < 3; i++) runs.push(await runProc(rt.cmd, [...rt.args, "attack", join(FIX, "attacks", s)]));
-      (R.attacks as Record<string, Res[]>)[s] = runs;
-    }
-    console.error(`[${rt.name}] hold`);
-    R.hold_doc = await hold(rt, FIX);
-    R.hold_none = await hold(rt, "none");
+  for (const rt of runtimes) results[rt.name] = { typing: [], attacks: {} };
+
+  // Interleaved: for each repetition run yjs, then every yrs bin in order.
+  if (want("typing")) {
+    for (let r = 0; r < 3; r++)
+      for (const rt of runtimes) {
+        console.error(`[${rt.name}] typing ${r + 1}/3`);
+        sample("typing", rt);
+        (results[rt.name].typing as Res[]).push(await runProc(rt.cmd, [...rt.args, "typing", FIX]));
+      }
   }
-  console.error("[idle servers]");
-  const idle: Json = {
-    yjs: await idleServer(process.execPath, ["--import", "tsx", "src/index.ts"], SERVER_DIR),
-  };
-  if (existsSync(SERVER_BIN)) idle.yrs = await idleServer(SERVER_BIN, [], tmpdir());
+  if (want("load")) {
+    for (const rt of runtimes) {
+      console.error(`[${rt.name}] load`);
+      sample("load", rt);
+      results[rt.name].load = await runProc(rt.cmd, [...rt.args, "load", FIX, "7"]);
+    }
+  }
+  for (const s of slugs) {
+    for (const rt of runtimes) (results[rt.name].attacks as Record<string, Res[]>)[s] = [];
+    for (let r = 0; r < 3; r++)
+      for (const rt of runtimes) {
+        console.error(`[${rt.name}] attack ${s} ${r + 1}/3`);
+        sample("attacks", rt);
+        (results[rt.name].attacks as Record<string, Res[]>)[s].push(await runProc(rt.cmd, [...rt.args, "attack", join(FIX, "attacks", s)]));
+      }
+  }
+  if (want("hold")) {
+    for (const rt of runtimes) {
+      console.error(`[${rt.name}] hold`);
+      results[rt.name].hold_doc = await hold(rt, FIX);
+      results[rt.name].hold_none = await hold(rt, "none");
+    }
+  }
+  const idle: Json = {};
+  if (want("idle")) {
+    console.error("[idle servers]");
+    idle.yjs = await idleServer(process.execPath, ["--import", "tsx", "src/index.ts"], SERVER_DIR);
+    if (existsSync(SERVER_BIN)) idle.yrs = await idleServer(SERVER_BIN, [], tmpdir());
+  }
   results.idle_rss_bytes = idle;
 
+  const h = (rs: Res[] | undefined) => rs?.find((r) => !isKilled(r) && "text_hash" in r) as Json | undefined;
   const hashMismatches: string[] = [];
-  if (results.yjs && results.yrs) {
-    const h = (rs: Res[] | undefined) => rs?.find((r) => !isKilled(r) && "text_hash" in r) as Json | undefined;
+  for (const rt of yrsRts) {
     const A = results.yjs.attacks as Record<string, Res[]>;
-    const B = results.yrs.attacks as Record<string, Res[]>;
+    const B = results[rt.name].attacks as Record<string, Res[]>;
     for (const s of slugs) {
       const a = h(A[s])?.text_hash;
       const b = h(B[s])?.text_hash;
-      if (a && b && a !== b) hashMismatches.push(`${s}: yjs ${String(a)} yrs ${String(b)}`);
+      if (a && b && a !== b) hashMismatches.push(`${s}: yjs ${String(a)} ${rt.name} ${String(b)}`);
     }
     const ta = h(results.yjs.typing as Res[])?.text_hash;
-    const tb = h(results.yrs.typing as Res[])?.text_hash;
-    if (ta && tb && ta !== tb) hashMismatches.push(`typing: yjs ${String(ta)} yrs ${String(tb)}`);
-    const la = (results.yjs.load as Json).text_hash;
-    const lb = (results.yrs.load as Json).text_hash;
-    if (la && lb && la !== lb) hashMismatches.push(`load: yjs ${String(la)} yrs ${String(lb)}`);
+    const tb = h(results[rt.name].typing as Res[])?.text_hash;
+    if (ta && tb && ta !== tb) hashMismatches.push(`typing: yjs ${String(ta)} ${rt.name} ${String(tb)}`);
+    const la = (results.yjs.load as Json | undefined)?.text_hash;
+    const lb = (results[rt.name].load as Json | undefined)?.text_hash;
+    if (la && lb && la !== lb) hashMismatches.push(`load: yjs ${String(la)} ${rt.name} ${String(lb)}`);
   }
-  writeFileSync(OUT, JSON.stringify({ meta, results, hashMismatches }, null, 1));
+  writeFileSync(OUT, JSON.stringify({ meta, results, hashMismatches, machineLoad: loadSamples, yrsBins: BINS }, null, 1));
 
   // ------------------------------------------------------------- table ---
-  const Y = results.yjs;
-  const X = results.yrs;
+  // Columns: yjs, each yrs bin, then yjs / <name> per bin, then first / last when 2+ bins.
+  const names = runtimes.map((r) => r.name);
+  const yn = yrsRts.map((r) => r.name);
+  const ratioHeads = [...yn.map((n) => `yjs ÷ ${n}`), ...(yn.length >= 2 ? [`${yn[0]} ÷ ${yn[yn.length - 1]}`] : [])];
   const lines: string[] = [];
-  const row = (label: string, a?: number, b?: number, d = 2) =>
-    lines.push(`| ${label} | ${fmt(a, d)} | ${fmt(b, d)} | ${ratio(a, b)} |`);
-  const head = (title: string) => lines.push("", `### ${title}`, "", "| metric | yjs | yrs | yjs/yrs |", "|---|---|---|---|");
+  const cells = (vals: string[], nums: (number | undefined)[]) => {
+    const rs = yn.map((_, i) => ratio(nums[0], nums[i + 1]));
+    if (yn.length >= 2) rs.push(ratio(nums[1], nums[nums.length - 1]));
+    lines.push(`| ${[...vals, ...rs].join(" | ")} |`);
+  };
+  const row = (label: string, vs: (number | undefined)[], d = 2) => cells([label, ...vs.map((v) => fmt(v, d))], vs);
+  const head = (title: string, section?: string) => {
+    lines.push("", `### ${title}`, "");
+    const ss = section ? loadSamples[section] : undefined;
+    if (ss?.length) {
+      const lo = Math.min(...ss.map((x) => x.loadavg1));
+      const hi = Math.max(...ss.map((x) => x.loadavg1));
+      const nc = ss[0].cpus;
+      lines.push(`Machine load (1-min avg) min-max: ${lo.toFixed(2)}-${hi.toFixed(2)} (${nc} cores)`, "");
+      if (hi > nc) lines.push(`WARNING: machine load max ${hi.toFixed(2)} is above the core count (${nc}); timings in this section are noisy.`, "");
+    }
+    lines.push(`| metric | ${[...names, ...ratioHeads].join(" | ")} |`, `|${"---|".repeat(1 + names.length + ratioHeads.length)}`);
+  };
 
   lines.push(`Fixture: ${String(meta.structs)} structs, ${String(meta.chars)} chars`);
   const typingStats = (R?: Json) => {
@@ -221,63 +280,70 @@ async function main() {
     const us = num(med.per_update_ms).map((x) => x * 1000);
     return { p50: median(us), p99: pct(us, 0.99), max: Math.max(...us), total: sum(num(med.per_update_ms)), rss: median(ok.map((r) => r.peak_rss_bytes as number)) };
   };
-  const ty = typingStats(Y);
-  const tx = typingStats(X);
-  head("Typing (5000 keystrokes, per update)");
-  row("p50 us", ty?.p50, tx?.p50);
-  row("p99 us", ty?.p99, tx?.p99);
-  row("max us", ty?.max, tx?.max);
-  row("total ms", ty?.total, tx?.total);
-  row("peak RSS MiB", ty && ty.rss / 1048576, tx && tx.rss / 1048576);
+  if (want("typing")) {
+    const t = names.map((n) => typingStats(results[n]));
+    head("Typing (5000 keystrokes, per update)", "typing");
+    row("p50 us", t.map((x) => x?.p50));
+    row("p99 us", t.map((x) => x?.p99));
+    row("max us", t.map((x) => x?.max));
+    row("total ms", t.map((x) => x?.total));
+    row("peak RSS MiB", t.map((x) => x && x.rss / 1048576));
+  }
 
   const loadStats = (R?: Json) => {
     const l = R?.load as Json | undefined;
     if (!l || isKilled(l as Res) || !("load_ms" in l)) return undefined;
     return { load: median(num(l.load_ms)), sv: median(num(l.sv_ms)), full: median(num(l.full_ms)), svb: l.sv_bytes as number, fb: l.full_bytes as number };
   };
-  const ly = loadStats(Y);
-  const lx = loadStats(X);
-  head("Load (median of 7)");
-  row("load ms", ly?.load, lx?.load);
-  row("encodeStateVector ms", ly?.sv, lx?.sv);
-  row("encode full update ms", ly?.full, lx?.full);
-  row("SV bytes", ly?.svb, lx?.svb, 0);
-  row("full update bytes", ly?.fb, lx?.fb, 0);
+  if (want("load")) {
+    const l = names.map((n) => loadStats(results[n]));
+    head("Load (median of 7)", "load");
+    row("load ms", l.map((x) => x?.load));
+    row("encodeStateVector ms", l.map((x) => x?.sv));
+    row("encode full update ms", l.map((x) => x?.full));
+    row("SV bytes", l.map((x) => x?.svb), 0);
+    row("full update bytes", l.map((x) => x?.fb), 0);
+  }
 
-  head("Attacks (median of 3 runs; apply ms per update frame)");
-  for (const s of slugs) {
-    const get = (R?: Json) => {
-      const rs = (R?.attacks as Record<string, Res[]> | undefined)?.[s] ?? [];
-      const ok = rs.filter((r): r is Json => !isKilled(r) && "apply_ms" in r);
-      if (!ok.length) return { text: rs.some(isKilled) ? "killed" : "-", n: undefined as number | undefined, rss: undefined as number | undefined, bytes: "" };
-      const frames = num(ok[0].apply_ms).length;
-      const perFrame = Array.from({ length: frames }, (_, i) => median(ok.map((r) => num(r.apply_ms)[i])));
-      return {
-        text: perFrame.map((x) => fmt(x, 1)).join(" / "),
-        n: perFrame.length === 1 ? perFrame[0] : sum(perFrame),
-        rss: median(ok.map((r) => r.peak_rss_bytes as number)) / 1048576,
-        bytes: num(ok[0].frame_bytes).join("/"),
+  if (slugs.length) {
+    head("Attacks (median of 3 runs; apply ms per update frame)", "attacks");
+    for (const s of slugs) {
+      const get = (R?: Json) => {
+        const rs = (R?.attacks as Record<string, Res[]> | undefined)?.[s] ?? [];
+        const ok = rs.filter((r): r is Json => !isKilled(r) && "apply_ms" in r);
+        const killed = rs.filter(isKilled).length;
+        if (!ok.length) return { text: killed ? "killed" : "-", n: undefined as number | undefined, rss: undefined as number | undefined, bytes: "" };
+        const frames = num(ok[0].apply_ms).length;
+        const perFrame = Array.from({ length: frames }, (_, i) => median(ok.map((r) => num(r.apply_ms)[i])));
+        return {
+          text: perFrame.map((x) => fmt(x, 1)).join(" / ") + (killed ? ` (${killed} killed)` : ""),
+          n: perFrame.length === 1 ? perFrame[0] : sum(perFrame),
+          rss: median(ok.map((r) => r.peak_rss_bytes as number)) / 1048576,
+          bytes: num(ok[0].frame_bytes).join("/"),
+        };
       };
-    };
-    const a = get(Y);
-    const b = get(X);
-    const killed = (R?: Json) => ((R?.attacks as Record<string, Res[]> | undefined)?.[s] ?? []).filter(isKilled).length;
-    lines.push(
-      `| ${slugMeta[s].name} [frame ${a.bytes || b.bytes} B] apply ms | ${a.text}${killed(Y) ? ` (${killed(Y)} killed)` : ""} | ${b.text}${killed(X) ? ` (${killed(X)} killed)` : ""} | ${ratio(a.n, b.n)} |`,
-    );
-    lines.push(`| ${slugMeta[s].name} peak RSS MiB | ${fmt(a.rss, 0)} | ${fmt(b.rss, 0)} | ${ratio(a.rss, b.rss)} |`);
+      const g = names.map((n) => get(results[n]));
+      const bytes = g.find((x) => x.bytes)?.bytes ?? "";
+      cells([`${slugMeta[s].name} [frame ${bytes} B] apply ms`, ...g.map((x) => x.text)], g.map((x) => x.n));
+      row(`${slugMeta[s].name} peak RSS MiB`, g.map((x) => x.rss), 0);
+    }
   }
 
   const holdOf = (R: Json | undefined, k: string) => R?.[k] as { rss_bytes?: number; heap_bytes?: number } | undefined;
-  head("Memory (hold, MiB)");
   const mib = (x?: number) => (x === undefined ? undefined : x / 1048576);
-  row("doc RSS", mib(holdOf(Y, "hold_doc")?.rss_bytes), mib(holdOf(X, "hold_doc")?.rss_bytes), 1);
-  row("doc heap", mib(holdOf(Y, "hold_doc")?.heap_bytes), mib(holdOf(X, "hold_doc")?.heap_bytes), 1);
-  row("baseline RSS", mib(holdOf(Y, "hold_none")?.rss_bytes), mib(holdOf(X, "hold_none")?.rss_bytes), 1);
-  row("baseline heap", mib(holdOf(Y, "hold_none")?.heap_bytes), mib(holdOf(X, "hold_none")?.heap_bytes), 1);
-  const iy = typeof idle.yjs === "number" ? idle.yjs : undefined;
-  const ix = typeof idle.yrs === "number" ? idle.yrs : undefined;
-  row("idle server RSS (node vs rust)", mib(iy), mib(ix), 1);
+  if (want("hold") || want("idle")) head("Memory (hold, MiB)");
+  if (want("hold")) {
+    row("doc RSS", names.map((n) => mib(holdOf(results[n], "hold_doc")?.rss_bytes)), 1);
+    row("doc heap", names.map((n) => mib(holdOf(results[n], "hold_doc")?.heap_bytes)), 1);
+    row("baseline RSS", names.map((n) => mib(holdOf(results[n], "hold_none")?.rss_bytes)), 1);
+    row("baseline heap", names.map((n) => mib(holdOf(results[n], "hold_none")?.heap_bytes)), 1);
+  }
+  if (want("idle")) {
+    const iy = typeof idle.yjs === "number" ? idle.yjs : undefined;
+    const ix = typeof idle.yrs === "number" ? idle.yrs : undefined;
+    // The Rust server is a separate binary, shown under the first yrs column.
+    row("idle server RSS (node vs rust)", names.map((n) => mib(n === "yjs" ? iy : n === yn[0] ? ix : undefined)), 1);
+  }
   lines.push("", hashMismatches.length ? `Text hash MISMATCHES:\n${hashMismatches.join("\n")}` : "Text hashes: no mismatches (or yrs side absent).");
   console.log(lines.join("\n"));
 }
