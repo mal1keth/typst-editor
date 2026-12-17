@@ -65,3 +65,8 @@
 {"leaf": "K-impl", "attempt": 1, "model": "sonnet", "status": "done", "tokens": 47242, "wave": 7}
 {"leaf": "K-1", "attempt": 1, "model": "sonnet", "status": "done", "tokens": 39056, "wave": 7, "note": "28 tests; bites: retry give-up, no online, no immediate synced each fail"}
 {"leaf": "K-2", "attempt": 1, "model": "sonnet", "status": "done", "tokens": 45059, "wave": 7, "note": "7 tests; bites: readOnly-only lock and stale-snapshot save (C1 doubling) fail"}
+{"leaf": "K-3", "attempt": 1, "model": "sonnet", "status": "done", "tokens": 29995, "wave": 8, "note": "+8 tests (A1-A5, H1-H3); undo and sync/remount expectations held"}
+{"leaf": "K-4", "attempt": 1, "model": "sonnet", "status": "done", "tokens": 21920, "wave": 8, "note": "after merge A1 failed: beforeinput went through queueMicrotask, against D-044.1"}
+{"leaf": "K-5", "attempt": 1, "model": "sonnet", "status": "done", "tokens": 16500, "wave": 9, "note": "beforeinput notifies synchronously; 9/9 lock tests"}
+{"verify": "D-043/D-044 browser (Aside, local dev, fixture shaped like a private 57-page project, 600 ms emulated latency)", "by": "planner", "result": "pass", "cases": "placed at 41 ms; keys during the lock show the notice at once (62 ms) and change nothing; unlocked at ~619 ms when the GET matched; typing after unlock works; undo stops at the server text"}
+{"checks": "fix/jump-sync-rescroll a328a04", "result": "type-check 0, lint 0 (2 existing warnings), vitest 221/221 in 17 files, node 19/19, build 0; production-build browser check PASS (template 1.01/0.32 s, guest project with #include 0.31/0.33 s, Download PDF enabled, no errors)"}

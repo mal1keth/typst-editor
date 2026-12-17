@@ -1064,3 +1064,8 @@ Decision:
    after unlock, undo cannot step back into the compiled text (sync path: the binding's replacement is not
    undoable; remount path: a fresh editor has no history of it).
 Applies to: K-3, K-4
+
+D-043/D-044 results: production before #15 1426 ms (n=29) → with #15 473 ms (n=13, private 57-page project,
+foreground tab). Local 600 ms emulated latency with D-043: cursor placed 41 ms after the click; editing
+unlocked when the GET matched (~619 ms); a key pressed during the lock shows the notice at once and changes
+nothing.
