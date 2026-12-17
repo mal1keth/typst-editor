@@ -77,22 +77,21 @@ impl ClientBlockList {
 
     /// Returns `(chunk, offset)` of the block at `index`, or `None` if out of range.
     fn locate(&self, index: usize) -> Option<(usize, usize)> {
+        let h = self.hint.load(Ordering::Relaxed);
+        for c in [h, h.wrapping_add(1), h.wrapping_sub(1)].iter().copied() {
+            if c >= self.chunks.len() {
+                continue;
+            }
+            let o = index.wrapping_sub(self.starts[c]);
+            if o < self.chunks[c].len() {
+                if c != h {
+                    self.hint.store(c, Ordering::Relaxed);
+                }
+                return Some((c, o));
+            }
+        }
         if index >= self.len {
             return None;
-        }
-        if self.chunks.len() == 1 {
-            return Some((0, index));
-        }
-        let h = self.hint.load(Ordering::Relaxed);
-        let holds = |c: usize| {
-            c < self.chunks.len()
-                && self.starts[c] <= index
-                && index < self.starts[c] + self.chunks[c].len()
-        };
-        for c in [Some(h), h.checked_add(1), h.checked_sub(1)].iter().copied().flatten() {
-            if holds(c) {
-                return Some((c, index - self.starts[c]));
-            }
         }
         let c = self.starts.partition_point(|&s| s <= index) - 1;
         if c != h {
@@ -184,20 +183,33 @@ impl ClientBlockList {
     pub(crate) fn find_index(&self, clock: u32) -> Option<usize> {
         let last = self.chunks.last()?.last()?;
         let (start, end) = unsafe { &*last.get() }.clock_range();
+        let first = |c: usize| unsafe { &*self.chunks[c][0].get() }.clock_start();
+        let h = self.hint.load(Ordering::Relaxed);
         if start == clock {
             // a common case is to just append a block at the end, so check first if we can do that
+            let lc = self.chunks.len() - 1;
+            if h != lc {
+                self.hint.store(lc, Ordering::Relaxed);
+            }
             return Some(self.len - 1);
         }
         if clock > end {
             return None; // clock lands past the last block, so no block owns it.
         }
-        let c = self
-            .chunks
-            .partition_point(|ch| unsafe { &*ch[0].get() }.clock_start() <= clock);
-        if c == 0 {
-            return None;
-        }
-        let c = c - 1;
+        let n = self.chunks.len();
+        let c = if clock >= first(n - 1) {
+            n - 1
+        } else if h + 1 < n && first(h) <= clock && clock < first(h + 1) {
+            h
+        } else {
+            let c = self
+                .chunks
+                .partition_point(|ch| unsafe { &*ch[0].get() }.clock_start() <= clock);
+            if c == 0 {
+                return None;
+            }
+            c - 1
+        };
         let chunk = &self.chunks[c];
         let j = chunk.partition_point(|cell| unsafe { &*cell.get() }.clock_start() <= clock);
         if j == 0 {
@@ -205,6 +217,9 @@ impl ClientBlockList {
         }
         let (start, end) = unsafe { &*chunk[j - 1].get() }.clock_range();
         if start <= clock && clock <= end {
+            if c != h {
+                self.hint.store(c, Ordering::Relaxed);
+            }
             Some(self.starts[c] + j - 1)
         } else {
             None
@@ -281,7 +296,6 @@ impl ClientBlockList {
     pub fn iter(&self) -> ClientBlockListIter<'_> {
         ClientBlockListIter(self.chunks.iter().flatten())
     }
-
 
     /// Attempts to squash multiple blocks within the given range of indices.
     /// For each block in the `indices_range`, it will check if the block can be squashed with its left neighbor.
@@ -692,6 +706,30 @@ mod chunk_tests {
 
     fn labels(list: &ClientBlockList) -> Vec<u32> {
         list.iter().map(|b| b.as_ref().clock_start()).collect()
+    }
+
+    #[test]
+    fn find_index_any_visit_order() {
+        let mut list = ClientBlockList::default();
+        for i in 0..1000u32 {
+            list.push(gc(i * 2, 2));
+        }
+        let check = |c: u32| {
+            let idx = list.find_index(c);
+            assert_eq!(idx, Some((c / 2) as usize));
+            let b = list.get(idx.unwrap()).unwrap();
+            let (s, e) = b.as_ref().clock_range();
+            assert!(s <= c && c <= e);
+        };
+        for c in 0..2000u32 {
+            check(c);
+        }
+        for c in (0..2000u32).rev() {
+            check(c);
+        }
+        for k in 0..2000u32 {
+            check((k * 7919) % 2000);
+        }
     }
 
     #[test]
