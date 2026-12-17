@@ -10,6 +10,7 @@
 //! structs carrying a lot of text. "Past" is strict: a document exactly at a ceiling is under it.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -125,19 +126,47 @@ pub fn relief(budget: u64, docs: &[(u64, Usage)], now: Instant, idle_after: Dura
 
 /// Estimated bytes of every live document against `YJS_MEMORY_BUDGET_MB`. Clones share one
 /// ledger; documents are keyed by their actor generation. The ledger also owns the process's
-/// in-flight frame semaphore (D-071.2): bytes of frames read and not yet dropped by their actor
-/// count in `total`, `over_budget` and `relief`.
+/// in-flight frame semaphore (D-071.2): bytes of frames read and not yet dropped by their actor,
+/// and of frames read and still waiting for their permits (D-089), count in `total`,
+/// `over_budget` and `relief`, but never in `refuses_growth`: only documents refuse growth.
 #[derive(Debug, Clone)]
 pub struct MemoryLedger {
     inner: Arc<Mutex<Ledger>>,
     inflight: Arc<Semaphore>,
     inflight_cap: u64,
+    /// Bytes of frames read and waiting for their in-flight permits (`note_waiting`).
+    waiting: Arc<AtomicU64>,
 }
 
 #[derive(Debug)]
 struct Ledger {
     budget: u64,
     docs: HashMap<u64, Usage>,
+}
+
+impl Ledger {
+    /// Σ document estimates.
+    fn docs_total(&self) -> u64 {
+        self.docs.values().map(|u| u.bytes).fold(0, u64::saturating_add)
+    }
+
+    fn largest(&self) -> Option<u64> {
+        self.docs.iter().max_by(|(da, a), (db, b)| a.bytes.cmp(&b.bytes).then(db.cmp(da))).map(|(&d, _)| d)
+    }
+}
+
+/// A frame's bytes counted as waiting for permits (D-089); they leave the ledger on drop.
+#[derive(Debug)]
+#[must_use = "the bytes leave the ledger when the guard is dropped"]
+pub struct WaitingBytes {
+    waiting: Arc<AtomicU64>,
+    bytes: u64,
+}
+
+impl Drop for WaitingBytes {
+    fn drop(&mut self) {
+        self.waiting.fetch_sub(self.bytes, Ordering::SeqCst);
+    }
 }
 
 /// A ledger with no budget (nothing is ever over it).
@@ -161,6 +190,7 @@ impl MemoryLedger {
             inner: Arc::new(Mutex::new(Ledger { budget: budget_bytes, docs: HashMap::new() })),
             inflight: Arc::new(Semaphore::new(cap as usize)),
             inflight_cap: cap,
+            waiting: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -172,6 +202,22 @@ impl MemoryLedger {
     /// Bytes of frames in flight now (permits taken from the process semaphore).
     pub fn inflight_bytes(&self) -> u64 {
         self.inflight_cap.saturating_sub(self.inflight.available_permits() as u64)
+    }
+
+    /// Counts `bytes` of a frame read and waiting for its permits until the guard is dropped.
+    pub fn note_waiting(&self, bytes: u64) -> WaitingBytes {
+        self.waiting.fetch_add(bytes, Ordering::SeqCst);
+        WaitingBytes { waiting: self.waiting.clone(), bytes }
+    }
+
+    /// Bytes of frames read and waiting for their permits now.
+    pub fn waiting_bytes(&self) -> u64 {
+        self.waiting.load(Ordering::SeqCst)
+    }
+
+    /// Bytes of frames in memory and not in any document: in flight plus waiting.
+    fn frame_bytes(&self) -> u64 {
+        self.inflight_bytes().saturating_add(self.waiting_bytes())
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Ledger> {
@@ -196,34 +242,36 @@ impl MemoryLedger {
         self.lock().docs.remove(&doc);
     }
 
-    /// Σ estimates, plus the bytes in flight.
+    /// Σ estimates, plus the bytes in flight and waiting.
     pub fn total(&self) -> u64 {
-        self.lock().docs.values().map(|u| u.bytes).fold(self.inflight_bytes(), u64::saturating_add)
+        self.lock().docs_total().saturating_add(self.frame_bytes())
     }
 
     pub fn over_budget(&self) -> bool {
         let l = self.lock();
-        l.docs.values().map(|u| u.bytes).fold(self.inflight_bytes(), u64::saturating_add) > l.budget
+        l.docs_total().saturating_add(self.frame_bytes()) > l.budget
     }
 
     /// The document with the largest estimate.
     pub fn largest(&self) -> Option<u64> {
-        let l = self.lock();
-        l.docs.iter().max_by(|(da, a), (db, b)| a.bytes.cmp(&b.bytes).then(db.cmp(da))).map(|(&d, _)| d)
+        self.lock().largest()
     }
 
-    /// Whether growth of `doc` counts as HARD: the ledger is over budget and `doc` is the
-    /// largest document (§3.4's last step; `relief`'s earlier steps may not have run yet).
+    /// Whether growth of `doc` counts as HARD: the documents' estimates alone are over budget
+    /// and `doc` is the largest document (§3.4's last step; `relief`'s earlier steps may not
+    /// have run yet). Frames in flight or waiting never tip it (D-089): another tenant's
+    /// frames cannot make this document refuse growth.
     pub fn refuses_growth(&self, doc: u64) -> bool {
-        self.over_budget() && self.largest() == Some(doc)
+        let l = self.lock();
+        l.docs_total() > l.budget && l.largest() == Some(doc)
     }
 
     /// The memory-pressure plan for the ledger as it stands (`relief`), against the budget
-    /// left after the bytes in flight.
+    /// left after the bytes in flight and waiting.
     pub fn relief(&self, now: Instant, idle_after: Duration) -> Vec<Relief> {
         let l = self.lock();
         let docs: Vec<(u64, Usage)> = l.docs.iter().map(|(&d, &u)| (d, u)).collect();
-        relief(l.budget.saturating_sub(self.inflight_bytes()), &docs, now, idle_after)
+        relief(l.budget.saturating_sub(self.frame_bytes()), &docs, now, idle_after)
     }
 }
 
@@ -405,5 +453,58 @@ mod tests {
         assert!(open.over_budget());
         drop(p);
         assert!(!open.over_budget());
+    }
+
+    /// N10, D-089: bytes in flight count toward the budget, but never make another document
+    /// (or this one) refuse growth: only document estimates do.
+    #[test]
+    fn inflight_bytes_never_refuse_growth() {
+        let ledger = MemoryLedger::with_inflight(1000, 10_000);
+        ledger.set(1, 900);
+        ledger.set_sockets(1, 1);
+        ledger.set(2, 50);
+        ledger.set_sockets(2, 1);
+        let (sem, _) = ledger.inflight();
+        let permit = sem.try_acquire_many_owned(200).unwrap();
+        assert!(ledger.over_budget(), "in-flight bytes count in the budget");
+        assert!(!ledger.refuses_growth(1), "in-flight bytes never refuse growth");
+        assert!(!ledger.refuses_growth(2));
+        ledger.set(1, 1100);
+        assert!(ledger.refuses_growth(1), "the largest document past the budget refuses");
+        assert!(!ledger.refuses_growth(2));
+        drop(permit);
+        assert!(ledger.refuses_growth(1));
+    }
+
+    /// E3, D-089: a frame read and waiting for its permits counts in `total`, `over_budget`
+    /// and `relief` until its guard is dropped; clones share the count.
+    #[test]
+    fn waiting_bytes_count_in_the_ledger() {
+        let now = Instant::now();
+        let idle_after = Duration::from_secs(30);
+        let ledger = MemoryLedger::with_inflight(100, 50);
+        ledger.set(1, 80);
+        assert_eq!(ledger.waiting_bytes(), 0);
+        let w = ledger.note_waiting(30);
+        assert_eq!(ledger.waiting_bytes(), 30);
+        assert_eq!(ledger.clone().waiting_bytes(), 30, "clones share the count");
+        assert_eq!(ledger.total(), 110);
+        assert!(ledger.over_budget());
+        assert!(!ledger.refuses_growth(1), "waiting bytes never refuse growth");
+        // Relief plans against the budget left (70): the socketless document is unloaded.
+        assert_eq!(ledger.relief(now, idle_after), vec![Relief::Unload(1)]);
+        let (sem, _) = ledger.inflight();
+        let p = sem.try_acquire_many_owned(10).unwrap();
+        let w2 = ledger.note_waiting(5);
+        assert_eq!(ledger.waiting_bytes(), 35);
+        assert_eq!(ledger.total(), 125, "in flight and waiting both count");
+        drop(w);
+        assert_eq!(ledger.waiting_bytes(), 5);
+        drop(w2);
+        drop(p);
+        assert_eq!(ledger.waiting_bytes(), 0);
+        assert_eq!(ledger.total(), 80);
+        assert!(!ledger.over_budget());
+        assert_eq!(ledger.relief(now, idle_after), vec![]);
     }
 }
