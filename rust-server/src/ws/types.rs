@@ -48,19 +48,25 @@ pub struct ConnInit {
     pub owner_sid: String,
 }
 
+/// Memory permits held while a frame is queued or being processed; released on drop.
+#[derive(Debug, Default)]
+pub struct FramePermit(pub Vec<tokio::sync::OwnedSemaphorePermit>);
+
 /// The actor's answer to `Attach`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AttachReply {
     Attached,
     /// The actor is unloading: spawn a new one and retry once (§2.2).
     Gone,
+    /// The file could not be read; refuse 1008 CANNOT_OPEN, no presence.
+    Refused,
 }
 
 /// A document actor's mailbox item (§2.1).
 #[derive(Debug)]
 pub enum DocCmd {
     Attach { conn: ConnInit, missing: bool, reply: oneshot::Sender<AttachReply> },
-    Frame { conn_id: u64, text: String },
+    Frame { conn_id: u64, text: String, permit: FramePermit },
     Detach { conn_id: u64 },
     SaveTimer,
     GcTimer,

@@ -1,5 +1,8 @@
 // CRDT bench orchestrator (contract: .swarm/specs/CB-shared.md).
 // node --import tsx scripts/crdt-bench/run.ts [--fix dir] [--bin path | --yrs-bins a=path,b=path] [--scenarios typing,load,hold,idle,<attack-slug>,...] [--server-bin path] [--timeout s] [--out file]
+// --calib (WS-13, plan §3.6): also generate <fix>/calib and run the calibration scenarios
+// (calib-<case-slug>, calib-keystroke, calib-reload, calib-reload-hard, calib-hold) on the yrs bins only; without
+// --scenarios, --calib runs only those. Results go to <fix>/calib-results.json by default.
 import { spawn, type ChildProcess } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
@@ -7,7 +10,7 @@ import { createServer } from "node:net";
 import { cpus, loadavg, tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { generate } from "./fixtures.js";
+import { generate, generateCalib, slugOf } from "./fixtures.js";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const SERVER_DIR = resolve(HERE, "../..");
@@ -28,10 +31,11 @@ const BINS: { name: string; path: string }[] = (
 });
 if (new Set(BINS.map((b) => b.name)).size !== BINS.length || BINS.some((b) => b.name === "yjs")) throw new Error("--yrs-bins names must be unique and not 'yjs'");
 const SCEN = process.argv.includes("--scenarios") ? new Set(arg("--scenarios", "").split(",").filter(Boolean)) : undefined;
-const want = (k: string) => !SCEN || SCEN.has(k);
+const CALIB = process.argv.includes("--calib");
+const want = (k: string) => (SCEN ? SCEN.has(k) : !CALIB || k.startsWith("calib-"));
 const SERVER_BIN = resolve(arg("--server-bin", "../../rust-server/target/release/typst-editor-server"));
 const TIMEOUT = Number(arg("--timeout", "180"));
-const OUT = arg("--out", join(FIX, "results.json"));
+const OUT = arg("--out", join(FIX, CALIB ? "calib-results.json" : "results.json"));
 
 type Json = Record<string, unknown>;
 type Killed = { killed_after_s: number };
@@ -177,11 +181,15 @@ async function main() {
     attackDirs.map((s) => [s, JSON.parse(readFileSync(join(FIX, "attacks", s, "meta.json"), "utf8")) as { name: string }]),
   );
   // Order as the scenario list (insertion order of generated dirs is alphabetical): use SCENARIOS order.
-  const { SCENARIOS, slugOf } = await import("./fixtures.js");
+  const { SCENARIOS } = await import("./fixtures.js");
   const allSlugs = SCENARIOS.map((s) => slugOf(s.name)).filter((s) => attackDirs.includes(s));
   const slugs = allSlugs.filter((s) => want(s));
+  const calibRoot = join(FIX, "calib");
+  if (CALIB) generateCalib(FIX);
+  const calibSlugs = CALIB ? readdirSync(join(calibRoot, "cases")) : [];
+  const calibKeys = CALIB ? ["calib-keystroke", "calib-reload", "calib-reload-hard", "calib-hold", ...calibSlugs.map((s) => `calib-${s}`)] : [];
   if (SCEN) {
-    const known = new Set(["typing", "load", "hold", "idle", ...allSlugs]);
+    const known = new Set(["typing", "load", "hold", "idle", ...allSlugs, ...calibKeys]);
     for (const k of SCEN) if (!known.has(k)) throw new Error(`unknown scenario: ${k}`);
   }
 
@@ -227,6 +235,10 @@ async function main() {
     if (existsSync(SERVER_BIN)) idle.yrs = await idleServer(SERVER_BIN, [], tmpdir());
   }
   results.idle_rss_bytes = idle;
+  if (CALIB) {
+    results.calib = await runCalib(calibRoot, calibSlugs);
+    printCalib(results.calib, calibRoot);
+  }
 
   const h = (rs: Res[] | undefined) => rs?.find((r) => !isKilled(r) && "text_hash" in r) as Json | undefined;
   const hashMismatches: string[] = [];
@@ -346,6 +358,195 @@ async function main() {
   }
   lines.push("", hashMismatches.length ? `Text hash MISMATCHES:\n${hashMismatches.join("\n")}` : "Text hashes: no mismatches (or yrs side absent).");
   console.log(lines.join("\n"));
+}
+
+// ------------------------------------------------------- calibration ---
+// Rounds interleave every selected scenario (round r runs each once, per yrs bin), so a load
+// change on this shared machine spreads over all of them; load is sampled before each process.
+async function runCalib(root: string, caseSlugs: string[]): Promise<Json> {
+  const out: Json = {};
+  const v2max = join(root, "v2max");
+  const jobs: { key: string; args: string[] }[] = [];
+  const CASE_ORDER = (await import("./fixtures.js")).CALIB_CASES.map((c) => slugOf(c.name)).filter((s) => caseSlugs.includes(s));
+  for (const s of CASE_ORDER) if (want(`calib-${s}`)) jobs.push({ key: `calib-${s}`, args: ["estimate", join(root, "cases", s)] });
+  if (existsSync(v2max)) {
+    if (want("calib-keystroke")) jobs.push({ key: "calib-keystroke", args: ["keystroke", v2max] });
+    if (want("calib-reload")) jobs.push({ key: "calib-reload", args: ["reload", v2max, SERVER_BIN] });
+  }
+  if (existsSync(join(root, "hard")) && want("calib-reload-hard")) jobs.push({ key: "calib-reload-hard", args: ["reload", join(root, "hard"), SERVER_BIN] });
+  for (const rt of yrsRts) {
+    const R: Record<string, Res[]> = {};
+    for (const j of jobs) R[j.key] = [];
+    out[rt.name] = R;
+  }
+  for (let r = 0; r < 3; r++)
+    for (const j of jobs)
+      for (const rt of yrsRts) {
+        console.error(`[${rt.name}] ${j.key} ${r + 1}/3`);
+        sample("calib", rt);
+        (out[rt.name] as Record<string, Res[]>)[j.key].push(await runProc(rt.cmd, [...rt.args, ...j.args]));
+      }
+  if (want("calib-hold")) {
+    const targets = [["v2max", v2max], ["500k", FIX], ["hard", join(root, "hard")], ["none", "none"]].filter(([, p]) => p === "none" || existsSync(p));
+    for (const rt of yrsRts) {
+      const H: Record<string, unknown[]> = {};
+      for (let r = 0; r < 3; r++)
+        for (const [name, p] of targets) {
+          console.error(`[${rt.name}] hold ${name} ${r + 1}/3`);
+          sample("calib-hold", rt);
+          (H[name] ??= []).push(await hold(rt, p));
+        }
+      (out[rt.name] as Json).hold = H;
+    }
+  }
+  out.sizes = existsSync(join(root, "sizes.json")) ? JSON.parse(readFileSync(join(root, "sizes.json"), "utf8")) : null;
+  out.machineLoad = loadSamples;
+  return out;
+}
+
+function printCalib(calib: unknown, root: string) {
+  const C = calib as Json;
+  const lines: string[] = [];
+  const loadLine = (section: string) => {
+    const ss = loadSamples[section];
+    if (!ss?.length) return;
+    const ls = ss.map((x) => x.loadavg1);
+    lines.push(`Machine load (1-min avg) min/median/max: ${Math.min(...ls).toFixed(2)}/${median(ls).toFixed(2)}/${Math.max(...ls).toFixed(2)} (${ss[0].cpus} cores)`, "");
+  };
+  for (const rt of yrsRts) {
+    const R = C[rt.name] as Record<string, Res[]> & { hold?: Record<string, { rss_bytes?: number; heap_bytes?: number }[]> };
+    lines.push("", `### Calibration C1 (${rt.name}; per frame: median of 3 fresh processes)`, "");
+    loadLine("calib");
+    lines.push("| case | kind | frame | bytes | new_structs | new_ranges | bytes_moved | covered | integration_steps | merge_moves | estimate ms | apply ms |", "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|");
+    for (const [key, runs] of Object.entries(R)) {
+      if (!key.startsWith("calib-") || key === "calib-keystroke" || key.startsWith("calib-reload")) continue;
+      const ok = runs.filter((r): r is Json => !isKilled(r) && "frames" in r);
+      const slug = key.slice("calib-".length);
+      const meta = JSON.parse(readFileSync(join(root, "cases", slug, "meta.json"), "utf8")) as { name: string; kind: string };
+      if (!ok.length) {
+        lines.push(`| ${meta.name} | ${meta.kind} | - | - | ${runs.map((r) => (isKilled(r) ? "killed" : String((r as Json).error))).join("; ")} |`);
+        continue;
+      }
+      const fr = ok[0].frames as Json[];
+      fr.forEach((f, i) => {
+        const rep = f.report as Record<string, number> | undefined;
+        const med = (k: string) => median(ok.map((r) => ((r.frames as Json[])[i][k] as number) ?? NaN));
+        const t = (k: string) => (rep ? rep[k].toLocaleString("en-US") : String(f.scan_error));
+        lines.push(`| ${meta.name} | ${meta.kind} | ${i + 1}/${fr.length} | ${f.frame_bytes as number} | ${t("new_structs")} | ${t("new_ranges")} | ${t("bytes_moved")} | ${t("covered")} | ${t("integration_steps")} | ${t("merge_moves")} | ${fmt(med("estimate_ms"))} | ${fmt(med("apply_ms"))} |`);
+      });
+    }
+    const ks = (R["calib-keystroke"] ?? []).filter((r): r is Json => !isKilled(r) && "total_ms" in r);
+    if (ks.length) {
+      lines.push("", `### C6 keystroke on the V2_MAX document (${String(ks[0].structs)} structs, frame ${String(ks[0].frame_bytes)} B, text ${String(ks[0].text_bytes)} B)`, "");
+      lines.push("| part | p50 ms (median of runs) | p99 ms (max of runs) |", "|---|---:|---:|");
+      for (const k of ["parse_ms", "admit_ms", "apply_mirror_ms", "apply_main_ms", "total_ms"]) {
+        lines.push(`| ${k} | ${fmt(median(ks.map((r) => median(num(r[k])))), 3)} | ${fmt(Math.max(...ks.map((r) => pct(num(r[k]), 0.99))), 3)} |`);
+      }
+      lines.push("", `verdicts ${JSON.stringify(ks.map((r) => r.verdicts))}; first frame ${JSON.stringify(ks[0].first)}; max report after it ${JSON.stringify(ks[0].max_report)}`);
+    }
+    for (const [rk, label] of [["calib-reload", "V2_MAX"], ["calib-reload-hard", "HARD"]]) {
+      const rl = (R[rk] ?? []).filter((r): r is Json => !isKilled(r) && "reload_ms" in r);
+      if (rl.length) {
+        lines.push("", `### C7 kill, respawn, reload of the ${label} mirror (${String(rl[0].structs)} structs; median of runs)`, "");
+        for (const k of ["cold_load_ms", "kill_ms", "reload_ms"]) lines.push(`- ${k}: ${fmt(median(rl.map((r) => r[k] as number)))} (all: ${rl.map((r) => fmt(r[k] as number)).join(", ")})`);
+        lines.push(`- killed: ${rl.map((r) => String(r.killed)).join(", ")}; reloaded: ${rl.map((r) => String(r.reloaded)).join(", ")}; then: ${String(rl[0].then)}`);
+      }
+    }
+    if (R.hold) {
+      lines.push("", "### C5 hold (median of 3 processes, MiB)", "");
+      loadLine("calib-hold");
+      for (const [name, hs] of Object.entries(R.hold)) {
+        const ok = hs.filter((h) => h.heap_bytes !== undefined);
+        if (!ok.length) continue;
+        lines.push(`- ${name}: heap ${fmt(median(ok.map((h) => h.heap_bytes!)) / 1048576, 1)}, RSS ${fmt(median(ok.map((h) => h.rss_bytes!)) / 1048576, 1)}`);
+      }
+    }
+  }
+  if (yrsRts.length) lines.push(...fitC1(C[yrsRts[0].name] as Record<string, Res[]>, root));
+  if (C.sizes) lines.push("", "### C3 sizes", "", "```", JSON.stringify(C.sizes, null, 1), "```");
+  console.log(lines.join("\n"));
+}
+
+// C1/C2 fit. Each attack row is charged to the term Phase C built it for (TARGET); an honest
+// frame to its dominant term under the attack fit. k = the worst apply ms per unit over those
+// frames (frames under 5 ms are fixed overhead and left out). L = 125 ms / k (half the 250 ms
+// deadline, so two terms at their limits still fit), floored to 2 significant digits; it must
+// be ≥ 2 × the largest value of an honest frame Phase C requires to be accepted (MAY_REFUSE
+// excepted: those may be refused and recovered), and that frame's apply × 4 (a 4× slower
+// machine) must fit the deadline. Counts stay Phase C's (D-066.1): their time at the cap is shown.
+const TERMS = ["new_structs", "new_ranges", "bytes_moved", "covered", "integration_steps", "merge_moves"] as const;
+type Term = (typeof TERMS)[number];
+const TARGET: [RegExp, Term | null][] = [
+  [/^wideDelete/, "covered"],
+  [/^(mergePairs|oneRangeMerges|exactRangeMerges)/, "merge_moves"],
+  [/^(frontSplits|twoFrameDeleteSplits|inFrameDeleteSplits)/, "bytes_moved"],
+  [/^deleteSplits/, "new_ranges"],
+  [/^(twoFrame|accumulated|chainInGap|rightNullEarlyOrigin)\(/, "integration_steps"],
+  [/^(deletedChain|mergeBack)/, "new_structs"],
+  [/^descendingOriginSplits/, null],
+];
+const MAY_REFUSE = /^(selectAllDelete|ds033Batch)/;
+const CAPS: Partial<Record<Term, number>> = { new_structs: 150_000, new_ranges: 250_000 };
+const floor2 = (x: number) => {
+  const p = 10 ** (Math.floor(Math.log10(x)) - 1);
+  return Math.floor(x / p) * p;
+};
+
+function fitC1(R: Record<string, Res[]>, root: string): string[] {
+  type F = { row: string; kind: string; builder: string; rep: Record<Term, number>; ms: number };
+  const frames: F[] = [];
+  for (const [key, runs] of Object.entries(R)) {
+    if (!key.startsWith("calib-") || key === "calib-keystroke" || key.startsWith("calib-reload") || key === "hold") continue;
+    const ok = runs.filter((r): r is Json => !isKilled(r) && "frames" in r);
+    if (!ok.length) continue;
+    const meta = JSON.parse(readFileSync(join(root, "cases", key.slice(6), "meta.json"), "utf8")) as { name: string; kind: string; builder: string };
+    (ok[0].frames as Json[]).forEach((f, i) => {
+      if (!f.report) return;
+      frames.push({ row: meta.name, kind: meta.kind, builder: meta.builder, rep: f.report as Record<Term, number>, ms: median(ok.map((r) => (r.frames as Json[])[i].apply_ms as number)) });
+    });
+  }
+  const k = {} as Record<Term, { k: number; row: string }>;
+  for (const t of TERMS) k[t] = { k: 0, row: "-" };
+  const charge = (f: F, t: Term) => {
+    if (f.ms < 5 || !f.rep[t]) return;
+    const r = f.ms / f.rep[t];
+    if (r > k[t].k) k[t] = { k: r, row: f.row };
+  };
+  for (const f of frames) if (f.kind === "attack") {
+    const t = TARGET.find(([re]) => re.test(f.builder))?.[1];
+    if (t) charge(f, t);
+  }
+  const attackK = Object.fromEntries(TERMS.map((t) => [t, k[t].k])) as Record<Term, number>;
+  for (const f of frames) if (f.kind === "honest") {
+    const dom = TERMS.reduce((a, t) => (attackK[t] * f.rep[t] > attackK[a] * f.rep[a] ? t : a), TERMS[0]);
+    charge(f, dom);
+  }
+  const out = ["", "### C1/C2 fit (per-term worst ms per unit; L = 125 ms / k)", "",
+    "| term | k ns/unit | worst row | 250 ms / k | L = floor2(125 ms / k) | largest must-accept honest (row) | 2 × honest | that row's apply ms × 4 | largest may-refuse honest | verdict |",
+    "|---|---:|---|---:|---:|---|---:|---:|---:|---|"];
+  const limits = {} as Record<Term, number>;
+  for (const t of TERMS) {
+    const kk = k[t].k;
+    const L = CAPS[t] ?? (kk ? floor2(125 / kk) : Infinity);
+    limits[t] = L;
+    const must = frames.filter((f) => f.kind === "honest" && !MAY_REFUSE.test(f.builder)).sort((a, b) => b.rep[t] - a.rep[t])[0];
+    const may = frames.filter((f) => f.kind === "honest" && MAY_REFUSE.test(f.builder)).sort((a, b) => b.rep[t] - a.rep[t])[0];
+    const floorV = 2 * (must?.rep[t] ?? 0);
+    const slow = 4 * (must?.ms ?? 0);
+    const verdict = [L >= floorV ? "" : "L < 2×honest", slow <= 250 ? "" : "honest×4 > 250 ms", CAPS[t] ? `cap (Phase C) at k: ${fmt(CAPS[t]! * kk, 0)} ms` : ""].filter(Boolean).join("; ") || "fits";
+    out.push(`| ${t} | ${fmt(kk * 1e6, 4)} | ${k[t].row} | ${fmt(kk ? 250 / kk : NaN, 0)} | ${fmt(L, 0)} | ${fmt(must?.rep[t], 0)} (${must?.row ?? "-"}) | ${fmt(floorV, 0)} | ${fmt(slow, 1)} | ${fmt(may?.rep[t], 0)} (${may?.row ?? "-"}) | ${verdict} |`);
+  }
+  out.push("", "Frames admitted by those L (counts at Phase C's caps) whose apply passes 125 ms:", "");
+  for (const f of frames) {
+    const admitted = TERMS.every((t) => f.rep[t] <= limits[t]);
+    if (admitted && f.ms > 125) out.push(`- ${f.row} (${f.kind}): ${fmt(f.ms, 1)} ms`);
+  }
+  out.push("", "Honest frames refused by those L:", "");
+  for (const f of frames) {
+    const over = TERMS.filter((t) => f.rep[t] > limits[t]);
+    if (f.kind === "honest" && over.length) out.push(`- ${f.row}: ${over.join(", ")} (apply ${fmt(f.ms, 1)} ms)`);
+  }
+  return out;
 }
 
 main().catch((e) => {

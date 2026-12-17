@@ -23,6 +23,7 @@ import {
 import { startGithubMock, type GithubMock } from "../../src/github-mock.js";
 import { request } from "../../src/http.js";
 import { startServer, stopAll, type TestServer } from "../../src/server.js";
+import { TARGET } from "../../src/target.js";
 import {
   connect,
   docText,
@@ -733,6 +734,45 @@ describe("awareness relay", () => {
     b.resume();
 
     expect(await b.closed).toEqual({ code: 1013, reason: SEND_BUFFER_FULL_REASON });
+    expect(a.ws.readyState).toBe(OPEN);
+  }, 30_000);
+});
+
+describe.skipIf(TARGET === "node")("awareness limits (Rust only; plan §1 I10, D-078)", () => {
+  const small = { type: "awareness", data: [1, 2, 3] };
+
+  it("a 100 KiB awareness frame is not relayed and its sender stays open", async () => {
+    const r = await start(SLOW);
+    const projectId = project(r);
+    const a = openRaw(r, projectId, { session: "tab-a-012345678" });
+    const b = openRaw(r, projectId, { session: "tab-b-012345678" });
+    await Promise.all([nth(a, "sync"), nth(b, "sync")]);
+
+    a.send({ type: "awareness", data: Array.from({ length: 100 * 1024 }, () => 7) });
+    // Frames are handled in order: once the small one is relayed, the big one has been dealt with.
+    a.send(small);
+    expect(await nth(b, "awareness")).toEqual(small);
+    expect(ofType(b, "awareness")).toHaveLength(1);
+    expect(a.ws.readyState).toBe(OPEN);
+    expect(b.ws.readyState).toBe(OPEN);
+  });
+
+  it("past awareness_burst_bytes frames are not relayed (and the sender stays open)", async () => {
+    const r = await start({ ...SLOW, YJS_TEST_LIMITS: "awareness_burst_bytes=100000,awareness_refill_bytes=0" });
+    const projectId = project(r);
+    const a = openRaw(r, projectId, { session: "tab-a-012345678" });
+    const b = openRaw(r, projectId, { session: "tab-b-012345678" });
+    await Promise.all([nth(a, "sync"), nth(b, "sync")]);
+
+    const frame = { type: "awareness", data: Array.from({ length: 1000 }, () => 7) };
+    for (let i = 0; i < 200; i++) a.send(frame);
+    a.send(noop(1));
+    expect((await nth(a, "saved", 1, 20_000)).seq).toBe(1);
+    await sleep(500);
+    const relayed = ofType(b, "awareness").length;
+    expect(relayed).toBeGreaterThan(0);
+    // Each frame is at least 1,000 bytes, so a 100,000-byte burst cannot carry more than 100.
+    expect(relayed).toBeLessThanOrEqual(100);
     expect(a.ws.readyState).toBe(OPEN);
   }, 30_000);
 });

@@ -7,7 +7,7 @@
 import { afterAll, describe, expect, it } from "vitest";
 import * as Y from "yjs";
 import { authCookie } from "../../src/auth.js";
-import { createProject, createUser, openDb, type Db } from "../../src/db.js";
+import { addCollaborator, createProject, createUser, openDb, type Db } from "../../src/db.js";
 import { startServer, stopAll, type TestServer } from "../../src/server.js";
 import { TARGET } from "../../src/target.js";
 import { connect, docText, syncDoc, until, updateFrame, type ServerMsg, type WsConn } from "../../src/ws.js";
@@ -26,6 +26,7 @@ const TOO_COSTLY = "Update too costly to apply; reconnect";
 const MALFORMED = "Update could not be read";
 const NON_TEXT = "Update changes something other than the file's text";
 const OTHER_TAB = "Update contains another tab's changes";
+const SLOW_DOWN = "Too many costly changes; slow down";
 
 /** Budgets that never trip, long deadlines (a debug build is slow) and room for big frames: only the rule under test refuses. */
 const BIG = [
@@ -89,8 +90,9 @@ afterAll(async () => {
 });
 
 /** The text a fresh socket is synced to. */
-async function textNow(w: World, projectId: string): Promise<{ text: string; lineage: string | undefined }> {
-  const { c, sync } = await opened(w, projectId, `tab-peek-${Math.random().toString(36).slice(2, 12)}`);
+async function textNow(w: World, projectId: string, cookie = w.cookie): Promise<{ text: string; lineage: string | undefined }> {
+  const c = open(w, projectId, `tab-peek-${Math.random().toString(36).slice(2, 12)}`, cookie);
+  const sync = await c.next("sync", { ms: 20_000 });
   c.terminate();
   return { text: docText(syncDoc(sync)), lineage: sync.lineage };
 }
@@ -314,13 +316,49 @@ describe.skipIf(TARGET !== "rust")("cost refusals over a socket: D-051's reset, 
     expect(isOpen(second.watcher)).toBe(true);
     expect(second.watcher.messages.filter((m) => m.type === "update")).toHaveLength(0);
 
-    // 3. Past the window the document is reset again.
+    // 3. Past the window the document is reset again by another account's first costly frame (D-074: the first
+    // account's second strike started its cooldown).
     await sleep(Math.max(0, 3300 - (Date.now() - t0)));
-    const third = await opened(w, projectId, "tab-a3-0123456789");
-    send(third.c, tooMany(9), 1);
-    expect(await third.c.closed).toEqual({ code: 1013, reason: RESET });
+    const other = createUser(w.db, "Other");
+    addCollaborator(w.db, projectId, other, "write");
+    const otherCookie = await authCookie(other);
+    const third = open(w, projectId, "tab-a3-0123456789", otherCookie);
+    await third.next("sync", { ms: 20_000 });
+    send(third, tooMany(9), 1);
+    expect(await third.closed).toEqual({ code: 1013, reason: RESET });
     expect(await second.watcher.closed).toEqual({ code: 1013, reason: RESET });
-    expect((await textNow(w, projectId)).text).toBe("Hello world");
+    const peek = open(w, projectId, "tab-peek-0123456789", otherCookie);
+    expect(docText(syncDoc(await peek.next("sync", { ms: 20_000 })))).toBe("Hello world");
+    peek.terminate();
+  }, 60_000);
+
+  it("D-074: one account's second costly frame past the reset window closes only its sender, and its next connect is told to slow down", async () => {
+    const w = await boot([...BIG, "max_new_structs=50", "reset_window=300"]);
+    const projectId = project(w, { [FILE]: "Hello world" });
+    const other = createUser(w.db, "Other");
+    addCollaborator(w.db, projectId, other, "write");
+    const otherCookie = await authCookie(other);
+
+    // The first strike resets the document.
+    const first = await opened(w, projectId, "tab-a1-0123456789");
+    send(first.c, tooMany(7), 1);
+    expect(await first.c.closed).toEqual({ code: 1013, reason: RESET });
+
+    // Past the reset window, the same account's second strike closes only its sender.
+    await sleep(600);
+    const watcher = open(w, projectId, "tab-w2-0123456789", otherCookie);
+    await watcher.next("sync", { ms: 20_000 });
+    const second = await opened(w, projectId, "tab-a2-0123456789");
+    send(second.c, tooMany(8), 1);
+    expect(await second.c.closed).toEqual({ code: 1013, reason: TOO_COSTLY });
+    await sleep(300);
+    expect(isOpen(watcher)).toBe(true);
+    expect(watcher.messages.filter((m) => m.type === "update")).toHaveLength(0);
+
+    // Its cooldown refuses its next writer socket at connect.
+    const third = open(w, projectId, "tab-a3-0123456789");
+    expect(await third.closed).toEqual({ code: 1013, reason: SLOW_DOWN });
+    expect(third.messages.filter((m) => m.type === "sync")).toHaveLength(0);
   }, 60_000);
 
   it("a refused restore is refused and resets the document the same way", async () => {
@@ -398,7 +436,10 @@ describe.skipIf(TARGET !== "rust")("D-066: deleteSplits is refused by count abov
     console.log(`deleteSplits(500k): refused by count in ${Date.now() - t0} ms`);
     expect(seeder.count("update")).toBe(relayed);
     expect(attacker.c.messages.filter((m) => m.type === "saved" && m.seq !== undefined)).toHaveLength(0);
-    const after = await textNow(w, projectId);
+    // D-074: the refusal is a strike that leaves the sender's account in debt, so another account peeks.
+    const peeker = createUser(w.db, "Peeker");
+    addCollaborator(w.db, projectId, peeker, "write");
+    const after = await textNow(w, projectId, await authCookie(peeker));
     expect(after.lineage).not.toBe(lineage);
     expect(after.text).toBe("a".repeat(1_000_010));
   }, 180_000);

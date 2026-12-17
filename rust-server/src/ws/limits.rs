@@ -1,16 +1,22 @@
 //! Every number of the WebSocket protections (plan §3), the deadlines (§2.5) and the test hooks
-//! (PROPOSED D-055). Values marked "placeholder" are set by the calibration leaf (WS-13, §3.6).
-//! Implemented by WS-03.
+//! (PROPOSED D-055). The Yjs-dependent numbers were calibrated for yrs by WS-13 (§3.6, C1-C7):
+//! rust-server/docs/ws-limits.md gives each one's measurement and margin. The rules WS-13 found no
+//! value for at a 250 ms deadline were resolved by D-068 (2 s deadline, C2's two limits raised to
+//! match). Implemented by WS-03.
 //!
 //! Sources (D-059): Node v2 yjs-server.ts:78-81 (restores, sync buffer), Phase C apply-cost.ts:117-149
 //! (counts, covered structs, reset window), validate-update.ts:26-28 (4 clients; 2³¹ is
 //! `scan::MAX_CLOCK`), yjs-server.ts:85 (8 claims), :88 (slow log), apply-budget.ts:34-47
-//! (budgets), apply-pool.ts:24 (250 ms). Yjs-internal cost numbers are placeholders (R4).
+//! (budgets), apply-pool.ts:24 (250 ms, raised to 2 s by D-068.1). Yjs-internal cost numbers are re-measured on yrs (R4).
 
 use std::time::Duration;
 
-use crate::config::Config;
+use crate::config::{Config, V2Charge};
 use crate::http::json::js_trim;
+
+/// Phase C's process bucket (AB:42-43), for one core (D-070 multiplies it).
+const PROCESS_CAPACITY_PER_CORE_MS: f64 = 10_000.0;
+const PROCESS_REFILL_PER_CORE_MS: f64 = 700.0;
 
 #[derive(Debug, Clone)]
 pub struct Limits {
@@ -35,17 +41,18 @@ pub struct Limits {
     /// One frame's parse, checks and apply slower than this is logged, with `session_tag` (PY:88).
     pub slow_update: Duration,
 
-    // Cost (§3.2), placeholders until C2.
+    // Cost (§3.2), calibrated by C1-C2 (ws-limits.md). Counts are Phase C's (D-066.1).
     pub max_new_structs: u64,
     pub max_new_ranges: u64,
+    /// C2 at D-068.1's 2 s deadline: ≥ 2 × honest replace-all (ws-limits.md).
     pub max_bytes_moved: u64,
     pub max_covered: u64,
-    /// Placeholder until §3.6 C2.
     pub max_integration_steps: u64,
-    /// Placeholder until §3.6 C2.
+    /// C2 at D-068.1's 2 s deadline: as `max_bytes_moved` (ws-limits.md).
     pub max_merge_moves: u64,
 
-    // Budgets (§3.3), placeholders until C6; capacity in ms, refill in ms per second.
+    // Budgets (§3.3), copied from Phase C (K3); C6 checks honest typing against them.
+    // Capacity in ms, refill in ms per second.
     pub session_capacity_ms: f64,
     pub session_refill_ms: f64,
     pub identity_capacity_ms: f64,
@@ -63,7 +70,7 @@ pub struct Limits {
     pub kill_cooldown: Duration,
     pub bucket_idle_drop: Duration,
 
-    // Ceilings (§3.4), placeholders until C3-C5.
+    // Ceilings (§3.4), calibrated by C3-C5 (ws-limits.md).
     /// Estimated bytes per struct (B_STRUCT).
     pub bytes_per_struct: u64,
     pub soft_structs: u64,
@@ -80,8 +87,25 @@ pub struct Limits {
     /// Doc keys remembered for `reset_window` (LRU).
     pub reset_keys: usize,
 
-    // Apply process pool (§2.5), placeholders until C7.
+    // Frame memory and socket deadlines (review fixes RF-01, RF-02).
+    /// Bytes of frames queued or in process, per socket.
+    pub socket_inflight_bytes: u64,
+    /// The same, per document.
+    pub doc_inflight_bytes: u64,
+    /// The same, per process.
+    pub process_inflight_bytes: u64,
+    /// Awareness bytes a socket may send in a burst.
+    pub awareness_burst_bytes: u64,
+    /// Awareness bytes refilled per second.
+    pub awareness_refill_bytes: u64,
+    /// A socket that does not finish its close handshake within this is dropped.
+    pub close_timeout: Duration,
+    /// How long shutdown waits for the guard.
+    pub shutdown_guard_wait: Duration,
+
+    // Apply process pool (§2.5); C7 checks the deadlines (ws-limits.md).
     pub apply_workers: usize,
+    /// `YJS_APPLY_DEADLINE_MS` (D-068.1).
     pub apply_deadline: Duration,
     pub job_deadline: Duration,
     pub load_deadline: Duration,
@@ -91,6 +115,9 @@ pub struct Limits {
     pub idle_drop: Duration,
     /// Idle mirrors are dropped after this under memory pressure.
     pub idle_drop_pressure: Duration,
+
+    /// What a v2 update frame charges the session and identity budgets (`YJS_V2_CHARGE`, D-068.3).
+    pub v2_charge: V2Charge,
 }
 
 impl Limits {
@@ -152,6 +179,13 @@ impl Limits {
                 "compact_interval" => self.compact_interval = ms,
                 "reset_window" => self.reset_window = ms,
                 "reset_keys" => set(&mut self.reset_keys, usize::try_from(n)),
+                "socket_inflight_bytes" => self.socket_inflight_bytes = n,
+                "doc_inflight_bytes" => self.doc_inflight_bytes = n,
+                "process_inflight_bytes" => self.process_inflight_bytes = n,
+                "awareness_burst_bytes" => self.awareness_burst_bytes = n,
+                "awareness_refill_bytes" => self.awareness_refill_bytes = n,
+                "close_timeout" => self.close_timeout = ms,
+                "shutdown_guard_wait" => self.shutdown_guard_wait = ms,
                 "apply_workers" => set(&mut self.apply_workers, usize::try_from(n)),
                 "apply_deadline" => self.apply_deadline = ms,
                 "job_deadline" => self.job_deadline = ms,
@@ -166,6 +200,7 @@ impl Limits {
     }
 
     fn defaults(config: &Config) -> Limits {
+        let cores = config.process_budget_cores() as f64;
         Limits {
             max_message_bytes: 8 * 1024 * 1024,
             sync_buffer_bytes: config.yjs_sync_buffer_bytes,
@@ -181,17 +216,22 @@ impl Limits {
 
             max_new_structs: 150_000,
             max_new_ranges: 250_000,
-            max_bytes_moved: 3_125_000_000,
-            max_covered: 800_000,
+            // D-068.1: ≥ 2 × honest 2.35e10; 2 s / 30.3 ps per byte = 6.6e10.
+            max_bytes_moved: 25_000_000_000,
+            // C2: 125 ms / 68.4 ns per covered block (wideDelete), floored to 2 digits.
+            max_covered: 1_800_000,
+            // C2: 125 ms / 117 ns per step (rightNullEarlyOrigin), floored to 2 digits.
             max_integration_steps: 1_000_000,
-            max_merge_moves: 300_000_000,
+            // D-068.1: ≥ 2 × honest 5.5e8; 2 s / 0.405 ns per move = 4.9e9.
+            max_merge_moves: 600_000_000,
 
             session_capacity_ms: 2_000.0,
             session_refill_ms: 200.0,
             identity_capacity_ms: 6_000.0,
             identity_refill_ms: 600.0,
-            process_capacity_ms: 10_000.0,
-            process_refill_ms: 700.0,
+            // D-070: Phase C's single-thread 10,000 ms and 700 ms/s, times the cores.
+            process_capacity_ms: PROCESS_CAPACITY_PER_CORE_MS * cores,
+            process_refill_ms: PROCESS_REFILL_PER_CORE_MS * cores,
             process_spend_window: Duration::from_secs(10),
             refusals_to_stop: 3,
             refusal_window: Duration::from_secs(5 * 60),
@@ -200,9 +240,12 @@ impl Limits {
             kill_cooldown: Duration::from_secs(5 * 60),
             bucket_idle_drop: Duration::from_secs(10 * 60),
 
-            bytes_per_struct: 200,
-            soft_structs: 750_000,
-            hard_structs: 1_250_000,
+            // C5: yrs heap per struct minus text, worst of 200k, 500k and 1M structs.
+            bytes_per_struct: 214,
+            // C4: 3 × and 5 × V2_MAX = 200,221 structs (C3: the largest whole-state frame
+            // within 8 MiB of JSON).
+            soft_structs: 600_663,
+            hard_structs: 1_001_105,
             memory_budget_bytes: config.yjs_memory_budget_mb.saturating_mul(1024 * 1024),
             compact_quiet: Duration::from_secs(5),
             compact_interval: Duration::from_secs(10 * 60),
@@ -210,14 +253,26 @@ impl Limits {
             reset_window: Duration::from_secs(10),
             reset_keys: 10_000,
 
+            socket_inflight_bytes: 16 * 1024 * 1024,
+            doc_inflight_bytes: 32 * 1024 * 1024,
+            process_inflight_bytes: 256 * 1024 * 1024,
+            awareness_burst_bytes: 8 * 1024 * 1024,
+            awareness_refill_bytes: 64 * 1024,
+            close_timeout: Duration::from_secs(30),
+            shutdown_guard_wait: Duration::from_secs(1),
+
             apply_workers: config.apply_workers(),
-            apply_deadline: Duration::from_millis(250),
+            // D-068.1: 2,000 ms by default (`YJS_APPLY_DEADLINE_MS`): honest replace-all fits at more
+            // than 4 × slowdown (C7); was Phase C's 250 ms.
+            apply_deadline: config.yjs_apply_deadline,
             job_deadline: Duration::from_secs(2),
             load_deadline: Duration::from_secs(30),
             large_structs: 500_000,
             quarantine_for: Duration::from_secs(10 * 60),
             idle_drop: Duration::from_secs(10 * 60),
             idle_drop_pressure: Duration::from_secs(30),
+
+            v2_charge: config.yjs_v2_charge,
         }
     }
 }
@@ -261,7 +316,7 @@ mod tests {
         assert_eq!(l.refusals_to_stop, 1);
         assert_eq!(l.max_message_bytes, 1024);
         // Untouched fields keep their defaults.
-        assert_eq!(l.max_covered, 800_000);
+        assert_eq!(l.max_covered, 1_800_000);
         assert_eq!(l.job_deadline, Duration::from_secs(2));
     }
 
@@ -296,14 +351,59 @@ mod tests {
         let l = limits("");
         assert_eq!((l.max_restores, l.restore_window, l.sync_buffer_bytes), (5, Duration::from_secs(10), 8 * 1024 * 1024));
         assert_eq!((l.max_new_struct_clients, l.max_claims_per_session, l.slow_update), (4, 8, Duration::from_secs(1)));
-        assert_eq!((l.max_new_structs, l.max_new_ranges, l.max_covered), (150_000, 250_000, 800_000));
-        assert_eq!((l.max_integration_steps, l.max_merge_moves, l.reset_window), (1_000_000, 300_000_000, Duration::from_secs(10)));
+        assert_eq!((l.max_new_structs, l.max_new_ranges, l.max_covered), (150_000, 250_000, 1_800_000));
+        assert_eq!((l.bytes_per_struct, l.soft_structs, l.hard_structs), (214, 600_663, 1_001_105));
+        // D-068.1: the 2 s deadline and C2's two limits sized to it.
+        assert_eq!((l.max_integration_steps, l.max_merge_moves, l.reset_window), (1_000_000, 600_000_000, Duration::from_secs(10)));
+        assert_eq!(l.max_bytes_moved, 25_000_000_000);
         assert_eq!((l.session_capacity_ms, l.session_refill_ms, l.identity_capacity_ms, l.identity_refill_ms), (2_000.0, 200.0, 6_000.0, 600.0));
-        assert_eq!((l.process_capacity_ms, l.process_refill_ms, l.process_spend_window), (10_000.0, 700.0, Duration::from_secs(10)));
+        let cores = std::thread::available_parallelism().map_or(1, |n| n.get()) as f64;
+        assert_eq!((l.process_capacity_ms, l.process_refill_ms, l.process_spend_window), (10_000.0 * cores, 700.0 * cores, Duration::from_secs(10)));
         assert_eq!((l.refusals_to_stop, l.refusal_window, l.bucket_idle_drop), (3, Duration::from_secs(300), Duration::from_secs(600)));
         assert_eq!((l.kills_to_cooldown, l.kill_window, l.kill_cooldown), (2, Duration::from_secs(300), Duration::from_secs(300)));
-        assert_eq!((l.apply_deadline, l.saved_seq_sessions, l.saved_seq_docs), (Duration::from_millis(250), 100, 10_000));
+        assert_eq!((l.apply_deadline, l.saved_seq_sessions, l.saved_seq_docs), (Duration::from_millis(2_000), 100, 10_000));
+        // D-068.2: the memory budget default is 1536 MiB.
+        assert_eq!(l.memory_budget_bytes, 1536 * 1024 * 1024);
+        // D-068.3: session and identity budgets charge the reduced part of a v2 frame.
+        assert_eq!(l.v2_charge, V2Charge::Reduced);
+        // Review fixes RF-00: frame memory, awareness refill and the socket deadlines.
+        assert_eq!((l.socket_inflight_bytes, l.doc_inflight_bytes, l.process_inflight_bytes), (16 << 20, 32 << 20, 256 << 20));
+        assert_eq!((l.awareness_burst_bytes, l.awareness_refill_bytes), (8 << 20, 64 * 1024));
+        assert_eq!((l.close_timeout, l.shutdown_guard_wait), (Duration::from_secs(30), Duration::from_secs(1)));
         assert_eq!(limits("slow_update=5").slow_update, Duration::from_millis(5));
+    }
+
+    // D-068: YJS_APPLY_DEADLINE_MS and YJS_V2_CHARGE feed Limits; YJS_TEST_LIMITS applies on top.
+    #[test]
+    fn d068_env_feeds_limits_and_test_limits_win() {
+        let env = |pairs: &'static [(&'static str, &'static str)]| {
+            let map: HashMap<String, String> = pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+            Limits::from_config(&Config::from_lookup(move |k| map.get(k).cloned()).unwrap())
+        };
+        let l = env(&[("YJS_APPLY_DEADLINE_MS", "900"), ("YJS_V2_CHARGE", "full")]);
+        assert_eq!((l.apply_deadline, l.v2_charge), (Duration::from_millis(900), V2Charge::Full));
+        let l = env(&[("YJS_APPLY_DEADLINE_MS", "900"), ("YJS_TEST_LIMITS", "apply_deadline=40")]);
+        assert_eq!(l.apply_deadline, Duration::from_millis(40));
+    }
+
+    // D-070: the process bucket is Phase C's numbers times the cores.
+    #[test]
+    fn d070_process_budget_scales_with_cores() {
+        let env = |pairs: &[(&str, &str)]| {
+            let map: HashMap<String, String> = pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+            Limits::from_config(&Config::from_lookup(move |k| map.get(k).cloned()).unwrap())
+        };
+        let cores = std::thread::available_parallelism().map_or(1, |n| n.get()) as f64;
+        let l = env(&[]);
+        assert_eq!((l.process_capacity_ms, l.process_refill_ms), (10_000.0 * cores, 700.0 * cores));
+        let l = env(&[("YJS_PROCESS_BUDGET_CORES", "4")]);
+        assert_eq!((l.process_capacity_ms, l.process_refill_ms), (40_000.0, 2_800.0));
+        for bad in ["0", "x", "-2", "1.5"] {
+            let l = env(&[("YJS_PROCESS_BUDGET_CORES", bad)]);
+            assert_eq!((l.process_capacity_ms, l.process_refill_ms), (10_000.0 * cores, 700.0 * cores), "{bad}");
+        }
+        let l = env(&[("YJS_PROCESS_BUDGET_CORES", "4"), ("YJS_TEST_LIMITS", "process_capacity_ms=5,process_refill_ms=3")]);
+        assert_eq!((l.process_capacity_ms, l.process_refill_ms), (5.0, 3.0));
     }
 
     #[test]

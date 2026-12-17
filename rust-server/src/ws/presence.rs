@@ -9,9 +9,10 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, Mutex};
 
 use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
 
 use super::protocol::{presence_msg, PresenceUser};
-use super::route::push_text;
+use super::route::{push_text, send_checked};
 use super::types::{Out, WsUser};
 
 /// One socket of a project: its user (None: anonymous) and its writer.
@@ -20,12 +21,25 @@ struct Member {
     user: Option<WsUser>,
     out: mpsc::UnboundedSender<Out>,
     queued: Arc<AtomicUsize>,
+    /// The share link that raised its permission (D-079), and the token that closes it.
+    link_id: Option<String>,
+    revoke: CancellationToken,
 }
 
-/// Every socket of every project, in join order (`projectPresence`).
-#[derive(Clone, Default)]
+/// Every socket of every project, in join order (`projectPresence`). A broadcast follows the
+/// send rule (`send_checked`, I4): a socket with more than `limit` bytes queued is closed 1013
+/// instead (Rust-only; Node has no presence limit).
+#[derive(Clone)]
 pub struct Presence {
     projects: Arc<Mutex<HashMap<String, Vec<Member>>>>,
+    limit: u64,
+}
+
+/// No limit.
+impl Default for Presence {
+    fn default() -> Presence {
+        Presence::with_limit(u64::MAX)
+    }
 }
 
 impl Presence {
@@ -33,11 +47,19 @@ impl Presence {
         Presence::default()
     }
 
+    /// Presence whose broadcasts close sockets with more than `limit` bytes queued.
+    pub fn with_limit(limit: u64) -> Presence {
+        Presence { projects: Arc::default(), limit }
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, Vec<Member>>> {
         self.projects.lock().unwrap_or_else(|p| p.into_inner())
     }
 
     /// Adds a socket to its project and sends the new list to the whole project (ys:796-798).
+    /// `link_id` is the share link that raised the socket's permission; `revoke` is cancelled
+    /// when that link is revoked (D-079, Rust-only).
+    #[allow(clippy::too_many_arguments)]
     pub fn join(
         &self,
         project_id: &str,
@@ -45,11 +67,13 @@ impl Presence {
         user: Option<WsUser>,
         out: mpsc::UnboundedSender<Out>,
         queued: Arc<AtomicUsize>,
+        link_id: Option<String>,
+        revoke: CancellationToken,
     ) {
         let mut projects = self.lock();
         let members = projects.entry(project_id.to_owned()).or_default();
-        members.push(Member { conn_id, user, out, queued });
-        broadcast(members);
+        members.push(Member { conn_id, user, out, queued, link_id, revoke });
+        broadcast(members, self.limit, Some(conn_id));
     }
 
     /// Removes a socket; the project is forgotten when it was the last one, else the rest get
@@ -62,8 +86,21 @@ impl Presence {
         if members.is_empty() {
             projects.remove(project_id);
         } else {
-            broadcast(members);
+            broadcast(members, self.limit, None);
         }
+    }
+
+    /// Cancels the revoke token of every socket of the project whose permission the link
+    /// raised (D-079); returns how many. Their readers close them 1013 ACCESS_CHANGED.
+    pub fn revoke_link(&self, project_id: &str, link_id: &str) -> usize {
+        let projects = self.lock();
+        let Some(members) = projects.get(project_id) else { return 0 };
+        let mut n = 0;
+        for m in members.iter().filter(|m| m.link_id.as_deref() == Some(link_id)) {
+            m.revoke.cancel();
+            n += 1;
+        }
+        n
     }
 
     /// The list a `presence` message carries for this project now.
@@ -109,11 +146,18 @@ fn presence_users(members: &[Member]) -> Vec<PresenceUser> {
 }
 
 /// `broadcastPresence`: the list to every socket of the project. A socket whose writer has
-/// stopped (closed) is skipped, as Node skips sockets that are not open.
-fn broadcast(members: &[Member]) {
+/// stopped (closed) is skipped, as Node skips sockets that are not open; one with more than
+/// `limit` bytes queued is closed 1013 instead (`send_checked`). The socket that is `joining`
+/// gets its list unchecked: it is part of its connect, right behind its sync (queued unchecked,
+/// O4), which may alone be over the limit for an honest large document.
+fn broadcast(members: &[Member], limit: u64, joining: Option<u64>) {
     let msg: Arc<str> = presence_msg(&presence_users(members)).into();
     for m in members {
-        push_text(&m.out, &m.queued, msg.clone());
+        if Some(m.conn_id) == joining {
+            push_text(&m.out, &m.queued, msg.clone());
+        } else {
+            send_checked(&m.out, &m.queued, msg.clone(), limit);
+        }
     }
 }
 
@@ -131,7 +175,7 @@ mod tests {
     fn join(p: &Presence, project: &str, id: u64, u: Option<WsUser>) -> (Rx, Arc<AtomicUsize>) {
         let (tx, rx) = mpsc::unbounded_channel();
         let q = Arc::new(AtomicUsize::new(0));
-        p.join(project, id, u, tx, q.clone());
+        p.join(project, id, u, tx, q.clone(), None, CancellationToken::new());
         (rx, q)
     }
 
@@ -218,5 +262,25 @@ mod tests {
         let (mut b, _) = join(&p, "p", 2, user("u2", "Two"));
         assert!(last(&mut b).is_some());
         assert_eq!(qa.load(Ordering::SeqCst), before);
+    }
+
+    #[test]
+    fn a_member_over_the_limit_is_closed_1013() {
+        use crate::ws::protocol::{CLOSE_TRY_AGAIN, SEND_BUFFER_FULL};
+        let p = Presence::with_limit(100);
+        let (mut a, qa) = join(&p, "p", 1, user("u1", "One"));
+        // Nothing drains `a`: its first list (87 bytes) is queued, under the limit.
+        assert!(last(&mut a).is_some());
+        qa.store(101, Ordering::SeqCst);
+        let (mut b, _) = join(&p, "p", 2, user("u2", "Two"));
+        assert!(last(&mut b).is_some());
+        assert!(matches!(a.try_recv(), Ok(Out::Close(c, r)) if c == CLOSE_TRY_AGAIN && r == SEND_BUFFER_FULL));
+        assert_eq!(qa.load(Ordering::SeqCst), 101, "nothing more is queued");
+        // A joiner's own list is part of its connect: never refused, even behind a large sync.
+        let (tx, mut c) = mpsc::unbounded_channel();
+        let qc = Arc::new(AtomicUsize::new(1000));
+        p.join("p", 3, user("u3", "Three"), tx, qc.clone(), None, CancellationToken::new());
+        assert!(last(&mut c).is_some());
+        assert!(c.try_recv().is_err(), "no close");
     }
 }

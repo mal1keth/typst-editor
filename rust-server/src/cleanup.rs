@@ -64,16 +64,23 @@ async fn delete_stale_guests_with(
         match result {
             Ok(None) => {}
             Ok(Some(project_ids)) => {
-                state.storage.remove_project_dirs(&project_ids);
-                for id in &project_ids {
-                    state.collab.discard(id, None).await;
-                }
+                remove_and_discard(state, &project_ids).await;
                 deleted += 1;
             }
             Err(e) => tracing::error!("Cleanup: could not delete idle guest {id}: {e}"),
         }
     }
     Ok(deleted)
+}
+
+/// Remove each project's directory and discard its open document, holding that project's guard
+/// (as `delete_project` does), so a save or sync in flight cannot interleave with the removal.
+pub(crate) async fn remove_and_discard(state: &AppState, ids: &[String]) {
+    for id in ids {
+        let _guard = state.project_locks.lock(id).await;
+        state.storage.remove_project_dirs(std::slice::from_ref(id));
+        state.collab.discard(id, None).await;
+    }
 }
 
 async fn run_cleanup(state: &AppState) -> Result<usize, AppError> {
@@ -149,6 +156,22 @@ mod tests {
             .call(move |c| Ok(c.query_row("SELECT count(*) FROM users WHERE id = ?1", [id], |r| r.get::<_, i64>(0))? > 0))
             .await
             .unwrap()
+    }
+
+    #[tokio::test]
+    async fn removal_waits_for_the_project_guard() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(dir.path());
+        st.storage.write_file("held", "a.typ", b"x").unwrap();
+        let guard = st.project_locks.lock("held").await;
+        let s2 = st.clone();
+        let task = tokio::spawn(async move { remove_and_discard(&s2, &["held".to_string()]).await });
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert!(st.storage.project_dir("held").unwrap().exists(), "removal must wait for the guard");
+        assert!(!task.is_finished());
+        drop(guard);
+        tokio::time::timeout(Duration::from_secs(2), task).await.unwrap().unwrap();
+        assert!(!st.storage.project_dir("held").unwrap().exists());
     }
 
     #[tokio::test]

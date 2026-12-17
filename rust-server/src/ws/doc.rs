@@ -23,6 +23,7 @@
 #[path = "frames.rs"]
 mod frames;
 mod save;
+pub use save::{scan_recovery, write_recovery_file};
 #[cfg(test)]
 mod tests;
 
@@ -48,6 +49,15 @@ use super::scan::{KnownDeletes, TEXT_KEY};
 use super::sessions::SavedSeqs;
 use super::types::{AttachReply, ConnInit, DocCmd, Out, Permission, WsUser};
 use super::validate::Owners;
+
+/// Test seam (I5): the actor of generation `.0` sleeps `.1` right after spawning a timer, as an
+/// actor preempted there would.
+#[cfg(test)]
+pub(crate) static ARM_DELAY: Mutex<Option<(u64, Duration)>> = Mutex::new(None);
+
+/// Test seam (I1): an actor panics on this frame.
+#[cfg(test)]
+pub(crate) const PANIC_FRAME: &str = "{\"type\":\"__rf_panic__\"}";
 
 /// What an actor needs from the registry (WS-08a's `Collab`; wired by WS-08c).
 pub trait DocRegistry: Send + Sync + 'static {
@@ -138,11 +148,16 @@ pub fn start(
 
 fn run(env: DocEnv, rx: mpsc::UnboundedReceiver<DocCmd>) {
     let (registry, ledger, gen) = (env.registry.clone(), env.ledger.clone(), env.gen);
+    let (pool, handle) = (env.pool.clone(), env.handle.clone());
     let key = doc_key(&env.project_id, &env.file_path);
     let served = std::panic::catch_unwind(AssertUnwindSafe(move || Actor::serve(env, rx)));
     if served.is_err() {
-        // Its sockets' senders are gone with the actor, which ends them; the next open rebuilds.
+        // The mailbox and every socket's sender are dropped with the actor: each socket's reader
+        // sees its document closed and closes itself 1011 (D-072). The next open rebuilds.
         tracing::error!("Yjs: the actor of document {key:?} panicked; dropping the document");
+        if let Some(pool) = pool {
+            handle.block_on(pool.drop_doc(gen));
+        }
         ledger.remove(gen);
         registry.release(&key, gen);
     }
@@ -196,9 +211,14 @@ struct InFlight {
     seqs: Vec<(String, f64)>,
     editors: Vec<String>,
     first_editor: Option<String>,
+    /// I7: users whose edits landed while this save ran, in order; they stay recent editors
+    /// after the write (Node clears recentEditors at write time, ys:513).
+    edited_after: Vec<String>,
     lock: LockMode,
     cancel: Option<oneshot::Sender<()>>,
     cancelled: bool,
+    /// Set by a shutdown save that wrote a recovery file instead of the live file (D-076).
+    recovered: Arc<std::sync::atomic::AtomicBool>,
     waiters: Vec<FlushWaiter>,
 }
 
@@ -245,6 +265,8 @@ pub(super) struct Actor {
     next_job: u64,
     inflight: Option<InFlight>,
     pending_flush: Vec<FlushWaiter>,
+    /// The version a shutdown save wrote to a recovery file (D-076).
+    recovered_version: Option<u64>,
     phase: Phase,
     attach_waiters: Vec<oneshot::Sender<AttachReply>>,
     end_waiters: Vec<oneshot::Sender<()>>,
@@ -330,6 +352,7 @@ impl Actor {
             next_job: 0,
             inflight: None,
             pending_flush: Vec::new(),
+            recovered_version: None,
             phase: Phase::Live,
             attach_waiters: Vec::new(),
             end_waiters: Vec::new(),
@@ -360,7 +383,11 @@ impl Actor {
     fn dispatch(&mut self, cmd: DocCmd) {
         match cmd {
             DocCmd::Attach { conn, missing, reply } => self.attach(conn, missing, reply),
-            DocCmd::Frame { conn_id, text } => {
+            DocCmd::Frame { conn_id, text, .. } => {
+                #[cfg(test)]
+                if text == PANIC_FRAME {
+                    panic!("injected actor panic");
+                }
                 if self.phase == Phase::Live {
                     self.on_frame(conn_id, &text);
                 }
@@ -409,7 +436,13 @@ impl Actor {
             restores: VecDeque::new(),
         });
         self.env.ledger.set_sockets(self.env.gen, self.conns.len());
-        self.send_sync(self.conns.len() - 1);
+        // D-078.1: the connect sync is charged to the identity and the process; it never
+        // refuses the new socket.
+        let started = Instant::now();
+        let i = self.conns.len() - 1;
+        self.send_sync(i);
+        let ms = started.elapsed().as_secs_f64() * 1000.0;
+        self.env.budgets.charge_rebuild(Some(&self.conns[i].identity), ms);
         let _ = reply.send(AttachReply::Attached);
     }
 
@@ -419,8 +452,9 @@ impl Actor {
         self.conns.remove(i);
         self.env.ledger.set_sockets(self.env.gen, self.conns.len());
         if self.conns.is_empty() && self.phase == Phase::Live && self.gc_due.is_none() {
-            let h = self.arm(self.env.gc_delay, || DocCmd::GcTimer);
-            self.gc_due = Some((Instant::now() + self.env.gc_delay, h));
+            let at = Instant::now() + self.env.gc_delay;
+            let h = self.arm(at, || DocCmd::GcTimer);
+            self.gc_due = Some((at, h));
         }
     }
 
@@ -515,16 +549,23 @@ impl Actor {
         self.env.ledger.set_mirror_used(self.env.gen, self.mirror.last_used());
     }
 
-    /// §3.4's `DropMirror` for this document: the ledger is over budget and its plan names this
-    /// document's idle mirror; it reloads on the next frame.
-    fn drop_idle_mirror(&mut self) {
+    /// §3.4's relief for this document (M2): the ledger is over budget and its plan names it.
+    /// `Unload`: a live document with no socket unloads quietly (a Gc ending: saved, released,
+    /// no close; a socket that attached since the plan was made keeps it loaded). `DropMirror`:
+    /// its idle mirror is dropped; it reloads on the next frame.
+    fn relieve_self(&mut self) {
         use super::ceilings::Relief;
         let ledger = &self.env.ledger;
         if !ledger.over_budget() {
             return;
         }
+        let gen = self.env.gen;
         let plan = ledger.relief(Instant::now(), self.env.limits.idle_drop_pressure);
-        if plan.contains(&Relief::DropMirror(self.env.gen)) {
+        if plan.contains(&Relief::Unload(gen)) {
+            if self.conns.is_empty() && self.phase == Phase::Live {
+                self.begin_unload(Ending::Gc);
+            }
+        } else if plan.contains(&Relief::DropMirror(gen)) {
             self.mirror.drop_mirror();
             self.note_mirror();
         }
@@ -576,22 +617,32 @@ impl Actor {
         if let Some((_, h)) = self.quiet_due.take() {
             h.abort();
         }
-        let after = self.env.limits.compact_quiet;
-        let h = self.arm(after, || DocCmd::QuietTimer);
-        self.quiet_due = Some((Instant::now() + after, h));
+        let at = Instant::now() + self.env.limits.compact_quiet;
+        let h = self.arm(at, || DocCmd::QuietTimer);
+        self.quiet_due = Some((at, h));
     }
 
     // ── Timers ─────────────────────────────────────────────────────────
 
-    fn arm(&self, after: Duration, cmd: fn() -> DocCmd) -> AbortHandle {
+    /// A timer posting `cmd` at `at`: the deadline is taken once, by the caller, before the
+    /// spawn, so the timer never fires before the `due` check's deadline (I5).
+    fn arm(&self, at: Instant, cmd: fn() -> DocCmd) -> AbortHandle {
         let tx = self.own.clone();
-        self.env
+        let h = self
+            .env
             .handle
             .spawn(async move {
-                tokio::time::sleep(after).await;
+                tokio::time::sleep_until(tokio::time::Instant::from_std(at)).await;
                 let _ = tx.send(cmd());
             })
-            .abort_handle()
+            .abort_handle();
+        #[cfg(test)]
+        if let Some((gen, d)) = *ARM_DELAY.lock().unwrap_or_else(|e| e.into_inner()) {
+            if gen == self.env.gen {
+                std::thread::sleep(d);
+            }
+        }
+        h
     }
 
     fn due(slot: &mut Option<(Instant, AbortHandle)>) -> bool {
@@ -609,8 +660,9 @@ impl Actor {
         if self.save_due.is_some() {
             return;
         }
-        let h = self.arm(self.env.save_debounce, || DocCmd::SaveTimer);
-        self.save_due = Some((Instant::now() + self.env.save_debounce, h));
+        let at = Instant::now() + self.env.save_debounce;
+        let h = self.arm(at, || DocCmd::SaveTimer);
+        self.save_due = Some((at, h));
     }
 
     fn on_save_timer(&mut self) {
@@ -639,8 +691,8 @@ impl Actor {
         if self.phase != Phase::Live {
             return;
         }
-        self.drop_idle_mirror();
-        if !Self::due(&mut self.quiet_due) {
+        self.relieve_self();
+        if self.phase != Phase::Live || !Self::due(&mut self.quiet_due) {
             return;
         }
         let growth = classify(self.structs, self.est_bytes, &self.env.limits);
@@ -692,6 +744,18 @@ impl Actor {
 
     fn begin_unload(&mut self, why: Ending) {
         self.cancel_timers();
+        if why == Ending::Shutdown {
+            // D-076: a save still waiting for the project guard is cancelled; the final save,
+            // whose wait is bounded, replaces it.
+            if let Some(f) = self.inflight.as_mut() {
+                if f.lock == LockMode::Acquire && !f.cancelled {
+                    f.cancelled = true;
+                    if let Some(c) = f.cancel.take() {
+                        let _ = c.send(());
+                    }
+                }
+            }
+        }
         self.phase = Phase::Unloading { why, final_due: true };
         self.next_persist();
     }
@@ -764,16 +828,16 @@ fn answer_gone(cmd: DocCmd) {
     }
 }
 
-/// The file could not be read (ys:624-634): every socket queued so far is refused 1008
-/// "File cannot be opened", then the entry is released.
+/// The file could not be read (ys:624-634): every socket queued so far is answered `Refused`
+/// (the route closes it 1008 "File cannot be opened", with no presence; M3), then the entry is
+/// released.
 fn refuse_all(env: &DocEnv, key: &str, rx: &mut mpsc::UnboundedReceiver<DocCmd>) {
     // The opener's Attach follows the spawn: wait for it, then take what else is queued.
     let first = rx.blocking_recv();
     for cmd in first.into_iter().chain(std::iter::from_fn(|| rx.try_recv().ok())) {
         match cmd {
-            DocCmd::Attach { conn, reply, .. } => {
-                let _ = conn.out.send(Out::Close(proto::CLOSE_POLICY, proto::CANNOT_OPEN.to_owned()));
-                let _ = reply.send(AttachReply::Attached);
+            DocCmd::Attach { reply, .. } => {
+                let _ = reply.send(AttachReply::Refused);
             }
             other => answer_gone(other),
         }

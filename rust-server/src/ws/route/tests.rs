@@ -151,7 +151,7 @@ fn fake_actor(spawn: ActorSpawn, log: Log, gone: bool) {
                     conns.push(conn);
                     let _ = reply.send(AttachReply::Attached);
                 }
-                DocCmd::Frame { conn_id, text } => note(format!("frame {conn_id} {text}")),
+                DocCmd::Frame { conn_id, text, .. } => note(format!("frame {conn_id} {text}")),
                 DocCmd::Detach { conn_id } => {
                     conns.retain(|c| c.id != conn_id);
                     note(format!("detach {conn_id}"));
@@ -392,7 +392,7 @@ async fn attach_gives_sync_then_presence_and_conn_details() {
     assert!(a.text().await.contains(r#""displayName":"Anonymous""#));
     let log = w.log();
     assert!(log[0].starts_with("attach 1 proj1:main.typ conn=1 missing=false perm=Owner id=user:owner seq=owner:tab-0001 owner=sid:tab-0001"), "{log:?}");
-    assert!(log[1].starts_with("attach 2 proj1:ro.typ conn=2 missing=false perm=Read id=user:owner seq="), "{log:?}");
+    assert!(log[1].starts_with("attach 2 proj1:ro.typ conn=2 missing=false perm=Read id=links:owner seq="), "{log:?}");
     // A second socket on the same file joins the same actor.
     let mut b = w.open("main.typ", V2, Some("writer")).await;
     assert_eq!(b.text().await, r#"{"type":"sync","gen":1}"#);
@@ -472,7 +472,8 @@ async fn the_writer_counts_queued_bytes_and_the_send_rule_closes_1013() {
     let gate = Arc::new(Gate::default());
     gate.set_closed(true);
     let sink = FakeSocket { inbound, sent: sent_tx, gate: gate.clone() };
-    let writer = tokio::spawn(write_loop(sink, rx, queued.clone()));
+    // SWARM-PATCH(RF-02): write_loop takes the close timeout and its close watch (D-075).
+    let writer = tokio::spawn(write_loop(sink, rx, queued.clone(), Duration::from_secs(30), tokio::sync::watch::channel(None).0));
     let limit = 10u64;
     assert!(send_checked(&out, &queued, "0123456789".into(), limit));
     assert!(send_checked(&out, &queued, "x".into(), limit));
@@ -589,3 +590,7 @@ fn max_message_is_8_mib() {
     assert!(src.contains("ws.max_message_size(max).max_frame_size(max)"));
     assert!(src.contains("let max = state.collab.limits().max_message_bytes;"));
 }
+
+mod rf_helpers;
+mod rf02_socket;
+mod rf05_access;

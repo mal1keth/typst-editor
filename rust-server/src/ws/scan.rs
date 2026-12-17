@@ -111,6 +111,9 @@ fn walk(frame: &[u8]) -> Result<Walk, ScanError> {
             // An origin's clock past u32 is unreadable to yrs (Yjs would hold the item back).
             let origin = if info & 0b1000_0000 != 0 { Some((r.uint()?, r.u32()?)) } else { None };
             let right_origin = if info & 0b0100_0000 != 0 { Some((r.uint()?, r.u32()?)) } else { None };
+            // M1: no struct ends at a clock of 2³¹ or more, so such an origin can never
+            // integrate (Node v2 holds it pending, then 1008); refused as a clock past 2³¹.
+            over_clock |= [origin, right_origin].iter().flatten().any(|o| u64::from(o.1) >= MAX_CLOCK);
             if origin.is_none() && right_origin.is_none() {
                 if r.uint()? == 1 {
                     let key = r.string()?;
@@ -592,6 +595,20 @@ mod tests {
         let moved = |clock: u64| res(&[&[1, 1, 7][..], &Bytes::default().tap(|b| b.uint(clock)).0[..], &bytes[4..]].concat());
         assert_eq!(moved(MAX_CLOCK - 2), M);
         assert_eq!(moved(MAX_CLOCK - 3), Ok(()));
+    }
+
+    /// M1 (RF-03): an origin or right-origin clock of 2³¹ or more is a clock past 2³¹.
+    #[test]
+    fn origin_clock_bounds() {
+        let with = |origin: Option<(u64, u64)>, right: Option<(u64, u64)>| {
+            res(&one_struct(|b| str_item(b, origin, right, "x"), &[0]))
+        };
+        assert_eq!(with(Some((12345, MAX_CLOCK - 1)), None), Ok(()));
+        assert_eq!(with(Some((12345, MAX_CLOCK)), None), M);
+        assert_eq!(with(Some((12345, u64::from(u32::MAX))), None), M);
+        assert_eq!(with(None, Some((12345, MAX_CLOCK - 1))), Ok(()));
+        assert_eq!(with(None, Some((12345, MAX_CLOCK))), M);
+        assert_eq!(with(Some((12345, 3)), Some((12345, MAX_CLOCK))), M);
     }
 
     #[test]

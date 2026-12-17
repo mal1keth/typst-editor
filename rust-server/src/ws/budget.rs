@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 
 use super::limits::Limits;
+use crate::config::V2Charge;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BudgetRefusal {
@@ -17,6 +18,36 @@ pub enum BudgetRefusal {
     SlowDown,
     /// 1008, same reason.
     Stop,
+}
+
+/// The measured parts of one v2 update frame, in milliseconds (D-068.3).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct FrameParts {
+    /// The JSON parse of the frame.
+    pub parse_ms: f64,
+    /// The whole-frame scan (`scan::scan_update_v1`).
+    pub scan_ms: f64,
+    /// Everything after the scan: reduce, estimate, the mirror's and main's apply, the replies.
+    pub rest_ms: f64,
+    /// The frame carried no new content after reduction (a repeated state).
+    pub nothing_new: bool,
+}
+
+impl FrameParts {
+    /// The frame's whole time: what the process-wide budget is charged (AB:42-43).
+    pub fn full_ms(&self) -> f64 {
+        self.parse_ms + self.scan_ms + self.rest_ms
+    }
+
+    /// What the session and identity budgets are charged (D-068.3): under `Reduced`, the parse and
+    /// scan every honest whole-state frame pays are left out, unless the frame had nothing new;
+    /// under `Full`, everything.
+    pub fn session_ms(&self, mode: V2Charge) -> f64 {
+        match mode {
+            V2Charge::Reduced if !self.nothing_new => self.rest_ms,
+            _ => self.full_ms(),
+        }
+    }
 }
 
 /// The numbers of AB:15-32 (`BudgetConfig`).
@@ -35,6 +66,9 @@ struct Params {
     kill_window: f64,
     kills_to_cooldown: usize,
     cooldown: f64,
+    /// D-078: the awareness relay's byte bucket per identity.
+    awareness_burst: f64,
+    awareness_refill: f64,
 }
 
 impl Params {
@@ -54,6 +88,8 @@ impl Params {
             kill_window: ms(l.kill_window),
             kills_to_cooldown: l.kills_to_cooldown as usize,
             cooldown: ms(l.kill_cooldown),
+            awareness_burst: l.awareness_burst_bytes as f64,
+            awareness_refill: l.awareness_refill_bytes as f64,
         }
     }
 }
@@ -75,6 +111,8 @@ impl Default for Params {
             kill_window: 5.0 * 60_000.0,  // AB:45
             kills_to_cooldown: 2,         // AB:189
             cooldown: 5.0 * 60_000.0,     // AB:46
+            awareness_burst: 8_388_608.0, // D-078
+            awareness_refill: 65_536.0,   // D-078
         }
     }
 }
@@ -109,6 +147,8 @@ struct State {
     kills: HashMap<String, Vec<f64>>,
     /// When each identity's cooldown ends (AB:66).
     cooldowns: HashMap<String, f64>,
+    /// Each identity's awareness byte bucket (D-078).
+    awareness: HashMap<String, Bucket>,
     last_sweep: f64,
 }
 
@@ -140,6 +180,7 @@ impl State {
         let idle = self.p.idle;
         self.sessions.retain(|_, b| now - b.at <= idle);
         self.identities.retain(|_, b| now - b.at <= idle);
+        self.awareness.retain(|_, b| now - b.at <= idle);
         let keys: Vec<String> = self.spends.keys().cloned().collect();
         for k in keys {
             self.recent_spend(&k, now);
@@ -290,6 +331,7 @@ impl Budgets {
             spends: HashMap::new(),
             kills: HashMap::new(),
             cooldowns: HashMap::new(),
+            awareness: HashMap::new(),
             last_sweep: 0.0,
         };
         Budgets { state: Arc::new(Mutex::new(state)), clock }
@@ -320,16 +362,50 @@ impl Budgets {
         self.lock().in_debt(Some(sid), identity, now)
     }
 
+    /// D-078.2: may `identity` relay an awareness frame of `bytes`? A per-identity byte bucket
+    /// (burst `awareness_burst_bytes`, refilled `awareness_refill_bytes` per second, starting
+    /// full): spends and returns true iff its level covers the frame.
+    pub fn admit_awareness(&self, identity: &str, bytes: u64) -> bool {
+        let now = (self.clock)();
+        let mut st = self.lock();
+        st.sweep(now);
+        let (cap, refill) = (st.p.awareness_burst, st.p.awareness_refill);
+        let b = st
+            .awareness
+            .entry(identity.to_string())
+            .or_insert_with(|| Bucket { level: cap, at: now, strikes: Vec::new() });
+        b.level = cap.min(b.level + (now - b.at) * refill / 1000.0);
+        b.at = now;
+        let cost = bytes as f64;
+        if b.level >= cost {
+            b.level -= cost;
+            true
+        } else {
+            false
+        }
+    }
+
     /// Charge measured actor-thread milliseconds (AB:210-229 `chargeApplyTime`).
     pub fn charge(&self, sid: &str, identity: &str, ms: f64) -> Result<(), BudgetRefusal> {
+        self.charge_split(sid, identity, ms, ms)
+    }
+
+    /// Charge one v2 update frame (D-068.3): the session and identity budgets
+    /// [FrameParts::session_ms] under `mode`, the process budget (and the identity's recorded
+    /// spend, which picks whom it sheds) the frame's whole time.
+    pub fn charge_frame(&self, sid: &str, identity: &str, parts: &FrameParts, mode: V2Charge) -> Result<(), BudgetRefusal> {
+        self.charge_split(sid, identity, parts.session_ms(mode), parts.full_ms())
+    }
+
+    fn charge_split(&self, sid: &str, identity: &str, ms: f64, process_ms: f64) -> Result<(), BudgetRefusal> {
         let now = (self.clock)();
         let mut st = self.lock();
         st.sweep(now);
         let p = st.p;
         let s_over = spend(&mut st.sessions, sid, p.session_capacity, p.session_refill, ms, now);
         let i_over = spend(&mut st.identities, identity, p.identity_capacity, p.identity_refill, ms, now);
-        st.charge_process(ms, now);
-        st.note_spend(identity, ms, now);
+        st.charge_process(process_ms, now);
+        st.note_spend(identity, process_ms, now);
         if s_over {
             return Err(st.strike(sid, now));
         }
@@ -426,10 +502,13 @@ mod tests {
         let d = Params::default();
         assert_eq!((p.session_capacity, p.session_refill), (2000.0, 200.0));
         assert_eq!((p.identity_capacity, p.identity_refill), (6000.0, 600.0));
-        assert_eq!((p.process_capacity, p.process_refill), (10_000.0, 700.0));
+        // D-070: Limits scales the process bucket by the cores; Params::default stays Phase C's one thread.
+        let cores = std::thread::available_parallelism().map_or(1, |n| n.get()) as f64;
+        assert_eq!((p.process_capacity, p.process_refill), (10_000.0 * cores, 700.0 * cores));
         assert_eq!((p.strike_limit, p.kills_to_cooldown), (3, 2));
         assert_eq!((p.strike_window, p.idle, p.spend_window, p.kill_window, p.cooldown), (300_000.0, 600_000.0, 10_000.0, 300_000.0, 300_000.0));
-        assert_eq!(format!("{p:?}"), format!("{d:?}"));
+        let scaled = Params { process_capacity: 10_000.0 * cores, process_refill: 700.0 * cores, ..d };
+        assert_eq!(format!("{p:?}"), format!("{scaled:?}"));
     }
 
     // tb:171: a session over its bucket is refused 1013, then 1008 on the third strike.
@@ -549,6 +628,99 @@ mod tests {
         assert_eq!(b.charge("s", "u", 20.0), Err(BudgetRefusal::SlowDown));
     }
 
+    /// WS-13's C6 keystroke on a V2_MAX document at its p99 (ms): parse 30.3, admit 24.5 (most of it the scan).
+    fn keystroke(nothing_new: bool) -> FrameParts {
+        FrameParts { parse_ms: 30.3, scan_ms: 20.0, rest_ms: 4.5, nothing_new }
+    }
+
+    #[test]
+    fn frame_parts_split() {
+        let k = keystroke(false);
+        assert!((k.full_ms() - 54.8).abs() < 1e-9);
+        assert_eq!(k.session_ms(V2Charge::Reduced), 4.5);
+        assert!((k.session_ms(V2Charge::Full) - 54.8).abs() < 1e-9);
+        let r = keystroke(true);
+        assert!((r.session_ms(V2Charge::Reduced) - 54.8).abs() < 1e-9);
+    }
+
+    // D-068.3 (1): an honest typist's whole-state frames never drain the session or identity budget
+    // through their parse and scan, even at 4× (a frame every 200 ms for 10 minutes).
+    #[test]
+    fn d068_honest_keystrokes_never_drain_the_session() {
+        // The process bucket is out of the way here: one 4× typist's whole frames (1,096 ms/s) are more
+        // than its 700 ms/s refill, so on its own it would shed this (only) identity after about 25 s.
+        let (t, b) = make(|l| l.process_refill_ms = 1_000_000.0);
+        let slow = FrameParts { parse_ms: 4.0 * 30.3, scan_ms: 4.0 * 20.0, rest_ms: 4.0 * 4.5, nothing_new: false };
+        for n in 0..3_000 {
+            assert_eq!(b.admit_frame("s", "u"), Ok(()), "frame {n}");
+            assert_eq!(b.charge_frame("s", "u", &slow, V2Charge::Reduced), Ok(()), "frame {n}");
+            advance(&t, 200);
+        }
+        // The same frames charged in full (Phase C's posture) throttle the typist within seconds.
+        let (t, b) = make(|l| l.process_refill_ms = 1_000_000.0);
+        let refused = (0..3_000).position(|_| {
+            let r = b.charge_frame("s", "u", &slow, V2Charge::Full);
+            advance(&t, 200);
+            r.is_err()
+        });
+        assert!(refused.is_some_and(|n| n < 100), "{refused:?}");
+    }
+
+    // D-068.3 (2): a frame that re-sends a state with nothing new is charged in full, parse and scan
+    // included: 2,000 / 54.8 = 36.5, so the 37th back-to-back frame is refused, then 1008 by strikes.
+    #[test]
+    fn d068_repeated_state_is_charged_in_full() {
+        let (_t, b) = make(|_| {});
+        let repeat = keystroke(true);
+        for n in 0..36 {
+            assert_eq!(b.charge_frame("s", "u", &repeat, V2Charge::Reduced), Ok(()), "frame {n}");
+        }
+        assert_eq!(b.charge_frame("s", "u", &repeat, V2Charge::Reduced), Err(BudgetRefusal::SlowDown));
+        assert_eq!(b.admit_frame("s", "u"), Err(BudgetRefusal::SlowDown));
+        assert_eq!(b.admit_frame("s", "u"), Err(BudgetRefusal::Stop));
+        // The same count of frames with new content leaves the session far from empty.
+        let (_t, b) = make(|_| {});
+        for _ in 0..37 {
+            assert_eq!(b.charge_frame("s", "u", &keystroke(false), V2Charge::Reduced), Ok(()));
+        }
+    }
+
+    // D-068.3 (3): the process-wide budget charges every frame's whole time, and so does the spend
+    // that picks whom it sheds, while the session pays only the reduced part.
+    #[test]
+    fn d068_process_budget_charges_the_whole_frame() {
+        let (_t, b) = make(|l| {
+            l.process_capacity_ms = 100.0;
+            l.process_refill_ms = 0.0;
+        });
+        // Two honest frames: 9 ms to the session, 109.6 ms to the process, which is now below zero.
+        assert_eq!(b.charge_frame("s", "u", &keystroke(false), V2Charge::Reduced), Ok(()));
+        assert!(!b.overloaded_for("u"));
+        assert_eq!(b.charge_frame("s", "u", &keystroke(false), V2Charge::Reduced), Ok(()));
+        assert!(b.overloaded_for("u"));
+        assert_eq!(b.admit_connect("u"), Err(BudgetRefusal::SlowDown));
+        // A light identity is not the biggest spender: not shed.
+        assert_eq!(b.charge_frame("l", "light", &FrameParts { rest_ms: 1.0, ..Default::default() }, V2Charge::Reduced), Ok(()));
+        assert!(!b.overloaded_for("light"));
+    }
+
+    // YJS_V2_CHARGE=full: the session and identity budgets are charged the parse and scan too.
+    #[test]
+    fn d068_full_mode_charges_parse_and_scan() {
+        let (_t, b) = make(|l| {
+            l.session_capacity_ms = 100.0;
+            l.session_refill_ms = 0.0;
+        });
+        let parse_scan_only = FrameParts { parse_ms: 30.0, scan_ms: 30.0, rest_ms: 0.0, nothing_new: false };
+        // Reduced: parse and scan are free for the session.
+        for _ in 0..10 {
+            assert_eq!(b.charge_frame("r", "ur", &parse_scan_only, V2Charge::Reduced), Ok(()));
+        }
+        // Full: 60 ms each, so the second frame overdraws the 100 ms session.
+        assert_eq!(b.charge_frame("f", "uf", &parse_scan_only, V2Charge::Full), Ok(()));
+        assert_eq!(b.charge_frame("f", "uf", &parse_scan_only, V2Charge::Full), Err(BudgetRefusal::SlowDown));
+    }
+
     // tb:388 and AB:111-122: idle buckets are dropped by the sweep.
     #[test]
     fn idle_buckets_are_dropped() {
@@ -559,5 +731,27 @@ mod tests {
         assert_eq!(b.charge("s2", "u2", 1.0), Ok(()));
         assert_eq!(b.sizes(), (1, 1));
         assert!(b.admit_connect("u").is_ok());
+    }
+
+    // RF-01 (D-078.2): the awareness byte bucket.
+    #[test]
+    fn awareness_bucket_burst_refill_and_sweep() {
+        let (t, b) = make(|l| {
+            l.awareness_burst_bytes = 1000;
+            l.awareness_refill_bytes = 100;
+        });
+        assert!(b.admit_awareness("u", 400));
+        assert!(b.admit_awareness("u", 400));
+        assert!(!b.admit_awareness("u", 400), "200 left");
+        assert!(b.admit_awareness("v", 1000), "another identity has its own bucket");
+        assert!(!b.admit_awareness("v", 1));
+        advance(&t, 2_000);
+        assert!(b.admit_awareness("u", 400), "refilled 200 to 400");
+        advance(&t, 60_000);
+        assert!(!b.admit_awareness("u", 1001), "never above the burst");
+        assert!(b.admit_awareness("u", 1000));
+        advance(&t, 10 * 60_000 + 1);
+        assert!(b.admit_awareness("w", 1));
+        assert_eq!(b.state.lock().unwrap().awareness.len(), 1, "idle buckets are swept");
     }
 }

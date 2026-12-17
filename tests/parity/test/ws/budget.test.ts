@@ -41,9 +41,9 @@ const conns: WsConn[] = [];
 const dbs: Db[] = [];
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
-async function boot(limits: string[]): Promise<World> {
+async function boot(limits: string[], env: Record<string, string> = {}): Promise<World> {
   const server = await startServer({
-    env: { YJS_SAVE_DEBOUNCE_MS: "200", YJS_GC_MS: "60000", YJS_TEST_LIMITS: limits.join(",") },
+    env: { YJS_SAVE_DEBOUNCE_MS: "200", YJS_GC_MS: "60000", YJS_TEST_LIMITS: limits.join(","), ...env },
   });
   const db = openDb(server);
   dbs.push(db);
@@ -225,6 +225,26 @@ describe.skipIf(TARGET !== "rust")("the budget follows the account, and the proc
     expect(isOpen(seeder)).toBe(true);
   }, 120_000);
 
+  it("a write-link holder cut off for spending leaves the minter's own socket editing (D-077)", async () => {
+    const w = await boot(["identity_capacity_ms=80", "identity_refill_ms=1"]);
+    const projectId = project(w);
+    const seeder = open(w, projectId, "tab-s-0123456789");
+    const sc = serverClientOf(await seeder.next("sync", { ms: 20_000 }));
+    const minter = createUser(w.db, "Minter");
+    addCollaborator(w.db, projectId, minter, "write");
+    const link = createShareLink(w.db, projectId, minter, { permission: "write" });
+    const holder = open(w, projectId, "tab-h-0123456789", { shareToken: link });
+    const own = open(w, projectId, "tab-m-0123456789", { cookie: await authCookie(minter) });
+    await holder.next("sync", { ms: 20_000 });
+    const tab = syncDoc(await own.next("sync", { ms: 20_000 }));
+    for (let k = 0; k < 20; k++) send(holder, batch(sc, k), k + 1);
+    expect(await holder.closed).toEqual(SLOW_CLOSE);
+    // The link's spending is the link identity's, not the minter's own.
+    send(own, type(tab, "x"), 1);
+    await until(() => savedUpTo(own, 1), "minter saved", 20_000);
+    expect(isOpen(own)).toBe(true);
+  }, 120_000);
+
   it("the process bucket sheds only the identity that spent the most", async () => {
     const w = await boot(["process_capacity_ms=15", "process_refill_ms=1"]);
     const projectId = project(w);
@@ -253,14 +273,14 @@ describe.skipIf(TARGET !== "rust")("the budget follows the account, and the proc
     const killerCookie = await authCookie(killer);
     const asKiller = (session: string, id = projectId) =>
       open(w, id, session, { cookie: killerCookie });
-    // The sender is closed 1013: by §3.5's refusal, or (as the server does today) by the debt the kill leaves.
+    // The sender is closed 1013 by the kill itself (D-066.2: §3.5's reason, never the debt the kill leaves).
     const killed = async (session: string) => {
       const c = asKiller(session);
       const sync = await c.next("sync", { ms: 20_000 });
       send(c, batch(serverClientOf(sync), 0), 1);
       const closed = await c.closed;
       expect(closed.code).toBe(1013);
-      expect([RESET, TOO_COSTLY, SLOW_DOWN]).toContain(closed.reason);
+      expect([RESET, TOO_COSTLY]).toContain(closed.reason);
       expect(c.messages.filter((m) => m.type === "saved" && m.seq !== undefined)).toHaveLength(0);
     };
 
@@ -335,5 +355,66 @@ describe.skipIf(TARGET !== "rust")("an identity in debt is not served", () => {
       s.terminate();
     }
     expect(worked).toBe(true);
+  }, 180_000);
+});
+
+// D-068.3: v2 sends the whole document in every frame, so every honest keystroke pays a JSON parse and a scan of it. The
+// session and identity budgets charge reduce + estimate + apply only, unless the frame has nothing new after reduction.
+// The budgets are Phase C's shrunk to a tenth (capacity and refill alike), so a debug build's parse and scan of the big
+// document would drain them within seconds if they were charged; YJS_V2_CHARGE=full shows that they would.
+const SHRUNK = ["session_capacity_ms=200", "session_refill_ms=20", "identity_capacity_ms=600", "identity_refill_ms=60"];
+const FRAMES = 40;
+
+/** The whole state of `tab`, as v2's client sends it with every frame. */
+const wholeState = (tab: Y.Doc) => Y.encodeStateAsUpdate(tab);
+
+/** A tab of a fresh big project that types FRAMES keystrokes at random places, one every 200 ms, each sent as the whole
+ * state. Resolves with the socket's close, or null when it stayed open and every frame was saved. */
+async function typeWholeStates(w: World, session: string): Promise<CloseInfo | null> {
+  const projectId = project(w);
+  const c = open(w, projectId, session);
+  const tab = syncDoc(await c.next("sync", { ms: 20_000 }));
+  let rnd = 99;
+  const next = () => (rnd = (rnd * 1_103_515_245 + 12_345) % 2_147_483_648);
+  for (let seq = 1; seq <= FRAMES; seq++) {
+    if (!isOpen(c)) break;
+    const text = tab.getText("content");
+    text.insert(next() % (text.length + 1), "k");
+    send(c, wholeState(tab), seq);
+    await sleep(200);
+  }
+  return Promise.race([c.closed, until(() => savedUpTo(c, FRAMES), "every keystroke saved", 30_000).then(() => null)]);
+}
+
+describe.skipIf(TARGET !== "rust")("v2 whole-state frames (D-068.3)", () => {
+  it("an honest typist on a large document types steadily and is never told to slow down", async () => {
+    const w = await boot(SHRUNK);
+    const t0 = Date.now();
+    expect(await typeWholeStates(w, "tab-t-0123456789")).toBeNull();
+    console.log(`${FRAMES} whole-state keystrokes of ${bigFile.length} characters in ${Date.now() - t0} ms`);
+  }, 180_000);
+
+  it("the same typist is throttled when the parse and scan are charged (YJS_V2_CHARGE=full)", async () => {
+    const w = await boot(SHRUNK, { YJS_V2_CHARGE: "full" });
+    expect(await typeWholeStates(w, "tab-t-0123456789")).toEqual(SLOW_CLOSE);
+  }, 180_000);
+
+  it("a client re-sending the same whole state is charged in full: 1013, then 1008 for a session that keeps coming back", async () => {
+    const w = await boot(SHRUNK);
+    const projectId = project(w);
+    const session = "tab-r-0123456789";
+    const resend = async (first: number): Promise<CloseInfo> => {
+      const c = open(w, projectId, session);
+      const tab = syncDoc(await c.next("sync", { ms: 20_000 }));
+      const state = wholeState(tab);
+      for (let seq = first; seq < first + 200 && isOpen(c); seq++) {
+        send(c, state, seq);
+        await sleep(50);
+      }
+      return c.closed;
+    };
+    expect(await resend(1)).toEqual(SLOW_CLOSE);
+    expect(await resend(1_000)).toEqual(SLOW_CLOSE);
+    expect(await resend(2_000)).toEqual({ code: 1008, reason: SLOW_DOWN });
   }, 180_000);
 });

@@ -2,12 +2,13 @@
 //! `persist::run`, `flushProjectDocs` (ys:580-595) for one document, and the history entries.
 
 use std::panic::AssertUnwindSafe;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use futures_util::FutureExt;
 use tokio::sync::oneshot;
 
-use super::super::persist::{self, LockMode, PersistJob, PersistResult};
+use super::super::persist::{self, LockMode, PersistDeps, PersistJob, PersistResult};
 use super::super::protocol::{self as proto, CLOSE_INTERNAL, CLOSE_TOO_BIG};
 use super::super::types::DocCmd;
 use super::{Actor, Ending, FlushWaiter, InFlight, Phase};
@@ -37,6 +38,12 @@ impl Actor {
         let (cancel_tx, cancel_rx) = oneshot::channel::<()>();
         let deps = self.env.persist.clone();
         let (project_id, file_path) = (job.project_id.clone(), job.file_path.clone());
+        // D-076 (amended): at a Shutdown ending the guard is awaited at most
+        // `shutdown_guard_wait`; past it the text goes to a recovery file, never the live file.
+        let shutdown_wait = matches!(self.phase, Phase::Unloading { why: Ending::Shutdown, .. })
+            .then_some(self.env.limits.shutdown_guard_wait);
+        let recovered = Arc::new(AtomicBool::new(false));
+        let recovered_task = recovered.clone();
         #[cfg(test)]
         let hook_project = project_id.clone();
         self.env.handle.spawn(async move {
@@ -44,18 +51,32 @@ impl Actor {
                 let r = match lock {
                 LockMode::HeldByCaller => persist::run(&deps, job).await,
                 LockMode::Acquire => {
+                    let wait = async {
+                        match shutdown_wait {
+                            Some(d) => tokio::time::sleep(d).await,
+                            None => std::future::pending().await,
+                        }
+                    };
                     let guard = tokio::select! {
                         biased;
-                        _ = cancel_rx => None,
-                        g = deps.locks.lock(&job.project_id) => Some(g),
+                        _ = cancel_rx => Guard::Cancelled,
+                        g = deps.locks.lock(&job.project_id) => Guard::Held(g),
+                        _ = wait => Guard::TimedOut,
                     };
                     match guard {
                         // Cancelled before it got the guard: nothing written, stay dirty.
-                        None => PersistResult::CapCheckFailed,
-                        Some(g) => {
+                        Guard::Cancelled => PersistResult::CapCheckFailed,
+                        Guard::Held(g) => {
                             let r = persist::run(&deps, job).await;
                             drop(g);
                             r
+                        }
+                        Guard::TimedOut => {
+                            if write_recovery(&deps, job, shutdown_wait.unwrap_or_default()).await {
+                                recovered_task.store(true, Ordering::SeqCst);
+                            }
+                            // The live file is not written: no ack, no history.
+                            PersistResult::CapCheckFailed
                         }
                     }
                 }
@@ -87,9 +108,11 @@ impl Actor {
             seqs: self.applied_seqs.clone(),
             editors: self.recent_editors.iter().map(|u| u.user_id.clone()).collect(),
             first_editor: self.recent_editors.first().map(|u| u.user_id.clone()),
+            edited_after: Vec::new(),
             lock,
             cancel: Some(cancel_tx),
             cancelled: false,
+            recovered,
             waiters,
         });
     }
@@ -99,6 +122,10 @@ impl Actor {
             return;
         }
         let Some(f) = self.inflight.take() else { return };
+        if f.recovered.load(Ordering::SeqCst) {
+            // This version is in a recovery file: the final save need not write it again.
+            self.recovered_version = Some(f.version);
+        }
         if f.cancelled && result == PersistResult::CapCheckFailed {
             // Cancelled for a flush under the caller's guard: that flush writes instead.
             self.pending_flush.extend(f.waiters);
@@ -152,7 +179,14 @@ impl Actor {
             }
             self.previous_content = f.text.clone();
         }
-        self.recent_editors.retain(|u| !f.editors.contains(&u.user_id));
+        // I7 (ys:513, clear at write): only those who edited while this save ran stay, in order.
+        let mut kept = Vec::with_capacity(f.edited_after.len());
+        for id in &f.edited_after {
+            if let Some(k) = self.recent_editors.iter().position(|u| &u.user_id == id) {
+                kept.push(self.recent_editors.swap_remove(k));
+            }
+        }
+        self.recent_editors = kept;
         self.dirty = self.version != f.version;
         self.disk_behind = false;
     }
@@ -176,7 +210,8 @@ impl Actor {
         if let Phase::Unloading { why, final_due: true } = self.phase {
             self.phase = Phase::Unloading { why, final_due: false };
             // A reset saves even a clean document (PY:540-552).
-            if self.dirty || why == Ending::Reset {
+            let recovered = self.recovered_version == Some(self.version);
+            if (self.dirty && !recovered) || why == Ending::Reset {
                 return self.start_persist(LockMode::Acquire, Vec::new());
             }
         }
@@ -225,6 +260,121 @@ impl Actor {
             new_group,
         }
     }
+}
+
+// ── Recovery files (D-076 amended) ──────────────────────────────────
+
+/// How a guarded save's wait for the project guard ended.
+enum Guard {
+    Held(tokio::sync::OwnedMutexGuard<()>),
+    Cancelled,
+    TimedOut,
+}
+
+/// The shutdown save could not take the guard in `waited`: the text goes to a recovery file
+/// (one WARN line), the live file is left alone. Whether the recovery file was written.
+async fn write_recovery(deps: &PersistDeps, job: PersistJob, waited: std::time::Duration) -> bool {
+    let data_dir = deps.storage.data_dir().to_path_buf();
+    let (project_id, file_path) = (job.project_id.clone(), job.file_path.clone());
+    let text = job.written;
+    let r = tokio::task::spawn_blocking(move || write_recovery_file(&data_dir, &job.project_id, &job.file_path, &text)).await;
+    match r {
+        Ok(Ok(path)) => {
+            tracing::warn!(
+                "Yjs: shutdown could not take the guard of project {project_id} within {} ms; unsaved edits of {file_path:?} written to recovery file {} (the live file is unchanged)",
+                waited.as_millis(),
+                path.display()
+            );
+            true
+        }
+        Ok(Err(e)) => {
+            tracing::error!(
+                "Yjs: shutdown could not take the guard of project {project_id}, and writing the recovery file of {file_path:?} failed ({e}); its unsaved edits are lost"
+            );
+            false
+        }
+        Err(e) => {
+            tracing::error!(
+                "Yjs: shutdown could not take the guard of project {project_id}, and writing the recovery file of {file_path:?} failed ({e}); its unsaved edits are lost"
+            );
+            false
+        }
+    }
+}
+
+/// A canonical file path (D-073) as one file name: `%` → `%25`, `/` → `%2F`.
+fn encode_recovery_path(file_path: &str) -> String {
+    file_path.replace('%', "%25").replace('/', "%2F")
+}
+
+fn decode_recovery_path(encoded: &str) -> String {
+    encoded.replace("%2F", "/").replace("%25", "%")
+}
+
+fn unix_ms() -> u128 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis())
+}
+
+/// Writes `text` to `DATA_DIR/recovery/<project_id>/<encoded path>.<unix-ms>.typ`, outside the
+/// project tree, atomically: a temp file in the same directory, fsync, rename (then the
+/// directory is synced). Returns the recovery path.
+pub fn write_recovery_file(
+    data_dir: &std::path::Path,
+    project_id: &str,
+    file_path: &str,
+    text: &str,
+) -> std::io::Result<std::path::PathBuf> {
+    use std::io::Write;
+    let dir = data_dir.join("recovery").join(project_id);
+    std::fs::create_dir_all(&dir)?;
+    let name = format!("{}.{}.typ", encode_recovery_path(file_path), unix_ms());
+    let path = dir.join(&name);
+    let tmp = dir.join(format!(".{name}.{:016x}.tmp", rand::random::<u64>()));
+    let written = (|| {
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(text.as_bytes())?;
+        f.sync_all()?;
+        drop(f);
+        std::fs::rename(&tmp, &path)
+    })();
+    if let Err(e) = written {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if let Ok(d) = std::fs::File::open(&dir) {
+        let _ = d.sync_all();
+    }
+    Ok(path)
+}
+
+/// The startup scan (D-076 amended, item 2): one WARN line per file under `DATA_DIR/recovery/`
+/// (project, file, path, age). Returns how many it found.
+pub fn scan_recovery(data_dir: &std::path::Path) -> usize {
+    let root = data_dir.join("recovery");
+    let Ok(projects) = std::fs::read_dir(&root) else { return 0 };
+    let now = unix_ms();
+    let mut found = 0;
+    for project in projects.flatten() {
+        let Ok(files) = std::fs::read_dir(project.path()) else { continue };
+        let project_id = project.file_name().to_string_lossy().into_owned();
+        for f in files.flatten() {
+            let name = f.file_name().to_string_lossy().into_owned();
+            let Some(stem) = name.strip_suffix(".typ") else { continue };
+            let Some((encoded, ms)) = stem.rsplit_once('.') else { continue };
+            let Ok(ms) = ms.parse::<u128>() else { continue };
+            if name.starts_with('.') && name.ends_with(".tmp") {
+                continue;
+            }
+            found += 1;
+            let age_s = now.saturating_sub(ms) / 1000;
+            tracing::warn!(
+                "Yjs: recovery file for {:?} in project {project_id} at {} ({age_s} s old): unsaved edits from a shutdown",
+                decode_recovery_path(encoded),
+                f.path().display()
+            );
+        }
+    }
+    found
 }
 
 /// Test seam: a failing step after a save's write (ws-review:563's throw in the thumbnail

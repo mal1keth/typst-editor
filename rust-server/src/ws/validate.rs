@@ -88,8 +88,39 @@ pub fn admit(
     sid: &str,
     l: &Limits,
 ) -> Verdict {
+    admit_timed(txn, frame, sv, known, owners, sid, l).0
+}
+
+// SWARM-PATCH(WS-13b): D-068.3 charges sessions without the whole-frame scan; only admit can time it.
+/// [admit], also returning how long the whole-frame scan took (D-068.3).
+pub fn admit_timed(
+    txn: &yrs::Transaction<'_>,
+    frame: &[u8],
+    sv: &HashMap<u64, u32>,
+    known: &KnownDeletes,
+    owners: &Owners,
+    sid: &str,
+    l: &Limits,
+) -> (Verdict, std::time::Duration) {
+    let started = std::time::Instant::now();
+    let scanned = scan_update_v1(frame);
+    let scan = started.elapsed();
+    (admit_scanned(txn, scanned, frame, sv, known, owners, sid, l), scan)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn admit_scanned(
+    txn: &yrs::Transaction<'_>,
+    scanned: Result<super::scan::Scanned, ScanError>,
+    frame: &[u8],
+    sv: &HashMap<u64, u32>,
+    known: &KnownDeletes,
+    owners: &Owners,
+    sid: &str,
+    l: &Limits,
+) -> Verdict {
     // 1. The whole-frame scan (PY:819-835): its refusals first (K8).
-    let scanned = match scan_update_v1(frame) {
+    let scanned = match scanned {
         Ok(s) => s,
         Err(ScanError::Malformed) => return Verdict::Invalid(MALFORMED),
         Err(ScanError::NonText) => return Verdict::Invalid(NON_TEXT),

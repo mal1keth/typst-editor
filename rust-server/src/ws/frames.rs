@@ -14,13 +14,13 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use yrs::updates::decoder::Decode;
 use yrs::updates::encoder::Encode;
 use yrs::{ReadTxn, Transact, Update};
 
-use super::super::budget::BudgetRefusal;
+use super::super::budget::{BudgetRefusal, FrameParts};
 use super::super::ceilings::{classify, Growth};
 use super::super::mirror::Proof;
 use super::super::persist::text_hash;
@@ -36,6 +36,26 @@ const RESTORE_SUMMARY: &str = "Offline edits restored over newer text";
 /// The state vector of a transaction as a map (C4).
 fn sv_map<T: ReadTxn>(txn: &T) -> HashMap<u64, u32> {
     txn.state_vector().iter().map(|(c, clock)| (c.get(), *clock)).collect()
+}
+
+/// What an update frame's path measured for its charge (D-068.3).
+#[derive(Default)]
+pub(super) struct Measured {
+    /// The whole-frame scan's time.
+    pub(super) scan: Duration,
+    /// The time `prove` spent reloading a lost mirror: charged to whoever lost it (C6), not to
+    /// this frame (M5).
+    pub(super) rebuild: Duration,
+    /// Nothing new after reduction: charged in full.
+    pub(super) nothing_new: bool,
+}
+
+/// What one update frame is charged (D-068.3): `rest_ms` is the frame's time after the scan, minus
+/// the mirror reload that `prove` already charged to another identity (M5).
+pub(super) fn frame_parts(parse_ms: f64, total_ms: f64, m: &Measured) -> FrameParts {
+    let ms = |d: Duration| d.as_secs_f64() * 1000.0;
+    let (scan_ms, rebuild_ms) = (ms(m.scan), ms(m.rebuild));
+    FrameParts { parse_ms, scan_ms, rest_ms: (total_ms - scan_ms - rebuild_ms).max(0.0), nothing_new: m.nothing_new }
 }
 
 /// What main's apply did (step 6).
@@ -59,20 +79,35 @@ impl Actor {
         if let Err(r) = self.env.budgets.admit_frame(&c.seq_key, &c.identity) {
             return self.budget_close(i, r);
         }
-        match proto::parse_client_frame(text) {
-            ClientFrame::Ignore => {}
-            // C9: relayed to the file's other sockets; larger frames dropped (PROPOSED D-056).
+        let parse_started = Instant::now();
+        match proto::parse_client_frame(text, self.env.limits.max_awareness_bytes) {
+            // D-071: every frame is charged, the ones that do nothing too (parse plus relay).
+            ClientFrame::Ignore | ClientFrame::AwarenessTooBig { .. } => self.charge_gate(i, parse_started.elapsed()),
+            // C9: relayed to the file's other sockets, up to the account's byte bucket (D-078.2).
             ClientFrame::Awareness { json, len } => {
-                if len <= self.env.limits.max_awareness_bytes {
+                if self.env.budgets.admit_awareness(&self.conns[i].identity, len as u64) {
                     self.broadcast(i, &Arc::from(json));
                 }
+                self.charge_gate(i, parse_started.elapsed());
             }
             ClientFrame::Update { data, base, seq, ref_, bad_bytes } => {
                 if bad_bytes {
                     // C2, PROPOSED D-056: an element that is not a number.
                     return self.close(i, CLOSE_POLICY, proto::MALFORMED);
                 }
-                self.on_update(i, data, base, seq, ref_);
+                let parse_ms = parse_started.elapsed().as_secs_f64() * 1000.0;
+                self.on_update(i, data, base, seq, ref_, parse_ms);
+            }
+        }
+    }
+
+    /// Charge socket `i` the time a frame took that carried no update (D-071), in full to its
+    /// session, identity and the process; a refusal closes it (a no-op if it is closed already).
+    fn charge_gate(&mut self, i: usize, took: Duration) {
+        let c = &self.conns[i];
+        if let Err(r) = self.env.budgets.charge(&c.seq_key, &c.identity, took.as_secs_f64() * 1000.0) {
+            if !self.conns[i].closed {
+                self.budget_close(i, r);
             }
         }
     }
@@ -87,7 +122,15 @@ impl Actor {
     }
 
     /// C3, C4, then the timed and charged path (§2.3 steps 3-7).
-    fn on_update(&mut self, i: usize, data: Vec<u8>, base: Option<Vec<u8>>, seq: Option<f64>, ref_: Option<String>) {
+    fn on_update(
+        &mut self,
+        i: usize,
+        data: Vec<u8>,
+        base: Option<Vec<u8>>,
+        seq: Option<f64>,
+        ref_: Option<String>,
+        parse_ms: f64,
+    ) {
         let restore = base.is_some();
         if restore {
             // C3: every restore counts, refused or accepted.
@@ -98,7 +141,9 @@ impl Actor {
                 r.pop_front();
             }
             if r.len() >= self.env.limits.max_restores {
-                return self.close(i, CLOSE_TRY_AGAIN, proto::TOO_MANY_RESTORES);
+                self.close(i, CLOSE_TRY_AGAIN, proto::TOO_MANY_RESTORES);
+                // I9: the close is charged too (the parse, in full), after the close's reason is set.
+                return self.charge_gate(i, Duration::from_secs_f64(parse_ms / 1000.0));
             }
             r.push_back(now);
         }
@@ -111,16 +156,25 @@ impl Actor {
             if base != sv_bytes {
                 match decode_state_vector(&base) {
                     // An undecodable base: the frame is ignored (it still counted).
-                    None => return,
-                    Some(b) if b != sv => return self.send_sync(i),
+                    None => return self.charge_gate(i, Duration::from_secs_f64(parse_ms / 1000.0)),
+                    Some(b) if b != sv => {
+                        // I9: the sync a mismatched base earns is charged, with the frame's parse.
+                        let t = Instant::now();
+                        self.send_sync(i);
+                        return self.charge_gate(i, Duration::from_secs_f64(parse_ms / 1000.0) + t.elapsed());
+                    }
                     Some(_) => {}
                 }
             }
         }
         let started = Instant::now();
         let conn_id = self.conns[i].id;
-        self.update_path(i, &data, restore, seq, ref_);
+        let mut measured = Measured::default();
+        self.update_path(i, &data, restore, seq, ref_, &mut measured);
         let ms = started.elapsed().as_secs_f64() * 1000.0;
+        // D-068.3: the session and identity budgets are charged by `v2_charge`; the process
+        // budget the whole frame, parse and scan included.
+        let parts = frame_parts(parse_ms, ms, &measured);
         let Some(i) = self.idx(conn_id) else { return };
         let c = &self.conns[i];
         if started.elapsed() > self.env.limits.slow_update {
@@ -134,7 +188,7 @@ impl Actor {
         }
         // Refused frames are charged too (their time up to the refusal). A reset in progress
         // closes every socket with its own reason (§3.5), the sender's too.
-        if let Err(r) = self.env.budgets.charge(&c.seq_key, &c.identity, ms) {
+        if let Err(r) = self.env.budgets.charge_frame(&c.seq_key, &c.identity, &parts, self.env.limits.v2_charge) {
             if self.phase == Phase::Live {
                 self.budget_close(i, r);
             }
@@ -142,14 +196,24 @@ impl Actor {
     }
 
     /// §2.3 steps 3-7 for one update frame of socket `i`.
-    fn update_path(&mut self, i: usize, data: &[u8], restore: bool, seq: Option<f64>, ref_: Option<String>) {
+    fn update_path(
+        &mut self,
+        i: usize,
+        data: &[u8],
+        restore: bool,
+        seq: Option<f64>,
+        ref_: Option<String>,
+        measured: &mut Measured,
+    ) {
         let text_before = if restore { self.current_text() } else { String::new() };
         // Step 3: scan, reduce, ownership and cost against main.
-        let verdict = {
+        let (verdict, scan) = {
             let txn = self.doc.transact();
             let sv = sv_map(&txn);
-            validate::admit(&txn, data, &sv, &self.known, &self.owners, &self.conns[i].owner_sid, &self.env.limits)
+            validate::admit_timed(&txn, data, &sv, &self.known, &self.owners, &self.conns[i].owner_sid, &self.env.limits)
         };
+        measured.scan = scan;
+        measured.nothing_new = matches!(verdict, Verdict::Nothing);
         let (update, claims, new_ds) = match verdict {
             Verdict::Invalid(reason) => {
                 tracing::warn!(
@@ -159,7 +223,12 @@ impl Actor {
                 );
                 return self.close(i, CLOSE_POLICY, reason);
             }
-            Verdict::TooCostly => return self.refuse_costly(i, "was estimated too costly to apply"),
+            Verdict::TooCostly => {
+                // D-074: an estimate refusal is a strike, as a kill is.
+                let c = &self.conns[i];
+                let strike = self.env.budgets.note_kill(&c.seq_key, &c.identity);
+                return self.refuse_costly(i, "was estimated too costly to apply", Some(strike));
+            }
             Verdict::Nothing => return self.finish_update(i, restore, text_before, None, seq, ref_),
             Verdict::Apply { update, claims, new_ds } => (update, claims, new_ds),
         };
@@ -170,10 +239,11 @@ impl Actor {
         if hard
             && scan_update_v1(&update).map_or(true, |s| !s.structs.is_empty())
         {
-            return self.refuse_costly(i, "would grow the document past its ceiling");
+            // D-074: no strike; honest typists reach the ceiling and the reset is the relief.
+            return self.refuse_costly(i, "would grow the document past its ceiling", None);
         }
         // Step 5: the mirror applies it within the deadline first (§2.5).
-        match self.prove(i, &update) {
+        match self.prove(i, &update, measured) {
             Proof::Applied => {}
             Proof::Error => {
                 self.mirror.drop_mirror();
@@ -183,8 +253,8 @@ impl Actor {
             Proof::Killed => {
                 // The sender is closed by §3.5; its debt bars its next frames and connects.
                 let c = &self.conns[i];
-                let _ = self.env.budgets.note_kill(&c.seq_key, &c.identity);
-                return self.refuse_costly(i, "ran past the apply deadline");
+                let strike = self.env.budgets.note_kill(&c.seq_key, &c.identity);
+                return self.refuse_costly(i, "ran past the apply deadline", Some(strike));
             }
             Proof::Busy | Proof::Missing { .. } => return self.close(i, CLOSE_TRY_AGAIN, proto::SERVER_BUSY),
         }
@@ -235,13 +305,14 @@ impl Actor {
 
     /// Step 5 with C6's `Missing`: rebuild the mirror (charged to whoever lost it), prove once
     /// more; a second `Missing` counts as Busy.
-    fn prove(&mut self, i: usize, update: &[u8]) -> Proof {
+    fn prove(&mut self, i: usize, update: &[u8], measured: &mut Measured) -> Proof {
         let identity = self.conns[i].identity.clone();
         let first = self.mirror.prove(update, Some(identity.clone()));
         self.note_mirror();
         let Proof::Missing { charge_to } = first else { return first };
         let t = Instant::now();
         self.reload_mirror();
+        measured.rebuild += t.elapsed();
         let ms = t.elapsed().as_secs_f64() * 1000.0;
         self.env.budgets.charge_rebuild(charge_to.as_deref(), ms);
         let second = self.mirror.prove(update, Some(identity));
@@ -283,6 +354,12 @@ impl Actor {
             let user = self.conns[i].user.as_ref().map(|u| u.user_id.clone());
             self.record_restore(&before, &after, user, replaced);
         } else if let Some(u) = self.conns[i].user.clone() {
+            // I7: an edit that lands while a save is in flight keeps its editor past that write.
+            if let Some(f) = self.inflight.as_mut() {
+                if !f.edited_after.contains(&u.user_id) {
+                    f.edited_after.push(u.user_id.clone());
+                }
+            }
             if !self.recent_editors.iter().any(|e| e.user_id == u.user_id) {
                 self.recent_editors.push(u);
             }
@@ -320,15 +397,18 @@ impl Actor {
         self.history.restore(unsaved, restore);
     }
 
-    /// §3.5: reset the document at most once per `reset_window` per key, else 1013 the sender.
-    fn refuse_costly(&mut self, i: usize, what: &str) {
+    /// §3.5 with D-074's cost strikes: the document is reset (at most once per `reset_window`
+    /// per key) unless `strike` is the account's second in `kill_window` (`Stop`, which started
+    /// its cooldown); otherwise only the sender is closed 1013. HARD and memory refusals pass
+    /// `None`: no strike, D-051's reset.
+    fn refuse_costly(&mut self, i: usize, what: &str, strike: Option<BudgetRefusal>) {
         tracing::warn!(
             "Yjs: refused an update from session {} to {:?} in project {} that {what}",
             session_tag(&self.conns[i].seq_key),
             self.env.file_path,
             self.env.project_id
         );
-        if self.env.registry.claim_reset(&self.key) {
+        if strike != Some(BudgetRefusal::Stop) && self.env.registry.claim_reset(&self.key) {
             self.begin_unload(Ending::Reset);
         } else {
             self.close(i, CLOSE_TRY_AGAIN, proto::TOO_COSTLY);

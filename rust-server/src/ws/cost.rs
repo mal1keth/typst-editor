@@ -38,7 +38,9 @@ pub struct CostReport {
 }
 
 /// Bytes one element of a client's block list moves when a split or merge shifts it
-/// (D-046.1's list term; a placeholder until WS-13 measures it, §3.6 C1).
+/// (D-046.1's list term). yrs's list element is `UnsafeCell<Block>`, an enum of `Box<Item>` or a
+/// 16-byte `BlockRange` plus its tag: 24 bytes. WS-13 (§3.6 C1) fit the time per byte moved;
+/// see rust-server/docs/ws-limits.md.
 pub const LIST_ELEMENT_BYTES: u64 = 24;
 /// Most UTF-8 bytes per UTF-16 clock unit (D-046.1).
 pub const MAX_UTF8_PER_UNIT: u64 = 3;
@@ -609,8 +611,11 @@ fn bytes_moved<T: Inspect>(est: &Est<'_, T>, ds: &BTreeMap<u64, Vec<(u32, u32)>>
     // Origin and right-origin points, once each.
     let mut points: Vec<Id> = Vec::new();
     for it in &est.items {
+        // The scan refuses origin clocks of 2³¹ or more (M1); checked all the same.
         if let Some(o) = it.origin {
-            points.push((o.0, o.1 + 1));
+            if let Some(next) = o.1.checked_add(1) {
+                points.push((o.0, next));
+            }
         }
         if let Some(ro) = it.right_origin {
             points.push(ro);
@@ -844,7 +849,7 @@ fn merge_moves<T: Inspect>(
                 return !left.item && !right.item;
             }
             match right.origin {
-                Some(o) if o.0 == client && o.1 + 1 == left.end => {}
+                Some(o) if o.0 == client && o.1.checked_add(1) == Some(left.end) => {}
                 _ => return false,
             }
             if left.right_origin != right.right_origin {

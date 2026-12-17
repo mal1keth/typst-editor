@@ -75,6 +75,9 @@ impl AppState {
             .build()
             .map_err(AppError::internal)?;
         let storage = Storage::new(&config.data_dir);
+        // D-076 amended: a shutdown that could not take a project guard left recovery files;
+        // log each one (a WARN line per file) so that the unsaved edits are noticed.
+        crate::ws::doc::scan_recovery(storage.data_dir());
         let thumbnails = Thumbnails::new(config.clone(), db.clone(), shutdown.clone());
         let project_locks = crate::locks::ProjectLocks::default();
         // Apply processes are this binary run with `--collab-worker`; they spawn on first use.
@@ -121,6 +124,41 @@ mod tests {
         let data = dir.to_string_lossy().into_owned();
         let config = Config::from_lookup(move |k| (k == "DATA_DIR").then(|| data.clone())).unwrap();
         AppState::new(config).unwrap()
+    }
+
+    /// A `fmt` writer that collects its output.
+    #[derive(Clone, Default)]
+    struct Buf(Arc<std::sync::Mutex<Vec<u8>>>);
+    impl std::io::Write for Buf {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Buf {
+        type Writer = Buf;
+        fn make_writer(&'a self) -> Buf {
+            self.clone()
+        }
+    }
+
+    /// D-076 amended, item 2: a start over a DATA_DIR holding a recovery file logs it.
+    #[test]
+    fn startup_logs_recovery_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = crate::ws::doc::write_recovery_file(dir.path(), "proj1", "a/main.typ", "unsaved").unwrap();
+        let buf = Buf::default();
+        let subscriber = tracing_subscriber::fmt().with_writer(buf.clone()).with_ansi(false).finish();
+        tracing::subscriber::with_default(subscriber, || {
+            test_state(dir.path());
+        });
+        let log = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+        assert!(log.contains("WARN") && log.contains("recovery file") && log.contains("proj1"), "{log}");
+        assert!(log.contains(&path.display().to_string()), "{log}");
+        assert!(log.contains("a/main.typ"), "{log}");
     }
 
     #[tokio::test]
