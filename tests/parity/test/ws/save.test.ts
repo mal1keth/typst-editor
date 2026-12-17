@@ -17,6 +17,7 @@ import {
   type Db,
 } from "../../src/db.js";
 import { request } from "../../src/http.js";
+import { TARGET } from "../../src/target.js";
 import { startServer, stopAll, type TestServer } from "../../src/server.js";
 import { closeClients, edit, loadWebClient, openClient, shim, type } from "../../src/web-client.js";
 import { connect, docText, settle, syncDoc, textHash, until, updateFrame, type ConnectOptions, type WsConn } from "../../src/ws.js";
@@ -265,8 +266,15 @@ describe("K2: the web client's text source", () => {
     const c = openClient(fast, projectId, { cookie });
     await until(() => c.collab.connected && c.collab.ytext.toString() === "l1\nl2\n", "first sync");
     type(c.collab, 6, "l3\n");
-    await waitForFile(fast, projectId, "l1\nl2\nl3\n");
-    expect(diskOf(fast, projectId)).not.toContain("\r");
+    expect(c.collab.ytext.toString()).not.toContain("\r");
+    if (TARGET === "node") {
+      // Node v2 (no N9 fix): the file is saved back as LF.
+      await waitForFile(fast, projectId, "l1\nl2\nl3\n");
+      expect(diskOf(fast, projectId)).not.toContain("\r");
+    } else {
+      // D-065 (N9): Rust writes back the style recorded when the document was built, so CRLF stays on disk.
+      await waitForFile(fast, projectId, "l1\r\nl2\r\nl3\r\n");
+    }
   });
 
   it("a client that edits a file saves it, and a second client sees the edit", async () => {
