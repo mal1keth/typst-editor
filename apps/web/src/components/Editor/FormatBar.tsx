@@ -1,7 +1,6 @@
 import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import type { EditorView } from "@codemirror/view";
-import { toggleComment } from "@codemirror/commands";
 import {
   TYPST_COLOURS,
   bold,
@@ -23,7 +22,7 @@ import {
   type TypstColour,
 } from "./formatCommands";
 import { refusalMessage } from "./refusalMessage";
-import { applyFormatDetailed } from "./formatRun";
+import { applyFormatDetailed, toggleCommentIsolated } from "./formatRun";
 import { cx } from "@/components/ui/cx";
 
 const IS_MAC = typeof navigator !== "undefined" && navigator.platform.includes("Mac");
@@ -573,7 +572,7 @@ export function FormatBar({ getView }: { getView: () => EditorView | null }) {
           shortcut("/"),
           () =>
             withView((v) => {
-              toggleComment(v);
+              toggleCommentIsolated(v);
             }),
           <svg {...ICON}>
             <path d="M4.25 13 7.75 3M8.25 13l3.5-10" />

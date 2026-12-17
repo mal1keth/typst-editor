@@ -5,12 +5,13 @@ import { EditorState, EditorSelection, Prec } from "@codemirror/state";
 import { EditorView, keymap, runScopeHandlers } from "@codemirror/view";
 import { editorExtensions } from "./editorExtensions";
 import { formatKeymap } from "./formatKeymap";
-import { applyFormat } from "./formatRun";
+import { applyFormat, toggleCommentIsolated } from "./formatRun";
 import { bold, italic, math, insertReference, setHeading, setTextColour, toggleList, type FormatFn } from "./formatCommands";
 import { bindEditor, type EditorBinding, type TextSource } from "@/lib/collaboration/editor-binding";
 
 // Builds the editor the way EditorPanel does: editorExtensions + Prec.high(formatKeymap), bound to a Y.Text by bindEditor.
-// Timing: fake timers (vi.setSystemTime moves Date.now, which Yjs's captureTimeout reads); no stopCapturing() in the test.
+// Timing: lib0/time binds Date.now at load, so vi.setSystemTime does NOT move Yjs's clock. A capture boundary is made
+// by rewinding um.lastChange past captureTimeout. No stopCapturing() in the test.
 
 function source(ytext: Y.Text): TextSource {
   return { text: () => ytext, synced: () => true, onSync: () => () => {} };
@@ -144,6 +145,24 @@ const cases: Case[] = [
     click: fn((s) => insertReference(s, "fig")),
   },
   {
+    name: "comment button on a line",
+    doc: "hello world",
+    typed: "!",
+    select: () => sel(2),
+    click: (v) => {
+      toggleCommentIsolated(v);
+    },
+    expectAfter: "// hello world!",
+  },
+  {
+    name: "Mod-/ through the keymap",
+    doc: "hello world",
+    typed: "!",
+    select: () => sel(2),
+    click: (v) => key(v, "/", { ctrlKey: true }),
+    expectAfter: "// hello world!",
+  },
+  {
     name: "Mod-b through the keymap",
     doc: "hello world",
     typed: "!",
@@ -168,7 +187,7 @@ describe.each([
     expect(ytext.toString()).toBe(beforeClick);
     expect(um.undoStack.length).toBe(1);
 
-    if (boundary) vi.setSystemTime(Date.now() + um.captureTimeout + 100);
+    if (boundary) um.lastChange -= um.captureTimeout + 100;
     view.dispatch({ selection: c.select(beforeClick) });
     const stepsBefore = um.undoStack.length;
 
@@ -187,5 +206,19 @@ describe.each([
     redo(view);
     expect(text(view)).toBe(afterClick);
     expect(ytext.toString()).toBe(afterClick);
+  });
+});
+
+describe("the capture boundary is real", () => {
+  it.each([
+    [false, 1],
+    [true, 2],
+  ])("a plain non-isolated edit after typing (boundary=%s) leaves %i undo step(s)", (boundary, steps) => {
+    const { view, um } = setup("abc");
+    view.dispatch({ changes: { from: 3, insert: "d" }, userEvent: "input.type" });
+    expect(um.undoStack.length).toBe(1);
+    if (boundary) um.lastChange -= um.captureTimeout + 100;
+    view.dispatch({ changes: { from: 4, insert: "e" }, userEvent: "input.type" });
+    expect(um.undoStack.length).toBe(steps);
   });
 });
