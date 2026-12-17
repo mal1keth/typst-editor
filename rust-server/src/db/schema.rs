@@ -234,14 +234,15 @@ mod tests {
         let db = crate::db::open(&data).unwrap();
         assert!(data.join("db.sqlite").is_file());
         assert!(data.join("projects").is_dir());
-        let (fk, mode): (i64, String) = db
+        let (fk, mode, sync): (i64, String, i64) = db
             .call_blocking(|c| {
                 let fk = c.query_row("PRAGMA foreign_keys", [], |r| r.get(0))?;
                 let mode = c.query_row("PRAGMA journal_mode", [], |r| r.get(0))?;
-                Ok((fk, mode))
+                let sync = c.query_row("PRAGMA synchronous", [], |r| r.get(0))?;
+                Ok((fk, mode, sync))
             })
             .unwrap();
-        assert_eq!((fk, mode.as_str()), (1, "wal"));
+        assert_eq!((fk, mode.as_str(), sync), (1, "wal", 1));
         // Reopening an existing database works and keeps it intact.
         drop(db);
         crate::db::open(&data).unwrap();

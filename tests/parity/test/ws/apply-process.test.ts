@@ -1,0 +1,275 @@
+// The killable apply process, the §3.5 refusals and the Soft ceiling, over a socket (plan §2.5, §3.4,
+// §3.5, §5.2 WS-11, §8.1 WS-11; D-048, D-051). Rust only: Node v2 has no apply process, no cost
+// bounds and no ceilings. Every server here sets YJS_TEST_LIMITS (C8) so the deadlines and limits
+// are small enough for fast tests. The attack is Phase C's `mergePairs(150_000)` from
+// crdt-bench/shapes.ts, whose base ("Hello world" under the builders' server client) the attacker
+// installs itself on an empty file.
+import { join } from "node:path";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import * as Y from "yjs";
+import { authCookie } from "../../src/auth.js";
+import { addCollaborator, createProject, createUser, openDb, type Db } from "../../src/db.js";
+import { startServer, stopAll, type TestServer } from "../../src/server.js";
+import { REPO_ROOT, TARGET } from "../../src/target.js";
+import {
+  connect,
+  docText,
+  serverText,
+  syncDoc,
+  until,
+  updateFrame,
+  type ServerMsg,
+  type WsConn,
+} from "../../src/ws.js";
+
+const NODE = TARGET === "node";
+const DOC_RESET = { code: 1013, reason: "Document reset; reconnect" };
+const TOO_COSTLY = { code: 1013, reason: "Update too costly to apply; reconnect" };
+const SLOW_DOWN = { code: 1013, reason: "Too many costly changes; slow down" };
+const COMPACTED = { code: 1013, reason: "Document compacted; reconnect" };
+const BIG = "1000000000000000000";
+
+interface Shapes {
+  SERVER_CLIENT: number;
+  mergePairs(n: number): { updates: Uint8Array[] };
+}
+const SHAPES_MODULE = join(REPO_ROOT, "apps/server/scripts/crdt-bench/shapes.ts");
+
+let shapes: Shapes;
+let attack: Uint8Array;
+/** kill: every cost bound lifted, a 50 ms apply deadline, so the attack reaches the apply process and is killed. */
+let kill: TestServer;
+/** plain: the default bounds, so the attack is refused by its estimate. */
+let plain: TestServer;
+/** soft: a Soft ceiling of 20 structs and a 600 ms quiet moment. */
+let soft: TestServer;
+const dbs: Db[] = [];
+const conns: WsConn[] = [];
+
+beforeAll(async () => {
+  if (NODE) return;
+  shapes = (await import(/* @vite-ignore */ SHAPES_MODULE)) as Shapes;
+  attack = shapes.mergePairs(150_000).updates[0];
+  const lifted = [
+    "max_new_structs",
+    "max_new_ranges",
+    "max_bytes_moved",
+    "max_covered",
+    "max_integration_steps",
+    "max_merge_moves",
+    "max_new_struct_clients",
+    "process_capacity_ms",
+  ].map((f) => `${f}=${BIG}`);
+  [kill, plain, soft] = await Promise.all([
+    startServer({
+      env: {
+        YJS_TEST_LIMITS: [...lifted, "max_message_bytes=64000000", "apply_deadline=50", "reset_window=60000"].join(","),
+      },
+    }),
+    startServer({ env: { YJS_TEST_LIMITS: "reset_window=60000" } }),
+    startServer({
+      env: {
+        YJS_SAVE_DEBOUNCE_MS: "100",
+        YJS_TEST_LIMITS: "soft_structs=20,compact_quiet=600,compact_interval=600000",
+      },
+    }),
+  ]);
+}, 120_000);
+
+afterAll(async () => {
+  for (const c of conns) c.terminate();
+  for (const db of dbs) db.close();
+  await stopAll();
+});
+
+function open(server: TestServer, projectId: string, cookie: string, file = "main.typ"): WsConn {
+  const c = connect(server, projectId, file, { cookie });
+  conns.push(c);
+  return c;
+}
+
+/** A project of `files` owned by a new user, plus a new collaborator: their cookies. */
+async function setup(server: TestServer, files: Record<string, string>) {
+  const db = openDb(server);
+  dbs.push(db);
+  const owner = createUser(db, "Owner");
+  const attacker = createUser(db, "Attacker");
+  const projectId = createProject(server, db, owner, files);
+  addCollaborator(db, projectId, attacker, "write");
+  return { db, projectId, owner: await authCookie(owner), attacker: await authCookie(attacker) };
+}
+
+/** The attack's base: "Hello world" under the builders' server client, from an empty document. */
+function attackBase(): Uint8Array {
+  const doc = new Y.Doc();
+  doc.clientID = shapes.SERVER_CLIENT;
+  doc.getText("content").insert(0, "Hello world");
+  return Y.encodeStateAsUpdate(doc);
+}
+
+/** Sends `text` typed at `at` on `doc` (kept in step) as one frame with `seq`. */
+function typeFrame(conn: WsConn, doc: Y.Doc, at: number, text: string, seq: number): void {
+  const before = Y.encodeStateVector(doc);
+  doc.getText("content").insert(at, text);
+  conn.sendRaw(updateFrame(Y.encodeStateAsUpdate(doc, before), { seq }));
+}
+
+/** The attacker installs the base, waits until it is applied, then sends `mergePairs(150_000)`. */
+async function runAttack(server: TestServer, projectId: string, cookie: string): Promise<WsConn> {
+  const a = open(server, projectId, cookie);
+  await a.next("sync", { ms: 10_000 });
+  a.sendRaw(updateFrame(attackBase(), { seq: 1 }));
+  await until(async () => (await serverText(server, projectId, "main.typ", { cookie })).includes("Hello world"), "base installed", 10_000);
+  a.sendRaw(updateFrame(attack, { seq: 2 }));
+  return a;
+}
+
+describe.skipIf(NODE)("the apply process (Rust only)", () => {
+  it("kills mergePairs(150k) installed on an empty file: every socket 1013, a new lineage, the sender in debt, the honest tab loses nothing", async () => {
+    const p = await setup(kill, { "main.typ": "" });
+    const honest = open(kill, p.projectId, p.owner);
+    const first = await honest.next("sync", { ms: 10_000 });
+    const hdoc = syncDoc(first);
+    typeFrame(honest, hdoc, 0, "honest ", 1);
+    await until(async () => (await serverText(kill, p.projectId, "main.typ", { cookie: p.owner })).includes("honest "), "honest edit applied", 10_000);
+
+    const a = await runAttack(kill, p.projectId, p.attacker);
+    expect(await a.closed).toEqual(DOC_RESET);
+    expect(await honest.closed).toEqual(DOC_RESET);
+
+    // The killed frame was applied nowhere; the reset saved everything else.
+    const again = open(kill, p.projectId, p.owner);
+    const sync = await again.next("sync", { ms: 10_000 });
+    expect(sync.lineage).toBeTruthy();
+    expect(sync.lineage).not.toBe(first.lineage);
+    const text = docText(syncDoc(sync));
+    expect(text).toContain("honest ");
+    expect(text).toContain("Hello world");
+    expect(text).not.toMatch(/ab/);
+
+    // A kill puts the sender's identity in debt: its next connect is refused after the upgrade.
+    const back = open(kill, p.projectId, p.attacker);
+    expect(await back.closed).toEqual(SLOW_DOWN);
+  }, 120_000);
+
+  it("a second costly frame within the reset window closes only its sender", async () => {
+    const p = await setup(kill, { "main.typ": "" });
+    const a = await runAttack(kill, p.projectId, p.attacker);
+    expect(await a.closed).toEqual(DOC_RESET);
+
+    // Another writer repeats the attack on the new lineage within the window.
+    const second = createUser(p.db, "Second");
+    addCollaborator(p.db, p.projectId, second, "write");
+    const honest = open(kill, p.projectId, p.owner);
+    const hsync = await honest.next("sync", { ms: 10_000 });
+    const hdoc = syncDoc(hsync);
+    const b = await runAttack(kill, p.projectId, await authCookie(second));
+    expect(await b.closed).toEqual(TOO_COSTLY);
+
+    // The document was not reset: the honest tab stays open on the same lineage and keeps editing.
+    typeFrame(honest, hdoc, 0, "still here ", 1);
+    await until(async () => (await serverText(kill, p.projectId, "main.typ", { cookie: p.owner })).includes("still here "), "edit after the refusal", 10_000);
+    const check = open(kill, p.projectId, p.owner);
+    expect((await check.next("sync", { ms: 10_000 })).lineage).toBe(hsync.lineage);
+    const closed = await Promise.race([honest.closed, new Promise<null>((r) => setTimeout(() => r(null), 100))]);
+    expect(closed).toBeNull();
+  }, 120_000);
+
+  it("a tab on another document keeps editing through the kill", async () => {
+    const p = await setup(kill, { "main.typ": "", "other.typ": "" });
+    const tab = open(kill, p.projectId, p.owner, "other.typ");
+    const tdoc = syncDoc(await tab.next("sync", { ms: 10_000 }));
+    const a = await runAttack(kill, p.projectId, p.attacker);
+    let seq = 0;
+    let typed = "";
+    let attackClosed = false;
+    void a.closed.then(() => (attackClosed = true));
+    // Keep typing while the attack is in the apply process, and a little after the kill.
+    while (!attackClosed || seq < 5) {
+      seq++;
+      const s = `${seq};`;
+      typeFrame(tab, tdoc, typed.length, s, seq);
+      typed += s;
+      await new Promise((r) => setTimeout(r, 30));
+      if (seq > 400) break;
+    }
+    expect(await a.closed).toEqual(DOC_RESET);
+    await until(
+      async () => (await serverText(kill, p.projectId, "other.typ", { cookie: p.owner })) === typed,
+      "every edit on the other document applied",
+      10_000,
+    );
+    const closed = await Promise.race([tab.closed, new Promise<null>((r) => setTimeout(() => r(null), 100))]);
+    expect(closed).toBeNull();
+  }, 120_000);
+
+  it("accepts an honest restore after a reset", async () => {
+    const p = await setup(plain, { "main.typ": "= Hello" });
+    const honest = open(plain, p.projectId, p.owner);
+    const first = await honest.next("sync", { ms: 10_000 });
+    const hdoc = syncDoc(first);
+    typeFrame(honest, hdoc, 0, "X", 1);
+    await until(async () => (await serverText(plain, p.projectId, "main.typ", { cookie: p.owner })).startsWith("X"), "edit applied", 10_000);
+    // An edit the tab has not sent yet when the document resets.
+    hdoc.getText("content").insert(docText(hdoc).length, "Y");
+    const mine = docText(hdoc);
+
+    // Under the default bounds the attack is refused by its estimate, which resets the document.
+    const a = await runAttack(plain, p.projectId, p.attacker);
+    expect(await a.closed).toEqual(DOC_RESET);
+    expect(await honest.closed).toEqual(DOC_RESET);
+
+    // The tab reconnects to the new lineage and restores its text with one replace (replaceText).
+    const back = open(plain, p.projectId, p.owner);
+    const sync = await back.next("sync", { ms: 10_000 });
+    expect(sync.lineage).not.toBe(first.lineage);
+    back.sendRaw(JSON.stringify(restoreOf(sync, mine, 2)));
+    const restored = await back.next("restored", { ms: 10_000 });
+    expect(restored.type).toBe("restored");
+    expect(await serverText(plain, p.projectId, "main.typ", { cookie: p.owner })).toBe(mine);
+    const closed = await Promise.race([back.closed, new Promise<null>((r) => setTimeout(() => r(null), 100))]);
+    expect(closed).toBeNull();
+  }, 120_000);
+
+  it("compacts a document past SOFT only when it is quiet", async () => {
+    const p = await setup(soft, { "main.typ": "= Hello" });
+    const tab = open(soft, p.projectId, p.owner);
+    const first = await tab.next("sync", { ms: 10_000 });
+    const doc = syncDoc(first);
+    // Each insert at 0 is its own struct: past 20 after the first 20 frames. Typing goes on for
+    // 3 s past that, every 100 ms, so the document is never quiet for 600 ms.
+    for (let seq = 1; seq <= 50; seq++) {
+      typeFrame(tab, doc, 0, String.fromCharCode(97 + (seq % 26)), seq);
+      await new Promise((r) => setTimeout(r, 100));
+      const closed = await Promise.race([tab.closed, Promise.resolve(null)]);
+      expect(closed, `closed while typing (frame ${seq})`).toBeNull();
+    }
+    const typed = docText(doc);
+    // Then quiet: it saves, acknowledges, and compacts.
+    expect(await tab.closed).toEqual(COMPACTED);
+    const again = open(soft, p.projectId, p.owner);
+    const sync: ServerMsg = await again.next("sync", { ms: 10_000 });
+    expect(sync.lineage).not.toBe(first.lineage);
+    expect(docText(syncDoc(sync))).toBe(typed);
+    expect(Y.decodeUpdate(new Uint8Array(sync.data ?? [])).structs.length).toBe(1);
+    // The compacted document is under SOFT: it stays open.
+    await new Promise((r) => setTimeout(r, 1500));
+    const closed = await Promise.race([again.closed, Promise.resolve(null)]);
+    expect(closed).toBeNull();
+  }, 120_000);
+});
+
+/** A restore as the web client's replaceText builds it: one minimal replace over the sync's document. */
+function restoreOf(sync: ServerMsg, text: string, seq: number) {
+  const doc = syncDoc(sync);
+  const base = Y.encodeStateVector(doc);
+  const ytext = doc.getText("content");
+  const old = ytext.toString();
+  let start = 0;
+  while (start < old.length && start < text.length && old[start] === text[start]) start++;
+  let end = 0;
+  while (end < old.length - start && end < text.length - start && old.at(-1 - end) === text.at(-1 - end)) end++;
+  ytext.delete(start, old.length - start - end);
+  ytext.insert(start, text.slice(start, text.length - end));
+  return { type: "update", base: Array.from(base), data: Array.from(Y.encodeStateAsUpdate(doc, base)), seq };
+}
