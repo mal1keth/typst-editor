@@ -23,7 +23,7 @@ interface Readable {
   on(event: "data", cb: (chunk: Uint8Array) => void): void;
 }
 interface Child {
-  stdin: { end(data: string): void };
+  stdin: { end(data: string): void; on(event: "error", cb: (e: Error) => void): void };
   stdout: Readable;
   stderr: Readable;
   on(event: "close", cb: (code: number | null) => void): void;
@@ -86,6 +86,7 @@ async function checkTypstVersion(): Promise<void> {
     child.stdout.on("data", (c) => out.push(c));
     child.on("error", (e) => resolve(`error: ${e.message}`));
     child.on("close", () => resolve(concat(out)));
+    child.stdin.on("error", () => {}); // typst may exit before reading stdin (EPIPE)
     child.stdin.end("");
   });
   const m = /typst (\d+)\.(\d+)\./.exec(text);
@@ -191,6 +192,7 @@ function cliOnce(body: string): Promise<CliResult> {
       if (code !== 0) problems.unshift(`exit code ${code}`);
       resolve({ problem: problems.join("; "), html: concat(out) });
     });
+    child.stdin.on("error", () => {}); // typst may exit before reading stdin (EPIPE)
     child.stdin.end(HEADER + body);
   });
 }

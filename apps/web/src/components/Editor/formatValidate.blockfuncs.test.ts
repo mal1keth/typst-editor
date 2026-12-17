@@ -18,7 +18,7 @@ interface Readable {
   on(event: "data", cb: (chunk: Uint8Array) => void): void;
 }
 interface Child {
-  stdin: { end(data: string): void };
+  stdin: { end(data: string): void; on(event: "error", cb: (e: Error) => void): void };
   stdout: Readable;
   stderr: Readable;
   on(event: "close", cb: (code: number | null) => void): void;
@@ -100,6 +100,7 @@ function compile(body: string): Promise<string> {
       const end = html.lastIndexOf("</body>");
       resolve(start >= 0 && end > start ? html.slice(start + 6, end) : "");
     });
+    child.stdin.on("error", () => {}); // typst may exit before reading stdin (EPIPE)
     child.stdin.end("");
   });
 }
