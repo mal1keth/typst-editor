@@ -33,6 +33,15 @@ use super::{Actor, Ending, Phase};
 /// History summary of a restore that replaced text its tab had not seen (ys:520).
 const RESTORE_SUMMARY: &str = "Offline edits restored over newer text";
 
+/// The least a frame without an update is charged (D-083.4): an empty or ignored frame parses in
+/// well under a microsecond, so 100k of them would otherwise cost nothing. Rust-only.
+const MIN_GATE_CHARGE: Duration = Duration::from_micros(20);
+
+/// Test seam (E1, M5): each update frame's `(gen, parts, measured.rebuild)`, pushed after
+/// `frame_parts`.
+#[cfg(test)]
+pub(crate) static LAST_PARTS: std::sync::Mutex<Vec<(u64, FrameParts, Duration)>> = std::sync::Mutex::new(Vec::new());
+
 /// The state vector of a transaction as a map (C4).
 fn sv_map<T: ReadTxn>(txn: &T) -> HashMap<u64, u32> {
     txn.state_vector().iter().map(|(c, clock)| (c.get(), *clock)).collect()
@@ -74,6 +83,12 @@ impl Actor {
         if self.conns[i].closed || self.conns[i].read_only {
             return;
         }
+        // D-088.3: after `revoke_link` returns, no frame of a revoked socket is applied, the ones
+        // already queued in the mailbox included; its reader closes it (1013).
+        if self.conns[i].revoke.is_cancelled() {
+            self.conns[i].closed = true;
+            return;
+        }
         // A writer in debt: its frame is not even parsed.
         let c = &self.conns[i];
         if let Err(r) = self.env.budgets.admit_frame(&c.seq_key, &c.identity) {
@@ -92,8 +107,10 @@ impl Actor {
             }
             ClientFrame::Update { data, base, seq, ref_, bad_bytes } => {
                 if bad_bytes {
-                    // C2, PROPOSED D-056: an element that is not a number.
-                    return self.close(i, CLOSE_POLICY, proto::MALFORMED);
+                    // C2, PROPOSED D-056: an element that is not a number. Its parse is charged
+                    // (N10), after the close's reason is set.
+                    self.close(i, CLOSE_POLICY, proto::MALFORMED);
+                    return self.charge_gate(i, parse_started.elapsed());
                 }
                 let parse_ms = parse_started.elapsed().as_secs_f64() * 1000.0;
                 self.on_update(i, data, base, seq, ref_, parse_ms);
@@ -105,6 +122,7 @@ impl Actor {
     /// session, identity and the process; a refusal closes it (a no-op if it is closed already).
     fn charge_gate(&mut self, i: usize, took: Duration) {
         let c = &self.conns[i];
+        let took = took.max(MIN_GATE_CHARGE);
         if let Err(r) = self.env.budgets.charge(&c.seq_key, &c.identity, took.as_secs_f64() * 1000.0) {
             if !self.conns[i].closed {
                 self.budget_close(i, r);
@@ -154,14 +172,18 @@ impl Actor {
                 (txn.state_vector().encode_v1(), sv_map(&txn))
             };
             if base != sv_bytes {
-                match decode_state_vector(&base) {
+                // N10: the base's decode is timed and charged with the frame's parse.
+                let decode_started = Instant::now();
+                let decoded = decode_state_vector(&base);
+                let parse = Duration::from_secs_f64(parse_ms / 1000.0) + decode_started.elapsed();
+                match decoded {
                     // An undecodable base: the frame is ignored (it still counted).
-                    None => return self.charge_gate(i, Duration::from_secs_f64(parse_ms / 1000.0)),
+                    None => return self.charge_gate(i, parse),
                     Some(b) if b != sv => {
                         // I9: the sync a mismatched base earns is charged, with the frame's parse.
                         let t = Instant::now();
                         self.send_sync(i);
-                        return self.charge_gate(i, Duration::from_secs_f64(parse_ms / 1000.0) + t.elapsed());
+                        return self.charge_gate(i, parse + t.elapsed());
                     }
                     Some(_) => {}
                 }
@@ -175,6 +197,8 @@ impl Actor {
         // D-068.3: the session and identity budgets are charged by `v2_charge`; the process
         // budget the whole frame, parse and scan included.
         let parts = frame_parts(parse_ms, ms, &measured);
+        #[cfg(test)]
+        LAST_PARTS.lock().unwrap_or_else(|e| e.into_inner()).push((self.env.gen, parts, measured.rebuild));
         let Some(i) = self.idx(conn_id) else { return };
         let c = &self.conns[i];
         if started.elapsed() > self.env.limits.slow_update {

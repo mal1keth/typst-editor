@@ -143,7 +143,9 @@ impl Mirror {
 }
 
 #[cfg(test)]
-mod tests {
+// SWARM-PATCH(RF2-03): pub(crate) so the real-pool tests of doc and route share `serial()` (else a
+// worker of theirs fails this module's no-worker-left assertions).
+pub(crate) mod tests {
     //! With the real pool: the binary next to this test executable (`cargo build` makes it;
     //! `CARGO_BIN_EXE_*` exists only for integration tests). Tests run one at a time and end
     //! with no worker process left.
@@ -166,7 +168,7 @@ mod tests {
 
     static SERIAL: SyncMutex<()> = SyncMutex::new(());
 
-    fn serial() -> std::sync::MutexGuard<'static, ()> {
+    pub(crate) fn serial() -> std::sync::MutexGuard<'static, ()> {
         SERIAL.lock().unwrap_or_else(|e| e.into_inner())
     }
 
