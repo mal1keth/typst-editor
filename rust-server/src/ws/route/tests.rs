@@ -151,7 +151,7 @@ fn fake_actor(spawn: ActorSpawn, log: Log, gone: bool) {
                     conns.push(conn);
                     let _ = reply.send(AttachReply::Attached);
                 }
-                DocCmd::Frame { conn_id, text } => note(format!("frame {conn_id} {text}")),
+                DocCmd::Frame { conn_id, text, .. } => note(format!("frame {conn_id} {text}")),
                 DocCmd::Detach { conn_id } => {
                     conns.retain(|c| c.id != conn_id);
                     note(format!("detach {conn_id}"));
@@ -589,3 +589,7 @@ fn max_message_is_8_mib() {
     assert!(src.contains("ws.max_message_size(max).max_frame_size(max)"));
     assert!(src.contains("let max = state.collab.limits().max_message_bytes;"));
 }
+
+mod rf_helpers;
+mod rf02_socket;
+mod rf05_access;

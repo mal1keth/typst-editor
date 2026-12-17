@@ -360,7 +360,7 @@ impl Actor {
     fn dispatch(&mut self, cmd: DocCmd) {
         match cmd {
             DocCmd::Attach { conn, missing, reply } => self.attach(conn, missing, reply),
-            DocCmd::Frame { conn_id, text } => {
+            DocCmd::Frame { conn_id, text, .. } => {
                 if self.phase == Phase::Live {
                     self.on_frame(conn_id, &text);
                 }
