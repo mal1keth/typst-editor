@@ -119,3 +119,4 @@
 {"leaf": "F-R13", "attempt": 1, "status": "done", "branch": "swarm/R-F-R13-a1", "commit": "a1aadc6", "note": "parity page-meta+templates 63/63 node and rust"}
 {"leaf": "WS-02", "attempt": 1, "status": "done", "branch": "swarm/R-WS-02-a1", "commit": "47d098e", "note": "Node: 4 envInt seams only; parity ws-client 6/6 node; apps/server ws tests 111 pass (160 s)"}
 {"leaf": "WS-01", "attempt": 1, "status": "done", "branch": "swarm/R-WS-01-a1", "commit": "23e15cf", "note": "inspect patch 21ff435; stubs, no todo!; cargo 154; placeholders SOFT/HARD 750k/1.25M until WS-13"}
+{"leaf": "WS-01b", "attempt": 1, "status": "done", "branch": "swarm/R-WS-01b-a1", "commit": "cd33987", "note": "C1 dd27219; sha2 direct dep (swarm patch, Cargo.toml); YJS_TEST_LIMITS values trimmed; cargo 160"}
