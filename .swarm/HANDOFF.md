@@ -80,8 +80,7 @@ fresh worker on that branch. Never resume a worker by message (FIELD_GUIDE).
 
 ## Next, in order
 1. **WS-08c:** running (see "In flight").
-2. **After WS-08c:** the B3 leaves below. Mount `/ws/yjs/...`, wire 08a to 08b, and get
-   `cd tests/parity && PARITY_TARGET=rust pnpm exec vitest run test/ws/` green, plus `shutdown.test.ts`.
+2. **After WS-08c:** the B3 leaves below.
 3. **Wave B3**, briefs to write from plan §5.2 and §8.1 with `mkbrief.py`:
    - WS-09's socket tests, after its core lands (validation.test.ts, Rust-only);
    - WS-10: budgets;
