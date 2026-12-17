@@ -69,6 +69,7 @@ Send the SHA to the coordinating session.
   - WS-08b: the document actor (`doc::start`, `DocRegistry`);
   - HD-1: the history-diff CPU bound (D-057/D-063);
   - WS-10: the budgets core (unit tests; socket tests after WS-08c);
+  - WS-SOCK: socket tests for validation, cost and budgets (D-066);
   - F-N9b: the CRLF WebSocket-save row asserts per target (D-065);
   - **WS-08c: integration. `/ws/yjs` is live in Rust: WS parity 246/246, whole Rust suite 822/822.**
   - WS-12: live text, delete-drops-doc, log redaction (live-text.test.ts not yet run on Rust);
@@ -79,13 +80,12 @@ Send the SHA to the coordinating session.
 Check with `git branch --list 'swarm/R-WS-*'` and `git worktree list`. A `+` in the branch list means a
 worktree is checked out.
 - **WS-11b, mirror and ceilings wired into the actor, plus apply-process tests:** branch `swarm/R-WS-11b-a1`.
-- **WS-SOCK attempt 2, socket tests for validation, cost and budgets (D-066 corrects D-064):** branch `swarm/R-WS-SOCK-a2`. Attempt 1 found the D-064 error and the kill close order (D-066.2, given to WS-11b).
 
 If a worker is gone (its session ended), see what its branch holds. Commit any WIP in its worktree, then start a
 fresh worker on that branch. Never resume a worker by message (FIELD_GUIDE).
 
 ## Next, in order
-1. **WS-11b and WS-SOCK:** running (see "In flight").
+1. **WS-11b:** running (see "In flight").
 2. **Then** WS-13 calibration and WS-14 acceptance.
 3. **Wave B3**, briefs to write from plan §5.2 and §8.1 with `mkbrief.py`:
    - WS-09's socket tests (validation.test.ts, Rust-only), plus D-064's deleteSplits-accepted unit test;
