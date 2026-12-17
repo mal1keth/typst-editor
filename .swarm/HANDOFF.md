@@ -73,7 +73,6 @@ worktree is checked out.
 - **WS-08b, the document actor** (D-061): branch `swarm/R-WS-08b-a1`. WS-04 is merged (D-062).
 - **WS-09, the validation/ownership/cost core:** branch `swarm/R-WS-09-a1`. It has unit tests only; the socket tests come after WS-08c.
 - **HD-1, the history-diff CPU bound** (D-057, D-063: jsdiff up to a 256 KiB middle, Phase C's single hunk above): attempt 2, branch `swarm/R-HD-1-a2`.
-- **WS-08a, the socket layer** (route, authorize, presence, Collab API; D-061): branch `swarm/R-WS-08a-a1`.
 
 If a worker is gone (its session ended), see what its branch holds. Commit any WIP in its worktree, then start a
 fresh worker on that branch. Never resume a worker by message (FIELD_GUIDE).
@@ -83,7 +82,7 @@ fresh worker on that branch. Never resume a worker by message (FIELD_GUIDE).
 2. **WS-08c, integration.** Its brief is ready (`.swarm/briefs/WS-08c.md`); start it once WS-08b is merged. Mount `/ws/yjs/...`, wire 08a to 08b, and get
    `cd tests/parity && PARITY_TARGET=rust pnpm exec vitest run test/ws/` green, plus `shutdown.test.ts`.
 3. **Wave B3**, briefs to write from plan §5.2 and §8.1 with `mkbrief.py`:
-   - WS-09: validation, ownership, cost; the deleteSplits bound (D-046) and K1's terms;
+   - WS-09's socket tests, after its core lands (validation.test.ts, Rust-only);
    - WS-10: budgets;
    - WS-11: mirror, kills, reset, ceilings;
    - WS-12: live text, delete-drops-doc, the `http/logging.rs` redaction, and matching Node's "github push
