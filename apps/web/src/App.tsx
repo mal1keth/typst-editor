@@ -18,6 +18,7 @@ import { GalleryPage } from "@/pages/GalleryPage";
 import { TemplatePage } from "@/pages/TemplatePage";
 import { EditorPage } from "@/pages/EditorPage";
 import { SharePage, RETURN_TO_KEY } from "@/pages/SharePage";
+import { CollabNoticeStack } from "@/components/Collab/CollabNoticeStack";
 import { PageLoading } from "@/pages/PageLoading";
 
 function ProjectsPage() {
@@ -109,6 +110,7 @@ export default function App() {
   return (
     <BrowserRouter>
       <AppRoutes />
+      <CollabNoticeStack />
     </BrowserRouter>
   );
 }

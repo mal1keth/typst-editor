@@ -80,8 +80,10 @@ Node has nothing like it).
     Drawn bytes are counted in the memory ledger. **Stall rule:** while a frame is partial and the peer is being
     polled, at least 16 KiB per 30 s must arrive, or the connection is dropped with no close frame (the client sees
     1006). **Lifetime:** an unfinished message lives at most 120 s from its first byte, paused or not, and a draw
-    that cannot be satisfied evicts the holder with the most drawn bytes whose unfinished message is at least 2 s
-    old (the IP budget first if it is the full one); only if nobody is evictable does the requester wait, and
+    that cannot be satisfied evicts a holder whose unfinished message is at least 2 s old (the IP budget first if
+    it is the full one): holders progressing under 32 KiB/s over the last 2 s first, from the IP holding the most
+    drawn bytes (D-130, D-134.1); among holders progressing at or above that floor, the slowest recent rate first
+    (D-208); only if nobody is evictable does the requester wait, and
     waiting counts toward its own 120 s (D-121.2). Control-frame bytes count toward the stall rule (a pinging
     socket can keep a fragment alive only up to the 120 s lifetime).
 12. **Fragmented zero-copy writes and the write-stall rule** (D-102, `sink.rs`): a message over 32 KiB goes out as
@@ -135,7 +137,9 @@ Node has nothing like it).
     TooCostly) once it holds more than `max(2 × hard_structs, 65,536)` structs or `max(2 × max_new_ranges, 65,536)`
     delete ranges (the floor keeps a tiny configured ceiling enforceable by the ceiling check). The history queue
     holds at most 64 jobs per document; a full queue merges a Save into the last queued Save (old text of the
-    first, new text of the last); restores are never merged. Each record's time is charged to the process bucket.
+    first, new text of the last); restores are never merged. D-209: the queued text bytes of ALL documents together are bounded by `YJS_HISTORY_PROCESS_MAX_BYTES`
+    (default 128 MiB, counted in the memory ledger); over it a job merges as above or, with nothing to merge into, is dropped
+    with a WARN (its text is still saved). Each record's time is charged to the process bucket.
     Frames refused Invalid or TooCostly are charged their full scan (D-108.1).
 21. **Trusted proxies** (D-121.5): `X-Real-IP` is believed only when the TCP peer is in `TRUSTED_PROXIES` (IPs and
     CIDRs; default `127.0.0.1,::1`); otherwise the client IP is the peer address (D-118.1). Every caller passes the
@@ -375,11 +379,12 @@ whether shedding should charge queue time, are the planner's questions.
 | The ledger gaps of wave B (an actor's read failure joining presence briefly; an attach during an Unload relief closing 1001; relief reusing Shutdown/QuietTimer) | Fixed in review round 1 (M3: a refused open answers `Refused` and never joins presence; M2: the actor unloads only with no sockets, as a Gc ending, and relief posts QuietTimer). Listed so nobody looks for them. |
 | M6 (the live-file write is not atomic) | **Fixed** in round 4 (D-108.4, §3.22). |
 | M8 (no socket or live-document cap; a sync copy per socket; readers opening missing files) | **Fixed** in round 4 (D-104, D-116, D-121.3, D-121.4; §3.13-3.15). |
+| D-208 residual: an attacker set whose every IP trickles faster than an honest upload's recent rate can still evict that upload (partial eviction) | It costs the attacker (number of IPs x the honest rate) of real bandwidth; the client reconnects and resends. |
 | D-086: holders of the same share link share its cooldown | One misbehaving holder of a widely shared link cuts off its other holders for 5 minutes (the owner's accepted trade-off; per-session strikes would make resets unlimited). |
 | N4: in-flight semaphores are FIFO, so a keystroke can wait behind 8 MiB acquires | Measured in §7 (latency.test.ts, sustained-attack rows): small at the defaults. |
 | Non-ASCII string walks cost about 0.8 ns/B, 30× the bytes-moved k (ws-limits.md, split-offset section) | A 6 MB 2-byte block cut 150k times walks about 45 ms at 1×: well inside the deadline, but the string term under-predicts it. A walk weight is the planner's call. |
 | D-068.4 follow-ups: a cheaper v2 frame parse, a yrs patch batching block-list inserts, warming KnownDeletes at load | v2's whole-state frames make every honest keystroke on a V2_MAX document cost about 50 ms of parse and scan. |
-| No in-app notice of a recovery file | The owner learns of one only from the startup log (docs/phase-r-cutover.md says how to find and restore it). |
+| In-app notice of a recovery file | Fixed (D-202): the owner and account collaborators see a notice in the editor, with download and discard; share links and readers do not. The startup log lines remain. |
 | Link expiry and max uses are checked at connect only (as Node); there is no collaborator-removal route | An expired link's open sockets stay until they reconnect. |
 | D-117 (frames in flight counted at 8 × in the ledger; the process in-flight cap `min(configured, memory_budget / 8)`) is decided but **not in the code at this commit** (only the scan's single record build, D-117.3, is) | Parse, scan, reduce and estimate hold about 7 × a frame's text, so a burst of large frames can exceed the budget while only 1 × is counted; the in-flight semaphore (256 MiB) is the only bound. |
 | A single offline merge of tens of thousands of fragments can be refused (D-119, D-120) | The web client (W-1) stops after 3 consecutive refusals of a local send of at least 256 KiB and offers the tab's text for download; HTTP autosave stays off. A tab detached at the third refusal is not offered the text. Node without Phase C applies such a merge slowly. |

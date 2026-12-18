@@ -75,8 +75,8 @@ async fn rf2_shutdown_during_reset_writes_recovery() {
     tokio::time::sleep(Duration::from_millis(300)).await;
     w.st.shutdown.trigger();
     assert!(shutdown_within(&tx, Duration::from_secs(3)).await, "Shutdown not answered in 3 s");
-    // D-133: the sender of the resetting (HARD-refused) frame gets its own reason.
-    assert_eq!(a.next_of("never").await, Err((1013, proto::TOO_COSTLY_RESET.to_owned())));
+    // D-207: the sender of the resetting (HARD-refused) frame gets SIZE_LIMIT.
+    assert_eq!(a.next_of("never").await, Err((1013, proto::SIZE_LIMIT.to_owned())));
     let files = typ_files(&w, "p");
     assert_eq!(files.len(), 1, "{files:?}");
     assert_eq!(files[0].1, "Hello");
@@ -124,7 +124,7 @@ async fn rf2_long_path_recovery_uses_a_hashed_name() {
     assert_eq!(std::fs::read_to_string(&path).unwrap(), "text");
     let sidecar = path.with_file_name(format!("{}.path", name.strip_suffix(".typ").unwrap()));
     assert_eq!(std::fs::read_to_string(&sidecar).unwrap(), long);
-    assert_eq!(crate::ws::doc::scan_recovery(&data), 1);
+    assert_eq!(crate::ws::doc::scan_recovery(&data).len(), 1);
     let lines = logs::with(project);
     assert!(lines.iter().any(|l| l.contains("WARN") && l.contains(&format!("{long:?}"))), "{lines:?}");
 
@@ -156,7 +156,7 @@ async fn rf2_scan_reports_tmp_and_expires_old_files() {
     let f = std::fs::File::create(&old_tmp).unwrap();
     f.set_modified(std::time::SystemTime::now() - Duration::from_secs(31 * 24 * 3600)).unwrap();
     drop(f);
-    assert_eq!(crate::ws::doc::scan_recovery(&data), 1);
+    assert_eq!(crate::ws::doc::scan_recovery(&data).len(), 1);
     assert!(!old.exists(), "the 30-day-old file stays");
     assert!(fresh.exists());
     assert!(tmp.exists(), "a fresh .tmp is reported, not deleted");

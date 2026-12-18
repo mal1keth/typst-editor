@@ -1,7 +1,8 @@
-import { useRef, useEffect, useState, memo, type RefObject } from "react";
-import { EditorState, Prec } from "@codemirror/state";
+import { useRef, useEffect, useState, useCallback, memo, type RefObject } from "react";
+import { Compartment, EditorState, Prec } from "@codemirror/state";
+import { ySyncAnnotation } from "y-codemirror.next";
 import { EditorView, keymap } from "@codemirror/view";
-import { bindEditor, isLocalUpdate, notePresyncSave, type EditorBinding } from "@/lib/collaboration/editor-binding";
+import { bindAnnotation, bindEditor, isLocalUpdate, notePresyncSave, type EditorBinding } from "@/lib/collaboration/editor-binding";
 import { textSource, type CollabState } from "@/lib/collaboration/yjs-setup";
 import { editorExtensions } from "./editorExtensions";
 import { FormatBar } from "./FormatBar";
@@ -24,6 +25,10 @@ interface EditorPanelProps {
   /** Edits made before connecting could not be merged; the text is this tab's version. */
   onUnmergedEdits?: (text: string) => void;
   readOnly?: boolean;
+  /** Only the binding's own and remote changes apply; typing and commands are dropped (D-043). */
+  locked?: boolean;
+  /** Input was blocked by the lock (typing, paste, drop, or a dropped command) (D-044). */
+  onLockedInput?: () => void;
   collab?: CollabState | null;
   /** Collaboration will be set up (a `collab` may not have arrived yet); a jump placed
    * before its first sync is re-placed then. */
@@ -41,7 +46,30 @@ interface EditorPanelProps {
 // when initialContent, onChange identity or collab changes. Since onChange uses the
 // onChangeRef pattern, it stays stable — so the editor is fully isolated
 // from compilation/preview updates.
-export const EditorPanel = memo(function EditorPanel({ initialContent, onChange, onSyncLost, onUnmergedEdits, readOnly = false, collab, collabExpected = false, handleRef, jumpTo, onJumpApplied, onCursorActivity }: EditorPanelProps) {
+function lockExtensions(locked: boolean, notify: () => void, notifySync: () => void) {
+  return locked
+    ? [
+        EditorState.readOnly.of(true),
+        Prec.highest(
+          EditorState.changeFilter.of(
+            (tr) => {
+              if (tr.annotation(bindAnnotation) === true || tr.annotation(ySyncAnnotation) !== undefined) return true;
+              if (!tr.changes.empty) notify();
+              return false;
+            },
+          ),
+        ),
+        EditorView.domEventHandlers({
+          beforeinput: () => {
+            notifySync();
+            return false;
+          },
+        }),
+      ]
+    : [];
+}
+
+export const EditorPanel = memo(function EditorPanel({ initialContent, onChange, onSyncLost, onUnmergedEdits, readOnly = false, locked = false, onLockedInput, collab, collabExpected = false, handleRef, jumpTo, onJumpApplied, onCursorActivity }: EditorPanelProps) {
   const containerRef = useRef<HTMLDivElement>(null);
   const viewRef = useRef<EditorView | null>(null);
   const bindingRef = useRef<EditorBinding | null>(null);
@@ -58,6 +86,17 @@ export const EditorPanel = memo(function EditorPanel({ initialContent, onChange,
   const replRef = useRef<JumpReplacement | null>(null);
   const appliedRef = useRef<{ view: EditorView; seq: number } | null>(null);
   const [relay] = useState(createSyncRelay);
+  const [lockCompartment] = useState(() => new Compartment());
+  const lockedRef = useRef(locked);
+  lockedRef.current = locked;
+  const onLockedInputRef = useRef(onLockedInput);
+  onLockedInputRef.current = onLockedInput;
+  const notifyLocked = useCallback(() => {
+    queueMicrotask(() => onLockedInputRef.current?.());
+  }, []);
+  const notifyLockedSync = useCallback(() => {
+    onLockedInputRef.current?.();
+  }, []);
   const onUnmergedRef = useRef(onUnmergedEdits);
   onUnmergedRef.current = onUnmergedEdits;
 
@@ -89,6 +128,7 @@ export const EditorPanel = memo(function EditorPanel({ initialContent, onChange,
           },
         }),
         jumpHighlight(),
+        lockCompartment.of(lockExtensions(lockedRef.current, notifyLocked, notifyLockedSync)),
         // Round the editor's corners to sit inside the card border.
         EditorView.theme({ "&": { borderRadius: "calc(var(--radius-card) - 1px)" } }),
       ],
@@ -117,6 +157,10 @@ export const EditorPanel = memo(function EditorPanel({ initialContent, onChange,
       viewRef.current = null;
     };
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
+
+  useEffect(() => {
+    viewRef.current?.dispatch({ effects: lockCompartment.reconfigure(lockExtensions(locked, notifyLocked, notifyLockedSync)) });
+  }, [locked, lockCompartment, notifyLocked]);
 
   useEffect(() => {
     const view = viewRef.current;

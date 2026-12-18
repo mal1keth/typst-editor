@@ -404,6 +404,90 @@ describe.skipIf(TARGET === "node")("D-134.1: a steadily progressing upload is ne
   }, 60_000);
 });
 
+// D-208 (delta-9 Important 2), Rust only, reduced scale (budgets 3 MiB / 2 MiB per IP, evictable
+// from 500 ms): 24 attacker IPs each send 256 KiB of an 8 MiB frame, then trickle 40 KiB/s (above
+// the 32 KiB/s floor, so protected) and fill the process budget; one honest client uploads a
+// ~2 MiB frame at ~1 MiB/s from its own IP. Among protected holders the slowest goes first, so the
+// honest upload (which holds the most) is not evicted: its frame is delivered.
+describe.skipIf(TARGET === "node")("D-208: among protected holders the slowest is evicted first", () => {
+  let server: TestServer;
+  let db: Db;
+  let ownerId: string;
+  const sockets: WebSocket[] = [];
+
+  beforeAll(async () => {
+    server = await startServer({
+      env: {
+        YJS_SAVE_DEBOUNCE_MS: "60000",
+        YJS_GC_MS: "60000",
+        YJS_PARTIAL_BUDGET_BYTES: String(3 * MIB),
+        YJS_PARTIAL_IP_BYTES: String(2 * MIB),
+        YJS_PARTIAL_EVICT_AGE_MS: "500",
+      },
+    });
+    db = openDb(server);
+    ownerId = createUser(db, "Owner");
+  });
+
+  afterAll(async () => {
+    for (const s of sockets) s.terminate();
+    db?.close();
+    await server?.stop();
+    await stopAll();
+  });
+
+  it("trickling attackers above the floor do not evict a faster honest upload", async () => {
+    const projectId = createProject(server, db, ownerId, { [FILE]: "x" });
+    const token = createShareLink(db, projectId, ownerId, { permission: "write" });
+    const attackers = Array.from({ length: 24 }, (_, i) => rawConnect(server, projectId, token, `203.0.113.${100 + i}`));
+    for (const c of attackers) sockets.push(c.ws);
+    await Promise.all(attackers.map((c) => c.sync));
+
+    const cookie = await authCookie(ownerId);
+    const writer = connect(server, projectId, FILE, { cookie, realIp: "198.51.100.37" });
+    const reader = connect(server, projectId, FILE, { cookie, realIp: "198.51.100.38" });
+    sockets.push(writer.ws, reader.ws);
+    const doc = syncDoc(await writer.next("sync", { ms: 10_000 }));
+    await reader.next("sync", { ms: 10_000 });
+
+    // 256 KiB of an 8 MiB frame, then 4 KiB per 100 ms (40 KiB/s) until the honest upload is done.
+    let done = false;
+    const trickle = (c: RawConn) => {
+      const header = Buffer.alloc(14);
+      header[0] = 0x82;
+      header[1] = 0x80 | 127;
+      header.writeBigUInt64BE(BigInt(8 * MIB), 2);
+      const socket = rawSocket(c.ws);
+      socket.write(Buffer.concat([header, Buffer.alloc(256 * KIB, 0x79)]));
+      const timer = setInterval(() => {
+        if (done || c.ws.readyState !== WebSocket.OPEN) return clearInterval(timer);
+        socket.write(Buffer.alloc(4 * KIB, 0x79));
+      }, 100);
+      timer.unref();
+    };
+    for (const c of attackers) trickle(c);
+    await new Promise((r) => setTimeout(r, 1_000));
+
+    // The honest update (~2 MiB of JSON), written as one text frame at 100 KiB per 100 ms.
+    const before = Y.encodeStateVector(doc);
+    doc.getText("content").insert(0, "y".repeat(450_000));
+    const frame = rawFrame(0x81, Buffer.from(updateFrame(Y.encodeStateAsUpdate(doc, before), { seq: 1 })));
+    expect(frame.length).toBeGreaterThan(MIB);
+    const after = reader.messages.length;
+    const socket = rawSocket(writer.ws);
+    try {
+      for (let off = 0; off < frame.length; off += 100 * KIB) {
+        socket.write(frame.subarray(off, off + 100 * KIB));
+        await new Promise((r) => setTimeout(r, 100));
+      }
+      await reader.next("update", { after, ms: 15_000 });
+      expect(writer.ws.readyState).toBe(WebSocket.OPEN);
+    } finally {
+      done = true;
+    }
+  }, 60_000);
+});
+
 /** The server's resident set in bytes (`ps`; the listener's pid from `lsof`). */
 function rssBytes(server: TestServer): number {
   const pid = execFileSync("lsof", ["-t", "-sTCP:LISTEN", `-iTCP:${server.port}`]).toString().trim().split("\n")[0];

@@ -155,6 +155,8 @@ pub struct Config {
     pub yjs_history_queue_max: usize,
     /// `YJS_HISTORY_QUEUE_MAX_BYTES` (D-135); default 64 MiB.
     pub yjs_history_queue_max_bytes: usize,
+    /// `YJS_HISTORY_PROCESS_MAX_BYTES` (D-209); default 128 MiB.
+    pub yjs_history_process_max_bytes: usize,
     /// `YJS_TRIM_RELEASE_BYTES` (D-123); default 64 * 1024 * 1024.
     pub yjs_trim_release_bytes: u64,
     /// `SHARE_LINK_MINT_PER_HOUR` (D-107); default 60.
@@ -268,6 +270,7 @@ const ENV_NAMES: [&str; 73] = [
     "YJS_INFLIGHT_LEDGER_WEIGHT",
     "YJS_HISTORY_QUEUE_MAX",
     "YJS_HISTORY_QUEUE_MAX_BYTES",
+    "YJS_HISTORY_PROCESS_MAX_BYTES",
     "YJS_TRIM_RELEASE_BYTES",
     "SHARE_LINK_MINT_PER_HOUR",
     "SHARE_LINK_MINT_PER_DAY",
@@ -458,6 +461,7 @@ impl Config {
             yjs_inflight_ledger_weight: int_pos("YJS_INFLIGHT_LEDGER_WEIGHT", 8),
             yjs_history_queue_max: int_usize("YJS_HISTORY_QUEUE_MAX", 64),
             yjs_history_queue_max_bytes: int_usize("YJS_HISTORY_QUEUE_MAX_BYTES", 64 * 1024 * 1024),
+            yjs_history_process_max_bytes: int_usize("YJS_HISTORY_PROCESS_MAX_BYTES", 128 * 1024 * 1024),
             yjs_trim_release_bytes: int_pos("YJS_TRIM_RELEASE_BYTES", 64 * 1024 * 1024),
             share_link_mint_per_hour: int_pos("SHARE_LINK_MINT_PER_HOUR", 60).min(u64::from(u32::MAX)) as u32,
             share_link_mint_per_day: int_pos("SHARE_LINK_MINT_PER_DAY", 500).min(u64::from(u32::MAX)) as u32,
@@ -716,12 +720,13 @@ mod tests {
             ("YJS_INFLIGHT_LEDGER_WEIGHT", 8, Box::new(|c: &Config| c.yjs_inflight_ledger_weight)),
             ("YJS_HISTORY_QUEUE_MAX", 64, Box::new(|c: &Config| c.yjs_history_queue_max as u64)),
             ("YJS_HISTORY_QUEUE_MAX_BYTES", 64 * 1024 * 1024, Box::new(|c: &Config| c.yjs_history_queue_max_bytes as u64)),
+            ("YJS_HISTORY_PROCESS_MAX_BYTES", 128 * 1024 * 1024, Box::new(|c: &Config| c.yjs_history_process_max_bytes as u64)),
             ("YJS_TRIM_RELEASE_BYTES", 64 * 1024 * 1024, Box::new(|c: &Config| c.yjs_trim_release_bytes)),
             ("SHARE_LINK_MINT_PER_HOUR", 60, Box::new(|c: &Config| u64::from(c.share_link_mint_per_hour))),
             ("SHARE_LINK_MINT_PER_DAY", 500, Box::new(|c: &Config| u64::from(c.share_link_mint_per_day))),
             ("SHARE_LINK_MAX_ACTIVE", 100, Box::new(|c: &Config| u64::from(c.share_link_max_active))),
         ];
-        assert_eq!(rows.len(), 33);
+        assert_eq!(rows.len(), 34);
         let base = cfg(&[]).unwrap();
         for (name, default, get) in &rows {
             assert_eq!(get(&base), *default, "{name} default");

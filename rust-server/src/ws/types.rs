@@ -89,6 +89,8 @@ pub enum DocCmd {
     GcTimer,
     QuietTimer,
     PersistDone { job: u64, result: PersistResult },
+    /// D-202: a recovery get/discard finished off the actor thread; `text` is the reply.
+    RecoveryDone { conn_id: u64, text: String },
     /// Save now (§2.6). `held` (D-095, X6): the caller's project guard, as a weak reference to
     /// it, when the caller holds it (`Collab::flush_locked`); `None` when it does not. The save
     /// runs under the caller's guard only while that guard is alive (the task keeps it alive while

@@ -177,7 +177,7 @@ variables; ws-limits.md says which ones are tunable.
 
 ## Known limits and residuals (read before switching)
 
-- **Partial-budget eviction can hit an honest whole-state frame (until D-130 lands).** When the process partial budget is full (about 16 attacking IPs or IPv6 addresses), each new draw evicts the holder with the most drawn bytes that is at least 2 s old. That can be an honest whole-state frame on a slow uplink; the client reconnects and resends. D-130 fixes it (victims chosen by IP share, then lowest progress rate; IPv6 keyed by /64).
+- **Partial-budget eviction can still hit an honest whole-state frame (D-208 residual).** When the process partial budget is full (about 16 attacking IPs or IPv6 addresses), a new draw evicts a holder at least 2 s old: stalled ones first (by IP share, then lowest progress rate, D-130; IPv6 keyed by /56, D-134), then among steadily progressing holders (at least 32 KiB/s over 2 s) the slowest recent rate first (D-208). An honest upload is evicted only if every attacking IP trickles faster than it does, which costs the attacker (IPs x the honest rate) of bandwidth; the client reconnects and resends.
 - **A single offline merge of tens of thousands of fragments can be refused.** The web client sends
   its whole document state per change (see (c) below). A tab that was offline for a long time and
   comes back with a very large local change can send one frame the cost bounds refuse, which resets
@@ -287,13 +287,15 @@ atomic writes (D-108.4). The server empties it at every start-up, and neither Ru
 a project. Do not look in it for edits, and do not back it up; if it holds files after a crash they
 are the half-written copies, and the live files are intact.
 
-**How the owner learns one exists.** Only from the server log, today. The shutdown writes one WARN
+**How the owner learns one exists.** The editor shows the project's owner and its account collaborators
+a notice for a recovery file of the open file, with a download button and a discard button (discard
+deletes the file and its sidecar). Share links and read-only viewers see nothing. The operator can
+also read the server log. The shutdown writes one WARN
 line per file ("Yjs: shutdown could not take the guard of project … unsaved edits of "…" written to
 recovery file …"), and every start logs one WARN line per recovery file still there ("Yjs: recovery
 file for "…" in project … at … (… s old): unsaved edits from a shutdown") and per `.tmp` leftover
-("Yjs: incomplete recovery file … may hold the only copy of unsaved edits"). **There is no in-app
-notice yet**: nobody sees a recovery file unless the operator reads the log. After every restart,
-check it:
+("Yjs: incomplete recovery file … may hold the only copy of unsaved edits"). After every restart, check the
+log:
 
 ```sh
 docker compose logs app | grep -E 'recovery file'

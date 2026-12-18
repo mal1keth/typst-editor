@@ -1283,6 +1283,39 @@ coalesces with the last queued Restore (keeping the earliest "before" and the la
 logged at WARN with the document and counts. (2) Share-link minting counts active links and inserts in one SQLite
 transaction (BEGIN IMMEDIATE), so concurrent mints cannot exceed 100.
 
+# Live collaboration after the cut-over (D-200 on)
+
+## D-200: How the collaboration stages are delivered
+The Rust live-collaboration stack (`rust-server/src/ws/**`, `apps/web/src/lib/collaboration/**` and the editor UI that
+shows collaboration state) moves forward in four stages, each one squash commit on top of `feat/rust-server`: A
+(notices in the client and the recovery-file notice), B (small WebSocket fixes), C (protocol v3: binary frames,
+incremental sends, state-vector sync) and D (the remaining WebSocket items, re-measured on v3). The Node server stays
+frozen; every intentional Node/Rust difference is target-aware in the parity suite and listed in
+`docs/phase-r-parity-inventory.md`.
+
+## D-201: The web client tells the user what happened to a collaboration
+A module-level notice store in the web client (`collaboration/notices.ts`, re-exported by `yjs-setup.ts`) records what
+the old code dropped silently: a tab released to the background whose offline restore replaced newer text; a tab
+stopped by 1008 (with the server's reason, so the next protocol bump tells old tabs to reload), by 1009, or by the third
+cost refusal (W-1's gap: a tab detached at that point is now offered its text); a writer whose share link became
+read-only while it had unsaved edits (its reconnect diff is no longer sent, which is what a downgraded writer was
+closed 1009 for); a failed save (1011, cleared by the next `saved`); a background tab still offline with unsaved edits;
+and a recovery file the server kept for this file (D-202). An attached tab keeps its existing callbacks; the store adds
+the rest. Notices of the open file show in the editor's notice bar, others in a stack naming the file. Notices holding
+the tab's text offer "Download your version" and keep the unload prompt up until downloaded or dismissed. The unload
+prompt is installed only while a collaboration lives or such a notice exists, flushes pending sends first and sets a
+non-empty `returnValue`. A reopened file reconnects at once and replays the last presence list. Logout asks first when
+anything is unsaved, and discards collaborations only after the logout request succeeds.
+
+## D-202: An in-app notice of a server recovery file (Rust only)
+The startup scan of `DATA_DIR/recovery/` builds an in-memory index (`ws/recovery.rs`). A sync to an account writer
+(owner or collaborator by account, never a share link or a reader) carries `"recovery":[<unix ms>, ...]` (newest first,
+at most 8) when the file has recovery copies; otherwise the sync is unchanged. The client frame
+`{"type":"recovery","op":"get"|"discard","at":N}` (account writers only, one in flight per socket) is answered with
+the copy's text (at most 4 MiB, else `"error":"tooLarge"`) or, for a discard, by deleting the copy and its sidecar
+(`"gone":true`). File IO runs off the document's thread; replies go through the send-buffer rule. Deleting a project
+drops its entries.
+
 ## D-400: Versioned schema migrations (Rust only)
 Decision: `rust-server/src/db/schema.rs` keeps `pub fn migrate(conn: &Connection) -> rusqlite::Result<()>` as the
 entry point (its callers do not change) and runs an ordered list of numbered migrations:
@@ -1344,6 +1377,39 @@ So every migration from version 2 on:
 Why: the owner keeps Node as the rollback until they retire it; a migration that breaks Node's inserts or
 start-up would turn a rollback into an outage.
 Applies to: every migration after `baseline`.
+
+# Fixes after the cut-over (delta-9 review, D-207 on)
+
+## D-207: Size and memory refusals get their own reason
+The HARD ceiling and the memory budget refused frames through the same path as cost refusals, so the sender got
+"Update too costly to apply; reconnect" or "…; document reset", which the web client's W-1 counts. Under memory
+pressure caused by other documents, an honest tab on the largest document stopped for good after three keystroke
+frames. Now the sender of a HARD or memory refusal is closed 1013 "Document too large; reconnect" whether or not the
+document is reset; every other socket of a reset still gets "Document reset; reconnect". W-1 does not count it, so the
+tab keeps the normal backoff. Cost refusals keep their reasons (D-133).
+
+## D-208: Among protected partial-frame holders, the slowest goes first
+D-134 protected holders progressing at 32 KiB/s or more, but when every holder was protected D-130's order applied
+again and the IP holding the most bytes went first: 64 attacker IPs trickling 40 KiB/s each evicted a steady 1 MiB/s
+honest upload. Now unprotected holders go first in D-130's order, and among protected holders the lowest recent
+progress rate (over D-134's 2 s window) goes first; ties fall back to D-130's order. Residual: attackers that each
+trickle faster than an honest upload can still evict it, which costs them (IPs × the honest rate) of real bandwidth.
+
+## D-209: A process-wide history byte budget, counted in the memory ledger
+D-135 bounded each document's history queue (64 MiB) but not the process. `YJS_HISTORY_PROCESS_MAX_BYTES` (default
+128 MiB) bounds the text queued in all history queues together through one shared counter, which the memory ledger
+counts (seen by relief and the budget check, never by a document's growth refusal). A job that does not fit merges
+like a D-135 overflow (a Save into the last queued Save, a Restore into the last queued Restore) or, with nothing to
+merge into, is dropped with one WARN (the file is still saved; only that History entry is lost). A merge may still
+grow the total by the merged job's growth (the bound is soft for merges); every byte leaves the counter when its job
+is recorded, merged away, dropped, or its document's queue goes.
+
+## D-210: Test determinism after the cut-over
+`attack.test.ts` re-seeds exactRangeMerges in a fresh document and session when a seed is refused under load, instead
+of resending into a document whose ownership or strike state refuses it. `rf2_links_identity_cooldown_is_per_link`
+runs with budget capacities that measured frame time cannot exhaust, so only the strike and cooldown logic it pins
+decides (on a loaded runner the link's budget refused first). The budget refill row of `budget.test.ts`: see its
+entry below when present.
 
 ## D-402: Collaborators can be listed and removed (Rust only)
 Decision: two routes in `rust-server/src/routes/share.rs`, both `require_auth` + `forbid_guest`:

@@ -19,6 +19,7 @@ pub mod persist;
 pub mod pool;
 pub mod presence;
 pub mod protocol;
+pub mod recovery;
 pub mod route;
 pub mod scan;
 pub mod sessions;
@@ -219,6 +220,8 @@ struct Inner {
     ledger: MemoryLedger,
     saved_seqs: Arc<Mutex<SavedSeqs>>,
     presence: Presence,
+    /// D-202: the recovery files the startup scan found.
+    recovery: Arc<recovery::RecoveryIndex>,
     registry: Mutex<HashMap<String, DocEntry>>,
     /// Shed key → the documents its attached sockets hold (D-104, D-116 G2) and those it created
     /// (D-121.3); a record leaves with the key's last socket on the document (`DocSlot`), or with
@@ -295,6 +298,10 @@ fn dup(conn: &ConnInit) -> ConnInit {
 struct ActorRegistry(Weak<Inner>);
 
 impl doc::DocRegistry for ActorRegistry {
+    fn recovery(&self) -> Option<Arc<recovery::RecoveryIndex>> {
+        Some(self.0.upgrade()?.recovery.clone())
+    }
+
     fn release(&self, key: &str, gen: u64) {
         if let Some(inner) = self.0.upgrade() {
             Collab { inner }.remove_entry(key, gen);
@@ -419,6 +426,7 @@ impl Collab {
                 flush_every: limits.presence_flush_every,
                 budgets: Some(budgets.clone()),
             }),
+            recovery: Arc::new(recovery::RecoveryIndex::default()),
             registry: Mutex::new(HashMap::new()),
             key_docs: Mutex::new(HashMap::new()),
             resets: Mutex::new(HashMap::new()),
@@ -431,6 +439,11 @@ impl Collab {
             transport,
         };
         Collab { inner: Arc::new(inner) }
+    }
+
+    /// D-202: hand the startup scan's recovery files to the index.
+    pub fn load_recovery(&self, entries: Vec<recovery::RecoveryEntry>) {
+        self.inner.recovery.load(entries);
     }
 
     pub(crate) fn deps(&self) -> &CollabDeps {
@@ -830,6 +843,9 @@ impl Collab {
     /// it is held, so a caller dropped mid-flush never leaves a write without the guard.
     pub async fn flush_locked(&self, guard: &Arc<OwnedMutexGuard<()>>, project_id: &str, path: Option<&str>) {
         let path = path.map(canonical_path);
+        if path.is_none() {
+            self.inner.recovery.remove_project(project_id);
+        }
         let txs = self.matching(Some(project_id), path.as_deref(), false);
         let held = Arc::downgrade(guard);
         Collab::ask_all(txs, |reply| DocCmd::Flush { held: Some(held.clone()), reply }).await;

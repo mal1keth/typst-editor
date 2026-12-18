@@ -26,12 +26,20 @@ use super::super::limits::predicted_apply_ms;
 use super::super::ceilings::{classify, Growth};
 use super::super::mirror::Proof;
 use super::super::persist::text_hash;
-use super::super::protocol::{self as proto, ClientFrame, CLOSE_POLICY, CLOSE_TRY_AGAIN};
+use super::super::protocol::{self as proto, ClientFrame, RecoveryOp, CLOSE_POLICY, CLOSE_TRY_AGAIN};
 use super::super::scan::{decode_state_vector, scan_update_v1, TEXT_KEY};
 use super::super::sessions::session_tag;
 use super::super::types::Out;
 use super::super::validate::{self, Verdict};
 use super::{Actor, Ending, Phase};
+
+/// Why `refuse_costly` refuses a frame (D-207): a cost refusal (estimate or kill, with its D-074
+/// strike) or a size refusal (the HARD ceiling or the memory budget: no strike).
+#[derive(Clone, Copy)]
+enum Refusal {
+    Cost(Option<BudgetRefusal>),
+    Size,
+}
 
 /// History summary of a restore that replaced text its tab had not seen (ys:520).
 const RESTORE_SUMMARY: &str = "Offline edits restored over newer text";
@@ -127,6 +135,11 @@ impl Actor {
                 }
                 self.charge_gate(i, parse_started.elapsed());
             }
+            // D-202: charged like an awareness frame; dropped unless an account writer asks.
+            ClientFrame::Recovery { op, at } => {
+                self.on_recovery(i, op, at);
+                self.charge_gate(i, parse_started.elapsed());
+            }
             ClientFrame::Update { data, base, seq, ref_, bad_bytes } => {
                 if bad_bytes {
                     // C2, PROPOSED D-056: an element that is not a number. Its parse is charged
@@ -138,6 +151,30 @@ impl Actor {
                 self.on_update(i, data, base, seq, ref_, parse_ms);
             }
         }
+    }
+
+    /// D-202: a recovery get/discard. The file IO runs in `spawn_blocking`; the reply comes back as
+    /// `RecoveryDone` and goes through the checked send.
+    fn on_recovery(&mut self, i: usize, op: RecoveryOp, at: u64) {
+        if !self.is_account_writer(i) || self.conns[i].recovery_busy {
+            return;
+        }
+        let Some(index) = self.env.registry.recovery() else { return };
+        self.conns[i].recovery_busy = true;
+        let conn_id = self.conns[i].id;
+        let (project, path) = (self.env.project_id.clone(), self.env.file_path.clone());
+        let identity = self.conns[i].identity.to_string();
+        let own = self.own.clone();
+        self.env.handle.spawn_blocking(move || {
+            let text = recovery_reply(&index, &project, &path, op, at, &identity);
+            let _ = own.send(super::DocCmd::RecoveryDone { conn_id, text });
+        });
+    }
+
+    pub(super) fn recovery_done(&mut self, conn_id: u64, text: String) {
+        let Some(i) = self.idx(conn_id) else { return };
+        self.conns[i].recovery_busy = false;
+        self.send_checked(i, &Arc::from(text));
     }
 
     /// Charge socket `i` the time a frame took that carried no update (D-071), in full to its
@@ -292,7 +329,7 @@ impl Actor {
                 // D-074: an estimate refusal is a strike, as a kill is.
                 let c = &self.conns[i];
                 let strike = self.env.budgets.note_kill(&c.seq_key, &c.identity);
-                return self.refuse_costly(i, "was estimated too costly to apply", Some(strike));
+                return self.refuse_costly(i, "was estimated too costly to apply", Refusal::Cost(Some(strike)));
             }
             Verdict::Nothing => return self.finish_update(i, restore, text_before, None, seq, ref_),
             Verdict::Apply { update, claims, new_ds, cost } => {
@@ -311,7 +348,7 @@ impl Actor {
             && scan_update_v1(&update).map_or(true, |s| !s.structs.is_empty())
         {
             // D-074: no strike; honest typists reach the ceiling and the reset is the relief.
-            return self.refuse_costly(i, "would grow the document past its ceiling", None);
+            return self.refuse_costly(i, "would grow the document past its ceiling", Refusal::Size);
         }
         // Step 5: the mirror applies it within the deadline first (§2.5).
         match self.prove(i, &update, large, measured) {
@@ -325,7 +362,7 @@ impl Actor {
                 // The sender is closed by §3.5; its debt bars its next frames and connects.
                 let c = &self.conns[i];
                 let strike = self.env.budgets.note_kill(&c.seq_key, &c.identity);
-                return self.refuse_costly(i, "ran past the apply deadline", Some(strike));
+                return self.refuse_costly(i, "ran past the apply deadline", Refusal::Cost(Some(strike)));
             }
             Proof::Busy | Proof::Missing { .. } => return self.close(i, CLOSE_TRY_AGAIN, proto::SERVER_BUSY),
         }
@@ -476,7 +513,16 @@ impl Actor {
     /// per key) unless `strike` is the account's second in `kill_window` (`Stop`, which started
     /// its cooldown); otherwise only the sender is closed 1013. HARD and memory refusals pass
     /// `None`: no strike, D-051's reset.
-    fn refuse_costly(&mut self, i: usize, what: &str, strike: Option<BudgetRefusal>) {
+    fn refuse_costly(&mut self, i: usize, what: &str, cause: Refusal) {
+        let strike = match cause {
+            Refusal::Cost(strike) => strike,
+            Refusal::Size => None,
+        };
+        let (reset_reason, plain_reason) = match cause {
+            Refusal::Cost(_) => (proto::TOO_COSTLY_RESET, proto::TOO_COSTLY),
+            // D-207: the sender of a HARD or memory refusal gets SIZE_LIMIT either way.
+            Refusal::Size => (proto::SIZE_LIMIT, proto::SIZE_LIMIT),
+        };
         tracing::warn!(
             "Yjs: refused an update from session {} to {:?} in project {} that {what}",
             session_tag(&self.conns[i].seq_key),
@@ -487,10 +533,10 @@ impl Actor {
             // D-133: the sender's own frame caused the reset, so it gets its own reason (the web
             // client counts it as a refusal of its frame). `close` marks it closed, so the reset's
             // close_all (DOC_RESET to every other socket) skips it.
-            self.close(i, CLOSE_TRY_AGAIN, proto::TOO_COSTLY_RESET);
+            self.close(i, CLOSE_TRY_AGAIN, reset_reason);
             self.begin_unload(Ending::Reset);
         } else {
-            self.close(i, CLOSE_TRY_AGAIN, proto::TOO_COSTLY);
+            self.close(i, CLOSE_TRY_AGAIN, plain_reason);
         }
     }
 
@@ -520,6 +566,49 @@ impl Actor {
                 continue;
             }
             self.send_checked(j, msg);
+        }
+    }
+}
+
+/// D-202: the reply text of one recovery operation (runs on a blocking thread).
+fn recovery_reply(
+    index: &super::super::recovery::RecoveryIndex,
+    project: &str,
+    path: &str,
+    op: RecoveryOp,
+    at: u64,
+    identity: &str,
+) -> String {
+    use super::super::recovery::MAX_SEND_BYTES;
+    let gone = format!(r#"{{"type":"recovery","at":{at},"gone":true}}"#);
+    match op {
+        RecoveryOp::Get => {
+            let Some(entry) = index.get(project, path, at) else { return gone };
+            let Ok(meta) = std::fs::metadata(&entry.file) else { return gone };
+            if meta.len() > MAX_SEND_BYTES {
+                return format!(r#"{{"type":"recovery","at":{at},"error":"tooLarge"}}"#);
+            }
+            match std::fs::read(&entry.file) {
+                Ok(bytes) => {
+                    let text = String::from_utf8_lossy(&bytes);
+                    let json = serde_json::to_string(text.as_ref()).unwrap_or_else(|_| "\"\"".into());
+                    format!(r#"{{"type":"recovery","at":{at},"text":{json}}}"#)
+                }
+                Err(_) => gone,
+            }
+        }
+        RecoveryOp::Discard => {
+            if let Some(entry) = index.remove(project, path, at) {
+                for f in std::iter::once(&entry.file).chain(entry.sidecar.iter()) {
+                    match std::fs::remove_file(f) {
+                        Ok(()) => {}
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(e) => tracing::warn!("Yjs: could not delete recovery file {}: {e}", f.display()),
+                    }
+                }
+                tracing::info!("Yjs: recovery file for {path:?} in project {project} discarded by {identity}");
+            }
+            gone
         }
     }
 }
