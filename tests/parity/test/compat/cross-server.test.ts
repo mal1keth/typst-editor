@@ -69,6 +69,19 @@ async function historyAfter(s: TestServer, path: string, cookie: string, min: nu
   return last;
 }
 
+function removalCount(dataDir: string, projectId: string): number {
+  const db = new Database(join(dataDir, "db.sqlite"), { readonly: true });
+  try {
+    db.pragma("busy_timeout = 5000");
+    const r = db.prepare("SELECT COUNT(*) AS n FROM collaborator_removals WHERE project_id = ?").get(projectId) as {
+      n: number;
+    };
+    return r.n;
+  } finally {
+    db.close();
+  }
+}
+
 interface RustRows {
   /** a second project of the registered user, created while Rust runs */
   D: string;
@@ -84,6 +97,25 @@ interface RustRows {
 async function seedRustRows(s: TestServer, T: string): Promise<RustRows> {
   const d = await request(s, "POST", "/api/projects", { cookie: T, json: { name: "Compat D" } });
   expect(d.status).toBe(201);
+  const D = d.json<{ id: string }>().id;
+  // a Rust-only row that references projects; Node's delete of D must cascade it (D-401.2b)
+  const link = await request(s, "POST", `/api/projects/${D}/shares`, { cookie: T, json: { permission: "write" } });
+  expect(link.status).toBe(201);
+  const reg = await request(s, "POST", "/api/auth/register", {
+    json: { email: `remove.${Date.now()}@example.com`, password: PASSWORD, displayName: "Removed" },
+    headers: { "x-real-ip": newIp() },
+  });
+  expect(reg.status).toBe(201);
+  const X = tokenOf(reg);
+  const xMe = await request(s, "GET", "/api/auth/me", { cookie: X });
+  expect(xMe.status).toBe(200);
+  const join = await request(s, "POST", `/api/shares/${link.json<{ token: string }>().token}/join`, { cookie: X });
+  expect(join.status).toBe(200);
+  const removed = await request(s, "DELETE", `/api/projects/${D}/collaborators/${xMe.json<{ id: string }>().id}`, {
+    cookie: T,
+  });
+  expect(removed.status).toBe(200);
+  expect(removalCount(s.dataDir, D)).toBe(1);
   const guest = await request(s, "POST", "/api/auth/guest", { headers: { "x-real-ip": newIp() } });
   expect(guest.status).toBe(201);
   const guestCookie = tokenOf(guest);
@@ -92,7 +124,7 @@ async function seedRustRows(s: TestServer, T: string): Promise<RustRows> {
   const gp = await request(s, "POST", "/api/projects", { cookie: guestCookie, json: { name: "Guest project" } });
   expect(gp.status).toBe(201);
   return {
-    D: d.json<{ id: string }>().id,
+    D,
     guestCookie,
     guestId: me.json<{ id: string }>().id,
     guestProject: gp.json<{ id: string }>().id,
@@ -107,6 +139,7 @@ async function nodeDeletesOnMigratedDb(node: TestServer, dataDir: string, T: str
   expect(del.status).toBe(200);
   const gone = await request(node, "GET", `/api/projects/${rows.D}`, { cookie: T });
   expect(gone.status).toBe(404);
+  expect(removalCount(dataDir, rows.D)).toBe(0);
 
   const reg = await request(node, "POST", "/api/auth/register", {
     json: { email: `claim.${Date.now()}@example.com`, password: PASSWORD, displayName: "Claimer" },

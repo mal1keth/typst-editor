@@ -10,6 +10,7 @@ import {
 } from "../../src/db.js";
 import { request } from "../../src/http.js";
 import { startServer, stopAll, type TestServer } from "../../src/server.js";
+import { TARGET } from "../../src/target.js";
 
 const PNG10 = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0xff]);
 const PROJECT_KEYS = [
@@ -162,7 +163,8 @@ describe("POST /api/shares/:token/join", () => {
     expect(res.json()).toEqual({ projectId: P, permission: "write" });
     const row = collab(U1);
     expect(row?.permission).toBe("write");
-    expect(row?.added_via_share_link).toBe(link(tRead)?.id);
+    // D-407.4: on Rust the raising link becomes the collaborator's link; Node keeps the first.
+    expect(row?.added_via_share_link).toBe(link(TARGET === "rust" ? tWrite : tRead)?.id);
     expect(link(tWrite)?.use_count).toBe(1);
   });
 
@@ -173,7 +175,8 @@ describe("POST /api/shares/:token/join", () => {
     expect(res.status).toBe(200);
     expect(res.json()).toEqual({ projectId: P, permission: "read" });
     expect(collab(U1)?.permission).toBe("write");
-    expect(link(tRead)?.use_count).toBe(2);
+    // D-407.4: a join that does not raise the permission counts nothing on Rust; Node counts it.
+    expect(link(tRead)?.use_count).toBe(TARGET === "rust" ? 1 : 2);
 
     const adminRes = await request(server, "POST", `/api/shares/${tWrite}/join`, {
       cookie: await authCookie(A),
@@ -283,7 +286,15 @@ describe("GET /api/shared/:token/*", () => {
 
   it("shared reads are not uses", async () => {
     for (const suffix of ["project", "files-all", "files/main.typ"]) {
-      expect((await request(server, "GET", `/api/shared/${tLastUse}/${suffix}`)).status).toBe(200);
+      const res = await request(server, "GET", `/api/shared/${tLastUse}/${suffix}`);
+      // D-404: on Rust a capped link is an invitation, so anonymous reads are refused.
+      if (TARGET === "rust") {
+        expect(res.status).toBe(403);
+        expect(res.json()).toEqual({
+          error: "This link is an invitation: sign in and join to open it",
+          joinRequired: true,
+        });
+      } else expect(res.status).toBe(200);
     }
     expect(link(tLastUse)?.use_count).toBe(2);
     expect((await request(server, "GET", `/api/shares/${tLastUse}`)).status).toBe(200);

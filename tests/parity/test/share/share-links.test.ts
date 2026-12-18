@@ -10,6 +10,7 @@ import {
 } from "../../src/db.js";
 import { request } from "../../src/http.js";
 import { startServer, stopAll, type TestServer } from "../../src/server.js";
+import { TARGET } from "../../src/target.js";
 
 let server: TestServer;
 let db: Db;
@@ -96,6 +97,24 @@ describe("revoking share links", () => {
     expect(res.status).toBe(200);
     expect(res.json()).toEqual({ ok: true });
     expect(linkByToken(tokenA).is_active).toBe(0);
+  });
+});
+
+describe("revoking a link and the people who joined through it", () => {
+  it("Node keeps them as collaborators; Rust removes them (D-403)", async () => {
+    const created = await createLink(JSON.stringify({ permission: "write" }));
+    expect(created.status).toBe(201);
+    const { id, token } = created.json<{ id: string; token: string }>();
+    const joiner = createUser(db, "Joiner");
+    const cookie = await authCookie(joiner);
+    expect((await request(server, "POST", `/api/shares/${token}/join`, { cookie })).status).toBe(200);
+    const del = await request(server, "DELETE", `/api/projects/${projectA}/shares/${id}`, { cookie: cookieA });
+    expect(del.status).toBe(200);
+    expect(del.json()).toEqual({ ok: true });
+    const row = db
+      .prepare("SELECT 1 FROM collaborators WHERE project_id = ? AND user_id = ?")
+      .get(projectA, joiner);
+    expect(row !== undefined).toBe(TARGET !== "rust");
   });
 });
 

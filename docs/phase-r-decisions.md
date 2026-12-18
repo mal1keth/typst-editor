@@ -1507,6 +1507,139 @@ Amends D-320. The cloud re-check of the Stage A pull request found two gaps.
   later skipped saves of that file update the text. It stays until dismissed, shows whichever file is open, and keeps
   D-201's unload guard on until its text is downloaded.
 
+## D-402: Collaborators can be listed and removed (Rust only)
+Decision: two routes in `rust-server/src/routes/share.rs`, both `require_auth` + `forbid_guest`:
+1. `GET /api/projects/{projectId}/collaborators` needs Admin or Owner on the project. It answers 200 with an array,
+   oldest first (`created_at`, then `id`): `{ "userId", "displayName", "avatarUrl" (string|null), "githubLogin"
+   (string|null), "permission", "addedViaShareLink" (link id|null), "createdAt" }`. No email (privacy); the owner
+   is not in the list.
+2. `DELETE /api/projects/{projectId}/collaborators/{userId}`: the owner may remove anyone; an admin may remove read
+   and write collaborators; anyone may remove themselves (leave). Otherwise 403 `{"error":"Forbidden"}`. A user
+   who is not a collaborator: 404 `{"error":"Collaborator not found"}`. Success: 200 `{"ok":true}`, after the row
+   is deleted, and then `state.collab.revoke_user(projectId, userId)` closes that user's sockets on the project
+   (1013 "Access changed; reconnect", D-405); their reconnect re-authorizes.
+3. Web: the Share dialog lists "People with access" (name, avatar, permission, "joined through a link" when
+   `addedViaShareLink` is set) with a Remove button and a confirm, for admins and the owner.
+Why: audit S4 and followups P4: there was no way to take access back except by deleting the project.
+Applies to: Stage B leaves B1-B4.
+
+## D-403: Revoking a share link removes the people who joined through it
+Decision: `DELETE /api/projects/{projectId}/shares/{shareId}` runs in one IMMEDIATE transaction: deactivate the link
+(as today), then `DELETE FROM collaborators WHERE project_id = ?1 AND added_via_share_link = ?2 RETURNING user_id`.
+After the commit: `collab.revoke_link` (as today, D-079) and `collab.revoke_user` for each removed user. The answer
+stays `{"ok":true}`. A collaborator belongs to the link that granted their current permission: a join through a
+second link that raises it also sets `added_via_share_link` to that link (amended by D-407; Node keeps the first
+link), so revoking the link that raised someone removes them.
+Why: S4: a revoked link left everyone who had joined through it with permanent access. Node keeps them: the
+parity row is target-aware.
+Applies to: B2, B3.
+
+## D-404: A share link with a use limit is an invitation
+Decision: a link whose `max_uses` is set and not 0 is used only by joining (`POST /api/shares/{token}/join`, which
+counts the use, as today; guests still cannot join). Anonymous use of such a link is refused:
+1. `GET /api/shared/{token}/project`, `/files-all` and `/files/*` answer 403
+   `{"error":"This link is an invitation: sign in and join to open it","joinRequired":true}` when the link is
+   otherwise valid; an invalid link keeps its 404.
+2. The WebSocket authorize step ignores a capped link (`link_ok` returns false for it), so it never raises a
+   socket's permission; a joined collaborator's own row still does.
+3. `GET /api/shares/{token}` keeps answering while uses remain, and adds `"joinRequired": true` for capped links;
+   for other links the key is absent, so their answer stays identical to Node's (amended after
+   `compat/cross-server.test.ts` compared the two servers' answers). The web share page then asks the visitor to sign in (and returns them to `/s/<token>`)
+   instead of opening the anonymous view.
+Why: S4: uses were counted only on join, so anyone could use a capped link anonymously without limit. Counting
+anonymous browsers needs an identity the server cannot verify, and counting page loads punishes reloads. The web
+UI never sets `maxUses` (only the API does), so no link made in the app changes behaviour.
+Applies to: B1 (the authorize rule), B2, B3, B4.
+
+## D-405: Socket-closing hooks in `rust-server/src/ws` (kept narrow; the collaboration session owns ws)
+Decision: every close reuses the D-079 revoke token, so the socket closes 1013 "Access changed; reconnect" and the
+client re-authorizes on reconnect. Additions, and only these:
+1. `auth/jwt.rs`: `SessionClaims` gains `pub exp: Option<i64>` (the token's `exp`), and
+   `pub fn token_id(token: &str) -> String` = the first 32 hex characters of SHA-256 of the token string.
+2. `ws/authorize.rs`: `WsAuth` gains `pub session: Option<(String, i64)>`: `(token_id(token), exp)` when the token
+   verified, has an `exp` and named an existing user; else None. `link_ok` returns false for a capped link (D-404).
+3. `ws/route.rs`: take `let authorized_at = std::time::Instant::now();` right before calling `authorize_ws`, and pass
+   `a.auth.session` and `authorized_at` to `presence().join`.
+4. `ws/presence.rs`: `Member` gains `session: Option<(String, i64)>` and `authorized_at: Instant`; `State` gains
+   `revoked_sessions: HashMap<String, Instant>` and `revoked_users: HashMap<(String, String), Instant>`, both kept
+   `REVOKED_KEEP` and capped at `REVOKED_MAX` like `revoked` links. `join` cancels the token (and does not add the
+   member) when its session id is in `revoked_sessions`, when `revoked_users` holds (project, user) with an instant
+   later than its `authorized_at`, or when its session's `exp` is not after now. New methods:
+   `revoke_user(project_id, user_id) -> usize`, `revoke_session(token_id) -> usize` (every project),
+   `revoke_expired_sessions(now_secs: i64) -> usize` (members whose `exp <= now_secs`) and
+   `open_links() -> Vec<(String, String)>` (distinct (project, link id) of current members).
+5. `ws/mod.rs`: `Collab` wrappers with the same names and signatures as 4, next to `revoke_link`.
+Callers, outside ws: `POST /api/auth/logout` calls `revoke_session(token_id(cookie token))` when the cookie token
+verifies (only that sign-in's sockets close: other devices have other tokens). A sweeper task (`src/access.rs`,
+started in `lib.rs` with the other jobs) runs every `ACCESS_SWEEP_MS` (default 15000; env, in `config.rs`): it
+calls `revoke_expired_sessions(now)` and, for `open_links()`, loads those links and calls `revoke_link` for each one
+that no longer passes `ws::authorize::link_ok` (made `pub(crate)`) or no longer exists.
+Known gap (accepted, review of Stage B): a socket whose open was in flight when a revoke landed may receive one sync
+of the document before its 1013; refusing it earlier would mean more changes inside ws. `ACCESS_SWEEP_MS` is parsed
+like the other positive-integer settings, and the sweeper never ticks faster than every 50 ms.
+Why: P4 and S4: sockets outlived a logout, an expired JWT, an expired link and a removed collaborator. A sweep
+bounds the delay to one interval without a timer per socket; the revoke memories close the race of a socket
+authorized just before the change and joining just after it.
+Applies to: B1, B2.
+
+## D-406: Stage B parity
+Decision: the collaborator routes, socket closes on logout, expiry and removal are Rust-only rows
+(`describe.skipIf(TARGET !== "rust")`) in a new `tests/parity/test/share/access-control.test.ts`; the rows that
+pin Node's revoke (collaborators stay) and anonymous use of capped links become target-aware; each difference
+gets a row in `docs/phase-r-parity-inventory.md` citing D-402 to D-405. Tests set `ACCESS_SWEEP_MS=200`.
+Applies to: B3.
+
+## D-407: A removal sticks; joining never counts twice (review of Stage B)
+Decision:
+1. Migration 2 `collaborator_removals` (D-400, D-401): `CREATE TABLE IF NOT EXISTS collaborator_removals (project_id
+   TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE, user_id TEXT NOT NULL, removed_at TEXT NOT NULL DEFAULT
+   (datetime('now')), PRIMARY KEY (project_id, user_id))`. No foreign key on `user_id`, so Node's user deletes never
+   fail; Node's project deletes cascade into it.
+2. `DELETE /api/projects/{id}/collaborators/{userId}` by someone other than the target (not a self-removal) also
+   records `(project, user)` with `removed_at = datetime('now')` (insert, or update the time), in the same
+   transaction as the delete.
+3. `POST /api/shares/{token}/join` refuses with 403 `{"error":"You were removed from this project. Ask for a new
+   link."}`, writing and counting nothing, when a removal of (project, caller) exists and
+   `julianday(link.created_at) <= julianday(removed_at)` (julianday reads both SQLite's and ISO date formats). A link
+   made after the removal works, so re-inviting someone is making a new link.
+4. Joining as the project's owner writes and counts nothing and answers as today. A join by an existing collaborator
+   that does not raise their permission writes and counts nothing; one that raises it updates `permission` and
+   `added_via_share_link` and counts one use (D-403 amended).
+5. An uncapped link stays usable by anyone holding it, a removed person included (anonymously, or as a signed-in
+   socket through `shareToken`), until it is revoked; a capped link cannot be used without joining (D-404), so for
+   invitations the removal is complete. The Remove confirm says so when the person joined through a link that is
+   still active.
+6. Web: the share page shows "This invitation is no longer valid." (with a way home) when a join fails, instead of
+   a silent redirect; the invitation's return path survives a GitHub sign-in (kept in `sessionStorage` and used
+   once after sign-in); the page no longer probes `/api/shared/{token}/project` (a link's use limit cannot change
+   after it is made, so `resolve` is enough).
+Why: the cold read of Stage B: a removed person could rejoin at once through the same link, an owner opening their
+own invitation used up a slot, a permission raised by a second link survived that link's revoke, and a failed join
+sent the invitee home without a word. Node differences are target-aware parity rows.
+Applies to: BF1, BF2.
+
+## D-408: A removed person's own sign-in never re-opens the project through an old link (security review of PR #23)
+Decision (amends D-402, D-405, D-407):
+1. The WebSocket authorize step (`ws/authorize.rs`, the share-link branch): when the request carries a session that
+   verified and names an existing user, and `collaborator_removals` holds (project, that user) with
+   `julianday(link.created_at) <= julianday(removed_at)`, the link does not raise the socket's permission (the same
+   test as `join_tx`, D-407.3). The user keeps only their own permission, which after a removal is none, so the
+   socket is refused. A link made after the removal works as for anyone.
+2. The HTTP shared routes (`GET /api/shared/{token}/project`, `/files-all`, `/files/*`): when the request carries a
+   session cookie that verifies for such a removed user, answer 403 `{"error":"You were removed from this project.
+   Ask for a new link."}`. Without a session they answer as before.
+3. Removing a collaborator (not a self-removal) also deactivates, in the same transaction, every link of that
+   project the removed user created (`created_by = target`), and closes their sockets (`revoke_link` for each, after
+   the commit). Their minted links stop working for everyone, as a revoke would.
+4. An uncapped link stays usable anonymously by anyone who holds it, the removed person included: that is what an
+   uncapped link is, and a per-user removal cannot close it without cutting off everyone else on it. So the removal
+   answer names the link the person joined through: `{"ok": true, "joinedViaLink": <id or null>, "linkStillActive":
+   <bool>}`, and the Share dialog's Remove confirmation offers "Remove and revoke the link" next to "Remove" when that
+   link is still active, saying why and how many other people who joined through it would lose access too (D-403).
+Why: the security review reproduced a removed collaborator editing again through the link they had joined with
+(their own cookie plus `shareToken`), and through links they had minted while they were an admin.
+Applies to: BR1, BR2.
+
 ## D-304 to D-311: Files (Stage B of the file-handling work)
 Audit F1, F4 and idea 1, decided 2026-12-18. New routes are Rust-only. Each has parity rows that skip on Node
 (tests/parity/test/projects/file-ops.test.ts).
