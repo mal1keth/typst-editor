@@ -1,0 +1,35 @@
+Copyright (c) 2026 Adwaiya Srivastav (github.com/mal1keth). All rights reserved.
+
+This software is proprietary. Its source code is published so that people can
+read it; publishing it does not make it open source.
+
+No license is granted to use, copy, modify, merge, publish, distribute,
+sublicense, sell, host, deploy or run this software, in whole or in part, or
+to create works derived from it, without the prior written permission of the
+copyright holder.
+
+Because the repository is public on GitHub, GitHub's Terms of Service let its
+users view it and fork it on GitHub. No other right is granted, and a fork
+carries no permission to use, run or redistribute the software outside
+GitHub.
+
+Third-party components keep their own licenses, which this notice does not
+change:
+
+- rust-server/vendor/yrs: the yrs crate, MIT License (see its LICENSE file).
+- rust-server/vendor/tungstenite: the tungstenite crate, MIT License or Apache
+  License 2.0 (see its LICENSE-MIT and LICENSE-APACHE files).
+- apps/web/public/fonts/typst: Noto Sans, SIL Open Font License 1.1 (see
+  OFL.txt).
+- Dependencies installed by pnpm or cargo, and the Typst compiler build that
+  wasm/typst-ts-compiler/fetch.sh downloads, are licensed by their authors
+  under their own terms.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+COPYRIGHT HOLDER BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER
+IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
+CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+For permission to use the software, open an issue on the repository.
