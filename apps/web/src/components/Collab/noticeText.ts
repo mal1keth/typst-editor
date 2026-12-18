@@ -39,6 +39,8 @@ export function noticeMessage(n: CollabNotice): string {
       return (r || "This document is too large to sync.") + keep;
     case "tooLargeToMerge":
       return "This change was too large to merge live. Download your version to keep it, then reload to see the shared document.";
+    case "httpStale":
+      return "This file changed elsewhere while this tab could not reach the live document, so your edits were not saved." + keep;
     case "readOnly":
       return "This link now only allows viewing, so your unsaved changes could not be saved. Download them to keep them.";
     case "recovery":
@@ -53,6 +55,7 @@ export function noticeTone(n: CollabNotice): "info" | "warning" | "danger" {
     case "stopped":
     case "tooLarge":
     case "tooLargeToMerge":
+    case "httpStale":
     case "readOnly":
       return "danger";
     default:
