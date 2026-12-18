@@ -75,3 +75,21 @@ async fn r11_a_binary_frame_is_charged_the_factor() {
     assert_eq!(f.collab.ledger().total() - before, 8 * MIB as u64, "a text frame counts 8 x its bytes");
     std::mem::forget((v3, a));
 }
+
+/// D-222 amendment: a binary frame waiting for its permits counts 1 x its length in the ledger, not the factor.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn r11_a_waiting_binary_frame_counts_its_length() {
+    let f = fake(&format!("memory_budget_bytes={},process_inflight_bytes=8388608", 512 * MIB), Mode::Hold).await;
+    let mut v3 = f.open_v3("main.typ", "owner").await;
+    v3.text().await;
+    v3.send_raw(Ok(Message::Binary(vec![0u8; MIB * 3 / 2].into())));
+    f.wait_frames(1).await;
+    v3.send_raw(Ok(Message::Binary(vec![0u8; MIB].into())));
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(f.frames(), 1, "the second binary frame waits for permits");
+    assert_eq!(f.collab.ledger().waiting_bytes(), MIB as u64, "a waiting binary frame counts its real length, not 4 x");
+    f.release();
+    f.wait_frames(2).await;
+    assert_eq!(f.collab.ledger().waiting_bytes(), 0);
+    std::mem::forget(v3);
+}

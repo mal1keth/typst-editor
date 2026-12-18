@@ -196,11 +196,12 @@ Stage D (D-214 to D-223) added the following.
 26. **Scan memory in the ledger** (D-215, `scan.rs`): the walk's own vectors (struct records, spans, sections, the
     delete set, the ends map) report each capacity growth; the actor holds the total as a scan charge until admission
     returns. It counts toward the ledger's total, relief and the trim, never toward refusing growth (D-089).
-27. **Binary frames' charge** (D-216, D-222): a v3 binary frame takes in-flight permits, the waiting note and the
+27. **Binary frames' charge** (D-216, D-222): once it holds its permits, a v3 binary frame takes in-flight permits and
     ledger charge for its length × `YJS_BINARY_FRAME_FACTOR` (4) × the in-flight weight (8), so 32×: D2 measured an
     adversarial 8 MB binary frame of 4-byte structs at 28× during parse and admission, honest v2 frames at 5-6×. Text
     frames and the 1009 size check use the real length. About one adversarial 8 MB binary frame fits the 96 MiB process
-    cap at a time.
+    cap at a time. While a frame waits for its permits it is not decoded yet and counts 1× its length (D-089; D-222
+    amendment: 48 waiting 8 MiB binary frames had counted 1.5 GiB and pushed the ledger into relief).
 28. **Small-frame lane** (D-219, `route.rs`): frames of at most `small_frame_bytes` (64 KiB) take their document and
     process permits from a lane of 1/8 of each cap (process 84 + 12 MiB, document 28 + 4 MiB at the defaults), so a
     keystroke no longer waits behind queued 8 MiB acquires (N4). Socket permits and the 1,024-frame cap stay shared,
@@ -219,7 +220,9 @@ Stage D (D-214 to D-223) added the following.
     `YJS_TRIM_RELEASE_BYTES` (64 MiB) its threshold; the apply processes get `YJS_TRIM_RELEASE_BYTES` too. Linux only.
 33. **Tombstones by path hash** (D-225, D-227, `tombstones.rs`): deleted files' tombstones are keyed by the SHA-256 of
     the canonical path (a long path costs a fixed size); the compaction rewrite runs on a blocking thread outside the
-    lock, at most one at a time, so a WebSocket open never waits for the disk.
+    lock, at most one at a time, so a WebSocket open never waits for the disk. Deletes recorded meanwhile are folded
+    into the new file for at most 8 rounds; the last ones are drained, the file renamed and the rewrite marked done in
+    one locked step, and if the rename fails they all go to the old file (D-227 amendment).
 34. **Read-buffer shrink** (D-127 amendment, vendored tungstenite): the read buffer is replaced only when its capacity
     exceeds max(2 × read size, 64 KiB) and less than one read is left, so a stream of small frames no longer copies
     the buffer per frame (upstream snapview/tungstenite-rs#588).

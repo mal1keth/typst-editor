@@ -273,8 +273,9 @@ impl MemoryLedger {
         let mut held = Vec::with_capacity(1);
         while left > 0 {
             let n = left.min(u64::from(u32::MAX)) as u32;
-            // The charge semaphore holds `MAX_PERMITS` and is never closed: a frame's charge
-            // (at most 8 x the 8 MiB message limit) cannot run it out.
+            // The charge semaphore holds `MAX_PERMITS` and is never closed: a frame's charge (at most
+            // `inflight_ledger_weight` x `binary_frame_factor` x the 8 MiB message limit: 256 MiB at
+            // the defaults) cannot run it out.
             match self.charged.clone().try_acquire_many_owned(n) {
                 Ok(p) => held.push(p),
                 Err(_) => break,
@@ -284,7 +285,7 @@ impl MemoryLedger {
         held
     }
 
-    /// D-117.1: the ledger charge of frames in flight now (`INFLIGHT_LEDGER_WEIGHT` x their bytes).
+    /// D-117.1: the ledger charge of frames in flight now (the weight x their bytes, and x `binary_frame_factor` for binary frames, D-222).
     pub fn inflight_charge(&self) -> u64 {
         (Semaphore::MAX_PERMITS - self.charged.available_permits()) as u64
     }

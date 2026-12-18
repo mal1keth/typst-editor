@@ -27,6 +27,9 @@ pub const COMPACT_BYTES: u64 = 8 * 1024 * 1024;
 /// D-225: `load` reads at most this many bytes of the file (one WARN past it); never the whole of a huge file.
 pub const LOAD_MAX_BYTES: u64 = 64 * 1024 * 1024;
 const FILE_NAME: &str = ".ws-deleted.jsonl";
+/// D-227 amendment: rounds of folding `pending` into the temp file outside the lock before the
+/// final drain-and-rename under it, so a steady stream of records cannot keep the rename from happening.
+const FOLD_ROUNDS: usize = 8;
 
 type Hash = [u8; 32];
 
@@ -38,7 +41,7 @@ struct State {
     file: Option<PathBuf>,
     /// Bytes appended since the file was last written whole.
     appended: u64,
-    /// Lines recorded while a rewrite is in flight; the rewrite appends them to its temp file before the rename.
+    /// Lines recorded while a rewrite is in flight; the rewrite writes them to its temp file, or to the live file if it fails, before it clears `rewriting`.
     pending: Vec<String>,
 }
 
@@ -124,8 +127,10 @@ fn append_lines(path: &Path, lines: &[String]) -> std::io::Result<()> {
     f.sync_all()
 }
 
-/// The rewrite job (off the runtime thread): write the snapshot, then fold in the lines recorded meanwhile and
-/// rename under the lock (the rename is the only step done holding it).
+/// The rewrite job (off the runtime thread; D-227 amendment): write the snapshot, then fold the lines recorded
+/// meanwhile into the temp file outside the lock for at most `FOLD_ROUNDS` rounds. Then, holding the lock, drain
+/// the rest, rename and clear the flag in one critical section, so no record lands between the rename and the
+/// flag. On any failure everything folded or pending is appended to the live file.
 fn run_rewrite(
     state: &Mutex<State>,
     flag: &AtomicBool,
@@ -140,44 +145,52 @@ fn run_rewrite(
         hook.started.fetch_add(1, Ordering::SeqCst);
     }
     let tmp = tmp_of(file);
-    let written = write_snapshot(&tmp, entries);
+    let mut result = write_snapshot(&tmp, entries);
     #[cfg(test)]
     std::thread::sleep(std::time::Duration::from_millis(hook.delay_ms.load(Ordering::SeqCst)));
     let lock = || state.lock().unwrap_or_else(|p| p.into_inner());
-    let mut result = written;
-    loop {
-        let mut s = lock();
+    // Every line taken from `pending` for the temp file, so it can go to the live file if the rename never happens.
+    let mut folded: Vec<String> = Vec::new();
+    for _ in 0..FOLD_ROUNDS {
         if result.is_err() {
-            // Keep the lines recorded meanwhile: they go to the old file.
-            let lines = std::mem::take(&mut s.pending);
-            if let Err(e) = append_lines(file, &lines) {
-                tracing::warn!("tombstones: could not append to {FILE_NAME}: {e}");
-            }
             break;
         }
-        if s.pending.is_empty() {
-            match std::fs::rename(&tmp, file) {
-                Ok(()) => s.appended = 0,
-                Err(e) => result = Err(e),
-            }
-            if result.is_ok() {
-                break;
-            }
-            continue;
+        let lines = std::mem::take(&mut lock().pending);
+        if lines.is_empty() {
+            break;
         }
-        let lines = std::mem::take(&mut s.pending);
-        drop(s);
         result = append_lines(&tmp, &lines);
-        if result.is_err() {
-            // Put them back so the failure branch above writes them to the old file.
-            lock().pending.extend(lines);
+        folded.extend(lines);
+    }
+    // From here to the end the lock is held, so no record can land between the rename and clearing the flag.
+    let mut s = lock();
+    if result.is_ok() {
+        let rest = std::mem::take(&mut s.pending);
+        if !rest.is_empty() {
+            result = append_lines(&tmp, &rest);
+        }
+        folded.extend(rest);
+        if result.is_ok() {
+            result = std::fs::rename(&tmp, file);
         }
     }
-    if let Err(e) = result {
-        tracing::warn!("tombstones: could not compact {FILE_NAME}: {e}");
+    let bytes = |lines: &[String]| lines.iter().map(|l| l.len() as u64 + 1).sum::<u64>();
+    match result {
+        Ok(()) => s.appended = bytes(&folded),
+        Err(e) => {
+            // The live file was not replaced: what went to the temp file, and anything still pending, goes to it.
+            folded.extend(std::mem::take(&mut s.pending));
+            if !folded.is_empty() {
+                match append_lines(file, &folded) {
+                    Ok(()) => s.appended += bytes(&folded),
+                    Err(e2) => tracing::warn!("tombstones: could not append to {FILE_NAME}: {e2}"),
+                }
+            }
+            tracing::warn!("tombstones: could not compact {FILE_NAME}: {e}");
+        }
     }
-    let _guard = lock();
     flag.store(false, Ordering::SeqCst);
+    drop(s);
     #[cfg(test)]
     hook.active.fetch_sub(1, Ordering::SeqCst);
 }
@@ -584,6 +597,38 @@ mod tests {
         let again = Tombstones::load_at(dir.path(), 1_000 + 100 * REFRESH_MS);
         assert!(again.covers_at("q", "during.typ", 1_000 + 100 * REFRESH_MS));
         assert!(again.covers_at(&long, "a.typ", 1_000 + 100 * REFRESH_MS));
+    }
+
+    #[test]
+    fn records_made_during_a_rewrite_reach_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let t = Tombstones::load_at(dir.path(), 1_000);
+        t.hook.delay_ms.store(300, Ordering::SeqCst);
+        let long = "d".repeat(1024 * 1024);
+        let mut i = 0u64;
+        while !t.rewriting.load(Ordering::SeqCst) {
+            t.record_at(&long, "a.typ", 1_000 + i * REFRESH_MS);
+            i += 1;
+            assert!(i < 40, "no rewrite started");
+        }
+        let start = std::time::Instant::now();
+        while t.hook.started.load(Ordering::SeqCst) == 0 {
+            assert!(start.elapsed().as_secs() < 5, "rewrite never started");
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        let now = 1_000 + i * REFRESH_MS;
+        for k in 0..20 {
+            t.record_at("q", &format!("during{k}.typ"), now);
+        }
+        wait_idle(&t);
+        assert!(t.lock().pending.is_empty());
+        assert!(!t.rewriting.load(Ordering::SeqCst));
+        t.record_at("q", "after.typ", now);
+        let again = Tombstones::load_at(dir.path(), now);
+        for k in 0..20 {
+            assert!(again.covers_at("q", &format!("during{k}.typ"), now), "during{k}.typ lost");
+        }
+        assert!(again.covers_at("q", "after.typ", now));
     }
 
     #[test]

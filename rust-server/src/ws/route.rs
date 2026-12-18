@@ -570,14 +570,15 @@ where
             continue;
         }
         // The socket is not read while the permits are short; a close meanwhile drops the frame.
-        // While it waits, the frame's bytes count in the ledger (D-089).
-        // D-216, D-222: a binary frame is charged `binary_frame_factor` x its length; the size
-        // check above used the real length.
+        // While it waits, the frame counts its real length in the ledger (D-089; D-222
+        // amendment: an undecoded waiting frame has not expanded yet). Once it holds its
+        // permits, a binary frame is charged `binary_frame_factor` x its length in the permits
+        // and the ledger (D-216, D-222); the size check above used the real length.
         let charge_len = match frame {
             Inbound::Binary(_) => len.saturating_mul(usize::try_from(collab.limits().binary_frame_factor).unwrap_or(usize::MAX)),
             Inbound::Text(_) => len,
         };
-        let waiting = collab.ledger().note_waiting(charge_len as u64);
+        let waiting = collab.ledger().note_waiting(len as u64);
         let permit = loop {
             tokio::select! {
                 biased;

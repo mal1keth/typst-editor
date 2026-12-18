@@ -2327,3 +2327,21 @@ the real 2-core VPS remains, and it also decides lag shedding and `YJS_PROCESS_B
 Watch item: in the same run, whole-state v2 typing on a V2_MAX document at 1x (I12a) had p99 426.6 ms against 82.7 ms
 in round 4. The row has no p99 bound and the tab was never closed. It affects only v2 tabs, which go away when v2 is
 removed (D-211).
+
+## D-222 (amendment, PR #36 review): a frame waiting for its permits counts its real length
+A frame read from the socket and waiting for its in-flight permits is not decoded yet, so it counts 1 x its length in
+the ledger (D-089's waiting note), binary or text. The binary factor applies only once the frame holds its permits:
+its permits and in-flight charge stay 4 x 8 x its length. Why: the review found that 48 waiting 8 MiB binary frames
+counted as 1.5 GiB, which pushed the ledger over budget into relief churn while no memory had been spent. A route test
+pins it (`r11_a_waiting_binary_frame_counts_its_length`).
+
+## D-227 (amendment, PR #36 review): the rewrite cannot lose or strand a delete
+The rewrite job folds the lines recorded meanwhile (`pending`) into its temp file outside the lock for at most 8
+rounds. Then, holding the lock, it drains what is left into the temp file, renames, and clears the in-flight flag in
+one critical section, so no record can land in `pending` after the last drain. On any failure (snapshot, append or
+rename) every line taken for the temp file and anything still pending is appended to the live file. Why: the review
+found three ways a delete could be lost on disk (D-206 after a restart): a record between the rename and clearing the
+flag stayed in `pending` until the next rewrite; lines already in the temp file were dropped when the rename failed; and
+a steady stream of deletes could keep the rename from ever happening, leaving them only in the `.tmp` file that
+start-up never reads. Recording waits for the disk only during the final step, which writes at most what arrived
+during the last fold round. A unit test checks that deletes recorded during a rewrite reach the file.
