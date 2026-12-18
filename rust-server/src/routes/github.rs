@@ -10,9 +10,9 @@ use serde_json::{json, Value};
 use crate::auth::session::{forbid_guest, require_auth, require_project_access, Session};
 use crate::db::models::Permission;
 use crate::error::AppError;
-use super::github_sync_routes::{push_message, run_auto_pull, run_import, run_pull, run_push};
+use super::github_sync_routes::{push_message, run_auto_pull, run_import, run_pull, run_pull_preview, run_push, valid_branch_name, PushRequest};
 use crate::github::{GithubClient, GithubError};
-use crate::http::json::{field, opt_str, truthy, JsonBody};
+use crate::http::json::{field, js_trim, opt_str, parse_js_json, truthy, JsonBody, RawBody};
 use crate::state::AppState;
 use crate::time::now_iso;
 
@@ -22,6 +22,7 @@ pub fn router() -> Router<AppState> {
         .route("/api/github/projects/{project_id}/github/link", post(link))
         .route("/api/github/projects/{project_id}/github/unlink", post(unlink))
         .route("/api/github/projects/{project_id}/github/pull", post(pull))
+        .route("/api/github/projects/{project_id}/github/pull/preview", get(pull_preview))
         .route("/api/github/projects/{project_id}/github/push", post(push))
         .route("/api/github/projects/{project_id}/github/status", get(status))
         .route("/api/github/projects/{project_id}/github/auto-pull", post(auto_pull))
@@ -273,6 +274,7 @@ async fn pull(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path(project_id): Path<String>,
+    RawBody(raw): RawBody,
 ) -> Result<Json<Value>, AppError> {
     let s = authed(&state, &headers).await?;
     require_project_access(&state, &s, &project_id, Permission::Write).await?;
@@ -281,7 +283,41 @@ async fn pull(
         return Err(AppError::json(StatusCode::BAD_REQUEST, "Project not linked to GitHub"));
     };
     let token = user_token(&state, &s.user_id).await?.ok_or_else(not_connected)?;
-    Ok(Json(run_pull(state, s.user_id, project_id, full, branch, token).await?))
+    let expect = pull_expect(&raw)?;
+    Ok(Json(run_pull(state, s.user_id, project_id, full, branch, token, expect).await?))
+}
+
+/// D-410.3, D-415.1: what a pull body expects (`expectRemoteSha`, `expectLocal`).
+pub(super) struct PullExpect {
+    pub remote_sha: Option<String>,
+    pub local: Option<String>,
+}
+
+/// A blank body or absent fields are None.
+fn pull_expect(raw: &[u8]) -> Result<PullExpect, AppError> {
+    if raw.trim_ascii().is_empty() {
+        return Ok(PullExpect { remote_sha: None, local: None });
+    }
+    let body = parse_js_json(raw).map_err(|_| AppError::json(StatusCode::BAD_REQUEST, "Malformed JSON body"))?;
+    Ok(PullExpect {
+        remote_sha: opt_str(&body, "expectRemoteSha")?.map(String::from),
+        local: opt_str(&body, "expectLocal")?.map(String::from),
+    })
+}
+
+async fn pull_preview(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(project_id): Path<String>,
+) -> Result<Json<Value>, AppError> {
+    let s = authed(&state, &headers).await?;
+    require_project_access(&state, &s, &project_id, Permission::Write).await?;
+    let row = project_row(&state, &project_id).await?;
+    let Some((full, branch, last_sync)) = linked(&row) else {
+        return Err(AppError::json(StatusCode::BAD_REQUEST, "Project not linked to GitHub"));
+    };
+    let token = user_token(&state, &s.user_id).await?.ok_or_else(not_connected)?;
+    Ok(Json(run_pull_preview(state, project_id, full, branch, last_sync, token).await?))
 }
 
 async fn push(
@@ -293,11 +329,17 @@ async fn push(
     let s = authed(&state, &headers).await?;
     require_project_access(&state, &s, &project_id, Permission::Write).await?;
     let message = push_message(&body)?;
+    let new_branch = Some(js_trim(opt_str(&body, "newBranch")?.unwrap_or("")).to_string()).filter(|b| !b.is_empty());
+    let open_pull_request = truthy(field(&body, "openPullRequest")?);
     let row = project_row(&state, &project_id).await?;
     let Some((full, branch, last_sync)) = linked(&row) else {
         return Err(AppError::json(StatusCode::BAD_REQUEST, "Project not linked to GitHub"));
     };
-    Ok(Json(run_push(state, s.user_id, project_id, full, branch, last_sync, message).await?))
+    if new_branch.as_deref().is_some_and(|nb| !valid_branch_name(nb)) {
+        return Err(AppError::json(StatusCode::BAD_REQUEST, "Invalid branch name"));
+    }
+    let req = PushRequest { message, new_branch, open_pull_request };
+    Ok(Json(run_push(state, s.user_id, project_id, full, branch, last_sync, req).await?))
 }
 
 async fn auto_pull(
@@ -314,6 +356,9 @@ async fn auto_pull(
     let Some(token) = user_token(&state, &s.user_id).await? else {
         return Ok(Json(json!({ "pulled": false, "reason": "no-github-token" })));
     };
+    if local.is_none() {
+        return Ok(Json(json!({ "pulled": false, "reason": "never-synced" })));
+    }
     Ok(Json(run_auto_pull(state, s.user_id, project_id, full, branch, local, token).await?))
 }
 
@@ -363,4 +408,25 @@ async fn import(
     }
     let token = user_token(&state, &s.user_id).await?.ok_or_else(not_connected)?;
     Ok((StatusCode::CREATED, Json(run_import(state, s.user_id, token, body).await?)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pull_expect_reads_the_body() {
+        for blank in [&b""[..], b" \n\t ", b"{}"] {
+            let e = pull_expect(blank).unwrap();
+            assert_eq!((e.remote_sha, e.local), (None, None));
+        }
+        let e = pull_expect(br#"{"expectRemoteSha":"x","expectLocal":"y"}"#).unwrap();
+        assert_eq!((e.remote_sha.as_deref(), e.local.as_deref()), (Some("x"), Some("y")));
+        let e = pull_expect(br#"{"expectLocal":"y"}"#).unwrap();
+        assert_eq!((e.remote_sha, e.local.as_deref()), (None, Some("y")));
+        match pull_expect(b"{oops") {
+            Err(AppError::Json { status, .. }) => assert_eq!(status, StatusCode::BAD_REQUEST),
+            _ => panic!("expected 400"),
+        }
+    }
 }

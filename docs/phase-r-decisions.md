@@ -1640,6 +1640,72 @@ Why: the security review reproduced a removed collaborator editing again through
 (their own cookie plus `shareToken`), and through links they had minted while they were an admin.
 Applies to: BR1, BR2.
 
+## D-410: G1: a manual pull stages its download and asks before discarding unpushed work
+Decision: 1. `sync::full_import` downloads every blob into `DATA_DIR/.write-tmp/gh-<id>/` (cleared at start-up, D-108.4) before it changes the project. A failed tree read or download returns the error with every file and `project_files` row as they were. Then it applies: deletes the local files the remote lacks and the folders not in its tree, renames each staged file over its local copy (a file whose git sha already matches stays in place), and replaces `project_files` in one transaction. Per-file renames rather than a folder swap: a crash between two folder renames would leave no project folder, with the old copy in the start-up-cleared temp area. Its signature and answer are unchanged, so the pull and the import keep their callers and PR #21's calls around it (D-319: flush before, reload after success, rewrite on failure). History keeps D-009's shape (every text blob as create).
+2. `GET /api/github/projects/{projectId}/github/pull/preview` (auth, noGuest, write; 400 'Project not linked to GitHub', 400 'GitHub not connected'): saves open documents, reads the head, and answers `{"remoteSha", "localSha": <github_last_sync_sha or null>, "unpushed": [{"path", "action": "update"|"delete"}]}`: the local files the pull would replace or remove that changed since the last sync (compared with the tree of `github_last_sync_sha` read from GitHub; never synced or unreadable → every such file). Errors: 500 `{"error": "Pull preview failed: <message>"}`.
+3. `POST .../pull` accepts `{"expectRemoteSha"}`; when the head moved: 409 `{"error": "The repository changed since the preview", "remoteSha": <head>}` before anything else is read or written. A blank body keeps today's behaviour.
+4. Web: the GitHub panel pulls at once when `unpushed` is empty, else lists those files and pulls only after 'Pull and replace' (with expectRemoteSha); a 409 shows the list again. On a server without the route (Node rollback) it asks a generic confirmation.
+Why: Audit G1: the folder was deleted before the download (a failure part-way left it partly empty), and unpushed work was discarded without asking. Coordinates with the files session's D-319 calls in run_pull, which stay as they are.
+
+## D-411: G2: auto-pull merges and never deletes or overwrites local work
+Decision: auto-pull merges against the tree of `github_last_sync_sha` (read from GitHub, as today's incremental pull already does) and never deletes or overwrites local work.
+1. Per path, with b = that tree's blob sha, r = the head's, l = the local file's git sha (a missing side counts as different): r = l → nothing; r = b → keep local; l = b → take the remote (write, or delete when it is gone); otherwise both changed → keep local and report the path. A remote file blocked by a local file or folder at its path is reported too. Files that exist only here are kept (the orphan sweep is gone).
+2. Only the files to write are downloaded, into the staging folder of D-410, then moved in; a failed download changes nothing.
+3. Answer: `{"pulled": true, "commitSha", "fileCount"}` plus `"conflicts": [paths]` when any. While conflicts remain, `github_last_sync_sha` is not advanced: the files stay counted as diverged, a plain push still answers 409, and the user reconciles with D-412 or a confirmed manual pull (D-410). Without conflicts it is set to the head as today.
+4. A project never synced (`github_last_sync_sha` NULL) answers `{"pulled": false, "reason": "never-synced"}` with no GitHub call, instead of a full import that would replace everything; the user pulls from the panel (D-410).
+5. PR #21's calls in auto_pull_inner (D-319) stay as they are; only the merge replaces the incremental import. The web status line names the kept files.
+Why: Audit G2: auto-pull deleted every local file missing from the remote tree and overwrote files changed on both sides. Not advancing the sync sha keeps the divergence visible so a later plain push cannot silently replace GitHub's version. Node keeps the old behaviour (target-aware rows in auto-pull.test.ts).
+
+## D-412: G3: push to a new branch, optionally with a pull request, when GitHub moved
+Decision: `POST .../push` takes `newBranch` (string, trimmed, empty = absent) and `openPullRequest` (truthy).
+1. Without newBranch nothing changes (409 `{"error": "Remote has new commits. Pull first.", "localSha", "remoteSha"}`, pinned by push.test.ts).
+2. With newBranch: 400 `{"error": "Invalid branch name"}` unless 1-100 bytes of letters, digits and `._-/`, not starting with `/`, `-` or `.`, not ending with `/`, `.` or `.lock`, without `..`, `//` or `/.`, and not `HEAD` (checked after the message and link checks). An existing branch → 409 `{"error": "Branch already exists", "branch": <name>}` before anything is written. The commit's parent and base tree are the last sync commit (the head when never synced), so a pull request merges the user's changes onto whatever moved; `POST /repos/{o}/{r}/git/refs` creates `refs/heads/<name>`. The linked branch and `github_last_sync_sha` stay as they were.
+3. openPullRequest: `POST /repos/{o}/{r}/pulls` with title = the message's first line (at most 256 characters), head = the new branch, base = the linked branch, body 'Pushed from Typst Editor.'; its failure does not fail the push.
+4. Answer: the plain push body plus `"branch"`, and `"pullRequestUrl"` with `"pullRequestNumber"`, or `"pullRequestError"`.
+5. Web: a 409 from a push opens a form with the branch name (default `typst-editor/YYYY-MM-DD-HHmm`), 'Open a pull request' (checked), 'Push to new branch', 'Pull first' (D-410's confirmed pull) and 'Cancel'.
+Why: Audit G3: a moved remote left only 'Pull first', and the pull would replace unpushed work.
+
+## D-413: Stage C parity rows
+Decision: Rust-only rows in `tests/parity/test/github/sync-safety.test.ts` (`describe.skipIf(TARGET !== "rust")`): a failed manual pull leaves the project as it was, expectRemoteSha, unchanged files stay in place, the pull preview and its checks (including the guest refusal), auto-pull conflicts with the sync sha kept, and push to a new branch / pull request with its checks. Target-aware rows in auto-pull.test.ts: never-synced, and local-only files kept. The harness FakeGithub learns ref creation and pull requests. Each difference gets a row in a new inventory subsection '4e-1. GitHub data-loss fixes (Stage C)' citing its decision. Rows are written before the routes and first run against Rust in the wiring leaf's acceptance.
+Why: Same pattern as D-406; touches the shared inventory.
+
+## D-414: Deferred from the original Stage C (owner, 2026-12-18)
+Decision: Deferred by the owner (2026-12-18), not planned now: truncated trees from the trees API; paging past 50 repositories; a branch picker when linking or importing; background import jobs; a diff shown before pushing; any disk-quota interaction. Also left for later: a per-file sync-state table (it would avoid the second tree read and the false conflicts after a CRLF-repaired push; it would be migration 3 or later, ON DELETE CASCADE per D-401 rule 2b), and recording the real old text in a manual pull's history (D-009's pinned shape is kept).
+Why: The owner limited Stage C to the three data-loss fixes G1-G3.
+
+## D-415: Stage C review fixes (cold read): what a confirmation covers, all-or-nothing auto-pull, never-synced push
+Decision (amends D-410, D-411, D-412):
+1. A confirmation covers exactly what the user saw. The pull preview also answers `"localToken"`: the lowercase hex
+   SHA-256 of the JSON array `[[path, action, localSha], ...]` of its `unpushed` list (sorted by path). `POST .../pull`
+   accepts `"expectLocal"`; after taking the project guard and PR #21's flush, the route re-reads the branch head (a
+   head different from the one checked before the guard, or from `expectRemoteSha`, answers 409 "The repository
+   changed since the preview" as before) and, when `expectLocal` was sent, recomputes the list against that head and
+   answers 409 `{"error": "Your files changed since the preview", "remoteSha"}` when its token differs. Nothing is
+   written before these checks. The web sends the token it was shown, also when the list was empty.
+2. Auto-pull is all-or-nothing. When the merge plan has any conflict (changed on both sides, or a remote file blocked
+   by a local file or a non-empty local folder at its path or an ancestor), nothing is downloaded or written and the
+   answer is `{"pulled": false, "reason": "diverged", "conflicts": [paths]}`; the sync sha stays (no partial merge can
+   leave a stale base). Without conflicts it applies everything and advances the sync sha, as D-411 says. Deleting a
+   remote-deleted file also removes the local folders it leaves empty. Reading the old text skips paths that are not
+   regular files.
+3. A plain push from a project that was never synced (`github_last_sync_sha` NULL) while the linked branch exists
+   answers 409 `{"error": "This project has not been pulled from GitHub yet. Pull first, or push to a new branch.",
+   "localSha": null, "remoteSha"}` instead of replacing the branch; pushing to a new branch still works (parented on
+   the head).
+4. A recursive tree that GitHub reports `truncated: true` is refused by the pull, the auto-pull and the preview
+   ("GitHub returned a partial file list for this repository; pulling it is not supported yet"); nothing is written.
+   Proper support for such repositories stays deferred (D-414).
+5. full_import's "unchanged" check treats any error reading a local path (for example a local file where the remote
+   has a folder) as changed, never as a failed pull.
+6. Web: the panel saves pending editor text (`onBeforePush`) before asking for the preview; the editor is reset after
+   an auto-pull only when files were written; a diverged auto-pull and an auto-pull error are shown in the status line.
+7. Known gap, accepted: a crash or restart between apply_full's deletes and its last rename leaves the project partly
+   replaced (the staging folder is cleared at start-up); the window is the time to rename the files, with no network.
+Why: the cold read of Stage C: a confirmation could discard edits made after the preview, a partial auto-pull left a
+stale base that later reported false conflicts or skipped remote reverts, a never-synced push rewrote the branch with
+no warning, a file/folder clash failed pulls or left false conflicts, and a truncated tree would have deleted files.
+Applies to: CF2, CF3, CF4.
+
 ## D-304 to D-311: Files (Stage B of the file-handling work)
 Audit F1, F4 and idea 1, decided 2026-12-18. New routes are Rust-only. Each has parity rows that skip on Node
 (tests/parity/test/projects/file-ops.test.ts).

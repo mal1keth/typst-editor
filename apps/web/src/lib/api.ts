@@ -171,20 +171,36 @@ export const api = {
       request<{ ok: boolean }>(`/github/projects/${projectId}/github/unlink`, {
         method: "POST",
       }),
-    pull: (projectId: string) =>
+    pullPreview: (projectId: string) =>
+      request<GithubPullPreview>(`/github/projects/${projectId}/github/pull/preview`),
+    pull: (projectId: string, expect?: { remoteSha?: string; local?: string }) =>
       request<{ ok: boolean; commitSha: string; fileCount: number }>(
         `/github/projects/${projectId}/github/pull`,
-        { method: "POST" }
+        {
+          method: "POST",
+          ...(expect && (expect.remoteSha || expect.local !== undefined)
+            ? {
+                body: JSON.stringify({
+                  ...(expect.remoteSha ? { expectRemoteSha: expect.remoteSha } : {}),
+                  ...(expect.local !== undefined ? { expectLocal: expect.local } : {}),
+                }),
+              }
+            : {}),
+        }
       ),
-    push: (projectId: string, commitMessage: string) =>
-      request<{ ok: boolean; commitSha: string }>(
+    push: (
+      projectId: string,
+      commitMessage: string,
+      opts?: { newBranch: string; openPullRequest: boolean }
+    ) =>
+      request<GithubPushResult>(
         `/github/projects/${projectId}/github/push`,
-        { method: "POST", body: JSON.stringify({ commitMessage }) }
+        { method: "POST", body: JSON.stringify({ commitMessage, ...opts }) }
       ),
     status: (projectId: string) =>
       request<GithubStatus>(`/github/projects/${projectId}/github/status`),
     autoPull: (projectId: string) =>
-      request<{ pulled: boolean; reason?: string; commitSha?: string; fileCount?: number }>(
+      request<GithubAutoPullResult>(
         `/github/projects/${projectId}/github/auto-pull`,
         { method: "POST" }
       ),
@@ -366,6 +382,35 @@ export interface GithubRepo {
   owner: string;
   private: boolean;
   defaultBranch: string;
+}
+
+export interface GithubPullPreview {
+  remoteSha: string;
+  localSha: string | null;
+  localToken?: string;
+  unpushed: { path: string; action: "update" | "delete" }[];
+}
+
+export interface GithubPushResult {
+  ok: boolean;
+  commitSha: string;
+  changedFiles: number;
+  deletedFiles: number;
+  skippedFiles?: string[];
+  branch?: string;
+  pullRequestUrl?: string;
+  pullRequestNumber?: number;
+  pullRequestError?: string;
+}
+
+export interface GithubAutoPullResult {
+  pulled: boolean;
+  // "never-synced" | "diverged" (nothing pulled: both sides changed files) | "error" | ...
+  reason?: string;
+  commitSha?: string;
+  fileCount?: number;
+  error?: string;
+  conflicts?: string[];
 }
 
 export interface GithubStatus {

@@ -293,7 +293,7 @@ export function EditorLayout({
         const result = await api.github.autoPull(projectId);
         if (cancelled) return;
 
-        if (result.pulled) {
+        if (result.pulled && (result.fileCount ?? 0) > 0) {
           // Cancel pending save to prevent stale content overwriting pulled files
           if (saveTimerRef.current) {
             clearTimeout(saveTimerRef.current);
@@ -311,6 +311,25 @@ export function EditorLayout({
           setTimeout(() => {
             if (!cancelled) setAutoPullStatus(null);
           }, 4000);
+        } else if (result.reason === "diverged") {
+          const conflicts = result.conflicts ?? [];
+          const k = conflicts.length;
+          setAutoPullStatus(
+            `GitHub and this project both changed ${k} file${k === 1 ? "" : "s"}: ${conflicts.join(", ")}. Nothing was pulled: push to a new branch or pull from the GitHub panel.`
+          );
+          setTimeout(() => {
+            if (!cancelled) setAutoPullStatus(null);
+          }, 15000);
+        } else if (result.reason === "error") {
+          setAutoPullStatus(`Auto-pull from GitHub failed${result.error ? ": " + result.error : ""}`);
+          setTimeout(() => {
+            if (!cancelled) setAutoPullStatus(null);
+          }, 8000);
+        } else if (result.reason === "never-synced") {
+          setAutoPullStatus("Not pulled from GitHub yet: open the GitHub panel to pull");
+          setTimeout(() => {
+            if (!cancelled) setAutoPullStatus(null);
+          }, 8000);
         }
       } catch {
         // Silent failure — auto-pull is best-effort

@@ -6,6 +6,7 @@ import { addCollaborator, createProject, createUser, openDb, projectDir, type Db
 import { startGithubMock, type GithubMock } from '../../src/github-mock.js';
 import { request } from '../../src/http.js';
 import { startServer, stopAll, type TestServer } from '../../src/server.js';
+import { TARGET } from '../../src/target.js';
 import { FakeGithub, decodedRef, gitBlobSha, type FakeRequest } from './fake-github.js';
 
 const TOKEN = 'gho_owner';
@@ -164,6 +165,16 @@ describe('POST /api/github/projects/:id/github/push', () => {
     freshProject = P;
     const start = fake.log.length;
     const res = await post(P, { commitMessage: 'm' });
+    if (TARGET === 'rust') {
+      // D-415.3: Rust refuses a plain push from a never-synced project while the branch exists.
+      expect(res.status).toBe(409);
+      expect(res.json()).toEqual({
+        error: 'This project has not been pulled from GitHub yet. Pull first, or push to a new branch.',
+        localSha: null,
+        remoteSha: c,
+      });
+      return;
+    }
     expect(res.status).toBe(200);
     expect(res.json()).toEqual({
       ok: true,
