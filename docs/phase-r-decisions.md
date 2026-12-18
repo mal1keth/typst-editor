@@ -1472,3 +1472,52 @@ From a security-focused cold read of D-304 to D-309:
   - a failed SQLite write after a disk change leaves `project_files` stale (nothing reads the table, audit F7);
   - the guest quota counts bytes, not entries;
   - CSRF protection of the JSON and PUT routes rests on SameSite=Lax cookies and preflight, as for the existing routes.
+
+## D-312 to D-314, D-316, D-318: Zip import and export (Stage C of the file-handling work)
+Audit idea 6, decided 2026-12-18. The routes are Rust-only and live in routes/project_zip.rs. Parity rows are in
+tests/parity/test/projects/zip.test.ts, built with a small dependency-free zip reader and writer in tests/parity/src/zip.ts.
+
+## D-312: Zip export
+`GET /api/projects/{id}/zip` needs read access and flushes the project first, so open documents' text is in the archive.
+- One Deflate entry per file and one entry per folder, sorted by path, with the files' mtimes and no wrapper folder.
+- A project over 200 MiB answers 413 "Project too large to export" before anything is compressed.
+- The file name is the project name, with characters outside `[A-Za-z0-9 ._-]` replaced by "_".
+- Crate: `zip` 9.10 with only `deflate-flate2-zlib-rs` (D-316).
+
+## D-313: Zip import creates a new project
+`POST /api/projects/import-zip` checks the request:
+- `check_same_origin`, then auth.
+- Guests meet the project-count limit in the same IMMEDIATE transaction as the insert.
+- Content-Type must be `application/zip`, `application/x-zip-compressed` or `application/octet-stream`, else 415.
+- The archive is the raw body, under the /api/ cap of 10 MiB.
+
+It reads the archive before anything is written:
+- At most 2,000 entries.
+- Directory entries, symlink entries, `__MACOSX/` and `.DS_Store` are skipped; backslashes become "/".
+- Every name passes the project path validation, with no empty or "." segments. A duplicate name, or a name that is also
+  a folder prefix, is refused. The zip crate keeps one entry per name, so the central directory is scanned for this.
+- Sizes are counted while inflating, never trusted from headers. The caps are 25 MiB a file and 100 MiB in all; guests
+  get the guest limits and codes.
+- Encrypted entries are refused.
+
+It then shapes the project:
+- A single top folder shared by every file is stripped and becomes the default name; `?name=` wins.
+- The main file is root `main.typ`, else the shallowest `.typ`; an archive with none is refused.
+
+Rows and files are written together, and a failure removes both. There is no history entry: the import is the baseline,
+as the GitHub import is. The answer is the project, as create_project answers.
+
+## D-314: Web zip import and export
+An "Import .zip" button on the project list sends the file as the raw body. It uses the "New document" name field when
+that is filled in, then opens the new project. A "Download .zip" control sits next to the PDF download in owner and
+collaborator tabs.
+
+## D-316: The export streams; two at a time
+Review fix. The export writes the archive into an unlinked temp file in `<DATA_DIR>/.write-tmp/`, reading one file at a
+time, and streams it with `Content-Length`. At most two exports build at once (a process-wide semaphore, released before
+streaming). Before this, a 200 MiB project held both the files and the archive in memory, about 400 MB per request on a
+small VPS.
+
+## D-318: Zip import limits
+Review fix. At most one import decompresses at a time (a semaphore with 1 permit). A path segment over 255 bytes in an
+archive is "Invalid path in archive".

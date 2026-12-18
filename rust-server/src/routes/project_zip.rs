@@ -1,0 +1,666 @@
+//! Zip export and import of a whole project (D-312, D-313).
+//!
+//! `GET /api/projects/{id}/zip` streams the project as a zip; `POST /api/projects/import-zip`
+//! turns a zip into a new project. The logic lives in two pure functions, `build_zip` and
+//! `read_archive`, so it is unit-tested without HTTP. Sizes are counted while decompressing and
+//! declared sizes are never trusted.
+
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::io::{Cursor, Read, Seek, SeekFrom, Write};
+use std::time::SystemTime;
+
+use axum::body::Bytes;
+use axum::extract::{Path, Query, State};
+use axum::http::header::{self, HeaderValue};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::Response;
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use rusqlite::params;
+use serde_json::Value;
+use zip::write::SimpleFileOptions;
+use zip::{CompressionMethod, DateTime as ZipTime, ZipArchive, ZipWriter};
+
+use crate::auth::session::{require_auth, require_project_access};
+use crate::db::models::Permission;
+use crate::error::AppError;
+use crate::guests::{
+    guest_at_project_limit, guest_limit_error, GUEST_DOCUMENT_TOO_LARGE, GUEST_FILE_TOO_LARGE,
+    GUEST_MAX_FILE_BYTES, GUEST_MAX_PROJECT_BYTES, GUEST_PROJECT_LIMIT,
+};
+use crate::http::json::js_trim;
+use crate::routes::projects::{load_project, project_value};
+use crate::security::content_disposition::content_disposition;
+use crate::security::paths::{assert_safe_relative_path, resolve_project_path};
+use crate::security::same_origin::check_same_origin;
+use crate::state::AppState;
+use crate::storage::{Storage, WRITE_TMP_DIR};
+
+/// Most bytes of files an export compresses (D-312).
+pub const EXPORT_MAX_BYTES: u64 = 200 * 1024 * 1024;
+/// Most entries an imported archive may hold (D-313).
+pub const IMPORT_MAX_ENTRIES: usize = 2_000;
+/// Largest single imported file (D-313; guests use GUEST_MAX_FILE_BYTES).
+pub const IMPORT_MAX_FILE_BYTES: u64 = 25 * 1024 * 1024;
+/// Largest imported total (D-313; guests use GUEST_MAX_PROJECT_BYTES).
+pub const IMPORT_MAX_TOTAL_BYTES: u64 = 100 * 1024 * 1024;
+
+/// At most two exports build at once (D-316.2).
+static EXPORT_SLOTS: std::sync::LazyLock<tokio::sync::Semaphore> =
+    std::sync::LazyLock::new(|| tokio::sync::Semaphore::new(2));
+
+/// At most one import decompresses at a time (D-318).
+static IMPORT_SLOTS: std::sync::LazyLock<tokio::sync::Semaphore> =
+    std::sync::LazyLock::new(|| tokio::sync::Semaphore::new(1));
+
+pub fn router() -> Router<AppState> {
+    Router::new()
+        .route("/api/projects/{project_id}/zip", get(export_zip))
+        .route("/api/projects/import-zip", post(import_zip))
+}
+
+async fn blocking<R: Send + 'static>(
+    f: impl FnOnce() -> Result<R, AppError> + Send + 'static,
+) -> Result<R, AppError> {
+    tokio::task::spawn_blocking(f).await.map_err(AppError::internal)?
+}
+
+fn bad(msg: impl std::fmt::Display) -> AppError {
+    AppError::json(StatusCode::BAD_REQUEST, msg)
+}
+
+fn too_large(msg: impl std::fmt::Display) -> AppError {
+    AppError::json(StatusCode::PAYLOAD_TOO_LARGE, msg)
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct ImportLimits {
+    pub max_entries: usize,
+    pub max_file_bytes: u64,
+    pub max_total_bytes: u64,
+    pub guest: bool,
+}
+
+impl ImportLimits {
+    pub fn for_caller(guest: bool) -> ImportLimits {
+        ImportLimits {
+            max_entries: IMPORT_MAX_ENTRIES,
+            max_file_bytes: if guest { GUEST_MAX_FILE_BYTES } else { IMPORT_MAX_FILE_BYTES },
+            max_total_bytes: if guest { GUEST_MAX_PROJECT_BYTES } else { IMPORT_MAX_TOTAL_BYTES },
+            guest,
+        }
+    }
+
+    fn file_error(&self, name: &str) -> AppError {
+        if self.guest {
+            AppError::json_code(StatusCode::PAYLOAD_TOO_LARGE, GUEST_FILE_TOO_LARGE, "guest_file_limit")
+        } else {
+            too_large(format!("File too large in archive: {name}"))
+        }
+    }
+
+    fn total_error(&self) -> AppError {
+        if self.guest {
+            AppError::json_code(StatusCode::PAYLOAD_TOO_LARGE, GUEST_DOCUMENT_TOO_LARGE, "guest_project_limit")
+        } else {
+            too_large("Archive is too large")
+        }
+    }
+}
+
+/// What `read_archive` found: the files (after the strip), the stripped top folder, the main file.
+#[derive(Debug)]
+pub struct Archive {
+    pub files: Vec<(String, Vec<u8>)>,
+    pub stripped: Option<String>,
+    pub main_file: String,
+}
+
+fn zip_time(t: SystemTime) -> ZipTime {
+    let dt: chrono::DateTime<chrono::Utc> = t.into();
+    use chrono::{Datelike, Timelike};
+    ZipTime::from_date_and_time(
+        u16::try_from(dt.year()).unwrap_or(0),
+        dt.month() as u8,
+        dt.day() as u8,
+        dt.hour() as u8,
+        dt.minute() as u8,
+        dt.second() as u8,
+    )
+    .unwrap_or_default()
+}
+
+/// The shared writer: one entry per file (Deflate) and per folder, sorted by path. `entries` are
+/// (path, is_directory, mtime); `data` yields a file's bytes (None: gone, leave it out). One file's
+/// bytes are held at a time.
+fn write_zip<W: Write + Seek>(
+    out: W,
+    mut entries: Vec<(String, bool, SystemTime)>,
+    mut data: impl FnMut(&str) -> Result<Option<Vec<u8>>, AppError>,
+) -> Result<W, AppError> {
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut w = ZipWriter::new(out);
+    for (path, is_dir, mtime) in entries {
+        let opts = SimpleFileOptions::default()
+            .compression_method(CompressionMethod::Deflated)
+            .last_modified_time(zip_time(mtime));
+        if is_dir {
+            w.add_directory(format!("{}/", path.trim_end_matches('/')), opts).map_err(AppError::internal)?;
+        } else if let Some(bytes) = data(&path)? {
+            w.start_file(path.as_str(), opts).map_err(AppError::internal)?;
+            w.write_all(&bytes).map_err(AppError::internal)?;
+        }
+    }
+    w.finish().map_err(AppError::internal)
+}
+
+/// One entry per file (Deflate) and per folder (`None` data, name ends in "/"), sorted by path.
+pub fn build_zip(files: &[(String, Option<Vec<u8>>, SystemTime)]) -> Result<Vec<u8>, AppError> {
+    let entries = files.iter().map(|(p, d, t)| (p.clone(), d.is_none(), *t)).collect();
+    let by_path: HashMap<&str, &Vec<u8>> = files.iter().filter_map(|(p, d, _)| d.as_ref().map(|d| (p.as_str(), d))).collect();
+    let out = write_zip(Cursor::new(Vec::new()), entries, |p| Ok(by_path.get(p).map(|d| (*d).clone())))?;
+    Ok(out.into_inner())
+}
+
+/// Builds the export into an unlinked temp file in `.write-tmp` (D-316.1) and returns it rewound,
+/// with its size. The project is never held in memory: one file is read at a time.
+pub fn build_export_file(st: &Storage, id: &str) -> Result<(std::fs::File, u64), AppError> {
+    let entries = st.list_files(id)?;
+    let total: u64 = entries.iter().map(|e| e.size_bytes).sum();
+    if total > EXPORT_MAX_BYTES {
+        return Err(too_large("Project too large to export"));
+    }
+    let dir = st.project_dir(id)?;
+    let tmp_dir = st.data_dir().join(WRITE_TMP_DIR);
+    std::fs::create_dir_all(&tmp_dir).map_err(AppError::internal)?;
+    let tmp = tmp_dir.join(format!("export-{}.zip", nanoid::nanoid!()));
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(&tmp)
+        .map_err(AppError::internal)?;
+    let built = (|| {
+        let items = entries
+            .iter()
+            .map(|e| {
+                let mtime = std::fs::metadata(dir.join(&e.path))
+                    .and_then(|m| m.modified())
+                    .unwrap_or(SystemTime::UNIX_EPOCH);
+                (e.path.clone(), e.is_directory, mtime)
+            })
+            .collect();
+        let mut file = write_zip(file, items, |p| st.read_bytes(id, p))?;
+        let size = file.stream_position().map_err(AppError::internal)?;
+        file.seek(SeekFrom::Start(0)).map_err(AppError::internal)?;
+        Ok((file, size))
+    })();
+    // On unix the open handle keeps the data after the path is gone; on error nothing is left behind.
+    let _ = std::fs::remove_file(&tmp);
+    built
+}
+
+fn invalid_in_archive(name: &str) -> AppError {
+    bad(format!("Invalid path in archive: {name}"))
+}
+
+fn check_entry_path(name: &str) -> Result<(), AppError> {
+    let ok = assert_safe_relative_path(name).is_ok()
+        && resolve_project_path(std::path::Path::new("/p"), "x", Some(name)).is_ok()
+        && name.split('/').all(|seg| !seg.is_empty() && seg != "." && seg.len() <= 255);
+    if ok {
+        Ok(())
+    } else {
+        Err(invalid_in_archive(name))
+    }
+}
+
+/// Entry names from the central directory, read here because the zip crate keeps one entry per
+/// name (a repeated name would silently drop all but one). None when the layout is not plain.
+fn central_names(b: &[u8]) -> Option<Vec<String>> {
+    let u16_at = |i: usize| b.get(i..i + 2).map(|s| u16::from_le_bytes([s[0], s[1]]) as usize);
+    let u32_at = |i: usize| b.get(i..i + 4).map(|s| u32::from_le_bytes([s[0], s[1], s[2], s[3]]) as usize);
+    let lo = b.len().saturating_sub(22 + 65_535);
+    let eocd = (lo..=b.len().checked_sub(22)?).rev().find(|&i| b[i..i + 4] == [0x50, 0x4b, 0x05, 0x06])?;
+    let count = u16_at(eocd + 10)?;
+    let mut p = u32_at(eocd + 16)?;
+    if count == 0xFFFF || p == 0xFFFF_FFFF {
+        return None;
+    }
+    let mut out = Vec::with_capacity(count);
+    for _ in 0..count {
+        if b.get(p..p + 4)? != [0x50, 0x4b, 0x01, 0x02] {
+            return None;
+        }
+        let (n, x, c) = (u16_at(p + 28)?, u16_at(p + 30)?, u16_at(p + 32)?);
+        out.push(String::from_utf8_lossy(b.get(p + 46..p + 46 + n)?).replace('\\', "/"));
+        p += 46 + n + x + c;
+    }
+    Some(out)
+}
+
+fn is_junk(name: &str) -> bool {
+    name.split('/').any(|s| s == "__MACOSX") || name.rsplit('/').next() == Some(".DS_Store")
+}
+
+/// Reads and validates an archive without touching disk (D-313).
+pub fn read_archive(bytes: &[u8], limits: ImportLimits) -> Result<Archive, AppError> {
+    let not_zip = || bad("Not a zip archive");
+    let mut zip = ZipArchive::new(Cursor::new(bytes)).map_err(|_| not_zip())?;
+    let listed = central_names(bytes);
+    if zip.len().max(listed.as_ref().map_or(0, Vec::len)) > limits.max_entries {
+        return Err(too_large("Too many files in the archive"));
+    }
+    let mut once: HashSet<&str> = HashSet::new();
+    for n in listed.iter().flatten().filter(|n| !n.ends_with('/') && !is_junk(n)) {
+        if !once.insert(n.as_str()) {
+            return Err(bad(format!("Duplicate path in archive: {n}")));
+        }
+    }
+    let mut files: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut total: u64 = 0;
+    for i in 0..zip.len() {
+        let name = {
+            let entry = zip.by_index_raw(i).map_err(|_| not_zip())?;
+            let name = match entry.name() {
+                Ok(n) => n.replace('\\', "/"),
+                Err(_) => String::from_utf8_lossy(entry.name_raw()).replace('\\', "/"),
+            };
+            if entry.is_dir() || entry.is_symlink() || name.ends_with('/') {
+                continue;
+            }
+            if is_junk(&name) {
+                continue;
+            }
+            if entry.encrypted() {
+                return Err(bad("Encrypted archives are not supported"));
+            }
+            name
+        };
+        check_entry_path(&name)?;
+        if !seen.insert(name.clone()) {
+            return Err(bad(format!("Duplicate path in archive: {name}")));
+        }
+        let mut entry = zip.by_index(i).map_err(|_| not_zip())?;
+        let mut data = Vec::new();
+        entry
+            .by_ref()
+            .take(limits.max_file_bytes + 1)
+            .read_to_end(&mut data)
+            .map_err(|_| not_zip())?;
+        if data.len() as u64 > limits.max_file_bytes {
+            return Err(limits.file_error(&name));
+        }
+        total += data.len() as u64;
+        if total > limits.max_total_bytes {
+            return Err(limits.total_error());
+        }
+        files.push((name, data));
+    }
+    // A path that is also a folder prefix of another path.
+    for (name, _) in &files {
+        let mut at = 0;
+        while let Some(off) = name[at..].find('/') {
+            at += off;
+            if seen.contains(&name[..at]) {
+                return Err(bad(format!("Duplicate path in archive: {}", &name[..at])));
+            }
+            at += 1;
+        }
+    }
+    if files.is_empty() {
+        return Err(bad("The archive has no files"));
+    }
+    let mut stripped = None;
+    let first = files[0].0.split_once('/').map(|(f, _)| f.to_owned());
+    if let Some(top) = first {
+        if files.iter().all(|(n, _)| n.split_once('/').is_some_and(|(f, _)| f == top)) {
+            for (n, _) in &mut files {
+                *n = n[top.len() + 1..].to_owned();
+            }
+            stripped = Some(top);
+        }
+    }
+    let main_file = if files.iter().any(|(n, _)| n == "main.typ") {
+        "main.typ".to_owned()
+    } else {
+        files
+            .iter()
+            .map(|(n, _)| n)
+            .filter(|n| n.ends_with(".typ"))
+            .min_by(|a, b| (a.matches('/').count(), a.as_bytes()).cmp(&(b.matches('/').count(), b.as_bytes())))
+            .cloned()
+            .ok_or_else(|| bad("The archive has no .typ file"))?
+    };
+    Ok(Archive { files, stripped, main_file })
+}
+
+fn archive_name(project_name: &str) -> String {
+    let clean: String = project_name
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || matches!(c, ' ' | '.' | '_' | '-') { c } else { '_' })
+        .collect();
+    let clean = js_trim(&clean);
+    format!("{}.zip", if clean.is_empty() { "project" } else { clean })
+}
+
+async fn export_zip(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Response, AppError> {
+    let s = require_auth(&state, &headers).await?;
+    require_project_access(&state, &s, &id, Permission::Read).await?;
+    let permit = EXPORT_SLOTS.acquire().await.map_err(AppError::internal)?;
+    state.collab.flush_project(&id).await;
+    let project = load_project(&state, &id).await?;
+    let (st, i) = (state.storage.clone(), id.clone());
+    let (file, size) = blocking(move || build_export_file(&st, &i)).await?;
+    drop(permit);
+    let stream = tokio_util::io::ReaderStream::new(tokio::fs::File::from_std(file));
+    let mut res = Response::new(axum::body::Body::from_stream(stream));
+    res.headers_mut().insert(header::CONTENT_LENGTH, HeaderValue::from(size));
+    res.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("application/zip"));
+    res.headers_mut().insert(
+        header::CONTENT_DISPOSITION,
+        HeaderValue::from_str(&content_disposition(&archive_name(&project.name))).map_err(AppError::internal)?,
+    );
+    Ok(res)
+}
+
+fn zip_content_type(headers: &HeaderMap) -> bool {
+    let Some(v) = headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()) else {
+        return false;
+    };
+    let essence = v.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+    matches!(essence.as_str(), "application/zip" | "application/x-zip-compressed" | "application/octet-stream")
+}
+
+async fn import_zip(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<HashMap<String, String>>,
+    body: Bytes,
+) -> Result<(StatusCode, Json<Value>), AppError> {
+    check_same_origin(&headers, &state.config.cors_origin)?;
+    let s = require_auth(&state, &headers).await?;
+    if !zip_content_type(&headers) {
+        return Err(AppError::json(StatusCode::UNSUPPORTED_MEDIA_TYPE, "Expected a zip archive"));
+    }
+    if s.is_guest && guest_at_project_limit(&state.db, &s.user_id).await? {
+        return Err(guest_limit_error());
+    }
+    let permit = IMPORT_SLOTS.acquire().await.map_err(AppError::internal)?;
+    let limits = ImportLimits::for_caller(s.is_guest);
+    let archive = blocking(move || read_archive(&body, limits)).await?;
+    let name = match q.get("name").map(|n| js_trim(n)) {
+        Some(n) if !n.is_empty() => n.to_owned(),
+        _ => archive.stripped.clone().unwrap_or_else(|| "Imported project".to_owned()),
+    };
+    let id = nanoid::nanoid!();
+    let mut dirs: BTreeSet<String> = BTreeSet::new();
+    for (path, _) in &archive.files {
+        let mut at = 0;
+        while let Some(off) = path[at..].find('/') {
+            at += off;
+            dirs.insert(path[..at].to_owned());
+            at += 1;
+        }
+    }
+    let rows: Vec<(String, bool, i64)> = dirs
+        .into_iter()
+        .map(|d| (d, true, 0))
+        .chain(archive.files.iter().map(|(p, d)| (p.clone(), false, d.len() as i64)))
+        .collect();
+    let (i, n, o, f, guest) = (id.clone(), name, s.user_id.clone(), archive.main_file.clone(), s.is_guest);
+    state
+        .db
+        .call(move |c| {
+            let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            if guest {
+                let owned: i64 =
+                    tx.query_row("SELECT count(*) FROM projects WHERE owner_id = ?1", [&o], |r| r.get(0))?;
+                if owned >= GUEST_PROJECT_LIMIT {
+                    return Err(guest_limit_error());
+                }
+            }
+            tx.execute(
+                "INSERT INTO projects (id, name, owner_id, main_file) VALUES (?1, ?2, ?3, ?4)",
+                params![i, n, o, f],
+            )?;
+            for (path, is_dir, size) in &rows {
+                tx.execute(
+                    "INSERT INTO project_files (id, project_id, path, is_directory, size_bytes) VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![nanoid::nanoid!(), i, path, *is_dir as i64, size],
+                )?;
+            }
+            tx.commit()?;
+            Ok(())
+        })
+        .await?;
+    let (st, i, files) = (state.storage.clone(), id.clone(), archive.files);
+    let written = blocking(move || {
+        st.ensure_project_dir(&i)?;
+        for (path, data) in &files {
+            st.write_file(&i, path, data)?;
+        }
+        Ok(())
+    })
+    .await;
+    drop(permit);
+    if let Err(e) = written {
+        let i = id.clone();
+        let _ = state
+            .db
+            .call(move |c| {
+                c.execute("DELETE FROM projects WHERE id = ?1", [i])?;
+                Ok(())
+            })
+            .await;
+        let st = state.storage.clone();
+        let _ = blocking(move || st.delete_project_dir(&id)).await;
+        return Err(e);
+    }
+    state.thumbnails.notify_project_changed(&id);
+    let project = load_project(&state, &id).await?;
+    Ok((StatusCode::CREATED, Json(project_value(&project)?)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn err_msg(e: AppError) -> (u16, String) {
+        match e {
+            AppError::Json { status, body, .. } => (status.as_u16(), body["error"].as_str().unwrap_or("").to_owned()),
+            AppError::Internal(m) => panic!("internal: {m}"),
+        }
+    }
+
+    fn lim() -> ImportLimits {
+        ImportLimits::for_caller(false)
+    }
+
+    /// Builds a zip with the crate's writer; `None` data = folder; `link` = symlink entry.
+    fn zip_of(entries: &[(&str, Option<&[u8]>)]) -> Vec<u8> {
+        let mut w = ZipWriter::new(Cursor::new(Vec::new()));
+        let o = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+        for (name, data) in entries {
+            match data {
+                Some(d) => {
+                    w.start_file(*name, o).unwrap();
+                    w.write_all(d).unwrap();
+                }
+                None => w.add_directory(*name, o).unwrap(),
+            }
+        }
+        w.finish().unwrap().into_inner()
+    }
+
+    fn read_err(entries: &[(&str, Option<&[u8]>)]) -> (u16, String) {
+        err_msg(read_archive(&zip_of(entries), lim()).unwrap_err())
+    }
+
+    #[test]
+    fn segment_length_limit() {
+        let long = "a".repeat(256);
+        let ok = "b".repeat(255);
+        assert!(check_entry_path(&format!("d/{ok}")).is_ok());
+        assert!(check_entry_path(&format!("d/{long}")).is_err());
+        assert_eq!(read_err(&[("main.typ", Some(b"x")), (&format!("d/{long}"), Some(b"y"))]).0, 400);
+    }
+
+    fn names(a: &Archive) -> Vec<&str> {
+        a.files.iter().map(|(n, _)| n.as_str()).collect()
+    }
+
+    #[test]
+    fn round_trip_build_then_read() {
+        let t = SystemTime::now();
+        let built = build_zip(&[
+            ("z.txt".into(), Some(b"zz".to_vec()), t),
+            ("sub".into(), None, t),
+            ("sub/a.typ".into(), Some(b"= A".to_vec()), t),
+            ("main.typ".into(), Some(b"= M".to_vec()), SystemTime::UNIX_EPOCH),
+        ])
+        .unwrap();
+        let mut zip = ZipArchive::new(Cursor::new(built.clone())).unwrap();
+        let listed: Vec<String> = (0..zip.len()).map(|i| zip.by_index(i).unwrap().name().unwrap().into_owned()).collect();
+        assert_eq!(listed, ["main.typ", "sub/", "sub/a.typ", "z.txt"]);
+        let a = read_archive(&built, lim()).unwrap();
+        assert_eq!(a.stripped, None);
+        assert_eq!(a.main_file, "main.typ");
+        assert_eq!(
+            a.files,
+            vec![
+                ("main.typ".to_owned(), b"= M".to_vec()),
+                ("sub/a.typ".to_owned(), b"= A".to_vec()),
+                ("z.txt".to_owned(), b"zz".to_vec())
+            ]
+        );
+    }
+
+    #[test]
+    fn export_temp_file_is_gone_after_the_build() {
+        let d = tempfile::tempdir().unwrap();
+        let st = Storage::new(d.path());
+        st.write_file("p", "main.typ", b"= M").unwrap();
+        st.write_file("p", "sub/a.txt", b"aa").unwrap();
+        let (mut file, size) = build_export_file(&st, "p").unwrap();
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes).unwrap();
+        assert_eq!(bytes.len() as u64, size);
+        let a = read_archive(&bytes, lim()).unwrap();
+        assert_eq!(names(&a), ["main.typ", "sub/a.txt"]);
+        let left: Vec<_> = std::fs::read_dir(d.path().join(WRITE_TMP_DIR)).unwrap().flatten().collect();
+        assert!(left.is_empty(), "{left:?}");
+    }
+
+    #[test]
+    fn strips_a_single_top_folder_only() {
+        let one = read_archive(&zip_of(&[("top/", None), ("top/main.typ", Some(b"x")), ("top/d/b.txt", Some(b"y"))]), lim()).unwrap();
+        assert_eq!(one.stripped.as_deref(), Some("top"));
+        assert_eq!(names(&one), ["main.typ", "d/b.txt"]);
+        assert_eq!(one.main_file, "main.typ");
+        let two = read_archive(&zip_of(&[("a/main.typ", Some(b"x")), ("b/c.txt", Some(b"y"))]), lim()).unwrap();
+        assert_eq!(two.stripped, None);
+        assert_eq!(names(&two), ["a/main.typ", "b/c.txt"]);
+        let root = read_archive(&zip_of(&[("a/main.typ", Some(b"x")), ("r.txt", Some(b"y"))]), lim()).unwrap();
+        assert_eq!(root.stripped, None);
+    }
+
+    #[test]
+    fn skips_macosx_ds_store_directories_and_symlinks() {
+        let mut w = ZipWriter::new(Cursor::new(Vec::new()));
+        let o = SimpleFileOptions::default();
+        w.start_file("main.typ", o).unwrap();
+        w.write_all(b"= x").unwrap();
+        w.start_file("__MACOSX/._main.typ", o).unwrap();
+        w.write_all(b"junk").unwrap();
+        w.start_file("sub/.DS_Store", o).unwrap();
+        w.write_all(b"junk").unwrap();
+        w.start_file(".DS_Store", o).unwrap();
+        w.write_all(b"junk").unwrap();
+        w.add_directory("emptydir/", o).unwrap();
+        w.add_symlink("link.typ", "/etc/passwd", o).unwrap();
+        let a = read_archive(&w.finish().unwrap().into_inner(), lim()).unwrap();
+        assert_eq!(names(&a), ["main.typ"]);
+    }
+
+    #[test]
+    fn unsafe_paths_are_refused() {
+        for bad_name in ["../x", "/x", "C:/x", "a/../b", "a/./b", "a//b"] {
+            let (status, msg) = read_err(&[("ok.typ", Some(b"1")), (bad_name, Some(b"2"))]);
+            assert_eq!((status, msg), (400, format!("Invalid path in archive: {bad_name}")), "{bad_name}");
+        }
+        let (status, msg) = read_err(&[("a\\..\\b", Some(b"2"))]);
+        assert_eq!((status, msg), (400, "Invalid path in archive: a/../b".to_owned()));
+    }
+
+    #[test]
+    fn duplicates_and_file_folder_clashes_are_refused() {
+        // The writer refuses a repeated name: write "a.tyq" and patch it to "a.typ" (same length).
+        let mut z = zip_of(&[("a.typ", Some(b"1")), ("b.txt", Some(b"2")), ("a.tyq", Some(b"3"))]);
+        let mut n = 0;
+        while let Some(at) = z.windows(5).position(|w| w == b"a.tyq") {
+            z[at + 4] = b'p';
+            n += 1;
+        }
+        assert_eq!(n, 2, "local and central headers");
+        let (status, msg) = err_msg(read_archive(&z, lim()).unwrap_err());
+        assert_eq!((status, msg), (400, "Duplicate path in archive: a.typ".to_owned()));
+        let (status, msg) = read_err(&[("a", Some(b"1")), ("a/b.typ", Some(b"2"))]);
+        assert_eq!((status, msg), (400, "Duplicate path in archive: a".to_owned()));
+    }
+
+    #[test]
+    fn a_deflate_bomb_is_refused_by_the_counted_size() {
+        let zeros = vec![0u8; 30 * 1024 * 1024];
+        let z = zip_of(&[("big.bin", Some(&zeros))]);
+        assert!(z.len() < 100 * 1024, "a bomb compresses small: {}", z.len());
+        assert_eq!(err_msg(read_archive(&z, lim()).unwrap_err()).0, 413);
+        // Guests have the guest message and code.
+        let small = vec![0u8; GUEST_MAX_FILE_BYTES as usize + 1];
+        let z = zip_of(&[("g.bin", Some(&small))]);
+        match read_archive(&z, ImportLimits::for_caller(true)).unwrap_err() {
+            AppError::Json { status, body, .. } => {
+                assert_eq!(status.as_u16(), 413);
+                assert_eq!(body["code"], "guest_file_limit");
+            }
+            _ => panic!(),
+        }
+        // Many files, each under the file cap, over the total cap.
+        let chunk = vec![0u8; 20 * 1024 * 1024];
+        let entries: Vec<(String, Option<&[u8]>)> = (0..6).map(|i| (format!("f{i}.bin"), Some(chunk.as_slice()))).collect();
+        let refs: Vec<(&str, Option<&[u8]>)> = entries.iter().map(|(n, d)| (n.as_str(), *d)).collect();
+        assert_eq!(err_msg(read_archive(&zip_of(&refs), lim()).unwrap_err()), (413, "Archive is too large".to_owned()));
+    }
+
+    #[test]
+    fn the_entry_cap_applies() {
+        let names: Vec<String> = (0..=IMPORT_MAX_ENTRIES).map(|i| format!("f{i}.txt")).collect();
+        let entries: Vec<(&str, Option<&[u8]>)> = names.iter().map(|n| (n.as_str(), Some(&b""[..]))).collect();
+        assert_eq!(read_err(&entries), (413, "Too many files in the archive".to_owned()));
+    }
+
+    #[test]
+    fn main_file_choice() {
+        let a = read_archive(&zip_of(&[("z/deep/x.typ", Some(b"1")), ("a.typ", Some(b"2")), ("main.typ", Some(b"3"))]), lim()).unwrap();
+        assert_eq!(a.main_file, "main.typ");
+        let a = read_archive(&zip_of(&[("d/deep/x.typ", Some(b"1")), ("e/b.typ", Some(b"2")), ("d/a.typ", Some(b"3")), ("r.txt", Some(b"4"))]), lim()).unwrap();
+        assert_eq!(a.main_file, "d/a.typ");
+        let a = read_archive(&zip_of(&[("b.typ", Some(b"1")), ("B.typ", Some(b"2"))]), lim()).unwrap();
+        assert_eq!(a.main_file, "B.typ");
+        assert_eq!(read_err(&[("a.txt", Some(b"1"))]), (400, "The archive has no .typ file".to_owned()));
+        assert_eq!(read_err(&[("only/", None)]), (400, "The archive has no files".to_owned()));
+    }
+
+    #[test]
+    fn not_a_zip_and_archive_names() {
+        assert_eq!(err_msg(read_archive(b"hello", lim()).unwrap_err()), (400, "Not a zip archive".to_owned()));
+        assert_eq!(archive_name("My/Essay: v2"), "My_Essay_ v2.zip");
+        assert_eq!(archive_name("  "), "project.zip");
+        assert_eq!(archive_name("\u{1F600}"), "_.zip");
+    }
+}

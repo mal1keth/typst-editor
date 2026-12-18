@@ -129,11 +129,11 @@ pub(crate) fn file_path_from(uri: &OriginalUri, id: &str, kind: &str) -> Result<
     Ok(p)
 }
 
-fn project_value(row: &ProjectRow) -> Result<Value, AppError> {
+pub(crate) fn project_value(row: &ProjectRow) -> Result<Value, AppError> {
     serde_json::to_value(row).map_err(AppError::internal)
 }
 
-async fn load_project(state: &AppState, id: &str) -> Result<ProjectRow, AppError> {
+pub(crate) async fn load_project(state: &AppState, id: &str) -> Result<ProjectRow, AppError> {
     let id = id.to_owned();
     let row = state.db.call(move |c| Ok(get_project(c, &id)?)).await?;
     row.ok_or_else(|| AppError::json(StatusCode::NOT_FOUND, "Project not found"))

@@ -27,6 +27,8 @@ interface Props {
   onShare: () => void;
   onGitHub: () => void;
   onExportPdf: () => void;
+  /** Download the whole project as a .zip; the control shows only when set. */
+  onDownloadZip?: () => void;
   exportingPdf: boolean;
   onCompilerOutput: () => void;
   onCompileModeChange: (mode: CompileMode) => void;
@@ -67,6 +69,7 @@ export const Toolbar = memo(function Toolbar({
   onShare,
   onGitHub,
   onExportPdf,
+  onDownloadZip,
   exportingPdf,
   onCompilerOutput,
   onCompileModeChange,
@@ -172,6 +175,18 @@ export const Toolbar = memo(function Toolbar({
             </>
           )}
         </div>
+        {onDownloadZip && (
+          <div className="hidden lg:flex">
+            <Button
+              variant="secondary"
+              onClick={onDownloadZip}
+              aria-label="Download project as .zip"
+              title="Download project as .zip"
+            >
+              .zip
+            </Button>
+          </div>
+        )}
         <Button variant="primary" onClick={onExportPdf} loading={exportingPdf} aria-label="Download PDF">
           <span className="sm:hidden">PDF</span>
           <span className="hidden sm:inline">Download PDF</span>
