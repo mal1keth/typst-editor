@@ -328,3 +328,128 @@ describe.skipIf(SKIP)("security review fixes (D-317)", () => {
     expect(res.json()).toEqual(EXISTS);
   });
 });
+
+describe.skipIf(SKIP)("write budget and history (D-322)", () => {
+  const BUDGET = { error: "Too much data written recently. Try again later.", code: "write_budget" };
+  const del = (p: string, path: string, c: string) =>
+    request(server, "DELETE", `/api/projects/${p}/files/${path}`, { cookie: c });
+  const historyRows = (p: string) =>
+    (db.prepare("SELECT count(*) AS n FROM edit_history WHERE project_id = ?").get(p) as { n: number }).n;
+  // DELETE records the removed text in history, which guests now count (D-322.4); the budget loops
+  // below clear it each round so the 429 is what they reach.
+  const clearHistory = (p: string) => db.prepare("DELETE FROM edit_history WHERE project_id = ?").run(p);
+  const seedHistory = (p: string, bytes: number) => {
+    const h = `h-${p}`;
+    db.prepare("INSERT INTO edit_history (id, project_id, source, group_id) VALUES (?, ?, 'edit', ?)").run(h, p, h);
+    db.prepare(
+      "INSERT INTO edit_history_files (id, history_id, file_path, diff_type, unified_diff) VALUES (?, ?, 'main.typ', 'modify', ?)",
+    ).run(`f-${p}`, h, "x".repeat(bytes));
+  };
+
+  it("a guest looping 4.9 MiB upload + DELETE is refused 429 write_budget, writing nothing", async () => {
+    const guest = createGuest(db);
+    const gp = createProject(server, db, guest, { "main.typ": "= G" });
+    const c = await authCookie(guest);
+    let refused = -1;
+    for (let round = 0; round < 5; round++) {
+      const body = Buffer.alloc(Math.floor(4.9 * MiB), 0xff);
+      const res = await upload(gp, "loop.bin", body, c);
+      if (res.status === 429) {
+        refused = round;
+        expect(res.json()).toEqual(BUDGET);
+        expect(Number(res.headers["retry-after"])).toBeGreaterThanOrEqual(1);
+        expect(onDisk(gp, "loop.bin")).toBe(false);
+        break;
+      }
+      expect(res.status).toBe(201);
+      expect((await del(gp, "loop.bin", c)).status).toBe(200);
+      clearHistory(gp);
+    }
+    expect(refused).toBeGreaterThan(0);
+  });
+
+  it("a guest looping duplicate + DELETE of a 4.9 MiB file is refused the same way", async () => {
+    const guest = createGuest(db);
+    const gp = createProject(server, db, guest, {
+      "main.typ": "= G",
+      "src.bin": Buffer.alloc(Math.floor(4.9 * MiB), 0xff),
+    });
+    const c = await authCookie(guest);
+    let refused = -1;
+    for (let round = 0; round < 5; round++) {
+      const res = await post(gp, "duplicate", { from: "src.bin", to: "copy.bin" }, c);
+      if (res.status === 429) {
+        refused = round;
+        expect(res.json()).toEqual(BUDGET);
+        expect(Number(res.headers["retry-after"])).toBeGreaterThanOrEqual(1);
+        expect(onDisk(gp, "copy.bin")).toBe(false);
+        break;
+      }
+      expect(res.status).toBe(201);
+      expect((await del(gp, "copy.bin", c)).status).toBe(200);
+      clearHistory(gp);
+    }
+    expect(refused).toBeGreaterThan(0);
+  });
+
+  it("a duplicate adds no edit_history row", async () => {
+    const p = proj({ "main.typ": "= Hi\n", "a.typ": "text" });
+    const before = historyRows(p);
+    const res = await post(p, "duplicate", { from: "a.typ" });
+    expect(res.status).toBe(201);
+    expect(historyRows(p)).toBe(before);
+    expect(historyOf(p, "a copy.typ", "create")).toBe(0);
+  });
+
+  it("a guest project with 19 MiB of history refuses a 2 MiB upload and duplicate with 413", async () => {
+    const guest = createGuest(db);
+    const gp = createProject(server, db, guest, { "main.typ": "= G", "two.bin": Buffer.alloc(2 * MiB, 0xff) });
+    seedHistory(gp, 19 * MiB);
+    const c = await authCookie(guest);
+    const up = await upload(gp, "new.bin", Buffer.alloc(2 * MiB, 0xff), c);
+    expect(up.status).toBe(413);
+    expect(up.json<{ code: string }>().code).toBe("guest_project_limit");
+    expect(onDisk(gp, "new.bin")).toBe(false);
+    const dup = await post(gp, "duplicate", { from: "two.bin", to: "two2.bin" }, c);
+    expect(dup.status).toBe(413);
+    expect(dup.json<{ code: string }>().code).toBe("guest_project_limit");
+    expect(onDisk(gp, "two2.bin")).toBe(false);
+  });
+
+  it("a signed-in 1 MiB upload still succeeds", async () => {
+    const p = proj();
+    const res = await upload(p, "one.bin", Buffer.alloc(MiB, 3));
+    expect(res.status).toBe(201);
+  });
+
+  it("PUT and create are never charged: 200 small PUTs after the budget is spent all succeed (D-324)", async () => {
+    const guest = createGuest(db);
+    const gp = createProject(server, db, guest, { "main.typ": "= G" });
+    const c = await authCookie(guest);
+    // Spend the guest's write budget with upload + delete until it refuses.
+    let spent = false;
+    for (let round = 0; round < 8 && !spent; round++) {
+      const res = await upload(gp, "big.bin", Buffer.alloc(4.9 * MiB, 0xff), c);
+      if (res.status === 429) {
+        expect(res.json<{ code: string }>().code).toBe("write_budget");
+        spent = true;
+        break;
+      }
+      expect(res.status).toBe(201);
+      expect((await del(gp, "big.bin", c)).status).toBe(200);
+      clearHistory(gp);
+    }
+    expect(spent).toBe(true);
+    // A typist's HTTP saves: 200 small PUTs in a row, none refused.
+    for (let i = 0; i < 200; i++) {
+      const res = await request(server, "PUT", `/api/projects/${gp}/files/main.typ`, {
+        cookie: c,
+        json: { content: `= G ${i}` },
+      });
+      expect(res.status, `PUT ${i}`).toBe(200);
+    }
+    expect(disk(gp, "main.typ").toString()).toBe("= G 199");
+    const created = await post(gp, "files", { path: "new.typ", content: "x" }, c);
+    expect(created.status).toBe(201);
+  }, 120_000);
+});

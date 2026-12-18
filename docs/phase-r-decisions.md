@@ -1485,3 +1485,23 @@ From a security-focused cold read of D-304 to D-309:
   - a failed SQLite write after a disk change leaves `project_files` stale (nothing reads the table, audit F7);
   - the guest quota counts bytes, not entries;
   - CSRF protection of the JSON and PUT routes rests on SameSite=Lax cookies and preflight, as for the existing routes.
+
+## D-322: A per-user byte budget for file writes; duplicates record no history; guests count history
+From the security review of the Stage B pull request. A duplicate copied up to 10 MiB from a request of about 100
+bytes and also stored the copy's full text in History, with no quota, no rate limit and no pruning. A guest could loop
+duplicate and delete without ever passing the 20 MiB cap.
+- New `security/write_budget.rs`: a token bucket of bytes per user. Every request is charged at least 64 KiB.
+  - Signed-in users: 256 MiB capacity, refilled at 256 MiB an hour.
+  - Guests: 20 MiB, refilled at 20 MiB an hour.
+  - These are constants until the account-wide quota makes them tunable.
+  - Over budget: 429 `{"code":"write_budget"}` with `Retry-After`; a refused request writes nothing.
+- Upload charges the body and duplicate charges the source's size. Both charge after every 409 and 413 check, right
+  before the write.
+- A duplicate records no history entry: the copied text is already in the source's history, as with a move.
+- For guests, upload and duplicate count the project's stored history (the diffs' lengths) against the 20 MiB project
+  cap. put_file and create_file keep Node's check.
+
+## D-324: Only upload, duplicate and import are charged
+The write budget never charges put_file (HTTP autosaves), create_file or the WebSocket. At 64 KiB a request, a typist's
+HTTP saves would drain it in minutes. A parity row spends a guest's budget, then makes 200 small PUTs and a create, all of
+which succeed.

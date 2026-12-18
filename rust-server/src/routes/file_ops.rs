@@ -17,10 +17,11 @@ use serde_json::{json, Value};
 use crate::auth::session::{require_auth, require_project_access};
 use crate::db::models::Permission;
 use crate::error::AppError;
-use crate::guests::guest_write_limit_error;
+use crate::guests::{guest_write_limit_error, GUEST_DOCUMENT_TOO_LARGE, GUEST_MAX_PROJECT_BYTES};
 use crate::history::{record_edit, DiffType, EditSource, FileChange, RecordEdit};
 use crate::http::json::{field, js_trim, JsonBody, RawBody};
 use crate::routes::projects::{bad, blocking, file_path_from, project_id_from_uri};
+use crate::security::write_budget::{refusal, WriteBudget};
 use crate::security::paths::{assert_safe_relative_path, resolve_project_path};
 use crate::state::AppState;
 use crate::ws::canonical_path;
@@ -123,6 +124,50 @@ async fn upsert_file_row(state: &AppState, id: &str, path: &str, size: i64) -> R
         .await
 }
 
+/// D-322.4: the bytes of a project's stored history (0 for non-guests, who are not checked).
+async fn guest_history_bytes(state: &AppState, id: &str, is_guest: bool) -> Result<u64, AppError> {
+    if !is_guest {
+        return Ok(0);
+    }
+    let i = id.to_owned();
+    let n: i64 = state
+        .db
+        .call(move |c| {
+            Ok(c.query_row(
+                "SELECT COALESCE(SUM(LENGTH(f.unified_diff)), 0) FROM edit_history_files f \
+                 JOIN edit_history h ON h.id = f.history_id WHERE h.project_id = ?1",
+                [i],
+                |r| r.get(0),
+            )?)
+        })
+        .await?;
+    Ok(n.max(0) as u64)
+}
+
+/// A guest's limits (Node's, via `guest_write_limit_error`) plus D-322.4: the project's stored
+/// history counts against the project cap.
+fn guest_check(st: &crate::storage::Storage, id: &str, path: &str, new: u64, history: u64) -> Result<(), AppError> {
+    if let Some(e) = guest_write_limit_error(st, id, path, new)? {
+        return Err(e);
+    }
+    let replaced = st.file_size(id, path)?.unwrap_or(0);
+    let total = st.project_dir_size(id)?;
+    let sum = (total.saturating_sub(replaced) as u128) + (new as u128) + (history as u128);
+    if sum > GUEST_MAX_PROJECT_BYTES as u128 {
+        return Err(AppError::json_code(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            GUEST_DOCUMENT_TOO_LARGE,
+            "guest_project_limit",
+        ));
+    }
+    Ok(())
+}
+
+/// D-322.1: charge the write budget; a refusal is the 429.
+fn charge(budget: &WriteBudget, user: &str, guest: bool, bytes: u64) -> Result<(), AppError> {
+    budget.take(user, guest, bytes).map_err(refusal)
+}
+
 /// D-305.
 async fn upload(
     State(state): State<AppState>,
@@ -141,6 +186,8 @@ async fn upload(
     });
     let guard = Arc::new(state.project_locks.lock(&id).await);
     state.collab.flush_locked(&guard, &id, Some(&file_path)).await;
+    let history = guest_history_bytes(&state, &id, s.is_guest).await?;
+    let (budget, user) = (state.write_budget.clone(), s.user_id.clone());
 
     let bytes = bytes.to_vec();
     let size = bytes.len();
@@ -163,10 +210,9 @@ async fn upload(
             return Err(exists_conflict());
         }
         if is_guest {
-            if let Some(e) = guest_write_limit_error(&st, &i, &p, b.len() as u64)? {
-                return Err(e);
-            }
+            guest_check(&st, &i, &p, b.len() as u64, history)?;
         }
+        charge(&budget, &user, is_guest, b.len() as u64)?;
         let old = if existed && new_utf8 {
             st.read_bytes(&i, &p)?.and_then(|o| String::from_utf8(o).ok())
         } else {
@@ -358,6 +404,8 @@ async fn duplicate(
     if let Some(t) = &explicit_to {
         state.collab.flush_locked(&guard, &id, Some(t)).await;
     }
+    let history = guest_history_bytes(&state, &id, s.is_guest).await?;
+    let (budget, user) = (state.write_budget.clone(), s.user_id.clone());
     let (st, i, f, is_guest) = (state.storage.clone(), id.clone(), from.clone(), s.is_guest);
     let (to, data) = blocking(move || {
         let project_dir = resolve_project_path(st.projects_dir(), &i, None)?;
@@ -385,25 +433,16 @@ async fn duplicate(
         }
         let data = st.read_bytes(&i, &f)?.ok_or_else(not_found)?;
         if is_guest {
-            if let Some(e) = guest_write_limit_error(&st, &i, &to, data.len() as u64)? {
-                return Err(e);
-            }
+            guest_check(&st, &i, &to, data.len() as u64, history)?;
         }
+        charge(&budget, &user, is_guest, data.len() as u64)?;
         st.write_file(&i, &to, &data)?;
         Ok((to, data))
     })
     .await?;
     state.thumbnails.notify_project_changed(&id);
     state.collab.reload_locked(&guard, &id, Some(&to)).await;
-    if let Ok(text) = String::from_utf8(data.clone()) {
-        let change = FileChange {
-            path: to.clone(),
-            diff_type: DiffType::Create,
-            old_content: None,
-            new_content: Some(text),
-        };
-        record(&state, &id, &s.user_id, EditSource::FileCreate, change).await;
-    }
+    // D-322.3: no history entry; the copied text is already in the source's history.
     upsert_file_row(&state, &id, &to, data.len() as i64).await?;
     Ok((StatusCode::CREATED, Json(json!({ "ok": true, "path": to }))))
 }
