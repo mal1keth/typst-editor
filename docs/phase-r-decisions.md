@@ -1467,7 +1467,7 @@ OUT_OF_DATE. The web client speaks v3 only; removing v2 later is the owner's cal
 `lineage, full, diskHash?, savedSeq?, missing?, readOnly?, ackApplied?, recovery?` (the last two exactly as the v2 head
 for the same socket); a relay header is `{}` or `{"restore":true,"replaced":<bool>}` where D-204 sends its restore
 JSON. The server may answer a resume request with `full:true` for any reason, including a diff over
-`DIFF_SYNC_MAX_BYTES` (256 KiB); diffs are private, uncached and charged inside the connect-sync charge. v3 update
+`DIFF_SYNC_MAX_BYTES` (32 KiB since D-226); diffs are private, uncached and charged inside the connect-sync charge. v3 update
 frames are charged their own full time (`YJS_V2_CHARGE` governs v2 only). A v3 writer's frame is applied or the socket
 is closed 1008 MALFORMED; v2 keeps its silent ignores.
 
@@ -1486,6 +1486,17 @@ use the web client become Rust-only, and the web-client rows of Node's `ws-recon
 decision as the reason (test seams only; Node's source is untouched). Node's v2 behaviour stays pinned by the
 raw-protocol parity files (connect, protocol, sessions, save, live-text) on both targets, which keep their v2 clients.
 Why: the Stage C plan's Q15, and PR #20 showed CI runs the Node suite against the shared client.
+
+## D-226: A v3 resume diff is private only when it fits the per-socket charge (PR #30 review)
+Amends D-211.3. `wire::DIFF_SYNC_MAX_BYTES` is 32 KiB (was 256 KiB): a first sync with a matching lineage and a readable
+`sv` gets a private diff only when the diff is at most 32 KiB, which is inside the 48 KiB per-socket ledger charge
+(D-102); otherwise the socket gets the shared cached full sync (`full:true`). A private diff goes out through the same
+fragmented binary path as the shared sync, so the writer holds at most one 32 KiB fragment. Parity (Rust-only):
+`v3.test.ts` pins `sv=AA` with the document's lineage on a document over 32 KiB as `full:true`; `resources-sync.test.ts`
+holds 50 never-reading v3 sockets with `sv=AA` on a 250k-character document to the same RSS bound as the no-`sv` row.
+Why: `?v=3&lineage=<from any sync header>&sv=AA` made the diff the whole document (up to 256 KiB) as a private copy per
+socket, invisible to the ledger: 960 never-reading sockets on a 250k-character document grew RSS by 287 MiB against
+57 MiB without `sv`.
 
 ## D-300 to D-303, D-315: Outside writes reach the live document (Stage A of the file-handling work)
 Reconnect follow-up 3 and audit C7, decided 2026-12-18. Before this, put_file, create_file and the GitHub pull and

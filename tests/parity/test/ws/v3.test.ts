@@ -416,6 +416,19 @@ describe.skipIf(TARGET !== "rust")("protocol v3 on the Rust server", () => {
       expect(textOf(docOf(again))).toBe(big);
     });
 
+    it("an empty sv on a document over 32 KiB gets a full sync (D-226)", async () => {
+      const big = "x".repeat(40_000);
+      const p = project({ [FILE]: big });
+      const first = v3(p, "first");
+      const sync = asBinary(await first.next("sync"));
+      expect(sync.header.full).toBe(true);
+      expect(sync.update.length).toBeGreaterThan(32 * 1024);
+      const c = v3(p, "resume", { lineage: sync.header.lineage as string, sv: "AA" });
+      const again = asBinary(await c.next("sync", { ms: 10_000 }));
+      expect(again.header.full).toBe(true);
+      expect(textOf(docOf(again))).toBe(big);
+    });
+
     it("a client that closes 4002 and reconnects without sv gets a full sync", async () => {
       const { p, lineage, sv } = await prepare();
       const c = v3(p, "resume", { lineage, sv: b64url(sv) });

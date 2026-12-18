@@ -17,8 +17,9 @@ pub const TAG_SYNC: u8 = 1;
 pub const TAG_UPDATE: u8 = 2;
 /// Longest accepted `sv` query value, in characters.
 pub const MAX_SV_CHARS: usize = 4096;
-/// A state-vector diff sync larger than this is answered with the shared full sync (Rust-only).
-pub const DIFF_SYNC_MAX_BYTES: usize = 256 * 1024;
+/// A state-vector diff sync larger than this is answered with the shared full sync (Rust-only,
+/// D-226): a private diff must fit the per-socket connect-sync charge (48 KiB, D-102).
+pub const DIFF_SYNC_MAX_BYTES: usize = 32 * 1024;
 
 /// Which protocol a socket speaks (`?v=2` or `?v=3`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

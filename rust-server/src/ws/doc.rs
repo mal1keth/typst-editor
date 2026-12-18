@@ -614,7 +614,7 @@ impl Actor {
     }
 
     /// D-211: the v3 sync. A first sync with a matching lineage and a readable state vector is a
-    /// private diff (`full:false`, up to `DIFF_SYNC_MAX_BYTES`); anything else is the shared full sync.
+    /// private diff (`full:false`, up to `DIFF_SYNC_MAX_BYTES`, D-226); anything else is the shared full sync.
     fn send_sync_v3(&mut self, i: usize) {
         use super::wire::{self, SyncHeader};
         let resume = self.conns[i].resume.take();
@@ -646,8 +646,10 @@ impl Actor {
                     (txn.encode_state_as_update_v1(&remote), txn.state_vector().encode_v1())
                 };
                 if diff.len() <= wire::DIFF_SYNC_MAX_BYTES {
-                    let frame = wire::encode_frame(wire::TAG_SYNC, &[header(false).as_bytes(), &diff, &now]);
-                    return self.send_binary_checked(i, bytes::Bytes::from(frame));
+                    // D-226: the same fragmented path as the shared sync; the diff is at most one fragment.
+                    let head = bytes::Bytes::from(wire::sync_head(&header(false), diff.len()));
+                    let tail = bytes::Bytes::from(wire::section(&now));
+                    return self.send_sync_bin_checked(i, head, bytes::Bytes::from(diff), tail);
                 }
             }
         }

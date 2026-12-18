@@ -114,7 +114,7 @@ async fn a_resume_gets_a_private_diff_and_a_later_stale_restore_a_full_sync() {
     // The resume.
     let mut c = attach_wire(&tx, 3, Some("u"), Permission::Write, Wire::V3, Some(Resume { lineage: lineage.clone(), sv: client_sv })).await;
     let (all, is_bin, _) = first_bin(&mut c).await;
-    assert!(!is_bin, "a diff is one private binary message");
+    assert!(is_bin, "D-226: a private diff goes out through the fragmented sync path");
     let (h, diff, svb) = parse_sync(&all);
     assert_eq!(h["full"], false);
     assert_eq!(h["lineage"], lineage.as_str());
@@ -176,6 +176,38 @@ async fn a_diff_over_the_cap_is_the_full_sync() {
     let (all, is_bin, _) = first_bin(&mut s).await;
     assert!(is_bin);
     assert_eq!(parse_sync(&all).0["full"], true);
+    shutdown(&tx).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_diff_over_32_kib_is_the_shared_full_sync_and_a_small_one_stays_private() {
+    // D-226: 40,000 characters encode to more than 32 KiB.
+    let w = world();
+    let body: String = (0..40_000u32).map(|i| char::from(b'a' + (i % 26) as u8)).collect();
+    w.st.storage.write_file("p", "main.typ", body.as_bytes()).unwrap();
+    let tx = spawn_doc(&w, 1, 60_000, 60_000, "");
+    let mut a = attach_wire(&tx, 1, Some("u"), Permission::Write, Wire::V3, None).await;
+    let (all, _, parts) = first_bin(&mut a).await;
+    let (_, full_update, _) = parse_sync(&all);
+    assert!(full_update.len() > wire::DIFF_SYNC_MAX_BYTES, "{}", full_update.len());
+    let (_, a_shared, _) = parts.unwrap();
+    let lineage = parse_sync(&all).0["lineage"].as_str().unwrap().to_owned();
+    // An empty sv: the diff is the whole document, so the shared full sync.
+    let r = Resume { lineage: lineage.clone(), sv: vec![0] };
+    let mut s = attach_wire(&tx, 2, Some("u"), Permission::Write, Wire::V3, Some(r)).await;
+    let (all, is_bin, parts) = first_bin(&mut s).await;
+    assert!(is_bin);
+    assert_eq!(parse_sync(&all).0["full"], true);
+    let (_, shared, _) = parts.unwrap();
+    assert_eq!(shared.as_ptr(), a_shared.as_ptr(), "the cached update is shared, not copied");
+    // A client holding the whole document needs a tiny diff: still private.
+    let (dc, _) = doc_from(&full_update, 41);
+    let r = Resume { lineage, sv: sv(&dc) };
+    let mut s = attach_wire(&tx, 3, Some("u"), Permission::Write, Wire::V3, Some(r)).await;
+    let (all, _, _) = first_bin(&mut s).await;
+    let (h, diff, _) = parse_sync(&all);
+    assert_eq!(h["full"], false);
+    assert!(diff.len() < wire::DIFF_SYNC_MAX_BYTES);
     shutdown(&tx).await;
 }
 

@@ -171,7 +171,7 @@ Node has nothing like it).
     are queued; the v2 JSON cache is separate and lazy, so a v2-only document is unchanged). **Diff sync**
     (Rust-only): a socket's first sync, with a matching lineage and a readable `sv` (at most 4,096 URL-safe base64
     characters, decoded by the scan's own reader, never by yrs), is answered with `full:false` and only the missing
-    updates, if that diff is at most 256 KiB (`DIFF_SYNC_MAX_BYTES`); otherwise, and for every later sync of the
+    updates, if that diff is at most 32 KiB (`DIFF_SYNC_MAX_BYTES`, D-226); otherwise, and for every later sync of the
     socket, it is the shared full sync. A diff is private to the socket, never cached, and charged inside the
     connect-sync charge. The sync header is `lineage, full, diskHash?, savedSeq?, missing?, readOnly?, ackApplied?,
     recovery?`; a relay header is `{}` or `{"restore":true,"replaced":<bool>}` where D-204 sends its restore JSON.
@@ -225,7 +225,7 @@ Node has nothing like it).
 | Difference | Decision | Test |
 |---|---|---|
 | Every protection of §3 (Node v2 has none) | D-048..D-053, D-068, D-070, D-071, D-082, D-083, D-086, D-089 | validation, budget, apply-process, attack |
-| v3 (binary, incremental) is accepted alongside v2; `?v=3` can resume with a diff sync of at most 256 KiB; v3 writers are closed 1008 for unreadable frames; v3 relays carry the restore flags in their header | D-211 | v3.test.ts (Rust only) |
+| v3 (binary, incremental) is accepted alongside v2; `?v=3` can resume with a diff sync of at most 32 KiB; v3 writers are closed 1008 for unreadable frames; v3 relays carry the restore flags in their header | D-211, D-226 | v3.test.ts (Rust only) |
 | Live text: HTTP reads of an open, dirty document see its unsaved text | D-054, D-058.2 | live-text.test.ts |
 | Deleting a file or project drops its live document (1008 "This file was deleted") | D-058.5 | live-text.test.ts |
 | One document per canonical path: aliases (`a//b`, `./a`) merge | D-073 | live-text.test.ts, `rf02_socket.rs` |

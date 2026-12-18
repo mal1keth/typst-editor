@@ -8,6 +8,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { createProject, createShareLink, createUser, openDb, type Db } from "../../src/db.js";
 import { startServer, stopAll, type TestServer } from "../../src/server.js";
 import { TARGET } from "../../src/target.js";
+import WebSocket from "ws";
 import { connect, docText, syncDoc, type WsConn } from "../../src/ws.js";
 
 const FILE = "main.typ";
@@ -158,6 +159,42 @@ describe.skipIf(TARGET === "node")("D-102: the write-stall rule (F4)", () => {
       await sleep(5_000);
       const during = rssKib(server.port);
       console.log(`RSS before ${before} KiB, with 50 stalled readers ${during} KiB`);
+      expect(during - before).toBeLessThanOrEqual(60 * 1024);
+    },
+    150_000,
+  );
+
+  // D-226: a v3 resume with an empty sv is a whole-document diff; it must not be a private copy per
+  // socket. Same final-run gating and bound as the row above.
+  it.skipIf(process.env.HEAVY_EXCLUSIVE !== "1")(
+    "[final release run] 50 read-link v3 sockets with sv=AA that never read a 250k-character document grow RSS by at most 60 MB",
+    async () => {
+      const projectId = createProject(server, db, ownerId, { [FILE]: "x".repeat(250_000) });
+      const link = createShareLink(db, projectId, ownerId, { permission: "read" });
+      const url = (q: string) => `${server.wsBase}/ws/yjs/${projectId}/${encodeURIComponent(FILE)}?v=3&shareToken=${encodeURIComponent(link)}&${q}`;
+      const first = new WebSocket(url("session=v3-first-0123456"), { headers: { "X-Real-IP": "10.46.1.1" } });
+      const frame = await new Promise<Buffer>((resolve, reject) => {
+        first.once("message", (d) => resolve(d as Buffer));
+        first.once("error", reject);
+      });
+      // Frame: tag, u32 header length, header JSON, ...
+      const lineage = JSON.parse(frame.subarray(5, 5 + frame.readUInt32BE(1)).toString("utf-8")).lineage as string;
+      await sleep(1_000);
+      const before = rssKib(server.port);
+
+      const raw: WebSocket[] = [];
+      for (let i = 0; i < 50; i++) {
+        const ws = new WebSocket(url(`session=v3-stall-${i}-012345&lineage=${encodeURIComponent(lineage)}&sv=AA`), {
+          headers: { "X-Real-IP": `10.46.0.${i + 1}` },
+        });
+        ws.once("open", () => ws.pause());
+        raw.push(ws);
+      }
+      await Promise.all(raw.map((ws) => new Promise<void>((r) => ws.once("open", () => r()))));
+      await sleep(5_000);
+      const during = rssKib(server.port);
+      console.log(`RSS before ${before} KiB, with 50 stalled v3 sv=AA readers ${during} KiB`);
+      for (const ws of [...raw, first]) ws.terminate();
       expect(during - before).toBeLessThanOrEqual(60 * 1024);
     },
     150_000,
