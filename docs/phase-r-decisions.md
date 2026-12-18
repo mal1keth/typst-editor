@@ -1299,8 +1299,11 @@ pub fn run(conn: &Connection, migrations: &[Migration]) -> rusqlite::Result<()>;
 2. `run` applies each migration in its own `BEGIN IMMEDIATE` transaction: create `schema_version` if missing, read
    the current version inside the transaction, skip the migration if it is already applied, else run `up` and
    insert its row, then commit. On an error the transaction rolls back (nothing of that migration stays), the
-   error is logged with the version and name, and `run` returns it: the server does not start. Versions must be
-   1, 2, 3, ... in order (checked by a unit test, not at run time).
+   error is logged with the version and name (whichever step failed: the migration, its row, or the commit), and
+   `run` returns it: the server does not start. Versions must be 1, 2, 3, ... in order (checked by a unit test, not
+   at run time). A recorded version whose name differs from this binary's migration of the same version also stops
+   start-up with an error naming both: two branches shipped different migrations under one number (review of
+   PR #22).
 3. Because the version is read under the write lock, two processes starting at once serialise (the second waits
    on `busy_timeout`, then finds the work done). This replaces Node's check-then-ALTER race (followups §2b).
 4. A database whose version is above `latest()` (a newer Rust ran on it) is accepted with a WARN log: every
@@ -1318,19 +1321,26 @@ Applies to: Stage A (leaf A1) and every later migration.
 ## D-401: Every migration keeps Node working (Node is the emergency rollback)
 Decision: Node runs its own idempotent init on whatever database it finds and knows nothing of `schema_version`.
 So every migration from version 2 on:
-1. only adds: `CREATE TABLE`, `CREATE INDEX` (on new tables or new columns only), `ALTER TABLE ... ADD COLUMN`.
+1. only adds: `CREATE TABLE`, `CREATE INDEX` (on new tables or new columns only, and never UNIQUE on one of Node's
+   tables: a new column with a constant default would make Node's second insert fail), `ALTER TABLE ... ADD COLUMN`.
    Never DROP, RENAME, change a type, or rebuild a table.
 2. A column added to one of Node's seven tables is nullable or has a constant DEFAULT; never NOT NULL without a
    default, never a CHECK, REFERENCES or UNIQUE that a Node write could violate; no triggers. Prefer a new table
    to a new column on a Node table: `templates/schema.test.ts` pins Node's exact columns, and a new column makes
    that row target-aware.
+2b. A new table that references one of Node's seven tables (`users`, `projects`, `project_files`, `share_links`,
+   `collaborators`, `edit_history`, `edit_history_files`) declares `ON DELETE CASCADE`, or `ON DELETE SET NULL` on a
+   nullable column. Node runs with `foreign_keys = ON` and deletes projects and accounts (guest claim and cleanup)
+   without knowing the new table; any other reference would make those deletes fail after a rollback (review of
+   PR #22).
 3. Rust treats what Node may have written in between as valid: new columns may be NULL or default on rows Node
    inserted, and rows of new tables may be missing or stale for objects Node created or changed. Key such rows
    to a value Node keeps up to date (for GitHub state, `projects.github_last_sync_sha`) so staleness is
    detectable, and fall back to the Node-era behaviour when it is.
 4. A backfill runs inside its migration and must be safe to have skipped (see 3).
 5. Each migration gets unit tests (from a fresh database and from the previous version), and
-   `tests/parity/test/compat/cross-server.test.ts` keeps running Node on the database Rust migrated.
+   `tests/parity/test/compat/cross-server.test.ts` keeps running Node on the database Rust migrated, including Node
+   deleting a project and an account (a guest claim) that Rust wrote rows for.
 Why: the owner keeps Node as the rollback until they retire it; a migration that breaks Node's inserts or
 start-up would turn a rollback into an outage.
 Applies to: every migration after `baseline`.

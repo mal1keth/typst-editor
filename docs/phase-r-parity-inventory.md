@@ -6,7 +6,7 @@ Node paths are relative to `apps/server/src/`, Rust paths to `rust-server/src/`,
 
 Status: **done** = Rust matches Node. **missing** = no Rust code for it. **different** = Rust code exists and behaves differently (the Notes say how). **n/a** = not a parity item (listed so nobody looks for it). Rust-only improvements are counted as **missing**: Rust must add them, Node does not have them.
 
-Counts (rows with a status, all sections): **done** 50, **missing** 89, **different** 67, n/a 4, after WS-14 marked section 5 done (2026-12-18; on 2026-12-16: done 30, missing 101, different 75). Rows of other sections were not re-checked.
+Counts (rows with a status, all sections): **done** 51, **missing** 89, **different** 66, n/a 4, after WS-14 marked section 5 done (2026-12-18; on 2026-12-16: done 30, missing 101, different 75). Rows of other sections were not re-checked.
 
 ## 0. Facts that apply to every Rust row
 

@@ -37,6 +37,24 @@ pub fn current_version(conn: &Connection) -> rusqlite::Result<u32> {
     conn.query_row("SELECT COALESCE(MAX(version), 0) FROM schema_version", [], |r| r.get(0))
 }
 
+/// Refuse a database whose recorded name for a version differs from this binary's migration of
+/// that version (two branches shipped different migrations under one number). Versions this
+/// binary does not know are left alone (D-400.4).
+fn check_recorded_names(conn: &Connection, migrations: &[Migration]) -> rusqlite::Result<()> {
+    let mut stmt = conn.prepare("SELECT version, name FROM schema_version")?;
+    let recorded = stmt.query_map([], |r| Ok((r.get::<_, u32>(0)?, r.get::<_, String>(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+    for (v, recorded_name) in recorded {
+        if let Some(m) = migrations.iter().find(|m| m.version == v) {
+            if m.name != recorded_name {
+                let msg = format!("schema version {v} is recorded as \"{recorded_name}\" but this server's migration {v} is \"{}\"", m.name);
+                tracing::error!(version = v, recorded = %recorded_name, name = m.name, "{msg}");
+                return Err(rusqlite::Error::InvalidParameterName(msg));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Apply every migration not yet recorded, each in its own BEGIN IMMEDIATE transaction.
 pub fn run(conn: &Connection, migrations: &[Migration]) -> rusqlite::Result<()> {
     let mut from: Option<u32> = None;
@@ -44,17 +62,21 @@ pub fn run(conn: &Connection, migrations: &[Migration]) -> rusqlite::Result<()> 
     for m in migrations {
         let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
         tx.execute_batch(VERSION_DDL)?;
+        check_recorded_names(&tx, migrations)?;
         let current = current_version(&tx)?;
         if m.version <= current {
             tx.commit()?;
             continue;
         }
-        if let Err(e) = (m.up)(&tx) {
+        let step = (|| -> rusqlite::Result<()> {
+            (m.up)(&tx)?;
+            tx.execute("INSERT INTO schema_version (version, name) VALUES (?1, ?2)", rusqlite::params![m.version, m.name])?;
+            tx.commit()
+        })();
+        if let Err(e) = step {
             tracing::error!(version = m.version, name = m.name, error = %e, "schema migration failed; rolled back");
             return Err(e);
         }
-        tx.execute("INSERT INTO schema_version (version, name) VALUES (?1, ?2)", rusqlite::params![m.version, m.name])?;
-        tx.commit()?;
         from.get_or_insert(current);
         to = m.version;
     }
@@ -252,6 +274,19 @@ mod tests {
     fn columns(conn: &Connection, table: &str) -> Vec<String> {
         let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})")).unwrap();
         stmt.query_map([], |r| r.get::<_, String>(1)).unwrap().collect::<Result<Vec<_>, _>>().unwrap()
+    }
+
+    #[test]
+    fn a_version_recorded_under_another_name_is_refused() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(VERSION_DDL).unwrap();
+        conn.execute("INSERT INTO schema_version (version, name) VALUES (1, 'other')", []).unwrap();
+        let err = migrate(&conn).unwrap_err().to_string();
+        assert!(err.contains("schema version 1 is recorded as \"other\" but this server's migration 1 is \"baseline\""), "{err}");
+        let rows: i64 = conn.query_row("SELECT COUNT(*) FROM schema_version", [], |r| r.get(0)).unwrap();
+        assert_eq!(rows, 1);
+        let tables: i64 = conn.query_row("SELECT COUNT(*) FROM sqlite_master WHERE name = 'users'", [], |r| r.get(0)).unwrap();
+        assert_eq!(tables, 0);
     }
 
     #[test]
