@@ -577,6 +577,8 @@ impl ApplyPool {
 /// (D-221: the apply processes' trim threshold) and, in debug
 /// builds, the apply-delay test hook (worker.rs, EST-1).
 fn worker_env(get: impl Fn(&str) -> Option<OsString>) -> Vec<(&'static str, OsString)> {
+    // Mutated only by the debug-only push below.
+    #[cfg_attr(not(debug_assertions), allow(unused_mut))]
     let mut keys = vec!["PATH", "MALLOC_ARENA_MAX", "YJS_TRIM_RELEASE_BYTES"];
     // SWARM-PATCH(EST-1): the apply process's env is cleared, so pass the debug-only apply
     // delay test hook (worker.rs) through, in debug builds only.
