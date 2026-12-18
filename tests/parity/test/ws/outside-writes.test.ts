@@ -278,7 +278,7 @@ describe.skipIf(RUST_ONLY)("a failed pull leaves the open documents as they were
     expect(files.find((f) => f.path === "a.typ")?.content).toBe("A a base");
   });
 
-  it("an auto-pull failing after it updated an open file keeps the tab's text and the sync sha", async () => {
+  it("a failed auto-pull keeps the open tab's text, writes nothing and keeps the sync sha (D-319, D-415.2)", async () => {
     fake.addRepo("octo/ow-auto-fail");
     const c1 = fake.commit("octo/ow-auto-fail", "main", { "a.typ": "a base", "main.typ": "m\n", "z.typ": "z\n" });
     fake.commit("octo/ow-auto-fail", "main", {
@@ -294,21 +294,22 @@ describe.skipIf(RUST_ONLY)("a failed pull leaves the open documents as they were
       { "a.typ": "a base", "main.typ": "m\n", "z.typ": "z\n" },
       { name: "OW auto fail", githubRepoFullName: "octo/ow-auto-fail", githubBranch: "main", githubLastSyncSha: c1 },
     );
-    const tab = await open(p, "a.typ");
-    await type(p, tab, "LIVE ", 1, "a.typ");
+    const tab = await open(p, "main.typ");
+    await type(p, tab, "LIVE ", 1, "main.typ");
     const after = tab.conn.messages.length;
     failBlob("= Remote z\n");
     try {
       const res = await request(server, "POST", `/api/github/projects/${p}/github/auto-pull`, { cookie });
       expect(res.status).toBe(200);
       expect(res.json<{ pulled: boolean; reason: string }>()).toMatchObject({ pulled: false, reason: "error" });
-      expect(disk(p, "a.typ")).toBe("LIVE a base");
+      expect(disk(p, "main.typ")).toBe("LIVE m\n");
+      expect(disk(p, "a.typ")).toBe("a base");
     } finally {
       fake.clearFailures();
     }
     expect(tab.conn.ws.readyState).toBe(tab.conn.ws.OPEN);
     expect(tab.conn.messages.slice(after).filter((m) => m.type === "update")).toEqual([]);
-    expect(catchUp(tab)).toBe("LIVE a base");
+    expect(catchUp(tab)).toBe("LIVE m\n");
     expect(syncSha(p)).toBe(c1);
   });
 });

@@ -18,6 +18,8 @@ export interface FakeRepo {
   commitTrees: Map<string, string>;
   trees: Map<string, TreeEntry[]>;
   blobs: Map<string, Buffer>;
+  /** When true, recursive tree answers carry `truncated: true` (entries unchanged). */
+  truncatedTrees?: boolean;
 }
 export interface FakeRequest {
   method: string;
@@ -79,6 +81,14 @@ export class FakeGithub {
   readonly createdTrees: CreatedTree[] = [];
   readonly createdCommits: CreatedCommit[] = [];
   readonly refUpdates: Array<{ repo: string; ref: string; sha: string }> = [];
+  readonly createdRefs: Array<{ repo: string; ref: string; sha: string }> = [];
+  readonly createdPulls: Array<{
+    repo: string;
+    title: string;
+    head: string;
+    base: string;
+    body: string;
+  }> = [];
   private failures: FailRule[] = [];
   private counter = 0;
 
@@ -179,7 +189,8 @@ export class FakeGithub {
         const out = req.query.has('recursive')
           ? entries
           : entries.filter((e) => !e.path.includes('/'));
-        return { json: { sha: m[3], tree: out, truncated: false } };
+        const truncated = Boolean(repoOf(m)?.truncatedTrees) && req.query.has('recursive');
+        return { json: { sha: m[3], tree: out, truncated } };
       }
       if ((m = /\/repos\/([^/]+)\/([^/]+)\/git\/blobs\/([^/]+)$/.exec(p))) {
         const bytes = repoOf(m)?.blobs.get(m[3]);
@@ -257,6 +268,46 @@ export class FakeGithub {
         entries.sort((x, y) => (x.path < y.path ? -1 : x.path > y.path ? 1 : 0));
         repo.trees.set(sha, entries);
         return { status: 201, json: { sha, tree: [], truncated: false } };
+      }
+      if ((m = /\/repos\/([^/]+)\/([^/]+)\/git\/refs$/.exec(p))) {
+        const repo = repoOf(m);
+        if (!repo) return NOT_FOUND;
+        const b = JSON.parse(req.body) as { ref: string; sha: string };
+        if (!b.ref.startsWith('refs/heads/')) {
+          return { status: 422, json: { message: 'Invalid reference', documentation_url: DOC_URL } };
+        }
+        const branch = b.ref.slice('refs/heads/'.length);
+        if (repo.refs.has(branch)) {
+          return {
+            status: 422,
+            json: { message: 'Reference already exists', documentation_url: DOC_URL },
+          };
+        }
+        repo.refs.set(branch, b.sha);
+        this.createdRefs.push({ repo: repo.fullName, ref: b.ref, sha: b.sha });
+        return { status: 201, json: { ref: b.ref, object: { sha: b.sha, type: 'commit' } } };
+      }
+      if ((m = /\/repos\/([^/]+)\/([^/]+)\/pulls$/.exec(p))) {
+        const repo = repoOf(m);
+        if (!repo) return NOT_FOUND;
+        const b = JSON.parse(req.body) as {
+          title: string;
+          head: string;
+          base: string;
+          body: string;
+        };
+        this.createdPulls.push({
+          repo: repo.fullName,
+          title: b.title,
+          head: b.head,
+          base: b.base,
+          body: b.body,
+        });
+        const number = this.createdPulls.filter((x) => x.repo === repo.fullName).length;
+        return {
+          status: 201,
+          json: { number, html_url: 'https://github.com/' + repo.fullName + '/pull/' + number },
+        };
       }
       if ((m = /\/repos\/([^/]+)\/([^/]+)\/git\/commits$/.exec(p))) {
         const repo = repoOf(m);
