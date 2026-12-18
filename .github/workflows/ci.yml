@@ -6,6 +6,7 @@
 #   merge commit, so a failure on main is fixed by reverting that merge.
 # - Add the full-ci label to a pull request to run the parity suites on it before merging, when the
 #   change is risky (the WebSocket server, limits, the protocol). Adding any label re-runs the checks.
+# - bash scripts/ci-fast.sh runs a pull request's checks locally, to catch a failure before you push.
 name: CI
 
 on:
