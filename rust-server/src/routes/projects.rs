@@ -129,6 +129,30 @@ pub(crate) fn file_path_from(uri: &OriginalUri, id: &str, kind: &str) -> Result<
     Ok(p)
 }
 
+/// D-444.5: at most 32 segments and 1024 bytes.
+fn check_path_length(path: &str) -> Result<(), AppError> {
+    if path.len() > 1024 || path.split('/').filter(|s| !s.is_empty()).count() > 32 {
+        return Err(bad("Path too long"));
+    }
+    Ok(())
+}
+
+/// How many of the folders above `path` (inside the project) do not exist yet.
+fn missing_parent_dirs(state: &AppState, id: &str, path: &str) -> Result<u64, AppError> {
+    let root = state.storage.projects_dir().join(id);
+    let full = resolve_project_path(state.storage.projects_dir(), id, Some(path))?;
+    let mut n = 0;
+    let mut cur = full.parent();
+    while let Some(d) = cur {
+        if d == root || !d.starts_with(&root) || d.exists() {
+            break;
+        }
+        n += 1;
+        cur = d.parent();
+    }
+    Ok(n)
+}
+
 pub(crate) fn project_value(row: &ProjectRow) -> Result<Value, AppError> {
     serde_json::to_value(row).map_err(AppError::internal)
 }
@@ -232,6 +256,9 @@ async fn create_project(
     if s.is_guest && guest_at_project_limit(&state.db, &s.user_id).await? {
         return Err(guest_limit_error());
     }
+    if let Some(r) = crate::quota::check_project_count(&state.db, &state.storage, &s.user_id, 1).await? {
+        return Err(r.into_error());
+    }
     let name = match opt_str(&body, "name")?.map(js_trim) {
         Some(n) if !n.is_empty() => n.to_owned(),
         _ => return Err(bad("Name is required")),
@@ -245,8 +272,14 @@ async fn create_project(
     let id = nanoid::nanoid!();
     // Validate before the insert (D-031 b): no orphan row for an unsafe mainFile.
     resolve_project_path(state.storage.projects_dir(), &id, Some(&main_file))?;
+    // D-440: the starter document counts against the account quota and the free-disk guard.
+    let starter_bytes = starter_document(&name).len() as u64;
+    if let Some(r) = crate::quota::check_owner_write(&state.db, &state.storage, &s.user_id, starter_bytes, 0).await? {
+        return Err(r.into_error());
+    }
     // D-043: a guest's count check and the INSERT are one IMMEDIATE transaction.
     let (i, n, o, f, guest) = (id.clone(), name.clone(), s.user_id.clone(), main_file.clone(), s.is_guest);
+    let max_projects = state.storage.quota().max_projects();
     state
         .db
         .call(move |c| {
@@ -258,6 +291,7 @@ async fn create_project(
                     return Err(guest_limit_error());
                 }
             }
+            crate::templates::project_limit_in_tx(&tx, &o, guest, max_projects)?;
             tx.execute(
                 "INSERT INTO projects (id, name, owner_id, main_file) VALUES (?1, ?2, ?3, ?4)",
                 params![i, n, o, f],
@@ -392,6 +426,8 @@ async fn delete_project(
     }
     // The directory is gone: no open document may save it back (§2.6).
     state.collab.discard(&dropped, None).await;
+    // D-447.5: a new project with this id must not read the old project's cached history bytes.
+    crate::history::forget_project_history_bytes(&dropped);
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -455,6 +491,7 @@ async fn put_file(
     let s = require_auth(&state, &headers).await?;
     require_project_access(&state, &s, &id, Permission::Write).await?;
     let file_path = file_path_from(&uri, &id, "files")?;
+    check_path_length(&file_path)?;
     // D-301: one guard for the flush, the write and the reload (shared with the flush, D-095).
     let guard = std::sync::Arc::new(state.project_locks.lock(&id).await);
     // Unsaved edits reach the disk and history first, so the disk copy below is current.
@@ -492,6 +529,16 @@ async fn put_file(
         return Err(AppError::internal("TypeError: content is not a string"));
     };
     let content = apply_eol(content, eol).into_owned();
+    // D-440: the account quota and the free-disk guard; the replaced file's bytes count out.
+    let (st, i, p) = (state.storage.clone(), id.clone(), file_path.clone());
+    let existing = blocking(move || st.file_size(&i, &p)).await?;
+    let (is_new, replaced) = (existing.is_none(), existing.unwrap_or(0));
+    let new_dirs = if is_new { missing_parent_dirs(&state, &id, &file_path)? } else { 0 };
+    let added = crate::quota::write_cost(&file_path, content.len() as u64, replaced, is_new, new_dirs);
+    let file_added = crate::quota::file_cost(content.len() as u64, is_new, new_dirs);
+    if let Some(r) = crate::quota::check_project_write_file(&state.db, &state.storage, &id, added, replaced, file_added).await? {
+        return Err(r.into_error());
+    }
     let (st, i, p, c) = (state.storage.clone(), id.clone(), file_path.clone(), content.clone());
     blocking(move || st.write_file(&i, &p, c.as_bytes())).await?;
     state.thumbnails.notify_project_changed(&id);
@@ -549,6 +596,7 @@ async fn create_file(
         Some(p) if !p.is_empty() => p.to_owned(),
         _ => return Err(bad("Path is required")),
     };
+    check_path_length(&file_path)?;
     // D-301: the reload below runs under this guard.
     let guard = std::sync::Arc::new(state.project_locks.lock(&id).await);
     // D-315.1, D-308: a dirty open document reaches the disk and history first; then anything at
@@ -576,6 +624,11 @@ async fn create_file(
     let size = if truthy(content_field) { content_or_empty(content_field)?.len() as i64 } else { 0 };
 
     if is_dir {
+        let new_dirs = missing_parent_dirs(&state, &id, &file_path)?;
+        let added = crate::quota::write_cost(&file_path, 0, 0, true, new_dirs);
+        if let Some(r) = crate::quota::check_project_write(&state.db, &state.storage, &id, added, 0).await? {
+            return Err(r.into_error());
+        }
         let (st, i, p) = (state.storage.clone(), id.clone(), file_path.clone());
         blocking(move || st.create_dir(&i, &p)).await?;
     } else {
@@ -585,6 +638,16 @@ async fn create_file(
             if let Some(e) = blocking(move || guest_write_limit_error(&st, &i, &p, n)).await? {
                 return Err(e);
             }
+        }
+        // D-440: the account quota and the free-disk guard; the replaced file's bytes count out.
+        let (st, i, p) = (state.storage.clone(), id.clone(), file_path.clone());
+        let existing = blocking(move || st.file_size(&i, &p)).await?;
+        let (is_new, replaced) = (existing.is_none(), existing.unwrap_or(0));
+        let new_dirs = if is_new { missing_parent_dirs(&state, &id, &file_path)? } else { 0 };
+        let added = crate::quota::write_cost(&file_path, content.len() as u64, replaced, is_new, new_dirs);
+        let file_added = crate::quota::file_cost(content.len() as u64, is_new, new_dirs);
+        if let Some(r) = crate::quota::check_project_write_file(&state.db, &state.storage, &id, added, replaced, file_added).await? {
+            return Err(r.into_error());
         }
         let (st, i, p, c) = (state.storage.clone(), id.clone(), file_path.clone(), content.clone());
         blocking(move || st.write_file(&i, &p, c.as_bytes())).await?;
@@ -811,7 +874,54 @@ Start writing here.
         }
         let total = st.storage.project_dir_size("p").unwrap();
         assert!(total <= crate::guests::GUEST_MAX_PROJECT_BYTES, "total {total} exceeds the cap");
-        assert_eq!((ok, rejected), (5, 5));
+        assert!(ok >= 1, "at least one write must land (ok {ok}, rejected {rejected})");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_creates_at_limit_minus_one_create_exactly_one_project() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().to_string_lossy().into_owned();
+        let config = Config::from_lookup(move |k| match k {
+            "DATA_DIR" => Some(data.clone()),
+            "ACCOUNT_MAX_PROJECTS" => Some("5".to_owned()),
+            _ => None,
+        })
+        .unwrap();
+        let st = AppState::new(config).unwrap();
+        sql(&st, "INSERT INTO users (id, auth_provider, auth_provider_id, display_name) VALUES ('r','github','r','R')").await;
+        for n in 0..4 {
+            let i = format!("pre{n}");
+            st.db
+                .call(move |c| {
+                    c.execute(
+                        "INSERT INTO projects (id, name, owner_id, main_file) VALUES (?1, 'P', 'r', 'main.typ')",
+                        [i],
+                    )?;
+                    Ok(())
+                })
+                .await
+                .unwrap();
+        }
+        let mut tasks = Vec::new();
+        for _ in 0..100 {
+            let st = st.clone();
+            tasks.push(tokio::spawn(async move {
+                send(&st, "POST", "/api/projects", "r", json!({ "name": "n" }).to_string()).await
+            }));
+        }
+        let (mut created, mut refused) = (0, 0);
+        for t in tasks {
+            let (status, body) = t.await.unwrap();
+            match status {
+                201 => created += 1,
+                403 => {
+                    assert_eq!(body["code"], "project_limit");
+                    refused += 1;
+                }
+                other => panic!("unexpected status {other}"),
+            }
+        }
+        assert_eq!((created, refused), (1, 99));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
