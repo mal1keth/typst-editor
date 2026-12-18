@@ -55,7 +55,7 @@ Sign in with GitHub, import a repository as a project, or link a project to a re
 
 ## Run your own
 
-You need Docker with Compose and a domain with a reverse proxy in front of it.
+The code isn't open source (see [License](#license)), so running an instance needs written permission. With that, you need Docker with Compose and a domain with a reverse proxy in front of it.
 
 ```bash
 git clone https://github.com/mal1keth/typst-editor.git
@@ -161,13 +161,13 @@ bash templates/check.sh                             # compile every template (ne
 
 ## Contributing
 
-Issues and pull requests are welcome.
+Bug reports and ideas are welcome as issues. Since the code isn't open source, ask in an issue before you send a pull request.
 
 You'll see `D-123`-style numbers in commit messages and code comments. They point into the decision logs in [`docs/`](docs/) (for example [`docs/phase-r-decisions.md`](docs/phase-r-decisions.md)) and [`rust-server/docs/`](rust-server/docs/), which record why things are the way they are.
 
 ## License
 
-There's no license file yet, so the default applies: all rights reserved. If you'd like to use the code, open an issue.
+typst-editor is proprietary and all rights are reserved; see [`LICENSE`](LICENSE). The source is public so you can read it, but running, hosting, copying or building on it needs written permission. If you'd like to use it, open an issue. The vendored crates and the bundled font keep their own open-source licenses, listed in the same file.
 
 ## Thanks
 
