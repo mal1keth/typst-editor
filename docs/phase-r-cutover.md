@@ -169,6 +169,19 @@ see it.
 | `MALLOC_ARENA_MAX` | `2` (D-123) | glibc keeps freed memory per thread arena and keeps it after a spike. Limiting arenas to 2 reduces that; the server also calls `malloc_trim(0)` on Linux every 10 s when the memory ledger has fallen at least 64 MiB below its peak since the last trim (no per-frame calls). The allocator is the system one: mimalloc was tried and reverted (D-123). Verify with the RSS-after-spike check above |
 | `YJS_LARGE_FRAME_MS` | default 25 | the predicted apply time (ms at 1×) above which a frame and its document move to a LARGE apply process, so cheap frames on other documents never queue behind it (D-093.2). Lower it only if honest tabs wait behind big edits |
 | `YJS_READER_IP_BURST`, `YJS_READER_IP_REFILL_PER_S`, `YJS_READER_POOL_PCT` | defaults 120, 3, 25 | the reader gate (D-094, D-115, D-118): each client IP may open 120 reader connections in a burst and 3 a second after that; reader connects and syncs are charged to a pool of 25 % of the process bucket, and new reader connects are refused (1013) only when that pool is empty or the IP's bucket is. Writers are never refused by the reader gate, and open readers are not closed by it. Raise the IP values if a large group sits behind one NAT |
+| `ACCOUNT_QUOTA_MB` | default 1024 (0 = off) | disk one account may use, history included (D-440, D-443.1). Lower it on a small disk; raise it for heavy users. |
+| `MIN_FREE_DISK_MB` | default 256 (0 = off) | free space on the `DATA_DIR` filesystem that growing writes must leave (D-440). Set it above what the VPS needs for the database and logs. The same guard refuses growth while fewer than 20,000 inodes are free (a constant; off when this is 0). WebSocket saves are not refused by it (D-444.7). |
+| `HISTORY_PROJECT_MAX_MB` | default 64 (0 = no pruning) | edit-history budget per project; the oldest entries are pruned when it is exceeded (D-443.2). |
+| `HISTORY_GUEST_PROJECT_MAX_MB` | default 5 (0 = no pruning) | the same for guest-owned projects (D-443.2). |
+| `ACCOUNT_MAX_PROJECTS` | default 200 (0 = off) | projects a registered account may own, templates not counted (D-443.4). |
+| `QUOTA_LAND_WITHIN_MS` | default 30000 (min 100) | ms a passed growing write counts as pending in the account quota (D-446.9). |
+
+What users see when a write is refused: an HTTP write over the account quota answers 413 `quota_exceeded` with the message "Storage limit reached: your documents and their edit history can use up to <N> MB. Delete documents you no longer need to free space." (D-444.10); a
+write refused by the free-disk guard answers 507 `disk_full`; creating, copying or importing past the project
+limit answers 403 `project_limit`; a WebSocket save over the quota closes the document's sockets 1009 with
+"Storage limit reached. Delete files or documents to free space.". File PUT and POST, project creation,
+template copy, GitHub import and pull and WebSocket saves check; upload, duplicate and zip import (the files
+session's PRs) call the same checks once Stage E has landed (D-443.5).
 
 Other round-3 and round-4 numbers (partial-frame budgets, the 120 s unfinished-message lifetime, the
 socket and document caps, the presence interval, the share-link mint limits) are listed in

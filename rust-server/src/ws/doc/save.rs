@@ -172,6 +172,12 @@ impl Actor {
                 self.disk_behind = true;
                 self.close_all(CLOSE_TOO_BIG, proto::DOC_TOO_LARGE);
             }
+            PersistResult::OverQuota => {
+                // D-440: as a guest cap: not written, not retried by the GC's final save.
+                self.dirty = self.version != f.version;
+                self.disk_behind = true;
+                self.close_all(CLOSE_TOO_BIG, crate::quota::QUOTA_CLOSE_REASON);
+            }
             // Skipped; stays dirty, so the next save (a later edit, or the GC) tries again.
             PersistResult::CapCheckFailed => {}
             // Stays dirty, so the GC's final save tries once more (ys:460-472).

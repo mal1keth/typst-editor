@@ -1,0 +1,99 @@
+// Rust only (D-440): WebSocket saves count against the project owner's account quota. Node has none.
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import * as Y from "yjs";
+import { authCookie } from "../../src/auth.js";
+import { createProject, createUser, openDb, projectDir, type Db } from "../../src/db.js";
+import { TARGET } from "../../src/target.js";
+import { startServer, stopAll, type TestServer } from "../../src/server.js";
+import { connect, syncDoc, until, updateFrame, type ConnectOptions, type WsConn } from "../../src/ws.js";
+
+const MIB = 1024 * 1024;
+const QUOTA_REASON = "Storage limit reached. Delete documents to free space.";
+
+describe.skipIf(TARGET !== "rust")("account quota on WebSocket saves", () => {
+  let server: TestServer;
+  let db: Db;
+  const conns: WsConn[] = [];
+
+  beforeAll(async () => {
+    server = await startServer({ env: { ACCOUNT_QUOTA_MB: "1", QUOTA_LAND_WITHIN_MS: "1500", YJS_SAVE_DEBOUNCE_MS: "200", YJS_GC_MS: "60000" } });
+    db = openDb(server);
+  }, 90_000);
+
+  afterAll(async () => {
+    for (const c of conns) c.terminate();
+    db?.close();
+    await stopAll();
+  });
+
+  function open(projectId: string, file: string, opts: ConnectOptions = {}): WsConn {
+    const c = connect(server, projectId, file, opts);
+    conns.push(c);
+    return c;
+  }
+
+  async function openSynced(
+    projectId: string,
+    file: string,
+    opts: ConnectOptions = {},
+  ): Promise<{ conn: WsConn; doc: Y.Doc }> {
+    const conn = open(projectId, file, opts);
+    const doc = syncDoc(await conn.next("sync", { ms: 15_000 }));
+    return { conn, doc };
+  }
+
+  function change(conn: WsConn, doc: Y.Doc, edit: (t: Y.Text) => void): void {
+    const before = Y.encodeStateVector(doc);
+    edit(doc.getText("content"));
+    conn.sendRaw(updateFrame(Y.encodeStateAsUpdate(doc, before)));
+  }
+
+  function diskOf(projectId: string, file = "main.typ"): string | null {
+    try {
+      return readFileSync(join(projectDir(server, projectId), file), "utf8");
+    } catch {
+      return null;
+    }
+  }
+
+  it("a save that would take the owner over the quota is not written; every socket on the document closes 1009", async () => {
+    const user = createUser(db);
+    const cookie = await authCookie(user);
+    // Quota 1 MiB. A .typ save costs new_len + history entry, the entry being min(old + new, 256 KiB) (D-446.5);
+    // growth = cost - current size. initial = 800000 bytes: usage 800000, under the quota. The edit adds 100
+    // bytes: new_len = 800100, history = min(1600100, 262144) = 262144, cost = 1062244, growth = 262244,
+    // usage after = 1062244 > 1048576: refused. (Without the history estimate the save would grow 100 bytes and pass.)
+    const initial = "x".repeat(800_000);
+    const P = createProject(server, db, user, { "main.typ": initial });
+    const editor = await openSynced(P, "main.typ", { cookie });
+    const viewer = open(P, "main.typ", { cookie });
+    await viewer.next("sync", { ms: 15_000 });
+    change(editor.conn, editor.doc, (t) => t.insert(0, "y".repeat(100)));
+    expect(await editor.conn.closed).toEqual({ code: 1009, reason: QUOTA_REASON });
+    expect(await viewer.closed).toEqual({ code: 1009, reason: QUOTA_REASON });
+    expect(diskOf(P)).toBe(initial);
+  }, 40_000);
+
+  it("a save that shrinks the document is written at the quota", async () => {
+    const user = createUser(db);
+    // Usage starts at the quota (MIB). Deleting MIB/2 bytes leaves new_len = MIB/2; a .typ save costs
+    // 2 x new_len = MIB (D-444.4), so growth = MIB - MIB (current size) = 0: it does not grow the account,
+    // so it is written at the quota. (2 x new_len <= old size is the "does not grow" bound.)
+    const P = createProject(server, db, user, { "main.typ": "x".repeat(MIB) });
+    const { conn, doc } = await openSynced(P, "main.typ", { cookie: await authCookie(user) });
+    change(conn, doc, (t) => t.delete(0, MIB / 2));
+    await until(() => diskOf(P) === "x".repeat(MIB / 2), "the shorter text was not saved", 10_000);
+    expect(conn.ws.readyState).toBe(conn.ws.OPEN);
+  }, 40_000);
+
+  it("an account with room saves as before", async () => {
+    const user = createUser(db);
+    const P = createProject(server, db, user, { "main.typ": "= Hi" });
+    const { conn, doc } = await openSynced(P, "main.typ", { cookie: await authCookie(user) });
+    change(conn, doc, (t) => t.insert(0, "y"));
+    await until(() => diskOf(P) === "y= Hi", "the text was not saved", 10_000);
+    expect(conn.ws.readyState).toBe(conn.ws.OPEN);
+  }, 40_000);
+});

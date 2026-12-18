@@ -281,6 +281,52 @@ pub async fn merge_pull(
         return Ok(MergePull { file_count: 0, changes: vec![], conflicts });
     }
 
+    // D-446.3: reserve what this merge adds (remote sizes against the local files it replaces) before
+    // downloading; the reservation is held until the rows are updated below.
+    let remote_sizes: HashMap<String, u64> = new_tree
+        .get("tree")
+        .and_then(|t| t.as_array())
+        .into_iter()
+        .flatten()
+        .filter(|it| it.get("type").and_then(|v| v.as_str()) == Some("blob"))
+        .filter_map(|it| {
+            Some((it.get("path")?.as_str()?.to_string(), it.get("size").and_then(|s| s.as_u64()).unwrap_or(0)))
+        })
+        .collect();
+    let (added, removed) = {
+        let (st, pid) = (state.storage.clone(), project_id.to_string());
+        let (writes, deletes, dirs) = (plan.writes.clone(), plan.deletes.clone(), new_dirs.clone());
+        blocking(move || {
+            let local_size = |p: &str| st.file_size(&pid, p).ok().flatten().unwrap_or(0);
+            let mut added = 0u64;
+            let mut removed = 0u64;
+            for p in &writes {
+                let old = local_size(p);
+                let exists = local.contains_key(p);
+                removed = removed.saturating_add(old);
+                added = added.saturating_add(crate::quota::write_cost(
+                    p,
+                    remote_sizes.get(p).copied().unwrap_or(0),
+                    old,
+                    !exists,
+                    0,
+                ));
+            }
+            for p in &deletes {
+                removed = removed.saturating_add(local_size(p));
+            }
+            let fresh = dirs.iter().filter(|d| !st.project_dir(&pid).map(|r| r.join(d).is_dir()).unwrap_or(false)).count();
+            added = added.saturating_add(crate::quota::BLOCK.saturating_mul(fresh as u64));
+            Ok((added, removed))
+        })
+        .await?
+    };
+    let _reservation =
+        match crate::quota::reserve_project(&state.db, &state.storage, project_id, added, removed).await? {
+            Ok(r) => r,
+            Err(refusal) => return Err(refusal.into_error()),
+        };
+
     let staging = Staging::new(&state.storage)?;
     let pairs: Vec<(String, String)> =
         plan.writes.iter().filter_map(|p| remote.get(p).map(|s| (p.clone(), s.clone()))).collect();

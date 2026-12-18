@@ -6,7 +6,7 @@ Node paths are relative to `apps/server/src/`, Rust paths to `rust-server/src/`,
 
 Status: **done** = Rust matches Node. **missing** = no Rust code for it. **different** = Rust code exists and behaves differently (the Notes say how). **n/a** = not a parity item (listed so nobody looks for it). Rust-only improvements are counted as **missing**: Rust must add them, Node does not have them.
 
-Counts (rows with a status, all sections): **done** 51, **missing** 89, **different** 66, n/a 4, after WS-14 marked section 5 done (2026-12-18; on 2026-12-16: done 30, missing 101, different 75). Rows of other sections were not re-checked.
+Counts (rows with a status, all sections): **done** 61, **missing** 89, **different** 66, n/a 4, after WS-14 marked section 5 done and Stage E added 10 done rows, 7 by XE and 3 for D-444 (2026-12-18; on 2026-12-16: done 30, missing 101, different 75). Rows of other sections were not re-checked.
 
 ## 0. Facts that apply to every Rust row
 
@@ -135,6 +135,16 @@ Counts (rows with a status, all sections): **done** 51, **missing** 89, **differ
 | Guest documents claimed on register, login and GitHub sign-in (both callback flows); `claimed=<n>` cookie | `lib/claim.ts:24-87`; `routes/auth.ts:139, 168, 402, 425` | — | **missing** | |
 | Guests idle 30 days cleaned up, re-checked inside the delete | `lib/cleanup.ts:21-83`; `lib/users.ts:16-64` | — | **missing** | |
 | `requireSameOrigin` (Sec-Fetch-Site, then Origin) on register, login, logout, guest, template copy | `middleware/same-origin.ts:29-43`; `routes/auth.ts:86, 145, 441, 516`; `routes/templates.ts:95` | — | **missing** | |
+| Account disk quota on HTTP writes (file PUT and POST, project creation, template copy): bytes on disk of the owner's projects plus history; 413 `quota_exceeded`, 507 `disk_full` from the free-disk guard `MIN_FREE_DISK_MB` | — | `quota.rs`; `routes/projects.rs`, `routes/file_ops.rs`, `templates/mod.rs` | **done** | D-440, D-443: `projects/quota.test.ts`, `projects/file-ops-quota.test.ts` (upload and duplicate, D-443.5). Rust-only improvement; `ACCOUNT_QUOTA_MB` 1024, 0 = off. |
+| Account quota on WebSocket saves: a save over it is not written and the document's sockets close 1009 "Storage limit reached. Delete files or documents to free space."; a disk-full save stays dirty | — | `ws/persist.rs`, `ws/doc/save.rs` | **done** | D-441: `ws/quota-save.test.ts`. Rust-only improvement. |
+| Account quota on GitHub import and pull: checked once before writing, from the git tree sizes; a refused automatic pull logs WARN and skips the project | — | `routes/github.rs`, `routes/github_sync_routes.rs` | **done** | D-442, D-443.5: `github/quota.test.ts`. Rust-only improvement. |
+| Free-disk guard: a growing write that would leave under `MIN_FREE_DISK_MB` free on the data disk is refused; writes that do not grow always pass | — | `quota.rs` | **done** | D-440, D-443.6: `projects/quota.test.ts`. Rust-only improvement. |
+| Per-project history budget: `record_edit` prunes the oldest entries (never the entry just recorded, D-444.1) past `HISTORY_PROJECT_MAX_MB` (64) or `HISTORY_GUEST_PROJECT_MAX_MB` (5) | — | `history/mod.rs` | **done** | D-443.2, D-444.1: unit tests `prune_*` in `history/mod.rs`. Rust-only improvement. |
+| History bytes count in an account's usage and in the guest 20 MB per-project cap | — | `quota.rs`, `guests.rs`, `ws/persist.rs` | **done** | D-443.1, D-443.3: `projects/quota.test.ts`, `ws/quota-save.test.ts`; unit test `history_bytes_count_toward_the_project_cap` in `guests.rs`. Rust-only improvement. |
+| Project-count limit for registered accounts: `ACCOUNT_MAX_PROJECTS` (200), templates not counted; 403 `project_limit` on create, template copy or import past it | — | `quota.rs` (`check_project_count`); `routes/projects.rs`, `templates/mod.rs` | **done** | D-443.4: `projects/quota.test.ts`. Rust-only improvement; guests keep their cap of 20. |
+| Path limit: project file paths of at most 32 segments and 1024 bytes; 400 "Path too long" | — | `routes/projects.rs` | **done** | D-444.5: `projects/quota.test.ts` (Node accepts a 33-segment path in a target-aware row). Rust-only difference. |
+| Block cost: every file and folder counts at least 4 KiB in usage and growth; text writes count their history entry too (growth x2); the free-disk guard also refuses growth below 20,000 free inodes; a delete of a file over 256 KiB or with U+FFFD keeps no diff | — | `quota.rs`, `history/mod.rs` | **done** | D-444.3, D-444.4, D-444.5: `projects/quota.test.ts`; `guests/guest-limits.test.ts` (target-aware). Rust-only improvement. |
+| Claim limits: a guest claim that would take the account past `ACCOUNT_MAX_PROJECTS` or its quota moves nothing and sign-in still succeeds (WARN logged) | `lib/users.ts:16-64` | `claim.rs` | **done** | D-444.8: `guests/claim.test.ts`. Rust-only difference. |
 | Last-seen throttle (one write per user per hour) | `middleware/auth.ts:15-65` | — | **missing** | |
 
 ### 3c. Release 1 templates

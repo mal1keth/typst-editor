@@ -123,6 +123,34 @@ pub async fn copy_template_for(
         .map_err(|e| CopyError::Other(AppError::internal(format!("template copy task failed: {e}"))))?
 }
 
+/// D-444.9: the registered-account project count, run inside the INSERT's IMMEDIATE transaction.
+/// Skipped for guests and when `limit` is 0; templates are not counted.
+pub fn project_limit_in_tx(
+    conn: &rusqlite::Connection,
+    owner_id: &str,
+    guest: bool,
+    limit: u64,
+) -> Result<(), AppError> {
+    if guest || limit == 0 {
+        return Ok(());
+    }
+    let provider: Option<String> = conn
+        .query_row("SELECT auth_provider FROM users WHERE id = ?1", [owner_id], |r| r.get(0))
+        .optional()?;
+    if provider.as_deref() == Some("guest") {
+        return Ok(());
+    }
+    let count: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM projects WHERE owner_id = ?1 AND is_template = 0",
+        [owner_id],
+        |r| r.get(0),
+    )?;
+    if (count.max(0) as u64) >= limit {
+        return Err(crate::quota::Refusal::ProjectLimit { limit }.into_error());
+    }
+    Ok(())
+}
+
 #[allow(clippy::result_large_err)] // AppError is large; boxing would touch every caller
 async fn copy_template_inner(
     state: &AppState,
@@ -132,6 +160,9 @@ async fn copy_template_inner(
 ) -> Result<ProjectRow, CopyError> {
     let template = find_template(&state.db, slug).await?.ok_or(CopyError::NotFound)?;
     let storage = state.storage.clone();
+    if let Some(r) = crate::quota::check_project_count(&state.db, &storage, owner_id, 1).await? {
+        return Err(CopyError::Other(r.into_error()));
+    }
     let slug = slug.to_string();
     let owner_id = owner_id.to_string();
     let project_id = nanoid::nanoid!();
@@ -142,6 +173,16 @@ async fn copy_template_inner(
     // Shared with the flush (D-095): a save never outlives it unguarded.
     let template_guard = std::sync::Arc::new(state.project_locks.lock(&template.id).await);
     state.collab.flush_locked(&template_guard, &template.id, None).await;
+    // D-440: the copy counts against the new owner's account quota and the free-disk guard.
+    let template_bytes = {
+        let (st, id) = (storage.clone(), template.id.clone());
+        tokio::task::spawn_blocking(move || st.project_dir_size(&id))
+            .await
+            .map_err(|e| CopyError::Other(AppError::internal(format!("template copy task failed: {e}"))))??
+    };
+    if let Some(r) = crate::quota::check_owner_write(&state.db, &storage, &owner_id, template_bytes, 0).await? {
+        return Err(CopyError::Other(r.into_error()));
+    }
     let file_rows: Vec<(String, bool, Option<i64>)> = state
         .db
         .call(move |conn| {
@@ -161,10 +202,12 @@ async fn copy_template_inner(
             .map_err(|e| CopyError::Other(AppError::internal(format!("template copy task failed: {e}"))))??;
     }
     drop(template_guard);
+    let max_projects = storage.quota().max_projects();
     let result = state
         .db
         .call(move |conn| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            project_limit_in_tx(&tx, &owner_id, guest, max_projects)?;
             if guest {
                 let owned: i64 =
                     tx.query_row("SELECT count(*) FROM projects WHERE owner_id = ?1", [&owner_id], |r| r.get(0))?;
@@ -323,6 +366,42 @@ mod tests {
             .unwrap()
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
             .collect()
+    }
+
+    #[tokio::test]
+    async fn copy_is_refused_over_the_owners_quota() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().to_string_lossy().into_owned();
+        let config = Config::from_lookup(move |k| match k {
+            "DATA_DIR" => Some(data.clone()),
+            "ACCOUNT_QUOTA_MB" => Some("1".into()),
+            _ => None,
+        })
+        .unwrap();
+        let state = AppState::new(config).unwrap();
+        seed_template_dir(&state);
+        state
+            .db
+            .call(|c| {
+                insert_user(c, "tu", "system", "t", None);
+                insert_user(c, "u", "local", "u", None);
+                insert_user(c, "v", "local", "v", None);
+                insert_project(c, "tpl", "tu", Some("tpl-slug"));
+                insert_project(c, "full", "u", None);
+                Ok(())
+            })
+            .await
+            .unwrap();
+        state.storage.write_file("full", "big.bin", &vec![0u8; 1024 * 1024 - 100]).unwrap();
+        match copy_template(&state, "tpl-slug", "u").await {
+            Err(CopyError::Other(AppError::Json { status, body, .. })) => {
+                assert_eq!(status, axum::http::StatusCode::PAYLOAD_TOO_LARGE);
+                assert_eq!(body["code"], "quota_exceeded");
+            }
+            _ => panic!("expected a quota refusal"),
+        }
+        assert_eq!(project_dirs(&state).len(), 2);
+        assert!(copy_template(&state, "tpl-slug", "v").await.is_ok());
     }
 
     #[tokio::test]

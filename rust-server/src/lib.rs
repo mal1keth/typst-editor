@@ -15,6 +15,7 @@ pub mod http;
 pub mod line_endings;
 pub mod locks;
 pub mod memtrim;
+pub mod quota;
 pub mod routes;
 pub mod security;
 pub mod serving;
