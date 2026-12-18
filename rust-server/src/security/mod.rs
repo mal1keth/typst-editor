@@ -5,3 +5,4 @@ pub mod content_disposition;
 pub mod paths;
 pub mod rate_limit;
 pub mod same_origin;
+pub mod write_budget;
