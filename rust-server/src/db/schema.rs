@@ -1,5 +1,6 @@
 //! The database schema, as numbered migrations recorded in `schema_version` (D-400).
-//! Every migration follows D-401 (Node stays the rollback and ignores the table):
+//! Every migration follows D-401 (written while Node was the rollback, which ignored the table; since the Node
+//! server's retirement, D-229, the rollback is a previously published image, and relaxing these rules is the owner's call):
 //! - it only adds (CREATE TABLE, CREATE INDEX on new objects, ADD COLUMN); never DROP or RENAME;
 //! - a column added to a Node table is nullable or has a constant DEFAULT; no triggers;
 //! - Rust treats rows Node wrote in between (NULL columns, missing rows) as valid.
