@@ -15,6 +15,8 @@ pub mod http;
 pub mod line_endings;
 pub mod locks;
 pub mod memtrim;
+pub mod quota;
+pub mod recovery_quota;
 pub mod routes;
 pub mod security;
 pub mod serving;
@@ -149,7 +151,11 @@ async fn run_with(config: Config, mut signals: Signals) -> Result<(), Box<dyn st
     access::start(state.clone());
     // SWARM-PATCH(R4-A1b): the ledger lives in AppState, which main.rs cannot reach; the trim task starts here.
     // SWARM-PATCH(L0): the release threshold is Config::yjs_trim_release_bytes (YJS_TRIM_RELEASE_BYTES).
-    memtrim::spawn(state.collab.ledger().clone(), state.config.yjs_trim_release_bytes);
+    memtrim::spawn(state.collab.ledger().clone(), state.config.yjs_trim_release_bytes, state.config.yjs_trim_check_ms);
+    // D-220: the lag probe runs only when YJS_SHED_LAG_MS > 0 (off by default).
+    if state.collab.limits().shed_lag_ms > 0.0 {
+        ws::lag::spawn(state.collab.budgets().clone(), state.collab.limits().lag_probe_every);
+    }
 
     let app = build_app(state.clone());
     let bind = tokio::net::TcpListener::bind(SocketAddr::from((Ipv4Addr::UNSPECIFIED, port)));

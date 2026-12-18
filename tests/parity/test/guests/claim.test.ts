@@ -6,6 +6,7 @@ import { createGuest, createProject, createUser, openDb, projectDir, type Db } f
 import { startGithubMock, type GithubMock } from "../../src/github-mock.js";
 import { cookies, request, type Res } from "../../src/http.js";
 import { startServer, stopAll, type TestServer } from "../../src/server.js";
+import { TARGET } from "../../src/target.js";
 
 const PASSWORD = "correct horse battery staple 1";
 const HASH_2B_04 = "$2b$04$6d3Y2SBEnyNO35EyTqv86exRpdPdfksHIk1CBfHoNjVNW/uPrIG0m";
@@ -316,4 +317,34 @@ describe("logout", () => {
       expectCleared(res, "token");
     });
   }
+});
+
+describe.skipIf(TARGET !== "rust")("claim limits (D-444.8)", () => {
+  it("a claim that would pass ACCOUNT_MAX_PROJECTS moves nothing and sign-in still succeeds", async () => {
+    const limited = await startServer({ env: { ACCOUNT_MAX_PROJECTS: "2" } });
+    const ldb = openDb(limited);
+    try {
+      const email = `limit-${randomUUID().slice(0, 8)}@example.com`;
+      const id = createUser(ldb, "Email user", { authProvider: "email", email, passwordHash: HASH_2B_04 });
+      createProject(limited, ldb, id, { "main.typ": "= a" });
+      createProject(limited, ldb, id, { "main.typ": "= b" });
+      const guest = createGuest(ldb);
+      const gp = createProject(limited, ldb, guest, { "main.typ": "= g" });
+      const res = await request(limited, "POST", "/api/auth/login", {
+        json: { email, password: PASSWORD },
+        cookie: await authCookie(guest),
+        headers: { "x-real-ip": newIp() },
+      });
+      expect(res.status).toBe(200);
+      expect(cookies(res).get("token")?.value).toBeTruthy();
+      const own = (u: string) =>
+        (ldb.prepare("SELECT id FROM projects WHERE owner_id = ?").all(u) as { id: string }[]).map((r) => r.id);
+      expect(own(id)).toHaveLength(2);
+      expect(own(id)).not.toContain(gp);
+      expect(own(guest)).toEqual([gp]);
+      expect(ldb.prepare("SELECT 1 FROM users WHERE id = ?").get(guest)).toBeDefined();
+    } finally {
+      ldb.close();
+    }
+  }, 60_000);
 });

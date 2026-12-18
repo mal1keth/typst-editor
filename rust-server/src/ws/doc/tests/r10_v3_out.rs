@@ -211,6 +211,51 @@ async fn a_diff_over_32_kib_is_the_shared_full_sync_and_a_small_one_stays_privat
     shutdown(&tx).await;
 }
 
+fn encodes_of(lineage: &str) -> usize {
+    crate::ws::doc::DIFF_ENCODES.lock().unwrap().get(lineage).copied().unwrap_or(0)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_resume_clearly_behind_skips_the_diff_encode() {
+    // D-228: 40,000 clock units missing is over the cap, so no diff is encoded.
+    let w = world();
+    let body: String = (0..40_000u32).map(|i| char::from(b'a' + (i % 26) as u8)).collect();
+    w.st.storage.write_file("p", "main.typ", body.as_bytes()).unwrap();
+    let tx = spawn_doc(&w, 1, 60_000, 60_000, "");
+    let mut a = attach_wire(&tx, 1, Some("u"), Permission::Write, Wire::V3, None).await;
+    let (all, _, _) = first_bin(&mut a).await;
+    let lineage = parse_sync(&all).0["lineage"].as_str().unwrap().to_owned();
+    let (_, full_update, _) = parse_sync(&all);
+    let r = Resume { lineage: lineage.clone(), sv: vec![0] };
+    let mut s = attach_wire(&tx, 2, Some("u"), Permission::Write, Wire::V3, Some(r)).await;
+    let (all, _, _) = first_bin(&mut s).await;
+    assert_eq!(parse_sync(&all).0["full"], true);
+    assert_eq!(encodes_of(&lineage), 0, "no diff encode for an sv this far behind");
+    // A client holding everything still encodes, and gets a private diff.
+    let (dc, _) = doc_from(&full_update, 41);
+    let r = Resume { lineage: lineage.clone(), sv: sv(&dc) };
+    let mut s = attach_wire(&tx, 3, Some("u"), Permission::Write, Wire::V3, Some(r)).await;
+    let (all, _, _) = first_bin(&mut s).await;
+    assert_eq!(parse_sync(&all).0["full"], false);
+    assert_eq!(encodes_of(&lineage), 1);
+    // A gap just under the threshold still encodes (the lower bound does not exceed the cap).
+    let mut remote = yrs::StateVector::decode_v1(&sv(&dc)).unwrap();
+    let (cid, clock) = remote.iter().next().map(|(c, k)| (*c, *k)).unwrap();
+    remote.set_min(cid, clock - wire::DIFF_SYNC_MAX_BYTES as u32);
+    let r = Resume { lineage: lineage.clone(), sv: yrs::updates::encoder::Encode::encode_v1(&remote) };
+    let mut s = attach_wire(&tx, 4, Some("u"), Permission::Write, Wire::V3, Some(r)).await;
+    first_bin(&mut s).await;
+    assert_eq!(encodes_of(&lineage), 2);
+    // One unit more than the cap: skipped.
+    remote.set_min(cid, clock - wire::DIFF_SYNC_MAX_BYTES as u32 - 1);
+    let r = Resume { lineage: lineage.clone(), sv: yrs::updates::encoder::Encode::encode_v1(&remote) };
+    let mut s = attach_wire(&tx, 5, Some("u"), Permission::Write, Wire::V3, Some(r)).await;
+    let (all, _, _) = first_bin(&mut s).await;
+    assert_eq!(parse_sync(&all).0["full"], true);
+    assert_eq!(encodes_of(&lineage), 2);
+    shutdown(&tx).await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn relays_follow_each_receivers_protocol() {
     let w = world();

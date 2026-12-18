@@ -1,97 +1,176 @@
-# Typst Editor
+<div align="center">
 
-A collaborative web-based editor for [Typst](https://typst.app/) documents with real-time preview, multi-user editing, and GitHub integration.
+# typst-editor
 
-## Features
+**A collaborative Typst editor you run yourself.**
 
-- **Live Preview** — Typst documents compile in-browser using WASM, with instant preview as you type
-- **Collaborative Editing** — Real-time multi-user editing powered by Yjs and WebSockets
-- **GitHub Sync** — Import repositories and push/pull changes directly from the editor
-- **Edit History** — Browse and diff previous versions of your documents
-- **File Management** — Multi-file project support with a familiar file tree sidebar
-- **Sharing** — Generate anonymous share links for quick collaboration
+Open a document in two tabs, type in both, and watch both PDFs keep up.<br>
+Your browser does the typesetting. The server just keeps everyone in sync.
 
-## Tech Stack
+</div>
 
-- **Frontend**: React, CodeMirror 6, Typst WASM compiler, Vite
-- **Backend**: Rust (`rust-server/`: axum, tokio, SQLite via rusqlite, yrs for collaboration over WebSockets)
-- **Deployment**: Docker, Railway
+<p align="center">
+  <img src="docs/readme-editor.png" alt="The editor: file tree on the left, Typst source in the middle, the live PDF preview on the right" width="900">
+</p>
 
-## Getting Started
+[Typst](https://typst.app/) is a markup-based typesetting system: LaTeX's power, without the forty-line preamble. typst-editor is a web editor for it that lives on your own box. You get projects with many files, a PDF that redraws as you type, several people in one document at once, and a GitHub repo on the other end if you want one.
 
-### Prerequisites
+The Typst compiler runs in the browser as WebAssembly ([typst.ts](https://github.com/Myriad-Dreamin/typst.ts)), in a worker. The server is a single Rust binary with a SQLite database. It stores files, syncs edits and talks to GitHub. It never compiles your documents.[^cli]
 
-- Node.js 22+ (web app, tests)
-- Rust (the version in `rust-server/Dockerfile`'s `FROM rust:` line) for the server
-- pnpm 12 (an older pnpm 12 downloads and runs the pinned version for you)
+## The tour
 
-pnpm is pinned, with its sha512, by `packageManager` in the root `package.json`, and pnpm records the same version in `pnpm-lock.yaml`. The Docker image (through corepack) and CI (through `pnpm/action-setup`) read the version from `packageManager`, so nothing else names it. To move to another version, run `npx corepack@latest use pnpm@<version>`: it rewrites `packageManager` with the new version and digest and reinstalls, which updates the lockfile. Commit both files.
+### Live preview
 
-### Development
+Out of the box the editor compiles when you ask, with <kbd>Ctrl</kbd>/<kbd>Cmd</kbd>+<kbd>Enter</kbd>. Flip the toolbar to Live and it recompiles as you type instead. Zoom in and out, read errors in the compiler panel, and press **Download PDF** when you're done.
+
+### Jump between source and PDF
+
+Click anything in the preview and the editor jumps to the line that produced it. Going the other way, move your cursor in the source and a small marker shows where it landed in the PDF. Hover over preview text and it turns red, so you know what you're about to click. (That's the red line in the screenshot.)
+
+### Writing together
+
+Each file is a Yjs document. The browser and the server (which runs [yrs](https://github.com/y-crdt/y-crdt), the Rust port of Yjs) exchange binary, incremental updates over a WebSocket. Open the same project in two tabs, or two cities, and the edits merge. Avatars in the toolbar show who else is in the project.
+
+When something goes wrong, say a save fails or the page is out of date, a notice tells you what happened and what to do about it.
+
+To let someone in, make a link that is read-only or read & write. People who join through a link become collaborators with that link's permission. The same dialog lists them and lets you remove them.
+
+### GitHub, without the footguns
+
+Sign in with GitHub, import a repository as a project, or link a project to a repo and pull and push from the editor. Sync is cautious in both directions:
+
+- A manual pull downloads into a staging area first. It replaces your files only after the whole download succeeds and you've confirmed the exact list of unpushed files it would overwrite.
+- Auto-pull merges against the last sync and applies nothing if anything diverged.
+- If the branch moved on GitHub since your last sync, the push goes to a new branch and the editor can open a pull request for you.
+
+### And the rest
+
+- Saves land in a per-project edit history. Browse the timeline and read a diff of each file.
+- Projects are multi-file, with a file tree: new files and folders, upload (or drag and drop), rename, move, duplicate, download, and pick which file is the main one. Import a whole project from a `.zip`, export one back out.
+- The public gallery ships with 23 templates. Most are invoices, agreements and policies for Indian businesses (a GST tax invoice, an NDA under Indian law, a privacy policy set out around the DPDP Act). The rest are personal: a résumé, slides, a café menu, a birthday invitation. Copy one and start typing.
+- You don't need an account. Guests can create projects straight away, kept in that browser for 30 days, and signing in (email and password, or GitHub) moves them into your account.
+- A formatting bar above the editor writes the Typst for you: text style and colour, bold, italic, underline, headings, lists, math, code, references and comments. <kbd>Mod</kbd>+<kbd>B</kbd>/<kbd>I</kbd>/<kbd>U</kbd> and <kbd>Mod</kbd>+<kbd>Alt</kbd>+<kbd>0</kbd> to <kbd>3</kbd> work too.
+- Light and dark themes, in two palettes (Paper and Slate).
+- `@preview` packages from Typst Universe load straight into the browser when a document imports them.
+
+## Run your own
+
+The code isn't open source (see [License](#license)), so running an instance needs written permission. With that, you need Docker with Compose and a domain with a reverse proxy in front of it.
 
 ```bash
-pnpm install
-bash wasm/typst-ts-compiler/fetch.sh
-
-# Backend: the Rust server on port 3000 (the Vite dev server proxies /api and /ws to it)
-cargo build --manifest-path rust-server/Cargo.toml
-DATA_DIR=apps/server/data TEMPLATES_DIR=templates TYPST_FONT_DIR=apps/web/public/fonts/typst \
-  WEB_DIST=apps/web/dist rust-server/target/debug/typst-editor-server
-
-# Frontend
-pnpm --filter @typst-editor/web dev
+git clone https://github.com/mal1keth/typst-editor.git
+cd typst-editor
+cp .env.example .env
 ```
 
-The Node server was retired in cut-over step 7 (D-229); `tests/parity` is the Rust server's black-box regression suite (`pnpm --filter @typst-editor/parity test`, after the `cargo build` above).
+Edit `.env`:
 
-### Docker
+| Variable | What it does |
+| --- | --- |
+| `JWT_SECRET` | **Required.** Signs session cookies. Generate one with `openssl rand -hex 32`. In production the server refuses to start with an empty or placeholder value. |
+| `BASE_URL` | The public URL of your instance, e.g. `https://typst.example.com`. Used for the GitHub OAuth redirect. |
+| `CORS_ORIGIN` | Same as `BASE_URL` in production. |
+| `GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET` | Optional. A GitHub OAuth App's credentials, for GitHub sign-in, import, pull and push. Set its callback URL to `<BASE_URL>/api/auth/github/callback`. |
+| `TEMPLATE_OWNER_GITHUB_LOGIN` | Optional. The GitHub login that owns the templates and can hide or show each one in the gallery. |
+| `HOST_PORT` | The localhost port Compose publishes (default `3000`). |
+| `TRUSTED_PROXIES` | Peers whose `X-Real-IP` / `X-Forwarded-For` are believed for per-IP rate limits (default `127.0.0.1,::1`). |
+
+Then build and start it:
 
 ```bash
-docker compose up --build
+docker compose up -d --build
 ```
 
-The app will be available at `http://localhost:3000`.
-
-Compose builds `rust-server/Dockerfile` (the server binary, the web build, the templates and the Typst CLI; no Node at run time). The server runs as the image's unprivileged `app` user (uid/gid 1000). The container starts as root just long enough for `rust-server/docker-entrypoint.sh` to give uid 1000 whatever in the data volume it does not already own (files written by earlier images, which ran as root), so the first start after an upgrade may take a moment longer and later starts find nothing to change. It then drops root with `setpriv` and runs the server. `docker compose exec` still opens a root shell by default; add `--user app` to act as the server. The image's health check runs `typst-editor-server --healthcheck`, which calls `/api/health` (`docker compose ps` shows the status).
-
-### Environment
-
-Copy `.env.example` and fill it in. `JWT_SECRET` is required in production: the server refuses to start without a strong value. `TEMPLATE_OWNER_GITHUB_LOGIN` names the GitHub account that owns the templates (see below). `HOST_PORT` sets the localhost port Docker Compose publishes (default 3000). `TYPST_FONT_DIR` and `TEMPLATES_DIR` are set for you in the Docker image. `TYPST_BIN` defaults to `typst` on your `PATH`, and `DATA_DIR` is `apps/server/data` in the development command above (`/app/apps/server/data` in the image, where the Compose volume is mounted; the path is kept from the retired Node image so the existing volume is unchanged).
-
-The image includes the Typst CLI (pinned to 0.14.2, the version inside the browser compiler) to render template thumbnails.
-
-### Compiler
-
-The web app links a pinned, attested Typst compiler build from `wasm/dist/`. After cloning, run `bash wasm/typst-ts-compiler/fetch.sh` once (it verifies and unpacks the pinned release); `bash wasm/typst-ts-compiler/build.sh` builds it from source instead. CI and the Docker image always fetch.
-
-### Production-build browser check
-
-`scripts/prod-browser-check.mjs` loads a template page and a guest project in headless Chrome and checks that the preview canvas appears, "Download PDF" is enabled and nothing is logged as an error (cold and warm). Build with `pnpm --filter @typst-editor/web build`, start the Rust server (`rust-server/target/release/typst-editor-server`) with `NODE_ENV=production`, a temporary `DATA_DIR`, a random `JWT_SECRET`, a `PORT`, `WEB_DIST=apps/web/dist`, `TYPST_FONT_DIR=apps/web/dist/fonts/typst` and `TEMPLATES_DIR=templates`, then run `node scripts/prod-browser-check.mjs main=http://localhost:<port>`. It needs Google Chrome or Chromium (`--chrome <path>` or `CHROME_PATH`); `--background` also reports the background-tab case.
-
-### Behind a proxy
-
-The per-IP rate limits (sign-in, registration, password changes, new guests) key on the `X-Real-IP` header when it is present, so the proxy in front of the server must overwrite it with the client's address. Otherwise a client can send its own `X-Real-IP` on every request and create unlimited guests. With Caddy:
+Compose builds [`rust-server/Dockerfile`](rust-server/Dockerfile): the server binary, the web app, the templates and the Typst CLI (0.14.2, for thumbnails), with no Node at run time. It listens on `127.0.0.1:${HOST_PORT}` only, so put a proxy in front. The per-IP rate limits on sign-in, registration and new guests key on `X-Real-IP` from a trusted proxy, so make the proxy overwrite it. With Caddy:
 
 ```
-reverse_proxy 127.0.0.1:3000 {
-	header_up X-Real-IP {remote_host}
+typst.example.com {
+	reverse_proxy 127.0.0.1:3000 {
+		header_up X-Real-IP {remote_host}
+	}
 }
 ```
 
-## Templates
+Once it's up:
 
-Document templates (invoices, agreements, policies and so on) live in `templates/<slug>/`, each with a `template.json`, a `main.typ` and a `lib.typ`. `templates/_shared/lib.typ` is the source of the shared helpers; `templates/sync-lib.sh` copies it into every template. They are set in New Computer Modern, which is embedded in the Typst CLI (and loaded by the browser compiler), and use no packages. Noto Sans stays bundled for the browser compiler as a sans option for your own documents.
+- `docker compose ps` shows the health check, which calls `/api/health`.
+- Everything the server keeps lives in the `app-data` volume: the SQLite database, project files and thumbnails. That's the thing to back up.
+- On start the server turns each template folder in [`templates/`](templates/) that it hasn't seen before into a template project. It never overwrites one that already exists, so edits made in the app survive redeploys.
+- The WebSocket server has tuning knobs (`YJS_MEMORY_BUDGET_MB` and friends). The defaults in `docker-compose.yml` are sensible; [`rust-server/docs/ws-limits.md`](rust-server/docs/ws-limits.md) explains each one.
 
-Check them all (needs the `typst` CLI on your PATH):
+## Hack on it
+
+You'll need Node 22+, pnpm 12 (pinned in `package.json`; an older pnpm 12 fetches the right one), and Rust 1.99 (what the Dockerfile uses).
 
 ```bash
-bash templates/check.sh
+pnpm install
+bash wasm/typst-ts-compiler/fetch.sh     # fetch and verify the pinned Typst compiler build
 ```
 
-On startup the server reads `TEMPLATES_DIR` and creates a project for each template slug it has not seen before. It never overwrites a slug that already exists, so edits made in the app survive a redeploy; to ship a changed template, edit it in the app or use a new slug. New templates belong to the user whose GitHub login is `TEMPLATE_OWNER_GITHUB_LOGIN`; until that user signs in they belong to a "Templates" system user and are handed over on first sign-in. A thumbnail for each new template is rendered with the Typst CLI.
+Run the server on port 3000:
 
-The owner can hide or show each template from their document list. A hidden template is removed from the public gallery without being deleted.
+```bash
+cargo build --manifest-path rust-server/Cargo.toml
+DATA_DIR=apps/server/data TEMPLATES_DIR=templates TYPST_FONT_DIR=apps/web/public/fonts/typst \
+  WEB_DIST=apps/web/dist rust-server/target/debug/typst-editor-server
+```
 
-## Acknowledgements
+And the web app, whose Vite dev server proxies `/api` and `/ws` to it:
 
-This project was built with the help of AI-assisted coding tools.
+```bash
+pnpm --filter @typst-editor/web dev
+```
+
+Tests:
+
+```bash
+cargo test --manifest-path rust-server/Cargo.toml   # server unit tests
+pnpm --filter @typst-editor/web test                # web app
+pnpm --filter @typst-editor/parity test             # black-box suite against the built server
+bash templates/check.sh                             # compile every template (needs the typst CLI)
+```
+
+## How it fits together
+
+```
+ browser                                          server: one Rust binary
+┌──────────────────────────────────┐            ┌───────────────────────────────────┐
+│ React 19 + CodeMirror 6          │   /api     │ axum + tokio                      │
+│ Yjs doc per file ◀────────────────────────────▶ yrs (vendored, patched)           │
+│ typst.ts compiler (Wasm, worker) │  /ws/yjs   │ SQLite (rusqlite) + project files │
+│ canvas preview, jump + hover     │ binary v3  │ GitHub sync, history, shares      │
+└──────────────────────────────────┘            └───────────────────────────────────┘
+```
+
+- `apps/web` is the React client: CodeMirror 6 for editing, Yjs for the shared text, typst.ts for compiling and rendering, Zustand for state, Tailwind for styles.
+- `rust-server` is the axum server. It speaks collaboration protocol v3 (binary frames, incremental sends, state-vector sync) and puts a fence around every update: it estimates an update's cost before applying it, enforces size, memory and time budgets, and applies updates in a separate process it can kill. It carries patched copies of yrs and tungstenite under `rust-server/vendor/`.
+- `templates` is the template gallery's source, one folder per template.
+- `tests/parity` is the black-box suite that pins the server's HTTP and WebSocket behaviour.
+- `wasm` holds the scripts that fetch (or build) the pinned, attested Typst compiler.
+
+## Limits worth knowing
+
+- It's one server with one SQLite file. It scales up, not out.
+- You see other people's edits but not their cursors. Presence is the row of avatars in the toolbar.
+- Big documents hit a ceiling. The collaboration server refuses updates past its size and cost limits, with a notice, so one document can't stall everyone else.
+- Each account gets a disk quota: 1 GiB by default, with files, folders and edit history all counted, and up to 200 projects (templates don't count). A project's history is trimmed, oldest entries first, once it passes 64 MiB (5 MiB for guests). Writes that would grow an account stop while the disk has less than 256 MiB free. The knobs are `ACCOUNT_QUOTA_MB`, `ACCOUNT_MAX_PROJECTS`, `HISTORY_PROJECT_MAX_MB`, `HISTORY_GUEST_PROJECT_MAX_MB` and `MIN_FREE_DISK_MB`, and 0 switches each one off.
+- Guests get 20 projects, 5 MiB per file and 20 MiB per project. A guest idle for 30 days is deleted along with their projects.
+- Zip import takes up to 2,000 entries, 25 MiB per file and 100 MiB in total. Exports stop at 200 MiB.
+- The compiler can't see your system fonts. It has the typst.ts defaults (Libertinus Serif, New Computer Modern, New CM Math, DejaVu Sans Mono) plus Noto Sans.
+- There's no email, so there's no "forgot password" link either. The sign-in page tells people to ask the administrator.
+
+## Contributing
+
+Bug reports and ideas are welcome as issues. Since the code isn't open source, ask in an issue before you send a pull request.
+
+You'll see `D-123`-style numbers in commit messages and code comments. They point into the decision logs in [`docs/`](docs/) (for example [`docs/phase-r-decisions.md`](docs/phase-r-decisions.md)) and [`rust-server/docs/`](rust-server/docs/), which record why things are the way they are.
+
+## License
+
+typst-editor is proprietary and all rights are reserved; see [`LICENSE`](LICENSE). The source is public so you can read it, but running, hosting, copying or building on it needs written permission. If you'd like to use it, open an issue. The vendored crates and the bundled font keep their own open-source licenses, listed in the same file.
+
+## Thanks
+
+Built on [Typst](https://github.com/typst/typst), [typst.ts](https://github.com/Myriad-Dreamin/typst.ts), [Yjs](https://github.com/yjs/yjs), [y-crdt (yrs)](https://github.com/y-crdt/y-crdt), [CodeMirror](https://codemirror.net/), [axum](https://github.com/tokio-rs/axum) and [tungstenite](https://github.com/snapview/tungstenite-rs). Written with the help of AI coding tools.
+
+[^cli]: It does run the Typst CLI, but only to draw thumbnails for the template gallery.

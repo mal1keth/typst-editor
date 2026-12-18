@@ -16,7 +16,7 @@ use std::collections::{HashMap, VecDeque};
 use super::cost;
 use super::limits::Limits;
 use super::protocol::{CLAIMS_EVICTED, MALFORMED, NON_TEXT, OTHER_TAB, STRUCTURAL_LIMIT, TOO_MANY_CLIENTS};
-use super::scan::{reduce, scan_update_v1_capped, KnownDeletes, ScanError};
+use super::scan::{reduce, scan_update_v1_metered, KnownDeletes, ScanError};
 
 /// D-124: the scan cap's floor (structs or ranges); its records stay under about 5 MB.
 const SCAN_CAP_FLOOR: u64 = 65_536;
@@ -134,12 +134,27 @@ pub fn admit_timed(
     sid: &str,
     l: &Limits,
 ) -> (Verdict, std::time::Duration) {
+    admit_metered(txn, frame, sv, known, owners, sid, l, &mut |_| {})
+}
+
+/// [admit_timed], reporting the scan's own vector growth (bytes) to `meter` (D-215).
+#[allow(clippy::too_many_arguments)]
+pub fn admit_metered(
+    txn: &yrs::Transaction<'_>,
+    frame: &[u8],
+    sv: &HashMap<u64, u32>,
+    known: &KnownDeletes,
+    owners: &Owners,
+    sid: &str,
+    l: &Limits,
+    meter: &mut dyn FnMut(u64),
+) -> (Verdict, std::time::Duration) {
     let started = std::time::Instant::now();
     // D-108.3: the scan stops at twice the hard struct cap or twice the new-range cap. D-124: never
     // below SCAN_CAP_FLOOR, so a small configured ceiling is still enforced by the ceiling check
     // (a reset without a strike, D-074), not pre-empted by the scan.
     let cap = |n: u64| usize::try_from(n.saturating_mul(2).max(SCAN_CAP_FLOOR)).unwrap_or(usize::MAX);
-    let scanned = scan_update_v1_capped(frame, cap(l.hard_structs), cap(l.max_new_ranges));
+    let scanned = scan_update_v1_metered(frame, cap(l.hard_structs), cap(l.max_new_ranges), meter);
     let scan = started.elapsed();
     (admit_scanned(txn, scanned, frame, sv, known, owners, sid, l), scan)
 }

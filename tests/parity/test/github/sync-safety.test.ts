@@ -56,6 +56,13 @@ afterAll(async () => {
   await mock.close();
 });
 
+// D-437: push, pull and the preview share a per-user limiter (20 a minute), so each block runs as its own owner.
+async function freshOwner(): Promise<void> {
+  O = createUser(db, 'Owner' + ++seq);
+  db.prepare('UPDATE users SET github_access_token = ? WHERE id = ?').run(OWNER_TOKEN, O);
+  oCookie = await authCookie(O);
+}
+
 function diskFiles(dir: string): Record<string, string> {
   const out: Record<string, string> = {};
   const walk = (rel: string): void => {
@@ -113,6 +120,7 @@ function linked(
 }
 
 describe.skipIf(TARGET !== 'rust')('manual pull stages its download (D-410)', () => {
+  beforeAll(freshOwner);
   it('A1: a failed download leaves the project as it was', async () => {
     fake.addRepo('octo/a1');
     fake.commit('octo/a1', 'main', { 'main.typ': '= Remote\n', 'b.typ': 'b\n' });
@@ -234,6 +242,7 @@ describe.skipIf(TARGET !== 'rust')('manual pull stages its download (D-410)', ()
 });
 
 describe.skipIf(TARGET !== 'rust')('GET pull/preview (D-410)', () => {
+  beforeAll(freshOwner);
   it('B1: lists the unpushed files a pull would replace or remove', async () => {
     fake.addRepo('octo/b1');
     const c1 = fake.commit('octo/b1', 'main', { 'a.typ': 'a\n', 'b.typ': 'b\n' });
@@ -319,6 +328,7 @@ describe.skipIf(TARGET !== 'rust')('GET pull/preview (D-410)', () => {
 });
 
 describe.skipIf(TARGET !== 'rust')('auto-pull keeps local work (D-411)', () => {
+  beforeAll(freshOwner);
   it('C1, C2: a diverged auto-pull applies nothing (D-415.2)', async () => {
     fake.addRepo('octo/c');
     const c1 = fake.commit('octo/c', 'main', { 'a.typ': 'a\n', 'b.typ': 'b\n', 'd.typ': 'd\n' });
@@ -365,6 +375,7 @@ describe.skipIf(TARGET !== 'rust')('auto-pull keeps local work (D-411)', () => {
 });
 
 describe.skipIf(TARGET !== 'rust')('truncated trees are refused (D-415.4)', () => {
+  beforeAll(freshOwner);
   it('E1: manual pull and auto-pull write nothing', async () => {
     const repo = fake.addRepo('octo/e1');
     const c1 = fake.commit('octo/e1', 'main', { 'a.typ': 'a\n' });
@@ -387,6 +398,7 @@ describe.skipIf(TARGET !== 'rust')('truncated trees are refused (D-415.4)', () =
 });
 
 describe.skipIf(TARGET !== 'rust')('push to a new branch (D-412)', () => {
+  beforeAll(freshOwner);
   function diverged(repo: string): { c1: string; c2: string; P: string } {
     fake.addRepo(repo);
     const c1 = fake.commit(repo, 'main', { 'main.typ': 'a\n' });
@@ -505,5 +517,92 @@ describe.skipIf(TARGET !== 'rust')('push to a new branch (D-412)', () => {
     expect(res.status).toBe(200);
     expect(res.json()).toMatchObject({ ok: true, branch: 'typst-editor/z' });
     expect(fake.createdCommits.at(-1)!.parents).toEqual([head]);
+  });
+});
+
+describe.skipIf(TARGET !== 'rust')('re-linking resets the sync point; the sync limiter (D-437)', () => {
+  beforeAll(freshOwner);
+  const link = (p: string, json: unknown) =>
+    request(server, 'POST', `/api/github/projects/${p}/github/link`, { cookie: oCookie, json });
+
+  it('H1: re-linking to another branch nulls the sync sha, so auto-pull answers never-synced', async () => {
+    fake.addRepo('octo/h1');
+    const head = fake.commit('octo/h1', 'main', { 'main.typ': 'one\n' });
+    const P = linked(O, 'octo/h1', { 'main.typ': 'one\n' }, head);
+    const res = await link(P, { repoFullName: 'octo/h1', branch: 'other' });
+    expect(res.status).toBe(200);
+    expect(lastSync(P)).toBeNull();
+    const start = fake.log.length;
+    const auto = await autoPull(P);
+    expect(auto.json()).toEqual({ pulled: false, reason: 'never-synced' });
+    expect(fake.log.slice(start)).toEqual([]);
+  });
+
+  it('H2: re-linking to another repository nulls the sync sha too', async () => {
+    fake.addRepo('octo/h2');
+    fake.addRepo('octo/h2b');
+    const head = fake.commit('octo/h2', 'main', { 'main.typ': 'one\n' });
+    const P = linked(O, 'octo/h2', { 'main.typ': 'one\n' }, head);
+    expect((await link(P, { repoFullName: 'octo/h2b' })).status).toBe(200);
+    expect(lastSync(P)).toBeNull();
+  });
+
+  it('H3: re-linking to the same repository and branch keeps the sync sha', async () => {
+    fake.addRepo('octo/h3');
+    const head = fake.commit('octo/h3', 'main', { 'main.typ': 'one\n' });
+    const P = linked(O, 'octo/h3', { 'main.typ': 'one\n' }, head);
+    expect((await link(P, { repoFullName: 'octo/h3', branch: 'main' })).status).toBe(200);
+    expect(lastSync(P)).toBe(head);
+  });
+
+  it('H4: the preview answers 429 on the 21st call in a minute; push and pull share the limiter', async () => {
+    // GITHUB_SYNC_PER_MINUTE is 20 per user, shared by push, pull and the preview.
+    const F = createUser(db, 'Fresh');
+    db.prepare('UPDATE users SET github_access_token = ? WHERE id = ?').run(OWNER_TOKEN, F);
+    const fCookie = await authCookie(F);
+    fake.addRepo('octo/h4');
+    fake.commit('octo/h4', 'main', { 'main.typ': 'remote\n' });
+    const P = linked(F, 'octo/h4', { 'main.typ': 'local\n' });
+    for (let i = 0; i < 20; i++) {
+      expect((await preview(P, fCookie)).status).toBe(200);
+    }
+    const over = await preview(P, fCookie);
+    expect(over.status).toBe(429);
+    expect(over.json()).toEqual({ error: 'Too many GitHub requests. Try again shortly.' });
+    expect(Number(over.headers['retry-after'])).toBeGreaterThan(0);
+    const start = fake.log.length;
+    expect((await push(P, { commitMessage: 'm' }, fCookie)).status).toBe(429);
+    expect((await pull(P, undefined, fCookie)).status).toBe(429);
+    expect(fake.log.slice(start)).toEqual([]);
+  });
+
+  it('H5: requests the caller may not sync answer as before and spend nothing (D-437.3)', async () => {
+    const G = createUser(db, 'FreshG');
+    db.prepare('UPDATE users SET github_access_token = ? WHERE id = ?').run(OWNER_TOKEN, G);
+    const gCookie = await authCookie(G);
+    const X = createUser(db, 'OtherX');
+    fake.addRepo('octo/h5');
+    fake.commit('octo/h5', 'main', { 'main.typ': 'remote\n' });
+    const Q = linked(X, 'octo/h5', { 'main.typ': 'x\n' });
+    const R = linked(X, 'octo/h5', { 'main.typ': 'x\n' });
+    addCollaborator(db, R, G, 'read');
+    const U = createProject(server, db, G, { 'main.typ': 'u\n' }, { name: 'U' + ++seq });
+    const Mine = linked(G, 'octo/h5', { 'main.typ': 'local\n' });
+    const start = fake.log.length;
+    for (let i = 0; i < 25; i++) {
+      expect((await preview('no-such-project', gCookie)).status).toBe(404);
+      expect((await preview(Q, gCookie)).status).toBe(403);
+      expect((await preview(R, gCookie)).status).toBe(403);
+      expect((await preview(U, gCookie)).status).toBe(400);
+    }
+    expect((await pull(Q, undefined, gCookie)).status).toBe(403);
+    expect((await push(Q, { commitMessage: 'm' }, gCookie)).status).toBe(403);
+    expect((await pull(U, undefined, gCookie)).status).toBe(400);
+    expect((await push(U, { commitMessage: 'm' }, gCookie)).status).toBe(400);
+    expect(fake.log.slice(start)).toEqual([]);
+    for (let i = 0; i < 20; i++) {
+      expect((await preview(Mine, gCookie)).status).toBe(200);
+    }
+    expect((await preview(Mine, gCookie)).status).toBe(429);
   });
 });

@@ -819,6 +819,10 @@ mod rf03_actor;
 mod rf04_refusals;
 mod rf2_actor;
 mod rf2_recovery;
+// SWARM-PATCH(QF2): registers the leaf's new test module.
+mod qf2_quota;
+// SWARM-PATCH(WF1): registers the leaf's new test module.
+mod wf1_recovery;
 mod rf2_budget;
 // SWARM-PATCH(R3-B): registers the leaf's new test module.
 mod r3_save;
@@ -1113,3 +1117,5 @@ mod r6_saves;
 mod r7_restores;
 mod r9_v3_in;
 mod r10_v3_out;
+mod r11_scan_meter;
+mod r12_fair;

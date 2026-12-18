@@ -77,7 +77,7 @@ export const PreviewPanel = memo(function PreviewPanel({
   const textAtRef = useRef(textAt);
   textAtRef.current = textAt;
   const highlightRef = useRef<HoverHighlight | null>(null);
-  if (highlightRef.current === null) highlightRef.current = new HoverHighlight();
+  if (highlightRef.current === null) highlightRef.current = new HoverHighlight(PIXEL_PER_PT);
   const hoverRef = useRef<HoverController | null>(null);
   if (hoverRef.current === null) {
     hoverRef.current = createHoverController({

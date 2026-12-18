@@ -172,12 +172,15 @@ function genCommandRaw(): Cmd {
 }
 
 const VISIBLE = new Set(["Text", "SmartQuote", "Shorthand", "Escape", "MathText", "MathIdent", "RawTrimmed", "Link", "Ref"]);
+/** D-058(d): `bold(`, `italic(`, `underline(` in maths is formatting, not text (SWARM-PATCH(Q-04): oracle follows the new behaviour). */
+const isMathStyleCallee = (doc: string, l: { kind: string; from: number; to: number }): boolean =>
+  l.kind === "MathIdent" && /^(?:bold|italic|underline)$/.test(doc.slice(l.from, l.to)) && doc[l.to] === "(";
 function visibleText(doc: string): string {
   const root = parseTypst(doc);
   const comments = collectComments(root);
   let out = "";
   for (const l of leaves(root)) {
-    if (!VISIBLE.has(l.kind)) continue;
+    if (!VISIBLE.has(l.kind) || isMathStyleCallee(doc, l)) continue;
     if (comments.some((c) => c.from <= l.from && l.to <= c.to)) continue;
     out += doc.slice(l.from, l.to);
   }
@@ -190,7 +193,7 @@ function visibleMask(doc: string): boolean[] {
   const comments = collectComments(root);
   const mask: boolean[] = new Array<boolean>(doc.length).fill(false);
   for (const l of leaves(root)) {
-    if (!VISIBLE.has(l.kind)) continue;
+    if (!VISIBLE.has(l.kind) || isMathStyleCallee(doc, l)) continue;
     if (comments.some((c) => c.from <= l.from && l.to <= c.to)) continue;
     for (let i = l.from; i < l.to && i < doc.length; i++) mask[i] = true;
   }

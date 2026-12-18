@@ -7,10 +7,13 @@ use std::future::Future;
 use axum::http::{HeaderMap, StatusCode};
 use base64::Engine;
 use futures_util::stream::{StreamExt, TryStreamExt};
-use rusqlite::params;
+use rusqlite::{params, OptionalExtension};
 use serde_json::{json, Value};
 
-use super::github::{app_msg, PullExpect, client, not_connected, ref_sha, set_sync, str_of, tree_blobs, user_token, Repo};
+use super::github::{
+    app_msg, check_pull_quota, client, not_connected, ref_sha, set_sync, str_of, tree_blob_bytes, tree_blobs, user_token,
+    PullExpect, Repo,
+};
 use crate::error::AppError;
 use crate::github::push_line_endings::{is_text_path, match_remote_line_endings, PushFile};
 use crate::github::sync::{full_import, merge_pull, plan_push, unpushed_before_pull};
@@ -76,7 +79,12 @@ pub(super) async fn run_pull(
                 return Err(conflict("Your files changed since the preview", &head));
             }
         }
+        // D-444.6: reserve the quota under the guard, after the checks above and before anything is
+        // written; the reservation is held until the import has finished. A refusal writes nothing.
+        let tree = gh.get_tree(&r.owner, repo, &sha, "true").await?;
+        let reservation = check_pull_quota(&state, &project_id, &tree).await?;
         let imported = full_import(&state, &gh, &r.owner, repo, &sha, &project_id).await;
+        drop(reservation);
         // D-319: a pull that succeeded reloads the open documents (D-300); one that failed
         // half-way has them write their live text back, so open tabs never change.
         if imported.is_ok() {
@@ -170,6 +178,20 @@ async fn auto_pull_inner(
     // D-301: flush, import and reload under one guard (shared with the flush, D-095).
     let guard = std::sync::Arc::new(state.project_locks.lock(project_id).await);
     state.collab.flush_locked(&guard, project_id, None).await;
+    // D-446.3: merge_pull reserves from its merge plan; a full import (no earlier sync) reserves here.
+    let reservation = match &local {
+        Some(_) => None,
+        None => {
+            let tree = gh.get_tree(&r.owner, repo, &remote, "true").await.map_err(gm)?;
+            match check_pull_quota(state, project_id, &tree).await {
+                Ok(r) => Some(r),
+                Err(e) => {
+                    tracing::warn!(project_id, "auto-pull skipped by the quota: {}", app_msg(&e));
+                    return Err(app_msg(&e));
+                }
+            }
+        }
+    };
     let mut conflicts: Vec<String> = Vec::new();
     let imported = match &local {
         Some(old) => match merge_pull(state, gh, &r.owner, repo, old, &remote, project_id).await {
@@ -188,6 +210,7 @@ async fn auto_pull_inner(
     } else {
         state.collab.rewrite_locked(&guard, project_id, None).await;
     }
+    drop(reservation);
     let (file_count, changes) = imported.map_err(am)?;
     state.thumbnails.notify_project_changed(project_id);
     if !changes.is_empty() {
@@ -466,6 +489,10 @@ pub(super) async fn run_import(state: AppState, user_id: String, token: String, 
         let typ: Vec<String> = tree_blobs(&tree).into_iter().map(|(p, _)| p).filter(|p| p.ends_with(".typ")).collect();
         let main_file =
             if typ.is_empty() || typ.iter().any(|p| p == "main.typ") { "main.typ".to_string() } else { typ[0].clone() };
+        let reservation = match crate::quota::reserve(&state.db, &state.storage, &user_id, tree_blob_bytes(&tree)).await? {
+            Ok(r) => r,
+            Err(refusal) => return Err(refusal.into_error()),
+        };
         let project_id = nanoid::nanoid!();
         let project_name = if truthy(field(&body, "projectName")?) {
             opt_str(&body, "projectName")?.unwrap_or(repo).to_string()
@@ -474,19 +501,40 @@ pub(super) async fn run_import(state: AppState, user_id: String, token: String, 
         };
         let (pid, name, uid, mf, f, b) =
             (project_id.clone(), project_name.clone(), user_id, main_file.clone(), full, branch);
-        state
+        let max_projects = state.storage.quota().max_projects();
+        let refused = state
             .db
             .call(move |c| {
-                c.execute(
+                // D-444.9: the project count runs in the transaction that inserts the row.
+                let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+                if max_projects > 0 {
+                    let provider: Option<String> = tx
+                        .query_row("SELECT auth_provider FROM users WHERE id = ?1", [&uid], |r| r.get(0))
+                        .optional()?;
+                    let count: i64 = tx.query_row(
+                        "SELECT COUNT(*) FROM projects WHERE owner_id = ?1 AND is_template = 0",
+                        [&uid],
+                        |r| r.get(0),
+                    )?;
+                    if provider.as_deref() != Some("guest") && (count.max(0) as u64).saturating_add(1) > max_projects {
+                        return Ok(Some(crate::quota::Refusal::ProjectLimit { limit: max_projects }));
+                    }
+                }
+                tx.execute(
                     "INSERT INTO projects (id, name, owner_id, main_file, github_repo_full_name, github_branch) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
                     params![pid, name, uid, mf, f, b],
                 )?;
-                Ok(())
+                tx.commit()?;
+                Ok(None)
             })
             .await?;
+        if let Some(refusal) = refused {
+            return Err(refusal.into_error());
+        }
         let _guard = state.project_locks.lock(&project_id).await;
         // No history for the initial import: it is the baseline.
         let (file_count, _) = full_import(&state, &gh, &r.owner, repo, &sha, &project_id).await?;
+        drop(reservation);
         let (pid, sha2) = (project_id.clone(), sha);
         state
             .db

@@ -1937,6 +1937,136 @@ The write budget never charges put_file (HTTP autosaves), create_file or the Web
 HTTP saves would drain it in minutes. A parity row spends a guest's budget, then makes 200 small PUTs and a create, all of
 which succeed.
 
+## D-440: A per-account disk quota and a free-disk guard (Rust only)
+Decision: Rust only; no schema change (no migration; a per-account override table would be a later migration, version 3).
+1. What counts: the bytes on disk of every project the account owns (projects.owner_id), measured with Storage::project_dir_size (the same walk as the file list). The disk is the source of truth, not project_files.size_bytes: WebSocket saves never update it and Node-era rows may be stale (D-401.3). Recovery files, the write temp dir and the database are not counted.
+2. Limits: ACCOUNT_QUOTA_MB (default 1024; 0 = off) and MIN_FREE_DISK_MB (default 256; 0 = off), read in config.rs by D-022's integer rule. Guests are under the quota too; their per-project caps apply first.
+3. Module rust-server/src/quota.rs. The Quota handle (limits plus an in-memory usage cache per owner) rides on Storage (Storage::with_quota, Storage::quota; AppState::new sets it), so every writer that holds a Storage reaches it without new plumbing. API: check_owner_write(db, storage, owner_id, added, removed), check_project_write(db, storage, project_id, added, removed) (owner looked up; a missing project passes), check_save(db, storage, project_id, file_path, new_bytes) (removed = the file's current size); each returns Result<Option<Refusal>, AppError>, Refusal::{Quota{limit_bytes}, DiskFull}, Refusal::into_error().
+4. The check: a write that adds 'added' and removes 'removed' bytes in a project owned by O (a) always passes when added <= removed (the cached usage drops by the difference), even under the disk guard; (b) else is refused DiskFull when statvfs(DATA_DIR) available bytes < MIN_FREE + growth; (c) else uses O's cached usage if measured less than 60 s ago, otherwise walks; when usage + growth > limit and the figure is at least 2 s old it walks again; still over -> refused Quota; else passes and the cached usage grows by the growth. Unchecked changes (deletes, claims, template seeding, Node writes) are picked up by the next walk: the cache errs for at most 60 s, and a refusal always rests on a walk at most 2 s old, so freeing space unblocks writes within 2 s.
+5. Which writes check: HTTP PUT and POST file writes (added = the new content's bytes, removed = the replaced file's size), POST /api/projects (the starter document), template copy (the template directory's size; the copier is the owner), WebSocket saves (D-441), GitHub import and pull (D-442). Not checked: template seeding, claims (a claim may take an account over its quota; its next growing write is refused), recovery files, deletes.
+6. The client: HTTP Quota -> 413 {"error":"Storage limit reached: your documents can use up to <N> MB. Delete files or documents to free space.","code":"quota_exceeded"}; DiskFull -> 507 {"error":"The server is low on disk space, so nothing new can be saved right now. Try again later.","code":"disk_full"}; nothing is written. A WebSocket save over the quota is not written and every socket on the document closes 1009 with reason "Storage limit reached. Delete files or documents to free space."; DiskFull skips the save and keeps the document dirty. Web: no change: the editor already stops on a 1009 and shows its reason (EditorLayout's too-large notice); project creation and template copy show the server's message (ActionErrorNotice; a 507 shows the caller's fallback text); the GitHub panel and import dialog show the message. The file tree's create and the HTTP fallback save show no error for any failure today (pre-existing; for the file-tree session).
+Why: Followups 2: registered accounts have no disk quota and sign-up is unverified. Measuring the disk is what actually protects it and stays right whatever wrote the bytes (Node, WebSocket saves, GitHub); the per-owner cache keeps the walk off the hot path while refusals are always re-measured. Riding on Storage keeps the WebSocket change to a few lines in another session's code. The free-disk guard is one statvfs call per growing write.
+
+## D-441: The quota reaches WebSocket saves through two files in ws
+Decision: Exactly two files in rust-server/src/ws: (1) ws/persist.rs: PersistResult gains OverQuota; in run(), after the guest-cap step and before the write, crate::quota::check_save(&deps.db, &deps.storage, project, file, written.len()): Quota -> WARN and OverQuota; DiskFull -> ERROR and CapCheckFailed (skip, stays dirty); Err -> ERROR and save anyway (fail open: the quota protects the disk, not the text). (2) ws/doc/save.rs persist_done: an OverQuota arm like OverGuestCap (dirty = version != f.version, disk_behind = true) that closes every socket 1009 with crate::quota::QUOTA_CLOSE_REASON. No change to PersistDeps, CollabDeps, ws/mod.rs, protocol.rs or the client: the quota reaches the ws through Storage (D-440.3).
+Why: Routing the quota through the existing Storage handle avoids new plumbing through CollabDeps and the doc actor; reusing 1009 means the web client already stops and shows the notice.
+
+## D-442: GitHub import and pull check the quota once, before writing
+Decision: GitHub import and pull check the account quota (D-440) once, before writing anything: added = the sum of the git tree entries' 'size' for the blobs the operation will write (an entry without size counts 0), removed = the current on-disk size of the files it overwrites or deletes (a full import that replaces the directory: the project's current size, Storage::project_dir_size). Call crate::quota::check_project_write(&state.db, &state.storage, project_id, added, removed).await? (or check_owner_write with the importing user's id when the project row does not exist yet); on Some(r) write nothing and return Err(r.into_error()) (413 quota_exceeded or 507 disk_full; the GitHub panel and import dialog already show the message). An automatic pull that is refused logs WARN and skips that project until its next run. Stage C adds this call in rust-server/src/github/** and routes/github*.rs, after leaf E1 (quota.rs) is merged, and documents it in its own inventory rows.
+Amended by the root planner: Stage C comes before Stage E, so the call is not Stage C's: Stage E adds it in a leaf of its own after Stage C has landed (it then owns the GitHub files for that edit only).
+Why: Imports and pulls are the largest single writes; checking once up front with the tree sizes avoids half-written imports, and keeps the GitHub code in Stage C's hands.
+
+## D-443: Stage E scope and defaults (coordinating session, 2026-12-18; amends D-440 to D-442)
+Decision: Stage E comes before Stage D and is based on `main`. It covers, Rust only:
+1. Usage counts history. An account's usage is the bytes on disk of every project it owns (D-440.1) plus the bytes
+   of those projects' edit history: `SUM(length(CAST(COALESCE(unified_diff, '') AS BLOB)))` of `edit_history_files`
+   and `SUM(length(CAST(COALESCE(summary, '') AS BLOB)))` of `edit_history`, measured together with the disk walk and
+   cached with it (D-440.4).
+2. A per-project history budget. `history::record_edit`, the one function every caller uses to record history,
+   prunes inside its own transaction right after the insert: while the project's history bytes (as in 1) exceed
+   its budget, the oldest entry (by `created_at`, then `id`) is deleted with its files, never an entry of the newest
+   group. Budget: `HISTORY_PROJECT_MAX_MB` (default 64) for projects of registered accounts,
+   `HISTORY_GUEST_PROJECT_MAX_MB` (default 5) for guest-owned projects; 0 = no pruning. The budgets are process
+   settings set once at start-up, so no caller changes.
+3. The guest per-project cap (20 MB, D-434) counts the project's history bytes too.
+4. A project-count limit for registered accounts: `ACCOUNT_MAX_PROJECTS` (default 200, 0 = off), templates not
+   counted. Creating, copying a template, or importing past it answers 403 `{"error": "You have reached the limit
+   of <N> documents. Delete some to create more.", "code": "project_limit"}`. Guests keep their own cap of 20.
+5. Every write path checks under the project guard: file PUT and POST, project creation, template copy, GitHub
+   import and pull (D-442, in Stage E itself), and WebSocket saves (D-441). Upload, duplicate and zip import live in
+   the files session's PRs (#24, #25): they call `quota::check_project_write` or `quota::check_owner_write` and
+   `quota::check_project_count` under their guard once Stage E has landed.
+6. Defaults, all environment variables, 0 = off: `ACCOUNT_QUOTA_MB` 1024, `MIN_FREE_DISK_MB` 256,
+   `HISTORY_PROJECT_MAX_MB` 64, `HISTORY_GUEST_PROJECT_MAX_MB` 5, `ACCOUNT_MAX_PROJECTS` 200. They are listed in
+   `rust-server/docs/ws-limits.md` and `docs/phase-r-cutover.md`, and passed through by `docker-compose.yml` when set.
+Why: the security reviews of PRs #24 and #25: history grew about twice the bytes written and was never pruned, and
+zip import created large projects with no byte or count limit for registered users. The owner delegated these
+defaults to the coordinating session.
+Applies to: E1 to E5, XE.
+
+## D-444: Stage E review fixes (cold read): history is bounded per entry, writes pay for their history, entries cost blocks
+Decision (amends D-440, D-441, D-443):
+1. Pruning protects the entry just recorded, not the newest group (frequent saves keep one group open for hours, so a
+   protected group was unbounded): `record_edit` prunes the project's oldest entries, ordered by `created_at` then
+   `rowid`, until its history is within budget or only the new entry is left.
+2. A project's history byte count is cached in memory by the history module (computed once per project per process,
+   then kept exact by `record_edit` and the prune); the quota sums it for an owner. No per-save scan of the history.
+   A Rust restart (also after a Node rollback) recomputes it.
+3. A delete recorded in history keeps the old text only when it is at most 256 KiB and holds no U+FFFD (lossy
+   binary); otherwise the entry has no diff, so deleting a large or binary file frees its space.
+4. A write's growth includes its history: the quota and guest checks count `added` twice for text writes (the file and
+   the history entry that records it), so no text write passes unmeasured unless it shrinks the files by at least
+   its own size. Imports and pulls count the tree's text blobs twice the same way.
+5. Every file and directory counts at least 4 KiB in usage and in growth (one filesystem block), so empty files and
+   folders cost space. Project file paths are limited to 32 segments and 1024 bytes (400 "Path too long"). The
+   free-disk guard also refuses growth while free inodes are below 20,000.
+6. The usage walk skips entries that vanish while it runs (never counts a project as 0 because of a concurrent
+   delete). Checks for one account are serialised (one async mutex per account around measure, compare and grow), a
+   walk keeps the growth recorded after it started, and long writes (GitHub import and pull) hold a reservation for
+   their whole length: `quota::reserve(owner, bytes) -> Reservation` (released on drop); usage = measured +
+   reservations.
+7. WebSocket saves are not refused by the free-disk guard (the reserve exists so saves can land); they stay under the
+   account quota and its 1009 close. No save is skipped silently.
+8. A guest claim that would take the account past `ACCOUNT_MAX_PROJECTS` or its quota moves nothing: the guest
+   account and its documents stay as they are (they expire like any guest's), and a WARN is logged.
+9. The project-count check runs in the same IMMEDIATE transaction as the project's INSERT (create, template copy,
+   GitHub import).
+10. The quota message says what frees space: "Storage limit reached: your documents and their edit history can use up
+   to <N> MB. Delete documents you no longer need to free space."
+Why: the cold read of Stage E found that one account could still grow far past its quota (unbounded history in one
+group, about 16 × the quota through unmeasured history, folders and inodes, racing checks, claims), that saves could
+be dropped while the disk was low, and that deleting files did not free space.
+Applies to: EF1 to EF5.
+
+## D-445: One history row is bounded (cloud review: WebSocket saves turned tiny edits into 16 MiB rows)
+Decision (amends D-444.3):
+1. Any single file's unified diff longer than 256 KiB (262144 bytes) is not stored: the file row keeps `unified_diff`
+   NULL, and the entry's summary ends with ` (large change, <N> KiB not kept)`. This covers the diff fallback that
+   stores the whole middle of a file when `create_patch` times out (`history/diff.rs`), whole-file creates and
+   deletes, and every caller of `history::record_edit` (HTTP writes, WebSocket saves, GitHub pulls, restores). The
+   delete rule of D-444.3 (no diff past 256 KiB or with U+FFFD) is this rule plus the U+FFFD test.
+2. WebSocket-save history is recorded through `record_edit` like every other caller, so the per-project budget
+   (D-443.2, D-444.1) and the account quota (D-443.1, D-444.4) apply to it. Recording history never fails a save: a
+   history error is logged and the entry is skipped.
+3. Not in this stage: the write-budget map of D-322 refuses new writers for 60 s once it holds `RATE_LIMIT_MAX_KEYS`
+   (10,000) keys; a shared overflow bucket would avoid that. Left to the files session.
+Why: a scattered 1-character edit on an 8 MiB document made `create_patch` time out and store about 16 MiB per save,
+every 5-7 s per open document; pruning bounds the total, but not one row.
+Applies to: EF1b.
+
+## D-446: Stage E second review (cold read): walks fail closed, moves are checked, the cache cannot miss landing writes
+Decision (amends D-444, D-445):
+1. A usage walk that fails on a project for any reason other than a vanished entry fails closed: growing writes of
+   that account are refused (the quota refusal) and the error is logged at ERROR; nothing is cached.
+2. `POST /api/projects/{id}/move` applies the path limit (32 segments, 1024 bytes) to the destination and, for a
+   folder, to every moved descendant's new path, and checks the account quota for the folders it creates (BLOCK each,
+   with the inode guard). A move is otherwise not growth.
+3. Auto-pull reserves from its merge plan: the cost is `write_cost` of each blob it will write and the removed bytes
+   are those of the local files it replaces or deletes; the reservation is taken inside `merge_pull` after the plan
+   and held until it has applied. The manual pull keeps tree-minus-project (it replaces everything).
+4. The cache never misses a landing write. Every passing short write is also recorded as a pending entry for 30 s
+   (`LAND_WITHIN`), counted in usage until it expires. A cached figure is used only if its walk began at or after
+   every expiry and every reservation release recorded since (`invalid_before`). Bytes released while a check's own
+   walk runs are added to that walk's figure.
+5. A text write's history estimate is `min(old_len + new_len, 262144)` (a diff holds at most both texts, and D-445
+   drops one past 256 KiB): `write_cost(path, new_len, old_len, is_new_entry, new_dirs)`.
+6. History bytes per entry are `256 + summary + Σ (file_path + unified_diff)` bytes (row overhead counted, so empty
+   and dropped-diff entries are pruned too). The prune deletes oldest entries in batches of 64 until the project is
+   under 90 % of its budget, never the entry just recorded, without reading the whole history. A cache fill that
+   raced a `record_edit` is discarded (a per-project generation bumped by every insert and prune).
+7. Guest claims into one account run one at a time under that account's quota lock, and the move transaction counts
+   the account's projects again.
+8. The free-disk guard judges a write by its file growth (new bytes minus replaced bytes, plus blocks for new entries),
+   not by its history estimate; the account quota uses the full cost. A shrinking edit is not refused on a low disk
+   because of the few hundred bytes of history it records (history rows are bounded per row and per project).
+9. `LAND_WITHIN` is the setting `QUOTA_LAND_WITHIN_MS` (default 30000, minimum 100), so tests can shorten it; it is
+   listed with the other quota settings.
+Why: the second cold read found unbounded growth through a walk forced to fail (paths past PATH_MAX via moves),
+unchecked moves creating folder chains, an auto-pull estimate hiding local-only files, a cache race losing a released
+import, concurrent claims, refusals of normal saves near the limit, full history scans on every save, and history rows
+counted as nothing.
+Applies to: G1 to G6.
+
 ## D-323: An export holds its slot until the body is sent; imports are charged
 From the security review of the Stage C pull request.
 - **Export.** The export slot was released before streaming, so exports that were never read kept their unlinked temp
@@ -2000,6 +2130,62 @@ about five times a minute.
   (absorbed bytes / 32 KiB/s) seconds. The parity rows use a 2 MiB/s floor for this reason (`EXPORT_TEST_LIMITS`, which
   gains `grace_ms`, `moving_floor` and `large_bytes`).
 
+## D-447: Review of PR #34: checks never lower usage; a refused save never loses text
+Decision (amends D-440.4, D-441, D-446):
+1. A quota check never lowers the cached usage. A write with `added <= removed` passes without touching the cache;
+   the shrink is seen by the next walk. (Lowering inside the check, before the write, let a write refused afterwards
+   by the write budget, the guest cap or a failed save lower the figure again and again: a quota bypass.)
+2. A WebSocket save refused by the quota (`OverQuota`) keeps the document dirty and is handled like a failed write
+   (`WriteFailed`): the existing retry and backoff, and on unload or shutdown the existing recovery file. Its sockets
+   still close 1009 with the quota reason. A refused final save after the last socket left is never dropped.
+   Recovery files are not counted in usage (D-440.1); that is a known limit (one file per document, operator-visible).
+3. Owner state (`invalid_before`, `released_total`, pendings) and the owner's cached usage are evicted together.
+4. Upload and duplicate apply the path limit of D-444.5 (32 segments, 1024 bytes) to their destination.
+5. The history byte cache forgets a project when the project is deleted (the delete route and guest cleanup).
+6. A `statvfs` failure lets the free-disk and inode guard pass (fail open) with an ERROR log: refusing every write on
+   a platform or mount that cannot report free space would be an outage; the account quota still applies.
+7. Known limits, recorded: template copy prices the copy by raw file sizes, not blocks; one history entry larger
+   than a project's budget (for example a pull touching hundreds of large text files) prunes all of that project's
+   earlier history, by design (the entry just recorded is never pruned, D-446.6).
+8. A final save that fails to write (`WriteFailed`) while the document unloads (GC or shutdown) writes a recovery
+   file through the same path as 2 (pre-existing gap: only a guard timeout wrote one, so that text was lost).
+   `write_recovery`'s WARN names the real cause: the guard timeout, a save refused by the quota, or a failed write.
+Why: the cloud review of PR #34 (53247f9); 8 is the matching pre-existing gap found while fixing 2.
+Applies to: QF1, QF2, WF1.
+
+## D-448: Recovery files are bounded per owner (cloud re-check of PR #34)
+Decision (amends D-447.2 and D-447.8):
+1. Before a recovery file is written for a final save that the quota refused or that failed to write (the two unload
+   paths of D-447), the server admits it: the owner's recovery bytes (every recovery file of every project the owner
+   owns, under `DATA_DIR/recovery`) plus the new file must stay within `RECOVERY_OWNER_MAX_MB` (default 64, 0 =
+   no cap), and the write must pass the free-disk and inode guard (on the file's size).
+2. A new file larger than the cap on its own is skipped at once and nothing is deleted. When over the cap, that
+   owner's oldest recovery files of the SAME project and path are deleted first (the new file
+   holds that document's latest text). If still over, or the disk guard refuses, the file is not written and an
+   ERROR names the project, the path and the reason. Recovery files of other paths are never evicted.
+3. The guard-timeout recovery path (D-076) is unchanged: it is not a quota or write-failure path.
+4. A failed `statvfs` (D-447.6) is logged at ERROR at most once a minute.
+5. Known limits, recorded: a client that disconnects in the middle of an import can leave up to its write-budget's
+   worth past the quota; empty-directory entries created as side effects are not priced individually.
+Why: the cloud re-check of PR #34 showed that an account at its quota could make every unload of its large documents
+write the whole text again as a new recovery file, outside the quota and the disk guard, until the disk filled.
+Applies to: RQ1.
+Amended (cloud final re-check of PR #34): recovery files written at runtime are not added to the RecoveryIndex
+(`write_recovery` does not register them), so a newer recovery file of a path holds only its own session's edits on top
+of the live text, never an older file's. Deleting the older file to make room (item 2) lost real unsaved edits: with
+per-cycle markers, only the newest marker survived each cycle.
+6. Replaces the eviction of item 2: the server never deletes an existing recovery file to make room. A new file that
+   is larger than the cap on its own, that would take the owner past the cap, or that the disk guard refuses is not
+   written; the existing files stay. The ERROR names the project, the path, the reason and the cause of the final
+   save, and says that the edits since the last save are not kept on the server (a client closed with 1009 still has
+   them in its tab).
+7. Known limits, recorded: runtime recovery files are offered (D-202) only after the next start's scan, since they
+   are not registered in the RecoveryIndex (registering them is out of scope); a collaborator's refused final save
+   counts against the owner's cap (its file sits under the owner's project); an admission that fails to decide (a
+   database or task error) writes the file without the cap; the admission lock is one per process and spans the
+   write, so at shutdown the recovery fsyncs of all documents run one after another.
+Applies to: RV1.
+
 ## D-229: The Node server is retired
 Cut-over step 7 (`docs/phase-r-cutover.md`), done once production ran Rust and protocol v3 was merged. Removed:
 `apps/server` (the Node server's code, tests and package), the root `Dockerfile` and `docker-entrypoint.sh` (the Node
@@ -2011,3 +2197,219 @@ fixtures to `rust-server/tests/fixtures/templates/`. Compose builds `rust-server
 (`/app/apps/server/data`, `WORKDIR /app/apps/server`) and the production volume are unchanged. A rollback is now to a
 previous Rust image tag, no longer to Node. D-401's additive-only schema rule existed for the Node rollback; relaxing it
 is now the owner's call (until then it still applies).
+
+## D-430: The shared project route blanks the owner's id and GitHub fields (bug 6)
+Decision: GET /api/shared/{token}/project answers the same body as before with ownerId, githubRepoFullName, githubBranch and githubLastSyncSha set to null, exactly as GET /api/templates/{slug}/project does (routes/templates.rs). The key set is unchanged and permission stays the link's. The owner and collaborators still see the real values on GET /api/projects/{id}; the web's shared view uses none of them (the toolbar hides GitHub for shared views). Node returns the owner's id and GitHub link to anyone holding the link (followups bug 6); the parity row in share/share-access.test.ts is target-aware.
+Why: The link grants access to the document, not to the owner's account id or private repository name; the public template routes already blank the same four fields, so one rule covers both anonymous reads.
+
+## D-431: CORS_ORIGIN is normalised once at start (bug 7)
+Decision: config.rs normalises CORS_ORIGIN once at start (normalize_origin): trim whitespace, then trailing '/' characters; empty -> the default http://localhost:5173; '*' stays '*'; a value that parses as an http or https URL with no path beyond '/', no query, fragment or user info becomes the URL's ASCII origin (scheme and host lower-cased, default port dropped: 'https://App.Example:443/' -> 'https://app.example'); anything else is kept as trimmed and logged at WARN as not an origin. Both users of the value, the CORS middleware and the same-origin check, read the normalised value and do not change. Node compares the raw value, so 'https://app.example/' never matches; the parity rows in security/cors.test.ts are target-aware.
+Why: Browsers send Origin as scheme://host[:port] with no slash, lower case and no default port; normalising at load fixes every comparison at once and keeps the hot path a string compare.
+
+## D-432: A file write with non-string content is a 400 (bug 8)
+Decision: PUT /api/projects/{id}/files/{path} answers 400 {"error":"Content must be a string"} for any content that is not a JSON string (absent, null, number, boolean, array, object) and writes nothing. POST /api/projects/{id}/files answers the same 400 for a truthy non-string content (non-zero number, true, array, object), checked before anything is created, directories included; falsy values (absent, null, 0, false, "") keep Node's meaning, an empty file. Same for every caller, guest or not. Node throws a TypeError (500); the rows in projects/write-checks.test.ts are target-aware. This amends D-031's 'Rust copies 500s for wrong-typed fields' for content on these two routes only. The edit in routes/projects.rs is limited to the three error sites (content_or_empty, the guest byte count, the PUT let-else) and their comments.
+Why: A wrong-typed field is a client error; a 500 hides it in the logs as a server fault. Keeping falsy values as an empty file avoids changing any request that works today.
+
+## D-433: Template seeding: stat the root, each entry fails alone, months 01-12
+Decision: Rust's templates/seed.rs (1) checks TEMPLATES_DIR with stat (fs::metadata), so a symlinked or bind-mounted directory is used; entries inside stay lstat'ed (a symlinked template directory or file is still skipped); (2) lets each entry fail alone: an error on one entry (its lstat, the slug lookup, the manifest, the copy) is logged at WARN as 'Templates: skipping <slug>: <message>' and reported in invalid, and the rest are still seeded; an unreadable read_dir entry is logged and skipped; a root that cannot be listed is still an error the caller logs (the server starts without templates); (3) requires 'updated' to be YYYY-MM with a month 01-12. Node reports a symlinked root as not found, stops at the first entry error and accepts months 00-99; the rows in templates/seed.test.ts are target-aware. Bug 4 (deleted templates re-seeded) is left to the owner.
+Why: Followups 2b: production may bind-mount the templates, one broken template must not hide the others, and month 13 is not a date.
+
+## D-434: Guest storage caps are keyed on the project's owner on every path
+Decision: On the project's owner, on every write path. HTTP PUT and POST file writes apply the guest caps (5 MB per file, 20 MB per project) when the project's owner is a guest account (new guests::project_owner_is_guest), not when the requester is a guest. The WebSocket save already keys on the owner (ws/persist.rs over_guest_caps, owner re-checked on a cap hit) and does not change. The guest project-count cap (20) stays on the creating user, who is the new project's owner. Node keys HTTP on the requester; the rows in projects/write-checks.test.ts (a guest collaborator on a real user's project; a real collaborator on a guest's project) are target-aware. The edit in routes/projects.rs is two lines (put_file and create_file 'if s.is_guest {') plus the import.
+Why: The caps limit what a guest account stores, and the bytes land in the owner's project. A WebSocket save is one snapshot of edits from every connected writer, so it has no single requester to key on; the owner is the only key both paths can share, and the account quota (D-440) uses it too. No normal flow changes: guests can neither join nor mint share links, so the two keys differ only through a collaborator row.
+
+## D-435: Stage D and E parity: target-aware rows and inventory entries
+Decision: Each Stage D fix keeps Node's behaviour in a target-aware row (if TARGET === "node" keeps Node's expectation exactly; the Rust branch has a comment citing the decision): share/share-access.test.ts (D-430), security/cors.test.ts (D-431), projects/write-checks.test.ts (D-432, D-434), templates/seed.test.ts (D-433). The quota rows are Rust only (describe.skipIf(TARGET !== "rust") with the servers started inside it): projects/quota.test.ts and ws/quota-save.test.ts. docs/phase-r-parity-inventory.md gets one row per difference (Status done; Notes 'Intentional difference' or 'Rust-only improvement' and the test file; the Counts line is not edited); docs/phase-r-cutover.md lists the five differences under 'Known differences on purpose' and the two variables under 'Operator environment'; rust-server/docs/ws-limits.md's variable table and docker-compose.yml get ACCOUNT_QUOTA_MB and MIN_FREE_DISK_MB (compose passes the names through only when set on the host).
+Why: Same convention as D-406, so the parity suite stays green on both targets and every difference is findable.
+
+## D-436: A newly seeded template's thumbnail renders once (from PR #28's CI)
+Decision: `thumbnails/startup.test.ts` "seeding renders new templates' thumbnails" saw the Typst CLI run twice for one
+newly seeded template on Rust. Leaf D5 finds which is true and does exactly one of: (a) the seed renders the thumbnail
+and the project-changed notification it also sends renders it again (or two notifications within the debounce both
+render): then seeding a template causes exactly one render (the seed's notification is the only trigger, or the
+watcher coalesces a pending render for the same project); (b) the second render is legitimate (another template, or
+a re-render after a later write the row itself makes): then the row counts renders per template id and asserts the
+new template rendered once. The leaf's report states which, with the evidence.
+Why: wasted CLI work at start-up, or a flaky row on CI.
+Applies to: D5.
+
+## D-437: Re-linking resets the sync point; the pull preview is rate-limited (review of PR #29)
+Decision: (1) the GitHub link route (`routes/github.rs`), when it changes the repository or the branch of a project,
+sets `github_last_sync_sha` to NULL in the same update, so the next auto-pull answers never-synced (D-411.4) instead of
+merging against the old branch's tree; linking to the same repository and branch keeps it. (2) push, pull and `GET .../github/pull/preview` share a new per-user limiter, `github_sync_limit` in
+`security/rate_limit.rs` (built like `share_mint_limit`): 20 a minute and 300 an hour per user
+(`GITHUB_SYNC_PER_MINUTE`, `GITHUB_SYNC_PER_HOUR` constants), answering 429 `{"error":"Too many GitHub requests. Try
+again shortly."}` with Retry-After. Auto-pull is not limited: it runs once per project open and answers early when there
+is nothing to do. (Amended: no push/pull limiter existed to share. The owner chose to keep this limiter, 2026-12-18.)
+Why: re-linking to another branch or fork that has the old sha made auto-pull follow the new branch for locally
+unchanged files, deletions included; the preview hashes every local file and reads two trees per call.
+Applies to: D6.
+Amended (cloud review of PR #38): (3) the limiter is charged only once the caller's write access to the project is
+established and the project is linked, right before the work that it guards. A request for a project that does not
+exist (404), that the caller cannot write (403), or that is not linked (400) answers as before and spends nothing.
+Before, any project id spent the caller's bucket, and since the preview is a GET and the session cookie is SameSite=Lax,
+a hostile page could open it 300 times by top-level navigation and lock the caller out of push and pull for an hour.
+Applies to: DL1.
+
+## D-127 (amendment, D19): the read buffer shrinks only past twice a read and with little left
+Review of the upstream PR (snapview/tungstenite-rs#588) found two costs in the first condition. A large pre-read part
+holding many small frames replaced the buffer on every frame and copied the rest each time (4 MiB of 1 KiB frames: 794 ms
+against 0.19 ms). And a saturated small-frame stream took the branch about once per ~132 KiB, because `bytes` doubles a
+full buffer past 64 KiB. The buffer is now replaced only when its capacity before the split exceeds
+max(2 x read size, 64 KiB) and the leftover is under one read. A large frame's leftover is under one read, so the
+large-frame behaviour and the R7-TB memory numbers hold. A vendor test counts replacements for the many-small-frames case.
+
+## D-214: Frames in flight are charged 8 x in the ledger, and the process in-flight cap follows the budget (D-117 status)
+D-117's three items are all in the code (the earlier docs said otherwise). (1) A frame holding its in-flight permits is
+charged `inflight_ledger_weight` (8, `YJS_INFLIGHT_LEDGER_WEIGHT`) x its length in the memory ledger
+(`MemoryLedger::charge_weighted`); the charge rides in the frame's permit and leaves when the actor has dispatched the
+frame. While a frame waits for permits its bytes count 1 x (D-089). (2) The process in-flight cap is
+min(`YJS_PROCESS_INFLIGHT_BYTES` 256 MiB, memory budget / (2 x weight)): 96 MiB at the default 1536 MiB budget (D-126).
+The socket cap stays 16 MiB and the document cap 32 MiB. (3) D-089 holds: only document estimates can refuse growth;
+in-flight charges count toward the total, relief and the allocator trim. Tests: `ws/route/tests/r5_inflight.rs`.
+
+## D-215: The scan's own vectors are counted in the ledger while a frame is scanned
+The walk's vectors (the struct records, spans, sections, delete set and the ends map) report each capacity growth to a
+callback; the actor adds it to a scan charge that is dropped when admission returns. It counts like in-flight bytes
+(total, over-budget, relief, the trim) and never refuses growth (D-089). The in-flight weight stays 8: honest v2 frames
+are then over-counted by about 2-4 x their text, which is conservative. Closes the D-108.3/D-109 gap.
+
+## D-216: A v3 binary frame is charged a multiple of its length
+A v3 frame of 4-byte structs holds 2M structs in 8 MiB, under the scan cap, and expands to about 22 x the frame in
+scan records, against the 8 x in-flight charge; v2 JSON needs at least 10 characters per such struct. So a binary frame
+takes in-flight permits and ledger charge for its length x `YJS_BINARY_FRAME_FACTOR` (x the in-flight weight), which
+bounds the structs in flight alike for both protocols. Text frames and the 1009 size check use the real length. Honest
+v3 keystrokes are below the 512-byte permit floor (no change); multi-MB v3 restores wait longer under load and are never
+refused (the charge is clamped to each cap). The factor's value is D-222.
+
+## D-217: The document actor serves frames fairly across identities
+Frames go to a FIFO per shed key (`budget::shed_key`, the key shedding and document caps use), served round robin, one
+frame per turn; a socket's frames keep their order (a socket has one key). Control commands stop the pull and the
+actor's own commands (timers, persist and recovery completions) run first. Barriers (Flush, LiveText, Discard,
+Shutdown, Evict) first run every frame queued before them, so their meaning is unchanged; Detach first runs that
+socket's queued frames; Attach runs at once. Ending the actor answers a pending control and drops queued frames. A key
+with many tabs shares one turn. `fair_mailbox=0` (a test hook) gives FIFO for A/B rows. Gain: an honest keystroke waits
+one frame per active key, not the whole queue.
+
+## D-218: Apply slots are granted fairly across identities
+Each apply slot was a FIFO mutex, so an identity with N documents on a slot got N turns per round. `FairLock`
+(`ws/pool/fairlock.rs`) queues waiters per shed key, serves keys round robin and FIFO within a key, and is
+cancellation-safe (a waiter dropped after its grant passes the lock on). Loads, drops, kills, shutdown and jobs with no
+identity use the key "". `fair_slots=0` keeps FIFO for A/B rows.
+
+## D-219: Small frames have their own in-flight lane
+In-flight semaphores are FIFO, so a keystroke could wait behind queued 8 MiB acquires (N4). Frames of at most
+`small_frame_bytes` (64 KiB) take their document and process permits from small-lane semaphores carved out of the caps
+(small = cap / 8, main = cap - small, so the totals are unchanged: process 84 + 12 MiB, document 28 + 4 MiB at the
+defaults). The socket semaphores and the 1,024-frame cap stay shared, so a socket's frames keep their order, and the
+ledger charge is unchanged. Residual: many tiny frames can fill the small lane, and each still needs a frame permit and
+pays at least 20 us of budget. `small_frame_bytes=0` disables the lane for A/B rows.
+
+## D-220: Lag shedding, off by default
+The process bucket refills cores x 700 ms/s of charged wall time; when the configured cores exceed what the process
+really gets (cores 4 under the 1.6 CPU-s/s clamp, or a shared VPS), it does not go into debt before the box saturates
+(D-128's first refusal at 30.1 s). A probe thread sleeps 20 ms in a loop and records how late it wakes; the median over
+the last second goes to the budgets. When it stays at or above `YJS_SHED_LAG_MS` for 2 s, the process counts as
+overloaded, but only for keys with expensive spend in the window (D-119.2's set); a cheap-only key is never shed for lag.
+`YJS_SHED_LAG_MS` defaults to 0 (off); turning it on in production is the owner's call after the 2-core VPS
+re-measurement (D-223). Failure modes: load from other services on a shared host sheds our heaviest expensive sender
+(1013 "slow down", which the web client's W-1 does not count, D-133); Linux may show little lag, and then it never fires.
+
+## D-221: The allocator trim is configurable, and the apply processes trim too
+`YJS_TRIM_RELEASE_BYTES` (64 MiB) already set the main process's threshold. `YJS_TRIM_CHECK_MS` (10,000; an integer of
+at least 1) sets the main process's check interval, and `YJS_TRIM_RELEASE_BYTES` is passed to the apply processes
+(amends D-129.3's "MALLOC_ARENA_MAX only"), parsed there by the same rule. The 1 s minimum gap between trims stays a
+constant. Linux only, as before.
+
+## D-222: Binary frames are charged 4 x; the D-068.4 follow-ups are closed
+Binary factor. D2 (`rust-server/tests/frame_memory.rs`) measured parse plus admission peaks with a counting allocator:
+v2 keystroke 5.19 x, v2 install 6.09 x (D-117's 8 x holds for honest v2), v3 adversarial (8 MB of 4-byte structs)
+28.07 x, v2 adversarial 16.38 x. So `YJS_BINARY_FRAME_FACTOR` defaults to 4: a binary frame is charged 4 x 8 = 32 x its
+length (at least 28 x) in the in-flight permits, the waiting note and the ledger. With the 96 MiB process in-flight cap
+about one adversarial 8 MB binary frame is admitted at a time, while honest keystrokes use the small-frame lane (D-219).
+v2 adversarial frames' scan memory is covered by D-215.
+D-068.4 follow-ups, all closed (docs only). (a) A cheaper v2 parse: no; v2 is a one-release legacy path, D-068.3's
+reduced charge already shields v2 tabs, and v3 frames have no JSON. (b) Warming KnownDeletes at load: nothing to warm; a
+document is loaded from its text on disk (no delete set) and the server never edits text after load, so KnownDeletes
+always equals the deletes applied since load. (c) Batching yrs block-list inserts: no; the chunked block list made an
+insert O(1,024) and v3 frames are incremental; only pastes and restores insert many blocks, and those are inside the
+limits as measured.
+
+## D-223: Stage D is re-measured with v3 typists
+Honest typists in the latency rows are v3 (what the web client sends); one v2-typist run stays as the comparison with
+D-128's 587 ms. Attackers and flooders stay v2 JSON (costlier per byte, so the stronger attack), and `attack.test.ts`
+gains a pass of the same shapes with a v3 attacker. The parity suite's raw v3 client lives in `tests/parity/src/ws3.ts`.
+The lag probe (D-220) is measured at cores 4 with `YJS_SHED_LAG_MS=25`. Unchanged, with reasons: `large_frame_ms` 25 (the
+prediction does not depend on the wire; the PERF-1 rows recheck it), `YJS_V2_CHARGE` (v2 only, goes with v2),
+`bytes_per_struct` (to be re-measured on Linux, D-128.2) and the in-flight weight 8 (D-222). Bounds are never widened:
+if v3 still misses 400 ms, D-128 stays a known limit.
+
+## D-227: Tombstones store path hashes; the rewrite runs off the runtime thread and outside the lock
+Amends D-225. Tombstone entries are keyed by (project, SHA-256 of the canonical path), so a long path costs a fixed size
+in the map and in each file line; `covers(project, path)` hashes the path and each of its ancestor folders. The file
+format gains a version marker; an old file (path lines) still loads, hashing each path. The compaction rewrite takes a
+snapshot of the map under the lock, releases it, and writes, fsyncs and renames on a blocking thread, with at most one
+rewrite in flight; recording and checking never wait for the disk. Unit tests: a 3,000-character path costs what a short
+one does, ancestors are covered by hash, an old file loads, a rewrite in progress does not block a check, and at most
+one rewrite runs at a time.
+Why: PR #28's re-review found that a rewrite of up to ~37 MB with long paths ran on the runtime thread while holding the
+mutex every WebSocket open takes.
+
+## D-228: A resume whose state vector is clearly behind skips the diff encode
+Amends D-226. Before encoding a private diff, the server computes a lower bound on its size: the sum over the
+document's clients of the clock units the state vector lacks (clients absent from it count from 0). Each missing unit
+adds at least one byte to the diff, so when the bound exceeds `DIFF_SYNC_MAX_BYTES` the socket gets the shared full sync
+at once, with no encode. Otherwise the diff is encoded and its size checked as D-226 says. Unit tests: `sv=AA` on a
+document over 32 KiB never encodes a diff and gets `full:true`; a small gap still gets `full:false`.
+Why: PR #30's final review found that `sv=AA` on a large document cost a full uncached encode on every connect.
+
+## D-230: The attack rows test their claim whatever the runner's speed
+Test only; `attack.test.ts` keeps real budgets (D-224). (1) "accumulated siblings 100 x 200": the claim is that the
+attack is stopped and the other tabs keep their text. On a slow runner the costly-change budget can refuse before the
+estimator does, so the sender's close may be 1013 with the document reset, "too costly" or "slow down"; the row accepts
+any of those (and logs which) and keeps every check that other tabs keep their text. The estimator's integration-steps
+refusal stays pinned by `validation.test.ts` and the `cost.rs` unit tests. (2) "the honest typist on another document":
+the 2,200 ms bound is multiplied by a slowdown factor measured before the attack from a fixed CPU-bound workload in the
+test process (the median of 5 runs against its value on the M1 release reference), clamped to [1, 4]. It is never
+derived from the attack, and on the reference machine the bound is unchanged.
+
+## D-231: On macOS the scan-expansion RSS row runs with MallocSpaceEfficient=1
+The D-215 scan row of `resources-inflight.test.ts` (16 sockets, each sending one 2,000,000-struct frame) starts its
+server with `MallocSpaceEfficient=1` on macOS only; the bound stays idle + budget x 1.6, and on Linux (CI, production)
+the row runs with no allocator setting and must meet the same bound. No server change. Known limit: on macOS,
+libmalloc's large-entry cache keeps freed large blocks resident. Measured: ps RSS peaks of 1.1-1.4 GB with at most one
+frame scanning at a time (D-222 holds), live heap peaking at 323 MB, the ledger at 880 MB; afterwards vmmap showed 1.5 GB
+of empty MALLOC_LARGE and 1.1 GB of empty MALLOC_REALLOC regions, and `malloc_zone_pressure_relief` did not release them.
+With `MallocSpaceEfficient=1` or `MallocLargeCache=0` the peak is 160-245 MB. glibc returns allocations over its mmap
+threshold with munmap, and the trim (D-123, D-221) handles the rest.
+
+## D-128 (amendment, D14): Stage D's re-measurement; the latency limit stays
+Stage D's release run (`rust-server/docs/ws-port.md` §11, `rust-server/docs/ws-stage-d-run.txt`) re-measured item 1
+with v3 typists, the fair mailbox and apply slots and the small-frame lane (D-217 to D-219), under a harsher emulation
+(2.76x one thread, 5.39x four threads). The cores 2 bound row is met: p99 144.0 ms. The cores 4 bound row is not:
+p99 442.3 ms. The same-document flood bound row is not: p99 636.3 ms (1,721.8 ms with the fair mailbox and the small
+lane off). No honest tab was closed in any row, and the first budget refusal came at 4.5-4.6 s at both core counts
+(7.2 s and 30.1 s before). Item 1 therefore stays a known limit. Of its follow-ups, fair queueing in the apply slots and
+the actor mailbox is done (D-217, D-218) and earlier shedding exists but is off by default (D-220); the re-measurement on
+the real 2-core VPS remains, and it also decides lag shedding and `YJS_PROCESS_BUDGET_CORES`.
+Watch item: in the same run, whole-state v2 typing on a V2_MAX document at 1x (I12a) had p99 426.6 ms against 82.7 ms
+in round 4. The row has no p99 bound and the tab was never closed. It affects only v2 tabs, which go away when v2 is
+removed (D-211).
+
+## D-222 (amendment, PR #36 review): a frame waiting for its permits counts its real length
+A frame read from the socket and waiting for its in-flight permits is not decoded yet, so it counts 1 x its length in
+the ledger (D-089's waiting note), binary or text. The binary factor applies only once the frame holds its permits:
+its permits and in-flight charge stay 4 x 8 x its length. Why: the review found that 48 waiting 8 MiB binary frames
+counted as 1.5 GiB, which pushed the ledger over budget into relief churn while no memory had been spent. A route test
+pins it (`r11_a_waiting_binary_frame_counts_its_length`).
+
+## D-227 (amendment, PR #36 review): the rewrite cannot lose or strand a delete
+The rewrite job folds the lines recorded meanwhile (`pending`) into its temp file outside the lock for at most 8
+rounds. Then, holding the lock, it drains what is left into the temp file, renames, and clears the in-flight flag in
+one critical section, so no record can land in `pending` after the last drain. On any failure (snapshot, append or
+rename) every line taken for the temp file and anything still pending is appended to the live file. Why: the review
+found three ways a delete could be lost on disk (D-206 after a restart): a record between the rename and clearing the
+flag stayed in `pending` until the next rewrite; lines already in the temp file were dropped when the rename failed; and
+a steady stream of deletes could keep the rename from ever happening, leaving them only in the `.tmp` file that
+start-up never reads. Recording waits for the disk only during the final step, which writes at most what arrived
+during the last fold round. A unit test checks that deletes recorded during a rewrite reach the file.

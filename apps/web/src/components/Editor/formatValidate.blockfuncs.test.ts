@@ -11,6 +11,10 @@ import { BLOCK_FUNCS, BLOCK_WHEN_BLOCK_TRUE } from "./formatValidate";
  * Dropped from D-057(a)'s list: `path`. In Typst 0.15 `path` is the file-path
  * type, not a shape: `A #path("i.svg") B` renders one paragraph (the path's
  * repr inline), so it extends the paragraph like any other call.
+ *
+ * D-059(d)'s additions (rotate, scale, move, skew, repeat, title, layout,
+ * place.flush, polygon.regular) all render as blocks, in HTML and paged
+ * output alike, so none is dropped.
  */
 
 // apps/web has no @types/node: Node built-ins are loaded through a variable specifier.
@@ -140,6 +144,16 @@ const BLOCK_CALLS: Record<string, string> = {
   line: "line(length: 1cm)",
   polygon: "polygon((0pt, 0pt), (1pt, 1pt), (0pt, 1pt))",
   curve: "curve(curve.move((0pt, 0pt)), curve.line((1pt, 1pt)))",
+  // D-059(d)
+  rotate: "rotate(10deg)[x]",
+  scale: "scale(50%)[x]",
+  move: "move(dx: 1pt)[x]",
+  skew: "skew(ax: 10deg)[x]",
+  repeat: "repeat[.]",
+  title: "title[x]",
+  layout: "layout(size => [x])",
+  "place.flush": "place.flush()",
+  "polygon.regular": "polygon.regular(vertices: 3, size: 1cm)",
   raw: 'raw(block: true, "x")',
   "math.equation": "math.equation(block: true)[x]",
   quote: "quote(block: true)[x]",
@@ -190,6 +204,21 @@ describe("D-057(a): the block-call list agrees with the compiler", () => {
     it(`A #${call} B renders one paragraph`, async () => {
       const html = await compile(`${pre}ALPHA #${call} OMEGA\n`);
       expect(sameParagraph(html), html).toBe(true);
+    }, 20000);
+  }
+});
+
+describe("D-059(c): std-qualified calls", () => {
+  it("the Normal text result for a heading before #std.box keeps Title its own paragraph", async () => {
+    // formatValidate.i7.test.ts pins the command's result; this compiles it.
+    const html = await compile("Title\n\n#std.box[\n- a\n- b\n] after.\n");
+    expect(html).toContain("<p>Title</p>");
+  }, 20000);
+
+  for (const call of ["std.figure[x]", "std.align(center)[x]", "std.place.flush()"]) {
+    it(`A #${call} B renders A and B in separate paragraphs`, async () => {
+      const html = await compile(`ALPHA #${call} OMEGA\n`);
+      expect(sameParagraph(html), html).toBe(false);
     }, 20000);
   }
 });

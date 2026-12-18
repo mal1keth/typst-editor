@@ -13,6 +13,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { createProject, createUser, openDb, projectDir, type Db } from "../../src/db.js";
 import { request } from "../../src/http.js";
 import { startServer, stopAll, type TestServer } from "../../src/server.js";
+import { TARGET } from "../../src/target.js";
 
 const T = mkdtempSync(join(tmpdir(), "parity-k3-"));
 const LOGO = Buffer.from(
@@ -326,5 +327,37 @@ describe("existing slugs", () => {
     expect(res.status).toBe(200);
     expect(res.json()).toEqual({ templates: [] });
     expect(countProjects(db3)).toBe(0);
+  });
+});
+
+// Followups 2b: Node's seeding reports a symlinked TEMPLATES_DIR as not found (lstat) and accepts any
+// two-digit month; Rust uses the directory and accepts months 01-12 only (D-433). Node's expectations are kept.
+describe("seeding: symlinked directory and month range", () => {
+  it("a symlinked TEMPLATES_DIR is used on Rust only", async () => {
+    const real = join(T, "linked-real");
+    put(join(real, "link-doc", "template.json"), JSON.stringify({ ...OTHER, name: "Linked" }));
+    put(join(real, "link-doc", "main.typ"), "= x\n");
+    const link = join(T, "linked");
+    symlinkSync(real, link);
+    const s = await startServer({ env: { TEMPLATES_DIR: link } });
+    const slugs = tplRows(open(s)).map((r) => r.template_slug);
+    if (TARGET === "node") expect(slugs).toEqual([]);
+    else expect(slugs).toEqual(["link-doc"]);
+  });
+
+  it("updated must have a month from 01 to 12 on Rust only", async () => {
+    const dir = join(T, "months");
+    for (const [slug, updated] of [
+      ["month-00", "2026-00"],
+      ["month-12", "2026-12"],
+      ["month-13", "2026-13"],
+    ]) {
+      put(join(dir, slug, "template.json"), JSON.stringify({ ...OTHER, name: slug, updated }));
+      put(join(dir, slug, "main.typ"), "= x\n");
+    }
+    const s = await startServer({ env: { TEMPLATES_DIR: dir } });
+    const slugs = tplRows(open(s)).map((r) => r.template_slug);
+    if (TARGET === "node") expect(slugs).toEqual(["month-00", "month-12", "month-13"]);
+    else expect(slugs).toEqual(["month-12"]);
   });
 });

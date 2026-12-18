@@ -176,6 +176,20 @@ see it.
 | `MALLOC_ARENA_MAX` | `2` (D-123) | glibc keeps freed memory per thread arena and keeps it after a spike. Limiting arenas to 2 reduces that; the server also calls `malloc_trim(0)` on Linux every 10 s when the memory ledger has fallen at least 64 MiB below its peak since the last trim (no per-frame calls). The allocator is the system one: mimalloc was tried and reverted (D-123). Verify with the RSS-after-spike check above |
 | `YJS_LARGE_FRAME_MS` | default 25 | the predicted apply time (ms at 1×) above which a frame and its document move to a LARGE apply process, so cheap frames on other documents never queue behind it (D-093.2). Lower it only if honest tabs wait behind big edits |
 | `YJS_READER_IP_BURST`, `YJS_READER_IP_REFILL_PER_S`, `YJS_READER_POOL_PCT` | defaults 120, 3, 25 | the reader gate (D-094, D-115, D-118): each client IP may open 120 reader connections in a burst and 3 a second after that; reader connects and syncs are charged to a pool of 25 % of the process bucket, and new reader connects are refused (1013) only when that pool is empty or the IP's bucket is. Writers are never refused by the reader gate, and open readers are not closed by it. Raise the IP values if a large group sits behind one NAT |
+| `ACCOUNT_QUOTA_MB` | default 1024 (0 = off) | disk one account may use, history included (D-440, D-443.1). Lower it on a small disk; raise it for heavy users. |
+| `MIN_FREE_DISK_MB` | default 256 (0 = off) | free space on the `DATA_DIR` filesystem that growing writes must leave (D-440). Set it above what the VPS needs for the database and logs. The same guard refuses growth while fewer than 20,000 inodes are free (a constant; off when this is 0). WebSocket saves are not refused by it (D-444.7). |
+| `HISTORY_PROJECT_MAX_MB` | default 64 (0 = no pruning) | edit-history budget per project; the oldest entries are pruned when it is exceeded (D-443.2). |
+| `HISTORY_GUEST_PROJECT_MAX_MB` | default 5 (0 = no pruning) | the same for guest-owned projects (D-443.2). |
+| `ACCOUNT_MAX_PROJECTS` | default 200 (0 = off) | projects a registered account may own, templates not counted (D-443.4). |
+| `QUOTA_LAND_WITHIN_MS` | default 30000 (min 100) | ms a passed growing write counts as pending in the account quota (D-446.9). |
+| `RECOVERY_OWNER_MAX_MB` | default 64 (0 = no cap) | MiB of recovery files (`DATA_DIR/recovery`) one account may keep; a final save refused by the quota or failed to write is admitted against it and the free-disk guard first (D-448). |
+
+What users see when a write is refused: an HTTP write over the account quota answers 413 `quota_exceeded` with the message "Storage limit reached: your documents and their edit history can use up to <N> MB. Delete documents you no longer need to free space." (D-444.10); a
+write refused by the free-disk guard answers 507 `disk_full`; creating, copying or importing past the project
+limit answers 403 `project_limit`; a WebSocket save over the quota closes the document's sockets 1009 with
+"Storage limit reached. Delete files or documents to free space.". File PUT and POST, project creation,
+template copy, GitHub import and pull and WebSocket saves check; upload, duplicate and zip import (the files
+session's PRs) call the same checks once Stage E has landed (D-443.5).
 
 Other round-3 and round-4 numbers (partial-frame budgets, the 120 s unfinished-message lifetime, the
 socket and document caps, the presence interval, the share-link mint limits) are listed in
@@ -224,11 +238,18 @@ variables; ws-limits.md says which ones are tunable.
   rust-server/docs/ws-port.md §10 has every row). Latency rows ran under the 4× VPS emulation, measured at
   3.64× (one thread) and 3.73× (four threads); other rows at the machine's own speed; RSS is macOS's allocator.
   - **Known limit, accepted (D-128): sustained-attack latency.** At a 4× emulated slowdown (macOS) under a
-    sustained multi-identity attack, honest typists stay connected (no 1013, D-119) with p99 587 ms (cores 2)
-    and 977 ms (cores 4), p50 37-45 ms, back to ~40 ms after the attack; the 400 ms target is not met.
-    Production Node today has no such protection. Follow-ups after cut-over: per-identity fair queueing in
-    apply slots and the actor mailbox, earlier shedding at higher core counts, and a re-measurement on the
-    real 2-core VPS.
+    sustained multi-identity attack, honest typists stay connected (no 1013, D-119). Round 4 (v2 typists) had
+    p99 587 ms (cores 2) and 977 ms (cores 4). Stage D (protocol v3 typists, fair actor mailbox and apply slots, a
+    small-frame lane, D-217 to D-219; ws-port.md §11) re-measured both bound rows in one release run, under a
+    harsher emulation (5.39× at four threads): **cores 2 met, p99 144.0 ms; cores 4 not met, p99 442.3 ms**, p50
+    28-30 ms, the first budget refusal at 4.5-4.6 s at both, and no honest tab closed. The same-document flood
+    bound row (a flooder on the typist's own document) also missed: p99 636.3 ms (1,722 ms without D-217/D-219).
+    So the 400 ms target is still not met and the limit stays (D-128 amendment). Left after Stage D: lag shedding
+    (D-220, off by default; at 25 ms it moved the first refusal to 1.3 s and gave p99 434 ms at cores 4), and a
+    re-measurement on the real 2-core VPS before turning it on or choosing `YJS_PROCESS_BUDGET_CORES`.
+  - **Watch item (Stage D run):** whole-state v2 typing on a V2_MAX document at 1× (I12a) had p99 426.6 ms
+    against 82.7 ms in round 4 (no p99 bound; the tab was never closed). Only v2 tabs send whole-state frames, and
+    they go away when v2 is removed.
   - Met under D-128's bounds: H1 partial frames (fragments + pings) RSS growth 80-100 MB against the 128 MB
     bound (live heap +27-30 MiB within the budgets; the rest is macOS allocator retention after the eviction
     burst).
@@ -365,6 +386,13 @@ pull) (D-085).
   416 with `Content-Range: bytes */<size>` (Node 500).
 - Concurrency: Rust serialises writes per project (guest caps can't be raced) and runs GitHub
   syncs to completion if the client disconnects; Node got both for free from its single thread.
+
+- A shared project (`GET /api/shared/{token}/project`) blanks `ownerId` and the three GitHub fields to null (D-430).
+- `CORS_ORIGIN` is normalised once at start: a trailing slash, upper case or a default port no longer breaks the match (D-431).
+- A file write with non-string content (`PUT` and `POST` file routes) answers 400 `Content must be a string`, not Node's 500 (D-432).
+- Template seeding stats `TEMPLATES_DIR` (symlinks and bind mounts work), lets each entry fail alone and requires months 01-12 (D-433).
+- Guest storage caps on HTTP file writes key on the project's owner being a guest, not on the requester (D-434).
+- Re-linking a project to another repository or branch resets its sync sha, and GitHub push, pull and pull preview share a per-user limiter, 20 a minute and 300 an hour, answering 429 (D-437).
 
 - The WebSocket's intentional differences from Node v2 (protections, live text, delete-drops-doc,
   one document per canonical path, the SIGTERM flush and recovery files, link revocation, presence

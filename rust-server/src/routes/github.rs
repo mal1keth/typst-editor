@@ -13,6 +13,7 @@ use crate::error::AppError;
 use super::github_sync_routes::{push_message, run_auto_pull, run_import, run_pull, run_pull_preview, run_push, valid_branch_name, PushRequest};
 use crate::github::{GithubClient, GithubError};
 use crate::http::json::{field, js_trim, opt_str, parse_js_json, truthy, JsonBody, RawBody};
+use crate::security::rate_limit::github_sync_limit;
 use crate::state::AppState;
 use crate::time::now_iso;
 
@@ -141,6 +142,42 @@ pub(super) fn app_msg(e: &AppError) -> String {
     }
 }
 
+/// D-444.4: what writing a git tree adds: `quota::write_cost(path, size, true, 0)` for every blob (an entry
+/// without `size` counts 0 bytes, text blobs count twice) plus one block per folder entry.
+pub(super) fn tree_blob_bytes(tree: &Value) -> u64 {
+    tree.get("tree")
+        .and_then(|t| t.as_array())
+        .into_iter()
+        .flatten()
+        .map(|it| match str_of(it, "type") {
+            Some("blob") => crate::quota::write_cost(
+                str_of(it, "path").unwrap_or(""),
+                it.get("size").and_then(|s| s.as_u64()).unwrap_or(0),
+                0,
+                true,
+                0,
+            ),
+            Some("tree") => crate::quota::BLOCK,
+            _ => 0,
+        })
+        .fold(0u64, |a, b| a.saturating_add(b))
+}
+
+/// D-444.6: reserve the quota for a pull into an existing project (added = the tree's cost, removed = the
+/// project's current size). Call under the project guard, before anything is written, and keep the
+/// Reservation until the pull has finished.
+pub(super) async fn check_pull_quota(
+    state: &AppState,
+    project_id: &str,
+    tree: &Value,
+) -> Result<crate::quota::Reservation, AppError> {
+    let removed = state.storage.project_dir_size(project_id).unwrap_or(0);
+    match crate::quota::reserve_project(&state.db, &state.storage, project_id, tree_blob_bytes(tree), removed).await? {
+        Ok(reservation) => Ok(reservation),
+        Err(r) => Err(r.into_error()),
+    }
+}
+
 /// Blob paths with their shas from a git tree answer.
 pub(super) fn tree_blobs(tree: &Value) -> Vec<(String, String)> {
     let mut out = Vec::new();
@@ -206,7 +243,8 @@ async fn link(
         .db
         .call(move |c| {
             c.execute(
-                "UPDATE projects SET github_repo_full_name = ?1, github_branch = ?2, updated_at = ?3 WHERE id = ?4",
+                "UPDATE projects SET github_last_sync_sha = CASE WHEN github_repo_full_name IS ?1 AND github_branch IS ?2 THEN github_last_sync_sha ELSE NULL END, \
+                 github_repo_full_name = ?1, github_branch = ?2, updated_at = ?3 WHERE id = ?4",
                 params![f, b, now_iso(), pid],
             )?;
             Ok(())
@@ -282,6 +320,7 @@ async fn pull(
     let Some((full, branch, _)) = linked(&row) else {
         return Err(AppError::json(StatusCode::BAD_REQUEST, "Project not linked to GitHub"));
     };
+    github_sync_limit(&state, &s.user_id)?;
     let token = user_token(&state, &s.user_id).await?.ok_or_else(not_connected)?;
     let expect = pull_expect(&raw)?;
     Ok(Json(run_pull(state, s.user_id, project_id, full, branch, token, expect).await?))
@@ -316,6 +355,7 @@ async fn pull_preview(
     let Some((full, branch, last_sync)) = linked(&row) else {
         return Err(AppError::json(StatusCode::BAD_REQUEST, "Project not linked to GitHub"));
     };
+    github_sync_limit(&state, &s.user_id)?;
     let token = user_token(&state, &s.user_id).await?.ok_or_else(not_connected)?;
     Ok(Json(run_pull_preview(state, project_id, full, branch, last_sync, token).await?))
 }
@@ -335,6 +375,7 @@ async fn push(
     let Some((full, branch, last_sync)) = linked(&row) else {
         return Err(AppError::json(StatusCode::BAD_REQUEST, "Project not linked to GitHub"));
     };
+    github_sync_limit(&state, &s.user_id)?;
     if new_branch.as_deref().is_some_and(|nb| !valid_branch_name(nb)) {
         return Err(AppError::json(StatusCode::BAD_REQUEST, "Invalid branch name"));
     }

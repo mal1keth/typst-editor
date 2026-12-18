@@ -75,7 +75,18 @@ impl AppState {
             .timeout(Duration::from_secs(30))
             .build()
             .map_err(AppError::internal)?;
-        let storage = Storage::new(&config.data_dir);
+        const MIB: u64 = 1024 * 1024;
+        let storage = Storage::new(&config.data_dir).with_quota(crate::quota::Quota::new(
+            config.account_quota_mb.saturating_mul(MIB),
+            config.min_free_disk_mb.saturating_mul(MIB),
+            config.account_max_projects,
+            &config.data_dir,
+        ).with_land_within(Duration::from_millis(config.quota_land_within_ms))
+        .with_recovery_cap(config.recovery_owner_max_mb.saturating_mul(MIB)));
+        crate::history::set_project_budgets(
+            config.history_project_max_mb.saturating_mul(MIB),
+            config.history_guest_project_max_mb.saturating_mul(MIB),
+        );
         // D-076 amended: a shutdown that could not take a project guard left recovery files;
         // log each one (a WARN line per file) so that the unsaved edits are noticed.
         let recovered = crate::ws::doc::scan_recovery(storage.data_dir());
@@ -83,7 +94,7 @@ impl AppState {
         let project_locks = crate::locks::ProjectLocks::default();
         // Apply processes are this binary run with `--collab-worker`; they spawn on first use.
         let limits = Limits::from_config(&config);
-        let pool = ApplyPool::new(PoolConfig {
+        let pool = ApplyPool::with_fairness(PoolConfig {
             exe: std::env::current_exe().map_err(AppError::internal)?,
             small_slots: limits.apply_workers,
             apply_deadline: limits.apply_deadline,
@@ -92,7 +103,7 @@ impl AppState {
             large_structs: limits.large_structs,
             quarantine_for: limits.quarantine_for,
             idle_drop: limits.idle_drop,
-        });
+        }, limits.fair_slots != 0);
         let collab = Collab::new(CollabDeps {
             config: config.clone(),
             db: db.clone(),
