@@ -63,16 +63,24 @@ export function ShareDialog({ projectId, onClose }: Props) {
     }
   }
 
-  async function handleRemove(userId: string) {
+  async function handleRemove(userId: string, revokeLinkId?: string) {
     setConfirming(null);
     setError(null);
     try {
       await api.collaborators.remove(projectId, userId);
+      if (revokeLinkId) await api.shares.revoke(projectId, revokeLinkId);
       await Promise.all([loadPeople(), loadLinks()]);
     } catch (e) {
       setError(e instanceof Error ? e.message : "Could not remove this person.");
     }
   }
+
+  const activeLink = (p: Collaborator) =>
+    !!p.addedViaShareLink && links.some((l) => l.id === p.addedViaShareLink);
+  const othersVia = (p: Collaborator) =>
+    (people ?? []).filter(
+      (o) => o.userId !== p.userId && o.addedViaShareLink === p.addedViaShareLink,
+    ).length;
 
   function copyLink(token: string, id: string) {
     const url = `${window.location.origin}/s/${token}`;
@@ -223,11 +231,14 @@ export function ShareDialog({ projectId, onClose }: Props) {
                     </div>
                     {confirming?.kind === "person" &&
                       confirming.id === p.userId &&
-                      p.addedViaShareLink &&
-                      links.some((l) => l.id === p.addedViaShareLink) && (
+                      activeLink(p) && (
                         <div className="mt-1 text-xs text-muted">
                           They joined through a link that is still active: anyone with it can
                           still open the project. Revoke the link to stop that.
+                          {othersVia(p) > 0 &&
+                            ` Revoking it also removes ${othersVia(p)} other ${
+                              othersVia(p) === 1 ? "person" : "people"
+                            } who joined through it.`}
                         </div>
                       )}
                   </div>
@@ -235,12 +246,29 @@ export function ShareDialog({ projectId, onClose }: Props) {
                 <div className="flex gap-1">
                   {confirming?.kind === "person" && confirming.id === p.userId ? (
                     <>
-                      <button
-                        onClick={() => handleRemove(p.userId)}
-                        className="rounded px-2 py-1 text-xs text-danger hover:bg-ink/[.06]"
-                      >
-                        Confirm remove
-                      </button>
+                      {activeLink(p) ? (
+                        <>
+                          <button
+                            onClick={() => handleRemove(p.userId)}
+                            className="rounded px-2 py-1 text-xs text-danger hover:bg-ink/[.06]"
+                          >
+                            Remove
+                          </button>
+                          <button
+                            onClick={() => handleRemove(p.userId, p.addedViaShareLink ?? undefined)}
+                            className="rounded px-2 py-1 text-xs text-danger hover:bg-ink/[.06]"
+                          >
+                            Remove and revoke the link
+                          </button>
+                        </>
+                      ) : (
+                        <button
+                          onClick={() => handleRemove(p.userId)}
+                          className="rounded px-2 py-1 text-xs text-danger hover:bg-ink/[.06]"
+                        >
+                          Confirm remove
+                        </button>
+                      )}
                       <button
                         onClick={() => setConfirming(null)}
                         className="rounded px-2 py-1 text-xs text-muted hover:bg-ink/[.06]"

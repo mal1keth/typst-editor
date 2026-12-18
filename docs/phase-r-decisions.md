@@ -1455,3 +1455,25 @@ Why: the cold read of Stage B: a removed person could rejoin at once through the
 own invitation used up a slot, a permission raised by a second link survived that link's revoke, and a failed join
 sent the invitee home without a word. Node differences are target-aware parity rows.
 Applies to: BF1, BF2.
+
+## D-408: A removed person's own sign-in never re-opens the project through an old link (security review of PR #23)
+Decision (amends D-402, D-405, D-407):
+1. The WebSocket authorize step (`ws/authorize.rs`, the share-link branch): when the request carries a session that
+   verified and names an existing user, and `collaborator_removals` holds (project, that user) with
+   `julianday(link.created_at) <= julianday(removed_at)`, the link does not raise the socket's permission (the same
+   test as `join_tx`, D-407.3). The user keeps only their own permission, which after a removal is none, so the
+   socket is refused. A link made after the removal works as for anyone.
+2. The HTTP shared routes (`GET /api/shared/{token}/project`, `/files-all`, `/files/*`): when the request carries a
+   session cookie that verifies for such a removed user, answer 403 `{"error":"You were removed from this project.
+   Ask for a new link."}`. Without a session they answer as before.
+3. Removing a collaborator (not a self-removal) also deactivates, in the same transaction, every link of that
+   project the removed user created (`created_by = target`), and closes their sockets (`revoke_link` for each, after
+   the commit). Their minted links stop working for everyone, as a revoke would.
+4. An uncapped link stays usable anonymously by anyone who holds it, the removed person included: that is what an
+   uncapped link is, and a per-user removal cannot close it without cutting off everyone else on it. So the removal
+   answer names the link the person joined through: `{"ok": true, "joinedViaLink": <id or null>, "linkStillActive":
+   <bool>}`, and the Share dialog's Remove confirmation offers "Remove and revoke the link" next to "Remove" when that
+   link is still active, saying why and how many other people who joined through it would lose access too (D-403).
+Why: the security review reproduced a removed collaborator editing again through the link they had joined with
+(their own cookie plus `shareToken`), and through links they had minted while they were an admin.
+Applies to: BR1, BR2.

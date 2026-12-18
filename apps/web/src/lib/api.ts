@@ -205,7 +205,7 @@ export const api = {
     list: (projectId: string) =>
       request<Collaborator[]>(`/projects/${projectId}/collaborators`),
     remove: (projectId: string, userId: string) =>
-      request<{ ok: boolean }>(
+      request<{ ok: boolean; joinedViaLink?: string | null; linkStillActive?: boolean }>(
         `/projects/${projectId}/collaborators/${encodeURIComponent(userId)}`,
         { method: "DELETE" }
       ),

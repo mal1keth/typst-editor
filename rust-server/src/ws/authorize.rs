@@ -152,12 +152,27 @@ pub async fn authorize_ws(
                 )
                 .optional()?;
             if let Some(link) = link.filter(|l| link_ok(l, &project_id, now_ms)) {
+                // D-408.1: a verified user removed from this project after the link was made
+                // gets nothing from it (the same test as join_tx); anonymous holders are unaffected.
+                let removed = match &user {
+                    Some(u) => c
+                        .query_row(
+                            "SELECT 1 FROM collaborator_removals r JOIN share_links l ON l.id = ?3 WHERE r.project_id = ?1 AND r.user_id = ?2 AND julianday(l.created_at) <= julianday(r.removed_at)",
+                            [&project_id, &u.user_id, &link.id],
+                            |_| Ok(()),
+                        )
+                        .optional()?
+                        .is_some(),
+                    None => false,
+                };
+                if !removed {
                 let link_permission = parse_permission(&link.permission);
                 if link_permission > permission {
                     link_id = Some(link.id.clone());
                 }
                 permission = higher(permission, link_permission);
                 matched = Some((link.id, link.created_by));
+                }
             }
         }
 
@@ -318,6 +333,40 @@ pub(crate) mod tests {
     }
 
     /// D-405: the sign-in that authorized the socket, `(token_id, exp)`; none for a link alone.
+    /// D-408.1: a removed user's own sign-in does not raise through a link made before the removal.
+    #[tokio::test]
+    async fn d408_a_removed_user_gets_nothing_from_an_older_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = state(dir.path());
+        seed(&s).await;
+        s.db
+            .call(|c| {
+                c.execute_batch(
+                    "INSERT INTO collaborator_removals (project_id, user_id, removed_at) VALUES ('proj1', 'stranger', datetime('now', '+1 hour'));",
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let st = jwt(&s, "stranger");
+        assert_eq!(auth(&s, PROJECT, "main.typ", Some(&st), Some("rl")).await, None);
+        assert_eq!(auth(&s, PROJECT, "main.typ", Some(&st), Some("wl")).await, None);
+        // Anonymous holders of the same link still get it.
+        assert_eq!(perm(&auth(&s, PROJECT, "main.typ", None, Some("rl")).await), Some(Permission::Read));
+        // A link made after the removal works: the removal is an hour back.
+        s.db
+            .call(|c| {
+                c.execute_batch(
+                    "UPDATE collaborator_removals SET removed_at = datetime('now', '-1 hour');
+                     UPDATE share_links SET created_at = datetime('now') WHERE id = 'l1';",
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        assert_eq!(perm(&auth(&s, PROJECT, "main.typ", Some(&st), Some("rl")).await), Some(Permission::Read));
+    }
+
     #[tokio::test]
     async fn the_session_is_the_verified_token_of_an_existing_user() {
         let dir = tempfile::tempdir().unwrap();

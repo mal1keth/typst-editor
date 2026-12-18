@@ -12,10 +12,12 @@ use rusqlite::{params, OptionalExtension, TransactionBehavior};
 use serde_json::{json, Map, Value};
 use std::sync::OnceLock;
 
+use crate::auth::jwt::verify_session;
 use crate::auth::session::{forbid_guest, require_auth, require_project_access};
 use crate::db::models::{get_project, Permission, ShareLinkRow, SHARE_LINK_COLUMNS};
 use crate::db::Db;
 use crate::error::AppError;
+use crate::http::cookies::get_cookie;
 use crate::http::json::{js_trim, parse_js_json, RawBody};
 use crate::routes::project_read::{all_files_body, file_response, project_with_files};
 use crate::security::rate_limit::share_mint_limit;
@@ -445,16 +447,16 @@ async fn remove_collaborator(
         .db
         .call(move |c| {
             let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let row: Option<String> = tx
+            let row: Option<(String, Option<String>)> = tx
                 .query_row(
-                    "SELECT permission FROM collaborators WHERE project_id = ?1 AND user_id = ?2",
+                    "SELECT permission, added_via_share_link FROM collaborators WHERE project_id = ?1 AND user_id = ?2",
                     [&pid, &tid],
-                    |r| r.get(0),
+                    |r| Ok((r.get(0)?, r.get(1)?)),
                 )
                 .optional()?;
-            let Some(perm) = row else { return Ok(None) };
+            let Some((perm, joined_via)) = row else { return Ok(None) };
             if !self_removal && !caller_is_owner && Permission::parse(&perm) == Some(Permission::Admin) {
-                return Ok(Some(false));
+                return Ok(Some(None));
             }
             tx.execute("DELETE FROM collaborators WHERE project_id = ?1 AND user_id = ?2", [&pid, &tid])?;
             if !self_removal {
@@ -464,17 +466,42 @@ async fn remove_collaborator(
                     [&pid, &tid],
                 )?;
             }
+            // D-408.3: the links the removed person minted stop working for everyone.
+            let mut minted = Vec::new();
+            if !self_removal {
+                let mut stmt = tx.prepare(
+                    "UPDATE share_links SET is_active = 0 WHERE project_id = ?1 AND created_by = ?2 AND is_active = 1 RETURNING id",
+                )?;
+                for r in stmt.query_map([&pid, &tid], |r| r.get::<_, String>(0))? {
+                    minted.push(r?);
+                }
+            }
+            // D-408.4: is the link the person joined through still usable, after these changes?
+            let still_active = match &joined_via {
+                Some(id) => tx
+                    .query_row(
+                        &format!("SELECT {SHARE_LINK_COLUMNS} FROM share_links WHERE id = ?1"),
+                        [id],
+                        ShareLinkRow::from_row,
+                    )
+                    .optional()?
+                    .is_some_and(|l| link_is_valid(&l)),
+                None => false,
+            };
             tx.commit()?;
-            Ok(Some(true))
+            Ok(Some(Some((minted, joined_via, still_active))))
         })
         .await?;
-    match outcome {
+    let (minted, joined_via, still_active) = match outcome {
         None => return Err(AppError::json(StatusCode::NOT_FOUND, "Collaborator not found")),
-        Some(false) => return Err(AppError::json(StatusCode::FORBIDDEN, "Forbidden")),
-        Some(true) => {}
+        Some(None) => return Err(AppError::json(StatusCode::FORBIDDEN, "Forbidden")),
+        Some(Some(r)) => r,
+    };
+    for id in minted {
+        state.collab.revoke_link(&project_id, &id);
     }
     state.collab.revoke_user(&project_id, &target);
-    Ok(Json(json!({ "ok": true })))
+    Ok(Json(json!({ "ok": true, "joinedViaLink": joined_via, "linkStillActive": still_active })))
 }
 
 fn invalid_link() -> AppError {
@@ -540,10 +567,48 @@ fn invalid_share() -> AppError {
     AppError::json(StatusCode::NOT_FOUND, "Invalid share link")
 }
 
-async fn shared_project(State(state): State<AppState>, Path(token): Path<String>) -> Result<Response, AppError> {
+/// D-408.2: a request whose session cookie verifies for a user removed from the link's project
+/// after the link was made gets a 403; no cookie (or an unverifiable one) answers as before.
+async fn removed_answer(state: &AppState, headers: &HeaderMap, link: &ShareLinkRow) -> Result<Option<Response>, AppError> {
+    let Some(claims) = get_cookie(headers, "token")
+        .filter(|t| !t.is_empty())
+        .and_then(|t| verify_session(&state.config.jwt_secret, &t))
+    else {
+        return Ok(None);
+    };
+    let (pid, lid) = (link.project_id.clone(), link.id.clone());
+    let removed = state
+        .db
+        .call(move |c| {
+            Ok(c.query_row(
+                "SELECT 1 FROM collaborator_removals r JOIN share_links l ON l.id = ?3 WHERE r.project_id = ?1 AND r.user_id = ?2 AND julianday(l.created_at) <= julianday(r.removed_at)",
+                params![pid, claims.user_id, lid],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some())
+        })
+        .await?;
+    Ok(removed.then(|| {
+        (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "You were removed from this project. Ask for a new link." })),
+        )
+            .into_response()
+    }))
+}
+
+async fn shared_project(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(token): Path<String>,
+) -> Result<Response, AppError> {
     let link = valid_share_link(&state.db, &token).await?.ok_or_else(invalid_share)?;
     if is_capped(&link) {
         return Ok(join_required());
+    }
+    if let Some(r) = removed_answer(&state, &headers, &link).await? {
+        return Ok(r);
     }
     let pid = link.project_id.clone();
     let project = state.db.call(move |c| Ok(get_project(c, &pid)?)).await?;
@@ -558,10 +623,17 @@ async fn shared_project(State(state): State<AppState>, Path(token): Path<String>
     Ok(Json(v).into_response())
 }
 
-async fn shared_files_all(State(state): State<AppState>, Path(token): Path<String>) -> Result<Response, AppError> {
+async fn shared_files_all(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(token): Path<String>,
+) -> Result<Response, AppError> {
     let link = valid_share_link(&state.db, &token).await?.ok_or_else(invalid_share)?;
     if is_capped(&link) {
         return Ok(join_required());
+    }
+    if let Some(r) = removed_answer(&state, &headers, &link).await? {
+        return Ok(r);
     }
     let st = state.clone();
     let v = all_files_body(&st, &link.project_id).await?;
@@ -570,6 +642,7 @@ async fn shared_files_all(State(state): State<AppState>, Path(token): Path<Strin
 
 async fn shared_file(
     State(state): State<AppState>,
+    headers: HeaderMap,
     uri: OriginalUri,
 ) -> Result<Response, AppError> {
     // No Path extractor: axum would reject an undecodable tail itself (D-027); split the raw path.
@@ -583,6 +656,9 @@ async fn shared_file(
     let link = valid_share_link(&state.db, &token).await?.ok_or_else(invalid_share)?;
     if is_capped(&link) {
         return Ok(join_required());
+    }
+    if let Some(r) = removed_answer(&state, &headers, &link).await? {
+        return Ok(r);
     }
     let st = state.clone();
     Ok(file_response(&st, &link.project_id, &tail).await)
@@ -969,7 +1045,8 @@ mod tests {
         // An admin removes read and write collaborators.
         let res = del("adm", "rd").await;
         assert_eq!(res.status(), StatusCode::OK);
-        assert_eq!(body_text(res).await, r#"{"ok":true}"#);
+        let v: Value = serde_json::from_str(&body_text(res).await).unwrap();
+        assert_eq!(v, json!({ "ok": true, "joinedViaLink": null, "linkStillActive": false }));
         assert_eq!(del("adm", "wr").await.status(), StatusCode::OK);
         assert_eq!((collab_count(&state, "rd").await, collab_count(&state, "wr").await), (0, 0));
         // The owner removes an admin.
@@ -1165,6 +1242,108 @@ mod tests {
         let r = state.db.call(|c| join_tx(c, "tok2", "u0")).await.unwrap();
         assert!(matches!(r, JoinOutcome::Joined(_)));
         assert_eq!(counts(&state).await.0, 1);
+    }
+
+    async fn call_cookie(state: &AppState, user: Option<&str>, uri: &str) -> Response {
+        use tower::ServiceExt;
+        let mut req = axum::http::Request::builder().method("GET").uri(uri);
+        if let Some(u) = user {
+            let jwt = crate::auth::jwt::sign_session(&state.config.jwt_secret, u, None, crate::auth::jwt::SESSION_TTL_SECS);
+            req = req.header("cookie", format!("token={jwt}"));
+        }
+        router().with_state(state.clone()).oneshot(req.body(axum::body::Body::empty()).unwrap()).await.unwrap()
+    }
+
+    /// D-408.2: a removed user's cookie is refused on the shared routes for an older link.
+    #[tokio::test]
+    async fn d408_a_removed_users_cookie_is_refused_on_the_shared_routes() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        seed_collabs(&state).await;
+        // sl1 (uncapped) was made before the removal; the removal is an hour ahead of it.
+        state
+            .db
+            .call(|c| {
+                c.execute_batch(
+                    "INSERT INTO collaborator_removals (project_id, user_id, removed_at) VALUES ('p1', 'wr', datetime('now', '+1 hour'));",
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        assert_eq!(call_cookie(&state, None, "/api/shared/tok/project").await.status(), StatusCode::OK);
+        for uri in ["/api/shared/tok/project", "/api/shared/tok/files-all", "/api/shared/tok/files/main.typ"] {
+            let res = call_cookie(&state, Some("wr"), uri).await;
+            assert_eq!(res.status(), StatusCode::FORBIDDEN, "{uri}");
+            let v: Value = serde_json::from_str(&body_text(res).await).unwrap();
+            assert_eq!(v, json!({ "error": "You were removed from this project. Ask for a new link." }), "{uri}");
+            // Without the cookie, or with someone else's, the link opens.
+            // (the file route answers 404 here: the test project has no main.typ on disk)
+            assert_ne!(call_cookie(&state, None, uri).await.status(), StatusCode::FORBIDDEN, "{uri}");
+            assert!(call_cookie(&state, None, uri).await.status() != StatusCode::UNAUTHORIZED, "{uri}");
+            assert_ne!(call_cookie(&state, Some("rd"), uri).await.status(), StatusCode::FORBIDDEN, "{uri}");
+        }
+    }
+
+    /// D-408.3: removing an admin deactivates the links they minted and cancels sockets joined through them.
+    #[tokio::test]
+    async fn d408_removing_an_admin_revokes_the_links_they_minted() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        seed_collabs(&state).await;
+        state
+            .db
+            .call(|c| {
+                c.execute_batch(
+                    "INSERT INTO share_links (id, project_id, token, permission, created_by) VALUES ('m1', 'p1', 'mtok', 'read', 'adm');",
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let (via_m, other) = (join_socket(&state, 1, "rd", Some("m1")), join_socket(&state, 2, "rd", Some("sl1")));
+        let res = call(&state, Some("owner"), "DELETE", "/api/projects/p1/collaborators/adm").await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let active = |id: &'static str| {
+            let state = state.clone();
+            async move {
+                state
+                    .db
+                    .call(move |c| Ok(c.query_row("SELECT is_active FROM share_links WHERE id = ?1", [id], |r| r.get::<_, i64>(0))?))
+                    .await
+                    .unwrap()
+            }
+        };
+        assert_eq!((active("m1").await, active("sl1").await), (0, 1));
+        assert!(via_m.is_cancelled());
+        assert!(!other.is_cancelled());
+        assert_eq!(call(&state, None, "GET", "/api/shared/mtok/project").await.status(), StatusCode::NOT_FOUND);
+    }
+
+    /// D-408.4: the removal answer names the link and whether it still works.
+    #[tokio::test]
+    async fn d408_the_removal_answer_names_the_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        seed_collabs(&state).await;
+        let res = call(&state, Some("owner"), "DELETE", "/api/projects/p1/collaborators/wr").await;
+        let v: Value = serde_json::from_str(&body_text(res).await).unwrap();
+        assert_eq!(v, json!({ "ok": true, "joinedViaLink": "sl1", "linkStillActive": true }));
+        // Revoking the link (the person joined through it) makes the answer false.
+        state
+            .db
+            .call(|c| {
+                c.execute_batch(
+                    "INSERT INTO collaborators (id, project_id, user_id, permission, added_via_share_link) VALUES ('c9', 'p1', 'wr', 'write', 'sl1');
+                     UPDATE share_links SET is_active = 0 WHERE id = 'sl1';",
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let res = call(&state, Some("wr"), "DELETE", "/api/projects/p1/collaborators/wr").await;
+        let v: Value = serde_json::from_str(&body_text(res).await).unwrap();
+        assert_eq!(v, json!({ "ok": true, "joinedViaLink": "sl1", "linkStillActive": false }));
     }
 
     #[tokio::test]

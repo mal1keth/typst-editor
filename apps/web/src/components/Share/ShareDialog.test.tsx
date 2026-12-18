@@ -144,4 +144,46 @@ describe("ShareDialog people with access", () => {
     await click("Remove");
     expect(container.textContent).not.toContain("still active");
   });
+  it("offers Remove and Remove and revoke the link, with the count of others", async () => {
+    mocks.collabList.mockResolvedValue([
+      person(),
+      person({ userId: "u2", displayName: "Bob" }),
+      person({ userId: "u3", displayName: "Cy" }),
+      person({ userId: "u4", displayName: "Di", addedViaShareLink: "other" }),
+    ]);
+    mocks.sharesList.mockResolvedValue([
+      { id: "link-1", token: "t", permission: "write", useCount: 3, isActive: true },
+    ]);
+    await mount();
+    await click("Remove");
+    expect(container.textContent).toContain("Revoking it also removes 2 other people who joined through it.");
+    await click("Remove");
+    expect(mocks.collabRemove).toHaveBeenCalledWith("p1", "u 1");
+    expect(mocks.sharesRevoke).not.toHaveBeenCalled();
+  });
+
+  it("says person for one other and revokes the link after removing", async () => {
+    mocks.collabList.mockResolvedValue([person(), person({ userId: "u2", displayName: "Bob" })]);
+    mocks.sharesList.mockResolvedValue([
+      { id: "link-1", token: "t", permission: "write", useCount: 2, isActive: true },
+    ]);
+    await mount();
+    await click("Remove");
+    expect(container.textContent).toContain("Revoking it also removes 1 other person who joined through it.");
+    await click("Remove and revoke the link");
+    expect(mocks.collabRemove).toHaveBeenCalledWith("p1", "u 1");
+    expect(mocks.sharesRevoke).toHaveBeenCalledWith("p1", "link-1");
+    expect(mocks.collabList).toHaveBeenCalledTimes(2);
+    expect(mocks.sharesList).toHaveBeenCalledTimes(2);
+  });
+
+  it("omits the count sentence when nobody else joined through the link", async () => {
+    mocks.collabList.mockResolvedValue([person()]);
+    mocks.sharesList.mockResolvedValue([
+      { id: "link-1", token: "t", permission: "write", useCount: 1, isActive: true },
+    ]);
+    await mount();
+    await click("Remove");
+    expect(container.textContent).not.toContain("Revoking it also removes");
+  });
 });

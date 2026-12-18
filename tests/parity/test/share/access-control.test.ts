@@ -134,7 +134,7 @@ describe.skipIf(TARGET !== "rust")("DELETE collaborator (D-402.2)", () => {
     const w = await member(s.projectId, "write");
     const res = await del(s.projectId, w.userId, s.ownerCookie);
     expect(res.status).toBe(200);
-    expect(res.json()).toEqual({ ok: true });
+    expect(res.json()).toEqual({ ok: true, joinedViaLink: null, linkStillActive: false }); // D-408.4
     expect(hasRow(s.projectId, w.userId)).toBe(false);
   });
 
@@ -389,5 +389,78 @@ describe.skipIf(TARGET !== "rust")("removals stick and joins never count twice (
     expect(hasRow(s.projectId, u)).toBe(false);
     expect((await join(l1.token, cookie)).status).toBe(200);
     expect(hasRow(s.projectId, u)).toBe(true);
+  });
+});
+
+describe.skipIf(TARGET !== "rust")("a removed person's sign-in never re-opens the project through an old link (D-408)", () => {
+  const MOVED = { error: "You were removed from this project. Ask for a new link." };
+  const mintLink = async (cookie: string, projectId: string, permission: "read" | "write") => {
+    const res = await request(server, "POST", `/api/projects/${projectId}/shares`, { cookie, json: { permission } });
+    expect(res.status).toBe(201);
+    return res.json<{ id: string; token: string }>();
+  };
+  const join = (token: string, cookie: string) => request(server, "POST", `/api/shares/${token}/join`, { cookie });
+  const remove = (s: Setup, userId: string) =>
+    request(server, "DELETE", `${collabsUrl(s.projectId)}/${userId}`, { cookie: s.ownerCookie });
+
+  it("the removed person's socket with the old link gets no sync, an anonymous one does", async () => {
+    const s = await setup();
+    const l = await mintLink(s.ownerCookie, s.projectId, "write");
+    const b = createUser(db, "B");
+    const bCookie = await authCookie(b);
+    expect((await join(l.token, bCookie)).status).toBe(200);
+    expect((await remove(s, b)).status).toBe(200);
+    await expectNoSync(open(s.projectId, { cookie: bCookie, shareToken: l.token }));
+    // an uncapped link stays usable anonymously, D-408.4
+    await open(s.projectId, { shareToken: l.token }).next("sync", { ms: 5000 });
+  });
+
+  it("the shared HTTP routes refuse the removed person's cookie and answer without one", async () => {
+    const s = await setup();
+    const l = await mintLink(s.ownerCookie, s.projectId, "write");
+    const b = createUser(db, "B");
+    const bCookie = await authCookie(b);
+    expect((await join(l.token, bCookie)).status).toBe(200);
+    expect((await remove(s, b)).status).toBe(200);
+    const refused = await request(server, "GET", `/api/shared/${l.token}/project`, { cookie: bCookie });
+    expect(refused.status).toBe(403);
+    expect(refused.json()).toEqual(MOVED);
+    expect((await request(server, "GET", `/api/shared/${l.token}/project`)).status).toBe(200);
+  });
+
+  it("a link minted by the removed person stops working for everyone", async () => {
+    const s = await setup();
+    const b = await member(s.projectId, "admin", "B");
+    const m = await mintLink(b.cookie, s.projectId, "write");
+    const c = open(s.projectId, { shareToken: m.token });
+    await c.next("sync", { ms: 5000 });
+    expect((await remove(s, b.userId)).status).toBe(200);
+    await expectRevokeClose(c);
+    const row = db.prepare("SELECT is_active FROM share_links WHERE id = ?").get(m.id) as { is_active: number };
+    expect(row.is_active).toBe(0);
+    expect((await request(server, "GET", `/api/shares/${m.token}`)).status).not.toBe(200);
+  });
+
+  it("the removal answer names the link the person joined through", async () => {
+    const s = await setup();
+    const l = await mintLink(s.ownerCookie, s.projectId, "read");
+    const b = createUser(db, "B");
+    expect((await join(l.token, await authCookie(b))).status).toBe(200);
+    const first = await remove(s, b);
+    expect(first.status).toBe(200);
+    expect(first.json()).toEqual({ ok: true, joinedViaLink: l.id, linkStillActive: true });
+    const cId = createUser(db, "C");
+    expect((await join(l.token, await authCookie(cId))).status).toBe(200);
+    // revoking the link removes its people (D-403): put C's row back to ask about a link that is no longer active
+    const revoke = await request(server, "DELETE", `/api/projects/${s.projectId}/shares/${l.id}`, {
+      cookie: s.ownerCookie,
+    });
+    expect(revoke.status).toBe(200);
+    db.prepare(
+      "INSERT INTO collaborators (id, project_id, user_id, permission, added_via_share_link) VALUES (?, ?, ?, 'read', ?)",
+    ).run(randomUUID(), s.projectId, cId, l.id);
+    const second = await remove(s, cId);
+    expect(second.status).toBe(200);
+    expect(second.json()).toEqual({ ok: true, joinedViaLink: l.id, linkStillActive: false });
   });
 });
