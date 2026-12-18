@@ -58,6 +58,7 @@ impl Actor {
         // (bounded as above) and writes the live file if it gets it; it never writes a second
         // recovery file of the same version.
         let already_recovered = self.recovered_version == Some(self.version);
+        let unloading = matches!(self.phase, Phase::Unloading { .. });
         let (log_project, log_file) = (project_id.clone(), file_path.clone());
         #[cfg(test)]
         let hook_project = project_id.clone();
@@ -87,8 +88,19 @@ impl Actor {
                         // Cancelled before it got the guard: nothing written, stay dirty.
                         Guard::Cancelled => PersistResult::CapCheckFailed,
                         Guard::Held(g) => {
+                            let backup = (unloading && !already_recovered).then(|| job.clone());
                             let r = persist::run(&deps, job).await;
                             drop(g);
+                            // D-447.2: a final save refused by the quota is never dropped: the text goes
+                            // to a recovery file, the live file stays as it is.
+                            if let (PersistResult::OverQuota, Some(b)) = (&r, backup) {
+                                tracing::warn!(
+                                    "Yjs: the final save of {log_file:?} in project {log_project} was refused by the account quota; its text goes to a recovery file"
+                                );
+                                if write_recovery(&deps, b, guard_wait).await {
+                                    recovered_task.store(true, Ordering::SeqCst);
+                                }
+                            }
                             if already_recovered && r == PersistResult::Written {
                                 tracing::warn!(
                                     "Yjs: the guard of project {log_project} freed during the shutdown; {log_file:?} was written to the live file too (its recovery file stays)"
@@ -172,17 +184,17 @@ impl Actor {
                 self.disk_behind = true;
                 self.close_all(CLOSE_TOO_BIG, proto::DOC_TOO_LARGE);
             }
-            PersistResult::OverQuota => {
-                // D-440: as a guest cap: not written, not retried by the GC's final save.
-                self.dirty = self.version != f.version;
-                self.disk_behind = true;
-                self.close_all(CLOSE_TOO_BIG, crate::quota::QUOTA_CLOSE_REASON);
-            }
             // Skipped; stays dirty, so the next save (a later edit, or the GC) tries again.
             PersistResult::CapCheckFailed => {}
             // Stays dirty, so the GC's final save tries once more (ys:460-472).
-            PersistResult::WriteFailed { .. } => {
-                self.close_all(CLOSE_INTERNAL, proto::SAVE_FAILED);
+            // D-447.2: a save refused by the quota is handled like a failed write (dirty, retried
+            // with backoff, a recovery file at unload or shutdown); its sockets close 1009.
+            PersistResult::OverQuota | PersistResult::WriteFailed { .. } => {
+                if result == PersistResult::OverQuota {
+                    self.close_all(CLOSE_TOO_BIG, crate::quota::QUOTA_CLOSE_REASON);
+                } else {
+                    self.close_all(CLOSE_INTERNAL, proto::SAVE_FAILED);
+                }
                 // D-203: the save timer fires again after a growing delay.
                 self.save_failures = self.save_failures.saturating_add(1);
                 let at = Instant::now() + Duration::from_millis(retry_delay_ms(self.save_failures));

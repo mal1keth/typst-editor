@@ -684,3 +684,7 @@ Limits-backed ones are the `Limits` fields; `Config` holds the rest.
 
 Not in the table: the general settings (`PORT`, `NODE_ENV`, `JWT_SECRET`, `DATA_DIR`, `BASE_URL`,
 `CORS_ORIGIN`, GitHub and typst paths, the thumbnail and cleanup timers) are in docs/phase-r-cutover.md.
+
+### Quota checks never lower usage (D-447)
+
+A quota check never lowers the cached usage of an account (D-447.1): a write with `added <= removed` passes without touching the cache and the next walk sees the shrink, so writes refused afterwards (write budget, guest cap, failed save) cannot walk the figure down. Owner state (`invalid_before`, `released_total`, pendings) and the cached figure are evicted together (D-447.3). A `statvfs` failure lets the free-disk and inode guard pass (fail open) and is logged at ERROR once per failure (D-447.6); the account quota still applies. Two known limits (D-447.7): template copy prices the copy by raw file sizes, not blocks; and one history entry larger than a project's budget (for example a pull touching hundreds of large text files) prunes all of that project's earlier history, by design.

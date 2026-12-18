@@ -426,6 +426,8 @@ async fn delete_project(
     }
     // The directory is gone: no open document may save it back (§2.6).
     state.collab.discard(&dropped, None).await;
+    // D-447.5: a new project with this id must not read the old project's cached history bytes.
+    crate::history::forget_project_history_bytes(&dropped);
     Ok(Json(json!({ "ok": true })))
 }
 

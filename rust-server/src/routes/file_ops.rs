@@ -196,6 +196,8 @@ async fn upload(
     let file_path = file_path_from(&uri, &id, "upload")?;
     resolve_project_path(state.storage.projects_dir(), &id, Some(&file_path))?;
     let file_path = canonical_checked(&file_path)?;
+    // D-447.4: the destination obeys the same path limit as put_file.
+    move_path_limit(&file_path)?;
     let overwrite = uri.0.query().is_some_and(|q| {
         q.split('&').any(|kv| matches!(kv.split_once('='), Some(("overwrite", "1" | "true"))))
     });
@@ -503,6 +505,8 @@ async fn duplicate(
             }
             None => pick_copy_name(&f, taken).ok_or_else(exists_conflict)?,
         };
+        // D-447.4: the destination obeys the same path limit as put_file.
+        move_path_limit(&to)?;
         let to_full = resolve_project_path(st.projects_dir(), &i, Some(&to))?;
         if parent_blocked(&project_dir, &to_full) {
             return Err(exists_conflict());

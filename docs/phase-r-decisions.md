@@ -2127,3 +2127,23 @@ about five times a minute.
   little on the internet, where its receive window bounds it. Its average therefore stays above the floor for about
   (absorbed bytes / 32 KiB/s) seconds. The parity rows use a 2 MiB/s floor for this reason (`EXPORT_TEST_LIMITS`, which
   gains `grace_ms`, `moving_floor` and `large_bytes`).
+
+## D-447: Review of PR #34: checks never lower usage; a refused save never loses text
+Decision (amends D-440.4, D-441, D-446):
+1. A quota check never lowers the cached usage. A write with `added <= removed` passes without touching the cache;
+   the shrink is seen by the next walk. (Lowering inside the check, before the write, let a write refused afterwards
+   by the write budget, the guest cap or a failed save lower the figure again and again: a quota bypass.)
+2. A WebSocket save refused by the quota (`OverQuota`) keeps the document dirty and is handled like a failed write
+   (`WriteFailed`): the existing retry and backoff, and on unload or shutdown the existing recovery file. Its sockets
+   still close 1009 with the quota reason. A refused final save after the last socket left is never dropped.
+   Recovery files are not counted in usage (D-440.1); that is a known limit (one file per document, operator-visible).
+3. Owner state (`invalid_before`, `released_total`, pendings) and the owner's cached usage are evicted together.
+4. Upload and duplicate apply the path limit of D-444.5 (32 segments, 1024 bytes) to their destination.
+5. The history byte cache forgets a project when the project is deleted (the delete route and guest cleanup).
+6. A `statvfs` failure lets the free-disk and inode guard pass (fail open) with an ERROR log: refusing every write on
+   a platform or mount that cannot report free space would be an outage; the account quota still applies.
+7. Known limits, recorded: template copy prices the copy by raw file sizes, not blocks; one history entry larger
+   than a project's budget (for example a pull touching hundreds of large text files) prunes all of that project's
+   earlier history, by design (the entry just recorded is never pruned, D-446.6).
+Why: the cloud review of PR #34 (53247f9).
+Applies to: QF1, QF2.

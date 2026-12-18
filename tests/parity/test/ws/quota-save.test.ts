@@ -1,6 +1,6 @@
 // Rust only (D-440): WebSocket saves count against the project owner's account quota. Node has none.
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import * as Y from "yjs";
 import { authCookie } from "../../src/auth.js";
@@ -96,4 +96,52 @@ describe.skipIf(TARGET !== "rust")("account quota on WebSocket saves", () => {
     await until(() => diskOf(P) === "y= Hi", "the text was not saved", 10_000);
     expect(conn.ws.readyState).toBe(conn.ws.OPEN);
   }, 40_000);
+});
+
+// D-447.2: a save refused by the quota keeps the text: after the last socket is gone it ends in a recovery file.
+describe.skipIf(TARGET !== "rust")("a save refused by the quota is recovered at shutdown", () => {
+  const conns: WsConn[] = [];
+
+  afterAll(async () => {
+    for (const c of conns) c.terminate();
+    await stopAll();
+  });
+
+  function walk(dir: string): string[] {
+    if (!existsSync(dir)) return [];
+    const out: string[] = [];
+    for (const e of readdirSync(dir, { withFileTypes: true })) {
+      const p = join(dir, e.name);
+      if (e.isDirectory()) out.push(...walk(p));
+      else out.push(p);
+    }
+    return out;
+  }
+
+  it("writes a recovery file with the refused text on SIGTERM; the live file is unchanged", async () => {
+    const server = await startServer({
+      env: { ACCOUNT_QUOTA_MB: "1", QUOTA_LAND_WITHIN_MS: "1500", YJS_SAVE_DEBOUNCE_MS: "200", YJS_GC_MS: "600000" },
+    });
+    const db = openDb(server);
+    const user = createUser(db);
+    const cookie = await authCookie(user);
+    const initial = "x".repeat(800_000);
+    const P = createProject(server, db, user, { "main.typ": initial });
+    db.close();
+    const conn = connect(server, P, "main.typ", { cookie });
+    conns.push(conn);
+    const doc = syncDoc(await conn.next("sync", { ms: 15_000 }));
+    const before = Y.encodeStateVector(doc);
+    doc.getText("content").insert(0, "y".repeat(100));
+    conn.sendRaw(updateFrame(Y.encodeStateAsUpdate(doc, before)));
+    expect(await conn.closed).toEqual({ code: 1009, reason: QUOTA_REASON });
+    const live = join(projectDir(server, P), "main.typ");
+    expect(readFileSync(live, "utf8")).toBe(initial);
+    const exit = await server.stop("SIGTERM");
+    expect(exit.code).toBe(0);
+    const files = walk(join(server.dataDir, "recovery")).filter((f) => f.endsWith(".typ"));
+    expect(files.length).toBe(1);
+    expect(readFileSync(files[0], "utf8")).toBe("y".repeat(100) + initial);
+    expect(readFileSync(live, "utf8")).toBe(initial);
+  }, 60_000);
 });

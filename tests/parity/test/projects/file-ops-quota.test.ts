@@ -2,7 +2,7 @@
 //
 // Arithmetic (ACCOUNT_QUOTA_MB=1, so 1048576 bytes): write_cost counts a non-text file's bytes once and
 // every new file or folder at least 4096 bytes (one block).
-import { existsSync } from "node:fs";
+import { existsSync, readdirSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { authCookie } from "../../src/auth.js";
@@ -134,4 +134,60 @@ describe.skipIf(TARGET !== "rust")("upload and duplicate check the account quota
     expect(onDisk(id, "d/m.bin")).toBe(true);
     expect(onDisk(id, "m.bin")).toBe(false);
   });
+});
+
+// D-447.1: refused writes must not lower the cached usage. A non-growing check used to lower the cache before
+// the write budget refused the write, so repeated refused uploads walked the cached figure down.
+describe.skipIf(TARGET !== "rust")("refused uploads never lower the account usage", () => {
+  let server: TestServer;
+  let db: Db;
+
+  beforeAll(async () => {
+    server = await startServer({ env: { ACCOUNT_QUOTA_MB: "8", QUOTA_LAND_WITHIN_MS: "60000" } });
+    db = openDb(server);
+  }, 90_000);
+
+  afterAll(async () => {
+    db?.close();
+    await stopAll();
+  });
+
+  it("uploads refused 429 by the write budget leave room for nothing more than the quota", async () => {
+    const user = createUser(db, "Bypass owner");
+    const cookie = await authCookie(user);
+    const id = createProject(server, db, user, { "main.typ": "= Hi\n", "big.bin": Buffer.alloc(6 * MB, 1) });
+    const upload = (n: number) =>
+      request(server, "PUT", `/api/projects/${id}/upload/big.bin?overwrite=1`, { cookie, body: Buffer.alloc(n, 1) });
+
+    // Drain the owner's write budget (256 MiB): same-size overwrites of big.bin, then 1 MB overwrites of a
+    // side file, until the budget refuses a 1 MB upload.
+    const side = (n: number) =>
+      request(server, "PUT", `/api/projects/${id}/upload/side.bin?overwrite=1`, { cookie, body: Buffer.alloc(n, 1) });
+    let drained = false;
+    for (let i = 0; i < 80 && !drained; i++) drained = (await upload(6 * MB)).status === 429;
+    expect(drained).toBe(true);
+    drained = false;
+    for (let i = 0; i < 20 && !drained; i++) drained = (await side(MB)).status === 429;
+    expect(drained).toBe(true);
+    expect(statSync(join(projectDir(server, id), "big.bin")).size).toBe(6 * MB);
+
+    // A 1 MB replacement of the 6 MB file shrinks it, but the budget refuses it every time.
+    const before = statSync(join(projectDir(server, id), "big.bin")).size;
+    for (let i = 0; i < 6; i++) expect((await upload(MB)).status).toBe(429);
+    expect(statSync(join(projectDir(server, id), "big.bin")).size).toBe(before);
+
+    // The refused uploads lowered nothing: a new 4 MB file still does not fit beside the 6 MB one.
+    const put = await request(server, "PUT", `/api/projects/${id}/files/new.txt`, {
+      cookie,
+      json: { content: "a".repeat(4 * MB) },
+    });
+    expect(put.status).toBe(413);
+    expect(put.json<{ code: string }>().code).toBe("quota_exceeded");
+    expect(existsSync(join(projectDir(server, id), "new.txt"))).toBe(false);
+    const held = readdirSync(projectDir(server, id)).reduce(
+      (n, f) => n + statSync(join(projectDir(server, id), f)).size,
+      0,
+    );
+    expect(held).toBeLessThanOrEqual(8 * MB);
+  }, 240_000);
 });

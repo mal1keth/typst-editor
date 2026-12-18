@@ -206,12 +206,6 @@ impl Quota {
         map.insert(owner_id.to_string(), Usage { bytes, measured_at: now });
     }
 
-    fn lower(&self, owner_id: &str, by: u64) {
-        if let Some(u) = self.lock().get_mut(owner_id) {
-            u.bytes = u.bytes.saturating_sub(by);
-        }
-    }
-
     fn slot(&self, owner_id: &str) -> Arc<Slot> {
         let mut map = self.inner.slots.lock().unwrap_or_else(|p| p.into_inner());
         map.retain(|_, w| w.strong_count() > 0);
@@ -229,9 +223,29 @@ impl Quota {
     }
 
     fn with_state<R>(&self, owner_id: &str, f: impl FnOnce(&mut OwnerState) -> R) -> R {
+        self.with_state_capped(owner_id, MAX_CACHED_ACCOUNTS, f)
+    }
+
+    /// `with_state` with the owner cap given (a test seam). An owner whose state is trimmed past the cap
+    /// loses its cached usage in the same step (D-447.3), so a figure never outlives the invalid_before /
+    /// released_total / pendings that guard it.
+    fn with_state_capped<R>(&self, owner_id: &str, cap: usize, f: impl FnOnce(&mut OwnerState) -> R) -> R {
         let mut map = self.inner.owners.lock().unwrap_or_else(|p| p.into_inner());
-        if !map.contains_key(owner_id) && map.len() >= MAX_CACHED_ACCOUNTS {
-            map.retain(|_, st| st.reserved > 0 || !st.pendings.is_empty());
+        if !map.contains_key(owner_id) && map.len() >= cap {
+            let mut evicted: Vec<String> = Vec::new();
+            map.retain(|k, st| {
+                let keep = st.reserved > 0 || !st.pendings.is_empty();
+                if !keep {
+                    evicted.push(k.clone());
+                }
+                keep
+            });
+            if !evicted.is_empty() {
+                let mut usage = self.lock();
+                for k in &evicted {
+                    usage.remove(k);
+                }
+            }
         }
         f(map.entry(owner_id.to_string()).or_default())
     }
@@ -323,7 +337,12 @@ pub fn free_inodes(path: &Path) -> Option<u64> {
     let mut s: libc::statvfs = unsafe { std::mem::zeroed() };
     // SAFETY: `c` is a valid NUL-terminated path and `s` is a zeroed statvfs the call fills in.
     let rc = unsafe { libc::statvfs(c.as_ptr(), &mut s) };
-    if rc != 0 || s.f_files == 0 {
+    if rc != 0 {
+        // D-447.6: fail open (the inode guard passes), logged.
+        tracing::error!("statvfs failed on the data directory; inode guard passes (D-447.6)");
+        return None;
+    }
+    if s.f_files == 0 {
         return None;
     }
     #[allow(clippy::unnecessary_cast)] // the field widths differ between Linux and macOS
@@ -476,7 +495,7 @@ fn check_locked(
         return Ok(None);
     }
     if added <= removed {
-        q.lower(owner_id, removed - added);
+        // D-447.1: a check never lowers the cached usage; the next walk sees the shrink.
         return Ok(None);
     }
     let growth = added - removed;
@@ -484,10 +503,14 @@ fn check_locked(
     // not grow the files passes them.
     let file_growth = opts.file_added.min(added).saturating_sub(removed);
     if opts.disk_guard && q.inner.min_free_bytes > 0 && file_growth > 0 {
-        if let Some(free) = free_disk_bytes(&q.inner.data_dir) {
-            if free < q.inner.min_free_bytes.saturating_add(file_growth) {
-                return Ok(Some(Refusal::DiskFull));
+        // D-447.6: a statvfs failure is logged and the guard passes (fail open); the account quota still applies.
+        match free_disk_bytes(&q.inner.data_dir) {
+            Some(free) => {
+                if free < q.inner.min_free_bytes.saturating_add(file_growth) {
+                    return Ok(Some(Refusal::DiskFull));
+                }
             }
+            None => tracing::error!("statvfs failed on the data directory; free-disk guard passes (D-447.6)"),
         }
         if free_inodes(&q.inner.data_dir).is_some_and(|n| n < MIN_FREE_INODES) {
             return Ok(Some(Refusal::DiskFull));
@@ -926,10 +949,36 @@ mod tests {
             check_owner_at(&db, &s, "u", 1, 0, t0).unwrap(),
             Some(Refusal::Quota { limit_bytes: 100_000 })
         );
-        assert_eq!(check_owner_at(&db, &s, "u", 5000, 6000, t0).unwrap(), None);
-        assert_eq!(s.quota().cached_usage("u"), Some(89_000));
-        assert_eq!(check_owner_at(&db, &s, "u", 1000, 0, t0).unwrap(), None);
-        assert_eq!(s.quota().cached_usage("u"), Some(89_000));
+        // D-447.1: a passing non-growing check leaves the cached figure unchanged.
+        for _ in 0..5 {
+            assert_eq!(check_owner_at(&db, &s, "u", 5000, 6000, t0).unwrap(), None);
+            assert_eq!(s.quota().cached_usage("u"), Some(90_000));
+        }
+        // ... so a growing write at the limit is still refused afterwards.
+        assert_eq!(
+            check_owner_at(&db, &s, "u", 1000, 0, t0).unwrap(),
+            Some(Refusal::Quota { limit_bytes: 100_000 })
+        );
+    }
+
+    #[test]
+    fn owner_state_and_usage_are_evicted_together() {
+        let (_d, _db, s) = setup(100_000, 0);
+        let q = s.quota();
+        let t0 = Instant::now();
+        q.store("a", 5, t0);
+        q.store("b", 6, t0);
+        q.store("c", 7, t0);
+        q.with_state_capped("a", 2, |st| st.invalid_before = Some(t0));
+        q.with_state_capped("b", 2, |st| st.reserved = 1);
+        assert_eq!(q.cached_usage("a"), Some(5));
+        // A third owner past the cap trims the idle owner "a" together with its cached figure.
+        q.with_state_capped("c", 2, |_| ());
+        assert_eq!(q.cached_usage("a"), None);
+        assert_eq!(q.released_total("a"), 0);
+        // "b" holds a reservation: state and figure both stay.
+        assert_eq!(q.cached_usage("b"), Some(6));
+        assert_eq!(q.reserved_bytes("b"), 1);
     }
 
     #[test]
