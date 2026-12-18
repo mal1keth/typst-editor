@@ -22,6 +22,7 @@
 
 #[path = "frames.rs"]
 mod frames;
+mod reload;
 mod save;
 pub use save::{scan_recovery, write_recovery_file};
 #[cfg(test)]
@@ -431,6 +432,7 @@ impl Actor {
             DocCmd::Evict { reply } => {
                 let _ = reply.send(self.evict());
             }
+            DocCmd::Reload { reply } => self.reload(reply),
         }
     }
 
@@ -895,7 +897,10 @@ fn answer_gone(cmd: DocCmd) {
         DocCmd::Attach { reply, .. } => {
             let _ = reply.send(AttachReply::Gone);
         }
-        DocCmd::Flush { reply, .. } | DocCmd::Discard { reply } | DocCmd::Shutdown { reply } => {
+        DocCmd::Flush { reply, .. }
+        | DocCmd::Discard { reply }
+        | DocCmd::Shutdown { reply }
+        | DocCmd::Reload { reply } => {
             let _ = reply.send(());
         }
         DocCmd::LiveText { reply } => {

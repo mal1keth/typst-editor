@@ -1282,3 +1282,48 @@ default 64 MiB; env `YJS_HISTORY_QUEUE_MAX_BYTES`); when either bound is hit, a 
 coalesces with the last queued Restore (keeping the earliest "before" and the latest "after"); anything merged away is
 logged at WARN with the document and counts. (2) Share-link minting counts active links and inserts in one SQLite
 transaction (BEGIN IMMEDIATE), so concurrent mints cannot exceed 100.
+
+## D-300 to D-303, D-315: Outside writes reach the live document (Stage A of the file-handling work)
+Reconnect follow-up 3 and audit C7, decided 2026-12-18. Before this, put_file, create_file and the GitHub pull and
+auto-pull wrote only the disk; an open document (held 60 s, or by any tab) kept the old text, and its next save wrote it
+back.
+
+## D-300: One entry point, `Collab::reload_locked`
+`Collab::reload_locked(&guard, project_id, path)` (path = a file, a folder, or the whole project) sends the new
+`DocCmd::Reload` to every open document there and waits for each answer. The caller holds the project guard and has
+finished writing. The actor (ws/doc/reload.rs) re-reads its file:
+- Missing: the document is discarded as a delete discards it (1008 "This file was deleted"), unless it was opened on a
+  missing path and never edited.
+- Present: the differing middle (common prefix and suffix in chars, offsets in UTF-16 units) is replaced in one
+  transaction on main and sent to every socket as an incremental update. The lineage does not change, so open tabs
+  apply it as a remote edit. The known deletes and the mirror follow, the line-ending style becomes the disk's, and the
+  document is clean against the disk: a save still waiting for the guard is cancelled, the save timer is cleared, the
+  disk hash, the previous content and the epoch are updated, and every socket gets `saved` as after a completed save.
+
+## D-301: Flush, write, reload under one guard
+put_file, create_file (files), the GitHub pull and auto-pull hold the project guard as an `Arc`. They call
+`flush_locked` for the path first, so unsaved edits reach the disk and history through the normal save. Then they write,
+then call `reload_locked`. put_file's history "old" is the disk copy read after the flush. The pulls reload even when the
+import failed half-way, then return its error. A client edit that lands between the flush and the reload is replaced:
+the outside write wins.
+
+## D-302: The web client does not save over HTTP while a collaboration may write the file
+`collaborationOwnsFile(state)` (yjs-setup.ts) is true from a collaboration's creation until it stops for good (1008 or
+1009) or is destroyed. A tab stopped by cost refusals still owns its file. EditorLayout's three HTTP save sites (the
+debounced autosave, flushSave and the push's pre-save) use it instead of `collaborationSaves`. With D-300, a pre-sync PUT
+of text loaded before co-writers' edits would erase those edits live. Typing before the first sync is rebased onto the
+server's text at the sync. A `beforeunload` guard warns when the active file's collaboration has not synced and the
+editor's text differs from the text it opened with.
+
+## D-303: Parity rows for Rust-only behaviour
+New behaviour gets rows that run on Rust and skip on Node (`describe.skipIf(TARGET === "node")`). A changed Rust-only row
+is edited in place with a title that states the new behaviour. Rows here: tests/parity/test/ws/outside-writes.test.ts.
+The live-text PUT row now asserts that the open document takes the PUT text.
+
+## D-315: Review fixes (cold read)
+create_file also flushes the path before writing. A read error in the reload discards the document as a missing file
+does, since keeping its text would let a later save write it back. Edits that no completed save recorded (the flush to
+reload race, or a save cancelled by the reload) are recorded as one history entry before the reset, as a restore records
+its unsaved part. So the outside write wins, and the replaced text stays in History. Known limit: the reload's
+transaction does not meet the growth ceilings that client frames meet; a large replacement is compacted by the existing
+quiet-moment path.

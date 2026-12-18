@@ -4,6 +4,7 @@ import * as Y from "yjs";
 import { ChangeSet } from "@codemirror/state";
 import {
   applyLocalChange,
+  collaborationOwnsFile,
   collaborationSaves,
   LARGE_LOCAL_SEND_BYTES,
   MAX_COST_REFUSALS,
@@ -231,5 +232,54 @@ describe("cost refusals (D-120)", () => {
     const n = FakeWebSocket.instances.length;
     vi.advanceTimersByTime(120_000);
     expect(FakeWebSocket.instances.length).toBe(n);
+  });
+});
+
+describe("collaborationOwnsFile (D-302)", () => {
+  const states: CollabState[] = [];
+  let n = 0;
+  // A fresh file per test: a collaboration left draining by an earlier test is reused by key.
+  const start = () => ({
+    state: setupCollaboration(
+      "p-owns", `f${n++}.typ`, "", () => {}, () => {}, undefined, undefined, undefined,
+      undefined, undefined, vi.fn(),
+    ),
+  });
+  beforeEach(() => {
+    vi.useFakeTimers();
+    FakeWebSocket.instances = [];
+    vi.stubGlobal("WebSocket", FakeWebSocket);
+  });
+  afterEach(() => {
+    for (const s of states.splice(0)) s.destroy();
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  it("owns the file before its first sync, while collaborationSaves is false", () => {
+    const { state } = start();
+    states.push(state);
+    expect(collaborationOwnsFile(state)).toBe(true);
+    expect(collaborationSaves(state)).toBe(false);
+  });
+
+  it("no longer owns the file after a 1008 close", () => {
+    const { state } = start();
+    states.push(state);
+    const ws = connectAndSync(false);
+    expect(collaborationOwnsFile(state)).toBe(true);
+    ws.serverClose(1008, "denied");
+    expect(collaborationOwnsFile(state)).toBe(false);
+  });
+
+  it("no longer owns the file after destroy", () => {
+    const { state } = start();
+    expect(collaborationOwnsFile(state)).toBe(true);
+    state.destroy();
+    expect(collaborationOwnsFile(state)).toBe(false);
+  });
+
+  it("does not own the file without a collaboration", () => {
+    expect(collaborationOwnsFile(null)).toBe(false);
   });
 });

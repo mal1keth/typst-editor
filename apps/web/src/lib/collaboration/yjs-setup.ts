@@ -87,6 +87,8 @@ interface Controls {
   /** See textSource. */
   onSync(listener: () => void): () => void;
   saves(): boolean;
+  /** D-302: see collaborationOwnsFile. */
+  owns(): boolean;
   flush(): void;
   whenSaved(timeoutMs: number): Promise<boolean>;
   /** Unsaved local changes that a destroy would lose. */
@@ -142,6 +144,15 @@ interface SaveWaiter {
  */
 export function collaborationSaves(state: CollabState | null): boolean {
   return state !== null && (controls.get(state)?.saves() ?? false);
+}
+
+/**
+ * D-302: whether the collaboration is, or will be once it syncs, the only writer of its file from this tab:
+ * from its creation until it stops for good (closed 1008 or 1009) or is destroyed. A tab that stopped after
+ * repeated cost refusals still owns it (its edits are kept for the next reconnect).
+ */
+export function collaborationOwnsFile(state: CollabState | null): boolean {
+  return state !== null && (controls.get(state)?.owns() ?? false);
 }
 
 /**
@@ -543,6 +554,7 @@ export function setupCollaboration(
       };
     },
     saves: () => hasSynced && (!stopped || costStopped) && !destroyed,
+    owns: () => (!stopped || costStopped) && !destroyed,
     unsaved: () =>
       hasSynced &&
       canWrite &&

@@ -100,4 +100,8 @@ pub enum DocCmd {
     /// D-121.3: a cap needs room. Unload now if no socket is attached and nothing is unsaved (no
     /// changes, no save in flight; so nothing is saved); answers whether the document is gone.
     Evict { reply: oneshot::Sender<bool> },
+    /// D-300: an outside write (HTTP route or GitHub pull) changed the file on disk under the
+    /// caller's project guard; the document takes the disk's text now (an incremental update to
+    /// every socket, then clean against the disk), or is discarded if the file is gone.
+    Reload { reply: oneshot::Sender<()> },
 }

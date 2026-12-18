@@ -25,7 +25,8 @@ import { perf } from "@/lib/perf";
 import { normalizeLineEndings } from "@/lib/lineEndings";
 import {
   setupCollaboration,
-  collaborationSaves,
+  collaborationOwnsFile,
+  textSource,
   whenProjectSaved,
   releaseCollaboration,
   type CollabState,
@@ -161,6 +162,10 @@ export function EditorLayout({
   // Content ref — always has the latest file content, updated by handleChange.
   // Read by the compile hook without triggering re-renders.
   const contentRef = useRef<string | null>(null);
+  // The text the active file was opened with (D-302 beforeunload guard).
+  const openedTextRef = useRef<string | null>(null);
+  const readOnlyRef = useRef(readOnly);
+  readOnlyRef.current = readOnly;
 
   // Track modified (unsaved) files — stores path → saved content for comparison
   const [modifiedFiles, setModifiedFiles] = useState<Set<string>>(new Set());
@@ -172,6 +177,7 @@ export function EditorLayout({
   const editorInitialContent = useMemo(() => {
     const content = useProjectStore.getState().activeFileContent;
     contentRef.current = content;
+    openedTextRef.current = content;
     // Store the saved version for modification detection
     if (activeFilePath && content !== null) {
       savedContentRef.current.set(activeFilePath, content);
@@ -264,8 +270,23 @@ export function EditorLayout({
     return () => { cancelled = true; };
   }, [projectId, currentProject?.githubRepoFullName, shareToken, templateSlug, loadProject, resetModifiedState]);
 
+  // D-302: warn before closing a tab whose unsynced edits the collaboration
+  // would still have to write. Reads refs only.
+  useEffect(() => {
+    const onBeforeUnload = (event: BeforeUnloadEvent) => {
+      const collab = collabRef.current;
+      if (!collab || !collaborationOwnsFile(collab)) return;
+      if (textSource(collab).synced() || readOnlyRef.current) return;
+      if (contentRef.current === openedTextRef.current) return;
+      event.preventDefault();
+      event.returnValue = "";
+    };
+    window.addEventListener("beforeunload", onBeforeUnload);
+    return () => window.removeEventListener("beforeunload", onBeforeUnload);
+  }, []);
+
   // Flush pending save immediately (called before file switch / history
-  // toggle). Not over HTTP while the collaboration saves the file (see
+  // toggle). Not over HTTP while a collaboration owns the file (D-302; see
   // handleChange).
   const flushSave = useCallback(() => {
     if (saveTimerRef.current) {
@@ -276,7 +297,7 @@ export function EditorLayout({
       const content = contentRef.current;
       if (path && content !== null && !readOnly && !shareToken) {
         setActiveFileContent(content);
-        if (!collaborationSaves(collabRef.current)) {
+        if (!collaborationOwnsFile(collabRef.current)) {
           editorHandleRef.current?.notePresyncSave(content);
           saveFile(path, content);
         }
@@ -406,10 +427,9 @@ export function EditorLayout({
       // Debounced HTTP save. Skip for read-only and for share-token sessions —
       // share writers persist through the Yjs WebSocket, and the HTTP route
       // requires real auth which they don't have. Skipped too while the
-      // collaboration saves the file (checked when the timer fires): the editor
-      // now holds other writers' edits, but the Yjs save is still the only
-      // writer while collaborating. It saves over HTTP before the first sync,
-      // if the socket never syncs, and after a 1008 or 1009 close.
+      // collaboration owns the file (checked when the timer fires): the HTTP
+      // save runs only when the file has no collaboration or its collaboration
+      // stopped for good (D-302).
       if (local && !readOnly && !shareToken) {
         if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
         saveTimerRef.current = setTimeout(() => {
@@ -418,10 +438,10 @@ export function EditorLayout({
             const content = contentRef.current;
             if (content === null) return;
             setActiveFileContent(content);
-            if (collaborationSaves(collabRef.current)) return;
-            // Before the first sync this HTTP save is the only writer; telling
-            // the editor lets it rebase typing made after this save, not
-            // before it, onto the server's text (no doubling).
+            if (collaborationOwnsFile(collabRef.current)) return;
+            // With no live collaboration this HTTP save is the only writer;
+            // telling the editor lets it rebase typing made after this save,
+            // not before it, onto the server's text (no doubling).
             editorHandleRef.current?.notePresyncSave(content);
             const save = perf?.begin("tp:http-save");
             const saving = saveFile(activeFilePath, content);
@@ -751,13 +771,15 @@ export function EditorLayout({
                         }
                         const path = useProjectStore.getState().activeFilePath;
                         const content = contentRef.current;
-                        // A collaboration that saves writes this tab's file
-                        // itself (see handleChange), so skip the HTTP save.
+                        // A collaboration that owns the file writes it itself
+                        // (see handleChange), so skip the HTTP save: it runs
+                        // only without a collaboration or after one stopped
+                        // for good (D-302).
                         // Either way, wait for every collaboration of the
                         // project, including files left with unsaved edits.
                         // A throw is shown by the panel and stops the push
                         // from sending older files.
-                        if (collaborationSaves(collabRef.current)) {
+                        if (collaborationOwnsFile(collabRef.current)) {
                           if (path && content !== null) setActiveFileContent(content);
                         } else if (path && content !== null && !readOnly) {
                           setActiveFileContent(content);
