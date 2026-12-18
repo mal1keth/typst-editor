@@ -6,7 +6,7 @@ Node paths are relative to `apps/server/src/`, Rust paths to `rust-server/src/`,
 
 Status: **done** = Rust matches Node. **missing** = no Rust code for it. **different** = Rust code exists and behaves differently (the Notes say how). **n/a** = not a parity item (listed so nobody looks for it). Rust-only improvements are counted as **missing**: Rust must add them, Node does not have them.
 
-Counts (rows with a status, all sections): **done** 50, **missing** 89, **different** 67, n/a 4, after WS-14 marked section 5 done (2026-12-18; on 2026-12-16: done 30, missing 101, different 75). Rows of other sections were not re-checked.
+Counts (rows with a status, all sections): **done** 51, **missing** 89, **different** 66, n/a 4, after WS-14 marked section 5 done (2026-12-18; on 2026-12-16: done 30, missing 101, different 75). Rows of other sections were not re-checked.
 
 ## 0. Facts that apply to every Rust row
 
@@ -43,7 +43,7 @@ Counts (rows with a status, all sections): **done** 50, **missing** 89, **differ
 | `edit_history_project_idx` (project_id, created_at) | `db/init.ts:109` | — | **missing** | |
 | `edit_history_files` (id, history_id FK cascade, file_path, diff_type default 'modify', unified_diff) | `db/init.ts:111-117` | — | **missing** | diff_type ∈ create, modify, delete. |
 | `edit_history_files_idx` (history_id) | `db/init.ts:119` | — | **missing** | |
-| Migration: `CREATE … IF NOT EXISTS`, then `addColumnIfMissing` (checks `PRAGMA table_info`) for 9 columns, then the slug index; idempotent; upgrades a pre-Release-1 DB in place | `db/init.ts:16-25, 31-138` | `db/schema.rs:80-81` | **different** | Rust runs one blind `ALTER TABLE users ADD COLUMN password_hash` and ignores the error. |
+| Migration: `CREATE … IF NOT EXISTS`, then `addColumnIfMissing` (checks `PRAGMA table_info`) for 9 columns, then the slug index; idempotent; upgrades a pre-Release-1 DB in place | `db/init.ts:16-25, 31-138` | `db/schema.rs` (`migrate`, `run`, `baseline`) | **done** | Same statements as migration 1 `baseline` (D-400). Rust-only improvement: numbered migrations recorded in `schema_version`, each in one `BEGIN IMMEDIATE` transaction, so concurrent starts serialise; Node ignores the table and still runs on a migrated database (D-401, `compat/cross-server.test.ts`). |
 | PRAGMAs `journal_mode = WAL`, `foreign_keys = ON` | `db/index.ts:14-15` (one connection) | `db/mod.rs:27` | **different** | Rust sets them on one connection of a pool of 10. `foreign_keys` is per connection, so the other 9 run without cascades. Neither sets `busy_timeout`. |
 | DB file `<DATA_DIR>/db.sqlite` | `db/index.ts:12` | `db/mod.rs:13-16` | **different** | Rust: `<parent of DATA_DIR>/editor.db`. |
 | Project files `<DATA_DIR>/projects/<id>/<path>` | `lib/storage.ts:7-8, 63-79` | `storage/mod.rs:5-13` | **different** | Rust: `<DATA_DIR>/<id>/<path>`; its DATA_DIR means Node's `DATA_DIR/projects`. |
