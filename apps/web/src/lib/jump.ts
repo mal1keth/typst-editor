@@ -13,3 +13,11 @@ export interface PreviewPosition {
 
 /** Marks editor transactions made by a jump (so they are not treated as user navigation). */
 export const jumpAnnotation = Annotation.define<boolean>();
+
+/** A text item's box on a preview page, in Typst pt, top-left origin (docs/swarm/preview-hover H-002). */
+export interface TextBox {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}

@@ -1,8 +1,9 @@
 # typst-ts-compiler (patched typst.ts compiler)
 
-Upstream typst.ts `v0.7.0-rc2` (pinned in `UPSTREAM`) plus `jump.patch`, which adds three methods to the
-wasm `TypstCompiler`: `jump_from_click(page, x, y)`, `jump_from_cursor(path, utf16_offset)` and `clear_jump()`
-(preview click to source, and source cursor to preview position, via `typst-ide`). Nothing from
+Upstream typst.ts `v0.7.0-rc2` (pinned in `UPSTREAM`) plus `jump.patch`, which adds four methods to the
+wasm `TypstCompiler`: `jump_from_click(page, x, y)`, `jump_from_cursor(path, utf16_offset)`, `text_at(page, x, y)` and
+`clear_jump()` (preview click to source, and source cursor to preview position, via `typst-ide`; the text item box under a
+preview point). Nothing from
 upstream is vendored; the build clones it.
 
 ## Getting the compiler
@@ -113,6 +114,15 @@ successful paged compile. Item 2: `jump_from_cursor` takes a UTF-16 `offset`, so
 Item 3 caveats: `FileId` interning in `jump_from_cursor` is never freed (pass only project paths), and build.sh's lock
 is a best-effort mkdir lock (it can race only if a build is SIGKILLed while others wait). `reset()` does not clear the
 jump state; the app calls `clear_jump()` when it remounts a project.
+
+H-002: `text_at(page, x, y)` gives `undefined` or `{ x, y, w, h }` (pt, page coordinates, top-left origin, `w > 0`, `h > 0`):
+the axis-aligned page-space box of the topmost text item whose box contains the point. An item box runs from the item position
+to position + `text.width()` and from baseline − ascender to baseline + |descender| (font metrics at the text size), edges
+inclusive. The traversal mirrors `typst_ide::jump_from_click` (items in reverse order; a group maps the point by the inverse
+of its transform relative to its position, and is skipped when that transform is not invertible or its clip does not contain
+the mapped point). It uses the same jump state and caveats as `jump_from_click`: last successful paged compile of any kind,
+`clear_jump()` makes it `undefined`, and an invalid `page` (non-finite, negative, fractional, out of range) or non-finite
+`x`/`y` gives `undefined`.
 
 ## Toolchain
 

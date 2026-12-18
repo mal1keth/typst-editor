@@ -55,7 +55,7 @@ import {
   serverDoc,
   structCount,
   type Built,
-} from "../../../../apps/server/scripts/crdt-bench/shapes.js";
+} from "../../crdt-bench/shapes.js";
 
 const LOAD = loadavg()[0];
 const WANTED = process.env.PARITY_WS_LATENCY === "1" && TARGET === "rust";

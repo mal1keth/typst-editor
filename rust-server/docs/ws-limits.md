@@ -1,5 +1,9 @@
 # WebSocket limits for yrs (WS-13: plan §3.6, C1-C7)
 
+> The Node server was retired in cut-over step 7 (D-229). The CRDT bench moved from `apps/server/scripts/crdt-bench/`
+> to `tests/parity/crdt-bench/`; run it from `tests/parity` (commands below are updated). Its Yjs idle-server row is
+> no longer measured.
+
 Every number of `rust-server/src/ws/limits.rs` that depends on the CRDT (plan §8.2 R4), measured on
 yrs. Each section gives the constant, its value, how it was measured, and its margin. Where a rule of
 §3.6 has no value that satisfies it, the value is **left as it was** and the conflict is reported
@@ -336,10 +340,11 @@ relied on the 250 ms default deadline: the ones that need a short deadline alrea
   `examples/crdt_bench` and the server, with the vendored yrs 0.28.2 plus D-047's split patch and the
   inspect patch.
 - Every process ran under `bash .swarm/heavy.sh` (one heavy job on the machine at a time), started by
-  `apps/server/scripts/crdt-bench/run.ts --calib`:
+  `tests/parity/crdt-bench/run.ts --calib` (in `apps/server/scripts/crdt-bench/` at the time):
   ```
-  node --import tsx scripts/crdt-bench/fixtures.ts "$FIX" && node --import tsx scripts/crdt-bench/fixtures.ts "$FIX" --calib
-  bash .swarm/heavy.sh bash -c 'cd apps/server && node --import tsx scripts/crdt-bench/run.ts --fix "$FIX" --calib'
+  cd tests/parity
+  node --import tsx crdt-bench/fixtures.ts "$FIX" && node --import tsx crdt-bench/fixtures.ts "$FIX" --calib
+  bash ../../.swarm/heavy.sh node --import tsx crdt-bench/run.ts --fix "$FIX" --calib
   ```
   It runs 3 rounds, each round running every scenario once in a fresh process, so a change of load
   spreads over all scenarios. It samples the 1-minute load average before each process. Every time
@@ -554,7 +559,7 @@ are unaffected.
 Do this as part of the sizing step of [docs/phase-r-cutover.md](../../docs/phase-r-cutover.md) ("Size
 the collaboration limits for the VPS"). On the VPS, with the release build and nothing else running:
 
-1. `node --import tsx scripts/crdt-bench/fixtures.ts $FIX && … --calib`, then `run.ts --fix $FIX
+1. In `tests/parity`: `node --import tsx crdt-bench/fixtures.ts $FIX && … --calib`, then `run.ts --fix $FIX
    --calib --bin <release crdt_bench> --server-bin <release server>`.
 2. Compare the slowdown against this machine. If any k is more than 4× this file's value, the 4×
    assumption is wrong: recompute L = 125 ms / k for `max_covered` and `max_integration_steps`.

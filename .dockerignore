@@ -1,9 +1,7 @@
-# Keep host-only files out of the build context. The image installs its own
-# dependencies and builds the web app itself; anything below would only be a
-# stale leftover or a secret baked into a layer. The Dockerfile copies the
-# root package files, apps/web/ (src, public, configs), the server's
-# package.json, tsconfig.json and src/, templates/ and docker-entrypoint.sh;
-# none of what it needs is listed here.
+# Keep host-only files out of the build context. The only image is
+# rust-server/Dockerfile, and BuildKit reads rust-server/Dockerfile.dockerignore
+# for it; this file covers any other build from the repo root. Anything below
+# would only be a stale leftover or a secret baked into a layer.
 
 # Dependencies and build output from the host
 **/node_modules

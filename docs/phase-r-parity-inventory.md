@@ -1,5 +1,9 @@
 # Phase R parity inventory: `apps/server` (Node) vs `rust-server` (Rust)
 
+> The Node server was retired in cut-over step 7 (D-229, `docs/phase-r-decisions.md`): it is no longer the
+> emergency rollback (a rollback is to a previous Rust image tag). `apps/server` paths below refer to the code
+> before that commit (git history).
+
 Written 2026-12-16 against the integration branch `test/feat-phase-r-rust-660236` at `a4bf284` (= `origin/main`). Node line numbers are those of `a4bf284`; leaf K0-02 (D-004 hooks, merged the same day) has since shifted a few lines in `routes/auth.ts`, `routes/github.ts`, `lib/thumbnails.ts`, `lib/cleanup.ts` and `index.ts` by one to five. The Rust code is unchanged since 2026-03-05. Decisions D-006 to D-009 in `docs/phase-r-decisions.md` say which Node bugs Rust does not copy (D-009); the rows below cite them.
 
 Node paths are relative to `apps/server/src/`, Rust paths to `rust-server/src/`, unless a path starts with a top-level directory.
@@ -48,7 +52,7 @@ Counts (rows with a status, all sections): **done** 61, **missing** 89, **differ
 | DB file `<DATA_DIR>/db.sqlite` | `db/index.ts:12` | `db/mod.rs:13-16` | **different** | Rust: `<parent of DATA_DIR>/editor.db`. |
 | Project files `<DATA_DIR>/projects/<id>/<path>` | `lib/storage.ts:7-8, 63-79` | `storage/mod.rs:5-13` | **different** | Rust: `<DATA_DIR>/<id>/<path>`; its DATA_DIR means Node's `DATA_DIR/projects`. |
 | Thumbnails `<DATA_DIR>/thumbnails/<slug>.png`, package dir `thumbnails/.typst-packages/`, temp files `.<slug>.<nanoid 8>.tmp.png` | `lib/thumbnails.ts:24-37, 157` | — | **missing** | |
-| DATA_DIR default `apps/server/data`, anchored to the source file, not the cwd; `/app/apps/server/data` in Docker | `db/index.ts:9`, `lib/storage.ts:7`, `Dockerfile:77`, `docker-compose.yml:8` | `config.rs:30-31` | **different** | Rust: `data/projects` relative to the cwd. |
+| DATA_DIR default `apps/server/data`, anchored to the source file, not the cwd; `/app/apps/server/data` in Docker | `db/index.ts:9`, `lib/storage.ts:7`, retired Node `Dockerfile:77`, `docker-compose.yml:8` | `config.rs:30-31` | **different** | Rust: `data/projects` relative to the cwd. |
 | DATA_DIR and `DATA_DIR/projects` created at start | `db/index.ts:10`, `lib/storage.ts:9` | `db/mod.rs:11` | **different** | Rust creates DATA_DIR only. |
 | Timestamps the app writes: ISO-8601 UTC with ms (`toISOString()`) for users.updated_at, projects.updated_at, users.last_seen_at, project_files.last_modified (PUT), share_links.expires_at; created_at and first values come from SQLite `datetime('now')` ("YYYY-MM-DD HH:MM:SS") | `routes/auth.ts:60, 210, 397`; `routes/projects.ts:246, 424`; `middleware/auth.ts:59`; `routes/share.ts:23`; `lib/templates.ts:138`; `routes/github.ts:315, 336, 399, 585, 718` | `routes/auth_routes.rs:189, 307, 345`; `routes/project_routes.rs:179, 185, 279`; `routes/github_routes.rs:197, 214, 255, 366` | **different** | Rust writes `datetime('now')`. Both formats already coexist in live data; readers must accept both (history appends "Z", cleanup uses `julianday`). |
 | JSON row shapes: Drizzle camelCase keys in schema order, `is_template`/`is_directory`/`is_active` as booleans | `db/schema.ts:4-143` | `db/models.rs:3-77` | **different** | `Project` lacks the 7 template columns, so every project body is short of them. Booleans are right where columns exist. |
@@ -386,11 +390,11 @@ asserted); the rest are Rust-only rows. Decisions: `docs/phase-r-decisions.md` f
 | Bind `0.0.0.0:PORT`; log line `Server running at http://localhost:<port>` (the CI docker job greps "Server running") | `index.ts:36-48` | `main.rs:75-79` | **done** | Rust's line has a tracing prefix. |
 | Start-up order: schema → template seeding (awaited) → thumbnails (background) → cleanup timer → WebSocket route → static routes → listen | `index.ts:10-46` | `main.rs:44-81` | **different** | Rust: pool and tables, then listen. |
 | Graceful shutdown | none: SIGTERM kills the process and unsaved Yjs edits (up to 5 s) are lost; as PID 1 in Docker with no handler, SIGTERM is ignored until Docker's SIGKILL 10 s later | `main.rs:81` (no `with_graceful_shutdown`) | **missing** | Rust-only improvement: on SIGTERM/SIGINT stop accepting, close sockets, flush dirty docs, exit 0. |
-| Docker image: multi-stage (pnpm base, web build, production server deps, Typst CLI stage, final `node:22-slim`) | `Dockerfile:8-89` | none | **missing** | |
-| Typst CLI 0.14.2 pinned by sha256 (musl, amd64 and arm64); CI reads the same ARG lines | `Dockerfile:41-59`; `.github/workflows/ci.yml` (templates job) | none | **missing** | |
-| Runtime env and layout: `NODE_ENV=production`, `PORT=3000`, `TYPST_FONT_DIR=/app/apps/web/dist/fonts/typst`, `TEMPLATES_DIR=/app/templates`; `WORKDIR /app/apps/server`; `/app` root-owned and read-only; data dir owned by uid 1000 | `Dockerfile:66-80` | none | **missing** | |
-| Non-root: the entrypoint, started as root, chowns entries under the data dir not owned by node:node (symlinks not followed), then `setpriv` to node (uid/gid 1000) and execs the server as PID 1 | `docker-entrypoint.sh:14-28` | none | **missing** | |
-| `HEALTHCHECK` every 30 s (start period 60 s) with `node -e fetch(…/api/health)` | `Dockerfile:85-86` | none | **missing** | A Rust image has no node: needs another probe. |
+| Docker image: multi-stage (pnpm base, web build, production server deps, Typst CLI stage, final `node:22-slim`) | retired Node `Dockerfile:8-89` | none | **missing** | |
+| Typst CLI 0.14.2 pinned by sha256 (musl, amd64 and arm64); CI reads the same ARG lines | retired Node `Dockerfile:41-59`; `.github/workflows/ci.yml` (templates job) | none | **missing** | |
+| Runtime env and layout: `NODE_ENV=production`, `PORT=3000`, `TYPST_FONT_DIR=/app/apps/web/dist/fonts/typst`, `TEMPLATES_DIR=/app/templates`; `WORKDIR /app/apps/server`; `/app` root-owned and read-only; data dir owned by uid 1000 | retired Node `Dockerfile:66-80` | none | **missing** | |
+| Non-root: the entrypoint, started as root, chowns entries under the data dir not owned by node:node (symlinks not followed), then `setpriv` to node (uid/gid 1000) and execs the server as PID 1 | retired Node `docker-entrypoint.sh:14-28` | none | **missing** | |
+| `HEALTHCHECK` every 30 s (start period 60 s) with `node -e fetch(…/api/health)` | retired Node `Dockerfile:85-86` | none | **missing** | A Rust image has no node: needs another probe. |
 | Compose service: volume `app-data:/app/apps/server/data`, env list, `127.0.0.1:${HOST_PORT}:3000` | `docker-compose.yml` | none | **missing** | |
 | CI `checks` job: server tests, type-checks, lint, web build | `.github/workflows/ci.yml` | none | **missing** | No cargo build, test or clippy; no parity job. |
 | CI `templates` job (Typst check of every template) | `.github/workflows/ci.yml` | — | n/a | Independent of the server. |

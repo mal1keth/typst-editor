@@ -1,6 +1,8 @@
 # Phase R cut-over checklist (Node → Rust)
 
-Each step below is the owner's call, asked first. Nothing here has been done yet.
+Each step below is the owner's call, asked first. Production has run the Rust server since 2026-12-18, and step 7
+is done: the Node server was retired (D-229). Steps 5 and 6 are kept as history; a rollback now goes to a previous
+Rust image tag, never to Node.
 
 ## 0. Before any step: the gate
 
@@ -83,13 +85,16 @@ Each step below is the owner's call, asked first. Nothing here has been done yet
     probably not set (check `docker compose exec app env`);
   - `docker compose logs app | grep -E 'recovery file'` is empty (or its entries are understood).
 
-## 5. Keep Node for one release
+## 5. Keep Node for one release (history: ended by step 7)
 
 - [ ] Leave the Node image and its compose entry in place (stopped) as the way back. The data is
       compatible both ways: the cross-server parity test proves that Node reads what Rust writes and
       the reverse (users, hashes, sessions, projects, files, share links, history).
 
-## 6. Rollback (if needed)
+## 6. Rollback (history: superseded by step 7)
+
+Since step 7 a rollback means redeploying a previous Rust image tag on the same volume (the data path
+`/app/apps/server/data` is unchanged). The Node steps below no longer apply.
 
 - [ ] Stop the Rust container, start the Node container on the same volume, and point Caddy back. No
       data conversion is needed: the schema is unchanged (checked in the VPS rehearsal), and the
@@ -101,10 +106,12 @@ Each step below is the owner's call, asked first. Nothing here has been done yet
       Node will never see. Restore them first (or copy the folder aside), then switch. Node also has
       no cost refusals, so see "Known limits" for the one edge case whose behaviour changes.
 
-## 7. After one release
+## 7. After one release: retire Node (done, D-229)
 
-- [ ] Delete `apps/server` and the Node image's server stages. Retarget CI's server jobs to Rust and
-      drop the Node half of the parity job, keeping the suite as Rust's regression tests.
+- [x] Delete `apps/server` and the Node image (the root `Dockerfile` and `docker-entrypoint.sh`); Compose builds
+      `rust-server/Dockerfile`. CI's Node steps, the Node image job and the Node half of the parity job are gone; the
+      parity suite stays as Rust's regression tests (`PARITY_TARGET=node` now fails with "the Node server was
+      retired"). The data path and volume are unchanged. Rollback is to a previous image tag, no longer to Node.
 
 ## Collaboration limits (environment variables)
 
@@ -213,8 +220,8 @@ variables; ws-limits.md says which ones are tunable.
   socket is pending. The ledger counts it, so relief and growth refusal see it.
 - **The web client now sends incremental updates (protocol v3, D-211, D-212)**: a keystroke is tens of bytes, not
   the whole document. v2 stays accepted for one release, so tabs opened before the deploy keep working until they
-  reload; removing v2 is the owner's call. A rollback to Node closes v3 with 1008 OUT_OF_DATE, and open tabs reload
-  into the rollback image's own client (D-213).
+  reload; removing v2 is the owner's call. A rollback to Node closed v3 with 1008 OUT_OF_DATE
+  (D-213); Node was retired in step 7 (D-229), so a rollback is now to a previous Rust image tag.
 - **Control frames count toward the stall rule** (D-121.2): a socket that sends a ping every few
   seconds while a message is unfinished can keep that fragment alive, but never past the **120 s**
   lifetime of an unfinished message, after which the connection is dropped. When partial-frame

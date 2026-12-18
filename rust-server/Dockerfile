@@ -1,6 +1,7 @@
 # The Rust server image (D-033). Build from the repo root:
 #   docker build -f rust-server/Dockerfile .
-# Same volume path, uid/gid 1000 and entrypoint semantics as the Node image.
+# Same volume path, uid/gid 1000 and entrypoint semantics as the retired Node
+# image (the Node server was retired in cut-over step 7, D-229).
 # No Node, curl or OpenSSL at run time.
 
 FROM node:22-slim AS pnpm-base
@@ -9,7 +10,6 @@ RUN corepack enable
 WORKDIR /app
 COPY package.json pnpm-workspace.yaml pnpm-lock.yaml ./
 COPY apps/web/package.json apps/web/
-COPY apps/server/package.json apps/server/
 COPY tests/parity/package.json tests/parity/
 
 # Build frontend
@@ -37,7 +37,7 @@ RUN cargo build --locked --release --manifest-path rust-server/Cargo.toml \
 # build from the official GitHub release, checked against the sha256 digests
 # in the release metadata. When typst.ts moves, bump the version and both
 # digests together. CI reads these ARG lines: the docker-rust job checks the image's CLI version
-# against TYPST_VERSION here (the templates job reads the root Dockerfile's).
+# against TYPST_VERSION here, and the templates job installs the CLI from these lines.
 FROM node:22-slim AS typst-cli
 ARG TARGETARCH
 ARG TYPST_VERSION=0.14.2
@@ -63,6 +63,8 @@ RUN set -eu; \
 # server, which writes only to the data directory (made 1000's here, so a new
 # named volume mounted there starts out 1000's too).
 FROM debian:bookworm-slim
+# /app/apps/server/data and WORKDIR /app/apps/server are kept from the retired
+# Node image: production's existing data volume is mounted at that path.
 ENV NODE_ENV=production \
     PORT=3000 \
     DATA_DIR=/app/apps/server/data \
@@ -79,7 +81,8 @@ COPY --from=web-builder /app/apps/web/dist /app/apps/web/dist
 RUN chmod -R a+rX /app/templates /app/apps/web/dist \
     && install -d -o 1000 -g 1000 /app/apps/server/data
 
-# Relative defaults resolve against the working directory, as in the Node image.
+# Relative defaults resolve against the working directory, as in the Node image
+# (kept for the existing data volume).
 WORKDIR /app/apps/server
 EXPOSE 3000
 

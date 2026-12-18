@@ -25,7 +25,7 @@ import {
 import { startServer, stopAll, type TestServer } from "../../src/server.js";
 import { TARGET } from "../../src/target.js";
 import { connect, docText, syncDoc, until, updateFrame, type CloseInfo, type ConnectOptions, type ServerMsg, type WsConn } from "../../src/ws.js";
-import { strItem, v1 } from "../../../../apps/server/scripts/crdt-bench/shapes.js";
+import { strItem, v1 } from "../../crdt-bench/shapes.js";
 
 const FILE = "main.typ";
 const SLOW_DOWN = "Too many costly changes; slow down";
