@@ -127,7 +127,8 @@ interface Editor {
   replaced: string[];
   destroyed: boolean;
   text(): string;
-  type(at: number, text: string): void;
+  /** Types at `at`; a function is given the editor's text at dispatch time and returns the position. */
+  type(at: number | ((doc: string) => number), text: string): void;
   del(from: number, to: number): void;
   cursor(): number;
   select(from: number, to: number): void;
@@ -179,9 +180,10 @@ function openEditor(
     destroyed: false,
     text: () => view.state.doc.toString(),
     type(at, text) {
+      const from = typeof at === "function" ? at(view.state.doc.toString()) : at;
       view.dispatch({
-        changes: { from: at, insert: text },
-        selection: { anchor: at + text.length },
+        changes: { from, insert: text },
+        selection: { anchor: from + text.length },
         userEvent: "input.type",
       });
     },
@@ -655,7 +657,9 @@ describe.skipIf(TARGET !== "rust")("the editor bound to the shared text", () => 
     await until(() => viewer.text() === "Hello world!", "viewer sees the owner");
     expect(viewer.view.state.readOnly).toBe(true);
 
-    writer.type(12, "?");
+    // The writer types after the owner's edit has reached it, at the end of its text as it is then.
+    await until(() => writer.text() === "Hello world!", "writer sees the owner");
+    writer.type((doc) => doc.length, "?");
     await until(() => converged(list) && disk(projectId) === "Hello world!?", "convergence", 8000);
     expect(owner.text()).toBe("Hello world!?");
     expect(viewer.text()).toBe("Hello world!?");
