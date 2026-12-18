@@ -627,10 +627,21 @@ async fn slot_finish_order(fair: bool) -> Vec<&'static str> {
 }
 
 /// D-218: a slot is handed to waiting identities in turn, so b's one job finishes third, not last.
+/// a2..a4 are spawned back to back while a1 holds the slot, so their order among themselves is not fixed;
+/// a1 going first and b1's place are.
 #[cfg(debug_assertions)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_slot_serves_waiting_identities_in_turn() {
     let _serial = SERIAL.lock().await;
-    assert_eq!(slot_finish_order(true).await, vec!["a1", "a2", "b1", "a3", "a4"]);
-    assert_eq!(slot_finish_order(false).await, vec!["a1", "a2", "a3", "a4", "b1"]);
+    let check = |order: &[&str], b1_at: usize| {
+        assert_eq!(order.first(), Some(&"a1"), "{order:?}");
+        assert_eq!(order.iter().position(|n| *n == "b1"), Some(b1_at), "{order:?}");
+        let mut a: Vec<&str> = order.iter().copied().filter(|n| n.starts_with('a')).collect();
+        a.sort_unstable();
+        assert_eq!(a, ["a1", "a2", "a3", "a4"], "{order:?}");
+    };
+    // Fair: after a1, one more of a's jobs, then b's turn, then a's other two.
+    check(&slot_finish_order(true).await, 2);
+    // FIFO: b1 queued last, so it finishes last.
+    check(&slot_finish_order(false).await, 4);
 }
