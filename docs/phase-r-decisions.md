@@ -1398,3 +1398,15 @@ its edits only in the browser. Examples: a per-IP cap behind a NAT, "Too many op
 No edit stays only in the browser for more than about 10 s, and an HTTP save never replaces text it did not start from.
 Parity: tests/parity/test/projects/put-base-hash.test.ts. tests/parity/test/ws/outside-writes.test.ts covers the failed
 pulls.
+
+## D-321: The HTTP base follows the collaboration's saves; a stale refusal is a lasting notice
+Amends D-320. The cloud re-check of the Stage A pull request found two gaps.
+- **A false "stale" after a 1009 stop.** The base moved only on open and on an HTTP save. A tab whose collaboration saved
+  edits and was then stopped (1009 after a large paste) sent the hash of the text it opened with, and got a 409.
+  `collaborationDiskHash(state)` now gives the server's disk hash that the collaboration last learned, from its sync or a
+  `saved` ack, and when. The HTTP save sends that hash when it is newer than the tab's own base text
+  (`chooseBaseHash` in apps/web/src/lib/httpBase.ts).
+- **A refusal of a switched-away file showed nothing.** Opening another file cleared the notice. A refusal now posts a
+  collaboration notice of kind "httpStale" into D-201's store (`noteStale`). It names the file and holds the text, and
+  later skipped saves of that file update the text. It stays until dismissed, shows whichever file is open, and keeps
+  D-201's unload guard on until its text is downloaded.

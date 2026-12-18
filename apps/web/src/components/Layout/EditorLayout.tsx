@@ -26,12 +26,14 @@ import { useSourceJump } from "@/hooks/useSourceJump";
 import { useTypstCompiler, exportPdf, TYPST_VERSION } from "@/hooks/useTypstCompiler";
 import { api, ApiError } from "@/lib/api";
 import { textHash } from "@/lib/textHash";
+import { chooseBaseHash, noteStale, type HttpBase } from "@/lib/httpBase";
 import { perf } from "@/lib/perf";
 import { normalizeLineEndings } from "@/lib/lineEndings";
 import { instantOpenMode } from "@/lib/openVerifier";
 import { useInstantOpen } from "@/hooks/useInstantOpen";
 import {
   setupCollaboration,
+  collaborationDiskHash,
   collaborationOwnsFile,
   textSource,
   whenProjectSaved,
@@ -139,8 +141,6 @@ export function EditorLayout({
   // Set when the tab's text is offered because the server refused it as too
   // large to merge live (D-120), instead of the pre-connect merge failure.
   const [tooLargeToMerge, setTooLargeToMerge] = useState(false);
-  // D-320.4: the same notice, worded for an HTTP save refused as stale.
-  const [staleNotice, setStaleNotice] = useState(false);
   const handleSyncLost = useCallback(() => setSyncLost(true), []);
   const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const collabRef = useRef<CollabState | null>(null);
@@ -176,9 +176,11 @@ export function EditorLayout({
   // The text the active file was opened with (D-302 beforeunload guard).
   const openedTextRef = useRef<string | null>(null);
   // D-320: the text this tab's HTTP saves build on (opened text, then each saved text).
-  const httpBaseRef = useRef<Map<string, string>>(new Map());
+  const httpBaseRef = useRef<Map<string, HttpBase>>(new Map());
   // D-320.4: the path whose HTTP saves a 409 "stale" stopped, until it is opened again.
   const staleRef = useRef<Set<string>>(new Set());
+  // D-321: the "httpStale" notice posted for each path (see noteStale).
+  const staleNoticeIdsRef = useRef<Map<string, number>>(new Map());
   // HTTP saves run one at a time, so each builds on the previous one's text.
   const httpSaveChainRef = useRef<Promise<void>>(Promise.resolve());
   const readOnlyRef = useRef(readOnly);
@@ -216,7 +218,7 @@ export function EditorLayout({
     if (openedPath !== null) {
       // Reopening a file clears its stale flag and restarts its HTTP base (D-320).
       staleRef.current.delete(openedPath);
-      if (content !== null) httpBaseRef.current.set(openedPath, content);
+      if (content !== null) httpBaseRef.current.set(openedPath, { text: content, at: Date.now() });
     }
     // Store the saved version for modification detection
     if (activeFilePath && content !== null) {
@@ -324,7 +326,7 @@ export function EditorLayout({
       const collab = collabRef.current;
       const owned = collab !== null && collaborationOwnsFile(collab);
       if (owned && textSource(collab).synced()) return;
-      const base = owned ? openedTextRef.current : (httpBaseRef.current.get(path) ?? openedTextRef.current);
+      const base = owned ? openedTextRef.current : (httpBaseRef.current.get(path)?.text ?? openedTextRef.current);
       if (content === base) return;
       event.preventDefault();
       event.returnValue = UNLOAD_MESSAGE;
@@ -341,19 +343,21 @@ export function EditorLayout({
   const httpSave = useCallback(
     (path: string, content: string): Promise<void> => {
       const run = async () => {
-        if (staleRef.current.has(path)) return;
-        const base = httpBaseRef.current.get(path);
-        const baseHash = base === undefined ? undefined : await textHash(base);
+        if (staleRef.current.has(path)) {
+          noteStale(staleNoticeIdsRef.current, projectId, path, content);
+          return;
+        }
+        const entry = httpBaseRef.current.get(path);
+        // The collaboration the editor has for this same path, if any (D-321).
+        const c = useProjectStore.getState().activeFilePath === path ? collabRef.current : null;
+        const baseHash = await chooseBaseHash(entry, collaborationDiskHash(c), textHash);
         try {
           await saveFile(path, content, baseHash);
-          httpBaseRef.current.set(path, content);
+          httpBaseRef.current.set(path, { text: content, at: Date.now() });
         } catch (err) {
           if (err instanceof ApiError && err.status === 409 && err.code === "stale") {
             staleRef.current.add(path);
-            if (useProjectStore.getState().activeFilePath === path) {
-              setUnmergedTexts((prev) => [...prev, content]);
-              setStaleNotice(true);
-            }
+            noteStale(staleNoticeIdsRef.current, projectId, path, content);
             return;
           }
           throw err;
@@ -363,7 +367,7 @@ export function EditorLayout({
       httpSaveChainRef.current = result.catch(() => {});
       return result;
     },
-    [saveFile],
+    [saveFile, projectId],
   );
 
   // Save a file's text over HTTP (conditionally, D-320).
@@ -419,7 +423,6 @@ export function EditorLayout({
       setSyncLost(false);
       setUnmergedTexts([]);
       setTooLargeToMerge(false);
-      setStaleNotice(false);
     }
     // Templates are read once over HTTP; they never open a websocket.
     if (!activeFilePath || !currentProject || templateSlug) return;
@@ -431,7 +434,6 @@ export function EditorLayout({
     setSyncLost(false);
     setUnmergedTexts([]);
     setTooLargeToMerge(false);
-    setStaleNotice(false);
 
     if (collabRef.current) {
       // Unsaved edits keep saving in the background.
@@ -827,9 +829,7 @@ export function EditorLayout({
       )}
       {unmergedTexts.length > 0 && (
         <Notice tone="warning" className={noticeBar}>
-          {staleNotice
-            ? "This file changed elsewhere while this tab could not reach the live document. Your edits here are not saved. Download your version to keep them, then reload."
-            : tooLargeToMerge
+          {tooLargeToMerge
             ? "This change was too large to merge live. Download your version to keep it, then reload to see the shared document."
             : "Some of your edits could not be merged with the shared version, so the shared version was kept."}{" "}
           <button
@@ -848,8 +848,7 @@ export function EditorLayout({
             onClick={() => {
               setUnmergedTexts([]);
               setTooLargeToMerge(false);
-              setStaleNotice(false);
-            }}
+                    }}
             className="rounded-control font-medium text-accent underline underline-offset-2"
           >
             Dismiss
