@@ -77,7 +77,7 @@ impl AppState {
         let storage = Storage::new(&config.data_dir);
         // D-076 amended: a shutdown that could not take a project guard left recovery files;
         // log each one (a WARN line per file) so that the unsaved edits are noticed.
-        crate::ws::doc::scan_recovery(storage.data_dir());
+        let recovered = crate::ws::doc::scan_recovery(storage.data_dir());
         let thumbnails = Thumbnails::new(config.clone(), db.clone(), shutdown.clone());
         let project_locks = crate::locks::ProjectLocks::default();
         // Apply processes are this binary run with `--collab-worker`; they spawn on first use.
@@ -101,6 +101,7 @@ impl AppState {
             shutdown: shutdown.clone(),
             pool: Some(pool),
         });
+        collab.load_recovery(recovered);
         Ok(AppState {
             storage,
             thumbnails,

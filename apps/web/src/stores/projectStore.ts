@@ -40,6 +40,9 @@ interface ProjectState {
   deleteProject: (id: string) => Promise<void>;
   loadProject: (id: string, shareToken?: string, templateSlug?: string) => Promise<void>;
   openFile: (path: string) => Promise<void>;
+  openSeq: number;
+  fetchFileText: (path: string) => Promise<string>;
+  openFileInstant: (path: string, content: string) => void;
   saveFile: (path: string, content: string, baseHash?: string) => Promise<void>;
   createFile: (path: string, content?: string, isDirectory?: boolean) => Promise<void>;
   deleteFile: (path: string) => Promise<void>;
@@ -55,6 +58,7 @@ export const useProjectStore = create<ProjectState>((set, get) => ({
   currentProject: null,
   loadedKey: null,
   activeFilePath: null,
+  openSeq: 0,
   activeFileContent: null,
   loadingProject: false,
   loadError: null,
@@ -134,23 +138,39 @@ export const useProjectStore = create<ProjectState>((set, get) => ({
     }
   },
 
-  openFile: async (path: string) => {
+  fetchFileText: async (path: string) => {
     const { currentProject, shareToken, templateSlug } = get();
-    if (!currentProject) return;
+    if (!currentProject) throw new Error("no project");
+    let data: { content: string };
+    const fetchFile = perf?.begin("tp:open-file");
+    if (templateSlug) {
+      data = await api.templates.fileGet(templateSlug, path);
+    } else if (shareToken) {
+      data = await api.shared.fileGet(shareToken, path);
+    } else {
+      data = await api.files.get(currentProject.id, path);
+    }
+    fetchFile?.end({ path, bytes: data.content.length });
+    return normalizeLineEndings(data.content);
+  },
+
+  openFileInstant: (path: string, content: string) => {
+    if (!get().currentProject) return;
+    set({ openSeq: get().openSeq + 1 });
+    set({ activeFilePath: path, activeFileContent: normalizeLineEndings(content) });
+  },
+
+  openFile: async (path: string) => {
+    if (!get().currentProject) return;
+    const seq = get().openSeq + 1;
+    set({ openSeq: seq });
 
     try {
-      let data: { content: string };
-      const fetchFile = perf?.begin("tp:open-file");
-      if (templateSlug) {
-        data = await api.templates.fileGet(templateSlug, path);
-      } else if (shareToken) {
-        data = await api.shared.fileGet(shareToken, path);
-      } else {
-        data = await api.files.get(currentProject.id, path);
-      }
-      fetchFile?.end({ path, bytes: data.content.length });
-      set({ activeFilePath: path, activeFileContent: normalizeLineEndings(data.content) });
+      const content = await get().fetchFileText(path);
+      if (get().openSeq !== seq) return;
+      set({ activeFilePath: path, activeFileContent: content });
     } catch {
+      if (get().openSeq !== seq) return;
       set({ activeFilePath: path, activeFileContent: "" });
     }
   },

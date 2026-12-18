@@ -124,7 +124,7 @@ async fn rf2_long_path_recovery_uses_a_hashed_name() {
     assert_eq!(std::fs::read_to_string(&path).unwrap(), "text");
     let sidecar = path.with_file_name(format!("{}.path", name.strip_suffix(".typ").unwrap()));
     assert_eq!(std::fs::read_to_string(&sidecar).unwrap(), long);
-    assert_eq!(crate::ws::doc::scan_recovery(&data), 1);
+    assert_eq!(crate::ws::doc::scan_recovery(&data).len(), 1);
     let lines = logs::with(project);
     assert!(lines.iter().any(|l| l.contains("WARN") && l.contains(&format!("{long:?}"))), "{lines:?}");
 
@@ -156,7 +156,7 @@ async fn rf2_scan_reports_tmp_and_expires_old_files() {
     let f = std::fs::File::create(&old_tmp).unwrap();
     f.set_modified(std::time::SystemTime::now() - Duration::from_secs(31 * 24 * 3600)).unwrap();
     drop(f);
-    assert_eq!(crate::ws::doc::scan_recovery(&data), 1);
+    assert_eq!(crate::ws::doc::scan_recovery(&data).len(), 1);
     assert!(!old.exists(), "the 30-day-old file stays");
     assert!(fresh.exists());
     assert!(tmp.exists(), "a fresh .tmp is reported, not deleted");

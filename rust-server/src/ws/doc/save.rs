@@ -469,17 +469,17 @@ fn tmp_name_ms(name: &str) -> Option<u128> {
 /// orphan `.path` sidecar (no `.typ` beside it). Files whose name's timestamp is over 30 days old
 /// are deleted (one WARN each); a file dated in the future is never deleted (one WARN). Empty
 /// project directories are removed. Symlinks are never followed (one WARN each, left alone).
-/// Returns how many `.typ` recovery files it kept.
-pub fn scan_recovery(data_dir: &std::path::Path) -> usize {
+/// Returns the `.typ` recovery files it kept (D-202), with their decoded paths.
+pub fn scan_recovery(data_dir: &std::path::Path) -> Vec<super::super::recovery::RecoveryEntry> {
     let root = data_dir.join(crate::storage::RECOVERY_DIR);
     if std::fs::symlink_metadata(&root).is_ok_and(|m| m.file_type().is_symlink()) {
         tracing::warn!("Yjs: the recovery directory {} is a symlink; not scanned", root.display());
-        return 0;
+        return Vec::new();
     }
-    let Ok(projects) = std::fs::read_dir(&root) else { return 0 };
+    let Ok(projects) = std::fs::read_dir(&root) else { return Vec::new() };
     let now = unix_ms();
     let keep_ms = u128::from(RECOVERY_KEEP_DAYS) * 24 * 3600 * 1000;
-    let mut found = 0;
+    let mut found = Vec::new();
     for project in projects.flatten() {
         let dir = project.path();
         // DirEntry::file_type does not follow symlinks.
@@ -565,12 +565,19 @@ pub fn scan_recovery(data_dir: &std::path::Path) -> usize {
                 }
                 continue;
             }
-            found += 1;
-            let file = if encoded.starts_with(HASHED_PREFIX) {
-                std::fs::read_to_string(dir.join(format!("{stem}.path"))).unwrap_or_else(|_| "unknown path".to_owned())
-            } else {
-                decode_recovery_path(encoded)
-            };
+            let sidecar_path = dir.join(format!("{stem}.path"));
+            let hashed = encoded.starts_with(HASHED_PREFIX);
+            let decoded = if hashed { std::fs::read_to_string(&sidecar_path).ok() } else { Some(decode_recovery_path(encoded)) };
+            let file = decoded.clone().unwrap_or_else(|| "unknown path".to_owned());
+            if let (Some(path), Ok(at_ms)) = (decoded, u64::try_from(ms)) {
+                found.push(super::super::recovery::RecoveryEntry {
+                    project_id: project_id.clone(),
+                    path,
+                    at_ms,
+                    file: dir.join(&name),
+                    sidecar: hashed.then_some(sidecar_path),
+                });
+            }
             tracing::warn!(
                 "Yjs: recovery file for {file:?} in project {project_id} at {} ({} s old): unsaved edits from a shutdown",
                 path.display(),

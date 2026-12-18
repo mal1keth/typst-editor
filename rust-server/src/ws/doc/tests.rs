@@ -1075,3 +1075,4 @@ async fn a_rewrite_of_a_dirty_document_writes_its_live_text() {
     shutdown(&tx).await;
     assert_eq!(disk(&w).as_deref(), Some("UNSAVED Hello"));
 }
+mod r5_recovery;
