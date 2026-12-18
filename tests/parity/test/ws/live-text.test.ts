@@ -5,7 +5,8 @@
 // download and template copy flushing first, and delete-drops-doc (fix/delete-drops-doc @ 70f304b,
 // apps/server/test/ws-delete.test.ts, ported to Rust only per D-058.5).
 // Not ported: the claim path (a claim removes no project: the guest owns nothing by then).
-import { existsSync, readFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { existsSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import * as Y from "yjs";
@@ -21,6 +22,7 @@ import {
 } from "../../src/db.js";
 import { request } from "../../src/http.js";
 import { startServer, stopAll, type TestServer } from "../../src/server.js";
+import { restart } from "../../src/web-client.js";
 import { TARGET } from "../../src/target.js";
 import { connect, docText, serverText, syncDoc, until, updateFrame, type WsConn } from "../../src/ws.js";
 
@@ -323,6 +325,50 @@ describe.skipIf(RUST_ONLY)("deleting drops the in-memory documents (Rust only; f
     await until(() => diffs().length > 0, "delete history entry");
     expect(diffs().join("\n")).toContain("justtyped");
   });
+});
+
+describe.skipIf(RUST_ONLY)("the tombstone file stays bounded under repeated moves (Rust only; D-225)", () => {
+  const COMPACT_BYTES = 8 * 1024 * 1024;
+  const MOVES = 100_000;
+  const BUDGET_MS = 60_000;
+  const MIB = 1024 * 1024;
+  const rss = (s: TestServer): number => {
+    const pid = execFileSync("lsof", ["-t", "-sTCP:LISTEN", `-iTCP:${s.port}`]).toString().trim().split("\n")[0];
+    return Number(execFileSync("ps", ["-o", "rss=", "-p", pid]).toString().trim()) * 1024;
+  };
+
+  it("moving one file between two long paths 100,000 times (or as many as fit in 60 s) keeps the file small and a restart lean", async () => {
+    let srv = await startServer({});
+    const sdb = openDb(srv);
+    const who = createUser(sdb, "Mover");
+    const ck = await authCookie(who);
+    const dir = Array.from({ length: 13 }, (_, i) => `${"d".repeat(58)}${String(i).padStart(2, "0")}`).join("/");
+    // macOS PATH_MAX (1024) bounds the on-disk path below the briefed 1,000 characters.
+    expect(dir.length).toBeGreaterThanOrEqual(780);
+    const a = `${dir}/a.typ`;
+    const b = `${dir}/b.typ`;
+    const p = createProject(srv, sdb, who, { "main.typ": "= Hello", [a]: "x" });
+    const idle = rss(srv);
+    const mv = (from: string, to: string) => request(srv, "POST", `/api/projects/${p}/move`, { cookie: ck, json: { from, to } });
+    const start = Date.now();
+    let moves = 0;
+    while (moves < MOVES && Date.now() - start < BUDGET_MS) {
+      const res = moves % 2 === 0 ? await mv(a, b) : await mv(b, a);
+      expect(res.status).toBe(200);
+      moves++;
+    }
+    const secs = (Date.now() - start) / 1000;
+    const file = join(srv.dataDir, ".ws-deleted.jsonl");
+    const size = statSync(file).size;
+    const oneLine = readFileSync(file, "utf8").split("\n")[0].length + 1;
+    process.stderr.write(`D-225: ${moves} moves in ${secs.toFixed(1)} s (${(moves / secs).toFixed(0)}/s); tombstone file ${size} bytes; idle RSS ${(idle / MIB).toFixed(0)} MiB\n`);
+    expect(size).toBeLessThanOrEqual(COMPACT_BYTES + oneLine);
+    sdb.close();
+    srv = await restart(srv);
+    const after = rss(srv);
+    process.stderr.write(`D-225: restart RSS ${(after / MIB).toFixed(0)} MiB\n`);
+    expect(after).toBeLessThanOrEqual(idle + 64 * MIB);
+  }, 240_000);
 });
 
 describe.skipIf(RUST_ONLY)("guest cleanup drops the documents (Rust only)", () => {
