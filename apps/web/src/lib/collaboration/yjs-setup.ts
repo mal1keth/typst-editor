@@ -1,6 +1,36 @@
 import * as Y from "yjs";
 import type { ChangeSet } from "@codemirror/state";
 import { perf } from "@/lib/perf";
+import {
+  hasUnsavedNoticeText,
+  postNotice,
+  removeNotices,
+  subscribeCollabNotices,
+  updateNotice,
+} from "./notices";
+
+export {
+  getCollabNotices,
+  subscribeCollabNotices,
+  dismissCollabNotice,
+  markNoticeDownloaded,
+  clearCollabNotices,
+  type CollabNotice,
+  type CollabNoticeKind,
+} from "./notices";
+
+/** What the unload prompt says (D-201). */
+export const UNLOAD_MESSAGE = "Some edits are not saved yet.";
+
+/** The server's answer to a recovery request (D-202). */
+export type RecoveryReply = { text: string } | { gone: true } | { error: string };
+
+/** A recovery request with no reply after this long resolves as offline. */
+const RECOVERY_TIMEOUT_MS = 30_000;
+
+// Recovery files already noticed in this page, keyed `${key}\n${at}`, so a
+// dismissed notice is not posted again on reconnect.
+const seenRecovery = new Set<string>();
 
 /**
  * The collaboration protocol this client speaks, sent as `?v=` on the socket
@@ -105,6 +135,8 @@ interface Controls {
   attach(newUi: Ui, initialContent: string): void;
   /** `${projectId}\n${filePath}\n${shareToken ?? ""}` */
   key: string;
+  /** Sends a recovery request on the synced open socket; see requestRecoveryText. */
+  recovery(op: "get" | "discard", at: number): Promise<RecoveryReply>;
 }
 
 /** The UI callbacks of one collaboration, swapped on detach and attach. */
@@ -123,7 +155,6 @@ const controls = new WeakMap<CollabState, Controls>();
 const live = new Set<CollabState>();
 // Collaborations released with unsaved changes, still trying to save them.
 const draining = new Map<string, CollabState>();
-let unloadGuardInstalled = false;
 
 /** A whenSaved call waiting for the server to save local changes up to `seq`. */
 interface SaveWaiter {
@@ -222,11 +253,56 @@ export function discardCollaborations(projectId?: string, path?: string): void {
     if (draining.get(c.key) === state) draining.delete(c.key);
     state.destroy();
   }
+  removeNotices(
+    (n) =>
+      projectId === undefined ||
+      (n.projectId === projectId &&
+        (path === undefined || n.filePath === path || n.filePath.startsWith(path + "/"))),
+  );
 }
 
-/** Whether any collaboration, attached or draining, has unsaved changes. */
+/**
+ * Whether any collaboration, attached or draining, has unsaved changes, or a
+ * notice holds text the user has not downloaded.
+ */
 export function anyUnsavedChanges(): boolean {
-  return [...live].some(hasUnsavedChanges);
+  return [...live].some(hasUnsavedChanges) || hasUnsavedNoticeText();
+}
+
+function findLive(
+  projectId: string,
+  filePath: string,
+  shareToken: string | null,
+): CollabState | undefined {
+  const key = `${projectId}\n${filePath}\n${shareToken ?? ""}`;
+  return [...live].find((s) => controls.get(s)?.key === key);
+}
+
+/**
+ * Asks the server for the text of its recovery file written at `at` (D-202).
+ * Resolves `{ error: "offline" }` when there is no collaboration for the file
+ * or its socket is not the synced open one, and `{ error: "busy" }` while
+ * another request of the collaboration is pending.
+ */
+export function requestRecoveryText(
+  projectId: string,
+  filePath: string,
+  shareToken: string | null,
+  at: number,
+): Promise<RecoveryReply> {
+  const state = findLive(projectId, filePath, shareToken);
+  return state ? controls.get(state)!.recovery("get", at) : Promise.resolve({ error: "offline" });
+}
+
+/** Asks the server to delete its recovery file written at `at`. See requestRecoveryText. */
+export function discardRecovery(
+  projectId: string,
+  filePath: string,
+  shareToken: string | null,
+  at: number,
+): Promise<RecoveryReply> {
+  const state = findLive(projectId, filePath, shareToken);
+  return state ? controls.get(state)!.recovery("discard", at) : Promise.resolve({ error: "offline" });
 }
 
 // What the editor calls when it leaves a file. Edits made while the
@@ -262,17 +338,33 @@ async function drain(state: CollabState, key: string, gen: number): Promise<void
   }
 }
 
-function installUnloadGuard() {
-  if (unloadGuardInstalled) return;
-  if (typeof window === "undefined" || typeof window.addEventListener !== "function") return;
-  unloadGuardInstalled = true;
-  window.addEventListener("beforeunload", (event) => {
-    if (anyUnsavedChanges()) {
-      event.preventDefault();
-      event.returnValue = "";
-    }
-  });
+function onBeforeUnload(event: BeforeUnloadEvent): string | undefined {
+  for (const state of [...live]) flushCollaboration(state);
+  if (anyUnsavedChanges()) {
+    event.preventDefault();
+    event.returnValue = UNLOAD_MESSAGE;
+    return UNLOAD_MESSAGE;
+  }
+  return undefined;
 }
+
+let unloadGuardInstalled = false;
+
+/** Installs the beforeunload handler while a collaboration lives or a notice holds text. */
+function refreshUnloadGuard() {
+  if (typeof window === "undefined" || typeof window.addEventListener !== "function") return;
+  const want = live.size > 0 || hasUnsavedNoticeText();
+  if (want === unloadGuardInstalled) return;
+  if (want) {
+    unloadGuardInstalled = true;
+    window.addEventListener("beforeunload", onBeforeUnload);
+  } else if (typeof window.removeEventListener === "function") {
+    unloadGuardInstalled = false;
+    window.removeEventListener("beforeunload", onBeforeUnload);
+  }
+}
+
+subscribeCollabNotices(refreshUnloadGuard);
 
 /**
  * A random id (32 hex digits). Not crypto.randomUUID, which is missing on
@@ -327,7 +419,6 @@ export function setupCollaboration(
     onReplaced,
     onRestoredOver,
   };
-  installUnloadGuard();
   const existing = draining.get(key);
   if (existing) {
     // The same file is open again: take over the collaboration that still
@@ -410,6 +501,19 @@ export function setupCollaboration(
   let refusals = 0;
   // False when the server ignores this socket's updates (a read-only link).
   let canWrite = true;
+  // Whether the UI callbacks are installed (false from detach to attach).
+  let attached = true;
+  // The notices this collaboration owns (D-201 rows 6 and 7).
+  let saveFailedNotice: number | null = null;
+  let pendingNotice: number | null = null;
+  // The last presence list, replayed to a new UI on attach.
+  let lastPresence: PresenceUser[] = [];
+  // The recovery request awaiting its reply, if any.
+  let recoveryPending: {
+    at: number;
+    resolve: (r: RecoveryReply) => void;
+    timer: ReturnType<typeof setTimeout>;
+  } | null = null;
   // whenSaved calls still waiting for the server to save local changes up
   // to `seq`.
   const saveWaiters: SaveWaiter[] = [];
@@ -439,9 +543,61 @@ export function setupCollaboration(
       state.doc.destroy();
       live.delete(state);
       settleSaveWaiters();
+      settleRecovery({ error: "offline" });
+      clearPendingNotice();
+      if (saveFailedNotice !== null) {
+        const id = saveFailedNotice;
+        saveFailedNotice = null;
+        removeNotices((n) => n.id === id);
+      }
+      refreshUnloadGuard();
     },
   };
   live.add(state);
+  refreshUnloadGuard();
+
+  /** Posts a notice for this collaboration's file. */
+  function post(
+    kind: Parameters<typeof postNotice>[0]["kind"],
+    reason: string,
+    text: string | null,
+    recoveryAt: number | null = null,
+  ) {
+    return postNotice({
+      kind,
+      projectId,
+      filePath,
+      shareToken: shareToken ?? null,
+      reason,
+      text,
+      recoveryAt,
+    });
+  }
+
+  /** The tab's text if it holds edits the server may lack, else null. */
+  function unsavedText(): string | null {
+    return canWrite && hasSynced && localSeq > confirmedSeq ? state.ytext.toString() : null;
+  }
+
+  function needsSaveNow(): boolean {
+    return hasSynced && canWrite && !stopped && !destroyed && localSeq > confirmedSeq;
+  }
+
+  function clearPendingNotice() {
+    if (pendingNotice === null) return;
+    const id = pendingNotice;
+    pendingNotice = null;
+    removeNotices((n) => n.id === id);
+  }
+
+  /** Resolves the pending recovery request, if any. */
+  function settleRecovery(reply: RecoveryReply) {
+    if (!recoveryPending) return;
+    const pending = recoveryPending;
+    recoveryPending = null;
+    clearTimeout(pending.timer);
+    pending.resolve(reply);
+  }
 
   /**
    * Sends `update` on `ws`, tagged with the local changes it includes; with
@@ -469,7 +625,7 @@ export function setupCollaboration(
    */
   function sendNow() {
     const ws = state.ws;
-    if (ws && ws === syncedWs && !restorePending && ws.readyState === WebSocket.OPEN) {
+    if (ws && ws === syncedWs && canWrite && !restorePending && ws.readyState === WebSocket.OPEN) {
       const send = perf?.begin("tp:yjs-send");
       const update = Y.encodeStateAsUpdate(state.doc);
       const bytes = sendUpdate(ws, update);
@@ -564,7 +720,23 @@ export function setupCollaboration(
     drainGen: () => drainGen,
     isDestroyed: () => destroyed,
     key,
+    recovery(op, at) {
+      if (recoveryPending) return Promise.resolve({ error: "busy" });
+      const ws = state.ws;
+      if (!ws || ws !== syncedWs || ws.readyState !== WebSocket.OPEN) {
+        return Promise.resolve({ error: "offline" });
+      }
+      return new Promise<RecoveryReply>((resolve) => {
+        recoveryPending = {
+          at,
+          resolve,
+          timer: setTimeout(() => settleRecovery({ error: "offline" }), RECOVERY_TIMEOUT_MS),
+        };
+        ws.send(JSON.stringify({ type: "recovery", op, at }));
+      });
+    },
     detach() {
+      attached = false;
       attachGen++;
       ui.onRemoteUpdate = () => {};
       ui.onConnectionChange = () => {};
@@ -575,13 +747,22 @@ export function setupCollaboration(
       ui.onRestoredOver = undefined;
     },
     attach(newUi, initialContent) {
+      attached = true;
       Object.assign(ui, newUi);
       drainGen++;
       const gen = ++attachGen;
+      clearPendingNotice();
+      if (reconnectTimer) {
+        clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+        closesInARow = 0;
+        if (!destroyed && !state.ws) connect();
+      }
       // After the caller has stored the returned state.
       setTimeout(() => {
         if (destroyed || gen !== attachGen) return;
         ui.onConnectionChange(state.connected, state.peerCount);
+        ui.onPresenceChange?.(lastPresence);
         const text = state.ytext.toString();
         if (text !== initialContent) ui.onReplaced?.(text);
         ui.onRemoteUpdate(text);
@@ -713,6 +894,13 @@ export function setupCollaboration(
           if (typeof msg.savedSeq === "number") {
             confirmedSeq = Math.max(confirmedSeq, msg.savedSeq);
           }
+          // A writer downgraded to read-only with edits the server lacks:
+          // capture its text before the sync is merged or rebuilt from.
+          const wasWriter = canWrite;
+          const readOnlyText =
+            hasSynced && wasWriter && msg.readOnly === true && localSeq > confirmedSeq
+              ? state.ytext.toString()
+              : null;
           canWrite = msg.readOnly !== true;
           const syncLineage: string | null = typeof msg.lineage === "string" ? msg.lineage : null;
           const firstSync = !hasSynced;
@@ -773,10 +961,25 @@ export function setupCollaboration(
             restoreSeq = localSeq;
           } else {
             closesInARow = 0;
+            clearPendingNotice();
             // Healthy sync with nothing to send.
             if (localSeq <= confirmedSeq) costRefusals = 0;
           }
-          if ((restore || localSeq > confirmedSeq) && ws.readyState === WebSocket.OPEN) {
+          if (readOnlyText !== null) post("readOnly", "", readOnlyText);
+          if (attached && Array.isArray(msg.recovery)) {
+            for (const at of msg.recovery) {
+              if (typeof at !== "number" || !Number.isFinite(at)) continue;
+              const seenKey = `${key}\n${at}`;
+              if (seenRecovery.has(seenKey)) continue;
+              seenRecovery.add(seenKey);
+              post("recovery", "", null, at);
+            }
+          }
+          if (
+            (restore || localSeq > confirmedSeq) &&
+            canWrite &&
+            ws.readyState === WebSocket.OPEN
+          ) {
             if (sendTimer) {
               clearTimeout(sendTimer);
               sendTimer = null;
@@ -817,6 +1020,12 @@ export function setupCollaboration(
             firstSyncSpan?.end();
             firstSyncSpan = undefined;
           }
+          // A detached collaboration that lost write access has nothing
+          // more to do: its text is in the notice.
+          if (readOnlyText !== null && !attached) {
+            if (draining.get(key) === state) draining.delete(key);
+            state.destroy();
+          }
         } else if (msg.type === "update") {
           const update = new Uint8Array(msg.data);
           if (restorePending) {
@@ -841,6 +1050,7 @@ export function setupCollaboration(
           largeSendAcked(restoreSeq);
           refusals = 0;
           closesInARow = 0;
+          clearPendingNotice();
           for (const update of heldUpdates.splice(0)) {
             try {
               Y.applyUpdate(state.doc, update, REMOTE_ORIGIN);
@@ -852,7 +1062,10 @@ export function setupCollaboration(
           ui.onRemoteUpdate(state.ytext.toString());
           // It overwrote text this tab had not seen; the server put that
           // text in History.
-          if (msg.replaced === true) ui.onRestoredOver?.();
+          if (msg.replaced === true) {
+            if (attached) ui.onRestoredOver?.();
+            else post("restoredOver", "", null);
+          }
         } else if (msg.type === "saved") {
           // The server wrote the document to disk (`diskHash`), with this
           // tab's changes up to msg.seq if it has any.
@@ -865,14 +1078,26 @@ export function setupCollaboration(
             // While a restore awaits its answer this tab holds its own
             // text, not what was written.
             if (!restorePending && typeof msg.diskHash === "string") diskRef = msg.diskHash;
+            if (saveFailedNotice !== null) {
+              const id = saveFailedNotice;
+              saveFailedNotice = null;
+              removeNotices((n) => n.id === id);
+            }
             settleSaveWaiters();
           }
         } else if (msg.type === "presence") {
           // Project-level presence: array of connected users
           const users: PresenceUser[] = msg.users ?? [];
           state.peerCount = users.length;
+          lastPresence = users;
           ui.onConnectionChange(state.connected, users.length);
           ui.onPresenceChange?.(users);
+        } else if (msg.type === "recovery") {
+          if (recoveryPending && msg.at === recoveryPending.at) {
+            if (typeof msg.text === "string") settleRecovery({ text: msg.text });
+            else if (msg.gone === true) settleRecovery({ gone: true });
+            else if (typeof msg.error === "string") settleRecovery({ error: String(msg.error) });
+          }
         }
       } catch (e) {
         console.error(e);
@@ -890,11 +1115,15 @@ export function setupCollaboration(
         largeSentSeq > confirmedSeq;
       largeSentSeq = 0;
       if (destroyed) return;
+      // Captured before anything is torn down.
+      const closeText = unsavedText();
       clearRestoreTimer();
+      settleRecovery({ error: "offline" });
       state.connected = false;
       state.ws = null;
       syncedWs = null;
       heldUpdates.length = 0;
+      lastPresence = [];
       ui.onConnectionChange(false, 0);
       ui.onPresenceChange?.([]);
 
@@ -902,6 +1131,7 @@ export function setupCollaboration(
       // an older client than the server's; retrying won't help.
       if (event.code === 1008) {
         stopped = true;
+        post("stopped", event.reason, closeText);
         settleSaveWaiters();
         return;
       }
@@ -910,7 +1140,8 @@ export function setupCollaboration(
       if (event.code === 1009) {
         stopped = true;
         settleSaveWaiters();
-        ui.onTooLarge?.(event.reason);
+        if (attached) ui.onTooLarge?.(event.reason);
+        else post("tooLarge", event.reason, closeText);
         return;
       }
 
@@ -920,9 +1151,16 @@ export function setupCollaboration(
           stopped = true;
           costStopped = true;
           settleSaveWaiters();
-          ui.onTooLargeToMerge?.(state.ytext.toString());
+          if (attached) ui.onTooLargeToMerge?.(state.ytext.toString());
+          else post("tooLargeToMerge", "", state.ytext.toString());
           return;
         }
+      }
+
+      // 1011: the server failed to save. One notice per collaboration.
+      if (event.code === 1011) {
+        if (saveFailedNotice === null) saveFailedNotice = post("saveFailed", event.reason, null).id;
+        else updateNotice(saveFailedNotice, { reason: event.reason });
       }
 
       // Any other close reconnects: a drop, a restart, 1011 (a failed
@@ -932,6 +1170,9 @@ export function setupCollaboration(
       const delay =
         Math.min(MAX_RECONNECT_MS, RECONNECT_MS * 2 ** closesInARow) * (0.8 + Math.random() * 0.4);
       closesInARow++;
+      if (!attached && needsSaveNow() && closesInARow >= 2 && pendingNotice === null) {
+        pendingNotice = post("pending", "", null).id;
+      }
       reconnectTimer = setTimeout(() => {
         reconnectTimer = null;
         if (!destroyed && !state.ws) connect();

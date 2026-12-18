@@ -793,3 +793,4 @@ mod r3_save;
 mod r3_frames;
 // SWARM-PATCH(R4-H1): registers the leaf's new test module.
 mod r4_h1;
+mod r5_recovery;

@@ -1,6 +1,7 @@
 import { useId } from "react";
 import { Link, useNavigate } from "react-router";
 import { useAuthStore } from "@/stores/authStore";
+import { anyUnsavedChanges } from "@/lib/collaboration/yjs-setup";
 import { useDisclosure } from "@/hooks/useDisclosure";
 import { PaletteSwitch } from "@/components/ui/PaletteSwitch";
 import { ThemeSwitch } from "@/components/ui/ThemeSwitch";
@@ -119,6 +120,11 @@ function AccountMenu({ onOpenSettings }: { onOpenSettings: () => void }) {
             className={item}
             onClick={() => {
               setOpen(false);
+              if (
+                anyUnsavedChanges() &&
+                !window.confirm("Some edits are not saved yet. Log out anyway? They will be lost.")
+              )
+                return;
               // If the request fails the session stays as it was.
               logout()
                 .then(() => navigate("/"))

@@ -26,7 +26,7 @@ use super::super::limits::predicted_apply_ms;
 use super::super::ceilings::{classify, Growth};
 use super::super::mirror::Proof;
 use super::super::persist::text_hash;
-use super::super::protocol::{self as proto, ClientFrame, CLOSE_POLICY, CLOSE_TRY_AGAIN};
+use super::super::protocol::{self as proto, ClientFrame, RecoveryOp, CLOSE_POLICY, CLOSE_TRY_AGAIN};
 use super::super::scan::{decode_state_vector, scan_update_v1, TEXT_KEY};
 use super::super::sessions::session_tag;
 use super::super::types::Out;
@@ -127,6 +127,11 @@ impl Actor {
                 }
                 self.charge_gate(i, parse_started.elapsed());
             }
+            // D-202: charged like an awareness frame; dropped unless an account writer asks.
+            ClientFrame::Recovery { op, at } => {
+                self.on_recovery(i, op, at);
+                self.charge_gate(i, parse_started.elapsed());
+            }
             ClientFrame::Update { data, base, seq, ref_, bad_bytes } => {
                 if bad_bytes {
                     // C2, PROPOSED D-056: an element that is not a number. Its parse is charged
@@ -138,6 +143,30 @@ impl Actor {
                 self.on_update(i, data, base, seq, ref_, parse_ms);
             }
         }
+    }
+
+    /// D-202: a recovery get/discard. The file IO runs in `spawn_blocking`; the reply comes back as
+    /// `RecoveryDone` and goes through the checked send.
+    fn on_recovery(&mut self, i: usize, op: RecoveryOp, at: u64) {
+        if !self.is_account_writer(i) || self.conns[i].recovery_busy {
+            return;
+        }
+        let Some(index) = self.env.registry.recovery() else { return };
+        self.conns[i].recovery_busy = true;
+        let conn_id = self.conns[i].id;
+        let (project, path) = (self.env.project_id.clone(), self.env.file_path.clone());
+        let identity = self.conns[i].identity.to_string();
+        let own = self.own.clone();
+        self.env.handle.spawn_blocking(move || {
+            let text = recovery_reply(&index, &project, &path, op, at, &identity);
+            let _ = own.send(super::DocCmd::RecoveryDone { conn_id, text });
+        });
+    }
+
+    pub(super) fn recovery_done(&mut self, conn_id: u64, text: String) {
+        let Some(i) = self.idx(conn_id) else { return };
+        self.conns[i].recovery_busy = false;
+        self.send_checked(i, &Arc::from(text));
     }
 
     /// Charge socket `i` the time a frame took that carried no update (D-071), in full to its
@@ -520,6 +549,49 @@ impl Actor {
                 continue;
             }
             self.send_checked(j, msg);
+        }
+    }
+}
+
+/// D-202: the reply text of one recovery operation (runs on a blocking thread).
+fn recovery_reply(
+    index: &super::super::recovery::RecoveryIndex,
+    project: &str,
+    path: &str,
+    op: RecoveryOp,
+    at: u64,
+    identity: &str,
+) -> String {
+    use super::super::recovery::MAX_SEND_BYTES;
+    let gone = format!(r#"{{"type":"recovery","at":{at},"gone":true}}"#);
+    match op {
+        RecoveryOp::Get => {
+            let Some(entry) = index.get(project, path, at) else { return gone };
+            let Ok(meta) = std::fs::metadata(&entry.file) else { return gone };
+            if meta.len() > MAX_SEND_BYTES {
+                return format!(r#"{{"type":"recovery","at":{at},"error":"tooLarge"}}"#);
+            }
+            match std::fs::read(&entry.file) {
+                Ok(bytes) => {
+                    let text = String::from_utf8_lossy(&bytes);
+                    let json = serde_json::to_string(text.as_ref()).unwrap_or_else(|_| "\"\"".into());
+                    format!(r#"{{"type":"recovery","at":{at},"text":{json}}}"#)
+                }
+                Err(_) => gone,
+            }
+        }
+        RecoveryOp::Discard => {
+            if let Some(entry) = index.remove(project, path, at) {
+                for f in std::iter::once(&entry.file).chain(entry.sidecar.iter()) {
+                    match std::fs::remove_file(f) {
+                        Ok(()) => {}
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(e) => tracing::warn!("Yjs: could not delete recovery file {}: {e}", f.display()),
+                    }
+                }
+                tracing::info!("Yjs: recovery file for {path:?} in project {project} discarded by {identity}");
+            }
+            gone
         }
     }
 }
