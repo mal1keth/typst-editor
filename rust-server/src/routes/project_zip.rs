@@ -910,16 +910,16 @@ async fn import_zip(
             return Err(e);
         }
     };
+    // D-444.5: at most 32 segments and 1024 bytes per path, before anything is charged or written.
+    if archive
+        .files
+        .iter()
+        .any(|(p, _)| p.len() > 1024 || p.split('/').filter(|s| !s.is_empty()).count() > 32)
+    {
+        state.write_budget.drain(&s.user_id, s.is_guest, inflated.saturating_sub(WRITE_MIN_CHARGE));
+        return Err(bad("Path too long"));
+    }
     let total: u64 = archive.files.iter().map(|(_, d)| d.len() as u64).sum();
-    state
-        .write_budget
-        .take(&s.user_id, s.is_guest, total.saturating_sub(WRITE_MIN_CHARGE))
-        .map_err(refusal)?;
-    let name = match query_name {
-        Some(n) => n.to_owned(),
-        _ => archive.stripped.clone().unwrap_or_else(|| "Imported project".to_owned()),
-    };
-    let id = nanoid::nanoid!();
     let mut dirs: BTreeSet<String> = BTreeSet::new();
     for (path, _) in &archive.files {
         let mut at = 0;
@@ -929,12 +929,35 @@ async fn import_zip(
             at += 1;
         }
     }
+    // D-443.5: the quota prices every file and folder before the decompressed total is charged to the
+    // write budget, so a refusal spends no more of the budget than the minimum already taken. The
+    // reservation is held until the files and rows are written.
+    let cost: u64 = archive
+        .files
+        .iter()
+        .map(|(p, d)| crate::quota::write_cost(p, d.len() as u64, 0, true, 0))
+        .sum::<u64>()
+        .saturating_add(crate::quota::BLOCK.saturating_mul(dirs.len() as u64));
+    let reservation = match crate::quota::reserve(&state.db, &state.storage, &s.user_id, cost).await? {
+        Ok(r) => r,
+        Err(r) => return Err(r.into_error()),
+    };
+    state
+        .write_budget
+        .take(&s.user_id, s.is_guest, total.saturating_sub(WRITE_MIN_CHARGE))
+        .map_err(refusal)?;
+    let name = match query_name {
+        Some(n) => n.to_owned(),
+        _ => archive.stripped.clone().unwrap_or_else(|| "Imported project".to_owned()),
+    };
+    let id = nanoid::nanoid!();
     let rows: Vec<(String, bool, i64)> = dirs
         .into_iter()
         .map(|d| (d, true, 0))
         .chain(archive.files.iter().map(|(p, d)| (p.clone(), false, d.len() as i64)))
         .collect();
     let (i, n, o, f, guest) = (id.clone(), name, s.user_id.clone(), archive.main_file.clone(), s.is_guest);
+    let max_projects = state.storage.quota().max_projects();
     state
         .db
         .call(move |c| {
@@ -946,6 +969,7 @@ async fn import_zip(
                     return Err(guest_limit_error());
                 }
             }
+            crate::templates::project_limit_in_tx(&tx, &o, guest, max_projects)?;
             tx.execute(
                 "INSERT INTO projects (id, name, owner_id, main_file) VALUES (?1, ?2, ?3, ?4)",
                 params![i, n, o, f],
@@ -983,6 +1007,7 @@ async fn import_zip(
         let _ = blocking(move || st.delete_project_dir(&id)).await;
         return Err(e);
     }
+    drop(reservation);
     state.thumbnails.notify_project_changed(&id);
     let project = load_project(&state, &id).await?;
     Ok((StatusCode::CREATED, Json(project_value(&project)?)))

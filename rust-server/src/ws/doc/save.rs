@@ -58,7 +58,9 @@ impl Actor {
         // (bounded as above) and writes the live file if it gets it; it never writes a second
         // recovery file of the same version.
         let already_recovered = self.recovered_version == Some(self.version);
+        let unloading = matches!(self.phase, Phase::Unloading { .. });
         let (log_project, log_file) = (project_id.clone(), file_path.clone());
+        let recovery_index = self.env.registry.recovery();
         #[cfg(test)]
         let hook_project = project_id.clone();
         self.env.handle.spawn(async move {
@@ -87,8 +89,27 @@ impl Actor {
                         // Cancelled before it got the guard: nothing written, stay dirty.
                         Guard::Cancelled => PersistResult::CapCheckFailed,
                         Guard::Held(g) => {
+                            let backup = (unloading && !already_recovered).then(|| job.clone());
                             let r = persist::run(&deps, job).await;
                             drop(g);
+                            // D-447.2: a final save refused by the quota is never dropped: the text goes
+                            // to a recovery file, the live file stays as it is.
+                            // D-447.8: so is one that failed to write.
+                            let cause = match &r {
+                                PersistResult::OverQuota => Some(RecoveryCause::OverQuota),
+                                PersistResult::WriteFailed { .. } => Some(RecoveryCause::WriteFailed),
+                                _ => None,
+                            };
+                            if let (Some(cause), Some(b)) = (cause, backup) {
+                                // D-448: the owner's recovery files are bounded; a refused admission writes nothing.
+                                // The lock spans admission and write (concurrent unloads of one owner).
+                                let _admitting = crate::recovery_quota::write_lock().lock().await;
+                                if admit_recovery(&deps, recovery_index.clone(), &b, cause).await
+                                    && write_recovery(&deps, b, guard_wait, cause).await
+                                {
+                                    recovered_task.store(true, Ordering::SeqCst);
+                                }
+                            }
                             if already_recovered && r == PersistResult::Written {
                                 tracing::warn!(
                                     "Yjs: the guard of project {log_project} freed during the shutdown; {log_file:?} was written to the live file too (its recovery file stays)"
@@ -104,7 +125,7 @@ impl Actor {
                             PersistResult::CapCheckFailed
                         }
                         Guard::TimedOut => {
-                            if write_recovery(&deps, job, guard_wait).await {
+                            if write_recovery(&deps, job, guard_wait, RecoveryCause::GuardTimeout).await {
                                 recovered_task.store(true, Ordering::SeqCst);
                             }
                             // The live file is not written: no ack, no history.
@@ -175,8 +196,14 @@ impl Actor {
             // Skipped; stays dirty, so the next save (a later edit, or the GC) tries again.
             PersistResult::CapCheckFailed => {}
             // Stays dirty, so the GC's final save tries once more (ys:460-472).
-            PersistResult::WriteFailed { .. } => {
-                self.close_all(CLOSE_INTERNAL, proto::SAVE_FAILED);
+            // D-447.2: a save refused by the quota is handled like a failed write (dirty, retried
+            // with backoff, a recovery file at unload or shutdown); its sockets close 1009.
+            PersistResult::OverQuota | PersistResult::WriteFailed { .. } => {
+                if result == PersistResult::OverQuota {
+                    self.close_all(CLOSE_TOO_BIG, crate::quota::QUOTA_CLOSE_REASON);
+                } else {
+                    self.close_all(CLOSE_INTERNAL, proto::SAVE_FAILED);
+                }
                 // D-203: the save timer fires again after a growing delay.
                 self.save_failures = self.save_failures.saturating_add(1);
                 let at = Instant::now() + Duration::from_millis(retry_delay_ms(self.save_failures));
@@ -323,9 +350,61 @@ enum Guard {
     TimedOut,
 }
 
-/// The shutdown save could not take the guard in `waited`: the text goes to a recovery file
-/// (one WARN line), the live file is left alone. Whether the recovery file was written.
-async fn write_recovery(deps: &PersistDeps, job: PersistJob, waited: std::time::Duration) -> bool {
+/// Why a final save went to a recovery file (D-447.8); named in the WARN.
+#[derive(Clone, Copy)]
+enum RecoveryCause {
+    GuardTimeout,
+    OverQuota,
+    WriteFailed,
+}
+
+impl RecoveryCause {
+    fn describe(self, waited: std::time::Duration) -> String {
+        match self {
+            RecoveryCause::GuardTimeout => format!("could not take the project guard within {} ms", waited.as_millis()),
+            RecoveryCause::OverQuota => "was refused by the account quota".to_owned(),
+            RecoveryCause::WriteFailed => "failed to write".to_owned(),
+        }
+    }
+}
+
+/// D-448: whether the recovery file of a final save that the quota refused or that failed to write may be
+/// written (the owner's recovery cap and the disk guard). A skip is logged at ERROR with its reason.
+async fn admit_recovery(
+    deps: &PersistDeps,
+    registry: Option<Arc<super::super::recovery::RecoveryIndex>>,
+    job: &PersistJob,
+    cause: RecoveryCause,
+) -> bool {
+    use crate::recovery_quota::{admit, Admit};
+    let (db, storage) = (deps.db.clone(), deps.storage.clone());
+    let (project_id, file_path, bytes) = (job.project_id.clone(), job.file_path.clone(), job.written.len() as u64);
+    let (p, f) = (project_id.clone(), file_path.clone());
+    let decided = tokio::task::spawn_blocking(move || admit(&db, &storage, registry.as_deref(), &p, &f, bytes)).await;
+    let reason = match decided {
+        Ok(Ok(Admit::Write)) => return true,
+        Ok(Ok(Admit::Skip(reason))) => reason.to_owned(),
+        // An admission that could not be decided does not lose the text: write it.
+        Ok(Err(e)) => {
+            tracing::warn!("Yjs: recovery admission of {file_path:?} in project {project_id} failed ({e}); writing it anyway");
+            return true;
+        }
+        Err(e) => {
+            tracing::warn!("Yjs: recovery admission of {file_path:?} in project {project_id} failed ({e}); writing it anyway");
+            return true;
+        }
+    };
+    tracing::error!(
+        "Yjs: no recovery file written for {file_path:?} in project {project_id} ({reason}); final save {}: its unsaved edits are lost",
+        cause.describe(std::time::Duration::ZERO)
+    );
+    false
+}
+
+/// The final save could not reach the live file (`cause`): the text goes to a recovery file (one WARN
+/// line naming the cause), the live file is left alone. Whether the recovery file was written.
+async fn write_recovery(deps: &PersistDeps, job: PersistJob, waited: std::time::Duration, cause: RecoveryCause) -> bool {
+    let cause = cause.describe(waited);
     let data_dir = deps.storage.data_dir().to_path_buf();
     let (project_id, file_path) = (job.project_id.clone(), job.file_path.clone());
     let text = job.written;
@@ -333,21 +412,20 @@ async fn write_recovery(deps: &PersistDeps, job: PersistJob, waited: std::time::
     match r {
         Ok(Ok(path)) => {
             tracing::warn!(
-                "Yjs: shutdown could not take the guard of project {project_id} within {} ms; unsaved edits of {file_path:?} written to recovery file {} (the live file is unchanged)",
-                waited.as_millis(),
+                "Yjs: final save {cause}: wrote the text of {file_path:?} in project {project_id} to a recovery file at {} (the live file is unchanged)",
                 path.display()
             );
             true
         }
         Ok(Err(e)) => {
             tracing::error!(
-                "Yjs: shutdown could not take the guard of project {project_id}, and writing the recovery file of {file_path:?} failed ({e}); its unsaved edits are lost"
+                "Yjs: final save {cause}, and writing the recovery file of {file_path:?} in project {project_id} failed ({e}); its unsaved edits are lost"
             );
             false
         }
         Err(e) => {
             tracing::error!(
-                "Yjs: shutdown could not take the guard of project {project_id}, and writing the recovery file of {file_path:?} failed ({e}); its unsaved edits are lost"
+                "Yjs: final save {cause}, and writing the recovery file of {file_path:?} in project {project_id} failed ({e}); its unsaved edits are lost"
             );
             false
         }

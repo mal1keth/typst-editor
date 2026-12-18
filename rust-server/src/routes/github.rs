@@ -141,6 +141,42 @@ pub(super) fn app_msg(e: &AppError) -> String {
     }
 }
 
+/// D-444.4: what writing a git tree adds: `quota::write_cost(path, size, true, 0)` for every blob (an entry
+/// without `size` counts 0 bytes, text blobs count twice) plus one block per folder entry.
+pub(super) fn tree_blob_bytes(tree: &Value) -> u64 {
+    tree.get("tree")
+        .and_then(|t| t.as_array())
+        .into_iter()
+        .flatten()
+        .map(|it| match str_of(it, "type") {
+            Some("blob") => crate::quota::write_cost(
+                str_of(it, "path").unwrap_or(""),
+                it.get("size").and_then(|s| s.as_u64()).unwrap_or(0),
+                0,
+                true,
+                0,
+            ),
+            Some("tree") => crate::quota::BLOCK,
+            _ => 0,
+        })
+        .fold(0u64, |a, b| a.saturating_add(b))
+}
+
+/// D-444.6: reserve the quota for a pull into an existing project (added = the tree's cost, removed = the
+/// project's current size). Call under the project guard, before anything is written, and keep the
+/// Reservation until the pull has finished.
+pub(super) async fn check_pull_quota(
+    state: &AppState,
+    project_id: &str,
+    tree: &Value,
+) -> Result<crate::quota::Reservation, AppError> {
+    let removed = state.storage.project_dir_size(project_id).unwrap_or(0);
+    match crate::quota::reserve_project(&state.db, &state.storage, project_id, tree_blob_bytes(tree), removed).await? {
+        Ok(reservation) => Ok(reservation),
+        Err(r) => Err(r.into_error()),
+    }
+}
+
 /// Blob paths with their shas from a git tree answer.
 pub(super) fn tree_blobs(tree: &Value) -> Vec<(String, String)> {
     let mut out = Vec::new();

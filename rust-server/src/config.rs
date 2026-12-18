@@ -168,6 +168,23 @@ pub struct Config {
     /// Rust-only test hook (`YJS_TEST_LIMITS`): comma-separated `field=value` overrides of
     /// `ws::limits::Limits`, applied by `Limits::from_config`. Default "".
     pub yjs_test_limits: String,
+    /// `ACCOUNT_QUOTA_MB` (D-440): disk space all projects of one account may use, in MiB; 0 = off. Default 1024.
+    pub account_quota_mb: u64,
+    /// `MIN_FREE_DISK_MB` (D-440): writes that grow an account are refused while the data volume has less free
+    /// space than this, in MiB; 0 = off. Default 256.
+    pub min_free_disk_mb: u64,
+    /// `HISTORY_PROJECT_MAX_MB` (D-443.2): edit-history budget of a registered account's project, in MiB; 0 = no pruning. Default 64.
+    pub history_project_max_mb: u64,
+    /// `HISTORY_GUEST_PROJECT_MAX_MB` (D-443.2): edit-history budget of a guest-owned project, in MiB; 0 = no pruning. Default 5.
+    pub history_guest_project_max_mb: u64,
+    /// `ACCOUNT_MAX_PROJECTS` (D-443.4): projects a registered account may own (templates not counted); 0 = off. Default 200.
+    pub account_max_projects: u64,
+    /// `QUOTA_LAND_WITHIN_MS` (D-446.9): how long a passed growing write counts as pending in the quota, in ms;
+    /// values below 100 become 100. Default 30000.
+    pub quota_land_within_ms: u64,
+    /// `RECOVERY_OWNER_MAX_MB` (D-448.1): recovery-file bytes one account may keep under `DATA_DIR/recovery`, in MiB;
+    /// 0 = no cap. Default 64.
+    pub recovery_owner_max_mb: u64,
 }
 
 use crate::http::json::{is_js_space, js_trim};
@@ -229,7 +246,7 @@ pub fn parse_port_strict(raw: &str) -> Result<u16, ConfigError> {
 }
 
 /// Every variable `from_lookup` reads.
-const ENV_NAMES: [&str; 74] = [
+const ENV_NAMES: [&str; 81] = [
     "PORT", "NODE_ENV", "JWT_SECRET", "DATA_DIR", "BASE_URL", "CORS_ORIGIN", "GITHUB_CLIENT_ID",
     "GITHUB_CLIENT_SECRET", "GITHUB_OAUTH_URL", "GITHUB_API_URL", "WEB_DIST", "TEMPLATES_DIR",
     "TYPST_FONT_DIR", "TEMPLATE_OWNER_GITHUB_LOGIN", "TYPST_BIN", "GUEST_CLEANUP_FIRST_RUN_MS",
@@ -276,6 +293,13 @@ const ENV_NAMES: [&str; 74] = [
     "SHARE_LINK_MINT_PER_DAY",
     "SHARE_LINK_MAX_ACTIVE",
     "ACCESS_SWEEP_MS",
+    "ACCOUNT_QUOTA_MB",
+    "MIN_FREE_DISK_MB",
+    "HISTORY_PROJECT_MAX_MB",
+    "HISTORY_GUEST_PROJECT_MAX_MB",
+    "ACCOUNT_MAX_PROJECTS",
+    "QUOTA_LAND_WITHIN_MS",
+    "RECOVERY_OWNER_MAX_MB",
 ];
 
 /// `YJS_APPLY_WORKERS=0` (auto): min(2, cores - 1), at least 1 (D-058.4).
@@ -467,6 +491,13 @@ impl Config {
             share_link_mint_per_day: int_pos("SHARE_LINK_MINT_PER_DAY", 500).min(u64::from(u32::MAX)) as u32,
             share_link_max_active: int_pos("SHARE_LINK_MAX_ACTIVE", 100).min(u64::from(u32::MAX)) as u32,
             yjs_test_limits: get("YJS_TEST_LIMITS").unwrap_or_default(),
+            account_quota_mb: int("ACCOUNT_QUOTA_MB", 1024),
+            min_free_disk_mb: int("MIN_FREE_DISK_MB", 256),
+            history_project_max_mb: int("HISTORY_PROJECT_MAX_MB", 64),
+            history_guest_project_max_mb: int("HISTORY_GUEST_PROJECT_MAX_MB", 5),
+            account_max_projects: int("ACCOUNT_MAX_PROJECTS", 200),
+            quota_land_within_ms: int("QUOTA_LAND_WITHIN_MS", 30_000).max(100),
+            recovery_owner_max_mb: int("RECOVERY_OWNER_MAX_MB", 64),
         })
     }
 
@@ -737,6 +768,42 @@ mod tests {
             }
         }
         assert_eq!(cfg(&[("YJS_DOC_HEADROOM_PCT", "250")]).unwrap().yjs_doc_headroom_pct, 100);
+    }
+
+    // D-440, D-443: quota, free-disk guard, history budgets and project limit.
+    #[test]
+    fn quota_settings() {
+        let c = cfg(&[]).unwrap();
+        assert_eq!((c.account_quota_mb, c.min_free_disk_mb), (1024, 256));
+        assert_eq!((c.history_project_max_mb, c.history_guest_project_max_mb, c.account_max_projects), (64, 5, 200));
+        let c = cfg(&[("ACCOUNT_QUOTA_MB", " 5 "), ("HISTORY_PROJECT_MAX_MB", "7"), ("ACCOUNT_MAX_PROJECTS", "3")]).unwrap();
+        assert_eq!((c.account_quota_mb, c.history_project_max_mb, c.account_max_projects), (5, 7, 3));
+        let c = cfg(&[
+            ("ACCOUNT_QUOTA_MB", "0"),
+            ("MIN_FREE_DISK_MB", "0"),
+            ("HISTORY_PROJECT_MAX_MB", "0"),
+            ("HISTORY_GUEST_PROJECT_MAX_MB", "0"),
+            ("ACCOUNT_MAX_PROJECTS", "0"),
+        ])
+        .unwrap();
+        assert_eq!(
+            (c.account_quota_mb, c.min_free_disk_mb, c.history_project_max_mb, c.history_guest_project_max_mb, c.account_max_projects),
+            (0, 0, 0, 0, 0)
+        );
+        let c = cfg(&[("MIN_FREE_DISK_MB", "abc"), ("HISTORY_GUEST_PROJECT_MAX_MB", "-1")]).unwrap();
+        assert_eq!((c.min_free_disk_mb, c.history_guest_project_max_mb), (256, 5));
+        assert_eq!(cfg(&[]).unwrap().quota_land_within_ms, 30_000);
+        assert_eq!(cfg(&[("QUOTA_LAND_WITHIN_MS", "1500")]).unwrap().quota_land_within_ms, 1500);
+        assert_eq!(cfg(&[("QUOTA_LAND_WITHIN_MS", "5")]).unwrap().quota_land_within_ms, 100);
+        assert_eq!(cfg(&[("QUOTA_LAND_WITHIN_MS", "abc")]).unwrap().quota_land_within_ms, 30_000);
+        assert!(ENV_NAMES.contains(&"QUOTA_LAND_WITHIN_MS"));
+        assert_eq!(cfg(&[]).unwrap().recovery_owner_max_mb, 64);
+        assert_eq!(cfg(&[("RECOVERY_OWNER_MAX_MB", "0")]).unwrap().recovery_owner_max_mb, 0);
+        assert_eq!(cfg(&[("RECOVERY_OWNER_MAX_MB", "5")]).unwrap().recovery_owner_max_mb, 5);
+        assert!(ENV_NAMES.contains(&"RECOVERY_OWNER_MAX_MB"));
+        for n in ["ACCOUNT_QUOTA_MB", "MIN_FREE_DISK_MB", "HISTORY_PROJECT_MAX_MB", "HISTORY_GUEST_PROJECT_MAX_MB", "ACCOUNT_MAX_PROJECTS"] {
+            assert!(ENV_NAMES.contains(&n));
+        }
     }
 
     // D-068, tunable on the VPS: each variable's default, a valid value and bad values.
