@@ -1,8 +1,10 @@
 import { create } from "zustand";
+import { isBinaryPath } from "@/lib/fileKinds";
 import { normalizeLineEndings } from "@/lib/lineEndings";
 import { discardCollaborations } from "@/lib/collaboration/yjs-setup";
 import {
   api,
+  ApiError,
   type Project,
   type ProjectWithFiles,
   type ProjectWithRole,
@@ -46,6 +48,14 @@ interface ProjectState {
   saveFile: (path: string, content: string, baseHash?: string) => Promise<void>;
   createFile: (path: string, content?: string, isDirectory?: boolean) => Promise<void>;
   deleteFile: (path: string) => Promise<void>;
+  /** Re-read the project's file list and main file, leaving the active file alone. */
+  refreshFiles: () => Promise<void>;
+  /** Upload files into a folder ("" for the root); asks before replacing on a 409. */
+  uploadFiles: (dir: string, files: File[]) => Promise<void>;
+  /** Move or rename a file or folder; reopens the active file at its new path. */
+  moveFile: (from: string, to: string) => Promise<void>;
+  /** Copy a file under a server-chosen free name. */
+  duplicateFile: (from: string) => Promise<void>;
   setActiveFileContent: (content: string) => void;
   updateMainFile: (mainFile: string) => Promise<void>;
 }
@@ -164,6 +174,11 @@ export const useProjectStore = create<ProjectState>((set, get) => ({
     if (!get().currentProject) return;
     const seq = get().openSeq + 1;
     set({ openSeq: seq });
+    // Binary files are previewed, never fetched as text or edited (D-311).
+    if (isBinaryPath(path)) {
+      set({ activeFilePath: path, activeFileContent: "" });
+      return;
+    }
 
     try {
       const content = await get().fetchFileText(path);
@@ -188,11 +203,77 @@ export const useProjectStore = create<ProjectState>((set, get) => ({
   },
 
   createFile: async (path: string, content?: string, isDirectory?: boolean) => {
-    const { currentProject, loadProject, readOnly } = get();
+    const { currentProject, refreshFiles, readOnly } = get();
     if (!currentProject || readOnly) return;
 
     await api.files.create(currentProject.id, path, content, isDirectory);
-    await loadProject(currentProject.id);
+    await refreshFiles();
+  },
+
+  refreshFiles: async () => {
+    const { currentProject, shareToken, templateSlug } = get();
+    if (!currentProject) return;
+    const id = currentProject.id;
+
+    let project: ProjectWithFiles;
+    if (templateSlug) project = await api.templates.project(templateSlug);
+    else if (shareToken) project = await api.shared.project(shareToken);
+    else project = await api.projects.get(id);
+
+    // Ignore the answer if another project was opened meanwhile.
+    const now = get().currentProject;
+    if (!now || now.id !== id) return;
+    set({
+      currentProject: { ...now, files: project.files, mainFile: project.mainFile },
+    });
+  },
+
+  uploadFiles: async (dir: string, files: File[]) => {
+    const { currentProject, readOnly, refreshFiles } = get();
+    if (!currentProject || readOnly) return;
+    const id = currentProject.id;
+
+    try {
+      for (const file of files) {
+        const path = dir ? `${dir}/${file.name}` : file.name;
+        try {
+          await api.files.upload(id, path, file);
+        } catch (err) {
+          if (err instanceof ApiError && err.status === 409) {
+            if (window.confirm(`Replace ${path}?`)) {
+              await api.files.upload(id, path, file, { overwrite: true });
+            }
+          } else {
+            throw err;
+          }
+        }
+      }
+    } finally {
+      await refreshFiles();
+    }
+  },
+
+  moveFile: async (from: string, to: string) => {
+    const { currentProject, readOnly } = get();
+    if (!currentProject || readOnly) return;
+    const id = currentProject.id;
+
+    await api.files.move(id, from, to);
+    // A collaboration left saving in the background would recreate the old path.
+    discardCollaborations(id, from);
+    const active = get().activeFilePath;
+    await get().refreshFiles();
+    if (active && (active === from || active.startsWith(from + "/"))) {
+      await get().openFile(to + active.slice(from.length));
+    }
+  },
+
+  duplicateFile: async (from: string) => {
+    const { currentProject, readOnly, refreshFiles } = get();
+    if (!currentProject || readOnly) return;
+
+    await api.files.duplicate(currentProject.id, from);
+    await refreshFiles();
   },
 
   deleteFile: async (path: string) => {

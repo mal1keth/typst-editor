@@ -14,6 +14,74 @@ interface Props {
   onDoubleClickFile?: (path: string) => void;
   onDownloadFile?: (path: string) => void;
   onResetFile?: (path: string) => void;
+  onMoveFile?: (from: string, to: string) => void;
+  onDuplicateFile?: (path: string) => void;
+  onUploadFiles?: (dir: string, files: File[]) => void;
+}
+
+const DRAG_TYPE = "application/x-typst-editor-path";
+
+function parentDir(path: string): string {
+  const i = path.lastIndexOf("/");
+  return i < 0 ? "" : path.slice(0, i);
+}
+
+/** The path `src` would get when dropped into `dir`, or null if that is not a move. */
+function moveTarget(src: string, dir: string): string | null {
+  if (dir === src || dir.startsWith(src + "/")) return null;
+  if (parentDir(src) === dir) return null;
+  const name = src.slice(src.lastIndexOf("/") + 1);
+  return dir ? `${dir}/${name}` : name;
+}
+
+function hasFiles(e: React.DragEvent): boolean {
+  return Array.from(e.dataTransfer.types).includes("Files");
+}
+
+interface DndProps {
+  canMove: boolean;
+  canUpload: boolean;
+  dropTarget: string | null;
+  dragSource: React.MutableRefObject<string | null>;
+  onDragTarget: (dir: string | null) => void;
+  onDropOn: (dir: string, e: React.DragEvent) => void;
+}
+
+function RenameInput({
+  node,
+  onCommit,
+  onCancel,
+}: {
+  node: TreeNode;
+  onCommit: (path: string, name: string) => void;
+  onCancel: () => void;
+}) {
+  const done = useRef(false);
+  const finish = (value: string | null) => {
+    if (done.current) return;
+    done.current = true;
+    if (value === null) onCancel();
+    else onCommit(node.path, value);
+  };
+  return (
+    <input
+      type="text"
+      defaultValue={node.name}
+      aria-label={`Rename ${node.name}`}
+      autoFocus
+      onFocus={(e) => {
+        const dot = node.isDirectory ? -1 : node.name.lastIndexOf(".");
+        e.currentTarget.setSelectionRange(0, dot > 0 ? dot : node.name.length);
+      }}
+      onClick={(e) => e.stopPropagation()}
+      onKeyDown={(e) => {
+        if (e.key === "Enter") finish(e.currentTarget.value);
+        if (e.key === "Escape") finish(null);
+      }}
+      onBlur={(e) => finish(e.currentTarget.value)}
+      className="h-6 min-w-0 flex-1 rounded-control border border-control bg-surface px-1.5 text-[13px] text-ink pointer-coarse:h-9 pointer-coarse:text-[16px]"
+    />
+  );
 }
 
 interface TreeNode {
@@ -177,7 +245,15 @@ function FileTreeNode({
   onDoubleClickFile,
   onSetMainFile,
   onContextMenu,
+  renamingPath,
+  onRenameCommit,
+  onRenameCancel,
+  dnd,
 }: {
+  renamingPath: string | null;
+  onRenameCommit: (path: string, name: string) => void;
+  onRenameCancel: () => void;
+  dnd: DndProps;
   node: TreeNode;
   depth: number;
   activeFilePath: string | null;
@@ -192,20 +268,72 @@ function FileTreeNode({
   const isActive = node.path === activeFilePath;
   const isMain = node.path === mainFile;
   const isModified = modifiedFiles?.has(node.path);
+  const isRenaming = renamingPath === node.path;
+  const isDropTarget = node.isDirectory && dnd.dropTarget === node.path;
+
+  // Auto-expand a collapsed folder dragged over for 600 ms.
+  useEffect(() => {
+    if (!isDropTarget || expanded) return;
+    const t = window.setTimeout(() => setExpanded(true), 600);
+    return () => window.clearTimeout(t);
+  }, [isDropTarget, expanded]);
+
+  // A row drops into its own folder (a file row into its parent folder).
+  const targetDir = node.isDirectory ? node.path : parentDir(node.path);
+  const rowDnd = {
+    draggable: dnd.canMove && !isRenaming,
+    onDragStart: (e: React.DragEvent) => {
+      e.stopPropagation();
+      dnd.dragSource.current = node.path;
+      e.dataTransfer.setData(DRAG_TYPE, node.path);
+      e.dataTransfer.effectAllowed = "move";
+    },
+    onDragEnd: () => {
+      dnd.dragSource.current = null;
+      dnd.onDragTarget(null);
+    },
+    onDragOver: (e: React.DragEvent) => {
+      const src = dnd.dragSource.current;
+      const okMove = dnd.canMove && src !== null && moveTarget(src, targetDir) !== null;
+      const okUpload = dnd.canUpload && hasFiles(e);
+      if (!okMove && !okUpload) return;
+      e.preventDefault();
+      e.stopPropagation();
+      e.dataTransfer.dropEffect = okUpload && !okMove ? "copy" : "move";
+      if (dnd.dropTarget !== targetDir) dnd.onDragTarget(targetDir);
+    },
+    onDrop: (e: React.DragEvent) => {
+      e.preventDefault();
+      e.stopPropagation();
+      dnd.onDropOn(targetDir, e);
+    },
+  };
+  const dropClasses = isDropTarget ? "bg-ink/[.1] outline outline-1 -outline-offset-1 outline-ink/30" : "";
 
   if (node.isDirectory) {
     return (
       <div>
+        {isRenaming ? (
+          <div
+            className="flex h-7 w-full items-center gap-1.5 px-2"
+            style={{ paddingLeft: `${depth * 12 + 8}px` }}
+          >
+            <FolderIcon open={expanded} />
+            <RenameInput node={node} onCommit={onRenameCommit} onCancel={onRenameCancel} />
+          </div>
+        ) : (
         <button
           onClick={() => setExpanded(!expanded)}
           onContextMenu={onContextMenu ? (e) => onContextMenu(e, node) : undefined}
           aria-expanded={expanded}
-          className="flex h-7 w-full items-center gap-1.5 rounded-control px-2 text-[13px] text-muted hover:bg-ink/[.05] hover:text-ink focus-visible:outline-offset-[-2px]"
+          className={`flex h-7 w-full items-center gap-1.5 rounded-control px-2 text-[13px] text-muted hover:bg-ink/[.05] hover:text-ink focus-visible:outline-offset-[-2px] ${dropClasses}`}
           style={{ paddingLeft: `${depth * 12 + 8}px` }}
+          {...rowDnd}
         >
           <FolderIcon open={expanded} />
           <span className="truncate">{node.name}</span>
         </button>
+        )}
         {expanded &&
           node.children.map((child) => (
             <FileTreeNode
@@ -219,6 +347,10 @@ function FileTreeNode({
               onDoubleClickFile={onDoubleClickFile}
               onSetMainFile={onSetMainFile}
               onContextMenu={onContextMenu}
+              renamingPath={renamingPath}
+              onRenameCommit={onRenameCommit}
+              onRenameCancel={onRenameCancel}
+              dnd={dnd}
             />
           ))}
       </div>
@@ -244,7 +376,14 @@ function FileTreeNode({
       style={{ paddingLeft: `${depth * 12 + 20}px` }}
       onContextMenu={onContextMenu ? (e) => onContextMenu(e, node) : undefined}
       onDoubleClick={onDoubleClickFile ? () => onDoubleClickFile(node.path) : undefined}
+      {...rowDnd}
     >
+      {isRenaming ? (
+        <div className="flex h-full min-w-0 flex-1 items-center gap-1.5">
+          <FileIcon isMain={isMain} />
+          <RenameInput node={node} onCommit={onRenameCommit} onCancel={onRenameCancel} />
+        </div>
+      ) : (
       <button
         onClick={() => onSelectFile(node.path)}
         aria-current={isActive ? "true" : undefined}
@@ -256,6 +395,7 @@ function FileTreeNode({
         <span className="truncate">{node.name}</span>
         {isMain && <span className="sr-only">(main file)</span>}
       </button>
+      )}
       {isModified && (
         <span
           className="ml-1 shrink-0 font-mono text-[13px] leading-none text-warning"
@@ -281,7 +421,15 @@ export const FileTree = memo(function FileTree({
   onSetMainFile,
   onDownloadFile,
   onResetFile,
+  onMoveFile,
+  onDuplicateFile,
+  onUploadFiles,
 }: Props) {
+  const [renamingPath, setRenamingPath] = useState<string | null>(null);
+  const [dropTarget, setDropTarget] = useState<string | null>(null);
+  const dragSource = useRef<string | null>(null);
+  const uploadInput = useRef<HTMLInputElement>(null);
+  const uploadDir = useRef("");
   const [newFileName, setNewFileName] = useState("");
   const [showInput, setShowInput] = useState<false | "file" | "folder">(false);
   const [contextMenu, setContextMenu] = useState<{
@@ -300,7 +448,43 @@ export const FileTree = memo(function FileTree({
     setShowInput(false);
   };
 
-  const canEdit = !!(onCreateFile || onDeleteFile || onSetMainFile || onDownloadFile || onResetFile || onDoubleClickFile);
+  const handleRenameCommit = (path: string, name: string) => {
+    setRenamingPath(null);
+    const trimmed = name.trim();
+    if (!onMoveFile || !trimmed || trimmed.includes("/")) return;
+    const dir = parentDir(path);
+    const to = dir ? `${dir}/${trimmed}` : trimmed;
+    if (to !== path) onMoveFile(path, to);
+  };
+
+  const openUploadPicker = (dir: string) => {
+    uploadDir.current = dir;
+    uploadInput.current?.click();
+  };
+
+  const handleDropOn = (dir: string, e: React.DragEvent) => {
+    setDropTarget(null);
+    const src = dragSource.current ?? e.dataTransfer.getData(DRAG_TYPE);
+    dragSource.current = null;
+    const dropped = Array.from(e.dataTransfer.files);
+    if (dropped.length > 0 && onUploadFiles) {
+      onUploadFiles(dir, dropped);
+    } else if (src && onMoveFile) {
+      const to = moveTarget(src, dir);
+      if (to) onMoveFile(src, to);
+    }
+  };
+
+  const dnd: DndProps = {
+    canMove: !!onMoveFile,
+    canUpload: !!onUploadFiles,
+    dropTarget,
+    dragSource,
+    onDragTarget: setDropTarget,
+    onDropOn: handleDropOn,
+  };
+
+  const canEdit = !!(onMoveFile || onDuplicateFile || onUploadFiles || onCreateFile || onDeleteFile || onSetMainFile || onDownloadFile || onResetFile || onDoubleClickFile);
 
   const handleContextMenu = canEdit
     ? (e: React.MouseEvent, node: TreeNode) => {
@@ -347,6 +531,30 @@ export const FileTree = memo(function FileTree({
               },
             ]
           : []),
+        ...(onMoveFile
+          ? [
+              {
+                label: "Rename",
+                onClick: () => setRenamingPath(contextMenu.node.path),
+              },
+            ]
+          : []),
+        ...(onDuplicateFile && !contextMenu.node.isDirectory
+          ? [
+              {
+                label: "Duplicate",
+                onClick: () => onDuplicateFile(contextMenu.node.path),
+              },
+            ]
+          : []),
+        ...(onUploadFiles && contextMenu.node.isDirectory
+          ? [
+              {
+                label: "Upload here",
+                onClick: () => openUploadPicker(contextMenu.node.path),
+              },
+            ]
+          : []),
         ...(onDeleteFile
           ? [
               {
@@ -366,8 +574,18 @@ export const FileTree = memo(function FileTree({
     <div className="flex h-full flex-col">
       <div className="flex h-10 shrink-0 items-center justify-between border-b border-hairline pr-1 pl-3">
         <h2 className="text-[13px] leading-5 font-medium text-ink">Files</h2>
-        {onCreateFile && (
+        {(onCreateFile || onUploadFiles) && (
           <div className="flex gap-0.5">
+            {onUploadFiles && (
+              <button
+                onClick={() => openUploadPicker("")}
+                className="h-8 rounded-control px-2 text-[13px] text-muted hover:bg-ink/[.06] hover:text-ink pointer-coarse:h-11"
+                title="Upload files"
+              >
+                Upload
+              </button>
+            )}
+            {onCreateFile && (<>
             <button
               onClick={() =>
                 setShowInput(showInput === "folder" ? false : "folder")
@@ -388,6 +606,7 @@ export const FileTree = memo(function FileTree({
             >
               <NewFileIcon />
             </button>
+            </>)}
           </div>
         )}
       </div>
@@ -410,7 +629,37 @@ export const FileTree = memo(function FileTree({
         </div>
       )}
 
-      <div className="flex-1 overflow-auto p-1">
+      {onUploadFiles && (
+        <input
+          ref={uploadInput}
+          type="file"
+          multiple
+          hidden
+          aria-label="Upload files"
+          onChange={(e) => {
+            const picked = Array.from(e.target.files ?? []);
+            e.target.value = "";
+            if (picked.length > 0) onUploadFiles(uploadDir.current, picked);
+          }}
+        />
+      )}
+
+      <div
+        className={`flex-1 overflow-auto p-1 ${dropTarget === "" ? "bg-ink/[.04]" : ""}`}
+        onDragOver={(e) => {
+          const okMove = dnd.canMove && dragSource.current !== null;
+          if (!okMove && !(dnd.canUpload && hasFiles(e))) return;
+          e.preventDefault();
+          if (dropTarget !== "") setDropTarget("");
+        }}
+        onDragLeave={(e) => {
+          if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setDropTarget(null);
+        }}
+        onDrop={(e) => {
+          e.preventDefault();
+          handleDropOn("", e);
+        }}
+      >
         {tree.map((node) => (
           <FileTreeNode
             key={node.path}
@@ -423,6 +672,10 @@ export const FileTree = memo(function FileTree({
             onDoubleClickFile={onDoubleClickFile}
             onSetMainFile={onSetMainFile}
             onContextMenu={handleContextMenu}
+            renamingPath={renamingPath}
+            onRenameCommit={handleRenameCommit}
+            onRenameCancel={() => setRenamingPath(null)}
+            dnd={dnd}
           />
         ))}
       </div>

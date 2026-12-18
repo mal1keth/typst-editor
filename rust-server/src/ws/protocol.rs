@@ -51,6 +51,7 @@ pub const UNAUTHORIZED: &str = "Unauthorized";
 pub const MESSAGE_TOO_BIG: &str = "Message too big";
 pub const FILE_NOT_FOUND: &str = "File not found";
 pub const NOT_A_FILE: &str = "Not a file";
+pub const NOT_A_TEXT_FILE: &str = "This file is not a text file";
 pub const CANNOT_OPEN: &str = "File cannot be opened";
 pub const SEND_BUFFER_FULL: &str = "Too much data waiting to be sent; reconnect";
 pub const TOO_MANY_RESTORES: &str = "Too many restores; reconnect";

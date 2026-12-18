@@ -50,7 +50,7 @@ use self::budget::Budgets;
 use self::ceilings::{MemoryLedger, WaitingBytes};
 use self::limits::Limits;
 use self::presence::{Presence, PresenceOptions};
-use self::protocol::{CANNOT_OPEN, CLOSE_POLICY, CLOSE_TRY_AGAIN, FILE_DELETED, FILE_NOT_FOUND, NOT_A_FILE, SERVER_BUSY};
+use self::protocol::{CANNOT_OPEN, CLOSE_POLICY, CLOSE_TRY_AGAIN, FILE_DELETED, FILE_NOT_FOUND, NOT_A_FILE, NOT_A_TEXT_FILE, SERVER_BUSY};
 use self::sessions::SavedSeqs;
 use self::types::{AttachReply, ConnInit, DocCmd, Permission};
 
@@ -546,6 +546,10 @@ impl Collab {
     /// O1 (`openRefusal`): whether the file is missing, or the close for the socket. Runs
     /// before the registry is touched; only `NotFound` counts as missing (D-034).
     async fn open_refusal(&self, project_id: &str, file_path: &str) -> Result<bool, (u16, &'static str)> {
+        // D-309: no document is ever made for a binary file.
+        if crate::routes::project_read::is_binary_path(file_path) {
+            return Err((CLOSE_POLICY, NOT_A_TEXT_FILE));
+        }
         let deps = &self.inner.deps;
         let full = match resolve_project_path(deps.storage.projects_dir(), project_id, Some(file_path)) {
             Ok(full) => full,

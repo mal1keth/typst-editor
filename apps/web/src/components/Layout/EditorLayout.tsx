@@ -26,6 +26,8 @@ import { useSourceJump } from "@/hooks/useSourceJump";
 import { useTypstCompiler, exportPdf, TYPST_VERSION } from "@/hooks/useTypstCompiler";
 import { api, ApiError } from "@/lib/api";
 import { textHash } from "@/lib/textHash";
+import { isBinaryPath, pastedImageName } from "@/lib/fileKinds";
+import { BinaryFileView } from "@/components/Editor/BinaryFileView";
 import { chooseBaseHash, noteStale, type HttpBase } from "@/lib/httpBase";
 import { perf } from "@/lib/perf";
 import { normalizeLineEndings } from "@/lib/lineEndings";
@@ -39,6 +41,7 @@ import {
   whenProjectSaved,
   releaseCollaboration,
   UNLOAD_MESSAGE,
+  flushCollaboration,
   type CollabState,
   type PresenceUser,
 } from "@/lib/collaboration/yjs-setup";
@@ -118,6 +121,9 @@ export function EditorLayout({
     saveFile,
     createFile,
     deleteFile,
+    moveFile,
+    duplicateFile,
+    uploadFiles,
     setActiveFileContent,
     updateMainFile,
   } = useProjectStore();
@@ -233,11 +239,12 @@ export function EditorLayout({
     setSyncLost(false);
   }, [editorResetKey]);
 
+  const activeBinary = !!activeFilePath && isBinaryPath(activeFilePath);
   const loadKey = `${projectId}|${shareToken ?? ""}|${templateSlug ?? ""}`;
   const { error, compiling, diagnostics, clearDiagnostics, pages, doc, triggerCompile, jumpFromClick, locateCursor } =
     useTypstCompiler(
       projectId,
-      activeFilePath,
+      activeBinary ? null : activeFilePath,
       contentRef,
       allFiles,
       currentProject?.mainFile,
@@ -429,6 +436,14 @@ export function EditorLayout({
 
     // Flush any pending save from the previous file
     flushSave();
+    // A binary file is previewed: no collaboration is started for it.
+    if (isBinaryPath(activeFilePath)) {
+      if (collabRef.current) {
+        releaseCollaboration(collabRef.current);
+        collabRef.current = null;
+      }
+      return;
+    }
     setDocTooLarge(null);
     setRestoredOverPath(null);
     setSyncLost(false);
@@ -595,8 +610,81 @@ export function EditorLayout({
     [createFile]
   );
 
+  const handleMoveFile = useCallback(
+    async (from: string, to: string) => {
+      try {
+        flushSave();
+        const active = useProjectStore.getState().activeFilePath;
+        if (collabRef.current && active && (active === from || active.startsWith(from + "/"))) {
+          flushCollaboration(collabRef.current);
+        }
+        await moveFile(from, to);
+      } catch (err) {
+        window.alert(err instanceof Error ? err.message : String(err));
+      }
+    },
+    [moveFile, flushSave]
+  );
+  const handleDuplicateFile = useCallback(
+    async (path: string) => {
+      try {
+        await duplicateFile(path);
+      } catch (err) {
+        window.alert(err instanceof Error ? err.message : String(err));
+      }
+    },
+    [duplicateFile]
+  );
+  const handleUploadFiles = useCallback(
+    async (dir: string, files: File[]) => {
+      try {
+        await uploadFiles(dir, files);
+      } catch (err) {
+        window.alert(err instanceof Error ? err.message : String(err));
+      }
+    },
+    [uploadFiles]
+  );
+
   const handleDownloadFile = useCallback(
     (path: string) => api.files.download(projectId, path),
+    [projectId]
+  );
+
+  // Pasted or dropped images are uploaded next to the active file and linked at the cursor.
+  const handlePasteFiles = useCallback(
+    async (files: File[], pos: number) => {
+      const active = useProjectStore.getState().activeFilePath;
+      if (!active) return;
+      const slash = active.lastIndexOf("/");
+      const dir = slash < 0 ? "" : active.slice(0, slash + 1);
+      const now = new Date();
+      let at = pos;
+      try {
+        for (const file of files) {
+          let uploaded: string | null = null;
+          for (let n = 1; n <= 20; n++) {
+            const name = pastedImageName(now, file.type, n);
+            if (!name) break;
+            try {
+              await api.files.upload(projectId, `${dir}images/${name}`, file);
+              uploaded = name;
+              break;
+            } catch (err) {
+              if (err instanceof ApiError && err.status === 409) continue;
+              throw err;
+            }
+          }
+          if (!uploaded) continue;
+          const text = `#image("images/${uploaded}")\n`;
+          editorHandleRef.current?.insertText(at, text);
+          at += text.length;
+        }
+      } catch (err) {
+        window.alert(err instanceof Error ? err.message : String(err));
+      }
+      await useProjectStore.getState().refreshFiles();
+    },
     [projectId]
   );
 
@@ -637,7 +725,7 @@ export function EditorLayout({
         projectId,
         currentProject.mainFile,
         pdfFileName(currentProject.name),
-        activeFilePath,
+        activeBinary ? null : activeFilePath,
         contentRef.current,
         { shareToken, templateSlug },
       );
@@ -646,7 +734,7 @@ export function EditorLayout({
     } finally {
       setExportingPdf(false);
     }
-  }, [currentProject, projectId, activeFilePath, shareToken, templateSlug]);
+  }, [currentProject, projectId, activeFilePath, activeBinary, shareToken, templateSlug]);
 
   const isGuestOrAnonymous = useAuthStore((s) => !s.user || s.user.isGuest);
   const narrow = useMediaQuery(NARROW_QUERY);
@@ -952,6 +1040,12 @@ export function EditorLayout({
                           instant.forget(path);
                           return deleteFile(path);
                         },
+                        onMoveFile: (from: string, to: string) => {
+                          instant.forget(from);
+                          return handleMoveFile(from, to);
+                        },
+                        onDuplicateFile: handleDuplicateFile,
+                        onUploadFiles: handleUploadFiles,
                         onSetMainFile: updateMainFile,
                       })}
                     />
@@ -1061,6 +1155,17 @@ export function EditorLayout({
             >
               <PanelGroup direction="vertical" autoSaveId="editor-vertical">
                 <Panel id="editor-code" order={1} defaultSize={showCompilerOutput ? 70 : 100} minSize={30}>
+                  {activeBinary ? (
+                    <BinaryFileView
+                      key={activeFilePath}
+                      path={activeFilePath}
+                      projectId={projectId}
+                      shareToken={shareToken}
+                      templateSlug={templateSlug}
+                      canDownload={!shareToken && !templateSlug}
+                      onDownload={() => handleDownloadFile(activeFilePath)}
+                    />
+                  ) : (
                   <EditorPanel
                     key={`${activeFilePath}:${editorResetKey}`}
                     initialContent={editorInitialContent}
@@ -1080,7 +1185,9 @@ export function EditorLayout({
                     jumpTo={sourceJump.jumpTo}
                     onJumpApplied={sourceJump.onJumpApplied}
                     onCursorActivity={sourceJump.onCursorActivity}
+                    onPasteFiles={!readOnly && !shareToken && !templateSlug ? handlePasteFiles : undefined}
                   />
+                  )}
                 </Panel>
                 {showCompilerOutput && (
                   <>
