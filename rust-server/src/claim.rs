@@ -212,6 +212,8 @@ mod tests {
                 Arc::new(AtomicUsize::new(0)),
                 Some(link.to_owned()),
                 token.clone(),
+                None,
+                std::time::Instant::now(),
             );
             token
         };

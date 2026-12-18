@@ -75,6 +75,8 @@ pub(crate) struct Accepted {
     pub session: Option<String>,
     /// D-094: the client's IP (X-Real-IP, else the TCP peer, by D-022's `client_ip`, D-118 G4), for the reader connect bucket.
     pub client_ip: String,
+    /// D-405: when authorization began, so a revoke that lands after it cancels the socket's join.
+    pub authorized_at: std::time::Instant,
 }
 
 /// Hands `text` to a socket's writer and counts its bytes as queued (S1, S2, S5). Nothing is
@@ -137,6 +139,7 @@ pub(crate) async fn prepare(
     let token = get_cookie(headers, "token").filter(|t| !t.is_empty()).or_else(|| query_param(query, "token"));
     let share_token = query_param(query, "shareToken");
     let projects_dir = state.storage.projects_dir();
+    let authorized_at = std::time::Instant::now();
     let auth = authorize_ws(
         &state.db,
         &state.config.jwt_secret,
@@ -151,7 +154,7 @@ pub(crate) async fn prepare(
         Ok(Some(auth)) => {
             let file_path = canonical_path(&file_path);
             let client_ip = client_ip(headers, peer, &state.config.trusted_proxies);
-            Ok(Accepted { project_id, file_path, auth, session: query_param(query, "session"), client_ip })
+            Ok(Accepted { project_id, file_path, auth, session: query_param(query, "session"), client_ip, authorized_at })
         }
         Ok(None) => Err(unauthorized),
         Err(e) => {
@@ -223,7 +226,7 @@ async fn connect(
         revoke: revoke.clone(),
     };
     let doc = collab.open(&a.project_id, &a.file_path, init).await?;
-    collab.presence().join(&a.project_id, id, a.auth.user, out.clone(), queued.clone(), a.auth.link_id, revoke.clone());
+    collab.presence().join(&a.project_id, id, a.auth.user, out.clone(), queued.clone(), a.auth.link_id, revoke.clone(), a.auth.session, a.authorized_at);
     let socket_cap = collab.limits().socket_inflight_bytes.min(Semaphore::MAX_PERMITS as u64);
     let socket = (Arc::new(Semaphore::new(socket_cap as usize)), socket_cap);
     let inflight = [socket, (doc.inflight, doc.inflight_cap), collab.ledger().inflight()];
