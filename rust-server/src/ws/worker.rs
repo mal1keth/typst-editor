@@ -123,6 +123,7 @@ impl Mirrors {
 
 fn serve(input: &mut impl io::Read, output: &mut impl Write) -> io::Result<()> {
     let mut mirrors = Mirrors::default();
+    mirrors.trim.trimmer.threshold = crate::memtrim::release_bytes_from(|k| std::env::var(k).ok());
     let delay = test_apply_delay(|k| std::env::var(k).ok());
     while let Some(frame) = ipc::read_frame(input)? {
         let reply = |op: u8, payload: Vec<u8>| Frame { op, job: frame.job, doc: frame.doc, payload };

@@ -187,6 +187,22 @@ pub struct Limits {
     pub history_queue_max_bytes: usize,
     /// `YJS_HISTORY_PROCESS_MAX_BYTES` (D-209).
     pub history_process_max_bytes: usize,
+    /// `YJS_BINARY_FRAME_FACTOR` (D-216, D-222): ledger charge factor of a binary frame.
+    pub binary_frame_factor: u64,
+    /// Largest frame (bytes) that rides the small-frame lane (D-219).
+    pub small_frame_bytes: u64,
+    /// The small lane's share divisor of the apply capacity (D-219).
+    pub small_lane_div: u64,
+    /// Frames a socket may hold in the fair mailbox (D-217).
+    pub fair_mailbox: u64,
+    /// Apply slots a doc may hold at once (D-218).
+    pub fair_slots: u64,
+    /// `YJS_SHED_LAG_MS` (D-220) as f64; 0 is off.
+    pub shed_lag_ms: f64,
+    /// How long lag must hold before shedding starts (D-220).
+    pub shed_lag_hold: Duration,
+    /// How often the lag probe runs (D-220).
+    pub lag_probe_every: Duration,
 
     /// What a v2 update frame charges the session and identity budgets (`YJS_V2_CHARGE`, D-068.3).
     pub v2_charge: V2Charge,
@@ -302,6 +318,14 @@ impl Limits {
                 "history_queue_max" => set(&mut self.history_queue_max, usize::try_from(n)),
                 "history_queue_max_bytes" => set(&mut self.history_queue_max_bytes, usize::try_from(n)),
                 "history_process_max_bytes" => set(&mut self.history_process_max_bytes, usize::try_from(n)),
+                "binary_frame_factor" => self.binary_frame_factor = n,
+                "small_frame_bytes" => self.small_frame_bytes = n,
+                "small_lane_div" => self.small_lane_div = n,
+                "fair_mailbox" => self.fair_mailbox = n,
+                "fair_slots" => self.fair_slots = n,
+                "shed_lag_ms" => self.shed_lag_ms = float,
+                "shed_lag_hold" => self.shed_lag_hold = ms,
+                "lag_probe_every" => self.lag_probe_every = ms,
                 _ => {}
             }
         }
@@ -418,6 +442,14 @@ impl Limits {
             history_queue_max: config.yjs_history_queue_max,
             history_queue_max_bytes: config.yjs_history_queue_max_bytes,
             history_process_max_bytes: config.yjs_history_process_max_bytes,
+            binary_frame_factor: config.yjs_binary_frame_factor,
+            small_frame_bytes: 65_536,
+            small_lane_div: 8,
+            fair_mailbox: 1,
+            fair_slots: 1,
+            shed_lag_ms: config.yjs_shed_lag_ms as f64,
+            shed_lag_hold: Duration::from_millis(2_000),
+            lag_probe_every: Duration::from_millis(20),
 
             v2_charge: config.yjs_v2_charge,
         }
@@ -465,6 +497,22 @@ mod tests {
         // Untouched fields keep their defaults.
         assert_eq!(l.max_covered, 1_700_000);
         assert_eq!(l.job_deadline, Duration::from_secs(2));
+    }
+
+    #[test]
+    fn stage_d_defaults_and_overrides() {
+        let l = limits("");
+        // SWARM-PATCH(D5): the default factor is now 4 (D-222).
+        assert_eq!((l.binary_frame_factor, l.small_frame_bytes, l.small_lane_div), (4, 65_536, 8));
+        assert_eq!((l.fair_mailbox, l.fair_slots, l.shed_lag_ms), (1, 1, 0.0));
+        assert_eq!((l.shed_lag_hold, l.lag_probe_every), (Duration::from_secs(2), Duration::from_millis(20)));
+        let l = limits(
+            "small_frame_bytes=0,small_lane_div=4,fair_mailbox=0,fair_slots=0,shed_lag_ms=25,shed_lag_hold=500,\
+             lag_probe_every=5,binary_frame_factor=1",
+        );
+        assert_eq!((l.binary_frame_factor, l.small_frame_bytes, l.small_lane_div), (1, 0, 4));
+        assert_eq!((l.fair_mailbox, l.fair_slots, l.shed_lag_ms), (0, 0, 25.0));
+        assert_eq!((l.shed_lag_hold, l.lag_probe_every), (Duration::from_millis(500), Duration::from_millis(5)));
     }
 
     #[test]

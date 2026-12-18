@@ -30,3 +30,6 @@ wasm/dist/
 apps/server/data/thumbnails/
 apps/server/data/.ws-deleted.jsonl
 apps/server/data/.write-tmp/
+
+# macOS Finder metadata
+.DS_Store

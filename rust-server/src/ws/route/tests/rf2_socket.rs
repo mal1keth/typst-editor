@@ -8,7 +8,7 @@ use super::*;
 /// has at most `SOCKET_INFLIGHT_FRAMES` frames in flight, and the rest wait (never close).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rf2_empty_frames_take_permits() {
-    let f = fake("", Mode::Hold).await;
+    let f = fake("small_frame_bytes=0", Mode::Hold).await;
     let a = f.attached("main.typ", "owner").await;
     for _ in 0..2_000 {
         a.send("");
@@ -27,7 +27,7 @@ async fn rf2_empty_frames_take_permits() {
 /// empty frames under `doc_inflight_bytes=5120` have 10 held at a time.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rf2_doc_cap_counts_empty_frames() {
-    let f = fake("doc_inflight_bytes=5120", Mode::Hold).await;
+    let f = fake("doc_inflight_bytes=5120,small_frame_bytes=0", Mode::Hold).await;
     let a = f.attached("main.typ", "owner").await;
     let b = f.attached("main.typ", "writer").await;
     for _ in 0..20 {

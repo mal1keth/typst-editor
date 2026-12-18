@@ -1117,3 +1117,5 @@ mod r6_saves;
 mod r7_restores;
 mod r9_v3_in;
 mod r10_v3_out;
+mod r11_scan_meter;
+mod r12_fair;

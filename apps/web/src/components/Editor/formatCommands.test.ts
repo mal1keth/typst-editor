@@ -453,6 +453,44 @@ describe("insertReference", () => {
   it("prefixes a space when replacing a selection that follows a word character", () => {
     expect(run(ref("fig"), "ab‹cd›")).toBe("ab @fig‸");
   });
+
+  describe("positions where a reference would not render", () => {
+    const cases: [string, string][] = [
+      ["cursor inside inline maths", "$x^‸$"],
+      ["cursor in inline maths text", "$a + ‸b$"],
+      ["selection inside display maths", "$ ‹a + b› $"],
+      ["selection straddling the maths edge", "see ‹this $x› y$"],
+      ["cursor inside raw", "`co‸de`"],
+      ["cursor inside a raw block", "```\nco‸de\n```"],
+      ["cursor inside a label", "a <la‸bel>"],
+      ["cursor inside a code expression", "#let x = 1\n#(x +‸ 1)"],
+      ["cursor inside a URL", "see https://exa‸mple.com"],
+      ["cursor inside a line comment", "a // no‸te"],
+      ["cursor inside a link string", '#link("https://a‸.b")[text]'],
+    ];
+    for (const [name, input] of cases) {
+      it("refuses: " + name, () => {
+        expect(run(ref("fig1"), input)).toBe(REFUSED);
+      });
+    }
+
+    it("still inserts just after the closing dollar", () => {
+      expect(run(ref("fig1"), "$x$‸")).toBe("$x$@fig1‸");
+      expect(run(ref("fig1"), "$x$ ‸")).toBe("$x$ @fig1‸");
+    });
+
+    it("still inserts just before the opening dollar", () => {
+      expect(run(ref("fig1"), "a ‸$x$")).toBe("a @fig1‸$x$");
+    });
+
+    it("replacing a whole equation is allowed", () => {
+      expect(run(ref("fig1"), "see ‹$x$› now")).toBe("see @fig1‸ now");
+    });
+
+    it("still inserts in text beside maths", () => {
+      expect(run(ref("fig1"), "$x$ and ‸ more")).toBe("$x$ and @fig1‸ more");
+    });
+  });
 });
 
 describe("findLabels", () => {
@@ -514,13 +552,13 @@ describe("D-030 robustness", () => {
     expect(findLabels("= परिचय <परिचय>")).toEqual(["परिचय"]);
   });
 
-  it("(b) bold on a selection with inner markers wraps instead of unwrapping", () => {
-    expect(run(bold, "‹*Note:* see the *appendix*›")).toBe("#strong[‹*Note:* see the *appendix*›];");
+  it("(b) bold on a selection with inner markers merges them into one wrapper (D-058(e))", () => {
+    expect(run(bold, "‹*Note:* see the *appendix*›")).toBe("*‹Note: see the appendix›*");
   });
 
-  it("(b) strike on a selection of two strike/link calls wraps", () => {
+  it("(b) strike on a selection of a strike call and a link merges into one strike (D-058(e))", () => {
     expect(docAfter(strike, '‹#strike[old] price #link("x")[here]›')).toBe(
-      '#strike[#strike[old] price #link("x")[here]]',
+      '#strike[old price #link("x")[here]]',
     );
   });
 
@@ -633,22 +671,22 @@ describe("D-033 wrapping never produces broken markup", () => {
     expect(run(math, "‹a\n \t\nb›")).toBe(REFUSED);
   });
 
-  it("(b)5 inline raw across a blank line is refused (D-048(a): two blocks)", () => {
-    expect(run((s) => toggleMarkup(s, "`", "`"), "‹a\n\nb›")).toBe(REFUSED);
+  it("(b)5 inline raw across a blank line wraps each block (D-058(a))", () => {
+    expect(run((s) => toggleMarkup(s, "`", "`"), "‹a\n\nb›")).toBe("`‹a`\n\n`b›`");
   });
 
-  it("(c) bold uses #strong[ ] when the selection contains *", () => {
-    expect(run(bold, "‹a *b* c›")).toBe("#strong[‹a *b* c›];");
-    expect(run(bold, "‹*Note:* see the *appendix*›")).toBe("#strong[‹*Note:* see the *appendix*›];");
+  it("(c) bold merges the strong spans inside the selection (D-058(e))", () => {
+    expect(run(bold, "‹a *b* c›")).toBe("*‹a b c›*");
+    expect(run(bold, "‹*Note:* see the *appendix*›")).toBe("*‹Note: see the appendix›*");
   });
 
-  it("(c) italic uses #emph[ ] when the selection contains a free _", () => {
-    expect(run(italic, "‹a _b_ c›")).toBe("#emph[‹a _b_ c›];");
+  it("(c) italic merges the emph spans inside the selection (D-058(e))", () => {
+    expect(run(italic, "‹a _b_ c›")).toBe("_‹a b c›_");
   });
 
-  it("(c) a selection across a blank line is refused (D-048(a): two blocks)", () => {
-    expect(run(bold, "‹a\n\nb›")).toBe(REFUSED);
-    expect(run(italic, "‹a\n\nb›")).toBe(REFUSED);
+  it("(c) a selection across a blank line wraps each block (D-058(a))", () => {
+    expect(run(bold, "‹a\n\nb›")).toBe("*‹a*\n\n*b›*");
+    expect(run(italic, "‹a\n\nb›")).toBe("_‹a_\n\n_b›_");
   });
 
   it("(c) a wrap inside a word selects the function form", () => {
@@ -703,8 +741,8 @@ describe("D-033 wrapping never produces broken markup", () => {
     expect(run(bold, "my_‹var›_name")).toBe(REFUSED);
   });
 
-  it("examples: foo ‹*b›ar* baz with bold is refused", () => {
-    expect(run(bold, "foo ‹*b›ar* baz")).toBe(REFUSED);
+  it("examples: foo ‹*b›ar* baz with bold changes nothing: the union is the wrapper itself (D-058(e))", () => {
+    expect(run(bold, "foo ‹*b›ar* baz")).toBe(null);
   });
 
   it("examples: _b‸ar_ with bold gives _*b‸ar*_", () => {
@@ -739,8 +777,8 @@ describe("D-034 reference insertion and no-op headings", () => {
 
   it("(c) setHeading(0) changes only the lines that have a prefix", () => {
     expect(run((s) => setHeading(s, 0), "‹= a\n\nb›")).toBe("‹a\n\nb›");
-    // D-051(c): the heading's text would join the untouched line b.
-    expect(run((s) => setHeading(s, 0), "‹= a\nb›")).toBe(REFUSED);
+    // D-058(b): the heading's text would join the untouched line b, so a blank line keeps it apart.
+    expect(run((s) => setHeading(s, 0), "‹= a\nb›")).toBe("‹a\n\nb›");
   });
 });
 
@@ -840,9 +878,9 @@ describe("D-040 generate, validate, fall back, refuse", () => {
     expect(run((s) => setHeading(s, 0), "‹- a\n= b›")).toBe("‹- a\nb›");
   });
 
-  it("M-3 under D-048(a) and D-052(a): a selection's leading marker is skipped; two items are refused", () => {
-    expect(run(bold, "‹- a\n- b›")).toBe(REFUSED);
-    expect(run(italic, "‹- a\n- b›")).toBe(REFUSED);
+  it("M-3 under D-058(a) and D-052(a): a selection's leading marker is skipped; two items each get a wrap", () => {
+    expect(run(bold, "‹- a\n- b›")).toBe("‹- *a*\n- *b›*");
+    expect(run(italic, "‹- a\n- b›")).toBe("‹- _a_\n- _b›_");
     expect(run(bold, "‹= Intro›")).toBe("= *‹Intro›*");
     expect(run(bold, "‹- buy milk›")).toBe("- *‹buy milk›*");
     expect(run(bold, "‹- buy milk\n›- eggs")).toBe("- *‹buy milk›*\n- eggs");
@@ -933,8 +971,8 @@ describe("D-044 stricter validation (from the first fuzz run)", () => {
     expect(out).toBe("= #sub[नमस्तेsnake_case_word];;");
   });
 
-  it("(a) italic with the cursor in an @ref is refused", () => {
-    expect(run(italic, "see @bo‸x here")).toBe(REFUSED);
+  it("(a) italic with the cursor in an @ref takes the whole reference (D-058(f))", () => {
+    expect(docAfter(italic, "see @bo‸x here")).toBe("see #emph[@box]; here");
   });
 
   it("(a) insertReference over part of #emph[e]; is refused (fuzz #234)", () => {
@@ -987,8 +1025,8 @@ describe("V-07: the outside check under the minimal diff", () => {
     expect(run(highlight, "+ i‹tem[0]›")).toBe("+ i#highlight[‹tem[0]›];");
   });
 
-  it("bold over a selection ending in ; is refused: #strong[…;]; reads the ; as a terminator (fuzz #51)", () => {
-    expect(run(bold, "= usr/bin ,\nusr/bi‹n / _e_ /\n- ;›")).toBe(REFUSED);
+  it("bold over a selection ending in ; never gives #strong[…;]; (fuzz #51; D-058(a): the ; item is its own block)", () => {
+    expect(run(bold, "= usr/bin ,\nusr/bi‹n / _e_ /\n- ;›")).toBe("= usr/bin ,\nusr/bi#strong[‹n / _e_ /];\n- *;›*");
   });
 
   it("validateEdit checks the minimal diff span for wraps", () => {
@@ -1031,12 +1069,12 @@ describe("D-048(a): inline commands stay inside one block", () => {
     expect(run(bold, "a‹ \n ›b")).toBe(REFUSED);
   });
 
-  it("I-2: a selection across two bullets, enum items or headings refuses", () => {
-    expect(run(bold, "- it‹em one\n- item› two\n- item three")).toBe(REFUSED);
-    expect(run(underline, "+ one\n+ t‹wo\n+ thr›ee")).toBe(REFUSED);
-    expect(run(bold, "= Ab‹c\n= De›f")).toBe(REFUSED);
-    expect(run(italic, "- a‹b\n  - c›d")).toBe(REFUSED);
-    expect(run(bold, "par‹a\n= He›ad")).toBe(REFUSED);
+  it("I-2 under D-058(a): a selection across two bullets, enum items or headings wraps each one", () => {
+    expect(run(bold, "- it‹em one\n- item› two\n- item three")).toBe("- it#strong[‹em one];\n- *item›* two\n- item three");
+    expect(run(underline, "+ one\n+ t‹wo\n+ thr›ee")).toBe("+ one\n+ t#underline[‹wo]\n+ #underline[thr›]ee");
+    expect(run(bold, "= Ab‹c\n= De›f")).toBe("= Ab#strong[‹c];\n= #strong[De›];f");
+    expect(run(italic, "- a‹b\n  - c›d")).toBe("- a#emph[‹b];\n  - #emph[c›];d");
+    expect(run(bold, "par‹a\n= He›ad")).toBe("par#strong[‹a];\n= #strong[He›];ad");
   });
 
   it("a selection inside one item, or across lines of one paragraph, still wraps", () => {
@@ -1045,7 +1083,8 @@ describe("D-048(a): inline commands stay inside one block", () => {
   });
 
   it("I-3: wrapping any part of a #set, #show or #let line refuses", () => {
-    expect(run(bold, "‹#set text(size: 20pt)\nBig› text here.")).toBe(REFUSED);
+    // D-058(a): across lines, a code-statement line is skipped and the rest is wrapped.
+    expect(run(bold, "‹#set text(size: 20pt)\nBig› text here.")).toBe("‹#set text(size: 20pt)\n*Big›* text here.");
     expect(run(bold, "#set text(size: 2‸0pt)\nBig")).toBe(REFUSED);
     expect(run(underline, "‹#show \"XX\": \"YY\"›\nXX")).toBe(REFUSED);
     expect(run(italic, "#let na‸me = [Ann]\n#name")).toBe(REFUSED);
@@ -1103,19 +1142,25 @@ describe("D-053: content blocks are block containers (I-5)", () => {
   const plus: FormatFn = (s) => toggleList(s, "+");
   const dash: FormatFn = (s) => toggleList(s, "-");
 
-  it("bold or red across two bullets inside #[…] refuses", () => {
+  it("bold or red across two bullets inside #[…] wraps each item (D-058(a))", () => {
     const doc = "#[\n#set text(size: 9pt)\n- Buy mi‹lk\n- Call› the bank\n- Pay rent\n]";
-    expect(run(bold, doc)).toBe(REFUSED);
-    expect(run(red, doc)).toBe(REFUSED);
+    expect(run(bold, doc)).toBe("#[\n#set text(size: 9pt)\n- Buy mi#strong[‹lk];\n- *Call›* the bank\n- Pay rent\n]");
+    expect(run(red, doc)).toBe(
+      "#[\n#set text(size: 9pt)\n- Buy mi#text(fill: red)[‹lk]\n- #text(fill: red)[Call›] the bank\n- Pay rent\n]",
+    );
   });
 
-  it("a selection across numbered items inside #[…] refuses", () => {
-    expect(run(bold, "#[\n+ First st‹ep\n+ Second› step\n+ Third step\n]")).toBe(REFUSED);
-    expect(run(underline, "#[\n1. First st‹ep\n2. Second› step\n]")).toBe(REFUSED);
+  it("a selection across numbered items inside #[…] wraps each item (D-058(a))", () => {
+    expect(run(bold, "#[\n+ First st‹ep\n+ Second› step\n+ Third step\n]")).toBe(
+      "#[\n+ First st#strong[‹ep];\n+ *Second›* step\n+ Third step\n]",
+    );
+    expect(run(underline, "#[\n1. First st‹ep\n2. Second› step\n]")).toBe(
+      "#[\n1. First st#underline[‹ep]\n2. #underline[Second›] step\n]",
+    );
   });
 
-  it("a selection across headings inside #[…] refuses", () => {
-    expect(run(bold, "#[\n= Ab‹c\n= De›f\n]")).toBe(REFUSED);
+  it("a selection across headings inside #[…] wraps each heading (D-058(a))", () => {
+    expect(run(bold, "#[\n= Ab‹c\n= De›f\n]")).toBe("#[\n= Ab#strong[‹c];\n= #strong[De›];f\n]");
   });
 
   it("a word inside a block in a content block still wraps", () => {
@@ -1123,11 +1168,12 @@ describe("D-053: content blocks are block containers (I-5)", () => {
     expect(run(bold, "a #[b‸c] d")).toBe("a #[*b‸c*] d");
   });
 
-  it("Normal text on a heading inside #[…] that would join a paragraph refuses (D-053(c))", () => {
+  it("Normal text on a heading inside #[…] that would join a paragraph keeps it apart or refuses (D-053(c), D-058(b))", () => {
     expect(run(h0, "#[\n#set text(size: 9pt)\n= Not‸es\nSome body text.\n]")).toBe(REFUSED);
-    // Typst flattens content blocks: text after the `]` would join the heading's text too.
-    expect(run(h0, "#[\n= Not‸es\n]\nSome body text.")).toBe(REFUSED);
-    expect(run(h0, "intro\n#[\n= He‸ad\n]")).toBe(REFUSED);
+    // Typst flattens content blocks: text after the `]` would join the heading's text too, so (D-058(b))
+    // a blank line keeps it apart; typst renders <p>Notes</p><p>Some body text.</p>.
+    expect(run(h0, "#[\n= Not‸es\n]\nSome body text.")).toBe("#[\nNot‸es\n\n]\nSome body text.");
+    expect(run(h0, "intro\n#[\n= He‸ad\n]")).toBe("intro\n#[\n\nHe‸ad\n]");
     expect(run(h0, "#[\n= Not‸es\n\nSome body text.\n]")).toBe("#[\nNot‸es\n\nSome body text.\n]");
   });
 
@@ -1140,9 +1186,9 @@ describe("D-053: content blocks are block containers (I-5)", () => {
     expect(run(dash, "#[\nb‸\n]")).toBe("#[\n- b‸\n]");
   });
 
-  it("selections over a whole #text(fill: red)[- a\\n- b] refuse; a word in one of its items wraps", () => {
+  it("selections over a whole #text(fill: red)[- a\\n- b] refuse; its items' text wraps (D-058(a))", () => {
     expect(run(bold, "‹#text(fill: red)[- a\n- b]›")).toBe(REFUSED);
-    expect(run(bold, "#text(fill: red)[‹- a\n- b›]")).toBe(REFUSED);
+    expect(run(bold, "#text(fill: red)[‹- a\n- b›]")).toBe("#text(fill: red)[‹- *a*\n- *b›*]");
     expect(run(italic, "x ‹#text(fill: red)[\n- a\n- b\n]›")).toBe(REFUSED);
     expect(run(bold, "#text(fill: red)[- ‹a›\n- b]")).toBe("#text(fill: red)[- *‹a›*\n- b]");
     expect(run(bold, "#text(fill: red)[\n‹- a\n›- b\n]")).toBe("#text(fill: red)[\n- *‹a›*\n- b\n]");
@@ -1172,9 +1218,9 @@ describe("D-048(b) and D-051(c): line commands change only markers and never mer
     expect(docAfter(dash, "12.  x‸")).toBe("-  x");
   });
 
-  it("refuses a heading turned off that would join the next paragraph", () => {
-    expect(run(h(0), "= H‸\npara")).toBe(REFUSED);
-    expect(run(h(0), "para\n= H‸")).toBe(REFUSED);
+  it("keeps a heading turned off apart from the next paragraph with a blank line (D-058(b))", () => {
+    expect(run(h(0), "= H‸\npara")).toBe("H‸\n\npara");
+    expect(run(h(0), "para\n= H‸")).toBe("para\n\nH‸");
     expect(docAfter(h(0), "= H‸\n\npara")).toBe("H\n\npara");
   });
 
@@ -1182,8 +1228,8 @@ describe("D-048(b) and D-051(c): line commands change only markers and never mer
     expect(run(dash, "- a\n  - b‸")).toBe(REFUSED);
   });
 
-  it("refuses a list on a heading line, and a heading on a list line", () => {
-    expect(run(dash, "= H‸")).toBe(REFUSED);
+  it("prefixes a list marker on a heading line (D-058(c)), and refuses a heading on a list line", () => {
+    expect(run(dash, "= H‸")).toBe("- = H‸");
     expect(run(h(1), "- it‸em")).toBe(REFUSED);
   });
 
@@ -1257,7 +1303,7 @@ describe("D-048(c) validateEdit: block structure", () => {
   });
 });
 
-describe("Z-04: a cursor next to emphasis markup never gets an empty wrapper", () => {
+describe("D-058(g) (replaces Z-04): a cursor next to emphasis markup gets an empty wrapper", () => {
   const cmds: [string, FormatFn][] = [
     ["bold", bold],
     ["strike", strike],
@@ -1272,20 +1318,19 @@ describe("Z-04: a cursor next to emphasis markup never gets an empty wrapper", (
   const docs = ["x ‸_e_ y", "x _e_‸ y", "x ‸_some cat_ y", "x _some cat_‸ y"];
   for (const [name, fn] of cmds) {
     for (const d of docs) {
-      it(`${name} on ${JSON.stringify(d)} wraps the emphasis or refuses`, () => {
+      it(`${name} on ${JSON.stringify(d)} leaves the emphasis whole: an empty wrapper beside it, or a refusal`, () => {
         const out = docAfter(fn, d);
         if (out === null || out === REFUSED) return;
-        expect(out).not.toMatch(/#\w+\[\];?|\*\*|``/);
         expect(out).toMatch(/_.*(some|e).*_/);
+        expect(collectErrors(parseTypst(out))).toEqual([]);
       });
     }
   }
 
-  it("bold and strike format the word just inside the emphasis, from either side", () => {
-    expect(docAfter(bold, "x ‸_e_ y")).toBe("x _*e*_ y");
-    expect(docAfter(bold, "x _e_‸ y")).toBe("x _*e*_ y");
-    expect(docAfter(strike, "x _e_‸ y")).toBe("x _#strike[e]_ y");
-    expect(docAfter(bold, "x ‸_some cat_ y")).toBe("x _*some* cat_ y");
-    expect(docAfter(bold, "x _some cat_‸ y")).toBe("x _some *cat*_ y");
+  it("bold and strike put an empty wrapper beside the emphasis, cursor inside", () => {
+    expect(run(bold, "x ‸_e_ y")).toBe("x #strong[‸]_e_ y");
+    expect(run(bold, "x _e_‸ y")).toBe("x _e_#strong[‸] y");
+    expect(run(strike, "x _e_‸ y")).toBe("x _e_#strike[‸] y");
+    expect(run(bold, "x ‸_some cat_ y")).toBe("x #strong[‸]_some cat_ y");
   });
 });

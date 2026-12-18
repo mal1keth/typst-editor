@@ -202,6 +202,9 @@ struct Conn {
     /// The in-flight semaphores a frame takes permits from, in this order: the socket's
     /// (`socket_inflight_bytes`), the document's, the process's (the ledger's).
     inflight: [Inflight; 3],
+    /// D-219: the same chain for frames of at most `small_frame_bytes` (the socket's own
+    /// semaphore, the document's and the process's small ones); none when the lane is off.
+    inflight_small: Option<[Inflight; 3]>,
     /// Cancelled when the share link that raised this socket's permission is revoked (D-079).
     revoke: CancellationToken,
     /// The socket's hold on its document for its shed key, released on drop (D-116 G2).
@@ -255,9 +258,13 @@ async fn connect(
     collab.presence().join(&a.project_id, id, a.auth.user, out.clone(), queued.clone(), a.auth.link_id, revoke.clone(), a.auth.session, a.authorized_at);
     let socket_cap = collab.limits().socket_inflight_bytes.min(Semaphore::MAX_PERMITS as u64);
     let socket = (Arc::new(Semaphore::new(socket_cap as usize)), socket_cap);
+    let inflight_small = match (doc.inflight_small, collab.inflight_small()) {
+        (Some(d), Some(p)) if doc.inflight_small_cap > 0 => Some([socket.clone(), (d, doc.inflight_small_cap), p]),
+        _ => None,
+    };
     let inflight = [socket, (doc.inflight, doc.inflight_cap), collab.ledger().inflight()];
     let frames = Arc::new(Semaphore::new(SOCKET_INFLIGHT_FRAMES));
-    Ok(Conn { id, project_id: a.project_id, permission: a.auth.permission, wire: a.wire, doc: doc.tx, frames, inflight, revoke, _slot: doc.slot })
+    Ok(Conn { id, project_id: a.project_id, permission: a.auth.permission, wire: a.wire, doc: doc.tx, frames, inflight, inflight_small, revoke, _slot: doc.slot })
 }
 
 /// D-071.1, D-083: one of the socket's frame permits first, then permits for a frame of `len`
@@ -266,13 +273,18 @@ async fn connect(
 /// releases what it took. Once every permit is held, the frame's ledger charge of
 /// `Limits::inflight_ledger_weight` x `len` joins them (D-117.1). The permits and the charge are released
 /// when the actor drops the frame's command.
-async fn take_permits(conn: &Conn, ledger: &MemoryLedger, len: usize, weight: u64) -> FramePermit {
+async fn take_permits(conn: &Conn, ledger: &MemoryLedger, len: usize, weight: u64, small_frame_bytes: u64) -> FramePermit {
     let mut held = Vec::with_capacity(conn.inflight.len() + 2);
+    // D-219: a small frame draws on the small lane's semaphores, so a big frame's wait cannot hold it.
+    let chain = match &conn.inflight_small {
+        Some(small) if small_frame_bytes > 0 && len as u64 <= small_frame_bytes => small,
+        _ => &conn.inflight,
+    };
     // Our semaphores are never closed.
     if let Ok(p) = conn.frames.clone().acquire_owned().await {
         held.push(p);
     }
-    for (sem, cap) in &conn.inflight {
+    for (sem, cap) in chain {
         let n = (len as u64).max(FRAME_MIN_PERMITS).min(*cap).min(u64::from(u32::MAX)) as u32;
         if n == 0 {
             continue;
@@ -558,7 +570,14 @@ where
             continue;
         }
         // The socket is not read while the permits are short; a close meanwhile drops the frame.
-        // While it waits, the frame's bytes count in the ledger (D-089).
+        // While it waits, the frame counts its real length in the ledger (D-089; D-222
+        // amendment: an undecoded waiting frame has not expanded yet). Once it holds its
+        // permits, a binary frame is charged `binary_frame_factor` x its length in the permits
+        // and the ledger (D-216, D-222); the size check above used the real length.
+        let charge_len = match frame {
+            Inbound::Binary(_) => len.saturating_mul(usize::try_from(collab.limits().binary_frame_factor).unwrap_or(usize::MAX)),
+            Inbound::Text(_) => len,
+        };
         let waiting = collab.ledger().note_waiting(len as u64);
         let permit = loop {
             tokio::select! {
@@ -581,7 +600,7 @@ where
                         break None;
                     }
                 }
-                p = take_permits(conn, collab.ledger(), len, collab.limits().inflight_ledger_weight) => break Some(p),
+                p = take_permits(conn, collab.ledger(), charge_len, collab.limits().inflight_ledger_weight, collab.limits().small_frame_bytes) => break Some(p),
             }
         };
         drop(waiting);

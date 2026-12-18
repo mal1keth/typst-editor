@@ -13,6 +13,7 @@ pub mod cost;
 // SWARM-PATCH(WS-08b): declare the document actor (doc.rs, frames.rs); WS-08a owns this file.
 pub mod doc;
 pub mod ipc;
+pub mod lag;
 pub mod limits;
 pub mod mirror;
 pub mod persist;
@@ -119,6 +120,8 @@ struct DocEntry {
     tx: mpsc::UnboundedSender<DocCmd>,
     gen: u64,
     inflight: Arc<Semaphore>,
+    /// D-219: the small-frame lane's semaphore (none when the lane is off).
+    inflight_small: Option<Arc<Semaphore>>,
     project_id: String,
     file_path: String,
     /// The document's charge in the ledger, until the entry leaves the registry.
@@ -224,6 +227,8 @@ struct Inner {
     limits: Limits,
     budgets: Budgets,
     ledger: MemoryLedger,
+    /// D-219: the process's small-frame lane semaphore and its permits (none: lane off).
+    inflight_small: Option<(Arc<Semaphore>, u64)>,
     saved_seqs: Arc<Mutex<SavedSeqs>>,
     presence: Presence,
     /// D-202: the recovery files the startup scan found.
@@ -265,6 +270,9 @@ pub(crate) struct DocHandle {
     pub tx: mpsc::UnboundedSender<DocCmd>,
     pub inflight: Arc<Semaphore>,
     pub inflight_cap: u64,
+    /// D-219: the small-frame lane's document semaphore and its permits (none: lane off).
+    pub inflight_small: Option<Arc<Semaphore>>,
+    pub inflight_small_cap: u64,
     pub slot: DocSlot,
 }
 
@@ -432,9 +440,21 @@ impl Collab {
         let limits = Limits::from_config(&deps.config);
         let budgets = Budgets::new(&limits);
         let transport = Arc::new(transport::Shared::with_limits(&limits));
+        let (process_main, inflight_small) = {
+            let total = limits.process_inflight_bytes.min(Semaphore::MAX_PERMITS as u64);
+            let div = limits.small_lane_div.max(1);
+            let small = total / div;
+            let doc_small = limits.doc_inflight_bytes.min(Semaphore::MAX_PERMITS as u64) / div;
+            if limits.small_frame_bytes > 0 && limits.small_lane_div > 0 && small > 0 && doc_small > 0 {
+                (total - small, Some((Arc::new(Semaphore::new(small as usize)), small)))
+            } else {
+                (limits.process_inflight_bytes, None)
+            }
+        };
         let inner = Inner {
             budgets: budgets.clone(),
-            ledger: MemoryLedger::with_inflight(limits.memory_budget_bytes, limits.process_inflight_bytes),
+            ledger: MemoryLedger::with_inflight(limits.memory_budget_bytes, process_main),
+            inflight_small,
             saved_seqs: Arc::new(Mutex::new(SavedSeqs::new(limits.saved_seq_docs))),
             presence: Presence::with_options(PresenceOptions {
                 limit: limits.sync_buffer_bytes,
@@ -509,6 +529,11 @@ impl Collab {
     }
 
     /// The process's memory ledger (it owns the process's in-flight semaphore, D-071.2).
+    /// D-219: the process's small-frame semaphore and its permits; none when the lane is off.
+    pub(crate) fn inflight_small(&self) -> Option<(Arc<Semaphore>, u64)> {
+        self.inner.inflight_small.clone()
+    }
+
     pub(crate) fn ledger(&self) -> &MemoryLedger {
         &self.inner.ledger
     }
@@ -593,12 +618,17 @@ impl Collab {
         conn: &ConnInit,
         missing: bool,
     ) -> Result<(DocHandle, u64), Refusal> {
-        let cap = self.inner.limits.doc_inflight_bytes.min(Semaphore::MAX_PERMITS as u64);
+        let total = self.inner.limits.doc_inflight_bytes.min(Semaphore::MAX_PERMITS as u64);
+        // D-219: with the lane on, the document's small share is its cap / small_lane_div.
+        let small_cap = if self.inner.inflight_small.is_some() { total / self.inner.limits.small_lane_div.max(1) } else { 0 };
+        let cap = total - small_cap;
         let shed = budget::shed_key(&conn.identity);
-        let handle = |tx: &mpsc::UnboundedSender<DocCmd>, inflight: &Arc<Semaphore>, gen: u64| DocHandle {
+        let handle = |tx: &mpsc::UnboundedSender<DocCmd>, inflight: &Arc<Semaphore>, small: &Option<Arc<Semaphore>>, gen: u64| DocHandle {
             tx: tx.clone(),
             inflight: inflight.clone(),
             inflight_cap: cap,
+            inflight_small: small.clone(),
+            inflight_small_cap: small_cap,
             slot: DocSlot { inner: Arc::downgrade(&self.inner), shed: shed.clone(), key: key.to_owned(), gen },
         };
         let key_cap = key_doc_cap(&shed, &self.inner.limits);
@@ -616,7 +646,7 @@ impl Collab {
                     }
                     e.sockets += 1;
                     e.last_used = Instant::now();
-                    let doc = (handle(&e.tx, &e.inflight, e.gen), e.gen);
+                    let doc = (handle(&e.tx, &e.inflight, &e.inflight_small, e.gen), e.gen);
                     keys.entry(shed.clone()).or_default().entry(key.to_owned()).or_default().sockets += 1;
                     return Ok(doc);
                 }
@@ -655,11 +685,13 @@ impl Collab {
             let gen = self.inner.next_gen.fetch_add(1, Ordering::Relaxed) + 1;
             let (tx, rx) = mpsc::unbounded_channel();
             let inflight = Arc::new(Semaphore::new(cap as usize));
-            let doc = handle(&tx, &inflight, gen);
+            let inflight_small = (small_cap > 0).then(|| Arc::new(Semaphore::new(small_cap as usize)));
+            let doc = handle(&tx, &inflight, &inflight_small, gen);
             let entry = DocEntry {
                 tx,
                 gen,
                 inflight,
+                inflight_small,
                 project_id: project_id.to_owned(),
                 file_path: file_path.to_owned(),
                 _overhead: self.inner.ledger.note_doc_overhead(l.doc_overhead_bytes),

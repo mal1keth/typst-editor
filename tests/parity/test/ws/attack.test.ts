@@ -35,6 +35,7 @@ import { authCookie } from "../../src/auth.js";
 import { addCollaborator, createProject, createShareLink, createUser, openDb, type Db } from "../../src/db.js";
 import { startServer, stopAll, type TestServer } from "../../src/server.js";
 import { TARGET } from "../../src/target.js";
+import { connectV3, savedUpTo3, updateV3, type V3Conn } from "../../src/ws3.js";
 import { connect, docText, syncDoc, until, updateFrame, type ServerMsg, type WsConn } from "../../src/ws.js";
 import {
   accumulated,
@@ -90,13 +91,41 @@ const ROW_BOUND_MS = DEADLINE_MS + 3000;
  * The honest typist on another document: its worst round trip is a frame queued in an apply process behind a frame
  * that is then killed (deadline 600 ms), followed by the respawn and the reload of its mirror (plan §2.5).
  */
-const OTHER_DOC_MAX_MS = 2 * DEADLINE_MS + 1000;
+const OTHER_DOC_MAX_BASE_MS = 2 * DEADLINE_MS + 1000;
+/**
+ * D-230: the absolute bound holds on the reference machine; a slower runner scales it by a slowdown factor measured
+ * before any attack from a fixed CPU-bound workload (never derived from the attack), clamped to [1, 4].
+ */
+const REFERENCE_WORKLOAD_MS = 22; // median of 5 runs on the reference machine (M1, release build; ~19-26 ms observed)
+function runnerSlowdown(): number {
+  const doc = new Y.Doc();
+  doc.clientID = 1;
+  const text = doc.getText("t");
+  doc.transact(() => {
+    let x = 12345;
+    for (let i = 0; i < 100_000; i++) {
+      x = (Math.imul(x, 1103515245) + 12345) >>> 0;
+      text.insert(x % (text.length + 1), "x");
+    }
+  });
+  const times: number[] = [];
+  for (let k = 0; k < 5; k++) {
+    const t0 = performance.now();
+    Y.encodeStateAsUpdate(doc);
+    times.push(performance.now() - t0);
+  }
+  times.sort((a, b) => a - b);
+  return Math.min(4, Math.max(1, times[2]! / REFERENCE_WORKLOAD_MS));
+}
+let slowdown = 1;
+let OTHER_DOC_MAX_MS = OTHER_DOC_MAX_BASE_MS;
 /** Its median: ordinary small frames, on any build. */
 const OTHER_DOC_P50_MS = 250;
 
 type Outcome = "malformed" | "too big" | "refused" | "killed" | "applied";
 
 const conns: WsConn[] = [];
+const v3conns: V3Conn[] = [];
 const dbs: Db[] = [];
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 const isOpen = (c: WsConn) => c.ws.readyState === 1;
@@ -262,6 +291,7 @@ function quantile(xs: number[], q: number): number {
 
 afterAll(async () => {
   for (const c of conns) c.terminate();
+  for (const c of v3conns) c.terminate();
   for (const d of dbs) d.close();
   await stopAll();
 });
@@ -338,6 +368,8 @@ interface Row {
   by: string;
   /** D-210: when the seed is refused, redo the whole setup in a fresh project/document with a fresh seeder. */
   freshSeed?: boolean;
+  /** D-230: closes the sender may get instead of SENDER_RESET (a slow runner trips another budget first). */
+  senderCloses?: { code: number; reason: string }[];
 }
 
 /** The attack shapes of shapes.ts at Phase C's sizes (ws-cost.test.ts, measure-apply-cost.ts CASES). */
@@ -354,7 +386,16 @@ const ROWS: Row[] = [
     expect: ["refused"],
     by: "integration steps",
   },
-  { name: "accumulated siblings 100 × 200", build: () => accumulated(100, 200), expect: ["refused"], by: "integration steps" },
+  {
+    name: "accumulated siblings 100 × 200",
+    build: () => accumulated(100, 200),
+    expect: ["refused"],
+    by: "integration steps",
+    // D-230: on a slow runner the costly-change budget can refuse before the estimator does. The claim is that the
+    // attack is stopped and the other tabs keep their text; the estimator's integration-steps refusal stays pinned by
+    // validation.test.ts ("chain-in-gap (5k) is refused by its integration steps") and the cost.rs unit tests.
+    senderCloses: [SENDER_RESET, TOO_COSTLY, SLOW_DOWN],
+  },
   { name: "chain-in-gap N=5k", build: () => chainInGap(5_000), expect: ["refused"], by: "integration steps" },
   {
     name: "rightOrigin null, early origins N=2k",
@@ -415,103 +456,145 @@ interface Result {
 }
 const results: Result[] = [];
 
+interface Attacker {
+  ready(): Promise<void>;
+  send(update: Uint8Array, seq: number): void;
+  saved(seq: number): boolean;
+  closed: Promise<{ code: number; reason: string }>;
+  terminate(): void;
+}
+
+function v2Attacker(w: World, projectId: string, cookie: string): Attacker {
+  const c = open(w, projectId, cookie, "attack");
+  return {
+    ready: async () => void (await c.next("sync", { ms: 30_000 })),
+    send: (u, seq) => c.sendRaw(updateFrame(u, { seq })),
+    saved: (seq) => savedUpTo(c, seq),
+    closed: c.closed,
+    terminate: () => c.terminate(),
+  };
+}
+
+/** D-223: the same attacker over a protocol v3 socket (binary frames). */
+function v3Attacker(w: World, projectId: string, cookie: string): Attacker {
+  const c = connectV3(w.server, projectId, FILE, { cookie, session: session("attack") });
+  v3conns.push(c);
+  return {
+    ready: async () => void (await c.next("sync", { ms: 30_000 })),
+    send: (u, seq) => c.sendBinary(updateV3(u, { seq })),
+    saved: (seq) => savedUpTo3(c, seq),
+    closed: c.closed,
+    terminate: () => c.terminate(),
+  };
+}
+
+/** One attack row; `wire` picks the attacker's protocol (the seeder, honest tab and restore steps stay v2). */
+async function runRow(row: Row, wire: "v2" | "v3", w: World): Promise<void> {
+    const b = row.build();
+    // The seeder installs the base and the prelude. D-210: a row with `freshSeed` whose seed is refused (1008 ownership
+    // on a fresh session, 1013 from the strike rule) redoes the WHOLE setup in a new project with a new seeder session,
+    // never a resend into the document whose ownership/strike state refused it. Other rows set up once, as before.
+    const frames = [Y.encodeStateAsUpdate(b.base), ...b.prelude].filter((u) => Y.decodeUpdate(u).structs.length > 0 || u.length > 2);
+    const setupTries = row.freshSeed ? SEED_TRIES : 1;
+    let setup: Awaited<ReturnType<typeof setupDocument>> | undefined;
+    for (let attempt = 0; setup === undefined; attempt++) {
+      try {
+        setup = await setupDocument(w, frames, row.name);
+      } catch (e) {
+        if (attempt + 1 >= setupTries) throw e;
+        report(`attack row ${row.name}: seed refused (${(e as Error).message.split("\n")[0]}); retrying in a fresh document`);
+        await sleep(Math.min(SEED_BACKOFF_CAP_MS, SEED_BACKOFF_FIRST_MS * 2 ** attempt));
+      }
+    }
+    const { projectId, ownerCookie, attackerCookie, seed, seedSync } = setup;
+
+    // The honest tab on the same document: "ONE" sent and applied, "TWO" not sent yet.
+    const honest = open(w, projectId, ownerCookie, "honest");
+    const hsync = await honest.next("sync", { ms: 30_000 });
+    const hdoc = syncDoc(hsync);
+    const seeded = docText(hdoc);
+    typeInto(honest, hdoc, seeded.length, "ONE", 1);
+    await until(() => savedUpTo(honest, 1), `${row.name}: the honest edit is saved`, 30_000);
+    hdoc.getText("content").insert(seeded.length + 3, "TWO");
+    const before = `${seeded}ONE`;
+
+    // The attack.
+    const a: Attacker = wire === "v3" ? v3Attacker(w, projectId, attackerCookie) : v2Attacker(w, projectId, attackerCookie);
+    await a.ready();
+    const relaysBefore = honest.count("update");
+    const logBefore = w.server.output().length;
+    const t0 = performance.now();
+    b.updates.forEach((u, i) => a.send(u, i + 1));
+    const relayed = () => honest.count("update") > relaysBefore;
+    const last = b.updates.length;
+    const done = await Promise.race([
+      a.closed.then((c) => ({ closed: c })),
+      until(() => a.saved(last), "applied", ROW_BOUND_MS + 30_000).then(() => ({ closed: null })),
+    ]);
+    const ms = performance.now() - t0;
+
+    let outcome: Outcome;
+    if (done.closed === null) outcome = "applied";
+    else if (done.closed.code === 1009) outcome = "too big";
+    else if (done.closed.code === 1008) outcome = "malformed";
+    // The server's WARN line says which: "was estimated too costly to apply" or "ran past the apply deadline".
+    else outcome = w.server.output().slice(logBefore).includes("ran past the apply deadline") ? "killed" : "refused";
+    results.push({ name: row.name, outcome, ms });
+    report(`attack row ${row.name}${wire === "v3" ? " (v3 attacker)" : ""}: ${outcome} in ${Math.round(ms)} ms`);
+    expect(row.expect, `${row.name}: ${JSON.stringify(done.closed)} after ${Math.round(ms)} ms`).toContain(outcome);
+    expect(ms).toBeLessThan(ROW_BOUND_MS);
+
+    if (outcome === "refused" || outcome === "killed") {
+      if (row.senderCloses) {
+        report(`attack row ${row.name}: sender closed ${JSON.stringify(done.closed)}`);
+        expect(row.senderCloses).toContainEqual(done.closed);
+      } else expect(done.closed).toEqual(SENDER_RESET);
+      // Every socket of the document gets the reset; nothing of the attack was relayed (a multi-frame shape may have
+      // had frames under the limits applied before the refused one).
+      expect(await honest.closed).toEqual(RESET);
+      expect(await seed.closed).toEqual(RESET);
+      if (last === 1) expect(relayed()).toBe(false);
+      // The honest tab reconnects: the new lineage holds everything it had sent, and its restore lands.
+      const back = open(w, projectId, ownerCookie, "back");
+      const sync = await back.next("sync", { ms: 30_000 });
+      expect(sync.lineage).not.toBe(hsync.lineage);
+      const text = docText(syncDoc(sync));
+      if (last === 1) expect(text).toBe(before);
+      else expect(text.endsWith("ONE") && text.startsWith(seeded.slice(0, 1))).toBe(true);
+      back.sendRaw(JSON.stringify(restoreOf(sync, `${text}TWO`, 1)));
+      await back.next("restored", { ms: 30_000 });
+      expect((await peek(w, projectId, ownerCookie)).text).toBe(`${text}TWO`);
+    } else {
+      // Only the sender is concerned: the honest tab and the seeder stay on the same lineage.
+      if (outcome === "malformed") expect(done.closed).toEqual(MALFORMED);
+      await sleep(200);
+      expect(isOpen(honest)).toBe(true);
+      expect(isOpen(seed)).toBe(true);
+      if (outcome !== "applied") {
+        expect(relayed()).toBe(false);
+        expect((await peek(w, projectId, ownerCookie)).text).toBe(before);
+      }
+      expect((await peek(w, projectId, ownerCookie)).lineage).toBe(seedSync.lineage);
+    }
+    for (const c of [seed, honest]) c.terminate();
+    a.terminate();
+}
+
 describe.skipIf(NODE)("attack shapes over v2 sockets, default limits (Rust only: Node v2 has no protections)", () => {
   let w: World;
   let typist: Typist;
 
   beforeAll(async () => {
+    slowdown = runnerSlowdown();
+    OTHER_DOC_MAX_MS = Math.round(OTHER_DOC_MAX_BASE_MS * slowdown);
+    report(`attack.test.ts: runner slowdown factor ${slowdown.toFixed(2)}, other-document max bound ${OTHER_DOC_MAX_MS} ms`);
     w = await boot();
     typist = new Typist(w);
     await typist.start();
   }, 120_000);
 
   for (const row of ROWS) {
-    it(`${row.name}: ${row.expect.join(" or ")} (${row.by}); other tabs keep their text`, async () => {
-      const b = row.build();
-      // The seeder installs the base and the prelude. D-210: a row with `freshSeed` whose seed is refused (1008 ownership
-      // on a fresh session, 1013 from the strike rule) redoes the WHOLE setup in a new project with a new seeder session,
-      // never a resend into the document whose ownership/strike state refused it. Other rows set up once, as before.
-      const frames = [Y.encodeStateAsUpdate(b.base), ...b.prelude].filter((u) => Y.decodeUpdate(u).structs.length > 0 || u.length > 2);
-      const setupTries = row.freshSeed ? SEED_TRIES : 1;
-      let setup: Awaited<ReturnType<typeof setupDocument>> | undefined;
-      for (let attempt = 0; setup === undefined; attempt++) {
-        try {
-          setup = await setupDocument(w, frames, row.name);
-        } catch (e) {
-          if (attempt + 1 >= setupTries) throw e;
-          report(`attack row ${row.name}: seed refused (${(e as Error).message.split("\n")[0]}); retrying in a fresh document`);
-          await sleep(Math.min(SEED_BACKOFF_CAP_MS, SEED_BACKOFF_FIRST_MS * 2 ** attempt));
-        }
-      }
-      const { projectId, ownerCookie, attackerCookie, seed, seedSync } = setup;
-
-      // The honest tab on the same document: "ONE" sent and applied, "TWO" not sent yet.
-      const honest = open(w, projectId, ownerCookie, "honest");
-      const hsync = await honest.next("sync", { ms: 30_000 });
-      const hdoc = syncDoc(hsync);
-      const seeded = docText(hdoc);
-      typeInto(honest, hdoc, seeded.length, "ONE", 1);
-      await until(() => savedUpTo(honest, 1), `${row.name}: the honest edit is saved`, 30_000);
-      hdoc.getText("content").insert(seeded.length + 3, "TWO");
-      const before = `${seeded}ONE`;
-
-      // The attack.
-      const a = open(w, projectId, attackerCookie, "attack");
-      await a.next("sync", { ms: 30_000 });
-      const relaysBefore = honest.count("update");
-      const logBefore = w.server.output().length;
-      const t0 = performance.now();
-      b.updates.forEach((u, i) => a.sendRaw(updateFrame(u, { seq: i + 1 })));
-      const relayed = () => honest.count("update") > relaysBefore;
-      const last = b.updates.length;
-      const done = await Promise.race([
-        a.closed.then((c) => ({ closed: c })),
-        until(() => savedUpTo(a, last), "applied", ROW_BOUND_MS + 30_000).then(() => ({ closed: null })),
-      ]);
-      const ms = performance.now() - t0;
-
-      let outcome: Outcome;
-      if (done.closed === null) outcome = "applied";
-      else if (done.closed.code === 1009) outcome = "too big";
-      else if (done.closed.code === 1008) outcome = "malformed";
-      // The server's WARN line says which: "was estimated too costly to apply" or "ran past the apply deadline".
-      else outcome = w.server.output().slice(logBefore).includes("ran past the apply deadline") ? "killed" : "refused";
-      results.push({ name: row.name, outcome, ms });
-      report(`attack row ${row.name}: ${outcome} in ${Math.round(ms)} ms`);
-      expect(row.expect, `${row.name}: ${JSON.stringify(done.closed)} after ${Math.round(ms)} ms`).toContain(outcome);
-      expect(ms).toBeLessThan(ROW_BOUND_MS);
-
-      if (outcome === "refused" || outcome === "killed") {
-        expect(done.closed).toEqual(SENDER_RESET);
-        // Every socket of the document gets the reset; nothing of the attack was relayed (a multi-frame shape may have
-        // had frames under the limits applied before the refused one).
-        expect(await honest.closed).toEqual(RESET);
-        expect(await seed.closed).toEqual(RESET);
-        if (last === 1) expect(relayed()).toBe(false);
-        // The honest tab reconnects: the new lineage holds everything it had sent, and its restore lands.
-        const back = open(w, projectId, ownerCookie, "back");
-        const sync = await back.next("sync", { ms: 30_000 });
-        expect(sync.lineage).not.toBe(hsync.lineage);
-        const text = docText(syncDoc(sync));
-        if (last === 1) expect(text).toBe(before);
-        else expect(text.endsWith("ONE") && text.startsWith(seeded.slice(0, 1))).toBe(true);
-        back.sendRaw(JSON.stringify(restoreOf(sync, `${text}TWO`, 1)));
-        await back.next("restored", { ms: 30_000 });
-        expect((await peek(w, projectId, ownerCookie)).text).toBe(`${text}TWO`);
-      } else {
-        // Only the sender is concerned: the honest tab and the seeder stay on the same lineage.
-        if (outcome === "malformed") expect(done.closed).toEqual(MALFORMED);
-        await sleep(200);
-        expect(isOpen(honest)).toBe(true);
-        expect(isOpen(seed)).toBe(true);
-        if (outcome !== "applied") {
-          expect(relayed()).toBe(false);
-          expect((await peek(w, projectId, ownerCookie)).text).toBe(before);
-        }
-        expect((await peek(w, projectId, ownerCookie)).lineage).toBe(seedSync.lineage);
-      }
-      for (const c of [seed, honest, a]) c.terminate();
-    }, 300_000);
+    it(`${row.name}: ${row.expect.join(" or ")} (${row.by}); other tabs keep their text`, () => runRow(row, "v2", w), 300_000);
   }
 
   it("wideDelete(3M) is bounded by the HARD ceiling: its seed frame past HARD resets the document", async () => {
@@ -663,6 +746,24 @@ describe.skipIf(NODE)("attack shapes over v2 sockets, default limits (Rust only:
     expect(p50).toBeLessThan(OTHER_DOC_P50_MS);
     expect(max).toBeLessThan(OTHER_DOC_MAX_MS);
   }, 60_000);
+});
+
+describe.skipIf(NODE)("attack shapes with a v3 attacker (D-223; Rust only)", () => {
+  let w: World;
+
+  beforeAll(async () => {
+    w = await boot();
+  }, 120_000);
+
+  for (const row of ROWS) {
+    // The 8 MiB JSON cap does not apply to binary frames: a row whose only v2 outcome is "too big" is skipped.
+    const skipped = row.expect.length === 1 && row.expect[0] === "too big";
+    if (skipped) {
+      report(`attack row ${row.name} (v3 attacker): skipped (v2 outcome is only the 8 MiB JSON cap)`);
+      continue;
+    }
+    it(`${row.name}: ${row.expect.join(" or ")} (${row.by}); other tabs keep their text (v3 attacker)`, () => runRow(row, "v3", w), 300_000);
+  }
 });
 
 describe.skipIf(NODE)("a join never closes a member still downloading its sync (D-087; Rust only)", () => {
