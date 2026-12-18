@@ -146,8 +146,9 @@ describe.skipIf(TARGET !== "rust")("a save refused by the quota is recovered at 
   }, 60_000);
 });
 
-// D-448: the recovery files of one owner are bounded (RECOVERY_OWNER_MAX_MB). An account over its quota whose large
-// documents are refused on every unload used to write the whole text again as a new recovery file each time.
+// D-448: the recovery files of one owner are bounded (RECOVERY_OWNER_MAX_MB). Over the cap a new recovery file is
+// skipped (ERROR in the log) and existing files are never deleted, since a newer file holds only its own session's
+// edits, not an older file's (D-448.6).
 describe.skipIf(TARGET !== "rust")("recovery files stay within the owner's recovery cap", () => {
   const conns: WsConn[] = [];
   const CAP = 4 * MIB;
@@ -174,7 +175,7 @@ describe.skipIf(TARGET !== "rust")("recovery files stay within the owner's recov
     return out;
   }
 
-  it("never holds more than the cap over repeated refused unloads, and keeps the latest text of each path", async () => {
+  it("keeps the first recovery file of each path once over the cap, and never holds more than the cap", async () => {
     const server = await startServer({
       env: {
         ACCOUNT_QUOTA_MB: "3",
@@ -189,13 +190,15 @@ describe.skipIf(TARGET !== "rust")("recovery files stay within the owner's recov
     const user = createUser(db);
     const cookie = await authCookie(user);
     // Two documents of 1.9 MiB: 3.8 MiB held, over the 3 MiB quota, so every growing save is refused. Each recovery
-    // file is 1.9 MiB: two fit in the 4 MiB cap, a third only after the older file of the same path is deleted.
+    // file is 1.9 MiB: two fit in the 4 MiB cap, a second file of either path would pass it and is skipped.
     const files = { "a.typ": "a".repeat(Math.floor(1.9 * MIB)), "b.typ": "b".repeat(Math.floor(1.9 * MIB)) };
     const P = createProject(server, db, user, files);
     db.close();
     const total = (): number => recoveryFiles(server).reduce((n, f) => n + f.size, 0);
-    for (let cycle = 0; cycle < 4; cycle++) {
-      const mark = String(cycle);
+    const errors = (f: string): number =>
+      server.output().split("\n").filter((l) => l.includes("no recovery file written for " + JSON.stringify(f))).length;
+    for (let cycle = 1; cycle <= 3; cycle++) {
+      const mark = "MARK" + cycle;
       const opened: { conn: WsConn; doc: Y.Doc }[] = [];
       for (const f of Object.keys(files)) {
         const conn = connect(server, P, f, { cookie });
@@ -208,22 +211,41 @@ describe.skipIf(TARGET !== "rust")("recovery files stay within the owner's recov
         conn.sendRaw(updateFrame(Y.encodeStateAsUpdate(doc, before)));
       }
       for (const { conn } of opened) expect(await conn.closed).toEqual({ code: 1009, reason: QUOTA_REASON });
-      // Wait for both unloads: the newest recovery file of each path holds this cycle's text.
-      await until(
-        () => {
-          expect(total()).toBeLessThanOrEqual(CAP);
-          return Object.keys(files).every((f) => {
-            const mine = recoveryFiles(server).filter((r) => r.name === f).sort((x, y) => y.ms - x.ms);
-            return mine.length > 0 && readFileSync(mine[0].path, "utf8").startsWith(mark);
-          });
-        },
-        `cycle ${cycle}: the recovery files did not appear`,
-        30_000,
-      );
-      expect(total()).toBeLessThanOrEqual(CAP);
-      for (const f of Object.keys(files)) {
-        const mine = recoveryFiles(server).filter((r) => r.name === f).sort((x, y) => y.ms - x.ms);
-        expect(readFileSync(mine[0].path, "utf8")).toBe(mark + files[f as keyof typeof files]);
+      if (cycle === 1) {
+        // The first unload of each path writes its recovery file.
+        await until(
+          () => {
+            expect(total()).toBeLessThanOrEqual(CAP);
+            return Object.keys(files).every((f) => {
+              const mine = recoveryFiles(server).filter((r) => r.name === f).sort((x, y) => y.ms - x.ms);
+              return mine.length > 0 && readFileSync(mine[0].path, "utf8").startsWith("MARK1");
+            });
+          },
+          "cycle 1: the recovery files did not appear",
+          30_000,
+        );
+        expect(total()).toBeLessThanOrEqual(CAP);
+        for (const f of Object.keys(files)) {
+          const mine = recoveryFiles(server).filter((r) => r.name === f).sort((x, y) => y.ms - x.ms);
+          expect(readFileSync(mine[0].path, "utf8")).toBe("MARK1" + files[f as keyof typeof files]);
+        }
+      } else {
+        // Later unloads are skipped with an ERROR each; the first file of each path stays.
+        await until(
+          () => Object.keys(files).every((f) => errors(f) === cycle - 1),
+          `cycle ${cycle}: the skipped recovery files were not logged`,
+          30_000,
+        );
+        for (const [f, text] of Object.entries(files)) {
+          const mine = recoveryFiles(server).filter((r) => r.name === f);
+          expect(mine).toHaveLength(1);
+          expect(readFileSync(mine[0].path, "utf8")).toBe("MARK1" + text);
+        }
+        for (const r of recoveryFiles(server)) {
+          const text = readFileSync(r.path, "utf8");
+          expect(text.includes("MARK2") || text.includes("MARK3")).toBe(false);
+        }
+        expect(total()).toBeLessThanOrEqual(CAP);
       }
       // The live files stay as they were.
       for (const [f, text] of Object.entries(files)) expect(readFileSync(join(projectDir(server, P), f), "utf8")).toBe(text);

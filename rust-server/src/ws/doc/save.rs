@@ -60,7 +60,6 @@ impl Actor {
         let already_recovered = self.recovered_version == Some(self.version);
         let unloading = matches!(self.phase, Phase::Unloading { .. });
         let (log_project, log_file) = (project_id.clone(), file_path.clone());
-        let recovery_index = self.env.registry.recovery();
         #[cfg(test)]
         let hook_project = project_id.clone();
         self.env.handle.spawn(async move {
@@ -101,10 +100,10 @@ impl Actor {
                                 _ => None,
                             };
                             if let (Some(cause), Some(b)) = (cause, backup) {
-                                // D-448: the owner's recovery files are bounded; a refused admission writes nothing.
+                                // D-448: the owner's recovery files are bounded; a refused admission writes nothing and deletes nothing.
                                 // The lock spans admission and write (concurrent unloads of one owner).
                                 let _admitting = crate::recovery_quota::write_lock().lock().await;
-                                if admit_recovery(&deps, recovery_index.clone(), &b, cause).await
+                                if admit_recovery(&deps, &b, cause).await
                                     && write_recovery(&deps, b, guard_wait, cause).await
                                 {
                                     recovered_task.store(true, Ordering::SeqCst);
@@ -369,10 +368,10 @@ impl RecoveryCause {
 }
 
 /// D-448: whether the recovery file of a final save that the quota refused or that failed to write may be
-/// written (the owner's recovery cap and the disk guard). A skip is logged at ERROR with its reason.
+/// written (the owner's recovery cap and the disk guard). A skip writes nothing and deletes nothing (D-448.6);
+/// it is logged at ERROR with its reason.
 async fn admit_recovery(
     deps: &PersistDeps,
-    registry: Option<Arc<super::super::recovery::RecoveryIndex>>,
     job: &PersistJob,
     cause: RecoveryCause,
 ) -> bool {
@@ -380,7 +379,7 @@ async fn admit_recovery(
     let (db, storage) = (deps.db.clone(), deps.storage.clone());
     let (project_id, file_path, bytes) = (job.project_id.clone(), job.file_path.clone(), job.written.len() as u64);
     let (p, f) = (project_id.clone(), file_path.clone());
-    let decided = tokio::task::spawn_blocking(move || admit(&db, &storage, registry.as_deref(), &p, &f, bytes)).await;
+    let decided = tokio::task::spawn_blocking(move || admit(&db, &storage, &p, &f, bytes)).await;
     let reason = match decided {
         Ok(Ok(Admit::Write)) => return true,
         Ok(Ok(Admit::Skip(reason))) => reason.to_owned(),
@@ -395,7 +394,7 @@ async fn admit_recovery(
         }
     };
     tracing::error!(
-        "Yjs: no recovery file written for {file_path:?} in project {project_id} ({reason}); final save {}: its unsaved edits are lost",
+        "Yjs: no recovery file written for {file_path:?} in project {project_id}: {reason}; the final save {}, so the edits since the last save are not kept on the server (existing recovery files are kept)",
         cause.describe(std::time::Duration::ZERO)
     );
     false

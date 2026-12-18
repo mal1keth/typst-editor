@@ -2170,6 +2170,21 @@ Decision (amends D-447.2 and D-447.8):
 Why: the cloud re-check of PR #34 showed that an account at its quota could make every unload of its large documents
 write the whole text again as a new recovery file, outside the quota and the disk guard, until the disk filled.
 Applies to: RQ1.
+Amended (cloud final re-check of PR #34): recovery files written at runtime are not added to the RecoveryIndex
+(`write_recovery` does not register them), so a newer recovery file of a path holds only its own session's edits on top
+of the live text, never an older file's. Deleting the older file to make room (item 2) lost real unsaved edits: with
+per-cycle markers, only the newest marker survived each cycle.
+6. Replaces the eviction of item 2: the server never deletes an existing recovery file to make room. A new file that
+   is larger than the cap on its own, that would take the owner past the cap, or that the disk guard refuses is not
+   written; the existing files stay. The ERROR names the project, the path, the reason and the cause of the final
+   save, and says that the edits since the last save are not kept on the server (a client closed with 1009 still has
+   them in its tab).
+7. Known limits, recorded: runtime recovery files are offered (D-202) only after the next start's scan, since they
+   are not registered in the RecoveryIndex (registering them is out of scope); a collaborator's refused final save
+   counts against the owner's cap (its file sits under the owner's project); an admission that fails to decide (a
+   database or task error) writes the file without the cap; the admission lock is one per process and spans the
+   write, so at shutdown the recovery fsyncs of all documents run one after another.
+Applies to: RV1.
 
 ## D-229: The Node server is retired
 Cut-over step 7 (`docs/phase-r-cutover.md`), done once production ran Rust and protocol v3 was merged. Removed:
