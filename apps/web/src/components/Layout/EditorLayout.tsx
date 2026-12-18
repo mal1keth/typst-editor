@@ -20,7 +20,8 @@ import { useMediaQuery } from "@/hooks/useMediaQuery";
 import { pdfFileName } from "@/lib/fileName";
 import { useSourceJump } from "@/hooks/useSourceJump";
 import { useTypstCompiler, exportPdf, TYPST_VERSION } from "@/hooks/useTypstCompiler";
-import { api } from "@/lib/api";
+import { api, ApiError } from "@/lib/api";
+import { textHash } from "@/lib/textHash";
 import { perf } from "@/lib/perf";
 import { normalizeLineEndings } from "@/lib/lineEndings";
 import {
@@ -130,6 +131,8 @@ export function EditorLayout({
   // Set when the tab's text is offered because the server refused it as too
   // large to merge live (D-120), instead of the pre-connect merge failure.
   const [tooLargeToMerge, setTooLargeToMerge] = useState(false);
+  // D-320.4: the same notice, worded for an HTTP save refused as stale.
+  const [staleNotice, setStaleNotice] = useState(false);
   const handleSyncLost = useCallback(() => setSyncLost(true), []);
   const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const collabRef = useRef<CollabState | null>(null);
@@ -164,6 +167,12 @@ export function EditorLayout({
   const contentRef = useRef<string | null>(null);
   // The text the active file was opened with (D-302 beforeunload guard).
   const openedTextRef = useRef<string | null>(null);
+  // D-320: the text this tab's HTTP saves build on (opened text, then each saved text).
+  const httpBaseRef = useRef<{ path: string; text: string } | null>(null);
+  // D-320.4: the path whose HTTP saves a 409 "stale" stopped, until it is opened again.
+  const staleRef = useRef<string | null>(null);
+  // HTTP saves run one at a time, so each builds on the previous one's text.
+  const httpSaveChainRef = useRef<Promise<void>>(Promise.resolve());
   const readOnlyRef = useRef(readOnly);
   readOnlyRef.current = readOnly;
 
@@ -178,6 +187,11 @@ export function EditorLayout({
     const content = useProjectStore.getState().activeFileContent;
     contentRef.current = content;
     openedTextRef.current = content;
+    staleRef.current = null;
+    httpBaseRef.current =
+      useProjectStore.getState().activeFilePath !== null && content !== null
+        ? { path: useProjectStore.getState().activeFilePath as string, text: content }
+        : null;
     // Store the saved version for modification detection
     if (activeFilePath && content !== null) {
       savedContentRef.current.set(activeFilePath, content);
@@ -285,6 +299,35 @@ export function EditorLayout({
     return () => window.removeEventListener("beforeunload", onBeforeUnload);
   }, []);
 
+  // D-320: an HTTP save of a text file, conditional on the text it builds on.
+  const httpSave = useCallback(
+    (path: string, content: string): Promise<void> => {
+      const run = async () => {
+        if (staleRef.current === path) return;
+        const base = httpBaseRef.current?.path === path ? httpBaseRef.current.text : null;
+        const baseHash = base === null ? undefined : await textHash(base);
+        try {
+          await saveFile(path, content, baseHash);
+          httpBaseRef.current = { path, text: content };
+        } catch (err) {
+          if (err instanceof ApiError && err.status === 409 && err.code === "stale") {
+            staleRef.current = path;
+            if (useProjectStore.getState().activeFilePath === path) {
+              setUnmergedTexts((prev) => [...prev, content]);
+              setStaleNotice(true);
+            }
+            return;
+          }
+          throw err;
+        }
+      };
+      const result = httpSaveChainRef.current.then(run);
+      httpSaveChainRef.current = result.catch(() => {});
+      return result;
+    },
+    [saveFile],
+  );
+
   // Flush pending save immediately (called before file switch / history
   // toggle). Not over HTTP while a collaboration owns the file (D-302; see
   // handleChange).
@@ -299,11 +342,11 @@ export function EditorLayout({
         setActiveFileContent(content);
         if (!collaborationOwnsFile(collabRef.current)) {
           editorHandleRef.current?.notePresyncSave(content);
-          saveFile(path, content);
+          void httpSave(path, content).catch(() => {});
         }
       }
     }
-  }, [saveFile, setActiveFileContent, readOnly, shareToken]);
+  }, [httpSave, setActiveFileContent, readOnly, shareToken]);
 
   // Set up collaboration whenever a file is open. Share-link sessions
   // pass the token so the server can grant the link's permission; without
@@ -315,6 +358,7 @@ export function EditorLayout({
       setSyncLost(false);
       setUnmergedTexts([]);
       setTooLargeToMerge(false);
+      setStaleNotice(false);
     }
     // Templates are read once over HTTP; they never open a websocket.
     if (!activeFilePath || !currentProject || templateSlug) return;
@@ -326,6 +370,7 @@ export function EditorLayout({
     setSyncLost(false);
     setUnmergedTexts([]);
     setTooLargeToMerge(false);
+    setStaleNotice(false);
 
     if (collabRef.current) {
       // Unsaved edits keep saving in the background.
@@ -431,6 +476,7 @@ export function EditorLayout({
       // save runs only when the file has no collaboration or its collaboration
       // stopped for good (D-302).
       if (local && !readOnly && !shareToken) {
+        const arm = () => {
         if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
         saveTimerRef.current = setTimeout(() => {
           if (activeFilePath) {
@@ -438,19 +484,26 @@ export function EditorLayout({
             const content = contentRef.current;
             if (content === null) return;
             setActiveFileContent(content);
-            if (collaborationOwnsFile(collabRef.current)) return;
+            const collab = collabRef.current;
+            if (collaborationOwnsFile(collab)) {
+              // D-320.5: not synced yet; try again once the grace may have ended.
+              if (collab && !textSource(collab).synced()) arm();
+              return;
+            }
             // With no live collaboration this HTTP save is the only writer;
             // telling the editor lets it rebase typing made after this save,
             // not before it, onto the server's text (no doubling).
             editorHandleRef.current?.notePresyncSave(content);
             const save = perf?.begin("tp:http-save");
-            const saving = saveFile(activeFilePath, content);
+            const saving = httpSave(activeFilePath, content);
             save?.endWhenSettled(saving, { bytes: content.length });
           }
         }, 1500);
+        };
+        arm();
       }
     },
-    [activeFilePath, saveFile, setActiveFileContent, triggerCompile, compileMode, readOnly, shareToken]
+    [activeFilePath, httpSave, setActiveFileContent, triggerCompile, compileMode, readOnly, shareToken]
   );
 
   const handleOpenFile = useCallback((path: string) => {
@@ -698,7 +751,9 @@ export function EditorLayout({
       )}
       {unmergedTexts.length > 0 && (
         <Notice tone="warning" className={noticeBar}>
-          {tooLargeToMerge
+          {staleNotice
+            ? "This file changed elsewhere while this tab could not reach the live document. Your edits here are not saved. Download your version to keep them, then reload."
+            : tooLargeToMerge
             ? "This change was too large to merge live. Download your version to keep it, then reload to see the shared document."
             : "Some of your edits could not be merged with the shared version, so the shared version was kept."}{" "}
           <button
@@ -728,6 +783,7 @@ export function EditorLayout({
             onClick={() => {
               setUnmergedTexts([]);
               setTooLargeToMerge(false);
+              setStaleNotice(false);
             }}
             className="rounded-control font-medium text-accent underline underline-offset-2"
           >
@@ -784,7 +840,7 @@ export function EditorLayout({
                         } else if (path && content !== null && !readOnly) {
                           setActiveFileContent(content);
                           editorHandleRef.current?.notePresyncSave(content);
-                          await saveFile(path, content);
+                          await httpSave(path, content);
                         }
                         if (!(await whenProjectSaved(projectId, PUSH_SAVE_TIMEOUT_MS))) {
                           throw new Error(PUSH_NOT_SAVED);

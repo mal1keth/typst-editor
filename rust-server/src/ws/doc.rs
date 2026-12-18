@@ -433,6 +433,7 @@ impl Actor {
                 let _ = reply.send(self.evict());
             }
             DocCmd::Reload { reply } => self.reload(reply),
+            DocCmd::Rewrite { held, reply } => self.rewrite(held, reply),
         }
     }
 
@@ -900,7 +901,8 @@ fn answer_gone(cmd: DocCmd) {
         DocCmd::Flush { reply, .. }
         | DocCmd::Discard { reply }
         | DocCmd::Shutdown { reply }
-        | DocCmd::Reload { reply } => {
+        | DocCmd::Reload { reply }
+        | DocCmd::Rewrite { reply, .. } => {
             let _ = reply.send(());
         }
         DocCmd::LiveText { reply } => {

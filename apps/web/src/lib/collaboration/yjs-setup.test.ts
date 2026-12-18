@@ -8,6 +8,7 @@ import {
   collaborationSaves,
   LARGE_LOCAL_SEND_BYTES,
   MAX_COST_REFUSALS,
+  PRESYNC_OWN_MS,
   setupCollaboration,
   releaseCollaboration,
   type CollabState,
@@ -277,6 +278,24 @@ describe("collaborationOwnsFile (D-302)", () => {
     expect(collaborationOwnsFile(state)).toBe(true);
     state.destroy();
     expect(collaborationOwnsFile(state)).toBe(false);
+  });
+
+  it("owns the file within the grace without a sync, not after it (D-320)", () => {
+    const { state } = start();
+    states.push(state);
+    vi.advanceTimersByTime(PRESYNC_OWN_MS - 1000);
+    expect(collaborationOwnsFile(state)).toBe(true);
+    vi.advanceTimersByTime(2000);
+    expect(collaborationOwnsFile(state)).toBe(false);
+  });
+
+  it("keeps owning the file after a sync, past the grace (D-320)", () => {
+    const { state } = start();
+    states.push(state);
+    connectAndSync(false);
+    expect(collaborationOwnsFile(state)).toBe(true);
+    vi.advanceTimersByTime(PRESYNC_OWN_MS + 5000);
+    expect(collaborationOwnsFile(state)).toBe(true);
   });
 
   it("does not own the file without a collaboration", () => {

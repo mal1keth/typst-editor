@@ -1327,3 +1327,40 @@ reload race, or a save cancelled by the reload) are recorded as one history entr
 its unsaved part. So the outside write wins, and the replaced text stays in History. Known limit: the reload's
 transaction does not meet the growth ceilings that client frames meet; a large replacement is compacted by the existing
 quiet-moment path.
+
+## D-319: A failed pull rewrites the open documents; only a successful one reloads
+Supersedes D-301's rule that the pulls reload "even when the import failed half-way". It was a Critical from the cloud
+review of the Stage A pull request. `full_import` deletes the project folder before it writes, so after a failed pull
+the reload discarded open documents whose files had not been written back: the tab closed with 1008 "This file was
+deleted", and a new tab saw "". On main, the live text survived and the next save wrote it back.
+
+The pulls now reload only when the import succeeded. When it failed, the new `Collab::rewrite_locked(&guard, project,
+path)` sends `DocCmd::Rewrite { held, reply }` to every open document. Unless the document was opened on a missing path
+and never edited, it marks itself dirty and saves exactly as `Flush` does under the caller's guard, and it answers once
+the text is on disk. The error then propagates as before.
+
+So a failed pull never changes what open tabs show, and their files are on disk with that text, unsaved edits included.
+Files no tab holds stay as the failed import left them, as on main. Importing into a temporary folder and swapping it
+in on success, planned in the GitHub work, covers those.
+
+## D-320: A tab that never syncs saves over HTTP again, conditionally
+Amends D-302 (Important, same review). D-302's `owns()` was true from creation, so a tab whose socket never synced kept
+its edits only in the browser. Examples: a per-IP cap behind a NAT, "Too many open documents", "Server busy".
+
+1. A collaboration now owns its file before its first sync only for `PRESYNC_OWN_MS` (10 s) after it is set up. Once
+   synced, it owns the file across transient drops, as before.
+2. Every HTTP save of a text file sends `baseHash`, the hash of the text the tab's HTTP saves build on. That base is the
+   text the file was opened with, then each text an HTTP save wrote. The hash is the server's `text_hash`: SHA-1 of the
+   UTF-8 bytes, base64url without padding. apps/web/src/lib/textHash.ts uses `crypto.subtle` when it exists and a pure-JS
+   SHA-1 otherwise. HTTP saves run one at a time, so each builds on the previous one.
+3. put_file compares `baseHash` with the hash of the disk text after the flush, line endings normalised. A mismatch
+   answers 409 `{"error":"This file changed since this tab loaded it","code":"stale"}` and writes nothing. An absent or
+   non-string `baseHash` keeps the PUT unconditional (Node ignores the field).
+4. On "stale", the tab stops HTTP-saving that file until it is opened again. It shows the "too large to merge live"
+   notice, reworded, with its "Download your version" button.
+5. A debounced save skipped because the collaboration owned the file but had not synced is re-armed, so edits made
+   during the grace are saved once it ends.
+
+No edit stays only in the browser for more than about 10 s, and an HTTP save never replaces text it did not start from.
+Parity: tests/parity/test/projects/put-base-hash.test.ts. tests/parity/test/ws/outside-writes.test.ts covers the failed
+pulls.

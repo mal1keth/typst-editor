@@ -104,4 +104,8 @@ pub enum DocCmd {
     /// caller's project guard; the document takes the disk's text now (an incremental update to
     /// every socket, then clean against the disk), or is discarded if the file is gone.
     Reload { reply: oneshot::Sender<()> },
+    /// D-319: a disk change under the caller's project guard failed half-way; the document writes
+    /// its live text to the disk now, under that guard (`held`, as `Flush` carries it), and answers
+    /// once the text is on disk. A document opened on a missing path and never edited writes nothing.
+    Rewrite { held: std::sync::Weak<tokio::sync::OwnedMutexGuard<()>>, reply: oneshot::Sender<()> },
 }

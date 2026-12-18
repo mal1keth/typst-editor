@@ -14,7 +14,7 @@ import { request } from "../../src/http.js";
 import { startServer, stopAll, type TestServer } from "../../src/server.js";
 import { TARGET } from "../../src/target.js";
 import { connect, docText, serverText, syncDoc, until, updateFrame, type WsConn } from "../../src/ws.js";
-import { FakeGithub } from "../github/fake-github.js";
+import { FakeGithub, gitBlobSha } from "../github/fake-github.js";
 
 const RUST_ONLY = TARGET === "node";
 const FILE_DELETED = { code: 1008, reason: "This file was deleted" };
@@ -201,5 +201,114 @@ describe.skipIf(RUST_ONLY)("GitHub pulls reach the open documents (Rust only, D-
     expect(await tab.conn.closed).toEqual(FILE_DELETED);
     expect((await request(server, "GET", `/api/projects/${p}/files-all`, { cookie })).status).toBe(200);
     expect(existsSync(join(projectDir(server, p), "old.typ"))).toBe(false);
+  });
+});
+
+describe.skipIf(RUST_ONLY)("a failed pull leaves the open documents as they were (Rust only, D-319)", () => {
+  /** Fails every request for the blob of `content` until cleared. */
+  const failBlob = (content: string) =>
+    fake.failOn("GET", new RegExp(`/git/blobs/${gitBlobSha(content)}$`), 500, "blob unavailable");
+  const filesAll = async (projectId: string) =>
+    (await request(server, "GET", `/api/projects/${projectId}/files-all`, { cookie })).json<{
+      files: { path: string; content: string }[];
+    }>().files;
+  const syncSha = (projectId: string) =>
+    (db.prepare("SELECT github_last_sync_sha AS s FROM projects WHERE id = ?").get(projectId) as { s: string | null }).s;
+  // Five files sorted before main.typ: its blob is requested only after earlier ones finished.
+  const fillers = Object.fromEntries([1, 2, 3, 4, 5].map((i) => [`b${i}.typ`, `= Filler ${i}\n`]));
+
+  it("a full pull failing on an open file's blob keeps the tab's text, on disk and in files-all", async () => {
+    fake.addRepo("octo/ow-fail");
+    fake.commit("octo/ow-fail", "main", { "main.typ": "= Remote fail\n", ...fillers });
+    const p = createProject(
+      server,
+      db,
+      owner,
+      { "main.typ": "base" },
+      { name: "OW fail", githubRepoFullName: "octo/ow-fail", githubBranch: "main" },
+    );
+    const tab = await open(p);
+    await type(p, tab, "UNSAVED ", 1);
+    const after = tab.conn.messages.length;
+    failBlob("= Remote fail\n");
+    try {
+      const res = await request(server, "POST", `/api/github/projects/${p}/github/pull`, { cookie });
+      expect(res.status).toBe(500);
+      expect(disk(p)).toBe("UNSAVED base");
+    } finally {
+      fake.clearFailures();
+    }
+    expect(tab.conn.ws.readyState).toBe(tab.conn.ws.OPEN);
+    expect(tab.conn.messages.slice(after).filter((m) => m.type === "update")).toEqual([]);
+    expect(catchUp(tab)).toBe("UNSAVED base");
+    expect(await serverText(server, p, "main.typ", { cookie })).toBe("UNSAVED base");
+    expect((await filesAll(p)).find((f) => f.path === "main.typ")?.content).toBe("UNSAVED base");
+    expect(tab.conn.ws.readyState).toBe(tab.conn.ws.OPEN);
+  });
+
+  it("a second open file whose blob was pulled before the failure keeps its live text too", async () => {
+    fake.addRepo("octo/ow-fail2");
+    fake.commit("octo/ow-fail2", "main", { "a.typ": "= Remote a\n", "main.typ": "= Remote main\n", ...fillers });
+    const p = createProject(
+      server,
+      db,
+      owner,
+      { "main.typ": "base", "a.typ": "a base" },
+      { name: "OW fail 2", githubRepoFullName: "octo/ow-fail2", githubBranch: "main" },
+    );
+    const main = await open(p);
+    const a = await open(p, "a.typ");
+    await type(p, main, "MAIN ", 1);
+    await type(p, a, "A ", 1, "a.typ");
+    failBlob("= Remote main\n");
+    try {
+      const res = await request(server, "POST", `/api/github/projects/${p}/github/pull`, { cookie });
+      expect(res.status).toBe(500);
+      expect(disk(p)).toBe("MAIN base");
+      expect(disk(p, "a.typ")).toBe("A a base");
+    } finally {
+      fake.clearFailures();
+    }
+    expect(main.conn.ws.readyState).toBe(main.conn.ws.OPEN);
+    expect(a.conn.ws.readyState).toBe(a.conn.ws.OPEN);
+    expect(catchUp(main)).toBe("MAIN base");
+    expect(catchUp(a)).toBe("A a base");
+    const files = await filesAll(p);
+    expect(files.find((f) => f.path === "main.typ")?.content).toBe("MAIN base");
+    expect(files.find((f) => f.path === "a.typ")?.content).toBe("A a base");
+  });
+
+  it("an auto-pull failing after it updated an open file keeps the tab's text and the sync sha", async () => {
+    fake.addRepo("octo/ow-auto-fail");
+    const c1 = fake.commit("octo/ow-auto-fail", "main", { "a.typ": "a base", "main.typ": "m\n", "z.typ": "z\n" });
+    fake.commit("octo/ow-auto-fail", "main", {
+      "a.typ": "= Remote a\n",
+      "main.typ": "m\n",
+      "z.typ": "= Remote z\n",
+      ...fillers,
+    });
+    const p = createProject(
+      server,
+      db,
+      owner,
+      { "a.typ": "a base", "main.typ": "m\n", "z.typ": "z\n" },
+      { name: "OW auto fail", githubRepoFullName: "octo/ow-auto-fail", githubBranch: "main", githubLastSyncSha: c1 },
+    );
+    const tab = await open(p, "a.typ");
+    await type(p, tab, "LIVE ", 1, "a.typ");
+    const after = tab.conn.messages.length;
+    failBlob("= Remote z\n");
+    try {
+      const res = await request(server, "POST", `/api/github/projects/${p}/github/auto-pull`, { cookie });
+      expect(res.status).toBe(200);
+      expect(res.json<{ pulled: boolean; reason: string }>()).toMatchObject({ pulled: false, reason: "error" });
+      expect(disk(p, "a.typ")).toBe("LIVE a base");
+    } finally {
+      fake.clearFailures();
+    }
+    expect(tab.conn.ws.readyState).toBe(tab.conn.ws.OPEN);
+    expect(tab.conn.messages.slice(after).filter((m) => m.type === "update")).toEqual([]);
+    expect(catchUp(tab)).toBe("LIVE a base");
+    expect(syncSha(p)).toBe(c1);
   });
 });

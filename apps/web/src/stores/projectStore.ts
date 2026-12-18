@@ -40,7 +40,7 @@ interface ProjectState {
   deleteProject: (id: string) => Promise<void>;
   loadProject: (id: string, shareToken?: string, templateSlug?: string) => Promise<void>;
   openFile: (path: string) => Promise<void>;
-  saveFile: (path: string, content: string) => Promise<void>;
+  saveFile: (path: string, content: string, baseHash?: string) => Promise<void>;
   createFile: (path: string, content?: string, isDirectory?: boolean) => Promise<void>;
   deleteFile: (path: string) => Promise<void>;
   setActiveFileContent: (content: string) => void;
@@ -155,13 +155,13 @@ export const useProjectStore = create<ProjectState>((set, get) => ({
     }
   },
 
-  saveFile: async (path: string, content: string) => {
+  saveFile: async (path: string, content: string, baseHash?: string) => {
     const { currentProject, readOnly } = get();
     if (!currentProject || readOnly) return;
 
     set({ savingFile: true });
     try {
-      await api.files.put(currentProject.id, path, content);
+      await api.files.put(currentProject.id, path, content, baseHash);
     } finally {
       set({ savingFile: false });
     }

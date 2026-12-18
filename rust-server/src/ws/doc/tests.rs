@@ -993,3 +993,85 @@ async fn a_reload_of_a_path_that_became_a_directory_discards_the_document() {
     assert_eq!(a.next_of("never").await, Err((1008, proto::FILE_DELETED.to_owned())));
     assert_eq!(*w.reg.released.lock().unwrap(), vec![("p:main.typ".to_owned(), 5)]);
 }
+
+// ── Failed outside writes (D-319) ──
+
+/// Rewrite under `guard`, answered once the text is on disk.
+async fn rewrite(tx: &mpsc::UnboundedSender<DocCmd>, guard: &Arc<tokio::sync::OwnedMutexGuard<()>>) {
+    let (reply, r) = oneshot::channel();
+    tx.send(DocCmd::Rewrite { held: Arc::downgrade(guard), reply }).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), r).await.expect("rewrite answered").unwrap();
+}
+
+/// Reads what the socket was sent until it is quiet; panics on a close.
+async fn assert_open(s: &mut Sock) {
+    while let Some(o) = s.quiet(150).await {
+        if let Out::Close(c, r) = o {
+            panic!("socket closed {c} {r}");
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rewrite_writes_a_clean_documents_text_back_under_the_held_guard() {
+    let w = world();
+    let tx = spawn_doc(&w, 1, 50, 60_000, "");
+    let mut a = attach(&tx, 1, Some("u"), Permission::Write).await;
+    let (da, ta) = client(&a.next_of("sync").await.unwrap(), 41);
+    ta.insert(&mut da.transact_mut(), 0, "A");
+    send(&tx, &a, frame(&whole(&da), Some(1), None, None));
+    saved_seq(&mut a, 1).await;
+    assert_eq!(live_text(&tx).await, None, "clean and synced");
+    // A failed import removed the file.
+    w.st.storage.delete("p", "main.typ").unwrap();
+    let guard = Arc::new(w.st.project_locks.lock("p").await);
+    rewrite(&tx, &guard).await;
+    assert_eq!(disk(&w).as_deref(), Some("AHello"), "on disk when the reply arrives");
+    assert_open(&mut a).await;
+    assert!(w.reg.released.lock().unwrap().is_empty());
+    assert_eq!(Arc::strong_count(&guard), 1, "the test still holds the guard alone");
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), w.st.project_locks.lock("p")).await.is_err(),
+        "the guard is still held"
+    );
+    drop(guard);
+    shutdown(&tx).await;
+    assert_eq!(disk(&w).as_deref(), Some("AHello"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rewrite_of_an_unedited_missing_path_writes_nothing() {
+    let w = world();
+    w.st.storage.delete("p", "main.typ").unwrap();
+    let tx = spawn_doc(&w, 1, 60_000, 60_000, "");
+    let mut a = attach(&tx, 1, Some("u"), Permission::Write).await;
+    a.next_of("sync").await.unwrap();
+    let guard = Arc::new(w.st.project_locks.lock("p").await);
+    rewrite(&tx, &guard).await;
+    assert!(a.quiet(150).await.is_none(), "no message, no close");
+    assert_eq!(disk(&w), None);
+    drop(guard);
+    shutdown(&tx).await;
+    assert_eq!(disk(&w), None);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rewrite_of_a_dirty_document_writes_its_live_text() {
+    let w = world();
+    let tx = spawn_doc(&w, 1, 60_000, 60_000, "");
+    let mut a = attach(&tx, 1, Some("u"), Permission::Write).await;
+    let (da, ta) = client(&a.next_of("sync").await.unwrap(), 42);
+    ta.insert(&mut da.transact_mut(), 0, "UNSAVED ");
+    send(&tx, &a, frame(&whole(&da), Some(1), None, None));
+    assert_eq!(live_text(&tx).await.as_deref(), Some("UNSAVED Hello"));
+    // A failed import half-rewrote the file.
+    w.st.storage.write_file("p", "main.typ", b"half pulled").unwrap();
+    let guard = Arc::new(w.st.project_locks.lock("p").await);
+    rewrite(&tx, &guard).await;
+    assert_eq!(disk(&w).as_deref(), Some("UNSAVED Hello"));
+    assert_open(&mut a).await;
+    assert_eq!(Arc::strong_count(&guard), 1);
+    drop(guard);
+    shutdown(&tx).await;
+    assert_eq!(disk(&w).as_deref(), Some("UNSAVED Hello"));
+}

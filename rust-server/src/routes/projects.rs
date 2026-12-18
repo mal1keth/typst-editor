@@ -17,11 +17,12 @@ use crate::error::AppError;
 use crate::guests::{guest_at_project_limit, GUEST_PROJECT_LIMIT, guest_limit_error, guest_write_limit_error};
 use crate::history::{record_edit, DiffType, EditSource, FileChange, RecordEdit};
 use crate::http::json::{field, js_trim, opt_str, truthy, JsonBody};
-use crate::line_endings::{apply_eol, detect_eol};
+use crate::line_endings::{apply_eol, detect_eol, normalize_eol};
 use crate::routes::project_read::{all_files_body, file_response, project_with_files};
 use crate::security::content_disposition::content_disposition;
 use crate::security::paths::{decode_path_tail, resolve_project_path};
 use crate::state::AppState;
+use crate::ws::persist::text_hash;
 use crate::time::now_iso;
 
 /// Name as a Typst string literal: `\` and `"` escaped, other control characters written as
@@ -461,6 +462,16 @@ async fn put_file(
     let content = field(&body, "content")?;
     let (st, i, p) = (state.storage.clone(), id.clone(), file_path.clone());
     let disk = blocking(move || st.read_text(&i, &p)).await?;
+    // D-320.3: a conditional save; an absent or non-string baseHash is unconditional.
+    if let Some(Value::String(base)) = field(&body, "baseHash")? {
+        if text_hash(&normalize_eol(disk.as_deref().unwrap_or(""))) != *base {
+            return Err(AppError::json_code(
+                StatusCode::CONFLICT,
+                "This file changed since this tab loaded it",
+                "stale",
+            ));
+        }
+    }
     // N9 (D-903, D-909): a string body keeps the line endings of the file it replaces, i.e. the
     // disk copy's style (the live text below is always "\n").
     let eol = detect_eol(disk.as_deref().unwrap_or(""));

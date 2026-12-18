@@ -8,10 +8,10 @@
 //! delete does.
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::Instant;
 
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, OwnedMutexGuard};
 use yrs::{ReadTxn, Text, Transact};
 
 use super::super::persist;
@@ -126,6 +126,19 @@ impl Actor {
         self.next_persist();
         // Step 4.
         let _ = reply.send(());
+    }
+
+    /// D-319: the caller's disk change failed half-way; the live text is written back now, under
+    /// the caller's guard (`held`), exactly as `DocCmd::Flush` saves; answered once it is on disk.
+    /// A document opened on a missing path and never edited writes nothing.
+    pub(super) fn rewrite(&mut self, held: Weak<OwnedMutexGuard<()>>, reply: oneshot::Sender<()>) {
+        if self.unedited_missing() {
+            let _ = reply.send(());
+            return;
+        }
+        self.dirty = true;
+        self.disk_behind = true;
+        self.flush(Some(held), reply);
     }
 }
 

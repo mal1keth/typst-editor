@@ -24,6 +24,11 @@ const MAX_RECONNECT_MS = 30_000;
  */
 export const LARGE_LOCAL_SEND_BYTES = 256 * 1024;
 /**
+ * D-320: how long a collaboration that has not synced still owns its file (HTTP autosave stays off);
+ * after this a never-synced tab saves over HTTP again, conditionally.
+ */
+export const PRESYNC_OWN_MS = 10_000;
+/**
  * Consecutive cost refusals after which the tab stops reconnecting, since
  * every retry sends the same large change again.
  */
@@ -150,6 +155,8 @@ export function collaborationSaves(state: CollabState | null): boolean {
  * D-302: whether the collaboration is, or will be once it syncs, the only writer of its file from this tab:
  * from its creation until it stops for good (closed 1008 or 1009) or is destroyed. A tab that stopped after
  * repeated cost refusals still owns it (its edits are kept for the next reconnect).
+ * D-320: a collaboration that has not synced within PRESYNC_OWN_MS of its creation no longer owns it, so a
+ * socket that never syncs falls back to conditional HTTP saves; once synced it owns the file across drops.
  */
 export function collaborationOwnsFile(state: CollabState | null): boolean {
   return state !== null && (controls.get(state)?.owns() ?? false);
@@ -375,6 +382,8 @@ export function setupCollaboration(
   // a matching lineage: a server that sends none must not be merged into on
   // a reconnect, or the text doubles.
   let hasSynced = false;
+  // D-320: when this collaboration was set up (see PRESYNC_OWN_MS).
+  const createdAt = Date.now();
   // Called after each handled sync (see textSource); cleared on destroy.
   const syncListeners = new Set<() => void>();
   // The id of the server's in-memory document this tab last synced with;
@@ -554,7 +563,8 @@ export function setupCollaboration(
       };
     },
     saves: () => hasSynced && (!stopped || costStopped) && !destroyed,
-    owns: () => (!stopped || costStopped) && !destroyed,
+    owns: () =>
+      (!stopped || costStopped) && !destroyed && (hasSynced || Date.now() - createdAt < PRESYNC_OWN_MS),
     unsaved: () =>
       hasSynced &&
       canWrite &&
