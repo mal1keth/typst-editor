@@ -355,9 +355,13 @@ function refreshUnloadGuard() {
   if (typeof window === "undefined" || typeof window.addEventListener !== "function") return;
   const want = live.size > 0 || hasUnsavedNoticeText();
   if (want === unloadGuardInstalled) return;
-  unloadGuardInstalled = want;
-  if (want) window.addEventListener("beforeunload", onBeforeUnload);
-  else window.removeEventListener("beforeunload", onBeforeUnload);
+  if (want) {
+    unloadGuardInstalled = true;
+    window.addEventListener("beforeunload", onBeforeUnload);
+  } else if (typeof window.removeEventListener === "function") {
+    unloadGuardInstalled = false;
+    window.removeEventListener("beforeunload", onBeforeUnload);
+  }
 }
 
 subscribeCollabNotices(refreshUnloadGuard);

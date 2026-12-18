@@ -516,4 +516,16 @@ describe("collaboration notices", () => {
     clearCollabNotices();
     expect(fire().defaultPrevented).toBe(false);
   });
+
+  it("destroying a collaboration does not throw when the window has no removeEventListener", () => {
+    const original = window.removeEventListener;
+    (window as { removeEventListener?: unknown }).removeEventListener = undefined;
+    try {
+      const { state } = start();
+      track(state);
+      expect(() => state.destroy()).not.toThrow();
+    } finally {
+      window.removeEventListener = original;
+    }
+  });
 });
