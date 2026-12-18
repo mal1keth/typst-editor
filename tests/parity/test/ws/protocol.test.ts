@@ -211,6 +211,17 @@ function historyOf(r: Ctx, projectId: string): Entry[] {
   return rows;
 }
 
+/** Entries whose files row is written too: Node inserts it in a second statement, so an entry can be read first. */
+function historyWithFiles(r: Ctx, projectId: string): number {
+  return (
+    r.db
+      .prepare(
+        "SELECT count(DISTINCT h.id) AS n FROM edit_history h JOIN edit_history_files f ON f.history_id = h.id WHERE h.project_id = ?",
+      )
+      .get(projectId) as { n: number }
+  ).n;
+}
+
 /**
  * The text an entry's unified diff makes of `from` (jsdiff's applyPatch, which the parity
  * package does not depend on): each removed line must match, or this throws.
@@ -276,7 +287,7 @@ describe("a restore that replaces text", () => {
     back.send(restore(sync, "Hello world!", { seq: 1, ref: hash(INITIAL) }));
     expect((await nth(back, "restored")).replaced).toBe(true);
 
-    await until(() => historyOf(r, projectId).length === 2, "two history entries");
+    await until(() => historyOf(r, projectId).length === 2 && historyWithFiles(r, projectId) === 2, "two history entries");
     const entries = historyOf(r, projectId);
     const typed = entries.find((e) => e.summary === null)!;
     const restored = entries.find((e) => e.summary === RESTORE_SUMMARY)!;
@@ -301,7 +312,7 @@ describe("a restore that replaces text", () => {
     const back = openRaw(r, projectId, { session: "tab-back-012345" });
     back.send(restore(await nth(back, "sync"), "Hello world!", { seq: 1 }));
     await nth(back, "restored");
-    await until(() => historyOf(r, projectId).length === 1, "one history entry");
+    await until(() => historyOf(r, projectId).length === 1 && historyWithFiles(r, projectId) === 1, "one history entry");
     const [entry] = historyOf(r, projectId);
     expect(entry).toMatchObject({ userId: r.ownerId, summary: RESTORE_SUMMARY });
     expect(patched(INITIAL, entry)).toBe("Hello world!");
@@ -862,7 +873,7 @@ describe("restore history", () => {
     const aSync = await nth(a, "sync");
     a.send(restore(aSync, "Hello world!", { seq: 1, ref: aSync.diskHash }));
     expect((await nth(a, "restored")).replaced).toBe(false);
-    await until(() => historyOf(r, seen).length === 1, "one history entry");
+    await until(() => historyOf(r, seen).length === 1 && historyWithFiles(r, seen) === 1, "one history entry");
     const [plain] = historyOf(r, seen);
     expect(plain).toMatchObject({ userId: r.ownerId, source: "edit", summary: null });
     expect(patched(INITIAL, plain)).toBe("Hello world!");
@@ -875,7 +886,7 @@ describe("restore history", () => {
     const bSync = await nth(b, "sync");
     b.send(restore(bSync, "Hello world!", { seq: 1 }));
     expect((await nth(b, "restored")).replaced).toBe(true);
-    await until(() => historyOf(r, unseen).length === 2, "two history entries");
+    await until(() => historyOf(r, unseen).length === 2 && historyWithFiles(r, unseen) === 2, "two history entries");
     const entries = historyOf(r, unseen);
     const typed = entries.find((e) => e.summary === null)!;
     const restored = entries.find((e) => e.summary === RESTORE_SUMMARY)!;

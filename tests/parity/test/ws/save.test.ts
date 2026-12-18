@@ -573,7 +573,8 @@ describe("history on save", () => {
     const { conn, doc } = await openSynced(fast, projectId, "main.typ", { cookie: await authCookie(user) });
     insert(conn, doc, 11, "!");
     await waitForFile(fast, projectId, "Hello world!");
-    await until(() => historyOf(projectId).length === 1, "one history entry", 5000);
+    // Node writes the files row in a second statement: wait for it, not just the entry (LEFT JOIN).
+    await until(() => historyOf(projectId).some((r) => r.file_path === "main.typ"), "one history entry with its file", 5000);
     const [entry] = historyOf(projectId);
     expect(entry).toMatchObject({ user_id: user, source: "edit", file_path: "main.typ", diff_type: "modify" });
     expect(entry!.unified_diff).toContain("-Hello world");
