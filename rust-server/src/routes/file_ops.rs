@@ -23,6 +23,7 @@ use crate::http::json::{field, js_trim, JsonBody, RawBody};
 use crate::routes::projects::{bad, blocking, file_path_from, project_id_from_uri};
 use crate::security::write_budget::{refusal, WriteBudget};
 use crate::security::paths::{assert_safe_relative_path, resolve_project_path};
+use crate::quota;
 use crate::state::AppState;
 use crate::ws::canonical_path;
 
@@ -163,6 +164,20 @@ fn guest_check(st: &crate::storage::Storage, id: &str, path: &str, new: u64, his
     Ok(())
 }
 
+/// How many of `full`'s parent folders (below the project root) do not exist yet (D-443.5).
+fn missing_parents(project_dir: &FsPath, full: &FsPath) -> u64 {
+    let mut n = 0;
+    let mut cur = full.parent();
+    while let Some(d) = cur {
+        if d == project_dir || !d.starts_with(project_dir) || d.exists() {
+            break;
+        }
+        n += 1;
+        cur = d.parent();
+    }
+    n
+}
+
 /// D-322.1: charge the write budget; a refusal is the 429.
 fn charge(budget: &WriteBudget, user: &str, guest: bool, bytes: u64) -> Result<(), AppError> {
     budget.take(user, guest, bytes).map_err(refusal)
@@ -181,6 +196,8 @@ async fn upload(
     let file_path = file_path_from(&uri, &id, "upload")?;
     resolve_project_path(state.storage.projects_dir(), &id, Some(&file_path))?;
     let file_path = canonical_checked(&file_path)?;
+    // D-447.4: the destination obeys the same path limit as put_file.
+    move_path_limit(&file_path)?;
     let overwrite = uri.0.query().is_some_and(|q| {
         q.split('&').any(|kv| matches!(kv.split_once('='), Some(("overwrite", "1" | "true"))))
     });
@@ -194,10 +211,11 @@ async fn upload(
     let (st, i, p, is_guest) = (state.storage.clone(), id.clone(), file_path.clone(), s.is_guest);
     let new_utf8 = is_utf8(&bytes);
     let b = bytes.clone();
-    // Checks and the write in one blocking step; the old text (if a text file existed) comes back.
-    let (existed, old) = blocking(move || {
-        let full = resolve_project_path(st.projects_dir(), &i, Some(&p))?;
-        let project_dir = resolve_project_path(st.projects_dir(), &i, None)?;
+    // Path checks first (nothing written); the quota is asked next, then the budget and the write.
+    let (st1, i1, p1) = (state.storage.clone(), id.clone(), file_path.clone());
+    let (existed, replaced, new_dirs) = blocking(move || {
+        let full = resolve_project_path(st1.projects_dir(), &i1, Some(&p1))?;
+        let project_dir = resolve_project_path(st1.projects_dir(), &i1, None)?;
         let meta = std::fs::metadata(&full).ok();
         if meta.as_ref().is_some_and(|m| m.is_dir()) {
             return Err(exists_conflict());
@@ -209,6 +227,17 @@ async fn upload(
         if parent_blocked(&project_dir, &full) {
             return Err(exists_conflict());
         }
+        let replaced = meta.map_or(0, |m| m.len());
+        Ok((existed, replaced, missing_parents(&project_dir, &full)))
+    })
+    .await?;
+    // D-443.5: the account quota, before the budget so a refused write does not use it.
+    let cost = quota::write_cost(&file_path, size as u64, replaced, !existed, new_dirs);
+    let file_cost = quota::file_cost(size as u64, !existed, new_dirs);
+    if let Some(r) = quota::check_project_write_file(&state.db, &state.storage, &id, cost, replaced, file_cost).await? {
+        return Err(r.into_error());
+    }
+    let old = blocking(move || {
         if is_guest {
             guest_check(&st, &i, &p, b.len() as u64, history)?;
         }
@@ -219,7 +248,7 @@ async fn upload(
             None
         };
         st.write_file(&i, &p, &b)?;
-        Ok((existed, old))
+        Ok(old)
     })
     .await?;
     state.thumbnails.notify_project_changed(&id);
@@ -275,15 +304,40 @@ async fn move_path(
     state.collab.flush_locked(&guard, &id, Some(&from)).await;
     state.collab.flush_locked(&guard, &id, Some(&to)).await;
 
-    let (st, i) = (state.storage.clone(), id.clone());
-    blocking(move || {
+    let (st, i, ff, tf, t) = (state.storage.clone(), id.clone(), from_full.clone(), to_full.clone(), to.clone());
+    let new_dirs = blocking(move || {
         let project_dir = resolve_project_path(st.projects_dir(), &i, None)?;
-        if !occupied(&from_full) {
+        if !occupied(&ff) {
             return Err(not_found());
         }
-        if occupied(&to_full) || parent_blocked(&project_dir, &to_full) {
+        if occupied(&tf) || parent_blocked(&project_dir, &tf) {
             return Err(exists_conflict());
         }
+        // D-446.2: the destination and every moved descendant pass the put_file path limit.
+        move_path_limit(&t)?;
+        if ff.is_dir() {
+            check_descendant_paths(&ff, &t)?;
+        }
+        let mut n = 0u64;
+        let mut cur = tf.parent();
+        while let Some(d) = cur {
+            if d == project_dir || !d.starts_with(&project_dir) || d.exists() {
+                break;
+            }
+            n += 1;
+            cur = d.parent();
+        }
+        Ok(n)
+    })
+    .await?;
+    if new_dirs > 0 {
+        if let Some(r) =
+            quota::check_project_write(&state.db, &state.storage, &id, quota::BLOCK * new_dirs, 0).await?
+        {
+            return Err(r.into_error());
+        }
+    }
+    blocking(move || {
         if let Some(parent) = to_full.parent() {
             std::fs::create_dir_all(parent).map_err(io_conflict)?;
         }
@@ -314,6 +368,30 @@ async fn move_path(
         })
         .await?;
     Ok(Json(json!({ "ok": true, "from": from, "to": to, "mainFile": main_file })))
+}
+
+/// D-444.5: at most 32 segments and 1024 bytes (the rule of put_file).
+fn move_path_limit(path: &str) -> Result<(), AppError> {
+    if path.len() > 1024 || path.split('/').filter(|s| !s.is_empty()).count() > 32 {
+        return Err(bad("Path too long"));
+    }
+    Ok(())
+}
+
+/// Every path under the folder `dir`, once it sits at `dest`, passes the limit.
+fn check_descendant_paths(dir: &FsPath, dest: &str) -> Result<(), AppError> {
+    let mut stack = vec![(dir.to_path_buf(), dest.to_owned())];
+    while let Some((d, rel)) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&d) else { continue };
+        for e in rd.flatten() {
+            let child = format!("{rel}/{}", e.file_name().to_string_lossy());
+            move_path_limit(&child)?;
+            if e.file_type().is_ok_and(|t| t.is_dir()) {
+                stack.push((e.path(), child));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// A rename failure that means "the target is in the way" is the 409; others are 500s.
@@ -407,7 +485,7 @@ async fn duplicate(
     let history = guest_history_bytes(&state, &id, s.is_guest).await?;
     let (budget, user) = (state.write_budget.clone(), s.user_id.clone());
     let (st, i, f, is_guest) = (state.storage.clone(), id.clone(), from.clone(), s.is_guest);
-    let (to, data) = blocking(move || {
+    let (to, data, new_dirs) = blocking(move || {
         let project_dir = resolve_project_path(st.projects_dir(), &i, None)?;
         let from_full = resolve_project_path(st.projects_dir(), &i, Some(&f))?;
         match std::fs::metadata(&from_full) {
@@ -427,6 +505,8 @@ async fn duplicate(
             }
             None => pick_copy_name(&f, taken).ok_or_else(exists_conflict)?,
         };
+        // D-447.4: the destination obeys the same path limit as put_file.
+        move_path_limit(&to)?;
         let to_full = resolve_project_path(st.projects_dir(), &i, Some(&to))?;
         if parent_blocked(&project_dir, &to_full) {
             return Err(exists_conflict());
@@ -435,9 +515,21 @@ async fn duplicate(
         if is_guest {
             guest_check(&st, &i, &to, data.len() as u64, history)?;
         }
-        charge(&budget, &user, is_guest, data.len() as u64)?;
-        st.write_file(&i, &to, &data)?;
-        Ok((to, data))
+        Ok((to, data, missing_parents(&project_dir, &to_full)))
+    })
+    .await?;
+    // D-443.5: the copy's cost (its file, one block per folder it creates) is reserved until it is done.
+    let cost = quota::write_cost(&to, data.len() as u64, 0, true, new_dirs);
+    let file_cost = quota::file_cost(data.len() as u64, true, new_dirs);
+    let _reservation = match quota::reserve_project_file(&state.db, &state.storage, &id, cost, 0, file_cost).await? {
+        Ok(r) => r,
+        Err(r) => return Err(r.into_error()),
+    };
+    let (st, i, t, d) = (state.storage.clone(), id.clone(), to.clone(), data.clone());
+    blocking(move || {
+        charge(&budget, &user, is_guest, d.len() as u64)?;
+        st.write_file(&i, &t, &d)?;
+        Ok(())
     })
     .await?;
     state.thumbnails.notify_project_changed(&id);

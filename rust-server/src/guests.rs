@@ -51,7 +51,7 @@ pub fn guest_write_limit_error(
         )));
     }
     let replaced = storage.file_size(project_id, file_path)?.unwrap_or(0);
-    let total = storage.project_dir_size(project_id)?;
+    let total = storage.project_dir_size(project_id)?.saturating_add(history_bytes(storage, project_id)?);
     if (total.saturating_sub(replaced) as u128) + (new_bytes as u128) > GUEST_MAX_PROJECT_BYTES as u128 {
         return Ok(Some(AppError::json_code(
             StatusCode::PAYLOAD_TOO_LARGE,
@@ -60,6 +60,21 @@ pub fn guest_write_limit_error(
         )));
     }
     Ok(None)
+}
+
+/// The project's edit-history bytes (D-443.3), read through a short-lived read-only connection to the
+/// database in the data directory (callers hold only the storage). No database file: 0.
+fn history_bytes(storage: &Storage, project_id: &str) -> Result<u64, AppError> {
+    let path = storage.data_dir().join("db.sqlite");
+    if !path.exists() {
+        return Ok(0);
+    }
+    let conn = rusqlite::Connection::open_with_flags(
+        &path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    conn.busy_timeout(std::time::Duration::from_millis(5000))?;
+    Ok(crate::history::project_history_bytes(&conn, project_id)?)
 }
 
 /// Create a guest account (a real users row) and return its id.
@@ -149,6 +164,43 @@ mod tests {
         // 20 MiB used: replacing one of the files with the same size fits, a new file does not.
         assert!(guest_write_limit_error(&st, "p", "f0.bin", GUEST_MAX_FILE_BYTES).unwrap().is_none());
         assert_eq!(body(guest_write_limit_error(&st, "p", "new.typ", 1).unwrap()), (413, "guest_project_limit".into()));
+    }
+
+    #[test]
+    fn history_bytes_count_toward_the_project_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::db::open(dir.path()).unwrap();
+        let st = Storage::new(dir.path());
+        st.ensure_project_dir("gp").unwrap();
+        db.call_blocking(|c| {
+            c.execute("INSERT INTO users (id, auth_provider, auth_provider_id, display_name) VALUES ('g', 'guest', 'g', 'G')", [])?;
+            c.execute("INSERT INTO projects (id, name, owner_id) VALUES ('gp', 'P', 'g')", [])?;
+            Ok(())
+        })
+        .unwrap();
+        for i in 0..3 {
+            st.write_file("gp", &format!("f{i}.bin"), &vec![0u8; GUEST_MAX_FILE_BYTES as usize]).unwrap();
+        }
+        // 15 MiB of files: a 1 MiB file still fits.
+        assert!(guest_write_limit_error(&st, "gp", "new.typ", 1 << 20).unwrap().is_none());
+        db.call_blocking(|c| {
+            c.execute("INSERT INTO edit_history (id, project_id, source, group_id) VALUES ('h', 'gp', 'edit', 'g')", [])?;
+            c.execute(
+                "INSERT INTO edit_history_files (id, history_id, file_path, diff_type, unified_diff) VALUES ('hf', 'h', 'a.typ', 'modify', ?1)",
+                [&"x".repeat(5 << 20)],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        // The history was written around record_edit: drop the count cached by the check above.
+        crate::history::forget_project_history_bytes("gp");
+        // Files (15 MiB) plus history (5 MiB) already use the whole cap.
+        match guest_write_limit_error(&st, "gp", "new.typ", 1).unwrap().unwrap() {
+            AppError::Json { status, body, .. } => {
+                assert_eq!((status.as_u16(), body["code"].as_str().unwrap()), (413, "guest_project_limit"));
+            }
+            _ => panic!(),
+        }
     }
 
     #[tokio::test]

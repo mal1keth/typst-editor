@@ -49,6 +49,9 @@ pub enum PersistResult {
     Written,
     /// L3: 1009, no write.
     OverGuestCap { owner_is_guest: bool },
+    /// D-440: over the owner's account quota: no write; every socket closes 1009 with
+    /// `crate::quota::QUOTA_CLOSE_REASON`.
+    OverQuota,
     /// L3: the cap check threw; skip, stay dirty.
     CapCheckFailed,
     /// L3: 1011, stay dirty.
@@ -138,6 +141,35 @@ pub async fn run(deps: &PersistDeps, job: PersistJob) -> PersistResult {
             return PersistResult::OverGuestCap { owner_is_guest };
         }
         Ok(None) => {}
+    }
+    // D-440: the account quota and the free-disk guard. Over the quota closes the document like a guest cap;
+    // a full disk skips this save (it stays dirty); a failed check logs and saves anyway (the quota protects
+    // the disk, not the text).
+    match crate::quota::check_save(&deps.db, &deps.storage, &job.project_id, &job.file_path, job.written.len() as u64).await {
+        Ok(None) => {}
+        Ok(Some(crate::quota::Refusal::Quota { .. })) => {
+            tracing::warn!(
+                "Yjs: not saving {} in project {}: over the owner's storage quota",
+                job.file_path,
+                job.project_id
+            );
+            return PersistResult::OverQuota;
+        }
+        // check_save never answers ProjectLimit (that is the project-count check).
+        Ok(Some(crate::quota::Refusal::ProjectLimit { .. })) => {}
+        Ok(Some(crate::quota::Refusal::DiskFull)) => {
+            tracing::error!(
+                "Yjs: not saving {} in project {} this time: the disk is nearly full",
+                job.file_path,
+                job.project_id
+            );
+            return PersistResult::CapCheckFailed;
+        }
+        Err(e) => tracing::error!(
+            "Yjs: quota check failed for {} in project {}; saving anyway: {e}",
+            job.file_path,
+            job.project_id
+        ),
     }
     let storage = deps.storage.clone();
     let (p, f, w) = (job.project_id.clone(), job.file_path.clone(), job.written.clone());
@@ -570,6 +602,23 @@ mod tests {
         assert_eq!(run(&d, job("new.typ", "z".into(), true)).await, PersistResult::OverGuestCap { owner_is_guest: true });
         assert_eq!(st.storage.file_size("p", "new.typ").unwrap(), None);
         assert_eq!(run(&d, job("last.typ", full, true)).await, PersistResult::Written);
+    }
+
+    #[tokio::test]
+    async fn account_quota_on_saves() {
+        let (dir, st) = setup("local");
+        let mut d = deps(&st);
+        // SWARM-PATCH(EF2): D-444 costs a text save twice plus a block for a new file, and a save is never
+        // refused by the disk guard; the numbers and the last expectation follow that (EF3 owns this test).
+        d.storage = st.storage.clone().with_quota(crate::quota::Quota::new(20_000, 0, 0, dir.path()));
+        assert_eq!(run(&d, job("a.typ", "x".repeat(3000), false)).await, PersistResult::Written);
+        assert_eq!(run(&d, job("b.typ", "y".repeat(8000), false)).await, PersistResult::OverQuota);
+        assert_eq!(st.storage.file_size("p", "b.typ").unwrap(), None);
+        assert_eq!(run(&d, job("a.typ", "x".repeat(500), false)).await, PersistResult::Written);
+        assert_eq!(run(&d, job("b.typ", "y".repeat(200), false)).await, PersistResult::Written);
+        d.storage = st.storage.clone().with_quota(crate::quota::Quota::new(0, u64::MAX / 2, 0, dir.path()));
+        assert_eq!(run(&d, job("c.typ", "z".into(), false)).await, PersistResult::Written);
+        assert_eq!(run(&d, job("a.typ", "x".into(), false)).await, PersistResult::Written);
     }
 
     #[tokio::test]

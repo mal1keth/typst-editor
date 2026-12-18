@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 
 use crate::db::models::FileEntry;
 use crate::error::AppError;
+use crate::quota::Quota;
 use crate::security::paths::resolve_project_path;
 
 /// `DATA_DIR/recovery/<id>/`: the shutdown's recovery files (D-076 amended, D-085).
@@ -35,13 +36,25 @@ pub fn clear_write_tmp(data_dir: &Path) {
 pub struct Storage {
     data_dir: PathBuf,
     projects_dir: PathBuf,
+    /// D-440: the account quota and free-disk guard every writer checks (off unless set with with_quota).
+    quota: Quota,
 }
 
 impl Storage {
     pub fn new(data_dir: &Path) -> Storage {
         let projects_dir = data_dir.join("projects");
         let _ = fs::create_dir_all(&projects_dir);
-        Storage { data_dir: data_dir.to_path_buf(), projects_dir }
+        Storage { data_dir: data_dir.to_path_buf(), projects_dir, quota: Quota::disabled() }
+    }
+
+    /// This storage with `quota` (D-440); AppState::new sets it from the config.
+    pub fn with_quota(mut self, quota: Quota) -> Storage {
+        self.quota = quota;
+        self
+    }
+
+    pub fn quota(&self) -> &Quota {
+        &self.quota
     }
 
     pub fn data_dir(&self) -> &Path {

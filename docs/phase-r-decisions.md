@@ -1937,6 +1937,136 @@ The write budget never charges put_file (HTTP autosaves), create_file or the Web
 HTTP saves would drain it in minutes. A parity row spends a guest's budget, then makes 200 small PUTs and a create, all of
 which succeed.
 
+## D-440: A per-account disk quota and a free-disk guard (Rust only)
+Decision: Rust only; no schema change (no migration; a per-account override table would be a later migration, version 3).
+1. What counts: the bytes on disk of every project the account owns (projects.owner_id), measured with Storage::project_dir_size (the same walk as the file list). The disk is the source of truth, not project_files.size_bytes: WebSocket saves never update it and Node-era rows may be stale (D-401.3). Recovery files, the write temp dir and the database are not counted.
+2. Limits: ACCOUNT_QUOTA_MB (default 1024; 0 = off) and MIN_FREE_DISK_MB (default 256; 0 = off), read in config.rs by D-022's integer rule. Guests are under the quota too; their per-project caps apply first.
+3. Module rust-server/src/quota.rs. The Quota handle (limits plus an in-memory usage cache per owner) rides on Storage (Storage::with_quota, Storage::quota; AppState::new sets it), so every writer that holds a Storage reaches it without new plumbing. API: check_owner_write(db, storage, owner_id, added, removed), check_project_write(db, storage, project_id, added, removed) (owner looked up; a missing project passes), check_save(db, storage, project_id, file_path, new_bytes) (removed = the file's current size); each returns Result<Option<Refusal>, AppError>, Refusal::{Quota{limit_bytes}, DiskFull}, Refusal::into_error().
+4. The check: a write that adds 'added' and removes 'removed' bytes in a project owned by O (a) always passes when added <= removed (the cached usage drops by the difference), even under the disk guard; (b) else is refused DiskFull when statvfs(DATA_DIR) available bytes < MIN_FREE + growth; (c) else uses O's cached usage if measured less than 60 s ago, otherwise walks; when usage + growth > limit and the figure is at least 2 s old it walks again; still over -> refused Quota; else passes and the cached usage grows by the growth. Unchecked changes (deletes, claims, template seeding, Node writes) are picked up by the next walk: the cache errs for at most 60 s, and a refusal always rests on a walk at most 2 s old, so freeing space unblocks writes within 2 s.
+5. Which writes check: HTTP PUT and POST file writes (added = the new content's bytes, removed = the replaced file's size), POST /api/projects (the starter document), template copy (the template directory's size; the copier is the owner), WebSocket saves (D-441), GitHub import and pull (D-442). Not checked: template seeding, claims (a claim may take an account over its quota; its next growing write is refused), recovery files, deletes.
+6. The client: HTTP Quota -> 413 {"error":"Storage limit reached: your documents can use up to <N> MB. Delete files or documents to free space.","code":"quota_exceeded"}; DiskFull -> 507 {"error":"The server is low on disk space, so nothing new can be saved right now. Try again later.","code":"disk_full"}; nothing is written. A WebSocket save over the quota is not written and every socket on the document closes 1009 with reason "Storage limit reached. Delete files or documents to free space."; DiskFull skips the save and keeps the document dirty. Web: no change: the editor already stops on a 1009 and shows its reason (EditorLayout's too-large notice); project creation and template copy show the server's message (ActionErrorNotice; a 507 shows the caller's fallback text); the GitHub panel and import dialog show the message. The file tree's create and the HTTP fallback save show no error for any failure today (pre-existing; for the file-tree session).
+Why: Followups 2: registered accounts have no disk quota and sign-up is unverified. Measuring the disk is what actually protects it and stays right whatever wrote the bytes (Node, WebSocket saves, GitHub); the per-owner cache keeps the walk off the hot path while refusals are always re-measured. Riding on Storage keeps the WebSocket change to a few lines in another session's code. The free-disk guard is one statvfs call per growing write.
+
+## D-441: The quota reaches WebSocket saves through two files in ws
+Decision: Exactly two files in rust-server/src/ws: (1) ws/persist.rs: PersistResult gains OverQuota; in run(), after the guest-cap step and before the write, crate::quota::check_save(&deps.db, &deps.storage, project, file, written.len()): Quota -> WARN and OverQuota; DiskFull -> ERROR and CapCheckFailed (skip, stays dirty); Err -> ERROR and save anyway (fail open: the quota protects the disk, not the text). (2) ws/doc/save.rs persist_done: an OverQuota arm like OverGuestCap (dirty = version != f.version, disk_behind = true) that closes every socket 1009 with crate::quota::QUOTA_CLOSE_REASON. No change to PersistDeps, CollabDeps, ws/mod.rs, protocol.rs or the client: the quota reaches the ws through Storage (D-440.3).
+Why: Routing the quota through the existing Storage handle avoids new plumbing through CollabDeps and the doc actor; reusing 1009 means the web client already stops and shows the notice.
+
+## D-442: GitHub import and pull check the quota once, before writing
+Decision: GitHub import and pull check the account quota (D-440) once, before writing anything: added = the sum of the git tree entries' 'size' for the blobs the operation will write (an entry without size counts 0), removed = the current on-disk size of the files it overwrites or deletes (a full import that replaces the directory: the project's current size, Storage::project_dir_size). Call crate::quota::check_project_write(&state.db, &state.storage, project_id, added, removed).await? (or check_owner_write with the importing user's id when the project row does not exist yet); on Some(r) write nothing and return Err(r.into_error()) (413 quota_exceeded or 507 disk_full; the GitHub panel and import dialog already show the message). An automatic pull that is refused logs WARN and skips that project until its next run. Stage C adds this call in rust-server/src/github/** and routes/github*.rs, after leaf E1 (quota.rs) is merged, and documents it in its own inventory rows.
+Amended by the root planner: Stage C comes before Stage E, so the call is not Stage C's: Stage E adds it in a leaf of its own after Stage C has landed (it then owns the GitHub files for that edit only).
+Why: Imports and pulls are the largest single writes; checking once up front with the tree sizes avoids half-written imports, and keeps the GitHub code in Stage C's hands.
+
+## D-443: Stage E scope and defaults (coordinating session, 2026-12-18; amends D-440 to D-442)
+Decision: Stage E comes before Stage D and is based on `main`. It covers, Rust only:
+1. Usage counts history. An account's usage is the bytes on disk of every project it owns (D-440.1) plus the bytes
+   of those projects' edit history: `SUM(length(CAST(COALESCE(unified_diff, '') AS BLOB)))` of `edit_history_files`
+   and `SUM(length(CAST(COALESCE(summary, '') AS BLOB)))` of `edit_history`, measured together with the disk walk and
+   cached with it (D-440.4).
+2. A per-project history budget. `history::record_edit`, the one function every caller uses to record history,
+   prunes inside its own transaction right after the insert: while the project's history bytes (as in 1) exceed
+   its budget, the oldest entry (by `created_at`, then `id`) is deleted with its files, never an entry of the newest
+   group. Budget: `HISTORY_PROJECT_MAX_MB` (default 64) for projects of registered accounts,
+   `HISTORY_GUEST_PROJECT_MAX_MB` (default 5) for guest-owned projects; 0 = no pruning. The budgets are process
+   settings set once at start-up, so no caller changes.
+3. The guest per-project cap (20 MB, D-434) counts the project's history bytes too.
+4. A project-count limit for registered accounts: `ACCOUNT_MAX_PROJECTS` (default 200, 0 = off), templates not
+   counted. Creating, copying a template, or importing past it answers 403 `{"error": "You have reached the limit
+   of <N> documents. Delete some to create more.", "code": "project_limit"}`. Guests keep their own cap of 20.
+5. Every write path checks under the project guard: file PUT and POST, project creation, template copy, GitHub
+   import and pull (D-442, in Stage E itself), and WebSocket saves (D-441). Upload, duplicate and zip import live in
+   the files session's PRs (#24, #25): they call `quota::check_project_write` or `quota::check_owner_write` and
+   `quota::check_project_count` under their guard once Stage E has landed.
+6. Defaults, all environment variables, 0 = off: `ACCOUNT_QUOTA_MB` 1024, `MIN_FREE_DISK_MB` 256,
+   `HISTORY_PROJECT_MAX_MB` 64, `HISTORY_GUEST_PROJECT_MAX_MB` 5, `ACCOUNT_MAX_PROJECTS` 200. They are listed in
+   `rust-server/docs/ws-limits.md` and `docs/phase-r-cutover.md`, and passed through by `docker-compose.yml` when set.
+Why: the security reviews of PRs #24 and #25: history grew about twice the bytes written and was never pruned, and
+zip import created large projects with no byte or count limit for registered users. The owner delegated these
+defaults to the coordinating session.
+Applies to: E1 to E5, XE.
+
+## D-444: Stage E review fixes (cold read): history is bounded per entry, writes pay for their history, entries cost blocks
+Decision (amends D-440, D-441, D-443):
+1. Pruning protects the entry just recorded, not the newest group (frequent saves keep one group open for hours, so a
+   protected group was unbounded): `record_edit` prunes the project's oldest entries, ordered by `created_at` then
+   `rowid`, until its history is within budget or only the new entry is left.
+2. A project's history byte count is cached in memory by the history module (computed once per project per process,
+   then kept exact by `record_edit` and the prune); the quota sums it for an owner. No per-save scan of the history.
+   A Rust restart (also after a Node rollback) recomputes it.
+3. A delete recorded in history keeps the old text only when it is at most 256 KiB and holds no U+FFFD (lossy
+   binary); otherwise the entry has no diff, so deleting a large or binary file frees its space.
+4. A write's growth includes its history: the quota and guest checks count `added` twice for text writes (the file and
+   the history entry that records it), so no text write passes unmeasured unless it shrinks the files by at least
+   its own size. Imports and pulls count the tree's text blobs twice the same way.
+5. Every file and directory counts at least 4 KiB in usage and in growth (one filesystem block), so empty files and
+   folders cost space. Project file paths are limited to 32 segments and 1024 bytes (400 "Path too long"). The
+   free-disk guard also refuses growth while free inodes are below 20,000.
+6. The usage walk skips entries that vanish while it runs (never counts a project as 0 because of a concurrent
+   delete). Checks for one account are serialised (one async mutex per account around measure, compare and grow), a
+   walk keeps the growth recorded after it started, and long writes (GitHub import and pull) hold a reservation for
+   their whole length: `quota::reserve(owner, bytes) -> Reservation` (released on drop); usage = measured +
+   reservations.
+7. WebSocket saves are not refused by the free-disk guard (the reserve exists so saves can land); they stay under the
+   account quota and its 1009 close. No save is skipped silently.
+8. A guest claim that would take the account past `ACCOUNT_MAX_PROJECTS` or its quota moves nothing: the guest
+   account and its documents stay as they are (they expire like any guest's), and a WARN is logged.
+9. The project-count check runs in the same IMMEDIATE transaction as the project's INSERT (create, template copy,
+   GitHub import).
+10. The quota message says what frees space: "Storage limit reached: your documents and their edit history can use up
+   to <N> MB. Delete documents you no longer need to free space."
+Why: the cold read of Stage E found that one account could still grow far past its quota (unbounded history in one
+group, about 16 × the quota through unmeasured history, folders and inodes, racing checks, claims), that saves could
+be dropped while the disk was low, and that deleting files did not free space.
+Applies to: EF1 to EF5.
+
+## D-445: One history row is bounded (cloud review: WebSocket saves turned tiny edits into 16 MiB rows)
+Decision (amends D-444.3):
+1. Any single file's unified diff longer than 256 KiB (262144 bytes) is not stored: the file row keeps `unified_diff`
+   NULL, and the entry's summary ends with ` (large change, <N> KiB not kept)`. This covers the diff fallback that
+   stores the whole middle of a file when `create_patch` times out (`history/diff.rs`), whole-file creates and
+   deletes, and every caller of `history::record_edit` (HTTP writes, WebSocket saves, GitHub pulls, restores). The
+   delete rule of D-444.3 (no diff past 256 KiB or with U+FFFD) is this rule plus the U+FFFD test.
+2. WebSocket-save history is recorded through `record_edit` like every other caller, so the per-project budget
+   (D-443.2, D-444.1) and the account quota (D-443.1, D-444.4) apply to it. Recording history never fails a save: a
+   history error is logged and the entry is skipped.
+3. Not in this stage: the write-budget map of D-322 refuses new writers for 60 s once it holds `RATE_LIMIT_MAX_KEYS`
+   (10,000) keys; a shared overflow bucket would avoid that. Left to the files session.
+Why: a scattered 1-character edit on an 8 MiB document made `create_patch` time out and store about 16 MiB per save,
+every 5-7 s per open document; pruning bounds the total, but not one row.
+Applies to: EF1b.
+
+## D-446: Stage E second review (cold read): walks fail closed, moves are checked, the cache cannot miss landing writes
+Decision (amends D-444, D-445):
+1. A usage walk that fails on a project for any reason other than a vanished entry fails closed: growing writes of
+   that account are refused (the quota refusal) and the error is logged at ERROR; nothing is cached.
+2. `POST /api/projects/{id}/move` applies the path limit (32 segments, 1024 bytes) to the destination and, for a
+   folder, to every moved descendant's new path, and checks the account quota for the folders it creates (BLOCK each,
+   with the inode guard). A move is otherwise not growth.
+3. Auto-pull reserves from its merge plan: the cost is `write_cost` of each blob it will write and the removed bytes
+   are those of the local files it replaces or deletes; the reservation is taken inside `merge_pull` after the plan
+   and held until it has applied. The manual pull keeps tree-minus-project (it replaces everything).
+4. The cache never misses a landing write. Every passing short write is also recorded as a pending entry for 30 s
+   (`LAND_WITHIN`), counted in usage until it expires. A cached figure is used only if its walk began at or after
+   every expiry and every reservation release recorded since (`invalid_before`). Bytes released while a check's own
+   walk runs are added to that walk's figure.
+5. A text write's history estimate is `min(old_len + new_len, 262144)` (a diff holds at most both texts, and D-445
+   drops one past 256 KiB): `write_cost(path, new_len, old_len, is_new_entry, new_dirs)`.
+6. History bytes per entry are `256 + summary + Σ (file_path + unified_diff)` bytes (row overhead counted, so empty
+   and dropped-diff entries are pruned too). The prune deletes oldest entries in batches of 64 until the project is
+   under 90 % of its budget, never the entry just recorded, without reading the whole history. A cache fill that
+   raced a `record_edit` is discarded (a per-project generation bumped by every insert and prune).
+7. Guest claims into one account run one at a time under that account's quota lock, and the move transaction counts
+   the account's projects again.
+8. The free-disk guard judges a write by its file growth (new bytes minus replaced bytes, plus blocks for new entries),
+   not by its history estimate; the account quota uses the full cost. A shrinking edit is not refused on a low disk
+   because of the few hundred bytes of history it records (history rows are bounded per row and per project).
+9. `LAND_WITHIN` is the setting `QUOTA_LAND_WITHIN_MS` (default 30000, minimum 100), so tests can shorten it; it is
+   listed with the other quota settings.
+Why: the second cold read found unbounded growth through a walk forced to fail (paths past PATH_MAX via moves),
+unchecked moves creating folder chains, an auto-pull estimate hiding local-only files, a cache race losing a released
+import, concurrent claims, refusals of normal saves near the limit, full history scans on every save, and history rows
+counted as nothing.
+Applies to: G1 to G6.
+
 ## D-323: An export holds its slot until the body is sent; imports are charged
 From the security review of the Stage C pull request.
 - **Export.** The export slot was released before streaming, so exports that were never read kept their unlinked temp
@@ -1999,6 +2129,47 @@ about five times a minute.
   little on the internet, where its receive window bounds it. Its average therefore stays above the floor for about
   (absorbed bytes / 32 KiB/s) seconds. The parity rows use a 2 MiB/s floor for this reason (`EXPORT_TEST_LIMITS`, which
   gains `grace_ms`, `moving_floor` and `large_bytes`).
+
+## D-447: Review of PR #34: checks never lower usage; a refused save never loses text
+Decision (amends D-440.4, D-441, D-446):
+1. A quota check never lowers the cached usage. A write with `added <= removed` passes without touching the cache;
+   the shrink is seen by the next walk. (Lowering inside the check, before the write, let a write refused afterwards
+   by the write budget, the guest cap or a failed save lower the figure again and again: a quota bypass.)
+2. A WebSocket save refused by the quota (`OverQuota`) keeps the document dirty and is handled like a failed write
+   (`WriteFailed`): the existing retry and backoff, and on unload or shutdown the existing recovery file. Its sockets
+   still close 1009 with the quota reason. A refused final save after the last socket left is never dropped.
+   Recovery files are not counted in usage (D-440.1); that is a known limit (one file per document, operator-visible).
+3. Owner state (`invalid_before`, `released_total`, pendings) and the owner's cached usage are evicted together.
+4. Upload and duplicate apply the path limit of D-444.5 (32 segments, 1024 bytes) to their destination.
+5. The history byte cache forgets a project when the project is deleted (the delete route and guest cleanup).
+6. A `statvfs` failure lets the free-disk and inode guard pass (fail open) with an ERROR log: refusing every write on
+   a platform or mount that cannot report free space would be an outage; the account quota still applies.
+7. Known limits, recorded: template copy prices the copy by raw file sizes, not blocks; one history entry larger
+   than a project's budget (for example a pull touching hundreds of large text files) prunes all of that project's
+   earlier history, by design (the entry just recorded is never pruned, D-446.6).
+8. A final save that fails to write (`WriteFailed`) while the document unloads (GC or shutdown) writes a recovery
+   file through the same path as 2 (pre-existing gap: only a guard timeout wrote one, so that text was lost).
+   `write_recovery`'s WARN names the real cause: the guard timeout, a save refused by the quota, or a failed write.
+Why: the cloud review of PR #34 (53247f9); 8 is the matching pre-existing gap found while fixing 2.
+Applies to: QF1, QF2, WF1.
+
+## D-448: Recovery files are bounded per owner (cloud re-check of PR #34)
+Decision (amends D-447.2 and D-447.8):
+1. Before a recovery file is written for a final save that the quota refused or that failed to write (the two unload
+   paths of D-447), the server admits it: the owner's recovery bytes (every recovery file of every project the owner
+   owns, under `DATA_DIR/recovery`) plus the new file must stay within `RECOVERY_OWNER_MAX_MB` (default 64, 0 =
+   no cap), and the write must pass the free-disk and inode guard (on the file's size).
+2. A new file larger than the cap on its own is skipped at once and nothing is deleted. When over the cap, that
+   owner's oldest recovery files of the SAME project and path are deleted first (the new file
+   holds that document's latest text). If still over, or the disk guard refuses, the file is not written and an
+   ERROR names the project, the path and the reason. Recovery files of other paths are never evicted.
+3. The guard-timeout recovery path (D-076) is unchanged: it is not a quota or write-failure path.
+4. A failed `statvfs` (D-447.6) is logged at ERROR at most once a minute.
+5. Known limits, recorded: a client that disconnects in the middle of an import can leave up to its write-budget's
+   worth past the quota; empty-directory entries created as side effects are not priced individually.
+Why: the cloud re-check of PR #34 showed that an account at its quota could make every unload of its large documents
+write the whole text again as a new recovery file, outside the quota and the disk guard, until the disk filled.
+Applies to: RQ1.
 
 ## D-229: The Node server is retired
 Cut-over step 7 (`docs/phase-r-cutover.md`), done once production ran Rust and protocol v3 was merged. Removed:

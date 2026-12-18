@@ -80,6 +80,8 @@ pub(crate) async fn remove_and_discard(state: &AppState, ids: &[String]) {
         let _guard = state.project_locks.lock(id).await;
         state.storage.remove_project_dirs(std::slice::from_ref(id));
         state.collab.discard(id, None).await;
+        // D-447.5: the history byte cache forgets a removed project.
+        crate::history::forget_project_history_bytes(id);
     }
 }
 
@@ -172,6 +174,35 @@ mod tests {
         drop(guard);
         tokio::time::timeout(Duration::from_secs(2), task).await.unwrap().unwrap();
         assert!(!st.storage.project_dir("held").unwrap().exists());
+    }
+
+    #[tokio::test]
+    async fn removal_forgets_the_cached_history_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(dir.path());
+        crate::history::forget_project_history_bytes("hist-gone");
+        // The old project's count (0) is cached; the id is then reused by a project with history.
+        let cold = st.db.call(|c| Ok(crate::history::project_history_bytes(c, "hist-gone")?)).await.unwrap();
+        assert_eq!(cold, 0);
+        remove_and_discard(&st, &["hist-gone".to_string()]).await;
+        let fresh = st
+            .db
+            .call(|c| {
+                c.execute(
+                    "INSERT INTO users (id, auth_provider, auth_provider_id, display_name) VALUES ('hu', 'github', 'hu', 'H')",
+                    [],
+                )?;
+                c.execute("INSERT INTO projects (id, name, owner_id) VALUES ('hist-gone', 'H', 'hu')", [])?;
+                c.execute(
+                    "INSERT INTO edit_history (id, project_id, source, group_id, created_at) VALUES ('hg-1', 'hist-gone', 'edit', 'g', '2026-01-01 00:00:00')",
+                    [],
+                )?;
+                Ok(crate::history::project_history_bytes(c, "hist-gone")?)
+            })
+            .await
+            .unwrap();
+        assert!(fresh > 0, "a new project with the same id must be computed fresh, not from stale bytes");
+        crate::history::forget_project_history_bytes("hist-gone");
     }
 
     #[tokio::test]
