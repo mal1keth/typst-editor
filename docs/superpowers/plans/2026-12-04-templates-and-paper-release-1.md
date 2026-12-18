@@ -12,7 +12,7 @@
 
 ## Global Constraints
 
-- Base branch: `fix/phase-0-security`. Work in a new worktree `/Users/z/prog/typst-editor-templates` on branch `feat/templates-paper`. Never touch `/Users/z/prog/typst-editor-phase0` or the `main` checkout.
+- Base branch: `fix/phase-0-security`. Work in a new, separate worktree on branch `feat/templates-paper`. Never touch the phase-0 worktree or the `main` checkout.
 - Spec file/line references describe `main`; re-read the same code on the base branch before editing.
 - Schema changes are additive and idempotent in `apps/server/src/db/init.ts`; the production DB has data that must survive.
 - `rust-server/` is out of scope. Do not restructure `EditorLayout.tsx` logic (later audit phases rewrite it); add props and change class names only.
@@ -66,8 +66,8 @@
 
 **Files:** none changed except docs copied in.
 
-- [ ] **Step 1:** Use superpowers:using-git-worktrees to create `/Users/z/prog/typst-editor-templates` on new branch `feat/templates-paper` from `fix/phase-0-security`.
-- [ ] **Step 2:** Copy `docs/superpowers/specs/2026-12-03-templates-and-paper-redesign-design.md` and this plan from `/Users/z/prog/typst-editor/docs/superpowers/` into the worktree at the same paths. Append `.superpowers/` to `.gitignore`.
+- [ ] **Step 1:** Use superpowers:using-git-worktrees to create a separate worktree on new branch `feat/templates-paper` from `fix/phase-0-security`.
+- [ ] **Step 2:** Copy `docs/superpowers/specs/2026-12-03-templates-and-paper-redesign-design.md` and this plan from the `main` checkout's `docs/superpowers/` into the worktree at the same paths. Append `.superpowers/` to `.gitignore`.
 - [ ] **Step 3:** `pnpm install`. If native builds are blocked, add to `pnpm-workspace.yaml`: `allowBuilds: { better-sqlite3: true, esbuild: true }` (the phase-0 worktree has this uncommitted).
 - [ ] **Step 4:** Run server tests, both type-checks and the web build. Expected: all pass. If the baseline fails, stop and report; do not fix base-branch bugs here.
 - [ ] **Step 5:** Commit: `chore: add templates/Paper spec and plan`.

@@ -61,7 +61,7 @@ dark, replacing today's default Tailwind grey.
 - Typst compiles in the browser (`typst.ts` 0.7.0-rc2 web worker), with the
   Typst package registry available. Fonts are typst.ts defaults.
 - No automated tests exist on `main`. The unmerged branch
-  `fix/phase-0-security` (worktree `/Users/z/prog/typst-editor-phase0`,
+  `fix/phase-0-security` (in a separate worktree,
   from the audit in `docs/audit-2026-12-03.md`) adds a Vitest harness
   (`apps/server/test/`), deny-by-default websocket authorisation
   (`ws/authorize.ts`, `ws/yjs-route.ts`), a storage path helper, auth rate

@@ -1,4 +1,4 @@
-> Design reference from the 2026-12-16 build. Paths under `/private/tmp/...` (mocks, comps, screenshots) were working files and are not kept; the text is the source.
+> Design reference from the 2026-12-16 build. Paths under `design/` (mocks, comps, screenshots) were working files in the build's scratch folder and are not kept; the text is the source.
 
 # UI design: format bar, pane frames and Slate
 
@@ -14,9 +14,9 @@ macOS (through Aside) at 1x and 2x, in Paper light, Paper dark, Slate light and 
 touch layout. The mock is plain CSS, so the Tailwind class strings below have not been through the build.
 Two of them use arbitrary properties and are marked "check in the build".
 
-- Mock: `/private/tmp/claude-501/s/362332880261/scratchpad/design/mock/index.html` (with `tokens.css` next to it)
-- Screenshots: `/private/tmp/claude-501/s/362332880261/scratchpad/design/shots/`
-- Contrast script: `/private/tmp/claude-501/s/362332880261/scratchpad/design/final.py`
+- Mock: `design/mock/index.html` (with `tokens.css` next to it)
+- Screenshots: `design/shots/`
+- Contrast script: `design/final.py`
 
 The mock and screenshots are a reference for proportions and colour. Where they differ from this file,
 this file wins.
