@@ -182,6 +182,9 @@ pub struct Config {
     /// `QUOTA_LAND_WITHIN_MS` (D-446.9): how long a passed growing write counts as pending in the quota, in ms;
     /// values below 100 become 100. Default 30000.
     pub quota_land_within_ms: u64,
+    /// `RECOVERY_OWNER_MAX_MB` (D-448.1): recovery-file bytes one account may keep under `DATA_DIR/recovery`, in MiB;
+    /// 0 = no cap. Default 64.
+    pub recovery_owner_max_mb: u64,
 }
 
 use crate::http::json::{is_js_space, js_trim};
@@ -243,7 +246,7 @@ pub fn parse_port_strict(raw: &str) -> Result<u16, ConfigError> {
 }
 
 /// Every variable `from_lookup` reads.
-const ENV_NAMES: [&str; 80] = [
+const ENV_NAMES: [&str; 81] = [
     "PORT", "NODE_ENV", "JWT_SECRET", "DATA_DIR", "BASE_URL", "CORS_ORIGIN", "GITHUB_CLIENT_ID",
     "GITHUB_CLIENT_SECRET", "GITHUB_OAUTH_URL", "GITHUB_API_URL", "WEB_DIST", "TEMPLATES_DIR",
     "TYPST_FONT_DIR", "TEMPLATE_OWNER_GITHUB_LOGIN", "TYPST_BIN", "GUEST_CLEANUP_FIRST_RUN_MS",
@@ -296,6 +299,7 @@ const ENV_NAMES: [&str; 80] = [
     "HISTORY_GUEST_PROJECT_MAX_MB",
     "ACCOUNT_MAX_PROJECTS",
     "QUOTA_LAND_WITHIN_MS",
+    "RECOVERY_OWNER_MAX_MB",
 ];
 
 /// `YJS_APPLY_WORKERS=0` (auto): min(2, cores - 1), at least 1 (D-058.4).
@@ -493,6 +497,7 @@ impl Config {
             history_guest_project_max_mb: int("HISTORY_GUEST_PROJECT_MAX_MB", 5),
             account_max_projects: int("ACCOUNT_MAX_PROJECTS", 200),
             quota_land_within_ms: int("QUOTA_LAND_WITHIN_MS", 30_000).max(100),
+            recovery_owner_max_mb: int("RECOVERY_OWNER_MAX_MB", 64),
         })
     }
 
@@ -792,6 +797,10 @@ mod tests {
         assert_eq!(cfg(&[("QUOTA_LAND_WITHIN_MS", "5")]).unwrap().quota_land_within_ms, 100);
         assert_eq!(cfg(&[("QUOTA_LAND_WITHIN_MS", "abc")]).unwrap().quota_land_within_ms, 30_000);
         assert!(ENV_NAMES.contains(&"QUOTA_LAND_WITHIN_MS"));
+        assert_eq!(cfg(&[]).unwrap().recovery_owner_max_mb, 64);
+        assert_eq!(cfg(&[("RECOVERY_OWNER_MAX_MB", "0")]).unwrap().recovery_owner_max_mb, 0);
+        assert_eq!(cfg(&[("RECOVERY_OWNER_MAX_MB", "5")]).unwrap().recovery_owner_max_mb, 5);
+        assert!(ENV_NAMES.contains(&"RECOVERY_OWNER_MAX_MB"));
         for n in ["ACCOUNT_QUOTA_MB", "MIN_FREE_DISK_MB", "HISTORY_PROJECT_MAX_MB", "HISTORY_GUEST_PROJECT_MAX_MB", "ACCOUNT_MAX_PROJECTS"] {
             assert!(ENV_NAMES.contains(&n));
         }

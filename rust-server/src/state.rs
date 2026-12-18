@@ -81,7 +81,8 @@ impl AppState {
             config.min_free_disk_mb.saturating_mul(MIB),
             config.account_max_projects,
             &config.data_dir,
-        ).with_land_within(Duration::from_millis(config.quota_land_within_ms)));
+        ).with_land_within(Duration::from_millis(config.quota_land_within_ms))
+        .with_recovery_cap(config.recovery_owner_max_mb.saturating_mul(MIB)));
         crate::history::set_project_budgets(
             config.history_project_max_mb.saturating_mul(MIB),
             config.history_guest_project_max_mb.saturating_mul(MIB),

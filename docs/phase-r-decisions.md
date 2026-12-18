@@ -2145,5 +2145,26 @@ Decision (amends D-440.4, D-441, D-446):
 7. Known limits, recorded: template copy prices the copy by raw file sizes, not blocks; one history entry larger
    than a project's budget (for example a pull touching hundreds of large text files) prunes all of that project's
    earlier history, by design (the entry just recorded is never pruned, D-446.6).
-Why: the cloud review of PR #34 (53247f9).
-Applies to: QF1, QF2.
+8. A final save that fails to write (`WriteFailed`) while the document unloads (GC or shutdown) writes a recovery
+   file through the same path as 2 (pre-existing gap: only a guard timeout wrote one, so that text was lost).
+   `write_recovery`'s WARN names the real cause: the guard timeout, a save refused by the quota, or a failed write.
+Why: the cloud review of PR #34 (53247f9); 8 is the matching pre-existing gap found while fixing 2.
+Applies to: QF1, QF2, WF1.
+
+## D-448: Recovery files are bounded per owner (cloud re-check of PR #34)
+Decision (amends D-447.2 and D-447.8):
+1. Before a recovery file is written for a final save that the quota refused or that failed to write (the two unload
+   paths of D-447), the server admits it: the owner's recovery bytes (every recovery file of every project the owner
+   owns, under `DATA_DIR/recovery`) plus the new file must stay within `RECOVERY_OWNER_MAX_MB` (default 64, 0 =
+   no cap), and the write must pass the free-disk and inode guard (on the file's size).
+2. A new file larger than the cap on its own is skipped at once and nothing is deleted. When over the cap, that
+   owner's oldest recovery files of the SAME project and path are deleted first (the new file
+   holds that document's latest text). If still over, or the disk guard refuses, the file is not written and an
+   ERROR names the project, the path and the reason. Recovery files of other paths are never evicted.
+3. The guard-timeout recovery path (D-076) is unchanged: it is not a quota or write-failure path.
+4. A failed `statvfs` (D-447.6) is logged at ERROR at most once a minute.
+5. Known limits, recorded: a client that disconnects in the middle of an import can leave up to its write-budget's
+   worth past the quota; empty-directory entries created as side effects are not priced individually.
+Why: the cloud re-check of PR #34 showed that an account at its quota could make every unload of its large documents
+write the whole text again as a new recovery file, outside the quota and the disk guard, until the disk filled.
+Applies to: RQ1.

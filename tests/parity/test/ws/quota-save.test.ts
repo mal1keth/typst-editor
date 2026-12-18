@@ -1,6 +1,6 @@
 // Rust only (D-440): WebSocket saves count against the project owner's account quota. Node has none.
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import * as Y from "yjs";
 import { authCookie } from "../../src/auth.js";
@@ -144,4 +144,90 @@ describe.skipIf(TARGET !== "rust")("a save refused by the quota is recovered at 
     expect(readFileSync(files[0], "utf8")).toBe("y".repeat(100) + initial);
     expect(readFileSync(live, "utf8")).toBe(initial);
   }, 60_000);
+});
+
+// D-448: the recovery files of one owner are bounded (RECOVERY_OWNER_MAX_MB). An account over its quota whose large
+// documents are refused on every unload used to write the whole text again as a new recovery file each time.
+describe.skipIf(TARGET !== "rust")("recovery files stay within the owner's recovery cap", () => {
+  const conns: WsConn[] = [];
+  const CAP = 4 * MIB;
+
+  afterAll(async () => {
+    for (const c of conns) c.terminate();
+    await stopAll();
+  });
+
+  function recoveryFiles(server: TestServer): { path: string; name: string; ms: number; size: number }[] {
+    const out: { path: string; name: string; ms: number; size: number }[] = [];
+    const walk = (dir: string): void => {
+      if (!existsSync(dir)) return;
+      for (const e of readdirSync(dir, { withFileTypes: true })) {
+        const p = join(dir, e.name);
+        if (e.isDirectory()) walk(p);
+        else if (!e.name.startsWith(".")) {
+          const m = /^(.*)\.(\d+)\.typ$/.exec(e.name);
+          out.push({ path: p, name: m ? m[1] : e.name, ms: m ? Number(m[2]) : 0, size: statSync(p).size });
+        }
+      }
+    };
+    walk(join(server.dataDir, "recovery"));
+    return out;
+  }
+
+  it("never holds more than the cap over repeated refused unloads, and keeps the latest text of each path", async () => {
+    const server = await startServer({
+      env: {
+        ACCOUNT_QUOTA_MB: "3",
+        MIN_FREE_DISK_MB: "0",
+        RECOVERY_OWNER_MAX_MB: "4",
+        QUOTA_LAND_WITHIN_MS: "1500",
+        YJS_SAVE_DEBOUNCE_MS: "200",
+        YJS_GC_MS: "1000",
+      },
+    });
+    const db = openDb(server);
+    const user = createUser(db);
+    const cookie = await authCookie(user);
+    // Two documents of 1.9 MiB: 3.8 MiB held, over the 3 MiB quota, so every growing save is refused. Each recovery
+    // file is 1.9 MiB: two fit in the 4 MiB cap, a third only after the older file of the same path is deleted.
+    const files = { "a.typ": "a".repeat(Math.floor(1.9 * MIB)), "b.typ": "b".repeat(Math.floor(1.9 * MIB)) };
+    const P = createProject(server, db, user, files);
+    db.close();
+    const total = (): number => recoveryFiles(server).reduce((n, f) => n + f.size, 0);
+    for (let cycle = 0; cycle < 4; cycle++) {
+      const mark = String(cycle);
+      const opened: { conn: WsConn; doc: Y.Doc }[] = [];
+      for (const f of Object.keys(files)) {
+        const conn = connect(server, P, f, { cookie });
+        conns.push(conn);
+        opened.push({ conn, doc: syncDoc(await conn.next("sync", { ms: 20_000 })) });
+      }
+      for (const { conn, doc } of opened) {
+        const before = Y.encodeStateVector(doc);
+        doc.getText("content").insert(0, mark);
+        conn.sendRaw(updateFrame(Y.encodeStateAsUpdate(doc, before)));
+      }
+      for (const { conn } of opened) expect(await conn.closed).toEqual({ code: 1009, reason: QUOTA_REASON });
+      // Wait for both unloads: the newest recovery file of each path holds this cycle's text.
+      await until(
+        () => {
+          expect(total()).toBeLessThanOrEqual(CAP);
+          return Object.keys(files).every((f) => {
+            const mine = recoveryFiles(server).filter((r) => r.name === f).sort((x, y) => y.ms - x.ms);
+            return mine.length > 0 && readFileSync(mine[0].path, "utf8").startsWith(mark);
+          });
+        },
+        `cycle ${cycle}: the recovery files did not appear`,
+        30_000,
+      );
+      expect(total()).toBeLessThanOrEqual(CAP);
+      for (const f of Object.keys(files)) {
+        const mine = recoveryFiles(server).filter((r) => r.name === f).sort((x, y) => y.ms - x.ms);
+        expect(readFileSync(mine[0].path, "utf8")).toBe(mark + files[f as keyof typeof files]);
+      }
+      // The live files stay as they were.
+      for (const [f, text] of Object.entries(files)) expect(readFileSync(join(projectDir(server, P), f), "utf8")).toBe(text);
+      await new Promise((r) => setTimeout(r, 1100)); // distinct timestamps in the file names
+    }
+  }, 240_000);
 });

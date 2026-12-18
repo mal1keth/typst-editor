@@ -116,6 +116,8 @@ struct Inner {
     min_free_bytes: u64,
     max_projects: u64,
     land_within: Duration,
+    /// `RECOVERY_OWNER_MAX_MB` in bytes (D-448.1); 0 = no cap.
+    recovery_cap_bytes: u64,
     data_dir: PathBuf,
     usage: Mutex<HashMap<String, Usage>>,
     slots: Mutex<HashMap<String, Weak<Slot>>>,
@@ -142,6 +144,7 @@ impl Quota {
                 min_free_bytes,
                 max_projects,
                 land_within: LAND_WITHIN,
+                recovery_cap_bytes: 0,
                 data_dir: data_dir.to_path_buf(),
                 usage: Mutex::new(HashMap::new()),
                 slots: Mutex::new(HashMap::new()),
@@ -158,6 +161,36 @@ impl Quota {
             inner.land_within = land_within;
         }
         self
+    }
+
+    /// D-448.1: the bytes of recovery files one owner may keep (`RECOVERY_OWNER_MAX_MB`); 0 = no cap. Call right after `new`.
+    pub fn with_recovery_cap(mut self, bytes: u64) -> Quota {
+        if let Some(inner) = Arc::get_mut(&mut self.inner) {
+            inner.recovery_cap_bytes = bytes;
+        }
+        self
+    }
+
+    /// D-448.1: the per-owner cap on recovery file bytes; 0 = no cap.
+    pub fn recovery_cap_bytes(&self) -> u64 {
+        self.inner.recovery_cap_bytes
+    }
+
+    /// D-448.1: whether the free-disk and inode guard refuses `growth` bytes of file growth (off when
+    /// `MIN_FREE_DISK_MB` is 0 or `growth` is 0). A failed statvfs lets it pass (D-447.6).
+    pub fn disk_guard_refuses(&self, growth: u64) -> bool {
+        if self.inner.min_free_bytes == 0 || growth == 0 {
+            return false;
+        }
+        match free_disk_bytes(&self.inner.data_dir) {
+            Some(free) => {
+                if free < self.inner.min_free_bytes.saturating_add(growth) {
+                    return true;
+                }
+            }
+            None => log_statvfs_failed("free-disk guard"),
+        }
+        free_inodes(&self.inner.data_dir).is_some_and(|n| n < MIN_FREE_INODES)
     }
 
     pub fn disabled() -> Quota {
@@ -317,6 +350,18 @@ impl Drop for Reservation {
     }
 }
 
+/// D-448.4: the statvfs failure ERROR (D-447.6), at most once a minute.
+fn log_statvfs_failed(guard: &str) {
+    static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(|p| p.into_inner());
+    let now = Instant::now();
+    if last.is_some_and(|t| now.saturating_duration_since(t) < Duration::from_secs(60)) {
+        return;
+    }
+    *last = Some(now);
+    tracing::error!("statvfs failed on the data directory; {guard} passes (D-447.6)");
+}
+
 /// Available bytes on the filesystem holding `path` (statvfs f_bavail * f_frsize); None on error.
 pub fn free_disk_bytes(path: &Path) -> Option<u64> {
     let c = CString::new(path.as_os_str().as_bytes()).ok()?;
@@ -339,7 +384,7 @@ pub fn free_inodes(path: &Path) -> Option<u64> {
     let rc = unsafe { libc::statvfs(c.as_ptr(), &mut s) };
     if rc != 0 {
         // D-447.6: fail open (the inode guard passes), logged.
-        tracing::error!("statvfs failed on the data directory; inode guard passes (D-447.6)");
+        log_statvfs_failed("inode guard");
         return None;
     }
     if s.f_files == 0 {
@@ -504,15 +549,7 @@ fn check_locked(
     let file_growth = opts.file_added.min(added).saturating_sub(removed);
     if opts.disk_guard && q.inner.min_free_bytes > 0 && file_growth > 0 {
         // D-447.6: a statvfs failure is logged and the guard passes (fail open); the account quota still applies.
-        match free_disk_bytes(&q.inner.data_dir) {
-            Some(free) => {
-                if free < q.inner.min_free_bytes.saturating_add(file_growth) {
-                    return Ok(Some(Refusal::DiskFull));
-                }
-            }
-            None => tracing::error!("statvfs failed on the data directory; free-disk guard passes (D-447.6)"),
-        }
-        if free_inodes(&q.inner.data_dir).is_some_and(|n| n < MIN_FREE_INODES) {
+        if q.disk_guard_refuses(file_growth) {
             return Ok(Some(Refusal::DiskFull));
         }
     }

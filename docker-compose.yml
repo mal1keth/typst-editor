@@ -34,6 +34,7 @@ services:
       - HISTORY_GUEST_PROJECT_MAX_MB
       - ACCOUNT_MAX_PROJECTS
       - QUOTA_LAND_WITHIN_MS
+      - RECOVERY_OWNER_MAX_MB
 
 volumes:
   app-data:

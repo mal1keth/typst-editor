@@ -175,6 +175,7 @@ see it.
 | `HISTORY_GUEST_PROJECT_MAX_MB` | default 5 (0 = no pruning) | the same for guest-owned projects (D-443.2). |
 | `ACCOUNT_MAX_PROJECTS` | default 200 (0 = off) | projects a registered account may own, templates not counted (D-443.4). |
 | `QUOTA_LAND_WITHIN_MS` | default 30000 (min 100) | ms a passed growing write counts as pending in the account quota (D-446.9). |
+| `RECOVERY_OWNER_MAX_MB` | default 64 (0 = no cap) | MiB of recovery files (`DATA_DIR/recovery`) one account may keep; a final save refused by the quota or failed to write is admitted against it and the free-disk guard first (D-448). |
 
 What users see when a write is refused: an HTTP write over the account quota answers 413 `quota_exceeded` with the message "Storage limit reached: your documents and their edit history can use up to <N> MB. Delete documents you no longer need to free space." (D-444.10); a
 write refused by the free-disk guard answers 507 `disk_full`; creating, copying or importing past the project
