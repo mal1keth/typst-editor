@@ -1,17 +1,31 @@
-pub mod auth_routes;
-pub mod github_routes;
+//! Route groups, one module per Node route file. Each `router()` declares full paths.
+
+pub mod auth;
+pub mod github;
+pub mod github_sync_routes;
+pub mod guest;
 pub mod health;
-pub mod project_routes;
-pub mod share_routes;
+pub mod history;
+pub mod oauth;
+pub mod project_read;
+pub mod projects;
+pub mod share;
+pub mod templates;
 
 use axum::Router;
+
 use crate::state::AppState;
 
-pub fn create_router() -> Router<AppState> {
+pub fn router() -> Router<AppState> {
     Router::new()
-        .nest("/api/auth", auth_routes::router())
-        .nest("/api/projects", project_routes::router())
-        .nest("/api", share_routes::router())
-        .nest("/api/github", github_routes::router())
         .merge(health::router())
+        .merge(auth::router())
+        .merge(oauth::router())
+        .merge(guest::router())
+        .merge(projects::router())
+        .merge(history::router())
+        .merge(share::router())
+        .merge(github::router())
+        .merge(templates::router())
+        .merge(crate::ws::router())
 }

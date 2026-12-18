@@ -31,7 +31,7 @@ startCleanupJob();
 const { injectWebSocket } = createYjsWebSocket(app);
 
 // Register SPA static serving AFTER WebSocket routes so /ws/ paths aren't caught by the catch-all
-setupStaticServing();
+setupStaticServing(process.env.WEB_DIST || "../web/dist");
 
 const port = parseInt(process.env.PORT || "3000");
 

@@ -1,0 +1,8 @@
+{
+  "name": "Newsletter",
+  "category": "personal",
+  "description": "Two-page residents' newsletter with masthead, news, events, spotlight and notices.",
+  "order": 6,
+  "updated": "2026-12",
+  "fonts": ["Libertinus Serif", "Noto Sans"]
+}

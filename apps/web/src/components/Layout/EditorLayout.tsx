@@ -11,6 +11,7 @@ import { HistoryView } from "@/components/History/HistoryView";
 import { Toolbar } from "@/components/Layout/Toolbar";
 import { ResizeHandle } from "@/components/Layout/ResizeHandle";
 import { iconButtonClasses } from "@/components/ui/Button";
+import { cx } from "@/components/ui/cx";
 import { Notice } from "@/components/ui/Notice";
 import { SegmentedControl } from "@/components/ui/SegmentedControl";
 import { useProjectStore } from "@/stores/projectStore";
@@ -128,6 +129,9 @@ export function EditorLayout({
   const [syncLost, setSyncLost] = useState(false);
   // This tab's text when its pre-connect edits could not be merged; null if none.
   const [unmergedTexts, setUnmergedTexts] = useState<string[]>([]);
+  // Set when the tab's text is offered because the server refused it as too
+  // large to merge live (D-120), instead of the pre-connect merge failure.
+  const [tooLargeToMerge, setTooLargeToMerge] = useState(false);
   const handleSyncLost = useCallback(() => setSyncLost(true), []);
   const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const collabRef = useRef<CollabState | null>(null);
@@ -324,6 +328,7 @@ export function EditorLayout({
     if (!activeFilePath) {
       setSyncLost(false);
       setUnmergedTexts([]);
+      setTooLargeToMerge(false);
     }
     // Templates are read once over HTTP; they never open a websocket.
     if (!activeFilePath || !currentProject || templateSlug) return;
@@ -334,6 +339,7 @@ export function EditorLayout({
     setRestoredOverPath(null);
     setSyncLost(false);
     setUnmergedTexts([]);
+    setTooLargeToMerge(false);
 
     if (collabRef.current) {
       // Unsaved edits keep saving in the background.
@@ -382,6 +388,12 @@ export function EditorLayout({
       // server kept that version in History. Say so; the editor already
       // shows this tab's text.
       () => setRestoredOverPath(activeFilePath),
+      // The server refused this tab's large change as too costly to merge
+      // live and the tab stopped reconnecting: offer its text for download.
+      (text) => {
+        setUnmergedTexts((prev) => [...prev, text]);
+        setTooLargeToMerge(true);
+      },
     );
 
     collabRef.current = collab;
@@ -716,7 +728,9 @@ export function EditorLayout({
       )}
       {unmergedTexts.length > 0 && (
         <Notice tone="warning" className={noticeBar}>
-          Some of your edits could not be merged with the shared version, so the shared version was kept.{" "}
+          {tooLargeToMerge
+            ? "This change was too large to merge live. Download your version to keep it, then reload to see the shared document."
+            : "Some of your edits could not be merged with the shared version, so the shared version was kept."}{" "}
           <button
             type="button"
             onClick={() => {
@@ -741,7 +755,10 @@ export function EditorLayout({
           </button>{" "}
           <button
             type="button"
-            onClick={() => setUnmergedTexts([])}
+            onClick={() => {
+              setUnmergedTexts([]);
+              setTooLargeToMerge(false);
+            }}
             className="rounded-control font-medium text-accent underline underline-offset-2"
           >
             Dismiss
@@ -937,7 +954,7 @@ export function EditorLayout({
               order={2}
               defaultSize={editorSize}
               minSize={20}
-              className={hideCode ? "hidden" : undefined}
+              className={cx("p-2", !narrow && "pr-0", hideCode && "hidden")}
             >
               <PanelGroup direction="vertical" autoSaveId="editor-vertical">
                 <Panel id="editor-code" order={1} defaultSize={showCompilerOutput ? 70 : 100} minSize={30}>
@@ -964,14 +981,16 @@ export function EditorLayout({
                 </Panel>
                 {showCompilerOutput && (
                   <>
-                    <ResizeHandle orientation="horizontal" label="Resize compiler output" />
+                    <ResizeHandle orientation="horizontal" label="Resize compiler output" variant="gutter" />
                     <Panel id="compiler-output" order={2} defaultSize={30} minSize={15}>
-                      <CompilerOutputPanel
-                        diagnostics={diagnostics}
-                        currentError={error}
-                        onClear={clearDiagnostics}
-                        onClose={() => setShowCompilerOutput(false)}
-                      />
+                      <div className="h-full overflow-hidden rounded-card border border-hairline bg-surface">
+                        <CompilerOutputPanel
+                          diagnostics={diagnostics}
+                          currentError={error}
+                          onClear={clearDiagnostics}
+                          onClose={() => setShowCompilerOutput(false)}
+                        />
+                      </div>
                     </Panel>
                   </>
                 )}
@@ -981,13 +1000,14 @@ export function EditorLayout({
               orientation="vertical"
               label="Resize code and preview"
               hidden={narrow}
+              variant="gutter"
             />
             <Panel
               id="preview"
               order={3}
               defaultSize={mainSize - editorSize}
               minSize={20}
-              className={hidePreview ? "hidden" : undefined}
+              className={cx("p-2", !narrow && "pl-0", hidePreview && "hidden")}
             >
               <PreviewPanel
                 error={error}
@@ -1000,8 +1020,8 @@ export function EditorLayout({
             </Panel>
           </>
         ) : (
-          <Panel id="editor" order={2} defaultSize={mainSize}>
-            <div className="flex h-full items-center justify-center bg-surface text-[13px] text-subtle">
+          <Panel id="editor" order={2} defaultSize={mainSize} className="p-2">
+            <div className="flex h-full items-center justify-center rounded-card border border-hairline bg-surface text-[13px] text-subtle">
               Select a file to edit
             </div>
           </Panel>

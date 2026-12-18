@@ -18,6 +18,27 @@ const PROTOCOL_VERSION = "2";
 const RECONNECT_MS = 2000;
 const MAX_RECONNECT_MS = 30_000;
 /**
+ * A local update frame of at least this many bytes is "large": if the server
+ * closes with 1013 while one is unacknowledged, it refused the frame as too
+ * costly (D-120).
+ */
+export const LARGE_LOCAL_SEND_BYTES = 256 * 1024;
+/**
+ * Consecutive cost refusals after which the tab stops reconnecting, since
+ * every retry sends the same large change again.
+ */
+export const MAX_COST_REFUSALS = 3;
+/**
+ * The 1013 close reasons that refuse THIS tab's frame as too costly (D-133):
+ * the plain refusal, and the refusal whose frame reset the document. Every
+ * other 1013 (slow down, another writer's reset, server busy, compacted...)
+ * is someone else's doing and never counts.
+ */
+const COST_REFUSAL_REASONS = new Set([
+  "Update too costly to apply; reconnect",
+  "Update too costly to apply; document reset",
+]);
+/**
  * A restore with no answer (`restored`, or a sync if refused) after this long
  * is given up: the socket is closed and reopened, and the restore re-done.
  */
@@ -92,6 +113,7 @@ interface Ui {
   onConnectionChange: (connected: boolean, peerCount: number) => void;
   onPresenceChange?: (users: PresenceUser[]) => void;
   onTooLarge?: (reason: string) => void;
+  onTooLargeToMerge?: (text: string) => void;
   onReplaced?: (content: string) => void;
   onRestoredOver?: () => void;
 }
@@ -287,6 +309,13 @@ export function setupCollaboration(
    * the project's History.
    */
   onRestoredOver?: () => void,
+  /**
+   * The server refused this tab's large local change as too costly
+   * MAX_COST_REFUSALS times in a row (close 1013), so the tab stopped
+   * reconnecting. `text` is the tab's current text, to offer for download.
+   * HTTP autosave stays off (collaborationSaves stays true).
+   */
+  onTooLargeToMerge?: (text: string) => void,
 ): CollabState {
   const key = `${projectId}\n${filePath}\n${shareToken ?? ""}`;
   const newUi: Ui = {
@@ -294,6 +323,7 @@ export function setupCollaboration(
     onConnectionChange,
     onPresenceChange,
     onTooLarge,
+    onTooLargeToMerge,
     onReplaced,
     onRestoredOver,
   };
@@ -316,6 +346,14 @@ export function setupCollaboration(
   let destroyed = false;
   // Closed with 1008 or 1009: never reconnects.
   let stopped = false;
+  // Stopped by repeated cost refusals: HTTP autosave stays off, since a
+  // whole-file save of this tab's text could overwrite others' newer edits.
+  let costStopped = false;
+  // Consecutive closes (1013) with a large local send unacknowledged.
+  let costRefusals = 0;
+  // The seq of the largest-seq large local update sent on the current
+  // socket, 0 if none.
+  let largeSentSeq = 0;
   let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   // Closes since the last healthy state (a sync handled with nothing to
   // restore, or a restore accepted); each one doubles the reconnect delay.
@@ -420,6 +458,7 @@ export function setupCollaboration(
     });
     ws.send(message);
     if (!base) deliveredSeq = Math.max(deliveredSeq, localSeq);
+    if (message.length >= LARGE_LOCAL_SEND_BYTES) largeSentSeq = Math.max(largeSentSeq, localSeq);
     return message.length;
   }
 
@@ -454,6 +493,14 @@ export function setupCollaboration(
     clearTimeout(sendTimer);
     sendTimer = null;
     sendNow();
+  }
+
+  /** The large send, if any, is acknowledged up to `seq`: a healthy outcome. */
+  function largeSendAcked(seq: number) {
+    if (largeSentSeq > 0 && seq >= largeSentSeq) {
+      largeSentSeq = 0;
+      costRefusals = 0;
+    }
   }
 
   function clearRestoreTimer() {
@@ -495,7 +542,7 @@ export function setupCollaboration(
         syncListeners.delete(listener);
       };
     },
-    saves: () => hasSynced && !stopped && !destroyed,
+    saves: () => hasSynced && (!stopped || costStopped) && !destroyed,
     unsaved: () =>
       hasSynced &&
       canWrite &&
@@ -523,6 +570,7 @@ export function setupCollaboration(
       ui.onConnectionChange = () => {};
       ui.onPresenceChange = undefined;
       ui.onTooLarge = undefined;
+      ui.onTooLargeToMerge = undefined;
       ui.onReplaced = undefined;
       ui.onRestoredOver = undefined;
     },
@@ -626,6 +674,7 @@ export function setupCollaboration(
     if (destroyed) return;
     const ws = new WebSocket(wsUrl);
     state.ws = ws;
+    largeSentSeq = 0;
     perf?.mark("tp:ws-connect", { path: filePath });
     // From this socket's creation to its first sync (ended in onmessage).
     let firstSyncSpan = perf?.begin("tp:yjs-first-sync");
@@ -724,6 +773,8 @@ export function setupCollaboration(
             restoreSeq = localSeq;
           } else {
             closesInARow = 0;
+            // Healthy sync with nothing to send.
+            if (localSeq <= confirmedSeq) costRefusals = 0;
           }
           if ((restore || localSeq > confirmedSeq) && ws.readyState === WebSocket.OPEN) {
             if (sendTimer) {
@@ -787,6 +838,7 @@ export function setupCollaboration(
           clearRestoreTimer();
           restorePending = false;
           deliveredSeq = Math.max(deliveredSeq, restoreSeq);
+          largeSendAcked(restoreSeq);
           refusals = 0;
           closesInARow = 0;
           for (const update of heldUpdates.splice(0)) {
@@ -808,6 +860,7 @@ export function setupCollaboration(
             if (typeof msg.seq === "number") {
               confirmedSeq = Math.max(confirmedSeq, msg.seq);
               perf?.mark("tp:yjs-saved", { seq: msg.seq, localSeq });
+              largeSendAcked(msg.seq);
             }
             // While a restore awaits its answer this tab holds its own
             // text, not what was written.
@@ -829,6 +882,13 @@ export function setupCollaboration(
 
     ws.onclose = (event) => {
       deliveredSeq = confirmedSeq;
+      // A 1013 refusing this tab's own frame as too costly, with a large
+      // local send unacknowledged (D-120, D-133).
+      const costRefusal =
+        event.code === 1013 &&
+        COST_REFUSAL_REASONS.has(event.reason) &&
+        largeSentSeq > confirmedSeq;
+      largeSentSeq = 0;
       if (destroyed) return;
       clearRestoreTimer();
       state.connected = false;
@@ -852,6 +912,17 @@ export function setupCollaboration(
         settleSaveWaiters();
         ui.onTooLarge?.(event.reason);
         return;
+      }
+
+      if (costRefusal) {
+        costRefusals++;
+        if (costRefusals >= MAX_COST_REFUSALS) {
+          stopped = true;
+          costStopped = true;
+          settleSaveWaiters();
+          ui.onTooLargeToMerge?.(state.ytext.toString());
+          return;
+        }
       }
 
       // Any other close reconnects: a drop, a restart, 1011 (a failed

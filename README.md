@@ -56,6 +56,10 @@ The image includes the Typst CLI (pinned to 0.14.2, the version inside the brows
 
 The web app links a pinned, attested Typst compiler build from `wasm/dist/`. After cloning, run `bash wasm/typst-ts-compiler/fetch.sh` once (it verifies and unpacks the pinned release); `bash wasm/typst-ts-compiler/build.sh` builds it from source instead. CI and the Docker image always fetch.
 
+### Production-build browser check
+
+`scripts/prod-browser-check.mjs` loads a template page and a guest project in headless Chrome and checks that the preview canvas appears, "Download PDF" is enabled and nothing is logged as an error (cold and warm). Build with `pnpm --filter @typst-editor/web build`, start the server from `apps/server` with `NODE_ENV=production`, a temporary `DATA_DIR`, a random `JWT_SECRET` and a `PORT`, then run `node scripts/prod-browser-check.mjs main=http://localhost:<port>`. It needs Google Chrome or Chromium (`--chrome <path>` or `CHROME_PATH`); `--background` also reports the background-tab case.
+
 ### Behind a proxy
 
 The per-IP rate limits (sign-in, registration, password changes, new guests) key on the `X-Real-IP` header when it is present, so the proxy in front of the server must overwrite it with the client's address. Otherwise a client can send its own `X-Real-IP` on every request and create unlimited guests. With Caddy:

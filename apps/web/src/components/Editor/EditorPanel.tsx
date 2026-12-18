@@ -1,10 +1,12 @@
 import { useRef, useEffect, useState, useCallback, memo, type RefObject } from "react";
 import { Compartment, EditorState, Prec } from "@codemirror/state";
 import { ySyncAnnotation } from "y-codemirror.next";
-import { EditorView } from "@codemirror/view";
+import { EditorView, keymap } from "@codemirror/view";
 import { bindAnnotation, bindEditor, isLocalUpdate, notePresyncSave, type EditorBinding } from "@/lib/collaboration/editor-binding";
 import { textSource, type CollabState } from "@/lib/collaboration/yjs-setup";
 import { editorExtensions } from "./editorExtensions";
+import { FormatBar } from "./FormatBar";
+import { formatKeymap } from "./formatKeymap";
 import { jumpHighlight } from "./jumpHighlight";
 import { jumpAnnotation } from "@/lib/jump";
 import type { JumpReplacement } from "./jumpReplacement";
@@ -104,6 +106,8 @@ export const EditorPanel = memo(function EditorPanel({ initialContent, onChange,
     const state = EditorState.create({
       doc: initialContent,
       extensions: [
+        // Format shortcuts (Mod-b/i/u, Mod-Alt-0..3) win over the default keymap.
+        ...(readOnly ? [] : [Prec.high(keymap.of(formatKeymap))]),
         editorExtensions({
           readOnly,
           onUpdate: (u) => {
@@ -125,6 +129,8 @@ export const EditorPanel = memo(function EditorPanel({ initialContent, onChange,
         }),
         jumpHighlight(),
         lockCompartment.of(lockExtensions(lockedRef.current, notifyLocked, notifyLockedSync)),
+        // Round the editor's corners to sit inside the card border.
+        EditorView.theme({ "&": { borderRadius: "calc(var(--radius-card) - 1px)" } }),
       ],
     });
 
@@ -199,5 +205,13 @@ export const EditorPanel = memo(function EditorPanel({ initialContent, onChange,
     onJumpAppliedRef.current?.(jumpTo.seq);
   }, [jumpTo, collabExpected, relay]);
 
-  return <div ref={containerRef} className="h-full w-full bg-surface" />;
+  return (
+    <div className="flex h-full w-full flex-col gap-2">
+      {!readOnly && <FormatBar getView={() => viewRef.current} />}
+      <div
+        ref={containerRef}
+        className="min-h-0 flex-1 overflow-hidden rounded-card border border-hairline bg-surface"
+      />
+    </div>
+  );
 });
