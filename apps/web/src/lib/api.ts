@@ -95,10 +95,10 @@ export const api = {
       request<{ path: string; content: string }>(
         `/projects/${projectId}/files/${encodeFilePath(path)}`
       ),
-    put: (projectId: string, path: string, content: string) =>
+    put: (projectId: string, path: string, content: string, baseHash?: string) =>
       request<{ ok: boolean }>(`/projects/${projectId}/files/${encodeFilePath(path)}`, {
         method: "PUT",
-        body: JSON.stringify({ content }),
+        body: JSON.stringify(baseHash === undefined ? { content } : { content, baseHash }),
       }),
     create: (
       projectId: string,

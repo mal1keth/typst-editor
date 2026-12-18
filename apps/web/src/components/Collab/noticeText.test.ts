@@ -100,3 +100,15 @@ describe("noticeTone", () => {
     }
   });
 });
+
+describe("httpStale (D-321)", () => {
+  const BASE =
+    "This file changed elsewhere while this tab could not reach the live document, so your edits were not saved.";
+  it("words the message with and without text", () => {
+    expect(noticeMessage(make({ kind: "httpStale" }))).toBe(BASE);
+    expect(noticeMessage(make({ kind: "httpStale", text: "x" }))).toBe(BASE + KEEP_EDITS);
+  });
+  it("is danger", () => {
+    expect(noticeTone(make({ kind: "httpStale" }))).toBe("danger");
+  });
+});

@@ -793,4 +793,286 @@ mod r3_save;
 mod r3_frames;
 // SWARM-PATCH(R4-H1): registers the leaf's new test module.
 mod r4_h1;
+
+// ── Outside writes (D-300) ──
+
+async fn reload(tx: &mpsc::UnboundedSender<DocCmd>) {
+    let (reply, r) = oneshot::channel();
+    tx.send(DocCmd::Reload { reply }).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), r).await.expect("reload answered").unwrap();
+}
+
+fn apply(d: &Doc, v: &Value) {
+    d.transact_mut().apply_update(Update::decode_v1(&data(v)).unwrap()).unwrap();
+}
+
+/// The next `saved` whose seq is `seq` (earlier acks are skipped).
+async fn saved_seq(s: &mut Sock, seq: u32) -> Value {
+    loop {
+        let v = s.next_of("saved").await.unwrap();
+        if v["seq"] == seq {
+            return v;
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reload_sends_the_disk_text_to_every_socket_and_leaves_the_document_clean() {
+    let w = world();
+    let tx = spawn_doc(&w, 1, 50, 60_000, "");
+    let mut a = attach(&tx, 1, Some("u"), Permission::Write).await;
+    let mut b = attach(&tx, 2, Some("v"), Permission::Write).await;
+    let (da, ta) = client(&a.next_of("sync").await.unwrap(), 31);
+    let (db, tb) = client(&b.next_of("sync").await.unwrap(), 32);
+    ta.insert(&mut da.transact_mut(), 0, "A");
+    send(&tx, &a, frame(&whole(&da), Some(1), None, None));
+    apply(&db, &b.next_of("update").await.unwrap());
+    saved_seq(&mut a, 1).await;
+    assert_eq!(disk(&w).as_deref(), Some("AHello"));
+    let new = "A brand 😀 new text";
+    w.st.storage.write_file("p", "main.typ", new.as_bytes()).unwrap();
+    reload(&tx).await;
+    apply(&da, &a.next_of("update").await.unwrap());
+    apply(&db, &b.next_of("update").await.unwrap());
+    assert_eq!(text(&da, &ta), new);
+    assert_eq!(text(&db, &tb), new);
+    assert_eq!(a.next_of("saved").await.unwrap()["diskHash"], text_hash(new));
+    assert_eq!(b.next_of("saved").await.unwrap()["diskHash"], text_hash(new));
+    assert_eq!(live_text(&tx).await, None);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(disk(&w).as_deref(), Some(new));
+    shutdown(&tx).await;
+    assert_eq!(disk(&w).as_deref(), Some(new));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reload_drops_the_dirty_text_so_a_flush_writes_nothing_stale() {
+    let w = world();
+    let tx = spawn_doc(&w, 1, 60_000, 60_000, "");
+    let mut a = attach(&tx, 1, Some("u"), Permission::Write).await;
+    let (da, ta) = client(&a.next_of("sync").await.unwrap(), 33);
+    ta.insert(&mut da.transact_mut(), 0, "DIRTY ");
+    send(&tx, &a, frame(&whole(&da), Some(1), None, None));
+    assert_eq!(live_text(&tx).await.as_deref(), Some("DIRTY Hello"));
+    w.st.storage.write_file("p", "main.typ", b"outside").unwrap();
+    reload(&tx).await;
+    apply(&da, &a.next_of("update").await.unwrap());
+    assert_eq!(text(&da, &ta), "outside");
+    let (reply, r) = oneshot::channel();
+    tx.send(DocCmd::Flush { held: None, reply }).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), r).await.expect("flush answered").unwrap();
+    assert_eq!(disk(&w).as_deref(), Some("outside"));
+    shutdown(&tx).await;
+    assert_eq!(disk(&w).as_deref(), Some("outside"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reload_of_a_crlf_file_serves_lf_and_saves_crlf() {
+    let w = world();
+    let tx = spawn_doc(&w, 1, 50, 60_000, "");
+    let mut a = attach(&tx, 1, Some("u"), Permission::Write).await;
+    let (da, ta) = client(&a.next_of("sync").await.unwrap(), 34);
+    w.st.storage.write_file("p", "main.typ", b"a\r\nb\r\n").unwrap();
+    reload(&tx).await;
+    apply(&da, &a.next_of("update").await.unwrap());
+    assert_eq!(text(&da, &ta), "a\nb\n");
+    ta.insert(&mut da.transact_mut(), 0, "X");
+    send(&tx, &a, frame(&whole(&da), Some(1), None, None));
+    saved_seq(&mut a, 1).await;
+    assert_eq!(disk(&w).as_deref(), Some("Xa\r\nb\r\n"));
+    shutdown(&tx).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reload_of_a_deleted_file_discards_an_edited_document() {
+    let w = world();
+    let tx = spawn_doc(&w, 4, 60_000, 60_000, "");
+    let mut a = attach(&tx, 1, Some("u"), Permission::Write).await;
+    let (da, ta) = client(&a.next_of("sync").await.unwrap(), 35);
+    ta.insert(&mut da.transact_mut(), 0, "E");
+    send(&tx, &a, frame(&whole(&da), Some(1), None, None));
+    assert_eq!(live_text(&tx).await.as_deref(), Some("EHello"));
+    w.st.storage.delete("p", "main.typ").unwrap();
+    reload(&tx).await;
+    assert_eq!(a.next_of("never").await, Err((1008, proto::FILE_DELETED.to_owned())));
+    assert_eq!(*w.reg.released.lock().unwrap(), vec![("p:main.typ".to_owned(), 4)]);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(disk(&w), None);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reload_of_a_still_missing_path_changes_nothing() {
+    let w = world();
+    w.st.storage.delete("p", "main.typ").unwrap();
+    let tx = spawn_doc(&w, 1, 60_000, 60_000, "");
+    let mut a = attach(&tx, 1, Some("u"), Permission::Write).await;
+    a.next_of("sync").await.unwrap();
+    reload(&tx).await;
+    assert!(a.quiet(150).await.is_none(), "no message, no close");
+    assert!(w.reg.released.lock().unwrap().is_empty());
+    assert_eq!(disk(&w), None);
+    shutdown(&tx).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reload_cancels_a_save_waiting_for_the_guard() {
+    let w = world();
+    let tx = spawn_doc(&w, 1, 50, 60_000, "");
+    let mut a = attach(&tx, 1, Some("u"), Permission::Write).await;
+    let (da, ta) = client(&a.next_of("sync").await.unwrap(), 36);
+    // The caller holds the guard: the debounced save starts and waits for it.
+    let guard = w.st.project_locks.lock("p").await;
+    ta.insert(&mut da.transact_mut(), 0, "STALE ");
+    send(&tx, &a, frame(&whole(&da), Some(1), None, None));
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    w.st.storage.write_file("p", "main.typ", b"fresh").unwrap();
+    reload(&tx).await;
+    drop(guard);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(disk(&w).as_deref(), Some("fresh"));
+    apply(&da, &a.next_of("update").await.unwrap());
+    assert_eq!(text(&da, &ta), "fresh");
+    shutdown(&tx).await;
+    assert_eq!(disk(&w).as_deref(), Some("fresh"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reload_keeps_the_replaced_unsaved_text_in_history() {
+    // D-315.3: a dirty document, the disk rewritten, then Reload.
+    let w = world();
+    let tx = spawn_doc(&w, 1, 60_000, 60_000, "");
+    let mut a = attach(&tx, 1, Some("u"), Permission::Write).await;
+    let (da, ta) = client(&a.next_of("sync").await.unwrap(), 37);
+    ta.insert(&mut da.transact_mut(), 0, "MINE ");
+    send(&tx, &a, frame(&whole(&da), Some(1), None, None));
+    assert_eq!(live_text(&tx).await.as_deref(), Some("MINE Hello"));
+    w.st.storage.write_file("p", "main.typ", b"outside").unwrap();
+    reload(&tx).await;
+    assert_eq!(live_text(&tx).await, None, "the document is clean");
+    let mut rows: Vec<(Option<String>, String)> = Vec::new();
+    for _ in 0..100 {
+        rows = w
+            .st
+            .db
+            .call(|c| {
+                let mut s = c.prepare(
+                    "SELECT h.user_id, f.unified_diff FROM edit_history h JOIN edit_history_files f ON f.history_id = h.id",
+                )?;
+                let r = s.query_map([], |r| Ok((r.get(0)?, r.get::<_, Option<String>>(1)?.unwrap_or_default())))?;
+                Ok(r.collect::<Result<Vec<_>, _>>()?)
+            })
+            .await
+            .unwrap();
+        if !rows.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].0.as_deref(), Some("u"));
+    assert!(rows[0].1.contains("MINE"), "diff holds the client's edit: {}", rows[0].1);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(disk(&w).as_deref(), Some("outside"));
+    shutdown(&tx).await;
+    assert_eq!(disk(&w).as_deref(), Some("outside"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reload_of_a_path_that_became_a_directory_discards_the_document() {
+    // D-315.2: read_text fails (not a file): discard like a missing file.
+    let w = world();
+    let tx = spawn_doc(&w, 5, 60_000, 60_000, "");
+    let mut a = attach(&tx, 1, Some("u"), Permission::Write).await;
+    let (da, ta) = client(&a.next_of("sync").await.unwrap(), 38);
+    ta.insert(&mut da.transact_mut(), 0, "E");
+    send(&tx, &a, frame(&whole(&da), Some(1), None, None));
+    assert_eq!(live_text(&tx).await.as_deref(), Some("EHello"));
+    w.st.storage.delete("p", "main.typ").unwrap();
+    w.st.storage.create_dir("p", "main.typ").unwrap();
+    reload(&tx).await;
+    assert_eq!(a.next_of("never").await, Err((1008, proto::FILE_DELETED.to_owned())));
+    assert_eq!(*w.reg.released.lock().unwrap(), vec![("p:main.typ".to_owned(), 5)]);
+}
+
+// ── Failed outside writes (D-319) ──
+
+/// Rewrite under `guard`, answered once the text is on disk.
+async fn rewrite(tx: &mpsc::UnboundedSender<DocCmd>, guard: &Arc<tokio::sync::OwnedMutexGuard<()>>) {
+    let (reply, r) = oneshot::channel();
+    tx.send(DocCmd::Rewrite { held: Arc::downgrade(guard), reply }).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), r).await.expect("rewrite answered").unwrap();
+}
+
+/// Reads what the socket was sent until it is quiet; panics on a close.
+async fn assert_open(s: &mut Sock) {
+    while let Some(o) = s.quiet(150).await {
+        if let Out::Close(c, r) = o {
+            panic!("socket closed {c} {r}");
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rewrite_writes_a_clean_documents_text_back_under_the_held_guard() {
+    let w = world();
+    let tx = spawn_doc(&w, 1, 50, 60_000, "");
+    let mut a = attach(&tx, 1, Some("u"), Permission::Write).await;
+    let (da, ta) = client(&a.next_of("sync").await.unwrap(), 41);
+    ta.insert(&mut da.transact_mut(), 0, "A");
+    send(&tx, &a, frame(&whole(&da), Some(1), None, None));
+    saved_seq(&mut a, 1).await;
+    assert_eq!(live_text(&tx).await, None, "clean and synced");
+    // A failed import removed the file.
+    w.st.storage.delete("p", "main.typ").unwrap();
+    let guard = Arc::new(w.st.project_locks.lock("p").await);
+    rewrite(&tx, &guard).await;
+    assert_eq!(disk(&w).as_deref(), Some("AHello"), "on disk when the reply arrives");
+    assert_open(&mut a).await;
+    assert!(w.reg.released.lock().unwrap().is_empty());
+    assert_eq!(Arc::strong_count(&guard), 1, "the test still holds the guard alone");
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), w.st.project_locks.lock("p")).await.is_err(),
+        "the guard is still held"
+    );
+    drop(guard);
+    shutdown(&tx).await;
+    assert_eq!(disk(&w).as_deref(), Some("AHello"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rewrite_of_an_unedited_missing_path_writes_nothing() {
+    let w = world();
+    w.st.storage.delete("p", "main.typ").unwrap();
+    let tx = spawn_doc(&w, 1, 60_000, 60_000, "");
+    let mut a = attach(&tx, 1, Some("u"), Permission::Write).await;
+    a.next_of("sync").await.unwrap();
+    let guard = Arc::new(w.st.project_locks.lock("p").await);
+    rewrite(&tx, &guard).await;
+    assert!(a.quiet(150).await.is_none(), "no message, no close");
+    assert_eq!(disk(&w), None);
+    drop(guard);
+    shutdown(&tx).await;
+    assert_eq!(disk(&w), None);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rewrite_of_a_dirty_document_writes_its_live_text() {
+    let w = world();
+    let tx = spawn_doc(&w, 1, 60_000, 60_000, "");
+    let mut a = attach(&tx, 1, Some("u"), Permission::Write).await;
+    let (da, ta) = client(&a.next_of("sync").await.unwrap(), 42);
+    ta.insert(&mut da.transact_mut(), 0, "UNSAVED ");
+    send(&tx, &a, frame(&whole(&da), Some(1), None, None));
+    assert_eq!(live_text(&tx).await.as_deref(), Some("UNSAVED Hello"));
+    // A failed import half-rewrote the file.
+    w.st.storage.write_file("p", "main.typ", b"half pulled").unwrap();
+    let guard = Arc::new(w.st.project_locks.lock("p").await);
+    rewrite(&tx, &guard).await;
+    assert_eq!(disk(&w).as_deref(), Some("UNSAVED Hello"));
+    assert_open(&mut a).await;
+    assert_eq!(Arc::strong_count(&guard), 1);
+    drop(guard);
+    shutdown(&tx).await;
+    assert_eq!(disk(&w).as_deref(), Some("UNSAVED Hello"));
+}
 mod r5_recovery;

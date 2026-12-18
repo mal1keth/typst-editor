@@ -17,11 +17,12 @@ use crate::error::AppError;
 use crate::guests::{guest_at_project_limit, GUEST_PROJECT_LIMIT, guest_limit_error, guest_write_limit_error};
 use crate::history::{record_edit, DiffType, EditSource, FileChange, RecordEdit};
 use crate::http::json::{field, js_trim, opt_str, truthy, JsonBody};
-use crate::line_endings::{apply_eol, detect_eol};
+use crate::line_endings::{apply_eol, detect_eol, normalize_eol};
 use crate::routes::project_read::{all_files_body, file_response, project_with_files};
 use crate::security::content_disposition::content_disposition;
 use crate::security::paths::{decode_path_tail, resolve_project_path};
 use crate::state::AppState;
+use crate::ws::persist::text_hash;
 use crate::time::now_iso;
 
 /// Name as a Typst string literal: `\` and `"` escaped, other control characters written as
@@ -454,10 +455,23 @@ async fn put_file(
     let s = require_auth(&state, &headers).await?;
     require_project_access(&state, &s, &id, Permission::Write).await?;
     let file_path = file_path_from(&uri, &id, "files")?;
-    let _guard = state.project_locks.lock(&id).await;
+    // D-301: one guard for the flush, the write and the reload (shared with the flush, D-095).
+    let guard = std::sync::Arc::new(state.project_locks.lock(&id).await);
+    // Unsaved edits reach the disk and history first, so the disk copy below is current.
+    state.collab.flush_locked(&guard, &id, Some(&file_path)).await;
     let content = field(&body, "content")?;
     let (st, i, p) = (state.storage.clone(), id.clone(), file_path.clone());
     let disk = blocking(move || st.read_text(&i, &p)).await?;
+    // D-320.3: a conditional save; an absent or non-string baseHash is unconditional.
+    if let Some(Value::String(base)) = field(&body, "baseHash")? {
+        if text_hash(&normalize_eol(disk.as_deref().unwrap_or(""))) != *base {
+            return Err(AppError::json_code(
+                StatusCode::CONFLICT,
+                "This file changed since this tab loaded it",
+                "stale",
+            ));
+        }
+    }
     // N9 (D-903, D-909): a string body keeps the line endings of the file it replaces, i.e. the
     // disk copy's style (the live text below is always "\n").
     let eol = detect_eol(disk.as_deref().unwrap_or(""));
@@ -472,11 +486,8 @@ async fn put_file(
             return Err(e);
         }
     }
-    // The open document's text if it is dirty (§2.6), else the disk copy.
-    let old = match state.collab.live_text(&id, &file_path).await {
-        Some(text) => Some(text),
-        None => disk,
-    };
+    // The disk copy, read after the flush (D-301): it holds the open document's text.
+    let old = disk;
     let Some(Value::String(content)) = content else {
         return Err(AppError::internal("TypeError: content is not a string"));
     };
@@ -484,6 +495,8 @@ async fn put_file(
     let (st, i, p, c) = (state.storage.clone(), id.clone(), file_path.clone(), content.clone());
     blocking(move || st.write_file(&i, &p, c.as_bytes())).await?;
     state.thumbnails.notify_project_changed(&id);
+    // D-300: the open documents of the file take the written text.
+    state.collab.reload_locked(&guard, &id, Some(&file_path)).await;
 
     if old.as_deref() != Some(content.as_str()) {
         let diff_type = if old.is_some() { DiffType::Modify } else { DiffType::Create };
@@ -536,7 +549,10 @@ async fn create_file(
         Some(p) if !p.is_empty() => p.to_owned(),
         _ => return Err(bad("Path is required")),
     };
-    let _guard = state.project_locks.lock(&id).await;
+    // D-301: the reload below runs under this guard.
+    let guard = std::sync::Arc::new(state.project_locks.lock(&id).await);
+    // D-315.1: a dirty open document reaches the disk and history before the create writes.
+    state.collab.flush_locked(&guard, &id, Some(&file_path)).await;
     let is_dir = truthy(field(&body, "isDirectory")?);
     let content_field = field(&body, "content")?;
     let size = if truthy(content_field) { content_or_empty(content_field)?.len() as i64 } else { 0 };
@@ -555,6 +571,8 @@ async fn create_file(
         let (st, i, p, c) = (state.storage.clone(), id.clone(), file_path.clone(), content.clone());
         blocking(move || st.write_file(&i, &p, c.as_bytes())).await?;
         state.thumbnails.notify_project_changed(&id);
+        // D-300: a document open on the missing path takes the created content.
+        state.collab.reload_locked(&guard, &id, Some(&file_path)).await;
         let change = FileChange {
             path: file_path.clone(),
             diff_type: DiffType::Create,

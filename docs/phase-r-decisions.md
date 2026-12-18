@@ -1411,6 +1411,102 @@ runs with budget capacities that measured frame time cannot exhaust, so only the
 decides (on a loaded runner the link's budget refused first). The budget refill row of `budget.test.ts`: see its
 entry below when present.
 
+# File handling (D-300 on)
+
+## D-300 to D-303, D-315: Outside writes reach the live document (Stage A of the file-handling work)
+Reconnect follow-up 3 and audit C7, decided 2026-12-18. Before this, put_file, create_file and the GitHub pull and
+auto-pull wrote only the disk; an open document (held 60 s, or by any tab) kept the old text, and its next save wrote it
+back.
+
+## D-300: One entry point, `Collab::reload_locked`
+`Collab::reload_locked(&guard, project_id, path)` (path = a file, a folder, or the whole project) sends the new
+`DocCmd::Reload` to every open document there and waits for each answer. The caller holds the project guard and has
+finished writing. The actor (ws/doc/reload.rs) re-reads its file:
+- Missing: the document is discarded as a delete discards it (1008 "This file was deleted"), unless it was opened on a
+  missing path and never edited.
+- Present: the differing middle (common prefix and suffix in chars, offsets in UTF-16 units) is replaced in one
+  transaction on main and sent to every socket as an incremental update. The lineage does not change, so open tabs
+  apply it as a remote edit. The known deletes and the mirror follow, the line-ending style becomes the disk's, and the
+  document is clean against the disk: a save still waiting for the guard is cancelled, the save timer is cleared, the
+  disk hash, the previous content and the epoch are updated, and every socket gets `saved` as after a completed save.
+
+## D-301: Flush, write, reload under one guard
+put_file, create_file (files), the GitHub pull and auto-pull hold the project guard as an `Arc`. They call
+`flush_locked` for the path first, so unsaved edits reach the disk and history through the normal save. Then they write,
+then call `reload_locked`. put_file's history "old" is the disk copy read after the flush. The pulls reload even when the
+import failed half-way, then return its error. A client edit that lands between the flush and the reload is replaced:
+the outside write wins.
+
+## D-302: The web client does not save over HTTP while a collaboration may write the file
+`collaborationOwnsFile(state)` (yjs-setup.ts) is true from a collaboration's creation until it stops for good (1008 or
+1009) or is destroyed. A tab stopped by cost refusals still owns its file. EditorLayout's three HTTP save sites (the
+debounced autosave, flushSave and the push's pre-save) use it instead of `collaborationSaves`. With D-300, a pre-sync PUT
+of text loaded before co-writers' edits would erase those edits live. Typing before the first sync is rebased onto the
+server's text at the sync. A `beforeunload` guard warns when the active file's collaboration has not synced and the
+editor's text differs from the text it opened with.
+
+## D-303: Parity rows for Rust-only behaviour
+New behaviour gets rows that run on Rust and skip on Node (`describe.skipIf(TARGET === "node")`). A changed Rust-only row
+is edited in place with a title that states the new behaviour. Rows here: tests/parity/test/ws/outside-writes.test.ts.
+The live-text PUT row now asserts that the open document takes the PUT text.
+
+## D-315: Review fixes (cold read)
+create_file also flushes the path before writing. A read error in the reload discards the document as a missing file
+does, since keeping its text would let a later save write it back. Edits that no completed save recorded (the flush to
+reload race, or a save cancelled by the reload) are recorded as one history entry before the reset, as a restore records
+its unsaved part. So the outside write wins, and the replaced text stays in History. Known limit: the reload's
+transaction does not meet the growth ceilings that client frames meet; a large replacement is compacted by the existing
+quiet-moment path.
+
+## D-319: A failed pull rewrites the open documents; only a successful one reloads
+Supersedes D-301's rule that the pulls reload "even when the import failed half-way". It was a Critical from the cloud
+review of the Stage A pull request. `full_import` deletes the project folder before it writes, so after a failed pull
+the reload discarded open documents whose files had not been written back: the tab closed with 1008 "This file was
+deleted", and a new tab saw "". On main, the live text survived and the next save wrote it back.
+
+The pulls now reload only when the import succeeded. When it failed, the new `Collab::rewrite_locked(&guard, project,
+path)` sends `DocCmd::Rewrite { held, reply }` to every open document. Unless the document was opened on a missing path
+and never edited, it marks itself dirty and saves exactly as `Flush` does under the caller's guard, and it answers once
+the text is on disk. The error then propagates as before.
+
+So a failed pull never changes what open tabs show, and their files are on disk with that text, unsaved edits included.
+Files no tab holds stay as the failed import left them, as on main. Importing into a temporary folder and swapping it
+in on success, planned in the GitHub work, covers those.
+
+## D-320: A tab that never syncs saves over HTTP again, conditionally
+Amends D-302 (Important, same review). D-302's `owns()` was true from creation, so a tab whose socket never synced kept
+its edits only in the browser. Examples: a per-IP cap behind a NAT, "Too many open documents", "Server busy".
+
+1. A collaboration now owns its file before its first sync only for `PRESYNC_OWN_MS` (10 s) after it is set up. Once
+   synced, it owns the file across transient drops, as before.
+2. Every HTTP save of a text file sends `baseHash`, the hash of the text the tab's HTTP saves build on. That base is the
+   text the file was opened with, then each text an HTTP save wrote. The hash is the server's `text_hash`: SHA-1 of the
+   UTF-8 bytes, base64url without padding. apps/web/src/lib/textHash.ts uses `crypto.subtle` when it exists and a pure-JS
+   SHA-1 otherwise. HTTP saves run one at a time, so each builds on the previous one.
+3. put_file compares `baseHash` with the hash of the disk text after the flush, line endings normalised. A mismatch
+   answers 409 `{"error":"This file changed since this tab loaded it","code":"stale"}` and writes nothing. An absent or
+   non-string `baseHash` keeps the PUT unconditional (Node ignores the field).
+4. On "stale", the tab stops HTTP-saving that file until it is opened again. It shows the "too large to merge live"
+   notice, reworded, with its "Download your version" button.
+5. A debounced save skipped because the collaboration owned the file but had not synced is re-armed, so edits made
+   during the grace are saved once it ends.
+
+No edit stays only in the browser for more than about 10 s, and an HTTP save never replaces text it did not start from.
+Parity: tests/parity/test/projects/put-base-hash.test.ts. tests/parity/test/ws/outside-writes.test.ts covers the failed
+pulls.
+
+## D-321: The HTTP base follows the collaboration's saves; a stale refusal is a lasting notice
+Amends D-320. The cloud re-check of the Stage A pull request found two gaps.
+- **A false "stale" after a 1009 stop.** The base moved only on open and on an HTTP save. A tab whose collaboration saved
+  edits and was then stopped (1009 after a large paste) sent the hash of the text it opened with, and got a 409.
+  `collaborationDiskHash(state)` now gives the server's disk hash that the collaboration last learned, from its sync or a
+  `saved` ack, and when. The HTTP save sends that hash when it is newer than the tab's own base text
+  (`chooseBaseHash` in apps/web/src/lib/httpBase.ts).
+- **A refusal of a switched-away file showed nothing.** Opening another file cleared the notice. A refusal now posts a
+  collaboration notice of kind "httpStale" into D-201's store (`noteStale`). It names the file and holds the text, and
+  later skipped saves of that file update the text. It stays until dismissed, shows whichever file is open, and keeps
+  D-201's unload guard on until its text is downloaded.
+
 ## D-402: Collaborators can be listed and removed (Rust only)
 Decision: two routes in `rust-server/src/routes/share.rs`, both `require_auth` + `forbid_guest`:
 1. `GET /api/projects/{projectId}/collaborators` needs Admin or Owner on the project. It answers 200 with an array,

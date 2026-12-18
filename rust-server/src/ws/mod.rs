@@ -851,6 +851,29 @@ impl Collab {
         Collab::ask_all(txs, |reply| DocCmd::Flush { held: Some(held.clone()), reply }).await;
     }
 
+    /// D-300: the open documents of `path` (a file, or everything under `path + "/"`; the whole
+    /// project when `None`) take the disk's text now. The caller holds the project guard, flushed
+    /// the same path with `flush_locked` before writing, and has finished writing. Canonical path
+    /// first (D-073).
+    pub async fn reload_locked(&self, guard: &Arc<OwnedMutexGuard<()>>, project_id: &str, path: Option<&str>) {
+        // Only proves the caller holds the guard.
+        let _ = guard;
+        let path = path.map(canonical_path);
+        let txs = self.matching(Some(project_id), path.as_deref(), false);
+        Collab::ask_all(txs, |reply| DocCmd::Reload { reply }).await;
+    }
+
+    /// D-319: every open document of `path` (file, folder, whole project when `None`) writes its
+    /// live text to the disk now, under the caller's guard, and the call waits for those saves. A
+    /// document opened on a missing path and never edited writes nothing. For a caller whose disk
+    /// change failed half-way. Canonical path first (D-073).
+    pub async fn rewrite_locked(&self, guard: &Arc<OwnedMutexGuard<()>>, project_id: &str, path: Option<&str>) {
+        let path = path.map(canonical_path);
+        let txs = self.matching(Some(project_id), path.as_deref(), false);
+        let held = Arc::downgrade(guard);
+        Collab::ask_all(txs, |reply| DocCmd::Rewrite { held: held.clone(), reply }).await;
+    }
+
     /// The document's text if it is open and dirty, else `None` (read the disk) (§2.6).
     /// The path is made canonical first (D-073), which also serves the HTTP callers.
     pub async fn live_text(&self, project_id: &str, file_path: &str) -> Option<String> {
