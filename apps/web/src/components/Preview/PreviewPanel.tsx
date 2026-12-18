@@ -11,6 +11,7 @@ import {
   canvasSize,
   containsWindow,
   desiredScale,
+  deviceLimits,
   displayScale,
   keepPages,
   mainPage,
@@ -51,6 +52,17 @@ const SHARP_MODE = (() => {
     return sharpPagesMode(localStorage.getItem("typst-sharp-pages"));
   } catch {
     return sharpPagesMode(null);
+  }
+})();
+
+// navigator.deviceMemory (Chromium only), read once on load: low-memory devices
+// keep fewer pages and cap the sharp scale. Unknown means the defaults.
+const DEVICE = (() => {
+  try {
+    if (typeof navigator === "undefined") return deviceLimits(undefined);
+    return deviceLimits((navigator as Navigator & { deviceMemory?: number }).deviceMemory);
+  } catch {
+    return deviceLimits(undefined);
   }
 })();
 const PADDING = 24;
@@ -310,7 +322,7 @@ export const PreviewPanel = memo(function PreviewPanel({
     const visible = Array.from(visibleRef.current)
       .filter((i) => i >= 0 && i < pages.length)
       .sort((x, y) => x - y);
-    const keepList = keepPages(visible, pages.length, activePageIndex);
+    const keepList = keepPages(visible, pages.length, activePageIndex, DEVICE.keepPages);
     const keep = new Set(keepList);
     const ahead = visible.length > 0 ? keepList.slice(visible.length) : [];
     const visibleList = visible.length > 0 ? visible : [...keepList].sort((x, y) => x - y);
@@ -332,8 +344,12 @@ export const PreviewPanel = memo(function PreviewPanel({
     const dpr = typeof devicePixelRatio === "number" && devicePixelRatio > 0 ? devicePixelRatio : 1;
     const isSettled = settledRef.current && settled.zoom === zoomRef.current;
     const drawZoom = Math.min(zoomRef.current, settled.zoom);
-    const sAt = (idx: number) => renderScale(containerWidth, pages[idx].width, drawZoom, dpr);
-    const s1At = (idx: number) => renderScale(containerWidth, pages[idx].width, 1, dpr);
+    // The device cap applies at or below 100%; the overlay above 100% is deliberately uncapped, as it is viewport-sized.
+    const sAt = (idx: number) => {
+      const s = renderScale(containerWidth, pages[idx].width, drawZoom, dpr);
+      return drawZoom <= 1 ? Math.min(s, DEVICE.maxSharpScale) : s;
+    };
+    const s1At = (idx: number) => Math.min(renderScale(containerWidth, pages[idx].width, 1, dpr), DEVICE.maxSharpScale);
     const target = (idx: number) => pageScale(pages[idx], sAt(idx), s1At(idx));
     // Sharp pages at their target, other visible pages at most base, pages off screen the cheap copy.
     const desired = (idx: number, sharpSet = sharp, shown: Set<number> = visibleSetNow) =>

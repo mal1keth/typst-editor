@@ -26,6 +26,9 @@ export const SETTLE_MS = 150;
 /** Rendered pages kept in total; more only while more are on screen. */
 export const KEEP_PAGES = 3;
 
+/** Devices reporting this much memory or less (navigator.deviceMemory, in GB) get the lower limits of deviceLimits. */
+export const LOW_MEMORY_GB = 4;
+
 /** Which pages are sharp: every page on screen, or only the main one (covering most of the view). */
 export type SharpMode = "visible" | "main";
 
@@ -172,17 +175,27 @@ export function aheadPages(visible: number[], pageCount: number, count: number):
 
 /**
  * The pages to keep rendered: the visible ones (ascending), then off-screen
- * pages up to KEEP_PAGES in all. With nothing visible, `fallback` and one page
- * on each side.
+ * pages up to `count` in all. With nothing visible, `fallback` and one page on
+ * each side, at most `count` of them (the next page before the previous one).
  */
-export function keepPages(visible: number[], pageCount: number, fallback: number): number[] {
+export function keepPages(visible: number[], pageCount: number, fallback: number, count = KEEP_PAGES): number[] {
   if (visible.length === 0) {
-    const out: number[] = [];
-    for (let i = Math.max(0, fallback - 1); i <= Math.min(pageCount - 1, fallback + 1); i++) out.push(i);
-    return out;
+    const near = [fallback, fallback + 1, fallback - 1].filter((i) => i >= 0 && i < pageCount);
+    return near.slice(0, Math.max(1, count)).sort((a, b) => a - b);
   }
   const shown = [...visible].sort((a, b) => a - b);
-  return [...shown, ...aheadPages(shown, pageCount, Math.max(0, KEEP_PAGES - shown.length))];
+  return [...shown, ...aheadPages(shown, pageCount, Math.max(0, count - shown.length))];
+}
+
+/**
+ * Limits for the device: with `deviceMemory` (GB) at most LOW_MEMORY_GB, keep 2
+ * pages and cap the sharp scale at 2.5 px/pt; otherwise (including unknown)
+ * the defaults.
+ */
+export function deviceLimits(deviceMemory: number | undefined): { keepPages: number; maxSharpScale: number } {
+  const low =
+    typeof deviceMemory === "number" && Number.isFinite(deviceMemory) && deviceMemory > 0 && deviceMemory <= LOW_MEMORY_GB;
+  return low ? { keepPages: 2, maxSharpScale: 2.5 } : { keepPages: KEEP_PAGES, maxSharpScale: Infinity };
 }
 
 /** The visible page with the most vertical overlap with `view` (ties to the lower index), or `fallback` with none visible. */

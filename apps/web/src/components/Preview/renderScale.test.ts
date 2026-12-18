@@ -6,6 +6,7 @@ import {
   OVERLAY_MIN_PIXELS,
   CHEAP_PIXEL_PER_PT,
   KEEP_PAGES,
+  LOW_MEMORY_GB,
   SHARP_PAGES,
   aheadPages,
   canvasSize,
@@ -14,6 +15,7 @@ import {
   maxScaleFor,
   needsOverlay,
   desiredScale,
+  deviceLimits,
   keepPages,
   mainPage,
   sharpPages,
@@ -288,6 +290,31 @@ describe("keepPages", () => {
   it("falls back to the active page and its neighbours with nothing visible", () => {
     expect(keepPages([], 10, 4)).toEqual([3, 4, 5]);
     expect(keepPages([], 10, 0)).toEqual([0, 1]);
+  });
+
+  it("takes a smaller count, still keeping every visible page", () => {
+    expect(keepPages([5], 20, 5, 2)).toEqual([5, 6]);
+    expect(keepPages([19], 20, 19, 2)).toEqual([19, 18]);
+    expect(keepPages([4, 5, 6], 20, 5, 2)).toEqual([4, 5, 6]);
+    expect(keepPages([], 10, 4, 2)).toEqual([4, 5]);
+  });
+});
+
+describe("deviceLimits", () => {
+  it("lowers the limits at 4 GB or less", () => {
+    expect(LOW_MEMORY_GB).toBe(4);
+    expect(deviceLimits(4)).toEqual({ keepPages: 2, maxSharpScale: 2.5 });
+    expect(deviceLimits(2)).toEqual({ keepPages: 2, maxSharpScale: 2.5 });
+    expect(deviceLimits(0.5)).toEqual({ keepPages: 2, maxSharpScale: 2.5 });
+  });
+
+  it("keeps the defaults otherwise", () => {
+    const defaults = { keepPages: KEEP_PAGES, maxSharpScale: Infinity };
+    expect(deviceLimits(8)).toEqual(defaults);
+    expect(deviceLimits(undefined)).toEqual(defaults);
+    expect(deviceLimits(NaN)).toEqual(defaults);
+    expect(deviceLimits(0)).toEqual(defaults);
+    expect(deviceLimits(-1)).toEqual(defaults);
   });
 });
 
