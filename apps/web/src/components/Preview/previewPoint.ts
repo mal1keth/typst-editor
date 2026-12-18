@@ -9,7 +9,6 @@ interface PageGeometry {
   layout: { top: number; height: number }[];
   padding: number;
   containerWidth: number;
-  pixelPerPt: number;
 }
 
 function allFinite(...ns: number[]): boolean {
@@ -46,12 +45,11 @@ export function clientToPagePoint(
       i.zoom,
       i.padding,
       i.containerWidth,
-      i.pixelPerPt,
     )
   ) {
     return null;
   }
-  if (i.zoom <= 0 || i.pixelPerPt <= 0 || i.containerWidth <= 0) return null;
+  if (i.zoom <= 0 || i.containerWidth <= 0) return null;
   const vx = i.clientX - i.rectLeft - i.clientLeft;
   const vy = i.clientY - i.rectTop - i.clientTop;
   if (vx < 0 || vy < 0 || vx >= i.clientWidth || vy >= i.clientHeight) return null;
@@ -64,12 +62,11 @@ export function clientToPagePoint(
     if (!allFinite(l.top, l.height)) continue;
     if (cy < l.top || cy >= l.top + l.height) continue;
     const { width, height } = i.pages[p];
-    if (!allFinite(width, height)) return null;
-    const cw = Math.ceil(width * i.pixelPerPt);
-    if (cw <= 0) return null;
-    const s = i.containerWidth / cw;
-    const x = (cx - i.padding) / s / i.pixelPerPt;
-    const y = (cy - l.top) / s / i.pixelPerPt;
+    if (!allFinite(width, height) || width <= 0) return null;
+    // px per pt on this page
+    const s = i.containerWidth / width;
+    const x = (cx - i.padding) / s;
+    const y = (cy - l.top) / s;
     if (!allFinite(x, y) || x < 0 || x > width || y < 0 || y > height) return null;
     return { page: p, x, y };
   }
@@ -79,15 +76,13 @@ export function clientToPagePoint(
 export function pagePointToContent(
   i: { page: number; x: number; y: number } & PageGeometry,
 ): { left: number; top: number } | null {
-  if (!allFinite(i.page, i.x, i.y, i.padding, i.containerWidth, i.pixelPerPt)) return null;
+  if (!allFinite(i.page, i.x, i.y, i.padding, i.containerWidth)) return null;
   const page = i.pages[i.page];
   const l = i.layout[i.page];
-  if (!page || !l || !allFinite(page.width, l.top)) return null;
-  const cw = Math.ceil(page.width * i.pixelPerPt);
-  if (cw <= 0) return null;
-  const s = i.containerWidth / cw;
-  const left = i.padding + i.x * i.pixelPerPt * s;
-  const top = l.top + i.y * i.pixelPerPt * s;
+  if (!page || !l || !allFinite(page.width, l.top) || page.width <= 0) return null;
+  const s = i.containerWidth / page.width;
+  const left = i.padding + i.x * s;
+  const top = l.top + i.y * s;
   if (!allFinite(left, top)) return null;
   return { left, top };
 }
