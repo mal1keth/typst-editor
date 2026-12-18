@@ -155,6 +155,8 @@ pub struct MemoryLedger {
     waiting: Arc<AtomicU64>,
     // SWARM-PATCH(R4-B2): D-104's per-document charge, apart from `waiting` (a test pins that).
     overhead: Arc<AtomicU64>,
+    /// D-209: text bytes queued in all documents' history queues; counted like `overhead`.
+    history: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 #[derive(Debug)]
@@ -212,6 +214,7 @@ impl MemoryLedger {
             charged: Arc::new(Semaphore::new(Semaphore::MAX_PERMITS)),
             waiting: Arc::new(AtomicU64::new(0)),
             overhead: Arc::new(AtomicU64::new(0)),
+            history: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         }
     }
 
@@ -268,6 +271,11 @@ impl MemoryLedger {
         WaitingBytes { waiting: self.overhead.clone(), bytes }
     }
 
+    /// D-209: the process-wide history byte counter, shared with every `HistoryQueue`.
+    pub fn history_total(&self) -> Arc<std::sync::atomic::AtomicUsize> {
+        self.history.clone()
+    }
+
     /// Bytes of frames read and waiting for their permits now.
     pub fn waiting_bytes(&self) -> u64 {
         self.waiting.load(Ordering::SeqCst)
@@ -277,6 +285,7 @@ impl MemoryLedger {
     /// replaces counting the process semaphore's permits at 1x) plus waiting, plus overheads.
     fn frame_bytes(&self) -> u64 {
         self.inflight_charge().saturating_add(self.waiting_bytes()).saturating_add(self.overhead.load(Ordering::SeqCst))
+            .saturating_add(self.history.load(Ordering::SeqCst) as u64)
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Ledger> {

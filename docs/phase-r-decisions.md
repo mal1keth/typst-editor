@@ -1377,3 +1377,36 @@ So every migration from version 2 on:
 Why: the owner keeps Node as the rollback until they retire it; a migration that breaks Node's inserts or
 start-up would turn a rollback into an outage.
 Applies to: every migration after `baseline`.
+
+# Fixes after the cut-over (delta-9 review, D-207 on)
+
+## D-207: Size and memory refusals get their own reason
+The HARD ceiling and the memory budget refused frames through the same path as cost refusals, so the sender got
+"Update too costly to apply; reconnect" or "…; document reset", which the web client's W-1 counts. Under memory
+pressure caused by other documents, an honest tab on the largest document stopped for good after three keystroke
+frames. Now the sender of a HARD or memory refusal is closed 1013 "Document too large; reconnect" whether or not the
+document is reset; every other socket of a reset still gets "Document reset; reconnect". W-1 does not count it, so the
+tab keeps the normal backoff. Cost refusals keep their reasons (D-133).
+
+## D-208: Among protected partial-frame holders, the slowest goes first
+D-134 protected holders progressing at 32 KiB/s or more, but when every holder was protected D-130's order applied
+again and the IP holding the most bytes went first: 64 attacker IPs trickling 40 KiB/s each evicted a steady 1 MiB/s
+honest upload. Now unprotected holders go first in D-130's order, and among protected holders the lowest recent
+progress rate (over D-134's 2 s window) goes first; ties fall back to D-130's order. Residual: attackers that each
+trickle faster than an honest upload can still evict it, which costs them (IPs × the honest rate) of real bandwidth.
+
+## D-209: A process-wide history byte budget, counted in the memory ledger
+D-135 bounded each document's history queue (64 MiB) but not the process. `YJS_HISTORY_PROCESS_MAX_BYTES` (default
+128 MiB) bounds the text queued in all history queues together through one shared counter, which the memory ledger
+counts (seen by relief and the budget check, never by a document's growth refusal). A job that does not fit merges
+like a D-135 overflow (a Save into the last queued Save, a Restore into the last queued Restore) or, with nothing to
+merge into, is dropped with one WARN (the file is still saved; only that History entry is lost). A merge may still
+grow the total by the merged job's growth (the bound is soft for merges); every byte leaves the counter when its job
+is recorded, merged away, dropped, or its document's queue goes.
+
+## D-210: Test determinism after the cut-over
+`attack.test.ts` re-seeds exactRangeMerges in a fresh document and session when a seed is refused under load, instead
+of resending into a document whose ownership or strike state refuses it. `rf2_links_identity_cooldown_is_per_link`
+runs with budget capacities that measured frame time cannot exhaust, so only the strike and cooldown logic it pins
+decides (on a loaded runner the link's budget refused first). The budget refill row of `budget.test.ts`: see its
+entry below when present.

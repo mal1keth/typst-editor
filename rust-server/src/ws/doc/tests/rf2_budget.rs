@@ -34,8 +34,14 @@ fn server_client(sync: &Value) -> u64 {
 /// link down; the minter's other link still connects and edits, and so does the minter.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rf2_links_identity_cooldown_is_per_link() {
+    // Charges are measured wall time: on a slow runner a budget refusal could win over the cost
+    // refusal this row pins. Capacities this large keep every bucket out of debt, so only the
+    // cost/strike logic decides.
+    const NO_DEBT: &str = "session_capacity_ms=1000000,session_refill_ms=1000000,\
+        identity_capacity_ms=1000000,identity_refill_ms=1000000,\
+        process_capacity_ms=1000000,process_refill_ms=1000000";
     let w1 = world();
-    let (tx1, budgets) = spawn_doc_with(&w1, 1, 60_000, 60_000, "", None, None);
+    let (tx1, budgets) = spawn_doc_with(&w1, 1, 60_000, 60_000, NO_DEBT, None, None);
     let mut atk = attach_as(&tx1, 1, "links:owner:lA", "anon:atkAAAA1").await;
     let mut same = attach_as(&tx1, 2, "links:owner:lA", "anon:honAAAA1").await;
     let s = atk.next_of("sync").await.unwrap();
@@ -49,7 +55,7 @@ async fn rf2_links_identity_cooldown_is_per_link() {
     assert!(!budgets.in_cooldown("links:owner:lA"));
 
     let w2 = world();
-    let (tx2, _) = spawn_doc_with(&w2, 1, 100, 60_000, "", Some(budgets.clone()), None);
+    let (tx2, _) = spawn_doc_with(&w2, 1, 100, 60_000, NO_DEBT, Some(budgets.clone()), None);
     let mut atk2 = attach_as(&tx2, 3, "links:owner:lA", "anon:atkAAAA2").await;
     let mut other = attach_as(&tx2, 4, "links:owner:lB", "anon:othAAAA1").await;
     let s2 = atk2.next_of("sync").await.unwrap();

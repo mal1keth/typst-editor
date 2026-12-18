@@ -9,7 +9,8 @@
 //!
 //! When a step can't be drawn, a holder (not the requester) in the full budget whose unfinished
 //! message is at least 2 s old is evicted: holders progressing at least 32 KiB/s over the last
-//! 2 s are protected and taken only if no other is evictable (D-134.1); among the rest, from the
+//! 2 s are protected and taken only if no other is evictable (D-134.1); among the protected the
+//! one with the lowest recent rate goes first (D-208); among the rest, from the
 //! IP holding the most drawn bytes, the one with the lowest progress rate (bytes since its
 //! message's first byte / age, D-130.1). The per-IP key is an IPv6 address's /56 (D-134.2,
 //! `partial_ip_key`). Its read fails
@@ -261,6 +262,10 @@ struct Candidate {
     id: u64,
     /// D-134.1: progressing at or above the floor over the last 2 s.
     protected: bool,
+    /// D-208: its progress over the current D-134 window, in bytes (what `protected` is decided from).
+    recent: u64,
+    /// D-208: the length of that window in ns (the message's age while it is younger than the window; never 0).
+    window: u128,
     /// What its IP has drawn from the budgets.
     ip_drawn: u64,
     /// Its partial bytes (received since its message's first byte) when its gate was last polled.
@@ -271,14 +276,24 @@ struct Candidate {
 }
 
 impl Candidate {
-    /// D-134.1: unprotected holders first; then D-130.1: the IP holding the most drawn bytes,
-    /// then the lowest progress rate (`bytes / age`), then the oldest message, then the lowest id.
+    /// D-134.1: unprotected holders first, in D-130.1's order (the IP holding the most drawn
+    /// bytes, then the lowest progress rate `bytes / age`, then the oldest message, then the
+    /// lowest id). D-208: among protected holders the lowest recent progress rate goes first
+    /// (`recent / window`); ties fall back to D-130.1's order.
     fn goes_before(&self, other: &Candidate) -> bool {
         // self.bytes / self.age < other.bytes / other.age, without dividing.
         let rate = |c: &Candidate, d: &Candidate| u128::from(c.bytes).saturating_mul(d.age.max(1));
         let (mine, theirs) = (rate(self, other), rate(other, self));
-        (self.protected, std::cmp::Reverse(self.ip_drawn), mine, self.started, self.id)
-            < (other.protected, std::cmp::Reverse(other.ip_drawn), theirs, other.started, other.id)
+        // self.recent / self.window < other.recent / other.window, without dividing; only
+        // protected holders compare by it, so the unprotected pair keeps D-130.1's order.
+        let recent = |c: &Candidate, d: &Candidate| u128::from(c.recent).saturating_mul(d.window.max(1));
+        let (r_mine, r_theirs) = if self.protected && other.protected {
+            (recent(self, other), recent(other, self))
+        } else {
+            (0, 0)
+        };
+        (self.protected, r_mine, std::cmp::Reverse(self.ip_drawn), mine, self.started, self.id)
+            < (other.protected, r_theirs, std::cmp::Reverse(other.ip_drawn), theirs, other.started, other.id)
     }
 }
 
@@ -368,12 +383,15 @@ impl Pool {
                 let Some(started) = h.started else { continue };
                 let ripe = started + l.evict_age;
                 if now >= ripe {
+                    let age = now.saturating_duration_since(started).as_nanos();
                     let c = Candidate {
                         id: hid,
                         protected: h.protected(now, l.progress_floor),
+                        recent: h.recent_bytes(now, PARTIAL_PROGRESS_WINDOW),
+                        window: age.min(PARTIAL_PROGRESS_WINDOW.as_nanos()).max(1),
                         ip_drawn: self.ip_used(&h.ip),
                         bytes: h.seen,
-                        age: now.saturating_duration_since(started).as_nanos(),
+                        age,
                         started,
                     };
                     if victim.as_ref().is_none_or(|v| c.goes_before(v)) {
@@ -1259,6 +1277,49 @@ mod tests {
         assert!(z.feed(STEP) && z.ready(), "admitted by an eviction");
         assert!(slow.evicted(), "ip x holds the most; its slowest holder goes");
         assert!(fast.ready() && y.ready());
+    }
+
+    fn cand(id: u64, ip_drawn: u64, bytes: u64, protected: bool, recent: u64) -> Candidate {
+        let t0 = Instant::now();
+        Candidate { id, protected, recent, window: 2_000_000_000, ip_drawn, bytes, age: 5_000_000_000, started: t0 }
+    }
+
+    /// D-208 (a): 64 attacker IPs trickling 40 KiB/s (protected) against one honest 1 MiB/s
+    /// upload holding more: the first 64 victims are all attackers.
+    #[test]
+    fn d208a_among_protected_holders_the_slowest_goes_first() {
+        const MIB: u64 = 1024 * 1024;
+        let mut cs: Vec<Candidate> = (0..64).map(|i| cand(i, 4 * MIB, 4 * MIB, true, 80 * KIB)).collect();
+        cs.push(cand(1000, 4 * MIB + 800 * KIB, 4 * MIB + 800 * KIB, true, 2 * MIB));
+        let mut order = Vec::new();
+        while !cs.is_empty() {
+            let mut best = 0;
+            for i in 1..cs.len() {
+                if cs[i].goes_before(&cs[best]) {
+                    best = i;
+                }
+            }
+            order.push(cs.remove(best).id);
+        }
+        assert!(order[..64].iter().all(|&id| id < 64), "attackers first");
+        assert_eq!(order[64], 1000);
+    }
+
+    /// D-208 (b): unprotected holders still go before protected ones, however slow the latter.
+    #[test]
+    fn d208b_unprotected_still_go_before_protected() {
+        let slow_protected = cand(1, 100, 100, true, 0);
+        let unprotected = cand(2, 1, 1_000_000, false, 1_000_000);
+        assert!(unprotected.goes_before(&slow_protected));
+        assert!(!slow_protected.goes_before(&unprotected));
+    }
+
+    /// D-208 (c): protected holders with equal rates fall back to D-130's order (most ip_drawn).
+    #[test]
+    fn d208c_equal_protected_rates_fall_back_to_d130() {
+        let a = cand(1, 10, 500, true, 64 * KIB);
+        let b = cand(2, 20, 500, true, 64 * KIB);
+        assert!(b.goes_before(&a) && !a.goes_before(&b));
     }
 
     // ── D-134 (R11-E): a steadily progressing holder is protected; the partial key is the /56.
