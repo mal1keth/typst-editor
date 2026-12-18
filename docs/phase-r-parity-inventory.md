@@ -1,5 +1,9 @@
 # Phase R parity inventory: `apps/server` (Node) vs `rust-server` (Rust)
 
+> The Node server was retired in cut-over step 7 (D-229, `docs/phase-r-decisions.md`): it is no longer the
+> emergency rollback (a rollback is to a previous Rust image tag). `apps/server` paths below refer to the code
+> before that commit (git history).
+
 Written 2026-12-16 against the integration branch `test/feat-phase-r-rust-660236` at `a4bf284` (= `origin/main`). Node line numbers are those of `a4bf284`; leaf K0-02 (D-004 hooks, merged the same day) has since shifted a few lines in `routes/auth.ts`, `routes/github.ts`, `lib/thumbnails.ts`, `lib/cleanup.ts` and `index.ts` by one to five. The Rust code is unchanged since 2026-03-05. Decisions D-006 to D-009 in `docs/phase-r-decisions.md` say which Node bugs Rust does not copy (D-009); the rows below cite them.
 
 Node paths are relative to `apps/server/src/`, Rust paths to `rust-server/src/`, unless a path starts with a top-level directory.

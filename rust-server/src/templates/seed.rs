@@ -306,7 +306,7 @@ mod tests {
     use super::super::tests::test_state;
     use super::*;
 
-    const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../apps/server/test/fixtures/templates");
+    const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/templates");
 
     fn sorted(v: &[String]) -> Vec<String> {
         let mut v = v.to_vec();
