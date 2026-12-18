@@ -661,3 +661,114 @@ describe.skipIf(TARGET === "node")("streaming exports: evict the slowest, per-IP
     }
   }, 90_000);
 });
+
+describe.skipIf(TARGET === "node")("only moving streams are protected; large builds are rate-limited (D-327)", () => {
+  // The 2 MiB/s moving floor stands in for the default 32 KiB/s: loopback socket buffers absorb a
+  // never-reader's first MiBs, which would otherwise keep its average above a 32 KiB/s floor.
+  const LIMITS =
+    "budget=26214400,per_ip=16777216,protect_ms=60000,evict_below=131072,window_ms=2000,grace_ms=2000,moving_floor=2097152,large_bytes=1048576";
+  let srv: TestServer;
+  let sdb: Db;
+  let ipSeq = 0;
+  const freshIp = (): string => `10.27.${Math.floor(++ipSeq / 250)}.${(ipSeq % 250) + 1}`;
+  const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
+
+  beforeAll(async () => {
+    if (TARGET === "node") return;
+    srv = await startServer({ env: { EXPORT_TEST_LIMITS: LIMITS } });
+    sdb = openDb(srv);
+  }, 90_000);
+
+  afterAll(() => {
+    sdb?.close();
+  });
+
+  interface Exporter {
+    id: string;
+    cookie: string;
+    ip: string;
+    blob: Buffer;
+  }
+
+  const mkExporter = async (label: string, size: number, ip: string = freshIp()): Promise<Exporter> => {
+    const u = createUser(sdb, label);
+    const blob = randomBytes(size);
+    const id = createProject(srv, sdb, u, { "main.typ": Buffer.from("= Big\n"), "blob.bin": blob }, { name: label });
+    return { id, cookie: await authCookie(u), ip, blob };
+  };
+
+  const exportOf = (e: Exporter): Promise<Res> =>
+    request(srv, "GET", `/api/projects/${e.id}/zip`, { cookie: e.cookie, headers: { "x-real-ip": e.ip } });
+
+  // Opens an export, reads the headers and never reads the body.
+  const openExport = (e: Exporter): Promise<{ status: number; req: ClientRequest }> =>
+    new Promise((resolve, reject) => {
+      const req = httpRequest(
+        `${srv.baseUrl}/api/projects/${e.id}/zip`,
+        { headers: { cookie: e.cookie, "x-real-ip": e.ip } },
+        (res) => {
+          res.pause();
+          res.on("error", () => undefined);
+          resolve({ status: res.statusCode ?? 0, req });
+        },
+      );
+      req.on("error", () => undefined);
+      req.once("error", reject);
+      req.end();
+    });
+
+  it("serves a victim while never-reading holders restart inside the protection window", async () => {
+    const holders = [await mkExporter("Holder 1", 12 * MIB), await mkExporter("Holder 2", 12 * MIB)];
+    const victim = await mkExporter("Victim V", 12 * MIB);
+    const open: ClientRequest[] = [];
+    // Large builds are limited to 4 per hour per user: each holder (own user, own project, own IP)
+    // makes 4 attempts (t = 0, 5, 10, 15 s) then keeps the last one open; the victim makes 4 too
+    // (t = 3, 8, 13, 18 s), so nobody meets the limit.
+    const holder = async (e: Exporter): Promise<void> => {
+      let prev: ClientRequest | undefined;
+      for (let i = 0; i < 4; i++) {
+        prev?.destroy();
+        const o = await openExport(e).catch(() => undefined);
+        prev = o?.req;
+        if (prev) open.push(prev);
+        await sleep(5000);
+      }
+      await sleep(5000);
+    };
+    const statuses: number[] = [];
+    const victimLoop = async (): Promise<void> => {
+      await sleep(3000);
+      for (let i = 0; i < 4; i++) {
+        const res = await exportOf(victim);
+        statuses.push(res.status);
+        if (res.status === 200) expect(readZip(res.body).get("blob.bin")?.equals(victim.blob)).toBe(true);
+        await sleep(5000);
+      }
+    };
+    try {
+      await Promise.all([...holders.map(holder), victimLoop()]);
+    } finally {
+      for (const r of open) r.destroy();
+    }
+    expect(statuses).toContain(200);
+  }, 120_000);
+
+  it("refuses the 5th large export build in an hour and never charges a small one", async () => {
+    const big = await mkExporter("Large builder", 2 * MIB);
+    for (let i = 0; i < 4; i++) {
+      const ok = await exportOf(big);
+      expect(ok.status).toBe(200);
+      expect(readZip(ok.body).get("blob.bin")?.equals(big.blob)).toBe(true);
+    }
+    const refused = await exportOf(big);
+    expect(refused.status).toBe(429);
+    expect(refused.json()).toEqual({ error: "Too many large exports. Try again later.", code: "export_rate" });
+    expect(Number(refused.headers["retry-after"])).toBeGreaterThanOrEqual(1);
+
+    const small = await mkExporter("Small builder", 512 * 1024);
+    for (let i = 0; i < 6; i++) {
+      const res = await exportOf(small);
+      expect(res.status).toBe(200);
+    }
+  }, 120_000);
+});

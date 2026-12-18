@@ -35,7 +35,7 @@ use crate::http::json::js_trim;
 use crate::routes::projects::{load_project, project_value};
 use crate::security::content_disposition::content_disposition;
 use crate::security::paths::{assert_safe_relative_path, resolve_project_path};
-use crate::security::rate_limit::{client_ip, ip_bucket};
+use crate::security::rate_limit::{client_ip, ip_bucket, Check};
 use crate::security::same_origin::check_same_origin;
 use crate::security::write_budget::{refusal, WRITE_MIN_CHARGE};
 use crate::state::AppState;
@@ -68,6 +68,12 @@ pub struct StreamLimits {
     pub evict_below: u64,
     /// The window the delivery rate is measured over.
     pub rate_window: Duration,
+    /// From this age on, a stream whose average delivery since it began is below `moving_floor` is a candidate (D-327.1).
+    pub grace: Duration,
+    /// Bytes per second a stream must have delivered on average since it began to be spared after `grace`.
+    pub moving_floor: u64,
+    /// An export of more file bytes than this is a large build and is rate-limited (D-327.2).
+    pub large_bytes: u64,
 }
 
 impl StreamLimits {
@@ -77,6 +83,9 @@ impl StreamLimits {
         protect: Duration::from_secs(60),
         evict_below: 128 * 1024,
         rate_window: Duration::from_secs(10),
+        grace: Duration::from_secs(10),
+        moving_floor: 32 * 1024,
+        large_bytes: 50 * 1024 * 1024,
     };
 }
 
@@ -105,6 +114,9 @@ fn test_stream_limits(get: impl Fn(&str) -> Option<String>) -> StreamLimits {
                 "protect_ms" => l.protect = Duration::from_millis(n),
                 "evict_below" => l.evict_below = n,
                 "window_ms" => l.rate_window = Duration::from_millis(n),
+                "grace_ms" => l.grace = Duration::from_millis(n),
+                "moving_floor" => l.moving_floor = n,
+                "large_bytes" => l.large_bytes = n,
                 _ => {}
             }
         }
@@ -133,6 +145,8 @@ struct StreamEntry {
     evict: Option<tokio::sync::oneshot::Sender<()>>,
     /// (when, bytes) of each delivered chunk within the rate window.
     samples: VecDeque<(Instant, u64)>,
+    /// All bytes delivered since streaming began (D-327.1).
+    delivered: u64,
 }
 
 /// The process-wide registry of streaming exports (D-326.2).
@@ -224,11 +238,13 @@ impl StreamRegistry {
             .filter(|e| Some(e.id) != skip)
             .filter_map(|e| {
                 let started = e.started?;
-                if now.saturating_duration_since(started) < limits.protect {
-                    return None;
-                }
+                let age = now.saturating_duration_since(started);
                 let rate = rate_of(&e.samples, limits.rate_window, now);
-                (rate < limits.evict_below).then_some((rate, started, e.id, e.bytes))
+                let slow = age >= limits.protect && rate < limits.evict_below;
+                let age_ms = age.as_millis();
+                let not_moving = age >= limits.grace
+                    && u128::from(e.delivered) * 1000 < u128::from(limits.moving_floor) * age_ms;
+                (slow || not_moving).then_some((rate, started, e.id, e.bytes))
             })
             .collect();
         candidates.sort();
@@ -277,6 +293,7 @@ impl StreamRegistry {
             started: None,
             evict: Some(tx),
             samples: VecDeque::new(),
+            delivered: 0,
         });
         Ok((id, rx, evicted))
     }
@@ -304,6 +321,7 @@ impl StreamRegistry {
                 e.samples.pop_front();
             }
             e.samples.push_back((now, bytes));
+            e.delivered = e.delivered.saturating_add(bytes);
         }
     }
 
@@ -768,6 +786,27 @@ fn archive_name(project_name: &str) -> String {
     format!("{}.zip", if clean.is_empty() { "project" } else { clean })
 }
 
+const LARGE_EXPORTS_PER_HOUR: u32 = 4;
+const LARGE_EXPORT_WINDOW_MS: u64 = 60 * 60 * 1000;
+
+/// The two checks of a large export build (D-327.2), charged together or not at all.
+fn large_export_checks(user_id: &str, ip: &str) -> [Check; 2] {
+    [
+        Check { key: format!("export-large-u:{user_id}"), limit: LARGE_EXPORTS_PER_HOUR, window_ms: LARGE_EXPORT_WINDOW_MS },
+        Check { key: format!("export-large-ip:{ip}"), limit: LARGE_EXPORTS_PER_HOUR, window_ms: LARGE_EXPORT_WINDOW_MS },
+    ]
+}
+
+/// 429 `export_rate` with Retry-After (D-327.2).
+fn large_export_refusal(retry_after: u64) -> AppError {
+    AppError::json_code(StatusCode::TOO_MANY_REQUESTS, "Too many large exports. Try again later.", "export_rate")
+        .with_header(header::RETRY_AFTER, HeaderValue::from(retry_after))
+}
+
+fn large_export_charge(state: &AppState, user_id: &str, ip: &str) -> Result<(), AppError> {
+    state.rate_limits.hit(&large_export_checks(user_id, ip)).map_err(large_export_refusal)
+}
+
 async fn export_zip(
     State(state): State<AppState>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
@@ -793,6 +832,10 @@ async fn export_zip(
     let estimate = total + 1024 * count + 64 * 1024;
     let (reservation, evicted) =
         StreamReservation::reserve_in(&STREAMS, &limits, &ip, estimate).map_err(StreamRefusal::error)?;
+    // Large builds are rate-limited once the reservation holds; a refusal drops it (D-327.2).
+    if total > limits.large_bytes {
+        large_export_charge(&state, &s.user_id, &ip)?;
+    }
     let permit = slot(&EXPORT_SLOTS, "exports").await?;
     state.collab.flush_project(&id).await;
     let project = load_project(&state, &id).await?;
@@ -1053,6 +1096,10 @@ mod tests {
             protect: Duration::from_secs(10),
             evict_below: 10,
             rate_window: Duration::from_secs(2),
+            grace: Duration::from_secs(10),
+            // 0: the average-rate clause never applies unless a test turns it on.
+            moving_floor: 0,
+            large_bytes: 1000,
         }
     }
 
@@ -1199,6 +1246,58 @@ mod tests {
     }
 
     #[test]
+    fn a_never_delivering_stream_past_grace_is_evicted_but_a_moving_one_is_not() {
+        let l = StreamLimits { moving_floor: 10, ..small_limits() };
+        let t0 = Instant::now();
+        let mut r = StreamRegistry::default();
+        // 12 s old: past grace (10 s), younger than protect (would need 60 s in real limits).
+        let l = StreamLimits { protect: Duration::from_secs(60), ..l };
+        let now = t0 + Duration::from_secs(12);
+        let (never, _rx) = streaming(&mut r, &l, "1.1.1.1", 40, t0);
+        let (moving, _rx2) = streaming(&mut r, &l, "2.2.2.2", 40, t0);
+        // 600 bytes over 12 s = 50 B/s >= floor 10, though none of it in the last window.
+        r.record(&l, moving, 600, t0 + Duration::from_secs(1));
+        // Needs 30: only `never` qualifies.
+        let (_, _, ev) = r.reserve(&l, "3.3.3.3", 30, now).unwrap();
+        assert_eq!(ev.iter().map(|e| e.id).collect::<Vec<_>>(), vec![never]);
+        assert!(r.reserved(moving).is_some());
+        // The moving stream is spared, and a building entry never is a candidate.
+        let (_b, _rxb, _) = r.reserve(&l, "4.4.4.4", 20, now).unwrap_or_else(|_| panic!("fits"));
+        assert_eq!(r.reserve(&l, "5.5.5.5", 55, now).unwrap_err(), StreamRefusal::Busy);
+        assert!(r.reserved(moving).is_some());
+        // Younger than grace: never a candidate even with nothing delivered.
+        let mut r2 = StreamRegistry::default();
+        let (young, _rx3) = streaming(&mut r2, &l, "1.1.1.1", 60, now - Duration::from_secs(9));
+        let (_, _, _) = r2.reserve(&l, "2.2.2.2", 40, now).unwrap();
+        assert_eq!(r2.reserve(&l, "3.3.3.3", 40, now).unwrap_err(), StreamRefusal::Busy);
+        assert!(r2.reserved(young).is_some());
+    }
+
+    #[test]
+    fn large_export_builds_are_limited_per_user_and_per_ip() {
+        use crate::security::rate_limit::FixedWindowStore;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let clock = Arc::new(AtomicU64::new(1_000));
+        let c = clock.clone();
+        let store = FixedWindowStore::with_clock(Box::new(move || c.load(Ordering::SeqCst)));
+        for _ in 0..4 {
+            store.hit(&large_export_checks("u1", "ip1")).unwrap();
+        }
+        let wait = store.hit(&large_export_checks("u1", "ip1")).unwrap_err();
+        assert!(wait >= 1);
+        // The refused call charged nothing on the IP: another user on ip2 is untouched.
+        store.hit(&large_export_checks("u2", "ip2")).unwrap();
+        // Two users on one IP: the IP's 4 are shared, the 5th is refused.
+        for u in ["a", "b", "a", "b"] {
+            store.hit(&large_export_checks(u, "ip3")).unwrap();
+        }
+        assert!(store.hit(&large_export_checks("c", "ip3")).is_err());
+        // A window later it is free again.
+        clock.store(1_000 + LARGE_EXPORT_WINDOW_MS + 1, Ordering::SeqCst);
+        store.hit(&large_export_checks("u1", "ip1")).unwrap();
+    }
+
+    #[test]
     fn the_export_test_limits_hook_is_debug_only() {
         let get = |v: &'static str| move |k: &str| (k == EXPORT_TEST_LIMITS_ENV).then(|| v.to_string());
         let want = |l: StreamLimits| if cfg!(debug_assertions) { l } else { StreamLimits::DEFAULT };
@@ -1214,6 +1313,19 @@ mod tests {
                 protect: Duration::from_millis(2000),
                 evict_below: 131_072,
                 rate_window: Duration::from_millis(2000),
+                ..StreamLimits::DEFAULT
+            })
+        );
+        assert_eq!(StreamLimits::DEFAULT.grace, Duration::from_secs(10));
+        assert_eq!(StreamLimits::DEFAULT.moving_floor, 32 * KIB);
+        assert_eq!(StreamLimits::DEFAULT.large_bytes, 50 * 1024 * KIB);
+        assert_eq!(
+            test_stream_limits(get("grace_ms=2000,moving_floor=2097152,large_bytes=1048576")),
+            want(StreamLimits {
+                grace: Duration::from_millis(2000),
+                moving_floor: 2_097_152,
+                large_bytes: 1_048_576,
+                ..StreamLimits::DEFAULT
             })
         );
         assert_eq!(

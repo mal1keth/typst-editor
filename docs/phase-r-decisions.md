@@ -1829,3 +1829,20 @@ honest users on slow links. Instead:
 - **What stays.** The 60 s stall timer, one export per user and the slots held only for the build.
 - **Test hook.** Debug builds read `EXPORT_TEST_LIMITS` to shrink these numbers for the parity rows. Release builds
   compile it out, as with `YJS_TEST_APPLY_DELAY_MS`; it is not a Config field.
+
+## D-327: Only moving streams are protected; large export builds are rate-limited
+Amends D-326; this is the last round on export availability. Later findings of this kind are recorded as known limits.
+In the cloud re-check, holders that never read and restarted every 50 s stayed inside the 60 s protection, so they were
+never candidates: the victim got 0 successes and 37 refusals in about 4 minutes. They also rebuilt a 199 MiB archive
+about five times a minute.
+- **Only moving streams are protected.** A streaming export is also an eviction candidate once it is 10 s old if it has
+  averaged under 32 KiB/s since it began streaming, even inside its first 60 s. D-326's rule still applies, and an
+  export still building is still never a candidate.
+- **Large builds are limited.** An export of a project over 50 MiB is charged, once its reservation succeeds and before
+  it builds, against 4 builds an hour per user and 4 an hour per client IP. Both are charged together or not at all.
+  Over either limit answers 429 `{"code":"export_rate"}` with `Retry-After`. A refused reservation costs nothing, and
+  smaller exports are never charged.
+- **Known limit.** A client that never reads still absorbs its socket buffers at once: several MiB on a fast local link,
+  little on the internet, where its receive window bounds it. Its average therefore stays above the floor for about
+  (absorbed bytes / 32 KiB/s) seconds. The parity rows use a 2 MiB/s floor for this reason (`EXPORT_TEST_LIMITS`, which
+  gains `grace_ms`, `moving_floor` and `large_bytes`).
