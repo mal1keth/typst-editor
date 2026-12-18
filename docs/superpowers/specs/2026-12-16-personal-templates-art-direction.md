@@ -1,4 +1,4 @@
-> Design reference from the 2026-12-16 build. Paths under `/private/tmp/...` (mocks, comps, screenshots) were working files and are not kept; the text is the source.
+> Design reference from the 2026-12-16 build. Paths under `design/` (mocks, comps, screenshots) were working files in the build's scratch folder and are not kept; the text is the source.
 
 # Design specs: the eight "Personal" templates
 
@@ -26,7 +26,7 @@ Implement each section as written. If something cannot be built as specified, re
 - **Drawn stars** are 5-point polygons: outer radius r, inner radius 0.45 r (0.41 r in the certificate), first
   point straight up.
 - **Reference comps** (rough sketches I rendered to test sizes; this text wins where they differ):
-  `/private/tmp/claude-501/s/362332880261/scratchpad/design/comps/<slug>-p<n>.png` and `<slug>-thumb.png`.
+  `design/comps/<slug>-p<n>.png` and `<slug>-thumb.png`.
 
 ---
 

@@ -517,9 +517,9 @@ T-11…T-18: palette, typography, layout, decoration and thumbnail. Implement yo
 written, and its "Conventions" section.
 
 **References:**
-- Comps: `/private/tmp/claude-501/s/362332880261/scratchpad/design/comps/<slug>-p<n>.png`. The text wins
+- Comps (in the build's scratch folder, not kept): `design/comps/<slug>-p<n>.png`. The text wins
   where they differ.
-- Rough comp sources: `/private/tmp/claude-501/s/362332880261/scratchpad/design/probe/`. You may read them
+- Rough comp sources (same folder): `design/probe/`. You may read them
   for drawing technique, but they hard-code content and are not templates.
 
 **Your template must:**
@@ -554,9 +554,9 @@ Decision: `docs/superpowers/specs/2026-12-16-format-bar-frames-slate-ui-design.m
 look: sizes, classes, glyphs, states, menus, touch and narrow panes, and EditorPanel. That includes the
 trailing spacer span and the hidden scrollbar with a right-edge fade.
 Everything else in D-005 stands: commands, keymap, roving tabindex, portals, ARIA and focus handling.
-- Reference screenshots: `/private/tmp/claude-501/s/362332880261/scratchpad/design/shots/` (2x-bar-*.png,
+- Reference screenshots (in the build's scratch folder, not kept): `design/shots/` (2x-bar-*.png,
   phone-*.png).
-- Reference mock: `/private/tmp/claude-501/s/362332880261/scratchpad/design/mock/index.html`.
+- Reference mock (same folder): `design/mock/index.html`.
 The text wins where they differ.
 Applies to: U-04
 

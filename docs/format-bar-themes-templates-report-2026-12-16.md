@@ -60,8 +60,8 @@ the owner on 2026-12-16. Everything below is on branch `feat/format-bar-themes-t
   - **Sync:** a toolbar edit made in one tab shows in a freshly opened second tab (it reached the server).
   - **Touch:** with touch emulation, the bar is 46 px tall.
 - **Screenshots** (format bar and menus, Paper and Slate in light and dark, the phone layout, all eight
-  templates in the app, CLI thumbnails) are in
-  `~/Library/Application Support/Claude/side-session-notes/local_e35bba42-6c5e-4202-a4a4-8ec5ae7b495d/format-bar-themes-templates-shots/`.
+  templates in the app, CLI thumbnails) are in a local notes folder outside the repository
+  (`format-bar-themes-templates-shots/`); they are not committed.
 - **Reviews:** independent reviewers read each wave three ways: against the spec, cold, and against the
   workers' evidence.
   - Their findings became fix leaves: tooling bugs, missing tests, unwrapping that broke markup, Devanagari
