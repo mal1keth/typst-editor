@@ -7,6 +7,7 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::{Cursor, Read, Seek, SeekFrom, Write};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
@@ -53,8 +54,49 @@ pub const EXPORT_STALL: Duration = Duration::from_secs(60);
 /// Longest wait for an export or import slot (D-323).
 const SLOT_WAIT: Duration = Duration::from_secs(30);
 
-/// At most two exports hold a slot at once, from the build until the body is sent or abandoned
-/// (D-316.2, D-323.1).
+/// Most bytes of unlinked export files that may be streaming at once (D-325.2).
+pub const EXPORT_STREAM_BUDGET_BYTES: u64 = 1024 * 1024 * 1024;
+
+/// Bytes of export files still streaming (D-325.2).
+static STREAMING_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// Bytes reserved against the streaming budget; given back on drop.
+#[derive(Debug)]
+pub struct StreamReservation {
+    counter: &'static AtomicU64,
+    bytes: u64,
+}
+
+impl StreamReservation {
+    /// Reserves `bytes` when `in_use + bytes` stays within `budget` (compare-and-swap loop).
+    fn reserve_in(counter: &'static AtomicU64, budget: u64, bytes: u64) -> Option<StreamReservation> {
+        let mut cur = counter.load(Ordering::SeqCst);
+        loop {
+            let next = cur.checked_add(bytes).filter(|n| *n <= budget)?;
+            match counter.compare_exchange(cur, next, Ordering::SeqCst, Ordering::SeqCst) {
+                Ok(_) => return Some(StreamReservation { counter, bytes }),
+                Err(seen) => cur = seen,
+            }
+        }
+    }
+
+    /// Whether `bytes` would fit now; reserves nothing.
+    fn fits_in(counter: &AtomicU64, budget: u64, bytes: u64) -> bool {
+        counter.load(Ordering::SeqCst).checked_add(bytes).is_some_and(|n| n <= budget)
+    }
+}
+
+impl Drop for StreamReservation {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(self.bytes, Ordering::SeqCst);
+    }
+}
+
+fn exports_busy() -> AppError {
+    AppError::json(StatusCode::SERVICE_UNAVAILABLE, "Too many exports in progress. Try again shortly.")
+}
+
+/// At most two exports build at once; the slot is dropped before the body streams (D-316.2, D-325.1).
 static EXPORT_SLOTS: std::sync::LazyLock<Arc<Semaphore>> = std::sync::LazyLock::new(|| Arc::new(Semaphore::new(2)));
 
 /// At most one import decompresses at a time (D-318).
@@ -318,6 +360,12 @@ fn is_junk(name: &str) -> bool {
 
 /// Reads and validates an archive without touching disk (D-313).
 pub fn read_archive(bytes: &[u8], limits: ImportLimits) -> Result<Archive, AppError> {
+    read_archive_counted(bytes, limits, &mut 0)
+}
+
+/// As `read_archive`; `inflated` receives the bytes inflated so far, on success and on failure
+/// (D-325.3): at most `max_file_bytes + 1` for the entry that is refused.
+pub fn read_archive_counted(bytes: &[u8], limits: ImportLimits, inflated: &mut u64) -> Result<Archive, AppError> {
     let not_zip = || bad("Not a zip archive");
     let mut zip = ZipArchive::new(Cursor::new(bytes)).map_err(|_| not_zip())?;
     let listed = central_names(bytes);
@@ -362,6 +410,7 @@ pub fn read_archive(bytes: &[u8], limits: ImportLimits) -> Result<Archive, AppEr
             .take(limits.max_file_bytes + 1)
             .read_to_end(&mut data)
             .map_err(|_| not_zip())?;
+        *inflated += data.len() as u64;
         if data.len() as u64 > limits.max_file_bytes {
             return Err(limits.file_error(&name));
         }
@@ -427,13 +476,22 @@ async fn export_zip(
     require_project_access(&state, &s, &id, Permission::Read).await?;
     let guard = UserExportGuard::acquire(&s.user_id)
         .ok_or_else(|| AppError::json(StatusCode::TOO_MANY_REQUESTS, "An export is already in progress."))?;
+    let (st, i) = (state.storage.clone(), id.clone());
+    let total: u64 = blocking(move || Ok(st.list_files(&i)?.iter().map(|e| e.size_bytes).sum())).await?;
+    if !StreamReservation::fits_in(&STREAMING_BYTES, EXPORT_STREAM_BUDGET_BYTES, total) {
+        return Err(exports_busy());
+    }
     let permit = slot(&EXPORT_SLOTS, "exports").await?;
     state.collab.flush_project(&id).await;
     let project = load_project(&state, &id).await?;
     let (st, i) = (state.storage.clone(), id.clone());
     let (file, size) = blocking(move || build_export_file(&st, &i)).await?;
+    // The slot covers only the build (D-325.1); the streaming budget covers the unlinked file.
+    drop(permit);
+    let reservation = StreamReservation::reserve_in(&STREAMING_BYTES, EXPORT_STREAM_BUDGET_BYTES, size)
+        .ok_or_else(exports_busy)?;
     let (tx, rx) = tokio::sync::mpsc::channel(4);
-    tokio::spawn(produce_export(tokio::fs::File::from_std(file), tx, EXPORT_STALL, (permit, guard)));
+    tokio::spawn(produce_export(tokio::fs::File::from_std(file), tx, EXPORT_STALL, (reservation, guard)));
     let stream = futures_util::stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|item| (item, rx)) });
     let mut res = Response::new(axum::body::Body::from_stream(stream));
     res.headers_mut().insert(header::CONTENT_LENGTH, HeaderValue::from(size));
@@ -476,7 +534,21 @@ async fn import_zip(
     state.write_budget.take(&s.user_id, s.is_guest, WRITE_MIN_CHARGE).map_err(refusal)?;
     let permit = slot(&IMPORT_SLOTS, "imports").await?;
     let limits = ImportLimits::for_caller(s.is_guest);
-    let archive = blocking(move || read_archive(&body, limits)).await?;
+    let mut inflated = 0u64;
+    let read = blocking(move || {
+        let r = read_archive_counted(&body, limits, &mut inflated);
+        Ok((r, inflated))
+    })
+    .await?;
+    let (archive, inflated) = read;
+    let archive = match archive {
+        Ok(a) => a,
+        Err(e) => {
+            // A refused archive still paid for what it inflated, beyond the minimum taken above.
+            state.write_budget.drain(&s.user_id, s.is_guest, inflated.saturating_sub(WRITE_MIN_CHARGE));
+            return Err(e);
+        }
+    };
     let total: u64 = archive.files.iter().map(|(_, d)| d.len() as u64).sum();
     state
         .write_budget
@@ -652,6 +724,48 @@ mod tests {
         assert!(UserExportGuard::acquire_in(&SET, "v").is_some());
         drop(a);
         assert!(UserExportGuard::acquire_in(&SET, "u").is_some());
+    }
+
+    #[test]
+    fn stream_budget_reserves_refuses_and_releases() {
+        static C: AtomicU64 = AtomicU64::new(0);
+        assert!(StreamReservation::fits_in(&C, 100, 100));
+        assert!(!StreamReservation::fits_in(&C, 100, 101));
+        let a = StreamReservation::reserve_in(&C, 100, 60).unwrap();
+        assert_eq!(C.load(Ordering::SeqCst), 60);
+        // The pre-check refuses without reserving.
+        assert!(!StreamReservation::fits_in(&C, 100, 41));
+        assert_eq!(C.load(Ordering::SeqCst), 60);
+        assert!(StreamReservation::reserve_in(&C, 100, 41).is_none());
+        assert_eq!(C.load(Ordering::SeqCst), 60);
+        let b = StreamReservation::reserve_in(&C, 100, 40).unwrap();
+        assert_eq!(C.load(Ordering::SeqCst), 100);
+        drop(a);
+        assert_eq!(C.load(Ordering::SeqCst), 40);
+        drop(b);
+        assert_eq!(C.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn read_archive_reports_the_inflated_bytes() {
+        let z = zip_of(&[("main.typ", Some(b"12345")), ("d/x.txt", Some(b"123"))]);
+        let mut inflated = 0;
+        let a = read_archive_counted(&z, lim(), &mut inflated).unwrap();
+        let total: u64 = a.files.iter().map(|(_, d)| d.len() as u64).sum();
+        assert_eq!((inflated, total), (8, 8));
+        // A refused archive: one entry over the file cap inflates at most the cap plus one.
+        let big = vec![0u8; GUEST_MAX_FILE_BYTES as usize + 1000];
+        let z = zip_of(&[("g.bin", Some(&big))]);
+        let mut inflated = 0;
+        assert!(read_archive_counted(&z, ImportLimits::for_caller(true), &mut inflated).is_err());
+        assert_eq!(inflated, GUEST_MAX_FILE_BYTES + 1);
+        // Over the total cap: the entries read so far are all counted.
+        let chunk = vec![0u8; 20 * 1024 * 1024];
+        let entries: Vec<(String, Option<&[u8]>)> = (0..6).map(|i| (format!("f{i}.bin"), Some(chunk.as_slice()))).collect();
+        let refs: Vec<(&str, Option<&[u8]>)> = entries.iter().map(|(n, d)| (n.as_str(), *d)).collect();
+        let mut inflated = 0;
+        assert!(read_archive_counted(&zip_of(&refs), lim(), &mut inflated).is_err());
+        assert_eq!(inflated, 6 * 20 * 1024 * 1024);
     }
 
     #[test]

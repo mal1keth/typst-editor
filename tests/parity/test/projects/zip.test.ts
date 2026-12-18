@@ -472,3 +472,49 @@ describe.skipIf(TARGET === "node")("import is budgeted and its name limited (D-3
     expect(ok.status).toBe(201);
   });
 });
+
+describe.skipIf(TARGET === "node")("export slots cover only the build; imports pay for what they inflate (D-325)", () => {
+  it("exports for a third user while two others' exports are stalled", async () => {
+    const mk = async (label: string): Promise<{ id: string; cookie: string }> => {
+      const u = createUser(db, label);
+      const id = createProject(
+        server,
+        db,
+        u,
+        { "main.typ": Buffer.from("= Big\n"), "blob.bin": randomBytes(24 * MIB) },
+        { name: label },
+      );
+      return { id, cookie: await authCookie(u) };
+    };
+    const [a, b, c] = [await mk("Stalled A"), await mk("Stalled B"), await mk("Exporter C")];
+    const stalled = [await stalledExport(a.id, a.cookie), await stalledExport(b.id, b.cookie)];
+    try {
+      expect(stalled.map((s) => s.status)).toEqual([200, 200]);
+      const t0 = Date.now();
+      const res = await request(server, "GET", `/api/projects/${c.id}/zip`, { cookie: c.cookie });
+      expect(res.status).toBe(200);
+      expect(Date.now() - t0).toBeLessThan(10_000);
+    } finally {
+      for (const s of stalled) s.req.destroy();
+    }
+  }, 90_000);
+
+  it("charges a guest for what a refused archive inflated", async () => {
+    const g = createGuest(db);
+    const gc = await authCookie(g);
+    const bomb = makeZip([{ name: "z.bin", data: Buffer.alloc(25 * MIB) }]);
+    const statuses: number[] = [];
+    for (let i = 0; i < 5 && statuses.at(-1) !== 429; i++) {
+      const r = await importZip(bomb, { cookie: gc });
+      statuses.push(r.status);
+      if (r.status === 413) expect(r.json<{ code: string }>().code).toBe("guest_file_limit");
+      else expect(r.json<{ code: string }>().code).toBe("write_budget");
+    }
+    expect(statuses.at(-1)).toBe(429);
+  }, 60_000);
+
+  it("still imports a normal archive for a signed-in user", async () => {
+    const r = await importZip(makeZip([{ name: "main.typ", data: "= Fine\n" }]));
+    expect(r.status).toBe(201);
+  });
+});

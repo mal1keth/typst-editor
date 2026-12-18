@@ -1796,3 +1796,17 @@ From the security review of the Stage C pull request.
   `write_budget`. The import slot waits at most 30 s, then 503.
 - **Name.** `?name=` is limited to 200 characters (400 "Name is too long"). Main has no project-name limit; a later
   project-name limit should align with this one.
+
+## D-325: Export slots cover only the build; a 1 GiB budget bounds streaming exports; imports pay for what they inflate
+Amends D-323. The cloud re-check of the Stage C pull request found one new problem and one note.
+- **Slow downloads.** D-323 held the two export slots for the whole download, so two live slow downloads made exports
+  unavailable to everyone. A 200 MiB export at 70 KiB/s holds a slot for about 50 minutes. The slots are again held
+  only while the archive is built.
+- **Pinned disk.** Disk held by exports still streaming is now bounded by a process-wide budget of 1 GiB
+  (`EXPORT_STREAM_BUDGET_BYTES`). Before building, the project's total is checked against what is left. After building,
+  the archive's size is reserved. Either failing answers 503 "Too many exports in progress". The reservation is
+  released when its producer task ends.
+- **What stays.** The 60 s stall timer and one export per user are unchanged.
+- **Imports.** A refused archive was charged only 64 KiB, though it may have inflated up to 100 MiB. `read_archive` now
+  reports the bytes it inflated. A refused import drains them from the write budget (`WriteBudget::drain`, which takes
+  what is available and never refuses), and an accepted one is charged its total as before.
