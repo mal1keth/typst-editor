@@ -8,7 +8,7 @@ import type { FileEntry } from "@/lib/api";
 import { perf } from "@/lib/perf";
 import { rendererWasmUrl } from "@/lib/typst-wasm";
 import { compileDelay, trapAction } from "@/lib/compile-schedule";
-import type { JumpTarget, PreviewPosition } from "@/lib/jump";
+import type { JumpTarget, PreviewPosition, TextBox } from "@/lib/jump";
 import { openLiveDoc, runOnRenderer, type LiveDoc, type RenderDoc } from "@/lib/render-doc";
 
 // Version must match installed @myriaddreamin/typst-ts-* npm packages.
@@ -76,6 +76,8 @@ interface WorkerReply {
   jumpSerial?: number;
   target?: JumpTarget | null;
   positions?: PreviewPosition[];
+  box?: TextBox | null;
+  unsupported?: boolean;
 }
 
 /** Ids for snapshots when perf is off: unique and increasing across LiveDocs (the preview decides which pages are current by artifactId). */
@@ -520,6 +522,21 @@ export function useTypstCompiler(
     }
   }, []);
 
+  const unsupportedRef = useRef(false);
+
+  const textAt = useCallback(async (page: number, x: number, y: number, artifactId: number): Promise<TextBox | null> => {
+    if (compileGuardRef.current.busy || unsupportedRef.current) return null;
+    try {
+      const shown = shownRef.current;
+      const serial = artifactId === shown.artifactId ? shown.serial : 0;
+      const r = await sendToWorker({ type: "text-at", page, x, y, serial }, 2000);
+      if (r.unsupported) unsupportedRef.current = true;
+      return r.box ?? null;
+    } catch {
+      return null;
+    }
+  }, []);
+
   // At most one jump-cursor request in flight; a newer call replaces any queued one
   // (superseded calls resolve []).
   const cursorFlightRef = useRef<{
@@ -563,6 +580,7 @@ export function useTypstCompiler(
     doc,
     triggerCompile,
     jumpFromClick,
+    textAt,
     locateCursor,
   };
 }

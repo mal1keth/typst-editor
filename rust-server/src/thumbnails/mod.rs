@@ -1,0 +1,307 @@
+//! Template thumbnails: registry, per-slug debounce and one render worker (D-014, D-026).
+
+pub mod render;
+
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
+
+use tokio::sync::mpsc;
+
+use crate::config::Config;
+use crate::db::Db;
+use crate::error::AppError;
+use crate::state::Shutdown;
+use crate::templates::is_valid_template_slug;
+
+struct Inner {
+    config: Arc<Config>,
+    db: Db,
+    shutdown: Shutdown,
+    /// project id -> template slug.
+    registry: Mutex<HashMap<String, String>>,
+    /// slug -> generation of its latest schedule call; a timer fires only if still current.
+    generations: Mutex<HashMap<String, u64>>,
+    /// Slugs queued or rendering right now, so start-up does not render a slug twice.
+    active: Mutex<HashSet<String>>,
+    queue: OnceLock<mpsc::UnboundedSender<String>>,
+}
+
+#[derive(Clone)]
+pub struct Thumbnails {
+    inner: Arc<Inner>,
+}
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+impl Thumbnails {
+    pub fn new(config: Arc<Config>, db: Db, shutdown: Shutdown) -> Thumbnails {
+        Thumbnails {
+            inner: Arc::new(Inner {
+                config,
+                db,
+                shutdown,
+                registry: Mutex::new(HashMap::new()),
+                generations: Mutex::new(HashMap::new()),
+                active: Mutex::new(HashSet::new()),
+                queue: OnceLock::new(),
+            }),
+        }
+    }
+
+    /// The render queue sender; the single worker task is spawned on first use.
+    fn queue(&self) -> &mpsc::UnboundedSender<String> {
+        self.inner.queue.get_or_init(|| {
+            let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+            let inner = self.inner.clone();
+            tokio::spawn(async move {
+                loop {
+                    let slug = tokio::select! {
+                        _ = inner.shutdown.wait() => break,
+                        s = rx.recv() => match s { Some(s) => s, None => break },
+                    };
+                    // Dropping the render future on shutdown kills the child (kill_on_drop).
+                    tokio::select! {
+                        _ = inner.shutdown.wait() => break,
+                        _ = render::render_thumbnail(&inner.config, &inner.db, &slug) => {}
+                    }
+                    lock(&inner.active).remove(&slug);
+                }
+            });
+            tx
+        })
+    }
+
+    /// Removes leftover temp files, registers every template project and schedules a
+    /// render for each whose PNG is missing.
+    pub async fn start(&self) {
+        let dir = render::thumbnails_dir(&self.inner.config);
+        let cleanup_dir = dir.clone();
+        let cleaned = tokio::task::spawn_blocking(move || remove_stale_temp_files(&cleanup_dir)).await;
+        match cleaned {
+            Ok(Err(e)) => tracing::warn!("Thumbnails: could not remove leftover temp files: {e}"),
+            Err(e) => tracing::warn!("Thumbnails: could not remove leftover temp files: {e}"),
+            Ok(Ok(())) => {}
+        }
+        let rows = self
+            .inner
+            .db
+            .call(|conn| {
+                let mut stmt = conn.prepare(
+                    "SELECT id, template_slug FROM projects WHERE is_template = 1 AND template_slug IS NOT NULL",
+                )?;
+                let rows = stmt
+                    .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                Ok(rows)
+            })
+            .await;
+        let rows = match rows {
+            Ok(r) => r,
+            Err(e) => {
+                tracing::warn!("Thumbnails: could not list template projects: {e:?}");
+                return;
+            }
+        };
+        for (id, slug) in rows {
+            if !is_valid_template_slug(&slug) {
+                continue;
+            }
+            self.register_template_project(&id, &slug);
+            // Checked in this order: a render that finishes in between has its PNG in place.
+            let busy = lock(&self.inner.active).contains(&slug);
+            if !busy && !dir.join(format!("{slug}.png")).exists() {
+                self.schedule(&slug, Duration::ZERO);
+            }
+        }
+    }
+
+    /// Call after a project's files change: schedules a re-render if it is a template.
+    pub fn notify_project_changed(&self, project_id: &str) {
+        let slug = lock(&self.inner.registry).get(project_id).cloned();
+        if let Some(slug) = slug {
+            self.schedule(&slug, self.inner.config.thumbnail_debounce);
+        }
+    }
+
+    pub fn register_template_project(&self, project_id: &str, slug: &str) {
+        lock(&self.inner.registry).insert(project_id.to_string(), slug.to_string());
+    }
+
+    pub fn unregister_template_project(&self, project_id: &str) {
+        lock(&self.inner.registry).remove(project_id);
+    }
+
+    /// Renders `slug` once `delay` has passed without another call for the same slug.
+    pub fn schedule(&self, slug: &str, delay: Duration) {
+        let generation = {
+            let mut gens = lock(&self.inner.generations);
+            let g = gens.entry(slug.to_string()).or_insert(0);
+            *g += 1;
+            *g
+        };
+        let this = self.clone();
+        let slug = slug.to_string();
+        tokio::spawn(async move {
+            tokio::select! {
+                _ = this.inner.shutdown.wait() => return,
+                _ = tokio::time::sleep(delay) => {}
+            }
+            {
+                let mut gens = lock(&this.inner.generations);
+                if gens.get(&slug) != Some(&generation) {
+                    return; // replaced by a newer schedule call
+                }
+                gens.remove(&slug);
+            }
+            lock(&this.inner.active).insert(slug.clone());
+            let _ = this.queue().send(slug);
+        });
+    }
+
+    pub fn thumbnail_file(&self, slug: &str) -> Result<PathBuf, AppError> {
+        if !is_valid_template_slug(slug) {
+            return Err(AppError::invalid_path());
+        }
+        Ok(render::thumbnails_dir(&self.inner.config).join(format!("{slug}.png")))
+    }
+}
+
+/// Deletes temp outputs (`^\..*\.tmp\.png$`) left by renders a previous process did not finish.
+fn remove_stale_temp_files(dir: &std::path::Path) -> std::io::Result<()> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(e) => e,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    for entry in entries {
+        let entry = entry?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with('.') && name.ends_with(".tmp.png") && name.len() > ".tmp.png".len() {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::render::{failure_reason, first_time, imports_typst_package, RenderError};
+    use super::*;
+    use std::sync::atomic::AtomicBool;
+
+    fn test_thumbnails(dir: &std::path::Path) -> Thumbnails {
+        let data = dir.to_string_lossy().into_owned();
+        let config = Config::from_lookup(move |k| (k == "DATA_DIR").then(|| data.clone())).unwrap();
+        let state = crate::state::AppState::new(config).unwrap();
+        state.thumbnails
+    }
+
+    #[test]
+    fn failure_reason_is_short() {
+        let stderr = format!("\n  error: unknown variable: oops  \n\n second\nthird\nfourth\n{}", "x".repeat(5000));
+        let r = failure_reason(&RenderError::Typst { stderr, status: "1".into() });
+        assert_eq!(r, "error: unknown variable: oops / second / third");
+        let long = "y".repeat(5000);
+        let r = failure_reason(&RenderError::Typst { stderr: long, status: "1".into() });
+        assert_eq!(r.chars().count(), 301);
+        assert!(r.ends_with('…'));
+        let r = failure_reason(&RenderError::Typst { stderr: "  \n".into(), status: "exit status: 1".into() });
+        assert_eq!(r, "typst exited with exit status: 1");
+        assert_eq!(failure_reason(&RenderError::TimedOut(Duration::from_secs(20))), "timed out after 20 s");
+        assert_eq!(failure_reason(&RenderError::TimedOut(Duration::from_millis(150))), "timed out after 0.15 s");
+    }
+
+    #[test]
+    fn missing_binary_warns_once() {
+        let flag = AtomicBool::new(false);
+        assert!(first_time(&flag));
+        assert!(!first_time(&flag));
+        assert!(!first_time(&flag));
+    }
+
+    #[test]
+    fn imports_typst_package_scan() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path();
+        std::fs::write(p.join("main.typ"), "#import \"lib.typ\": x").unwrap();
+        std::fs::write(p.join("notes.txt"), "#import \"@preview/x:0.1.0\"").unwrap();
+        assert!(!imports_typst_package(p).unwrap());
+        std::fs::create_dir_all(p.join("a/b")).unwrap();
+        std::fs::write(p.join("a/b/deep.typ"), "#import \"@local/pkg:1.0.0\": y").unwrap();
+        assert!(imports_typst_package(p).unwrap());
+        std::fs::remove_file(p.join("a/b/deep.typ")).unwrap();
+        // Over 1 MiB: skipped.
+        let mut big = "#import \"@preview/x:0.1.0\"\n".to_string();
+        big.push_str(&" ".repeat(1024 * 1024));
+        std::fs::write(p.join("big.typ"), big).unwrap();
+        assert!(!imports_typst_package(p).unwrap());
+        // Symlinks are not followed.
+        #[cfg(unix)]
+        {
+            let other = tempfile::tempdir().unwrap();
+            std::fs::write(other.path().join("pkg.typ"), "#import \"@preview/x:0.1.0\"").unwrap();
+            std::os::unix::fs::symlink(other.path().join("pkg.typ"), p.join("link.typ")).unwrap();
+            std::os::unix::fs::symlink(other.path(), p.join("linkdir")).unwrap();
+            assert!(!imports_typst_package(p).unwrap());
+        }
+    }
+
+    #[tokio::test]
+    async fn thumbnail_file_rejects_invalid_slugs() {
+        let dir = tempfile::tempdir().unwrap();
+        let t = test_thumbnails(dir.path());
+        for bad in ["../x", "a/b", "", "Bad", "legal"] {
+            assert!(t.thumbnail_file(bad).is_err(), "{bad}");
+        }
+        assert_eq!(
+            t.thumbnail_file("gst-invoice").unwrap(),
+            t.inner.config.data_dir.join("thumbnails").join("gst-invoice.png")
+        );
+    }
+
+    #[tokio::test]
+    async fn schedule_coalesces_per_slug() {
+        let dir = tempfile::tempdir().unwrap();
+        let t = test_thumbnails(dir.path());
+        // Nothing is registered in the DB, so renders are no-ops; observe the generation map.
+        for _ in 0..5 {
+            t.schedule("a", Duration::from_millis(80));
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(lock(&t.inner.generations).get("a"), Some(&5));
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        // Only the last timer fired and cleared the entry.
+        assert!(lock(&t.inner.generations).get("a").is_none());
+    }
+
+    #[tokio::test]
+    async fn notify_schedules_only_registered_projects() {
+        let dir = tempfile::tempdir().unwrap();
+        let t = test_thumbnails(dir.path());
+        t.notify_project_changed("p1");
+        assert!(lock(&t.inner.generations).is_empty());
+        t.register_template_project("p1", "slug-a");
+        t.notify_project_changed("p1");
+        assert_eq!(lock(&t.inner.generations).get("slug-a"), Some(&1));
+        t.unregister_template_project("p1");
+        t.notify_project_changed("p1");
+        assert_eq!(lock(&t.inner.generations).get("slug-a"), Some(&1));
+    }
+
+    #[test]
+    fn stale_temp_files_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path();
+        for n in [".a.12345678.tmp.png", "a.png", "keep.tmp.png"] {
+            std::fs::write(p.join(n), b"x").unwrap();
+        }
+        remove_stale_temp_files(p).unwrap();
+        assert!(!p.join(".a.12345678.tmp.png").exists());
+        assert!(p.join("a.png").exists());
+        assert!(p.join("keep.tmp.png").exists());
+    }
+}

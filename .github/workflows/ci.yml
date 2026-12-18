@@ -48,12 +48,9 @@ jobs:
       - name: Compiler release script checks
         run: node --test wasm/typst-ts-compiler/test/build-guards.test.mjs wasm/typst-ts-compiler/test/pin.test.mjs
 
-      - name: Server tests
-        run: pnpm --filter @typst-editor/server test
-
       # formatCommands.render.fuzz.test.ts compiles to HTML with the Typst CLI
       # (D-049). It needs 0.15 or newer: 0.14's HTML export drops equations
-      # (D-051). Thumbnails and the browser stay on the Dockerfile's 0.14.
+      # (D-051). Thumbnails and the browser stay on rust-server/Dockerfile's 0.14.
       - name: Install Typst 0.15.1 for the render fuzz test
         run: |
           version=0.15.1
@@ -76,9 +73,6 @@ jobs:
         env:
           TYPST_BIN: ${{ runner.temp }}/bin/typst
         run: pnpm --filter @typst-editor/web test
-
-      - name: Type-check server
-        run: pnpm --filter @typst-editor/server type-check
 
       - name: Type-check web
         run: pnpm --filter @typst-editor/web type-check
@@ -103,14 +97,14 @@ jobs:
         with:
           node-version: 22
 
-      # The version and amd64 digest come from the Dockerfile's ARG lines, so
+      # The version and amd64 digest come from rust-server/Dockerfile's ARG lines, so
       # the templates are checked with the CLI that renders their thumbnails.
-      - name: Install the Typst CLI pinned in the Dockerfile
+      - name: Install the Typst CLI pinned in rust-server/Dockerfile
         run: |
-          version=$(sed -n 's/^ARG TYPST_VERSION=//p' Dockerfile)
-          sha256=$(sed -n 's/^ARG TYPST_SHA256_AMD64=//p' Dockerfile)
+          version=$(sed -n 's/^ARG TYPST_VERSION=//p' rust-server/Dockerfile)
+          sha256=$(sed -n 's/^ARG TYPST_SHA256_AMD64=//p' rust-server/Dockerfile)
           if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && "$sha256" =~ ^[0-9a-f]{64}$ ]]; then
-            echo "Could not read TYPST_VERSION and TYPST_SHA256_AMD64 from the Dockerfile" >&2
+            echo "Could not read TYPST_VERSION and TYPST_SHA256_AMD64 from rust-server/Dockerfile" >&2
             exit 1
           fi
           if [ "$(uname -m)" != x86_64 ]; then
@@ -130,13 +124,148 @@ jobs:
       - name: Check templates
         run: bash templates/check.sh
 
-  docker:
-    name: Docker image
+  rust:
+    name: Rust (build, test, clippy)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+        working-directory: rust-server
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # The same toolchain the image builds with: the FROM rust:<version> line.
+      - name: Install the Rust toolchain pinned in rust-server/Dockerfile
+        run: |
+          version=$(sed -n 's/^FROM rust:\([0-9][0-9.]*\)-.*/\1/p' "$GITHUB_WORKSPACE/rust-server/Dockerfile" | head -n 1)
+          if ! [[ "$version" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?$ ]]; then
+            echo "Could not read the Rust version (FROM rust:<version>-...) from rust-server/Dockerfile" >&2
+            exit 1
+          fi
+          rustup toolchain install "$version" --profile minimal --component clippy --no-self-update
+          rustup default "$version"
+          rustc --version
+
+      - name: Build
+        run: cargo build --locked
+
+      - name: Test
+        run: cargo test --locked
+
+      - name: Clippy
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+  parity:
+    name: Parity suite (Rust)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+          cache: pnpm
+
+      # apps/web links the pinned compiler from wasm/dist; fetch.sh verifies
+      # and unpacks it. Never build it here (D-027).
+      - name: Fetch the pinned compiler
+        run: |
+          bash wasm/typst-ts-compiler/fetch.sh
+          test -f wasm/dist/typst-ts-web-compiler/FETCHED.json
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      # The same toolchain the image builds with: the FROM rust:<version> line.
+      - name: Install the Rust toolchain pinned in rust-server/Dockerfile
+        run: |
+          version=$(sed -n 's/^FROM rust:\([0-9][0-9.]*\)-.*/\1/p' "$GITHUB_WORKSPACE/rust-server/Dockerfile" | head -n 1)
+          if ! [[ "$version" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?$ ]]; then
+            echo "Could not read the Rust version (FROM rust:<version>-...) from rust-server/Dockerfile" >&2
+            exit 1
+          fi
+          rustup toolchain install "$version" --profile minimal --no-self-update
+          rustup default "$version"
+          rustc --version
+
+      # The harness looks for rust-server/target/debug/typst-editor-server.
+      - name: Build the Rust server
+        run: cargo build --locked --manifest-path rust-server/Cargo.toml
+
+      - name: Parity against the Rust server
+        run: pnpm --filter @typst-editor/parity test:rust
+
+  # I12a (ws-review-fixes-plan.md §4, WS-14): the WebSocket protections at their default limits on the
+  # release build, the build the VPS runs. The suite sets no YJS_TEST_LIMITS of its own; rows that need a
+  # smaller limit set it per server. attack.test.ts adds honest heavy rows here (a replace-all, about 60 s of
+  # whole-state typing on a V2_MAX document); the three apply-process kill tests skip themselves, because
+  # their delay hook (YJS_TEST_APPLY_DELAY_MS, D-091) exists only in debug builds.
+  parity-release:
+    name: WebSocket parity on the release build (I12a)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Fetch the pinned compiler
+        run: |
+          bash wasm/typst-ts-compiler/fetch.sh
+          test -f wasm/dist/typst-ts-web-compiler/FETCHED.json
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      # The same toolchain the image builds with: the FROM rust:<version> line.
+      - name: Install the Rust toolchain pinned in rust-server/Dockerfile
+        run: |
+          version=$(sed -n 's/^FROM rust:\([0-9][0-9.]*\)-.*/\1/p' "$GITHUB_WORKSPACE/rust-server/Dockerfile" | head -n 1)
+          if ! [[ "$version" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?$ ]]; then
+            echo "Could not read the Rust version (FROM rust:<version>-...) from rust-server/Dockerfile" >&2
+            exit 1
+          fi
+          rustup toolchain install "$version" --profile minimal --no-self-update
+          rustup default "$version"
+          rustc --version
+
+      - name: Build the Rust server (release)
+        run: cargo build --locked --release --manifest-path rust-server/Cargo.toml
+
+      # The six history-diff timing tests are ignored in debug builds (cfg_attr(debug_assertions, ignore)).
+      - name: History diff bounds, timed (release)
+        run: cargo test --locked --release --manifest-path rust-server/Cargo.toml --lib history::diff::bounded_tests
+
+      - name: WebSocket parity against the release build
+        working-directory: tests/parity
+        env:
+          PARITY_TARGET: rust
+          PARITY_RUST_PROFILE: release
+          PARITY_MAX_WORKERS: "2"
+        run: pnpm exec vitest run test/ws/
+
+  docker-rust:
+    name: Docker image (Rust)
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
-      IMAGE: typst-editor:ci
-      VOLUME: typst-editor-ci-data
+      IMAGE: typst-editor-rust:ci
+      VOLUME: typst-editor-rust-ci-data
       DATA: /app/apps/server/data
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -144,28 +273,27 @@ jobs:
           persist-credentials: false
 
       - name: Build the image
-        run: docker build --progress=plain --tag "$IMAGE" .
+        run: docker build --progress=plain --file rust-server/Dockerfile --tag "$IMAGE" .
 
       # Production's volume was written by images that ran as root. Make one
       # the same way: run the server as root (bypassing the entrypoint) until
       # it has created its database and the template projects, then add
       # root-owned leftovers: a stale render temp file, a nested file, and a
       # symlink to /etc/passwd that the entrypoint must not follow. Delete the
-      # thumbnails so the next start has to render them as node.
+      # thumbnails so the next start has to render them as uid 1000.
       - name: Prepare a root-owned data volume
         run: |
           docker volume create "$VOLUME"
-          docker run --detach --name seed --user 0 --entrypoint node \
+          docker run --detach --name seed --user 0 --entrypoint typst-editor-server \
             --env NODE_ENV=production --env JWT_SECRET="$(openssl rand -hex 32)" \
-            --volume "$VOLUME:$DATA" "$IMAGE" --import tsx src/index.ts
-          logs=
+            --volume "$VOLUME:$DATA" "$IMAGE"
+          ok=false
           for _ in $(seq 60); do
-            logs=$(docker logs seed 2>&1)
-            grep -q 'Server running' <<<"$logs" && break
+            if docker exec seed typst-editor-server --healthcheck; then ok=true; break; fi
             sleep 1
           done
-          if ! grep -q 'Server running' <<<"$logs"; then
-            echo "$logs"
+          if [ "$ok" != true ]; then
+            docker logs seed 2>&1 | tail -n 40
             exit 1
           fi
           docker rm --force seed
@@ -202,7 +330,7 @@ jobs:
           EOF
           cat > "$RUNNER_TEMP/check-container.sh" <<'EOF'
           #!/usr/bin/env bash
-          # check-container.sh <container>: the server runs as node, owns its
+          # check-container.sh <container>: the server runs as uid 1000, owns its
           # data, and works (database, Typst CLI, thumbnails, published port).
           set -euo pipefail
           c=$1
@@ -212,7 +340,7 @@ jobs:
           # 1000, with no capabilities left.
           cmdline=$(docker exec "$c" cat /proc/1/cmdline | tr '\0' ' ')
           echo "PID 1: $cmdline"
-          [[ "$cmdline" == "node "* ]] || fail "PID 1 is not node"
+          [[ "$cmdline" == "typst-editor-server"* ]] || fail "PID 1 is not typst-editor-server"
           proc=$(docker exec "$c" cat /proc/1/status)
           grep -E '^(Uid|Gid|Groups|CapPrm|CapEff):' <<<"$proc"
           grep -Eq '^Uid:\s+1000\s+1000\s+1000\s+1000$' <<<"$proc" || fail "PID 1 is not uid 1000"
@@ -220,7 +348,7 @@ jobs:
           grep -Eq '^CapPrm:\s+0+$' <<<"$proc" || fail "PID 1 has permitted capabilities"
           grep -Eq '^CapEff:\s+0+$' <<<"$proc" || fail "PID 1 has effective capabilities"
 
-          # Everything in the volume is node's, and no symlink was followed.
+          # Everything in the volume is 1000's, and no symlink was followed.
           others=$(docker exec "$c" find "$DATA" \( ! -uid 1000 -o ! -gid 1000 \) -printf '%U:%G %p\n')
           [ -z "$others" ] || fail "not owned by 1000:1000: $others"
           [ "$(docker exec "$c" stat -c %u:%g /etc/passwd)" = 0:0 ] || fail "/etc/passwd changed owner"
@@ -234,12 +362,14 @@ jobs:
           code=$(curl -sS -o /dev/null -w '%{http_code}' -X POST http://127.0.0.1:3000/api/auth/guest)
           [ "$code" = 201 ] || fail "creating a guest answered $code"
 
-          # The Typst CLI runs as node and renders every thumbnail into the
+          # The Typst CLI runs as uid 1000 and renders every thumbnail into the
           # volume; the root-owned stale temp file is cleaned up.
-          typst_version=$(docker exec --user node "$c" typst --version)
+          typst_version=$(docker exec --user 1000:1000 "$c" typst --version)
           echo "$typst_version"
-          [[ "$typst_version" == "typst $(sed -n 's/^ARG TYPST_VERSION=//p' Dockerfile)"* ]] \
-            || fail "the image's Typst CLI is not the Dockerfile's version"
+          want=$(sed -n 's/^ARG TYPST_VERSION=//p' rust-server/Dockerfile)
+          [[ "$want" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "no ARG TYPST_VERSION=<x.y.z> line in rust-server/Dockerfile"
+          [[ "$typst_version" == "typst $want"* ]] \
+            || fail "the image's Typst CLI is not rust-server/Dockerfile's version ($want)"
           n=0
           for _ in $(seq 60); do
             n=$(docker exec "$c" find "$DATA/thumbnails" -maxdepth 1 -name '[!.]*.png' | wc -l)

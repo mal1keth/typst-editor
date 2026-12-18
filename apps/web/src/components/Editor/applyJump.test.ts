@@ -134,7 +134,7 @@ describe("applyJump (D-037)", () => {
     expect(src.listeners.size).toBe(0);
   });
 
-  it("4. unsynced source: placed at once, re-placed on sync without flash", async () => {
+  it("4. unsynced source: placed at once, re-placed on sync with flash", async () => {
     const src = new FakeSource();
     const { recs, run, clock, onEnd } = setup({ source: src });
     const res = run();
@@ -145,7 +145,7 @@ describe("applyJump (D-037)", () => {
     clock.t = 1500;
     await syncIt(src);
     expect(recs).toHaveLength(2);
-    expect(recs[1]).toEqual({ anchor: 6, jump: true, scroll: true, flash: false, flashAt: undefined });
+    expect(recs[1]).toEqual({ anchor: 6, jump: true, scroll: true, flash: true, flashAt: 6 });
     expect(res.replacement!.ended).toBe(true);
     expect(onEnd).toHaveBeenCalledTimes(1);
   });

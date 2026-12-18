@@ -1,6 +1,7 @@
 import { useState, useEffect } from "react";
-import { api, type ShareLink } from "@/lib/api";
+import { api, type Collaborator, type ShareLink } from "@/lib/api";
 import { buttonClasses } from "@/components/ui/Button";
+import { Notice } from "@/components/ui/Notice";
 
 interface Props {
   projectId: string;
@@ -12,10 +13,25 @@ export function ShareDialog({ projectId, onClose }: Props) {
   const [permission, setPermission] = useState<"read" | "write">("read");
   const [creating, setCreating] = useState(false);
   const [copiedId, setCopiedId] = useState<string | null>(null);
+  // null: not loaded, or the server has no such route (section hidden)
+  const [people, setPeople] = useState<Collaborator[] | null>(null);
+  const [confirming, setConfirming] = useState<
+    { kind: "link" | "person"; id: string } | null
+  >(null);
+  const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
     loadLinks();
+    loadPeople();
   }, [projectId]);
+
+  async function loadPeople() {
+    try {
+      setPeople(await api.collaborators.list(projectId));
+    } catch {
+      setPeople(null);
+    }
+  }
 
   async function loadLinks() {
     try {
@@ -37,9 +53,34 @@ export function ShareDialog({ projectId, onClose }: Props) {
   }
 
   async function handleRevoke(shareId: string) {
-    await api.shares.revoke(projectId, shareId);
-    await loadLinks();
+    setConfirming(null);
+    setError(null);
+    try {
+      await api.shares.revoke(projectId, shareId);
+      await Promise.all([loadLinks(), loadPeople()]);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Could not revoke the link.");
+    }
   }
+
+  async function handleRemove(userId: string, revokeLinkId?: string) {
+    setConfirming(null);
+    setError(null);
+    try {
+      await api.collaborators.remove(projectId, userId);
+      if (revokeLinkId) await api.shares.revoke(projectId, revokeLinkId);
+      await Promise.all([loadPeople(), loadLinks()]);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Could not remove this person.");
+    }
+  }
+
+  const activeLink = (p: Collaborator) =>
+    !!p.addedViaShareLink && links.some((l) => l.id === p.addedViaShareLink);
+  const othersVia = (p: Collaborator) =>
+    (people ?? []).filter(
+      (o) => o.userId !== p.userId && o.addedViaShareLink === p.addedViaShareLink,
+    ).length;
 
   function copyLink(token: string, id: string) {
     const url = `${window.location.origin}/s/${token}`;
@@ -112,12 +153,137 @@ export function ShareDialog({ projectId, onClose }: Props) {
                   >
                     {copiedId === link.id ? "Copied!" : "Copy"}
                   </button>
-                  <button
-                    onClick={() => handleRevoke(link.id)}
-                    className="rounded px-2 py-1 text-xs text-danger hover:bg-ink/[.06]"
-                  >
-                    Revoke
-                  </button>
+                  {confirming?.kind === "link" && confirming.id === link.id ? (
+                    <>
+                      <span className="self-center text-xs text-muted">
+                        People who joined through this link lose access.
+                      </span>
+                      <button
+                        onClick={() => handleRevoke(link.id)}
+                        className="rounded px-2 py-1 text-xs text-danger hover:bg-ink/[.06]"
+                      >
+                        Confirm revoke
+                      </button>
+                      <button
+                        onClick={() => setConfirming(null)}
+                        className="rounded px-2 py-1 text-xs text-muted hover:bg-ink/[.06]"
+                      >
+                        Cancel
+                      </button>
+                    </>
+                  ) : (
+                    <button
+                      onClick={() => setConfirming({ kind: "link", id: link.id })}
+                      className="rounded px-2 py-1 text-xs text-danger hover:bg-ink/[.06]"
+                    >
+                      Revoke
+                    </button>
+                  )}
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+
+        {error && (
+          <div className="mt-3">
+            <Notice tone="danger">{error}</Notice>
+          </div>
+        )}
+
+        {people && (
+          <div className="mt-4 space-y-2">
+            <h3 className="text-xs font-semibold text-muted">
+              People with access
+            </h3>
+            {people.length === 0 && (
+              <p className="text-xs text-muted">Only you have access.</p>
+            )}
+            {people.map((p) => (
+              <div
+                key={p.userId}
+                className="flex items-center justify-between gap-2 rounded border border-hairline p-2"
+              >
+                <div className="flex min-w-0 flex-1 items-center gap-2">
+                  {p.avatarUrl ? (
+                    <img
+                      src={p.avatarUrl}
+                      alt=""
+                      className="h-6 w-6 rounded-full"
+                    />
+                  ) : (
+                    <span className="flex h-6 w-6 items-center justify-center rounded-full bg-well text-xs text-muted">
+                      {(p.displayName.trim()[0] ?? "?").toUpperCase()}
+                    </span>
+                  )}
+                  <div className="min-w-0">
+                    <div className="truncate text-sm text-ink">
+                      {p.displayName}
+                      {p.githubLogin && (
+                        <span className="ml-1 text-xs text-muted">
+                          @{p.githubLogin}
+                        </span>
+                      )}
+                    </div>
+                    <div className="text-xs text-muted">
+                      {p.permission}
+                      {p.addedViaShareLink && " · Joined through a link"}
+                    </div>
+                    {confirming?.kind === "person" &&
+                      confirming.id === p.userId &&
+                      activeLink(p) && (
+                        <div className="mt-1 text-xs text-muted">
+                          They joined through a link that is still active: anyone with it can
+                          still open the project. Revoke the link to stop that.
+                          {othersVia(p) > 0 &&
+                            ` Revoking it also removes ${othersVia(p)} other ${
+                              othersVia(p) === 1 ? "person" : "people"
+                            } who joined through it.`}
+                        </div>
+                      )}
+                  </div>
+                </div>
+                <div className="flex gap-1">
+                  {confirming?.kind === "person" && confirming.id === p.userId ? (
+                    <>
+                      {activeLink(p) ? (
+                        <>
+                          <button
+                            onClick={() => handleRemove(p.userId)}
+                            className="rounded px-2 py-1 text-xs text-danger hover:bg-ink/[.06]"
+                          >
+                            Remove
+                          </button>
+                          <button
+                            onClick={() => handleRemove(p.userId, p.addedViaShareLink ?? undefined)}
+                            className="rounded px-2 py-1 text-xs text-danger hover:bg-ink/[.06]"
+                          >
+                            Remove and revoke the link
+                          </button>
+                        </>
+                      ) : (
+                        <button
+                          onClick={() => handleRemove(p.userId)}
+                          className="rounded px-2 py-1 text-xs text-danger hover:bg-ink/[.06]"
+                        >
+                          Confirm remove
+                        </button>
+                      )}
+                      <button
+                        onClick={() => setConfirming(null)}
+                        className="rounded px-2 py-1 text-xs text-muted hover:bg-ink/[.06]"
+                      >
+                        Cancel
+                      </button>
+                    </>
+                  ) : (
+                    <button
+                      onClick={() => setConfirming({ kind: "person", id: p.userId })}
+                      className="rounded px-2 py-1 text-xs text-danger hover:bg-ink/[.06]"
+                    >
+                      Remove
+                    </button>
+                  )}
                 </div>
               </div>
             ))}

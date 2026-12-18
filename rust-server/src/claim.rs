@@ -1,0 +1,228 @@
+//! Guest claiming on sign-in (apps/server/src/lib/claim.ts).
+
+use axum::http::{HeaderMap, HeaderValue};
+use rusqlite::{params, TransactionBehavior};
+
+use crate::auth::jwt::verify_session;
+use crate::db::users::delete_user_rows;
+use crate::error::AppError;
+use crate::http::cookies::{get_cookie, set_cookie, CookieOpts};
+use crate::state::AppState;
+
+/// Tells the web app how many documents were moved (read by script).
+const CLAIMED_COOKIE_MAX_AGE: i64 = 120;
+
+pub struct Claimed {
+    pub moved: usize,
+    pub set_cookie: Option<HeaderValue>,
+}
+
+/// Move a guest's projects and edit history to `user_id` and delete the guest, in one
+/// transaction. Only a guest is ever claimed: unless `guest_id` is an existing user with auth
+/// provider "guest", distinct from `user_id`, nothing changes and 0 is returned. Returns the
+/// number of projects moved.
+pub async fn claim_guest_projects(state: &AppState, guest_id: &str, user_id: &str) -> Result<usize, AppError> {
+    if guest_id == user_id {
+        return Ok(0);
+    }
+    let (g, u) = (guest_id.to_owned(), user_id.to_owned());
+    let (moved, removed, links) = state
+        .db
+        .call(move |c| {
+            let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let provider = |id: &str| -> rusqlite::Result<Option<String>> {
+                let mut st = tx.prepare("SELECT auth_provider FROM users WHERE id = ?1")?;
+                let mut rows = st.query(params![id])?;
+                match rows.next()? {
+                    Some(r) => Ok(Some(r.get::<_, String>(0)?)),
+                    None => Ok(None),
+                }
+            };
+            if provider(&g)?.as_deref() != Some("guest") {
+                return Ok((0, Vec::new(), Vec::new()));
+            }
+            match provider(&u)? {
+                None => return Ok((0, Vec::new(), Vec::new())),
+                Some(p) if p == "guest" => return Ok((0, Vec::new(), Vec::new())),
+                Some(_) => {}
+            }
+            let moved = tx.execute("UPDATE projects SET owner_id = ?1 WHERE owner_id = ?2", params![u, g])?;
+            tx.execute("UPDATE edit_history SET user_id = ?1 WHERE user_id = ?2", params![u, g])?;
+            // The guest's share links, which delete_user_rows deletes: revoked below (D-079).
+            let links = {
+                let mut st = tx.prepare("SELECT project_id, id FROM share_links WHERE created_by = ?1")?;
+                let rows = st.query_map(params![g], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+                rows.collect::<rusqlite::Result<Vec<_>>>()?
+            };
+            // The guest owns nothing now, so this deletes no projects.
+            let removed = delete_user_rows(&tx, &g)?;
+            tx.commit()?;
+            Ok((moved, removed, links))
+        })
+        .await?;
+    // Deleted links are revoked like any other (D-079, review M-h): their open sockets close 1013.
+    for (project_id, link_id) in &links {
+        state.collab.revoke_link(project_id, link_id);
+    }
+    crate::cleanup::remove_and_discard(state, &removed).await;
+    Ok(moved)
+}
+
+/// On sign-in as `user_id`: if the request's `token` cookie is a valid session for a guest,
+/// claim that guest's projects and, when any moved, set the `claimed=<n>` cookie. Never fails:
+/// on error the guest is left as it was and sign-in goes on.
+pub async fn claim_from_request(state: &AppState, headers: &HeaderMap, user_id: &str) -> Claimed {
+    match try_claim(state, headers, user_id).await {
+        Ok(moved) if moved > 0 => Claimed {
+            moved,
+            set_cookie: Some(set_cookie(
+                "claimed",
+                &moved.to_string(),
+                &CookieOpts {
+                    max_age: Some(CLAIMED_COOKIE_MAX_AGE),
+                    http_only: false,
+                    secure: state.config.is_production,
+                    same_site_lax: true,
+                },
+            )),
+        },
+        Ok(moved) => Claimed { moved, set_cookie: None },
+        Err(e) => {
+            tracing::error!("Claim: could not move guest documents on sign-in: {e}");
+            Claimed { moved: 0, set_cookie: None }
+        }
+    }
+}
+
+async fn try_claim(state: &AppState, headers: &HeaderMap, user_id: &str) -> Result<usize, AppError> {
+    // Node's readAuthCookie reads only the `token` cookie (no Authorization header here).
+    let Some(token) = get_cookie(headers, "token").filter(|t| !t.is_empty()) else { return Ok(0) };
+    let Some(claims) = verify_session(&state.config.jwt_secret, &token) else { return Ok(0) };
+    claim_guest_projects(state, &claims.user_id, user_id).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::auth::jwt::{sign_session, GUEST_TTL_SECS};
+    use crate::config::Config;
+
+    fn state(dir: &std::path::Path) -> AppState {
+        let data = dir.to_string_lossy().into_owned();
+        AppState::new(Config::from_lookup(move |k| (k == "DATA_DIR").then(|| data.clone())).unwrap()).unwrap()
+    }
+
+    async fn sql(st: &AppState, q: &'static str) {
+        st.db.call(move |c| Ok(c.execute_batch(q)?)).await.unwrap();
+    }
+
+    async fn count(st: &AppState, q: &'static str) -> i64 {
+        st.db.call(move |c| Ok(c.query_row(q, [], |r| r.get(0))?)).await.unwrap()
+    }
+
+    async fn seed(st: &AppState) {
+        sql(
+            st,
+            "INSERT INTO users (id, auth_provider, auth_provider_id, display_name) VALUES
+               ('g1', 'guest', 'g1', 'Guest'), ('u1', 'email', 'u1', 'User'), ('g2', 'guest', 'g2', 'Guest');
+             INSERT INTO projects (id, name, owner_id) VALUES ('p1', 'A', 'g1'), ('p2', 'B', 'g1');
+             INSERT INTO edit_history (id, project_id, user_id, group_id) VALUES ('h1', 'p1', 'g1', 'x');",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn claim_noop_cases() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(dir.path());
+        seed(&st).await;
+        assert_eq!(claim_guest_projects(&st, "g1", "g1").await.unwrap(), 0);
+        assert_eq!(claim_guest_projects(&st, "nobody", "u1").await.unwrap(), 0);
+        assert_eq!(claim_guest_projects(&st, "u1", "g1").await.unwrap(), 0);
+        assert_eq!(claim_guest_projects(&st, "g1", "g2").await.unwrap(), 0);
+        assert_eq!(claim_guest_projects(&st, "g1", "ghost").await.unwrap(), 0);
+        assert_eq!(count(&st, "SELECT count(*) FROM projects WHERE owner_id = 'g1'").await, 2);
+        assert_eq!(claim_guest_projects(&st, "g1", "u1").await.unwrap(), 2);
+        assert_eq!(count(&st, "SELECT count(*) FROM projects WHERE owner_id = 'u1'").await, 2);
+        assert_eq!(count(&st, "SELECT count(*) FROM edit_history WHERE user_id = 'u1'").await, 1);
+        assert_eq!(count(&st, "SELECT count(*) FROM users WHERE id = 'g1'").await, 0);
+        assert_eq!(claim_guest_projects(&st, "g1", "u1").await.unwrap(), 0);
+    }
+
+    fn headers_for(st: &AppState, user: &str) -> HeaderMap {
+        let jwt = sign_session(&st.config.jwt_secret, user, None, GUEST_TTL_SECS);
+        let mut h = HeaderMap::new();
+        h.insert("cookie", HeaderValue::from_str(&format!("token={jwt}")).unwrap());
+        h
+    }
+
+    #[tokio::test]
+    async fn claim_from_request_sets_cookie() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(dir.path());
+        seed(&st).await;
+        let none = claim_from_request(&st, &HeaderMap::new(), "u1").await;
+        assert!(none.moved == 0 && none.set_cookie.is_none());
+        let c = claim_from_request(&st, &headers_for(&st, "g1"), "u1").await;
+        assert_eq!(c.moved, 2);
+        assert_eq!(c.set_cookie.unwrap().to_str().unwrap(), "claimed=2; Max-Age=120; Path=/; SameSite=Lax");
+    }
+
+    #[tokio::test]
+    async fn sign_in_still_succeeds_and_nothing_moves_when_claiming_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(dir.path());
+        seed(&st).await;
+        sql(
+            &st,
+            "CREATE TRIGGER fail_claim BEFORE UPDATE OF owner_id ON projects BEGIN SELECT RAISE(ABORT, 'boom'); END",
+        )
+        .await;
+        let c = claim_from_request(&st, &headers_for(&st, "g1"), "u1").await;
+        assert!(c.moved == 0 && c.set_cookie.is_none());
+        assert_eq!(count(&st, "SELECT count(*) FROM projects WHERE owner_id = 'g1'").await, 2);
+        assert_eq!(count(&st, "SELECT count(*) FROM users WHERE id = 'g1'").await, 1);
+        assert_eq!(count(&st, "SELECT count(*) FROM edit_history WHERE user_id = 'g1'").await, 1);
+    }
+
+    /// Review M-h (D-079): the share links claiming deletes with the guest are revoked, so the
+    /// sockets they raised close; a link of another user stays.
+    #[tokio::test]
+    async fn claim_revokes_the_guests_deleted_links() {
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::Arc;
+        use tokio_util::sync::CancellationToken;
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(dir.path());
+        seed(&st).await;
+        sql(
+            &st,
+            "INSERT INTO share_links (id, project_id, token, permission, created_by) VALUES
+               ('lg', 'p1', 'tg', 'write', 'g1'), ('lu', 'p1', 'tu', 'write', 'u1');",
+        )
+        .await;
+        let join = |conn_id: u64, link: &str| {
+            let (out, _rx) = tokio::sync::mpsc::unbounded_channel();
+            let token = CancellationToken::new();
+            st.collab.presence().join(
+                "p1",
+                conn_id,
+                None,
+                out,
+                Arc::new(AtomicUsize::new(0)),
+                Some(link.to_owned()),
+                token.clone(),
+                None,
+                std::time::Instant::now(),
+            );
+            token
+        };
+        let (by_guest, by_user) = (join(1, "lg"), join(2, "lu"));
+        assert_eq!(claim_guest_projects(&st, "g1", "u1").await.unwrap(), 2);
+        assert_eq!(count(&st, "SELECT count(*) FROM share_links WHERE id = 'lg'").await, 0);
+        assert!(by_guest.is_cancelled(), "the deleted link's socket stays open");
+        assert!(!by_user.is_cancelled());
+        // A socket joining later on the deleted link is refused too (D-088.1).
+        assert!(join(3, "lg").is_cancelled());
+    }
+}

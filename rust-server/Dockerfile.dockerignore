@@ -1,0 +1,18 @@
+# Build context filter for rust-server/Dockerfile (BuildKit picks this over
+# the root .dockerignore). Unlike the root one it keeps rust-server/ (minus
+# target/) in the context.
+**/node_modules
+**/dist
+**/*.tsbuildinfo
+**/.turbo
+rust-server/target
+apps/server/data
+**/*.sqlite*
+**/.env*
+.claude
+.swarm
+.git
+.github
+.superpowers
+docs
+**/.DS_Store

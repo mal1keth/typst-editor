@@ -1,7 +1,7 @@
 const BASE = "/api";
 
 // Encode file path for URL: encode each segment separately to preserve slashes
-function encodeFilePath(path: string): string {
+export function encodeFilePath(path: string): string {
   return path.split("/").map(encodeURIComponent).join("/");
 }
 
@@ -9,12 +9,15 @@ function encodeFilePath(path: string): string {
 export class ApiError extends Error {
   readonly status: number;
   readonly code: string | undefined;
+  /** Set on a 403 from a capped share link: it can only be used by joining. */
+  readonly joinRequired: boolean;
 
-  constructor(message: string, status: number, code?: string) {
+  constructor(message: string, status: number, code?: string, joinRequired = false) {
     super(message);
     this.name = "ApiError";
     this.status = status;
     this.code = code;
+    this.joinRequired = joinRequired;
   }
 }
 
@@ -37,6 +40,7 @@ async function request<T>(
       err.error || `Request failed: ${res.status}`,
       res.status,
       typeof err.code === "string" ? err.code : undefined,
+      err.joinRequired === true,
     );
   }
 
@@ -85,16 +89,33 @@ export const api = {
       }),
     delete: (id: string) =>
       request<{ ok: boolean }>(`/projects/${id}`, { method: "DELETE" }),
+    /** Create a project from a .zip archive (the raw bytes are the request body). */
+    importZip: (file: Blob, name?: string) =>
+      request<Project>(
+        `/projects/import-zip${name ? `?name=${encodeURIComponent(name)}` : ""}`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/zip" },
+          body: file,
+        }
+      ),
+    /** Download every file of a project as a .zip. */
+    downloadZip: (projectId: string): void => {
+      const a = document.createElement("a");
+      a.href = `${BASE}/projects/${projectId}/zip`;
+      a.download = "";
+      a.click();
+    },
   },
   files: {
     get: (projectId: string, path: string) =>
       request<{ path: string; content: string }>(
         `/projects/${projectId}/files/${encodeFilePath(path)}`
       ),
-    put: (projectId: string, path: string, content: string) =>
+    put: (projectId: string, path: string, content: string, baseHash?: string) =>
       request<{ ok: boolean }>(`/projects/${projectId}/files/${encodeFilePath(path)}`, {
         method: "PUT",
-        body: JSON.stringify({ content }),
+        body: JSON.stringify(baseHash === undefined ? { content } : { content, baseHash }),
       }),
     create: (
       projectId: string,
@@ -109,6 +130,44 @@ export const api = {
     delete: (projectId: string, path: string) =>
       request<{ ok: boolean }>(`/projects/${projectId}/files/${encodeFilePath(path)}`, {
         method: "DELETE",
+      }),
+    /** Upload raw bytes to a path; a 409 means the file exists (retry with `overwrite`). */
+    upload: async (
+      projectId: string,
+      path: string,
+      data: Blob,
+      opts?: { overwrite?: boolean }
+    ): Promise<{ ok: boolean; path: string; size: number }> => {
+      const res = await fetch(
+        `${BASE}/projects/${projectId}/upload/${encodeFilePath(path)}${opts?.overwrite ? "?overwrite=1" : ""}`,
+        {
+          method: "PUT",
+          credentials: "include",
+          headers: { "Content-Type": "application/octet-stream" },
+          body: data,
+        }
+      );
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({ error: res.statusText }));
+        throw new ApiError(
+          err.error || `Request failed: ${res.status}`,
+          res.status,
+          typeof err.code === "string" ? err.code : undefined,
+        );
+      }
+      return res.json();
+    },
+    /** Move or rename a file or folder. */
+    move: (projectId: string, from: string, to: string) =>
+      request<{ ok: boolean; from: string; to: string; mainFile: string }>(
+        `/projects/${projectId}/move`,
+        { method: "POST", body: JSON.stringify({ from, to }) }
+      ),
+    /** Copy a file; the server picks a free "copy" name when `to` is omitted. */
+    duplicate: (projectId: string, from: string, to?: string) =>
+      request<{ ok: boolean; path: string }>(`/projects/${projectId}/duplicate`, {
+        method: "POST",
+        body: JSON.stringify(to === undefined ? { from } : { from, to }),
       }),
     download: (projectId: string, path: string) => {
       const url = `${BASE}/projects/${projectId}/download/${encodeFilePath(path)}`;
@@ -129,20 +188,36 @@ export const api = {
       request<{ ok: boolean }>(`/github/projects/${projectId}/github/unlink`, {
         method: "POST",
       }),
-    pull: (projectId: string) =>
+    pullPreview: (projectId: string) =>
+      request<GithubPullPreview>(`/github/projects/${projectId}/github/pull/preview`),
+    pull: (projectId: string, expect?: { remoteSha?: string; local?: string }) =>
       request<{ ok: boolean; commitSha: string; fileCount: number }>(
         `/github/projects/${projectId}/github/pull`,
-        { method: "POST" }
+        {
+          method: "POST",
+          ...(expect && (expect.remoteSha || expect.local !== undefined)
+            ? {
+                body: JSON.stringify({
+                  ...(expect.remoteSha ? { expectRemoteSha: expect.remoteSha } : {}),
+                  ...(expect.local !== undefined ? { expectLocal: expect.local } : {}),
+                }),
+              }
+            : {}),
+        }
       ),
-    push: (projectId: string, commitMessage: string) =>
-      request<{ ok: boolean; commitSha: string }>(
+    push: (
+      projectId: string,
+      commitMessage: string,
+      opts?: { newBranch: string; openPullRequest: boolean }
+    ) =>
+      request<GithubPushResult>(
         `/github/projects/${projectId}/github/push`,
-        { method: "POST", body: JSON.stringify({ commitMessage }) }
+        { method: "POST", body: JSON.stringify({ commitMessage, ...opts }) }
       ),
     status: (projectId: string) =>
       request<GithubStatus>(`/github/projects/${projectId}/github/status`),
     autoPull: (projectId: string) =>
-      request<{ pulled: boolean; reason?: string; commitSha?: string; fileCount?: number }>(
+      request<GithubAutoPullResult>(
         `/github/projects/${projectId}/github/auto-pull`,
         { method: "POST" }
       ),
@@ -183,13 +258,27 @@ export const api = {
         method: "DELETE",
       }),
     resolve: (token: string) =>
-      request<{ projectId: string; projectName: string; permission: string }>(
+      request<{
+        projectId: string;
+        projectName: string;
+        permission: string;
+        joinRequired?: boolean;
+      }>(
         `/shares/${token}`
       ),
     join: (token: string) =>
       request<{ projectId: string; permission: string }>(
         `/shares/${token}/join`,
         { method: "POST" }
+      ),
+  },
+  collaborators: {
+    list: (projectId: string) =>
+      request<Collaborator[]>(`/projects/${projectId}/collaborators`),
+    remove: (projectId: string, userId: string) =>
+      request<{ ok: boolean; joinedViaLink?: string | null; linkStillActive?: boolean }>(
+        `/projects/${projectId}/collaborators/${encodeURIComponent(userId)}`,
+        { method: "DELETE" }
       ),
   },
   history: {
@@ -312,6 +401,35 @@ export interface GithubRepo {
   defaultBranch: string;
 }
 
+export interface GithubPullPreview {
+  remoteSha: string;
+  localSha: string | null;
+  localToken?: string;
+  unpushed: { path: string; action: "update" | "delete" }[];
+}
+
+export interface GithubPushResult {
+  ok: boolean;
+  commitSha: string;
+  changedFiles: number;
+  deletedFiles: number;
+  skippedFiles?: string[];
+  branch?: string;
+  pullRequestUrl?: string;
+  pullRequestNumber?: number;
+  pullRequestError?: string;
+}
+
+export interface GithubAutoPullResult {
+  pulled: boolean;
+  // "never-synced" | "diverged" (nothing pulled: both sides changed files) | "error" | ...
+  reason?: string;
+  commitSha?: string;
+  fileCount?: number;
+  error?: string;
+  conflicts?: string[];
+}
+
 export interface GithubStatus {
   linked: boolean;
   repoFullName?: string;
@@ -332,6 +450,16 @@ export interface ShareLink {
   maxUses: number | null;
   useCount: number;
   isActive: boolean;
+  createdAt: string;
+}
+
+export interface Collaborator {
+  userId: string;
+  displayName: string;
+  avatarUrl: string | null;
+  githubLogin: string | null;
+  permission: "read" | "write" | "admin";
+  addedViaShareLink: string | null;
   createdAt: string;
 }
 

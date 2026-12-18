@@ -1,0 +1,7 @@
+{"leaf": "H-2", "attempt": 1, "model": "sonnet", "status": "done", "wave": 1, "note": "33 tests in 3 files; bite: compile-arrival, in-flight limit, miss radius each fail"}
+{"leaf": "H-3b", "attempt": 1, "model": "sonnet", "status": "done", "wave": 2, "note": "18 frozen tests pass; type-check waits on H-3a textAt"}
+{"leaf": "H-1", "attempt": 1, "model": "opus", "status": "done", "tokens": 52861, "wave": 1, "note": "build 57 s; 44 compiler tests pass; sanity x-edges match SVG run within 0.001 pt; pin test fails as expected (inputs changed)"}
+{"leaf": "H-0", "attempt": 1, "model": "sonnet", "status": "blocked", "tokens": 36825, "wave": 1, "note": "oracle excludes descender; loader lacks math font; planner decided 3-edge compare and nested-group test"}
+{"leaf": "H-0", "attempt": 2, "model": "sonnet", "status": "done", "tokens": 39747, "wave": 1, "note": "11 tests; release: 9 fail, 2 pass; with text_at: 11 pass"}
+{"leaf": "H-3a", "attempt": 1, "model": "sonnet", "status": "done", "tokens": 40672, "wave": 2}
+{"verify": "browser hover (Aside, local)", "by": "planner", "result": "pass", "cases": "run turns #f75c2f; 0 hit-tests for moves inside the box; clears on leave and scroll"}

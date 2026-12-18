@@ -21,4 +21,12 @@ bench/results/
 # Planner-worker swarm scratch (plan, ledger, field guide)
 .swarm/
 
+# vitest cache
+tests/parity/.vitest/
+
 wasm/dist/
+
+# A local Rust server run against the dev data dir (the image keeps this path)
+apps/server/data/thumbnails/
+apps/server/data/.ws-deleted.jsonl
+apps/server/data/.write-tmp/

@@ -471,6 +471,10 @@ async function handleMessage(e: MessageEvent) {
     } else if (msg.type === "jump-click") {
       const target = jump.click(rawCompiler(compiler), msg.id, msg.serial, msg.page, msg.x, msg.y);
       self.postMessage({ id: msg.id, type: "jumped", target });
+    } else if (msg.type === "text-at") {
+      const raw = rawCompiler(compiler);
+      const box = jump.textAt(raw, msg.id, msg.serial, msg.page, msg.x, msg.y);
+      self.postMessage({ id: msg.id, type: "text-box", box, unsupported: !jump.textAtSupported(raw) });
     } else if (msg.type === "jump-cursor") {
       const positions = jump.cursor(rawCompiler(compiler), msg.id, msg.path, msg.offset, msg.text);
       self.postMessage({ id: msg.id, type: "located", positions });
@@ -508,5 +512,7 @@ self.onmessage = (e: MessageEvent) => {
   // Record the newest jump ids synchronously so older queued ones are answered without wasm calls.
   if (e.data?.type === "jump-click") jump.noteClick(e.data.id);
   else if (e.data?.type === "jump-cursor") jump.noteCursor(e.data.id);
+  else if (e.data?.type === "compile") jump.noteCompileArrival();
+  else if (e.data?.type === "text-at") jump.noteTextAt(e.data.id);
   chain = chain.then(() => handleMessage(e)).catch(() => {});
 };
