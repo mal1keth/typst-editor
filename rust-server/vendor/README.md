@@ -119,3 +119,28 @@
 
 Bump `yrs` in `rust-server/Cargo.toml` to the fixed release, delete the `[patch.crates-io]`
 section and `rust-server/vendor/` (this directory), then rebuild to refresh `Cargo.lock`.
+
+## tungstenite (D-127)
+
+- **Source:** crates.io `tungstenite` 0.29.0, `.crate` sha256
+  `6c01152af293afb9c7c2a57e4b559c5620b421f6d133261c60dd2d0cdb38e6b8` (the lockfile checksum before
+  vendoring), git `c2921718b76f0ed8c69a895397ed981e4a321f6f` (see `tungstenite/.cargo_vcs_info.json`).
+  Licences: `tungstenite/LICENSE-MIT`, `tungstenite/LICENSE-APACHE`.
+- **Wiring:** the dependency stays `tokio-tungstenite = "0.29.0"`; `[patch.crates-io] tungstenite =
+  { path = "vendor/tungstenite" }`. `cargo tree -i tungstenite` shows the path copy under
+  tokio-tungstenite (direct and through axum). The crate is also a workspace member so that
+  `cargo test -p tungstenite` runs its own suite (its dev-dependencies are in `Cargo.lock` for that).
+- **Why:** `FrameCodec::read_frame` reserves the frame length in `in_buffer`, then `split_to(len)`s the
+  payload out. Once the message drops, `in_buffer` is the only owner of the frame-sized allocation and
+  later reserves reuse all of it, so a socket that once received an ~8 MiB frame keeps ~8-10 MiB until it
+  closes (R7-TB: +89.9 MiB for 10 such sockets against a small-frame control).
+- **Patch** (one hunk in `src/protocol/frame/mod.rs`, marked `typst-editor patch (D-127)`): when the
+  buffer's capacity before the split exceeds max(read buffer size, 64 KiB), the leftover bytes (at most
+  one read, ~16 KiB here) move to a fresh `BytesMut` of the read buffer size. The capacity is taken before
+  the split because afterwards it only counts the tail's room. Test:
+  `protocol::frame::tests::read_buffer_shrinks_after_large_frame` (fails on the pristine copy: capacity
+  8,403,968 after the first small frame that follows an 8 MiB frame).
+- **History:** first commit "R7-TB2: vendor tungstenite 0.29.0 unmodified", then "R7-TB2: free the read
+  buffer after a large frame (D-127)", which touches only `tungstenite/src/protocol/frame/mod.rs`; its diff
+  is the upstreamable patch (strip the `rust-server/vendor/tungstenite/` prefix).
+- **Drop** the directory, the patch entry and the workspace member once upstream frees the buffer.

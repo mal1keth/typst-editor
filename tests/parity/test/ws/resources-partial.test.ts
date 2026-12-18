@@ -239,6 +239,23 @@ function rssBytes(server: TestServer): number {
   return Number(execFileSync("ps", ["-o", "rss=", "-p", pid]).toString().trim()) * KIB;
 }
 
+/**
+ * R7-PD diagnostics, printed on pass too: the RSS numbers, and from the server's debug log
+ * (partial.rs) the highest Σ partial bytes with the bytes drawn and the ledger's total then,
+ * and the evictions made.
+ */
+function printPartialNumbers(row: string, server: TestServer, base: number, peak: number, bound: number): void {
+  const lines = server.output().split("\n");
+  const field = (line: string | undefined, name: string) => line?.match(new RegExp(`${name}=(\\d+)`))?.[1] ?? "?";
+  const top = lines.filter((l) => l.includes("partial peak")).at(-1);
+  const evictions = lines.filter((l) => l.includes("partial evict")).length;
+  console.log(
+    `${row}: rss base ${base} peak ${peak} growth ${peak - base} bound ${bound}; ` +
+      `at the highest partial sum: partial ${field(top, "partial_bytes")} drawn ${field(top, "drawn_bytes")} ` +
+      `ledger ${field(top, "ledger_bytes")} holding ${field(top, "holding")}; evictions ${evictions}`,
+  );
+}
+
 // FINAL RUN ONLY (D-110.5, D-112): a release-build HEAVY_EXCLUSIVE row, run once on the final
 // tip, never by a leaf: `HEAVY_EXCLUSIVE=1 bash .swarm/heavy.sh` with
 // RUST_SERVER_BIN=rust-server/target/release/typst-editor-server PARITY_FINAL_RUN=1.
@@ -300,7 +317,14 @@ describe.skipIf(TARGET === "node" || process.env.PARITY_FINAL_RUN !== "1")(
     const sockets: WebSocket[] = [];
 
     beforeAll(async () => {
-      server = await startServer({ env: { YJS_SAVE_DEBOUNCE_MS: "60000", YJS_GC_MS: "60000" } });
+      server = await startServer({
+        env: {
+          YJS_SAVE_DEBOUNCE_MS: "60000",
+          YJS_GC_MS: "60000",
+          // R7-PD diagnostics: partial.rs logs its peaks and evictions at debug.
+          RUST_LOG: "info,typst_editor_server::ws::transport::partial=debug",
+        },
+      });
       db = openDb(server);
       ownerId = createUser(db, "Owner");
     });
@@ -329,9 +353,126 @@ describe.skipIf(TARGET === "node" || process.env.PARITY_FINAL_RUN !== "1")(
         await new Promise((r) => setTimeout(r, 250));
       }
       const closes = await Promise.all(conns.map((c) => closedWithin(c, 125_000)));
-      for (const { code } of closes) expect(code).toBe(1006);
       // One IP's 16 MiB budget + 100 sockets' free 64 KiB, twice over for buffer growth, + 20 MB.
-      expect(peak - base).toBeLessThanOrEqual(2 * (16 * MIB + 100 * 64 * KIB) + 20_000_000);
+      const bound = 2 * (16 * MIB + 100 * 64 * KIB) + 20_000_000;
+      printPartialNumbers("H1 partial row", server, base, peak, bound);
+      for (const { code } of closes) expect(code).toBe(1006);
+      expect(peak - base).toBeLessThanOrEqual(bound);
     }, 240_000);
+  },
+);
+
+/**
+ * The server's live heap in bytes: on macOS the ALLOCATED column of `vmmap -summary`'s malloc zone
+ * table, summed over the zones (RSS understates: macOS compresses idle pages); on Linux the
+ * anonymous memory (+ swap) from /proc/<pid>/smaps_rollup.
+ */
+function liveHeapBytes(server: TestServer): number {
+  const pid = execFileSync("lsof", ["-t", "-sTCP:LISTEN", `-iTCP:${server.port}`]).toString().trim().split("\n")[0];
+  const size = (s: string) => {
+    const m = /^([\d.]+)([KMG]?)$/.exec(s);
+    if (!m) throw new Error(`unparsed size ${s}`);
+    return Math.round(Number(m[1]) * { "": 1, K: KIB, M: MIB, G: 1024 * MIB }[m[2] as "" | "K" | "M" | "G"]);
+  };
+  if (process.platform === "linux") {
+    const text = execFileSync("cat", [`/proc/${pid}/smaps_rollup`]).toString();
+    const kb = (name: string) => Number(new RegExp(`^${name}:\\s+(\\d+) kB`, "m").exec(text)?.[1] ?? "0");
+    return (kb("Anonymous") + kb("Swap")) * KIB;
+  }
+  const lines = execFileSync("vmmap", ["-summary", pid], { maxBuffer: 64 * MIB }).toString().split("\n");
+  const header = lines.findIndex((l) => /^MALLOC ZONE\s/.test(l));
+  if (header < 0) throw new Error("vmmap: no MALLOC ZONE table");
+  let total = 0;
+  for (const line of lines.slice(header + 2)) {
+    const cols = line.trim().split(/\s+/);
+    if (cols.length < 7 || cols[0] === "TOTAL" || cols[0].startsWith("=")) {
+      if (line.trim() === "" || cols[0] === "TOTAL") break;
+      continue;
+    }
+    // zone, virtual, resident, dirty, swapped, count, ALLOCATED, frag, % frag, regions
+    total += size(cols[6]);
+  }
+  return total;
+}
+
+// FINAL RUN ONLY (D-127, D-112), gated like the rows above. R7-TB's comparison: 10 write-link
+// sockets (one IP each) each send one honest ~8 MB update, then stay idle 30 s; the control sends
+// the same text as 128 small updates. Before the vendored tungstenite patch each LARGE socket kept
+// its ~8 MiB read buffer until it closed (+89.9 MiB for 10 sockets).
+describe.skipIf(TARGET === "node" || process.env.PARITY_FINAL_RUN !== "1")(
+  "D-127 (final run, release): an idle writer socket does not keep its largest frame's buffer",
+  () => {
+    const N = 10;
+    const CHARS = 2_000_000;
+    const PARTS = 128;
+
+    afterAll(async () => {
+      await stopAll();
+    });
+
+    async function savedSeq(c: ReturnType<typeof connect>, seq: number): Promise<void> {
+      let after = 0;
+      for (;;) {
+        const msg = await c.next("saved", { after, ms: 120_000 });
+        after = c.messages.indexOf(msg) + 1;
+        if ((msg as { seq?: number }).seq === seq) return;
+      }
+    }
+
+    /** Live heap growth from before the updates to 30 s after they were all saved. */
+    async function idleGrowth(mode: "large" | "small", ipBase: number): Promise<number> {
+      const server = await startServer({ env: { YJS_SAVE_DEBOUNCE_MS: "200", YJS_GC_MS: "600000" } });
+      const db = openDb(server);
+      const conns: Array<{ c: ReturnType<typeof connect>; doc: Y.Doc }> = [];
+      try {
+        const ownerId = createUser(db, "Owner");
+        for (let i = 0; i < N; i++) {
+          const projectId = createProject(server, db, ownerId, { [FILE]: "x" });
+          const token = createShareLink(db, projectId, ownerId, { permission: "write" });
+          const c = connect(server, projectId, FILE, { shareToken: token, realIp: `198.18.${ipBase}.${i + 1}` });
+          conns.push({ c, doc: syncDoc(await c.next("sync", { ms: 30_000 })) });
+        }
+        await new Promise((r) => setTimeout(r, 2000));
+        const before = liveHeapBytes(server);
+        let maxFrame = 0;
+        // Batches of 5 so the partial budgets never evict.
+        for (let b = 0; b < N; b += 5) {
+          await Promise.all(
+            conns.slice(b, b + 5).map(async ({ c, doc }) => {
+              const text = doc.getText("content");
+              const parts = mode === "large" ? 1 : PARTS;
+              for (let seq = 1; seq <= parts; seq++) {
+                const sv = Y.encodeStateVector(doc);
+                text.insert(0, "y".repeat(CHARS / parts));
+                const frame = updateFrame(Y.encodeStateAsUpdate(doc, sv), { seq });
+                maxFrame = Math.max(maxFrame, frame.length);
+                c.sendRaw(frame);
+              }
+              await savedSeq(c, parts);
+            }),
+          );
+        }
+        await new Promise((r) => setTimeout(r, 30_000));
+        const after = liveHeapBytes(server);
+        for (const { c } of conns) expect(c.ws.readyState).toBe(WebSocket.OPEN);
+        console.log(
+          `D-127 row ${mode}: N ${N} max frame ${maxFrame} live heap before ${before} after idle ${after} ` +
+            `growth ${after - before} per socket ${Math.round((after - before) / N)}`,
+        );
+        return after - before;
+      } finally {
+        for (const { c } of conns) c.terminate();
+        db.close();
+        await server.stop();
+      }
+    }
+
+    it("10 sockets after one ~8 MB update each: idle live heap per socket within 1 MiB of a small-frame control", async () => {
+      const large = await idleGrowth("large", 1);
+      const small = await idleGrowth("small", 2);
+      const perSocket = (large - small) / N;
+      console.log(`D-127 row: large - small per socket ${Math.round(perSocket)} (bound ${MIB})`);
+      expect(perSocket).toBeLessThan(MIB);
+    }, 600_000);
   },
 );

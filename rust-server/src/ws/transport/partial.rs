@@ -134,6 +134,8 @@ struct Inner {
     ledger: OnceLock<MemoryLedger>,
     pool: Mutex<Pool>,
     next_id: AtomicU64,
+    /// Diagnostics: the highest Σ partial bytes logged so far.
+    peak_logged: AtomicU64,
 }
 
 impl Inner {
@@ -149,6 +151,9 @@ struct Pool {
     per_ip: HashMap<Arc<str>, u64>,
     holders: HashMap<u64, Holder>,
     waiters: VecDeque<Waiter>,
+    /// Diagnostics: Σ every holder's `seen`, and the evictions made.
+    seen: u64,
+    evictions: u64,
 }
 
 /// One socket's share of the pool (kept here so another socket's draw can evict it).
@@ -162,6 +167,8 @@ struct Holder {
     started: Option<Instant>,
     /// Evicted by another socket's draw (D-121.2b): its next read fails.
     evicted: bool,
+    /// The socket's partial bytes when its gate was last polled (diagnostics).
+    seen: u64,
     /// The reader's waker, to wake it when it is evicted.
     waker: Option<Waker>,
 }
@@ -281,6 +288,14 @@ impl Pool {
                 return Err(retry_at);
             };
             self.release(l, vid);
+            self.evictions += 1;
+            tracing::debug!(
+                victim_bytes = self.holders.get(&vid).map_or(0, |h| h.seen),
+                partial_bytes = self.seen,
+                drawn_bytes = self.process,
+                evictions = self.evictions,
+                "partial evict"
+            );
             if let Some(h) = self.holders.get_mut(&vid) {
                 h.evicted = true;
                 h.started = None;
@@ -343,6 +358,7 @@ impl PartialBudget {
                 ledger: OnceLock::new(),
                 pool: Mutex::new(Pool::default()),
                 next_id: AtomicU64::new(0),
+                peak_logged: AtomicU64::new(0),
             }),
         }
     }
@@ -358,9 +374,15 @@ impl PartialBudget {
         let ip: Arc<str> = Arc::from(ip);
         self.inner.pool().holders.insert(
             id,
-            Holder { ip, steps: 0, charges: Vec::new(), started: None, evicted: false, waker: None },
+            Holder { ip, steps: 0, charges: Vec::new(), started: None, evicted: false, seen: 0, waker: None },
         );
         Arc::new(SocketGate { inner: self.inner.clone(), id, state: Mutex::new(GateState::default()) })
+    }
+
+    /// Diagnostics: the sockets' Σ partial bytes as their gates last saw them.
+    #[cfg(test)]
+    pub(crate) fn partial_seen(&self) -> u64 {
+        self.inner.pool().seen
     }
 
     /// Bytes drawn from the process budget and from `ip`'s.
@@ -394,6 +416,14 @@ struct Window {
     deadline: Instant,
 }
 
+/// Diagnostics: the pool at a new peak of the sockets' Σ partial bytes.
+struct Peak {
+    partial: u64,
+    drawn: u64,
+    holding: usize,
+    evictions: u64,
+}
+
 fn timed_out() -> io::Error {
     io::Error::new(io::ErrorKind::TimedOut, "partial frame stalled")
 }
@@ -409,6 +439,35 @@ fn evicted() -> io::Error {
 impl SocketGate {
     fn state(&self) -> MutexGuard<'_, GateState> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Diagnostics: the pool's numbers when the sockets' Σ partial bytes passes its highest
+    /// logged value by a MiB (the process's lifetime peak; logged by `log_peak`).
+    fn note_peak(&self, pool: &Pool) -> Option<Peak> {
+        let peak = self.inner.peak_logged.load(Ordering::Relaxed);
+        if pool.seen < peak.saturating_add(1 << 20) {
+            return None;
+        }
+        self.inner.peak_logged.store(pool.seen, Ordering::Relaxed);
+        Some(Peak {
+            partial: pool.seen,
+            drawn: pool.process,
+            holding: pool.holders.values().filter(|h| h.seen > 0).count(),
+            evictions: pool.evictions,
+        })
+    }
+
+    /// Logs `note_peak`'s numbers at debug with the ledger's total (taken outside the pool's lock).
+    fn log_peak(&self, p: Peak) {
+        let ledger = self.inner.ledger.get().map_or(0, |l| l.total());
+        tracing::debug!(
+            partial_bytes = p.partial,
+            drawn_bytes = p.drawn,
+            ledger_bytes = ledger,
+            holding = p.holding,
+            evictions = p.evictions,
+            "partial peak"
+        );
     }
 
     /// Returns every step drawn, forgets the message's start, and wakes the waiters it makes
@@ -518,11 +577,15 @@ impl ReadGate for SocketGate {
             if !h.waker.as_ref().is_some_and(|w| w.will_wake(cx.waker())) {
                 h.waker = Some(cx.waker().clone());
             }
-            if partial == 0 {
-                None
-            } else {
-                Some(*h.started.get_or_insert(now))
+            let before = std::mem::replace(&mut h.seen, partial);
+            let started = if partial == 0 { None } else { Some(*h.started.get_or_insert(now)) };
+            pool.seen = pool.seen.saturating_sub(before).saturating_add(partial);
+            let peak = self.note_peak(&pool);
+            drop(pool);
+            if let Some(p) = peak {
+                self.log_peak(p);
             }
+            started
         };
         let Some(started) = started else {
             // Between messages: nothing to budget or time.
@@ -590,7 +653,9 @@ impl Drop for SocketGate {
         let wakers = {
             let mut pool = self.inner.pool();
             let freed = pool.release(l, self.id);
-            pool.holders.remove(&self.id);
+            if let Some(h) = pool.holders.remove(&self.id) {
+                pool.seen = pool.seen.saturating_sub(h.seen);
+            }
             if freed {
                 pool.wakeable(l)
             } else {
@@ -707,6 +772,23 @@ mod tests {
         assert_eq!((l.free_bytes, l.step_bytes), (64 * KIB, 64 * KIB));
         assert_eq!((l.process_bytes, l.per_ip_bytes), (256 * 1024 * KIB, 16 * 1024 * KIB), "D-121.2c: 16 MiB per IP");
         assert_eq!((l.stall_bytes, l.stall_window), (16 * KIB, Duration::from_secs(30)));
+    }
+
+    /// R7-PD diagnostics: the pool sums every socket's partial bytes as its gate last saw
+    /// them; a delivery or a dropped socket takes its bytes off.
+    #[tokio::test]
+    async fn the_pool_sums_partial_bytes_for_diagnostics() {
+        let budget = PartialBudget::new();
+        let a = Sock::new(&budget, "a");
+        let b = Sock::new(&budget, "b");
+        assert!(a.feed(100 * KIB) && a.ready());
+        assert!(b.feed(30 * KIB) && b.ready());
+        assert_eq!(budget.partial_seen(), 130 * KIB);
+        a.counters.mark_delivered();
+        assert!(a.ready());
+        assert_eq!(budget.partial_seen(), 30 * KIB);
+        drop(b);
+        assert_eq!(budget.partial_seen(), 0);
     }
 
     #[tokio::test]

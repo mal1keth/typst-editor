@@ -55,5 +55,9 @@ incremental = false
 opt-level = 2
 debug = true
 
+[workspace]
+members = [".", "vendor/tungstenite"]
+
 [patch.crates-io]
 yrs = { path = "vendor/yrs" }
+tungstenite = { path = "vendor/tungstenite" }
