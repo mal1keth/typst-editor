@@ -1,7 +1,7 @@
 const BASE = "/api";
 
 // Encode file path for URL: encode each segment separately to preserve slashes
-function encodeFilePath(path: string): string {
+export function encodeFilePath(path: string): string {
   return path.split("/").map(encodeURIComponent).join("/");
 }
 
@@ -109,6 +109,44 @@ export const api = {
     delete: (projectId: string, path: string) =>
       request<{ ok: boolean }>(`/projects/${projectId}/files/${encodeFilePath(path)}`, {
         method: "DELETE",
+      }),
+    /** Upload raw bytes to a path; a 409 means the file exists (retry with `overwrite`). */
+    upload: async (
+      projectId: string,
+      path: string,
+      data: Blob,
+      opts?: { overwrite?: boolean }
+    ): Promise<{ ok: boolean; path: string; size: number }> => {
+      const res = await fetch(
+        `${BASE}/projects/${projectId}/upload/${encodeFilePath(path)}${opts?.overwrite ? "?overwrite=1" : ""}`,
+        {
+          method: "PUT",
+          credentials: "include",
+          headers: { "Content-Type": "application/octet-stream" },
+          body: data,
+        }
+      );
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({ error: res.statusText }));
+        throw new ApiError(
+          err.error || `Request failed: ${res.status}`,
+          res.status,
+          typeof err.code === "string" ? err.code : undefined,
+        );
+      }
+      return res.json();
+    },
+    /** Move or rename a file or folder. */
+    move: (projectId: string, from: string, to: string) =>
+      request<{ ok: boolean; from: string; to: string; mainFile: string }>(
+        `/projects/${projectId}/move`,
+        { method: "POST", body: JSON.stringify({ from, to }) }
+      ),
+    /** Copy a file; the server picks a free "copy" name when `to` is omitted. */
+    duplicate: (projectId: string, from: string, to?: string) =>
+      request<{ ok: boolean; path: string }>(`/projects/${projectId}/duplicate`, {
+        method: "POST",
+        body: JSON.stringify(to === undefined ? { from } : { from, to }),
       }),
     download: (projectId: string, path: string) => {
       const url = `${BASE}/projects/${projectId}/download/${encodeFilePath(path)}`;

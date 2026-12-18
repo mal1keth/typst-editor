@@ -1398,3 +1398,77 @@ its edits only in the browser. Examples: a per-IP cap behind a NAT, "Too many op
 No edit stays only in the browser for more than about 10 s, and an HTTP save never replaces text it did not start from.
 Parity: tests/parity/test/projects/put-base-hash.test.ts. tests/parity/test/ws/outside-writes.test.ts covers the failed
 pulls.
+## D-304 to D-311: Files (Stage B of the file-handling work)
+Audit F1, F4 and idea 1, decided 2026-12-18. New routes are Rust-only. Each has parity rows that skip on Node
+(tests/parity/test/projects/file-ops.test.ts).
+
+## D-304: New file routes, common rules
+The routes live in routes/file_ops.rs: `PUT /api/projects/{id}/upload/{*path}`, `POST /api/projects/{id}/move` and
+`POST /api/projects/{id}/duplicate`. Each one:
+- requires auth, then write access, as put_file does;
+- validates paths with `resolve_project_path`; JSON paths are trimmed, and one trailing "/" is removed;
+- holds one project guard across the flush, the disk change and the reload (D-301);
+- keeps `project_files` in step and tells the thumbnails.
+A path that is taken answers 409 `{"error":"A file or folder with that name already exists","code":"exists"}`. So does a
+regular file standing where a parent folder is needed. Bodies stay under the /api/ cap of 10 MiB, and guests also meet
+`guest_write_limit_error`.
+
+## D-305: Upload
+The body is the raw bytes. A file that already exists answers 409 unless the request has `?overwrite=1` (or `=true`); a
+folder at the path always answers 409. The route flushes, writes, then reloads the path, so an open document takes
+uploaded text. History records valid UTF-8 uploads only: a create, or an edit when an overwrite changes the text. It
+answers 201 for a new file and 200 for an overwrite, with `{ok, path, size}`.
+
+## D-306: Move and rename
+`{from, to}`. The route answers 400 when both paths are the same or the move would put a folder inside itself, 404 when
+`from` is missing, and 409 when `to` is taken. It flushes both paths, then calls `std::fs::rename`. The open documents of
+the old path are discarded (1008 "This file was deleted"); documents open on the new path reload. `project_files` rows
+take the new prefix, and the main file follows. No history entry is written, because the content does not change.
+
+## D-307: Duplicate
+`{from, to?}`. Files only: a folder answers 400 "Only files can be duplicated". Without `to`, the server picks the first
+free name among "<stem> copy<.ext>", "<stem> copy 2<.ext>", ... up to 99. The source is flushed first, so the copy gets
+the live text. Guests meet their limits, and the copy is recorded as a file_create when it is valid UTF-8.
+
+## D-308: F1, creating never overwrites
+`create_file` flushes the path, then answers 409 if anything exists there, before writing. This holds for folders too.
+Node keeps its write-then-500 (it is frozen).
+
+## D-309: Sockets never open a binary file
+`is_binary_path` (routes/project_read.rs; the file routes' binary extensions, case-insensitive) is the first check in
+`Collab::open_refusal`. Such a path is closed 1008 "This file is not a text file" (`NOT_A_TEXT_FILE`) and no document
+is created. Uploads make images common, and a tab that opens one as text (audit F2) would otherwise save text over it.
+
+## D-310: Web file operations
+api.ts gains `files.upload`, `files.move` and `files.duplicate`. The project store gains `refreshFiles`, which re-reads
+the file list and the main file without touching the active file (audit F5); createFile now uses it. It also gains
+`uploadFiles` (asks "Replace <path>?" on a 409 and retries with overwrite), `moveFile` and `duplicateFile`. `moveFile`
+discards the old path's collaborations, as delete does, and follows the active file to its new path. EditorLayout first
+cancels a pending HTTP save timer and sends any queued collaboration change.
+The file tree adds:
+- an Upload button;
+- Rename (an inline input), Duplicate and "Upload here" in the context menu;
+- drag a row onto a folder, or onto the tree's empty area for the root, to move it;
+- drop OS files onto the tree to upload them.
+Errors show with `window.alert`. Only writable, non-share, non-template tabs get these controls.
+
+## D-311: Binary files in the editor area; pasting images
+apps/web/src/lib/fileKinds.ts mirrors the server's binary extensions. Opening a binary file fetches nothing as text. The
+editor area shows BinaryFileView instead: an `<img>` of the raw file for images, otherwise the name and a Download
+button. No collaboration, HTTP autosave or compile is started for it. Compile and PDF export pass no active path then.
+In a writable owner tab, pasting or dropping images into the editor uploads them to
+`<folder of the active file>/images/pasted-YYYYMMDD-HHMMSS[-n].<ext>` and inserts `#image("images/<name>")` at the
+cursor with a normal editor change, so the collaboration carries it.
+
+## D-317: Security review fixes for the file routes
+From a security-focused cold read of D-304 to D-309:
+- **Canonical paths.** Every path the new routes take is validated as before, then reduced to its canonical form, the
+  same form the documents use (D-073): no "." or empty segments, no slashes at either end. Before this, a move of
+  "./main.typ" renamed the file but left `main_file` and the `project_files` rows naming the old path.
+- **Blocked parents.** A regular file standing where a parent folder is needed now answers 409 in create_file too.
+- **Long names.** A path segment over 255 bytes answers 400 "Name too long" in upload, move and duplicate, and
+  duplicate's name picker skips candidates that would pass 255 bytes.
+- **Known limits.** These are recorded, not changed:
+  - a failed SQLite write after a disk change leaves `project_files` stale (nothing reads the table, audit F7);
+  - the guest quota counts bytes, not entries;
+  - CSRF protection of the JSON and PUT routes rests on SameSite=Lax cookies and preflight, as for the existing routes.
