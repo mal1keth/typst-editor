@@ -62,7 +62,7 @@ function recoveryFiles(server: TestServer): string[] {
 
 /**
  * A server whose GitHub pull hangs, a project linked to a repo, and a dirty document of it
- * ("= Hello\nunsaved line", never saved) with the pull holding the project guard.
+ * ("= Hello\nunsaved line", never saved) edited while the pull holds the project guard.
  */
 async function dirtyUnderAHeldGuard(gcMs: string, name: string) {
   const seen: string[] = [];
@@ -86,18 +86,20 @@ async function dirtyUnderAHeldGuard(gcMs: string, name: string) {
   const watcher = connect(server, projectId, "main.typ", { cookie });
   conns.push(watcher);
   await watcher.next("sync", { ms: 15_000 });
-  const before = Y.encodeStateVector(doc);
-  doc.getText("content").insert(docText(doc).length, "\nunsaved line");
-  writer.sendRaw(updateFrame(Y.encodeStateAsUpdate(doc, before)));
-  await watcher.next("update", { ms: 5000 });
-
-  // The pull takes the guard, then hangs on GitHub.
+  // The pull takes the guard, then hangs on GitHub. It flushes the open documents right after
+  // taking the guard (D-301), so the edit below is made once the pull is past that flush: its first
+  // request after the ref lookup (the tree) comes after the flush.
   void request(server, "POST", `/api/github/projects/${projectId}/github/pull`, { cookie }).catch(() => {});
   const t0 = Date.now();
   while (!seen.some((s) => !s.includes("/git/ref/"))) {
     if (Date.now() - t0 > 10_000) throw new Error(`the pull never got past the ref: ${seen.join(", ")}`);
     await new Promise((r) => setTimeout(r, 50));
   }
+
+  const before = Y.encodeStateVector(doc);
+  doc.getText("content").insert(docText(doc).length, "\nunsaved line");
+  writer.sendRaw(updateFrame(Y.encodeStateAsUpdate(doc, before)));
+  await watcher.next("update", { ms: 5000 });
   return { server, projectId, writer, watcher, cookie };
 }
 
