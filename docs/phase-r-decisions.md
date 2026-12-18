@@ -1810,3 +1810,22 @@ Amends D-323. The cloud re-check of the Stage C pull request found one new probl
 - **Imports.** A refused archive was charged only 64 KiB, though it may have inflated up to 100 MiB. `read_archive` now
   reports the bytes it inflated. A refused import drains them from the write budget (`WriteBudget::drain`, which takes
   what is available and never refuses), and an accepted one is charged its total as before.
+
+## D-326: Streaming exports: evict the slowest when full, a per-IP share, reserve before building
+Amends D-325. In the cloud re-check of the Stage C pull request, six accounts reading 32 KiB/s held the 1 GiB stream
+budget for about 1 h 46 min, so everyone else's exports got 503. A minimum read rate was rejected, because it would drop
+honest users on slow links. Instead:
+- **Reserve before building.** An export reserves an estimate (total file bytes + 1 KiB per entry + 64 KiB), then
+  shrinks it to the archive's real size after the build. An export never builds and then gets 503 for the budget.
+- **Per-IP share.** One client IP holds at most 256 MiB of the budget, keyed as the rate limiters key it (IPv6 by /64).
+  Over it answers 503 "Too many exports from this address", with no eviction.
+- **Evict the slowest when full.** If the newcomer still does not fit, the candidates are streams at least 60 s old
+  whose recent read rate (bytes delivered in the last 10 s) is below 128 KiB/s. The slowest are evicted first, only as
+  many as needed. If evicting every candidate would not make room, nothing is evicted and the answer is 503.
+  - A stream at 128 KiB/s or faster is never evicted.
+  - A stream younger than 60 s is never evicted.
+  - An export still building is never evicted; its 60 s start when it begins streaming.
+  - An evicted download ends early, and its client can retry.
+- **What stays.** The 60 s stall timer, one export per user and the slots held only for the build.
+- **Test hook.** Debug builds read `EXPORT_TEST_LIMITS` to shrink these numbers for the parity rows. Release builds
+  compile it out, as with `YJS_TEST_APPLY_DELAY_MS`; it is not a Config field.

@@ -5,14 +5,14 @@
 //! `read_archive`, so it is unit-tested without HTTP. Sizes are counted while decompressing and
 //! declared sizes are never trusted.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::io::{Cursor, Read, Seek, SeekFrom, Write};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime};
+use std::net::SocketAddr;
+use std::time::{Duration, Instant, SystemTime};
 
 use axum::body::Bytes;
-use axum::extract::{Path, Query, State};
+use axum::extract::{ConnectInfo, Path, Query, State};
 use axum::http::header::{self, HeaderValue};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
@@ -35,6 +35,7 @@ use crate::http::json::js_trim;
 use crate::routes::projects::{load_project, project_value};
 use crate::security::content_disposition::content_disposition;
 use crate::security::paths::{assert_safe_relative_path, resolve_project_path};
+use crate::security::rate_limit::{client_ip, ip_bucket};
 use crate::security::same_origin::check_same_origin;
 use crate::security::write_budget::{refusal, WRITE_MIN_CHARGE};
 use crate::state::AppState;
@@ -54,41 +55,319 @@ pub const EXPORT_STALL: Duration = Duration::from_secs(60);
 /// Longest wait for an export or import slot (D-323).
 const SLOT_WAIT: Duration = Duration::from_secs(30);
 
-/// Most bytes of unlinked export files that may be streaming at once (D-325.2).
-pub const EXPORT_STREAM_BUDGET_BYTES: u64 = 1024 * 1024 * 1024;
-
-/// Bytes of export files still streaming (D-325.2).
-static STREAMING_BYTES: AtomicU64 = AtomicU64::new(0);
-
-/// Bytes reserved against the streaming budget; given back on drop.
-#[derive(Debug)]
-pub struct StreamReservation {
-    counter: &'static AtomicU64,
-    bytes: u64,
+/// Limits of the streaming-export registry (D-326.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StreamLimits {
+    /// Most bytes of unlinked export files streaming (or reserved for a build) at once.
+    pub budget: u64,
+    /// Most of `budget` one client IP key may hold.
+    pub per_ip: u64,
+    /// A stream younger than this is never evicted.
+    pub protect: Duration,
+    /// A stream delivering at least this many bytes per second (over `rate_window`) is never evicted.
+    pub evict_below: u64,
+    /// The window the delivery rate is measured over.
+    pub rate_window: Duration,
 }
 
-impl StreamReservation {
-    /// Reserves `bytes` when `in_use + bytes` stays within `budget` (compare-and-swap loop).
-    fn reserve_in(counter: &'static AtomicU64, budget: u64, bytes: u64) -> Option<StreamReservation> {
-        let mut cur = counter.load(Ordering::SeqCst);
-        loop {
-            let next = cur.checked_add(bytes).filter(|n| *n <= budget)?;
-            match counter.compare_exchange(cur, next, Ordering::SeqCst, Ordering::SeqCst) {
-                Ok(_) => return Some(StreamReservation { counter, bytes }),
-                Err(seen) => cur = seen,
+impl StreamLimits {
+    pub const DEFAULT: StreamLimits = StreamLimits {
+        budget: 1024 * 1024 * 1024,
+        per_ip: 256 * 1024 * 1024,
+        protect: Duration::from_secs(60),
+        evict_below: 128 * 1024,
+        rate_window: Duration::from_secs(10),
+    };
+}
+
+impl Default for StreamLimits {
+    fn default() -> Self {
+        StreamLimits::DEFAULT
+    }
+}
+
+/// Debug-only override of the stream limits (D-326.1); not a Config field.
+pub const EXPORT_TEST_LIMITS_ENV: &str = "EXPORT_TEST_LIMITS";
+
+/// The stream limits from `get` (the environment): `EXPORT_TEST_LIMITS` overrides any subset of
+/// the defaults in debug builds. Compiled out of release builds: there it is always the defaults.
+fn test_stream_limits(get: impl Fn(&str) -> Option<String>) -> StreamLimits {
+    #[cfg(debug_assertions)]
+    {
+        let mut l = StreamLimits::DEFAULT;
+        let Some(v) = get(EXPORT_TEST_LIMITS_ENV) else { return l };
+        for part in v.split(',') {
+            let Some((k, n)) = part.split_once('=') else { continue };
+            let Ok(n) = n.trim().parse::<u64>() else { continue };
+            match k.trim() {
+                "budget" => l.budget = n,
+                "per_ip" => l.per_ip = n,
+                "protect_ms" => l.protect = Duration::from_millis(n),
+                "evict_below" => l.evict_below = n,
+                "window_ms" => l.rate_window = Duration::from_millis(n),
+                _ => {}
             }
+        }
+        l
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        let _ = get;
+        StreamLimits::DEFAULT
+    }
+}
+
+/// The process's stream limits, read once.
+static STREAM_LIMITS: std::sync::LazyLock<StreamLimits> =
+    std::sync::LazyLock::new(|| test_stream_limits(|k| std::env::var(k).ok()));
+
+/// One export holding part of the budget: from its reservation (before the build) until its
+/// `StreamReservation` drops (D-326.2).
+#[derive(Debug)]
+struct StreamEntry {
+    id: u64,
+    ip: String,
+    bytes: u64,
+    /// When the body started streaming; None while the archive is built (a build is never evicted).
+    started: Option<Instant>,
+    evict: Option<tokio::sync::oneshot::Sender<()>>,
+    /// (when, bytes) of each delivered chunk within the rate window.
+    samples: VecDeque<(Instant, u64)>,
+}
+
+/// The process-wide registry of streaming exports (D-326.2).
+#[derive(Debug, Default)]
+pub struct StreamRegistry {
+    next_id: u64,
+    entries: Vec<StreamEntry>,
+}
+
+/// Why a reservation was refused (D-326.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StreamRefusal {
+    /// The client's IP key would exceed `per_ip`.
+    PerIp,
+    /// The budget is full and evicting the slow streams would not free enough.
+    Busy,
+}
+
+impl StreamRefusal {
+    fn error(self) -> AppError {
+        match self {
+            StreamRefusal::PerIp => {
+                AppError::json(StatusCode::SERVICE_UNAVAILABLE, "Too many exports from this address. Try again shortly.")
+            }
+            StreamRefusal::Busy => exports_busy(),
+        }
+    }
+}
+
+/// A stream evicted to make room (for the INFO log line).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Evicted {
+    pub id: u64,
+    pub ip: String,
+    pub bytes: u64,
+    /// Its delivery rate in bytes per second when it was chosen.
+    pub rate: u64,
+}
+
+/// Bytes per second delivered over the last `window` before `now` (0 when nothing was delivered in it).
+fn rate_of(samples: &VecDeque<(Instant, u64)>, window: Duration, now: Instant) -> u64 {
+    let ms = window.as_millis();
+    if ms == 0 {
+        return 0;
+    }
+    let sum: u128 = samples
+        .iter()
+        .filter(|(t, _)| now.saturating_duration_since(*t) <= window)
+        .map(|(_, n)| u128::from(*n))
+        .sum();
+    u64::try_from(sum * 1000 / ms).unwrap_or(u64::MAX)
+}
+
+impl StreamRegistry {
+    fn total(&self) -> u64 {
+        self.entries.iter().map(|e| e.bytes).sum()
+    }
+
+    fn ip_total(&self, ip: &str) -> u64 {
+        self.entries.iter().filter(|e| e.ip == ip).map(|e| e.bytes).sum()
+    }
+
+    /// Bytes reserved by entry `id` (None when it is gone, e.g. evicted).
+    pub fn reserved(&self, id: u64) -> Option<u64> {
+        self.entries.iter().find(|e| e.id == id).map(|e| e.bytes)
+    }
+
+    /// Makes room for `extra` more bytes for IP `ip` (D-326.3), not counting entry `skip`:
+    /// per-IP refusal first; else fits; else evicts exactly the slowest prefix that frees enough.
+    fn make_room(
+        &mut self,
+        limits: &StreamLimits,
+        ip: &str,
+        extra: u64,
+        skip: Option<u64>,
+        now: Instant,
+    ) -> Result<Vec<Evicted>, StreamRefusal> {
+        if self.ip_total(ip).saturating_add(extra) > limits.per_ip {
+            return Err(StreamRefusal::PerIp);
+        }
+        let total = self.total().saturating_add(extra);
+        if total <= limits.budget {
+            return Ok(Vec::new());
+        }
+        let need = total - limits.budget;
+        let mut candidates: Vec<(u64, Instant, u64, u64)> = self
+            .entries
+            .iter()
+            .filter(|e| Some(e.id) != skip)
+            .filter_map(|e| {
+                let started = e.started?;
+                if now.saturating_duration_since(started) < limits.protect {
+                    return None;
+                }
+                let rate = rate_of(&e.samples, limits.rate_window, now);
+                (rate < limits.evict_below).then_some((rate, started, e.id, e.bytes))
+            })
+            .collect();
+        candidates.sort();
+        let mut freed = 0u64;
+        let mut chosen = Vec::new();
+        for (rate, _, id, bytes) in candidates {
+            if freed >= need {
+                break;
+            }
+            freed = freed.saturating_add(bytes);
+            chosen.push((id, rate));
+        }
+        if freed < need {
+            return Err(StreamRefusal::Busy);
+        }
+        let mut out = Vec::with_capacity(chosen.len());
+        for (id, rate) in chosen {
+            if let Some(at) = self.entries.iter().position(|e| e.id == id) {
+                let mut e = self.entries.remove(at);
+                if let Some(tx) = e.evict.take() {
+                    let _ = tx.send(());
+                }
+                out.push(Evicted { id, ip: e.ip, bytes: e.bytes, rate });
+            }
+        }
+        Ok(out)
+    }
+
+    /// Reserves `bytes` for IP `ip` (D-326.3). The entry is building (never evicted) until `resize`.
+    /// On success: its id, the eviction signal, and the streams evicted to make room.
+    pub fn reserve(
+        &mut self,
+        limits: &StreamLimits,
+        ip: &str,
+        bytes: u64,
+        now: Instant,
+    ) -> Result<(u64, tokio::sync::oneshot::Receiver<()>, Vec<Evicted>), StreamRefusal> {
+        let evicted = self.make_room(limits, ip, bytes, None, now)?;
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.next_id += 1;
+        let id = self.next_id;
+        self.entries.push(StreamEntry {
+            id,
+            ip: ip.to_owned(),
+            bytes,
+            started: None,
+            evict: Some(tx),
+            samples: VecDeque::new(),
+        });
+        Ok((id, rx, evicted))
+    }
+
+    /// After the build: sets entry `id` to `bytes` (a shrink always succeeds; a grow goes through
+    /// the reservation rule) and starts its stream clock at `now` (D-326.4). On refusal the entry
+    /// keeps its old reservation; a missing entry is refused as Busy.
+    pub fn resize(&mut self, limits: &StreamLimits, id: u64, bytes: u64, now: Instant) -> Result<Vec<Evicted>, StreamRefusal> {
+        let (ip, old) = match self.entries.iter().find(|e| e.id == id) {
+            Some(e) => (e.ip.clone(), e.bytes),
+            None => return Err(StreamRefusal::Busy),
+        };
+        let evicted = if bytes > old { self.make_room(limits, &ip, bytes - old, Some(id), now)? } else { Vec::new() };
+        if let Some(e) = self.entries.iter_mut().find(|e| e.id == id) {
+            e.bytes = bytes;
+            e.started = Some(now);
+        }
+        Ok(evicted)
+    }
+
+    /// Records `bytes` delivered by entry `id` at `now`, dropping samples older than the window.
+    pub fn record(&mut self, limits: &StreamLimits, id: u64, bytes: u64, now: Instant) {
+        if let Some(e) = self.entries.iter_mut().find(|e| e.id == id) {
+            while e.samples.front().is_some_and(|(t, _)| now.saturating_duration_since(*t) > limits.rate_window) {
+                e.samples.pop_front();
+            }
+            e.samples.push_back((now, bytes));
         }
     }
 
-    /// Whether `bytes` would fit now; reserves nothing.
-    fn fits_in(counter: &AtomicU64, budget: u64, bytes: u64) -> bool {
-        counter.load(Ordering::SeqCst).checked_add(bytes).is_some_and(|n| n <= budget)
+    /// Removes entry `id` (no-op when it was evicted).
+    pub fn release(&mut self, id: u64) {
+        self.entries.retain(|e| e.id != id);
+    }
+}
+
+/// Streaming exports (D-326.2).
+static STREAMS: std::sync::LazyLock<Mutex<StreamRegistry>> = std::sync::LazyLock::new(|| Mutex::new(StreamRegistry::default()));
+
+fn log_evicted(evicted: &[Evicted]) {
+    for e in evicted {
+        tracing::info!(
+            "Export evicted: stream {} from {} held {} bytes at {} bytes/s",
+            e.id,
+            e.ip,
+            e.bytes,
+            e.rate
+        );
+    }
+}
+
+/// An export's place in the streaming registry; its entry is removed on drop.
+#[derive(Debug)]
+pub struct StreamReservation {
+    registry: &'static Mutex<StreamRegistry>,
+    id: u64,
+}
+
+impl StreamReservation {
+    fn lock(registry: &'static Mutex<StreamRegistry>) -> std::sync::MutexGuard<'static, StreamRegistry> {
+        registry.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Reserves `bytes` for `ip` in `registry` now; the eviction signal comes with it.
+    fn reserve_in(
+        registry: &'static Mutex<StreamRegistry>,
+        limits: &StreamLimits,
+        ip: &str,
+        bytes: u64,
+    ) -> Result<(StreamReservation, tokio::sync::oneshot::Receiver<()>), StreamRefusal> {
+        let (id, rx, evicted) = Self::lock(registry).reserve(limits, ip, bytes, Instant::now())?;
+        log_evicted(&evicted);
+        Ok((StreamReservation { registry, id }, rx))
+    }
+
+    /// Sets the reservation to the archive's real size and starts its stream clock.
+    fn resize(&self, limits: &StreamLimits, bytes: u64) -> Result<(), StreamRefusal> {
+        let evicted = Self::lock(self.registry).resize(limits, self.id, bytes, Instant::now())?;
+        log_evicted(&evicted);
+        Ok(())
+    }
+
+    /// Records a delivered chunk.
+    fn record(&self, limits: &StreamLimits, bytes: u64) {
+        Self::lock(self.registry).record(limits, self.id, bytes, Instant::now());
     }
 }
 
 impl Drop for StreamReservation {
     fn drop(&mut self) {
-        self.counter.fetch_sub(self.bytes, Ordering::SeqCst);
+        Self::lock(self.registry).release(self.id);
     }
 }
 
@@ -145,12 +424,26 @@ async fn slot(sem: &Arc<Semaphore>, what: &str) -> Result<OwnedSemaphorePermit, 
 /// timeout or a dropped receiver it returns. `_hold` (the permit and the user guard) and the file
 /// drop when it returns.
 pub async fn produce_export<H>(
+    file: tokio::fs::File,
+    tx: tokio::sync::mpsc::Sender<std::io::Result<Bytes>>,
+    stall: Duration,
+    hold: H,
+) {
+    produce_export_tracked(file, tx, stall, std::future::pending::<()>(), |_| {}, hold).await
+}
+
+/// As `produce_export`, and also ends when `evicted` completes (D-326.5); `sent` is told each
+/// chunk's size after a successful send.
+pub async fn produce_export_tracked<H, E: std::future::Future>(
     mut file: tokio::fs::File,
     tx: tokio::sync::mpsc::Sender<std::io::Result<Bytes>>,
     stall: Duration,
+    evicted: E,
+    mut sent: impl FnMut(u64),
     _hold: H,
 ) {
     use tokio::io::AsyncReadExt;
+    let mut evicted = std::pin::pin!(evicted);
     loop {
         let mut buf = vec![0u8; 64 * 1024];
         let item = match file.read(&mut buf).await {
@@ -162,9 +455,17 @@ pub async fn produce_export<H>(
             Err(e) => Err(e),
         };
         let failed = item.is_err();
-        if !matches!(tokio::time::timeout(stall, tx.send(item)).await, Ok(Ok(()))) || failed {
-            return;
+        let n = item.as_ref().map_or(0, |b| b.len() as u64);
+        tokio::select! {
+            biased;
+            _ = &mut evicted => return,
+            r = tokio::time::timeout(stall, tx.send(item)) => {
+                if !matches!(r, Ok(Ok(()))) || failed {
+                    return;
+                }
+            }
         }
+        sent(n);
     }
 }
 
@@ -469,6 +770,7 @@ fn archive_name(project_name: &str) -> String {
 
 async fn export_zip(
     State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Response, AppError> {
@@ -476,22 +778,38 @@ async fn export_zip(
     require_project_access(&state, &s, &id, Permission::Read).await?;
     let guard = UserExportGuard::acquire(&s.user_id)
         .ok_or_else(|| AppError::json(StatusCode::TOO_MANY_REQUESTS, "An export is already in progress."))?;
+    let ip = ip_bucket(&client_ip(&headers, Some(peer), &state.config.trusted_proxies));
     let (st, i) = (state.storage.clone(), id.clone());
-    let total: u64 = blocking(move || Ok(st.list_files(&i)?.iter().map(|e| e.size_bytes).sum())).await?;
-    if !StreamReservation::fits_in(&STREAMING_BYTES, EXPORT_STREAM_BUDGET_BYTES, total) {
-        return Err(exports_busy());
+    let (total, count): (u64, u64) = blocking(move || {
+        let entries = st.list_files(&i)?;
+        Ok((entries.iter().map(|e| e.size_bytes).sum(), entries.len() as u64))
+    })
+    .await?;
+    if total > EXPORT_MAX_BYTES {
+        return Err(too_large("Project too large to export"));
     }
+    // Reserve before building, with an estimate (D-326.4); the build then never meets a full budget.
+    let limits = *STREAM_LIMITS;
+    let estimate = total + 1024 * count + 64 * 1024;
+    let (reservation, evicted) =
+        StreamReservation::reserve_in(&STREAMS, &limits, &ip, estimate).map_err(StreamRefusal::error)?;
     let permit = slot(&EXPORT_SLOTS, "exports").await?;
     state.collab.flush_project(&id).await;
     let project = load_project(&state, &id).await?;
     let (st, i) = (state.storage.clone(), id.clone());
     let (file, size) = blocking(move || build_export_file(&st, &i)).await?;
-    // The slot covers only the build (D-325.1); the streaming budget covers the unlinked file.
+    // The slot covers only the build (D-325.1); the reservation covers the unlinked file.
     drop(permit);
-    let reservation = StreamReservation::reserve_in(&STREAMING_BYTES, EXPORT_STREAM_BUDGET_BYTES, size)
-        .ok_or_else(exports_busy)?;
+    reservation.resize(&limits, size).map_err(StreamRefusal::error)?;
     let (tx, rx) = tokio::sync::mpsc::channel(4);
-    tokio::spawn(produce_export(tokio::fs::File::from_std(file), tx, EXPORT_STALL, (reservation, guard)));
+    tokio::spawn(produce_export_tracked(
+        tokio::fs::File::from_std(file),
+        tx,
+        EXPORT_STALL,
+        evicted,
+        move |n| reservation.record(&limits, n),
+        guard,
+    ));
     let stream = futures_util::stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|item| (item, rx)) });
     let mut res = Response::new(axum::body::Body::from_stream(stream));
     res.headers_mut().insert(header::CONTENT_LENGTH, HeaderValue::from(size));
@@ -726,24 +1044,215 @@ mod tests {
         assert!(UserExportGuard::acquire_in(&SET, "u").is_some());
     }
 
+    const KIB: u64 = 1024;
+
+    fn small_limits() -> StreamLimits {
+        StreamLimits {
+            budget: 100,
+            per_ip: 60,
+            protect: Duration::from_secs(10),
+            evict_below: 10,
+            rate_window: Duration::from_secs(2),
+        }
+    }
+
+    /// Reserves `bytes` for `ip` and starts its stream at `at` (as after a build of the same size).
+    fn streaming(r: &mut StreamRegistry, l: &StreamLimits, ip: &str, bytes: u64, at: Instant) -> (u64, tokio::sync::oneshot::Receiver<()>) {
+        let (id, rx, ev) = r.reserve(l, ip, bytes, at).unwrap();
+        assert!(ev.is_empty());
+        r.resize(l, id, bytes, at).unwrap();
+        (id, rx)
+    }
+
     #[test]
-    fn stream_budget_reserves_refuses_and_releases() {
-        static C: AtomicU64 = AtomicU64::new(0);
-        assert!(StreamReservation::fits_in(&C, 100, 100));
-        assert!(!StreamReservation::fits_in(&C, 100, 101));
-        let a = StreamReservation::reserve_in(&C, 100, 60).unwrap();
-        assert_eq!(C.load(Ordering::SeqCst), 60);
-        // The pre-check refuses without reserving.
-        assert!(!StreamReservation::fits_in(&C, 100, 41));
-        assert_eq!(C.load(Ordering::SeqCst), 60);
-        assert!(StreamReservation::reserve_in(&C, 100, 41).is_none());
-        assert_eq!(C.load(Ordering::SeqCst), 60);
-        let b = StreamReservation::reserve_in(&C, 100, 40).unwrap();
-        assert_eq!(C.load(Ordering::SeqCst), 100);
-        drop(a);
-        assert_eq!(C.load(Ordering::SeqCst), 40);
-        drop(b);
-        assert_eq!(C.load(Ordering::SeqCst), 0);
+    fn stream_registry_reserves_within_the_budget_and_releases() {
+        let (l, t0) = (small_limits(), Instant::now());
+        let mut r = StreamRegistry::default();
+        let (a, _, ev) = r.reserve(&l, "1.1.1.1", 50, t0).unwrap();
+        assert!(ev.is_empty());
+        let (b, _, _) = r.reserve(&l, "2.2.2.2", 50, t0).unwrap();
+        assert_eq!(r.total(), 100);
+        r.release(a);
+        assert_eq!((r.total(), r.reserved(a), r.reserved(b)), (50, None, Some(50)));
+        r.release(b);
+        assert_eq!(r.total(), 0);
+    }
+
+    #[test]
+    fn stream_registry_refuses_per_ip_without_evicting() {
+        let (l, t0) = (small_limits(), Instant::now());
+        let mut r = StreamRegistry::default();
+        let (slow, mut rx) = streaming(&mut r, &l, "9.9.9.9", 40, t0);
+        let late = t0 + Duration::from_secs(60);
+        streaming(&mut r, &l, "1.1.1.1", 50, late);
+        // 50 + 20 > per_ip 60: refused for the address, though evicting the slow stream would fit.
+        assert_eq!(r.reserve(&l, "1.1.1.1", 20, late).unwrap_err(), StreamRefusal::PerIp);
+        assert_eq!(r.reserved(slow), Some(40));
+        assert!(rx.try_recv().is_err());
+        assert!(r.reserve(&l, "1.1.1.1", 10, late).is_ok());
+    }
+
+    #[test]
+    fn stream_registry_full_of_protected_or_fast_streams_refuses_and_evicts_nothing() {
+        let (l, t0) = (small_limits(), Instant::now());
+        let mut r = StreamRegistry::default();
+        let (fast, mut fast_rx) = streaming(&mut r, &l, "1.1.1.1", 50, t0);
+        let now = t0 + Duration::from_secs(30);
+        // A young (protected) slow stream.
+        let (young, mut young_rx) = streaming(&mut r, &l, "2.2.2.2", 40, now - Duration::from_secs(5));
+        // The old one delivers 40 bytes in the last 2 s: 20 B/s >= evict_below 10.
+        r.record(&l, fast, 20, now - Duration::from_secs(1));
+        r.record(&l, fast, 20, now);
+        assert_eq!(r.reserve(&l, "3.3.3.3", 20, now).unwrap_err(), StreamRefusal::Busy);
+        assert_eq!((r.reserved(fast), r.reserved(young)), (Some(50), Some(40)));
+        assert!(fast_rx.try_recv().is_err() && young_rx.try_recv().is_err());
+        // A building entry (never resized) is never evicted either, however old.
+        let mut r = StreamRegistry::default();
+        let (building, _, _) = r.reserve(&l, "1.1.1.1", 50, t0).unwrap();
+        let (_, _, _) = r.reserve(&l, "2.2.2.2", 50, t0).unwrap();
+        assert_eq!(r.reserve(&l, "3.3.3.3", 10, now).unwrap_err(), StreamRefusal::Busy);
+        assert_eq!(r.reserved(building), Some(50));
+    }
+
+    #[test]
+    fn stream_registry_evicts_exactly_the_slowest_needed() {
+        let (l, t0) = (small_limits(), Instant::now());
+        let mut r = StreamRegistry::default();
+        let (a, mut a_rx) = streaming(&mut r, &l, "1.1.1.1", 30, t0);
+        let (b, mut b_rx) = streaming(&mut r, &l, "2.2.2.2", 30, t0);
+        let (c, mut c_rx) = streaming(&mut r, &l, "3.3.3.3", 30, t0);
+        let now = t0 + Duration::from_secs(30);
+        // Rates over the 2 s window: a 9 B/s, b 0 B/s, c 5 B/s (all below 10).
+        r.record(&l, a, 18, now);
+        r.record(&l, c, 10, now);
+        // 90 + 40 = 130: 30 over the budget; b (the slowest) frees 30, enough.
+        let (id, _, ev) = r.reserve(&l, "4.4.4.4", 40, now).unwrap();
+        assert_eq!(ev, vec![Evicted { id: b, ip: "2.2.2.2".into(), bytes: 30, rate: 0 }]);
+        assert_eq!((r.reserved(b), r.reserved(id), r.total()), (None, Some(40), 100));
+        assert!(b_rx.try_recv().is_ok());
+        assert!(a_rx.try_recv().is_err() && c_rx.try_recv().is_err());
+        // 100 + 50: two more are needed, c (5 B/s) then a (9 B/s).
+        let (_, _, ev) = r.reserve(&l, "5.5.5.5", 50, now).unwrap();
+        assert_eq!(ev.iter().map(|e| e.id).collect::<Vec<_>>(), vec![c, a]);
+        assert!(a_rx.try_recv().is_ok() && c_rx.try_recv().is_ok());
+        assert_eq!(r.total(), 90);
+        // A release after eviction is a no-op.
+        r.release(b);
+        assert_eq!(r.total(), 90);
+    }
+
+    #[test]
+    fn stream_registry_never_chooses_a_fast_old_or_a_slow_young_stream() {
+        let (l, t0) = (small_limits(), Instant::now());
+        let mut r = StreamRegistry::default();
+        let now = t0 + Duration::from_secs(30);
+        let (fast, _) = streaming(&mut r, &l, "1.1.1.1", 40, t0);
+        r.record(&l, fast, 20, now);
+        let (young, _) = streaming(&mut r, &l, "2.2.2.2", 30, now - Duration::from_secs(9));
+        let (slow, _) = streaming(&mut r, &l, "3.3.3.3", 30, t0);
+        // Needs 30: only `slow` qualifies, though `young` is slower (0 B/s) and fast is larger.
+        let (_, _, ev) = r.reserve(&l, "4.4.4.4", 30, now).unwrap();
+        assert_eq!(ev.iter().map(|e| e.id).collect::<Vec<_>>(), vec![slow]);
+        // Needs 30 again: nothing qualifies.
+        assert_eq!(r.reserve(&l, "5.5.5.5", 30, now).unwrap_err(), StreamRefusal::Busy);
+        assert!(r.reserved(fast).is_some() && r.reserved(young).is_some());
+    }
+
+    #[test]
+    fn stream_registry_shrinks_and_grows_after_the_build() {
+        let (l, t0) = (small_limits(), Instant::now());
+        let mut r = StreamRegistry::default();
+        let (a, _, _) = r.reserve(&l, "1.1.1.1", 60, t0).unwrap();
+        r.resize(&l, a, 20, t0).unwrap();
+        assert_eq!(r.total(), 20);
+        let (_, _, _) = r.reserve(&l, "2.2.2.2", 60, t0).unwrap();
+        // Growing a's 20 to 50 would make 110 > 100 with nothing evictable: refused, unchanged.
+        assert_eq!(r.resize(&l, a, 50, t0).unwrap_err(), StreamRefusal::Busy);
+        assert_eq!(r.reserved(a), Some(20));
+        // Growing past the per-IP share is refused for the address.
+        assert_eq!(r.resize(&l, a, 61, t0).unwrap_err(), StreamRefusal::PerIp);
+        assert!(r.resize(&l, a, 40, t0).is_ok());
+        assert_eq!(r.total(), 100);
+        r.release(a);
+        assert_eq!(r.resize(&l, a, 1, t0).unwrap_err(), StreamRefusal::Busy);
+    }
+
+    #[test]
+    fn stream_rate_is_over_the_window_only() {
+        let t0 = Instant::now();
+        let w = Duration::from_secs(2);
+        let now = t0 + Duration::from_secs(10);
+        let mut s = VecDeque::new();
+        assert_eq!(rate_of(&s, w, now), 0);
+        s.push_back((t0, 1_000_000));
+        assert_eq!(rate_of(&s, w, now), 0, "older than the window");
+        s.push_back((now - Duration::from_millis(1500), 3000));
+        s.push_back((now, 1000));
+        assert_eq!(rate_of(&s, w, now), 2000);
+        // record() drops what falls out of the window.
+        let l = StreamLimits { rate_window: w, ..small_limits() };
+        let mut r = StreamRegistry::default();
+        let (id, _, _) = r.reserve(&l, "1.1.1.1", 1, t0).unwrap();
+        r.record(&l, id, 5, t0);
+        r.record(&l, id, 7, now);
+        assert_eq!(r.entries[0].samples.len(), 1);
+    }
+
+    #[test]
+    fn the_export_test_limits_hook_is_debug_only() {
+        let get = |v: &'static str| move |k: &str| (k == EXPORT_TEST_LIMITS_ENV).then(|| v.to_string());
+        let want = |l: StreamLimits| if cfg!(debug_assertions) { l } else { StreamLimits::DEFAULT };
+        assert_eq!(test_stream_limits(|_| None), StreamLimits::DEFAULT);
+        assert_eq!(StreamLimits::DEFAULT.budget, 1024 * 1024 * KIB);
+        assert_eq!(StreamLimits::DEFAULT.per_ip, 256 * 1024 * KIB);
+        assert_eq!(StreamLimits::DEFAULT.evict_below, 128 * KIB);
+        assert_eq!(
+            test_stream_limits(get("budget=26214400,per_ip=16777216,protect_ms=2000,evict_below=131072,window_ms=2000")),
+            want(StreamLimits {
+                budget: 26_214_400,
+                per_ip: 16_777_216,
+                protect: Duration::from_millis(2000),
+                evict_below: 131_072,
+                rate_window: Duration::from_millis(2000),
+            })
+        );
+        assert_eq!(
+            test_stream_limits(get(" per_ip = 5 ,bogus=1,budget=x")),
+            want(StreamLimits { per_ip: 5, ..StreamLimits::DEFAULT })
+        );
+        // The gate is a cfg in the source, not a runtime check.
+        let src = include_str!("project_zip.rs");
+        let body = &src[src.find("fn test_stream_limits(").unwrap()..src.find("/// The process's stream limits").unwrap()];
+        assert!(body.contains("#[cfg(debug_assertions)]") && body.contains("#[cfg(not(debug_assertions))]"));
+    }
+
+    #[tokio::test]
+    async fn producer_ends_on_eviction_and_reports_sent_chunks() {
+        let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        let (ev_tx, ev_rx) = tokio::sync::oneshot::channel::<()>();
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let s2 = sent.clone();
+        let task = tokio::spawn(produce_export_tracked(
+            temp_file_of(2 * 1024 * 1024),
+            tx,
+            Duration::from_secs(30),
+            ev_rx,
+            move |n| s2.lock().unwrap().push(n),
+            Flag(dropped.clone()),
+        ));
+        let first = rx.recv().await.unwrap().unwrap();
+        assert_eq!(first.len(), 64 * 1024);
+        ev_tx.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), task).await.unwrap().unwrap();
+        assert!(dropped.load(std::sync::atomic::Ordering::SeqCst));
+        let mut got = 1;
+        while rx.recv().await.is_some() {
+            got += 1;
+        }
+        assert!(got < 32, "the body ended early: {got} chunks");
+        assert_eq!(sent.lock().unwrap().len(), got);
+        assert!(sent.lock().unwrap().iter().all(|&n| n == 64 * KIB));
     }
 
     #[test]

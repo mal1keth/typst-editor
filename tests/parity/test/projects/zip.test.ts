@@ -1,5 +1,5 @@
 // Zip export and import (D-312, D-313). Rust-only: Node v2 has neither route, so every row skips on Node (D-303).
-import { request as httpRequest, type ClientRequest } from "node:http";
+import { request as httpRequest, type ClientRequest, type IncomingMessage } from "node:http";
 import { mkdirSync, readFileSync, existsSync, readdirSync } from "node:fs";
 import { randomBytes } from "node:crypto";
 import { join } from "node:path";
@@ -517,4 +517,147 @@ describe.skipIf(TARGET === "node")("export slots cover only the build; imports p
     const r = await importZip(makeZip([{ name: "main.typ", data: "= Fine\n" }]));
     expect(r.status).toBe(201);
   });
+});
+
+// D-326: a small budget so three 12 MiB exports overflow it; 12 MiB of random bytes do not compress, so
+// loopback buffers (up to 4 MiB on Linux) cannot absorb an archive.
+describe.skipIf(TARGET === "node")("streaming exports: evict the slowest, per-IP share (D-326)", () => {
+  const LIMITS = "budget=26214400,per_ip=16777216,protect_ms=2000,evict_below=131072,window_ms=2000";
+  let srv: TestServer;
+  let sdb: Db;
+  let ipSeq = 0;
+  const freshIp = (): string => `10.26.${Math.floor(++ipSeq / 250)}.${(ipSeq % 250) + 1}`;
+
+  beforeAll(async () => {
+    if (TARGET === "node") return;
+    srv = await startServer({ env: { EXPORT_TEST_LIMITS: LIMITS } });
+    sdb = openDb(srv);
+  }, 90_000);
+
+  afterAll(() => {
+    sdb?.close();
+  });
+
+  interface Exporter {
+    id: string;
+    cookie: string;
+    ip: string;
+    blob: Buffer;
+  }
+
+  const mkExporter = async (label: string, ip: string = freshIp()): Promise<Exporter> => {
+    const u = createUser(sdb, label);
+    const blob = randomBytes(12 * MIB);
+    const id = createProject(srv, sdb, u, { "main.typ": Buffer.from("= Big\n"), "blob.bin": blob }, { name: label });
+    return { id, cookie: await authCookie(u), ip, blob };
+  };
+
+  interface Opened {
+    status: number;
+    length: number;
+    req: ClientRequest;
+    res: IncomingMessage;
+  }
+
+  // Opens an export from `ip`, reads the headers and pauses the body.
+  const openExport = (e: Exporter): Promise<Opened> =>
+    new Promise((resolve, reject) => {
+      const req = httpRequest(
+        `${srv.baseUrl}/api/projects/${e.id}/zip`,
+        { headers: { cookie: e.cookie, "x-real-ip": e.ip } },
+        (res) => {
+          res.pause();
+          res.on("error", () => undefined);
+          resolve({ status: res.statusCode ?? 0, length: Number(res.headers["content-length"] ?? -1), req, res });
+        },
+      );
+      req.on("error", () => undefined);
+      req.once("error", reject);
+      req.end();
+    });
+
+  // Reads the rest of a body (at about `bytesPerSec` when given) until the connection closes.
+  const drain = (o: Opened, bytesPerSec?: number): Promise<Buffer> =>
+    new Promise((resolve) => {
+      const chunks: Buffer[] = [];
+      let got = 0;
+      const t0 = Date.now();
+      o.res.on("data", (c: Buffer) => {
+        chunks.push(c);
+        got += c.length;
+        if (bytesPerSec === undefined) return;
+        const ahead = (got / bytesPerSec) * 1000 - (Date.now() - t0);
+        if (ahead > 0) {
+          o.res.pause();
+          setTimeout(() => o.res.resume(), ahead);
+        }
+      });
+      o.res.once("close", () => resolve(Buffer.concat(chunks)));
+      o.res.resume();
+    });
+
+  const exportOf = (e: Exporter): Promise<Res> =>
+    request(srv, "GET", `/api/projects/${e.id}/zip`, { cookie: e.cookie, headers: { "x-real-ip": e.ip } });
+
+  const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
+
+  it("evicts stalled exports to serve a new one in full", async () => {
+    const [s1, s2, v] = [await mkExporter("Stalled 1"), await mkExporter("Stalled 2"), await mkExporter("Victim V")];
+    const stalled = [await openExport(s1), await openExport(s2)];
+    try {
+      expect(stalled.map((s) => s.status)).toEqual([200, 200]);
+      await sleep(3000);
+      const t0 = Date.now();
+      const res = await exportOf(v);
+      expect(res.status).toBe(200);
+      expect(Date.now() - t0).toBeLessThan(15_000);
+      expect(readZip(res.body).get("blob.bin")?.equals(v.blob)).toBe(true);
+      const bodies = await Promise.all(stalled.map((s) => drain(s)));
+      const short = bodies.map((b, i) => b.length < stalled[i]!.length);
+      expect(short).toContain(true);
+    } finally {
+      for (const s of stalled) s.req.destroy();
+    }
+  }, 90_000);
+
+  it("keeps a fast honest reader and evicts the stalled one", async () => {
+    const [f, s, n] = [await mkExporter("Fast F"), await mkExporter("Stalled S"), await mkExporter("Newcomer N")];
+    const fast = await openExport(f);
+    const stalled = await openExport(s);
+    try {
+      expect([fast.status, stalled.status]).toEqual([200, 200]);
+      const fastBody = drain(fast, MIB);
+      await sleep(3000);
+      const res = await exportOf(n);
+      expect(res.status).toBe(200);
+      expect(readZip(res.body).get("blob.bin")?.equals(n.blob)).toBe(true);
+      const fb = await fastBody;
+      expect(fb.length).toBe(fast.length);
+      expect(readZip(fb).get("blob.bin")?.equals(f.blob)).toBe(true);
+      const sb = await drain(stalled);
+      expect(sb.length).toBeLessThan(stalled.length);
+    } finally {
+      fast.req.destroy();
+      stalled.req.destroy();
+    }
+  }, 90_000);
+
+  it("refuses a second export from the same address and serves it from another", async () => {
+    const ip = freshIp();
+    const [a, b] = [await mkExporter("Same IP A", ip), await mkExporter("Same IP B", ip)];
+    const first = await openExport(a);
+    try {
+      expect(first.status).toBe(200);
+      const refused = await exportOf(b);
+      expect([refused.status, refused.json()]).toEqual([
+        503,
+        { error: "Too many exports from this address. Try again shortly." },
+      ]);
+      const other = await exportOf({ ...b, ip: freshIp() });
+      expect(other.status).toBe(200);
+      expect(readZip(other.body).get("blob.bin")?.equals(b.blob)).toBe(true);
+    } finally {
+      first.req.destroy();
+    }
+  }, 90_000);
 });
