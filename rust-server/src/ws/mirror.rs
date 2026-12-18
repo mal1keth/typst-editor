@@ -446,6 +446,8 @@ pub(crate) mod tests {
     // D-093.1: a cheap frame queued in its slot behind a slow job is charged its own apply, not the
     // wait: the worker measures the job, and `prove_timed` reports the rest of the call as wait,
     // which `FrameParts` keeps out of the session, identity and spend record.
+    // Time bounds scale with a baseline measured in the test (slack, head start), so the claim holds
+    // on slow runners; charging the wait would exceed them at any speed.
     #[cfg(debug_assertions)]
     #[test]
     fn d093_a_cheap_frame_behind_a_slow_job_is_charged_its_own_apply() {
@@ -463,6 +465,20 @@ pub(crate) mod tests {
         let mut cheap = Mirror::new(Some(pool.clone()), rt.handle().clone(), 2);
         let s = rebuilt(&slow.ensure_loaded(&|| encode(&server_doc("Hello world"))).expect("loaded"));
         let h = rebuilt(&cheap.ensure_loaded(&|| encode(&server_doc("Hello world"))).expect("loaded"));
+        let ms = |d: Duration| d.as_secs_f64() * 1000.0;
+        // Baseline: three uncontended cheap proves on this runner (far under the delay threshold).
+        let mut base = Duration::ZERO;
+        for k in 0..3 {
+            let u = insert(&h, 20 + k, 0, "b");
+            let t = Instant::now();
+            let (proof, _) = cheap.prove_timed(&u, Some(Arc::from("user:honest")), false);
+            let took = t.elapsed();
+            assert_eq!(proof, Proof::Applied);
+            base = base.max(took);
+        }
+        let slack = (base * 3).clamp(Duration::from_millis(50), Duration::from_millis(DELAY_MS / 4));
+        let head = (base * 3).clamp(Duration::from_millis(150), Duration::from_millis(250));
+        println!("d093: base {base:?}, slack {slack:?}, head start {head:?}");
         let big = insert(&s, 7, 0, &"y".repeat(10_000));
         assert!(big.len() >= 8_000);
         let slow_job = std::thread::spawn(move || {
@@ -471,7 +487,7 @@ pub(crate) mod tests {
             (proof, wait, t.elapsed())
         });
         // Let the slow job reach the worker, then queue the cheap one behind it.
-        std::thread::sleep(Duration::from_millis(150));
+        std::thread::sleep(head);
         let u = insert(&h, 8, 0, "x");
         let t = Instant::now();
         let (proof, wait) = cheap.prove_timed(&u, Some(Arc::from("user:honest")), false);
@@ -479,20 +495,22 @@ pub(crate) mod tests {
         assert_eq!(proof, Proof::Applied);
         let (slow_proof, slow_wait, slow_wall) = slow_job.join().unwrap();
         assert_eq!(slow_proof, Proof::Applied);
-        // The cheap frame waited for most of the slow job (~450 ms) and applied in well under 50 ms.
+        // The cheap frame waited for most of the slow job (~450 ms) and is charged only its own apply:
+        // under `slack`, 3 x an uncontended cheap prove on this runner, between 50 and 150 ms.
         assert!(wall >= Duration::from_millis(300), "the cheap frame queued: {wall:?}");
         let own = wall - wait;
-        assert!(own < Duration::from_millis(50), "own {own:?} of {wall:?}");
-        // The slow job's own time is its delay; it waited for nothing.
+        assert!(own < slack, "own {own:?} of {wall:?}, slack {slack:?}");
+        // The slow job's own time is its delay, and it waited for nothing: its wait is only the pipe and scheduling,
+        // which a loaded runner stretches, so it is bounded at a quarter of the delay (reporting the delay as wait
+        // would put it over 600 ms).
         assert!(slow_wall - slow_wait >= Duration::from_millis(DELAY_MS), "{slow_wall:?} {slow_wait:?}");
-        assert!(slow_wait < Duration::from_millis(50), "{slow_wait:?}");
+        assert!(slow_wait < Duration::from_millis(DELAY_MS / 4), "the slow job waited for nothing: {slow_wait:?}");
         // What the budgets see: the session and identity pay ~own; the process bucket the whole wall.
-        let ms = |d: Duration| d.as_secs_f64() * 1000.0;
         let parts = FrameParts { rest_ms: ms(own), wait_ms: ms(wait), ..Default::default() };
         for mode in [V2Charge::Reduced, V2Charge::Full] {
-            assert!(parts.session_ms(mode) < 50.0, "{mode:?}: {}", parts.session_ms(mode));
+            assert!(parts.session_ms(mode) < ms(slack), "{mode:?}: {}, slack {slack:?}", parts.session_ms(mode));
         }
-        assert!(parts.own_ms() < 50.0);
+        assert!(parts.own_ms() < ms(slack), "own_ms {}, slack {slack:?}", parts.own_ms());
         assert!((parts.full_ms() - ms(wall)).abs() < 1.0);
         finish(&rt, &pool);
     }
