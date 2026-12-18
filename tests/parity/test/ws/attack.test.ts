@@ -76,6 +76,8 @@ const SLOW_DOWN = { code: 1013, reason: "Too many costly changes; slow down" };
 const TOO_COSTLY = { code: 1013, reason: "Update too costly to apply; reconnect" };
 /** D-133: the sender of the frame that reset the document gets its own reason on Rust; Node sends it RESET. */
 const SENDER_RESET = NODE ? RESET : { code: 1013, reason: "Update too costly to apply; document reset" };
+/** D-207: the sender of a frame refused by the HARD ceiling or the memory budget on Rust (Node has no such refusal). */
+const SIZE_LIMIT_CLOSE = NODE ? RESET : { code: 1013, reason: "Document too large; reconnect" };
 /** D-082.1: the default apply deadline. */
 const DEADLINE_MS = 600;
 /**
@@ -239,6 +241,19 @@ async function seedFrames(
   );
 }
 
+/** One row's setup: a project with an owner, a seeder and an attacker, the seeder's frames installed. */
+async function setupDocument(w: World, frames: Uint8Array[], label: string) {
+  const owner = createUser(w.db, "Owner");
+  const seeder = createUser(w.db, "Seeder");
+  const attacker = createUser(w.db, "Attacker");
+  const projectId = createProject(w.server, w.db, owner, { [FILE]: "" });
+  addCollaborator(w.db, projectId, seeder, "write");
+  addCollaborator(w.db, projectId, attacker, "write");
+  const [ownerCookie, seederCookie, attackerCookie] = await Promise.all([authCookie(owner), authCookie(seeder), authCookie(attacker)]);
+  const { seed, seedSync } = await seedFrames(w, projectId, seederCookie, frames, label);
+  return { projectId, ownerCookie, attackerCookie, seed, seedSync };
+}
+
 function quantile(xs: number[], q: number): number {
   if (xs.length === 0) return NaN;
   const s = [...xs].sort((a, b) => a - b);
@@ -321,6 +336,8 @@ interface Row {
   expect: Outcome[];
   /** Why the outcome is what it is (the term or rule that decides it). */
   by: string;
+  /** D-210: when the seed is refused, redo the whole setup in a fresh project/document with a fresh seeder. */
+  freshSeed?: boolean;
 }
 
 /** The attack shapes of shapes.ts at Phase C's sizes (ws-cost.test.ts, measure-apply-cost.ts CASES). */
@@ -375,7 +392,7 @@ const ROWS: Row[] = [
   { name: "mergePairs(150k)", build: () => mergePairs(150_000), expect: ["applied"], by: "under every limit (merge moves under the cap)" },
   { name: "mergePairs(150k + 2)", build: () => mergePairs(150_002), expect: ["refused"], by: "new structs" },
   { name: "oneRangeMerges(75k, 150k)", build: () => oneRangeMerges(75_000, 150_000), expect: ["refused"], by: "merge moves" },
-  { name: "exactRangeMerges(100k, 400k)", build: () => exactRangeMerges(100_000, 400_000), expect: ["refused"], by: "merge moves" },
+  { name: "exactRangeMerges(100k, 400k)", build: () => exactRangeMerges(100_000, 400_000), expect: ["refused"], by: "merge moves", freshSeed: true },
   { name: "mergeBack(150k)", build: () => mergeBack(150_000), expect: ["too big", "refused", "applied"], by: "new structs" },
   // D-091: the split-offset patch makes these cut orders cheap (27 ms and 10 ms on the M1): the string term admits them.
   { name: "descendingOriginSplits(50k)", build: () => descendingOriginSplits(50_000), expect: ["applied"], by: "the string term, under (D-091)" },
@@ -411,17 +428,22 @@ describe.skipIf(NODE)("attack shapes over v2 sockets, default limits (Rust only:
   for (const row of ROWS) {
     it(`${row.name}: ${row.expect.join(" or ")} (${row.by}); other tabs keep their text`, async () => {
       const b = row.build();
-      const owner = createUser(w.db, "Owner");
-      const seeder = createUser(w.db, "Seeder");
-      const attacker = createUser(w.db, "Attacker");
-      const projectId = createProject(w.server, w.db, owner, { [FILE]: "" });
-      addCollaborator(w.db, projectId, seeder, "write");
-      addCollaborator(w.db, projectId, attacker, "write");
-      const [ownerCookie, seederCookie, attackerCookie] = await Promise.all([authCookie(owner), authCookie(seeder), authCookie(attacker)]);
-
-      // The seeder installs the base and the prelude.
+      // The seeder installs the base and the prelude. D-210: a row with `freshSeed` whose seed is refused (1008 ownership
+      // on a fresh session, 1013 from the strike rule) redoes the WHOLE setup in a new project with a new seeder session,
+      // never a resend into the document whose ownership/strike state refused it. Other rows set up once, as before.
       const frames = [Y.encodeStateAsUpdate(b.base), ...b.prelude].filter((u) => Y.decodeUpdate(u).structs.length > 0 || u.length > 2);
-      const { seed, seedSync } = await seedFrames(w, projectId, seederCookie, frames, row.name);
+      const setupTries = row.freshSeed ? SEED_TRIES : 1;
+      let setup: Awaited<ReturnType<typeof setupDocument>> | undefined;
+      for (let attempt = 0; setup === undefined; attempt++) {
+        try {
+          setup = await setupDocument(w, frames, row.name);
+        } catch (e) {
+          if (attempt + 1 >= setupTries) throw e;
+          report(`attack row ${row.name}: seed refused (${(e as Error).message.split("\n")[0]}); retrying in a fresh document`);
+          await sleep(Math.min(SEED_BACKOFF_CAP_MS, SEED_BACKOFF_FIRST_MS * 2 ** attempt));
+        }
+      }
+      const { projectId, ownerCookie, attackerCookie, seed, seedSync } = setup;
 
       // The honest tab on the same document: "ONE" sent and applied, "TWO" not sent yet.
       const honest = open(w, projectId, ownerCookie, "honest");
@@ -510,7 +532,7 @@ describe.skipIf(NODE)("attack shapes over v2 sockets, default limits (Rust only:
       if (!ok) break;
       accepted = i + 1;
     }
-    expect(await s.closed).toEqual(SENDER_RESET);
+    expect(await s.closed).toEqual(SIZE_LIMIT_CLOSE);
     // The base and two 150k frames were applied (300,011 structs, past HARD); the third would add structs: refused.
     expect(accepted).toBe(3);
     const after = await peek(hw, projectId, cookie);
@@ -897,7 +919,7 @@ describe.skipIf(NODE)("the memory budget (§3.4): relief in order, RSS bounded (
       series.push(`${k}:${r.server.toFixed(0)}+${r.workers.toFixed(0)}`);
     }
     const peak = rssMiB(w.server.port);
-    expect(refused).toEqual(SENDER_RESET);
+    expect(refused).toEqual(SIZE_LIMIT_CLOSE);
     expect(await c.c.closed).toEqual(RESET);
     // A was unloaded before anything was refused: C's growth was accepted at first.
     expect(accepted).toBeGreaterThan(0);

@@ -177,7 +177,7 @@ variables; ws-limits.md says which ones are tunable.
 
 ## Known limits and residuals (read before switching)
 
-- **Partial-budget eviction can hit an honest whole-state frame (until D-130 lands).** When the process partial budget is full (about 16 attacking IPs or IPv6 addresses), each new draw evicts the holder with the most drawn bytes that is at least 2 s old. That can be an honest whole-state frame on a slow uplink; the client reconnects and resends. D-130 fixes it (victims chosen by IP share, then lowest progress rate; IPv6 keyed by /64).
+- **Partial-budget eviction can still hit an honest whole-state frame (D-208 residual).** When the process partial budget is full (about 16 attacking IPs or IPv6 addresses), a new draw evicts a holder at least 2 s old: stalled ones first (by IP share, then lowest progress rate, D-130; IPv6 keyed by /56, D-134), then among steadily progressing holders (at least 32 KiB/s over 2 s) the slowest recent rate first (D-208). An honest upload is evicted only if every attacking IP trickles faster than it does, which costs the attacker (IPs x the honest rate) of bandwidth; the client reconnects and resends.
 - **A single offline merge of tens of thousands of fragments can be refused.** The web client sends
   its whole document state per change (see (c) below). A tab that was offline for a long time and
   comes back with a very large local change can send one frame the cost bounds refuse, which resets

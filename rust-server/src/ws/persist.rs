@@ -4,7 +4,7 @@ use base64::Engine;
 use sha1::{Digest, Sha1};
 use tokio::runtime::Handle;
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use tokio::sync::Notify;
@@ -189,6 +189,11 @@ struct HistoryShared {
     max: usize,
     /// `Limits::history_queue_max_bytes`.
     max_bytes: usize,
+    /// `Limits::history_process_max_bytes` (D-209).
+    process_max: usize,
+    /// D-209: the queued (and recording) text bytes of all documents; this queue's share is
+    /// added when a job is admitted and leaves when it is recorded, dropped or the queue drops.
+    process_total: Arc<AtomicUsize>,
     /// Jobs and bytes merged away because a bound was hit (D-135; also logged at WARN).
     merged_jobs: std::sync::atomic::AtomicU64,
     merged_bytes: std::sync::atomic::AtomicU64,
@@ -198,6 +203,42 @@ struct HistoryShared {
     /// Tests: the worker takes one permit before each job.
     #[cfg(test)]
     gate: Mutex<Option<Arc<tokio::sync::Semaphore>>>,
+}
+
+/// A compare-exchange loop (`fetch_update` is deprecated and `try_update` is newer than the MSRV).
+/// Returns the previous value when `f` accepted it.
+fn update_total(total: &AtomicUsize, f: impl Fn(usize) -> Option<usize>) -> Option<usize> {
+    let mut cur = total.load(Ordering::SeqCst);
+    loop {
+        let next = f(cur)?;
+        match total.compare_exchange_weak(cur, next, Ordering::SeqCst, Ordering::SeqCst) {
+            Ok(prev) => return Some(prev),
+            Err(now) => cur = now,
+        }
+    }
+}
+
+/// Subtracts `bytes` from the shared total, never underflowing.
+fn release_bytes(total: &AtomicUsize, bytes: usize) {
+    let prev = update_total(total, |t| Some(t.saturating_sub(bytes)));
+    debug_assert!(prev.is_some_and(|t| t >= bytes), "history total underflow");
+}
+
+/// Releases a job's bytes from the shared total when dropped (recorded, or the worker cancelled).
+struct Held(Arc<AtomicUsize>, usize);
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        release_bytes(&self.0, self.1);
+    }
+}
+
+impl Drop for HistoryShared {
+    /// The queue is gone with its document: what is still queued leaves the total.
+    fn drop(&mut self) {
+        let left: usize = self.jobs.get_mut().map_or(0, |j| j.iter().map(job_bytes).sum());
+        release_bytes(&self.process_total, left);
+    }
 }
 
 /// A document's history writes, recorded strictly in order (§2.4, C6).
@@ -269,14 +310,33 @@ impl HistoryQueue {
 
     /// A queue holding at most `max` jobs (`YJS_HISTORY_QUEUE_MAX`).
     pub fn with_max(db: Db, handle: Handle, budgets: Budgets, max: usize) -> HistoryQueue {
-        HistoryQueue::with_limits(db, handle, budgets, max, HISTORY_QUEUE_MAX_BYTES)
+        HistoryQueue::with_limits(
+            db,
+            handle,
+            budgets,
+            max,
+            HISTORY_QUEUE_MAX_BYTES,
+            usize::MAX,
+            Arc::new(AtomicUsize::new(0)),
+        )
     }
 
-    /// A queue holding at most `max` jobs and `max_bytes` bytes of queued text.
-    pub fn with_limits(db: Db, handle: Handle, budgets: Budgets, max: usize, max_bytes: usize) -> HistoryQueue {
+    /// A queue holding at most `max` jobs and `max_bytes` bytes of queued text, and counting its
+    /// bytes in `process_total`, which may not pass `process_max` (D-209).
+    pub fn with_limits(
+        db: Db,
+        handle: Handle,
+        budgets: Budgets,
+        max: usize,
+        max_bytes: usize,
+        process_max: usize,
+        process_total: Arc<AtomicUsize>,
+    ) -> HistoryQueue {
         let shared = Arc::new(HistoryShared {
             max: max.max(1),
             max_bytes,
+            process_max,
+            process_total,
             merged_jobs: Default::default(),
             merged_bytes: Default::default(),
             jobs: Mutex::new(VecDeque::new()),
@@ -305,6 +365,7 @@ impl HistoryQueue {
                     sh.wake.notified().await;
                     continue;
                 };
+                let _held = Held(sh.process_total.clone(), job_bytes(&job));
                 match job {
                     HistoryJob::Save(e) => record(&db, &h, &budgets, e, "edit").await,
                     HistoryJob::Restore(unsaved, restore) => {
@@ -334,11 +395,19 @@ impl HistoryQueue {
         {
             let mut jobs = self.shared.jobs.lock().unwrap();
             let queued: usize = jobs.iter().map(job_bytes).sum();
-            if jobs.len() >= self.shared.max || queued + jb > self.shared.max_bytes {
+            // D-209: reserve the bytes in the process total when they fit.
+            let process = self.shared.process_max;
+            let reserved = update_total(&self.shared.process_total, |t| {
+                t.checked_add(jb).filter(|n| *n <= process)
+            })
+            .is_some();
+            let doc_full = jobs.len() >= self.shared.max || queued + jb > self.shared.max_bytes;
+            if doc_full || !reserved {
                 let pos = jobs.iter().rposition(|j| {
                     matches!((j, &job), (HistoryJob::Save(_), HistoryJob::Save(_)) | (HistoryJob::Restore(..), HistoryJob::Restore(..)))
                 });
                 if let Some(i) = pos {
+                    let before = job_bytes(&jobs[i]);
                     match (&mut jobs[i], job) {
                         (HistoryJob::Save(first), HistoryJob::Save(later)) => merge_saves(first, later),
                         (HistoryJob::Restore(fu, fr), HistoryJob::Restore(lu, lr)) => {
@@ -351,12 +420,27 @@ impl HistoryQueue {
                         }
                         _ => unreachable!(),
                     }
+                    // The total follows what the queue now holds: undo the reservation, apply the delta.
+                    let after = job_bytes(&jobs[i]);
+                    if reserved {
+                        release_bytes(&self.shared.process_total, jb);
+                    }
+                    if after >= before {
+                        self.shared.process_total.fetch_add(after - before, Ordering::SeqCst);
+                    } else {
+                        release_bytes(&self.shared.process_total, before - after);
+                    }
                     self.shared.merged_jobs.fetch_add(1, Ordering::SeqCst);
                     self.shared.merged_bytes.fetch_add(jb as u64, Ordering::SeqCst);
                     tracing::warn!(
                         "History queue of {doc} is full ({} jobs, {queued} bytes queued): merged away 1 job ({jb} bytes)",
                         jobs.len()
                     );
+                    return;
+                }
+                if !reserved {
+                    let kind = if matches!(job, HistoryJob::Save(_)) { "save" } else { "restore" };
+                    tracing::warn!("History queue over the process byte bound: dropped a {kind} of {doc} ({jb} bytes)");
                     return;
                 }
             }
@@ -626,6 +710,86 @@ mod tests {
             HistoryJob::Save(e) => assert_eq!(e.files[0].new_content.as_deref(), Some("z\n")),
             HistoryJob::Restore(..) => panic!(),
         }
+    }
+
+    fn shared_queue(st: &AppState, max: usize, total: &Arc<AtomicUsize>) -> (HistoryQueue, Arc<tokio::sync::Semaphore>) {
+        let q = HistoryQueue::with_limits(
+            st.db.clone(),
+            Handle::current(),
+            Budgets::default(),
+            HISTORY_QUEUE_MAX,
+            HISTORY_QUEUE_MAX_BYTES,
+            max,
+            total.clone(),
+        );
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        *q.shared.gate.lock().unwrap() = Some(gate.clone());
+        (q, gate)
+    }
+
+    async fn wait_total(total: &AtomicUsize, want: usize) {
+        for _ in 0..200 {
+            if total.load(Ordering::SeqCst) == want {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert_eq!(total.load(Ordering::SeqCst), want);
+    }
+
+    #[tokio::test]
+    async fn d209_a_full_process_total_merges_or_drops_and_returns_to_zero() {
+        let (_d, st) = setup("github");
+        let total = Arc::new(AtomicUsize::new(0));
+        // Each change("aaaa", "bbbb") holds 8 bytes; the process cap is 20.
+        let (q1, g1) = shared_queue(&st, 20, &total);
+        let (q2, g2) = shared_queue(&st, 20, &total);
+        q1.save(change("aaaa", "bbbb"));
+        q2.save(change("aaaa", "bbbb"));
+        assert_eq!(total.load(Ordering::SeqCst), 16);
+        // 16 + 8 > 20: the second save of q1 merges into its queued save instead of queueing.
+        q1.save(change("bbbb", "cccc"));
+        assert_eq!(q1.shared.jobs.lock().unwrap().len(), 1);
+        assert_eq!(total.load(Ordering::SeqCst), 16);
+        assert_eq!(queued_saves(&q1)[0].files[0].new_content.as_deref(), Some("cccc"));
+        // A restore has no restore to merge into: dropped, and the total is unchanged.
+        q2.restore(None, change("aaaa", "bbbb"));
+        assert_eq!(q2.shared.jobs.lock().unwrap().len(), 1);
+        assert_eq!(total.load(Ordering::SeqCst), 16);
+        // After the first queue is dropped and drains, its bytes are back.
+        drop(q1);
+        g1.add_permits(10_000);
+        wait_total(&total, 8).await;
+        g2.add_permits(10_000);
+        wait_total(&total, 0).await;
+        assert_eq!(history_rows(&st).await.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn d209_a_save_with_nothing_to_merge_into_is_dropped_when_the_process_is_full() {
+        let (_d, st) = setup("github");
+        let total = Arc::new(AtomicUsize::new(0));
+        let (q1, _g1) = shared_queue(&st, 10, &total);
+        let (q2, g2) = shared_queue(&st, 10, &total);
+        q1.save(change("aaaa", "bbbb"));
+        q2.save(change("aaaa", "bbbb"));
+        assert_eq!(q2.shared.jobs.lock().unwrap().len(), 0);
+        assert_eq!(total.load(Ordering::SeqCst), 8);
+        g2.add_permits(10);
+        assert_eq!(total.load(Ordering::SeqCst), 8);
+    }
+
+    #[test]
+    fn d209_the_ledger_counts_the_history_bytes() {
+        let l = crate::ws::ceilings::MemoryLedger::new(1000);
+        let before = l.total();
+        l.history_total().fetch_add(300, Ordering::SeqCst);
+        assert_eq!(l.total(), before + 300);
+        l.history_total().fetch_add(800, Ordering::SeqCst);
+        assert!(l.over_budget());
+        // Never a reason for a document to refuse growth.
+        l.set(1, 10);
+        assert!(!l.refuses_growth(1));
     }
 
     #[tokio::test]
