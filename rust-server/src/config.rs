@@ -335,6 +335,30 @@ fn resolve_path(cwd: &Path, raw: &str) -> PathBuf {
     out
 }
 
+/// D-431: CORS_ORIGIN as browsers send `Origin`. Node compares the raw value, so a trailing slash never matched.
+pub fn normalize_origin(raw: &str) -> String {
+    let t = raw.trim().trim_end_matches('/');
+    if t.is_empty() {
+        return "http://localhost:5173".to_string();
+    }
+    if t == "*" {
+        return "*".to_string();
+    }
+    if let Ok(url) = reqwest::Url::parse(t) {
+        if (url.scheme() == "http" || url.scheme() == "https")
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.path() == "/"
+            && url.query().is_none()
+            && url.fragment().is_none()
+        {
+            return url.origin().ascii_serialization();
+        }
+    }
+    tracing::warn!("CORS_ORIGIN={raw:?} is not an origin like https://host[:port]; browsers' Origin headers will not match it");
+    t.to_string()
+}
+
 impl Config {
     pub fn from_env() -> Result<Config, ConfigError> {
         check_utf8(|name| std::env::var_os(name))?;
@@ -419,7 +443,7 @@ impl Config {
             jwt_secret,
             data_dir: path("DATA_DIR", "data")?,
             base_url: text("BASE_URL", "http://localhost:5173"),
-            cors_origin: text("CORS_ORIGIN", "http://localhost:5173"),
+            cors_origin: normalize_origin(&text("CORS_ORIGIN", "http://localhost:5173")),
             github_client_id: text("GITHUB_CLIENT_ID", ""),
             github_client_secret: text("GITHUB_CLIENT_SECRET", ""),
             github_oauth_url: url("GITHUB_OAUTH_URL", "https://github.com"),
@@ -528,6 +552,27 @@ mod tests {
         let map: HashMap<String, String> =
             pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
         Config::from_lookup(move |k| map.get(k).cloned())
+    }
+    #[test]
+    fn cors_origin_is_normalised() {
+        let cases = [
+            ("https://app.example/", "https://app.example"),
+            ("https://app.example///", "https://app.example"),
+            (" HTTPS://App.Example:443/ ", "https://app.example"),
+            ("http://localhost:5173", "http://localhost:5173"),
+            ("http://localhost:80/", "http://localhost"),
+            ("http://127.0.0.1:3000/", "http://127.0.0.1:3000"),
+            ("*", "*"),
+            ("/", "http://localhost:5173"),
+            ("https://app.example/path/", "https://app.example/path"),
+            ("not a url", "not a url"),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(normalize_origin(input), expected, "input {input:?}");
+        }
+        let c = cfg(&[("CORS_ORIGIN", "https://app.example/")]).unwrap();
+        assert_eq!(c.cors_origin, "https://app.example");
+        assert_eq!(cfg(&[]).unwrap().cors_origin, "http://localhost:5173");
     }
     fn prod(secret: Option<&str>) -> Result<Config, ConfigError> {
         match secret {

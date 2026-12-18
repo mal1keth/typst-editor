@@ -17,7 +17,7 @@ use serde_json::{json, Value};
 use crate::auth::session::{require_auth, require_project_access};
 use crate::db::models::Permission;
 use crate::error::AppError;
-use crate::guests::{guest_write_limit_error, GUEST_DOCUMENT_TOO_LARGE, GUEST_MAX_PROJECT_BYTES};
+use crate::guests::{guest_write_limit_error, project_owner_is_guest, GUEST_DOCUMENT_TOO_LARGE, GUEST_MAX_PROJECT_BYTES};
 use crate::history::{record_edit, DiffType, EditSource, FileChange, RecordEdit};
 use crate::http::json::{field, js_trim, JsonBody, RawBody};
 use crate::routes::projects::{bad, blocking, file_path_from, project_id_from_uri};
@@ -203,12 +203,15 @@ async fn upload(
     });
     let guard = Arc::new(state.project_locks.lock(&id).await);
     state.collab.flush_locked(&guard, &id, Some(&file_path)).await;
-    let history = guest_history_bytes(&state, &id, s.is_guest).await?;
+    // D-434: the guest caps follow the project's owner; the write budget stays on the requester.
+    let owner_guest = project_owner_is_guest(&state.db, &id).await?;
+    let history = guest_history_bytes(&state, &id, owner_guest).await?;
     let (budget, user) = (state.write_budget.clone(), s.user_id.clone());
 
     let bytes = bytes.to_vec();
     let size = bytes.len();
     let (st, i, p, is_guest) = (state.storage.clone(), id.clone(), file_path.clone(), s.is_guest);
+    let capped = owner_guest;
     let new_utf8 = is_utf8(&bytes);
     let b = bytes.clone();
     // Path checks first (nothing written); the quota is asked next, then the budget and the write.
@@ -238,7 +241,7 @@ async fn upload(
         return Err(r.into_error());
     }
     let old = blocking(move || {
-        if is_guest {
+        if capped {
             guest_check(&st, &i, &p, b.len() as u64, history)?;
         }
         charge(&budget, &user, is_guest, b.len() as u64)?;
@@ -482,9 +485,12 @@ async fn duplicate(
     if let Some(t) = &explicit_to {
         state.collab.flush_locked(&guard, &id, Some(t)).await;
     }
-    let history = guest_history_bytes(&state, &id, s.is_guest).await?;
+    // D-434: the guest caps follow the project's owner; the write budget stays on the requester.
+    let owner_guest = project_owner_is_guest(&state.db, &id).await?;
+    let history = guest_history_bytes(&state, &id, owner_guest).await?;
     let (budget, user) = (state.write_budget.clone(), s.user_id.clone());
     let (st, i, f, is_guest) = (state.storage.clone(), id.clone(), from.clone(), s.is_guest);
+    let capped = owner_guest;
     let (to, data, new_dirs) = blocking(move || {
         let project_dir = resolve_project_path(st.projects_dir(), &i, None)?;
         let from_full = resolve_project_path(st.projects_dir(), &i, Some(&f))?;
@@ -512,7 +518,7 @@ async fn duplicate(
             return Err(exists_conflict());
         }
         let data = st.read_bytes(&i, &f)?.ok_or_else(not_found)?;
-        if is_guest {
+        if capped {
             guest_check(&st, &i, &to, data.len() as u64, history)?;
         }
         Ok((to, data, missing_parents(&project_dir, &to_full)))

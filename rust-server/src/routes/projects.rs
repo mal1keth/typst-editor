@@ -14,7 +14,7 @@ use serde_json::{json, Value};
 use crate::auth::session::{require_auth, require_project_access};
 use crate::db::models::{get_project, Permission, ProjectRow, PROJECT_COLUMNS};
 use crate::error::AppError;
-use crate::guests::{guest_at_project_limit, GUEST_PROJECT_LIMIT, guest_limit_error, guest_write_limit_error};
+use crate::guests::{guest_at_project_limit, GUEST_PROJECT_LIMIT, guest_limit_error, guest_write_limit_error, project_owner_is_guest};
 use crate::history::{record_edit, DiffType, EditSource, FileChange, RecordEdit};
 use crate::http::json::{field, js_trim, opt_str, truthy, JsonBody};
 use crate::line_endings::{apply_eol, detect_eol, normalize_eol};
@@ -471,13 +471,13 @@ async fn record(state: &AppState, project_id: &str, user_id: &str, source: EditS
     }
 }
 
-/// The string `content`, or None when absent/null/falsy as `body.content || ""` would be.
-/// Anything else that is not a string would make Node throw (500).
+/// The string `content`, or "" when absent/null/falsy as `body.content || ""` would be.
+/// A truthy non-string is a 400 (D-432; Node throws, 500).
 fn content_or_empty(v: Option<&Value>) -> Result<String, AppError> {
     match v {
         v if !truthy(v) => Ok(String::new()),
         Some(Value::String(s)) => Ok(s.clone()),
-        _ => Err(AppError::internal("TypeError: content is not a string")),
+        _ => Err(bad("Content must be a string")),
     }
 }
 
@@ -512,11 +512,12 @@ async fn put_file(
     // N9 (D-903, D-909): a string body keeps the line endings of the file it replaces, i.e. the
     // disk copy's style (the live text below is always "\n").
     let eol = detect_eol(disk.as_deref().unwrap_or(""));
-    if s.is_guest {
+    // D-434: the guest caps follow the project's owner, as the WebSocket save does (Node: the requester).
+    if project_owner_is_guest(&state.db, &id).await? {
         let bytes = match content {
             None | Some(Value::Null) => 0,
             Some(Value::String(c)) => apply_eol(c, eol).len() as u64,
-            Some(_) => return Err(AppError::internal("TypeError: content is not a string")),
+            Some(_) => return Err(bad("Content must be a string")),
         };
         let (st, i, p) = (state.storage.clone(), id.clone(), file_path.clone());
         if let Some(e) = blocking(move || guest_write_limit_error(&st, &i, &p, bytes)).await? {
@@ -525,8 +526,9 @@ async fn put_file(
     }
     // The disk copy, read after the flush (D-301): it holds the open document's text.
     let old = disk;
+    // D-432: absent, null or any non-string content is a 400 (Node throws, 500).
     let Some(Value::String(content)) = content else {
-        return Err(AppError::internal("TypeError: content is not a string"));
+        return Err(bad("Content must be a string"));
     };
     let content = apply_eol(content, eol).into_owned();
     // D-440: the account quota and the free-disk guard; the replaced file's bytes count out.
@@ -633,7 +635,8 @@ async fn create_file(
         blocking(move || st.create_dir(&i, &p)).await?;
     } else {
         let content = content_or_empty(content_field)?;
-        if s.is_guest {
+        // D-434: the guest caps follow the project's owner, as the WebSocket save does (Node: the requester).
+        if project_owner_is_guest(&state.db, &id).await? {
             let (st, i, p, n) = (state.storage.clone(), id.clone(), file_path.clone(), content.len() as u64);
             if let Some(e) = blocking(move || guest_write_limit_error(&st, &i, &p, n)).await? {
                 return Err(e);

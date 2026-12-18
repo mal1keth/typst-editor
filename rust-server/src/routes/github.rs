@@ -13,6 +13,7 @@ use crate::error::AppError;
 use super::github_sync_routes::{push_message, run_auto_pull, run_import, run_pull, run_pull_preview, run_push, valid_branch_name, PushRequest};
 use crate::github::{GithubClient, GithubError};
 use crate::http::json::{field, js_trim, opt_str, parse_js_json, truthy, JsonBody, RawBody};
+use crate::security::rate_limit::github_sync_limit;
 use crate::state::AppState;
 use crate::time::now_iso;
 
@@ -242,7 +243,8 @@ async fn link(
         .db
         .call(move |c| {
             c.execute(
-                "UPDATE projects SET github_repo_full_name = ?1, github_branch = ?2, updated_at = ?3 WHERE id = ?4",
+                "UPDATE projects SET github_last_sync_sha = CASE WHEN github_repo_full_name IS ?1 AND github_branch IS ?2 THEN github_last_sync_sha ELSE NULL END, \
+                 github_repo_full_name = ?1, github_branch = ?2, updated_at = ?3 WHERE id = ?4",
                 params![f, b, now_iso(), pid],
             )?;
             Ok(())
@@ -313,6 +315,7 @@ async fn pull(
     RawBody(raw): RawBody,
 ) -> Result<Json<Value>, AppError> {
     let s = authed(&state, &headers).await?;
+    github_sync_limit(&state, &s.user_id)?;
     require_project_access(&state, &s, &project_id, Permission::Write).await?;
     let row = project_row(&state, &project_id).await?;
     let Some((full, branch, _)) = linked(&row) else {
@@ -347,6 +350,7 @@ async fn pull_preview(
     Path(project_id): Path<String>,
 ) -> Result<Json<Value>, AppError> {
     let s = authed(&state, &headers).await?;
+    github_sync_limit(&state, &s.user_id)?;
     require_project_access(&state, &s, &project_id, Permission::Write).await?;
     let row = project_row(&state, &project_id).await?;
     let Some((full, branch, last_sync)) = linked(&row) else {
@@ -363,6 +367,7 @@ async fn push(
     JsonBody(body): JsonBody,
 ) -> Result<Json<Value>, AppError> {
     let s = authed(&state, &headers).await?;
+    github_sync_limit(&state, &s.user_id)?;
     require_project_access(&state, &s, &project_id, Permission::Write).await?;
     let message = push_message(&body)?;
     let new_branch = Some(js_trim(opt_str(&body, "newBranch")?.unwrap_or("")).to_string()).filter(|b| !b.is_empty());

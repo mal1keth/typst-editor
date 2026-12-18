@@ -2182,3 +2182,50 @@ fixtures to `rust-server/tests/fixtures/templates/`. Compose builds `rust-server
 (`/app/apps/server/data`, `WORKDIR /app/apps/server`) and the production volume are unchanged. A rollback is now to a
 previous Rust image tag, no longer to Node. D-401's additive-only schema rule existed for the Node rollback; relaxing it
 is now the owner's call (until then it still applies).
+
+## D-430: The shared project route blanks the owner's id and GitHub fields (bug 6)
+Decision: GET /api/shared/{token}/project answers the same body as before with ownerId, githubRepoFullName, githubBranch and githubLastSyncSha set to null, exactly as GET /api/templates/{slug}/project does (routes/templates.rs). The key set is unchanged and permission stays the link's. The owner and collaborators still see the real values on GET /api/projects/{id}; the web's shared view uses none of them (the toolbar hides GitHub for shared views). Node returns the owner's id and GitHub link to anyone holding the link (followups bug 6); the parity row in share/share-access.test.ts is target-aware.
+Why: The link grants access to the document, not to the owner's account id or private repository name; the public template routes already blank the same four fields, so one rule covers both anonymous reads.
+
+## D-431: CORS_ORIGIN is normalised once at start (bug 7)
+Decision: config.rs normalises CORS_ORIGIN once at start (normalize_origin): trim whitespace, then trailing '/' characters; empty -> the default http://localhost:5173; '*' stays '*'; a value that parses as an http or https URL with no path beyond '/', no query, fragment or user info becomes the URL's ASCII origin (scheme and host lower-cased, default port dropped: 'https://App.Example:443/' -> 'https://app.example'); anything else is kept as trimmed and logged at WARN as not an origin. Both users of the value, the CORS middleware and the same-origin check, read the normalised value and do not change. Node compares the raw value, so 'https://app.example/' never matches; the parity rows in security/cors.test.ts are target-aware.
+Why: Browsers send Origin as scheme://host[:port] with no slash, lower case and no default port; normalising at load fixes every comparison at once and keeps the hot path a string compare.
+
+## D-432: A file write with non-string content is a 400 (bug 8)
+Decision: PUT /api/projects/{id}/files/{path} answers 400 {"error":"Content must be a string"} for any content that is not a JSON string (absent, null, number, boolean, array, object) and writes nothing. POST /api/projects/{id}/files answers the same 400 for a truthy non-string content (non-zero number, true, array, object), checked before anything is created, directories included; falsy values (absent, null, 0, false, "") keep Node's meaning, an empty file. Same for every caller, guest or not. Node throws a TypeError (500); the rows in projects/write-checks.test.ts are target-aware. This amends D-031's 'Rust copies 500s for wrong-typed fields' for content on these two routes only. The edit in routes/projects.rs is limited to the three error sites (content_or_empty, the guest byte count, the PUT let-else) and their comments.
+Why: A wrong-typed field is a client error; a 500 hides it in the logs as a server fault. Keeping falsy values as an empty file avoids changing any request that works today.
+
+## D-433: Template seeding: stat the root, each entry fails alone, months 01-12
+Decision: Rust's templates/seed.rs (1) checks TEMPLATES_DIR with stat (fs::metadata), so a symlinked or bind-mounted directory is used; entries inside stay lstat'ed (a symlinked template directory or file is still skipped); (2) lets each entry fail alone: an error on one entry (its lstat, the slug lookup, the manifest, the copy) is logged at WARN as 'Templates: skipping <slug>: <message>' and reported in invalid, and the rest are still seeded; an unreadable read_dir entry is logged and skipped; a root that cannot be listed is still an error the caller logs (the server starts without templates); (3) requires 'updated' to be YYYY-MM with a month 01-12. Node reports a symlinked root as not found, stops at the first entry error and accepts months 00-99; the rows in templates/seed.test.ts are target-aware. Bug 4 (deleted templates re-seeded) is left to the owner.
+Why: Followups 2b: production may bind-mount the templates, one broken template must not hide the others, and month 13 is not a date.
+
+## D-434: Guest storage caps are keyed on the project's owner on every path
+Decision: On the project's owner, on every write path. HTTP PUT and POST file writes apply the guest caps (5 MB per file, 20 MB per project) when the project's owner is a guest account (new guests::project_owner_is_guest), not when the requester is a guest. The WebSocket save already keys on the owner (ws/persist.rs over_guest_caps, owner re-checked on a cap hit) and does not change. The guest project-count cap (20) stays on the creating user, who is the new project's owner. Node keys HTTP on the requester; the rows in projects/write-checks.test.ts (a guest collaborator on a real user's project; a real collaborator on a guest's project) are target-aware. The edit in routes/projects.rs is two lines (put_file and create_file 'if s.is_guest {') plus the import.
+Why: The caps limit what a guest account stores, and the bytes land in the owner's project. A WebSocket save is one snapshot of edits from every connected writer, so it has no single requester to key on; the owner is the only key both paths can share, and the account quota (D-440) uses it too. No normal flow changes: guests can neither join nor mint share links, so the two keys differ only through a collaborator row.
+
+## D-435: Stage D and E parity: target-aware rows and inventory entries
+Decision: Each Stage D fix keeps Node's behaviour in a target-aware row (if TARGET === "node" keeps Node's expectation exactly; the Rust branch has a comment citing the decision): share/share-access.test.ts (D-430), security/cors.test.ts (D-431), projects/write-checks.test.ts (D-432, D-434), templates/seed.test.ts (D-433). The quota rows are Rust only (describe.skipIf(TARGET !== "rust") with the servers started inside it): projects/quota.test.ts and ws/quota-save.test.ts. docs/phase-r-parity-inventory.md gets one row per difference (Status done; Notes 'Intentional difference' or 'Rust-only improvement' and the test file; the Counts line is not edited); docs/phase-r-cutover.md lists the five differences under 'Known differences on purpose' and the two variables under 'Operator environment'; rust-server/docs/ws-limits.md's variable table and docker-compose.yml get ACCOUNT_QUOTA_MB and MIN_FREE_DISK_MB (compose passes the names through only when set on the host).
+Why: Same convention as D-406, so the parity suite stays green on both targets and every difference is findable.
+
+## D-436: A newly seeded template's thumbnail renders once (from PR #28's CI)
+Decision: `thumbnails/startup.test.ts` "seeding renders new templates' thumbnails" saw the Typst CLI run twice for one
+newly seeded template on Rust. Leaf D5 finds which is true and does exactly one of: (a) the seed renders the thumbnail
+and the project-changed notification it also sends renders it again (or two notifications within the debounce both
+render): then seeding a template causes exactly one render (the seed's notification is the only trigger, or the
+watcher coalesces a pending render for the same project); (b) the second render is legitimate (another template, or
+a re-render after a later write the row itself makes): then the row counts renders per template id and asserts the
+new template rendered once. The leaf's report states which, with the evidence.
+Why: wasted CLI work at start-up, or a flaky row on CI.
+Applies to: D5.
+
+## D-437: Re-linking resets the sync point; the pull preview is rate-limited (review of PR #29)
+Decision: (1) the GitHub link route (`routes/github.rs`), when it changes the repository or the branch of a project,
+sets `github_last_sync_sha` to NULL in the same update, so the next auto-pull answers never-synced (D-411.4) instead of
+merging against the old branch's tree; linking to the same repository and branch keeps it. (2) push, pull and `GET .../github/pull/preview` share a new per-user limiter, `github_sync_limit` in
+`security/rate_limit.rs` (built like `share_mint_limit`): 20 a minute and 300 an hour per user
+(`GITHUB_SYNC_PER_MINUTE`, `GITHUB_SYNC_PER_HOUR` constants), answering 429 `{"error":"Too many GitHub requests. Try
+again shortly."}` with Retry-After. Auto-pull is not limited: it runs once per project open and answers early when there
+is nothing to do. (Amended: no push/pull limiter existed to share. The owner chose to keep this limiter, 2026-12-18.)
+Why: re-linking to another branch or fork that has the old sha made auto-pull follow the new branch for locally
+unchanged files, deletions included; the preview hashes every local file and reads two trees per call.
+Applies to: D6.

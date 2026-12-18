@@ -26,6 +26,12 @@ pub const SHARE_LINK_MINT_PER_DAY: u32 = 500;
 const SHARE_MINT_HOUR_MS: u64 = 60 * 60 * 1000;
 const SHARE_MINT_DAY_MS: u64 = 24 * 60 * 60 * 1000;
 
+/// D-437: GitHub push, pull and the pull preview share one per-user limiter.
+pub const GITHUB_SYNC_PER_MINUTE: u32 = 20;
+pub const GITHUB_SYNC_PER_HOUR: u32 = 300;
+const GITHUB_SYNC_MINUTE_MS: u64 = 60 * 1000;
+const GITHUB_SYNC_HOUR_MS: u64 = 60 * 60 * 1000;
+
 pub const RATE_LIMIT_MAX_KEYS: usize = 10_000;
 const SWEEP_INTERVAL_MS: u64 = 60 * 1000;
 
@@ -294,6 +300,20 @@ pub fn share_mint_limit(state: &AppState, user_id: &str) -> Result<(), AppError>
         .map_err(|s| refuse(s, "Too many share links created. Try again later."))
 }
 
+/// D-437: per-user GitHub push, pull and pull preview, 20 a minute and 300 an hour; both windows are charged together or not at all. Call it after
+/// authentication and before any GitHub request. Auto-pull is not limited.
+pub fn github_sync_limit(state: &AppState, user_id: &str) -> Result<(), AppError> {
+    let key = bounded_key_part(user_id);
+    let checks = [
+        Check { key: format!("github-sync-m:{key}"), limit: GITHUB_SYNC_PER_MINUTE, window_ms: GITHUB_SYNC_MINUTE_MS },
+        Check { key: format!("github-sync-h:{key}"), limit: GITHUB_SYNC_PER_HOUR, window_ms: GITHUB_SYNC_HOUR_MS },
+    ];
+    state
+        .rate_limits
+        .hit(&checks)
+        .map_err(|s| refuse(s, "Too many GitHub requests. Try again shortly."))
+}
+
 pub fn login_limit(
     state: &AppState,
     headers: &HeaderMap,
@@ -529,5 +549,20 @@ mod tests {
         let peer: SocketAddr = "127.0.0.1:1".parse().unwrap();
         let ip = client_ip(&h2, Some(peer), &tp());
         assert!(format!("register-ip:{}", bounded_key_part(&ip)).len() <= 150);
+    }
+
+    #[test]
+    fn github_sync_limit_allows_twenty_a_minute_per_user() {
+        let dir = std::env::temp_dir().join(format!("gh-sync-limit-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let data = dir.to_string_lossy().into_owned();
+        let config = crate::config::Config::from_lookup(move |k| (k == "DATA_DIR").then(|| data.clone())).unwrap();
+        let state = AppState::new(config).unwrap();
+        for _ in 0..GITHUB_SYNC_PER_MINUTE {
+            assert!(github_sync_limit(&state, "u1").is_ok());
+        }
+        assert!(github_sync_limit(&state, "u1").is_err(), "the 21st call in a minute is refused");
+        assert!(github_sync_limit(&state, "u2").is_ok(), "another user has its own bucket");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

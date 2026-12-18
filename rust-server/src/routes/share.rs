@@ -618,6 +618,11 @@ async fn shared_project(
         .await
         .map_err(AppError::internal)??;
     if let Value::Object(m) = &mut v {
+        // D-430: the owner's private fields are blanked, as GET /api/templates/{slug}/project does.
+        m.insert("ownerId".into(), Value::Null);
+        m.insert("githubRepoFullName".into(), Value::Null);
+        m.insert("githubBranch".into(), Value::Null);
+        m.insert("githubLastSyncSha".into(), Value::Null);
         m.insert("permission".into(), json!(link.permission));
     }
     Ok(Json(v).into_response())
@@ -1359,5 +1364,32 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(n, 0);
+    }
+
+    #[tokio::test]
+    async fn shared_project_blanks_owner_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        seed(&state, 0, 0).await;
+        state
+            .db
+            .call(|c| {
+                c.execute_batch(
+                    "UPDATE projects SET github_repo_full_name = 'octo/private', github_branch = 'dev', \
+                     github_last_sync_sha = 'abc123' WHERE id = 'p1'",
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let res = shared_project(State(state.clone()), HeaderMap::new(), Path("tok".to_string())).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let v: Value = serde_json::from_str(&body_text(res).await).unwrap();
+        assert_eq!(v["id"], "p1");
+        assert_eq!(v["permission"], "write");
+        for k in ["ownerId", "githubRepoFullName", "githubBranch", "githubLastSyncSha"] {
+            assert!(v.as_object().unwrap().contains_key(k), "{k}");
+            assert!(v[k].is_null(), "{k}");
+        }
     }
 }

@@ -34,7 +34,11 @@ pub struct Manifest {
 
 fn valid_updated(s: &str) -> bool {
     let b = s.as_bytes();
-    b.len() == 7 && b[4] == b'-' && b.iter().enumerate().all(|(i, c)| i == 4 || c.is_ascii_digit())
+    // D-433: the month must be 01-12 (Node accepts 00-99).
+    b.len() == 7
+        && b[4] == b'-'
+        && b.iter().enumerate().all(|(i, c)| i == 4 || c.is_ascii_digit())
+        && (1..=12).contains(&((b[5] - b'0') * 10 + (b[6] - b'0')))
 }
 
 fn parse_manifest(raw: &Value) -> Result<Manifest, String> {
@@ -224,26 +228,45 @@ pub async fn seed_templates(state: &AppState) -> Result<SeedReport, AppError> {
 /// existing slug. Problems are logged and reported in `invalid`.
 pub async fn seed_from_dir(state: &AppState, dir: &Path) -> Result<SeedReport, AppError> {
     let mut report = SeedReport::default();
-    let is_dir = dir.exists() && fs::symlink_metadata(dir).map(|m| m.is_dir()).unwrap_or(false);
+    // D-433: stat, not lstat: a symlinked or bind-mounted templates directory is used.
+    let is_dir = fs::metadata(dir).map(|m| m.is_dir()).unwrap_or(false);
     if !is_dir {
         tracing::warn!("Templates: directory {} not found; no templates seeded", dir.display());
         report.invalid.push(dir.to_string_lossy().into_owned());
         return Ok(report);
     }
 
-    let mut names: Vec<String> = fs::read_dir(dir)?
-        .map(|e| e.map(|e| e.file_name().to_string_lossy().into_owned()))
-        .collect::<std::io::Result<_>>()?;
+    // D-433: an unreadable entry is logged and skipped; a root that cannot be listed is still an error.
+    let mut names: Vec<String> = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        match entry {
+            Ok(e) => names.push(e.file_name().to_string_lossy().into_owned()),
+            Err(e) => tracing::warn!("Templates: skipping an unreadable entry of {}: {e}", dir.display()),
+        }
+    }
     names.sort();
 
+    Ok(seed_entries(state, dir, names).await)
+}
+
+/// Seeds each named entry of `dir`; an entry that fails is logged and reported in `invalid`,
+/// and the others are still seeded (D-433).
+async fn seed_entries(state: &AppState, dir: &Path, names: Vec<String>) -> SeedReport {
+    let mut report = SeedReport::default();
     let mut owner_id: Option<String> = None;
     for slug in names {
         if slug.starts_with('_') || slug.starts_with('.') {
             continue;
         }
         let template_dir = dir.join(&slug);
-        if !fs::symlink_metadata(&template_dir)?.is_dir() {
-            continue;
+        match fs::symlink_metadata(&template_dir) {
+            Ok(m) if m.is_dir() => {}
+            Ok(_) => continue,
+            Err(e) => {
+                tracing::warn!("Templates: skipping {slug}: {e}");
+                report.invalid.push(slug);
+                continue;
+            }
         }
         if !is_valid_template_slug(&slug) {
             tracing::warn!("Templates: skipping {slug}: not a valid template slug");
@@ -251,7 +274,7 @@ pub async fn seed_from_dir(state: &AppState, dir: &Path) -> Result<SeedReport, A
             continue;
         }
         let s = slug.clone();
-        let exists = state
+        let exists = match state
             .db
             .call(move |c| {
                 Ok(c.query_row("SELECT 1 FROM projects WHERE template_slug = ?1 LIMIT 1", [&s], |_| Ok(()))
@@ -261,7 +284,15 @@ pub async fn seed_from_dir(state: &AppState, dir: &Path) -> Result<SeedReport, A
                         e => Err(e),
                     })?)
             })
-            .await?;
+            .await
+        {
+            Ok(v) => v,
+            Err(e) => {
+                tracing::warn!("Templates: skipping {slug}: {e}");
+                report.invalid.push(slug);
+                continue;
+            }
+        };
         if exists {
             report.skipped.push(slug);
             continue;
@@ -298,7 +329,7 @@ pub async fn seed_from_dir(state: &AppState, dir: &Path) -> Result<SeedReport, A
             }
         }
     }
-    Ok(report)
+    report
 }
 
 #[cfg(test)]
@@ -402,10 +433,54 @@ mod tests {
         mk("bad-order", Some(r#"{"name":"N","category":"legal","description":"d","order":1.5,"updated":"2026-01"}"#));
         mk("bad-updated", Some(&ok("").replace("2026-01", "2026-1")));
         mk("unsafe-main", Some(&ok(r#","mainFile":"../x""#)));
+        mk("month-00", Some(&ok("").replace("2026-01", "2026-00")));
+        mk("month-13", Some(&ok("").replace("2026-01", "2026-13")));
         mk("good", Some(&ok("")));
         let r = seed_from_dir(&state, tpl.path()).await.unwrap();
         assert_eq!(r.created, ["good"]);
-        assert_eq!(sorted(&r.invalid), ["bad-order", "bad-updated", "no-manifest", "unsafe-main"]);
+        assert_eq!(sorted(&r.invalid), ["bad-order", "bad-updated", "month-00", "month-13", "no-manifest", "unsafe-main"]);
         assert_eq!(read_manifest(&tpl.path().join("no-manifest")), Err("missing template.json".to_string()));
+    }
+
+    #[test]
+    fn updated_month_is_01_to_12() {
+        for ok in ["2026-01", "2026-09", "2026-12"] {
+            assert!(valid_updated(ok), "{ok}");
+        }
+        for bad in ["2026-00", "2026-13", "2026-99", "2026-1", "2026/12", "20a6-01", ""] {
+            assert!(!valid_updated(bad), "{bad}");
+        }
+    }
+
+    fn good_template_dir() -> tempfile::TempDir {
+        let tpl = tempfile::tempdir().unwrap();
+        fs::create_dir_all(tpl.path().join("good")).unwrap();
+        fs::write(tpl.path().join("good/main.typ"), "x").unwrap();
+        fs::write(
+            tpl.path().join("good/template.json"),
+            r#"{"name":"N","category":"legal","description":"d","order":1,"updated":"2026-01"}"#,
+        )
+        .unwrap();
+        tpl
+    }
+
+    #[tokio::test]
+    async fn a_symlinked_templates_dir_is_used() {
+        let data = tempfile::tempdir().unwrap();
+        let state = test_state(data.path());
+        let tpl = good_template_dir();
+        let link = data.path().join("link");
+        std::os::unix::fs::symlink(tpl.path(), &link).unwrap();
+        assert_eq!(seed_from_dir(&state, &link).await.unwrap().created, ["good"]);
+    }
+
+    #[tokio::test]
+    async fn one_bad_entry_does_not_stop_the_rest() {
+        let data = tempfile::tempdir().unwrap();
+        let state = test_state(data.path());
+        let tpl = good_template_dir();
+        let r = seed_entries(&state, tpl.path(), vec!["ghost".into(), "good".into()]).await;
+        assert_eq!(r.invalid, ["ghost"]);
+        assert_eq!(r.created, ["good"]);
     }
 }
