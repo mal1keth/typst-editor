@@ -1,8 +1,8 @@
 import { describe, it, expect } from "vitest";
 import { clientToPagePoint, pagePointToContent } from "./previewPoint";
 
-// Fixture: two 300x200 pt pages, containerWidth 600, padding 24, pixelPerPt 2.
-// cw = ceil(300*2) = 600, s = 600/600 = 1; layout tops 24 and 440, heights 400.
+// Fixture: two 300x200 pt pages, containerWidth 600, padding 24.
+// s = 600/300 = 2 px per pt; layout tops 24 and 440, heights 400.
 const pages = [
   { width: 300, height: 200 },
   { width: 300, height: 200 },
@@ -25,15 +25,14 @@ const base = {
   zoom: 1,
   padding: 24,
   containerWidth: 600,
-  pixelPerPt: 2,
   pages,
   layout,
 };
 
 describe("clientToPagePoint", () => {
   it("maps a click on page 0 at zoom 1", () => {
-    // vx = 274-100 = 174 -> cx = 174, x = (174-24)/1/2 = 75
-    // vy = 174-50 = 124 -> cy = 124, y = (124-24)/1/2 = 50
+    // vx = 274-100 = 174 -> cx = 174, x = (174-24)/2 = 75
+    // vy = 174-50 = 124 -> cy = 124, y = (124-24)/2 = 50
     const p = clientToPagePoint({ ...base, clientX: 124 + 150, clientY: 50 + 24 + 100 });
     expect(p).toEqual({ page: 0, x: 75, y: 50 });
   });
@@ -97,9 +96,9 @@ describe("clientToPagePoint", () => {
     expect(clientToPagePoint({ ...base, clientX: 274, clientY: 49 })).toBeNull(); // vy = -1
   });
 
-  it("scales with containerWidth 300 (s = 0.5)", () => {
-    // s = 300/600 = 0.5; cx range [24, 324); cx = 174 -> x = 150/0.5/2 = 150
-    // cy = 124 -> y = (124-24)/0.5/2 = 100
+  it("scales with containerWidth 300 (s = 1)", () => {
+    // s = 300/300 = 1; cx range [24, 324); cx = 174 -> x = 150/1 = 150
+    // cy = 124 -> y = (124-24)/1 = 100
     const p = clientToPagePoint({
       ...base,
       containerWidth: 300,
@@ -135,17 +134,17 @@ describe("clientToPagePoint", () => {
 });
 
 describe("pagePointToContent", () => {
-  const geo = { padding: 24, containerWidth: 600, pixelPerPt: 2, pages, layout };
+  const geo = { padding: 24, containerWidth: 600, pages, layout };
 
   it("maps page points to unzoomed content px", () => {
-    // left = 24 + 75*2*1 = 174, top = 24 + 50*2 = 124
+    // left = 24 + 75*2 = 174, top = 24 + 50*2 = 124
     expect(pagePointToContent({ ...geo, page: 0, x: 75, y: 50 })).toEqual({ left: 174, top: 124 });
     // page 1: left = 24 + 60 = 84, top = 440 + 60 = 500
     expect(pagePointToContent({ ...geo, page: 1, x: 30, y: 30 })).toEqual({ left: 84, top: 500 });
   });
 
   it("applies the scale s", () => {
-    // s = 0.5: left = 24 + 150*2*0.5 = 174
+    // s = 1: left = 24 + 150*1 = 174
     expect(
       pagePointToContent({ ...geo, containerWidth: 300, page: 0, x: 150, y: 100 }),
     ).toEqual({ left: 174, top: 124 });
@@ -181,7 +180,6 @@ describe("pagePointToContent inverts clientToPagePoint", () => {
           y,
           padding: 24,
           containerWidth: 600,
-          pixelPerPt: 2,
           pages,
           layout,
         });
@@ -201,4 +199,39 @@ describe("pagePointToContent inverts clientToPagePoint", () => {
       }
     });
   }
+});
+
+describe("a page with a non-integer pt width", () => {
+  // A4: 595.28 x 841.89 pt, containerWidth 600, so s = 600/595.28 px per pt.
+  const a4 = [{ width: 595.28, height: 841.89 }];
+  const s = 600 / 595.28;
+  const a4Layout = [{ top: 24, height: 841.89 * s }];
+  const geo = { padding: 24, containerWidth: 600, pages: a4, layout: a4Layout };
+
+  it("maps a click at the right edge to the page width", () => {
+    // cx = 623.9999, just inside the page div: x = 599.9999 / s
+    const p = clientToPagePoint({ ...base, ...geo, clientX: 100 + 623.9999, clientY: 50 + 24 + 100 });
+    expect(p).not.toBeNull();
+    expect(p!.page).toBe(0);
+    expect(p!.x).toBeCloseTo(595.28, 3);
+    expect(p!.y).toBeCloseTo(100 / s, 9);
+  });
+
+  it("round-trips", () => {
+    for (const [x, y] of [[0.5, 0.5], [297.64, 420.945], [595, 841]]) {
+      const c = pagePointToContent({ ...geo, page: 0, x, y });
+      expect(c).not.toBeNull();
+      const p = clientToPagePoint({
+        ...base,
+        ...geo,
+        clientWidth: 100000,
+        clientHeight: 100000,
+        clientX: 100 + c!.left,
+        clientY: 50 + c!.top,
+      });
+      expect(p).not.toBeNull();
+      expect(Math.abs(p!.x - x)).toBeLessThan(1e-9);
+      expect(Math.abs(p!.y - y)).toBeLessThan(1e-9);
+    }
+  });
 });

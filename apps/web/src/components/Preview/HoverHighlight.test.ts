@@ -85,6 +85,7 @@ describe("HoverHighlight glyph mask", () => {
   const realGetContext = proto.getContext;
   const hadImageData = "ImageData" in globalThis;
   let reads: number[][];
+  let readFrom: (HTMLCanvasElement | null)[];
   let written: FakeImageData[];
   let failRead: boolean;
 
@@ -101,13 +102,25 @@ describe("HoverHighlight glyph mask", () => {
       written.push(img);
     },
   };
+  // The shared context, noting which canvas each read came from.
+  const contextOf = (canvas: HTMLCanvasElement) => ({
+    getImageData(sx: number, sy: number, sw: number, sh: number) {
+      const img = ctx.getImageData(sx, sy, sw, sh);
+      readFrom.push(canvas);
+      return img;
+    },
+    putImageData: ctx.putImageData,
+  });
 
   beforeEach(() => {
     document.body.innerHTML = "";
     reads = [];
+    readFrom = [];
     written = [];
     failRead = false;
-    proto.getContext = (() => ctx) as unknown as typeof proto.getContext;
+    proto.getContext = function (this: HTMLCanvasElement) {
+      return contextOf(this);
+    } as unknown as typeof proto.getContext;
     if (!hadImageData) {
       Object.defineProperty(globalThis, "ImageData", { configurable: true, writable: true, value: FakeImageData });
     }
@@ -165,6 +178,64 @@ describe("HoverHighlight glyph mask", () => {
     hl.show({ page: 0, box: { x: 5, y: 6, w: 7, h: 8 } }, h);
     expect(h.querySelectorAll("[data-hover-highlight]")).toHaveLength(1);
     expect(h.querySelector("canvas[data-hover-highlight]")).toBe(first);
+  });
+
+  // A 100 x 50 pt page: the base canvas at `basePpp`, and optionally an overlay at 4 px/pt
+  // holding page pixels 40..240 x 20..120 (10..60 x 5..30 pt).
+  function scaledHost(basePpp: number, withOverlay: boolean) {
+    const h = host();
+    const baseWrap = document.createElement("div");
+    const base = document.createElement("canvas");
+    base.width = 100 * basePpp;
+    base.height = 50 * basePpp;
+    base.dataset.pixelPerPt = String(basePpp);
+    baseWrap.appendChild(base);
+    h.appendChild(baseWrap);
+    let overlay: HTMLCanvasElement | null = null;
+    if (withOverlay) {
+      const wrap = document.createElement("div");
+      overlay = document.createElement("canvas");
+      overlay.width = 200;
+      overlay.height = 100;
+      overlay.dataset.pixelPerPt = "4";
+      overlay.dataset.overlay = "";
+      overlay.dataset.windowX = "40";
+      overlay.dataset.windowY = "20";
+      wrap.appendChild(overlay);
+      h.appendChild(wrap);
+    }
+    return { h, base, overlay };
+  }
+
+  it("reads the base canvas at its own scale", () => {
+    const hl = new HoverHighlight();
+    const { h, base } = scaledHost(3, false);
+    // 1.2..4.2 pt by 2..6 pt at 3 px/pt covers pixels 3..13 by 6..18.
+    hl.show({ page: 0, box: { x: 1.2, y: 2, w: 3, h: 4 } }, h);
+    expect(reads).toEqual([[3, 6, 10, 12]]);
+    expect(readFrom).toEqual([base]);
+    const el = h.querySelector<HTMLCanvasElement>("canvas[data-hover-highlight]")!;
+    expect(el.style.cssText).toBe(styleOf(maskCss({ x: 1, y: 2, w: 10 / 3, h: 4 })));
+  });
+
+  it("reads an overlay that holds the box, at its offset", () => {
+    const hl = new HoverHighlight();
+    const { h, overlay } = scaledHost(2, true);
+    // 12.3..17.3 pt by 6..8 pt at 4 px/pt covers page pixels 49..70 by 24..32.
+    hl.show({ page: 0, box: { x: 12.3, y: 6, w: 5, h: 2 } }, h);
+    expect(reads).toEqual([[9, 4, 21, 8]]);
+    expect(readFrom).toEqual([overlay]);
+    const el = h.querySelector<HTMLCanvasElement>("canvas[data-hover-highlight]")!;
+    expect(el.style.cssText).toBe(styleOf(maskCss({ x: 12.25, y: 6, w: 5.25, h: 2 })));
+  });
+
+  it("falls back to the base canvas for a box only partly inside the overlay", () => {
+    const hl = new HoverHighlight();
+    const { h, base } = scaledHost(2, true);
+    // 55..65 pt runs past the overlay's 60 pt edge; at 2 px/pt that is base pixels 110..130 by 12..16.
+    hl.show({ page: 0, box: { x: 55, y: 6, w: 10, h: 2 } }, h);
+    expect(reads).toEqual([[110, 12, 20, 4]]);
+    expect(readFrom).toEqual([base]);
   });
 
   it("falls back to the blended box when the page pixels can't be read", () => {
