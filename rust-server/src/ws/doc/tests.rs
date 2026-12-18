@@ -406,7 +406,8 @@ async fn shutdown_flushes_and_closes_1001() {
     assert_eq!(disk(&w).as_deref(), Some("Hello!"));
     assert_eq!(a.next_of("saved").await.unwrap()["seq"], 1);
     assert_eq!(a.next_of("saved").await, Err((1001, proto::SHUTTING_DOWN.to_owned())));
-    assert!(tx.is_closed());
+    // The actor drops its receiver just after the close it sends (CI flake): wait, as the test above does.
+    until(|| tx.is_closed()).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -492,7 +493,8 @@ async fn discard_saves_nothing_and_closes_1008() {
     r.await.unwrap();
     assert_eq!(a.next_of("never").await, Err((1008, proto::FILE_DELETED.to_owned())));
     assert_eq!(disk(&w).as_deref(), Some("Hello"));
-    assert!(tx.is_closed());
+    // The actor drops its receiver just after the close it sends: wait for it rather than race it.
+    until(|| tx.is_closed()).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
