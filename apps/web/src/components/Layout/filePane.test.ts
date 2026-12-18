@@ -63,37 +63,49 @@ function field<K extends "input" | "textarea">(tag: K) {
   return el;
 }
 
-const ctrlShift = { ctrlKey: true, shiftKey: true };
+const ctrl = { ctrlKey: true, code: "Backslash" };
+const meta = { metaKey: true, code: "Backslash" };
+const BS = "\\";
 
-describe("Ctrl+Shift+S toggles the file pane anywhere", () => {
+describe("Ctrl+\\ toggles the file pane anywhere", () => {
   it("on the page", () => {
-    const event = press(document.body, "S", ctrlShift);
+    const event = press(document.body, BS, ctrl);
     expect(toggle).toHaveBeenCalledTimes(1);
     expect(event.defaultPrevented).toBe(true);
   });
 
   it("inside the code editor, leaving the text alone", () => {
     const view = editor("hello world");
-    const event = press(view.contentDOM, "S", ctrlShift);
+    const event = press(view.contentDOM, BS, ctrl);
     expect(toggle).toHaveBeenCalledTimes(1);
     expect(event.defaultPrevented).toBe(true);
     expect(view.state.doc.toString()).toBe("hello world");
   });
 
   it.each(["input", "textarea"] as const)("in an <%s>", (tag) => {
-    const event = press(field(tag), "S", ctrlShift);
+    const event = press(field(tag), BS, ctrl);
     expect(toggle).toHaveBeenCalledTimes(1);
     expect(event.defaultPrevented).toBe(true);
   });
 
-  it("with a lowercase key, as some browsers report it", () => {
-    press(document.body, "s", ctrlShift);
+  it("by the physical Backslash key when the layout types another character", () => {
+    press(document.body, "#", ctrl);
     expect(toggle).toHaveBeenCalledTimes(1);
   });
+});
 
-  it("by the physical S key when the layout types no Latin letter", () => {
-    press(document.body, "Ы", { ...ctrlShift, code: "KeyS" });
-    expect(toggle).toHaveBeenCalledTimes(1);
+describe("presses with no keyup between them", () => {
+  beforeEach(() => install(true));
+
+  it.each(["page", "editor"] as const)("each toggle once, repeats skipped (%s)", (where) => {
+    const target = where === "page" ? document.body : editor("hello").contentDOM;
+    press(target, BS, meta);
+    press(target, BS, meta);
+    expect(toggle).toHaveBeenCalledTimes(2);
+    press(target, BS, { ...meta, repeat: true });
+    expect(toggle).toHaveBeenCalledTimes(2);
+    press(target, BS, meta);
+    expect(toggle).toHaveBeenCalledTimes(3);
   });
 });
 
@@ -114,66 +126,68 @@ describe("other keys do not toggle", () => {
     expect(event.defaultPrevented).toBe(false);
   });
 
-  it("Ctrl+S (left to the browser)", () => {
+  it("Ctrl+S and Ctrl+Shift+S (left to the browser)", () => {
     const view = editor("hello world");
     for (const target of [document.body, view.contentDOM, field("input")]) {
-      const event = press(target, "s", { ctrlKey: true });
-      expect(event.defaultPrevented).toBe(false);
+      expect(press(target, "s", { ctrlKey: true }).defaultPrevented).toBe(false);
+      press(target, "S", { ctrlKey: true, shiftKey: true });
     }
     expect(toggle).not.toHaveBeenCalled();
   });
 
-  it("Ctrl+Shift+S with Alt, or Meta too, or held down (repeat)", () => {
-    press(document.body, "S", { ...ctrlShift, altKey: true });
-    press(document.body, "S", { ...ctrlShift, metaKey: true });
-    press(document.body, "S", { ...ctrlShift, repeat: true });
+  it("Ctrl+\\ with Shift or Alt", () => {
+    press(document.body, BS, { ...ctrl, shiftKey: true });
+    press(document.body, BS, { ...ctrl, altKey: true });
     expect(toggle).not.toHaveBeenCalled();
   });
 
-  it("the physical S key when it types another Latin letter (Dvorak's O)", () => {
-    press(document.body, "O", { ...ctrlShift, code: "KeyS" });
+  it("Shift+Ctrl+\\ still jumps to the matching bracket in the editor", () => {
+    const view = editor("(a)");
+    view.dispatch({ selection: EditorSelection.single(0) });
+    press(view.contentDOM, BS, { ...ctrl, shiftKey: true });
+    expect(view.state.selection.main.head).not.toBe(0);
     expect(toggle).not.toHaveBeenCalled();
   });
 
   it("once removed", () => {
     remove?.();
     remove = null;
-    press(document.body, "S", ctrlShift);
+    press(document.body, BS, ctrl);
     expect(toggle).not.toHaveBeenCalled();
   });
 });
 
-describe("on macOS the shortcut is ⌘⇧S", () => {
+describe("on macOS the shortcut is ⌘\\", () => {
   beforeEach(() => install(true));
 
-  it("Meta+Shift+S toggles, inside the editor too", () => {
+  it("Meta+\\ toggles, inside the editor too", () => {
     const view = editor("hello world");
-    press(document.body, "s", { metaKey: true, shiftKey: true });
-    press(view.contentDOM, "S", { metaKey: true, shiftKey: true });
+    press(document.body, BS, meta);
+    press(view.contentDOM, BS, meta);
     expect(toggle).toHaveBeenCalledTimes(2);
     expect(view.state.doc.toString()).toBe("hello world");
   });
 
-  it("Ctrl+Shift+S, ⌘S and ⌥⌘⇧S do not", () => {
-    press(document.body, "S", ctrlShift);
+  it("Ctrl+\\, ⌘S and ⇧⌘S do not", () => {
+    press(document.body, BS, ctrl);
     press(document.body, "s", { metaKey: true });
-    press(document.body, "S", { metaKey: true, shiftKey: true, altKey: true });
+    press(document.body, "S", { metaKey: true, shiftKey: true });
     expect(toggle).not.toHaveBeenCalled();
   });
 });
 
 describe("labels", () => {
   it("name the platform's keys", () => {
-    expect(filePaneShortcutLabel(true)).toBe("⌘⇧S");
-    expect(filePaneShortcutLabel(false)).toBe("Ctrl+Shift+S");
-    expect(filePaneAriaKeyShortcuts(true)).toBe("Meta+Shift+S");
-    expect(filePaneAriaKeyShortcuts(false)).toBe("Control+Shift+S");
+    expect(filePaneShortcutLabel(true)).toBe("⌘\\");
+    expect(filePaneShortcutLabel(false)).toBe("Ctrl+\\");
+    expect(filePaneAriaKeyShortcuts(true)).toBe("Meta+\\");
+    expect(filePaneAriaKeyShortcuts(false)).toBe("Control+\\");
   });
 
   it("agree with what the matcher accepts", () => {
     const ev = (init: KeyboardEventInit) => new KeyboardEvent("keydown", init);
-    expect(isFilePaneShortcut(ev({ key: "S", metaKey: true, shiftKey: true }), true)).toBe(true);
-    expect(isFilePaneShortcut(ev({ key: "S", ctrlKey: true, shiftKey: true }), false)).toBe(true);
+    expect(isFilePaneShortcut(ev({ key: BS, metaKey: true }), true)).toBe(true);
+    expect(isFilePaneShortcut(ev({ key: BS, ctrlKey: true }), false)).toBe(true);
   });
 });
 

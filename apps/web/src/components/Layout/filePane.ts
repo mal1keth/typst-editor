@@ -14,12 +14,12 @@ export function isMacPlatform(): boolean {
 
 /** The shortcut as shown in tooltips. */
 export function filePaneShortcutLabel(isMac: boolean): string {
-  return isMac ? "⌘⇧S" : "Ctrl+Shift+S";
+  return isMac ? "⌘\\" : "Ctrl+\\";
 }
 
 /** The shortcut as an aria-keyshortcuts value. */
 export function filePaneAriaKeyShortcuts(isMac: boolean): string {
-  return isMac ? "Meta+Shift+S" : "Control+Shift+S";
+  return isMac ? "Meta+\\" : "Control+\\";
 }
 
 /** The remembered state: true collapsed, false open, null when never set. */
@@ -42,17 +42,17 @@ export function writeFilePaneCollapsed(collapsed: boolean): void {
 }
 
 /**
- * ⌘⇧S on macOS, Ctrl+Shift+S elsewhere. It works everywhere, the code editor
- * and text fields included (no CodeMirror keymap binds Mod-Shift-s). Plain
- * ⌘S / Ctrl+S is not matched. The typed letter decides; the physical S key
- * counts only when it types no Latin letter (non-Latin layouts), so on Dvorak
- * Ctrl+Shift+O keeps its own meaning.
+ * ⌘\ on macOS, Ctrl+\ elsewhere (the sidebar toggle other apps use). It
+ * works everywhere, the code editor and text fields included: CodeMirror binds
+ * only Mod-Alt-\ and Shift-Mod-\, and this needs neither Shift nor Alt. The
+ * typed backslash or the physical Backslash key counts, for layouts where that
+ * key types something else. Held-down repeats are skipped; that is the only
+ * guard (macOS sends no keyup for a key pressed while ⌘ is held).
  */
 export function isFilePaneShortcut(e: KeyboardEvent, isMac: boolean): boolean {
   const mod = isMac ? e.metaKey && !e.ctrlKey : e.ctrlKey && !e.metaKey;
-  if (!mod || !e.shiftKey || e.altKey || e.repeat) return false;
-  const key = e.key ?? "";
-  return key.toLowerCase() === "s" || (e.code === "KeyS" && !/^[a-z]$/i.test(key));
+  if (!mod || e.shiftKey || e.altKey || e.repeat) return false;
+  return e.key === "\\" || e.code === "Backslash";
 }
 
 /**
