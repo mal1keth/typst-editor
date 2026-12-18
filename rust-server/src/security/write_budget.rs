@@ -123,6 +123,20 @@ impl WriteBudget {
         let ms = need.div_ceil(per_hour as u128);
         Err((ms.div_ceil(1000) as u64).max(1))
     }
+
+    /// Charge `min(available, bytes)` and never refuse (D-325.3): a refused import still pays for
+    /// what it inflated. Unlike `take`, there is no minimum charge. A user with no bucket has paid
+    /// nothing yet (an import always `take`s first), so nothing is drained.
+    pub fn drain(&self, user_id: &str, guest: bool, bytes: u64) {
+        let (cap, per_hour) = limits(guest);
+        let now = (self.now)();
+        let key = bounded_key_part(user_id);
+        let mut map = self.buckets.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(b) = map.get_mut(&key) {
+            b.refill(now, cap, per_hour);
+            b.tokens -= b.tokens.min(bytes);
+        }
+    }
 }
 
 /// The 429 of D-322: code "write_budget" and a Retry-After header.
@@ -188,6 +202,18 @@ mod tests {
         t.fetch_add(10 * 3_600_000, Ordering::SeqCst);
         assert_eq!(w.take("g", true, GUEST_WRITE_BUDGET_BYTES), Ok(()));
         assert!(w.take("g", true, MIB).is_err());
+    }
+
+    #[test]
+    fn drain_charges_what_is_available_and_never_refuses() {
+        let (w, _) = clocked();
+        assert_eq!(w.take("u", true, MIB), Ok(()));
+        w.drain("u", true, 5 * MIB);
+        assert_eq!(w.take("u", true, GUEST_WRITE_BUDGET_BYTES - 6 * MIB), Ok(()));
+        assert!(w.take("u", true, WRITE_MIN_CHARGE).is_err());
+        // More than is left: drains to zero, no panic, the next take is refused.
+        w.drain("u", true, 100 * MIB);
+        assert!(w.take("u", true, WRITE_MIN_CHARGE).is_err());
     }
 
     #[test]

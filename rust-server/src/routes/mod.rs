@@ -9,6 +9,7 @@ pub mod health;
 pub mod history;
 pub mod oauth;
 pub mod project_read;
+pub mod project_zip;
 pub mod projects;
 pub mod share;
 pub mod templates;
@@ -25,6 +26,7 @@ pub fn router() -> Router<AppState> {
         .merge(guest::router())
         .merge(projects::router())
         .merge(file_ops::router())
+        .merge(project_zip::router())
         .merge(history::router())
         .merge(share::router())
         .merge(github::router())
