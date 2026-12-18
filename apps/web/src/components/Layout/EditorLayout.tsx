@@ -241,7 +241,7 @@ export function EditorLayout({
 
   const activeBinary = !!activeFilePath && isBinaryPath(activeFilePath);
   const loadKey = `${projectId}|${shareToken ?? ""}|${templateSlug ?? ""}`;
-  const { error, compiling, diagnostics, clearDiagnostics, pages, doc, triggerCompile, jumpFromClick, locateCursor } =
+  const { error, compiling, diagnostics, clearDiagnostics, pages, doc, triggerCompile, jumpFromClick, locateCursor, textAt } =
     useTypstCompiler(
       projectId,
       activeBinary ? null : activeFilePath,
@@ -1245,6 +1245,7 @@ export function EditorLayout({
                 pages={pages}
                 doc={doc}
                 onPageClick={sourceJump.onPageClick}
+                textAt={sourceJump.onPageClick ? textAt : undefined}
                 reveal={sourceJump.reveal}
               />
             </Panel>
