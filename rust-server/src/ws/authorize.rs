@@ -20,7 +20,7 @@ use std::path::Path;
 use rusqlite::OptionalExtension;
 
 use super::types::{Permission, WsUser};
-use crate::auth::jwt::verify_session;
+use crate::auth::jwt::{token_id, verify_session};
 use crate::db::models::{ShareLinkRow, SHARE_LINK_COLUMNS};
 use crate::db::Db;
 use crate::error::AppError;
@@ -39,6 +39,9 @@ pub struct WsAuth {
     /// The share link that raised the permission above the user's own (D-079); None when the
     /// permission came from the user alone.
     pub link_id: Option<String>,
+    /// The sign-in that authorized the socket, `(token_id, exp)`; closed when it is logged out or
+    /// expires (D-405).
+    pub session: Option<(String, i64)>,
 }
 
 /// `higher`: the higher permission; None loses to anything.
@@ -61,8 +64,9 @@ fn parse_permission(s: &str) -> Option<Permission> {
 }
 
 /// authorize.ts's link check: active, this project, `!expiresAt || new Date(expiresAt) >= now`
-/// (an unparseable date compares false, so it fails), `!maxUses || (useCount ?? 0) < maxUses`.
-fn link_ok(link: &ShareLinkRow, project_id: &str, now_ms: i64) -> bool {
+/// (an unparseable date compares false, so it fails). A capped link (`max_uses` set and not 0) is
+/// an invitation used only by joining, so it never raises a socket's permission (D-404).
+pub(crate) fn link_ok(link: &ShareLinkRow, project_id: &str, now_ms: i64) -> bool {
     if link.is_active != Some(true) || link.project_id != project_id {
         return false;
     }
@@ -72,10 +76,7 @@ fn link_ok(link: &ShareLinkRow, project_id: &str, now_ms: i64) -> bool {
             _ => return false,
         }
     }
-    match link.max_uses.filter(|m| *m != 0) {
-        Some(max) => link.use_count.unwrap_or(0) < max,
-        None => true,
-    }
+    link.max_uses.filter(|m| *m != 0).is_none()
 }
 
 /// `authorizeWsConnection`: `Ok(None)` denies. Allowed when the project id is valid, the path is
@@ -99,6 +100,7 @@ pub async fn authorize_ws(
     }
     // `if (token)` / `if (shareToken)`: empty strings count as absent.
     let claims = token.filter(|t| !t.is_empty()).and_then(|t| verify_session(jwt_secret, t));
+    let token = token.map(str::to_owned);
     let share_token = share_token.filter(|t| !t.is_empty()).map(str::to_owned);
     let project_id = project_id.to_owned();
     let now_ms = now_millis();
@@ -110,6 +112,7 @@ pub async fn authorize_ws(
 
         let mut permission = None;
         let mut user = None;
+        let mut session = None;
         if let Some(claims) = claims {
             let row: Option<(String, String, Option<String>)> = c
                 .query_row(
@@ -132,6 +135,7 @@ pub async fn authorize_ws(
                     permission = collab.as_deref().and_then(parse_permission);
                 }
                 user = Some(WsUser { user_id, display_name, avatar_url });
+                session = token.as_deref().zip(claims.exp).map(|(t, exp)| (token_id(t), exp));
             }
         }
 
@@ -148,12 +152,27 @@ pub async fn authorize_ws(
                 )
                 .optional()?;
             if let Some(link) = link.filter(|l| link_ok(l, &project_id, now_ms)) {
+                // D-408.1: a verified user removed from this project after the link was made
+                // gets nothing from it (the same test as join_tx); anonymous holders are unaffected.
+                let removed = match &user {
+                    Some(u) => c
+                        .query_row(
+                            "SELECT 1 FROM collaborator_removals r JOIN share_links l ON l.id = ?3 WHERE r.project_id = ?1 AND r.user_id = ?2 AND julianday(l.created_at) <= julianday(r.removed_at)",
+                            [&project_id, &u.user_id, &link.id],
+                            |_| Ok(()),
+                        )
+                        .optional()?
+                        .is_some(),
+                    None => false,
+                };
+                if !removed {
                 let link_permission = parse_permission(&link.permission);
                 if link_permission > permission {
                     link_id = Some(link.id.clone());
                 }
                 permission = higher(permission, link_permission);
                 matched = Some((link.id, link.created_by));
+                }
             }
         }
 
@@ -168,7 +187,7 @@ pub async fn authorize_ws(
             (None, Some((id, minter))) => format!("links:{minter}:{id}"),
             (None, None) => return Ok(None),
         };
-        Ok(Some(WsAuth { permission, user, identity, link_id }))
+        Ok(Some(WsAuth { permission, user, identity, link_id, session }))
     })
     .await
 }
@@ -274,23 +293,24 @@ pub(crate) mod tests {
         let r = auth(&s, PROJECT, "main.typ", None, Some("rl")).await;
         assert_eq!(
             r,
-            Some(WsAuth { permission: Permission::Read, user: None, identity: "read:link:l1".into(), link_id: Some("l1".into()) })
+            Some(WsAuth { permission: Permission::Read, user: None, identity: "read:link:l1".into(), link_id: Some("l1".into()), session: None })
         );
         let w = auth(&s, PROJECT, "main.typ", None, Some("wl")).await;
         assert_eq!(
             w,
-            Some(WsAuth { permission: Permission::Write, user: None, identity: "links:writer:l2".into(), link_id: Some("l2".into()) })
+            Some(WsAuth { permission: Permission::Write, user: None, identity: "links:writer:l2".into(), link_id: Some("l2".into()), session: None })
         );
         let r = auth(&s, PROJECT, "main.typ", Some("expired.or.invalid"), Some("rl")).await;
         assert_eq!(
             r,
-            Some(WsAuth { permission: Permission::Read, user: None, identity: "read:link:l1".into(), link_id: Some("l1".into()) })
+            Some(WsAuth { permission: Permission::Read, user: None, identity: "read:link:l1".into(), link_id: Some("l1".into()), session: None })
         );
 
-        for bad in ["ol", "nope", "off", "exp", "max", "bad"] {
+        // D-404: a capped link ("max", "under") never raises a permission, under its limit or not.
+        for bad in ["ol", "nope", "off", "exp", "max", "under", "bad"] {
             assert_eq!(auth(&s, PROJECT, "main.typ", None, Some(bad)).await, None, "{bad}");
         }
-        for good in ["fut", "under"] {
+        for good in ["fut"] {
             assert_eq!(perm(&auth(&s, PROJECT, "main.typ", None, Some(good)).await), Some(Permission::Read), "{good}");
         }
         // Connecting does not use the link up.
@@ -310,6 +330,57 @@ pub(crate) mod tests {
         assert_eq!(perm(&auth(&s, PROJECT, "main.typ", Some(&jwt(&s, "reader")), Some("wl")).await), Some(Permission::Write));
         assert_eq!(perm(&auth(&s, PROJECT, "main.typ", Some(&jwt(&s, "writer")), Some("rl")).await), Some(Permission::Write));
         assert_eq!(perm(&auth(&s, PROJECT, "main.typ", Some(&jwt(&s, "owner")), Some("rl")).await), Some(Permission::Owner));
+    }
+
+    /// D-405: the sign-in that authorized the socket, `(token_id, exp)`; none for a link alone.
+    /// D-408.1: a removed user's own sign-in does not raise through a link made before the removal.
+    #[tokio::test]
+    async fn d408_a_removed_user_gets_nothing_from_an_older_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = state(dir.path());
+        seed(&s).await;
+        s.db
+            .call(|c| {
+                c.execute_batch(
+                    "INSERT INTO collaborator_removals (project_id, user_id, removed_at) VALUES ('proj1', 'stranger', datetime('now', '+1 hour'));",
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let st = jwt(&s, "stranger");
+        assert_eq!(auth(&s, PROJECT, "main.typ", Some(&st), Some("rl")).await, None);
+        assert_eq!(auth(&s, PROJECT, "main.typ", Some(&st), Some("wl")).await, None);
+        // Anonymous holders of the same link still get it.
+        assert_eq!(perm(&auth(&s, PROJECT, "main.typ", None, Some("rl")).await), Some(Permission::Read));
+        // A link made after the removal works: the removal is an hour back.
+        s.db
+            .call(|c| {
+                c.execute_batch(
+                    "UPDATE collaborator_removals SET removed_at = datetime('now', '-1 hour');
+                     UPDATE share_links SET created_at = datetime('now') WHERE id = 'l1';",
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        assert_eq!(perm(&auth(&s, PROJECT, "main.typ", Some(&st), Some("rl")).await), Some(Permission::Read));
+    }
+
+    #[tokio::test]
+    async fn the_session_is_the_verified_token_of_an_existing_user() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = state(dir.path());
+        seed(&s).await;
+        let t = jwt(&s, "owner");
+        let exp = crate::auth::jwt::verify_session(&s.config.jwt_secret, &t).unwrap().exp.unwrap();
+        let a = auth(&s, PROJECT, "main.typ", Some(&t), None).await.unwrap();
+        assert_eq!(a.session, Some((token_id(&t), exp)));
+        // A stranger with a link keeps its token's session; a link alone has none.
+        let st = jwt(&s, "stranger");
+        assert!(auth(&s, PROJECT, "main.typ", Some(&st), Some("rl")).await.unwrap().session.is_some());
+        assert_eq!(auth(&s, PROJECT, "main.typ", None, Some("rl")).await.unwrap().session, None);
+        assert_eq!(auth(&s, PROJECT, "main.typ", Some("not-a-jwt"), Some("rl")).await.unwrap().session, None);
     }
 
     /// D-086: the identity follows the final permission, the user and the matched link.

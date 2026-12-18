@@ -10,7 +10,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde_json::{json, Value};
 
-use crate::auth::jwt::sign_session;
+use crate::auth::jwt::{sign_session, token_id, verify_session};
 use crate::auth::password::{hash_password, validate_password_strength, verify_password};
 use crate::auth::session::{forbid_guest, require_auth};
 use crate::claim::claim_from_request;
@@ -18,7 +18,7 @@ use crate::config::Config;
 use crate::db::Db;
 use crate::error::AppError;
 use crate::guests::{session_cookie, slide_guest_session};
-use crate::http::cookies::delete_cookie;
+use crate::http::cookies::{delete_cookie, get_cookie};
 use crate::http::json::{field, js_to_lower, js_trim, opt_str, parse_js_json, truthy, RawBody};
 use crate::http::redirect_302;
 use crate::security::rate_limit::{login_limit, register_limit, set_password_limit};
@@ -339,6 +339,12 @@ async fn set_password(
 
 async fn logout(State(state): State<AppState>, headers: HeaderMap) -> Result<Response, AppError> {
     check_same_origin(&headers, &state.config.cors_origin)?;
+    // D-405: close the sockets this sign-in opened (other devices hold other tokens).
+    if let Some(token) = get_cookie(&headers, "token").filter(|t| !t.is_empty()) {
+        if verify_session(&state.config.jwt_secret, &token).is_some() {
+            state.collab.revoke_session(&token_id(&token));
+        }
+    }
     Ok(reply(
         StatusCode::OK,
         json!({ "ok": true }),
@@ -377,4 +383,58 @@ async fn me(State(state): State<AppState>, headers: HeaderMap) -> Result<Respons
     };
     let cookies = slide_guest_session(&state.config, &s).into_iter().collect();
     Ok(reply(StatusCode::OK, body, cookies))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::auth::jwt::SESSION_TTL_SECS;
+    use std::sync::Arc;
+    use std::time::Instant;
+    use tokio::sync::mpsc;
+    use tokio_util::sync::CancellationToken;
+    use tower::ServiceExt;
+
+    fn test_state(dir: &std::path::Path) -> AppState {
+        let data = dir.to_string_lossy().into_owned();
+        AppState::new(Config::from_lookup(move |k| (k == "DATA_DIR").then(|| data.clone())).unwrap()).unwrap()
+    }
+
+    /// D-405: logout closes the sockets of the sign-in whose cookie it carries, and only those.
+    #[tokio::test]
+    async fn logout_cancels_only_the_cookie_sessions_sockets() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        let secret = state.config.jwt_secret.clone();
+        let mine = sign_session(&secret, "u1", None, SESSION_TTL_SECS);
+        let other = sign_session(&secret, "u1", None, SESSION_TTL_SECS + 5);
+        let join = |id: u64, tok: &str| {
+            let (out, _rx) = mpsc::unbounded_channel();
+            let c = CancellationToken::new();
+            let exp = verify_session(&secret, tok).and_then(|c| c.exp);
+            state.collab.presence().join(
+                "p1",
+                id,
+                None,
+                out,
+                Arc::default(),
+                None,
+                c.clone(),
+                Some((token_id(tok), exp.unwrap())),
+                Instant::now(),
+            );
+            c
+        };
+        let (a, b) = (join(1, &mine), join(2, &other));
+        let req = axum::http::Request::builder()
+            .method("POST")
+            .uri("/api/auth/logout")
+            .header("cookie", format!("token={mine}"))
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let res = router().with_state(state.clone()).oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        assert!(a.is_cancelled());
+        assert!(!b.is_cancelled());
+    }
 }

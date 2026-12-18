@@ -9,12 +9,15 @@ function encodeFilePath(path: string): string {
 export class ApiError extends Error {
   readonly status: number;
   readonly code: string | undefined;
+  /** Set on a 403 from a capped share link: it can only be used by joining. */
+  readonly joinRequired: boolean;
 
-  constructor(message: string, status: number, code?: string) {
+  constructor(message: string, status: number, code?: string, joinRequired = false) {
     super(message);
     this.name = "ApiError";
     this.status = status;
     this.code = code;
+    this.joinRequired = joinRequired;
   }
 }
 
@@ -37,6 +40,7 @@ async function request<T>(
       err.error || `Request failed: ${res.status}`,
       res.status,
       typeof err.code === "string" ? err.code : undefined,
+      err.joinRequired === true,
     );
   }
 
@@ -183,13 +187,27 @@ export const api = {
         method: "DELETE",
       }),
     resolve: (token: string) =>
-      request<{ projectId: string; projectName: string; permission: string }>(
+      request<{
+        projectId: string;
+        projectName: string;
+        permission: string;
+        joinRequired?: boolean;
+      }>(
         `/shares/${token}`
       ),
     join: (token: string) =>
       request<{ projectId: string; permission: string }>(
         `/shares/${token}/join`,
         { method: "POST" }
+      ),
+  },
+  collaborators: {
+    list: (projectId: string) =>
+      request<Collaborator[]>(`/projects/${projectId}/collaborators`),
+    remove: (projectId: string, userId: string) =>
+      request<{ ok: boolean; joinedViaLink?: string | null; linkStillActive?: boolean }>(
+        `/projects/${projectId}/collaborators/${encodeURIComponent(userId)}`,
+        { method: "DELETE" }
       ),
   },
   history: {
@@ -332,6 +350,16 @@ export interface ShareLink {
   maxUses: number | null;
   useCount: number;
   isActive: boolean;
+  createdAt: string;
+}
+
+export interface Collaborator {
+  userId: string;
+  displayName: string;
+  avatarUrl: string | null;
+  githubLogin: string | null;
+  permission: "read" | "write" | "admin";
+  addedViaShareLink: string | null;
   createdAt: string;
 }
 

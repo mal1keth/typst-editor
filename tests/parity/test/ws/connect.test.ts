@@ -17,6 +17,7 @@ import {
 } from "../../src/db.js";
 import { request } from "../../src/http.js";
 import { startServer, stopAll, type TestServer } from "../../src/server.js";
+import { TARGET } from "../../src/target.js";
 import { connect, docText, settle, syncDoc, until, type ConnectOptions, type WsConn } from "../../src/ws.js";
 
 const OUT_OF_DATE = "This page is out of date. Reload it to keep editing.";
@@ -212,13 +213,17 @@ describe("H3/H4: who may connect (ws-authorize.test.ts, as sockets)", () => {
     it("share token under maxUses is allowed", async () => {
       const w = await world();
       const t = createShareLink(db, w.projectId, w.ownerId, { maxUses: 2, useCount: 1 });
+      // D-404: on Rust a capped link is an invitation and grants nothing to an anonymous socket.
+      if (TARGET === "rust") return expectUnauthorized(open(w.projectId, "main.typ", { shareToken: t }));
       await expectAccepted(open(w.projectId, "main.typ", { shareToken: t }), { readOnly: true, user: null });
     });
 
     it("connecting does not use up the link (no use_count change)", async () => {
       const w = await world();
       const t = createShareLink(db, w.projectId, w.ownerId, { maxUses: 5, useCount: 1 });
-      await expectAccepted(open(w.projectId, "main.typ", { shareToken: t }), { readOnly: true, user: null });
+      // D-404: on Rust a capped link grants nothing to an anonymous socket (and still counts no use).
+      if (TARGET === "rust") await expectUnauthorized(open(w.projectId, "main.typ", { shareToken: t }));
+      else await expectAccepted(open(w.projectId, "main.typ", { shareToken: t }), { readOnly: true, user: null });
       const row = db.prepare("SELECT use_count FROM share_links WHERE token=?").get(t) as { use_count: number };
       expect(row.use_count).toBe(1);
     });

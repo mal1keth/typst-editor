@@ -1,5 +1,6 @@
 //! typst-editor server: library crate; `main.rs` is a thin binary around `run`.
 
+pub mod access;
 pub mod auth;
 pub mod claim;
 pub mod cleanup;
@@ -145,6 +146,7 @@ async fn run_with(config: Config, mut signals: Signals) -> Result<(), Box<dyn st
     tokio::spawn(async move { thumbnails.start().await });
 
     cleanup::start_cleanup_job(state.clone());
+    access::start(state.clone());
     // SWARM-PATCH(R4-A1b): the ledger lives in AppState, which main.rs cannot reach; the trim task starts here.
     // SWARM-PATCH(L0): the release threshold is Config::yjs_trim_release_bytes (YJS_TRIM_RELEASE_BYTES).
     memtrim::spawn(state.collab.ledger().clone(), state.config.yjs_trim_release_bytes);

@@ -26,6 +26,8 @@ struct Member {
     /// The share link that raised its permission (D-079), and the token that closes it.
     link_id: Option<String>,
     revoke: CancellationToken,
+    /// The sign-in that authorized it, `(token_id, exp)` (D-405), and when its authorization began.
+    session: Option<(String, i64)>,
     /// What its own connect had queued (its sync) before its first list: a broadcast closes it
     /// only past `limit + allowance`, so a tab still downloading its sync is never closed by
     /// another tab's join (D-087).
@@ -43,6 +45,9 @@ const REVOKED_MAX: usize = 10_000;
 struct State {
     projects: HashMap<String, Project>,
     revoked: HashMap<(String, String), Instant>,
+    /// Recently logged-out sign-ins and recently revoked (project, user) pairs, kept like `revoked` (D-405).
+    revoked_sessions: HashMap<String, Instant>,
+    revoked_users: HashMap<(String, String), Instant>,
 }
 
 /// One project, kept incrementally (D-105): its sockets in join order, one entry per user id (at
@@ -190,6 +195,8 @@ impl Presence {
     /// `link_id` is the share link that raised the socket's permission; `revoke` is cancelled
     /// when that link is revoked (D-079, Rust-only). A socket whose link was revoked before its
     /// join (between `prepare` and here) gets its token cancelled and is not added (D-088.1).
+    /// D-405: so does one whose `session` was logged out, whose (project, user) was revoked after
+    /// `authorized_at`, or whose session's `exp` has passed.
     #[allow(clippy::too_many_arguments)]
     pub fn join(
         &self,
@@ -200,6 +207,8 @@ impl Presence {
         queued: Arc<AtomicUsize>,
         link_id: Option<String>,
         revoke: CancellationToken,
+        session: Option<(String, i64)>,
+        authorized_at: Instant,
     ) {
         let mut state = self.lock();
         if let Some(link) = &link_id {
@@ -208,9 +217,21 @@ impl Presence {
                 return;
             }
         }
+        let now_secs = crate::time::now_millis().div_euclid(1000);
+        let refused = session.as_ref().is_some_and(|(id, exp)| state.revoked_sessions.contains_key(id) || *exp <= now_secs)
+            || user.as_ref().is_some_and(|u| {
+                state
+                    .revoked_users
+                    .get(&(project_id.to_owned(), u.user_id.clone()))
+                    .is_some_and(|at| *at > authorized_at)
+            });
+        if refused {
+            revoke.cancel();
+            return;
+        }
         let allowance = queued.load(Ordering::SeqCst) as u64;
         let project = state.projects.entry(project_id.to_owned()).or_default();
-        project.add(Member { conn_id, user, out, queued, link_id, revoke, allowance });
+        project.add(Member { conn_id, user, out, queued, link_id, revoke, session, allowance });
         self.announce(project_id, project, Some(conn_id));
     }
 
@@ -314,6 +335,63 @@ impl Presence {
         n
     }
 
+    /// Cancels every socket of `user_id` on the project and remembers the (project, user) for
+    /// `REVOKED_KEEP` (at most `REVOKED_MAX`), so a socket authorized before this and joining
+    /// after it is cancelled too; returns how many (D-405).
+    pub fn revoke_user(&self, project_id: &str, user_id: &str) -> usize {
+        let mut state = self.lock();
+        remember(&mut state.revoked_users, (project_id.to_owned(), user_id.to_owned()));
+        let Some(project) = state.projects.get(project_id) else { return 0 };
+        let mut n = 0;
+        for m in project.members.iter().filter(|m| m.user.as_ref().is_some_and(|u| u.user_id == user_id)) {
+            m.revoke.cancel();
+            n += 1;
+        }
+        n
+    }
+
+    /// Cancels every socket, in every project, authorized by the sign-in `token_id` and
+    /// remembers it like `revoke_user`; returns how many (D-405).
+    pub fn revoke_session(&self, token_id: &str) -> usize {
+        let mut state = self.lock();
+        remember(&mut state.revoked_sessions, token_id.to_owned());
+        let mut n = 0;
+        for m in state.projects.values().flat_map(|p| p.members.iter()) {
+            if m.session.as_ref().is_some_and(|(id, _)| id == token_id) {
+                m.revoke.cancel();
+                n += 1;
+            }
+        }
+        n
+    }
+
+    /// Cancels every socket whose sign-in expired at or before `now_secs`; returns how many
+    /// (D-405). Nothing is remembered: a later join checks its own `exp`.
+    pub fn revoke_expired_sessions(&self, now_secs: i64) -> usize {
+        let state = self.lock();
+        let mut n = 0;
+        for m in state.projects.values().flat_map(|p| p.members.iter()) {
+            if m.session.as_ref().is_some_and(|(_, exp)| *exp <= now_secs) {
+                m.revoke.cancel();
+                n += 1;
+            }
+        }
+        n
+    }
+
+    /// The distinct `(project_id, link_id)` of the current sockets raised by a share link, in
+    /// any order (D-405).
+    pub fn open_links(&self) -> Vec<(String, String)> {
+        let state = self.lock();
+        let mut seen = std::collections::HashSet::new();
+        for (pid, project) in &state.projects {
+            for l in project.members.iter().filter_map(|m| m.link_id.as_ref()) {
+                seen.insert((pid.clone(), l.clone()));
+            }
+        }
+        seen.into_iter().collect()
+    }
+
     /// The list a `presence` message carries for this project now.
     pub fn users(&self, project_id: &str) -> Vec<PresenceUser> {
         self.lock().projects.get(project_id).map(|p| p.users()).unwrap_or_default()
@@ -322,6 +400,18 @@ impl Presence {
     /// Number of projects with at least one socket.
     pub fn project_count(&self) -> usize {
         self.lock().projects.len()
+    }
+}
+
+/// Remembers `key` as revoked now: entries older than `REVOKED_KEEP` are pruned first, then the
+/// oldest dropped while above `REVOKED_MAX` (as `revoke_link` does).
+fn remember<K: std::hash::Hash + Eq + Clone>(map: &mut HashMap<K, Instant>, key: K) {
+    let now = Instant::now();
+    map.retain(|_, at| now.duration_since(*at) < REVOKED_KEEP);
+    map.insert(key, now);
+    while map.len() > REVOKED_MAX {
+        let Some(oldest) = map.iter().min_by_key(|(_, at)| **at).map(|(k, _)| k.clone()) else { break };
+        map.remove(&oldest);
     }
 }
 
@@ -356,7 +446,7 @@ mod tests {
     fn join(p: &Presence, project: &str, id: u64, u: Option<WsUser>) -> (Rx, Arc<AtomicUsize>) {
         let (tx, rx) = mpsc::unbounded_channel();
         let q = Arc::new(AtomicUsize::new(0));
-        p.join(project, id, u, tx, q.clone(), None, CancellationToken::new());
+        p.join(project, id, u, tx, q.clone(), None, CancellationToken::new(), None, Instant::now());
         (rx, q)
     }
 
@@ -460,7 +550,7 @@ mod tests {
         // A joiner's own list is part of its connect: never refused, even behind a large sync.
         let (tx, mut c) = mpsc::unbounded_channel();
         let qc = Arc::new(AtomicUsize::new(1000));
-        p.join("p", 3, user("u3", "Three"), tx, qc.clone(), None, CancellationToken::new());
+        p.join("p", 3, user("u3", "Three"), tx, qc.clone(), None, CancellationToken::new(), None, Instant::now());
         assert!(last(&mut c).is_some());
         assert!(c.try_recv().is_err(), "no close");
     }
@@ -475,7 +565,7 @@ mod tests {
         // A socket authorized before the revoke joins afterwards: cancelled, not added, no list.
         let (tx, mut b) = mpsc::unbounded_channel();
         let tok = CancellationToken::new();
-        p.join("p", 2, None, tx, Arc::new(AtomicUsize::new(0)), Some("l1".into()), tok.clone());
+        p.join("p", 2, None, tx, Arc::new(AtomicUsize::new(0)), Some("l1".into()), tok.clone(), None, Instant::now());
         assert!(tok.is_cancelled());
         assert!(b.try_recv().is_err());
         assert!(last(&mut a).is_none(), "no broadcast");
@@ -483,15 +573,114 @@ mod tests {
         // Another link, or the same link on another project, still joins.
         let (tx, _c) = mpsc::unbounded_channel();
         let tok2 = CancellationToken::new();
-        p.join("p", 3, None, tx, Arc::new(AtomicUsize::new(0)), Some("l2".into()), tok2.clone());
+        p.join("p", 3, None, tx, Arc::new(AtomicUsize::new(0)), Some("l2".into()), tok2.clone(), None, Instant::now());
         let (tx, _d) = mpsc::unbounded_channel();
         let tok3 = CancellationToken::new();
-        p.join("q", 4, None, tx, Arc::new(AtomicUsize::new(0)), Some("l1".into()), tok3.clone());
+        p.join("q", 4, None, tx, Arc::new(AtomicUsize::new(0)), Some("l1".into()), tok3.clone(), None, Instant::now());
         assert!(!tok2.is_cancelled() && !tok3.is_cancelled());
         assert_eq!(ids(&p, "p"), ["u1", "__anonymous__"]);
         // A member of a revoked link is cancelled and counted.
         assert_eq!(p.revoke_link("p", "l2"), 1);
         assert!(tok2.is_cancelled());
+    }
+
+    /// Joins with a token, a link and a session; returns its token.
+    fn join_with(
+        p: &Presence,
+        project: &str,
+        id: u64,
+        u: Option<WsUser>,
+        link: Option<&str>,
+        session: Option<(&str, i64)>,
+        authorized_at: Instant,
+    ) -> CancellationToken {
+        let (tx, rx) = mpsc::unbounded_channel();
+        std::mem::forget(rx);
+        let tok = CancellationToken::new();
+        let session = session.map(|(s, e)| (s.to_owned(), e));
+        p.join(project, id, u, tx, Arc::new(AtomicUsize::new(0)), link.map(str::to_owned), tok.clone(), session, authorized_at);
+        tok
+    }
+
+    const FAR: i64 = 4_000_000_000;
+
+    #[test]
+    fn revoke_user_cancels_only_that_user_on_that_project() {
+        let p = Presence::new();
+        let t0 = Instant::now();
+        let a = join_with(&p, "p", 1, user("u1", "One"), None, None, t0);
+        let a2 = join_with(&p, "p", 2, user("u1", "One"), None, None, t0);
+        let b = join_with(&p, "p", 3, user("u2", "Two"), None, None, t0);
+        let other = join_with(&p, "q", 4, user("u1", "One"), None, None, t0);
+        assert_eq!(p.revoke_user("p", "u1"), 2);
+        assert!(a.is_cancelled() && a2.is_cancelled());
+        assert!(!b.is_cancelled() && !other.is_cancelled());
+        assert_eq!(p.revoke_user("p", "nobody"), 0);
+    }
+
+    #[test]
+    fn a_join_authorized_before_a_revoke_user_is_cancelled() {
+        let p = Presence::new();
+        let before = Instant::now();
+        std::thread::sleep(Duration::from_millis(5));
+        p.revoke_user("p", "u1");
+        std::thread::sleep(Duration::from_millis(5));
+        let after = Instant::now();
+        let late = join_with(&p, "p", 1, user("u1", "One"), None, None, before);
+        assert!(late.is_cancelled());
+        assert!(ids(&p, "p").is_empty());
+        let ok = join_with(&p, "p", 2, user("u1", "One"), None, None, after);
+        assert!(!ok.is_cancelled());
+        assert_eq!(ids(&p, "p"), ["u1"]);
+    }
+
+    #[test]
+    fn revoke_session_cancels_across_projects_and_refuses_a_later_join() {
+        let p = Presence::new();
+        let t0 = Instant::now();
+        let a = join_with(&p, "p", 1, user("u1", "One"), None, Some(("s1", FAR)), t0);
+        let b = join_with(&p, "q", 2, user("u1", "One"), None, Some(("s1", FAR)), t0);
+        let c = join_with(&p, "p", 3, user("u1", "One"), None, Some(("s2", FAR)), t0);
+        assert_eq!(p.revoke_session("s1"), 2);
+        assert!(a.is_cancelled() && b.is_cancelled() && !c.is_cancelled());
+        let late = join_with(&p, "p", 4, user("u1", "One"), None, Some(("s1", FAR)), Instant::now());
+        assert!(late.is_cancelled());
+        assert_eq!(p.lock().projects["p"].members.len(), 2);
+    }
+
+    #[test]
+    fn revoke_expired_sessions_cancels_only_expired_ones() {
+        let p = Presence::new();
+        let t0 = Instant::now();
+        let old = join_with(&p, "p", 1, user("u1", "One"), None, Some(("s1", FAR - 10)), t0);
+        let fresh = join_with(&p, "p", 2, user("u2", "Two"), None, Some(("s2", FAR)), t0);
+        let none = join_with(&p, "p", 3, None, Some("l"), None, t0);
+        assert_eq!(p.revoke_expired_sessions(FAR - 10), 1);
+        assert!(old.is_cancelled() && !fresh.is_cancelled() && !none.is_cancelled());
+        assert_eq!(p.revoke_expired_sessions(FAR - 11), 0);
+    }
+
+    #[test]
+    fn a_join_with_an_expired_session_is_cancelled() {
+        let p = Presence::new();
+        let t = join_with(&p, "p", 1, user("u1", "One"), None, Some(("s1", 1_000)), Instant::now());
+        assert!(t.is_cancelled());
+        assert_eq!(p.project_count(), 0);
+    }
+
+    #[test]
+    fn open_links_are_distinct() {
+        let p = Presence::new();
+        let t0 = Instant::now();
+        join_with(&p, "p", 1, None, Some("l1"), None, t0);
+        join_with(&p, "p", 2, None, Some("l1"), None, t0);
+        join_with(&p, "p", 3, None, Some("l2"), None, t0);
+        join_with(&p, "q", 4, None, Some("l1"), None, t0);
+        join_with(&p, "q", 5, user("u", "U"), None, None, t0);
+        let mut got = p.open_links();
+        got.sort();
+        let pair = |a: &str, b: &str| (a.to_owned(), b.to_owned());
+        assert_eq!(got, [pair("p", "l1"), pair("p", "l2"), pair("q", "l1")]);
     }
 
     #[test]
@@ -513,7 +702,7 @@ mod tests {
         // A joins with its sync (1000 bytes) still queued: its allowance.
         let (tx, mut a) = mpsc::unbounded_channel();
         let qa = Arc::new(AtomicUsize::new(1000));
-        p.join("p", 1, user("u1", "One"), tx, qa.clone(), None, CancellationToken::new());
+        p.join("p", 1, user("u1", "One"), tx, qa.clone(), None, CancellationToken::new(), None, Instant::now());
         assert!(last(&mut a).is_some());
         // Past the limit but within limit + allowance: not closed.
         qa.store(1050, Ordering::SeqCst);

@@ -16,6 +16,8 @@ pub struct SessionClaims {
     pub user_id: String,
     pub github_login: Option<String>,
     pub iat: Option<i64>,
+    /// The token's `exp` (integer seconds); None when absent or not an integer (D-405).
+    pub exp: Option<i64>,
 }
 
 fn now_secs() -> i64 {
@@ -83,7 +85,16 @@ pub fn verify_session(secret: &str, token: &str) -> Option<SessionClaims> {
         _ => None,
     };
     let iat = m.get("iat").and_then(|v| v.as_f64()).map(|f| f.floor() as i64);
-    Some(SessionClaims { user_id, github_login, iat })
+    let exp = m.get("exp").and_then(|v| v.as_i64());
+    Some(SessionClaims { user_id, github_login, iat, exp })
+}
+
+/// A stable, non-secret stand-in for a session token: the first 32 hex characters of the SHA-256
+/// of the token string (D-405).
+pub fn token_id(token: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(token.as_bytes());
+    digest.iter().take(16).map(|b| format!("{b:02x}")).collect()
 }
 
 pub fn sign_connect(secret: &str, user_id: &str, state: &str) -> String {
@@ -144,6 +155,18 @@ mod tests {
         assert_eq!(verify_session(SECRET, &g).unwrap().github_login.as_deref(), Some("x"));
         let ct = sign_connect(SECRET, "u1", "st");
         assert_eq!(verify_connect(SECRET, &ct), Some(("u1".into(), "st".into())));
+    }
+
+    #[test]
+    fn session_claims_carry_exp_and_token_id_is_stable() {
+        let t = sign_session(SECRET, "u", None, 3600);
+        let c = verify_session(SECRET, &t).unwrap();
+        assert_eq!(c.exp, Some(c.iat.unwrap() + 3600));
+        let id = token_id(&t);
+        assert_eq!(id.len(), 32);
+        assert!(id.chars().all(|c| matches!(c, '0'..='9' | 'a'..='f')));
+        assert_eq!(id, token_id(&t));
+        assert_ne!(id, token_id(&sign_session(SECRET, "other", None, 3600)));
     }
 
     #[test]
