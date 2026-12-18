@@ -1,6 +1,6 @@
 import { initOptions } from "@myriaddreamin/typst.ts";
 import { describe, expect, it } from "vitest";
-import { TEXT_FONT_FILES, TEXT_FONT_URLS } from "./textFonts";
+import { BUNDLED_FONT_FILES, BUNDLED_FONT_HASHED_URLS, TEXT_FONT_FILES, TEXT_FONT_URLS, bundledFontUrl } from "./textFonts";
 
 // The web tsconfig has no Node types: load fs through a variable specifier.
 async function readFile(url: URL): Promise<Uint8Array> {
@@ -32,5 +32,16 @@ describe("text fonts", () => {
       const tag = String.fromCharCode(b[0], b[1], b[2], b[3]);
       expect(["\0\x01\0\0", "true", "OTTO"], name).toContain(tag);
     }
+  });
+
+  it("gives every bundled Noto Sans face an importable URL", () => {
+    for (const name of BUNDLED_FONT_FILES) {
+      expect(BUNDLED_FONT_HASHED_URLS[name], name).toMatch(/NotoSans-.*\.ttf/);
+    }
+  });
+
+  it("keeps the public path in dev", () => {
+    expect(import.meta.env.DEV).toBe(true);
+    expect(bundledFontUrl("NotoSans-Bold.ttf")).toBe("/fonts/typst/NotoSans-Bold.ttf");
   });
 });

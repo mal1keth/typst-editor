@@ -8,7 +8,7 @@ import {
   type TypstCompiler,
 } from "@myriaddreamin/typst.ts";
 import { compilerWasmUrl } from "@/lib/typst-wasm";
-import { TEXT_FONT_FILES, TEXT_FONT_URLS } from "./textFonts";
+import { BUNDLED_FONT_FILES, TEXT_FONT_FILES, TEXT_FONT_URLS, bundledFontUrl } from "./textFonts";
 import { createJumpState, type RawJump } from "./jumpState";
 import type { WorkerPerf, WorkerResource } from "@/lib/perf";
 import { FilesPrefetch, filesAllUrl, fetchFilesAll, type FilesAll } from "./filesPrefetch";
@@ -119,15 +119,6 @@ function timedStep(perf: PerfLog | null, name: string, step: initOptions.BeforeB
 // Fonts
 // ---------------------------------------------------------------------------
 
-/** Noto Sans faces the templates ask for (`#set text(font: "Noto Sans")`),
- *  served from apps/web/public/fonts/typst. Subset, includes ₹. */
-const BUNDLED_FONT_FILES = [
-  "NotoSans-Regular.ttf",
-  "NotoSans-Bold.ttf",
-  "NotoSans-Italic.ttf",
-  "NotoSans-BoldItalic.ttf",
-];
-
 /** TrueType / OpenType signatures: 0x00010000, "true", "OTTO". Guards against
  *  the dev server's SPA fallback answering a missing font with index.html. */
 function isFontFile(bytes: Uint8Array): boolean {
@@ -143,7 +134,7 @@ function isFontFile(bytes: Uint8Array): boolean {
 async function fetchBundledFonts(): Promise<Uint8Array[]> {
   const results = await Promise.allSettled(
     BUNDLED_FONT_FILES.map(async (name) => {
-      const res = await fetch(new URL(`/fonts/typst/${name}`, self.location.origin).href);
+      const res = await fetch(new URL(bundledFontUrl(name), self.location.origin).href);
       if (!res.ok) throw new Error(`${name}: HTTP ${res.status}`);
       const bytes = new Uint8Array(await res.arrayBuffer());
       if (!isFontFile(bytes)) throw new Error(`${name}: not a font file`);
