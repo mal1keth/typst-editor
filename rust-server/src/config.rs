@@ -56,6 +56,8 @@ pub struct Config {
     pub typst_bin: String,
     pub guest_cleanup_first_run: Duration,
     pub guest_cleanup_interval: Duration,
+    /// `ACCESS_SWEEP_MS` (D-405): how often the access sweeper runs; default 15000.
+    pub access_sweep_ms: u64,
     pub thumbnail_timeout: Duration,
     pub thumbnail_debounce: Duration,
     pub yjs_save_debounce: Duration,
@@ -225,7 +227,7 @@ pub fn parse_port_strict(raw: &str) -> Result<u16, ConfigError> {
 }
 
 /// Every variable `from_lookup` reads.
-const ENV_NAMES: [&str; 72] = [
+const ENV_NAMES: [&str; 73] = [
     "PORT", "NODE_ENV", "JWT_SECRET", "DATA_DIR", "BASE_URL", "CORS_ORIGIN", "GITHUB_CLIENT_ID",
     "GITHUB_CLIENT_SECRET", "GITHUB_OAUTH_URL", "GITHUB_API_URL", "WEB_DIST", "TEMPLATES_DIR",
     "TYPST_FONT_DIR", "TEMPLATE_OWNER_GITHUB_LOGIN", "TYPST_BIN", "GUEST_CLEANUP_FIRST_RUN_MS",
@@ -270,6 +272,7 @@ const ENV_NAMES: [&str; 72] = [
     "SHARE_LINK_MINT_PER_HOUR",
     "SHARE_LINK_MINT_PER_DAY",
     "SHARE_LINK_MAX_ACTIVE",
+    "ACCESS_SWEEP_MS",
 ];
 
 /// `YJS_APPLY_WORKERS=0` (auto): min(2, cores - 1), at least 1 (D-058.4).
@@ -401,6 +404,7 @@ impl Config {
             typst_bin: text("TYPST_BIN", "typst"),
             guest_cleanup_first_run: int_ms("GUEST_CLEANUP_FIRST_RUN_MS", 300_000),
             guest_cleanup_interval: int_ms("GUEST_CLEANUP_INTERVAL_MS", 86_400_000),
+            access_sweep_ms: int_pos("ACCESS_SWEEP_MS", 15_000),
             thumbnail_timeout: int_ms("THUMBNAIL_TIMEOUT_MS", 20_000),
             thumbnail_debounce: int_ms("THUMBNAIL_DEBOUNCE_MS", 30_000),
             yjs_save_debounce: int_ms("YJS_SAVE_DEBOUNCE_MS", 5_000),
@@ -586,6 +590,10 @@ mod tests {
         }
         assert_eq!(d("YJS_GC_MS", "7").yjs_gc, Duration::from_millis(7));
         assert_eq!(d("GUEST_CLEANUP_FIRST_RUN_MS", "9").guest_cleanup_first_run, Duration::from_millis(9));
+        assert_eq!(cfg(&[]).unwrap().access_sweep_ms, 15_000);
+        assert_eq!(d("ACCESS_SWEEP_MS", " 250 ").access_sweep_ms, 250);
+        assert_eq!(d("ACCESS_SWEEP_MS", "abc").access_sweep_ms, 15_000);
+        assert_eq!(d("ACCESS_SWEEP_MS", "0").access_sweep_ms, 15_000);
     }
 
     #[test]

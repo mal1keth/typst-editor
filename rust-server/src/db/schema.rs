@@ -18,7 +18,10 @@ pub struct Migration {
 }
 
 /// Versions are exactly 1, 2, 3, ... in order (checked by a unit test).
-pub const MIGRATIONS: &[Migration] = &[Migration { version: 1, name: "baseline", up: baseline }];
+pub const MIGRATIONS: &[Migration] = &[
+    Migration { version: 1, name: "baseline", up: baseline },
+    Migration { version: 2, name: "collaborator_removals", up: collaborator_removals },
+];
 
 const VERSION_DDL: &str = "CREATE TABLE IF NOT EXISTS schema_version (version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at TEXT NOT NULL DEFAULT (datetime('now')))";
 
@@ -219,6 +222,14 @@ fn baseline(conn: &Connection) -> rusqlite::Result<()> {
     Ok(())
 }
 
+/// Migration 2 (D-407): who was removed from a project and when, so a removal sticks.
+/// No foreign key on `user_id`, so Node's user deletes never fail.
+fn collaborator_removals(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS collaborator_removals (project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE, user_id TEXT NOT NULL, removed_at TEXT NOT NULL DEFAULT (datetime('now')), PRIMARY KEY (project_id, user_id))",
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -300,7 +311,7 @@ mod tests {
         assert_eq!(
             tables,
             [
-                "collaborators", "edit_history", "edit_history_files", "project_files", "projects", "schema_version",
+                "collaborator_removals", "collaborators", "edit_history", "edit_history_files", "project_files", "projects", "schema_version",
                 "share_links", "users"
             ]
         );
@@ -366,15 +377,50 @@ mod tests {
     }
 
     #[test]
-    fn node_created_database_only_gains_the_version_table() {
+    fn node_created_database_only_gains_rust_tables() {
         let conn = Connection::open_in_memory().unwrap();
         // Same DDL as Node's init.ts.
         baseline(&conn).unwrap();
         let before = objects(&conn);
         migrate(&conn).unwrap();
-        let after: Vec<_> = objects(&conn).into_iter().filter(|o| o.1 != "schema_version").collect();
+        let after: Vec<_> = objects(&conn).into_iter().filter(|o| o.1 != "schema_version" && o.1 != "collaborator_removals").collect();
         assert_eq!(after, before);
         assert_eq!(current_version(&conn).unwrap(), latest());
+    }
+
+    #[test]
+    fn collaborator_removals_exists_on_a_fresh_database_at_version_two() {
+        let conn = Connection::open_in_memory().unwrap();
+        migrate(&conn).unwrap();
+        assert_eq!(columns(&conn, "collaborator_removals"), ["project_id", "user_id", "removed_at"]);
+        assert_eq!(current_version(&conn).unwrap(), 2);
+    }
+
+    #[test]
+    fn migrating_from_version_one_adds_collaborator_removals() {
+        let conn = Connection::open_in_memory().unwrap();
+        run(&conn, &MIGRATIONS[..1]).unwrap();
+        assert_eq!(current_version(&conn).unwrap(), 1);
+        assert!(columns(&conn, "collaborator_removals").is_empty());
+        migrate(&conn).unwrap();
+        assert_eq!(current_version(&conn).unwrap(), 2);
+        assert!(!columns(&conn, "collaborator_removals").is_empty());
+    }
+
+    #[test]
+    fn deleting_a_project_cascades_its_removal_rows() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("PRAGMA foreign_keys = ON").unwrap();
+        migrate(&conn).unwrap();
+        conn.execute_batch(
+            "INSERT INTO users (id, auth_provider_id, display_name) VALUES ('u1', 'p', 'Ann');
+             INSERT INTO projects (id, name, owner_id) VALUES ('p1', 'Doc', 'u1');
+             INSERT INTO collaborator_removals (project_id, user_id) VALUES ('p1', 'gone');",
+        )
+        .unwrap();
+        conn.execute("DELETE FROM projects WHERE id = 'p1'", []).unwrap();
+        let n: i64 = conn.query_row("SELECT COUNT(*) FROM collaborator_removals", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 0);
     }
 
     #[test]

@@ -797,6 +797,26 @@ impl Collab {
         self.inner.presence.revoke_link(project_id, link_id)
     }
 
+    /// Closes the sockets of `user_id` on `project_id` and refuses its earlier-authorized joins (D-405).
+    pub fn revoke_user(&self, project_id: &str, user_id: &str) -> usize {
+        self.inner.presence.revoke_user(project_id, user_id)
+    }
+
+    /// Closes every socket authorized by the sign-in `token_id`, in every project (D-405).
+    pub fn revoke_session(&self, token_id: &str) -> usize {
+        self.inner.presence.revoke_session(token_id)
+    }
+
+    /// Closes the sockets whose sign-in expired at or before `now_secs` (D-405).
+    pub fn revoke_expired_sessions(&self, now_secs: i64) -> usize {
+        self.inner.presence.revoke_expired_sessions(now_secs)
+    }
+
+    /// The distinct `(project_id, link_id)` of the open sockets raised by a share link (D-405).
+    pub fn open_links(&self) -> Vec<(String, String)> {
+        self.inner.presence.open_links()
+    }
+
     /// Save the project's dirty documents; the caller holds no project guard (L6, §2.6).
     pub async fn flush_project(&self, project_id: &str) {
         let txs = self.matching(Some(project_id), None, false);

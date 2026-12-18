@@ -17,7 +17,7 @@ import { useDocumentTitle } from "@/hooks/useDocumentTitle";
 import { GalleryPage } from "@/pages/GalleryPage";
 import { TemplatePage } from "@/pages/TemplatePage";
 import { EditorPage } from "@/pages/EditorPage";
-import { SharePage } from "@/pages/SharePage";
+import { SharePage, RETURN_TO_KEY } from "@/pages/SharePage";
 import { PageLoading } from "@/pages/PageLoading";
 
 function ProjectsPage() {
@@ -27,10 +27,19 @@ function ProjectsPage() {
 }
 
 /** `/`: the project list with a session (guest or not), else the gallery. */
-function HomeRoute() {
+export function HomeRoute() {
   const user = useAuthStore((s) => s.user);
   const loading = useAuthStore((s) => s.loading);
   if (loading) return <PageLoading />;
+  // A GitHub sign-in lands here: go back to the invitation that sent the
+  // visitor to sign in (once; the share page also clears the key).
+  if (user && !user.isGuest) {
+    const back = sessionStorage.getItem(RETURN_TO_KEY);
+    if (back) {
+      sessionStorage.removeItem(RETURN_TO_KEY);
+      if (isSafeRedirect(back)) return <Navigate to={back} replace />;
+    }
+  }
   return user ? <ProjectsPage /> : <GalleryPage />;
 }
 

@@ -1,0 +1,147 @@
+import "@/test/dom";
+import { act } from "react";
+import { createRoot, type Root } from "react-dom/client";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { Collaborator } from "@/lib/api";
+
+const mocks = vi.hoisted(() => ({
+  sharesList: vi.fn(),
+  sharesRevoke: vi.fn(),
+  collabList: vi.fn(),
+  collabRemove: vi.fn(),
+}));
+
+vi.mock("@/lib/api", () => ({
+  api: {
+    shares: { list: mocks.sharesList, revoke: mocks.sharesRevoke, create: vi.fn() },
+    collaborators: { list: mocks.collabList, remove: mocks.collabRemove },
+  },
+}));
+
+import { ShareDialog } from "./ShareDialog";
+
+(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+const person = (over: Partial<Collaborator> = {}): Collaborator => ({
+  userId: "u 1",
+  displayName: "Ada Lovelace",
+  avatarUrl: null,
+  githubLogin: "ada",
+  permission: "write",
+  addedViaShareLink: "link-1",
+  createdAt: "2026-01-01T00:00:00Z",
+  ...over,
+});
+
+let container: HTMLElement;
+let root: Root;
+
+async function mount() {
+  await act(async () => {
+    root.render(<ShareDialog projectId="p1" onClose={() => {}} />);
+  });
+}
+
+async function click(label: string) {
+  const b = [...container.querySelectorAll("button")].find((x) => x.textContent === label);
+  if (!b) throw new Error(`no button ${label}`);
+  await act(async () => {
+    b.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+  });
+}
+
+beforeEach(() => {
+  container = document.createElement("div");
+  document.body.appendChild(container);
+  root = createRoot(container);
+  mocks.sharesList.mockResolvedValue([]);
+  mocks.sharesRevoke.mockResolvedValue({ ok: true });
+  mocks.collabRemove.mockResolvedValue({ ok: true });
+});
+
+afterEach(() => {
+  act(() => root.unmount());
+  container.remove();
+  vi.clearAllMocks();
+});
+
+describe("ShareDialog people with access", () => {
+  it("renders rows", async () => {
+    mocks.collabList.mockResolvedValue([person()]);
+    await mount();
+    const text = container.textContent ?? "";
+    expect(text).toContain("People with access");
+    expect(text).toContain("Ada Lovelace");
+    expect(text).toContain("@ada");
+    expect(text).toContain("write");
+    expect(text).toContain("Joined through a link");
+  });
+
+  it("shows the empty text", async () => {
+    mocks.collabList.mockResolvedValue([]);
+    await mount();
+    expect(container.textContent).toContain("Only you have access.");
+  });
+
+  it("confirms, removes and reloads both lists", async () => {
+    mocks.collabList.mockResolvedValue([person()]);
+    await mount();
+    await click("Remove");
+    expect(mocks.collabRemove).not.toHaveBeenCalled();
+    await click("Confirm remove");
+    expect(mocks.collabRemove).toHaveBeenCalledWith("p1", "u 1");
+    expect(mocks.collabList).toHaveBeenCalledTimes(2);
+    expect(mocks.sharesList).toHaveBeenCalledTimes(2);
+  });
+
+  it("shows the error when remove fails", async () => {
+    mocks.collabList.mockResolvedValue([person()]);
+    mocks.collabRemove.mockRejectedValue(new Error("Forbidden"));
+    await mount();
+    await click("Remove");
+    await click("Confirm remove");
+    expect(container.textContent).toContain("Forbidden");
+  });
+
+  it("hides the section when the list fails", async () => {
+    mocks.collabList.mockRejectedValue(new Error("Not found"));
+    await mount();
+    expect(container.textContent).not.toContain("People with access");
+  });
+
+  it("warns on link revoke and reloads people", async () => {
+    mocks.collabList.mockResolvedValue([]);
+    mocks.sharesList.mockResolvedValue([
+      { id: "s1", token: "t", permission: "read", useCount: 0, isActive: true },
+    ]);
+    await mount();
+    await click("Revoke");
+    expect(container.textContent).toContain("People who joined through this link lose access.");
+    await click("Confirm revoke");
+    expect(mocks.sharesRevoke).toHaveBeenCalledWith("p1", "s1");
+    expect(mocks.collabList).toHaveBeenCalledTimes(2);
+  });
+
+  it("warns on remove when the person's link is still active", async () => {
+    mocks.collabList.mockResolvedValue([person()]);
+    mocks.sharesList.mockResolvedValue([
+      { id: "link-1", token: "t", permission: "write", useCount: 1, isActive: true },
+    ]);
+    await mount();
+    expect(container.textContent).not.toContain("still active");
+    await click("Remove");
+    expect(container.textContent).toContain(
+      "They joined through a link that is still active: anyone with it can still open the project. Revoke the link to stop that.",
+    );
+  });
+
+  it("does not warn on remove when the link is gone", async () => {
+    mocks.collabList.mockResolvedValue([person()]);
+    mocks.sharesList.mockResolvedValue([
+      { id: "other", token: "t", permission: "write", useCount: 1, isActive: true },
+    ]);
+    await mount();
+    await click("Remove");
+    expect(container.textContent).not.toContain("still active");
+  });
+});
