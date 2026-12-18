@@ -1282,3 +1282,55 @@ default 64 MiB; env `YJS_HISTORY_QUEUE_MAX_BYTES`); when either bound is hit, a 
 coalesces with the last queued Restore (keeping the earliest "before" and the latest "after"); anything merged away is
 logged at WARN with the document and counts. (2) Share-link minting counts active links and inserts in one SQLite
 transaction (BEGIN IMMEDIATE), so concurrent mints cannot exceed 100.
+
+## D-400: Versioned schema migrations (Rust only)
+Decision: `rust-server/src/db/schema.rs` keeps `pub fn migrate(conn: &Connection) -> rusqlite::Result<()>` as the
+entry point (its callers do not change) and runs an ordered list of numbered migrations:
+```rust
+pub struct Migration { pub version: u32, pub name: &'static str, pub up: fn(&Connection) -> rusqlite::Result<()> }
+pub const MIGRATIONS: &[Migration] = &[Migration { version: 1, name: "baseline", up: baseline }, /* 2, 3, ... */];
+pub fn latest() -> u32;                                           // the last entry's version
+pub fn current_version(conn: &Connection) -> rusqlite::Result<u32>; // 0 if the table is missing or empty
+pub fn run(conn: &Connection, migrations: &[Migration]) -> rusqlite::Result<()>; // migrate() = run(conn, MIGRATIONS)
+```
+1. The table: `CREATE TABLE IF NOT EXISTS schema_version (version INTEGER PRIMARY KEY, name TEXT NOT NULL,
+   applied_at TEXT NOT NULL DEFAULT (datetime('now')))`, one row per applied migration. The current version is
+   `COALESCE(MAX(version), 0)`.
+2. `run` applies each migration in its own `BEGIN IMMEDIATE` transaction: create `schema_version` if missing, read
+   the current version inside the transaction, skip the migration if it is already applied, else run `up` and
+   insert its row, then commit. On an error the transaction rolls back (nothing of that migration stays), the
+   error is logged with the version and name, and `run` returns it: the server does not start. Versions must be
+   1, 2, 3, ... in order (checked by a unit test, not at run time).
+3. Because the version is read under the write lock, two processes starting at once serialise (the second waits
+   on `busy_timeout`, then finds the work done). This replaces Node's check-then-ALTER race (followups §2b).
+4. A database whose version is above `latest()` (a newer Rust ran on it) is accepted with a WARN log: every
+   migration is additive (D-401), so older code still works on a newer schema. This keeps rollback between Rust
+   builds possible.
+5. Migration 1, `baseline`, is the pre-D-400 body of `migrate` unchanged: the `CREATE ... IF NOT EXISTS` batch,
+   the `add_column_if_missing` calls and the template-slug index. It must stay idempotent, because it is what runs
+   on every database without a version row: fresh, created by Node at any release, or by Rust before D-400.
+   Never edit a migration once it is on `feat/rust-server`; changes go in a new one.
+Why: audit Phase 5 and followups §2b ask for one schema source with ordered, recorded migrations on the Rust
+side; later stages (access control, GitHub sync state, quotas) add tables. A table rather than
+`PRAGMA user_version` because it is visible and records when and what ran; Node ignores both.
+Applies to: Stage A (leaf A1) and every later migration.
+
+## D-401: Every migration keeps Node working (Node is the emergency rollback)
+Decision: Node runs its own idempotent init on whatever database it finds and knows nothing of `schema_version`.
+So every migration from version 2 on:
+1. only adds: `CREATE TABLE`, `CREATE INDEX` (on new tables or new columns only), `ALTER TABLE ... ADD COLUMN`.
+   Never DROP, RENAME, change a type, or rebuild a table.
+2. A column added to one of Node's seven tables is nullable or has a constant DEFAULT; never NOT NULL without a
+   default, never a CHECK, REFERENCES or UNIQUE that a Node write could violate; no triggers. Prefer a new table
+   to a new column on a Node table: `templates/schema.test.ts` pins Node's exact columns, and a new column makes
+   that row target-aware.
+3. Rust treats what Node may have written in between as valid: new columns may be NULL or default on rows Node
+   inserted, and rows of new tables may be missing or stale for objects Node created or changed. Key such rows
+   to a value Node keeps up to date (for GitHub state, `projects.github_last_sync_sha`) so staleness is
+   detectable, and fall back to the Node-era behaviour when it is.
+4. A backfill runs inside its migration and must be safe to have skipped (see 3).
+5. Each migration gets unit tests (from a fresh database and from the previous version), and
+   `tests/parity/test/compat/cross-server.test.ts` keeps running Node on the database Rust migrated.
+Why: the owner keeps Node as the rollback until they retire it; a migration that breaks Node's inserts or
+start-up would turn a rollback into an outage.
+Applies to: every migration after `baseline`.

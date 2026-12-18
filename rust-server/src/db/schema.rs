@@ -1,7 +1,78 @@
-//! The database schema: apps/server/src/db/init.ts statement for statement.
-//! Additive and idempotent; never drops or renames anything (the live volume).
+//! The database schema, as numbered migrations recorded in `schema_version` (D-400).
+//! Every migration follows D-401 (Node stays the rollback and ignores the table):
+//! - it only adds (CREATE TABLE, CREATE INDEX on new objects, ADD COLUMN); never DROP or RENAME;
+//! - a column added to a Node table is nullable or has a constant DEFAULT; no triggers;
+//! - Rust treats rows Node wrote in between (NULL columns, missing rows) as valid.
+//!
+//! Migration 1 `baseline` is apps/server/src/db/init.ts statement for statement and must
+//! stay idempotent. Never edit an applied migration: add a new one.
 
 use rusqlite::Connection;
+
+/// One numbered, additive schema step.
+#[derive(Clone, Copy)]
+pub struct Migration {
+    pub version: u32,
+    pub name: &'static str,
+    pub up: fn(&Connection) -> rusqlite::Result<()>,
+}
+
+/// Versions are exactly 1, 2, 3, ... in order (checked by a unit test).
+pub const MIGRATIONS: &[Migration] = &[Migration { version: 1, name: "baseline", up: baseline }];
+
+const VERSION_DDL: &str = "CREATE TABLE IF NOT EXISTS schema_version (version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at TEXT NOT NULL DEFAULT (datetime('now')))";
+
+/// The version of the last migration (0 if there are none).
+pub fn latest() -> u32 {
+    MIGRATIONS.last().map_or(0, |m| m.version)
+}
+
+/// The highest applied version; 0 when `schema_version` is missing or empty.
+pub fn current_version(conn: &Connection) -> rusqlite::Result<u32> {
+    let exists: i64 =
+        conn.query_row("SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'schema_version'", [], |r| r.get(0))?;
+    if exists == 0 {
+        return Ok(0);
+    }
+    conn.query_row("SELECT COALESCE(MAX(version), 0) FROM schema_version", [], |r| r.get(0))
+}
+
+/// Apply every migration not yet recorded, each in its own BEGIN IMMEDIATE transaction.
+pub fn run(conn: &Connection, migrations: &[Migration]) -> rusqlite::Result<()> {
+    let mut from: Option<u32> = None;
+    let mut to = 0;
+    for m in migrations {
+        let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+        tx.execute_batch(VERSION_DDL)?;
+        let current = current_version(&tx)?;
+        if m.version <= current {
+            tx.commit()?;
+            continue;
+        }
+        if let Err(e) = (m.up)(&tx) {
+            tracing::error!(version = m.version, name = m.name, error = %e, "schema migration failed; rolled back");
+            return Err(e);
+        }
+        tx.execute("INSERT INTO schema_version (version, name) VALUES (?1, ?2)", rusqlite::params![m.version, m.name])?;
+        tx.commit()?;
+        from.get_or_insert(current);
+        to = m.version;
+    }
+    if let Some(from) = from {
+        tracing::info!(from, to, "schema migrated");
+    }
+    let db_version = current_version(conn)?;
+    let server_version = migrations.last().map_or(0, |m| m.version);
+    if db_version > server_version {
+        tracing::warn!(db_version, server_version, "the database schema is newer than this server; continuing (migrations are additive, D-401)");
+    }
+    Ok(())
+}
+
+/// Bring the database to the latest version (fresh or created by Node or an older Rust).
+pub fn migrate(conn: &Connection) -> rusqlite::Result<()> {
+    run(conn, MIGRATIONS)
+}
 
 /// Add a column unless the table already has it. SQLite has no
 /// `ALTER TABLE ... ADD COLUMN IF NOT EXISTS`, so check PRAGMA table_info.
@@ -15,8 +86,8 @@ fn add_column_if_missing(conn: &Connection, table: &str, column: &str, ddl: &str
     conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {ddl}"))
 }
 
-/// Bring any database (fresh or created by an older version) to the current shape.
-pub fn migrate(conn: &Connection) -> rusqlite::Result<()> {
+/// Migration 1: the pre-D-400 schema (init.ts), idempotent on any database.
+fn baseline(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute_batch(
         "
     CREATE TABLE IF NOT EXISTS users (
@@ -193,7 +264,10 @@ mod tests {
         let tables: Vec<_> = first.iter().filter(|o| o.0 == "table").map(|o| o.1.as_str()).collect();
         assert_eq!(
             tables,
-            ["collaborators", "edit_history", "edit_history_files", "project_files", "projects", "share_links", "users"]
+            [
+                "collaborators", "edit_history", "edit_history_files", "project_files", "projects", "schema_version",
+                "share_links", "users"
+            ]
         );
         assert!(first.iter().any(|o| o.1 == "projects_template_slug_idx"));
     }
@@ -224,7 +298,110 @@ mod tests {
             .query_row("SELECT name, is_template FROM projects WHERE id='p1'", [], |r| Ok((r.get(0)?, r.get(1)?)))
             .unwrap();
         assert_eq!((name.as_str(), is_tpl), ("Doc", 0));
+        assert_eq!(current_version(&conn).unwrap(), latest());
         migrate(&conn).unwrap();
+    }
+
+    #[test]
+    fn current_version_is_zero_without_the_table() {
+        let conn = Connection::open_in_memory().unwrap();
+        assert_eq!(current_version(&conn).unwrap(), 0);
+    }
+
+    #[test]
+    fn migrations_are_numbered_in_order() {
+        let versions: Vec<u32> = MIGRATIONS.iter().map(|m| m.version).collect();
+        assert_eq!(versions, (1..=MIGRATIONS.len() as u32).collect::<Vec<_>>());
+        let mut names: Vec<_> = MIGRATIONS.iter().map(|m| m.name).collect();
+        assert!(names.iter().all(|n| !n.is_empty()));
+        names.sort_unstable();
+        names.dedup();
+        assert_eq!(names.len(), MIGRATIONS.len());
+        assert_eq!(latest(), MIGRATIONS.last().unwrap().version);
+    }
+
+    #[test]
+    fn fresh_database_records_every_migration() {
+        let conn = Connection::open_in_memory().unwrap();
+        migrate(&conn).unwrap();
+        let mut stmt = conn.prepare("SELECT version, name FROM schema_version ORDER BY version").unwrap();
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, u32>(0)?, r.get::<_, String>(1)?))).unwrap().collect::<Result<Vec<_>, _>>().unwrap();
+        let expected: Vec<_> = MIGRATIONS.iter().map(|m| (m.version, m.name.to_string())).collect();
+        assert_eq!(rows, expected);
+    }
+
+    #[test]
+    fn node_created_database_only_gains_the_version_table() {
+        let conn = Connection::open_in_memory().unwrap();
+        // Same DDL as Node's init.ts.
+        baseline(&conn).unwrap();
+        let before = objects(&conn);
+        migrate(&conn).unwrap();
+        let after: Vec<_> = objects(&conn).into_iter().filter(|o| o.1 != "schema_version").collect();
+        assert_eq!(after, before);
+        assert_eq!(current_version(&conn).unwrap(), latest());
+    }
+
+    #[test]
+    fn a_failing_migration_rolls_back_and_stops() {
+        fn broken(c: &Connection) -> rusqlite::Result<()> {
+            c.execute_batch("CREATE TABLE half_done (x INTEGER); SELECT * FROM no_such_table;")
+        }
+        let conn = Connection::open_in_memory().unwrap();
+        let res = run(&conn, &[MIGRATIONS[0], Migration { version: 2, name: "broken", up: broken }]);
+        assert!(res.is_err());
+        assert_eq!(current_version(&conn).unwrap(), 1);
+        let half: i64 = conn.query_row("SELECT COUNT(*) FROM sqlite_master WHERE name = 'half_done'", [], |r| r.get(0)).unwrap();
+        assert_eq!(half, 0);
+        assert!(run(&conn, &MIGRATIONS[..1]).is_ok());
+    }
+
+    #[test]
+    fn a_newer_database_is_accepted() {
+        let conn = Connection::open_in_memory().unwrap();
+        migrate(&conn).unwrap();
+        conn.execute("INSERT INTO schema_version (version, name) VALUES (?1, 'from-a-newer-server')", [latest() + 5]).unwrap();
+        migrate(&conn).unwrap();
+        assert_eq!(current_version(&conn).unwrap(), latest() + 5);
+    }
+
+    #[test]
+    fn concurrent_starts_on_an_old_database_serialise() {
+        use std::sync::{Arc, Barrier};
+        use std::time::Duration;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db.sqlite");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.query_row("PRAGMA journal_mode = WAL", [], |r| r.get::<_, String>(0)).unwrap();
+            conn.execute_batch(OLD_DDL).unwrap();
+        }
+        let barrier = Arc::new(Barrier::new(4));
+        let handles: Vec<_> = (0..4)
+            .map(|_| {
+                let path = path.clone();
+                let barrier = barrier.clone();
+                std::thread::spawn(move || {
+                    let conn = Connection::open(&path).unwrap();
+                    conn.busy_timeout(Duration::from_secs(20)).unwrap();
+                    barrier.wait();
+                    migrate(&conn)
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap().unwrap();
+        }
+        let conn = Connection::open(&path).unwrap();
+        let projects = columns(&conn, "projects");
+        for c in [
+            "is_template", "template_slug", "template_category", "template_description",
+            "template_order", "template_updated", "copied_from_template",
+        ] {
+            assert_eq!(projects.iter().filter(|n| n.as_str() == c).count(), 1, "column {c}");
+        }
+        let n: u32 = conn.query_row("SELECT COUNT(*) FROM schema_version", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, latest());
     }
 
     #[test]

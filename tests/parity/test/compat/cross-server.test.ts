@@ -1,3 +1,4 @@
+import Database from "better-sqlite3";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -20,6 +21,25 @@ function tokenOf(res: Res): string {
   const t = cookies(res).get("token");
   if (!t) throw new Error("no token cookie");
   return `token=${t.value}`;
+}
+
+function schemaVersions(dataDir: string): number[] {
+  const db = new Database(join(dataDir, "db.sqlite"), { readonly: true });
+  try {
+    db.pragma("busy_timeout = 5000");
+    const has = db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'schema_version'").get();
+    if (!has) return [];
+    return (db.prepare("SELECT version FROM schema_version ORDER BY version").all() as { version: number }[]).map(
+      (r) => r.version,
+    );
+  } finally {
+    db.close();
+  }
+}
+
+function expectContiguous(v: number[]): void {
+  expect(v.length).toBeGreaterThan(0);
+  expect(v).toEqual(v.map((_, i) => i + 1));
 }
 
 interface Answer {
@@ -115,6 +135,8 @@ describe.skipIf(TARGET !== "rust")("cross-server data compatibility", () => {
         } finally {
           await A.stop();
         }
+        if (first === "node") expect(schemaVersions(dataDir)).toEqual([]);
+        else expectContiguous(schemaVersions(dataDir));
 
         const B = await startServer({ target: second, dataDir });
         let historyA = 0;
@@ -162,6 +184,8 @@ describe.skipIf(TARGET !== "rust")("cross-server data compatibility", () => {
         } finally {
           await B.stop();
         }
+        expectContiguous(schemaVersions(dataDir));
+        const v = schemaVersions(dataDir);
 
         const A2 = await startServer({ target: first, dataDir });
         try {
@@ -178,6 +202,7 @@ describe.skipIf(TARGET !== "rust")("cross-server data compatibility", () => {
         } finally {
           await A2.stop();
         }
+        expect(schemaVersions(dataDir)).toEqual(v);
       }, 180000);
     });
   }
