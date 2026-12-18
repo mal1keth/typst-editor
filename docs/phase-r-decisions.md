@@ -2229,3 +2229,9 @@ is nothing to do. (Amended: no push/pull limiter existed to share. The owner cho
 Why: re-linking to another branch or fork that has the old sha made auto-pull follow the new branch for locally
 unchanged files, deletions included; the preview hashes every local file and reads two trees per call.
 Applies to: D6.
+Amended (cloud review of PR #38): (3) the limiter is charged only once the caller's write access to the project is
+established and the project is linked, right before the work that it guards. A request for a project that does not
+exist (404), that the caller cannot write (403), or that is not linked (400) answers as before and spends nothing.
+Before, any project id spent the caller's bucket, and since the preview is a GET and the session cookie is SameSite=Lax,
+a hostile page could open it 300 times by top-level navigation and lock the caller out of push and pull for an hour.
+Applies to: DL1.

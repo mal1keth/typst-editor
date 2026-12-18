@@ -300,8 +300,9 @@ pub fn share_mint_limit(state: &AppState, user_id: &str) -> Result<(), AppError>
         .map_err(|s| refuse(s, "Too many share links created. Try again later."))
 }
 
-/// D-437: per-user GitHub push, pull and pull preview, 20 a minute and 300 an hour; both windows are charged together or not at all. Call it after
-/// authentication and before any GitHub request. Auto-pull is not limited.
+/// D-437: per-user GitHub push, pull and pull preview, 20 a minute and 300 an hour; both windows are charged together or not at all. Call it once the
+/// caller's write access to the project is established and the project is linked (D-437.3), and before
+/// any GitHub request. Auto-pull is not limited.
 pub fn github_sync_limit(state: &AppState, user_id: &str) -> Result<(), AppError> {
     let key = bounded_key_part(user_id);
     let checks = [

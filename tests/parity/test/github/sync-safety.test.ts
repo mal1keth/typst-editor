@@ -575,4 +575,34 @@ describe.skipIf(TARGET !== 'rust')('re-linking resets the sync point; the sync l
     expect((await pull(P, undefined, fCookie)).status).toBe(429);
     expect(fake.log.slice(start)).toEqual([]);
   });
+
+  it('H5: requests the caller may not sync answer as before and spend nothing (D-437.3)', async () => {
+    const G = createUser(db, 'FreshG');
+    db.prepare('UPDATE users SET github_access_token = ? WHERE id = ?').run(OWNER_TOKEN, G);
+    const gCookie = await authCookie(G);
+    const X = createUser(db, 'OtherX');
+    fake.addRepo('octo/h5');
+    fake.commit('octo/h5', 'main', { 'main.typ': 'remote\n' });
+    const Q = linked(X, 'octo/h5', { 'main.typ': 'x\n' });
+    const R = linked(X, 'octo/h5', { 'main.typ': 'x\n' });
+    addCollaborator(db, R, G, 'read');
+    const U = createProject(server, db, G, { 'main.typ': 'u\n' }, { name: 'U' + ++seq });
+    const Mine = linked(G, 'octo/h5', { 'main.typ': 'local\n' });
+    const start = fake.log.length;
+    for (let i = 0; i < 25; i++) {
+      expect((await preview('no-such-project', gCookie)).status).toBe(404);
+      expect((await preview(Q, gCookie)).status).toBe(403);
+      expect((await preview(R, gCookie)).status).toBe(403);
+      expect((await preview(U, gCookie)).status).toBe(400);
+    }
+    expect((await pull(Q, undefined, gCookie)).status).toBe(403);
+    expect((await push(Q, { commitMessage: 'm' }, gCookie)).status).toBe(403);
+    expect((await pull(U, undefined, gCookie)).status).toBe(400);
+    expect((await push(U, { commitMessage: 'm' }, gCookie)).status).toBe(400);
+    expect(fake.log.slice(start)).toEqual([]);
+    for (let i = 0; i < 20; i++) {
+      expect((await preview(Mine, gCookie)).status).toBe(200);
+    }
+    expect((await preview(Mine, gCookie)).status).toBe(429);
+  });
 });

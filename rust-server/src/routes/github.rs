@@ -315,12 +315,12 @@ async fn pull(
     RawBody(raw): RawBody,
 ) -> Result<Json<Value>, AppError> {
     let s = authed(&state, &headers).await?;
-    github_sync_limit(&state, &s.user_id)?;
     require_project_access(&state, &s, &project_id, Permission::Write).await?;
     let row = project_row(&state, &project_id).await?;
     let Some((full, branch, _)) = linked(&row) else {
         return Err(AppError::json(StatusCode::BAD_REQUEST, "Project not linked to GitHub"));
     };
+    github_sync_limit(&state, &s.user_id)?;
     let token = user_token(&state, &s.user_id).await?.ok_or_else(not_connected)?;
     let expect = pull_expect(&raw)?;
     Ok(Json(run_pull(state, s.user_id, project_id, full, branch, token, expect).await?))
@@ -350,12 +350,12 @@ async fn pull_preview(
     Path(project_id): Path<String>,
 ) -> Result<Json<Value>, AppError> {
     let s = authed(&state, &headers).await?;
-    github_sync_limit(&state, &s.user_id)?;
     require_project_access(&state, &s, &project_id, Permission::Write).await?;
     let row = project_row(&state, &project_id).await?;
     let Some((full, branch, last_sync)) = linked(&row) else {
         return Err(AppError::json(StatusCode::BAD_REQUEST, "Project not linked to GitHub"));
     };
+    github_sync_limit(&state, &s.user_id)?;
     let token = user_token(&state, &s.user_id).await?.ok_or_else(not_connected)?;
     Ok(Json(run_pull_preview(state, project_id, full, branch, last_sync, token).await?))
 }
@@ -367,7 +367,6 @@ async fn push(
     JsonBody(body): JsonBody,
 ) -> Result<Json<Value>, AppError> {
     let s = authed(&state, &headers).await?;
-    github_sync_limit(&state, &s.user_id)?;
     require_project_access(&state, &s, &project_id, Permission::Write).await?;
     let message = push_message(&body)?;
     let new_branch = Some(js_trim(opt_str(&body, "newBranch")?.unwrap_or("")).to_string()).filter(|b| !b.is_empty());
@@ -376,6 +375,7 @@ async fn push(
     let Some((full, branch, last_sync)) = linked(&row) else {
         return Err(AppError::json(StatusCode::BAD_REQUEST, "Project not linked to GitHub"));
     };
+    github_sync_limit(&state, &s.user_id)?;
     if new_branch.as_deref().is_some_and(|nb| !valid_branch_name(nb)) {
         return Err(AppError::json(StatusCode::BAD_REQUEST, "Invalid branch name"));
     }
