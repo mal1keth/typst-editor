@@ -1,5 +1,7 @@
 // Zip export and import (D-312, D-313). Rust-only: Node v2 has neither route, so every row skips on Node (D-303).
+import { request as httpRequest, type ClientRequest } from "node:http";
 import { mkdirSync, readFileSync, existsSync, readdirSync } from "node:fs";
+import { randomBytes } from "node:crypto";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import * as Y from "yjs";
@@ -353,9 +355,13 @@ describe.skipIf(TARGET === "node")("zip export streams from a temp file (D-316)"
     const files: Record<string, Buffer | string> = { "main.typ": "= Two\n", "a/b.txt": "b" };
     for (let i = 0; i < 50; i++) files[`d/f${i}.txt`] = `x${i}`;
     const id = createProject(server, db, owner, files, { name: "Two at once" });
+    // Two different users: one user may run one export at a time (D-323.1).
+    const other = createUser(db, "Second exporter");
+    addCollaborator(db, id, other, "read");
+    const otherCookie = await authCookie(other);
     const [a, b] = await Promise.all([
       request(server, "GET", `/api/projects/${id}/zip`, { cookie }),
-      request(server, "GET", `/api/projects/${id}/zip`, { cookie }),
+      request(server, "GET", `/api/projects/${id}/zip`, { cookie: otherCookie }),
     ]);
     expect([a.status, b.status]).toEqual([200, 200]);
     expect([...readZip(a.body).keys()]).toEqual([...readZip(b.body).keys()]);
@@ -380,5 +386,89 @@ describe.skipIf(TARGET === "node")("imports run one at a time (D-318)", () => {
       expect(onDisk(id, "main.typ").toString()).toBe(`= Import ${i + 1}\n`);
       expect(onDisk(id, `d${i + 1}/f.txt`).toString()).toBe(`file ${i + 1}`);
     }
+  });
+});
+
+// Opens an export, reads the headers, then pauses the response and keeps the socket open.
+function stalledExport(id: string, c: string): Promise<{ status: number; req: ClientRequest }> {
+  return new Promise((resolve, reject) => {
+    const req = httpRequest(`${server.baseUrl}/api/projects/${id}/zip`, { headers: { cookie: c } }, (res) => {
+      res.pause();
+      resolve({ status: res.statusCode ?? 0, req });
+    });
+    req.on("error", () => undefined);
+    req.once("error", reject);
+    req.end();
+  });
+}
+
+describe.skipIf(TARGET === "node")("an export holds its slot until sent (D-323)", () => {
+  let bigId: string;
+  beforeAll(() => {
+    const files: Record<string, Buffer> = { "main.typ": Buffer.from("= Big\n") };
+    for (let i = 0; i < 6; i++) files[`blob${i}.bin`] = randomBytes(4 * MIB);
+    bigId = createProject(server, db, owner, files, { name: "Stalled export" });
+  }, 60_000);
+
+  it("refuses a second export by the same user while the first is unread, then admits one after it is gone", async () => {
+    const first = await stalledExport(bigId, cookie);
+    expect(first.status).toBe(200);
+    const second = await request(server, "GET", `/api/projects/${bigId}/zip`, { cookie });
+    expect(second.status).toBe(429);
+    expect(second.json()).toEqual({ error: "An export is already in progress." });
+    first.req.destroy();
+    let status = 0;
+    for (let i = 0; i < 40 && status !== 200; i++) {
+      status = (await request(server, "GET", `/api/projects/${bigId}/zip`, { cookie })).status;
+      if (status !== 200) await new Promise((r) => setTimeout(r, 250));
+    }
+    expect(status).toBe(200);
+  }, 60_000);
+
+  it("lets another user export while the first user's export is stalled", async () => {
+    const v = createUser(db, "Other exporter");
+    addCollaborator(db, bigId, v, "read");
+    const vCookie = await authCookie(v);
+    const first = await stalledExport(bigId, cookie);
+    try {
+      expect(first.status).toBe(200);
+      const res = await request(server, "GET", `/api/projects/${bigId}/zip`, { cookie: vCookie });
+      expect(res.status).toBe(200);
+    } finally {
+      first.req.destroy();
+    }
+  }, 60_000);
+});
+
+describe.skipIf(TARGET === "node")("import is budgeted and its name limited (D-323)", () => {
+  it("refuses a guest whose write budget is spent and leaves nothing", async () => {
+    const g = createGuest(db);
+    const gc = await authCookie(g);
+    const zeros = (n: number): Buffer =>
+      makeZip([
+        { name: "main.typ", data: "x" },
+        ...[0, 1, 2].map((i) => ({ name: `z${n}-${i}.bin`, data: Buffer.alloc(5 * MIB) })),
+      ]);
+    const first = await importZip(zeros(1), { cookie: gc });
+    expect(first.status).toBe(201);
+    const del = await request(server, "DELETE", `/api/projects/${first.json<{ id: string }>().id}`, { cookie: gc });
+    expect(del.status).toBeLessThan(300);
+    const rows = projectCount();
+    const dirs = dirCount();
+    const second = await importZip(zeros(2), { cookie: gc });
+    expect(second.status).toBe(429);
+    expect(second.json<{ code: string }>().code).toBe("write_budget");
+    expect(projectCount()).toBe(rows);
+    expect(dirCount()).toBe(dirs);
+  }, 60_000);
+
+  it("limits ?name= to 200 characters", async () => {
+    const zip = makeZip([{ name: "main.typ", data: "x" }]);
+    const rows = projectCount();
+    const long = await importZip(zip, { query: `?name=${"n".repeat(201)}` });
+    expect([long.status, long.json()]).toEqual([400, { error: "Name is too long" }]);
+    expect(projectCount()).toBe(rows);
+    const ok = await importZip(zip, { query: `?name=${"n".repeat(200)}` });
+    expect(ok.status).toBe(201);
   });
 });

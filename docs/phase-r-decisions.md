@@ -1554,3 +1554,16 @@ duplicate and delete without ever passing the 20 MiB cap.
 The write budget never charges put_file (HTTP autosaves), create_file or the WebSocket. At 64 KiB a request, a typist's
 HTTP saves would drain it in minutes. A parity row spends a guest's budget, then makes 200 small PUTs and a create, all of
 which succeed.
+
+## D-323: An export holds its slot until the body is sent; imports are charged
+From the security review of the Stage C pull request.
+- **Export.** The export slot was released before streaming, so exports that were never read kept their unlinked temp
+  files (up to 200 MiB each) for as long as the connection stayed open. Now a producer task feeds the body from the temp
+  file in 64 KiB chunks through a channel of 4. It ends when the client has read nothing for 60 s or has gone, and its
+  file, its export slot (2 in the process; acquiring one waits at most 30 s, then 503) and its per-user guard drop with
+  it. Each user runs one export at a time; a second answers 429.
+- **Import.** A small body could create a 100 MiB project. Imports now draw on the D-322 write budget: 64 KiB before
+  decompressing, the rest of the decompressed total before anything is written. Over budget answers the 429
+  `write_budget`. The import slot waits at most 30 s, then 503.
+- **Name.** `?name=` is limited to 200 characters (400 "Name is too long"). Main has no project-name limit; a later
+  project-name limit should align with this one.

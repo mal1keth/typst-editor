@@ -7,7 +7,8 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::{Cursor, Read, Seek, SeekFrom, Write};
-use std::time::SystemTime;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime};
 
 use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
@@ -18,6 +19,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use rusqlite::params;
 use serde_json::Value;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, DateTime as ZipTime, ZipArchive, ZipWriter};
 
@@ -33,6 +35,7 @@ use crate::routes::projects::{load_project, project_value};
 use crate::security::content_disposition::content_disposition;
 use crate::security::paths::{assert_safe_relative_path, resolve_project_path};
 use crate::security::same_origin::check_same_origin;
+use crate::security::write_budget::{refusal, WRITE_MIN_CHARGE};
 use crate::state::AppState;
 use crate::storage::{Storage, WRITE_TMP_DIR};
 
@@ -45,13 +48,83 @@ pub const IMPORT_MAX_FILE_BYTES: u64 = 25 * 1024 * 1024;
 /// Largest imported total (D-313; guests use GUEST_MAX_PROJECT_BYTES).
 pub const IMPORT_MAX_TOTAL_BYTES: u64 = 100 * 1024 * 1024;
 
-/// At most two exports build at once (D-316.2).
-static EXPORT_SLOTS: std::sync::LazyLock<tokio::sync::Semaphore> =
-    std::sync::LazyLock::new(|| tokio::sync::Semaphore::new(2));
+/// Longest wait for an export send before the body is abandoned (D-323.1).
+pub const EXPORT_STALL: Duration = Duration::from_secs(60);
+/// Longest wait for an export or import slot (D-323).
+const SLOT_WAIT: Duration = Duration::from_secs(30);
+
+/// At most two exports hold a slot at once, from the build until the body is sent or abandoned
+/// (D-316.2, D-323.1).
+static EXPORT_SLOTS: std::sync::LazyLock<Arc<Semaphore>> = std::sync::LazyLock::new(|| Arc::new(Semaphore::new(2)));
 
 /// At most one import decompresses at a time (D-318).
-static IMPORT_SLOTS: std::sync::LazyLock<tokio::sync::Semaphore> =
-    std::sync::LazyLock::new(|| tokio::sync::Semaphore::new(1));
+static IMPORT_SLOTS: std::sync::LazyLock<Arc<Semaphore>> = std::sync::LazyLock::new(|| Arc::new(Semaphore::new(1)));
+
+/// Users with an export in progress (D-323.1).
+static EXPORTING: std::sync::LazyLock<Mutex<HashSet<String>>> = std::sync::LazyLock::new(|| Mutex::new(HashSet::new()));
+
+/// Holds a user's single export place; removes it on drop.
+#[derive(Debug)]
+pub struct UserExportGuard {
+    set: &'static Mutex<HashSet<String>>,
+    user: String,
+}
+
+impl UserExportGuard {
+    fn acquire_in(set: &'static Mutex<HashSet<String>>, user: &str) -> Option<UserExportGuard> {
+        let mut g = set.lock().unwrap_or_else(|e| e.into_inner());
+        g.insert(user.to_owned()).then(|| UserExportGuard { set, user: user.to_owned() })
+    }
+
+    /// None when the user already has an export in progress.
+    pub fn acquire(user: &str) -> Option<UserExportGuard> {
+        Self::acquire_in(&EXPORTING, user)
+    }
+}
+
+impl Drop for UserExportGuard {
+    fn drop(&mut self) {
+        self.set.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.user);
+    }
+}
+
+async fn slot(sem: &Arc<Semaphore>, what: &str) -> Result<OwnedSemaphorePermit, AppError> {
+    match tokio::time::timeout(SLOT_WAIT, sem.clone().acquire_owned()).await {
+        Ok(Ok(p)) => Ok(p),
+        Ok(Err(e)) => Err(AppError::internal(e)),
+        Err(_) => Err(AppError::json(
+            StatusCode::SERVICE_UNAVAILABLE,
+            format!("Too many {what} in progress. Try again shortly."),
+        )),
+    }
+}
+
+/// Reads `file` in 64 KiB chunks into `tx` until the end. Each send waits at most `stall`; on a
+/// timeout or a dropped receiver it returns. `_hold` (the permit and the user guard) and the file
+/// drop when it returns.
+pub async fn produce_export<H>(
+    mut file: tokio::fs::File,
+    tx: tokio::sync::mpsc::Sender<std::io::Result<Bytes>>,
+    stall: Duration,
+    _hold: H,
+) {
+    use tokio::io::AsyncReadExt;
+    loop {
+        let mut buf = vec![0u8; 64 * 1024];
+        let item = match file.read(&mut buf).await {
+            Ok(0) => return,
+            Ok(n) => {
+                buf.truncate(n);
+                Ok(Bytes::from(buf))
+            }
+            Err(e) => Err(e),
+        };
+        let failed = item.is_err();
+        if !matches!(tokio::time::timeout(stall, tx.send(item)).await, Ok(Ok(()))) || failed {
+            return;
+        }
+    }
+}
 
 pub fn router() -> Router<AppState> {
     Router::new()
@@ -352,13 +425,16 @@ async fn export_zip(
 ) -> Result<Response, AppError> {
     let s = require_auth(&state, &headers).await?;
     require_project_access(&state, &s, &id, Permission::Read).await?;
-    let permit = EXPORT_SLOTS.acquire().await.map_err(AppError::internal)?;
+    let guard = UserExportGuard::acquire(&s.user_id)
+        .ok_or_else(|| AppError::json(StatusCode::TOO_MANY_REQUESTS, "An export is already in progress."))?;
+    let permit = slot(&EXPORT_SLOTS, "exports").await?;
     state.collab.flush_project(&id).await;
     let project = load_project(&state, &id).await?;
     let (st, i) = (state.storage.clone(), id.clone());
     let (file, size) = blocking(move || build_export_file(&st, &i)).await?;
-    drop(permit);
-    let stream = tokio_util::io::ReaderStream::new(tokio::fs::File::from_std(file));
+    let (tx, rx) = tokio::sync::mpsc::channel(4);
+    tokio::spawn(produce_export(tokio::fs::File::from_std(file), tx, EXPORT_STALL, (permit, guard)));
+    let stream = futures_util::stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|item| (item, rx)) });
     let mut res = Response::new(axum::body::Body::from_stream(stream));
     res.headers_mut().insert(header::CONTENT_LENGTH, HeaderValue::from(size));
     res.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("application/zip"));
@@ -388,14 +464,26 @@ async fn import_zip(
     if !zip_content_type(&headers) {
         return Err(AppError::json(StatusCode::UNSUPPORTED_MEDIA_TYPE, "Expected a zip archive"));
     }
+    let query_name = q.get("name").map(|n| js_trim(n)).filter(|n| !n.is_empty());
+    if query_name.is_some_and(|n| n.chars().count() > 200) {
+        return Err(bad("Name is too long"));
+    }
     if s.is_guest && guest_at_project_limit(&state.db, &s.user_id).await? {
         return Err(guest_limit_error());
     }
-    let permit = IMPORT_SLOTS.acquire().await.map_err(AppError::internal)?;
+    // The budget must hold the minimum charge before anything is decompressed (D-323.2). The
+    // minimum is charged now and counted against the decompressed total below.
+    state.write_budget.take(&s.user_id, s.is_guest, WRITE_MIN_CHARGE).map_err(refusal)?;
+    let permit = slot(&IMPORT_SLOTS, "imports").await?;
     let limits = ImportLimits::for_caller(s.is_guest);
     let archive = blocking(move || read_archive(&body, limits)).await?;
-    let name = match q.get("name").map(|n| js_trim(n)) {
-        Some(n) if !n.is_empty() => n.to_owned(),
+    let total: u64 = archive.files.iter().map(|(_, d)| d.len() as u64).sum();
+    state
+        .write_budget
+        .take(&s.user_id, s.is_guest, total.saturating_sub(WRITE_MIN_CHARGE))
+        .map_err(refusal)?;
+    let name = match query_name {
+        Some(n) => n.to_owned(),
         _ => archive.stripped.clone().unwrap_or_else(|| "Imported project".to_owned()),
     };
     let id = nanoid::nanoid!();
@@ -500,6 +588,70 @@ mod tests {
 
     fn read_err(entries: &[(&str, Option<&[u8]>)]) -> (u16, String) {
         err_msg(read_archive(&zip_of(entries), lim()).unwrap_err())
+    }
+
+    struct Flag(Arc<std::sync::atomic::AtomicBool>);
+    impl Drop for Flag {
+        fn drop(&mut self) {
+            self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    fn temp_file_of(len: usize) -> tokio::fs::File {
+        let mut f = tempfile::tempfile().unwrap();
+        f.write_all(&vec![7u8; len]).unwrap();
+        f.seek(SeekFrom::Start(0)).unwrap();
+        tokio::fs::File::from_std(f)
+    }
+
+    #[tokio::test]
+    async fn producer_ends_when_the_receiver_is_dropped() {
+        let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (tx, rx) = tokio::sync::mpsc::channel(4);
+        let task = tokio::spawn(produce_export(temp_file_of(2 * 1024 * 1024), tx, Duration::from_secs(30), Flag(dropped.clone())));
+        drop(rx);
+        tokio::time::timeout(Duration::from_secs(5), task).await.unwrap().unwrap();
+        assert!(dropped.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn producer_ends_after_the_stall_duration() {
+        let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        let task = tokio::spawn(produce_export(temp_file_of(2 * 1024 * 1024), tx, Duration::from_millis(100), Flag(dropped.clone())));
+        // Nothing is received: the channel fills (4 chunks), the next send stalls.
+        tokio::time::timeout(Duration::from_secs(5), task).await.unwrap().unwrap();
+        assert!(dropped.load(std::sync::atomic::Ordering::SeqCst));
+        let mut n = 0;
+        while rx.try_recv().is_ok() {
+            n += 1;
+        }
+        assert_eq!(n, 4);
+    }
+
+    #[tokio::test]
+    async fn producer_sends_a_fully_read_body_and_ends() {
+        let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let len = 200 * 1024 + 5;
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        let task = tokio::spawn(produce_export(temp_file_of(len), tx, Duration::from_millis(100), Flag(dropped.clone())));
+        let mut got = 0;
+        while let Some(chunk) = rx.recv().await {
+            got += chunk.unwrap().len();
+        }
+        task.await.unwrap();
+        assert_eq!(got, len);
+        assert!(dropped.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[test]
+    fn one_export_per_user() {
+        static SET: std::sync::LazyLock<Mutex<HashSet<String>>> = std::sync::LazyLock::new(|| Mutex::new(HashSet::new()));
+        let a = UserExportGuard::acquire_in(&SET, "u").unwrap();
+        assert!(UserExportGuard::acquire_in(&SET, "u").is_none());
+        assert!(UserExportGuard::acquire_in(&SET, "v").is_some());
+        drop(a);
+        assert!(UserExportGuard::acquire_in(&SET, "u").is_some());
     }
 
     #[test]
