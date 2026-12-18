@@ -180,7 +180,7 @@ async fn r3_scan_expires_by_name_and_keeps_future_files() {
     std::fs::write(&old_tmp, "partial").unwrap();
     let future_tmp = dir.join(format!(".main.typ.{}.typ.00000000000000dd.tmp", now + 40 * DAY_MS));
     std::fs::write(&future_tmp, "partial").unwrap();
-    assert_eq!(crate::ws::doc::scan_recovery(&data), 1);
+    assert_eq!(crate::ws::doc::scan_recovery(&data).len(), 1);
     assert!(future.exists(), "a file dated in the future was deleted");
     assert!(future_tmp.exists(), "a .tmp dated in the future was deleted");
     assert!(!old_by_name.exists(), "expiry ignored the name's timestamp");
@@ -201,7 +201,7 @@ async fn r3_scan_reports_orphan_sidecars() {
     std::fs::create_dir_all(&dir).unwrap();
     let sidecar = dir.join(format!("%h{}.{}.path", "ab".repeat(16), now_ms()));
     std::fs::write(&sidecar, "chapters/lost.typ").unwrap();
-    assert_eq!(crate::ws::doc::scan_recovery(&data), 0);
+    assert_eq!(crate::ws::doc::scan_recovery(&data).len(), 0);
     assert!(sidecar.exists());
     let lines = logs::with(project);
     assert!(
@@ -227,7 +227,7 @@ async fn r3_scan_does_not_follow_symlinks() {
     std::fs::write(&target_fresh, "fresh").unwrap();
     std::os::unix::fs::symlink(&outside, root.join(format!("{project}dir"))).unwrap();
     std::os::unix::fs::symlink(&target_old, root.join(project).join("other.typ.1000.typ")).unwrap();
-    assert_eq!(crate::ws::doc::scan_recovery(&data), 0);
+    assert_eq!(crate::ws::doc::scan_recovery(&data).len(), 0);
     assert!(target_old.exists(), "the scan followed a symlink and deleted its target");
     assert!(target_fresh.exists());
     let lines = logs::with(project);

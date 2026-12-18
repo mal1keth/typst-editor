@@ -307,6 +307,15 @@ parity items; they are listed so nobody looks for the Node side. Decisions: ws-p
 | IPv4-mapped IPv6 clients (`::ffff:a.b.c.d`) share the IPv4 address's rate-limit buckets (D-130.2, D-132) | keyed apart from the IPv4 address | `ratelimit` client key | **different** | Intentional: one client must not double its limits. `rate-limit-other.test.ts` asserts the shared bucket on Rust and separate buckets on Node. |
 | The sender of a refused frame that resets the document is closed 1013 "Update too costly to apply; document reset"; every other socket gets "Document reset; reconnect"; the web client counts only that reason and "Update too costly to apply; reconnect" as refusals of its own frame (D-133) | the sender gets "Document reset; reconnect" like every socket | `ws/frames.rs` refuse_costly, `apps/web` yjs-setup.ts | **different** | Intentional: the web client must not stop on another writer's reset. `attack.test.ts`, `validation.test.ts`, `apply-process.test.ts`, `budget.test.ts` expect the sender's reason per target; bystanders unchanged. |
 
+### 5b. Live-collaboration stages after the cut-over (D-200 on)
+
+Rust-only behaviour added after the cut-over. Rows with a Node counterpart are target-aware (each target's behaviour
+asserted); the rest are Rust-only rows. Decisions: `docs/phase-r-decisions.md` from D-200.
+
+| Item | Node | Rust | Status | Notes |
+|---|---|---|---|---|
+| A sync to an account writer lists the file's server recovery copies (`"recovery":[ms,...]`); `{"type":"recovery","op":"get"\|"discard","at":N}` returns or deletes one (D-202) | none: recovery files are Rust-only (D-085) | `ws/recovery.rs`, `ws/frames.rs`, `ws/protocol.rs` | **different** | `shutdown-recovery.test.ts` (Rust only). With no recovery copy the sync is byte-identical to Node's. |
+
 ## 6. Background jobs
 
 | Item | Node | Rust | Status | Notes |

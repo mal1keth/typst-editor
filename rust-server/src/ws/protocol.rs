@@ -18,6 +18,15 @@ pub enum ClientFrame {
     Awareness { json: String, len: usize },
     /// An awareness frame over the size limit: dropped, never parsed into a `Value` (D-078).
     AwarenessTooBig { len: usize },
+    /// D-202: `{type: "recovery", op: "get"|"discard", at}`.
+    Recovery { op: RecoveryOp, at: u64 },
+}
+
+/// D-202: what a `recovery` frame asks for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecoveryOp {
+    Get,
+    Discard,
 }
 
 /// One entry of a `presence` message (S5).
@@ -124,6 +133,19 @@ pub fn parse_client_frame(text: &str, max_awareness: usize) -> ClientFrame {
             }
             Err(_) => ClientFrame::Ignore,
         },
+        Loose::Str(t) if t == "recovery" => {
+            let op = match m.op {
+                Loose::Str(o) if o == "get" => RecoveryOp::Get,
+                Loose::Str(o) if o == "discard" => RecoveryOp::Discard,
+                _ => return ClientFrame::Ignore,
+            };
+            match m.at {
+                Loose::Num(n) if n >= 0.0 && n.fract() == 0.0 && n <= 9_007_199_254_740_992.0 => {
+                    ClientFrame::Recovery { op, at: n as u64 }
+                }
+                _ => ClientFrame::Ignore,
+            }
+        }
         _ => ClientFrame::Ignore,
     }
 }
@@ -149,6 +171,8 @@ struct Fields {
     base: Option<Bytes>,
     seq: Loose,
     ref_: Loose,
+    op: Loose,
+    at: Loose,
 }
 
 /// A value read only for its type: a number, a string, or anything else.
@@ -246,6 +270,8 @@ impl<'de> Visitor<'de> for TopV {
                 "base" => f.base = Some(a.next_value()?),
                 "seq" => f.seq = a.next_value()?,
                 "ref" => f.ref_ = a.next_value()?,
+                "op" => f.op = a.next_value()?,
+                "at" => f.at = a.next_value()?,
                 _ => {
                     a.next_value::<IgnoredAny>()?;
                 }
@@ -458,7 +484,14 @@ pub fn sync_msg(
 /// D-121.4 (H4): S1 split for a shared payload. The per-socket head holds every field but `data`,
 /// then `"data":`; the document's cached `bytes_json` follows (one shared `Arc<str>`), then
 /// `SYNC_TAIL`. Joined, it is the same JSON value as `sync_msg` (key order aside).
-pub fn sync_head(lineage: &str, disk_hash: Option<&str>, saved_seq: Option<f64>, missing: bool, read_only: bool) -> String {
+pub fn sync_head(
+    lineage: &str,
+    disk_hash: Option<&str>,
+    saved_seq: Option<f64>,
+    missing: bool,
+    read_only: bool,
+    recovery: &[u64],
+) -> String {
     let mut out = String::with_capacity(128);
     out.push_str(r#"{"type":"sync","lineage":"#);
     write_js_str(&mut out, lineage);
@@ -475,6 +508,17 @@ pub fn sync_head(lineage: &str, disk_hash: Option<&str>, saved_seq: Option<f64>,
     }
     if read_only {
         out.push_str(r#","readOnly":true"#);
+    }
+    if !recovery.is_empty() {
+        // D-202: the recovery files' timestamps, newest first.
+        out.push_str(r#","recovery":["#);
+        for (i, at) in recovery.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            let _ = write!(out, "{at}");
+        }
+        out.push(']');
     }
     out.push_str(r#","data":"#);
     out
@@ -650,13 +694,36 @@ mod tests {
         for (lineage, hash, seq, missing, read_only) in cases {
             let whole: serde_json::Value =
                 serde_json::from_str(&sync_msg(&data, lineage, hash, seq, missing, read_only)).unwrap();
-            let head = sync_head(lineage, hash, seq, missing, read_only);
+            let head = sync_head(lineage, hash, seq, missing, read_only, &[]);
             assert!(head.ends_with(r#""data":"#), "{head}");
             let joined = format!("{head}{data}{SYNC_TAIL}");
             let split: serde_json::Value = serde_json::from_str(&joined).unwrap();
             assert_eq!(split, whole, "{joined}");
             assert_eq!(joined.len(), sync_msg(&data, lineage, hash, seq, missing, read_only).len());
         }
+    }
+
+    #[test]
+    fn sync_head_pins_the_recovery_field() {
+        assert_eq!(sync_head("L", None, None, false, false, &[]), r#"{"type":"sync","lineage":"L","data":"#);
+        assert_eq!(
+            sync_head("L", Some("h"), Some(2.0), false, false, &[1700000000123, 5]),
+            r#"{"type":"sync","lineage":"L","diskHash":"h","savedSeq":2,"recovery":[1700000000123,5],"data":"#
+        );
+    }
+
+    #[test]
+    fn recovery_frames_parse() {
+        let p = |t: &str| parse_client_frame(t, usize::MAX);
+        assert_eq!(p(r#"{"type":"recovery","op":"get","at":1700000000123}"#), ClientFrame::Recovery { op: RecoveryOp::Get, at: 1700000000123 });
+        assert_eq!(p(r#"{"type":"recovery","op":"discard","at":0}"#), ClientFrame::Recovery { op: RecoveryOp::Discard, at: 0 });
+        assert_eq!(p(r#"{"type":"recovery","op":"delete","at":1}"#), ClientFrame::Ignore);
+        assert_eq!(p(r#"{"type":"recovery","op":1,"at":1}"#), ClientFrame::Ignore);
+        assert_eq!(p(r#"{"type":"recovery","op":"get"}"#), ClientFrame::Ignore);
+        assert_eq!(p(r#"{"type":"recovery","op":"get","at":1.5}"#), ClientFrame::Ignore);
+        assert_eq!(p(r#"{"type":"recovery","op":"get","at":-1}"#), ClientFrame::Ignore);
+        assert_eq!(p(r#"{"type":"recovery","op":"get","at":"5"}"#), ClientFrame::Ignore);
+        assert_eq!(p(r#"{"type":"recovery","op":"get","at":9007199254740994}"#), ClientFrame::Ignore);
     }
 
     #[test]

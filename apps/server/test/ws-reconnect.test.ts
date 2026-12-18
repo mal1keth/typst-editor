@@ -65,6 +65,7 @@ interface ClientCollab {
   destroy(): void;
 }
 interface ClientModule {
+  clearCollabNotices(): void;
   setupCollaboration(
     projectId: string,
     filePath: string,
@@ -445,6 +446,8 @@ beforeAll(async () => {
 
 afterEach(async () => {
   for (const c of clients.splice(0)) c.destroy();
+  // D-201: a stopped tab's notice keeps its text (and anyUnsavedChanges) until dismissed; rows must not share them.
+  client.clearCollabNotices();
   messageDelayMs = 0;
   holdNewSockets = false;
   holdAfterRestore = false;
@@ -1878,7 +1881,9 @@ describe("edits survive leaving a file", () => {
       await sleep(50);
       expect(replaced).toEqual([EXPECTED]);
       expect(remote).toEqual([EXPECTED]);
-      expect(connection).toEqual([false]);
+      // D-201 (rereview-2 Minor 7): the takeover connects at once; with the server down that attempt reports false too.
+      expect(connection.length).toBeGreaterThan(0);
+      expect(connection).not.toContain(true);
 
       const r2 = await startServer(r.port, FAST);
       await until(() => disk(projectId) === EXPECTED, "edits on disk", 20_000);
@@ -1947,7 +1952,8 @@ describe("edits survive leaving a file", () => {
 
       const during = fire();
       expect(during.preventDefault).toHaveBeenCalled();
-      expect(during.returnValue).toBe("");
+      // D-201 (rereview-2 Minor 6): browsers that need the legacy form want a non-empty returnValue.
+      expect(during.returnValue).toBe("Some edits are not saved yet.");
 
       await startServer(r.port, FAST);
       await until(() => disk(projectId) === EXPECTED, "edits on disk", 20_000);

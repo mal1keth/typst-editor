@@ -63,6 +63,10 @@ pub(crate) const PANIC_FRAME: &str = "{\"type\":\"__rf_panic__\"}";
 pub trait DocRegistry: Send + Sync + 'static {
     /// Remove the entry of `key` if it is still generation `gen` (PY:516-524).
     fn release(&self, key: &str, gen: u64);
+    /// D-202: the recovery-file index, if the registry has one.
+    fn recovery(&self) -> Option<Arc<super::recovery::RecoveryIndex>> {
+        None
+    }
     /// §3.5: whether the key's last reset is more than `reset_window` ago; if so, record now.
     fn claim_reset(&self, key: &str) -> bool;
     /// §3.4: when `key` was last compacted in this process, if it was.
@@ -186,6 +190,8 @@ struct Conn {
     /// Cancelled when the link that raised its permission is revoked: its frames still queued in
     /// the mailbox are dropped (D-088.3).
     revoke: tokio_util::sync::CancellationToken,
+    /// D-202: a recovery get/discard of this socket is running off the actor thread.
+    recovery_busy: bool,
 }
 
 /// Why the document is being unloaded.
@@ -417,6 +423,7 @@ impl Actor {
             DocCmd::GcTimer => self.on_gc_timer(),
             DocCmd::QuietTimer => self.on_quiet_timer(),
             DocCmd::PersistDone { job, result } => self.persist_done(job, result),
+            DocCmd::RecoveryDone { conn_id, text } => self.recovery_done(conn_id, text),
             DocCmd::Flush { held, reply } => self.flush(held, reply), // SWARM-PATCH(R3-B): D-095 payload
             DocCmd::LiveText { reply } => {
                 let _ = reply.send(self.dirty.then(|| self.current_text()));
@@ -486,6 +493,7 @@ impl Actor {
             closed: false,
             restores: VecDeque::new(),
             revoke: conn.revoke,
+            recovery_busy: false,
         });
         self.env.ledger.set_sockets(self.env.gen, self.conns.len());
         // D-078.1: the connect sync is charged to the identity and the process; it never
@@ -561,8 +569,19 @@ impl Actor {
         let c = &self.conns[i];
         let saved = self.lock_saved().get(&self.key, &c.seq_key);
         // D-121.4 (H4): only the head is this socket's; `data` is the document's shared cache.
-        let head = proto::sync_head(&self.lineage, self.disk_hash.as_deref(), saved, c.missing, c.read_only);
+        // D-202: only an account writer is told of recovery files.
+        let recovery = match self.env.registry.recovery() {
+            Some(r) if self.is_account_writer(i) => r.list(&self.env.project_id, &self.env.file_path),
+            _ => Vec::new(),
+        };
+        let head = proto::sync_head(&self.lineage, self.disk_hash.as_deref(), saved, c.missing, c.read_only, &recovery);
         self.send_sync_checked(i, head, data);
+    }
+
+    /// D-202: not read-only, and signed in by account (never a share link).
+    fn is_account_writer(&self, i: usize) -> bool {
+        let c = &self.conns[i];
+        !c.read_only && c.identity.starts_with("user:")
     }
 
     /// `send_checked` for the sync: the same 1013 rule; the socket's `queued` counts the head,
