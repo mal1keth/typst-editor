@@ -217,5 +217,5 @@ async fn rf05_shutdown_with_held_guard_leaves_a_recovery_file() {
     let files: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().collect();
     assert_eq!(files.len(), 1, "{files:?}");
     assert_eq!(std::fs::read_to_string(files[0].path()).unwrap(), "hello world");
-    assert_eq!(crate::ws::doc::scan_recovery(w.state.storage.data_dir()), 1);
+    assert_eq!(crate::ws::doc::scan_recovery(w.state.storage.data_dir()).len(), 1);
 }

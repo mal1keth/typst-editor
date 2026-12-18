@@ -98,12 +98,12 @@ async function dirtyUnderAHeldGuard(gcMs: string, name: string) {
     if (Date.now() - t0 > 10_000) throw new Error(`the pull never got past the ref: ${seen.join(", ")}`);
     await new Promise((r) => setTimeout(r, 50));
   }
-  return { server, projectId, writer, watcher };
+  return { server, projectId, writer, watcher, cookie };
 }
 
 describe.skipIf(TARGET !== "rust")("SIGTERM with the project guard held by a GitHub pull", () => {
   it("writes a recovery file, leaves the live file alone, and the next start logs it", async () => {
-    const { server, projectId, writer } = await dirtyUnderAHeldGuard("600000", "Rec1");
+    const { server, projectId, writer, cookie } = await dirtyUnderAHeldGuard("600000", "Rec1");
     const livePath = join(projectDir(server, projectId), "main.typ");
     const liveBefore = readFileSync(livePath);
     const exit = await server.stop("SIGTERM");
@@ -118,6 +118,27 @@ describe.skipIf(TARGET !== "rust")("SIGTERM with the project guard held by a Git
     const again = await startServer({ dataDir: server.dataDir, env: { YJS_SAVE_DEBOUNCE_MS: "600000" } });
     await new Promise((r) => setTimeout(r, 500));
     expect(again.output()).toMatch(/recovery file/);
+
+    // D-202: the owner is told in the sync, can fetch the text, and discards it.
+    const stamp = /\.(\d+)\.typ$/.exec(files[0]);
+    expect(stamp).not.toBeNull();
+    const at = Number(stamp![1]);
+    const owner = connect(again, projectId, "main.typ", { cookie });
+    conns.push(owner);
+    const sync = await owner.next("sync", { ms: 15_000 });
+    expect(sync.recovery).toEqual([at]);
+    owner.sendRaw(JSON.stringify({ type: "recovery", op: "get", at }));
+    const got = await owner.next("recovery", { ms: 5000 });
+    expect(got).toMatchObject({ type: "recovery", at, text: "= Hello\nunsaved line" });
+    const mark = owner.messages.length;
+    owner.sendRaw(JSON.stringify({ type: "recovery", op: "discard", at }));
+    const gone = await owner.next("recovery", { after: mark, ms: 5000 });
+    expect(gone).toMatchObject({ type: "recovery", at, gone: true });
+    expect(recoveryFiles(again)).toEqual([]);
+    expect(walk(join(again.dataDir, "recovery")).filter((f) => !f.endsWith("/"))).toEqual([]);
+    const second = connect(again, projectId, "main.typ", { cookie });
+    conns.push(second);
+    expect((await second.next("sync", { ms: 15_000 })).recovery).toBeUndefined();
     await again.stop("SIGTERM");
   }, 120_000);
 

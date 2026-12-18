@@ -287,13 +287,15 @@ atomic writes (D-108.4). The server empties it at every start-up, and neither Ru
 a project. Do not look in it for edits, and do not back it up; if it holds files after a crash they
 are the half-written copies, and the live files are intact.
 
-**How the owner learns one exists.** Only from the server log, today. The shutdown writes one WARN
+**How the owner learns one exists.** The editor shows the project's owner and its account collaborators
+a notice for a recovery file of the open file, with a download button and a discard button (discard
+deletes the file and its sidecar). Share links and read-only viewers see nothing. The operator can
+also read the server log. The shutdown writes one WARN
 line per file ("Yjs: shutdown could not take the guard of project … unsaved edits of "…" written to
 recovery file …"), and every start logs one WARN line per recovery file still there ("Yjs: recovery
 file for "…" in project … at … (… s old): unsaved edits from a shutdown") and per `.tmp` leftover
-("Yjs: incomplete recovery file … may hold the only copy of unsaved edits"). **There is no in-app
-notice yet**: nobody sees a recovery file unless the operator reads the log. After every restart,
-check it:
+("Yjs: incomplete recovery file … may hold the only copy of unsaved edits"). After every restart, check the
+log:
 
 ```sh
 docker compose logs app | grep -E 'recovery file'

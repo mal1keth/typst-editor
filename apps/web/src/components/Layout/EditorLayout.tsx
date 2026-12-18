@@ -1,4 +1,4 @@
-import { useEffect, useCallback, useRef, useState, useMemo, type ReactNode } from "react";
+import { useEffect, useCallback, useRef, useState, useMemo, useSyncExternalStore, type ReactNode } from "react";
 import { Panel, PanelGroup } from "react-resizable-panels";
 import { Link, useSearchParams } from "react-router";
 import { EditorPanel, type EditorHandle } from "@/components/Editor/EditorPanel";
@@ -13,6 +13,10 @@ import { ResizeHandle } from "@/components/Layout/ResizeHandle";
 import { iconButtonClasses } from "@/components/ui/Button";
 import { cx } from "@/components/ui/cx";
 import { Notice } from "@/components/ui/Notice";
+import { CollabNoticeView } from "@/components/Collab/CollabNoticeView";
+import { downloadText } from "@/components/Collab/download";
+import { setInlineFile } from "@/components/Collab/inlineFile";
+import { getCollabNotices, subscribeCollabNotices } from "@/lib/collaboration/yjs-setup";
 import { SegmentedControl } from "@/components/ui/SegmentedControl";
 import { useProjectStore } from "@/stores/projectStore";
 import { useAuthStore } from "@/stores/authStore";
@@ -283,6 +287,14 @@ export function EditorLayout({
       }
     }
   }, [saveFile, setActiveFileContent, readOnly, shareToken]);
+
+  const collabNotices = useSyncExternalStore(subscribeCollabNotices, getCollabNotices);
+
+  useEffect(() => {
+    if (!activeFilePath || templateSlug) return;
+    setInlineFile({ projectId, filePath: activeFilePath });
+    return () => setInlineFile(null);
+  }, [projectId, activeFilePath, templateSlug]);
 
   // Set up collaboration whenever a file is open. Share-link sessions
   // pass the token so the server can grant the link's permission; without
@@ -684,19 +696,8 @@ export function EditorLayout({
           <button
             type="button"
             onClick={() => {
-              const base = (activeFilePath ?? "file").split("/").pop() ?? "file";
-              const dot = base.lastIndexOf(".");
-              const stem = dot > 0 ? base.slice(0, dot) : base;
-              const ext = dot > 0 ? base.slice(dot) : "";
               unmergedTexts.forEach((text, i) => {
-                const url = URL.createObjectURL(new Blob([text], { type: "text/plain" }));
-                const a = document.createElement("a");
-                a.href = url;
-                a.download = `${stem}-yours${i === 0 ? "" : `-${i + 1}`}${ext}`;
-                document.body.appendChild(a);
-                a.click();
-                a.remove();
-                setTimeout(() => URL.revokeObjectURL(url), 0);
+                downloadText(activeFilePath ?? "file", text, i === 0 ? "yours" : `yours-${i + 1}`);
               });
             }}
             className="rounded-control font-medium text-accent underline underline-offset-2"
@@ -715,6 +716,17 @@ export function EditorLayout({
           </button>
         </Notice>
       )}
+      {collabNotices
+        .filter((n) => n.projectId === projectId && n.filePath === activeFilePath)
+        .map((n) => (
+          <CollabNoticeView
+            key={n.id}
+            notice={n}
+            inline
+            className={noticeBar}
+            onShowHistory={!readOnly && !shareToken ? handleShowFileHistory : undefined}
+          />
+        ))}
       {narrow && activeFilePath && !showHistory && (
         <div className="flex shrink-0 border-b border-hairline bg-ground px-3 py-2">
           <SegmentedControl

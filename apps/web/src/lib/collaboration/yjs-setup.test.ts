@@ -9,6 +9,16 @@ import {
   MAX_COST_REFUSALS,
   setupCollaboration,
   releaseCollaboration,
+  anyUnsavedChanges,
+  clearCollabNotices,
+  discardCollaborations,
+  dismissCollabNotice,
+  getCollabNotices,
+  markNoticeDownloaded,
+  requestRecoveryText,
+  UNLOAD_MESSAGE,
+  type CollabNotice,
+  type CollabNoticeKind,
   type CollabState,
 } from "./yjs-setup";
 
@@ -231,5 +241,279 @@ describe("cost refusals (D-120)", () => {
     const n = FakeWebSocket.instances.length;
     vi.advanceTimersByTime(120_000);
     expect(FakeWebSocket.instances.length).toBe(n);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Collaboration notices (D-201, D-202)
+
+function syncWith(ws: FakeWebSocket, extra: Record<string, unknown> = {}, lineage = "L1") {
+  ws.message({
+    type: "sync",
+    data: Array.from(Y.encodeStateAsUpdate(new Y.Doc())),
+    lineage,
+    savedSeq: 0,
+    diskHash: "h",
+    ...extra,
+  });
+}
+
+function edit(state: CollabState, text = "hi") {
+  applyLocalChange(state, ChangeSet.of({ from: 0, insert: text }, 0));
+}
+
+const ofKind = (kind: CollabNoticeKind): CollabNotice[] =>
+  getCollabNotices().filter((n) => n.kind === kind);
+
+describe("collaboration notices", () => {
+  const states: CollabState[] = [];
+  const track = (s: CollabState) => {
+    states.push(s);
+    return s;
+  };
+  beforeEach(() => {
+    // Earlier describes leave released collaborations draining.
+    discardCollaborations();
+    clearCollabNotices();
+    vi.useFakeTimers();
+    FakeWebSocket.instances = [];
+    vi.stubGlobal("WebSocket", FakeWebSocket);
+  });
+  afterEach(() => {
+    for (const s of states.splice(0)) s.destroy();
+    clearCollabNotices();
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  /** A synced tab that dropped, was edited offline and released (so detached and draining), then reconnected and synced. */
+  function startDetached() {
+    const { state } = start();
+    track(state);
+    connectAndSync().serverClose(1006, "");
+    edit(state);
+    releaseCollaboration(state);
+    vi.advanceTimersByTime(40_000);
+    const ws = connectAndSync();
+    return { state, ws };
+  }
+
+  it("1008 on an attached tab posts a stopped notice with the tab's text", () => {
+    const reason = "This page is out of date. Reload it to keep editing.";
+    const { state } = start();
+    track(state);
+    const ws = connectAndSync();
+    edit(state);
+    ws.serverClose(1008, reason);
+    expect(ofKind("stopped")).toHaveLength(1);
+    expect(ofKind("stopped")[0]).toMatchObject({
+      reason,
+      text: "hi",
+      projectId: "p1",
+      filePath: "main.typ",
+      shareToken: null,
+    });
+  });
+
+  it("1008 with no local edit has no text", () => {
+    const { state } = start();
+    track(state);
+    connectAndSync().serverClose(1008, "nope");
+    expect(ofKind("stopped")[0].text).toBeNull();
+  });
+
+  it("1008 on a detached tab posts the notice and the unload guard counts it until downloaded", () => {
+    const { ws } = startDetached();
+    ws.serverClose(1008, "out of date");
+    const [notice] = ofKind("stopped");
+    expect(notice.text).toBe("hi");
+    expect(anyUnsavedChanges()).toBe(true);
+    markNoticeDownloaded(notice.id);
+    expect(anyUnsavedChanges()).toBe(false);
+  });
+
+  it("restored over: detached posts a notice, attached calls the callback", () => {
+    const { ws } = startDetached();
+    ws.message({ type: "restored", replaced: true });
+    expect(ofKind("restoredOver")).toHaveLength(1);
+
+    clearCollabNotices();
+    const onRestoredOver = vi.fn();
+    const state = track(
+      setupCollaboration("p2", "a.typ", "", () => {}, () => {}, undefined, undefined, undefined,
+        undefined, onRestoredOver),
+    );
+    expect(state).toBeDefined();
+    const ws2 = connectAndSync();
+    ws2.message({ type: "restored", replaced: true });
+    expect(onRestoredOver).toHaveBeenCalledTimes(1);
+    expect(getCollabNotices()).toHaveLength(0);
+  });
+
+  it("a detached tab at the third cost refusal posts tooLargeToMerge with its text", () => {
+    const { state } = start();
+    track(state);
+    let ws = connectAndSync(false);
+    bigEdit(state);
+    vi.advanceTimersByTime(100);
+    ws.serverClose(1013, REASON);
+    releaseCollaboration(state);
+    for (let i = 1; i < MAX_COST_REFUSALS; i++) {
+      expect(ofKind("tooLargeToMerge")).toHaveLength(0);
+      vi.advanceTimersByTime(40_000);
+      ws = connectAndSync();
+      ws.serverClose(1013, REASON);
+    }
+    expect(ofKind("tooLargeToMerge")).toHaveLength(1);
+    expect(ofKind("tooLargeToMerge")[0].text).toBe("x".repeat(LARGE_LOCAL_SEND_BYTES));
+  });
+
+  it("1009 on a detached tab posts tooLarge with the reason and text", () => {
+    const { ws } = startDetached();
+    ws.serverClose(1009, "too big");
+    expect(ofKind("tooLarge")).toHaveLength(1);
+    expect(ofKind("tooLarge")[0]).toMatchObject({ reason: "too big", text: "hi" });
+  });
+
+  it("a read-only sync after unsent edits posts readOnly and sends no update frame", () => {
+    const { state } = start();
+    track(state);
+    const ws = connectAndSync();
+    edit(state);
+    syncWith(ws, { readOnly: true });
+    expect(ofKind("readOnly")).toHaveLength(1);
+    expect(ofKind("readOnly")[0].text).toBe("hi");
+    vi.advanceTimersByTime(100);
+    edit(state, "more");
+    vi.advanceTimersByTime(100);
+    expect(updateFrames(ws)).toHaveLength(0);
+  });
+
+  it("a read-only sync after a sent but unconfirmed edit posts readOnly and sends nothing more", () => {
+    const { state } = start();
+    track(state);
+    const ws = connectAndSync();
+    edit(state);
+    vi.advanceTimersByTime(100);
+    expect(updateFrames(ws)).toHaveLength(1);
+    syncWith(ws, { readOnly: true });
+    expect(ofKind("readOnly")[0].text).toBe("hi");
+    edit(state, "more");
+    vi.advanceTimersByTime(100);
+    expect(updateFrames(ws)).toHaveLength(1);
+  });
+
+  it("1011 posts one saveFailed notice, updated by a second, removed by saved", () => {
+    const { state } = start();
+    track(state);
+    connectAndSync().serverClose(1011, "disk full");
+    expect(ofKind("saveFailed")).toHaveLength(1);
+    expect(ofKind("saveFailed")[0].reason).toBe("disk full");
+    vi.advanceTimersByTime(40_000);
+    lastWs().open();
+    lastWs().serverClose(1011, "still full");
+    expect(ofKind("saveFailed")).toHaveLength(1);
+    expect(ofKind("saveFailed")[0].reason).toBe("still full");
+    vi.advanceTimersByTime(40_000);
+    const ws = connectAndSync();
+    expect(ofKind("saveFailed")).toHaveLength(1);
+    ws.message({ type: "saved", lineage: "L1", seq: 0, diskHash: "h2" });
+    expect(ofKind("saveFailed")).toHaveLength(0);
+  });
+
+  it("a detached tab posts pending on the second reconnecting close; reattaching removes it", () => {
+    const { state } = start();
+    track(state);
+    const ws = connectAndSync();
+    edit(state);
+    ws.bufferedAmount = 1;
+    releaseCollaboration(state);
+    ws.serverClose(1006, "");
+    expect(ofKind("pending")).toHaveLength(0);
+    vi.advanceTimersByTime(40_000);
+    lastWs().open();
+    lastWs().serverClose(1006, "");
+    expect(ofKind("pending")).toHaveLength(1);
+    const again = setupCollaboration("p1", "main.typ", "", () => {}, () => {});
+    expect(again).toBe(state);
+    expect(ofKind("pending")).toHaveLength(0);
+  });
+
+  it("reattaching connects at once and replays the last presence list", () => {
+    const { state } = start();
+    track(state);
+    const ws = connectAndSync();
+    edit(state);
+    ws.bufferedAmount = 1;
+    releaseCollaboration(state);
+    ws.serverClose(1006, "");
+    const n = FakeWebSocket.instances.length;
+    const onPresenceChange = vi.fn();
+    setupCollaboration("p1", "main.typ", "", () => {}, () => {}, onPresenceChange);
+    expect(FakeWebSocket.instances.length).toBe(n + 1);
+    const ws2 = lastWs();
+    ws2.open();
+    ws2.message({ type: "presence", users: [{ id: "u1" }] });
+    onPresenceChange.mockClear();
+    vi.advanceTimersByTime(1);
+    expect(onPresenceChange).toHaveBeenCalledWith([{ id: "u1" }]);
+  });
+
+  it("recovery notices are posted once per file time and kept dismissed", () => {
+    const { state } = start();
+    track(state);
+    const ws = connectAndSync();
+    syncWith(ws, { recovery: [111, 222] });
+    expect(ofKind("recovery").map((n) => n.recoveryAt)).toEqual([111, 222]);
+    dismissCollabNotice(ofKind("recovery")[0].id);
+    syncWith(ws, { recovery: [111, 222] });
+    expect(ofKind("recovery").map((n) => n.recoveryAt)).toEqual([222]);
+  });
+
+  it("recovery requests: reply, offline, busy", async () => {
+    const { state } = start();
+    track(state);
+    const ws = connectAndSync();
+    const get = requestRecoveryText("p1", "main.typ", null, 111);
+    const busy = await requestRecoveryText("p1", "main.typ", null, 222);
+    expect(busy).toEqual({ error: "busy" });
+    expect(ws.sent.map((m) => JSON.parse(m)).filter((m) => m.type === "recovery")).toEqual([
+      { type: "recovery", op: "get", at: 111 },
+    ]);
+    ws.message({ type: "recovery", at: 111, text: "x" });
+    await expect(get).resolves.toEqual({ text: "x" });
+    const gone = requestRecoveryText("p1", "main.typ", null, 5);
+    ws.message({ type: "recovery", at: 5, gone: true });
+    await expect(gone).resolves.toEqual({ gone: true });
+    const pending = requestRecoveryText("p1", "main.typ", null, 6);
+    ws.serverClose(1006, "");
+    await expect(pending).resolves.toEqual({ error: "offline" });
+    await expect(requestRecoveryText("p1", "main.typ", null, 7)).resolves.toEqual({
+      error: "offline",
+    });
+  });
+
+  it("the beforeunload guard flushes, prompts while unsaved, and goes away", () => {
+    const fire = () => {
+      const event = new window.Event("beforeunload", { cancelable: true });
+      window.dispatchEvent(event);
+      return event;
+    };
+    expect(fire().defaultPrevented).toBe(false);
+    const { state } = start();
+    track(state);
+    const ws = connectAndSync(false);
+    edit(state);
+    expect(updateFrames(ws)).toHaveLength(0);
+    ws.bufferedAmount = 1;
+    const event = fire();
+    expect(updateFrames(ws)).toHaveLength(1);
+    expect(event.defaultPrevented).toBe(true);
+    expect(UNLOAD_MESSAGE).toBe("Some edits are not saved yet.");
+    ws.serverClose(1008, "out of date");
+    state.destroy();
+    expect(fire().defaultPrevented).toBe(true);
+    clearCollabNotices();
+    expect(fire().defaultPrevented).toBe(false);
   });
 });

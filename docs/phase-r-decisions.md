@@ -1282,3 +1282,36 @@ default 64 MiB; env `YJS_HISTORY_QUEUE_MAX_BYTES`); when either bound is hit, a 
 coalesces with the last queued Restore (keeping the earliest "before" and the latest "after"); anything merged away is
 logged at WARN with the document and counts. (2) Share-link minting counts active links and inserts in one SQLite
 transaction (BEGIN IMMEDIATE), so concurrent mints cannot exceed 100.
+
+# Live collaboration after the cut-over (D-200 on)
+
+## D-200: How the collaboration stages are delivered
+The Rust live-collaboration stack (`rust-server/src/ws/**`, `apps/web/src/lib/collaboration/**` and the editor UI that
+shows collaboration state) moves forward in four stages, each one squash commit on top of `feat/rust-server`: A
+(notices in the client and the recovery-file notice), B (small WebSocket fixes), C (protocol v3: binary frames,
+incremental sends, state-vector sync) and D (the remaining WebSocket items, re-measured on v3). The Node server stays
+frozen; every intentional Node/Rust difference is target-aware in the parity suite and listed in
+`docs/phase-r-parity-inventory.md`.
+
+## D-201: The web client tells the user what happened to a collaboration
+A module-level notice store in the web client (`collaboration/notices.ts`, re-exported by `yjs-setup.ts`) records what
+the old code dropped silently: a tab released to the background whose offline restore replaced newer text; a tab
+stopped by 1008 (with the server's reason, so the next protocol bump tells old tabs to reload), by 1009, or by the third
+cost refusal (W-1's gap: a tab detached at that point is now offered its text); a writer whose share link became
+read-only while it had unsaved edits (its reconnect diff is no longer sent, which is what a downgraded writer was
+closed 1009 for); a failed save (1011, cleared by the next `saved`); a background tab still offline with unsaved edits;
+and a recovery file the server kept for this file (D-202). An attached tab keeps its existing callbacks; the store adds
+the rest. Notices of the open file show in the editor's notice bar, others in a stack naming the file. Notices holding
+the tab's text offer "Download your version" and keep the unload prompt up until downloaded or dismissed. The unload
+prompt is installed only while a collaboration lives or such a notice exists, flushes pending sends first and sets a
+non-empty `returnValue`. A reopened file reconnects at once and replays the last presence list. Logout asks first when
+anything is unsaved, and discards collaborations only after the logout request succeeds.
+
+## D-202: An in-app notice of a server recovery file (Rust only)
+The startup scan of `DATA_DIR/recovery/` builds an in-memory index (`ws/recovery.rs`). A sync to an account writer
+(owner or collaborator by account, never a share link or a reader) carries `"recovery":[<unix ms>, ...]` (newest first,
+at most 8) when the file has recovery copies; otherwise the sync is unchanged. The client frame
+`{"type":"recovery","op":"get"|"discard","at":N}` (account writers only, one in flight per socket) is answered with
+the copy's text (at most 4 MiB, else `"error":"tooLarge"`) or, for a discard, by deleting the copy and its sidecar
+(`"gone":true`). File IO runs off the document's thread; replies go through the send-buffer rule. Deleting a project
+drops its entries.

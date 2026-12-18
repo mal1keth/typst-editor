@@ -281,7 +281,7 @@ async fn rf03_startup_scan_logs_recovery_files() {
     let path = crate::ws::doc::write_recovery_file(&data, project, "a/b.typ", "text").unwrap();
     assert_eq!(std::fs::read_to_string(&path).unwrap(), "text");
     assert!(is_recovery_name(&path.file_name().unwrap().to_string_lossy(), "a%2Fb.typ"));
-    assert_eq!(crate::ws::doc::scan_recovery(&data), 1);
+    assert_eq!(crate::ws::doc::scan_recovery(&data).len(), 1);
     let lines = logs::with(project);
     assert!(
         lines.iter().any(|l| l.contains("WARN") && l.contains("\"a/b.typ\"") && l.contains(&*path.to_string_lossy())),

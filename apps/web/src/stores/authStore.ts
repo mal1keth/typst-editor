@@ -1,5 +1,5 @@
 import { create } from "zustand";
-import { discardCollaborations } from "@/lib/collaboration/yjs-setup";
+import { clearCollabNotices, discardCollaborations } from "@/lib/collaboration/yjs-setup";
 import { api, type User } from "@/lib/api";
 
 interface AuthState {
@@ -47,9 +47,11 @@ export const useAuthStore = create<AuthState>((set, get) => ({
   },
 
   logout: async () => {
-    // Nothing keeps a socket open as the signed-out user.
-    discardCollaborations();
+    // A failing request throws before anything is discarded; once it
+    // succeeds, nothing keeps a socket or a notice open as the old user.
     await api.auth.logout();
+    discardCollaborations();
+    clearCollabNotices();
     set({ user: null });
   },
 }));
