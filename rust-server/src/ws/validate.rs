@@ -15,7 +15,7 @@ use std::collections::{HashMap, VecDeque};
 
 use super::cost;
 use super::limits::Limits;
-use super::protocol::{MALFORMED, NON_TEXT, OTHER_TAB};
+use super::protocol::{CLAIMS_EVICTED, MALFORMED, NON_TEXT, OTHER_TAB, STRUCTURAL_LIMIT, TOO_MANY_CLIENTS};
 use super::scan::{reduce, scan_update_v1_capped, KnownDeletes, ScanError};
 
 /// D-124: the scan cap's floor (structs or ranges); its records stay under about 5 MB.
@@ -27,7 +27,13 @@ pub struct Owners {
     by_client: HashMap<u64, String>,
     /// Per session, its owned clients, oldest claim first.
     by_session: HashMap<String, VecDeque<u64>>,
+    /// D-205.2: clients evicted by the claim cap, with the session that held them (oldest first).
+    evicted: HashMap<u64, String>,
+    evicted_order: VecDeque<u64>,
 }
+
+/// D-205.2: how many evicted (client, session) pairs are remembered.
+const MAX_EVICTED: usize = 4_096;
 
 impl Owners {
     pub fn new() -> Owners {
@@ -37,6 +43,22 @@ impl Owners {
     /// The session that owns client `c`, if any.
     pub fn owner_of(&self, c: u64) -> Option<&str> {
         self.by_client.get(&c).map(String::as_str)
+    }
+
+    /// True when client `c` was evicted from session `sid` by the claim cap.
+    pub fn evicted_from(&self, c: u64, sid: &str) -> bool {
+        self.evicted.get(&c).is_some_and(|s| s == sid)
+    }
+
+    fn remember_evicted(&mut self, c: u64, sid: &str) {
+        if self.evicted.insert(c, sid.to_string()).is_none() {
+            self.evicted_order.push_back(c);
+        }
+        while self.evicted_order.len() > MAX_EVICTED {
+            if let Some(old) = self.evicted_order.pop_front() {
+                self.evicted.remove(&old);
+            }
+        }
     }
 
     /// Record `claims` for `sid`, keeping at most `cap` per session (the oldest evicted).
@@ -58,13 +80,18 @@ impl Owners {
             self.by_session.entry(sid.to_string()).or_default().push_back(c);
         }
         if let Some(q) = self.by_session.get_mut(sid) {
+            let mut gone = Vec::new();
             while q.len() > cap {
                 if let Some(c) = q.pop_front() {
                     self.by_client.remove(&c);
+                    gone.push(c);
                 }
             }
             if q.is_empty() {
                 self.by_session.remove(sid);
+            }
+            for c in gone {
+                self.remember_evicted(c, sid);
             }
         }
     }
@@ -132,6 +159,7 @@ fn admit_scanned(
     let scanned = match scanned {
         Ok(s) => s,
         Err(ScanError::Malformed) => return Verdict::Invalid(MALFORMED),
+        Err(ScanError::Limit) => return Verdict::Invalid(STRUCTURAL_LIMIT),
         Err(ScanError::NonText) => return Verdict::Invalid(NON_TEXT),
         Err(ScanError::TooLarge) => return Verdict::TooCostly,
     };
@@ -146,7 +174,7 @@ fn admit_scanned(
     }
     // 3. The client cap (VU:68-75), on the clients the reduced update adds structs under.
     if reduced.new_struct_clients.len() > l.max_new_struct_clients {
-        return Verdict::Invalid(MALFORMED);
+        return Verdict::Invalid(TOO_MANY_CLIENTS);
     }
     // 4. Ownership (VU:78-90): owned by the sender, or a claim of a client the document lacks.
     let mut claims = Vec::new();
@@ -154,7 +182,9 @@ fn admit_scanned(
         match owners.owner_of(c) {
             Some(o) if o != sid => return Verdict::Invalid(OTHER_TAB),
             Some(_) => {}
-            None if sv.contains_key(&c) => return Verdict::Invalid(OTHER_TAB),
+            None if sv.contains_key(&c) => {
+                return Verdict::Invalid(if owners.evicted_from(c, sid) { CLAIMS_EVICTED } else { OTHER_TAB });
+            }
             None => claims.push(c),
         }
     }
@@ -271,7 +301,7 @@ mod tests {
     fn refuses_a_gc_struct_whoever_owns_its_client() {
         let doc = server_doc("x");
         let gc = [1, 1, (200 & 127) | 128, 1, 5, 0, 10, 0];
-        assert_eq!(check(&doc, &gc, &owners()), Verdict::Invalid(MALFORMED));
+        assert_eq!(check(&doc, &gc, &owners()), Verdict::Invalid(STRUCTURAL_LIMIT));
     }
 
     #[test]
@@ -327,7 +357,7 @@ mod tests {
     fn refuses_5_clients() {
         let doc = server_doc("x");
         let u = clients(&[(10, 0), (11, 0), (12, 0), (13, 0), (14, 0)]);
-        assert_eq!(check(&doc, &u, &Owners::new()), Verdict::Invalid(MALFORMED));
+        assert_eq!(check(&doc, &u, &Owners::new()), Verdict::Invalid(TOO_MANY_CLIENTS));
     }
 
     #[test]
@@ -414,6 +444,20 @@ mod tests {
         o.commit_claims("me", &(400..408).collect::<Vec<_>>(), 8);
         assert_eq!(o.owner_of(300), None);
         t.insert(&mut tab.transact_mut(), 0, "z");
-        assert_eq!(check(&doc, &state(&tab), &o), Verdict::Invalid(OTHER_TAB));
+        assert_eq!(check(&doc, &state(&tab), &o), Verdict::Invalid(CLAIMS_EVICTED));
+        // Another session's evicted client is not this session's.
+        let other = admit(&doc.transact(), &state(&tab), &sv_of(&doc), &KnownDeletes::default(), &o, "else", &limits());
+        assert_eq!(other, Verdict::Invalid(OTHER_TAB));
+    }
+
+    #[test]
+    fn evicted_pairs_are_bounded() {
+        let mut o = Owners::new();
+        for i in 0..(MAX_EVICTED as u64 + 10) {
+            o.commit_claims("s", &[i], 0);
+        }
+        assert!(!o.evicted_from(0, "s"));
+        assert!(o.evicted_from(MAX_EVICTED as u64 + 9, "s"));
+        assert_eq!(o.evicted.len(), MAX_EVICTED);
     }
 }

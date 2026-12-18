@@ -9,12 +9,12 @@ export type CollabNoticeKind =
   | "pending"
   | "saveFailed"
   | "restoredOver"
+  | "coRestored"
   | "stopped"
   | "tooLarge"
   | "tooLargeToMerge"
   | "readOnly"
   | "recovery"
-  | "coRestored"
   | "httpStale";
 
 export interface CollabNotice {

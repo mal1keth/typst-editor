@@ -103,6 +103,7 @@ impl AppState {
             pool: Some(pool),
         });
         collab.load_recovery(recovered);
+        collab.load_tombstones(crate::ws::tombstones::Tombstones::load(storage.data_dir()));
         Ok(AppState {
             storage,
             thumbnails,

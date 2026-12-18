@@ -17,6 +17,7 @@ import {
   type Db,
 } from "../../src/db.js";
 import { startServer, stopAll, type TestServer } from "../../src/server.js";
+import { TARGET } from "../../src/target.js";
 import { restart } from "../../src/web-client.js";
 import { connect, docText, settle, syncDoc, textHash, until, updateFrame, type ConnectOptions, type WsConn } from "../../src/ws.js";
 
@@ -370,6 +371,29 @@ describe("S3: diskHash and saved (ws-review.test.ts)", () => {
       seq: 1,
     });
     expect(disk(keep, projectId, "new.typ")).toBe("new");
+  });
+
+  it("D-203: a writer's update with a seq is answered by `applied` before `saved` on Rust, never on Node", async () => {
+    const { projectId } = await owned(keep);
+    const raw = open(keep, projectId, { session: "tab-applied-01234" });
+    const sync = await raw.next("sync");
+    expect(sync.ackApplied).toBe(TARGET === "rust" ? true : undefined);
+    const doc = syncDoc(sync);
+    const before = Y.encodeStateVector(doc);
+    doc.getText("content").insert(0, "A");
+    const from = raw.messages.length;
+    raw.sendRaw(updateFrame(Y.encodeStateAsUpdate(doc, before), { seq: 5 }));
+    const saved = await raw.next("saved", { after: from, ms: 5000 });
+    expect(saved.seq).toBe(5);
+    const types = raw.messages.slice(from).map((m) => m.type);
+    if (TARGET === "rust") {
+      expect(types.indexOf("applied")).toBeGreaterThanOrEqual(0);
+      expect(types.indexOf("applied")).toBeLessThan(types.indexOf("saved"));
+      expect(raw.messages.slice(from).find((m) => m.type === "applied")?.seq).toBe(5);
+    } else {
+      expect(types).not.toContain("applied");
+    }
+    raw.terminate();
   });
 
   it("an acknowledgement at once (an update that changes nothing) carries the hash", async () => {

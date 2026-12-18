@@ -65,6 +65,9 @@ pub const SHUTTING_DOWN: &str = "Server shutting down";
 pub const FILE_DELETED: &str = "This file was deleted";
 pub const NON_TEXT: &str = "Update changes something other than the file's text";
 pub const OTHER_TAB: &str = "Update contains another tab's changes";
+pub const TOO_MANY_CLIENTS: &str = "Update adds changes from too many clients";
+pub const CLAIMS_EVICTED: &str = "This tab used too many client ids; reload the page";
+pub const STRUCTURAL_LIMIT: &str = "Update exceeds a structural limit";
 pub const SLOW_DOWN: &str = "Too many costly changes; slow down";
 pub const DOC_COMPACTED: &str = "Document compacted; reconnect";
 pub const SERVER_ERROR: &str = "Server error; reconnect";
@@ -494,6 +497,7 @@ pub fn sync_head(
     saved_seq: Option<f64>,
     missing: bool,
     read_only: bool,
+    ack_applied: bool,
     recovery: &[u64],
 ) -> String {
     let mut out = String::with_capacity(128);
@@ -512,6 +516,10 @@ pub fn sync_head(
     }
     if read_only {
         out.push_str(r#","readOnly":true"#);
+    }
+    if ack_applied {
+        // D-203: Rust only; the client may rely on `applied` frames on this socket.
+        out.push_str(r#","ackApplied":true"#);
     }
     if !recovery.is_empty() {
         // D-202: the recovery files' timestamps, newest first.
@@ -534,6 +542,19 @@ pub const SYNC_TAIL: &str = "}";
 /// S2: `{type: "update", data}`.
 pub fn update_msg(update: &[u8]) -> String {
     format!(r#"{{"type":"update","data":{}}}"#, bytes_json(update))
+}
+
+/// D-204: the relay of what a restore integrated: `{type: "update", data, restore: true, replaced}`.
+pub fn restore_update_msg(update: &[u8], replaced: bool) -> String {
+    format!(r#"{{"type":"update","data":{},"restore":true,"replaced":{replaced}}}"#, bytes_json(update))
+}
+
+/// D-203: `{type: "applied", seq}`: a writer's update with this seq was applied (or changed nothing).
+pub fn applied_msg(seq: f64) -> String {
+    let mut out = String::from(r#"{"type":"applied","seq":"#);
+    write_js_num(&mut out, seq);
+    out.push('}');
+    out
 }
 
 /// S3: `{type: "saved", lineage, diskHash?, seq?}`.
@@ -698,7 +719,7 @@ mod tests {
         for (lineage, hash, seq, missing, read_only) in cases {
             let whole: serde_json::Value =
                 serde_json::from_str(&sync_msg(&data, lineage, hash, seq, missing, read_only)).unwrap();
-            let head = sync_head(lineage, hash, seq, missing, read_only, &[]);
+            let head = sync_head(lineage, hash, seq, missing, read_only, false, &[]);
             assert!(head.ends_with(r#""data":"#), "{head}");
             let joined = format!("{head}{data}{SYNC_TAIL}");
             let split: serde_json::Value = serde_json::from_str(&joined).unwrap();
@@ -709,11 +730,20 @@ mod tests {
 
     #[test]
     fn sync_head_pins_the_recovery_field() {
-        assert_eq!(sync_head("L", None, None, false, false, &[]), r#"{"type":"sync","lineage":"L","data":"#);
+        assert_eq!(sync_head("L", None, None, false, false, false, &[]), r#"{"type":"sync","lineage":"L","data":"#);
         assert_eq!(
-            sync_head("L", Some("h"), Some(2.0), false, false, &[1700000000123, 5]),
+            sync_head("L", Some("h"), Some(2.0), false, false, false, &[1700000000123, 5]),
             r#"{"type":"sync","lineage":"L","diskHash":"h","savedSeq":2,"recovery":[1700000000123,5],"data":"#
         );
+        assert_eq!(
+            sync_head("L", Some("h"), Some(2.0), false, false, true, &[5]),
+            r#"{"type":"sync","lineage":"L","diskHash":"h","savedSeq":2,"ackApplied":true,"recovery":[5],"data":"#
+        );
+        assert_eq!(
+            sync_head("L", None, None, false, true, true, &[]),
+            r#"{"type":"sync","lineage":"L","readOnly":true,"ackApplied":true,"data":"#
+        );
+        assert_eq!(applied_msg(3.0), r#"{"type":"applied","seq":3}"#);
     }
 
     #[test]
@@ -739,6 +769,8 @@ mod tests {
         );
         assert_eq!(sync_msg("[]", "L", None, None, false, false), r#"{"type":"sync","data":[],"lineage":"L"}"#);
         assert_eq!(update_msg(&[0, 1, 127, 128, 255]), r#"{"type":"update","data":[0,1,127,128,255]}"#);
+        assert_eq!(restore_update_msg(&[0, 255], true), r#"{"type":"update","data":[0,255],"restore":true,"replaced":true}"#);
+        assert_eq!(restore_update_msg(&[], false), r#"{"type":"update","data":[],"restore":true,"replaced":false}"#);
         assert_eq!(saved_msg("L", Some(S), Some(1e21)), format!(r#"{{"type":"saved","lineage":"L","diskHash":{S_JSON},"seq":1e+21}}"#));
         assert_eq!(saved_msg("L", None, None), r#"{"type":"saved","lineage":"L"}"#);
         assert_eq!(restored_msg(true), r#"{"type":"restored","replaced":true}"#);

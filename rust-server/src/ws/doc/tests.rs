@@ -126,9 +126,9 @@ impl Sock {
                 Out::Close(c, r) => return Err((c, r)),
                 // SWARM-PATCH(R3-C1): C7's ack is `Out::Saved` now (D-096), a text on the wire.
                 // SWARM-PATCH(R6-S): the connect sync is `Out::Sync` (D-121.4), one text on the wire.
-                o @ (Out::Text(_) | Out::Saved(_) | Out::Sync { .. }) => {
+                o @ (Out::Text(_) | Out::Saved(_) | Out::Applied(_) | Out::Sync { .. }) => {
                     let t = match o {
-                        Out::Text(t) | Out::Saved(t) => t.to_string(),
+                        Out::Text(t) | Out::Saved(t) | Out::Applied(t) => t.to_string(),
                         Out::Sync { head, shared, tail } => format!("{head}{shared}{tail}"),
                         Out::Close(..) => unreachable!(),
                     };
@@ -239,6 +239,8 @@ async fn two_writers_converge() {
     assert_eq!(text(&da, &ta), "AHelloB");
     // A repeated full state relays nothing.
     send(&tx, &a, frame(&whole(&da), None, None, None));
+    // D-203: b's own `applied` (seq 1) is still queued; then nothing.
+    b.next_of("applied").await.unwrap();
     assert!(b.quiet(150).await.is_none());
     shutdown(&tx).await;
     assert_eq!(disk(&w).as_deref(), Some("AHelloB"));
@@ -693,6 +695,8 @@ async fn owner_lookup_failure_at_save_skips_and_stays_dirty() {
     until(|| !logs::with("psave").is_empty()).await;
     assert_eq!(logs::with("psave").len(), 1);
     assert_eq!(disk_at(&w, "psave", "main.typ").as_deref(), Some("Hello"));
+    // D-203: the update is acknowledged as applied, not saved.
+    assert_eq!(a.next_of("applied").await.unwrap()["seq"], 1);
     assert!(a.quiet(300).await.is_none(), "no close, no saved");
     assert_eq!(live_text(&tx).await.as_deref(), Some("yHello"));
 
@@ -1078,3 +1082,5 @@ async fn a_rewrite_of_a_dirty_document_writes_its_live_text() {
     assert_eq!(disk(&w).as_deref(), Some("UNSAVED Hello"));
 }
 mod r5_recovery;
+mod r6_saves;
+mod r7_restores;

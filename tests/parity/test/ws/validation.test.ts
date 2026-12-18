@@ -27,6 +27,9 @@ const TOO_COSTLY = "Update too costly to apply; reconnect";
 const SENDER_RESET = TARGET === "rust" ? "Update too costly to apply; document reset" : RESET;
 const MALFORMED = "Update could not be read";
 const NON_TEXT = "Update changes something other than the file's text";
+const STRUCTURAL_LIMIT = "Update exceeds a structural limit";
+const TOO_MANY_CLIENTS = "Update adds changes from too many clients";
+const CLAIMS_EVICTED = "This tab used too many client ids; reload the page";
 const OTHER_TAB = "Update contains another tab's changes";
 const SLOW_DOWN = "Too many costly changes; slow down";
 
@@ -126,24 +129,24 @@ async function refusedValid(w: World, frame: Uint8Array, reason: string): Promis
 describe.skipIf(TARGET !== "rust")("validation: 1008 with the reason (plan §3.1)", () => {
   const worldP = boot(BIG);
 
-  it("a frame that cannot be read: garbage, a truncated frame, bad delete ranges, GC and Skip structs, empty content", async () => {
+  it("a frame that cannot be read: garbage, a truncated frame, a zero-length delete range, empty content; limits are STRUCTURAL_LIMIT (D-205.2)", async () => {
     const w = await worldP;
     const good = claimFrame([41]);
     const gcOrSkip = (ref: number) =>
       v1([{ client: 42, clock: 0, n: 1, write: (b) => { b.u8(ref); b.uint(1); } }]);
-    const frames: [string, Uint8Array][] = [
-      ["garbage", new Uint8Array([255, 255, 255, 255, 255])],
-      ["truncated", good.slice(0, good.length - 2)],
-      ["a zero-length delete range", v1([], [{ client: 43, ranges: [[0, 0]] }])],
-      ["unsorted delete ranges", v1([], [{ client: 43, ranges: [[5, 1], [2, 1]] }])],
-      ["overlapping delete ranges", v1([], [{ client: 43, ranges: [[2, 3], [3, 1]] }])],
-      ["a clock past 2^31", v1([], [{ client: 43, ranges: [[2 ** 31 - 1, 5]] }])],
-      ["a GC struct", gcOrSkip(0)],
-      ["a Skip struct", gcOrSkip(10)],
-      ["empty content", v1([{ client: 44, clock: 0, n: 1, write: (b) => strItem(b, null, null, "") }])],
+    const frames: [string, Uint8Array, string][] = [
+      ["garbage", new Uint8Array([255, 255, 255, 255, 255]), MALFORMED],
+      ["truncated", good.slice(0, good.length - 2), MALFORMED],
+      ["a zero-length delete range", v1([], [{ client: 43, ranges: [[0, 0]] }]), MALFORMED],
+      ["unsorted delete ranges", v1([], [{ client: 43, ranges: [[5, 1], [2, 1]] }]), STRUCTURAL_LIMIT],
+      ["overlapping delete ranges", v1([], [{ client: 43, ranges: [[2, 3], [3, 1]] }]), STRUCTURAL_LIMIT],
+      ["a clock past 2^31", v1([], [{ client: 43, ranges: [[2 ** 31 - 1, 5]] }]), STRUCTURAL_LIMIT],
+      ["a GC struct", gcOrSkip(0), STRUCTURAL_LIMIT],
+      ["a Skip struct", gcOrSkip(10), STRUCTURAL_LIMIT],
+      ["empty content", v1([{ client: 44, clock: 0, n: 1, write: (b) => strItem(b, null, null, "") }]), MALFORMED],
     ];
-    for (const [label, frame] of frames) {
-      await refusedValid(w, frame, MALFORMED).catch((e) => {
+    for (const [label, frame, reason] of frames) {
+      await refusedValid(w, frame, reason).catch((e) => {
         throw new Error(`${label}: ${(e as Error).message}`);
       });
     }
@@ -173,7 +176,7 @@ describe.skipIf(TARGET !== "rust")("validation: 1008 with the reason (plan §3.1
 
   it("a frame with structs of more than 4 new clients is refused; 4 are accepted", async () => {
     const w = await worldP;
-    await refusedValid(w, claimFrame([61, 62, 63, 64, 65]), MALFORMED);
+    await refusedValid(w, claimFrame([61, 62, 63, 64, 65]), TOO_MANY_CLIENTS);
     const projectId = project(w);
     const { c } = await opened(w, projectId, "tab-four-0123456789");
     send(c, claimFrame([71, 72, 73, 74]), 1);
@@ -249,7 +252,7 @@ describe.skipIf(TARGET !== "rust")("ownership: client ids belong to the session 
     send(y, extend101, 1);
     expect(await y.closed).toEqual({ code: 1008, reason: OTHER_TAB });
     send(x, extend101, 12);
-    expect(await x.closed).toEqual({ code: 1008, reason: OTHER_TAB });
+    expect(await x.closed).toEqual({ code: 1008, reason: CLAIMS_EVICTED });
   }, 60_000);
 });
 

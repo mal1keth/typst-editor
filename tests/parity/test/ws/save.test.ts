@@ -505,6 +505,25 @@ describe("L3: a save or an open that the disk refuses", () => {
     await expectServerAnswers(fast);
   });
 
+  it.skipIf(TARGET === "node")(
+    "D-203: a failed save is retried by the server and lands on disk without another edit (Rust only)",
+    async () => {
+      const guest = createGuest(db);
+      const projectId = createProject(fast, db, guest);
+      const { conn, doc } = await openSynced(fast, projectId, "main.typ", { cookie: await authCookie(guest) });
+      const file = join(projectDir(fast, projectId), "main.typ");
+      const original = diskOf(fast, projectId) ?? "";
+      rmSync(file);
+      mkdirSync(file);
+      insert(conn, doc, 0, "x");
+      expect(await conn.closed).toEqual({ code: 1011, reason: SAVE_FAILED_REASON });
+      // The obstacle goes; the document is still dirty in the server, which writes it on its own.
+      rmSync(file, { recursive: true });
+      await waitForFile(fast, projectId, "x" + original);
+    },
+    40_000,
+  );
+
   it("a real user's x/y.typ with a file x created: the save closes the socket with 1011, and the log does not hold the text", async () => {
     const user = createUser(db);
     const projectId = createProject(fast, db, user);

@@ -91,7 +91,7 @@ async fn rf03_origin_clock_overflow_is_refused() {
     u.push(b'x');
     vu(&mut u, 0);
     send(&tx, &a, frame(&u, Some(2), None, None));
-    assert_eq!(a.next_of("never").await, Err((1008, proto::MALFORMED.to_owned())));
+    assert_eq!(a.next_of("never").await, Err((1008, proto::STRUCTURAL_LIMIT.to_owned())));
     assert_eq!(live_text(&tx).await.as_deref(), Some("ZHello"));
     let mut b = attach(&tx, 2, Some("u"), Permission::Write).await;
     let sb = b.next_of("sync").await.unwrap();
@@ -193,6 +193,8 @@ async fn rf03_relief_keeps_a_document_with_a_socket() {
     ledger.set(999, 20_000_000);
     ledger.set_sockets(999, 1);
     tx.send(DocCmd::QuietTimer).unwrap();
+    // SWARM-PATCH(B1): D-203's `applied` for seq 1 is queued before the quiet period.
+    a.next_of("applied").await.unwrap();
     assert!(a.quiet(300).await.is_none());
     assert!(!released(&w, 9004));
     assert_eq!(live_text(&tx).await.as_deref(), Some("KHello"));

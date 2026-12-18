@@ -4,6 +4,7 @@
 use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
+use std::time::{Duration, Instant};
 
 use futures_util::FutureExt;
 use tokio::sync::{oneshot, OwnedMutexGuard};
@@ -174,7 +175,13 @@ impl Actor {
             // Skipped; stays dirty, so the next save (a later edit, or the GC) tries again.
             PersistResult::CapCheckFailed => {}
             // Stays dirty, so the GC's final save tries once more (ys:460-472).
-            PersistResult::WriteFailed { .. } => self.close_all(CLOSE_INTERNAL, proto::SAVE_FAILED),
+            PersistResult::WriteFailed { .. } => {
+                self.close_all(CLOSE_INTERNAL, proto::SAVE_FAILED);
+                // D-203: the save timer fires again after a growing delay.
+                self.save_failures = self.save_failures.saturating_add(1);
+                let at = Instant::now() + Duration::from_millis(retry_delay_ms(self.save_failures));
+                self.arm_save_at(at);
+            }
         }
         for (_, w) in f.waiters {
             let _ = w.send(());
@@ -182,9 +189,18 @@ impl Actor {
         self.next_persist();
     }
 
+    /// D-203: the `applied`-less no-op arm: a writer's frame changed nothing while the document
+    /// is dirty with no save armed and none in flight: arm the save timer as a change would.
+    pub(super) fn arm_for_noop(&mut self) {
+        if self.dirty && self.save_due.is_none() && self.inflight.is_none() {
+            self.schedule_save();
+        }
+    }
+
     /// L3's success path (ys:474-517): diskHash, acks, `saved` to every socket, history.
     fn written(&mut self, f: &InFlight) {
         self.disk_hash = Some(persist::text_hash(&f.text));
+        self.save_failures = 0;
         // The current seqs if nothing changed since the snapshot: they describe the text written.
         let acked = if self.version == f.version { self.applied_seqs.clone() } else { f.seqs.clone() };
         {
@@ -616,5 +632,27 @@ pub(super) mod tests_hook {
             drop(armed);
             panic!("injected failure after the write");
         }
+    }
+}
+
+/// D-203: the wait before the retry after the `n`th consecutive failed save: `min(60 s, 2 s * 2^(n-1))`.
+pub(super) fn retry_delay_ms(n: u32) -> u64 {
+    let shift = n.saturating_sub(1).min(16);
+    (2_000u64 << shift).min(60_000)
+}
+
+#[cfg(test)]
+mod retry_tests {
+    use super::retry_delay_ms;
+
+    #[test]
+    fn retry_delay_grows_and_caps() {
+        assert_eq!(retry_delay_ms(1), 2_000);
+        assert_eq!(retry_delay_ms(2), 4_000);
+        assert_eq!(retry_delay_ms(5), 32_000);
+        assert_eq!(retry_delay_ms(6), 60_000);
+        assert_eq!(retry_delay_ms(30), 60_000);
+        assert_eq!(retry_delay_ms(u32::MAX), 60_000);
+        assert_eq!(retry_delay_ms(0), 2_000);
     }
 }

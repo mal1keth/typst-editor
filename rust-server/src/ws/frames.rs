@@ -464,7 +464,8 @@ impl Actor {
         let replaced = before != after && !before.is_empty() && ref_.is_none_or(|r| text_hash(&before) != r);
         if before != after {
             let user = self.conns[i].user.as_ref().map(|u| u.user_id.clone());
-            self.record_restore(&before, &after, user, replaced);
+            let seq_key = self.conns[i].seq_key.clone();
+            self.record_restore(&before, &after, user, replaced, &seq_key);
         } else if let Some(u) = self.conns[i].user.clone() {
             // I7: an edit that lands while a save is in flight keeps its editor past that write.
             if let Some(f) = self.inflight.as_mut() {
@@ -476,21 +477,31 @@ impl Actor {
                 self.recent_editors.push(u);
             }
         }
+        if integrated.is_none() {
+            // D-203: a writer's frame that changed nothing still arms a save a dirty document lacks.
+            self.arm_for_noop();
+        }
         if let Some(n) = seq {
             let key = self.conns[i].seq_key.clone();
+            // D-203: a no-op update on a clean document leaves no entry; an existing one is raised.
+            let keep = integrated.is_some() || self.dirty || self.disk_behind || self.inflight.is_some();
             match self.applied_seqs.iter_mut().find(|(k, _)| *k == key) {
                 Some((_, v)) => *v = v.max(n),
-                None => self.applied_seqs.push((key.clone(), 0f64.max(n))),
+                None if keep => self.applied_seqs.push((key.clone(), 0f64.max(n))),
+                None => {}
             }
             // C7: nothing changed, nothing held back, the disk has the text, no save in flight.
             if !self.dirty && !self.disk_behind && self.inflight.is_none() {
                 self.lock_saved().record(&self.key, &key, n);
                 let msg = proto::saved_msg(&self.lineage, self.disk_hash.as_deref(), Some(n));
                 self.send_ack(i, Arc::from(msg));
+            } else {
+                self.send_applied(i, Arc::from(proto::applied_msg(n)));
             }
         }
         if let Some(u) = integrated {
-            self.broadcast(i, &Arc::from(proto::update_msg(&u)));
+            let msg = if restore { proto::restore_update_msg(&u, replaced) } else { proto::update_msg(&u) };
+            self.broadcast(i, &Arc::from(msg));
         }
         if restore {
             self.send(i, &Arc::from(proto::restored_msg(replaced)));
@@ -498,7 +509,7 @@ impl Actor {
     }
 
     /// `recordRestore` (ys:534-574): the unsaved part by the first editor, then the restore.
-    fn record_restore(&mut self, before: &str, after: &str, user: Option<String>, replaced: bool) {
+    fn record_restore(&mut self, before: &str, after: &str, user: Option<String>, replaced: bool, seq_key: &str) {
         let previous = std::mem::replace(&mut self.previous_content, after.to_owned());
         self.epoch += 1;
         let first = self.recent_editors.first().map(|u| u.user_id.clone());
@@ -506,7 +517,9 @@ impl Actor {
         let unsaved = (previous != before).then(|| self.edit(first, &previous, before, None, false));
         let summary = replaced.then_some(RESTORE_SUMMARY);
         let restore = self.edit(user, before, after, summary, replaced);
-        self.history.restore(unsaved, restore);
+        // D-204: a session's replacing restores within the window share one History group.
+        let group = if replaced { self.env.registry.restore_group(&self.key, seq_key) } else { None };
+        self.history.restore(unsaved, restore, group);
     }
 
     /// §3.5 with D-074's cost strikes: the document is reset (at most once per `reset_window`
@@ -544,6 +557,15 @@ impl Actor {
     /// `sync_buffer_bytes` queued is closed 1013 instead. Sent as `Out::Saved`, which the writer
     /// coalesces: at most one waits, the latest seq.
     pub(super) fn send_ack(&mut self, i: usize, msg: Arc<str>) {
+        self.send_coalesced(i, Out::Saved(msg));
+    }
+
+    /// D-203: the `applied` ack, as `send_ack` (its own coalescing slot in the writer).
+    pub(super) fn send_applied(&mut self, i: usize, msg: Arc<str>) {
+        self.send_coalesced(i, Out::Applied(msg));
+    }
+
+    fn send_coalesced(&mut self, i: usize, out: Out) {
         let c = &self.conns[i];
         if c.closed {
             return;
@@ -551,9 +573,12 @@ impl Actor {
         if c.queued.load(Ordering::SeqCst) as u64 > self.env.limits.sync_buffer_bytes {
             return self.close(i, CLOSE_TRY_AGAIN, proto::SEND_BUFFER_FULL);
         }
-        let n = msg.len();
+        let n = match &out {
+            Out::Saved(m) | Out::Applied(m) => m.len(),
+            _ => 0,
+        };
         c.queued.fetch_add(n, Ordering::SeqCst);
-        if c.out.send(Out::Saved(msg)).is_err() {
+        if c.out.send(out).is_err() {
             c.queued.fetch_sub(n, Ordering::SeqCst);
         }
     }

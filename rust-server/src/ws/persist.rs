@@ -12,7 +12,7 @@ use tokio::sync::Notify;
 use super::budget::Budgets;
 use crate::db::Db;
 use crate::guests::guest_write_limit_error;
-use crate::history::{record_edit, RecordEdit};
+use crate::history::{record_edit, record_edit_in_group, RecordEdit};
 use crate::locks::ProjectLocks;
 use crate::storage::Storage;
 use crate::thumbnails::Thumbnails;
@@ -173,7 +173,7 @@ pub async fn owner_is_guest_or_unknown(db: &Db, project_id: &str) -> bool {
 
 enum HistoryJob {
     Save(RecordEdit),
-    Restore(Option<RecordEdit>, RecordEdit),
+    Restore(Option<RecordEdit>, RecordEdit, Option<String>),
 }
 
 /// D-108.2: at most this many jobs wait per document; a full queue merges new saves. The default of
@@ -284,17 +284,31 @@ fn edit_bytes(e: &RecordEdit) -> usize {
 fn job_bytes(j: &HistoryJob) -> usize {
     match j {
         HistoryJob::Save(e) => edit_bytes(e),
-        HistoryJob::Restore(u, r) => u.as_ref().map_or(0, edit_bytes) + edit_bytes(r),
+        HistoryJob::Restore(u, r, _) => u.as_ref().map_or(0, edit_bytes) + edit_bytes(r),
     }
 }
 
 /// One `record_edit` on a blocking thread, so a large diff never holds a runtime worker. Its
 /// time goes to the process bucket (D-108.2).
 async fn record(db: &Db, handle: &Handle, budgets: &Budgets, edit: RecordEdit, what: &str) {
+    record_grouped(db, handle, budgets, edit, None, what).await
+}
+
+/// D-204: `record`, into the given History group when there is one.
+async fn record_in_group(db: &Db, handle: &Handle, budgets: &Budgets, edit: RecordEdit, group: String, what: &str) {
+    record_grouped(db, handle, budgets, edit, Some(group), what).await
+}
+
+async fn record_grouped(db: &Db, handle: &Handle, budgets: &Budgets, edit: RecordEdit, group: Option<String>, what: &str) {
     let (db, h) = (db.clone(), handle.clone());
     let project = edit.project_id.clone();
     let started = Instant::now();
-    let res = tokio::task::spawn_blocking(move || h.block_on(record_edit(&db, edit))).await;
+    let res = tokio::task::spawn_blocking(move || h.block_on(async move {
+            match group {
+                Some(g) => record_edit_in_group(&db, edit, g).await,
+                None => record_edit(&db, edit).await,
+            }
+        })).await;
     budgets.charge_rebuild(None, started.elapsed().as_secs_f64() * 1000.0);
     match res {
         Ok(Ok(())) => {}
@@ -368,12 +382,15 @@ impl HistoryQueue {
                 let _held = Held(sh.process_total.clone(), job_bytes(&job));
                 match job {
                     HistoryJob::Save(e) => record(&db, &h, &budgets, e, "edit").await,
-                    HistoryJob::Restore(unsaved, restore) => {
+                    HistoryJob::Restore(unsaved, restore, group) => {
                         // One after the other, so the entries are stored in this order.
                         if let Some(u) = unsaved {
                             record(&db, &h, &budgets, u, "edit").await;
                         }
-                        record(&db, &h, &budgets, restore, "restore").await;
+                        match group {
+                            Some(g) => record_in_group(&db, &h, &budgets, restore, g, "restore").await,
+                            None => record(&db, &h, &budgets, restore, "restore").await,
+                        }
                     }
                 }
             }
@@ -387,7 +404,7 @@ impl HistoryQueue {
     /// kind to merge into it is queued, so the queue passes a bound by at most one job.
     fn push(&self, job: HistoryJob) {
         let doc = match &job {
-            HistoryJob::Save(e) | HistoryJob::Restore(_, e) => {
+            HistoryJob::Save(e) | HistoryJob::Restore(_, e, _) => {
                 format!("{}:{}", e.project_id, e.files.first().map_or("", |f| f.path.as_str()))
             }
         };
@@ -410,7 +427,9 @@ impl HistoryQueue {
                     let before = job_bytes(&jobs[i]);
                     match (&mut jobs[i], job) {
                         (HistoryJob::Save(first), HistoryJob::Save(later)) => merge_saves(first, later),
-                        (HistoryJob::Restore(fu, fr), HistoryJob::Restore(lu, lr)) => {
+                        (HistoryJob::Restore(fu, fr, fg), HistoryJob::Restore(lu, lr, lg)) => {
+                            // D-204: the coalesced job keeps the later job's group.
+                            *fg = lg;
                             match (fu.as_mut(), lu) {
                                 (Some(a), Some(b)) => merge_saves(a, b),
                                 (None, Some(b)) => *fu = Some(b),
@@ -455,8 +474,8 @@ impl HistoryQueue {
     }
 
     /// Queue a restore: the unsaved part by the first editor (if any), then the restore.
-    pub fn restore(&self, unsaved: Option<RecordEdit>, restore: RecordEdit) {
-        self.push(HistoryJob::Restore(unsaved, restore));
+    pub fn restore(&self, unsaved: Option<RecordEdit>, restore: RecordEdit, group: Option<String>) {
+        self.push(HistoryJob::Restore(unsaved, restore, group));
     }
 }
 
@@ -614,7 +633,7 @@ mod tests {
         let (_d, st) = setup("github");
         let q = HistoryQueue::new(st.db.clone(), Handle::current(), Budgets::default());
         q.save(change("one\n", "two\n"));
-        q.restore(Some(change("two\n", "three\n")), change("three\n", "four\n"));
+        q.restore(Some(change("two\n", "three\n")), change("three\n", "four\n"), None);
         q.save(change("four\n", "five\n"));
         let mut diffs = Vec::new();
         for _ in 0..200 {
@@ -701,11 +720,11 @@ mod tests {
         for i in 0..HISTORY_QUEUE_MAX {
             q.save(change(&format!("t{i}\n"), &format!("t{}\n", i + 1)));
         }
-        q.restore(None, change("x\n", "y\n"));
+        q.restore(None, change("x\n", "y\n"), None);
         q.save(change("y\n", "z\n"));
         let jobs = q.shared.jobs.lock().unwrap();
         assert_eq!(jobs.len(), HISTORY_QUEUE_MAX + 1);
-        assert!(matches!(jobs[HISTORY_QUEUE_MAX], HistoryJob::Restore(None, _)));
+        assert!(matches!(jobs[HISTORY_QUEUE_MAX], HistoryJob::Restore(None, _, _)));
         match &jobs[HISTORY_QUEUE_MAX - 1] {
             HistoryJob::Save(e) => assert_eq!(e.files[0].new_content.as_deref(), Some("z\n")),
             HistoryJob::Restore(..) => panic!(),
@@ -753,7 +772,7 @@ mod tests {
         assert_eq!(total.load(Ordering::SeqCst), 16);
         assert_eq!(queued_saves(&q1)[0].files[0].new_content.as_deref(), Some("cccc"));
         // A restore has no restore to merge into: dropped, and the total is unchanged.
-        q2.restore(None, change("aaaa", "bbbb"));
+        q2.restore(None, change("aaaa", "bbbb"), None);
         assert_eq!(q2.shared.jobs.lock().unwrap().len(), 1);
         assert_eq!(total.load(Ordering::SeqCst), 16);
         // After the first queue is dropped and drains, its bytes are back.

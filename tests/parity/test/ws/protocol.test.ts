@@ -948,3 +948,46 @@ describe("flushProjectDocs", () => {
     expect(await disk(r, other)).toBe(INITIAL);
   });
 });
+
+// ── D-204: marked restore relays; one History group per session's restores ──
+
+describe("a restore's relay to the other sockets", () => {
+  it("is the plain update on Node and carries restore and replaced on Rust", async () => {
+    const r = await start(SLOW);
+    const projectId = project(r);
+    const a = openRaw(r, projectId, { session: "tab-a-012345678" });
+    const b = openRaw(r, projectId, { session: "tab-b-012345678" });
+    const [aSync] = await Promise.all([nth(a, "sync"), nth(b, "sync")]);
+    a.send(restore(aSync, "Hello world!", { seq: 1 }));
+    const relayed = await nth(b, "update");
+    const { data, ...marks } = relayed;
+    expect(Array.isArray(data)).toBe(true);
+    expect(marks).toEqual(
+      TARGET === "node" ? { type: "update" } : { type: "update", restore: true, replaced: true },
+    );
+  });
+});
+
+describe.skipIf(TARGET === "node")("restore History groups (Rust only; D-204)", () => {
+  it("two replacing restores from one session land in one History group", async () => {
+    const r = await start(SLOW);
+    const projectId = project(r);
+    const session = "tab-back-012345";
+    // The first restore (no ref: it replaces text its tab had not seen), then the session reconnects.
+    const first = openRaw(r, projectId, { session });
+    first.send(restore(await nth(first, "sync"), "One", { seq: 1 }));
+    expect((await nth(first, "restored")).replaced).toBe(true);
+    await until(() => historyOf(r, projectId).length === 1, "the first restore");
+    first.terminate();
+
+    const second = openRaw(r, projectId, { session });
+    second.send(restore(await nth(second, "sync"), "Two", { seq: 1 }));
+    expect((await nth(second, "restored")).replaced).toBe(true);
+    await until(() => historyOf(r, projectId).length === 2, "the second restore");
+
+    const [one, two] = historyOf(r, projectId);
+    expect(one.summary).toBe(RESTORE_SUMMARY);
+    expect(two.summary).toBe(RESTORE_SUMMARY);
+    expect(two.groupId).toBe(one.groupId);
+  });
+});
