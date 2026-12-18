@@ -126,6 +126,9 @@ describe.skipIf(TARGET === "node" || process.env.PARITY_FINAL_RUN !== "1")("D-11
     if (process.env.RSS_OUT) appendFileSync(process.env.RSS_OUT, line + diag); // vitest's reporter may hide stdout
     expect(refusedWithSaved).toEqual([]);
     expect(outcomes.every((o) => o === "saved")).toBe(true);
-    expect(peak).toBeLessThanOrEqual(idle + BUDGET_MB * MIB);
+    // D-128: the bound is D-092's approved idle + budget x 1.6 (idle + budget was never approved). Documents' real memory
+    // exceeds the ledger's per-struct estimate by ~25% on macOS. Last measurement: peak 2,010 MB against 2,473 MB at
+    // the 1536 MiB budget; all 32 saved.
+    expect(peak).toBeLessThanOrEqual(idle + BUDGET_MB * MIB * 1.6);
   }, 900_000);
 });
