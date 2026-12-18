@@ -260,6 +260,21 @@ describe.skipIf(RUST_ONLY)("deleting drops the in-memory documents (Rust only; f
     expect(onDisk(p, "other.typ")).toBe(false);
   });
 
+  it("a tab offline at the delete is closed FILE_DELETED when it reconnects, and the file is not recreated (D-206)", async () => {
+    const p = createProject(srv, ddb, owner, { "main.typ": "= Hello", "other.typ": "x" });
+    const session = "tab-offline-0123456789";
+    const first = connect(srv, p, "other.typ", { cookie, session });
+    conns.push(first);
+    await first.next("sync", { ms: 10_000 });
+    first.terminate();
+    expect((await delFile(p, "other.typ")).status).toBe(200);
+    const again = connect(srv, p, "other.typ", { cookie, session });
+    conns.push(again);
+    expect(await again.closed).toEqual(FILE_DELETED);
+    await sleep(WAIT_MS);
+    expect(onDisk(p, "other.typ")).toBe(false);
+  });
+
   it("a tab on an alias path (%2E/other.typ) is closed FILE_DELETED and the file stays absent", async () => {
     const p = createProject(srv, ddb, owner, { "main.typ": "= Hello", "other.typ": "x" });
     const tab = connect(srv, p, "other.typ", { cookie, path: `/ws/yjs/${p}/%2E/other.typ` });

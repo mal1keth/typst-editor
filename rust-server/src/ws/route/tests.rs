@@ -363,6 +363,26 @@ async fn open_refusals_follow_o1() {
     assert!(!w.log().iter().any(|l| l.contains("folder") || l.contains("x.typ") || l.contains("guestproj:new.typ")));
 }
 
+// D-206: a path discarded over HTTP is not reopened as a missing file; one on disk still opens.
+#[tokio::test]
+async fn a_deleted_path_is_refused_when_missing_but_not_when_on_disk() {
+    let w = world().await;
+    w.collab.discard(PROJECT, Some("gone.typ")).await;
+    let mut c = w.open("gone.typ", V2, Some("owner")).await;
+    assert_eq!(c.close().await, (CLOSE_POLICY, FILE_DELETED.to_owned()));
+    // An ancestor folder covers its descendants.
+    w.collab.discard(PROJECT, Some("old")).await;
+    let mut c = w.open("old/a.typ", V2, Some("owner")).await;
+    assert_eq!(c.close().await, (CLOSE_POLICY, FILE_DELETED.to_owned()));
+    // On disk, a tombstone never refuses (main.typ exists in the world).
+    w.collab.discard(PROJECT, Some("main.typ")).await;
+    let mut c = w.open("main.typ", V2, Some("owner")).await;
+    assert!(c.text().await.starts_with(r#"{"type":"sync""#));
+    // Another path in the same project is untouched.
+    let mut c = w.open("fresh.typ", V2, Some("owner")).await;
+    assert!(c.text().await.starts_with(r#"{"type":"sync""#));
+}
+
 #[test]
 fn the_connect_budget_maps_refusals() {
     // PY:607-612 through the stub: Budgets::admit_connect is Ok until WS-10; the mapping of
@@ -606,3 +626,36 @@ mod rf2_access;
 mod rf2_presence;
 mod r3_readers;
 mod r5_inflight;
+
+/// D-096 / D-203: the writer's backlog keeps at most one `saved` and one `applied`, the latest of
+/// each, each in its own slot; the dropped ones leave `queued`.
+#[test]
+fn the_backlog_coalesces_saved_and_applied_separately() {
+    use super::Backlog;
+    let queued = AtomicUsize::new(0);
+    let mut b = Backlog::default();
+    let push = |b: &mut Backlog, o: Out| {
+        let n = match &o {
+            Out::Text(t) | Out::Saved(t) | Out::Applied(t) => t.len(),
+            _ => 0,
+        };
+        queued.fetch_add(n, Ordering::SeqCst);
+        b.push(o, &queued);
+    };
+    push(&mut b, Out::Applied("a1".into()));
+    push(&mut b, Out::Saved("s1".into()));
+    push(&mut b, Out::Applied("a22".into()));
+    push(&mut b, Out::Text("t".into()));
+    push(&mut b, Out::Applied("a333".into()));
+    push(&mut b, Out::Saved("s22".into()));
+    let mut got = Vec::new();
+    while let Some(o) = b.pop() {
+        got.push(match o {
+            Out::Text(t) | Out::Saved(t) | Out::Applied(t) => t.to_string(),
+            other => panic!("{other:?}"),
+        });
+    }
+    assert_eq!(got, ["t", "a333", "s22"]);
+    // What is still counted is what was not dropped (the caller subtracts what it writes).
+    assert_eq!(queued.load(Ordering::SeqCst), "t".len() + "a333".len() + "s22".len());
+}

@@ -3,22 +3,22 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import * as Y from "yjs";
 import { ChangeSet } from "@codemirror/state";
 import {
+  anyUnsavedChanges,
   applyLocalChange,
+  clearCollabNotices,
   collaborationDiskHash,
   collaborationOwnsFile,
   collaborationSaves,
-  LARGE_LOCAL_SEND_BYTES,
-  MAX_COST_REFUSALS,
-  PRESYNC_OWN_MS,
-  setupCollaboration,
-  releaseCollaboration,
-  anyUnsavedChanges,
-  clearCollabNotices,
   discardCollaborations,
   dismissCollabNotice,
   getCollabNotices,
+  LARGE_LOCAL_SEND_BYTES,
   markNoticeDownloaded,
+  MAX_COST_REFUSALS,
+  PRESYNC_OWN_MS,
+  releaseCollaboration,
   requestRecoveryText,
+  setupCollaboration,
   UNLOAD_MESSAGE,
   type CollabNotice,
   type CollabNoticeKind,
@@ -538,6 +538,140 @@ describe("collaboration notices", () => {
     } finally {
       window.removeEventListener = original;
     }
+  });
+});
+
+describe("drain until saved, applied acks, co-restores (D-203, D-204)", () => {
+  const states: CollabState[] = [];
+  const track = (s: CollabState) => {
+    states.push(s);
+    return s;
+  };
+  beforeEach(() => {
+    discardCollaborations();
+    clearCollabNotices();
+    vi.useFakeTimers();
+    FakeWebSocket.instances = [];
+    vi.stubGlobal("WebSocket", FakeWebSocket);
+  });
+  afterEach(() => {
+    for (const s of states.splice(0)) s.destroy();
+    discardCollaborations();
+    clearCollabNotices();
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  function syncWith(ws: FakeWebSocket, extra: Record<string, unknown> = {}) {
+    ws.message({
+      type: "sync",
+      data: Array.from(Y.encodeStateAsUpdate(new Y.Doc())),
+      lineage: "L1",
+      savedSeq: 0,
+      diskHash: "h",
+      ...extra,
+    });
+  }
+  function open(extra: Record<string, unknown> = {}) {
+    const ws = lastWs();
+    ws.open();
+    syncWith(ws, extra);
+    vi.advanceTimersByTime(100);
+    return ws;
+  }
+  const sentSeq = (ws: FakeWebSocket) => updateFrames(ws).at(-1).seq as number;
+  const live = () => FakeWebSocket.instances.filter((w) => w.readyState !== 3);
+
+  it("a released tab with a sent but unsaved edit keeps draining until saved", async () => {
+    const { state } = start("drain1.typ");
+    track(state);
+    const ws = open();
+    edit(state);
+    vi.advanceTimersByTime(100);
+    const seq = sentSeq(ws);
+    const n = FakeWebSocket.instances.length;
+    releaseCollaboration(state);
+    expect(ws.readyState).toBe(1);
+    vi.advanceTimersByTime(20_000);
+    expect(ws.readyState).toBe(1);
+    expect(FakeWebSocket.instances.length).toBe(n);
+    ws.message({ type: "saved", lineage: "L1", seq, diskHash: "h2" });
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(live()).toHaveLength(0);
+  });
+
+  it("a background tab survives a 1011 and is destroyed only by saved", async () => {
+    const { state } = start("drain2.typ");
+    track(state);
+    const ws = open();
+    edit(state);
+    vi.advanceTimersByTime(100);
+    releaseCollaboration(state);
+    ws.serverClose(1011, "Could not save the file");
+    vi.advanceTimersByTime(40_000);
+    const ws2 = open();
+    expect(updateFrames(ws2).length).toBe(1);
+    vi.advanceTimersByTime(20_000);
+    expect(ws2.readyState).toBe(1);
+    ws2.message({ type: "saved", lineage: "L1", seq: sentSeq(ws2), diskHash: "h2" });
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(ws2.readyState).toBe(3);
+  });
+
+  it("with ackApplied, unsaved ends at applied, not at the buffer heuristic", () => {
+    const { state } = start("applied1.typ");
+    track(state);
+    const ws = open({ ackApplied: true });
+    edit(state);
+    vi.advanceTimersByTime(100);
+    expect(updateFrames(ws)).toHaveLength(1);
+    expect(anyUnsavedChanges()).toBe(true);
+    ws.message({ type: "applied", seq: sentSeq(ws) });
+    expect(anyUnsavedChanges()).toBe(false);
+    ws.bufferedAmount = 1000;
+    expect(anyUnsavedChanges()).toBe(false);
+  });
+
+  it("without ackApplied the buffer heuristic still decides", () => {
+    const { state } = start("applied2.typ");
+    track(state);
+    const ws = open();
+    edit(state);
+    vi.advanceTimersByTime(100);
+    expect(anyUnsavedChanges()).toBe(false);
+    ws.bufferedAmount = 1000;
+    expect(anyUnsavedChanges()).toBe(true);
+  });
+
+  const relay = (ws: FakeWebSocket, replaced: boolean, restore = true) =>
+    ws.message({ type: "update", data: Array.from(Y.encodeStateAsUpdate(new Y.Doc())), restore, replaced });
+
+  it("a marked restore relay posts one coRestored notice while attached", () => {
+    const { state } = start("co1.typ");
+    track(state);
+    const ws = open();
+    relay(ws, false);
+    relay(ws, true, false);
+    expect(getCollabNotices().filter((n) => n.kind === "coRestored")).toHaveLength(0);
+    relay(ws, true);
+    relay(ws, true);
+    const notices = getCollabNotices().filter((n) => n.kind === "coRestored");
+    expect(notices).toHaveLength(1);
+    expect(notices[0]).toMatchObject({ reason: "", text: null, recoveryAt: null });
+    dismissCollabNotice(notices[0].id);
+    relay(ws, true);
+    expect(getCollabNotices().filter((n) => n.kind === "coRestored")).toHaveLength(1);
+  });
+
+  it("a detached tab posts no coRestored notice", () => {
+    const { state } = start("co2.typ");
+    track(state);
+    const ws = open();
+    edit(state);
+    vi.advanceTimersByTime(100);
+    releaseCollaboration(state);
+    relay(ws, true);
+    expect(getCollabNotices().filter((n) => n.kind === "coRestored")).toHaveLength(0);
   });
 });
 

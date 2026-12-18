@@ -15,6 +15,8 @@ pub enum Out {
     /// C7's `saved` ack, written as a text. D-096 (X1): at most one waits in a socket's writer; a
     /// newer one replaces it (the latest seq wins), so a writer that never reads cannot pile them up.
     Saved(Arc<str>),
+    /// D-203: the `applied` ack, coalesced like `Saved` in its own slot.
+    Applied(Arc<str>),
     /// S1's connect sync as a shared payload (D-121.4, H4): one text on the wire, `head` (this
     /// socket's fields, then `"data":`), the document's cached `data` shared by every socket
     /// attached to the same state (never copied), then `tail`.
@@ -102,6 +104,9 @@ pub enum DocCmd {
     /// D-121.3: a cap needs room. Unload now if no socket is attached and nothing is unsaved (no
     /// changes, no save in flight; so nothing is saved); answers whether the document is gone.
     Evict { reply: oneshot::Sender<bool> },
+    /// Test only: the number of kept `applied_seqs` entries.
+    #[cfg(test)]
+    AppliedSeqs { reply: oneshot::Sender<usize> },
     /// D-300: an outside write (HTTP route or GitHub pull) changed the file on disk under the
     /// caller's project guard; the document takes the disk's text now (an incremental update to
     /// every socket, then clean against the disk), or is discarded if the file is gone.

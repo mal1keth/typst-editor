@@ -2,6 +2,7 @@ import * as Y from "yjs";
 import type { ChangeSet } from "@codemirror/state";
 import { perf } from "@/lib/perf";
 import {
+  getCollabNotices,
   hasUnsavedNoticeText,
   postNotice,
   removeNotices,
@@ -338,7 +339,7 @@ export function releaseCollaboration(state: CollabState): void {
   const c = controls.get(state);
   if (!c || c.isDestroyed() || draining.get(c.key) === state) return;
   flushCollaboration(state);
-  if (!hasUnsavedChanges(state)) {
+  if (!c.needsSave()) {
     state.destroy();
     return;
   }
@@ -355,7 +356,7 @@ async function drain(state: CollabState, key: string, gen: number): Promise<void
   while (c && gen === c.drainGen()) {
     await whenSaved(state, DRAIN_CHECK_MS);
     if (gen !== c.drainGen()) return;
-    if (!hasUnsavedChanges(state)) {
+    if (!c.needsSave()) {
       if (draining.get(key) === state) draining.delete(key);
       state.destroy();
       return;
@@ -519,6 +520,12 @@ export function setupCollaboration(
   let restoreSeq = 0;
   // The most of localSeq passed to the current socket.
   let deliveredSeq = 0;
+  // D-203: whether the synced socket's server sends `applied`, and the highest
+  // seq it has reported on that socket.
+  let serverAcksApplied = false;
+  let appliedSeq = 0;
+  let coRestoredNotice: number | null = null;
+  let heldCoRestore = false;
   // Bumped on every release and attach, so an older drain loop stops.
   let drainGen = 0;
   const heldUpdates: Uint8Array[] = [];
@@ -606,6 +613,16 @@ export function setupCollaboration(
   /** The tab's text if it holds edits the server may lack, else null. */
   function unsavedText(): string | null {
     return canWrite && hasSynced && localSeq > confirmedSeq ? state.ytext.toString() : null;
+  }
+
+  /** D-204: another session restored over text this tab may have had. */
+  function postCoRestored() {
+    if (!attached) return;
+    if (coRestoredNotice !== null) {
+      const id = coRestoredNotice;
+      if (getCollabNotices().some((n) => n.id === id)) return;
+    }
+    coRestoredNotice = post("coRestored", "", null).id;
   }
 
   function needsSaveNow(): boolean {
@@ -732,7 +749,13 @@ export function setupCollaboration(
     owns: () =>
       (!stopped || costStopped) && !destroyed && (hasSynced || Date.now() - createdAt < PRESYNC_OWN_MS),
     unsaved: () =>
-      hasSynced &&
+      serverAcksApplied && state.ws !== null && state.ws === syncedWs
+        ? hasSynced &&
+          canWrite &&
+          !stopped &&
+          !destroyed &&
+          localSeq > Math.max(confirmedSeq, appliedSeq)
+        : hasSynced &&
       canWrite &&
       !stopped &&
       !destroyed &&
@@ -977,6 +1000,8 @@ export function setupCollaboration(
           hasSynced = true;
           lineage = syncLineage;
           syncedWs = ws;
+          serverAcksApplied = msg.ackApplied === true;
+          appliedSeq = 0;
           // The editor binding (editor-binding.ts) rebinds to a new Y.Text, or
           // writes typing from before the first sync into it; anything it
           // writes is sent below.
@@ -1068,6 +1093,7 @@ export function setupCollaboration(
             // is applied, this came first and added nothing (or the restore
             // would have been refused), so it applies after (`restored`).
             heldUpdates.push(update);
+            if (msg.restore === true && msg.replaced === true) heldCoRestore = true;
           } else {
             try {
               Y.applyUpdate(state.doc, update, REMOTE_ORIGIN);
@@ -1075,6 +1101,11 @@ export function setupCollaboration(
               console.error(e);
             }
             ui.onRemoteUpdate(state.ytext.toString());
+            if (msg.restore === true && msg.replaced === true) postCoRestored();
+          }
+        } else if (msg.type === "applied") {
+          if (ws === syncedWs && typeof msg.seq === "number") {
+            appliedSeq = Math.max(appliedSeq, msg.seq);
           }
         } else if (msg.type === "restored") {
           // The server applied the restore. Edits made since it was sent
@@ -1095,6 +1126,8 @@ export function setupCollaboration(
           }
           if (localSeq > restoreSeq) scheduleSend();
           ui.onRemoteUpdate(state.ytext.toString());
+          if (heldCoRestore) postCoRestored();
+          heldCoRestore = false;
           // It overwrote text this tab had not seen; the server put that
           // text in History.
           if (msg.replaced === true) {
@@ -1145,6 +1178,8 @@ export function setupCollaboration(
 
     ws.onclose = (event) => {
       deliveredSeq = confirmedSeq;
+      serverAcksApplied = false;
+      heldCoRestore = false;
       // A 1013 refusing this tab's own frame as too costly, with a large
       // local send unacknowledged (D-120, D-133).
       const costRefusal =

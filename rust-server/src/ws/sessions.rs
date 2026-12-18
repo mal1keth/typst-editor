@@ -22,12 +22,20 @@ fn random_uuid() -> String {
 
 /// `(seq_key, owner_sid)` for a socket (H6, PROPOSED D-050).
 ///
-/// A valid requested id gives `<userId or "anon">:<sid>` (scoped to its user, so another user who
+/// A valid requested id gives `<userId>:<sid>` for an account, `anon:<linkId>:<sid>` for an anonymous
+/// socket admitted by a share link (D-205.1), else `anon:<sid>` (scoped, so another user or link who
 /// learns it cannot change what this one is told) and the owner `sid:<sid>` (the id alone, so a
 /// change of login keeps the tab's clients). Any other id gives one random UUID for both.
-pub fn session_keys(user_id: Option<&str>, requested: Option<&str>) -> (String, String) {
+pub fn session_keys(user_id: Option<&str>, link_id: Option<&str>, requested: Option<&str>) -> (String, String) {
     match requested {
-        Some(sid) if valid_session(sid) => (format!("{}:{sid}", user_id.unwrap_or("anon")), format!("sid:{sid}")),
+        Some(sid) if valid_session(sid) => {
+            let key = match (user_id, link_id) {
+                (Some(u), _) => format!("{u}:{sid}"),
+                (None, Some(l)) => format!("anon:{l}:{sid}"),
+                (None, None) => format!("anon:{sid}"),
+            };
+            (key, format!("sid:{sid}"))
+        }
         _ => {
             let id = random_uuid();
             (id.clone(), id)
@@ -115,17 +123,23 @@ mod tests {
     #[test]
     fn session_keys_scope_valid_ids() {
         let sid = "0123456789abcdef0123456789abcdef";
-        assert_eq!(session_keys(Some("u1"), Some(sid)), (format!("u1:{sid}"), format!("sid:{sid}")));
-        assert_eq!(session_keys(None, Some("aB3_-xyz")), ("anon:aB3_-xyz".into(), "sid:aB3_-xyz".into()));
-        assert_eq!(session_keys(Some(""), Some(&"z".repeat(64))).0, format!(":{}", "z".repeat(64)));
+        assert_eq!(session_keys(Some("u1"), None, Some(sid)), (format!("u1:{sid}"), format!("sid:{sid}")));
+        assert_eq!(session_keys(None, None, Some("aB3_-xyz")), ("anon:aB3_-xyz".into(), "sid:aB3_-xyz".into()));
+        assert_eq!(session_keys(Some(""), None, Some(&"z".repeat(64))).0, format!(":{}", "z".repeat(64)));
         for bad in [None, Some(""), Some("short7_"), Some(&*"z".repeat(65)), Some("abcdefgh\n"), Some("abcdefgh "), Some("abcdéfgh"), Some("abc.defgh")] {
-            let (key, owner) = session_keys(Some("u1"), bad);
+            let (key, owner) = session_keys(Some("u1"), None, bad);
             assert_eq!(key, owner, "{bad:?}");
             assert_eq!(key.len(), 36);
             assert_eq!(key.as_bytes()[14], b'4');
             assert!(matches!(key.as_bytes()[19], b'8' | b'9' | b'a' | b'b'));
         }
-        assert_ne!(session_keys(None, None).0, session_keys(None, None).0);
+        assert_ne!(session_keys(None, None, None).0, session_keys(None, None, None).0);
+        // D-205.1: an anonymous key is per link; an account ignores the link.
+        let (a, owner_a) = session_keys(None, Some("L1"), Some(sid));
+        let (b, owner_b) = session_keys(None, Some("L2"), Some(sid));
+        assert_eq!((a.as_str(), b.as_str()), (format!("anon:L1:{sid}").as_str(), format!("anon:L2:{sid}").as_str()));
+        assert_eq!(owner_a, owner_b);
+        assert_eq!(session_keys(Some("u1"), Some("L1"), Some(sid)).0, format!("u1:{sid}"));
     }
 
     #[test]

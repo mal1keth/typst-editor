@@ -68,6 +68,10 @@ pub trait DocRegistry: Send + Sync + 'static {
     fn recovery(&self) -> Option<Arc<super::recovery::RecoveryIndex>> {
         None
     }
+    /// D-204: the History group of this session's restores on this document, if the registry has one.
+    fn restore_group(&self, _doc_key: &str, _seq_key: &str) -> Option<String> {
+        None
+    }
     /// §3.5: whether the key's last reset is more than `reset_window` ago; if so, record now.
     fn claim_reset(&self, key: &str) -> bool;
     /// §3.4: when `key` was last compacted in this process, if it was.
@@ -253,6 +257,8 @@ pub(super) struct Actor {
     /// Each session's last applied seq, in order of first entry (ys:203-209).
     applied_seqs: Vec<(String, f64)>,
     dirty: bool,
+    /// D-203: consecutive failed saves (reset by a successful save).
+    save_failures: u32,
     disk_behind: bool,
     disk_hash: Option<String>,
     previous_content: String,
@@ -357,6 +363,7 @@ impl Actor {
             conns: Vec::new(),
             applied_seqs: Vec::new(),
             dirty: false,
+            save_failures: 0,
             disk_behind: content.is_none(),
             disk_hash: content.as_deref().map(persist::text_hash),
             previous_content: content.unwrap_or_default(),
@@ -423,6 +430,10 @@ impl Actor {
             }
             DocCmd::Detach { conn_id } => self.detach(conn_id),
             DocCmd::SaveTimer => self.on_save_timer(),
+            #[cfg(test)]
+            DocCmd::AppliedSeqs { reply } => {
+                let _ = reply.send(self.applied_seqs.len());
+            }
             DocCmd::GcTimer => self.on_gc_timer(),
             DocCmd::QuietTimer => self.on_quiet_timer(),
             DocCmd::PersistDone { job, result } => self.persist_done(job, result),
@@ -579,7 +590,7 @@ impl Actor {
             Some(r) if self.is_account_writer(i) => r.list(&self.env.project_id, &self.env.file_path),
             _ => Vec::new(),
         };
-        let head = proto::sync_head(&self.lineage, self.disk_hash.as_deref(), saved, c.missing, c.read_only, &recovery);
+        let head = proto::sync_head(&self.lineage, self.disk_hash.as_deref(), saved, c.missing, c.read_only, !c.read_only, &recovery);
         self.send_sync_checked(i, head, data);
     }
 
@@ -758,10 +769,15 @@ impl Actor {
 
     /// L2 (ys:413-428): the first change arms one timer, which later changes do not restart.
     fn schedule_save(&mut self) {
+        let at = Instant::now() + self.env.save_debounce;
+        self.arm_save_at(at);
+    }
+
+    /// Arms the save timer for `at` unless one is armed already.
+    fn arm_save_at(&mut self, at: Instant) {
         if self.save_due.is_some() {
             return;
         }
-        let at = Instant::now() + self.env.save_debounce;
         let h = self.arm(at, || DocCmd::SaveTimer);
         self.save_due = Some((at, h));
     }

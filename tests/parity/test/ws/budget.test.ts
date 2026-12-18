@@ -431,10 +431,29 @@ describe.skipIf(TARGET !== "rust")("an identity in debt is not served", () => {
     await sleep(100);
     expect(watcher.count("update")).toBe(relayed);
 
-    // Once the bucket has refilled, a new socket works. A served connect is charged (a rebuild of the document after the
-    // last socket left, and the sync's encode: measured time, tens of ms on a loaded runner), so probing for recovery
-    // would put the identity straight back into debt. Instead read the level the server logged at its last refusal
-    // (refusals are free), wait until the bucket is full again at 10 ms per second, then make one attempt.
+    // Once the bucket has refilled, a new socket works. A served connect is charged (the sync's encode, and the frame:
+    // measured wall time, which a starved runner inflates to more than the whole 150 ms bucket: the measured charges of
+    // a loaded run were 195 + 36 + 199 ms), so probing for recovery would put the identity straight back into debt.
+    // Instead read the level the server logged at its last refusal (refusals are free), wait until the bucket is full
+    // again at 10 ms per second, connect once, and then wait out whatever that connect charged (read from the process
+    // bucket's debug log: every charge drops its level) before sending the one update. The document stays loaded
+    // throughout by the barrier's socket (another account, open since before the debt, closed with the world), so no
+    // attempt pays a rebuild; `barrier` is asserted open for that reason.
+    expect(isOpen(barrier)).toBe(true);
+    const processLevels = (): number[] =>
+      w.server
+        .output()
+        .split("\n")
+        .map((l) => /process budget (-?\d+) ms of/.exec(l))
+        .filter((m): m is RegExpExecArray => m !== null)
+        .map((m) => Number(m[1]));
+    /** What the process bucket was charged by log lines after the first `from`: the sum of its level's drops. */
+    const spentSince = (from: number): number => {
+      const levels = processLevels();
+      let spent = 0;
+      for (let k = Math.max(from, 1); k < levels.length; k++) spent += Math.max(0, levels[k - 1] - levels[k]);
+      return spent;
+    };
     let worked = false;
     let closedAt = Date.now();
     for (let i = 0; !worked && i < 3; i++) {
@@ -442,9 +461,17 @@ describe.skipIf(TARGET !== "rust")("an identity in debt is not served", () => {
       const waitMs = Math.max(0, (CAPACITY_MS - level) * (1000 / REFILL_MS_PER_S) - (Date.now() - closedAt)) + 1500;
       console.log(`identity was at ${level} ms; waiting ${Math.round(waitMs)} ms for it to refill to ${CAPACITY_MS} ms`);
       await sleep(waitMs);
+      const mark = processLevels().length;
       const s = open(w, projectId, `tab-r${i}-0123456789`);
       if (!(await closedBeforeSync(s))) {
         const tab = syncDoc(s.messages.find((m) => m.type === "sync")!);
+        // The connect's own charge may exceed the bucket on a loaded runner: let it refill before the frame is judged.
+        await sleep(500);
+        const debt = Math.max(0, spentSince(mark) - CAPACITY_MS);
+        if (debt > 0) {
+          console.log(`the connect was charged ${Math.round(debt + CAPACITY_MS)} ms; waiting ${Math.round(debt * 100)} ms`);
+          await sleep(debt * (1000 / REFILL_MS_PER_S) + 1000);
+        }
         send(s, type(tab, "back"), 1);
         worked = await Promise.race([
           s.closed.then(() => false),

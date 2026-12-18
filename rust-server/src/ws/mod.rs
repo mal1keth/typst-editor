@@ -23,6 +23,7 @@ pub mod recovery;
 pub mod route;
 pub mod scan;
 pub mod sessions;
+pub mod tombstones;
 pub mod transport;
 pub mod types;
 pub mod validate;
@@ -49,13 +50,17 @@ use self::budget::Budgets;
 use self::ceilings::{MemoryLedger, WaitingBytes};
 use self::limits::Limits;
 use self::presence::{Presence, PresenceOptions};
-use self::protocol::{CANNOT_OPEN, CLOSE_POLICY, CLOSE_TRY_AGAIN, FILE_NOT_FOUND, NOT_A_FILE, SERVER_BUSY};
+use self::protocol::{CANNOT_OPEN, CLOSE_POLICY, CLOSE_TRY_AGAIN, FILE_DELETED, FILE_NOT_FOUND, NOT_A_FILE, SERVER_BUSY};
 use self::sessions::SavedSeqs;
 use self::types::{AttachReply, ConnInit, DocCmd, Permission};
 
 /// D-104: live documents a read-only key may hold for paths missing on disk (the fifth gets
 /// 1008 file-not-found). These caps move into `Limits` with leaf L0. D-116: every document cap
 /// counts under the socket's shed key (`budget::shed_key`: a minter's write links together).
+/// D-204: replacing restores of one session within this window share a History group.
+const RESTORE_GROUP_WINDOW: std::time::Duration = std::time::Duration::from_secs(5 * 60);
+/// D-204: at most this many session groups are remembered (the oldest are dropped).
+const RESTORE_GROUPS_MAX: usize = 10_000;
 pub const READER_MISSING_DOCS: usize = 4;
 /// D-104: distinct live documents per key (`user:`, `read:user:`).
 pub const MAX_DOCS_PER_IDENTITY: usize = 64;
@@ -222,6 +227,10 @@ struct Inner {
     presence: Presence,
     /// D-202: the recovery files the startup scan found.
     recovery: Arc<recovery::RecoveryIndex>,
+    /// D-204: `"{doc key}\n{seq key}"` -> (History group id, last restore time).
+    restore_groups: Mutex<HashMap<String, (String, std::time::Instant)>>,
+    /// D-206: paths deleted over HTTP; a missing file at one of them is not restored.
+    tombstones: Arc<tombstones::Tombstones>,
     registry: Mutex<HashMap<String, DocEntry>>,
     /// Shed key → the documents its attached sockets hold (D-104, D-116 G2) and those it created
     /// (D-121.3); a record leaves with the key's last socket on the document (`DocSlot`), or with
@@ -300,6 +309,10 @@ struct ActorRegistry(Weak<Inner>);
 impl doc::DocRegistry for ActorRegistry {
     fn recovery(&self) -> Option<Arc<recovery::RecoveryIndex>> {
         Some(self.0.upgrade()?.recovery.clone())
+    }
+
+    fn restore_group(&self, doc_key: &str, seq_key: &str) -> Option<String> {
+        Some(Collab { inner: self.0.upgrade()? }.restore_group(doc_key, seq_key))
     }
 
     fn release(&self, key: &str, gen: u64) {
@@ -427,6 +440,8 @@ impl Collab {
                 budgets: Some(budgets.clone()),
             }),
             recovery: Arc::new(recovery::RecoveryIndex::default()),
+            tombstones: Arc::new(tombstones::Tombstones::in_memory()),
+            restore_groups: Mutex::new(HashMap::new()),
             registry: Mutex::new(HashMap::new()),
             key_docs: Mutex::new(HashMap::new()),
             resets: Mutex::new(HashMap::new()),
@@ -441,9 +456,37 @@ impl Collab {
         Collab { inner: Arc::new(inner) }
     }
 
+    /// D-204: the History group of this session's replacing restores on this document: one id
+    /// while each restore follows the previous within `RESTORE_GROUP_WINDOW`.
+    pub fn restore_group(&self, doc_key: &str, seq_key: &str) -> String {
+        self.restore_group_at(doc_key, seq_key, std::time::Instant::now())
+    }
+
+    fn restore_group_at(&self, doc_key: &str, seq_key: &str, now: std::time::Instant) -> String {
+        let mut m = self.inner.restore_groups.lock().unwrap();
+        m.retain(|_, (_, t)| now.saturating_duration_since(*t) < RESTORE_GROUP_WINDOW);
+        let key = format!("{doc_key}\n{seq_key}");
+        if let Some((id, t)) = m.get_mut(&key) {
+            *t = now;
+            return id.clone();
+        }
+        let id = nanoid::nanoid!();
+        m.insert(key, (id.clone(), now));
+        while m.len() > RESTORE_GROUPS_MAX {
+            let Some(oldest) = m.iter().min_by_key(|(_, (_, t))| *t).map(|(k, _)| k.clone()) else { break };
+            m.remove(&oldest);
+        }
+        id
+    }
+
     /// D-202: hand the startup scan's recovery files to the index.
     pub fn load_recovery(&self, entries: Vec<recovery::RecoveryEntry>) {
         self.inner.recovery.load(entries);
+    }
+
+    /// D-206: hand the start-up tombstones (`Tombstones::load`) to the Collab.
+    pub fn load_tombstones(&self, t: tombstones::Tombstones) {
+        self.inner.tombstones.adopt(t);
     }
 
     pub(crate) fn deps(&self) -> &CollabDeps {
@@ -689,6 +732,10 @@ impl Collab {
         let file_path = canonical_path(file_path);
         let file_path = file_path.as_str();
         let missing = self.open_refusal(project_id, file_path).await?;
+        // D-206: a file deleted over HTTP is not brought back by a tab that was offline at the delete.
+        if missing && self.inner.tombstones.covers(project_id, file_path) {
+            return Err((CLOSE_POLICY, FILE_DELETED));
+        }
         let key = doc_key(project_id, file_path);
         let shed = budget::shed_key(&conn.identity);
         let mut gone = None;
@@ -890,6 +937,10 @@ impl Collab {
     /// The path is made canonical first (D-073), which also serves the HTTP callers.
     pub async fn discard(&self, project_id: &str, path: Option<&str>) {
         let path = path.map(canonical_path);
+        match path.as_deref() {
+            Some(p) => self.inner.tombstones.record(project_id, p),
+            None => self.inner.tombstones.remove_project(project_id),
+        }
         let txs = self.matching(Some(project_id), path.as_deref(), true);
         Collab::ask_all(txs, |reply| DocCmd::Discard { reply }).await;
     }
@@ -904,6 +955,49 @@ pub fn router() -> Router<AppState> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn restore_group_is_per_session_windowed_and_capped() {
+        use std::time::{Duration, Instant};
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().to_string_lossy().into_owned();
+        let state = crate::state::AppState::new(
+            crate::config::Config::from_lookup(move |k| (k == "DATA_DIR").then(|| data.clone())).unwrap(),
+        )
+        .unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let _g = rt.enter();
+        let c = Collab::new(CollabDeps {
+            config: state.config.clone(),
+            db: state.db.clone(),
+            storage: state.storage.clone(),
+            thumbnails: state.thumbnails.clone(),
+            locks: state.project_locks.clone(),
+            shutdown: state.shutdown.clone(),
+            pool: None,
+        });
+        let t0 = Instant::now();
+        let a = c.restore_group_at("p:a.typ", "s1", t0);
+        assert_eq!(c.restore_group_at("p:a.typ", "s1", t0 + Duration::from_secs(200)), a);
+        assert_ne!(c.restore_group_at("p:a.typ", "s2", t0 + Duration::from_secs(200)), a);
+        assert_ne!(c.restore_group_at("p:b.typ", "s1", t0 + Duration::from_secs(200)), a);
+        // The previous restore refreshed the time: 200 s + 200 s is still inside the window.
+        assert_eq!(c.restore_group_at("p:a.typ", "s1", t0 + Duration::from_secs(400)), a);
+        // After the window, a new group.
+        let b = c.restore_group_at("p:a.typ", "s1", t0 + Duration::from_secs(400 + 301));
+        assert_ne!(b, a);
+        // Old entries were dropped by the touch.
+        assert_eq!(c.inner.restore_groups.lock().unwrap().len(), 1);
+        // The cap drops the oldest.
+        let t1 = t0 + Duration::from_secs(2000);
+        for i in 0..RESTORE_GROUPS_MAX + 5 {
+            c.restore_group_at("p:c.typ", &format!("k{i}"), t1 + Duration::from_millis(i as u64));
+        }
+        let m = c.inner.restore_groups.lock().unwrap();
+        assert_eq!(m.len(), RESTORE_GROUPS_MAX);
+        assert!(!m.contains_key("p:c.typ\nk0"));
+        assert!(m.contains_key(&format!("p:c.typ\nk{}", RESTORE_GROUPS_MAX + 4)));
+    }
 
     #[test]
     fn at_or_under_matches_the_file_or_its_folder() {

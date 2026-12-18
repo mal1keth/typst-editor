@@ -211,7 +211,7 @@ async fn connect(
         Err(BudgetRefusal::Stop) => return Err((CLOSE_POLICY, SLOW_DOWN)),
     }
     let user_id = a.auth.user.as_ref().map(|u| u.user_id.as_str());
-    let (seq_key, owner_sid) = session_keys(user_id, a.session.as_deref());
+    let (seq_key, owner_sid) = session_keys(user_id, a.auth.link_id.as_deref(), a.session.as_deref());
     let id = collab.next_conn_id();
     let revoke = CancellationToken::new();
     let init = ConnInit {
@@ -271,6 +271,8 @@ struct Backlog {
     popped: u64,
     /// The number of the ack waiting in `items`, if one does.
     ack: Option<u64>,
+    /// The same for the `applied` ack (D-203), in its own slot.
+    applied: Option<u64>,
 }
 
 impl Backlog {
@@ -281,6 +283,9 @@ impl Backlog {
             if self.ack.is_some_and(|n| n < self.popped) {
                 self.ack = None;
             }
+            if self.applied.is_some_and(|n| n < self.popped) {
+                self.applied = None;
+            }
             if slot.is_some() {
                 return slot;
             }
@@ -288,19 +293,22 @@ impl Backlog {
     }
 
     fn push(&mut self, item: Out, queued: &AtomicUsize) {
-        if matches!(item, Out::Saved(_)) {
-            if let Some(n) = self.ack.take() {
+        let is_applied = matches!(item, Out::Applied(_));
+        if matches!(item, Out::Saved(_)) || is_applied {
+            let slot = if is_applied { &mut self.applied } else { &mut self.ack };
+            if let Some(n) = slot.take() {
                 let k = (n - self.popped) as usize;
-                if let Some(Out::Saved(old)) = self.items[k].take() {
+                if let Some(Out::Saved(old) | Out::Applied(old)) = self.items[k].take() {
                     queued.fetch_sub(old.len(), Ordering::SeqCst);
                 }
                 if k + 1 == self.items.len() {
                     self.items[k] = Some(item);
-                    self.ack = Some(n);
+                    *(if is_applied { &mut self.applied } else { &mut self.ack }) = Some(n);
                     return;
                 }
             }
-            self.ack = Some(self.popped + self.items.len() as u64);
+            let at = self.popped + self.items.len() as u64;
+            *(if is_applied { &mut self.applied } else { &mut self.ack }) = Some(at);
         }
         self.items.push_back(Some(item));
     }
@@ -350,7 +358,7 @@ pub(super) async fn write_loop<S, M>(
         let (msg, text_bytes) = match item {
             // D-102: the payload is the shared `Arc<str>` itself, never a copy (D-096: the
             // backlog's `Saved` ack is a text like any other).
-            Out::Text(text) | Out::Saved(text) => {
+            Out::Text(text) | Out::Saved(text) | Out::Applied(text) => {
                 let n = text.len();
                 (M::from(Message::Text(super::transport::sink::shared_text(text))), Some(n))
             }

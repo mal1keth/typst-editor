@@ -1983,7 +1983,7 @@ describe("unsaved means the server might not have it", () => {
     return { projectId, r, a };
   }
 
-  it("typing the server already holds is not unsaved; release destroys at once and the server still writes it", async () => {
+  it("typing the server already holds is not unsaved; release keeps draining until saved and the server still writes it", async () => {
     const projectId = await createProject(ownerId, { [FILE]: INITIAL });
     await startServer(0, { saveMs: 60_000, gcMs: 200 });
     const { collab: a } = openClient(projectId);
@@ -1997,12 +1997,13 @@ describe("unsaved means the server might not have it", () => {
     expect(client.hasUnsavedChanges(a)).toBe(false);
     expect(client.anyUnsavedChanges()).toBe(false);
 
+    // D-203: release no longer destroys at once; the tab drains until the
+    // server's `saved`, so the socket stays open and the same state is reused.
     client.releaseCollaboration(a);
-    expect([WsWebSocket.CLOSING, WsWebSocket.CLOSED]).toContain(socket.readyState);
-    await until(() => socket.readyState === WsWebSocket.CLOSED, "socket closed", 1000);
+    expect(socket.readyState).toBe(WsWebSocket.OPEN);
     const b = client.setupCollaboration(projectId, FILE, INITIAL, () => {}, () => {});
     clients.push(b);
-    expect(b).not.toBe(a);
+    expect(b).toBe(a);
     b.destroy(); // so the server's document has no tab and its GC runs
     await until(() => disk(projectId) === "Hello world!", "server wrote the text", 10_000);
   }, 30_000);

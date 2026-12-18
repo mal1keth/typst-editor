@@ -1316,6 +1316,40 @@ the copy's text (at most 4 MiB, else `"error":"tooLarge"`) or, for a discard, by
 (`"gone":true`). File IO runs off the document's thread; replies go through the send-buffer rule. Deleting a project
 drops its entries.
 
+## D-203: Saves retry after a failure; no-op seqs are not kept; the `applied` acknowledgement
+(1) A failed save (sockets closed 1011, the document stays dirty) arms a retry after `min(60 s, 2 s × 2^(n-1))`
+(n consecutive failures, reset by a successful save), and a writer's frame that changes nothing on a dirty document
+with no save armed arms one; before, a 1011 left the document dirty until the next edit or its GC. (2) A no-op update
+on a clean document is acknowledged at once and adds no applied-seq entry, so fresh sessions no longer grow that
+table. (3) A writer's sync carries `"ackApplied":true` (Rust only), and the server answers a writer's update frame
+with a `seq` by `{"type":"applied","seq":n}` (coalesced like `saved`) unless `saved` went out at once. (4) The web
+client keeps a released tab until the server's `saved` (it used to end it once the send left the browser's buffer,
+which a half-open socket or a failed save made a loss), and with `ackApplied` its unload prompt counts edits the
+server has not applied, instead of guessing from the socket's buffer.
+
+## D-204: Restore relays are marked; one History group per session's restores
+The relay of a restore is `{"type":"update","data":[..],"restore":true,"replaced":<bool>}` (Rust only), so a
+co-writer's tab can say "Another writer's offline changes replaced this file's text" when `replaced` is true. A
+session's replacing restores on one document within 5 minutes share one History group (the group ids live on the
+server's collaboration registry, so a document reset does not split them); `history::record_edit_in_group` records
+with a given group and leaves every other caller unchanged.
+
+## D-205: Per-link anonymous session keys; separate refusal reasons
+An anonymous socket's session key is scoped by the share link that gave it its permission, `anon:<linkId>:<sid>`
+(Node: one `anon:<sid>` namespace), so only holders of the same link could claim a learned session id. Three new 1008
+reasons replace reuses: "Update adds changes from too many clients" (the client cap, was "Update could not be read"),
+"This tab used too many client ids; reload the page" (an update under a client id this session claimed and the claim
+cap evicted, was "Update contains another tab's changes"), and "Update exceeds a structural limit" (scan limits such as
+clock + length past 2^31, Skip structs, GC length caps, unordered or overlapping delete ranges, were "Update could not
+be read"). Truly unreadable bytes keep "Update could not be read".
+
+## D-206: Deleted files stay deleted
+Deleting a file or folder records a tombstone for its canonical path (30 days, at most 10,000, persisted best-effort
+in `DATA_DIR/.ws-deleted.jsonl`, compacted at start-up; deleting the project drops them). A socket that would open or
+join a document whose file is not on disk at a tombstoned path (or under a tombstoned folder) is closed 1008 "This
+file was deleted", so a tab that was offline at the delete no longer brings the file back with its restore; the web
+client shows the reason and offers the tab's unsaved text (D-201). A file that exists on disk is never refused.
+
 ## D-400: Versioned schema migrations (Rust only)
 Decision: `rust-server/src/db/schema.rs` keeps `pub fn migrate(conn: &Connection) -> rusqlite::Result<()>` as the
 entry point (its callers do not change) and runs an ordered list of numbered migrations:

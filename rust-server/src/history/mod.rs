@@ -94,7 +94,16 @@ fn normalize_files(files: Vec<FileChange>) -> Vec<FileChange> {
 /// of those commits waits for an fsync, which on Linux takes milliseconds. Node commits them one
 /// by one too, but with no fsync between (better-sqlite3 runs WAL at synchronous=NORMAL), so its
 /// gap is a fraction of a millisecond.
-pub async fn record_edit(db: &Db, mut edit: RecordEdit) -> Result<(), AppError> {
+pub async fn record_edit(db: &Db, edit: RecordEdit) -> Result<(), AppError> {
+    record_edit_with(db, edit, None).await
+}
+
+/// D-204: records exactly as `record_edit` does, but into `group_id` with no group lookup.
+pub async fn record_edit_in_group(db: &Db, edit: RecordEdit, group_id: String) -> Result<(), AppError> {
+    record_edit_with(db, edit, Some(group_id)).await
+}
+
+async fn record_edit_with(db: &Db, mut edit: RecordEdit, forced_group: Option<String>) -> Result<(), AppError> {
     // D-904: diff text with normalised line endings; drop EOL-only modifies.
     edit.files = normalize_files(std::mem::take(&mut edit.files));
     if edit.files.is_empty() {
@@ -105,8 +114,8 @@ pub async fn record_edit(db: &Db, mut edit: RecordEdit) -> Result<(), AppError> 
     db.call(move |conn| {
         // Immediate: the group lookup and the inserts see and write one state (D-017).
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let mut group_id: Option<String> = None;
-        if edit.source == EditSource::Edit && !edit.new_group {
+        let mut group_id: Option<String> = forced_group;
+        if group_id.is_none() && edit.source == EditSource::Edit && !edit.new_group {
             if let Some(uid) = edit.user_id.as_deref() {
                 let recent: Option<(String, Option<String>)> = tx
                     .query_row(
@@ -223,5 +232,37 @@ mod tests {
         // The connection is usable afterwards (no transaction left open).
         record_edit(&db, edit(vec![modify("a.typ", "5", "6")])).await.unwrap();
         assert_eq!(counts(&reader), (2, 3));
+    }
+
+    /// D-204: a forced group is used as is; `record_edit`'s own grouping is unchanged.
+    #[tokio::test]
+    async fn record_edit_in_group_forces_the_group() {
+        let (_dir, db) = db();
+        let groups = |db: &Db| {
+            db.call_blocking(|c| {
+                let mut st = c.prepare("SELECT group_id FROM edit_history ORDER BY rowid")?;
+                let rows = st.query_map([], |r| r.get::<_, String>(0))?.collect::<Result<Vec<_>, _>>()?;
+                Ok(rows)
+            })
+            .unwrap()
+        };
+        record_edit_in_group(&db, edit(vec![modify("a.typ", "1", "2")]), "G".into()).await.unwrap();
+        record_edit_in_group(&db, edit(vec![modify("a.typ", "2", "3")]), "G".into()).await.unwrap();
+        record_edit(&db, edit(vec![modify("a.typ", "3", "4")])).await.unwrap();
+        record_edit(&db, edit(vec![modify("a.typ", "4", "5")])).await.unwrap();
+        let g = groups(&db);
+        assert_eq!(&g[..2], ["G", "G"]);
+        // `new_group` edits still each get their own group.
+        assert_ne!(g[2], "G");
+        assert_ne!(g[2], g[3]);
+        // A user's recent edit still groups as before.
+        let mut e = edit(vec![modify("a.typ", "5", "6")]);
+        e.user_id = Some("u".into());
+        e.new_group = false;
+        record_edit(&db, e.clone()).await.unwrap();
+        e.files = vec![modify("a.typ", "6", "7")];
+        record_edit(&db, e).await.unwrap();
+        let g = groups(&db);
+        assert_eq!(g[4], g[5]);
     }
 }

@@ -43,13 +43,15 @@ pub struct StructHead {
 pub enum ScanError {
     /// 1008 "Update could not be read".
     Malformed,
+    /// 1008 "Update exceeds a structural limit" (D-205.2): a numeric cap or structural rule, not unreadable bytes.
+    Limit,
     /// 1008 "Update changes something other than the file's text".
     NonText,
     /// The scan held more structs or delete ranges than its caps (D-108.3): refused as too costly.
     TooLarge,
 }
 
-use ScanError::{Malformed, NonText};
+use ScanError::{Limit, Malformed, NonText};
 
 /// lib0's `readVarUint`, with JavaScript number arithmetic: `None` past the end of the input or
 /// when a continued value passes 2⁵³ − 1. The result may be inexact (or NaN) on its last byte.
@@ -80,7 +82,7 @@ impl<'a> Reader<'a> {
         }
     }
 
-    fn u32(&mut self) -> Result<u32, ScanError> { u32::try_from(self.uint()?).map_err(|_| Malformed) }
+    fn u32(&mut self) -> Result<u32, ScanError> { u32::try_from(self.uint()?).map_err(|_| Limit) }
 
     fn byte(&mut self) -> Result<u8, ScanError> {
         self.pos += 1;
@@ -121,7 +123,8 @@ fn walk(frame: &[u8], max_structs: usize, max_ranges: usize) -> Result<Scanned, 
             let start = r.pos;
             let info = r.byte()?;
             let rf = info & 0b1_1111;
-            if rf == 0 || rf >= 10 { return Err(Malformed) } // GC, Skip, unknown
+            if rf == 0 || rf == 10 { return Err(Limit) } // GC, Skip
+            if rf > 10 { return Err(Malformed) } // unknown
             // An origin's clock past u32 is unreadable to yrs (Yjs would hold the item back).
             let origin = if info & 0b1000_0000 != 0 { Some((r.uint()?, r.u32()?)) } else { None };
             let right_origin = if info & 0b0100_0000 != 0 { Some((r.uint()?, r.u32()?)) } else { None };
@@ -195,7 +198,7 @@ fn walk(frame: &[u8], max_structs: usize, max_ranges: usize) -> Result<Scanned, 
         }
     }
     match (over_clock || !ds_ok, foreign_parent) {
-        (true, _) => return Err(Malformed),
+        (true, _) => return Err(Limit),
         (false, true) => return Err(NonText),
         _ => {}
     }
@@ -510,6 +513,7 @@ mod tests {
         b.0
     }
     const M: Result<(), ScanError> = Err(Malformed);
+    const L: Result<(), ScanError> = Err(Limit);
     const N: Result<(), ScanError> = Err(NonText);
     fn res(u: &[u8]) -> Result<(), ScanError> { scan_update_v1(u).map(|_| ()) }
 
@@ -602,13 +606,13 @@ mod tests {
 
     #[test]
     fn refuses_gc_skip_empty_content_and_empty_ranges() {
-        assert_eq!(res(&one_struct(|b| (b.u8(0), b.uint(3)).1, &[0])), M);
-        assert_eq!(res(&one_struct(|b| (b.u8(10), b.uint(3)).1, &[0])), M);
+        assert_eq!(res(&one_struct(|b| (b.u8(0), b.uint(3)).1, &[0])), L);
+        assert_eq!(res(&one_struct(|b| (b.u8(10), b.uint(3)).1, &[0])), L);
         assert_eq!(res(&one_struct(|b| del_item(b, Some((S, 0)), None, 0), &[0])), M);
         assert_eq!(res(&one_struct(|b| str_item(b, Some((S, 0)), None, ""), &[0])), M);
         assert_eq!(res(&v1(&[], &[(S, &[(4, 0)])])), M);
         // ws-security.test.ts:45: a GC of client 200; :61 unreadable bytes.
-        assert_eq!(res(&[1, 1, 200 & 127 | 128, 1, 5, 0, 10, 0]), M);
+        assert_eq!(res(&[1, 1, 200 & 127 | 128, 1, 5, 0, 10, 0]), L);
         assert_eq!(res(&[255, 255, 255, 255]), M);
     }
 
@@ -639,12 +643,12 @@ mod tests {
 
     #[test]
     fn skip_gc_and_zero_length_structs() {
-        assert_eq!(res(&upd(&[(7, 0, &[St::Skip(5)])], &[])), M);
-        assert_eq!(res(&upd(&[(7, 0, &[St::Del(1), St::Skip(2), St::Del(1)])], &[])), M);
-        assert_eq!(res(&upd(&[(7, 0, &[St::Gc(1)])], &[])), M);
-        assert_eq!(res(&upd(&[(7, 0, &[St::Gc(8_388_607)]), (8, 0, &[St::Gc(2)])], &[])), M);
-        assert_eq!(res(&upd(&[(7, 0, &[St::Gc(0)])], &[])), M);
-        assert_eq!(res(&upd(&[(7, 0, &[St::Del(1), St::Gc(1)])], &[])), M);
+        assert_eq!(res(&upd(&[(7, 0, &[St::Skip(5)])], &[])), L);
+        assert_eq!(res(&upd(&[(7, 0, &[St::Del(1), St::Skip(2), St::Del(1)])], &[])), L);
+        assert_eq!(res(&upd(&[(7, 0, &[St::Gc(1)])], &[])), L);
+        assert_eq!(res(&upd(&[(7, 0, &[St::Gc(8_388_607)]), (8, 0, &[St::Gc(2)])], &[])), L);
+        assert_eq!(res(&upd(&[(7, 0, &[St::Gc(0)])], &[])), L);
+        assert_eq!(res(&upd(&[(7, 0, &[St::Del(1), St::Gc(1)])], &[])), L);
         assert_eq!(res(&upd(&[(7, 0, &[St::Str("")])], &[])), M);
         assert_eq!(res(&upd(&[(7, 0, &[St::Del(0)])], &[])), M);
         assert_eq!(res(&upd(&[(7, 0, &[St::Str("ab"), St::Del(0)])], &[])), M);
@@ -652,7 +656,7 @@ mod tests {
         // A merge with a gap: yrs writes a Skip, as Y.mergeUpdates does.
         let d = ydoc(7);
         let parts: Vec<_> = ["a", "b", "c"].iter().enumerate().map(|(i, c)| edit(&d, |t, x| t.insert(x, i as u32, c))).collect();
-        assert_eq!(res(&yrs::merge_updates_v1([&parts[0], &parts[2]]).unwrap()), M);
+        assert_eq!(res(&yrs::merge_updates_v1([&parts[0], &parts[2]]).unwrap()), L);
         assert_eq!(res(&yrs::merge_updates_v1(&parts).unwrap()), Ok(()));
     }
 
@@ -660,8 +664,8 @@ mod tests {
     fn clock_bounds() {
         let at = |clock: u64, len: u64| res(&upd(&[(7, clock, &[St::Del(len)])], &[]));
         assert_eq!(at(MAX_CLOCK - 10, 10), Ok(()));
-        assert_eq!(at(MAX_CLOCK - 10, 11), M);
-        assert_eq!(at(1 << 40, 1), M);
+        assert_eq!(at(MAX_CLOCK - 10, 11), L);
+        assert_eq!(at(1 << 40, 1), L);
         assert_eq!(res(&upd(&[(7, 0, &[St::Del(1 << 56), St::Del(1 << 54)])], &[])), M);
         // A yrs-built item moved to end past 2³¹.
         let d = ydoc(7);
@@ -669,7 +673,7 @@ mod tests {
         let bytes = state(&d);
         assert_eq!(bytes[..4], [1, 1, 7, 0]);
         let moved = |clock: u64| res(&[&[1, 1, 7][..], &Bytes::default().tap(|b| b.uint(clock)).0[..], &bytes[4..]].concat());
-        assert_eq!(moved(MAX_CLOCK - 2), M);
+        assert_eq!(moved(MAX_CLOCK - 2), L);
         assert_eq!(moved(MAX_CLOCK - 3), Ok(()));
     }
 
@@ -680,11 +684,11 @@ mod tests {
             res(&one_struct(|b| str_item(b, origin, right, "x"), &[0]))
         };
         assert_eq!(with(Some((12345, MAX_CLOCK - 1)), None), Ok(()));
-        assert_eq!(with(Some((12345, MAX_CLOCK)), None), M);
-        assert_eq!(with(Some((12345, u64::from(u32::MAX))), None), M);
+        assert_eq!(with(Some((12345, MAX_CLOCK)), None), L);
+        assert_eq!(with(Some((12345, u64::from(u32::MAX))), None), L);
         assert_eq!(with(None, Some((12345, MAX_CLOCK - 1))), Ok(()));
-        assert_eq!(with(None, Some((12345, MAX_CLOCK))), M);
-        assert_eq!(with(Some((12345, 3)), Some((12345, MAX_CLOCK))), M);
+        assert_eq!(with(None, Some((12345, MAX_CLOCK))), L);
+        assert_eq!(with(Some((12345, 3)), Some((12345, MAX_CLOCK))), L);
     }
 
     #[test]
@@ -708,13 +712,13 @@ mod tests {
     fn delete_sets() {
         let ds = |r: &[(u64, u64)]| res(&upd(&[], &[(3, r)]));
         assert_eq!(ds(&[(0, 2), (2, 3), (10, 1)]), Ok(()));
-        assert_eq!(ds(&[(0, 5), (4, 2)]), M);
-        assert_eq!(ds(&[(0, 20_000), (0, 20_000)]), M);
-        assert_eq!(ds(&[(10, 1), (0, 1)]), M);
-        assert_eq!(res(&upd(&[], &[(3, &[(0, 5)]), (3, &[(2, 1)])])), M);
+        assert_eq!(ds(&[(0, 5), (4, 2)]), L);
+        assert_eq!(ds(&[(0, 20_000), (0, 20_000)]), L);
+        assert_eq!(ds(&[(10, 1), (0, 1)]), L);
+        assert_eq!(res(&upd(&[], &[(3, &[(0, 5)]), (3, &[(2, 1)])])), L);
         assert_eq!(res(&upd(&[], &[(3, &[(0, 5)]), (4, &[(0, 5)])])), Ok(()));
         assert_eq!(ds(&[(MAX_CLOCK - 5, 5)]), Ok(()));
-        assert_eq!(ds(&[(MAX_CLOCK - 5, 6)]), M);
+        assert_eq!(ds(&[(MAX_CLOCK - 5, 6)]), L);
         assert_eq!(ds(&[(0, 1 << 56)]), M);
         assert_eq!(ds(&[(0, 0)]), M);
         assert_eq!(ds(&[(0, 2), (5, 0)]), M);
