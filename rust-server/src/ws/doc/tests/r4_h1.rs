@@ -23,6 +23,8 @@ async fn attach_unread(
         seq_key: format!("u:session{id:04}"),
         owner_sid: format!("sid:session{id:04}"),
         revoke: Default::default(),
+        wire: crate::ws::wire::Wire::V2,
+        resume: None,
     };
     let (reply, r) = oneshot::channel();
     tx.send(DocCmd::Attach { conn, missing: false, reply }).unwrap();

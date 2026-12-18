@@ -41,15 +41,13 @@ use super::protocol::{
     SEND_BUFFER_FULL, SERVER_ERROR, SHUTTING_DOWN, SLOW_DOWN, UNAUTHORIZED,
 };
 use super::sessions::session_keys;
+use super::wire::{self, Resume, Wire};
 use super::types::{ConnInit, DocCmd, FramePermit, Out, Permission};
 use super::{canonical_path, Collab};
 use crate::http::cookies::get_cookie;
 use crate::security::paths::decode_path_tail;
 use crate::security::rate_limit::client_ip;
 use crate::state::AppState;
-
-/// `YJS_PROTOCOL_VERSION`: what `?v=` must be (H2).
-const PROTOCOL_VERSION: &str = "2";
 
 /// How long a refused socket waits for the client's answer to its close.
 const CLOSE_LINGER: Duration = Duration::from_secs(2);
@@ -75,6 +73,10 @@ pub(crate) struct Accepted {
     pub session: Option<String>,
     /// D-094: the client's IP (X-Real-IP, else the TCP peer, by D-022's `client_ip`, D-118 G4), for the reader connect bucket.
     pub client_ip: String,
+    /// D-211: the protocol the socket speaks (`?v=2` or `?v=3`).
+    pub wire: Wire,
+    /// A v3 resume request (`lineage` and `sv`); always None on v2.
+    pub resume: Option<Resume>,
     /// D-405: when authorization began, so a revoke that lands after it cancels the socket's join.
     pub authorized_at: std::time::Instant,
 }
@@ -97,6 +99,25 @@ pub(crate) fn send_checked(out: &mpsc::UnboundedSender<Out>, queued: &AtomicUsiz
         return false;
     }
     push_text(out, queued, text);
+    true
+}
+
+/// `push_text` for one whole binary message (protocol v3).
+pub fn push_binary(out: &mpsc::UnboundedSender<Out>, queued: &AtomicUsize, bytes: bytes::Bytes) {
+    let n = bytes.len();
+    queued.fetch_add(n, Ordering::SeqCst);
+    if out.send(Out::Binary(bytes)).is_err() {
+        queued.fetch_sub(n, Ordering::SeqCst);
+    }
+}
+
+/// `send_checked` for one whole binary message (protocol v3). False when the socket was closed.
+pub fn send_checked_binary(out: &mpsc::UnboundedSender<Out>, queued: &AtomicUsize, bytes: bytes::Bytes, limit: u64) -> bool {
+    if queued.load(Ordering::SeqCst) as u64 > limit {
+        let _ = out.send(Out::Close(CLOSE_TRY_AGAIN, SEND_BUFFER_FULL.into()));
+        return false;
+    }
+    push_binary(out, queued, bytes);
     true
 }
 
@@ -129,9 +150,7 @@ pub(crate) async fn prepare(
     peer: Option<SocketAddr>,
 ) -> Result<Accepted, Refusal> {
     let query = query.unwrap_or("");
-    if query_param(query, "v").as_deref() != Some(PROTOCOL_VERSION) {
-        return Err((CLOSE_POLICY, OUT_OF_DATE));
-    }
+    let wire = wire::wire_version(query_param(query, "v").as_deref()).ok_or((CLOSE_POLICY, OUT_OF_DATE))?;
     let unauthorized = (CLOSE_POLICY, UNAUTHORIZED);
     let (project_raw, tail_raw) = split_target(path).ok_or(unauthorized)?;
     let project_id = decode_path_tail(project_raw).map_err(|_| unauthorized)?;
@@ -154,7 +173,11 @@ pub(crate) async fn prepare(
         Ok(Some(auth)) => {
             let file_path = canonical_path(&file_path);
             let client_ip = client_ip(headers, peer, &state.config.trusted_proxies);
-            Ok(Accepted { project_id, file_path, auth, session: query_param(query, "session"), client_ip, authorized_at })
+            let resume = match wire {
+                Wire::V3 => wire::parse_resume(query_param(query, "lineage").as_deref(), query_param(query, "sv").as_deref()),
+                Wire::V2 => None,
+            };
+            Ok(Accepted { project_id, file_path, auth, session: query_param(query, "session"), client_ip, authorized_at, wire, resume })
         }
         Ok(None) => Err(unauthorized),
         Err(e) => {
@@ -172,6 +195,7 @@ struct Conn {
     id: u64,
     project_id: String,
     permission: Permission,
+    wire: Wire,
     doc: mpsc::UnboundedSender<DocCmd>,
     /// The socket's `SOCKET_INFLIGHT_FRAMES` frame permits, taken before any bytes (D-083.2).
     frames: Arc<Semaphore>,
@@ -224,6 +248,8 @@ async fn connect(
         seq_key,
         owner_sid,
         revoke: revoke.clone(),
+        wire: a.wire,
+        resume: a.resume.clone(),
     };
     let doc = collab.open(&a.project_id, &a.file_path, init).await?;
     collab.presence().join(&a.project_id, id, a.auth.user, out.clone(), queued.clone(), a.auth.link_id, revoke.clone(), a.auth.session, a.authorized_at);
@@ -231,7 +257,7 @@ async fn connect(
     let socket = (Arc::new(Semaphore::new(socket_cap as usize)), socket_cap);
     let inflight = [socket, (doc.inflight, doc.inflight_cap), collab.ledger().inflight()];
     let frames = Arc::new(Semaphore::new(SOCKET_INFLIGHT_FRAMES));
-    Ok(Conn { id, project_id: a.project_id, permission: a.auth.permission, doc: doc.tx, frames, inflight, revoke, _slot: doc.slot })
+    Ok(Conn { id, project_id: a.project_id, permission: a.auth.permission, wire: a.wire, doc: doc.tx, frames, inflight, revoke, _slot: doc.slot })
 }
 
 /// D-071.1, D-083: one of the socket's frame permits first, then permits for a frame of `len`
@@ -331,7 +357,7 @@ pub(super) async fn write_loop<S, M>(
     close_at: watch::Sender<Option<Instant>>,
 ) where
     S: Sink<M> + Unpin,
-    M: From<Message> + From<super::transport::sink::SyncText>,
+    M: From<Message> + From<super::transport::sink::SyncText> + From<super::transport::sink::SyncBinary>,
 {
     let mut backlog = Backlog::default();
     let mut deadline: Option<Instant> = None;
@@ -367,6 +393,14 @@ pub(super) async fn write_loop<S, M>(
             Out::Sync { head, shared, tail } => {
                 let n = Out::sync_queued_bytes(&head, &shared, tail);
                 (M::from(super::transport::sink::SyncText::new(head, shared, tail)), Some(n))
+            }
+            Out::Binary(b) => {
+                let n = b.len();
+                (M::from(Message::Binary(b)), Some(n))
+            }
+            Out::SyncBin { head, shared, tail } => {
+                let n = Out::sync_bin_queued_bytes(&head, &shared, &tail);
+                (M::from(super::transport::sink::SyncBinary::new(head, shared, tail)), Some(n))
             }
             Out::Close(code, reason) => (M::from(Message::Close(Some(CloseFrame { code, reason: reason.into() }))), None),
         };
@@ -404,6 +438,21 @@ pub(super) async fn write_loop<S, M>(
 /// tungstenite's read error for a message or frame over the size limit (H5, D-034).
 fn is_capacity_error(e: &axum::Error) -> bool {
     e.to_string().starts_with("Space limit exceeded")
+}
+
+/// One message read from a socket, kept as text or (v3 binary) as bytes.
+enum Inbound {
+    Text(String),
+    Binary(Vec<u8>),
+}
+
+impl Inbound {
+    fn len(&self) -> usize {
+        match self {
+            Inbound::Text(t) => t.len(),
+            Inbound::Binary(b) => b.len(),
+        }
+    }
 }
 
 /// What the reader knows about the socket's close (D-072, D-075).
@@ -481,7 +530,7 @@ where
             _ = tokio::time::sleep_until(deadline.unwrap_or_else(Instant::now)), if deadline.is_some() => return false,
             msg = stream.next() => msg,
         };
-        let text = match msg {
+        let frame = match msg {
             None => return false,
             Some(Err(e)) => {
                 let too_big = is_capacity_error(&e);
@@ -490,14 +539,18 @@ where
                 }
                 return too_big;
             }
-            Some(Ok(Message::Text(t))) => t.as_str().to_owned(),
-            Some(Ok(Message::Binary(b))) => String::from_utf8_lossy(&b).into_owned(),
+            Some(Ok(Message::Text(t))) => Inbound::Text(t.as_str().to_owned()),
+            // v2 reads a binary message as UTF-8 text, as `String(event.data)` does; v3 keeps the
+            // bytes, copied (a slice would pin tungstenite's read buffer, D-211 Q3).
+            Some(Ok(Message::Binary(b))) if conn.wire == Wire::V3 => Inbound::Binary(b.to_vec()),
+            Some(Ok(Message::Binary(b))) => Inbound::Text(String::from_utf8_lossy(&b).into_owned()),
             Some(Ok(_)) => continue,
         };
+        let len = frame.len();
         if c.stopped {
             continue;
         }
-        if text.len() > max {
+        if len > max {
             close(&mut c, CLOSE_TOO_BIG, MESSAGE_TOO_BIG);
             continue;
         }
@@ -506,7 +559,7 @@ where
         }
         // The socket is not read while the permits are short; a close meanwhile drops the frame.
         // While it waits, the frame's bytes count in the ledger (D-089).
-        let waiting = collab.ledger().note_waiting(text.len() as u64);
+        let waiting = collab.ledger().note_waiting(len as u64);
         let permit = loop {
             tokio::select! {
                 biased;
@@ -528,7 +581,7 @@ where
                         break None;
                     }
                 }
-                p = take_permits(conn, collab.ledger(), text.len(), collab.limits().inflight_ledger_weight) => break Some(p),
+                p = take_permits(conn, collab.ledger(), len, collab.limits().inflight_ledger_weight) => break Some(p),
             }
         };
         drop(waiting);
@@ -538,7 +591,11 @@ where
             close(&mut c, CLOSE_TRY_AGAIN, ACCESS_CHANGED);
             continue;
         }
-        if conn.doc.send(DocCmd::Frame { conn_id: conn.id, text, permit }).is_err() {
+        let cmd = match frame {
+            Inbound::Text(text) => DocCmd::Frame { conn_id: conn.id, text, permit },
+            Inbound::Binary(bytes) => DocCmd::BinaryFrame { conn_id: conn.id, bytes, permit },
+        };
+        if conn.doc.send(cmd).is_err() {
             close(&mut c, CLOSE_INTERNAL, SERVER_ERROR);
         }
     }
@@ -550,7 +607,7 @@ pub(crate) async fn run_socket<S, M>(socket: S, collab: Collab, decision: Result
 where
     S: Stream<Item = Result<Message, axum::Error>> + Sink<M> + Send + 'static,
     <S as Sink<M>>::Error: Send,
-    M: From<Message> + From<super::transport::sink::SyncText> + Send + 'static,
+    M: From<Message> + From<super::transport::sink::SyncText> + From<super::transport::sink::SyncBinary> + Send + 'static,
 {
     let (sink, mut stream) = socket.split::<M>();
     let (out, rx) = mpsc::unbounded_channel();

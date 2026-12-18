@@ -16,8 +16,8 @@ import {
   type Db,
 } from "../../src/db.js";
 import { request } from "../../src/http.js";
-import { startServer, stopAll, type TestServer } from "../../src/server.js";
 import { TARGET } from "../../src/target.js";
+import { startServer, stopAll, type TestServer } from "../../src/server.js";
 import { connect, docText, settle, syncDoc, until, type ConnectOptions, type WsConn } from "../../src/ws.js";
 
 const OUT_OF_DATE = "This page is out of date. Reload it to keep editing.";
@@ -430,9 +430,10 @@ describe("H2: protocol version", () => {
   for (const [label, v] of [
     ["missing", null],
     ["1", "1"],
-    ["3", "3"],
+    ["4", "4"],
     ["empty", ""],
     ["2.0", "2.0"],
+    ["3.0", "3.0"],
   ] as const) {
     it(`v=${label}: upgrade, then close 1008 with the out-of-date reason, no message`, async () => {
       const w = await world();
@@ -441,6 +442,20 @@ describe("H2: protocol version", () => {
       expect(c.count()).toBe(0);
     });
   }
+
+  // D-211: Node speaks v2 only and refuses v=3; the Rust server accepts it (the binary protocol).
+  it(`v=3: ${TARGET === "rust" ? "accepted, the socket stays open and gets a message" : "refused as out of date"}`, async () => {
+    const w = await world();
+    const c = open(w.projectId, "main.typ", { cookie: w.ownerCookie, v: "3" });
+    if (TARGET === "rust") {
+      const gone = await Promise.race([c.closed, new Promise((r) => setTimeout(() => r(null), 500))]);
+      expect(gone).toBeNull();
+      await until(() => c.count() > 0, "a message on a v=3 socket");
+    } else {
+      expect(await c.closed).toEqual({ code: 1008, reason: OUT_OF_DATE });
+      expect(c.count()).toBe(0);
+    }
+  });
 
   it("is checked before authorization", async () => {
     const w = await world();

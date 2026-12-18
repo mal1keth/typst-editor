@@ -27,6 +27,7 @@ pub mod tombstones;
 pub mod transport;
 pub mod types;
 pub mod validate;
+pub mod wire;
 pub mod worker;
 
 use std::collections::{BTreeSet, HashMap};
@@ -299,6 +300,8 @@ fn dup(conn: &ConnInit) -> ConnInit {
         seq_key: conn.seq_key.clone(),
         owner_sid: conn.owner_sid.clone(),
         revoke: conn.revoke.clone(),
+        wire: conn.wire,
+        resume: conn.resume.clone(),
     }
 }
 
@@ -1130,6 +1133,8 @@ mod tests {
             seq_key: identity.to_owned(),
             owner_sid: identity.to_owned(),
             revoke: tokio_util::sync::CancellationToken::new(),
+            wire: crate::ws::wire::Wire::V2,
+            resume: None,
         }
     }
 

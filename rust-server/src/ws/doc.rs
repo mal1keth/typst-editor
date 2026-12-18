@@ -37,6 +37,7 @@ use tokio::runtime::Handle;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::AbortHandle;
 use yrs::updates::decoder::Decode;
+use yrs::updates::encoder::Encode;
 use yrs::{ClientID, Doc, GetString, OffsetKind, Options, ReadTxn, StateVector, Text, TextRef, Transact, Update};
 
 use super::budget::Budgets;
@@ -48,6 +49,7 @@ use super::pool::ApplyPool;
 use super::protocol::{self as proto, CLOSE_GOING_AWAY, CLOSE_TRY_AGAIN};
 use super::scan::{KnownDeletes, TEXT_KEY};
 use super::sessions::SavedSeqs;
+use super::wire::Wire;
 use super::types::{AttachReply, ConnInit, DocCmd, Out, Permission, WsUser};
 use super::validate::Owners;
 
@@ -197,6 +199,10 @@ struct Conn {
     revoke: tokio_util::sync::CancellationToken,
     /// D-202: a recovery get/discard of this socket is running off the actor thread.
     recovery_busy: bool,
+    /// D-211: the protocol the socket speaks.
+    wire: Wire,
+    /// D-211: a v3 resume request, used by the socket's first sync only.
+    resume: Option<super::wire::Resume>,
 }
 
 /// Why the document is being unloaded.
@@ -276,6 +282,8 @@ pub(super) struct Actor {
     last_apply: Option<Instant>,
     mirror: Mirror,
     sync_data: Option<(u64, Arc<str>)>,
+    /// D-211: the v3 shared full sync: version, the whole state, and `section(state vector)`.
+    sync_bin: Option<(u64, bytes::Bytes, bytes::Bytes)>,
     /// Struct count after the last commit, and the estimated bytes (§3.4).
     structs: u64,
     est_bytes: u64,
@@ -377,6 +385,7 @@ impl Actor {
             last_apply: None,
             mirror,
             sync_data: None,
+            sync_bin: None,
             structs: 0,
             est_bytes: 0,
             save_due: None,
@@ -426,6 +435,11 @@ impl Actor {
                 }
                 if self.phase == Phase::Live {
                     self.on_frame(conn_id, &text);
+                }
+            }
+            DocCmd::BinaryFrame { conn_id, bytes, .. } => {
+                if self.phase == Phase::Live {
+                    self.on_binary_frame(conn_id, &bytes);
                 }
             }
             DocCmd::Detach { conn_id } => self.detach(conn_id),
@@ -510,6 +524,8 @@ impl Actor {
             restores: VecDeque::new(),
             revoke: conn.revoke,
             recovery_busy: false,
+            wire: conn.wire,
+            resume: conn.resume,
         });
         self.env.ledger.set_sockets(self.env.gen, self.conns.len());
         // D-078.1: the connect sync is charged to the identity and the process; it never
@@ -581,6 +597,9 @@ impl Actor {
 
     /// S1 (ys:749-770): the whole state, or 1013 for a socket that has not read what it was sent.
     fn send_sync(&mut self, i: usize) {
+        if self.conns[i].wire == Wire::V3 {
+            return self.send_sync_v3(i);
+        }
         let data = self.sync_data();
         let c = &self.conns[i];
         let saved = self.lock_saved().get(&self.key, &c.seq_key);
@@ -592,6 +611,99 @@ impl Actor {
         };
         let head = proto::sync_head(&self.lineage, self.disk_hash.as_deref(), saved, c.missing, c.read_only, !c.read_only, &recovery);
         self.send_sync_checked(i, head, data);
+    }
+
+    /// D-211: the v3 sync. A first sync with a matching lineage and a readable state vector is a
+    /// private diff (`full:false`, up to `DIFF_SYNC_MAX_BYTES`); anything else is the shared full sync.
+    fn send_sync_v3(&mut self, i: usize) {
+        use super::wire::{self, SyncHeader};
+        let resume = self.conns[i].resume.take();
+        let c = &self.conns[i];
+        let saved = self.lock_saved().get(&self.key, &c.seq_key);
+        let recovery = match self.env.registry.recovery() {
+            Some(r) if self.is_account_writer(i) => r.list(&self.env.project_id, &self.env.file_path),
+            _ => Vec::new(),
+        };
+        let header = |full: bool| {
+            wire::sync_header(&SyncHeader {
+                lineage: &self.lineage,
+                full,
+                disk_hash: self.disk_hash.as_deref(),
+                saved_seq: saved,
+                missing: c.missing,
+                read_only: c.read_only,
+                ack_applied: !c.read_only,
+                recovery: &recovery,
+            })
+        };
+        if let Some(r) = resume.filter(|r| r.lineage == self.lineage) {
+            if let Some(sv) = super::scan::decode_state_vector(&r.sv) {
+                let remote = StateVector::from_iter(
+                    sv.into_iter().filter(|(c, _)| *c < (1u64 << 53)).map(|(c, k)| (ClientID::new(c), k)),
+                );
+                let (diff, now) = {
+                    let txn = self.doc.transact();
+                    (txn.encode_state_as_update_v1(&remote), txn.state_vector().encode_v1())
+                };
+                if diff.len() <= wire::DIFF_SYNC_MAX_BYTES {
+                    let frame = wire::encode_frame(wire::TAG_SYNC, &[header(false).as_bytes(), &diff, &now]);
+                    return self.send_binary_checked(i, bytes::Bytes::from(frame));
+                }
+            }
+        }
+        let head = header(true);
+        let (update, tail) = self.sync_bin();
+        let head = bytes::Bytes::from(wire::sync_head(&head, update.len()));
+        self.send_sync_bin_checked(i, head, update, tail);
+    }
+
+    /// The v3 shared full sync, cached per version (D-211 Q5): update and tail from one transaction.
+    fn sync_bin(&mut self) -> (bytes::Bytes, bytes::Bytes) {
+        if let Some((v, u, t)) = &self.sync_bin {
+            if *v == self.version {
+                return (u.clone(), t.clone());
+            }
+        }
+        let (update, sv) = {
+            let txn = self.doc.transact();
+            (txn.encode_state_as_update_v1(&StateVector::default()), txn.state_vector().encode_v1())
+        };
+        let u = bytes::Bytes::from(update);
+        let t = bytes::Bytes::from(super::wire::section(&sv));
+        self.sync_bin = Some((self.version, u.clone(), t.clone()));
+        (u, t)
+    }
+
+    /// `send_checked` for one whole binary message (v3).
+    fn send_binary_checked(&mut self, i: usize, b: bytes::Bytes) {
+        let limit = self.env.limits.sync_buffer_bytes;
+        let c = &mut self.conns[i];
+        if c.closed {
+            return;
+        }
+        if !super::route::send_checked_binary(&c.out, &c.queued, b, limit) {
+            c.closed = true;
+        }
+    }
+
+    /// `send_sync_checked` for v3: the same 1013 rule; `queued` counts `Out::sync_bin_queued_bytes`.
+    fn send_sync_bin_checked(&mut self, i: usize, head: bytes::Bytes, shared: bytes::Bytes, tail: bytes::Bytes) {
+        use std::sync::atomic::Ordering;
+        let limit = self.env.limits.sync_buffer_bytes;
+        let c = &mut self.conns[i];
+        if c.closed {
+            return;
+        }
+        if c.queued.load(Ordering::SeqCst) as u64 > limit {
+            let _ = c.out.send(Out::Close(CLOSE_TRY_AGAIN, proto::SEND_BUFFER_FULL.into()));
+            c.closed = true;
+            return;
+        }
+        let n = Out::sync_bin_queued_bytes(&head, &shared, &tail);
+        c.queued.fetch_add(n, Ordering::SeqCst);
+        if c.out.send(Out::SyncBin { head, shared, tail }).is_err() {
+            c.queued.fetch_sub(n, Ordering::SeqCst);
+        }
     }
 
     /// D-202: not read-only, and signed in by account (never a share link).
@@ -710,7 +822,8 @@ impl Actor {
             (txn.total_blocks(), u64::from(self.text.len(&txn)))
         };
         let l = &self.env.limits;
-        let cached = self.sync_data.as_ref().map_or(0, |(_, d)| d.len() as u64);
+        let cached = self.sync_data.as_ref().map_or(0, |(_, d)| d.len() as u64)
+            + self.sync_bin.as_ref().map_or(0, |(_, u, t)| (u.len() + t.len()) as u64);
         self.structs = structs;
         self.est_bytes = super::ceilings::estimate_bytes(structs, text_bytes, l) + cached;
         self.env.ledger.set(self.env.gen, self.est_bytes);

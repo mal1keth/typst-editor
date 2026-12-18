@@ -285,6 +285,10 @@ Phase C's costly stream (1013, then 1008 on the third strike). The process-wide 
 charged every frame's full time, and so is the identity's recorded spend that picks whom it sheds.
 Node v2 in production today has no budget at all.
 
+v3 frames (D-211) are incremental, so they are charged their own full time (parse, scan and the rest) to session
+and identity; `YJS_V2_CHARGE` governs v2 sockets only. A diff sync for a resuming v3 socket is charged inside the
+connect-sync charge and is capped at `DIFF_SYNC_MAX_BYTES` (256 KiB); above it the socket gets the shared full sync.
+
 One consequence the unit tests show: a single typist at 4× on a V2_MAX document spends about
 1,100 ms/s of whole frames, more than the process bucket's 700 ms/s refill. With nobody else spending,
 the process bucket sheds that identity after about 25 s. At 1× it is about 275 ms/s and fits.
@@ -302,6 +306,7 @@ top of them in tests.
 |---|---|---|---|
 | `YJS_APPLY_DEADLINE_MS` | 600 (D-082; 2000 under D-068.1) | all ASCII digits after trimming, in ms; feeds `Limits::apply_deadline` | the default, as every integer variable |
 | `YJS_MEMORY_BUDGET_MB` | 1536 | all ASCII digits after trimming | the default |
+| `DIFF_SYNC_MAX_BYTES` | 256 KiB (262144), a constant in `ws/wire.rs`, not an environment variable | the largest diff a v3 resume may be answered with (D-211) | not tunable |
 | `YJS_V2_CHARGE` | `reduced` | `reduced` (D-068.3) or `full` (session and identity charged the whole frame: parse + scan + reduce + estimate + apply, Phase C's strict posture); trimmed, case-sensitive | the default, with a warning in the log |
 | `YJS_PROCESS_BUDGET_CORES` | the machine's `available_parallelism` | an integer ≥ 1 after trimming (D-022); D-070 multiplies the process bucket by it: 2,000 ms capacity (D-093.3; 10,000 before PERF-1) and 700 ms/s refill per core, so 4 cores give 8,000 ms and 2,800 ms/s | the default, with a warning in the log |
 | `YJS_LARGE_FRAME_MS` | 25 (D-093.2) | an integer ≥ 1 after trimming (D-022, D-090), in ms of predicted apply at 1×; feeds `Limits::large_frame_ms` | the default, with a warning in the log |

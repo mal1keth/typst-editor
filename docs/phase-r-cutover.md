@@ -197,10 +197,10 @@ variables; ws-limits.md says which ones are tunable.
 - **A writer that alternates edits and non-reading connects can pin memory for up to one stall
   window** (30 s of no 16 KiB progress, D-109, D-102): the shared sync message stays held while its
   socket is pending. The ledger counts it, so relief and growth refusal see it.
-- **The web client sends its whole document state on every change**: about 300 KB per keystroke on
-  large documents. This is the largest remaining cost per
-  honest typist and drives most of the cost bounds above. An incremental-update client is a
-  **post-cut-over follow-up** (not started).
+- **The web client now sends incremental updates (protocol v3, D-211, D-212)**: a keystroke is tens of bytes, not
+  the whole document. v2 stays accepted for one release, so tabs opened before the deploy keep working until they
+  reload; removing v2 is the owner's call. A rollback to Node closes v3 with 1008 OUT_OF_DATE, and open tabs reload
+  into the rollback image's own client (D-213).
 - **Control frames count toward the stall rule** (D-121.2): a socket that sends a ping every few
   seconds while a message is unfinished can keep that fragment alive, but never past the **120 s**
   lifetime of an unfinished message, after which the connection is dropped. When partial-frame

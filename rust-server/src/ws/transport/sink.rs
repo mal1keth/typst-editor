@@ -69,6 +69,8 @@ pub(crate) struct Fragments {
     parts: VecDeque<Bytes>,
     max: usize,
     first: bool,
+    /// A Binary message: cut at any byte, first opcode Binary.
+    binary: bool,
 }
 
 impl Fragments {
@@ -83,7 +85,15 @@ impl Fragments {
         if parts.is_empty() {
             parts.push_back(Bytes::new());
         }
-        Fragments { parts, max: max.max(4), first: true }
+        Fragments { parts, max: max.max(4), first: true, binary: false }
+    }
+
+    /// One binary message made of `parts`, in order; cut at any byte.
+    pub(crate) fn binary(parts: Vec<Bytes>, max: usize) -> Fragments {
+        let mut f = Fragments::parts(parts, max.max(1));
+        f.max = max.max(1);
+        f.binary = true;
+        f
     }
 
     /// The bytes not handed out yet.
@@ -106,11 +116,15 @@ impl Iterator for Fragments {
         }
         let mut cut = self.max.min(rest.len());
         // Back off continuation bytes (10xxxxxx) so the cut is a char boundary.
-        while cut < rest.len() && cut > 0 && rest[cut] & 0xC0 == 0x80 {
+        while !self.binary && cut < rest.len() && cut > 0 && rest[cut] & 0xC0 == 0x80 {
             cut -= 1;
         }
         let payload = rest.split_to(cut);
-        let opcode = if self.first { Data::Text } else { Data::Continue };
+        let opcode = match (self.first, self.binary) {
+            (false, _) => Data::Continue,
+            (true, false) => Data::Text,
+            (true, true) => Data::Binary,
+        };
         self.first = false;
         let fin = self.parts.iter().all(Bytes::is_empty);
         Some(Frame::message(payload, OpCode::Data(opcode), fin))
@@ -152,11 +166,59 @@ impl SyncText {
     }
 }
 
+/// Protocol v3's connect sync as one binary message of three parts: the socket's head, the
+/// document's shared update (never copied) and a tail.
+#[derive(Debug, Clone)]
+pub(crate) struct SyncBinary {
+    head: Bytes,
+    shared: Bytes,
+    tail: Bytes,
+}
+
+impl SyncBinary {
+    pub(crate) fn new(head: Bytes, shared: Bytes, tail: Bytes) -> SyncBinary {
+        SyncBinary { head, shared, tail }
+    }
+
+    /// The length of the whole message.
+    pub(crate) fn len(&self) -> usize {
+        self.head.len() + self.shared.len() + self.tail.len()
+    }
+
+    /// The whole message, copied (messages of at most one fragment, and sinks other than `WsSocket`).
+    pub(crate) fn joined(&self) -> Bytes {
+        let mut v = Vec::with_capacity(self.len());
+        v.extend_from_slice(&self.head);
+        v.extend_from_slice(&self.shared);
+        v.extend_from_slice(&self.tail);
+        Bytes::from(v)
+    }
+
+    /// The frames of the message: the head's, zero-copy slices of the shared update, the tail's.
+    pub(crate) fn fragments(self, max: usize) -> Fragments {
+        Fragments::binary(vec![self.head, self.shared, self.tail], max)
+    }
+}
+
 /// What `run_socket`'s writer hands a socket: a message, or the connect sync in parts.
 #[derive(Debug)]
 pub(crate) enum Outbound {
     Msg(Message),
     Sync(SyncText),
+    SyncBin(SyncBinary),
+}
+
+impl From<SyncBinary> for Outbound {
+    fn from(s: SyncBinary) -> Outbound {
+        Outbound::SyncBin(s)
+    }
+}
+
+/// A binary sync for a sink of plain messages (the socket layer's test sinks): the joined bytes.
+impl From<SyncBinary> for Message {
+    fn from(s: SyncBinary) -> Message {
+        Message::Binary(s.joined())
+    }
 }
 
 impl From<Message> for Outbound {
@@ -308,6 +370,13 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Sink<Outbound> for WsSocket<T> {
             Outbound::Msg(Message::Text(t)) if t.len() > this.out.fragment_bytes => {
                 Fragments::new(Bytes::from(t), this.out.fragment_bytes)
             }
+            Outbound::Msg(Message::Binary(b)) if b.len() > this.out.fragment_bytes => {
+                Fragments::binary(vec![b], this.out.fragment_bytes)
+            }
+            Outbound::SyncBin(s) if s.len() > this.out.fragment_bytes => s.fragments(this.out.fragment_bytes),
+            Outbound::SyncBin(s) => {
+                return Pin::new(&mut this.inner).start_send(TsMessage::Binary(s.joined())).map_err(axum::Error::new);
+            }
             Outbound::Sync(s) if s.len() > this.out.fragment_bytes => s.fragments(this.out.fragment_bytes),
             Outbound::Sync(s) => {
                 let m = TsMessage::Text(TsUtf8Bytes::from(s.joined()));
@@ -443,6 +512,50 @@ mod tests {
         assert_eq!(joined, format!("{head}{shared}}}").as_bytes());
     }
 
+    #[test]
+    fn a_long_binary_is_cut_at_any_byte_into_slices_of_the_one_allocation() {
+        let data = Bytes::from(vec![0x80u8; 100 * 1024 + 3]);
+        let base = data.as_ptr() as usize;
+        let frames: Vec<Frame> = Fragments::binary(vec![data.clone()], FRAGMENT_BYTES).collect();
+        assert_eq!(frames.len(), data.len().div_ceil(FRAGMENT_BYTES));
+        let mut offset = 0;
+        let mut joined = Vec::new();
+        for (i, f) in frames.iter().enumerate() {
+            let want = if i == 0 { Data::Binary } else { Data::Continue };
+            assert_eq!(f.header().opcode, OpCode::Data(want), "frame {i}");
+            assert_eq!(f.header().is_final, i == frames.len() - 1, "frame {i}");
+            let p = f.payload();
+            assert!(!p.is_empty() && p.len() <= FRAGMENT_BYTES, "frame {i}: {}", p.len());
+            assert_eq!(p.as_ptr() as usize, base + offset, "frame {i} is a slice of the message");
+            offset += p.len();
+            joined.extend_from_slice(p);
+        }
+        assert_eq!(joined, data.as_ref());
+    }
+
+    #[test]
+    fn a_binary_sync_never_spans_parts_and_slices_the_shared_update() {
+        let shared = Bytes::from(vec![0x9Au8; 200 * 1024]);
+        let base = shared.as_ptr() as usize;
+        let (head, tail) = (Bytes::from_static(&[1, 0, 0, 0, 2, b'{', b'}', 0, 0]), Bytes::from_static(&[0, 0, 0, 1, 0, 7]));
+        assert_eq!(head.len(), 9);
+        let sync = SyncBinary::new(head.clone(), shared.clone(), tail.clone());
+        assert_eq!(sync.len(), 9 + shared.len() + 6);
+        let frames: Vec<Frame> = sync.fragments(FRAGMENT_BYTES).collect();
+        assert_eq!(frames.len(), 1 + shared.len().div_ceil(FRAGMENT_BYTES) + 1);
+        assert_eq!(frames[0].payload(), &head);
+        assert_eq!(frames.last().unwrap().payload(), &tail);
+        assert!(frames.last().unwrap().header().is_final);
+        let mut offset = 0;
+        for f in &frames[1..frames.len() - 1] {
+            let p = f.payload();
+            assert_eq!(p.as_ptr() as usize, base + offset);
+            offset += p.len();
+        }
+        assert_eq!(offset, shared.len());
+        assert_eq!(frames[0].header().opcode, OpCode::Data(Data::Binary));
+    }
+
     /// A server socket over `CountingIo` (writer config) on a `capacity`-byte duplex, its client.
     async fn pair(
         capacity: usize,
@@ -471,6 +584,23 @@ mod tests {
         assert_eq!(after_big, big.len() as u64 + 4 * frames);
         // Exactly 32 KiB is one frame, as before.
         assert_eq!(counters.written() - after_big, FRAGMENT_BYTES as u64 + 4);
+    }
+
+    #[tokio::test]
+    async fn binary_messages_and_binary_syncs_arrive_as_single_binaries_in_order() {
+        let (mut server, mut client, _) = pair(1024 * 1024).await;
+        let big = Bytes::from((0..100 * 1024).map(|i| (i % 251) as u8).collect::<Vec<u8>>());
+        let (head, tail) = (Bytes::from_static(b"head"), Bytes::from_static(b"tail"));
+        let shared = Bytes::from((0..300 * 1024).map(|i| (i % 241) as u8).collect::<Vec<u8>>());
+        server.send(Outbound::Msg(Message::Binary(big.clone()))).await.unwrap();
+        server.send(Outbound::SyncBin(SyncBinary::new(head.clone(), Bytes::from_static(&[9, 8]), tail.clone()))).await.unwrap();
+        server.send(Outbound::SyncBin(SyncBinary::new(head.clone(), shared.clone(), tail.clone()))).await.unwrap();
+        server.send(Outbound::Msg(Message::Text("after".into()))).await.unwrap();
+        assert_eq!(client.next().await.unwrap().unwrap(), TsMessage::Binary(big));
+        assert_eq!(client.next().await.unwrap().unwrap(), TsMessage::Binary(Bytes::from_static(b"head\x09\x08tail")));
+        let want = [head.as_ref(), shared.as_ref(), tail.as_ref()].concat();
+        assert_eq!(client.next().await.unwrap().unwrap(), TsMessage::Binary(Bytes::from(want)));
+        assert_eq!(client.next().await.unwrap().unwrap(), TsMessage::text("after"));
     }
 
     #[tokio::test]
