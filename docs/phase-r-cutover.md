@@ -224,11 +224,18 @@ variables; ws-limits.md says which ones are tunable.
   rust-server/docs/ws-port.md §10 has every row). Latency rows ran under the 4× VPS emulation, measured at
   3.64× (one thread) and 3.73× (four threads); other rows at the machine's own speed; RSS is macOS's allocator.
   - **Known limit, accepted (D-128): sustained-attack latency.** At a 4× emulated slowdown (macOS) under a
-    sustained multi-identity attack, honest typists stay connected (no 1013, D-119) with p99 587 ms (cores 2)
-    and 977 ms (cores 4), p50 37-45 ms, back to ~40 ms after the attack; the 400 ms target is not met.
-    Production Node today has no such protection. Follow-ups after cut-over: per-identity fair queueing in
-    apply slots and the actor mailbox, earlier shedding at higher core counts, and a re-measurement on the
-    real 2-core VPS.
+    sustained multi-identity attack, honest typists stay connected (no 1013, D-119). Round 4 (v2 typists) had
+    p99 587 ms (cores 2) and 977 ms (cores 4). Stage D (protocol v3 typists, fair actor mailbox and apply slots, a
+    small-frame lane, D-217 to D-219; ws-port.md §11) re-measured both bound rows in one release run, under a
+    harsher emulation (5.39× at four threads): **cores 2 met, p99 144.0 ms; cores 4 not met, p99 442.3 ms**, p50
+    28-30 ms, the first budget refusal at 4.5-4.6 s at both, and no honest tab closed. The same-document flood
+    bound row (a flooder on the typist's own document) also missed: p99 636.3 ms (1,722 ms without D-217/D-219).
+    So the 400 ms target is still not met and the limit stays (D-128 amendment). Left after Stage D: lag shedding
+    (D-220, off by default; at 25 ms it moved the first refusal to 1.3 s and gave p99 434 ms at cores 4), and a
+    re-measurement on the real 2-core VPS before turning it on or choosing `YJS_PROCESS_BUDGET_CORES`.
+  - **Watch item (Stage D run):** whole-state v2 typing on a V2_MAX document at 1× (I12a) had p99 426.6 ms
+    against 82.7 ms in round 4 (no p99 bound; the tab was never closed). Only v2 tabs send whole-state frames, and
+    they go away when v2 is removed.
   - Met under D-128's bounds: H1 partial frames (fragments + pings) RSS growth 80-100 MB against the 128 MB
     bound (live heap +27-30 MiB within the budgets; the rest is macOS allocator retention after the eviction
     burst).

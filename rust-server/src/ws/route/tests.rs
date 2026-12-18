@@ -672,6 +672,7 @@ mod rf2_access;
 mod rf2_presence;
 mod r3_readers;
 mod r5_inflight;
+mod r11_lanes;
 
 /// D-096 / D-203: the writer's backlog keeps at most one `saved` and one `applied`, the latest of
 /// each, each in its own slot; the dropped ones leave `queued`.

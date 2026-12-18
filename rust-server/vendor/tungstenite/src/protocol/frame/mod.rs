@@ -202,14 +202,21 @@ impl FrameCodec {
                     // into a fresh buffer so the frame-sized allocation is freed when the
                     // delivered message drops (the split-off tail would otherwise keep it and
                     // later reserves would reuse all of it). The capacity is taken before the
-                    // split: afterwards it only counts the tail's room.
+                    // split: afterwards it only counts the tail's room. Up to twice
+                    // `in_buf_max_read` is kept, as `bytes` doubles a full buffer by itself
+                    // (otherwise busy small-frame streams take this branch too). A longer
+                    // leftover (a large `from_partially_read` part) is left to drain first, or
+                    // every frame in it would copy the rest again (quadratic).
                     let capacity = self.in_buffer.capacity();
                     let payload = self.in_buffer.split_to(len);
-                    if capacity > self.in_buf_max_read.max(64 * 1024) {
-                        let mut fresh =
-                            BytesMut::with_capacity(self.in_buf_max_read.max(self.in_buffer.len()));
+                    if capacity > self.in_buf_max_read.saturating_mul(2).max(64 * 1024)
+                        && self.in_buffer.len() < self.in_buf_max_read
+                    {
+                        let mut fresh = BytesMut::with_capacity(self.in_buf_max_read);
                         fresh.extend_from_slice(&self.in_buffer);
                         self.in_buffer = fresh;
+                        #[cfg(test)]
+                        SHRINKS.with(|c| c.set(c.get() + 1));
                     }
                     break payload;
                 }
@@ -303,6 +310,12 @@ impl FrameCodec {
 
         Ok(())
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Counts D-127 buffer replacements on this thread (tests only).
+    static SHRINKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
@@ -427,5 +440,29 @@ mod tests {
         }
         assert!(codec.read_frame(&mut stream, None, false, true).unwrap().is_none());
         assert!(codec.in_buffer.capacity() <= limit, "capacity {}", codec.in_buffer.capacity());
+    }
+
+    // D-127 amendment (D19, upstream #588): a large pre-read part holding many small frames
+    // must not replace the buffer on every frame (that copies the rest each time: quadratic).
+    #[test]
+    fn large_partial_read_of_small_frames_does_not_shrink_per_frame() {
+        const FRAME: usize = 1024;
+        const COUNT: usize = 4 * 1024;
+        let mut part = Vec::new();
+        for _ in 0..COUNT {
+            part.push(0x82);
+            part.push(126);
+            part.extend_from_slice(&(FRAME as u16).to_be_bytes());
+            part.resize(part.len() + FRAME, 0xab);
+        }
+        let mut codec = FrameCodec::from_partially_read(part, 16 * 1024);
+        let mut stream = Cursor::new(Vec::new());
+        super::SHRINKS.with(|c| c.set(0));
+        for _ in 0..COUNT {
+            let frame = codec.read_frame(&mut stream, None, false, true).unwrap().unwrap();
+            assert_eq!(frame.into_payload().len(), FRAME);
+        }
+        let shrinks = super::SHRINKS.with(|c| c.get());
+        assert!(shrinks <= 2, "{shrinks} buffer replacements for {COUNT} frames");
     }
 }

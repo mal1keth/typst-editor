@@ -570,3 +570,67 @@ async fn a_worker_exits_at_eof() {
     assert!(rest.is_empty());
     assert_eq!(workers(), Vec::<String>::new());
 }
+
+/// Removes the worker apply delay hook when dropped (the pool passes it to its processes).
+#[cfg(debug_assertions)]
+struct ApplyDelay;
+
+#[cfg(debug_assertions)]
+impl Drop for ApplyDelay {
+    fn drop(&mut self) {
+        std::env::remove_var(typst_editor_server::ws::worker::TEST_APPLY_DELAY_ENV);
+    }
+}
+
+/// With one small slot, user:a's four jobs at t0 and user:b's one 20 ms later: the order they finish in.
+#[cfg(debug_assertions)]
+async fn slot_finish_order(fair: bool) -> Vec<&'static str> {
+    std::env::set_var(typst_editor_server::ws::worker::TEST_APPLY_DELAY_ENV, "150:0");
+    let _delay = ApplyDelay;
+    let pool = ApplyPool::with_fairness(
+        PoolConfig { small_slots: 1, apply_deadline: Duration::from_secs(5), ..config() },
+        fair,
+    );
+    let names = ["a1", "a2", "a3", "a4", "b1"];
+    let mut docs = Vec::new();
+    for (i, _) in names.iter().enumerate() {
+        let doc = server_doc("Hello world");
+        load(&pool, i as u64 + 1, &doc).await;
+        docs.push(doc);
+    }
+    let done = Arc::new(SyncMutex::new(Vec::new()));
+    let mut tasks = Vec::new();
+    for (i, name) in names.iter().enumerate() {
+        if i == 4 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let who: Arc<str> = Arc::from(if i < 4 { "user:a" } else { "user:b" });
+        let u = insert(&tab_of(&docs[i], 100 + i as u64), 0, "x");
+        let (pool, done) = (pool.clone(), done.clone());
+        let name = *name;
+        tasks.push(tokio::spawn(async move {
+            let r = pool.apply(i as u64 + 1, Some(who), u).await;
+            assert_applied(&r, false);
+            done.lock().unwrap().push(name);
+        }));
+        // a1 must hold the slot before a2..a4 queue behind it.
+        if i == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+    for t in tasks {
+        t.await.unwrap();
+    }
+    finish(&pool).await;
+    let order = done.lock().unwrap().clone();
+    order
+}
+
+/// D-218: a slot is handed to waiting identities in turn, so b's one job finishes third, not last.
+#[cfg(debug_assertions)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_slot_serves_waiting_identities_in_turn() {
+    let _serial = SERIAL.lock().await;
+    assert_eq!(slot_finish_order(true).await, vec!["a1", "a2", "b1", "a3", "a4"]);
+    assert_eq!(slot_finish_order(false).await, vec!["a1", "a2", "a3", "a4", "b1"]);
+}

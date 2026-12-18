@@ -83,7 +83,7 @@ impl AppState {
         let project_locks = crate::locks::ProjectLocks::default();
         // Apply processes are this binary run with `--collab-worker`; they spawn on first use.
         let limits = Limits::from_config(&config);
-        let pool = ApplyPool::new(PoolConfig {
+        let pool = ApplyPool::with_fairness(PoolConfig {
             exe: std::env::current_exe().map_err(AppError::internal)?,
             small_slots: limits.apply_workers,
             apply_deadline: limits.apply_deadline,
@@ -92,7 +92,7 @@ impl AppState {
             large_structs: limits.large_structs,
             quarantine_for: limits.quarantine_for,
             idle_drop: limits.idle_drop,
-        });
+        }, limits.fair_slots != 0);
         let collab = Collab::new(CollabDeps {
             config: config.clone(),
             db: db.clone(),

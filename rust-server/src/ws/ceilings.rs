@@ -142,7 +142,8 @@ pub fn relief(budget: u64, docs: &[(u64, Usage)], now: Instant, idle_after: Dura
 /// in-flight frame semaphore (D-071.2). A frame holding its permits is charged
 /// `INFLIGHT_LEDGER_WEIGHT` x its bytes (D-117.1, `charge_inflight`) until its actor drops it,
 /// and a frame read and still waiting for its permits counts its bytes (D-089); both count in
-/// `total`, `over_budget` and `relief`, but never in `refuses_growth`: only documents refuse growth.
+/// `total`, `over_budget` and `relief`, but never in `refuses_growth`: only documents refuse growth. D-215: the scan's own vectors (`scan_charge`)
+/// count the same way while a frame is scanned, reduced and estimated.
 #[derive(Debug, Clone)]
 pub struct MemoryLedger {
     inner: Arc<Mutex<Ledger>>,
@@ -157,6 +158,8 @@ pub struct MemoryLedger {
     overhead: Arc<AtomicU64>,
     /// D-209: text bytes queued in all documents' history queues; counted like `overhead`.
     history: Arc<std::sync::atomic::AtomicUsize>,
+    /// D-215: bytes of the scan walk's own vectors while a frame is scanned, reduced and estimated.
+    scan: Arc<AtomicU64>,
 }
 
 #[derive(Debug)]
@@ -190,6 +193,33 @@ impl Drop for WaitingBytes {
     }
 }
 
+/// The scan walk's vector bytes counted in the ledger until the guard drops (D-215).
+#[derive(Debug)]
+#[must_use = "the bytes leave the ledger when the guard is dropped"]
+pub struct ScanCharge {
+    scan: Arc<AtomicU64>,
+    bytes: u64,
+}
+
+impl ScanCharge {
+    /// Counts `n` more bytes.
+    pub fn add(&mut self, n: u64) {
+        self.scan.fetch_add(n, Ordering::SeqCst);
+        self.bytes += n;
+    }
+
+    /// Bytes this guard holds now.
+    pub fn bytes(&self) -> u64 {
+        self.bytes
+    }
+}
+
+impl Drop for ScanCharge {
+    fn drop(&mut self) {
+        self.scan.fetch_sub(self.bytes, Ordering::SeqCst);
+    }
+}
+
 /// A ledger with no budget (nothing is ever over it).
 impl Default for MemoryLedger {
     fn default() -> MemoryLedger {
@@ -215,6 +245,7 @@ impl MemoryLedger {
             waiting: Arc::new(AtomicU64::new(0)),
             overhead: Arc::new(AtomicU64::new(0)),
             history: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            scan: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -271,6 +302,16 @@ impl MemoryLedger {
         WaitingBytes { waiting: self.overhead.clone(), bytes }
     }
 
+    /// D-215: a guard counting the scan's vector bytes (`add`) until it is dropped.
+    pub fn scan_charge(&self) -> ScanCharge {
+        ScanCharge { scan: self.scan.clone(), bytes: 0 }
+    }
+
+    /// D-215: bytes the scans in progress hold now.
+    pub fn scan_bytes(&self) -> u64 {
+        self.scan.load(Ordering::SeqCst)
+    }
+
     /// D-209: the process-wide history byte counter, shared with every `HistoryQueue`.
     pub fn history_total(&self) -> Arc<std::sync::atomic::AtomicUsize> {
         self.history.clone()
@@ -286,6 +327,7 @@ impl MemoryLedger {
     fn frame_bytes(&self) -> u64 {
         self.inflight_charge().saturating_add(self.waiting_bytes()).saturating_add(self.overhead.load(Ordering::SeqCst))
             .saturating_add(self.history.load(Ordering::SeqCst) as u64)
+            .saturating_add(self.scan_bytes())
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Ledger> {
@@ -595,6 +637,28 @@ mod tests {
         drop(p);
         drop(c);
         assert!(!open.over_budget());
+    }
+
+    /// D-215: a scan charge counts like in-flight bytes, never in `refuses_growth`, and leaves on drop.
+    #[test]
+    fn scan_charges_count_in_the_ledger_but_never_refuse_growth() {
+        let now = Instant::now();
+        let ledger = MemoryLedger::new(100);
+        ledger.set(1, 60);
+        let mut charge = ledger.scan_charge();
+        charge.add(30);
+        charge.add(20);
+        assert_eq!(charge.bytes(), 50);
+        assert_eq!(ledger.scan_bytes(), 50);
+        assert_eq!(ledger.clone().scan_bytes(), 50, "clones share the charge");
+        assert_eq!(ledger.total(), 110);
+        assert!(ledger.over_budget());
+        assert!(!ledger.refuses_growth(1), "documents alone are under budget");
+        assert_eq!(ledger.relief(now, Duration::from_secs(30)), vec![Relief::Unload(1)]);
+        drop(charge);
+        assert_eq!(ledger.scan_bytes(), 0);
+        assert_eq!(ledger.total(), 60);
+        assert!(!ledger.over_budget());
     }
 
     /// N10, D-089: bytes in flight count toward the budget, but never make another document

@@ -1,11 +1,16 @@
 //! D-206: deleted files stay deleted. A tombstone records a path deleted over HTTP, so a tab that
 //! was offline at the delete cannot bring the file back with its restore. Best-effort persisted in
-//! `DATA_DIR/.ws-deleted.jsonl` (one `{"p":project,"f":path,"t":ms}` line per delete).
+//! `DATA_DIR/.ws-deleted.jsonl` (one `{"p":project,"h":sha256-hex-of-path,"t":ms}` line per delete, D-227; old `"f":path` lines still load).
 
 use std::collections::HashMap;
 use std::io::{BufRead, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::atomic::AtomicBool;
+#[cfg(test)]
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+#[cfg(not(test))]
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
 
 /// Tombstones expire after 30 days.
 pub const TTL_MS: u64 = 30 * 24 * 3600 * 1000;
@@ -23,19 +28,37 @@ pub const COMPACT_BYTES: u64 = 8 * 1024 * 1024;
 pub const LOAD_MAX_BYTES: u64 = 64 * 1024 * 1024;
 const FILE_NAME: &str = ".ws-deleted.jsonl";
 
+type Hash = [u8; 32];
+
 #[derive(Default)]
 struct State {
-    map: HashMap<(String, String), u64>,
+    map: HashMap<(String, Hash), u64>,
     /// Entries per project (kept in step with `map`).
     counts: HashMap<String, usize>,
     file: Option<PathBuf>,
     /// Bytes appended since the file was last written whole.
     appended: u64,
+    /// Lines recorded while a rewrite is in flight; the rewrite appends them to its temp file before the rename.
+    pending: Vec<String>,
 }
 
 #[derive(Default)]
 pub struct Tombstones {
-    state: Mutex<State>,
+    state: Arc<Mutex<State>>,
+    /// D-227: set while a rewrite runs (changed only with `state` locked); at most one in flight.
+    rewriting: Arc<AtomicBool>,
+    #[cfg(test)]
+    hook: Arc<Hook>,
+}
+
+/// Test-only: slows the rewrite and counts how many run at once.
+#[cfg(test)]
+#[derive(Default)]
+struct Hook {
+    delay_ms: AtomicU64,
+    active: AtomicUsize,
+    max_active: AtomicUsize,
+    started: AtomicUsize,
 }
 
 fn now_ms() -> u64 {
@@ -44,12 +67,123 @@ fn now_ms() -> u64 {
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
-fn line(project_id: &str, path: &str, t: u64) -> String {
-    serde_json::json!({ "p": project_id, "f": path, "t": t }).to_string()
+/// D-227: SHA-256 of the canonical path.
+fn hash_path(path: &str) -> Hash {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(path.as_bytes()).into()
+}
+
+fn hex(h: &Hash) -> String {
+    use std::fmt::Write as _;
+    h.iter().fold(String::with_capacity(64), |mut s, b| {
+        let _ = write!(s, "{b:02x}");
+        s
+    })
+}
+
+fn unhex(s: &str) -> Option<Hash> {
+    if s.len() != 64 || !s.is_ascii() {
+        return None;
+    }
+    let mut h = [0u8; 32];
+    for (i, b) in h.iter_mut().enumerate() {
+        *b = u8::from_str_radix(&s[2 * i..2 * i + 2], 16).ok()?;
+    }
+    Some(h)
+}
+
+fn line(project_id: &str, h: &Hash, t: u64) -> String {
+    serde_json::json!({ "p": project_id, "h": hex(h), "t": t }).to_string()
+}
+
+/// Write the snapshot to `tmp` (create + fsync); the caller renames.
+fn write_snapshot(tmp: &Path, entries: &[(String, Hash, u64)]) -> std::io::Result<()> {
+    let mut f = std::io::BufWriter::new(std::fs::File::create(tmp)?);
+    for (p, h, t) in entries {
+        writeln!(f, "{}", line(p, h, *t))?;
+    }
+    let f = f.into_inner().map_err(std::io::IntoInnerError::into_error)?;
+    f.sync_all()
+}
+
+fn snapshot(map: &HashMap<(String, Hash), u64>) -> Vec<(String, Hash, u64)> {
+    let mut entries: Vec<_> = map.iter().map(|((p, h), t)| (p.clone(), *h, *t)).collect();
+    entries.sort_by_key(|e| e.2);
+    entries
+}
+
+fn tmp_of(file: &Path) -> PathBuf {
+    file.with_file_name(format!("{FILE_NAME}.tmp"))
+}
+
+fn append_lines(path: &Path, lines: &[String]) -> std::io::Result<()> {
+    let mut f = std::fs::OpenOptions::new().create(true).append(true).open(path)?;
+    for l in lines {
+        writeln!(f, "{l}")?;
+    }
+    f.sync_all()
+}
+
+/// The rewrite job (off the runtime thread): write the snapshot, then fold in the lines recorded meanwhile and
+/// rename under the lock (the rename is the only step done holding it).
+fn run_rewrite(
+    state: &Mutex<State>,
+    flag: &AtomicBool,
+    file: &Path,
+    entries: &[(String, Hash, u64)],
+    #[cfg(test)] hook: &Hook,
+) {
+    #[cfg(test)]
+    {
+        let n = hook.active.fetch_add(1, Ordering::SeqCst) + 1;
+        hook.max_active.fetch_max(n, Ordering::SeqCst);
+        hook.started.fetch_add(1, Ordering::SeqCst);
+    }
+    let tmp = tmp_of(file);
+    let written = write_snapshot(&tmp, entries);
+    #[cfg(test)]
+    std::thread::sleep(std::time::Duration::from_millis(hook.delay_ms.load(Ordering::SeqCst)));
+    let lock = || state.lock().unwrap_or_else(|p| p.into_inner());
+    let mut result = written;
+    loop {
+        let mut s = lock();
+        if result.is_err() {
+            // Keep the lines recorded meanwhile: they go to the old file.
+            let lines = std::mem::take(&mut s.pending);
+            if let Err(e) = append_lines(file, &lines) {
+                tracing::warn!("tombstones: could not append to {FILE_NAME}: {e}");
+            }
+            break;
+        }
+        if s.pending.is_empty() {
+            match std::fs::rename(&tmp, file) {
+                Ok(()) => s.appended = 0,
+                Err(e) => result = Err(e),
+            }
+            if result.is_ok() {
+                break;
+            }
+            continue;
+        }
+        let lines = std::mem::take(&mut s.pending);
+        drop(s);
+        result = append_lines(&tmp, &lines);
+        if result.is_err() {
+            // Put them back so the failure branch above writes them to the old file.
+            lock().pending.extend(lines);
+        }
+    }
+    if let Err(e) = result {
+        tracing::warn!("tombstones: could not compact {FILE_NAME}: {e}");
+    }
+    let _guard = lock();
+    flag.store(false, Ordering::SeqCst);
+    #[cfg(test)]
+    hook.active.fetch_sub(1, Ordering::SeqCst);
 }
 
 impl State {
-    fn remove_key(&mut self, key: &(String, String)) {
+    fn remove_key(&mut self, key: &(String, Hash)) {
         if self.map.remove(key).is_some() {
             if let Some(c) = self.counts.get_mut(&key.0) {
                 *c -= 1;
@@ -73,8 +207,8 @@ impl State {
         }
     }
 
-    fn insert(&mut self, project_id: &str, path: &str, t: u64) {
-        let key = (project_id.to_string(), path.to_string());
+    fn insert(&mut self, project_id: &str, h: Hash, t: u64) {
+        let key = (project_id.to_string(), h);
         if self.map.insert(key, t).is_none() {
             *self.counts.entry(project_id.to_string()).or_insert(0) += 1;
         }
@@ -86,27 +220,6 @@ impl State {
             if let Some(p) = busiest {
                 self.evict_oldest_of(&p);
             }
-        }
-    }
-
-    /// Write the whole map to the file (temp file in the same directory, fsync, rename); best effort.
-    fn rewrite(&mut self) {
-        let Some(file) = self.file.clone() else { return };
-        let mut entries: Vec<_> = self.map.iter().collect();
-        entries.sort_by_key(|(_, t)| **t);
-        let tmp = file.with_file_name(format!("{FILE_NAME}.tmp"));
-        let write = || -> std::io::Result<()> {
-            let mut f = std::io::BufWriter::new(std::fs::File::create(&tmp)?);
-            for ((p, path), t) in &entries {
-                writeln!(f, "{}", line(p, path, **t))?;
-            }
-            let f = f.into_inner().map_err(std::io::IntoInnerError::into_error)?;
-            f.sync_all()?;
-            std::fs::rename(&tmp, &file)
-        };
-        match write() {
-            Ok(()) => self.appended = 0,
-            Err(e) => tracing::warn!("tombstones: could not compact {FILE_NAME}: {e}"),
         }
     }
 }
@@ -139,23 +252,35 @@ impl Tombstones {
                     Ok(_) => {}
                 }
                 let Ok(v) = serde_json::from_slice::<serde_json::Value>(&buf) else { continue };
-                let (Some(p), Some(f), Some(t)) = (v["p"].as_str(), v["f"].as_str(), v["t"].as_u64()) else { continue };
+                let (Some(p), Some(t)) = (v["p"].as_str(), v["t"].as_u64()) else { continue };
+                let h = match (v["h"].as_str(), v["f"].as_str()) {
+                    (Some(h), _) => unhex(h),
+                    (None, Some(f)) => Some(hash_path(f)),
+                    _ => None,
+                };
+                let Some(h) = h else { continue };
                 if now.saturating_sub(t) >= TTL_MS {
                     continue;
                 }
-                let key = (p.to_string(), f.to_string());
+                let key = (p.to_string(), h);
                 if state.map.get(&key).is_none_or(|old| *old < t) {
-                    state.insert(p, f, t);
+                    state.insert(p, h, t);
                 }
             }
-            state.rewrite();
+            // Start-up, before anything serves: written inline, in the new format.
+            let tmp = tmp_of(&file);
+            let r = write_snapshot(&tmp, &snapshot(&state.map)).and_then(|()| std::fs::rename(&tmp, &file));
+            match r {
+                Ok(()) => state.appended = 0,
+                Err(e) => tracing::warn!("tombstones: could not compact {FILE_NAME}: {e}"),
+            }
         }
-        Tombstones { state: Mutex::new(state) }
+        Tombstones { state: Arc::new(Mutex::new(state)), ..Tombstones::default() }
     }
 
     /// Replace this index's contents with `other`'s (state.rs fills the Collab's default one).
     pub fn adopt(&self, other: Tombstones) {
-        let new = other.state.into_inner().unwrap_or_else(|p| p.into_inner());
+        let new = std::mem::take(&mut *other.lock());
         *self.lock() = new;
     }
 
@@ -169,17 +294,23 @@ impl Tombstones {
     }
 
     fn record_at(&self, project_id: &str, path: &str, t: u64) {
+        let h = hash_path(path);
         let mut s = self.lock();
-        let key = (project_id.to_string(), path.to_string());
+        let key = (project_id.to_string(), h);
         if let Some(old) = s.map.get(&key).copied() {
             if t.saturating_sub(old) < REFRESH_MS && t >= old {
                 s.map.insert(key, t);
                 return;
             }
         }
-        s.insert(project_id, path, t);
+        s.insert(project_id, h, t);
         let Some(file) = s.file.clone() else { return };
-        let text = line(project_id, path, t);
+        let text = line(project_id, &h, t);
+        if self.rewriting.load(Ordering::SeqCst) {
+            // The rewrite folds this line in before its rename.
+            s.pending.push(text);
+            return;
+        }
         let r = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
@@ -189,10 +320,40 @@ impl Tombstones {
             Ok(()) => {
                 s.appended += text.len() as u64 + 1;
                 if s.appended > COMPACT_BYTES {
-                    s.rewrite();
+                    self.start_rewrite(&s, file);
                 }
             }
             Err(e) => tracing::warn!("tombstones: could not append to {FILE_NAME}: {e}"),
+        }
+    }
+
+    /// D-227: snapshot under the lock (held by the caller), write elsewhere; at most one in flight.
+    fn start_rewrite(&self, s: &State, file: PathBuf) {
+        if self.rewriting.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_err() {
+            return;
+        }
+        let entries = snapshot(&s.map);
+        let state = Arc::clone(&self.state);
+        let flag = Arc::clone(&self.rewriting);
+        #[cfg(test)]
+        let hook = Arc::clone(&self.hook);
+        let job = move || {
+            run_rewrite(
+                &state,
+                &flag,
+                &file,
+                &entries,
+                #[cfg(test)]
+                &hook,
+            );
+        };
+        match tokio::runtime::Handle::try_current() {
+            Ok(h) => {
+                drop(h.spawn_blocking(job));
+            }
+            Err(_) => {
+                drop(std::thread::spawn(job));
+            }
         }
     }
 
@@ -202,19 +363,19 @@ impl Tombstones {
     }
 
     fn covers_at(&self, project_id: &str, path: &str, now: u64) -> bool {
-        let s = self.lock();
+        // Hash outside the lock; the same prefixes as before (the path, then each ancestor folder).
+        let mut hashes = Vec::new();
         let mut cur = path;
         loop {
-            if let Some(t) = s.map.get(&(project_id.to_string(), cur.to_string())) {
-                if now.saturating_sub(*t) < TTL_MS {
-                    return true;
-                }
-            }
+            hashes.push(hash_path(cur));
             match cur.rfind('/') {
                 Some(i) => cur = &cur[..i],
-                None => return false,
+                None => break,
             }
         }
+        let s = self.lock();
+        let project = project_id.to_string();
+        hashes.into_iter().any(|h| s.map.get(&(project.clone(), h)).is_some_and(|t| now.saturating_sub(*t) < TTL_MS))
     }
 
     /// Forget the project's tombstones (the project was deleted). The file keeps its lines until
@@ -230,6 +391,20 @@ impl Tombstones {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The pre-D-227 line format.
+    fn old_line(project_id: &str, path: &str, t: u64) -> String {
+        serde_json::json!({ "p": project_id, "f": path, "t": t }).to_string()
+    }
+
+    /// Wait for an in-flight rewrite to finish.
+    fn wait_idle(t: &Tombstones) {
+        let start = std::time::Instant::now();
+        while t.rewriting.load(Ordering::SeqCst) {
+            assert!(start.elapsed().as_secs() < 30, "rewrite never finished");
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    }
 
     #[test]
     fn records_and_covers_a_path_and_its_descendants() {
@@ -282,9 +457,9 @@ mod tests {
         let now = 10 * TTL_MS;
         let body = format!(
             "{}\n{}\nnot json\n{{\"p\":\"p\"}}\n{}\n",
-            line("p", "old.typ", now - TTL_MS),
-            line("p", "keep.typ", now - 5),
-            line("p", "keep.typ", now - 2),
+            old_line("p", "old.typ", now - TTL_MS),
+            old_line("p", "keep.typ", now - 5),
+            line("p", &hash_path("keep.typ"), now - 2),
         );
         std::fs::write(dir.path().join(FILE_NAME), body).unwrap();
         let t = Tombstones::load_at(dir.path(), now);
@@ -292,7 +467,8 @@ mod tests {
         assert!(!t.covers_at("p", "old.typ", now));
         let text = std::fs::read_to_string(dir.path().join(FILE_NAME)).unwrap();
         assert_eq!(text.lines().count(), 1);
-        assert!(text.contains("keep.typ") && text.contains(&(now - 2).to_string()));
+        assert!(text.contains(&hex(&hash_path("keep.typ"))) && text.contains(&(now - 2).to_string()));
+        assert!(!text.contains("keep.typ"));
         assert!(!dir.path().join(format!("{FILE_NAME}.tmp")).exists());
         // Records append and survive a reload.
         t.record_at("p", "new.typ", now);
@@ -330,20 +506,84 @@ mod tests {
     fn the_file_is_rewritten_past_compact_bytes() {
         let dir = tempfile::tempdir().unwrap();
         let t = Tombstones::load_at(dir.path(), 1_000);
-        let long = "d/".repeat(512 * 1024);
+        // A long project id makes each line big (paths no longer do).
+        let long = "d".repeat(1024 * 1024);
         let mut size_before_rewrite = 0;
         for i in 0..20u64 {
-            t.record_at("p", &long, 1_000 + i * REFRESH_MS);
+            t.record_at(&long, "a.typ", 1_000 + i * REFRESH_MS);
+            wait_idle(&t);
             let size = std::fs::metadata(file_of(dir.path())).unwrap().len();
             assert!(size <= COMPACT_BYTES + 2 * long.len() as u64);
             if size < size_before_rewrite {
                 // Rewritten: one line for the one key.
                 assert!(size < 2 * long.len() as u64 + 100);
+                assert!(!dir.path().join(format!("{FILE_NAME}.tmp")).exists());
                 return;
             }
             size_before_rewrite = size;
         }
         panic!("the file was never rewritten");
+    }
+
+    #[test]
+    fn a_long_path_costs_the_same_as_a_short_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let t = Tombstones::load_at(dir.path(), 1_000);
+        t.record_at("p", "a.typ", 1_000);
+        let short = std::fs::metadata(file_of(dir.path())).unwrap().len();
+        let long = format!("{}.typ", "d/".repeat(1_500));
+        assert_eq!(long.len(), 3_004);
+        t.record_at("p", &long, 1_000);
+        let both = std::fs::metadata(file_of(dir.path())).unwrap().len();
+        assert_eq!(both - short, short);
+        assert!(t.covers_at("p", &long, 1_000));
+    }
+
+    #[test]
+    fn ancestors_are_covered_by_hash() {
+        let t = Tombstones::in_memory();
+        t.record("p", "dir/sub");
+        assert!(t.lock().map.contains_key(&("p".to_string(), hash_path("dir/sub"))));
+        assert!(t.covers("p", "dir/sub/deep/x.typ"));
+        assert!(!t.covers("p", "dir/subx/x.typ"));
+        assert!(!t.covers("p", "dir"));
+    }
+
+    #[test]
+    fn an_old_format_file_loads_and_covers_its_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = 5 * TTL_MS;
+        std::fs::write(file_of(dir.path()), format!("{}\n", old_line("p", "gone/dir", now - 10))).unwrap();
+        let t = Tombstones::load_at(dir.path(), now);
+        assert!(t.covers_at("p", "gone/dir/a.typ", now));
+        let text = std::fs::read_to_string(file_of(dir.path())).unwrap();
+        assert!(text.contains("\"h\"") && !text.contains("\"f\""));
+    }
+
+    #[test]
+    fn covers_does_not_wait_for_a_rewrite_and_only_one_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let t = Tombstones::load_at(dir.path(), 1_000);
+        t.hook.delay_ms.store(600, Ordering::SeqCst);
+        let long = "d".repeat(1024 * 1024);
+        let mut i = 0u64;
+        while !t.rewriting.load(Ordering::SeqCst) {
+            t.record_at(&long, "a.typ", 1_000 + i * REFRESH_MS);
+            i += 1;
+            assert!(i < 40, "no rewrite started");
+        }
+        let start = std::time::Instant::now();
+        assert!(t.covers_at(&long, "a.typ", 1_000 + i * REFRESH_MS));
+        // Records during the rewrite are not lost and start no second rewrite.
+        t.record_at("q", "during.typ", 1_000 + i * REFRESH_MS);
+        t.record_at(&long, "a.typ", 1_000 + (i + 1) * REFRESH_MS + 1);
+        assert!(start.elapsed().as_millis() < 300, "covers/record waited for the rewrite");
+        wait_idle(&t);
+        assert_eq!(t.hook.max_active.load(Ordering::SeqCst), 1);
+        assert_eq!(t.hook.started.load(Ordering::SeqCst), 1);
+        let again = Tombstones::load_at(dir.path(), 1_000 + 100 * REFRESH_MS);
+        assert!(again.covers_at("q", "during.typ", 1_000 + 100 * REFRESH_MS));
+        assert!(again.covers_at(&long, "a.typ", 1_000 + 100 * REFRESH_MS));
     }
 
     #[test]
@@ -354,7 +594,7 @@ mod tests {
         let long = "x".repeat(1024 * 1024);
         let lines = (LOAD_MAX_BYTES / (1024 * 1024)) as usize + 8;
         for i in 0..lines {
-            writeln!(f, "{}", line("p", &format!("{i}/{long}"), now - 10)).unwrap();
+            writeln!(f, "{}", old_line("p", &format!("{i}/{long}"), now - 10)).unwrap();
         }
         drop(f);
         assert!(std::fs::metadata(file_of(dir.path())).unwrap().len() > LOAD_MAX_BYTES);

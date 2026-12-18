@@ -2011,3 +2011,148 @@ fixtures to `rust-server/tests/fixtures/templates/`. Compose builds `rust-server
 (`/app/apps/server/data`, `WORKDIR /app/apps/server`) and the production volume are unchanged. A rollback is now to a
 previous Rust image tag, no longer to Node. D-401's additive-only schema rule existed for the Node rollback; relaxing it
 is now the owner's call (until then it still applies).
+
+## D-127 (amendment, D19): the read buffer shrinks only past twice a read and with little left
+Review of the upstream PR (snapview/tungstenite-rs#588) found two costs in the first condition. A large pre-read part
+holding many small frames replaced the buffer on every frame and copied the rest each time (4 MiB of 1 KiB frames: 794 ms
+against 0.19 ms). And a saturated small-frame stream took the branch about once per ~132 KiB, because `bytes` doubles a
+full buffer past 64 KiB. The buffer is now replaced only when its capacity before the split exceeds
+max(2 x read size, 64 KiB) and the leftover is under one read. A large frame's leftover is under one read, so the
+large-frame behaviour and the R7-TB memory numbers hold. A vendor test counts replacements for the many-small-frames case.
+
+## D-214: Frames in flight are charged 8 x in the ledger, and the process in-flight cap follows the budget (D-117 status)
+D-117's three items are all in the code (the earlier docs said otherwise). (1) A frame holding its in-flight permits is
+charged `inflight_ledger_weight` (8, `YJS_INFLIGHT_LEDGER_WEIGHT`) x its length in the memory ledger
+(`MemoryLedger::charge_weighted`); the charge rides in the frame's permit and leaves when the actor has dispatched the
+frame. While a frame waits for permits its bytes count 1 x (D-089). (2) The process in-flight cap is
+min(`YJS_PROCESS_INFLIGHT_BYTES` 256 MiB, memory budget / (2 x weight)): 96 MiB at the default 1536 MiB budget (D-126).
+The socket cap stays 16 MiB and the document cap 32 MiB. (3) D-089 holds: only document estimates can refuse growth;
+in-flight charges count toward the total, relief and the allocator trim. Tests: `ws/route/tests/r5_inflight.rs`.
+
+## D-215: The scan's own vectors are counted in the ledger while a frame is scanned
+The walk's vectors (the struct records, spans, sections, delete set and the ends map) report each capacity growth to a
+callback; the actor adds it to a scan charge that is dropped when admission returns. It counts like in-flight bytes
+(total, over-budget, relief, the trim) and never refuses growth (D-089). The in-flight weight stays 8: honest v2 frames
+are then over-counted by about 2-4 x their text, which is conservative. Closes the D-108.3/D-109 gap.
+
+## D-216: A v3 binary frame is charged a multiple of its length
+A v3 frame of 4-byte structs holds 2M structs in 8 MiB, under the scan cap, and expands to about 22 x the frame in
+scan records, against the 8 x in-flight charge; v2 JSON needs at least 10 characters per such struct. So a binary frame
+takes in-flight permits and ledger charge for its length x `YJS_BINARY_FRAME_FACTOR` (x the in-flight weight), which
+bounds the structs in flight alike for both protocols. Text frames and the 1009 size check use the real length. Honest
+v3 keystrokes are below the 512-byte permit floor (no change); multi-MB v3 restores wait longer under load and are never
+refused (the charge is clamped to each cap). The factor's value is D-222.
+
+## D-217: The document actor serves frames fairly across identities
+Frames go to a FIFO per shed key (`budget::shed_key`, the key shedding and document caps use), served round robin, one
+frame per turn; a socket's frames keep their order (a socket has one key). Control commands stop the pull and the
+actor's own commands (timers, persist and recovery completions) run first. Barriers (Flush, LiveText, Discard,
+Shutdown, Evict) first run every frame queued before them, so their meaning is unchanged; Detach first runs that
+socket's queued frames; Attach runs at once. Ending the actor answers a pending control and drops queued frames. A key
+with many tabs shares one turn. `fair_mailbox=0` (a test hook) gives FIFO for A/B rows. Gain: an honest keystroke waits
+one frame per active key, not the whole queue.
+
+## D-218: Apply slots are granted fairly across identities
+Each apply slot was a FIFO mutex, so an identity with N documents on a slot got N turns per round. `FairLock`
+(`ws/pool/fairlock.rs`) queues waiters per shed key, serves keys round robin and FIFO within a key, and is
+cancellation-safe (a waiter dropped after its grant passes the lock on). Loads, drops, kills, shutdown and jobs with no
+identity use the key "". `fair_slots=0` keeps FIFO for A/B rows.
+
+## D-219: Small frames have their own in-flight lane
+In-flight semaphores are FIFO, so a keystroke could wait behind queued 8 MiB acquires (N4). Frames of at most
+`small_frame_bytes` (64 KiB) take their document and process permits from small-lane semaphores carved out of the caps
+(small = cap / 8, main = cap - small, so the totals are unchanged: process 84 + 12 MiB, document 28 + 4 MiB at the
+defaults). The socket semaphores and the 1,024-frame cap stay shared, so a socket's frames keep their order, and the
+ledger charge is unchanged. Residual: many tiny frames can fill the small lane, and each still needs a frame permit and
+pays at least 20 us of budget. `small_frame_bytes=0` disables the lane for A/B rows.
+
+## D-220: Lag shedding, off by default
+The process bucket refills cores x 700 ms/s of charged wall time; when the configured cores exceed what the process
+really gets (cores 4 under the 1.6 CPU-s/s clamp, or a shared VPS), it does not go into debt before the box saturates
+(D-128's first refusal at 30.1 s). A probe thread sleeps 20 ms in a loop and records how late it wakes; the median over
+the last second goes to the budgets. When it stays at or above `YJS_SHED_LAG_MS` for 2 s, the process counts as
+overloaded, but only for keys with expensive spend in the window (D-119.2's set); a cheap-only key is never shed for lag.
+`YJS_SHED_LAG_MS` defaults to 0 (off); turning it on in production is the owner's call after the 2-core VPS
+re-measurement (D-223). Failure modes: load from other services on a shared host sheds our heaviest expensive sender
+(1013 "slow down", which the web client's W-1 does not count, D-133); Linux may show little lag, and then it never fires.
+
+## D-221: The allocator trim is configurable, and the apply processes trim too
+`YJS_TRIM_RELEASE_BYTES` (64 MiB) already set the main process's threshold. `YJS_TRIM_CHECK_MS` (10,000; an integer of
+at least 1) sets the main process's check interval, and `YJS_TRIM_RELEASE_BYTES` is passed to the apply processes
+(amends D-129.3's "MALLOC_ARENA_MAX only"), parsed there by the same rule. The 1 s minimum gap between trims stays a
+constant. Linux only, as before.
+
+## D-222: Binary frames are charged 4 x; the D-068.4 follow-ups are closed
+Binary factor. D2 (`rust-server/tests/frame_memory.rs`) measured parse plus admission peaks with a counting allocator:
+v2 keystroke 5.19 x, v2 install 6.09 x (D-117's 8 x holds for honest v2), v3 adversarial (8 MB of 4-byte structs)
+28.07 x, v2 adversarial 16.38 x. So `YJS_BINARY_FRAME_FACTOR` defaults to 4: a binary frame is charged 4 x 8 = 32 x its
+length (at least 28 x) in the in-flight permits, the waiting note and the ledger. With the 96 MiB process in-flight cap
+about one adversarial 8 MB binary frame is admitted at a time, while honest keystrokes use the small-frame lane (D-219).
+v2 adversarial frames' scan memory is covered by D-215.
+D-068.4 follow-ups, all closed (docs only). (a) A cheaper v2 parse: no; v2 is a one-release legacy path, D-068.3's
+reduced charge already shields v2 tabs, and v3 frames have no JSON. (b) Warming KnownDeletes at load: nothing to warm; a
+document is loaded from its text on disk (no delete set) and the server never edits text after load, so KnownDeletes
+always equals the deletes applied since load. (c) Batching yrs block-list inserts: no; the chunked block list made an
+insert O(1,024) and v3 frames are incremental; only pastes and restores insert many blocks, and those are inside the
+limits as measured.
+
+## D-223: Stage D is re-measured with v3 typists
+Honest typists in the latency rows are v3 (what the web client sends); one v2-typist run stays as the comparison with
+D-128's 587 ms. Attackers and flooders stay v2 JSON (costlier per byte, so the stronger attack), and `attack.test.ts`
+gains a pass of the same shapes with a v3 attacker. The parity suite's raw v3 client lives in `tests/parity/src/ws3.ts`.
+The lag probe (D-220) is measured at cores 4 with `YJS_SHED_LAG_MS=25`. Unchanged, with reasons: `large_frame_ms` 25 (the
+prediction does not depend on the wire; the PERF-1 rows recheck it), `YJS_V2_CHARGE` (v2 only, goes with v2),
+`bytes_per_struct` (to be re-measured on Linux, D-128.2) and the in-flight weight 8 (D-222). Bounds are never widened:
+if v3 still misses 400 ms, D-128 stays a known limit.
+
+## D-227: Tombstones store path hashes; the rewrite runs off the runtime thread and outside the lock
+Amends D-225. Tombstone entries are keyed by (project, SHA-256 of the canonical path), so a long path costs a fixed size
+in the map and in each file line; `covers(project, path)` hashes the path and each of its ancestor folders. The file
+format gains a version marker; an old file (path lines) still loads, hashing each path. The compaction rewrite takes a
+snapshot of the map under the lock, releases it, and writes, fsyncs and renames on a blocking thread, with at most one
+rewrite in flight; recording and checking never wait for the disk. Unit tests: a 3,000-character path costs what a short
+one does, ancestors are covered by hash, an old file loads, a rewrite in progress does not block a check, and at most
+one rewrite runs at a time.
+Why: PR #28's re-review found that a rewrite of up to ~37 MB with long paths ran on the runtime thread while holding the
+mutex every WebSocket open takes.
+
+## D-228: A resume whose state vector is clearly behind skips the diff encode
+Amends D-226. Before encoding a private diff, the server computes a lower bound on its size: the sum over the
+document's clients of the clock units the state vector lacks (clients absent from it count from 0). Each missing unit
+adds at least one byte to the diff, so when the bound exceeds `DIFF_SYNC_MAX_BYTES` the socket gets the shared full sync
+at once, with no encode. Otherwise the diff is encoded and its size checked as D-226 says. Unit tests: `sv=AA` on a
+document over 32 KiB never encodes a diff and gets `full:true`; a small gap still gets `full:false`.
+Why: PR #30's final review found that `sv=AA` on a large document cost a full uncached encode on every connect.
+
+## D-230: The attack rows test their claim whatever the runner's speed
+Test only; `attack.test.ts` keeps real budgets (D-224). (1) "accumulated siblings 100 x 200": the claim is that the
+attack is stopped and the other tabs keep their text. On a slow runner the costly-change budget can refuse before the
+estimator does, so the sender's close may be 1013 with the document reset, "too costly" or "slow down"; the row accepts
+any of those (and logs which) and keeps every check that other tabs keep their text. The estimator's integration-steps
+refusal stays pinned by `validation.test.ts` and the `cost.rs` unit tests. (2) "the honest typist on another document":
+the 2,200 ms bound is multiplied by a slowdown factor measured before the attack from a fixed CPU-bound workload in the
+test process (the median of 5 runs against its value on the M1 release reference), clamped to [1, 4]. It is never
+derived from the attack, and on the reference machine the bound is unchanged.
+
+## D-231: On macOS the scan-expansion RSS row runs with MallocSpaceEfficient=1
+The D-215 scan row of `resources-inflight.test.ts` (16 sockets, each sending one 2,000,000-struct frame) starts its
+server with `MallocSpaceEfficient=1` on macOS only; the bound stays idle + budget x 1.6, and on Linux (CI, production)
+the row runs with no allocator setting and must meet the same bound. No server change. Known limit: on macOS,
+libmalloc's large-entry cache keeps freed large blocks resident. Measured: ps RSS peaks of 1.1-1.4 GB with at most one
+frame scanning at a time (D-222 holds), live heap peaking at 323 MB, the ledger at 880 MB; afterwards vmmap showed 1.5 GB
+of empty MALLOC_LARGE and 1.1 GB of empty MALLOC_REALLOC regions, and `malloc_zone_pressure_relief` did not release them.
+With `MallocSpaceEfficient=1` or `MallocLargeCache=0` the peak is 160-245 MB. glibc returns allocations over its mmap
+threshold with munmap, and the trim (D-123, D-221) handles the rest.
+
+## D-128 (amendment, D14): Stage D's re-measurement; the latency limit stays
+Stage D's release run (`rust-server/docs/ws-port.md` §11, `rust-server/docs/ws-stage-d-run.txt`) re-measured item 1
+with v3 typists, the fair mailbox and apply slots and the small-frame lane (D-217 to D-219), under a harsher emulation
+(2.76x one thread, 5.39x four threads). The cores 2 bound row is met: p99 144.0 ms. The cores 4 bound row is not:
+p99 442.3 ms. The same-document flood bound row is not: p99 636.3 ms (1,721.8 ms with the fair mailbox and the small
+lane off). No honest tab was closed in any row, and the first budget refusal came at 4.5-4.6 s at both core counts
+(7.2 s and 30.1 s before). Item 1 therefore stays a known limit. Of its follow-ups, fair queueing in the apply slots and
+the actor mailbox is done (D-217, D-218) and earlier shedding exists but is off by default (D-220); the re-measurement on
+the real 2-core VPS remains, and it also decides lag shedding and `YJS_PROCESS_BUDGET_CORES`.
+Watch item: in the same run, whole-state v2 typing on a V2_MAX document at 1x (I12a) had p99 426.6 ms against 82.7 ms
+in round 4. The row has no p99 bound and the tab was never closed. It affects only v2 tabs, which go away when v2 is
+removed (D-211).

@@ -26,6 +26,17 @@ pub struct Scanned {
     sections: Vec<Section>,
 }
 
+impl Scanned {
+    /// The heap the four vectors hold (capacity x element size): what the metered walk reports (D-215).
+    pub fn heap_bytes(&self) -> u64 {
+        use std::mem::size_of;
+        (self.structs.capacity() * size_of::<StructHead>()
+            + self.ds.capacity() * size_of::<(u64, u32, u32)>()
+            + self.spans.capacity() * size_of::<(usize, usize)>()
+            + self.sections.capacity() * size_of::<Section>()) as u64
+    }
+}
+
 /// One struct of a scanned frame: its place in the clock space, its origins, whether it is
 /// deleted content and its UTF-8 length.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -109,7 +120,17 @@ thread_local! {
     static PEAK_RANGES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-fn walk(frame: &[u8], max_structs: usize, max_ranges: usize) -> Result<Scanned, ScanError> {
+/// Push `item`, reporting any capacity growth (in bytes) to `meter` (D-215).
+fn push_metered<T>(v: &mut Vec<T>, item: T, meter: &mut dyn FnMut(u64)) {
+    let old = v.capacity();
+    v.push(item);
+    let new = v.capacity();
+    if new != old {
+        meter(((new - old) * std::mem::size_of::<T>()) as u64);
+    }
+}
+
+fn walk(frame: &[u8], max_structs: usize, max_ranges: usize, meter: &mut dyn FnMut(u64)) -> Result<Scanned, ScanError> {
     #[cfg(test)]
     WALKS.with(|c| c.set(c.get() + 1));
     let mut r = Reader { b: frame, pos: 0 };
@@ -161,8 +182,8 @@ fn walk(frame: &[u8], max_structs: usize, max_ranges: usize) -> Result<Scanned, 
                 over_clock = true;
             } else {
                 let (clock, len, utf8_len) = (clock as u32, len as u32, u32::try_from(utf8_len).unwrap_or(u32::MAX));
-                structs.push(StructHead { client, clock, len, origin, right_origin, deleted, utf8_len });
-                spans.push((start, r.pos));
+                push_metered(&mut structs, StructHead { client, clock, len, origin, right_origin, deleted, utf8_len }, meter);
+                push_metered(&mut spans, (start, r.pos), meter);
                 #[cfg(test)]
                 PEAK_STRUCTS.with(|c| c.set(c.get().max(structs.len())));
                 if structs.len() > max_structs { return Err(ScanError::TooLarge) }
@@ -170,7 +191,7 @@ fn walk(frame: &[u8], max_structs: usize, max_ranges: usize) -> Result<Scanned, 
             clock = end;
         }
         if structs.len() > first {
-            sections.push(Section { client, first, count: structs.len() - first });
+            push_metered(&mut sections, Section { client, first, count: structs.len() - first }, meter);
         }
     }
     // The delete set: per client (sections of one client together), ranges strictly
@@ -184,12 +205,18 @@ fn walk(frame: &[u8], max_structs: usize, max_ranges: usize) -> Result<Scanned, 
         for _ in 0..n {
             let (clock, len) = (r.uint()?, r.uint()?);
             if len == 0 { return Err(Malformed) }
+            let old_cap = ends.capacity();
+            ends.entry(client).or_insert(0);
+            let new_cap = ends.capacity();
+            if new_cap != old_cap {
+                meter(((new_cap - old_cap) * (std::mem::size_of::<(u64, u64)>() + 1)) as u64);
+            }
             let end = ends.entry(client).or_insert(0);
             let next = clock + len;
             if clock < *end || next > MAX_CLOCK {
                 ds_ok = false;
             } else {
-                ds.push((client, clock as u32, len as u32));
+                push_metered(&mut ds, (client, clock as u32, len as u32), meter);
                 #[cfg(test)]
                 PEAK_RANGES.with(|c| c.set(c.get().max(ds.len())));
                 if ds.len() > max_ranges { return Err(ScanError::TooLarge) }
@@ -207,13 +234,23 @@ fn walk(frame: &[u8], max_structs: usize, max_ranges: usize) -> Result<Scanned, 
 
 /// Scan a whole v1 update (§3.1).
 pub fn scan_update_v1(frame: &[u8]) -> Result<Scanned, ScanError> {
-    walk(frame, usize::MAX, usize::MAX)
+    walk(frame, usize::MAX, usize::MAX, &mut |_| {})
 }
 
 /// [scan_update_v1], stopping with `TooLarge` the moment it holds more than `max_structs` structs
 /// or `max_ranges` delete ranges (D-108.3). Under the caps the result is the same.
 pub fn scan_update_v1_capped(frame: &[u8], max_structs: usize, max_ranges: usize) -> Result<Scanned, ScanError> {
-    walk(frame, max_structs, max_ranges)
+    walk(frame, max_structs, max_ranges, &mut |_| {})
+}
+
+/// [scan_update_v1_capped], reporting every growth of the walk's own vectors (bytes) to `meter` (D-215).
+pub fn scan_update_v1_metered(
+    frame: &[u8],
+    max_structs: usize,
+    max_ranges: usize,
+    meter: &mut dyn FnMut(u64),
+) -> Result<Scanned, ScanError> {
+    walk(frame, max_structs, max_ranges, meter)
 }
 
 /// Decode a lib0 state vector (C4): count, then pairs, last wins, trailing bytes ignored.
@@ -558,6 +595,26 @@ mod tests {
         let plain = scan_update_v1(&f).unwrap();
         assert_eq!((capped.structs.len(), capped.ds.len()), (100, 50));
         assert_eq!((capped.structs, capped.ds), (plain.structs, plain.ds));
+    }
+
+    #[test]
+    fn the_meter_sums_to_the_held_heap() {
+        for (n, r) in [(0, 0), (1, 0), (37, 0), (101, 0)] {
+            let f = big_frame(n, r);
+            let mut sum = 0;
+            let s = scan_update_v1_metered(&f, usize::MAX, usize::MAX, &mut |b| sum += b).unwrap();
+            assert_eq!(sum, s.heap_bytes(), "{n} structs, no delete set");
+        }
+        let f = big_frame(10, 20);
+        let mut sum = 0;
+        let s = scan_update_v1_metered(&f, usize::MAX, usize::MAX, &mut |b| sum += b).unwrap();
+        assert!(sum >= s.heap_bytes(), "the delete set's map counts too: {sum} < {}", s.heap_bytes());
+    }
+
+    #[test]
+    fn the_metered_scan_still_stops_at_cap_plus_one() {
+        assert_eq!(scan_update_v1_metered(&big_frame(101, 0), 100, 100, &mut |_| {}).unwrap_err(), ScanError::TooLarge);
+        assert_eq!(scan_update_v1_metered(&big_frame(0, 51), 100, 50, &mut |_| {}).unwrap_err(), ScanError::TooLarge);
     }
 
     #[test]

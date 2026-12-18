@@ -39,10 +39,12 @@ use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
-use tokio::sync::Mutex;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
+mod fairlock;
+
+use self::fairlock::FairLock;
 use super::ipc::{self, Frame};
 use super::worker::{FLAG_ERROR, FLAG_PENDING};
 
@@ -91,7 +93,7 @@ const MAX_REPLY: usize = 1 << 16;
 #[derive(Debug)]
 struct Shared {
     /// Small slots `0..small`, then LARGE, then quarantine.
-    slots: Vec<Mutex<Option<Proc>>>,
+    slots: Vec<FairLock<Option<Proc>>>,
     small: usize,
     reg: SyncMutex<Registry>,
     /// Cancelled by `shutdown`: ends the job in flight and every queued one.
@@ -146,8 +148,13 @@ fn ms(since: Instant) -> f64 {
 
 impl ApplyPool {
     pub fn new(config: PoolConfig) -> ApplyPool {
+        ApplyPool::with_fairness(config, true)
+    }
+
+    /// D-218: `fair` hands each slot to waiting identities in turn; off, a slot is first come first served.
+    pub fn with_fairness(config: PoolConfig, fair: bool) -> ApplyPool {
         let small = config.small_slots.max(1);
-        let slots = (0..small + 2).map(|_| Mutex::new(None)).collect();
+        let slots = (0..small + 2).map(|_| FairLock::new(None, fair)).collect();
         let shared = Shared {
             slots,
             small,
@@ -177,7 +184,7 @@ impl ApplyPool {
                 self.drop_in(doc, p).await;
             }
         }
-        let mut guard = self.shared.slots[target].lock().await;
+        let mut guard = self.shared.slots[target].lock("").await;
         if self.shared.cancel.is_cancelled() {
             return LoadOutcome::Failed("apply pool shut down".to_owned());
         }
@@ -252,7 +259,8 @@ impl ApplyPool {
                 }
                 return ApplyOutcome::Missing { charge_to: None };
             }
-            let mut guard = self.shared.slots[slot].lock().await;
+            let key = identity.as_deref().map(super::budget::shed_key).unwrap_or_default();
+            let mut guard = self.shared.slots[slot].lock(&key).await;
             if self.shared.cancel.is_cancelled() {
                 return ApplyOutcome::Busy { job_ms: 0.0 };
             }
@@ -296,7 +304,7 @@ impl ApplyPool {
         }
         self.shared.cancel.cancel();
         for slot in &self.shared.slots {
-            let mut guard = slot.lock().await;
+            let mut guard = slot.lock("").await;
             if let Some(mut proc) = guard.take() {
                 let _ = proc.child.start_kill();
                 let _ = proc.child.wait().await;
@@ -413,7 +421,7 @@ impl ApplyPool {
 
     /// Drops `doc`'s mirror from the process that `placed` names, if it is still that process.
     async fn drop_in(&self, doc: u64, placed: Placed) {
-        let mut guard = self.shared.slots[placed.slot].lock().await;
+        let mut guard = self.shared.slots[placed.slot].lock("").await;
         if self.shared.cancel.is_cancelled() || guard.as_ref().map(|p| p.gen) != Some(placed.gen) {
             return;
         }
@@ -511,7 +519,7 @@ impl ApplyPool {
         use super::worker::{OP_TEST_MIRRORS, OP_TEST_MIRRORS_REPLY};
         let mut out = Vec::new();
         for slot in &self.shared.slots {
-            let mut guard = slot.lock().await;
+            let mut guard = slot.lock("").await;
             let Some(proc) = guard.as_mut() else {
                 out.push(None);
                 continue;
@@ -565,10 +573,11 @@ impl ApplyPool {
 }
 
 /// The apply process's whole environment (its own is cleared), from `get` (the server's): PATH,
-/// MALLOC_ARENA_MAX (D-129: glibc's arena cap applies to the apply processes too) and, in debug
+/// MALLOC_ARENA_MAX (D-129: glibc's arena cap applies to the apply processes too), YJS_TRIM_RELEASE_BYTES
+/// (D-221: the apply processes' trim threshold) and, in debug
 /// builds, the apply-delay test hook (worker.rs, EST-1).
 fn worker_env(get: impl Fn(&str) -> Option<OsString>) -> Vec<(&'static str, OsString)> {
-    let mut keys = vec!["PATH", "MALLOC_ARENA_MAX"];
+    let mut keys = vec!["PATH", "MALLOC_ARENA_MAX", "YJS_TRIM_RELEASE_BYTES"];
     // SWARM-PATCH(EST-1): the apply process's env is cleared, so pass the debug-only apply
     // delay test hook (worker.rs) through, in debug builds only.
     #[cfg(debug_assertions)]
@@ -616,12 +625,20 @@ mod tests {
         let server = |k: &str| match k {
             "PATH" => Some(OsString::from("/usr/bin")),
             "MALLOC_ARENA_MAX" => Some(OsString::from("2")),
+            "YJS_TRIM_RELEASE_BYTES" => Some(OsString::from("1048576")),
             "HOME" | "DATA_DIR" | "JWT_SECRET" | "MALLOC_TRIM_THRESHOLD_" => Some(OsString::from("x")),
             _ => None,
         };
         let mut env = worker_env(server);
         env.sort();
-        assert_eq!(env, vec![("MALLOC_ARENA_MAX", OsString::from("2")), ("PATH", OsString::from("/usr/bin"))]);
+        assert_eq!(
+            env,
+            vec![
+                ("MALLOC_ARENA_MAX", OsString::from("2")),
+                ("PATH", OsString::from("/usr/bin")),
+                ("YJS_TRIM_RELEASE_BYTES", OsString::from("1048576")),
+            ]
+        );
         // Unset stays unset.
         assert_eq!(worker_env(|k| (k == "PATH").then(|| OsString::from("/bin"))), vec![("PATH", OsString::from("/bin"))]);
         assert_eq!(worker_env(|_| None), Vec::new());
