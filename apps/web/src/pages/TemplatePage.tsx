@@ -12,6 +12,7 @@ import { Notice } from "@/components/ui/Notice";
 import { PublicNav, SkipLink } from "@/components/Templates/PublicNav";
 import { ActionErrorNotice, TemplateGoneNotice } from "@/components/Templates/ActionErrorNotice";
 import { ErrorsButton } from "@/components/Layout/ErrorsButton";
+import { FilePaneToggle } from "@/components/Layout/FilePaneToggle";
 
 /** Gallery-style page for when the template list cannot show this one. */
 function TemplateUnavailable({ children }: { children: ReactNode }) {
@@ -45,28 +46,36 @@ function TemplateHeader({ template, tools, copying, copyError, onUse }: HeaderPr
       <PublicNav wide />
       <div className="shrink-0 border-b border-hairline bg-ground">
         <div className="flex flex-wrap items-end justify-between gap-x-8 gap-y-4 px-4 py-4 sm:px-6">
-          <div className="min-w-0">
-            {template ? (
-              <>
-                <Link
-                  to={`/templates/${template.category}`}
-                  className="rounded-control text-[13px] text-subtle hover:text-ink hover:underline"
-                >
-                  {categoryLabel(template.category)} templates
-                </Link>
-                <h1 className="mt-1 font-serif text-[26px] leading-tight font-semibold tracking-[-0.01em]">
-                  {template.name}
+          <div className="flex min-w-0 items-start gap-3">
+            {/* Centred on the first line; the icon, not the button, lines up with the edge. */}
+            <FilePaneToggle
+              collapsed={tools.filePaneCollapsed}
+              onToggle={tools.toggleFilePane}
+              className="-mt-1.5 -ml-2"
+            />
+            <div className="min-w-0">
+              {template ? (
+                <>
+                  <Link
+                    to={`/templates/${template.category}`}
+                    className="rounded-control text-[13px] text-subtle hover:text-ink hover:underline"
+                  >
+                    {categoryLabel(template.category)} templates
+                  </Link>
+                  <h1 className="mt-1 font-serif text-[26px] leading-tight font-semibold tracking-[-0.01em]">
+                    {template.name}
+                  </h1>
+                </>
+              ) : (
+                <h1 className="mt-6 h-8">
+                  <span className="sr-only">Loading template…</span>
+                  <span aria-hidden="true" className="block h-6 w-56 rounded-control bg-ink/[.07]" />
                 </h1>
-              </>
-            ) : (
-              <h1 className="mt-6 h-8">
-                <span className="sr-only">Loading template…</span>
-                <span aria-hidden="true" className="block h-6 w-56 rounded-control bg-ink/[.07]" />
-              </h1>
-            )}
-            <div className="mt-1 min-h-5 text-[13px] leading-5 text-subtle">
-              {updated && <p>Last updated {updated}</p>}
-              {note && <p className="max-w-[70ch] text-muted">{note}</p>}
+              )}
+              <div className="mt-1 min-h-5 text-[13px] leading-5 text-subtle">
+                {updated && <p>Last updated {updated}</p>}
+                {note && <p className="max-w-[70ch] text-muted">{note}</p>}
+              </div>
             </div>
           </div>
           <div className="flex flex-wrap items-center gap-3">

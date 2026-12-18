@@ -1,4 +1,4 @@
-import { useEffect, useCallback, useRef, useState, useMemo, useSyncExternalStore, type ReactNode } from "react";
+import { useEffect, useCallback, useLayoutEffect, useRef, useState, useMemo, useSyncExternalStore, type ReactNode } from "react";
 import { Panel, PanelGroup } from "react-resizable-panels";
 import { Link, useSearchParams } from "react-router";
 import { EditorPanel, type EditorHandle } from "@/components/Editor/EditorPanel";
@@ -10,7 +10,13 @@ import { ShareDialog } from "@/components/Share/ShareDialog";
 import { HistoryView } from "@/components/History/HistoryView";
 import { Toolbar } from "@/components/Layout/Toolbar";
 import { ResizeHandle } from "@/components/Layout/ResizeHandle";
-import { iconButtonClasses } from "@/components/ui/Button";
+import {
+  FILE_PANE_ID,
+  FILE_PANE_TOGGLE_ID,
+  installFilePaneShortcut,
+  readFilePaneCollapsed,
+  writeFilePaneCollapsed,
+} from "@/components/Layout/filePane";
 import { cx } from "@/components/ui/cx";
 import { Notice } from "@/components/ui/Notice";
 import { CollabNoticeView } from "@/components/Collab/CollabNoticeView";
@@ -57,6 +63,9 @@ export interface EditorHeaderTools {
   errorCount: number;
   showingErrors: boolean;
   toggleErrors: () => void;
+  /** The file pane's state and its toggle (render a FilePaneToggle with them). */
+  filePaneCollapsed: boolean;
+  toggleFilePane: () => void;
 }
 
 /** Below 768 px one pane shows at a time, chosen with ?view=code|preview. */
@@ -159,8 +168,9 @@ export function EditorLayout({
   const [showHistory, setShowHistory] = useState(false);
   const [historyFileFilter, setHistoryFileFilter] = useState<string | null>(null);
   const [historySelectedFile, setHistorySelectedFile] = useState<string | null>(null);
+  // Templates and phones start collapsed; otherwise the browser's last choice.
   const [sidebarCollapsed, setSidebarCollapsed] = useState(
-    () => layout === "template" || window.matchMedia(NARROW_QUERY).matches,
+    () => layout === "template" || window.matchMedia(NARROW_QUERY).matches || (readFilePaneCollapsed() ?? false),
   );
   // A copy of a template is known only once it loads: collapse then. Done
   // during render (not in an effect) so the panels never mount, or paint,
@@ -801,6 +811,31 @@ export function EditorLayout({
     handleToggleCompilerOutput();
   }, [narrow, mobileView, showCompilerOutput, setMobileView, handleToggleCompilerOutput]);
 
+  // The file pane toggle (header button and shortcut). Reads the state from a
+  // ref, so a second toggle before the re-render still flips it back. Only a
+  // toggle in the default layout on a wide window is remembered.
+  const sidebarCollapsedRef = useRef(sidebarCollapsed);
+  sidebarCollapsedRef.current = sidebarCollapsed;
+  const refocusToggleRef = useRef(false);
+  const rememberFilePane = layout === "default" && !narrow;
+  const toggleFilePane = useCallback(() => {
+    const next = !sidebarCollapsedRef.current;
+    sidebarCollapsedRef.current = next;
+    if (next && document.getElementById(FILE_PANE_ID)?.contains(document.activeElement)) {
+      refocusToggleRef.current = true;
+    }
+    setSidebarCollapsed(next);
+    if (rememberFilePane) writeFilePaneCollapsed(next);
+  }, [rememberFilePane]);
+  useEffect(() => installFilePaneShortcut(window, toggleFilePane), [toggleFilePane]);
+  // Focus that was in the pane would fall to <body> when it unmounts: move it
+  // to the toggle instead. Opening the pane never moves focus.
+  useLayoutEffect(() => {
+    if (!sidebarCollapsed || !refocusToggleRef.current) return;
+    refocusToggleRef.current = false;
+    document.getElementById(FILE_PANE_TOGGLE_ID)?.focus();
+  }, [sidebarCollapsed]);
+
   const headerTools: EditorHeaderTools = {
     exportPdf: handleExportPdf,
     exportingPdf,
@@ -808,6 +843,8 @@ export function EditorLayout({
     errorCount: error ? 1 : 0,
     showingErrors: showCompilerOutput,
     toggleErrors: handleErrorsButton,
+    filePaneCollapsed: sidebarCollapsed,
+    toggleFilePane,
   };
 
   if (loadingProject || !currentProject) {
@@ -860,6 +897,8 @@ export function EditorLayout({
         onCompileModeChange={setCompileMode}
         onCompile={triggerCompile}
         onHistory={!readOnly ? handleToggleHistory : undefined}
+        filePaneCollapsed={sidebarCollapsed}
+        onToggleFilePane={toggleFilePane}
       />}
 
       {notice}
@@ -996,7 +1035,7 @@ export function EditorLayout({
         {!sidebarCollapsed && (
           <>
             <Panel id="sidebar" order={1} defaultSize={sidebarSize} minSize={10} maxSize={30}>
-              <div className="flex h-full flex-col bg-ground">
+              <div id={FILE_PANE_ID} className="flex h-full flex-col bg-ground">
                 <div className="flex-1 overflow-hidden">
                   {showGitHub && !readOnly ? (
                     <GitHubPanel
@@ -1071,7 +1110,7 @@ export function EditorLayout({
                     />
                   )}
                 </div>
-                <div className="flex shrink-0 items-center justify-between gap-2 border-t border-hairline py-1.5 pr-1 pl-3 text-[13px] leading-5 text-muted">
+                <div className="flex shrink-0 items-center gap-2 border-t border-hairline px-3 py-1.5 text-[13px] leading-5 text-muted">
                   <div className="flex min-w-0 items-center gap-2">
                     <div className="flex min-w-0 flex-col">
                       <span className="text-subtle">Typst {TYPST_VERSION.label}</span>
@@ -1121,36 +1160,11 @@ export function EditorLayout({
                       </ul>
                     )}
                   </div>
-                  <button
-                    onClick={() => setSidebarCollapsed(true)}
-                    className={iconButtonClasses()}
-                    aria-label="Collapse sidebar"
-                    title="Collapse sidebar"
-                  >
-                    <svg aria-hidden="true" viewBox="0 0 20 20" className="size-4" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round">
-                      <path d="M12.5 4.5 7 10l5.5 5.5" />
-                    </svg>
-                  </button>
                 </div>
               </div>
             </Panel>
             <ResizeHandle orientation="vertical" label="Resize file tree" />
           </>
-        )}
-
-        {sidebarCollapsed && (
-          <div className="flex shrink-0 flex-col items-center border-r border-hairline bg-ground py-1">
-            <button
-              onClick={() => setSidebarCollapsed(false)}
-              className={iconButtonClasses()}
-              aria-label="Expand sidebar"
-              title="Expand sidebar"
-            >
-              <svg aria-hidden="true" viewBox="0 0 20 20" className="size-4" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round">
-                <path d="M7.5 4.5 13 10l-5.5 5.5" />
-              </svg>
-            </button>
-          </div>
         )}
 
         {/* Main content area: History view OR Editor + Preview */}
