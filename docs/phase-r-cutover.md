@@ -387,6 +387,13 @@ pull) (D-085).
 - Concurrency: Rust serialises writes per project (guest caps can't be raced) and runs GitHub
   syncs to completion if the client disconnects; Node got both for free from its single thread.
 
+- A shared project (`GET /api/shared/{token}/project`) blanks `ownerId` and the three GitHub fields to null (D-430).
+- `CORS_ORIGIN` is normalised once at start: a trailing slash, upper case or a default port no longer breaks the match (D-431).
+- A file write with non-string content (`PUT` and `POST` file routes) answers 400 `Content must be a string`, not Node's 500 (D-432).
+- Template seeding stats `TEMPLATES_DIR` (symlinks and bind mounts work), lets each entry fail alone and requires months 01-12 (D-433).
+- Guest storage caps on HTTP file writes key on the project's owner being a guest, not on the requester (D-434).
+- Re-linking a project to another repository or branch resets its sync sha, and GitHub push, pull and pull preview share a per-user limiter, 20 a minute and 300 an hour, answering 429 (D-437).
+
 - The WebSocket's intentional differences from Node v2 (protections, live text, delete-drops-doc,
   one document per canonical path, the SIGTERM flush and recovery files, link revocation, presence
   checks): `rust-server/docs/ws-port.md` §5.

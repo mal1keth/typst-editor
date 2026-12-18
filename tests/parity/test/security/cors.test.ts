@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { request } from "../../src/http.js";
+import { TARGET } from "../../src/target.js";
 import { startServer, stopAll, type TestServer } from "../../src/server.js";
 
 const ALLOWED = "http://localhost:5173";
@@ -9,11 +10,13 @@ const PREFLIGHT_PATH = "/api/projects/some-id/files/main.typ";
 
 let a: TestServer;
 let b: TestServer;
+let c: TestServer;
 
 beforeAll(async () => {
-  [a, b] = await Promise.all([
+  [a, b, c] = await Promise.all([
     startServer(),
     startServer({ env: { CORS_ORIGIN: OTHER_APP } }),
+    startServer({ env: { CORS_ORIGIN: `${OTHER_APP}/` } }),
   ]);
 });
 
@@ -88,5 +91,29 @@ describe("CORS headers", () => {
     expect(ok.headers["access-control-allow-origin"]).toBe(OTHER_APP);
     const no = await request(b, "GET", "/api/health", { headers: { origin: ALLOWED } });
     expect(no.headers["access-control-allow-origin"]).toBeUndefined();
+  });
+});
+
+// Followups bug 7: Node compares CORS_ORIGIN as written, so a trailing slash never matches a browser's Origin;
+// Rust normalises it at start (D-431). Node's expectations are kept as they are.
+describe("CORS_ORIGIN with a trailing slash", () => {
+  it("matches the Origin without the slash on Rust only", async () => {
+    const res = await request(c, "GET", "/api/health", { headers: { origin: OTHER_APP } });
+    expect(res.status).toBe(200);
+    if (TARGET === "node") expect(res.headers["access-control-allow-origin"]).toBeUndefined();
+    else expect(res.headers["access-control-allow-origin"]).toBe(OTHER_APP);
+  });
+
+  it("is the trusted origin of the same-origin check on Rust only", async () => {
+    const res = await request(c, "POST", "/api/auth/logout", {
+      json: {},
+      headers: { origin: OTHER_APP, "x-real-ip": "198.18.250.1" },
+    });
+    if (TARGET === "node") {
+      expect(res.status).toBe(403);
+      expect(res.json()).toEqual({ error: "Cross-site request refused" });
+    } else {
+      expect(res.status).toBe(200);
+    }
   });
 });

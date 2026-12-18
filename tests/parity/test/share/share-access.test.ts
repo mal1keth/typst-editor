@@ -235,6 +235,39 @@ describe("GET /api/shared/:token/*", () => {
     expect(withCookie.json<{ permission: string }>().permission).toBe("read");
   });
 
+  // Followups bug 6: Node returns the owner's id and GitHub link to anyone holding the link; Rust blanks
+  // them as the public template routes do (D-430).
+  it("project hides the owner's id and GitHub fields from link holders", async () => {
+    const sha = "a".repeat(40);
+    const Q = createProject(server, db, O, { "main.typ": "= Linked\n" }, {
+      name: "Linked",
+      githubRepoFullName: "octo/private",
+      githubBranch: "dev",
+      githubLastSyncSha: sha,
+    });
+    const t = createShareLink(db, Q, O, {});
+    const res = await request(server, "GET", `/api/shared/${t}/project`);
+    expect(res.status).toBe(200);
+    const body = res.json<Record<string, unknown>>();
+    expect(Object.keys(body).sort()).toEqual([...PROJECT_KEYS, "files", "permission"].sort());
+    expect(body.permission).toBe("read");
+    if (TARGET === "node") {
+      expect(body.ownerId).toBe(O);
+      expect(body.githubRepoFullName).toBe("octo/private");
+      expect(body.githubBranch).toBe("dev");
+      expect(body.githubLastSyncSha).toBe(sha);
+    } else {
+      expect(body.ownerId).toBeNull();
+      expect(body.githubRepoFullName).toBeNull();
+      expect(body.githubBranch).toBeNull();
+      expect(body.githubLastSyncSha).toBeNull();
+    }
+    // The owner still sees them.
+    const own = await request(server, "GET", `/api/projects/${Q}`, { cookie: await authCookie(O) });
+    expect(own.status).toBe(200);
+    expect(own.json<Record<string, unknown>>()).toMatchObject({ ownerId: O, githubRepoFullName: "octo/private" });
+  });
+
   it("files-all equals the owner view", async () => {
     const shared = await request(server, "GET", `/api/shared/${tRead}/files-all`);
     expect(shared.status).toBe(200);

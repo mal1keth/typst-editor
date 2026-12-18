@@ -112,11 +112,21 @@ impl Thumbnails {
             }
             self.register_template_project(&id, &slug);
             // Checked in this order: a render that finishes in between has its PNG in place.
-            let busy = lock(&self.inner.active).contains(&slug);
+            // A pending schedule (the seed's own, D-436) counts as busy, so a new template renders once.
+            let busy = self.is_pending_or_active(&slug);
             if !busy && !dir.join(format!("{slug}.png")).exists() {
                 self.schedule(&slug, Duration::ZERO);
             }
         }
+    }
+
+    /// True while a render of `slug` is scheduled (timer pending) or queued/rendering.
+    /// Lock order is `active` then `generations`, as in the timer task, so a timer that
+    /// is firing never shows as neither.
+    fn is_pending_or_active(&self, slug: &str) -> bool {
+        let active = lock(&self.inner.active);
+        let gens = lock(&self.inner.generations);
+        active.contains(slug) || gens.contains_key(slug)
     }
 
     /// Call after a project's files change: schedules a re-render if it is a template.
@@ -151,13 +161,14 @@ impl Thumbnails {
                 _ = tokio::time::sleep(delay) => {}
             }
             {
+                let mut active = lock(&this.inner.active);
                 let mut gens = lock(&this.inner.generations);
                 if gens.get(&slug) != Some(&generation) {
                     return; // replaced by a newer schedule call
                 }
                 gens.remove(&slug);
+                active.insert(slug.clone());
             }
-            lock(&this.inner.active).insert(slug.clone());
             let _ = this.queue().send(slug);
         });
     }
@@ -276,6 +287,19 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(250)).await;
         // Only the last timer fired and cleared the entry.
         assert!(lock(&t.inner.generations).get("a").is_none());
+    }
+
+    #[tokio::test]
+    async fn pending_schedule_counts_as_busy_for_startup() {
+        let dir = tempfile::tempdir().unwrap();
+        let t = test_thumbnails(dir.path());
+        assert!(!t.is_pending_or_active("a"));
+        t.schedule("a", Duration::from_millis(200));
+        assert!(t.is_pending_or_active("a"));
+        assert!(!t.is_pending_or_active("b"));
+        lock(&t.inner.generations).clear();
+        lock(&t.inner.active).insert("a".into());
+        assert!(t.is_pending_or_active("a"));
     }
 
     #[tokio::test]
