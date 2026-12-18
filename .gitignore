@@ -21,4 +21,7 @@ bench/results/
 # Planner-worker swarm scratch (plan, ledger, field guide)
 .swarm/
 
+# vitest cache
+tests/parity/.vitest/
+
 wasm/dist/

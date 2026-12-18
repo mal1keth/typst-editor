@@ -126,6 +126,9 @@ export function EditorLayout({
   const [syncLost, setSyncLost] = useState(false);
   // This tab's text when its pre-connect edits could not be merged; null if none.
   const [unmergedTexts, setUnmergedTexts] = useState<string[]>([]);
+  // Set when the tab's text is offered because the server refused it as too
+  // large to merge live (D-120), instead of the pre-connect merge failure.
+  const [tooLargeToMerge, setTooLargeToMerge] = useState(false);
   const handleSyncLost = useCallback(() => setSyncLost(true), []);
   const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const collabRef = useRef<CollabState | null>(null);
@@ -290,6 +293,7 @@ export function EditorLayout({
     if (!activeFilePath) {
       setSyncLost(false);
       setUnmergedTexts([]);
+      setTooLargeToMerge(false);
     }
     // Templates are read once over HTTP; they never open a websocket.
     if (!activeFilePath || !currentProject || templateSlug) return;
@@ -300,6 +304,7 @@ export function EditorLayout({
     setRestoredOverPath(null);
     setSyncLost(false);
     setUnmergedTexts([]);
+    setTooLargeToMerge(false);
 
     if (collabRef.current) {
       // Unsaved edits keep saving in the background.
@@ -348,6 +353,12 @@ export function EditorLayout({
       // server kept that version in History. Say so; the editor already
       // shows this tab's text.
       () => setRestoredOverPath(activeFilePath),
+      // The server refused this tab's large change as too costly to merge
+      // live and the tab stopped reconnecting: offer its text for download.
+      (text) => {
+        setUnmergedTexts((prev) => [...prev, text]);
+        setTooLargeToMerge(true);
+      },
     );
 
     collabRef.current = collab;
@@ -667,7 +678,9 @@ export function EditorLayout({
       )}
       {unmergedTexts.length > 0 && (
         <Notice tone="warning" className={noticeBar}>
-          Some of your edits could not be merged with the shared version, so the shared version was kept.{" "}
+          {tooLargeToMerge
+            ? "This change was too large to merge live. Download your version to keep it, then reload to see the shared document."
+            : "Some of your edits could not be merged with the shared version, so the shared version was kept."}{" "}
           <button
             type="button"
             onClick={() => {
@@ -692,7 +705,10 @@ export function EditorLayout({
           </button>{" "}
           <button
             type="button"
-            onClick={() => setUnmergedTexts([])}
+            onClick={() => {
+              setUnmergedTexts([]);
+              setTooLargeToMerge(false);
+            }}
             className="rounded-control font-medium text-accent underline underline-offset-2"
           >
             Dismiss
