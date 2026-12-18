@@ -159,6 +159,12 @@ pub struct Config {
     pub yjs_history_process_max_bytes: usize,
     /// `YJS_TRIM_RELEASE_BYTES` (D-123); default 64 * 1024 * 1024.
     pub yjs_trim_release_bytes: u64,
+    /// `YJS_TRIM_CHECK_MS` (D-221): how often the main process checks whether to trim; default 10000.
+    pub yjs_trim_check_ms: Duration,
+    /// `YJS_BINARY_FRAME_FACTOR` (D-216, D-222): the ledger charge factor of a binary frame; default 4.
+    pub yjs_binary_frame_factor: u64,
+    /// `YJS_SHED_LAG_MS` (D-220): lag-shedding threshold in ms; 0 (default) is off.
+    pub yjs_shed_lag_ms: u64,
     /// `SHARE_LINK_MINT_PER_HOUR` (D-107); default 60.
     pub share_link_mint_per_hour: u32,
     /// `SHARE_LINK_MINT_PER_DAY` (D-107); default 500.
@@ -246,7 +252,7 @@ pub fn parse_port_strict(raw: &str) -> Result<u16, ConfigError> {
 }
 
 /// Every variable `from_lookup` reads.
-const ENV_NAMES: [&str; 81] = [
+const ENV_NAMES: [&str; 84] = [
     "PORT", "NODE_ENV", "JWT_SECRET", "DATA_DIR", "BASE_URL", "CORS_ORIGIN", "GITHUB_CLIENT_ID",
     "GITHUB_CLIENT_SECRET", "GITHUB_OAUTH_URL", "GITHUB_API_URL", "WEB_DIST", "TEMPLATES_DIR",
     "TYPST_FONT_DIR", "TEMPLATE_OWNER_GITHUB_LOGIN", "TYPST_BIN", "GUEST_CLEANUP_FIRST_RUN_MS",
@@ -293,6 +299,9 @@ const ENV_NAMES: [&str; 81] = [
     "SHARE_LINK_MINT_PER_DAY",
     "SHARE_LINK_MAX_ACTIVE",
     "ACCESS_SWEEP_MS",
+    "YJS_TRIM_CHECK_MS",
+    "YJS_BINARY_FRAME_FACTOR",
+    "YJS_SHED_LAG_MS",
     "ACCOUNT_QUOTA_MB",
     "MIN_FREE_DISK_MB",
     "HISTORY_PROJECT_MAX_MB",
@@ -487,6 +496,9 @@ impl Config {
             yjs_history_queue_max_bytes: int_usize("YJS_HISTORY_QUEUE_MAX_BYTES", 64 * 1024 * 1024),
             yjs_history_process_max_bytes: int_usize("YJS_HISTORY_PROCESS_MAX_BYTES", 128 * 1024 * 1024),
             yjs_trim_release_bytes: int_pos("YJS_TRIM_RELEASE_BYTES", 64 * 1024 * 1024),
+            yjs_trim_check_ms: Duration::from_millis(int_pos("YJS_TRIM_CHECK_MS", 10_000)),
+            yjs_binary_frame_factor: int_pos("YJS_BINARY_FRAME_FACTOR", 4),
+            yjs_shed_lag_ms: int("YJS_SHED_LAG_MS", 0),
             share_link_mint_per_hour: int_pos("SHARE_LINK_MINT_PER_HOUR", 60).min(u64::from(u32::MAX)) as u32,
             share_link_mint_per_day: int_pos("SHARE_LINK_MINT_PER_DAY", 500).min(u64::from(u32::MAX)) as u32,
             share_link_max_active: int_pos("SHARE_LINK_MAX_ACTIVE", 100).min(u64::from(u32::MAX)) as u32,
@@ -753,11 +765,13 @@ mod tests {
             ("YJS_HISTORY_QUEUE_MAX_BYTES", 64 * 1024 * 1024, Box::new(|c: &Config| c.yjs_history_queue_max_bytes as u64)),
             ("YJS_HISTORY_PROCESS_MAX_BYTES", 128 * 1024 * 1024, Box::new(|c: &Config| c.yjs_history_process_max_bytes as u64)),
             ("YJS_TRIM_RELEASE_BYTES", 64 * 1024 * 1024, Box::new(|c: &Config| c.yjs_trim_release_bytes)),
+            ("YJS_TRIM_CHECK_MS", 10_000, Box::new(|c: &Config| c.yjs_trim_check_ms.as_millis() as u64)),
+            ("YJS_BINARY_FRAME_FACTOR", 4, Box::new(|c: &Config| c.yjs_binary_frame_factor)),
             ("SHARE_LINK_MINT_PER_HOUR", 60, Box::new(|c: &Config| u64::from(c.share_link_mint_per_hour))),
             ("SHARE_LINK_MINT_PER_DAY", 500, Box::new(|c: &Config| u64::from(c.share_link_mint_per_day))),
             ("SHARE_LINK_MAX_ACTIVE", 100, Box::new(|c: &Config| u64::from(c.share_link_max_active))),
         ];
-        assert_eq!(rows.len(), 34);
+        assert_eq!(rows.len(), 36);
         let base = cfg(&[]).unwrap();
         for (name, default, get) in &rows {
             assert_eq!(get(&base), *default, "{name} default");
@@ -768,6 +782,15 @@ mod tests {
             }
         }
         assert_eq!(cfg(&[("YJS_DOC_HEADROOM_PCT", "250")]).unwrap().yjs_doc_headroom_pct, 100);
+    }
+
+    // D-220: YJS_SHED_LAG_MS, 0 is valid (off).
+    #[test]
+    fn d220_shed_lag_env() {
+        assert_eq!(cfg(&[]).unwrap().yjs_shed_lag_ms, 0);
+        assert_eq!(cfg(&[("YJS_SHED_LAG_MS", " 40 ")]).unwrap().yjs_shed_lag_ms, 40);
+        assert_eq!(cfg(&[("YJS_SHED_LAG_MS", "0")]).unwrap().yjs_shed_lag_ms, 0);
+        assert_eq!(cfg(&[("YJS_SHED_LAG_MS", "x")]).unwrap().yjs_shed_lag_ms, 0);
     }
 
     // D-440, D-443: quota, free-disk guard, history budgets and project limit.

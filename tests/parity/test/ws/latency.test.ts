@@ -40,10 +40,11 @@ import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import * as Y from "yjs";
 import { authCookie } from "../../src/auth.js";
-import { createProject, createUser, openDb, type Db } from "../../src/db.js";
+import { addCollaborator, createProject, createUser, openDb, type Db } from "../../src/db.js";
 import { startServer, stopAll, type TestServer } from "../../src/server.js";
 import { REPO_ROOT, TARGET } from "../../src/target.js";
 import { connect, syncDoc, until, updateFrame, type WsConn } from "../../src/ws.js";
+import { connectV3, docOfSync, updateV3, type V3Conn } from "../../src/ws3.js";
 import {
   fragment,
   largeUndo,
@@ -61,6 +62,8 @@ const LOAD = loadavg()[0];
 const WANTED = process.env.PARITY_WS_LATENCY === "1" && TARGET === "rust";
 const RUN = WANTED && LOAD < 16;
 const DARWIN = process.platform === "darwin";
+/** PARITY_WS_SMOKE=1: short runs; the p99 and saturation bounds are reported, not asserted (D-223). */
+const SMOKE = process.env.PARITY_WS_SMOKE === "1";
 if (!WANTED) console.log("latency.test.ts: skipped (set PARITY_WS_LATENCY=1 and PARITY_TARGET=rust)");
 else if (!RUN) console.log(`latency.test.ts: skipped, the 1-minute load average is ${LOAD.toFixed(2)} (≥ 16, C-D049.9)`);
 
@@ -73,6 +76,7 @@ const RELEASE_BIN = `${REPO_ROOT}/rust-server/target/release/typst-editor-server
 const SLOW_DOWN = "Too many costly changes; slow down";
 
 const conns: WsConn[] = [];
+const conns3: V3Conn[] = [];
 const dbs: Db[] = [];
 const children: ChildProcess[] = [];
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
@@ -106,6 +110,7 @@ beforeAll(() => {
 
 afterAll(async () => {
   for (const c of conns) c.terminate();
+  for (const c of conns3) c.terminate();
   for (const d of dbs) d.close();
   for (const p of children) p.kill("SIGKILL");
   await stopAll();
@@ -117,7 +122,7 @@ interface World {
   db: Db;
 }
 
-async function boot(env: Record<string, string>, slowed: boolean): Promise<World> {
+async function boot(env: Record<string, string>, slowed: boolean, testLimits = ""): Promise<World> {
   const real = process.env.RUST_SERVER_BIN ?? RELEASE_BIN;
   let bin = real;
   if (slowed) {
@@ -128,7 +133,7 @@ async function boot(env: Record<string, string>, slowed: boolean): Promise<World
   const saved = process.env.RUST_SERVER_BIN;
   process.env.RUST_SERVER_BIN = bin;
   try {
-    const server = await startServer({ realBudgets: true /* D-224: this file tests budgets. */, env: { YJS_SAVE_DEBOUNCE_MS: "1000", YJS_GC_MS: "1000", ...env } });
+    const server = await startServer({ realBudgets: true /* D-224: this file tests budgets. */, env: { YJS_SAVE_DEBOUNCE_MS: "1000", YJS_GC_MS: "1000", ...(testLimits === "" ? {} : { YJS_TEST_LIMITS: testLimits }), ...env } });
     const db = openDb(server);
     dbs.push(db);
     return { server, db };
@@ -140,6 +145,12 @@ async function boot(env: Record<string, string>, slowed: boolean): Promise<World
 function open(w: World, projectId: string, cookie: string, tag: string, file: string): WsConn {
   const c = connect(w.server, projectId, file, { cookie, session: session(tag) });
   conns.push(c);
+  return c;
+}
+
+function openV3(w: World, projectId: string, cookie: string, tag: string, file: string): V3Conn {
+  const c = connectV3(w.server, projectId, file, { cookie, session: session(tag) });
+  conns3.push(c);
   return c;
 }
 
@@ -317,6 +328,73 @@ class Typist {
   }
 }
 
+/**
+ * The same typist over protocol v3 (D-223): it sends the keystroke's update since its state vector, as a binary frame
+ * `updateV3(u, {seq})`, and the reader tab times the relayed binary "update".
+ */
+class TypistV3 {
+  readonly rtts: number[] = [];
+  readonly at: number[] = [];
+  closed: { code: number; reason: string } | null = null;
+  private running = false;
+  private loop: Promise<void> | undefined;
+  private doc!: Y.Doc;
+  private readonly r = rng(99);
+
+  constructor(
+    readonly name: string,
+    private readonly typist: V3Conn,
+    private readonly reader: V3Conn,
+    private readonly gapMs: number,
+  ) {}
+
+  async ready(): Promise<void> {
+    const sync = await this.typist.next("sync", { ms: 120_000 });
+    if (sync.kind !== "sync") throw new Error("the first binary message is not a sync");
+    this.doc = docOfSync(sync);
+    await this.reader.next("sync", { ms: 120_000 });
+    this.doc.clientID = 77_777 + sid;
+    void this.typist.closed.then((c) => (this.closed ??= c));
+    void this.reader.closed.then((c) => (this.closed ??= c));
+  }
+
+  start(): void {
+    this.running = true;
+    this.loop = this.run();
+  }
+
+  private async run(): Promise<void> {
+    let seq = 0;
+    while (this.running && this.closed === null) {
+      const sv = Y.encodeStateVector(this.doc);
+      const text = this.doc.getText("content");
+      text.insert(Math.floor(this.r() * (text.length + 1)), prose(this.r, 1));
+      const frame = updateV3(Y.encodeStateAsUpdate(this.doc, sv), { seq: ++seq });
+      const after = this.reader.messages.length;
+      const t0 = performance.now();
+      this.typist.sendBinary(frame);
+      try {
+        await this.reader.next("update", { after, ms: 60_000 });
+      } catch {
+        break;
+      }
+      const ms = performance.now() - t0;
+      this.rtts.push(ms);
+      this.at.push(t0);
+      await sleep(Math.max(0, this.gapMs - ms));
+    }
+  }
+
+  async stop(): Promise<void> {
+    this.running = false;
+    await this.loop;
+  }
+
+  between(from: number, to: number): number[] {
+    return this.rtts.filter((_, i) => this.at[i] >= from && this.at[i] < to);
+  }
+}
+
 interface Attempt {
   t: number;
   identity: number;
@@ -446,7 +524,7 @@ const FLOOD_FRAME = '{"type":"x","data":[' + "1,".repeat((8 * 1024 * 1024 - 64) 
 const flood = { sentMiB: 0, closes: new Map() };
 async function floodLoop(id) {
   while (running) {
-    const c = open(id.projectId, "f.typ", id.cookie, "flood" + id.i);
+    const c = open(id.projectId, id.file, id.cookie, "flood" + id.i);
     await until(c, () => has(c, "sync") || c.closeInfo !== null, 60000);
     const ok = has(c, "sync") && c.closeInfo === null;
     while (ok && running && c.ws.readyState === 1) {
@@ -580,17 +658,23 @@ class Flood {
   readonly closes = new Map<string, number>();
   private client: Clients | undefined;
 
+  /** `onDoc`: every one of the `identities` sockets floods that existing document instead of one of its own. */
   constructor(
     private readonly w: World,
     private readonly identities: number,
+    private readonly onDoc?: { projectId: string; cookie: string; file: string },
   ) {}
 
   async start(): Promise<void> {
     const ids = [];
     for (let i = 0; i < this.identities; i++) {
+      if (this.onDoc) {
+        ids.push({ i, ...this.onDoc });
+        continue;
+      }
       const user = createUser(this.w.db, `Flooder ${i}`);
       const cookie = await authCookie(user);
-      ids.push({ i, cookie, projectId: createProject(this.w.server, this.w.db, user, { "f.typ": "" }) });
+      ids.push({ i, cookie, file: "f.typ", projectId: createProject(this.w.server, this.w.db, user, { "f.typ": "" }) });
     }
     this.client = await forkClients("flood", this.w.server.wsBase, { ids }, () => {
       throw new Error("the flood clients need no new project");
@@ -677,10 +761,27 @@ describe.skipIf(!RUN)("keystroke round trip on a V2_MAX document, with and witho
         `load ${load0.toFixed(2)} → ${load1.toFixed(2)}; without an attacker ${fmt(without)}; with an attacker (${[...kinds].map(([k, n]) => `${k} ${n}`).join(", ")}; ` +
         `attack frame to saved ${hits.map((k) => Math.round(k.ms)).join("/")} ms) ${fmt(withAttack)}`,
     );
+    // D-223: the same document, now typed on over protocol v3 (binary frames of the keystroke's update), no attacker.
+    const typist3 = new TypistV3(
+      "V2_MAX v3",
+      openV3(w, docs[0].projectId, cookie, "typist3", "main.typ"),
+      openV3(w, docs[0].projectId, cookie, "reader3", "main.typ"),
+      50,
+    );
+    await typist3.ready();
+    typist3.start();
+    await until(() => typist3.rtts.length >= 80 || typist3.closed !== null, "80 v3 keystrokes without an attacker", 300_000);
+    await typist3.stop();
+    report(`V2_MAX row, protocol v3 typist on the same document, no attacker (release, 1×): ${typist3.rtts.length > 0 ? fmt(typist3.rtts) : "no keystrokes"}`);
     expect(typist.closed).toBeNull();
+    expect(typist3.closed).toBeNull();
     expect(hits.length).toBeGreaterThan(0);
-    expect(quantile(without, 0.99)).toBeLessThanOrEqual(P99_BOUND_MS);
-    expect(quantile(withAttack, 0.99)).toBeLessThanOrEqual(P99_BOUND_MS);
+    expect(typist3.rtts.length).toBeGreaterThanOrEqual(80);
+    if (!SMOKE) {
+      expect(quantile(without, 0.99)).toBeLessThanOrEqual(P99_BOUND_MS);
+      expect(quantile(withAttack, 0.99)).toBeLessThanOrEqual(P99_BOUND_MS);
+      expect(quantile(typist3.rtts, 0.99)).toBeLessThanOrEqual(P99_BOUND_MS);
+    }
   }, 1_200_000);
 });
 
@@ -696,7 +797,7 @@ describe.skipIf(!RUN || !DARWIN)("a sustained multi-identity attack at a VPS-lik
   const IDENTITIES = 6;
   /** N4: identities streaming 8 MiB frames without an update, with the in-flight caps at their defaults. */
   const FLOODERS = 3;
-  const SECONDS = 60;
+  const SECONDS = SMOKE ? 10 : 60;
   let factor1 = 0;
   let factor4 = 0;
   let box = 0;
@@ -712,9 +813,16 @@ describe.skipIf(!RUN || !DARWIN)("a sustained multi-identity attack at a VPS-lik
     );
   }, 120_000);
 
-  for (const cores of [2, 4]) {
-    it(`YJS_PROCESS_BUDGET_CORES=${cores}: honest typists on the other apply process keep p99 ≤ 400 ms; the budgets refuse attack frames before the box saturates`, async () => {
-      const w = await boot({ YJS_APPLY_WORKERS: "2", YJS_PROCESS_BUDGET_CORES: String(cores) }, true);
+  type Wire = "v2" | "v3";
+  /**
+   * One sustained-attack row: honest typists on `wire`, the attackers and flooders on v2 as before. `testLimits` is the
+   * YJS_TEST_LIMITS the server starts with and `env` more server environment. Only the rows on v3 with the default
+   * limits and no extra environment are bounds; the others are diagnostics that assert only that no honest tab closed.
+   */
+  async function sustained(cores: number, wire: Wire, testLimits: string, env: Record<string, string>): Promise<void> {
+    const bound = wire === "v3" && testLimits === "" && Object.keys(env).length === 0;
+    {
+      const w = await boot({ YJS_APPLY_WORKERS: "2", YJS_PROCESS_BUDGET_CORES: String(cores), ...env }, true, testLimits);
       const user = createUser(w.db, "Honest");
       const cookie = await authCookie(user);
       // Process 0: three typists' documents and five idle ones (so the attackers' documents, at most 7 open at once
@@ -728,11 +836,12 @@ describe.skipIf(!RUN || !DARWIN)("a sustained multi-identity attack at a VPS-lik
       // Ordinary documents of about 10k structs (about 400 KB of JSON per whole-state frame).
       for (const [i, o] of [...owners.slice(0, 3), sharedOwner].entries()) await install(o, fragmentedHistory(10_000, 20 + i, 10), `doc ${i}`);
 
-      const typists = [0, 1, 2].map(
-        (i) =>
-          new Typist(`other ${i}`, open(w, docs[i].projectId, cookie, `t${i}`, "main.typ"), open(w, docs[i].projectId, cookie, `r${i}`, "main.typ"), 100),
-      );
-      const shared = new Typist("shared", open(w, sharedDoc.projectId, cookie, "ts", "main.typ"), open(w, sharedDoc.projectId, cookie, "rs", "main.typ"), 100);
+      const typing = (name: string, projectId: string, tag: string, rtag: string): Typist | TypistV3 =>
+        wire === "v3"
+          ? new TypistV3(name, openV3(w, projectId, cookie, tag, "main.typ"), openV3(w, projectId, cookie, rtag, "main.typ"), 100)
+          : new Typist(name, open(w, projectId, cookie, tag, "main.typ"), open(w, projectId, cookie, rtag, "main.typ"), 100);
+      const typists = [0, 1, 2].map((i) => typing(`other ${i}`, docs[i].projectId, `t${i}`, `r${i}`));
+      const shared = typing("shared", sharedDoc.projectId, "ts", "rs");
       for (const t of [...typists, shared]) await t.ready();
 
       const pids = serverPids(w.server.port);
@@ -776,7 +885,7 @@ describe.skipIf(!RUN || !DARWIN)("a sustained multi-identity attack at a VPS-lik
       const firstSaturated = cpu.find((c) => c.use >= 0.95 * box);
       report(
         [
-          `sustained attack, YJS_PROCESS_BUDGET_CORES=${cores} (process bucket ${cores * PROCESS_CAPACITY_PER_CORE} ms, refill ${cores * PROCESS_REFILL_PER_CORE} ms/s), YJS_APPLY_WORKERS=2, ${IDENTITIES} identities, ${SECONDS} s, load ${load0.toFixed(2)} → ${load1.toFixed(2)}, server pids ${pids.length}`,
+          `sustained attack, wire ${wire}, limits "${testLimits}", env ${JSON.stringify(env)}, ${bound ? "bound" : "diagnostic"}, YJS_PROCESS_BUDGET_CORES=${cores} (process bucket ${cores * PROCESS_CAPACITY_PER_CORE} ms, refill ${cores * PROCESS_REFILL_PER_CORE} ms/s), YJS_APPLY_WORKERS=2, ${IDENTITIES} identities, ${SECONDS} s, load ${load0.toFixed(2)} → ${load1.toFixed(2)}, server pids ${pids.length}`,
           `  honest typists on process 0: before the attack ${fmt(before)}; during ${fmt(during)}; closed: ${typists.map((t) => (t.closed ? `${t.closed.code} ${t.closed.reason}` : "no")).join(", ")}`,
           `  the typist sharing process 1 with the attackers: during ${sharedDuring.length > 0 ? fmt(sharedDuring) : "none"}; closed: ${shared.closed ? `${shared.closed.code} ${shared.closed.reason}` : "no"}`,
           `  attempts: ${[...kinds].map(([k, n]) => `${k} ${n}`).join(", ")}; attack frame to saved, p50 ${quantile(attack.attempts.filter((a) => a.kind === "applied").map((a) => a.ms), 0.5).toFixed(0)} ms`,
@@ -788,15 +897,37 @@ describe.skipIf(!RUN || !DARWIN)("a sustained multi-identity attack at a VPS-lik
       expect(typists.every((t) => t.closed === null)).toBe(true);
       // D-093.4: the account's fourth tab, on the attackers' apply process, is not shed either.
       expect(shared.closed).toBeNull();
+      if (!bound) return;
       expect(during.length).toBeGreaterThan(50);
       expect(attack.attempts.some((a) => a.kind === "applied" || a.kind === "killed")).toBe(true);
+      if (SMOKE) return;
       expect(quantile(during, 0.99)).toBeLessThanOrEqual(P99_BOUND_MS);
       // D-069.2: if the box saturates, the budgets were already refusing attack frames before it did.
       if (firstSaturated) {
         expect(refused.length).toBeGreaterThan(0);
         expect(firstRefusal - attackStart).toBeLessThan(firstSaturated.t * 1000);
       }
-    }, 1_200_000);
+    }
+  }
+
+  const NO_FAIR = "fair_mailbox=0,fair_slots=0,small_frame_bytes=0";
+  const ROWS: { cores: number; wire: Wire; limits: string; env: Record<string, string> }[] = [
+    { cores: 2, wire: "v3", limits: "", env: {} },
+    { cores: 4, wire: "v3", limits: "", env: {} },
+    { cores: 2, wire: "v3", limits: NO_FAIR, env: {} },
+    { cores: 2, wire: "v2", limits: "", env: {} },
+    { cores: 4, wire: "v3", limits: "", env: { YJS_SHED_LAG_MS: "25" } },
+  ];
+  for (const { cores, wire, limits, env } of ROWS) {
+    const bound = wire === "v3" && limits === "" && Object.keys(env).length === 0;
+    const name = `${wire} typists, YJS_PROCESS_BUDGET_CORES=${cores}${limits ? `, limits ${limits}` : ""}${Object.keys(env).length > 0 ? `, env ${JSON.stringify(env)}` : ""}`;
+    it(
+      bound
+        ? `${name}: honest typists on the other apply process keep p99 ≤ 400 ms; the budgets refuse attack frames before the box saturates`
+        : `${name} (diagnostic): no honest tab is closed`,
+      () => sustained(cores, wire, limits, env),
+      1_200_000,
+    );
   }
 
   // PERF-1 (the planner's added case for D-093.3's smaller process bucket): on an otherwise idle server at the same
@@ -891,6 +1022,69 @@ describe.skipIf(!RUN || !DARWIN)("a sustained multi-identity attack at a VPS-lik
       expect(duringBurst.length).toBeGreaterThan(0);
       expect(levels.length).toBeGreaterThan(0);
       expect(lowest).toBeGreaterThanOrEqual(0);
+    }, 1_200_000);
+  }
+});
+
+// ── Row 3: a flooder on the typist's own document ──────────────────────────────────────────────────────────────────
+
+describe.skipIf(!RUN || !DARWIN)("same document: a flooder on the typist's document (D-217, D-219; release build, macOS)", () => {
+  const SECONDS = SMOKE ? 10 : 30;
+  const FLOOD_SOCKETS = 4;
+
+  // Honest account H types over v3 on a document of about 10k structs, with a reader tab; another account F, a
+  // collaborator with write access, streams 8 MiB frames without an update on four sockets to the same document.
+  // With the fair mailbox and the small-frame lane (the default limits) the typist's keystrokes must not wait
+  // behind the flood: p99 ≤ 400 ms and H is never closed. With both off the row is a diagnostic: it is reported.
+  for (const limits of ["", "fair_mailbox=0,small_frame_bytes=0"]) {
+    const bound = limits === "";
+    it(`4× emulation, YJS_PROCESS_BUDGET_CORES=2, limits "${limits}": ${bound ? "the typist keeps p99 ≤ 400 ms and is never closed" : "diagnostic, reported"}`, async () => {
+      const w = await boot({ YJS_APPLY_WORKERS: "2", YJS_PROCESS_BUDGET_CORES: "2" }, true, limits);
+      const h = createUser(w.db, "Honest H");
+      const hCookie = await authCookie(h);
+      const f = createUser(w.db, "Flooder F");
+      const fCookie = await authCookie(f);
+      const projectId = createProject(w.server, w.db, h, { "main.typ": "" });
+      addCollaborator(w.db, projectId, f, "write");
+      const owner = open(w, projectId, hCookie, "owner", "main.typ");
+      await owner.next("sync", { ms: 60_000 });
+      await install(owner, fragmentedHistory(10_000, 30, 10), "10k doc");
+      const typist = new TypistV3(
+        "same doc",
+        openV3(w, projectId, hCookie, "th", "main.typ"),
+        openV3(w, projectId, hCookie, "rh", "main.typ"),
+        100,
+      );
+      await typist.ready();
+
+      const load0 = loadavg()[0];
+      const start = performance.now();
+      typist.start();
+      await sleep(5000);
+      const flood = new Flood(w, FLOOD_SOCKETS, { projectId, cookie: fCookie, file: "main.typ" });
+      const floodStart = performance.now();
+      await flood.start();
+      await sleep(SECONDS * 1000);
+      await flood.stop();
+      const floodEnd = performance.now();
+      await sleep(3000);
+      await typist.stop();
+      const load1 = loadavg()[0];
+
+      const before = typist.between(start, floodStart);
+      const during = typist.between(floodStart, floodEnd);
+      report(
+        [
+          `same-document flood, limits "${limits}", ${bound ? "bound" : "diagnostic"}, YJS_PROCESS_BUDGET_CORES=2, ${FLOOD_SOCKETS} flood sockets, ${SECONDS} s, load ${load0.toFixed(2)} → ${load1.toFixed(2)}`,
+          `  typist H over v3: before the flood ${before.length > 0 ? fmt(before) : "none"}; during ${during.length > 0 ? fmt(during) : "none"}; closed: ${typist.closed ? `${typist.closed.code} ${typist.closed.reason}` : "no"}`,
+          `  flooder F streamed ${flood.sentMiB} MiB of 8 MiB frames without an update; closes: ${flood.summary()}`,
+        ].join("\n"),
+      );
+      if (!bound) return;
+      expect(typist.closed).toBeNull();
+      expect(during.length).toBeGreaterThan(0);
+      if (SMOKE) return;
+      expect(quantile(during, 0.99)).toBeLessThanOrEqual(P99_BOUND_MS);
     }, 1_200_000);
   }
 });

@@ -1,5 +1,5 @@
 //! D-123: on Linux, glibc keeps freed memory resident. When the memory ledger has fallen far below its
-//! peak, a background task asks glibc to give it back (`malloc_trim(0)`). Rate-limited: one check per 10 s.
+//! peak, a background task asks glibc to give it back (`malloc_trim(0)`). Rate-limited: one check per `YJS_TRIM_CHECK_MS` (10 s).
 
 use std::time::{Duration, Instant};
 
@@ -8,8 +8,6 @@ use crate::ws::ceilings::MemoryLedger;
 /// A fall of this much from the peak (since the last trim) triggers a trim; the default of
 /// `Config::yjs_trim_release_bytes` (`YJS_TRIM_RELEASE_BYTES`).
 pub const TRIM_RELEASE_BYTES: u64 = 64 * 1024 * 1024;
-/// How often the ledger is read.
-pub const CHECK_INTERVAL: Duration = Duration::from_secs(10);
 
 /// The decision only: tracks the ledger's peak and says when enough has been released.
 #[derive(Debug, Clone, Copy)]
@@ -34,6 +32,17 @@ impl Trimmer {
         self.peak = self.peak.max(ledger_total);
         false
     }
+}
+
+/// D-221: the trim threshold an apply process reads from `YJS_TRIM_RELEASE_BYTES` (the server passes it
+/// on): all ASCII digits (after trimming) and at least 1, else `TRIM_RELEASE_BYTES`.
+pub fn release_bytes_from(get: impl Fn(&str) -> Option<String>) -> u64 {
+    get("YJS_TRIM_RELEASE_BYTES")
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|&n| n >= 1)
+        .unwrap_or(TRIM_RELEASE_BYTES)
 }
 
 /// D-129: the fewest time between two trims in an apply process.
@@ -89,14 +98,14 @@ pub fn trim_now() {
     }
 }
 
-/// Starts the 10 s check on the current runtime. Never trims off Linux, so no task is started there.
-pub fn spawn(ledger: MemoryLedger, release_bytes: u64) {
+/// Starts the ledger check, once per `every`, on the current runtime. Never trims off Linux, so no task is started there.
+pub fn spawn(ledger: MemoryLedger, release_bytes: u64, every: Duration) {
     if !cfg!(target_os = "linux") {
         return;
     }
     tokio::spawn(async move {
         let mut trimmer = Trimmer { peak: 0, threshold: release_bytes };
-        let mut tick = tokio::time::interval(CHECK_INTERVAL);
+        let mut tick = tokio::time::interval(every);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tick.tick().await;
@@ -111,6 +120,17 @@ pub fn spawn(ledger: MemoryLedger, release_bytes: u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn release_bytes_from_reads_digits_only() {
+        let with = |v: Option<&'static str>| release_bytes_from(|_| v.map(String::from));
+        assert_eq!(with(None), TRIM_RELEASE_BYTES);
+        assert_eq!(with(Some("1048576")), 1048576);
+        assert_eq!(with(Some(" 7 ")), 7);
+        assert_eq!(with(Some("0")), TRIM_RELEASE_BYTES);
+        assert_eq!(with(Some("x")), TRIM_RELEASE_BYTES);
+        assert_eq!(with(Some("-1")), TRIM_RELEASE_BYTES);
+    }
 
     const MIB: u64 = 1024 * 1024;
 

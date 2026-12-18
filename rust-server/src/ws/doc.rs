@@ -20,6 +20,7 @@
 //! - A save waiting for the project guard is cancelled when a caller that holds the guard asks
 //!   for a flush (D-043: the actor never waits for a guard); the flush then writes under it.
 
+mod fair;
 #[path = "frames.rs"]
 mod frames;
 mod reload;
@@ -61,6 +62,10 @@ pub(crate) static ARM_DELAY: Mutex<Option<(u64, Duration)>> = Mutex::new(None);
 /// Test seam (I1): an actor panics on this frame.
 #[cfg(test)]
 pub(crate) const PANIC_FRAME: &str = "{\"type\":\"__rf_panic__\"}";
+
+/// Test seam (D-217): the actor sleeps 200 ms on this frame (no charge), so frames queue behind it.
+#[cfg(test)]
+pub(crate) const SLEEP_FRAME: &str = "{\"type\":\"__rf_sleep__\"}";
 
 /// What an actor needs from the registry (WS-08a's `Collab`; wired by WS-08c).
 pub trait DocRegistry: Send + Sync + 'static {
@@ -203,6 +208,8 @@ struct Conn {
     wire: Wire,
     /// D-211: a v3 resume request, used by the socket's first sync only.
     resume: Option<super::wire::Resume>,
+    /// D-217: the key its frames queue under in the fair mailbox (its shed key; "" when fair_mailbox is 0).
+    fair_key: Arc<str>,
 }
 
 /// Why the document is being unloaded.
@@ -254,6 +261,12 @@ pub(super) struct Actor {
     /// The actor's own channel, for its timers and saves (the registry owns `rx`'s senders).
     own: mpsc::UnboundedSender<DocCmd>,
     own_rx: mpsc::UnboundedReceiver<DocCmd>,
+    /// D-217: frames pulled from `rx`, served round robin per key.
+    fair: fair::FairQueue<DocCmd>,
+    /// D-217: the first control command pulled from `rx`; it runs after the frames that arrived before it.
+    pending_ctrl: Option<DocCmd>,
+    /// D-217: own commands (timers, saves, recovery) pulled from `own_rx`, run first.
+    own_ctrl: VecDeque<DocCmd>,
     history: HistoryQueue,
     client_id: u64,
     doc: Doc,
@@ -363,6 +376,9 @@ impl Actor {
             rx,
             own,
             own_rx,
+            fair: fair::FairQueue::new(),
+            pending_ctrl: None,
+            own_ctrl: VecDeque::new(),
             history,
             client_id,
             doc,
@@ -408,20 +424,125 @@ impl Actor {
         a.reload_mirror();
         a.after_commit();
         while !a.done {
-            let (rx, own_rx) = (&mut a.rx, &mut a.own_rx);
-            let next = a.env.handle.block_on(async {
-                tokio::select! {
-                    c = rx.recv() => c,
-                    c = own_rx.recv() => c,
+            if !a.pull() {
+                break;
+            }
+            if !a.own_ctrl.is_empty() {
+                a.run_own();
+            } else if a.pending_ctrl.is_some() {
+                a.run_control();
+            } else if !a.fair.is_empty() {
+                a.run_queued_frames(Some(1));
+            } else {
+                // Nothing to run: wait for the next command and route it.
+                let (rx, own_rx) = (&mut a.rx, &mut a.own_rx);
+                let next = a.env.handle.block_on(async {
+                    tokio::select! {
+                        c = rx.recv() => (false, c),
+                        c = own_rx.recv() => (true, c),
+                    }
+                });
+                match next {
+                    (_, None) => break,
+                    (true, Some(cmd)) => a.own_ctrl.push_back(cmd),
+                    (false, Some(cmd)) => a.route(cmd),
                 }
-            });
-            let Some(cmd) = next else { break };
-            a.dispatch(cmd);
-            a.report_clean();
+            }
         }
         if !a.done {
             // Every sender is gone (the registry was dropped): nothing can reach this document.
             a.release();
+        }
+    }
+
+    /// D-217: the fair key of `conn_id`'s frames ("" for an unknown socket).
+    fn fair_key_of(&self, conn_id: u64) -> Arc<str> {
+        self.idx(conn_id).map_or_else(|| Arc::from(""), |i| self.conns[i].fair_key.clone())
+    }
+
+    /// D-217: queue a frame under its socket's key; the first other command waits in `pending_ctrl`.
+    fn route(&mut self, cmd: DocCmd) {
+        match cmd {
+            DocCmd::Frame { conn_id, .. } | DocCmd::BinaryFrame { conn_id, .. } => {
+                let key = self.fair_key_of(conn_id);
+                self.fair.push(key, conn_id, cmd);
+            }
+            other => self.pending_ctrl = Some(other),
+        }
+    }
+
+    /// D-217: move what is waiting into the actor: own commands, then frames up to the first control
+    /// command. False when every sender of the mailbox is gone and nothing is left to serve.
+    fn pull(&mut self) -> bool {
+        while let Ok(cmd) = self.own_rx.try_recv() {
+            self.own_ctrl.push_back(cmd);
+        }
+        while self.pending_ctrl.is_none() {
+            match self.rx.try_recv() {
+                Ok(cmd) => self.route(cmd),
+                Err(mpsc::error::TryRecvError::Empty) => break,
+                Err(mpsc::error::TryRecvError::Disconnected) => {
+                    return !self.fair.is_empty() || !self.own_ctrl.is_empty();
+                }
+            }
+        }
+        true
+    }
+
+    fn run(&mut self, cmd: DocCmd) {
+        self.dispatch(cmd);
+        self.report_clean();
+    }
+
+    fn run_own(&mut self) {
+        while let Some(cmd) = self.own_ctrl.pop_front() {
+            self.run(cmd);
+            if self.done {
+                return;
+            }
+        }
+    }
+
+    /// Dispatch queued frames in round-robin order: `limit` of them, or all when `None`.
+    fn run_queued_frames(&mut self, limit: Option<usize>) {
+        let mut n = 0;
+        while limit.is_none_or(|l| n < l) && !self.done {
+            let Some((_, cmd)) = self.fair.pop() else { return };
+            self.run(cmd);
+            n += 1;
+        }
+    }
+
+    /// D-217: run the pending control command. Barriers see every frame that arrived before them;
+    /// a Detach sees that socket's.
+    fn run_control(&mut self) {
+        match self.pending_ctrl.as_ref() {
+            Some(DocCmd::Detach { conn_id }) => {
+                let id = *conn_id;
+                for cmd in self.fair.take_conn(id) {
+                    self.run(cmd);
+                    if self.done {
+                        return;
+                    }
+                }
+            }
+            Some(
+                DocCmd::Flush { .. }
+                | DocCmd::LiveText { .. }
+                | DocCmd::Discard { .. }
+                | DocCmd::Shutdown { .. }
+                | DocCmd::Evict { .. },
+            ) => {
+                self.run_queued_frames(None);
+                if self.done {
+                    return;
+                }
+            }
+            _ => {}
+        }
+        // `end()` answered it if the document ended while the frames ran.
+        if let Some(cmd) = self.pending_ctrl.take() {
+            self.run(cmd);
         }
     }
 
@@ -432,6 +553,11 @@ impl Actor {
                 #[cfg(test)]
                 if text == PANIC_FRAME {
                     panic!("injected actor panic");
+                }
+                #[cfg(test)]
+                if text == SLEEP_FRAME {
+                    std::thread::sleep(Duration::from_millis(200));
+                    return;
                 }
                 if self.phase == Phase::Live {
                     self.on_frame(conn_id, &text);
@@ -516,7 +642,7 @@ impl Actor {
             queued: conn.queued,
             read_only: conn.permission == Permission::Read,
             user: conn.user,
-            identity: Arc::from(conn.identity),
+            identity: Arc::from(conn.identity.as_str()),
             seq_key: conn.seq_key,
             owner_sid: conn.owner_sid,
             missing,
@@ -526,6 +652,11 @@ impl Actor {
             recovery_busy: false,
             wire: conn.wire,
             resume: conn.resume,
+            fair_key: if self.env.limits.fair_mailbox == 0 {
+                Arc::from("")
+            } else {
+                Arc::from(super::budget::shed_key(&conn.identity))
+            },
         });
         self.env.ledger.set_sockets(self.env.gen, self.conns.len());
         // D-078.1: the connect sync is charged to the identity and the process; it never
@@ -641,11 +772,23 @@ impl Actor {
                 let remote = StateVector::from_iter(
                     sv.into_iter().filter(|(c, _)| *c < (1u64 << 53)).map(|(c, k)| (ClientID::new(c), k)),
                 );
-                let (diff, now) = {
+                // D-228: every missing clock unit is at least one byte of diff, so a gap over the cap cannot fit.
+                let missing = {
+                    let txn = self.doc.transact();
+                    let local = txn.state_vector();
+                    local.iter().fold(0u64, |n, (c, k)| n.saturating_add(u64::from(*k.max(&remote.get(c)) - remote.get(c))))
+                };
+                let (diff, now) = if missing > wire::DIFF_SYNC_MAX_BYTES as u64 {
+                    (Vec::new(), Vec::new())
+                } else {
+                    #[cfg(test)]
+                    {
+                        *DIFF_ENCODES.lock().unwrap().entry(self.lineage.clone()).or_default() += 1;
+                    }
                     let txn = self.doc.transact();
                     (txn.encode_state_as_update_v1(&remote), txn.state_vector().encode_v1())
                 };
-                if diff.len() <= wire::DIFF_SYNC_MAX_BYTES {
+                if missing <= wire::DIFF_SYNC_MAX_BYTES as u64 && diff.len() <= wire::DIFF_SYNC_MAX_BYTES {
                     // D-226: the same fragmented path as the shared sync; the diff is at most one fragment.
                     let head = bytes::Bytes::from(wire::sync_head(&header(false), diff.len()));
                     let tail = bytes::Bytes::from(wire::section(&now));
@@ -1035,6 +1178,12 @@ impl Actor {
         for w in self.end_waiters.drain(..) {
             let _ = w.send(());
         }
+        // D-217: the pending control command came before whatever is still in `rx`.
+        if let Some(cmd) = self.pending_ctrl.take() {
+            answer_gone(cmd);
+        }
+        self.fair.clear();
+        self.own_ctrl.clear();
         // Answer what is already queued, so no caller waits on a dead mailbox.
         self.rx.close();
         while let Ok(cmd) = self.rx.try_recv() {
@@ -1088,3 +1237,8 @@ fn refuse_all(env: &DocEnv, key: &str, rx: &mut mpsc::UnboundedReceiver<DocCmd>)
         answer_gone(cmd);
     }
 }
+
+/// D-228 test counter: private diff encodes, by document lineage.
+#[cfg(test)]
+pub(crate) static DIFF_ENCODES: std::sync::Mutex<std::collections::BTreeMap<String, usize>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());

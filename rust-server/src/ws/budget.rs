@@ -108,6 +108,10 @@ struct Params {
     reader_ip_refill: f64,
     /// D-094: the reader pool's share (0..=1) of the process bucket's capacity and refill.
     reader_pool_share: f64,
+    /// D-220: median event-loop lateness (ms) that counts as lag; 0 is off.
+    shed_lag_ms: f64,
+    /// D-220: how long (ms) lag must hold before shedding starts.
+    shed_lag_hold_ms: f64,
 }
 
 impl Params {
@@ -132,6 +136,8 @@ impl Params {
             reader_ip_burst: l.reader_ip_burst as f64,
             reader_ip_refill: l.reader_ip_refill_per_s as f64,
             reader_pool_share: l.reader_pool_pct.min(100) as f64 / 100.0,
+            shed_lag_ms: l.shed_lag_ms,
+            shed_lag_hold_ms: ms(l.shed_lag_hold),
         }
     }
 }
@@ -158,6 +164,8 @@ impl Default for Params {
             reader_ip_burst: 120.0,       // D-094 (amended)
             reader_ip_refill: 3.0,        // D-094 (amended)
             reader_pool_share: 0.25,      // D-094
+            shed_lag_ms: 0.0,             // D-220 (off)
+            shed_lag_hold_ms: 2_000.0,    // D-220
         }
     }
 }
@@ -249,6 +257,8 @@ struct State {
     /// D-094: the readers' pool; its capacity and refill follow `process_*` × `reader_pool_share`.
     reader_pool: ProcessBucket,
     last_sweep: f64,
+    /// D-220: when the lag probe's median first reached `shed_lag_ms` (unset while it is below).
+    lag_since: Option<f64>,
     /// D-106 test probe: spend entries visited by `overloaded_for`.
     #[cfg(test)]
     visits: u64,
@@ -407,8 +417,13 @@ impl State {
     /// spend is positive and at least the heaviest's (`spend_order.last()`); ties shed every tied key.
     /// D-119.2: while any key has expensive spend in the window, only those keys are compared
     /// (`expensive_order.last()`), so a key that sent only cheap frames is not shed.
+    ///
+    /// D-220: with the lag probe on, sustained lag (`lag_overloaded`) sheds like debt, but only an
+    /// expensive sender: with none, lag alone sheds nobody (only debt sheds the heaviest cheap key).
     fn overloaded_for(&mut self, identity: &str, now: f64) -> bool {
-        if self.process_level(now) >= 0.0 {
+        let debt = self.process_level(now) < 0.0;
+        let lagging = self.lag_overloaded(now);
+        if !debt && !lagging {
             return false;
         }
         self.drain_spends(now);
@@ -425,7 +440,28 @@ impl State {
         }
         match self.expensive_order.last() {
             Some((max, _)) => my_expensive > 0 && mine >= *max,
-            None => self.spend_order.last().is_some_and(|(max, _)| mine >= *max),
+            None => debt && self.spend_order.last().is_some_and(|(max, _)| mine >= *max),
+        }
+    }
+
+    /// D-220: the lag probe's median has been at or over `shed_lag_ms` for at least the hold.
+    fn lag_overloaded(&self, now: f64) -> bool {
+        self.p.shed_lag_ms > 0.0 && self.lag_since.is_some_and(|since| now - since >= self.p.shed_lag_hold_ms)
+    }
+
+    /// D-220: the probe's latest median. Off when `shed_lag_ms` is 0; at or over the threshold it
+    /// starts the hold clock if unset; below it the clock is cleared.
+    fn note_lag(&mut self, ms: f64, now: f64) {
+        if self.p.shed_lag_ms <= 0.0 {
+            return;
+        }
+        if ms >= self.p.shed_lag_ms {
+            if self.lag_since.is_none() {
+                self.lag_since = Some(now);
+                tracing::debug!(target: "yjs_budget", "event-loop lag {ms:.1} ms: lagging starts");
+            }
+        } else if self.lag_since.take().is_some() {
+            tracing::debug!(target: "yjs_budget", "event-loop lag {ms:.1} ms: lagging ends");
         }
     }
 
@@ -599,6 +635,7 @@ impl Budgets {
             reader_ips: HashMap::new(),
             reader_pool: ProcessBucket { level: p.process_capacity * p.reader_pool_share, at: None },
             last_sweep: 0.0,
+            lag_since: None,
             #[cfg(test)]
             visits: 0,
         };
@@ -805,6 +842,12 @@ impl Budgets {
         self.lock().overloaded_for(identity, now)
     }
 
+    /// D-220: the lag probe's latest median lateness in ms (no-op while `shed_lag_ms` is 0).
+    pub fn note_lag(&self, ms: f64) {
+        let now = (self.clock)();
+        self.lock().note_lag(ms, now);
+    }
+
     /// AB:89-91 `_budgetSizesForTests`: (sessions, identities) held.
     pub fn sizes(&self) -> (usize, usize) {
         let st = self.lock();
@@ -923,6 +966,78 @@ mod tests {
         advance(&t, 60_000);
         assert_eq!(b.charge("a", "u", 150.0), Ok(()));
         assert_eq!(b.charge("a", "u", 1.0), Err(BudgetRefusal::SlowDown));
+    }
+
+    // D-220: lag shedding.
+    fn lag_budgets(ms: f64) -> (Arc<AtomicU64>, Budgets) {
+        make(|l| {
+            l.process_capacity_ms = 1_000_000.0;
+            l.shed_lag_ms = ms;
+            l.shed_lag_hold = std::time::Duration::from_millis(2_000);
+        })
+    }
+
+    fn spend_expensive_and_cheap(b: &Budgets) {
+        assert_eq!(b.charge_marked("s1", "user:exp", 30.0, true), Ok(()));
+        assert_eq!(b.charge_marked("s2", "user:cheap", 5.0, false), Ok(()));
+    }
+
+    #[test]
+    fn d220_lag_below_threshold_never_sheds() {
+        let (t, b) = lag_budgets(25.0);
+        spend_expensive_and_cheap(&b);
+        for _ in 0..10 {
+            b.note_lag(24.0);
+            advance(&t, 1_000);
+            assert!(!b.overloaded_for("user:exp"));
+        }
+    }
+
+    #[test]
+    fn d220_lag_held_sheds_the_heaviest_expensive_key_only() {
+        let (t, b) = lag_budgets(25.0);
+        spend_expensive_and_cheap(&b);
+        b.note_lag(25.0);
+        advance(&t, 1_900);
+        b.note_lag(40.0);
+        assert!(!b.overloaded_for("user:exp"), "1.9 s is not the hold");
+        advance(&t, 100);
+        assert!(b.overloaded_for("user:exp"), "2.0 s is");
+        assert!(!b.overloaded_for("user:cheap"), "a cheap-only key is not shed");
+        assert!(!b.overloaded_for("user:nobody"));
+    }
+
+    #[test]
+    fn d220_lag_with_no_expensive_key_sheds_nobody() {
+        let (t, b) = lag_budgets(25.0);
+        assert_eq!(b.charge_marked("s2", "user:cheap", 5.0, false), Ok(()));
+        b.note_lag(100.0);
+        advance(&t, 5_000);
+        assert!(!b.overloaded_for("user:cheap"));
+    }
+
+    #[test]
+    fn d220_lag_off_when_zero() {
+        let (t, b) = lag_budgets(0.0);
+        spend_expensive_and_cheap(&b);
+        b.note_lag(10_000.0);
+        advance(&t, 10_000);
+        assert!(!b.overloaded_for("user:exp"));
+    }
+
+    #[test]
+    fn d220_a_sample_below_resets_the_hold() {
+        let (t, b) = lag_budgets(25.0);
+        spend_expensive_and_cheap(&b);
+        b.note_lag(30.0);
+        advance(&t, 1_500);
+        b.note_lag(10.0);
+        advance(&t, 600);
+        b.note_lag(30.0);
+        advance(&t, 1_900);
+        assert!(!b.overloaded_for("user:exp"), "the hold restarted at the second high sample");
+        advance(&t, 100);
+        assert!(b.overloaded_for("user:exp"));
     }
 
     // tb:273: the process bucket sheds only the identity that spent the most.

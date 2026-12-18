@@ -52,6 +52,9 @@ const MIN_GATE_CHARGE: Duration = Duration::from_micros(20);
 
 /// Test seam (E1, M5): each update frame's `(gen, parts, measured.rebuild)`, pushed after
 /// `frame_parts`.
+/// Test seam (D-215): the scan charge (bytes) each update frame's admit recorded, by actor generation.
+#[cfg(test)]
+pub(crate) static LAST_SCAN_CHARGE: std::sync::Mutex<Vec<(u64, u64)>> = std::sync::Mutex::new(Vec::new());
 #[cfg(test)]
 pub(crate) static LAST_PARTS: std::sync::Mutex<Vec<(u64, FrameParts, Duration)>> = std::sync::Mutex::new(Vec::new());
 
@@ -355,11 +358,25 @@ impl Actor {
     ) {
         let text_before = if restore { self.current_text() } else { String::new() };
         // Step 3: scan, reduce, ownership and cost against main.
+        // D-215: the walk's own vectors count in the ledger until admit returns.
+        let mut charge = self.env.ledger.scan_charge();
         let (verdict, scan) = {
             let txn = self.doc.transact();
             let sv = sv_map(&txn);
-            validate::admit_timed(&txn, data, &sv, &self.known, &self.owners, &self.conns[i].owner_sid, &self.env.limits)
+            validate::admit_metered(
+                &txn,
+                data,
+                &sv,
+                &self.known,
+                &self.owners,
+                &self.conns[i].owner_sid,
+                &self.env.limits,
+                &mut |n| charge.add(n),
+            )
         };
+        #[cfg(test)]
+        LAST_SCAN_CHARGE.lock().unwrap_or_else(|e| e.into_inner()).push((self.env.gen, charge.bytes()));
+        drop(charge);
         measured.scan = scan;
         measured.nothing_new = matches!(verdict, Verdict::Nothing);
         let (update, claims, new_ds, large) = match verdict {

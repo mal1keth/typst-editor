@@ -130,6 +130,10 @@ pub(super) fn holding_actor(spawn: ActorSpawn, mode: Mode, seen: Arc<Seen>) {
                     seen.held.lock().unwrap().push(permit);
                     seen.frames.fetch_add(1, Ordering::SeqCst);
                 }
+                DocCmd::BinaryFrame { permit, .. } => {
+                    seen.held.lock().unwrap().push(permit);
+                    seen.frames.fetch_add(1, Ordering::SeqCst);
+                }
                 DocCmd::Detach { conn_id } => conns.retain(|c| c.id != conn_id),
                 _ => {}
             }
@@ -173,6 +177,13 @@ impl Fake {
         let mut headers = HeaderMap::new();
         headers.insert(COOKIE, format!("token={}", jwt(&self.state, user)).parse().unwrap());
         let d = prepare(&self.state, &format!("/ws/yjs/{PROJECT}/{file}"), Some(V2), &headers, None).await;
+        start(&self.collab, d)
+    }
+    /// Like `open`, speaking v3.
+    pub(super) async fn open_v3(&self, file: &str, user: &str) -> Client {
+        let mut headers = HeaderMap::new();
+        headers.insert(COOKIE, format!("token={}", jwt(&self.state, user)).parse().unwrap());
+        let d = prepare(&self.state, &format!("/ws/yjs/{PROJECT}/{file}"), Some("v=3"), &headers, None).await;
         start(&self.collab, d)
     }
     /// Opens `file` and reads its sync and presence.
@@ -238,14 +249,14 @@ async fn three_then_the_rest(limits: &str, files: [&str; 2], per: [usize; 2], in
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rf02_reader_waits_for_inflight_permits() {
     // The socket's cap: one socket's five frames.
-    three_then_the_rest("socket_inflight_bytes=2000", ["main.typ", "main.typ"], [5, 0], 1800).await;
+    three_then_the_rest("socket_inflight_bytes=2000,small_frame_bytes=0", ["main.typ", "main.typ"], [5, 0], 1800).await;
     // The document's cap: two sockets on one document.
-    three_then_the_rest("doc_inflight_bytes=2000", ["main.typ", "main.typ"], [2, 2], 1800).await;
+    three_then_the_rest("doc_inflight_bytes=2000,small_frame_bytes=0", ["main.typ", "main.typ"], [2, 2], 1800).await;
     // The process's cap: two documents.
-    three_then_the_rest("process_inflight_bytes=2000", ["main.typ", "other.typ"], [2, 2], 2000).await;
+    three_then_the_rest("process_inflight_bytes=2000,small_frame_bytes=0", ["main.typ", "other.typ"], [2, 2], 2000).await;
 
     // A cap below one frame takes the whole cap: the frame still goes through.
-    let f = fake("socket_inflight_bytes=100", Mode::Hold).await;
+    let f = fake("socket_inflight_bytes=100,small_frame_bytes=0", Mode::Hold).await;
     let a = f.attached("main.typ", "owner").await;
     a.send(&frame600());
     a.send(&frame600());

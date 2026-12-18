@@ -136,8 +136,12 @@ section and `rust-server/vendor/` (this directory), then rebuild to refresh `Car
   closes (R7-TB: +89.9 MiB for 10 such sockets against a small-frame control).
 - **Files that differ from crates.io:** `src/protocol/frame/mod.rs` (the D-127 patch and its test) and `src/protocol/message.rs` (`usize::max_value()` -> `usize::MAX`, for clippy).
 - **Patch** (one hunk in `src/protocol/frame/mod.rs`, marked `typst-editor patch (D-127)`): when the
-  buffer's capacity before the split exceeds max(read buffer size, 64 KiB), the leftover bytes (at most
-  one read, ~16 KiB here) move to a fresh `BytesMut` of the read buffer size. The capacity is taken before
+  buffer's capacity before the split exceeds max(2 x read buffer size, 64 KiB) and the leftover is
+  shorter than one read (~16 KiB here), the leftover bytes move to a fresh `BytesMut` of the read buffer
+  size. The 2x keeps busy small-frame streams off the branch (`bytes` doubles a full buffer by itself);
+  the leftover check stops quadratic copying when a large `from_partially_read` part holds many frames
+  (4 MiB of 1 KiB frames: 794 ms before this check, 0.19 ms after). Same condition as the upstream PR,
+  https://github.com/snapview/tungstenite-rs/pull/588. The capacity is taken before
   the split because afterwards it only counts the tail's room. Test:
   `protocol::frame::tests::read_buffer_shrinks_after_large_frame` (fails on the pristine copy: capacity
   8,403,968 after the first small frame that follows an 8 MiB frame).
