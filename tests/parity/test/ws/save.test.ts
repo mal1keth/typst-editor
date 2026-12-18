@@ -283,7 +283,11 @@ describe("K2: the web client's text source", () => {
     const projectId = createProject(fast, db, user, { "main.typ": "Hello world" });
     const a = openClient(fast, projectId, { cookie });
     const b = openClient(fast, projectId, { cookie });
-    await until(() => a.collab.connected && b.collab.connected, "both connected");
+    // D-210: wait for both first syncs, not just the open sockets: an edit before A's sync raced the sync under load.
+    await until(
+      () => a.collab.ytext.toString() === "Hello world" && b.collab.ytext.toString() === "Hello world",
+      "both synced",
+    );
     edit(a.collab, 0, 5, "Howdy");
     await until(() => b.collab.ytext.toString() === "Howdy world", "B shows A's edit");
     await waitForFile(fast, projectId, "Howdy world");

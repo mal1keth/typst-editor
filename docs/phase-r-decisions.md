@@ -1315,6 +1315,102 @@ at most 8) when the file has recovery copies; otherwise the sync is unchanged. T
 the copy's text (at most 4 MiB, else `"error":"tooLarge"`) or, for a discard, by deleting the copy and its sidecar
 (`"gone":true`). File IO runs off the document's thread; replies go through the send-buffer rule. Deleting a project
 drops its entries.
+
+## D-400: Versioned schema migrations (Rust only)
+Decision: `rust-server/src/db/schema.rs` keeps `pub fn migrate(conn: &Connection) -> rusqlite::Result<()>` as the
+entry point (its callers do not change) and runs an ordered list of numbered migrations:
+```rust
+pub struct Migration { pub version: u32, pub name: &'static str, pub up: fn(&Connection) -> rusqlite::Result<()> }
+pub const MIGRATIONS: &[Migration] = &[Migration { version: 1, name: "baseline", up: baseline }, /* 2, 3, ... */];
+pub fn latest() -> u32;                                           // the last entry's version
+pub fn current_version(conn: &Connection) -> rusqlite::Result<u32>; // 0 if the table is missing or empty
+pub fn run(conn: &Connection, migrations: &[Migration]) -> rusqlite::Result<()>; // migrate() = run(conn, MIGRATIONS)
+```
+1. The table: `CREATE TABLE IF NOT EXISTS schema_version (version INTEGER PRIMARY KEY, name TEXT NOT NULL,
+   applied_at TEXT NOT NULL DEFAULT (datetime('now')))`, one row per applied migration. The current version is
+   `COALESCE(MAX(version), 0)`.
+2. `run` applies each migration in its own `BEGIN IMMEDIATE` transaction: create `schema_version` if missing, read
+   the current version inside the transaction, skip the migration if it is already applied, else run `up` and
+   insert its row, then commit. On an error the transaction rolls back (nothing of that migration stays), the
+   error is logged with the version and name (whichever step failed: the migration, its row, or the commit), and
+   `run` returns it: the server does not start. Versions must be 1, 2, 3, ... in order (checked by a unit test, not
+   at run time). A recorded version whose name differs from this binary's migration of the same version also stops
+   start-up with an error naming both: two branches shipped different migrations under one number (review of
+   PR #22).
+3. Because the version is read under the write lock, two processes starting at once serialise (the second waits
+   on `busy_timeout`, then finds the work done). This replaces Node's check-then-ALTER race (followups §2b).
+4. A database whose version is above `latest()` (a newer Rust ran on it) is accepted with a WARN log: every
+   migration is additive (D-401), so older code still works on a newer schema. This keeps rollback between Rust
+   builds possible.
+5. Migration 1, `baseline`, is the pre-D-400 body of `migrate` unchanged: the `CREATE ... IF NOT EXISTS` batch,
+   the `add_column_if_missing` calls and the template-slug index. It must stay idempotent, because it is what runs
+   on every database without a version row: fresh, created by Node at any release, or by Rust before D-400.
+   Never edit a migration once it is on `feat/rust-server`; changes go in a new one.
+Why: audit Phase 5 and followups §2b ask for one schema source with ordered, recorded migrations on the Rust
+side; later stages (access control, GitHub sync state, quotas) add tables. A table rather than
+`PRAGMA user_version` because it is visible and records when and what ran; Node ignores both.
+Applies to: Stage A (leaf A1) and every later migration.
+
+## D-401: Every migration keeps Node working (Node is the emergency rollback)
+Decision: Node runs its own idempotent init on whatever database it finds and knows nothing of `schema_version`.
+So every migration from version 2 on:
+1. only adds: `CREATE TABLE`, `CREATE INDEX` (on new tables or new columns only, and never UNIQUE on one of Node's
+   tables: a new column with a constant default would make Node's second insert fail), `ALTER TABLE ... ADD COLUMN`.
+   Never DROP, RENAME, change a type, or rebuild a table.
+2. A column added to one of Node's seven tables is nullable or has a constant DEFAULT; never NOT NULL without a
+   default, never a CHECK, REFERENCES or UNIQUE that a Node write could violate; no triggers. Prefer a new table
+   to a new column on a Node table: `templates/schema.test.ts` pins Node's exact columns, and a new column makes
+   that row target-aware.
+2b. A new table that references one of Node's seven tables (`users`, `projects`, `project_files`, `share_links`,
+   `collaborators`, `edit_history`, `edit_history_files`) declares `ON DELETE CASCADE`, or `ON DELETE SET NULL` on a
+   nullable column. Node runs with `foreign_keys = ON` and deletes projects and accounts (guest claim and cleanup)
+   without knowing the new table; any other reference would make those deletes fail after a rollback (review of
+   PR #22).
+3. Rust treats what Node may have written in between as valid: new columns may be NULL or default on rows Node
+   inserted, and rows of new tables may be missing or stale for objects Node created or changed. Key such rows
+   to a value Node keeps up to date (for GitHub state, `projects.github_last_sync_sha`) so staleness is
+   detectable, and fall back to the Node-era behaviour when it is.
+4. A backfill runs inside its migration and must be safe to have skipped (see 3).
+5. Each migration gets unit tests (from a fresh database and from the previous version), and
+   `tests/parity/test/compat/cross-server.test.ts` keeps running Node on the database Rust migrated, including Node
+   deleting a project and an account (a guest claim) that Rust wrote rows for.
+Why: the owner keeps Node as the rollback until they retire it; a migration that breaks Node's inserts or
+start-up would turn a rollback into an outage.
+Applies to: every migration after `baseline`.
+
+# Fixes after the cut-over (delta-9 review, D-207 on)
+
+## D-207: Size and memory refusals get their own reason
+The HARD ceiling and the memory budget refused frames through the same path as cost refusals, so the sender got
+"Update too costly to apply; reconnect" or "…; document reset", which the web client's W-1 counts. Under memory
+pressure caused by other documents, an honest tab on the largest document stopped for good after three keystroke
+frames. Now the sender of a HARD or memory refusal is closed 1013 "Document too large; reconnect" whether or not the
+document is reset; every other socket of a reset still gets "Document reset; reconnect". W-1 does not count it, so the
+tab keeps the normal backoff. Cost refusals keep their reasons (D-133).
+
+## D-208: Among protected partial-frame holders, the slowest goes first
+D-134 protected holders progressing at 32 KiB/s or more, but when every holder was protected D-130's order applied
+again and the IP holding the most bytes went first: 64 attacker IPs trickling 40 KiB/s each evicted a steady 1 MiB/s
+honest upload. Now unprotected holders go first in D-130's order, and among protected holders the lowest recent
+progress rate (over D-134's 2 s window) goes first; ties fall back to D-130's order. Residual: attackers that each
+trickle faster than an honest upload can still evict it, which costs them (IPs × the honest rate) of real bandwidth.
+
+## D-209: A process-wide history byte budget, counted in the memory ledger
+D-135 bounded each document's history queue (64 MiB) but not the process. `YJS_HISTORY_PROCESS_MAX_BYTES` (default
+128 MiB) bounds the text queued in all history queues together through one shared counter, which the memory ledger
+counts (seen by relief and the budget check, never by a document's growth refusal). A job that does not fit merges
+like a D-135 overflow (a Save into the last queued Save, a Restore into the last queued Restore) or, with nothing to
+merge into, is dropped with one WARN (the file is still saved; only that History entry is lost). A merge may still
+grow the total by the merged job's growth (the bound is soft for merges); every byte leaves the counter when its job
+is recorded, merged away, dropped, or its document's queue goes.
+
+## D-210: Test determinism after the cut-over
+`attack.test.ts` re-seeds exactRangeMerges in a fresh document and session when a seed is refused under load, instead
+of resending into a document whose ownership or strike state refuses it. `rf2_links_identity_cooldown_is_per_link`
+runs with budget capacities that measured frame time cannot exhaust, so only the strike and cooldown logic it pins
+decides (on a loaded runner the link's budget refused first). The budget refill row of `budget.test.ts`: see its
+entry below when present.
+
 # File handling (D-300 on)
 
 ## D-300 to D-303, D-315: Outside writes reach the live document (Stage A of the file-handling work)
