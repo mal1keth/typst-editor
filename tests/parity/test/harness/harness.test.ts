@@ -54,10 +54,8 @@ describe("server", () => {
     expect(typeof server.output()).toBe("string");
   });
 
-  it("starts the requested target regardless of PARITY_TARGET", async () => {
-    const other = await startServer({ target: "node" });
-    expect(other.target).toBe("node");
-    await other.stop();
+  it("refuses the retired Node target with a clear error", async () => {
+    await expect(startServer({ target: "node" })).rejects.toThrow(/the Node server was retired \(cut-over step 7\)/);
   });
 
   it("lists a seeded project for its owner", async () => {

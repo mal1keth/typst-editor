@@ -1,4 +1,4 @@
-// Generates jsdiff-vectors.json with the real diff@8.0.3 package (apps/server's dependency).
+// Generates jsdiff-vectors.json with the real diff@8.0.3 package (tests/parity pins it).
 // Run: node rust-server/tests/fixtures/gen-jsdiff-vectors.mjs
 import { createRequire } from "node:module";
 import { writeFileSync } from "node:fs";
@@ -6,7 +6,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 const here = dirname(fileURLToPath(import.meta.url));
-const req = createRequire(join(here, "../../../apps/server/package.json"));
+const req = createRequire(join(here, "../../../tests/parity/package.json"));
 const { createPatch } = await import(pathToFileURL(req.resolve("diff")).href);
 
 const lines = (n, f = (i) => `line ${i}`) => Array.from({ length: n }, (_, i) => f(i + 1)).join("\n") + "\n";

@@ -4,7 +4,6 @@
   "type": "module",
   "scripts": {
     "test": "vitest run",
-    "test:node": "PARITY_TARGET=node vitest run",
     "test:rust": "PARITY_TARGET=rust vitest run",
     "type-check": "tsc --noEmit",
     "lint": "eslint ."
@@ -16,10 +15,13 @@
     "@types/ws": "^8.18.2",
     "bcryptjs": "^3.0.3",
     "better-sqlite3": "^11",
+    "diff": "8.0.3",
     "eslint": "^10.16.0",
     "globals": "^17.15.0",
     "jose": "^6",
+    "jsdom": "^27",
     "nanoid": "^5",
+    "tsx": "^4",
     "typescript": "^5.7",
     "typescript-eslint": "^8.74.0",
     "vitest": "^5.1.2",

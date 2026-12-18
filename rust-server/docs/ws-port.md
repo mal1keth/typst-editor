@@ -1,5 +1,9 @@
 # The Rust WebSocket (`/ws/yjs`, protocols v2 and v3): how it works
 
+> The Node server was retired in cut-over step 7 (D-229, `docs/phase-r-decisions.md`): it is no longer the
+> emergency rollback (a rollback is to a previous Rust image tag). `apps/server` paths below refer to the code
+> before that commit (git history).
+
 Wave B ported the collaboration socket from the Node server to `rust-server` (plan:
 [ws-port-plan.md](ws-port-plan.md); review fixes: [ws-review-fixes-plan.md](ws-review-fixes-plan.md) and
 [ws-review-fixes-plan-2.md](ws-review-fixes-plan-2.md); limits: [ws-limits.md](ws-limits.md)). This page is the

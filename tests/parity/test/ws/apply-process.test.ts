@@ -48,7 +48,7 @@ interface Shapes {
   SERVER_CLIENT: number;
   mergePairs(n: number): { updates: Uint8Array[] };
 }
-const SHAPES_MODULE = join(REPO_ROOT, "apps/server/scripts/crdt-bench/shapes.ts");
+const SHAPES_MODULE = join(REPO_ROOT, "tests/parity/crdt-bench/shapes.ts");
 
 let shapes: Shapes;
 let attack: Uint8Array;

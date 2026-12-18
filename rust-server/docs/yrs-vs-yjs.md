@@ -246,7 +246,7 @@ hashes match Yjs.
 
 ## Method
 
-- **Same bytes in both.** `apps/server/scripts/crdt-bench/fixtures.ts` generates every input once,
+- **Same bytes in both.** `tests/parity/crdt-bench/fixtures.ts` (then in `apps/server/scripts/`) generates every input once,
   with Yjs. The attack builders are copied unchanged from perf/phase-c's `measure-apply-cost.ts`
   (4e095f6) into `shapes.ts`, and the 500k-struct doc is `fragmentedTo(500_000)`. The typing trace
   has seed 42 and 5,000 keystrokes: 85% type a character, 10% backspace, 5% move the cursor. That
@@ -272,8 +272,9 @@ the first time:
 
 ```sh
 cargo build --release --manifest-path rust-server/Cargo.toml --bin typst-editor-server --example crdt_bench
-cd apps/server && node --import tsx scripts/crdt-bench/run.ts --fix "$TMPDIR/crdt-bench" --out results.json
+cd tests/parity && node --import tsx crdt-bench/run.ts --fix "$TMPDIR/crdt-bench" --out results.json
 ```
 
 The yrs runner is `rust-server/examples/crdt_bench.rs`; the Yjs runner is
-`apps/server/scripts/crdt-bench/yjs.mjs`.
+`tests/parity/crdt-bench/yjs.mjs`. The Node server was retired in cut-over step 7 (D-229), so the run no longer
+measures the Yjs idle server.

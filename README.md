@@ -14,14 +14,15 @@ A collaborative web-based editor for [Typst](https://typst.app/) documents with 
 ## Tech Stack
 
 - **Frontend**: React, CodeMirror 6, Typst WASM compiler, Vite
-- **Backend**: Node.js, Hono, SQLite (via Drizzle ORM), WebSockets
+- **Backend**: Rust (`rust-server/`: axum, tokio, SQLite via rusqlite, yrs for collaboration over WebSockets)
 - **Deployment**: Docker, Railway
 
 ## Getting Started
 
 ### Prerequisites
 
-- Node.js 22+
+- Node.js 22+ (web app, tests)
+- Rust (the version in `rust-server/Dockerfile`'s `FROM rust:` line) for the server
 - pnpm 12 (an older pnpm 12 downloads and runs the pinned version for you)
 
 pnpm is pinned, with its sha512, by `packageManager` in the root `package.json`, and pnpm records the same version in `pnpm-lock.yaml`. The Docker image (through corepack) and CI (through `pnpm/action-setup`) read the version from `packageManager`, so nothing else names it. To move to another version, run `npx corepack@latest use pnpm@<version>`: it rewrites `packageManager` with the new version and digest and reinstalls, which updates the lockfile. Commit both files.
@@ -30,11 +31,18 @@ pnpm is pinned, with its sha512, by `packageManager` in the root `package.json`,
 
 ```bash
 pnpm install
+bash wasm/typst-ts-compiler/fetch.sh
 
-# Start the dev server (frontend + backend)
-pnpm --filter @typst-editor/server dev
+# Backend: the Rust server on port 3000 (the Vite dev server proxies /api and /ws to it)
+cargo build --manifest-path rust-server/Cargo.toml
+DATA_DIR=apps/server/data TEMPLATES_DIR=templates TYPST_FONT_DIR=apps/web/public/fonts/typst \
+  WEB_DIST=apps/web/dist rust-server/target/debug/typst-editor-server
+
+# Frontend
 pnpm --filter @typst-editor/web dev
 ```
+
+The Node server was retired in cut-over step 7 (D-229); `tests/parity` is the Rust server's black-box regression suite (`pnpm --filter @typst-editor/parity test`, after the `cargo build` above).
 
 ### Docker
 
@@ -44,11 +52,11 @@ docker compose up --build
 
 The app will be available at `http://localhost:3000`.
 
-The server runs as the image's unprivileged `node` user (uid/gid 1000); the image holds only its production dependencies. The container starts as root just long enough for `docker-entrypoint.sh` to give `node` whatever in the data volume it does not already own (files written by earlier images, which ran as root), so the first start after an upgrade may take a moment longer and later starts find nothing to change. It then drops root with `setpriv` and runs the server. `docker compose exec` still opens a root shell by default; add `--user node` to act as the server. The image's health check calls `/api/health` (`docker compose ps` shows the status).
+Compose builds `rust-server/Dockerfile` (the server binary, the web build, the templates and the Typst CLI; no Node at run time). The server runs as the image's unprivileged `app` user (uid/gid 1000). The container starts as root just long enough for `rust-server/docker-entrypoint.sh` to give uid 1000 whatever in the data volume it does not already own (files written by earlier images, which ran as root), so the first start after an upgrade may take a moment longer and later starts find nothing to change. It then drops root with `setpriv` and runs the server. `docker compose exec` still opens a root shell by default; add `--user app` to act as the server. The image's health check runs `typst-editor-server --healthcheck`, which calls `/api/health` (`docker compose ps` shows the status).
 
 ### Environment
 
-Copy `.env.example` and fill it in. `JWT_SECRET` is required in production: the server refuses to start without a strong value. `TEMPLATE_OWNER_GITHUB_LOGIN` names the GitHub account that owns the templates (see below). `HOST_PORT` sets the localhost port Docker Compose publishes (default 3000). `TYPST_FONT_DIR` and `TEMPLATES_DIR` are set for you in the Docker image. `TYPST_BIN` defaults to `typst` on your `PATH`, and `DATA_DIR` defaults to `apps/server/data` (`/app/apps/server/data` in the image, where the Compose volume is mounted).
+Copy `.env.example` and fill it in. `JWT_SECRET` is required in production: the server refuses to start without a strong value. `TEMPLATE_OWNER_GITHUB_LOGIN` names the GitHub account that owns the templates (see below). `HOST_PORT` sets the localhost port Docker Compose publishes (default 3000). `TYPST_FONT_DIR` and `TEMPLATES_DIR` are set for you in the Docker image. `TYPST_BIN` defaults to `typst` on your `PATH`, and `DATA_DIR` is `apps/server/data` in the development command above (`/app/apps/server/data` in the image, where the Compose volume is mounted; the path is kept from the retired Node image so the existing volume is unchanged).
 
 The image includes the Typst CLI (pinned to 0.14.2, the version inside the browser compiler) to render template thumbnails.
 
@@ -58,7 +66,7 @@ The web app links a pinned, attested Typst compiler build from `wasm/dist/`. Aft
 
 ### Production-build browser check
 
-`scripts/prod-browser-check.mjs` loads a template page and a guest project in headless Chrome and checks that the preview canvas appears, "Download PDF" is enabled and nothing is logged as an error (cold and warm). Build with `pnpm --filter @typst-editor/web build`, start the server from `apps/server` with `NODE_ENV=production`, a temporary `DATA_DIR`, a random `JWT_SECRET` and a `PORT`, then run `node scripts/prod-browser-check.mjs main=http://localhost:<port>`. It needs Google Chrome or Chromium (`--chrome <path>` or `CHROME_PATH`); `--background` also reports the background-tab case.
+`scripts/prod-browser-check.mjs` loads a template page and a guest project in headless Chrome and checks that the preview canvas appears, "Download PDF" is enabled and nothing is logged as an error (cold and warm). Build with `pnpm --filter @typst-editor/web build`, start the Rust server (`rust-server/target/release/typst-editor-server`) with `NODE_ENV=production`, a temporary `DATA_DIR`, a random `JWT_SECRET`, a `PORT`, `WEB_DIST=apps/web/dist`, `TYPST_FONT_DIR=apps/web/dist/fonts/typst` and `TEMPLATES_DIR=templates`, then run `node scripts/prod-browser-check.mjs main=http://localhost:<port>`. It needs Google Chrome or Chromium (`--chrome <path>` or `CHROME_PATH`); `--background` also reports the background-tab case.
 
 ### Behind a proxy
 

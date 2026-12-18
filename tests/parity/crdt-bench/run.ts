@@ -1,5 +1,5 @@
 // CRDT bench orchestrator (contract: .swarm/specs/CB-shared.md).
-// node --import tsx scripts/crdt-bench/run.ts [--fix dir] [--bin path | --yrs-bins a=path,b=path] [--scenarios typing,load,hold,idle,<attack-slug>,...] [--server-bin path] [--timeout s] [--out file]
+// node --import tsx crdt-bench/run.ts (from tests/parity) [--fix dir] [--bin path | --yrs-bins a=path,b=path] [--scenarios typing,load,hold,idle,<attack-slug>,...] [--server-bin path] [--timeout s] [--out file]
 // --calib (WS-13, plan §3.6): also generate <fix>/calib and run the calibration scenarios
 // (calib-<case-slug>, calib-keystroke, calib-reload, calib-reload-hard, calib-hold) on the yrs bins only; without
 // --scenarios, --calib runs only those. Results go to <fix>/calib-results.json by default.
@@ -13,7 +13,6 @@ import { fileURLToPath } from "node:url";
 import { generate, generateCalib, slugOf } from "./fixtures.js";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
-const SERVER_DIR = resolve(HERE, "../..");
 
 function arg(name: string, dflt: string): string {
   const i = process.argv.indexOf(name);
@@ -231,7 +230,8 @@ async function main() {
   const idle: Json = {};
   if (want("idle")) {
     console.error("[idle servers]");
-    idle.yjs = await idleServer(process.execPath, ["--import", "tsx", "src/index.ts"], SERVER_DIR);
+    // The Node (Yjs) server was retired (cut-over step 7, D-229): only the Rust server's idle RSS is measured.
+    idle.yjs = { error: "the Node server was retired (cut-over step 7)" };
     if (existsSync(SERVER_BIN)) idle.yrs = await idleServer(SERVER_BIN, [], tmpdir());
   }
   results.idle_rss_bytes = idle;
