@@ -78,6 +78,19 @@
 }
 
 /*
+ * Focus rings show only while <html> has `kbd-nav`, that is while the last
+ * input was Tab or Shift+Tab (lib/keyboardNav.ts): after a click, nothing shows
+ * a ring. The second selector covers the rings drawn on a control's parent
+ * (has-focus-visible:, the segmented control and the theme and palette
+ * switches). Unlayered, so it beats Tailwind's focus-visible: utilities. The
+ * code editor's ring keys off `kbd-nav` in editorExtensions.ts.
+ */
+html:not(.kbd-nav) :focus-visible,
+html:not(.kbd-nav) :has(> :focus-visible) {
+  outline: none;
+}
+
+/*
  * Controls that block activation with aria-disabled (loading buttons) stay
  * focusable, so styles key on both it and :disabled.
  */

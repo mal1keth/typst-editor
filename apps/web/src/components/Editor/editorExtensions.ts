@@ -10,6 +10,7 @@ import {
 import { defaultKeymap, indentWithTab } from "@codemirror/commands";
 import { bracketMatching, indentOnInput } from "@codemirror/language";
 import { collabEditorExtension } from "@/lib/collaboration/editor-binding";
+import { KBD_NAV_CLASS } from "@/lib/keyboardNav";
 import { paperTheme, paperHighlight, typstLanguage } from "./editorTheme";
 
 /** The editor's extension list: used by the app and by every test that builds a bound editor. */
@@ -37,9 +38,11 @@ export function editorExtensions(opts: {
       "&": { height: "100%" },
       ".cm-scroller": { overflow: "auto" },
       // CodeMirror's own dotted focus outline is clipped by the panel;
-      // draw the app's focus ring inside the pane instead.
+      // draw the app's focus ring inside the pane instead, and only after
+      // Tab navigation (`kbd-nav` on <html>, see lib/keyboardNav.ts): a
+      // contenteditable matches :focus-visible on a click too.
       "&.cm-focused": { outline: "none" },
-      "&:has(.cm-content:focus-visible)": {
+      [`html.${KBD_NAV_CLASS} &:has(.cm-content:focus-visible)`]: {
         outline: "2px solid var(--accent)",
         outlineOffset: "-2px",
       },
