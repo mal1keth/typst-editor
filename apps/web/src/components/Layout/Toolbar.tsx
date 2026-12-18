@@ -6,6 +6,7 @@ import { PaletteSwitch } from "@/components/ui/PaletteSwitch";
 import { ThemeSwitch } from "@/components/ui/ThemeSwitch";
 import { cx } from "@/components/ui/cx";
 import { ErrorsButton } from "./ErrorsButton";
+import { FilePaneToggle } from "./FilePaneToggle";
 import { ToolbarMenu, menuItemClasses } from "./ToolbarMenu";
 
 type CompileMode = 'live' | 'manual';
@@ -34,6 +35,8 @@ interface Props {
   onCompileModeChange: (mode: CompileMode) => void;
   onCompile: () => void;
   onHistory?: () => void;
+  filePaneCollapsed: boolean;
+  onToggleFilePane: () => void;
 }
 
 const compileModes = [
@@ -49,9 +52,10 @@ function isPlainClick(event: MouseEvent) {
 }
 
 /**
- * Editor toolbar: 48 px, back link and document name on the left, status and
- * actions on the right. One primary action, Download PDF. Below 1024 px the
- * secondary actions move into the More menu, which always holds the theme.
+ * Editor toolbar: 48 px, the file pane toggle, back link and document name on
+ * the left, status and actions on the right. One primary action, Download
+ * PDF. Below 1024 px the secondary actions move into the More menu, which
+ * always holds the theme.
  */
 export const Toolbar = memo(function Toolbar({
   projectName,
@@ -75,6 +79,8 @@ export const Toolbar = memo(function Toolbar({
   onCompileModeChange,
   onCompile,
   onHistory,
+  filePaneCollapsed,
+  onToggleFilePane,
 }: Props) {
   const isGuest = useAuthStore((s) => !!s.user?.isGuest);
   const backLabel = readOnly || isShared ? "Back" : "Your documents";
@@ -96,6 +102,7 @@ export const Toolbar = memo(function Toolbar({
 
   return (
     <header className="flex h-12 shrink-0 items-center gap-2 border-b border-hairline bg-ground px-2 sm:px-3">
+      <FilePaneToggle collapsed={filePaneCollapsed} onToggle={onToggleFilePane} />
       <a
         href="/"
         onClick={(event) => {
