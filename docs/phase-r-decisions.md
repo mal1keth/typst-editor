@@ -1336,7 +1336,9 @@ with a given group and leaves every other caller unchanged.
 
 ## D-205: Per-link anonymous session keys; separate refusal reasons
 An anonymous socket's session key is scoped by the share link that gave it its permission, `anon:<linkId>:<sid>`
-(Node: one `anon:<sid>` namespace), so only holders of the same link could claim a learned session id. Three new 1008
+(Node: one `anon:<sid>` namespace). Client-id ownership (`owner_sid = sid:<sid>`, D-050) stays global across users and
+links, so anyone who learns a tab's session id could claim its client ids or evict its claims; the per-link key only
+scopes which saved seqs the id reads. The sid travels only in that tab's WS URL (low risk). Three new 1008
 reasons replace reuses: "Update adds changes from too many clients" (the client cap, was "Update could not be read"),
 "This tab used too many client ids; reload the page" (an update under a client id this session claimed and the claim
 cap evicted, was "Update contains another tab's changes"), and "Update exceeds a structural limit" (scan limits such as
@@ -1349,6 +1351,17 @@ in `DATA_DIR/.ws-deleted.jsonl`, compacted at start-up; deleting the project dro
 join a document whose file is not on disk at a tombstoned path (or under a tombstoned folder) is closed 1008 "This
 file was deleted", so a tab that was offline at the delete no longer brings the file back with its restore; the web
 client shows the reason and offers the tab's unsaved text (D-201). A file that exists on disk is never refused.
+
+## D-225: The tombstone file stays bounded whatever calls it
+A (project, path) recorded again within `REFRESH_MS` (1 hour) is not appended again (its in-memory time is refreshed);
+appends are counted in bytes and past `COMPACT_BYTES` (8 MiB) the file is rewritten from the in-memory map (temp file,
+fsync, rename); `load` reads line by line, at most `LOAD_MAX_BYTES` (64 MiB, one WARN past it), then rewrites compacted.
+At most `MAX_PER_PROJECT` (1,000) tombstones per project (that project's oldest dropped); at the global 10,000 the
+evicted entry is the oldest of the project holding the most, so one project's moves or deletes cannot evict another
+project's tombstones. Why: PR #28 review: the move route records on every call, and 301,969 moves of one long path grew
+the file to 1.1 GiB and the restart to 1,112 MiB. `live-text.test.ts` (Rust only) moves a file back and forth for 60 s
+and checks the file stays under `COMPACT_BYTES` and a restart stays within idle + 64 MiB. D-205.1's text above is
+corrected: client-id ownership is global across users and links.
 
 ## D-400: Versioned schema migrations (Rust only)
 Decision: `rust-server/src/db/schema.rs` keeps `pub fn migrate(conn: &Connection) -> rusqlite::Result<()>` as the
