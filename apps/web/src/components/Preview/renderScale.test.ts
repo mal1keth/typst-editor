@@ -4,11 +4,20 @@ import {
   MAX_CANVAS_PIXELS,
   MIN_PIXEL_PER_PT,
   OVERLAY_MIN_PIXELS,
+  CHEAP_PIXEL_PER_PT,
+  KEEP_PAGES,
+  SHARP_PAGES,
+  aheadPages,
   canvasSize,
   containsWindow,
   displayScale,
   maxScaleFor,
   needsOverlay,
+  desiredScale,
+  keepPages,
+  mainPage,
+  sharpPages,
+  sharpPagesMode,
   overlayWindow,
   pageScale,
   renderScale,
@@ -232,6 +241,125 @@ describe("containsWindow", () => {
     expect(containsWindow(outer, { x: 10, y: 19, width: 10, height: 10 })).toBe(false);
     expect(containsWindow(outer, { x: 10, y: 20, width: 101, height: 10 })).toBe(false);
     expect(containsWindow(outer, { x: 10, y: 20, width: 10, height: 51 })).toBe(false);
+  });
+});
+
+describe("aheadPages", () => {
+  it("leans forward from the middle of a document", () => {
+    expect(aheadPages([5], 20, 3)).toEqual([6, 4, 7]);
+    expect(aheadPages([5], 20, 5)).toEqual([6, 4, 7, 3, 8]);
+    expect(aheadPages([5, 6], 20, 3)).toEqual([7, 4, 8]);
+  });
+
+  it("takes only one side at the ends", () => {
+    expect(aheadPages([0], 20, 2)).toEqual([1, 2]);
+    expect(aheadPages([19], 20, 2)).toEqual([18, 17]);
+    expect(aheadPages([0], 2, 2)).toEqual([1]);
+  });
+
+  it("is empty for no visible pages or a zero count", () => {
+    expect(aheadPages([], 10, 3)).toEqual([]);
+    expect(aheadPages([4], 10, 0)).toEqual([]);
+  });
+});
+
+describe("keepPages", () => {
+  it("keeps three pages in all", () => {
+    expect(KEEP_PAGES).toBe(3);
+    expect(keepPages([5], 20, 5)).toEqual([5, 6, 4]);
+    expect(keepPages([5, 6], 20, 5)).toEqual([5, 6, 7]);
+  });
+
+  it("keeps every visible page when more than three are on screen", () => {
+    expect(keepPages([3, 4, 5, 6, 7], 20, 5)).toEqual([3, 4, 5, 6, 7]);
+  });
+
+  it("takes neighbours on one side at the first and last page", () => {
+    expect(keepPages([0], 20, 0)).toEqual([0, 1, 2]);
+    expect(keepPages([19], 20, 19)).toEqual([19, 18, 17]);
+  });
+
+  it("stops at the ends of a short document", () => {
+    expect(keepPages([0], 1, 0)).toEqual([0]);
+    expect(keepPages([0], 2, 0)).toEqual([0, 1]);
+    expect(keepPages([1], 2, 1)).toEqual([1, 0]);
+  });
+
+  it("falls back to the active page and its neighbours with nothing visible", () => {
+    expect(keepPages([], 10, 4)).toEqual([3, 4, 5]);
+    expect(keepPages([], 10, 0)).toEqual([0, 1]);
+  });
+});
+
+describe("mainPage", () => {
+  const layout = [
+    { top: 24, height: 400 },
+    { top: 440, height: 400 },
+    { top: 856, height: 400 },
+  ];
+
+  it("is the one visible page", () => {
+    expect(mainPage({ top: 500, height: 200 }, layout, [1], 0)).toBe(1);
+  });
+
+  it("is the page covering most of the view", () => {
+    // page 0 shows 24 px (400..424), page 1 shows 260 px (440..700)
+    expect(mainPage({ top: 400, height: 300 }, layout, [0, 1], 0)).toBe(1);
+    // page 0 shows 224 px (200..424), page 1 shows 60 px (440..500)
+    expect(mainPage({ top: 200, height: 300 }, layout, [1, 0], 2)).toBe(0);
+  });
+
+  it("breaks a tie to the lower index", () => {
+    // pages 0 and 1 both show 100 px
+    expect(mainPage({ top: 324, height: 216 }, layout, [1, 0], 2)).toBe(0);
+  });
+
+  it("falls back with nothing visible", () => {
+    expect(mainPage({ top: 0, height: 500 }, layout, [], 2)).toBe(2);
+  });
+});
+
+describe("sharpPages", () => {
+  it("is every visible page in visible mode", () => {
+    expect(sharpPages("visible", [3, 4, 5], 4)).toEqual(new Set([3, 4, 5]));
+  });
+
+  it("is only the main page in main mode", () => {
+    expect(sharpPages("main", [3, 4, 5], 4)).toEqual(new Set([4]));
+  });
+});
+
+describe("sharpPagesMode", () => {
+  it("defaults to visible", () => {
+    expect(SHARP_PAGES).toBe("visible");
+    expect(sharpPagesMode(null)).toBe("visible");
+  });
+
+  it("takes either stored value", () => {
+    expect(sharpPagesMode("visible")).toBe("visible");
+    expect(sharpPagesMode("main")).toBe("main");
+  });
+
+  it("ignores anything else", () => {
+    expect(sharpPagesMode("")).toBe("visible");
+    expect(sharpPagesMode("MAIN")).toBe("visible");
+    expect(sharpPagesMode("1")).toBe("visible");
+  });
+});
+
+describe("desiredScale", () => {
+  it("draws a sharp page at its target", () => {
+    expect(desiredScale(3.08, "sharp")).toBe(3.08);
+  });
+
+  it("caps a visible page that isn't sharp at base", () => {
+    expect(desiredScale(3.08, "visible")).toBe(BASE_PIXEL_PER_PT);
+    expect(desiredScale(1.5, "visible")).toBe(1.5);
+  });
+
+  it("keeps a page off screen as the cheap copy", () => {
+    expect(desiredScale(3.08, "offscreen")).toBe(CHEAP_PIXEL_PER_PT);
+    expect(desiredScale(1, "offscreen")).toBe(1);
   });
 });
 

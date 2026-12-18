@@ -2,10 +2,14 @@
 // A page is drawn at the device pixels it shows at: panel density times zoom
 // times DPR. Above 100%, a page whose whole canvas would pass
 // OVERLAY_MIN_PIXELS stays at its 100% scale, and a sharp overlay covers just
-// the part of the page in view.
+// the part of the page in view. Only a few pages stay rendered: the ones on
+// screen, which are sharp, plus neighbours as cheap copies.
 
-/** Fallback scale for bad input; also the scale the staleToClear size key uses. */
+/** Cap for a visible page that isn't sharp; also the fallback for bad input and the staleToClear size key. */
 export const BASE_PIXEL_PER_PT = 2;
+
+/** Scale of the cheap copy kept for a page off screen. */
+export const CHEAP_PIXEL_PER_PT = 1;
 
 /** The lowest scale a page is drawn at. */
 export const MIN_PIXEL_PER_PT = 1;
@@ -18,6 +22,15 @@ export const MAX_CANVAS_PIXELS = 16_000_000;
 
 /** How long zoom, scroll and panel size must hold still before pages are redrawn. */
 export const SETTLE_MS = 150;
+
+/** Rendered pages kept in total; more only while more are on screen. */
+export const KEEP_PAGES = 3;
+
+/** Which pages are sharp: every page on screen, or only the main one (covering most of the view). */
+export type SharpMode = "visible" | "main";
+
+/** The default sharp mode; the owner may switch it (see sharpPagesMode for the override). */
+export const SHARP_PAGES: SharpMode = "visible";
 
 interface PageSize {
   width: number;
@@ -136,6 +149,81 @@ export function containsWindow(outer: CanvasWindow, inner: CanvasWindow): boolea
     inner.x + inner.width <= outer.x + outer.width &&
     inner.y + inner.height <= outer.y + outer.height
   );
+}
+
+/**
+ * Up to `count` off-screen pages: nearest first, leaning forward (the page
+ * after the view, the one before, two after, two before, ...), skipping pages
+ * outside the document and visible ones.
+ */
+export function aheadPages(visible: number[], pageCount: number, count: number): number[] {
+  if (visible.length === 0) return [];
+  const shown = new Set(visible);
+  const lo = Math.min(...visible);
+  const hi = Math.max(...visible);
+  const out: number[] = [];
+  for (let k = 1; out.length < count && (hi + k < pageCount || lo - k >= 0); k++) {
+    for (const i of [hi + k, lo - k]) {
+      if (out.length < count && i >= 0 && i < pageCount && !shown.has(i)) out.push(i);
+    }
+  }
+  return out;
+}
+
+/**
+ * The pages to keep rendered: the visible ones (ascending), then off-screen
+ * pages up to KEEP_PAGES in all. With nothing visible, `fallback` and one page
+ * on each side.
+ */
+export function keepPages(visible: number[], pageCount: number, fallback: number): number[] {
+  if (visible.length === 0) {
+    const out: number[] = [];
+    for (let i = Math.max(0, fallback - 1); i <= Math.min(pageCount - 1, fallback + 1); i++) out.push(i);
+    return out;
+  }
+  const shown = [...visible].sort((a, b) => a - b);
+  return [...shown, ...aheadPages(shown, pageCount, Math.max(0, KEEP_PAGES - shown.length))];
+}
+
+/** The visible page with the most vertical overlap with `view` (ties to the lower index), or `fallback` with none visible. */
+export function mainPage(
+  view: { top: number; height: number },
+  layout: { top: number; height: number }[],
+  visible: number[],
+  fallback: number,
+): number {
+  let best = fallback;
+  let bestOverlap = -Infinity;
+  for (const i of [...visible].sort((a, b) => a - b)) {
+    const l = layout[i];
+    if (!l) continue;
+    const overlap = Math.max(0, Math.min(view.top + view.height, l.top + l.height) - Math.max(view.top, l.top));
+    if (overlap > bestOverlap) {
+      best = i;
+      bestOverlap = overlap;
+    }
+  }
+  return best;
+}
+
+/** The pages drawn sharp: every visible page, or just the main one. */
+export function sharpPages(mode: SharpMode, visible: number[], main: number): Set<number> {
+  return mode === "main" ? new Set([main]) : new Set(visible);
+}
+
+/** The sharp mode from a stored override ("visible" or "main"); anything else gives SHARP_PAGES. */
+export function sharpPagesMode(stored: string | null): SharpMode {
+  return stored === "visible" || stored === "main" ? stored : SHARP_PAGES;
+}
+
+/**
+ * The scale a kept page is drawn at: a sharp page at its target, a visible page
+ * that isn't sharp (only in "main" mode) at most base, a page off screen the
+ * cheap copy. Zoomed out, the target is below these caps, so every page is crisp.
+ */
+export function desiredScale(target: number, kind: "sharp" | "visible" | "offscreen"): number {
+  if (kind === "sharp") return target;
+  return Math.min(target, kind === "visible" ? BASE_PIXEL_PER_PT : CHEAP_PIXEL_PER_PT);
 }
 
 /** CSS scale that fits a canvas drawn at `ppp` to a page div `containerWidth` wide. */
