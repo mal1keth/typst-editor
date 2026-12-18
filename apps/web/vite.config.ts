@@ -18,7 +18,7 @@ const precompressAssets = {
     let before = 0;
     let after = 0;
     for (const name of fs.readdirSync(dir)) {
-      if (!/\.(wasm|js|css|svg)$/.test(name)) continue;
+      if (!/\.(wasm|js|css|svg|otf|ttf)$/.test(name)) continue;
       const file = path.join(dir, name);
       const buf = fs.readFileSync(file);
       if (buf.length <= 1024) continue;

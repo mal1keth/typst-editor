@@ -4,18 +4,30 @@ declare const self: DedicatedWorkerGlobalScope;
 import {
   createTypstCompiler,
   MemoryAccessModel,
-  FetchPackageRegistry,
   initOptions,
   type TypstCompiler,
 } from "@myriaddreamin/typst.ts";
 import { compilerWasmUrl } from "@/lib/typst-wasm";
+import { TEXT_FONT_FILES, TEXT_FONT_URLS } from "./textFonts";
 import { createJumpState, type RawJump } from "./jumpState";
 import type { WorkerPerf, WorkerResource } from "@/lib/perf";
+import { FilesPrefetch, filesAllUrl, fetchFilesAll, type FilesAll } from "./filesPrefetch";
+import { PackagePrefetcher, PrefetchingPackageRegistry, scanPackageImports } from "./packagePrefetch";
 
 let compiler: TypstCompiler | null = null;
 let compilerInit: Promise<TypstCompiler> | null = null;
 let currentVersion: string | null = null;
 let mounted = false;
+
+const filesPrefetch = new FilesPrefetch();
+const packages = new PackagePrefetcher();
+/** How long a compile waits for prefetched packages before the registry downloads the rest itself. */
+const PACKAGE_WAIT_MS = 30_000;
+
+/** Start downloading every @preview package the project's text files import. */
+function prefetchPackagesOf(data: FilesAll) {
+  packages.prefetch(data.files.filter((f) => !f.binary).flatMap((f) => scanPackageImports(f.content)));
+}
 
 const jump = createJumpState();
 
@@ -62,6 +74,10 @@ class PerfLog {
     };
   }
 
+  span(name: string, start: number, end: number, detail?: Record<string, unknown>) {
+    this.spans.push({ name, start, end, detail });
+  }
+
   /** The reply's `perf` field. Call just before postMessage. */
   report(): WorkerPerf {
     // Resource timings since the previous reply; clearing also keeps the buffer from filling.
@@ -102,11 +118,6 @@ function timedStep(perf: PerfLog | null, name: string, step: initOptions.BeforeB
 // ---------------------------------------------------------------------------
 // Fonts
 // ---------------------------------------------------------------------------
-
-/** The typst.ts default text fonts (Libertinus Serif, New Computer Modern and
- *  New CM Math, DejaVu Sans Mono): what the compiler loaded before the bundled
- *  fonts were added, so they must keep loading. */
-const DEFAULT_FONT_ASSETS: "text"[] = ["text"];
 
 /** Noto Sans faces the templates ask for (`#set text(font: "Noto Sans")`),
  *  served from apps/web/public/fonts/typst. Subset, includes ₹. */
@@ -152,28 +163,38 @@ async function fetchBundledFonts(): Promise<Uint8Array[]> {
 }
 
 /**
- * Start downloading the typst.ts default text fonts now, so they arrive while
- * the wasm module does rather than after it (typst.ts runs font loaders only
- * once the wasm is initialised). The returned fetcher hands the prefetched
- * responses to typst.ts's own loader, so failure handling for the defaults is
- * unchanged.
+ * Fetch the typst.ts default text fonts (Libertinus Serif, New Computer Modern,
+ * New CM Math, DejaVu Sans Mono) from our own origin (apps/web/src/assets/typst-fonts,
+ * content-hashed under /assets/), not jsDelivr. Started early so they arrive
+ * while the wasm module does. These fonts are required: any failure rejects, so
+ * compiler init fails and is retried on the next compile.
  */
-function prefetchDefaultFonts(): typeof fetch {
-  const pending = new Map<string, Promise<Response>>();
-  for (const url of initOptions._resolveAssets({ assets: DEFAULT_FONT_ASSETS })) {
-    const p = fetch(url);
-    p.catch(() => {}); // reported when typst.ts consumes it, not as an unhandled rejection
-    pending.set(url, p);
-  }
-  return (input, init) => {
-    const key = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
-    const p = pending.get(key);
-    if (p) {
-      pending.delete(key);
-      return p;
+function fetchTextFonts(): Promise<Uint8Array[]> {
+  return Promise.all(
+    TEXT_FONT_URLS.map(async (url, i) => {
+      const name = TEXT_FONT_FILES[i];
+      const res = await fetch(new URL(url, self.location.origin).href);
+      if (!res.ok) throw new Error(`${name}: HTTP ${res.status}`);
+      const bytes = new Uint8Array(await res.arrayBuffer());
+      if (!isFontFile(bytes)) throw new Error(`${name}: not a font file`);
+      return bytes;
+    }),
+  );
+}
+
+/** beforeBuild step that adds the text fonts fetched by fetchTextFonts. */
+function loadTextFonts(fonts: Promise<Uint8Array[]>): initOptions.BeforeBuildFn {
+  const step: initOptions.BeforeBuildFn = async (stage, ctx) => {
+    let bytes: Uint8Array[];
+    try {
+      bytes = await fonts;
+    } catch (err) {
+      throw new Error(`Default fonts did not load: ${err instanceof Error ? err.message : String(err)}`, { cause: err });
     }
-    return fetch(input, init);
+    await initOptions.loadFonts(bytes, { assets: false })(stage, ctx);
   };
+  // typst.ts appends its own jsDelivr font loader unless a step carries the markers loadFonts sets.
+  return Object.assign(step, { _preloadRemoteFontOptions: { assets: false }, _kind: "fontLoader" });
 }
 
 /** beforeBuild step that adds whichever bundled faces arrived. */
@@ -229,10 +250,11 @@ async function ensureCompiler(version: string, perf: PerfLog | null): Promise<Ty
 
   const initPromise: Promise<TypstCompiler> = (async () => {
     const accessModel = new MemoryAccessModel();
-    const packageRegistry = new FetchPackageRegistry(accessModel);
+    const packageRegistry = new PrefetchingPackageRegistry(accessModel, packages);
 
     // Font downloads start here, in parallel with the wasm fetch in c.init().
-    const defaultFontFetcher = prefetchDefaultFonts();
+    const textFonts = fetchTextFonts();
+    textFonts.catch(() => {}); // reported by loadTextFonts, not as an unhandled rejection
     const bundledFonts = fetchBundledFonts();
 
     const c = createTypstCompiler();
@@ -242,10 +264,7 @@ async function ensureCompiler(version: string, perf: PerfLog | null): Promise<Ty
       beforeBuild: [
         initOptions.withAccessModel(accessModel),
         initOptions.withPackageRegistry(packageRegistry),
-        // Naming `assets` here stops typst.ts appending its own default font
-        // loader, so the defaults load once, through the prefetcher.
-        timedStep(perf, "tp:worker:fonts-default",
-          initOptions.loadFonts([], { assets: DEFAULT_FONT_ASSETS, fetcher: defaultFontFetcher })),
+        timedStep(perf, "tp:worker:fonts-default", loadTextFonts(textFonts)),
         timedStep(perf, "tp:worker:fonts-bundled", loadBundledFonts(bundledFonts)),
       ],
     });
@@ -289,35 +308,18 @@ async function doMount(
 ): Promise<boolean> {
   if (mounted) return false;
   const mount = perf?.begin("tp:worker:mount");
-  const filesFetch = perf?.begin("tp:worker:files-fetch");
-
-  // Fetch all file contents in a single request with retry for transient failures.
-  const url = templateSlug
-    ? `/api/templates/${encodeURIComponent(templateSlug)}/files-all`
-    : shareToken
-      ? `/api/shared/${shareToken}/files-all`
-      : `/api/projects/${projectId}/files-all`;
-
-  let data: { files: Array<{ path: string; content: string; binary: boolean }> } | null = null;
-  for (let attempt = 0; attempt < 3; attempt++) {
-    try {
-      const res = await fetch(url, { credentials: 'include' });
-      if (!res.ok) {
-        console.error(`files-all fetch failed (attempt ${attempt + 1}): ${res.status}`);
-        if (attempt < 2) {
-          await new Promise((r) => setTimeout(r, 1000));
-          continue;
-        }
-        break;
-      }
-      data = await res.json();
+  const url = filesAllUrl(projectId, shareToken, templateSlug);
+  const pre = filesPrefetch.take(url);
+  let data: FilesAll | null;
+  if (pre) {
+    data = await pre.data;
+    if (data) perf?.span("tp:worker:files-fetch", pre.start, pre.end);
+  } else {
+    const filesFetch = perf?.begin("tp:worker:files-fetch");
+    data = await fetchFilesAll(url);
+    if (data) {
       filesFetch?.end();
-      break;
-    } catch (e) {
-      console.error(`Failed to fetch project files (attempt ${attempt + 1}):`, e);
-      if (attempt < 2) {
-        await new Promise((r) => setTimeout(r, 1000));
-      }
+      prefetchPackagesOf(data);
     }
   }
 
@@ -386,6 +388,15 @@ async function handleMessage(e: MessageEvent) {
         c.addSource("/" + msg.activeFilePath, msg.activeFileContent);
         jump.setSource(msg.activeFilePath, msg.activeFileContent);
         addSource?.end();
+      }
+
+      // Imported packages download in parallel before the compile; anything not
+      // prefetched in time is downloaded by the registry as before.
+      if (typeof msg.activeFileContent === "string") packages.prefetch(scanPackageImports(msg.activeFileContent));
+      if (packages.pending) {
+        const wait = perf?.begin("tp:worker:packages");
+        await packages.settled(PACKAGE_WAIT_MS);
+        wait?.end({ packages: packages.count });
       }
 
       // Compile — single pass with diagnostics:"full" to avoid the
@@ -514,5 +525,9 @@ self.onmessage = (e: MessageEvent) => {
   else if (e.data?.type === "jump-cursor") jump.noteCursor(e.data.id);
   else if (e.data?.type === "compile") jump.noteCompileArrival();
   else if (e.data?.type === "text-at") jump.noteTextAt(e.data.id);
+  // The files download starts when the request arrives, while an earlier init message may still be loading the compiler.
+  if (e.data?.type === "compile" && e.data.needsMount) {
+    filesPrefetch.start(filesAllUrl(e.data.projectId, e.data.shareToken, e.data.templateSlug), prefetchPackagesOf);
+  }
   chain = chain.then(() => handleMessage(e)).catch(() => {});
 };

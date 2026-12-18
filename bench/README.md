@@ -129,7 +129,7 @@ worker's 60 s "Compile timed out", is recorded and ends the run):
 | toCompileStart | the rest until `tp:compile-start` (includes the 250 ms debounce) |
 | workerQueue | `tp:worker:queue`: compile request to worker onmessage (worker module boot on the first) |
 | compilerInit | `tp:worker:init` minus the font steps: compiler WASM fetch (~27 MB) and instantiate |
-| fontsDefault, fontsBundled | `tp:worker:fonts-default` (jsDelivr typst-assets), `tp:worker:fonts-bundled` (Noto Sans) |
+| fontsDefault, fontsBundled | `tp:worker:fonts-default` (typst-assets text fonts, served from our origin), `tp:worker:fonts-bundled` (Noto Sans) |
 | filesFetch, vfsAdd | `tp:worker:files-fetch` (GET files-all + JSON), `tp:worker:vfs-add` (addSource/mapShadow) |
 | reset, addSource, compile | `tp:worker:reset`, `tp:worker:add-source`, `tp:worker:compile` |
 | transfer | `tp:transfer`: worker postMessage to main-thread reply handler |
