@@ -853,6 +853,7 @@ export function EditorLayout({
         onBack={onBack}
         onShare={handleShare}
         onExportPdf={handleExportPdf}
+        onDownloadZip={!shareToken && !templateSlug ? () => api.projects.downloadZip(projectId) : undefined}
         exportingPdf={exportingPdf}
         onGitHub={handleToggleGitHub}
         onCompilerOutput={handleErrorsButton}

@@ -89,6 +89,23 @@ export const api = {
       }),
     delete: (id: string) =>
       request<{ ok: boolean }>(`/projects/${id}`, { method: "DELETE" }),
+    /** Create a project from a .zip archive (the raw bytes are the request body). */
+    importZip: (file: Blob, name?: string) =>
+      request<Project>(
+        `/projects/import-zip${name ? `?name=${encodeURIComponent(name)}` : ""}`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/zip" },
+          body: file,
+        }
+      ),
+    /** Download every file of a project as a .zip. */
+    downloadZip: (projectId: string): void => {
+      const a = document.createElement("a");
+      a.href = `${BASE}/projects/${projectId}/zip`;
+      a.download = "";
+      a.click();
+    },
   },
   files: {
     get: (projectId: string, path: string) =>
