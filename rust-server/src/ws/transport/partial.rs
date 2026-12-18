@@ -7,8 +7,9 @@
 //! (16 MiB, D-121.2c), each step also held as a ledger charge (`note_doc_overhead`). A
 //! delivered message releases its draws at once.
 //!
-//! When a step can't be drawn, the holder (not the requester) with the most drawn bytes in the
-//! full budget whose unfinished message is at least 2 s old is evicted: its read fails
+//! When a step can't be drawn, a holder (not the requester) in the full budget whose unfinished
+//! message is at least 2 s old is evicted: from the IP holding the most drawn bytes, the one with
+//! the lowest progress rate (bytes since its message's first byte / age, D-130.1). Its read fails
 //! (`ConnectionAborted`, the connection drops without a close frame), its draws are released
 //! and the draw is retried. Only if no holder is evictable does the read pause (TCP
 //! backpressure) until a release, or a holder turning evictable, wakes it; waiters are served
@@ -185,6 +186,30 @@ struct Waiter {
 /// Why a draw failed: the earliest time a holder in its way turns evictable, if any.
 type Wait = Option<Instant>;
 
+/// A holder that may be evicted (its unfinished message is at least `evict_age` old).
+struct Candidate {
+    id: u64,
+    /// What its IP has drawn from the budgets.
+    ip_drawn: u64,
+    /// Its partial bytes (received since its message's first byte) when its gate was last polled.
+    bytes: u64,
+    /// Its message's age, in ns (at least `evict_age`, so never 0).
+    age: u128,
+    started: Instant,
+}
+
+impl Candidate {
+    /// D-130.1: first the IP holding the most drawn bytes, then the lowest progress rate
+    /// (`bytes / age`), then the oldest message, then the lowest id.
+    fn goes_before(&self, other: &Candidate) -> bool {
+        // self.bytes / self.age < other.bytes / other.age, without dividing.
+        let rate = |c: &Candidate, d: &Candidate| u128::from(c.bytes).saturating_mul(d.age.max(1));
+        let (mine, theirs) = (rate(self, other), rate(other, self));
+        (std::cmp::Reverse(self.ip_drawn), mine, self.started, self.id)
+            < (std::cmp::Reverse(other.ip_drawn), theirs, other.started, other.id)
+    }
+}
+
 impl Pool {
     fn ip_used(&self, ip: &str) -> u64 {
         self.per_ip.get(ip).copied().unwrap_or(0)
@@ -224,9 +249,9 @@ impl Pool {
     }
 
     /// Draws one step for socket `id` if the budgets have room and no socket that waited
-    /// longer could draw it. Without room, evicts the largest evictable holder in the full
-    /// budget and retries (D-121.2b); if none, queues (or re-registers) the socket. Evicted
-    /// sockets' wakers are pushed to `woken`.
+    /// longer could draw it. Without room, evicts an evictable holder in the full budget (its
+    /// IP's most drawn, then its slowest, D-130.1) and retries (D-121.2b); if none, queues (or
+    /// re-registers) the socket. Evicted sockets' wakers are pushed to `woken`.
     fn try_draw(
         &mut self,
         l: &PartialLimits,
@@ -262,7 +287,7 @@ impl Pool {
             }
             // The full budget: the IP's if it is full (other IPs' draws don't free it), else the process's.
             let same_ip_only = !this_ip_room;
-            let mut victim: Option<(u64, u64, Instant)> = None;
+            let mut victim: Option<Candidate> = None;
             let mut retry_at: Wait = None;
             for (&hid, h) in &self.holders {
                 if hid == id || h.evicted || h.steps == 0 || (same_ip_only && h.ip != ip) {
@@ -271,19 +296,21 @@ impl Pool {
                 let Some(started) = h.started else { continue };
                 let ripe = started + l.evict_age;
                 if now >= ripe {
-                    let better = match victim {
-                        None => true,
-                        Some((vid, steps, s)) => (h.steps, std::cmp::Reverse(started), std::cmp::Reverse(hid))
-                            > (steps, std::cmp::Reverse(s), std::cmp::Reverse(vid)),
+                    let c = Candidate {
+                        id: hid,
+                        ip_drawn: self.ip_used(&h.ip),
+                        bytes: h.seen,
+                        age: now.saturating_duration_since(started).as_nanos(),
+                        started,
                     };
-                    if better {
-                        victim = Some((hid, h.steps, started));
+                    if victim.as_ref().is_none_or(|v| c.goes_before(v)) {
+                        victim = Some(c);
                     }
                 } else {
                     retry_at = Some(retry_at.map_or(ripe, |r: Instant| r.min(ripe)));
                 }
             }
-            let Some((vid, _, _)) = victim else {
+            let Some(Candidate { id: vid, .. }) = victim else {
                 self.queue(id, &ip, pos, waker, false);
                 return Err(retry_at);
             };
@@ -1078,6 +1105,75 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(150)).await;
         assert!(s.woken(), "woken at the end of its lifetime");
         assert!(s.dropped());
+    }
+
+    // ── D-130.1 (R9-E): the victim is from the IP holding the most drawn bytes, then its slowest holder.
+
+    /// (a) The process budget is full of 1-step holders from attacker IPs (4 each) and one
+    /// honest IP's 3-step frame, still progressing: a new draw evicts an attacker's holder.
+    #[tokio::test]
+    async fn d130a_a_full_process_budget_evicts_from_the_ip_holding_the_most_not_the_largest_frame() {
+        let clock = FakeClock::new();
+        let budget = PartialBudget::with_clock(limits(15, 4), clock.clock());
+        let attackers: Vec<Sock> = (0..12).map(|i| Sock::new(&budget, &format!("10.0.0.{}", i / 4))).collect();
+        for a in &attackers {
+            assert!(a.feed(STEP) && a.ready(), "1 step each");
+        }
+        let honest = Sock::new(&budget, "198.51.100.7");
+        assert!(honest.feed(3 * STEP) && honest.ready(), "3 steps: the process budget is full");
+        assert_eq!(budget.used("198.51.100.7"), (15 * STEP, 3 * STEP));
+        for _ in 0..3 {
+            clock.advance(1);
+            honest.read(16 * KIB);
+            assert!(honest.ready(), "the honest frame keeps arriving, within its steps");
+        }
+        let newcomer = Sock::new(&budget, "10.0.9.9");
+        assert!(newcomer.feed(STEP) && newcomer.ready(), "admitted by an eviction");
+        assert!(honest.ready(), "the honest frame from a small-share IP is not the victim");
+        let evicted = attackers.iter().filter(|a| a.evicted()).count();
+        assert_eq!(evicted, 1, "one attacker holder is evicted");
+        assert_eq!(budget.used("198.51.100.7"), (15 * STEP, 3 * STEP));
+    }
+
+    /// (b) Within one IP (its budget full), the holder with the lowest progress rate goes first,
+    /// even when another of its holders has drawn more.
+    #[tokio::test]
+    async fn d130b_within_one_ip_the_slowest_holder_is_evicted_first() {
+        let clock = FakeClock::new();
+        let budget = PartialBudget::with_clock(limits(100, 4), clock.clock());
+        let slow = Sock::new(&budget, "x");
+        assert!(slow.feed(STEP) && slow.ready(), "1 step, then nothing more");
+        clock.advance(8);
+        let fast = Sock::new(&budget, "x");
+        assert!(fast.feed(STEP) && fast.ready());
+        clock.advance(2);
+        assert!(fast.feed(2 * STEP) && fast.ready(), "3 steps in 2 s: the IP's budget is full");
+        assert_eq!(budget.used("x"), (4 * STEP, 4 * STEP));
+        let x3 = Sock::new(&budget, "x");
+        assert!(x3.feed(STEP) && x3.ready(), "admitted by an eviction within ip x");
+        assert!(slow.evicted(), "64 KiB in 10 s is the slowest");
+        assert!(fast.ready(), "192 KiB in 2 s stays");
+    }
+
+    /// (b) The same in the process budget: within the chosen IP, the slowest holder goes.
+    #[tokio::test]
+    async fn d130b_in_the_process_budget_the_chosen_ips_slowest_holder_is_evicted() {
+        let clock = FakeClock::new();
+        let budget = PartialBudget::with_clock(limits(5, 100), clock.clock());
+        let slow = Sock::new(&budget, "x");
+        assert!(slow.feed(STEP) && slow.ready());
+        clock.advance(8);
+        let fast = Sock::new(&budget, "x");
+        assert!(fast.feed(STEP) && fast.ready());
+        clock.advance(2);
+        assert!(fast.feed(2 * STEP) && fast.ready(), "x holds 4 steps");
+        let y = Sock::new(&budget, "y");
+        assert!(y.feed(STEP) && y.ready(), "y holds 1: the process budget is full");
+        clock.advance(2);
+        let z = Sock::new(&budget, "z");
+        assert!(z.feed(STEP) && z.ready(), "admitted by an eviction");
+        assert!(slow.evicted(), "ip x holds the most; its slowest holder goes");
+        assert!(fast.ready() && y.ready());
     }
 
     #[test]

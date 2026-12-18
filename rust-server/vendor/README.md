@@ -134,6 +134,7 @@ section and `rust-server/vendor/` (this directory), then rebuild to refresh `Car
   payload out. Once the message drops, `in_buffer` is the only owner of the frame-sized allocation and
   later reserves reuse all of it, so a socket that once received an ~8 MiB frame keeps ~8-10 MiB until it
   closes (R7-TB: +89.9 MiB for 10 such sockets against a small-frame control).
+- **Files that differ from crates.io:** `src/protocol/frame/mod.rs` (the D-127 patch and its test) and `src/protocol/message.rs` (`usize::max_value()` -> `usize::MAX`, for clippy).
 - **Patch** (one hunk in `src/protocol/frame/mod.rs`, marked `typst-editor patch (D-127)`): when the
   buffer's capacity before the split exceeds max(read buffer size, 64 KiB), the leftover bytes (at most
   one read, ~16 KiB here) move to a fresh `BytesMut` of the read buffer size. The capacity is taken before

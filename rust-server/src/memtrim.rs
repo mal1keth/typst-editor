@@ -1,7 +1,7 @@
 //! D-123: on Linux, glibc keeps freed memory resident. When the memory ledger has fallen far below its
 //! peak, a background task asks glibc to give it back (`malloc_trim(0)`). Rate-limited: one check per 10 s.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::ws::ceilings::MemoryLedger;
 
@@ -34,6 +34,50 @@ impl Trimmer {
         self.peak = self.peak.max(ledger_total);
         false
     }
+}
+
+/// D-129: the fewest time between two trims in an apply process.
+pub const MIN_TRIM_GAP: Duration = Duration::from_secs(1);
+
+/// D-129: an apply process's trim decision. `Trimmer`'s rule on the total of the process's mirror
+/// estimates, and never two trims less than `gap` apart: a trim the rule asks for too soon is put
+/// off until `gap` after the previous one.
+#[derive(Debug, Clone, Copy)]
+pub struct PacedTrimmer {
+    pub trimmer: Trimmer,
+    pub gap: Duration,
+    last: Option<Instant>,
+}
+
+impl Default for PacedTrimmer {
+    fn default() -> PacedTrimmer {
+        PacedTrimmer { trimmer: Trimmer::default(), gap: MIN_TRIM_GAP, last: None }
+    }
+}
+
+impl PacedTrimmer {
+    /// When to trim (`now` or later), if `held` (the mirrors' estimated bytes) has fallen far
+    /// enough below its peak since the last trim.
+    pub fn observe(&mut self, held: u64, now: Instant) -> Option<Instant> {
+        if !self.trimmer.observe(held) {
+            return None;
+        }
+        let at = self.last.map_or(now, |last| (last + self.gap).max(now));
+        self.last = Some(at);
+        Some(at)
+    }
+}
+
+/// Trims at `at` (now, or on a short-lived thread once `at` comes), off the caller's thread.
+/// Linux (glibc) only; elsewhere nothing happens.
+pub fn trim_at(at: Instant) {
+    #[cfg(target_os = "linux")]
+    std::thread::spawn(move || {
+        std::thread::sleep(at.saturating_duration_since(Instant::now()));
+        trim_now();
+    });
+    #[cfg(not(target_os = "linux"))]
+    let _ = at;
 }
 
 /// Returns freed heap to the OS. Linux (glibc) only; elsewhere nothing happens.
@@ -98,6 +142,35 @@ mod tests {
         assert!(!t.observe(90 * MIB));
         assert!(!t.observe(200 * MIB));
         assert!(t.observe(100 * MIB));
+    }
+
+    #[test]
+    fn paced_trims_follow_the_rule() {
+        let t0 = Instant::now();
+        let mut t = PacedTrimmer::default();
+        // Mirrors load: no trim while rising; drops short of 64 MiB: none either.
+        assert_eq!(t.observe(100 * MIB, t0), None);
+        assert_eq!(t.observe(200 * MIB, t0), None);
+        assert_eq!(t.observe(140 * MIB, t0), None);
+        // 64 MiB dropped since the peak: trim now.
+        assert_eq!(t.observe(136 * MIB, t0), Some(t0));
+        assert_eq!(t.observe(136 * MIB, t0), None);
+    }
+
+    #[test]
+    fn paced_trims_are_at_least_a_second_apart() {
+        let t0 = Instant::now();
+        let mut t = PacedTrimmer::default();
+        t.observe(500 * MIB, t0);
+        assert_eq!(t.observe(400 * MIB, t0), Some(t0));
+        // Another 64 MiB 100 ms later: put off until a second after the first trim.
+        let soon = t0 + Duration::from_millis(100);
+        assert_eq!(t.observe(300 * MIB, soon), Some(t0 + MIN_TRIM_GAP));
+        // And the next one a second after that, however soon it is asked for.
+        assert_eq!(t.observe(200 * MIB, soon), Some(t0 + 2 * MIN_TRIM_GAP));
+        // Long after: trim at once.
+        let later = t0 + Duration::from_secs(10);
+        assert_eq!(t.observe(100 * MIB, later), Some(later));
     }
 
     #[cfg(target_os = "linux")]

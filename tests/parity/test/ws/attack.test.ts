@@ -175,6 +175,67 @@ async function within<T>(p: Promise<T>, ms: number, label: string): Promise<T> {
   }
 }
 
+// D-131: seeding is setup, not what a row measures. A seed frame closed 1013 "slow down" (the seeder's CPU budget, which
+// a slow runner's debug build can exhaust) is resent on a fresh socket after a backoff, as a real client does. The
+// backoff doubles from 1 s up to the time an empty identity bucket needs to refill completely at the default limits
+// (identity capacity 6,000 ms / refill 600 ms per s = 10 s); a fresh socket also starts a fresh session bucket. After
+// SEED_TRIES tries the seed gives up with an error, so a server that refuses honest seeds forever still fails the row.
+const SEED_TRIES = 8;
+const SEED_BACKOFF_FIRST_MS = 1_000;
+const SEED_BACKOFF_CAP_MS = (6_000 / 600) * 1000;
+
+/**
+ * Installs `frames` in order over the seeder's sockets and waits for each to be saved. Returns the last seed socket
+ * (still open) and the FIRST seed socket's sync (whose lineage the rows compare with). Any close other than a slow-down
+ * is an error at once, as before D-131.
+ */
+async function seedFrames(
+  w: World,
+  projectId: string,
+  cookie: string,
+  frames: Uint8Array[],
+  label: string,
+): Promise<{ seed: WsConn; seedSync: ServerMsg }> {
+  let firstSync: ServerMsg | undefined;
+  let from = 0; // frames[0..from) are saved
+  const slowDowns: number[] = [];
+  for (let attempt = 0; attempt < SEED_TRIES; attempt++) {
+    if (attempt > 0) await sleep(Math.min(SEED_BACKOFF_CAP_MS, SEED_BACKOFF_FIRST_MS * 2 ** (attempt - 1)));
+    const seed = open(w, projectId, cookie, "seed");
+    const got = await Promise.race([seed.closed.then((c) => ({ closed: c })), seed.next("sync", { ms: 30_000 }).then((m) => ({ sync: m }))]);
+    if ("closed" in got) {
+      if (got.closed.code === SLOW_DOWN.code && got.closed.reason === SLOW_DOWN.reason) {
+        slowDowns.push(from); // refused at connect: the seeder is still in debt
+        continue;
+      }
+      throw new Error(`${label}: the seed socket was closed before its sync: ${got.closed.code} "${got.closed.reason}"`);
+    }
+    if (firstSync === undefined) firstSync = got.sync;
+    else if (got.sync.lineage !== firstSync.lineage) throw new Error(`${label}: the document was reset while seeding`);
+    const rest = frames.slice(from);
+    rest.forEach((u, i) => seed.sendRaw(updateFrame(u, { seq: i + 1 })));
+    if (rest.length === 0) return { seed, seedSync: firstSync };
+    const closed = await Promise.race([
+      until(() => savedUpTo(seed, rest.length), `${label}: the seed is saved`, 120_000).then(() => null),
+      seed.closed,
+    ]);
+    if (closed === null) return { seed, seedSync: firstSync };
+    if (closed.code !== SLOW_DOWN.code || closed.reason !== SLOW_DOWN.reason) {
+      const log = w.server.output().split("\n").filter((l) => l.includes("refused")).slice(-3).join("\n");
+      throw new Error(`${label}: the seed was refused: ${closed.code} "${closed.reason}"\n${log}`);
+    }
+    // Frames this socket saw saved are installed; the rest are resent on the next socket.
+    const saved = Math.max(0, ...seed.messages.filter((m) => m.type === "saved").map((m) => m.seq ?? 0));
+    from += Math.min(saved, rest.length);
+    slowDowns.push(from);
+    seed.terminate();
+  }
+  throw new Error(
+    `${label}: gave up seeding after ${SEED_TRIES} tries, each closed 1013 "${SLOW_DOWN.reason}" ` +
+      `(frames installed before each: ${slowDowns.join(", ")} of ${frames.length}): the server refuses an honest seed`,
+  );
+}
+
 function quantile(xs: number[], q: number): number {
   if (xs.length === 0) return NaN;
   const s = [...xs].sort((a, b) => a - b);
@@ -356,20 +417,8 @@ describe.skipIf(NODE)("attack shapes over v2 sockets, default limits (Rust only:
       const [ownerCookie, seederCookie, attackerCookie] = await Promise.all([authCookie(owner), authCookie(seeder), authCookie(attacker)]);
 
       // The seeder installs the base and the prelude.
-      const seed = open(w, projectId, seederCookie, "seed");
-      const seedSync = await seed.next("sync", { ms: 30_000 });
       const frames = [Y.encodeStateAsUpdate(b.base), ...b.prelude].filter((u) => Y.decodeUpdate(u).structs.length > 0 || u.length > 2);
-      let seq = 0;
-      for (const u of frames) seed.sendRaw(updateFrame(u, { seq: ++seq }));
-      if (seq > 0) {
-        await Promise.race([
-          until(() => savedUpTo(seed, seq), `${row.name}: the seed is saved`, 120_000),
-          seed.closed.then((c) => {
-            const log = w.server.output().split("\n").filter((l) => l.includes("refused")).slice(-3).join("\n");
-            throw new Error(`${row.name}: the seed was refused: ${c.code} "${c.reason}"\n${log}`);
-          }),
-        ]);
-      }
+      const { seed, seedSync } = await seedFrames(w, projectId, seederCookie, frames, row.name);
 
       // The honest tab on the same document: "ONE" sent and applied, "TWO" not sent yet.
       const honest = open(w, projectId, ownerCookie, "honest");

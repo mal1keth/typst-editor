@@ -30,6 +30,7 @@
 //! killer's document is quarantined for `quarantine_for`.
 
 use std::collections::{HashMap, HashSet};
+use std::ffi::OsString;
 use std::io;
 use std::path::PathBuf;
 use std::process::Stdio;
@@ -337,15 +338,7 @@ impl ApplyPool {
     fn spawn(&self) -> io::Result<Proc> {
         let mut cmd = Command::new(&self.config.exe);
         cmd.arg("--collab-worker").env_clear();
-        if let Some(path) = std::env::var_os("PATH") {
-            cmd.env("PATH", path);
-        }
-        // SWARM-PATCH(EST-1): the apply process's env is cleared, so pass the debug-only apply
-        // delay test hook (worker.rs) through, in debug builds only.
-        #[cfg(debug_assertions)]
-        if let Some(v) = std::env::var_os(super::worker::TEST_APPLY_DELAY_ENV) {
-            cmd.env(super::worker::TEST_APPLY_DELAY_ENV, v);
-        }
+        cmd.envs(worker_env(|k| std::env::var_os(k)));
         cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit()).kill_on_drop(true);
         let mut child = cmd.spawn()?;
         let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
@@ -510,6 +503,30 @@ impl ApplyPool {
         }
     }
 
+    /// D-129 (tests only): each slot's live mirror count as its process reports it (worker.rs's
+    /// debug query); None for a slot with no process.
+    // SWARM-PATCH(R9-T): the OP_TEST_MIRRORS constants are debug-only, so `test --release` did not compile.
+    #[cfg(all(test, debug_assertions))]
+    pub(crate) async fn live_mirrors(&self) -> Vec<Option<u64>> {
+        use super::worker::{OP_TEST_MIRRORS, OP_TEST_MIRRORS_REPLY};
+        let mut out = Vec::new();
+        for slot in &self.shared.slots {
+            let mut guard = slot.lock().await;
+            let Some(proc) = guard.as_mut() else {
+                out.push(None);
+                continue;
+            };
+            let frame = Frame { op: OP_TEST_MIRRORS, job: self.next_job(), doc: 0, payload: Vec::new() };
+            match self.exchange(proc, &frame, Duration::from_secs(10), false).await {
+                Exchange::Reply { frame: reply, .. } if reply.op == OP_TEST_MIRRORS_REPLY => {
+                    out.push(Some(word(&reply.payload, 0)));
+                }
+                _ => panic!("an apply process did not report its mirror count"),
+            }
+        }
+        out
+    }
+
     /// Drops mirrors idle for `idle_drop`; they are reloaded on their next frame.
     fn start_sweeper(&self) {
         let Ok(handle) = tokio::runtime::Handle::try_current() else { return };
@@ -547,6 +564,18 @@ impl ApplyPool {
     }
 }
 
+/// The apply process's whole environment (its own is cleared), from `get` (the server's): PATH,
+/// MALLOC_ARENA_MAX (D-129: glibc's arena cap applies to the apply processes too) and, in debug
+/// builds, the apply-delay test hook (worker.rs, EST-1).
+fn worker_env(get: impl Fn(&str) -> Option<OsString>) -> Vec<(&'static str, OsString)> {
+    let mut keys = vec!["PATH", "MALLOC_ARENA_MAX"];
+    // SWARM-PATCH(EST-1): the apply process's env is cleared, so pass the debug-only apply
+    // delay test hook (worker.rs) through, in debug builds only.
+    #[cfg(debug_assertions)]
+    keys.push(super::worker::TEST_APPLY_DELAY_ENV);
+    keys.into_iter().filter_map(|k| get(k).map(|v| (k, v))).collect()
+}
+
 /// `Missing`, with the charge a kill left for the document's rebuild.
 fn missing(reg: &Registry, doc: u64) -> ApplyOutcome {
     ApplyOutcome::Missing { charge_to: reg.lost.get(&doc).cloned().flatten() }
@@ -574,4 +603,34 @@ async fn read_reply(r: &mut BufReader<ChildStdout>) -> io::Result<Frame> {
     buf[..4].copy_from_slice(&len);
     r.read_exact(&mut buf[4..]).await?;
     ipc::read_frame(&mut buf.as_slice())?.ok_or_else(|| io::ErrorKind::UnexpectedEof.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // D-129: the environment is cleared, but MALLOC_ARENA_MAX (and only that, beyond PATH and the
+    // debug test hook) is passed through when the server has it.
+    #[test]
+    fn the_worker_env_passes_malloc_arena_max_and_nothing_else_new() {
+        let server = |k: &str| match k {
+            "PATH" => Some(OsString::from("/usr/bin")),
+            "MALLOC_ARENA_MAX" => Some(OsString::from("2")),
+            "HOME" | "DATA_DIR" | "JWT_SECRET" | "MALLOC_TRIM_THRESHOLD_" => Some(OsString::from("x")),
+            _ => None,
+        };
+        let mut env = worker_env(server);
+        env.sort();
+        assert_eq!(env, vec![("MALLOC_ARENA_MAX", OsString::from("2")), ("PATH", OsString::from("/usr/bin"))]);
+        // Unset stays unset.
+        assert_eq!(worker_env(|k| (k == "PATH").then(|| OsString::from("/bin"))), vec![("PATH", OsString::from("/bin"))]);
+        assert_eq!(worker_env(|_| None), Vec::new());
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn the_worker_env_passes_the_debug_apply_delay_hook() {
+        let env = worker_env(|k| (k == super::super::worker::TEST_APPLY_DELAY_ENV).then(|| OsString::from("5")));
+        assert_eq!(env, vec![(super::super::worker::TEST_APPLY_DELAY_ENV, OsString::from("5"))]);
+    }
 }

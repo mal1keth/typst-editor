@@ -542,4 +542,68 @@ pub(crate) mod tests {
         assert!(large_wall >= Duration::from_millis(DELAY_MS), "{large_wall:?}");
         finish(&rt, &pool);
     }
+
+    // D-129 step 1: a document's unload (the actor's `release`) and D-092's relief both end in
+    // `drop_mirror`; so do the D-093.2 move to LARGE and an apply error. After every document's
+    // mirror is dropped, no apply process holds any mirror (each process reports its own count).
+    #[cfg(debug_assertions)]
+    #[test]
+    fn d129_no_mirror_outlives_its_documents_unload() {
+        let _serial = serial();
+        let rt = runtime();
+        let pool = ApplyPool::new(config(Duration::from_secs(5), 2));
+        const N: u64 = 8;
+        let mut mirrors: Vec<Mirror> = (1..=N).map(|d| Mirror::new(Some(pool.clone()), rt.handle().clone(), d)).collect();
+        let mut mains = Vec::new();
+        for m in &mut mirrors {
+            mains.push(rebuilt(&m.ensure_loaded(&|| encode(&server_doc("Hello world"))).expect("loaded")));
+        }
+        for (m, main) in mirrors.iter_mut().zip(&mains) {
+            let u = insert(main, 7, 0, "x");
+            assert_eq!(m.prove(&u, None), Proof::Applied);
+            apply_main(main, &u);
+        }
+        let held: u64 = rt.block_on(pool.live_mirrors()).into_iter().flatten().sum();
+        assert_eq!(held, N, "every document has one mirror");
+        // Document 1 moves to LARGE (D-093.2); document 2's mirror is dropped on an apply error.
+        let (first, _) = mirrors[0].prove_timed(&insert(&mains[0], 7, 0, "y"), None, true);
+        assert_eq!(first, Proof::Missing { charge_to: None });
+        assert!(mirrors[0].ensure_loaded(&|| encode(&mains[0])).is_some());
+        assert_eq!(mirrors[1].prove(&[0xff, 0xff, 0xff], None), Proof::Error);
+        let held: u64 = rt.block_on(pool.live_mirrors()).into_iter().flatten().sum();
+        assert_eq!(held, N - 1, "the move left no copy behind; the error dropped its mirror");
+        // Every document unloads.
+        for m in &mut mirrors {
+            m.drop_mirror();
+        }
+        let live = rt.block_on(pool.live_mirrors());
+        assert!(live.iter().filter(|c| c.is_some()).count() >= 3, "two small slots and LARGE ran: {live:?}");
+        assert!(live.iter().all(|c| c.unwrap_or(0) == 0), "mirrors outlived their documents: {live:?}");
+        finish(&rt, &pool);
+    }
+
+    // D-129 step 1: the pool's idle sweep frees the processes' mirrors too.
+    #[cfg(debug_assertions)]
+    #[test]
+    fn d129_idle_dropped_mirrors_are_freed() {
+        let _serial = serial();
+        let rt = runtime();
+        let mut c = config(Duration::from_secs(5), 2);
+        c.idle_drop = Duration::from_millis(100);
+        let pool = ApplyPool::new(c);
+        let mut a = Mirror::new(Some(pool.clone()), rt.handle().clone(), 1);
+        let mut b = Mirror::new(Some(pool.clone()), rt.handle().clone(), 2);
+        assert!(a.ensure_loaded(&|| encode(&server_doc("Hello world"))).is_some());
+        assert!(b.ensure_loaded(&|| encode(&server_doc("Hello world"))).is_some());
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let live = rt.block_on(pool.live_mirrors());
+            if live.iter().all(|c| c.unwrap_or(0) == 0) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "idle mirrors were not freed: {live:?}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        finish(&rt, &pool);
+    }
 }

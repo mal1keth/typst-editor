@@ -371,7 +371,7 @@ describe.skipIf(TARGET !== "rust")("the budget follows the account, and the proc
 
 describe.skipIf(TARGET !== "rust")("an identity in debt is not served", () => {
   it("its fresh sockets' near-limit updates are not applied, and a socket opened in debt gets no sync; it recovers as the bucket refills", async () => {
-    const w = await boot(["identity_capacity_ms=150", "identity_refill_ms=100"]);
+    const w = await boot(["identity_capacity_ms=150", "identity_refill_ms=10"]);
     const projectId = project(w);
     const spender = open(w, projectId, "tab-c0-0123456789");
     const sc = serverClientOf(await spender.next("sync", { ms: 20_000 }));
@@ -413,9 +413,11 @@ describe.skipIf(TARGET !== "rust")("an identity in debt is not served", () => {
     await sleep(100);
     expect(watcher.count("update")).toBe(relayed);
 
-    // Once the bucket has refilled, a new socket works.
+    // Once the bucket has refilled, a new socket works. Poll until the identity is served again: a debt of at most
+    // capacity (150 ms) clears at 10 ms per second, so 15 s at worst; 25 s allows a generous margin.
     let worked = false;
-    for (let i = 0; i < 80 && !worked; i++) {
+    const deadline = Date.now() + 25_000;
+    for (let i = 0; !worked && Date.now() < deadline; i++) {
       await sleep(250);
       const s = open(w, projectId, `tab-r${i}-0123456789`);
       const first = await closedBeforeSync(s);
@@ -428,7 +430,7 @@ describe.skipIf(TARGET !== "rust")("an identity in debt is not served", () => {
       ]);
       s.terminate();
     }
-    expect(worked).toBe(true);
+    expect(worked, "the identity was not served again within 25 s of refilling at 10 ms/s (capacity 150 ms)").toBe(true);
   }, 180_000);
 });
 

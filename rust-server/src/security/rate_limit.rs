@@ -143,16 +143,18 @@ impl FixedWindowStore {
     }
 }
 
-/// IPv6 -> its /64 ("2001:db8:1:2::/64"); IPv4, IPv4-mapped IPv6 and non-IPs unchanged.
+/// The per-IP key of every bucket (HTTP rate limits, reader bucket, socket caps, partial
+/// budgets; D-130.2): IPv6 -> its /64 ("2001:db8:1:2::/64"); IPv4-mapped IPv6 -> the IPv4
+/// address ("::ffff:1.2.3.4" -> "1.2.3.4"); IPv4 and non-IPs unchanged.
 pub fn ip_bucket(ip: &str) -> String {
     let address = ip.split('%').next().unwrap_or(ip);
     let Ok(v6) = address.parse::<Ipv6Addr>() else {
         return ip.to_string();
     };
-    let g = v6.segments();
-    if g[..5].iter().all(|x| *x == 0) && g[5] == 0xffff {
-        return ip.to_string();
+    if let Some(v4) = v6.to_ipv4_mapped() {
+        return v4.to_string();
     }
+    let g = v6.segments();
     format!("{:x}:{:x}:{:x}:{:x}::/64", g[0], g[1], g[2], g[3])
 }
 
@@ -409,8 +411,29 @@ mod tests {
 
     #[test]
     fn ip_bucket_passthrough() {
-        for ip in ["10.0.0.1", "::ffff:1.2.3.4", "::FFFF:10.0.0.1", "::ffff:102:304", "unknown", "not an ip"] {
+        for ip in ["10.0.0.1", "unknown", "not an ip"] {
             assert_eq!(ip_bucket(ip), ip);
+        }
+        // D-130.2: IPv4-mapped IPv6 is keyed as IPv4 (was passed through unchanged).
+        assert_eq!(ip_bucket("::FFFF:10.0.0.1"), "10.0.0.1");
+    }
+
+    /// D-130.2: every per-IP key is the /64 for IPv6, the address for IPv4, and IPv4 for an
+    /// IPv4-mapped IPv6 address, whether it comes from the peer or a trusted X-Real-IP.
+    #[test]
+    fn d130_client_ip_keys_ipv6_by_slash64_and_mapped_as_ipv4() {
+        let h = HeaderMap::new();
+        let key = |peer: &str| client_ip(&h, Some(peer.parse().unwrap()), &tp());
+        assert_eq!(key("[2001:db8:1:2::a]:1"), key("[2001:db8:1:2:ffff:eeee:dddd:cccc]:2"), "one /64 shares a key");
+        assert_ne!(key("[2001:db8:1:2::a]:1"), key("[2001:db8:1:3::a]:1"), "different /64s don't");
+        assert_eq!(key("1.2.3.4:1"), "1.2.3.4");
+        assert_ne!(key("1.2.3.4:1"), key("1.2.3.5:1"));
+        assert_eq!(key("[::ffff:1.2.3.4]:1"), key("1.2.3.4:1"), "IPv4-mapped is keyed as IPv4");
+        let mut fwd = HeaderMap::new();
+        fwd.insert("x-real-ip", "::ffff:1.2.3.4".parse().unwrap());
+        assert_eq!(client_ip(&fwd, Some("127.0.0.1:1".parse().unwrap()), &tp()), "1.2.3.4");
+        for mapped in ["::ffff:1.2.3.4", "::FFFF:1.2.3.4", "::ffff:102:304"] {
+            assert_eq!(ip_bucket(mapped), "1.2.3.4");
         }
     }
 

@@ -32,6 +32,13 @@ pub const FLAG_PENDING: u8 = 1;
 /// APPLIED flag: the update did not decode or apply.
 pub const FLAG_ERROR: u8 = 2;
 
+/// D-129 (debug builds only): asks the process how many mirrors it holds; the reply
+/// (`OP_TEST_MIRRORS_REPLY`) carries the count as a u64. The pool's tests read it.
+#[cfg(debug_assertions)]
+pub const OP_TEST_MIRRORS: u8 = 0x7e;
+#[cfg(debug_assertions)]
+pub const OP_TEST_MIRRORS_REPLY: u8 = 0xfe;
+
 /// The test hook's variable; the pool passes it to the apply process in debug builds only.
 pub const TEST_APPLY_DELAY_ENV: &str = "YJS_TEST_APPLY_DELAY_MS";
 
@@ -67,25 +74,72 @@ pub fn run() -> i32 {
     }
 }
 
+/// D-129: a mirror's estimated bytes for the trim decision, as the ledger counts it (D-092):
+/// `2 × structs × B_STRUCT` at Limits' default B_STRUCT (the process has no configuration; text
+/// bytes are left out).
+const MIRROR_BYTES_PER_STRUCT: u64 = 191;
+
+fn mirror_estimate(structs: u64) -> u64 {
+    structs.saturating_mul(MIRROR_BYTES_PER_STRUCT).saturating_mul(2)
+}
+
+/// The process's mirrors, each with its struct count, and the trim decision on their estimates.
+#[derive(Default)]
+struct Mirrors {
+    docs: HashMap<u64, (Doc, u64)>,
+    held: u64,
+    trim: crate::memtrim::PacedTrimmer,
+}
+
+impl Mirrors {
+    fn insert(&mut self, id: u64, doc: Doc, structs: u64) {
+        self.remove(id);
+        self.held = self.held.saturating_add(mirror_estimate(structs));
+        self.docs.insert(id, (doc, structs));
+    }
+
+    fn set_structs(&mut self, id: u64, structs: u64) {
+        if let Some((_, s)) = self.docs.get_mut(&id) {
+            self.held = self.held.saturating_sub(mirror_estimate(*s)).saturating_add(mirror_estimate(structs));
+            *s = structs;
+        }
+    }
+
+    fn remove(&mut self, id: u64) {
+        if let Some((doc, structs)) = self.docs.remove(&id) {
+            drop(doc);
+            self.held = self.held.saturating_sub(mirror_estimate(structs));
+        }
+    }
+
+    /// After a frame: when the mirrors dropped since the last trim reach the Trimmer rule, trim
+    /// (Linux only, at most once per second, off this thread).
+    fn settle(&mut self) {
+        if let Some(at) = self.trim.observe(self.held, Instant::now()) {
+            crate::memtrim::trim_at(at);
+        }
+    }
+}
+
 fn serve(input: &mut impl io::Read, output: &mut impl Write) -> io::Result<()> {
-    let mut mirrors: HashMap<u64, Doc> = HashMap::new();
+    let mut mirrors = Mirrors::default();
     let delay = test_apply_delay(|k| std::env::var(k).ok());
     while let Some(frame) = ipc::read_frame(input)? {
         let reply = |op: u8, payload: Vec<u8>| Frame { op, job: frame.job, doc: frame.doc, payload };
         let out = match frame.op {
             ipc::OP_LOAD => {
-                mirrors.remove(&frame.doc);
+                mirrors.remove(frame.doc);
                 match load(&frame.payload) {
                     Some((doc, structs)) => {
-                        mirrors.insert(frame.doc, doc);
+                        mirrors.insert(frame.doc, doc, structs);
                         reply(ipc::OP_LOADED, structs.to_le_bytes().to_vec())
                     }
                     None => reply(ipc::OP_APPLIED, applied(FLAG_ERROR, 0, Duration::ZERO)),
                 }
             }
-            ipc::OP_APPLY => match mirrors.get(&frame.doc) {
+            ipc::OP_APPLY => match mirrors.docs.get(&frame.doc) {
                 None => reply(ipc::OP_DROPPED, Vec::new()),
-                Some(doc) => {
+                Some((doc, _)) => {
                     let started = Instant::now();
                     let (flags, structs) = apply(doc, &frame.payload, || {
                         ipc::write_frame(output, &reply(ipc::OP_PHASE, Vec::new()))?;
@@ -95,19 +149,23 @@ fn serve(input: &mut impl io::Read, output: &mut impl Write) -> io::Result<()> {
                         }
                         Ok(())
                     })?;
+                    mirrors.set_structs(frame.doc, structs);
                     reply(ipc::OP_APPLIED, applied(flags, structs, started.elapsed()))
                 }
             },
             ipc::OP_DROP => {
-                mirrors.remove(&frame.doc);
+                mirrors.remove(frame.doc);
                 reply(ipc::OP_DROPPED, Vec::new())
             }
+            #[cfg(debug_assertions)]
+            OP_TEST_MIRRORS => reply(OP_TEST_MIRRORS_REPLY, (mirrors.docs.len() as u64).to_le_bytes().to_vec()),
             op => {
                 return Err(io::Error::new(io::ErrorKind::InvalidData, format!("unknown ipc op {op}")));
             }
         };
         ipc::write_frame(output, &out)?;
         output.flush()?;
+        mirrors.settle();
     }
     Ok(())
 }
@@ -160,6 +218,47 @@ fn apply(doc: &Doc, update: &[u8], phase: impl FnOnce() -> io::Result<()>) -> io
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn loaded(text: &str) -> (Doc, u64) {
+        let src = Doc::new();
+        let t = src.get_or_insert_text("content");
+        yrs::Text::insert(&t, &mut src.transact_mut(), 0, text);
+        let state = src.transact().encode_state_as_update_v1(&yrs::StateVector::default());
+        load(&state).expect("loads")
+    }
+
+    // D-129: the held total follows the mirrors' estimates (load, apply growth, drop, reload), and
+    // dropping mirrors worth 64 MiB in estimates is what the trim decision sees.
+    #[test]
+    fn held_bytes_follow_the_mirrors() {
+        let mut m = Mirrors::default();
+        let (a, sa) = loaded("Hello");
+        let (b, sb) = loaded("world");
+        m.insert(1, a, sa);
+        m.insert(2, b, sb);
+        assert_eq!(m.held, mirror_estimate(sa) + mirror_estimate(sb));
+        m.set_structs(1, 1_000_000);
+        assert_eq!(m.held, mirror_estimate(1_000_000) + mirror_estimate(sb));
+        let (a2, sa2) = loaded("Hello again");
+        m.insert(1, a2, sa2); // a reload replaces, never adds
+        assert_eq!(m.held, mirror_estimate(sa2) + mirror_estimate(sb));
+        m.remove(2);
+        m.remove(2);
+        m.remove(1);
+        assert_eq!((m.held, m.docs.len()), (0, 0));
+    }
+
+    #[test]
+    fn dropping_64_mib_of_mirror_estimates_asks_for_a_trim() {
+        let mut m = Mirrors::default();
+        let structs = crate::memtrim::TRIM_RELEASE_BYTES / mirror_estimate(1) + 1;
+        let (a, _) = loaded("a");
+        m.insert(1, a, structs);
+        let now = Instant::now();
+        assert_eq!(m.trim.observe(m.held, now), None);
+        m.remove(1);
+        assert_eq!(m.trim.observe(m.held, now), Some(now));
+    }
 
     // EST-1: the apply-delay hook exists only in debug builds; release builds ignore the variable.
     #[test]
