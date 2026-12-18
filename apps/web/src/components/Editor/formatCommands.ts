@@ -1,6 +1,6 @@
 import { isolateHistory } from "@codemirror/commands";
-import { EditorSelection } from "@codemirror/state";
-import type { ChangeSet, EditorState, SelectionRange, Text, TransactionSpec } from "@codemirror/state";
+import { ChangeSet, EditorSelection } from "@codemirror/state";
+import type { EditorState, SelectionRange, Text, TransactionSpec } from "@codemirror/state";
 import type { FormatRefusal, FormatResult } from "./formatResult";
 import { CODE_STATEMENTS, collectBlocks, containerBlocks, validateEdit } from "./formatValidate";
 import type { Block, EditPart, EditSpan, Expectation, LineKind, TargetLine } from "./formatValidate";
@@ -126,9 +126,16 @@ interface Edit {
   to: number;
   expect(span: EditSpan): Expectation;
   select(cs: ChangeSet, span: EditSpan): SelectionRange;
+  /** A check the validator can't make; returns a reason to reject the candidate. */
+  extraCheck?: (state: EditorState) => string | null;
 }
 
-type Outcome = { type: "none" } | { type: "refuse"; reason: string } | { type: "edit"; edit: Edit };
+type Outcome =
+  | { type: "none" }
+  | { type: "refuse"; reason: string }
+  | { type: "edit"; edit: Edit }
+  /** D-058(a): one edit per block of a selection across blocks; the range is mapped. */
+  | { type: "multi"; edits: Edit[] };
 
 function buildParts(cs: ChangeSet, edits: Edit[]): { parts: EditPart[]; spans: EditSpan[] } {
   const spans = edits.map((e) => ({
@@ -150,7 +157,8 @@ function check(state: EditorState, edits: Edit[]): { ok: true } | { ok: false; r
   const cs = changeSetOf(state, edits);
   const before = state.doc.toString();
   const after = cs.apply(state.doc).toString();
-  return validateEdit(before, after, { parts: buildParts(cs, edits).parts });
+  const parts = buildParts(cs, edits).parts.sort((a, b) => a.span.beforeFrom - b.span.beforeFrom);
+  return validateEdit(before, after, { parts });
 }
 
 /** D-040: the first valid candidate, or a refusal. */
@@ -158,7 +166,12 @@ function firstValid(state: EditorState, candidates: Edit[]): Outcome {
   let reason = "no candidate";
   for (const c of candidates) {
     const v = check(state, [c]);
-    if (v.ok) return { type: "edit", edit: c };
+    if (v.ok) {
+      const why = c.extraCheck?.(state) ?? null;
+      if (!why) return { type: "edit", edit: c };
+      reason = why;
+      continue;
+    }
     reason = v.reason;
   }
   return { type: "refuse", reason };
@@ -168,7 +181,7 @@ function firstValid(state: EditorState, candidates: Edit[]): Outcome {
 function finish(state: EditorState, outcomes: Outcome[]): FormatResult {
   const refused = outcomes.find((o) => o.type === "refuse");
   if (refused && refused.type === "refuse") return refusal(refused.reason);
-  const edits = outcomes.flatMap((o) => (o.type === "edit" ? [o.edit] : []));
+  const edits = outcomes.flatMap((o) => (o.type === "edit" ? [o.edit] : o.type === "multi" ? o.edits : []));
   if (edits.length === 0) return null;
   if (edits.length > 1) {
     const v = check(state, edits);
@@ -179,6 +192,7 @@ function finish(state: EditorState, outcomes: Outcome[]): FormatResult {
   let k = 0;
   const ranges = state.selection.ranges.map((r, i) => {
     const o = outcomes[i]!;
+    if (o.type === "multi") k += o.edits.length;
     if (o.type !== "edit") return mapRange(r, cs);
     const span = spans[k++]!;
     return o.edit.select(cs, span);
@@ -290,6 +304,8 @@ interface Ctx {
   showStrings: string[];
   /** D-053(c): positions of the brackets of content blocks that hold blocks. */
   brackets: number[];
+  /** D-058(f): links, references and inline raw: a partial selection in one snaps to all of it. */
+  atoms: Array<{ from: number; to: number }>;
 }
 
 function context(doc: Text): Ctx {
@@ -298,8 +314,18 @@ function context(doc: Text): Ctx {
   const labels: TNode[] = [];
   const codeLines: Array<[number, number]> = [];
   const showStrings: string[] = [];
-  walk(root, null, (n) => {
+  const atoms: Array<{ from: number; to: number }> = [];
+  walk(root, null, (n, parent) => {
     if (n.kind === "Label") labels.push(n);
+    if (n.kind === "Link" || n.kind === "Ref") atoms.push({ from: n.from, to: n.to });
+    if (n.kind === "Raw" && !text.slice(n.from, n.to).includes("\n")) atoms.push({ from: n.from, to: n.to });
+    if (n.kind === "FuncCall" && parent?.kind === "Markup") {
+      const ident = n.children[0];
+      const prev = parent.children[parent.children.indexOf(n) - 1];
+      if (ident?.kind === "Ident" && text.slice(ident.from, ident.to) === "link" && prev?.kind === "Hash" && prev.to === n.from) {
+        atoms.push({ from: prev.from, to: n.to });
+      }
+    }
     if (CODE_STATEMENTS.has(n.kind)) codeLines.push([doc.lineAt(n.from).from, doc.lineAt(n.to).to]);
     if (n.kind === "ShowRule") {
       const selector = n.children.slice(1).find((c) => c.kind !== "Space" && !c.kind.endsWith("Comment"));
@@ -313,7 +339,7 @@ function context(doc: Text): Ctx {
   });
   const all = leaves(root).filter((l) => l.from < l.to);
   const brackets = containerBlocks(root, text).flatMap((cb) => [cb.from, cb.to - 1]);
-  return { text, root, leaves: all, blocks: collectBlocks(root, text), labels, codeLines, showStrings, brackets };
+  return { text, root, leaves: all, blocks: collectBlocks(root, text), labels, codeLines, showStrings, brackets, atoms };
 }
 
 /** The leaf holding the character at pos, or null. */
@@ -342,7 +368,7 @@ interface Target {
  * The selection is trimmed, shrunk off labels, and must lie within the content
  * of one paragraph, list or enum item, or heading, away from code statements.
  */
-function inlineTarget(ctx: Ctx, doc: Text, range: SelectionRange, expandWord: boolean): Target | string {
+function inlineTarget(ctx: Ctx, doc: Text, range: SelectionRange, expandWord: boolean, snap = false): Target | string {
   const text = ctx.text;
   let from = range.from;
   let to = range.to;
@@ -351,18 +377,7 @@ function inlineTarget(ctx: Ctx, doc: Text, range: SelectionRange, expandWord: bo
     if (/^\s*$/.test(doc.lineAt(range.from).text)) return "the cursor is on a blank line";
     const w = expandWord ? wordAround(doc, range.from) : null;
     if (w) ({ from, to, word } = { ...w, word: true });
-    else if (expandWord) {
-      // A cursor touching an emphasis delimiter (`‸_e_`, `_e_‸`) is next to the word just inside it:
-      // format that word, never an empty wrapper beside the emphasis.
-      for (const n of markupNodes(ctx.root, "Emph")) {
-        const edge = n.outerFrom === range.from ? n.contentFrom : n.outerTo === range.from ? n.contentTo : -1;
-        const iw = edge < 0 ? null : wordAround(doc, edge);
-        if (iw && n.contentFrom <= iw.from && iw.to <= n.contentTo) {
-          ({ from, to, word } = { ...iw, word: true });
-          break;
-        }
-      }
-    }
+    // D-058(g): a cursor outside a word keeps from === to: the command inserts an empty wrapper.
   } else {
     while (from < to && isSpace(text[from])) from++;
     while (to > from && isSpace(text[to - 1])) to--;
@@ -374,6 +389,15 @@ function inlineTarget(ctx: Ctx, doc: Text, range: SelectionRange, expandWord: bo
       from = line.from + m[0].length;
       while (from < to && isSpace(text[from])) from++;
       if (from >= to) return "the selection holds only a marker";
+    }
+  }
+  // D-058(f): an edge strictly inside a link, reference or inline raw takes in the whole element.
+  if (snap) {
+    for (const a of ctx.atoms) {
+      if ((a.from < from && from < a.to) || (a.from < to && to < a.to)) {
+        from = Math.min(from, a.from);
+        to = Math.max(to, a.to);
+      }
     }
   }
   // Labels are never wrapped or moved: shrink the target off a label at either end.
@@ -427,6 +451,118 @@ function inlineTarget(ctx: Ctx, doc: Text, range: SelectionRange, expandWord: bo
   return { from, to, word };
 }
 
+interface Piece {
+  from: number;
+  to: number;
+  /** Part of a block's content (false: text outside every block). */
+  block: boolean;
+}
+
+/**
+ * D-058(a): the per-block segments of a selection that spans several lines,
+ * or null when it doesn't. Each paragraph, item or heading the selection
+ * touches gives the selected part of its content. Text outside every block
+ * (a label on its own line, a figure call) is a segment too, so the
+ * single-block logic refuses it; on a line with a block segment it joins that
+ * segment. Whitespace, block markers and code-statement lines are skipped.
+ */
+function blockSegments(ctx: Ctx, doc: Text, range: SelectionRange): Array<{ from: number; to: number }> | null {
+  const text = ctx.text;
+  let from = range.from;
+  let to = range.to;
+  while (from < to && isSpace(text[from])) from++;
+  while (to > from && isSpace(text[to - 1])) to--;
+  if (from === to || doc.lineAt(from).number === doc.lineAt(to).number) return null;
+  const pieces: Piece[] = [];
+  const covered: Array<[number, number]> = [];
+  for (const b of ctx.blocks) {
+    if (b.kind === "x") continue;
+    covered.push([b.from, b.contentFrom]);
+    const a = Math.max(from, b.contentFrom);
+    const z = Math.min(to, b.to);
+    if (a < z) {
+      pieces.push({ from: a, to: z, block: true });
+      covered.push([a, z]);
+    }
+  }
+  const addGap = (a: number, z: number): void => {
+    for (let n = doc.lineAt(a).number; n <= doc.lineAt(z).number; n++) {
+      const line = doc.line(n);
+      let f = Math.max(a, line.from);
+      let t = Math.min(z, line.to);
+      while (f < t && isSpace(text[f])) f++;
+      while (t > f && isSpace(text[t - 1])) t--;
+      if (f >= t) continue;
+      if (ctx.codeLines.some(([p, q]) => f <= q && p <= t)) continue;
+      pieces.push({ from: f, to: t, block: false });
+    }
+  };
+  covered.sort((a, b) => a[0] - b[0]);
+  let pos = from;
+  for (const [a, z] of covered) {
+    if (pos >= to) break;
+    if (z <= pos) continue;
+    if (a > pos) addGap(pos, Math.min(a, to));
+    pos = Math.max(pos, z);
+  }
+  if (pos < to) addGap(pos, to);
+  pieces.sort((a, b) => a.from - b.from);
+  const out: Piece[] = [];
+  for (const p of pieces) {
+    const last = out[out.length - 1];
+    if (last && p.from < last.to) return null; // overlapping blocks: no clean split
+    if (last && (!p.block || !last.block) && doc.lineAt(last.to).number === doc.lineAt(p.from).number) {
+      last.to = p.to;
+      last.block ||= p.block;
+    } else out.push({ ...p });
+  }
+  return out.length > 0 ? out : null;
+}
+
+/** What one segment of a selection across blocks offers (D-058(a)). */
+interface SegmentPlan {
+  /** The segment already has the command's formatting. */
+  formatted: boolean;
+  /** Candidates that remove it (used when every segment is formatted). */
+  undo: Edit[];
+  /** Candidates that apply it (used for unformatted segments). */
+  apply: Edit[];
+}
+
+/**
+ * D-058(a): splits a range across blocks into segments, plans each with the
+ * single-block logic and combines them: all formatted → undo all, otherwise
+ * apply to the unformatted ones. Null when the range isn't across blocks.
+ */
+function acrossBlocks(
+  state: EditorState,
+  ctx: Ctx,
+  range: SelectionRange,
+  snap: boolean,
+  plan: (seg: SelectionRange, t: Target) => SegmentPlan,
+): Outcome | null {
+  const doc = state.doc;
+  const segs = blockSegments(ctx, doc, range);
+  if (!segs) return null;
+  const plans: SegmentPlan[] = [];
+  for (const s of segs) {
+    const t = inlineTarget(ctx, doc, EditorSelection.range(s.from, s.to), false, snap);
+    if (typeof t === "string") return { type: "refuse", reason: t };
+    if (splitsGrapheme(doc, t)) return { type: "refuse", reason: "the selection splits a character" };
+    plans.push(plan(EditorSelection.range(t.from, t.to), t));
+  }
+  const all = plans.every((p) => p.formatted);
+  const edits: Edit[] = [];
+  for (const p of plans) {
+    const candidates = all ? p.undo : p.formatted ? [] : p.apply;
+    if (candidates.length === 0) continue;
+    const o = firstValid(state, candidates);
+    if (o.type === "refuse") return o;
+    if (o.type === "edit") edits.push(o.edit);
+  }
+  return edits.length === 0 ? { type: "none" } : { type: "multi", edits };
+}
+
 /** The innermost node whose content holds the target (or that a selection exactly covers). */
 function innermost<T extends OwnNode>(nodes: T[], t: { from: number; to: number }, exact: boolean): T | null {
   let best: T | null = null;
@@ -448,6 +584,8 @@ type Form =
 interface WrapCommand {
   ownMarkup: MarkupKind | null;
   ownFunction: string | null;
+  /** D-058(d): the maths function (`bold(x)`) this command uses inside an equation. */
+  mathFunction?: string;
   forms: Form[];
   /** D-047(b): forms for an empty cursor outside a word (default: `forms`). */
   emptyForms?: Form[];
@@ -501,6 +639,125 @@ function wrapEdit(range: SelectionRange, from: number, to: number, f: Form): Edi
   };
 }
 
+/** D-058(e): the wrapper of `forms[0]`-style `f` over [from, to], replacing the same-kind `nodes` it absorbs. */
+function extendEdit(state: EditorState, nodes: OwnNode[], t: { from: number; to: number }, f: Form): Edit {
+  const from = Math.min(t.from, ...nodes.map((n) => n.outerFrom));
+  const to = Math.max(t.to, ...nodes.map((n) => n.outerTo));
+  const changes: Change[] = [
+    ...nodes.flatMap((n) => [
+      { from: n.outerFrom, to: n.contentFrom, insert: "" },
+      { from: n.contentTo, to: n.outerTo, insert: "" },
+    ]),
+    { from, to: from, insert: f.open },
+    { from: to, to, insert: f.close },
+  ];
+  const closeCore = f.close.endsWith(";") ? f.close.slice(0, -1) : f.close;
+  const removed = nodes.reduce((n, o) => n + (o.contentFrom - o.outerFrom) + (o.outerTo - o.contentTo), 0);
+  return {
+    changes,
+    from,
+    to,
+    expect: () => ({ type: "replace" }),
+    select: (_cs, span) => EditorSelection.range(span.afterFrom + f.open.length, span.afterTo - closeCore.length),
+    // The new wrapper must be a plain wrap of the text left after the old delimiters go.
+    extraCheck: () => {
+      const text = state.doc.toString();
+      let mid = text;
+      for (const c of [...changes].filter((c) => c.insert === "").sort((a, b) => b.from - a.from)) {
+        mid = mid.slice(0, c.from) + mid.slice(c.to);
+      }
+      const midTo = to - removed;
+      const after = mid.slice(0, from) + f.open + mid.slice(from, midTo) + f.close + mid.slice(midTo);
+      const selFrom = from + f.open.length;
+      const selTo = selFrom + (midTo - from);
+      const wrapTo = selTo + closeCore.length;
+      const expect: Expectation =
+        f.form === "markup"
+          ? { type: "wrap", form: "markup", node: f.node, wrapFrom: from, wrapTo, selFrom, selTo }
+          : { type: "wrap", form: "function", name: f.name, wrapFrom: from, wrapTo, selFrom, selTo };
+      const span = { beforeFrom: from, beforeTo: midTo, afterFrom: from, afterTo: after.length - (mid.length - midTo) };
+      const v = validateEdit(mid, after, { parts: [{ span, expect }] });
+      return v.ok ? null : v.reason;
+    },
+  };
+}
+
+/** The inline equation whose content holds [from, to], or null. */
+function equationAround(root: TNode, from: number, to: number): TNode | null {
+  let best: TNode | null = null;
+  walk(root, null, (n) => {
+    if (n.kind !== "Equation" || n.children.length < 3) return;
+    const first = n.children[0]!;
+    const last = n.children[n.children.length - 1]!;
+    if (first.kind !== "Dollar" || last.kind !== "Dollar" || first.to > from || to > last.from) return;
+    if (!best || n.to - n.from < best.to - best.from) best = n;
+  });
+  return best;
+}
+
+/** `name(…)` calls in maths whose only argument is one expression (D-058(d)). */
+function mathCallNodes(root: TNode, text: string, name: string): OwnNode[] {
+  const out: OwnNode[] = [];
+  walk(root, null, (n, parent) => {
+    if (n.kind !== "FuncCall" || !parent || (parent.kind !== "Math" && parent.kind !== "Args")) return;
+    const ident = n.children[0];
+    const args = n.children[n.children.length - 1];
+    if (!ident || ident.kind !== "MathIdent" || text.slice(ident.from, ident.to) !== name) return;
+    if (!args || args.kind !== "Args" || n.children.length !== 2) return;
+    const lp = args.children[0];
+    const rp = args.children[args.children.length - 1];
+    if (!lp || !rp || lp.kind !== "LeftParen" || rp.kind !== "RightParen" || lp === rp) return;
+    if (args.children.some((c) => c.kind === "Comma" || c.kind === "Semicolon" || c.kind === "Named")) return;
+    out.push({ outerFrom: n.from, outerTo: n.to, exactEnds: [n.to], contentFrom: lp.to, contentTo: rp.from });
+  });
+  return out;
+}
+
+/** Why [from, to] can't be the argument of a maths function, or null. */
+function mathProblem(ctx: Ctx, from: number, to: number): string | null {
+  let depth = 0;
+  for (const l of ctx.leaves) {
+    if (l.to <= from || l.from >= to) continue;
+    if (l.kind === "LeftParen") depth++;
+    else if (l.kind === "RightParen" && --depth < 0) return "the selection splits a maths call";
+    else if (depth === 0 && (l.kind === "Comma" || l.kind === "Semicolon" || l.kind === "Hash")) return `the selection holds a ${l.kind} in maths`;
+  }
+  if (depth !== 0) return "the selection splits a maths call";
+  return null;
+}
+
+/** D-058(d): wrap [from, to] in `name(…)` inside maths. */
+function mathWrapEdit(state: EditorState, range: SelectionRange, from: number, to: number, name: string): Edit {
+  const open = `${name}(`;
+  const changes: Change[] =
+    from === to
+      ? [{ from, to, insert: open + ")" }]
+      : [
+          { from, to: from, insert: open },
+          { from: to, to, insert: ")" },
+        ];
+  return {
+    changes,
+    from,
+    to,
+    expect: () => ({ type: "replace" }),
+    select: (_cs, span) => {
+      const selFrom = span.afterFrom + open.length;
+      if (!range.empty) return dirRange(range, selFrom, selFrom + (to - from));
+      return EditorSelection.cursor(selFrom + (range.from - from));
+    },
+    extraCheck: () => {
+      const text = state.doc.toString();
+      const after = text.slice(0, from) + open + text.slice(from, to) + ")" + text.slice(to);
+      const end = to + open.length + 1;
+      const hit = mathCallNodes(parseTypst(after), after, name).find(
+        (n) => n.outerFrom === from && n.outerTo === end && n.contentFrom === from + open.length && n.contentTo === end - 1,
+      );
+      return hit ? null : "the maths call did not parse as one call";
+    },
+  };
+}
+
 function runWrap(state: EditorState, cmd: WrapCommand): FormatResult {
   const doc = state.doc;
   const ctx = context(doc);
@@ -509,18 +766,56 @@ function runWrap(state: EditorState, cmd: WrapCommand): FormatResult {
     ...(cmd.ownMarkup ? markupNodes(root, cmd.ownMarkup) : []),
     ...(cmd.ownFunction ? callNodes(root, text, cmd.ownFunction, true) : []),
   ];
+  const snap = cmd.ownMarkup !== "Equation" && cmd.ownMarkup !== "Raw";
+  const mathOwn = cmd.mathFunction ? mathCallNodes(root, text, cmd.mathFunction) : [];
   const outcomes = state.selection.ranges.map((range): Outcome => {
-    const t = inlineTarget(ctx, doc, range, true);
-    if (typeof t === "string") return { type: "refuse", reason: t };
+    const t = inlineTarget(ctx, doc, range, true, snap);
+    if (typeof t === "string") {
+      // D-058(a): maths across blocks stays refused.
+      const split =
+        cmd.ownMarkup === "Equation"
+          ? null
+          : acrossBlocks(state, ctx, range, snap, (seg, st) => {
+              const n = innermost(own, st, true);
+              return n
+                ? { formatted: true, undo: [unwrapEdit(seg, n)], apply: [] }
+                : { formatted: false, undo: [], apply: cmd.forms.map((f) => wrapEdit(seg, st.from, st.to, f)) };
+            });
+      return split ?? { type: "refuse", reason: t };
+    }
     if (splitsGrapheme(doc, t)) return { type: "refuse", reason: "the selection splits a character" };
+    // D-058(d): bold, italic and underline in maths are maths functions.
+    if (cmd.mathFunction && equationAround(root, t.from, t.to)) {
+      const call = innermost(mathOwn, t, true);
+      if (call) return firstValid(state, [unwrapEdit(range, call)]);
+      const why = mathProblem(ctx, t.from, t.to);
+      if (why) return { type: "refuse", reason: why };
+      if (text.charAt(t.to) === "(") return { type: "refuse", reason: "the selection is a maths function's name" };
+      return firstValid(state, [mathWrapEdit(state, range, t.from, t.to, cmd.mathFunction)]);
+    }
     const node = innermost(own, t, true);
     if (node) return firstValid(state, [unwrapEdit(range, node)]);
     const forms = t.from === t.to && cmd.emptyForms ? cmd.emptyForms : cmd.forms;
+    // D-058(e): a selection partly inside wrappers of this kind (or around them) extends them to the union.
+    const partial = own.filter((n) => n.outerFrom < t.to && t.from < n.outerTo);
+    if (partial.length > 0) {
+      const nodes = partial.filter((n) => !partial.some((o) => o !== n && o.outerFrom <= n.outerFrom && n.outerTo <= o.outerTo));
+      const from = Math.min(t.from, ...nodes.map((n) => n.outerFrom));
+      const to = Math.max(t.to, ...nodes.map((n) => n.outerTo));
+      if (nodes.length === 1 && from === nodes[0]!.outerFrom && to === nodes[0]!.outerTo) return { type: "none" };
+      return firstValid(
+        state,
+        forms.map((f) => extendEdit(state, nodes, t, f)),
+      );
+    }
     return firstValid(
       state,
       forms.map((f) => wrapEdit(range, t.from, t.to, f)),
     );
   });
+  // D-058(e): two ranges may reach the same wrapper; their edits would overlap.
+  const spans = outcomes.flatMap((o) => (o.type === "edit" ? [o.edit] : [])).sort((a, b) => a.from - b.from || a.to - b.to);
+  if (spans.some((e, i) => i > 0 && e.from < spans[i - 1]!.to)) return refusal("two selections reach the same wrapper");
   return finish(state, outcomes);
 }
 
@@ -528,6 +823,7 @@ const MARKUP_COMMANDS: Record<string, WrapCommand> = {
   "*": {
     ownMarkup: "Strong",
     ownFunction: "strong",
+    mathFunction: "bold",
     forms: [
       { form: "markup", node: "Strong", open: "*", close: "*" },
       { form: "function", name: "strong", open: "#strong[", close: "];" },
@@ -541,6 +837,7 @@ const MARKUP_COMMANDS: Record<string, WrapCommand> = {
   _: {
     ownMarkup: "Emph",
     ownFunction: "emph",
+    mathFunction: "italic",
     forms: [
       { form: "markup", node: "Emph", open: "_", close: "_" },
       { form: "function", name: "emph", open: "#emph[", close: "];" },
@@ -567,6 +864,7 @@ export function toggleFunction(state: EditorState, name: string): FormatResult {
   return runWrap(state, {
     ownMarkup: null,
     ownFunction: name,
+    mathFunction: name === "underline" ? "underline" : undefined,
     forms: [
       { form: "function", name, open, close: "]" },
       { form: "function", name, open, close: "];" },
@@ -607,23 +905,31 @@ export function setTextColour(state: EditorState, colour: TypstColour): FormatRe
     { form: "function", name: "text", open, close: "]" },
     { form: "function", name: "text", open, close: "];" },
   ];
+  const recolour = (range: SelectionRange, node: ColourNode): Edit => ({
+    changes: [{ from: node.identFrom, to: node.identTo, insert: colour }],
+    from: node.identFrom,
+    to: node.identTo,
+    expect: () => ({ type: "replace" }),
+    select: (cs) => mapRange(range, cs),
+  });
   const outcomes = state.selection.ranges.map((range): Outcome => {
-    const t = inlineTarget(ctx, doc, range, true);
-    if (typeof t === "string") return { type: "refuse", reason: t };
+    const t = inlineTarget(ctx, doc, range, true, true);
+    if (typeof t === "string") {
+      // D-058(a): colour never unformats; each segment is recoloured or wrapped.
+      const split = acrossBlocks(state, ctx, range, true, (seg, st) => {
+        const n = innermost(wrappers, st, true);
+        if (n && n.colour === colour) return { formatted: true, undo: [], apply: [] };
+        if (n) return { formatted: false, undo: [], apply: [recolour(seg, n)] };
+        return { formatted: false, undo: [], apply: forms.map((f) => wrapEdit(seg, st.from, st.to, f)) };
+      });
+      return split ?? { type: "refuse", reason: t };
+    }
     if (splitsGrapheme(doc, t)) return { type: "refuse", reason: "the selection splits a character" };
     // D-040 point 2 / D-027: inside an existing colour wrapper, replace only the colour.
     const node = innermost(wrappers, t, false);
     if (node) {
       if (node.colour === colour) return { type: "none" };
-      return firstValid(state, [
-        {
-          changes: [{ from: node.identFrom, to: node.identTo, insert: colour }],
-          from: node.identFrom,
-          to: node.identTo,
-          expect: () => ({ type: "replace" }),
-          select: (cs) => mapRange(range, cs),
-        },
-      ]);
+      return firstValid(state, [recolour(range, node)]);
     }
     return firstValid(
       state,
@@ -651,15 +957,22 @@ function touchedLines(state: EditorState): number[] {
   return [...set].sort((a, b) => a - b);
 }
 
-/** The selection after line changes, mapped per D-026. */
-function lineSelection(state: EditorState, cs: ChangeSet): TransactionSpec["selection"] {
-  const ranges = state.selection.ranges.map((r) => mapRange(r, cs));
-  return EditorSelection.create(ranges, state.selection.mainIndex);
+/** A run of consecutive target lines, and its blank-line sides (D-058(b)). */
+interface LineGroup {
+  first: { from: number; to: number };
+  last: { from: number; to: number };
+  lines: number[];
+  /** A blank line is inserted before the first line / after the last line. */
+  before: boolean;
+  after: boolean;
 }
 
 /**
  * D-040 point 3: one candidate. `targets` maps a changed line number to the
  * kind it must have afterwards; extra parts (fences) are validated with it.
+ * D-058(b): when the edit makes a target line's text join a neighbouring
+ * block, a blank line is inserted on the joining side (the fewest sides that
+ * validate), and the edit is validated again.
  */
 function lineCommand(
   state: EditorState,
@@ -670,41 +983,110 @@ function lineCommand(
   if (changes.length === 0) return null;
   const doc = state.doc;
   const sorted = [...changes].sort((a, b) => a.from - b.from || a.to - b.to);
-  const cs = state.changes(sorted);
+  const marks = state.changes(sorted);
   const nums = [...targets.keys()].sort((a, b) => a - b);
-  const parts: EditPart[] = [];
+  const groups: LineGroup[] = [];
   let i = 0;
   while (i < nums.length) {
     let j = i;
     while (j + 1 < nums.length && nums[j + 1] === nums[j]! + 1) j++;
-    const first = doc.line(nums[i]!);
-    const last = doc.line(nums[j]!);
-    const lines: TargetLine[] = nums.slice(i, j + 1).map((n) => {
-      const l = doc.line(n);
-      return {
-        beforeFrom: l.from,
-        beforeTo: l.to,
-        afterFrom: cs.mapPos(l.from, -1),
-        afterTo: cs.mapPos(l.to, 1),
-        kind: targets.get(n)!,
-      };
-    });
-    parts.push({
-      span: { beforeFrom: first.from, beforeTo: last.to, afterFrom: cs.mapPos(first.from, -1), afterTo: cs.mapPos(last.to, 1) },
-      expect: { type: "lines", lines },
-    });
+    groups.push({ first: doc.line(nums[i]!), last: doc.line(nums[j]!), lines: nums.slice(i, j + 1), before: false, after: false });
     i = j + 1;
   }
-  for (const x of extra) {
-    parts.push({
-      span: { beforeFrom: x.from, beforeTo: x.to, afterFrom: cs.mapPos(x.from, -1), afterTo: cs.mapPos(x.to, 1) },
-      expect: x.expect(cs),
+  const attempt = (gs: LineGroup[]): { cs: ChangeSet; v: ReturnType<typeof validateEdit>; map: (p: number, assoc: -1 | 1) => number } => {
+    // Blank lines, in the coordinates after the marker changes.
+    const ins: Change[] = [];
+    const startsAt = new Set<number>();
+    const endsAt = new Set<number>();
+    for (const g of gs) {
+      if (g.before) {
+        const at = marks.mapPos(g.first.from, -1);
+        ins.push({ from: at, to: at, insert: "\n" });
+        startsAt.add(at);
+      }
+      if (g.after) {
+        const at = marks.mapPos(g.last.to, 1);
+        ins.push({ from: at, to: at, insert: "\n" });
+        endsAt.add(at);
+      }
+    }
+    const blanks = ChangeSet.of(ins, marks.newLength);
+    const cs = marks.compose(blanks);
+    // A position at a blank line's insertion point stays on the target line's side.
+    const map = (p: number, assoc: -1 | 1): number => {
+      const m = marks.mapPos(p, assoc);
+      return blanks.mapPos(m, startsAt.has(m) ? 1 : endsAt.has(m) ? -1 : assoc);
+    };
+    const parts: EditPart[] = gs.map((g) => {
+      const lines: TargetLine[] = g.lines.map((n) => {
+        const l = doc.line(n);
+        return { beforeFrom: l.from, beforeTo: l.to, afterFrom: map(l.from, -1), afterTo: map(l.to, 1), kind: targets.get(n)! };
+      });
+      // The span holds the blank lines, so text outside it keeps its offsets.
+      const afterFrom = blanks.mapPos(marks.mapPos(g.first.from, -1), -1);
+      const afterTo = blanks.mapPos(marks.mapPos(g.last.to, 1), 1);
+      return { span: { beforeFrom: g.first.from, beforeTo: g.last.to, afterFrom, afterTo }, expect: { type: "lines", lines } };
     });
+    for (const x of extra) {
+      parts.push({
+        span: { beforeFrom: x.from, beforeTo: x.to, afterFrom: cs.mapPos(x.from, -1), afterTo: cs.mapPos(x.to, 1) },
+        expect: x.expect(cs),
+      });
+    }
+    parts.sort((a, b) => a.span.beforeFrom - b.span.beforeFrom);
+    return { cs, v: validateEdit(doc.toString(), cs.apply(doc).toString(), { parts }), map };
+  };
+  let result = attempt(groups);
+  if (!result.v.ok && extra.length === 0 && /joins text of two blocks/.test(result.v.reason)) {
+    const fixed = withBlankLines(doc, groups, attempt);
+    if (fixed) result = fixed;
   }
-  parts.sort((a, b) => a.span.beforeFrom - b.span.beforeFrom);
-  const v = validateEdit(doc.toString(), cs.apply(doc).toString(), { parts });
-  if (!v.ok) return refusal(v.reason);
-  return { changes: cs, selection: lineSelection(state, cs), ...meta() };
+  if (!result.v.ok) return refusal(result.v.reason);
+  const { cs, map } = result;
+  const ranges = state.selection.ranges.map((r) => {
+    if (r.empty) return EditorSelection.cursor(map(r.from, 1));
+    const lo = map(r.from, 1);
+    return dirRange(r, lo, Math.max(lo, map(r.to, -1)));
+  });
+  return { changes: cs, selection: EditorSelection.create(ranges, state.selection.mainIndex), ...meta() };
+}
+
+/** Most blank-line sides tried one subset at a time; beyond it, all sides at once. */
+const MAX_SIDES = 4;
+
+/**
+ * D-058(b): the first valid attempt with blank lines on the fewest sides. A
+ * side is a candidate when the neighbouring line exists and isn't blank.
+ */
+function withBlankLines<R extends { v: { ok: boolean } }>(doc: Text, groups: LineGroup[], attempt: (gs: LineGroup[]) => R): R | null {
+  const sides: Array<{ g: number; side: "before" | "after" }> = [];
+  groups.forEach((g, k) => {
+    const prev = g.first.from > 0 ? doc.lineAt(g.first.from - 1) : null;
+    const next = g.last.to < doc.length ? doc.lineAt(g.last.to + 1) : null;
+    if (prev && !/^\s*$/.test(prev.text)) sides.push({ g: k, side: "before" });
+    if (next && !/^\s*$/.test(next.text)) sides.push({ g: k, side: "after" });
+  });
+  if (sides.length === 0) return null;
+  const subsets: number[] = [];
+  if (sides.length <= MAX_SIDES) {
+    for (let m = 1; m < 1 << sides.length; m++) subsets.push(m);
+    subsets.sort((a, b) => popcount(a) - popcount(b) || a - b);
+  } else subsets.push(-1);
+  for (const m of subsets) {
+    const gs = groups.map((g) => ({ ...g, before: false, after: false }));
+    sides.forEach((s, k) => {
+      if (m === -1 || m & (1 << k)) gs[s.g]![s.side] = true;
+    });
+    const r = attempt(gs);
+    if (r.v.ok) return r;
+  }
+  return null;
+}
+
+function popcount(m: number): number {
+  let n = 0;
+  for (; m; m &= m - 1) n++;
+  return n;
 }
 
 const HEADING_LINE = /^(\s*)(=+)(?=\s|$)/;
@@ -716,10 +1098,32 @@ const TERM_LINE = /^\s*\/\s/;
  * raw block, a figure or a display equation, and never moves a label (unless
  * a heading only changes level). Returns the reason, or null.
  */
-function lineRefusal(ctx: Ctx, lines: Array<{ from: number; to: number }>, keepsLabels: (l: { from: number; to: number }) => boolean): string | null {
+function lineRefusal(
+  ctx: Ctx,
+  lines: Array<{ from: number; to: number }>,
+  keepsLabels: (l: { from: number; to: number }) => boolean,
+  wholeBlocks = false,
+): string | null {
   for (const l of lines) {
     if (ctx.codeLines.some(([a, b]) => l.from <= b && a <= l.to)) return "the line holds a code statement";
-    if (ctx.blocks.some((b) => b.kind === "x" && b.from <= l.to && l.from <= b.to)) return "the line is part of a raw block, figure or equation";
+    // D-058(h): a line wholly inside a paragraph, item or heading in the content of a figure, `#block[…]`
+    // and the like is an ordinary line.
+    const inner = (x: Block) =>
+      ctx.blocks.some(
+        (i) =>
+          i.kind !== "x" &&
+          x.from < i.from &&
+          i.to <= x.to &&
+          i.scope.startsWith(x.scope + "/") &&
+          i.from <= l.to &&
+          l.from <= i.to &&
+          /^\s*$/.test(ctx.text.slice(l.from, Math.max(l.from, i.from))) &&
+          /^\s*$/.test(ctx.text.slice(Math.min(l.to, i.to), l.to)),
+      );
+    // With wholeBlocks, a block that lies within the line is fine (D-058: `- $ x $` is an item holding it).
+    const partOf = (b: Block) =>
+      b.kind === "x" && b.from <= l.to && l.from <= b.to && !inner(b) && !(wholeBlocks && l.from <= b.from && b.to <= l.to);
+    if (ctx.blocks.some(partOf)) return "the line is part of a raw block, figure or equation";
     if (ctx.brackets.some((p) => l.from <= p && p < l.to)) return "the line holds a content block's bracket";
     if (!keepsLabels(l) && ctx.labels.some((x) => l.from <= x.from && x.to <= l.to)) return "the line holds a label";
   }
@@ -773,9 +1177,9 @@ export function toggleList(state: EditorState, marker: "-" | "+"): FormatResult 
       kinds.set(l.number, listKind);
     }
   } else {
-    // D-051(c): a list on a heading or term line nests a block in an item.
-    if (targets.some((l) => HEADING_LINE.test(l.text) || TERM_LINE.test(l.text))) return refusal("the line is a heading");
-    const why = lineRefusal(ctx, targets, () => false);
+    // D-058(c): a list on a heading or term line prefixes the marker, as
+    // typst.app does: `- = Title` is a list item holding the heading.
+    const why = lineRefusal(ctx, targets, () => false, true);
     if (why) return refusal(why);
     const escaped = marker.replace(/[-+]/g, "\\$&");
     const removeRe = new RegExp(`^\\s*${escaped}(?:\\s|$)`);
@@ -783,8 +1187,11 @@ export function toggleList(state: EditorState, marker: "-" | "+"): FormatResult 
       for (const l of targets) {
         const indent = /^\s*/.exec(l.text)![0].length;
         const hasSpace = /\s/.test(l.text.charAt(indent + 1));
-        changes.push({ from: l.from + indent, to: l.from + indent + (hasSpace ? 2 : 1), insert: "" });
-        kinds.set(l.number, { type: "plain" });
+        const cut = indent + (hasSpace ? 2 : 1);
+        changes.push({ from: l.from + indent, to: l.from + cut, insert: "" });
+        // D-058(c) undone: `- = Title` off leaves the heading.
+        const h = HEADING_LINE.exec(l.text.slice(cut));
+        kinds.set(l.number, h ? { type: "heading", level: h[2]!.length } : { type: "plain" });
       }
     } else {
       for (const l of targets) {
@@ -906,6 +1313,17 @@ function pathKinds(root: TNode, from: number, to: number): string[] {
 
 // ---------------------------------------------------------------- references
 
+/** "maths", "raw text" or "a code string" when [from, to] lies in or partly overlaps one (not when it covers it whole). */
+function insideMathsOrRaw(root: TNode, from: number, to: number): string | null {
+  let found: string | null = null;
+  walk(root, null, (n) => {
+    if (found || (n.kind !== "Equation" && n.kind !== "Raw" && n.kind !== "Str")) return;
+    const overlaps = from === to ? n.from < from && from < n.to : n.from < to && from < n.to;
+    if (overlaps && !(from <= n.from && n.to <= to)) found = n.kind === "Equation" ? "maths" : n.kind === "Raw" ? "raw text" : "a code string";
+  });
+  return found;
+}
+
 export function insertReference(state: EditorState, label: string | null): FormatResult {
   const doc = state.doc;
   const ctx = context(doc);
@@ -913,6 +1331,8 @@ export function insertReference(state: EditorState, label: string | null): Forma
     const t = inlineTarget(ctx, doc, range, false);
     if (typeof t === "string") return { type: "refuse", reason: t };
     if (splitsGrapheme(doc, t)) return { type: "refuse", reason: "the selection splits a character" };
+    const inside = insideMathsOrRaw(ctx.root, t.from, t.to);
+    if (inside) return { type: "refuse", reason: `a reference can't go inside ${inside}` };
     const afterAt = charBefore(doc, t.from) === "@";
     if (afterAt && label === null) return { type: "none" }; // nothing to insert
     const base = afterAt ? label! : "@" + (label ?? "");

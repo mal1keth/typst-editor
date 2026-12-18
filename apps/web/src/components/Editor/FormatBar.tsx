@@ -1,7 +1,6 @@
 import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import type { EditorView } from "@codemirror/view";
-import { toggleComment } from "@codemirror/commands";
 import {
   TYPST_COLOURS,
   bold,
@@ -22,8 +21,8 @@ import {
   type FormatFn,
   type TypstColour,
 } from "./formatCommands";
-import { REFUSAL_MESSAGE } from "./formatResult";
-import { applyFormat } from "./formatRun";
+import { refusalMessage } from "./refusalMessage";
+import { applyFormatDetailed, toggleCommentIsolated } from "./formatRun";
 import { cx } from "@/components/ui/cx";
 
 const IS_MAC = typeof navigator !== "undefined" && navigator.platform.includes("Mac");
@@ -243,9 +242,9 @@ export function FormatBar({ getView }: { getView: () => EditorView | null }) {
 
   const [notice, setNotice] = useState("");
   const noticeTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const showRefusal = useCallback(() => {
+  const showRefusal = useCallback((reason: string = "") => {
     if (noticeTimer.current) clearTimeout(noticeTimer.current);
-    setNotice(REFUSAL_MESSAGE);
+    setNotice(refusalMessage(reason));
     noticeTimer.current = setTimeout(() => {
       noticeTimer.current = null;
       setNotice("");
@@ -260,7 +259,7 @@ export function FormatBar({ getView }: { getView: () => EditorView | null }) {
   useEffect(() => {
     const onRefused = (e: Event) => {
       const dom = getView()?.dom;
-      if (dom && e.target instanceof Node && dom.contains(e.target)) showRefusal();
+      if (dom && e.target instanceof Node && dom.contains(e.target)) showRefusal((e as CustomEvent<{ reason?: string }>).detail?.reason);
     };
     document.addEventListener("tp-format-refused", onRefused);
     return () => document.removeEventListener("tp-format-refused", onRefused);
@@ -278,7 +277,8 @@ export function FormatBar({ getView }: { getView: () => EditorView | null }) {
   const runFormat = useCallback(
     (fn: FormatFn) =>
       withView((v) => {
-        if (applyFormat(v, fn) === "refused") showRefusal();
+        const r = applyFormatDetailed(v, fn);
+        if (r.status === "refused") showRefusal(r.reason);
       }),
     [withView, showRefusal],
   );
@@ -572,7 +572,7 @@ export function FormatBar({ getView }: { getView: () => EditorView | null }) {
           shortcut("/"),
           () =>
             withView((v) => {
-              toggleComment(v);
+              toggleCommentIsolated(v);
             }),
           <svg {...ICON}>
             <path d="M4.25 13 7.75 3M8.25 13l3.5-10" />

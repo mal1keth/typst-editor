@@ -1398,3 +1398,92 @@ Amended after Z-02:
   keeps the sliced and whole-document validators identical.
 - Z-01's oracle changes: the footnote section is skipped, a footnote marker isn't a user "sup", and HTML
   export's "ignored" warning for shapes is allowed.
+
+## D-058: typst.app's rules, unless ours is strictly better
+From Adi (2026-12-17): "use the same rules as typst.app unless what we make can be strictly better".
+Facts:
+- typst.app's buttons never refuse. They wrap the selection in markup, or with a bare cursor the run of
+  letters, commas and full stops around it, and leave mistakes to the preview (webapp-issues #324, #661,
+  #821). In its Playground: bold across two paragraphs leaves two unclosed delimiters and a frozen preview;
+  `*don*'t`; `_word_` + italic → `__word__`; bold on `x` in `$x + y$` → `$*x* + y$`; bold on `text here` in
+  `*bold text* here` → `*bold *text* here*`; bold in नमस्ते splits a character; a cursor before `_e_` →
+  `**` with the cursor inside; bullet on `= Title` → `- = Title`; bold inside backticks → literal stars.
+- Our refusal breakdown at 4a89775 (5,000 fuzz cases): 2,390 refusals, 81% justified, 62 false, 390 the
+  oracle can't judge. The largest avoidable class is selections across blocks (515 refusals, about 22%):
+  one wrapper breaks them, but one wrapper per block is valid.
+Decision. A refusal stays only where typst.app's edit would also be wrong and no correct edit exists.
+Otherwise:
+- **(a) Across blocks: one wrap per block.** An inline command on a selection that spans several
+  paragraphs, list items or headings formats each block's selected text separately, in one transaction
+  (one undo step). Each segment is trimmed of whitespace and block markers and goes through the
+  single-block logic and validator. Blank lines and lines holding only code statements are skipped. If any
+  other segment is refused, the whole command is refused with that reason. Toggle: if every segment is
+  already formatted, all are unformatted; otherwise the unformatted ones are formatted.
+- **(b) Line commands keep the line its own block.** When "Normal text" or bullet/number off would make the
+  line's text join a neighbouring paragraph (the I-7 family), insert a paragraph break (blank line) on the
+  joining side instead of refusing, then validate again.
+- **(c) List or enumeration on a heading** prefixes the marker, as typst.app does: `- = Title`.
+- **(d) Bold, italic and underline inside maths** use maths functions: `$bold(x) + y$`, `italic(x)`,
+  `underline(x)`; pressing again removes them. Other commands keep their current behaviour in maths.
+- **(e) A selection partly inside a wrapper of the same kind extends it:** bold on `text here` in
+  `*bold text* here` gives `*bold text here*`.
+- **(f) A partial selection inside a link (bare URL or `#link`), a reference (`@plan`) or inline raw snaps to
+  the whole element**, then the command applies to it.
+- **(g) A bare cursor that isn't inside a word** (between spaces, or touching markup such as `_e_`) gets an
+  empty wrapper with the cursor inside, as typst.app does. This replaces Z-04's inner-word target; inside a
+  word nothing changes (`don't`, नमस्ते, `_word_` unwrap stay ours).
+- **(h) False refusals the breakdown found:** content in block functions (a figure caption) is treated as
+  paragraphs (N-9), and bullet off on a sole list item inside a content block is accepted when the oracle
+  shows it renders correctly (N-9/N-15).
+- **Still refused, with a message (Adi, 2026-12-17: "Refuse, with message").** Words in code statements,
+  label names, list number markers, the maths button on a multi-letter word, whitespace-only selections and
+  a cursor on a blank line. typst.app edits these into compile errors or invisible changes, so a refusal
+  that says why is strictly better.
+- **(i) Refusals say why.** Today every refusal shows "Can't format this selection here." Each internal
+  reason maps to a short plain message that says why and, where it can, what to do instead (for example
+  code, a label, a list marker, a maths word, nothing selected). Unknown reasons keep the generic message.
+- **Oracle.** The render fuzz judges each new behaviour by its intent (each block's text formatted; the
+  converted line its own block; `x` bold in maths; the union formatted; the whole element formatted; an
+  empty wrapper and no other change). Unit tests for every case above fail before the change.
+Applies to: Q-01 … Q-08
+Amended after integration (Q-08):
+- **A link, reference or raw span counts as one word.** A bare cursor inside one is "inside a word", so (f)
+  applies and the whole element is formatted; (g)'s empty wrapper would sit inside the URL and break the
+  link.
+- **An empty wrapper may show a space for now.** An empty wrapper inserted just before `#footnote` keeps
+  the space that Typst otherwise removes before the footnote mark. It goes once text is typed into the
+  wrapper, and typst.app's `**` does the same, so it isn't a regression. The oracle allows whitespace-only
+  changes right next to an inserted empty wrapper, and nothing else.
+- **Footnote text is judged.** Edits inside `#footnote[…]` are compared against the footnote's own text.
+- **Follow-up, not this change:** across blocks, each segment gets a plain wrap or unwrap. (d) maths
+  functions and (e) wrapper extension don't run per segment yet; such a selection is refused when a
+  segment needs them.
+
+
+## D-059: Review minors of PR #5, folded into the D-058 branch
+From the independent review of `8bd6558..ac68c03` (no Critical or Important issues).
+Decision:
+- **(a) The comment button works.** `codemirror-lang-typst` has no `languageDataProp`, so
+  `languageDataAt("commentTokens")` is empty and `toggleComment` does nothing. `typstLanguage()` provides
+  comment tokens through `EditorState.languageData` (line `//`, block `/* */`). The comment edit is
+  dispatched with `isolateHistory.of("full")`, so a click right after typing is its own undo step.
+- **(b) The undo test's capture boundary is real.** `lib0/time` binds `Date.now` at load, so
+  `vi.setSystemTime` doesn't move Yjs's clock. The boundary case sets
+  `um.lastChange -= um.captureTimeout + 100` (or uses real timers), and the comment says so.
+- **(c) `std.`-qualified names count.** `#std.box[…]` and `#std.footnote[…]` get D-057(b)'s own scope;
+  `std.X` matches the block list as `X`. User wrappers such as `#let card(b) = box(stroke: 1pt, b)` are a
+  known gap. Correction to D-057's follow-up note: treating a call as inline does not only refuse more.
+  When a user function puts its content in a box, the validator flattens that content into the flow and
+  can accept a join, e.g. "Title" joining "after." in `= Ti‸tle\n#card[\n- a\n- b\n] after.`
+- **(d) More block-level built-ins.** `rotate`, `scale`, `move`, `skew`, `repeat`, `title`, `layout`,
+  `place.flush` and `polygon.regular` join the block list, each pinned by a known-answer call against the
+  compiler like the others; an entry the compiler disagrees with is dropped with a note.
+- **(e) `owns` is linear.** The owned set is built once per span instead of per position. Bullet off with
+  select-all over 6,000 items must be no slower than it was at round 4 (about 1.0 s), checked by a timing
+  test with the same bound style as D-056.
+- **(f) A cursor touching `*e*` gets an empty wrapper.** This is D-058(g) (typst.app's behaviour) for every
+  command, not only `_…_`; Z-04's inner-word target is gone. A test pins `x ‸*e* y` with strike.
+- **(g) Narrower oracle exemptions.** The "ignored during HTML export" warning is allowed only for the
+  elements known to be dropped (shapes such as `rect`, and `underline` in MathML), and the footnote
+  section is compared, not skipped. Any other ignored element fails.
+Applies to: S-01, S-02, S-03

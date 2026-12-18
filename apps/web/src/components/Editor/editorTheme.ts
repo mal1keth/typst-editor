@@ -12,7 +12,7 @@
  * so when selected they switch to --ink; strings, functions and labels keep
  * their colour (at least 4.8:1 on --selection in both modes).
  */
-import { Prec, StateField, type Extension, type Text } from "@codemirror/state";
+import { EditorState, Prec, StateField, type Extension, type Text } from "@codemirror/state";
 import { EditorView } from "@codemirror/view";
 import { HighlightStyle, Language, LanguageSupport, language, syntaxHighlighting } from "@codemirror/language";
 import { styleTags, tags as t } from "@lezer/highlight";
@@ -191,5 +191,7 @@ export function typstLanguage(): Extension {
   );
   // Language data (comment tokens) exactly as the package defines it.
   const data = typst().language.data;
-  return [parserSyncField(parser), new LanguageSupport(new Language(data, parser, [], "typst"))];
+  // codemirror-lang-typst defines no languageDataProp, so comment tokens come from a plain language-data provider.
+  const comments = EditorState.languageData.of(() => [{ commentTokens: { line: "//", block: { open: "/*", close: "*/" } } }]);
+  return [parserSyncField(parser), new LanguageSupport(new Language(data, parser, [], "typst")), comments];
 }
