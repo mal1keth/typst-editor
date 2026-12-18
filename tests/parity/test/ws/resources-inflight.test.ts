@@ -54,6 +54,7 @@ describe.skipIf(TARGET === "node" || process.env.PARITY_FINAL_RUN !== "1")("D-11
 
   beforeAll(async () => {
     server = await startServer({
+ realBudgets: true, // D-224: this file tests budgets.
       // Diagnostics (R7-IF): RUST_LOG passes through, e.g. info,yjs_budget=debug,yjs_frame=debug.
       env: { RUST_LOG: process.env.RUST_LOG ?? "info", YJS_MEMORY_BUDGET_MB: String(BUDGET_MB), YJS_SAVE_DEBOUNCE_MS: "200", YJS_TEST_LIMITS:
           "session_capacity_ms=100000000,identity_capacity_ms=100000000,process_capacity_ms=100000000," +

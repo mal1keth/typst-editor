@@ -19,7 +19,7 @@ const conns: WsConn[] = [];
 
 beforeAll(async () => {
   if (TARGET === "node") return;
-  server = await startServer({ env: { YJS_SAVE_DEBOUNCE_MS: "200", YJS_GC_MS: "60000" } });
+  server = await startServer({ realBudgets: true /* D-224: this file tests budgets. */, env: { YJS_SAVE_DEBOUNCE_MS: "200", YJS_GC_MS: "60000" } });
   db = openDb(server);
 });
 

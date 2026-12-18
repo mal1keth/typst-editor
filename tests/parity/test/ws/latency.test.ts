@@ -128,7 +128,7 @@ async function boot(env: Record<string, string>, slowed: boolean): Promise<World
   const saved = process.env.RUST_SERVER_BIN;
   process.env.RUST_SERVER_BIN = bin;
   try {
-    const server = await startServer({ env: { YJS_SAVE_DEBOUNCE_MS: "1000", YJS_GC_MS: "1000", ...env } });
+    const server = await startServer({ realBudgets: true /* D-224: this file tests budgets. */, env: { YJS_SAVE_DEBOUNCE_MS: "1000", YJS_GC_MS: "1000", ...env } });
     const db = openDb(server);
     dbs.push(db);
     return { server, db };

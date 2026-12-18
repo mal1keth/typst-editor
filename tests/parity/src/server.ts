@@ -15,7 +15,15 @@ export interface StartOptions {
   waitForReady?: boolean;
   port?: number;
   target?: Target; // spawn this server regardless of PARITY_TARGET (default: TARGET)
+  /**
+   * D-224: by default the Rust server runs with HONEST_BUDGETS so wall-clock budget charges cannot refuse honest-path
+   * rows on a loaded runner. Files whose rows assert budget behaviour pass `realBudgets: true` and keep the defaults.
+   */
+  realBudgets?: boolean;
 }
+/** D-224: budgets measured time cannot exhaust (Rust YJS_TEST_LIMITS keys; later keys win, so callers' keys override). */
+export const HONEST_BUDGETS =
+  "session_capacity_ms=1000000,session_refill_ms=1000000,identity_capacity_ms=1000000,identity_refill_ms=1000000,process_capacity_ms=1000000,process_refill_ms=1000000";
 export interface ExitInfo {
   code: number | null;
   signal: NodeJS.Signals | null;
@@ -168,6 +176,10 @@ async function startOnce(opts: StartOptions, port: number, retryable: boolean): 
   for (const [k, v] of Object.entries(opts.env ?? {})) {
     if (v === undefined) delete env[k];
     else env[k] = v;
+  }
+  if (target === "rust" && opts.realBudgets !== true) {
+    const own = env.YJS_TEST_LIMITS;
+    env.YJS_TEST_LIMITS = own === undefined || own === "" ? HONEST_BUDGETS : `${HONEST_BUDGETS},${own}`;
   }
 
   let cmd: string;

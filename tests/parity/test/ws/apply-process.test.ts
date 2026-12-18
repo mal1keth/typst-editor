@@ -83,9 +83,10 @@ beforeAll(async () => {
   // EST-1: the attack's apply sleeps 2 s (frames of 100 kB or more only), past the 600 ms deadline.
   const delay = { YJS_TEST_APPLY_DELAY_MS: "2000:100000" };
   [kill, plain, soft, kill1, killLarge] = await Promise.all([
-    startServer({ env: { YJS_TEST_LIMITS: killLimits, ...delay } }),
-    startServer({ env: { YJS_TEST_LIMITS: "reset_window=60000" } }),
+    startServer({ realBudgets: true /* D-224: this file tests budgets. */, env: { YJS_TEST_LIMITS: killLimits, ...delay } }),
+    startServer({ realBudgets: true /* D-224: this file tests budgets. */, env: { YJS_TEST_LIMITS: "reset_window=60000" } }),
     startServer({
+ realBudgets: true, // D-224: this file tests budgets.
       env: {
         YJS_SAVE_DEBOUNCE_MS: "100",
         YJS_TEST_LIMITS: "soft_structs=20,compact_quiet=600,compact_interval=600000",
@@ -94,6 +95,7 @@ beforeAll(async () => {
     // D-122: pin large_frame_ms far above the attack's prediction, so (D-093.2) its document stays on the
     // shared process and this server keeps testing the D-062.1 shared-process kill.
     startServer({
+ realBudgets: true, // D-224: this file tests budgets.
       env: {
         YJS_TEST_LIMITS: `${killLimits},large_frame_ms=1000000000`,
         YJS_APPLY_WORKERS: "1",
@@ -103,7 +105,7 @@ beforeAll(async () => {
     }),
     // D-122 (PERF-1 attempt 3): large_frame_ms at its default, so the attack frame (predicted far above it) moves its
     // document to the LARGE process, which the kill then takes down.
-    startServer({ env: { YJS_TEST_LIMITS: killLimits, YJS_APPLY_WORKERS: "1", YJS_SAVE_DEBOUNCE_MS: "100", ...delay } }),
+    startServer({ realBudgets: true /* D-224: this file tests budgets. */, env: { YJS_TEST_LIMITS: killLimits, YJS_APPLY_WORKERS: "1", YJS_SAVE_DEBOUNCE_MS: "100", ...delay } }),
   ]);
 }, 120_000);
 
