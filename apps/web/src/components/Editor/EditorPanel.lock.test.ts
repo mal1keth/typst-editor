@@ -1,5 +1,5 @@
 import "@/test/dom";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import * as Y from "yjs";
 import { createElement, act } from "react";
 import { createRoot, type Root } from "react-dom/client";
@@ -82,7 +82,18 @@ const C = "alpha\nbeta\n";
 const type = (v: EditorView, at: number, text: string) =>
   v.dispatch({ changes: { from: at, insert: text }, selection: { anchor: at + text.length }, userEvent: "input.type" });
 
-describe("EditorPanel lock (D-043.2)", () => {
+// The first editor in a worker pays CodeMirror's and jsdom's cold setup. Under a heavily loaded full run
+// that alone could pass the default 5 s, so it happens here, in a hook with its own timeout, and every row
+// gets a longer limit too. No row's assertions change.
+const ROW_TIMEOUT_MS = 20_000;
+beforeAll(async () => {
+  const warm = await mount({ initialContent: C, locked: true });
+  const i = roots.indexOf(warm.root);
+  if (i >= 0) roots.splice(i, 1);
+  await act(async () => warm.root.unmount());
+}, 60_000);
+
+describe("EditorPanel lock (D-043.2)", { timeout: ROW_TIMEOUT_MS }, () => {
   it("1. locked: typing and annotation-free changes are dropped; selection and jumps work", async () => {
     const h = await mount({ initialContent: C, locked: true });
     const v = h.view();
@@ -139,7 +150,7 @@ describe("EditorPanel lock (D-043.2)", () => {
   });
 });
 
-describe("EditorPanel lock notice and undo (D-044)", () => {
+describe("EditorPanel lock notice and undo (D-044)", { timeout: ROW_TIMEOUT_MS }, () => {
   const beforeInput = () => new window.Event("beforeinput", { bubbles: true, cancelable: true });
   const yUndo = (v: EditorView) => yUndoManagerKeymap.find((k) => k.key === "Mod-z")!.run!(v);
 
