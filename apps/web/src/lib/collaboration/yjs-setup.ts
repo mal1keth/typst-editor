@@ -124,6 +124,8 @@ interface Controls {
   saves(): boolean;
   /** D-302: see collaborationOwnsFile. */
   owns(): boolean;
+  /** D-321: see collaborationDiskHash. */
+  diskHash(): { hash: string; at: number } | null;
   flush(): void;
   whenSaved(timeoutMs: number): Promise<boolean>;
   /** Unsaved local changes that a destroy would lose. */
@@ -180,6 +182,11 @@ interface SaveWaiter {
  */
 export function collaborationSaves(state: CollabState | null): boolean {
   return state !== null && (controls.get(state)?.saves() ?? false);
+}
+
+/** D-321: the server's disk hash this collaboration last learned (its sync or a `saved` ack) and when, or null. */
+export function collaborationDiskHash(state: CollabState | null): { hash: string; at: number } | null {
+  return state === null ? null : (controls.get(state)?.diskHash() ?? null);
 }
 
 /**
@@ -489,6 +496,8 @@ export function setupCollaboration(
   // restore awaits its answer: the restore is judged against the disk the
   // tab knew before.
   let diskRef: string | null = null;
+  // D-321: when diskRef was last set to a string.
+  let diskRefAt = 0;
   // Local changes so far, and the most of them the server has said are on
   // disk. This tab has unsaved edits exactly when localSeq > confirmedSeq;
   // unlike a Yjs state vector, this also counts deletions.
@@ -719,6 +728,7 @@ export function setupCollaboration(
       };
     },
     saves: () => hasSynced && (!stopped || costStopped) && !destroyed,
+    diskHash: () => (diskRef !== null ? { hash: diskRef, at: diskRefAt } : null),
     owns: () =>
       (!stopped || costStopped) && !destroyed && (hasSynced || Date.now() - createdAt < PRESYNC_OWN_MS),
     unsaved: () =>
@@ -960,7 +970,10 @@ export function setupCollaboration(
           }
           // The tab now holds the server's text, whose disk state it knows;
           // a restore keeps the old diskRef, to be judged against.
-          if (!restore) diskRef = typeof msg.diskHash === "string" ? msg.diskHash : null;
+          if (!restore) {
+            diskRef = typeof msg.diskHash === "string" ? msg.diskHash : null;
+            if (diskRef !== null) diskRefAt = Date.now();
+          }
           hasSynced = true;
           lineage = syncLineage;
           syncedWs = ws;
@@ -1099,7 +1112,10 @@ export function setupCollaboration(
             }
             // While a restore awaits its answer this tab holds its own
             // text, not what was written.
-            if (!restorePending && typeof msg.diskHash === "string") diskRef = msg.diskHash;
+            if (!restorePending && typeof msg.diskHash === "string") {
+              diskRef = msg.diskHash;
+              diskRefAt = Date.now();
+            }
             if (saveFailedNotice !== null) {
               const id = saveFailedNotice;
               saveFailedNotice = null;

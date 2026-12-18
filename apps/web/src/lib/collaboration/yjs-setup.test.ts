@@ -4,6 +4,7 @@ import * as Y from "yjs";
 import { ChangeSet } from "@codemirror/state";
 import {
   applyLocalChange,
+  collaborationDiskHash,
   collaborationOwnsFile,
   collaborationSaves,
   LARGE_LOCAL_SEND_BYTES,
@@ -596,5 +597,38 @@ describe("collaborationOwnsFile (D-302)", () => {
 
   it("does not own the file without a collaboration", () => {
     expect(collaborationOwnsFile(null)).toBe(false);
+  });
+});
+
+describe("collaborationDiskHash (D-321)", () => {
+  const states: CollabState[] = [];
+  beforeEach(() => {
+    vi.useFakeTimers();
+    FakeWebSocket.instances = [];
+    vi.stubGlobal("WebSocket", FakeWebSocket);
+  });
+  afterEach(() => {
+    for (const s of states.splice(0)) s.destroy();
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  it("is null for a null state", () => {
+    expect(collaborationDiskHash(null)).toBeNull();
+  });
+
+  it("is null before the first sync, the sync's hash after it, then a saved ack's hash with a later time", () => {
+    const { state } = start("disk-hash.typ");
+    states.push(state);
+    expect(collaborationDiskHash(state)).toBeNull();
+    const ws = connectAndSync(false);
+    const first = collaborationDiskHash(state);
+    expect(first).not.toBeNull();
+    expect(first?.hash).toBe("h");
+    vi.advanceTimersByTime(500);
+    ws.message({ type: "saved", lineage: "L1", seq: 0, diskHash: "h2" });
+    const second = collaborationDiskHash(state);
+    expect(second?.hash).toBe("h2");
+    expect(second!.at).toBeGreaterThan(first!.at);
   });
 });
