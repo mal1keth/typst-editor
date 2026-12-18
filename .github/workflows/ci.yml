@@ -1,9 +1,19 @@
+# What runs when:
+# - A pull request runs the fast checks: web tests, type-checks, lint and build; Rust build, test and
+#   clippy; templates. A docs-only change (*.md, docs/, LICENSE) skips the Rust jobs. The Docker image
+#   is built on a pull request only when it changes the Docker files.
+# - main, and a manual run, run everything, both parity suites included. Every PR lands as its own
+#   merge commit, so a failure on main is fixed by reverting that merge.
+# - Add the full-ci label to a pull request to run the parity suites on it before merging, when the
+#   change is risky (the WebSocket server, limits, the protocol). Adding any label re-runs the checks.
 name: CI
 
 on:
   pull_request:
+    types: [opened, synchronize, reopened, labeled]
   push:
     branches: [main]
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -18,6 +28,45 @@ defaults:
     shell: bash
 
 jobs:
+  # Classifies a pull request's changes for the jobs below; skipped on main and manual runs, where
+  # every job runs.
+  changes:
+    name: Changed files
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      code: ${{ steps.classify.outputs.code }}
+      docker: ${{ steps.classify.outputs.docker }}
+    steps:
+      # The pull request's merge commit and both its parents.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+
+      # The first parent is the base branch, so this is what the pull request changes. No renames, so
+      # a file moved into docs/ still counts at its old path.
+      - name: Classify the changes
+        id: classify
+        run: |
+          code=false
+          docker=false
+          while IFS= read -r f; do
+            [ -n "$f" ] || continue
+            case "$f" in
+              *.md | docs/* | LICENSE) ;;
+              *) code=true ;;
+            esac
+            case "$f" in
+              rust-server/Dockerfile | rust-server/Dockerfile.dockerignore | .dockerignore | \
+                docker-compose.yml | rust-server/docker-entrypoint.sh) docker=true ;;
+            esac
+          done < <(git diff --name-only --no-renames HEAD^1 HEAD)
+          echo "code=$code docker=$docker"
+          echo "code=$code" >> "$GITHUB_OUTPUT"
+          echo "docker=$docker" >> "$GITHUB_OUTPUT"
+
   checks:
     name: Tests, type-checks, lint, build
     runs-on: ubuntu-24.04
@@ -126,6 +175,8 @@ jobs:
 
   rust:
     name: Rust (build, test, clippy)
+    needs: changes
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.outputs.code == 'true') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     defaults:
@@ -160,6 +211,10 @@ jobs:
 
   parity:
     name: Parity suite (Rust)
+    needs: changes
+    if: >-
+      ${{ !cancelled() && (github.event_name != 'pull_request' ||
+      (contains(github.event.pull_request.labels.*.name, 'full-ci') && needs.changes.outputs.code == 'true')) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     steps:
@@ -210,6 +265,10 @@ jobs:
   # their delay hook (YJS_TEST_APPLY_DELAY_MS, D-091) exists only in debug builds.
   parity-release:
     name: WebSocket parity on the release build (I12a)
+    needs: changes
+    if: >-
+      ${{ !cancelled() && (github.event_name != 'pull_request' ||
+      (contains(github.event.pull_request.labels.*.name, 'full-ci') && needs.changes.outputs.code == 'true')) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -261,6 +320,8 @@ jobs:
 
   docker-rust:
     name: Docker image (Rust)
+    needs: changes
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.outputs.docker == 'true') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
