@@ -1,6 +1,7 @@
 //! Route groups, one module per Node route file. Each `router()` declares full paths.
 
 pub mod auth;
+pub mod file_ops;
 pub mod github;
 pub mod github_sync_routes;
 pub mod guest;
@@ -23,6 +24,7 @@ pub fn router() -> Router<AppState> {
         .merge(oauth::router())
         .merge(guest::router())
         .merge(projects::router())
+        .merge(file_ops::router())
         .merge(history::router())
         .merge(share::router())
         .merge(github::router())

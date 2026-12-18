@@ -92,20 +92,20 @@ pub fn router() -> Router<AppState> {
         .route("/api/projects/{project_id}/download/{*path}", get(download))
 }
 
-async fn blocking<R: Send + 'static>(
+pub(crate) async fn blocking<R: Send + 'static>(
     f: impl FnOnce() -> Result<R, AppError> + Send + 'static,
 ) -> Result<R, AppError> {
     tokio::task::spawn_blocking(f).await.map_err(AppError::internal)?
 }
 
-fn bad(msg: &str) -> AppError {
+pub(crate) fn bad(msg: &str) -> AppError {
     AppError::json(StatusCode::BAD_REQUEST, msg)
 }
 
 // SWARM-PATCH(R-11): axum's Path extractor rejects a malformed wildcard tail with its own text
 // (400 "Invalid URL"); the file routes need D-027's 400 {"error":"Invalid path"}, so the id is
 // read from the raw path here.
-fn project_id_from_uri(uri: &OriginalUri) -> String {
+pub(crate) fn project_id_from_uri(uri: &OriginalUri) -> String {
     uri.0
         .path()
         .strip_prefix("/api/projects/")
@@ -115,13 +115,13 @@ fn project_id_from_uri(uri: &OriginalUri) -> String {
 }
 
 /// The raw tail of the request path after `/api/projects/<id>/<kind>/`.
-fn raw_tail<'a>(uri: &'a OriginalUri, id: &str, kind: &str) -> &'a str {
+pub(crate) fn raw_tail<'a>(uri: &'a OriginalUri, id: &str, kind: &str) -> &'a str {
     let prefix = format!("/api/projects/{id}/{kind}/");
     uri.0.path().strip_prefix(prefix.as_str()).unwrap_or("")
 }
 
 /// Decoded, non-empty file path from the request path.
-fn file_path_from(uri: &OriginalUri, id: &str, kind: &str) -> Result<String, AppError> {
+pub(crate) fn file_path_from(uri: &OriginalUri, id: &str, kind: &str) -> Result<String, AppError> {
     let p = decode_path_tail(raw_tail(uri, id, kind))?;
     if p.is_empty() {
         return Err(bad("File path required"));
@@ -551,8 +551,26 @@ async fn create_file(
     };
     // D-301: the reload below runs under this guard.
     let guard = std::sync::Arc::new(state.project_locks.lock(&id).await);
-    // D-315.1: a dirty open document reaches the disk and history before the create writes.
+    // D-315.1, D-308: a dirty open document reaches the disk and history first; then anything at
+    // the path (file or folder) is a 409 before anything is written (creating never overwrites).
     state.collab.flush_locked(&guard, &id, Some(&file_path)).await;
+    let (st, i, p) = (state.storage.clone(), id.clone(), file_path.clone());
+    let taken = blocking(move || Ok(resolve_project_path(st.projects_dir(), &i, Some(&p))?.exists())).await?;
+    let (st, i, p) = (state.storage.clone(), id.clone(), file_path.clone());
+    // D-317.2: a regular file where a parent folder is needed is the same 409.
+    let blocked = blocking(move || {
+        let full = resolve_project_path(st.projects_dir(), &i, Some(&p))?;
+        let dir = resolve_project_path(st.projects_dir(), &i, None)?;
+        Ok(crate::routes::file_ops::parent_blocked(&dir, &full))
+    })
+    .await?;
+    if taken || blocked {
+        return Err(AppError::json_code(
+            StatusCode::CONFLICT,
+            "A file or folder with that name already exists",
+            "exists",
+        ));
+    }
     let is_dir = truthy(field(&body, "isDirectory")?);
     let content_field = field(&body, "content")?;
     let size = if truthy(content_field) { content_or_empty(content_field)?.len() as i64 } else { 0 };

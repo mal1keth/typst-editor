@@ -26,6 +26,12 @@ fn has_ext(path: &str, exts: &[&str]) -> bool {
     exts.iter().any(|e| lower.ends_with(e))
 }
 
+/// D-309: whether `path` has a binary extension (`BINARY_EXTS`, case-insensitive): the file
+/// routes serve it as raw bytes and sockets never open it as text.
+pub fn is_binary_path(path: &str) -> bool {
+    has_ext(path, &BINARY_EXTS)
+}
+
 /// Body of `…/project`: the project row and its file list.
 pub fn project_with_files(state: &AppState, row: &ProjectRow) -> Result<Value, AppError> {
     let files = state.storage.list_files(&row.id)?;
