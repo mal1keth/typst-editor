@@ -429,7 +429,8 @@ function lcg(seed: number): () => number {
   };
 }
 
-describe("the editor bound to the shared text", () => {
+// D-213: the shared web client speaks protocol v3 (Stage C); the frozen Node server speaks only v2. These rows run against Rust in tests/parity (editor-binding, text-source, reconnect, reconnect-node-rows).
+describe.skip("the editor bound to the shared text", () => {
   it("three editors typing concurrently converge", async () => {
     const projectId = await createProject(ownerId, { [FILE]: INITIAL });
     const { list } = await startAndSync(projectId, FAST, {}, {}, {});

@@ -43,3 +43,30 @@
 {"leaf": "Z-1", "attempt": 1, "model": "sonnet", "status": "done", "tokens": 30163, "note": "2 new tests failed pre-change; 3 resetWorker sites + replaceDoc(null) reset shownRef"}
 {"leaf": "Z-2", "attempt": 1, "model": "sonnet", "status": "done", "tokens": 23289, "note": "planner reviewed effect order and fallback hand-off"}
 {"verify": "after Z-1/Z-2, browser", "by": "planner (Aside)", "result": "pass", "cases": "normal click (artifact match), stale preview +1 line, cross-file into lib.typ"}
+{"leaf": "M3-1", "attempt": 1, "model": "sonnet", "status": "done", "tokens": 32391, "wave": 1, "note": "17 tests; bite: stub a 7 fail, b 12 fail, c 2 fail"}
+{"leaf": "M3-2", "attempt": 1, "model": "sonnet", "status": "done", "tokens": 24796, "wave": 1, "note": "17/17 frozen tests pass after merge (planner ran them)"}
+{"leaf": "S-1", "attempt": 1, "model": "sonnet", "status": "done", "tokens": 31543, "wave": 2, "note": "worker returned a placeholder; planner verified commit 3668ffb and bite: (a) 5 fail, (b) 3 fail, (c) 2 fail"}
+{"leaf": "S-2", "attempt": 1, "model": "sonnet", "status": "done", "tokens": 25105, "wave": 2, "note": "38/38 editor tests after merge"}
+{"review": "cold-read wave 2", "model": "sonnet", "tokens": 27728, "findings": 4, "accepted": "3 low -> F-1 (D-038)", "dropped": "IME nit (matches D-033.6)"}
+{"leaf": "F-1", "attempt": 1, "model": "sonnet", "status": "done", "tokens": 26670, "wave": 3, "note": "jumpReplacement tests 13 -> 21; L2 and K1 failed before the change"}
+{"verify": "after F-1, browser (Aside, local fixture shaped like the production project, 48 pages)", "by": "planner", "result": "pass", "cases": "cross-file median 51 -> 36 ms (0 latency), 453 -> 234 ms (200 ms emulated); same-file 8 -> 7 ms; m3: untouched view stays, wheel before sync not undone (600 ms emulated)"}
+{"checks": "fix/jump-sync-rescroll", "result": "type-check 0, lint 0 (2 existing warnings), vitest 154/154 in 10 files, node 19/19, build 0"}
+{"leaf": "V-1", "attempt": 1, "model": "sonnet", "status": "done", "tokens": 24282, "wave": 4, "note": "15 tests; bite: a 2 fail, b 9 fail, c 2 fail; cherry-picked onto ab26a0c"}
+{"leaf": "V-2", "attempt": 1, "model": "sonnet", "status": "done", "tokens": 35715, "wave": 4, "note": "planner review found 3 defects -> D-041 / V-4"}
+{"leaf": "V-3", "attempt": 1, "model": "sonnet", "status": "blocked", "tokens": 30072, "wave": 5, "note": "spec test 2 wrong: binding rebases typing (D-019 step 2); planner answered option A + 2b"}
+{"leaf": "V-3", "attempt": 2, "model": "sonnet", "status": "done", "tokens": 34979, "wave": 5, "note": "8 tests; overlapping edit merged by rebase"}
+{"leaf": "V-4", "attempt": 1, "model": "sonnet", "status": "done", "tokens": 30220, "wave": 5}
+{"leaf": "S-3", "attempt": 1, "model": "sonnet", "status": "done", "tokens": 21192, "wave": 6, "note": "worker returned 'pending'; planner verified commit 4d091cb and 7/7 race tests"}
+{"leaf": "V-6", "attempt": 1, "model": "sonnet", "status": "done", "tokens": 24325, "wave": 6, "note": "7 tests; 6 fail without openSeq"}
+{"leaf": "F-2", "attempt": 1, "model": "sonnet", "status": "done", "tokens": 27170, "wave": 6, "note": "+4 tests; 3 frozen assertions updated to D-042.1"}
+{"leaf": "V-5", "attempt": 1, "model": "sonnet", "status": "done", "tokens": 25424, "wave": 6, "note": "13 EditorPanel tests adapted from the independent review; flash case passes after F-2"}
+{"verify": "D-039 browser (Aside, local fixture shaped like a private 57-page project)", "by": "planner", "result": "pass", "cases": "cross-file median 27 ms (0 latency), 25 ms (200 ms emulated); stale compiled text corrected by sync, cursor on the right line, no unmerged notice"}
+{"checks": "fix/jump-sync-rescroll after D-039..D-042", "result": "type-check 0, lint 0 (2 existing warnings), vitest 201/201 in 15 files, node 19/19, build 0"}
+{"leaf": "K-impl", "attempt": 1, "model": "sonnet", "status": "done", "tokens": 47242, "wave": 7}
+{"leaf": "K-1", "attempt": 1, "model": "sonnet", "status": "done", "tokens": 39056, "wave": 7, "note": "28 tests; bites: retry give-up, no online, no immediate synced each fail"}
+{"leaf": "K-2", "attempt": 1, "model": "sonnet", "status": "done", "tokens": 45059, "wave": 7, "note": "7 tests; bites: readOnly-only lock and stale-snapshot save (C1 doubling) fail"}
+{"leaf": "K-3", "attempt": 1, "model": "sonnet", "status": "done", "tokens": 29995, "wave": 8, "note": "+8 tests (A1-A5, H1-H3); undo and sync/remount expectations held"}
+{"leaf": "K-4", "attempt": 1, "model": "sonnet", "status": "done", "tokens": 21920, "wave": 8, "note": "after merge A1 failed: beforeinput went through queueMicrotask, against D-044.1"}
+{"leaf": "K-5", "attempt": 1, "model": "sonnet", "status": "done", "tokens": 16500, "wave": 9, "note": "beforeinput notifies synchronously; 9/9 lock tests"}
+{"verify": "D-043/D-044 browser (Aside, local dev, fixture shaped like a private 57-page project, 600 ms emulated latency)", "by": "planner", "result": "pass", "cases": "placed at 41 ms; keys during the lock show the notice at once (62 ms) and change nothing; unlocked at ~619 ms when the GET matched; typing after unlock works; undo stops at the server text"}
+{"checks": "fix/jump-sync-rescroll a328a04", "result": "type-check 0, lint 0 (2 existing warnings), vitest 221/221 in 17 files, node 19/19, build 0; production-build browser check PASS (template 1.01/0.32 s, guest project with #include 0.31/0.33 s, Download PDF enabled, no errors)"}

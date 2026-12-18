@@ -2,6 +2,7 @@ import { useState } from "react";
 import { api, type User } from "../../lib/api";
 import { useAuthStore } from "../../stores/authStore";
 import { buttonClasses } from "../ui/Button";
+import { PaletteSwitch } from "../ui/PaletteSwitch";
 import { ThemeSwitch } from "../ui/ThemeSwitch";
 
 interface Props {
@@ -79,9 +80,16 @@ export function AccountSettings({ user, onClose }: Props) {
           </div>
         </div>
 
-        <div className="mb-6 flex items-center justify-between gap-3 text-sm">
-          <span className="text-muted">Appearance</span>
-          <ThemeSwitch label="Appearance" />
+        <div className="mb-6 space-y-3 text-sm">
+          <span className="block text-muted">Appearance</span>
+          <div className="flex items-center justify-between gap-3">
+            <span className="text-muted">Theme</span>
+            <PaletteSwitch label="Theme" />
+          </div>
+          <div className="flex items-center justify-between gap-3">
+            <span className="text-muted">Mode</span>
+            <ThemeSwitch label="Mode" />
+          </div>
         </div>
 
         <form onSubmit={handleSetPassword} className="space-y-3">

@@ -1,0 +1,8 @@
+{
+  "name": "Resume",
+  "category": "personal",
+  "description": "One-page CV with a teal sidebar, skill bars, a job timeline and two projects.",
+  "order": 1,
+  "updated": "2026-12",
+  "fonts": ["Noto Sans"]
+}

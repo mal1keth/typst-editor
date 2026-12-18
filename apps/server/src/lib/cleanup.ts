@@ -1,11 +1,10 @@
 import { and, eq, sql } from "drizzle-orm";
 import { db, schema } from "../db/index.js";
 import { GUEST_MAX_IDLE_DAYS } from "./guest.js";
+import { envInt } from "./env.js";
 import { deleteUserRows, removeProjectDirs } from "./users.js";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
-const FIRST_RUN_DELAY_MS = 5 * 60 * 1000;
-const RUN_INTERVAL_MS = DAY_MS;
 
 /**
  * Users that are guests idle since before `cutoff` (an ISO time).
@@ -76,8 +75,10 @@ async function runCleanup(): Promise<void> {
  * before that first run.
  */
 export function startCleanupJob(): NodeJS.Timeout {
+  const firstRunDelayMs = envInt("GUEST_CLEANUP_FIRST_RUN_MS", 5 * 60 * 1000);
+  const runIntervalMs = envInt("GUEST_CLEANUP_INTERVAL_MS", DAY_MS);
   return setTimeout(() => {
     void runCleanup();
-    setInterval(() => void runCleanup(), RUN_INTERVAL_MS).unref();
-  }, FIRST_RUN_DELAY_MS).unref();
+    setInterval(() => void runCleanup(), runIntervalMs).unref();
+  }, firstRunDelayMs).unref();
 }

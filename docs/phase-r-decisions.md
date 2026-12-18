@@ -1,0 +1,1887 @@
+# Phase R decision log (Rust server parity)
+
+> Copied from the planner-worker swarm's `.swarm/DESIGN.md`, which stays on the swarm's integration
+> branch. D-001, D-002, D-042 and D-044 record how the work was run on the development Mac (branches,
+> build lock, per-worktree target dirs, disk hygiene); the rest are binding decisions about the Rust
+> server and the parity suite. Decisions were appended in order; a later entry that says
+> `Supersedes` replaces the earlier one.
+
+Goal: make `rust-server/` a drop-in replacement for the Node server in `apps/server`, proven by a
+black-box parity suite (`tests/parity/`) that passes against both servers. Requirements:
+the Phase R session brief of 2026-12-05 (kept outside the repo).
+
+Only the root planner writes this file. Decisions are binding on every leaf that cites them.
+A changed decision gets a new ID that says `Supersedes: D-xxx`.
+
+## D-001: Integration branch and workflow
+Decision: The integration branch is `test/feat-phase-r-rust-660236`, checked out in the planner's
+worktree. Leaf branches are
+`swarm/R-<leaf>-a<attempt>` (the `R-` prefix keeps them apart from the perf swarm's `swarm/A-1-a1`
+style branches), cut from the integration branch. Nothing is pushed. Workers never merge; the
+merger does. Never read or write `apps/server/data` or any file of the main checkout
+the main checkout (other than through git). Fable is never used for implementation.
+Why: owner's instructions for this run.
+Applies to: all leaves
+
+## D-002: Machine limits, cargo and heavy commands
+Decision: The Mac has 16 GB RAM and ~19 GB free disk, and other sessions build on it too.
+- Every cargo command runs through `bash .swarm/cargo.sh <cargo args…>` from the worktree root.
+  The script takes the machine-wide lock `/tmp/typst-editor-heavy.lock` (shared with the perf
+  swarm's `.swarm/heavy.sh`), sets `CARGO_TARGET_DIR=$HOME/.cache/typst-editor/rust-target`
+  (one target dir for every worktree, so dependencies compile once) and `CARGO_BUILD_JOBS=4`,
+  runs `cargo <args> --manifest-path rust-server/Cargo.toml`, and after a successful `build`
+  copies the binary to `<worktree>/rust-server/target/debug/typst-editor-server`, which is where
+  the parity harness looks for it. Never run `cargo` directly; never set another target dir.
+- Web builds and other heavy commands go through `bash .swarm/heavy.sh <command…>` (same lock).
+- Never start a build or a test run in the background, and never two at once.
+- Parity suite runs are capped at 3 vitest workers (D-003).
+Why: two parallel Rust builds or six per-worktree target dirs would swap the Mac or fill its disk.
+Applies to: all leaves
+
+## D-003: The parity harness (`tests/parity`, the oracle)
+Decision: A new pnpm workspace package `@typst-editor/parity` in `tests/parity/` (add `"tests/*"`
+to `pnpm-workspace.yaml` packages). Vitest, TypeScript strict, ESM. Layout:
+```
+tests/parity/
+  package.json      scripts: "test" (vitest run), "test:node" (PARITY_TARGET=node vitest run),
+                    "test:rust" (PARITY_TARGET=rust vitest run), "type-check" (tsc --noEmit),
+                    "lint" (eslint .)
+  tsconfig.json  eslint.config.js (same rules as apps/server/eslint.config.js)
+  vitest.config.ts  include test/**/*.test.ts; pool "forks"; maxWorkers from PARITY_MAX_WORKERS
+                    (default 3); testTimeout 30000; hookTimeout 60000
+  src/target.ts     export type Target = "node" | "rust"; export const TARGET: Target
+                    (PARITY_TARGET, default "node", anything else throws);
+                    export const REPO_ROOT: string (absolute)
+  src/server.ts     startServer() / TestServer (below)
+  src/db.ts         direct SQLite access and seed helpers (below)
+  src/auth.ts       JWTs in the Node server's exact format (below)
+  src/http.ts       request() over node:http (below)
+  src/fake-typst.ts writeFakeTypst() (below)
+  src/github-mock.ts startGithubMock() (below)
+  test/<area>/<name>.test.ts   areas: harness (the harness's own self-test), security, auth,
+                    guests, projects, share, history, github, templates, thumbnails, serving, ws
+  UNIT_ONLY.md      Node tests with no black-box form (D-005)
+```
+API (exact; other leaves code against it):
+```ts
+// server.ts
+export interface StartOptions {
+  env?: Record<string, string | undefined>; // merged over the defaults; undefined removes a key
+  dataDir?: string;      // reuse an existing data dir (restart tests); default: fresh mkdtemp
+  production?: boolean;  // NODE_ENV=production (default: NODE_ENV unset)
+  waitForReady?: boolean; // default true: poll GET /api/health until 200, 30 s timeout
+  port?: number;         // default: a free port (bind 127.0.0.1:0, close, reuse the number)
+}
+export interface ExitInfo { code: number | null; signal: NodeJS.Signals | null }
+export interface TestServer {
+  readonly target: Target; readonly port: number;
+  readonly baseUrl: string;   // http://127.0.0.1:<port>
+  readonly wsBase: string;    // ws://127.0.0.1:<port>
+  readonly dataDir: string; readonly env: Readonly<Record<string, string>>;
+  output(): string;           // stdout + stderr so far, interleaved as received
+  readonly exited: Promise<ExitInfo>;
+  stop(signal?: NodeJS.Signals): Promise<ExitInfo>; // default SIGTERM; SIGKILL after 10 s
+}
+export async function startServer(opts?: StartOptions): Promise<TestServer>;
+export async function stopAll(): Promise<void>; // stops every server this process started
+```
+Node is spawned as `process.execPath --import tsx src/index.ts`, cwd `<repo>/apps/server`. Rust is
+spawned as `RUST_SERVER_BIN ?? <repo>/rust-server/target/debug/typst-editor-server`, cwd
+`<repo>/rust-server`. The child env is built from scratch: only `PATH` and `HOME` are inherited,
+then the defaults below, then `opts.env`. Defaults: `PORT`, `DATA_DIR` (the data dir),
+`JWT_SECRET` (= TEST_JWT_SECRET), `TEMPLATES_DIR` (a fresh empty temp dir), `TYPST_BIN` (a fake
+typst that exits 1, from writeFakeTypst), `TYPST_FONT_DIR` (empty temp dir), `WEB_DIST` (empty
+temp dir), `CORS_ORIGIN` and `BASE_URL` = `http://localhost:5173`, `GITHUB_CLIENT_ID` =
+`parity-client-id`, `GITHUB_CLIENT_SECRET` = `parity-client-secret`, `GITHUB_OAUTH_URL` and
+`GITHUB_API_URL` = `http://127.0.0.1:9` (nothing listens; no real GitHub call is ever made),
+`RUST_LOG=info`. Every test file calls `stopAll()` in `afterAll`; data dirs are removed then.
+
+```ts
+// db.ts   (better-sqlite3 on <dataDir>/db.sqlite; busy_timeout 5000; foreign_keys ON)
+export type Db = import("better-sqlite3").Database;
+export function openDb(server: TestServer): Db;
+export function createUser(db: Db, displayName?: string, opts?: { authProvider?: string;
+  githubLogin?: string; githubId?: number; email?: string; passwordHash?: string;
+  lastSeenAt?: string; avatarUrl?: string }): string;              // returns id (nanoid())
+export function createGuest(db: Db, opts?: { lastSeenAt?: string; createdAt?: string }): string;
+export function createProject(server: TestServer, db: Db, ownerId: string,
+  files?: Record<string, string | Buffer>, opts?: { name?: string; isTemplate?: boolean;
+  templateSlug?: string; templateCategory?: string; templateDescription?: string;
+  templateOrder?: number; templateUpdated?: string; mainFile?: string;
+  githubRepoFullName?: string; githubBranch?: string; githubLastSyncSha?: string }): string;
+  // inserts the row, writes each file to <dataDir>/projects/<id>/<path> (mkdir -p)
+export function addCollaborator(db: Db, projectId: string, userId: string,
+  permission: "read" | "write" | "admin"): void;
+export function createShareLink(db: Db, projectId: string, createdBy: string, opts?: {
+  permission?: "read" | "write"; isActive?: boolean; expiresAt?: string | null;
+  maxUses?: number | null; useCount?: number }): string;         // returns token (nanoid(32))
+export function projectDir(server: TestServer, projectId: string): string;
+
+// auth.ts   (jose, HS256; the Node server's token format, so it also checks JWT compatibility)
+export const TEST_JWT_SECRET = "parity-test-secret-7f3c9a1e5b2d4c6a8e0f1a2b3c4d5e6f";
+export async function tokenFor(userId: string, opts?: { expiresIn?: string | number;
+  extra?: Record<string, unknown>; secret?: string }): Promise<string>;
+  // payload { userId, ...extra }, header { alg: "HS256" }, iat now, exp now + expiresIn (default "7d")
+export async function authCookie(userId: string): Promise<string>;   // "token=<jwt>"
+
+// http.ts   (node:http, so any header can be sent: Origin, Host, Sec-Fetch-Site, X-Real-IP)
+export interface Res { status: number; headers: Record<string, string>; setCookies: string[];
+  body: Buffer; text: string; json<T = unknown>(): T }
+export function request(server: TestServer, method: string, path: string, opts?: {
+  headers?: Record<string, string>; cookie?: string; json?: unknown; body?: string | Buffer
+}): Promise<Res>;   // header names lower-cased; `json` sets content-type: application/json
+
+// fake-typst.ts
+export type FakeTypstBehaviour = { kind: "png"; bytes?: number } | { kind: "fail"; stderr?: string }
+  | { kind: "hang" } | { kind: "oversize"; bytes: number };
+export function writeFakeTypst(dir: string, behaviour: FakeTypstBehaviour,
+  opts?: { argvLog?: string }): string;  // writes an executable node script, returns its path.
+  // The behaviour is baked into the file (servers pass the child a restricted env), and the
+  // shebang is `#!<process.execPath>` (no PATH lookup). The output path is the last argv entry.
+  // png: writes a valid PNG (padded to `bytes` if given) there, exit 0. fail: prints `stderr`
+  // (default "error: parity fake failure") to stderr, exit 1. hang: ignores SIGTERM and never
+  // exits. oversize: writes `bytes` bytes (PNG signature then zeros), exit 0.
+  // argvLog: appends one JSON line {"argv": [...], "env": {...}, "cwd": "..."} per run.
+
+// github-mock.ts   (a local HTTP server standing in for github.com and api.github.com)
+export interface GithubMock { url: string; oauthUrl: string; apiUrl: string;
+  requests: { method: string; path: string; headers: Record<string, string>; body: string }[];
+  on(method: string, path: string | RegExp, handler: (req: { method: string; path: string;
+    query: URLSearchParams; headers: Record<string, string>; body: string }) =>
+    { status?: number; json?: unknown; body?: string; headers?: Record<string, string> }): void;
+  close(): Promise<void> }
+export async function startGithubMock(): Promise<GithubMock>;
+  // oauthUrl = url + "/oauth"  → pass as GITHUB_OAUTH_URL; apiUrl = url + "/api" → GITHUB_API_URL
+  // unmatched requests answer 404 {"message":"Not Found"} and are still logged
+```
+Why: one shared harness keeps the per-area test leaves independent and identical in shape; a
+from-scratch child env makes both servers see exactly the same configuration.
+Applies to: every check leaf, every Rust impl leaf (acceptance runs the suite)
+
+## D-004: Test hooks (env vars both servers honour)
+Decision: Behaviour that depends on wall-clock time or on external services is made reachable from
+black-box tests only through these env vars, read once at start-up. Defaults equal today's
+production behaviour, so an unset variable changes nothing.
+| Variable | Default | Meaning |
+|---|---|---|
+| `GITHUB_OAUTH_URL` | `https://github.com` | base of `/login/oauth/authorize` and `/login/oauth/access_token` |
+| `GITHUB_API_URL` | `https://api.github.com` | base of every GitHub REST call (Octokit `baseUrl`) |
+| `WEB_DIST` | `../web/dist` (relative to the cwd) | the built web app served in production |
+| `GUEST_CLEANUP_FIRST_RUN_MS` | `300000` | delay before the first idle-guest cleanup |
+| `GUEST_CLEANUP_INTERVAL_MS` | `86400000` | interval between cleanups |
+| `THUMBNAIL_TIMEOUT_MS` | `20000` | kill a thumbnail render after this long |
+| `YJS_SAVE_DEBOUNCE_MS` | `5000` | websocket save debounce |
+| `YJS_GC_MS` | `60000` | drop an in-memory doc this long after its last socket closed |
+`YJS_SAVE_DEBOUNCE_MS` and `YJS_GC_MS` are added with the WebSocket wave (after the reconnect fix
+lands on `main`), not in K0-02, so `yjs-server.ts` is changed once. More hooks only by a new
+D-entry. A test must never need a hook to pass against production
+defaults except by setting it explicitly.
+Why: the black-box suite cannot use fake timers or module mocks.
+Applies to: the Node hook leaf, every check leaf, every Rust impl leaf
+
+## D-005: Node is the reference; how the checks are proven
+Decision: The Node server on the integration branch is the reference implementation (the oracle).
+1. Every parity test must pass against Node (`pnpm --filter @typst-editor/parity test:node`)
+   before it is frozen. A test that fails against Node is a wrong test, unless the inventory
+   records a Node bug that Rust must not copy (then it is `it.skipIf(TARGET === "node")` with a
+   comment naming the inventory row).
+2. Each parity test file ports one Node test file (same `describe`/`it` names where the behaviour
+   maps) or characterises routes that have no Node test yet (history, github, files-all,
+   download, shared/*), written by reading the Node route code.
+3. A Node test with no black-box form (pure function tests, races needing injected hooks, fake
+   timers on in-memory state) gets a row in `tests/parity/UNIT_ONLY.md`: Node test file and name,
+   why it cannot be black-box, and the Rust unit test that must replace it (module path and test
+   name, written by the Rust impl leaf for that area).
+4. `apps/server/test` stays green throughout (`pnpm --filter @typst-editor/server test`).
+5. Once a check leaf is merged, its files are frozen: only `check` or `fix` leaves scheduled by
+   the planner may change them.
+Why: a differential oracle is the strongest check available; freezing stops workers weakening it.
+Applies to: all leaves
+
+## D-006: Who ports what (overlaps between areas)
+Decision:
+- `apps/server/test/routes-path.test.ts` → K1-07 only. K2-03/K2-06 add only cases it lacks.
+- Auth parts of `templates-routes.test.ts`: K1 owns everything without a template copy (K1-15:
+  same-origin on every /api/auth route incl. `auth/guest`, `register and login: cross-site safety`;
+  K1-16: POST /api/auth/guest). K3-04 owns only what involves `POST /api/templates/:slug/copy`:
+  the copy entries of the cross-site loop and the guest-create quota shared by copy and
+  /api/auth/guest.
+- The full DB schema snapshot (columns, types, defaults, NOT NULL, FKs, named indexes, WAL, fresh
+  and upgraded DBs) → K3-08 only. K1-01 checks only that the 7 tables exist and a seeded user reads
+  back.
+- The WebSocket parts of every Node test file (incl. templates-routes' authorizeWsConnection
+  cases and guest-limits' WS caps) → the WebSocket wave.
+Why: one owner per assertion; two snapshots of the same thing drift apart.
+Applies to: K1-01, K1-07, K1-15, K1-16, K2-03, K2-06, K3-04, K3-08
+
+## D-007: Harness additions (leaf K0-03) and what checks may use
+Decision:
+1. `tests/parity/src/http.ts` adds
+   `export function cookies(res: Res): Map<string, { value: string; attrs: Record<string, string | true> }>`:
+   from `res.setCookies`, split each line on `;`; the first part is `name=value`, split at the first
+   `=`, both trimmed; each further non-empty trimmed part `k=v` sets `attrs[k.toLowerCase()] =
+   v.trim()`, a bare `k` sets `attrs[k.toLowerCase()] = true`; a later line with the same name
+   replaces an earlier one. Check leaves use this export instead of a local copy.
+2. `request()`: if `opts.headers` has `content-length` (any case), send it unchanged and add none.
+3. GitHub mock paths: `on()` patterns and `requests[].path` see the raw request path as received,
+   with the `/api` or `/oauth` prefix and percent-encoding kept (`heads%2Fmain`), query excluded
+   (handlers get it as `query`).
+4. Fake Typst log line (supersedes the argvLog line format of D-003): appended synchronously
+   BEFORE the behaviour acts (so a hang is logged), one JSON object per run:
+   `{"pid": number, "cwd": string, "args": string[] (process.argv.slice(2)), "env": {TYPST_PACKAGE_PATH,
+   TYPST_PACKAGE_CACHE_PATH, HTTPS_PROXY, HTTP_PROXY, ALL_PROXY, NO_PROXY, https_proxy, http_proxy,
+   all_proxy, no_proxy: string | null}, "packagePathEntries": string[] | null}` (readdir of
+   TYPST_PACKAGE_PATH if it exists, else null).
+5. Check files may: import `jose` directly (crafted tokens: backdated, expired, HS512, alg none,
+   connect tokens); run raw SQL through the `Db` handle (seeding rows the helpers lack, assertions,
+   aging timestamps); create SQLite triggers (`RAISE(ABORT, ...)`) to inject a DB failure, dropping
+   them afterwards. Both servers must survive a schema change made by another connection.
+6. Rate-limit and guest-create buckets are per process and cannot be reset: every check file uses
+   one server per bucket-sensitive group, a fresh `x-real-ip` (from a per-file counter) for every
+   bucket-charging request, and fresh emails.
+Why: shared helpers keep strictness identical across files; the subplanners needed these.
+Applies to: K0-03 and every check leaf
+
+## D-008: THUMBNAIL_DEBOUNCE_MS (addition to D-004)
+Decision: `THUMBNAIL_DEBOUNCE_MS` (default `30000`): the delay `notifyProjectChanged` /
+`scheduleThumbnail` uses for edit-triggered re-renders; a new change for the same template restarts
+it. Start-up renders and "made visible" renders keep delay 0. Node gets it in leaf K0-04
+(`apps/server/src/lib/thumbnails.ts`, via `envInt`, read at call time); Rust reads it in Config.
+Why: otherwise every re-render test waits over 30 s.
+Applies to: K0-04, K3-11, the Rust thumbnails leaf
+
+## D-009: What parity pins, and what it leaves free
+Decision:
+- **Pinned exactly:** status codes and JSON bodies (incl. validation message texts such as the zod
+  wording of share-link errors), Set-Cookie attribute sets (session `{Max-Age 604800 | 2592000 for
+  guests, Path=/, HttpOnly, SameSite=Lax}` + `Secure` in production; `oauth_state`/
+  `connect_github` Max-Age 600 with the same flags; `claimed` Max-Age 120, Path=/, SameSite=Lax, not
+  HttpOnly; a cleared cookie is exactly `name=; Max-Age=0; Path=/` with no Expires), the JWT format
+  (HS256; session payload `{userId, githubLogin?, iat, exp}`, exp − iat = 604800 users / 2592000
+  guests; connect payload `{userId, state, purpose: "connect-github", iat, exp}`, 600 s), bcrypt
+  (verify `$2a$`/`$2b$` of any cost; new hashes as Node writes them), id formats (nanoid 21; share
+  tokens 43-char base64url of 32 random bytes), timestamp formats (SQLite `datetime('now')` defaults
+  `YYYY-MM-DD HH:MM:SS`; ISO `…T…sssZ` where Node writes `new Date().toISOString()`), stored unified
+  diffs in jsdiff 8 `createPatch(path, old, new, "", "", { context: 3 })` format (headers, always-counted
+  hunk headers, `\ No newline at end of file`), the manual-pull history oddity (a full import records
+  every blob as `create`).
+- **Free:** log wording, format and levels (checks assert only that a request path does or does not
+  appear in `output()`); the body of a 500 (status only); list order where Node has no ORDER BY
+  (checks sort); outgoing GitHub calls beyond what GitHub needs (auth scheme `token`/`Bearer`,
+  non-empty User-Agent, `recursive` on tree reads, `sort=updated&per_page=50` on the repo list,
+  base64 blobs, `"sha": null` for deletions); when history rows are written, as long as they are
+  committed within 2 s of the response.
+- **Node bugs Rust does not copy** (tests are `it.skipIf(TARGET === "node")`, inventory rows):
+  K2-BUG-1 malformed percent-encoding on owner file/download/history routes → Rust 400
+  `{"error":"Invalid path"}`; K2-BUG-2 DELETE of a folder → Rust removes it recursively, 200
+  `{"ok":true}`; K3-BUG-1 the production SPA fallback answers unknown `/api/*`, `/api` and `/ws/*`
+  (no upgrade) with index.html → Rust 404 for `/api*`, a 4xx for `/ws/*`. Malformed JSON bodies
+  (Node 500) are not pinned; Rust answers 400.
+- Rust parses JSON request bodies whatever their Content-Type, as Node's `c.req.json()` does.
+- cwd-relative defaults (`TYPST_FONT_DIR` `../web/public/fonts/typst`, `TEMPLATES_DIR`, `WEB_DIST`)
+  resolve against the process cwd exactly as Node's `path.resolve(process.cwd(), …)`.
+Why: drop-in on the same database and browser sessions in both directions, without copying bugs.
+Applies to: every check leaf and every Rust impl leaf
+
+## D-010: Hook values used by checks
+Decision: checks set D-004/D-008 hooks only to integers in [1, 2147483647]. Behaviour for 0 or
+larger values is unspecified (Node's timers treat them specially) and is never asserted.
+Why: wave-0 cold-read review; keeps the two servers comparable.
+Applies to: every check leaf
+
+
+# Rust implementation decisions (from the R subplanner's draft, adopted by the root planner)
+
+## D-011: Which crate versions does the Rust server move to? (P-crate-versions)
+Decision: Cargo.toml: axum 0.8.9 (features ws, macros); tower 0.5.3; tower-http 0.6.11 (feature fs; 0.7.1 is current, but 0.6 is the line axum 0.8.9 is built and tested against); tokio 1.54 (rt-multi-thread, macros, net, fs, process, signal, time, sync, io-util); yrs 0.28.2; rusqlite 0.44.0 (bundled) with no pool, per D-017 (if a pool is chosen instead the pair is rusqlite 0.43.0 + r2d2_sqlite 0.38.0 + r2d2 0.8.10: r2d2_sqlite 0.38 requires rusqlite ^0.43); jsonwebtoken 12.0.0 (default-features = false, features = ["rust_crypto"]: HS256 only, no aws-lc, no PEM); bcrypt 0.19.3; rand 0.9.5 (nanoid 0.5 depends on rand ^0.9; 0.10.5 is current but would compile a second rand); nanoid 0.5.0; thiserror 2.0.21; reqwest 0.12.28 (default-features = false, features = ["json", "rustls-tls"]); serde 1; serde_json 1.0.157 (feature preserve_order); base64 0.23.1 (same as jsonwebtoken 12); sha1 0.11 (git blob SHAs, later the v2 diskHash); chrono 0.4.46 (default-features = false, features clock, std); percent-encoding 2.3.2; http-body-util 0.1.5; futures-util 0.3.34; regex 1.13; indexmap 2.15; tracing 0.1 + tracing-subscriber 0.3.24 (fmt, env-filter). Dev: tempfile 3.27. Removed: axum-extra, argon2, dotenvy, r2d2, r2d2_sqlite, tower 0.4. rust-version = "1.88" (jsonwebtoken 12 and bcrypt 0.19 use edition 2024); keep edition 2021. Cargo.lock committed; Docker and CI build with --locked.
+Why: Checked with cargo search / the crates.io index on 2026-12-16. The brief asks to upgrade while nothing depends on the old APIs. reqwest 0.13.5 is current, but its rustls feature pulls aws-lc-rs (a C/CMake build in the Docker builder) and rustls-platform-verifier (needs the system CA store in the runtime image); 0.12.28's rustls-tls uses ring and bundled webpki roots, so the image needs neither OpenSSL nor a CA package. The same reasoning picks jsonwebtoken's rust_crypto provider. rand 0.9 avoids two rand versions.
+Applies to: Rust impl leaves R-01..R-19
+
+## D-012: How is the crate split so Rust unit tests can live next to the code? (P-lib-bin)
+Decision: Library crate typst_editor_server (src/lib.rs) exposing pub fn build_app(state: AppState) -> axum::Router and pub async fn run(config: Config); Config::from_env() and Config::from_lookup(impl Fn(&str) -> Option<String>) in src/config.rs. src/main.rs stays under 60 lines: --healthcheck, tracing init, Config::from_env (print 'Error: <msg>' and exit 1 on failure), runtime, run(). Binary name stays typst-editor-server (what .swarm/cargo.sh copies and the harness runs).
+Why: Unit tests (#[cfg(test)] next to each module) replace the UNIT_ONLY Node tests (D-005.3) and can build an AppState or a Router without a process. from_lookup tests every config rule without touching the process environment.
+Applies to: Rust impl leaves R-01..R-19
+
+## D-013: What module layout keeps files under ~600 lines and gives each leaf exclusive files? (P-module-layout)
+Decision: src/: main.rs, lib.rs, config.rs, state.rs, error.rs, time.rs, storage.rs, guests.rs, claim.rs, cleanup.rs, html_meta.rs, serving.rs; http/{mod,logging,cors,json,cookies}.rs; db/{mod,schema,models,users}.rs; security/{mod,paths,rate_limit,same_origin,body_limit,content_disposition}.rs; auth/{mod,jwt,password,session,last_seen}.rs; history/{mod,diff}.rs; templates/{mod,seed}.rs; thumbnails/{mod,render}.rs; github/{mod,sync}.rs; ws/mod.rs; routes/{mod,health,auth,oauth,guest,projects,project_read,history,share,github,templates}.rs (one per Node route group; routes/auth.ts is split into auth.rs, oauth.rs and guest.rs; history routes get their own file). Every routes::<x>::router() declares FULL paths (e.g. /api/projects/{project_id}/shares) and routes::router() merges them; no Router::nest, so handlers see the same path Node's c.req.path does. R-01 creates every file (stubs) so later leaves own disjoint files.
+Why: Mirrors apps/server/src (routes/, lib/, middleware/ -> security/ + auth/), keeps the biggest Node files (github.ts 864, projects.ts 748, auth.ts 534 lines) split below 600 lines in Rust, and gives the swarm checker disjoint owns sets.
+Applies to: Rust impl leaves R-01..R-19
+
+## D-014: How do leaves that run earlier call code that later leaves write (claim, history, thumbnails, template hand-over, cleanup, WebSocket flush)? (P-module-contracts)
+Decision: R-01 writes stubs with these exact signatures; the owning leaf replaces the body only. history/mod.rs: enum EditSource {Edit, GithubPull, FileCreate, FileDelete} (as_str edit|github_pull|file_create|file_delete); enum DiffType {Create, Modify, Delete}; struct FileChange {path: String, diff_type: DiffType, old_content: Option<String>, new_content: Option<String>}; struct RecordEdit {project_id: String, user_id: Option<String>, source: EditSource, files: Vec<FileChange>, summary: Option<String>}; pub async fn record_edit(db: &Db, edit: RecordEdit) -> Result<(), AppError> (stub Ok). thumbnails/mod.rs: #[derive(Clone)] pub struct Thumbnails with new(config: Arc<Config>, db: Db, shutdown: Shutdown), async fn start(&self), fn notify_project_changed(&self, project_id: &str), fn register_template_project(&self, project_id: &str, slug: &str), fn unregister_template_project(&self, project_id: &str), fn schedule(&self, slug: &str, delay: Duration), fn thumbnail_file(&self, slug: &str) -> Result<PathBuf, AppError> (stub: no-ops; thumbnail_file returns <DATA_DIR>/thumbnails/<slug>.png). claim.rs: pub struct Claimed {pub moved: usize, pub set_cookie: Option<HeaderValue>}; pub async fn claim_from_request(state: &AppState, headers: &HeaderMap, user_id: &str) -> Claimed (stub 0/None). templates/mod.rs: pub async fn hand_over_templates_if_owner(state: &AppState, user_id: &str, github_login: &str) (stub no-op); templates/seed.rs: pub struct SeedReport {created, skipped, invalid: Vec<String>}; pub async fn seed_templates(state: &AppState) -> Result<SeedReport, AppError> (stub empty), re-exported from templates. cleanup.rs: pub fn start_cleanup_job(state: AppState) (stub no-op). ws/mod.rs: #[derive(Clone)] pub struct Collab with new(), async fn flush_all(&self); pub fn router() -> Router<AppState> (empty). serving.rs: pub fn apply(router: Router<AppState>, state: &AppState) -> Router<AppState>. security/body_limit.rs: pub async fn limit_api_bodies(req: Request, next: Next) -> Response; http/logging.rs: pub async fn log_requests(req: Request, next: Next) -> Response; http/cors.rs: pub async fn cors(State(state): State<AppState>, req: Request, next: Next) -> Response (stubs pass through). FixedWindowStore::new(), LastSeenThrottle::new(), Storage::new(data_dir: &Path) exist from R-01.
+Why: Node wires these as direct calls (routes/projects.ts:394 notifyProjectChanged, :398 recordEdit, routes/auth.ts:139 claimFromRequest, :401 handOverTemplatesIfOwner); fixed signatures let the auth, projects and GitHub leaves finish and pass their areas before the callee leaves land.
+Applies to: Rust impl leaves R-01..R-19
+
+## D-015: How are Node's per-route middleware chains (same-origin, rate limit, auth, forbidGuest, project access) expressed in axum? (P-middleware-style)
+Decision: As explicit calls at the top of each handler, in Node's order: security::same_origin::check_same_origin(&headers, &cfg)?; security::rate_limit::login_limit(..)?; let s = auth::session::require_auth(&state, &headers).await?; auth::session::forbid_guest(&s)?; auth::session::require_project_access(&state, &s, &id, Permission::Read).await?. Only the global layers (request log, CORS, /api body limit) are tower layers. Handlers take HeaderMap, ConnectInfo<SocketAddr>, OriginalUri, Path and the body extractor (JsonBody/RawBody) last.
+Why: The order is observable (a cross-site request must not be charged to the rate limit; set-password is charged before auth; login's email key comes from the body before the handler parses it), and explicit calls make it reviewable line by line against the Node route. axum layer and extractor ordering is easy to get subtly wrong.
+Applies to: Rust impl leaves R-01..R-19
+
+## D-016: What is the shared application state? (P-shared-state)
+Decision: #[derive(Clone)] pub struct AppState { config: Arc<Config>, db: Db, storage: Storage, http: reqwest::Client (user agent typst-editor, 30 s timeout), rate_limits: Arc<FixedWindowStore>, last_seen: Arc<LastSeenThrottle>, thumbnails: Thumbnails, collab: ws::Collab, shutdown: Shutdown } with AppState::new(config) -> Result<AppState, AppError> (opens and migrates the DB). Shutdown wraps tokio::sync::watch (trigger, is_triggered, async wait). All per-process state Node keeps in module globals (rate-limit store, last-seen map, thumbnail registry and timers, Yjs docs and presence) lives here, not in statics.
+Why: One cheap-to-clone handle for handlers and background tasks; no global statics means unit tests can build independent states.
+Applies to: Rust impl leaves R-01..R-19
+
+## D-017: How does async code reach SQLite: a pool + spawn_blocking, or a single Mutex<Connection>? (P-db-access)
+Decision: A single rusqlite::Connection behind std::sync::Mutex: #[derive(Clone)] pub struct Db(Arc<Mutex<Connection>>) with pub async fn call<R: Send + 'static>(&self, f: impl FnOnce(&mut Connection) -> Result<R, AppError> + Send + 'static) -> Result<R, AppError> running f in tokio::task::spawn_blocking, and call_blocking for code already on a blocking thread. A poisoned mutex is recovered (into_inner). PRAGMAs on open: journal_mode = WAL, foreign_keys = ON, busy_timeout = 5000. Read-modify-write sequences (claim, cleanup re-check + delete, template create/copy, share join) use transaction_with_behavior(Immediate) inside one call. Never hold the DB across network I/O (the closure is synchronous, so the compiler enforces it); GitHub imports write per file.
+Why: Node uses exactly one synchronous better-sqlite3 connection (db/index.ts:13), so every statement is serialised; a pool would run statements in parallel, which Node never does (a read could land inside another request's write transaction), and reintroduces the per-connection PRAGMA bug the current Rust pool has (foreign_keys off on 9 of 10 connections). SQLite allows one writer anyway; this app's load (one VPS) gains nothing from parallel readers. busy_timeout covers the parity harness writing the same file through better-sqlite3. It also drops r2d2 and the rusqlite 0.43 pin.
+Applies to: Rust impl leaves R-01..R-19
+
+## D-018: What is the error type, and what do error bodies look like? (P-error-type)
+Decision: thiserror 2: pub enum AppError { Json { status: StatusCode, body: serde_json::Value, headers: HeaderMap }, Internal(String) }, constructors json(status, msg) -> {"error": msg}, json_code(status, msg, code) -> {"error": msg, "code": code}, invalid_path() -> 400 {"error":"Invalid path"}, body_too_large() -> 413 {"error":"Request body too large"}, internal(impl Display), and with_header(name, value) (Retry-After, Set-Cookie on refusals). Internal is logged at ERROR with its message and answers 500 text/plain 'Internal Server Error' (Node app.onError, app.ts:54-71); internal text never reaches the client. From<rusqlite::Error>, From<std::io::Error> -> Internal.
+Why: Every Node error body is {"error": "..."} (sometimes with code or extra fields such as localSha/remoteSha), and unexpected errors are a plain-text 500. The current Rust error leaks SQL error text in JSON 500s.
+Applies to: Rust impl leaves R-01..R-19
+
+## D-019: How are JSON request bodies parsed? (P-json-body)
+Decision: Extractor JsonBody(serde_json::Value): reads the body whatever the Content-Type (as Hono's c.req.json(), D-009); empty or malformed → 400 {"error":"Malformed JSON body"} (Node answers 500; D-009 leaves it unpinned and says Rust answers 400); a length-limit overflow → 413. RawBody(Bytes) for routes that read text (share create). Field access through JS-semantics helpers in http/json.rs: field() (JSON null body → 500 like a TypeError; non-object → undefined), opt_str() (non-string where Node calls a string method → 500), truthy(), js_trim() (Unicode White_Space + U+FEFF), js_len() (UTF-16 units). No typed serde structs for request bodies.
+Why: axum's Json<T> answers 415 without application/json and 400/422 plain text on wrong types, none of which Node does; Node's outcomes come from JS truthiness and optional chaining, which these helpers reproduce. 500 bodies are free (D-009), so only the status of the TypeError cases matters.
+Applies to: Rust impl leaves R-01..R-19
+
+## D-020: Which framework-level HTTP behaviours must the Rust server copy from Hono? (P-http-compat)
+Decision: (1) Unknown route and wrong method -> 404, Content-Type text/plain; charset=UTF-8, body '404 Not Found' (Router::fallback + method_not_allowed_fallback). (2) Redirects 302 (http::redirect_302), never axum's 307. (3) Cookies serialised like hono: name=<encodeURIComponent(value)>; Max-Age=n; Path=/; HttpOnly; Secure; SameSite=Lax, deletion name=; Max-Age=0; Path=/, one Set-Cookie header per cookie. (4) CORS as a hand-written middleware matching hono cors({origin, credentials:true}) exactly (inventory section 7), not tower-http's CorsLayer. (5) DefaultBodyLimit disabled; our own 10 MiB /api limit applies. (6) Empty wildcard tails (/files/) get their own route so they answer 400 'File path required' like Hono.
+Why: Each is a visible difference the parity suite can hit (status codes, headers, cookie attributes); tower-http's CorsLayer cannot express hono's always-on Allow-Credentials and panics on the current configuration.
+Applies to: Rust impl leaves R-01..R-19
+
+## D-021: What does the request log look like? (P-request-log)
+Decision: Same lines as hono logger(): '<-- GET /path' when a request arrives and '--> GET /path 200 3ms' when it completes (elapsed 'Nms' under 1 s, else rounded 'Ns'), path WITHOUT the query string, nothing for exactly /api/health (WebSocket upgrades are logged like any GET). Emitted with tracing::info!(target: "http"); tracing-subscriber fmt without timestamps or ANSI colours (Docker/journald add the time), filter from RUST_LOG, default 'info'. Other log lines keep Node's texts (e.g. 'Server running at http://localhost:<port>', 'Templates: N created, ...', 'Thumbnails: ...', 'Cleanup: ...').
+Why: Method and path are required; health checks every 30 s are excluded as in Node (app.ts:19-23). Node logs query strings, which puts ?token=<JWT>, ?shareToken= and OAuth ?code= in its log; Rust deliberately does not (D-031).
+Applies to: Rust impl leaves R-01..R-19
+
+## D-022: What does Config hold, and how are the D-004 hooks read? (P-config)
+Decision: Config { port: u16 (PORT, 3000), is_production (NODE_ENV == "production"), jwt_secret (lib/jwt.ts:12-31 rules and messages; refuse to start in production), data_dir (D-023), base_url and cors_origin (default http://localhost:5173), github_client_id/secret (default ""), github_oauth_url (https://github.com) and github_api_url (https://api.github.com) with trailing '/' trimmed, web_dist ("../web/dist"), templates_dir ("../../templates"), typst_font_dir ("../web/public/fonts/typst") all resolved against the cwd at start with std::path::absolute like Node's path.resolve, template_owner_github_login (empty -> None), typst_bin ("typst"), and Durations guest_cleanup_first_run (300000 ms), guest_cleanup_interval (86400000), thumbnail_timeout (20000), thumbnail_debounce (30000, D-008), yjs_save_debounce (5000), yjs_gc (60000) }. Hooks parse exactly as K0-02's apps/server/src/lib/env.ts: envInt = the trimmed value if it is all ASCII digits, else the default (never a start-up error); envUrl = the value with trailing slashes removed, unset or empty → the default. THUMBNAIL_DEBOUNCE_MS per D-008. Read once at start; nothing else reads the environment. No .env loading.
+Why: D-004 requires both servers to honour the hooks with production defaults. A from-scratch child env in the harness (D-003) only works if the server never reads a .env file (the current Rust code does, via dotenvy).
+Applies to: Rust impl leaves R-01..R-19
+
+## D-023: What are DATA_DIR's (and the other paths') defaults in Rust? (P-data-dir)
+Decision: DATA_DIR unset -> <cwd>/data. The Rust image sets WORKDIR /app/apps/server and ENV DATA_DIR=/app/apps/server/data explicitly, so the live volume mount (docker-compose.yml:8) is used unchanged. Inside DATA_DIR the layout is Node's: db.sqlite, projects/<id>/, thumbnails/. The other cwd-relative defaults keep Node's literal strings.
+Why: Node's default is anchored to its source file (apps/server/data); a Rust binary has no source tree, and baking a build path in would point at the builder's filesystem. With the image's WORKDIR the cwd-relative default equals Node's Docker default exactly; in dev the harness always sets DATA_DIR, and D-001 forbids touching apps/server/data anyway, so a different dev default is safer, not worse. The inventory row stays 'different (dev only)' and documents it.
+Applies to: Rust impl leaves R-01..R-19
+
+## D-024: How exactly does Rust stay token-compatible with jose? (P-jwt)
+Decision: jsonwebtoken with Header { alg: HS256, typ: None } (the header serialises to {"alg":"HS256"} like jose), claims serialised in jose's order (userId, githubLogin if Some, iat, exp; connect token: userId, state, purpose, iat, exp). Validation::new(HS256) with leeway 0, required_spec_claims empty, validate_exp true, validate_nbf true, no audience; after decoding into serde_json::Map: reject if the key 'purpose' exists (even null) for sessions; userId must be a non-empty string. Lifetimes 7 d / 30 d (guest) / 10 min (connect).
+Why: Existing cookies must keep working after cut-over and before it (both servers can verify each other's tokens during the parallel run); jose rejects connect tokens as sessions (lib/jwt.ts:64), which the current Rust code does not, and jose has no clock leeway.
+Applies to: Rust impl leaves R-01..R-19
+
+## D-025: How does Rust shut down? (P-graceful-shutdown)
+Decision: On SIGTERM or SIGINT: Shutdown::trigger (background jobs stop, thumbnail renders are killed via kill_on_drop, open WebSockets are closed with 1001 once the WS milestone exists), axum's with_graceful_shutdown stops accepting and waits for in-flight requests up to 5 s, then collab.flush_all() writes every dirty doc (the same persist path as a timed save, 2 s cap), then exit 0. Hard cap 8 s from the signal (the harness SIGKILLs at 10 s, D-003). A second signal exits at once.
+Why: Node has no shutdown handling: SIGTERM loses up to 5 s of Yjs edits, and as PID 1 in Docker it ignores SIGTERM until Docker's SIGKILL. The brief requires Rust to shut down cleanly; this is a Rust-only improvement, so parity tests must not compare exit codes or signals between targets.
+Applies to: Rust impl leaves R-01..R-19
+
+## D-026: How do thumbnails run the Typst CLI? (P-thumbnail-process)
+Decision: tokio::process::Command::new(&config.typst_bin) with Node's argv (lib/thumbnails.ts:159-176), current_dir = project dir, stdin null, stdout/stderr piped, env = the server's environment plus TYPST_PACKAGE_PATH and TYPST_PACKAGE_CACHE_PATH = <DATA_DIR>/thumbnails/.typst-packages (removed and recreated before each render), HTTPS_PROXY/HTTP_PROXY/ALL_PROXY and lower-case variants = http://127.0.0.1:9, NO_PROXY/no_proxy = "", kill_on_drop(true). Read both pipes concurrently, each capped at 1 MiB (over the cap: start_kill(), failure, like execFile's maxBuffer). tokio::time::timeout(config.thumbnail_timeout): on expiry start_kill() (SIGKILL), wait, reason 'timed out after N s'. Spawn NotFound -> 'Typst CLI not found' warning once per process. One render at a time (a single worker task on an mpsc queue); per-slug debounce with a generation counter.
+Why: Matches execFile's timeout + killSignal SIGKILL + maxBuffer (lib/thumbnails.ts:95-118) without a shell; kill_on_drop guarantees no orphaned typst process when the server stops or a task is cancelled.
+Applies to: Rust impl leaves R-01..R-19
+
+## D-027: How are percent-encoded file paths in URLs decoded? (P-path-decoding)
+Decision: Handlers take the raw path (OriginalUri), strip the route prefix themselves, and decode the tail once with a strict decoder: '%' must be followed by two hex digits, the decoded bytes must be valid UTF-8, '+' stays '+'; any violation -> 400 {"error":"Invalid path"}. Then security::paths validation. Path segments that are ids (project id, token, slug, share id, group id) use axum's Path extraction.
+Why: Hono decodes the path (decodeURI, %25 preserved) and the route then applies decodeURIComponent: the net effect is one strict decode. axum's own wildcard decoding rejects invalid UTF-8 with its own text and differs on malformed sequences; routes-path tests pin 400 {"error":"Invalid path"} for malformed input on /api/shared/... .
+Applies to: Rust impl leaves R-01..R-19
+
+## D-028: How are history diffs made identical to Node's? (P-unified-diff)
+Decision: Port jsdiff 8.0.3 (node_modules/.pnpm/diff@8.0.3/.../libesm: diff/base.js, diff/line.js, patch/create.js; ~550 lines of JS) into history/diff.rs rather than using the similar crate, and prove it with known-answer vectors generated from the real package (rust-server/tests/fixtures/jsdiff-vectors.json + its generator script): byte-for-byte equal unified_diff text.
+Why: unified_diff is stored in edit_history_files and shown by the web client; old rows (Node) and new rows (Rust) live side by side. A different Myers implementation produces different but valid hunks on ambiguous inputs (repeated lines) and different headers ('Index:', '====', '--- name\t'); a direct port plus vectors removes that risk.
+Applies to: Rust impl leaves R-01..R-19
+
+## D-029: How does the GitHub client mirror Octokit? (P-github-client)
+Decision: One GithubClient over reqwest with base GITHUB_API_URL; the same method, path and query per call as Octokit (git/ref/{ref} with the ref percent-encoded: heads%2Fmain; recursive=true or 1 as each call passes it); headers authorization: token <t>, accept: application/vnd.github.v3+json, user-agent typst-editor, x-github-api-version 2022-11-28; every non-2xx is an error whose message follows @octokit/request toErrorMessage; no retries and no throttling. Parity tests must not make the GitHub mock answer 5xx or 429 (Octokit's retry plugin retries 5xx three times with 1/4/9 s waits; doNotRetry 400, 401, 403, 404, 410, 422, 451). D-007.3: the mock sees raw paths with percent-encoding kept, so the encoding is observable; D-009 leaves the auth scheme, User-Agent, recursive value, repo-list query, base64 and sha:null free.
+Why: The current Rust client never checks HTTP status (a GitHub 404 JSON is treated as success) and builds different URLs. Retrying would only matter against the real GitHub; copying it is not worth the timing nondeterminism in tests.
+Applies to: Rust impl leaves R-01..R-19
+
+## D-030: How strictly does share-link validation copy zod? (P-share-validation)
+Decision: Same accept/reject set and the same messages as the zod 3.25.76 schema (routes/share.ts:16-27), since D-009 pins the message texts. Body: raw text, blank → {}, JSON error → 'Malformed JSON body'. Issues are checked in zod's order: non-object body ('Expected object, received array|null|string|number|boolean'); then permission, expiresAt, maxUses in that order; then unknown keys ('Unrecognized key(s) in object: ' + keys as 'k1', 'k2'); the first issue wins. permission: absent → read; string not read/write → "Invalid enum value. Expected 'read' | 'write', received '<v>'"; other types incl. null → "Expected 'read' | 'write', received <type>". expiresAt: null/absent ok; non-string → 'Expected string, received <type>'; failing zod's datetime-with-offset regex → 'must be an ISO 8601 date-time'; not in the future → 'must be in the future'; stored as toISOString(). maxUses: null/absent ok; non-number → 'Expected number, received <type>'; fractional → 'Expected integer, received float'; ≤ 0 → 'Number must be greater than 0'. Text: 'Invalid share link: <field>: <message>', or 'Invalid share link: <message>' for body-level issues. Type names as zod's getParsedType (string, number, boolean, null, array, object).
+Why: D-009 pins validation message texts, and the K2-07 check pins these exact strings (from Node test/share-links.test.ts plus characterisation).
+Applies to: Rust impl leaves R-01..R-19
+
+## D-031: Which Node behaviours does Rust not copy, beyond those D-009 already lists? (P-node-bugs-not-copied)
+Decision: D-009 settles K2-BUG-1 (malformed percent-encoding on owner file/download/history routes → Rust 400 {"error":"Invalid path"}), K2-BUG-2 (DELETE of a folder → Rust removes it recursively, 200 {"ok":true}), K3-BUG-1 (production SPA fallback on /api*, /ws/* → Rust 404 for /api*, a 4xx for /ws/*) and malformed JSON (Rust 400). Proposed in addition, neither pinned by parity: (a) the request log omits query strings (Node logs ?token=<JWT>, ?shareToken= and OAuth ?code=; log wording is free under D-009); (b) POST /api/projects validates mainFile before inserting the row (both answer 400 "Invalid path"; Node leaves an orphan project row). Everything else Node does, Rust copies, including 500s for wrong-typed fields, a duplicate POST /files path answering 500 after the write, and Octokit-thrown errors as 500.
+Why: (a) keeps credentials out of the logs at no parity cost; (b) avoids orphan rows with an identical response. Copying the rest keeps the drop-in promise.
+Applies to: Rust impl leaves R-01..R-19
+
+## D-032: What does each Rust leaf's acceptance run? (P-acceptance-areas)
+Decision: Each leaf runs cargo build + cargo test + the parity files whose routes all exist once it lands: whole areas when complete, else named files (file names from the check drafts .swarm/drafts/K1-K3.json; re-sync when the check plan is final). Areas complete at: security R-10 (needs auth routes R-06, project files R-08, /shared R-10); auth R-09 (same-origin covers POST /api/auth/guest); guests R-13 (guest-limits covers 15 forbidden routes incl. share and GitHub); projects R-13 (access.test.ts covers share, history and GitHub routes); share R-10; history R-11; github R-13; templates R-16 (toggle.test.ts needs thumbnails); thumbnails R-16 (refresh.test.ts covers the GitHub-pull trigger); serving R-17; ws R-19. test/harness/ and security/smoke.test.ts run from R-01/R-02 on as regression.
+Why: The caller's template is per area, but several areas exercise routes owned by several leaves (D-006 put cross-route checks in one file each); running an area before its routes exist would fail acceptance for reasons outside the leaf.
+Applies to: Rust impl leaves R-01..R-19
+
+## D-033: What does the Rust Docker image look like? (P-docker-image)
+Decision: rust-server/Dockerfile built from the repo root (docker build -f rust-server/Dockerfile .) with rust-server/Dockerfile.dockerignore: stage 1 web build (as Dockerfile:8-20), stage 2 cargo build --locked --release in rust:1.99-slim-bookworm pinned by digest, stage 3 the Typst CLI stage copied from Dockerfile:41-59 (same ARGs and digests, so CI's grep keeps working), final debian:bookworm-slim (setpriv is in util-linux, which slim has) with user app uid/gid 1000, binary /usr/local/bin/typst-editor-server, /app/apps/web/dist, /app/templates, WORKDIR /app/apps/server, ENV NODE_ENV=production PORT=3000 DATA_DIR=/app/apps/server/data TYPST_FONT_DIR=/app/apps/web/dist/fonts/typst TEMPLATES_DIR=/app/templates WEB_DIST=/app/apps/web/dist, the data dir owned by 1000, entrypoint = docker-entrypoint.sh with uid/gid 1000 instead of the name node, HEALTHCHECK with the same timings running 'typst-editor-server --healthcheck' (a 2 s std::net::TcpStream GET of 127.0.0.1:$PORT/api/health; exit 0 iff 200). No curl, no Node, no OpenSSL.
+Why: Same volume path, same uid, same entrypoint semantics as the Node image, so step 2 of the cut-over (second container on a copy of the volume) needs no data change; a built-in probe replaces node -e fetch.
+Applies to: Rust impl leaves R-01..R-19
+
+## D-034: When and how is the WebSocket ported? (P-ws-later)
+Decision: One placeholder leaf (R-19) until the WebSocket milestone; then the root planner re-plans it from the protocol on main at that time (reconnect fix PR #4 at least; Phase C binary updates if merged). Fixed now: yrs Docs use OffsetKind::Utf16 (Options { offset_kind: OffsetKind::Utf16, .. }); doc key projectId:filePath; deny-by-default as close 1008 after the upgrade, never an HTTP error; max message 8 MiB via WebSocketUpgrade::max_message_size plus an explicit Close(1009) when the read fails with a capacity error (tungstenite does not send it); only io::ErrorKind::NotFound means 'missing' on open (Node 22 ENOTDIR note); saves keep Node's fixed-delay semantics (YJS_SAVE_DEBOUNCE_MS from the first change, not restarted).
+Why: The protocol is in flux (inventory section 5); porting this branch's protocol now would be thrown away. The fixed points are protocol-independent and easy to get wrong.
+Applies to: Rust impl leaves R-01..R-19
+
+## D-035: Which 500 bodies are pinned (clarifies D-009)
+Decision: D-009's "the body of a 500 is free" covers only unhandled errors (Node's app.onError
+text `Internal Server Error`). A 500 whose JSON body the route itself builds (e.g. push's
+`{"error": "Push failed: <message>"}`) is pinned like any other JSON body. GitHub error messages
+follow `@octokit/request`: `<message> - <documentation_url>` when the API body has a
+documentation_url, else `<message>` (D-029). The fake GitHub sends a documentation_url on every
+error, as real GitHub does.
+Why: check review of K2-11..K2-15; the UI shows these messages.
+Applies to: K2 fix leaf, R-13 (GitHub routes)
+
+## D-036: Outgoing GitHub calls: what is required (corrects D-009's wording)
+Decision: D-009's "free" list wrongly named things the K2 checks deliberately REQUIRE. Required in
+every outgoing GitHub call: an Authorization of `token <t>` or `Bearer <t>` (case-insensitive),
+a non-empty User-Agent. Required per call: the `recursive` query parameter on tree reads;
+`sort=updated` and `per_page=50` on the repo list; `"encoding": "base64"` on created blobs; a new
+tree built with `base_tree` plus a `"sha": null` entry per deleted path. Free: the Accept header,
+`recursive`'s value, call order, concurrency, `%2F`-encoding of the ref.
+Supersedes: the outgoing-GitHub clause of D-009.
+Why: wave review; the K2 subplanner's proposal said "require", and real GitHub semantics need them.
+Applies to: K2-11..K2-15 and their fix leaf, R-12, R-13
+
+## D-037: Rust debug builds optimise dependencies
+Decision: `rust-server/Cargo.toml` gets `[profile.dev.package."*"] opt-level = 2` (the crate
+itself stays unoptimised for fast rebuilds). The parity harness runs the debug binary; without
+this, bcrypt cost 12 takes seconds per hash and the register-heavy checks time out.
+Why: wave review finding on auth/same-origin.test.ts and rate-limit-other.test.ts.
+Applies to: the first Rust leaf after R-01 that owns Cargo.toml (R-02 gets it as an extra owned file)
+
+## D-038: The harness self-test gates Rust only from R-16
+Decision: `tests/parity/test/harness/` exercises auth, projects and thumbnail routes (it was
+written against Node). Rust leaves before R-16 drop `test/harness/` from their acceptance; R-16
+and later run it. Every other parity file in an acceptance command stays.
+Why: R-02..R-15 cannot pass it before those routes exist; it tests the harness, not the server.
+Applies to: R-02..R-15
+
+## D-039: What main's PR #4 (reconnect fix) changes for the Rust port
+Decision: PR #4 is on main and merged into the integration branch. HTTP-visible effects:
+- `recordEdit` gains `newGroup?: boolean` (start a group of its own even within 5 minutes; used by
+  the WebSocket save path). Amends D-014: `RecordEdit` gains `pub new_group: bool`; R-11 adds the
+  field and honours it (`source == Edit && user_id.is_some() && !new_group` reuses a recent group);
+  every HTTP caller passes `false`.
+- `POST /api/github/push` calls `flushProjectDocs(projectId)` after the link check and before the
+  token check, so open WebSocket documents are saved before files are read. Rust R-13 calls
+  `state.collab.flush_project(&project_id).await` at the same point (a stub that returns at once
+  until the WebSocket wave; add it to `ws::Collab` as `pub async fn flush_project(&self, project_id:
+  &str)` if R-01's stub lacks it).
+- The WebSocket protocol itself (v2: lineage, sessions, seq/saved acks, based restores, `?v=2`) is
+  ported in the WebSocket wave, after the perf plan's Phase C (protocol v3, binary incremental
+  updates) and the editor-binding fix land on main (owner's instruction, 2026-12-16).
+Why: keep the Rust port aligned with main's Node server.
+Applies to: R-11, R-13, R-19
+
+## D-040: JS date parsing assumes the server runs in UTC
+Decision: where Node parses a date-time string with no offset (`new Date("2026-12-01T10:00:00")`,
+local time in JS), Rust treats it as UTC. Production runs in a container whose TZ is UTC, so the two
+agree there; parity tests run both servers with an inherited TZ and never pin offset-less inputs.
+Why: R-03 worker question; chrono has no "local = server TZ" parity without a TZ database.
+Applies to: R-03 (time.rs), R-10 (share expiry), R-11 (history)
+
+## D-041: JSON field access keeps null apart from missing (amends D-019)
+Decision: `http::json::field(&body, "name")` returns `Option<&serde_json::Value>`: `None` only
+when the key is absent (JS `undefined`), `Some(&Value::Null)` for a JSON `null`. Handlers compare
+exactly as the Node code does (`!== undefined`, `typeof x !== "boolean"`, zod's `received null`).
+`opt_str`/`truthy` keep their JS semantics on top of it. `js_trim` is the single JS trim set
+(Unicode White_Space minus U+0085, plus U+FEFF) used everywhere, config included.
+Why: Rust review of R-02 (projects.ts isTemplate null → 400; zod's null message).
+Applies to: F-R02 and every route leaf (R-05..R-17)
+
+## D-042: One target dir per worktree (supersedes the shared target dir of D-002)
+Decision: `.swarm/cargo.sh` builds each worktree into its own `rust-server/target`, seeded once by an
+APFS copy-on-write clone (`cp -c`) of the warm shared dir `$HOME/.cache/typst-editor/rust-target`,
+with this crate's own artifacts deleted from the clone. The machine-wide lock and
+`CARGO_BUILD_JOBS=4` stay. A worker whose worktree predates this script runs the integration
+worktree's copy: the integration worktree's `.swarm/cargo.sh both` from its own worktree root (the script builds the worktree it is run from).
+Why: cargo hashes a path package by its path relative to the workspace, identical in every worktree,
+so with one shared target dir a worktree could reuse another worktree's compiled crate as fresh. Every
+cargo test / Rust parity result before this decision is re-verified on the integration branch.
+Supersedes: D-002's shared CARGO_TARGET_DIR and binary copy.
+Applies to: every Rust leaf and merge
+
+## D-043: Per-project write lock (Rust only; restores Node's check-then-write atomicity)
+Decision: new module `rust-server/src/locks.rs`:
+```rust
+#[derive(Clone, Default)]
+pub struct ProjectLocks(Arc<std::sync::Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>>);
+impl ProjectLocks {
+    /// Exclusive per-project guard; entries are dropped once no guard is alive.
+    pub async fn lock(&self, project_id: &str) -> tokio::sync::OwnedMutexGuard<()>;
+}
+```
+`AppState` gains `pub project_locks: ProjectLocks`. Every HTTP route that writes or deletes files of a
+project holds the project's guard across its whole check → read old content → write → history
+sequence: file PUT/POST/DELETE, project DELETE, GitHub import/pull/auto-pull/push, history-free
+writes included. Project creation for guests checks the count and inserts the row in ONE
+`IMMEDIATE` transaction (then writes the starter files; on a file error the row is deleted). The
+WebSocket wave uses the same lock for saves. Never hold a project guard while waiting for another
+project's guard; never hold the DB mutex while acquiring a project guard.
+Why: data-safety review of R-08/R-13 — Node's single-threaded check-then-write had no await in
+between; Rust's spawn_blocking split made the guest caps bypassable by parallel requests.
+Applies to: F-R05, F-R06, the WebSocket wave
+
+## D-044: Disk hygiene for Rust builds
+Decision: (1) After a leaf's branch is merged, the planner deletes that worker's
+`rust-server/target`. (2) `rust-server/Cargo.toml` builds the crate itself with
+`[profile.dev] debug = "line-tables-only"` and `incremental = false`, while
+`[profile.dev.package."*"]` keeps `opt-level = 2` and `debug = true` for dependencies, so the
+shared dependency cache stays valid (leaf F-R08). (3) At most three Rust builds exist at once.
+Why: per-worktree targets (D-042) grew to ~3 GB of the crate's own debug artifacts each and filled the
+Mac's disk (2026-12-17), stopping every session's tools.
+Applies to: every Rust leaf and merge
+
+## D-045: An oversized declared body is drained (bounded) before the 413
+Context: the "rejects an oversized body before authentication" test failed once in CI against Rust (EPIPE, no
+response after 5 s). Rust answered 413 without reading the body; hyper then closed the connection with unread bytes
+in the receive buffer, and that close sends a TCP RST that can destroy the 413 before the client reads it. Node's
+http server discards an unread body after responding, so its clients always read the 413.
+Decision: fix the server, not the test. When the declared Content-Length is over the cap:
+- with `Expect: 100-continue`, answer 413 at once without polling the body (hyper never sends 100, so the client
+  never sends the body);
+- otherwise read and discard the body until it ends, the declared length is consumed, 64 MiB has been read, or 10 s
+  have passed, then answer the same 413. A client that exceeds the bound gets the 413 and a close.
+The chunked over-cap path (no Content-Length) is unchanged.
+
+## D-046: The Rust WebSocket port bounds the bytes an update will move, before applying it
+Context: yrs's cost on split-heavy frames is driven by bytes moved, not ranges: (a) the string term, the sum over cuts
+of the bytes a split copies (unpatched yrs 0.28.2: the containing block's bytes right of the cut; with the D-047
+patch: min(left, right)); (b) the list term, 24 B times the blocks after each insertion index in that client's block
+list. Measured k is about 28-80 ps/byte (80 is the worst fit). Ranges alone mispredict by orders of magnitude.
+Decision (for the port):
+1. Before applying a frame, estimate `bytes_moved = string_term + list_term` without mutating the doc: decode the
+   delete set and struct headers, locate each cut by binary search on the current doc, count structs the same frame
+   creates per client first, and multiply UTF-16 clocks by up to 3 for bytes.
+2. Threshold: predicted CPU, `bytes_moved x 80 ps`, must fit the per-frame budget of the cost limits, i.e.
+   `bytes_moved <= budget_ms x 1.25e7`. An over-bound frame is refused like an over-cost frame. Every threshold is
+   re-measured against yrs, not copied.
+3. The bound is a first line, not a substitute for the killable worker: apply still runs in a separate process with a
+   deadline, because an estimator can be wrong in ways an attacker finds first.
+4. A parity-style test feeds every attack shape of `measure-apply-cost.ts` and asserts each is applied within budget
+   or refused, never applied over budget.
+
+## D-047: Carry a yrs patch as a vendored crate under `[patch.crates-io]`
+Decision: vendor yrs 0.28.2 exactly as published (= y-crdt commit 1c77e8b) into `rust-server/vendor/yrs/`, committed
+pristine first, then the patch as its own commit, wired with `[patch.crates-io] yrs = { path = "vendor/yrs" }`. The
+dependency line stays `yrs = "0.28.2"`. The patch (SplittableString gets a live-start offset; a split copies the
+smaller side) is also kept as `rust-server/vendor/yrs-split-smaller-side.patch` for upstreaming. yrs's own tests must
+pass with the patch (same pass set as pristine). When upstream ships the fix, drop the vendor dir and the patch entry.
+Nothing is published without the owner's go-ahead.
+
+## D-048 to D-057: WebSocket port (wave B)
+The plan is `rust-server/docs/ws-port-plan.md`; each proposed decision in its section 6 is accepted as recommended.
+- D-048: the authoritative document lives in the server's actor thread. A killable worker process
+  (`--collab-worker`) holds a lockstep mirror and must apply each frame within the deadline before main does. A kill
+  reloads the mirror lazily from main, with no journal.
+- D-049: each v2 frame is reduced to what the server lacks before validation, cost and apply.
+- D-050: client-id ownership is enforced in v2 now: keyed by the raw sid, 8 claims per session, the oldest evicted.
+- D-051: the v2 refusal table: reset to a new lineage at most once per 10 s per document key, otherwise 1013 for the
+  sender.
+- D-052: cost terms are counts, bytes moved (D-046.1) and covered blocks; the apply deadline bounds YATA scans and
+  merges. This amends D-046.2: the whole earlier estimator is not ported.
+- D-053: D-047's vendored yrs patch is extended with read-only `yrs::inspect` and `clear_pending`, as a separate
+  patch file `rust-server/vendor/yrs-inspect.patch`. NOTICE.md lists both patches.
+- D-054: live text is the document's text while it is dirty, otherwise the disk copy. files-all, download and copy
+  flush first. Delete drops the document. PUT, POST and pull keep Node's rule that the document wins.
+- D-055: test hooks `YJS_RESTORE_WINDOW_MS` and `YJS_SYNC_BUFFER_BYTES` in both servers (amends D-004). They are test
+  seams, not features, so the Node freeze allows them.
+- D-056: the unpinned differences listed in the plan are accepted.
+- D-057: bounding the history diff's CPU is a separate fix leaf after wave B. D-028 stays for middles up to 256 KiB.
+
+## D-058: Answers to the WebSocket plan's open questions
+1. v2 now. v3 is not on main, so the port speaks today's v2. A later protocol is a separate decision by the owner.
+   D-039 ("wait for v3") is superseded, and the cut-over doc is updated.
+2. Live text ships now in Rust, as an intentional difference. Node is frozen.
+3. HTTP writes to a live document keep "the document wins" (Node's rule). Routing them through the document could
+   erase another tab's unsaved edits.
+4. Sizing defaults: `YJS_APPLY_WORKERS` 0 = auto (min(2, cores - 1), at least 1) and `YJS_MEMORY_BUDGET_MB` 1024.
+   Both are configurable; the cut-over doc sets them for the VPS.
+5. Delete-drops-doc stays Rust-only, because Node is frozen. Its test runs against Rust only and is listed as an
+   intentional difference.
+6. Cut-over rule: two running servers never serve one volume's live documents. Step 2 runs Rust on a copy of the
+   volume. At the switch, Node stops (and flushes) before Rust starts on the real volume.
+
+## D-059: The WebSocket port is a translation, not a new design
+Owner's direction: each wave-B leaf ports existing code function by function, and names its source by file and
+function.
+- Protocol and persistence come from the Node server on main (`apps/server/src/ws/yjs-server.ts`, `yjs-route.ts`,
+  `authorize.ts` and what they call): handshake, lineage, based restores, save acks, 1013/1008 limits, persistence and
+  debounce timings, close codes.
+- Protections come from the Phase C code on the local branch `perf/phase-c` @ 5508129 (`validate*`, `apply-cost.ts`,
+  `apply-budget.ts`, `authorize.ts` minter identity, log redaction, history-diff bounds), not only from its handover
+  doc. `delete-drops-doc` comes from `fix/delete-drops-doc` @ 70f304b.
+- Their tests are translated too, into Rust unit or parity tests (`ws-cost`, `ws-budget`, `ws-reconnect`,
+  `apply-cost` and the rest), since they encode edge cases the attack passes already found.
+- Redesigned, and only these: mechanisms that exist only in Node (worker_threads mirrors become D-048's process
+  mirror; the integrate guard on Yjs internals; the main-thread re-apply) and cost numbers that depend on Yjs
+  internals, which are recalibrated for yrs.
+Where Rust's structure forces a difference, the observable behaviour stays identical and the leaf says so. This refines
+D-052: Phase C's estimator terms are translated wherever yrs exposes the inputs (through D-053's `inspect`, extended if
+needed). A term is dropped only when it measures a Yjs internal yrs doesn't have.
+
+## D-060: The translation map is accepted
+- Contract amendments C1-C8 are accepted. Leaf WS-01b applies them to the merged WS-01 stubs before WS-03 and WS-04
+  start. C1 extends the yrs inspect patch (gc, origin, right_origin, right, root_start). C8 adds the Rust-only
+  `YJS_TEST_LIMITS` hook, replacing Phase C's in-process seams; parity tests that set it run against Rust only.
+- Corrections K1-K8 are accepted. K1 amends D-052 again: yrs runs the same YATA loop and cleanup merges as Yjs, so
+  Phase C's integration-steps and merge-moves terms are translated; only the merge-back term drops. K2:
+  `kills_to_cooldown` is 2. K3: budget numbers are copied from Phase C, not re-derived. K4: new leaf WS-15 ports Phase
+  C's attack and honest builders into crdt-bench. K5: WS-12 also owns the log redaction. K7: the history-diff leaf
+  includes jsdiff's 100 ms timeout. K8: the scan reports in Phase C's order.
+- The v2 refusals stay as D-051 says. Phase C's sender-only close for over-count frames depends on v3's 4003 handling
+  and is not translated. No forced reset after a kill: with the lockstep mirror, main never applies a killed frame.
+- WS-07 translates Phase C's five random-typing seed tests into parity reconnect tests. If a seed fails on Node v2,
+  the leaf reports blocked.
+
+## D-061: WS-08 is split into three leaves around `types.rs`
+- WS-08a, the socket layer: `ws/{route,authorize,presence,mod}.rs`. Upgrade, auth, presence and the `Collab` API.
+  Unit-tested against a fake actor that receives `DocCmd`.
+- WS-08b, the document actor: `ws/{doc,frames}.rs`. Lifecycle, the writer-frame path, restores and lineage, save acks
+  and persistence calls. Unit-tested by driving `DocCmd` directly.
+- WS-08c, integration: mounts `/ws/yjs/...` in the router (ending D-009's 404 for that path only), wires 08a to 08b,
+  and makes the WS parity suite and `shutdown.test.ts` pass against Rust.
+`types.rs` (`Out`, `ConnInit`, `DocCmd`, `WsUser`) is the binding seam. Neither 08a nor 08b changes it.
+
+## D-062: WS-04's pool choices, where the plan was silent
+1. A job deadline that expires before the phase (Busy) kills the process, accounted like Phase C's single timeout: the
+   other mirrors are Missing and charged to the job's identity, and the killer's document is quarantined.
+2. A worker that dies or breaks the protocol counts as killed.
+3. Shutdown is final: apply returns Busy, load returns Failed, nothing respawns.
+4. A LOAD that won't decode maps to Failed; an APPLY for a document the worker doesn't hold maps to Missing.
+5. Only an APPLIED report over `large_structs` from a small slot moves the mirror to LARGE; on load, the load hint
+   decides.
+6. The idle-drop sweeper is a lazy tokio task. Dropping mirrors under memory pressure is the actor's job.
+7. A small slot is chosen by fewest mirrors, instead of Phase C's lineage hash.
+Note for the actor: count structs on main after the transaction commits, because yrs merges on commit.
+
+## D-063: History diffs follow jsdiff up to 256 KiB; Phase C's single hunk applies above
+Phase C's `filePatch` (trim the common prefix and suffix, then run jsdiff on the middle plus 3 context lines) is not
+createPatch-identical on inputs with repeated lines: 2 of 151 vectors differ. Node on main runs plain jsdiff.
+Decision:
+- a middle (after trimming) over 256 KiB, counted in UTF-16 code units, gets Phase C's single whole-middle hunk;
+- otherwise run the full jsdiff algorithm on the whole file, byte-identical to createPatch (D-028), with jsdiff's
+  100 ms timeout translated as a CPU bound.
+A timed-out diff, possible only on pathological inputs, may differ from Node, which has no timeout. That is an
+unpinned intentional difference. Phase C's small-middle trim is not translated.
+
+## D-064: With the patched yrs, deleteSplits is cheap (corrected by D-066)
+The earlier brief said `deleteSplits(500k)` must exceed its limit through the string term. That was wrong: with
+D-047's patch, ascending cuts copy only the 1-char left side, so the patched string term gives bytes_moved of about
+1,000,000 for 500k ranges, linear and about 3,000x under `max_bytes_moved`, matching the measured 278 ms. Required
+tests: `deleteSplits` stays under every cost limit with bytes_moved within a small constant of the cut count;
+`inFrameDeleteSplits(50k)` stays over the limit through the list term (later superseded by D-082.2); an honest typing
+frame is far under every limit. The unpatched formula is not used. D-066 corrects the acceptance claim for 500k.
+
+## D-065: Line endings are translated into Rust only (wave C)
+The Node reference is `fix/n9-line-endings` @ d9c8aed. It is not on main and Node is frozen, so this is Rust-only
+behaviour. The parity file (10 tests, from `n9/parity-line-endings` @ 6f293d1) runs against Rust; on Node, the 7 rows
+that depend on the fix are skipped (an intentional difference) and the other 3 run on both. The behaviour:
+- the disk keeps each file's own line-ending style;
+- the editor, the Y.Text, the disk hash and History use `\n`;
+- an HTTP PUT with a string body is converted to the style of the file it replaces;
+- recordEdit normalises both sides, so an endings-only change records nothing;
+- a push repairs CRLF by matching changed LF files to their remote blobs: at most 5 at a time, byte-exact as latin1,
+  and if a blob can't be read it logs and pushes the file as it is;
+- the WebSocket save writes back the style recorded when the document was built.
+
+## D-066: Correction to D-064, and the close order on a kill
+1. The range-count cap stays: `max_new_ranges` is 250,000, copied from Phase C. The D-047 patch fixed yrs's cost on
+   many ranges; it did not make attack-sized frames acceptable. `deleteSplits(500k)` is refused by count, cheaply and
+   before any apply. D-064 must still show that the string term is linear (bytes_moved about 2x ranges) and that a
+   deleteSplits frame under the count cap (for example 100k ranges) is accepted and applied within the deadline.
+2. Close order on a kill: when the apply deadline kills a frame, every socket on that document, the sender included,
+   is closed with "Document reset; reconnect" when the reset is allowed (D-051), otherwise 1013 "Update too costly to
+   apply; reconnect" for the sender. The budget charge (D-062, K2) is applied after the closes, so it affects the
+   sender's next connect or frames, not this close's reason.
+
+## D-067: SQLite `synchronous=NORMAL`, matching Node
+Rust's bundled SQLite runs WAL at `synchronous=FULL`, so every commit costs an fsync. Node's better-sqlite3 runs at
+NORMAL, which is what production runs today. FULL made multi-commit windows milliseconds wide on Linux (a torn read in
+CI) and adds an fsync to every production commit. Decision: add `PRAGMA synchronous = NORMAL` to D-017's PRAGMA list.
+WAL with NORMAL survives an application crash and, like Node today, can lose the last commits on a power loss: parity,
+not a reduction. The atomic history entry stays (one IMMEDIATE transaction per entry). Node's own non-atomic
+recordEdit is left alone (frozen; its gap is under a millisecond).
+
+## D-068: Never refuse honest work, even on a 4x slower machine
+Calibration found that Phase C's rules can't all hold on yrs. Honest replace-alls apply in 112-205 ms on the M1 (up to
+822 ms at 4x), but the 250 ms deadline and the matching limits refuse them, and under v2 a refusal resets the
+document. In v2 each keystroke frame carries the whole document, which on a maximum-size document is about 47-56 ms of
+JSON parse plus scan; the copied session budgets throttle that after about 26 s of typing at 1x. The owner's rule:
+limits must not refuse honest work on a machine 2-4x slower. Decisions:
+1. Apply deadline 2,000 ms (was 250). `max_bytes_moved` = 2.5e10 and `max_merge_moves` = 6e8. An attack frame can now burn
+   up to 2 s of apply-process CPU before the kill; the main loop and other documents' actors are not blocked. The
+   first kill costs the identity a full budget, and the second starts the 5-minute cooldown.
+2. `YJS_MEMORY_BUDGET_MB` default 1536 (was 1024). It is configurable, and the cut-over sizes it to the VPS.
+3. v2 budget charging: session and identity budgets are charged a frame's reduce + estimate + apply time, not the JSON
+   parse and scan of v2's whole-state frame. A frame with no new content after reduction is charged its full time. The
+   process-wide budget still charges every frame's full time and sheds load when the server is overloaded. Node v2 in
+   production today has no budget at all.
+4. Follow-ups, not in wave B: a cheaper v2 frame parse, a yrs patch that batches block-list inserts, and warming
+   KnownDeletes at load.
+Approved (D-069), and confirmed by the owner: "u choose for now, can improve later". The 2 s default stood at that
+point (later tightened by D-082); the strict posture stays one env change away.
+
+## D-069: D-068 is approved, with two conditions
+1. Tunable in production: `YJS_APPLY_DEADLINE_MS`, `YJS_MEMORY_BUDGET_MB` (default 1536) and `YJS_V2_CHARGE`
+   (`reduced` by default, or `full` for the strict Phase C charging) are real env vars. Defaults are documented in
+   `docs/phase-r-cutover.md`, so the posture can be tightened on the VPS without a rebuild. The strict switch is
+   `YJS_APPLY_DEADLINE_MS=250` plus `YJS_V2_CHARGE=full`.
+2. The 2 s case is measured under a VPS-like 4x slowdown. During a sustained attack in which several identities hit the
+   deadline, honest documents on other apply processes keep their keystroke round trip within the stated bound.
+   Process-wide shedding must kick in before a 4-core VPS saturates.
+
+## D-070: The process-wide budget scales with the cores the server has
+Phase C's process bucket (capacity 10,000 ms, refill 700 ms/s) budgets Node's single event-loop thread. The Rust
+server spreads frames over many threads, so a single-core figure sheds honest load far too early: a lone honest typist
+on a maximum-size document at 4x used about 1,100 ms/s and was shed after about 25 s. Decision: the process bucket's
+refill and capacity are Phase C's values times the number of cores the server may use
+(`std::thread::available_parallelism`). On 4 cores that is 2,800 ms/s and 40,000 ms. `YJS_PROCESS_BUDGET_CORES`
+overrides the multiplier (an integer >= 1). Shedding then starts at about 70% of the machine's CPU. The
+`validate::admit_timed` addition is accepted.
+Addendum: the VPS is shared with other services, so the cut-over doc recommends setting `YJS_PROCESS_BUDGET_CORES=2`
+explicitly on the 4-core VPS. The sustained-attack test reports honest latency at budget cores 2 and 4.
+
+## D-071 to D-080: The WS review fixes
+The independent review (1 Critical, 12 Important, 8 Minor) is answered by the plan `rust-server/docs/ws-review-fixes-plan.md`,
+accepted as recommended:
+- D-071 (C1): frame memory is bounded by back-pressure per socket, per document and per process (a FramePermit in
+  DocCmd::Frame). Sizes are checked before any parse. Every frame is charged, awareness and ignored frames included,
+  and the memory is counted in the ledger.
+- D-072 (I1): an actor's death (a panic) closes all of its document's sockets with 1011. Origin clocks of 2^31 or more
+  are refused.
+- D-073 (I2): one canonical path per file, applied in route `prepare` and in every Collab entry point, which also fixes
+  the HTTP callers. Canonicalisation keeps `..` segments, so the safety checks still refuse them.
+- D-074 (I3), option C: cost strikes per account. Only an account's first strike in 5 minutes resets the document; a
+  second within 5 minutes closes only the sender (1013) and starts its cooldown. User-visible: a tab that sends two
+  costly frames within 5 minutes is disconnected without resetting the others.
+- D-075 (I4): a close is enforced the way Node's `ws` closeTimeout does it: a socket not closed by the peer 30 s after
+  our close frame is dropped.
+- D-076 (I6): on shutdown, a final save waits at most 1 s for the project guard (amended below).
+- D-077 (I8): anonymous link sockets are charged to their own identity (replaced by D-086).
+- D-078 (I9, I10): syncs are charged. Awareness relay is limited by a per-account byte bucket (8 MiB burst); oversized
+  awareness frames are dropped, not closed, which keeps the parity rows.
+- D-079 (I11): revoking a share link closes its open sockets with 1013.
+- D-080: the new in-flight caps (per socket, document and process) and the awareness bucket are tunable through env
+  vars; their defaults go in the cut-over doc.
+Minors M1-M5 are fixed in the leaves the plan names; M6 and M8 go to the cut-over doc; M7 is split as the plan says.
+
+## D-076 amended: shutdown never writes the live file without the guard
+A GitHub pull holds the project guard while it wipes and rewrites the project folder, so an unguarded write can be lost
+or interleaved. On shutdown, a final save waits at most 1 s for the project guard. If it gets the guard, it writes
+normally. If not:
+1. It writes the dirty document's text to `DATA_DIR/recovery/<projectId>/<encoded path>.<unix-ms timestamp>.typ`,
+   outside the project tree and atomically (temp file in the same directory, fsync, rename), with one WARN log line
+   naming the project, the file and the recovery path. The encoded path is the canonical path (D-073) with `/` escaped.
+   The live file is not touched.
+2. On the next start, the server scans `DATA_DIR/recovery/` and logs one WARN line per recovery file (project, file,
+   path, age).
+Tests: a dirty document while the guard is held by another task, then SIGTERM; the recovery file must exist with the
+document's text and the live file must be byte-for-byte unchanged. A second test checks the startup scan. D-074, D-078
+and D-080 are approved as recorded.
+
+## D-081: The joining socket's own presence list is exempt from the send rule (replaced by D-087)
+The joiner's initial sync is queued unchecked (as in Node), and on a large document that sync alone exceeds
+`sync_buffer_bytes`. Applying `send_checked` to the joiner's own presence list closed honest sockets with 1013: 6
+parity rows failed, all pinned on Node, which never applies the send rule to a joiner's initial messages. Decision: the
+joiner's own presence list goes out unchecked, like its sync. Broadcasts to other members, and leave broadcasts, use
+`send_checked`.
+
+## D-082: Apply deadline 600 ms, and D-064's inFrameDeleteSplits requirement is superseded
+Recalibration on the chunked block list: the largest must-accept honest apply is 35.5 ms at 1x and 142 ms at 4x (undo
+select-all on a 50k-edit doc). Phase C's C7 rule (deadline >= 4x the largest honest apply at 4x) needs at least 569 ms.
+The slowest attack the recalibrated limits admit is wideDelete(1.5M) at 109 ms (435 ms at 4x).
+1. Default `YJS_APPLY_DEADLINE_MS` = 600 (was 2000). It meets C7 with a 4.2x margin at 4x and is 3.3x tighter than 2 s,
+   as the owner asked. It stays env-tunable.
+2. D-064's "inFrameDeleteSplits(50k) stays over the limit through the list term" is superseded: on the chunked list
+   that shape is linear (36 ms; estimate 1.43e9, under max_bytes_moved 4.9e9), and no valid limit refuses it. Its tests
+   assert it is under every limit and applied within the deadline. A list-term refusal test moves to
+   inFrameDeleteSplits(150k) if its estimate is above the limit.
+3. The kill tests use an attack the chunked list doesn't speed up (a last-to-first replace-all over a fresh 1 MB
+   document), with cost limits lifted so the deadline is what stops it.
+4. Other recalibrated values stand: max_bytes_moved 4.9e9, max_merge_moves 1.8e8, max_covered 1.7e6,
+   max_integration_steps 1e6; bytes_per_struct 191; a new `bytes_scanned` term (SCAN_WEIGHT 64), later dropped (D-091).
+
+## D-083 to D-090: WS review round 2
+The re-verification (N0 Critical, N1-N10) is answered by the plan `rust-server/docs/ws-review-fixes-plan-2.md`, accepted
+as recommended and approved as recorded, judgement calls included:
+- D-083 (N0, N9): every frame has a floor cost: at least 512 permits; at most 1,024 frames in flight per socket; a
+  20 us minimum charge (Rust-only). Spend records are bucketed in 100 ms slots, O(1) per identity. Amends D-071.
+- D-084 (N2): once shutdown starts, every save waiting for a project guard has a bounded wait (Live, GC, Reset and
+  Compact endings too). Amends D-076.
+- D-085 (N7, N8): recovery file names are hashed when long, with a sidecar holding the full path. `.tmp` leftovers are
+  reported, directories are fsynced, files expire after 30 days (logged), and a project's recovery files are deleted
+  with the project.
+- D-086 (N3, N6): budget identities are per link token, with a cap of 4x per minter across its links. Read-only links
+  get separate `read:` identities, and their connects are gated. Replaces D-077. Holders of the same link share that
+  link's cooldown.
+- D-087 (N5): a presence broadcast closes a member only past `sync_buffer_bytes` plus what that member's own connect
+  queued, so tabs still downloading are never closed by another tab's join. Replaces D-081. Memory stays bounded,
+  unlike Node's no-check.
+- D-088 (N1, N10): no frame is applied after a revoke: revoked links are remembered, the reader's `select!` is biased,
+  and the actor drops queued frames from revoked sockets. Amends D-079.
+- D-089 (N10, E3): the ledger counts frames waiting for permits; only documents can refuse growth. Another tenant's
+  in-flight bytes never tip refuses_growth for your document.
+- D-090: the env var names for the in-flight caps and the awareness bucket, as the plan lists them.
+Also amended: D-074 (strikes keyed per D-086), D-078.1 and D-071. A per-identity socket cap (M8) is a follow-up for the
+cut-over doc. Added ask: the cut-over doc's operator section says exactly how to find and restore a recovery file (a
+one-line command) and how the owner learns that one exists.
+
+## D-091: The fourth yrs patch (split offset) and what it changes for the estimator
+The `yrs/split-str-offset` @ 790cbed patch (`yrs-split-offset.patch`, applied after the other three): `Item::split_off`
+and `trim` pass the UTF-16 length, so an ASCII cut is O(1) and a non-ASCII walk starts from the nearer end. A
+last-to-first replace-all at 10k goes from 6.4 s to 10.3 ms; descendingOriginSplits(50k) from 3.3 s to 27 ms.
+1. The `bytes_scanned` term is dropped. The string term (sum of min(left, right)) already bounds walk plus copy.
+2. Each block's string term is scaled by ceil(log2(cuts + 1)), so bisecting cut orders stay bounded (checked against a
+   fixture).
+3. The kill tests use a test-only apply delay, `YJS_TEST_APPLY_DELAY_MS=<ms>[:<min_bytes>]`, read by the worker only
+   under `cfg(debug_assertions)`, instead of a slow real shape.
+4. D-082's 600 ms is re-checked on the merged result and may tighten, never loosen.
+
+## D-082 re-checked and D-091 results
+- The deadline stays 600 ms. With all four yrs patches, the largest must-accept honest apply is 36.6 ms at 1x (146 ms
+  at 4x), so C7 needs at least 585 ms. The limits are unchanged within run-to-run spread. The slowest admitted attack is
+  wideDelete(1.5M) at 109 ms.
+- The log2 cut-order factor applies to origin cuts only (accepted): yrs makes origin cuts first, in any order, then
+  delete-set cuts in ascending order, which the plain term already bounds. Scaling every cut broke D-066's linearity. A
+  randomized test over 3,000 orders shows the estimate bounds the bytes yrs copies.
+- Follow-up: the string term bounds a non-ASCII walk's bytes, but not its time (about 0.8 ns per byte against
+  k = 25 ps). The worst case is about 45 ms at 1x, within the deadline.
+- mergePairs at 150,002 structs is refused by count at default limits.
+
+## D-092: The memory ledger counts mirror copies
+With D-048's lockstep mirror, every live document exists twice: in the actor and in an apply process. The ledger counted
+it once, so RSS ran about 2x the budget. Decision: a loaded mirror adds its document's estimate to the ledger again, and
+dropping a mirror removes it. The budget then covers total memory, and relief (unload idle, then drop mirrors, then
+refuse growth) works on the true total. The test bound stays idle + budget x 1.6; if it still fails, re-measure
+`bytes_per_struct` with allocator slack rather than widening the margin. Approved.
+
+## D-093: Under a sustained attack, honest frames are isolated from attack frames
+Measured at a 4x slowdown: honest typists were shed with 1013, and p99 was 516-823 ms against the 400 ms bound.
+1. Charge only a frame's own apply time. Time spent queued in an apply slot behind other jobs is not charged to the
+   waiting identity, though it still counts toward the process bucket's view of load.
+2. Place frames by cost, not only documents. A frame whose estimate is above `large_frame_ms` (default 25 ms of
+   predicted apply at 1x, env-tunable) goes to the LARGE or quarantine slot, and its document moves there.
+3. Shed before saturation: the process bucket's capacity becomes cores x 2,000 ms (was cores x 10,000). Refill stays
+   cores x 700 ms/s. Shedding picks the heaviest identity, by its own apply time.
+4. The latency bound stays p99 400 ms at 4x under a sustained attack. One honest account typing in 4 tabs is an honest
+   pattern and must not be shed.
+Approved. Added acceptance (PERF-1): one honest heavy burst (undo select-all 50k, a 10k replace-all, a large paste) at
+4x, on an otherwise idle server, triggers no process shedding and no 1013 for anyone.
+
+## D-094 to D-099: WS review round 3 (decided 2026-12-18)
+All approved. The findings are in the round-3 review report.
+- D-094 (X3; replaces D-086's read-link cooldown): readers are never locked out as a link class. Each reader connect
+  is rate-limited per client IP (X-Real-IP): a token bucket. Reader connect and sync cost is charged to a
+  process-level reader pool: 25% of the process bucket's capacity and refill, shed before writers. When the pool is
+  empty, new reader connects get 1013; open readers and all writers are unaffected. `read:link:<id>` no longer has a
+  cooldown. Amended for shared IPs (NAT): the per-IP bucket is a burst of 120 with a refill of 3/s (both env-tunable
+  and documented in the cut-over doc). Acceptance: 200 viewers of one read link reloading are never refused; 60
+  viewers behind one IP open the read link at once, then each reloads about once a minute, and none is refused; a
+  single-IP connect loop cannot starve writers.
+- D-095 (X6): `Flush{lock_held}` carries the caller's guard itself, an owned project guard (or a token that can only be
+  minted while holding it), never a bare bool. If the caller is gone, the actor acquires the guard normally.
+- D-096 (X1, Critical): at most one pending `saved` ack per socket: acks coalesce to the latest seq. A socket whose
+  queued bytes pass `sync_buffer_bytes` is closed 1013. Frames with a `Verdict::Nothing` verdict get the 20 us floor
+  charge (D-083).
+- D-097 (X2, X5): at most `kills_to_cooldown` kills per link count toward the parent `links:<minter>`. Overload and
+  process shedding compare parents, so spend spread over many links is aggregated.
+- D-098 (X7, X8; interim charges for X0, X4): the string term adds a walk weight for non-ASCII blocks (calibrated at
+  0.8 ns/B vs 25 ps). The list term includes the frame's own earlier splits. Interim charges until the yrs patch lands:
+  X0, a run of N chained one-character inserts is charged about run_bytes x N / 2; X4, a cut at an odd UTF-16 offset
+  inside a 4-byte-character run is charged the piece size. Each interim term is removed when its yrs fix merges.
+- D-099 (R1 and the recovery minors): if the guard becomes free during the drain, the final save still writes the live
+  file as well as the recovery file. Expiry uses the file name's timestamp, ignoring (and logging) files in the future.
+  Orphan `.path` sidecars are reported. A recovery write never recreates a deleted project's directory. The scan
+  doesn't follow symlinks.
+The yrs fixes for X0 and X4 came from a separate branch, so the interim charges were the only guard until it merged
+(D-113).
+
+## D-100: R3-A's two changed assertions are accepted; the bytes_moved limit waits for PERF-1
+Reviewed before merging R3-A (`e925681`).
+1. Replace-all headroom x20 becomes x8 (`a_replace_all_over_one_long_block_is_under_in_either_order`). The assertion is
+   honest-work headroom, not the refusal bound. The earlier x20 rested on the list term leaving out the frame's own
+   earlier cuts; with X8 the estimate tracks the measured apply (6-12 ms predicted against 8-11 ms measured). The
+   refusal assertion is unchanged. Not loosened.
+2. The bisecting-order `string_term` test helper includes the walk weight, mirroring the estimator's new formula.
+   `estimate >= actual` is unchanged and has more margin. Not loosened.
+3. Open, decided after PERF-1 merges: a fit over all rows gives `max_bytes_moved` = 4.1e9 against the kept 4.9e9.
+4. Known gaps, interim only: X4 detection can be evaded, and pure 2-byte text without spaces is charged as emoji. Both
+   terms go when the X0/X4 yrs branch merges.
+5. Follow-up: the estimator is 25-35% slower on large rows (245 ms to estimate the refused 650k-cut frame at 1x);
+   confirm the estimate time is charged to the sender.
+
+## D-101 to D-109: Review round 4 (decided 2026-12-18)
+Mapped by a read-only subplanner. All of it is Rust-only: new parity rows are skipped on Node, and every existing
+shared row stays green on both servers. Every number starts as a constant in the leaf that uses it; the last leaf (L0)
+moves them into `Limits` with env vars and documents them in ws-limits.md and docs/phase-r-cutover.md.
+
+## D-101: F1, our own WebSocket transport for /ws/yjs, with partial-frame accounting
+- Manual upgrade (approved; the added direct crates `tokio-tungstenite`, `hyper`, `hyper-util`, `bytes` are already in
+  Cargo.lock through axum). The handler makes axum's handshake checks and 4xx answers (copied from axum 0.8.9, MIT),
+  answers 101, then wraps the raw socket in a `CountingIo`. Axum's `WebSocketUpgrade` is rejected: it has no IO hook,
+  so a writer's partial frame (up to 8 MiB) stays uncounted.
+- Per-permission config, known before the upgrade. Readers: max message and frame 256 KiB
+  (`YJS_READER_MAX_MESSAGE_BYTES`; must stay above the shared 70 KiB reader frame row). Writers: 8 MiB, unchanged.
+  Oversize still closes 1009.
+- Partial bytes are the bytes read since the last message was delivered. Per socket the first 64 KiB are free
+  (`YJS_PARTIAL_FREE_BYTES`); above that the socket draws from a process partial budget of 256 MiB
+  (`YJS_PARTIAL_BUDGET_BYTES`) and a per-IP budget of 64 MiB (`YJS_PARTIAL_IP_BYTES`). A full budget makes `poll_read`
+  return Pending (TCP backpressure): honest uploads wait, never fail. Drawn bytes are counted in the memory ledger.
+- Stall rule (no fixed completion timeout: 8 MiB at 0.5 Mbit/s takes 134 s): while a frame is partial and we are
+  polling the peer, at least 16 KiB per 30 s must arrive (`YJS_STALL_MIN_BYTES`, `YJS_STALL_MS`), or the connection is
+  dropped. Time spent not polling does not count.
+- A dropped stalled connection gets no close frame (the client sees 1006 and reconnects). Accepted.
+
+## D-102: F2.1 and F4, small buffers and zero-copy fragmented writes
+- tungstenite read buffer 16 KiB (`YJS_WS_READ_BUFFER_BYTES`), `write_buffer_size` 0.
+- Messages over 32 KiB (`YJS_WS_FRAGMENT_BYTES`) go out as Text plus Continue frames split on char boundaries, each a
+  `Bytes` slice of the shared message, never a copy. A socket holds at most one fragment beyond the shared message.
+- Write-stall rule: while output is pending, at least 16 KiB per 30 s must be written, or the connection is dropped.
+  This bounds the connect sync exempted by D-087 and every other queued write.
+- Each socket is charged 48 KiB in the ledger (`YJS_SOCKET_OVERHEAD_BYTES`).
+
+## D-103: F4, one shared sync message per document state (replaced by D-121.4)
+The actor caches up to 4 whole sync messages, keyed by (version, lineage, disk_hash, savedSeq, missing, readOnly). All
+readers share one `Arc`; writers share one when their savedSeq matches. Cached messages count once in the document's
+`est_bytes`. Superseded messages are kept as `Weak` and stay counted while a socket still holds them. (Rejected: a
+multipart `Out::Sync{shared, tail}`; D-121.4 later adopted it.)
+
+## D-104: F2.2 and M8, socket and document caps
+- Sockets, checked after `prepare`, held for the socket's life, refused 1013: per IP 256 (`YJS_MAX_SOCKETS_PER_IP`),
+  per identity 64 (`YJS_MAX_SOCKETS_PER_IDENTITY`; shared link identities are exempt, bounded by IP and project), per
+  project 1,000 (`YJS_MAX_SOCKETS_PER_PROJECT`), each with its own reason text.
+- Documents: a read-only identity keeps at most 4 live documents opened for paths missing on disk
+  (`YJS_READER_MISSING_DOCS`); the fifth gets 1008 with the existing file-not-found reason. (Refusing every missing
+  path would break the shared reconnect row.) Distinct live documents per identity 64, or 256 for shared identities
+  (`YJS_MAX_DOCS_PER_IDENTITY`, `YJS_MAX_DOCS_PER_SHARED_IDENTITY`): 1013 "Too many open documents; close some tabs".
+  Process live documents 2,000 (`YJS_MAX_LIVE_DOCS`): 1013 with the existing server-busy reason. Each live document
+  is charged 64 KiB in the ledger (`YJS_DOC_OVERHEAD_BYTES`).
+
+## D-105: F2.3, presence lists kept incrementally and coalesced
+The list is kept incrementally (user id to count, plus an anonymous count) and the message is rebuilt only when it
+changes. Up to 32 members (`YJS_PRESENCE_COALESCE_ABOVE`) every join and leave is broadcast at once, exactly as Node
+does. Above 32 the joiner still gets its own list first (D-087); everyone else gets a trailing broadcast at most every
+250 ms (`YJS_PRESENCE_FLUSH_MS`). Broadcast time is charged to the process bucket.
+
+## D-106: F3a, an exact incremental index for the heaviest identity
+`overloaded_for` keeps its semantics (comparing parents): the process is in debt, and my spend is positive and at least
+the heaviest. It is kept as `totals: HashMap<key, u64 us>` + `order: BTreeSet<(u64, key)>` + one time-ordered expiry
+deque of spend slots drained lazily (O(log n) per slot). Integer microseconds (no float drift); `sweep` no longer
+clones every key. (Rejected: recomputing every 100 ms, still 7 ms per 100 ms under the mutex at 50k identities.)
+
+## D-107: F3b, share-link minting is rate-limited per account
+60 per hour and 500 per day per account (`SHARE_LINK_MINT_PER_HOUR`, `SHARE_LINK_MINT_PER_DAY`), counted only after the
+request validates. Over the limit: 429 with Retry-After and `{"error":"Too many share links created. Try again later."}`.
+Rust only.
+
+## D-108: The round-4 minors
+1. Frames refused Invalid or TooCostly are charged their full scan (not only `rest_ms` under `reduced`).
+2. History queue: at most 64 jobs per document; when full, a Save merges into the last queued Save (old text of the
+   first, new text of the last); restores are never merged; each record's time is charged to the process bucket.
+3. The scan aborts with `ScanError::TooLarge` once it holds more than 2 x `hard_structs` structs or 2 x
+   `max_new_ranges` delete ranges, refused as `Verdict::TooCostly` (scan memory at most about 144 MB).
+4. Live-file writes are atomic: a temp file in `<data_dir>/.write-tmp/` (same filesystem), the old file's mode copied,
+   fsync, rename, fsync the directory; `.write-tmp` is cleared at start-up; error codes unchanged. Nothing in Rust or
+   Node may treat `.write-tmp` as a project. `shutdown_timeout` 1 s becomes 5 s.
+
+## D-109: Round-4 follow-ups, not leaves now
+- apps/web sends its reconnect diff even when read-only; with D-101 a downgraded writer with over 256 KiB unsent gets
+  1009 and the "too large" message. A small web fix later, noted in the cut-over doc.
+- glibc kept 277 MB after F4's sockets closed. Cut-over note: try `MALLOC_ARENA_MAX=2` and measure RSS on Linux (see
+  D-114 and D-123).
+- Residual accepted: a writer of a large document alternating edits and non-reading connects pins memory for up to one
+  stall window; D-103 makes it visible to the ledger.
+- Counting the scan's vectors in the ledger (D-108.3) is deferred.
+
+## D-110: Speed mode (the owner's goal: the Rust server in production by morning)
+Quality rules unchanged: tests fail first, no bound loosened, decisions recorded. Process changes:
+1. Up to 4 agents at once. Long poles start first; file overlaps are resolved by function-level ownership, and leaves
+   may run beside PERF-1 on the same files if they keep their edits composable; a merger combines them.
+2. R3-C is split: R3-C1 = X1 + D-108.1 (frames.rs); R3-C2 = X2, X5, X3 (budget.rs, authorize.rs, route.rs `connect`,
+   reader fields). F3 (D-106) follows R3-C2.
+3. No local 25-minute full verification: each leaf and merge runs the affected suites and clippy; Linux CI runs the full
+   suite on every push.
+4. After every merge the integration tip goes to the owner as a fast-forward of `feat/rust-server` (WIP marked as such).
+5. Release-build and HEAVY_EXCLUSIVE acceptance runs (latency, attack, RSS rows) run once, on the final tip.
+
+## D-111: PR candidates are squash commits (amended by the owner's decision)
+Until now each PR head merged the integration branch with `--no-ff`, so feat/rust-server's public history carries 75
+commits that touch `.swarm/` (159 files with machine paths; no secrets, tokens or e-mail addresses found). From now on
+`.swarm/prhead.sh` builds each candidate as one squash commit on top of the PR head: still a fast-forward, with no
+`.swarm/` and no integration history.
+Amended (the owner's decision): feat/rust-server's history stays as it is (no force-push), and PR #12 is squash-merged
+into main, so main never carries the `.swarm/` commits. Candidates stay one squash commit each.
+
+## D-112: The verification plan is fixed: don't over-verify
+- Per leaf: its own failing-first tests, `cargo test` for the touched modules, the parity files for the touched area,
+  and clippy. Node parity runs only when a leaf changes parity test files or Node seams. No full `test/ws/` run after a
+  merge, no repeated acceptance runs.
+- Per candidate: Linux CI on push (full suite) and the cloud reviewer on the delta.
+- Once, at the end: one release-build HEAVY_EXCLUSIVE run of the WS-14 rows. No other benchmark or timing runs.
+- Don't redo expensive work: never delete a build cache mid-task, never share a cargo target dir between checkouts, and
+  before any long run check that its result can mean something.
+- A small fix (a few dozen lines) is one worker, no review lens. Review lenses only for the big leaves.
+Amended: Rust leaves and merges run the whole `cargo test`. Twice a leaf's touched-module tests missed breakage in a
+neighbour (R4-M3 broke rf04_refusals; R6-I broke r3_readers), and the whole unit suite takes about 20 s once built.
+Parity stays limited to the touched area.
+
+## D-113: The fifth yrs patch (X0 chained-run squash, X4 surrogate cuts) is merged; the interim charges go
+Merged at `fdc31ad` from `yrs/squash-run-surrogate` @ 9778849 (only `rust-server/vendor/**`, `rust-server/docs/**` and 7
+lines of the bench fixtures). Measurements: X0 at a 40k run 102 to 8.1 ms and RSS 1,050 to 12 MB, linear; X4 at 1,000
+cuts 239 to 0.42 ms; yrs upstream tests pass with all 5 patches; the 80 bench fixtures are hash-identical. Estimator
+changes (leaf R3-D):
+- X0: drop the interim run_bytes x run_len / 2 term; charge `merge_moves` per absorbed block, at most 2 x run bytes.
+  Residual, as in pristine yrs: a run extending a large earlier block of the same client may reallocate it once per
+  frame.
+- X4: drop the interim full-piece x2 charge; an in-pair cut now costs what a boundary cut costs, which the existing
+  string term covers.
+
+## D-114: The global allocator is mimalloc (reversed by D-123)
+glibc kept 277 MB resident after F4's sockets closed, and the X0 spike stayed at 2.8 GB ten seconds later; on an 8 GB
+shared VPS that makes spikes sticky. Decision: `#[global_allocator]` = mimalloc for the whole binary, apply processes
+included. v2 purges freed pages after a short delay (env `MIMALLOC_PURGE_DELAY` tunes it). Rejected: jemalloc (build
+complexity in the Docker builder) and `malloc_trim(0)` after large frames and closes (glibc-only, takes the arenas'
+locks). RSS numbers measured before this are re-measured in the single final release run. Check: one RSS-after-spike
+release row (leaf R4-A1). D-123 reversed this after measuring.
+
+## D-115: R3-C2's readings of D-094/D-097, accepted
+1. Spend is recorded and compared under one key, `shed_key()` (the parent `links:<minter>` for a write link), in
+   `note_spend` and `overloaded_for`: a minter's spend across its links is summed and that minter is shed (X5). A
+   link's kill counts toward the parent only while the link is below `kills_to_cooldown` and not cooling, so cooling
+   the parent takes 4 distinct links (X2). D-106's index is keyed by `shed_key()`.
+2. The reader pool is a separate budget of 25% of the process bucket's capacity and refill; the writers' process bucket
+   is NOT reduced to 75%. Reader charges go only to the session, a `read:user:` identity's own bucket, and the pool;
+   never to the process bucket or the spend records. New reader connects are refused 1013 while the pool is empty (the
+   "or the process bucket is in debt" part was removed by D-118.G5), then pass a per-client-IP bucket (burst 120,
+   refill 3/s). Env: YJS_READER_IP_BURST, YJS_READER_IP_REFILL_PER_S, YJS_READER_POOL_PCT (capped at 100).
+3. `read:user:` readers keep their identity's debt and cooldown gate; only `read:link:` is ungated (D-094).
+4. Two existing tests changed because D-094 replaced D-086.3, not because a bound was loosened: budget.rs
+   `read_identities_have_no_parent` and `rf2_read_link_in_debt_is_refused_at_connect` (now asserts the viewer is charged
+   and syncs). Stale titles are fixed in L0.
+
+## D-116 to D-118: Cloud review of deltas 2-3 (963f3d3, 464a002)
+
+## D-116: Document caps are keyed by the shed key, with a fair share and headroom (G1 Critical, G2)
+- Key: a document cap counts under the socket's `shed_key()`: `user:<id>` for an account, the parent `links:<minter>`
+  for all of a minter's write links together, `read:link:<id>` per read link, `read:user:<id>`.
+- Counting (G2): a key holds a document only while at least one of its sockets is attached to it, dropped when the
+  key's last socket on that document detaches (amended by D-121.3). Joining an already-live document counts toward the
+  joiner's key but is never refused for the process cap or headroom (only new documents are).
+- Caps per key: 64 for `user:`/`read:user:`, 256 for `links:<minter>` and for each `read:link:`; and never more than a
+  fair share of MAX_LIVE_DOCS / 8 (250 at 2,000).
+- Headroom: once the process holds 90% of MAX_LIVE_DOCS (1,800), a new document opens only for a key holding fewer than
+  8 documents, so light users can always open their files.
+- Missing paths: readers keep 4 per key (D-104); writers get 16 per key.
+- Refusals keep D-104's codes and reasons.
+- Active share links: at most 100 unexpired, unrevoked links per account; minting a 101st gets 429
+  `{"error":"Too many active share links. Revoke some first."}`.
+- Env: YJS_DOC_FAIR_SHARE_DIV (8), YJS_DOC_HEADROOM_PCT (90), YJS_DOC_LIGHT_USER_DOCS (8), YJS_WRITER_MISSING_DOCS (16),
+  SHARE_LINK_MAX_ACTIVE (100).
+
+## D-117: Frames in flight are counted at 8x their size in the ledger (G3)
+Parse, scan, reduce and estimate hold about 7x a frame's text (51 MB per 7 MB frame). Decision: (1) a frame in flight
+holds a memory-ledger charge of 8x its bytes from receipt until its processing ends; (2) the default process in-flight
+cap becomes `min(configured, memory_budget / 8)` (amended by D-126); (3) the scan builds its per-struct records once,
+not twice. Env: YJS_INFLIGHT_LEDGER_WEIGHT (8).
+
+## D-118: Client IP from the peer address; the reader gate is decoupled from process debt (G4, G5)
+- G4: with no proxy header, the client IP is the TCP peer address, so readers without X-Real-IP are not all keyed
+  "unknown".
+- G5 (amends D-115.2): new reader connects are refused only when the reader pool is empty (or the per-IP bucket), never
+  because the writers' process bucket is in debt: writers control that bucket, so the coupling let about 3 accounts lock
+  every new viewer out.
+
+## D-119: PERF-1's remaining failures: shed expensive senders first, floor the process bucket, measure from a quiet client
+1. The honest-burst refusal was a harness artifact (the first test installed the 50k-edit base as one 700 KB frame).
+   The `baseFrames` install (1,000 edits a frame, then the select-all delete) is ratified: the web client sends its
+   whole state debounced 50 ms, so one 50k-fragment frame is an offline session, not a must-accept frame.
+2. Process shedding sheds expensive senders first. When the process bucket is in debt, the identity shed is the
+   heaviest (by shed key and own apply time) among keys that sent an expensive frame in the spend window (predicted
+   above `large_frame_ms`, or a gate-only frame over 25 ms); keys that sent only cheap frames are shed only when no
+   expensive sender exists. The process bucket is floored at -capacity, so deep debt clears within about capacity x 2 /
+   refill (about 6 s at cores 2), inside the 10 s spend window. (Rejected: exempting spend under the identity's own
+   refill.) D-093.4 holds.
+3. The latency harness runs the attack and flood clients in a separate process, so the typists' round trip is not
+   measured on a busy event loop. The bound stays p99 400 ms at 4x. Timing rows run once, in the final release run, on
+   a quiet machine.
+4. Kept: spend counts `session_ms` (rest only), and `yjs_frame=debug` / `yjs_budget=debug` diagnostics.
+Approved as is. Known limit for the docs: a single offline-merge frame of tens of thousands of fragments can still be
+refused and reset the document (see D-120).
+D-119 note: the -capacity floor does not apply when process_capacity_ms is 0. Tests use 0 to mean "every charge sheds";
+a floor of -0 would make debt impossible. The floor applies whenever the capacity is positive (always, in production).
+
+## D-120: The web client stops after repeated cost refusals of a large local change and offers the tab's text (W-1)
+Production at the time ran Node without Phase C, so it had no cost refusal at all: a huge offline merge was applied
+there, slowly. On Rust, a refused offline merge looped (refuse, close 1013, backoff, reconnect, re-send) and the offline
+text was lost on reload: a regression for that edge case. Decision (leaf W-1, apps/web only): a 1013 close while the
+connection has an unacknowledged local send of at least 256 KiB counts as a cost refusal; after 3 consecutive ones the
+client stops reconnecting and shows the existing "Download your version" notice with the tab's text and "This change
+was too large to merge live. Download your version to keep it, then reload to see the shared document." Unlike 1009,
+HTTP autosave does not resume (a whole-file save could overwrite collaborators' newer edits). Other 1013 closes keep
+today's backoff. D-133 narrows which 1013 closes count.
+
+## D-121: Cloud review of deltas 4-6 (release builds): four Critical, two Important
+1. H1 (Critical): only Text and Binary messages mark a socket's partial bytes delivered; Ping/Pong/Close never do, so
+   control frames between fragments cannot reset the count, release draws or clear the stall window.
+2. H2 (Critical): (a) an unfinished message lives at most 120 s from its first byte, paused or not
+   (YJS_PARTIAL_MAX_MS); (b) when a draw cannot be satisfied, the holder with the most drawn bytes in that budget whose
+   unfinished message is at least 2 s old is evicted (connection dropped) and the draw retried; only if no holder is
+   evictable does the requester wait, and its waiting counts toward its own 120 s; (c) the per-IP partial budget
+   becomes 16 MiB (process / 16). An honest frame of 8 MiB then needs about 70 KB/s.
+3. H3 (Critical, G1 by churn): a document is charged to the key that created it until it unloads (not only while
+   attached); at a cap (key, fair share, headroom or process), clean documents with no attached socket are unloaded
+   first, least recently used, instead of refusing; an unedited missing-path document unloads as soon as its last
+   socket leaves. The writer missing-path count follows the same charging.
+4. H4 (Critical, F4): replaces D-103. The connect sync goes out as a shared payload: a per-socket head (the JSON fields
+   before `data`), the document's cached `data` as a shared `Arc<str>` sliced zero-copy into fragments by the sink, and
+   a static tail: `Out::Sync { head, shared, tail }`. The shared part is counted once in the document's estimate; per
+   socket only the head, tail and one in-flight fragment are queued.
+5. H5 (Important): X-Real-IP is trusted only when the TCP peer is in `TRUSTED_PROXIES` (comma list of IPs or CIDRs;
+   default `127.0.0.1,::1`); otherwise the client IP is the peer address. Every caller passes the peer (HTTP rate
+   limits, reader bucket, socket caps, partial budgets).
+6. H6 (Important): the per-project socket cap (1,000) counts only link identities (`links:...`, `read:link:...`);
+   owners and collaborators are exempt (each bounded by the 64-per-identity cap).
+
+## D-122: The shared-process kill row pins large_frame_ms
+The apply-process test "a tab on another document keeps editing through the kill" tests the shared-process kill: with
+`YJS_APPLY_WORKERS=1` both documents share one apply process, the attack frame's kill replaces it, and the other tab
+keeps editing. Under D-093.2 the attack frame moves its document to a LARGE process, so the watched process is never
+killed and the row times out. Decision: that row's server pins `large_frame_ms` far above the attack frame's prediction
+(`YJS_TEST_LIMITS`), so it keeps testing the shared-process path. This is test setup, not a loosened bound. The
+LARGE-process kill path gets its own row.
+
+## D-123: Amends D-114: keep the system allocator; trim glibc on Linux after large releases
+RSS-after-spike row (release, macOS; 20 documents of about 27k structs, sockets closed, 15 s): system allocator idle
+12.0 / peak 173.7 / after 167.4 MB; mimalloc idle 13.1 / peak 309.5 / after 309.0 MB. On this workload mimalloc raised
+the peak 78% and returned nothing while idle. Higher peaks are the bigger risk on an 8 GB VPS. Decision: revert
+mimalloc. On Linux only, a background task checks the memory ledger every 10 s and calls `malloc_trim(0)` when the
+ledger total has fallen at least 64 MiB below its peak since the last trim (rate-limited; no per-frame calls). The
+cut-over environment sets `MALLOC_ARENA_MAX=2`. Checks: a Linux-only unit test (free about 200 MB of small blocks,
+trim, RSS drops at least 100 MB); the RSS parity row waits until the documents have unloaded and runs on Linux only;
+the VPS rehearsal measures RSS after a spike on the real host.
+
+## D-124: The scan caps have a floor of 65,536
+D-108.3's caps (2 x hard_structs, 2 x max_new_ranges) pre-empted the ceiling check when the configured ceiling is tiny
+(a test with hard_structs=0 saw a TooCostly strike instead of D-074's reset without a strike). The scan cap only bounds
+scan memory, so it is `max(2 x limit, 65,536)`: at most about 5 MB of scan records, and a small configured ceiling is
+still enforced by the ceiling check. Production's default hard_structs (about 1M) is unaffected.
+
+## D-125: The in-flight acceptance row models 32 independent clients
+The final run's in-flight row (1 of 32 saved) was not a ledger refusal: (1) all 32 sockets came from one IP, so the
+per-IP partial budget (16 MiB) let only about 2 of the roughly 7 MB frames arrive at once and the rest were evicted;
+(2) the row's 165,000-struct frame exceeds max_new_structs (150,000) and is refused on its own. Decision: the row sends
+each socket with its own X-Real-IP (loopback is a trusted proxy by default) and frames within max_new_structs (about
+6.4 MB); it asserts that each frame's content was applied and that no `saved` ever carries a refused frame's seq. Its
+bounds (all saved; peak RSS within the bound) are unchanged. Known limit (cut-over doc): behind one IP, concurrent
+unfinished uploads share 16 MiB, so two or three users of one NAT sending multi-MB whole-state frames at once wait or
+are evicted; `YJS_PARTIAL_IP_BYTES` tunes it.
+
+## D-126: The process in-flight cap is budget / (2 x weight)
+With the 32-client row (150k-struct frames of 6.2 MB, default 1536 MiB budget) all 32 frames were applied and saved with
+no refusal, but RSS peaked at 1744 MB against the bound of 1548 MB: the cap of budget / 8 lets frames charged 8x fill
+the whole budget by themselves, and in-flight charges never refuse growth (D-089). Decision: the default process
+in-flight cap becomes min(configured, memory_budget / (2 x YJS_INFLIGHT_LEDGER_WEIGHT)), 96 MiB at the defaults, so
+in-flight processing holds about half the budget and backpressure serializes the rest (honest frames wait; none is
+refused). Amends D-117.2.
+
+## D-127: Vendor tungstenite 0.29.0 with a read-buffer shrink after large frames
+Measured (release, macOS): a writer socket that received one roughly 8 MiB frame keeps about 9-10 MiB of live memory
+after the update is saved and the socket is idle (10 sockets: +89.9 MiB against a small-frame control; 40 sockets: +390
+MiB). Cause: `FrameCodec::read_frame` reserves the frame length in `in_buffer`, then `split_to(len)`; once the message
+is dropped, `in_buffer` holds the only reference and later reserves reuse the whole allocation, so it lives until the
+socket closes, counted by no budget. Our code cannot reach the private buffer. Decision: vendor tungstenite 0.29.0
+under `[patch.crates-io]` in `rust-server/vendor/tungstenite` (with its licences, as D-047 did for yrs). Patch: in
+`read_frame`, after `split_to(len)`, when `in_buffer.capacity()` exceeds max(in_buf_max_read, 64 KiB), replace it with
+a fresh `BytesMut::with_capacity(in_buf_max_read)` holding the leftover bytes (at most about 16 KiB copied), so the
+large allocation is freed when the delivered message drops. Rejected: charging each socket its largest message in the
+ledger, rebuilding the stream when idle, recycling sockets. Upstreaming the patch is the owner's call.
+D-127 note: the check reads the buffer's capacity before `split_to` (after it, only the tail's room shows). The
+vendored tungstenite is a non-default workspace member so `cargo test -p tungstenite` works through cargo.sh, and its
+two deprecated `usize::max_value` uses became `usize::MAX` for clippy. Measured after the patch: idle live heap per
+socket after one roughly 8 MB frame is 115 KB below the small-frame control (was +9.4 MB).
+
+## D-128: The owner's decisions on the final run's three open bounds
+1. Sustained-attack latency ships as a documented known limit. At a 4x emulated slowdown (macOS) under a sustained
+   multi-identity attack, honest typists stay connected (no 1013) with p99 587 ms (cores 2) and 977 ms (cores 4), p50
+   37-45 ms, back to about 40 ms after the attack; the 400 ms target is not met. Production Node has no such
+   protection. Follow-ups after cut-over: per-identity fair queueing in apply slots and the actor mailbox, earlier
+   shedding at higher core counts, and a re-measurement on the real 2-core VPS.
+2. The in-flight row's RSS bound is D-092's approved bound, idle + budget x 1.6 (the documents' real memory exceeds the
+   ledger's per-struct estimate by about 25% on macOS). Re-measure bytes_per_struct with allocator slack on Linux after
+   cut-over.
+3. The H1 partial-frame row's RSS bound is 128 MB, measured (live heap within the budgets at about 1.3x the partial
+   sum; the rest is macOS allocator retention after the eviction burst).
+4. The VPS checks are approved as recommended: TRUSTED_PROXIES set to the address the container sees from the reverse
+   proxy, with the port unreachable from outside, and an RSS-after-spike reading.
+
+## D-129: Apply processes trim too, and inherit MALLOC_ARENA_MAX
+VPS rehearsal on 27c3ba6 (Linux, production defaults; 20 documents x 27k structs, sockets closed, past the 60 s GC): the
+main process fell back to 19.6 MB (D-123's trim works), but each of the two `--collab-worker` processes kept 59.5 MB RSS
+(RssAnon 54.7 MB), flat. Causes: `memtrim::spawn` runs only in the main process, and the pool's `env_clear()` drops
+MALLOC_ARENA_MAX for workers. Decision: (1) first establish whether the workers' mirrors are actually freed after their
+documents unload; a mirror still live after unload is a bug and is fixed first; (2) on Linux, a worker calls
+`malloc_trim(0)` after dropping mirrors, rate-limited by the same rule (64 MiB released since the last trim, or at most
+once per second); (3) the worker spawn passes MALLOC_ARENA_MAX (and only that) through `env_clear`.
+
+## D-130: Cloud review of delta 7: eviction picks attacker IPs first; IPv6 keyed by /64; doc fixes
+No Criticals; the tungstenite patch reviewed correct.
+1. Eviction victims (Important): when a partial draw must evict (D-121.2b), the victim is chosen among holders at least
+   2 s old: first the client IP holding the most drawn bytes in the full budget, then, within that IP, the holder with
+   the lowest progress rate. A steadily progressing whole-state frame from an IP holding a small share is no longer the
+   first victim.
+2. IPv6 keys: every per-IP key (HTTP rate limits, the reader bucket, socket caps, partial budgets) uses an IPv6
+   address's /64 prefix (partial budgets later use /56, D-134); IPv4 is unchanged. IPv4-mapped IPv6 is keyed as IPv4.
+3. Docs: the cut-over doc's TRUSTED_PROXIES line was wrong: under the compose port publish the container sees the
+   Docker bridge gateway (production: 172.18.0.1, measured), not loopback; set TRUSTED_PROXIES to it, keep the port
+   published on 127.0.0.1 only, and optionally pin the compose network's subnet so the gateway stays stable. Same for
+   ws-limits.md. The vendor README lists both changed files. The pre-fix eviction behaviour goes into the known limits
+   for the release that ships before this fix.
+
+## D-131: Timed rows are made reliable on shared CI runners, never widened
+Three wall-clock rows failed once each on GitHub's shared runners and passed elsewhere: a history diff test (416 ms vs
+300; 12 timed tests ran in parallel); attack.test.ts exactRangeMerges in debug (the seed was refused 1013 by the CPU
+budget); budget.test.ts "an identity in debt is not served ... recovers as the bucket refills" (6 vs 5, a refill-edge
+count). Decision: bounds stay; measurement gets robust.
+1. Timed Rust tests in a group run under one process-wide mutex and assert the minimum of 3 runs.
+2. Parity setup (seeding a document) is not what a row measures: the seed retries a 1013 slow-down with the
+   refill-based backoff a real client uses. The measured attack frame's assertions are unchanged.
+3. Counts that depend on bucket refill are compared with the value computed from the elapsed time the test itself
+   measured, not a fixed constant.
+D-131.3 amended: budget.test.ts's row has no fixed 5: it asserts `watcher.count("update") == relayed`, both measured; on
+a slow runner the identity refills out of its shallow debt before an early socket's near-limit frame arrives, so it is
+served. Instead of inferring per-frame costs, the row's own test limits lengthen the in-debt window
+(identity_refill_ms 10, was 100), so a debt of tens of ms takes seconds to clear, far beyond runner jitter; the
+recovery half polls until the identity is served again, within a timeout derived from the refill. The equality
+assertion stays exact.
+
+## D-132: IPv4-mapped IPv6 sharing the IPv4 bucket is an intentional Node/Rust difference
+Production runs Rust since the cut-over on 27c3ba6. CI on the redeploy candidate (2b27965) failed one Rust parity row,
+"IPv6 clients share a bucket per /64 > leaves IPv4, IPv4-mapped IPv6 and anything else unchanged" (429 vs 401): since
+D-130.2 a mapped address (::ffff:a.b.c.d) is keyed as a.b.c.d. Decision: keep D-130.2 (a mapped address is the same
+IPv4 client; separate buckets would let one client double its limits). It is an intentional difference from Node, which
+keeps them apart. The row asserts Node's behaviour on Node and the shared bucket on Rust; the parity inventory records
+the difference.
+
+## D-133 to D-135: Cloud review of delta 8 (2b27965)
+Three Importants and a minor, decided 2026-12-18. Production runs Rust 27c3ba6. No Criticals; D-129, D-131, presence,
+the budget index, pool and mirrors reviewed fine.
+
+## D-133: The client counts only refusals of its own frame (W-1 fix; priority)
+W-1 counted any 1013 while a large local send was unacknowledged; on a large document every v2 keystroke frame is at
+least 256 KiB, so other people's actions (a co-holder's "Too many costly changes; slow down", another writer's reset,
+"Server busy") could stop an honest tab for good. Server: when a refused frame triggers a document reset, the sender is
+closed 1013 with a distinct reason, `TOO_COSTLY_RESET` = "Update too costly to apply; document reset", and every other
+socket keeps "Document reset; reconnect". Client (apps/web): W-1 counts a 1013 only when its reason is "Update too
+costly to apply; reconnect" or the new sender-reset reason, with the unacknowledged large send as today. Intentional
+Node/Rust difference (Node sends the sender the plain reset reason); parity rows that assert the attacker's close reason
+accept the Rust reason on Rust.
+
+## D-134: Eviction never takes a steadily progressing holder while a stalled one exists; partial budgets keyed by /56
+D-130 still let a stalled attacker set evict an honest upload when each attacker IP held less than one honest upload
+(64 IPs x 4 MiB - 1 stalled; an honest 8 MiB at 1 MiB/s dropped at 6 s). Decision: (1) a holder's recent progress rate
+(bytes in the last 2 s window) at or above PROGRESS_FLOOR (32 KiB/s; env `YJS_PARTIAL_PROGRESS_FLOOR_BYTES_PER_S`) makes
+it protected; victims come from unprotected holders first (by D-130's order), and only if none exists from protected
+holders; (2) the partial budget's per-IP key uses an IPv6 /56 (one residential allocation) instead of /64; rate limits,
+the reader bucket and socket caps stay at /64 (D-130.2).
+
+## D-135: The history queue is bounded by bytes and restores coalesce; mint count and insert are atomic
+(1) HistoryQueue: besides 64 jobs, the queued jobs' text bytes are bounded per document (`HISTORY_QUEUE_MAX_BYTES`,
+default 64 MiB; env `YJS_HISTORY_QUEUE_MAX_BYTES`); when either bound is hit, a Save merges as today and a Restore
+coalesces with the last queued Restore (keeping the earliest "before" and the latest "after"); anything merged away is
+logged at WARN with the document and counts. (2) Share-link minting counts active links and inserts in one SQLite
+transaction (BEGIN IMMEDIATE), so concurrent mints cannot exceed 100.
+
+# Live collaboration after the cut-over (D-200 on)
+
+## D-200: How the collaboration stages are delivered
+The Rust live-collaboration stack (`rust-server/src/ws/**`, `apps/web/src/lib/collaboration/**` and the editor UI that
+shows collaboration state) moves forward in four stages, each one squash commit on top of `feat/rust-server`: A
+(notices in the client and the recovery-file notice), B (small WebSocket fixes), C (protocol v3: binary frames,
+incremental sends, state-vector sync) and D (the remaining WebSocket items, re-measured on v3). The Node server stays
+frozen; every intentional Node/Rust difference is target-aware in the parity suite and listed in
+`docs/phase-r-parity-inventory.md`.
+
+## D-201: The web client tells the user what happened to a collaboration
+A module-level notice store in the web client (`collaboration/notices.ts`, re-exported by `yjs-setup.ts`) records what
+the old code dropped silently: a tab released to the background whose offline restore replaced newer text; a tab
+stopped by 1008 (with the server's reason, so the next protocol bump tells old tabs to reload), by 1009, or by the third
+cost refusal (W-1's gap: a tab detached at that point is now offered its text); a writer whose share link became
+read-only while it had unsaved edits (its reconnect diff is no longer sent, which is what a downgraded writer was
+closed 1009 for); a failed save (1011, cleared by the next `saved`); a background tab still offline with unsaved edits;
+and a recovery file the server kept for this file (D-202). An attached tab keeps its existing callbacks; the store adds
+the rest. Notices of the open file show in the editor's notice bar, others in a stack naming the file. Notices holding
+the tab's text offer "Download your version" and keep the unload prompt up until downloaded or dismissed. The unload
+prompt is installed only while a collaboration lives or such a notice exists, flushes pending sends first and sets a
+non-empty `returnValue`. A reopened file reconnects at once and replays the last presence list. Logout asks first when
+anything is unsaved, and discards collaborations only after the logout request succeeds.
+
+## D-202: An in-app notice of a server recovery file (Rust only)
+The startup scan of `DATA_DIR/recovery/` builds an in-memory index (`ws/recovery.rs`). A sync to an account writer
+(owner or collaborator by account, never a share link or a reader) carries `"recovery":[<unix ms>, ...]` (newest first,
+at most 8) when the file has recovery copies; otherwise the sync is unchanged. The client frame
+`{"type":"recovery","op":"get"|"discard","at":N}` (account writers only, one in flight per socket) is answered with
+the copy's text (at most 4 MiB, else `"error":"tooLarge"`) or, for a discard, by deleting the copy and its sidecar
+(`"gone":true`). File IO runs off the document's thread; replies go through the send-buffer rule. Deleting a project
+drops its entries.
+
+## D-203: Saves retry after a failure; no-op seqs are not kept; the `applied` acknowledgement
+(1) A failed save (sockets closed 1011, the document stays dirty) arms a retry after `min(60 s, 2 s × 2^(n-1))`
+(n consecutive failures, reset by a successful save), and a writer's frame that changes nothing on a dirty document
+with no save armed arms one; before, a 1011 left the document dirty until the next edit or its GC. (2) A no-op update
+on a clean document is acknowledged at once and adds no applied-seq entry, so fresh sessions no longer grow that
+table. (3) A writer's sync carries `"ackApplied":true` (Rust only), and the server answers a writer's update frame
+with a `seq` by `{"type":"applied","seq":n}` (coalesced like `saved`) unless `saved` went out at once. (4) The web
+client keeps a released tab until the server's `saved` (it used to end it once the send left the browser's buffer,
+which a half-open socket or a failed save made a loss), and with `ackApplied` its unload prompt counts edits the
+server has not applied, instead of guessing from the socket's buffer.
+
+## D-204: Restore relays are marked; one History group per session's restores
+The relay of a restore is `{"type":"update","data":[..],"restore":true,"replaced":<bool>}` (Rust only), so a
+co-writer's tab can say "Another writer's offline changes replaced this file's text" when `replaced` is true. A
+session's replacing restores on one document within 5 minutes share one History group (the group ids live on the
+server's collaboration registry, so a document reset does not split them); `history::record_edit_in_group` records
+with a given group and leaves every other caller unchanged.
+
+## D-205: Per-link anonymous session keys; separate refusal reasons
+An anonymous socket's session key is scoped by the share link that gave it its permission, `anon:<linkId>:<sid>`
+(Node: one `anon:<sid>` namespace). Client-id ownership (`owner_sid = sid:<sid>`, D-050) stays global across users and
+links, so anyone who learns a tab's session id could claim its client ids or evict its claims; the per-link key only
+scopes which saved seqs the id reads. The sid travels only in that tab's WS URL (low risk). Three new 1008
+reasons replace reuses: "Update adds changes from too many clients" (the client cap, was "Update could not be read"),
+"This tab used too many client ids; reload the page" (an update under a client id this session claimed and the claim
+cap evicted, was "Update contains another tab's changes"), and "Update exceeds a structural limit" (scan limits such as
+clock + length past 2^31, Skip structs, GC length caps, unordered or overlapping delete ranges, were "Update could not
+be read"). Truly unreadable bytes keep "Update could not be read".
+
+## D-206: Deleted files stay deleted
+Deleting a file or folder records a tombstone for its canonical path (30 days, at most 10,000, persisted best-effort
+in `DATA_DIR/.ws-deleted.jsonl`, compacted at start-up; deleting the project drops them). A socket that would open or
+join a document whose file is not on disk at a tombstoned path (or under a tombstoned folder) is closed 1008 "This
+file was deleted", so a tab that was offline at the delete no longer brings the file back with its restore; the web
+client shows the reason and offers the tab's unsaved text (D-201). A file that exists on disk is never refused.
+
+## D-225: The tombstone file stays bounded whatever calls it
+A (project, path) recorded again within `REFRESH_MS` (1 hour) is not appended again (its in-memory time is refreshed);
+appends are counted in bytes and past `COMPACT_BYTES` (8 MiB) the file is rewritten from the in-memory map (temp file,
+fsync, rename); `load` reads line by line, at most `LOAD_MAX_BYTES` (64 MiB, one WARN past it), then rewrites compacted.
+At most `MAX_PER_PROJECT` (1,000) tombstones per project (that project's oldest dropped); at the global 10,000 the
+evicted entry is the oldest of the project holding the most, so one project's moves or deletes cannot evict another
+project's tombstones. Why: PR #28 review: the move route records on every call, and 301,969 moves of one long path grew
+the file to 1.1 GiB and the restart to 1,112 MiB. `live-text.test.ts` (Rust only) moves a file back and forth for 60 s
+and checks the file stays under `COMPACT_BYTES` and a restart stays within idle + 64 MiB. D-205.1's text above is
+corrected: client-id ownership is global across users and links.
+
+## D-400: Versioned schema migrations (Rust only)
+Decision: `rust-server/src/db/schema.rs` keeps `pub fn migrate(conn: &Connection) -> rusqlite::Result<()>` as the
+entry point (its callers do not change) and runs an ordered list of numbered migrations:
+```rust
+pub struct Migration { pub version: u32, pub name: &'static str, pub up: fn(&Connection) -> rusqlite::Result<()> }
+pub const MIGRATIONS: &[Migration] = &[Migration { version: 1, name: "baseline", up: baseline }, /* 2, 3, ... */];
+pub fn latest() -> u32;                                           // the last entry's version
+pub fn current_version(conn: &Connection) -> rusqlite::Result<u32>; // 0 if the table is missing or empty
+pub fn run(conn: &Connection, migrations: &[Migration]) -> rusqlite::Result<()>; // migrate() = run(conn, MIGRATIONS)
+```
+1. The table: `CREATE TABLE IF NOT EXISTS schema_version (version INTEGER PRIMARY KEY, name TEXT NOT NULL,
+   applied_at TEXT NOT NULL DEFAULT (datetime('now')))`, one row per applied migration. The current version is
+   `COALESCE(MAX(version), 0)`.
+2. `run` applies each migration in its own `BEGIN IMMEDIATE` transaction: create `schema_version` if missing, read
+   the current version inside the transaction, skip the migration if it is already applied, else run `up` and
+   insert its row, then commit. On an error the transaction rolls back (nothing of that migration stays), the
+   error is logged with the version and name (whichever step failed: the migration, its row, or the commit), and
+   `run` returns it: the server does not start. Versions must be 1, 2, 3, ... in order (checked by a unit test, not
+   at run time). A recorded version whose name differs from this binary's migration of the same version also stops
+   start-up with an error naming both: two branches shipped different migrations under one number (review of
+   PR #22).
+3. Because the version is read under the write lock, two processes starting at once serialise (the second waits
+   on `busy_timeout`, then finds the work done). This replaces Node's check-then-ALTER race (followups §2b).
+4. A database whose version is above `latest()` (a newer Rust ran on it) is accepted with a WARN log: every
+   migration is additive (D-401), so older code still works on a newer schema. This keeps rollback between Rust
+   builds possible.
+5. Migration 1, `baseline`, is the pre-D-400 body of `migrate` unchanged: the `CREATE ... IF NOT EXISTS` batch,
+   the `add_column_if_missing` calls and the template-slug index. It must stay idempotent, because it is what runs
+   on every database without a version row: fresh, created by Node at any release, or by Rust before D-400.
+   Never edit a migration once it is on `feat/rust-server`; changes go in a new one.
+Why: audit Phase 5 and followups §2b ask for one schema source with ordered, recorded migrations on the Rust
+side; later stages (access control, GitHub sync state, quotas) add tables. A table rather than
+`PRAGMA user_version` because it is visible and records when and what ran; Node ignores both.
+Applies to: Stage A (leaf A1) and every later migration.
+
+## D-401: Every migration keeps Node working (Node is the emergency rollback)
+Decision: Node runs its own idempotent init on whatever database it finds and knows nothing of `schema_version`.
+So every migration from version 2 on:
+1. only adds: `CREATE TABLE`, `CREATE INDEX` (on new tables or new columns only, and never UNIQUE on one of Node's
+   tables: a new column with a constant default would make Node's second insert fail), `ALTER TABLE ... ADD COLUMN`.
+   Never DROP, RENAME, change a type, or rebuild a table.
+2. A column added to one of Node's seven tables is nullable or has a constant DEFAULT; never NOT NULL without a
+   default, never a CHECK, REFERENCES or UNIQUE that a Node write could violate; no triggers. Prefer a new table
+   to a new column on a Node table: `templates/schema.test.ts` pins Node's exact columns, and a new column makes
+   that row target-aware.
+2b. A new table that references one of Node's seven tables (`users`, `projects`, `project_files`, `share_links`,
+   `collaborators`, `edit_history`, `edit_history_files`) declares `ON DELETE CASCADE`, or `ON DELETE SET NULL` on a
+   nullable column. Node runs with `foreign_keys = ON` and deletes projects and accounts (guest claim and cleanup)
+   without knowing the new table; any other reference would make those deletes fail after a rollback (review of
+   PR #22).
+3. Rust treats what Node may have written in between as valid: new columns may be NULL or default on rows Node
+   inserted, and rows of new tables may be missing or stale for objects Node created or changed. Key such rows
+   to a value Node keeps up to date (for GitHub state, `projects.github_last_sync_sha`) so staleness is
+   detectable, and fall back to the Node-era behaviour when it is.
+4. A backfill runs inside its migration and must be safe to have skipped (see 3).
+5. Each migration gets unit tests (from a fresh database and from the previous version), and
+   `tests/parity/test/compat/cross-server.test.ts` keeps running Node on the database Rust migrated, including Node
+   deleting a project and an account (a guest claim) that Rust wrote rows for.
+Why: the owner keeps Node as the rollback until they retire it; a migration that breaks Node's inserts or
+start-up would turn a rollback into an outage.
+Applies to: every migration after `baseline`.
+
+# Fixes after the cut-over (delta-9 review, D-207 on)
+
+## D-207: Size and memory refusals get their own reason
+The HARD ceiling and the memory budget refused frames through the same path as cost refusals, so the sender got
+"Update too costly to apply; reconnect" or "…; document reset", which the web client's W-1 counts. Under memory
+pressure caused by other documents, an honest tab on the largest document stopped for good after three keystroke
+frames. Now the sender of a HARD or memory refusal is closed 1013 "Document too large; reconnect" whether or not the
+document is reset; every other socket of a reset still gets "Document reset; reconnect". W-1 does not count it, so the
+tab keeps the normal backoff. Cost refusals keep their reasons (D-133).
+
+## D-208: Among protected partial-frame holders, the slowest goes first
+D-134 protected holders progressing at 32 KiB/s or more, but when every holder was protected D-130's order applied
+again and the IP holding the most bytes went first: 64 attacker IPs trickling 40 KiB/s each evicted a steady 1 MiB/s
+honest upload. Now unprotected holders go first in D-130's order, and among protected holders the lowest recent
+progress rate (over D-134's 2 s window) goes first; ties fall back to D-130's order. Residual: attackers that each
+trickle faster than an honest upload can still evict it, which costs them (IPs × the honest rate) of real bandwidth.
+
+## D-209: A process-wide history byte budget, counted in the memory ledger
+D-135 bounded each document's history queue (64 MiB) but not the process. `YJS_HISTORY_PROCESS_MAX_BYTES` (default
+128 MiB) bounds the text queued in all history queues together through one shared counter, which the memory ledger
+counts (seen by relief and the budget check, never by a document's growth refusal). A job that does not fit merges
+like a D-135 overflow (a Save into the last queued Save, a Restore into the last queued Restore) or, with nothing to
+merge into, is dropped with one WARN (the file is still saved; only that History entry is lost). A merge may still
+grow the total by the merged job's growth (the bound is soft for merges); every byte leaves the counter when its job
+is recorded, merged away, dropped, or its document's queue goes.
+
+## D-210: Test determinism after the cut-over
+`attack.test.ts` re-seeds exactRangeMerges in a fresh document and session when a seed is refused under load, instead
+of resending into a document whose ownership or strike state refuses it. `rf2_links_identity_cooldown_is_per_link`
+runs with budget capacities that measured frame time cannot exhaust, so only the strike and cooldown logic it pins
+decides (on a loaded runner the link's budget refused first). The budget refill row of `budget.test.ts`: see its
+entry below when present.
+
+# File handling (D-300 on)
+
+## D-211: Protocol v3 on the Rust server, with v2, for one release
+The Rust server accepts `?v=2` (the JSON protocol, byte-identical for v2 sockets) and `?v=3` (the binary protocol of
+PR #14, "Wire format v3" in `docs/reconnect-duplication-2026-12-04.md`) for one release; any other `v` is 1008
+OUT_OF_DATE. The web client speaks v3 only; removing v2 later is the owner's call. The v3 sync header is
+`lineage, full, diskHash?, savedSeq?, missing?, readOnly?, ackApplied?, recovery?` (the last two exactly as the v2 head
+for the same socket); a relay header is `{}` or `{"restore":true,"replaced":<bool>}` where D-204 sends its restore
+JSON. The server may answer a resume request with `full:true` for any reason, including a diff over
+`DIFF_SYNC_MAX_BYTES` (32 KiB since D-226); diffs are private, uncached and charged inside the connect-sync charge. v3 update
+frames are charged their own full time (`YJS_V2_CHARGE` governs v2 only). A v3 writer's frame is applied or the socket
+is closed 1008 MALFORMED; v2 keeps its silent ignores.
+
+## D-212: The web client's v3 half is PR #14's, rebased onto today's client
+The web client's `wire`, `registry` and `text` modules and its `yjs-setup.ts` changes from PR #14 (binary frames,
+incremental sends, the queue invariant around the sync handler, state-vector resume with close 4002) are ported onto
+the current client, keeping what was added since: W-1 with D-133's reasons, the editor binding seams, the notice store
+(D-201), recovery frames (D-202), drain-until-saved and `applied` (D-203), restore flags (D-204) and the files
+session's ownership checks. `saved`, `applied`, `restored`, `presence`, `awareness` and `recovery` stay JSON text
+frames, and the `restore`/`replaced` flags of a relay come from the v3 relay header.
+
+## D-213: Tests that drive the web client run against Rust only
+Once the shared web client speaks only v3 and the frozen Node server only v2 (it closes v3 with 1008 OUT_OF_DATE, which
+is what a rollback does to open tabs), the client-driven rows cannot run against Node. The `tests/parity` files that
+use the web client become Rust-only, and the web-client rows of Node's `ws-reconnect.test.ts` are skipped with this
+decision as the reason (test seams only; Node's source is untouched). Node's v2 behaviour stays pinned by the
+raw-protocol parity files (connect, protocol, sessions, save, live-text) on both targets, which keep their v2 clients.
+Why: the Stage C plan's Q15, and PR #20 showed CI runs the Node suite against the shared client.
+
+## D-226: A v3 resume diff is private only when it fits the per-socket charge (PR #30 review)
+Amends D-211.3. `wire::DIFF_SYNC_MAX_BYTES` is 32 KiB (was 256 KiB): a first sync with a matching lineage and a readable
+`sv` gets a private diff only when the diff is at most 32 KiB, which is inside the 48 KiB per-socket ledger charge
+(D-102); otherwise the socket gets the shared cached full sync (`full:true`). A private diff goes out through the same
+fragmented binary path as the shared sync, so the writer holds at most one 32 KiB fragment. Parity (Rust-only):
+`v3.test.ts` pins `sv=AA` with the document's lineage on a document over 32 KiB as `full:true`; `resources-sync.test.ts`
+holds 50 never-reading v3 sockets with `sv=AA` on a 250k-character document to the same RSS bound as the no-`sv` row.
+Why: `?v=3&lineage=<from any sync header>&sv=AA` made the diff the whole document (up to 256 KiB) as a private copy per
+socket, invisible to the ledger: 960 never-reading sockets on a 250k-character document grew RSS by 287 MiB against
+57 MiB without `sv`.
+
+## D-300 to D-303, D-315: Outside writes reach the live document (Stage A of the file-handling work)
+Reconnect follow-up 3 and audit C7, decided 2026-12-18. Before this, put_file, create_file and the GitHub pull and
+auto-pull wrote only the disk; an open document (held 60 s, or by any tab) kept the old text, and its next save wrote it
+back.
+
+## D-300: One entry point, `Collab::reload_locked`
+`Collab::reload_locked(&guard, project_id, path)` (path = a file, a folder, or the whole project) sends the new
+`DocCmd::Reload` to every open document there and waits for each answer. The caller holds the project guard and has
+finished writing. The actor (ws/doc/reload.rs) re-reads its file:
+- Missing: the document is discarded as a delete discards it (1008 "This file was deleted"), unless it was opened on a
+  missing path and never edited.
+- Present: the differing middle (common prefix and suffix in chars, offsets in UTF-16 units) is replaced in one
+  transaction on main and sent to every socket as an incremental update. The lineage does not change, so open tabs
+  apply it as a remote edit. The known deletes and the mirror follow, the line-ending style becomes the disk's, and the
+  document is clean against the disk: a save still waiting for the guard is cancelled, the save timer is cleared, the
+  disk hash, the previous content and the epoch are updated, and every socket gets `saved` as after a completed save.
+
+## D-301: Flush, write, reload under one guard
+put_file, create_file (files), the GitHub pull and auto-pull hold the project guard as an `Arc`. They call
+`flush_locked` for the path first, so unsaved edits reach the disk and history through the normal save. Then they write,
+then call `reload_locked`. put_file's history "old" is the disk copy read after the flush. The pulls reload even when the
+import failed half-way, then return its error. A client edit that lands between the flush and the reload is replaced:
+the outside write wins.
+
+## D-302: The web client does not save over HTTP while a collaboration may write the file
+`collaborationOwnsFile(state)` (yjs-setup.ts) is true from a collaboration's creation until it stops for good (1008 or
+1009) or is destroyed. A tab stopped by cost refusals still owns its file. EditorLayout's three HTTP save sites (the
+debounced autosave, flushSave and the push's pre-save) use it instead of `collaborationSaves`. With D-300, a pre-sync PUT
+of text loaded before co-writers' edits would erase those edits live. Typing before the first sync is rebased onto the
+server's text at the sync. A `beforeunload` guard warns when the active file's collaboration has not synced and the
+editor's text differs from the text it opened with.
+
+## D-303: Parity rows for Rust-only behaviour
+New behaviour gets rows that run on Rust and skip on Node (`describe.skipIf(TARGET === "node")`). A changed Rust-only row
+is edited in place with a title that states the new behaviour. Rows here: tests/parity/test/ws/outside-writes.test.ts.
+The live-text PUT row now asserts that the open document takes the PUT text.
+
+## D-315: Review fixes (cold read)
+create_file also flushes the path before writing. A read error in the reload discards the document as a missing file
+does, since keeping its text would let a later save write it back. Edits that no completed save recorded (the flush to
+reload race, or a save cancelled by the reload) are recorded as one history entry before the reset, as a restore records
+its unsaved part. So the outside write wins, and the replaced text stays in History. Known limit: the reload's
+transaction does not meet the growth ceilings that client frames meet; a large replacement is compacted by the existing
+quiet-moment path.
+
+## D-319: A failed pull rewrites the open documents; only a successful one reloads
+Supersedes D-301's rule that the pulls reload "even when the import failed half-way". It was a Critical from the cloud
+review of the Stage A pull request. `full_import` deletes the project folder before it writes, so after a failed pull
+the reload discarded open documents whose files had not been written back: the tab closed with 1008 "This file was
+deleted", and a new tab saw "". On main, the live text survived and the next save wrote it back.
+
+The pulls now reload only when the import succeeded. When it failed, the new `Collab::rewrite_locked(&guard, project,
+path)` sends `DocCmd::Rewrite { held, reply }` to every open document. Unless the document was opened on a missing path
+and never edited, it marks itself dirty and saves exactly as `Flush` does under the caller's guard, and it answers once
+the text is on disk. The error then propagates as before.
+
+So a failed pull never changes what open tabs show, and their files are on disk with that text, unsaved edits included.
+Files no tab holds stay as the failed import left them, as on main. Importing into a temporary folder and swapping it
+in on success, planned in the GitHub work, covers those.
+
+## D-320: A tab that never syncs saves over HTTP again, conditionally
+Amends D-302 (Important, same review). D-302's `owns()` was true from creation, so a tab whose socket never synced kept
+its edits only in the browser. Examples: a per-IP cap behind a NAT, "Too many open documents", "Server busy".
+
+1. A collaboration now owns its file before its first sync only for `PRESYNC_OWN_MS` (10 s) after it is set up. Once
+   synced, it owns the file across transient drops, as before.
+2. Every HTTP save of a text file sends `baseHash`, the hash of the text the tab's HTTP saves build on. That base is the
+   text the file was opened with, then each text an HTTP save wrote. The hash is the server's `text_hash`: SHA-1 of the
+   UTF-8 bytes, base64url without padding. apps/web/src/lib/textHash.ts uses `crypto.subtle` when it exists and a pure-JS
+   SHA-1 otherwise. HTTP saves run one at a time, so each builds on the previous one.
+3. put_file compares `baseHash` with the hash of the disk text after the flush, line endings normalised. A mismatch
+   answers 409 `{"error":"This file changed since this tab loaded it","code":"stale"}` and writes nothing. An absent or
+   non-string `baseHash` keeps the PUT unconditional (Node ignores the field).
+4. On "stale", the tab stops HTTP-saving that file until it is opened again. It shows the "too large to merge live"
+   notice, reworded, with its "Download your version" button.
+5. A debounced save skipped because the collaboration owned the file but had not synced is re-armed, so edits made
+   during the grace are saved once it ends.
+
+No edit stays only in the browser for more than about 10 s, and an HTTP save never replaces text it did not start from.
+Parity: tests/parity/test/projects/put-base-hash.test.ts. tests/parity/test/ws/outside-writes.test.ts covers the failed
+pulls.
+
+## D-321: The HTTP base follows the collaboration's saves; a stale refusal is a lasting notice
+Amends D-320. The cloud re-check of the Stage A pull request found two gaps.
+- **A false "stale" after a 1009 stop.** The base moved only on open and on an HTTP save. A tab whose collaboration saved
+  edits and was then stopped (1009 after a large paste) sent the hash of the text it opened with, and got a 409.
+  `collaborationDiskHash(state)` now gives the server's disk hash that the collaboration last learned, from its sync or a
+  `saved` ack, and when. The HTTP save sends that hash when it is newer than the tab's own base text
+  (`chooseBaseHash` in apps/web/src/lib/httpBase.ts).
+- **A refusal of a switched-away file showed nothing.** Opening another file cleared the notice. A refusal now posts a
+  collaboration notice of kind "httpStale" into D-201's store (`noteStale`). It names the file and holds the text, and
+  later skipped saves of that file update the text. It stays until dismissed, shows whichever file is open, and keeps
+  D-201's unload guard on until its text is downloaded.
+
+## D-402: Collaborators can be listed and removed (Rust only)
+Decision: two routes in `rust-server/src/routes/share.rs`, both `require_auth` + `forbid_guest`:
+1. `GET /api/projects/{projectId}/collaborators` needs Admin or Owner on the project. It answers 200 with an array,
+   oldest first (`created_at`, then `id`): `{ "userId", "displayName", "avatarUrl" (string|null), "githubLogin"
+   (string|null), "permission", "addedViaShareLink" (link id|null), "createdAt" }`. No email (privacy); the owner
+   is not in the list.
+2. `DELETE /api/projects/{projectId}/collaborators/{userId}`: the owner may remove anyone; an admin may remove read
+   and write collaborators; anyone may remove themselves (leave). Otherwise 403 `{"error":"Forbidden"}`. A user
+   who is not a collaborator: 404 `{"error":"Collaborator not found"}`. Success: 200 `{"ok":true}`, after the row
+   is deleted, and then `state.collab.revoke_user(projectId, userId)` closes that user's sockets on the project
+   (1013 "Access changed; reconnect", D-405); their reconnect re-authorizes.
+3. Web: the Share dialog lists "People with access" (name, avatar, permission, "joined through a link" when
+   `addedViaShareLink` is set) with a Remove button and a confirm, for admins and the owner.
+Why: audit S4 and followups P4: there was no way to take access back except by deleting the project.
+Applies to: Stage B leaves B1-B4.
+
+## D-403: Revoking a share link removes the people who joined through it
+Decision: `DELETE /api/projects/{projectId}/shares/{shareId}` runs in one IMMEDIATE transaction: deactivate the link
+(as today), then `DELETE FROM collaborators WHERE project_id = ?1 AND added_via_share_link = ?2 RETURNING user_id`.
+After the commit: `collab.revoke_link` (as today, D-079) and `collab.revoke_user` for each removed user. The answer
+stays `{"ok":true}`. A collaborator belongs to the link that granted their current permission: a join through a
+second link that raises it also sets `added_via_share_link` to that link (amended by D-407; Node keeps the first
+link), so revoking the link that raised someone removes them.
+Why: S4: a revoked link left everyone who had joined through it with permanent access. Node keeps them: the
+parity row is target-aware.
+Applies to: B2, B3.
+
+## D-404: A share link with a use limit is an invitation
+Decision: a link whose `max_uses` is set and not 0 is used only by joining (`POST /api/shares/{token}/join`, which
+counts the use, as today; guests still cannot join). Anonymous use of such a link is refused:
+1. `GET /api/shared/{token}/project`, `/files-all` and `/files/*` answer 403
+   `{"error":"This link is an invitation: sign in and join to open it","joinRequired":true}` when the link is
+   otherwise valid; an invalid link keeps its 404.
+2. The WebSocket authorize step ignores a capped link (`link_ok` returns false for it), so it never raises a
+   socket's permission; a joined collaborator's own row still does.
+3. `GET /api/shares/{token}` keeps answering while uses remain, and adds `"joinRequired": true` for capped links;
+   for other links the key is absent, so their answer stays identical to Node's (amended after
+   `compat/cross-server.test.ts` compared the two servers' answers). The web share page then asks the visitor to sign in (and returns them to `/s/<token>`)
+   instead of opening the anonymous view.
+Why: S4: uses were counted only on join, so anyone could use a capped link anonymously without limit. Counting
+anonymous browsers needs an identity the server cannot verify, and counting page loads punishes reloads. The web
+UI never sets `maxUses` (only the API does), so no link made in the app changes behaviour.
+Applies to: B1 (the authorize rule), B2, B3, B4.
+
+## D-405: Socket-closing hooks in `rust-server/src/ws` (kept narrow; the collaboration session owns ws)
+Decision: every close reuses the D-079 revoke token, so the socket closes 1013 "Access changed; reconnect" and the
+client re-authorizes on reconnect. Additions, and only these:
+1. `auth/jwt.rs`: `SessionClaims` gains `pub exp: Option<i64>` (the token's `exp`), and
+   `pub fn token_id(token: &str) -> String` = the first 32 hex characters of SHA-256 of the token string.
+2. `ws/authorize.rs`: `WsAuth` gains `pub session: Option<(String, i64)>`: `(token_id(token), exp)` when the token
+   verified, has an `exp` and named an existing user; else None. `link_ok` returns false for a capped link (D-404).
+3. `ws/route.rs`: take `let authorized_at = std::time::Instant::now();` right before calling `authorize_ws`, and pass
+   `a.auth.session` and `authorized_at` to `presence().join`.
+4. `ws/presence.rs`: `Member` gains `session: Option<(String, i64)>` and `authorized_at: Instant`; `State` gains
+   `revoked_sessions: HashMap<String, Instant>` and `revoked_users: HashMap<(String, String), Instant>`, both kept
+   `REVOKED_KEEP` and capped at `REVOKED_MAX` like `revoked` links. `join` cancels the token (and does not add the
+   member) when its session id is in `revoked_sessions`, when `revoked_users` holds (project, user) with an instant
+   later than its `authorized_at`, or when its session's `exp` is not after now. New methods:
+   `revoke_user(project_id, user_id) -> usize`, `revoke_session(token_id) -> usize` (every project),
+   `revoke_expired_sessions(now_secs: i64) -> usize` (members whose `exp <= now_secs`) and
+   `open_links() -> Vec<(String, String)>` (distinct (project, link id) of current members).
+5. `ws/mod.rs`: `Collab` wrappers with the same names and signatures as 4, next to `revoke_link`.
+Callers, outside ws: `POST /api/auth/logout` calls `revoke_session(token_id(cookie token))` when the cookie token
+verifies (only that sign-in's sockets close: other devices have other tokens). A sweeper task (`src/access.rs`,
+started in `lib.rs` with the other jobs) runs every `ACCESS_SWEEP_MS` (default 15000; env, in `config.rs`): it
+calls `revoke_expired_sessions(now)` and, for `open_links()`, loads those links and calls `revoke_link` for each one
+that no longer passes `ws::authorize::link_ok` (made `pub(crate)`) or no longer exists.
+Known gap (accepted, review of Stage B): a socket whose open was in flight when a revoke landed may receive one sync
+of the document before its 1013; refusing it earlier would mean more changes inside ws. `ACCESS_SWEEP_MS` is parsed
+like the other positive-integer settings, and the sweeper never ticks faster than every 50 ms.
+Why: P4 and S4: sockets outlived a logout, an expired JWT, an expired link and a removed collaborator. A sweep
+bounds the delay to one interval without a timer per socket; the revoke memories close the race of a socket
+authorized just before the change and joining just after it.
+Applies to: B1, B2.
+
+## D-406: Stage B parity
+Decision: the collaborator routes, socket closes on logout, expiry and removal are Rust-only rows
+(`describe.skipIf(TARGET !== "rust")`) in a new `tests/parity/test/share/access-control.test.ts`; the rows that
+pin Node's revoke (collaborators stay) and anonymous use of capped links become target-aware; each difference
+gets a row in `docs/phase-r-parity-inventory.md` citing D-402 to D-405. Tests set `ACCESS_SWEEP_MS=200`.
+Applies to: B3.
+
+## D-407: A removal sticks; joining never counts twice (review of Stage B)
+Decision:
+1. Migration 2 `collaborator_removals` (D-400, D-401): `CREATE TABLE IF NOT EXISTS collaborator_removals (project_id
+   TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE, user_id TEXT NOT NULL, removed_at TEXT NOT NULL DEFAULT
+   (datetime('now')), PRIMARY KEY (project_id, user_id))`. No foreign key on `user_id`, so Node's user deletes never
+   fail; Node's project deletes cascade into it.
+2. `DELETE /api/projects/{id}/collaborators/{userId}` by someone other than the target (not a self-removal) also
+   records `(project, user)` with `removed_at = datetime('now')` (insert, or update the time), in the same
+   transaction as the delete.
+3. `POST /api/shares/{token}/join` refuses with 403 `{"error":"You were removed from this project. Ask for a new
+   link."}`, writing and counting nothing, when a removal of (project, caller) exists and
+   `julianday(link.created_at) <= julianday(removed_at)` (julianday reads both SQLite's and ISO date formats). A link
+   made after the removal works, so re-inviting someone is making a new link.
+4. Joining as the project's owner writes and counts nothing and answers as today. A join by an existing collaborator
+   that does not raise their permission writes and counts nothing; one that raises it updates `permission` and
+   `added_via_share_link` and counts one use (D-403 amended).
+5. An uncapped link stays usable by anyone holding it, a removed person included (anonymously, or as a signed-in
+   socket through `shareToken`), until it is revoked; a capped link cannot be used without joining (D-404), so for
+   invitations the removal is complete. The Remove confirm says so when the person joined through a link that is
+   still active.
+6. Web: the share page shows "This invitation is no longer valid." (with a way home) when a join fails, instead of
+   a silent redirect; the invitation's return path survives a GitHub sign-in (kept in `sessionStorage` and used
+   once after sign-in); the page no longer probes `/api/shared/{token}/project` (a link's use limit cannot change
+   after it is made, so `resolve` is enough).
+Why: the cold read of Stage B: a removed person could rejoin at once through the same link, an owner opening their
+own invitation used up a slot, a permission raised by a second link survived that link's revoke, and a failed join
+sent the invitee home without a word. Node differences are target-aware parity rows.
+Applies to: BF1, BF2.
+
+## D-408: A removed person's own sign-in never re-opens the project through an old link (security review of PR #23)
+Decision (amends D-402, D-405, D-407):
+1. The WebSocket authorize step (`ws/authorize.rs`, the share-link branch): when the request carries a session that
+   verified and names an existing user, and `collaborator_removals` holds (project, that user) with
+   `julianday(link.created_at) <= julianday(removed_at)`, the link does not raise the socket's permission (the same
+   test as `join_tx`, D-407.3). The user keeps only their own permission, which after a removal is none, so the
+   socket is refused. A link made after the removal works as for anyone.
+2. The HTTP shared routes (`GET /api/shared/{token}/project`, `/files-all`, `/files/*`): when the request carries a
+   session cookie that verifies for such a removed user, answer 403 `{"error":"You were removed from this project.
+   Ask for a new link."}`. Without a session they answer as before.
+3. Removing a collaborator (not a self-removal) also deactivates, in the same transaction, every link of that
+   project the removed user created (`created_by = target`), and closes their sockets (`revoke_link` for each, after
+   the commit). Their minted links stop working for everyone, as a revoke would.
+4. An uncapped link stays usable anonymously by anyone who holds it, the removed person included: that is what an
+   uncapped link is, and a per-user removal cannot close it without cutting off everyone else on it. So the removal
+   answer names the link the person joined through: `{"ok": true, "joinedViaLink": <id or null>, "linkStillActive":
+   <bool>}`, and the Share dialog's Remove confirmation offers "Remove and revoke the link" next to "Remove" when that
+   link is still active, saying why and how many other people who joined through it would lose access too (D-403).
+Why: the security review reproduced a removed collaborator editing again through the link they had joined with
+(their own cookie plus `shareToken`), and through links they had minted while they were an admin.
+Applies to: BR1, BR2.
+
+## D-410: G1: a manual pull stages its download and asks before discarding unpushed work
+Decision: 1. `sync::full_import` downloads every blob into `DATA_DIR/.write-tmp/gh-<id>/` (cleared at start-up, D-108.4) before it changes the project. A failed tree read or download returns the error with every file and `project_files` row as they were. Then it applies: deletes the local files the remote lacks and the folders not in its tree, renames each staged file over its local copy (a file whose git sha already matches stays in place), and replaces `project_files` in one transaction. Per-file renames rather than a folder swap: a crash between two folder renames would leave no project folder, with the old copy in the start-up-cleared temp area. Its signature and answer are unchanged, so the pull and the import keep their callers and PR #21's calls around it (D-319: flush before, reload after success, rewrite on failure). History keeps D-009's shape (every text blob as create).
+2. `GET /api/github/projects/{projectId}/github/pull/preview` (auth, noGuest, write; 400 'Project not linked to GitHub', 400 'GitHub not connected'): saves open documents, reads the head, and answers `{"remoteSha", "localSha": <github_last_sync_sha or null>, "unpushed": [{"path", "action": "update"|"delete"}]}`: the local files the pull would replace or remove that changed since the last sync (compared with the tree of `github_last_sync_sha` read from GitHub; never synced or unreadable → every such file). Errors: 500 `{"error": "Pull preview failed: <message>"}`.
+3. `POST .../pull` accepts `{"expectRemoteSha"}`; when the head moved: 409 `{"error": "The repository changed since the preview", "remoteSha": <head>}` before anything else is read or written. A blank body keeps today's behaviour.
+4. Web: the GitHub panel pulls at once when `unpushed` is empty, else lists those files and pulls only after 'Pull and replace' (with expectRemoteSha); a 409 shows the list again. On a server without the route (Node rollback) it asks a generic confirmation.
+Why: Audit G1: the folder was deleted before the download (a failure part-way left it partly empty), and unpushed work was discarded without asking. Coordinates with the files session's D-319 calls in run_pull, which stay as they are.
+
+## D-411: G2: auto-pull merges and never deletes or overwrites local work
+Decision: auto-pull merges against the tree of `github_last_sync_sha` (read from GitHub, as today's incremental pull already does) and never deletes or overwrites local work.
+1. Per path, with b = that tree's blob sha, r = the head's, l = the local file's git sha (a missing side counts as different): r = l → nothing; r = b → keep local; l = b → take the remote (write, or delete when it is gone); otherwise both changed → keep local and report the path. A remote file blocked by a local file or folder at its path is reported too. Files that exist only here are kept (the orphan sweep is gone).
+2. Only the files to write are downloaded, into the staging folder of D-410, then moved in; a failed download changes nothing.
+3. Answer: `{"pulled": true, "commitSha", "fileCount"}` plus `"conflicts": [paths]` when any. While conflicts remain, `github_last_sync_sha` is not advanced: the files stay counted as diverged, a plain push still answers 409, and the user reconciles with D-412 or a confirmed manual pull (D-410). Without conflicts it is set to the head as today.
+4. A project never synced (`github_last_sync_sha` NULL) answers `{"pulled": false, "reason": "never-synced"}` with no GitHub call, instead of a full import that would replace everything; the user pulls from the panel (D-410).
+5. PR #21's calls in auto_pull_inner (D-319) stay as they are; only the merge replaces the incremental import. The web status line names the kept files.
+Why: Audit G2: auto-pull deleted every local file missing from the remote tree and overwrote files changed on both sides. Not advancing the sync sha keeps the divergence visible so a later plain push cannot silently replace GitHub's version. Node keeps the old behaviour (target-aware rows in auto-pull.test.ts).
+
+## D-412: G3: push to a new branch, optionally with a pull request, when GitHub moved
+Decision: `POST .../push` takes `newBranch` (string, trimmed, empty = absent) and `openPullRequest` (truthy).
+1. Without newBranch nothing changes (409 `{"error": "Remote has new commits. Pull first.", "localSha", "remoteSha"}`, pinned by push.test.ts).
+2. With newBranch: 400 `{"error": "Invalid branch name"}` unless 1-100 bytes of letters, digits and `._-/`, not starting with `/`, `-` or `.`, not ending with `/`, `.` or `.lock`, without `..`, `//` or `/.`, and not `HEAD` (checked after the message and link checks). An existing branch → 409 `{"error": "Branch already exists", "branch": <name>}` before anything is written. The commit's parent and base tree are the last sync commit (the head when never synced), so a pull request merges the user's changes onto whatever moved; `POST /repos/{o}/{r}/git/refs` creates `refs/heads/<name>`. The linked branch and `github_last_sync_sha` stay as they were.
+3. openPullRequest: `POST /repos/{o}/{r}/pulls` with title = the message's first line (at most 256 characters), head = the new branch, base = the linked branch, body 'Pushed from Typst Editor.'; its failure does not fail the push.
+4. Answer: the plain push body plus `"branch"`, and `"pullRequestUrl"` with `"pullRequestNumber"`, or `"pullRequestError"`.
+5. Web: a 409 from a push opens a form with the branch name (default `typst-editor/YYYY-MM-DD-HHmm`), 'Open a pull request' (checked), 'Push to new branch', 'Pull first' (D-410's confirmed pull) and 'Cancel'.
+Why: Audit G3: a moved remote left only 'Pull first', and the pull would replace unpushed work.
+
+## D-413: Stage C parity rows
+Decision: Rust-only rows in `tests/parity/test/github/sync-safety.test.ts` (`describe.skipIf(TARGET !== "rust")`): a failed manual pull leaves the project as it was, expectRemoteSha, unchanged files stay in place, the pull preview and its checks (including the guest refusal), auto-pull conflicts with the sync sha kept, and push to a new branch / pull request with its checks. Target-aware rows in auto-pull.test.ts: never-synced, and local-only files kept. The harness FakeGithub learns ref creation and pull requests. Each difference gets a row in a new inventory subsection '4e-1. GitHub data-loss fixes (Stage C)' citing its decision. Rows are written before the routes and first run against Rust in the wiring leaf's acceptance.
+Why: Same pattern as D-406; touches the shared inventory.
+
+## D-414: Deferred from the original Stage C (owner, 2026-12-18)
+Decision: Deferred by the owner (2026-12-18), not planned now: truncated trees from the trees API; paging past 50 repositories; a branch picker when linking or importing; background import jobs; a diff shown before pushing; any disk-quota interaction. Also left for later: a per-file sync-state table (it would avoid the second tree read and the false conflicts after a CRLF-repaired push; it would be migration 3 or later, ON DELETE CASCADE per D-401 rule 2b), and recording the real old text in a manual pull's history (D-009's pinned shape is kept).
+Why: The owner limited Stage C to the three data-loss fixes G1-G3.
+
+## D-415: Stage C review fixes (cold read): what a confirmation covers, all-or-nothing auto-pull, never-synced push
+Decision (amends D-410, D-411, D-412):
+1. A confirmation covers exactly what the user saw. The pull preview also answers `"localToken"`: the lowercase hex
+   SHA-256 of the JSON array `[[path, action, localSha], ...]` of its `unpushed` list (sorted by path). `POST .../pull`
+   accepts `"expectLocal"`; after taking the project guard and PR #21's flush, the route re-reads the branch head (a
+   head different from the one checked before the guard, or from `expectRemoteSha`, answers 409 "The repository
+   changed since the preview" as before) and, when `expectLocal` was sent, recomputes the list against that head and
+   answers 409 `{"error": "Your files changed since the preview", "remoteSha"}` when its token differs. Nothing is
+   written before these checks. The web sends the token it was shown, also when the list was empty.
+2. Auto-pull is all-or-nothing. When the merge plan has any conflict (changed on both sides, or a remote file blocked
+   by a local file or a non-empty local folder at its path or an ancestor), nothing is downloaded or written and the
+   answer is `{"pulled": false, "reason": "diverged", "conflicts": [paths]}`; the sync sha stays (no partial merge can
+   leave a stale base). Without conflicts it applies everything and advances the sync sha, as D-411 says. Deleting a
+   remote-deleted file also removes the local folders it leaves empty. Reading the old text skips paths that are not
+   regular files.
+3. A plain push from a project that was never synced (`github_last_sync_sha` NULL) while the linked branch exists
+   answers 409 `{"error": "This project has not been pulled from GitHub yet. Pull first, or push to a new branch.",
+   "localSha": null, "remoteSha"}` instead of replacing the branch; pushing to a new branch still works (parented on
+   the head).
+4. A recursive tree that GitHub reports `truncated: true` is refused by the pull, the auto-pull and the preview
+   ("GitHub returned a partial file list for this repository; pulling it is not supported yet"); nothing is written.
+   Proper support for such repositories stays deferred (D-414).
+5. full_import's "unchanged" check treats any error reading a local path (for example a local file where the remote
+   has a folder) as changed, never as a failed pull.
+6. Web: the panel saves pending editor text (`onBeforePush`) before asking for the preview; the editor is reset after
+   an auto-pull only when files were written; a diverged auto-pull and an auto-pull error are shown in the status line.
+7. Known gap, accepted: a crash or restart between apply_full's deletes and its last rename leaves the project partly
+   replaced (the staging folder is cleared at start-up); the window is the time to rename the files, with no network.
+Why: the cold read of Stage C: a confirmation could discard edits made after the preview, a partial auto-pull left a
+stale base that later reported false conflicts or skipped remote reverts, a never-synced push rewrote the branch with
+no warning, a file/folder clash failed pulls or left false conflicts, and a truncated tree would have deleted files.
+Applies to: CF2, CF3, CF4.
+
+## D-304 to D-311: Files (Stage B of the file-handling work)
+Audit F1, F4 and idea 1, decided 2026-12-18. New routes are Rust-only. Each has parity rows that skip on Node
+(tests/parity/test/projects/file-ops.test.ts).
+
+## D-304: New file routes, common rules
+The routes live in routes/file_ops.rs: `PUT /api/projects/{id}/upload/{*path}`, `POST /api/projects/{id}/move` and
+`POST /api/projects/{id}/duplicate`. Each one:
+- requires auth, then write access, as put_file does;
+- validates paths with `resolve_project_path`; JSON paths are trimmed, and one trailing "/" is removed;
+- holds one project guard across the flush, the disk change and the reload (D-301);
+- keeps `project_files` in step and tells the thumbnails.
+A path that is taken answers 409 `{"error":"A file or folder with that name already exists","code":"exists"}`. So does a
+regular file standing where a parent folder is needed. Bodies stay under the /api/ cap of 10 MiB, and guests also meet
+`guest_write_limit_error`.
+
+## D-305: Upload
+The body is the raw bytes. A file that already exists answers 409 unless the request has `?overwrite=1` (or `=true`); a
+folder at the path always answers 409. The route flushes, writes, then reloads the path, so an open document takes
+uploaded text. History records valid UTF-8 uploads only: a create, or an edit when an overwrite changes the text. It
+answers 201 for a new file and 200 for an overwrite, with `{ok, path, size}`.
+
+## D-306: Move and rename
+`{from, to}`. The route answers 400 when both paths are the same or the move would put a folder inside itself, 404 when
+`from` is missing, and 409 when `to` is taken. It flushes both paths, then calls `std::fs::rename`. The open documents of
+the old path are discarded (1008 "This file was deleted"); documents open on the new path reload. `project_files` rows
+take the new prefix, and the main file follows. No history entry is written, because the content does not change.
+
+## D-307: Duplicate
+`{from, to?}`. Files only: a folder answers 400 "Only files can be duplicated". Without `to`, the server picks the first
+free name among "<stem> copy<.ext>", "<stem> copy 2<.ext>", ... up to 99. The source is flushed first, so the copy gets
+the live text. Guests meet their limits, and the copy is recorded as a file_create when it is valid UTF-8.
+
+## D-308: F1, creating never overwrites
+`create_file` flushes the path, then answers 409 if anything exists there, before writing. This holds for folders too.
+Node keeps its write-then-500 (it is frozen).
+
+## D-309: Sockets never open a binary file
+`is_binary_path` (routes/project_read.rs; the file routes' binary extensions, case-insensitive) is the first check in
+`Collab::open_refusal`. Such a path is closed 1008 "This file is not a text file" (`NOT_A_TEXT_FILE`) and no document
+is created. Uploads make images common, and a tab that opens one as text (audit F2) would otherwise save text over it.
+
+## D-310: Web file operations
+api.ts gains `files.upload`, `files.move` and `files.duplicate`. The project store gains `refreshFiles`, which re-reads
+the file list and the main file without touching the active file (audit F5); createFile now uses it. It also gains
+`uploadFiles` (asks "Replace <path>?" on a 409 and retries with overwrite), `moveFile` and `duplicateFile`. `moveFile`
+discards the old path's collaborations, as delete does, and follows the active file to its new path. EditorLayout first
+cancels a pending HTTP save timer and sends any queued collaboration change.
+The file tree adds:
+- an Upload button;
+- Rename (an inline input), Duplicate and "Upload here" in the context menu;
+- drag a row onto a folder, or onto the tree's empty area for the root, to move it;
+- drop OS files onto the tree to upload them.
+Errors show with `window.alert`. Only writable, non-share, non-template tabs get these controls.
+
+## D-311: Binary files in the editor area; pasting images
+apps/web/src/lib/fileKinds.ts mirrors the server's binary extensions. Opening a binary file fetches nothing as text. The
+editor area shows BinaryFileView instead: an `<img>` of the raw file for images, otherwise the name and a Download
+button. No collaboration, HTTP autosave or compile is started for it. Compile and PDF export pass no active path then.
+In a writable owner tab, pasting or dropping images into the editor uploads them to
+`<folder of the active file>/images/pasted-YYYYMMDD-HHMMSS[-n].<ext>` and inserts `#image("images/<name>")` at the
+cursor with a normal editor change, so the collaboration carries it.
+
+## D-317: Security review fixes for the file routes
+From a security-focused cold read of D-304 to D-309:
+- **Canonical paths.** Every path the new routes take is validated as before, then reduced to its canonical form, the
+  same form the documents use (D-073): no "." or empty segments, no slashes at either end. Before this, a move of
+  "./main.typ" renamed the file but left `main_file` and the `project_files` rows naming the old path.
+- **Blocked parents.** A regular file standing where a parent folder is needed now answers 409 in create_file too.
+- **Long names.** A path segment over 255 bytes answers 400 "Name too long" in upload, move and duplicate, and
+  duplicate's name picker skips candidates that would pass 255 bytes.
+- **Known limits.** These are recorded, not changed:
+  - a failed SQLite write after a disk change leaves `project_files` stale (nothing reads the table, audit F7);
+  - the guest quota counts bytes, not entries;
+  - CSRF protection of the JSON and PUT routes rests on SameSite=Lax cookies and preflight, as for the existing routes.
+
+## D-322: A per-user byte budget for file writes; duplicates record no history; guests count history
+From the security review of the Stage B pull request. A duplicate copied up to 10 MiB from a request of about 100
+bytes and also stored the copy's full text in History, with no quota, no rate limit and no pruning. A guest could loop
+duplicate and delete without ever passing the 20 MiB cap.
+- New `security/write_budget.rs`: a token bucket of bytes per user. Every request is charged at least 64 KiB.
+  - Signed-in users: 256 MiB capacity, refilled at 256 MiB an hour.
+  - Guests: 20 MiB, refilled at 20 MiB an hour.
+  - These are constants until the account-wide quota makes them tunable.
+  - Over budget: 429 `{"code":"write_budget"}` with `Retry-After`; a refused request writes nothing.
+- Upload charges the body and duplicate charges the source's size. Both charge after every 409 and 413 check, right
+  before the write.
+- A duplicate records no history entry: the copied text is already in the source's history, as with a move.
+- For guests, upload and duplicate count the project's stored history (the diffs' lengths) against the 20 MiB project
+  cap. put_file and create_file keep Node's check.
+
+## D-324: Only upload, duplicate and import are charged
+The write budget never charges put_file (HTTP autosaves), create_file or the WebSocket. At 64 KiB a request, a typist's
+HTTP saves would drain it in minutes. A parity row spends a guest's budget, then makes 200 small PUTs and a create, all of
+which succeed.

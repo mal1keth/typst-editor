@@ -5,7 +5,16 @@
   "megafile_max_lines": 800,
   "verification": "strong",
   "frozen": [
-    "wasm/typst-ts-compiler/test/"
+    "wasm/typst-ts-compiler/test/",
+    "apps/web/src/components/Editor/jumpReplacement.test.ts",
+    "apps/web/src/components/Editor/applyJump.test.ts",
+    "apps/web/src/lib/openVerifier.test.ts",
+    "apps/web/src/lib/openVerifier.integration.test.ts",
+    "apps/web/src/components/Editor/EditorPanel.test.ts",
+    "apps/web/src/stores/projectStore.openSeq.test.ts",
+    "apps/web/src/hooks/useSourceJump.race.test.ts",
+    "apps/web/src/hooks/useInstantOpen.test.ts",
+    "apps/web/src/components/Editor/EditorPanel.lock.test.ts"
   ],
   "leaves": [
     {
@@ -590,6 +599,401 @@
       ],
       "acceptance": "pnpm --filter @typst-editor/web type-check && pnpm --filter @typst-editor/web lint && pnpm --filter @typst-editor/web test && bash $HEAVY pnpm --filter @typst-editor/web build",
       "spec": "SEE specs/Z-2.md"
+    },
+    {
+      "id": "M3-1",
+      "title": "Checks for the sync re-placement",
+      "kind": "check",
+      "tier": "std",
+      "risk": "normal",
+      "owns": [
+        "apps/web/src/components/Editor/jumpReplacement.test.ts"
+      ],
+      "reads": [
+        "apps/web/src/lib/collaboration/editor-binding.test.ts",
+        "apps/web/src/test/dom.ts",
+        "apps/web/src/lib/jump.ts"
+      ],
+      "decisions": [
+        "D-036"
+      ],
+      "depends_on": [],
+      "acceptance": "bite results per spec; pnpm --filter @typst-editor/web type-check && pnpm --filter @typst-editor/web lint (with stub a)",
+      "spec": "SEE specs/M3-1.md"
+    },
+    {
+      "id": "M3-2",
+      "title": "Sync re-placement module and EditorPanel wiring",
+      "kind": "fix",
+      "tier": "std",
+      "risk": "normal",
+      "owns": [
+        "apps/web/src/components/Editor/jumpReplacement.ts",
+        "apps/web/src/components/Editor/EditorPanel.tsx"
+      ],
+      "reads": [
+        "apps/web/src/lib/textMap.ts",
+        "apps/web/src/lib/jump.ts",
+        "apps/web/src/lib/collaboration/yjs-setup.ts"
+      ],
+      "decisions": [
+        "D-033",
+        "D-035",
+        "D-036"
+      ],
+      "depends_on": [],
+      "acceptance": "pnpm --filter @typst-editor/web type-check && pnpm --filter @typst-editor/web lint && pnpm --filter @typst-editor/web test && bash $HEAVY pnpm --filter @typst-editor/web build",
+      "spec": "SEE specs/M3-2.md"
+    },
+    {
+      "id": "S-1",
+      "title": "Checks for applyJump and the sync relay",
+      "kind": "check",
+      "tier": "std",
+      "risk": "normal",
+      "owns": [
+        "apps/web/src/components/Editor/applyJump.test.ts"
+      ],
+      "reads": [
+        "apps/web/src/components/Editor/jumpReplacement.test.ts",
+        "apps/web/src/components/Editor/jumpHighlight.ts"
+      ],
+      "decisions": [
+        "D-036",
+        "D-037"
+      ],
+      "depends_on": [
+        "M3-1",
+        "M3-2"
+      ],
+      "acceptance": "bite results per spec; web type-check && lint (with stub a)",
+      "spec": "SEE specs/S-1.md"
+    },
+    {
+      "id": "S-2",
+      "title": "applyJump module and EditorPanel without the sync wait",
+      "kind": "fix",
+      "tier": "std",
+      "risk": "high",
+      "owns": [
+        "apps/web/src/components/Editor/applyJump.ts",
+        "apps/web/src/components/Editor/EditorPanel.tsx"
+      ],
+      "reads": [
+        "apps/web/src/components/Editor/jumpReplacement.ts",
+        "apps/web/src/components/Editor/jumpHighlight.ts"
+      ],
+      "decisions": [
+        "D-033",
+        "D-036",
+        "D-037"
+      ],
+      "depends_on": [
+        "M3-1",
+        "M3-2"
+      ],
+      "acceptance": "pnpm --filter @typst-editor/web type-check && pnpm --filter @typst-editor/web lint && pnpm --filter @typst-editor/web test && bash $HEAVY pnpm --filter @typst-editor/web build",
+      "spec": "SEE specs/S-2.md"
+    },
+    {
+      "id": "F-1",
+      "title": "Re-placement lifetime, modifier keys, once-per-jump guard",
+      "kind": "fix",
+      "tier": "std",
+      "risk": "normal",
+      "owns": [
+        "apps/web/src/components/Editor/jumpReplacement.ts",
+        "apps/web/src/components/Editor/jumpReplacement.test.ts",
+        "apps/web/src/components/Editor/EditorPanel.tsx"
+      ],
+      "reads": [],
+      "decisions": [
+        "D-036",
+        "D-037",
+        "D-038"
+      ],
+      "depends_on": [
+        "S-1",
+        "S-2"
+      ],
+      "acceptance": "pnpm --filter @typst-editor/web type-check && pnpm --filter @typst-editor/web lint && pnpm --filter @typst-editor/web test && bash $HEAVY pnpm --filter @typst-editor/web build",
+      "spec": "SEE specs/F-1.md"
+    },
+    {
+      "id": "V-1",
+      "title": "Checks for the open verifier",
+      "kind": "check",
+      "tier": "std",
+      "risk": "normal",
+      "owns": [
+        "apps/web/src/lib/openVerifier.test.ts"
+      ],
+      "reads": [],
+      "decisions": [
+        "D-039"
+      ],
+      "depends_on": [
+        "F-1"
+      ],
+      "acceptance": "bite results per spec; web type-check && lint (with stub a)",
+      "spec": "SEE specs/V-1.md"
+    },
+    {
+      "id": "V-2",
+      "title": "Instant open for cross-file jumps",
+      "kind": "fix",
+      "tier": "std",
+      "risk": "high",
+      "owns": [
+        "apps/web/src/lib/openVerifier.ts",
+        "apps/web/src/stores/projectStore.ts",
+        "apps/web/src/hooks/useSourceJump.ts",
+        "apps/web/src/components/Layout/EditorLayout.tsx"
+      ],
+      "reads": [
+        "apps/web/src/lib/collaboration/editor-binding.ts",
+        "apps/web/src/lib/collaboration/yjs-setup.ts"
+      ],
+      "decisions": [
+        "D-036",
+        "D-037",
+        "D-039"
+      ],
+      "depends_on": [
+        "F-1"
+      ],
+      "acceptance": "pnpm --filter @typst-editor/web type-check && pnpm --filter @typst-editor/web lint && pnpm --filter @typst-editor/web test && bash $HEAVY pnpm --filter @typst-editor/web build",
+      "spec": "SEE specs/V-2.md"
+    },
+    {
+      "id": "V-3",
+      "title": "Integration checks: stale compiled text, typing, saves",
+      "kind": "check",
+      "tier": "std",
+      "risk": "normal",
+      "owns": [
+        "apps/web/src/lib/openVerifier.integration.test.ts"
+      ],
+      "reads": [
+        "apps/web/src/lib/collaboration/editor-binding.test.ts"
+      ],
+      "decisions": [
+        "D-039",
+        "D-040"
+      ],
+      "depends_on": [
+        "V-2"
+      ],
+      "acceptance": "bite per spec; web type-check && lint",
+      "spec": "SEE specs/V-3.md"
+    },
+    {
+      "id": "V-4",
+      "title": "Verifier wiring fixes and trust mode",
+      "kind": "fix",
+      "tier": "std",
+      "risk": "high",
+      "owns": [
+        "apps/web/src/lib/openVerifier.ts",
+        "apps/web/src/components/Layout/EditorLayout.tsx"
+      ],
+      "reads": [],
+      "decisions": [
+        "D-039",
+        "D-040",
+        "D-041"
+      ],
+      "depends_on": [
+        "V-2"
+      ],
+      "acceptance": "pnpm --filter @typst-editor/web type-check && pnpm --filter @typst-editor/web lint && pnpm --filter @typst-editor/web test && bash $HEAVY pnpm --filter @typst-editor/web build",
+      "spec": "SEE specs/V-4.md"
+    },
+    {
+      "id": "F-2",
+      "title": "Re-placement re-flashes; lifetime timer",
+      "kind": "fix",
+      "tier": "std",
+      "risk": "normal",
+      "owns": [
+        "apps/web/src/components/Editor/jumpReplacement.ts",
+        "apps/web/src/components/Editor/jumpReplacement.test.ts",
+        "apps/web/src/components/Editor/applyJump.test.ts"
+      ],
+      "reads": [],
+      "decisions": [
+        "D-036",
+        "D-038",
+        "D-042"
+      ],
+      "depends_on": [
+        "V-4"
+      ],
+      "acceptance": "pnpm --filter @typst-editor/web type-check && pnpm --filter @typst-editor/web lint && pnpm --filter @typst-editor/web test && bash $HEAVY pnpm --filter @typst-editor/web build",
+      "spec": "SEE specs/F-2.md"
+    },
+    {
+      "id": "S-3",
+      "title": "Latest open wins",
+      "kind": "fix",
+      "tier": "std",
+      "risk": "normal",
+      "owns": [
+        "apps/web/src/stores/projectStore.ts",
+        "apps/web/src/hooks/useSourceJump.ts"
+      ],
+      "reads": [],
+      "decisions": [
+        "D-039",
+        "D-042"
+      ],
+      "depends_on": [
+        "V-2"
+      ],
+      "acceptance": "pnpm --filter @typst-editor/web type-check && pnpm --filter @typst-editor/web lint && pnpm --filter @typst-editor/web test && bash $HEAVY pnpm --filter @typst-editor/web build",
+      "spec": "SEE specs/S-3.md"
+    },
+    {
+      "id": "V-5",
+      "title": "EditorPanel-level tests",
+      "kind": "check",
+      "tier": "std",
+      "risk": "normal",
+      "owns": [
+        "apps/web/src/components/Editor/EditorPanel.test.ts"
+      ],
+      "reads": [],
+      "decisions": [
+        "D-036",
+        "D-037",
+        "D-038",
+        "D-042"
+      ],
+      "depends_on": [],
+      "acceptance": "file runs; web type-check && lint",
+      "spec": "SEE specs/V-5.md"
+    },
+    {
+      "id": "V-6",
+      "title": "Race tests: latest open wins",
+      "kind": "check",
+      "tier": "std",
+      "risk": "normal",
+      "owns": [
+        "apps/web/src/stores/projectStore.openSeq.test.ts",
+        "apps/web/src/hooks/useSourceJump.race.test.ts"
+      ],
+      "reads": [],
+      "decisions": [
+        "D-042"
+      ],
+      "depends_on": [],
+      "acceptance": "bite vs current; web lint",
+      "spec": "SEE specs/V-6.md"
+    },
+    {
+      "id": "K-impl",
+      "title": "Read-only until checked; no held saves",
+      "kind": "fix",
+      "tier": "std",
+      "risk": "high",
+      "owns": [
+        "apps/web/src/lib/openVerifier.ts",
+        "apps/web/src/components/Editor/EditorPanel.tsx",
+        "apps/web/src/hooks/useInstantOpen.ts",
+        "apps/web/src/components/Layout/EditorLayout.tsx"
+      ],
+      "reads": [],
+      "decisions": [
+        "D-043"
+      ],
+      "depends_on": [],
+      "acceptance": "pnpm --filter @typst-editor/web type-check && pnpm --filter @typst-editor/web lint && pnpm --filter @typst-editor/web test && bash $HEAVY pnpm --filter @typst-editor/web build",
+      "spec": "SEE specs/K-impl.md"
+    },
+    {
+      "id": "K-1",
+      "title": "Checks for the verifier and useInstantOpen",
+      "kind": "check",
+      "tier": "std",
+      "risk": "normal",
+      "owns": [
+        "apps/web/src/lib/openVerifier.test.ts",
+        "apps/web/src/hooks/useInstantOpen.test.ts"
+      ],
+      "reads": [
+        "apps/web/src/components/Editor/EditorPanel.test.ts"
+      ],
+      "decisions": [
+        "D-043"
+      ],
+      "depends_on": [],
+      "acceptance": "bite per spec; web lint",
+      "spec": "SEE specs/K-1.md"
+    },
+    {
+      "id": "K-2",
+      "title": "Checks for the editor lock and stale-text integration",
+      "kind": "check",
+      "tier": "std",
+      "risk": "normal",
+      "owns": [
+        "apps/web/src/components/Editor/EditorPanel.lock.test.ts",
+        "apps/web/src/lib/openVerifier.integration.test.ts"
+      ],
+      "reads": [
+        "apps/web/src/components/Editor/EditorPanel.test.ts"
+      ],
+      "decisions": [
+        "D-043"
+      ],
+      "depends_on": [],
+      "acceptance": "bite per spec; web lint",
+      "spec": "SEE specs/K-2.md"
+    },
+    {
+      "id": "K-3",
+      "title": "Checks for D-044",
+      "kind": "check",
+      "tier": "std",
+      "risk": "normal",
+      "owns": [
+        "apps/web/src/components/Editor/EditorPanel.lock.test.ts",
+        "apps/web/src/hooks/useInstantOpen.test.ts"
+      ],
+      "reads": [],
+      "decisions": [
+        "D-043",
+        "D-044"
+      ],
+      "depends_on": [
+        "K-1",
+        "K-2"
+      ],
+      "acceptance": "bite per spec; web lint",
+      "spec": "SEE specs/K-3.md"
+    },
+    {
+      "id": "K-4",
+      "title": "Blocked input shows the lock notice at once",
+      "kind": "fix",
+      "tier": "std",
+      "risk": "normal",
+      "owns": [
+        "apps/web/src/components/Editor/EditorPanel.tsx",
+        "apps/web/src/hooks/useInstantOpen.ts",
+        "apps/web/src/components/Layout/EditorLayout.tsx"
+      ],
+      "reads": [],
+      "decisions": [
+        "D-043",
+        "D-044"
+      ],
+      "depends_on": [
+        "K-impl"
+      ],
+      "acceptance": "pnpm --filter @typst-editor/web type-check && pnpm --filter @typst-editor/web lint && pnpm --filter @typst-editor/web test && bash $HEAVY pnpm --filter @typst-editor/web build",
+      "spec": "SEE specs/K-4.md"
     }
   ]
 }

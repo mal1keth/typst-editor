@@ -1,0 +1,8 @@
+{
+  "name": "Event poster",
+  "category": "personal",
+  "description": "A loud one-page A4 poster for a gig or local event: sun, shapes, big title and price.",
+  "order": 3,
+  "updated": "2026-12",
+  "fonts": ["Noto Sans", "DejaVu Sans Mono"]
+}

@@ -1,7 +1,9 @@
 import { useId } from "react";
 import { Link, useNavigate } from "react-router";
 import { useAuthStore } from "@/stores/authStore";
+import { anyUnsavedChanges } from "@/lib/collaboration/yjs-setup";
 import { useDisclosure } from "@/hooks/useDisclosure";
+import { PaletteSwitch } from "@/components/ui/PaletteSwitch";
 import { ThemeSwitch } from "@/components/ui/ThemeSwitch";
 import { Wordmark } from "@/components/ui/Wordmark";
 import { cx } from "@/components/ui/cx";
@@ -53,7 +55,9 @@ function ThemeMenu() {
         className="absolute top-full right-0 z-40 mt-2 rounded-card border border-raised-edge bg-raised p-3 shadow-raised"
       >
         <p className="mb-2 text-[13px] font-medium text-ink">Theme</p>
-        <ThemeSwitch />
+        <PaletteSwitch />
+        <p className="mt-3 mb-2 text-[13px] font-medium text-ink">Mode</p>
+        <ThemeSwitch label="Mode" />
       </div>
     </div>
   );
@@ -116,6 +120,11 @@ function AccountMenu({ onOpenSettings }: { onOpenSettings: () => void }) {
             className={item}
             onClick={() => {
               setOpen(false);
+              if (
+                anyUnsavedChanges() &&
+                !window.confirm("Some edits are not saved yet. Log out anyway? They will be lost.")
+              )
+                return;
               // If the request fails the session stays as it was.
               logout()
                 .then(() => navigate("/"))

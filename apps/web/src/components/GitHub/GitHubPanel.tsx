@@ -1,6 +1,13 @@
 import { useState, useEffect } from "react";
-import { api, type GithubRepo, type GithubStatus } from "@/lib/api";
+import {
+  api,
+  type GithubPullPreview,
+  type GithubPushResult,
+  type GithubRepo,
+  type GithubStatus,
+} from "@/lib/api";
 import { buttonClasses } from "@/components/ui/Button";
+import { Notice } from "@/components/ui/Notice";
 import { cx } from "@/components/ui/cx";
 
 interface Props {
@@ -8,6 +15,18 @@ interface Props {
   onClose: () => void;
   onPullComplete: () => void;
   onBeforePush?: () => Promise<void>;
+}
+
+type PullConfirm = { kind: "files"; preview: GithubPullPreview } | { kind: "generic" };
+
+function httpStatus(e: unknown): number | undefined {
+  return (e as { status?: number }).status;
+}
+
+function defaultBranchName(): string {
+  const d = new Date();
+  const p = (n: number) => String(n).padStart(2, "0");
+  return `typst-editor/${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}`;
 }
 
 export function GitHubPanel({ projectId, onClose, onPullComplete, onBeforePush }: Props) {
@@ -19,6 +38,9 @@ export function GitHubPanel({ projectId, onClose, onPullComplete, onBeforePush }
   const [commitMsg, setCommitMsg] = useState("");
   const [selectedRepo, setSelectedRepo] = useState("");
   const [error, setError] = useState<string | null>(null);
+  const [pullConfirm, setPullConfirm] = useState<PullConfirm | null>(null);
+  const [branchForm, setBranchForm] = useState<{ name: string; openPr: boolean; warning?: string } | null>(null);
+  const [pushResult, setPushResult] = useState<GithubPushResult | null>(null);
   const syncing = pulling || pushing;
 
   useEffect(() => {
@@ -47,9 +69,8 @@ export function GitHubPanel({ projectId, onClose, onPullComplete, onBeforePush }
     setError(null);
     try {
       await api.github.link(projectId, selectedRepo);
-      await api.github.pull(projectId);
       await loadStatus();
-      onPullComplete();
+      await startPull();
     } catch (e) {
       setError((e as Error).message);
     } finally {
@@ -57,13 +78,64 @@ export function GitHubPanel({ projectId, onClose, onPullComplete, onBeforePush }
     }
   }
 
-  async function handlePull() {
+  async function runPull(expect?: { remoteSha?: string; local?: string }) {
+    try {
+      await api.github.pull(projectId, expect);
+      setPullConfirm(null);
+      await loadStatus();
+      onPullComplete();
+    } catch (e) {
+      if (httpStatus(e) === 409) {
+        const preview = await api.github.pullPreview(projectId);
+        setPullConfirm({ kind: "files", preview });
+        setError((e as Error).message || "GitHub changed. Check the list again.");
+        return;
+      }
+      throw e;
+    }
+  }
+
+  async function startPull() {
+    setPulling(true);
+    setError(null);
+    setPullConfirm(null);
+    setBranchForm(null);
+    setPushResult(null);
+    try {
+      let preview: GithubPullPreview;
+      try {
+        // Save pending editor text first so the preview lists it
+        await onBeforePush?.();
+        preview = await api.github.pullPreview(projectId);
+      } catch (e) {
+        if (httpStatus(e) === 404) {
+          setPullConfirm({ kind: "generic" });
+          return;
+        }
+        throw e;
+      }
+      if (preview.unpushed.length === 0) {
+        await runPull({ remoteSha: preview.remoteSha, local: preview.localToken });
+      } else {
+        setPullConfirm({ kind: "files", preview });
+      }
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      setPulling(false);
+    }
+  }
+
+  async function confirmPull() {
+    if (!pullConfirm) return;
     setPulling(true);
     setError(null);
     try {
-      await api.github.pull(projectId);
-      await loadStatus();
-      onPullComplete();
+      await runPull(
+        pullConfirm.kind === "files"
+          ? { remoteSha: pullConfirm.preview.remoteSha, local: pullConfirm.preview.localToken }
+          : undefined
+      );
     } catch (e) {
       setError((e as Error).message);
     } finally {
@@ -75,12 +147,42 @@ export function GitHubPanel({ projectId, onClose, onPullComplete, onBeforePush }
     if (!commitMsg.trim()) return;
     setPushing(true);
     setError(null);
+    setPushResult(null);
     try {
       // Flush the active file's editor content to disk before pushing,
       // so the server reads up-to-date content (auto-save may not have fired yet)
       await onBeforePush?.();
       await api.github.push(projectId, commitMsg.trim());
       setCommitMsg("");
+      await loadStatus();
+    } catch (e) {
+      if (httpStatus(e) === 409) {
+        setBranchForm({
+          name: defaultBranchName(),
+          openPr: true,
+          warning: (e as Error).message || undefined,
+        });
+      } else {
+        setError((e as Error).message);
+      }
+    } finally {
+      setPushing(false);
+    }
+  }
+
+  async function handleBranchPush() {
+    if (!branchForm || !branchForm.name.trim() || !commitMsg.trim()) return;
+    setPushing(true);
+    setError(null);
+    try {
+      await onBeforePush?.();
+      const result = await api.github.push(projectId, commitMsg.trim(), {
+        newBranch: branchForm.name.trim(),
+        openPullRequest: branchForm.openPr,
+      });
+      setCommitMsg("");
+      setBranchForm(null);
+      setPushResult(result);
       await loadStatus();
     } catch (e) {
       setError((e as Error).message);
@@ -120,6 +222,110 @@ export function GitHubPanel({ projectId, onClose, onPullComplete, onBeforePush }
         {error && (
           <div className="rounded border border-danger/30 bg-diff-remove p-2 text-sm text-danger">
             {error}
+          </div>
+        )}
+
+        {pullConfirm && (
+          <div className="space-y-2">
+            {pullConfirm.kind === "files" && pullConfirm.preview.unpushed.length > 0 ? (
+              <>
+                <Notice tone="warning">
+                  {pullConfirm.preview.unpushed.length} file
+                  {pullConfirm.preview.unpushed.length === 1 ? " has" : "s have"} changes that are
+                  not on GitHub. Pulling replaces them with the GitHub version.
+                </Notice>
+                <ul className="space-y-0.5 text-xs text-ink">
+                  {pullConfirm.preview.unpushed.map((f) => (
+                    <li key={f.path}>
+                      {`${f.path} (${f.action === "delete" ? "removed" : "replaced"})`}
+                    </li>
+                  ))}
+                </ul>
+              </>
+            ) : (
+              <Notice tone="warning">Pulling replaces your files with the GitHub version.</Notice>
+            )}
+            <div className="flex gap-2">
+              <button
+                onClick={confirmPull}
+                disabled={syncing}
+                className={buttonClasses({ variant: "primary" })}
+              >
+                Pull and replace
+              </button>
+              <button
+                onClick={() => setPullConfirm(null)}
+                disabled={syncing}
+                className={buttonClasses({ variant: "secondary" })}
+              >
+                Cancel
+              </button>
+            </div>
+          </div>
+        )}
+
+        {pushResult && (
+          <Notice tone="success">
+            Pushed to branch {pushResult.branch}.{" "}
+            {pushResult.pullRequestUrl ? (
+              <a
+                href={pushResult.pullRequestUrl}
+                target="_blank"
+                rel="noreferrer"
+                className="underline"
+              >
+                {`Pull request #${pushResult.pullRequestNumber}`}
+              </a>
+            ) : pushResult.pullRequestError ? (
+              `The pull request was not opened: ${pushResult.pullRequestError}`
+            ) : null}
+          </Notice>
+        )}
+
+        {branchForm && status?.linked && (
+          <div className="space-y-2">
+            <Notice tone="warning">
+              {branchForm.warning ??
+                "GitHub has new commits since your last pull. Push your changes to a new branch instead, or pull first."}
+            </Notice>
+            <input
+              type="text"
+              aria-label="New branch name"
+              value={branchForm.name}
+              onChange={(e) => setBranchForm({ ...branchForm, name: e.target.value })}
+              className="w-full rounded border border-control bg-raised px-2 py-1.5 text-sm text-ink focus:border-ink"
+            />
+            <label className="flex items-center gap-2 text-sm text-ink">
+              <input
+                type="checkbox"
+                checked={branchForm.openPr}
+                onChange={(e) => setBranchForm({ ...branchForm, openPr: e.target.checked })}
+              />
+              {`Open a pull request into ${status.branch}`}
+            </label>
+            <div className="flex flex-wrap gap-2">
+              <button
+                onClick={handleBranchPush}
+                disabled={syncing || !branchForm.name.trim()}
+                className={buttonClasses({ variant: "primary" })}
+              >
+                Push to new branch
+              </button>
+              <button
+                onClick={startPull}
+                disabled={syncing}
+                className={buttonClasses({ variant: "secondary" })}
+              >
+                Pull first
+              </button>
+              <button
+                onClick={() => setBranchForm(null)}
+                disabled={syncing}
+                className={buttonClasses({ variant: "secondary" })}
+              >
+                Cancel
+              </button>
+            </div>
           </div>
         )}
 
@@ -183,7 +389,7 @@ export function GitHubPanel({ projectId, onClose, onPullComplete, onBeforePush }
 
                 <div className="space-y-2">
                   <button
-                    onClick={handlePull}
+                    onClick={startPull}
                     disabled={syncing}
                     className={cx(buttonClasses({ variant: "secondary" }), "w-full")}
                   >

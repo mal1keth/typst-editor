@@ -1,4 +1,4 @@
-import { useEffect, useCallback, useRef, useState, useMemo, type ReactNode } from "react";
+import { useEffect, useCallback, useRef, useState, useMemo, useSyncExternalStore, type ReactNode } from "react";
 import { Panel, PanelGroup } from "react-resizable-panels";
 import { Link, useSearchParams } from "react-router";
 import { EditorPanel, type EditorHandle } from "@/components/Editor/EditorPanel";
@@ -11,7 +11,12 @@ import { HistoryView } from "@/components/History/HistoryView";
 import { Toolbar } from "@/components/Layout/Toolbar";
 import { ResizeHandle } from "@/components/Layout/ResizeHandle";
 import { iconButtonClasses } from "@/components/ui/Button";
+import { cx } from "@/components/ui/cx";
 import { Notice } from "@/components/ui/Notice";
+import { CollabNoticeView } from "@/components/Collab/CollabNoticeView";
+import { downloadText } from "@/components/Collab/download";
+import { setInlineFile } from "@/components/Collab/inlineFile";
+import { getCollabNotices, subscribeCollabNotices } from "@/lib/collaboration/yjs-setup";
 import { SegmentedControl } from "@/components/ui/SegmentedControl";
 import { useProjectStore } from "@/stores/projectStore";
 import { useAuthStore } from "@/stores/authStore";
@@ -19,14 +24,24 @@ import { useMediaQuery } from "@/hooks/useMediaQuery";
 import { pdfFileName } from "@/lib/fileName";
 import { useSourceJump } from "@/hooks/useSourceJump";
 import { useTypstCompiler, exportPdf, TYPST_VERSION } from "@/hooks/useTypstCompiler";
-import { api } from "@/lib/api";
+import { api, ApiError } from "@/lib/api";
+import { textHash } from "@/lib/textHash";
+import { isBinaryPath, pastedImageName } from "@/lib/fileKinds";
+import { BinaryFileView } from "@/components/Editor/BinaryFileView";
+import { chooseBaseHash, noteStale, type HttpBase } from "@/lib/httpBase";
 import { perf } from "@/lib/perf";
 import { normalizeLineEndings } from "@/lib/lineEndings";
+import { instantOpenMode } from "@/lib/openVerifier";
+import { useInstantOpen } from "@/hooks/useInstantOpen";
 import {
   setupCollaboration,
-  collaborationSaves,
+  collaborationDiskHash,
+  collaborationOwnsFile,
+  textSource,
   whenProjectSaved,
   releaseCollaboration,
+  UNLOAD_MESSAGE,
+  flushCollaboration,
   type CollabState,
   type PresenceUser,
 } from "@/lib/collaboration/yjs-setup";
@@ -102,9 +117,13 @@ export function EditorLayout({
     readOnly,
     loadProject,
     openFile,
+    openFileInstant,
     saveFile,
     createFile,
     deleteFile,
+    moveFile,
+    duplicateFile,
+    uploadFiles,
     setActiveFileContent,
     updateMainFile,
   } = useProjectStore();
@@ -125,6 +144,9 @@ export function EditorLayout({
   const [syncLost, setSyncLost] = useState(false);
   // This tab's text when its pre-connect edits could not be merged; null if none.
   const [unmergedTexts, setUnmergedTexts] = useState<string[]>([]);
+  // Set when the tab's text is offered because the server refused it as too
+  // large to merge live (D-120), instead of the pre-connect merge failure.
+  const [tooLargeToMerge, setTooLargeToMerge] = useState(false);
   const handleSyncLost = useCallback(() => setSyncLost(true), []);
   const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const collabRef = useRef<CollabState | null>(null);
@@ -157,6 +179,18 @@ export function EditorLayout({
   // Content ref — always has the latest file content, updated by handleChange.
   // Read by the compile hook without triggering re-renders.
   const contentRef = useRef<string | null>(null);
+  // The text the active file was opened with (D-302 beforeunload guard).
+  const openedTextRef = useRef<string | null>(null);
+  // D-320: the text this tab's HTTP saves build on (opened text, then each saved text).
+  const httpBaseRef = useRef<Map<string, HttpBase>>(new Map());
+  // D-320.4: the path whose HTTP saves a 409 "stale" stopped, until it is opened again.
+  const staleRef = useRef<Set<string>>(new Set());
+  // D-321: the "httpStale" notice posted for each path (see noteStale).
+  const staleNoticeIdsRef = useRef<Map<string, number>>(new Map());
+  // HTTP saves run one at a time, so each builds on the previous one's text.
+  const httpSaveChainRef = useRef<Promise<void>>(Promise.resolve());
+  const readOnlyRef = useRef(readOnly);
+  readOnlyRef.current = readOnly;
 
   // Track modified (unsaved) files — stores path → saved content for comparison
   const [modifiedFiles, setModifiedFiles] = useState<Set<string>>(new Set());
@@ -164,10 +198,34 @@ export function EditorLayout({
   // Incremented to force editor remount (e.g. after file reset)
   const [editorResetKey, setEditorResetKey] = useState(0);
 
+  // Files opened from compiled text are read-only until checked (D-043).
+  const onMismatchRef = useRef<(path: string, serverText: string) => void>(() => {});
+  const instantClearRef = useRef<() => void>(() => {});
+  const instant = useInstantOpen({
+    projectId,
+    activeFilePath,
+    collab:
+      collabEntry && collabEntry.projectId === projectId && collabEntry.path === activeFilePath
+        ? collabEntry.collab
+        : null,
+    mode: instantOpenMode({ readOnly, shareToken, templateSlug }),
+    openFileInstant,
+    fetchFileText: (_pid, p) => useProjectStore.getState().fetchFileText(p),
+    onMismatch: (path, serverText) => onMismatchRef.current(path, serverText),
+  });
+  instantClearRef.current = instant.clear;
+
   // Stable initial content — only recomputes when switching files or resetting.
   const editorInitialContent = useMemo(() => {
     const content = useProjectStore.getState().activeFileContent;
     contentRef.current = content;
+    openedTextRef.current = content;
+    const openedPath = useProjectStore.getState().activeFilePath;
+    if (openedPath !== null) {
+      // Reopening a file clears its stale flag and restarts its HTTP base (D-320).
+      staleRef.current.delete(openedPath);
+      if (content !== null) httpBaseRef.current.set(openedPath, { text: content, at: Date.now() });
+    }
     // Store the saved version for modification detection
     if (activeFilePath && content !== null) {
       savedContentRef.current.set(activeFilePath, content);
@@ -181,11 +239,12 @@ export function EditorLayout({
     setSyncLost(false);
   }, [editorResetKey]);
 
+  const activeBinary = !!activeFilePath && isBinaryPath(activeFilePath);
   const loadKey = `${projectId}|${shareToken ?? ""}|${templateSlug ?? ""}`;
   const { error, compiling, diagnostics, clearDiagnostics, pages, doc, triggerCompile, jumpFromClick, locateCursor, textAt } =
     useTypstCompiler(
       projectId,
-      activeFilePath,
+      activeBinary ? null : activeFilePath,
       contentRef,
       allFiles,
       currentProject?.mainFile,
@@ -234,7 +293,7 @@ export function EditorLayout({
         const result = await api.github.autoPull(projectId);
         if (cancelled) return;
 
-        if (result.pulled) {
+        if (result.pulled && (result.fileCount ?? 0) > 0) {
           // Cancel pending save to prevent stale content overwriting pulled files
           if (saveTimerRef.current) {
             clearTimeout(saveTimerRef.current);
@@ -242,6 +301,7 @@ export function EditorLayout({
           }
           setAutoPullStatus(`Pulled ${result.fileCount} files from GitHub`);
           resetModifiedState();
+          instantClearRef.current();
           // Reload the project to pick up new files
           await loadProject(projectId);
           // Force editor remount so it picks up freshly pulled content
@@ -251,6 +311,25 @@ export function EditorLayout({
           setTimeout(() => {
             if (!cancelled) setAutoPullStatus(null);
           }, 4000);
+        } else if (result.reason === "diverged") {
+          const conflicts = result.conflicts ?? [];
+          const k = conflicts.length;
+          setAutoPullStatus(
+            `GitHub and this project both changed ${k} file${k === 1 ? "" : "s"}: ${conflicts.join(", ")}. Nothing was pulled: push to a new branch or pull from the GitHub panel.`
+          );
+          setTimeout(() => {
+            if (!cancelled) setAutoPullStatus(null);
+          }, 15000);
+        } else if (result.reason === "error") {
+          setAutoPullStatus(`Auto-pull from GitHub failed${result.error ? ": " + result.error : ""}`);
+          setTimeout(() => {
+            if (!cancelled) setAutoPullStatus(null);
+          }, 8000);
+        } else if (result.reason === "never-synced") {
+          setAutoPullStatus("Not pulled from GitHub yet: open the GitHub panel to pull");
+          setTimeout(() => {
+            if (!cancelled) setAutoPullStatus(null);
+          }, 8000);
         }
       } catch {
         // Silent failure — auto-pull is best-effort
@@ -260,8 +339,81 @@ export function EditorLayout({
     return () => { cancelled = true; };
   }, [projectId, currentProject?.githubRepoFullName, shareToken, templateSlug, loadProject, resetModifiedState]);
 
+  // D-302, D-320: warn before closing a tab whose edits are in neither a synced
+  // collaboration nor an HTTP save: typing before the first sync, or after it
+  // when HTTP saves are pending or were refused as stale. Reads refs only; the
+  // collaboration's own guard (yjs-setup) covers a synced collaboration.
+  useEffect(() => {
+    const onBeforeUnload = (event: BeforeUnloadEvent) => {
+      if (readOnlyRef.current) return;
+      const path = useProjectStore.getState().activeFilePath;
+      const content = contentRef.current;
+      if (!path || content === null) return;
+      const collab = collabRef.current;
+      const owned = collab !== null && collaborationOwnsFile(collab);
+      if (owned && textSource(collab).synced()) return;
+      const base = owned ? openedTextRef.current : (httpBaseRef.current.get(path)?.text ?? openedTextRef.current);
+      if (content === base) return;
+      event.preventDefault();
+      event.returnValue = UNLOAD_MESSAGE;
+      return UNLOAD_MESSAGE;
+    };
+    window.addEventListener("beforeunload", onBeforeUnload);
+    return () => {
+      if (typeof window.removeEventListener === "function") window.removeEventListener("beforeunload", onBeforeUnload);
+    };
+  }, []);
+
+  // D-320: an HTTP save of a text file, conditional on the text this tab's saves
+  // of that path build on; saves run one at a time, so each builds on the last.
+  const httpSave = useCallback(
+    (path: string, content: string): Promise<void> => {
+      const run = async () => {
+        if (staleRef.current.has(path)) {
+          noteStale(staleNoticeIdsRef.current, projectId, path, content);
+          return;
+        }
+        const entry = httpBaseRef.current.get(path);
+        // The collaboration the editor has for this same path, if any (D-321).
+        const c = useProjectStore.getState().activeFilePath === path ? collabRef.current : null;
+        const baseHash = await chooseBaseHash(entry, collaborationDiskHash(c), textHash);
+        try {
+          await saveFile(path, content, baseHash);
+          httpBaseRef.current.set(path, { text: content, at: Date.now() });
+        } catch (err) {
+          if (err instanceof ApiError && err.status === 409 && err.code === "stale") {
+            staleRef.current.add(path);
+            noteStale(staleNoticeIdsRef.current, projectId, path, content);
+            return;
+          }
+          throw err;
+        }
+      };
+      const result = httpSaveChainRef.current.then(run);
+      httpSaveChainRef.current = result.catch(() => {});
+      return result;
+    },
+    [saveFile, projectId],
+  );
+
+  // Save a file's text over HTTP (conditionally, D-320).
+  const saveDirect = useCallback((path: string, content: string) => {
+    if (path !== useProjectStore.getState().activeFilePath) {
+      void httpSave(path, content).catch(() => {});
+      return;
+    }
+    // Before the first sync this HTTP save is the only writer; telling
+    // the editor lets it rebase typing made after this save, not
+    // before it, onto the server's text (no doubling).
+    editorHandleRef.current?.notePresyncSave(content);
+    const span = perf?.begin("tp:http-save");
+    const saving = httpSave(path, content);
+    span?.endWhenSettled(saving, { bytes: content.length });
+    void saving.catch(() => {});
+  }, [httpSave]);
+
   // Flush pending save immediately (called before file switch / history
-  // toggle). Not over HTTP while the collaboration saves the file (see
+  // toggle). Not over HTTP while a collaboration owns the file (D-302; see
   // handleChange).
   const flushSave = useCallback(() => {
     if (saveTimerRef.current) {
@@ -272,13 +424,20 @@ export function EditorLayout({
       const content = contentRef.current;
       if (path && content !== null && !readOnly && !shareToken) {
         setActiveFileContent(content);
-        if (!collaborationSaves(collabRef.current)) {
-          editorHandleRef.current?.notePresyncSave(content);
-          saveFile(path, content);
+        if (!collaborationOwnsFile(collabRef.current)) {
+          saveDirect(path, content);
         }
       }
     }
-  }, [saveFile, setActiveFileContent, readOnly, shareToken]);
+  }, [saveDirect, setActiveFileContent, readOnly, shareToken]);
+
+  const collabNotices = useSyncExternalStore(subscribeCollabNotices, getCollabNotices);
+
+  useEffect(() => {
+    if (!activeFilePath || templateSlug) return;
+    setInlineFile({ projectId, filePath: activeFilePath });
+    return () => setInlineFile(null);
+  }, [projectId, activeFilePath, templateSlug]);
 
   // Set up collaboration whenever a file is open. Share-link sessions
   // pass the token so the server can grant the link's permission; without
@@ -289,16 +448,26 @@ export function EditorLayout({
     if (!activeFilePath) {
       setSyncLost(false);
       setUnmergedTexts([]);
+      setTooLargeToMerge(false);
     }
     // Templates are read once over HTTP; they never open a websocket.
     if (!activeFilePath || !currentProject || templateSlug) return;
 
     // Flush any pending save from the previous file
     flushSave();
+    // A binary file is previewed: no collaboration is started for it.
+    if (isBinaryPath(activeFilePath)) {
+      if (collabRef.current) {
+        releaseCollaboration(collabRef.current);
+        collabRef.current = null;
+      }
+      return;
+    }
     setDocTooLarge(null);
     setRestoredOverPath(null);
     setSyncLost(false);
     setUnmergedTexts([]);
+    setTooLargeToMerge(false);
 
     if (collabRef.current) {
       // Unsaved edits keep saving in the background.
@@ -347,6 +516,12 @@ export function EditorLayout({
       // server kept that version in History. Say so; the editor already
       // shows this tab's text.
       () => setRestoredOverPath(activeFilePath),
+      // The server refused this tab's large change as too costly to merge
+      // live and the tab stopped reconnecting: offer its text for download.
+      (text) => {
+        setUnmergedTexts((prev) => [...prev, text]);
+        setTooLargeToMerge(true);
+      },
     );
 
     collabRef.current = collab;
@@ -394,11 +569,11 @@ export function EditorLayout({
       // Debounced HTTP save. Skip for read-only and for share-token sessions —
       // share writers persist through the Yjs WebSocket, and the HTTP route
       // requires real auth which they don't have. Skipped too while the
-      // collaboration saves the file (checked when the timer fires): the editor
-      // now holds other writers' edits, but the Yjs save is still the only
-      // writer while collaborating. It saves over HTTP before the first sync,
-      // if the socket never syncs, and after a 1008 or 1009 close.
+      // collaboration owns the file (checked when the timer fires): the HTTP
+      // save runs only when the file has no collaboration or its collaboration
+      // stopped for good (D-302).
       if (local && !readOnly && !shareToken) {
+        const arm = () => {
         if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
         saveTimerRef.current = setTimeout(() => {
           if (activeFilePath) {
@@ -406,25 +581,33 @@ export function EditorLayout({
             const content = contentRef.current;
             if (content === null) return;
             setActiveFileContent(content);
-            if (collaborationSaves(collabRef.current)) return;
-            // Before the first sync this HTTP save is the only writer; telling
-            // the editor lets it rebase typing made after this save, not
-            // before it, onto the server's text (no doubling).
-            editorHandleRef.current?.notePresyncSave(content);
-            const save = perf?.begin("tp:http-save");
-            const saving = saveFile(activeFilePath, content);
-            save?.endWhenSettled(saving, { bytes: content.length });
+            const collab = collabRef.current;
+            if (collaborationOwnsFile(collab)) {
+              // D-320.5: not synced yet; try again once the grace may have ended.
+              if (collab && !textSource(collab).synced()) arm();
+              return;
+            }
+            saveDirect(activeFilePath, content);
           }
         }, 1500);
+        };
+        arm();
       }
     },
-    [activeFilePath, saveFile, setActiveFileContent, triggerCompile, compileMode, readOnly, shareToken]
+    [activeFilePath, saveDirect, setActiveFileContent, triggerCompile, compileMode, readOnly, shareToken]
   );
 
-  const handleOpenFile = useCallback((path: string) => {
+  const handleOpenFile = useCallback((path: string, compiledText?: string) => {
     flushSave();
-    openFile(path);
-  }, [flushSave, openFile]);
+    if (compiledText !== undefined && useProjectStore.getState().currentProject) {
+      instant.openInstant(path, compiledText);
+    } else if (path === activeFilePath && !instant.isVerified(path)) {
+      return;
+    } else {
+      instant.forget(path);
+      openFile(path);
+    }
+  }, [flushSave, openFile, instant, activeFilePath]);
 
   const handleShare = useCallback(() => setShowShare(true), []);
   const handleToggleGitHub = useCallback(() => setShowGitHub(prev => !prev), []);
@@ -446,8 +629,81 @@ export function EditorLayout({
     [createFile]
   );
 
+  const handleMoveFile = useCallback(
+    async (from: string, to: string) => {
+      try {
+        flushSave();
+        const active = useProjectStore.getState().activeFilePath;
+        if (collabRef.current && active && (active === from || active.startsWith(from + "/"))) {
+          flushCollaboration(collabRef.current);
+        }
+        await moveFile(from, to);
+      } catch (err) {
+        window.alert(err instanceof Error ? err.message : String(err));
+      }
+    },
+    [moveFile, flushSave]
+  );
+  const handleDuplicateFile = useCallback(
+    async (path: string) => {
+      try {
+        await duplicateFile(path);
+      } catch (err) {
+        window.alert(err instanceof Error ? err.message : String(err));
+      }
+    },
+    [duplicateFile]
+  );
+  const handleUploadFiles = useCallback(
+    async (dir: string, files: File[]) => {
+      try {
+        await uploadFiles(dir, files);
+      } catch (err) {
+        window.alert(err instanceof Error ? err.message : String(err));
+      }
+    },
+    [uploadFiles]
+  );
+
   const handleDownloadFile = useCallback(
     (path: string) => api.files.download(projectId, path),
+    [projectId]
+  );
+
+  // Pasted or dropped images are uploaded next to the active file and linked at the cursor.
+  const handlePasteFiles = useCallback(
+    async (files: File[], pos: number) => {
+      const active = useProjectStore.getState().activeFilePath;
+      if (!active) return;
+      const slash = active.lastIndexOf("/");
+      const dir = slash < 0 ? "" : active.slice(0, slash + 1);
+      const now = new Date();
+      let at = pos;
+      try {
+        for (const file of files) {
+          let uploaded: string | null = null;
+          for (let n = 1; n <= 20; n++) {
+            const name = pastedImageName(now, file.type, n);
+            if (!name) break;
+            try {
+              await api.files.upload(projectId, `${dir}images/${name}`, file);
+              uploaded = name;
+              break;
+            } catch (err) {
+              if (err instanceof ApiError && err.status === 409) continue;
+              throw err;
+            }
+          }
+          if (!uploaded) continue;
+          const text = `#image("images/${uploaded}")\n`;
+          editorHandleRef.current?.insertText(at, text);
+          at += text.length;
+        }
+      } catch (err) {
+        window.alert(err instanceof Error ? err.message : String(err));
+      }
+      await useProjectStore.getState().refreshFiles();
+    },
     [projectId]
   );
 
@@ -466,6 +722,7 @@ export function EditorLayout({
           return next;
         });
         // If it's the active file, update content and force editor remount
+        instant.forget(path);
         if (path === activeFilePath) {
           setActiveFileContent(text);
           contentRef.current = text;
@@ -475,7 +732,7 @@ export function EditorLayout({
         // Ignore errors
       }
     },
-    [currentProject, activeFilePath, setActiveFileContent]
+    [currentProject, activeFilePath, setActiveFileContent, instant]
   );
 
   const handleExportPdf = useCallback(async () => {
@@ -487,7 +744,7 @@ export function EditorLayout({
         projectId,
         currentProject.mainFile,
         pdfFileName(currentProject.name),
-        activeFilePath,
+        activeBinary ? null : activeFilePath,
         contentRef.current,
         { shareToken, templateSlug },
       );
@@ -496,12 +753,20 @@ export function EditorLayout({
     } finally {
       setExportingPdf(false);
     }
-  }, [currentProject, projectId, activeFilePath, shareToken, templateSlug]);
+  }, [currentProject, projectId, activeFilePath, activeBinary, shareToken, templateSlug]);
 
   const isGuestOrAnonymous = useAuthStore((s) => !s.user || s.user.isGuest);
   const narrow = useMediaQuery(NARROW_QUERY);
   const sourceJump = useSourceJump({ jumpFromClick, locateCursor, allFiles, activeFilePath, handleOpenFile, narrow, showHistory });
   noteActivityRef.current = sourceJump.noteEditorActivity;
+  const reapplyRef = useRef(sourceJump.reapply);
+  reapplyRef.current = sourceJump.reapply;
+  onMismatchRef.current = (path, serverText) => {
+    useProjectStore.getState().setActiveFileContent(serverText);
+    contentRef.current = serverText;
+    setEditorResetKey((k) => k + 1);
+    reapplyRef.current(path);
+  };
   const [searchParams, setSearchParams] = useSearchParams();
   const viewParam = searchParams.get("view");
   const mobileView: MobileView =
@@ -597,6 +862,11 @@ export function EditorLayout({
       />}
 
       {notice}
+      {instant.notice && (
+        <Notice className={noticeBar}>
+          Loading the latest version of this file. You can edit it in a moment.
+        </Notice>
+      )}
       {currentProject.isTemplate && !readOnly && (
         <Notice className={noticeBar}>
           Public template. Edits go live for everyone who opens it from now on.
@@ -666,23 +936,14 @@ export function EditorLayout({
       )}
       {unmergedTexts.length > 0 && (
         <Notice tone="warning" className={noticeBar}>
-          Some of your edits could not be merged with the shared version, so the shared version was kept.{" "}
+          {tooLargeToMerge
+            ? "This change was too large to merge live. Download your version to keep it, then reload to see the shared document."
+            : "Some of your edits could not be merged with the shared version, so the shared version was kept."}{" "}
           <button
             type="button"
             onClick={() => {
-              const base = (activeFilePath ?? "file").split("/").pop() ?? "file";
-              const dot = base.lastIndexOf(".");
-              const stem = dot > 0 ? base.slice(0, dot) : base;
-              const ext = dot > 0 ? base.slice(dot) : "";
               unmergedTexts.forEach((text, i) => {
-                const url = URL.createObjectURL(new Blob([text], { type: "text/plain" }));
-                const a = document.createElement("a");
-                a.href = url;
-                a.download = `${stem}-yours${i === 0 ? "" : `-${i + 1}`}${ext}`;
-                document.body.appendChild(a);
-                a.click();
-                a.remove();
-                setTimeout(() => URL.revokeObjectURL(url), 0);
+                downloadText(activeFilePath ?? "file", text, i === 0 ? "yours" : `yours-${i + 1}`);
               });
             }}
             className="rounded-control font-medium text-accent underline underline-offset-2"
@@ -691,13 +952,27 @@ export function EditorLayout({
           </button>{" "}
           <button
             type="button"
-            onClick={() => setUnmergedTexts([])}
+            onClick={() => {
+              setUnmergedTexts([]);
+              setTooLargeToMerge(false);
+                    }}
             className="rounded-control font-medium text-accent underline underline-offset-2"
           >
             Dismiss
           </button>
         </Notice>
       )}
+      {collabNotices
+        .filter((n) => n.projectId === projectId && n.filePath === activeFilePath)
+        .map((n) => (
+          <CollabNoticeView
+            key={n.id}
+            notice={n}
+            inline
+            className={noticeBar}
+            onShowHistory={!readOnly && !shareToken ? handleShowFileHistory : undefined}
+          />
+        ))}
       {narrow && activeFilePath && !showHistory && (
         <div className="flex shrink-0 border-b border-hairline bg-ground px-3 py-2">
           <SegmentedControl
@@ -734,18 +1009,20 @@ export function EditorLayout({
                         }
                         const path = useProjectStore.getState().activeFilePath;
                         const content = contentRef.current;
-                        // A collaboration that saves writes this tab's file
-                        // itself (see handleChange), so skip the HTTP save.
+                        // A collaboration that owns the file writes it itself
+                        // (see handleChange), so skip the HTTP save: it runs
+                        // only without a collaboration or after one stopped
+                        // for good (D-302).
                         // Either way, wait for every collaboration of the
                         // project, including files left with unsaved edits.
                         // A throw is shown by the panel and stops the push
                         // from sending older files.
-                        if (collaborationSaves(collabRef.current)) {
+                        if (collaborationOwnsFile(collabRef.current)) {
                           if (path && content !== null) setActiveFileContent(content);
                         } else if (path && content !== null && !readOnly) {
                           setActiveFileContent(content);
                           editorHandleRef.current?.notePresyncSave(content);
-                          await saveFile(path, content);
+                          await httpSave(path, content);
                         }
                         if (!(await whenProjectSaved(projectId, PUSH_SAVE_TIMEOUT_MS))) {
                           throw new Error(PUSH_NOT_SAVED);
@@ -759,6 +1036,7 @@ export function EditorLayout({
                           saveTimerRef.current = null;
                         }
                         resetModifiedState();
+                        instant.clear();
                         await loadProject(projectId);
                         // Force editor remount so it picks up freshly pulled content
                         // (without this, the editor keeps old content and auto-save writes it back)
@@ -777,7 +1055,16 @@ export function EditorLayout({
                       onResetFile={currentProject.githubRepoFullName ? handleResetFile : undefined}
                       {...(!readOnly && !shareToken && {
                         onCreateFile: handleCreateFile,
-                        onDeleteFile: deleteFile,
+                        onDeleteFile: (path: string) => {
+                          instant.forget(path);
+                          return deleteFile(path);
+                        },
+                        onMoveFile: (from: string, to: string) => {
+                          instant.forget(from);
+                          return handleMoveFile(from, to);
+                        },
+                        onDuplicateFile: handleDuplicateFile,
+                        onUploadFiles: handleUploadFiles,
                         onSetMainFile: updateMainFile,
                       })}
                     />
@@ -883,10 +1170,21 @@ export function EditorLayout({
               order={2}
               defaultSize={editorSize}
               minSize={20}
-              className={hideCode ? "hidden" : undefined}
+              className={cx("p-2", !narrow && "pr-0", hideCode && "hidden")}
             >
               <PanelGroup direction="vertical" autoSaveId="editor-vertical">
                 <Panel id="editor-code" order={1} defaultSize={showCompilerOutput ? 70 : 100} minSize={30}>
+                  {activeBinary ? (
+                    <BinaryFileView
+                      key={activeFilePath}
+                      path={activeFilePath}
+                      projectId={projectId}
+                      shareToken={shareToken}
+                      templateSlug={templateSlug}
+                      canDownload={!shareToken && !templateSlug}
+                      onDownload={() => handleDownloadFile(activeFilePath)}
+                    />
+                  ) : (
                   <EditorPanel
                     key={`${activeFilePath}:${editorResetKey}`}
                     initialContent={editorInitialContent}
@@ -894,6 +1192,8 @@ export function EditorLayout({
                     onSyncLost={handleSyncLost}
                     onUnmergedEdits={(text) => setUnmergedTexts((prev) => [...prev, text])}
                     readOnly={readOnly}
+                    locked={instant.locked}
+                    onLockedInput={instant.noteLockedInput}
                     collab={
                       collabEntry && collabEntry.projectId === projectId && collabEntry.path === activeFilePath
                         ? collabEntry.collab
@@ -904,18 +1204,22 @@ export function EditorLayout({
                     jumpTo={sourceJump.jumpTo}
                     onJumpApplied={sourceJump.onJumpApplied}
                     onCursorActivity={sourceJump.onCursorActivity}
+                    onPasteFiles={!readOnly && !shareToken && !templateSlug ? handlePasteFiles : undefined}
                   />
+                  )}
                 </Panel>
                 {showCompilerOutput && (
                   <>
-                    <ResizeHandle orientation="horizontal" label="Resize compiler output" />
+                    <ResizeHandle orientation="horizontal" label="Resize compiler output" variant="gutter" />
                     <Panel id="compiler-output" order={2} defaultSize={30} minSize={15}>
-                      <CompilerOutputPanel
-                        diagnostics={diagnostics}
-                        currentError={error}
-                        onClear={clearDiagnostics}
-                        onClose={() => setShowCompilerOutput(false)}
-                      />
+                      <div className="h-full overflow-hidden rounded-card border border-hairline bg-surface">
+                        <CompilerOutputPanel
+                          diagnostics={diagnostics}
+                          currentError={error}
+                          onClear={clearDiagnostics}
+                          onClose={() => setShowCompilerOutput(false)}
+                        />
+                      </div>
                     </Panel>
                   </>
                 )}
@@ -925,13 +1229,14 @@ export function EditorLayout({
               orientation="vertical"
               label="Resize code and preview"
               hidden={narrow}
+              variant="gutter"
             />
             <Panel
               id="preview"
               order={3}
               defaultSize={mainSize - editorSize}
               minSize={20}
-              className={hidePreview ? "hidden" : undefined}
+              className={cx("p-2", !narrow && "pl-0", hidePreview && "hidden")}
             >
               <PreviewPanel
                 error={error}
@@ -945,8 +1250,8 @@ export function EditorLayout({
             </Panel>
           </>
         ) : (
-          <Panel id="editor" order={2} defaultSize={mainSize}>
-            <div className="flex h-full items-center justify-center bg-surface text-[13px] text-subtle">
+          <Panel id="editor" order={2} defaultSize={mainSize} className="p-2">
+            <div className="flex h-full items-center justify-center rounded-card border border-hairline bg-surface text-[13px] text-subtle">
               Select a file to edit
             </div>
           </Panel>
