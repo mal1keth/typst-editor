@@ -304,6 +304,7 @@ parity items; they are listed so nobody looks for the Node side. Decisions: ws-p
 | RSS returns toward idle after a spike: `malloc_trim` on Linux (D-123) | none | `memtrim.rs` | **done** | `resources-rss.test.ts` (Linux, release, `PARITY_FINAL_RUN=1`; a Linux-only unit test runs in CI). |
 | Atomic live-file writes through `DATA_DIR/.write-tmp/` (D-108.4) | `writeFileSync` in place | `storage.rs` | **done** | Rust unit tests (`storage`, `persist`); `save.test.ts` stays green on both. `.write-tmp` is not a project for either server (it matters for a rollback). |
 | Scan caps, history queue limit, presence coalescing, in-flight and estimator changes (D-105, D-108, D-113, D-124) | none | `ws/scan.rs`, `ws/doc/`, `ws/presence.rs`, `ws/cost.rs` | **done** | Rust unit tests; not socket-visible rows. |
+| IPv4-mapped IPv6 clients (`::ffff:a.b.c.d`) share the IPv4 address's rate-limit buckets (D-130.2, D-132) | keyed apart from the IPv4 address | `ratelimit` client key | **different** | Intentional: one client must not double its limits. `rate-limit-other.test.ts` asserts the shared bucket on Rust and separate buckets on Node. |
 
 ## 6. Background jobs
 
