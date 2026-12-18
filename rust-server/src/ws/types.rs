@@ -21,12 +21,23 @@ pub enum Out {
     /// socket's fields, then `"data":`), the document's cached `data` shared by every socket
     /// attached to the same state (never copied), then `tail`.
     Sync { head: String, shared: Arc<str>, tail: &'static str },
+    /// One whole binary message (protocol v3: relays, diff syncs). `queued` counts its full length.
+    Binary(bytes::Bytes),
+    /// D-121.4 for protocol v3: the connect sync as one binary message of three parts, `head` (this
+    /// socket's bytes), the document's cached `shared` update (never copied) and `tail`. `queued` counts
+    /// head + tail + one fragment of `shared` (`Out::sync_bin_queued_bytes`).
+    SyncBin { head: bytes::Bytes, shared: bytes::Bytes, tail: bytes::Bytes },
 }
 
 impl Out {
     /// D-121.4: the bytes a sync counts in its socket's `queued`: its head and tail and one
     /// in-flight fragment of the shared data (the shared data is counted once, by its document).
     pub fn sync_queued_bytes(head: &str, shared: &str, tail: &str) -> usize {
+        head.len() + tail.len() + shared.len().min(super::transport::sink::FRAGMENT_BYTES)
+    }
+
+    /// The bytes a `SyncBin` counts in its socket's `queued`: head + tail + min(shared, one fragment).
+    pub fn sync_bin_queued_bytes(head: &[u8], shared: &[u8], tail: &[u8]) -> usize {
         head.len() + tail.len() + shared.len().min(super::transport::sink::FRAGMENT_BYTES)
     }
 }
@@ -65,6 +76,10 @@ pub struct ConnInit {
     pub owner_sid: String,
     /// Cancelled when the link that raised the permission is revoked (D-079/D-088).
     pub revoke: tokio_util::sync::CancellationToken,
+    /// D-211: the protocol the socket speaks.
+    pub wire: super::wire::Wire,
+    /// A v3 resume request (read by the connect sync).
+    pub resume: Option<super::wire::Resume>,
 }
 
 /// Memory permits held while a frame is queued or being processed; released on drop.
@@ -86,6 +101,8 @@ pub enum AttachReply {
 pub enum DocCmd {
     Attach { conn: ConnInit, missing: bool, reply: oneshot::Sender<AttachReply> },
     Frame { conn_id: u64, text: String, permit: FramePermit },
+    /// A v3 socket's binary message (v3 binary messages only).
+    BinaryFrame { conn_id: u64, bytes: Vec<u8>, permit: FramePermit },
     Detach { conn_id: u64 },
     SaveTimer,
     GcTimer,

@@ -11,35 +11,76 @@ import {
   collaborationSaves,
   discardCollaborations,
   dismissCollabNotice,
+  flushCollaboration,
   getCollabNotices,
+  hasUnsavedChanges,
   LARGE_LOCAL_SEND_BYTES,
+  LOCAL_ORIGIN,
   markNoticeDownloaded,
   MAX_COST_REFUSALS,
   PRESYNC_OWN_MS,
   releaseCollaboration,
+  REMOTE_ORIGIN,
   requestRecoveryText,
+  RESTORE_ORIGIN,
   setupCollaboration,
+  textSource,
   UNLOAD_MESSAGE,
   type CollabNotice,
   type CollabNoticeKind,
   type CollabState,
 } from "./yjs-setup";
+import { encodeFrame, splitFrame, TAG_SYNC, TAG_UPDATE } from "./wire";
+
+// Protocol v3 (D-211): the server's sync and update relays are binary
+// frames (ArrayBuffer, as with binaryType "arraybuffer"); the client's
+// updates are binary frames, decoded by updateFrames. Every other message is
+// a JSON text frame.
+const utf8 = (v: unknown) => new TextEncoder().encode(JSON.stringify(v));
+
+/** A v3 sync frame; header fields in the server's order (D-211.1). */
+function syncFrame(msg: Record<string, unknown>): ArrayBuffer {
+  const data = new Uint8Array(msg.data as number[]);
+  const header: Record<string, unknown> = {
+    lineage: msg.lineage,
+    full: msg.full ?? true,
+  };
+  for (const k of ["diskHash", "savedSeq", "missing", "readOnly", "ackApplied", "recovery"]) {
+    if (msg[k] !== undefined) header[k] = msg[k];
+  }
+  const sv =
+    msg.stateVector instanceof Uint8Array ? msg.stateVector : Y.encodeStateVectorFromUpdate(data);
+  return toArrayBuffer(encodeFrame(TAG_SYNC, [utf8(header), data, sv]));
+}
+
+/** A v3 relay frame: header `{}` or `{"restore":true,"replaced":b}` (D-211.2). */
+function relayFrame(msg: Record<string, unknown>): ArrayBuffer {
+  const header = msg.restore === true ? { restore: true, replaced: msg.replaced === true } : {};
+  return toArrayBuffer(
+    encodeFrame(TAG_UPDATE, [utf8(header), new Uint8Array(msg.data as number[])]),
+  );
+}
+
+function toArrayBuffer(bytes: Uint8Array): ArrayBuffer {
+  return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer;
+}
 
 class FakeWebSocket {
   static OPEN = 1;
   static instances: FakeWebSocket[] = [];
   readyState = 0;
   bufferedAmount = 0;
-  sent: string[] = [];
+  binaryType = "blob";
+  sent: Array<string | Uint8Array> = [];
   onopen: (() => void) | null = null;
-  onmessage: ((e: { data: string }) => void) | null = null;
+  onmessage: ((e: { data: string | ArrayBuffer }) => void) | null = null;
   onclose: ((e: { code: number; reason: string }) => void) | null = null;
   onerror: (() => void) | null = null;
   constructor(public url: string) {
     FakeWebSocket.instances.push(this);
   }
-  send(data: string) {
-    this.sent.push(data);
+  send(data: string | Uint8Array) {
+    this.sent.push(typeof data === "string" ? data : data.slice());
   }
   close(code = 1000, reason = "") {
     this.serverClose(code, reason);
@@ -48,14 +89,47 @@ class FakeWebSocket {
     this.readyState = 1;
     this.onopen?.();
   }
-  message(msg: unknown) {
-    this.onmessage?.({ data: JSON.stringify(msg) });
+  /** Sends `msg` as the server would on v3: sync and update binary, the rest JSON. */
+  message(msg: Record<string, unknown>) {
+    if (msg.type === "sync") this.onmessage?.({ data: syncFrame(msg) });
+    else if (msg.type === "update") this.onmessage?.({ data: relayFrame(msg) });
+    else this.onmessage?.({ data: JSON.stringify(msg) });
+  }
+  raw(data: string | ArrayBuffer) {
+    this.onmessage?.({ data });
   }
   serverClose(code: number, reason: string) {
     if (this.readyState === 3) return;
     this.readyState = 3;
     this.onclose?.({ code, reason });
   }
+}
+
+/** An update frame the client sent, decoded. */
+interface SentUpdate {
+  type: "update";
+  seq: number;
+  ref?: string;
+  data: Uint8Array;
+  base?: Uint8Array;
+  /** The frame's length in bytes. */
+  bytes: number;
+}
+
+function decodeSent(frame: Uint8Array): SentUpdate {
+  const split = splitFrame(frame);
+  if (!split || split.tag !== TAG_UPDATE || (split.sections.length !== 2 && split.sections.length !== 3)) {
+    throw new Error("bad client frame");
+  }
+  const header = JSON.parse(new TextDecoder().decode(split.sections[0]));
+  return {
+    type: "update",
+    seq: header.seq,
+    ref: header.ref,
+    data: split.sections[1],
+    base: split.sections[2],
+    bytes: frame.byteLength,
+  };
 }
 
 // D-133: the two reasons W-1 counts (the server refused THIS tab's frame).
@@ -67,8 +141,10 @@ const SLOW_DOWN = "Too many costly changes; slow down";
 const DOC_RESET = "Document reset; reconnect";
 const REASON = TOO_COSTLY;
 const lastWs = () => FakeWebSocket.instances[FakeWebSocket.instances.length - 1];
-const updateFrames = (ws: FakeWebSocket) =>
-  ws.sent.map((s) => JSON.parse(s)).filter((m) => m.type === "update");
+const updateFrames = (ws: FakeWebSocket): SentUpdate[] =>
+  ws.sent.filter((s): s is Uint8Array => typeof s !== "string").map(decodeSent);
+const textFrames = (ws: FakeWebSocket) =>
+  ws.sent.filter((s): s is string => typeof s === "string").map((m) => JSON.parse(m));
 
 function serverSync(ws: FakeWebSocket, lineage = "L1") {
   const doc = new Y.Doc();
@@ -127,7 +203,7 @@ describe("cost refusals (D-120)", () => {
     bigEdit(state);
     vi.advanceTimersByTime(100);
     expect(updateFrames(ws).length).toBe(1);
-    expect(JSON.stringify(updateFrames(ws)[0]).length).toBeGreaterThanOrEqual(LARGE_LOCAL_SEND_BYTES);
+    expect(updateFrames(ws)[0].bytes).toBeGreaterThanOrEqual(LARGE_LOCAL_SEND_BYTES);
     ws.serverClose(1013, REASON);
     for (let i = 1; i < MAX_COST_REFUSALS; i++) {
       expect(onTooLargeToMerge).not.toHaveBeenCalled();
@@ -488,7 +564,7 @@ describe("collaboration notices", () => {
     const get = requestRecoveryText("p1", "main.typ", null, 111);
     const busy = await requestRecoveryText("p1", "main.typ", null, 222);
     expect(busy).toEqual({ error: "busy" });
-    expect(ws.sent.map((m) => JSON.parse(m)).filter((m) => m.type === "recovery")).toEqual([
+    expect(textFrames(ws).filter((m) => m.type === "recovery")).toEqual([
       { type: "recovery", op: "get", at: 111 },
     ]);
     ws.message({ type: "recovery", at: 111, text: "x" });
@@ -579,7 +655,7 @@ describe("drain until saved, applied acks, co-restores (D-203, D-204)", () => {
     vi.advanceTimersByTime(100);
     return ws;
   }
-  const sentSeq = (ws: FakeWebSocket) => updateFrames(ws).at(-1).seq as number;
+  const sentSeq = (ws: FakeWebSocket) => updateFrames(ws).at(-1)!.seq;
   const live = () => FakeWebSocket.instances.filter((w) => w.readyState !== 3);
 
   it("a released tab with a sent but unsaved edit keeps draining until saved", async () => {
@@ -672,6 +748,438 @@ describe("drain until saved, applied acks, co-restores (D-203, D-204)", () => {
     releaseCollaboration(state);
     relay(ws, true);
     expect(getCollabNotices().filter((n) => n.kind === "coRestored")).toHaveLength(0);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Protocol v3 (D-211, D-212): PR #14's client behaviour, against the fake socket.
+
+describe("protocol v3", () => {
+  const states: CollabState[] = [];
+  const track = (s: CollabState) => {
+    states.push(s);
+    return s;
+  };
+  beforeEach(() => {
+    discardCollaborations();
+    clearCollabNotices();
+    vi.useFakeTimers();
+    FakeWebSocket.instances = [];
+    vi.stubGlobal("WebSocket", FakeWebSocket);
+  });
+  afterEach(() => {
+    for (const s of states.splice(0)) s.destroy();
+    discardCollaborations();
+    clearCollabNotices();
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
+  /** The server's document with `text`, as a full update. */
+  function serverDoc(text: string): Y.Doc {
+    const doc = new Y.Doc();
+    doc.getText("content").insert(0, text);
+    return doc;
+  }
+  function syncDoc(ws: FakeWebSocket, doc: Y.Doc, extra: Record<string, unknown> = {}, lineage = "L1") {
+    ws.message({
+      type: "sync",
+      data: Array.from(Y.encodeStateAsUpdate(doc)),
+      stateVector: Y.encodeStateVector(doc),
+      lineage,
+      savedSeq: 0,
+      diskHash: "h",
+      ...extra,
+    });
+  }
+  const query = (ws: FakeWebSocket) => new URL(ws.url).searchParams;
+  const applySent = (doc: Y.Doc, ws: FakeWebSocket) => {
+    for (const f of updateFrames(ws)) Y.applyUpdate(doc, f.data);
+  };
+  /** A synced tab whose socket then dropped, edited offline; returns the state and the server's doc. */
+  function offlineEdit(file: string, text = "Hello") {
+    const { state } = start(file);
+    track(state);
+    const server = serverDoc(text);
+    const ws = lastWs();
+    ws.open();
+    syncDoc(ws, server);
+    ws.serverClose(1006, "");
+    applyLocalChange(state, ChangeSet.of({ from: text.length, insert: "!" }, text.length));
+    vi.advanceTimersByTime(40_000);
+    return { state, server, ws: lastWs() };
+  }
+
+  it("asks for v=3 with binary frames; the first socket has no lineage or sv", () => {
+    const { state } = start("v3-url.typ");
+    track(state);
+    const ws = lastWs();
+    expect(ws.binaryType).toBe("arraybuffer");
+    expect(query(ws).get("v")).toBe("3");
+    expect(query(ws).has("session")).toBe(true);
+    expect(query(ws).has("lineage")).toBe(false);
+    expect(query(ws).has("sv")).toBe(false);
+  });
+
+  it("a reconnect after a handled sync resumes with lineage and the doc's state vector", () => {
+    const { state } = start("v3-resume.typ");
+    track(state);
+    const ws = lastWs();
+    ws.open();
+    syncDoc(ws, serverDoc("Hello"));
+    ws.serverClose(1006, "");
+    vi.advanceTimersByTime(40_000);
+    const q = query(lastWs());
+    expect(q.get("lineage")).toBe("L1");
+    const sv = Uint8Array.from(atob(q.get("sv")!.replace(/-/g, "+").replace(/_/g, "/")), (c) =>
+      c.charCodeAt(0),
+    );
+    expect(Array.from(sv)).toEqual(Array.from(Y.encodeStateVector(state.doc)));
+  });
+
+  it("no resume from a server that sends no lineage", () => {
+    const { state } = start("v3-nolineage.typ");
+    track(state);
+    const ws = lastWs();
+    ws.open();
+    ws.message({ type: "sync", data: Array.from(Y.encodeStateAsUpdate(serverDoc("x"))) });
+    ws.serverClose(1006, "");
+    vi.advanceTimersByTime(40_000);
+    expect(query(lastWs()).has("sv")).toBe(false);
+    expect(query(lastWs()).has("lineage")).toBe(false);
+  });
+
+  it("no resume while a restore awaits its answer", () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const { ws } = offlineEdit("v3-restorepending.typ");
+    ws.open();
+    syncDoc(ws, serverDoc("Other"), {}, "L2");
+    expect(updateFrames(ws)).toHaveLength(1);
+    expect(updateFrames(ws)[0].base).toBeDefined();
+    ws.serverClose(1006, "");
+    vi.advanceTimersByTime(40_000);
+    expect(query(lastWs()).has("sv")).toBe(false);
+    expect(warn).toHaveBeenCalled();
+  });
+
+  it("an sv over 4,096 chars is left out", () => {
+    const { state } = start("v3-bigsv.typ");
+    track(state);
+    const ws = lastWs();
+    ws.open();
+    // Many clients in the server's doc make the tab's state vector long.
+    const server = new Y.Doc();
+    for (let i = 0; i < 700; i++) {
+      const other = new Y.Doc();
+      other.getText("content").insert(0, "a");
+      Y.applyUpdate(server, Y.encodeStateAsUpdate(other));
+    }
+    syncDoc(ws, server);
+    expect(btoa(String.fromCharCode(...Y.encodeStateVector(state.doc))).length).toBeGreaterThan(4096);
+    ws.serverClose(1006, "");
+    vi.advanceTimersByTime(40_000);
+    expect(query(lastWs()).has("sv")).toBe(false);
+    expect(query(lastWs()).has("lineage")).toBe(false);
+  });
+
+  it("a full:false diff on the same lineage is merged, and only what the server lacks is sent", () => {
+    const { state, server, ws } = offlineEdit("v3-diff.typ");
+    // Elsewhere, someone typed at the start.
+    const before = Y.encodeStateVector(server);
+    const other = new Y.Doc();
+    Y.applyUpdate(other, Y.encodeStateAsUpdate(server));
+    other.getText("content").insert(0, ">");
+    Y.applyUpdate(server, Y.encodeStateAsUpdate(other));
+    const tabSv = Y.encodeStateVector(state.doc);
+    ws.open();
+    ws.message({
+      type: "sync",
+      data: Array.from(Y.encodeStateAsUpdate(server, tabSv)),
+      stateVector: Y.encodeStateVector(server),
+      lineage: "L1",
+      full: false,
+      savedSeq: 0,
+      diskHash: "h",
+    });
+    expect(state.ytext.toString()).toBe(">Hello!");
+    expect(ws.readyState).toBe(1);
+    const frames = updateFrames(ws);
+    expect(frames).toHaveLength(1);
+    expect(frames[0].base).toBeUndefined();
+    applySent(server, ws);
+    expect(server.getText("content").toString()).toBe(">Hello!");
+    expect(before.length).toBeGreaterThan(0);
+  });
+
+  it("a full:false sync where the tab must rebuild closes 4002 and the next socket asks for a full sync", () => {
+    const { state, ws } = offlineEdit("v3-4002.typ");
+    ws.open();
+    syncDoc(ws, serverDoc("Other"), { full: false }, "L2");
+    expect(ws.readyState).toBe(3);
+    expect(updateFrames(ws)).toHaveLength(0);
+    expect(state.ytext.toString()).toBe("Hello!");
+    vi.advanceTimersByTime(40_000);
+    const next = lastWs();
+    expect(next).not.toBe(ws);
+    expect(query(next).has("sv")).toBe(false);
+    expect(query(next).has("lineage")).toBe(false);
+    // A full sync is handled, and resuming is allowed again afterwards.
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    next.open();
+    syncDoc(next, serverDoc("Other"), {}, "L2");
+    expect(updateFrames(next)).toHaveLength(1);
+    expect(warn).toHaveBeenCalled();
+    next.message({ type: "restored", replaced: true });
+    next.serverClose(1006, "");
+    vi.advanceTimersByTime(40_000);
+    expect(query(lastWs()).get("lineage")).toBe("L2");
+  });
+
+  it("a full:false sync while a restore is pending also closes 4002", () => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    const { ws } = offlineEdit("v3-4002-restore.typ");
+    ws.open();
+    syncDoc(ws, serverDoc("Other"), {}, "L2");
+    expect(updateFrames(ws)[0].base).toBeDefined();
+    ws.serverClose(1006, "");
+    vi.advanceTimersByTime(40_000);
+    const next = lastWs();
+    next.open();
+    syncDoc(next, serverDoc("Other"), { full: false }, "L2");
+    expect(next.readyState).toBe(3);
+    expect(updateFrames(next)).toHaveLength(0);
+  });
+
+  it("the server may answer a resume with full:true: it is always accepted", () => {
+    const { state, server, ws } = offlineEdit("v3-fulltrue.typ");
+    expect(query(ws).get("lineage")).toBe("L1");
+    ws.open();
+    syncDoc(ws, server);
+    expect(ws.readyState).toBe(1);
+    expect(state.ytext.toString()).toBe("Hello!");
+    expect(updateFrames(ws)).toHaveLength(1);
+  });
+
+  it("a malformed state vector closes 4002 with nothing sent; the next full sync delivers the edit once", () => {
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    const { state, server, ws } = offlineEdit("v3-badsv.typ");
+    ws.open();
+    syncDoc(ws, server, { stateVector: new Uint8Array([255, 255, 255]) });
+    expect(ws.readyState).toBe(3);
+    expect(ws.sent).toEqual([]);
+    expect(error).toHaveBeenCalled();
+    applyLocalChange(state, ChangeSet.of({ from: 6, insert: "?" }, 6));
+    vi.advanceTimersByTime(40_000);
+    const next = lastWs();
+    expect(query(next).has("sv")).toBe(false);
+    next.open();
+    syncDoc(next, server);
+    vi.advanceTimersByTime(100);
+    expect(updateFrames(next)).toHaveLength(1);
+    applySent(server, next);
+    expect(server.getText("content").toString()).toBe("Hello!?");
+    expect(state.ytext.toString()).toBe("Hello!?");
+  });
+
+  it("each local change is sent on its own: a keystroke on a large document is a small frame", () => {
+    const { state } = start("v3-incremental.typ");
+    track(state);
+    const ws = lastWs();
+    ws.open();
+    const big = "y".repeat(2 * 1024 * 1024);
+    syncDoc(ws, serverDoc(big));
+    applyLocalChange(state, ChangeSet.of({ from: 0, insert: "a" }, big.length));
+    vi.advanceTimersByTime(100);
+    applyLocalChange(state, ChangeSet.of({ from: 1, insert: "b" }, big.length + 1));
+    applyLocalChange(state, ChangeSet.of({ from: 2, insert: "c" }, big.length + 2));
+    vi.advanceTimersByTime(100);
+    const frames = updateFrames(ws);
+    expect(frames).toHaveLength(2);
+    expect(frames.map((f) => f.seq)).toEqual([1, 3]);
+    for (const f of frames) expect(f.bytes).toBeLessThan(1024);
+  });
+
+  it("a sync listener that writes and flushes: only the diff goes out, once", () => {
+    const { state } = start("v3-listener.typ");
+    track(state);
+    let armed = true;
+    textSource(state).onSync(() => {
+      if (!armed) return;
+      armed = false;
+      state.doc.transact(() => state.ytext.insert(0, "X"), "listener");
+      flushCollaboration(state);
+    });
+    const server = serverDoc("Hello");
+    const ws = lastWs();
+    ws.open();
+    syncDoc(ws, server);
+    vi.advanceTimersByTime(1000);
+    expect(updateFrames(ws)).toHaveLength(1);
+    expect(updateFrames(ws)[0].base).toBeUndefined();
+    applySent(server, ws);
+    expect(server.getText("content").toString()).toBe("XHello");
+    expect(state.ytext.toString()).toBe("XHello");
+  });
+
+  it("a listener that writes and flushes during a restoring sync: the restore goes first, the write after restored", () => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    const { state, ws } = offlineEdit("v3-listener-restore.typ");
+    let armed = true;
+    textSource(state).onSync(() => {
+      if (!armed) return;
+      armed = false;
+      state.doc.transact(() => state.ytext.insert(0, "X"), "listener");
+      flushCollaboration(state);
+    });
+    const server = serverDoc("Other");
+    const sv = Y.encodeStateVector(server);
+    ws.open();
+    syncDoc(ws, server, {}, "L2");
+    vi.advanceTimersByTime(1000);
+    const frames = updateFrames(ws);
+    expect(frames).toHaveLength(1);
+    // The restore's base is the sync's stateVector section.
+    expect(Array.from(frames[0].base!)).toEqual(Array.from(sv));
+    expect(frames[0].ref).toBe("h");
+    ws.message({ type: "restored", replaced: false });
+    vi.advanceTimersByTime(100);
+    expect(updateFrames(ws)).toHaveLength(1);
+    applySent(server, ws);
+    expect(server.getText("content").toString()).toBe(state.ytext.toString());
+    expect(state.ytext.toString().split("X")).toHaveLength(2);
+    expect(state.ytext.toString()).toContain("Hello!");
+  });
+
+  it("edits typed while a restore awaits its answer go out after restored", () => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    const { state, ws } = offlineEdit("v3-restore-queue.typ");
+    ws.open();
+    syncDoc(ws, serverDoc("Other"), {}, "L2");
+    applyLocalChange(state, ChangeSet.of({ from: 0, insert: "Z" }, state.ytext.length));
+    vi.advanceTimersByTime(1000);
+    expect(updateFrames(ws)).toHaveLength(1);
+    ws.message({ type: "restored", replaced: false });
+    vi.advanceTimersByTime(100);
+    const frames = updateFrames(ws);
+    expect(frames).toHaveLength(2);
+    expect(frames[1].base).toBeUndefined();
+  });
+
+  it("RESTORE_ORIGIN and REMOTE_ORIGIN writes and non-local updates are never sent; other origins are", () => {
+    const { state } = start("v3-origins.typ");
+    track(state);
+    const ws = lastWs();
+    ws.open();
+    syncDoc(ws, serverDoc("Hello"));
+    state.doc.transact(() => state.ytext.insert(0, "R"), RESTORE_ORIGIN);
+    state.doc.transact(() => state.ytext.insert(0, "M"), REMOTE_ORIGIN);
+    const o = new Y.Doc();
+    Y.applyUpdate(o, Y.encodeStateAsUpdate(state.doc));
+    o.getText("content").insert(0, "Z");
+    Y.applyUpdate(state.doc, Y.encodeStateAsUpdate(o, Y.encodeStateVector(state.doc)), "other");
+    flushCollaboration(state);
+    vi.advanceTimersByTime(100);
+    expect(updateFrames(ws)).toHaveLength(0);
+    expect(hasUnsavedChanges(state)).toBe(false);
+
+    state.doc.transact(() => state.ytext.insert(0, "C"), "custom");
+    vi.advanceTimersByTime(100);
+    expect(updateFrames(ws)).toHaveLength(1);
+    expect(updateFrames(ws)[0].seq).toBe(1);
+    applyLocalChange(state, ChangeSet.of({ from: 0, insert: "L" }, state.ytext.length));
+    vi.advanceTimersByTime(100);
+    expect(updateFrames(ws).map((f) => f.seq)).toEqual([1, 2]);
+    expect(LOCAL_ORIGIN).toBeDefined();
+  });
+
+  it("relays are applied with REMOTE_ORIGIN, only on the synced socket", () => {
+    const { state } = start("v3-relay.typ");
+    track(state);
+    const server = serverDoc("Hello");
+    const ws = lastWs();
+    ws.open();
+    const other = new Y.Doc();
+    Y.applyUpdate(other, Y.encodeStateAsUpdate(server));
+    other.getText("content").insert(5, "?");
+    const relay = Y.encodeStateAsUpdate(other, Y.encodeStateVector(server));
+    // Before the sync: ignored (the sync carries everything).
+    ws.message({ type: "update", data: Array.from(relay) });
+    expect(state.ytext.toString()).toBe("");
+    syncDoc(ws, server);
+    const origins: unknown[] = [];
+    state.doc.on("update", (_u: Uint8Array, origin: unknown) => origins.push(origin));
+    ws.message({ type: "update", data: Array.from(relay) });
+    expect(state.ytext.toString()).toBe("Hello?");
+    expect(origins).toEqual([REMOTE_ORIGIN]);
+    vi.advanceTimersByTime(100);
+    expect(updateFrames(ws)).toHaveLength(0);
+  });
+
+  it("a large send is measured on the binary frame", () => {
+    const { state, onTooLargeToMerge } = start("v3-large.typ");
+    track(state);
+    const ws = connectAndSync();
+    applyLocalChange(
+      state,
+      ChangeSet.of({ from: 0, insert: "x".repeat(LARGE_LOCAL_SEND_BYTES - 100) }, 0),
+    );
+    vi.advanceTimersByTime(100);
+    expect(updateFrames(ws)[0].bytes).toBeLessThan(LARGE_LOCAL_SEND_BYTES);
+    // Not large: a 1013 refusal does not count, so three never stop the tab.
+    let current = ws;
+    for (let i = 0; i < MAX_COST_REFUSALS; i++) {
+      current.serverClose(1013, REASON);
+      vi.advanceTimersByTime(40_000);
+      current = connectAndSync();
+    }
+    expect(onTooLargeToMerge).not.toHaveBeenCalled();
+    expect(collaborationSaves(state)).toBe(true);
+    expect(current.readyState).toBe(1);
+  });
+
+  it("ackApplied comes from the sync header; applied counts only on the synced socket", () => {
+    const { state } = start("v3-applied.typ");
+    track(state);
+    const ws = lastWs();
+    ws.open();
+    syncDoc(ws, serverDoc("Hello"), { ackApplied: true });
+    applyLocalChange(state, ChangeSet.of({ from: 0, insert: "a" }, 5));
+    vi.advanceTimersByTime(100);
+    expect(hasUnsavedChanges(state)).toBe(true);
+    ws.message({ type: "applied", seq: 1 });
+    expect(hasUnsavedChanges(state)).toBe(false);
+  });
+
+  it("a restore relay held during a pending restore posts coRestored after restored", () => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    const { ws } = offlineEdit("v3-heldco.typ");
+    ws.open();
+    syncDoc(ws, serverDoc("Other"), {}, "L2");
+    ws.message({
+      type: "update",
+      data: Array.from(Y.encodeStateAsUpdate(new Y.Doc())),
+      restore: true,
+      replaced: true,
+    });
+    expect(ofKind("coRestored")).toHaveLength(0);
+    ws.message({ type: "restored", replaced: false });
+    expect(ofKind("coRestored")).toHaveLength(1);
+  });
+
+  it("a readOnly full:false sync that cannot be merged is not taken: the full sync still posts readOnly", () => {
+    const { ws } = offlineEdit("v3-ro-4002.typ");
+    ws.open();
+    syncDoc(ws, serverDoc("Other"), { full: false, readOnly: true }, "L2");
+    expect(ws.readyState).toBe(3);
+    expect(ofKind("readOnly")).toHaveLength(0);
+    vi.advanceTimersByTime(40_000);
+    const next = lastWs();
+    next.open();
+    syncDoc(next, serverDoc("Other"), { readOnly: true }, "L2");
+    expect(ofKind("readOnly")).toHaveLength(1);
+    expect(ofKind("readOnly")[0].text).toBe("Hello!");
+    expect(updateFrames(next)).toHaveLength(0);
   });
 });
 

@@ -58,6 +58,8 @@ async fn attach_as(tx: &mpsc::UnboundedSender<DocCmd>, id: u64, identity: &str, 
         seq_key: format!("k:session{id:04}"),
         owner_sid: format!("sid:session{id:04}"),
         revoke: Default::default(),
+        wire: crate::ws::wire::Wire::V2,
+        resume: None,
     };
     let (reply, r) = oneshot::channel();
     tx.send(DocCmd::Attach { conn, missing: false, reply }).unwrap();

@@ -152,6 +152,7 @@ fn fake_actor(spawn: ActorSpawn, log: Log, gone: bool) {
                     let _ = reply.send(AttachReply::Attached);
                 }
                 DocCmd::Frame { conn_id, text, .. } => note(format!("frame {conn_id} {text}")),
+                DocCmd::BinaryFrame { conn_id, bytes, .. } => note(format!("binary {conn_id} {bytes:?}")),
                 DocCmd::Detach { conn_id } => {
                     conns.retain(|c| c.id != conn_id);
                     note(format!("detach {conn_id}"));
@@ -269,13 +270,36 @@ fn query_params_are_read_like_hono() {
 async fn the_version_is_checked_first() {
     let w = world().await;
     let main = format!("/ws/yjs/{PROJECT}/main.typ");
-    for q in ["", "v=1", "v=3", "v=", "v=2.0", "token=x"] {
+    for q in ["", "v=1", "v=4", "v=", "v=2.0", "v=3.0", "v=03", "token=x"] {
         assert_eq!(w.decide(&main, q, Some("owner")).await.unwrap_err(), (CLOSE_POLICY, OUT_OF_DATE), "{q}");
     }
     // Before authorization and before the path.
     assert_eq!(w.decide(&main, "v=1", None).await.unwrap_err(), (CLOSE_POLICY, OUT_OF_DATE));
     assert_eq!(w.decide("/ws/yjs/..%2F/main.typ", "v=1", Some("owner")).await.unwrap_err(), (CLOSE_POLICY, OUT_OF_DATE));
-    assert!(w.decide(&main, V2, Some("owner")).await.is_ok());
+    assert_eq!(w.decide(&main, V2, Some("owner")).await.unwrap().wire, Wire::V2);
+    assert_eq!(w.decide(&main, "v=3", Some("owner")).await.unwrap().wire, Wire::V3);
+    // D-211 Q2: a resume request counts on v3 only, and needs both parameters.
+    let resume = |a: Accepted| a.resume;
+    assert_eq!(
+        resume(w.decide(&main, "v=3&lineage=abc&sv=AQID", Some("owner")).await.unwrap()),
+        Some(Resume { lineage: "abc".into(), sv: vec![1, 2, 3] })
+    );
+    assert_eq!(resume(w.decide(&main, "v=2&lineage=abc&sv=AQID", Some("owner")).await.unwrap()), None);
+    assert_eq!(resume(w.decide(&main, "v=3&lineage=abc", Some("owner")).await.unwrap()), None);
+}
+
+#[tokio::test]
+async fn binary_messages_go_to_the_actor_by_protocol() {
+    let w = world().await;
+    let mut v3 = w.open("main.typ", "v=3", Some("owner")).await;
+    v3.text().await;
+    v3.send_raw(Ok(Message::Binary(vec![2, 0, 0, 0, 0].into())));
+    let id = 1;
+    w.wait_log(&format!("binary {id} [2, 0, 0, 0, 0]")).await;
+    let mut v2 = w.open("main.typ", V2, Some("owner")).await;
+    v2.text().await;
+    v2.send_raw(Ok(Message::Binary(b"{\"a\":1}".to_vec().into())));
+    w.wait_log("frame 2 {\"a\":1}").await;
 }
 
 #[tokio::test]
@@ -521,6 +545,28 @@ async fn the_writer_counts_queued_bytes_and_the_send_rule_closes_1013() {
     a.gate.set_closed(false);
     a.hang_up();
     a.task.await.unwrap();
+}
+
+#[tokio::test]
+async fn the_writer_sends_binary_outs_as_binary_messages_and_returns_queued_to_zero() {
+    let (out, rx) = mpsc::unbounded_channel();
+    let queued = Arc::new(AtomicUsize::new(0));
+    let (sent_tx, mut sent) = mpsc::unbounded_channel();
+    let (_in_tx, inbound) = mpsc::unbounded_channel::<Result<Message, axum::Error>>();
+    let sink = FakeSocket { inbound, sent: sent_tx, gate: Arc::new(Gate::default()) };
+    let writer = tokio::spawn(write_loop(sink, rx, queued.clone(), Duration::from_secs(30), tokio::sync::watch::channel(None).0));
+    assert!(send_checked_binary(&out, &queued, bytes::Bytes::from_static(&[1, 2, 3]), 100));
+    let (head, shared, tail) = (bytes::Bytes::from_static(b"h"), bytes::Bytes::from(vec![7u8; 100 * 1024]), bytes::Bytes::from_static(b"t"));
+    let n = Out::sync_bin_queued_bytes(&head, &shared, &tail);
+    assert_eq!(n, 2 + 32 * 1024);
+    queued.fetch_add(n, Ordering::SeqCst);
+    out.send(Out::SyncBin { head: head.clone(), shared: shared.clone(), tail: tail.clone() }).unwrap();
+    out.send(Out::Close(1000, String::new())).unwrap();
+    writer.await.unwrap();
+    assert_eq!(queued.load(Ordering::SeqCst), 0);
+    assert!(matches!(sent.try_recv(), Ok(Message::Binary(b)) if b.as_ref() == [1, 2, 3]));
+    let want = [head.as_ref(), shared.as_ref(), tail.as_ref()].concat();
+    assert!(matches!(sent.try_recv(), Ok(Message::Binary(b)) if b.as_ref() == want.as_slice()));
 }
 
 #[tokio::test]

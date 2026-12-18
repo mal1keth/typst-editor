@@ -95,6 +95,17 @@ struct Sock {
 }
 
 async fn attach(tx: &mpsc::UnboundedSender<DocCmd>, id: u64, user: Option<&str>, perm: Permission) -> Sock {
+    attach_wire(tx, id, user, perm, crate::ws::wire::Wire::V2, None).await
+}
+
+async fn attach_wire(
+    tx: &mpsc::UnboundedSender<DocCmd>,
+    id: u64,
+    user: Option<&str>,
+    perm: Permission,
+    wire: crate::ws::wire::Wire,
+    resume: Option<crate::ws::wire::Resume>,
+) -> Sock {
     let (out, rx) = mpsc::unbounded_channel();
     let conn = ConnInit {
         id,
@@ -106,6 +117,8 @@ async fn attach(tx: &mpsc::UnboundedSender<DocCmd>, id: u64, user: Option<&str>,
         seq_key: format!("{}:session{id:04}", user.unwrap_or("anon")),
         owner_sid: format!("sid:session{id:04}"),
         revoke: Default::default(),
+        wire,
+        resume,
     };
     let (reply, r) = oneshot::channel();
     tx.send(DocCmd::Attach { conn, missing: false, reply }).unwrap();
@@ -124,13 +137,25 @@ impl Sock {
         loop {
             match self.next().await {
                 Out::Close(c, r) => return Err((c, r)),
+                Out::Binary(_) => {}
+                // SWARM-PATCH(C4): a v3 connect sync is `Out::SyncBin` now; shown as the v2 sync JSON
+                // (header fields, `type`, `data`) so v3 tests read it like a v2 sync.
+                Out::SyncBin { head, shared, tail: _ } => {
+                    let hlen = u32::from_be_bytes(head[1..5].try_into().unwrap()) as usize;
+                    let mut v: Value = serde_json::from_slice(&head[5..5 + hlen]).unwrap();
+                    v["type"] = "sync".into();
+                    v["data"] = shared.iter().map(|b| Value::from(*b)).collect::<Vec<_>>().into();
+                    if kind == "sync" {
+                        return Ok(v);
+                    }
+                }
                 // SWARM-PATCH(R3-C1): C7's ack is `Out::Saved` now (D-096), a text on the wire.
                 // SWARM-PATCH(R6-S): the connect sync is `Out::Sync` (D-121.4), one text on the wire.
                 o @ (Out::Text(_) | Out::Saved(_) | Out::Applied(_) | Out::Sync { .. }) => {
                     let t = match o {
                         Out::Text(t) | Out::Saved(t) | Out::Applied(t) => t.to_string(),
                         Out::Sync { head, shared, tail } => format!("{head}{shared}{tail}"),
-                        Out::Close(..) => unreachable!(),
+                        Out::Close(..) | Out::Binary(_) | Out::SyncBin { .. } => unreachable!(),
                     };
                     let v: Value = serde_json::from_str(&t).unwrap();
                     if v["type"] == kind {
@@ -725,6 +750,8 @@ async fn open_error_log_line_escapes_newlines() {
         seq_key: "u:session0001".into(),
         owner_sid: "session0001".into(),
         revoke: Default::default(),
+        wire: crate::ws::wire::Wire::V2,
+        resume: None,
     };
     let refused = w.st.collab.open("pnewline", "main.typ/x\nYjs: forged line", conn).await;
     assert_eq!(refused.err(), Some((proto::CLOSE_POLICY, proto::CANNOT_OPEN)));
@@ -1084,3 +1111,5 @@ async fn a_rewrite_of_a_dirty_document_writes_its_live_text() {
 mod r5_recovery;
 mod r6_saves;
 mod r7_restores;
+mod r9_v3_in;
+mod r10_v3_out;

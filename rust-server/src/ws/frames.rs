@@ -22,6 +22,7 @@ use yrs::updates::encoder::Encode;
 use yrs::{ReadTxn, Transact, Update};
 
 use super::super::budget::{gate_is_expensive, BudgetRefusal, FrameParts};
+use crate::config::V2Charge;
 use super::super::limits::predicted_apply_ms;
 use super::super::ceilings::{classify, Growth};
 use super::super::mirror::Proof;
@@ -30,6 +31,7 @@ use super::super::protocol::{self as proto, ClientFrame, RecoveryOp, CLOSE_POLIC
 use super::super::scan::{decode_state_vector, scan_update_v1, TEXT_KEY};
 use super::super::sessions::session_tag;
 use super::super::types::Out;
+use super::super::wire::{self, Wire};
 use super::super::validate::{self, Verdict};
 use super::{Actor, Ending, Phase};
 
@@ -108,24 +110,21 @@ struct Applied {
 impl Actor {
     /// One frame from socket `conn_id` (PY:730-743, ys:800-916).
     pub(super) fn on_frame(&mut self, conn_id: u64, text: &str) {
-        let Some(i) = self.idx(conn_id) else { return };
-        // Read-only frames are dropped unparsed (C1); so are a closed socket's (HO:101).
-        if self.conns[i].closed || self.conns[i].read_only {
-            return;
-        }
-        // D-088.3: after `revoke_link` returns, no frame of a revoked socket is applied, the ones
-        // already queued in the mailbox included; its reader closes it (1013).
-        if self.conns[i].revoke.is_cancelled() {
-            self.conns[i].closed = true;
-            return;
-        }
-        // A writer in debt: its frame is not even parsed.
-        let c = &self.conns[i];
-        if let Err(r) = self.env.budgets.admit_frame(&c.seq_key, &c.identity) {
-            return self.budget_close(i, r);
-        }
+        let Some(i) = self.frame_gate(conn_id) else { return };
         let parse_started = Instant::now();
-        match proto::parse_client_frame(text, self.env.limits.max_awareness_bytes) {
+        let parsed = proto::parse_client_frame(text, self.env.limits.max_awareness_bytes);
+        // D-211 Q9: a v3 writer's text `update` (any shape) is closed, not ignored.
+        if self.conns[i].wire == Wire::V3
+            && match &parsed {
+                ClientFrame::Update { .. } => true,
+                ClientFrame::Ignore => proto::frame_type(text).as_deref() == Some("update"),
+                _ => false,
+            }
+        {
+            self.close(i, CLOSE_POLICY, proto::MALFORMED);
+            return self.charge_gate(i, parse_started.elapsed());
+        }
+        match parsed {
             // D-071: every frame is charged, the ones that do nothing too (parse plus relay).
             ClientFrame::Ignore | ClientFrame::AwarenessTooBig { .. } => self.charge_gate(i, parse_started.elapsed()),
             // C9: relayed to the file's other sockets, up to the account's byte bucket (D-078.2).
@@ -148,7 +147,53 @@ impl Actor {
                     return self.charge_gate(i, parse_started.elapsed());
                 }
                 let parse_ms = parse_started.elapsed().as_secs_f64() * 1000.0;
-                self.on_update(i, data, base, seq, ref_, parse_ms);
+                self.on_update(i, &data, base.as_deref(), seq, ref_, parse_ms);
+            }
+        }
+    }
+
+    /// The gates every frame passes before it is parsed: the socket's index, or None when the
+    /// frame is dropped (closed or read-only socket, revoked link) or the socket was closed for
+    /// its budget.
+    fn frame_gate(&mut self, conn_id: u64) -> Option<usize> {
+        let i = self.idx(conn_id)?;
+        // Read-only frames are dropped unparsed (C1); so are a closed socket's (HO:101).
+        if self.conns[i].closed || self.conns[i].read_only {
+            return None;
+        }
+        // D-088.3: after `revoke_link` returns, no frame of a revoked socket is applied, the ones
+        // already queued in the mailbox included; its reader closes it (1013).
+        if self.conns[i].revoke.is_cancelled() {
+            self.conns[i].closed = true;
+            return None;
+        }
+        // A writer in debt: its frame is not even parsed.
+        let c = &self.conns[i];
+        if let Err(r) = self.env.budgets.admit_frame(&c.seq_key, &c.identity) {
+            self.budget_close(i, r);
+            return None;
+        }
+        Some(i)
+    }
+
+    /// D-211: a v3 writer's binary message. Unreadable closes 1008 MALFORMED (charged as a gate
+    /// frame); a readable one takes `on_update`'s path.
+    pub(super) fn on_binary_frame(&mut self, conn_id: u64, bytes: &[u8]) {
+        if let Some(i) = self.idx(conn_id) {
+            if self.conns[i].wire == Wire::V2 {
+                return self.on_frame(conn_id, &String::from_utf8_lossy(bytes));
+            }
+        }
+        let Some(i) = self.frame_gate(conn_id) else { return };
+        let parse_started = Instant::now();
+        match wire::parse_update_frame(bytes) {
+            None => {
+                self.close(i, CLOSE_POLICY, proto::MALFORMED);
+                self.charge_gate(i, parse_started.elapsed());
+            }
+            Some(u) => {
+                let parse_ms = parse_started.elapsed().as_secs_f64() * 1000.0;
+                self.on_update(i, u.data, u.base, Some(u.seq), u.ref_, parse_ms);
             }
         }
     }
@@ -203,8 +248,8 @@ impl Actor {
     fn on_update(
         &mut self,
         i: usize,
-        data: Vec<u8>,
-        base: Option<Vec<u8>>,
+        data: &[u8],
+        base: Option<&[u8]>,
         seq: Option<f64>,
         ref_: Option<String>,
         parse_ms: f64,
@@ -231,14 +276,19 @@ impl Actor {
                 let txn = self.doc.transact();
                 (txn.state_vector().encode_v1(), sv_map(&txn))
             };
-            if base != sv_bytes {
+            if base != sv_bytes.as_slice() {
                 // N10: the base's decode is timed and charged with the frame's parse.
                 let decode_started = Instant::now();
-                let decoded = decode_state_vector(&base);
+                let decoded = decode_state_vector(base);
                 let parse = Duration::from_secs_f64(parse_ms / 1000.0) + decode_started.elapsed();
                 match decoded {
-                    // An undecodable base: the frame is ignored (it still counted).
-                    None => return self.charge_gate(i, parse),
+                    // An undecodable base: v2 ignores the frame (it still counted); v3 closes.
+                    None => {
+                        if self.conns[i].wire == Wire::V3 {
+                            self.close(i, CLOSE_POLICY, proto::MALFORMED);
+                        }
+                        return self.charge_gate(i, parse);
+                    }
                     Some(b) if b != sv => {
                         // I9: the sync a mismatched base earns is charged, with the frame's parse.
                         let t = Instant::now();
@@ -252,7 +302,7 @@ impl Actor {
         let started = Instant::now();
         let conn_id = self.conns[i].id;
         let mut measured = Measured::default();
-        self.update_path(i, &data, restore, seq, ref_, &mut measured);
+        self.update_path(i, data, restore, seq, ref_, &mut measured);
         let ms = started.elapsed().as_secs_f64() * 1000.0;
         // D-068.3: the session and identity budgets are charged by `v2_charge`; the process
         // budget the whole frame, parse and scan included.
@@ -286,7 +336,7 @@ impl Actor {
         }
         // Refused frames are charged too (their time up to the refusal). A reset in progress
         // closes every socket with its own reason (§3.5), the sender's too.
-        if let Err(r) = self.env.budgets.charge_frame(&c.seq_key, &c.identity, &parts, self.env.limits.v2_charge) {
+        if let Err(r) = self.env.budgets.charge_frame(&c.seq_key, &c.identity, &parts, charge_mode(c.wire, self.env.limits.v2_charge)) {
             if self.phase == Phase::Live {
                 self.budget_close(i, r);
             }
@@ -391,7 +441,7 @@ impl Actor {
         if applied.failed || applied.pending {
             // C5: relay what integrated, close the sender, no seq.
             if let Some(u) = &applied.integrated {
-                self.broadcast(i, &Arc::from(proto::update_msg(u)));
+                self.broadcast_update(i, u, None);
             }
             tracing::warn!(
                 "Yjs: refused {} for {:?} in project {}; closing the socket",
@@ -500,8 +550,7 @@ impl Actor {
             }
         }
         if let Some(u) = integrated {
-            let msg = if restore { proto::restore_update_msg(&u, replaced) } else { proto::update_msg(&u) };
-            self.broadcast(i, &Arc::from(msg));
+            self.broadcast_update(i, &u, restore.then_some(replaced));
         }
         if restore {
             self.send(i, &Arc::from(proto::restored_msg(replaced)));
@@ -583,6 +632,35 @@ impl Actor {
         }
     }
 
+    /// D-211: one integrated update to the file's other sockets, in each socket's protocol (v2 JSON,
+    /// v3 binary); each form is built at most once and only if some socket needs it.
+    fn broadcast_update(&mut self, from: usize, update: &[u8], restore: Option<bool>) {
+        let mut json: Option<Arc<str>> = None;
+        let mut bin: Option<bytes::Bytes> = None;
+        for j in 0..self.conns.len() {
+            if j == from || self.conns[j].closed {
+                continue;
+            }
+            match self.conns[j].wire {
+                Wire::V2 => {
+                    let m = json
+                        .get_or_insert_with(|| {
+                            Arc::from(match restore {
+                                Some(r) => proto::restore_update_msg(update, r),
+                                None => proto::update_msg(update),
+                            })
+                        })
+                        .clone();
+                    self.send_checked(j, &m);
+                }
+                Wire::V3 => {
+                    let b = bin.get_or_insert_with(|| bytes::Bytes::from(wire::relay_frame(update, restore))).clone();
+                    self.send_binary_checked(j, b);
+                }
+            }
+        }
+    }
+
     /// S2, C9 (ys:772-786): to the file's other sockets; one that has not read what it was sent
     /// is closed 1013 instead. The sender is never checked.
     fn broadcast(&mut self, from: usize, msg: &Arc<str>) {
@@ -635,5 +713,14 @@ fn recovery_reply(
             }
             gone
         }
+    }
+}
+
+/// D-211 Q11: v2 frames are whole-state, so `YJS_V2_CHARGE` governs them; v3 frames are
+/// incremental and charge their full time.
+pub(super) fn charge_mode(wire: Wire, v2: V2Charge) -> V2Charge {
+    match wire {
+        Wire::V2 => v2,
+        Wire::V3 => V2Charge::Full,
     }
 }

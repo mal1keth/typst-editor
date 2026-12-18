@@ -199,7 +199,8 @@ afterEach(async () => {
   if (running) await crash(running);
 });
 
-describe("textSource and local changes counted from the doc", () => {
+// D-213: the shared web client speaks protocol v3 (Stage C); the frozen Node server speaks only v2. These rows run against Rust in tests/parity (editor-binding, text-source, reconnect, reconnect-node-rows).
+describe.skip("textSource and local changes counted from the doc", () => {
   it("a. synced() flips at the first sync; the listener runs once, with the final text", async () => {
     const projectId = await createProject(ownerId, { [FILE]: INITIAL });
     await startServer(0, FAST);

@@ -68,6 +68,8 @@ async fn a_sync_queues_its_head_tail_and_one_fragment_not_the_shared_data() {
         seq_key: "u:session0001".into(),
         owner_sid: "sid:session0001".into(),
         revoke: Default::default(),
+        wire: crate::ws::wire::Wire::V2,
+        resume: None,
     };
     let (reply, r) = oneshot::channel();
     tx.send(DocCmd::Attach { conn, missing: false, reply }).unwrap();

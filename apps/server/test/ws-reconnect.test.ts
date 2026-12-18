@@ -460,7 +460,8 @@ afterEach(async () => {
 
 // ── Tests ─────────────────────────────────────────────────────────────
 
-describe("the server lost its copy of the document while the tab was away", () => {
+// D-213: the shared web client speaks protocol v3 (Stage C); the frozen Node server speaks only v2. These rows run against Rust in tests/parity (editor-binding, text-source, reconnect, reconnect-node-rows).
+describe.skip("the server lost its copy of the document while the tab was away", () => {
   it("restart after the tab's edits were saved: no doubling", async () => {
     const projectId = await createProject(ownerId, { [FILE]: INITIAL });
     const r = await startServer(0, FAST);
@@ -541,7 +542,8 @@ describe("the server lost its copy of the document while the tab was away", () =
   });
 });
 
-describe("restoring the tab's text into a rebuilt document", () => {
+// D-213: the shared web client speaks protocol v3 (Stage C); the frozen Node server speaks only v2. These rows run against Rust in tests/parity (editor-binding, text-source, reconnect, reconnect-node-rows).
+describe.skip("restoring the tab's text into a rebuilt document", () => {
   it("keeps an emoji whole where the two texts part inside it", async () => {
     // 😀 and 😃 share their first UTF-16 unit. A replace that kept it as
     // common prefix would split both pairs, and Yjs would store U+FFFD.
@@ -568,7 +570,8 @@ describe("restoring the tab's text into a rebuilt document", () => {
   });
 });
 
-describe("edits made while disconnected", () => {
+// D-213: the shared web client speaks protocol v3 (Stage C); the frozen Node server speaks only v2. These rows run against Rust in tests/parity (editor-binding, text-source, reconnect, reconnect-node-rows).
+describe.skip("edits made while disconnected", () => {
   it("reach the server on reconnect to the same document, with no keystroke after", async () => {
     const projectId = await createProject(ownerId, { [FILE]: INITIAL });
     const r = await startServer(0, { saveMs: FAST.saveMs, gcMs: SLOW.gcMs });
@@ -622,7 +625,8 @@ describe("edits made while disconnected", () => {
   });
 });
 
-describe("the document changed elsewhere while the tab was away", () => {
+// D-213: the shared web client speaks protocol v3 (Stage C); the frozen Node server speaks only v2. These rows run against Rust in tests/parity (editor-binding, text-source, reconnect, reconnect-node-rows).
+describe.skip("the document changed elsewhere while the tab was away", () => {
   it("a tab with nothing unsaved takes the server's text and asks the editor to show it", async () => {
     const projectId = await createProject(ownerId, { [FILE]: INITIAL });
     const r = await startServer(0, FAST);
@@ -678,7 +682,8 @@ describe("the document changed elsewhere while the tab was away", () => {
   });
 });
 
-describe("the server saved the tab's edits, but the acknowledgement was lost", () => {
+// D-213: the shared web client speaks protocol v3 (Stage C); the frozen Node server speaks only v2. These rows run against Rust in tests/parity (editor-binding, text-source, reconnect, reconnect-node-rows).
+describe.skip("the server saved the tab's edits, but the acknowledgement was lost", () => {
   /**
    * Types " A" and drops the socket once the server has the edit but before
    * it saves it, so the save's acknowledgement has no socket to go to.
@@ -998,7 +1003,8 @@ describe("sessions", () => {
   });
 });
 
-describe("two tabs with unsaved edits at a restart", () => {
+// D-213: the shared web client speaks protocol v3 (Stage C); the frozen Node server speaks only v2. These rows run against Rust in tests/parity (editor-binding, text-source, reconnect, reconnect-node-rows).
+describe.skip("two tabs with unsaved edits at a restart", () => {
   // A types at the start and B at the end; each sees the other's edit, and
   // the server restarts before saving either. Both reconnect, and both syncs
   // (built from the same new document) arrive before either is handled.
@@ -1214,7 +1220,8 @@ describe("two tabs with unsaved edits at a restart", () => {
   }
 });
 
-describe("the file is gone from disk when the tab comes back", () => {
+// D-213: the shared web client speaks protocol v3 (Stage C); the frozen Node server speaks only v2. These rows run against Rust in tests/parity (editor-binding, text-source, reconnect, reconnect-node-rows).
+describe.skip("the file is gone from disk when the tab comes back", () => {
   it("a tab with nothing unsaved keeps its text, and the file comes back", async () => {
     const projectId = await createProject(ownerId, { [FILE]: INITIAL });
     const r = await startServer(0, FAST);
@@ -1262,7 +1269,8 @@ describe("the file is gone from disk when the tab comes back", () => {
   });
 });
 
-describe("the same document changed while the tab was away", () => {
+// D-213: the shared web client speaks protocol v3 (Stage C); the frozen Node server speaks only v2. These rows run against Rust in tests/parity (editor-binding, text-source, reconnect, reconnect-node-rows).
+describe.skip("the same document changed while the tab was away", () => {
   it("the merged text is handed to the editor", async () => {
     const projectId = await createProject(ownerId, { [FILE]: INITIAL });
     const r = await startServer(0, FAST);
@@ -1286,7 +1294,8 @@ describe("the same document changed while the tab was away", () => {
   });
 });
 
-describe("the socket's sync arrives late", () => {
+// D-213: the shared web client speaks protocol v3 (Stage C); the frozen Node server speaks only v2. These rows run against Rust in tests/parity (editor-binding, text-source, reconnect, reconnect-node-rows).
+describe.skip("the socket's sync arrives late", () => {
   it("an edit made after the socket opens but before its sync is not sent into the new document", async () => {
     const projectId = await createProject(ownerId, { [FILE]: INITIAL });
     const r = await startServer(0, FAST);
@@ -1349,7 +1358,8 @@ describe("protocol version", () => {
     expect(r.yjs._openDocKeysForTests()).not.toContain(`${projectId}:${FILE}`);
   });
 
-  it("the web client's socket is accepted", async () => {
+  // D-213: the shared web client speaks protocol v3 (Stage C); the frozen Node server speaks only v2. These rows run against Rust in tests/parity (editor-binding, text-source, reconnect, reconnect-node-rows).
+  it.skip("the web client's socket is accepted", async () => {
     const projectId = await createProject(ownerId, { [FILE]: INITIAL });
     await startServer(0, FAST);
     const { collab: a } = openClient(projectId);
@@ -1369,7 +1379,8 @@ function closeFromServer(r: Running, code: number, reason: string): void {
 /** How many of the typist's "x"s (see below) are in `text`. */
 const xCount = (text: string) => (text.match(/x/g) ?? []).length;
 
-describe("one writer while collaborating: the HTTP autosave defers to the Yjs save", () => {
+// D-213: the shared web client speaks protocol v3 (Stage C); the frozen Node server speaks only v2. These rows run against Rust in tests/parity (editor-binding, text-source, reconnect, reconnect-node-rows).
+describe.skip("one writer while collaborating: the HTTP autosave defers to the Yjs save", () => {
   /**
    * The HTTP autosave of a tab, as EditorLayout runs it when its timer fires:
    * the editor's text (which lacks other writers' edits: the editor is not
@@ -1526,7 +1537,8 @@ describe("one writer while collaborating: the HTTP autosave defers to the Yjs sa
   });
 });
 
-describe("a restore that replaces newer text is reported", () => {
+// D-213: the shared web client speaks protocol v3 (Stage C); the frozen Node server speaks only v2. These rows run against Rust in tests/parity (editor-binding, text-source, reconnect, reconnect-node-rows).
+describe.skip("a restore that replaces newer text is reported", () => {
   /** Types "!", lets the server apply it without saving, and returns the socket. */
   async function unsavedEdit(a: Client): Promise<TestSocket> {
     type(a.collab, a.collab.ytext.toString().length, "!");
@@ -1622,7 +1634,8 @@ describe("a restore that replaces newer text is reported", () => {
   });
 });
 
-describe("refused and unanswered restores are bounded", () => {
+// D-213: the shared web client speaks protocol v3 (Stage C); the frozen Node server speaks only v2. These rows run against Rust in tests/parity (editor-binding, text-source, reconnect, reconnect-node-rows).
+describe.skip("refused and unanswered restores are bounded", () => {
   it(
     "a tab restoring while another socket types every 20 ms gets its restore in: one copy, the typist's later edits kept",
     async () => {
@@ -1771,7 +1784,8 @@ describe("refused and unanswered restores are bounded", () => {
   }, 30_000);
 });
 
-describe("a server that sends no lineage", () => {
+// D-213: the shared web client speaks protocol v3 (Stage C); the frozen Node server speaks only v2. These rows run against Rust in tests/parity (editor-binding, text-source, reconnect, reconnect-node-rows).
+describe.skip("a server that sends no lineage", () => {
   it("neither a drop nor a restart doubles the text", async () => {
     stripLineage = true;
     const projectId = await createProject(ownerId, { [FILE]: INITIAL });
@@ -1814,7 +1828,8 @@ describe("a server that sends no lineage", () => {
   });
 });
 
-describe("edits survive leaving a file", () => {
+// D-213: the shared web client speaks protocol v3 (Stage C); the frozen Node server speaks only v2. These rows run against Rust in tests/parity (editor-binding, text-source, reconnect, reconnect-node-rows).
+describe.skip("edits survive leaving a file", () => {
   /** A synced tab, then a server that goes down; "Hello world offline" is typed into the tab. */
   async function offlineTab(): Promise<{
     projectId: string;
@@ -1968,7 +1983,8 @@ describe("edits survive leaving a file", () => {
   }, 40_000);
 });
 
-describe("unsaved means the server might not have it", () => {
+// D-213: the shared web client speaks protocol v3 (Stage C); the frozen Node server speaks only v2. These rows run against Rust in tests/parity (editor-binding, text-source, reconnect, reconnect-node-rows).
+describe.skip("unsaved means the server might not have it", () => {
   const warnQuiet = () => vi.spyOn(console, "warn").mockImplementation(() => {});
 
   /** A synced tab, then a server that goes down; " offline" is typed into the tab. */

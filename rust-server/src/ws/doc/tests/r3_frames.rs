@@ -53,6 +53,8 @@ async fn attach_wired(tx: &mpsc::UnboundedSender<DocCmd>, id: u64, user: &str, p
         seq_key: format!("{user}:session{id:04}"),
         owner_sid: format!("sid:session{id:04}"),
         revoke: Default::default(),
+        wire: crate::ws::wire::Wire::V2,
+        resume: None,
     };
     let (reply, r) = oneshot::channel();
     tx.send(DocCmd::Attach { conn, missing: false, reply }).unwrap();
@@ -218,6 +220,8 @@ async fn r3_x1_ack_to_a_full_socket_closes_it_1013() {
         seq_key: "u:session0001".into(),
         owner_sid: "sid:session0001".into(),
         revoke: Default::default(),
+        wire: crate::ws::wire::Wire::V2,
+        resume: None,
     };
     let (reply, r) = oneshot::channel();
     tx.send(DocCmd::Attach { conn, missing: false, reply }).unwrap();

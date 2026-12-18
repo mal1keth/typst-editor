@@ -84,6 +84,27 @@ pub const TOO_COSTLY_RESET: &str = "Update too costly to apply; document reset";
 pub const SIZE_LIMIT: &str = "Document too large; reconnect";
 pub const SERVER_BUSY: &str = "Server busy; reconnect";
 
+/// The `type` of a text frame when it is a JSON object whose `type` is a string (v3 uses it to
+/// refuse a text frame of type "update"). Same parse as `parse_client_frame`: a BOM, bad JSON
+/// or a non-object is `None`; duplicate keys: the last wins.
+pub fn frame_type(text: &str) -> Option<String> {
+    if text.starts_with('\u{FEFF}') {
+        return None;
+    }
+    let top = match serde_json::from_str::<Top>(text) {
+        Ok(top) => top,
+        Err(_) if text.contains("\\u") => {
+            serde_json::from_str::<Top>(&crate::http::json::fix_lone_surrogates(text)).ok()?
+        }
+        Err(_) => return None,
+    };
+    let Top::Object(m) = top else { return None };
+    match m.kind {
+        Loose::Str(t) => Some(t),
+        _ => None,
+    }
+}
+
 /// Parse one client frame (C1, C2, C9).
 ///
 /// `JSON.parse(text)`; anything but an object whose `type` is "update" or "awareness" is
@@ -366,7 +387,7 @@ impl<'de> Deserialize<'de> for Bytes {
 }
 
 /// `s` as `JSON.stringify` writes a string.
-fn write_js_str(out: &mut String, s: &str) {
+pub(crate) fn write_js_str(out: &mut String, s: &str) {
     out.push('"');
     for c in s.chars() {
         match c {
@@ -387,7 +408,7 @@ fn write_js_str(out: &mut String, s: &str) {
 }
 
 /// A number as `JSON.stringify` writes it: `null` when it is not finite.
-fn write_js_num(out: &mut String, n: f64) {
+pub(crate) fn write_js_num(out: &mut String, n: f64) {
     if n.is_finite() {
         out.push_str(&js_number(n));
     } else {
@@ -644,6 +665,19 @@ mod tests {
     fn update(data: &[u8], base: Option<&[u8]>, seq: Option<f64>, ref_: Option<&str>, bad_bytes: bool) -> ClientFrame {
         let (data, base, ref_) = (data.to_vec(), base.map(<[u8]>::to_vec), ref_.map(str::to_owned));
         ClientFrame::Update { data, base, seq, ref_, bad_bytes }
+    }
+
+    #[test]
+    fn frame_type_table() {
+        assert_eq!(frame_type(r#"{"type":"update"}"#).as_deref(), Some("update"));
+        assert_eq!(frame_type(r#"{"type":"x","type":"update"}"#).as_deref(), Some("update"));
+        assert_eq!(frame_type(r#"{"type":"update","type":"y"}"#).as_deref(), Some("y"));
+        assert_eq!(frame_type(r#" {"type":"awareness","a":[1]} "#).as_deref(), Some("awareness"));
+        assert_eq!(frame_type(r#"{"type":5}"#), None);
+        assert_eq!(frame_type(r#"{"a":1}"#), None);
+        assert_eq!(frame_type("[1]"), None);
+        assert_eq!(frame_type("nope"), None);
+        assert_eq!(frame_type("\u{FEFF}{\"type\":\"update\"}"), None);
     }
 
     #[test]

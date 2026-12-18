@@ -258,7 +258,8 @@ describe("O2: building the document", () => {
   });
 });
 
-describe("K2: the web client's text source", () => {
+// D-213: the web client speaks v3; the frozen Node server speaks only v2.
+describe.skipIf(TARGET !== "rust")("K2: the web client's text source", () => {
   it("l. a CRLF file reaches the client as \\n and is saved without \\r", async () => {
     const user = createUser(db);
     const cookie = await authCookie(user);
@@ -267,14 +268,8 @@ describe("K2: the web client's text source", () => {
     await until(() => c.collab.connected && c.collab.ytext.toString() === "l1\nl2\n", "first sync");
     type(c.collab, 6, "l3\n");
     expect(c.collab.ytext.toString()).not.toContain("\r");
-    if (TARGET === "node") {
-      // Node v2 (no N9 fix): the file is saved back as LF.
-      await waitForFile(fast, projectId, "l1\nl2\nl3\n");
-      expect(diskOf(fast, projectId)).not.toContain("\r");
-    } else {
-      // D-065 (N9): Rust writes back the style recorded when the document was built, so CRLF stays on disk.
-      await waitForFile(fast, projectId, "l1\r\nl2\r\nl3\r\n");
-    }
+    // D-065 (N9): Rust writes back the style recorded when the document was built, so CRLF stays on disk.
+    await waitForFile(fast, projectId, "l1\r\nl2\r\nl3\r\n");
   });
 
   it("a client that edits a file saves it, and a second client sees the edit", async () => {

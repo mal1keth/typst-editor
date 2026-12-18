@@ -1,4 +1,4 @@
-# The Rust WebSocket (`/ws/yjs`, protocol v2): how it works
+# The Rust WebSocket (`/ws/yjs`, protocols v2 and v3): how it works
 
 Wave B ported the collaboration socket from the Node server to `rust-server` (plan:
 [ws-port-plan.md](ws-port-plan.md); review fixes: [ws-review-fixes-plan.md](ws-review-fixes-plan.md) and
@@ -13,7 +13,18 @@ The Rust server speaks today's v2 (D-058.1), as `apps/server/src/ws/yjs-server.t
 `authorize.ts` on `main` implement it: the `?v=2` gate, per-tab `?session=` ids, a lineage per in-memory document,
 `seq` on updates, `saved` acknowledgements and `savedSeq`, `missing`/`diskHash` in `sync`, based restores answered
 by `restored`, history entries for restores, and the 1013/1008 limits. Updates are Yjs v1 updates as JSON number
-arrays in text frames. A later protocol (v3, binary incremental updates) is a separate decision.
+arrays in text frames.
+
+Since Stage C the server also speaks v3 (D-211), so it accepts `?v=2` and `?v=3` for one release; any other `v` is
+1008 OUT_OF_DATE. A v2 socket is byte-identical to before. v3 uses binary frames (a tag byte, then sections of a 4-byte
+big-endian length and bytes; headers are small JSON objects): the server sends one sync (header, update, state
+vector) and relays (header, update); a writer sends updates as (header with `seq`, update), or with a `base` for a
+restore. A tab that already held the document may reconnect with `lineage` and `sv` and be sent only what it lacks;
+the server may always answer with a full sync instead (`full:true`). `saved`, `applied`, `restored`, `presence`,
+`awareness` and `recovery` stay JSON text frames. The web client speaks v3 only (D-212): it sends only what changed
+(a keystroke is tens of bytes), resumes from its state vector, and closes 4002 for a sync it cannot merge. The tests
+that drive the web client run against Rust only (D-213: tests/parity reconnect, reconnect-node-rows, editor-binding,
+text-source; Node's copies are skipped). Removing v2 later is the owner's call.
 
 ## 2. Architecture (plan §2)
 
@@ -155,6 +166,20 @@ Node has nothing like it).
     carries a walk weight for non-ASCII blocks and the list term includes a frame's own earlier splits (D-098,
     D-100). Calibration: [ws-estimator-r3.md](ws-estimator-r3.md).
 
+25. **Protocol v3** (D-211, `ws/wire.rs`): binary frames with the layout above; the shared full sync is built once
+    per document for v3 sockets (D-121.4 for binary: per socket only the head, the tail and one in-flight fragment
+    are queued; the v2 JSON cache is separate and lazy, so a v2-only document is unchanged). **Diff sync**
+    (Rust-only): a socket's first sync, with a matching lineage and a readable `sv` (at most 4,096 URL-safe base64
+    characters, decoded by the scan's own reader, never by yrs), is answered with `full:false` and only the missing
+    updates, if that diff is at most 32 KiB (`DIFF_SYNC_MAX_BYTES`, D-226); otherwise, and for every later sync of the
+    socket, it is the shared full sync. A diff is private to the socket, never cached, and charged inside the
+    connect-sync charge. The sync header is `lineage, full, diskHash?, savedSeq?, missing?, readOnly?, ackApplied?,
+    recovery?`; a relay header is `{}` or `{"restore":true,"replaced":<bool>}` where D-204 sends its restore JSON.
+    **Apply or close**: a v3 writer's frame with a bad layout, header, `seq` or `base`, or a text frame of type
+    "update", closes the socket 1008 MALFORMED (v2 keeps its silent ignores); readers' frames are dropped on both.
+    **Charge**: a v3 update frame charges session and identity its own full time (`V2Charge::Full`);
+    `YJS_V2_CHARGE` governs v2 sockets only. Message limits are opcode-independent.
+
 ### 3.5 Refusals (D-051, D-066.2, D-074)
 
 | Cause | Sender | Other sockets | Document |
@@ -200,6 +225,7 @@ Node has nothing like it).
 | Difference | Decision | Test |
 |---|---|---|
 | Every protection of §3 (Node v2 has none) | D-048..D-053, D-068, D-070, D-071, D-082, D-083, D-086, D-089 | validation, budget, apply-process, attack |
+| v3 (binary, incremental) is accepted alongside v2; `?v=3` can resume with a diff sync of at most 32 KiB; v3 writers are closed 1008 for unreadable frames; v3 relays carry the restore flags in their header | D-211, D-226 | v3.test.ts (Rust only) |
 | Live text: HTTP reads of an open, dirty document see its unsaved text | D-054, D-058.2 | live-text.test.ts |
 | Deleting a file or project drops its live document (1008 "This file was deleted") | D-058.5 | live-text.test.ts |
 | One document per canonical path: aliases (`a//b`, `./a`) merge | D-073 | live-text.test.ts, `rf02_socket.rs` |
@@ -389,7 +415,7 @@ whether shedding should charge queue time, are the planner's questions.
 | D-117 (frames in flight counted at 8 × in the ledger; the process in-flight cap `min(configured, memory_budget / 8)`) is decided but **not in the code at this commit** (only the scan's single record build, D-117.3, is) | Parse, scan, reduce and estimate hold about 7 × a frame's text, so a burst of large frames can exceed the budget while only 1 × is counted; the in-flight semaphore (256 MiB) is the only bound. |
 | A single offline merge of tens of thousands of fragments can be refused (D-119, D-120) | The web client (W-1) stops after 3 consecutive refusals of a local send of at least 256 KiB and offers the tab's text for download; HTTP autosave stays off. A tab detached at the third refusal is not offered the text. Node without Phase C applies such a merge slowly. |
 | A writer alternating edits and non-reading connects pins memory for up to one stall window (D-109) | Visible to the ledger through the shared sync message (D-121.4). |
-| The web client sends its whole state on every change (about 300 KB per keystroke on large documents) | An incremental-update client is a post-cut-over follow-up. |
+| v3 sends incremental updates, so a keystroke is tens of bytes (the whole-state client is gone, D-212) | v2 stays accepted for one release: tabs opened before the deploy keep working until they reload. Removing v2 is the owner's call. |
 | Counting the scan's vectors in the ledger (D-108.3, D-109) | Scan memory is bounded by the scan caps (D-124) but not counted. |
 | The allocator trim has no environment variable yet (`memtrim.rs`: 64 MiB from peak, 10 s) | Tunable only by rebuilding. |
 
