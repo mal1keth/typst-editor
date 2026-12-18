@@ -49,6 +49,7 @@ describe.skipIf(TARGET === "node" || process.env.PARITY_FINAL_RUN !== "1" || pro
 
   beforeAll(async () => {
     server = await startServer({
+ realBudgets: true, // D-224: this file tests budgets.
       env: { YJS_SAVE_DEBOUNCE_MS: "200", YJS_GC_MS: "1000", YJS_TEST_LIMITS:
           "session_capacity_ms=100000000,identity_capacity_ms=100000000,process_capacity_ms=100000000," +
           "session_refill_ms=1000000,identity_refill_ms=1000000,process_refill_ms=1000000", },

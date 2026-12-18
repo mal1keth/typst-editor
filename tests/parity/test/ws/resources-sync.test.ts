@@ -32,7 +32,7 @@ describe.skipIf(TARGET === "node")("D-102: the write-stall rule (F4)", () => {
   const sockets: WsConn[] = [];
 
   beforeAll(async () => {
-    server = await startServer({ env: { YJS_SAVE_DEBOUNCE_MS: "60000", YJS_GC_MS: "60000" } });
+    server = await startServer({ realBudgets: true /* D-224: this file tests budgets. */, env: { YJS_SAVE_DEBOUNCE_MS: "60000", YJS_GC_MS: "60000" } });
     db = openDb(server);
     ownerId = createUser(db, "Owner");
   });

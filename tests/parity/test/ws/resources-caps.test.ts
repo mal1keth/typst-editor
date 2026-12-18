@@ -54,7 +54,7 @@ describe.skipIf(TARGET === "node")("D-104: socket caps", () => {
   };
 
   beforeAll(async () => {
-    server = await startServer({ env: { YJS_SAVE_DEBOUNCE_MS: "60000", YJS_GC_MS: "60000" } });
+    server = await startServer({ realBudgets: true /* D-224: this file tests budgets. */, env: { YJS_SAVE_DEBOUNCE_MS: "60000", YJS_GC_MS: "60000" } });
     db = openDb(server);
     ownerId = createUser(db, "Owner");
     cookie = await authCookie(ownerId);
@@ -113,7 +113,7 @@ describe.skipIf(TARGET === "node" || process.env.PARITY_FINAL_RUN !== "1")(
     const sockets: WebSocket[] = [];
 
     beforeAll(async () => {
-      server = await startServer({ env: { YJS_SAVE_DEBOUNCE_MS: "60000", YJS_GC_MS: "60000" } });
+      server = await startServer({ realBudgets: true /* D-224: this file tests budgets. */, env: { YJS_SAVE_DEBOUNCE_MS: "60000", YJS_GC_MS: "60000" } });
       db = openDb(server);
       ownerId = createUser(db, "Owner");
     });

@@ -110,7 +110,7 @@ interface World {
 }
 
 async function boot(env: Record<string, string> = {}): Promise<World> {
-  const server = await startServer({ env: { YJS_SAVE_DEBOUNCE_MS: "200", YJS_GC_MS: "600000", ...env } });
+  const server = await startServer({ realBudgets: true /* D-224: this file tests budgets. */, env: { YJS_SAVE_DEBOUNCE_MS: "200", YJS_GC_MS: "600000", ...env } });
   const db = openDb(server);
   dbs.push(db);
   return { server, db };

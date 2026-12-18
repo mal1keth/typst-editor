@@ -70,7 +70,7 @@ describe.skipIf(TARGET === "node")("D-101: stalled partial frames are dropped", 
   const sockets: WebSocket[] = [];
 
   beforeAll(async () => {
-    server = await startServer({ env: { YJS_SAVE_DEBOUNCE_MS: "60000", YJS_GC_MS: "60000" } });
+    server = await startServer({ realBudgets: true /* D-224: this file tests budgets. */, env: { YJS_SAVE_DEBOUNCE_MS: "60000", YJS_GC_MS: "60000" } });
     db = openDb(server);
     ownerId = createUser(db, "Owner");
     await authCookie(ownerId);
@@ -170,7 +170,7 @@ describe.skipIf(TARGET === "node")("D-121.1/D-121.2: partial frames under ping a
   const sockets: WebSocket[] = [];
 
   beforeAll(async () => {
-    server = await startServer({ env: { YJS_SAVE_DEBOUNCE_MS: "60000", YJS_GC_MS: "60000" } });
+    server = await startServer({ realBudgets: true /* D-224: this file tests budgets. */, env: { YJS_SAVE_DEBOUNCE_MS: "60000", YJS_GC_MS: "60000" } });
     db = openDb(server);
     ownerId = createUser(db, "Owner");
   });
@@ -245,6 +245,7 @@ describe.skipIf(TARGET === "node")("D-130.1: eviction picks the IP holding the m
 
   beforeAll(async () => {
     server = await startServer({
+ realBudgets: true, // D-224: this file tests budgets.
       env: {
         YJS_SAVE_DEBOUNCE_MS: "60000",
         YJS_GC_MS: "60000",
@@ -332,6 +333,7 @@ describe.skipIf(TARGET === "node")("D-134.1: a steadily progressing upload is ne
 
   beforeAll(async () => {
     server = await startServer({
+ realBudgets: true, // D-224: this file tests budgets.
       env: {
         YJS_SAVE_DEBOUNCE_MS: "60000",
         YJS_GC_MS: "60000",
@@ -417,6 +419,7 @@ describe.skipIf(TARGET === "node")("D-208: among protected holders the slowest i
 
   beforeAll(async () => {
     server = await startServer({
+ realBudgets: true, // D-224: this file tests budgets.
       env: {
         YJS_SAVE_DEBOUNCE_MS: "60000",
         YJS_GC_MS: "60000",
@@ -524,6 +527,7 @@ describe.skipIf(TARGET === "node" || process.env.PARITY_FINAL_RUN !== "1")(
 
     beforeAll(async () => {
       server = await startServer({
+ realBudgets: true, // D-224: this file tests budgets.
         env: { YJS_SAVE_DEBOUNCE_MS: "60000", YJS_GC_MS: "60000", YJS_MEMORY_BUDGET_MB: "64" },
       });
       db = openDb(server);
@@ -573,6 +577,7 @@ describe.skipIf(TARGET === "node" || process.env.PARITY_FINAL_RUN !== "1")(
 
     beforeAll(async () => {
       server = await startServer({
+ realBudgets: true, // D-224: this file tests budgets.
         env: {
           YJS_SAVE_DEBOUNCE_MS: "60000",
           YJS_GC_MS: "60000",
@@ -677,7 +682,7 @@ describe.skipIf(TARGET === "node" || process.env.PARITY_FINAL_RUN !== "1")(
 
     /** Live heap growth from before the updates to 30 s after they were all saved. */
     async function idleGrowth(mode: "large" | "small", ipBase: number): Promise<number> {
-      const server = await startServer({ env: { YJS_SAVE_DEBOUNCE_MS: "200", YJS_GC_MS: "600000" } });
+      const server = await startServer({ realBudgets: true /* D-224: this file tests budgets. */, env: { YJS_SAVE_DEBOUNCE_MS: "200", YJS_GC_MS: "600000" } });
       const db = openDb(server);
       const conns: Array<{ c: ReturnType<typeof connect>; doc: Y.Doc }> = [];
       try {
