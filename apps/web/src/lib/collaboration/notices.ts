@@ -14,7 +14,8 @@ export type CollabNoticeKind =
   | "tooLargeToMerge"
   | "readOnly"
   | "recovery"
-  | "coRestored";
+  | "coRestored"
+  | "httpStale";
 
 export interface CollabNotice {
   /** Unique, increasing from 1. */

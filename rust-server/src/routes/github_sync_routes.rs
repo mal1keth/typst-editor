@@ -41,8 +41,18 @@ pub(super) async fn run_pull(
         let gh = client(&state, &token);
         let repo = r.repo()?;
         let sha = ref_sha(&gh.get_ref(&r.owner, repo, &format!("heads/{branch}")).await?)?;
-        let _guard = state.project_locks.lock(&project_id).await;
-        let (file_count, changes) = full_import(&state, &gh, &r.owner, repo, &sha, &project_id).await?;
+        // D-301: flush, import and reload under one guard (shared with the flush, D-095).
+        let guard = std::sync::Arc::new(state.project_locks.lock(&project_id).await);
+        state.collab.flush_locked(&guard, &project_id, None).await;
+        let imported = full_import(&state, &gh, &r.owner, repo, &sha, &project_id).await;
+        // D-319: a pull that succeeded reloads the open documents (D-300); one that failed
+        // half-way has them write their live text back, so open tabs never change.
+        if imported.is_ok() {
+            state.collab.reload_locked(&guard, &project_id, None).await;
+        } else {
+            state.collab.rewrite_locked(&guard, &project_id, None).await;
+        }
+        let (file_count, changes) = imported?;
         state.thumbnails.notify_project_changed(&project_id);
         if !changes.is_empty() {
             let _ = record_edit(
@@ -100,12 +110,21 @@ async fn auto_pull_inner(
     if local.as_deref() == Some(remote.as_str()) {
         return Ok(json!({ "pulled": false, "reason": "in-sync" }));
     }
-    let _guard = state.project_locks.lock(project_id).await;
-    let (file_count, changes) = match &local {
+    // D-301: flush, import and reload under one guard (shared with the flush, D-095).
+    let guard = std::sync::Arc::new(state.project_locks.lock(project_id).await);
+    state.collab.flush_locked(&guard, project_id, None).await;
+    let imported = match &local {
         Some(old) => incremental_pull(state, gh, &r.owner, repo, old, &remote, project_id).await,
         None => full_import(state, gh, &r.owner, repo, &remote, project_id).await,
+    };
+    // D-319: a pull that succeeded reloads the open documents (D-300); one that failed half-way
+    // has them write their live text back, so open tabs never change.
+    if imported.is_ok() {
+        state.collab.reload_locked(&guard, project_id, None).await;
+    } else {
+        state.collab.rewrite_locked(&guard, project_id, None).await;
     }
-    .map_err(am)?;
+    let (file_count, changes) = imported.map_err(am)?;
     state.thumbnails.notify_project_changed(project_id);
     if !changes.is_empty() {
         let _ = record_edit(

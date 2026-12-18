@@ -127,15 +127,31 @@ describe.skipIf(RUST_ONLY)("live text (Rust only: Node reads the disk)", () => {
     expect(res.json()).toEqual({ path: "main.typ", content: "LIVE base" });
   });
 
-  it("PUT keeps 'the document wins' for the disk but records the live text as the old content", async () => {
+  it("PUT replaces the open document's text and records the live text as the old content", async () => {
     const p = createProject(server, db, owner, { "main.typ": "base" });
-    await dirty(server, p, "main.typ", "LIVE ");
+    // As dirty(), keeping the socket's doc.
+    const conn = connect(server, p, "main.typ", { cookie });
+    conns.push(conn);
+    const doc = syncDoc(await conn.next("sync", { ms: 10_000 }));
+    const before = Y.encodeStateVector(doc);
+    doc.getText("content").insert(0, "LIVE ");
+    conn.sendRaw(updateFrame(Y.encodeStateAsUpdate(doc, before), { seq: 1 }));
+    await until(async () => (await serverText(server, p, "main.typ", { cookie })).includes("LIVE "), "server holds LIVE ");
     const res = await request(server, "PUT", `/api/projects/${p}/files/main.typ`, { cookie, json: { content: "replaced" } });
     expect(res.status).toBe(200);
     expect(disk(p)).toBe("replaced");
     // A PUT records source "edit" on both servers ("file_edit" and "manual_save" are no source).
     const diffs = historyDiffs(p, "edit");
     expect(diffs.join("\n")).toContain("LIVE base");
+    // D-300: the open document now holds the PUT text (its socket's doc, and a new socket's sync).
+    await until(() => {
+      for (const m of conn.messages) if (m.type === "update") Y.applyUpdate(doc, new Uint8Array(m.data ?? []));
+      return docText(doc) === "replaced";
+    }, "the socket's doc holds the PUT text");
+    expect(await serverText(server, p, "main.typ", { cookie })).toBe("replaced");
+    // A download flushes first: it still serves the PUT text.
+    expect((await get(`/api/projects/${p}/download/main.typ`)).text).toBe("replaced");
+    expect(disk(p)).toBe("replaced");
   });
 });
 
