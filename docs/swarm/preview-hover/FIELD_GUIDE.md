@@ -1,5 +1,5 @@
 # Field guide (planner-maintained, < 60 lines)
-- Node: /Users/z/.nvm/versions/node/v23.8.0/bin; pnpm /opt/homebrew/bin; cargo ~/.cargo/bin.
+- Node 23 (nvm), pnpm and cargo must be on PATH.
 - Heavy commands (cargo, build.sh, web builds) go through `bash $HEAVY …` (machine-wide lock; waits are normal).
 - `cargo check` iteration: `bash $HEAVY bash -c 'cd $HOME/.cache/typst-editor/typst.ts-af2047e && CARGO_TARGET_DIR=$HOME/.cache/typst-editor/typst.ts-af2047e/target cargo check -p typst-ts-web-compiler --target wasm32-unknown-unknown --no-default-features --features web,misc 2>&1 | tail -40'`.
 - `node --test <dir>/` fails on Node 23.8: list test files explicitly.
