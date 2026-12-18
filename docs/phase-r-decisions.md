@@ -1866,6 +1866,55 @@ From a security-focused cold read of D-304 to D-309:
   - the guest quota counts bytes, not entries;
   - CSRF protection of the JSON and PUT routes rests on SameSite=Lax cookies and preflight, as for the existing routes.
 
+## D-312 to D-314, D-316, D-318: Zip import and export (Stage C of the file-handling work)
+Audit idea 6, decided 2026-12-18. The routes are Rust-only and live in routes/project_zip.rs. Parity rows are in
+tests/parity/test/projects/zip.test.ts, built with a small dependency-free zip reader and writer in tests/parity/src/zip.ts.
+
+## D-312: Zip export
+`GET /api/projects/{id}/zip` needs read access and flushes the project first, so open documents' text is in the archive.
+- One Deflate entry per file and one entry per folder, sorted by path, with the files' mtimes and no wrapper folder.
+- A project over 200 MiB answers 413 "Project too large to export" before anything is compressed.
+- The file name is the project name, with characters outside `[A-Za-z0-9 ._-]` replaced by "_".
+- Crate: `zip` 9.10 with only `deflate-flate2-zlib-rs` (D-316).
+
+## D-313: Zip import creates a new project
+`POST /api/projects/import-zip` checks the request:
+- `check_same_origin`, then auth.
+- Guests meet the project-count limit in the same IMMEDIATE transaction as the insert.
+- Content-Type must be `application/zip`, `application/x-zip-compressed` or `application/octet-stream`, else 415.
+- The archive is the raw body, under the /api/ cap of 10 MiB.
+
+It reads the archive before anything is written:
+- At most 2,000 entries.
+- Directory entries, symlink entries, `__MACOSX/` and `.DS_Store` are skipped; backslashes become "/".
+- Every name passes the project path validation, with no empty or "." segments. A duplicate name, or a name that is also
+  a folder prefix, is refused. The zip crate keeps one entry per name, so the central directory is scanned for this.
+- Sizes are counted while inflating, never trusted from headers. The caps are 25 MiB a file and 100 MiB in all; guests
+  get the guest limits and codes.
+- Encrypted entries are refused.
+
+It then shapes the project:
+- A single top folder shared by every file is stripped and becomes the default name; `?name=` wins.
+- The main file is root `main.typ`, else the shallowest `.typ`; an archive with none is refused.
+
+Rows and files are written together, and a failure removes both. There is no history entry: the import is the baseline,
+as the GitHub import is. The answer is the project, as create_project answers.
+
+## D-314: Web zip import and export
+An "Import .zip" button on the project list sends the file as the raw body. It uses the "New document" name field when
+that is filled in, then opens the new project. A "Download .zip" control sits next to the PDF download in owner and
+collaborator tabs.
+
+## D-316: The export streams; two at a time
+Review fix. The export writes the archive into an unlinked temp file in `<DATA_DIR>/.write-tmp/`, reading one file at a
+time, and streams it with `Content-Length`. At most two exports build at once (a process-wide semaphore, released before
+streaming). Before this, a 200 MiB project held both the files and the archive in memory, about 400 MB per request on a
+small VPS.
+
+## D-318: Zip import limits
+Review fix. At most one import decompresses at a time (a semaphore with 1 permit). A path segment over 255 bytes in an
+archive is "Invalid path in archive".
+
 ## D-322: A per-user byte budget for file writes; duplicates record no history; guests count history
 From the security review of the Stage B pull request. A duplicate copied up to 10 MiB from a request of about 100
 bytes and also stored the copy's full text in History, with no quota, no rate limit and no pruning. A guest could loop
@@ -2015,3 +2064,66 @@ unchecked moves creating folder chains, an auto-pull estimate hiding local-only 
 import, concurrent claims, refusals of normal saves near the limit, full history scans on every save, and history rows
 counted as nothing.
 Applies to: G1 to G6.
+
+## D-323: An export holds its slot until the body is sent; imports are charged
+From the security review of the Stage C pull request.
+- **Export.** The export slot was released before streaming, so exports that were never read kept their unlinked temp
+  files (up to 200 MiB each) for as long as the connection stayed open. Now a producer task feeds the body from the temp
+  file in 64 KiB chunks through a channel of 4. It ends when the client has read nothing for 60 s or has gone, and its
+  file, its export slot (2 in the process; acquiring one waits at most 30 s, then 503) and its per-user guard drop with
+  it. Each user runs one export at a time; a second answers 429.
+- **Import.** A small body could create a 100 MiB project. Imports now draw on the D-322 write budget: 64 KiB before
+  decompressing, the rest of the decompressed total before anything is written. Over budget answers the 429
+  `write_budget`. The import slot waits at most 30 s, then 503.
+- **Name.** `?name=` is limited to 200 characters (400 "Name is too long"). Main has no project-name limit; a later
+  project-name limit should align with this one.
+
+## D-325: Export slots cover only the build; a 1 GiB budget bounds streaming exports; imports pay for what they inflate
+Amends D-323. The cloud re-check of the Stage C pull request found one new problem and one note.
+- **Slow downloads.** D-323 held the two export slots for the whole download, so two live slow downloads made exports
+  unavailable to everyone. A 200 MiB export at 70 KiB/s holds a slot for about 50 minutes. The slots are again held
+  only while the archive is built.
+- **Pinned disk.** Disk held by exports still streaming is now bounded by a process-wide budget of 1 GiB
+  (`EXPORT_STREAM_BUDGET_BYTES`). Before building, the project's total is checked against what is left. After building,
+  the archive's size is reserved. Either failing answers 503 "Too many exports in progress". The reservation is
+  released when its producer task ends.
+- **What stays.** The 60 s stall timer and one export per user are unchanged.
+- **Imports.** A refused archive was charged only 64 KiB, though it may have inflated up to 100 MiB. `read_archive` now
+  reports the bytes it inflated. A refused import drains them from the write budget (`WriteBudget::drain`, which takes
+  what is available and never refuses), and an accepted one is charged its total as before.
+
+## D-326: Streaming exports: evict the slowest when full, a per-IP share, reserve before building
+Amends D-325. In the cloud re-check of the Stage C pull request, six accounts reading 32 KiB/s held the 1 GiB stream
+budget for about 1 h 46 min, so everyone else's exports got 503. A minimum read rate was rejected, because it would drop
+honest users on slow links. Instead:
+- **Reserve before building.** An export reserves an estimate (total file bytes + 1 KiB per entry + 64 KiB), then
+  shrinks it to the archive's real size after the build. An export never builds and then gets 503 for the budget.
+- **Per-IP share.** One client IP holds at most 256 MiB of the budget, keyed as the rate limiters key it (IPv6 by /64).
+  Over it answers 503 "Too many exports from this address", with no eviction.
+- **Evict the slowest when full.** If the newcomer still does not fit, the candidates are streams at least 60 s old
+  whose recent read rate (bytes delivered in the last 10 s) is below 128 KiB/s. The slowest are evicted first, only as
+  many as needed. If evicting every candidate would not make room, nothing is evicted and the answer is 503.
+  - A stream at 128 KiB/s or faster is never evicted.
+  - A stream younger than 60 s is never evicted.
+  - An export still building is never evicted; its 60 s start when it begins streaming.
+  - An evicted download ends early, and its client can retry.
+- **What stays.** The 60 s stall timer, one export per user and the slots held only for the build.
+- **Test hook.** Debug builds read `EXPORT_TEST_LIMITS` to shrink these numbers for the parity rows. Release builds
+  compile it out, as with `YJS_TEST_APPLY_DELAY_MS`; it is not a Config field.
+
+## D-327: Only moving streams are protected; large export builds are rate-limited
+Amends D-326; this is the last round on export availability. Later findings of this kind are recorded as known limits.
+In the cloud re-check, holders that never read and restarted every 50 s stayed inside the 60 s protection, so they were
+never candidates: the victim got 0 successes and 37 refusals in about 4 minutes. They also rebuilt a 199 MiB archive
+about five times a minute.
+- **Only moving streams are protected.** A streaming export is also an eviction candidate once it is 10 s old if it has
+  averaged under 32 KiB/s since it began streaming, even inside its first 60 s. D-326's rule still applies, and an
+  export still building is still never a candidate.
+- **Large builds are limited.** An export of a project over 50 MiB is charged, once its reservation succeeds and before
+  it builds, against 4 builds an hour per user and 4 an hour per client IP. Both are charged together or not at all.
+  Over either limit answers 429 `{"code":"export_rate"}` with `Retry-After`. A refused reservation costs nothing, and
+  smaller exports are never charged.
+- **Known limit.** A client that never reads still absorbs its socket buffers at once: several MiB on a fast local link,
+  little on the internet, where its receive window bounds it. Its average therefore stays above the floor for about
+  (absorbed bytes / 32 KiB/s) seconds. The parity rows use a 2 MiB/s floor for this reason (`EXPORT_TEST_LIMITS`, which
+  gains `grace_ms`, `moving_floor` and `large_bytes`).

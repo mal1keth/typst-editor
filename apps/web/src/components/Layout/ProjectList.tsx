@@ -1,4 +1,4 @@
-import { useEffect, useId, useMemo, useState, type FormEvent, type ReactNode } from "react";
+import { useEffect, useId, useMemo, useRef, useState, type ChangeEvent, type FormEvent, type ReactNode } from "react";
 import { Link } from "react-router";
 import { api, type ProjectWithRole } from "@/lib/api";
 import { formatServerDate, parseServerDate } from "@/lib/dates";
@@ -189,6 +189,9 @@ export function ProjectList({ onOpenProject }: Props) {
   const [savingId, setSavingId] = useState<string | null>(null);
   const [showSettings, setShowSettings] = useState(false);
   const [showImport, setShowImport] = useState(false);
+  const [importError, setImportError] = useState<unknown>(null);
+  const [importingZip, setImportingZip] = useState(false);
+  const zipInput = useRef<HTMLInputElement>(null);
 
   // Always load afresh: after sign-in the list holds claimed guest documents.
   useEffect(() => {
@@ -237,6 +240,24 @@ export function ProjectList({ onOpenProject }: Props) {
       setCreateError(err);
     } finally {
       setCreating(false);
+    }
+  };
+
+  const handleZipPicked = async (event: ChangeEvent<HTMLInputElement>) => {
+    const file = event.target.files?.[0];
+    // Reset so the same file can be picked twice.
+    event.target.value = "";
+    if (!file) return;
+    setImportingZip(true);
+    setImportError(null);
+    try {
+      const project = await api.projects.importZip(file, newName.trim() || undefined);
+      void loadProjects();
+      onOpenProject(project.id);
+    } catch (err) {
+      setImportError(err);
+    } finally {
+      setImportingZip(false);
     }
   };
 
@@ -289,6 +310,22 @@ export function ProjectList({ onOpenProject }: Props) {
         >
           New document
         </Button>
+        <Button
+          variant="secondary"
+          size="lg"
+          className="sm:h-12"
+          loading={importingZip}
+          onClick={() => zipInput.current?.click()}
+        >
+          Import .zip
+        </Button>
+        <input
+          ref={zipInput}
+          type="file"
+          accept=".zip,application/zip"
+          hidden
+          onChange={(e) => void handleZipPicked(e)}
+        />
         {canImport && (
           <Button variant="secondary" size="lg" className="sm:h-12" onClick={() => setShowImport(true)}>
             Import from GitHub
@@ -298,6 +335,11 @@ export function ProjectList({ onOpenProject }: Props) {
       {createError !== null && (
         <div className="mt-3">
           <ActionErrorNotice error={createError} fallback="Could not create the document. Try again." />
+        </div>
+      )}
+      {importError !== null && (
+        <div className="mt-3">
+          <ActionErrorNotice error={importError} fallback="Could not import the archive." />
         </div>
       )}
     </div>
