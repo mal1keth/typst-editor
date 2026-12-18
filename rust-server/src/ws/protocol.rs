@@ -76,6 +76,9 @@ pub const TOO_COSTLY: &str = "Update too costly to apply; reconnect";
 /// D-133: to the sender of a refused frame that reset the document (every other socket gets
 /// DOC_RESET), so the web client counts only refusals of its own frame.
 pub const TOO_COSTLY_RESET: &str = "Update too costly to apply; document reset";
+/// D-207: to the sender of a frame refused by the HARD ceiling or the memory budget (whether or
+/// not the document was reset); never counted by the web client's W-1.
+pub const SIZE_LIMIT: &str = "Document too large; reconnect";
 pub const SERVER_BUSY: &str = "Server busy; reconnect";
 
 /// Parse one client frame (C1, C2, C9).

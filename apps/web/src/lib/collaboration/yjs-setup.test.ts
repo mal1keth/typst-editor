@@ -62,6 +62,7 @@ class FakeWebSocket {
 const TOO_COSTLY = "Update too costly to apply; reconnect";
 const TOO_COSTLY_RESET = "Update too costly to apply; document reset";
 // 1013 closes that are not about this tab's frame: never counted.
+const SIZE_LIMIT = "Document too large; reconnect";
 const SLOW_DOWN = "Too many costly changes; slow down";
 const DOC_RESET = "Document reset; reconnect";
 const REASON = TOO_COSTLY;
@@ -233,6 +234,13 @@ describe("cost refusals (D-120)", () => {
 
   it("does not count plain document-reset closes with a large unacknowledged send", () => {
     const onTooLargeToMerge = refuseLargeSend(DOC_RESET, "doc-reset.typ");
+    expect(onTooLargeToMerge).not.toHaveBeenCalled();
+    expectStillReconnecting();
+  });
+
+  // D-207: a HARD or memory refusal of this tab's frame takes the normal backoff.
+  it("does not count 1013 size-limit closes with a large unacknowledged send", () => {
+    const onTooLargeToMerge = refuseLargeSend(SIZE_LIMIT, "size-limit.typ");
     expect(onTooLargeToMerge).not.toHaveBeenCalled();
     expectStillReconnecting();
   });

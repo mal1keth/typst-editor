@@ -648,7 +648,7 @@ Limits-backed ones are the `Limits` fields; `Config` holds the rest.
 | `YJS_STALL_MIN_BYTES` | 16384 | bytes | D-101, D-102 | While a message is partial (read) or output is pending (write), at least this many bytes must move per stall window (`stall_min_bytes`), or the connection is dropped without a close frame. One value for both directions. |
 | `YJS_STALL_MS` | 30000 | ms | D-101, D-102 | The stall window (`stall_window`), for both directions. |
 | `YJS_PARTIAL_MAX_MS` | 120000 | ms | D-121.2a | An unfinished message's lifetime from its first byte (`partial_max_lifetime`). |
-| `YJS_PARTIAL_EVICT_AGE_MS` | 2000 | ms | D-121.2b | An unfinished message at least this old may be evicted to satisfy another draw (`partial_evict_age`). |
+| `YJS_PARTIAL_EVICT_AGE_MS` | 2000 | ms | D-121.2b | An unfinished message at least this old may be evicted to satisfy another draw (`partial_evict_age`). Victim order: holders under the 32 KiB/s floor over the last 2 s first (the IP holding the most drawn bytes, then the slowest overall rate; D-130, D-134.1); among holders at or above the floor the lowest recent rate first (D-208). Residual: attackers each trickling faster than an honest upload can still evict it, at a bandwidth cost of (IPs x the honest rate). |
 | `YJS_MAX_SOCKETS_PER_IP` | 256 | sockets | D-104 | Per client IP, refused 1013 (`max_sockets_per_ip`). |
 | `YJS_MAX_SOCKETS_PER_IDENTITY` | 64 | sockets | D-104 | Per account; shared link identities are exempt (`max_sockets_per_identity`). |
 | `YJS_MAX_SOCKETS_PER_PROJECT` | 1000 | sockets | D-104, D-121.6 | Link sockets per project (`max_sockets_per_project`). |
@@ -664,6 +664,7 @@ Limits-backed ones are the `Limits` fields; `Config` holds the rest.
 | `YJS_PRESENCE_COALESCE_ABOVE` | 32 | members | D-105 | Up to this many members, every join and leave is broadcast at once (`presence_coalesce_above`). |
 | `YJS_PRESENCE_FLUSH_MS` | 250 | ms | D-105 | Above that, one trailing broadcast at most this often (`presence_flush_every`); its time is charged to the process bucket. |
 | `YJS_HISTORY_QUEUE_MAX` | 64 | jobs | D-108.2 | History jobs queued per document before a save merges into the last one (`history_queue_max`). |
+| `YJS_HISTORY_PROCESS_MAX_BYTES` | 134217728 (128 MiB) | bytes | D-209 | Text bytes queued in all documents' history queues together (`history_process_max_bytes`); over it a Save merges into the last queued Save, a Restore into the last queued Restore, else the job is dropped with a WARN (the file write is unaffected). Counted in the memory ledger. |
 | `YJS_TRIM_RELEASE_BYTES` | 64 MiB | bytes | D-123 | The ledger falling this far below its peak triggers `malloc_trim` (Linux only); Config only. |
 | `SHARE_LINK_MINT_PER_HOUR` | 60 | links per account per hour | D-107 | Over it: 429 with Retry-After; Config only. |
 | `SHARE_LINK_MINT_PER_DAY` | 500 | links per account per day | D-107 | The same over a day; Config only. |

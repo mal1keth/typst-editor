@@ -1,3 +1,4 @@
+import Database from "better-sqlite3";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -20,6 +21,25 @@ function tokenOf(res: Res): string {
   const t = cookies(res).get("token");
   if (!t) throw new Error("no token cookie");
   return `token=${t.value}`;
+}
+
+function schemaVersions(dataDir: string): number[] {
+  const db = new Database(join(dataDir, "db.sqlite"), { readonly: true });
+  try {
+    db.pragma("busy_timeout = 5000");
+    const has = db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'schema_version'").get();
+    if (!has) return [];
+    return (db.prepare("SELECT version FROM schema_version ORDER BY version").all() as { version: number }[]).map(
+      (r) => r.version,
+    );
+  } finally {
+    db.close();
+  }
+}
+
+function expectContiguous(v: number[]): void {
+  expect(v.length).toBeGreaterThan(0);
+  expect(v).toEqual(v.map((_, i) => i + 1));
 }
 
 interface Answer {
@@ -49,6 +69,63 @@ async function historyAfter(s: TestServer, path: string, cookie: string, min: nu
   return last;
 }
 
+interface RustRows {
+  /** a second project of the registered user, created while Rust runs */
+  D: string;
+  /** a guest with a project, created while Rust runs */
+  guestCookie: string;
+  guestId: string;
+  guestProject: string;
+}
+
+// Seeds the rows only a Rust server writes. Later stages that add Rust-only tables or columns
+// (access control, GitHub sync state, quotas) extend this helper so that their rows exist when
+// Node deletes the project and the account below (D-401.2b).
+async function seedRustRows(s: TestServer, T: string): Promise<RustRows> {
+  const d = await request(s, "POST", "/api/projects", { cookie: T, json: { name: "Compat D" } });
+  expect(d.status).toBe(201);
+  const guest = await request(s, "POST", "/api/auth/guest", { headers: { "x-real-ip": newIp() } });
+  expect(guest.status).toBe(201);
+  const guestCookie = tokenOf(guest);
+  const me = await request(s, "GET", "/api/auth/me", { cookie: guestCookie });
+  expect(me.status).toBe(200);
+  const gp = await request(s, "POST", "/api/projects", { cookie: guestCookie, json: { name: "Guest project" } });
+  expect(gp.status).toBe(201);
+  return {
+    D: d.json<{ id: string }>().id,
+    guestCookie,
+    guestId: me.json<{ id: string }>().id,
+    guestProject: gp.json<{ id: string }>().id,
+  };
+}
+
+// Node (the rollback) runs on a database a Rust server migrated and deletes rows that Rust
+// wrote related rows for: a project, and a guest account (claimed by registering). Foreign keys
+// are on in Node, so a Rust table that blocks these deletes would break a rollback (D-401.2b).
+async function nodeDeletesOnMigratedDb(node: TestServer, dataDir: string, T: string, rows: RustRows): Promise<void> {
+  const del = await request(node, "DELETE", `/api/projects/${rows.D}`, { cookie: T });
+  expect(del.status).toBe(200);
+  const gone = await request(node, "GET", `/api/projects/${rows.D}`, { cookie: T });
+  expect(gone.status).toBe(404);
+
+  const reg = await request(node, "POST", "/api/auth/register", {
+    json: { email: `claim.${Date.now()}@example.com`, password: PASSWORD, displayName: "Claimer" },
+    headers: { "x-real-ip": newIp(), cookie: rows.guestCookie },
+  });
+  expect(reg.status).toBe(201);
+  const list = await request(node, "GET", "/api/projects", { cookie: tokenOf(reg) });
+  const owned = list.json<{ owned: { id: string }[] }>().owned.map((p) => p.id);
+  expect(owned).toContain(rows.guestProject);
+  const db = new Database(join(dataDir, "db.sqlite"), { readonly: true });
+  try {
+    db.pragma("busy_timeout = 5000");
+    const n = db.prepare("SELECT COUNT(*) AS n FROM users WHERE id = ?").get(rows.guestId) as { n: number };
+    expect(n.n).toBe(0);
+  } finally {
+    db.close();
+  }
+}
+
 // Needs both servers; runs in the Rust parity job.
 describe.skipIf(TARGET !== "rust")("cross-server data compatibility", () => {
   const directions: [string, Target, Target][] = [
@@ -68,6 +145,7 @@ describe.skipIf(TARGET !== "rust")("cross-server data compatibility", () => {
         let S: string;
         let G: string;
         let recorded: [string, Answer][];
+        let rows: RustRows | undefined;
         try {
           const reg = await request(A, "POST", "/api/auth/register", {
             json: { email, password: PASSWORD, displayName: "Compat" },
@@ -112,9 +190,17 @@ describe.skipIf(TARGET !== "rust")("cross-server data compatibility", () => {
           await historyAfter(A, histPath, T, 2);
           recorded = [];
           for (const [label, path, cookie] of requests) recorded.push([label, await ask(A, path, cookie)]);
+          if (first === "rust") {
+            rows = await seedRustRows(A, T);
+            // D now belongs to the list: record the project list again
+            const at = recorded.findIndex(([label]) => label === "projects");
+            recorded[at] = ["projects", await ask(A, "/api/projects", T)];
+          }
         } finally {
           await A.stop();
         }
+        if (first === "node") expect(schemaVersions(dataDir)).toEqual([]);
+        else expectContiguous(schemaVersions(dataDir));
 
         const B = await startServer({ target: second, dataDir });
         let historyA = 0;
@@ -159,9 +245,13 @@ describe.skipIf(TARGET !== "rust")("cross-server data compatibility", () => {
           const newest = (afterB.body as { source: string; changedFiles: { path: string }[] }[])[0];
           expect(newest?.source).toBe("file_create");
           expect(newest?.changedFiles.map((f) => f.path)).toContain("from-b.typ");
+          if (second === "rust") rows = await seedRustRows(B, T);
+          else await nodeDeletesOnMigratedDb(B, dataDir, T, rows as RustRows);
         } finally {
           await B.stop();
         }
+        expectContiguous(schemaVersions(dataDir));
+        const v = schemaVersions(dataDir);
 
         const A2 = await startServer({ target: first, dataDir });
         try {
@@ -175,9 +265,11 @@ describe.skipIf(TARGET !== "rust")("cross-server data compatibility", () => {
           expect(JSON.stringify(file.json())).toContain("= Edited on B\\n");
           const hist = await ask(A2, `/api/projects/${P}/history`, T);
           expect(hist).toEqual(afterB);
+          if (first === "node") await nodeDeletesOnMigratedDb(A2, dataDir, T, rows as RustRows);
         } finally {
           await A2.stop();
         }
+        expect(schemaVersions(dataDir)).toEqual(v);
       }, 180000);
     });
   }

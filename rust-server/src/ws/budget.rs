@@ -896,6 +896,35 @@ mod tests {
         assert_eq!(b.admit_connect("u"), Ok(()));
     }
 
+    // F4: a deep identity debt (a kill's full capacity plus a document rebuild's measured time: the identity bucket
+    // has no floor) clears at exactly the refill rate with nobody touching it: refused probes charge nothing, but a
+    // served connect's charge lands on the identity again, so a recovery must be waited out, not polled.
+    #[test]
+    fn f4_identity_debt_clears_at_the_refill_rate_and_refusals_cost_nothing() {
+        let (t, b) = make(|l| {
+            l.identity_capacity_ms = 150.0;
+            l.identity_refill_ms = 10.0;
+        });
+        // A kill charges a full capacity, then a rebuild's 80 ms and a frame's 20 ms.
+        assert_eq!(b.charge("a", "u", 150.0), Ok(()));
+        assert_eq!(b.charge("a", "u", 80.0), Err(BudgetRefusal::SlowDown));
+        assert_eq!(b.charge("a", "u", 20.0), Err(BudgetRefusal::SlowDown));
+        // The level is -100 ms. Probes every 250 ms for 9 s are refused and cost nothing.
+        for _ in 0..36 {
+            advance(&t, 250);
+            assert_eq!(b.admit_connect("u"), Err(BudgetRefusal::SlowDown));
+        }
+        // 9 s of refill: -10 ms. One more second reaches zero, which is not below zero.
+        advance(&t, 999);
+        assert_eq!(b.admit_connect("u"), Err(BudgetRefusal::SlowDown));
+        advance(&t, 1);
+        assert_eq!(b.admit_connect("u"), Ok(()));
+        // The refill is capped at the capacity: 15 s after the debt began the bucket is full, and no more.
+        advance(&t, 60_000);
+        assert_eq!(b.charge("a", "u", 150.0), Ok(()));
+        assert_eq!(b.charge("a", "u", 1.0), Err(BudgetRefusal::SlowDown));
+    }
+
     // tb:273: the process bucket sheds only the identity that spent the most.
     #[test]
     fn process_bucket_sheds_the_biggest_spender() {

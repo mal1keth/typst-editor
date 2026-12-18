@@ -33,6 +33,14 @@ use super::super::types::Out;
 use super::super::validate::{self, Verdict};
 use super::{Actor, Ending, Phase};
 
+/// Why `refuse_costly` refuses a frame (D-207): a cost refusal (estimate or kill, with its D-074
+/// strike) or a size refusal (the HARD ceiling or the memory budget: no strike).
+#[derive(Clone, Copy)]
+enum Refusal {
+    Cost(Option<BudgetRefusal>),
+    Size,
+}
+
 /// History summary of a restore that replaced text its tab had not seen (ys:520).
 const RESTORE_SUMMARY: &str = "Offline edits restored over newer text";
 
@@ -321,7 +329,7 @@ impl Actor {
                 // D-074: an estimate refusal is a strike, as a kill is.
                 let c = &self.conns[i];
                 let strike = self.env.budgets.note_kill(&c.seq_key, &c.identity);
-                return self.refuse_costly(i, "was estimated too costly to apply", Some(strike));
+                return self.refuse_costly(i, "was estimated too costly to apply", Refusal::Cost(Some(strike)));
             }
             Verdict::Nothing => return self.finish_update(i, restore, text_before, None, seq, ref_),
             Verdict::Apply { update, claims, new_ds, cost } => {
@@ -340,7 +348,7 @@ impl Actor {
             && scan_update_v1(&update).map_or(true, |s| !s.structs.is_empty())
         {
             // D-074: no strike; honest typists reach the ceiling and the reset is the relief.
-            return self.refuse_costly(i, "would grow the document past its ceiling", None);
+            return self.refuse_costly(i, "would grow the document past its ceiling", Refusal::Size);
         }
         // Step 5: the mirror applies it within the deadline first (§2.5).
         match self.prove(i, &update, large, measured) {
@@ -354,7 +362,7 @@ impl Actor {
                 // The sender is closed by §3.5; its debt bars its next frames and connects.
                 let c = &self.conns[i];
                 let strike = self.env.budgets.note_kill(&c.seq_key, &c.identity);
-                return self.refuse_costly(i, "ran past the apply deadline", Some(strike));
+                return self.refuse_costly(i, "ran past the apply deadline", Refusal::Cost(Some(strike)));
             }
             Proof::Busy | Proof::Missing { .. } => return self.close(i, CLOSE_TRY_AGAIN, proto::SERVER_BUSY),
         }
@@ -505,7 +513,16 @@ impl Actor {
     /// per key) unless `strike` is the account's second in `kill_window` (`Stop`, which started
     /// its cooldown); otherwise only the sender is closed 1013. HARD and memory refusals pass
     /// `None`: no strike, D-051's reset.
-    fn refuse_costly(&mut self, i: usize, what: &str, strike: Option<BudgetRefusal>) {
+    fn refuse_costly(&mut self, i: usize, what: &str, cause: Refusal) {
+        let strike = match cause {
+            Refusal::Cost(strike) => strike,
+            Refusal::Size => None,
+        };
+        let (reset_reason, plain_reason) = match cause {
+            Refusal::Cost(_) => (proto::TOO_COSTLY_RESET, proto::TOO_COSTLY),
+            // D-207: the sender of a HARD or memory refusal gets SIZE_LIMIT either way.
+            Refusal::Size => (proto::SIZE_LIMIT, proto::SIZE_LIMIT),
+        };
         tracing::warn!(
             "Yjs: refused an update from session {} to {:?} in project {} that {what}",
             session_tag(&self.conns[i].seq_key),
@@ -516,10 +533,10 @@ impl Actor {
             // D-133: the sender's own frame caused the reset, so it gets its own reason (the web
             // client counts it as a refusal of its frame). `close` marks it closed, so the reset's
             // close_all (DOC_RESET to every other socket) skips it.
-            self.close(i, CLOSE_TRY_AGAIN, proto::TOO_COSTLY_RESET);
+            self.close(i, CLOSE_TRY_AGAIN, reset_reason);
             self.begin_unload(Ending::Reset);
         } else {
-            self.close(i, CLOSE_TRY_AGAIN, proto::TOO_COSTLY);
+            self.close(i, CLOSE_TRY_AGAIN, plain_reason);
         }
     }
 
