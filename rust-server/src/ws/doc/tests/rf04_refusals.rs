@@ -29,6 +29,11 @@ fn sender_reset() -> Result<Value, (u16, String)> {
     Err((1013, proto::TOO_COSTLY_RESET.to_owned()))
 }
 
+/// D-207: the sender of a HARD or memory refusal gets SIZE_LIMIT, with a reset or without one.
+fn size_limit() -> Result<Value, (u16, String)> {
+    Err((1013, proto::SIZE_LIMIT.to_owned()))
+}
+
 /// D-074: an account's first strike resets the document for every socket, and starts no cooldown.
 /// D-133: the sender is closed with TOO_COSTLY_RESET, the bystander with DOC_RESET.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -207,7 +212,7 @@ async fn resets_without_strikes(limits: &str, ledger: impl Fn() -> MemoryLedger)
         let sa = a.next_of("sync").await.unwrap();
         v.next_of("sync").await.unwrap();
         send(&tx, &a, one_insert(&sa, 80 + gen));
-        assert_eq!(a.next_of("never").await, sender_reset(), "gen {gen}");
+        assert_eq!(a.next_of("never").await, size_limit(), "gen {gen}");
         assert_eq!(v.next_of("never").await, reset(), "gen {gen}");
         until(|| tx.is_closed()).await;
         assert!(!budgets.as_ref().unwrap().in_cooldown("user:u"), "gen {gen}");
@@ -225,4 +230,36 @@ async fn rf04_hard_ceiling_resets() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rf04_memory_growth_refused() {
     resets_without_strikes("", || MemoryLedger::new(1)).await;
+}
+
+/// D-207: a HARD or memory refusal inside the reset window closes only its sender, still SIZE_LIMIT.
+async fn size_refusal_without_reset(limits: &str, ledger: impl Fn() -> MemoryLedger) {
+    let w = world();
+    let (tx1, budgets) = spawn_doc_with(&w, 1, 60_000, 60_000, limits, None, Some(ledger()));
+    let mut a = attach(&tx1, 1, Some("u"), Permission::Write).await;
+    let sa = a.next_of("sync").await.unwrap();
+    send(&tx1, &a, one_insert(&sa, 91));
+    assert_eq!(a.next_of("never").await, size_limit());
+    until(|| tx1.is_closed()).await;
+    // The second refusal, inside the reset window: no reset is claimed.
+    let (tx2, _) = spawn_doc_with(&w, 2, 60_000, 60_000, limits, Some(budgets), Some(ledger()));
+    let mut a2 = attach(&tx2, 3, Some("u"), Permission::Write).await;
+    let mut v2 = attach(&tx2, 4, Some("v"), Permission::Write).await;
+    let sa2 = a2.next_of("sync").await.unwrap();
+    v2.next_of("sync").await.unwrap();
+    send(&tx2, &a2, one_insert(&sa2, 92));
+    assert_eq!(a2.next_of("never").await, size_limit());
+    assert!(v2.quiet(300).await.is_none(), "the other socket is left alone");
+    assert_eq!(w.reg.resets.lock().unwrap().len(), 1, "only the first refusal reset");
+    shutdown(&tx2).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rf04_hard_ceiling_without_reset_is_size_limit() {
+    size_refusal_without_reset("soft_structs=0,hard_structs=0,compact_quiet=60000", || MemoryLedger::new(1 << 30)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rf04_memory_growth_without_reset_is_size_limit() {
+    size_refusal_without_reset("", || MemoryLedger::new(1)).await;
 }

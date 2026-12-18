@@ -185,6 +185,8 @@ pub struct Limits {
     pub history_queue_max: usize,
     /// `YJS_HISTORY_QUEUE_MAX_BYTES` (D-135).
     pub history_queue_max_bytes: usize,
+    /// `YJS_HISTORY_PROCESS_MAX_BYTES` (D-209).
+    pub history_process_max_bytes: usize,
 
     /// What a v2 update frame charges the session and identity budgets (`YJS_V2_CHARGE`, D-068.3).
     pub v2_charge: V2Charge,
@@ -299,6 +301,7 @@ impl Limits {
                 "inflight_ledger_weight" => self.inflight_ledger_weight = n,
                 "history_queue_max" => set(&mut self.history_queue_max, usize::try_from(n)),
                 "history_queue_max_bytes" => set(&mut self.history_queue_max_bytes, usize::try_from(n)),
+                "history_process_max_bytes" => set(&mut self.history_process_max_bytes, usize::try_from(n)),
                 _ => {}
             }
         }
@@ -414,6 +417,7 @@ impl Limits {
             inflight_ledger_weight: config.yjs_inflight_ledger_weight,
             history_queue_max: config.yjs_history_queue_max,
             history_queue_max_bytes: config.yjs_history_queue_max_bytes,
+            history_process_max_bytes: config.yjs_history_process_max_bytes,
 
             v2_charge: config.yjs_v2_charge,
         }

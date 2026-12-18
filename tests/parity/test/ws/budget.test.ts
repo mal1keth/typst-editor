@@ -371,9 +371,25 @@ describe.skipIf(TARGET !== "rust")("the budget follows the account, and the proc
   }, 180_000);
 });
 
+const CAPACITY_MS = 150;
+const REFILL_MS_PER_S = 10;
+
 describe.skipIf(TARGET !== "rust")("an identity in debt is not served", () => {
   it("its fresh sockets' near-limit updates are not applied, and a socket opened in debt gets no sync; it recovers as the bucket refills", async () => {
-    const w = await boot(["identity_capacity_ms=150", "identity_refill_ms=10"]);
+    // yjs_budget=debug: the server logs the identity's level at each refusal, which is how the row learns its debt.
+    const w = await boot([`identity_capacity_ms=${CAPACITY_MS}`, `identity_refill_ms=${REFILL_MS_PER_S}`], {
+      RUST_LOG: "yjs_budget=debug",
+    });
+    const lastRefusedLevel = (world: World): number => {
+      const mine = `user:${world.ownerId}`;
+      const levels = world.server
+        .output()
+        .split("\n")
+        .filter((l) => l.includes("refused " + mine + ": identity "))
+        .map((l) => Number(/identity (-?\d+) ms/.exec(l)![1]));
+      if (levels.length === 0) throw new Error("the server logged no refusal of the identity");
+      return levels[levels.length - 1];
+    };
     const projectId = project(w);
     const spender = open(w, projectId, "tab-c0-0123456789");
     const sc = serverClientOf(await spender.next("sync", { ms: 20_000 }));
@@ -415,24 +431,30 @@ describe.skipIf(TARGET !== "rust")("an identity in debt is not served", () => {
     await sleep(100);
     expect(watcher.count("update")).toBe(relayed);
 
-    // Once the bucket has refilled, a new socket works. Poll until the identity is served again: a debt of at most
-    // capacity (150 ms) clears at 10 ms per second, so 15 s at worst; 25 s allows a generous margin.
+    // Once the bucket has refilled, a new socket works. A served connect is charged (a rebuild of the document after the
+    // last socket left, and the sync's encode: measured time, tens of ms on a loaded runner), so probing for recovery
+    // would put the identity straight back into debt. Instead read the level the server logged at its last refusal
+    // (refusals are free), wait until the bucket is full again at 10 ms per second, then make one attempt.
     let worked = false;
-    const deadline = Date.now() + 25_000;
-    for (let i = 0; !worked && Date.now() < deadline; i++) {
-      await sleep(250);
+    let closedAt = Date.now();
+    for (let i = 0; !worked && i < 3; i++) {
+      const level = lastRefusedLevel(w);
+      const waitMs = Math.max(0, (CAPACITY_MS - level) * (1000 / REFILL_MS_PER_S) - (Date.now() - closedAt)) + 1500;
+      console.log(`identity was at ${level} ms; waiting ${Math.round(waitMs)} ms for it to refill to ${CAPACITY_MS} ms`);
+      await sleep(waitMs);
       const s = open(w, projectId, `tab-r${i}-0123456789`);
-      const first = await closedBeforeSync(s);
-      if (first) continue;
-      const tab = syncDoc(s.messages.find((m) => m.type === "sync")!);
-      send(s, type(tab, "back"), 1);
-      worked = await Promise.race([
-        s.closed.then(() => false),
-        until(() => savedUpTo(s, 1), "saved", 20_000).then(() => true),
-      ]);
+      if (!(await closedBeforeSync(s))) {
+        const tab = syncDoc(s.messages.find((m) => m.type === "sync")!);
+        send(s, type(tab, "back"), 1);
+        worked = await Promise.race([
+          s.closed.then(() => false),
+          until(() => savedUpTo(s, 1), "saved", 20_000).then(() => true),
+        ]);
+      }
       s.terminate();
+      closedAt = Date.now();
     }
-    expect(worked, "the identity was not served again within 25 s of refilling at 10 ms/s (capacity 150 ms)").toBe(true);
+    expect(worked, "the identity was not served again after waiting for its bucket (capacity 150 ms) to refill at 10 ms/s").toBe(true);
   }, 180_000);
 });
 

@@ -338,6 +338,8 @@ impl Actor {
             env.budgets.clone(),
             env.limits.history_queue_max,
             env.limits.history_queue_max_bytes,
+            env.limits.history_process_max_bytes,
+            env.ledger.history_total(),
         );
         let mirror = Mirror::new(env.pool.clone(), env.handle.clone(), env.gen);
         let (own, own_rx) = mpsc::unbounded_channel();
