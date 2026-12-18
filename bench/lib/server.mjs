@@ -7,7 +7,9 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { REPO_ROOT, freePort, log, sleep } from "./util.mjs";
 
-const SERVER_DIR = join(REPO_ROOT, "apps/server");
+// The Rust server's release build (the Node server was retired in cut-over step 7, D-229).
+// Build it with `cargo build --release --manifest-path rust-server/Cargo.toml`; BENCH_SERVER_BIN overrides the path.
+const SERVER_BIN = resolve(process.env.BENCH_SERVER_BIN ?? join(REPO_ROOT, "rust-server/target/release/typst-editor-server"));
 const WEB_DIST = join(REPO_ROOT, "apps/web/dist");
 
 /** `pnpm --filter @typst-editor/web build`; returns its wall time in ms. Throws on failure. */
@@ -30,7 +32,8 @@ export function webDistExists() {
 }
 
 const ANSI = /\x1b\[[0-9;]*m/g;
-// Hono logger: "--> GET /api/projects/abc/files-all 200 12ms" (also "1s" for slow ones).
+// Hono logger: "--> GET /api/projects/abc/files-all 200 12ms" (also "1s" for slow ones). The retired
+// Node server printed these; the Rust server does not, so per-request server timings stay empty.
 const HONO_LINE = /^-->\s+(\w+)\s+(\S+)\s+(\d{3})\s+([\d.]+)(ms|s)\b/;
 
 /** Classify a request path into the server-share buckets used in the summary. */
@@ -61,6 +64,9 @@ export class BenchServer {
   }
 
   async start() {
+    if (!existsSync(SERVER_BIN)) {
+      throw new Error(`Rust server binary not found at ${SERVER_BIN}; build it with "cargo build --release --manifest-path rust-server/Cargo.toml" or set BENCH_SERVER_BIN`);
+    }
     this.port = await freePort();
     this.baseURL = `http://localhost:${this.port}`;
     this.dataDir = mkdtempSync(join(tmpdir(), "tp-bench-data-"));
@@ -72,6 +78,8 @@ export class BenchServer {
       PORT: String(this.port),
       DATA_DIR: this.dataDir,
       TEMPLATES_DIR: this.templatesDir,
+      WEB_DIST,
+      TYPST_FONT_DIR: join(WEB_DIST, "fonts/typst"),
       TYPST_BIN: "/usr/bin/false",
       JWT_SECRET: randomBytes(32).toString("hex"),
       BASE_URL: this.baseURL,
@@ -82,8 +90,8 @@ export class BenchServer {
       TEMPLATE_OWNER_GITHUB_LOGIN: "",
     };
     this.out = createWriteStream(this.logFile, { flags: "a" });
-    this.child = spawn(process.execPath, ["--import", "tsx", "src/index.ts"], {
-      cwd: SERVER_DIR,
+    this.child = spawn(SERVER_BIN, [], {
+      cwd: REPO_ROOT,
       env,
       stdio: ["ignore", "pipe", "pipe"],
     });

@@ -1,8 +1,9 @@
 // Drives the real web client (apps/web/src/lib/collaboration/yjs-setup.ts) under Node against a
-// parity server, through the TestSocket shim of apps/server/test/ws-reconnect.test.ts. The shim
+// parity server, through the TestSocket shim of the retired Node server's test/ws-reconnect.test.ts. The shim
 // has switches that make the "network" misbehave; call shim.reset() after each test.
-import { register } from "node:module";
+import { createRequire, register } from "node:module";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import WsWebSocket from "ws";
 import * as Y from "yjs";
 import { REPO_ROOT } from "./target.js";
@@ -587,9 +588,8 @@ export async function load(url, context, nextLoad) {
  * window as `window` for the client.
  */
 export async function loadEditorStack(): Promise<EditorStack> {
-  const SERVER_MODULES = join(REPO_ROOT, "apps/server/node_modules");
   const WEB = join(REPO_ROOT, "apps/web");
-  const jsdomModule = (await import(/* @vite-ignore */ join(SERVER_MODULES, "jsdom/lib/api.js"))) as {
+  const jsdomModule = (await import(/* @vite-ignore */ pathToFileURL(createRequire(import.meta.url).resolve("jsdom")).href)) as {
     JSDOM?: new (html: string, opts: Record<string, unknown>) => { window: unknown; reconfigure(o: { url: string }): void };
     default?: { JSDOM: new (html: string, opts: Record<string, unknown>) => { window: unknown; reconfigure(o: { url: string }): void } };
   };

@@ -63,7 +63,7 @@ import {
   v1,
   wideDelete,
   type Built,
-} from "../../../../apps/server/scripts/crdt-bench/shapes.js";
+} from "../../crdt-bench/shapes.js";
 
 const NODE = TARGET === "node";
 /** The release build (I12a): PARITY_RUST_PROFILE=release, or a RUST_SERVER_BIN under target/release. */

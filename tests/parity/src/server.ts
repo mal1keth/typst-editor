@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { TEST_JWT_SECRET } from "./auth.js";
 import { writeFakeTypst } from "./fake-typst.js";
-import { REPO_ROOT, TARGET, type Target } from "./target.js";
+import { NODE_RETIRED, REPO_ROOT, TARGET, type Target } from "./target.js";
 
 export interface StartOptions {
   env?: Record<string, string | undefined>;
@@ -182,29 +182,24 @@ async function startOnce(opts: StartOptions, port: number, retryable: boolean): 
     env.YJS_TEST_LIMITS = own === undefined || own === "" ? HONEST_BUDGETS : `${HONEST_BUDGETS},${own}`;
   }
 
-  let cmd: string;
-  let args: string[];
-  let cwd: string;
   if (target === "node") {
-    cmd = process.execPath;
-    args = ["--import", "tsx", "src/index.ts"];
-    cwd = join(REPO_ROOT, "apps/server");
-  } else {
-    // PARITY_RUST_PROFILE=release runs the release build (target/release), as the I12a release-build job does.
-    const profile = process.env.PARITY_RUST_PROFILE ?? "debug";
-    if (profile !== "debug" && profile !== "release") {
-      rmSync(rootDir, { recursive: true, force: true });
-      throw new Error(`PARITY_RUST_PROFILE must be "debug" or "release", got "${profile}"`);
-    }
-    cmd = process.env.RUST_SERVER_BIN ?? join(REPO_ROOT, `rust-server/target/${profile}/typst-editor-server`);
-    args = [];
-    cwd = join(REPO_ROOT, "rust-server");
-    if (!existsSync(cmd)) {
-      rmSync(rootDir, { recursive: true, force: true });
-      throw new Error(
-        `Rust server binary not found at ${cmd}; build it with "cargo build --manifest-path rust-server/Cargo.toml" (add --release for PARITY_RUST_PROFILE=release) or set RUST_SERVER_BIN`,
-      );
-    }
+    rmSync(rootDir, { recursive: true, force: true });
+    throw new Error(NODE_RETIRED);
+  }
+  // PARITY_RUST_PROFILE=release runs the release build (target/release), as the I12a release-build job does.
+  const profile = process.env.PARITY_RUST_PROFILE ?? "debug";
+  if (profile !== "debug" && profile !== "release") {
+    rmSync(rootDir, { recursive: true, force: true });
+    throw new Error(`PARITY_RUST_PROFILE must be "debug" or "release", got "${profile}"`);
+  }
+  const cmd = process.env.RUST_SERVER_BIN ?? join(REPO_ROOT, `rust-server/target/${profile}/typst-editor-server`);
+  const args: string[] = [];
+  const cwd = join(REPO_ROOT, "rust-server");
+  if (!existsSync(cmd)) {
+    rmSync(rootDir, { recursive: true, force: true });
+    throw new Error(
+      `Rust server binary not found at ${cmd}; build it with "cargo build --manifest-path rust-server/Cargo.toml" (add --release for PARITY_RUST_PROFILE=release) or set RUST_SERVER_BIN`,
+    );
   }
 
   const child: ChildProcess = spawn(cmd, args, {

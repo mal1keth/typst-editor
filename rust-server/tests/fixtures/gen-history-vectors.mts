@@ -8,7 +8,7 @@
 //   `over` rows have a middle over 256 KiB (UTF-16 code units) and expect Phase C's
 //   filePatch (its single whole-middle hunk); the others expect createPatch.
 // filePatch / wholeFilePatch below are copied verbatim from perf/phase-c
-// apps/server/src/lib/history.ts lines 6-163 (exports dropped).
+// the Node server's src/lib/history.ts lines 6-163 (exports dropped).
 // Run: node rust-server/tests/fixtures/gen-history-vectors.mts (Node >= 23.6 strips the types)
 import { createRequire } from "node:module";
 import { createHash } from "node:crypto";
@@ -17,7 +17,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 const here = dirname(fileURLToPath(import.meta.url));
-const req = createRequire(join(here, "../../../apps/server/package.json"));
+const req = createRequire(join(here, "../../../tests/parity/package.json"));
 const diffLib = await import(pathToFileURL(req.resolve("diff")).href);
 const { createPatch, formatPatch } = diffLib;
 // Counts filePatch's calls into jsdiff: zero calls means the middle was over the limit.
@@ -27,7 +27,7 @@ const structuredPatch = (...args: unknown[]) => {
   return diffLib.structuredPatch(...args);
 };
 
-// ---- verbatim from perf/phase-c apps/server/src/lib/history.ts:6-163 ----
+// ---- verbatim from perf/phase-c, the Node server's src/lib/history.ts:6-163 ----
 const GROUP_WINDOW_MS = 5 * 60 * 1000; // 5 minutes
 /** A diff gives up after this long; the entry then holds the whole file (see wholeFilePatch). */
 const DIFF_TIMEOUT_MS = 100;
@@ -256,7 +256,7 @@ type Recipe = [string, number][];
 const build = (r: Recipe) => r.map(([t, n]) => t.repeat(n)).join("");
 const sha = (s: string) => createHash("sha256").update(s, "utf8").digest("hex");
 
-// Phase C's replaceAllTexts (rng and prose from apps/server/scripts/measure-apply-cost.ts).
+// Phase C's replaceAllTexts (rng and prose from the Node server's scripts/measure-apply-cost.ts).
 function rng(seed: number): () => number {
   let a = seed >>> 0;
   return () => {

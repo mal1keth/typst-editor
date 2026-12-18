@@ -1,10 +1,14 @@
 services:
   app:
-    build: .
+    # The Rust server image (the Node server was retired in cut-over step 7, D-229).
+    build:
+      context: .
+      dockerfile: rust-server/Dockerfile
     restart: unless-stopped
     ports:
       - "127.0.0.1:${HOST_PORT:-3000}:3000"
     volumes:
+      # The data path is kept from the Node image so the existing volume mounts unchanged.
       - app-data:/app/apps/server/data
     environment:
       - NODE_ENV=production

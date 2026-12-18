@@ -18,7 +18,7 @@ import {
   strItem,
   v1,
   type Built,
-} from "../../../../apps/server/scripts/crdt-bench/shapes.js";
+} from "../../crdt-bench/shapes.js";
 
 const FILE = "main.typ";
 const RESET = "Document reset; reconnect";

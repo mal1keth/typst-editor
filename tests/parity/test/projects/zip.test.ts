@@ -31,7 +31,6 @@ let cookie: string;
 const conns: WsConn[] = [];
 
 beforeAll(async () => {
-  if (TARGET === "node") return;
   server = await startServer({ env: { YJS_SAVE_DEBOUNCE_MS: "60000", YJS_GC_MS: "60000" } });
   db = openDb(server);
   owner = createUser(db, "Owner");
@@ -75,7 +74,7 @@ async function projectOf(id: string, c: string = cookie): Promise<ProjectJson> {
 
 const onDisk = (id: string, path: string): Buffer => readFileSync(join(projectDir(server, id), path));
 
-describe.skipIf(TARGET === "node")("zip export (D-312)", () => {
+describe("zip export (D-312)", () => {
   it("exports every file with its bytes and every folder", async () => {
     const id = createProject(
       server,
@@ -145,7 +144,7 @@ describe.skipIf(TARGET === "node")("zip export (D-312)", () => {
   });
 });
 
-describe.skipIf(TARGET === "node")("zip import (D-313)", () => {
+describe("zip import (D-313)", () => {
   for (const method of ["store", "deflate"] as const) {
     it(`turns a ${method} zip into a project with the same bytes`, async () => {
       const text = "= Hello\n".repeat(50);
@@ -331,7 +330,7 @@ describe.skipIf(TARGET === "node")("zip import (D-313)", () => {
   });
 });
 
-describe.skipIf(TARGET === "node")("zip export streams from a temp file (D-316)", () => {
+describe("zip export streams from a temp file (D-316)", () => {
   const exportTmp = (): string[] => {
     const dir = join(server.dataDir, ".write-tmp");
     return existsSync(dir) ? readdirSync(dir).filter((n) => n.startsWith("export-") && n.endsWith(".zip")) : [];
@@ -370,7 +369,7 @@ describe.skipIf(TARGET === "node")("zip export streams from a temp file (D-316)"
   });
 });
 
-describe.skipIf(TARGET === "node")("imports run one at a time (D-318)", () => {
+describe("imports run one at a time (D-318)", () => {
   it("completes three imports started at once with the right files", async () => {
     const mk = (n: number): Buffer =>
       makeZip([
@@ -402,7 +401,7 @@ function stalledExport(id: string, c: string): Promise<{ status: number; req: Cl
   });
 }
 
-describe.skipIf(TARGET === "node")("an export holds its slot until sent (D-323)", () => {
+describe("an export holds its slot until sent (D-323)", () => {
   let bigId: string;
   beforeAll(() => {
     const files: Record<string, Buffer> = { "main.typ": Buffer.from("= Big\n") };
@@ -440,7 +439,7 @@ describe.skipIf(TARGET === "node")("an export holds its slot until sent (D-323)"
   }, 60_000);
 });
 
-describe.skipIf(TARGET === "node")("import is budgeted and its name limited (D-323)", () => {
+describe("import is budgeted and its name limited (D-323)", () => {
   it("refuses a guest whose write budget is spent and leaves nothing", async () => {
     const g = createGuest(db);
     const gc = await authCookie(g);
@@ -473,7 +472,7 @@ describe.skipIf(TARGET === "node")("import is budgeted and its name limited (D-3
   });
 });
 
-describe.skipIf(TARGET === "node")("export slots cover only the build; imports pay for what they inflate (D-325)", () => {
+describe("export slots cover only the build; imports pay for what they inflate (D-325)", () => {
   it("exports for a third user while two others' exports are stalled", async () => {
     const mk = async (label: string): Promise<{ id: string; cookie: string }> => {
       const u = createUser(db, label);
@@ -521,7 +520,7 @@ describe.skipIf(TARGET === "node")("export slots cover only the build; imports p
 
 // D-326: a small budget so three 12 MiB exports overflow it; 12 MiB of random bytes do not compress, so
 // loopback buffers (up to 4 MiB on Linux) cannot absorb an archive.
-describe.skipIf(TARGET === "node")("streaming exports: evict the slowest, per-IP share (D-326)", () => {
+describe("streaming exports: evict the slowest, per-IP share (D-326)", () => {
   const LIMITS = "budget=26214400,per_ip=16777216,protect_ms=2000,evict_below=131072,window_ms=2000";
   let srv: TestServer;
   let sdb: Db;
@@ -529,7 +528,6 @@ describe.skipIf(TARGET === "node")("streaming exports: evict the slowest, per-IP
   const freshIp = (): string => `10.26.${Math.floor(++ipSeq / 250)}.${(ipSeq % 250) + 1}`;
 
   beforeAll(async () => {
-    if (TARGET === "node") return;
     srv = await startServer({ env: { EXPORT_TEST_LIMITS: LIMITS } });
     sdb = openDb(srv);
   }, 90_000);
@@ -662,7 +660,7 @@ describe.skipIf(TARGET === "node")("streaming exports: evict the slowest, per-IP
   }, 90_000);
 });
 
-describe.skipIf(TARGET === "node")("only moving streams are protected; large builds are rate-limited (D-327)", () => {
+describe("only moving streams are protected; large builds are rate-limited (D-327)", () => {
   // The 2 MiB/s moving floor stands in for the default 32 KiB/s: loopback socket buffers absorb a
   // never-reader's first MiBs, which would otherwise keep its average above a 32 KiB/s floor.
   const LIMITS =
@@ -674,7 +672,6 @@ describe.skipIf(TARGET === "node")("only moving streams are protected; large bui
   const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
 
   beforeAll(async () => {
-    if (TARGET === "node") return;
     srv = await startServer({ env: { EXPORT_TEST_LIMITS: LIMITS } });
     sdb = openDb(srv);
   }, 90_000);

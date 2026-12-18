@@ -1,4 +1,4 @@
-// Copied from perf/phase-c (commit 4e095f6), apps/server/scripts/measure-apply-cost.ts.
+// Copied from perf/phase-c (commit 4e095f6), the Node server's scripts/measure-apply-cost.ts.
 // Lines 19-583 verbatim (every attack and honest builder and their helpers; D-059, K4),
 // then structCount and fragmentedTo, which the CRDT bench added. No side effects at import.
 import * as Y from "yjs";

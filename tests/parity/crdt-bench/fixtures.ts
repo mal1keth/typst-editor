@@ -149,14 +149,14 @@ export function generate(dir: string, force = false): void {
     structs: structCount(base),
     chars: text.length,
     textKey: "content",
-    generator: "apps/server/scripts/crdt-bench/fixtures.ts",
+    generator: "tests/parity/crdt-bench/fixtures.ts",
     seed: 42,
   });
 }
 
 // ------------------------------------------------------ calibration (WS-13) ---
 // Plan §3.6: C1's rows are every row of Phase C's CASES (perf/phase-c
-// apps/server/scripts/measure-apply-cost.ts:584-632), in its order, built by shapes.ts.
+// the Node server's scripts/measure-apply-cost.ts:584-632), in its order, built by shapes.ts.
 // Written under <dir>/calib only when asked (generateCalib); generate() is unchanged.
 
 export interface CalibCase {
@@ -303,7 +303,7 @@ export function generateCalib(dir: string, force = false, only?: Set<string>): v
     writeDocDir(join(root, "hard"), hard, { n: 5 * v2max.structs });
     console.error(`calib hard: ${structCount(hard)} structs, ${Date.now() - t2} ms`);
   }
-  writeJson(join(root, "meta.json"), { generator: "apps/server/scripts/crdt-bench/fixtures.ts generateCalib", v2max: v2max ?? null });
+  writeJson(join(root, "meta.json"), { generator: "tests/parity/crdt-bench/fixtures.ts generateCalib", v2max: v2max ?? null });
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
