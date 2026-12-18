@@ -8,8 +8,11 @@
 //! delivered message releases its draws at once.
 //!
 //! When a step can't be drawn, a holder (not the requester) in the full budget whose unfinished
-//! message is at least 2 s old is evicted: from the IP holding the most drawn bytes, the one with
-//! the lowest progress rate (bytes since its message's first byte / age, D-130.1). Its read fails
+//! message is at least 2 s old is evicted: holders progressing at least 32 KiB/s over the last
+//! 2 s are protected and taken only if no other is evictable (D-134.1); among the rest, from the
+//! IP holding the most drawn bytes, the one with the lowest progress rate (bytes since its
+//! message's first byte / age, D-130.1). The per-IP key is an IPv6 address's /56 (D-134.2,
+//! `partial_ip_key`). Its read fails
 //! (`ConnectionAborted`, the connection drops without a close frame), its draws are released
 //! and the draw is retried. Only if no holder is evictable does the read pause (TCP
 //! backpressure) until a release, or a holder turning evictable, wakes it; waiters are served
@@ -60,6 +63,13 @@ pub(crate) const PARTIAL_STALL_WINDOW: Duration = Duration::from_secs(30);
 pub(crate) const PARTIAL_MAX_MS: u64 = 120_000;
 /// D-121.2b: an unfinished message at least this old may be evicted to satisfy a draw.
 pub(crate) const PARTIAL_EVICT_AGE: Duration = Duration::from_secs(2);
+/// D-134.1 `YJS_PARTIAL_PROGRESS_FLOOR_BYTES_PER_S`: a holder whose bytes over the last
+/// `PARTIAL_PROGRESS_WINDOW` come to at least this rate is protected from eviction.
+pub(crate) const PARTIAL_PROGRESS_FLOOR: u64 = 32 * 1024;
+/// D-134.1: the window a holder's recent progress is measured over.
+pub(crate) const PARTIAL_PROGRESS_WINDOW: Duration = Duration::from_secs(2);
+/// Progress samples closer together than this are merged (bounds a holder's samples).
+const PROGRESS_GRAIN: Duration = Duration::from_millis(100);
 
 /// The numbers a `PartialBudget` enforces.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -74,6 +84,8 @@ pub(crate) struct PartialLimits {
     pub max_lifetime: Duration,
     /// D-121.2b: the age from which a holder may be evicted.
     pub evict_age: Duration,
+    /// D-134.1: bytes per second over the last 2 s that protect a holder from eviction.
+    pub progress_floor: u64,
 }
 
 impl PartialLimits {
@@ -88,6 +100,7 @@ impl PartialLimits {
             stall_window: l.stall_window,
             max_lifetime: l.partial_max_lifetime,
             evict_age: l.partial_evict_age,
+            progress_floor: l.partial_progress_floor,
         }
     }
 
@@ -100,7 +113,24 @@ impl PartialLimits {
         stall_window: PARTIAL_STALL_WINDOW,
         max_lifetime: Duration::from_millis(PARTIAL_MAX_MS),
         evict_age: PARTIAL_EVICT_AGE,
+        progress_floor: PARTIAL_PROGRESS_FLOOR,
     };
+}
+
+/// D-134.2: the partial budget's per-IP key, from a client IP key (`client_ip`: the address for
+/// IPv4, `g0:g1:g2:g3::/64` for IPv6) or a bare address: an IPv6 address's /56 (IPv4 and
+/// IPv4-mapped IPv6 as the IPv4 address); anything else unchanged.
+pub(crate) fn partial_ip_key(ip: &str) -> String {
+    let address = ip.strip_suffix("/64").unwrap_or(ip);
+    let address = address.split('%').next().unwrap_or(address);
+    let Ok(v6) = address.parse::<std::net::Ipv6Addr>() else {
+        return ip.to_string();
+    };
+    if let Some(v4) = v6.to_ipv4_mapped() {
+        return v4.to_string();
+    }
+    let g = v6.segments();
+    format!("{:x}:{:x}:{:x}:{:x}::/56", g[0], g[1], g[2], g[3] & 0xff00)
 }
 
 /// The stall rule's clock (a fake one in tests).
@@ -172,6 +202,46 @@ struct Holder {
     seen: u64,
     /// The reader's waker, to wake it when it is evicted.
     waker: Option<Waker>,
+    /// D-134.1: (when, `seen` then) for the unfinished message, oldest first; the first may be
+    /// older than the progress window (the baseline its recent bytes are counted from).
+    progress: VecDeque<(Instant, u64)>,
+}
+
+impl Holder {
+    /// Notes `seen` partial bytes at `now` (clearing the samples when a new message starts).
+    fn note_progress(&mut self, now: Instant, window: Duration) {
+        if self.seen == 0 || self.progress.back().is_some_and(|&(_, s)| s > self.seen) {
+            self.progress.clear();
+        }
+        if self.seen == 0 {
+            return;
+        }
+        match self.progress.back_mut() {
+            Some((at, s)) if now.saturating_duration_since(*at) < PROGRESS_GRAIN => *s = self.seen,
+            _ => self.progress.push_back((now, self.seen)),
+        }
+        // Keep one sample at or before the window's start: the baseline.
+        let cutoff = now.checked_sub(window);
+        while self.progress.len() > 1 && cutoff.is_some_and(|c| self.progress[1].0 <= c) {
+            self.progress.pop_front();
+        }
+    }
+
+    /// D-134.1: the bytes received in the window before `now` (all of them if the message is
+    /// younger than the window).
+    fn recent_bytes(&self, now: Instant, window: Duration) -> u64 {
+        let base = match now.checked_sub(window) {
+            Some(cutoff) => self.progress.iter().take_while(|&&(at, _)| at <= cutoff).last().map_or(0, |&(_, s)| s),
+            None => 0,
+        };
+        self.seen.saturating_sub(base)
+    }
+
+    /// D-134.1: progressing at least `floor` bytes per second over the window.
+    fn protected(&self, now: Instant, floor: u64) -> bool {
+        let w = PARTIAL_PROGRESS_WINDOW;
+        u128::from(self.recent_bytes(now, w)) * 1_000 >= u128::from(floor) * w.as_millis()
+    }
 }
 
 struct Waiter {
@@ -189,6 +259,8 @@ type Wait = Option<Instant>;
 /// A holder that may be evicted (its unfinished message is at least `evict_age` old).
 struct Candidate {
     id: u64,
+    /// D-134.1: progressing at or above the floor over the last 2 s.
+    protected: bool,
     /// What its IP has drawn from the budgets.
     ip_drawn: u64,
     /// Its partial bytes (received since its message's first byte) when its gate was last polled.
@@ -199,14 +271,14 @@ struct Candidate {
 }
 
 impl Candidate {
-    /// D-130.1: first the IP holding the most drawn bytes, then the lowest progress rate
-    /// (`bytes / age`), then the oldest message, then the lowest id.
+    /// D-134.1: unprotected holders first; then D-130.1: the IP holding the most drawn bytes,
+    /// then the lowest progress rate (`bytes / age`), then the oldest message, then the lowest id.
     fn goes_before(&self, other: &Candidate) -> bool {
         // self.bytes / self.age < other.bytes / other.age, without dividing.
         let rate = |c: &Candidate, d: &Candidate| u128::from(c.bytes).saturating_mul(d.age.max(1));
         let (mine, theirs) = (rate(self, other), rate(other, self));
-        (std::cmp::Reverse(self.ip_drawn), mine, self.started, self.id)
-            < (std::cmp::Reverse(other.ip_drawn), theirs, other.started, other.id)
+        (self.protected, std::cmp::Reverse(self.ip_drawn), mine, self.started, self.id)
+            < (other.protected, std::cmp::Reverse(other.ip_drawn), theirs, other.started, other.id)
     }
 }
 
@@ -249,8 +321,8 @@ impl Pool {
     }
 
     /// Draws one step for socket `id` if the budgets have room and no socket that waited
-    /// longer could draw it. Without room, evicts an evictable holder in the full budget (its
-    /// IP's most drawn, then its slowest, D-130.1) and retries (D-121.2b); if none, queues (or
+    /// longer could draw it. Without room, evicts an evictable holder in the full budget
+    /// (unprotected first, D-134.1; then its IP's most drawn, then its slowest, D-130.1) and retries (D-121.2b); if none, queues (or
     /// re-registers) the socket. Evicted sockets' wakers are pushed to `woken`.
     fn try_draw(
         &mut self,
@@ -298,6 +370,7 @@ impl Pool {
                 if now >= ripe {
                     let c = Candidate {
                         id: hid,
+                        protected: h.protected(now, l.progress_floor),
                         ip_drawn: self.ip_used(&h.ip),
                         bytes: h.seen,
                         age: now.saturating_duration_since(started).as_nanos(),
@@ -326,6 +399,7 @@ impl Pool {
             if let Some(h) = self.holders.get_mut(&vid) {
                 h.evicted = true;
                 h.started = None;
+                h.progress.clear();
                 if let Some(w) = h.waker.take() {
                     woken.push(w);
                 }
@@ -401,7 +475,16 @@ impl PartialBudget {
         let ip: Arc<str> = Arc::from(ip);
         self.inner.pool().holders.insert(
             id,
-            Holder { ip, steps: 0, charges: Vec::new(), started: None, evicted: false, seen: 0, waker: None },
+            Holder {
+                ip,
+                steps: 0,
+                charges: Vec::new(),
+                started: None,
+                evicted: false,
+                seen: 0,
+                waker: None,
+                progress: VecDeque::new(),
+            },
         );
         Arc::new(SocketGate { inner: self.inner.clone(), id, state: Mutex::new(GateState::default()) })
     }
@@ -505,6 +588,7 @@ impl SocketGate {
             let mut pool = self.inner.pool();
             if let Some(h) = pool.holders.get_mut(&self.id) {
                 h.started = None;
+                h.progress.clear();
             }
             if !pool.release(l, self.id) {
                 return;
@@ -605,6 +689,7 @@ impl ReadGate for SocketGate {
                 h.waker = Some(cx.waker().clone());
             }
             let before = std::mem::replace(&mut h.seen, partial);
+            h.note_progress(now, PARTIAL_PROGRESS_WINDOW);
             let started = if partial == 0 { None } else { Some(*h.started.get_or_insert(now)) };
             pool.seen = pool.seen.saturating_sub(before).saturating_add(partial);
             let peak = self.note_peak(&pool);
@@ -1174,6 +1259,87 @@ mod tests {
         assert!(z.feed(STEP) && z.ready(), "admitted by an eviction");
         assert!(slow.evicted(), "ip x holds the most; its slowest holder goes");
         assert!(fast.ready() && y.ready());
+    }
+
+    // ── D-134 (R11-E): a steadily progressing holder is protected; the partial key is the /56.
+
+    /// (a) The repro shape at reduced scale: 8 attacker IPs each hold one stalled 2-step
+    /// frame, smaller than the honest upload, which arrives steadily (64 KiB/s) and so holds the
+    /// most of any IP. Newcomers' draws evict stalled holders, never the honest one.
+    #[tokio::test]
+    async fn d134a_stalled_small_holders_are_evicted_before_a_steady_larger_upload() {
+        let clock = FakeClock::new();
+        let budget = PartialBudget::with_clock(limits(20, 100), clock.clock());
+        let attackers: Vec<Sock> = (0..8).map(|i| Sock::new(&budget, &format!("10.0.0.{i}"))).collect();
+        for a in &attackers {
+            assert!(a.feed(2 * STEP) && a.ready(), "2 steps each, then nothing more");
+        }
+        let honest = Sock::new(&budget, "198.51.100.7");
+        assert!(honest.feed(STEP) && honest.ready());
+        for _ in 0..3 {
+            clock.advance(1);
+            assert!(honest.feed(STEP) && honest.ready(), "64 KiB per second");
+        }
+        assert_eq!(budget.used("198.51.100.7"), (20 * STEP, 4 * STEP), "the budget is full; honest's IP holds the most");
+        let mut newcomers = Vec::new();
+        for round in 0..4 {
+            let newcomer = Sock::new(&budget, &format!("10.0.9.{round}"));
+            assert!(newcomer.feed(STEP) && newcomer.ready(), "round {round}: admitted by an eviction");
+            newcomers.push(newcomer);
+            assert!(honest.ready(), "round {round}: the steady upload is not the victim");
+            clock.advance(1);
+            assert!(honest.feed(STEP) && honest.ready(), "round {round}: the honest upload keeps drawing");
+        }
+        let evicted = attackers.iter().filter(|a| a.evicted()).count();
+        assert!(evicted >= 4, "stalled holders were evicted ({evicted})");
+    }
+
+    /// (b) With only protected holders, D-130's order still applies: the IP holding the most,
+    /// then its slowest holder.
+    #[tokio::test]
+    async fn d134b_with_only_protected_holders_d130s_order_applies() {
+        let clock = FakeClock::new();
+        let budget = PartialBudget::with_clock(limits(7, 100), clock.clock());
+        let x_slow = Sock::new(&budget, "x");
+        let x_fast = Sock::new(&budget, "x");
+        let y = Sock::new(&budget, "y");
+        for s in [&x_slow, &x_fast, &y] {
+            assert!(s.feed(STEP) && s.ready(), "1 step each");
+        }
+        for _ in 0..2 {
+            clock.advance(1);
+            x_slow.read(32 * KIB);
+            assert!(x_slow.ready(), "32 KiB/s: at the floor");
+            assert!(x_fast.feed(STEP) && x_fast.ready(), "64 KiB/s");
+            y.read(32 * KIB);
+            assert!(y.ready(), "32 KiB/s: at the floor");
+        }
+        assert_eq!(budget.used("x"), (7 * STEP, 5 * STEP), "the budget is full; ip x holds the most");
+        let z = Sock::new(&budget, "z");
+        assert!(z.feed(STEP) && z.ready(), "admitted by evicting a protected holder");
+        assert!(x_slow.evicted(), "ip x holds the most; its slowest holder goes");
+        assert!(x_fast.ready() && y.ready());
+    }
+
+    /// (c) The partial budget keys IPv6 by its /56; rate limits keep the /64.
+    #[test]
+    fn d134c_the_partial_key_is_the_ipv6_slash56_and_rate_limit_keys_stay_slash64() {
+        use crate::security::rate_limit::{client_ip, TrustedProxies};
+        let h = axum::http::HeaderMap::new();
+        let tp = TrustedProxies::default_list();
+        let rl = |peer: &str| client_ip(&h, Some(peer.parse().unwrap()), &tp);
+        let pk = |peer: &str| partial_ip_key(&rl(peer));
+        let (a, b, c) = ("[2001:db8:1:200::a]:1", "[2001:db8:1:2ff:ffff::1]:2", "[2001:db8:1:300::a]:1");
+        assert_eq!(pk(a), pk(b), "one /56 shares a partial key");
+        assert_ne!(pk(a), pk(c), "different /56s don't");
+        assert_ne!(rl(a), rl(b), "their rate-limit keys stay /64");
+        assert_eq!(rl(a), "2001:db8:1:200::/64");
+        assert_eq!(pk(a), "2001:db8:1:200::/56");
+        assert_eq!(pk("1.2.3.4:1"), "1.2.3.4", "IPv4 unchanged");
+        assert_ne!(pk("1.2.3.4:1"), pk("1.2.3.5:1"));
+        assert_eq!(pk("[::ffff:1.2.3.4]:1"), "1.2.3.4", "IPv4-mapped is keyed as IPv4");
+        assert_eq!(partial_ip_key("2001:db8:1:2ff::1"), "2001:db8:1:200::/56", "a bare address too");
+        assert_eq!(partial_ip_key("unknown"), "unknown");
     }
 
     #[test]

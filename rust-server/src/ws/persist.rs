@@ -180,9 +180,18 @@ enum HistoryJob {
 /// `Limits::history_queue_max` (`YJS_HISTORY_QUEUE_MAX`).
 pub const HISTORY_QUEUE_MAX: usize = 64;
 
+/// D-135: the queued jobs' text bytes are bounded too. The default of
+/// `Limits::history_queue_max_bytes` (`YJS_HISTORY_QUEUE_MAX_BYTES`).
+pub const HISTORY_QUEUE_MAX_BYTES: usize = 64 * 1024 * 1024;
+
 struct HistoryShared {
     /// `Limits::history_queue_max`.
     max: usize,
+    /// `Limits::history_queue_max_bytes`.
+    max_bytes: usize,
+    /// Jobs and bytes merged away because a bound was hit (D-135; also logged at WARN).
+    merged_jobs: std::sync::atomic::AtomicU64,
+    merged_bytes: std::sync::atomic::AtomicU64,
     jobs: Mutex<VecDeque<HistoryJob>>,
     wake: Notify,
     closed: AtomicBool,
@@ -222,6 +231,22 @@ fn merge_saves(first: &mut RecordEdit, later: RecordEdit) {
     first.new_group |= later.new_group;
 }
 
+/// The text bytes a queued edit holds.
+fn edit_bytes(e: &RecordEdit) -> usize {
+    e.files
+        .iter()
+        .map(|f| f.old_content.as_ref().map_or(0, String::len) + f.new_content.as_ref().map_or(0, String::len))
+        .sum()
+}
+
+/// The text bytes a queued job holds (a restore holds up to four copies, D-135).
+fn job_bytes(j: &HistoryJob) -> usize {
+    match j {
+        HistoryJob::Save(e) => edit_bytes(e),
+        HistoryJob::Restore(u, r) => u.as_ref().map_or(0, edit_bytes) + edit_bytes(r),
+    }
+}
+
 /// One `record_edit` on a blocking thread, so a large diff never holds a runtime worker. Its
 /// time goes to the process bucket (D-108.2).
 async fn record(db: &Db, handle: &Handle, budgets: &Budgets, edit: RecordEdit, what: &str) {
@@ -244,8 +269,16 @@ impl HistoryQueue {
 
     /// A queue holding at most `max` jobs (`YJS_HISTORY_QUEUE_MAX`).
     pub fn with_max(db: Db, handle: Handle, budgets: Budgets, max: usize) -> HistoryQueue {
+        HistoryQueue::with_limits(db, handle, budgets, max, HISTORY_QUEUE_MAX_BYTES)
+    }
+
+    /// A queue holding at most `max` jobs and `max_bytes` bytes of queued text.
+    pub fn with_limits(db: Db, handle: Handle, budgets: Budgets, max: usize, max_bytes: usize) -> HistoryQueue {
         let shared = Arc::new(HistoryShared {
             max: max.max(1),
+            max_bytes,
+            merged_jobs: Default::default(),
+            merged_bytes: Default::default(),
             jobs: Mutex::new(VecDeque::new()),
             wake: Notify::new(),
             closed: AtomicBool::new(false),
@@ -287,27 +320,59 @@ impl HistoryQueue {
         HistoryQueue { _guard: Arc::new(HistoryGuard(shared.clone())), shared }
     }
 
-    /// Queue the history of a save that changed the text. With the queue full, it merges into
-    /// the last queued save (if that is the last job; a restore is never merged into or across).
-    pub fn save(&self, edit: RecordEdit) {
+    /// Queue a job. When that would pass the job or byte bound, it merges into the nearest queued
+    /// job of its kind from the back (a save into a save, a restore into a restore: earliest
+    /// "before", latest "after") and the merge is logged at WARN (D-135). With no job of its
+    /// kind to merge into it is queued, so the queue passes a bound by at most one job.
+    fn push(&self, job: HistoryJob) {
+        let doc = match &job {
+            HistoryJob::Save(e) | HistoryJob::Restore(_, e) => {
+                format!("{}:{}", e.project_id, e.files.first().map_or("", |f| f.path.as_str()))
+            }
+        };
+        let jb = job_bytes(&job);
         {
             let mut jobs = self.shared.jobs.lock().unwrap();
-            if jobs.len() >= self.shared.max {
-                if let Some(HistoryJob::Save(last)) = jobs.back_mut() {
-                    merge_saves(last, edit);
+            let queued: usize = jobs.iter().map(job_bytes).sum();
+            if jobs.len() >= self.shared.max || queued + jb > self.shared.max_bytes {
+                let pos = jobs.iter().rposition(|j| {
+                    matches!((j, &job), (HistoryJob::Save(_), HistoryJob::Save(_)) | (HistoryJob::Restore(..), HistoryJob::Restore(..)))
+                });
+                if let Some(i) = pos {
+                    match (&mut jobs[i], job) {
+                        (HistoryJob::Save(first), HistoryJob::Save(later)) => merge_saves(first, later),
+                        (HistoryJob::Restore(fu, fr), HistoryJob::Restore(lu, lr)) => {
+                            match (fu.as_mut(), lu) {
+                                (Some(a), Some(b)) => merge_saves(a, b),
+                                (None, Some(b)) => *fu = Some(b),
+                                _ => {}
+                            }
+                            merge_saves(fr, lr);
+                        }
+                        _ => unreachable!(),
+                    }
+                    self.shared.merged_jobs.fetch_add(1, Ordering::SeqCst);
+                    self.shared.merged_bytes.fetch_add(jb as u64, Ordering::SeqCst);
+                    tracing::warn!(
+                        "History queue of {doc} is full ({} jobs, {queued} bytes queued): merged away 1 job ({jb} bytes)",
+                        jobs.len()
+                    );
                     return;
                 }
             }
-            jobs.push_back(HistoryJob::Save(edit));
+            jobs.push_back(job);
         }
         self.shared.wake.notify_one();
     }
 
+    /// Queue the history of a save that changed the text.
+    pub fn save(&self, edit: RecordEdit) {
+        self.push(HistoryJob::Save(edit));
+    }
+
     /// Queue a restore: the unsaved part by the first editor (if any), then the restore.
-    /// Restores are bounded by max_restores, so they are never merged or refused.
     pub fn restore(&self, unsaved: Option<RecordEdit>, restore: RecordEdit) {
-        self.shared.jobs.lock().unwrap().push_back(HistoryJob::Restore(unsaved, restore));
-        self.shared.wake.notify_one();
+        self.push(HistoryJob::Restore(unsaved, restore));
     }
 }
 
@@ -546,6 +611,7 @@ mod tests {
 
     #[tokio::test]
     async fn r4_h1_a_restore_is_never_merged_into_a_save() {
+        // D-135: a full queue merges a save into the nearest queued save, never into a restore.
         let (_d, st) = setup("github");
         let (q, _gate) = gated(&st, Budgets::default());
         for i in 0..HISTORY_QUEUE_MAX {
@@ -554,10 +620,10 @@ mod tests {
         q.restore(None, change("x\n", "y\n"));
         q.save(change("y\n", "z\n"));
         let jobs = q.shared.jobs.lock().unwrap();
-        assert_eq!(jobs.len(), HISTORY_QUEUE_MAX + 2, "a save never merges across a restore");
+        assert_eq!(jobs.len(), HISTORY_QUEUE_MAX + 1);
         assert!(matches!(jobs[HISTORY_QUEUE_MAX], HistoryJob::Restore(None, _)));
         match &jobs[HISTORY_QUEUE_MAX - 1] {
-            HistoryJob::Save(e) => assert_eq!(e.files[0].new_content.as_deref(), Some("t64\n")),
+            HistoryJob::Save(e) => assert_eq!(e.files[0].new_content.as_deref(), Some("z\n")),
             HistoryJob::Restore(..) => panic!(),
         }
     }

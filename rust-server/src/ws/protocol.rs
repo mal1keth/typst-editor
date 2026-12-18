@@ -63,6 +63,9 @@ pub const ACCESS_CHANGED: &str = "Access changed; reconnect";
 // Close reasons of §3.5.
 pub const DOC_RESET: &str = "Document reset; reconnect";
 pub const TOO_COSTLY: &str = "Update too costly to apply; reconnect";
+/// D-133: to the sender of a refused frame that reset the document (every other socket gets
+/// DOC_RESET), so the web client counts only refusals of its own frame.
+pub const TOO_COSTLY_RESET: &str = "Update too costly to apply; document reset";
 pub const SERVER_BUSY: &str = "Server busy; reconnect";
 
 /// Parse one client frame (C1, C2, C9).

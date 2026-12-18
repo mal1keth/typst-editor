@@ -319,6 +319,91 @@ describe.skipIf(TARGET === "node")("D-130.1: eviction picks the IP holding the m
   }, 60_000);
 });
 
+// D-134.1 (R11-E), Rust only, reduced scale (budgets 3 MiB / 2 MiB per IP, evictable from
+// 500 ms): 10 attacker IPs each hold one stalled frame (256 KiB drawn, less than the honest
+// upload draws); the honest ~1.2 MiB frame arrives steadily (~320 KiB/s) and so its IP holds the
+// most. Newcomer IPs' draws then evict stalled holders, never the honest frame (D-130 alone
+// would pick the honest IP).
+describe.skipIf(TARGET === "node")("D-134.1: a steadily progressing upload is never evicted while a stalled holder exists", () => {
+  let server: TestServer;
+  let db: Db;
+  let ownerId: string;
+  const sockets: WebSocket[] = [];
+
+  beforeAll(async () => {
+    server = await startServer({
+      env: {
+        YJS_SAVE_DEBOUNCE_MS: "60000",
+        YJS_GC_MS: "60000",
+        YJS_PARTIAL_BUDGET_BYTES: String(3 * MIB),
+        YJS_PARTIAL_IP_BYTES: String(2 * MIB),
+        YJS_PARTIAL_EVICT_AGE_MS: "500",
+      },
+    });
+    db = openDb(server);
+    ownerId = createUser(db, "Owner");
+  });
+
+  afterAll(async () => {
+    for (const s of sockets) s.terminate();
+    db?.close();
+    await server?.stop();
+    await stopAll();
+  });
+
+  it("many small stalled holders from many IPs are evicted before an honest steady upload holding more", async () => {
+    const projectId = createProject(server, db, ownerId, { [FILE]: "x" });
+    const token = createShareLink(db, projectId, ownerId, { permission: "write" });
+    const attackers = Array.from({ length: 10 }, (_, i) => rawConnect(server, projectId, token, `203.0.113.${30 + i}`));
+    const late = Array.from({ length: 4 }, (_, i) => rawConnect(server, projectId, token, `203.0.113.${60 + i}`));
+    for (const c of [...attackers, ...late]) sockets.push(c.ws);
+    await Promise.all([...attackers, ...late].map((c) => c.sync));
+
+    const cookie = await authCookie(ownerId);
+    const writer = connect(server, projectId, FILE, { cookie, realIp: "198.51.100.27" });
+    const reader = connect(server, projectId, FILE, { cookie, realIp: "198.51.100.28" });
+    sockets.push(writer.ws, reader.ws);
+    const doc = syncDoc(await writer.next("sync", { ms: 10_000 }));
+    await reader.next("sync", { ms: 10_000 });
+
+    // 320 KiB of a 1 MiB frame: 4 steps (256 KiB) drawn, then nothing more.
+    const stall = (c: RawConn) => {
+      const header = Buffer.alloc(14);
+      header[0] = 0x82;
+      header[1] = 0x80 | 127;
+      header.writeBigUInt64BE(BigInt(MIB), 2);
+      rawSocket(c.ws).write(Buffer.concat([header, Buffer.alloc(320 * KIB, 0x79)]));
+    };
+    for (const c of attackers) stall(c);
+    // The stalled frames turn evictable.
+    await new Promise((r) => setTimeout(r, 1_000));
+
+    // The honest update (~1.2 MiB of JSON), written as one text frame at 32 KiB per 100 ms.
+    const before = Y.encodeStateVector(doc);
+    doc.getText("content").insert(0, "y".repeat(300_000));
+    const frame = rawFrame(0x81, Buffer.from(updateFrame(Y.encodeStateAsUpdate(doc, before), { seq: 1 })));
+    expect(frame.length).toBeGreaterThan(MIB);
+    const after = reader.messages.length;
+    const socket = rawSocket(writer.ws);
+    const start = Date.now();
+    let lateSent = false;
+    for (let off = 0; off < frame.length; off += 32 * KIB) {
+      socket.write(frame.subarray(off, off + 32 * KIB));
+      await new Promise((r) => setTimeout(r, 100));
+      if (!lateSent && Date.now() - start >= 2_000) {
+        // The honest IP now holds more than any attacker IP: these draws must evict.
+        for (const c of late) stall(c);
+        lateSent = true;
+      }
+    }
+    expect(lateSent).toBe(true);
+    await reader.next("update", { after, ms: 10_000 });
+    expect(writer.ws.readyState).toBe(WebSocket.OPEN);
+    const evicted = await Promise.all(attackers.map((c) => closedWithin(c, 1_000)));
+    expect(evicted.filter((c) => c.code === 1006).length).toBeGreaterThanOrEqual(late.length);
+  }, 60_000);
+});
+
 /** The server's resident set in bytes (`ps`; the listener's pid from `lsof`). */
 function rssBytes(server: TestServer): number {
   const pid = execFileSync("lsof", ["-t", "-sTCP:LISTEN", `-iTCP:${server.port}`]).toString().trim().split("\n")[0];

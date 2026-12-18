@@ -29,6 +29,16 @@ export const LARGE_LOCAL_SEND_BYTES = 256 * 1024;
  */
 export const MAX_COST_REFUSALS = 3;
 /**
+ * The 1013 close reasons that refuse THIS tab's frame as too costly (D-133):
+ * the plain refusal, and the refusal whose frame reset the document. Every
+ * other 1013 (slow down, another writer's reset, server busy, compacted...)
+ * is someone else's doing and never counts.
+ */
+const COST_REFUSAL_REASONS = new Set([
+  "Update too costly to apply; reconnect",
+  "Update too costly to apply; document reset",
+]);
+/**
  * A restore with no answer (`restored`, or a sync if refused) after this long
  * is given up: the socket is closed and reopened, and the restore re-done.
  */
@@ -872,9 +882,12 @@ export function setupCollaboration(
 
     ws.onclose = (event) => {
       deliveredSeq = confirmedSeq;
-      // A 1013 with a large local send unacknowledged is the server refusing
-      // it as too costly (D-120).
-      const costRefusal = event.code === 1013 && largeSentSeq > confirmedSeq;
+      // A 1013 refusing this tab's own frame as too costly, with a large
+      // local send unacknowledged (D-120, D-133).
+      const costRefusal =
+        event.code === 1013 &&
+        COST_REFUSAL_REASONS.has(event.reason) &&
+        largeSentSeq > confirmedSeq;
       largeSentSeq = 0;
       if (destroyed) return;
       clearRestoreTimer();

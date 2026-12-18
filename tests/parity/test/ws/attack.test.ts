@@ -8,7 +8,8 @@
 //   - "malformed": 1008 "Update could not be read" to the sender only (validation, §3.1);
 //   - "too big": 1009 from the 8 MiB message cap, before any parse (H5);
 //   - "refused": the estimate or a count refuses it before any apply, so the document is reset (D-051): 1013
-//     "Document reset; reconnect" to every socket;
+//     "Document reset; reconnect" to every other socket, and on Rust "Update too costly to apply; document reset"
+//     to the sender (D-133);
 //   - "killed": admitted, then killed by the apply deadline in the apply process (D-048), and reset the same way. Since
 //     the split-offset patch (D-091) no shape the default limits admit runs near 600 ms (the slowest, wideDelete(1.5M),
 //     applies in 109 ms on the M1, ws-limits.md), so no row expects it; the kill machinery is pinned in
@@ -73,6 +74,8 @@ const RESET = { code: 1013, reason: "Document reset; reconnect" };
 const MALFORMED = { code: 1008, reason: "Update could not be read" };
 const SLOW_DOWN = { code: 1013, reason: "Too many costly changes; slow down" };
 const TOO_COSTLY = { code: 1013, reason: "Update too costly to apply; reconnect" };
+/** D-133: the sender of the frame that reset the document gets its own reason on Rust; Node sends it RESET. */
+const SENDER_RESET = NODE ? RESET : { code: 1013, reason: "Update too costly to apply; document reset" };
 /** D-082.1: the default apply deadline. */
 const DEADLINE_MS = 600;
 /**
@@ -457,7 +460,7 @@ describe.skipIf(NODE)("attack shapes over v2 sockets, default limits (Rust only:
       expect(ms).toBeLessThan(ROW_BOUND_MS);
 
       if (outcome === "refused" || outcome === "killed") {
-        expect(done.closed).toEqual(RESET);
+        expect(done.closed).toEqual(SENDER_RESET);
         // Every socket of the document gets the reset; nothing of the attack was relayed (a multi-frame shape may have
         // had frames under the limits applied before the refused one).
         expect(await honest.closed).toEqual(RESET);
@@ -507,7 +510,7 @@ describe.skipIf(NODE)("attack shapes over v2 sockets, default limits (Rust only:
       if (!ok) break;
       accepted = i + 1;
     }
-    expect(await s.closed).toEqual(RESET);
+    expect(await s.closed).toEqual(SENDER_RESET);
     // The base and two 150k frames were applied (300,011 structs, past HARD); the third would add structs: refused.
     expect(accepted).toBe(3);
     const after = await peek(hw, projectId, cookie);
@@ -594,7 +597,7 @@ describe.skipIf(NODE)("attack shapes over v2 sockets, default limits (Rust only:
     const a1 = viaLink(linkA, "a1", FILE);
     await a1.next("sync", { ms: 30_000 });
     a1.sendRaw(updateFrame(base.updates[0], { seq: 1 }));
-    expect(await within(a1.closed, 30_000, "link A's first costly frame closes its sender")).toEqual(RESET);
+    expect(await within(a1.closed, 30_000, "link A's first costly frame closes its sender")).toEqual(SENDER_RESET);
     // The strike charged link A a full bucket (identity_capacity_ms, 6,000 ms); 3 s of refill (600 ms/s) lets its next
     // frame past the debt check. Its second costly frame, from another holder of the same link on another document, is
     // its second strike within 5 minutes: only that sender is closed, and the link's cooldown starts (D-074, D-086.1).
@@ -894,7 +897,7 @@ describe.skipIf(NODE)("the memory budget (§3.4): relief in order, RSS bounded (
       series.push(`${k}:${r.server.toFixed(0)}+${r.workers.toFixed(0)}`);
     }
     const peak = rssMiB(w.server.port);
-    expect(refused).toEqual(RESET);
+    expect(refused).toEqual(SENDER_RESET);
     expect(await c.c.closed).toEqual(RESET);
     // A was unloaded before anything was refused: C's growth was accepted at first.
     expect(accepted).toBeGreaterThan(0);

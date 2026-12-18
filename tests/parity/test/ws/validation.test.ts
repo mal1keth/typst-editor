@@ -23,6 +23,8 @@ import {
 const FILE = "main.typ";
 const RESET = "Document reset; reconnect";
 const TOO_COSTLY = "Update too costly to apply; reconnect";
+/** D-133: the sender of the frame that reset the document gets its own reason on Rust; Node sends it RESET. */
+const SENDER_RESET = TARGET === "rust" ? "Update too costly to apply; document reset" : RESET;
 const MALFORMED = "Update could not be read";
 const NON_TEXT = "Update changes something other than the file's text";
 const OTHER_TAB = "Update contains another tab's changes";
@@ -300,7 +302,7 @@ describe.skipIf(TARGET !== "rust")("cost refusals over a socket: D-051's reset, 
     const first = await pair(1);
     const t0 = Date.now();
     send(first.attacker, tooMany(7), 1);
-    expect(await first.attacker.closed).toEqual({ code: 1013, reason: RESET });
+    expect(await first.attacker.closed).toEqual({ code: 1013, reason: SENDER_RESET });
     expect(await first.watcher.closed).toEqual({ code: 1013, reason: RESET });
     expect(first.watcher.messages.filter((m) => m.type === "update")).toHaveLength(0);
 
@@ -325,7 +327,7 @@ describe.skipIf(TARGET !== "rust")("cost refusals over a socket: D-051's reset, 
     const third = open(w, projectId, "tab-a3-0123456789", otherCookie);
     await third.next("sync", { ms: 20_000 });
     send(third, tooMany(9), 1);
-    expect(await third.closed).toEqual({ code: 1013, reason: RESET });
+    expect(await third.closed).toEqual({ code: 1013, reason: SENDER_RESET });
     expect(await second.watcher.closed).toEqual({ code: 1013, reason: RESET });
     const peek = open(w, projectId, "tab-peek-0123456789", otherCookie);
     expect(docText(syncDoc(await peek.next("sync", { ms: 20_000 })))).toBe("Hello world");
@@ -342,7 +344,7 @@ describe.skipIf(TARGET !== "rust")("cost refusals over a socket: D-051's reset, 
     // The first strike resets the document.
     const first = await opened(w, projectId, "tab-a1-0123456789");
     send(first.c, tooMany(7), 1);
-    expect(await first.c.closed).toEqual({ code: 1013, reason: RESET });
+    expect(await first.c.closed).toEqual({ code: 1013, reason: SENDER_RESET });
 
     // Past the reset window, the same account's second strike closes only its sender.
     await sleep(600);
@@ -369,7 +371,7 @@ describe.skipIf(TARGET !== "rust")("cost refusals over a socket: D-051's reset, 
     const ranges: [number, number][] = Array.from({ length: 30 }, (_, i) => [2 * i, 1]);
     const frame = v1([], [{ client: 5, ranges }]);
     send(attacker.c, frame, 1, Y.encodeStateVector(syncDoc(attacker.sync)));
-    expect(await attacker.c.closed).toEqual({ code: 1013, reason: RESET });
+    expect(await attacker.c.closed).toEqual({ code: 1013, reason: SENDER_RESET });
     expect(await watcher.c.closed).toEqual({ code: 1013, reason: RESET });
     expect((await textNow(w, projectId)).text).toBe("Hello world");
   }, 60_000);
@@ -383,7 +385,7 @@ describe.skipIf(TARGET !== "rust")("cost refusals over a socket: D-051's reset, 
     // One burst: costly frames and valid ones that would delete a character.
     for (let i = 0; i < 3; i++) send(c, tooMany(7 + i), 2 * i + 1);
     for (let i = 0; i < 3; i++) send(c, valid, 2 * i + 2);
-    expect(await c.closed).toEqual({ code: 1013, reason: RESET });
+    expect(await c.closed).toEqual({ code: 1013, reason: SENDER_RESET });
     await sleep(300);
     expect(c.messages.filter((m) => m.type === "saved" && m.seq !== undefined)).toHaveLength(0);
     expect((await textNow(w, projectId)).text).toBe("Hello world");
@@ -400,7 +402,7 @@ describe.skipIf(TARGET !== "rust")("cost refusals over a socket: D-051's reset, 
     const attacker = await opened(w, projectId, "tab-a-0123456789");
     const t0 = Date.now();
     send(attacker.c, b.updates[0], 1);
-    expect(await attacker.c.closed).toEqual({ code: 1013, reason: RESET });
+    expect(await attacker.c.closed).toEqual({ code: 1013, reason: SENDER_RESET });
     expect(await seeder.closed).toEqual({ code: 1013, reason: RESET });
     console.log(`${label}: refused in ${Date.now() - t0} ms`);
     expect(seeder.count("update")).toBe(relayed);
@@ -454,7 +456,7 @@ describe.skipIf(TARGET !== "rust")("D-066: deleteSplits is refused by count abov
     const attacker = await opened(w, projectId, "tab-a-0123456789");
     const t0 = Date.now();
     send(attacker.c, b.updates[0], 1);
-    expect(await attacker.c.closed).toEqual({ code: 1013, reason: RESET });
+    expect(await attacker.c.closed).toEqual({ code: 1013, reason: SENDER_RESET });
     expect(await seeder.closed).toEqual({ code: 1013, reason: RESET });
     console.log(`deleteSplits(500k): refused by count in ${Date.now() - t0} ms`);
     expect(seeder.count("update")).toBe(relayed);

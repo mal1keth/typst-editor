@@ -45,7 +45,13 @@ class FakeWebSocket {
   }
 }
 
-const REASON = "Document reset; reconnect";
+// D-133: the two reasons W-1 counts (the server refused THIS tab's frame).
+const TOO_COSTLY = "Update too costly to apply; reconnect";
+const TOO_COSTLY_RESET = "Update too costly to apply; document reset";
+// 1013 closes that are not about this tab's frame: never counted.
+const SLOW_DOWN = "Too many costly changes; slow down";
+const DOC_RESET = "Document reset; reconnect";
+const REASON = TOO_COSTLY;
 const lastWs = () => FakeWebSocket.instances[FakeWebSocket.instances.length - 1];
 const updateFrames = (ws: FakeWebSocket) =>
   ws.sent.map((s) => JSON.parse(s)).filter((m) => m.type === "update");
@@ -61,10 +67,12 @@ function serverSync(ws: FakeWebSocket, lineage = "L1") {
   });
 }
 
-function start() {
+// A file of its own per test: a released state with unsaved changes keeps
+// draining and would be reused by the next setup of the same file.
+function start(file = "main.typ") {
   const onTooLargeToMerge = vi.fn();
   const state = setupCollaboration(
-    "p1", "main.typ", "", () => {}, () => {}, undefined, undefined, undefined,
+    "p1", file, "", () => {}, () => {}, undefined, undefined, undefined,
     undefined, undefined, onTooLargeToMerge,
   );
   return { state, onTooLargeToMerge };
@@ -131,7 +139,7 @@ describe("cost refusals (D-120)", () => {
     vi.advanceTimersByTime(100);
     expect(collaborationSaves(state)).toBe(true);
     for (let i = 0; i < MAX_COST_REFUSALS; i++) {
-      ws.serverClose(1013, REASON);
+      ws.serverClose(1013, TOO_COSTLY_RESET);
       if (i < MAX_COST_REFUSALS - 1) {
         vi.advanceTimersByTime(40_000);
         ws = connectAndSync();
@@ -177,5 +185,51 @@ describe("cost refusals (D-120)", () => {
     const n = FakeWebSocket.instances.length;
     vi.advanceTimersByTime(40_000);
     expect(FakeWebSocket.instances.length).toBe(n + 1);
+  });
+
+  /** MAX_COST_REFUSALS 1013 closes with `reason`, each with a large send unacknowledged. */
+  function refuseLargeSend(reason: string, file: string) {
+    const { state, onTooLargeToMerge } = start(file);
+    states.push(state);
+    let ws = connectAndSync(false);
+    bigEdit(state);
+    vi.advanceTimersByTime(100);
+    for (let i = 0; i < MAX_COST_REFUSALS; i++) {
+      expect(updateFrames(ws).length).toBe(1);
+      ws.serverClose(1013, reason);
+      if (i < MAX_COST_REFUSALS - 1) {
+        vi.advanceTimersByTime(40_000);
+        ws = connectAndSync();
+      }
+    }
+    return onTooLargeToMerge;
+  }
+
+  function expectStillReconnecting() {
+    const n = FakeWebSocket.instances.length;
+    vi.advanceTimersByTime(40_000);
+    expect(FakeWebSocket.instances.length).toBe(n + 1);
+  }
+
+  // D-133: someone else's slow-down or reset is not a refusal of this tab's frame.
+  it("does not count 1013 slow-down closes with a large unacknowledged send", () => {
+    const onTooLargeToMerge = refuseLargeSend(SLOW_DOWN, "slow-down.typ");
+    expect(onTooLargeToMerge).not.toHaveBeenCalled();
+    expectStillReconnecting();
+  });
+
+  it("does not count plain document-reset closes with a large unacknowledged send", () => {
+    const onTooLargeToMerge = refuseLargeSend(DOC_RESET, "doc-reset.typ");
+    expect(onTooLargeToMerge).not.toHaveBeenCalled();
+    expectStillReconnecting();
+  });
+
+  it("counts the sender's reset reason: stops after the third", () => {
+    const onTooLargeToMerge = refuseLargeSend(TOO_COSTLY_RESET, "sender-reset.typ");
+    expect(onTooLargeToMerge).toHaveBeenCalledTimes(1);
+    expect(onTooLargeToMerge).toHaveBeenCalledWith("x".repeat(LARGE_LOCAL_SEND_BYTES));
+    const n = FakeWebSocket.instances.length;
+    vi.advanceTimersByTime(120_000);
+    expect(FakeWebSocket.instances.length).toBe(n);
   });
 });

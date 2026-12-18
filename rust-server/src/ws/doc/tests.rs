@@ -431,7 +431,8 @@ async fn a_reset_gives_every_socket_a_new_lineage() {
     }
     send(&tx, &a, frame(&whole(&da), Some(2), None, None));
     let reset = Err((1013, proto::DOC_RESET.to_owned()));
-    assert_eq!(a.next_of("never").await, reset);
+    // D-133: the sender of the resetting frame gets its own reason.
+    assert_eq!(a.next_of("never").await, Err((1013, proto::TOO_COSTLY_RESET.to_owned())));
     assert_eq!(b.next_of("never").await, reset);
     until(|| tx.is_closed()).await;
     assert_eq!(disk(&w).as_deref(), Some("Hello world"));

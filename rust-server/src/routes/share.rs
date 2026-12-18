@@ -197,6 +197,49 @@ fn validate_create(input: &Value) -> Result<NewShare, String> {
     Ok(NewShare { permission, expires_at, max_uses })
 }
 
+struct MintRow {
+    id: String,
+    project_id: String,
+    token: String,
+    permission: String,
+    created_by: String,
+    expires_at: Option<String>,
+    max_uses: Option<i64>,
+}
+
+const ACTIVE_COUNT_SQL: &str = "SELECT count(*) FROM share_links WHERE created_by = ?1 AND is_active = 1 \
+     AND (expires_at IS NULL OR expires_at = '' OR expires_at > ?2)";
+
+/// Count the owner's active links, apply the mint rate limit and insert the row: one call.
+async fn mint_link(
+    db: &crate::db::Db,
+    max_active: i64,
+    now_iso: String,
+    row: MintRow,
+    limit: impl FnOnce() -> Result<(), AppError> + Send + 'static,
+) -> Result<(), AppError> {
+    db.call(move |c| {
+        // D-135: the count and the insert are one transaction, so racing mints cannot pass the cap.
+        let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let active: i64 = tx.query_row(ACTIVE_COUNT_SQL, params![row.created_by, now_iso], |r| r.get(0))?;
+        if active >= max_active {
+            return Err(AppError::json(
+                StatusCode::TOO_MANY_REQUESTS,
+                "Too many active share links. Revoke some first.",
+            ));
+        }
+        limit()?;
+        tx.execute(
+            "INSERT INTO share_links (id, project_id, token, permission, created_by, expires_at, max_uses) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![row.id, row.project_id, row.token, row.permission, row.created_by, row.expires_at, row.max_uses],
+        )?;
+        tx.commit()?;
+        Ok(())
+    })
+    .await
+}
+
 async fn create_share(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -219,51 +262,26 @@ async fn create_share(
         Err(m) => return Err(AppError::json(StatusCode::BAD_REQUEST, format!("Invalid share link: {m}"))),
     };
 
-    let (owner, now_iso) = (s.user_id.clone(), iso_from_millis(now_millis()));
-    let active: i64 = state
-        .db
-        .call(move |c| {
-            Ok(c.query_row(
-                "SELECT count(*) FROM share_links WHERE created_by = ?1 AND is_active = 1 \
-                 AND (expires_at IS NULL OR expires_at = '' OR expires_at > ?2)",
-                params![owner, now_iso],
-                |r| r.get(0),
-            )?)
-        })
-        .await?;
-    if active >= i64::from(state.config.share_link_max_active) {
-        return Err(AppError::json(
-            StatusCode::TOO_MANY_REQUESTS,
-            "Too many active share links. Revoke some first.",
-        ));
-    }
-    share_mint_limit(&state, &s.user_id)?;
-
+    let now_iso = iso_from_millis(now_millis());
     let mut bytes = [0u8; 32];
     rand::rng().fill_bytes(&mut bytes);
     let token = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes);
     let id = nanoid::nanoid!();
 
-    let (i, p, t, perm, u, e, m) = (
-        id.clone(),
-        project_id.clone(),
-        token.clone(),
-        body.permission.clone(),
-        s.user_id.clone(),
-        body.expires_at.clone(),
-        body.max_uses,
-    );
-    state
-        .db
-        .call(move |c| {
-            c.execute(
-                "INSERT INTO share_links (id, project_id, token, permission, created_by, expires_at, max_uses) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                params![i, p, t, perm, u, e, m],
-            )?;
-            Ok(())
-        })
-        .await?;
+    let row = MintRow {
+        id: id.clone(),
+        project_id: project_id.clone(),
+        token: token.clone(),
+        permission: body.permission.clone(),
+        created_by: s.user_id.clone(),
+        expires_at: body.expires_at.clone(),
+        max_uses: body.max_uses,
+    };
+    let (st, uid) = (state.clone(), s.user_id.clone());
+    mint_link(&state.db, i64::from(state.config.share_link_max_active), now_iso, row, move || {
+        share_mint_limit(&st, &uid)
+    })
+    .await?;
 
     let mut out = Map::new();
     out.insert("id".into(), json!(id));
@@ -434,6 +452,54 @@ mod tests {
             })
             .await
             .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn r11_h_concurrent_mints_never_exceed_the_active_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        seed(&state, 0, 0).await;
+        state
+            .db
+            .call(|c| {
+                c.execute("DELETE FROM share_links", [])?;
+                for i in 0..99 {
+                    c.execute(
+                        "INSERT INTO share_links (id, project_id, token, permission, created_by) \
+                         VALUES (?1, 'p1', ?1, 'write', 'owner')",
+                        [format!("pre{i}")],
+                    )?;
+                }
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let mut tasks = Vec::new();
+        for i in 0..10 {
+            let st = state.clone();
+            tasks.push(tokio::spawn(async move {
+                let row = MintRow {
+                    id: format!("new{i}"),
+                    project_id: "p1".into(),
+                    token: format!("tok-new{i}"),
+                    permission: "write".into(),
+                    created_by: "owner".into(),
+                    expires_at: None,
+                    max_uses: None,
+                };
+                mint_link(&st.db, 100, "2000-01-01T00:00:00.000Z".into(), row, || Ok(())).await.is_ok()
+            }));
+        }
+        let mut ok = 0;
+        for t in tasks {
+            ok += usize::from(t.await.unwrap());
+        }
+        let active: i64 = state
+            .db
+            .call(|c| Ok(c.query_row("SELECT count(*) FROM share_links WHERE is_active = 1", [], |r| r.get(0))?))
+            .await
+            .unwrap();
+        assert_eq!((ok, active), (1, 100));
     }
 
     #[tokio::test]

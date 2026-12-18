@@ -75,7 +75,8 @@ async fn rf2_shutdown_during_reset_writes_recovery() {
     tokio::time::sleep(Duration::from_millis(300)).await;
     w.st.shutdown.trigger();
     assert!(shutdown_within(&tx, Duration::from_secs(3)).await, "Shutdown not answered in 3 s");
-    assert_eq!(a.next_of("never").await, Err((1013, proto::DOC_RESET.to_owned())));
+    // D-133: the sender of the resetting (HARD-refused) frame gets its own reason.
+    assert_eq!(a.next_of("never").await, Err((1013, proto::TOO_COSTLY_RESET.to_owned())));
     let files = typ_files(&w, "p");
     assert_eq!(files.len(), 1, "{files:?}");
     assert_eq!(files[0].1, "Hello");

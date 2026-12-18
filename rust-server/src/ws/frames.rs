@@ -484,6 +484,10 @@ impl Actor {
             self.env.project_id
         );
         if strike != Some(BudgetRefusal::Stop) && self.env.registry.claim_reset(&self.key) {
+            // D-133: the sender's own frame caused the reset, so it gets its own reason (the web
+            // client counts it as a refusal of its frame). `close` marks it closed, so the reset's
+            // close_all (DOC_RESET to every other socket) skips it.
+            self.close(i, CLOSE_TRY_AGAIN, proto::TOO_COSTLY_RESET);
             self.begin_unload(Ending::Reset);
         } else {
             self.close(i, CLOSE_TRY_AGAIN, proto::TOO_COSTLY);

@@ -165,6 +165,8 @@ pub struct Limits {
     pub stall_window: Duration,
     pub partial_max_lifetime: Duration,
     pub partial_evict_age: Duration,
+    /// D-134.1 `YJS_PARTIAL_PROGRESS_FLOOR_BYTES_PER_S`.
+    pub partial_progress_floor: u64,
     pub max_sockets_per_ip: usize,
     pub max_sockets_per_identity: usize,
     pub max_sockets_per_project: usize,
@@ -181,6 +183,8 @@ pub struct Limits {
     pub presence_flush_every: Duration,
     pub inflight_ledger_weight: u64,
     pub history_queue_max: usize,
+    /// `YJS_HISTORY_QUEUE_MAX_BYTES` (D-135).
+    pub history_queue_max_bytes: usize,
 
     /// What a v2 update frame charges the session and identity budgets (`YJS_V2_CHARGE`, D-068.3).
     pub v2_charge: V2Charge,
@@ -277,6 +281,7 @@ impl Limits {
                 "stall_window" => self.stall_window = ms,
                 "partial_max_lifetime" => self.partial_max_lifetime = ms,
                 "partial_evict_age" => self.partial_evict_age = ms,
+                "partial_progress_floor" => self.partial_progress_floor = n,
                 "max_sockets_per_ip" => set(&mut self.max_sockets_per_ip, usize::try_from(n)),
                 "max_sockets_per_identity" => set(&mut self.max_sockets_per_identity, usize::try_from(n)),
                 "max_sockets_per_project" => set(&mut self.max_sockets_per_project, usize::try_from(n)),
@@ -293,6 +298,7 @@ impl Limits {
                 "presence_flush_every" => self.presence_flush_every = ms,
                 "inflight_ledger_weight" => self.inflight_ledger_weight = n,
                 "history_queue_max" => set(&mut self.history_queue_max, usize::try_from(n)),
+                "history_queue_max_bytes" => set(&mut self.history_queue_max_bytes, usize::try_from(n)),
                 _ => {}
             }
         }
@@ -390,6 +396,7 @@ impl Limits {
             stall_window: config.yjs_stall_ms,
             partial_max_lifetime: config.yjs_partial_max_ms,
             partial_evict_age: config.yjs_partial_evict_age_ms,
+            partial_progress_floor: config.yjs_partial_progress_floor_bytes_per_s,
             max_sockets_per_ip: config.yjs_max_sockets_per_ip,
             max_sockets_per_identity: config.yjs_max_sockets_per_identity,
             max_sockets_per_project: config.yjs_max_sockets_per_project,
@@ -406,6 +413,7 @@ impl Limits {
             presence_flush_every: config.yjs_presence_flush_ms,
             inflight_ledger_weight: config.yjs_inflight_ledger_weight,
             history_queue_max: config.yjs_history_queue_max,
+            history_queue_max_bytes: config.yjs_history_queue_max_bytes,
 
             v2_charge: config.yjs_v2_charge,
         }

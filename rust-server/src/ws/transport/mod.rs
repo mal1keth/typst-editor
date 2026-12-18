@@ -218,7 +218,8 @@ pub(crate) async fn upgrade(State(state): State<AppState>, OriginalUri(uri): Ori
     // SWARM-PATCH(R4-T2): Shared::new() has no ledger; D-101's steps are charged to the process's.
     shared.partial.attach_ledger(collab.ledger());
     shared.caps.attach_ledger(collab.ledger());
-    let gate = shared.partial.gate(&ip);
+    // D-134.2: the partial budget keys IPv6 by its /56 (everything else keeps the /64).
+    let gate = shared.partial.gate(&partial::partial_ip_key(&ip));
     tokio::spawn(async move {
         let Ok(upgraded) = on_upgrade.await else { return };
         let counters = IoCounters::new();

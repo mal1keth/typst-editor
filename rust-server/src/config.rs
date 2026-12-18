@@ -117,6 +117,8 @@ pub struct Config {
     pub yjs_partial_max_ms: Duration,
     /// `YJS_PARTIAL_EVICT_AGE_MS` (D-121.2b); default 2000.
     pub yjs_partial_evict_age_ms: Duration,
+    /// `YJS_PARTIAL_PROGRESS_FLOOR_BYTES_PER_S` (D-134.1); default 32 * 1024.
+    pub yjs_partial_progress_floor_bytes_per_s: u64,
     /// `YJS_MAX_SOCKETS_PER_IP` (D-104); default 256.
     pub yjs_max_sockets_per_ip: usize,
     /// `YJS_MAX_SOCKETS_PER_IDENTITY` (D-104); default 64.
@@ -149,6 +151,8 @@ pub struct Config {
     pub yjs_inflight_ledger_weight: u64,
     /// `YJS_HISTORY_QUEUE_MAX` (D-108.2); default 64.
     pub yjs_history_queue_max: usize,
+    /// `YJS_HISTORY_QUEUE_MAX_BYTES` (D-135); default 64 MiB.
+    pub yjs_history_queue_max_bytes: usize,
     /// `YJS_TRIM_RELEASE_BYTES` (D-123); default 64 * 1024 * 1024.
     pub yjs_trim_release_bytes: u64,
     /// `SHARE_LINK_MINT_PER_HOUR` (D-107); default 60.
@@ -221,7 +225,7 @@ pub fn parse_port_strict(raw: &str) -> Result<u16, ConfigError> {
 }
 
 /// Every variable `from_lookup` reads.
-const ENV_NAMES: [&str; 70] = [
+const ENV_NAMES: [&str; 72] = [
     "PORT", "NODE_ENV", "JWT_SECRET", "DATA_DIR", "BASE_URL", "CORS_ORIGIN", "GITHUB_CLIENT_ID",
     "GITHUB_CLIENT_SECRET", "GITHUB_OAUTH_URL", "GITHUB_API_URL", "WEB_DIST", "TEMPLATES_DIR",
     "TYPST_FONT_DIR", "TEMPLATE_OWNER_GITHUB_LOGIN", "TYPST_BIN", "GUEST_CLEANUP_FIRST_RUN_MS",
@@ -244,6 +248,7 @@ const ENV_NAMES: [&str; 70] = [
     "YJS_STALL_MS",
     "YJS_PARTIAL_MAX_MS",
     "YJS_PARTIAL_EVICT_AGE_MS",
+    "YJS_PARTIAL_PROGRESS_FLOOR_BYTES_PER_S",
     "YJS_MAX_SOCKETS_PER_IP",
     "YJS_MAX_SOCKETS_PER_IDENTITY",
     "YJS_MAX_SOCKETS_PER_PROJECT",
@@ -260,6 +265,7 @@ const ENV_NAMES: [&str; 70] = [
     "YJS_PRESENCE_FLUSH_MS",
     "YJS_INFLIGHT_LEDGER_WEIGHT",
     "YJS_HISTORY_QUEUE_MAX",
+    "YJS_HISTORY_QUEUE_MAX_BYTES",
     "YJS_TRIM_RELEASE_BYTES",
     "SHARE_LINK_MINT_PER_HOUR",
     "SHARE_LINK_MINT_PER_DAY",
@@ -430,6 +436,7 @@ impl Config {
             yjs_stall_ms: Duration::from_millis(int_pos("YJS_STALL_MS", 30_000)),
             yjs_partial_max_ms: Duration::from_millis(int_pos("YJS_PARTIAL_MAX_MS", 120_000)),
             yjs_partial_evict_age_ms: Duration::from_millis(int_pos("YJS_PARTIAL_EVICT_AGE_MS", 2_000)),
+            yjs_partial_progress_floor_bytes_per_s: int_pos("YJS_PARTIAL_PROGRESS_FLOOR_BYTES_PER_S", 32 * 1024),
             yjs_max_sockets_per_ip: int_usize("YJS_MAX_SOCKETS_PER_IP", 256),
             yjs_max_sockets_per_identity: int_usize("YJS_MAX_SOCKETS_PER_IDENTITY", 64),
             yjs_max_sockets_per_project: int_usize("YJS_MAX_SOCKETS_PER_PROJECT", 1_000),
@@ -446,6 +453,7 @@ impl Config {
             yjs_presence_flush_ms: Duration::from_millis(int_pos("YJS_PRESENCE_FLUSH_MS", 250)),
             yjs_inflight_ledger_weight: int_pos("YJS_INFLIGHT_LEDGER_WEIGHT", 8),
             yjs_history_queue_max: int_usize("YJS_HISTORY_QUEUE_MAX", 64),
+            yjs_history_queue_max_bytes: int_usize("YJS_HISTORY_QUEUE_MAX_BYTES", 64 * 1024 * 1024),
             yjs_trim_release_bytes: int_pos("YJS_TRIM_RELEASE_BYTES", 64 * 1024 * 1024),
             share_link_mint_per_hour: int_pos("SHARE_LINK_MINT_PER_HOUR", 60).min(u64::from(u32::MAX)) as u32,
             share_link_mint_per_day: int_pos("SHARE_LINK_MINT_PER_DAY", 500).min(u64::from(u32::MAX)) as u32,
@@ -682,6 +690,7 @@ mod tests {
             ("YJS_STALL_MS", 30_000, Box::new(|c: &Config| c.yjs_stall_ms.as_millis() as u64)),
             ("YJS_PARTIAL_MAX_MS", 120_000, Box::new(|c: &Config| c.yjs_partial_max_ms.as_millis() as u64)),
             ("YJS_PARTIAL_EVICT_AGE_MS", 2_000, Box::new(|c: &Config| c.yjs_partial_evict_age_ms.as_millis() as u64)),
+            ("YJS_PARTIAL_PROGRESS_FLOOR_BYTES_PER_S", 32 * 1024, Box::new(|c: &Config| c.yjs_partial_progress_floor_bytes_per_s)),
             ("YJS_MAX_SOCKETS_PER_IP", 256, Box::new(|c: &Config| c.yjs_max_sockets_per_ip as u64)),
             ("YJS_MAX_SOCKETS_PER_IDENTITY", 64, Box::new(|c: &Config| c.yjs_max_sockets_per_identity as u64)),
             ("YJS_MAX_SOCKETS_PER_PROJECT", 1_000, Box::new(|c: &Config| c.yjs_max_sockets_per_project as u64)),
@@ -698,12 +707,13 @@ mod tests {
             ("YJS_PRESENCE_FLUSH_MS", 250, Box::new(|c: &Config| c.yjs_presence_flush_ms.as_millis() as u64)),
             ("YJS_INFLIGHT_LEDGER_WEIGHT", 8, Box::new(|c: &Config| c.yjs_inflight_ledger_weight)),
             ("YJS_HISTORY_QUEUE_MAX", 64, Box::new(|c: &Config| c.yjs_history_queue_max as u64)),
+            ("YJS_HISTORY_QUEUE_MAX_BYTES", 64 * 1024 * 1024, Box::new(|c: &Config| c.yjs_history_queue_max_bytes as u64)),
             ("YJS_TRIM_RELEASE_BYTES", 64 * 1024 * 1024, Box::new(|c: &Config| c.yjs_trim_release_bytes)),
             ("SHARE_LINK_MINT_PER_HOUR", 60, Box::new(|c: &Config| u64::from(c.share_link_mint_per_hour))),
             ("SHARE_LINK_MINT_PER_DAY", 500, Box::new(|c: &Config| u64::from(c.share_link_mint_per_day))),
             ("SHARE_LINK_MAX_ACTIVE", 100, Box::new(|c: &Config| u64::from(c.share_link_max_active))),
         ];
-        assert_eq!(rows.len(), 31);
+        assert_eq!(rows.len(), 33);
         let base = cfg(&[]).unwrap();
         for (name, default, get) in &rows {
             assert_eq!(get(&base), *default, "{name} default");

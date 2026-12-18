@@ -42,7 +42,8 @@ async fn rf2_links_identity_cooldown_is_per_link() {
     same.next_of("sync").await.unwrap();
     send(&tx1, &atk, frame(&siblings(server_client(&s), 9001, 1001), Some(1), None, None));
     let reset = Err((1013, proto::DOC_RESET.to_owned()));
-    assert_eq!(atk.next_of("never").await, reset);
+    // D-133: the sender of the resetting frame gets its own reason.
+    assert_eq!(atk.next_of("never").await, Err((1013, proto::TOO_COSTLY_RESET.to_owned())));
     assert_eq!(same.next_of("never").await, reset);
     until(|| tx1.is_closed()).await;
     assert!(!budgets.in_cooldown("links:owner:lA"));

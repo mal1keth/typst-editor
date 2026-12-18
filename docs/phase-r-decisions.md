@@ -522,3 +522,763 @@ shared dependency cache stays valid (leaf F-R08). (3) At most three Rust builds 
 Why: per-worktree targets (D-042) grew to ~3 GB of the crate's own debug artifacts each and filled the
 Mac's disk (2026-12-17), stopping every session's tools.
 Applies to: every Rust leaf and merge
+
+## D-045: An oversized declared body is drained (bounded) before the 413
+Context: the "rejects an oversized body before authentication" test failed once in CI against Rust (EPIPE, no
+response after 5 s). Rust answered 413 without reading the body; hyper then closed the connection with unread bytes
+in the receive buffer, and that close sends a TCP RST that can destroy the 413 before the client reads it. Node's
+http server discards an unread body after responding, so its clients always read the 413.
+Decision: fix the server, not the test. When the declared Content-Length is over the cap:
+- with `Expect: 100-continue`, answer 413 at once without polling the body (hyper never sends 100, so the client
+  never sends the body);
+- otherwise read and discard the body until it ends, the declared length is consumed, 64 MiB has been read, or 10 s
+  have passed, then answer the same 413. A client that exceeds the bound gets the 413 and a close.
+The chunked over-cap path (no Content-Length) is unchanged.
+
+## D-046: The Rust WebSocket port bounds the bytes an update will move, before applying it
+Context: yrs's cost on split-heavy frames is driven by bytes moved, not ranges: (a) the string term, the sum over cuts
+of the bytes a split copies (unpatched yrs 0.28.2: the containing block's bytes right of the cut; with the D-047
+patch: min(left, right)); (b) the list term, 24 B times the blocks after each insertion index in that client's block
+list. Measured k is about 28-80 ps/byte (80 is the worst fit). Ranges alone mispredict by orders of magnitude.
+Decision (for the port):
+1. Before applying a frame, estimate `bytes_moved = string_term + list_term` without mutating the doc: decode the
+   delete set and struct headers, locate each cut by binary search on the current doc, count structs the same frame
+   creates per client first, and multiply UTF-16 clocks by up to 3 for bytes.
+2. Threshold: predicted CPU, `bytes_moved x 80 ps`, must fit the per-frame budget of the cost limits, i.e.
+   `bytes_moved <= budget_ms x 1.25e7`. An over-bound frame is refused like an over-cost frame. Every threshold is
+   re-measured against yrs, not copied.
+3. The bound is a first line, not a substitute for the killable worker: apply still runs in a separate process with a
+   deadline, because an estimator can be wrong in ways an attacker finds first.
+4. A parity-style test feeds every attack shape of `measure-apply-cost.ts` and asserts each is applied within budget
+   or refused, never applied over budget.
+
+## D-047: Carry a yrs patch as a vendored crate under `[patch.crates-io]`
+Decision: vendor yrs 0.28.2 exactly as published (= y-crdt commit 1c77e8b) into `rust-server/vendor/yrs/`, committed
+pristine first, then the patch as its own commit, wired with `[patch.crates-io] yrs = { path = "vendor/yrs" }`. The
+dependency line stays `yrs = "0.28.2"`. The patch (SplittableString gets a live-start offset; a split copies the
+smaller side) is also kept as `rust-server/vendor/yrs-split-smaller-side.patch` for upstreaming. yrs's own tests must
+pass with the patch (same pass set as pristine). When upstream ships the fix, drop the vendor dir and the patch entry.
+Nothing is published without the owner's go-ahead.
+
+## D-048 to D-057: WebSocket port (wave B)
+The plan is `rust-server/docs/ws-port-plan.md`; each proposed decision in its section 6 is accepted as recommended.
+- D-048: the authoritative document lives in the server's actor thread. A killable worker process
+  (`--collab-worker`) holds a lockstep mirror and must apply each frame within the deadline before main does. A kill
+  reloads the mirror lazily from main, with no journal.
+- D-049: each v2 frame is reduced to what the server lacks before validation, cost and apply.
+- D-050: client-id ownership is enforced in v2 now: keyed by the raw sid, 8 claims per session, the oldest evicted.
+- D-051: the v2 refusal table: reset to a new lineage at most once per 10 s per document key, otherwise 1013 for the
+  sender.
+- D-052: cost terms are counts, bytes moved (D-046.1) and covered blocks; the apply deadline bounds YATA scans and
+  merges. This amends D-046.2: the whole earlier estimator is not ported.
+- D-053: D-047's vendored yrs patch is extended with read-only `yrs::inspect` and `clear_pending`, as a separate
+  patch file `rust-server/vendor/yrs-inspect.patch`. NOTICE.md lists both patches.
+- D-054: live text is the document's text while it is dirty, otherwise the disk copy. files-all, download and copy
+  flush first. Delete drops the document. PUT, POST and pull keep Node's rule that the document wins.
+- D-055: test hooks `YJS_RESTORE_WINDOW_MS` and `YJS_SYNC_BUFFER_BYTES` in both servers (amends D-004). They are test
+  seams, not features, so the Node freeze allows them.
+- D-056: the unpinned differences listed in the plan are accepted.
+- D-057: bounding the history diff's CPU is a separate fix leaf after wave B. D-028 stays for middles up to 256 KiB.
+
+## D-058: Answers to the WebSocket plan's open questions
+1. v2 now. v3 is not on main, so the port speaks today's v2. A later protocol is a separate decision by the owner.
+   D-039 ("wait for v3") is superseded, and the cut-over doc is updated.
+2. Live text ships now in Rust, as an intentional difference. Node is frozen.
+3. HTTP writes to a live document keep "the document wins" (Node's rule). Routing them through the document could
+   erase another tab's unsaved edits.
+4. Sizing defaults: `YJS_APPLY_WORKERS` 0 = auto (min(2, cores - 1), at least 1) and `YJS_MEMORY_BUDGET_MB` 1024.
+   Both are configurable; the cut-over doc sets them for the VPS.
+5. Delete-drops-doc stays Rust-only, because Node is frozen. Its test runs against Rust only and is listed as an
+   intentional difference.
+6. Cut-over rule: two running servers never serve one volume's live documents. Step 2 runs Rust on a copy of the
+   volume. At the switch, Node stops (and flushes) before Rust starts on the real volume.
+
+## D-059: The WebSocket port is a translation, not a new design
+Owner's direction: each wave-B leaf ports existing code function by function, and names its source by file and
+function.
+- Protocol and persistence come from the Node server on main (`apps/server/src/ws/yjs-server.ts`, `yjs-route.ts`,
+  `authorize.ts` and what they call): handshake, lineage, based restores, save acks, 1013/1008 limits, persistence and
+  debounce timings, close codes.
+- Protections come from the Phase C code on the local branch `perf/phase-c` @ 5508129 (`validate*`, `apply-cost.ts`,
+  `apply-budget.ts`, `authorize.ts` minter identity, log redaction, history-diff bounds), not only from its handover
+  doc. `delete-drops-doc` comes from `fix/delete-drops-doc` @ 70f304b.
+- Their tests are translated too, into Rust unit or parity tests (`ws-cost`, `ws-budget`, `ws-reconnect`,
+  `apply-cost` and the rest), since they encode edge cases the attack passes already found.
+- Redesigned, and only these: mechanisms that exist only in Node (worker_threads mirrors become D-048's process
+  mirror; the integrate guard on Yjs internals; the main-thread re-apply) and cost numbers that depend on Yjs
+  internals, which are recalibrated for yrs.
+Where Rust's structure forces a difference, the observable behaviour stays identical and the leaf says so. This refines
+D-052: Phase C's estimator terms are translated wherever yrs exposes the inputs (through D-053's `inspect`, extended if
+needed). A term is dropped only when it measures a Yjs internal yrs doesn't have.
+
+## D-060: The translation map is accepted
+- Contract amendments C1-C8 are accepted. Leaf WS-01b applies them to the merged WS-01 stubs before WS-03 and WS-04
+  start. C1 extends the yrs inspect patch (gc, origin, right_origin, right, root_start). C8 adds the Rust-only
+  `YJS_TEST_LIMITS` hook, replacing Phase C's in-process seams; parity tests that set it run against Rust only.
+- Corrections K1-K8 are accepted. K1 amends D-052 again: yrs runs the same YATA loop and cleanup merges as Yjs, so
+  Phase C's integration-steps and merge-moves terms are translated; only the merge-back term drops. K2:
+  `kills_to_cooldown` is 2. K3: budget numbers are copied from Phase C, not re-derived. K4: new leaf WS-15 ports Phase
+  C's attack and honest builders into crdt-bench. K5: WS-12 also owns the log redaction. K7: the history-diff leaf
+  includes jsdiff's 100 ms timeout. K8: the scan reports in Phase C's order.
+- The v2 refusals stay as D-051 says. Phase C's sender-only close for over-count frames depends on v3's 4003 handling
+  and is not translated. No forced reset after a kill: with the lockstep mirror, main never applies a killed frame.
+- WS-07 translates Phase C's five random-typing seed tests into parity reconnect tests. If a seed fails on Node v2,
+  the leaf reports blocked.
+
+## D-061: WS-08 is split into three leaves around `types.rs`
+- WS-08a, the socket layer: `ws/{route,authorize,presence,mod}.rs`. Upgrade, auth, presence and the `Collab` API.
+  Unit-tested against a fake actor that receives `DocCmd`.
+- WS-08b, the document actor: `ws/{doc,frames}.rs`. Lifecycle, the writer-frame path, restores and lineage, save acks
+  and persistence calls. Unit-tested by driving `DocCmd` directly.
+- WS-08c, integration: mounts `/ws/yjs/...` in the router (ending D-009's 404 for that path only), wires 08a to 08b,
+  and makes the WS parity suite and `shutdown.test.ts` pass against Rust.
+`types.rs` (`Out`, `ConnInit`, `DocCmd`, `WsUser`) is the binding seam. Neither 08a nor 08b changes it.
+
+## D-062: WS-04's pool choices, where the plan was silent
+1. A job deadline that expires before the phase (Busy) kills the process, accounted like Phase C's single timeout: the
+   other mirrors are Missing and charged to the job's identity, and the killer's document is quarantined.
+2. A worker that dies or breaks the protocol counts as killed.
+3. Shutdown is final: apply returns Busy, load returns Failed, nothing respawns.
+4. A LOAD that won't decode maps to Failed; an APPLY for a document the worker doesn't hold maps to Missing.
+5. Only an APPLIED report over `large_structs` from a small slot moves the mirror to LARGE; on load, the load hint
+   decides.
+6. The idle-drop sweeper is a lazy tokio task. Dropping mirrors under memory pressure is the actor's job.
+7. A small slot is chosen by fewest mirrors, instead of Phase C's lineage hash.
+Note for the actor: count structs on main after the transaction commits, because yrs merges on commit.
+
+## D-063: History diffs follow jsdiff up to 256 KiB; Phase C's single hunk applies above
+Phase C's `filePatch` (trim the common prefix and suffix, then run jsdiff on the middle plus 3 context lines) is not
+createPatch-identical on inputs with repeated lines: 2 of 151 vectors differ. Node on main runs plain jsdiff.
+Decision:
+- a middle (after trimming) over 256 KiB, counted in UTF-16 code units, gets Phase C's single whole-middle hunk;
+- otherwise run the full jsdiff algorithm on the whole file, byte-identical to createPatch (D-028), with jsdiff's
+  100 ms timeout translated as a CPU bound.
+A timed-out diff, possible only on pathological inputs, may differ from Node, which has no timeout. That is an
+unpinned intentional difference. Phase C's small-middle trim is not translated.
+
+## D-064: With the patched yrs, deleteSplits is cheap (corrected by D-066)
+The earlier brief said `deleteSplits(500k)` must exceed its limit through the string term. That was wrong: with
+D-047's patch, ascending cuts copy only the 1-char left side, so the patched string term gives bytes_moved of about
+1,000,000 for 500k ranges, linear and about 3,000x under `max_bytes_moved`, matching the measured 278 ms. Required
+tests: `deleteSplits` stays under every cost limit with bytes_moved within a small constant of the cut count;
+`inFrameDeleteSplits(50k)` stays over the limit through the list term (later superseded by D-082.2); an honest typing
+frame is far under every limit. The unpatched formula is not used. D-066 corrects the acceptance claim for 500k.
+
+## D-065: Line endings are translated into Rust only (wave C)
+The Node reference is `fix/n9-line-endings` @ d9c8aed. It is not on main and Node is frozen, so this is Rust-only
+behaviour. The parity file (10 tests, from `n9/parity-line-endings` @ 6f293d1) runs against Rust; on Node, the 7 rows
+that depend on the fix are skipped (an intentional difference) and the other 3 run on both. The behaviour:
+- the disk keeps each file's own line-ending style;
+- the editor, the Y.Text, the disk hash and History use `\n`;
+- an HTTP PUT with a string body is converted to the style of the file it replaces;
+- recordEdit normalises both sides, so an endings-only change records nothing;
+- a push repairs CRLF by matching changed LF files to their remote blobs: at most 5 at a time, byte-exact as latin1,
+  and if a blob can't be read it logs and pushes the file as it is;
+- the WebSocket save writes back the style recorded when the document was built.
+
+## D-066: Correction to D-064, and the close order on a kill
+1. The range-count cap stays: `max_new_ranges` is 250,000, copied from Phase C. The D-047 patch fixed yrs's cost on
+   many ranges; it did not make attack-sized frames acceptable. `deleteSplits(500k)` is refused by count, cheaply and
+   before any apply. D-064 must still show that the string term is linear (bytes_moved about 2x ranges) and that a
+   deleteSplits frame under the count cap (for example 100k ranges) is accepted and applied within the deadline.
+2. Close order on a kill: when the apply deadline kills a frame, every socket on that document, the sender included,
+   is closed with "Document reset; reconnect" when the reset is allowed (D-051), otherwise 1013 "Update too costly to
+   apply; reconnect" for the sender. The budget charge (D-062, K2) is applied after the closes, so it affects the
+   sender's next connect or frames, not this close's reason.
+
+## D-067: SQLite `synchronous=NORMAL`, matching Node
+Rust's bundled SQLite runs WAL at `synchronous=FULL`, so every commit costs an fsync. Node's better-sqlite3 runs at
+NORMAL, which is what production runs today. FULL made multi-commit windows milliseconds wide on Linux (a torn read in
+CI) and adds an fsync to every production commit. Decision: add `PRAGMA synchronous = NORMAL` to D-017's PRAGMA list.
+WAL with NORMAL survives an application crash and, like Node today, can lose the last commits on a power loss: parity,
+not a reduction. The atomic history entry stays (one IMMEDIATE transaction per entry). Node's own non-atomic
+recordEdit is left alone (frozen; its gap is under a millisecond).
+
+## D-068: Never refuse honest work, even on a 4x slower machine
+Calibration found that Phase C's rules can't all hold on yrs. Honest replace-alls apply in 112-205 ms on the M1 (up to
+822 ms at 4x), but the 250 ms deadline and the matching limits refuse them, and under v2 a refusal resets the
+document. In v2 each keystroke frame carries the whole document, which on a maximum-size document is about 47-56 ms of
+JSON parse plus scan; the copied session budgets throttle that after about 26 s of typing at 1x. The owner's rule:
+limits must not refuse honest work on a machine 2-4x slower. Decisions:
+1. Apply deadline 2,000 ms (was 250). `max_bytes_moved` = 2.5e10 and `max_merge_moves` = 6e8. An attack frame can now burn
+   up to 2 s of apply-process CPU before the kill; the main loop and other documents' actors are not blocked. The
+   first kill costs the identity a full budget, and the second starts the 5-minute cooldown.
+2. `YJS_MEMORY_BUDGET_MB` default 1536 (was 1024). It is configurable, and the cut-over sizes it to the VPS.
+3. v2 budget charging: session and identity budgets are charged a frame's reduce + estimate + apply time, not the JSON
+   parse and scan of v2's whole-state frame. A frame with no new content after reduction is charged its full time. The
+   process-wide budget still charges every frame's full time and sheds load when the server is overloaded. Node v2 in
+   production today has no budget at all.
+4. Follow-ups, not in wave B: a cheaper v2 frame parse, a yrs patch that batches block-list inserts, and warming
+   KnownDeletes at load.
+Approved (D-069), and confirmed by the owner: "u choose for now, can improve later". The 2 s default stood at that
+point (later tightened by D-082); the strict posture stays one env change away.
+
+## D-069: D-068 is approved, with two conditions
+1. Tunable in production: `YJS_APPLY_DEADLINE_MS`, `YJS_MEMORY_BUDGET_MB` (default 1536) and `YJS_V2_CHARGE`
+   (`reduced` by default, or `full` for the strict Phase C charging) are real env vars. Defaults are documented in
+   `docs/phase-r-cutover.md`, so the posture can be tightened on the VPS without a rebuild. The strict switch is
+   `YJS_APPLY_DEADLINE_MS=250` plus `YJS_V2_CHARGE=full`.
+2. The 2 s case is measured under a VPS-like 4x slowdown. During a sustained attack in which several identities hit the
+   deadline, honest documents on other apply processes keep their keystroke round trip within the stated bound.
+   Process-wide shedding must kick in before a 4-core VPS saturates.
+
+## D-070: The process-wide budget scales with the cores the server has
+Phase C's process bucket (capacity 10,000 ms, refill 700 ms/s) budgets Node's single event-loop thread. The Rust
+server spreads frames over many threads, so a single-core figure sheds honest load far too early: a lone honest typist
+on a maximum-size document at 4x used about 1,100 ms/s and was shed after about 25 s. Decision: the process bucket's
+refill and capacity are Phase C's values times the number of cores the server may use
+(`std::thread::available_parallelism`). On 4 cores that is 2,800 ms/s and 40,000 ms. `YJS_PROCESS_BUDGET_CORES`
+overrides the multiplier (an integer >= 1). Shedding then starts at about 70% of the machine's CPU. The
+`validate::admit_timed` addition is accepted.
+Addendum: the VPS is shared with other services, so the cut-over doc recommends setting `YJS_PROCESS_BUDGET_CORES=2`
+explicitly on the 4-core VPS. The sustained-attack test reports honest latency at budget cores 2 and 4.
+
+## D-071 to D-080: The WS review fixes
+The independent review (1 Critical, 12 Important, 8 Minor) is answered by the plan `rust-server/docs/ws-review-fixes-plan.md`,
+accepted as recommended:
+- D-071 (C1): frame memory is bounded by back-pressure per socket, per document and per process (a FramePermit in
+  DocCmd::Frame). Sizes are checked before any parse. Every frame is charged, awareness and ignored frames included,
+  and the memory is counted in the ledger.
+- D-072 (I1): an actor's death (a panic) closes all of its document's sockets with 1011. Origin clocks of 2^31 or more
+  are refused.
+- D-073 (I2): one canonical path per file, applied in route `prepare` and in every Collab entry point, which also fixes
+  the HTTP callers. Canonicalisation keeps `..` segments, so the safety checks still refuse them.
+- D-074 (I3), option C: cost strikes per account. Only an account's first strike in 5 minutes resets the document; a
+  second within 5 minutes closes only the sender (1013) and starts its cooldown. User-visible: a tab that sends two
+  costly frames within 5 minutes is disconnected without resetting the others.
+- D-075 (I4): a close is enforced the way Node's `ws` closeTimeout does it: a socket not closed by the peer 30 s after
+  our close frame is dropped.
+- D-076 (I6): on shutdown, a final save waits at most 1 s for the project guard (amended below).
+- D-077 (I8): anonymous link sockets are charged to their own identity (replaced by D-086).
+- D-078 (I9, I10): syncs are charged. Awareness relay is limited by a per-account byte bucket (8 MiB burst); oversized
+  awareness frames are dropped, not closed, which keeps the parity rows.
+- D-079 (I11): revoking a share link closes its open sockets with 1013.
+- D-080: the new in-flight caps (per socket, document and process) and the awareness bucket are tunable through env
+  vars; their defaults go in the cut-over doc.
+Minors M1-M5 are fixed in the leaves the plan names; M6 and M8 go to the cut-over doc; M7 is split as the plan says.
+
+## D-076 amended: shutdown never writes the live file without the guard
+A GitHub pull holds the project guard while it wipes and rewrites the project folder, so an unguarded write can be lost
+or interleaved. On shutdown, a final save waits at most 1 s for the project guard. If it gets the guard, it writes
+normally. If not:
+1. It writes the dirty document's text to `DATA_DIR/recovery/<projectId>/<encoded path>.<unix-ms timestamp>.typ`,
+   outside the project tree and atomically (temp file in the same directory, fsync, rename), with one WARN log line
+   naming the project, the file and the recovery path. The encoded path is the canonical path (D-073) with `/` escaped.
+   The live file is not touched.
+2. On the next start, the server scans `DATA_DIR/recovery/` and logs one WARN line per recovery file (project, file,
+   path, age).
+Tests: a dirty document while the guard is held by another task, then SIGTERM; the recovery file must exist with the
+document's text and the live file must be byte-for-byte unchanged. A second test checks the startup scan. D-074, D-078
+and D-080 are approved as recorded.
+
+## D-081: The joining socket's own presence list is exempt from the send rule (replaced by D-087)
+The joiner's initial sync is queued unchecked (as in Node), and on a large document that sync alone exceeds
+`sync_buffer_bytes`. Applying `send_checked` to the joiner's own presence list closed honest sockets with 1013: 6
+parity rows failed, all pinned on Node, which never applies the send rule to a joiner's initial messages. Decision: the
+joiner's own presence list goes out unchecked, like its sync. Broadcasts to other members, and leave broadcasts, use
+`send_checked`.
+
+## D-082: Apply deadline 600 ms, and D-064's inFrameDeleteSplits requirement is superseded
+Recalibration on the chunked block list: the largest must-accept honest apply is 35.5 ms at 1x and 142 ms at 4x (undo
+select-all on a 50k-edit doc). Phase C's C7 rule (deadline >= 4x the largest honest apply at 4x) needs at least 569 ms.
+The slowest attack the recalibrated limits admit is wideDelete(1.5M) at 109 ms (435 ms at 4x).
+1. Default `YJS_APPLY_DEADLINE_MS` = 600 (was 2000). It meets C7 with a 4.2x margin at 4x and is 3.3x tighter than 2 s,
+   as the owner asked. It stays env-tunable.
+2. D-064's "inFrameDeleteSplits(50k) stays over the limit through the list term" is superseded: on the chunked list
+   that shape is linear (36 ms; estimate 1.43e9, under max_bytes_moved 4.9e9), and no valid limit refuses it. Its tests
+   assert it is under every limit and applied within the deadline. A list-term refusal test moves to
+   inFrameDeleteSplits(150k) if its estimate is above the limit.
+3. The kill tests use an attack the chunked list doesn't speed up (a last-to-first replace-all over a fresh 1 MB
+   document), with cost limits lifted so the deadline is what stops it.
+4. Other recalibrated values stand: max_bytes_moved 4.9e9, max_merge_moves 1.8e8, max_covered 1.7e6,
+   max_integration_steps 1e6; bytes_per_struct 191; a new `bytes_scanned` term (SCAN_WEIGHT 64), later dropped (D-091).
+
+## D-083 to D-090: WS review round 2
+The re-verification (N0 Critical, N1-N10) is answered by the plan `rust-server/docs/ws-review-fixes-plan-2.md`, accepted
+as recommended and approved as recorded, judgement calls included:
+- D-083 (N0, N9): every frame has a floor cost: at least 512 permits; at most 1,024 frames in flight per socket; a
+  20 us minimum charge (Rust-only). Spend records are bucketed in 100 ms slots, O(1) per identity. Amends D-071.
+- D-084 (N2): once shutdown starts, every save waiting for a project guard has a bounded wait (Live, GC, Reset and
+  Compact endings too). Amends D-076.
+- D-085 (N7, N8): recovery file names are hashed when long, with a sidecar holding the full path. `.tmp` leftovers are
+  reported, directories are fsynced, files expire after 30 days (logged), and a project's recovery files are deleted
+  with the project.
+- D-086 (N3, N6): budget identities are per link token, with a cap of 4x per minter across its links. Read-only links
+  get separate `read:` identities, and their connects are gated. Replaces D-077. Holders of the same link share that
+  link's cooldown.
+- D-087 (N5): a presence broadcast closes a member only past `sync_buffer_bytes` plus what that member's own connect
+  queued, so tabs still downloading are never closed by another tab's join. Replaces D-081. Memory stays bounded,
+  unlike Node's no-check.
+- D-088 (N1, N10): no frame is applied after a revoke: revoked links are remembered, the reader's `select!` is biased,
+  and the actor drops queued frames from revoked sockets. Amends D-079.
+- D-089 (N10, E3): the ledger counts frames waiting for permits; only documents can refuse growth. Another tenant's
+  in-flight bytes never tip refuses_growth for your document.
+- D-090: the env var names for the in-flight caps and the awareness bucket, as the plan lists them.
+Also amended: D-074 (strikes keyed per D-086), D-078.1 and D-071. A per-identity socket cap (M8) is a follow-up for the
+cut-over doc. Added ask: the cut-over doc's operator section says exactly how to find and restore a recovery file (a
+one-line command) and how the owner learns that one exists.
+
+## D-091: The fourth yrs patch (split offset) and what it changes for the estimator
+The `yrs/split-str-offset` @ 790cbed patch (`yrs-split-offset.patch`, applied after the other three): `Item::split_off`
+and `trim` pass the UTF-16 length, so an ASCII cut is O(1) and a non-ASCII walk starts from the nearer end. A
+last-to-first replace-all at 10k goes from 6.4 s to 10.3 ms; descendingOriginSplits(50k) from 3.3 s to 27 ms.
+1. The `bytes_scanned` term is dropped. The string term (sum of min(left, right)) already bounds walk plus copy.
+2. Each block's string term is scaled by ceil(log2(cuts + 1)), so bisecting cut orders stay bounded (checked against a
+   fixture).
+3. The kill tests use a test-only apply delay, `YJS_TEST_APPLY_DELAY_MS=<ms>[:<min_bytes>]`, read by the worker only
+   under `cfg(debug_assertions)`, instead of a slow real shape.
+4. D-082's 600 ms is re-checked on the merged result and may tighten, never loosen.
+
+## D-082 re-checked and D-091 results
+- The deadline stays 600 ms. With all four yrs patches, the largest must-accept honest apply is 36.6 ms at 1x (146 ms
+  at 4x), so C7 needs at least 585 ms. The limits are unchanged within run-to-run spread. The slowest admitted attack is
+  wideDelete(1.5M) at 109 ms.
+- The log2 cut-order factor applies to origin cuts only (accepted): yrs makes origin cuts first, in any order, then
+  delete-set cuts in ascending order, which the plain term already bounds. Scaling every cut broke D-066's linearity. A
+  randomized test over 3,000 orders shows the estimate bounds the bytes yrs copies.
+- Follow-up: the string term bounds a non-ASCII walk's bytes, but not its time (about 0.8 ns per byte against
+  k = 25 ps). The worst case is about 45 ms at 1x, within the deadline.
+- mergePairs at 150,002 structs is refused by count at default limits.
+
+## D-092: The memory ledger counts mirror copies
+With D-048's lockstep mirror, every live document exists twice: in the actor and in an apply process. The ledger counted
+it once, so RSS ran about 2x the budget. Decision: a loaded mirror adds its document's estimate to the ledger again, and
+dropping a mirror removes it. The budget then covers total memory, and relief (unload idle, then drop mirrors, then
+refuse growth) works on the true total. The test bound stays idle + budget x 1.6; if it still fails, re-measure
+`bytes_per_struct` with allocator slack rather than widening the margin. Approved.
+
+## D-093: Under a sustained attack, honest frames are isolated from attack frames
+Measured at a 4x slowdown: honest typists were shed with 1013, and p99 was 516-823 ms against the 400 ms bound.
+1. Charge only a frame's own apply time. Time spent queued in an apply slot behind other jobs is not charged to the
+   waiting identity, though it still counts toward the process bucket's view of load.
+2. Place frames by cost, not only documents. A frame whose estimate is above `large_frame_ms` (default 25 ms of
+   predicted apply at 1x, env-tunable) goes to the LARGE or quarantine slot, and its document moves there.
+3. Shed before saturation: the process bucket's capacity becomes cores x 2,000 ms (was cores x 10,000). Refill stays
+   cores x 700 ms/s. Shedding picks the heaviest identity, by its own apply time.
+4. The latency bound stays p99 400 ms at 4x under a sustained attack. One honest account typing in 4 tabs is an honest
+   pattern and must not be shed.
+Approved. Added acceptance (PERF-1): one honest heavy burst (undo select-all 50k, a 10k replace-all, a large paste) at
+4x, on an otherwise idle server, triggers no process shedding and no 1013 for anyone.
+
+## D-094 to D-099: WS review round 3 (decided 2026-12-18)
+All approved. The findings are in the round-3 review report.
+- D-094 (X3; replaces D-086's read-link cooldown): readers are never locked out as a link class. Each reader connect
+  is rate-limited per client IP (X-Real-IP): a token bucket. Reader connect and sync cost is charged to a
+  process-level reader pool: 25% of the process bucket's capacity and refill, shed before writers. When the pool is
+  empty, new reader connects get 1013; open readers and all writers are unaffected. `read:link:<id>` no longer has a
+  cooldown. Amended for shared IPs (NAT): the per-IP bucket is a burst of 120 with a refill of 3/s (both env-tunable
+  and documented in the cut-over doc). Acceptance: 200 viewers of one read link reloading are never refused; 60
+  viewers behind one IP open the read link at once, then each reloads about once a minute, and none is refused; a
+  single-IP connect loop cannot starve writers.
+- D-095 (X6): `Flush{lock_held}` carries the caller's guard itself, an owned project guard (or a token that can only be
+  minted while holding it), never a bare bool. If the caller is gone, the actor acquires the guard normally.
+- D-096 (X1, Critical): at most one pending `saved` ack per socket: acks coalesce to the latest seq. A socket whose
+  queued bytes pass `sync_buffer_bytes` is closed 1013. Frames with a `Verdict::Nothing` verdict get the 20 us floor
+  charge (D-083).
+- D-097 (X2, X5): at most `kills_to_cooldown` kills per link count toward the parent `links:<minter>`. Overload and
+  process shedding compare parents, so spend spread over many links is aggregated.
+- D-098 (X7, X8; interim charges for X0, X4): the string term adds a walk weight for non-ASCII blocks (calibrated at
+  0.8 ns/B vs 25 ps). The list term includes the frame's own earlier splits. Interim charges until the yrs patch lands:
+  X0, a run of N chained one-character inserts is charged about run_bytes x N / 2; X4, a cut at an odd UTF-16 offset
+  inside a 4-byte-character run is charged the piece size. Each interim term is removed when its yrs fix merges.
+- D-099 (R1 and the recovery minors): if the guard becomes free during the drain, the final save still writes the live
+  file as well as the recovery file. Expiry uses the file name's timestamp, ignoring (and logging) files in the future.
+  Orphan `.path` sidecars are reported. A recovery write never recreates a deleted project's directory. The scan
+  doesn't follow symlinks.
+The yrs fixes for X0 and X4 came from a separate branch, so the interim charges were the only guard until it merged
+(D-113).
+
+## D-100: R3-A's two changed assertions are accepted; the bytes_moved limit waits for PERF-1
+Reviewed before merging R3-A (`e925681`).
+1. Replace-all headroom x20 becomes x8 (`a_replace_all_over_one_long_block_is_under_in_either_order`). The assertion is
+   honest-work headroom, not the refusal bound. The earlier x20 rested on the list term leaving out the frame's own
+   earlier cuts; with X8 the estimate tracks the measured apply (6-12 ms predicted against 8-11 ms measured). The
+   refusal assertion is unchanged. Not loosened.
+2. The bisecting-order `string_term` test helper includes the walk weight, mirroring the estimator's new formula.
+   `estimate >= actual` is unchanged and has more margin. Not loosened.
+3. Open, decided after PERF-1 merges: a fit over all rows gives `max_bytes_moved` = 4.1e9 against the kept 4.9e9.
+4. Known gaps, interim only: X4 detection can be evaded, and pure 2-byte text without spaces is charged as emoji. Both
+   terms go when the X0/X4 yrs branch merges.
+5. Follow-up: the estimator is 25-35% slower on large rows (245 ms to estimate the refused 650k-cut frame at 1x);
+   confirm the estimate time is charged to the sender.
+
+## D-101 to D-109: Review round 4 (decided 2026-12-18)
+Mapped by a read-only subplanner. All of it is Rust-only: new parity rows are skipped on Node, and every existing
+shared row stays green on both servers. Every number starts as a constant in the leaf that uses it; the last leaf (L0)
+moves them into `Limits` with env vars and documents them in ws-limits.md and docs/phase-r-cutover.md.
+
+## D-101: F1, our own WebSocket transport for /ws/yjs, with partial-frame accounting
+- Manual upgrade (approved; the added direct crates `tokio-tungstenite`, `hyper`, `hyper-util`, `bytes` are already in
+  Cargo.lock through axum). The handler makes axum's handshake checks and 4xx answers (copied from axum 0.8.9, MIT),
+  answers 101, then wraps the raw socket in a `CountingIo`. Axum's `WebSocketUpgrade` is rejected: it has no IO hook,
+  so a writer's partial frame (up to 8 MiB) stays uncounted.
+- Per-permission config, known before the upgrade. Readers: max message and frame 256 KiB
+  (`YJS_READER_MAX_MESSAGE_BYTES`; must stay above the shared 70 KiB reader frame row). Writers: 8 MiB, unchanged.
+  Oversize still closes 1009.
+- Partial bytes are the bytes read since the last message was delivered. Per socket the first 64 KiB are free
+  (`YJS_PARTIAL_FREE_BYTES`); above that the socket draws from a process partial budget of 256 MiB
+  (`YJS_PARTIAL_BUDGET_BYTES`) and a per-IP budget of 64 MiB (`YJS_PARTIAL_IP_BYTES`). A full budget makes `poll_read`
+  return Pending (TCP backpressure): honest uploads wait, never fail. Drawn bytes are counted in the memory ledger.
+- Stall rule (no fixed completion timeout: 8 MiB at 0.5 Mbit/s takes 134 s): while a frame is partial and we are
+  polling the peer, at least 16 KiB per 30 s must arrive (`YJS_STALL_MIN_BYTES`, `YJS_STALL_MS`), or the connection is
+  dropped. Time spent not polling does not count.
+- A dropped stalled connection gets no close frame (the client sees 1006 and reconnects). Accepted.
+
+## D-102: F2.1 and F4, small buffers and zero-copy fragmented writes
+- tungstenite read buffer 16 KiB (`YJS_WS_READ_BUFFER_BYTES`), `write_buffer_size` 0.
+- Messages over 32 KiB (`YJS_WS_FRAGMENT_BYTES`) go out as Text plus Continue frames split on char boundaries, each a
+  `Bytes` slice of the shared message, never a copy. A socket holds at most one fragment beyond the shared message.
+- Write-stall rule: while output is pending, at least 16 KiB per 30 s must be written, or the connection is dropped.
+  This bounds the connect sync exempted by D-087 and every other queued write.
+- Each socket is charged 48 KiB in the ledger (`YJS_SOCKET_OVERHEAD_BYTES`).
+
+## D-103: F4, one shared sync message per document state (replaced by D-121.4)
+The actor caches up to 4 whole sync messages, keyed by (version, lineage, disk_hash, savedSeq, missing, readOnly). All
+readers share one `Arc`; writers share one when their savedSeq matches. Cached messages count once in the document's
+`est_bytes`. Superseded messages are kept as `Weak` and stay counted while a socket still holds them. (Rejected: a
+multipart `Out::Sync{shared, tail}`; D-121.4 later adopted it.)
+
+## D-104: F2.2 and M8, socket and document caps
+- Sockets, checked after `prepare`, held for the socket's life, refused 1013: per IP 256 (`YJS_MAX_SOCKETS_PER_IP`),
+  per identity 64 (`YJS_MAX_SOCKETS_PER_IDENTITY`; shared link identities are exempt, bounded by IP and project), per
+  project 1,000 (`YJS_MAX_SOCKETS_PER_PROJECT`), each with its own reason text.
+- Documents: a read-only identity keeps at most 4 live documents opened for paths missing on disk
+  (`YJS_READER_MISSING_DOCS`); the fifth gets 1008 with the existing file-not-found reason. (Refusing every missing
+  path would break the shared reconnect row.) Distinct live documents per identity 64, or 256 for shared identities
+  (`YJS_MAX_DOCS_PER_IDENTITY`, `YJS_MAX_DOCS_PER_SHARED_IDENTITY`): 1013 "Too many open documents; close some tabs".
+  Process live documents 2,000 (`YJS_MAX_LIVE_DOCS`): 1013 with the existing server-busy reason. Each live document
+  is charged 64 KiB in the ledger (`YJS_DOC_OVERHEAD_BYTES`).
+
+## D-105: F2.3, presence lists kept incrementally and coalesced
+The list is kept incrementally (user id to count, plus an anonymous count) and the message is rebuilt only when it
+changes. Up to 32 members (`YJS_PRESENCE_COALESCE_ABOVE`) every join and leave is broadcast at once, exactly as Node
+does. Above 32 the joiner still gets its own list first (D-087); everyone else gets a trailing broadcast at most every
+250 ms (`YJS_PRESENCE_FLUSH_MS`). Broadcast time is charged to the process bucket.
+
+## D-106: F3a, an exact incremental index for the heaviest identity
+`overloaded_for` keeps its semantics (comparing parents): the process is in debt, and my spend is positive and at least
+the heaviest. It is kept as `totals: HashMap<key, u64 us>` + `order: BTreeSet<(u64, key)>` + one time-ordered expiry
+deque of spend slots drained lazily (O(log n) per slot). Integer microseconds (no float drift); `sweep` no longer
+clones every key. (Rejected: recomputing every 100 ms, still 7 ms per 100 ms under the mutex at 50k identities.)
+
+## D-107: F3b, share-link minting is rate-limited per account
+60 per hour and 500 per day per account (`SHARE_LINK_MINT_PER_HOUR`, `SHARE_LINK_MINT_PER_DAY`), counted only after the
+request validates. Over the limit: 429 with Retry-After and `{"error":"Too many share links created. Try again later."}`.
+Rust only.
+
+## D-108: The round-4 minors
+1. Frames refused Invalid or TooCostly are charged their full scan (not only `rest_ms` under `reduced`).
+2. History queue: at most 64 jobs per document; when full, a Save merges into the last queued Save (old text of the
+   first, new text of the last); restores are never merged; each record's time is charged to the process bucket.
+3. The scan aborts with `ScanError::TooLarge` once it holds more than 2 x `hard_structs` structs or 2 x
+   `max_new_ranges` delete ranges, refused as `Verdict::TooCostly` (scan memory at most about 144 MB).
+4. Live-file writes are atomic: a temp file in `<data_dir>/.write-tmp/` (same filesystem), the old file's mode copied,
+   fsync, rename, fsync the directory; `.write-tmp` is cleared at start-up; error codes unchanged. Nothing in Rust or
+   Node may treat `.write-tmp` as a project. `shutdown_timeout` 1 s becomes 5 s.
+
+## D-109: Round-4 follow-ups, not leaves now
+- apps/web sends its reconnect diff even when read-only; with D-101 a downgraded writer with over 256 KiB unsent gets
+  1009 and the "too large" message. A small web fix later, noted in the cut-over doc.
+- glibc kept 277 MB after F4's sockets closed. Cut-over note: try `MALLOC_ARENA_MAX=2` and measure RSS on Linux (see
+  D-114 and D-123).
+- Residual accepted: a writer of a large document alternating edits and non-reading connects pins memory for up to one
+  stall window; D-103 makes it visible to the ledger.
+- Counting the scan's vectors in the ledger (D-108.3) is deferred.
+
+## D-110: Speed mode (the owner's goal: the Rust server in production by morning)
+Quality rules unchanged: tests fail first, no bound loosened, decisions recorded. Process changes:
+1. Up to 4 agents at once. Long poles start first; file overlaps are resolved by function-level ownership, and leaves
+   may run beside PERF-1 on the same files if they keep their edits composable; a merger combines them.
+2. R3-C is split: R3-C1 = X1 + D-108.1 (frames.rs); R3-C2 = X2, X5, X3 (budget.rs, authorize.rs, route.rs `connect`,
+   reader fields). F3 (D-106) follows R3-C2.
+3. No local 25-minute full verification: each leaf and merge runs the affected suites and clippy; Linux CI runs the full
+   suite on every push.
+4. After every merge the integration tip goes to the owner as a fast-forward of `feat/rust-server` (WIP marked as such).
+5. Release-build and HEAVY_EXCLUSIVE acceptance runs (latency, attack, RSS rows) run once, on the final tip.
+
+## D-111: PR candidates are squash commits (amended by the owner's decision)
+Until now each PR head merged the integration branch with `--no-ff`, so feat/rust-server's public history carries 75
+commits that touch `.swarm/` (159 files with machine paths; no secrets, tokens or e-mail addresses found). From now on
+`.swarm/prhead.sh` builds each candidate as one squash commit on top of the PR head: still a fast-forward, with no
+`.swarm/` and no integration history.
+Amended (the owner's decision): feat/rust-server's history stays as it is (no force-push), and PR #12 is squash-merged
+into main, so main never carries the `.swarm/` commits. Candidates stay one squash commit each.
+
+## D-112: The verification plan is fixed: don't over-verify
+- Per leaf: its own failing-first tests, `cargo test` for the touched modules, the parity files for the touched area,
+  and clippy. Node parity runs only when a leaf changes parity test files or Node seams. No full `test/ws/` run after a
+  merge, no repeated acceptance runs.
+- Per candidate: Linux CI on push (full suite) and the cloud reviewer on the delta.
+- Once, at the end: one release-build HEAVY_EXCLUSIVE run of the WS-14 rows. No other benchmark or timing runs.
+- Don't redo expensive work: never delete a build cache mid-task, never share a cargo target dir between checkouts, and
+  before any long run check that its result can mean something.
+- A small fix (a few dozen lines) is one worker, no review lens. Review lenses only for the big leaves.
+Amended: Rust leaves and merges run the whole `cargo test`. Twice a leaf's touched-module tests missed breakage in a
+neighbour (R4-M3 broke rf04_refusals; R6-I broke r3_readers), and the whole unit suite takes about 20 s once built.
+Parity stays limited to the touched area.
+
+## D-113: The fifth yrs patch (X0 chained-run squash, X4 surrogate cuts) is merged; the interim charges go
+Merged at `fdc31ad` from `yrs/squash-run-surrogate` @ 9778849 (only `rust-server/vendor/**`, `rust-server/docs/**` and 7
+lines of the bench fixtures). Measurements: X0 at a 40k run 102 to 8.1 ms and RSS 1,050 to 12 MB, linear; X4 at 1,000
+cuts 239 to 0.42 ms; yrs upstream tests pass with all 5 patches; the 80 bench fixtures are hash-identical. Estimator
+changes (leaf R3-D):
+- X0: drop the interim run_bytes x run_len / 2 term; charge `merge_moves` per absorbed block, at most 2 x run bytes.
+  Residual, as in pristine yrs: a run extending a large earlier block of the same client may reallocate it once per
+  frame.
+- X4: drop the interim full-piece x2 charge; an in-pair cut now costs what a boundary cut costs, which the existing
+  string term covers.
+
+## D-114: The global allocator is mimalloc (reversed by D-123)
+glibc kept 277 MB resident after F4's sockets closed, and the X0 spike stayed at 2.8 GB ten seconds later; on an 8 GB
+shared VPS that makes spikes sticky. Decision: `#[global_allocator]` = mimalloc for the whole binary, apply processes
+included. v2 purges freed pages after a short delay (env `MIMALLOC_PURGE_DELAY` tunes it). Rejected: jemalloc (build
+complexity in the Docker builder) and `malloc_trim(0)` after large frames and closes (glibc-only, takes the arenas'
+locks). RSS numbers measured before this are re-measured in the single final release run. Check: one RSS-after-spike
+release row (leaf R4-A1). D-123 reversed this after measuring.
+
+## D-115: R3-C2's readings of D-094/D-097, accepted
+1. Spend is recorded and compared under one key, `shed_key()` (the parent `links:<minter>` for a write link), in
+   `note_spend` and `overloaded_for`: a minter's spend across its links is summed and that minter is shed (X5). A
+   link's kill counts toward the parent only while the link is below `kills_to_cooldown` and not cooling, so cooling
+   the parent takes 4 distinct links (X2). D-106's index is keyed by `shed_key()`.
+2. The reader pool is a separate budget of 25% of the process bucket's capacity and refill; the writers' process bucket
+   is NOT reduced to 75%. Reader charges go only to the session, a `read:user:` identity's own bucket, and the pool;
+   never to the process bucket or the spend records. New reader connects are refused 1013 while the pool is empty (the
+   "or the process bucket is in debt" part was removed by D-118.G5), then pass a per-client-IP bucket (burst 120,
+   refill 3/s). Env: YJS_READER_IP_BURST, YJS_READER_IP_REFILL_PER_S, YJS_READER_POOL_PCT (capped at 100).
+3. `read:user:` readers keep their identity's debt and cooldown gate; only `read:link:` is ungated (D-094).
+4. Two existing tests changed because D-094 replaced D-086.3, not because a bound was loosened: budget.rs
+   `read_identities_have_no_parent` and `rf2_read_link_in_debt_is_refused_at_connect` (now asserts the viewer is charged
+   and syncs). Stale titles are fixed in L0.
+
+## D-116 to D-118: Cloud review of deltas 2-3 (963f3d3, 464a002)
+
+## D-116: Document caps are keyed by the shed key, with a fair share and headroom (G1 Critical, G2)
+- Key: a document cap counts under the socket's `shed_key()`: `user:<id>` for an account, the parent `links:<minter>`
+  for all of a minter's write links together, `read:link:<id>` per read link, `read:user:<id>`.
+- Counting (G2): a key holds a document only while at least one of its sockets is attached to it, dropped when the
+  key's last socket on that document detaches (amended by D-121.3). Joining an already-live document counts toward the
+  joiner's key but is never refused for the process cap or headroom (only new documents are).
+- Caps per key: 64 for `user:`/`read:user:`, 256 for `links:<minter>` and for each `read:link:`; and never more than a
+  fair share of MAX_LIVE_DOCS / 8 (250 at 2,000).
+- Headroom: once the process holds 90% of MAX_LIVE_DOCS (1,800), a new document opens only for a key holding fewer than
+  8 documents, so light users can always open their files.
+- Missing paths: readers keep 4 per key (D-104); writers get 16 per key.
+- Refusals keep D-104's codes and reasons.
+- Active share links: at most 100 unexpired, unrevoked links per account; minting a 101st gets 429
+  `{"error":"Too many active share links. Revoke some first."}`.
+- Env: YJS_DOC_FAIR_SHARE_DIV (8), YJS_DOC_HEADROOM_PCT (90), YJS_DOC_LIGHT_USER_DOCS (8), YJS_WRITER_MISSING_DOCS (16),
+  SHARE_LINK_MAX_ACTIVE (100).
+
+## D-117: Frames in flight are counted at 8x their size in the ledger (G3)
+Parse, scan, reduce and estimate hold about 7x a frame's text (51 MB per 7 MB frame). Decision: (1) a frame in flight
+holds a memory-ledger charge of 8x its bytes from receipt until its processing ends; (2) the default process in-flight
+cap becomes `min(configured, memory_budget / 8)` (amended by D-126); (3) the scan builds its per-struct records once,
+not twice. Env: YJS_INFLIGHT_LEDGER_WEIGHT (8).
+
+## D-118: Client IP from the peer address; the reader gate is decoupled from process debt (G4, G5)
+- G4: with no proxy header, the client IP is the TCP peer address, so readers without X-Real-IP are not all keyed
+  "unknown".
+- G5 (amends D-115.2): new reader connects are refused only when the reader pool is empty (or the per-IP bucket), never
+  because the writers' process bucket is in debt: writers control that bucket, so the coupling let about 3 accounts lock
+  every new viewer out.
+
+## D-119: PERF-1's remaining failures: shed expensive senders first, floor the process bucket, measure from a quiet client
+1. The honest-burst refusal was a harness artifact (the first test installed the 50k-edit base as one 700 KB frame).
+   The `baseFrames` install (1,000 edits a frame, then the select-all delete) is ratified: the web client sends its
+   whole state debounced 50 ms, so one 50k-fragment frame is an offline session, not a must-accept frame.
+2. Process shedding sheds expensive senders first. When the process bucket is in debt, the identity shed is the
+   heaviest (by shed key and own apply time) among keys that sent an expensive frame in the spend window (predicted
+   above `large_frame_ms`, or a gate-only frame over 25 ms); keys that sent only cheap frames are shed only when no
+   expensive sender exists. The process bucket is floored at -capacity, so deep debt clears within about capacity x 2 /
+   refill (about 6 s at cores 2), inside the 10 s spend window. (Rejected: exempting spend under the identity's own
+   refill.) D-093.4 holds.
+3. The latency harness runs the attack and flood clients in a separate process, so the typists' round trip is not
+   measured on a busy event loop. The bound stays p99 400 ms at 4x. Timing rows run once, in the final release run, on
+   a quiet machine.
+4. Kept: spend counts `session_ms` (rest only), and `yjs_frame=debug` / `yjs_budget=debug` diagnostics.
+Approved as is. Known limit for the docs: a single offline-merge frame of tens of thousands of fragments can still be
+refused and reset the document (see D-120).
+D-119 note: the -capacity floor does not apply when process_capacity_ms is 0. Tests use 0 to mean "every charge sheds";
+a floor of -0 would make debt impossible. The floor applies whenever the capacity is positive (always, in production).
+
+## D-120: The web client stops after repeated cost refusals of a large local change and offers the tab's text (W-1)
+Production at the time ran Node without Phase C, so it had no cost refusal at all: a huge offline merge was applied
+there, slowly. On Rust, a refused offline merge looped (refuse, close 1013, backoff, reconnect, re-send) and the offline
+text was lost on reload: a regression for that edge case. Decision (leaf W-1, apps/web only): a 1013 close while the
+connection has an unacknowledged local send of at least 256 KiB counts as a cost refusal; after 3 consecutive ones the
+client stops reconnecting and shows the existing "Download your version" notice with the tab's text and "This change
+was too large to merge live. Download your version to keep it, then reload to see the shared document." Unlike 1009,
+HTTP autosave does not resume (a whole-file save could overwrite collaborators' newer edits). Other 1013 closes keep
+today's backoff. D-133 narrows which 1013 closes count.
+
+## D-121: Cloud review of deltas 4-6 (release builds): four Critical, two Important
+1. H1 (Critical): only Text and Binary messages mark a socket's partial bytes delivered; Ping/Pong/Close never do, so
+   control frames between fragments cannot reset the count, release draws or clear the stall window.
+2. H2 (Critical): (a) an unfinished message lives at most 120 s from its first byte, paused or not
+   (YJS_PARTIAL_MAX_MS); (b) when a draw cannot be satisfied, the holder with the most drawn bytes in that budget whose
+   unfinished message is at least 2 s old is evicted (connection dropped) and the draw retried; only if no holder is
+   evictable does the requester wait, and its waiting counts toward its own 120 s; (c) the per-IP partial budget
+   becomes 16 MiB (process / 16). An honest frame of 8 MiB then needs about 70 KB/s.
+3. H3 (Critical, G1 by churn): a document is charged to the key that created it until it unloads (not only while
+   attached); at a cap (key, fair share, headroom or process), clean documents with no attached socket are unloaded
+   first, least recently used, instead of refusing; an unedited missing-path document unloads as soon as its last
+   socket leaves. The writer missing-path count follows the same charging.
+4. H4 (Critical, F4): replaces D-103. The connect sync goes out as a shared payload: a per-socket head (the JSON fields
+   before `data`), the document's cached `data` as a shared `Arc<str>` sliced zero-copy into fragments by the sink, and
+   a static tail: `Out::Sync { head, shared, tail }`. The shared part is counted once in the document's estimate; per
+   socket only the head, tail and one in-flight fragment are queued.
+5. H5 (Important): X-Real-IP is trusted only when the TCP peer is in `TRUSTED_PROXIES` (comma list of IPs or CIDRs;
+   default `127.0.0.1,::1`); otherwise the client IP is the peer address. Every caller passes the peer (HTTP rate
+   limits, reader bucket, socket caps, partial budgets).
+6. H6 (Important): the per-project socket cap (1,000) counts only link identities (`links:...`, `read:link:...`);
+   owners and collaborators are exempt (each bounded by the 64-per-identity cap).
+
+## D-122: The shared-process kill row pins large_frame_ms
+The apply-process test "a tab on another document keeps editing through the kill" tests the shared-process kill: with
+`YJS_APPLY_WORKERS=1` both documents share one apply process, the attack frame's kill replaces it, and the other tab
+keeps editing. Under D-093.2 the attack frame moves its document to a LARGE process, so the watched process is never
+killed and the row times out. Decision: that row's server pins `large_frame_ms` far above the attack frame's prediction
+(`YJS_TEST_LIMITS`), so it keeps testing the shared-process path. This is test setup, not a loosened bound. The
+LARGE-process kill path gets its own row.
+
+## D-123: Amends D-114: keep the system allocator; trim glibc on Linux after large releases
+RSS-after-spike row (release, macOS; 20 documents of about 27k structs, sockets closed, 15 s): system allocator idle
+12.0 / peak 173.7 / after 167.4 MB; mimalloc idle 13.1 / peak 309.5 / after 309.0 MB. On this workload mimalloc raised
+the peak 78% and returned nothing while idle. Higher peaks are the bigger risk on an 8 GB VPS. Decision: revert
+mimalloc. On Linux only, a background task checks the memory ledger every 10 s and calls `malloc_trim(0)` when the
+ledger total has fallen at least 64 MiB below its peak since the last trim (rate-limited; no per-frame calls). The
+cut-over environment sets `MALLOC_ARENA_MAX=2`. Checks: a Linux-only unit test (free about 200 MB of small blocks,
+trim, RSS drops at least 100 MB); the RSS parity row waits until the documents have unloaded and runs on Linux only;
+the VPS rehearsal measures RSS after a spike on the real host.
+
+## D-124: The scan caps have a floor of 65,536
+D-108.3's caps (2 x hard_structs, 2 x max_new_ranges) pre-empted the ceiling check when the configured ceiling is tiny
+(a test with hard_structs=0 saw a TooCostly strike instead of D-074's reset without a strike). The scan cap only bounds
+scan memory, so it is `max(2 x limit, 65,536)`: at most about 5 MB of scan records, and a small configured ceiling is
+still enforced by the ceiling check. Production's default hard_structs (about 1M) is unaffected.
+
+## D-125: The in-flight acceptance row models 32 independent clients
+The final run's in-flight row (1 of 32 saved) was not a ledger refusal: (1) all 32 sockets came from one IP, so the
+per-IP partial budget (16 MiB) let only about 2 of the roughly 7 MB frames arrive at once and the rest were evicted;
+(2) the row's 165,000-struct frame exceeds max_new_structs (150,000) and is refused on its own. Decision: the row sends
+each socket with its own X-Real-IP (loopback is a trusted proxy by default) and frames within max_new_structs (about
+6.4 MB); it asserts that each frame's content was applied and that no `saved` ever carries a refused frame's seq. Its
+bounds (all saved; peak RSS within the bound) are unchanged. Known limit (cut-over doc): behind one IP, concurrent
+unfinished uploads share 16 MiB, so two or three users of one NAT sending multi-MB whole-state frames at once wait or
+are evicted; `YJS_PARTIAL_IP_BYTES` tunes it.
+
+## D-126: The process in-flight cap is budget / (2 x weight)
+With the 32-client row (150k-struct frames of 6.2 MB, default 1536 MiB budget) all 32 frames were applied and saved with
+no refusal, but RSS peaked at 1744 MB against the bound of 1548 MB: the cap of budget / 8 lets frames charged 8x fill
+the whole budget by themselves, and in-flight charges never refuse growth (D-089). Decision: the default process
+in-flight cap becomes min(configured, memory_budget / (2 x YJS_INFLIGHT_LEDGER_WEIGHT)), 96 MiB at the defaults, so
+in-flight processing holds about half the budget and backpressure serializes the rest (honest frames wait; none is
+refused). Amends D-117.2.
+
+## D-127: Vendor tungstenite 0.29.0 with a read-buffer shrink after large frames
+Measured (release, macOS): a writer socket that received one roughly 8 MiB frame keeps about 9-10 MiB of live memory
+after the update is saved and the socket is idle (10 sockets: +89.9 MiB against a small-frame control; 40 sockets: +390
+MiB). Cause: `FrameCodec::read_frame` reserves the frame length in `in_buffer`, then `split_to(len)`; once the message
+is dropped, `in_buffer` holds the only reference and later reserves reuse the whole allocation, so it lives until the
+socket closes, counted by no budget. Our code cannot reach the private buffer. Decision: vendor tungstenite 0.29.0
+under `[patch.crates-io]` in `rust-server/vendor/tungstenite` (with its licences, as D-047 did for yrs). Patch: in
+`read_frame`, after `split_to(len)`, when `in_buffer.capacity()` exceeds max(in_buf_max_read, 64 KiB), replace it with
+a fresh `BytesMut::with_capacity(in_buf_max_read)` holding the leftover bytes (at most about 16 KiB copied), so the
+large allocation is freed when the delivered message drops. Rejected: charging each socket its largest message in the
+ledger, rebuilding the stream when idle, recycling sockets. Upstreaming the patch is the owner's call.
+D-127 note: the check reads the buffer's capacity before `split_to` (after it, only the tail's room shows). The
+vendored tungstenite is a non-default workspace member so `cargo test -p tungstenite` works through cargo.sh, and its
+two deprecated `usize::max_value` uses became `usize::MAX` for clippy. Measured after the patch: idle live heap per
+socket after one roughly 8 MB frame is 115 KB below the small-frame control (was +9.4 MB).
+
+## D-128: The owner's decisions on the final run's three open bounds
+1. Sustained-attack latency ships as a documented known limit. At a 4x emulated slowdown (macOS) under a sustained
+   multi-identity attack, honest typists stay connected (no 1013) with p99 587 ms (cores 2) and 977 ms (cores 4), p50
+   37-45 ms, back to about 40 ms after the attack; the 400 ms target is not met. Production Node has no such
+   protection. Follow-ups after cut-over: per-identity fair queueing in apply slots and the actor mailbox, earlier
+   shedding at higher core counts, and a re-measurement on the real 2-core VPS.
+2. The in-flight row's RSS bound is D-092's approved bound, idle + budget x 1.6 (the documents' real memory exceeds the
+   ledger's per-struct estimate by about 25% on macOS). Re-measure bytes_per_struct with allocator slack on Linux after
+   cut-over.
+3. The H1 partial-frame row's RSS bound is 128 MB, measured (live heap within the budgets at about 1.3x the partial
+   sum; the rest is macOS allocator retention after the eviction burst).
+4. The VPS checks are approved as recommended: TRUSTED_PROXIES set to the address the container sees from the reverse
+   proxy, with the port unreachable from outside, and an RSS-after-spike reading.
+
+## D-129: Apply processes trim too, and inherit MALLOC_ARENA_MAX
+VPS rehearsal on 27c3ba6 (Linux, production defaults; 20 documents x 27k structs, sockets closed, past the 60 s GC): the
+main process fell back to 19.6 MB (D-123's trim works), but each of the two `--collab-worker` processes kept 59.5 MB RSS
+(RssAnon 54.7 MB), flat. Causes: `memtrim::spawn` runs only in the main process, and the pool's `env_clear()` drops
+MALLOC_ARENA_MAX for workers. Decision: (1) first establish whether the workers' mirrors are actually freed after their
+documents unload; a mirror still live after unload is a bug and is fixed first; (2) on Linux, a worker calls
+`malloc_trim(0)` after dropping mirrors, rate-limited by the same rule (64 MiB released since the last trim, or at most
+once per second); (3) the worker spawn passes MALLOC_ARENA_MAX (and only that) through `env_clear`.
+
+## D-130: Cloud review of delta 7: eviction picks attacker IPs first; IPv6 keyed by /64; doc fixes
+No Criticals; the tungstenite patch reviewed correct.
+1. Eviction victims (Important): when a partial draw must evict (D-121.2b), the victim is chosen among holders at least
+   2 s old: first the client IP holding the most drawn bytes in the full budget, then, within that IP, the holder with
+   the lowest progress rate. A steadily progressing whole-state frame from an IP holding a small share is no longer the
+   first victim.
+2. IPv6 keys: every per-IP key (HTTP rate limits, the reader bucket, socket caps, partial budgets) uses an IPv6
+   address's /64 prefix (partial budgets later use /56, D-134); IPv4 is unchanged. IPv4-mapped IPv6 is keyed as IPv4.
+3. Docs: the cut-over doc's TRUSTED_PROXIES line was wrong: under the compose port publish the container sees the
+   Docker bridge gateway (production: 172.18.0.1, measured), not loopback; set TRUSTED_PROXIES to it, keep the port
+   published on 127.0.0.1 only, and optionally pin the compose network's subnet so the gateway stays stable. Same for
+   ws-limits.md. The vendor README lists both changed files. The pre-fix eviction behaviour goes into the known limits
+   for the release that ships before this fix.
+
+## D-131: Timed rows are made reliable on shared CI runners, never widened
+Three wall-clock rows failed once each on GitHub's shared runners and passed elsewhere: a history diff test (416 ms vs
+300; 12 timed tests ran in parallel); attack.test.ts exactRangeMerges in debug (the seed was refused 1013 by the CPU
+budget); budget.test.ts "an identity in debt is not served ... recovers as the bucket refills" (6 vs 5, a refill-edge
+count). Decision: bounds stay; measurement gets robust.
+1. Timed Rust tests in a group run under one process-wide mutex and assert the minimum of 3 runs.
+2. Parity setup (seeding a document) is not what a row measures: the seed retries a 1013 slow-down with the
+   refill-based backoff a real client uses. The measured attack frame's assertions are unchanged.
+3. Counts that depend on bucket refill are compared with the value computed from the elapsed time the test itself
+   measured, not a fixed constant.
+D-131.3 amended: budget.test.ts's row has no fixed 5: it asserts `watcher.count("update") == relayed`, both measured; on
+a slow runner the identity refills out of its shallow debt before an early socket's near-limit frame arrives, so it is
+served. Instead of inferring per-frame costs, the row's own test limits lengthen the in-debt window
+(identity_refill_ms 10, was 100), so a debt of tens of ms takes seconds to clear, far beyond runner jitter; the
+recovery half polls until the identity is served again, within a timeout derived from the refill. The equality
+assertion stays exact.
+
+## D-132: IPv4-mapped IPv6 sharing the IPv4 bucket is an intentional Node/Rust difference
+Production runs Rust since the cut-over on 27c3ba6. CI on the redeploy candidate (2b27965) failed one Rust parity row,
+"IPv6 clients share a bucket per /64 > leaves IPv4, IPv4-mapped IPv6 and anything else unchanged" (429 vs 401): since
+D-130.2 a mapped address (::ffff:a.b.c.d) is keyed as a.b.c.d. Decision: keep D-130.2 (a mapped address is the same
+IPv4 client; separate buckets would let one client double its limits). It is an intentional difference from Node, which
+keeps them apart. The row asserts Node's behaviour on Node and the shared bucket on Rust; the parity inventory records
+the difference.
+
+## D-133 to D-135: Cloud review of delta 8 (2b27965)
+Three Importants and a minor, decided 2026-12-18. Production runs Rust 27c3ba6. No Criticals; D-129, D-131, presence,
+the budget index, pool and mirrors reviewed fine.
+
+## D-133: The client counts only refusals of its own frame (W-1 fix; priority)
+W-1 counted any 1013 while a large local send was unacknowledged; on a large document every v2 keystroke frame is at
+least 256 KiB, so other people's actions (a co-holder's "Too many costly changes; slow down", another writer's reset,
+"Server busy") could stop an honest tab for good. Server: when a refused frame triggers a document reset, the sender is
+closed 1013 with a distinct reason, `TOO_COSTLY_RESET` = "Update too costly to apply; document reset", and every other
+socket keeps "Document reset; reconnect". Client (apps/web): W-1 counts a 1013 only when its reason is "Update too
+costly to apply; reconnect" or the new sender-reset reason, with the unacknowledged large send as today. Intentional
+Node/Rust difference (Node sends the sender the plain reset reason); parity rows that assert the attacker's close reason
+accept the Rust reason on Rust.
+
+## D-134: Eviction never takes a steadily progressing holder while a stalled one exists; partial budgets keyed by /56
+D-130 still let a stalled attacker set evict an honest upload when each attacker IP held less than one honest upload
+(64 IPs x 4 MiB - 1 stalled; an honest 8 MiB at 1 MiB/s dropped at 6 s). Decision: (1) a holder's recent progress rate
+(bytes in the last 2 s window) at or above PROGRESS_FLOOR (32 KiB/s; env `YJS_PARTIAL_PROGRESS_FLOOR_BYTES_PER_S`) makes
+it protected; victims come from unprotected holders first (by D-130's order), and only if none exists from protected
+holders; (2) the partial budget's per-IP key uses an IPv6 /56 (one residential allocation) instead of /64; rate limits,
+the reader bucket and socket caps stay at /64 (D-130.2).
+
+## D-135: The history queue is bounded by bytes and restores coalesce; mint count and insert are atomic
+(1) HistoryQueue: besides 64 jobs, the queued jobs' text bytes are bounded per document (`HISTORY_QUEUE_MAX_BYTES`,
+default 64 MiB; env `YJS_HISTORY_QUEUE_MAX_BYTES`); when either bound is hit, a Save merges as today and a Restore
+coalesces with the last queued Restore (keeping the earliest "before" and the latest "after"); anything merged away is
+logged at WARN with the document and counts. (2) Share-link minting counts active links and inserts in one SQLite
+transaction (BEGIN IMMEDIATE), so concurrent mints cannot exceed 100.

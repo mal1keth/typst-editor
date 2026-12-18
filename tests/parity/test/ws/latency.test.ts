@@ -428,7 +428,9 @@ async function attackLoop(id, base, frame, attempts) {
     const kind =
       end.reason === "applied"
         ? "applied"
-        : end.reason === "Document reset; reconnect" || end.reason === "Update too costly to apply; reconnect"
+        : end.reason === "Document reset; reconnect" ||
+            end.reason === "Update too costly to apply; reconnect" ||
+            end.reason === "Update too costly to apply; document reset" // D-133: the sender of a reset, on Rust
           ? "killed"
           : end.reason === SLOW_DOWN
             ? "frame refused"

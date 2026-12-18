@@ -38,6 +38,8 @@ const debugOnly = it.skipIf(RELEASE);
 if (RELEASE && !NODE) console.log("apply-process.test.ts: the three kill tests are debug-only (YJS_TEST_APPLY_DELAY_MS, D-091.3): skipped on the release build");
 const DOC_RESET = { code: 1013, reason: "Document reset; reconnect" };
 const TOO_COSTLY = { code: 1013, reason: "Update too costly to apply; reconnect" };
+/** D-133: the sender of the frame that reset the document gets its own reason on Rust; Node sends it DOC_RESET. */
+const SENDER_RESET = TARGET === "rust" ? { code: 1013, reason: "Update too costly to apply; document reset" } : DOC_RESET;
 const SLOW_DOWN = { code: 1013, reason: "Too many costly changes; slow down" };
 const COMPACTED = { code: 1013, reason: "Document compacted; reconnect" };
 const BIG = "1000000000000000000";
@@ -176,7 +178,7 @@ describe.skipIf(NODE)("the apply process (Rust only)", () => {
     await until(async () => (await serverText(kill, p.projectId, "main.typ", { cookie: p.owner })).includes("honest "), "honest edit applied", 10_000);
 
     const a = await runAttack(kill, p.projectId, p.attacker);
-    expect(await a.closed).toEqual(DOC_RESET);
+    expect(await a.closed).toEqual(SENDER_RESET);
     expect(await honest.closed).toEqual(DOC_RESET);
 
     // The killed frame was applied nowhere; the reset saved everything else.
@@ -197,7 +199,7 @@ describe.skipIf(NODE)("the apply process (Rust only)", () => {
   debugOnly("a second costly frame within the reset window closes only its sender", async () => {
     const p = await setup(kill, { "main.typ": "" });
     const a = await runAttack(kill, p.projectId, p.attacker);
-    expect(await a.closed).toEqual(DOC_RESET);
+    expect(await a.closed).toEqual(SENDER_RESET);
 
     // Another writer repeats the attack on the new lineage within the window.
     const second = createUser(p.db, "Second");
@@ -245,7 +247,7 @@ describe.skipIf(NODE)("the apply process (Rust only)", () => {
       type();
       await new Promise((r) => setTimeout(r, 30));
     }
-    expect(await a.closed).toEqual(DOC_RESET);
+    expect(await a.closed).toEqual(SENDER_RESET);
     // The killed process was the one that held both documents; its replacement has another pid.
     await until(() => {
       const now = workerPids(kill1);
@@ -304,7 +306,7 @@ describe.skipIf(NODE)("the apply process (Rust only)", () => {
         for (const pid of workerPids(killLarge)) if (!small.includes(pid)) seen.add(pid);
         await new Promise((r) => setTimeout(r, 30));
       }
-      expect(await conn.closed).toEqual(DOC_RESET);
+      expect(await conn.closed).toEqual(SENDER_RESET);
       return seen;
     };
 
@@ -357,7 +359,7 @@ describe.skipIf(NODE)("the apply process (Rust only)", () => {
 
     // Under the default bounds the attack is refused by its cost (its struct count), which resets the document.
     const a = await runAttack(plain, p.projectId, p.attacker);
-    expect(await a.closed).toEqual(DOC_RESET);
+    expect(await a.closed).toEqual(SENDER_RESET);
     expect(await honest.closed).toEqual(DOC_RESET);
 
     // The tab reconnects to the new lineage and restores its text with one replace (replaceText).

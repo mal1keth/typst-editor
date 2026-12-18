@@ -23,7 +23,14 @@ fn reset() -> Result<Value, (u16, String)> {
     Err((1013, proto::DOC_RESET.to_owned()))
 }
 
+/// D-133: the sender of the frame that reset the document gets its own reason, so the web client
+/// counts only refusals of its own frame; every other socket gets `reset()`.
+fn sender_reset() -> Result<Value, (u16, String)> {
+    Err((1013, proto::TOO_COSTLY_RESET.to_owned()))
+}
+
 /// D-074: an account's first strike resets the document for every socket, and starts no cooldown.
+/// D-133: the sender is closed with TOO_COSTLY_RESET, the bystander with DOC_RESET.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rf04_first_strike_still_resets() {
     let w = world();
@@ -33,7 +40,7 @@ async fn rf04_first_strike_still_resets() {
     let sa = a.next_of("sync").await.unwrap();
     b.next_of("sync").await.unwrap();
     send(&tx, &a, costly_frame(&sa, 71, 1));
-    assert_eq!(a.next_of("never").await, reset());
+    assert_eq!(a.next_of("never").await, sender_reset());
     assert_eq!(b.next_of("never").await, reset());
     until(|| tx.is_closed()).await;
     assert!(!budgets.in_cooldown("user:u"));
@@ -53,7 +60,7 @@ async fn rf04_second_strike_closes_only_the_sender() {
     let sa = a.next_of("sync").await.unwrap();
     b.next_of("sync").await.unwrap();
     send(&tx1, &a, costly_frame(&sa, 72, 1));
-    assert_eq!(a.next_of("never").await, reset());
+    assert_eq!(a.next_of("never").await, sender_reset());
     assert_eq!(b.next_of("never").await, reset());
     until(|| tx1.is_closed()).await;
     assert!(!budgets.in_cooldown("user:u"));
@@ -200,7 +207,7 @@ async fn resets_without_strikes(limits: &str, ledger: impl Fn() -> MemoryLedger)
         let sa = a.next_of("sync").await.unwrap();
         v.next_of("sync").await.unwrap();
         send(&tx, &a, one_insert(&sa, 80 + gen));
-        assert_eq!(a.next_of("never").await, reset(), "gen {gen}");
+        assert_eq!(a.next_of("never").await, sender_reset(), "gen {gen}");
         assert_eq!(v.next_of("never").await, reset(), "gen {gen}");
         until(|| tx.is_closed()).await;
         assert!(!budgets.as_ref().unwrap().in_cooldown("user:u"), "gen {gen}");

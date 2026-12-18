@@ -31,6 +31,8 @@ const FILE = "main.typ";
 const SLOW_DOWN = "Too many costly changes; slow down";
 const RESET = "Document reset; reconnect";
 const TOO_COSTLY = "Update too costly to apply; reconnect";
+/** D-133: the sender of the frame that reset the document gets its own reason on Rust; Node sends it RESET. */
+const SENDER_RESET = TARGET === "rust" ? "Update too costly to apply; document reset" : RESET;
 
 interface World {
   server: TestServer;
@@ -210,7 +212,7 @@ describe.skipIf(TARGET !== "rust")("a stream of costly updates is cut off", () =
       send(current, costly(7 + n), 1);
       const closed = await current.closed;
       if (closed.reason === SLOW_DOWN) cut = true;
-      else expect([RESET, TOO_COSTLY]).toContain(closed.reason);
+      else expect([SENDER_RESET, TOO_COSTLY]).toContain(closed.reason);
     }
     console.log(`refused frames drained the identity's bucket after ${n} sessions`);
     expect(cut).toBe(true);
@@ -312,7 +314,7 @@ describe.skipIf(TARGET !== "rust")("the budget follows the account, and the proc
       send(c, batch(serverClientOf(sync), 0), 1);
       const closed = await c.closed;
       expect(closed.code).toBe(1013);
-      expect([RESET, TOO_COSTLY]).toContain(closed.reason);
+      expect([SENDER_RESET, TOO_COSTLY]).toContain(closed.reason);
       expect(c.messages.filter((m) => m.type === "saved" && m.seq !== undefined)).toHaveLength(0);
     };
 

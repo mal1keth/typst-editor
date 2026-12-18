@@ -325,11 +325,13 @@ impl Actor {
         let owner_is_guest =
             env.handle.block_on(persist::owner_is_guest_or_unknown(&env.persist.db, &env.project_id));
         // SWARM-PATCH(L0): the history queue's size is Limits::history_queue_max (YJS_HISTORY_QUEUE_MAX).
-        let history = HistoryQueue::with_max(
+        // SWARM-PATCH(R11-H): also pass the byte bound (D-135).
+        let history = HistoryQueue::with_limits(
             env.persist.db.clone(),
             env.handle.clone(),
             env.budgets.clone(),
             env.limits.history_queue_max,
+            env.limits.history_queue_max_bytes,
         );
         let mirror = Mirror::new(env.pool.clone(), env.handle.clone(), env.gen);
         let (own, own_rx) = mpsc::unbounded_channel();
