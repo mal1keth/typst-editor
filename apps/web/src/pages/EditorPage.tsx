@@ -1,4 +1,4 @@
-import { useLayoutEffect, useState, type ReactNode } from "react";
+import { useLayoutEffect, useState } from "react";
 import { Navigate, useLocation, useNavigate, useParams } from "react-router";
 import { ApiError } from "@/lib/api";
 import { useAuthStore } from "@/stores/authStore";
@@ -7,23 +7,8 @@ import { useDocumentTitle } from "@/hooks/useDocumentTitle";
 import { EditorLayout } from "@/components/Layout/EditorLayout";
 import { GuestBar } from "@/components/Layout/GuestBar";
 import { Button, ButtonLink } from "@/components/ui/Button";
-import { PublicNav, SkipLink } from "@/components/Templates/PublicNav";
 import { PageLoading } from "./PageLoading";
-
-/** Public-page shell for when the document cannot be opened. */
-function DocumentUnavailable({ children }: { children: ReactNode }) {
-  return (
-    <div className="min-h-screen bg-ground text-ink">
-      <SkipLink />
-      <PublicNav />
-      <main id="main" tabIndex={-1} className="mx-auto max-w-[1120px] px-4 pt-12 pb-16 outline-none sm:px-6 sm:pt-16">
-        <div className="flex max-w-md flex-col items-start gap-4">{children}</div>
-      </main>
-    </div>
-  );
-}
-
-const heading = "font-serif text-[34px] leading-tight font-semibold";
+import { UnavailablePage } from "./PublicPage";
 
 /** A 401: the session ended (it expired, or the guest was cleaned up). */
 const sessionEnded = (err: unknown) => err instanceof ApiError && err.status === 401;
@@ -80,8 +65,7 @@ export function EditorPage() {
       loadError instanceof ApiError && (loadError.status === 403 || loadError.status === 404);
     if (unavailable) {
       return (
-        <DocumentUnavailable>
-          <h1 className={heading}>This document isn’t available</h1>
+        <UnavailablePage title="This document isn’t available">
           <p className="text-[15px] leading-6 text-muted">
             It may have been deleted, or it belongs to another account.
           </p>
@@ -96,12 +80,11 @@ export function EditorPage() {
               </ButtonLink>
             )}
           </div>
-        </DocumentUnavailable>
+        </UnavailablePage>
       );
     }
     return (
-      <DocumentUnavailable>
-        <h1 className={heading}>We couldn’t open this document.</h1>
+      <UnavailablePage title="We couldn’t open this document.">
         <Button
           variant="primary"
           size="lg"
@@ -112,7 +95,7 @@ export function EditorPage() {
         >
           Retry
         </Button>
-      </DocumentUnavailable>
+      </UnavailablePage>
     );
   }
 
