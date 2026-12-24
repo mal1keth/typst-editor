@@ -498,7 +498,7 @@ export const PreviewPanel = memo(function PreviewPanel({
       }
 
       const draw = perf?.begin(win ? "tp:render-overlay" : "tp:render-page");
-      const detail = { page: idx, artifactId, ...(win && { ppp, width: win.width, height: win.height }) };
+      const detail = perf && { page: idx, artifactId, ...(win && { ppp, width: win.width, height: win.height }) };
       try {
         const ok = await doc.use((session) =>
           doc.renderer.renderCanvas({
@@ -537,7 +537,7 @@ export const PreviewPanel = memo(function PreviewPanel({
       if (busy && busy.artifactId === artifactId && busy.ppp === ppp) return "skipped"; // another pass draws it
       const mine = { artifactId, ppp };
       inFlight.set(idx, mine);
-      const result = await drawCanvas(idx, ppp, null, (canvas, div, page) => {
+      const attach = (canvas: HTMLCanvasElement, div: HTMLDivElement, page: PageInfo) => {
         const scale = displayScale(widthNow(), page.width, ppp);
         const wrapper = wrap(canvas, `position:absolute;top:0;left:0;transform-origin:0px 0px;transform:scale(${scale})`);
 
@@ -566,9 +566,12 @@ export const PreviewPanel = memo(function PreviewPanel({
           const want = desired(idx, sharpRef.current, visibleRef.current);
           if (ppp > want) downscaleTo(idx, want);
         }
-      });
-      if (inFlight.get(idx) === mine) inFlight.delete(idx);
-      return result;
+      };
+      try {
+        return await drawCanvas(idx, ppp, null, attach);
+      } finally {
+        if (inFlight.get(idx) === mine) inFlight.delete(idx);
+      }
     };
 
     // Draw the window `win` of a page at `ppp` into its own canvas, over the base.
@@ -650,8 +653,8 @@ export const PreviewPanel = memo(function PreviewPanel({
       return true;
     };
     void (async () => {
-      const finished =
-        (await drawAll(pass1, nextFrame, drawVisible)) && (await drawAll(pass2, idle, (idx) => drawPage(idx, desired(idx))));
+      let finished = await drawAll(pass1, nextFrame, drawVisible);
+      if (finished) finished = await drawAll(pass2, idle, (idx) => drawPage(idx, desired(idx)));
       batch?.end({ artifactId, pages: drawnNow, cancelled: !finished || cancelled });
     })();
 
