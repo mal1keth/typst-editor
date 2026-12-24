@@ -81,8 +81,10 @@ impl Thumbnails {
         let dir = render::thumbnails_dir(&self.inner.config);
         let cleanup_dir = dir.clone();
         let cleaned = tokio::task::spawn_blocking(move || remove_stale_temp_files(&cleanup_dir)).await;
-        if let Err(e) = cleaned.unwrap_or_else(|e| Err(e.into())) {
-            tracing::warn!("Thumbnails: could not remove leftover temp files: {e}");
+        match cleaned {
+            Ok(Err(e)) => tracing::warn!("Thumbnails: could not remove leftover temp files: {e}"),
+            Err(e) => tracing::warn!("Thumbnails: could not remove leftover temp files: {e}"),
+            Ok(Ok(())) => {}
         }
         let rows = self
             .inner

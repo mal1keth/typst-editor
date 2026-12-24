@@ -37,8 +37,8 @@ impl V2Charge {
     }
 }
 
-/// A field holds the environment variable of the same name in capitals (some durations leave out its `_MS`);
-/// `from_lookup` has each default and how the value is read.
+/// Most fields hold the environment variable of the same name in capitals (some durations leave out its
+/// `_MS`); `from_lookup` has each default and how the value is read.
 #[derive(Debug, Clone)]
 pub struct Config {
     pub port: u16,
@@ -93,12 +93,13 @@ pub struct Config {
     pub yjs_reader_pool_pct: u64,
     /// The predicted apply (ms at 1×) above which a frame goes to the LARGE apply process (D-093.2).
     pub yjs_large_frame_ms: u64,
-    /// The socket's buffers, and what a socket is charged for them (D-101, D-102).
+    /// The largest message a read-only socket may send (D-101).
     pub yjs_reader_max_message_bytes: usize,
+    /// The socket's buffers, and what a socket is charged for them (D-102).
     pub yjs_ws_read_buffer_bytes: usize,
     pub yjs_ws_fragment_bytes: usize,
     pub yjs_socket_overhead_bytes: u64,
-    /// Partly received messages (D-101, D-121.2) and stalled connections (D-101, D-102, D-134.1).
+    /// Partly received messages (D-101, D-121.2, D-134.1) and stalled connections (D-101, D-102).
     pub yjs_partial_free_bytes: u64,
     pub yjs_partial_budget_bytes: u64,
     pub yjs_partial_ip_bytes: u64,
@@ -107,7 +108,7 @@ pub struct Config {
     pub yjs_partial_max_ms: Duration,
     pub yjs_partial_evict_age_ms: Duration,
     pub yjs_partial_progress_floor_bytes_per_s: u64,
-    /// Caps on sockets and live documents (D-104, D-116).
+    /// Caps on sockets and live documents, and what a live document is charged (D-104, D-116).
     pub yjs_max_sockets_per_ip: usize,
     pub yjs_max_sockets_per_identity: usize,
     pub yjs_max_sockets_per_project: usize,
@@ -123,7 +124,7 @@ pub struct Config {
     /// Presence is coalesced above this many sockets, and flushed this often (D-105).
     pub yjs_presence_coalesce_above: usize,
     pub yjs_presence_flush_ms: Duration,
-    /// D-117.1.
+    /// A frame in flight counts this many times its bytes in the ledger (D-117.1).
     pub yjs_inflight_ledger_weight: u64,
     /// The history queue of one document (D-108.2, D-135) and of the process (D-209).
     pub yjs_history_queue_max: usize,
@@ -136,7 +137,7 @@ pub struct Config {
     pub yjs_binary_frame_factor: u64,
     /// Lag-shedding threshold; 0 = off (D-220).
     pub yjs_shed_lag_ms: u64,
-    /// Share links an account may mint and a project may have active (D-107).
+    /// Share links an account may mint and may have active (D-107).
     pub share_link_mint_per_hour: u32,
     pub share_link_mint_per_day: u32,
     pub share_link_max_active: u32,
