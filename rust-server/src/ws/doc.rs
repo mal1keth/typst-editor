@@ -772,7 +772,8 @@ impl Actor {
         );
         let txn = self.doc.transact();
         let local = txn.state_vector();
-        // D-228: every missing clock unit is at least one byte of diff, so a gap over the cap cannot fit.
+        // D-228: every missing clock unit is at least one byte of diff, so a gap over the cap
+        // cannot fit.
         let missing = local.iter().fold(0u64, |n, (c, k)| n.saturating_add(u64::from(k.saturating_sub(remote.get(c)))));
         if missing > DIFF_SYNC_MAX_BYTES as u64 {
             return None;

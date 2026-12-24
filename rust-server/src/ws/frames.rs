@@ -212,9 +212,9 @@ impl Actor {
     /// session, identity and the process; a refusal closes it (a no-op if it is closed already).
     fn charge_gate(&mut self, i: usize, took: Duration) {
         let c = &self.conns[i];
-        let ms = ms(took.max(MIN_GATE_CHARGE));
+        let took_ms = ms(took.max(MIN_GATE_CHARGE));
         // D-119.2: a gate-only frame charged over 25 ms is expensive.
-        if let Err(r) = self.env.budgets.charge_marked(&c.seq_key, &c.identity, ms, gate_is_expensive(ms)) {
+        if let Err(r) = self.env.budgets.charge_marked(&c.seq_key, &c.identity, took_ms, gate_is_expensive(took_ms)) {
             if !self.conns[i].closed {
                 self.budget_close(i, r);
             }
