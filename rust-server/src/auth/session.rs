@@ -76,6 +76,18 @@ pub fn forbid_guest(s: &Session) -> Result<(), AppError> {
     Ok(())
 }
 
+/// `require_auth`, then `require_project_access`.
+pub async fn authorize(
+    state: &AppState,
+    headers: &HeaderMap,
+    project_id: &str,
+    min: Permission,
+) -> Result<Session, AppError> {
+    let s = require_auth(state, headers).await?;
+    require_project_access(state, &s, project_id, min).await?;
+    Ok(s)
+}
+
 pub async fn require_project_access(
     state: &AppState,
     s: &Session,

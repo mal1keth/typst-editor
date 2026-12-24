@@ -681,7 +681,7 @@ Limits-backed ones are the `Limits` fields; `Config` holds the rest.
 | `YJS_TRIM_CHECK_MS` | 10000 | ms | D-221 | How often the server reads the ledger for the trim check; Config only. |
 | `SHARE_LINK_MINT_PER_HOUR` | 60 | links per account per hour | D-107 | Over it: 429 with Retry-After; Config only. |
 | `SHARE_LINK_MINT_PER_DAY` | 500 | links per account per day | D-107 | The same over a day; Config only. |
-| `SHARE_LINK_MAX_ACTIVE` | 100 | links per project | D-107 | Active share links a project may hold; Config only. |
+| `SHARE_LINK_MAX_ACTIVE` | 100 | links per account | D-107 | Active share links an account may hold; Config only. |
 | `ACCOUNT_QUOTA_MB` | 1024 (0 = off) | MiB | D-440, D-443 | Disk an account may use: the bytes on disk of every project it owns plus those projects' edit history (D-443.1). A growing write over it is refused: HTTP 413 `quota_exceeded` ("Storage limit reached: your documents and their edit history can use up to <N> MB. Delete documents you no longer need to free space.", D-444.10), WebSocket close 1009. Every file and folder counts at least 4 KiB (D-444.5). Guests are under it too. |
 | `MIN_FREE_DISK_MB` | 256 (0 = off) | MiB | D-440, D-443 | Free space `DATA_DIR`'s filesystem must keep. A growing write that would leave less is refused: HTTP 507 `disk_full`. The same guard refuses growth while free inodes are below 20,000 (a constant, not a setting; off when this is 0). WebSocket saves are not refused by it (D-444.7). Writes that do not grow always pass. |
 | `HISTORY_PROJECT_MAX_MB` | 64 (0 = no pruning) | MiB | D-443.2 | Edit-history budget per project of a registered account. `record_edit` deletes the oldest entries (never the entry just recorded, D-444.1) until the project is within it. |

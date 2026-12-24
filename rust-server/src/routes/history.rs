@@ -9,9 +9,10 @@ use axum::{Json, Router};
 use rusqlite::params;
 use serde_json::{json, Value};
 
-use crate::auth::session::{require_auth, require_project_access};
+use crate::auth::session::authorize;
 use crate::db::models::Permission;
 use crate::error::AppError;
+use crate::routes::projects::{project_id_from_uri, raw_tail};
 use crate::security::paths::decode_path_tail;
 use crate::state::AppState;
 
@@ -55,12 +56,17 @@ fn sql_int(v: Option<i128>) -> Result<i64, AppError> {
     }
 }
 
-fn limit_param(q: &HashMap<String, String>, default: &str, max: i128) -> Result<i64, AppError> {
-    let raw = match q.get("limit") {
-        Some(s) if !s.is_empty() => s.as_str(),
-        _ => default,
+fn int_param(q: &HashMap<String, String>, name: &str, default: i128, max: i128) -> Result<i64, AppError> {
+    let value = match q.get(name) {
+        Some(s) if !s.is_empty() => parse_int(s),
+        _ => Some(default),
     };
-    sql_int(parse_int(raw).map(|v| v.min(max)))
+    sql_int(value.map(|v| v.min(max)))
+}
+
+/// The author shown for an entry: "Unknown" without a name.
+fn author(display_name: Option<String>) -> String {
+    display_name.filter(|name| !name.is_empty()).unwrap_or_else(|| "Unknown".to_string())
 }
 
 async fn list_history(
@@ -69,14 +75,9 @@ async fn list_history(
     Path(project_id): Path<String>,
     Query(q): Query<HashMap<String, String>>,
 ) -> Result<Json<Value>, AppError> {
-    let s = require_auth(&state, &headers).await?;
-    require_project_access(&state, &s, &project_id, Permission::Read).await?;
-    let limit = limit_param(&q, "50", 200)?;
-    let offset_raw = match q.get("offset") {
-        Some(s) if !s.is_empty() => s.as_str(),
-        _ => "0",
-    };
-    let offset = sql_int(parse_int(offset_raw))?;
+    authorize(&state, &headers, &project_id, Permission::Read).await?;
+    let limit = int_param(&q, "limit", 50, 200)?;
+    let offset = int_param(&q, "offset", 0, i128::MAX)?;
     let out = state
         .db
         .call(move |c| {
@@ -97,38 +98,33 @@ async fn list_history(
                  ORDER BY MAX(h.created_at) DESC
                  LIMIT ?2 OFFSET ?3",
             )?;
-            #[allow(clippy::type_complexity)]
-            let rows: Vec<(String, Option<String>, String, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>)> =
-                stmt.query_map(params![project_id, limit, offset], |r| {
-                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?))
-                })?
-                .collect::<Result<_, _>>()?;
             let mut files_stmt = c.prepare(
                 "SELECT DISTINCT ehf.file_path, ehf.diff_type
                  FROM edit_history_files ehf
                  INNER JOIN edit_history eh ON ehf.history_id = eh.id
                  WHERE eh.group_id = ?1",
             )?;
-            let mut groups = Vec::with_capacity(rows.len());
-            for (group_id, user_id, source, summary, first, last, display_name, avatar_url) in rows {
-                let files: Vec<Value> = files_stmt
-                    .query_map([&group_id], |r| {
-                        Ok(json!({ "path": r.get::<_, String>(0)?, "diffType": r.get::<_, String>(1)? }))
-                    })?
-                    .collect::<Result<_, _>>()?;
-                let display = display_name.filter(|d| !d.is_empty()).unwrap_or_else(|| "Unknown".to_string());
-                groups.push(json!({
-                    "groupId": group_id,
-                    "userId": user_id,
-                    "displayName": display,
-                    "avatarUrl": avatar_url,
-                    "source": source,
-                    "summary": summary,
-                    "changedFiles": files,
-                    "createdAt": first,
-                    "lastEditAt": last,
-                }));
-            }
+            let groups = stmt
+                .query_map(params![project_id, limit, offset], |r| {
+                    let group_id: String = r.get(0)?;
+                    let files: Vec<Value> = files_stmt
+                        .query_map([&group_id], |f| {
+                            Ok(json!({ "path": f.get::<_, String>(0)?, "diffType": f.get::<_, String>(1)? }))
+                        })?
+                        .collect::<Result<_, _>>()?;
+                    Ok(json!({
+                        "groupId": group_id,
+                        "userId": r.get::<_, Option<String>>(1)?,
+                        "displayName": author(r.get(6)?),
+                        "avatarUrl": r.get::<_, Option<String>>(7)?,
+                        "source": r.get::<_, String>(2)?,
+                        "summary": r.get::<_, Option<String>>(3)?,
+                        "changedFiles": files,
+                        "createdAt": r.get::<_, Option<String>>(4)?,
+                        "lastEditAt": r.get::<_, Option<String>>(5)?,
+                    }))
+                })?
+                .collect::<Result<_, _>>()?;
             Ok(Value::Array(groups))
         })
         .await?;
@@ -140,8 +136,7 @@ async fn group_detail(
     headers: HeaderMap,
     Path((project_id, group_id)): Path<(String, String)>,
 ) -> Result<Json<Value>, AppError> {
-    let s = require_auth(&state, &headers).await?;
-    require_project_access(&state, &s, &project_id, Permission::Read).await?;
+    authorize(&state, &headers, &project_id, Permission::Read).await?;
     let gid = group_id.clone();
     let entries = state
         .db
@@ -182,21 +177,10 @@ async fn file_history(
     uri: OriginalUri,
     Query(q): Query<HashMap<String, String>>,
 ) -> Result<Json<Value>, AppError> {
-    // The wildcard tail is decoded by hand (D-027), so the id comes from the raw path too:
-    // axum's Path extractor would reject a malformed tail with its own text.
-    let project_id = uri
-        .0
-        .path()
-        .strip_prefix("/api/projects/")
-        .and_then(|r| r.split('/').next())
-        .map(|seg| percent_encoding::percent_decode_str(seg).decode_utf8_lossy().into_owned())
-        .unwrap_or_default();
-    let s = require_auth(&state, &headers).await?;
-    require_project_access(&state, &s, &project_id, Permission::Read).await?;
-    let prefix = format!("/api/projects/{project_id}/history/file/");
-    let raw = uri.0.path().strip_prefix(prefix.as_str()).unwrap_or("");
-    let file_path = decode_path_tail(raw)?;
-    let limit = limit_param(&q, "20", 100)?;
+    let project_id = project_id_from_uri(&uri);
+    authorize(&state, &headers, &project_id, Permission::Read).await?;
+    let file_path = decode_path_tail(raw_tail(&uri, &project_id, "history/file"))?;
+    let limit = int_param(&q, "limit", 20, 100)?;
     let out = state
         .db
         .call(move |c| {
@@ -220,11 +204,10 @@ async fn file_history(
             )?;
             let rows: Vec<Value> = stmt
                 .query_map(params![project_id, file_path, limit], |r| {
-                    let display: Option<String> = r.get(6)?;
                     Ok(json!({
                         "groupId": r.get::<_, String>(0)?,
                         "userId": r.get::<_, Option<String>>(1)?,
-                        "displayName": display.filter(|d| !d.is_empty()).unwrap_or_else(|| "Unknown".to_string()),
+                        "displayName": author(r.get(6)?),
                         "avatarUrl": r.get::<_, Option<String>>(7)?,
                         "source": r.get::<_, String>(2)?,
                         "diffType": r.get::<_, String>(4)?,
