@@ -10,17 +10,17 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
-use rusqlite::params;
 use serde_json::{json, Value};
 use tokio::sync::OwnedMutexGuard;
 
 use crate::auth::session::{authorize, require_auth};
 use crate::db::models::{get_project, Permission, ProjectRow, PROJECT_COLUMNS};
 use crate::error::AppError;
-use crate::guests::{guest_at_project_limit, GUEST_PROJECT_LIMIT, guest_limit_error, guest_write_limit_error, project_owner_is_guest};
+use crate::guests::{guest_at_project_limit, guest_limit_error, guest_write_limit_error, project_owner_is_guest};
 use crate::history::{record_edit, DiffType, EditSource, FileChange, RecordEdit};
 use crate::http::json::{field, js_trim, opt_str, truthy, JsonBody};
 use crate::line_endings::{apply_eol, detect_eol, normalize_eol};
+use crate::new_project::{insert_project, remove_new_project, NewProject};
 use crate::quota;
 use crate::routes::file_ops::{exists_conflict, parent_blocked};
 use crate::routes::project_read::{all_files_body, file_not_found, file_response, project_with_files};
@@ -98,7 +98,7 @@ pub fn router() -> Router<AppState> {
         .route("/api/projects/{project_id}/download/{*path}", get(download))
 }
 
-pub(crate) fn bad(msg: &str) -> AppError {
+pub(crate) fn bad(msg: impl std::fmt::Display) -> AppError {
     AppError::json(StatusCode::BAD_REQUEST, msg)
 }
 
@@ -251,55 +251,28 @@ async fn create_project(
     // Validate before the insert (D-031 b): no orphan row for an unsafe mainFile.
     resolve_project_path(state.storage.projects_dir(), &id, Some(&main_file))?;
     // D-440: the starter document counts against the account quota and the free-disk guard.
-    let starter_bytes = starter_document(&name).len() as u64;
-    quota::ensure(quota::check_owner_write(&state.db, &state.storage, &s.user_id, starter_bytes, 0).await?)?;
-    // D-043: a guest's count check and the INSERT are one IMMEDIATE transaction.
-    let (i, n, o, f, guest) = (id.clone(), name.clone(), s.user_id.clone(), main_file.clone(), s.is_guest);
-    let max_projects = state.storage.quota().max_projects();
-    state
-        .db
-        .call(move |c| {
-            let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-            if guest {
-                let owned: i64 =
-                    tx.query_row("SELECT count(*) FROM projects WHERE owner_id = ?1", [&o], |r| r.get(0))?;
-                if owned >= GUEST_PROJECT_LIMIT {
-                    return Err(guest_limit_error());
-                }
-            }
-            crate::templates::project_limit_in_tx(&tx, &o, guest, max_projects)?;
-            tx.execute(
-                "INSERT INTO projects (id, name, owner_id, main_file) VALUES (?1, ?2, ?3, ?4)",
-                params![i, n, o, f],
-            )?;
-            tx.execute(
-                "INSERT INTO project_files (id, project_id, path, is_directory, size_bytes) VALUES (?1, ?2, ?3, 0, 0)",
-                params![nanoid::nanoid!(), i, f],
-            )?;
-            tx.commit()?;
-            Ok(())
+    let starter = starter_document(&name);
+    quota::ensure(quota::check_owner_write(&state.db, &state.storage, &s.user_id, starter.len() as u64, 0).await?)?;
+    let new = NewProject {
+        id: id.clone(),
+        name,
+        owner_id: s.user_id,
+        main_file: main_file.clone(),
+        copied_from_template: None,
+        files: vec![(main_file.clone(), false, Some(0))],
+    };
+    let project = insert_project(&state, s.is_guest, new).await?;
+    let written = state
+        .storage
+        .with_path(&id, &main_file, move |st, id, path| {
+            st.ensure_project_dir(id)?;
+            st.write_file(id, path, starter.as_bytes())
         })
-        .await?;
-    let (st, i, f, text) = (state.storage.clone(), id.clone(), main_file, starter_document(&name));
-    let written = blocking(move || {
-        st.ensure_project_dir(&i)?;
-        st.write_file(&i, &f, text.as_bytes())
-    })
-    .await;
+        .await;
     if let Err(e) = written {
-        let i = id.clone();
-        let _ = state
-            .db
-            .call(move |c| {
-                c.execute("DELETE FROM projects WHERE id = ?1", [i])?;
-                Ok(())
-            })
-            .await;
-        let st = state.storage.clone();
-        let _ = blocking(move || st.delete_project_dir(&id)).await;
+        remove_new_project(&state, id).await;
         return Err(e);
     }
-    let project = load_project(&state, &id).await?;
     Ok((StatusCode::CREATED, Json(project_value(&project)?)))
 }
 

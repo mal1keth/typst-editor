@@ -3,7 +3,7 @@
 use std::net::SocketAddr;
 
 use axum::extract::{ConnectInfo, OriginalUri, Path, State};
-use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
+use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -13,6 +13,7 @@ use crate::auth::session::find_session_user;
 use crate::db::models::ProjectRow;
 use crate::error::AppError;
 use crate::guests::{create_guest_user, guest_at_project_limit, guest_limit_error, issue_guest_session};
+use crate::http::cookies::with_cookies;
 use crate::routes::project_read::{all_files_body, file_response, project_with_files};
 use crate::security::rate_limit::guest_create_limit;
 use crate::security::same_origin::check_same_origin;
@@ -69,9 +70,7 @@ async fn project(State(state): State<AppState>, Path(slug): Path<String>) -> Res
 
 async fn files_all(State(state): State<AppState>, Path(slug): Path<String>) -> Result<Json<Value>, AppError> {
     let template = template_for(&state, &slug).await?;
-    let st = state.clone();
-    let v = all_files_body(&st, &template.id).await?;
-    Ok(Json(v))
+    Ok(Json(all_files_body(&state, &template.id).await?))
 }
 
 async fn file(State(state): State<AppState>, uri: OriginalUri) -> Result<Response, AppError> {
@@ -93,11 +92,8 @@ async fn thumbnail(State(state): State<AppState>, Path(slug): Path<String>) -> R
     let not_found = || AppError::json(StatusCode::NOT_FOUND, "Thumbnail not found");
     let file = state.thumbnails.thumbnail_file(&slug).map_err(|_| not_found())?;
     let png = tokio::fs::read(&file).await.map_err(|_| not_found())?;
-    let mut res = (StatusCode::OK, png).into_response();
-    res.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("image/png"));
-    res.headers_mut()
-        .insert(header::CACHE_CONTROL, HeaderValue::from_static("public, max-age=300"));
-    Ok(res)
+    let headers = [(header::CONTENT_TYPE, "image/png"), (header::CACHE_CONTROL, "public, max-age=300")];
+    Ok((headers, png).into_response())
 }
 
 /// Copy a template into the caller's account; a caller without a usable session gets a new
@@ -117,33 +113,31 @@ async fn copy(
         if s.is_guest && guest_at_project_limit(&state.db, &s.user_id).await? {
             return Err(guest_limit_error());
         }
-        return match copy_template_for(&state, &slug, &s.user_id, s.is_guest).await {
-            Ok(p) => Ok((StatusCode::CREATED, Json(json!({ "projectId": p.id }))).into_response()),
-            Err(CopyError::NotFound) => Err(gone()),
-            Err(CopyError::Other(e)) => Err(e),
-        };
+        let project = copy_template_for(&state, &slug, &s.user_id, s.is_guest).await.map_err(copy_error)?;
+        return Ok(copied(&project));
     }
 
     guest_create_limit(&state, &headers, Some(peer))?;
 
     let guest_id = create_guest_user(&state.db).await?;
-    let project_id = match copy_template_for(&state, &slug, &guest_id, false).await {
-        Ok(p) => p.id,
-        Err(err) => {
+    let project = match copy_template_for(&state, &slug, &guest_id, false).await {
+        Ok(project) => project,
+        Err(e) => {
             // Nothing references the new guest yet (copy_template cleans up after itself).
-            let gid = guest_id.clone();
-            let _ = state
-                .db
-                .call(move |c| Ok(c.execute("DELETE FROM users WHERE id = ?1", [gid])?))
-                .await;
-            return Err(match err {
-                CopyError::NotFound => gone(),
-                CopyError::Other(e) => e,
-            });
+            let _ = state.db.execute("DELETE FROM users WHERE id = ?1", [guest_id]).await;
+            return Err(copy_error(e));
         }
     };
-    let cookie = issue_guest_session(&state.config, &guest_id);
-    let mut res = (StatusCode::CREATED, Json(json!({ "projectId": project_id }))).into_response();
-    res.headers_mut().append(header::SET_COOKIE, cookie);
-    Ok(res)
+    Ok(with_cookies(copied(&project), [issue_guest_session(&state.config, &guest_id)]))
+}
+
+fn copied(project: &ProjectRow) -> Response {
+    (StatusCode::CREATED, Json(json!({ "projectId": project.id }))).into_response()
+}
+
+fn copy_error(e: CopyError) -> AppError {
+    match e {
+        CopyError::NotFound => gone(),
+        CopyError::Other(e) => e,
+    }
 }

@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 use axum::http::StatusCode;
 use rusqlite::OptionalExtension;
 
+use crate::db::users::{count_projects, is_guest};
 use crate::db::Db;
 use crate::error::AppError;
 use crate::storage::Storage;
@@ -758,17 +759,7 @@ pub async fn check_project_count(
     }
     let owner_id = owner_id.to_string();
     let (guest, count) = db
-        .call(move |conn| {
-            let provider: Option<String> = conn
-                .query_row("SELECT auth_provider FROM users WHERE id = ?1", [&owner_id], |r| r.get(0))
-                .optional()?;
-            let count: i64 = conn.query_row(
-                "SELECT COUNT(*) FROM projects WHERE owner_id = ?1 AND is_template = 0",
-                [&owner_id],
-                |r| r.get(0),
-            )?;
-            Ok((provider.as_deref() == Some("guest"), count.max(0) as u64))
-        })
+        .call(move |c| Ok((is_guest(c, &owner_id)? == Some(true), count_projects(c, &owner_id)?)))
         .await?;
     if guest || count.saturating_add(adding) <= limit {
         return Ok(None);
