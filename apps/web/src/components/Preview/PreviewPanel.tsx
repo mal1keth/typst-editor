@@ -1,7 +1,7 @@
-import { useRef, useState, useCallback, useEffect, useMemo, memo } from "react";
+import { useRef, useState, useCallback, useEffect, useMemo, memo, type RefObject } from "react";
 import { flushSync } from "react-dom";
 import type { PageInfo } from "@myriaddreamin/typst.ts/dist/esm/internal.types.mjs";
-import { perf, type PerfSpan } from "@/lib/perf";
+import { perf } from "@/lib/perf";
 import type { RenderDoc } from "@/lib/render-doc";
 import { shouldAttach, staleToClear } from "@/lib/page-cache";
 import { clientToPagePoint, pagePointToContent, type PagePoint } from "./previewPoint";
@@ -25,7 +25,7 @@ import {
 } from "./renderScale";
 import { windowedContext } from "./windowedContext";
 import { JumpMarker } from "./JumpMarker";
-import { createHoverController, type HoverController } from "./hoverController";
+import { createHoverController } from "./hoverController";
 import { HoverHighlight } from "./HoverHighlight";
 import type { TextBox } from "@/lib/jump";
 import { clampZoom, gestureZoom, pointToKeep, scrollToKeep, stepZoomPreset, wheelDeltaPixels, wheelZoomFactor, type KeptPoint } from "./zoom";
@@ -57,14 +57,7 @@ const SHARP_MODE = (() => {
 
 // navigator.deviceMemory (Chromium only), read once on load: low-memory devices
 // keep fewer pages and cap the sharp scale. Unknown means the defaults.
-const DEVICE = (() => {
-  try {
-    if (typeof navigator === "undefined") return deviceLimits(undefined);
-    return deviceLimits((navigator as Navigator & { deviceMemory?: number }).deviceMemory);
-  } catch {
-    return deviceLimits(undefined);
-  }
-})();
+const DEVICE = deviceLimits((navigator as Navigator & { deviceMemory?: number }).deviceMemory);
 const PADDING = 24;
 
 const zoomButton =
@@ -94,6 +87,22 @@ interface PageOverlay {
   wrapper: HTMLDivElement;
 }
 
+/** Gives a canvas's memory back now instead of at the next garbage collection. */
+function freeCanvas(canvas: HTMLCanvasElement): void {
+  canvas.width = 0;
+  canvas.height = 0;
+}
+
+/** Calls `onScroll` (which must be stable, or it is attached again) on every scroll of the element. */
+function useScrollListener(ref: RefObject<HTMLElement | null>, onScroll: () => void): void {
+  useEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    el.addEventListener("scroll", onScroll, { passive: true });
+    return () => el.removeEventListener("scroll", onScroll);
+  }, [ref, onScroll]);
+}
+
 /** Safari's non-standard pinch event (gesturestart / gesturechange / gestureend). */
 interface SafariGestureEvent extends UIEvent {
   scale: number;
@@ -117,13 +126,12 @@ export const PreviewPanel = memo(function PreviewPanel({
   // one it settles, and visible pages redraw at their scale. `settled.zoom` is
   // the zoom it last settled at.
   const settledRef = useRef(true);
-  const settleTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const settleTimerRef = useRef<ReturnType<typeof setTimeout>>(undefined);
   const [settled, setSettled] = useState({ zoom: 1, tick: 0 });
   const unsettle = useCallback(() => {
     settledRef.current = false;
-    if (settleTimerRef.current) clearTimeout(settleTimerRef.current);
+    clearTimeout(settleTimerRef.current);
     settleTimerRef.current = setTimeout(() => {
-      settleTimerRef.current = null;
       settledRef.current = true;
       setSettled((s) => ({ zoom: zoomRef.current, tick: s.tick + 1 }));
     }, SETTLE_MS);
@@ -138,61 +146,42 @@ export const PreviewPanel = memo(function PreviewPanel({
   // Refs to page container divs
   const pageRefsMap = useRef<Map<number, HTMLDivElement>>(new Map());
   // The jump marker is a plain DOM node in a page div (releasing a page wipes the div, so it is re-appended).
-  const markerRef = useRef<JumpMarker | null>(null);
-  if (markerRef.current === null) markerRef.current = new JumpMarker();
-  useEffect(() => () => markerRef.current?.drop(), []);
+  const [marker] = useState(() => new JumpMarker());
+  useEffect(() => () => marker.drop(), [marker]);
 
   // Hover highlight: one controller and one node per panel.
   const textAtRef = useRef(textAt);
   textAtRef.current = textAt;
-  const highlightRef = useRef<HoverHighlight | null>(null);
-  if (highlightRef.current === null) highlightRef.current = new HoverHighlight();
-  const hoverRef = useRef<HoverController | null>(null);
-  if (hoverRef.current === null) {
-    hoverRef.current = createHoverController({
+  const [highlight] = useState(() => new HoverHighlight());
+  const [hover] = useState(() =>
+    createHoverController({
       hitTest: (page, x, y) =>
         textAtRef.current?.(page, x, y, drawnRef.current.get(page)?.artifactId ?? -1) ?? Promise.resolve(null),
       onChange: (hit) => {
         const host = hit ? pageRefsMap.current.get(hit.page) : undefined;
-        if (hit && host) highlightRef.current?.show(hit, host);
-        else highlightRef.current?.clear();
+        if (hit && host) highlight.show(hit, host);
+        else highlight.clear();
       },
-    });
-  }
+    }),
+  );
   useEffect(
     () => () => {
-      hoverRef.current?.clear();
-      highlightRef.current?.clear();
+      hover.clear();
+      highlight.clear();
     },
-    [],
+    [hover, highlight],
   );
 
   useEffect(() => {
-    hoverRef.current?.clear();
-  }, [pages, zoom]);
+    hover.clear();
+  }, [hover, pages, zoom]);
   useEffect(() => {
-    if (!textAt) hoverRef.current?.clear();
-  }, [textAt]);
+    if (!textAt) hover.clear();
+  }, [hover, textAt]);
 
-  // Any scroll of the container drops the highlight.
-  useEffect(() => {
-    const el = scrollRef.current;
-    if (!el) return;
-    const onScrollClear = () => hoverRef.current?.clear();
-    el.addEventListener("scroll", onScrollClear, { passive: true });
-    return () => el.removeEventListener("scroll", onScrollClear);
-  }, []);
-
-  // Scrolling unsettles the view.
-  useEffect(() => {
-    const el = scrollRef.current;
-    if (!el) return;
-    el.addEventListener("scroll", unsettle, { passive: true });
-    return () => {
-      el.removeEventListener("scroll", unsettle);
-      if (settleTimerRef.current) clearTimeout(settleTimerRef.current);
-    };
-  }, [unsettle]);
+  useScrollListener(scrollRef, hover.clear);
+  useScrollListener(scrollRef, unsettle);
+  useEffect(() => () => clearTimeout(settleTimerRef.current), []);
 
   // Track container width
   useEffect(() => {
@@ -246,15 +235,8 @@ export const PreviewPanel = memo(function PreviewPanel({
     setActivePageIndex(active);
   }, [pageLayout, zoom]);
 
-  useEffect(() => {
-    const el = scrollRef.current;
-    if (!el) return;
-    el.addEventListener("scroll", updateActivePage, { passive: true });
-    updateActivePage();
-    return () => el.removeEventListener("scroll", updateActivePage);
-  }, [updateActivePage]);
-
-  useEffect(() => { updateActivePage(); }, [pages, updateActivePage]);
+  useScrollListener(scrollRef, updateActivePage);
+  useEffect(() => { updateActivePage(); }, [updateActivePage]);
 
   useEffect(() => { perf?.activePage(activePageIndex); }, [activePageIndex]);
 
@@ -313,7 +295,7 @@ export const PreviewPanel = memo(function PreviewPanel({
     if (!doc || containerWidth <= 0 || pages.length === 0) return;
 
     let cancelled = false;
-    let idleHandle: { kind: "idle" | "timeout"; id: number; resolve: () => void } | null = null;
+    let stopWaiting: (() => void) | null = null;
     const drawn = drawnRef.current;
     const overlays = overlayRef.current;
 
@@ -341,7 +323,7 @@ export const PreviewPanel = memo(function PreviewPanel({
 
     // Scales: device px per pt at the zoom drawn for, and at zoom 1. Zooming in
     // waits for the settle; zooming out never draws new pages sharper than needed.
-    const dpr = typeof devicePixelRatio === "number" && devicePixelRatio > 0 ? devicePixelRatio : 1;
+    const dpr = devicePixelRatio > 0 ? devicePixelRatio : 1;
     const isSettled = settledRef.current && settled.zoom === zoomRef.current;
     const drawZoom = Math.min(zoomRef.current, settled.zoom);
     // The device cap applies at or below 100%; the overlay above 100% is deliberately uncapped, as it is viewport-sized.
@@ -359,8 +341,7 @@ export const PreviewPanel = memo(function PreviewPanel({
     const removeOverlay = (idx: number) => {
       const ov = overlays.get(idx);
       if (!ov) return;
-      ov.canvas.width = 0;
-      ov.canvas.height = 0;
+      freeCanvas(ov.canvas);
       ov.wrapper.remove();
       overlays.delete(idx);
     };
@@ -370,10 +351,10 @@ export const PreviewPanel = memo(function PreviewPanel({
       removeOverlay(idx);
       const div = pageRefsMap.current.get(idx);
       if (div) {
-        for (const c of div.querySelectorAll("canvas")) { c.width = 0; c.height = 0; }
+        div.querySelectorAll("canvas").forEach(freeCanvas);
         if (perf && div.firstChild) perf.mark("tp:page-cleared", { page: idx });
         div.innerHTML = "";
-        markerRef.current?.ensureLast();
+        marker.ensureLast();
       }
       drawn.delete(idx);
     };
@@ -397,8 +378,7 @@ export const PreviewPanel = memo(function PreviewPanel({
       small.height = size.height;
       const ctx = small.getContext("2d");
       if (!wrapper || !ctx) {
-        small.width = 0;
-        small.height = 0;
+        freeCanvas(small);
         releasePage(idx);
         return;
       }
@@ -409,8 +389,7 @@ export const PreviewPanel = memo(function PreviewPanel({
       ctx.drawImage(d.canvas, 0, 0, d.canvas.width * k, d.canvas.height * k);
       small.dataset.pixelPerPt = String(ppp);
       wrapper.replaceChild(small, d.canvas);
-      d.canvas.width = 0;
-      d.canvas.height = 0;
+      freeCanvas(d.canvas);
       wrapper.style.transform = `scale(${displayScale(widthNow(), d.ptWidth, ppp)})`;
       drawn.set(idx, { ...d, ppp, canvas: small });
     };
@@ -490,62 +469,87 @@ export const PreviewPanel = memo(function PreviewPanel({
     type DrawResult = "drawn" | "skipped" | "superseded";
     const inFlight = inFlightRef.current;
 
-    const drawPage = async (idx: number, ppp: number): Promise<DrawResult> => {
+    // Draw a page, or with `win` only that window of it, into a new canvas at
+    // `ppp`, and hand the canvas to `attach` if its page is still there by then.
+    const drawCanvas = async (
+      idx: number,
+      ppp: number,
+      win: CanvasWindow | null,
+      attach: (canvas: HTMLCanvasElement, div: HTMLDivElement, page: PageInfo) => void,
+    ): Promise<DrawResult> => {
       const page = pages[idx];
       const div = pageRefsMap.current.get(idx);
       const docPage = doc.pages[idx];
       if (!div || !page || !docPage) return "skipped";
-      const busy = inFlight.get(idx);
-      if (busy && busy.artifactId === artifactId && busy.ppp === ppp) return "skipped"; // another pass draws it
 
       const canvas = document.createElement("canvas");
-      const size = canvasSize(page, ppp);
+      const size = win ?? canvasSize(page, ppp);
       canvas.width = size.width;
       canvas.height = size.height;
+      const giveUp = (result: DrawResult) => {
+        freeCanvas(canvas);
+        return result;
+      };
       const ctx2d = canvas.getContext("2d");
-      if (!ctx2d) { canvas.width = 0; canvas.height = 0; return "skipped"; }
+      if (!ctx2d) return giveUp("skipped");
+      if (win) {
+        ctx2d.fillStyle = "#ffffff";
+        ctx2d.fillRect(0, 0, win.width, win.height);
+      }
 
-      let draw: PerfSpan | undefined;
-      const mine = { artifactId, ppp };
-      inFlight.set(idx, mine);
+      const draw = perf?.begin(win ? "tp:render-overlay" : "tp:render-page");
+      const detail = { page: idx, artifactId, ...(win && { ppp, width: win.width, height: win.height }) };
       try {
-        draw = perf?.begin("tp:render-page");
         const ok = await doc.use((session) =>
           doc.renderer.renderCanvas({
             renderSession: session,
-            canvas: ctx2d,
+            canvas: win ? windowedContext(ctx2d, win.x, win.y) : ctx2d,
             pageOffset: docPage.pageOffset,
             pixelPerPt: ppp,
             backgroundColor: "#ffffff",
           }),
         );
-        draw?.end({ page: idx, artifactId, ok });
-        if (!ok) { canvas.width = 0; canvas.height = 0; return "superseded"; } // a newer doc replaced this one
-        // Attach even when this pass was cancelled, as long as the doc is still on screen.
-        if (docRef.current !== doc) { canvas.width = 0; canvas.height = 0; return "superseded"; }
+        draw?.end({ ...detail, ok });
+        // Attach even when this pass was cancelled, as long as no newer doc replaced this one.
+        if (!ok || docRef.current !== doc) return giveUp("superseded");
         // The page div may have unmounted or been replaced while the draw ran.
         const divNow = pageRefsMap.current.get(idx);
-        if (!shouldAttach({ divAtStart: div, divNow, connected: div.isConnected })) {
-          canvas.width = 0;
-          canvas.height = 0;
-          return "skipped";
-        }
-        const scale = displayScale(widthNow(), page.width, ppp);
+        if (!shouldAttach({ divAtStart: div, divNow, connected: div.isConnected })) return giveUp("skipped");
         canvas.dataset.pixelPerPt = String(ppp);
+        attach(canvas, div, page);
+        return "drawn";
+      } catch (e) {
+        draw?.end({ ...detail, ok: false });
+        console.warn(`Page ${idx}${win ? " overlay" : ""} render failed:`, e);
+        return "skipped";
+      }
+    };
 
-        const wrapper = document.createElement("div");
-        wrapper.style.cssText = `position:absolute;top:0;left:0;transform-origin:0px 0px;transform:scale(${scale})`;
-        wrapper.appendChild(canvas);
+    const wrap = (canvas: HTMLCanvasElement, css: string) => {
+      const wrapper = document.createElement("div");
+      wrapper.style.cssText = css;
+      wrapper.appendChild(canvas);
+      return wrapper;
+    };
+
+    const drawPage = async (idx: number, ppp: number): Promise<DrawResult> => {
+      const busy = inFlight.get(idx);
+      if (busy && busy.artifactId === artifactId && busy.ppp === ppp) return "skipped"; // another pass draws it
+      const mine = { artifactId, ppp };
+      inFlight.set(idx, mine);
+      const result = await drawCanvas(idx, ppp, null, (canvas, div, page) => {
+        const scale = displayScale(widthNow(), page.width, ppp);
+        const wrapper = wrap(canvas, `position:absolute;top:0;left:0;transform-origin:0px 0px;transform:scale(${scale})`);
 
         // Swap the base in place; the overlay, highlight and marker stay.
         const old = drawn.get(idx);
         const oldWrapper = old?.canvas.parentElement;
         if (oldWrapper && oldWrapper.parentElement === div) oldWrapper.replaceWith(wrapper);
         else div.prepend(wrapper);
-        if (old) { old.canvas.width = 0; old.canvas.height = 0; }
+        if (old) freeCanvas(old.canvas);
         div.style.backgroundColor = "#ffffff";
-        hoverRef.current?.clearPage(idx);
-        markerRef.current?.ensureLast();
+        hover.clearPage(idx);
+        marker.ensureLast();
         drawn.set(idx, {
           artifactId,
           ...canvasSize(page, BASE_PIXEL_PER_PT),
@@ -562,74 +566,29 @@ export const PreviewPanel = memo(function PreviewPanel({
           const want = desired(idx, sharpRef.current, visibleRef.current);
           if (ppp > want) downscaleTo(idx, want);
         }
-        return "drawn";
-      } catch (e) {
-        draw?.end({ page: idx, artifactId, ok: false });
-        console.warn(`Page ${idx} render failed:`, e);
-        return "skipped";
-      } finally {
-        if (inFlight.get(idx) === mine) inFlight.delete(idx);
-      }
+      });
+      if (inFlight.get(idx) === mine) inFlight.delete(idx);
+      return result;
     };
 
     // Draw the window `win` of a page at `ppp` into its own canvas, over the base.
-    const drawOverlay = async (idx: number, ppp: number, win: CanvasWindow): Promise<DrawResult> => {
-      const page = pages[idx];
-      const div = pageRefsMap.current.get(idx);
-      const docPage = doc.pages[idx];
-      if (!div || !page || !docPage) return "skipped";
-
-      const canvas = document.createElement("canvas");
-      canvas.width = win.width;
-      canvas.height = win.height;
-      const ctx2d = canvas.getContext("2d");
-      if (!ctx2d) { canvas.width = 0; canvas.height = 0; return "skipped"; }
-      ctx2d.fillStyle = "#ffffff";
-      ctx2d.fillRect(0, 0, win.width, win.height);
-
-      let draw: PerfSpan | undefined;
-      try {
-        draw = perf?.begin("tp:render-overlay");
-        const ok = await doc.use((session) =>
-          doc.renderer.renderCanvas({
-            renderSession: session,
-            canvas: windowedContext(ctx2d, win.x, win.y),
-            pageOffset: docPage.pageOffset,
-            pixelPerPt: ppp,
-            backgroundColor: "#ffffff",
-          }),
-        );
-        draw?.end({ page: idx, artifactId, ppp, width: win.width, height: win.height, ok });
-        if (!ok) { canvas.width = 0; canvas.height = 0; return "superseded"; }
-        if (docRef.current !== doc) { canvas.width = 0; canvas.height = 0; return "superseded"; }
-        const divNow = pageRefsMap.current.get(idx);
-        if (!shouldAttach({ divAtStart: div, divNow, connected: div.isConnected })) {
-          canvas.width = 0;
-          canvas.height = 0;
-          return "skipped";
-        }
-        const k = displayScale(widthNow(), page.width, ppp);
-        canvas.dataset.pixelPerPt = String(ppp);
+    const drawOverlay = (idx: number, ppp: number, win: CanvasWindow): Promise<DrawResult> =>
+      drawCanvas(idx, ppp, win, (canvas, div, page) => {
         canvas.dataset.overlay = "";
         canvas.dataset.windowX = String(win.x);
         canvas.dataset.windowY = String(win.y);
-
-        const wrapper = document.createElement("div");
-        wrapper.style.cssText = `position:absolute;left:${win.x * k}px;top:${win.y * k}px;transform-origin:0 0;transform:scale(${k})`;
-        wrapper.appendChild(canvas);
+        const k = displayScale(widthNow(), page.width, ppp);
+        const wrapper = wrap(
+          canvas,
+          `position:absolute;left:${win.x * k}px;top:${win.y * k}px;transform-origin:0 0;transform:scale(${k})`,
+        );
         const baseWrapper = drawn.get(idx)?.canvas.parentElement;
         if (baseWrapper && baseWrapper.parentElement === div) baseWrapper.after(wrapper);
         else div.prepend(wrapper);
         removeOverlay(idx);
         overlays.set(idx, { artifactId, ppp, win, ptWidth: page.width, canvas, wrapper });
         perf?.mark("tp:overlay-attached", { page: idx, artifactId, ppp });
-        return "drawn";
-      } catch (e) {
-        draw?.end({ page: idx, artifactId, ppp, width: win.width, height: win.height, ok: false });
-        console.warn(`Page ${idx} overlay render failed:`, e);
-        return "skipped";
-      }
-    };
+      });
 
     // A visible page's base and overlay. With a base already on screen, a stale
     // overlay (the part the user is looking at) goes first.
@@ -658,57 +617,49 @@ export const PreviewPanel = memo(function PreviewPanel({
 
     const batch = perf?.begin("tp:render-batch");
     const drawnNow: number[] = [];
-    let endedEarly = false;
 
-    const waitIdle = () =>
-      new Promise<void>((resolve) => {
+    // Yield to main thread between pages so typing/scrolling stays responsive
+    const nextFrame = async (idx: number) => {
+      const raf = perf?.begin("tp:render-raf");
+      await new Promise<void>((r) => requestAnimationFrame(() => r()));
+      raf?.end({ page: idx, artifactId });
+    };
+    const idle = async () => {
+      await new Promise<void>((resolve) => {
         if (typeof requestIdleCallback === "function") {
-          idleHandle = { kind: "idle", id: requestIdleCallback(() => resolve(), { timeout: 200 }), resolve };
+          const id = requestIdleCallback(() => resolve(), { timeout: 200 });
+          stopWaiting = () => { cancelIdleCallback(id); resolve(); };
         } else {
-          idleHandle = { kind: "timeout", id: window.setTimeout(resolve, 16), resolve };
+          const id = setTimeout(resolve, 16);
+          stopWaiting = () => { clearTimeout(id); resolve(); };
         }
       });
+      stopWaiting = null;
+    };
 
-    const rendering = (async () => {
-      passes: {
-        for (const idx of pass1) {
-          if (cancelled) break passes;
-          // Yield to main thread between pages so typing/scrolling stays responsive
-          const raf = perf?.begin("tp:render-raf");
-          await new Promise<void>((r) => requestAnimationFrame(() => r()));
-          raf?.end({ page: idx, artifactId });
-          if (cancelled) break passes;
-          const result = await drawVisible(idx);
-          if (result === "drawn") drawnNow.push(idx);
-          else if (result === "superseded") break passes;
-        }
-        for (const idx of pass2) {
-          if (cancelled) break passes;
-          await waitIdle();
-          idleHandle = null;
-          if (cancelled) break passes;
-          const result = await drawPage(idx, desired(idx));
-          if (result === "drawn") drawnNow.push(idx);
-          else if (result === "superseded") break passes;
-        }
-        return;
+    // Draws the pages in turn, waiting before each; false when this pass was cancelled or its doc replaced.
+    const drawAll = async (list: number[], wait: (idx: number) => Promise<void>, draw: (idx: number) => Promise<DrawResult>) => {
+      for (const idx of list) {
+        if (cancelled) return false;
+        await wait(idx);
+        if (cancelled) return false;
+        const result = await draw(idx);
+        if (result === "drawn") drawnNow.push(idx);
+        else if (result === "superseded") return false;
       }
-      endedEarly = true;
+      return true;
+    };
+    void (async () => {
+      const finished =
+        (await drawAll(pass1, nextFrame, drawVisible)) && (await drawAll(pass2, idle, (idx) => drawPage(idx, desired(idx))));
+      batch?.end({ artifactId, pages: drawnNow, cancelled: !finished || cancelled });
     })();
-    if (batch) {
-      rendering.then(() => batch.end({ artifactId, pages: drawnNow, cancelled: endedEarly || cancelled }));
-    }
 
     return () => {
       cancelled = true;
-      if (idleHandle) {
-        if (idleHandle.kind === "idle") cancelIdleCallback(idleHandle.id);
-        else clearTimeout(idleHandle.id);
-        idleHandle.resolve();
-        idleHandle = null;
-      }
+      stopWaiting?.();
     };
-  }, [doc, visibleVersion, pages, containerWidth, activePageIndex, settled, pageLayout]);
+  }, [doc, visibleVersion, pages, containerWidth, activePageIndex, settled, pageLayout, hover, marker]);
 
   // A width change only rescales the drawn pages and overlays, no redraw
   useEffect(() => {
@@ -737,9 +688,9 @@ export const PreviewPanel = memo(function PreviewPanel({
           observerRef.current?.observe(el);
         } else {
           if (prev) {
-            if (markerRef.current?.hostIs(prev)) markerRef.current.drop();
+            if (marker.hostIs(prev)) marker.drop();
             observerRef.current?.unobserve(prev);
-            for (const c of prev.querySelectorAll("canvas")) { c.width = 0; c.height = 0; }
+            prev.querySelectorAll("canvas").forEach(freeCanvas);
           }
           pageRefsMap.current.delete(i);
           visibleRef.current.delete(i);
@@ -750,7 +701,7 @@ export const PreviewPanel = memo(function PreviewPanel({
       refCbCache.current.set(i, cb);
     }
     return cb;
-  }, []);
+  }, [marker]);
 
   // Reveal: scroll the point into view if needed, then mark it.
   const revealedSeqRef = useRef<number | null>(null);
@@ -773,30 +724,23 @@ export const PreviewPanel = memo(function PreviewPanel({
     const outX = px < el.scrollLeft + margin || px > el.scrollLeft + el.clientWidth - margin;
     if (outY || outX) el.scrollTop = Math.max(0, py - el.clientHeight * 0.35);
     if (outX) el.scrollLeft = Math.max(0, px - el.clientWidth / 2);
-    markerRef.current?.show({ page: reveal.page, x: reveal.x, y: reveal.y }, host);
+    marker.show({ page: reveal.page, x: reveal.x, y: reveal.y }, host);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [reveal]);
 
   // Auto-hide overlays after 3s of no scrolling
   const [overlaysVisible, setOverlaysVisible] = useState(true);
-  const hideTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-
-  useEffect(() => {
-    const el = scrollRef.current;
-    if (!el) return;
-    const onScroll = () => {
-      setOverlaysVisible(true);
-      if (hideTimerRef.current) clearTimeout(hideTimerRef.current);
-      hideTimerRef.current = setTimeout(() => setOverlaysVisible(false), 3000);
-    };
-    el.addEventListener("scroll", onScroll, { passive: true });
-    // Start the initial hide timer
+  const hideTimerRef = useRef<ReturnType<typeof setTimeout>>(undefined);
+  const showOverlays = useCallback(() => {
+    setOverlaysVisible(true);
+    clearTimeout(hideTimerRef.current);
     hideTimerRef.current = setTimeout(() => setOverlaysVisible(false), 3000);
-    return () => {
-      el.removeEventListener("scroll", onScroll);
-      if (hideTimerRef.current) clearTimeout(hideTimerRef.current);
-    };
   }, []);
+  useScrollListener(scrollRef, showOverlays);
+  useEffect(() => {
+    showOverlays();
+    return () => clearTimeout(hideTimerRef.current);
+  }, [showOverlays]);
 
   // Zoom. zoomRef always matches the zoom the DOM shows. zoomTo commits the new
   // zoom synchronously, then scrolls so the content under the anchor (px from
@@ -921,6 +865,21 @@ export const PreviewPanel = memo(function PreviewPanel({
     zoomCentred(next);
   }, [zoomCentred]);
 
+  const pagePointAt = (clientX: number, clientY: number) => {
+    const el = scrollRef.current;
+    if (!el) return null;
+    const rect = el.getBoundingClientRect();
+    return clientToPagePoint({
+      clientX, clientY,
+      rectLeft: rect.left, rectTop: rect.top,
+      clientLeft: el.clientLeft, clientTop: el.clientTop,
+      clientWidth: el.clientWidth, clientHeight: el.clientHeight,
+      scrollLeft: el.scrollLeft, scrollTop: el.scrollTop,
+      zoom: zoomRef.current,
+      pages, layout: pageLayout, padding: PADDING, containerWidth,
+    });
+  };
+
   return (
     <section ref={sectionRef} aria-label="Preview" className="relative h-full w-full" onKeyDown={handleKeyDown}>
       {/* Fixed overlays — positioned relative to the panel, not the scroll content */}
@@ -961,44 +920,18 @@ export const PreviewPanel = memo(function PreviewPanel({
         tabIndex={0}
         className="h-full w-full overflow-auto rounded-card bg-well focus-visible:outline-offset-[-2px]"
         onPointerMove={(e) => {
-          const el = scrollRef.current;
-          const hover = hoverRef.current;
-          if (!hover) return;
-          if (!textAt || !el || e.pointerType !== "mouse" || e.buttons !== 0) {
-            hover.clear();
-            return;
-          }
-          const rect = el.getBoundingClientRect();
-          const pt = clientToPagePoint({
-            clientX: e.clientX, clientY: e.clientY,
-            rectLeft: rect.left, rectTop: rect.top,
-            clientLeft: el.clientLeft, clientTop: el.clientTop,
-            clientWidth: el.clientWidth, clientHeight: el.clientHeight,
-            scrollLeft: el.scrollLeft, scrollTop: el.scrollTop,
-            zoom: zoomRef.current,
-            pages, layout: pageLayout, padding: PADDING, containerWidth,
-          });
-          hover.move(pt ? { page: pt.page, x: pt.x, y: pt.y } : null);
+          if (!textAt || e.pointerType !== "mouse" || e.buttons !== 0) hover.clear();
+          else hover.move(pagePointAt(e.clientX, e.clientY));
         }}
-        onPointerLeave={() => hoverRef.current?.clear()}
+        onPointerLeave={hover.clear}
         onPointerDown={onPageClick ? (e) => { downRef.current = { x: e.clientX, y: e.clientY, pointerType: e.pointerType }; } : undefined}
         onClick={onPageClick ? (e) => {
           const down = downRef.current;
-          const el = scrollRef.current;
-          if (!down || !el || e.button !== 0 || e.ctrlKey || e.metaKey || e.altKey || e.shiftKey) return;
+          if (!down || e.button !== 0 || e.ctrlKey || e.metaKey || e.altKey || e.shiftKey) return;
           if (Math.hypot(e.clientX - down.x, e.clientY - down.y) > 4) return;
           const sel = window.getSelection();
           if (sel && !sel.isCollapsed) return;
-          const rect = el.getBoundingClientRect();
-          const pt = clientToPagePoint({
-            clientX: e.clientX, clientY: e.clientY,
-            rectLeft: rect.left, rectTop: rect.top,
-            clientLeft: el.clientLeft, clientTop: el.clientTop,
-            clientWidth: el.clientWidth, clientHeight: el.clientHeight,
-            scrollLeft: el.scrollLeft, scrollTop: el.scrollTop,
-            zoom: zoomRef.current,
-            pages, layout: pageLayout, padding: PADDING, containerWidth,
-          });
+          const pt = pagePointAt(e.clientX, e.clientY);
           if (pt) onPageClick(pt, down.pointerType, drawnRef.current.get(pt.page)?.artifactId ?? -1);
         } : undefined}
       >
