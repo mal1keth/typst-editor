@@ -561,10 +561,11 @@ async fn the_writer_sends_binary_outs_as_binary_messages_and_returns_queued_to_z
     let writer = tokio::spawn(write_loop(sink, rx, queued.clone(), Duration::from_secs(30), tokio::sync::watch::channel(None).0));
     assert!(send_checked_binary(&out, &queued, bytes::Bytes::from_static(&[1, 2, 3]), 100));
     let (head, shared, tail) = (bytes::Bytes::from_static(b"h"), bytes::Bytes::from(vec![7u8; 100 * 1024]), bytes::Bytes::from_static(b"t"));
-    let n = Out::sync_bin_queued_bytes(&head, &shared, &tail);
+    let sync = Out::SyncBin { head: head.clone(), shared: shared.clone(), tail: tail.clone(), fragment: 32 * 1024 };
+    let n = sync.queued_bytes();
     assert_eq!(n, 2 + 32 * 1024);
     queued.fetch_add(n, Ordering::SeqCst);
-    out.send(Out::SyncBin { head: head.clone(), shared: shared.clone(), tail: tail.clone() }).unwrap();
+    out.send(sync).unwrap();
     out.send(Out::Close(1000, String::new())).unwrap();
     writer.await.unwrap();
     assert_eq!(queued.load(Ordering::SeqCst), 0);

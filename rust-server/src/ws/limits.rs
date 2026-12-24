@@ -117,8 +117,7 @@ limits! { config:
     max_restores: usize = 5,
     /// Larger awareness frames are dropped (D-056).
     max_awareness_bytes: usize = 64 * 1024,
-    /// Sessions kept per doc key and doc keys kept in `SavedSeqs`.
-    saved_seq_sessions: usize = 100,
+    /// Doc keys kept in `SavedSeqs`.
     saved_seq_docs: usize = 10_000,
 
     // Validation and ownership.
@@ -399,7 +398,7 @@ mod tests {
         assert_eq!(l.large_frame_ms, 25.0);
         assert_eq!((l.refusals_to_stop, l.refusal_window, l.bucket_idle_drop), (3, Duration::from_secs(300), Duration::from_secs(600)));
         assert_eq!((l.kills_to_cooldown, l.kill_window, l.kill_cooldown), (2, Duration::from_secs(300), Duration::from_secs(300)));
-        assert_eq!((l.apply_deadline, l.saved_seq_sessions, l.saved_seq_docs), (Duration::from_millis(600), 100, 10_000));
+        assert_eq!((l.apply_deadline, l.saved_seq_docs), (Duration::from_millis(600), 10_000));
         // D-068.2: the memory budget default is 1536 MiB.
         assert_eq!(l.memory_budget_bytes, 1536 * 1024 * 1024);
         // D-068.3: session and identity budgets charge the reduced part of a v2 frame.

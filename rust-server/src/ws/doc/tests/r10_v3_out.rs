@@ -15,7 +15,7 @@ fn send_bin(tx: &mpsc::UnboundedSender<DocCmd>, s: &Sock, bytes: Vec<u8>) {
 /// The first sync-ish message of a v3 socket: its joined bytes, and whether it was a SyncBin.
 async fn first_bin(s: &mut Sock) -> (Vec<u8>, bool, Option<(bytes::Bytes, bytes::Bytes, bytes::Bytes)>) {
     match s.next().await {
-        Out::SyncBin { head, shared, tail } => {
+        Out::SyncBin { head, shared, tail, .. } => {
             let mut all = head.to_vec();
             all.extend_from_slice(&shared);
             all.extend_from_slice(&tail);
@@ -85,7 +85,7 @@ async fn two_v3_sockets_share_the_full_sync_and_queue_the_formula() {
     let (reply, r) = oneshot::channel();
     tx.send(DocCmd::Attach { conn, missing: false, reply }).unwrap();
     assert_eq!(r.await.unwrap(), AttachReply::Attached);
-    let Out::SyncBin { head, shared, tail } = rx.recv().await.unwrap() else { panic!("sync") };
+    let Out::SyncBin { head, shared, tail, .. } = rx.recv().await.unwrap() else { panic!("sync") };
     assert_eq!(queued.load(Ordering::SeqCst), head.len() + tail.len() + shared.len().min(FRAGMENT_BYTES));
     let mut b = attach_wire(&tx, 2, Some("v"), Permission::Write, Wire::V3, None).await;
     let (_, _, parts) = first_bin(&mut b).await;

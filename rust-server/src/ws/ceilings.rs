@@ -178,15 +178,15 @@ impl Ledger {
 /// Bytes counted in one of the ledger's counters; they leave it on drop.
 #[derive(Debug)]
 #[must_use = "the bytes leave the ledger when the guard is dropped"]
-pub struct WaitingBytes {
+pub struct LedgerBytes {
     counter: Arc<AtomicU64>,
     bytes: u64,
 }
 
-impl WaitingBytes {
-    fn new(counter: &Arc<AtomicU64>, bytes: u64) -> WaitingBytes {
+impl LedgerBytes {
+    fn new(counter: &Arc<AtomicU64>, bytes: u64) -> LedgerBytes {
         counter.fetch_add(bytes, Ordering::SeqCst);
-        WaitingBytes { counter: counter.clone(), bytes }
+        LedgerBytes { counter: counter.clone(), bytes }
     }
 
     /// Counts `n` more bytes.
@@ -201,7 +201,7 @@ impl WaitingBytes {
     }
 }
 
-impl Drop for WaitingBytes {
+impl Drop for LedgerBytes {
     fn drop(&mut self) {
         self.counter.fetch_sub(self.bytes, Ordering::SeqCst);
     }
@@ -277,19 +277,19 @@ impl MemoryLedger {
     }
 
     /// Counts `bytes` of a frame read and waiting for its permits until the guard is dropped.
-    pub fn note_waiting(&self, bytes: u64) -> WaitingBytes {
-        WaitingBytes::new(&self.waiting, bytes)
+    pub fn note_waiting(&self, bytes: u64) -> LedgerBytes {
+        LedgerBytes::new(&self.waiting, bytes)
     }
 
     /// Charges `bytes` for a live document (D-104) until the guard drops;
     /// counted in `total` and `over_budget` like waiting bytes, but not in `waiting_bytes`.
-    pub fn note_doc_overhead(&self, bytes: u64) -> WaitingBytes {
-        WaitingBytes::new(&self.overhead, bytes)
+    pub fn note_doc_overhead(&self, bytes: u64) -> LedgerBytes {
+        LedgerBytes::new(&self.overhead, bytes)
     }
 
     /// D-215: a guard counting the scan's vector bytes (`add`) until it is dropped.
-    pub fn scan_charge(&self) -> WaitingBytes {
-        WaitingBytes::new(&self.scan, 0)
+    pub fn scan_charge(&self) -> LedgerBytes {
+        LedgerBytes::new(&self.scan, 0)
     }
 
     /// D-215: bytes the scans in progress hold now.
