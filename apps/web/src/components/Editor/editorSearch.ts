@@ -24,6 +24,7 @@ const theme = EditorView.theme({
     "& .cm-button:hover, & [name=close]:hover": {
       background: "color-mix(in srgb, var(--ink) 6%, var(--surface))",
     },
+    "& [name=select]": { display: "none" },
     "& [name=close]": {
       top: "6px",
       right: "6px",
@@ -37,6 +38,7 @@ const theme = EditorView.theme({
   ".cm-searchMatch-selected": { outline: "2px solid var(--warning)" },
   "@media (pointer: coarse)": {
     ".cm-panel.cm-search": {
+      paddingRight: "56px",
       "& .cm-textfield, & .cm-button, & [name=close]": { height: "44px", minWidth: "44px" },
       // Below 16 px, phones zoom the page when a field gets focus.
       "& .cm-textfield": { fontSize: "16px" },
@@ -49,11 +51,15 @@ const theme = EditorView.theme({
 export function editorSearch(): Extension {
   return [
     search({ top: true }),
-    keymap.of(searchKeymap),
+    keymap.of([
+      // Without the package's selection and go-to-line keys: the editor has one selection.
+      ...searchKeymap.filter((b) => b.scope),
+      // Mod-Enter compiles (EditorLayout); the panel would also take it as Enter and replace a match.
+      { key: "Mod-Enter", scope: "search-panel", run: () => true },
+    ]),
     EditorState.phrases.of({
       next: "Next",
       previous: "Previous",
-      all: "Select all",
       "match case": "Match case",
       regexp: "Regex",
       "by word": "Whole word",

@@ -261,3 +261,19 @@ it("replace all merges with another person's edits, and undoing it keeps them", 
   undo(view);
   expect(text(view)).toBe("a cat,s and dogs a cat, a cat");
 });
+
+it("before the editor is bound, Mod-F opens the panel and replace all is its own undo step", () => {
+  const view = new EditorView({
+    state: EditorState.create({ doc: "a cat", extensions: editorExtensions({ readOnly: false }) }),
+    parent: document.body,
+  });
+  views.push(view);
+  key(view, "f", { ctrlKey: true });
+  expect(view.dom.querySelector(".cm-search")).not.toBeNull();
+  view.dispatch({ changes: { from: 5, insert: ", a cat" }, userEvent: "input.type" });
+  view.dispatch({ effects: setSearchQuery.of(new SearchQuery({ search: "cat", replace: "dog" })) });
+  replaceAll(view);
+  expect(text(view)).toBe("a dog, a dog");
+  undo(view);
+  expect(text(view)).toBe("a cat, a cat");
+});
