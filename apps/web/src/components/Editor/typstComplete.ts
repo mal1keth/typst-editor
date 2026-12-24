@@ -49,8 +49,7 @@ function fits(path: string, active: string, call: string): boolean {
 
 /** Completions at the cursor, or null; null everywhere in plain text, comments and raw blocks. */
 export function typstCompletions({ state, pos }: CompletionContext, { paths, active }: ProjectPaths): CompletionResult | null {
-  // From topNode: the parser changes its tree in place, and the tree's own resolveInner remembers old positions.
-  const node = syntaxTree(state).topNode.resolveInner(pos, -1);
+  const node = syntaxTree(state).resolveInner(pos, -1);
   const line = state.doc.lineAt(pos);
   const before = state.sliceDoc(line.from, pos);
 
@@ -58,9 +57,10 @@ export function typstCompletions({ state, pos }: CompletionContext, { paths, act
   const file = FILE_ARG.exec(before);
   const inMarkup = node.parent?.name === "Markup" && !node.name.endsWith("Comment");
   if (file && (/^(Str|Error)$/.test(node.name) || (file[1] && inMarkup))) {
-    const rest = node.name === "Str" ? state.sliceDoc(pos, line.to).indexOf('"') : 0;
+    // The rest of the path, when the cursor is inside a finished one.
+    const rest = /^[^\s",()]*(?=")/.exec(state.sliceDoc(pos, line.to))?.[0] ?? "";
     const options = paths.filter((p) => fits(p, active, file[2]!)).map((p) => ({ label: relativePath(active, p) }));
-    return { from: pos - file[3]!.length, to: pos + Math.max(0, rest), options, validFor: /^[^"]*$/ };
+    return { from: pos - file[3]!.length, to: pos + rest.length, options, validFor: /^[^"]*$/ };
   }
 
   const label = /^(RefMarker|Text)$/.test(node.name) && LABEL.exec(before);
@@ -95,6 +95,8 @@ export function typstComplete(project: () => ProjectPaths | null): Extension {
       icons: false,
       // Enter stays a new line until something is chosen, so it never rewrites a name typed in full.
       selectOnOpen: false,
+      // Otherwise a quick Tab indents the line instead.
+      interactionDelay: 0,
     }),
     Prec.highest(
       keymap.of([

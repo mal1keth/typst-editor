@@ -73,10 +73,13 @@ it.each<[string, string[]]>([
   ["#include \"t|\"", ["two.typ"]],
   ["#import \"../|", ["../main.typ"]],
   ["#figure(\n  image(\"|", ["../img/a.png"]],
+  ['#image("../im|, alt: "x")', ["../img/a.png"]],
   ["#bibliography(\"|\")", ["../refs.bib"]],
 ])("%s offers %j", (doc, want) => expect(offered(doc)).toEqual(want));
 
 it("replaces the whole path when the cursor is inside one", () => {
   const { view, result } = typed('#image("../im|g/a.png")');
   expect(view.state.sliceDoc(result!.from, result!.to)).toBe("../img/a.png");
+  const unclosed = typed('#image("../im|, alt: "x")');
+  expect(unclosed.result!.to).toBe(unclosed.pos);
 });
