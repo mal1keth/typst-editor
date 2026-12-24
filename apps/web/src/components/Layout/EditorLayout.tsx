@@ -1113,7 +1113,7 @@ export function EditorLayout({
                 <div className="flex shrink-0 items-center gap-2 border-t border-hairline px-3 py-1.5 text-[13px] leading-5 text-muted">
                   <div className="flex min-w-0 items-center gap-2">
                     <div className="flex min-w-0 flex-col">
-                      <span className="text-subtle">Typst {TYPST_VERSION.label}</span>
+                      <span className="text-subtle">Typst {TYPST_VERSION}</span>
                       {readOnly ? (
                         <span className="font-medium text-warning">Read-only</span>
                       ) : (

@@ -84,8 +84,7 @@ async fn file(State(state): State<AppState>, uri: OriginalUri) -> Result<Respons
         .map(|(s, rest)| (s.to_owned(), rest.strip_prefix("files/").unwrap_or("").to_owned()))
         .unwrap_or_default();
     let template = template_for(&state, &slug).await?;
-    let st = state.clone();
-    Ok(file_response(&st, &template.id, &tail).await)
+    file_response(&state, &template.id, &tail).await
 }
 
 async fn thumbnail(State(state): State<AppState>, Path(slug): Path<String>) -> Result<Response, AppError> {

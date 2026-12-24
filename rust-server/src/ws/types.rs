@@ -1,4 +1,4 @@
-//! Messages between sockets, the registry and document actors (plan §2.1). Implemented by WS-08.
+//! Messages between sockets, the registry and document actors.
 
 use std::sync::atomic::AtomicUsize;
 use std::sync::Arc;
@@ -12,37 +12,42 @@ use super::persist::PersistResult;
 pub enum Out {
     Text(Arc<str>),
     Close(u16, String),
-    /// C7's `saved` ack, written as a text. D-096 (X1): at most one waits in a socket's writer; a
+    /// The `saved` ack, written as a text. D-096: at most one waits in a socket's writer; a
     /// newer one replaces it (the latest seq wins), so a writer that never reads cannot pile them up.
     Saved(Arc<str>),
     /// D-203: the `applied` ack, coalesced like `Saved` in its own slot.
     Applied(Arc<str>),
-    /// S1's connect sync as a shared payload (D-121.4, H4): one text on the wire, `head` (this
+    /// The connect sync as a shared payload (D-121.4): one text on the wire, `head` (this
     /// socket's fields, then `"data":`), the document's cached `data` shared by every socket
     /// attached to the same state (never copied), then `tail`.
     Sync { head: String, shared: Arc<str>, tail: &'static str },
-    /// One whole binary message (protocol v3: relays, diff syncs). `queued` counts its full length.
+    /// One whole binary message (protocol v3).
     Binary(bytes::Bytes),
     /// D-121.4 for protocol v3: the connect sync as one binary message of three parts, `head` (this
-    /// socket's bytes), the document's cached `shared` update (never copied) and `tail`. `queued` counts
-    /// head + tail + one fragment of `shared` (`Out::sync_bin_queued_bytes`).
+    /// socket's bytes), the document's cached `shared` update (never copied) and `tail`.
     SyncBin { head: bytes::Bytes, shared: bytes::Bytes, tail: bytes::Bytes },
 }
 
 impl Out {
-    /// D-121.4: the bytes a sync counts in its socket's `queued`: its head and tail and one
-    /// in-flight fragment of the shared data (the shared data is counted once, by its document).
-    pub fn sync_queued_bytes(head: &str, shared: &str, tail: &str) -> usize {
-        head.len() + tail.len() + shared.len().min(super::transport::sink::FRAGMENT_BYTES)
+    /// The bytes this item counts in its socket's `queued`.
+    pub fn queued_bytes(&self) -> usize {
+        match self {
+            Out::Text(t) | Out::Saved(t) | Out::Applied(t) => t.len(),
+            Out::Binary(b) => b.len(),
+            Out::Sync { head, shared, tail } => Self::sync_bin_queued_bytes(head.as_bytes(), shared.as_bytes(), tail.as_bytes()),
+            Out::SyncBin { head, shared, tail } => Self::sync_bin_queued_bytes(head, shared, tail),
+            Out::Close(..) => 0,
+        }
     }
 
-    /// The bytes a `SyncBin` counts in its socket's `queued`: head + tail + min(shared, one fragment).
+    /// D-121.4: a connect sync counts its head, its tail and one in-flight fragment of the shared
+    /// data (the shared data is counted once, by its document).
     pub fn sync_bin_queued_bytes(head: &[u8], shared: &[u8], tail: &[u8]) -> usize {
         head.len() + tail.len() + shared.len().min(super::transport::sink::FRAGMENT_BYTES)
     }
 }
 
-/// Access level on a project; a higher one wins (H4).
+/// Access level on a project; a higher one wins.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Permission {
     Read,
@@ -64,15 +69,15 @@ pub struct WsUser {
 pub struct ConnInit {
     pub id: u64,
     pub out: mpsc::UnboundedSender<Out>,
-    /// Bytes handed to the writer and not yet written (S1, S2).
+    /// Bytes handed to the writer and not yet written.
     pub queued: Arc<AtomicUsize>,
     pub permission: Permission,
     pub user: Option<WsUser>,
-    /// Budget identity (D-086): `user:<userId>`, `link:<token>` (anonymous editor link), `read:<token>` (read-only link).
+    /// Budget identity (D-086, `authorize::WsAuth::identity`).
     pub identity: String,
-    /// savedSeqs session key (H6).
+    /// The session's key in `SavedSeqs`.
     pub seq_key: String,
-    /// Client-id ownership key (PROPOSED D-050).
+    /// Client-id ownership key (D-050).
     pub owner_sid: String,
     /// Cancelled when the link that raised the permission is revoked (D-079/D-088).
     pub revoke: tokio_util::sync::CancellationToken,
@@ -90,18 +95,18 @@ pub struct FramePermit(pub Vec<tokio::sync::OwnedSemaphorePermit>);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AttachReply {
     Attached,
-    /// The actor is unloading: spawn a new one and retry once (§2.2).
+    /// The actor is unloading: spawn a new one and retry once.
     Gone,
     /// The file could not be read; refuse 1008 CANNOT_OPEN, no presence.
     Refused,
 }
 
-/// A document actor's mailbox item (§2.1).
+/// A document actor's mailbox item.
 #[derive(Debug)]
 pub enum DocCmd {
     Attach { conn: ConnInit, missing: bool, reply: oneshot::Sender<AttachReply> },
     Frame { conn_id: u64, text: String, permit: FramePermit },
-    /// A v3 socket's binary message (v3 binary messages only).
+    /// A v3 socket's binary message.
     BinaryFrame { conn_id: u64, bytes: Vec<u8>, permit: FramePermit },
     Detach { conn_id: u64 },
     SaveTimer,
@@ -110,7 +115,7 @@ pub enum DocCmd {
     PersistDone { job: u64, result: PersistResult },
     /// D-202: a recovery get/discard finished off the actor thread; `text` is the reply.
     RecoveryDone { conn_id: u64, text: String },
-    /// Save now (§2.6). `held` (D-095, X6): the caller's project guard, as a weak reference to
+    /// Save now. `held` (D-095): the caller's project guard, as a weak reference to
     /// it, when the caller holds it (`Collab::flush_locked`); `None` when it does not. The save
     /// runs under the caller's guard only while that guard is alive (the task keeps it alive while
     /// it writes); once the caller is gone, the save takes the guard itself.

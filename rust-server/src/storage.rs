@@ -32,6 +32,13 @@ pub fn clear_write_tmp(data_dir: &Path) {
     }
 }
 
+/// Runs blocking work off the async threads.
+pub async fn blocking<R: Send + 'static>(
+    f: impl FnOnce() -> Result<R, AppError> + Send + 'static,
+) -> Result<R, AppError> {
+    tokio::task::spawn_blocking(f).await.map_err(AppError::internal)?
+}
+
 #[derive(Clone)]
 pub struct Storage {
     data_dir: PathBuf,
@@ -69,8 +76,26 @@ impl Storage {
         resolve_project_path(&self.projects_dir, id, None)
     }
 
-    fn file_path(&self, id: &str, path: &str) -> Result<PathBuf, AppError> {
+    pub fn file_path(&self, id: &str, path: &str) -> Result<PathBuf, AppError> {
         resolve_project_path(&self.projects_dir, id, Some(path))
+    }
+
+    /// Runs `f` off the async threads with this storage, a project's id and a path in it.
+    pub async fn with_path<R: Send + 'static>(
+        &self,
+        id: &str,
+        path: &str,
+        f: impl FnOnce(&Storage, &str, &str) -> Result<R, AppError> + Send + 'static,
+    ) -> Result<R, AppError> {
+        let (storage, id, path) = (self.clone(), id.to_owned(), path.to_owned());
+        blocking(move || f(&storage, &id, &path)).await
+    }
+
+    /// How many folders above `path` do not exist yet.
+    pub fn missing_parents(&self, id: &str, path: &str) -> Result<u64, AppError> {
+        let root = self.project_dir(id)?;
+        let full = self.file_path(id, path)?;
+        Ok(full.ancestors().skip(1).take_while(|dir| *dir != root && !dir.exists()).count() as u64)
     }
 
     pub fn ensure_project_dir(&self, id: &str) -> Result<(), AppError> {
