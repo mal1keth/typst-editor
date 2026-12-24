@@ -1,8 +1,4 @@
-//! Session keys (H6) and applied seqs per session (L5). Implemented by WS-03.
-//!
-//! Translated from Node v2's yjs-server.ts: the session key (:732-736), `SESSION_RE` (:256),
-//! `recordSaved` and `dropOldest` (:250-282); the owner key from Phase C (PY:635-636) and
-//! `sessionTag` (PY:527-529).
+//! Session keys and applied seqs per session.
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -12,7 +8,7 @@ fn valid_session(s: &str) -> bool {
 }
 
 /// A random version 4 UUID, as `crypto.randomUUID()` prints it.
-fn random_uuid() -> String {
+pub(super) fn random_uuid() -> String {
     let mut b: [u8; 16] = rand::random();
     b[6] = (b[6] & 0x0f) | 0x40;
     b[8] = (b[8] & 0x3f) | 0x80;
@@ -20,7 +16,7 @@ fn random_uuid() -> String {
     format!("{}-{}-{}-{}-{}", &h[..8], &h[8..12], &h[12..16], &h[16..20], &h[20..])
 }
 
-/// `(seq_key, owner_sid)` for a socket (H6, PROPOSED D-050).
+/// `(seq_key, owner_sid)` for a socket (D-050).
 ///
 /// A valid requested id gives `<userId>:<sid>` for an account, `anon:<linkId>:<sid>` for an anonymous
 /// socket admitted by a share link (D-205.1), else `anon:<sid>` (scoped, so another user or link who
@@ -44,7 +40,7 @@ pub fn session_keys(user_id: Option<&str>, link_id: Option<&str>, requested: Opt
 }
 
 /// A short stand-in for a session id in logs (the id itself is a credential): the first 12 hex
-/// digits of its SHA-256 (PY:527-529).
+/// digits of its SHA-256.
 pub fn session_tag(session: &str) -> String {
     use sha2::{Digest, Sha256};
     let digest = Sha256::digest(session.as_bytes());
@@ -73,7 +69,7 @@ impl<V> Lru<V> {
     }
 }
 
-/// Applied seqs per doc key and session: at most 100 sessions per key and `max_docs` keys, LRU.
+/// Applied seqs per doc key and session: at most 100 sessions per key and `max_docs` keys.
 ///
 /// For each document key, each session's changes known to be on disk: session → highest seq
 /// written. Kept when the document is dropped from memory; lost on a restart. Both levels drop
@@ -91,7 +87,7 @@ impl SavedSeqs {
         SavedSeqs { docs: Lru::default(), max_docs, max_sessions: 100, stamp: 0 }
     }
 
-    /// Records that `session`'s changes up to `seq` are on disk (`recordSaved`): a seq not above
+    /// Records that `session`'s changes up to `seq` are on disk: a seq not above
     /// the one recorded changes nothing, not even the order.
     pub fn record(&mut self, key: &str, session: &str, seq: f64) {
         if let Some((_, doc)) = self.docs.entries.get(key) {
@@ -116,6 +112,7 @@ impl SavedSeqs {
         self.docs.entries.get(key)?.1.entries.get(session).map(|(_, v)| *v)
     }
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;

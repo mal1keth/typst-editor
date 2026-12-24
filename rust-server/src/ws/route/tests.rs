@@ -547,6 +547,10 @@ async fn the_writer_counts_queued_bytes_and_the_send_rule_closes_1013() {
     a.task.await.unwrap();
 }
 
+fn send_checked_binary(out: &mpsc::UnboundedSender<Out>, queued: &AtomicUsize, bytes: bytes::Bytes, limit: u64) -> bool {
+    push_checked(out, queued, Out::Binary(bytes), limit)
+}
+
 #[tokio::test]
 async fn the_writer_sends_binary_outs_as_binary_messages_and_returns_queued_to_zero() {
     let (out, rx) = mpsc::unbounded_channel();
