@@ -302,8 +302,8 @@ pub(crate) mod tests {
         Some(Arc::from("user:attacker"))
     }
 
-    /// Proves `attack` under a 2 ms apply deadline, which no 150k-item frame meets. Only the attack
-    /// gets it: an honest frame can miss it too on a busy machine.
+    /// Proves `attack` under a 2 ms apply deadline. Only the attack gets it: an honest frame can miss
+    /// it too on a busy machine.
     fn prove_attack(m: &mut Mirror, attack: &[u8]) -> Proof {
         let pool = m.pool.clone();
         m.pool = pool.as_ref().map(|p| p.with_apply_deadline(Duration::from_millis(2)));
@@ -365,6 +365,9 @@ pub(crate) mod tests {
     fn merge_pairs_is_killed_and_main_never_applies_it() {
         let _serial = serial();
         let rt = runtime();
+        // A second longer for the attack alone, so it is killed even if this process stalls meanwhile.
+        #[cfg(debug_assertions)]
+        let _delay = ApplyDelay::set(1_000, 100_000);
         let pool = ApplyPool::new(config(Duration::from_secs(2), 1));
         let mut m = Mirror::new(Some(pool.clone()), rt.handle().clone(), 1);
         let main = rebuilt(&m.ensure_loaded(&|| encode(&server_doc("Hello world"))).expect("loaded"));
@@ -391,6 +394,8 @@ pub(crate) mod tests {
     fn a_neighbour_killed_with_the_process_is_missing_then_rebuilt() {
         let _serial = serial();
         let rt = runtime();
+        #[cfg(debug_assertions)]
+        let _delay = ApplyDelay::set(1_000, 100_000);
         let pool = ApplyPool::new(config(Duration::from_secs(2), 1));
         let mut attacked = Mirror::new(Some(pool.clone()), rt.handle().clone(), 1);
         let mut honest = Mirror::new(Some(pool.clone()), rt.handle().clone(), 2);
