@@ -194,8 +194,8 @@ function loadBundledFonts(fonts: Promise<Uint8Array[]>): initOptions.BeforeBuild
 
 // Previews compile through one held IncrementalServer, so each compile
 // returns a delta instead of the whole artifact. The server is dropped on any
-// exception (and whenever the compiler is replaced): its state may be
-// inconsistent after a failure, so the next compile starts from a fresh server.
+// exception: its state may be inconsistent after a failure, so the next
+// compile starts from a fresh server.
 async function ensureIncr(c: TypstCompiler) {
   if (incr) return incr;
   let releaseFn!: () => void;
@@ -212,7 +212,7 @@ async function ensureIncr(c: TypstCompiler) {
   return incr;
 }
 
-/** The compiler, created on first use. A failed start is tried again by the next message. */
+/** The compiler, created on first use. A failed start is tried again by the next compile. */
 async function ensureCompiler(perf: PerfLog | null): Promise<TypstCompiler> {
   if (compiler) return compiler;
   const init = perf?.begin("tp:worker:init");
