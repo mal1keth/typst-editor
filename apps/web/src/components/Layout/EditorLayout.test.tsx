@@ -17,7 +17,7 @@ const collab = vi.hoisted(() => ({
 
 vi.mock("@/components/Editor/EditorPanel", () => ({
   EditorPanel: (props: any) => {
-    props.handleRef.current = { notePresyncSave: child.notePresyncSave, insertText: () => {} };
+    props.handleRef.current = { notePresyncSave: child.notePresyncSave, insertText: child.insertText };
     child.editor = props;
     return <textarea readOnly value={props.initialContent} />;
   },
@@ -67,7 +67,7 @@ vi.mock("@/lib/collaboration/yjs-setup", () => ({
   subscribeCollabNotices: () => () => {},
 }));
 
-import { api, type ProjectWithFiles } from "@/lib/api";
+import { api, ApiError, type ProjectWithFiles } from "@/lib/api";
 import { useProjectStore } from "@/stores/projectStore";
 import { EditorLayout } from "./EditorLayout";
 
@@ -106,7 +106,7 @@ beforeEach(() => {
   window.alert = vi.fn();
   useProjectStore.setState(useProjectStore.getInitialState(), true);
   Object.assign(collab, { owns: false, saved: true, released: 0 });
-  Object.assign(child, { notices: [], notePresyncSave: vi.fn(), downloadText: vi.fn() });
+  Object.assign(child, { notices: [], notePresyncSave: vi.fn(), insertText: vi.fn(), downloadText: vi.fn() });
   vi.spyOn(api.projects, "get").mockResolvedValue({
     id: "p",
     name: "Doc",
@@ -236,11 +236,33 @@ describe("EditorLayout: files", () => {
     expect(vi.mocked(window.alert).mock.calls).toEqual([["move"], ["copy"], ["upload"]]);
   });
 
+  it("uploads pasted images under free names and links them one after the other", async () => {
+    await open();
+    const upload = vi
+      .spyOn(api.files, "upload")
+      .mockRejectedValueOnce(new ApiError("exists", 409))
+      .mockResolvedValue({ ok: true } as never);
+    const image = () => new File(["x"], "x", { type: "image/png" });
+    await act(async () => child.editor.onPasteFiles([image(), image()], 5));
+    const names = upload.mock.calls.map((c) => c[1]);
+    expect(names).toHaveLength(3);
+    expect(names[1]).not.toBe(names[0]);
+    const first = `#image("${names[1]}")\n`;
+    expect(vi.mocked(child.insertText).mock.calls).toEqual([
+      [5, first],
+      [5 + first.length, `#image("${names[2]}")\n`],
+    ]);
+    upload.mockRejectedValue(new Error("too big"));
+    await act(async () => child.editor.onPasteFiles([image()], 0));
+    expect(window.alert).toHaveBeenCalledWith("too big");
+  });
+
   it("puts a file back to its saved text", async () => {
     await open();
     await type("mine");
+    vi.mocked(api.files.get).mockResolvedValue({ content: "saved elsewhere" } as never);
     await act(async () => child.tree.onResetFile("main.typ"));
-    expect(editorText()).toBe("disk");
+    expect(editorText()).toBe("saved elsewhere");
     expect([...child.tree.modifiedFiles]).toEqual([]);
   });
 });
