@@ -98,75 +98,6 @@ impl ShareLinkRow {
     }
 }
 
-pub const COLLABORATOR_COLUMNS: &str = "id, project_id, user_id, permission, added_via_share_link, created_at";
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CollaboratorRow {
-    pub id: String,
-    pub project_id: String,
-    pub user_id: String,
-    pub permission: String,
-    pub added_via_share_link: Option<String>,
-    pub created_at: Option<String>,
-}
-
-impl CollaboratorRow {
-    /// Read a row selected with `COLLABORATOR_COLUMNS`.
-    pub fn from_row(row: &Row<'_>) -> rusqlite::Result<Self> {
-        Ok(CollaboratorRow {
-            id: row.get(0)?,
-            project_id: row.get(1)?,
-            user_id: row.get(2)?,
-            permission: row.get(3)?,
-            added_via_share_link: row.get(4)?,
-            created_at: row.get(5)?,
-        })
-    }
-}
-
-pub const USER_COLUMNS: &str = "id, auth_provider, auth_provider_id, email, github_id, github_login, \
-    display_name, avatar_url, github_access_token, password_hash, last_seen_at, created_at, updated_at";
-
-/// Not `Serialize`: it holds the GitHub token and the password hash.
-#[derive(Debug, Clone)]
-pub struct UserRow {
-    pub id: String,
-    pub auth_provider: String,
-    pub auth_provider_id: String,
-    pub email: Option<String>,
-    pub github_id: Option<i64>,
-    pub github_login: Option<String>,
-    pub display_name: String,
-    pub avatar_url: Option<String>,
-    pub github_access_token: Option<String>,
-    pub password_hash: Option<String>,
-    pub last_seen_at: Option<String>,
-    pub created_at: Option<String>,
-    pub updated_at: Option<String>,
-}
-
-impl UserRow {
-    /// Read a row selected with `USER_COLUMNS`.
-    pub fn from_row(row: &Row<'_>) -> rusqlite::Result<Self> {
-        Ok(UserRow {
-            id: row.get(0)?,
-            auth_provider: row.get(1)?,
-            auth_provider_id: row.get(2)?,
-            email: row.get(3)?,
-            github_id: row.get(4)?,
-            github_login: row.get(5)?,
-            display_name: row.get(6)?,
-            avatar_url: row.get(7)?,
-            github_access_token: row.get(8)?,
-            password_hash: row.get(9)?,
-            last_seen_at: row.get(10)?,
-            created_at: row.get(11)?,
-            updated_at: row.get(12)?,
-        })
-    }
-}
-
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FileEntry {
@@ -258,26 +189,6 @@ mod tests {
             .unwrap();
         assert_eq!(l.is_active, Some(false));
         assert_eq!(l.use_count, Some(0));
-    }
-
-    #[test]
-    fn user_and_collaborator_rows_read() {
-        let c = conn();
-        c.execute_batch(
-            "INSERT INTO users (id, auth_provider_id, display_name, last_seen_at) VALUES ('u', 'x', 'U', '2026-01-01T00:00:00.000Z');
-             INSERT INTO projects (id, name, owner_id) VALUES ('p', 'P', 'u');
-             INSERT INTO collaborators (id, project_id, user_id, permission) VALUES ('c', 'p', 'u', 'write');",
-        )
-        .unwrap();
-        let u = c.query_row(&format!("SELECT {USER_COLUMNS} FROM users"), [], UserRow::from_row).unwrap();
-        assert_eq!(u.auth_provider, "github");
-        assert_eq!(u.last_seen_at.as_deref(), Some("2026-01-01T00:00:00.000Z"));
-        let col = c
-            .query_row(&format!("SELECT {COLLABORATOR_COLUMNS} FROM collaborators"), [], CollaboratorRow::from_row)
-            .unwrap();
-        let v = serde_json::to_value(&col).unwrap();
-        assert_eq!(v["permission"], "write");
-        assert!(v["addedViaShareLink"].is_null());
     }
 
     #[test]
