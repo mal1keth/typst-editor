@@ -1,17 +1,30 @@
-//! User deletion shared by claim and cleanup (apps/server/src/lib/users.ts `deleteUserRows`).
+//! Queries about one account, and the user deletion shared by claim and cleanup.
 
-use rusqlite::{params, Transaction};
+use rusqlite::{params, Connection, OptionalExtension, Transaction};
+
+/// Whether the account is a guest; `None` when there is no such user.
+pub fn is_guest(conn: &Connection, user_id: &str) -> rusqlite::Result<Option<bool>> {
+    conn.prepare_cached("SELECT auth_provider = 'guest' FROM users WHERE id = ?1")?
+        .query_row([user_id], |r| r.get(0))
+        .optional()
+}
+
+/// How many projects count against the account's project limit: templates do not.
+pub fn count_projects(conn: &Connection, owner_id: &str) -> rusqlite::Result<u64> {
+    let sql = "SELECT COUNT(*) FROM projects WHERE owner_id = ?1 AND is_template = 0";
+    let n: i64 = conn.query_row(sql, [owner_id], |r| r.get(0))?;
+    Ok(n as u64)
+}
 
 /// Delete a user and everything that would block the delete, inside `tx`: their projects (with
 /// the rows that cascade from them), their collaborator rows, the share links they created
 /// elsewhere (collaborators who joined through one keep their access) and their name on other
 /// projects' history. Returns the deleted project ids; their directories are the caller's.
 pub fn delete_user_rows(tx: &Transaction, user_id: &str) -> rusqlite::Result<Vec<String>> {
-    let project_ids: Vec<String> = {
-        let mut stmt = tx.prepare("SELECT id FROM projects WHERE owner_id = ?1")?;
-        let rows = stmt.query_map(params![user_id], |r| r.get(0))?;
-        rows.collect::<rusqlite::Result<_>>()?
-    };
+    let project_ids: Vec<String> = tx
+        .prepare("SELECT id FROM projects WHERE owner_id = ?1")?
+        .query_map([user_id], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
 
     // collaborators.added_via_share_link does not cascade: unlink first.
     tx.execute(

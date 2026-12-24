@@ -1,10 +1,10 @@
 //! Guest claiming on sign-in (apps/server/src/lib/claim.ts).
 
 use axum::http::{HeaderMap, HeaderValue};
-use rusqlite::{params, TransactionBehavior};
+use rusqlite::{params, Connection, TransactionBehavior};
 
 use crate::auth::jwt::verify_session;
-use crate::db::users::delete_user_rows;
+use crate::db::users::{count_projects, delete_user_rows, is_guest};
 use crate::error::AppError;
 use crate::http::cookies::{get_cookie, set_cookie, CookieOpts};
 use crate::quota::walk_usage;
@@ -41,32 +41,12 @@ pub async fn claim_guest_projects(
         .db
         .call(move |c| {
             let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let provider = |id: &str| -> rusqlite::Result<Option<String>> {
-                let mut st = tx.prepare("SELECT auth_provider FROM users WHERE id = ?1")?;
-                let mut rows = st.query(params![id])?;
-                match rows.next()? {
-                    Some(r) => Ok(Some(r.get::<_, String>(0)?)),
-                    None => Ok(None),
-                }
-            };
-            if provider(&g)?.as_deref() != Some("guest") {
+            if !may_claim(&tx, &g, &u)? {
                 return Ok((0, Vec::new(), Vec::new()));
-            }
-            match provider(&u)? {
-                None => return Ok((0, Vec::new(), Vec::new())),
-                Some(p) if p == "guest" => return Ok((0, Vec::new(), Vec::new())),
-                Some(_) => {}
             }
             // D-446.7: count again inside the transaction; past the project limit, move nothing.
             if max_projects > 0 {
-                let n = |owner: &str, sql: &str| -> rusqlite::Result<u64> {
-                    Ok(tx.query_row(sql, [owner], |r| r.get::<_, i64>(0))?.max(0) as u64)
-                };
-                let user_count = n(
-                    &u,
-                    "SELECT COUNT(*) FROM projects WHERE owner_id = ?1 AND is_template = 0",
-                )?;
-                let guest_count = n(&g, "SELECT COUNT(*) FROM projects WHERE owner_id = ?1")?;
+                let (guest_count, user_count) = project_counts(&tx, &g, &u)?;
                 if guest_count > 0 && user_count.saturating_add(guest_count) > max_projects {
                     tracing::warn!(
                         "Claim: not moving the guest's documents: guest {g} has {guest_count} projects, account {u} has {user_count} (limit {max_projects}) at the move"
@@ -83,14 +63,10 @@ pub async fn claim_guest_projects(
                 params![u, g],
             )?;
             // The guest's share links, which delete_user_rows deletes: revoked below (D-079).
-            let links = {
-                let mut st =
-                    tx.prepare("SELECT project_id, id FROM share_links WHERE created_by = ?1")?;
-                let rows = st.query_map(params![g], |r| {
-                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-                })?;
-                rows.collect::<rusqlite::Result<Vec<_>>>()?
-            };
+            let links = tx
+                .prepare("SELECT project_id, id FROM share_links WHERE created_by = ?1")?
+                .query_map([&g], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
             // The guest owns nothing now, so this deletes no projects.
             let removed = delete_user_rows(&tx, &g)?;
             tx.commit()?;
@@ -103,6 +79,25 @@ pub async fn claim_guest_projects(
     }
     crate::cleanup::remove_and_discard(state, &removed).await;
     Ok(moved)
+}
+
+/// Only a guest's documents are ever claimed, and only by an account that is not a guest.
+fn may_claim(conn: &Connection, guest_id: &str, user_id: &str) -> rusqlite::Result<bool> {
+    Ok(is_guest(conn, guest_id)? == Some(true) && is_guest(conn, user_id)? == Some(false))
+}
+
+/// (every project of the guest, the account's projects that count against its limit).
+fn project_counts(
+    conn: &Connection,
+    guest_id: &str,
+    user_id: &str,
+) -> rusqlite::Result<(u64, u64)> {
+    let guest: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM projects WHERE owner_id = ?1",
+        [guest_id],
+        |r| r.get(0),
+    )?;
+    Ok((guest as u64, count_projects(conn, user_id)?))
 }
 
 /// D-444.8, read-only: true when `user_id` is a registered account and `guest_id` a guest whose projects would
@@ -118,36 +113,19 @@ async fn claim_would_pass_limits(
         return Ok(false);
     }
     let (g, u) = (guest_id.to_owned(), user_id.to_owned());
-    let (applies, user_count, guest_count) = state
+    let counts = state
         .db
         .call(move |c| {
-            let provider = |id: &str| -> rusqlite::Result<Option<String>> {
-                Ok(
-                    c.query_row("SELECT auth_provider FROM users WHERE id = ?1", [id], |r| {
-                        r.get(0)
-                    })
-                    .ok(),
-                )
-            };
-            let applies = provider(&g)?.as_deref() == Some("guest")
-                && provider(&u)?.is_some_and(|p| p != "guest");
-            if !applies {
-                return Ok((false, 0u64, 0u64));
-            }
-            let n = |owner: &str, templates: bool| -> rusqlite::Result<u64> {
-                let sql = if templates {
-                    "SELECT COUNT(*) FROM projects WHERE owner_id = ?1"
-                } else {
-                    "SELECT COUNT(*) FROM projects WHERE owner_id = ?1 AND is_template = 0"
-                };
-                Ok(c.query_row(sql, [owner], |r| r.get::<_, i64>(0))?.max(0) as u64)
-            };
-            Ok((true, n(&u, false)?, n(&g, true)?))
+            Ok(if may_claim(c, &g, &u)? {
+                Some(project_counts(c, &g, &u)?)
+            } else {
+                None
+            })
         })
         .await?;
-    if !applies || guest_count == 0 {
+    let Some((guest_count, user_count)) = counts.filter(|(guest, _)| *guest > 0) else {
         return Ok(false);
-    }
+    };
     let mut over = max_projects > 0 && user_count.saturating_add(guest_count) > max_projects;
     let mut usage = None;
     if !over && quota_on {
@@ -181,31 +159,21 @@ async fn claim_would_pass_limits(
 /// claim that guest's projects and, when any moved, set the `claimed=<n>` cookie. Never fails:
 /// on error the guest is left as it was and sign-in goes on.
 pub async fn claim_from_request(state: &AppState, headers: &HeaderMap, user_id: &str) -> Claimed {
-    match try_claim(state, headers, user_id).await {
-        Ok(moved) if moved > 0 => Claimed {
-            moved,
-            set_cookie: Some(set_cookie(
-                "claimed",
-                &moved.to_string(),
-                &CookieOpts {
-                    max_age: Some(CLAIMED_COOKIE_MAX_AGE),
-                    http_only: false,
-                    secure: state.config.is_production,
-                    same_site_lax: true,
-                },
-            )),
-        },
-        Ok(moved) => Claimed {
-            moved,
-            set_cookie: None,
-        },
-        Err(e) => {
+    let moved = try_claim(state, headers, user_id)
+        .await
+        .unwrap_or_else(|e| {
             tracing::error!("Claim: could not move guest documents on sign-in: {e}");
-            Claimed {
-                moved: 0,
-                set_cookie: None,
-            }
-        }
+            0
+        });
+    let opts = CookieOpts {
+        max_age: Some(CLAIMED_COOKIE_MAX_AGE),
+        http_only: false,
+        secure: state.config.is_production,
+        same_site_lax: true,
+    };
+    Claimed {
+        moved,
+        set_cookie: (moved > 0).then(|| set_cookie("claimed", &moved.to_string(), &opts)),
     }
 }
 
