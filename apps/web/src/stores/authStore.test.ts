@@ -30,9 +30,13 @@ describe("refreshUser", () => {
   });
 
   it("asks again in the background when it fails, with loading set meanwhile", async () => {
-    vi.mocked(api.auth.me).mockRejectedValueOnce(new Error("offline")).mockResolvedValueOnce(user("late"));
+    let answer!: (u: User) => void;
+    vi.mocked(api.auth.me)
+      .mockRejectedValueOnce(new Error("offline"))
+      .mockReturnValueOnce(new Promise((resolve) => (answer = resolve)));
     await store().refreshUser();
     expect(store().loading).toBe(true);
+    answer(user("late"));
     await vi.waitFor(() => expect(store()).toMatchObject({ user: user("late"), loading: false }));
   });
 });
