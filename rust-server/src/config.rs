@@ -37,6 +37,8 @@ impl V2Charge {
     }
 }
 
+/// A field holds the environment variable of the same name in capitals (some durations leave out its `_MS`);
+/// `from_lookup` has each default and how the value is read.
 #[derive(Debug, Clone)]
 pub struct Config {
     pub port: u16,
@@ -56,140 +58,104 @@ pub struct Config {
     pub typst_bin: String,
     pub guest_cleanup_first_run: Duration,
     pub guest_cleanup_interval: Duration,
-    /// `ACCESS_SWEEP_MS` (D-405): how often the access sweeper runs; default 15000.
+    /// How often the access sweeper runs (D-405).
     pub access_sweep_ms: u64,
     pub thumbnail_timeout: Duration,
     pub thumbnail_debounce: Duration,
     pub yjs_save_debounce: Duration,
     pub yjs_gc: Duration,
-    /// H5 (D-121.5): peers whose X-Real-IP is believed (`TRUSTED_PROXIES`).
+    /// H5 (D-121.5): peers whose X-Real-IP is believed.
     pub trusted_proxies: crate::security::rate_limit::TrustedProxies,
-    /// C3's restore window (`YJS_RESTORE_WINDOW_MS`, D-055).
+    /// C3's restore window (D-055).
     pub yjs_restore_window: Duration,
-    /// S1/S2's queued-bytes limit (`YJS_SYNC_BUFFER_BYTES`, D-055).
+    /// S1/S2's queued-bytes limit (D-055).
     pub yjs_sync_buffer_bytes: u64,
-    /// The live documents' memory budget (`YJS_MEMORY_BUDGET_MB`, D-058.4; default 1536, D-068.2).
+    /// The live documents' memory budget (D-058.4, D-068.2).
     pub yjs_memory_budget_mb: u64,
-    /// The apply deadline (`YJS_APPLY_DEADLINE_MS`, D-082.1; default 600 ms, was 2,000 under D-068.1). Feeds
-    /// `Limits::apply_deadline`.
+    /// The apply deadline (`YJS_APPLY_DEADLINE_MS`, D-082.1).
     pub yjs_apply_deadline: Duration,
-    /// What a v2 update frame charges the session and identity budgets (`YJS_V2_CHARGE`, D-068.3).
+    /// What a v2 update frame charges the session and identity budgets (D-068.3).
     pub yjs_v2_charge: V2Charge,
     /// Small apply-process slots as configured; 0 = auto, see [Config::apply_workers] (D-058.4).
     pub yjs_apply_workers: usize,
-    /// `YJS_PROCESS_BUDGET_CORES` (D-070): 0 means auto (`available_parallelism`).
+    /// 0 = auto, see [Config::process_budget_cores] (D-070).
     pub yjs_process_budget_cores: usize,
-    /// In-flight frame caps and the awareness bucket (D-080, D-090). Feed `Limits::defaults`.
+    /// In-flight frame caps and the awareness bucket (D-080, D-090).
     pub yjs_socket_inflight_bytes: u64,
     pub yjs_doc_inflight_bytes: u64,
     pub yjs_process_inflight_bytes: u64,
     pub yjs_awareness_burst_bytes: u64,
     pub yjs_awareness_refill_bytes: u64,
-    /// D-094 (amended for NAT): the per-client-IP reader connect bucket (`YJS_READER_IP_BURST`,
-    /// default 120; `YJS_READER_IP_REFILL_PER_S`, default 3) and the reader pool's share of the
-    /// process bucket in percent (`YJS_READER_POOL_PCT`, default 25, at most 100). Integers >= 1
-    /// (D-022/D-090). Feed `Limits::reader_*`.
+    /// D-094 (amended for NAT): the per-client-IP reader connect bucket, and the reader pool's share of
+    /// the process bucket in percent.
     pub yjs_reader_ip_burst: u64,
     pub yjs_reader_ip_refill_per_s: u64,
     pub yjs_reader_pool_pct: u64,
-    /// D-093.2: `YJS_LARGE_FRAME_MS`, the predicted apply (ms at 1×) above which a frame goes to the
-    /// LARGE apply process (default 25; an integer >= 1, D-022/D-090). Feeds `Limits::large_frame_ms`.
+    /// The predicted apply (ms at 1×) above which a frame goes to the LARGE apply process (D-093.2).
     pub yjs_large_frame_ms: u64,
-    /// Round-4 limits (D-101..D-123, L0): each an integer >= 1 by D-022/D-090 (bad or 0 warns and
-    /// keeps the default). Defaults are the former constants. Feed `Limits::defaults` (WS) or the route (HTTP).
-    /// `YJS_READER_MAX_MESSAGE_BYTES` (D-101); default 256 * 1024.
+    /// The socket's buffers, and what a socket is charged for them (D-101, D-102).
     pub yjs_reader_max_message_bytes: usize,
-    /// `YJS_WS_READ_BUFFER_BYTES` (D-102); default 16 * 1024.
     pub yjs_ws_read_buffer_bytes: usize,
-    /// `YJS_WS_FRAGMENT_BYTES` (D-102); default 32 * 1024.
     pub yjs_ws_fragment_bytes: usize,
-    /// `YJS_SOCKET_OVERHEAD_BYTES` (D-102); default 48 * 1024.
     pub yjs_socket_overhead_bytes: u64,
-    /// `YJS_PARTIAL_FREE_BYTES` (D-101); default 64 * 1024.
+    /// Partly received messages (D-101, D-121.2) and stalled connections (D-101, D-102, D-134.1).
     pub yjs_partial_free_bytes: u64,
-    /// `YJS_PARTIAL_BUDGET_BYTES` (D-101); default 256 * 1024 * 1024.
     pub yjs_partial_budget_bytes: u64,
-    /// `YJS_PARTIAL_IP_BYTES` (D-121.2c); default 16 * 1024 * 1024.
     pub yjs_partial_ip_bytes: u64,
-    /// `YJS_STALL_MIN_BYTES` (D-101/D-102); default 16 * 1024.
     pub yjs_stall_min_bytes: u64,
-    /// `YJS_STALL_MS` (D-101/D-102); default 30000.
     pub yjs_stall_ms: Duration,
-    /// `YJS_PARTIAL_MAX_MS` (D-121.2a); default 120000.
     pub yjs_partial_max_ms: Duration,
-    /// `YJS_PARTIAL_EVICT_AGE_MS` (D-121.2b); default 2000.
     pub yjs_partial_evict_age_ms: Duration,
-    /// `YJS_PARTIAL_PROGRESS_FLOOR_BYTES_PER_S` (D-134.1); default 32 * 1024.
     pub yjs_partial_progress_floor_bytes_per_s: u64,
-    /// `YJS_MAX_SOCKETS_PER_IP` (D-104); default 256.
+    /// Caps on sockets and live documents (D-104, D-116).
     pub yjs_max_sockets_per_ip: usize,
-    /// `YJS_MAX_SOCKETS_PER_IDENTITY` (D-104); default 64.
     pub yjs_max_sockets_per_identity: usize,
-    /// `YJS_MAX_SOCKETS_PER_PROJECT` (D-104); default 1000.
     pub yjs_max_sockets_per_project: usize,
-    /// `YJS_READER_MISSING_DOCS` (D-104); default 4.
     pub yjs_reader_missing_docs: usize,
-    /// `YJS_WRITER_MISSING_DOCS` (D-116); default 16.
     pub yjs_writer_missing_docs: usize,
-    /// `YJS_MAX_DOCS_PER_IDENTITY` (D-104); default 64.
     pub yjs_max_docs_per_identity: usize,
-    /// `YJS_MAX_DOCS_PER_SHARED_IDENTITY` (D-104); default 256.
     pub yjs_max_docs_per_shared_identity: usize,
-    /// `YJS_MAX_LIVE_DOCS` (D-104); default 2000.
     pub yjs_max_live_docs: usize,
-    /// `YJS_DOC_OVERHEAD_BYTES` (D-104); default 64 * 1024.
     pub yjs_doc_overhead_bytes: u64,
-    /// `YJS_DOC_FAIR_SHARE_DIV` (D-116); default 8.
     pub yjs_doc_fair_share_div: usize,
-    /// `YJS_DOC_HEADROOM_PCT` (D-116); default 90.
     pub yjs_doc_headroom_pct: u64,
-    /// `YJS_DOC_LIGHT_USER_DOCS` (D-116); default 8.
     pub yjs_doc_light_user_docs: usize,
-    /// `YJS_PRESENCE_COALESCE_ABOVE` (D-105); default 32.
+    /// Presence is coalesced above this many sockets, and flushed this often (D-105).
     pub yjs_presence_coalesce_above: usize,
-    /// `YJS_PRESENCE_FLUSH_MS` (D-105); default 250.
     pub yjs_presence_flush_ms: Duration,
-    /// `YJS_INFLIGHT_LEDGER_WEIGHT` (D-117.1); default 8.
+    /// D-117.1.
     pub yjs_inflight_ledger_weight: u64,
-    /// `YJS_HISTORY_QUEUE_MAX` (D-108.2); default 64.
+    /// The history queue of one document (D-108.2, D-135) and of the process (D-209).
     pub yjs_history_queue_max: usize,
-    /// `YJS_HISTORY_QUEUE_MAX_BYTES` (D-135); default 64 MiB.
     pub yjs_history_queue_max_bytes: usize,
-    /// `YJS_HISTORY_PROCESS_MAX_BYTES` (D-209); default 128 MiB.
     pub yjs_history_process_max_bytes: usize,
-    /// `YJS_TRIM_RELEASE_BYTES` (D-123); default 64 * 1024 * 1024.
+    /// Memory is trimmed after a fall of this much (D-123), checked this often (D-221).
     pub yjs_trim_release_bytes: u64,
-    /// `YJS_TRIM_CHECK_MS` (D-221): how often the main process checks whether to trim; default 10000.
     pub yjs_trim_check_ms: Duration,
-    /// `YJS_BINARY_FRAME_FACTOR` (D-216, D-222): the ledger charge factor of a binary frame; default 4.
+    /// The ledger charge factor of a binary frame (D-216, D-222).
     pub yjs_binary_frame_factor: u64,
-    /// `YJS_SHED_LAG_MS` (D-220): lag-shedding threshold in ms; 0 (default) is off.
+    /// Lag-shedding threshold; 0 = off (D-220).
     pub yjs_shed_lag_ms: u64,
-    /// `SHARE_LINK_MINT_PER_HOUR` (D-107); default 60.
+    /// Share links an account may mint and a project may have active (D-107).
     pub share_link_mint_per_hour: u32,
-    /// `SHARE_LINK_MINT_PER_DAY` (D-107); default 500.
     pub share_link_mint_per_day: u32,
-    /// `SHARE_LINK_MAX_ACTIVE` (D-107); default 100.
     pub share_link_max_active: u32,
-    /// Rust-only test hook (`YJS_TEST_LIMITS`): comma-separated `field=value` overrides of
-    /// `ws::limits::Limits`, applied by `Limits::from_config`. Default "".
+    /// Rust-only test hook: comma-separated `field=value` overrides of `ws::limits::Limits`, applied by
+    /// `Limits::from_config`.
     pub yjs_test_limits: String,
-    /// `ACCOUNT_QUOTA_MB` (D-440): disk space all projects of one account may use, in MiB; 0 = off. Default 1024.
+    /// Disk space all projects of one account may use, in MiB; 0 = off (D-440).
     pub account_quota_mb: u64,
-    /// `MIN_FREE_DISK_MB` (D-440): writes that grow an account are refused while the data volume has less free
-    /// space than this, in MiB; 0 = off. Default 256.
+    /// Writes that grow an account are refused while the data volume has less free space than this, in MiB;
+    /// 0 = off (D-440).
     pub min_free_disk_mb: u64,
-    /// `HISTORY_PROJECT_MAX_MB` (D-443.2): edit-history budget of a registered account's project, in MiB; 0 = no pruning. Default 64.
+    /// Edit-history budget of a registered account's project and of a guest's, in MiB; 0 = no pruning (D-443.2).
     pub history_project_max_mb: u64,
-    /// `HISTORY_GUEST_PROJECT_MAX_MB` (D-443.2): edit-history budget of a guest-owned project, in MiB; 0 = no pruning. Default 5.
     pub history_guest_project_max_mb: u64,
-    /// `ACCOUNT_MAX_PROJECTS` (D-443.4): projects a registered account may own (templates not counted); 0 = off. Default 200.
+    /// Projects a registered account may own (templates not counted); 0 = off (D-443.4).
     pub account_max_projects: u64,
-    /// `QUOTA_LAND_WITHIN_MS` (D-446.9): how long a passed growing write counts as pending in the quota, in ms;
-    /// values below 100 become 100. Default 30000.
+    /// How long a passed growing write counts as pending in the quota (D-446.9).
     pub quota_land_within_ms: u64,
-    /// `RECOVERY_OWNER_MAX_MB` (D-448.1): recovery-file bytes one account may keep under `DATA_DIR/recovery`, in MiB;
-    /// 0 = no cap. Default 64.
+    /// Recovery-file bytes one account may keep under `DATA_DIR/recovery`, in MiB; 0 = no cap (D-448.1).
     pub recovery_owner_max_mb: u64,
 }
 
@@ -252,7 +218,7 @@ pub fn parse_port_strict(raw: &str) -> Result<u16, ConfigError> {
 }
 
 /// Every variable `from_lookup` reads.
-const ENV_NAMES: [&str; 84] = [
+const ENV_NAMES: &[&str] = &[
     "PORT", "NODE_ENV", "JWT_SECRET", "DATA_DIR", "BASE_URL", "CORS_ORIGIN", "GITHUB_CLIENT_ID",
     "GITHUB_CLIENT_SECRET", "GITHUB_OAUTH_URL", "GITHUB_API_URL", "WEB_DIST", "TEMPLATES_DIR",
     "TYPST_FONT_DIR", "TEMPLATE_OWNER_GITHUB_LOGIN", "TYPST_BIN", "GUEST_CLEANUP_FIRST_RUN_MS",
@@ -318,7 +284,7 @@ pub fn auto_apply_workers(cores: usize) -> usize {
 
 /// A variable that is set but not valid UTF-8 is a config error naming it.
 fn check_utf8(get_os: impl Fn(&str) -> Option<OsString>) -> Result<(), ConfigError> {
-    for name in ENV_NAMES.iter() {
+    for name in ENV_NAMES {
         if let Some(v) = get_os(name) {
             if v.to_str().is_none() {
                 return Err(ConfigError::Invalid(format!("{name} is not valid UTF-8")));

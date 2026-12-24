@@ -81,22 +81,17 @@ impl Thumbnails {
         let dir = render::thumbnails_dir(&self.inner.config);
         let cleanup_dir = dir.clone();
         let cleaned = tokio::task::spawn_blocking(move || remove_stale_temp_files(&cleanup_dir)).await;
-        match cleaned {
-            Ok(Err(e)) => tracing::warn!("Thumbnails: could not remove leftover temp files: {e}"),
-            Err(e) => tracing::warn!("Thumbnails: could not remove leftover temp files: {e}"),
-            Ok(Ok(())) => {}
+        if let Err(e) = cleaned.unwrap_or_else(|e| Err(e.into())) {
+            tracing::warn!("Thumbnails: could not remove leftover temp files: {e}");
         }
         let rows = self
             .inner
             .db
             .call(|conn| {
-                let mut stmt = conn.prepare(
-                    "SELECT id, template_slug FROM projects WHERE is_template = 1 AND template_slug IS NOT NULL",
-                )?;
-                let rows = stmt
+                Ok(conn
+                    .prepare("SELECT id, template_slug FROM projects WHERE is_template = 1 AND template_slug IS NOT NULL")?
                     .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
-                    .collect::<rusqlite::Result<Vec<_>>>()?;
-                Ok(rows)
+                    .collect::<rusqlite::Result<Vec<_>>>()?)
             })
             .await;
         let rows = match rows {

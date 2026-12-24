@@ -1,7 +1,7 @@
 //! Titles and descriptions for the public gallery pages (lib/html-meta.ts), written into the
 //! served index.html so shared links and search results read well.
 
-use std::sync::OnceLock;
+use std::sync::LazyLock;
 
 use regex::{NoExpand, Regex};
 
@@ -64,35 +64,25 @@ fn escape_html(value: &str) -> String {
     value.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
 }
 
-fn title_re() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"(?is)<title>.*?</title>").expect("title regex"))
-}
-
-fn description_re() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r#"(?i)<meta\s+name=["']description["'][^>]*>"#).expect("description regex"))
-}
-
-fn head_end_re() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"(?i)</head>").expect("head regex"))
-}
+static TITLE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?is)<title>.*?</title>").expect("title regex"));
+static DESCRIPTION: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"(?i)<meta\s+name=["']description["'][^>]*>"#).expect("description regex"));
+static HEAD_END: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)</head>").expect("head regex"));
 
 /// `html` with its `<title>` replaced and a `<meta name="description">` added (or replaced),
 /// both HTML-escaped. Unchanged when it has no `<title>` or `</head>`.
 pub fn inject_meta(html: &str, meta: &PageMeta) -> String {
-    if !title_re().is_match(html) || !head_end_re().is_match(html) {
+    if !TITLE.is_match(html) || !HEAD_END.is_match(html) {
         return html.to_string();
     }
     let title = format!("<title>{}</title>", escape_html(&meta.title));
     let description = format!("<meta name=\"description\" content=\"{}\" />", escape_html(&meta.description));
-    let with_title = title_re().replace(html, NoExpand(&title)).into_owned();
-    if description_re().is_match(&with_title) {
-        description_re().replace(&with_title, NoExpand(&description)).into_owned()
+    let with_title = TITLE.replace(html, NoExpand(&title)).into_owned();
+    if DESCRIPTION.is_match(&with_title) {
+        DESCRIPTION.replace(&with_title, NoExpand(&description)).into_owned()
     } else {
         let tail = format!("  {description}\n  </head>");
-        head_end_re().replace(&with_title, NoExpand(&tail)).into_owned()
+        HEAD_END.replace(&with_title, NoExpand(&tail)).into_owned()
     }
 }
 

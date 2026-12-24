@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::OnceLock;
+use std::sync::LazyLock;
 use std::time::Duration;
 
 use regex::Regex;
@@ -25,10 +25,8 @@ const NO_NETWORK: &str = "http://127.0.0.1:9";
 
 static MISSING_BINARY_LOGGED: AtomicBool = AtomicBool::new(false);
 
-fn package_import_re() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r#""@[A-Za-z0-9_-]+/"#).expect("valid regex"))
-}
+static PACKAGE_IMPORT: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#""@[A-Za-z0-9_-]+/"#).expect("valid regex"));
 
 /// Why a render failed.
 #[derive(Debug)]
@@ -43,8 +41,8 @@ pub enum RenderError {
     Other(String),
 }
 
-fn other(msg: impl Into<String>) -> RenderError {
-    RenderError::Other(msg.into())
+fn other(msg: impl std::fmt::Display) -> RenderError {
+    RenderError::Other(msg.to_string())
 }
 
 /// `thumbnails/<slug>.png` directory of the data dir.
@@ -57,14 +55,7 @@ pub(crate) fn failure_reason(err: &RenderError) -> String {
     match err {
         RenderError::NotFound => "Typst CLI not found".to_string(),
         RenderError::Other(msg) => msg.clone(),
-        RenderError::TimedOut(d) => {
-            let ms = d.as_millis();
-            if ms % 1000 == 0 {
-                format!("timed out after {} s", ms / 1000)
-            } else {
-                format!("timed out after {} s", ms as f64 / 1000.0)
-            }
-        }
+        RenderError::TimedOut(d) => format!("timed out after {} s", d.as_millis() as f64 / 1000.0),
         RenderError::Typst { stderr, status } => {
             let lines: Vec<&str> =
                 stderr.split('\n').map(str::trim).filter(|l| !l.is_empty()).take(MAX_REASON_LINES).collect();
@@ -101,7 +92,7 @@ pub(crate) fn imports_typst_package(dir: &Path) -> std::io::Result<bool> {
                 continue;
             }
             let bytes = std::fs::read(&path)?;
-            if package_import_re().is_match(&String::from_utf8_lossy(&bytes)) {
+            if PACKAGE_IMPORT.is_match(&String::from_utf8_lossy(&bytes)) {
                 return Ok(true);
             }
         }
@@ -117,7 +108,7 @@ async fn run_typst(
 ) -> Result<(), RenderError> {
     // Emptied each time, so a package that somehow got cached is never reused.
     let _ = tokio::fs::remove_dir_all(package_dir).await;
-    tokio::fs::create_dir_all(package_dir).await.map_err(|e| other(e.to_string()))?;
+    tokio::fs::create_dir_all(package_dir).await.map_err(other)?;
 
     let mut cmd = Command::new(&config.typst_bin);
     cmd.args(args)
@@ -137,7 +128,7 @@ async fn run_typst(
         if e.kind() == std::io::ErrorKind::NotFound {
             RenderError::NotFound
         } else {
-            other(e.to_string())
+            other(e)
         }
     })?;
     let mut stdout = child.stdout.take().expect("piped stdout");
@@ -168,7 +159,7 @@ async fn run_typst(
                 return Err(other(format!("typst output exceeded {MAX_OUTPUT_BYTES} bytes")));
             }
         }
-        let status = child.wait().await.map_err(|e| other(e.to_string()))?;
+        let status = child.wait().await.map_err(other)?;
         if status.success() {
             Ok(())
         } else {
@@ -209,15 +200,15 @@ async fn render_inner(
     let scan_dir = dir.clone();
     let imports = tokio::task::spawn_blocking(move || imports_typst_package(&scan_dir))
         .await
-        .map_err(|e| other(e.to_string()))?
-        .map_err(|e| other(e.to_string()))?;
+        .map_err(other)?
+        .map_err(other)?;
     if imports {
         return Err(other("template imports a Typst package"));
     }
 
     let thumbs = thumbnails_dir(config);
     let out_file = thumbs.join(format!("{slug}.png"));
-    tokio::fs::create_dir_all(&thumbs).await.map_err(|e| other(e.to_string()))?;
+    tokio::fs::create_dir_all(&thumbs).await.map_err(other)?;
     let tmp = thumbs.join(format!(".{slug}.{}.tmp.png", nanoid::nanoid!(8)));
     *tmp_out = Some(tmp.clone());
 
@@ -249,7 +240,7 @@ async fn render_inner(
             meta.len()
         )));
     }
-    tokio::fs::rename(&tmp, &out_file).await.map_err(|e| other(e.to_string()))?;
+    tokio::fs::rename(&tmp, &out_file).await.map_err(other)?;
     *tmp_out = None;
     Ok(true)
 }
