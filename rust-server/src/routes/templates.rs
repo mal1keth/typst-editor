@@ -14,7 +14,7 @@ use crate::db::models::ProjectRow;
 use crate::error::AppError;
 use crate::guests::{create_guest_user, guest_at_project_limit, guest_limit_error, issue_guest_session};
 use crate::http::cookies::with_cookies;
-use crate::routes::project_read::{all_files_body, file_response, project_with_files};
+use crate::routes::project_read::{all_files_body, file_response, name_and_file_tail, public_project};
 use crate::security::rate_limit::guest_create_limit;
 use crate::security::same_origin::check_same_origin;
 use crate::state::AppState;
@@ -52,19 +52,9 @@ async fn list(State(state): State<AppState>) -> Result<Json<Value>, AppError> {
 
 async fn project(State(state): State<AppState>, Path(slug): Path<String>) -> Result<Json<Value>, AppError> {
     let template = template_for(&state, &slug).await?;
-    let summary = to_template_summary(&template);
-    let st = state.clone();
-    let mut v = tokio::task::spawn_blocking(move || project_with_files(&st, &template))
-        .await
-        .map_err(AppError::internal)??;
-    if let Value::Object(m) = &mut v {
-        m.insert("ownerId".into(), Value::Null);
-        m.insert("githubRepoFullName".into(), Value::Null);
-        m.insert("githubBranch".into(), Value::Null);
-        m.insert("githubLastSyncSha".into(), Value::Null);
-        m.insert("permission".into(), json!("read"));
-        m.insert("template".into(), serde_json::to_value(summary).map_err(AppError::internal)?);
-    }
+    let summary = serde_json::to_value(to_template_summary(&template)).map_err(AppError::internal)?;
+    let mut v = public_project(&state, template, "read").await?;
+    v["template"] = summary;
     Ok(Json(v))
 }
 
@@ -74,16 +64,9 @@ async fn files_all(State(state): State<AppState>, Path(slug): Path<String>) -> R
 }
 
 async fn file(State(state): State<AppState>, uri: OriginalUri) -> Result<Response, AppError> {
-    // No Path extractor: axum would reject an undecodable tail itself (D-027); split the raw path.
-    let (slug, tail) = uri
-        .0
-        .path()
-        .strip_prefix("/api/templates/")
-        .and_then(|r| r.split_once('/'))
-        .map(|(s, rest)| (s.to_owned(), rest.strip_prefix("files/").unwrap_or("").to_owned()))
-        .unwrap_or_default();
+    let (slug, tail) = name_and_file_tail(&uri, "/api/templates/");
     let template = template_for(&state, &slug).await?;
-    file_response(&state, &template.id, &tail).await
+    file_response(&state, &template.id, tail).await
 }
 
 async fn thumbnail(State(state): State<AppState>, Path(slug): Path<String>) -> Result<Response, AppError> {
