@@ -99,7 +99,7 @@ async fn is_guest_owned(db: &Db, project_id: &str) -> Result<bool, crate::error:
     .map_err(|e| crate::error::AppError::Internal(e.to_string()))
 }
 
-/// Whether the write would pass a guest storage limit (the owner is re-checked: one who is no
+/// Whether the write would exceed a guest storage limit (the owner is re-checked: one who is no
 /// longer a guest has none).
 async fn over_guest_caps(deps: &PersistDeps, job: &PersistJob) -> Result<bool, crate::error::AppError> {
     if !job.owner_is_guest {

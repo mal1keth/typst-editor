@@ -300,10 +300,11 @@ impl Presence {
     }
 
     /// The list to every socket of the project. A socket whose writer has stopped (closed) is
-    /// skipped; one with more than `limit` bytes queued beyond its own connect's backlog (`allowance`, D-087) is closed 1013
-    /// instead (`send_checked`). The socket that is `joining` gets its list unchecked: it is part
-    /// of its connect, right behind its sync (queued unchecked), which may alone be over the
-    /// limit for an honest large document. The time is charged to the process bucket.
+    /// skipped; one with more than `limit` bytes queued beyond its own connect's backlog
+    /// (`allowance`, D-087) is closed 1013 instead (`send_checked`). The socket that is `joining`
+    /// gets its list unchecked: it is part of its connect, right behind its sync (queued
+    /// unchecked), which may alone be over the limit for an honest large document. The time is
+    /// charged to the process bucket.
     fn broadcast(&self, members: &[Member], msg: &Arc<str>, joining: Option<u64>) {
         let start = Instant::now();
         for m in members {

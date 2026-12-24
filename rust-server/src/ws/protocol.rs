@@ -493,7 +493,8 @@ pub(crate) fn write_sync_fields(
 }
 
 /// `{type: "sync", data, lineage, diskHash?, savedSeq?, missing?: true, readOnly?: true}`;
-/// `data_json` is `bytes_json` of the document's state. The whole message: the reference the split form (`sync_head` + data + `SYNC_TAIL`) is checked against.
+/// `data_json` is `bytes_json` of the document's state. The whole message, as the reference the
+/// split form (`sync_head` + data + `SYNC_TAIL`) is checked against, key order aside.
 #[cfg(test)]
 pub fn sync_msg(
     data_json: &str,
