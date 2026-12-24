@@ -128,7 +128,8 @@ limits! { config:
     slow_update: Duration = Duration::from_secs(1),
 
     // Cost (ws-limits.md, C1-C2). The estimator's limits are 125 ms / k, floored to 2 digits, on
-    // the chunked block list (EST-1), and at least 2 × the largest honest frame. The counts are D-066.1's.
+    // the chunked block list (EST-1), and at least 2 × the largest honest frame. The counts are
+    // D-066.1's.
     max_new_structs: u64 = 150_000,
     max_new_ranges: u64 = 250_000,
     /// 25.2 ps per byte (inFrameDeleteSplits 50k); honest 7.9e8 (replace-all 10,000).
@@ -276,7 +277,8 @@ impl Limits {
     /// The defaults and `Config`'s variables, then the `YJS_TEST_LIMITS` overrides.
     pub fn from_config(config: &Config) -> Limits {
         let mut limits = Limits::defaults(config);
-        // D-126: frames in flight are charged `weight` x, so the process cap is at most budget / (2 x weight).
+        // D-126: frames in flight are charged `weight` x, so the process cap is at most budget / (2
+        // x weight).
         limits.process_inflight_bytes = limits.process_inflight_bytes.min(limits.memory_budget_bytes / limits.inflight_ledger_weight.max(1).saturating_mul(2));
         limits.apply_overrides(&config.yjs_test_limits);
         limits
@@ -294,6 +296,7 @@ impl Limits {
             }
             // Empty and too large are errors here.
             let Ok(n) = value.parse::<u64>() else { continue };
+            // A limit named `…_pct` is a percentage: at most 100.
             let percent = field.ends_with("_pct");
             self.set(field, if percent { n.min(100) } else { n });
         }
