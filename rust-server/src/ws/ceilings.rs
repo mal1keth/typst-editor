@@ -144,8 +144,9 @@ pub struct MemoryLedger {
     inner: Arc<Mutex<Ledger>>,
     inflight: Arc<Semaphore>,
     inflight_cap: u64,
-    /// D-117.1: the charge of frames in flight, `Limits::inflight_ledger_weight` x their bytes, as
-    /// permits taken from a semaphore of `Semaphore::MAX_PERMITS` (so they ride in `FramePermit`).
+    /// D-117.1: the charge of frames in flight, `Limits::inflight_ledger_weight` x their bytes
+    /// (binary frames also x `binary_frame_factor`, D-222), as permits taken from a semaphore of
+    /// `Semaphore::MAX_PERMITS` (so they ride in `FramePermit`).
     charged: Arc<Semaphore>,
     /// Bytes of frames read and waiting for their in-flight permits (`note_waiting`).
     waiting: Arc<AtomicU64>,
@@ -351,8 +352,9 @@ impl MemoryLedger {
     }
 
     /// Whether growth of `doc` counts as HARD: the documents' estimates alone are over budget
-    /// and `doc` is the largest document (`relief`'s earlier steps may not have run yet). Frames in flight or waiting never tip it (D-089): another tenant's
-    /// frames cannot make this document refuse growth.
+    /// and `doc` is the largest document (`relief`'s earlier steps may not have run yet). Frames in
+    /// flight or waiting never tip it (D-089): another tenant's frames cannot make this document
+    /// refuse growth.
     pub fn refuses_growth(&self, doc: u64) -> bool {
         let l = self.lock();
         l.docs_total() > l.budget && l.largest() == Some(doc)

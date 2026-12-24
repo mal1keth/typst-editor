@@ -104,7 +104,7 @@ impl<'a> Reader<'a> {
     }
 }
 
-/// One struct section of the frame: `count` structs from `first` in `Walk::structs`.
+/// One struct section of the frame: `count` structs from `first` in `Scanned::structs`.
 #[derive(Debug, Clone)]
 struct Section { client: u64, first: usize, count: usize }
 
@@ -128,7 +128,7 @@ fn push_metered<T>(v: &mut Vec<T>, item: T, meter: &mut dyn FnMut(u64)) {
 
 /// Scan a whole v1 update, stopping with `TooLarge` the moment it holds more than `max_structs`
 /// structs or `max_ranges` delete ranges (D-108.3), and reporting every growth of its own vectors
-/// (bytes) to `meter` (D-215). Under the caps the result is the same.
+/// (bytes) to `meter` (D-215).
 pub fn scan_update_v1_metered(
     frame: &[u8],
     max_structs: usize,
