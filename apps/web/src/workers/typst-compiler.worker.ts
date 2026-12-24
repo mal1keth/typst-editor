@@ -15,8 +15,6 @@ import { FilesPrefetch, filesAllUrl, fetchFilesAll, type FilesAll } from "./file
 import { PackagePrefetcher, PrefetchingPackageRegistry, scanPackageImports } from "./packagePrefetch";
 
 let compiler: TypstCompiler | null = null;
-let compilerInit: Promise<TypstCompiler> | null = null;
-let currentVersion: string | null = null;
 let mounted = false;
 
 const filesPrefetch = new FilesPrefetch();
@@ -127,19 +125,21 @@ function isFontFile(bytes: Uint8Array): boolean {
   return tag === "\0\x01\0\0" || tag === "true" || tag === "OTTO";
 }
 
+async function fetchFont(name: string, url: string): Promise<Uint8Array> {
+  const res = await fetch(new URL(url, self.location.origin).href);
+  if (!res.ok) throw new Error(`${name}: HTTP ${res.status}`);
+  const bytes = new Uint8Array(await res.arrayBuffer());
+  if (!isFontFile(bytes)) throw new Error(`${name}: not a font file`);
+  return bytes;
+}
+
 /**
  * Fetch the bundled Noto Sans faces. Never rejects: faces that fail are left
  * out with one warning, and the compiler still builds with the defaults.
  */
 async function fetchBundledFonts(): Promise<Uint8Array[]> {
   const results = await Promise.allSettled(
-    BUNDLED_FONT_FILES.map(async (name) => {
-      const res = await fetch(new URL(bundledFontUrl(name), self.location.origin).href);
-      if (!res.ok) throw new Error(`${name}: HTTP ${res.status}`);
-      const bytes = new Uint8Array(await res.arrayBuffer());
-      if (!isFontFile(bytes)) throw new Error(`${name}: not a font file`);
-      return bytes;
-    }),
+    BUNDLED_FONT_FILES.map((name) => fetchFont(name, bundledFontUrl(name))),
   );
   const fonts: Uint8Array[] = [];
   const failures: string[] = [];
@@ -161,16 +161,7 @@ async function fetchBundledFonts(): Promise<Uint8Array[]> {
  * compiler init fails and is retried on the next compile.
  */
 function fetchTextFonts(): Promise<Uint8Array[]> {
-  return Promise.all(
-    TEXT_FONT_URLS.map(async (url, i) => {
-      const name = TEXT_FONT_FILES[i];
-      const res = await fetch(new URL(url, self.location.origin).href);
-      if (!res.ok) throw new Error(`${name}: HTTP ${res.status}`);
-      const bytes = new Uint8Array(await res.arrayBuffer());
-      if (!isFontFile(bytes)) throw new Error(`${name}: not a font file`);
-      return bytes;
-    }),
-  );
+  return Promise.all(TEXT_FONT_URLS.map((url, i) => fetchFont(TEXT_FONT_FILES[i], url)));
 }
 
 /** beforeBuild step that adds the text fonts fetched by fetchTextFonts. */
@@ -221,55 +212,33 @@ async function ensureIncr(c: TypstCompiler) {
   return incr;
 }
 
-async function ensureCompiler(version: string, perf: PerfLog | null): Promise<TypstCompiler> {
-  if (compiler && currentVersion === version) return compiler;
-  if (compilerInit && currentVersion === version) {
-    const wait = perf?.begin("tp:worker:init");
-    try {
-      return await compilerInit;
-    } finally {
-      wait?.end();
-    }
-  }
+/** The compiler, created on first use. A failed start is tried again by the next message. */
+async function ensureCompiler(perf: PerfLog | null): Promise<TypstCompiler> {
+  if (compiler) return compiler;
   const init = perf?.begin("tp:worker:init");
+  const accessModel = new MemoryAccessModel();
+  const packageRegistry = new PrefetchingPackageRegistry(accessModel, packages);
 
-  // Version changed or first init — create fresh
-  dropIncr();
-  compiler = null;
-  mounted = false;
-  currentVersion = version;
+  // Font downloads start here, in parallel with the wasm fetch in c.init().
+  const textFonts = fetchTextFonts();
+  textFonts.catch(() => {}); // reported by loadTextFonts, not as an unhandled rejection
+  const bundledFonts = fetchBundledFonts();
 
-  const initPromise: Promise<TypstCompiler> = (async () => {
-    const accessModel = new MemoryAccessModel();
-    const packageRegistry = new PrefetchingPackageRegistry(accessModel, packages);
+  const c = createTypstCompiler();
+  await c.init({
+    getModule: () => compilerWasmUrl,
+    getWrapper: () => import("@typst-editor/typst-ts-web-compiler"),
+    beforeBuild: [
+      initOptions.withAccessModel(accessModel),
+      initOptions.withPackageRegistry(packageRegistry),
+      timedStep(perf, "tp:worker:fonts-default", loadTextFonts(textFonts)),
+      timedStep(perf, "tp:worker:fonts-bundled", loadBundledFonts(bundledFonts)),
+    ],
+  });
 
-    // Font downloads start here, in parallel with the wasm fetch in c.init().
-    const textFonts = fetchTextFonts();
-    textFonts.catch(() => {}); // reported by loadTextFonts, not as an unhandled rejection
-    const bundledFonts = fetchBundledFonts();
-
-    const c = createTypstCompiler();
-    await c.init({
-      getModule: () => compilerWasmUrl,
-      getWrapper: () => import("@typst-editor/typst-ts-web-compiler"),
-      beforeBuild: [
-        initOptions.withAccessModel(accessModel),
-        initOptions.withPackageRegistry(packageRegistry),
-        timedStep(perf, "tp:worker:fonts-default", loadTextFonts(textFonts)),
-        timedStep(perf, "tp:worker:fonts-bundled", loadBundledFonts(bundledFonts)),
-      ],
-    });
-
-    compiler = c;
-    init?.end();
-    return c;
-  })();
-  compilerInit = initPromise;
-  try {
-    return await initPromise;
-  } finally {
-    if (compilerInit === initPromise) compilerInit = null;
-  }
+  compiler = c;
+  init?.end();
+  return c;
 }
 
 /** Decode a base64 string to Uint8Array using fetch (much faster than atob loop). */
@@ -317,22 +286,11 @@ async function doMount(
   jump.mount(rawCompiler(c));
   const vfsAdd = perf?.begin("tp:worker:vfs-add");
   if (data) {
-    // Deduplicate paths — last occurrence wins (guards against server dupes)
-    const seen = new Set<string>();
-    const deduped = [];
-    for (let i = data.files.length - 1; i >= 0; i--) {
-      const vfsPath = "/" + data.files[i].path;
-      if (!seen.has(vfsPath)) {
-        seen.add(vfsPath);
-        deduped.push(data.files[i]);
-      }
-    }
-
-    for (const file of deduped) {
+    // One entry per path, the last one (guards against server dupes)
+    for (const file of new Map(data.files.map((f) => [f.path, f])).values()) {
       const vfsPath = "/" + file.path;
       if (file.binary) {
-        const bytes = await base64ToBytes(file.content);
-        c.mapShadow(vfsPath, bytes);
+        c.mapShadow(vfsPath, await base64ToBytes(file.content));
       } else {
         c.addSource(vfsPath, file.content);
         jump.setSource(file.path, file.content);
@@ -353,13 +311,11 @@ async function handleMessage(e: MessageEvent) {
 
   try {
     if (msg.type === "compile") {
-      const c = await ensureCompiler(msg.version, perf);
+      const c = await ensureCompiler(perf);
       self.postMessage({ id: msg.id, type: "started" });
 
       // Mount files if requested (first compile, or files changed)
-      if (msg.needsMount) {
-        mounted = false;
-      }
+      if (msg.needsMount) mounted = false;
       const justMounted = await doMount(c, msg.projectId, msg.shareToken, msg.templateSlug, perf);
 
       // Reset after mount to clear accumulated addSource tracking state.
@@ -390,86 +346,59 @@ async function handleMessage(e: MessageEvent) {
         wait?.end({ packages: packages.count });
       }
 
-      // Compile — single pass with diagnostics:"full" to avoid the
-      // label-leak-across-reset WASM bug that the two-compile pattern triggers.
-      const format = msg.format ?? 0;
-
-      // PDF export: always reset before compiling to avoid false "duplicate label"
-      // errors from typst.ts 0.7.0-rc2's addSource state accumulation.
-      if (format === 1) {
+      let inc: typeof incr = null;
+      if (msg.pdf) {
+        // PDF export: always reset before compiling to avoid false "duplicate label"
+        // errors from typst.ts 0.7.0-rc2's addSource state accumulation.
         await c.reset();
-      }
-
-      if (format === 1) {
-        const compile = perf?.begin("tp:worker:compile");
-        const compileResult = await c.compile({
-          mainFilePath: "/" + msg.mainFilePath,
-          root: "/",
-          format,
-          diagnostics: "full",
-        });
-        compile?.end({
-          success: !!compileResult.result,
-          artifactBytes: compileResult.result?.byteLength ?? 0,
-          diagnostics: compileResult.diagnostics?.length ?? 0,
-        });
-
-        if (compileResult.result) {
-          // A PDF compile does not refresh the jump state: if the sources moved on since the
-          // preview compile, clicks must do nothing until the next preview compile.
-          jump.pdfOk(rawCompiler(c));
-          const result = new Uint8Array(compileResult.result);
-          self.postMessage(
-            { id: msg.id, type: "compiled", success: true, result, diagnostics: compileResult.diagnostics ?? [], ...(perf && { perf: perf.report() }) },
-            [result.buffer]
-          );
-        } else {
-          self.postMessage({
-            id: msg.id, type: "compiled", success: false, result: null, diagnostics: compileResult.diagnostics ?? [],
-            ...(perf && { perf: perf.report() }),
-          });
-        }
       } else {
-        const inc = await ensureIncr(c);
+        inc = await ensureIncr(c);
         if (!inc.fresh && (msg.forceFull || msg.needsReset || justMounted)) {
           inc.srv.reset();
           inc.srv.setAttachDebugInfo(false);
           inc.generation = newGeneration();
           inc.fresh = true;
         }
-        const kind = inc.fresh ? "full" : "delta";
-        const compile = perf?.begin("tp:worker:compile");
-        const compileResult = await c.compile({
-          mainFilePath: "/" + msg.mainFilePath,
-          root: "/",
-          incrementalServer: inc.srv,
-          diagnostics: "full",
-        });
-        compile?.end({
-          success: !!compileResult.result,
-          artifactBytes: compileResult.result?.byteLength ?? 0,
-          diagnostics: compileResult.diagnostics?.length ?? 0,
-          kind,
-        });
-
-        if (compileResult.result) {
-          inc.fresh = false;
-          const jumpSerial = jump.compileOk();
-          const out = compileResult.result as Uint8Array;
-          const result = out.byteOffset === 0 && out.byteLength === out.buffer.byteLength ? out : new Uint8Array(out);
-          self.postMessage(
-            { id: msg.id, type: "compiled", success: true, result, kind, generation: inc.generation, jumpSerial, diagnostics: [], ...(perf && { perf: perf.report() }) },
-            [result.buffer]
-          );
-        } else {
-          self.postMessage({
-            id: msg.id, type: "compiled", success: false, result: null, diagnostics: compileResult.diagnostics ?? [],
-            generation: inc.generation,
-            ...(perf && { perf: perf.report() }),
-          });
-        }
       }
+      const kind = inc && (inc.fresh ? "full" : "delta");
 
+      // Compile — single pass with diagnostics:"full" to avoid the
+      // label-leak-across-reset WASM bug that the two-compile pattern triggers.
+      const options = { mainFilePath: "/" + msg.mainFilePath, root: "/", diagnostics: "full" as const };
+      const compile = perf?.begin("tp:worker:compile");
+      const { result: out, diagnostics } = inc
+        ? await c.compile({ ...options, incrementalServer: inc.srv })
+        : await c.compile({ ...options, format: 1 /* PDF */ });
+      compile?.end({
+        success: !!out,
+        artifactBytes: out?.byteLength ?? 0,
+        diagnostics: diagnostics?.length ?? 0,
+        ...(kind && { kind }),
+      });
+
+      let preview = {};
+      if (out && inc) {
+        inc.fresh = false;
+        preview = { kind, generation: inc.generation, jumpSerial: jump.compileOk() };
+      } else if (out) {
+        // A PDF compile does not refresh the jump state: if the sources moved on since the
+        // preview compile, clicks must do nothing until the next preview compile.
+        jump.pdfOk(rawCompiler(c));
+      }
+      // The buffer is transferred, so a view on a larger one (wasm memory) is copied first.
+      const result = out && (out.byteLength === out.buffer.byteLength ? out : new Uint8Array(out));
+      self.postMessage(
+        {
+          id: msg.id,
+          type: "compiled",
+          success: !!result,
+          result,
+          diagnostics: result ? [] : (diagnostics ?? []),
+          ...preview,
+          ...(perf && { perf: perf.report() }),
+        },
+        result ? [result.buffer] : [],
+      );
     } else if (msg.type === "jump-click") {
       const target = jump.click(rawCompiler(compiler), msg.id, msg.serial, msg.page, msg.x, msg.y);
       self.postMessage({ id: msg.id, type: "jumped", target });
@@ -481,16 +410,7 @@ async function handleMessage(e: MessageEvent) {
       const positions = jump.cursor(rawCompiler(compiler), msg.id, msg.path, msg.offset, msg.text);
       self.postMessage({ id: msg.id, type: "located", positions });
     } else if (msg.type === "init") {
-      await ensureCompiler(msg.version, perf);
-    } else if (msg.type === "reset") {
-      // Full reset — discard compiler instance
-      dropIncr();
-      jump.reset(rawCompiler(compiler));
-      compiler = null;
-      compilerInit = null;
-      currentVersion = null;
-      mounted = false;
-      self.postMessage({ id: msg.id, type: "reset" });
+      await ensureCompiler(perf);
     }
   } catch (caught) {
     dropIncr();
@@ -501,9 +421,7 @@ async function handleMessage(e: MessageEvent) {
     const err = caught as { message?: string } | null;
     let errorMsg = err?.message || String(err);
     const rawMessages = [...errorMsg.matchAll(/message:\s*"([^"]+)"/g)].map(m => m[1]);
-    if (rawMessages.length > 0) {
-      errorMsg = rawMessages.join("\n");
-    }
+    if (rawMessages.length > 0) errorMsg = rawMessages.join("\n");
     self.postMessage({ id: msg.id, type: "error", error: errorMsg, ...(perf && { perf: perf.report() }) });
   }
 }
@@ -511,14 +429,15 @@ async function handleMessage(e: MessageEvent) {
 // Messages are handled one at a time, in arrival order.
 let chain: Promise<void> = Promise.resolve();
 self.onmessage = (e: MessageEvent) => {
+  const msg = e.data;
   // Record the newest jump ids synchronously so older queued ones are answered without wasm calls.
-  if (e.data?.type === "jump-click") jump.noteClick(e.data.id);
-  else if (e.data?.type === "jump-cursor") jump.noteCursor(e.data.id);
-  else if (e.data?.type === "compile") jump.noteCompileArrival();
-  else if (e.data?.type === "text-at") jump.noteTextAt(e.data.id);
-  // The files download starts when the request arrives, while an earlier init message may still be loading the compiler.
-  if (e.data?.type === "compile" && e.data.needsMount) {
-    filesPrefetch.start(filesAllUrl(e.data.projectId, e.data.shareToken, e.data.templateSlug), prefetchPackagesOf);
+  if (msg.type === "jump-click") jump.noteClick(msg.id);
+  else if (msg.type === "jump-cursor") jump.noteCursor(msg.id);
+  else if (msg.type === "text-at") jump.noteTextAt(msg.id);
+  else if (msg.type === "compile") {
+    jump.noteCompileArrival();
+    // The files download starts when the request arrives, while an earlier init message may still be loading the compiler.
+    if (msg.needsMount) filesPrefetch.start(filesAllUrl(msg.projectId, msg.shareToken, msg.templateSlug), prefetchPackagesOf);
   }
   chain = chain.then(() => handleMessage(e)).catch(() => {});
 };

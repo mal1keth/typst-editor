@@ -11,9 +11,8 @@ import { compileDelay, trapAction } from "@/lib/compile-schedule";
 import type { JumpTarget, PreviewPosition, TextBox } from "@/lib/jump";
 import { openLiveDoc, runOnRenderer, type LiveDoc, type RenderDoc } from "@/lib/render-doc";
 
-// Version must match installed @myriaddreamin/typst-ts-* npm packages.
-// JS bindings are version-specific — WASM from other versions won't load.
-export const TYPST_VERSION = { pkg: "0.7.0-rc2", label: "0.14" } as const;
+/** The Typst release inside the installed @myriaddreamin/typst.ts packages, as shown to users. */
+export const TYPST_VERSION = "0.14";
 
 // A trapped WASM instance cannot be reused, so the worker is replaced.
 const TRAP = /unreachable|RuntimeError|memory access out of bounds|panicked|recursive use of an object/i;
@@ -24,30 +23,21 @@ export interface CompilerDiagnostic {
   timestamp: number;
 }
 
-// ---------------------------------------------------------------------------
-// Renderer cache — stays on main thread for canvas rendering
-// ---------------------------------------------------------------------------
-const rendererCache = new Map<string, Promise<TypstRenderer>>();
+// The renderer draws on canvases, so it stays on the main thread.
+let rendererPromise: Promise<TypstRenderer> | null = null;
 
-function getRenderer(version: string): Promise<TypstRenderer> {
-  const cached = rendererCache.get(version);
-  if (cached) return cached;
-
+function getRenderer(): Promise<TypstRenderer> {
+  if (rendererPromise) return rendererPromise;
   const promise = (async () => {
     const init = perf?.begin("tp:renderer-init");
     const renderer = createTypstRenderer();
-    await runOnRenderer(renderer, () =>
-      renderer.init({
-        getModule: () => rendererWasmUrl,
-      }),
-    );
+    await runOnRenderer(renderer, () => renderer.init({ getModule: () => rendererWasmUrl }));
     init?.end();
     return renderer;
   })();
-
-  rendererCache.set(version, promise);
+  rendererPromise = promise;
   promise.catch(() => {
-    if (rendererCache.get(version) === promise) rendererCache.delete(version);
+    if (rendererPromise === promise) rendererPromise = null;
   });
   return promise;
 }
@@ -57,7 +47,6 @@ function getRenderer(version: string): Promise<TypstRenderer> {
 // ---------------------------------------------------------------------------
 /** A compiler diagnostic as typst.ts reports it with `diagnostics: "full"`. */
 interface WorkerDiagnostic {
-  package: string;
   path: string;
   severity: string;
   range: string;
@@ -66,11 +55,9 @@ interface WorkerDiagnostic {
 
 /** A reply from the compiler worker, minus its request id. */
 interface WorkerReply {
-  type: string;
   success?: boolean;
   result?: Uint8Array<ArrayBuffer> | null;
   diagnostics?: WorkerDiagnostic[];
-  error?: string;
   kind?: "full" | "delta";
   generation?: number;
   jumpSerial?: number;
@@ -90,6 +77,12 @@ const workerPending = new Map<
 >();
 let workerNextId = 0;
 
+/** Rejects every request in flight, so callers don't hang forever. */
+function rejectPending(message: string) {
+  for (const { reject } of workerPending.values()) reject(new Error(message));
+  workerPending.clear();
+}
+
 function getWorker(): Worker {
   if (workerInstance) return workerInstance;
 
@@ -103,25 +96,16 @@ function getWorker(): Worker {
     if (data.perf) perf?.workerReply(data.perf, data.result);
     if (id === -1 && data.type === "error") console.warn("Compiler prewarm failed:", data.error);
     const handler = workerPending.get(id);
-    if (handler && data.type === "started") {
-      handler.onStarted();
-    } else if (handler) {
-      workerPending.delete(id);
-      if (data.type === "error") {
-        handler.reject(new Error(data.error));
-      } else {
-        handler.resolve(data);
-      }
-    }
+    if (!handler) return;
+    if (data.type === "started") return handler.onStarted();
+    workerPending.delete(id);
+    if (data.type === "error") handler.reject(new Error(data.error));
+    else handler.resolve(data);
   };
 
   workerInstance.onerror = (e) => {
     console.error("Compiler worker error:", e);
-    // Reject all pending promises so callers don't hang forever
-    for (const { reject } of workerPending.values()) {
-      reject(new Error("Worker error"));
-    }
-    workerPending.clear();
+    rejectPending("Worker error");
   };
 
   return workerInstance;
@@ -129,37 +113,25 @@ function getWorker(): Worker {
 
 const INIT_TIMEOUT_MS = 300_000;
 
-function sendToWorker(msg: Record<string, unknown>, timeoutMs = 60000): Promise<WorkerReply> {
+function sendToWorker(msg: Record<string, unknown> & { type: string }, timeoutMs = 60000): Promise<WorkerReply> {
   return new Promise((resolve, reject) => {
     const id = workerNextId++;
-    // Two phases: the compiler download/instantiate gets INIT_TIMEOUT_MS; the
-    // compile timeout only starts once the worker reports "started".
-    const startedScheme = msg.type === "compile" || msg.type === "init";
-    let timer: ReturnType<typeof setTimeout> = startedScheme
-      ? setTimeout(() => {
-          if (workerPending.has(id)) {
-            workerPending.delete(id);
-            reject(new Error("Compiler load timed out"));
-          }
-        }, INIT_TIMEOUT_MS)
-      : setTimeout(() => {
-          if (workerPending.has(id)) {
-            workerPending.delete(id);
-            reject(new Error("Worker request timed out"));
-          }
-        }, timeoutMs);
+    let timer: ReturnType<typeof setTimeout>;
+    const giveUpAfter = (ms: number, message: string) => {
+      timer = setTimeout(() => {
+        if (workerPending.delete(id)) reject(new Error(message));
+      }, ms);
+    };
+    // A compile has two phases: the compiler download/instantiate gets INIT_TIMEOUT_MS;
+    // the compile timeout only starts once the worker reports "started".
+    if (msg.type === "compile") giveUpAfter(INIT_TIMEOUT_MS, "Compiler load timed out");
+    else giveUpAfter(timeoutMs, "Worker request timed out");
     workerPending.set(id, {
       resolve: (v) => { clearTimeout(timer); resolve(v); },
       reject: (e) => { clearTimeout(timer); reject(e); },
       onStarted: () => {
-        if (!startedScheme) return;
         clearTimeout(timer);
-        timer = setTimeout(() => {
-          if (workerPending.has(id)) {
-            workerPending.delete(id);
-            reject(new Error("Compile timed out"));
-          }
-        }, timeoutMs);
+        giveUpAfter(timeoutMs, "Compile timed out");
       },
     });
     getWorker().postMessage({ id, ...msg });
@@ -167,23 +139,26 @@ function sendToWorker(msg: Record<string, unknown>, timeoutMs = 60000): Promise<
 }
 
 function resetWorker() {
-  if (workerInstance) {
-    workerInstance.terminate();
-    workerInstance = null;
-  }
-  for (const { reject } of workerPending.values()) {
-    reject(new Error("Worker reset"));
-  }
-  workerPending.clear();
+  workerInstance?.terminate();
+  workerInstance = null;
+  rejectPending("Worker reset");
   workerNextId = 0;
 }
 
-// ---------------------------------------------------------------------------
 /** Start the compiler worker's WASM init and the renderer now, in parallel with the project fetch. */
-function prewarm(version: string) {
-  getWorker().postMessage({ id: -1, type: "init", version });
-  getRenderer(version).catch(() => {});
+function prewarm() {
+  getWorker().postMessage({ id: -1, type: "init" });
+  getRenderer().catch(() => {});
 }
+
+const diagnosticText = (d: WorkerDiagnostic) => `${d.path}:${d.range}: ${d.message}`;
+
+/** No result is in the preview. */
+const NOTHING_SHOWN = { artifactId: -1, serial: 0 };
+
+/** The jump serial of the artifact a page belongs to; 0 (no jump) once another one is shown. */
+const jumpSerial = (shown: typeof NOTHING_SHOWN, artifactId: number) =>
+  artifactId === shown.artifactId ? shown.serial : 0;
 
 export function useTypstCompiler(
   projectId: string,
@@ -195,13 +170,11 @@ export function useTypstCompiler(
   templateSlug?: string,
   projectReady: boolean = true,
 ) {
-  const version = TYPST_VERSION.pkg;
   const [error, setError] = useState<string | null>(null);
   const [compiling, setCompiling] = useState(false);
   const [diagnostics, setDiagnostics] = useState<CompilerDiagnostic[]>([]);
   const [pages, setPages] = useState<PageInfo[]>([]);
   const [doc, setDoc] = useState<RenderDoc | null>(null);
-  const docRef = useRef<RenderDoc | null>(null);
   const liveRef = useRef<LiveDoc | null>(null);
   const forceFullRef = useRef(true);
   const aliveRef = useRef(true);
@@ -210,23 +183,13 @@ export function useTypstCompiler(
     aliveRef.current = true;
     return () => {
       aliveRef.current = false;
-      docRef.current?.close();
-      docRef.current = null;
       liveRef.current?.close();
       liveRef.current = null;
     };
   }, []);
 
   // Worker jump serial of the result committed to the preview (0: none); clicks send it.
-  const shownRef = useRef({ artifactId: -1, serial: 0 });
-
-  const replaceDoc = useCallback((next: RenderDoc | null) => {
-    if (next === null) shownRef.current = { artifactId: -1, serial: 0 };
-    const prev = docRef.current;
-    docRef.current = next;
-    setDoc(next);
-    if (prev && prev !== next) prev.close();
-  }, []);
+  const shownRef = useRef(NOTHING_SHOWN);
 
   const replaceLive = useCallback((next: LiveDoc | null) => {
     const prev = liveRef.current;
@@ -254,6 +217,21 @@ export function useTypstCompiler(
   const trapRecoveriesRef = useRef(0);
   const mainFileRunsRef = useRef(0);
 
+  /** Replaces the worker; the next compile mounts the files and sends the whole document again. */
+  const restartWorker = useCallback(() => {
+    resetWorker();
+    shownRef.current = NOTHING_SHOWN;
+    compiledSinceResetRef.current = false;
+    needsMountRef.current = true;
+    needsResetRef.current = true;
+    forceFullRef.current = true;
+  }, []);
+
+  const addDiagnostics = useCallback((added: Omit<CompilerDiagnostic, "timestamp">[]) => {
+    const timestamp = Date.now();
+    setDiagnostics((prev) => [...prev.slice(-49), ...added.map((d) => ({ ...d, timestamp }))]);
+  }, []);
+
   const activeFilePathRef = useRef(activeFilePath);
   activeFilePathRef.current = activeFilePath;
 
@@ -277,23 +255,18 @@ export function useTypstCompiler(
   useEffect(() => {
     const first = mainFileRunsRef.current++ === 0;
     if (first || compiledSinceResetRef.current) {
-      resetWorker();
-      shownRef.current = { artifactId: -1, serial: 0 };
-      rendererCache.clear();
-      replaceDoc(null);
+      restartWorker();
+      rendererPromise = null;
+      setDoc(null);
       replaceLive(null);
-      forceFullRef.current = true;
-      compiledSinceResetRef.current = false;
     }
     needsMountRef.current = true;
     needsResetRef.current = true;
     setCompileSeq((s) => s + 1);
-  }, [mainFile, replaceDoc, replaceLive]);
+  }, [mainFile, restartWorker, replaceLive]);
 
   // Start compiler + renderer initialisation at mount, before the project is known
-  useEffect(() => {
-    prewarm(version);
-  }, [version]);
+  useEffect(prewarm, []);
 
   // A compile requested before the project was known runs once it is
   useEffect(() => {
@@ -344,7 +317,6 @@ export function useTypstCompiler(
         forceFullRef.current = false;
         const result = await sendToWorker({
           type: "compile",
-          version: version,
           projectId,
           needsMount,
           activeFilePath: activeFilePathRef.current,
@@ -352,9 +324,8 @@ export function useTypstCompiler(
           needsReset: needsReset || needsMount,
           forceFull,
           mainFilePath: mainFileRef.current,
-          format: 0, // vector
-          shareToken: shareToken || undefined,
-          templateSlug: templateSlug || undefined,
+          shareToken,
+          templateSlug,
           ...(perf && { perf: true, seq }),
         });
 
@@ -364,7 +335,7 @@ export function useTypstCompiler(
         if (needsReset) needsResetRef.current = false;
 
         if (result.success && result.result) {
-          const r = await getRenderer(version);
+          const r = await getRenderer();
           const pagesInfo = perf?.begin("tp:pages-info");
           let live: LiveDoc | null = null;
           let fullFailed = false;
@@ -409,22 +380,16 @@ export function useTypstCompiler(
           fullFailuresRef.current = 0;
           trapRecoveriesRef.current = 0;
           const snap = live.snapshot(perf ? perf.artifactId(result.result) : ++localArtifactIds);
-          replaceDoc(snap);
+          setDoc(snap);
           shownRef.current = { artifactId: snap.artifactId, serial: result.jumpSerial ?? 0 };
           if (live !== liveRef.current) replaceLive(live); // closes the previous LiveDoc only now
           perf?.commit({ seq, pagesInfo, artifact: result.result, renderer: r, pages: snap.pages, full: result.kind === "full", doc: snap });
           const newPages = snap.pages;
           setPages((prev) => {
-            if (
+            const unchanged =
               prev.length === newPages.length &&
-              prev.every((p, i) =>
-                p.width === newPages[i].width &&
-                p.height === newPages[i].height
-              )
-            ) {
-              return prev;
-            }
-            return newPages;
+              prev.every((p, i) => p.width === newPages[i].width && p.height === newPages[i].height);
+            return unchanged ? prev : newPages;
           });
           setError(null);
         } else {
@@ -433,27 +398,13 @@ export function useTypstCompiler(
             perf?.mark("tp:stale-skip", { seq });
             return;
           }
-          // Compilation failed — show diagnostics
-          const diags = result.diagnostics ?? [];
-          if (diags.length > 0) {
-            const newDiags: CompilerDiagnostic[] = diags.map(
-              (d) => ({
-                severity:
-                  d.severity === "error"
-                    ? ("error" as const)
-                    : ("warning" as const),
-                message: `${d.path}:${d.range}: ${d.message}`,
-                timestamp: Date.now(),
-              })
-            );
-            setDiagnostics((prev) => [...prev.slice(-49), ...newDiags]);
-          }
-
+          const diags = (result.diagnostics ?? []).map((d) => ({
+            severity: d.severity === "error" ? ("error" as const) : ("warning" as const),
+            message: diagnosticText(d),
+          }));
+          if (diags.length > 0) addDiagnostics(diags);
           const errMsg =
-            diags
-              .filter((d) => d.severity === "error")
-              .map((d) => `${d.path}:${d.range}: ${d.message}`)
-              .join("\n") || "Compilation failed";
+            diags.filter((d) => d.severity === "error").map((d) => d.message).join("\n") || "Compilation failed";
           perf?.mark("tp:compile-error", { seq, message: errMsg });
           setError(errMsg);
         }
@@ -464,12 +415,7 @@ export function useTypstCompiler(
         if (TRAP.test(message)) {
           const action = trapAction(trapRecoveriesRef.current);
           trapRecoveriesRef.current++;
-          resetWorker();
-          shownRef.current = { artifactId: -1, serial: 0 };
-          needsMountRef.current = true;
-          needsResetRef.current = true;
-          forceFullRef.current = true;
-          compiledSinceResetRef.current = false;
+          restartWorker();
           perf?.mark("tp:compiler-trap", { seq, message, recovery: trapRecoveriesRef.current });
           if (action.autoRecompile) {
             compileGuardRef.current.pending = true;
@@ -477,20 +423,12 @@ export function useTypstCompiler(
           }
         }
         if (message === "Compile timed out" || message === "Compiler load timed out") {
-          // Kill the stuck worker so the next compile starts fresh
-          resetWorker();
-          shownRef.current = { artifactId: -1, serial: 0 };
-          compiledSinceResetRef.current = false;
-          needsMountRef.current = true;
-          needsResetRef.current = true;
+          restartWorker();
         }
         if (message !== "Worker reset") {
           perf?.mark("tp:compile-error", { seq, message });
           setError(message);
-          setDiagnostics((prev) => [
-            ...prev.slice(-49),
-            { severity: "error" as const, message, timestamp: Date.now() },
-          ]);
+          addDiagnostics([{ severity: "error", message }]);
         }
       } finally {
         setCompiling(false);
@@ -513,9 +451,7 @@ export function useTypstCompiler(
 
   const jumpFromClick = useCallback(async (page: number, x: number, y: number, artifactId: number): Promise<JumpTarget | null> => {
     try {
-      const shown = shownRef.current;
-      const serial = artifactId === shown.artifactId ? shown.serial : 0;
-      const r = await sendToWorker({ type: "jump-click", page, x, y, serial }, 5000);
+      const r = await sendToWorker({ type: "jump-click", page, x, y, serial: jumpSerial(shownRef.current, artifactId) }, 5000);
       return r.target ?? null;
     } catch {
       return null;
@@ -527,9 +463,7 @@ export function useTypstCompiler(
   const textAt = useCallback(async (page: number, x: number, y: number, artifactId: number): Promise<TextBox | null> => {
     if (compileGuardRef.current.busy || unsupportedRef.current) return null;
     try {
-      const shown = shownRef.current;
-      const serial = artifactId === shown.artifactId ? shown.serial : 0;
-      const r = await sendToWorker({ type: "text-at", page, x, y, serial }, 2000);
+      const r = await sendToWorker({ type: "text-at", page, x, y, serial: jumpSerial(shownRef.current, artifactId) }, 2000);
       if (r.unsupported) unsupportedRef.current = true;
       return r.box ?? null;
     } catch {
@@ -585,44 +519,35 @@ export function useTypstCompiler(
   };
 }
 
-// ---------------------------------------------------------------------------
-// PDF export — reuses the worker's already-loaded VFS & compiler state.
-// No remount or reset needed — just recompile with format: 1 (PDF).
-// `source` names where the files come from, as for compile, so that a worker
-// that was reset re-mounts a template or share link from the right URL.
-// ---------------------------------------------------------------------------
+/**
+ * PDF export: reuses the worker's already-loaded VFS and compiler state, so it needs no
+ * remount or reset. `source` names where the files come from, as for compile, so that a
+ * worker that was reset re-mounts a template or share link from the right URL.
+ */
 export async function exportPdf(
   projectId: string,
   mainFile: string,
   filename: string,
-  activeFilePath?: string | null,
-  activeFileContent?: string | null,
-  source?: { shareToken?: string; templateSlug?: string },
+  activeFilePath: string | null,
+  activeFileContent: string | null,
+  source: { shareToken?: string; templateSlug?: string },
 ) {
   const result = await sendToWorker({
     type: "compile",
-    version: TYPST_VERSION.pkg,
+    pdf: true,
     projectId,
-    needsMount: false,
-    activeFilePath: activeFilePath ?? null,
-    activeFileContent: activeFileContent ?? null,
-    needsReset: false,
+    activeFilePath,
+    activeFileContent,
     mainFilePath: mainFile,
-    format: 1, // PDF
-    shareToken: source?.shareToken || undefined,
-    templateSlug: source?.templateSlug || undefined,
+    ...source,
   });
 
   if (!result.success || !result.result) {
-    const diags = result.diagnostics ?? [];
-    const messages = diags
+    const messages = (result.diagnostics ?? [])
       .filter((d) => d.severity === "error")
       .map((d) => d.message || String(d))
-      .slice(0, 5); // Show at most 5 errors
-    const detail = messages.length > 0
-      ? messages.join("\n")
-      : "Compilation failed with errors";
-    throw new Error(detail);
+      .slice(0, 5);
+    throw new Error(messages.join("\n") || "Compilation failed with errors");
   }
 
   const blob = new Blob([result.result], { type: "application/pdf" });
