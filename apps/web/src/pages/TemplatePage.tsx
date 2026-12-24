@@ -1,4 +1,4 @@
-import { useLayoutEffect, useState, type ReactNode } from "react";
+import { useLayoutEffect, useState } from "react";
 import { Link, useNavigate } from "react-router";
 import { api, ApiError, type TemplateSummary } from "@/lib/api";
 import { categoryLabel, formatUpdated, templateNote } from "@/lib/templates";
@@ -13,19 +13,7 @@ import { PublicNav, SkipLink } from "@/components/Templates/PublicNav";
 import { ActionErrorNotice, TemplateGoneNotice } from "@/components/Templates/ActionErrorNotice";
 import { ErrorsButton } from "@/components/Layout/ErrorsButton";
 import { FilePaneToggle } from "@/components/Layout/FilePaneToggle";
-
-/** Gallery-style page for when the template list cannot show this one. */
-function TemplateUnavailable({ children }: { children: ReactNode }) {
-  return (
-    <div className="min-h-screen bg-ground text-ink">
-      <SkipLink />
-      <PublicNav />
-      <main id="main" tabIndex={-1} className="mx-auto max-w-[1120px] px-4 pt-12 pb-16 outline-none sm:px-6 sm:pt-16">
-        {children}
-      </main>
-    </div>
-  );
-}
+import { PublicPage, UnavailablePage } from "./PublicPage";
 
 interface HeaderProps {
   template: TemplateSummary | undefined;
@@ -118,8 +106,7 @@ function TemplateHeader({ template, tools, copying, copyError, onUse }: HeaderPr
 /** `/templates/<slug>`: the template read-only, preview first, ready to copy. */
 export function TemplatePage({ slug }: { slug: string }) {
   const navigate = useNavigate();
-  const setUser = useAuthStore((s) => s.setUser);
-  const recheckAuth = useAuthStore((s) => s.recheckAuth);
+  const refreshUser = useAuthStore((s) => s.refreshUser);
   const list = useTemplates();
   const template = list.templates?.find((t) => t.slug === slug);
   const [copying, setCopying] = useState(false);
@@ -150,18 +137,13 @@ export function TemplatePage({ slug }: { slug: string }) {
     // The copy may have started a guest session: load it before the editor.
     // The copy exists either way, so open it even if this fails, and never
     // copy twice for one click.
-    try {
-      setUser(await api.auth.me());
-    } catch {
-      // Ask again in the background; the editor page waits for the answer.
-      void recheckAuth();
-    }
+    await refreshUser();
     navigate(`/p/${projectId}`);
   };
 
   if (list.status === "error") {
     return (
-      <TemplateUnavailable>
+      <PublicPage>
         <div className="flex max-w-md flex-col items-start gap-3">
           <h1 className="font-serif text-[34px] leading-tight font-semibold">Template</h1>
           <Notice tone="danger">This template could not be loaded. Check your connection and try again.</Notice>
@@ -169,50 +151,42 @@ export function TemplatePage({ slug }: { slug: string }) {
             Retry
           </Button>
         </div>
-      </TemplateUnavailable>
+      </PublicPage>
     );
   }
 
   if (loadError !== null) {
     const gone = loadError instanceof ApiError && loadError.status === 404;
     return (
-      <TemplateUnavailable>
-        <div className="flex max-w-md flex-col items-start gap-4">
-          <h1 className="font-serif text-[34px] leading-tight font-semibold">
-            {template?.name ?? "Template"}
-          </h1>
-          {gone ? (
-            <TemplateGoneNotice />
-          ) : (
-            <>
-              <Notice tone="danger">This template could not be loaded. Check your connection and try again.</Notice>
-              <Button
-                size="lg"
-                onClick={() => {
-                  useProjectStore.setState({ loadError: null });
-                  setLoadAttempt((n) => n + 1);
-                }}
-              >
-                Retry
-              </Button>
-            </>
-          )}
-        </div>
-      </TemplateUnavailable>
+      <UnavailablePage title={template?.name ?? "Template"}>
+        {gone ? (
+          <TemplateGoneNotice />
+        ) : (
+          <>
+            <Notice tone="danger">This template could not be loaded. Check your connection and try again.</Notice>
+            <Button
+              size="lg"
+              onClick={() => {
+                useProjectStore.setState({ loadError: null });
+                setLoadAttempt((n) => n + 1);
+              }}
+            >
+              Retry
+            </Button>
+          </>
+        )}
+      </UnavailablePage>
     );
   }
 
   if (list.status === "ready" && !template) {
     return (
-      <TemplateUnavailable>
-        <div className="flex max-w-md flex-col items-start gap-4">
-          <h1 className="font-serif text-[34px] leading-tight font-semibold">Template not found</h1>
-          <Notice tone="warning">This template is no longer available.</Notice>
-          <ButtonLink to="/templates" size="lg">
-            Browse templates
-          </ButtonLink>
-        </div>
-      </TemplateUnavailable>
+      <UnavailablePage title="Template not found">
+        <Notice tone="warning">This template is no longer available.</Notice>
+        <ButtonLink to="/templates" size="lg">
+          Browse templates
+        </ButtonLink>
+      </UnavailablePage>
     );
   }
 

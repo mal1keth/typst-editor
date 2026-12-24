@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { Notice } from "@/components/ui/Notice";
+import { downloadText } from "@/lib/download";
 import {
   discardRecovery,
   dismissCollabNotice,
@@ -7,7 +8,6 @@ import {
   requestRecoveryText,
   type CollabNotice,
 } from "@/lib/collaboration/yjs-setup";
-import { downloadText } from "./download";
 import { OUT_OF_DATE_REASON, noticeMessage, noticeTone } from "./noticeText";
 
 const button = "rounded-control font-medium text-accent underline underline-offset-2";

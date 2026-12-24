@@ -48,8 +48,7 @@ export function LoginPage() {
   const mode: Mode = searchParams.get("mode") === "register" ? "register" : "login";
   const location = useLocation();
   const isGuest = useAuthStore((s) => !!s.user?.isGuest);
-  const setUser = useAuthStore((s) => s.setUser);
-  const recheckAuth = useAuthStore((s) => s.recheckAuth);
+  const refreshUser = useAuthStore((s) => s.refreshUser);
 
   const [displayName, setDisplayName] = useState("");
   const [email, setEmail] = useState("");
@@ -95,13 +94,9 @@ export function LoginPage() {
       setSubmitting(false);
       return;
     }
-    // Signed in: load the new session. LoginRoute then navigates away, and the
-    // document list loads afresh, with any claimed guest documents.
-    try {
-      setUser(await api.auth.me());
-    } catch {
-      void recheckAuth();
-    }
+    // LoginRoute then navigates away, and the document list loads afresh, with
+    // any claimed guest documents.
+    await refreshUser();
   };
 
   // Switching modes keeps `from`, the page to return to after signing in.
