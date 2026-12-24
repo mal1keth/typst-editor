@@ -91,5 +91,6 @@ describe("HistoryView", () => {
     await render({ fileFilter: null, onClearFileFilter });
     expect(host.textContent).toContain("Edit History");
     expect(host.textContent).toContain("Ann");
+    expect(api.history.list).toHaveBeenCalledOnce();
   });
 });
