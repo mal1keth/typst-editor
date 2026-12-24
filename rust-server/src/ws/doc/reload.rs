@@ -7,16 +7,17 @@
 //! replaced. A file that is gone from disk, or that cannot be read, discards the document, as a
 //! delete does.
 
-use std::collections::HashMap;
 use std::sync::{Arc, Weak};
 use std::time::Instant;
 
 use tokio::sync::{oneshot, OwnedMutexGuard};
-use yrs::{ReadTxn, Text, Transact};
+use yrs::{Text, Transact};
 
 use super::super::persist;
 use super::super::protocol as proto;
-use super::Actor;
+use super::super::types::Out;
+use super::frames::sv_map;
+use super::{stop_timer, Actor};
 
 impl Actor {
     /// D-300 steps 1-4: take the disk's text (the caller holds the project guard and has
@@ -67,10 +68,8 @@ impl Actor {
                     .collect();
                 (update, ranges)
             };
-            // As `update_path` records an integrated client update (`sv_map` in frames.rs).
-            let sv_after: HashMap<u64, u32> =
-                self.doc.transact().state_vector().iter().map(|(c, clock)| (c.get(), *clock)).collect();
-            self.known.add_clamped(&ranges, &sv_after);
+            // As `update_path` records an integrated client update.
+            self.known.add_clamped(&ranges, &sv_map(&self.doc.transact()));
             // The mirror reloads from main (as the `Proof::Error` path in frames.rs).
             self.mirror.drop_mirror();
             self.reload_mirror();
@@ -79,7 +78,7 @@ impl Actor {
             self.after_commit();
             let msg: Arc<str> = Arc::from(proto::update_msg(&update));
             for i in 0..self.conns.len() {
-                self.send_checked(i, &msg);
+                self.send_checked(i, Out::Text(msg.clone()));
             }
         }
         // D-315.3: edits no completed save recorded stay in History (the outside write wins).
@@ -89,15 +88,9 @@ impl Actor {
             self.history.save(entry);
         }
         // Step 3: the disk holds `new` (in `self.eol`'s style): the document is clean against it.
-        if let Some(mut f) = self.inflight.take() {
-            // Dropping the cancel sender cancels a save still waiting for its guard (the caller
-            // holds it, so no save can be writing).
-            f.cancel.take();
-            self.pending_flush.extend(f.waiters);
-        }
-        if let Some((_, h)) = self.save_due.take() {
-            h.abort();
-        }
+        // The caller holds the guard, so a save in flight is still waiting for it.
+        self.abandon_save();
+        stop_timer(&mut self.save_due);
         self.pending_save = false;
         self.dirty = false;
         self.disk_behind = false;
@@ -105,23 +98,9 @@ impl Actor {
         self.previous_content = new;
         self.epoch += 1;
         self.recent_editors.clear();
-        // Acknowledged as a completed save is: a copy of `written()` in save.rs.
+        // Acknowledged as a completed save is.
         let acked = self.applied_seqs.clone();
-        {
-            let mut saved = self.lock_saved();
-            for (session, seq) in &acked {
-                saved.record(&self.key, session, *seq);
-            }
-        }
-        let conns = &self.conns;
-        self.applied_seqs.retain(|(k, v)| {
-            conns.iter().any(|c| &c.seq_key == k) || !acked.iter().any(|(ak, av)| ak == k && av == v)
-        });
-        for i in 0..self.conns.len() {
-            let seq = acked.iter().find(|(k, _)| *k == self.conns[i].seq_key).map(|(_, v)| *v);
-            let msg = proto::saved_msg(&self.lineage, self.disk_hash.as_deref(), seq);
-            self.send_ack(i, Arc::from(msg));
-        }
+        self.acknowledge(&acked);
         // Answers the moved flush waiters: nothing is dirty.
         self.next_persist();
         // Step 4.

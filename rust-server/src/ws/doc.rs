@@ -1,17 +1,8 @@
-//! The document actor (plan §2.1-2.4, §2.6-2.7; D-061's WS-08b): one OS thread per live
-//! document, owning its yrs Doc and every field of Node's `DocState`.
+//! The document actor: one OS thread per live document, owning its yrs Doc and everything the
+//! server keeps about it. The frame path is in frames.rs, saves in doc/save.rs.
 //!
-//! Translated from Node v2's apps/server/src/ws/yjs-server.ts: `DocState` (ys:195-237),
-//! `getOrCreateDoc` (:360-411, O2, O3), `scheduleSave` (:413-428, L2), `persistDoc` (:430-518,
-//! L3, through `persist::run`), `flushProjectDocs` (:580-595), `scheduleGC` (:597-617, L4), the
-//! socket's close (:918-935, L1); from Phase C (perf/phase-c) `dropDoc` (PY:516-524: only this
-//! generation's registry entry is removed) and `resetDocument` (PY:540-552: save even if clean,
-//! drop, close every socket 1013); from fix/delete-drops-doc the `dropped` document (a discarded
-//! document saves nothing, serves no frame and arms no GC). The frame path is in frames.rs.
-//!
-//! Where the actor thread forces a difference (observable behaviour is unchanged):
-//! - Node's timers are tokio tasks posting `DocCmd`s back; a fired timer is checked against its
-//!   deadline, so a cancelled one that already posted is ignored.
+//! - Timers are tokio tasks posting `DocCmd`s back; a fired timer is checked against its deadline,
+//!   so a cancelled one that already posted is ignored.
 //! - A save is a tokio task (`persist::run`) answered by `PersistDone`; one runs at a time. Its
 //!   snapshot (text, version, applied seqs, editors) is acknowledged when it is written: the
 //!   current seqs if nothing changed meanwhile, else the snapshot's (they describe the text).
@@ -49,10 +40,11 @@ use super::persist::{self, Eol, HistoryQueue, LockMode, PersistDeps};
 use super::pool::ApplyPool;
 use super::protocol::{self as proto, CLOSE_GOING_AWAY, CLOSE_TRY_AGAIN};
 use super::scan::{KnownDeletes, TEXT_KEY};
-use super::sessions::SavedSeqs;
-use super::wire::Wire;
+use super::doc_key;
+use super::sessions::{random_uuid, SavedSeqs};
 use super::types::{AttachReply, ConnInit, DocCmd, Out, Permission, WsUser};
 use super::validate::Owners;
+use super::wire::Wire;
 
 /// Test seam (I5): the actor of generation `.0` sleeps `.1` right after spawning a timer, as an
 /// actor preempted there would.
@@ -67,9 +59,9 @@ pub(crate) const PANIC_FRAME: &str = "{\"type\":\"__rf_panic__\"}";
 #[cfg(test)]
 pub(crate) const SLEEP_FRAME: &str = "{\"type\":\"__rf_sleep__\"}";
 
-/// What an actor needs from the registry (WS-08a's `Collab`; wired by WS-08c).
+/// What an actor needs from the registry (`Collab`).
 pub trait DocRegistry: Send + Sync + 'static {
-    /// Remove the entry of `key` if it is still generation `gen` (PY:516-524).
+    /// Remove the entry of `key` if it is still generation `gen`.
     fn release(&self, key: &str, gen: u64);
     /// D-202: the recovery-file index, if the registry has one.
     fn recovery(&self) -> Option<Arc<super::recovery::RecoveryIndex>> {
@@ -79,15 +71,15 @@ pub trait DocRegistry: Send + Sync + 'static {
     fn restore_group(&self, _doc_key: &str, _seq_key: &str) -> Option<String> {
         None
     }
-    /// §3.5: whether the key's last reset is more than `reset_window` ago; if so, record now.
+    /// Whether the key's last reset is more than `reset_window` ago; if so, record now.
     fn claim_reset(&self, key: &str) -> bool;
-    /// §3.4: when `key` was last compacted in this process, if it was.
+    /// When `key` was last compacted in this process, if it was.
     fn last_compaction(&self, _key: &str) -> Option<Instant> {
         None
     }
-    /// §3.4: records a compaction of `key` now.
+    /// Records a compaction of `key` now.
     fn record_compaction(&self, _key: &str) {}
-    /// §3.4: the ledger is over budget: run `MemoryLedger::relief` and reach the actors it
+    /// The ledger is over budget: run `MemoryLedger::relief` and reach the actors it
     /// names (Unload: a flush and unload; DropMirror: that actor drops its mirror).
     fn relieve(&self) {}
     /// D-121.3: whether generation `gen` of `key` has nothing unsaved (no changes, no save in
@@ -100,9 +92,9 @@ pub trait DocRegistry: Send + Sync + 'static {
 #[derive(Clone)]
 pub struct DocDeps {
     pub limits: Limits,
-    /// `YJS_SAVE_DEBOUNCE_MS` (L2).
+    /// `YJS_SAVE_DEBOUNCE_MS`.
     pub save_debounce: Duration,
-    /// `YJS_GC_MS` (L4).
+    /// `YJS_GC_MS`.
     pub gc_delay: Duration,
     pub persist: PersistDeps,
     pub budgets: Budgets,
@@ -130,13 +122,8 @@ struct DocEnv {
     registry: Arc<dyn DocRegistry>,
 }
 
-/// The registry key of a document (ys:356-358).
-pub fn doc_key(project_id: &str, file_path: &str) -> String {
-    format!("{project_id}:{file_path}")
-}
-
-/// Start the actor thread `doc-<gen>` on the mailbox `rx` (the values of WS-08a's
-/// `ActorSpawn`; `registry` is its `Collab`); it loads the document (O2) and serves the mailbox.
+/// Start the actor thread `doc-<gen>` on the mailbox `rx`; it loads the document and serves the
+/// mailbox.
 pub fn start(
     key: String,
     project_id: String,
@@ -193,11 +180,11 @@ struct Conn {
     identity: Arc<str>,
     seq_key: String,
     owner_sid: String,
-    /// The file was not on disk when this socket opened (S1 `missing`).
+    /// The file was not on disk when this socket opened.
     missing: bool,
-    /// The actor closed it: later frames are dropped (HO:101).
+    /// The actor closed it: later frames are dropped.
     closed: bool,
-    /// When its recent restores arrived, oldest first (C3).
+    /// When its recent restores arrived, oldest first.
     restores: VecDeque<Instant>,
     /// Cancelled when the link that raised its permission is revoked: its frames still queued in
     /// the mailbox are dropped (D-088.3).
@@ -217,7 +204,7 @@ struct Conn {
 enum Ending {
     Gc,
     Reset,
-    /// §3.4's Soft compaction: a reset closing with "Document compacted; reconnect".
+    /// A reset past the Soft ceiling, closing with "Document compacted; reconnect".
     Compact,
     Shutdown,
 }
@@ -229,10 +216,10 @@ enum Phase {
     Unloading { why: Ending, final_due: bool },
 }
 
-// SWARM-PATCH(R3-B): the Flush payload carries the caller's guard (D-095), not a bool.
+/// A flush's caller: its project guard, if it holds it (D-095), and who to answer.
 type FlushWaiter = (Option<std::sync::Weak<tokio::sync::OwnedMutexGuard<()>>>, oneshot::Sender<()>);
 
-/// The save in flight and the snapshot it writes (§2.4).
+/// The save in flight and the snapshot it writes.
 struct InFlight {
     job: u64,
     version: u64,
@@ -243,12 +230,12 @@ struct InFlight {
     seqs: Vec<(String, f64)>,
     editors: Vec<String>,
     first_editor: Option<String>,
-    /// I7: users whose edits landed while this save ran, in order; they stay recent editors
-    /// after the write (Node clears recentEditors at write time, ys:513).
+    /// Users whose edits landed while this save ran, in order; they stay recent editors after the
+    /// write.
     edited_after: Vec<String>,
     lock: LockMode,
+    /// Dropped to cancel the save's wait for the project guard; None once cancelled.
     cancel: Option<oneshot::Sender<()>>,
-    cancelled: bool,
     /// Set by a shutdown save that wrote a recovery file instead of the live file (D-076).
     recovered: Arc<std::sync::atomic::AtomicBool>,
     waiters: Vec<FlushWaiter>,
@@ -273,7 +260,7 @@ pub(super) struct Actor {
     text: TextRef,
     lineage: String,
     conns: Vec<Conn>,
-    /// Each session's last applied seq, in order of first entry (ys:203-209).
+    /// Each session's last applied seq, in order of first entry.
     applied_seqs: Vec<(String, f64)>,
     dirty: bool,
     /// D-203: consecutive failed saves (reset by a successful save).
@@ -291,18 +278,18 @@ pub(super) struct Actor {
     known: KnownDeletes,
     /// Bumped by every change to main.
     version: u64,
-    /// When an update last changed main (§3.4's quiet moment).
+    /// When an update last changed main.
     last_apply: Option<Instant>,
     mirror: Mirror,
     sync_data: Option<(u64, Arc<str>)>,
     /// D-211: the v3 shared full sync: version, the whole state, and `section(state vector)`.
     sync_bin: Option<(u64, bytes::Bytes, bytes::Bytes)>,
-    /// Struct count after the last commit, and the estimated bytes (§3.4).
+    /// Struct count after the last commit, and the estimated bytes.
     structs: u64,
     est_bytes: u64,
-    save_due: Option<(Instant, AbortHandle)>,
-    gc_due: Option<(Instant, AbortHandle)>,
-    quiet_due: Option<(Instant, AbortHandle)>,
+    save_due: Timer,
+    gc_due: Timer,
+    quiet_due: Timer,
     pending_save: bool,
     next_job: u64,
     inflight: Option<InFlight>,
@@ -325,16 +312,26 @@ fn new_doc(client_id: u64) -> (Doc, TextRef) {
     (doc, text)
 }
 
-fn lineage_uuid() -> String {
-    let mut b: [u8; 16] = rand::random();
-    b[6] = (b[6] & 0x0f) | 0x40;
-    b[8] = (b[8] & 0x3f) | 0x80;
-    let h: String = b.iter().map(|x| format!("{x:02x}")).collect();
-    format!("{}-{}-{}-{}-{}", &h[..8], &h[8..12], &h[12..16], &h[16..20], &h[20..])
+/// A timer posted as a `DocCmd`: its deadline and its task.
+type Timer = Option<(Instant, AbortHandle)>;
+
+fn stop_timer(slot: &mut Timer) {
+    if let Some((_, task)) = slot.take() {
+        task.abort();
+    }
+}
+
+impl InFlight {
+    /// Cancels the save if it takes the project guard itself and still waits for it.
+    fn cancel_wait(&mut self) {
+        if self.lock == LockMode::Acquire {
+            self.cancel = None;
+        }
+    }
 }
 
 impl Actor {
-    /// Load (O2), then serve the mailbox until the document ends.
+    /// Load the document, then serve the mailbox until the document ends.
     fn serve(env: DocEnv, mut rx: mpsc::UnboundedReceiver<DocCmd>) {
         let key = doc_key(&env.project_id, &env.file_path);
         let raw = match env.persist.storage.read_text(&env.project_id, &env.file_path) {
@@ -358,8 +355,6 @@ impl Actor {
         }
         let owner_is_guest =
             env.handle.block_on(persist::owner_is_guest_or_unknown(&env.persist.db, &env.project_id));
-        // SWARM-PATCH(L0): the history queue's size is Limits::history_queue_max (YJS_HISTORY_QUEUE_MAX).
-        // SWARM-PATCH(R11-H): also pass the byte bound (D-135).
         let history = HistoryQueue::with_limits(
             env.persist.db.clone(),
             env.handle.clone(),
@@ -383,7 +378,7 @@ impl Actor {
             client_id,
             doc,
             text,
-            lineage: lineage_uuid(),
+            lineage: random_uuid(),
             conns: Vec::new(),
             applied_seqs: Vec::new(),
             dirty: false,
@@ -578,7 +573,7 @@ impl Actor {
             DocCmd::QuietTimer => self.on_quiet_timer(),
             DocCmd::PersistDone { job, result } => self.persist_done(job, result),
             DocCmd::RecoveryDone { conn_id, text } => self.recovery_done(conn_id, text),
-            DocCmd::Flush { held, reply } => self.flush(held, reply), // SWARM-PATCH(R3-B): D-095 payload
+            DocCmd::Flush { held, reply } => self.flush(held, reply),
             DocCmd::LiveText { reply } => {
                 let _ = reply.send(self.dirty.then(|| self.current_text()));
             }
@@ -627,15 +622,13 @@ impl Actor {
 
     // ── Sockets ────────────────────────────────────────────────────────
 
-    /// O3, O4: cancel the GC, then queue the sync before answering.
+    /// Cancel the GC, then queue the sync before answering.
     fn attach(&mut self, conn: ConnInit, missing: bool, reply: oneshot::Sender<AttachReply>) {
         if self.phase != Phase::Live {
             self.attach_waiters.push(reply);
             return;
         }
-        if let Some((_, h)) = self.gc_due.take() {
-            h.abort();
-        }
+        stop_timer(&mut self.gc_due);
         self.conns.push(Conn {
             id: conn.id,
             out: conn.out,
@@ -669,18 +662,19 @@ impl Actor {
         let _ = reply.send(AttachReply::Attached);
     }
 
-    /// L1: the last socket arms the GC. D-121.3: an unedited missing-path document unloads at
+    /// The last socket arms the GC. D-121.3: an unedited missing-path document unloads at
     /// once instead (it has nothing to save), releasing its creator's charge.
     fn detach(&mut self, conn_id: u64) {
         let Some(i) = self.idx(conn_id) else { return };
         self.conns.remove(i);
         self.env.ledger.set_sockets(self.env.gen, self.conns.len());
-        if self.conns.is_empty() && self.phase == Phase::Live && self.unedited_missing() {
+        if !self.conns.is_empty() || self.phase != Phase::Live {
+            return;
+        }
+        if self.unedited_missing() {
             self.begin_unload(Ending::Gc);
-        } else if self.conns.is_empty() && self.phase == Phase::Live && self.gc_due.is_none() {
-            let at = Instant::now() + self.env.gc_delay;
-            let h = self.arm(at, || DocCmd::GcTimer);
-            self.gc_due = Some((at, h));
+        } else if self.gc_due.is_none() {
+            self.gc_due = self.arm(Instant::now() + self.env.gc_delay, || DocCmd::GcTimer);
         }
     }
 
@@ -688,26 +682,21 @@ impl Actor {
         self.conns.iter().position(|c| c.id == conn_id)
     }
 
-    /// Every outbound text goes through the socket layer's `push_text`, which counts it in
-    /// `queued` (the writer subtracts after each send); every close goes through `close`.
+    /// Every outbound item goes through the socket layer's `push_*`, which count it in `queued`
+    /// (the writer subtracts after each send); every close goes through `close`.
     fn send(&self, i: usize, msg: &Arc<str>) {
         let c = &self.conns[i];
-        if c.closed {
-            return;
+        if !c.closed {
+            super::route::push_text(&c.out, &c.queued, msg.clone());
         }
-        super::route::push_text(&c.out, &c.queued, msg.clone());
     }
 
-    /// S1/S2's rule through the socket layer's `send_checked`: a socket with more than
-    /// `sync_buffer_bytes` queued is closed 1013 instead (and marked closed).
-    fn send_checked(&mut self, i: usize, msg: &Arc<str>) {
-        let limit = self.env.limits.sync_buffer_bytes;
+    /// A socket with more than `sync_buffer_bytes` queued is closed 1013 instead of being sent
+    /// `item` (and marked closed).
+    fn send_checked(&mut self, i: usize, item: Out) {
         let c = &mut self.conns[i];
-        if c.closed {
-            return;
-        }
-        if !super::route::send_checked(&c.out, &c.queued, msg.clone(), limit) {
-            c.closed = true;
+        if !c.closed {
+            c.closed = !super::route::push_checked(&c.out, &c.queued, item, self.env.limits.sync_buffer_bytes);
         }
     }
 
@@ -726,35 +715,28 @@ impl Actor {
         }
     }
 
-    /// S1 (ys:749-770): the whole state, or 1013 for a socket that has not read what it was sent.
+    /// The whole state, or 1013 for a socket that has not read what it was sent.
     fn send_sync(&mut self, i: usize) {
         if self.conns[i].wire == Wire::V3 {
             return self.send_sync_v3(i);
         }
-        let data = self.sync_data();
+        // D-121.4: only the head is this socket's; `shared` is the document's cache.
+        let shared = self.sync_data();
         let c = &self.conns[i];
         let saved = self.lock_saved().get(&self.key, &c.seq_key);
-        // D-121.4 (H4): only the head is this socket's; `data` is the document's shared cache.
-        // D-202: only an account writer is told of recovery files.
-        let recovery = match self.env.registry.recovery() {
-            Some(r) if self.is_account_writer(i) => r.list(&self.env.project_id, &self.env.file_path),
-            _ => Vec::new(),
-        };
+        let recovery = self.recovery_entries(i);
         let head = proto::sync_head(&self.lineage, self.disk_hash.as_deref(), saved, c.missing, c.read_only, !c.read_only, &recovery);
-        self.send_sync_checked(i, head, data);
+        self.send_checked(i, Out::Sync { head, shared, tail: proto::SYNC_TAIL });
     }
 
-    /// D-211: the v3 sync. A first sync with a matching lineage and a readable state vector is a
-    /// private diff (`full:false`, up to `DIFF_SYNC_MAX_BYTES`, D-226); anything else is the shared full sync.
+    /// D-211: the v3 sync. A first sync that can resume is a private diff (`full:false`); anything
+    /// else is the shared full sync.
     fn send_sync_v3(&mut self, i: usize) {
         use super::wire::{self, SyncHeader};
         let resume = self.conns[i].resume.take();
         let c = &self.conns[i];
         let saved = self.lock_saved().get(&self.key, &c.seq_key);
-        let recovery = match self.env.registry.recovery() {
-            Some(r) if self.is_account_writer(i) => r.list(&self.env.project_id, &self.env.file_path),
-            _ => Vec::new(),
-        };
+        let recovery = self.recovery_entries(i);
         let header = |full: bool| {
             wire::sync_header(&SyncHeader {
                 lineage: &self.lineage,
@@ -767,42 +749,43 @@ impl Actor {
                 recovery: &recovery,
             })
         };
-        if let Some(r) = resume.filter(|r| r.lineage == self.lineage) {
-            if let Some(sv) = super::scan::decode_state_vector(&r.sv) {
-                let remote = StateVector::from_iter(
-                    sv.into_iter().filter(|(c, _)| *c < (1u64 << 53)).map(|(c, k)| (ClientID::new(c), k)),
-                );
-                // D-228: every missing clock unit is at least one byte of diff, so a gap over the cap cannot fit.
-                let missing = {
-                    let txn = self.doc.transact();
-                    let local = txn.state_vector();
-                    local.iter().fold(0u64, |n, (c, k)| n.saturating_add(u64::from(*k.max(&remote.get(c)) - remote.get(c))))
-                };
-                let (diff, now) = if missing > wire::DIFF_SYNC_MAX_BYTES as u64 {
-                    (Vec::new(), Vec::new())
-                } else {
-                    #[cfg(test)]
-                    {
-                        *DIFF_ENCODES.lock().unwrap().entry(self.lineage.clone()).or_default() += 1;
-                    }
-                    let txn = self.doc.transact();
-                    (txn.encode_state_as_update_v1(&remote), txn.state_vector().encode_v1())
-                };
-                if missing <= wire::DIFF_SYNC_MAX_BYTES as u64 && diff.len() <= wire::DIFF_SYNC_MAX_BYTES {
-                    // D-226: the same fragmented path as the shared sync; the diff is at most one fragment.
-                    let head = bytes::Bytes::from(wire::sync_head(&header(false), diff.len()));
-                    let tail = bytes::Bytes::from(wire::section(&now));
-                    return self.send_sync_bin_checked(i, head, bytes::Bytes::from(diff), tail);
-                }
-            }
-        }
-        let head = header(true);
-        let (update, tail) = self.sync_bin();
-        let head = bytes::Bytes::from(wire::sync_head(&head, update.len()));
-        self.send_sync_bin_checked(i, head, update, tail);
+        let (header, (update, tail)) = match resume.and_then(|r| self.resume_diff(&r)) {
+            Some(diff) => (header(false), diff),
+            None => (header(true), self.sync_bin()),
+        };
+        let head = bytes::Bytes::from(wire::sync_head(&header, update.len()));
+        self.send_checked(i, Out::SyncBin { head, shared: update, tail });
     }
 
-    /// The v3 shared full sync, cached per version (D-211 Q5): update and tail from one transaction.
+    /// The diff for a tab that resumes this lineage from a readable state vector, and its tail
+    /// (`section(state vector)`); None when it is over `DIFF_SYNC_MAX_BYTES` (D-226).
+    fn resume_diff(&self, resume: &super::wire::Resume) -> Option<(bytes::Bytes, bytes::Bytes)> {
+        use super::wire::{section, DIFF_SYNC_MAX_BYTES};
+        if resume.lineage != self.lineage {
+            return None;
+        }
+        let remote = StateVector::from_iter(
+            super::scan::decode_state_vector(&resume.sv)?
+                .into_iter()
+                .filter(|(c, _)| *c < (1u64 << 53))
+                .map(|(c, k)| (ClientID::new(c), k)),
+        );
+        let txn = self.doc.transact();
+        let local = txn.state_vector();
+        // D-228: every missing clock unit is at least one byte of diff, so a gap over the cap cannot fit.
+        let missing = local.iter().fold(0u64, |n, (c, k)| n.saturating_add(u64::from(k.saturating_sub(remote.get(c)))));
+        if missing > DIFF_SYNC_MAX_BYTES as u64 {
+            return None;
+        }
+        #[cfg(test)]
+        {
+            *DIFF_ENCODES.lock().unwrap().entry(self.lineage.clone()).or_default() += 1;
+        }
+        let diff = txn.encode_state_as_update_v1(&remote);
+        (diff.len() <= DIFF_SYNC_MAX_BYTES).then(|| (diff.into(), section(&local.encode_v1()).into()))
+    }
+
+    /// The v3 shared full sync, cached per version (D-211): update and tail from one transaction.
     fn sync_bin(&mut self) -> (bytes::Bytes, bytes::Bytes) {
         if let Some((v, u, t)) = &self.sync_bin {
             if *v == self.version {
@@ -819,35 +802,11 @@ impl Actor {
         (u, t)
     }
 
-    /// `send_checked` for one whole binary message (v3).
-    fn send_binary_checked(&mut self, i: usize, b: bytes::Bytes) {
-        let limit = self.env.limits.sync_buffer_bytes;
-        let c = &mut self.conns[i];
-        if c.closed {
-            return;
-        }
-        if !super::route::send_checked_binary(&c.out, &c.queued, b, limit) {
-            c.closed = true;
-        }
-    }
-
-    /// `send_sync_checked` for v3: the same 1013 rule; `queued` counts `Out::sync_bin_queued_bytes`.
-    fn send_sync_bin_checked(&mut self, i: usize, head: bytes::Bytes, shared: bytes::Bytes, tail: bytes::Bytes) {
-        use std::sync::atomic::Ordering;
-        let limit = self.env.limits.sync_buffer_bytes;
-        let c = &mut self.conns[i];
-        if c.closed {
-            return;
-        }
-        if c.queued.load(Ordering::SeqCst) as u64 > limit {
-            let _ = c.out.send(Out::Close(CLOSE_TRY_AGAIN, proto::SEND_BUFFER_FULL.into()));
-            c.closed = true;
-            return;
-        }
-        let n = Out::sync_bin_queued_bytes(&head, &shared, &tail);
-        c.queued.fetch_add(n, Ordering::SeqCst);
-        if c.out.send(Out::SyncBin { head, shared, tail }).is_err() {
-            c.queued.fetch_sub(n, Ordering::SeqCst);
+    /// D-202: the document's recovery files; only an account writer is told of them.
+    fn recovery_entries(&self, i: usize) -> Vec<u64> {
+        match self.env.registry.recovery() {
+            Some(r) if self.is_account_writer(i) => r.list(&self.env.project_id, &self.env.file_path),
+            _ => Vec::new(),
         }
     }
 
@@ -857,28 +816,7 @@ impl Actor {
         !c.read_only && c.identity.starts_with("user:")
     }
 
-    /// `send_checked` for the sync: the same 1013 rule; the socket's `queued` counts the head,
-    /// the tail and one fragment of the shared data (`Out::sync_queued_bytes`).
-    fn send_sync_checked(&mut self, i: usize, head: String, shared: Arc<str>) {
-        use std::sync::atomic::Ordering;
-        let limit = self.env.limits.sync_buffer_bytes;
-        let c = &mut self.conns[i];
-        if c.closed {
-            return;
-        }
-        if c.queued.load(Ordering::SeqCst) as u64 > limit {
-            let _ = c.out.send(Out::Close(CLOSE_TRY_AGAIN, proto::SEND_BUFFER_FULL.into()));
-            c.closed = true;
-            return;
-        }
-        let n = Out::sync_queued_bytes(&head, &shared, proto::SYNC_TAIL);
-        c.queued.fetch_add(n, Ordering::SeqCst);
-        if c.out.send(Out::Sync { head, shared, tail: proto::SYNC_TAIL }).is_err() {
-            c.queued.fetch_sub(n, Ordering::SeqCst);
-        }
-    }
-
-    /// `bytes_json` of main's state, cached per version (HO:158).
+    /// `bytes_json` of main's state, cached per version.
     fn sync_data(&mut self) -> Arc<str> {
         if let Some((v, d)) = &self.sync_data {
             if *v == self.version {
@@ -901,7 +839,7 @@ impl Actor {
 
     // ── Mirror and main ────────────────────────────────────────────────
 
-    /// §2.5: load the mirror if it is missing; rebuild main from the bytes it was loaded from.
+    /// Load the mirror if it is missing; rebuild main from the bytes it was loaded from.
     fn reload_mirror(&mut self) {
         let doc = &self.doc;
         let encode = || doc.transact().encode_state_as_update_v1(&StateVector::default());
@@ -913,12 +851,12 @@ impl Actor {
         }
     }
 
-    /// The ledger's view of the mirror (for idle drops under memory pressure, §3.4).
+    /// The ledger's view of the mirror (for idle drops under memory pressure).
     fn note_mirror(&self) {
         self.env.ledger.set_mirror_used(self.env.gen, self.mirror.last_used());
     }
 
-    /// §3.4's relief for this document (M2): the ledger is over budget and its plan names it.
+    /// Memory relief for this document: the ledger is over budget and its plan names it.
     /// `Unload`: a live document with no socket unloads quietly (a Gc ending: saved, released,
     /// no close; a socket that attached since the plan was made keeps it loaded). `DropMirror`:
     /// its idle mirror is dropped; it reloads on the next frame.
@@ -942,17 +880,12 @@ impl Actor {
 
     fn rebuild_main(&mut self, bytes: &[u8]) {
         let (doc, text) = new_doc(self.client_id);
-        match Update::decode_v1(bytes) {
-            Ok(u) => {
-                if let Err(e) = doc.transact_mut().apply_update(u) {
-                    tracing::error!("Yjs: could not rebuild document {:?}: {e}", self.key);
-                    return;
-                }
-            }
-            Err(e) => {
-                tracing::error!("Yjs: could not rebuild document {:?}: {e}", self.key);
-                return;
-            }
+        let rebuilt = Update::decode_v1(bytes)
+            .map_err(|e| e.to_string())
+            .and_then(|u| doc.transact_mut().apply_update(u).map_err(|e| e.to_string()));
+        if let Err(e) = rebuilt {
+            tracing::error!("Yjs: could not rebuild document {:?}: {e}", self.key);
+            return;
         }
         self.doc = doc;
         self.text = text;
@@ -976,7 +909,7 @@ impl Actor {
             // Compaction waits for a quiet moment: each change re-arms the timer.
             self.arm_quiet();
         }
-        // Over the memory budget, relief reaches the actors it names (§3.4). A document with
+        // Over the memory budget, relief reaches the actors it names. A document with
         // no socket yet is still loading for its opener.
         if !self.conns.is_empty() && self.env.ledger.over_budget() {
             self.env.registry.relieve();
@@ -984,19 +917,15 @@ impl Actor {
     }
 
     fn arm_quiet(&mut self) {
-        if let Some((_, h)) = self.quiet_due.take() {
-            h.abort();
-        }
-        let at = Instant::now() + self.env.limits.compact_quiet;
-        let h = self.arm(at, || DocCmd::QuietTimer);
-        self.quiet_due = Some((at, h));
+        stop_timer(&mut self.quiet_due);
+        self.quiet_due = self.arm(Instant::now() + self.env.limits.compact_quiet, || DocCmd::QuietTimer);
     }
 
     // ── Timers ─────────────────────────────────────────────────────────
 
     /// A timer posting `cmd` at `at`: the deadline is taken once, by the caller, before the
-    /// spawn, so the timer never fires before the `due` check's deadline (I5).
-    fn arm(&self, at: Instant, cmd: fn() -> DocCmd) -> AbortHandle {
+    /// spawn, so the timer never fires before the `due` check's deadline.
+    fn arm(&self, at: Instant, cmd: fn() -> DocCmd) -> Timer {
         let tx = self.own.clone();
         let h = self
             .env
@@ -1012,10 +941,10 @@ impl Actor {
                 std::thread::sleep(d);
             }
         }
-        h
+        Some((at, h))
     }
 
-    fn due(slot: &mut Option<(Instant, AbortHandle)>) -> bool {
+    fn due(slot: &mut Timer) -> bool {
         match slot {
             Some((at, _)) if Instant::now() >= *at => {
                 *slot = None;
@@ -1025,19 +954,16 @@ impl Actor {
         }
     }
 
-    /// L2 (ys:413-428): the first change arms one timer, which later changes do not restart.
+    /// The first change arms one timer, which later changes do not restart.
     fn schedule_save(&mut self) {
-        let at = Instant::now() + self.env.save_debounce;
-        self.arm_save_at(at);
+        self.arm_save_at(Instant::now() + self.env.save_debounce);
     }
 
     /// Arms the save timer for `at` unless one is armed already.
     fn arm_save_at(&mut self, at: Instant) {
-        if self.save_due.is_some() {
-            return;
+        if self.save_due.is_none() {
+            self.save_due = self.arm(at, || DocCmd::SaveTimer);
         }
-        let h = self.arm(at, || DocCmd::SaveTimer);
-        self.save_due = Some((at, h));
     }
 
     fn on_save_timer(&mut self) {
@@ -1047,18 +973,18 @@ impl Actor {
         if self.inflight.is_some() {
             self.pending_save = true;
         } else if self.dirty {
-            self.start_persist(LockMode::Acquire, Vec::new());
+            self.start_persist(Vec::new());
         }
     }
 
-    /// L4 (ys:597-617): the GC delay after the last socket closed.
+    /// The GC delay after the last socket closed.
     fn on_gc_timer(&mut self) {
         if Self::due(&mut self.gc_due) && self.phase == Phase::Live && self.conns.is_empty() {
             self.begin_unload(Ending::Gc);
         }
     }
 
-    /// §3.4: past SOFT, compact at a quiet moment (`ceilings::may_compact`); until then the
+    /// Past SOFT, compact at a quiet moment (`ceilings::may_compact`); until then the
     /// timer re-arms. The registry also posts a `QuietTimer` to reach an actor whose idle mirror
     /// the memory relief drops (a timer that is not due does nothing else).
     fn on_quiet_timer(&mut self) {
@@ -1095,7 +1021,7 @@ impl Actor {
         }
     }
 
-    /// Every open session's last applied seq was acknowledged as saved (§3.4).
+    /// Every open session's last applied seq was acknowledged as saved.
     fn all_acknowledged(&self) -> bool {
         let saved = self.lock_saved();
         self.conns.iter().filter(|c| !c.closed).all(|c| {
@@ -1108,14 +1034,12 @@ impl Actor {
 
     fn cancel_timers(&mut self) {
         for slot in [&mut self.save_due, &mut self.gc_due, &mut self.quiet_due] {
-            if let Some((_, h)) = slot.take() {
-                h.abort();
-            }
+            stop_timer(slot);
         }
         self.pending_save = false;
     }
 
-    // ── Unload, reset, discard (§2.2) ──────────────────────────────────
+    // ── Unload, reset, discard ──────────────────────────────────
 
     fn begin_unload(&mut self, why: Ending) {
         self.cancel_timers();
@@ -1123,19 +1047,14 @@ impl Actor {
             // D-076: a save still waiting for the project guard is cancelled; the final save,
             // whose wait is bounded, replaces it.
             if let Some(f) = self.inflight.as_mut() {
-                if f.lock == LockMode::Acquire && !f.cancelled {
-                    f.cancelled = true;
-                    if let Some(c) = f.cancel.take() {
-                        let _ = c.send(());
-                    }
-                }
+                f.cancel_wait();
             }
         }
         self.phase = Phase::Unloading { why, final_due: true };
         self.next_persist();
     }
 
-    /// The final save is done (even if it failed, L4): close, release, end.
+    /// The final save is done (even if it failed): close, release, end.
     fn finish(&mut self, why: Ending) {
         match why {
             Ending::Gc => {}
@@ -1146,13 +1065,9 @@ impl Actor {
         self.end();
     }
 
-    /// Delete-drops-doc (§2.6): no save; every socket 1008 "This file was deleted".
+    /// The file was deleted: no save; every socket 1008 "This file was deleted".
     fn discard(&mut self, reply: oneshot::Sender<()>) {
-        if let Some(mut f) = self.inflight.take() {
-            // Dropping the cancel sender cancels a save still waiting for its guard.
-            f.cancel.take();
-            self.pending_flush.extend(f.waiters);
-        }
+        self.abandon_save();
         self.cancel_timers();
         self.dirty = false;
         self.close_all(proto::CLOSE_POLICY, proto::FILE_DELETED);
@@ -1217,8 +1132,8 @@ fn answer_gone(cmd: DocCmd) {
     }
 }
 
-/// The file could not be read (ys:624-634): every socket queued so far is answered `Refused`
-/// (the route closes it 1008 "File cannot be opened", with no presence; M3), then the entry is
+/// The file could not be read: every socket queued so far is answered `Refused`
+/// (the route closes it 1008 "File cannot be opened", with no presence), then the entry is
 /// released.
 fn refuse_all(env: &DocEnv, key: &str, rx: &mut mpsc::UnboundedReceiver<DocCmd>) {
     // The opener's Attach follows the spawn: wait for it, then take what else is queued.
