@@ -45,6 +45,18 @@ struct Armed<'a, T> {
     done: bool,
 }
 
+/// Grants the lock to the first waiter of `queue` that was not cancelled; false when none is left.
+fn grant(queue: &mut VecDeque<Arc<Waiter>>) -> bool {
+    while let Some(w) = queue.pop_front() {
+        if !w.cancelled.load(Ordering::Acquire) {
+            w.granted.store(true, Ordering::Release);
+            w.notify.notify_one();
+            return true;
+        }
+    }
+    false
+}
+
 impl<T> FairLock<T> {
     pub(super) fn new(value: T, fair: bool) -> FairLock<T> {
         FairLock { inner: Mutex::new(value), state: SyncMutex::new(State::default()), fair }
@@ -97,32 +109,18 @@ impl<T> FairLock<T> {
         if self.fair {
             while let Some(key) = st.ring.pop_front() {
                 let Some(q) = st.queues.get_mut(&key) else { continue };
-                let mut found = None;
-                while let Some(w) = q.pop_front() {
-                    if !w.cancelled.load(Ordering::Acquire) {
-                        found = Some(w);
-                        break;
-                    }
-                }
+                let granted = grant(q);
                 if q.is_empty() {
                     st.queues.remove(&key);
                 } else {
                     st.ring.push_back(key);
                 }
-                if let Some(w) = found {
-                    w.granted.store(true, Ordering::Release);
-                    w.notify.notify_one();
+                if granted {
                     return;
                 }
             }
-        } else {
-            while let Some(w) = st.fifo.pop_front() {
-                if !w.cancelled.load(Ordering::Acquire) {
-                    w.granted.store(true, Ordering::Release);
-                    w.notify.notify_one();
-                    return;
-                }
-            }
+        } else if grant(&mut st.fifo) {
+            return;
         }
         st.held = false;
     }
