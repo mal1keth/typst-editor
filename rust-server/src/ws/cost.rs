@@ -14,7 +14,7 @@
 //!     are taken × ⌈log₂(origin cuts in the block + 1)⌉, so the term bounds any order; the delete set
 //!     cuts ascending after them. Non-ASCII blocks also pay their offset walk at `WALK_WEIGHT`
 //!     (D-098), and a chained run's squash moves each absorbed block once (`chained_run_bytes` × 2,
-//!     D-113).
+//!     D-113). A cut inside a surrogate pair needs no term of its own, thanks to a yrs patch (D-113).
 //! - `covered`: structs the delete ranges cover.
 //! - `merge_moves`: list elements moved by the cleanup's merges, per yrs drain: a drain moves
 //!   min(elements after it, CHUNK_MAX) + 2 per later chunk. yrs's delete-set squash drains once per
