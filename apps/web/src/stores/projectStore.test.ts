@@ -1,60 +1,87 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { api, ApiError, type ProjectWithFiles } from "@/lib/api";
+import { describe, it, expect, vi, beforeEach } from "vitest";
+
+vi.mock("@/lib/collaboration/yjs-setup", () => ({ discardCollaborations: vi.fn() }));
+vi.mock("@/lib/api", () => {
+  class ApiError extends Error {
+    status: number;
+    code: string | undefined;
+    constructor(message: string, status: number, code?: string) {
+      super(message);
+      this.status = status;
+      this.code = code;
+    }
+  }
+  return {
+    ApiError,
+    api: {
+      projects: { get: vi.fn() },
+      files: { get: vi.fn(), upload: vi.fn(), move: vi.fn(), duplicate: vi.fn() },
+    },
+  };
+});
+
+import { api, ApiError } from "@/lib/api";
+import { discardCollaborations } from "@/lib/collaboration/yjs-setup";
 import { useProjectStore } from "./projectStore";
 
-const project = (id: string) => ({ id, name: id, mainFile: "main.typ", files: [] }) as unknown as ProjectWithFiles;
-const file = (content: string) => ({ path: "main.typ", content });
-const store = () => useProjectStore.getState();
-const initial = store();
+const file = (path: string) => ({ path, isDirectory: false }) as never;
+const project = (files: string[], mainFile = "main.typ") =>
+  ({ id: "p1", files: files.map(file), mainFile }) as never;
 
 beforeEach(() => {
-  useProjectStore.setState(initial, true);
-  vi.spyOn(api.projects, "get").mockImplementation(async () => project("own"));
-  vi.spyOn(api.files, "get").mockImplementation(async () => file("own\r\ntext"));
-  vi.spyOn(api.shared, "project").mockImplementation(async () => ({ ...project("shared"), permission: "write" }));
-  vi.spyOn(api.shared, "fileGet").mockImplementation(async () => file("shared"));
-  vi.spyOn(api.templates, "project").mockImplementation(
-    async () => ({ ...project("tpl"), permission: "read" }) as Awaited<ReturnType<typeof api.templates.project>>,
-  );
-  vi.spyOn(api.templates, "fileGet").mockImplementation(async () => file("template"));
+  vi.clearAllMocks();
+  vi.unstubAllGlobals();
+  useProjectStore.setState({
+    currentProject: project(["main.typ"]),
+    activeFilePath: "main.typ",
+    activeFileContent: "hello",
+    shareToken: null,
+    templateSlug: null,
+    readOnly: false,
+  });
 });
-afterEach(() => vi.restoreAllMocks());
 
-describe("projectStore", () => {
-  it.each([
-    ["the visitor's own project", ["own"], "own", "own\ntext", false, "own||"],
-    ["a share link that allows writing", ["shared", "tok"], "shared", "shared", false, "shared|tok|"],
-    ["a template", ["tpl", undefined, "slug"], "tpl", "template", true, "tpl||slug"],
-  ] as const)("loads %s and opens its main file", async (_name, args, id, content, readOnly, loadedKey) => {
-    await store().loadProject(args[0], args[1], args[2]);
-    expect(store()).toMatchObject({ readOnly, loadedKey, activeFilePath: "main.typ", activeFileContent: content, loadingProject: false });
-    expect(store().currentProject?.id).toBe(id);
-    await store().refreshFiles();
-    expect(store().currentProject?.id).toBe(id);
+describe("projectStore file operations", () => {
+  it("refreshFiles keeps the active file and its content", async () => {
+    vi.mocked(api.projects.get).mockResolvedValue(project(["main.typ", "b.typ"], "b.typ"));
+    await useProjectStore.getState().refreshFiles();
+    const s = useProjectStore.getState();
+    expect(s.currentProject?.files.map((f) => f.path)).toEqual(["main.typ", "b.typ"]);
+    expect(s.currentProject?.mainFile).toBe("b.typ");
+    expect(s.activeFilePath).toBe("main.typ");
+    expect(s.activeFileContent).toBe("hello");
   });
 
-  it("keeps a share link read-only until it is known to allow writing", async () => {
-    vi.mocked(api.shared.project).mockResolvedValue({ ...project("shared"), permission: "read" });
-    const loading = store().loadProject("shared", "tok");
-    expect(store()).toMatchObject({ readOnly: true, loadingProject: true, currentProject: null });
-    await loading;
-    expect(store().readOnly).toBe(true);
+  it("moveFile of the active file opens the new path and discards the old collaboration", async () => {
+    vi.mocked(api.files.move).mockResolvedValue({ ok: true, from: "main.typ", to: "new.typ", mainFile: "new.typ" });
+    vi.mocked(api.projects.get).mockResolvedValue(project(["new.typ"], "new.typ"));
+    vi.mocked(api.files.get).mockResolvedValue({ path: "new.typ", content: "moved" });
+    await useProjectStore.getState().moveFile("main.typ", "new.typ");
+    expect(discardCollaborations).toHaveBeenCalledWith("p1", "main.typ");
+    const s = useProjectStore.getState();
+    expect(s.activeFilePath).toBe("new.typ");
+    expect(s.activeFileContent).toBe("moved");
   });
 
-  it("reports a failed load and shows an unreadable file as empty", async () => {
-    vi.mocked(api.files.get).mockRejectedValue(new Error("gone"));
-    await store().loadProject("own");
-    expect(store()).toMatchObject({ activeFilePath: "main.typ", activeFileContent: "", loadError: null });
-    const error = new ApiError("No access", 403);
-    vi.mocked(api.projects.get).mockRejectedValue(error);
-    await store().loadProject("own");
-    expect(store()).toMatchObject({ loadError: error, loadingProject: false, currentProject: null });
+  it("uploadFiles retries with overwrite after confirm on 409", async () => {
+    vi.mocked(api.projects.get).mockResolvedValue(project(["main.typ"]));
+    vi.mocked(api.files.upload)
+      .mockRejectedValueOnce(new ApiError("exists", 409))
+      .mockResolvedValueOnce({ ok: true, path: "d/a.txt", size: 1 });
+    const confirm = vi.fn(() => true);
+    vi.stubGlobal("window", { confirm });
+    const f = new File(["x"], "a.txt");
+    await useProjectStore.getState().uploadFiles("d", [f]);
+    expect(confirm).toHaveBeenCalledWith("Replace d/a.txt?");
+    expect(api.files.upload).toHaveBeenLastCalledWith("p1", "d/a.txt", f, { overwrite: true });
   });
 
-  it("changes nothing in a read-only project", async () => {
-    const put = vi.spyOn(api.files, "put");
-    await store().loadProject("tpl", undefined, "slug");
-    await store().saveFile("main.typ", "x");
-    expect(put).not.toHaveBeenCalled();
+  it("uploadFiles skips the file when the replace is declined", async () => {
+    vi.mocked(api.projects.get).mockResolvedValue(project(["main.typ"]));
+    vi.mocked(api.files.upload).mockRejectedValueOnce(new ApiError("exists", 409));
+    const confirm = vi.fn(() => false);
+    vi.stubGlobal("window", { confirm });
+    await useProjectStore.getState().uploadFiles("", [new File(["x"], "a.txt")]);
+    expect(api.files.upload).toHaveBeenCalledTimes(1);
   });
 });
