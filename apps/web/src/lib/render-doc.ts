@@ -2,15 +2,12 @@ import type { RenderSession, TypstRenderer } from "@myriaddreamin/typst.ts";
 import type { PageInfo } from "@myriaddreamin/typst.ts/dist/esm/internal.types.mjs";
 
 export interface RenderDoc {
-  readonly id: number;
   readonly artifactId: number;
   readonly pages: PageInfo[];
   readonly renderer: TypstRenderer;
   readonly closed: boolean;
   /** Runs fn with the live session and resolves true; resolves false WITHOUT calling fn once the LiveDoc is closed or broken, or a later payload was applied. */
   use(fn: (session: RenderSession) => Promise<unknown>): Promise<boolean>;
-  /** No-op for snapshots: the LiveDoc owns the session and frees it. */
-  close(): void;
 }
 
 let tail: Promise<unknown> = Promise.resolve();
@@ -24,8 +21,6 @@ export function runOnRenderer<T>(_renderer: TypstRenderer, task: () => Promise<T
   return run;
 }
 
-let nextId = 0;
-
 export interface LiveDoc {
   readonly generation: number;
   readonly version: number;
@@ -34,7 +29,7 @@ export interface LiveDoc {
   readonly closed: boolean;
   /** Apply a worker payload, prefix included ("diff-v1," or "new,"). Serialised with every draw. */
   apply(action: "reset" | "merge", payload: Uint8Array): Promise<void>;
-  /** A RenderDoc for the preview; use() draws on the live session, close() is a no-op. */
+  /** A RenderDoc for the preview; use() draws on the live session, which the LiveDoc owns and frees. */
   snapshot(artifactId: number): RenderDoc;
   /** Idempotent; frees the session after queued work. */
   close(): void;
@@ -58,9 +53,7 @@ function makeLive(
     return text === "diff-v1" || text === "new" ? comma : -1;
   };
   return {
-    get generation() {
-      return generation;
-    },
+    generation,
     get version() {
       return version;
     },
@@ -98,7 +91,6 @@ function makeLive(
     snapshot(artifactId) {
       const snapVersion = version;
       return {
-        id: ++nextId,
         artifactId,
         pages,
         renderer,
@@ -113,7 +105,6 @@ function makeLive(
                 await fn(session);
                 return true;
               }),
-        close() {},
       };
     },
     close() {
