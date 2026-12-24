@@ -8,14 +8,12 @@ use axum::routing::get;
 use axum::Router;
 use serde_json::{json, Value};
 
-use crate::auth::jwt::{sign_connect, sign_session, verify_connect, SESSION_TTL_SECS};
+use crate::auth::jwt::{sign_connect, verify_connect};
 use crate::auth::session::{forbid_guest, require_auth};
-use crate::claim::claim_from_request;
 use crate::error::AppError;
-use crate::guests::session_cookie;
-use crate::http::cookies::{delete_cookie, get_cookie, set_cookie, CookieOpts};
+use crate::http::cookies::{delete_cookie, get_cookie, set_cookie, with_cookies, CookieOpts};
 use crate::http::redirect_302;
-use crate::routes::auth::{upsert_user, UpsertUser};
+use crate::routes::auth::{sign_in, upsert_user, UpsertUser};
 use crate::state::AppState;
 use crate::templates::hand_over_templates_if_owner;
 use crate::time::now_iso;
@@ -45,8 +43,8 @@ fn oauth_cookie(state: &AppState, name: &str, value: &str) -> HeaderValue {
     )
 }
 
-fn clear_cookies() -> Vec<HeaderValue> {
-    vec![delete_cookie(OAUTH_STATE_COOKIE), delete_cookie(CONNECT_COOKIE), delete_cookie(LEGACY_CONNECT_COOKIE)]
+fn clear_cookies() -> [HeaderValue; 3] {
+    [delete_cookie(OAUTH_STATE_COOKIE), delete_cookie(CONNECT_COOKIE), delete_cookie(LEGACY_CONNECT_COOKIE)]
 }
 
 /// application/x-www-form-urlencoded byte serialiser (URLSearchParams).
@@ -74,13 +72,6 @@ fn authorize_url(state: &AppState, oauth_state: &str) -> String {
     )
 }
 
-fn with_cookies(mut res: Response, cookies: Vec<HeaderValue>) -> Response {
-    for c in cookies {
-        res.headers_mut().append(header::SET_COOKIE, c);
-    }
-    res
-}
-
 fn safe_equal(a: &str, b: &str) -> bool {
     let (a, b) = (a.as_bytes(), b.as_bytes());
     if a.len() != b.len() {
@@ -91,10 +82,9 @@ fn safe_equal(a: &str, b: &str) -> bool {
 
 async fn github(State(state): State<AppState>) -> Response {
     let oauth_state = nanoid::nanoid!();
-    let res = redirect_302(&authorize_url(&state, &oauth_state));
     with_cookies(
-        res,
-        vec![
+        redirect_302(&authorize_url(&state, &oauth_state)),
+        [
             delete_cookie(CONNECT_COOKIE),
             delete_cookie(LEGACY_CONNECT_COOKIE),
             oauth_cookie(&state, OAUTH_STATE_COOKIE, &oauth_state),
@@ -107,10 +97,9 @@ async fn connect_github(State(state): State<AppState>, headers: HeaderMap) -> Re
     forbid_guest(&s)?;
     let oauth_state = nanoid::nanoid!();
     let token = sign_connect(&state.config.jwt_secret, &s.user_id, &oauth_state);
-    let res = redirect_302(&authorize_url(&state, &oauth_state));
     Ok(with_cookies(
-        res,
-        vec![
+        redirect_302(&authorize_url(&state, &oauth_state)),
+        [
             delete_cookie(LEGACY_CONNECT_COOKIE),
             oauth_cookie(&state, CONNECT_COOKIE, &token),
             oauth_cookie(&state, OAUTH_STATE_COOKIE, &oauth_state),
@@ -119,11 +108,9 @@ async fn connect_github(State(state): State<AppState>, headers: HeaderMap) -> Re
 }
 
 fn bad_request(msg: &str) -> AppError {
-    let mut e = AppError::json(StatusCode::BAD_REQUEST, msg);
-    for c in clear_cookies() {
-        e = e.with_header(header::SET_COOKIE, c);
-    }
-    e
+    clear_cookies()
+        .into_iter()
+        .fold(AppError::json(StatusCode::BAD_REQUEST, msg), |e, c| e.with_header(header::SET_COOKIE, c))
 }
 
 async fn callback(
@@ -152,32 +139,21 @@ async fn callback(
         }
     }
 
-    // State is single use: every response from here on clears the cookies.
-    let res = match callback_inner(&state, &headers, code, connect_user_id).await {
-        Ok(res) => res,
-        Err(e) => e.into_response(),
-    };
-    Ok(with_cookies_first(res, clear_cookies()))
+    // State is single use: every response from here on clears the cookies, ahead of any it sets.
+    Ok(match callback_inner(&state, &headers, code, connect_user_id).await {
+        Ok((location, cookies)) => with_cookies(redirect_302(location), clear_cookies().into_iter().chain(cookies)),
+        Err(e) => with_cookies(e.into_response(), clear_cookies()),
+    })
 }
 
-/// Sets the clearing cookies ahead of any cookies the response already carries.
-fn with_cookies_first(mut res: Response, clear: Vec<HeaderValue>) -> Response {
-    let existing: Vec<HeaderValue> = res.headers().get_all(header::SET_COOKIE).iter().cloned().collect();
-    res.headers_mut().remove(header::SET_COOKIE);
-    for c in clear.into_iter().chain(existing) {
-        res.headers_mut().append(header::SET_COOKIE, c);
-    }
-    res
-}
-
+/// Finishes the sign-in or the connect: where to redirect, and the cookies to set.
 async fn callback_inner(
     state: &AppState,
     headers: &HeaderMap,
     code: String,
     connect_user_id: Option<String>,
-) -> Result<Response, AppError> {
+) -> Result<(&'static str, Vec<HeaderValue>), AppError> {
     let cfg = &state.config;
-    let mut cookies: Vec<HeaderValue> = Vec::new();
 
     let token_res = state
         .http
@@ -194,9 +170,7 @@ async fn callback_inner(
     let token_data: Value = token_res.json().await.map_err(AppError::internal)?;
     let access_token = match token_data.get("access_token").and_then(Value::as_str) {
         Some(t) if !t.is_empty() => t.to_owned(),
-        _ => {
-            return Err(AppError::json(StatusCode::BAD_REQUEST, "Failed to get access token"));
-        }
+        _ => return Err(AppError::json(StatusCode::BAD_REQUEST, "Failed to get access token")),
     };
 
     let user_res = state
@@ -214,34 +188,18 @@ async fn callback_inner(
     let email = gh.get("email").and_then(Value::as_str).map(str::to_owned);
 
     let (user_id, location) = if let Some(uid) = connect_user_id {
-        let pid = gh_id.to_string();
-        let existing: Option<String> = state
-            .db
-            .call(move |c| {
-                let mut st = c.prepare(
-                    "SELECT id FROM users WHERE auth_provider = 'github' AND auth_provider_id = ?1 LIMIT 1",
-                )?;
-                let mut rows = st.query([pid])?;
-                Ok(match rows.next()? {
-                    Some(r) => Some(r.get(0)?),
-                    None => None,
-                })
-            })
-            .await?;
+        const LINKED: &str = "SELECT id FROM users WHERE auth_provider = 'github' AND auth_provider_id = ?1 LIMIT 1";
+        let existing: Option<String> = state.db.query_opt(LINKED, [gh_id.to_string()], |r| r.get(0)).await?;
         if existing.is_some_and(|e| e != uid) {
-            return Ok(with_cookies(redirect_302("/?error=github_already_linked"), cookies));
+            return Ok(("/?error=github_already_linked", Vec::new()));
         }
-        let (u, l, t, a) = (uid.clone(), login.clone(), access_token.clone(), avatar.clone());
         state
             .db
-            .call(move |c| {
-                c.execute(
-                    "UPDATE users SET github_id = ?1, github_login = ?2, github_access_token = ?3, \
-                     avatar_url = ?4, updated_at = ?5 WHERE id = ?6",
-                    rusqlite::params![gh_id, l, t, a, now_iso(), u],
-                )?;
-                Ok(())
-            })
+            .execute(
+                "UPDATE users SET github_id = ?1, github_login = ?2, github_access_token = ?3, \
+                 avatar_url = ?4, updated_at = ?5 WHERE id = ?6",
+                (gh_id, login.clone(), access_token, avatar, now_iso(), uid.clone()),
+            )
             .await?;
         (uid, "/?github_connected=true")
     } else {
@@ -263,14 +221,7 @@ async fn callback_inner(
     };
 
     hand_over_templates_if_owner(state, &user_id, &login).await;
-    let claimed = claim_from_request(state, headers, &user_id).await;
-    let jwt = sign_session(&cfg.jwt_secret, &user_id, Some(&login), SESSION_TTL_SECS);
-    if jwt.is_empty() {
-        return Err(AppError::internal("failed to sign session token"));
-    }
-    cookies.push(session_cookie(cfg, &jwt, false));
-    cookies.extend(claimed.set_cookie);
-    Ok(with_cookies(redirect_302(location), cookies))
+    Ok((location, sign_in(state, headers, &user_id, Some(&login)).await?))
 }
 
 #[cfg(test)]

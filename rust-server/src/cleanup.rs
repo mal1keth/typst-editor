@@ -37,8 +37,8 @@ async fn delete_stale_guests_with(
         .db
         .call(move |conn| {
             let mut st = conn.prepare(&format!("SELECT id FROM users WHERE {STALE}"))?;
-            let rows = st.query_map(params![c], |r| r.get::<_, String>(0))?;
-            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+            let ids = st.query_map([c], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+            Ok(ids)
         })
         .await?;
     after_select(state);
@@ -85,18 +85,6 @@ pub(crate) async fn remove_and_discard(state: &AppState, ids: &[String]) {
     }
 }
 
-async fn run_cleanup(state: &AppState) -> Result<usize, AppError> {
-    delete_stale_guests(state, now_millis()).await
-}
-
-async fn report(result: Result<usize, AppError>) {
-    match result {
-        Ok(n) if n > 0 => tracing::info!("Cleanup: removed {n} idle guests"),
-        Ok(_) => {}
-        Err(e) => tracing::error!("Cleanup: removing idle guests failed: {e}"),
-    }
-}
-
 /// Run `run` after `first`, then every `interval`, until shutdown.
 async fn job<F, Fut>(state: AppState, first: Duration, interval: Duration, run: F)
 where
@@ -108,7 +96,11 @@ where
         _ = tokio::time::sleep(first) => {}
     }
     loop {
-        report(run(state.clone()).await).await;
+        match run(state.clone()).await {
+            Ok(n) if n > 0 => tracing::info!("Cleanup: removed {n} idle guests"),
+            Ok(_) => {}
+            Err(e) => tracing::error!("Cleanup: removing idle guests failed: {e}"),
+        }
         tokio::select! {
             _ = state.shutdown.wait() => return,
             _ = tokio::time::sleep(interval) => {}
@@ -119,9 +111,7 @@ where
 /// Remove idle guests `guest_cleanup_first_run` after start, then every `guest_cleanup_interval`.
 pub fn start_cleanup_job(state: AppState) {
     let (first, interval) = (state.config.guest_cleanup_first_run, state.config.guest_cleanup_interval);
-    tokio::spawn(async move {
-        job(state, first, interval, |s| async move { run_cleanup(&s).await }).await;
-    });
+    tokio::spawn(job(state, first, interval, |s| async move { delete_stale_guests(&s, now_millis()).await }));
 }
 
 #[cfg(test)]
