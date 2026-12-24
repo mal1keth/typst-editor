@@ -485,6 +485,13 @@ impl ApplyPool {
         }
     }
 
+    /// The same processes under another apply deadline.
+    #[cfg(test)]
+    pub(crate) fn with_apply_deadline(&self, apply_deadline: Duration) -> ApplyPool {
+        let config = PoolConfig { apply_deadline, ..PoolConfig::clone(&self.config) };
+        ApplyPool { config: Arc::new(config), shared: self.shared.clone() }
+    }
+
     /// D-129 (tests only): each slot's live mirror count as its process reports it (worker.rs's
     /// debug query, which only debug builds have); None for a slot with no process.
     #[cfg(all(test, debug_assertions))]
