@@ -1,10 +1,7 @@
-//! Project-wide presence (S5, L1), outside the document actors (plan §2.1).
-//!
-//! Translated from Node v2's yjs-server.ts: `ProjectPresence`, `getOrCreatePresence`,
-//! `getPresenceUsers` and `broadcastPresence` (ys:638-705), the join after the first sync
-//! (:796-798) and the leave on close (:928-934).
+//! Project-wide presence, outside the document actors: a socket joins after its first sync and
+//! leaves on close.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -71,12 +68,7 @@ impl Project {
                 let c = self.counts.entry(u.user_id.clone()).or_insert(0);
                 *c += 1;
                 if *c == 1 {
-                    self.order.push(PresenceUser {
-                        user_id: u.user_id.clone(),
-                        display_name: u.display_name.clone(),
-                        avatar_url: u.avatar_url.clone(),
-                        anonymous: false,
-                    });
+                    self.order.push(entry(u));
                     self.cache = None;
                 }
             }
@@ -138,7 +130,7 @@ impl Project {
     }
 }
 
-/// Knobs of `Presence`; `Presence::with_limit` uses the defaults for all but `limit`.
+/// Knobs of `Presence`.
 #[derive(Clone)]
 pub struct PresenceOptions {
     /// Bytes queued beyond a socket's connect backlog before a broadcast closes it.
@@ -151,15 +143,9 @@ pub struct PresenceOptions {
     pub budgets: Option<Budgets>,
 }
 
-impl Default for PresenceOptions {
-    fn default() -> PresenceOptions {
-        PresenceOptions { limit: u64::MAX, coalesce_above: 32, flush_every: Duration::from_millis(250), budgets: None }
-    }
-}
-
-/// Every socket of every project, in join order (`projectPresence`). A broadcast follows the
-/// send rule (`send_checked`, I4): a socket with more than `limit` bytes queued, beyond its own
-/// connect's backlog (D-087), is closed 1013 instead (Rust-only; Node has no presence limit).
+/// Every socket of every project, in join order. A broadcast follows the send rule
+/// (`send_checked`): a socket with more than `limit` bytes queued, beyond its own
+/// connect's backlog (D-087), is closed 1013 instead.
 #[derive(Clone)]
 pub struct Presence {
     state: Arc<Mutex<State>>,
@@ -167,12 +153,14 @@ pub struct Presence {
 }
 
 /// No limit.
+#[cfg(test)]
 impl Default for Presence {
     fn default() -> Presence {
         Presence::with_limit(u64::MAX)
     }
 }
 
+#[cfg(test)]
 impl Presence {
     pub fn new() -> Presence {
         Presence::default()
@@ -183,6 +171,25 @@ impl Presence {
         Presence::with_options(PresenceOptions { limit, ..PresenceOptions::default() })
     }
 
+    /// The list a `presence` message carries for this project now.
+    pub fn users(&self, project_id: &str) -> Vec<PresenceUser> {
+        self.lock().projects.get(project_id).map(|p| p.users()).unwrap_or_default()
+    }
+
+    /// Number of projects with at least one socket.
+    pub fn project_count(&self) -> usize {
+        self.lock().projects.len()
+    }
+}
+
+#[cfg(test)]
+impl Default for PresenceOptions {
+    fn default() -> PresenceOptions {
+        PresenceOptions { limit: u64::MAX, coalesce_above: 32, flush_every: Duration::from_millis(250), budgets: None }
+    }
+}
+
+impl Presence {
     pub fn with_options(opts: PresenceOptions) -> Presence {
         Presence { state: Arc::default(), opts }
     }
@@ -191,9 +198,9 @@ impl Presence {
         self.state.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    /// Adds a socket to its project and sends the new list to the whole project (ys:796-798).
+    /// Adds a socket to its project and sends the new list to the whole project.
     /// `link_id` is the share link that raised the socket's permission; `revoke` is cancelled
-    /// when that link is revoked (D-079, Rust-only). A socket whose link was revoked before its
+    /// when that link is revoked (D-079). A socket whose link was revoked before its
     /// join (between `prepare` and here) gets its token cancelled and is not added (D-088.1).
     /// D-405: so does one whose `session` was logged out, whose (project, user) was revoked after
     /// `authorized_at`, or whose session's `exp` has passed.
@@ -211,14 +218,11 @@ impl Presence {
         authorized_at: Instant,
     ) {
         let mut state = self.lock();
-        if let Some(link) = &link_id {
-            if state.revoked.contains_key(&(project_id.to_owned(), link.clone())) {
-                revoke.cancel();
-                return;
-            }
-        }
         let now_secs = crate::time::now_millis().div_euclid(1000);
-        let refused = session.as_ref().is_some_and(|(id, exp)| state.revoked_sessions.contains_key(id) || *exp <= now_secs)
+        let refused = link_id
+            .as_ref()
+            .is_some_and(|link| state.revoked.contains_key(&(project_id.to_owned(), link.clone())))
+            || session.as_ref().is_some_and(|(id, exp)| state.revoked_sessions.contains_key(id) || *exp <= now_secs)
             || user.as_ref().is_some_and(|u| {
                 state
                     .revoked_users
@@ -236,7 +240,7 @@ impl Presence {
     }
 
     /// Removes a socket; the project is forgotten when it was the last one, else the rest get
-    /// the new list (ys:928-934). Unknown sockets change nothing.
+    /// the new list. Unknown sockets change nothing.
     pub fn leave(&self, project_id: &str, conn_id: u64) {
         let mut state = self.lock();
         let Some(project) = state.projects.get_mut(project_id) else { return };
@@ -295,12 +299,12 @@ impl Presence {
         }
     }
 
-    /// `broadcastPresence`: the list to every socket of the project. A socket whose writer has
-    /// stopped (closed) is skipped, as Node skips sockets that are not open; one with more than
-    /// `limit` bytes queued beyond its own connect's backlog (`allowance`, D-087) is closed 1013
-    /// instead (`send_checked`). The socket that is `joining` gets its list unchecked: it is part
-    /// of its connect, right behind its sync (queued unchecked, O4), which may alone be over the
-    /// limit for an honest large document. The time is charged to the process bucket.
+    /// The list to every socket of the project. A socket whose writer has stopped (closed) is
+    /// skipped; one with more than `limit` bytes queued beyond its own connect's backlog
+    /// (`allowance`, D-087) is closed 1013 instead (`send_checked`). The socket that is `joining`
+    /// gets its list unchecked: it is part of its connect, right behind its sync (queued
+    /// unchecked), which may alone be over the limit for an honest large document. The time is
+    /// charged to the process bucket.
     fn broadcast(&self, members: &[Member], msg: &Arc<str>, joining: Option<u64>) {
         let start = Instant::now();
         for m in members {
@@ -319,20 +323,8 @@ impl Presence {
     /// socket that joins later is cancelled too (D-088.1).
     pub fn revoke_link(&self, project_id: &str, link_id: &str) -> usize {
         let mut state = self.lock();
-        let now = Instant::now();
-        state.revoked.retain(|_, at| now.duration_since(*at) < REVOKED_KEEP);
-        state.revoked.insert((project_id.to_owned(), link_id.to_owned()), now);
-        while state.revoked.len() > REVOKED_MAX {
-            let Some(oldest) = state.revoked.iter().min_by_key(|(_, at)| **at).map(|(k, _)| k.clone()) else { break };
-            state.revoked.remove(&oldest);
-        }
-        let Some(project) = state.projects.get(project_id) else { return 0 };
-        let mut n = 0;
-        for m in project.members.iter().filter(|m| m.link_id.as_deref() == Some(link_id)) {
-            m.revoke.cancel();
-            n += 1;
-        }
-        n
+        remember(&mut state.revoked, (project_id.to_owned(), link_id.to_owned()));
+        cancel(state.projects.get(project_id).into_iter().flat_map(|p| &p.members), |m| m.link_id.as_deref() == Some(link_id))
     }
 
     /// Cancels every socket of `user_id` on the project and remembers the (project, user) for
@@ -341,13 +333,9 @@ impl Presence {
     pub fn revoke_user(&self, project_id: &str, user_id: &str) -> usize {
         let mut state = self.lock();
         remember(&mut state.revoked_users, (project_id.to_owned(), user_id.to_owned()));
-        let Some(project) = state.projects.get(project_id) else { return 0 };
-        let mut n = 0;
-        for m in project.members.iter().filter(|m| m.user.as_ref().is_some_and(|u| u.user_id == user_id)) {
-            m.revoke.cancel();
-            n += 1;
-        }
-        n
+        cancel(state.projects.get(project_id).into_iter().flat_map(|p| &p.members), |m| {
+            m.user.as_ref().is_some_and(|u| u.user_id == user_id)
+        })
     }
 
     /// Cancels every socket, in every project, authorized by the sign-in `token_id` and
@@ -355,56 +343,39 @@ impl Presence {
     pub fn revoke_session(&self, token_id: &str) -> usize {
         let mut state = self.lock();
         remember(&mut state.revoked_sessions, token_id.to_owned());
-        let mut n = 0;
-        for m in state.projects.values().flat_map(|p| p.members.iter()) {
-            if m.session.as_ref().is_some_and(|(id, _)| id == token_id) {
-                m.revoke.cancel();
-                n += 1;
-            }
-        }
-        n
+        cancel(state.projects.values().flat_map(|p| &p.members), |m| m.session.as_ref().is_some_and(|(id, _)| id == token_id))
     }
 
     /// Cancels every socket whose sign-in expired at or before `now_secs`; returns how many
     /// (D-405). Nothing is remembered: a later join checks its own `exp`.
     pub fn revoke_expired_sessions(&self, now_secs: i64) -> usize {
         let state = self.lock();
-        let mut n = 0;
-        for m in state.projects.values().flat_map(|p| p.members.iter()) {
-            if m.session.as_ref().is_some_and(|(_, exp)| *exp <= now_secs) {
-                m.revoke.cancel();
-                n += 1;
-            }
-        }
-        n
+        cancel(state.projects.values().flat_map(|p| &p.members), |m| m.session.as_ref().is_some_and(|(_, exp)| *exp <= now_secs))
     }
 
     /// The distinct `(project_id, link_id)` of the current sockets raised by a share link, in
     /// any order (D-405).
     pub fn open_links(&self) -> Vec<(String, String)> {
         let state = self.lock();
-        let mut seen = std::collections::HashSet::new();
-        for (pid, project) in &state.projects {
-            for l in project.members.iter().filter_map(|m| m.link_id.as_ref()) {
-                seen.insert((pid.clone(), l.clone()));
-            }
-        }
-        seen.into_iter().collect()
-    }
-
-    /// The list a `presence` message carries for this project now.
-    pub fn users(&self, project_id: &str) -> Vec<PresenceUser> {
-        self.lock().projects.get(project_id).map(|p| p.users()).unwrap_or_default()
-    }
-
-    /// Number of projects with at least one socket.
-    pub fn project_count(&self) -> usize {
-        self.lock().projects.len()
+        let links = state.projects.iter().flat_map(|(pid, project)| {
+            project.members.iter().filter_map(move |m| Some((pid.clone(), m.link_id.clone()?)))
+        });
+        links.collect::<HashSet<_>>().into_iter().collect()
     }
 }
 
+/// Cancels the revoke token of every member that `matches`; returns how many.
+fn cancel<'a>(members: impl Iterator<Item = &'a Member>, matches: impl Fn(&Member) -> bool) -> usize {
+    let mut n = 0;
+    for m in members.filter(|m| matches(m)) {
+        m.revoke.cancel();
+        n += 1;
+    }
+    n
+}
+
 /// Remembers `key` as revoked now: entries older than `REVOKED_KEEP` are pruned first, then the
-/// oldest dropped while above `REVOKED_MAX` (as `revoke_link` does).
+/// oldest dropped while above `REVOKED_MAX`.
 fn remember<K: std::hash::Hash + Eq + Clone>(map: &mut HashMap<K, Instant>, key: K) {
     let now = Instant::now();
     map.retain(|_, at| now.duration_since(*at) < REVOKED_KEEP);
@@ -415,22 +386,19 @@ fn remember<K: std::hash::Hash + Eq + Clone>(map: &mut HashMap<K, Instant>, key:
     }
 }
 
-/// `getPresenceUsers` (non-anonymous part): one entry per userId, at the position of its first
-/// socket.
-fn ordered_users(members: &[Member]) -> Vec<PresenceUser> {
-    let mut seen = std::collections::HashSet::new();
-    let mut out = Vec::new();
-    for u in members.iter().filter_map(|m| m.user.as_ref()) {
-        if seen.insert(u.user_id.as_str()) {
-            out.push(PresenceUser {
-                user_id: u.user_id.clone(),
-                display_name: u.display_name.clone(),
-                avatar_url: u.avatar_url.clone(),
-                anonymous: false,
-            });
-        }
+fn entry(u: &WsUser) -> PresenceUser {
+    PresenceUser {
+        user_id: u.user_id.clone(),
+        display_name: u.display_name.clone(),
+        avatar_url: u.avatar_url.clone(),
+        anonymous: false,
     }
-    out
+}
+
+/// The signed-in users: one entry per user id, at the position of its first socket.
+fn ordered_users(members: &[Member]) -> Vec<PresenceUser> {
+    let mut seen = HashSet::new();
+    members.iter().filter_map(|m| m.user.as_ref()).filter(|u| seen.insert(u.user_id.as_str())).map(entry).collect()
 }
 
 #[cfg(test)]

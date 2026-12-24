@@ -1,15 +1,13 @@
-//! `/ws/yjs` protocol v3 byte layouts (D-211, Stage C plan Q1-Q9). Pure: no actor, no tokio.
+//! `/ws/yjs` protocol v3 byte layouts (D-211). Pure: no actor, no tokio.
 //!
 //! A v3 binary frame is `[tag][u32 BE len][section]...`. Tag 1 is a sync (header JSON, update,
 //! state vector), tag 2 an update (header JSON, update, optional base state vector).
-
-use std::fmt::Write as _;
 
 use base64::alphabet;
 use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
 use base64::Engine as _;
 
-use super::protocol::{write_js_num, write_js_str};
+use super::protocol::{write_js_str, write_sync_fields};
 
 /// Frame tag of a sync (server to client).
 pub const TAG_SYNC: u8 = 1;
@@ -17,8 +15,8 @@ pub const TAG_SYNC: u8 = 1;
 pub const TAG_UPDATE: u8 = 2;
 /// Longest accepted `sv` query value, in characters.
 pub const MAX_SV_CHARS: usize = 4096;
-/// A state-vector diff sync larger than this is answered with the shared full sync (Rust-only,
-/// D-226): a private diff must fit the per-socket connect-sync charge (48 KiB, D-102).
+/// A state-vector diff sync larger than this is answered with the shared full sync
+/// (D-226): a private diff must fit the per-socket connect-sync charge (48 KiB, D-102).
 pub const DIFF_SYNC_MAX_BYTES: usize = 32 * 1024;
 
 /// Which protocol a socket speaks (`?v=2` or `?v=3`).
@@ -99,19 +97,25 @@ pub fn encode_frame(tag: u8, sections: &[&[u8]]) -> Vec<u8> {
     let mut out = Vec::with_capacity(1 + sections.iter().map(|s| 4 + s.len()).sum::<usize>());
     out.push(tag);
     for s in sections {
-        debug_assert!(s.len() <= u32::MAX as usize);
-        out.extend_from_slice(&(s.len() as u32).to_be_bytes());
-        out.extend_from_slice(s);
+        put_section(&mut out, s);
     }
     out
 }
 
+fn put_len(out: &mut Vec<u8>, len: usize) {
+    debug_assert!(len <= u32::MAX as usize);
+    out.extend_from_slice(&(len as u32).to_be_bytes());
+}
+
+fn put_section(out: &mut Vec<u8>, bytes: &[u8]) {
+    put_len(out, bytes.len());
+    out.extend_from_slice(bytes);
+}
+
 /// One section: `u32 BE len ++ bytes`.
 pub fn section(bytes: &[u8]) -> Vec<u8> {
-    debug_assert!(bytes.len() <= u32::MAX as usize);
     let mut out = Vec::with_capacity(4 + bytes.len());
-    out.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
-    out.extend_from_slice(bytes);
+    put_section(&mut out, bytes);
     out
 }
 
@@ -165,33 +169,7 @@ pub fn sync_header(h: &SyncHeader<'_>) -> String {
     let mut out = String::from("{\"lineage\":");
     write_js_str(&mut out, h.lineage);
     out.push_str(if h.full { ",\"full\":true" } else { ",\"full\":false" });
-    if let Some(d) = h.disk_hash {
-        out.push_str(",\"diskHash\":");
-        write_js_str(&mut out, d);
-    }
-    if let Some(n) = h.saved_seq {
-        out.push_str(",\"savedSeq\":");
-        write_js_num(&mut out, n);
-    }
-    if h.missing {
-        out.push_str(",\"missing\":true");
-    }
-    if h.read_only {
-        out.push_str(",\"readOnly\":true");
-    }
-    if h.ack_applied {
-        out.push_str(",\"ackApplied\":true");
-    }
-    if !h.recovery.is_empty() {
-        out.push_str(",\"recovery\":[");
-        for (i, t) in h.recovery.iter().enumerate() {
-            if i > 0 {
-                out.push(',');
-            }
-            let _ = write!(out, "{t}");
-        }
-        out.push(']');
-    }
+    write_sync_fields(&mut out, h.disk_hash, h.saved_seq, h.missing, h.read_only, h.ack_applied, h.recovery);
     out.push('}');
     out
 }
@@ -199,12 +177,10 @@ pub fn sync_header(h: &SyncHeader<'_>) -> String {
 /// The start of a sync frame up to the update's bytes: `[1] ++ section(header) ++ u32 BE update_len`.
 /// Followed by the update and `section(state vector)` it equals `encode_frame(1, [header, update, sv])`.
 pub fn sync_head(header: &str, update_len: usize) -> Vec<u8> {
-    debug_assert!(update_len <= u32::MAX as usize);
     let mut out = Vec::with_capacity(1 + 4 + header.len() + 4);
     out.push(TAG_SYNC);
-    out.extend_from_slice(&(header.len() as u32).to_be_bytes());
-    out.extend_from_slice(header.as_bytes());
-    out.extend_from_slice(&(update_len as u32).to_be_bytes());
+    put_section(&mut out, header.as_bytes());
+    put_len(&mut out, update_len);
     out
 }
 
