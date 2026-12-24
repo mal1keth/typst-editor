@@ -1,37 +1,28 @@
-//! Cost bounds of a reduced update against main (plan §3.2). Implemented by WS-09.
+//! Cost bounds of a reduced update against main, on the sliced view of the update: structs the
+//! document already holds are dropped, a straddler's start is moved to the document's clock and its
+//! origin to the clock before. Main is only read, through `yrs::inspect` (D-053), never mutated.
 //!
-//! Translated from Phase C's `estimateApplyCost` (apply-cost.ts:243-664, D-059), on its sliced
-//! view of the update (AC:255-267: structs the document already holds dropped, a straddler's
-//! start moved to the document's clock and its origin to the clock before), reading main only
-//! through `yrs::inspect` (D-053, C1) and never mutating it:
-//! - `integration_steps` ← AC:300-566 (the origin forest, YATA's scan over doc items, the run
-//!   cache and the bounded runs), unchanged (K1);
-//! - `bytes_moved` ← AC:568-604 as D-046.1's list term, on yrs's chunked block list (EST-1: per
-//!   split, 24 B × min(elements after it, CHUNK_MAX) + 44 B per later chunk; here also for
-//!   splits at new items' origins and right origins, which no guard covers in Rust), plus
-//!   D-046.1's string term with the patched yrs formula (D-047): per block, Σ min(left, right)
-//!   over its cuts in ascending order, × min(3, ⌈utf8 / len⌉), deleted blocks 0; the origin
-//!   cuts, which yrs makes in integration order, × ⌈log₂(origin cuts in the block + 1)⌉ so the
-//!   term bounds any order (EST-1; the delete set cuts ascending after them). With the
-//!   split-offset patch the offset walk is O(1) for ASCII and at most the smaller side
-//!   otherwise, so the term bounds it too;
-//! - `covered` ← AC:606-660;
-//! - `merge_moves` ← AC:773-900 (cleanupMergeMoves), counted per yrs drain (R4; EST-1: a drain
-//!   moves min(elements after it, CHUNK_MAX) + 2 per later chunk): yrs's
-//!   delete-set squash drains once per item merge (id_set.rs:475-498, block_store.rs:129-212),
-//!   its insert-set squash and GC runs once per run, as Phase C counts.
-//!   Merge-backs (AC:677-750) are dropped: yrs never merges origin-split pieces back (K1, R4);
-//!   only their split count (`splitsIn`) is kept, for the array's largest length.
+//! - `integration_steps`: the origin forest, YATA's scan over doc items, the run cache and the
+//!   bounded runs.
+//! - `bytes_moved` (D-046.1): a list term and a string term.
+//!   - The list term follows yrs's chunked block list: per split, 24 B × min(elements after it,
+//!     CHUNK_MAX) + 44 B per later chunk, also for splits at new items' origins and right origins.
+//!     It replays the frame's cuts in yrs's order, so a cut also moves the pieces the frame's
+//!     earlier cuts made after it (D-098).
+//!   - The string term is, per block, Σ min(left, right) over its cuts in ascending order, ×
+//!     min(3, ⌈utf8 / len⌉), deleted blocks 0. The origin cuts, which yrs makes in integration order,
+//!     are taken × ⌈log₂(origin cuts in the block + 1)⌉, so the term bounds any order; the delete set
+//!     cuts ascending after them. Non-ASCII blocks also pay their offset walk at `WALK_WEIGHT`
+//!     (D-098), and a chained run's squash moves each absorbed block once (`chained_run_bytes` × 2,
+//!     D-113).
+//! - `covered`: structs the delete ranges cover.
+//! - `merge_moves`: list elements moved by the cleanup's merges, per yrs drain: a drain moves
+//!   min(elements after it, CHUNK_MAX) + 2 per later chunk. yrs's delete-set squash drains once per
+//!   item merge, its insert-set squash and GC once per run. yrs never merges origin-split pieces
+//!   back, so only their split count (`splits_in`) matters, for the list's largest length.
 //!
-//! - D-098 (round-3 review): the list term replays the frame's cuts in yrs's order, so a cut
-//!   also moves the pieces the frame's earlier cuts made after it (X8); the string term charges
-//!   non-ASCII blocks' offset walk at `WALK_WEIGHT` (X7); and D-113 (fifth yrs patch) replaced the interim X0/X4 charges: a chained run's
-//!   squash moves each absorbed block once (`chained_run_bytes` x 2, X0) and a cut inside a surrogate
-//!   pair costs what a boundary cut costs (X4, no extra term).
-//!   Calibration: rust-server/docs/ws-estimator-r3.md.
-//!
-//! Phase C stops counting once a total passes its limit; `estimate_within` does the same with
-//! `Limits`, `estimate` counts everything. Every limit is a placeholder for WS-13 (R4, §3.6).
+//! `estimate_within` stops counting once a total passes its limit; `estimate` counts everything.
+//! Calibration: rust-server/docs/ws-estimator-r3.md and ws-limits.md.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -50,13 +41,11 @@ pub struct CostReport {
     pub merge_moves: u64,
 }
 
-/// Bytes one element of a client's block list moves when a split or merge shifts it
-/// (D-046.1's list term). yrs's list element is `UnsafeCell<Block>`, an enum of `Box<Item>` or a
-/// 16-byte `BlockRange` plus its tag: 24 bytes. WS-13 (§3.6 C1) fit the time per byte moved;
-/// see rust-server/docs/ws-limits.md.
+/// Bytes one element of a client's block list moves when a split or merge shifts it. yrs's list
+/// element is `UnsafeCell<Block>`, an enum of `Box<Item>` or a 16-byte `BlockRange` plus its tag.
 pub const LIST_ELEMENT_BYTES: u64 = 24;
 /// The chunked block list's largest chunk (`CHUNK_MAX` in the vendored yrs's block_store.rs,
-/// yrs-chunked-block-list.patch; EST-1): a split or removal moves at most this many elements.
+/// yrs-chunked-block-list.patch): a split or removal moves at most this many elements.
 pub const CHUNK_MAX: u64 = 1024;
 /// Per chunk after the one changed: an insert adds 1 to its prefix count (`starts`, 8 B), and
 /// a full chunk's split inserts one entry into `chunks`, `starts` and `firsts` (24 + 8 + 4 B).
@@ -64,13 +53,13 @@ pub const CHUNK_MAX: u64 = 1024;
 pub const CHUNK_ENTRY_BYTES: u64 = 8 + 36;
 /// Most UTF-8 bytes per UTF-16 clock unit (D-046.1).
 pub const MAX_UTF8_PER_UNIT: u64 = 3;
-/// X7 (D-098): a non-ASCII block's split walks `chars()` from the nearer end (the split-offset
+/// D-098: a non-ASCII block's split walks `chars()` from the nearer end (the split-offset
 /// patch), about 0.8 ns per byte against the bytes-moved k of 25 ps: its string term's bytes are
-/// charged 1 + WALK_WEIGHT times. Calibrated in rust-server/docs/ws-estimator-r3.md.
+/// charged 1 + WALK_WEIGHT times.
 pub const WALK_WEIGHT: u64 = 32;
 
 /// Chunks of the list that may follow a position with `tail` elements after it: the chunked
-/// list keeps any two adjacent chunks above `CHUNK_MAX / 2` blocks together (its I4).
+/// list keeps any two adjacent chunks above `CHUNK_MAX / 2` blocks together.
 fn chunks_after(tail: u64) -> u64 {
     if tail == 0 {
         0
@@ -79,7 +68,7 @@ fn chunks_after(tail: u64) -> u64 {
     }
 }
 
-/// D-046.1's list term on the chunked list (EST-1): one insert before `tail` elements moves at
+/// The list term of one split: one insert before `tail` elements moves at
 /// most `CHUNK_MAX` of them, plus the later chunks' bookkeeping.
 fn list_split_bytes(tail: u64) -> u64 {
     LIST_ELEMENT_BYTES * tail.min(CHUNK_MAX) + CHUNK_ENTRY_BYTES * chunks_after(tail)
@@ -90,21 +79,22 @@ fn list_split_bytes(tail: u64) -> u64 {
 fn drain_moves(tail: u64) -> u64 {
     tail.min(CHUNK_MAX) + 2 * chunks_after(tail)
 }
-/// Scans shorter than this many doc items are not cached (AC:497).
+
+/// Scans shorter than this many doc items are not cached.
 const SHORT_SCAN: usize = 16;
 
-/// Estimate the §3.2 terms through `yrs::inspect`, without mutating main.
+/// Estimate every term in full.
 pub fn estimate(txn: &yrs::Transaction<'_>, scanned: &Scanned, reduced: &Reduced) -> CostReport {
     run(txn, scanned, reduced, Caps::NONE).0
 }
 
-/// As `estimate`, but each term stops counting once it passes its limit in `l`, as Phase C's
-/// estimator does (AC:233-235): the terms after it are then 0.
+/// As `estimate`, but each term stops counting once it passes its limit in `l`: the terms after it
+/// are then 0.
 pub fn estimate_within(txn: &yrs::Transaction<'_>, scanned: &Scanned, reduced: &Reduced, l: &Limits) -> CostReport {
     run(txn, scanned, reduced, Caps::of(l)).0
 }
 
-/// Whether a report passes any limit of §3.2 (costRefusal, AC:210-213).
+/// Whether a report passes any limit.
 pub fn over(r: &CostReport, l: &Limits) -> bool {
     r.new_structs > l.max_new_structs
         || r.new_ranges > l.max_new_ranges
@@ -144,7 +134,7 @@ impl Moved {
 
 type Id = (u64, u32);
 
-/// An update item Yjs (and yrs) will integrate, sliced (AC:255-267).
+/// An update item yrs will integrate, sliced.
 #[derive(Debug, Clone, Copy)]
 struct Item {
     client: u64,
@@ -190,7 +180,7 @@ struct Est<'a, T: Inspect> {
 }
 
 impl<T: Inspect> Est<'_, T> {
-    /// The document's clock for `c` (`Y.getState`).
+    /// The document's clock for `c`.
     fn state(&self, c: u64) -> u32 {
         let n = self.txn.client_len(c);
         if n == 0 {
@@ -203,7 +193,7 @@ impl<T: Inspect> Est<'_, T> {
         id.1 < self.state(id.0)
     }
 
-    /// The update item holding `id`, the document, or neither (AC:281-297).
+    /// The update item holding `id`, the document, or neither.
     fn resolve(&self, id: Id) -> At {
         if self.in_doc(id) {
             return At::Doc;
@@ -276,8 +266,7 @@ fn run<T: Inspect>(txn: &T, scanned: &Scanned, reduced: &Reduced, caps: Caps) ->
         ds.entry(c).or_default().push((clock, len));
     }
 
-    // Origins and right origins inside each client's doc items (mergeBackMoves' splitsIn,
-    // AC:697-712; the merge-backs themselves are dropped, R4).
+    // Origins and right origins inside each client's doc items.
     let mut splits_in: HashMap<u64, u64> = HashMap::new();
     for it in &est.items {
         for id in [it.origin, it.right_origin].into_iter().flatten() {
@@ -304,7 +293,7 @@ fn run<T: Inspect>(txn: &T, scanned: &Scanned, reduced: &Reduced, caps: Caps) ->
     (report, moved)
 }
 
-/// AC:300-566: items visited by YATA scans, one per integrated item plus the items each scan
+/// Items visited by YATA scans, one per integrated item plus the items each scan
 /// may cross. Stops once past `max`.
 fn integration_steps<T: Inspect>(est: &Est<'_, T>, max: u64) -> u64 {
     let items = &est.items;
@@ -384,37 +373,26 @@ fn integration_steps<T: Inspect>(est: &Est<'_, T>, max: u64) -> u64 {
         let id = anchor_id[a - n].expect("only the start anchor has no id");
         anchor_item[a - n] = est.txn.find_index(id.0, id.1).map(|ix| (id.0, ix));
     }
-    let mut sorted_clock = Vec::with_capacity(sorted.len());
     let mut prefix = vec![0u64; sorted.len() + 1];
     let mut anchors_in: HashMap<(u64, usize), (usize, usize)> = HashMap::new();
     for (k, &a) in sorted.iter().enumerate() {
-        sorted_clock.push(anchor_id[a - n].map_or(0, |id| id.1));
         prefix[k + 1] = prefix[k] + size[a] + 1;
         if let Some(item) = anchor_item[a - n] {
             anchors_in.entry(item).and_modify(|r| r.1 = k + 1).or_insert((k, k + 1));
         }
     }
-    let lower_bound = |mut from: usize, mut to: usize, v: i64| {
-        while from < to {
-            let m = from + (to - from) / 2;
-            if i64::from(sorted_clock[m]) < v {
-                from = m + 1;
-            } else {
-                to = m;
-            }
-        }
-        from
-    };
+    let sorted_clock: Vec<u32> = sorted.iter().map(|&a| anchor_id[a - n].map_or(0, |id| id.1)).collect();
     // Weight of the anchors inside `item` with lo <= clock <= hi.
     let anchor_weight = |item: (u64, usize), lo: i64, hi: i64| -> u64 {
         let Some(&(from, to)) = anchors_in.get(&item) else { return 0 };
         if hi < lo {
             return 0;
         }
-        prefix[lower_bound(from, to, hi + 1)] - prefix[lower_bound(from, to, lo)]
+        let before = |v: i64| from + sorted_clock[from..to].partition_point(|&c| i64::from(c) < v);
+        prefix[before(hi + 1)] - prefix[before(lo)]
     };
 
-    // Whether an origin-less item lands in the text root (typeOf, AC:418-455). Every parent the
+    // Whether an origin-less item lands in the text root. Every parent the
     // scan admits is the "content" root, so only a broken chain finds none.
     let root_start = est.txn.root_start(TEXT_KEY);
     let mut type_memo: Vec<Option<bool>> = vec![None; n];
@@ -448,7 +426,7 @@ fn integration_steps<T: Inspect>(est: &Est<'_, T>, max: u64) -> u64 {
         found
     };
 
-    // YATA's scan over doc items for an item whose origin is a doc item or none (AC:460-516).
+    // YATA's scan over doc items for an item whose origin is a doc item or none.
     // The scan's length, or None when it takes more than `max_iter` doc items.
     let walk = |i: usize, max_iter: Option<usize>, budget: u64, in_text: bool| -> Option<u64> {
         let it = &items[i];
@@ -549,7 +527,7 @@ fn integration_steps<T: Inspect>(est: &Est<'_, T>, max: u64) -> u64 {
         let o = items[i].origin;
         let run = if o.is_none_or(|o| est.resolve(o) == At::Doc) {
             // An item whose right origin is the first ID of an update item U with the same
-            // origin stops at U: its run is bounded by U's (AC:525-553).
+            // origin stops at U: its run is bounded by U's.
             let mut chain = Vec::new();
             let mut j = i;
             let run = loop {
@@ -565,7 +543,7 @@ fn integration_steps<T: Inspect>(est: &Est<'_, T>, max: u64) -> u64 {
                         continue;
                     }
                 }
-                // docRun (AC:517-523): short scans uncached, long ones per client and origins.
+                // Short scans uncached, long ones per client and origins.
                 let budget = max.saturating_sub(steps);
                 let in_text = items[j].origin.is_some() || type_of(j);
                 let r = match walk(j, Some(SHORT_SCAN), budget, in_text) {
@@ -608,15 +586,11 @@ enum Holder {
     Own(usize),
 }
 
-/// D-046.1 on AC:568-604, on the chunked block list (EST-1): the list term (per split,
-/// `list_split_bytes` of the elements after it, the client's list taken as its doc blocks
-/// followed by the update's items) and the string term (patched yrs, any cut order).
-/// Cuts: delete-range boundaries inside a live item (one per boundary, as Phase C counts), and
-/// distinct origin and right-origin points inside an item (no guard covers them in Rust).
-/// D-098 (X8): the cuts are replayed in yrs's order (origin points in integration order, then
-/// the delete set's boundaries, per client ascending), and each new cut's tail also holds the
-/// pieces the frame's earlier cuts made after it. D-098 (X7): non-ASCII blocks add the walk
-/// weight. Then X0's run charge (`chained_run_bytes`, D-113).
+/// The list term (per split, `list_split_bytes` of the elements after it, the client's list taken as
+/// its doc blocks followed by the update's items) and the string term (any cut order).
+/// Cuts: delete-range boundaries inside a live item (one per boundary), and distinct origin and
+/// right-origin points inside an item. Each new cut's tail also holds the pieces the frame's earlier
+/// cuts made after it (D-098).
 fn bytes_moved<T: Inspect>(est: &Est<'_, T>, ds: &BTreeMap<u64, Vec<(u32, u32)>>, max: u64) -> Moved {
     let mut m = Moved::default();
     let mut pos_of = vec![0usize; est.items.len()];
@@ -655,7 +629,7 @@ fn bytes_moved<T: Inspect>(est: &Est<'_, T>, ds: &BTreeMap<u64, Vec<(u32, u32)>>
 
     // The cuts in yrs's order: origin and right-origin points first, in the order yrs
     // integrates the items (clients from the highest, each in clock order), origin first, each
-    // point once; then the delete-range boundaries (AC:584-603), each one, per client ascending.
+    // point once; then the delete-range boundaries, each one, per client ascending.
     struct Cut {
         client: u64,
         holder: Holder,
@@ -670,7 +644,7 @@ fn bytes_moved<T: Inspect>(est: &Est<'_, T>, ds: &BTreeMap<u64, Vec<(u32, u32)>>
     let mut seen: HashSet<Id> = HashSet::new();
     for &i in &order {
         let it = &est.items[i];
-        // The scan refuses origin clocks of 2³¹ or more (M1); checked all the same.
+        // The scan refuses origin clocks of 2³¹ or more; checked all the same.
         let o = it.origin.and_then(|o| o.1.checked_add(1).map(|next| (o.0, next)));
         for (client, b) in [o, it.right_origin].into_iter().flatten() {
             if !seen.insert((client, b)) {
@@ -692,9 +666,9 @@ fn bytes_moved<T: Inspect>(est: &Est<'_, T>, ds: &BTreeMap<u64, Vec<(u32, u32)>>
             }
         }
     }
-    // X8 (D-098): per client, the cuts made so far, by (index, clock), in a Fenwick tree. A new
-    // cut also moves the pieces made after it; a cut at a point already made splits nothing
-    // more and keeps its Phase C charge.
+    // D-098: per client, the cuts made so far, by (index, clock), in a Fenwick tree. A new cut also
+    // moves the pieces made after it; a cut at a point already made splits nothing more and is
+    // charged without them.
     let mut keys: HashMap<u64, Vec<(u64, u32)>> = HashMap::new();
     for e in &events {
         keys.entry(e.client).or_default().push((e.at, e.b));
@@ -762,7 +736,7 @@ fn bytes_moved<T: Inspect>(est: &Est<'_, T>, ds: &BTreeMap<u64, Vec<(u32, u32)>>
         let Some((first, end, utf8, per_unit)) = string_of(h) else { continue };
         let units = u64::from(end - first);
         let copied = split_units(first, end, origins, dels).saturating_mul(per_unit);
-        // X7 (D-098): a non-ASCII block's offsets are walked (`chars()` from the nearer end, at
+        // D-098: a non-ASCII block's offsets are walked (`chars()` from the nearer end, at
         // most the copied side), at WALK_WEIGHT × the bytes-moved k per byte.
         let walk = if utf8 != units { copied.saturating_mul(WALK_WEIGHT) } else { 0 };
         m.string = m.string.saturating_add(copied).saturating_add(walk);
@@ -770,13 +744,11 @@ fn bytes_moved<T: Inspect>(est: &Est<'_, T>, ds: &BTreeMap<u64, Vec<(u32, u32)>>
             return m;
         }
     }
-    // X0 (D-113): the patched squash moves each absorbed block once, plus at most the same again
-    // for the doubling growth: 2 x the run's bytes.
     m.string = m.string.saturating_add(chained_run_bytes(est).saturating_mul(2));
     m
 }
 
-/// X0 (D-113): the bytes of every chained run yrs's `squash_left` merges. The patched squash
+/// D-113: the bytes of every chained run yrs's `squash_left` merges. The patched squash
 /// appends each absorbed block once (and at most the same again while the text doubles), so a
 /// run costs about its bytes, charged twice by the caller. Items chain when each starts where
 /// the run ends, its origin is the run's last clock and its right origin the run's (the
@@ -824,10 +796,10 @@ fn chained_run_bytes<T: Inspect>(est: &Est<'_, T>) -> u64 {
     total
 }
 
-/// The units yrs's splits copy in one block [first, end) (D-046.1 with D-047's patch: each cut
+/// The units yrs's splits copy in one block [first, end) (D-047's patch: each cut
 /// copies the smaller side of the piece holding it), for any order of the origin cuts.
 /// yrs makes the origin cuts first, in integration order, then the delete set's, ascending.
-/// - Origin cuts: Σ min(left, right) over them ascending, × ⌈log₂(origin cuts + 1)⌉ (EST-1).
+/// - Origin cuts: Σ min(left, right) over them ascending, × ⌈log₂(origin cuts + 1)⌉.
 ///   Ascending cuts copy the sum; another order (a bisecting one is the worst) copies at most
 ///   about the block once per halving level.
 /// - Delete-set cuts: each copies at most min(c − the cut before it among all, end − c), as
@@ -863,13 +835,31 @@ fn split_units(first: u32, end: u32, origins: &[u32], dels: &[u32]) -> u64 {
 }
 
 /// ⌈log₂(cuts + 1)⌉: how many times over a block's ascending string term any order of `cuts`
-/// cuts can copy (EST-1; 1 for one cut, 0 for none).
+/// cuts can copy (1 for one cut, 0 for none).
 fn order_factor(cuts: u64) -> u64 {
     u64::from(64 - cuts.leading_zeros())
 }
 
-/// AC:606-660: structs the delete ranges cover, per client by index range over the doc's
-/// structs followed by the update's own items; overlapping ranges counted once.
+/// Sorted, disjoint intervals covering the same points; ones that overlap or touch are joined.
+fn joined<T: Ord + Copy>(mut intervals: Vec<(T, T)>) -> Vec<(T, T)> {
+    intervals.sort_unstable_by_key(|r| r.0);
+    let mut out: Vec<(T, T)> = Vec::with_capacity(intervals.len());
+    for (from, to) in intervals {
+        match out.last_mut() {
+            Some(last) if from <= last.1 => last.1 = last.1.max(to),
+            _ => out.push((from, to)),
+        }
+    }
+    out
+}
+
+/// Delete ranges as `joined` clock intervals.
+fn clock_intervals(ranges: &[(u32, u32)]) -> Vec<(u64, u64)> {
+    joined(ranges.iter().map(|&(clock, len)| (u64::from(clock), u64::from(clock) + u64::from(len))).collect())
+}
+
+/// Structs the delete ranges cover, per client by index range over the doc's structs followed by the
+/// update's own items; overlapping ranges counted once.
 fn covered<T: Inspect>(est: &Est<'_, T>, ds: &BTreeMap<u64, Vec<(u32, u32)>>, max: u64) -> u64 {
     let mut total = 0u64;
     let empty = Vec::new();
@@ -898,25 +888,11 @@ fn covered<T: Inspect>(est: &Est<'_, T>, ds: &BTreeMap<u64, Vec<(u32, u32)>>, ma
             };
             k + own.partition_point(|&i| u64::from(items[i].end()) <= clock) as u64
         };
-        let mut sorted = ranges.clone();
-        sorted.sort_by_key(|r| r.0);
-        let (mut from, mut to): (i64, i64) = (-1, -1);
-        let flush = |from: i64, to: i64, total: &mut u64| {
+        for (from, to) in clock_intervals(ranges) {
             if to > from {
-                *total += starting_before(to as u64).saturating_sub(ending_by(from as u64));
-            }
-        };
-        for (clock, len) in sorted {
-            let (c, e) = (i64::from(clock), i64::from(clock) + i64::from(len));
-            if c <= to {
-                to = to.max(e);
-            } else {
-                flush(from, to, &mut total);
-                from = c;
-                to = e;
+                total += starting_before(to).saturating_sub(ending_by(from));
             }
         }
-        flush(from, to, &mut total);
         if total > max {
             return total;
         }
@@ -924,7 +900,7 @@ fn covered<T: Inspect>(est: &Est<'_, T>, ds: &BTreeMap<u64, Vec<(u32, u32)>>, ma
     total
 }
 
-/// The content of a struct for `canMerge`: other kinds never merge.
+/// The content of a struct for `can_merge`: other kinds never merge.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Kind {
     String,
@@ -947,8 +923,8 @@ struct Slot {
     kind: Kind,
 }
 
-/// AC:773-900 (cleanupMergeMoves): an upper bound on the list elements moved by the merges of
-/// the transaction's cleanup, per yrs drain (R4). Merge-backs are not counted (dropped, R4).
+/// An upper bound on the list elements moved by the merges of the transaction's cleanup, per yrs
+/// drain.
 fn merge_moves<T: Inspect>(
     est: &Est<'_, T>,
     ds: &BTreeMap<u64, Vec<(u32, u32)>>,
@@ -973,30 +949,12 @@ fn merge_moves<T: Inspect>(
             continue;
         }
 
-        // The delete ranges as sorted, disjoint clock intervals.
-        let mut sorted = ranges.clone();
-        sorted.sort_by_key(|r| r.0);
-        let (mut iv_from, mut iv_to): (Vec<u64>, Vec<u64>) = (Vec::new(), Vec::new());
-        for (clock, len) in sorted {
-            let (c, e) = (u64::from(clock), u64::from(clock) + u64::from(len));
-            match iv_to.last_mut() {
-                Some(last) if c <= *last => *last = (*last).max(e),
-                _ => {
-                    iv_from.push(c);
-                    iv_to.push(e);
-                }
-            }
-        }
+        let deleted = clock_intervals(ranges);
         // 0: [a, b) is not deleted by the ranges, 1: wholly, 2: in part.
         let covered = |a: u64, b: u64| -> u8 {
-            let j = iv_from.partition_point(|&f| f < b);
-            if j == 0 || iv_to[j - 1] <= a {
-                return 0;
-            }
-            if iv_from[j - 1] <= a && iv_to[j - 1] >= b {
-                1
-            } else {
-                2
+            match deleted[..deleted.partition_point(|r| r.0 < b)].last() {
+                Some(&(from, to)) if to > a => if from <= a && to >= b { 1 } else { 2 },
+                _ => 0,
             }
         };
         let at = |k: usize| -> Slot {
@@ -1098,22 +1056,10 @@ fn merge_moves<T: Inspect>(
             spans.push((1.max(doc_len as i64), last, false));
             starts.push(last);
         }
-        // The delete set's spans as sorted, disjoint index intervals.
-        let mut ds_spans: Vec<(i64, i64)> = spans.iter().filter(|s| s.2).map(|s| (s.0, s.1)).collect();
-        ds_spans.sort_unstable();
-        let mut disjoint: Vec<(i64, i64)> = Vec::with_capacity(ds_spans.len());
-        for (f, t) in ds_spans {
-            match disjoint.last_mut() {
-                Some(last) if f <= last.1 => last.1 = last.1.max(t),
-                _ => disjoint.push((f, t)),
-            }
-        }
+        let ds_spans = joined(spans.iter().filter(|s| s.2).map(|s| (s.0, s.1)).collect());
         spans.sort_by_key(|s| s.0);
         starts.sort_unstable();
-        let in_ds_span = |k: i64| {
-            let j = disjoint.partition_point(|s| s.0 <= k);
-            j > 0 && disjoint[j - 1].1 >= k
-        };
+        let in_ds_span = |k: i64| ds_spans[..ds_spans.partition_point(|s| s.0 <= k)].last().is_some_and(|s| s.1 >= k);
         let mut si = 0usize;
         let mut s = 0usize;
         while s < spans.len() {
@@ -1145,7 +1091,6 @@ fn merge_moves<T: Inspect>(
     }
     moves
 }
-
 
 #[cfg(test)]
 mod tests {
