@@ -31,7 +31,7 @@ pub fn git_blob_sha(bytes: &[u8]) -> String {
     let mut h = Sha1::new();
     h.update(format!("blob {}\0", bytes.len()).as_bytes());
     h.update(bytes);
-    h.finalize().iter().map(|b| format!("{b:02x}")).collect()
+    crate::security::hex(&h.finalize())
 }
 
 #[derive(Clone)]
@@ -321,11 +321,7 @@ pub async fn merge_pull(
         })
         .await?
     };
-    let _reservation =
-        match crate::quota::reserve_project(&state.db, &state.storage, project_id, added, removed).await? {
-            Ok(r) => r,
-            Err(refusal) => return Err(refusal.into_error()),
-        };
+    let _reservation = crate::quota::reserve_project(&state.db, &state.storage, project_id, added, removed).await??;
 
     let staging = Staging::new(&state.storage)?;
     let pairs: Vec<(String, String)> =
@@ -457,7 +453,7 @@ pub fn unpushed_token(items: &[(String, String, String)]) -> String {
     use sha2::Digest;
     let rows: Vec<[&str; 3]> = items.iter().map(|(p, a, l)| [p.as_str(), a.as_str(), l.as_str()]).collect();
     let json = serde_json::to_string(&rows).unwrap_or_default();
-    Sha256::digest(json.as_bytes()).iter().map(|b| format!("{b:02x}")).collect()
+    crate::security::hex(&Sha256::digest(json.as_bytes()))
 }
 
 pub async fn unpushed_before_pull(

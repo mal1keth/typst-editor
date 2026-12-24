@@ -18,6 +18,7 @@ use crate::guests::{guest_at_project_limit, GUEST_PROJECT_LIMIT, guest_limit_err
 use crate::history::{record_edit, DiffType, EditSource, FileChange, RecordEdit};
 use crate::http::json::{field, js_trim, opt_str, truthy, JsonBody};
 use crate::line_endings::{apply_eol, detect_eol, normalize_eol};
+use crate::quota;
 use crate::routes::project_read::{all_files_body, file_response, project_with_files};
 use crate::security::content_disposition::content_disposition;
 use crate::security::paths::{decode_path_tail, resolve_project_path};
@@ -256,9 +257,7 @@ async fn create_project(
     if s.is_guest && guest_at_project_limit(&state.db, &s.user_id).await? {
         return Err(guest_limit_error());
     }
-    if let Some(r) = crate::quota::check_project_count(&state.db, &state.storage, &s.user_id, 1).await? {
-        return Err(r.into_error());
-    }
+    quota::ensure(quota::check_project_count(&state.db, &state.storage, &s.user_id, 1).await?)?;
     let name = match opt_str(&body, "name")?.map(js_trim) {
         Some(n) if !n.is_empty() => n.to_owned(),
         _ => return Err(bad("Name is required")),
@@ -274,9 +273,7 @@ async fn create_project(
     resolve_project_path(state.storage.projects_dir(), &id, Some(&main_file))?;
     // D-440: the starter document counts against the account quota and the free-disk guard.
     let starter_bytes = starter_document(&name).len() as u64;
-    if let Some(r) = crate::quota::check_owner_write(&state.db, &state.storage, &s.user_id, starter_bytes, 0).await? {
-        return Err(r.into_error());
-    }
+    quota::ensure(quota::check_owner_write(&state.db, &state.storage, &s.user_id, starter_bytes, 0).await?)?;
     // D-043: a guest's count check and the INSERT are one IMMEDIATE transaction.
     let (i, n, o, f, guest) = (id.clone(), name.clone(), s.user_id.clone(), main_file.clone(), s.is_guest);
     let max_projects = state.storage.quota().max_projects();
@@ -536,11 +533,9 @@ async fn put_file(
     let existing = blocking(move || st.file_size(&i, &p)).await?;
     let (is_new, replaced) = (existing.is_none(), existing.unwrap_or(0));
     let new_dirs = if is_new { missing_parent_dirs(&state, &id, &file_path)? } else { 0 };
-    let added = crate::quota::write_cost(&file_path, content.len() as u64, replaced, is_new, new_dirs);
-    let file_added = crate::quota::file_cost(content.len() as u64, is_new, new_dirs);
-    if let Some(r) = crate::quota::check_project_write_file(&state.db, &state.storage, &id, added, replaced, file_added).await? {
-        return Err(r.into_error());
-    }
+    let added = quota::write_cost(&file_path, content.len() as u64, replaced, is_new, new_dirs);
+    let file_added = quota::file_cost(content.len() as u64, is_new, new_dirs);
+    quota::ensure(quota::check_project_write_file(&state.db, &state.storage, &id, added, replaced, file_added).await?)?;
     let (st, i, p, c) = (state.storage.clone(), id.clone(), file_path.clone(), content.clone());
     blocking(move || st.write_file(&i, &p, c.as_bytes())).await?;
     state.thumbnails.notify_project_changed(&id);
@@ -627,10 +622,8 @@ async fn create_file(
 
     if is_dir {
         let new_dirs = missing_parent_dirs(&state, &id, &file_path)?;
-        let added = crate::quota::write_cost(&file_path, 0, 0, true, new_dirs);
-        if let Some(r) = crate::quota::check_project_write(&state.db, &state.storage, &id, added, 0).await? {
-            return Err(r.into_error());
-        }
+        let added = quota::write_cost(&file_path, 0, 0, true, new_dirs);
+        quota::ensure(quota::check_project_write(&state.db, &state.storage, &id, added, 0).await?)?;
         let (st, i, p) = (state.storage.clone(), id.clone(), file_path.clone());
         blocking(move || st.create_dir(&i, &p)).await?;
     } else {
@@ -647,11 +640,9 @@ async fn create_file(
         let existing = blocking(move || st.file_size(&i, &p)).await?;
         let (is_new, replaced) = (existing.is_none(), existing.unwrap_or(0));
         let new_dirs = if is_new { missing_parent_dirs(&state, &id, &file_path)? } else { 0 };
-        let added = crate::quota::write_cost(&file_path, content.len() as u64, replaced, is_new, new_dirs);
-        let file_added = crate::quota::file_cost(content.len() as u64, is_new, new_dirs);
-        if let Some(r) = crate::quota::check_project_write_file(&state.db, &state.storage, &id, added, replaced, file_added).await? {
-            return Err(r.into_error());
-        }
+        let added = quota::write_cost(&file_path, content.len() as u64, replaced, is_new, new_dirs);
+        let file_added = quota::file_cost(content.len() as u64, is_new, new_dirs);
+        quota::ensure(quota::check_project_write_file(&state.db, &state.storage, &id, added, replaced, file_added).await?)?;
         let (st, i, p, c) = (state.storage.clone(), id.clone(), file_path.clone(), content.clone());
         blocking(move || st.write_file(&i, &p, c.as_bytes())).await?;
         state.thumbnails.notify_project_changed(&id);

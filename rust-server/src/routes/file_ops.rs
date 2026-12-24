@@ -237,9 +237,7 @@ async fn upload(
     // D-443.5: the account quota, before the budget so a refused write does not use it.
     let cost = quota::write_cost(&file_path, size as u64, replaced, !existed, new_dirs);
     let file_cost = quota::file_cost(size as u64, !existed, new_dirs);
-    if let Some(r) = quota::check_project_write_file(&state.db, &state.storage, &id, cost, replaced, file_cost).await? {
-        return Err(r.into_error());
-    }
+    quota::ensure(quota::check_project_write_file(&state.db, &state.storage, &id, cost, replaced, file_cost).await?)?;
     let old = blocking(move || {
         if capped {
             guest_check(&st, &i, &p, b.len() as u64, history)?;
@@ -334,11 +332,7 @@ async fn move_path(
     })
     .await?;
     if new_dirs > 0 {
-        if let Some(r) =
-            quota::check_project_write(&state.db, &state.storage, &id, quota::BLOCK * new_dirs, 0).await?
-        {
-            return Err(r.into_error());
-        }
+        quota::ensure(quota::check_project_write(&state.db, &state.storage, &id, quota::BLOCK * new_dirs, 0).await?)?;
     }
     blocking(move || {
         if let Some(parent) = to_full.parent() {
@@ -527,10 +521,7 @@ async fn duplicate(
     // D-443.5: the copy's cost (its file, one block per folder it creates) is reserved until it is done.
     let cost = quota::write_cost(&to, data.len() as u64, 0, true, new_dirs);
     let file_cost = quota::file_cost(data.len() as u64, true, new_dirs);
-    let _reservation = match quota::reserve_project_file(&state.db, &state.storage, &id, cost, 0, file_cost).await? {
-        Ok(r) => r,
-        Err(r) => return Err(r.into_error()),
-    };
+    let _reservation = quota::reserve_project_file(&state.db, &state.storage, &id, cost, 0, file_cost).await??;
     let (st, i, t, d) = (state.storage.clone(), id.clone(), to.clone(), data.clone());
     blocking(move || {
         charge(&budget, &user, is_guest, d.len() as u64)?;

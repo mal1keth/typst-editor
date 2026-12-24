@@ -91,6 +91,17 @@ impl Refusal {
     }
 }
 
+impl From<Refusal> for AppError {
+    fn from(refusal: Refusal) -> AppError {
+        refusal.into_error()
+    }
+}
+
+/// The error answer of a check that refused; Ok when it passed.
+pub fn ensure(checked: Option<Refusal>) -> Result<(), AppError> {
+    checked.map_or(Ok(()), |refusal| Err(refusal.into_error()))
+}
+
 /// A cached walk figure; `measured_at` is when the walk started.
 #[derive(Clone, Copy)]
 struct Usage {
@@ -327,7 +338,6 @@ impl Quota {
     fn add_pending(&self, owner_id: &str, bytes: u64, expires_at: Instant) {
         self.with_state(owner_id, |st| st.pendings.push((bytes, expires_at)));
     }
-
 }
 
 /// Bytes kept reserved for an owner by a long write (GitHub import or pull) until it is dropped (D-444.6).
@@ -362,15 +372,17 @@ fn log_statvfs_failed(guard: &str) {
     tracing::error!("statvfs failed on the data directory; {guard} passes (D-447.6)");
 }
 
-/// Available bytes on the filesystem holding `path` (statvfs f_bavail * f_frsize); None on error.
-pub fn free_disk_bytes(path: &Path) -> Option<u64> {
+fn statvfs(path: &Path) -> Option<libc::statvfs> {
     let c = CString::new(path.as_os_str().as_bytes()).ok()?;
     let mut s: libc::statvfs = unsafe { std::mem::zeroed() };
     // SAFETY: `c` is a valid NUL-terminated path and `s` is a zeroed statvfs the call fills in.
     let rc = unsafe { libc::statvfs(c.as_ptr(), &mut s) };
-    if rc != 0 {
-        return None;
-    }
+    (rc == 0).then_some(s)
+}
+
+/// Available bytes on the filesystem holding `path` (statvfs f_bavail * f_frsize); None on error.
+pub fn free_disk_bytes(path: &Path) -> Option<u64> {
+    let s = statvfs(path)?;
     #[allow(clippy::unnecessary_cast)] // the field widths differ between Linux and macOS
     Some((s.f_bavail as u64).saturating_mul(s.f_frsize as u64))
 }
@@ -378,50 +390,34 @@ pub fn free_disk_bytes(path: &Path) -> Option<u64> {
 /// Free inodes available on the filesystem holding `path` (statvfs f_favail); None on error or when the
 /// filesystem reports no inode count.
 pub fn free_inodes(path: &Path) -> Option<u64> {
-    let c = CString::new(path.as_os_str().as_bytes()).ok()?;
-    let mut s: libc::statvfs = unsafe { std::mem::zeroed() };
-    // SAFETY: `c` is a valid NUL-terminated path and `s` is a zeroed statvfs the call fills in.
-    let rc = unsafe { libc::statvfs(c.as_ptr(), &mut s) };
-    if rc != 0 {
+    let Some(s) = statvfs(path) else {
         // D-447.6: fail open (the inode guard passes), logged.
         log_statvfs_failed("inode guard");
         return None;
-    }
-    if s.f_files == 0 {
-        return None;
-    }
+    };
     #[allow(clippy::unnecessary_cast)] // the field widths differ between Linux and macOS
-    Some(s.f_favail as u64)
+    (s.f_files != 0).then_some(s.f_favail as u64)
 }
 
-/// The bytes of one project's edit history: diffs of `edit_history_files` plus `edit_history.summary`
-/// (D-443.1), from the history module's cache (D-444.2).
-pub fn history_bytes_of_project(conn: &rusqlite::Connection, project_id: &str) -> rusqlite::Result<u64> {
-    crate::history::project_history_bytes(conn, project_id)
+/// `None` for something that is not there (any more); other errors stay errors.
+fn if_present<T>(result: std::io::Result<T>) -> std::io::Result<Option<T>> {
+    match result {
+        Ok(found) => Ok(Some(found)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
 }
 
 /// Bytes a project directory counts for (D-444.5): every file `max(size, BLOCK)`, every directory BLOCK (the
 /// project root itself not counted). Entries that vanish while it runs are skipped (D-444.6); any other
 /// error propagates. Symlinks are followed, as the file list does.
 pub(crate) fn tolerant_dir_usage(dir: &Path) -> std::io::Result<u64> {
-    let rd = match std::fs::read_dir(dir) {
-        Ok(rd) => rd,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
-        Err(e) => return Err(e),
-    };
+    let Some(entries) = if_present(std::fs::read_dir(dir))? else { return Ok(0) };
     let mut total: u64 = 0;
-    for item in rd {
-        let item = match item {
-            Ok(i) => i,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(e),
-        };
-        let path = item.path();
-        let meta = match std::fs::metadata(&path) {
-            Ok(m) => m,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(e),
-        };
+    for entry in entries {
+        let Some(entry) = if_present(entry)? else { continue };
+        let path = entry.path();
+        let Some(meta) = if_present(std::fs::metadata(&path))? else { continue };
         if meta.is_dir() {
             total = total.saturating_add(BLOCK).saturating_add(tolerant_dir_usage(&path)?);
         } else {
@@ -500,8 +496,7 @@ pub(crate) fn check_owner_at(
     if !q.enabled() {
         return Ok(None);
     }
-    let slot = q.slot(owner_id);
-    let _guard = slot.blocking_lock_owned();
+    let _guard = q.slot(owner_id).blocking_lock_owned();
     check_locked(db, storage, owner_id, added, removed, now, Opts { disk_guard: true, commit: true, file_added: added })
 }
 
@@ -519,8 +514,7 @@ pub fn check_owner_file_blocking(
     if !q.enabled() {
         return Ok(None);
     }
-    let slot = q.slot(owner_id);
-    let _guard = slot.blocking_lock_owned();
+    let _guard = q.slot(owner_id).blocking_lock_owned();
     let opts = Opts { disk_guard: true, commit: true, file_added };
     check_locked(db, storage, owner_id, added, removed, Instant::now(), opts)
 }
@@ -536,9 +530,6 @@ fn check_locked(
     opts: Opts,
 ) -> Result<Option<Refusal>, AppError> {
     let q = storage.quota();
-    if !q.enabled() {
-        return Ok(None);
-    }
     if added <= removed {
         // D-447.1: a check never lowers the cached usage; the next walk sees the shrink.
         return Ok(None);
@@ -547,11 +538,8 @@ fn check_locked(
     // D-446.8: the disk guards decide on the files' own growth, not the history estimate; a write that does
     // not grow the files passes them.
     let file_growth = opts.file_added.min(added).saturating_sub(removed);
-    if opts.disk_guard && q.inner.min_free_bytes > 0 && file_growth > 0 {
-        // D-447.6: a statvfs failure is logged and the guard passes (fail open); the account quota still applies.
-        if q.disk_guard_refuses(file_growth) {
-            return Ok(Some(Refusal::DiskFull));
-        }
+    if opts.disk_guard && q.disk_guard_refuses(file_growth) {
+        return Ok(Some(Refusal::DiskFull));
     }
     let limit = q.inner.limit_bytes;
     if limit == 0 {
@@ -602,7 +590,20 @@ fn check_locked(
     Ok(None)
 }
 
-/// Async: spawn_blocking(check_owner_blocking). Ok(None) at once when the quota is off.
+/// Runs a blocking check of the owner or project `id` off the async threads.
+async fn off_thread<T: Send + 'static>(
+    db: &Db,
+    storage: &Storage,
+    id: &str,
+    check: impl FnOnce(&Db, &Storage, &str) -> Result<T, AppError> + Send + 'static,
+) -> Result<T, AppError> {
+    let (db, storage, id) = (db.clone(), storage.clone(), id.to_string());
+    tokio::task::spawn_blocking(move || check(&db, &storage, &id))
+        .await
+        .map_err(|e| AppError::internal(format!("quota check task failed: {e}")))?
+}
+
+/// Async check_owner_blocking.
 pub async fn check_owner_write(
     db: &Db,
     storage: &Storage,
@@ -613,10 +614,10 @@ pub async fn check_owner_write(
     if !storage.quota().enabled() {
         return Ok(None);
     }
-    let (db, storage, owner_id) = (db.clone(), storage.clone(), owner_id.to_string());
-    tokio::task::spawn_blocking(move || check_owner_blocking(&db, &storage, &owner_id, added, removed))
-        .await
-        .map_err(|e| AppError::internal(format!("quota check task failed: {e}")))?
+    off_thread(db, storage, owner_id, move |db, storage, owner| {
+        check_owner_blocking(db, storage, owner, added, removed)
+    })
+    .await
 }
 
 fn owner_of(db: &Db, project_id: &str) -> Result<Option<String>, AppError> {
@@ -625,7 +626,7 @@ fn owner_of(db: &Db, project_id: &str) -> Result<Option<String>, AppError> {
     })
 }
 
-/// Async: looks up the project's owner (a missing project passes), then check_owner_blocking.
+/// Async check_owner_blocking for the project's owner (a missing project passes).
 pub async fn check_project_write(
     db: &Db,
     storage: &Storage,
@@ -633,16 +634,7 @@ pub async fn check_project_write(
     added: u64,
     removed: u64,
 ) -> Result<Option<Refusal>, AppError> {
-    if !storage.quota().enabled() {
-        return Ok(None);
-    }
-    let (db, storage, project_id) = (db.clone(), storage.clone(), project_id.to_string());
-    tokio::task::spawn_blocking(move || match owner_of(&db, &project_id)? {
-        None => Ok(None),
-        Some(o) => check_owner_blocking(&db, &storage, &o, added, removed),
-    })
-    .await
-    .map_err(|e| AppError::internal(format!("quota check task failed: {e}")))?
+    check_project_write_file(db, storage, project_id, added, removed, added).await
 }
 
 /// check_project_write with the file growth for the disk guard given separately (D-446.8).
@@ -657,13 +649,11 @@ pub async fn check_project_write_file(
     if !storage.quota().enabled() {
         return Ok(None);
     }
-    let (db, storage, project_id) = (db.clone(), storage.clone(), project_id.to_string());
-    tokio::task::spawn_blocking(move || match owner_of(&db, &project_id)? {
+    off_thread(db, storage, project_id, move |db, storage, project| match owner_of(db, project)? {
         None => Ok(None),
-        Some(o) => check_owner_file_blocking(&db, &storage, &o, added, removed, file_added),
+        Some(owner) => check_owner_file_blocking(db, storage, &owner, added, removed, file_added),
     })
     .await
-    .map_err(|e| AppError::internal(format!("quota check task failed: {e}")))?
 }
 
 /// Async: like check_owner_write with `added = bytes` and nothing removed; when it passes, `bytes` stay
@@ -677,10 +667,7 @@ pub async fn reserve(
     if !storage.quota().enabled() {
         return Ok(Ok(Reservation::empty()));
     }
-    let (db, storage, owner_id) = (db.clone(), storage.clone(), owner_id.to_string());
-    tokio::task::spawn_blocking(move || reserve_blocking(&db, &storage, &owner_id, bytes, bytes))
-        .await
-        .map_err(|e| AppError::internal(format!("quota reserve task failed: {e}")))?
+    off_thread(db, storage, owner_id, move |db, storage, owner| reserve_blocking(db, storage, owner, bytes, bytes)).await
 }
 
 fn reserve_blocking(
@@ -691,8 +678,7 @@ fn reserve_blocking(
     file_added: u64,
 ) -> Result<Result<Reservation, Refusal>, AppError> {
     let q = storage.quota();
-    let slot = q.slot(owner_id);
-    let _guard = slot.blocking_lock_owned();
+    let _guard = q.slot(owner_id).blocking_lock_owned();
     let opts = Opts { disk_guard: true, commit: false, file_added };
     if let Some(r) = check_locked(db, storage, owner_id, bytes, 0, Instant::now(), opts)? {
         return Ok(Err(r));
@@ -725,13 +711,12 @@ pub async fn reserve_project_file(
     if !storage.quota().enabled() {
         return Ok(Ok(Reservation::empty()));
     }
-    let (db, storage, project_id) = (db.clone(), storage.clone(), project_id.to_string());
-    tokio::task::spawn_blocking(move || match owner_of(&db, &project_id)? {
+    let (growth, file_growth) = (added.saturating_sub(removed), file_added.saturating_sub(removed));
+    off_thread(db, storage, project_id, move |db, storage, project| match owner_of(db, project)? {
         None => Ok(Ok(Reservation::empty())),
-        Some(o) => reserve_blocking(&db, &storage, &o, added.saturating_sub(removed), file_added.saturating_sub(removed)),
+        Some(owner) => reserve_blocking(db, storage, &owner, growth, file_growth),
     })
     .await
-    .map_err(|e| AppError::internal(format!("quota reserve task failed: {e}")))?
 }
 
 /// Async, for a save of `new_bytes` to `file_path` (D-444.7): only the account quota applies (never DiskFull,
@@ -747,20 +732,16 @@ pub async fn check_save(
         return Ok(None);
     }
     let existing = storage.file_size(project_id, file_path).ok().flatten();
-    let new_dirs = missing_parent_dirs(storage, project_id, file_path);
-    let added = write_cost(file_path, new_bytes, existing.unwrap_or(0), existing.is_none(), new_dirs);
     let removed = existing.unwrap_or(0);
-    let (db, storage, project_id) = (db.clone(), storage.clone(), project_id.to_string());
-    tokio::task::spawn_blocking(move || {
-        let Some(owner) = owner_of(&db, &project_id)? else { return Ok(None) };
-        let q = storage.quota();
-        let slot = q.slot(&owner);
-        let _guard = slot.blocking_lock_owned();
+    let new_dirs = missing_parent_dirs(storage, project_id, file_path);
+    let added = write_cost(file_path, new_bytes, removed, existing.is_none(), new_dirs);
+    off_thread(db, storage, project_id, move |db, storage, project| {
+        let Some(owner) = owner_of(db, project)? else { return Ok(None) };
+        let _guard = storage.quota().slot(&owner).blocking_lock_owned();
         let opts = Opts { disk_guard: false, commit: true, file_added: added };
-        check_locked(&db, &storage, &owner, added, removed, Instant::now(), opts)
+        check_locked(db, storage, &owner, added, removed, Instant::now(), opts)
     })
     .await
-    .map_err(|e| AppError::internal(format!("quota check task failed: {e}")))?
 }
 
 /// How many parent directories of `file_path` do not exist yet in the project.
@@ -813,6 +794,7 @@ pub async fn check_project_count(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::history::project_history_bytes as history_bytes_of_project;
     use std::sync::atomic::Ordering;
 
     fn setup(limit: u64, min_free: u64) -> (tempfile::TempDir, Db, Storage) {

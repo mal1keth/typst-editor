@@ -41,11 +41,10 @@ pub fn admit(
 ) -> Result<Admit, AppError> {
     let pid = project_id.to_owned();
     let ids = db.call_blocking(move |conn| {
-        let mut stmt = conn.prepare(
-            "SELECT id FROM projects WHERE owner_id = (SELECT owner_id FROM projects WHERE id = ?1)",
-        )?;
-        let ids = stmt.query_map([&pid], |r| r.get::<_, String>(0))?.collect::<Result<Vec<_>, _>>()?;
-        Ok(ids)
+        Ok(conn
+            .prepare("SELECT id FROM projects WHERE owner_id = (SELECT owner_id FROM projects WHERE id = ?1)")?
+            .query_map([&pid], |r| r.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?)
     })?;
     // A missing project has no owner: nothing to account.
     if !ids.iter().any(|i| i == project_id) {

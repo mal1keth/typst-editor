@@ -9,31 +9,17 @@
 
 mod trim;
 
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 const CONTEXT: usize = 3;
 /// jsdiff's `timeout` as Phase C passes it (HI:8).
 const DIFF_TIMEOUT: Duration = Duration::from_millis(100);
 
-/// jsdiff line tokenizer: split on `\n` / `\r\n`, keep the line ending on each token,
-/// drop empty tokens.
+/// jsdiff line tokenizer: the lines, each with its line ending.
 fn tokenize(value: &str) -> Vec<&str> {
-    let mut out = Vec::new();
-    let mut start = 0;
-    let b = value.as_bytes();
-    for (i, &c) in b.iter().enumerate() {
-        if c == b'\n' {
-            out.push(&value[start..=i]);
-            start = i + 1;
-        }
-    }
-    if start < value.len() {
-        out.push(&value[start..]);
-    }
-    out
+    value.split_inclusive('\n').collect()
 }
-
-use std::rc::Rc;
 
 /// jsdiff's `lastComponent` linked list: nodes are freed once no live path reaches them.
 struct Component {
@@ -328,35 +314,25 @@ fn jsdiff_patch(file_name: &str, old: &str, new: &str, timeout: Duration) -> Opt
         }
     }
 
-    let mut ret: Vec<String> = vec![
-        format!("Index: {file_name}"),
-        "===================================================================".to_string(),
-        format!("--- {file_name}\t"),
-        format!("+++ {file_name}\t"),
-    ];
+    let mut patch = header(file_name);
     for mut h in hunks {
-        // Step 2: strip trailing "\n", flag lines without one.
-        let mut lines: Vec<String> = Vec::with_capacity(h.lines.len());
-        for l in h.lines.drain(..) {
-            if let Some(s) = l.strip_suffix('\n') {
-                lines.push(s.to_string());
-            } else {
-                lines.push(l);
-                lines.push("\\ No newline at end of file".to_string());
-            }
-        }
         if h.old_lines == 0 {
             h.old_start -= 1;
         }
         if h.new_lines == 0 {
             h.new_start -= 1;
         }
-        ret.push(format!("@@ -{},{} +{},{} @@", h.old_start, h.old_lines, h.new_start, h.new_lines));
-        ret.extend(lines);
+        patch.push_str(&format!("@@ -{},{} +{},{} @@\n", h.old_start, h.old_lines, h.new_start, h.new_lines));
+        for line in &h.lines {
+            patch.push_str(line);
+            if !line.ends_with('\n') {
+                patch.push('\n');
+                patch.push_str(trim::NO_NEWLINE);
+                patch.push('\n');
+            }
+        }
     }
-    let mut s = ret.join("\n");
-    s.push('\n');
-    Some(s)
+    Some(patch)
 }
 
 #[cfg(test)]
