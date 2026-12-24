@@ -1,29 +1,21 @@
-//! Every number of the WebSocket protections (plan §3), the deadlines (§2.5) and the test hooks
-//! (PROPOSED D-055). The Yjs-dependent numbers were calibrated for yrs by WS-13 (§3.6, C1-C7):
-//! rust-server/docs/ws-limits.md gives each one's measurement and margin. The rules WS-13 found no
-//! value for at a 250 ms deadline were resolved by D-068 (2 s deadline, C2's two limits raised to
-//! match). EST-1 recalibrated C1-C5 after the chunked block list (yrs's third patch): every C2
-//! limit is again 125 ms / k with ≥ 2 × honest; D-082 set the deadline to 600 ms. Implemented by WS-03.
-//!
-//! Sources (D-059): Node v2 yjs-server.ts:78-81 (restores, sync buffer), Phase C apply-cost.ts:117-149
-//! (counts, covered structs, reset window), validate-update.ts:26-28 (4 clients; 2³¹ is
-//! `scan::MAX_CLOCK`), yjs-server.ts:85 (8 claims), :88 (slow log), apply-budget.ts:34-47
-//! (budgets), apply-pool.ts:24 (250 ms, raised to 2 s by D-068.1, 600 ms by D-082). Yjs-internal cost numbers are re-measured on yrs (R4).
+//! Every number of the WebSocket protections, the deadlines and the test overrides (D-055).
+//! rust-server/docs/ws-limits.md gives the measurement and the margin behind each calibrated one
+//! (C1-C7, EST-1); `YJS_*` variables reach them through `Config`.
 
 use std::time::Duration;
 
 use crate::config::{Config, V2Charge};
 use crate::http::json::js_trim;
 
-/// The process bucket per core (D-070 multiplies it by the cores): D-093.3's capacity of 2,000 ms
-/// (Phase C's AB:42 was 10,000), so overload shows within about 2 s; Phase C's refill (AB:43).
+/// The process bucket per core (D-070 multiplies it by the cores): D-093.3's capacity shows
+/// overload within about 2 s.
 pub const PROCESS_CAPACITY_PER_CORE_MS: f64 = 2_000.0;
 pub const PROCESS_REFILL_PER_CORE_MS: f64 = 700.0;
 /// D-117.1: the default of `Limits::inflight_ledger_weight` (`YJS_INFLIGHT_LEDGER_WEIGHT`): a frame in flight is charged at this many times its bytes in the memory ledger
 /// (parse, scan, reduce and estimate hold about 7x a frame's text).
 pub const INFLIGHT_LEDGER_WEIGHT: u64 = 8;
 
-/// D-093.2: the time per unit of each §3.2 term at 1×, from the calibration that sized its limit
+/// D-093.2: the time per unit of each cost term at 1×, from the calibration that sized its limit
 /// (ws-limits.md, EST-1's table: each limit is 125 ms / k).
 const NS_PER_BYTE_MOVED: f64 = 0.0252;
 const NS_PER_MERGE_MOVE: f64 = 0.682;
@@ -46,420 +38,265 @@ pub fn predicted_apply_ms(r: &super::cost::CostReport) -> f64 {
     terms.into_iter().fold(0.0, f64::max) / 1e6
 }
 
-#[derive(Debug, Clone)]
-pub struct Limits {
-    // Protocol (§1).
-    /// H5: largest message, 8 MiB.
-    pub max_message_bytes: usize,
-    /// S1, S2: queued bytes past which a socket is closed 1013 (`YJS_SYNC_BUFFER_BYTES`).
-    pub sync_buffer_bytes: u64,
-    /// C3: restores counted over this window (`YJS_RESTORE_WINDOW_MS`).
-    pub restore_window: Duration,
-    /// C3: restores within the window that trigger 1013.
-    pub max_restores: usize,
-    /// C9: larger awareness frames are dropped (PROPOSED D-056).
-    pub max_awareness_bytes: usize,
-    /// L5: sessions kept per doc key and doc keys kept.
-    pub saved_seq_sessions: usize,
-    pub saved_seq_docs: usize,
+/// The type of a limit: how a `YJS_TEST_LIMITS` number becomes its value.
+trait Limit {
+    /// Stores `n`; a value that does not fit the type is ignored.
+    fn set(&mut self, n: u64);
+}
 
-    // Validation and ownership (§3.1).
-    pub max_new_struct_clients: usize,
-    pub max_claims_per_session: usize,
-    /// One frame's parse, checks and apply slower than this is logged, with `session_tag` (PY:88).
-    pub slow_update: Duration,
+impl Limit for u64 {
+    fn set(&mut self, n: u64) {
+        *self = n;
+    }
+}
 
-    // Cost (§3.2), calibrated by C1-C2 (ws-limits.md). Counts are Phase C's (D-066.1).
-    pub max_new_structs: u64,
-    pub max_new_ranges: u64,
-    /// C2 (EST-1): 125 ms / k on the chunked block list, ≥ 2 × honest (ws-limits.md).
-    pub max_bytes_moved: u64,
-    pub max_covered: u64,
-    pub max_integration_steps: u64,
-    /// C2 (EST-1): as `max_bytes_moved` (ws-limits.md).
-    pub max_merge_moves: u64,
+impl Limit for usize {
+    fn set(&mut self, n: u64) {
+        *self = usize::try_from(n).unwrap_or(*self);
+    }
+}
 
-    // Budgets (§3.3), copied from Phase C (K3); C6 checks honest typing against them.
-    // Capacity in ms, refill in ms per second.
-    pub session_capacity_ms: f64,
-    pub session_refill_ms: f64,
-    pub identity_capacity_ms: f64,
-    pub identity_refill_ms: f64,
-    pub process_capacity_ms: f64,
-    pub process_refill_ms: f64,
+impl Limit for u32 {
+    fn set(&mut self, n: u64) {
+        *self = u32::try_from(n).unwrap_or(*self);
+    }
+}
+
+impl Limit for f64 {
+    fn set(&mut self, n: u64) {
+        *self = n as f64;
+    }
+}
+
+impl Limit for Duration {
+    /// In milliseconds.
+    fn set(&mut self, n: u64) {
+        *self = Duration::from_millis(n);
+    }
+}
+
+impl Limit for V2Charge {
+    /// Not a number: set by `YJS_V2_CHARGE` only.
+    fn set(&mut self, _: u64) {}
+}
+
+/// From one `field: type = default` line per limit: the struct, its defaults and the overrides by
+/// field name.
+macro_rules! limits {
+    ($config:ident: $($(#[$doc:meta])* $field:ident: $type:ty = $default:expr,)*) => {
+        #[derive(Debug, Clone)]
+        pub struct Limits {
+            $($(#[$doc])* pub $field: $type,)*
+        }
+
+        impl Limits {
+            fn defaults($config: &Config) -> Limits {
+                Limits { $($field: $default,)* }
+            }
+
+            /// Overrides the limit named `field`; an unknown name is ignored.
+            fn set(&mut self, field: &str, n: u64) {
+                match field {
+                    $(stringify!($field) => self.$field.set(n),)*
+                    _ => {}
+                }
+            }
+        }
+    };
+}
+
+limits! { config:
+    // Protocol.
+    /// The largest message.
+    max_message_bytes: usize = 8 * 1024 * 1024,
+    /// Queued bytes past which a socket is closed 1013 (`YJS_SYNC_BUFFER_BYTES`).
+    sync_buffer_bytes: u64 = config.yjs_sync_buffer_bytes,
+    /// Restores are counted over this window (`YJS_RESTORE_WINDOW_MS`).
+    restore_window: Duration = config.yjs_restore_window,
+    /// Restores within the window that trigger 1013.
+    max_restores: usize = 5,
+    /// Larger awareness frames are dropped (D-056).
+    max_awareness_bytes: usize = 64 * 1024,
+    /// Sessions kept per doc key and doc keys kept in `SavedSeqs`.
+    saved_seq_sessions: usize = 100,
+    saved_seq_docs: usize = 10_000,
+
+    // Validation and ownership.
+    max_new_struct_clients: usize = 4,
+    max_claims_per_session: usize = 8,
+    /// One frame's parse, checks and apply slower than this is logged, with `session_tag`.
+    slow_update: Duration = Duration::from_secs(1),
+
+    // Cost (ws-limits.md, C1-C2). The estimator's limits are 125 ms / k, floored to 2 digits, on
+    // the chunked block list (EST-1), and at least 2 × the largest honest frame. The counts are D-066.1's.
+    max_new_structs: u64 = 150_000,
+    max_new_ranges: u64 = 250_000,
+    /// 25.2 ps per byte (inFrameDeleteSplits 50k); honest 7.9e8 (replace-all 10,000).
+    max_bytes_moved: u64 = 4_900_000_000,
+    /// 72.5 ns per covered block (wideDelete).
+    max_covered: u64 = 1_700_000,
+    /// 116 ns per step (rightNullEarlyOrigin).
+    max_integration_steps: u64 = 1_000_000,
+    /// 0.682 ns per move (select-all delete 100k); honest 7.3e6 (replace-all 9,000 on 30k edits).
+    max_merge_moves: u64 = 180_000_000,
+
+    // Budgets: capacity in ms, refill in ms per second. C6 checks honest typing against them.
+    session_capacity_ms: f64 = 2_000.0,
+    session_refill_ms: f64 = 200.0,
+    identity_capacity_ms: f64 = 6_000.0,
+    identity_refill_ms: f64 = 600.0,
+    process_capacity_ms: f64 = PROCESS_CAPACITY_PER_CORE_MS * config.process_budget_cores() as f64,
+    process_refill_ms: f64 = PROCESS_REFILL_PER_CORE_MS * config.process_budget_cores() as f64,
     /// The process bucket refuses the identity with the largest spend over this window.
-    pub process_spend_window: Duration,
+    process_spend_window: Duration = Duration::from_secs(10),
     /// Refusals of one session within `refusal_window` that turn 1013 into 1008.
-    pub refusals_to_stop: u32,
-    pub refusal_window: Duration,
+    refusals_to_stop: u32 = 3,
+    refusal_window: Duration = Duration::from_secs(5 * 60),
     /// Kills by one identity within `kill_window` that start a cooldown.
-    pub kills_to_cooldown: u32,
-    pub kill_window: Duration,
-    pub kill_cooldown: Duration,
-    pub bucket_idle_drop: Duration,
+    kills_to_cooldown: u32 = 2,
+    kill_window: Duration = Duration::from_secs(5 * 60),
+    kill_cooldown: Duration = Duration::from_secs(5 * 60),
+    bucket_idle_drop: Duration = Duration::from_secs(10 * 60),
 
-    // Ceilings (§3.4), calibrated by C3-C5 (ws-limits.md).
-    /// Estimated bytes per struct (B_STRUCT).
-    pub bytes_per_struct: u64,
-    pub soft_structs: u64,
-    pub hard_structs: u64,
-    pub memory_budget_bytes: u64,
+    // Ceilings (ws-limits.md, C3-C5).
+    /// B_STRUCT: yrs heap per struct minus text, worst of 200k, 500k and 1M structs (190.5 B).
+    bytes_per_struct: u64 = 191,
+    /// SOFT and HARD: 3 × and 5 × V2_MAX = 200,221 structs, the largest whole-state frame within
+    /// 8 MiB of JSON.
+    soft_structs: u64 = 600_663,
+    hard_structs: u64 = 1_001_105,
+    memory_budget_bytes: u64 = config.yjs_memory_budget_mb.saturating_mul(1024 * 1024),
     /// Compaction waits for this long without an apply.
-    pub compact_quiet: Duration,
+    compact_quiet: Duration = Duration::from_secs(5),
     /// At most one compaction per doc key per this interval.
-    pub compact_interval: Duration,
+    compact_interval: Duration = Duration::from_secs(10 * 60),
 
-    // Refusals (§3.5).
+    // Refusals.
     /// A second reset of one doc key within this window refuses the sender only.
-    pub reset_window: Duration,
-    /// Doc keys remembered for `reset_window` (LRU).
-    pub reset_keys: usize,
+    reset_window: Duration = Duration::from_secs(10),
+    /// Doc keys remembered for `reset_window`, the oldest dropped first.
+    reset_keys: usize = 10_000,
 
-    // Frame memory and socket deadlines (review fixes RF-01, RF-02).
-    /// Bytes of frames queued or in process, per socket.
-    pub socket_inflight_bytes: u64,
-    /// The same, per document.
-    pub doc_inflight_bytes: u64,
-    /// The same, per process.
-    pub process_inflight_bytes: u64,
-    /// Awareness bytes a socket may send in a burst.
-    pub awareness_burst_bytes: u64,
-    /// Awareness bytes refilled per second.
-    pub awareness_refill_bytes: u64,
+    // Frame memory and socket deadlines.
+    /// Bytes of frames queued or in process, per socket, per document and per process.
+    socket_inflight_bytes: u64 = config.yjs_socket_inflight_bytes,
+    doc_inflight_bytes: u64 = config.yjs_doc_inflight_bytes,
+    process_inflight_bytes: u64 = config.yjs_process_inflight_bytes,
+    /// Awareness bytes a socket may send in a burst, and refilled per second.
+    awareness_burst_bytes: u64 = config.yjs_awareness_burst_bytes,
+    awareness_refill_bytes: u64 = config.yjs_awareness_refill_bytes,
     /// D-094 (amended): reader connects per client IP in a burst, and refilled per second.
-    pub reader_ip_burst: u64,
-    pub reader_ip_refill_per_s: u64,
+    reader_ip_burst: u64 = config.yjs_reader_ip_burst,
+    reader_ip_refill_per_s: u64 = config.yjs_reader_ip_refill_per_s,
     /// D-094: the reader pool's share of the process bucket's capacity and refill, in percent.
-    pub reader_pool_pct: u64,
+    reader_pool_pct: u64 = config.yjs_reader_pool_pct,
     /// A socket that does not finish its close handshake within this is dropped.
-    pub close_timeout: Duration,
+    close_timeout: Duration = Duration::from_secs(30),
     /// How long shutdown waits for the guard.
-    pub shutdown_guard_wait: Duration,
+    shutdown_guard_wait: Duration = Duration::from_secs(1),
 
-    // Apply process pool (§2.5); C7 checks the deadlines (ws-limits.md).
-    pub apply_workers: usize,
-    /// `YJS_APPLY_DEADLINE_MS` (D-068.1).
-    pub apply_deadline: Duration,
-    pub job_deadline: Duration,
-    pub load_deadline: Duration,
+    // Apply process pool.
+    apply_workers: usize = config.apply_workers(),
+    /// `YJS_APPLY_DEADLINE_MS`. The default is 600 ms (D-082.1): 4 × the largest honest apply at
+    /// 4 × slowdown (142 ms) is 569 ms.
+    apply_deadline: Duration = config.yjs_apply_deadline,
+    job_deadline: Duration = Duration::from_secs(2),
+    load_deadline: Duration = Duration::from_secs(30),
     /// Mirrors with more structs than this live in the LARGE slot.
-    pub large_structs: u64,
+    large_structs: u64 = 500_000,
     /// D-093.2: a frame whose estimate predicts more than this many ms of apply at 1×
     /// ([predicted_apply_ms]) is applied in LARGE (or quarantine), and its document moves there
-    /// (`YJS_LARGE_FRAME_MS`, default 25).
-    pub large_frame_ms: f64,
-    pub quarantine_for: Duration,
-    pub idle_drop: Duration,
+    /// (`YJS_LARGE_FRAME_MS`).
+    large_frame_ms: f64 = config.yjs_large_frame_ms as f64,
+    quarantine_for: Duration = Duration::from_secs(10 * 60),
+    idle_drop: Duration = Duration::from_secs(10 * 60),
     /// Idle mirrors are dropped after this under memory pressure.
-    pub idle_drop_pressure: Duration,
+    idle_drop_pressure: Duration = Duration::from_secs(30),
 
-    // Round-4 limits (L0): transport, sockets, documents, presence, history; each has an env var in `Config`.
-    pub reader_max_message_bytes: usize,
-    pub ws_read_buffer_bytes: usize,
-    pub ws_fragment_bytes: usize,
-    pub socket_overhead_bytes: u64,
-    pub partial_free_bytes: u64,
-    pub partial_budget_bytes: u64,
-    pub partial_ip_bytes: u64,
-    pub stall_min_bytes: u64,
-    pub stall_window: Duration,
-    pub partial_max_lifetime: Duration,
-    pub partial_evict_age: Duration,
+    // Transport and sockets.
+    reader_max_message_bytes: usize = config.yjs_reader_max_message_bytes,
+    ws_read_buffer_bytes: usize = config.yjs_ws_read_buffer_bytes,
+    ws_fragment_bytes: usize = config.yjs_ws_fragment_bytes,
+    socket_overhead_bytes: u64 = config.yjs_socket_overhead_bytes,
+    partial_free_bytes: u64 = config.yjs_partial_free_bytes,
+    partial_budget_bytes: u64 = config.yjs_partial_budget_bytes,
+    partial_ip_bytes: u64 = config.yjs_partial_ip_bytes,
+    stall_min_bytes: u64 = config.yjs_stall_min_bytes,
+    stall_window: Duration = config.yjs_stall_ms,
+    partial_max_lifetime: Duration = config.yjs_partial_max_ms,
+    partial_evict_age: Duration = config.yjs_partial_evict_age_ms,
     /// D-134.1 `YJS_PARTIAL_PROGRESS_FLOOR_BYTES_PER_S`.
-    pub partial_progress_floor: u64,
-    pub max_sockets_per_ip: usize,
-    pub max_sockets_per_identity: usize,
-    pub max_sockets_per_project: usize,
-    pub reader_missing_docs: usize,
-    pub writer_missing_docs: usize,
-    pub max_docs_per_identity: usize,
-    pub max_docs_per_shared_identity: usize,
-    pub max_live_docs: usize,
-    pub doc_overhead_bytes: u64,
-    pub doc_fair_share_div: usize,
-    pub doc_headroom_pct: usize,
-    pub doc_light_user_docs: usize,
-    pub presence_coalesce_above: usize,
-    pub presence_flush_every: Duration,
-    pub inflight_ledger_weight: u64,
-    pub history_queue_max: usize,
-    /// `YJS_HISTORY_QUEUE_MAX_BYTES` (D-135).
-    pub history_queue_max_bytes: usize,
-    /// `YJS_HISTORY_PROCESS_MAX_BYTES` (D-209).
-    pub history_process_max_bytes: usize,
-    /// `YJS_BINARY_FRAME_FACTOR` (D-216, D-222): ledger charge factor of a binary frame.
-    pub binary_frame_factor: u64,
-    /// Largest frame (bytes) that rides the small-frame lane (D-219).
-    pub small_frame_bytes: u64,
-    /// The small lane's share divisor of the apply capacity (D-219).
-    pub small_lane_div: u64,
-    /// Frames a socket may hold in the fair mailbox (D-217).
-    pub fair_mailbox: u64,
-    /// Apply slots a doc may hold at once (D-218).
-    pub fair_slots: u64,
-    /// `YJS_SHED_LAG_MS` (D-220) as f64; 0 is off.
-    pub shed_lag_ms: f64,
-    /// How long lag must hold before shedding starts (D-220).
-    pub shed_lag_hold: Duration,
-    /// How often the lag probe runs (D-220).
-    pub lag_probe_every: Duration,
+    partial_progress_floor: u64 = config.yjs_partial_progress_floor_bytes_per_s,
+    max_sockets_per_ip: usize = config.yjs_max_sockets_per_ip,
+    max_sockets_per_identity: usize = config.yjs_max_sockets_per_identity,
+    max_sockets_per_project: usize = config.yjs_max_sockets_per_project,
+
+    // Documents, presence and history.
+    reader_missing_docs: usize = config.yjs_reader_missing_docs,
+    writer_missing_docs: usize = config.yjs_writer_missing_docs,
+    max_docs_per_identity: usize = config.yjs_max_docs_per_identity,
+    max_docs_per_shared_identity: usize = config.yjs_max_docs_per_shared_identity,
+    max_live_docs: usize = config.yjs_max_live_docs,
+    doc_overhead_bytes: u64 = config.yjs_doc_overhead_bytes,
+    doc_fair_share_div: usize = config.yjs_doc_fair_share_div,
+    doc_headroom_pct: usize = usize::try_from(config.yjs_doc_headroom_pct).unwrap_or(100),
+    doc_light_user_docs: usize = config.yjs_doc_light_user_docs,
+    presence_coalesce_above: usize = config.yjs_presence_coalesce_above,
+    presence_flush_every: Duration = config.yjs_presence_flush_ms,
+    inflight_ledger_weight: u64 = config.yjs_inflight_ledger_weight,
+    history_queue_max: usize = config.yjs_history_queue_max,
+    /// D-135.
+    history_queue_max_bytes: usize = config.yjs_history_queue_max_bytes,
+    /// D-209.
+    history_process_max_bytes: usize = config.yjs_history_process_max_bytes,
+
+    // Fairness and shedding.
+    /// D-216, D-222: the in-flight charge factor of a binary frame.
+    binary_frame_factor: u64 = config.yjs_binary_frame_factor,
+    /// D-219: the largest frame that takes the small lane, and the lane's share (1/div) of the
+    /// in-flight caps. 0 bytes turns the lane off.
+    small_frame_bytes: u64 = 65_536,
+    small_lane_div: u64 = 8,
+    /// D-217, D-218: 1 serves the actor's mailbox and the apply slots round robin across
+    /// identities; 0 is FIFO.
+    fair_mailbox: u64 = 1,
+    fair_slots: u64 = 1,
+    /// D-220 `YJS_SHED_LAG_MS`; 0 is off.
+    shed_lag_ms: f64 = config.yjs_shed_lag_ms as f64,
+    /// How long lag must hold before shedding starts.
+    shed_lag_hold: Duration = Duration::from_millis(2_000),
+    /// How often the lag probe runs.
+    lag_probe_every: Duration = Duration::from_millis(20),
 
     /// What a v2 update frame charges the session and identity budgets (`YJS_V2_CHARGE`, D-068.3).
-    pub v2_charge: V2Charge,
+    v2_charge: V2Charge = config.yjs_v2_charge,
 }
 
 impl Limits {
-    /// The defaults and `Config`'s hooks, then the `YJS_TEST_LIMITS` overrides (C8, Rust only).
+    /// The defaults and `Config`'s variables, then the `YJS_TEST_LIMITS` overrides.
     pub fn from_config(config: &Config) -> Limits {
         let mut limits = Limits::defaults(config);
-        // D-126 (amends D-117.2): frames in flight are charged `weight` x, so the process cap is at most budget / (2 x weight).
+        // D-126: frames in flight are charged `weight` x, so the process cap is at most budget / (2 x weight).
         limits.process_inflight_bytes = limits.process_inflight_bytes.min(limits.memory_budget_bytes / limits.inflight_ledger_weight.max(1).saturating_mul(2));
         limits.apply_overrides(&config.yjs_test_limits);
         limits
     }
 
-    /// Apply comma-separated `field=value` pairs (C8): `field` is a `Limits` field name; `value`
+    /// Apply comma-separated `field=value` pairs: `field` is a `Limits` field name; `value`
     /// is all ASCII digits after trimming (D-022), read in milliseconds for a `Duration` and as
     /// that number for an `f64`. Unknown fields and bad values are ignored.
     pub fn apply_overrides(&mut self, spec: &str) {
         for pair in spec.split(',') {
             let Some((field, value)) = pair.split_once('=') else { continue };
             let (field, value) = (js_trim(field), js_trim(value));
-            if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+            if !value.bytes().all(|b| b.is_ascii_digit()) {
                 continue;
             }
+            // Empty and too large are errors here.
             let Ok(n) = value.parse::<u64>() else { continue };
-            let ms = Duration::from_millis(n);
-            let float = n as f64;
-            match field {
-                "max_message_bytes" => set(&mut self.max_message_bytes, usize::try_from(n)),
-                "sync_buffer_bytes" => self.sync_buffer_bytes = n,
-                "restore_window" => self.restore_window = ms,
-                "max_restores" => set(&mut self.max_restores, usize::try_from(n)),
-                "max_awareness_bytes" => set(&mut self.max_awareness_bytes, usize::try_from(n)),
-                "saved_seq_sessions" => set(&mut self.saved_seq_sessions, usize::try_from(n)),
-                "saved_seq_docs" => set(&mut self.saved_seq_docs, usize::try_from(n)),
-                "max_new_struct_clients" => set(&mut self.max_new_struct_clients, usize::try_from(n)),
-                "max_claims_per_session" => set(&mut self.max_claims_per_session, usize::try_from(n)),
-                "slow_update" => self.slow_update = ms,
-                "max_new_structs" => self.max_new_structs = n,
-                "max_new_ranges" => self.max_new_ranges = n,
-                "max_bytes_moved" => self.max_bytes_moved = n,
-                "max_covered" => self.max_covered = n,
-                "max_integration_steps" => self.max_integration_steps = n,
-                "max_merge_moves" => self.max_merge_moves = n,
-                "session_capacity_ms" => self.session_capacity_ms = float,
-                "session_refill_ms" => self.session_refill_ms = float,
-                "identity_capacity_ms" => self.identity_capacity_ms = float,
-                "identity_refill_ms" => self.identity_refill_ms = float,
-                "process_capacity_ms" => self.process_capacity_ms = float,
-                "process_refill_ms" => self.process_refill_ms = float,
-                "process_spend_window" => self.process_spend_window = ms,
-                "refusals_to_stop" => set(&mut self.refusals_to_stop, u32::try_from(n)),
-                "refusal_window" => self.refusal_window = ms,
-                "kills_to_cooldown" => set(&mut self.kills_to_cooldown, u32::try_from(n)),
-                "kill_window" => self.kill_window = ms,
-                "kill_cooldown" => self.kill_cooldown = ms,
-                "bucket_idle_drop" => self.bucket_idle_drop = ms,
-                "bytes_per_struct" => self.bytes_per_struct = n,
-                "soft_structs" => self.soft_structs = n,
-                "hard_structs" => self.hard_structs = n,
-                "memory_budget_bytes" => self.memory_budget_bytes = n,
-                "compact_quiet" => self.compact_quiet = ms,
-                "compact_interval" => self.compact_interval = ms,
-                "reset_window" => self.reset_window = ms,
-                "reset_keys" => set(&mut self.reset_keys, usize::try_from(n)),
-                "socket_inflight_bytes" => self.socket_inflight_bytes = n,
-                "doc_inflight_bytes" => self.doc_inflight_bytes = n,
-                "process_inflight_bytes" => self.process_inflight_bytes = n,
-                "awareness_burst_bytes" => self.awareness_burst_bytes = n,
-                "awareness_refill_bytes" => self.awareness_refill_bytes = n,
-                "reader_ip_burst" => self.reader_ip_burst = n,
-                "reader_ip_refill_per_s" => self.reader_ip_refill_per_s = n,
-                "reader_pool_pct" => self.reader_pool_pct = n.min(100),
-                "close_timeout" => self.close_timeout = ms,
-                "shutdown_guard_wait" => self.shutdown_guard_wait = ms,
-                "apply_workers" => set(&mut self.apply_workers, usize::try_from(n)),
-                "apply_deadline" => self.apply_deadline = ms,
-                "job_deadline" => self.job_deadline = ms,
-                "load_deadline" => self.load_deadline = ms,
-                "large_structs" => self.large_structs = n,
-                "large_frame_ms" => self.large_frame_ms = float,
-                "quarantine_for" => self.quarantine_for = ms,
-                "idle_drop" => self.idle_drop = ms,
-                "idle_drop_pressure" => self.idle_drop_pressure = ms,
-                "reader_max_message_bytes" => set(&mut self.reader_max_message_bytes, usize::try_from(n)),
-                "ws_read_buffer_bytes" => set(&mut self.ws_read_buffer_bytes, usize::try_from(n)),
-                "ws_fragment_bytes" => set(&mut self.ws_fragment_bytes, usize::try_from(n)),
-                "socket_overhead_bytes" => self.socket_overhead_bytes = n,
-                "partial_free_bytes" => self.partial_free_bytes = n,
-                "partial_budget_bytes" => self.partial_budget_bytes = n,
-                "partial_ip_bytes" => self.partial_ip_bytes = n,
-                "stall_min_bytes" => self.stall_min_bytes = n,
-                "stall_window" => self.stall_window = ms,
-                "partial_max_lifetime" => self.partial_max_lifetime = ms,
-                "partial_evict_age" => self.partial_evict_age = ms,
-                "partial_progress_floor" => self.partial_progress_floor = n,
-                "max_sockets_per_ip" => set(&mut self.max_sockets_per_ip, usize::try_from(n)),
-                "max_sockets_per_identity" => set(&mut self.max_sockets_per_identity, usize::try_from(n)),
-                "max_sockets_per_project" => set(&mut self.max_sockets_per_project, usize::try_from(n)),
-                "reader_missing_docs" => set(&mut self.reader_missing_docs, usize::try_from(n)),
-                "writer_missing_docs" => set(&mut self.writer_missing_docs, usize::try_from(n)),
-                "max_docs_per_identity" => set(&mut self.max_docs_per_identity, usize::try_from(n)),
-                "max_docs_per_shared_identity" => set(&mut self.max_docs_per_shared_identity, usize::try_from(n)),
-                "max_live_docs" => set(&mut self.max_live_docs, usize::try_from(n)),
-                "doc_overhead_bytes" => self.doc_overhead_bytes = n,
-                "doc_fair_share_div" => set(&mut self.doc_fair_share_div, usize::try_from(n)),
-                "doc_headroom_pct" => self.doc_headroom_pct = usize::try_from(n).unwrap_or(100).min(100),
-                "doc_light_user_docs" => set(&mut self.doc_light_user_docs, usize::try_from(n)),
-                "presence_coalesce_above" => set(&mut self.presence_coalesce_above, usize::try_from(n)),
-                "presence_flush_every" => self.presence_flush_every = ms,
-                "inflight_ledger_weight" => self.inflight_ledger_weight = n,
-                "history_queue_max" => set(&mut self.history_queue_max, usize::try_from(n)),
-                "history_queue_max_bytes" => set(&mut self.history_queue_max_bytes, usize::try_from(n)),
-                "history_process_max_bytes" => set(&mut self.history_process_max_bytes, usize::try_from(n)),
-                "binary_frame_factor" => self.binary_frame_factor = n,
-                "small_frame_bytes" => self.small_frame_bytes = n,
-                "small_lane_div" => self.small_lane_div = n,
-                "fair_mailbox" => self.fair_mailbox = n,
-                "fair_slots" => self.fair_slots = n,
-                "shed_lag_ms" => self.shed_lag_ms = float,
-                "shed_lag_hold" => self.shed_lag_hold = ms,
-                "lag_probe_every" => self.lag_probe_every = ms,
-                _ => {}
-            }
+            let percent = field.ends_with("_pct");
+            self.set(field, if percent { n.min(100) } else { n });
         }
-    }
-
-    fn defaults(config: &Config) -> Limits {
-        let cores = config.process_budget_cores() as f64;
-        Limits {
-            max_message_bytes: 8 * 1024 * 1024,
-            sync_buffer_bytes: config.yjs_sync_buffer_bytes,
-            restore_window: config.yjs_restore_window,
-            max_restores: 5,
-            max_awareness_bytes: 64 * 1024,
-            saved_seq_sessions: 100,
-            saved_seq_docs: 10_000,
-
-            max_new_struct_clients: 4,
-            max_claims_per_session: 8,
-            slow_update: Duration::from_secs(1),
-
-            max_new_structs: 150_000,
-            max_new_ranges: 250_000,
-            // EST-1 (chunked block list): 125 ms / 25.2 ps per byte (inFrameDeleteSplits 50k),
-            // floored to 2 digits; ≥ 2 × honest 7.9e8 (replace-all 10,000).
-            max_bytes_moved: 4_900_000_000,
-            // EST-1: 125 ms / 72.5 ns per covered block (wideDelete), floored to 2 digits.
-            max_covered: 1_700_000,
-            // C2: 125 ms / 116 ns per step (rightNullEarlyOrigin), floored to 2 digits.
-            max_integration_steps: 1_000_000,
-            // EST-1: 125 ms / 0.682 ns per move (select-all delete 100k), floored to 2 digits;
-            // ≥ 2 × honest 7.3e6 (replace-all 9,000 on 30k edits).
-            max_merge_moves: 180_000_000,
-
-            session_capacity_ms: 2_000.0,
-            session_refill_ms: 200.0,
-            identity_capacity_ms: 6_000.0,
-            identity_refill_ms: 600.0,
-            // D-070: per core, times the cores: D-093.3's 2,000 ms capacity, Phase C's 700 ms/s refill.
-            process_capacity_ms: PROCESS_CAPACITY_PER_CORE_MS * cores,
-            process_refill_ms: PROCESS_REFILL_PER_CORE_MS * cores,
-            process_spend_window: Duration::from_secs(10),
-            refusals_to_stop: 3,
-            refusal_window: Duration::from_secs(5 * 60),
-            kills_to_cooldown: 2,
-            kill_window: Duration::from_secs(5 * 60),
-            kill_cooldown: Duration::from_secs(5 * 60),
-            bucket_idle_drop: Duration::from_secs(10 * 60),
-
-            // C5: yrs heap per struct minus text, worst of 200k, 500k and 1M structs (EST-1:
-            // 190.5 B with the chunked block list, rounded up).
-            bytes_per_struct: 191,
-            // C4: 3 × and 5 × V2_MAX = 200,221 structs (C3: the largest whole-state frame
-            // within 8 MiB of JSON).
-            soft_structs: 600_663,
-            hard_structs: 1_001_105,
-            memory_budget_bytes: config.yjs_memory_budget_mb.saturating_mul(1024 * 1024),
-            compact_quiet: Duration::from_secs(5),
-            compact_interval: Duration::from_secs(10 * 60),
-
-            reset_window: Duration::from_secs(10),
-            reset_keys: 10_000,
-
-            socket_inflight_bytes: config.yjs_socket_inflight_bytes,
-            doc_inflight_bytes: config.yjs_doc_inflight_bytes,
-            process_inflight_bytes: config.yjs_process_inflight_bytes,
-            awareness_burst_bytes: config.yjs_awareness_burst_bytes,
-            awareness_refill_bytes: config.yjs_awareness_refill_bytes,
-            reader_ip_burst: config.yjs_reader_ip_burst,
-            reader_ip_refill_per_s: config.yjs_reader_ip_refill_per_s,
-            reader_pool_pct: config.yjs_reader_pool_pct,
-            close_timeout: Duration::from_secs(30),
-            shutdown_guard_wait: Duration::from_secs(1),
-
-            apply_workers: config.apply_workers(),
-            // D-082.1: 600 ms by default (`YJS_APPLY_DEADLINE_MS`): C7 needs 4 × the largest honest
-            // apply at 4 × slowdown (142 ms) = 569 ms; was 2,000 ms (D-068.1), Phase C's 250 ms before.
-            apply_deadline: config.yjs_apply_deadline,
-            job_deadline: Duration::from_secs(2),
-            load_deadline: Duration::from_secs(30),
-            large_structs: 500_000,
-            large_frame_ms: config.yjs_large_frame_ms as f64,
-            quarantine_for: Duration::from_secs(10 * 60),
-            idle_drop: Duration::from_secs(10 * 60),
-            idle_drop_pressure: Duration::from_secs(30),
-
-
-            reader_max_message_bytes: config.yjs_reader_max_message_bytes,
-            ws_read_buffer_bytes: config.yjs_ws_read_buffer_bytes,
-            ws_fragment_bytes: config.yjs_ws_fragment_bytes,
-            socket_overhead_bytes: config.yjs_socket_overhead_bytes,
-            partial_free_bytes: config.yjs_partial_free_bytes,
-            partial_budget_bytes: config.yjs_partial_budget_bytes,
-            partial_ip_bytes: config.yjs_partial_ip_bytes,
-            stall_min_bytes: config.yjs_stall_min_bytes,
-            stall_window: config.yjs_stall_ms,
-            partial_max_lifetime: config.yjs_partial_max_ms,
-            partial_evict_age: config.yjs_partial_evict_age_ms,
-            partial_progress_floor: config.yjs_partial_progress_floor_bytes_per_s,
-            max_sockets_per_ip: config.yjs_max_sockets_per_ip,
-            max_sockets_per_identity: config.yjs_max_sockets_per_identity,
-            max_sockets_per_project: config.yjs_max_sockets_per_project,
-            reader_missing_docs: config.yjs_reader_missing_docs,
-            writer_missing_docs: config.yjs_writer_missing_docs,
-            max_docs_per_identity: config.yjs_max_docs_per_identity,
-            max_docs_per_shared_identity: config.yjs_max_docs_per_shared_identity,
-            max_live_docs: config.yjs_max_live_docs,
-            doc_overhead_bytes: config.yjs_doc_overhead_bytes,
-            doc_fair_share_div: config.yjs_doc_fair_share_div,
-            doc_headroom_pct: usize::try_from(config.yjs_doc_headroom_pct).unwrap_or(100),
-            doc_light_user_docs: config.yjs_doc_light_user_docs,
-            presence_coalesce_above: config.yjs_presence_coalesce_above,
-            presence_flush_every: config.yjs_presence_flush_ms,
-            inflight_ledger_weight: config.yjs_inflight_ledger_weight,
-            history_queue_max: config.yjs_history_queue_max,
-            history_queue_max_bytes: config.yjs_history_queue_max_bytes,
-            history_process_max_bytes: config.yjs_history_process_max_bytes,
-            binary_frame_factor: config.yjs_binary_frame_factor,
-            small_frame_bytes: 65_536,
-            small_lane_div: 8,
-            fair_mailbox: 1,
-            fair_slots: 1,
-            shed_lag_ms: config.yjs_shed_lag_ms as f64,
-            shed_lag_hold: Duration::from_millis(2_000),
-            lag_probe_every: Duration::from_millis(20),
-
-            v2_charge: config.yjs_v2_charge,
-        }
-    }
-}
-
-/// Store a converted override; a value that does not fit the field's type is ignored.
-fn set<T, E>(slot: &mut T, v: Result<T, E>) {
-    if let Ok(v) = v {
-        *slot = v;
     }
 }
 
