@@ -3,8 +3,7 @@ import { Link, useNavigate } from "react-router";
 import { useAuthStore } from "@/stores/authStore";
 import { anyUnsavedChanges } from "@/lib/collaboration/yjs-setup";
 import { useDisclosure } from "@/hooks/useDisclosure";
-import { PaletteSwitch } from "@/components/ui/PaletteSwitch";
-import { ThemeSwitch } from "@/components/ui/ThemeSwitch";
+import { PaletteSwitch, ThemeSwitch } from "@/components/ui/ThemeSwitch";
 import { Wordmark } from "@/components/ui/Wordmark";
 import { cx } from "@/components/ui/cx";
 

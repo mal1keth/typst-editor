@@ -2,8 +2,7 @@ import { useState } from "react";
 import { api, type User } from "../../lib/api";
 import { useAuthStore } from "../../stores/authStore";
 import { buttonClasses } from "../ui/Button";
-import { PaletteSwitch } from "../ui/PaletteSwitch";
-import { ThemeSwitch } from "../ui/ThemeSwitch";
+import { PaletteSwitch, ThemeSwitch } from "../ui/ThemeSwitch";
 
 interface Props {
   user: User;
