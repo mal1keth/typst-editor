@@ -1,11 +1,11 @@
 import type { KeyBinding } from "@codemirror/view";
 import type { EditorView } from "@codemirror/view";
-import { applyFormatDetailed, toggleCommentIsolated } from "./formatRun";
+import { applyFormat, toggleCommentIsolated } from "./formatRun";
 import { bold, italic, underline, setHeading, type FormatFn } from "./formatCommands";
 
 function run(fn: FormatFn) {
   return (view: EditorView): boolean => {
-    const r = applyFormatDetailed(view, fn);
+    const r = applyFormat(view, fn);
     if (r.status === "refused") {
       view.dom.dispatchEvent(new CustomEvent("tp-format-refused", { bubbles: true, detail: { reason: r.reason } }));
     }

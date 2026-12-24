@@ -22,7 +22,7 @@ import {
   type TypstColour,
 } from "./formatCommands";
 import { refusalMessage } from "./refusalMessage";
-import { applyFormatDetailed, toggleCommentIsolated } from "./formatRun";
+import { applyFormat, toggleCommentIsolated } from "./formatRun";
 import { cx } from "@/components/ui/cx";
 
 const IS_MAC = typeof navigator !== "undefined" && navigator.platform.includes("Mac");
@@ -277,7 +277,7 @@ export function FormatBar({ getView }: { getView: () => EditorView | null }) {
   const runFormat = useCallback(
     (fn: FormatFn) =>
       withView((v) => {
-        const r = applyFormatDetailed(v, fn);
+        const r = applyFormat(v, fn);
         if (r.status === "refused") showRefusal(r.reason);
       }),
     [withView, showRefusal],

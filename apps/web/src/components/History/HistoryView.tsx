@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback, useRef } from "react";
+import { useEffect, useState } from "react";
 import { Panel, PanelGroup, PanelResizeHandle } from "react-resizable-panels";
 import { api, type HistoryGroup, type HistoryGroupDetail } from "@/lib/api";
 import { HistoryTimeline } from "./HistoryTimeline";
@@ -7,98 +7,57 @@ import { HistoryDiffView } from "./HistoryDiffView";
 interface Props {
   projectId: string;
   selectedFile: string | null;
-  fileFilter?: string | null;
-  onClearFileFilter?: () => void;
+  fileFilter: string | null;
+  onClearFileFilter: () => void;
   onClose: () => void;
 }
 
-export function HistoryView({ projectId, selectedFile, fileFilter: externalFileFilter, onClearFileFilter: externalClearFilter, onClose }: Props) {
+/** One file's history entries, each as a group of its own for the timeline. */
+async function loadFileGroups(projectId: string, path: string): Promise<HistoryGroup[]> {
+  const entries = await api.history.forFile(projectId, path);
+  return entries.map((e) => ({
+    groupId: e.groupId,
+    userId: e.userId,
+    displayName: e.displayName,
+    avatarUrl: e.avatarUrl,
+    source: e.source as HistoryGroup["source"],
+    summary: null,
+    changedFiles: [{ path, diffType: e.diffType }],
+    createdAt: e.createdAt,
+    lastEditAt: e.createdAt,
+  }));
+}
+
+export function HistoryView({ projectId, selectedFile, fileFilter, onClearFileFilter, onClose }: Props) {
   const [groups, setGroups] = useState<HistoryGroup[]>([]);
   const [loading, setLoading] = useState(true);
   const [selectedGroupId, setSelectedGroupId] = useState<string | null>(null);
   const [groupDetail, setGroupDetail] = useState<HistoryGroupDetail | null>(null);
 
-  // The diff to display: match selectedFile against group detail entries
   const selectedDiff = groupDetail?.entries.find((e) => e.filePath === selectedFile) ?? null;
 
-  // Load all history (no filter)
-  const loadAllHistory = useCallback(() => {
+  useEffect(() => {
     setLoading(true);
-    api.history
-      .list(projectId)
+    const load = fileFilter ? loadFileGroups(projectId, fileFilter) : api.history.list(projectId);
+    load
       .then((data) => {
         setGroups(data);
         if (data.length > 0) setSelectedGroupId(data[0].groupId);
       })
-      .catch((err) => console.error("Failed to load history:", err))
+      .catch((err) => console.error(`Failed to load ${fileFilter ? "file history" : "history"}:`, err))
       .finally(() => setLoading(false));
-  }, [projectId]);
+  }, [projectId, fileFilter]);
 
-  // Load per-file history
-  const loadFileHistory = useCallback((filePath: string) => {
-    setLoading(true);
-    api.history
-      .forFile(projectId, filePath)
-      .then((entries) => {
-        const fileGroups: HistoryGroup[] = entries.map((e) => ({
-          groupId: e.groupId,
-          userId: e.userId,
-          displayName: e.displayName,
-          avatarUrl: e.avatarUrl,
-          source: e.source as HistoryGroup["source"],
-          summary: null,
-          changedFiles: [{ path: filePath, diffType: e.diffType }],
-          createdAt: e.createdAt,
-          lastEditAt: e.createdAt,
-        }));
-        setGroups(fileGroups);
-        if (fileGroups.length > 0) {
-          setSelectedGroupId(fileGroups[0].groupId);
-        }
-      })
-      .catch((err) => console.error("Failed to load file history:", err))
-      .finally(() => setLoading(false));
-  }, [projectId]);
-
-  // React to external file filter changes
-  const prevFilterRef = useRef<string | null | undefined>(undefined);
   useEffect(() => {
-    if (prevFilterRef.current === externalFileFilter) return;
-    prevFilterRef.current = externalFileFilter;
-
-    if (externalFileFilter) {
-      loadFileHistory(externalFileFilter);
-    } else {
-      loadAllHistory();
-    }
-  }, [externalFileFilter, loadAllHistory, loadFileHistory]);
-
-  // Load group detail when selection changes
-  useEffect(() => {
-    if (!selectedGroupId) {
-      setGroupDetail(null);
-      return;
-    }
+    if (!selectedGroupId) return;
     api.history
       .group(projectId, selectedGroupId)
-      .then((data) => {
-        setGroupDetail(data);
-      })
+      .then(setGroupDetail)
       .catch((err) => console.error("Failed to load group detail:", err));
   }, [projectId, selectedGroupId]);
 
-  const handleClearFileFilter = useCallback(() => {
-    externalClearFilter?.();
-    loadAllHistory();
-  }, [loadAllHistory, externalClearFilter]);
-
-  const handleSelectGroup = useCallback((groupId: string) => {
-    setSelectedGroupId(groupId);
-  }, []);
-
   return (
     <div className="flex h-full flex-col bg-ground">
-      {/* Header */}
       <div className="flex items-center justify-between border-b border-hairline bg-surface px-4 py-2">
         <div className="flex items-center gap-3">
           <button
@@ -112,9 +71,7 @@ export function HistoryView({ projectId, selectedFile, fileFilter: externalFileF
         </div>
       </div>
 
-      {/* Two-panel layout: Diff viewer + Timeline */}
       <PanelGroup direction="horizontal" className="flex-1 overflow-hidden" autoSaveId="history-layout">
-        {/* Left: Diff viewer */}
         <Panel id="history-diff" order={1} defaultSize={65} minSize={30}>
           <HistoryDiffView
             filePath={selectedFile}
@@ -123,16 +80,14 @@ export function HistoryView({ projectId, selectedFile, fileFilter: externalFileF
           />
         </Panel>
         <PanelResizeHandle className="w-1 bg-hairline transition-colors hover:bg-control" />
-
-        {/* Right: Timeline */}
         <Panel id="history-timeline" order={2} defaultSize={35} minSize={20} maxSize={50}>
           <HistoryTimeline
             groups={groups}
             selectedGroupId={selectedGroupId}
-            onSelectGroup={handleSelectGroup}
+            onSelectGroup={setSelectedGroupId}
             loading={loading}
-            fileFilter={externalFileFilter ?? null}
-            onClearFileFilter={externalFileFilter ? handleClearFileFilter : undefined}
+            fileFilter={fileFilter}
+            onClearFileFilter={onClearFileFilter}
           />
         </Panel>
       </PanelGroup>
