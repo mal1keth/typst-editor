@@ -490,6 +490,7 @@ async fn put_file(
     // D-432: absent, null or any non-string content is a 400 (Node throws, 500).
     let not_text = || bad("Content must be a string");
     let content = match content {
+        // Refused after the guest caps, whose 413 comes first.
         None | Some(Value::Null) => None,
         Some(Value::String(text)) => Some(apply_eol(text, eol).into_owned()),
         Some(_) => return Err(not_text()),
