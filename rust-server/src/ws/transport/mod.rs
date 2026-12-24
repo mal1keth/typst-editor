@@ -185,7 +185,8 @@ fn switching(sec_websocket_key: Option<&HeaderValue>) -> Response {
 }
 
 /// `GET /ws/yjs/{project_id}/{*rest}`: axum's handshake checks, then `prepare` and the
-/// socket caps, then 101; the socket's limits follow its permission. The client IP is `client_ip` over ConnectInfo (D-022).
+/// socket caps, then 101; the socket's limits follow its permission. The client IP is `client_ip`
+/// over ConnectInfo (D-022).
 pub(crate) async fn upgrade(State(state): State<AppState>, OriginalUri(uri): OriginalUri, req: Request) -> Response {
     let (mut parts, _body) = req.into_parts();
     let (key, on_upgrade) = match handshake(&mut parts) {

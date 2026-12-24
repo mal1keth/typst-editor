@@ -33,7 +33,7 @@ use crate::ws::ceilings::{MemoryLedger, WaitingBytes};
 /// Asked by `CountingIo` before each read of the socket.
 pub(crate) trait ReadGate: Send + Sync {
     /// `Ready(Ok)`: read now. `Pending`: pause reading (TCP backpressure) until the gate wakes
-    /// the reader through `counters.wake_read()`. `Ready(Err)`: drop the connection.
+    /// `cx`'s task. `Ready(Err)`: drop the connection.
     fn poll_read(&self, cx: &mut Context<'_>, counters: &IoCounters) -> Poll<io::Result<()>>;
 
     /// A whole data message was delivered (`IoCounters::mark_delivered`): release what it drew.
@@ -527,19 +527,22 @@ impl SocketGate {
     }
 
     /// Diagnostics: the pool's numbers at debug, each time the sockets' Σ partial bytes passes its
-    /// highest logged value by a MiB.
-    fn log_peak(&self, pool: &Pool) {
+    /// highest logged value by a MiB. The ledger's total is taken outside the pool's lock.
+    fn log_peak(&self, pool: MutexGuard<'_, Pool>) {
         let peak = self.inner.peak_logged.load(Ordering::Relaxed);
         if pool.seen < peak.saturating_add(1 << 20) {
             return;
         }
         self.inner.peak_logged.store(pool.seen, Ordering::Relaxed);
+        let (partial, drawn, evictions) = (pool.seen, pool.process, pool.evictions);
+        let holding = pool.holders.values().filter(|h| h.seen > 0).count();
+        drop(pool);
         tracing::debug!(
-            partial_bytes = pool.seen,
-            drawn_bytes = pool.process,
+            partial_bytes = partial,
+            drawn_bytes = drawn,
             ledger_bytes = self.inner.ledger.get().map_or(0, |l| l.total()),
-            holding = pool.holders.values().filter(|h| h.seen > 0).count(),
-            evictions = pool.evictions,
+            holding,
+            evictions,
             "partial peak"
         );
     }
@@ -654,7 +657,7 @@ impl ReadGate for SocketGate {
             h.note_progress(now, PARTIAL_PROGRESS_WINDOW);
             let started = if partial == 0 { None } else { Some(*h.started.get_or_insert(now)) };
             pool.seen = pool.seen.saturating_sub(before).saturating_add(partial);
-            self.log_peak(&pool);
+            self.log_peak(pool);
             started
         };
         let Some(started) = started else {
