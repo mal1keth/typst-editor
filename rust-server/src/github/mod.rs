@@ -73,8 +73,10 @@ pub fn tree_entries(tree: &Value) -> impl Iterator<Item = &Value> {
     tree.get("tree").and_then(|t| t.as_array()).into_iter().flatten()
 }
 
-/// Blob paths with their shas from a git tree answer.
-pub fn tree_blobs(tree: &Value) -> Vec<(String, String)> {
+/// A file of a git tree: its path and its blob sha.
+pub type Blob = (String, String);
+
+pub fn tree_blobs(tree: &Value) -> Vec<Blob> {
     let text = |it, key| str_of(it, key).filter(|s| !s.is_empty()).map(String::from);
     tree_entries(tree)
         .filter(|it| str_of(it, "type") == Some("blob"))

@@ -10,7 +10,7 @@ use sha1::{Digest, Sha1};
 
 use super::push_line_endings::is_text_path;
 use super::staging::{apply_files, apply_full, download, parent_paths, Staging};
-use super::{str_of, tree_blobs, tree_entries, GithubClient};
+use super::{str_of, tree_blobs, tree_entries, Blob, GithubClient};
 use crate::db::models::FileEntry;
 use crate::error::AppError;
 use crate::history::{DiffType, FileChange};
@@ -28,10 +28,10 @@ pub fn git_blob_sha(bytes: &[u8]) -> String {
     crate::security::hex(&h.finalize())
 }
 
-/// The blobs (path, sha) and the folder paths of a git tree response.
+/// The files and the folder paths of a git tree response.
 ///
 /// A `"truncated": true` answer is refused (D-415.4): acting on a partial list would delete files.
-fn tree_items(tree: &Value) -> Result<(Vec<(String, String)>, Vec<String>), AppError> {
+fn tree_items(tree: &Value) -> Result<(Vec<Blob>, Vec<String>), AppError> {
     if tree.get("truncated").and_then(|t| t.as_bool()) == Some(true) {
         return Err(AppError::json(
             StatusCode::BAD_GATEWAY,

@@ -12,7 +12,7 @@ use base64::engine::{general_purpose::GeneralPurpose, DecodePaddingMode, General
 use base64::Engine;
 use futures_util::stream::StreamExt;
 
-use super::GithubClient;
+use super::{Blob, GithubClient};
 use crate::error::AppError;
 use crate::security::paths::{assert_safe_relative_path, resolve_project_path};
 use crate::storage::Storage;
@@ -54,7 +54,7 @@ pub fn decode_blob_content(content: &str) -> Result<Vec<u8>, AppError> {
     engine.decode(cleaned.as_bytes()).map_err(AppError::internal)
 }
 
-/// Downloads `blobs` (path, sha), five at a time, into `staging`; path -> byte length.
+/// Downloads `blobs`, five at a time, into `staging`; path -> byte length.
 ///
 /// Drains every future instead of short-circuiting on the first error: dropping an in-flight
 /// future does not cancel its `spawn_blocking` write, which would then create files inside the
@@ -64,7 +64,7 @@ pub async fn download(
     gh: &GithubClient,
     owner: &str,
     repo: &str,
-    blobs: &[(String, String)],
+    blobs: &[Blob],
     staging: &Staging,
 ) -> Result<HashMap<String, u64>, AppError> {
     let failed = Arc::new(AtomicBool::new(false));
