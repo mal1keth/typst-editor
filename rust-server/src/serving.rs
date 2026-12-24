@@ -112,11 +112,6 @@ fn is_assets(path: &str) -> bool {
     path == "/assets" || path.starts_with("/assets/")
 }
 
-fn html(body: String) -> Response {
-    (StatusCode::OK, [(header::CONTENT_TYPE, HeaderValue::from_static("text/html; charset=UTF-8"))], body)
-        .into_response()
-}
-
 /// JS decodeURI with @hono/node-server's tryDecodeURI fallback: escapes of reserved characters
 /// and of invalid UTF-8 stay as written.
 fn try_decode_uri(s: &str) -> String {
@@ -185,12 +180,12 @@ fn parse_int(s: &str) -> Option<u64> {
     Some(t[..end].parse().unwrap_or(u64::MAX))
 }
 
-fn accept_encodings(headers: &HeaderMap) -> Vec<String> {
+fn accept_encodings(headers: &HeaderMap) -> Vec<&str> {
     headers
         .get_all(header::ACCEPT_ENCODING)
         .iter()
         .filter_map(|v| v.to_str().ok())
-        .flat_map(|v| v.split(',').map(|t| t.trim().to_string()).collect::<Vec<_>>())
+        .flat_map(|v| v.split(',').map(str::trim))
         .collect()
 }
 
@@ -238,7 +233,7 @@ impl Serving {
         if mime.as_deref().is_none_or(|m| COMPRESSIBLE.is_match(m)) {
             let accepted = accept_encodings(req_headers);
             for (token, ext) in [("br", ".br"), ("zstd", ".zst"), ("gzip", ".gz")] {
-                if !accepted.iter().any(|a| a == token) {
+                if !accepted.contains(&token) {
                     continue;
                 }
                 let sibling = PathBuf::from(format!("{path_str}{ext}"));
@@ -267,29 +262,21 @@ impl Serving {
             let body = if is_head { Body::empty() } else { stream_body(file, size) };
             builder.status(StatusCode::OK).header(header::CONTENT_LENGTH, size).body(body)
         } else {
-            let (start, end) = match parse_range(range, size) {
-                Some(r) => r,
-                None => {
-                    return Response::builder()
-                        .status(StatusCode::RANGE_NOT_SATISFIABLE)
-                        .header(header::CONTENT_RANGE, format!("bytes */{size}"))
-                        .body(Body::empty())
-                        .ok();
-                }
+            let Some((start, end)) = parse_range(range, size) else {
+                return Response::builder()
+                    .status(StatusCode::RANGE_NOT_SATISFIABLE)
+                    .header(header::CONTENT_RANGE, format!("bytes */{size}"))
+                    .body(Body::empty())
+                    .ok();
             };
             let len = end - start + 1;
-            let body = if is_head {
-                Body::empty()
-            } else {
-                file.seek(SeekFrom::Start(start)).await.ok()?;
-                stream_body(file, len)
-            };
+            file.seek(SeekFrom::Start(start)).await.ok()?;
             builder
                 .status(StatusCode::PARTIAL_CONTENT)
                 .header(header::ACCEPT_RANGES, "bytes")
                 .header(header::CONTENT_RANGE, format!("bytes {start}-{end}/{size}"))
                 .header(header::CONTENT_LENGTH, len)
-                .body(body)
+                .body(stream_body(file, len))
         };
         let mut res = res.ok()?;
         if INDEX_PATH.is_match(&path.to_string_lossy()) {
@@ -373,9 +360,8 @@ async fn page_meta(s: Serving, req: Request) -> Response {
     match s.index_html().await {
         Some(index) => {
             // index.html must be revalidated on every visit: it names the hashed assets.
-            let mut res = html(inject_meta(index, &meta));
-            res.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
-            res
+            let headers = [(header::CONTENT_TYPE, "text/html; charset=UTF-8"), (header::CACHE_CONTROL, "no-cache")];
+            (headers, inject_meta(index, &meta)).into_response()
         }
         None => s.static_files(req).await,
     }

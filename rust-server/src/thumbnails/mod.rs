@@ -90,13 +90,10 @@ impl Thumbnails {
             .inner
             .db
             .call(|conn| {
-                let mut stmt = conn.prepare(
-                    "SELECT id, template_slug FROM projects WHERE is_template = 1 AND template_slug IS NOT NULL",
-                )?;
-                let rows = stmt
+                Ok(conn
+                    .prepare("SELECT id, template_slug FROM projects WHERE is_template = 1 AND template_slug IS NOT NULL")?
                     .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
-                    .collect::<rusqlite::Result<Vec<_>>>()?;
-                Ok(rows)
+                    .collect::<rusqlite::Result<Vec<_>>>()?)
             })
             .await;
         let rows = match rows {
