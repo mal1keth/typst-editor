@@ -32,11 +32,6 @@ export class JumpMarker {
   private hideTimer: ReturnType<typeof setTimeout> | null = null;
   private removeTimer: ReturnType<typeof setTimeout> | null = null;
 
-  /** The page index the live marker belongs to, or null. */
-  get page(): number | null {
-    return this.el ? (this.point?.page ?? null) : null;
-  }
-
   /** Show the marker at a point in `host` (the page's div). */
   show(point: { page: number; x: number; y: number }, host: HTMLElement): void {
     this.clearTimers();
