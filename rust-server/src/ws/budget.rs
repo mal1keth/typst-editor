@@ -1,27 +1,22 @@
-//! CPU-time token buckets per session, identity and process (plan §3.3). Implemented by WS-10.
+//! CPU-time token buckets per session, identity and process. The clock is injected
+//! (`Budgets::with_clock`, milliseconds since an arbitrary origin), so unit tests are
+//! deterministic. The numbers come from `Limits`.
 //!
-//! A translation of Phase C's `apps/server/src/ws/apply-budget.ts` (perf/phase-c @ 5508129), function by
-//! function. The clock is injected (`Budgets::with_clock`, milliseconds since an arbitrary origin) in place of
-//! the TS functions' `now` parameters, so unit tests are deterministic. The default numbers come from
-//! `Limits` (copied from AB:34-47, see limits.rs).
-//!
-//! D-086 (replaces D-077): identities are per link (authorize.rs). A write link's identity
+//! D-086: identities are per link (authorize.rs). A write link's identity
 //! `links:<minter>:<linkId>` has a parent `links:<minter>` ([parent]) that is charged everything its
 //! links are, with [MINTER_FACTOR] × the identity capacity and refill, and records their kills with a
 //! threshold of [MINTER_KILLS_FACTOR] × `kills_to_cooldown`; its debt or cooldown refuses all the
-//! minter's links. Spend records (N9, D-083.5) coalesce into [SPEND_SLOT_MS] slots per identity.
+//! minter's links.
 //!
-//! D-097: at most `kills_to_cooldown` kills per link count toward its parent (X2), and spend is
+//! D-097: at most `kills_to_cooldown` kills per link count toward its parent, and spend is
 //! recorded and compared per [shed_key] (the parent for a write link), so the process bucket sheds
-//! a minter whose spend is spread over many links (X5). D-094 (X3, amended for NAT): `read:`
-//! identities never touch the process bucket or the spend records; their cost goes to a reader
-//! pool of `reader_pool_pct` % of the process bucket's capacity and refill, read from the live
-//! `Limits`. New reader connects ([Budgets::admit_reader_connect]) spend a per-client-IP bucket and
-//! are refused while the pool is empty; never because the writers' process bucket is in debt (D-118
-//! G5, amending D-115.2). `read:link:<id>` has no cooldown and no debt gate: readers are never
-//! locked out as a link class.
+//! a minter whose spend is spread over many links. D-094: `read:` identities never touch the
+//! process bucket or the spend records; their cost goes to a reader pool of `reader_pool_pct` % of
+//! the process bucket's capacity and refill. New reader connects ([Budgets::admit_reader_connect])
+//! spend a per-client-IP bucket and are refused while the pool is empty. `read:link:<id>` has no
+//! cooldown and no debt gate: readers are never locked out as a link class.
 //!
-//! D-106 (F3): the heaviest spender is kept in an exact incremental index (totals in integer µs per
+//! D-106: the heaviest spender is kept in an exact incremental index (totals in integer µs per
 //! [shed_key], ordered in a `BTreeSet`, slots expired from one time-ordered deque), so an admit under
 //! process debt costs O(log n) per expired slot instead of a scan of every identity.
 
@@ -62,7 +57,7 @@ pub struct FrameParts {
 
 impl FrameParts {
     /// The frame's whole time, its wait for an apply slot included: what the process-wide budget is
-    /// charged (AB:42-43; D-093.1).
+    /// charged (D-093.1).
     pub fn full_ms(&self) -> f64 {
         self.own_ms() + self.wait_ms
     }
@@ -72,10 +67,9 @@ impl FrameParts {
         self.parse_ms + self.scan_ms + self.rest_ms
     }
 
-    /// What the session and identity budgets are charged (D-068.3): under `Reduced`, the parse and
-    /// scan every honest whole-state frame pays are left out, unless the frame had nothing new;
-    /// under `Full`, its own time. Never the wait (D-093.1). The identity's spend record, which picks
-    /// whom the process bucket sheds, counts the same: its own apply time (D-093.3).
+    /// What the session and identity budgets and the identity's spend record are charged (D-068.3,
+    /// D-093.3): under `Reduced`, the parse and scan every honest whole-state frame pays are left
+    /// out, unless the frame had nothing new; under `Full`, its own time. Never the wait (D-093.1).
     pub fn session_ms(&self, mode: V2Charge) -> f64 {
         match mode {
             V2Charge::Reduced if !self.nothing_new => self.rest_ms,
@@ -84,7 +78,7 @@ impl FrameParts {
     }
 }
 
-/// The numbers of AB:15-32 (`BudgetConfig`).
+/// `Limits`' budget numbers as f64, times in ms; refills are per second.
 #[derive(Debug, Clone, Copy)]
 struct Params {
     session_capacity: f64,
@@ -103,14 +97,14 @@ struct Params {
     /// D-078: the awareness relay's byte bucket per identity.
     awareness_burst: f64,
     awareness_refill: f64,
-    /// D-094: reader connects per client IP in a burst, and refilled per second.
+    /// D-094: reader connects per client IP.
     reader_ip_burst: f64,
     reader_ip_refill: f64,
     /// D-094: the reader pool's share (0..=1) of the process bucket's capacity and refill.
     reader_pool_share: f64,
-    /// D-220: median event-loop lateness (ms) that counts as lag; 0 is off.
+    /// D-220: median event-loop lateness that counts as lag; 0 is off.
     shed_lag_ms: f64,
-    /// D-220: how long (ms) lag must hold before shedding starts.
+    /// D-220: how long lag must hold before shedding starts.
     shed_lag_hold_ms: f64,
 }
 
@@ -140,53 +134,96 @@ impl Params {
             shed_lag_hold_ms: ms(l.shed_lag_hold),
         }
     }
-}
 
-impl Default for Params {
-    /// AB:34-47 (DEFAULT_CONFIG), with K2's `kills_to_cooldown` 2 (AB:189).
-    fn default() -> Params {
-        Params {
-            session_capacity: 2_000.0,    // AB:35
-            session_refill: 200.0,        // AB:36
-            identity_capacity: 6_000.0,   // AB:37
-            identity_refill: 600.0,       // AB:38
-            strike_limit: 3,              // AB:39
-            strike_window: 5.0 * 60_000.0, // AB:40
-            idle: 10.0 * 60_000.0,        // AB:41
-            process_capacity: 10_000.0,   // AB:42
-            process_refill: 700.0,        // AB:43
-            spend_window: 10_000.0,       // AB:44
-            kill_window: 5.0 * 60_000.0,  // AB:45
-            kills_to_cooldown: 2,         // AB:189
-            cooldown: 5.0 * 60_000.0,     // AB:46
-            awareness_burst: 8_388_608.0, // D-078
-            awareness_refill: 65_536.0,   // D-078
-            reader_ip_burst: 120.0,       // D-094 (amended)
-            reader_ip_refill: 3.0,        // D-094 (amended)
-            reader_pool_share: 0.25,      // D-094
-            shed_lag_ms: 0.0,             // D-220 (off)
-            shed_lag_hold_ms: 2_000.0,    // D-220
+    fn session(&self) -> Rate {
+        Rate { capacity: self.session_capacity, refill: self.session_refill }
+    }
+
+    fn identity(&self) -> Rate {
+        Rate { capacity: self.identity_capacity, refill: self.identity_refill }
+    }
+
+    /// D-086.2: a minter's parent bucket.
+    fn minter(&self) -> Rate {
+        Rate { capacity: self.identity_capacity * MINTER_FACTOR, refill: self.identity_refill * MINTER_FACTOR }
+    }
+
+    fn process(&self) -> Rate {
+        Rate { capacity: self.process_capacity, refill: self.process_refill }
+    }
+
+    /// D-094: the readers' pool.
+    fn reader_pool(&self) -> Rate {
+        Rate {
+            capacity: self.process_capacity * self.reader_pool_share,
+            refill: self.process_refill * self.reader_pool_share,
         }
     }
 }
 
-/// AB:50-55.
+/// A bucket's capacity and its refill per second.
+#[derive(Debug, Clone, Copy)]
+struct Rate {
+    capacity: f64,
+    refill: f64,
+}
+
 #[derive(Debug)]
 struct Bucket {
     level: f64,
+    /// When `level` was last brought up to date.
     at: f64,
     /// When this bucket last closed a socket (sessions only).
     strikes: Vec<f64>,
 }
 
-/// AB:60: the process-wide bucket; `at` None is TS's `at === 0` (untouched).
-#[derive(Debug)]
-struct ProcessBucket {
-    level: f64,
-    at: Option<f64>,
+impl Bucket {
+    fn full(rate: Rate, now: f64) -> Bucket {
+        Bucket { level: rate.capacity, at: now, strikes: Vec::new() }
+    }
+
+    /// The level after refilling.
+    fn level_at(&self, rate: Rate, now: f64) -> f64 {
+        rate.capacity.min(self.level + (now - self.at) * rate.refill / 1000.0)
+    }
+
+    /// Refills, then takes `cost`, below zero if need be.
+    fn spend(&mut self, rate: Rate, cost: f64, now: f64) {
+        self.level = self.level_at(rate, now) - cost;
+        self.at = now;
+    }
 }
 
-const SWEEP_EVERY_MS: f64 = 60_000.0; // AB:68
+type Buckets = HashMap<String, Bucket>;
+
+fn bucket<'a>(map: &'a mut Buckets, key: &str, rate: Rate, now: f64) -> &'a mut Bucket {
+    map.entry(key.to_string()).or_insert_with(|| Bucket::full(rate, now))
+}
+
+/// Spends `cost` from `key`'s bucket; true when that took it below zero.
+fn spend(map: &mut Buckets, key: &str, rate: Rate, cost: f64, now: f64) -> bool {
+    let b = bucket(map, key, rate, now);
+    b.spend(rate, cost, now);
+    b.level < 0.0
+}
+
+/// Spends `cost` from `key`'s bucket only if its level covers it; whether it did.
+fn try_spend(map: &mut Buckets, key: &str, rate: Rate, cost: f64, now: f64) -> bool {
+    let b = bucket(map, key, rate, now);
+    b.spend(rate, 0.0, now);
+    let covered = b.level >= cost;
+    if covered {
+        b.level -= cost;
+    }
+    covered
+}
+
+/// The level of `key`'s bucket after refilling; one never seen is full.
+fn level(map: &Buckets, key: &str, rate: Rate, now: f64) -> f64 {
+    map.get(key).map_or(rate.capacity, |b| b.level_at(rate, now))
+}
+
+const SWEEP_EVERY_MS: f64 = 60_000.0;
 
 /// D-083.5: one identity's charges within this many ms share one spend record.
 const SPEND_SLOT_MS: f64 = 100.0;
@@ -204,9 +241,8 @@ fn parent(id: &str) -> Option<String> {
     Some(format!("links:{minter}"))
 }
 
-/// D-097 (X5): the key spend is recorded and compared under: a write link's parent, so a minter's
-/// links are one spender; any other identity itself. (F3/D-106 indexes the same key.)
-// SWARM-PATCH(R5-B3): pub(crate) so ws/mod.rs keys its document caps by it (D-116).
+/// D-097: the key spend is recorded and compared under: a write link's parent, so a minter's
+/// links are one spender; any other identity itself. Document caps use it too (D-116).
 pub(crate) fn shed_key(identity: &str) -> String {
     parent(identity).unwrap_or_else(|| identity.to_string())
 }
@@ -232,30 +268,24 @@ fn is_read_link(identity: &str) -> bool {
 #[derive(Debug)]
 struct State {
     p: Params,
-    sessions: HashMap<String, Bucket>,
-    identities: HashMap<String, Bucket>,
-    process: ProcessBucket,
-    /// Each [shed_key]'s charges within `spend_window` (AB:62): its total and its slots, coalesced
-    /// into `SPEND_SLOT_MS` slots (N9, D-083.5), in integer µs (D-106).
+    sessions: Buckets,
+    identities: Buckets,
+    process: Bucket,
+    /// Each [shed_key]'s charges within `spend_window`.
     spends: HashMap<Arc<str>, KeySpend>,
-    /// D-106: (total µs, shed key) for every key in `spends`; `last()` is the heaviest.
-    spend_order: BTreeSet<(u64, Arc<str>)>,
-    /// D-119.2: (total µs, shed key) for every key in `spends` with expensive spend in the window;
-    /// `last()` is the heaviest expensive sender, shed first.
-    expensive_order: BTreeSet<(u64, Arc<str>)>,
+    spend_order: SpendOrder,
     /// D-106: every spend slot as (slot start, shed key), in time order; drained lazily as slots
     /// leave the window.
     spend_expiry: VecDeque<(f64, Arc<str>)>,
-    /// Each identity's recent kill times (AB:64).
+    /// Each identity's recent kill times.
     kills: HashMap<String, Vec<f64>>,
-    /// When each identity's cooldown ends (AB:66).
+    /// When each identity's cooldown ends.
     cooldowns: HashMap<String, f64>,
     /// Each identity's awareness byte bucket (D-078).
-    awareness: HashMap<String, Bucket>,
+    awareness: Buckets,
     /// D-094: each client IP's reader connect bucket.
-    reader_ips: HashMap<String, Bucket>,
-    /// D-094: the readers' pool; its capacity and refill follow `process_*` × `reader_pool_share`.
-    reader_pool: ProcessBucket,
+    reader_ips: Buckets,
+    reader_pool: Bucket,
     last_sweep: f64,
     /// D-220: when the lag probe's median first reached `shed_lag_ms` (unset while it is below).
     lag_since: Option<f64>,
@@ -274,75 +304,72 @@ struct KeySpend {
     slots: VecDeque<(f64, u64, u64)>,
 }
 
+/// D-106: (total µs, shed key) for every key in `State::spends`, so `last()` is the heaviest; and
+/// the same for the keys with expensive spend in the window, which are shed first (D-119.2).
+#[derive(Debug, Default)]
+struct SpendOrder {
+    all: BTreeSet<(u64, Arc<str>)>,
+    expensive: BTreeSet<(u64, Arc<str>)>,
+}
+
+impl SpendOrder {
+    fn insert(&mut self, key: &Arc<str>, e: &KeySpend) {
+        self.all.insert((e.total, key.clone()));
+        if e.expensive > 0 {
+            self.expensive.insert((e.total, key.clone()));
+        }
+    }
+
+    /// Takes `key` out before `e` changes (a key not in it yet is fine).
+    fn remove(&mut self, key: &Arc<str>, e: &KeySpend) {
+        self.all.remove(&(e.total, key.clone()));
+        if e.expensive > 0 {
+            self.expensive.remove(&(e.total, key.clone()));
+        }
+    }
+}
+
 /// D-106: charges arrive as f64 ms; spend is kept in integer µs (no float drift).
 fn to_us(ms: f64) -> u64 {
     (ms * 1000.0).round() as u64
 }
 
-/// AB:93-109.
-fn spend(map: &mut HashMap<String, Bucket>, key: &str, capacity: f64, refill_per_s: f64, cost: f64, now: f64) -> bool {
-    let b = map
-        .entry(key.to_string())
-        .or_insert_with(|| Bucket { level: capacity, at: now, strikes: Vec::new() });
-    b.level = capacity.min(b.level + (now - b.at) * refill_per_s / 1000.0) - cost;
-    b.at = now;
-    b.level < 0.0
-}
-
-/// The bucket's level after refilling, or `capacity` for one never seen (AB:249-252).
-fn refilled(map: &HashMap<String, Bucket>, key: &str, capacity: f64, refill_per_s: f64, now: f64) -> f64 {
-    match map.get(key) {
-        Some(b) => capacity.min(b.level + (now - b.at) * refill_per_s / 1000.0),
-        None => capacity,
-    }
-}
-
 impl State {
-    /// AB:111-122.
+    /// Drops idle buckets, old kills and ended cooldowns, at most once per `SWEEP_EVERY_MS`.
     fn sweep(&mut self, now: f64) {
         if now - self.last_sweep < SWEEP_EVERY_MS {
             return;
         }
         self.last_sweep = now;
         let idle = self.p.idle;
-        self.sessions.retain(|_, b| now - b.at <= idle);
-        self.identities.retain(|_, b| now - b.at <= idle);
-        self.awareness.retain(|_, b| now - b.at <= idle);
-        self.reader_ips.retain(|_, b| now - b.at <= idle);
+        for buckets in [&mut self.sessions, &mut self.identities, &mut self.awareness, &mut self.reader_ips] {
+            buckets.retain(|_, b| now - b.at <= idle);
+        }
         self.drain_spends(now);
         let kw = self.p.kill_window;
         self.kills.retain(|_, list| list.iter().any(|t| now - t < kw));
         self.cooldowns.retain(|_, until| now < *until);
     }
 
-    /// AB:125-130.
     fn charge_process(&mut self, ms: f64, now: f64) {
-        let at = self.process.at.unwrap_or(now);
+        self.process.spend(self.p.process(), ms, now);
         // D-119.2: floored at -capacity, so deep debt clears within about capacity × 2 / refill. A
         // zero capacity (a test setting: every charge sheds) has no floor, or it could never be in debt.
         let cap = self.p.process_capacity;
-        let level = cap.min(self.process.level + (now - at) * self.p.process_refill / 1000.0) - ms;
-        self.process.level = if cap > 0.0 { level.max(-cap) } else { level };
-        self.process.at = Some(now);
-        // PERF-1: the level after each charge, for measurements (`RUST_LOG=yjs_budget=debug`).
+        if cap > 0.0 {
+            self.process.level = self.process.level.max(-cap);
+        }
+        // The level after each charge, for measurements (`RUST_LOG=yjs_budget=debug`).
         tracing::debug!(target: "yjs_budget", "process budget {:.0} ms of {:.0} after {ms:.1} ms", self.process.level, self.p.process_capacity);
     }
 
-    /// AB:132-135.
     fn process_level(&self, now: f64) -> f64 {
-        match self.process.at {
-            None => self.p.process_capacity,
-            Some(at) => {
-                self.p.process_capacity.min(self.process.level + (now - at) * self.p.process_refill / 1000.0)
-            }
-        }
+        self.process.level_at(self.p.process(), now)
     }
 
-    /// AB:137-141, coalesced (N9, D-083.5): a charge within `SPEND_SLOT_MS` of the newest slot's
-    /// start adds to it, so an identity holds at most window / slot + 1 records. D-106: the key's
-    /// total and its place in `spend_order` move with it; a new slot joins `spend_expiry`.
-    /// D-119.2: an `expensive` charge also counts in the key's expensive spend, which puts the key
-    /// in `expensive_order`.
+    /// Records a charge under `identity`'s [shed_key], coalesced (D-083.5): a charge within
+    /// `SPEND_SLOT_MS` of the newest slot's start adds to it, so a key holds at most
+    /// window / slot + 1 records.
     fn note_spend(&mut self, identity: &str, ms: f64, expensive: bool, now: f64) {
         let us = to_us(ms);
         let exp_us = if expensive { us } else { 0 };
@@ -352,12 +379,7 @@ impl State {
             None => Arc::from(key),
         };
         let e = self.spends.entry(key.clone()).or_default();
-        if !e.slots.is_empty() {
-            self.spend_order.remove(&(e.total, key.clone()));
-        }
-        if e.expensive > 0 {
-            self.expensive_order.remove(&(e.total, key.clone()));
-        }
+        self.spend_order.remove(&key, e);
         match e.slots.back_mut() {
             Some(slot) if now - slot.0 < SPEND_SLOT_MS => {
                 slot.1 += us;
@@ -370,13 +392,10 @@ impl State {
         }
         e.total += us;
         e.expensive += exp_us;
-        if e.expensive > 0 {
-            self.expensive_order.insert((e.total, key.clone()));
-        }
-        self.spend_order.insert((e.total, key));
+        self.spend_order.insert(&key, e);
     }
 
-    /// AB:144-156, D-106: drop every slot that has left the spend window (by its start, so a sum moves
+    /// D-106: drops every slot that has left the spend window (by its start, so a sum moves
     /// by at most `SPEND_SLOT_MS` at the edge) from its key's total and order, O(log n) per slot.
     fn drain_spends(&mut self, now: f64) {
         let w = self.p.spend_window;
@@ -387,10 +406,7 @@ impl State {
                 self.visits += 1;
             }
             let Some(e) = self.spends.get_mut(&key) else { continue };
-            self.spend_order.remove(&(e.total, key.clone()));
-            if e.expensive > 0 {
-                self.expensive_order.remove(&(e.total, key.clone()));
-            }
+            self.spend_order.remove(&key, e);
             if let Some((_, us, exp_us)) = e.slots.pop_front() {
                 e.total -= us;
                 e.expensive -= exp_us;
@@ -398,32 +414,26 @@ impl State {
             if e.slots.is_empty() {
                 self.spends.remove(&key);
             } else {
-                if e.expensive > 0 {
-                    self.expensive_order.insert((e.total, key.clone()));
-                }
-                self.spend_order.insert((e.total, key));
+                self.spend_order.insert(&key, e);
             }
         }
     }
 
-    /// AB:144-156: a shed key's total charges within the spend window, in ms. Also read by
-    /// `in_debt`'s yjs_budget debug log (PERF-1), so it is not test-only.
+    /// A shed key's total charges within the spend window, in ms.
     fn recent_spend(&mut self, key: &str, now: f64) -> f64 {
         self.drain_spends(now);
         self.spends.get(key).map_or(0.0, |e| e.total as f64 / 1000.0)
     }
 
-    /// AB:159-167, comparing [shed_key]s (D-097, X5): a write link is shed as its minter. D-106: my
-    /// spend is positive and at least the heaviest's (`spend_order.last()`); ties shed every tied key.
-    /// D-119.2: while any key has expensive spend in the window, only those keys are compared
-    /// (`expensive_order.last()`), so a key that sent only cheap frames is not shed.
+    /// Whether the process sheds `identity`: its [shed_key]'s spend in the window is positive and at
+    /// least the heaviest's; ties shed every tied key. D-119.2: while any key has expensive spend in
+    /// the window, only those keys are compared, so a key that sent only cheap frames is not shed.
     ///
     /// D-220: with the lag probe on, sustained lag (`lag_overloaded`) sheds like debt, but only an
     /// expensive sender: with none, lag alone sheds nobody (only debt sheds the heaviest cheap key).
     fn overloaded_for(&mut self, identity: &str, now: f64) -> bool {
         let debt = self.process_level(now) < 0.0;
-        let lagging = self.lag_overloaded(now);
-        if !debt && !lagging {
+        if !debt && !self.lag_overloaded(now) {
             return false;
         }
         self.drain_spends(now);
@@ -438,9 +448,9 @@ impl State {
         if mine == 0 {
             return false;
         }
-        match self.expensive_order.last() {
+        match self.spend_order.expensive.last() {
             Some((max, _)) => my_expensive > 0 && mine >= *max,
-            None => debt && self.spend_order.last().is_some_and(|(max, _)| mine >= *max),
+            None => debt && self.spend_order.all.last().is_some_and(|(max, _)| mine >= *max),
         }
     }
 
@@ -465,84 +475,34 @@ impl State {
         }
     }
 
-    /// D-094: the reader pool's capacity and refill per second.
-    fn reader_pool_params(&self) -> (f64, f64) {
-        (self.p.process_capacity * self.p.reader_pool_share, self.p.process_refill * self.p.reader_pool_share)
+    fn in_cooldown(&self, identity: &str, now: f64) -> bool {
+        self.cooldowns.get(identity).is_some_and(|until| now < *until)
     }
 
-    /// D-094: charge the reader pool (never the process bucket).
-    fn charge_reader_pool(&mut self, ms: f64, now: f64) {
-        let (cap, refill) = self.reader_pool_params();
-        let at = self.reader_pool.at.unwrap_or(now);
-        self.reader_pool.level = cap.min(self.reader_pool.level + (now - at) * refill / 1000.0) - ms;
-        self.reader_pool.at = Some(now);
-    }
-
-    /// D-094: the reader pool's level after refilling.
-    fn reader_pool_level(&self, now: f64) -> f64 {
-        let (cap, refill) = self.reader_pool_params();
-        match self.reader_pool.at {
-            None => cap,
-            Some(at) => cap.min(self.reader_pool.level + (now - at) * refill / 1000.0),
-        }
-    }
-
-    /// AB:170-178.
-    fn in_cooldown(&mut self, identity: &str, now: f64) -> bool {
-        match self.cooldowns.get(identity) {
-            None => false,
-            Some(&until) if now >= until => {
-                self.cooldowns.remove(identity);
-                false
-            }
-            Some(_) => true,
-        }
-    }
-
-    /// Spend `ms` from `identity`'s bucket and from its parent's (D-086.2: 4 × the capacity and
-    /// refill). True when either went below zero.
+    /// Spend `ms` from `identity`'s bucket and from its parent's (D-086.2). True when either went
+    /// below zero.
     fn spend_identity(&mut self, identity: &str, ms: f64, now: f64) -> bool {
-        let p = self.p;
-        let over = spend(&mut self.identities, identity, p.identity_capacity, p.identity_refill, ms, now);
-        let parent_over = match parent(identity) {
-            Some(parent) => spend(
-                &mut self.identities,
-                &parent,
-                p.identity_capacity * MINTER_FACTOR,
-                p.identity_refill * MINTER_FACTOR,
-                ms,
-                now,
-            ),
-            None => false,
-        };
+        let over = spend(&mut self.identities, identity, self.p.identity(), ms, now);
+        let parent_over =
+            parent(identity).is_some_and(|parent| spend(&mut self.identities, &parent, self.p.minter(), ms, now));
         over || parent_over
     }
 
-    /// AB:236-240; the parent pays the identity's capacity too (D-086.2).
-    fn charge_full_capacity(&mut self, sid: &str, identity: &str, now: f64) {
-        self.sweep(now);
-        let p = self.p;
-        spend(&mut self.sessions, sid, p.session_capacity, p.session_refill, p.session_capacity, now);
-        self.spend_identity(identity, p.identity_capacity, now);
-    }
-
     /// Record a kill of `identity` and start its cooldown once `threshold` kills fall in the
-    /// window (AB:185-195). True when it did.
+    /// window. True when it did.
     fn record_kill(&mut self, identity: &str, threshold: usize, now: f64) -> bool {
         let kw = self.p.kill_window;
-        let mut recent: Vec<f64> = self.kills.remove(identity).unwrap_or_default();
+        let recent = self.kills.entry(identity.to_string()).or_default();
         recent.retain(|t| now - t < kw);
         recent.push(now);
-        let n = recent.len();
-        self.kills.insert(identity.to_string(), recent);
-        if n >= threshold {
+        let cools = recent.len() >= threshold;
+        if cools {
             self.cooldowns.insert(identity.to_string(), now + self.p.cooldown);
-            return true;
         }
-        false
+        cools
     }
 
-    /// The strike a budget close of this session counts (AB:222-225, 257-260).
+    /// The strike a budget close of this session counts.
     fn strike(&mut self, sid: &str, now: f64) -> BudgetRefusal {
         let (window, limit) = (self.p.strike_window, self.p.strike_limit);
         let Some(b) = self.sessions.get_mut(sid) else { return BudgetRefusal::SlowDown };
@@ -555,11 +515,10 @@ impl State {
         }
     }
 
-    /// AB:248-271 (`inDebt`).
+    /// Refuses a session or identity in debt or cooldown, and one the process sheds.
     fn in_debt(&mut self, sid: Option<&str>, identity: &str, now: f64) -> Result<(), BudgetRefusal> {
-        let p = self.p;
         if let Some(sid) = sid {
-            if refilled(&self.sessions, sid, p.session_capacity, p.session_refill, now) < 0.0 {
+            if level(&self.sessions, sid, self.p.session(), now) < 0.0 {
                 tracing::debug!(target: "yjs_budget", "refused {identity}: session in debt");
                 // This close is a budget close too: it counts as a strike.
                 return Err(self.strike(sid, now));
@@ -570,12 +529,12 @@ impl State {
         if is_read_link(identity) {
             return Ok(());
         }
-        let level = refilled(&self.identities, identity, p.identity_capacity, p.identity_refill, now);
+        let own = level(&self.identities, identity, self.p.identity(), now);
         let cooling = self.in_cooldown(identity, now);
-        if level < 0.0 || cooling || self.overloaded_for(identity, now) {
+        if own < 0.0 || cooling || self.overloaded_for(identity, now) {
             tracing::debug!(
                 target: "yjs_budget",
-                "refused {identity}: identity {level:.0} ms, cooldown {cooling}, process {:.0} ms, its spend {:.0} ms",
+                "refused {identity}: identity {own:.0} ms, cooldown {cooling}, process {:.0} ms, its spend {:.0} ms",
                 self.process_level(now),
                 self.recent_spend(&shed_key(identity), now)
             );
@@ -583,8 +542,7 @@ impl State {
         }
         // D-086.2: the minter's parent in debt or cooldown refuses all of its links.
         if let Some(parent) = parent(identity) {
-            let (cap, refill) = (p.identity_capacity * MINTER_FACTOR, p.identity_refill * MINTER_FACTOR);
-            if refilled(&self.identities, &parent, cap, refill, now) < 0.0 || self.in_cooldown(&parent, now) {
+            if level(&self.identities, &parent, self.p.minter(), now) < 0.0 || self.in_cooldown(&parent, now) {
                 return Err(BudgetRefusal::SlowDown);
             }
         }
@@ -607,12 +565,6 @@ impl std::fmt::Debug for Budgets {
     }
 }
 
-impl Default for Budgets {
-    fn default() -> Budgets {
-        Budgets::build(Params::default(), real_clock())
-    }
-}
-
 fn real_clock() -> Clock {
     let origin = Instant::now();
     Arc::new(move || origin.elapsed().as_secs_f64() * 1000.0)
@@ -624,16 +576,15 @@ impl Budgets {
             p,
             sessions: HashMap::new(),
             identities: HashMap::new(),
-            process: ProcessBucket { level: p.process_capacity, at: None },
+            process: Bucket::full(p.process(), 0.0),
             spends: HashMap::new(),
-            spend_order: BTreeSet::new(),
-            expensive_order: BTreeSet::new(),
+            spend_order: SpendOrder::default(),
             spend_expiry: VecDeque::new(),
             kills: HashMap::new(),
             cooldowns: HashMap::new(),
             awareness: HashMap::new(),
             reader_ips: HashMap::new(),
-            reader_pool: ProcessBucket { level: p.process_capacity * p.reader_pool_share, at: None },
+            reader_pool: Bucket::full(p.reader_pool(), 0.0),
             last_sweep: 0.0,
             lag_since: None,
             #[cfg(test)]
@@ -646,11 +597,6 @@ impl Budgets {
         Budgets::build(Params::from_limits(limits), real_clock())
     }
 
-    /// Like `new`, with an injected clock in milliseconds (deterministic tests).
-    pub fn with_clock(limits: &Limits, clock: impl Fn() -> f64 + Send + Sync + 'static) -> Budgets {
-        Budgets::build(Params::from_limits(limits), Arc::new(clock))
-    }
-
     fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -661,10 +607,9 @@ impl Budgets {
         self.lock().in_debt(None, identity, now)
     }
 
-    /// D-094 (amended for NAT): at a read socket's connect. Refused (1013) while the reader pool is
-    /// empty, never because the writers' process bucket is in debt (D-118 G5: writers control that
-    /// bucket; the pool already caps readers at its share), then by `ip`'s
-    /// reader connect bucket (burst `reader_ip_burst`, refilled `reader_ip_refill_per_s`; one token
+    /// D-094: at a read socket's connect. Refused (1013) while the reader pool is empty, never
+    /// because the writers' process bucket is in debt (D-118 G5: writers control that bucket; the
+    /// pool already caps readers at its share), then by `ip`'s reader connect bucket (one token
     /// per connect, spent only when admitted). A signed-in reader's `read:user:` identity keeps its
     /// own debt gate; a read link's viewers have none.
     pub fn admit_reader_connect(&self, identity: &str, ip: &str) -> Result<(), BudgetRefusal> {
@@ -672,20 +617,11 @@ impl Budgets {
         let mut st = self.lock();
         st.sweep(now);
         st.in_debt(None, identity, now)?;
-        if st.reader_pool_level(now) <= 0.0 {
+        let rate = Rate { capacity: st.p.reader_ip_burst, refill: st.p.reader_ip_refill };
+        let pool_empty = st.reader_pool.level_at(st.p.reader_pool(), now) <= 0.0;
+        if pool_empty || !try_spend(&mut st.reader_ips, ip, rate, 1.0, now) {
             return Err(BudgetRefusal::SlowDown);
         }
-        let (cap, refill) = (st.p.reader_ip_burst, st.p.reader_ip_refill);
-        let b = st
-            .reader_ips
-            .entry(ip.to_string())
-            .or_insert_with(|| Bucket { level: cap, at: now, strikes: Vec::new() });
-        b.level = cap.min(b.level + (now - b.at) * refill / 1000.0);
-        b.at = now;
-        if b.level < 1.0 {
-            return Err(BudgetRefusal::SlowDown);
-        }
-        b.level -= 1.0;
         Ok(())
     }
 
@@ -696,10 +632,9 @@ impl Budgets {
         let mut st = self.lock();
         st.sweep(now);
         let p = st.p;
-        let s_over = sid.is_some_and(|sid| spend(&mut st.sessions, sid, p.session_capacity, p.session_refill, ms, now));
-        let i_over =
-            !is_read_link(identity) && spend(&mut st.identities, identity, p.identity_capacity, p.identity_refill, ms, now);
-        st.charge_reader_pool(ms, now);
+        let s_over = sid.is_some_and(|sid| spend(&mut st.sessions, sid, p.session(), ms, now));
+        let i_over = !is_read_link(identity) && st.spend_identity(identity, ms, now);
+        st.reader_pool.spend(p.reader_pool(), ms, now);
         match sid {
             Some(sid) if s_over => Err(st.strike(sid, now)),
             _ if i_over => Err(BudgetRefusal::SlowDown),
@@ -713,69 +648,41 @@ impl Budgets {
         self.lock().in_debt(Some(sid), identity, now)
     }
 
-    /// D-078.2: may `identity` relay an awareness frame of `bytes`? A per-identity byte bucket
-    /// (burst `awareness_burst_bytes`, refilled `awareness_refill_bytes` per second, starting
-    /// full): spends and returns true iff its level covers the frame.
+    /// D-078.2: may `identity` relay an awareness frame of `bytes`? Spends them from its byte
+    /// bucket and returns true iff the level covers the frame.
     pub fn admit_awareness(&self, identity: &str, bytes: u64) -> bool {
         let now = (self.clock)();
         let mut st = self.lock();
         st.sweep(now);
-        let (cap, refill) = (st.p.awareness_burst, st.p.awareness_refill);
-        let b = st
-            .awareness
-            .entry(identity.to_string())
-            .or_insert_with(|| Bucket { level: cap, at: now, strikes: Vec::new() });
-        b.level = cap.min(b.level + (now - b.at) * refill / 1000.0);
-        b.at = now;
-        let cost = bytes as f64;
-        if b.level >= cost {
-            b.level -= cost;
-            true
-        } else {
-            false
-        }
+        let rate = Rate { capacity: st.p.awareness_burst, refill: st.p.awareness_refill };
+        try_spend(&mut st.awareness, identity, rate, bytes as f64, now)
     }
 
-    /// Charge measured actor-thread milliseconds (AB:210-229 `chargeApplyTime`), as a cheap frame.
-    pub fn charge(&self, sid: &str, identity: &str, ms: f64) -> Result<(), BudgetRefusal> {
-        self.charge_marked(sid, identity, ms, false)
-    }
-
-    /// [Budgets::charge], recording whether the frame was expensive (D-119.2; for a gate-only
-    /// frame, [gate_is_expensive]).
+    /// Charge measured actor-thread milliseconds, recording whether the frame was expensive
+    /// (D-119.2; for a gate-only frame, [gate_is_expensive]).
     pub fn charge_marked(&self, sid: &str, identity: &str, ms: f64, expensive: bool) -> Result<(), BudgetRefusal> {
         if is_reader(identity) {
             return self.charge_reader(Some(sid), identity, ms);
         }
-        self.charge_parts(sid, identity, ms, ms, ms, expensive)
+        self.charge_writer(sid, identity, ms, ms, expensive)
     }
 
-    /// Charge one v2 update frame (D-068.3): the session and identity budgets, and the identity's
-    /// recorded spend (which picks whom the process bucket sheds), [FrameParts::session_ms] under
-    /// `mode`: its own apply time (D-093.1, D-093.3); the process budget the frame's whole time,
-    /// parse, scan and the wait for an apply slot included.
+    /// Charge one update frame (D-068.3): [FrameParts::session_ms] under `mode` to the session and
+    /// the identity, [FrameParts::full_ms] to the process.
     pub fn charge_frame(&self, sid: &str, identity: &str, parts: &FrameParts, mode: V2Charge) -> Result<(), BudgetRefusal> {
-        let own = parts.session_ms(mode);
-        self.charge_parts(sid, identity, own, parts.full_ms(), own, parts.expensive)
+        self.charge_writer(sid, identity, parts.session_ms(mode), parts.full_ms(), parts.expensive)
     }
 
-    fn charge_parts(
-        &self,
-        sid: &str,
-        identity: &str,
-        ms: f64,
-        process_ms: f64,
-        spent_ms: f64,
-        expensive: bool,
-    ) -> Result<(), BudgetRefusal> {
+    /// `ms` to the session, the identity and its spend record; `process_ms` to the process.
+    fn charge_writer(&self, sid: &str, identity: &str, ms: f64, process_ms: f64, expensive: bool) -> Result<(), BudgetRefusal> {
         let now = (self.clock)();
         let mut st = self.lock();
         st.sweep(now);
-        let p = st.p;
-        let s_over = spend(&mut st.sessions, sid, p.session_capacity, p.session_refill, ms, now);
+        let session = st.p.session();
+        let s_over = spend(&mut st.sessions, sid, session, ms, now);
         let i_over = st.spend_identity(identity, ms, now);
         st.charge_process(process_ms, now);
-        st.note_spend(identity, spent_ms, expensive, now);
+        st.note_spend(identity, ms, expensive, now);
         if s_over || i_over {
             tracing::debug!(target: "yjs_budget", "charge of {ms:.1} ms took {identity} below zero (session {s_over}, identity {i_over})");
         }
@@ -789,7 +696,7 @@ impl Budgets {
     }
 
     /// Charge the milliseconds an actor spent rebuilding main after a lost mirror; no session is
-    /// charged, only the identity (None: nobody). AB:198-204 `chargeRebuild`.
+    /// charged, only the identity (None: nobody).
     pub fn charge_rebuild(&self, identity: Option<&str>, ms: f64) {
         if let Some(reader) = identity.filter(|id| is_reader(id)) {
             // D-094: a reader's connect sync goes to the reader pool.
@@ -805,20 +712,19 @@ impl Budgets {
         st.note_spend(identity, ms, false, now);
     }
 
-    /// A frame of this session got its apply process killed (AB:185-195 `noteKill`): the first kill in the
-    /// window charges the session and identity a full capacity each (SlowDown); the
-    /// `kills_to_cooldown`-th starts the cooldown (Stop). D-086.2: the kill is recorded on the
-    /// identity's parent too, whose cooldown starts at `MINTER_KILLS_FACTOR` × `kills_to_cooldown`;
-    /// Stop when either cooled down. D-097 (X2): a link's kills count toward the parent only while
-    /// the link is below its own threshold and not cooling, so one link adds at most
-    /// `kills_to_cooldown` and the parent needs [MINTER_KILLS_FACTOR] distinct links. D-094: a read
-    /// link records no kills (it has no cooldown).
+    /// A frame of this session got its apply process killed: the first kill in the window charges the
+    /// session and identity a full capacity each (SlowDown); the `kills_to_cooldown`-th starts the
+    /// cooldown (Stop). D-086.2: the kill is recorded on the identity's parent too, whose cooldown
+    /// starts at `MINTER_KILLS_FACTOR` × `kills_to_cooldown`; Stop when either cooled down. D-097: a
+    /// link's kills count toward the parent only while the link is below its own threshold and not
+    /// cooling, so one link adds at most `kills_to_cooldown` and the parent needs
+    /// [MINTER_KILLS_FACTOR] distinct links. D-094: a read link records no kills (it has no cooldown).
     pub fn note_kill(&self, sid: &str, identity: &str) -> BudgetRefusal {
         let now = (self.clock)();
         let mut st = self.lock();
-        let k = st.p.kills_to_cooldown;
-        let kw = st.p.kill_window;
-        let before = st.kills.get(identity).map_or(0, |l| l.iter().filter(|t| now - **t < kw).count());
+        let p = st.p;
+        let k = p.kills_to_cooldown;
+        let before = st.kills.get(identity).map_or(0, |l| l.iter().filter(|t| now - **t < p.kill_window).count());
         let counts_for_parent = before < k && !st.in_cooldown(identity, now);
         let own = !is_read_link(identity) && st.record_kill(identity, k, now);
         let minter = counts_for_parent
@@ -826,20 +732,11 @@ impl Budgets {
         if own || minter {
             return BudgetRefusal::Stop;
         }
-        st.charge_full_capacity(sid, identity, now);
+        st.sweep(now);
+        spend(&mut st.sessions, sid, p.session(), p.session_capacity, now);
+        // The parent pays the identity's capacity too (D-086.2).
+        st.spend_identity(identity, p.identity_capacity, now);
         BudgetRefusal::SlowDown
-    }
-
-    /// AB:170-178 `inCooldown`.
-    pub fn in_cooldown(&self, identity: &str) -> bool {
-        let now = (self.clock)();
-        self.lock().in_cooldown(identity, now)
-    }
-
-    /// AB:159-167 `overloadedFor`.
-    pub fn overloaded_for(&self, identity: &str) -> bool {
-        let now = (self.clock)();
-        self.lock().overloaded_for(identity, now)
     }
 
     /// D-220: the lag probe's latest median lateness in ms (no-op while `shed_lag_ms` is 0).
@@ -847,15 +744,81 @@ impl Budgets {
         let now = (self.clock)();
         self.lock().note_lag(ms, now);
     }
+}
 
-    /// AB:89-91 `_budgetSizesForTests`: (sessions, identities) held.
+/// Not the production values: those come from `Limits`.
+#[cfg(test)]
+impl Default for Params {
+    fn default() -> Params {
+        Params {
+            session_capacity: 2_000.0,
+            session_refill: 200.0,
+            identity_capacity: 6_000.0,
+            identity_refill: 600.0,
+            strike_limit: 3,
+            strike_window: 5.0 * 60_000.0,
+            idle: 10.0 * 60_000.0,
+            process_capacity: 10_000.0,
+            process_refill: 700.0,
+            spend_window: 10_000.0,
+            kill_window: 5.0 * 60_000.0,
+            kills_to_cooldown: 2,
+            cooldown: 5.0 * 60_000.0,
+            awareness_burst: 8_388_608.0,
+            awareness_refill: 65_536.0,
+            reader_ip_burst: 120.0,
+            reader_ip_refill: 3.0,
+            reader_pool_share: 0.25,
+            shed_lag_ms: 0.0,
+            shed_lag_hold_ms: 2_000.0,
+        }
+    }
+}
+
+#[cfg(test)]
+impl Default for Budgets {
+    fn default() -> Budgets {
+        Budgets::build(Params::default(), real_clock())
+    }
+}
+
+#[cfg(test)]
+impl State {
+    fn reader_pool_params(&self) -> (f64, f64) {
+        let r = self.p.reader_pool();
+        (r.capacity, r.refill)
+    }
+}
+
+#[cfg(test)]
+impl Budgets {
+    /// Like `new`, with an injected clock in milliseconds.
+    pub fn with_clock(limits: &Limits, clock: impl Fn() -> f64 + Send + Sync + 'static) -> Budgets {
+        Budgets::build(Params::from_limits(limits), Arc::new(clock))
+    }
+
+    /// [Budgets::charge_marked] for a cheap frame.
+    pub fn charge(&self, sid: &str, identity: &str, ms: f64) -> Result<(), BudgetRefusal> {
+        self.charge_marked(sid, identity, ms, false)
+    }
+
+    pub fn in_cooldown(&self, identity: &str) -> bool {
+        let now = (self.clock)();
+        self.lock().in_cooldown(identity, now)
+    }
+
+    pub fn overloaded_for(&self, identity: &str) -> bool {
+        let now = (self.clock)();
+        self.lock().overloaded_for(identity, now)
+    }
+
+    /// (sessions, identities) held.
     pub fn sizes(&self) -> (usize, usize) {
         let st = self.lock();
         (st.sessions.len(), st.identities.len())
     }
 
-    /// N9: how many spend records `id` holds.
-    #[cfg(test)]
+    /// How many spend records `id` holds.
     fn spend_entries(&self, id: &str) -> usize {
         self.lock().spends.get(id).map_or(0, |e| e.slots.len())
     }

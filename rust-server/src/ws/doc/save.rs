@@ -1,5 +1,4 @@
-//! A document actor's saves (plan §2.4, L2-L4): `persistDoc` (ys:430-518) through
-//! `persist::run`, `flushProjectDocs` (ys:580-595) for one document, and the history entries.
+//! A document actor's saves through `persist::run`, its recovery files and its history entries.
 
 use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -11,27 +10,19 @@ use tokio::sync::{oneshot, OwnedMutexGuard};
 
 use super::super::persist::{self, LockMode, PersistDeps, PersistJob, PersistResult};
 use super::super::protocol::{self as proto, CLOSE_INTERNAL, CLOSE_TOO_BIG};
-use super::super::types::DocCmd;
-use super::{Actor, Ending, FlushWaiter, InFlight, Phase};
+use super::super::types::{DocCmd, Out};
+use super::{stop_timer, Actor, Ending, FlushWaiter, InFlight, Phase};
 use crate::history::{DiffType, EditSource, FileChange, RecordEdit};
 
 impl Actor {
-    // ── Persistence (§2.4) ─────────────────────────────────────────────
-
-    /// Snapshot the document and spawn `persist::run` (ys:430-518). The task holds the project
-    /// guard itself (Acquire) or the flush caller's (HeldByCaller): D-095 (X6), a HeldByCaller
-    /// save keeps a waiter's guard alive until it has written, and becomes an Acquire save when
-    /// no waiter's guard is alive any more (every such caller is gone).
-    pub(super) fn start_persist(&mut self, lock: LockMode, waiters: Vec<FlushWaiter>) {
-        let held: Option<Arc<OwnedMutexGuard<()>>> = match lock {
-            LockMode::HeldByCaller => waiters.iter().find_map(|(h, _)| h.as_ref().and_then(Weak::upgrade)),
-            LockMode::Acquire => None,
-        };
+    /// Snapshot the document and spawn `persist::run`. The task takes the project guard itself,
+    /// unless a waiter's caller holds it (D-095): that guard is then kept alive until the save has
+    /// written.
+    pub(super) fn start_persist(&mut self, waiters: Vec<FlushWaiter>) {
+        let held = waiters.iter().find_map(|(h, _)| h.as_ref().and_then(Weak::upgrade));
         let lock = if held.is_some() { LockMode::HeldByCaller } else { LockMode::Acquire };
         let tx = self.own.clone();
-        if let Some((_, h)) = self.save_due.take() {
-            h.abort();
-        }
+        stop_timer(&mut self.save_due);
         self.pending_save = false;
         let text = self.current_text();
         let job_id = self.next_job;
@@ -54,7 +45,7 @@ impl Actor {
         let guard_wait = self.env.limits.shutdown_guard_wait;
         let recovered = Arc::new(AtomicBool::new(false));
         let recovered_task = recovered.clone();
-        // D-099 (R1): this text is already in a recovery file. The save still tries the guard
+        // D-099: this text is already in a recovery file. The save still tries the guard
         // (bounded as above) and writes the live file if it gets it; it never writes a second
         // recovery file of the same version.
         let already_recovered = self.recovered_version == Some(self.version);
@@ -64,14 +55,11 @@ impl Actor {
         let hook_project = project_id.clone();
         self.env.handle.spawn(async move {
             let work = async move {
-                let r = match lock {
-                LockMode::HeldByCaller => {
-                    // The caller's guard, kept alive until the write is done (D-095).
+                let r = if let Some(held) = held {
                     let r = persist::run(&deps, job).await;
                     drop(held);
                     r
-                }
-                LockMode::Acquire => {
+                } else {
                     let wait = async move {
                         if !ending_shutdown {
                             shutdown.wait().await;
@@ -131,15 +119,13 @@ impl Actor {
                             PersistResult::CapCheckFailed
                         }
                     }
-                }
                 };
                 #[cfg(test)]
                 tests_hook::after_save(&hook_project, &r);
                 r
             };
-            // A panic inside the save must not leave the actor waiting for it (ws-review:563,
-            // Node's "never throw" in its save timer): one log line, the document stays dirty, and
-            // the next save writes again.
+            // A panic inside the save must not leave the actor waiting for it: one log line, the
+            // document stays dirty, and the next save writes again.
             let result = match AssertUnwindSafe(work).catch_unwind().await {
                 Ok(r) => r,
                 Err(_) => {
@@ -163,7 +149,6 @@ impl Actor {
             edited_after: Vec::new(),
             lock,
             cancel: Some(cancel_tx),
-            cancelled: false,
             recovered,
             waiters,
         });
@@ -178,7 +163,7 @@ impl Actor {
             // This version is in a recovery file: the final save need not write it again.
             self.recovered_version = Some(f.version);
         }
-        if f.cancelled && result == PersistResult::CapCheckFailed {
+        if f.cancel.is_none() && result == PersistResult::CapCheckFailed {
             // Cancelled for a flush under the caller's guard: that flush writes instead.
             self.pending_flush.extend(f.waiters);
             return self.next_persist();
@@ -186,7 +171,7 @@ impl Actor {
         match result {
             PersistResult::Written => self.written(&f),
             PersistResult::OverGuestCap { owner_is_guest } => {
-                // Not written; not retried by the GC's final save (ys:449-458).
+                // Not written; not retried by the GC's final save.
                 self.owner_is_guest = owner_is_guest;
                 self.dirty = self.version != f.version;
                 self.disk_behind = true;
@@ -194,7 +179,7 @@ impl Actor {
             }
             // Skipped; stays dirty, so the next save (a later edit, or the GC) tries again.
             PersistResult::CapCheckFailed => {}
-            // Stays dirty, so the GC's final save tries once more (ys:460-472).
+            // Stays dirty, so the GC's final save tries once more.
             // D-447.2: a save refused by the quota is handled like a failed write (dirty, retried
             // with backoff, a recovery file at unload or shutdown); its sockets close 1009.
             PersistResult::OverQuota | PersistResult::WriteFailed { .. } => {
@@ -223,28 +208,13 @@ impl Actor {
         }
     }
 
-    /// L3's success path (ys:474-517): diskHash, acks, `saved` to every socket, history.
+    /// The save is on disk: hash, acks, `saved` to every socket, history.
     fn written(&mut self, f: &InFlight) {
         self.disk_hash = Some(persist::text_hash(&f.text));
         self.save_failures = 0;
         // The current seqs if nothing changed since the snapshot: they describe the text written.
         let acked = if self.version == f.version { self.applied_seqs.clone() } else { f.seqs.clone() };
-        {
-            let mut saved = self.lock_saved();
-            for (session, seq) in &acked {
-                saved.record(&self.key, session, *seq);
-            }
-        }
-        // A session with no open socket is in savedSeqs now; nothing here needs it any more.
-        let conns = &self.conns;
-        self.applied_seqs.retain(|(k, v)| {
-            conns.iter().any(|c| &c.seq_key == k) || !acked.iter().any(|(ak, av)| ak == k && av == v)
-        });
-        for i in 0..self.conns.len() {
-            let seq = acked.iter().find(|(k, _)| *k == self.conns[i].seq_key).map(|(_, v)| *v);
-            let msg = proto::saved_msg(&self.lineage, self.disk_hash.as_deref(), seq);
-            self.send_ack(i, Arc::from(msg));
-        }
+        self.acknowledge(&acked);
         // A restore while this save ran recorded the unsaved text itself (record_restore).
         if f.epoch == self.epoch {
             if f.old != f.text && !f.editors.is_empty() {
@@ -252,7 +222,7 @@ impl Actor {
             }
             self.previous_content = f.text.clone();
         }
-        // I7 (ys:513, clear at write): only those who edited while this save ran stay, in order.
+        // Only those who edited while this save ran stay, in order.
         let mut kept = Vec::with_capacity(f.edited_after.len());
         for id in &f.edited_after {
             if let Some(k) = self.recent_editors.iter().position(|u| &u.user_id == id) {
@@ -264,6 +234,32 @@ impl Actor {
         self.disk_behind = false;
     }
 
+    /// Records `acked` as saved and tells every socket the text on disk and its own seq.
+    pub(super) fn acknowledge(&mut self, acked: &[(String, f64)]) {
+        {
+            let mut saved = self.lock_saved();
+            for (session, seq) in acked {
+                saved.record(&self.key, session, *seq);
+            }
+        }
+        // A session with no open socket is in savedSeqs now; nothing here needs it any more.
+        let conns = &self.conns;
+        self.applied_seqs.retain(|entry| conns.iter().any(|c| c.seq_key == entry.0) || !acked.contains(entry));
+        for i in 0..self.conns.len() {
+            let seq = acked.iter().find(|(k, _)| *k == self.conns[i].seq_key).map(|(_, v)| *v);
+            let msg = proto::saved_msg(&self.lineage, self.disk_hash.as_deref(), seq);
+            self.send_checked(i, Out::Saved(msg.into()));
+        }
+    }
+
+    /// Drops the save in flight, which cancels one still waiting for its guard, and keeps its flush
+    /// waiters. Its `PersistDone` is then ignored.
+    pub(super) fn abandon_save(&mut self) {
+        if let Some(f) = self.inflight.take() {
+            self.pending_flush.extend(f.waiters);
+        }
+    }
+
     /// The next save to run, if any, or the end of an unload.
     pub(super) fn next_persist(&mut self) {
         if self.inflight.is_some() || self.done {
@@ -272,10 +268,7 @@ impl Actor {
         if !self.pending_flush.is_empty() {
             let waiters = std::mem::take(&mut self.pending_flush);
             if self.dirty {
-                // HeldByCaller only while a waiter's guard is alive (start_persist checks again).
-                let held = waiters.iter().any(|(h, _)| h.as_ref().is_some_and(|h| h.strong_count() > 0));
-                let lock = if held { LockMode::HeldByCaller } else { LockMode::Acquire };
-                return self.start_persist(lock, waiters);
+                return self.start_persist(waiters);
             }
             for (_, w) in waiters {
                 let _ = w.send(());
@@ -283,33 +276,27 @@ impl Actor {
         }
         if let Phase::Unloading { why, final_due: true } = self.phase {
             self.phase = Phase::Unloading { why, final_due: false };
-            // A reset saves even a clean document (PY:540-552). D-099 (R1): a version already in
+            // A reset saves even a clean document. D-099: a version already in
             // a recovery file is still saved: if the guard frees during the drain, the live file
             // is written too (start_persist writes no second recovery file).
             if self.dirty || why == Ending::Reset {
-                return self.start_persist(LockMode::Acquire, Vec::new());
+                return self.start_persist(Vec::new());
             }
         }
         if std::mem::take(&mut self.pending_save) && self.phase == Phase::Live && self.dirty {
-            return self.start_persist(LockMode::Acquire, Vec::new());
+            return self.start_persist(Vec::new());
         }
         if let Phase::Unloading { why, final_due: false } = self.phase {
             self.finish(why);
         }
     }
 
-    /// `flushProjectDocs` (ys:580-595) for one document; answered once the save is done.
-    /// `held` (D-095): the caller's guard, if it holds it; the save writes under it only while it
-    /// is alive, and takes the guard itself once the caller is gone.
+    /// Save now (`DocCmd::Flush`); answered once the save is done.
     pub(super) fn flush(&mut self, held: Option<Weak<OwnedMutexGuard<()>>>, reply: oneshot::Sender<()>) {
-        let lock_held = held.as_ref().is_some_and(|h| h.strong_count() > 0);
         if let Some(f) = self.inflight.as_mut() {
             // A save waiting for the guard the caller holds would wait forever: cancel it.
-            if lock_held && f.lock == LockMode::Acquire && !f.cancelled {
-                f.cancelled = true;
-                if let Some(c) = f.cancel.take() {
-                    let _ = c.send(());
-                }
+            if held.as_ref().is_some_and(|h| h.strong_count() > 0) {
+                f.cancel_wait();
             }
             self.pending_flush.push((held, reply));
             return;
@@ -318,11 +305,10 @@ impl Actor {
             let _ = reply.send(());
             return;
         }
-        let lock = if lock_held { LockMode::HeldByCaller } else { LockMode::Acquire };
-        self.start_persist(lock, vec![(held, reply)]);
+        self.start_persist(vec![(held, reply)]);
     }
 
-    /// A history entry by `user_id` for this file (ys:494-509, :534-560).
+    /// A history entry by `user_id` for this file.
     pub(super) fn edit(&self, user_id: Option<String>, old: &str, new: &str, summary: Option<&str>, new_group: bool) -> RecordEdit {
         RecordEdit {
             project_id: self.env.project_id.clone(),
@@ -344,7 +330,7 @@ impl Actor {
 
 /// How a guarded save's wait for the project guard ended.
 enum Guard {
-    Held(tokio::sync::OwnedMutexGuard<()>),
+    Held(OwnedMutexGuard<()>),
     Cancelled,
     TimedOut,
 }
@@ -358,7 +344,7 @@ enum RecoveryCause {
 }
 
 impl RecoveryCause {
-    fn describe(self, waited: std::time::Duration) -> String {
+    fn describe(self, waited: Duration) -> String {
         match self {
             RecoveryCause::GuardTimeout => format!("could not take the project guard within {} ms", waited.as_millis()),
             RecoveryCause::OverQuota => "was refused by the account quota".to_owned(),
@@ -367,27 +353,29 @@ impl RecoveryCause {
     }
 }
 
+/// Runs `f` on a blocking thread; a panic there is reported like an error of `f`.
+async fn blocking<T: Send + 'static, E: std::fmt::Display + Send + 'static>(
+    f: impl FnOnce() -> Result<T, E> + Send + 'static,
+) -> Result<T, String> {
+    match tokio::task::spawn_blocking(f).await {
+        Ok(r) => r.map_err(|e| e.to_string()),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
 /// D-448: whether the recovery file of a final save that the quota refused or that failed to write may be
 /// written (the owner's recovery cap and the disk guard). A skip writes nothing and deletes nothing (D-448.6);
 /// it is logged at ERROR with its reason.
-async fn admit_recovery(
-    deps: &PersistDeps,
-    job: &PersistJob,
-    cause: RecoveryCause,
-) -> bool {
+async fn admit_recovery(deps: &PersistDeps, job: &PersistJob, cause: RecoveryCause) -> bool {
     use crate::recovery_quota::{admit, Admit};
     let (db, storage) = (deps.db.clone(), deps.storage.clone());
     let (project_id, file_path, bytes) = (job.project_id.clone(), job.file_path.clone(), job.written.len() as u64);
     let (p, f) = (project_id.clone(), file_path.clone());
-    let decided = tokio::task::spawn_blocking(move || admit(&db, &storage, &p, &f, bytes)).await;
+    let decided = blocking(move || admit(&db, &storage, &p, &f, bytes)).await;
     let reason = match decided {
-        Ok(Ok(Admit::Write)) => return true,
-        Ok(Ok(Admit::Skip(reason))) => reason.to_owned(),
+        Ok(Admit::Write) => return true,
+        Ok(Admit::Skip(reason)) => reason.to_owned(),
         // An admission that could not be decided does not lose the text: write it.
-        Ok(Err(e)) => {
-            tracing::warn!("Yjs: recovery admission of {file_path:?} in project {project_id} failed ({e}); writing it anyway");
-            return true;
-        }
         Err(e) => {
             tracing::warn!("Yjs: recovery admission of {file_path:?} in project {project_id} failed ({e}); writing it anyway");
             return true;
@@ -395,32 +383,25 @@ async fn admit_recovery(
     };
     tracing::error!(
         "Yjs: no recovery file written for {file_path:?} in project {project_id}: {reason}; the final save {}, so the edits since the last save are not kept on the server (existing recovery files are kept)",
-        cause.describe(std::time::Duration::ZERO)
+        cause.describe(Duration::ZERO)
     );
     false
 }
 
 /// The final save could not reach the live file (`cause`): the text goes to a recovery file (one WARN
 /// line naming the cause), the live file is left alone. Whether the recovery file was written.
-async fn write_recovery(deps: &PersistDeps, job: PersistJob, waited: std::time::Duration, cause: RecoveryCause) -> bool {
+async fn write_recovery(deps: &PersistDeps, job: PersistJob, waited: Duration, cause: RecoveryCause) -> bool {
     let cause = cause.describe(waited);
     let data_dir = deps.storage.data_dir().to_path_buf();
     let (project_id, file_path) = (job.project_id.clone(), job.file_path.clone());
     let text = job.written;
-    let r = tokio::task::spawn_blocking(move || write_recovery_file(&data_dir, &job.project_id, &job.file_path, &text)).await;
-    match r {
-        Ok(Ok(path)) => {
+    match blocking(move || write_recovery_file(&data_dir, &job.project_id, &job.file_path, &text)).await {
+        Ok(path) => {
             tracing::warn!(
                 "Yjs: final save {cause}: wrote the text of {file_path:?} in project {project_id} to a recovery file at {} (the live file is unchanged)",
                 path.display()
             );
             true
-        }
-        Ok(Err(e)) => {
-            tracing::error!(
-                "Yjs: final save {cause}, and writing the recovery file of {file_path:?} in project {project_id} failed ({e}); its unsaved edits are lost"
-            );
-            false
         }
         Err(e) => {
             tracing::error!(
@@ -684,8 +665,7 @@ pub fn scan_recovery(data_dir: &std::path::Path) -> Vec<super::super::recovery::
     found
 }
 
-/// Test seam: a failing step after a save's write (ws-review:563's throw in the thumbnail
-/// notification), armed per project.
+/// Test seam: a failing step after a save's write, armed per project.
 #[cfg(test)]
 pub(super) mod tests_hook {
     use std::sync::Mutex;

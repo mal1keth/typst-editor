@@ -5,15 +5,10 @@ import { isRefusal } from "./formatResult";
 import type { FormatFn } from "./formatCommands";
 
 /**
- * Runs a format command on `view` and dispatches its result. Returns "refused" for a refusal (nothing dispatched),
- * "none" when the command did nothing, "applied" otherwise.
+ * Runs a format command on `view` and dispatches its result. Its status is "refused" for a refusal (nothing
+ * dispatched; `reason` is for refusalMessage), "none" when the command did nothing, "applied" otherwise.
  */
-export function applyFormat(view: EditorView, fn: FormatFn): "applied" | "none" | "refused" {
-  return applyFormatDetailed(view, fn).status;
-}
-
-/** As applyFormat, but a refusal also carries its internal reason (for refusalMessage). */
-export function applyFormatDetailed(
+export function applyFormat(
   view: EditorView,
   fn: FormatFn,
 ): { status: "applied" | "none" | "refused"; reason?: string } {

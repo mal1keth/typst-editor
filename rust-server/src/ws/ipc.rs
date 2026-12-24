@@ -1,6 +1,5 @@
-//! Frames between the server and an apply process (plan §2.5):
+//! Frames between the server and an apply process:
 //! `[u32 LE len][u8 op][u64 LE job][u64 LE doc][payload]`, `len` counting what follows.
-//! Implemented by WS-04.
 
 use std::io::{self, Read, Write};
 

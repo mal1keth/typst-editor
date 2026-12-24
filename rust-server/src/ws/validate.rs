@@ -1,15 +1,5 @@
-//! Validation and client-id ownership on the reduced frame (plan §3.1-3.2). Implemented by WS-09.
-//!
-//! Translated from Phase C (D-059): `admit` ← `checkUpdate` (validate-update.ts:57-102: the
-//! client cap :68-75 and ownership :78-90, with `known` = an entry in the document's state
-//! vector, yjs-server.ts:844), in the order of yjs-server.ts:819-864 (scan error, counts, client
-//! cap, ownership, estimate; K8: the scan reports its own rules first). Struct content is
-//! scan.rs's. `Owners::commit_claims` ← yjs-server.ts:949-959.
-//!
-//! Where Rust differs: a v2 frame is first reduced to what the server lacks (PROPOSED D-049), so
-//! counts, the client cap and ownership see the reduced update, not the raw frame. Phase C's
-//! `clientOwners` map, iterated in insertion order to evict a session's oldest claims, becomes a
-//! per-session queue (same order, same result).
+//! Validation and client-id ownership of an update frame. A frame is first reduced to what the
+//! server lacks (D-049), so counts, the client cap and ownership see the reduced update.
 
 use std::collections::{HashMap, VecDeque};
 
@@ -21,7 +11,7 @@ use super::scan::{reduce, scan_update_v1_metered, KnownDeletes, ScanError};
 /// D-124: the scan cap's floor (structs or ranges); its records stay under about 5 MB.
 const SCAN_CAP_FLOOR: u64 = 65_536;
 
-/// Client id → owner_sid of the session that claimed it (PROPOSED D-050).
+/// Client id → owner_sid of the session that claimed it (D-050).
 #[derive(Debug, Clone, Default)]
 pub struct Owners {
     by_client: HashMap<u64, String>,
@@ -63,7 +53,7 @@ impl Owners {
 
     /// Record `claims` for `sid`, keeping at most `cap` per session (the oldest evicted).
     ///
-    /// The caller passes only clients the document has after the apply (PY:949). An evicted
+    /// The caller passes only clients the document has after the apply. An evicted
     /// client stays in the document's state vector, so no session can write under it again.
     pub fn commit_claims(&mut self, sid: &str, claims: &[u64], cap: usize) {
         for &c in claims {
@@ -99,14 +89,13 @@ impl Owners {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Verdict {
-    // SWARM-PATCH(PERF-1): D-093.2 places a frame by its estimate, which only admit computes.
     /// `cost`: the estimate it passed (D-093.2 places the frame by it).
     Apply { update: Vec<u8>, claims: Vec<u64>, new_ds: Vec<(u64, u32, u32)>, cost: cost::CostReport },
-    /// Nothing new: no apply, go on with C6-C8.
+    /// Nothing new: no apply.
     Nothing,
     /// 1008 with this reason.
     Invalid(&'static str),
-    /// Refused by the cost bounds (§3.5).
+    /// Refused by the cost bounds.
     TooCostly,
 }
 
@@ -120,24 +109,11 @@ pub fn admit(
     sid: &str,
     l: &Limits,
 ) -> Verdict {
-    admit_timed(txn, frame, sv, known, owners, sid, l).0
+    admit_metered(txn, frame, sv, known, owners, sid, l, &mut |_| {}).0
 }
 
-// SWARM-PATCH(WS-13b): D-068.3 charges sessions without the whole-frame scan; only admit can time it.
-/// [admit], also returning how long the whole-frame scan took (D-068.3).
-pub fn admit_timed(
-    txn: &yrs::Transaction<'_>,
-    frame: &[u8],
-    sv: &HashMap<u64, u32>,
-    known: &KnownDeletes,
-    owners: &Owners,
-    sid: &str,
-    l: &Limits,
-) -> (Verdict, std::time::Duration) {
-    admit_metered(txn, frame, sv, known, owners, sid, l, &mut |_| {})
-}
-
-/// [admit_timed], reporting the scan's own vector growth (bytes) to `meter` (D-215).
+/// [admit], also returning how long the whole-frame scan took (D-068.3: `reduced` charging of v2
+/// frames leaves it out), and reporting the scan's own vector growth (bytes) to `meter` (D-215).
 #[allow(clippy::too_many_arguments)]
 pub fn admit_metered(
     txn: &yrs::Transaction<'_>,
@@ -170,7 +146,7 @@ fn admit_scanned(
     sid: &str,
     l: &Limits,
 ) -> Verdict {
-    // 1. The whole-frame scan (PY:819-835): its refusals first (K8).
+    // The whole-frame scan's refusals first.
     let scanned = match scanned {
         Ok(s) => s,
         Err(ScanError::Malformed) => return Verdict::Invalid(MALFORMED),
@@ -183,15 +159,14 @@ fn admit_scanned(
     if reduced.empty {
         return Verdict::Nothing;
     }
-    // 2. Counts (overCounts, AC:205-208; PY:829-833), on the reduced update.
     if u64::from(reduced.new_structs) > l.max_new_structs || reduced.new_ds.len() as u64 > l.max_new_ranges {
         return Verdict::TooCostly;
     }
-    // 3. The client cap (VU:68-75), on the clients the reduced update adds structs under.
+    // The client cap, on the clients the reduced update adds structs under.
     if reduced.new_struct_clients.len() > l.max_new_struct_clients {
         return Verdict::Invalid(TOO_MANY_CLIENTS);
     }
-    // 4. Ownership (VU:78-90): owned by the sender, or a claim of a client the document lacks.
+    // Ownership: owned by the sender, or a claim of a client the document lacks.
     let mut claims = Vec::new();
     for &c in &reduced.new_struct_clients {
         match owners.owner_of(c) {
@@ -203,7 +178,6 @@ fn admit_scanned(
             None => claims.push(c),
         }
     }
-    // 5. The estimate (costRefusal, AC:210-213; PY:860-864).
     let report = cost::estimate_within(txn, &scanned, &reduced, l);
     if cost::over(&report, l) {
         return Verdict::TooCostly;
