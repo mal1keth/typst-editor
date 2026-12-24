@@ -1,6 +1,7 @@
 //! Read helpers shared by the owner routes (projects.rs), the share routes and the template
 //! routes (routes/project-read.ts and the VFS list of routes/projects.ts:240-285).
 
+use axum::extract::OriginalUri;
 use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
@@ -37,11 +38,33 @@ pub fn is_binary_path(path: &str) -> bool {
 }
 
 /// Body of `…/project`: the project row and its file list.
-pub fn project_with_files(state: &AppState, row: &ProjectRow) -> Result<Value, AppError> {
-    let files = state.storage.list_files(&row.id)?;
-    let mut v = serde_json::to_value(row).map_err(AppError::internal)?;
+pub async fn project_with_files(state: &AppState, row: ProjectRow) -> Result<Value, AppError> {
+    let mut v = serde_json::to_value(&row).map_err(AppError::internal)?;
+    let storage = state.storage.clone();
+    let files = blocking(move || storage.list_files(&row.id)).await?;
     v["files"] = serde_json::to_value(files).map_err(AppError::internal)?;
     Ok(v)
+}
+
+/// `project_with_files` for people outside the project: the owner's private fields are blanked (D-430).
+pub async fn public_project(state: &AppState, row: ProjectRow, permission: &str) -> Result<Value, AppError> {
+    let mut v = project_with_files(state, row).await?;
+    for private in ["ownerId", "githubRepoFullName", "githubBranch", "githubLastSyncSha"] {
+        v[private] = Value::Null;
+    }
+    v["permission"] = json!(permission);
+    Ok(v)
+}
+
+/// The name and the still encoded file path of `<prefix><name>/files/<path>`. The raw path is split here
+/// because axum's Path extractor would reject an undecodable tail itself (D-027).
+pub fn name_and_file_tail<'a>(uri: &'a OriginalUri, prefix: &str) -> (String, &'a str) {
+    uri.0
+        .path()
+        .strip_prefix(prefix)
+        .and_then(|rest| rest.split_once('/'))
+        .map(|(name, rest)| (name.to_owned(), rest.strip_prefix("files/").unwrap_or("")))
+        .unwrap_or_default()
 }
 
 /// Body of `…/files-all`: every file the compiler needs.

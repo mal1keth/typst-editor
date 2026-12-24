@@ -283,8 +283,7 @@ async fn get_one(
 ) -> Result<Json<Value>, AppError> {
     authorize(&state, &headers, &id, Permission::Read).await?;
     let project = load_project(&state, &id).await?;
-    let st = state.clone();
-    Ok(Json(blocking(move || project_with_files(&st, &project)).await?))
+    Ok(Json(project_with_files(&state, project).await?))
 }
 
 async fn patch_project(

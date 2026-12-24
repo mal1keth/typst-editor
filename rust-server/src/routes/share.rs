@@ -9,23 +9,21 @@ use base64::Engine;
 use rand::RngCore;
 use regex::Regex;
 use rusqlite::{params, OptionalExtension, TransactionBehavior};
-use serde_json::{json, Map, Value};
-use std::sync::OnceLock;
+use serde_json::{json, Value};
+use std::sync::LazyLock;
 
 use crate::auth::jwt::verify_session;
-use crate::auth::session::{forbid_guest, require_auth, require_project_access};
-use crate::db::models::{get_project, Permission, ShareLinkRow, SHARE_LINK_COLUMNS};
+use crate::auth::session::{forbid_guest, require_auth, require_project_access, Session};
+use crate::db::models::{Permission, ShareLinkRow, SHARE_LINK_COLUMNS};
 use crate::db::Db;
 use crate::error::AppError;
 use crate::http::cookies::get_cookie;
-use crate::http::json::{js_trim, parse_js_json, RawBody};
-use crate::routes::project_read::{all_files_body, file_response, project_with_files};
+use crate::http::json::{js_trim, parse_body, RawBody};
+use crate::routes::project_read::{all_files_body, file_response, name_and_file_tail, public_project};
+use crate::routes::projects::load_project;
 use crate::security::rate_limit::share_mint_limit;
 use crate::state::AppState;
 use crate::time::{iso_from_millis, now_millis, parse_js_date};
-
-/// D-116: most unexpired, unrevoked share links one account may hold.
-pub const SHARE_LINK_MAX_ACTIVE: u32 = 100;
 
 pub fn router() -> Router<AppState> {
     Router::new()
@@ -142,17 +140,14 @@ fn join_tx(c: &mut rusqlite::Connection, token: &str, uid: &str) -> Result<JoinO
     Ok(JoinOutcome::Joined(Box::new(l)))
 }
 
-fn datetime_re() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| {
-        Regex::new(concat!(
-            r"^((\d\d[2468][048]|\d\d[13579][26]|\d\d0[48]|[02468][048]00|[13579][26]00)-02-29|",
-            r"\d{4}-((0[13578]|1[02])-(0[1-9]|[12]\d|3[01])|(0[469]|11)-(0[1-9]|[12]\d|30)|(02)-(0[1-9]|1\d|2[0-8])))",
-            r"T([01]\d|2[0-3]):[0-5]\d(:[0-5]\d(\.\d+)?)?(Z|([+-]\d{2}:?\d{2}))$"
-        ))
-        .unwrap()
-    })
-}
+static DATETIME: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r"^((\d\d[2468][048]|\d\d[13579][26]|\d\d0[48]|[02468][048]00|[13579][26]00)-02-29|",
+        r"\d{4}-((0[13578]|1[02])-(0[1-9]|[12]\d|3[01])|(0[469]|11)-(0[1-9]|[12]\d|30)|(02)-(0[1-9]|1\d|2[0-8])))",
+        r"T([01]\d|2[0-3]):[0-5]\d(:[0-5]\d(\.\d+)?)?(Z|([+-]\d{2}:?\d{2}))$"
+    ))
+    .unwrap()
+});
 
 fn type_name(v: &Value) -> &'static str {
     match v {
@@ -192,7 +187,7 @@ fn validate_create(input: &Value) -> Result<NewShare, String> {
     let expires_at = match obj.get("expiresAt") {
         None | Some(Value::Null) => None,
         Some(Value::String(s)) => {
-            if !datetime_re().is_match(s) {
+            if !DATETIME.is_match(s) {
                 return field_err("expiresAt", "must be an ISO 8601 date-time");
             }
             let ms = parse_js_date(s).map(|d| d.timestamp_millis());
@@ -273,58 +268,57 @@ async fn mint_link(
     .await
 }
 
+/// The signed-in admin of the project who manages its links and collaborators.
+async fn require_admin(state: &AppState, headers: &HeaderMap, project_id: &str) -> Result<Session, AppError> {
+    let s = require_auth(state, headers).await?;
+    forbid_guest(&s)?;
+    require_project_access(state, &s, project_id, Permission::Admin).await?;
+    Ok(s)
+}
+
 async fn create_share(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path(project_id): Path<String>,
     RawBody(raw): RawBody,
-) -> Result<Response, AppError> {
-    let s = require_auth(&state, &headers).await?;
-    forbid_guest(&s)?;
-    require_project_access(&state, &s, &project_id, Permission::Admin).await?;
+) -> Result<(StatusCode, Json<Value>), AppError> {
+    let s = require_admin(&state, &headers, &project_id).await?;
 
     let text = String::from_utf8_lossy(&raw);
-    let input = if js_trim(&text).is_empty() {
-        json!({})
-    } else {
-        parse_js_json(&raw)
-            .map_err(|_| AppError::json(StatusCode::BAD_REQUEST, "Malformed JSON body"))?
-    };
-    let body = match validate_create(&input) {
-        Ok(b) => b,
-        Err(m) => return Err(AppError::json(StatusCode::BAD_REQUEST, format!("Invalid share link: {m}"))),
-    };
+    let input = if js_trim(&text).is_empty() { json!({}) } else { parse_body(&raw)? };
+    let body = validate_create(&input)
+        .map_err(|m| AppError::json(StatusCode::BAD_REQUEST, format!("Invalid share link: {m}")))?;
 
     let now_iso = iso_from_millis(now_millis());
     let mut bytes = [0u8; 32];
     rand::rng().fill_bytes(&mut bytes);
     let token = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes);
     let id = nanoid::nanoid!();
+    let answer = json!({
+        "id": id,
+        "projectId": project_id,
+        "token": token,
+        "permission": body.permission,
+        "createdBy": s.user_id,
+        "expiresAt": body.expires_at,
+        "maxUses": body.max_uses,
+    });
 
     let row = MintRow {
-        id: id.clone(),
-        project_id: project_id.clone(),
-        token: token.clone(),
-        permission: body.permission.clone(),
+        id,
+        project_id,
+        token,
+        permission: body.permission,
         created_by: s.user_id.clone(),
-        expires_at: body.expires_at.clone(),
+        expires_at: body.expires_at,
         max_uses: body.max_uses,
     };
-    let (st, uid) = (state.clone(), s.user_id.clone());
+    let st = state.clone();
     mint_link(&state.db, i64::from(state.config.share_link_max_active), now_iso, row, move || {
-        share_mint_limit(&st, &uid)
+        share_mint_limit(&st, &s.user_id)
     })
     .await?;
-
-    let mut out = Map::new();
-    out.insert("id".into(), json!(id));
-    out.insert("projectId".into(), json!(project_id));
-    out.insert("token".into(), json!(token));
-    out.insert("permission".into(), json!(body.permission));
-    out.insert("createdBy".into(), json!(s.user_id));
-    out.insert("expiresAt".into(), json!(body.expires_at));
-    out.insert("maxUses".into(), json!(body.max_uses));
-    Ok((StatusCode::CREATED, Json(Value::Object(out))).into_response())
+    Ok((StatusCode::CREATED, Json(answer)))
 }
 
 async fn list_shares(
@@ -332,16 +326,13 @@ async fn list_shares(
     headers: HeaderMap,
     Path(project_id): Path<String>,
 ) -> Result<Json<Value>, AppError> {
-    let s = require_auth(&state, &headers).await?;
-    forbid_guest(&s)?;
-    require_project_access(&state, &s, &project_id, Permission::Admin).await?;
+    require_admin(&state, &headers, &project_id).await?;
     let links = state
         .db
         .call(move |c| {
-            let mut stmt =
-                c.prepare(&format!("SELECT {SHARE_LINK_COLUMNS} FROM share_links WHERE project_id = ?1"))?;
-            let rows = stmt.query_map([&project_id], ShareLinkRow::from_row)?.collect::<Result<Vec<_>, _>>()?;
-            Ok(rows)
+            Ok(c.prepare(&format!("SELECT {SHARE_LINK_COLUMNS} FROM share_links WHERE project_id = ?1"))?
+                .query_map([&project_id], ShareLinkRow::from_row)?
+                .collect::<Result<Vec<_>, _>>()?)
         })
         .await?;
     Ok(Json(serde_json::to_value(links).map_err(AppError::internal)?))
@@ -352,9 +343,7 @@ async fn revoke_share(
     headers: HeaderMap,
     Path((project_id, share_id)): Path<(String, String)>,
 ) -> Result<Json<Value>, AppError> {
-    let s = require_auth(&state, &headers).await?;
-    forbid_guest(&s)?;
-    require_project_access(&state, &s, &project_id, Permission::Admin).await?;
+    require_admin(&state, &headers, &project_id).await?;
     let (revoked_project, revoked_link) = (project_id.clone(), share_id.clone());
     let removed = state
         .db
@@ -365,26 +354,17 @@ async fn revoke_share(
                 params![share_id, project_id],
             )?;
             if changes == 0 {
-                return Ok(None);
+                return Err(AppError::json(StatusCode::NOT_FOUND, "Share link not found"));
             }
             // D-403: the people who joined through this link lose their access with it.
-            let mut ids = Vec::new();
-            {
-                let mut stmt = tx.prepare(
-                    "DELETE FROM collaborators WHERE project_id = ?1 AND added_via_share_link = ?2 RETURNING user_id",
-                )?;
-                let rows = stmt.query_map(params![project_id, share_id], |r| r.get::<_, String>(0))?;
-                for r in rows {
-                    ids.push(r?);
-                }
-            }
+            let ids = tx
+                .prepare("DELETE FROM collaborators WHERE project_id = ?1 AND added_via_share_link = ?2 RETURNING user_id")?
+                .query_map(params![project_id, share_id], |r| r.get::<_, String>(0))?
+                .collect::<Result<Vec<_>, _>>()?;
             tx.commit()?;
-            Ok(Some(ids))
+            Ok(ids)
         })
         .await?;
-    let Some(removed) = removed else {
-        return Err(AppError::json(StatusCode::NOT_FOUND, "Share link not found"));
-    };
     // D-079: the link's open sockets are closed 1013; the reconnect re-authorizes.
     state.collab.revoke_link(&revoked_project, &revoked_link);
     for user in removed {
@@ -398,31 +378,27 @@ async fn list_collaborators(
     headers: HeaderMap,
     Path(project_id): Path<String>,
 ) -> Result<Json<Value>, AppError> {
-    let s = require_auth(&state, &headers).await?;
-    forbid_guest(&s)?;
-    require_project_access(&state, &s, &project_id, Permission::Admin).await?;
+    require_admin(&state, &headers, &project_id).await?;
     let rows = state
         .db
         .call(move |c| {
-            let mut stmt = c.prepare(
+            Ok(c.prepare(
                 "SELECT c.user_id, u.display_name, u.avatar_url, u.github_login, c.permission, \
                  c.added_via_share_link, c.created_at FROM collaborators c JOIN users u ON u.id = c.user_id \
                  WHERE c.project_id = ?1 ORDER BY c.created_at, c.id",
-            )?;
-            let rows = stmt
-                .query_map([&project_id], |r| {
-                    Ok(json!({
-                        "userId": r.get::<_, String>(0)?,
-                        "displayName": r.get::<_, Option<String>>(1)?,
-                        "avatarUrl": r.get::<_, Option<String>>(2)?,
-                        "githubLogin": r.get::<_, Option<String>>(3)?,
-                        "permission": r.get::<_, String>(4)?,
-                        "addedViaShareLink": r.get::<_, Option<String>>(5)?,
-                        "createdAt": r.get::<_, Option<String>>(6)?,
-                    }))
-                })?
-                .collect::<Result<Vec<_>, _>>()?;
-            Ok(rows)
+            )?
+            .query_map([&project_id], |r| {
+                Ok(json!({
+                    "userId": r.get::<_, String>(0)?,
+                    "displayName": r.get::<_, Option<String>>(1)?,
+                    "avatarUrl": r.get::<_, Option<String>>(2)?,
+                    "githubLogin": r.get::<_, Option<String>>(3)?,
+                    "permission": r.get::<_, String>(4)?,
+                    "addedViaShareLink": r.get::<_, Option<String>>(5)?,
+                    "createdAt": r.get::<_, Option<String>>(6)?,
+                }))
+            })?
+            .collect::<Result<Vec<_>, _>>()?)
         })
         .await?;
     Ok(Json(Value::Array(rows)))
@@ -436,14 +412,11 @@ async fn remove_collaborator(
     let s = require_auth(&state, &headers).await?;
     forbid_guest(&s)?;
     // Anyone may leave; removing someone else needs Admin (an admin may not remove an admin).
-    let caller_is_owner = if s.user_id == target {
-        false
-    } else {
-        require_project_access(&state, &s, &project_id, Permission::Admin).await? == Permission::Owner
-    };
     let self_removal = s.user_id == target;
+    let caller_is_owner = !self_removal
+        && require_project_access(&state, &s, &project_id, Permission::Admin).await? == Permission::Owner;
     let (pid, tid) = (project_id.clone(), target.clone());
-    let outcome = state
+    let (minted, joined_via, still_active) = state
         .db
         .call(move |c| {
             let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -454,27 +427,27 @@ async fn remove_collaborator(
                     |r| Ok((r.get(0)?, r.get(1)?)),
                 )
                 .optional()?;
-            let Some((perm, joined_via)) = row else { return Ok(None) };
+            let Some((perm, joined_via)) = row else {
+                return Err(AppError::json(StatusCode::NOT_FOUND, "Collaborator not found"));
+            };
             if !self_removal && !caller_is_owner && Permission::parse(&perm) == Some(Permission::Admin) {
-                return Ok(Some(None));
+                return Err(AppError::json(StatusCode::FORBIDDEN, "Forbidden"));
             }
             tx.execute("DELETE FROM collaborators WHERE project_id = ?1 AND user_id = ?2", [&pid, &tid])?;
+            let mut minted = Vec::new();
             if !self_removal {
                 tx.execute(
                     "INSERT INTO collaborator_removals (project_id, user_id) VALUES (?1, ?2) \
                      ON CONFLICT (project_id, user_id) DO UPDATE SET removed_at = datetime('now')",
                     [&pid, &tid],
                 )?;
-            }
-            // D-408.3: the links the removed person minted stop working for everyone.
-            let mut minted = Vec::new();
-            if !self_removal {
-                let mut stmt = tx.prepare(
-                    "UPDATE share_links SET is_active = 0 WHERE project_id = ?1 AND created_by = ?2 AND is_active = 1 RETURNING id",
-                )?;
-                for r in stmt.query_map([&pid, &tid], |r| r.get::<_, String>(0))? {
-                    minted.push(r?);
-                }
+                // D-408.3: the links the removed person minted stop working for everyone.
+                minted = tx
+                    .prepare(
+                        "UPDATE share_links SET is_active = 0 WHERE project_id = ?1 AND created_by = ?2 AND is_active = 1 RETURNING id",
+                    )?
+                    .query_map([&pid, &tid], |r| r.get::<_, String>(0))?
+                    .collect::<Result<Vec<_>, _>>()?;
             }
             // D-408.4: is the link the person joined through still usable, after these changes?
             let still_active = match &joined_via {
@@ -489,14 +462,9 @@ async fn remove_collaborator(
                 None => false,
             };
             tx.commit()?;
-            Ok(Some(Some((minted, joined_via, still_active))))
+            Ok((minted, joined_via, still_active))
         })
         .await?;
-    let (minted, joined_via, still_active) = match outcome {
-        None => return Err(AppError::json(StatusCode::NOT_FOUND, "Collaborator not found")),
-        Some(None) => return Err(AppError::json(StatusCode::FORBIDDEN, "Forbidden")),
-        Some(Some(r)) => r,
-    };
     for id in minted {
         state.collab.revoke_link(&project_id, &id);
     }
@@ -510,11 +478,8 @@ fn invalid_link() -> AppError {
 
 async fn resolve_share(State(state): State<AppState>, Path(token): Path<String>) -> Result<Json<Value>, AppError> {
     let link = valid_share_link(&state.db, &token).await?.ok_or_else(invalid_link)?;
-    let pid = link.project_id.clone();
-    let name: Option<String> = state
-        .db
-        .call(move |c| Ok(c.query_row("SELECT name FROM projects WHERE id = ?1", [&pid], |r| r.get(0)).optional()?))
-        .await?;
+    let name: Option<String> =
+        state.db.query_opt("SELECT name FROM projects WHERE id = ?1", [link.project_id.clone()], |r| r.get(0)).await?;
     let mut body = json!({
         "projectId": link.project_id,
         "projectName": name,
@@ -537,12 +502,7 @@ async fn join_share(
     let link = match state.db.call(move |c| join_tx(c, &token, &uid)).await? {
         JoinOutcome::Joined(l) => *l,
         JoinOutcome::Invalid => return Err(invalid_link()),
-        JoinOutcome::Removed => {
-            return Err(AppError::json(
-                StatusCode::FORBIDDEN,
-                "You were removed from this project. Ask for a new link.",
-            ))
-        }
+        JoinOutcome::Removed => return Err(removed_from_project()),
     };
     Ok(Json(json!({ "projectId": link.project_id, "permission": link.permission })))
 }
@@ -552,50 +512,46 @@ fn is_capped(link: &ShareLinkRow) -> bool {
     link.max_uses.is_some_and(|m| m != 0)
 }
 
-fn join_required() -> Response {
-    (
-        StatusCode::FORBIDDEN,
-        Json(json!({
-            "error": "This link is an invitation: sign in and join to open it",
-            "joinRequired": true,
-        })),
-    )
-        .into_response()
-}
-
 fn invalid_share() -> AppError {
     AppError::json(StatusCode::NOT_FOUND, "Invalid share link")
 }
 
-/// D-408.2: a request whose session cookie verifies for a user removed from the link's project
-/// after the link was made gets a 403; no cookie (or an unverifiable one) answers as before.
-async fn removed_answer(state: &AppState, headers: &HeaderMap, link: &ShareLinkRow) -> Result<Option<Response>, AppError> {
-    let Some(claims) = get_cookie(headers, "token")
+fn removed_from_project() -> AppError {
+    AppError::json(StatusCode::FORBIDDEN, "You were removed from this project. Ask for a new link.")
+}
+
+/// The link of an anonymous `/api/shared` request, when it still opens the project.
+async fn open_link(state: &AppState, headers: &HeaderMap, token: &str) -> Result<ShareLinkRow, AppError> {
+    let link = valid_share_link(&state.db, token).await?.ok_or_else(invalid_share)?;
+    if is_capped(&link) {
+        return Err(AppError::Json {
+            status: StatusCode::FORBIDDEN,
+            body: json!({
+                "error": "This link is an invitation: sign in and join to open it",
+                "joinRequired": true,
+            }),
+            headers: HeaderMap::new(),
+        });
+    }
+    // D-408.2: a request whose session cookie verifies for a user removed from the link's project
+    // after the link was made gets a 403; no cookie (or an unverifiable one) answers as before.
+    let session = get_cookie(headers, "token")
         .filter(|t| !t.is_empty())
-        .and_then(|t| verify_session(&state.config.jwt_secret, &t))
-    else {
-        return Ok(None);
-    };
-    let (pid, lid) = (link.project_id.clone(), link.id.clone());
-    let removed = state
-        .db
-        .call(move |c| {
-            Ok(c.query_row(
+        .and_then(|t| verify_session(&state.config.jwt_secret, &t));
+    if let Some(claims) = session {
+        let removed = state
+            .db
+            .query_opt(
                 "SELECT 1 FROM collaborator_removals r JOIN share_links l ON l.id = ?3 WHERE r.project_id = ?1 AND r.user_id = ?2 AND julianday(l.created_at) <= julianday(r.removed_at)",
-                params![pid, claims.user_id, lid],
+                (link.project_id.clone(), claims.user_id, link.id.clone()),
                 |_| Ok(()),
             )
-            .optional()?
-            .is_some())
-        })
-        .await?;
-    Ok(removed.then(|| {
-        (
-            StatusCode::FORBIDDEN,
-            Json(json!({ "error": "You were removed from this project. Ask for a new link." })),
-        )
-            .into_response()
-    }))
+            .await?;
+        if removed.is_some() {
+            return Err(removed_from_project());
+        }
+    }
+    Ok(link)
 }
 
 async fn shared_project(
@@ -603,46 +559,18 @@ async fn shared_project(
     headers: HeaderMap,
     Path(token): Path<String>,
 ) -> Result<Response, AppError> {
-    let link = valid_share_link(&state.db, &token).await?.ok_or_else(invalid_share)?;
-    if is_capped(&link) {
-        return Ok(join_required());
-    }
-    if let Some(r) = removed_answer(&state, &headers, &link).await? {
-        return Ok(r);
-    }
-    let pid = link.project_id.clone();
-    let project = state.db.call(move |c| Ok(get_project(c, &pid)?)).await?;
-    let project = project.ok_or_else(|| AppError::json(StatusCode::NOT_FOUND, "Project not found"))?;
-    let st = state.clone();
-    let mut v = tokio::task::spawn_blocking(move || project_with_files(&st, &project))
-        .await
-        .map_err(AppError::internal)??;
-    if let Value::Object(m) = &mut v {
-        // D-430: the owner's private fields are blanked, as GET /api/templates/{slug}/project does.
-        m.insert("ownerId".into(), Value::Null);
-        m.insert("githubRepoFullName".into(), Value::Null);
-        m.insert("githubBranch".into(), Value::Null);
-        m.insert("githubLastSyncSha".into(), Value::Null);
-        m.insert("permission".into(), json!(link.permission));
-    }
-    Ok(Json(v).into_response())
+    let link = open_link(&state, &headers, &token).await?;
+    let project = load_project(&state, &link.project_id).await?;
+    Ok(Json(public_project(&state, project, &link.permission).await?).into_response())
 }
 
 async fn shared_files_all(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path(token): Path<String>,
-) -> Result<Response, AppError> {
-    let link = valid_share_link(&state.db, &token).await?.ok_or_else(invalid_share)?;
-    if is_capped(&link) {
-        return Ok(join_required());
-    }
-    if let Some(r) = removed_answer(&state, &headers, &link).await? {
-        return Ok(r);
-    }
-    let st = state.clone();
-    let v = all_files_body(&st, &link.project_id).await?;
-    Ok(Json(v).into_response())
+) -> Result<Json<Value>, AppError> {
+    let link = open_link(&state, &headers, &token).await?;
+    Ok(Json(all_files_body(&state, &link.project_id).await?))
 }
 
 async fn shared_file(
@@ -650,22 +578,9 @@ async fn shared_file(
     headers: HeaderMap,
     uri: OriginalUri,
 ) -> Result<Response, AppError> {
-    // No Path extractor: axum would reject an undecodable tail itself (D-027); split the raw path.
-    let (token, tail) = uri
-        .0
-        .path()
-        .strip_prefix("/api/shared/")
-        .and_then(|r| r.split_once('/'))
-        .map(|(t, rest)| (t.to_owned(), rest.strip_prefix("files/").unwrap_or("").to_owned()))
-        .unwrap_or_default();
-    let link = valid_share_link(&state.db, &token).await?.ok_or_else(invalid_share)?;
-    if is_capped(&link) {
-        return Ok(join_required());
-    }
-    if let Some(r) = removed_answer(&state, &headers, &link).await? {
-        return Ok(r);
-    }
-    file_response(&state, &link.project_id, &tail).await
+    let (token, tail) = name_and_file_tail(&uri, "/api/shared/");
+    let link = open_link(&state, &headers, &token).await?;
+    file_response(&state, &link.project_id, tail).await
 }
 
 #[cfg(test)]
