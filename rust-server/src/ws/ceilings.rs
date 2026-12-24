@@ -1,22 +1,19 @@
-//! Size and memory ceilings (plan §3.4). Implemented by WS-11.
+//! Size and memory ceilings: SOFT and HARD on structs and bytes, compaction at a quiet moment past
+//! SOFT, and a process memory budget that evicts idle documents, then refuses growth on the largest.
 //!
-//! No Phase C source (plan §8.2 R8): designed from the handover's "size ceilings" (SOFT and
-//! HARD on structs and bytes, quiet-time compaction past SOFT, a process memory budget that
-//! evicts idle documents, then refuses growth on the largest). Phase C measured bytes as journal
-//! bytes; the Rust server keeps no journal (D-048), so the byte ceilings are the estimate of
-//! `estimate_bytes` at the struct ceilings: a document is past SOFT (HARD) when it has more
-//! structs than `soft_structs` (`hard_structs`), or when its estimate is larger than a document
-//! of that many structs with no text would be (`2 × structs × B_STRUCT`), which catches a few
-//! structs carrying a lot of text. "Past" is strict: a document exactly at a ceiling is under it.
+//! A document is past SOFT (HARD) when it has more structs than `soft_structs` (`hard_structs`), or
+//! when its estimate is larger than a document of that many structs with no text would be
+//! (`2 × structs × B_STRUCT`), which catches a few structs carrying a lot of text. "Past" is strict:
+//! a document exactly at a ceiling is under it.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
-use super::limits::{Limits, INFLIGHT_LEDGER_WEIGHT};
+use super::limits::Limits;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Growth {
@@ -42,7 +39,7 @@ pub fn estimate_bytes(structs: u64, text_bytes: u64, limits: &Limits) -> u64 {
     structs.saturating_mul(limits.bytes_per_struct).saturating_add(text_bytes).saturating_mul(2)
 }
 
-/// What the actor knows when its quiet timer fires (§3.4).
+/// What the actor knows when its quiet timer fires.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Quiet {
     /// Since the last update applied to the document.
@@ -97,11 +94,11 @@ pub enum Relief {
     Unload(u64),
     /// Drop a mirror idle past `idle_drop_pressure`; it reloads on the document's next frame.
     DropMirror(u64),
-    /// Treat growth of this document, the largest left, as HARD (§3.5).
+    /// Treat growth of this document, the largest left, as HARD.
     RefuseGrowth(u64),
 }
 
-/// The memory-pressure policy (§3.4): over `budget`, first unload documents with no sockets,
+/// The memory-pressure policy: over `budget`, first unload documents with no sockets,
 /// then drop mirrors idle for `idle_after`, each largest first, until the total fits; if it
 /// still does not fit, refuse growth on the largest document left. D-092: each document counts
 /// with its mirror ([Usage::total]); unloading frees both, dropping a mirror frees its estimate.
@@ -139,25 +136,23 @@ pub fn relief(budget: u64, docs: &[(u64, Usage)], now: Instant, idle_after: Dura
 /// Estimated bytes of every live document against `YJS_MEMORY_BUDGET_MB`, each counted again while
 /// its mirror is loaded (D-092: `set_mirror_used` adds it, a None removes it). Clones share one
 /// ledger; documents are keyed by their actor generation. The ledger also owns the process's
-/// in-flight frame semaphore (D-071.2). A frame holding its permits is charged
-/// `INFLIGHT_LEDGER_WEIGHT` x its bytes (D-117.1, `charge_inflight`) until its actor drops it,
-/// and a frame read and still waiting for its permits counts its bytes (D-089); both count in
-/// `total`, `over_budget` and `relief`, but never in `refuses_growth`: only documents refuse growth. D-215: the scan's own vectors (`scan_charge`)
-/// count the same way while a frame is scanned, reduced and estimated.
+/// in-flight frame semaphore (D-071.2). The bytes that belong to no document (frames in flight or
+/// waiting, the scan's vectors, history queues, per-document overheads) count in `total`,
+/// `over_budget` and `relief`, but never in `refuses_growth`: only documents refuse growth.
 #[derive(Debug, Clone)]
 pub struct MemoryLedger {
     inner: Arc<Mutex<Ledger>>,
     inflight: Arc<Semaphore>,
     inflight_cap: u64,
-    /// D-117.1: the charge of frames in flight, `INFLIGHT_LEDGER_WEIGHT` x their bytes, as
+    /// D-117.1: the charge of frames in flight, `Limits::inflight_ledger_weight` x their bytes, as
     /// permits taken from a semaphore of `Semaphore::MAX_PERMITS` (so they ride in `FramePermit`).
     charged: Arc<Semaphore>,
     /// Bytes of frames read and waiting for their in-flight permits (`note_waiting`).
     waiting: Arc<AtomicU64>,
-    // SWARM-PATCH(R4-B2): D-104's per-document charge, apart from `waiting` (a test pins that).
+    /// D-104's per-document charge, apart from `waiting` (a test pins that).
     overhead: Arc<AtomicU64>,
     /// D-209: text bytes queued in all documents' history queues; counted like `overhead`.
-    history: Arc<std::sync::atomic::AtomicUsize>,
+    history: Arc<AtomicUsize>,
     /// D-215: bytes of the scan walk's own vectors while a frame is scanned, reduced and estimated.
     scan: Arc<AtomicU64>,
 }
@@ -179,32 +174,23 @@ impl Ledger {
     }
 }
 
-/// A frame's bytes counted as waiting for permits (D-089); they leave the ledger on drop.
+/// Bytes counted in one of the ledger's counters; they leave it on drop.
 #[derive(Debug)]
 #[must_use = "the bytes leave the ledger when the guard is dropped"]
 pub struct WaitingBytes {
-    waiting: Arc<AtomicU64>,
+    counter: Arc<AtomicU64>,
     bytes: u64,
 }
 
-impl Drop for WaitingBytes {
-    fn drop(&mut self) {
-        self.waiting.fetch_sub(self.bytes, Ordering::SeqCst);
+impl WaitingBytes {
+    fn new(counter: &Arc<AtomicU64>, bytes: u64) -> WaitingBytes {
+        counter.fetch_add(bytes, Ordering::SeqCst);
+        WaitingBytes { counter: counter.clone(), bytes }
     }
-}
 
-/// The scan walk's vector bytes counted in the ledger until the guard drops (D-215).
-#[derive(Debug)]
-#[must_use = "the bytes leave the ledger when the guard is dropped"]
-pub struct ScanCharge {
-    scan: Arc<AtomicU64>,
-    bytes: u64,
-}
-
-impl ScanCharge {
     /// Counts `n` more bytes.
     pub fn add(&mut self, n: u64) {
-        self.scan.fetch_add(n, Ordering::SeqCst);
+        self.counter.fetch_add(n, Ordering::SeqCst);
         self.bytes += n;
     }
 
@@ -214,9 +200,9 @@ impl ScanCharge {
     }
 }
 
-impl Drop for ScanCharge {
+impl Drop for WaitingBytes {
     fn drop(&mut self) {
-        self.scan.fetch_sub(self.bytes, Ordering::SeqCst);
+        self.counter.fetch_sub(self.bytes, Ordering::SeqCst);
     }
 }
 
@@ -242,10 +228,10 @@ impl MemoryLedger {
             inflight: Arc::new(Semaphore::new(cap as usize)),
             inflight_cap: cap,
             charged: Arc::new(Semaphore::new(Semaphore::MAX_PERMITS)),
-            waiting: Arc::new(AtomicU64::new(0)),
-            overhead: Arc::new(AtomicU64::new(0)),
-            history: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-            scan: Arc::new(AtomicU64::new(0)),
+            waiting: Arc::default(),
+            overhead: Arc::default(),
+            history: Arc::default(),
+            scan: Arc::default(),
         }
     }
 
@@ -259,15 +245,14 @@ impl MemoryLedger {
         self.inflight_cap.saturating_sub(self.inflight.available_permits() as u64)
     }
 
-    /// D-117.1: charges a frame of `bytes` at `INFLIGHT_LEDGER_WEIGHT` x its bytes until the
-    /// returned permits are dropped (with the frame's `FramePermit`). It never waits.
+    /// `charge_weighted` at the default weight.
+    #[cfg(test)]
     pub fn charge_inflight(&self, bytes: u64) -> Vec<OwnedSemaphorePermit> {
-        self.charge_weighted(bytes.saturating_mul(INFLIGHT_LEDGER_WEIGHT))
+        self.charge_weighted(bytes.saturating_mul(super::limits::INFLIGHT_LEDGER_WEIGHT))
     }
 
-    // SWARM-PATCH(L0): the weight is Limits::inflight_ledger_weight (YJS_INFLIGHT_LEDGER_WEIGHT); the
-    // caller multiplies, `charge_inflight` keeps the default weight for the tests.
-    /// Charges `total` ledger bytes (a frame's bytes times the weight) until the permits are dropped.
+    /// D-117.1: charges `total` ledger bytes (a frame's bytes times the weight) until the permits are
+    /// dropped (with the frame's `FramePermit`). It never waits.
     pub fn charge_weighted(&self, total: u64) -> Vec<OwnedSemaphorePermit> {
         let mut left = total;
         let mut held = Vec::with_capacity(1);
@@ -285,27 +270,25 @@ impl MemoryLedger {
         held
     }
 
-    /// D-117.1: the ledger charge of frames in flight now (the weight x their bytes, and x `binary_frame_factor` for binary frames, D-222).
+    /// D-117.1: the ledger charge of frames in flight now.
     pub fn inflight_charge(&self) -> u64 {
         (Semaphore::MAX_PERMITS - self.charged.available_permits()) as u64
     }
 
     /// Counts `bytes` of a frame read and waiting for its permits until the guard is dropped.
     pub fn note_waiting(&self, bytes: u64) -> WaitingBytes {
-        self.waiting.fetch_add(bytes, Ordering::SeqCst);
-        WaitingBytes { waiting: self.waiting.clone(), bytes }
+        WaitingBytes::new(&self.waiting, bytes)
     }
 
-    /// SWARM-PATCH(R4-B2): charges `bytes` for a live document (D-104) until the guard drops;
+    /// Charges `bytes` for a live document (D-104) until the guard drops;
     /// counted in `total` and `over_budget` like waiting bytes, but not in `waiting_bytes`.
     pub fn note_doc_overhead(&self, bytes: u64) -> WaitingBytes {
-        self.overhead.fetch_add(bytes, Ordering::SeqCst);
-        WaitingBytes { waiting: self.overhead.clone(), bytes }
+        WaitingBytes::new(&self.overhead, bytes)
     }
 
     /// D-215: a guard counting the scan's vector bytes (`add`) until it is dropped.
-    pub fn scan_charge(&self) -> ScanCharge {
-        ScanCharge { scan: self.scan.clone(), bytes: 0 }
+    pub fn scan_charge(&self) -> WaitingBytes {
+        WaitingBytes::new(&self.scan, 0)
     }
 
     /// D-215: bytes the scans in progress hold now.
@@ -314,7 +297,7 @@ impl MemoryLedger {
     }
 
     /// D-209: the process-wide history byte counter, shared with every `HistoryQueue`.
-    pub fn history_total(&self) -> Arc<std::sync::atomic::AtomicUsize> {
+    pub fn history_total(&self) -> Arc<AtomicUsize> {
         self.history.clone()
     }
 
@@ -323,8 +306,7 @@ impl MemoryLedger {
         self.waiting.load(Ordering::SeqCst)
     }
 
-    /// Bytes of frames in memory and not in any document: the in-flight charge (D-117.1, which
-    /// replaces counting the process semaphore's permits at 1x) plus waiting, plus overheads.
+    /// The bytes that belong to no document's estimate.
     fn frame_bytes(&self) -> u64 {
         self.inflight_charge().saturating_add(self.waiting_bytes()).saturating_add(self.overhead.load(Ordering::SeqCst))
             .saturating_add(self.history.load(Ordering::SeqCst) as u64)
@@ -369,8 +351,7 @@ impl MemoryLedger {
     }
 
     /// Whether growth of `doc` counts as HARD: the documents' estimates alone are over budget
-    /// and `doc` is the largest document (§3.4's last step; `relief`'s earlier steps may not
-    /// have run yet). Frames in flight or waiting never tip it (D-089): another tenant's
+    /// and `doc` is the largest document (`relief`'s earlier steps may not have run yet). Frames in flight or waiting never tip it (D-089): another tenant's
     /// frames cannot make this document refuse growth.
     pub fn refuses_growth(&self, doc: u64) -> bool {
         let l = self.lock();
@@ -389,6 +370,7 @@ impl MemoryLedger {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ws::limits::INFLIGHT_LEDGER_WEIGHT;
 
     fn limits() -> Limits {
         let mut l = Limits::from_config(&crate::config::Config::from_lookup(|_| None).unwrap());
