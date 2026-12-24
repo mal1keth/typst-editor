@@ -3,23 +3,27 @@
 
 use std::collections::HashMap;
 use std::future::Future;
+use std::sync::Arc;
 
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::StatusCode;
 use base64::Engine;
 use futures_util::stream::{StreamExt, TryStreamExt};
-use rusqlite::{params, OptionalExtension};
+use rusqlite::params;
 use serde_json::{json, Value};
+use tokio::sync::OwnedMutexGuard;
 
 use super::github::{
-    app_msg, check_pull_quota, client, not_connected, ref_sha, set_sync, str_of, tree_blob_bytes, tree_blobs, user_token,
-    PullExpect, Repo,
+    app_msg, check_pull_quota, client, connected_token, no_repo_access, set_sync, text_or, tree_blob_bytes, PullExpect,
+    Repo,
 };
 use crate::error::AppError;
 use crate::github::push_line_endings::{is_text_path, match_remote_line_endings, PushFile};
-use crate::github::sync::{full_import, merge_pull, plan_push, unpushed_before_pull};
-use crate::github::{GithubClient, GithubError};
-use crate::history::{record_edit, EditSource, RecordEdit};
-use crate::http::json::{field, js_trim, opt_str, truthy};
+use crate::github::staging::decode_blob_content;
+use crate::github::sync::{full_import, merge_pull, on_disk, plan_push, unpushed_before_pull};
+use crate::github::{str_of, tree_blobs, GithubClient, GithubError};
+use crate::history::{record_edit, EditSource, FileChange, RecordEdit};
+use crate::http::json::{js_trim, opt_str};
+use crate::new_project::check_project_limits;
 use crate::state::AppState;
 
 /// Run `f` to completion on its own task; a JoinError (panic) is a 500.
@@ -29,6 +33,36 @@ where
     F: Future<Output = Result<T, AppError>> + Send + 'static,
 {
     tokio::spawn(f).await.map_err(AppError::internal)?
+}
+
+fn conflict(body: Value) -> AppError {
+    AppError::json_body(StatusCode::CONFLICT, body)
+}
+
+/// D-319: a pull that succeeded reloads the open documents (D-300); one that failed half-way has
+/// them write their live text back, so open tabs never change.
+async fn settle_open_documents(state: &AppState, guard: &Arc<OwnedMutexGuard<()>>, project_id: &str, pulled: bool) {
+    if pulled {
+        state.collab.reload_locked(guard, project_id, None).await;
+    } else {
+        state.collab.rewrite_locked(guard, project_id, None).await;
+    }
+}
+
+/// The history entry of a pull, if it changed any text; best effort.
+async fn record_pull(state: &AppState, project_id: &str, user_id: String, files: Vec<FileChange>, summary: String) {
+    if files.is_empty() {
+        return;
+    }
+    let edit = RecordEdit {
+        project_id: project_id.to_string(),
+        user_id: Some(user_id),
+        source: EditSource::GithubPull,
+        files,
+        summary: Some(summary),
+        new_group: false,
+    };
+    let _ = record_edit(&state.db, edit).await;
 }
 
 pub(super) async fn run_pull(
@@ -44,26 +78,18 @@ pub(super) async fn run_pull(
         let r = Repo::parse(&full);
         let gh = client(&state, &token);
         let repo = r.repo()?;
-        let sha = ref_sha(&gh.get_ref(&r.owner, repo, &format!("heads/{branch}")).await?)?;
+        let changed = |msg: &str, head: &str| conflict(json!({ "error": msg, "remoteSha": head }));
+        let sha = gh.branch_head(&r.owner, repo, &branch).await?;
         if expect.remote_sha.as_ref().is_some_and(|e| *e != sha) {
-            return Err(AppError::Json {
-                status: StatusCode::CONFLICT,
-                body: json!({"error": "The repository changed since the preview", "remoteSha": sha}),
-                headers: HeaderMap::new(),
-            });
+            return Err(changed("The repository changed since the preview", &sha));
         }
         // D-301: flush, import and reload under one guard (shared with the flush, D-095).
-        let guard = std::sync::Arc::new(state.project_locks.lock(&project_id).await);
+        let guard = Arc::new(state.project_locks.lock(&project_id).await);
         state.collab.flush_locked(&guard, &project_id, None).await;
         // D-415.1: re-read the head and the local files under the guard; nothing is written yet.
-        let conflict = |msg: &str, head: &str| AppError::Json {
-            status: StatusCode::CONFLICT,
-            body: json!({"error": msg, "remoteSha": head}),
-            headers: HeaderMap::new(),
-        };
-        let head = ref_sha(&gh.get_ref(&r.owner, repo, &format!("heads/{branch}")).await?)?;
+        let head = gh.branch_head(&r.owner, repo, &branch).await?;
         if head != sha {
-            return Err(conflict("The repository changed since the preview", &head));
+            return Err(changed("The repository changed since the preview", &head));
         }
         if let Some(want) = &expect.local {
             let pid = project_id.clone();
@@ -76,7 +102,7 @@ pub(super) async fn run_pull(
             let last_sync = last_sync.filter(|s| !s.is_empty());
             let u = unpushed_before_pull(&state, &gh, &r.owner, repo, last_sync.as_deref(), &head, &project_id).await?;
             if u.token != *want {
-                return Err(conflict("Your files changed since the preview", &head));
+                return Err(changed("Your files changed since the preview", &head));
             }
         }
         // D-444.6: reserve the quota under the guard, after the checks above and before anything is
@@ -85,29 +111,11 @@ pub(super) async fn run_pull(
         let reservation = check_pull_quota(&state, &project_id, &tree).await?;
         let imported = full_import(&state, &gh, &r.owner, repo, &sha, &project_id).await;
         drop(reservation);
-        // D-319: a pull that succeeded reloads the open documents (D-300); one that failed
-        // half-way has them write their live text back, so open tabs never change.
-        if imported.is_ok() {
-            state.collab.reload_locked(&guard, &project_id, None).await;
-        } else {
-            state.collab.rewrite_locked(&guard, &project_id, None).await;
-        }
+        settle_open_documents(&state, &guard, &project_id, imported.is_ok()).await;
         let (file_count, changes) = imported?;
         state.thumbnails.notify_project_changed(&project_id);
-        if !changes.is_empty() {
-            let _ = record_edit(
-                &state.db,
-                RecordEdit {
-                    project_id: project_id.clone(),
-                    user_id: Some(user_id),
-                    source: EditSource::GithubPull,
-                    files: changes,
-                    summary: Some(format!("Pulled {file_count} changed files from GitHub")),
-                    new_group: false,
-                },
-            )
-            .await;
-        }
+        let summary = format!("Pulled {file_count} changed files from GitHub");
+        record_pull(&state, &project_id, user_id, changes, summary).await;
         set_sync(&state, &project_id, &sha).await?;
         Ok(json!({ "ok": true, "commitSha": sha, "fileCount": file_count }))
     })
@@ -125,12 +133,12 @@ pub(super) async fn run_pull_preview(
 ) -> Result<Value, AppError> {
     spawned(async move {
         let failed = |m: String| AppError::json(StatusCode::INTERNAL_SERVER_ERROR, format!("Pull preview failed: {m}"));
-        let gh_msg = |e: GithubError| failed(e.data_message.filter(|m| !m.is_empty()).unwrap_or(e.message));
+        let gh_msg = |e: GithubError| failed(e.detail());
         state.collab.flush_project(&project_id).await;
         let r = Repo::parse(&full);
         let gh = client(&state, &token);
         let repo = r.repo().map_err(gh_msg)?;
-        let head = ref_sha(&gh.get_ref(&r.owner, repo, &format!("heads/{branch}")).await.map_err(gh_msg)?).map_err(gh_msg)?;
+        let head = gh.branch_head(&r.owner, repo, &branch).await.map_err(gh_msg)?;
         let unpushed = unpushed_before_pull(&state, &gh, &r.owner, repo, last_sync.as_deref(), &head, &project_id)
             .await
             .map_err(|e| failed(app_msg(&e)))?;
@@ -171,62 +179,39 @@ async fn auto_pull_inner(
     let gm = |e: GithubError| e.message;
     let am = |e: AppError| app_msg(&e);
     let repo = r.repo().map_err(gm)?;
-    let remote = ref_sha(&gh.get_ref(&r.owner, repo, &format!("heads/{branch}")).await.map_err(gm)?).map_err(gm)?;
+    let remote = gh.branch_head(&r.owner, repo, branch).await.map_err(gm)?;
     if local.as_deref() == Some(remote.as_str()) {
         return Ok(json!({ "pulled": false, "reason": "in-sync" }));
     }
     // D-301: flush, import and reload under one guard (shared with the flush, D-095).
-    let guard = std::sync::Arc::new(state.project_locks.lock(project_id).await);
+    let guard = Arc::new(state.project_locks.lock(project_id).await);
     state.collab.flush_locked(&guard, project_id, None).await;
     // D-446.3: merge_pull reserves from its merge plan; a full import (no earlier sync) reserves here.
     let reservation = match &local {
         Some(_) => None,
         None => {
             let tree = gh.get_tree(&r.owner, repo, &remote, "true").await.map_err(gm)?;
-            match check_pull_quota(state, project_id, &tree).await {
-                Ok(r) => Some(r),
-                Err(e) => {
-                    tracing::warn!(project_id, "auto-pull skipped by the quota: {}", app_msg(&e));
-                    return Err(app_msg(&e));
-                }
-            }
+            let reserved = check_pull_quota(state, project_id, &tree).await;
+            Some(reserved.map_err(|e| {
+                tracing::warn!(project_id, "auto-pull skipped by the quota: {}", app_msg(&e));
+                app_msg(&e)
+            })?)
         }
     };
     let mut conflicts: Vec<String> = Vec::new();
     let imported = match &local {
-        Some(old) => match merge_pull(state, gh, &r.owner, repo, old, &remote, project_id).await {
-            Ok(m) => {
-                conflicts = m.conflicts;
-                Ok((m.file_count, m.changes))
-            }
-            Err(e) => Err(e),
-        },
+        Some(old) => merge_pull(state, gh, &r.owner, repo, old, &remote, project_id).await.map(|m| {
+            conflicts = m.conflicts;
+            (m.file_count, m.changes)
+        }),
         None => full_import(state, gh, &r.owner, repo, &remote, project_id).await,
     };
-    // D-319: a pull that succeeded reloads the open documents (D-300); one that failed half-way
-    // has them write their live text back, so open tabs never change.
-    if imported.is_ok() {
-        state.collab.reload_locked(&guard, project_id, None).await;
-    } else {
-        state.collab.rewrite_locked(&guard, project_id, None).await;
-    }
+    settle_open_documents(state, &guard, project_id, imported.is_ok()).await;
     drop(reservation);
     let (file_count, changes) = imported.map_err(am)?;
     state.thumbnails.notify_project_changed(project_id);
-    if !changes.is_empty() {
-        let _ = record_edit(
-            &state.db,
-            RecordEdit {
-                project_id: project_id.to_string(),
-                user_id: Some(user_id.to_string()),
-                source: EditSource::GithubPull,
-                files: changes,
-                summary: Some(format!("Auto-pulled {file_count} changed files from GitHub")),
-                new_group: false,
-            },
-        )
-        .await;
-    }
+    let summary = format!("Auto-pulled {file_count} changed files from GitHub");
+    record_pull(state, project_id, user_id.to_string(), changes, summary).await;
     // D-415.2: all-or-nothing; the old sync stays while files diverge.
     if conflicts.is_empty() {
         set_sync(state, project_id, &remote).await.map_err(am)?;
@@ -251,7 +236,7 @@ impl From<GithubError> for PushErr {
 
 impl From<AppError> for PushErr {
     fn from(e: AppError) -> Self {
-        PushErr::Gh(GithubError { status: None, message: app_msg(&e), data_message: None })
+        PushErr::Gh(GithubError::local(app_msg(&e)))
     }
 }
 
@@ -287,7 +272,7 @@ pub(super) async fn run_push(
     spawned(async move {
         // The push reads files from disk: save open documents first.
         state.collab.flush_project(&project_id).await;
-        let token = user_token(&state, &user_id).await?.ok_or_else(not_connected)?;
+        let token = connected_token(&state, &user_id).await?;
         let r = Repo::parse(&full);
         let gh = client(&state, &token);
         let _guard = state.project_locks.lock(&project_id).await;
@@ -295,8 +280,7 @@ pub(super) async fn run_push(
             Ok(v) => Ok(v),
             Err(PushErr::App(e)) => Err(e),
             Err(PushErr::Gh(e)) => {
-                let msg = e.data_message.filter(|m| !m.is_empty()).unwrap_or(e.message);
-                Err(AppError::json(StatusCode::INTERNAL_SERVER_ERROR, format!("Push failed: {msg}")))
+                Err(AppError::json(StatusCode::INTERNAL_SERVER_ERROR, format!("Push failed: {}", e.detail())))
             }
         }
     })
@@ -326,15 +310,11 @@ async fn push_inner(
     let new_branch = req.new_branch.as_deref();
     let repo = r.repo()?;
     let owner = r.owner.as_str();
-    let head = ref_sha(&gh.get_ref(owner, repo, &format!("heads/{branch}")).await?)?;
+    let head = gh.branch_head(owner, repo, branch).await?;
     let parent = if let Some(nb) = new_branch {
         match gh.get_ref(owner, repo, &format!("heads/{nb}")).await {
             Ok(_) => {
-                return Err(PushErr::App(AppError::Json {
-                    status: StatusCode::CONFLICT,
-                    body: json!({ "error": "Branch already exists", "branch": nb }),
-                    headers: HeaderMap::new(),
-                }))
+                return Err(PushErr::App(conflict(json!({ "error": "Branch already exists", "branch": nb }))));
             }
             Err(e) if e.status == Some(404) => {}
             Err(e) => return Err(PushErr::Gh(e)),
@@ -344,22 +324,18 @@ async fn push_inner(
         match last_sync {
             None => {
                 // D-415.3
-                return Err(PushErr::App(AppError::Json {
-                    status: StatusCode::CONFLICT,
-                    body: json!({
-                        "error": "This project has not been pulled from GitHub yet. Pull first, or push to a new branch.",
-                        "localSha": null,
-                        "remoteSha": head
-                    }),
-                    headers: HeaderMap::new(),
-                }));
+                return Err(PushErr::App(conflict(json!({
+                    "error": "This project has not been pulled from GitHub yet. Pull first, or push to a new branch.",
+                    "localSha": null,
+                    "remoteSha": head,
+                }))));
             }
             Some(local) if local != head => {
-                return Err(PushErr::App(AppError::Json {
-                    status: StatusCode::CONFLICT,
-                    body: json!({ "error": "Remote has new commits. Pull first.", "localSha": local, "remoteSha": head }),
-                    headers: HeaderMap::new(),
-                }));
+                return Err(PushErr::App(conflict(json!({
+                    "error": "Remote has new commits. Pull first.",
+                    "localSha": local,
+                    "remoteSha": head,
+                }))));
             }
             Some(_) => {}
         }
@@ -369,42 +345,33 @@ async fn push_inner(
     let base_tree = parent_commit
         .get("tree")
         .and_then(|t| str_of(t, "sha"))
-        .ok_or_else(|| GithubError { status: None, message: "Cannot read properties of undefined (reading 'sha')".into(), data_message: None })?
+        .ok_or_else(|| GithubError::local("Cannot read properties of undefined (reading 'sha')"))?
         .to_string();
     let remote_tree = gh.get_tree(owner, repo, &base_tree, "1").await?;
     let remote: HashMap<String, String> = tree_blobs(&remote_tree).into_iter().collect();
 
-    let (st, pid, rb) = (state.storage.clone(), project_id.to_string(), remote.clone());
-    let plan = tokio::task::spawn_blocking(move || plan_push(&st, &pid, &rb))
-        .await
-        .map_err(AppError::internal)??;
+    let shas = remote.clone();
+    let plan = on_disk(state, project_id, move |st, pid| plan_push(st, pid, &shas)).await?;
 
-    // The changed files' bytes, read once (github.ts reads them while planning); a file gone
-    // since the plan is not pushed.
-    let (st, pid, paths) =
-        (state.storage.clone(), project_id.to_string(), plan.changed.iter().map(|f| f.path.clone()).collect::<Vec<_>>());
-    let changed: Vec<PushFile> = tokio::task::spawn_blocking(move || {
+    // The changed files' bytes, read once; a file gone since the plan is not pushed.
+    let paths: Vec<String> = plan.changed.into_iter().map(|f| f.path).collect();
+    let changed: Vec<PushFile> = on_disk(state, project_id, move |st, pid| {
         let mut out = Vec::with_capacity(paths.len());
         for path in paths {
-            if let Some(content) = st.read_bytes(&pid, &path)? {
+            if let Some(content) = st.read_bytes(pid, &path)? {
                 out.push(PushFile { path, content });
             }
         }
-        Ok::<_, AppError>(out)
+        Ok(out)
     })
-    .await
-    .map_err(AppError::internal)??;
+    .await?;
     // D-905: restore the CRLF style of files whose remote copy is CRLF.
     let to_push = match_remote_line_endings(
         changed,
         &remote,
         |sha| async move {
             let blob = gh.get_blob(owner, repo, &sha).await.map_err(|e| e.status.map_or("Error".to_string(), |s| s.to_string()))?;
-            let b64 = blob.get("content").and_then(|c| c.as_str()).unwrap_or("");
-            let cleaned: String = b64.chars().filter(|c| !c.is_whitespace()).collect();
-            base64::engine::general_purpose::STANDARD
-                .decode(cleaned.as_bytes())
-                .map_err(|_| "Error".to_string())
+            decode_blob_content(str_of(&blob, "content").unwrap_or("")).map_err(|_| "Error".to_string())
         },
         is_text_path,
     )
@@ -415,7 +382,7 @@ async fn push_inner(
     }
 
     let changed_count = to_push.len();
-    let entries: Vec<Value> = futures_util::stream::iter(to_push)
+    let mut tree_entries: Vec<Value> = futures_util::stream::iter(to_push)
         .map(|file| async move {
             let b64 = base64::engine::general_purpose::STANDARD.encode(&file.content);
             let blob = gh.create_blob(owner, repo, &b64).await?;
@@ -424,7 +391,6 @@ async fn push_inner(
         .buffered(5)
         .try_collect()
         .await?;
-    let mut tree_entries: Vec<Value> = entries;
     for dp in &plan.deleted {
         tree_entries.push(json!({ "path": dp, "mode": "100644", "type": "blob", "sha": null }));
     }
@@ -457,7 +423,7 @@ async fn push_inner(
                     out["pullRequestNumber"] = pr.get("number").cloned().unwrap_or(Value::Null);
                 }
                 Err(e) => {
-                    out["pullRequestError"] = json!(e.data_message.filter(|m| !m.is_empty()).unwrap_or(e.message));
+                    out["pullRequestError"] = json!(e.detail());
                 }
             }
         }
@@ -476,68 +442,42 @@ pub(super) async fn run_import(state: AppState, user_id: String, token: String, 
             Err(_) => None,
         };
         let Some(repo_data) = repo_data else {
-            return Err(AppError::json(StatusCode::FORBIDDEN, "Cannot access repository"));
+            return Err(no_repo_access());
         };
         let repo = r.repo()?;
-        let branch = if truthy(field(&body, "branch")?) {
-            opt_str(&body, "branch")?.unwrap_or("main").to_string()
-        } else {
-            str_of(&repo_data, "default_branch").filter(|b| !b.is_empty()).unwrap_or("main").to_string()
-        };
-        let sha = ref_sha(&gh.get_ref(&r.owner, repo, &format!("heads/{branch}")).await?)?;
+        let default_branch = str_of(&repo_data, "default_branch").filter(|b| !b.is_empty()).unwrap_or("main");
+        let branch = text_or(&body, "branch", default_branch)?;
+        let sha = gh.branch_head(&r.owner, repo, &branch).await?;
         let tree = gh.get_tree(&r.owner, repo, &sha, "true").await?;
         let typ: Vec<String> = tree_blobs(&tree).into_iter().map(|(p, _)| p).filter(|p| p.ends_with(".typ")).collect();
         let main_file =
             if typ.is_empty() || typ.iter().any(|p| p == "main.typ") { "main.typ".to_string() } else { typ[0].clone() };
         let reservation = crate::quota::reserve(&state.db, &state.storage, &user_id, tree_blob_bytes(&tree)).await??;
         let project_id = nanoid::nanoid!();
-        let project_name = if truthy(field(&body, "projectName")?) {
-            opt_str(&body, "projectName")?.unwrap_or(repo).to_string()
-        } else {
-            repo.to_string()
-        };
+        let project_name = text_or(&body, "projectName", repo)?;
         let (pid, name, uid, mf, f, b) =
             (project_id.clone(), project_name.clone(), user_id, main_file.clone(), full, branch);
         let max_projects = state.storage.quota().max_projects();
-        let refused = state
+        state
             .db
             .call(move |c| {
                 // D-444.9: the project count runs in the transaction that inserts the row.
                 let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-                if max_projects > 0 {
-                    let provider: Option<String> = tx
-                        .query_row("SELECT auth_provider FROM users WHERE id = ?1", [&uid], |r| r.get(0))
-                        .optional()?;
-                    let count: i64 = tx.query_row(
-                        "SELECT COUNT(*) FROM projects WHERE owner_id = ?1 AND is_template = 0",
-                        [&uid],
-                        |r| r.get(0),
-                    )?;
-                    if provider.as_deref() != Some("guest") && (count.max(0) as u64).saturating_add(1) > max_projects {
-                        return Ok(Some(crate::quota::Refusal::ProjectLimit { limit: max_projects }));
-                    }
-                }
+                check_project_limits(&tx, &uid, false, max_projects)?;
                 tx.execute(
                     "INSERT INTO projects (id, name, owner_id, main_file, github_repo_full_name, github_branch) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
                     params![pid, name, uid, mf, f, b],
                 )?;
                 tx.commit()?;
-                Ok(None)
+                Ok(())
             })
             .await?;
-        crate::quota::ensure(refused)?;
         let _guard = state.project_locks.lock(&project_id).await;
         // No history for the initial import: it is the baseline.
         let (file_count, _) = full_import(&state, &gh, &r.owner, repo, &sha, &project_id).await?;
         drop(reservation);
-        let (pid, sha2) = (project_id.clone(), sha);
-        state
-            .db
-            .call(move |c| {
-                c.execute("UPDATE projects SET github_last_sync_sha = ?1 WHERE id = ?2", params![sha2, pid])?;
-                Ok(())
-            })
-            .await?;
+        let sql = "UPDATE projects SET github_last_sync_sha = ?1 WHERE id = ?2";
+        state.db.execute(sql, (sha, project_id.clone())).await?;
         Ok(json!({
             "ok": true,
             "projectId": project_id,

@@ -19,11 +19,27 @@ fn enc(s: &str) -> String {
     utf8_percent_encode(s, ENCODE).to_string()
 }
 
+fn repo_path(owner: &str, repo: &str) -> String {
+    format!("/repos/{}/{}", enc(owner), enc(repo))
+}
+
 #[derive(Debug, Clone)]
 pub struct GithubError {
     pub status: Option<u16>,
     pub message: String,
     pub data_message: Option<String>,
+}
+
+impl GithubError {
+    /// A failure that is not an answer from GitHub.
+    pub fn local(message: impl Into<String>) -> GithubError {
+        GithubError { status: None, message: message.into(), data_message: None }
+    }
+
+    /// GitHub's own message when it sent one.
+    pub fn detail(self) -> String {
+        self.data_message.filter(|m| !m.is_empty()).unwrap_or(self.message)
+    }
 }
 
 impl std::fmt::Display for GithubError {
@@ -40,6 +56,32 @@ impl From<GithubError> for AppError {
     }
 }
 
+pub fn str_of<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
+    v.get(key).and_then(|x| x.as_str())
+}
+
+/// The sha a git ref answer points at.
+pub fn ref_sha(r: &Value) -> Result<String, GithubError> {
+    r.get("object")
+        .and_then(|o| str_of(o, "sha"))
+        .map(String::from)
+        .ok_or_else(|| GithubError::local("Cannot read properties of undefined (reading 'sha')"))
+}
+
+/// The entries of a git tree answer.
+pub fn tree_entries(tree: &Value) -> impl Iterator<Item = &Value> {
+    tree.get("tree").and_then(|t| t.as_array()).into_iter().flatten()
+}
+
+/// Blob paths with their shas from a git tree answer.
+pub fn tree_blobs(tree: &Value) -> Vec<(String, String)> {
+    let text = |it, key| str_of(it, key).filter(|s| !s.is_empty()).map(String::from);
+    tree_entries(tree)
+        .filter(|it| str_of(it, "type") == Some("blob"))
+        .filter_map(|it| Some((text(it, "path")?, text(it, "sha")?)))
+        .collect()
+}
+
 /// @octokit/request toErrorMessage for a parsed response body (`Err` = body was not JSON).
 pub fn to_error_message(data: &Result<Value, String>) -> String {
     match data {
@@ -49,7 +91,6 @@ pub fn to_error_message(data: &Result<Value, String>) -> String {
             if let Some(msg) = map.get("message") {
                 let msg = match msg {
                     Value::String(s) => s.clone(),
-                    Value::Null => "null".to_string(),
                     other => other.to_string(),
                 };
                 let suffix = match map.get("documentation_url") {
@@ -105,29 +146,19 @@ impl GithubClient {
         if let Some(b) = body {
             req = req.json(&b);
         }
-        let transport = |e: reqwest::Error| GithubError { status: None, message: e.to_string(), data_message: None };
+        let transport = |e: reqwest::Error| GithubError::local(e.to_string());
         let resp = req.send().await.map_err(transport)?;
         let status = resp.status();
         let bytes = resp.bytes().await.map_err(transport)?;
         let text = String::from_utf8_lossy(&bytes).into_owned();
-        let parsed: Result<Value, String> = match serde_json::from_str::<Value>(&text) {
-            Ok(v) => Ok(v),
-            Err(_) => Err(text),
-        };
+        let parsed = serde_json::from_str::<Value>(&text).map_err(|_| text);
         if status.is_success() {
-            return Ok(match parsed {
-                Ok(v) => v,
-                Err(t) => Value::String(t),
-            });
+            return Ok(parsed.unwrap_or_else(Value::String));
         }
-        let data_message = match &parsed {
-            Ok(v) => v.get("message").and_then(|m| m.as_str()).map(String::from),
-            Err(_) => None,
-        };
         Err(GithubError {
             status: Some(status.as_u16()),
             message: to_error_message(&parsed),
-            data_message,
+            data_message: parsed.ok().and_then(|v| str_of(&v, "message").map(String::from)),
         })
     }
 
@@ -135,53 +166,47 @@ impl GithubClient {
         self.request(reqwest::Method::GET, &p, None).await
     }
 
+    async fn post(&self, p: String, body: Value) -> Result<Value, GithubError> {
+        self.request(reqwest::Method::POST, &p, Some(body)).await
+    }
+
     pub async fn list_repos(&self) -> Result<Value, GithubError> {
         self.get("/user/repos?sort=updated&per_page=50".to_string()).await
     }
 
     pub async fn get_repo(&self, owner: &str, repo: &str) -> Result<Value, GithubError> {
-        self.get(format!("/repos/{}/{}", enc(owner), enc(repo))).await
+        self.get(repo_path(owner, repo)).await
     }
 
     pub async fn get_ref(&self, owner: &str, repo: &str, git_ref: &str) -> Result<Value, GithubError> {
-        self.get(format!("/repos/{}/{}/git/ref/{}", enc(owner), enc(repo), enc(git_ref))).await
+        self.get(format!("{}/git/ref/{}", repo_path(owner, repo), enc(git_ref))).await
+    }
+
+    /// The commit a branch points at.
+    pub async fn branch_head(&self, owner: &str, repo: &str, branch: &str) -> Result<String, GithubError> {
+        ref_sha(&self.get_ref(owner, repo, &format!("heads/{branch}")).await?)
     }
 
     pub async fn get_tree(&self, owner: &str, repo: &str, sha: &str, recursive: &str) -> Result<Value, GithubError> {
-        self.get(format!(
-            "/repos/{}/{}/git/trees/{}?recursive={}",
-            enc(owner),
-            enc(repo),
-            enc(sha),
-            enc(recursive)
-        ))
-        .await
+        self.get(format!("{}/git/trees/{}?recursive={}", repo_path(owner, repo), enc(sha), enc(recursive))).await
     }
 
     pub async fn get_blob(&self, owner: &str, repo: &str, sha: &str) -> Result<Value, GithubError> {
-        self.get(format!("/repos/{}/{}/git/blobs/{}", enc(owner), enc(repo), enc(sha))).await
+        self.get(format!("{}/git/blobs/{}", repo_path(owner, repo), enc(sha))).await
     }
 
     pub async fn get_commit(&self, owner: &str, repo: &str, sha: &str) -> Result<Value, GithubError> {
-        self.get(format!("/repos/{}/{}/git/commits/{}", enc(owner), enc(repo), enc(sha))).await
+        self.get(format!("{}/git/commits/{}", repo_path(owner, repo), enc(sha))).await
     }
 
     pub async fn create_blob(&self, owner: &str, repo: &str, content_b64: &str) -> Result<Value, GithubError> {
-        self.request(
-            reqwest::Method::POST,
-            &format!("/repos/{}/{}/git/blobs", enc(owner), enc(repo)),
-            Some(json!({ "content": content_b64, "encoding": "base64" })),
-        )
-        .await
+        let body = json!({ "content": content_b64, "encoding": "base64" });
+        self.post(format!("{}/git/blobs", repo_path(owner, repo)), body).await
     }
 
     pub async fn create_tree(&self, owner: &str, repo: &str, tree: Value, base_tree: &str) -> Result<Value, GithubError> {
-        self.request(
-            reqwest::Method::POST,
-            &format!("/repos/{}/{}/git/trees", enc(owner), enc(repo)),
-            Some(json!({ "tree": tree, "base_tree": base_tree })),
-        )
-        .await
+        let body = json!({ "tree": tree, "base_tree": base_tree });
+        self.post(format!("{}/git/trees", repo_path(owner, repo)), body).await
     }
 
     pub async fn create_commit(
@@ -192,29 +217,17 @@ impl GithubClient {
         tree: &str,
         parents: &[String],
     ) -> Result<Value, GithubError> {
-        self.request(
-            reqwest::Method::POST,
-            &format!("/repos/{}/{}/git/commits", enc(owner), enc(repo)),
-            Some(json!({ "message": message, "tree": tree, "parents": parents })),
-        )
-        .await
+        let body = json!({ "message": message, "tree": tree, "parents": parents });
+        self.post(format!("{}/git/commits", repo_path(owner, repo)), body).await
     }
 
     pub async fn update_ref(&self, owner: &str, repo: &str, git_ref: &str, sha: &str) -> Result<Value, GithubError> {
-        self.request(
-            reqwest::Method::PATCH,
-            &format!("/repos/{}/{}/git/refs/{}", enc(owner), enc(repo), enc(git_ref)),
-            Some(json!({ "sha": sha })),
-        )
-        .await
+        let path = format!("{}/git/refs/{}", repo_path(owner, repo), enc(git_ref));
+        self.request(reqwest::Method::PATCH, &path, Some(json!({ "sha": sha }))).await
     }
+
     pub async fn create_ref(&self, owner: &str, repo: &str, full_ref: &str, sha: &str) -> Result<Value, GithubError> {
-        self.request(
-            reqwest::Method::POST,
-            &format!("/repos/{}/{}/git/refs", enc(owner), enc(repo)),
-            Some(json!({ "ref": full_ref, "sha": sha })),
-        )
-        .await
+        self.post(format!("{}/git/refs", repo_path(owner, repo)), json!({ "ref": full_ref, "sha": sha })).await
     }
 
     pub async fn create_pull(
@@ -226,12 +239,8 @@ impl GithubClient {
         base: &str,
         body: &str,
     ) -> Result<Value, GithubError> {
-        self.request(
-            reqwest::Method::POST,
-            &format!("/repos/{}/{}/pulls", enc(owner), enc(repo)),
-            Some(json!({ "title": title, "head": head, "base": base, "body": body })),
-        )
-        .await
+        let body = json!({ "title": title, "head": head, "base": base, "body": body });
+        self.post(format!("{}/pulls", repo_path(owner, repo)), body).await
     }
 }
 
