@@ -14,17 +14,19 @@ use axum::{Json, Router};
 use rusqlite::params;
 use serde_json::{json, Value};
 
-use crate::auth::session::{require_auth, require_project_access};
+use crate::auth::session::authorize;
 use crate::db::models::Permission;
 use crate::error::AppError;
 use crate::guests::{guest_write_limit_error, project_owner_is_guest, GUEST_DOCUMENT_TOO_LARGE, GUEST_MAX_PROJECT_BYTES};
-use crate::history::{record_edit, DiffType, EditSource, FileChange, RecordEdit};
+use crate::history::{DiffType, EditSource, FileChange};
 use crate::http::json::{field, js_trim, JsonBody, RawBody};
-use crate::routes::projects::{bad, blocking, file_path_from, project_id_from_uri};
-use crate::security::write_budget::{refusal, WriteBudget};
-use crate::security::paths::{assert_safe_relative_path, resolve_project_path};
 use crate::quota;
+use crate::routes::project_read::file_not_found;
+use crate::routes::projects::{bad, check_path_length, file_path_from, project_id_from_uri, record};
+use crate::security::paths::assert_safe_relative_path;
+use crate::security::write_budget::refusal;
 use crate::state::AppState;
+use crate::storage::{blocking, Storage};
 use crate::ws::canonical_path;
 
 /// The longest path segment a file system takes (D-317.3).
@@ -39,12 +41,8 @@ pub fn router() -> Router<AppState> {
 }
 
 /// The 409 of D-304.
-fn exists_conflict() -> AppError {
+pub(crate) fn exists_conflict() -> AppError {
     AppError::json_code(StatusCode::CONFLICT, "A file or folder with that name already exists", "exists")
-}
-
-fn not_found() -> AppError {
-    AppError::json(StatusCode::NOT_FOUND, "File not found")
 }
 
 /// A path from the JSON body: a string, trimmed, one trailing "/" removed, non-empty and a safe
@@ -75,25 +73,6 @@ fn canonical_checked(p: &str) -> Result<String, AppError> {
     Ok(c)
 }
 
-/// Best-effort history entry (as projects.rs): a failure is logged and ignored.
-async fn record(state: &AppState, project_id: &str, user_id: &str, source: EditSource, change: FileChange) {
-    let edit = RecordEdit {
-        project_id: project_id.to_owned(),
-        user_id: Some(user_id.to_owned()),
-        source,
-        files: vec![change],
-        summary: None,
-        new_group: false,
-    };
-    if let Err(e) = record_edit(&state.db, edit).await {
-        tracing::warn!("Could not record edit history for {project_id}: {e}");
-    }
-}
-
-fn is_utf8(bytes: &[u8]) -> bool {
-    std::str::from_utf8(bytes).is_ok()
-}
-
 /// Whether a regular file sits where a parent folder of `full` is needed (inside `project_dir`).
 pub(crate) fn parent_blocked(project_dir: &FsPath, full: &FsPath) -> bool {
     full.ancestors()
@@ -109,20 +88,16 @@ fn occupied(full: &FsPath) -> bool {
 
 /// `project_files` upsert of one file row.
 async fn upsert_file_row(state: &AppState, id: &str, path: &str, size: i64) -> Result<(), AppError> {
-    let (i, p) = (id.to_owned(), path.to_owned());
     state
         .db
-        .call(move |c| {
-            c.execute(
-                "INSERT INTO project_files (id, project_id, path, is_directory, size_bytes) \
-                 VALUES (?1, ?2, ?3, 0, ?4) \
-                 ON CONFLICT(project_id, path) DO UPDATE SET size_bytes = excluded.size_bytes, \
-                 last_modified = datetime('now')",
-                params![nanoid::nanoid!(), i, p, size],
-            )?;
-            Ok(())
-        })
-        .await
+        .execute(
+            "INSERT INTO project_files (id, project_id, path, is_directory, size_bytes) VALUES (?1, ?2, ?3, 0, ?4) \
+             ON CONFLICT(project_id, path) DO UPDATE SET size_bytes = excluded.size_bytes, \
+             last_modified = datetime('now')",
+            (nanoid::nanoid!(), id.to_owned(), path.to_owned(), size),
+        )
+        .await?;
+    Ok(())
 }
 
 /// D-322.4: the bytes of a project's stored history (0 for non-guests, who are not checked).
@@ -147,7 +122,7 @@ async fn guest_history_bytes(state: &AppState, id: &str, is_guest: bool) -> Resu
 
 /// A guest's limits (Node's, via `guest_write_limit_error`) plus D-322.4: the project's stored
 /// history counts against the project cap.
-fn guest_check(st: &crate::storage::Storage, id: &str, path: &str, new: u64, history: u64) -> Result<(), AppError> {
+fn guest_check(st: &Storage, id: &str, path: &str, new: u64, history: u64) -> Result<(), AppError> {
     if let Some(e) = guest_write_limit_error(st, id, path, new)? {
         return Err(e);
     }
@@ -164,25 +139,6 @@ fn guest_check(st: &crate::storage::Storage, id: &str, path: &str, new: u64, his
     Ok(())
 }
 
-/// How many of `full`'s parent folders (below the project root) do not exist yet (D-443.5).
-fn missing_parents(project_dir: &FsPath, full: &FsPath) -> u64 {
-    let mut n = 0;
-    let mut cur = full.parent();
-    while let Some(d) = cur {
-        if d == project_dir || !d.starts_with(project_dir) || d.exists() {
-            break;
-        }
-        n += 1;
-        cur = d.parent();
-    }
-    n
-}
-
-/// D-322.1: charge the write budget; a refusal is the 429.
-fn charge(budget: &WriteBudget, user: &str, guest: bool, bytes: u64) -> Result<(), AppError> {
-    budget.take(user, guest, bytes).map_err(refusal)
-}
-
 /// D-305.
 async fn upload(
     State(state): State<AppState>,
@@ -191,90 +147,64 @@ async fn upload(
     RawBody(bytes): RawBody,
 ) -> Result<(StatusCode, Json<Value>), AppError> {
     let id = project_id_from_uri(&uri);
-    let s = require_auth(&state, &headers).await?;
-    require_project_access(&state, &s, &id, Permission::Write).await?;
+    let s = authorize(&state, &headers, &id, Permission::Write).await?;
     let file_path = file_path_from(&uri, &id, "upload")?;
-    resolve_project_path(state.storage.projects_dir(), &id, Some(&file_path))?;
+    state.storage.file_path(&id, &file_path)?;
     let file_path = canonical_checked(&file_path)?;
     // D-447.4: the destination obeys the same path limit as put_file.
-    move_path_limit(&file_path)?;
+    check_path_length(&file_path)?;
     let overwrite = uri.0.query().is_some_and(|q| {
         q.split('&').any(|kv| matches!(kv.split_once('='), Some(("overwrite", "1" | "true"))))
     });
     let guard = Arc::new(state.project_locks.lock(&id).await);
     state.collab.flush_locked(&guard, &id, Some(&file_path)).await;
     // D-434: the guest caps follow the project's owner; the write budget stays on the requester.
-    let owner_guest = project_owner_is_guest(&state.db, &id).await?;
-    let history = guest_history_bytes(&state, &id, owner_guest).await?;
-    let (budget, user) = (state.write_budget.clone(), s.user_id.clone());
+    let capped = project_owner_is_guest(&state.db, &id).await?;
+    let history = guest_history_bytes(&state, &id, capped).await?;
 
-    let bytes = bytes.to_vec();
-    let size = bytes.len();
-    let (st, i, p, is_guest) = (state.storage.clone(), id.clone(), file_path.clone(), s.is_guest);
-    let capped = owner_guest;
-    let new_utf8 = is_utf8(&bytes);
-    let b = bytes.clone();
+    let size = bytes.len() as u64;
+    let new_text = std::str::from_utf8(&bytes).ok().map(str::to_owned);
     // Path checks first (nothing written); the quota is asked next, then the budget and the write.
-    let (st1, i1, p1) = (state.storage.clone(), id.clone(), file_path.clone());
-    let (existed, replaced, new_dirs) = blocking(move || {
-        let full = resolve_project_path(st1.projects_dir(), &i1, Some(&p1))?;
-        let project_dir = resolve_project_path(st1.projects_dir(), &i1, None)?;
-        let meta = std::fs::metadata(&full).ok();
-        if meta.as_ref().is_some_and(|m| m.is_dir()) {
-            return Err(exists_conflict());
-        }
-        let existed = meta.is_some();
-        if existed && !overwrite {
-            return Err(exists_conflict());
-        }
-        if parent_blocked(&project_dir, &full) {
-            return Err(exists_conflict());
-        }
-        let replaced = meta.map_or(0, |m| m.len());
-        Ok((existed, replaced, missing_parents(&project_dir, &full)))
-    })
-    .await?;
+    let (existed, replaced, new_dirs) = state
+        .storage
+        .with_path(&id, &file_path, move |st, id, path| {
+            let full = st.file_path(id, path)?;
+            let meta = std::fs::metadata(&full).ok();
+            let in_the_way = meta.as_ref().is_some_and(|m| m.is_dir() || !overwrite);
+            if in_the_way || parent_blocked(&st.project_dir(id)?, &full) {
+                return Err(exists_conflict());
+            }
+            Ok((meta.is_some(), meta.map_or(0, |m| m.len()), st.missing_parents(id, path)?))
+        })
+        .await?;
     // D-443.5: the account quota, before the budget so a refused write does not use it.
-    let cost = quota::write_cost(&file_path, size as u64, replaced, !existed, new_dirs);
-    let file_cost = quota::file_cost(size as u64, !existed, new_dirs);
+    let cost = quota::write_cost(&file_path, size, replaced, !existed, new_dirs);
+    let file_cost = quota::file_cost(size, !existed, new_dirs);
     quota::ensure(quota::check_project_write_file(&state.db, &state.storage, &id, cost, replaced, file_cost).await?)?;
-    let old = blocking(move || {
-        if capped {
-            guest_check(&st, &i, &p, b.len() as u64, history)?;
-        }
-        charge(&budget, &user, is_guest, b.len() as u64)?;
-        let old = if existed && new_utf8 {
-            st.read_bytes(&i, &p)?.and_then(|o| String::from_utf8(o).ok())
-        } else {
-            None
-        };
-        st.write_file(&i, &p, &b)?;
-        Ok(old)
-    })
-    .await?;
+    let (budget, user, is_guest, keep_old) = (state.write_budget.clone(), s.user_id.clone(), s.is_guest, new_text.is_some());
+    let old = state
+        .storage
+        .with_path(&id, &file_path, move |st, id, path| {
+            if capped {
+                guest_check(st, id, path, size, history)?;
+            }
+            // D-322.1.
+            budget.take(&user, is_guest, size).map_err(refusal)?;
+            let old = if existed && keep_old { st.read_bytes(id, path)? } else { None };
+            st.write_file(id, path, &bytes)?;
+            Ok(old.and_then(|old| String::from_utf8(old).ok()))
+        })
+        .await?;
     state.thumbnails.notify_project_changed(&id);
     // D-300: an open document takes uploaded text.
     state.collab.reload_locked(&guard, &id, Some(&file_path)).await;
 
-    if new_utf8 {
-        let text = String::from_utf8(bytes).unwrap_or_default();
-        if !existed {
-            let change = FileChange {
-                path: file_path.clone(),
-                diff_type: DiffType::Create,
-                old_content: None,
-                new_content: Some(text),
-            };
-            record(&state, &id, &s.user_id, EditSource::FileCreate, change).await;
-        } else if old.as_deref().is_some_and(|o| o != text) {
-            let change = FileChange {
-                path: file_path.clone(),
-                diff_type: DiffType::Modify,
-                old_content: old,
-                new_content: Some(text),
-            };
-            record(&state, &id, &s.user_id, EditSource::Edit, change).await;
-        }
+    // An overwrite is recorded when both texts are known and differ.
+    if new_text.is_some() && (!existed || (old.is_some() && old != new_text)) {
+        let (source, diff_type) =
+            if existed { (EditSource::Edit, DiffType::Modify) } else { (EditSource::FileCreate, DiffType::Create) };
+        let change = FileChange { path: file_path.clone(), diff_type, old_content: old, new_content: new_text };
+        record(&state, &id, &s.user_id, source, change).await;
     }
     upsert_file_row(&state, &id, &file_path, size as i64).await?;
     let status = if existed { StatusCode::OK } else { StatusCode::CREATED };
@@ -289,12 +219,11 @@ async fn move_path(
     JsonBody(body): JsonBody,
 ) -> Result<Json<Value>, AppError> {
     let id = project_id_from_uri(&uri);
-    let s = require_auth(&state, &headers).await?;
-    require_project_access(&state, &s, &id, Permission::Write).await?;
+    authorize(&state, &headers, &id, Permission::Write).await?;
     let from = json_path(&body, "from")?;
     let to = json_path(&body, "to")?;
-    let from_full = resolve_project_path(state.storage.projects_dir(), &id, Some(&from))?;
-    let to_full = resolve_project_path(state.storage.projects_dir(), &id, Some(&to))?;
+    let from_full = state.storage.file_path(&id, &from)?;
+    let to_full = state.storage.file_path(&id, &to)?;
     if from == to || from_full == to_full {
         return Err(bad("Source and destination are the same"));
     }
@@ -305,32 +234,24 @@ async fn move_path(
     state.collab.flush_locked(&guard, &id, Some(&from)).await;
     state.collab.flush_locked(&guard, &id, Some(&to)).await;
 
-    let (st, i, ff, tf, t) = (state.storage.clone(), id.clone(), from_full.clone(), to_full.clone(), to.clone());
-    let new_dirs = blocking(move || {
-        let project_dir = resolve_project_path(st.projects_dir(), &i, None)?;
-        if !occupied(&ff) {
-            return Err(not_found());
-        }
-        if occupied(&tf) || parent_blocked(&project_dir, &tf) {
-            return Err(exists_conflict());
-        }
-        // D-446.2: the destination and every moved descendant pass the put_file path limit.
-        move_path_limit(&t)?;
-        if ff.is_dir() {
-            check_descendant_paths(&ff, &t)?;
-        }
-        let mut n = 0u64;
-        let mut cur = tf.parent();
-        while let Some(d) = cur {
-            if d == project_dir || !d.starts_with(&project_dir) || d.exists() {
-                break;
+    let (source, target) = (from_full.clone(), to_full.clone());
+    let new_dirs = state
+        .storage
+        .with_path(&id, &to, move |st, id, to| {
+            if !occupied(&source) {
+                return Err(file_not_found());
             }
-            n += 1;
-            cur = d.parent();
-        }
-        Ok(n)
-    })
-    .await?;
+            if occupied(&target) || parent_blocked(&st.project_dir(id)?, &target) {
+                return Err(exists_conflict());
+            }
+            // D-446.2: the destination and every moved descendant pass the put_file path limit.
+            check_path_length(to)?;
+            if source.is_dir() {
+                check_descendant_paths(&source, to)?;
+            }
+            st.missing_parents(id, to)
+        })
+        .await?;
     if new_dirs > 0 {
         quota::ensure(quota::check_project_write(&state.db, &state.storage, &id, quota::BLOCK * new_dirs, 0).await?)?;
     }
@@ -367,14 +288,6 @@ async fn move_path(
     Ok(Json(json!({ "ok": true, "from": from, "to": to, "mainFile": main_file })))
 }
 
-/// D-444.5: at most 32 segments and 1024 bytes (the rule of put_file).
-fn move_path_limit(path: &str) -> Result<(), AppError> {
-    if path.len() > 1024 || path.split('/').filter(|s| !s.is_empty()).count() > 32 {
-        return Err(bad("Path too long"));
-    }
-    Ok(())
-}
-
 /// Every path under the folder `dir`, once it sits at `dest`, passes the limit.
 fn check_descendant_paths(dir: &FsPath, dest: &str) -> Result<(), AppError> {
     let mut stack = vec![(dir.to_path_buf(), dest.to_owned())];
@@ -382,7 +295,7 @@ fn check_descendant_paths(dir: &FsPath, dest: &str) -> Result<(), AppError> {
         let Ok(rd) = std::fs::read_dir(&d) else { continue };
         for e in rd.flatten() {
             let child = format!("{rel}/{}", e.file_name().to_string_lossy());
-            move_path_limit(&child)?;
+            check_path_length(&child)?;
             if e.file_type().is_ok_and(|t| t.is_dir()) {
                 stack.push((e.path(), child));
             }
@@ -462,16 +375,15 @@ async fn duplicate(
     JsonBody(body): JsonBody,
 ) -> Result<(StatusCode, Json<Value>), AppError> {
     let id = project_id_from_uri(&uri);
-    let s = require_auth(&state, &headers).await?;
-    require_project_access(&state, &s, &id, Permission::Write).await?;
+    let s = authorize(&state, &headers, &id, Permission::Write).await?;
     let from = json_path(&body, "from")?;
     let explicit_to = match field(&body, "to")? {
         None | Some(Value::Null) => None,
         Some(_) => Some(json_path(&body, "to")?),
     };
-    resolve_project_path(state.storage.projects_dir(), &id, Some(&from))?;
+    state.storage.file_path(&id, &from)?;
     if let Some(t) = &explicit_to {
-        resolve_project_path(state.storage.projects_dir(), &id, Some(t))?;
+        state.storage.file_path(&id, t)?;
     }
     let guard = Arc::new(state.project_locks.lock(&id).await);
     // The copy gets the live text.
@@ -480,59 +392,51 @@ async fn duplicate(
         state.collab.flush_locked(&guard, &id, Some(t)).await;
     }
     // D-434: the guest caps follow the project's owner; the write budget stays on the requester.
-    let owner_guest = project_owner_is_guest(&state.db, &id).await?;
-    let history = guest_history_bytes(&state, &id, owner_guest).await?;
-    let (budget, user) = (state.write_budget.clone(), s.user_id.clone());
-    let (st, i, f, is_guest) = (state.storage.clone(), id.clone(), from.clone(), s.is_guest);
-    let capped = owner_guest;
-    let (to, data, new_dirs) = blocking(move || {
-        let project_dir = resolve_project_path(st.projects_dir(), &i, None)?;
-        let from_full = resolve_project_path(st.projects_dir(), &i, Some(&f))?;
-        match std::fs::metadata(&from_full) {
-            Ok(m) if m.is_dir() => return Err(bad("Only files can be duplicated")),
-            Ok(_) => {}
-            Err(_) => return Err(not_found()),
-        }
-        let taken = |p: &str| {
-            resolve_project_path(st.projects_dir(), &i, Some(p)).map(|full| occupied(&full)).unwrap_or(true)
-        };
-        let to = match explicit_to {
-            Some(t) => {
-                if taken(&t) {
-                    return Err(exists_conflict());
-                }
-                t
+    let capped = project_owner_is_guest(&state.db, &id).await?;
+    let history = guest_history_bytes(&state, &id, capped).await?;
+    let (to, data, new_dirs) = state
+        .storage
+        .with_path(&id, &from, move |st, id, from| {
+            let source = std::fs::metadata(st.file_path(id, from)?).map_err(|_| file_not_found())?;
+            if source.is_dir() {
+                return Err(bad("Only files can be duplicated"));
             }
-            None => pick_copy_name(&f, taken).ok_or_else(exists_conflict)?,
-        };
-        // D-447.4: the destination obeys the same path limit as put_file.
-        move_path_limit(&to)?;
-        let to_full = resolve_project_path(st.projects_dir(), &i, Some(&to))?;
-        if parent_blocked(&project_dir, &to_full) {
-            return Err(exists_conflict());
-        }
-        let data = st.read_bytes(&i, &f)?.ok_or_else(not_found)?;
-        if capped {
-            guest_check(&st, &i, &to, data.len() as u64, history)?;
-        }
-        Ok((to, data, missing_parents(&project_dir, &to_full)))
-    })
-    .await?;
+            let taken = |p: &str| st.file_path(id, p).map_or(true, |full| occupied(&full));
+            let to = match explicit_to {
+                Some(to) if taken(&to) => return Err(exists_conflict()),
+                Some(to) => to,
+                None => pick_copy_name(from, taken).ok_or_else(exists_conflict)?,
+            };
+            // D-447.4: the destination obeys the same path limit as put_file.
+            check_path_length(&to)?;
+            if parent_blocked(&st.project_dir(id)?, &st.file_path(id, &to)?) {
+                return Err(exists_conflict());
+            }
+            let data = st.read_bytes(id, from)?.ok_or_else(file_not_found)?;
+            if capped {
+                guest_check(st, id, &to, data.len() as u64, history)?;
+            }
+            let new_dirs = st.missing_parents(id, &to)?;
+            Ok((to, data, new_dirs))
+        })
+        .await?;
     // D-443.5: the copy's cost (its file, one block per folder it creates) is reserved until it is done.
-    let cost = quota::write_cost(&to, data.len() as u64, 0, true, new_dirs);
-    let file_cost = quota::file_cost(data.len() as u64, true, new_dirs);
+    let size = data.len() as u64;
+    let cost = quota::write_cost(&to, size, 0, true, new_dirs);
+    let file_cost = quota::file_cost(size, true, new_dirs);
     let _reservation = quota::reserve_project_file(&state.db, &state.storage, &id, cost, 0, file_cost).await??;
-    let (st, i, t, d) = (state.storage.clone(), id.clone(), to.clone(), data.clone());
-    blocking(move || {
-        charge(&budget, &user, is_guest, d.len() as u64)?;
-        st.write_file(&i, &t, &d)?;
-        Ok(())
-    })
-    .await?;
+    let (budget, user, is_guest) = (state.write_budget.clone(), s.user_id.clone(), s.is_guest);
+    state
+        .storage
+        .with_path(&id, &to, move |st, id, to| {
+            budget.take(&user, is_guest, size).map_err(refusal)?;
+            st.write_file(id, to, &data)
+        })
+        .await?;
     state.thumbnails.notify_project_changed(&id);
     state.collab.reload_locked(&guard, &id, Some(&to)).await;
     // D-322.3: no history entry; the copied text is already in the source's history.
-    upsert_file_row(&state, &id, &to, data.len() as i64).await?;
+    upsert_file_row(&state, &id, &to, size as i64).await?;
     Ok((StatusCode::CREATED, Json(json!({ "ok": true, "path": to }))))
 }
 

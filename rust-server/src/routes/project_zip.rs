@@ -24,7 +24,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, DateTime as ZipTime, ZipArchive, ZipWriter};
 
-use crate::auth::session::{require_auth, require_project_access};
+use crate::auth::session::{authorize, require_auth};
 use crate::db::models::Permission;
 use crate::error::AppError;
 use crate::guests::{
@@ -813,8 +813,7 @@ async fn export_zip(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Response, AppError> {
-    let s = require_auth(&state, &headers).await?;
-    require_project_access(&state, &s, &id, Permission::Read).await?;
+    let s = authorize(&state, &headers, &id, Permission::Read).await?;
     let guard = UserExportGuard::acquire(&s.user_id)
         .ok_or_else(|| AppError::json(StatusCode::TOO_MANY_REQUESTS, "An export is already in progress."))?;
     let ip = ip_bucket(&client_ip(&headers, Some(peer), &state.config.trusted_proxies));

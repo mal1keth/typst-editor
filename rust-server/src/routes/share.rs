@@ -665,8 +665,7 @@ async fn shared_file(
     if let Some(r) = removed_answer(&state, &headers, &link).await? {
         return Ok(r);
     }
-    let st = state.clone();
-    Ok(file_response(&st, &link.project_id, &tail).await)
+    file_response(&state, &link.project_id, &tail).await
 }
 
 #[cfg(test)]
