@@ -1,4 +1,4 @@
-import { collectComments, collectErrors, leaves, parseTypst } from "./typstSyntax";
+import { collectComments, collectErrors, isDisplayEquation, leaves, parseTypst, trailingContent, walk } from "./typstSyntax";
 import type { Leaf, TNode } from "./typstSyntax";
 
 /**
@@ -87,11 +87,6 @@ function fail(reason: string): Validation {
   return { ok: false, reason };
 }
 
-function walk(node: TNode, parent: TNode | null, fn: (n: TNode, parent: TNode | null) => void): void {
-  fn(node, parent);
-  for (const c of node.children) walk(c, node, fn);
-}
-
 function overlaps(aFrom: number, aTo: number, bFrom: number, bTo: number): boolean {
   if (aFrom === aTo) return bFrom <= aFrom && aFrom <= bTo;
   if (bFrom === bTo) return aFrom <= bFrom && bFrom <= aTo;
@@ -123,7 +118,7 @@ function lowerBound(list: Leaf[], pos: number): number {
 }
 
 /** The non-empty leaf that contains the character at pos. */
-function leafAt(list: Leaf[], pos: number): Leaf | null {
+export function leafAt(list: Leaf[], pos: number): Leaf | null {
   for (let i = lowerBound(list, pos + 1); i < list.length; i++) {
     const l = list[i]!;
     if (l.from > pos) return null;
@@ -138,12 +133,12 @@ function sameKind(a: string, b: string): boolean {
   return norm(a) === norm(b);
 }
 
-/** (d): is there a leaf of `after` that contains [from, to] with this kind and path (null: any path)? */
-function hasLeaf(list: Leaf[], from: number, to: number, kind: string, path: string | null): boolean {
+/** (d): is there a leaf of `after` that contains [from, to] with this kind? */
+function hasLeaf(list: Leaf[], from: number, to: number, kind: string): boolean {
   for (let i = lowerBound(list, from); i < list.length; i++) {
     const l = list[i]!;
     if (l.from > from) break;
-    if (l.from <= from && to <= l.to && sameKind(l.kind, kind) && (path === null || l.path === path)) return true;
+    if (to <= l.to && sameKind(l.kind, kind)) return true;
   }
   return false;
 }
@@ -162,111 +157,73 @@ function lineText(text: string, list: Leaf[], from: number, to: number): string 
   return out.replace(/\s+/g, " ").trim();
 }
 
-function checkWrap(after: string, root: TNode, e: Extract<Expectation, { type: "wrap" }>): string | null {
-  let found = false;
-  let problem = "no wrapper node";
-  walk(root, null, (n, parent) => {
-    if (found) return;
-    if (e.form === "markup") {
-      if (n.kind !== e.node || n.from !== e.wrapFrom || n.to !== e.wrapTo) return;
-      if (!parent || parent.kind !== "Markup") {
-        problem = "wrapper is not in markup";
-        return;
-      }
-      const first = n.children[0];
-      const last = n.children[n.children.length - 1];
-      if (!first || !last || first === last) {
-        problem = "wrapper has no delimiters";
-        return;
-      }
-      if (e.node === "Raw" && (first.kind !== "RawDelim" || first.to - first.from !== 1 || last.kind !== "RawDelim")) {
-        problem = "not inline raw";
-        return;
-      }
-      if (e.node === "Equation" && (n.children[1]?.kind === "Space" || n.children[n.children.length - 2]?.kind === "Space")) {
-        problem = "not an inline equation";
-        return;
-      }
-      if (first.to !== e.selFrom || last.from !== e.selTo) {
-        problem = "wrapper content does not cover the selection";
-        return;
-      }
-      found = true;
-      return;
-    }
-    // Function form: a Hash at wrapFrom, then a FuncCall ending at the `]`.
-    if (n.kind !== "Hash" || n.from !== e.wrapFrom) return;
-    if (!parent || parent.kind !== "Markup") {
-      problem = "function call is not in markup";
-      return;
-    }
-    const idx = parent.children.indexOf(n);
-    const call = parent.children[idx + 1];
-    if (!call || call.kind !== "FuncCall" || call.to !== e.wrapTo) {
-      problem = "the call does not end at its closing bracket";
-      return;
-    }
-    const ident = call.children[0];
-    if (!ident || ident.kind !== "Ident" || after.slice(ident.from, ident.to) !== e.name) {
-      problem = "wrong function";
-      return;
-    }
-    const args = call.children[call.children.length - 1];
-    const block = args?.children[args.children.length - 1];
-    const lb = block?.children[0];
-    const rb = block?.children[block.children.length - 1];
-    if (
-      !args ||
-      args.kind !== "Args" ||
-      !block ||
-      block.kind !== "ContentBlock" ||
-      !lb ||
-      !rb ||
-      lb.kind !== "LeftBracket" ||
-      rb.kind !== "RightBracket" ||
-      lb.to !== e.selFrom ||
-      rb.from !== e.selTo
-    ) {
-      problem = "content block does not cover the selection";
-      return;
-    }
-    found = true;
+/** The first node (parents first) that `test` accepts, and its parent. */
+function findNode(root: TNode, test: (n: TNode) => boolean): { node: TNode; parent: TNode | null } | null {
+  let found: { node: TNode; parent: TNode | null } | null = null;
+  walk(root, (node, parent) => {
+    if (!found && test(node)) found = { node, parent };
   });
-  return found ? null : problem;
+  return found;
+}
+
+function checkWrap(after: string, root: TNode, e: Extract<Expectation, { type: "wrap" }>): string | null {
+  if (e.form === "markup") {
+    const hit = findNode(root, (n) => n.kind === e.node && n.from === e.wrapFrom && n.to === e.wrapTo);
+    if (!hit) return "no wrapper node";
+    if (hit.parent?.kind !== "Markup") return "wrapper is not in markup";
+    const first = hit.node.children[0];
+    const last = hit.node.children.at(-1);
+    if (!first || !last || first === last) return "wrapper has no delimiters";
+    if (e.node === "Raw" && (first.kind !== "RawDelim" || first.to - first.from !== 1 || last.kind !== "RawDelim")) return "not inline raw";
+    if (isDisplayEquation(hit.node)) return "not an inline equation";
+    if (first.to !== e.selFrom || last.from !== e.selTo) return "wrapper content does not cover the selection";
+    return null;
+  }
+  // Function form: a Hash at wrapFrom, then a FuncCall ending at the `]`.
+  const hit = findNode(root, (n) => n.kind === "Hash" && n.from === e.wrapFrom);
+  if (!hit) return "no wrapper node";
+  if (hit.parent?.kind !== "Markup") return "function call is not in markup";
+  const call = hit.parent.children[hit.parent.children.indexOf(hit.node) + 1];
+  if (call?.kind !== "FuncCall" || call.to !== e.wrapTo) return "the call does not end at its closing bracket";
+  const ident = call.children[0];
+  if (ident?.kind !== "Ident" || after.slice(ident.from, ident.to) !== e.name) return "wrong function";
+  const content = trailingContent(call);
+  if (content?.from !== e.selFrom || content.to !== e.selTo) return "content block does not cover the selection";
+  return null;
 }
 
 const lineItemCache = new WeakMap<TNode, Map<number, TNode>>();
+
 /**
  * D-059(e): the first line item (in tree order) starting at each position,
  * built once per tree rather than walked once per target line.
  */
 function lineItemsOf(root: TNode): Map<number, TNode> {
-  let m = lineItemCache.get(root);
-  if (m) return m;
+  const cached = lineItemCache.get(root);
+  if (cached) return cached;
   const items = new Map<number, TNode>();
-  walk(root, null, (n) => {
+  walk(root, (n) => {
     if (LINE_ITEM_KINDS.has(n.kind) && !items.has(n.from)) items.set(n.from, n);
   });
   lineItemCache.set(root, items);
-  m = items;
-  return m;
+  return items;
+}
+
+/** The number of `=` in a heading's marker (0: no marker). */
+function headingLevel(heading: TNode): number {
+  const marker = heading.children[0];
+  return marker?.kind === "HeadingMarker" ? marker.to - marker.from : 0;
 }
 
 function lineStartsWith(after: string, root: TNode, line: TargetLine): string | null {
   let start = line.afterFrom;
   while (start < line.afterTo && /[ \t]/.test(after.charAt(start))) start++;
-  const found = lineItemsOf(root).get(start) ?? null;
+  const found = lineItemsOf(root).get(start);
   const k = line.kind;
   if (k.type === "plain") return found ? `line became a ${found.kind}` : null;
   const want = k.type === "heading" ? "Heading" : k.type === "list" ? "ListItem" : "EnumItem";
-  if (!found || found.kind !== want) return `line is not a ${want}`;
-  if (k.type === "heading") {
-    const marker = found.children[0];
-    if (!marker || marker.kind !== "HeadingMarker" || marker.to - marker.from !== k.level) {
-      return "wrong heading level";
-    }
-  }
-  return null;
+  if (found?.kind !== want) return `line is not a ${want}`;
+  return k.type === "heading" && headingLevel(found) !== k.level ? "wrong heading level" : null;
 }
 
 /** D-044(a) per-character check for the given parts; null when fine. */
@@ -383,12 +340,6 @@ function isBlockRaw(n: TNode, text: string): boolean {
   return n.kind === "Raw" && text.slice(n.from, n.to).includes("\n");
 }
 
-function isDisplayEquation(n: TNode): boolean {
-  if (n.kind !== "Equation" || n.children.length < 3) return false;
-  return n.children[1]!.kind === "Space" || n.children[n.children.length - 2]!.kind === "Space";
-}
-
-
 /** A dotted name (`math.equation`) of identifiers, or null for anything else (a method chain, a call). */
 function dottedName(n: TNode, text: string): string | null {
   if (n.kind === "Ident") return text.slice(n.from, n.to);
@@ -415,12 +366,12 @@ function isBlockCall(next: TNode, text: string): boolean {
   if (name === null) return false;
   if (BLOCK_FUNCS.has(name)) return true;
   if (!BLOCK_WHEN_BLOCK_TRUE.has(name)) return false;
-  const args = next.children[next.children.length - 1];
-  if (!args || args.kind !== "Args") return false;
+  const args = next.children.at(-1);
+  if (args?.kind !== "Args") return false;
   return args.children.some((a) => {
     if (a.kind !== "Named") return false;
     const ident = a.children[0];
-    const value = a.children[a.children.length - 1];
+    const value = a.children.at(-1);
     return (
       ident?.kind === "Ident" &&
       text.slice(ident.from, ident.to) === "block" &&
@@ -432,79 +383,52 @@ function isBlockCall(next: TNode, text: string): boolean {
 
 const BLOCK_CHILDREN = new Set(["Parbreak", "ListItem", "EnumItem", "TermItem", "Heading"]);
 
-/** The content blocks a `#` in markup introduces: `#[…]`, or the `[…]` arguments of a call. */
-function contentArgs(next: TNode): TNode[] {
+/**
+ * The content blocks a `#` in markup introduces: `#[…]`, or the `[…]`
+ * arguments of a call; with `named`, also `caption: […]` (D-058(h)).
+ */
+function contentArgs(next: TNode, named = false): TNode[] {
   if (next.kind === "ContentBlock") return [next];
-  if (next.kind !== "FuncCall") return [];
-  const args = next.children[next.children.length - 1];
-  return args && args.kind === "Args" ? args.children.filter((c) => c.kind === "ContentBlock") : [];
-}
-
-/** D-058(h): every content argument of a call, named (`caption: [..]`) or not. */
-function allContentArgs(next: TNode): TNode[] {
-  if (next.kind === "ContentBlock") return [next];
-  if (next.kind !== "FuncCall") return [];
-  const args = next.children[next.children.length - 1];
-  if (!args || args.kind !== "Args") return [];
-  const out: TNode[] = [];
-  for (const c of args.children) {
-    if (c.kind === "ContentBlock") out.push(c);
-    else if (c.kind === "Named") {
-      const v = c.children[c.children.length - 1];
-      if (v && v.kind === "ContentBlock") out.push(v);
-    }
-  }
-  return out;
+  const args = next.kind === "FuncCall" ? next.children.at(-1) : undefined;
+  if (args?.kind !== "Args") return [];
+  return args.children
+    .map((arg) => (named && arg.kind === "Named" ? (arg.children.at(-1) ?? arg) : arg))
+    .filter((arg) => arg.kind === "ContentBlock");
 }
 
 function markupOf(block: TNode): TNode | null {
   return block.children.find((c) => c.kind === "Markup") ?? null;
 }
 
-/** D-053(a): does this markup hold block-level content (directly, or in a content block it holds)? */
-function holdsBlocks(markup: TNode, text: string): boolean {
-  const kids = markup.children;
-  for (let i = 0; i < kids.length; i++) {
-    const n = kids[i]!;
+/** D-053(a): does this content block hold block-level content (directly, or in a content block inside it)? */
+function holdsBlocks(block: TNode, text: string): boolean {
+  const kids = markupOf(block)?.children ?? [];
+  return kids.some((n, i) => {
     if (BLOCK_CHILDREN.has(n.kind) || isBlockRaw(n, text) || isDisplayEquation(n)) return true;
-    if (n.kind !== "Hash") continue;
     const next = kids[i + 1];
-    if (!next) continue;
-    if (isBlockCall(next, text)) return true;
-    if (containerArgs(next, text).length > 0) return true;
-  }
-  return false;
-}
-
-/** The content blocks after a `#` that hold block-level content: they are block containers. */
-function containerArgs(next: TNode, text: string): TNode[] {
-  const out: TNode[] = [];
-  for (const cb of contentArgs(next)) {
-    const m = markupOf(cb);
-    if (m && holdsBlocks(m, text)) out.push(cb);
-  }
-  return out;
+    if (n.kind !== "Hash" || !next) return false;
+    return isBlockCall(next, text) || contentArgs(next).some((cb) => holdsBlocks(cb, text));
+  });
 }
 
 /** D-053: every content block that holds block-level content (a block container). */
 export function containerBlocks(root: TNode, text: string): TNode[] {
-  remember(text, root);
   const out: TNode[] = [];
-  walk(root, null, (n) => {
-    if (n.kind !== "ContentBlock") return;
-    const m = markupOf(n);
-    if (m && holdsBlocks(m, text)) out.push(n);
+  walk(root, (n) => {
+    if (n.kind === "ContentBlock" && holdsBlocks(n, text)) out.push(n);
   });
   return out;
 }
 
-/** Blocks in document order (by start). */
-export function collectBlocks(root: TNode, text: string): Block[] {
-  remember(text, root);
-  return blocksOf(root, text);
+/** An item's or heading's block before its content is added: up to the marker, with the content after its space. */
+function markerEnds(n: TNode): { to: number; contentFrom: number } {
+  const to = n.children[0]?.to ?? n.from;
+  const space = n.children[1];
+  return { to, contentFrom: space?.kind === "Space" ? space.to : to };
 }
 
-function blocksOf(root: TNode, text: string): Block[] {
+/** Blocks in document order (by start). */
+export function collectBlocks(root: TNode, text: string): Block[] {
   const out: Block[] = [];
   // Typst flattens content blocks: a paragraph runs on into, and out of, a
   // content block until a parbreak or a block element ends it. So the open
@@ -537,35 +461,15 @@ function blocksOf(root: TNode, text: string): Block[] {
         case "EnumItem":
         case "TermItem": {
           state.para = null;
-          const marker = n.children[0];
-          const space = n.children[1];
-          const markerEnd = marker ? marker.to : n.from;
-          const b: Block = {
-            kind: `${n.kind}:${depth + 1}`,
-            scope,
-            from: n.from,
-            to: markerEnd,
-            contentFrom: space && space.kind === "Space" ? space.to : markerEnd,
-          };
+          const b: Block = { kind: `${n.kind}:${depth + 1}`, scope, from: n.from, ...markerEnds(n) };
           out.push(b);
           for (const c of n.children) if (c.kind === "Markup") visit(c, b, depth + 1, scope);
           break;
         }
-        case "Heading": {
+        case "Heading":
           state.para = null;
-          const marker = n.children[0];
-          const space = n.children[1];
-          const level = marker && marker.kind === "HeadingMarker" ? marker.to - marker.from : 0;
-          const markerEnd = marker ? marker.to : n.from;
-          out.push({
-            kind: `Heading:${level}`,
-            scope,
-            from: n.from,
-            to: n.to,
-            contentFrom: space && space.kind === "Space" ? space.to : markerEnd,
-          });
+          out.push({ kind: `Heading:${headingLevel(n)}`, scope, from: n.from, to: n.to, contentFrom: markerEnds(n).contentFrom });
           break;
-        }
         case "Hash": {
           const next = kids[i + 1];
           if (!next) {
@@ -573,7 +477,7 @@ function blocksOf(root: TNode, text: string): Block[] {
             break;
           }
           const semi = kids[i + 2];
-          const end = semi && semi.kind === "Semicolon" && semi.from === next.to ? semi.to : next.to;
+          const end = semi?.kind === "Semicolon" && semi.from === next.to ? semi.to : next.to;
           i += end === next.to ? 1 : 2;
           if (CODE_STATEMENTS.has(next.kind)) break; // renders nothing
           if (isBlockCall(next, text)) {
@@ -581,7 +485,7 @@ function blocksOf(root: TNode, text: string): Block[] {
             out.push({ kind: "x", scope, from: n.from, to: end, contentFrom: n.from });
             // D-058(h): each content argument is its own scope of paragraphs
             // (its text never joins text outside the call).
-            for (const cb of allContentArgs(next)) {
+            for (const cb of contentArgs(next, true)) {
               const m = markupOf(cb);
               if (m) visit(m, null, 0, `${scope}/${cb.from}`);
               state.para = null;
@@ -596,18 +500,16 @@ function blocksOf(root: TNode, text: string): Block[] {
             extend(n.from, end);
             const open = state.para;
             for (const cb of contentArgs(next)) {
-              const m = markupOf(cb);
-              if (m && holdsBlocks(m, text)) {
-                state.para = null;
-                visit(m, null, 0, `${scope}/${cb.from}`);
-              }
+              if (!holdsBlocks(cb, text)) continue;
+              state.para = null;
+              visit(markupOf(cb)!, null, 0, `${scope}/${cb.from}`);
             }
             state.para = open;
             break;
           }
           // D-053(a), D-057(c): any other content block holding blocks is a
           // flattening block container.
-          if (containerArgs(next, text).length > 0) {
+          if (contentArgs(next).some((cb) => holdsBlocks(cb, text))) {
             for (const cb of contentArgs(next)) {
               const m = markupOf(cb);
               if (m) visit(m, owner, 0, `${scope}/${cb.from}`);
@@ -700,8 +602,8 @@ function blockProblem(
   parts: EditPart[],
   base = 0,
 ): string | null {
-  const bb = blocksOf(beforeRoot, before);
-  const ba = blocksOf(afterRoot, after);
+  const bb = collectBlocks(beforeRoot, before);
+  const ba = collectBlocks(afterRoot, after);
   for (const b of ba) b.scope = scopeInBefore(b.scope, before, after, parts);
   const inB = blockIndex(bb, before.length);
   const inA = blockIndex(ba, after.length);
@@ -785,32 +687,31 @@ function blockProblem(
     if (source.get(a) !== TARGET) return `text at ${c + base} moved into a block`;
   }
   // Blocks with no kept text: only an edit's own blocks, which must match.
-  const lost = bb
-    .map((b, i) => (!target[i] && !image.has(i) ? i : -1))
-    .filter((i) => i >= 0);
-  const born = ba.map((_, i) => (!source.has(i) ? i : -1)).filter((i) => i >= 0);
-  const kinds = (bs: Block[], is: number[]) => is.map((i) => key(bs[i]!)).join(" ");
-  if (kinds(bb, lost) === kinds(ba, born)) return null;
+  const lost = bb.filter((_, i) => !target[i] && !image.has(i));
+  const born = ba.filter((_, i) => !source.has(i));
+  const lostKinds = lost.map(key).join(" ");
+  const bornKinds = born.map(key).join(" ");
+  if (lostKinds === bornKinds) return null;
   // A wrapper that held a whole block may vanish with nothing left in its place.
   const vanish =
     born.length === 0 &&
-    lost.every((i) =>
+    lost.every((b) =>
       parts.some(
         (p) =>
           !isLinePart(p) &&
-          p.span.beforeFrom <= bb[i]!.from &&
-          bb[i]!.to <= p.span.beforeTo &&
+          p.span.beforeFrom <= b.from &&
+          b.to <= p.span.beforeTo &&
           after.slice(p.span.afterFrom, p.span.afterTo).trim() === "",
       ),
     );
   if (vanish) return null;
-  return `block structure changed: [${kinds(bb, lost)}] -> [${kinds(ba, born)}]`;
+  return `block structure changed: [${lostKinds}] -> [${bornKinds}]`;
 }
 
 /** Code statements and labels, by kind and text: an edit must not add, drop or change any. */
 function scopeSignature(root: TNode, text: string): string {
   const out: string[] = [];
-  walk(root, null, (n) => {
+  walk(root, (n) => {
     if (CODE_STATEMENTS.has(n.kind) || n.kind === "Label") out.push(`${n.kind}:${text.slice(n.from, n.to)}`);
   });
   return out.join("\n");
@@ -831,27 +732,32 @@ function sameSpan(a: EditSpan, b: EditSpan): boolean {
 }
 
 /** D-053(b): the start of the first content block that holds a syntax error, or null. */
-function brokenContentBlockStart(root: TNode, errors: Array<{ from: number; to: number }>): number | null {
+function brokenContentBlockStart(root: TNode): number | null {
+  const errors = collectErrors(root);
   if (errors.length === 0) return null;
   let first: number | null = null;
-  walk(root, null, (n) => {
+  walk(root, (n) => {
     if (n.kind !== "ContentBlock" || (first !== null && first <= n.from)) return;
     if (errors.some((e) => n.from <= e.from && e.to <= n.to)) first = n.from;
   });
   return first;
 }
 
+/** Two parsed texts and the edit between them: the whole document, or the region of it an edit affects. */
+interface ParsedEdit {
+  before: string;
+  after: string;
+  beforeRoot: TNode;
+  afterRoot: TNode;
+  info: EditInfo;
+  /** brokenContentBlockStart of the whole `before`. */
+  broken: number | null;
+  /** Where the region starts in the document; only offsets positions in reasons. */
+  base: number;
+}
 
-/** The checks of D-041, D-044, D-048(c) and D-053 on two parsed texts. `base` only offsets positions in reasons. */
-function validateParsed(
-  before: string,
-  after: string,
-  beforeRoot: TNode,
-  afterRoot: TNode,
-  info: EditInfo,
-  broken: number | null,
-  base: number,
-): Validation {
+/** The checks of D-041, D-044, D-048(c) and D-053. */
+function validateParsed({ before, after, beforeRoot, afterRoot, info, broken, base }: ParsedEdit): Validation {
   // (a) No new errors, and none inside an edit span.
   const errsBefore = collectErrors(beforeRoot);
   const errsAfter = collectErrors(afterRoot);
@@ -894,7 +800,7 @@ function validateParsed(
         for (const l of leavesBefore) {
           if (l.from === l.to || l.from < p.span.beforeFrom || l.to > p.span.beforeTo) continue;
           const from = e.selFrom + (l.from - p.span.beforeFrom);
-          if (!hasLeaf(leavesAfter, from, from + (l.to - l.from), l.kind, null)) {
+          if (!hasLeaf(leavesAfter, from, from + (l.to - l.from), l.kind)) {
             return fail(`the selection's ${l.kind} changed meaning`);
           }
         }
@@ -908,13 +814,11 @@ function validateParsed(
         if (tb !== ta) return fail("line text changed");
       }
     } else if (e.type === "fence") {
-      let ok = false;
-      walk(afterRoot, null, (n, parent) => {
-        if (n.kind !== "Raw" || n.from !== e.rawFrom || n.to !== e.rawTo) return;
-        const first = n.children[0];
-        if (parent?.kind === "Markup" && first?.kind === "RawDelim" && first.to - first.from >= 3) ok = true;
-      });
-      if (!ok) return fail("the fence is not one raw block");
+      const hit = findNode(afterRoot, (n) => n.kind === "Raw" && n.from === e.rawFrom && n.to === e.rawTo);
+      const first = hit?.node.children[0];
+      if (hit?.parent?.kind !== "Markup" || first?.kind !== "RawDelim" || first.to - first.from < 3) {
+        return fail("the fence is not one raw block");
+      }
     }
   }
 
@@ -951,17 +855,15 @@ function validateParsed(
 export function validateEditFull(before: string, after: string, info: EditInfo): Validation {
   const beforeRoot = parseTypst(before);
   const afterRoot = parseTypst(after);
-  const broken = brokenContentBlockStart(beforeRoot, collectErrors(beforeRoot));
-  return validateParsed(before, after, beforeRoot, afterRoot, info, broken, 0);
+  return validateParsed({ before, after, beforeRoot, afterRoot, info, broken: brokenContentBlockStart(beforeRoot), base: 0 });
 }
 
 // ------------------------------------------------------------ slicing (D-055)
 
 /**
- * The parsed `before` of the last edit. Every candidate of one click shares
- * its `before`, and the command context parses the same text first (it calls
- * collectBlocks and containerBlocks on its whole tree), so one parse serves
- * the click.
+ * The parsed `before` of the last edit. The command context parses it first
+ * (parseBefore) and every candidate of one click shares it, so one parse
+ * serves the click.
  */
 interface WholeBefore {
   text: string;
@@ -973,20 +875,18 @@ interface WholeBefore {
 }
 let lastBefore: WholeBefore | null = null;
 
-function remember(text: string, root: TNode): void {
-  if (root.kind !== "Markup" || root.from !== 0 || root.to !== text.length) return;
-  if (lastBefore && lastBefore.root === root) return;
-  lastBefore = { text, root };
-}
-
 function wholeBefore(text: string): WholeBefore {
-  if (lastBefore && lastBefore.text === text) return lastBefore;
-  lastBefore = { text, root: parseTypst(text) };
+  if (lastBefore?.text !== text) lastBefore = { text, root: parseTypst(text) };
   return lastBefore;
 }
 
+/** The tree of a text that edits are about to be validated against. */
+export function parseBefore(text: string): TNode {
+  return wholeBefore(text).root;
+}
+
 function brokenOf(w: WholeBefore): number | null {
-  if (w.broken === undefined) w.broken = brokenContentBlockStart(w.root, collectErrors(w.root));
+  if (w.broken === undefined) w.broken = brokenContentBlockStart(w.root);
   return w.broken;
 }
 
@@ -999,77 +899,55 @@ function cutsOf(w: WholeBefore): TNode[] {
   return w.cuts;
 }
 
-function shiftExpect(e: Expectation, d: number): Expectation {
-  switch (e.type) {
-    case "wrap":
-      return { ...e, wrapFrom: e.wrapFrom - d, wrapTo: e.wrapTo - d, selFrom: e.selFrom - d, selTo: e.selTo - d };
-    case "unwrap":
-      return {
-        ...e,
-        contentFrom: e.contentFrom === undefined ? undefined : e.contentFrom - d,
-        contentTo: e.contentTo === undefined ? undefined : e.contentTo - d,
-      };
-    case "lines":
-      return {
-        ...e,
-        lines: e.lines.map((l) => ({
-          ...l,
-          beforeFrom: l.beforeFrom - d,
-          beforeTo: l.beforeTo - d,
-          afterFrom: l.afterFrom - d,
-          afterTo: l.afterTo - d,
-        })),
-      };
-    case "fence":
-      return { ...e, rawFrom: e.rawFrom - d, rawTo: e.rawTo - d };
-    default:
-      return e;
-  }
+/** The part with `before` applied to its positions in the old text and `after` to those in the new one. */
+function mapPart({ span, expect: e }: EditPart, before: (pos: number) => number, after: (pos: number) => number): EditPart {
+  const mapSpan = (s: EditSpan): EditSpan => ({
+    beforeFrom: before(s.beforeFrom),
+    beforeTo: before(s.beforeTo),
+    afterFrom: after(s.afterFrom),
+    afterTo: after(s.afterTo),
+  });
+  const mapExpect = (): Expectation => {
+    switch (e.type) {
+      case "wrap":
+        return { ...e, wrapFrom: after(e.wrapFrom), wrapTo: after(e.wrapTo), selFrom: after(e.selFrom), selTo: after(e.selTo) };
+      case "unwrap":
+        return {
+          ...e,
+          contentFrom: e.contentFrom === undefined ? undefined : before(e.contentFrom),
+          contentTo: e.contentTo === undefined ? undefined : before(e.contentTo),
+        };
+      case "lines":
+        return { ...e, lines: e.lines.map((l) => ({ ...l, ...mapSpan(l) })) };
+      case "fence":
+        return { ...e, rawFrom: after(e.rawFrom), rawTo: after(e.rawTo) };
+      default:
+        return e;
+    }
+  };
+  return { span: mapSpan(span), expect: mapExpect() };
 }
 
-/** Every position the info names, in `before` and in `after`. */
+/** Every position the info names, in `before` and in `after`: those mapPart maps. */
 function positions(info: EditInfo): { before: number[]; after: number[] } {
-  const b: number[] = [];
-  const a: number[] = [];
-  for (const p of info.parts) {
-    b.push(p.span.beforeFrom, p.span.beforeTo);
-    a.push(p.span.afterFrom, p.span.afterTo);
-    const e = p.expect;
-    if (e.type === "wrap") a.push(e.wrapFrom, e.wrapTo, e.selFrom, e.selTo);
-    else if (e.type === "unwrap") {
-      if (e.contentFrom !== undefined) b.push(e.contentFrom);
-      if (e.contentTo !== undefined) b.push(e.contentTo);
-    } else if (e.type === "lines") {
-      for (const l of e.lines) {
-        b.push(l.beforeFrom, l.beforeTo);
-        a.push(l.afterFrom, l.afterTo);
-      }
-    } else if (e.type === "fence") a.push(e.rawFrom, e.rawTo);
-  }
-  return { before: b, after: a };
+  const out = { before: [] as number[], after: [] as number[] };
+  const collect = (list: number[]) => (pos: number) => {
+    list.push(pos);
+    return pos;
+  };
+  for (const p of info.parts) mapPart(p, collect(out.before), collect(out.after));
+  return out;
 }
 
 /** Same kinds and extents (shifted by d) of the root's top-level children. */
 function sameTop(whole: TNode[], slice: TNode[], d: number): boolean {
-  if (whole.length !== slice.length) return false;
-  for (let i = 0; i < whole.length; i++) {
-    const w = whole[i]!;
-    const s = slice[i]!;
-    if (w.kind !== s.kind || w.from - d !== s.from || w.to - d !== s.to) return false;
-  }
-  return true;
-}
-
-interface Slice {
-  from: number;
-  /** End in `before`; in `after` it is shifted by the length change. */
-  to: number;
-  before: string;
-  after: string;
-  beforeRoot: TNode;
-  afterRoot: TNode;
-  info: EditInfo;
-  broken: number | null;
+  return (
+    whole.length === slice.length &&
+    whole.every((w, i) => {
+      const s = slice[i]!;
+      return w.kind === s.kind && w.from - d === s.from && w.to - d === s.to;
+    })
+  );
 }
 
 /**
@@ -1079,21 +957,18 @@ interface Slice {
  * part of the region, and the region of `after` must start and end with them
  * as root Parbreaks too; otherwise the edit reaches across a cut.
  */
-function planSlice(before: string, after: string, info: EditInfo, w: WholeBefore): Slice | null {
+function planSlice(before: string, after: string, info: EditInfo, w: WholeBefore): ParsedEdit | null {
   if (info.parts.length === 0) return null;
   const pos = positions(info);
   const lo = Math.min(...pos.before);
   const hi = Math.max(...pos.before);
   const cuts = cutsOf(w);
-  const left = cuts.filter((c) => c.to <= lo);
-  const right = cuts.filter((c) => c.from >= hi);
-  const l = left.length >= 2 ? left[left.length - 2]! : null;
-  const r = right.length >= 2 ? right[1]! : null;
+  const l = cuts.filter((c) => c.to <= lo).at(-2);
+  const r = cuts.filter((c) => c.from >= hi)[1];
   if (!l && !r) return null;
   const from = l ? l.from : 0;
   const to = r ? r.to : before.length;
-  const delta = after.length - before.length;
-  const afterTo = to + delta;
+  const afterTo = to + after.length - before.length;
   if (afterTo < from) return null;
   // Text outside the region must be unchanged, and the info must lie inside it.
   if (pos.after.some((p) => p < from || p > afterTo)) return null;
@@ -1104,38 +979,34 @@ function planSlice(before: string, after: string, info: EditInfo, w: WholeBefore
   const top = w.root.children.filter((n) => n.from >= from && n.to <= to);
   if (!sameTop(top, beforeRoot.children, from)) return null;
   const afterRoot = parseTypst(aText);
-  const ak = afterRoot.children;
-  const lLen = l ? l.to - l.from : 0;
-  const rLen = r ? r.to - r.from : 0;
-  if (l && !(ak[0]?.kind === "Parbreak" && ak[0].from === 0 && ak[0].to === lLen)) return null;
-  if (r && !(ak[ak.length - 1]?.kind === "Parbreak" && ak[ak.length - 1]!.from === aText.length - rLen)) return null;
+  const first = afterRoot.children[0];
+  const last = afterRoot.children.at(-1);
+  if (l && !(first?.kind === "Parbreak" && first.from === 0 && first.to === l.to - l.from)) return null;
+  if (r && !(last?.kind === "Parbreak" && last.from === aText.length - (r.to - r.from))) return null;
   const broken = brokenOf(w);
+  const shift = (pos: number) => pos - from;
   return {
-    from,
-    to,
     before: bText,
     after: aText,
     beforeRoot,
     afterRoot,
-    info: { parts: info.parts.map((p) => ({ span: shiftSpan(p.span, from), expect: shiftExpect(p.expect, from) })) },
+    info: { parts: info.parts.map((p) => mapPart(p, shift, shift)) },
     broken: broken === null ? null : broken - from,
+    base: from,
   };
-}
-
-function shiftSpan(s: EditSpan, d: number): EditSpan {
-  return { beforeFrom: s.beforeFrom - d, beforeTo: s.beforeTo - d, afterFrom: s.afterFrom - d, afterTo: s.afterTo - d };
 }
 
 /** D-055: the region of `before` the default validator parses for this edit, or null for the whole document. */
 export function sliceRegion(before: string, after: string, info: EditInfo): { from: number; to: number } | null {
   const s = planSlice(before, after, info, wholeBefore(before));
-  return s ? { from: s.from, to: s.to } : null;
+  return s && { from: s.base, to: s.base + s.before.length };
 }
 
 /** The validator (D-041, D-055): parses only the affected region when it can be cut out safely. */
 export function validateEdit(before: string, after: string, info: EditInfo): Validation {
   const w = wholeBefore(before);
-  const s = planSlice(before, after, info, w);
-  if (!s) return validateParsed(before, after, w.root, parseTypst(after), info, brokenOf(w), 0);
-  return validateParsed(s.before, s.after, s.beforeRoot, s.afterRoot, s.info, s.broken, s.from);
+  const slice = planSlice(before, after, info, w);
+  return validateParsed(
+    slice ?? { before, after, beforeRoot: w.root, afterRoot: parseTypst(after), info, broken: brokenOf(w), base: 0 },
+  );
 }
