@@ -489,10 +489,7 @@ pub(super) async fn run_import(state: AppState, user_id: String, token: String, 
         let typ: Vec<String> = tree_blobs(&tree).into_iter().map(|(p, _)| p).filter(|p| p.ends_with(".typ")).collect();
         let main_file =
             if typ.is_empty() || typ.iter().any(|p| p == "main.typ") { "main.typ".to_string() } else { typ[0].clone() };
-        let reservation = match crate::quota::reserve(&state.db, &state.storage, &user_id, tree_blob_bytes(&tree)).await? {
-            Ok(r) => r,
-            Err(refusal) => return Err(refusal.into_error()),
-        };
+        let reservation = crate::quota::reserve(&state.db, &state.storage, &user_id, tree_blob_bytes(&tree)).await??;
         let project_id = nanoid::nanoid!();
         let project_name = if truthy(field(&body, "projectName")?) {
             opt_str(&body, "projectName")?.unwrap_or(repo).to_string()
@@ -528,9 +525,7 @@ pub(super) async fn run_import(state: AppState, user_id: String, token: String, 
                 Ok(None)
             })
             .await?;
-        if let Some(refusal) = refused {
-            return Err(refusal.into_error());
-        }
+        crate::quota::ensure(refused)?;
         let _guard = state.project_locks.lock(&project_id).await;
         // No history for the initial import: it is the baseline.
         let (file_count, _) = full_import(&state, &gh, &r.owner, repo, &sha, &project_id).await?;
