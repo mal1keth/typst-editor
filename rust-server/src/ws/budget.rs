@@ -746,6 +746,7 @@ impl Budgets {
     }
 }
 
+/// Not the production values: those come from `Limits`.
 #[cfg(test)]
 impl Default for Params {
     fn default() -> Params {
