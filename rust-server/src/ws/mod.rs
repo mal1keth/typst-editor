@@ -337,10 +337,9 @@ impl doc::DocRegistry for ActorRegistry {
         keep_newest(&mut compactions, inner.limits.reset_keys.max(1), |t| *t);
     }
 
-    /// `Unload` and `DropMirror` both post a `QuietTimer` (never a `Shutdown`): the actor decides on
-    /// it (`relieve_self`): it unloads only when it has no
-    /// socket (a Gc ending: saved, released, no close), else it drops its idle mirror;
-    /// `RefuseGrowth` is the frame path's `refuses_growth`.
+    /// `Unload` and `DropMirror` both post a `QuietTimer` (never a `Shutdown`), and the actor decides
+    /// (`relieve_self`): it unloads only when it has no socket (a Gc ending: saved, released, no
+    /// close), else it drops its idle mirror. `RefuseGrowth` is the frame path's `refuses_growth`.
     fn relieve(&self) {
         use self::ceilings::Relief;
         let Some(inner) = self.0.upgrade() else { return };
@@ -898,6 +897,7 @@ impl Collab {
     /// "This file was deleted". They leave the registry first, so a socket opened meanwhile gets a
     /// new document.
     pub async fn discard(&self, project_id: &str, path: Option<&str>) {
+        // The tombstone needs the canonical path too, not only `matching`.
         let path = path.map(canonical_path);
         match path.as_deref() {
             Some(p) => self.inner.tombstones.record(project_id, p),
