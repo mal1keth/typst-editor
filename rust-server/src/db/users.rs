@@ -1,16 +1,18 @@
-//! User deletion shared by claim and cleanup (apps/server/src/lib/users.ts `deleteUserRows`).
+//! Queries about one account, and the user deletion shared by claim and cleanup.
 
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 
 /// Whether the account is a guest; `None` when there is no such user.
 pub fn is_guest(conn: &Connection, user_id: &str) -> rusqlite::Result<Option<bool>> {
-    conn.prepare_cached("SELECT auth_provider = 'guest' FROM users WHERE id = ?1")?.query_row([user_id], |r| r.get(0)).optional()
+    conn.prepare_cached("SELECT auth_provider = 'guest' FROM users WHERE id = ?1")?
+        .query_row([user_id], |r| r.get(0))
+        .optional()
 }
 
 /// How many projects count against the account's project limit: templates do not.
 pub fn count_projects(conn: &Connection, owner_id: &str) -> rusqlite::Result<u64> {
-    let n: i64 =
-        conn.query_row("SELECT COUNT(*) FROM projects WHERE owner_id = ?1 AND is_template = 0", [owner_id], |r| r.get(0))?;
+    let sql = "SELECT COUNT(*) FROM projects WHERE owner_id = ?1 AND is_template = 0";
+    let n: i64 = conn.query_row(sql, [owner_id], |r| r.get(0))?;
     Ok(n as u64)
 }
 

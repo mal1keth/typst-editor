@@ -153,7 +153,7 @@ fn reply(status: StatusCode, body: Value, cookies: impl IntoIterator<Item = Head
     with_cookies((status, Json(body)).into_response(), cookies)
 }
 
-/// A field that passed the "is it there" check but may still not be a string (Node's TypeError, a 500).
+/// A field that must be a string by now; anything else is a 500, as Node's TypeError was.
 fn as_string<'a>(value: Option<&'a Value>, name: &str) -> Result<&'a str, AppError> {
     value.and_then(Value::as_str).ok_or_else(|| AppError::internal(format!("TypeError: {name} is not a string")))
 }
