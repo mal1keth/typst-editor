@@ -468,7 +468,7 @@ export function collectBlocks(root: TNode, text: string): Block[] {
         }
         case "Heading":
           state.para = null;
-          out.push({ kind: `Heading:${headingLevel(n)}`, scope, from: n.from, ...markerEnds(n), to: n.to });
+          out.push({ kind: `Heading:${headingLevel(n)}`, scope, from: n.from, to: n.to, contentFrom: markerEnds(n).contentFrom });
           break;
         case "Hash": {
           const next = kids[i + 1];
@@ -928,7 +928,7 @@ function mapPart({ span, expect: e }: EditPart, before: (pos: number) => number,
   return { span: mapSpan(span), expect: mapExpect() };
 }
 
-/** Every position the info names, in `before` and in `after`. */
+/** Every position the info names, in `before` and in `after`: those mapPart maps. */
 function positions(info: EditInfo): { before: number[]; after: number[] } {
   const out = { before: [] as number[], after: [] as number[] };
   const collect = (list: number[]) => (pos: number) => {

@@ -527,7 +527,10 @@ function inlineOutcomes(
 ): Outcome[] {
   return state.selection.ranges.map((range) => {
     const t = inlineTarget(ctx, state.doc, range, opts.expandWord, opts.snap);
-    if (typeof t === "string") return (opts.segment && acrossBlocks(state, ctx, range, opts.snap, opts.segment)) ?? refuse(t);
+    if (typeof t === "string") {
+      const split = opts.segment ? acrossBlocks(state, ctx, range, opts.snap, opts.segment) : null;
+      return split ?? refuse(t);
+    }
     if (splitsGrapheme(state.doc, t)) return refuse("the selection splits a character");
     return single(range, t);
   });

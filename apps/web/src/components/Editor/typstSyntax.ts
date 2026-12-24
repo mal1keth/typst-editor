@@ -68,7 +68,7 @@ export function walk(node: TNode, fn: (n: TNode, parent: TNode | null) => void, 
   for (const c of node.children) walk(c, fn, node);
 }
 
-/** An equation with a space after its first or before its last `$`: Typst sets it as a block. */
+/** Is this a block equation? One space inside either `$` counts (Typst itself needs both). */
 export function isDisplayEquation(n: TNode): boolean {
   return n.kind === "Equation" && n.children.length >= 3 && (n.children[1]!.kind === "Space" || n.children.at(-2)!.kind === "Space");
 }
