@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import * as Y from "yjs";
 import { EditorState, EditorSelection, Prec } from "@codemirror/state";
 import { EditorView, keymap, runScopeHandlers } from "@codemirror/view";
+import { SearchQuery, replaceAll, replaceNext, setSearchQuery } from "@codemirror/search";
 import { editorExtensions } from "./editorExtensions";
 import { formatKeymap } from "./formatKeymap";
 import { applyFormat, toggleCommentIsolated } from "./formatRun";
@@ -169,6 +170,28 @@ const cases: Case[] = [
     select: (d) => sel(at(d, "world"), at(d, "world") + 5),
     click: (v) => key(v, "b", { ctrlKey: true }),
   },
+  {
+    name: "replace all",
+    doc: "cat Cat concat cat",
+    typed: "!",
+    select: () => sel(0),
+    click: (v) => {
+      v.dispatch({ effects: setSearchQuery.of(new SearchQuery({ search: "cat", replace: "dog", wholeWord: true, caseSensitive: true })) });
+      replaceAll(v);
+    },
+    expectAfter: "dog Cat concat dog!",
+  },
+  {
+    name: "replace one match with a regex capture",
+    doc: "fig-1 fig-2",
+    typed: "!",
+    select: () => sel(0, 5),
+    click: (v) => {
+      v.dispatch({ effects: setSearchQuery.of(new SearchQuery({ search: "fig-(\\d)", replace: "table $1", regexp: true })) });
+      replaceNext(v);
+    },
+    expectAfter: "table 1 fig-2!",
+  },
 ];
 
 describe.each([
@@ -221,4 +244,20 @@ describe("the capture boundary is real", () => {
     view.dispatch({ changes: { from: 4, insert: "e" }, userEvent: "input.type" });
     expect(um.undoStack.length).toBe(steps);
   });
+});
+
+it("replace all merges with another person's edits, and undoing it keeps them", () => {
+  const { view, ytext } = setup("a cat, a cat, a cat");
+  const other = new Y.Doc();
+  Y.applyUpdate(other, Y.encodeStateAsUpdate(ytext.doc!));
+  const theirs = other.getText("t");
+  theirs.insert(6, "s and dogs");
+  view.dispatch({ effects: setSearchQuery.of(new SearchQuery({ search: "cat", replace: "bird" })) });
+  replaceAll(view);
+  Y.applyUpdate(other, Y.encodeStateAsUpdate(ytext.doc!));
+  Y.applyUpdate(ytext.doc!, Y.encodeStateAsUpdate(other));
+  expect(text(view)).toBe("a bird,s and dogs a bird, a bird");
+  expect(theirs.toString()).toBe(text(view));
+  undo(view);
+  expect(text(view)).toBe("a cat,s and dogs a cat, a cat");
 });
