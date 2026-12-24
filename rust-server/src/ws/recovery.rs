@@ -19,33 +19,34 @@ pub struct RecoveryEntry {
     pub sidecar: Option<PathBuf>,
 }
 
+type Entries = HashMap<(String, String), Vec<RecoveryEntry>>;
+
 #[derive(Default)]
 pub struct RecoveryIndex {
-    map: Mutex<HashMap<(String, String), Vec<RecoveryEntry>>>,
+    map: Mutex<Entries>,
 }
 
 impl RecoveryIndex {
+    #[cfg(test)]
     pub fn new(entries: Vec<RecoveryEntry>) -> Self {
-        RecoveryIndex { map: Mutex::new(Self::group(entries)) }
+        let index = RecoveryIndex::default();
+        index.load(entries);
+        index
     }
 
     /// Replace the whole index (the startup scan's result reaches an index already shared).
     pub fn load(&self, entries: Vec<RecoveryEntry>) {
-        *self.lock() = Self::group(entries);
-    }
-
-    fn group(entries: Vec<RecoveryEntry>) -> HashMap<(String, String), Vec<RecoveryEntry>> {
-        let mut map: HashMap<(String, String), Vec<RecoveryEntry>> = HashMap::new();
+        let mut map = Entries::new();
         for e in entries {
             map.entry((e.project_id.clone(), e.path.clone())).or_default().push(e);
         }
         for v in map.values_mut() {
             v.sort_by_key(|a| std::cmp::Reverse(a.at_ms));
         }
-        map
+        *self.lock() = map;
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<(String, String), Vec<RecoveryEntry>>> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Entries> {
         self.map.lock().unwrap_or_else(|e| e.into_inner())
     }
 

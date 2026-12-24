@@ -1,9 +1,6 @@
-//! Who may open a `/ws/yjs` socket, and with what permission (H4).
+//! Who may open a `/ws/yjs` socket, and with what permission.
 //!
-//! Translated from Node v2's authorize.ts (`RANK`, `higher` au:18-24, `authorizeWsConnection`
-//! au:39-112) with Phase C's minter identity (PA:17, :69, :110-113, :117; PY:608), keyed per link
-//! (D-086, replacing D-077). The budget identity comes from the final permission, the user and the
-//! matched link:
+//! The budget identity (D-086) comes from the final permission, the user and the matched link:
 //!
 //! | socket | identity | parent (budget.rs) |
 //! |---|---|---|
@@ -44,15 +41,6 @@ pub struct WsAuth {
     pub session: Option<(String, i64)>,
 }
 
-/// `higher`: the higher permission; None loses to anything.
-fn higher(a: Option<Permission>, b: Option<Permission>) -> Option<Permission> {
-    match (a, b) {
-        (None, b) => b,
-        (a, None) => a,
-        (Some(a), Some(b)) => Some(if b > a { b } else { a }),
-    }
-}
-
 fn parse_permission(s: &str) -> Option<Permission> {
     match s {
         "read" => Some(Permission::Read),
@@ -63,8 +51,8 @@ fn parse_permission(s: &str) -> Option<Permission> {
     }
 }
 
-/// authorize.ts's link check: active, this project, `!expiresAt || new Date(expiresAt) >= now`
-/// (an unparseable date compares false, so it fails). A capped link (`max_uses` set and not 0) is
+/// Whether a link gives access: active, this project, not expired (an unparseable date counts
+/// as expired). A capped link (`max_uses` set and not 0) is
 /// an invitation used only by joining, so it never raises a socket's permission (D-404).
 pub(crate) fn link_ok(link: &ShareLinkRow, project_id: &str, now_ms: i64) -> bool {
     if link.is_active != Some(true) || link.project_id != project_id {
@@ -79,7 +67,7 @@ pub(crate) fn link_ok(link: &ShareLinkRow, project_id: &str, now_ms: i64) -> boo
     link.max_uses.filter(|m| *m != 0).is_none()
 }
 
-/// `authorizeWsConnection`: `Ok(None)` denies. Allowed when the project id is valid, the path is
+/// `Ok(None)` denies. Allowed when the project id is valid, the path is
 /// safe (computed only, no filesystem access), the project exists, and either the token's user
 /// owns or collaborates on it, or the share link is usable for it; the higher permission wins.
 /// Connecting does not use the link up.
@@ -98,7 +86,7 @@ pub async fn authorize_ws(
     if resolve_project_path(projects_dir, project_id, Some(file_path)).is_err() {
         return Ok(None);
     }
-    // `if (token)` / `if (shareToken)`: empty strings count as absent.
+    // Empty strings count as absent.
     let claims = token.filter(|t| !t.is_empty()).and_then(|t| verify_session(jwt_secret, t));
     let token = token.map(str::to_owned);
     let share_token = share_token.filter(|t| !t.is_empty()).map(str::to_owned);
@@ -166,19 +154,18 @@ pub async fn authorize_ws(
                     None => false,
                 };
                 if !removed {
-                let link_permission = parse_permission(&link.permission);
-                if link_permission > permission {
-                    link_id = Some(link.id.clone());
-                }
-                permission = higher(permission, link_permission);
-                matched = Some((link.id, link.created_by));
+                    let link_permission = parse_permission(&link.permission);
+                    if link_permission > permission {
+                        permission = link_permission;
+                        link_id = Some(link.id.clone());
+                    }
+                    matched = Some((link.id, link.created_by));
                 }
             }
         }
 
         let Some(permission) = permission else { return Ok(None) };
-        // Phase C's `userInfo?.userId ?? shareMinterId`, keyed per link and split by permission
-        // (D-086); a permission always has a user or a link.
+        // A permission always has a user or a link.
         let read = permission == Permission::Read;
         let identity = match (&user, matched) {
             (Some(u), _) if read => format!("read:user:{}", u.user_id),

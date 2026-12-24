@@ -1,12 +1,13 @@
-//! Persistence of a document's text, guest caps and history (plan §2.4, L3). Implemented by WS-05.
+//! Persistence of a document's text, guest caps and history.
 
 use base64::Engine;
+use rusqlite::OptionalExtension;
 use sha1::{Digest, Sha1};
-use tokio::runtime::Handle;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
+use tokio::runtime::Handle;
 use tokio::sync::Notify;
 
 use super::budget::Budgets;
@@ -17,11 +18,11 @@ use crate::locks::ProjectLocks;
 use crate::storage::Storage;
 use crate::thumbnails::Thumbnails;
 
-// N9 eol hook (D-065, D-903(b)): the doc records `detect_eol` of the raw file when it is built
+// D-065, D-903(b): the doc records `detect_eol` of the raw file when it is built
 // and writes `apply_eol(text, eol)` back on save; both come from `crate::line_endings`.
 pub use crate::line_endings::{apply_eol, detect_eol, normalize_eol, Eol};
 
-/// SHA-1 of the text, base64url (O2 diskHash).
+/// SHA-1 of the text, base64url (the `diskHash` of messages).
 pub fn text_hash(text: &str) -> String {
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(Sha1::digest(text.as_bytes()))
 }
@@ -47,14 +48,14 @@ pub struct PersistJob {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PersistResult {
     Written,
-    /// L3: 1009, no write.
+    /// Over a guest storage limit: 1009, no write.
     OverGuestCap { owner_is_guest: bool },
     /// D-440: over the owner's account quota: no write; every socket closes 1009 with
     /// `crate::quota::QUOTA_CLOSE_REASON`.
     OverQuota,
-    /// L3: the cap check threw; skip, stay dirty.
+    /// The cap check failed; skip, stay dirty.
     CapCheckFailed,
-    /// L3: 1011, stay dirty.
+    /// 1011, stay dirty.
     WriteFailed { code: String },
 }
 
@@ -82,42 +83,37 @@ fn error_code(msg: &str) -> &'static str {
     }
 }
 
-/// Whether the project's owner is a guest (ys:129-136). A missing project is not a guest.
+/// Whether the project's owner is a guest. A missing project is not a guest.
 async fn is_guest_owned(db: &Db, project_id: &str) -> Result<bool, crate::error::AppError> {
     let id = project_id.to_owned();
     db.call(move |c| {
-        let mut st = c.prepare_cached(
-            "SELECT u.auth_provider FROM projects p INNER JOIN users u ON u.id = p.owner_id WHERE p.id = ?1",
-        )?;
-        let mut rows = st.query([id])?;
-        Ok(match rows.next()? {
-            Some(r) => r.get::<_, String>(0)? == "guest",
-            None => false,
-        })
+        let provider: Option<String> = c
+            .prepare_cached(
+                "SELECT u.auth_provider FROM projects p INNER JOIN users u ON u.id = p.owner_id WHERE p.id = ?1",
+            )?
+            .query_row([id], |r| r.get(0))
+            .optional()?;
+        Ok(provider.as_deref() == Some("guest"))
     })
     .await
     .map_err(|e| crate::error::AppError::Internal(e.to_string()))
 }
 
-/// L3 cap step (ys:182-192): `Ok(Some(owner_is_guest))` when over a cap (the owner is re-checked),
-/// `Ok(None)` when the write may go ahead (including an owner who is no longer a guest).
-async fn over_guest_caps(deps: &PersistDeps, job: &PersistJob) -> Result<Option<bool>, crate::error::AppError> {
+/// Whether the write would pass a guest storage limit (the owner is re-checked: one who is no
+/// longer a guest has none).
+async fn over_guest_caps(deps: &PersistDeps, job: &PersistJob) -> Result<bool, crate::error::AppError> {
     if !job.owner_is_guest {
-        return Ok(None);
+        return Ok(false);
     }
     let storage = deps.storage.clone();
     let (p, f, n) = (job.project_id.clone(), job.file_path.clone(), job.written.len() as u64);
     let over = tokio::task::spawn_blocking(move || guest_write_limit_error(&storage, &p, &f, n))
         .await
         .map_err(crate::error::AppError::internal)??;
-    if over.is_none() {
-        return Ok(None);
-    }
-    let still_guest = is_guest_owned(&deps.db, &job.project_id).await?;
-    Ok(still_guest.then_some(true))
+    Ok(over.is_some() && is_guest_owned(&deps.db, &job.project_id).await?)
 }
 
-/// Write one snapshot (§2.4).
+/// Write one snapshot.
 pub async fn run(deps: &PersistDeps, job: PersistJob) -> PersistResult {
     let _guard = match job.lock {
         LockMode::Acquire => Some(deps.locks.lock(&job.project_id).await),
@@ -132,15 +128,15 @@ pub async fn run(deps: &PersistDeps, job: PersistJob) -> PersistResult {
             );
             return PersistResult::CapCheckFailed;
         }
-        Ok(Some(owner_is_guest)) => {
+        Ok(true) => {
             tracing::warn!(
                 "Yjs: not saving {} in guest project {}: over a guest storage limit",
                 job.file_path,
                 job.project_id
             );
-            return PersistResult::OverGuestCap { owner_is_guest };
+            return PersistResult::OverGuestCap { owner_is_guest: true };
         }
-        Ok(None) => {}
+        Ok(false) => {}
     }
     // D-440: the account quota and the free-disk guard. Over the quota closes the document like a guest cap;
     // a full disk skips this save (it stays dirty); a failed check logs and saves anyway (the quota protects
@@ -192,7 +188,7 @@ pub async fn run(deps: &PersistDeps, job: PersistJob) -> PersistResult {
     PersistResult::Written
 }
 
-/// O1: a failed owner lookup counts as guest.
+/// A failed owner lookup counts as guest.
 pub async fn owner_is_guest_or_unknown(db: &Db, project_id: &str) -> bool {
     match is_guest_owned(db, project_id).await {
         Ok(g) => g,
@@ -208,27 +204,24 @@ enum HistoryJob {
     Restore(Option<RecordEdit>, RecordEdit, Option<String>),
 }
 
-/// D-108.2: at most this many jobs wait per document; a full queue merges new saves. The default of
-/// `Limits::history_queue_max` (`YJS_HISTORY_QUEUE_MAX`).
+/// The default of `Limits::history_queue_max`.
+#[cfg(test)]
 pub const HISTORY_QUEUE_MAX: usize = 64;
 
-/// D-135: the queued jobs' text bytes are bounded too. The default of
-/// `Limits::history_queue_max_bytes` (`YJS_HISTORY_QUEUE_MAX_BYTES`).
+/// The default of `Limits::history_queue_max_bytes`.
+#[cfg(test)]
 pub const HISTORY_QUEUE_MAX_BYTES: usize = 64 * 1024 * 1024;
 
 struct HistoryShared {
-    /// `Limits::history_queue_max`.
+    /// `Limits::history_queue_max` (D-108.2): at most this many jobs wait.
     max: usize,
-    /// `Limits::history_queue_max_bytes`.
+    /// `Limits::history_queue_max_bytes` (D-135), the queued jobs' text bytes.
     max_bytes: usize,
     /// `Limits::history_process_max_bytes` (D-209).
     process_max: usize,
     /// D-209: the queued (and recording) text bytes of all documents; this queue's share is
     /// added when a job is admitted and leaves when it is recorded, dropped or the queue drops.
     process_total: Arc<AtomicUsize>,
-    /// Jobs and bytes merged away because a bound was hit (D-135; also logged at WARN).
-    merged_jobs: std::sync::atomic::AtomicU64,
-    merged_bytes: std::sync::atomic::AtomicU64,
     jobs: Mutex<VecDeque<HistoryJob>>,
     wake: Notify,
     closed: AtomicBool,
@@ -273,7 +266,7 @@ impl Drop for HistoryShared {
     }
 }
 
-/// A document's history writes, recorded strictly in order (§2.4, C6).
+/// A document's history writes, recorded strictly in order.
 #[derive(Clone)]
 pub struct HistoryQueue {
     shared: Arc<HistoryShared>,
@@ -320,27 +313,21 @@ fn job_bytes(j: &HistoryJob) -> usize {
     }
 }
 
-/// One `record_edit` on a blocking thread, so a large diff never holds a runtime worker. Its
-/// time goes to the process bucket (D-108.2).
-async fn record(db: &Db, handle: &Handle, budgets: &Budgets, edit: RecordEdit, what: &str) {
-    record_grouped(db, handle, budgets, edit, None, what).await
-}
-
-/// D-204: `record`, into the given History group when there is one.
-async fn record_in_group(db: &Db, handle: &Handle, budgets: &Budgets, edit: RecordEdit, group: String, what: &str) {
-    record_grouped(db, handle, budgets, edit, Some(group), what).await
-}
-
-async fn record_grouped(db: &Db, handle: &Handle, budgets: &Budgets, edit: RecordEdit, group: Option<String>, what: &str) {
+/// Records one edit, into the given History group when there is one (D-204), on a blocking
+/// thread, so a large diff never holds a runtime worker. Its time goes to the process bucket (D-108.2).
+async fn record(db: &Db, handle: &Handle, budgets: &Budgets, edit: RecordEdit, group: Option<String>, what: &str) {
     let (db, h) = (db.clone(), handle.clone());
     let project = edit.project_id.clone();
     let started = Instant::now();
-    let res = tokio::task::spawn_blocking(move || h.block_on(async move {
+    let res = tokio::task::spawn_blocking(move || {
+        h.block_on(async move {
             match group {
                 Some(g) => record_edit_in_group(&db, edit, g).await,
                 None => record_edit(&db, edit).await,
             }
-        })).await;
+        })
+    })
+    .await;
     budgets.charge_rebuild(None, started.elapsed().as_secs_f64() * 1000.0);
     match res {
         Ok(Ok(())) => {}
@@ -350,17 +337,14 @@ async fn record_grouped(db: &Db, handle: &Handle, budgets: &Budgets, edit: Recor
 }
 
 impl HistoryQueue {
+    /// A queue with the default bounds and a process total of its own.
+    #[cfg(test)]
     pub fn new(db: Db, handle: Handle, budgets: Budgets) -> HistoryQueue {
-        HistoryQueue::with_max(db, handle, budgets, HISTORY_QUEUE_MAX)
-    }
-
-    /// A queue holding at most `max` jobs (`YJS_HISTORY_QUEUE_MAX`).
-    pub fn with_max(db: Db, handle: Handle, budgets: Budgets, max: usize) -> HistoryQueue {
         HistoryQueue::with_limits(
             db,
             handle,
             budgets,
-            max,
+            HISTORY_QUEUE_MAX,
             HISTORY_QUEUE_MAX_BYTES,
             usize::MAX,
             Arc::new(AtomicUsize::new(0)),
@@ -383,8 +367,6 @@ impl HistoryQueue {
             max_bytes,
             process_max,
             process_total,
-            merged_jobs: Default::default(),
-            merged_bytes: Default::default(),
             jobs: Mutex::new(VecDeque::new()),
             wake: Notify::new(),
             closed: AtomicBool::new(false),
@@ -413,16 +395,13 @@ impl HistoryQueue {
                 };
                 let _held = Held(sh.process_total.clone(), job_bytes(&job));
                 match job {
-                    HistoryJob::Save(e) => record(&db, &h, &budgets, e, "edit").await,
+                    HistoryJob::Save(e) => record(&db, &h, &budgets, e, None, "edit").await,
                     HistoryJob::Restore(unsaved, restore, group) => {
                         // One after the other, so the entries are stored in this order.
                         if let Some(u) = unsaved {
-                            record(&db, &h, &budgets, u, "edit").await;
+                            record(&db, &h, &budgets, u, None, "edit").await;
                         }
-                        match group {
-                            Some(g) => record_in_group(&db, &h, &budgets, restore, g, "restore").await,
-                            None => record(&db, &h, &budgets, restore, "restore").await,
-                        }
+                        record(&db, &h, &budgets, restore, group, "restore").await;
                     }
                 }
             }
@@ -481,8 +460,6 @@ impl HistoryQueue {
                     } else {
                         release_bytes(&self.shared.process_total, before - after);
                     }
-                    self.shared.merged_jobs.fetch_add(1, Ordering::SeqCst);
-                    self.shared.merged_bytes.fetch_add(jb as u64, Ordering::SeqCst);
                     tracing::warn!(
                         "History queue of {doc} is full ({} jobs, {queued} bytes queued): merged away 1 job ({jb} bytes)",
                         jobs.len()

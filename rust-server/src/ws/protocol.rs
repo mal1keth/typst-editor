@@ -1,15 +1,11 @@
-//! Protocol v2 frames and message builders (plan §1: C1, C2, S1-S5). Implemented by WS-03.
-//!
-//! Translated from Node v2's yjs-server.ts: the frame handler's parse (:808-814, :843, :884,
-//! :892) and the messages it sends (`sendSync` :754-769, `broadcastUpdate` :788-791,
-//! `sendSaved` :312-314, `restored` :906, `broadcastPresence` :698). The builders print what
-//! `JSON.stringify` prints for the same values.
+//! Protocol v2 frames and message builders. The builders print what `JSON.stringify` prints for
+//! the same values.
 
 use std::fmt::Write as _;
 
 use serde::de::{Deserialize, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 
-/// A parsed client frame (C1, C2, C9).
+/// A parsed client frame.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ClientFrame {
     /// Malformed, not an object, or an unknown type.
@@ -29,7 +25,7 @@ pub enum RecoveryOp {
     Discard,
 }
 
-/// One entry of a `presence` message (S5).
+/// One entry of a `presence` message.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PresenceUser {
     pub user_id: String,
@@ -45,7 +41,7 @@ pub const CLOSE_TOO_BIG: u16 = 1009;
 pub const CLOSE_INTERNAL: u16 = 1011;
 pub const CLOSE_TRY_AGAIN: u16 = 1013;
 
-// Close reasons of §1.
+// Close reasons.
 pub const OUT_OF_DATE: &str = "This page is out of date. Reload it to keep editing.";
 pub const UNAUTHORIZED: &str = "Unauthorized";
 pub const MESSAGE_TOO_BIG: &str = "Message too big";
@@ -59,8 +55,6 @@ pub const MALFORMED: &str = "Update could not be read";
 pub const INCOMPLETE: &str = "Update refers to changes the server does not have";
 pub const DOC_TOO_LARGE: &str = "Document too large. Sign in to store larger documents.";
 pub const SAVE_FAILED: &str = "Could not save the file";
-
-// Close reasons only Rust sends (§1, §2.6, §3).
 pub const SHUTTING_DOWN: &str = "Server shutting down";
 pub const FILE_DELETED: &str = "This file was deleted";
 pub const NON_TEXT: &str = "Update changes something other than the file's text";
@@ -72,8 +66,6 @@ pub const SLOW_DOWN: &str = "Too many costly changes; slow down";
 pub const DOC_COMPACTED: &str = "Document compacted; reconnect";
 pub const SERVER_ERROR: &str = "Server error; reconnect";
 pub const ACCESS_CHANGED: &str = "Access changed; reconnect";
-
-// Close reasons of §3.5.
 pub const DOC_RESET: &str = "Document reset; reconnect";
 pub const TOO_COSTLY: &str = "Update too costly to apply; reconnect";
 /// D-133: to the sender of a refused frame that reset the document (every other socket gets
@@ -88,50 +80,41 @@ pub const SERVER_BUSY: &str = "Server busy; reconnect";
 /// refuse a text frame of type "update"). Same parse as `parse_client_frame`: a BOM, bad JSON
 /// or a non-object is `None`; duplicate keys: the last wins.
 pub fn frame_type(text: &str) -> Option<String> {
-    if text.starts_with('\u{FEFF}') {
-        return None;
-    }
-    let top = match serde_json::from_str::<Top>(text) {
-        Ok(top) => top,
-        Err(_) if text.contains("\\u") => {
-            serde_json::from_str::<Top>(&crate::http::json::fix_lone_surrogates(text)).ok()?
-        }
-        Err(_) => return None,
-    };
-    let Top::Object(m) = top else { return None };
-    match m.kind {
+    match parse_fields(text)?.kind {
         Loose::Str(t) => Some(t),
         _ => None,
     }
 }
 
-/// Parse one client frame (C1, C2, C9).
+/// The frame's top level as `JSON.parse(text)` reads it; `None` when it is not an object.
+fn parse_fields(text: &str) -> Option<Fields> {
+    // JSON.parse refuses a byte order mark (it is not JSON whitespace).
+    if text.starts_with('\u{FEFF}') {
+        return None;
+    }
+    let top = match serde_json::from_str(text) {
+        // serde_json refuses lone surrogate escapes, which JSON.parse accepts.
+        Err(_) if text.contains("\\u") => serde_json::from_str(&crate::http::json::fix_lone_surrogates(text)),
+        top => top,
+    };
+    match top.ok()? {
+        Top::Object(fields) => Some(fields),
+        Top::NotObject => None,
+    }
+}
+
+/// Parse one client frame.
 ///
 /// `JSON.parse(text)`; anything but an object whose `type` is "update" or "awareness" is
 /// `Ignore`. An update needs `data` to be an array and `base` absent or an array; their numbers
 /// become bytes as `new Uint8Array(array)` makes them (ToUint8), and any element that is not a
-/// number sets `bad_bytes` (PROPOSED D-056). `seq` is kept when it is a number, `ref` when it is
+/// number sets `bad_bytes` (D-056). `seq` is kept when it is a number, `ref` when it is
 /// a string. Duplicate keys: the last wins. An awareness frame is re-serialised as
 /// `JSON.stringify(msg)` does; `len` is the frame's length in bytes. Read-only senders are the
 /// caller's to drop. An awareness frame longer than `max_awareness` bytes is `AwarenessTooBig`,
-/// decided before any `Value` is built (C1, D-071).
+/// decided before any `Value` is built (D-071).
 pub fn parse_client_frame(text: &str, max_awareness: usize) -> ClientFrame {
-    // JSON.parse refuses a byte order mark (it is not JSON whitespace).
-    if text.starts_with('\u{FEFF}') {
-        return ClientFrame::Ignore;
-    }
-    let top = match serde_json::from_str::<Top>(text) {
-        Ok(top) => top,
-        // serde_json refuses lone surrogate escapes, which JSON.parse accepts.
-        Err(_) if text.contains("\\u") => {
-            match serde_json::from_str::<Top>(&crate::http::json::fix_lone_surrogates(text)) {
-                Ok(top) => top,
-                Err(_) => return ClientFrame::Ignore,
-            }
-        }
-        Err(_) => return ClientFrame::Ignore,
-    };
-    let Top::Object(m) = top else { return ClientFrame::Ignore };
+    let Some(m) = parse_fields(text) else { return ClientFrame::Ignore };
     match m.kind {
         Loose::Str(t) if t == "update" => {
             let Some(Bytes::Array(data, bad_data)) = m.data else { return ClientFrame::Ignore };
@@ -463,20 +446,54 @@ fn write_js_value(out: &mut String, v: &serde_json::Value) {
 /// The bytes as a JSON array of numbers, like `JSON.stringify(Array.from(bytes))`.
 pub fn bytes_json(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(2 + bytes.len() * 4);
-    out.push('[');
-    for (i, b) in bytes.iter().enumerate() {
-        if i > 0 {
-            out.push(',');
-        }
-        let _ = write!(out, "{b}");
-    }
-    out.push(']');
+    write_ints(&mut out, bytes);
     out
 }
 
-/// S1: `{type: "sync", data, lineage, diskHash?, savedSeq?, missing?: true, readOnly?: true}`;
-/// `data_json` is `bytes_json` of the document's state. The whole message, as Node writes it: the
-/// reference the split form (`sync_head` + data + `SYNC_TAIL`) is checked against.
+fn write_ints(out: &mut String, ints: &[impl std::fmt::Display]) {
+    out.push('[');
+    for (i, n) in ints.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        let _ = write!(out, "{n}");
+    }
+    out.push(']');
+}
+
+/// The fields after `lineage` that the v2 and v3 sync headers share, each only when it is set.
+/// `recovery` lists the recovery files' timestamps, newest first (D-202); `ack_applied` lets the
+/// client rely on `applied` frames on this socket (D-203).
+pub(crate) fn write_sync_fields(
+    out: &mut String,
+    disk_hash: Option<&str>,
+    saved_seq: Option<f64>,
+    missing: bool,
+    read_only: bool,
+    ack_applied: bool,
+    recovery: &[u64],
+) {
+    if let Some(h) = disk_hash {
+        out.push_str(r#","diskHash":"#);
+        write_js_str(out, h);
+    }
+    if let Some(n) = saved_seq {
+        out.push_str(r#","savedSeq":"#);
+        write_js_num(out, n);
+    }
+    for (name, set) in [("missing", missing), ("readOnly", read_only), ("ackApplied", ack_applied)] {
+        if set {
+            let _ = write!(out, r#","{name}":true"#);
+        }
+    }
+    if !recovery.is_empty() {
+        out.push_str(r#","recovery":"#);
+        write_ints(out, recovery);
+    }
+}
+
+/// `{type: "sync", data, lineage, diskHash?, savedSeq?, missing?: true, readOnly?: true}`;
+/// `data_json` is `bytes_json` of the document's state. The whole message: the reference the split form (`sync_head` + data + `SYNC_TAIL`) is checked against.
 #[cfg(test)]
 pub fn sync_msg(
     data_json: &str,
@@ -509,9 +526,9 @@ pub fn sync_msg(
     out
 }
 
-/// D-121.4 (H4): S1 split for a shared payload. The per-socket head holds every field but `data`,
+/// D-121.4: a sync split for a shared payload. The per-socket head holds every field but `data`,
 /// then `"data":`; the document's cached `bytes_json` follows (one shared `Arc<str>`), then
-/// `SYNC_TAIL`. Joined, it is the same JSON value as `sync_msg` (key order aside).
+/// `SYNC_TAIL`.
 pub fn sync_head(
     lineage: &str,
     disk_hash: Option<&str>,
@@ -524,35 +541,7 @@ pub fn sync_head(
     let mut out = String::with_capacity(128);
     out.push_str(r#"{"type":"sync","lineage":"#);
     write_js_str(&mut out, lineage);
-    if let Some(h) = disk_hash {
-        out.push_str(r#","diskHash":"#);
-        write_js_str(&mut out, h);
-    }
-    if let Some(n) = saved_seq {
-        out.push_str(r#","savedSeq":"#);
-        write_js_num(&mut out, n);
-    }
-    if missing {
-        out.push_str(r#","missing":true"#);
-    }
-    if read_only {
-        out.push_str(r#","readOnly":true"#);
-    }
-    if ack_applied {
-        // D-203: Rust only; the client may rely on `applied` frames on this socket.
-        out.push_str(r#","ackApplied":true"#);
-    }
-    if !recovery.is_empty() {
-        // D-202: the recovery files' timestamps, newest first.
-        out.push_str(r#","recovery":["#);
-        for (i, at) in recovery.iter().enumerate() {
-            if i > 0 {
-                out.push(',');
-            }
-            let _ = write!(out, "{at}");
-        }
-        out.push(']');
-    }
+    write_sync_fields(&mut out, disk_hash, saved_seq, missing, read_only, ack_applied, recovery);
     out.push_str(r#","data":"#);
     out
 }
@@ -560,7 +549,7 @@ pub fn sync_head(
 /// What closes a sync after its `data` (`sync_head`).
 pub const SYNC_TAIL: &str = "}";
 
-/// S2: `{type: "update", data}`.
+/// `{type: "update", data}`.
 pub fn update_msg(update: &[u8]) -> String {
     format!(r#"{{"type":"update","data":{}}}"#, bytes_json(update))
 }
@@ -578,7 +567,7 @@ pub fn applied_msg(seq: f64) -> String {
     out
 }
 
-/// S3: `{type: "saved", lineage, diskHash?, seq?}`.
+/// `{type: "saved", lineage, diskHash?, seq?}`.
 pub fn saved_msg(lineage: &str, disk_hash: Option<&str>, seq: Option<f64>) -> String {
     let mut out = String::from(r#"{"type":"saved","lineage":"#);
     write_js_str(&mut out, lineage);
@@ -594,12 +583,12 @@ pub fn saved_msg(lineage: &str, disk_hash: Option<&str>, seq: Option<f64>) -> St
     out
 }
 
-/// S4: `{type: "restored", replaced}`.
+/// `{type: "restored", replaced}`.
 pub fn restored_msg(replaced: bool) -> String {
     format!(r#"{{"type":"restored","replaced":{replaced}}}"#)
 }
 
-/// S5: `{type: "presence", users: [{userId, displayName, avatarUrl, anonymous?: true}]}`.
+/// `{type: "presence", users: [{userId, displayName, avatarUrl, anonymous?: true}]}`.
 pub fn presence_msg(users: &[PresenceUser]) -> String {
     let mut out = String::from(r#"{"type":"presence","users":["#);
     for (i, u) in users.iter().enumerate() {
