@@ -12,7 +12,7 @@ use typst_editor_server::config::Config;
 use typst_editor_server::ws::limits::Limits;
 use typst_editor_server::ws::protocol::{parse_client_frame, ClientFrame};
 use typst_editor_server::ws::scan::KnownDeletes;
-use typst_editor_server::ws::validate::{admit_timed, Owners, Verdict};
+use typst_editor_server::ws::validate::{self, Owners, Verdict};
 use typst_editor_server::ws::wire::{encode_frame, parse_update_frame};
 use yrs::block::ClientID;
 use yrs::updates::decoder::Decode;
@@ -155,7 +155,7 @@ fn verdict_name(v: &Verdict) -> &'static str {
 fn admit(server: &Doc, data: &[u8], limits: &Limits, owners: &Owners) -> Verdict {
     let txn = server.transact();
     let sv: HashMap<u64, u32> = txn.state_vector().iter().map(|(c, clock)| (c.get(), *clock)).collect();
-    admit_timed(&txn, data, &sv, &KnownDeletes::default(), owners, "s", limits).0
+    validate::admit(&txn, data, &sv, &KnownDeletes::default(), owners, "s", limits)
 }
 
 fn report(name: &str, frame: usize, peak: usize) -> f64 {
