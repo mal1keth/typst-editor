@@ -486,7 +486,7 @@ impl ApplyPool {
     }
 
     /// D-129 (tests only): each slot's live mirror count as its process reports it (worker.rs's
-    /// debug query); None for a slot with no process.
+    /// debug query, which only debug builds have); None for a slot with no process.
     #[cfg(all(test, debug_assertions))]
     pub(crate) async fn live_mirrors(&self) -> Vec<Option<u64>> {
         use super::worker::{OP_TEST_MIRRORS, OP_TEST_MIRRORS_REPLY};
