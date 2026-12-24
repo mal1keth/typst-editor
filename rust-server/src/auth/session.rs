@@ -2,10 +2,12 @@
 //! (middleware/auth.ts, guest.ts, permissions.ts).
 
 use axum::http::{header, HeaderMap, StatusCode};
+use rusqlite::OptionalExtension;
 
 use crate::auth::jwt::{verify_session, SessionClaims};
 use crate::auth::last_seen::touch_last_seen;
 use crate::db::models::Permission;
+use crate::db::users::is_guest;
 use crate::error::AppError;
 use crate::http::cookies::{delete_cookie, get_cookie};
 use crate::state::AppState;
@@ -32,24 +34,13 @@ pub fn read_session_token(headers: &HeaderMap) -> Option<String> {
 /// The session for verified claims, or None when their user row is gone.
 async fn load_session(state: &AppState, claims: SessionClaims) -> Result<Option<Session>, AppError> {
     let id = claims.user_id.clone();
-    let provider: Option<String> = state
-        .db
-        .call(move |c| {
-            let mut stmt = c.prepare_cached("SELECT auth_provider FROM users WHERE id = ?1")?;
-            let mut rows = stmt.query([id])?;
-            Ok(match rows.next()? {
-                Some(r) => Some(r.get::<_, String>(0)?),
-                None => None,
-            })
-        })
-        .await?;
-    let Some(provider) = provider else { return Ok(None) };
+    let Some(is_guest) = state.db.call(move |c| Ok(is_guest(c, &id)?)).await? else { return Ok(None) };
     touch_last_seen(state, &claims.user_id).await;
     Ok(Some(Session {
         user_id: claims.user_id,
         github_login: claims.github_login,
         iat: claims.iat,
-        is_guest: provider == "guest",
+        is_guest,
     }))
 }
 
@@ -100,11 +91,7 @@ pub async fn require_project_access(
         .call(move |c| {
             let owner: Option<String> = c
                 .query_row("SELECT owner_id FROM projects WHERE id = ?1", [&pid], |r| r.get(0))
-                .map(Some)
-                .or_else(|e| match e {
-                    rusqlite::Error::QueryReturnedNoRows => Ok(None),
-                    e => Err(e),
-                })?;
+                .optional()?;
             let Some(owner) = owner else { return Ok((None, None)) };
             if owner == uid {
                 return Ok((Some(owner), None));
@@ -115,11 +102,7 @@ pub async fn require_project_access(
                     [&pid, &uid],
                     |r| r.get(0),
                 )
-                .map(Some)
-                .or_else(|e| match e {
-                    rusqlite::Error::QueryReturnedNoRows => Ok(None),
-                    e => Err(e),
-                })?;
+                .optional()?;
             Ok((Some(owner), collab))
         })
         .await?;

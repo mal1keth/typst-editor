@@ -80,14 +80,7 @@ pub(crate) async fn touch_last_seen_at(state: &AppState, user_id: &str, now: i64
         return;
     }
     let (id, iso) = (user_id.to_owned(), iso_from_millis(now));
-    let res = state
-        .db
-        .call(move |c| {
-            c.execute("UPDATE users SET last_seen_at = ?1 WHERE id = ?2", rusqlite::params![iso, id])?;
-            Ok(())
-        })
-        .await;
-    if let Err(err) = res {
+    if let Err(err) = state.db.execute("UPDATE users SET last_seen_at = ?1 WHERE id = ?2", (iso, id)).await {
         state.last_seen.forget(user_id);
         tracing::error!("Failed to update last_seen_at: {err}");
     }

@@ -160,9 +160,7 @@ async fn copy_template_inner(
 ) -> Result<ProjectRow, CopyError> {
     let template = find_template(&state.db, slug).await?.ok_or(CopyError::NotFound)?;
     let storage = state.storage.clone();
-    if let Some(r) = crate::quota::check_project_count(&state.db, &storage, owner_id, 1).await? {
-        return Err(CopyError::Other(r.into_error()));
-    }
+    crate::quota::ensure(crate::quota::check_project_count(&state.db, &storage, owner_id, 1).await?)?;
     let slug = slug.to_string();
     let owner_id = owner_id.to_string();
     let project_id = nanoid::nanoid!();
@@ -180,9 +178,7 @@ async fn copy_template_inner(
             .await
             .map_err(|e| CopyError::Other(AppError::internal(format!("template copy task failed: {e}"))))??
     };
-    if let Some(r) = crate::quota::check_owner_write(&state.db, &storage, &owner_id, template_bytes, 0).await? {
-        return Err(CopyError::Other(r.into_error()));
-    }
+    crate::quota::ensure(crate::quota::check_owner_write(&state.db, &storage, &owner_id, template_bytes, 0).await?)?;
     let file_rows: Vec<(String, bool, Option<i64>)> = state
         .db
         .call(move |conn| {

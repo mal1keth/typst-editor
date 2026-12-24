@@ -3,13 +3,12 @@
 
 use std::collections::HashMap;
 use std::sync::Mutex;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::http::{header, HeaderValue, StatusCode};
 
 use crate::error::AppError;
 use crate::guests::GUEST_MAX_PROJECT_BYTES;
-use crate::security::rate_limit::RATE_LIMIT_MAX_KEYS;
+use crate::security::rate_limit::{bounded_key_part, now_ms, RATE_LIMIT_MAX_KEYS};
 
 const MIB: u64 = 1024 * 1024;
 /// A signed-in user's bucket capacity in bytes.
@@ -24,7 +23,6 @@ pub const GUEST_WRITE_REFILL_BYTES_PER_HOUR: u64 = GUEST_MAX_PROJECT_BYTES;
 pub const WRITE_MIN_CHARGE: u64 = 64 * 1024;
 
 const HOUR_MS: u128 = 3_600_000;
-const MAX_KEY_PART: usize = 128;
 
 struct Bucket {
     tokens: u64,
@@ -44,18 +42,6 @@ impl Default for WriteBudget {
     fn default() -> Self {
         Self::new()
     }
-}
-
-fn bounded_key_part(part: &str) -> String {
-    if part.len() <= MAX_KEY_PART {
-        return part.to_string();
-    }
-    use sha1::{Digest, Sha1};
-    let mut out = String::from("#");
-    for b in Sha1::digest(part.as_bytes()).iter() {
-        out.push_str(&format!("{b:02x}"));
-    }
-    out
 }
 
 fn limits(guest: bool) -> (u64, u64) {
@@ -83,9 +69,7 @@ impl Bucket {
 
 impl WriteBudget {
     pub fn new() -> WriteBudget {
-        Self::with_clock(Box::new(|| {
-            SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
-        }))
+        Self::with_clock(Box::new(now_ms))
     }
 
     /// A budget reading time (ms) from `now`; for tests.

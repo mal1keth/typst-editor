@@ -2,38 +2,33 @@
 
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::sync::Mutex;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use indexmap::IndexMap;
 
 use crate::error::AppError;
 use crate::http::json::{js_to_lower, js_trim};
+use crate::security::hex;
 use crate::state::AppState;
 
-const LOGIN_WINDOW_MS: u64 = 15 * 60 * 1000;
+const MINUTE_MS: u64 = 60 * 1000;
+const HOUR_MS: u64 = 60 * MINUTE_MS;
+const DAY_MS: u64 = 24 * HOUR_MS;
+
+const LOGIN_WINDOW_MS: u64 = 15 * MINUTE_MS;
 const LOGIN_IP_LIMIT: u32 = 10;
 const LOGIN_EMAIL_LIMIT: u32 = 10;
-const REGISTER_WINDOW_MS: u64 = 60 * 60 * 1000;
 const REGISTER_IP_LIMIT: u32 = 10;
-const SET_PASSWORD_WINDOW_MS: u64 = 15 * 60 * 1000;
+const SET_PASSWORD_WINDOW_MS: u64 = 15 * MINUTE_MS;
 const SET_PASSWORD_IP_LIMIT: u32 = 10;
-const GUEST_CREATE_WINDOW_MS: u64 = 60 * 60 * 1000;
 const GUEST_CREATE_IP_LIMIT: u32 = 10;
-
-pub const SHARE_LINK_MINT_PER_HOUR: u32 = 60;
-pub const SHARE_LINK_MINT_PER_DAY: u32 = 500;
-const SHARE_MINT_HOUR_MS: u64 = 60 * 60 * 1000;
-const SHARE_MINT_DAY_MS: u64 = 24 * 60 * 60 * 1000;
 
 /// D-437: GitHub push, pull and the pull preview share one per-user limiter.
 pub const GITHUB_SYNC_PER_MINUTE: u32 = 20;
 pub const GITHUB_SYNC_PER_HOUR: u32 = 300;
-const GITHUB_SYNC_MINUTE_MS: u64 = 60 * 1000;
-const GITHUB_SYNC_HOUR_MS: u64 = 60 * 60 * 1000;
 
 pub const RATE_LIMIT_MAX_KEYS: usize = 10_000;
-const SWEEP_INTERVAL_MS: u64 = 60 * 1000;
+const SWEEP_INTERVAL_MS: u64 = MINUTE_MS;
 
 #[derive(Debug, Clone)]
 pub struct Check {
@@ -60,6 +55,11 @@ pub struct FixedWindowStore {
     sweep_interval_ms: u64,
 }
 
+/// The clock of the limits and of the write budget.
+pub(super) fn now_ms() -> u64 {
+    crate::time::now_millis().max(0) as u64
+}
+
 impl Default for FixedWindowStore {
     fn default() -> Self {
         Self::new()
@@ -68,9 +68,7 @@ impl Default for FixedWindowStore {
 
 impl FixedWindowStore {
     pub fn new() -> FixedWindowStore {
-        Self::with_clock(Box::new(|| {
-            SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
-        }))
+        Self::with_clock(Box::new(now_ms))
     }
 
     /// A store reading time (ms) from `now`; for tests.
@@ -245,33 +243,24 @@ pub fn client_ip(headers: &HeaderMap, peer: Option<SocketAddr>, trusted: &Truste
     ip_bucket(&peer.ip().to_string())
 }
 
-fn refuse(retry_after: u64, msg: &str) -> AppError {
-    AppError::json(StatusCode::TOO_MANY_REQUESTS, msg)
-        .with_header(header::RETRY_AFTER, HeaderValue::from(retry_after))
+/// Charges `checks`, or answers 429 with `message`.
+fn hit(state: &AppState, checks: &[Check], message: &str) -> Result<(), AppError> {
+    state.rate_limits.hit(checks).map_err(|retry_after| {
+        AppError::json(StatusCode::TOO_MANY_REQUESTS, message)
+            .with_header(header::RETRY_AFTER, HeaderValue::from(retry_after))
+    })
 }
 
-fn hit_rules(state: &AppState, checks: &[Check]) -> Result<(), AppError> {
-    state
-        .rate_limits
-        .hit(checks)
-        .map_err(|s| refuse(s, "Too many requests. Please try again later."))
-}
-
+const TOO_MANY_REQUESTS: &str = "Too many requests. Please try again later.";
 const MAX_KEY_PART: usize = 128;
 
 /// The variable part of a key, bounded: over 128 bytes it becomes `#` + hex SHA-1.
-fn bounded_key_part(part: &str) -> String {
+pub(super) fn bounded_key_part(part: &str) -> String {
     if part.len() <= MAX_KEY_PART {
         return part.to_string();
     }
     use sha1::{Digest, Sha1};
-    let digest = Sha1::digest(part.as_bytes());
-    let mut out = String::with_capacity(41);
-    out.push('#');
-    for b in digest.iter() {
-        out.push_str(&format!("{b:02x}"));
-    }
-    out
+    format!("#{}", hex(&Sha1::digest(part.as_bytes())))
 }
 
 fn ip_check(
@@ -286,33 +275,27 @@ fn ip_check(
     Check { key: format!("{prefix}:{}", bounded_key_part(&ip)), limit, window_ms }
 }
 
-/// D-107: per-account share-link minting, 60 per hour and 500 per day by default (`SHARE_LINK_MINT_PER_HOUR`, `SHARE_LINK_MINT_PER_DAY`). Call only once the
-/// request has validated; both windows are charged together or not at all.
+/// D-107: per-account share-link minting (`SHARE_LINK_MINT_PER_HOUR`, `SHARE_LINK_MINT_PER_DAY`). Call only
+/// once the request has validated; both windows are charged together or not at all.
 pub fn share_mint_limit(state: &AppState, user_id: &str) -> Result<(), AppError> {
     let key = bounded_key_part(user_id);
     let checks = [
-        Check { key: format!("share-mint-h:{key}"), limit: state.config.share_link_mint_per_hour, window_ms: SHARE_MINT_HOUR_MS },
-        Check { key: format!("share-mint-d:{key}"), limit: state.config.share_link_mint_per_day, window_ms: SHARE_MINT_DAY_MS },
+        Check { key: format!("share-mint-h:{key}"), limit: state.config.share_link_mint_per_hour, window_ms: HOUR_MS },
+        Check { key: format!("share-mint-d:{key}"), limit: state.config.share_link_mint_per_day, window_ms: DAY_MS },
     ];
-    state
-        .rate_limits
-        .hit(&checks)
-        .map_err(|s| refuse(s, "Too many share links created. Try again later."))
+    hit(state, &checks, "Too many share links created. Try again later.")
 }
 
-/// D-437: per-user GitHub push, pull and pull preview, 20 a minute and 300 an hour; both windows are charged together or not at all. Call it once the
-/// caller's write access to the project is established and the project is linked (D-437.3), and before
-/// any GitHub request. Auto-pull is not limited.
+/// D-437: per-user GitHub push, pull and pull preview; both windows are charged together or not at all. Call
+/// it once the caller's write access to the project is established and the project is linked (D-437.3), and
+/// before any GitHub request. Auto-pull is not limited.
 pub fn github_sync_limit(state: &AppState, user_id: &str) -> Result<(), AppError> {
     let key = bounded_key_part(user_id);
     let checks = [
-        Check { key: format!("github-sync-m:{key}"), limit: GITHUB_SYNC_PER_MINUTE, window_ms: GITHUB_SYNC_MINUTE_MS },
-        Check { key: format!("github-sync-h:{key}"), limit: GITHUB_SYNC_PER_HOUR, window_ms: GITHUB_SYNC_HOUR_MS },
+        Check { key: format!("github-sync-m:{key}"), limit: GITHUB_SYNC_PER_MINUTE, window_ms: MINUTE_MS },
+        Check { key: format!("github-sync-h:{key}"), limit: GITHUB_SYNC_PER_HOUR, window_ms: HOUR_MS },
     ];
-    state
-        .rate_limits
-        .hit(&checks)
-        .map_err(|s| refuse(s, "Too many GitHub requests. Try again shortly."))
+    hit(state, &checks, "Too many GitHub requests. Try again shortly.")
 }
 
 pub fn login_limit(
@@ -332,25 +315,22 @@ pub fn login_limit(
             });
         }
     }
-    hit_rules(state, &checks)
+    hit(state, &checks, TOO_MANY_REQUESTS)
 }
 
 pub fn register_limit(state: &AppState, headers: &HeaderMap, peer: Option<SocketAddr>) -> Result<(), AppError> {
-    hit_rules(state, &[ip_check(state, "register-ip", headers, peer, REGISTER_IP_LIMIT, REGISTER_WINDOW_MS)])
+    let check = ip_check(state, "register-ip", headers, peer, REGISTER_IP_LIMIT, HOUR_MS);
+    hit(state, &[check], TOO_MANY_REQUESTS)
 }
 
 pub fn set_password_limit(state: &AppState, headers: &HeaderMap, peer: Option<SocketAddr>) -> Result<(), AppError> {
-    hit_rules(
-        state,
-        &[ip_check(state, "set-password-ip", headers, peer, SET_PASSWORD_IP_LIMIT, SET_PASSWORD_WINDOW_MS)],
-    )
+    let check = ip_check(state, "set-password-ip", headers, peer, SET_PASSWORD_IP_LIMIT, SET_PASSWORD_WINDOW_MS);
+    hit(state, &[check], TOO_MANY_REQUESTS)
 }
 
 pub fn guest_create_limit(state: &AppState, headers: &HeaderMap, peer: Option<SocketAddr>) -> Result<(), AppError> {
-    state
-        .rate_limits
-        .hit(&[ip_check(state, "guest-create-ip", headers, peer, GUEST_CREATE_IP_LIMIT, GUEST_CREATE_WINDOW_MS)])
-        .map_err(|s| refuse(s, "Too many new documents from your network. Try again later or sign in."))
+    let check = ip_check(state, "guest-create-ip", headers, peer, GUEST_CREATE_IP_LIMIT, HOUR_MS);
+    hit(state, &[check], "Too many new documents from your network. Try again later or sign in.")
 }
 
 #[cfg(test)]

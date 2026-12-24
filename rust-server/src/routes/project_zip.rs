@@ -938,10 +938,7 @@ async fn import_zip(
         .map(|(p, d)| crate::quota::write_cost(p, d.len() as u64, 0, true, 0))
         .sum::<u64>()
         .saturating_add(crate::quota::BLOCK.saturating_mul(dirs.len() as u64));
-    let reservation = match crate::quota::reserve(&state.db, &state.storage, &s.user_id, cost).await? {
-        Ok(r) => r,
-        Err(r) => return Err(r.into_error()),
-    };
+    let reservation = crate::quota::reserve(&state.db, &state.storage, &s.user_id, cost).await??;
     state
         .write_budget
         .take(&s.user_id, s.is_guest, total.saturating_sub(WRITE_MIN_CHARGE))

@@ -4,8 +4,7 @@
 //! The handler makes axum's handshake checks, runs `prepare` (authorization) before it answers,
 //! answers 101 itself and, on upgrade, runs `run_socket` over a tokio-tungstenite socket on a
 //! `CountingIo` with a per-permission `WebSocketConfig` (readers 256 KiB, writers 8 MiB; a 16
-//! KiB read buffer; no write buffering). R4-T1a counts bytes and enforces nothing new beyond
-//! the reader's size limits: caps.rs (T1b), partial.rs (T2) and sink.rs (T3) build on it.
+//! KiB read buffer; no write buffering).
 
 pub mod caps;
 pub mod io;
@@ -35,20 +34,15 @@ use super::types::Permission;
 use crate::security::rate_limit::client_ip;
 use crate::state::AppState;
 
-/// D-101 `YJS_READER_MAX_MESSAGE_BYTES` (the default of `Limits::reader_max_message_bytes`): a read-only socket's max message and frame (above
-/// shared row protocol.test.ts's 70 KiB reader frame).
+/// The default of `Limits::reader_max_message_bytes` (D-101).
 #[cfg(test)]
 pub(crate) const READER_MAX_MESSAGE_BYTES: usize = 256 * 1024;
 
-/// D-102 `YJS_WS_READ_BUFFER_BYTES`: tungstenite's read buffer (its default is 128 KiB).
+/// The default of `Limits::ws_read_buffer_bytes` (D-102; tungstenite's own is 128 KiB).
 #[cfg(test)]
 pub(crate) const WS_READ_BUFFER_BYTES: usize = 16 * 1024;
 
-/// D-102: tungstenite's write buffer; 0 writes each message out at once.
-pub(crate) const WS_WRITE_BUFFER_BYTES: usize = 0;
-
 /// The transport state shared by every socket, built once in `Collab`.
-#[derive(Debug, Default)]
 pub(crate) struct Shared {
     pub caps: SocketCaps,
     pub partial: PartialBudget,
@@ -69,14 +63,14 @@ impl Shared {
     }
 }
 
-/// The socket's `WebSocketConfig`, known before the upgrade: writers (Write, Admin, Owner) get
-/// `writer_max` (8 MiB, H5); readers and refused sockets get `READER_MAX_MESSAGE_BYTES`.
+/// `ws_config_with` at the default reader limits.
 #[cfg(test)]
 pub(crate) fn ws_config(permission: Option<Permission>, writer_max: usize) -> WebSocketConfig {
     ws_config_with(permission, READER_MAX_MESSAGE_BYTES, WS_READ_BUFFER_BYTES, writer_max)
 }
 
-/// `ws_config` with the process's `Limits` (`YJS_READER_MAX_MESSAGE_BYTES`, `YJS_WS_READ_BUFFER_BYTES`).
+/// The socket's `WebSocketConfig`, known before the upgrade: writers (Write, Admin, Owner) get
+/// `writer_max` (8 MiB); readers and refused sockets get `reader_max`.
 fn ws_config_with(permission: Option<Permission>, reader_max: usize, read_buffer: usize, writer_max: usize) -> WebSocketConfig {
     let max = match permission {
         Some(Permission::Write | Permission::Admin | Permission::Owner) => writer_max,
@@ -84,7 +78,8 @@ fn ws_config_with(permission: Option<Permission>, reader_max: usize, read_buffer
     };
     WebSocketConfig::default()
         .read_buffer_size(read_buffer)
-        .write_buffer_size(WS_WRITE_BUFFER_BYTES)
+        // Each message is written out at once (D-102).
+        .write_buffer_size(0)
         .max_message_size(Some(max))
         .max_frame_size(Some(max))
 }
@@ -189,9 +184,9 @@ fn switching(sec_websocket_key: Option<&HeaderValue>) -> Response {
     }
 }
 
-/// `GET /ws/yjs/{project_id}/{*rest}` (H1): axum's handshake checks, then `prepare` and the
-/// socket caps, then 101; the socket's limits follow its permission (D-101; H5's 8 MiB for
-/// writers). The client IP is `client_ip` over ConnectInfo (D-022).
+/// `GET /ws/yjs/{project_id}/{*rest}`: axum's handshake checks, then `prepare` and the
+/// socket caps, then 101; the socket's limits follow its permission. The client IP is `client_ip`
+/// over ConnectInfo (D-022).
 pub(crate) async fn upgrade(State(state): State<AppState>, OriginalUri(uri): OriginalUri, req: Request) -> Response {
     let (mut parts, _body) = req.into_parts();
     let (key, on_upgrade) = match handshake(&mut parts) {
@@ -215,7 +210,6 @@ pub(crate) async fn upgrade(State(state): State<AppState>, OriginalUri(uri): Ori
         l.reader_max_message_bytes,
         l.ws_read_buffer_bytes,
         collab.limits().max_message_bytes);
-    // SWARM-PATCH(R4-T2): Shared::new() has no ledger; D-101's steps are charged to the process's.
     shared.partial.attach_ledger(collab.ledger());
     shared.caps.attach_ledger(collab.ledger());
     // D-134.2: the partial budget keys IPv6 by its /56 (everything else keeps the /64).

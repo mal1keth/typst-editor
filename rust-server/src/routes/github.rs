@@ -172,10 +172,7 @@ pub(super) async fn check_pull_quota(
     tree: &Value,
 ) -> Result<crate::quota::Reservation, AppError> {
     let removed = state.storage.project_dir_size(project_id).unwrap_or(0);
-    match crate::quota::reserve_project(&state.db, &state.storage, project_id, tree_blob_bytes(tree), removed).await? {
-        Ok(reservation) => Ok(reservation),
-        Err(r) => Err(r.into_error()),
-    }
+    Ok(crate::quota::reserve_project(&state.db, &state.storage, project_id, tree_blob_bytes(tree), removed).await??)
 }
 
 /// Blob paths with their shas from a git tree answer.

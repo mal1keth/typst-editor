@@ -29,12 +29,9 @@ pub async fn sweep_once(state: &AppState) -> usize {
             .db
             .call(move |c| {
                 let marks = vec!["?"; chunk.len()].join(",");
-                let mut stmt =
-                    c.prepare(&format!("SELECT {SHARE_LINK_COLUMNS} FROM share_links WHERE id IN ({marks})"))?;
-                let found = stmt
-                    .query_map(rusqlite::params_from_iter(chunk.iter()), ShareLinkRow::from_row)?
-                    .collect::<Result<Vec<_>, _>>()?;
-                Ok(found)
+                Ok(c.prepare(&format!("SELECT {SHARE_LINK_COLUMNS} FROM share_links WHERE id IN ({marks})"))?
+                    .query_map(rusqlite::params_from_iter(chunk), ShareLinkRow::from_row)?
+                    .collect::<Result<Vec<_>, _>>()?)
             })
             .await;
         match loaded {

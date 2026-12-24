@@ -1,6 +1,7 @@
 //! Cookie strings serialised like Hono's setCookie/deleteCookie/getCookie.
 
 use axum::http::{header, HeaderMap, HeaderValue};
+use axum::response::Response;
 use crate::http::json::js_trim;
 use percent_encoding::{percent_decode_str, utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
 
@@ -44,6 +45,14 @@ pub fn set_cookie(name: &str, value: &str, opts: &CookieOpts) -> HeaderValue {
 
 pub fn delete_cookie(name: &str) -> HeaderValue {
     HeaderValue::from_str(&format!("{name}=; Max-Age=0; Path=/")).unwrap_or_else(|_| HeaderValue::from_static(""))
+}
+
+/// `res` with a Set-Cookie header added for each of `cookies`.
+pub fn with_cookies(mut res: Response, cookies: impl IntoIterator<Item = HeaderValue>) -> Response {
+    for c in cookies {
+        res.headers_mut().append(header::SET_COOKIE, c);
+    }
+    res
 }
 
 /// Hono's `validCookieValueRegEx`: /^[ !#-:<-[\]-~]*$/

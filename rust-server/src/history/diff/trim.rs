@@ -12,7 +12,7 @@
 pub(super) const MAX_DIFFED_MIDDLE: usize = 256 * 1024;
 /// Lines of context on each side of a change (HI:13).
 const CONTEXT_LINES: usize = 3;
-const NO_NEWLINE: &str = "\\ No newline at end of file";
+pub(super) const NO_NEWLINE: &str = "\\ No newline at end of file";
 
 /// UTF-16 length of UTF-8 bytes: one unit per char, two for 4-byte chars.
 fn utf16_len(b: &[u8]) -> usize {
@@ -32,16 +32,9 @@ fn pair_unit_eq(a: char, b: char, unit: fn(char) -> u32) -> bool {
     a.len_utf16() == 2 && b.len_utf16() == 2 && unit(a) == unit(b)
 }
 
-/// Phase C's `splitLines` (HI:17).
+/// Phase C's `splitLines` (HI:17): split at each `\n`, which is dropped, with no empty last line.
 fn split_lines(text: &str) -> Vec<&str> {
-    if text.is_empty() {
-        return Vec::new();
-    }
-    let mut list: Vec<&str> = text.split('\n').collect();
-    if text.ends_with('\n') {
-        list.pop();
-    }
-    list
+    text.split_terminator('\n').collect()
 }
 
 /// The trim of `filePatch` (HI:33-96), in byte offsets.

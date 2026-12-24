@@ -93,8 +93,7 @@ pub fn verify_session(secret: &str, token: &str) -> Option<SessionClaims> {
 /// of the token string (D-405).
 pub fn token_id(token: &str) -> String {
     use sha2::{Digest, Sha256};
-    let digest = Sha256::digest(token.as_bytes());
-    digest.iter().take(16).map(|b| format!("{b:02x}")).collect()
+    crate::security::hex(&Sha256::digest(token.as_bytes())[..16])
 }
 
 pub fn sign_connect(secret: &str, user_id: &str, state: &str) -> String {

@@ -376,16 +376,9 @@ impl Tombstones {
     }
 
     fn covers_at(&self, project_id: &str, path: &str, now: u64) -> bool {
-        // Hash outside the lock; the same prefixes as before (the path, then each ancestor folder).
-        let mut hashes = Vec::new();
-        let mut cur = path;
-        loop {
-            hashes.push(hash_path(cur));
-            match cur.rfind('/') {
-                Some(i) => cur = &cur[..i],
-                None => break,
-            }
-        }
+        // The path, then each ancestor folder; hashed outside the lock.
+        let prefixes = std::iter::successors(Some(path), |p| p.rfind('/').map(|i| &p[..i]));
+        let hashes: Vec<Hash> = prefixes.map(hash_path).collect();
         let s = self.lock();
         let project = project_id.to_string();
         hashes.into_iter().any(|h| s.map.get(&(project.clone(), h)).is_some_and(|t| now.saturating_sub(*t) < TTL_MS))

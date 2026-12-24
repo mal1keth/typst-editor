@@ -1,9 +1,7 @@
-//! `typst-editor-server --collab-worker`: an apply process (plan §2.5). Implemented by WS-04.
-//!
-//! Translated from Phase C's apply-worker.ts (`handle`, `apply`): the worker holds one mirror per
-//! document and answers one frame at a time, in order. Validation and the cost estimate run on
-//! the actor (D-048), so APPLY only applies; LOAD and APPLY clear pending structs, as the server
-//! does on the real document, and APPLY reports whether there were any (AW:98-104, :120-126).
+//! `typst-editor-server --collab-worker`: an apply process (D-048). It holds one mirror per document
+//! and answers one frame at a time, in order. Validation and the cost estimate run on the actor, so
+//! APPLY only applies; LOAD and APPLY clear pending structs, as the server does on the real
+//! document, and APPLY reports whether there were any.
 //!
 //! Replies: LOAD → LOADED(u64 structs), or APPLIED with the error bit if the state does not
 //! decode or apply; APPLY → PHASE just before `apply_update`, then APPLIED(u8 flags, u64
@@ -13,7 +11,7 @@
 //! commit (decode, apply, cleanup merges): the actor charges its sender that, never the time the
 //! job queued in the slot behind other jobs.
 //!
-//! Test hook (debug builds only, EST-1): `YJS_TEST_APPLY_DELAY_MS` = `<ms>` or `<ms>:<min_bytes>`
+//! Test hook (debug builds only): `YJS_TEST_APPLY_DELAY_MS` = `<ms>` or `<ms>:<min_bytes>`
 //! makes APPLY sleep that long after PHASE, inside the deadline, for updates of at least
 //! `min_bytes` bytes (0 when absent), so the kill tests have a deterministic slow apply.
 
@@ -181,7 +179,7 @@ fn applied(flags: u8, structs: u64, own: Duration) -> Vec<u8> {
     out
 }
 
-/// A mirror built from main's state (plan §2.5: the same bytes, UTF-16 offsets as main).
+/// A mirror built from main's state (the same bytes, UTF-16 offsets as main).
 fn load(state: &[u8]) -> Option<(Doc, u64)> {
     let update = Update::decode_v1(state).ok()?;
     let doc = Doc::with_options(Options { offset_kind: OffsetKind::Utf16, ..Options::default() });

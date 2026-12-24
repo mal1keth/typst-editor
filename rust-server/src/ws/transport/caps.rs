@@ -9,18 +9,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 pub(crate) use crate::ws::route::Refusal;
 use crate::ws::ceilings::{MemoryLedger, WaitingBytes};
-
-/// The close code of a cap refusal (try again later).
-const CLOSE_TRY_AGAIN: u16 = 1013;
-
-/// D-104 `YJS_MAX_SOCKETS_PER_IP` (the default; `Limits::max_sockets_per_ip` is what applies).
-pub(crate) const MAX_SOCKETS_PER_IP: usize = 256;
-/// D-104 `YJS_MAX_SOCKETS_PER_IDENTITY`.
-pub(crate) const MAX_SOCKETS_PER_IDENTITY: usize = 64;
-/// D-104 `YJS_MAX_SOCKETS_PER_PROJECT`; H6 (D-121.6): counts link sockets only.
-pub(crate) const MAX_SOCKETS_PER_PROJECT: usize = 1_000;
-/// D-102 `YJS_SOCKET_OVERHEAD_BYTES`: each socket's ledger charge.
-pub(crate) const SOCKET_OVERHEAD_BYTES: u64 = 48 * 1024;
+use crate::ws::protocol::CLOSE_TRY_AGAIN;
 
 const IP_REASON: &str = "Too many connections from your network; try again later";
 const IDENTITY_REASON: &str = "Too many connections for this account; close some tabs";
@@ -42,27 +31,30 @@ fn release(map: &mut HashMap<String, usize>, key: &str) {
     }
 }
 
-/// The numbers a `SocketCaps` enforces (`Limits`' `max_sockets_*` and `socket_overhead_bytes`).
+/// The numbers a `SocketCaps` enforces (`Limits`' `max_sockets_*` and `socket_overhead_bytes`, D-104).
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct CapLimits {
     pub per_ip: usize,
     pub per_identity: usize,
+    /// D-121.6: counts link sockets only.
     pub per_project: usize,
+    /// D-102: each socket's ledger charge.
     pub overhead_bytes: u64,
 }
 
+#[cfg(test)]
 impl Default for CapLimits {
     fn default() -> CapLimits {
         CapLimits {
-            per_ip: MAX_SOCKETS_PER_IP,
-            per_identity: MAX_SOCKETS_PER_IDENTITY,
-            per_project: MAX_SOCKETS_PER_PROJECT,
-            overhead_bytes: SOCKET_OVERHEAD_BYTES,
+            per_ip: 256,
+            per_identity: 64,
+            per_project: 1_000,
+            overhead_bytes: 48 * 1024,
         }
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct Inner {
     limits: CapLimits,
     counts: Mutex<Counts>,
@@ -77,7 +69,7 @@ impl Inner {
 }
 
 /// The process's socket counts (one per `transport::Shared`).
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct SocketCaps {
     inner: Arc<Inner>,
 }
@@ -88,10 +80,10 @@ pub(crate) struct SocketCaps {
 pub(crate) struct SocketSlot {
     inner: Arc<Inner>,
     ip: String,
-    /// None for a shared identity (exempt from the per-identity cap).
-    identity: Option<String>,
-    /// None for an owner or collaborator (H6: only link sockets count toward the project cap).
-    project: Option<String>,
+    /// A shared link identity counts toward its project's cap, any other toward its own (D-121.6).
+    shared: bool,
+    /// The project or the identity it counts toward.
+    key: String,
     _charge: Option<WaitingBytes>,
 }
 
@@ -99,23 +91,18 @@ impl Drop for SocketSlot {
     fn drop(&mut self) {
         let mut c = self.inner.counts();
         release(&mut c.ips, &self.ip);
-        if let Some(identity) = &self.identity {
-            release(&mut c.identities, identity);
-        }
-        if let Some(project) = &self.project {
-            release(&mut c.projects, project);
-        }
+        release(if self.shared { &mut c.projects } else { &mut c.identities }, &self.key);
     }
 }
 
 impl SocketCaps {
     #[cfg(test)]
     pub(crate) fn new() -> SocketCaps {
-        SocketCaps::default()
+        SocketCaps::with_limits(CapLimits::default())
     }
 
     pub(crate) fn with_limits(limits: CapLimits) -> SocketCaps {
-        SocketCaps { inner: Arc::new(Inner { limits, ..Inner::default() }) }
+        SocketCaps { inner: Arc::new(Inner { limits, counts: Mutex::default(), ledger: OnceLock::new() }) }
     }
 
     /// Charges every socket to `ledger` from now on (the process's ledger; the first one stays).
@@ -126,30 +113,29 @@ impl SocketCaps {
     /// Admits one socket from `ip` for `identity` on `project`; `shared` is a shared link
     /// identity (`links:…`, `read:link:…`), exempt from the per-identity cap.
     pub fn admit(&self, ip: &str, identity: &str, shared: bool, project: &str) -> Result<SocketSlot, Refusal> {
-        let mut c = self.inner.counts();
-        if c.ips.get(ip).copied().unwrap_or(0) >= self.inner.limits.per_ip {
+        let limits = &self.inner.limits;
+        let mut counts = self.inner.counts();
+        let c = &mut *counts;
+        let (map, key, cap, reason) = if shared {
+            (&mut c.projects, project, limits.per_project, PROJECT_REASON)
+        } else {
+            (&mut c.identities, identity, limits.per_identity, IDENTITY_REASON)
+        };
+        if c.ips.get(ip).copied().unwrap_or(0) >= limits.per_ip {
             return Err((CLOSE_TRY_AGAIN, IP_REASON));
         }
-        if !shared && c.identities.get(identity).copied().unwrap_or(0) >= self.inner.limits.per_identity {
-            return Err((CLOSE_TRY_AGAIN, IDENTITY_REASON));
-        }
-        if shared && c.projects.get(project).copied().unwrap_or(0) >= self.inner.limits.per_project {
-            return Err((CLOSE_TRY_AGAIN, PROJECT_REASON));
+        if map.get(key).copied().unwrap_or(0) >= cap {
+            return Err((CLOSE_TRY_AGAIN, reason));
         }
         *c.ips.entry(ip.to_string()).or_insert(0) += 1;
-        if !shared {
-            *c.identities.entry(identity.to_string()).or_insert(0) += 1;
-        }
-        if shared {
-            *c.projects.entry(project.to_string()).or_insert(0) += 1;
-        }
-        drop(c);
+        *map.entry(key.to_string()).or_insert(0) += 1;
+        drop(counts);
         Ok(SocketSlot {
             inner: self.inner.clone(),
             ip: ip.to_string(),
-            identity: (!shared).then(|| identity.to_string()),
-            project: shared.then(|| project.to_string()),
-            _charge: self.inner.ledger.get().map(|l| l.note_doc_overhead(self.inner.limits.overhead_bytes)),
+            shared,
+            key: key.to_string(),
+            _charge: self.inner.ledger.get().map(|l| l.note_doc_overhead(limits.overhead_bytes)),
         })
     }
 }

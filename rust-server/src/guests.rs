@@ -10,7 +10,6 @@ use crate::error::AppError;
 use crate::http::cookies::{set_cookie, CookieOpts};
 use crate::storage::Storage;
 use crate::time::now_millis;
-use rusqlite::OptionalExtension;
 
 pub const GUEST_PROJECT_LIMIT: i64 = 20;
 pub const GUEST_MAX_FILE_BYTES: u64 = 5 * 1024 * 1024;
@@ -66,18 +65,9 @@ pub fn guest_write_limit_error(
 /// Whether the project's owner is a guest account; false when the project does not exist.
 /// D-434: the guest storage caps follow the project's owner on every write path, as the WebSocket save does.
 pub async fn project_owner_is_guest(db: &Db, project_id: &str) -> Result<bool, AppError> {
-    let id = project_id.to_owned();
-    db.call(move |c| {
-        let provider: Option<String> = c
-            .query_row(
-                "SELECT u.auth_provider FROM projects p INNER JOIN users u ON u.id = p.owner_id WHERE p.id = ?1",
-                [id],
-                |r| r.get(0),
-            )
-            .optional()?;
-        Ok(provider.as_deref() == Some("guest"))
-    })
-    .await
+    const SQL: &str =
+        "SELECT u.auth_provider = 'guest' FROM projects p INNER JOIN users u ON u.id = p.owner_id WHERE p.id = ?1";
+    Ok(db.query_opt(SQL, [project_id.to_owned()], |r| r.get(0)).await?.unwrap_or(false))
 }
 
 /// The project's edit-history bytes (D-443.3), read through a short-lived read-only connection to the
@@ -99,13 +89,10 @@ fn history_bytes(storage: &Storage, project_id: &str) -> Result<u64, AppError> {
 pub async fn create_guest_user(db: &Db) -> Result<String, AppError> {
     let id = nanoid::nanoid!();
     let (i, p) = (id.clone(), nanoid::nanoid!());
-    db.call(move |c| {
-        c.execute(
-            "INSERT INTO users (id, auth_provider, auth_provider_id, display_name) VALUES (?1, 'guest', ?2, 'Guest')",
-            rusqlite::params![i, p],
-        )?;
-        Ok(())
-    })
+    db.execute(
+        "INSERT INTO users (id, auth_provider, auth_provider_id, display_name) VALUES (?1, 'guest', ?2, 'Guest')",
+        (i, p),
+    )
     .await?;
     Ok(id)
 }

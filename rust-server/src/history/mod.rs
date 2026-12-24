@@ -1,8 +1,12 @@
-//! Implemented by R-11.
+//! The edit history of a project: recording entries with their diffs, and the byte budget that prunes them.
 
 pub mod diff;
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{LazyLock, Mutex, MutexGuard};
+
+use rusqlite::OptionalExtension;
 
 use crate::db::Db;
 use crate::error::AppError;
@@ -27,18 +31,15 @@ type CacheKey = (String, String);
 
 #[derive(Default)]
 struct CacheState {
-    bytes: std::collections::HashMap<CacheKey, u64>,
+    bytes: HashMap<CacheKey, u64>,
     /// Bumped by every insert and every prune of a key, cached or not (D-446.6).
-    generation: std::collections::HashMap<CacheKey, u64>,
+    generation: HashMap<CacheKey, u64>,
 }
 
-static BYTES_CACHE: std::sync::OnceLock<std::sync::Mutex<CacheState>> = std::sync::OnceLock::new();
+static BYTES_CACHE: LazyLock<Mutex<CacheState>> = LazyLock::new(Mutex::default);
 
-fn cache() -> std::sync::MutexGuard<'static, CacheState> {
-    BYTES_CACHE
-        .get_or_init(Default::default)
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+fn cache() -> MutexGuard<'static, CacheState> {
+    BYTES_CACHE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 fn bump(state: &mut CacheState, k: &CacheKey) {
@@ -56,7 +57,7 @@ fn key(conn: &rusqlite::Connection, project_id: &str) -> CacheKey {
 type ColdHook = Box<dyn Fn(&rusqlite::Connection) + Send>;
 /// Test seam: runs between a cold computation and the store of its result.
 #[cfg(test)]
-static COLD_HOOK: std::sync::Mutex<Option<ColdHook>> = std::sync::Mutex::new(None);
+static COLD_HOOK: Mutex<Option<ColdHook>> = Mutex::new(None);
 /// Test counter: candidate queries issued by the prune.
 #[cfg(test)]
 static CANDIDATE_QUERIES: AtomicU64 = AtomicU64::new(0);
@@ -97,22 +98,17 @@ pub fn project_history_bytes(conn: &rusqlite::Connection, project_id: &str) -> r
     Ok(total)
 }
 
-fn cache_add(conn: &rusqlite::Connection, project_id: &str, bytes: u64) {
+fn cache_update(conn: &rusqlite::Connection, project_id: &str, change: impl Fn(u64) -> u64) {
     let k = key(conn, project_id);
     let mut c = cache();
     bump(&mut c, &k);
     if let Some(v) = c.bytes.get_mut(&k) {
-        *v = v.saturating_add(bytes);
+        *v = change(*v);
     }
 }
 
-fn cache_sub(conn: &rusqlite::Connection, project_id: &str, bytes: u64) {
-    let k = key(conn, project_id);
-    let mut c = cache();
-    bump(&mut c, &k);
-    if let Some(v) = c.bytes.get_mut(&k) {
-        *v = v.saturating_sub(bytes);
-    }
+fn cache_add(conn: &rusqlite::Connection, project_id: &str, bytes: u64) {
+    cache_update(conn, project_id, |v| v.saturating_add(bytes));
 }
 
 /// Drop a project's cached byte count (tests, project deletes); the next read computes it again.
@@ -135,16 +131,14 @@ pub(crate) fn prune_project(
     guest: u64,
     keep_entry_id: &str,
 ) -> rusqlite::Result<u64> {
-    let is_guest: Option<bool> = match conn.query_row(
-        "SELECT u.auth_provider = 'guest' FROM projects p JOIN users u ON u.id = p.owner_id WHERE p.id = ?1",
-        [project_id],
-        |r| r.get(0),
-    ) {
-        Ok(v) => Some(v),
-        Err(rusqlite::Error::QueryReturnedNoRows) => None,
-        Err(e) => return Err(e),
-    };
-    let Some(is_guest) = is_guest else { return Ok(0) };
+    let owner_is_guest: Option<bool> = conn
+        .query_row(
+            "SELECT u.auth_provider = 'guest' FROM projects p JOIN users u ON u.id = p.owner_id WHERE p.id = ?1",
+            [project_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(is_guest) = owner_is_guest else { return Ok(0) };
     let budget = if is_guest { guest } else { regular };
     if budget == 0 {
         return Ok(0);
@@ -173,7 +167,7 @@ pub(crate) fn prune_project(
             "SELECT h.id, {ENTRY_OVERHEAD} + COALESCE(length(CAST(h.summary AS BLOB)), 0) + COALESCE((SELECT SUM(length(CAST(f.file_path AS BLOB)) + length(CAST(COALESCE(f.unified_diff,'') AS BLOB))) FROM edit_history_files f WHERE f.history_id = h.id), 0) \
              FROM edit_history h WHERE h.id IN ({marks})"
         );
-        let sizes: std::collections::HashMap<String, i64> = {
+        let sizes: HashMap<String, i64> = {
             let mut stmt = conn.prepare(&sql)?;
             let rows = stmt.query_map(rusqlite::params_from_iter(ids.iter()), |r| Ok((r.get(0)?, r.get(1)?)))?;
             rows.collect::<rusqlite::Result<_>>()?
@@ -187,7 +181,7 @@ pub(crate) fn prune_project(
             conn.execute("DELETE FROM edit_history WHERE id = ?1", [&id])?;
             let size = sizes.get(&id).copied().unwrap_or(0).max(0) as u64;
             bytes = bytes.saturating_sub(size);
-            cache_sub(conn, project_id, size);
+            cache_update(conn, project_id, |v| v.saturating_sub(size));
             deleted += 1;
         }
     }
@@ -271,11 +265,9 @@ fn unified_diff(f: &FileChange) -> (Option<String>, usize) {
 
 fn bounded(patch: String) -> (Option<String>, usize) {
     if patch.len() > MAX_DIFF_BYTES {
-        let n = patch.len();
-        (None, n)
-    } else {
-        (Some(patch), 0)
+        return (None, patch.len());
     }
+    (Some(patch), 0)
 }
 
 /// history.ts `recordEdit` (N9, D-904): both sides normalised to "\n"; a modify whose sides are
@@ -294,12 +286,8 @@ fn normalize_files(files: Vec<FileChange>) -> Vec<FileChange> {
 
 /// Record an edit history entry with unified diffs (lib/history.ts recordEdit).
 ///
-/// The entry and its file rows are committed in one transaction (CI-2): committed one statement
-/// at a time, another connection (the parity harness, an sqlite3 shell) could read an entry
-/// whose diff was not there yet, for as long as the next commit took. With synchronous=FULL each
-/// of those commits waits for an fsync, which on Linux takes milliseconds. Node commits them one
-/// by one too, but with no fsync between (better-sqlite3 runs WAL at synchronous=NORMAL), so its
-/// gap is a fraction of a millisecond.
+/// The entry and its file rows are committed in one transaction (CI-2), so another connection (the
+/// parity harness, an sqlite3 shell) never reads an entry whose diff is not there yet.
 pub async fn record_edit(db: &Db, edit: RecordEdit) -> Result<(), AppError> {
     record_edit_with(db, edit, None).await
 }
@@ -347,11 +335,7 @@ async fn record_edit_with(db: &Db, mut edit: RecordEdit, forced_group: Option<St
                         rusqlite::params![edit.project_id, uid],
                         |r| Ok((r.get(0)?, r.get(1)?)),
                     )
-                    .map(Some)
-                    .or_else(|e| match e {
-                        rusqlite::Error::QueryReturnedNoRows => Ok(None),
-                        e => Err(e),
-                    })?;
+                    .optional()?;
                 if let Some((gid, created_at)) = recent {
                     // Node: createdAt! (a NULL would throw); a NULL or unparseable date gives NaN
                     // there, and NaN < window is false, so a new group.

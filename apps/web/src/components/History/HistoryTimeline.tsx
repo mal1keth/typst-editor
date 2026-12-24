@@ -7,12 +7,14 @@ interface Props {
   onSelectGroup: (groupId: string) => void;
   loading: boolean;
   fileFilter: string | null;
-  onClearFileFilter?: () => void;
+  onClearFileFilter: () => void;
 }
 
+/** SQLite's datetime('now') stores UTC without a Z suffix; add it so JS parses UTC. */
+const utcDate = (value: string) => new Date(value.endsWith("Z") ? value : value + "Z");
+
 function timeAgo(dateStr: string): string {
-  // SQLite datetime('now') stores UTC without a Z suffix — append it so JS parses as UTC
-  const date = new Date(dateStr.endsWith("Z") ? dateStr : dateStr + "Z");
+  const date = utcDate(dateStr);
   const seconds = Math.floor((Date.now() - date.getTime()) / 1000);
   if (seconds < 60) return "just now";
   const minutes = Math.floor(seconds / 60);
@@ -55,12 +57,10 @@ export const HistoryTimeline = memo(function HistoryTimeline({
   fileFilter,
   onClearFileFilter,
 }: Props) {
-  // Group entries by day
   const dayGroups = useMemo(() => {
     const days = new Map<string, HistoryGroup[]>();
     for (const g of groups) {
-      const raw = g.lastEditAt || g.createdAt;
-      const day = new Date(raw.endsWith("Z") ? raw : raw + "Z").toLocaleDateString(undefined, {
+      const day = utcDate(g.lastEditAt || g.createdAt).toLocaleDateString(undefined, {
         weekday: "short",
         month: "short",
         day: "numeric",
@@ -79,14 +79,12 @@ export const HistoryTimeline = memo(function HistoryTimeline({
           {fileFilter ? (
             <>
               History for <span className="text-ink">{fileFilter}</span>
-              {onClearFileFilter && (
-                <button
-                  onClick={onClearFileFilter}
-                  className="ml-2 text-accent hover:underline"
-                >
-                  Show all
-                </button>
-              )}
+              <button
+                onClick={onClearFileFilter}
+                className="ml-2 text-accent hover:underline"
+              >
+                Show all
+              </button>
             </>
           ) : (
             "Edit History"
@@ -122,7 +120,6 @@ export const HistoryTimeline = memo(function HistoryTimeline({
                   onClick={() => onSelectGroup(group.groupId)}
                 >
                   <div className="flex items-center gap-2">
-                    {/* Avatar */}
                     {group.avatarUrl ? (
                       <img
                         src={group.avatarUrl}
@@ -142,7 +139,6 @@ export const HistoryTimeline = memo(function HistoryTimeline({
                     </span>
                   </div>
 
-                  {/* Source badge + summary */}
                   <div className="mt-1 ml-7 flex items-center gap-2">
                     <span className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${badge.className}`}>
                       {badge.text}
@@ -152,7 +148,6 @@ export const HistoryTimeline = memo(function HistoryTimeline({
                     )}
                   </div>
 
-                  {/* Changed files — plain text list */}
                   <div className="mt-1 ml-7 flex flex-wrap gap-x-2 gap-y-0.5">
                     {group.changedFiles.slice(0, 6).map((f) => {
                       const icon = diffTypeIcon(f.diffType);

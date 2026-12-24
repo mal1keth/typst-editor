@@ -33,6 +33,11 @@ pub fn parse_js_json(bytes: &[u8]) -> Result<Value, serde_json::Error> {
     serde_json::from_str(&fix_lone_surrogates(text))
 }
 
+/// A request body that must be JSON; anything else is the 400 every route answers.
+pub fn parse_body(bytes: &[u8]) -> Result<Value, AppError> {
+    parse_js_json(bytes).map_err(|_| AppError::json(StatusCode::BAD_REQUEST, "Malformed JSON body"))
+}
+
 fn hex4(b: &[u8]) -> Option<u32> {
     if b.len() < 4 || !b[..4].iter().all(u8::is_ascii_hexdigit) {
         return None;
@@ -84,10 +89,7 @@ pub struct RawBody(pub Bytes);
 impl FromRequest<AppState> for JsonBody {
     type Rejection = AppError;
     async fn from_request(req: Request, _state: &AppState) -> Result<Self, AppError> {
-        let bytes = read_all(req).await?;
-        parse_js_json(&bytes)
-            .map(JsonBody)
-            .map_err(|_| AppError::json(StatusCode::BAD_REQUEST, "Malformed JSON body"))
+        parse_body(&read_all(req).await?).map(JsonBody)
     }
 }
 

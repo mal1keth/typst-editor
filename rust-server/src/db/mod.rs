@@ -8,7 +8,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension, Params, Row};
 
 use crate::error::AppError;
 
@@ -43,6 +43,21 @@ impl Db {
     ) -> Result<R, AppError> {
         let mut guard = self.lock();
         f(&mut guard)
+    }
+
+    /// Run one write statement; returns how many rows it changed.
+    pub async fn execute(&self, sql: &'static str, params: impl Params + Send + 'static) -> Result<usize, AppError> {
+        self.call(move |c| Ok(c.execute(sql, params)?)).await
+    }
+
+    /// The first row of a query, or `None` when there is none.
+    pub async fn query_opt<T: Send + 'static>(
+        &self,
+        sql: &'static str,
+        params: impl Params + Send + 'static,
+        read: impl FnOnce(&Row<'_>) -> rusqlite::Result<T> + Send + 'static,
+    ) -> Result<Option<T>, AppError> {
+        self.call(move |c| Ok(c.prepare_cached(sql)?.query_row(params, read).optional()?)).await
     }
 }
 
