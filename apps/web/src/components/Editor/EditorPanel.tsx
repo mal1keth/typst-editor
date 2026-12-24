@@ -125,7 +125,7 @@ export const EditorPanel = memo(function EditorPanel({ initialContent, onChange,
       doc: initialContent,
       extensions: [
         // Format shortcuts (Mod-b/i/u, Mod-Alt-0..3) win over the default keymap.
-        ...(readOnly ? [] : [Prec.high(keymap.of(formatKeymap)), typstComplete(projectPaths)]),
+        ...(readOnly ? [] : [Prec.high(keymap.of(formatKeymap)), typstComplete(() => (lockedRef.current ? null : projectPaths()))]),
         editorExtensions({
           readOnly,
           onUpdate: (u) => {

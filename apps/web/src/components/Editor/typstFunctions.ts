@@ -23,6 +23,7 @@ emph
 enum tight numbering start full reversed indent body-indent spacing number-align
 eval mode scope
 figure alt placement scope caption kind supplement numbering gap outlined
+float
 footnote numbering
 grid columns rows gutter column-gutter row-gutter align fill stroke inset
 h weak
@@ -31,7 +32,9 @@ here
 hide
 highlight fill stroke top-edge bottom-edge extent radius
 image format width height alt page fit scaling
+int
 json
+label
 layout
 line start end length angle stroke
 linebreak justify
@@ -50,6 +53,7 @@ overline stroke offset extent evade background
 pad left right top bottom x y rest
 page paper width height flipped margin binding columns fill numbering supplement number-align header header-ascent footer footer-descent background foreground
 pagebreak weak to
+panic
 par leading spacing justify linebreaks first-line-indent hanging-indent
 parbreak
 place scope float clearance dx dy
@@ -64,6 +68,7 @@ ref supplement form
 regex
 repeat gap justify
 rgb
+repr
 rotate origin reflow
 scale x y origin reflow
 skew ax ay origin reflow
@@ -72,6 +77,7 @@ smartquote double enabled alternative quotes
 square size width height fill stroke radius inset outset
 stack dir spacing
 state
+str
 strike stroke offset extent background
 strong delta
 sub typographic baseline size
@@ -82,6 +88,7 @@ text font fallback style weight stretch size fill stroke tracking spacing baseli
 tiling size spacing relative
 title
 toml
+type
 underline stroke offset extent evade background
 upper
 v weak
