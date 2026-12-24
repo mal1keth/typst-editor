@@ -1,33 +1,22 @@
-//! The apply process pool (plan §2.5). Implemented by WS-04.
+//! The apply process pool (D-048). A slot is a process (this binary run with `--collab-worker`).
+//! A document is placed by its struct count: small slots, one LARGE, one quarantine. An apply on a
+//! document the slot does not hold returns `Missing` and the actor reloads it with `load`.
 //!
-//! Translated from Phase C's apply-pool.ts, with its worker_threads mechanics redesigned as D-048
-//! and plan §8.2 R1 say: a slot is a process (this binary run with `--collab-worker`) instead of
-//! a worker thread, a document is placed by its struct count (small slots, one LARGE, one
-//! quarantine) instead of a lineage hash, and the pool no longer loads mirrors itself: an apply
-//! on a document the slot lacks returns `Missing` and the actor reloads it with `load`.
-//!
-//! Kept from Phase C:
-//! - one job in flight per process and jobs in submission order (AP:235-289): each slot is a fair
-//!   (FIFO) lock held for one exchange, and a document has at most one job queued;
-//! - a kill fails the job in flight and loses every mirror of that process, each one's rebuild
+//! - One job is in flight per process, and a document has at most one job queued: each slot is a
+//!   lock (fairlock.rs) held for one exchange.
+//! - A kill fails the job in flight and loses every mirror of that process, each one's rebuild
 //!   charged to the identity of the job that killed it, unless an earlier kill already set a
-//!   charge (AP:190-210) → `Missing{charge_to}`; the first load is charged to nobody (AP:262-266);
-//! - a process that dies on its own is treated as killed (AP:169-182);
-//! - shutdown ends every job, queued or in flight, and forgets every charge (AP:386-402).
+//!   charge → `Missing{charge_to}`; the first load is charged to nobody.
+//! - A process that dies on its own is treated as killed.
+//! - Shutdown ends every job, queued or in flight, and forgets every charge.
 //!
-//! D-093.2 (Rust-only): a frame the actor predicts to be expensive (`apply_placed` with `large`)
-//! is applied in LARGE or quarantine only. If its document lives in a small slot, the mirror is
-//! dropped there and the apply answers `Missing{charge_to: None}`; the document is marked heavy and
-//! reloads in LARGE (it stays there until `drop_doc`), so cheap frames on small slots never queue
-//! behind an expensive one.
+//! D-093.2: a frame the actor predicts to be expensive (`apply_placed` with `large`) is applied in
+//! LARGE or quarantine only, so cheap frames on small slots never queue behind an expensive one.
 //!
-//! D-093.1: APPLIED carries the job's own time measured by the worker (`own_ms`); the time a job
-//! waited for its slot is not part of it.
-//!
-//! Deadlines: a job's starts when it is written to the process (AP:223-233), but there are two:
-//! the job deadline before the worker reports PHASE (`Busy` on expiry), then the apply deadline
-//! from PHASE (`Killed`). A LOAD has the load deadline. Expiry kills the process, and the
-//! killer's document is quarantined for `quarantine_for`.
+//! Deadlines start when the job is written to the process: the job deadline before the worker
+//! reports PHASE (`Busy` on expiry), then the apply deadline from PHASE (`Killed`). A LOAD has the
+//! load deadline. Expiry kills the process, and the killer's document is quarantined for
+//! `quarantine_for`.
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
@@ -165,16 +154,17 @@ impl ApplyPool {
     }
 
     pub async fn load(&self, doc: u64, structs_hint: u64, update: Arc<[u8]>) -> LoadOutcome {
+        let shut_down = || LoadOutcome::Failed("apply pool shut down".to_owned());
         let (target, previous) = {
             let mut reg = self.reg();
             if reg.shut {
-                return LoadOutcome::Failed("apply pool shut down".to_owned());
+                return shut_down();
             }
             if !reg.sweeper && !self.config.idle_drop.is_zero() {
                 reg.sweeper = true;
                 self.start_sweeper();
             }
-            // A rebuild consumes the charge (AP:265-266); the actor charged it on `Missing`.
+            // A rebuild consumes the charge; the actor charged it on `Missing`.
             reg.lost.remove(&doc);
             let previous = reg.docs.remove(&doc);
             (self.placement(&mut reg, doc, structs_hint), previous)
@@ -186,47 +176,41 @@ impl ApplyPool {
         }
         let mut guard = self.shared.slots[target].lock("").await;
         if self.shared.cancel.is_cancelled() {
-            return LoadOutcome::Failed("apply pool shut down".to_owned());
+            return shut_down();
         }
-        if guard.is_none() {
-            match self.spawn() {
-                Ok(proc) => *guard = Some(proc),
+        let proc = match &mut *guard {
+            Some(proc) => proc,
+            empty => match self.spawn() {
+                Ok(proc) => empty.insert(proc),
                 Err(e) => return LoadOutcome::Failed(format!("apply process failed to start: {e}")),
-            }
-        }
+            },
+        };
         let job = self.next_job();
         let frame = Frame { op: ipc::OP_LOAD, job, doc, payload: update.to_vec() };
         let sent = Instant::now();
-        let Some(proc) = guard.as_mut() else {
-            return LoadOutcome::Failed("apply process failed to start".to_owned());
-        };
         let gen = proc.gen;
-        match self.exchange(proc, &frame, self.config.load_deadline, false).await {
+        // Why the process is killed; None when it ran past the deadline.
+        let broken = match self.exchange(proc, &frame, self.config.load_deadline, false).await {
             Exchange::Reply { frame: reply, .. } if reply.op == ipc::OP_LOADED => {
                 let structs = word(&reply.payload, 0);
                 self.reg().docs.insert(doc, Placed { slot: target, gen, last_used: Instant::now() });
-                LoadOutcome::Loaded { structs, ms: ms(sent) }
+                return LoadOutcome::Loaded { structs, ms: ms(sent) };
             }
             Exchange::Reply { frame: reply, .. } if reply.op == ipc::OP_APPLIED => {
-                LoadOutcome::Failed("the document's state does not apply".to_owned())
+                return LoadOutcome::Failed("the document's state does not apply".to_owned());
             }
-            Exchange::Reply { frame: reply, .. } => {
-                let why = format!("unexpected reply {:#x} to a load", reply.op);
-                self.kill(&mut guard, target, Some((doc, None))).await;
-                LoadOutcome::Failed(why)
-            }
-            Exchange::Expired { .. } => {
-                self.kill(&mut guard, target, Some((doc, None))).await;
-                LoadOutcome::Killed { ms: ms(sent) }
-            }
-            Exchange::Lost { why, .. } => {
-                self.kill(&mut guard, target, Some((doc, None))).await;
-                LoadOutcome::Failed(why)
-            }
+            Exchange::Reply { frame: reply, .. } => Some(format!("unexpected reply {:#x} to a load", reply.op)),
+            Exchange::Lost { why, .. } => Some(why),
+            Exchange::Expired { .. } => None,
             Exchange::Cancelled { .. } => {
                 self.kill(&mut guard, target, None).await;
-                LoadOutcome::Failed("apply pool shut down".to_owned())
+                return shut_down();
             }
+        };
+        self.kill(&mut guard, target, Some((doc, None))).await;
+        match broken {
+            Some(why) => LoadOutcome::Failed(why),
+            None => LoadOutcome::Killed { ms: ms(sent) },
         }
     }
 
@@ -375,7 +359,7 @@ impl ApplyPool {
         let job = self.next_job();
         let frame = Frame { op: ipc::OP_APPLY, job, doc, payload: update.to_vec() };
         let sent = Instant::now();
-        match self.exchange(proc, &frame, self.config.job_deadline, true).await {
+        let (phase, killer) = match self.exchange(proc, &frame, self.config.job_deadline, true).await {
             Exchange::Reply { frame: reply, phase_at } if reply.op == ipc::OP_APPLIED => {
                 let job_ms = ms(sent);
                 let flags = reply.payload.first().copied().unwrap_or(FLAG_ERROR);
@@ -383,7 +367,7 @@ impl ApplyPool {
                     return ApplyOutcome::Error { job_ms };
                 }
                 let structs = word(&reply.payload, 1);
-                let apply_ms = phase_at.map_or(0.0, |at| (Instant::now() - at).as_secs_f64() * 1000.0);
+                let apply_ms = phase_at.map_or(0.0, ms);
                 // A small slot's mirror grown past LARGE_STRUCTS is dropped; the next apply
                 // reloads it in LARGE.
                 if slot < self.shared.small && structs > self.config.large_structs {
@@ -395,28 +379,22 @@ impl ApplyPool {
                     Some(_) => word(&reply.payload, 9) as f64 / 1000.0,
                     None => job_ms,
                 };
-                ApplyOutcome::Applied { pending: flags & FLAG_PENDING != 0, structs, apply_ms, job_ms, own_ms }
+                return ApplyOutcome::Applied { pending: flags & FLAG_PENDING != 0, structs, apply_ms, job_ms, own_ms };
             }
             Exchange::Reply { frame: reply, .. } if reply.op == ipc::OP_DROPPED => {
                 // The process holds no mirror of it after all: reload.
                 let mut reg = self.reg();
                 reg.docs.remove(&doc);
-                missing(&reg, doc)
+                return missing(&reg, doc);
             }
-            Exchange::Reply { phase_at, .. } => {
-                let phase = phase_at.is_some();
-                self.kill(guard, slot, Some((doc, identity))).await;
-                lost_job(phase, ms(sent))
-            }
-            Exchange::Expired { phase } | Exchange::Lost { phase, .. } => {
-                self.kill(guard, slot, Some((doc, identity))).await;
-                lost_job(phase, ms(sent))
-            }
-            Exchange::Cancelled { phase } => {
-                self.kill(guard, slot, None).await;
-                lost_job(phase, ms(sent))
-            }
-        }
+            Exchange::Reply { phase_at, .. } => (phase_at.is_some(), Some((doc, identity))),
+            Exchange::Expired { phase } | Exchange::Lost { phase, .. } => (phase, Some((doc, identity))),
+            Exchange::Cancelled { phase } => (phase, None),
+        };
+        self.kill(guard, slot, killer).await;
+        let job_ms = ms(sent);
+        // After PHASE the apply itself overran; before it the job never started applying.
+        if phase { ApplyOutcome::Killed { job_ms } } else { ApplyOutcome::Busy { job_ms } }
     }
 
     /// Drops `doc`'s mirror from the process that `placed` names, if it is still that process.
@@ -486,7 +464,7 @@ impl ApplyPool {
         }
     }
 
-    /// Kills the slot's process and loses every mirror it held (AP:190-210). With a killer,
+    /// Kills the slot's process and loses every mirror it held. With a killer,
     /// each lost mirror's rebuild is charged to its identity (unless already charged) and the
     /// killer's document goes to quarantine; without one (shutdown, a failed drop) nothing is
     /// charged.
@@ -495,16 +473,12 @@ impl ApplyPool {
         let _ = proc.child.start_kill();
         let _ = proc.child.wait().await;
         let mut reg = self.reg();
-        let held: Vec<u64> =
-            reg.docs.iter().filter(|(_, p)| p.slot == slot && p.gen == proc.gen).map(|(&d, _)| d).collect();
-        for doc in &held {
-            reg.docs.remove(doc);
-        }
+        let held: Vec<u64> = reg.docs.extract_if(|_, p| p.slot == slot && p.gen == proc.gen).map(|(doc, _)| doc).collect();
         if reg.shut {
             return;
         }
         if let Some((killer_doc, identity)) = killer {
-            for doc in held.iter().copied().chain(std::iter::once(killer_doc)) {
+            for doc in held.into_iter().chain([killer_doc]) {
                 reg.lost.entry(doc).or_insert_with(|| identity.clone());
             }
             reg.quarantine.insert(killer_doc, Instant::now() + self.config.quarantine_for);
@@ -512,8 +486,7 @@ impl ApplyPool {
     }
 
     /// D-129 (tests only): each slot's live mirror count as its process reports it (worker.rs's
-    /// debug query); None for a slot with no process.
-    // SWARM-PATCH(R9-T): the OP_TEST_MIRRORS constants are debug-only, so `test --release` did not compile.
+    /// debug query, which only debug builds have); None for a slot with no process.
     #[cfg(all(test, debug_assertions))]
     pub(crate) async fn live_mirrors(&self) -> Vec<Option<u64>> {
         use super::worker::{OP_TEST_MIRRORS, OP_TEST_MIRRORS_REPLY};
@@ -550,20 +523,8 @@ impl ApplyPool {
                 }
                 let Some(shared) = weak.upgrade() else { return };
                 let pool = ApplyPool { config: config.clone(), shared };
-                let idle: Vec<(u64, Placed)> = {
-                    let mut reg = pool.reg();
-                    let now = Instant::now();
-                    let idle: Vec<(u64, Placed)> = reg
-                        .docs
-                        .iter()
-                        .filter(|(_, p)| now.duration_since(p.last_used) >= config.idle_drop)
-                        .map(|(&d, &p)| (d, p))
-                        .collect();
-                    for (doc, _) in &idle {
-                        reg.docs.remove(doc);
-                    }
-                    idle
-                };
+                let idle: Vec<(u64, Placed)> =
+                    pool.reg().docs.extract_if(|_, p| p.last_used.elapsed() >= config.idle_drop).collect();
                 for (doc, placed) in idle {
                     pool.drop_in(doc, placed).await;
                 }
@@ -573,15 +534,13 @@ impl ApplyPool {
 }
 
 /// The apply process's whole environment (its own is cleared), from `get` (the server's): PATH,
-/// MALLOC_ARENA_MAX (D-129: glibc's arena cap applies to the apply processes too), YJS_TRIM_RELEASE_BYTES
-/// (D-221: the apply processes' trim threshold) and, in debug
-/// builds, the apply-delay test hook (worker.rs, EST-1).
+/// MALLOC_ARENA_MAX (D-129: glibc's arena cap applies to the apply processes too),
+/// YJS_TRIM_RELEASE_BYTES (D-221: their trim threshold) and, in debug builds, the apply-delay test
+/// hook (worker.rs).
 fn worker_env(get: impl Fn(&str) -> Option<OsString>) -> Vec<(&'static str, OsString)> {
     // Mutated only by the debug-only push below.
     #[cfg_attr(not(debug_assertions), allow(unused_mut))]
     let mut keys = vec!["PATH", "MALLOC_ARENA_MAX", "YJS_TRIM_RELEASE_BYTES"];
-    // SWARM-PATCH(EST-1): the apply process's env is cleared, so pass the debug-only apply
-    // delay test hook (worker.rs) through, in debug builds only.
     #[cfg(debug_assertions)]
     keys.push(super::worker::TEST_APPLY_DELAY_ENV);
     keys.into_iter().filter_map(|k| get(k).map(|v| (k, v))).collect()
@@ -590,12 +549,6 @@ fn worker_env(get: impl Fn(&str) -> Option<OsString>) -> Vec<(&'static str, OsSt
 /// `Missing`, with the charge a kill left for the document's rebuild.
 fn missing(reg: &Registry, doc: u64) -> ApplyOutcome {
     ApplyOutcome::Missing { charge_to: reg.lost.get(&doc).cloned().flatten() }
-}
-
-/// The outcome of an apply whose process was killed or lost: after PHASE the apply itself
-/// overran; before it the job never started applying.
-fn lost_job(phase: bool, job_ms: f64) -> ApplyOutcome {
-    if phase { ApplyOutcome::Killed { job_ms } } else { ApplyOutcome::Busy { job_ms } }
 }
 
 /// The little-endian u64 at `at` in a reply payload (0 if short).

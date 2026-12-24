@@ -1,3 +1,5 @@
+import { downloadUrl } from "./download";
+
 const BASE = "/api";
 
 // Encode file path for URL: encode each segment separately to preserve slashes
@@ -47,294 +49,153 @@ async function request<T>(
   return res.json();
 }
 
-// Auth
+/** A request with a method and, when there is one, a JSON body. */
+const send = <T>(method: string, path: string, body?: object) =>
+  request<T>(path, { method, body: body && JSON.stringify(body) });
+
+const filePath = (projectId: string, path: string) =>
+  `/projects/${projectId}/files/${encodeFilePath(path)}`;
+const githubPath = (projectId: string, action: string) =>
+  `/github/projects/${projectId}/github/${action}`;
+const templatePath = (slug: string, rest: string) => `/templates/${encodeURIComponent(slug)}/${rest}`;
+
 export const api = {
   auth: {
     me: () => request<User>("/auth/me"),
     /** Start a guest session; a caller already signed in keeps theirs. */
-    guest: () => request<User>("/auth/guest", { method: "POST" }),
-    logout: () => request<{ ok: boolean }>("/auth/logout", { method: "POST" }),
+    guest: () => send<User>("POST", "/auth/guest"),
+    logout: () => send<Ok>("POST", "/auth/logout"),
     register: (email: string, password: string, displayName: string) =>
-      request<{ ok: boolean; userId: string }>("/auth/register", {
-        method: "POST",
-        body: JSON.stringify({ email, password, displayName }),
-      }),
-    login: (email: string, password: string) =>
-      request<{ ok: boolean }>("/auth/login", {
-        method: "POST",
-        body: JSON.stringify({ email, password }),
-      }),
+      send<Ok & { userId: string }>("POST", "/auth/register", { email, password, displayName }),
+    login: (email: string, password: string) => send<Ok>("POST", "/auth/login", { email, password }),
     setPassword: (password: string, currentPassword?: string) =>
-      request<{ ok: boolean }>("/auth/set-password", {
-        method: "POST",
-        body: JSON.stringify({ password, currentPassword }),
-      }),
+      send<Ok>("POST", "/auth/set-password", { password, currentPassword }),
   },
   projects: {
-    list: () =>
-      request<{ owned: ProjectWithRole[]; collaborated: ProjectWithRole[] }>(
-        "/projects"
-      ),
-    create: (name: string) =>
-      request<Project>("/projects", {
-        method: "POST",
-        body: JSON.stringify({ name }),
-      }),
+    list: () => request<{ owned: ProjectWithRole[]; collaborated: ProjectWithRole[] }>("/projects"),
+    create: (name: string) => send<Project>("POST", "/projects", { name }),
     get: (id: string) => request<ProjectWithFiles>(`/projects/${id}`),
     /** `isTemplate` shows or hides a template project in the gallery (owner only). */
     update: (id: string, data: { name?: string; mainFile?: string; isTemplate?: boolean }) =>
-      request<Project>(`/projects/${id}`, {
-        method: "PATCH",
-        body: JSON.stringify(data),
-      }),
-    delete: (id: string) =>
-      request<{ ok: boolean }>(`/projects/${id}`, { method: "DELETE" }),
+      send<Project>("PATCH", `/projects/${id}`, data),
+    delete: (id: string) => send<Ok>("DELETE", `/projects/${id}`),
     /** Create a project from a .zip archive (the raw bytes are the request body). */
     importZip: (file: Blob, name?: string) =>
-      request<Project>(
-        `/projects/import-zip${name ? `?name=${encodeURIComponent(name)}` : ""}`,
-        {
-          method: "POST",
-          headers: { "Content-Type": "application/zip" },
-          body: file,
-        }
-      ),
-    /** Download every file of a project as a .zip. */
-    downloadZip: (projectId: string): void => {
-      const a = document.createElement("a");
-      a.href = `${BASE}/projects/${projectId}/zip`;
-      a.download = "";
-      a.click();
-    },
+      request<Project>(`/projects/import-zip${name ? `?name=${encodeURIComponent(name)}` : ""}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/zip" },
+        body: file,
+      }),
+    /** Download every file of a project as a .zip, named by the server. */
+    downloadZip: (projectId: string) => downloadUrl(`${BASE}/projects/${projectId}/zip`, ""),
   },
   files: {
-    get: (projectId: string, path: string) =>
-      request<{ path: string; content: string }>(
-        `/projects/${projectId}/files/${encodeFilePath(path)}`
-      ),
+    get: (projectId: string, path: string) => request<FileText>(filePath(projectId, path)),
     put: (projectId: string, path: string, content: string, baseHash?: string) =>
-      request<{ ok: boolean }>(`/projects/${projectId}/files/${encodeFilePath(path)}`, {
-        method: "PUT",
-        body: JSON.stringify(baseHash === undefined ? { content } : { content, baseHash }),
-      }),
-    create: (
-      projectId: string,
-      path: string,
-      content?: string,
-      isDirectory?: boolean
-    ) =>
-      request<{ ok: boolean }>(`/projects/${projectId}/files`, {
-        method: "POST",
-        body: JSON.stringify({ path, content, isDirectory }),
-      }),
-    delete: (projectId: string, path: string) =>
-      request<{ ok: boolean }>(`/projects/${projectId}/files/${encodeFilePath(path)}`, {
-        method: "DELETE",
-      }),
+      send<Ok>("PUT", filePath(projectId, path), { content, baseHash }),
+    create: (projectId: string, path: string, content?: string, isDirectory?: boolean) =>
+      send<Ok>("POST", `/projects/${projectId}/files`, { path, content, isDirectory }),
+    delete: (projectId: string, path: string) => send<Ok>("DELETE", filePath(projectId, path)),
     /** Upload raw bytes to a path; a 409 means the file exists (retry with `overwrite`). */
-    upload: async (
-      projectId: string,
-      path: string,
-      data: Blob,
-      opts?: { overwrite?: boolean }
-    ): Promise<{ ok: boolean; path: string; size: number }> => {
-      const res = await fetch(
-        `${BASE}/projects/${projectId}/upload/${encodeFilePath(path)}${opts?.overwrite ? "?overwrite=1" : ""}`,
-        {
-          method: "PUT",
-          credentials: "include",
-          headers: { "Content-Type": "application/octet-stream" },
-          body: data,
-        }
-      );
-      if (!res.ok) {
-        const err = await res.json().catch(() => ({ error: res.statusText }));
-        throw new ApiError(
-          err.error || `Request failed: ${res.status}`,
-          res.status,
-          typeof err.code === "string" ? err.code : undefined,
-        );
-      }
-      return res.json();
-    },
+    upload: (projectId: string, path: string, data: Blob, opts?: { overwrite?: boolean }) =>
+      request<Ok & { path: string; size: number }>(
+        `/projects/${projectId}/upload/${encodeFilePath(path)}${opts?.overwrite ? "?overwrite=1" : ""}`,
+        { method: "PUT", headers: { "Content-Type": "application/octet-stream" }, body: data },
+      ),
     /** Move or rename a file or folder. */
     move: (projectId: string, from: string, to: string) =>
-      request<{ ok: boolean; from: string; to: string; mainFile: string }>(
-        `/projects/${projectId}/move`,
-        { method: "POST", body: JSON.stringify({ from, to }) }
-      ),
-    /** Copy a file; the server picks a free "copy" name when `to` is omitted. */
-    duplicate: (projectId: string, from: string, to?: string) =>
-      request<{ ok: boolean; path: string }>(`/projects/${projectId}/duplicate`, {
-        method: "POST",
-        body: JSON.stringify(to === undefined ? { from } : { from, to }),
-      }),
-    download: (projectId: string, path: string) => {
-      const url = `${BASE}/projects/${projectId}/download/${encodeFilePath(path)}`;
-      const a = document.createElement("a");
-      a.href = url;
-      a.download = path.split("/").pop() || path;
-      a.click();
-    },
+      send<Ok & { from: string; to: string; mainFile: string }>("POST", `/projects/${projectId}/move`, { from, to }),
+    /** Copy a file; the server picks a free "copy" name. */
+    duplicate: (projectId: string, from: string) =>
+      send<Ok & { path: string }>("POST", `/projects/${projectId}/duplicate`, { from }),
+    download: (projectId: string, path: string) =>
+      downloadUrl(`${BASE}/projects/${projectId}/download/${encodeFilePath(path)}`, path.split("/").pop() || path),
   },
   github: {
     repos: () => request<GithubRepo[]>("/github/repos"),
     link: (projectId: string, repoFullName: string, branch?: string) =>
-      request<{ ok: boolean }>(`/github/projects/${projectId}/github/link`, {
-        method: "POST",
-        body: JSON.stringify({ repoFullName, branch }),
-      }),
-    unlink: (projectId: string) =>
-      request<{ ok: boolean }>(`/github/projects/${projectId}/github/unlink`, {
-        method: "POST",
-      }),
-    pullPreview: (projectId: string) =>
-      request<GithubPullPreview>(`/github/projects/${projectId}/github/pull/preview`),
+      send<Ok>("POST", githubPath(projectId, "link"), { repoFullName, branch }),
+    unlink: (projectId: string) => send<Ok>("POST", githubPath(projectId, "unlink")),
+    pullPreview: (projectId: string) => request<GithubPullPreview>(githubPath(projectId, "pull/preview")),
     pull: (projectId: string, expect?: { remoteSha?: string; local?: string }) =>
-      request<{ ok: boolean; commitSha: string; fileCount: number }>(
-        `/github/projects/${projectId}/github/pull`,
-        {
-          method: "POST",
-          ...(expect && (expect.remoteSha || expect.local !== undefined)
-            ? {
-                body: JSON.stringify({
-                  ...(expect.remoteSha ? { expectRemoteSha: expect.remoteSha } : {}),
-                  ...(expect.local !== undefined ? { expectLocal: expect.local } : {}),
-                }),
-              }
-            : {}),
-        }
+      send<Ok & { commitSha: string; fileCount: number }>(
+        "POST",
+        githubPath(projectId, "pull"),
+        expect && (expect.remoteSha || expect.local !== undefined)
+          ? { expectRemoteSha: expect.remoteSha || undefined, expectLocal: expect.local }
+          : undefined,
       ),
-    push: (
-      projectId: string,
-      commitMessage: string,
-      opts?: { newBranch: string; openPullRequest: boolean }
-    ) =>
-      request<GithubPushResult>(
-        `/github/projects/${projectId}/github/push`,
-        { method: "POST", body: JSON.stringify({ commitMessage, ...opts }) }
-      ),
-    status: (projectId: string) =>
-      request<GithubStatus>(`/github/projects/${projectId}/github/status`),
-    autoPull: (projectId: string) =>
-      request<GithubAutoPullResult>(
-        `/github/projects/${projectId}/github/auto-pull`,
-        { method: "POST" }
-      ),
+    push: (projectId: string, commitMessage: string, opts?: { newBranch: string; openPullRequest: boolean }) =>
+      send<GithubPushResult>("POST", githubPath(projectId, "push"), { commitMessage, ...opts }),
+    status: (projectId: string) => request<GithubStatus>(githubPath(projectId, "status")),
+    autoPull: (projectId: string) => send<GithubAutoPullResult>("POST", githubPath(projectId, "auto-pull")),
     checkRepo: (owner: string, repo: string) =>
-      request<{
-        hasTypFiles: boolean;
-        typFiles: string[];
-        defaultBranch: string;
-        totalFiles: number;
-      }>(`/github/repos/${owner}/${repo}/check`),
+      request<{ hasTypFiles: boolean; typFiles: string[]; defaultBranch: string; totalFiles: number }>(
+        `/github/repos/${owner}/${repo}/check`,
+      ),
     import: (repoFullName: string, branch?: string, projectName?: string) =>
-      request<{
-        ok: boolean;
-        projectId: string;
-        projectName: string;
-        fileCount: number;
-        typFileCount: number;
-        mainFile: string;
-      }>("/github/import", {
-        method: "POST",
-        body: JSON.stringify({ repoFullName, branch, projectName }),
-      }),
+      send<Ok & { projectId: string; projectName: string; fileCount: number; typFileCount: number; mainFile: string }>(
+        "POST",
+        "/github/import",
+        { repoFullName, branch, projectName },
+      ),
   },
   shares: {
-    create: (
-      projectId: string,
-      permission: "read" | "write",
-      expiresAt?: string
-    ) =>
-      request<ShareLink>(`/projects/${projectId}/shares`, {
-        method: "POST",
-        body: JSON.stringify({ permission, expiresAt }),
-      }),
-    list: (projectId: string) =>
-      request<ShareLink[]>(`/projects/${projectId}/shares`),
+    create: (projectId: string, permission: "read" | "write") =>
+      send<ShareLink>("POST", `/projects/${projectId}/shares`, { permission }),
+    list: (projectId: string) => request<ShareLink[]>(`/projects/${projectId}/shares`),
     revoke: (projectId: string, shareId: string) =>
-      request<{ ok: boolean }>(`/projects/${projectId}/shares/${shareId}`, {
-        method: "DELETE",
-      }),
+      send<Ok>("DELETE", `/projects/${projectId}/shares/${shareId}`),
     resolve: (token: string) =>
-      request<{
-        projectId: string;
-        projectName: string;
-        permission: string;
-        joinRequired?: boolean;
-      }>(
-        `/shares/${token}`
+      request<{ projectId: string; projectName: string; permission: string; joinRequired?: boolean }>(
+        `/shares/${token}`,
       ),
-    join: (token: string) =>
-      request<{ projectId: string; permission: string }>(
-        `/shares/${token}/join`,
-        { method: "POST" }
-      ),
+    join: (token: string) => send<{ projectId: string; permission: string }>("POST", `/shares/${token}/join`),
   },
   collaborators: {
-    list: (projectId: string) =>
-      request<Collaborator[]>(`/projects/${projectId}/collaborators`),
+    list: (projectId: string) => request<Collaborator[]>(`/projects/${projectId}/collaborators`),
     remove: (projectId: string, userId: string) =>
-      request<{ ok: boolean; joinedViaLink?: string | null; linkStillActive?: boolean }>(
+      send<Ok & { joinedViaLink?: string | null; linkStillActive?: boolean }>(
+        "DELETE",
         `/projects/${projectId}/collaborators/${encodeURIComponent(userId)}`,
-        { method: "DELETE" }
       ),
   },
   history: {
-    list: (projectId: string, limit = 50, offset = 0) =>
-      request<HistoryGroup[]>(
-        `/projects/${projectId}/history?limit=${limit}&offset=${offset}`
-      ),
+    list: (projectId: string) =>
+      request<HistoryGroup[]>(`/projects/${projectId}/history?limit=50&offset=0`),
     group: (projectId: string, groupId: string) =>
-      request<HistoryGroupDetail>(
-        `/projects/${projectId}/history/group/${groupId}`
-      ),
-    forFile: (projectId: string, filePath: string, limit = 20) =>
-      request<HistoryFileEntry[]>(
-        `/projects/${projectId}/history/file/${encodeFilePath(filePath)}?limit=${limit}`
-      ),
+      request<HistoryGroupDetail>(`/projects/${projectId}/history/group/${groupId}`),
+    forFile: (projectId: string, path: string) =>
+      request<HistoryFileEntry[]>(`/projects/${projectId}/history/file/${encodeFilePath(path)}?limit=20`),
   },
   // Anonymous access via share token (no auth required)
   shared: {
     project: (token: string) =>
-      request<ProjectWithFiles & { permission: string }>(
-        `/shared/${token}/project`
-      ),
-    filesAll: (token: string) =>
-      request<{ files: Array<{ path: string; content: string; binary: boolean }> }>(
-        `/shared/${token}/files-all`
-      ),
+      request<ProjectWithFiles & { permission: string }>(`/shared/${token}/project`),
     fileGet: (token: string, path: string) =>
-      request<{ path: string; content: string }>(
-        `/shared/${token}/files/${encodeFilePath(path)}`
-      ),
+      request<FileText>(`/shared/${token}/files/${encodeFilePath(path)}`),
   },
   // Public templates (no auth required); read routes mirror `shared`.
   templates: {
     list: () => request<{ templates: TemplateSummary[] }>("/templates"),
     project: (slug: string) =>
-      request<ProjectWithFiles & { permission: string; template: TemplateSummary }>(
-        `/templates/${encodeURIComponent(slug)}/project`
-      ),
-    filesAll: (slug: string) =>
-      request<{ files: Array<{ path: string; content: string; binary: boolean }> }>(
-        `/templates/${encodeURIComponent(slug)}/files-all`
-      ),
+      request<ProjectWithFiles & { permission: string; template: TemplateSummary }>(templatePath(slug, "project")),
     fileGet: (slug: string, path: string) =>
-      request<{ path: string; content: string }>(
-        `/templates/${encodeURIComponent(slug)}/files/${encodeFilePath(path)}`
-      ),
+      request<FileText>(templatePath(slug, `files/${encodeFilePath(path)}`)),
     /** Copy into the caller's account, creating a guest session if needed. */
-    copy: (slug: string) =>
-      request<{ projectId: string }>(
-        `/templates/${encodeURIComponent(slug)}/copy`,
-        { method: "POST" }
-      ),
+    copy: (slug: string) => send<{ projectId: string }>("POST", templatePath(slug, "copy")),
   },
 };
 
-// Types
+interface Ok {
+  ok: boolean;
+}
+
+interface FileText {
+  path: string;
+  content: string;
+}
+
 export interface User {
   id: string;
   authProvider: string;

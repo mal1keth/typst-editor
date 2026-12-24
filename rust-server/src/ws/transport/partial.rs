@@ -2,26 +2,19 @@
 //! enforced through each socket's `ReadGate`.
 //!
 //! A socket's partial bytes (read since its last delivered data message,
-//! `IoCounters::partial`; control frames never deliver one, D-121.1) are free up to 64 KiB;
-//! above that it draws 64 KiB steps from a process budget (256 MiB) and its IP's budget
-//! (16 MiB, D-121.2c), each step also held as a ledger charge (`note_doc_overhead`). A
-//! delivered message releases its draws at once.
+//! `IoCounters::partial`) are free up to 64 KiB; above that it draws 64 KiB steps from a process
+//! budget (256 MiB) and its IP's budget (16 MiB, D-121.2c), each step also held as a ledger
+//! charge. A delivered message releases its draws at once.
 //!
 //! When a step can't be drawn, a holder (not the requester) in the full budget whose unfinished
-//! message is at least 2 s old is evicted: holders progressing at least 32 KiB/s over the last
-//! 2 s are protected and taken only if no other is evictable (D-134.1); among the protected the
-//! one with the lowest recent rate goes first (D-208); among the rest, from the
-//! IP holding the most drawn bytes, the one with the lowest progress rate (bytes since its
-//! message's first byte / age, D-130.1). The per-IP key is an IPv6 address's /56 (D-134.2,
-//! `partial_ip_key`). Its read fails
-//! (`ConnectionAborted`, the connection drops without a close frame), its draws are released
-//! and the draw is retried. Only if no holder is evictable does the read pause (TCP
-//! backpressure) until a release, or a holder turning evictable, wakes it; waiters are served
-//! first come, first served (D-121.2b).
+//! message is at least 2 s old is evicted ([Candidate::goes_before] picks which): its read fails
+//! (the connection drops without a close frame), its draws are released and the draw is retried.
+//! Only if no holder is evictable does the read pause (TCP backpressure) until a release, or a
+//! holder turning evictable, wakes it; waiters are served first come, first served (D-121.2b).
 //!
 //! Stall rule: while a frame is partial and the gate is polled (not paused by a budget), at
-//! least 16 KiB must arrive within each 30 s, else the read fails (`TimedOut`). Lifetime: an
-//! unfinished message lives at most 120 s from its first byte, paused or not (D-121.2a).
+//! least 16 KiB must arrive within each 30 s, else the read fails. Lifetime: an unfinished
+//! message lives at most 120 s from its first byte, paused or not (D-121.2a).
 
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
@@ -40,45 +33,29 @@ use crate::ws::ceilings::{MemoryLedger, WaitingBytes};
 /// Asked by `CountingIo` before each read of the socket.
 pub(crate) trait ReadGate: Send + Sync {
     /// `Ready(Ok)`: read now. `Pending`: pause reading (TCP backpressure) until the gate wakes
-    /// the reader through `counters.wake_read()`. `Ready(Err)`: drop the connection.
+    /// `cx`'s task. `Ready(Err)`: drop the connection.
     fn poll_read(&self, cx: &mut Context<'_>, counters: &IoCounters) -> Poll<io::Result<()>>;
 
     /// A whole data message was delivered (`IoCounters::mark_delivered`): release what it drew.
     fn delivered(&self) {}
 }
 
-/// D-101 `YJS_PARTIAL_FREE_BYTES`: partial bytes a socket holds without drawing.
-pub(crate) const PARTIAL_FREE_BYTES: u64 = 64 * 1024;
 /// D-101: the size of one draw from the budgets (and of its ledger charge).
-pub(crate) const PARTIAL_STEP_BYTES: u64 = 64 * 1024;
-/// D-101 `YJS_PARTIAL_PROCESS_BYTES`: the process budget for partial bytes above the free ones.
-pub(crate) const PARTIAL_PROCESS_BYTES: u64 = 256 * 1024 * 1024;
-/// D-121.2c `YJS_PARTIAL_PER_IP_BYTES`: one IP's budget for partial bytes above the free ones
-/// (the process budget / 16).
-pub(crate) const PARTIAL_PER_IP_BYTES: u64 = 16 * 1024 * 1024;
-/// D-101 `YJS_PARTIAL_STALL_BYTES`: bytes that must arrive per stall window.
-pub(crate) const PARTIAL_STALL_BYTES: u64 = 16 * 1024;
-/// D-101 `YJS_PARTIAL_STALL_MS`: the stall window.
-pub(crate) const PARTIAL_STALL_WINDOW: Duration = Duration::from_secs(30);
-/// D-121.2a `YJS_PARTIAL_MAX_MS`: an unfinished message's lifetime from its first byte.
-pub(crate) const PARTIAL_MAX_MS: u64 = 120_000;
-/// D-121.2b: an unfinished message at least this old may be evicted to satisfy a draw.
-pub(crate) const PARTIAL_EVICT_AGE: Duration = Duration::from_secs(2);
-/// D-134.1 `YJS_PARTIAL_PROGRESS_FLOOR_BYTES_PER_S`: a holder whose bytes over the last
-/// `PARTIAL_PROGRESS_WINDOW` come to at least this rate is protected from eviction.
-pub(crate) const PARTIAL_PROGRESS_FLOOR: u64 = 32 * 1024;
+const PARTIAL_STEP_BYTES: u64 = 64 * 1024;
 /// D-134.1: the window a holder's recent progress is measured over.
-pub(crate) const PARTIAL_PROGRESS_WINDOW: Duration = Duration::from_secs(2);
+const PARTIAL_PROGRESS_WINDOW: Duration = Duration::from_secs(2);
 /// Progress samples closer together than this are merged (bounds a holder's samples).
 const PROGRESS_GRAIN: Duration = Duration::from_millis(100);
 
 /// The numbers a `PartialBudget` enforces.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct PartialLimits {
+    /// Partial bytes a socket holds without drawing.
     pub free_bytes: u64,
     pub step_bytes: u64,
     pub process_bytes: u64,
     pub per_ip_bytes: u64,
+    /// What must arrive per `stall_window`.
     pub stall_bytes: u64,
     pub stall_window: Duration,
     /// D-121.2a: an unfinished message's lifetime, paused or not.
@@ -105,18 +82,22 @@ impl PartialLimits {
         }
     }
 
+    #[cfg(test)]
     pub(crate) const DEFAULT: PartialLimits = PartialLimits {
-        free_bytes: PARTIAL_FREE_BYTES,
+        free_bytes: 64 * 1024,
         step_bytes: PARTIAL_STEP_BYTES,
-        process_bytes: PARTIAL_PROCESS_BYTES,
-        per_ip_bytes: PARTIAL_PER_IP_BYTES,
-        stall_bytes: PARTIAL_STALL_BYTES,
-        stall_window: PARTIAL_STALL_WINDOW,
+        process_bytes: 256 * 1024 * 1024,
+        per_ip_bytes: 16 * 1024 * 1024,
+        stall_bytes: 16 * 1024,
+        stall_window: Duration::from_secs(30),
         max_lifetime: Duration::from_millis(PARTIAL_MAX_MS),
-        evict_age: PARTIAL_EVICT_AGE,
-        progress_floor: PARTIAL_PROGRESS_FLOOR,
+        evict_age: Duration::from_secs(2),
+        progress_floor: 32 * 1024,
     };
 }
+
+#[cfg(test)]
+const PARTIAL_MAX_MS: u64 = 120_000;
 
 /// D-134.2: the partial budget's per-IP key, from a client IP key (`client_ip`: the address for
 /// IPv4, `g0:g1:g2:g3::/64` for IPv6) or a bare address: an IPv6 address's /56 (IPv4 and
@@ -142,23 +123,6 @@ pub(crate) struct PartialBudget {
     inner: Arc<Inner>,
 }
 
-impl std::fmt::Debug for PartialBudget {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let pool = self.inner.pool();
-        f.debug_struct("PartialBudget")
-            .field("limits", &self.inner.limits)
-            .field("process", &pool.process)
-            .field("waiters", &pool.waiters.len())
-            .finish_non_exhaustive()
-    }
-}
-
-impl Default for PartialBudget {
-    fn default() -> PartialBudget {
-        PartialBudget::new()
-    }
-}
-
 struct Inner {
     limits: PartialLimits,
     clock: Clock,
@@ -166,7 +130,7 @@ struct Inner {
     ledger: OnceLock<MemoryLedger>,
     pool: Mutex<Pool>,
     next_id: AtomicU64,
-    /// Diagnostics: the highest Σ partial bytes logged so far.
+    /// Diagnostics: the highest Σ partial bytes logged so far (`log_peak`).
     peak_logged: AtomicU64,
 }
 
@@ -336,9 +300,9 @@ impl Pool {
     }
 
     /// Draws one step for socket `id` if the budgets have room and no socket that waited
-    /// longer could draw it. Without room, evicts an evictable holder in the full budget
-    /// (unprotected first, D-134.1; then its IP's most drawn, then its slowest, D-130.1) and retries (D-121.2b); if none, queues (or
-    /// re-registers) the socket. Evicted sockets' wakers are pushed to `woken`.
+    /// longer could draw it. Without room, evicts an evictable holder in the full budget and
+    /// retries (D-121.2b); if none, queues (or re-registers) the socket. Evicted sockets' wakers
+    /// are pushed to `woken`.
     fn try_draw(
         &mut self,
         l: &PartialLimits,
@@ -461,6 +425,7 @@ impl Pool {
 
 impl PartialBudget {
     /// D-101's and D-121's numbers on the wall clock.
+    #[cfg(test)]
     pub(crate) fn new() -> PartialBudget {
         PartialBudget::with_limits(PartialLimits::DEFAULT)
     }
@@ -544,14 +509,6 @@ struct Window {
     deadline: Instant,
 }
 
-/// Diagnostics: the pool at a new peak of the sockets' Σ partial bytes.
-struct Peak {
-    partial: u64,
-    drawn: u64,
-    holding: usize,
-    evictions: u64,
-}
-
 fn timed_out() -> io::Error {
     io::Error::new(io::ErrorKind::TimedOut, "partial frame stalled")
 }
@@ -569,31 +526,23 @@ impl SocketGate {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Diagnostics: the pool's numbers when the sockets' Σ partial bytes passes its highest
-    /// logged value by a MiB (the process's lifetime peak; logged by `log_peak`).
-    fn note_peak(&self, pool: &Pool) -> Option<Peak> {
+    /// Diagnostics: the pool's numbers at debug, each time the sockets' Σ partial bytes passes its
+    /// highest logged value by a MiB. The ledger's total is taken outside the pool's lock.
+    fn log_peak(&self, pool: MutexGuard<'_, Pool>) {
         let peak = self.inner.peak_logged.load(Ordering::Relaxed);
         if pool.seen < peak.saturating_add(1 << 20) {
-            return None;
+            return;
         }
         self.inner.peak_logged.store(pool.seen, Ordering::Relaxed);
-        Some(Peak {
-            partial: pool.seen,
-            drawn: pool.process,
-            holding: pool.holders.values().filter(|h| h.seen > 0).count(),
-            evictions: pool.evictions,
-        })
-    }
-
-    /// Logs `note_peak`'s numbers at debug with the ledger's total (taken outside the pool's lock).
-    fn log_peak(&self, p: Peak) {
-        let ledger = self.inner.ledger.get().map_or(0, |l| l.total());
+        let (partial, drawn, evictions) = (pool.seen, pool.process, pool.evictions);
+        let holding = pool.holders.values().filter(|h| h.seen > 0).count();
+        drop(pool);
         tracing::debug!(
-            partial_bytes = p.partial,
-            drawn_bytes = p.drawn,
-            ledger_bytes = ledger,
-            holding = p.holding,
-            evictions = p.evictions,
+            partial_bytes = partial,
+            drawn_bytes = drawn,
+            ledger_bytes = self.inner.ledger.get().map_or(0, |l| l.total()),
+            holding,
+            evictions,
             "partial peak"
         );
     }
@@ -681,9 +630,7 @@ impl SocketGate {
 
     /// Fails the read: releases the draws first, so others needn't wait for the drop.
     fn fail(&self, st: &mut GateState, e: io::Error) -> Poll<io::Result<()>> {
-        st.window = None;
-        st.paused = None;
-        st.timer = None;
+        *st = GateState::default();
         self.release();
         Poll::Ready(Err(e))
     }
@@ -710,18 +657,12 @@ impl ReadGate for SocketGate {
             h.note_progress(now, PARTIAL_PROGRESS_WINDOW);
             let started = if partial == 0 { None } else { Some(*h.started.get_or_insert(now)) };
             pool.seen = pool.seen.saturating_sub(before).saturating_add(partial);
-            let peak = self.note_peak(&pool);
-            drop(pool);
-            if let Some(p) = peak {
-                self.log_peak(p);
-            }
+            self.log_peak(pool);
             started
         };
         let Some(started) = started else {
             // Between messages: nothing to budget or time.
-            st.window = None;
-            st.paused = None;
-            st.timer = None;
+            *st = GateState::default();
             self.release();
             return Poll::Ready(Ok(()));
         };
@@ -730,9 +671,7 @@ impl ReadGate for SocketGate {
             return self.fail(&mut st, too_old());
         }
         if let Err(retry_at) = self.draw(partial, now, cx.waker()) {
-            if st.paused.is_none() {
-                st.paused = Some(now);
-            }
+            st.paused.get_or_insert(now);
             // Wake at the end of its lifetime, or when a holder in the way turns evictable.
             let deadline = retry_at.map_or(expires, |r| r.min(expires));
             if self.arm(&mut st, cx, deadline) {
@@ -770,30 +709,17 @@ impl ReadGate for SocketGate {
 
     fn delivered(&self) {
         let mut st = self.state();
-        st.window = None;
-        st.paused = None;
-        st.timer = None;
+        *st = GateState::default();
         self.release();
     }
 }
 
 impl Drop for SocketGate {
     fn drop(&mut self) {
-        let l = &self.inner.limits;
-        let wakers = {
-            let mut pool = self.inner.pool();
-            let freed = pool.release(l, self.id);
-            if let Some(h) = pool.holders.remove(&self.id) {
-                pool.seen = pool.seen.saturating_sub(h.seen);
-            }
-            if freed {
-                pool.wakeable(l)
-            } else {
-                Vec::new()
-            }
-        };
-        for w in wakers {
-            w.wake();
+        self.release();
+        let mut pool = self.inner.pool();
+        if let Some(h) = pool.holders.remove(&self.id) {
+            pool.seen = pool.seen.saturating_sub(h.seen);
         }
     }
 }

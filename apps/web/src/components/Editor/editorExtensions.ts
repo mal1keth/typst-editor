@@ -11,6 +11,7 @@ import { defaultKeymap, indentWithTab } from "@codemirror/commands";
 import { bracketMatching, indentOnInput } from "@codemirror/language";
 import { collabEditorExtension } from "@/lib/collaboration/editor-binding";
 import { KBD_NAV_CLASS } from "@/lib/keyboardNav";
+import { editorSearch } from "./editorSearch";
 import { paperTheme, paperHighlight, typstLanguage } from "./editorTheme";
 
 /** The editor's extension list: used by the app and by every test that builds a bound editor. */
@@ -28,6 +29,7 @@ export function editorExtensions(opts: {
     paperHighlight,
     typstLanguage(),
     collabEditorExtension(),
+    editorSearch(),
     keymap.of([...defaultKeymap, indentWithTab]),
     EditorView.updateListener.of((u) => opts.onUpdate?.(u)),
     EditorState.readOnly.of(opts.readOnly),

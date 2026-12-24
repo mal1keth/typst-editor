@@ -20,7 +20,7 @@ import {
 import { cx } from "@/components/ui/cx";
 import { Notice } from "@/components/ui/Notice";
 import { CollabNoticeView } from "@/components/Collab/CollabNoticeView";
-import { downloadText } from "@/components/Collab/download";
+import { downloadText } from "@/lib/download";
 import { setInlineFile } from "@/components/Collab/inlineFile";
 import { getCollabNotices, subscribeCollabNotices } from "@/lib/collaboration/yjs-setup";
 import { SegmentedControl } from "@/components/ui/SegmentedControl";

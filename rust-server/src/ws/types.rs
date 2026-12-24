@@ -60,7 +60,7 @@ pub struct WsUser {
 }
 
 /// What the actor needs to serve a new socket.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct ConnInit {
     pub id: u64,
     pub out: mpsc::UnboundedSender<Out>,

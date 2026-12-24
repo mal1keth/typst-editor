@@ -1,19 +1,14 @@
 import { lazy, Suspense } from "react";
 import { createRoot } from "react-dom/client";
 import App from "./App";
-import {
-  applyPalette,
-  applyTheme,
-  getPaletteChoice,
-  getThemeChoice,
-} from "./lib/theme";
+import { applyPalette, applyTheme, paletteChoice, themeChoice } from "./lib/theme";
 import { trackKeyboardNav } from "./lib/keyboardNav";
 import "./styles/globals.css";
 
 // index.html already set the theme before paint; this also starts following
 // OS changes when the choice is "system".
-applyTheme(getThemeChoice());
-applyPalette(getPaletteChoice());
+applyTheme(themeChoice.get());
+applyPalette(paletteChoice.get());
 // Focus rings show only after Tab navigation.
 trackKeyboardNav();
 

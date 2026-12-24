@@ -16,61 +16,84 @@ export type ThemeChoice = "light" | "dark" | "system";
 type ResolvedTheme = "light" | "dark";
 export type PaletteChoice = "paper" | "slate";
 
-export const PALETTES: readonly { value: PaletteChoice; label: string }[] = [
-  { value: "paper", label: "Paper" },
-  { value: "slate", label: "Slate" },
-];
+interface Choice<T extends string> {
+  options: readonly { value: T; label: string }[];
+  get(): T;
+  /** Stores the choice, applies it, and notifies subscribers. */
+  set(value: T): void;
+  /** For useSyncExternalStore: called after every `set`. */
+  subscribe(listener: () => void): () => void;
+}
 
-const STORAGE_KEY = "theme";
-const PALETTE_KEY = "palette";
+function storedChoice<T extends string>(
+  storageKey: string,
+  fallback: T,
+  options: readonly { value: T; label: string }[],
+  apply: (value: T) => void,
+): Choice<T> {
+  // Choice made in this page view. It wins over storage, which may be
+  // unavailable or hold an older value if the last write failed.
+  let pageChoice: T | null = null;
+  const listeners = new Set<() => void>();
+  return {
+    options,
+    get() {
+      if (pageChoice) return pageChoice;
+      try {
+        const stored = localStorage.getItem(storageKey);
+        return options.find((option) => option.value === stored)?.value ?? fallback;
+      } catch {
+        // localStorage can throw (privacy modes, blocked storage).
+        return fallback;
+      }
+    },
+    set(value) {
+      pageChoice = value;
+      try {
+        localStorage.setItem(storageKey, value);
+      } catch {
+        // Still apply for this page view when storage is unavailable.
+      }
+      apply(value);
+      listeners.forEach((listener) => listener());
+    },
+    subscribe(listener) {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+  };
+}
+
+export const themeChoice = storedChoice<ThemeChoice>(
+  "theme",
+  "system",
+  [
+    { value: "light", label: "Light" },
+    { value: "dark", label: "Dark" },
+    { value: "system", label: "System" },
+  ],
+  applyTheme,
+);
+
+export const paletteChoice = storedChoice<PaletteChoice>(
+  "palette",
+  "paper",
+  [
+    { value: "paper", label: "Paper" },
+    { value: "slate", label: "Slate" },
+  ],
+  applyPalette,
+);
+
 const THEME_COLOR: Record<PaletteChoice, Record<ResolvedTheme, string>> = {
   paper: { light: "#f6f3ee", dark: "#1b1814" },
   slate: { light: "#eef0f3", dark: "#14181d" },
 };
 const DARK_QUERY = "(prefers-color-scheme: dark)";
 
-// Choice made in this page view. It wins over storage, which may be
-// unavailable or hold an older value if the last write failed.
-let pageChoice: ThemeChoice | null = null;
-let pagePalette: PaletteChoice | null = null;
-const paletteListeners = new Set<() => void>();
 let stopFollowingSystem: (() => void) | null = null;
-const listeners = new Set<() => void>();
-
-function isThemeChoice(value: unknown): value is ThemeChoice {
-  return value === "light" || value === "dark" || value === "system";
-}
-
-export function getThemeChoice(): ThemeChoice {
-  if (pageChoice) return pageChoice;
-  try {
-    const stored = localStorage.getItem(STORAGE_KEY);
-    if (isThemeChoice(stored)) return stored;
-  } catch {
-    // localStorage can throw (privacy modes, blocked storage).
-  }
-  return "system";
-}
-
-/** Stores the choice, applies it, and notifies subscribers. */
-export function setThemeChoice(choice: ThemeChoice): void {
-  pageChoice = choice;
-  try {
-    localStorage.setItem(STORAGE_KEY, choice);
-  } catch {
-    // Still apply for this page view when storage is unavailable.
-  }
-  applyTheme(choice);
-  listeners.forEach((listener) => listener());
-}
-
-/** For useSyncExternalStore: called after every setThemeChoice. */
-export function subscribeThemeChoice(listener: () => void): () => void {
-  listeners.add(listener);
-  return () => {
-    listeners.delete(listener);
-  };
-}
 
 function resolve(choice: ThemeChoice, query: MediaQueryList): ResolvedTheme {
   if (choice === "system") return query.matches ? "dark" : "light";
@@ -112,41 +135,6 @@ export function applyTheme(choice: ThemeChoice): void {
     query.addEventListener("change", onChange);
     stopFollowingSystem = () => query.removeEventListener("change", onChange);
   }
-}
-
-function isPaletteChoice(value: unknown): value is PaletteChoice {
-  return value === "paper" || value === "slate";
-}
-
-export function getPaletteChoice(): PaletteChoice {
-  if (pagePalette) return pagePalette;
-  try {
-    const stored = localStorage.getItem(PALETTE_KEY);
-    if (isPaletteChoice(stored)) return stored;
-  } catch {
-    // localStorage can throw (privacy modes, blocked storage).
-  }
-  return "paper";
-}
-
-/** Stores the palette, applies it, and notifies subscribers. */
-export function setPaletteChoice(choice: PaletteChoice): void {
-  pagePalette = choice;
-  try {
-    localStorage.setItem(PALETTE_KEY, choice);
-  } catch {
-    // Still apply for this page view when storage is unavailable.
-  }
-  applyPalette(choice);
-  paletteListeners.forEach((listener) => listener());
-}
-
-/** For useSyncExternalStore: called after every setPaletteChoice. */
-export function subscribePaletteChoice(listener: () => void): () => void {
-  paletteListeners.add(listener);
-  return () => {
-    paletteListeners.delete(listener);
-  };
 }
 
 /** Sets `data-palette` and refreshes the theme-color meta for the current mode. */

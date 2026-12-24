@@ -1,29 +1,27 @@
 import { useId } from "react";
 import { cx } from "./cx";
 
-export interface SegmentedOption<T extends string> {
-  value: T;
-  label: string;
-}
-
-export interface SegmentedControlProps<T extends string> {
+interface SegmentedControlProps<T extends string> {
   /** Accessible group name; not shown. */
   label: string;
-  options: readonly SegmentedOption<T>[];
+  options: readonly { value: T; label: string }[];
   value: T;
   onChange: (value: T) => void;
+  /** Options as wide as their labels instead of equal shares. */
+  hugLabels?: boolean;
   className?: string;
 }
 
 /**
- * A small set of exclusive options as a native radio group, styled like
- * ThemeSwitch: 32 px tall in editor chrome, 44 px options on touch screens.
+ * A small set of exclusive options as a native radio group: 32 px tall in
+ * editor chrome; on touch screens each option is 44 px (46 px with the border).
  */
 export function SegmentedControl<T extends string>({
   label,
   options,
   value,
   onChange,
+  hugLabels = false,
   className,
 }: SegmentedControlProps<T>) {
   const name = useId();
@@ -40,7 +38,8 @@ export function SegmentedControl<T extends string>({
         <label
           key={option.value}
           className={cx(
-            "inline-flex flex-1 cursor-pointer items-center justify-center rounded-[calc(var(--radius-control)-2px)] px-2.5 text-[13px] whitespace-nowrap text-muted select-none",
+            "inline-flex cursor-pointer items-center rounded-[calc(var(--radius-control)-2px)] px-2.5 text-[13px] text-muted select-none",
+            !hugLabels && "flex-1 justify-center whitespace-nowrap",
             "hover:text-ink pointer-coarse:px-3.5",
             "has-checked:bg-ink/[.08] has-checked:text-ink",
             "has-focus-visible:outline-2 has-focus-visible:outline-offset-2 has-focus-visible:outline-accent",

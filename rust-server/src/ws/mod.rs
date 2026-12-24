@@ -1,16 +1,13 @@
-//! `/ws/yjs` protocol v2 (rust-server/docs/ws-port-plan.md). The interface contract is §5.1.
+//! `/ws/yjs`: live documents over WebSockets.
 //!
-//! This file holds `Collab`, the registry of live documents (§2.1, §2.2) and the HTTP-facing
-//! calls of §2.6, translated from Node v2's yjs-server.ts (`openRefusal` and `openDoc`
-//! ys:155-170, :618-633; `flushProjectDocs` ys:580-595) and `fix/delete-drops-doc`
-//! (`flushProjectDocs(projectId, path)` DY:471-491, `discardDocs` DY:499-510). Each document is
-//! served by an actor (doc.rs) that receives `DocCmd`s; the socket side is route.rs.
+//! This file holds `Collab`, the registry of live documents, and the calls the HTTP routes make on
+//! open documents. Each document is served by an actor (doc.rs) that receives `DocCmd`s; the socket
+//! side is route.rs.
 
 pub mod authorize;
 pub mod budget;
 pub mod ceilings;
 pub mod cost;
-// SWARM-PATCH(WS-08b): declare the document actor (doc.rs, frames.rs); WS-08a owns this file.
 pub mod doc;
 pub mod ipc;
 pub mod lag;
@@ -56,31 +53,10 @@ use self::protocol::{CANNOT_OPEN, CLOSE_POLICY, CLOSE_TRY_AGAIN, FILE_DELETED, F
 use self::sessions::SavedSeqs;
 use self::types::{AttachReply, ConnInit, DocCmd, Permission};
 
-/// D-104: live documents a read-only key may hold for paths missing on disk (the fifth gets
-/// 1008 file-not-found). These caps move into `Limits` with leaf L0. D-116: every document cap
-/// counts under the socket's shed key (`budget::shed_key`: a minter's write links together).
 /// D-204: replacing restores of one session within this window share a History group.
-const RESTORE_GROUP_WINDOW: std::time::Duration = std::time::Duration::from_secs(5 * 60);
+const RESTORE_GROUP_WINDOW: Duration = Duration::from_secs(5 * 60);
 /// D-204: at most this many session groups are remembered (the oldest are dropped).
 const RESTORE_GROUPS_MAX: usize = 10_000;
-pub const READER_MISSING_DOCS: usize = 4;
-/// D-104: distinct live documents per key (`user:`, `read:user:`).
-pub const MAX_DOCS_PER_IDENTITY: usize = 64;
-/// D-104: distinct live documents per shared key (`links:<minter>`, `read:link:`).
-pub const MAX_DOCS_PER_SHARED_IDENTITY: usize = 256;
-/// D-104: live documents in the process.
-pub const MAX_LIVE_DOCS: usize = 2_000;
-/// D-116: a key holds at most `MAX_LIVE_DOCS / DOC_FAIR_SHARE_DIV` documents (250 at 2,000).
-pub const DOC_FAIR_SHARE_DIV: usize = 8;
-/// D-116: once the process holds this percentage of `MAX_LIVE_DOCS`, a new document opens only
-/// for a light key.
-pub const DOC_HEADROOM_PCT: usize = 90;
-/// D-116: a key holding fewer documents than this is light (headroom).
-pub const DOC_LIGHT_USER_DOCS: usize = 8;
-/// D-116: live documents a writing key may hold for paths missing on disk.
-pub const WRITER_MISSING_DOCS: usize = 16;
-/// D-104: what each live document is charged in the memory ledger.
-pub const DOC_OVERHEAD_BYTES: u64 = 64 * 1024;
 /// 1013: the identity holds its cap of live documents.
 pub const TOO_MANY_DOCS: &str = "Too many open documents; close some tabs";
 /// D-121.3: an open unloads at most this many idle clean documents to make room; a cap that
@@ -101,7 +77,7 @@ pub struct CollabDeps {
 }
 
 /// What a new document actor is given: its mailbox, its key and generation, and the Collab
-/// whose shared parts (saved seqs, budgets, ledger, resets) it uses (§2.1).
+/// whose shared parts (saved seqs, budgets, ledger, resets) it uses.
 pub(crate) struct ActorSpawn {
     pub collab: Collab,
     pub key: String,
@@ -114,7 +90,7 @@ pub(crate) struct ActorSpawn {
 /// Starts a document actor (`spawn_doc_actor` in production).
 pub(crate) type SpawnActor = Arc<dyn Fn(ActorSpawn) + Send + Sync>;
 
-/// A live document: its mailbox and generation (§2.1 `DocEntry`), and the semaphore of its
+/// A live document: its mailbox and generation, and the semaphore of its
 /// frames in flight (`doc_inflight_bytes`, D-071.1).
 struct DocEntry {
     tx: mpsc::UnboundedSender<DocCmd>,
@@ -180,7 +156,7 @@ fn key_doc_cap(shed: &str, l: &Limits) -> usize {
     class.min(l.max_live_docs / l.doc_fair_share_div.max(1))
 }
 
-/// One key's hold on one document (D-116 G2): its attached sockets; whether it created the
+/// One key's hold on one document (D-116): its attached sockets; whether it created the
 /// live document (D-121.3: charged until the document unloads), and for a path missing on disk.
 #[derive(Default)]
 struct KeyDoc {
@@ -189,7 +165,7 @@ struct KeyDoc {
     missing: bool,
 }
 
-/// A socket's hold on its document for its shed key (D-116 G2), kept by route.rs's `Conn`. On
+/// A socket's hold on its document for its shed key (D-116), kept by route.rs's `Conn`. On
 /// drop the key's record of the document loses this socket, and goes with the key's last one
 /// unless the key created the document (D-121.3); the document's socket count drops too.
 pub(crate) struct DocSlot {
@@ -234,17 +210,17 @@ struct Inner {
     /// D-202: the recovery files the startup scan found.
     recovery: Arc<recovery::RecoveryIndex>,
     /// D-204: `"{doc key}\n{seq key}"` -> (History group id, last restore time).
-    restore_groups: Mutex<HashMap<String, (String, std::time::Instant)>>,
+    restore_groups: Mutex<HashMap<String, (String, Instant)>>,
     /// D-206: paths deleted over HTTP; a missing file at one of them is not restored.
     tombstones: Arc<tombstones::Tombstones>,
     registry: Mutex<HashMap<String, DocEntry>>,
-    /// Shed key → the documents its attached sockets hold (D-104, D-116 G2) and those it created
+    /// Shed key → the documents its attached sockets hold (D-104, D-116) and those it created
     /// (D-121.3); a record leaves with the key's last socket on the document (`DocSlot`), or with
     /// the document (`uncharge`) if the key created it. Locked after the registry.
     key_docs: Mutex<HashMap<String, HashMap<String, KeyDoc>>>,
-    /// Doc key → when its document was last reset (§3.5), at most `reset_keys`.
+    /// Doc key → when its document was last reset, at most `reset_keys`.
     resets: Mutex<HashMap<String, Instant>>,
-    /// Doc key → when its document was last compacted (§3.4), at most `reset_keys`.
+    /// Doc key → when its document was last compacted, at most `reset_keys`.
     compactions: Mutex<HashMap<String, Instant>>,
     next_gen: AtomicU64,
     next_conn: AtomicU64,
@@ -265,7 +241,7 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 
 /// What a socket gets from `Collab::open`: the document's mailbox, its in-flight semaphore
 /// with that semaphore's number of permits (D-071.1), and the socket's slot in its key's
-/// documents (D-116 G2), to keep while attached.
+/// documents (D-116), to keep while attached.
 pub(crate) struct DocHandle {
     pub tx: mpsc::UnboundedSender<DocCmd>,
     pub inflight: Arc<Semaphore>,
@@ -277,18 +253,18 @@ pub(crate) struct DocHandle {
 }
 
 /// D-073: the one path of a file: the `/`-separated segments of `p` without empty and `.`
-/// ones. `..` segments are kept, so the path-safety checks still refuse them. Rust-only (Node
-/// keys raw paths): "./main.typ", "main.typ/" and "main.typ" are one document.
+/// ones. `..` segments are kept, so the path-safety checks still refuse them:
+/// "./main.typ", "main.typ/" and "main.typ" are one document.
 pub(crate) fn canonical_path(p: &str) -> String {
     p.split('/').filter(|seg| !seg.is_empty() && *seg != ".").collect::<Vec<_>>().join("/")
 }
 
-/// `getDocKey`.
+/// The registry key of a document.
 pub(crate) fn doc_key(project_id: &str, file_path: &str) -> String {
     format!("{project_id}:{file_path}")
 }
 
-/// `isAtOrUnder` (DY:488-490); `None` is the whole project.
+/// `None` is the whole project.
 fn at_or_under(file_path: &str, path: Option<&str>) -> bool {
     match path {
         None => true,
@@ -296,21 +272,18 @@ fn at_or_under(file_path: &str, path: Option<&str>) -> bool {
     }
 }
 
-/// A copy of `conn` for one Attach attempt (an actor that answers `Gone` drops its copy).
-fn dup(conn: &ConnInit) -> ConnInit {
-    ConnInit {
-        id: conn.id,
-        out: conn.out.clone(),
-        queued: conn.queued.clone(),
-        permission: conn.permission,
-        user: conn.user.clone(),
-        identity: conn.identity.clone(),
-        seq_key: conn.seq_key.clone(),
-        owner_sid: conn.owner_sid.clone(),
-        revoke: conn.revoke.clone(),
-        wire: conn.wire,
-        resume: conn.resume.clone(),
+/// Drops the oldest entries (by `time`) past `max`.
+fn keep_newest<V>(map: &mut HashMap<String, V>, max: usize, time: impl Fn(&V) -> Instant) {
+    while map.len() > max {
+        let Some(oldest) = map.iter().min_by_key(|(_, v)| time(v)).map(|(k, _)| k.clone()) else { break };
+        map.remove(&oldest);
     }
+}
+
+/// Sends one command to an actor: its answer to come, or None if its mailbox is closed.
+fn ask<T>(tx: &mpsc::UnboundedSender<DocCmd>, make: impl FnOnce(oneshot::Sender<T>) -> DocCmd) -> Option<oneshot::Receiver<T>> {
+    let (reply, answer) = oneshot::channel();
+    tx.send(make(reply)).ok().map(|_| answer)
 }
 
 /// The registry as a document actor sees it (doc.rs `DocRegistry`). Weak, so actors never keep
@@ -340,15 +313,14 @@ impl doc::DocRegistry for ActorRegistry {
         }
     }
 
-    /// §3.5: a reset is allowed if the key's last one is more than `reset_window` ago; an
-    /// allowed one is recorded now.
     fn claim_reset(&self, key: &str) -> bool {
         let Some(inner) = self.0.upgrade() else { return false };
-        let collab = Collab { inner };
-        if collab.last_reset(key).is_some_and(|t| t.elapsed() <= collab.limits().reset_window) {
+        let mut resets = lock(&inner.resets);
+        if resets.get(key).is_some_and(|t| t.elapsed() <= inner.limits.reset_window) {
             return false;
         }
-        collab.record_reset(key);
+        resets.insert(key.to_owned(), Instant::now());
+        keep_newest(&mut resets, inner.limits.reset_keys.max(1), |t| *t);
         true
     }
 
@@ -362,16 +334,12 @@ impl doc::DocRegistry for ActorRegistry {
         let Some(inner) = self.0.upgrade() else { return };
         let mut compactions = lock(&inner.compactions);
         compactions.insert(key.to_owned(), Instant::now());
-        while compactions.len() > inner.limits.reset_keys.max(1) {
-            let Some(oldest) = compactions.iter().min_by_key(|(_, t)| **t).map(|(k, _)| k.clone()) else { break };
-            compactions.remove(&oldest);
-        }
+        keep_newest(&mut compactions, inner.limits.reset_keys.max(1), |t| *t);
     }
 
-    /// §3.4's memory relief: `Unload` and `DropMirror` both post a `QuietTimer` (never a
-    /// `Shutdown`): the actor decides on it (M2, `relieve_self`): it unloads only when it has no
-    /// socket (a Gc ending: saved, released, no close), else it drops its idle mirror;
-    /// `RefuseGrowth` is the frame path's `refuses_growth`.
+    /// `Unload` and `DropMirror` both post a `QuietTimer` (never a `Shutdown`), and the actor decides
+    /// (`relieve_self`): it unloads only when it has no socket (a Gc ending: saved, released, no
+    /// close), else it drops its idle mirror. `RefuseGrowth` is the frame path's `refuses_growth`.
     fn relieve(&self) {
         use self::ceilings::Relief;
         let Some(inner) = self.0.upgrade() else { return };
@@ -379,25 +347,17 @@ impl doc::DocRegistry for ActorRegistry {
             return;
         }
         let plan = inner.ledger.relief(Instant::now(), inner.limits.idle_drop_pressure);
-        if plan.is_empty() {
-            return;
-        }
         let registry = lock(&inner.registry);
-        let tx_of = |gen: u64| registry.values().find(|e| e.gen == gen).map(|e| e.tx.clone());
         for step in plan {
-            match step {
-                Relief::Unload(gen) | Relief::DropMirror(gen) => {
-                    if let Some(tx) = tx_of(gen) {
-                        let _ = tx.send(DocCmd::QuietTimer);
-                    }
-                }
-                Relief::RefuseGrowth(_) => {}
+            let (Relief::Unload(gen) | Relief::DropMirror(gen)) = step else { continue };
+            if let Some(e) = registry.values().find(|e| e.gen == gen) {
+                let _ = e.tx.send(DocCmd::QuietTimer);
             }
         }
     }
 }
 
-/// Starts doc.rs's actor for `spawn` (§2.1). If its thread cannot start, the mailbox is
+/// Starts doc.rs's actor for `spawn`. If its thread cannot start, the mailbox is
 /// dropped, so the Attach fails and `open` retries once, then refuses the socket.
 fn spawn_doc_actor(spawn: ActorSpawn) {
     let ActorSpawn { collab, key, project_id, file_path, gen, rx } = spawn;
@@ -482,11 +442,11 @@ impl Collab {
     /// D-204: the History group of this session's replacing restores on this document: one id
     /// while each restore follows the previous within `RESTORE_GROUP_WINDOW`.
     pub fn restore_group(&self, doc_key: &str, seq_key: &str) -> String {
-        self.restore_group_at(doc_key, seq_key, std::time::Instant::now())
+        self.restore_group_at(doc_key, seq_key, Instant::now())
     }
 
-    fn restore_group_at(&self, doc_key: &str, seq_key: &str, now: std::time::Instant) -> String {
-        let mut m = self.inner.restore_groups.lock().unwrap();
+    fn restore_group_at(&self, doc_key: &str, seq_key: &str, now: Instant) -> String {
+        let mut m = lock(&self.inner.restore_groups);
         m.retain(|_, (_, t)| now.saturating_duration_since(*t) < RESTORE_GROUP_WINDOW);
         let key = format!("{doc_key}\n{seq_key}");
         if let Some((id, t)) = m.get_mut(&key) {
@@ -495,10 +455,7 @@ impl Collab {
         }
         let id = nanoid::nanoid!();
         m.insert(key, (id.clone(), now));
-        while m.len() > RESTORE_GROUPS_MAX {
-            let Some(oldest) = m.iter().min_by_key(|(_, (_, t))| *t).map(|(k, _)| k.clone()) else { break };
-            m.remove(&oldest);
-        }
+        keep_newest(&mut m, RESTORE_GROUPS_MAX, |(_, t)| *t);
         id
     }
 
@@ -528,12 +485,12 @@ impl Collab {
         &self.inner.presence
     }
 
-    /// The process's memory ledger (it owns the process's in-flight semaphore, D-071.2).
     /// D-219: the process's small-frame semaphore and its permits; none when the lane is off.
     pub(crate) fn inflight_small(&self) -> Option<(Arc<Semaphore>, u64)> {
         self.inner.inflight_small.clone()
     }
 
+    /// The process's memory ledger (it owns the process's in-flight semaphore, D-071.2).
     pub(crate) fn ledger(&self) -> &MemoryLedger {
         &self.inner.ledger
     }
@@ -543,23 +500,8 @@ impl Collab {
         self.inner.next_conn.fetch_add(1, Ordering::Relaxed) + 1
     }
 
-    /// When `key`'s document was last reset (§3.5).
-    pub(crate) fn last_reset(&self, key: &str) -> Option<Instant> {
-        lock(&self.inner.resets).get(key).copied()
-    }
-
-    /// Records a reset of `key` now; the oldest record goes past `reset_keys`.
-    pub(crate) fn record_reset(&self, key: &str) {
-        let mut resets = lock(&self.inner.resets);
-        resets.insert(key.to_owned(), Instant::now());
-        while resets.len() > self.inner.limits.reset_keys.max(1) {
-            let Some(oldest) = resets.iter().min_by_key(|(_, t)| **t).map(|(k, _)| k.clone()) else { break };
-            resets.remove(&oldest);
-        }
-    }
-
-    /// Removes `key`'s entry if it is still generation `gen` (PY:516-524: a reset document may
-    /// already have a successor). True if it was removed.
+    /// Removes `key`'s entry if it is still generation `gen` (a reset document may already
+    /// have a successor). True if it was removed.
     pub(crate) fn remove_entry(&self, key: &str, gen: u64) -> bool {
         let mut registry = lock(&self.inner.registry);
         if registry.get(key).is_some_and(|e| e.gen == gen) {
@@ -571,7 +513,7 @@ impl Collab {
         false
     }
 
-    /// O1 (`openRefusal`): whether the file is missing, or the close for the socket. Runs
+    /// Whether the file is missing, or the close for the socket. Runs
     /// before the registry is touched; only `NotFound` counts as missing (D-034).
     async fn open_refusal(&self, project_id: &str, file_path: &str) -> Result<bool, (u16, &'static str)> {
         // D-309: no document is ever made for a binary file.
@@ -632,7 +574,7 @@ impl Collab {
             slot: DocSlot { inner: Arc::downgrade(&self.inner), shed: shed.clone(), key: key.to_owned(), gen },
         };
         let key_cap = key_doc_cap(&shed, &self.inner.limits);
-        let too_many = |need: usize, missing: bool| Refusal { close: (CLOSE_TRY_AGAIN, TOO_MANY_DOCS), room: Room::Own { missing, need } };
+        let too_many = |need: usize| Refusal { close: (CLOSE_TRY_AGAIN, TOO_MANY_DOCS), room: Room::Own { missing: false, need } };
         let (doc, rx, gen) = {
             let mut registry = lock(&self.inner.registry);
             let mut keys = lock(&self.inner.key_docs);
@@ -642,7 +584,7 @@ impl Collab {
             if let Some(e) = registry.get_mut(key) {
                 if !e.tx.is_closed() && Some(e.gen) != skip {
                     if !holds && others >= key_cap {
-                        return Err(too_many(others + 1 - key_cap, false));
+                        return Err(too_many(others + 1 - key_cap));
                     }
                     e.sockets += 1;
                     e.last_used = Instant::now();
@@ -659,21 +601,19 @@ impl Collab {
             let missing_cap = if reader { l.reader_missing_docs } else { l.writer_missing_docs };
             let max_live = l.max_live_docs;
             let headroom = (max_live * l.doc_headroom_pct).div_ceil(100);
-            let refusal = if missing && missing_held >= missing_cap {
+            if missing && missing_held >= missing_cap {
                 let close = if reader { (CLOSE_POLICY, FILE_NOT_FOUND) } else { (CLOSE_TRY_AGAIN, TOO_MANY_DOCS) };
-                Some(Refusal { close, room: Room::Own { missing: true, need: missing_held + 1 - missing_cap } })
-            } else if others >= key_cap {
-                Some(too_many(others + 1 - key_cap, false))
-            } else if others_total >= max_live {
-                Some(Refusal { close: (CLOSE_TRY_AGAIN, SERVER_BUSY), room: Room::Any { need: others_total + 1 - max_live } })
-            } else if others_total >= headroom && others >= l.doc_light_user_docs {
+                return Err(Refusal { close, room: Room::Own { missing: true, need: missing_held + 1 - missing_cap } });
+            }
+            if others >= key_cap {
+                return Err(too_many(others + 1 - key_cap));
+            }
+            if others_total >= max_live {
+                return Err(Refusal { close: (CLOSE_TRY_AGAIN, SERVER_BUSY), room: Room::Any { need: others_total + 1 - max_live } });
+            }
+            if others_total >= headroom && others >= l.doc_light_user_docs {
                 // Headroom: near the process cap only light keys open new documents.
-                Some(Refusal { close: (CLOSE_TRY_AGAIN, SERVER_BUSY), room: Room::Any { need: others_total + 1 - headroom } })
-            } else {
-                None
-            };
-            if let Some(r) = refusal {
-                return Err(r);
+                return Err(Refusal { close: (CLOSE_TRY_AGAIN, SERVER_BUSY), room: Room::Any { need: others_total + 1 - headroom } });
             }
             if let Some(old) = registry.remove(key) {
                 uncharge(&mut keys, &old.creator, key);
@@ -754,19 +694,17 @@ impl Collab {
             .into_iter()
             .filter_map(|(gen, tx)| {
                 tried.push(gen);
-                let (reply, answer) = oneshot::channel();
-                tx.send(DocCmd::Evict { reply }).ok().map(|_| answer)
+                ask(&tx, |reply| DocCmd::Evict { reply })
             })
             .collect();
         join_all(answers).await;
         true
     }
 
-    /// `openDoc` (§2.2 Open): O1, then Attach to the live document or a new actor; a `Gone`
-    /// answer (the actor is unloading) spawns a new one, once. On success the actor has queued
-    /// the socket's sync (O4); the returned mailbox takes its frames and its Detach. A `Refused`
-    /// answer (the file could not be read) is 1008 CANNOT_OPEN, with no retry (M3). The path is
-    /// canonical first (D-073).
+    /// Attaches a socket to the live document or a new actor; a `Gone` answer (the actor is
+    /// unloading) spawns a new one, once. On success the actor has queued the socket's sync; the
+    /// returned mailbox takes its frames and its Detach. A `Refused` answer (the file could not be
+    /// read) is 1008 CANNOT_OPEN, with no retry. The path is made canonical first (D-073).
     pub(crate) async fn open(&self, project_id: &str, file_path: &str, conn: ConnInit) -> Result<DocHandle, (u16, &'static str)> {
         let file_path = canonical_path(file_path);
         let file_path = file_path.as_str();
@@ -793,8 +731,7 @@ impl Collab {
                 }
             };
             attempts += 1;
-            let (reply, answer) = oneshot::channel();
-            if doc.tx.send(DocCmd::Attach { conn: dup(&conn), missing, reply }).is_ok() {
+            if let Some(answer) = ask(&doc.tx, |reply| DocCmd::Attach { conn: conn.clone(), missing, reply }) {
                 match answer.await {
                     Ok(AttachReply::Attached) => return Ok(doc),
                     Ok(AttachReply::Refused) => return Err((CLOSE_POLICY, CANNOT_OPEN)),
@@ -808,13 +745,15 @@ impl Collab {
         Err((CLOSE_TRY_AGAIN, SERVER_BUSY))
     }
 
-    /// The mailboxes of the project's documents at or under `path`; removed from the registry
-    /// when `remove`.
-    fn matching(&self, project_id: Option<&str>, path: Option<&str>, remove: bool) -> Vec<mpsc::UnboundedSender<DocCmd>> {
+    /// The mailboxes of the project's documents of `path` (a file, or everything under `path + "/"`;
+    /// the whole project when `None`), made canonical first (D-073). They are removed from the
+    /// registry when `remove`.
+    fn matching(&self, project_id: &str, path: Option<&str>, remove: bool) -> Vec<mpsc::UnboundedSender<DocCmd>> {
+        let path = path.map(canonical_path);
         let mut registry = lock(&self.inner.registry);
         let keys: Vec<String> = registry
             .iter()
-            .filter(|(_, e)| project_id.is_none_or(|p| e.project_id == p) && at_or_under(&e.file_path, path))
+            .filter(|(_, e)| e.project_id == project_id && at_or_under(&e.file_path, path.as_deref()))
             .map(|(k, _)| k.clone())
             .collect();
         if !remove {
@@ -832,18 +771,12 @@ impl Collab {
 
     /// Sends one command per mailbox and waits for every answer; a stopped actor counts as done.
     async fn ask_all(txs: Vec<mpsc::UnboundedSender<DocCmd>>, make: impl Fn(oneshot::Sender<()>) -> DocCmd) {
-        let answers: Vec<_> = txs
-            .into_iter()
-            .filter_map(|tx| {
-                let (reply, answer) = oneshot::channel();
-                tx.send(make(reply)).ok().map(|_| answer)
-            })
-            .collect();
+        let answers: Vec<_> = txs.into_iter().filter_map(|tx| ask(&tx, &make)).collect();
         join_all(answers).await;
     }
 
-    /// Shutdown (§2.7, D-025): every document saves if dirty, closes its sockets 1001 and
-    /// unloads; the apply workers are stopped concurrently (I6), so a save never waits for them
+    /// Shutdown (D-025): every document saves if dirty, closes its sockets 1001 and
+    /// unloads; the apply workers are stopped concurrently, so a save never waits for them
     /// and a proof in flight answers Busy. Documents unanswered after 1.5 s are logged.
     pub async fn flush_all(&self) {
         self.flush_all_report(Duration::from_millis(1500)).await;
@@ -858,8 +791,7 @@ impl Collab {
         let answers: Vec<_> = targets
             .into_iter()
             .filter_map(|(key, tx)| {
-                let (reply, answer) = oneshot::channel();
-                tx.send(DocCmd::Shutdown { reply }).ok()?;
+                let answer = ask(&tx, |reply| DocCmd::Shutdown { reply })?;
                 lock(&pending).insert(key.clone());
                 let pending = pending.clone();
                 Some(async move {
@@ -891,7 +823,7 @@ impl Collab {
     }
 
     /// Closes the sockets of `project_id` whose permission the share link `link_id` raised
-    /// (1013 "Access changed; reconnect", D-079); returns how many. Rust-only.
+    /// (1013 "Access changed; reconnect", D-079); returns how many.
     pub fn revoke_link(&self, project_id: &str, link_id: &str) -> usize {
         self.inner.presence.revoke_link(project_id, link_id)
     }
@@ -916,77 +848,67 @@ impl Collab {
         self.inner.presence.open_links()
     }
 
-    /// Save the project's dirty documents; the caller holds no project guard (L6, §2.6).
+    /// Save the project's dirty documents; the caller holds no project guard.
     pub async fn flush_project(&self, project_id: &str) {
-        let txs = self.matching(Some(project_id), None, false);
+        let txs = self.matching(project_id, None, false);
         Collab::ask_all(txs, |reply| DocCmd::Flush { held: None, reply }).await;
     }
 
-    /// Save the dirty documents of `path` (a file, or everything under `path + "/"`; the whole
-    /// project when `None`) under the caller's project guard (§2.6).
-    /// The path is made canonical first (D-073), which also serves the HTTP callers.
-    /// D-095 (X6): the documents get the guard itself (weakly): a save writes under it only while
+    /// Save the dirty documents of `path` (as in `matching`) under the caller's project guard.
+    /// D-095: the documents get the guard itself (weakly): a save writes under it only while
     /// it is held, so a caller dropped mid-flush never leaves a write without the guard.
     pub async fn flush_locked(&self, guard: &Arc<OwnedMutexGuard<()>>, project_id: &str, path: Option<&str>) {
-        let path = path.map(canonical_path);
         if path.is_none() {
             self.inner.recovery.remove_project(project_id);
         }
-        let txs = self.matching(Some(project_id), path.as_deref(), false);
+        let txs = self.matching(project_id, path, false);
         let held = Arc::downgrade(guard);
         Collab::ask_all(txs, |reply| DocCmd::Flush { held: Some(held.clone()), reply }).await;
     }
 
-    /// D-300: the open documents of `path` (a file, or everything under `path + "/"`; the whole
-    /// project when `None`) take the disk's text now. The caller holds the project guard, flushed
-    /// the same path with `flush_locked` before writing, and has finished writing. Canonical path
-    /// first (D-073).
+    /// D-300: the open documents of `path` (as in `matching`) take the disk's text now. The caller
+    /// holds the project guard, flushed the same path with `flush_locked` before writing, and has
+    /// finished writing.
     pub async fn reload_locked(&self, guard: &Arc<OwnedMutexGuard<()>>, project_id: &str, path: Option<&str>) {
         // Only proves the caller holds the guard.
         let _ = guard;
-        let path = path.map(canonical_path);
-        let txs = self.matching(Some(project_id), path.as_deref(), false);
+        let txs = self.matching(project_id, path, false);
         Collab::ask_all(txs, |reply| DocCmd::Reload { reply }).await;
     }
 
-    /// D-319: every open document of `path` (file, folder, whole project when `None`) writes its
-    /// live text to the disk now, under the caller's guard, and the call waits for those saves. A
-    /// document opened on a missing path and never edited writes nothing. For a caller whose disk
-    /// change failed half-way. Canonical path first (D-073).
+    /// D-319: every open document of `path` (as in `matching`) writes its live text to the disk now,
+    /// under the caller's guard, and the call waits for those saves. A document opened on a missing
+    /// path and never edited writes nothing. For a caller whose disk change failed half-way.
     pub async fn rewrite_locked(&self, guard: &Arc<OwnedMutexGuard<()>>, project_id: &str, path: Option<&str>) {
-        let path = path.map(canonical_path);
-        let txs = self.matching(Some(project_id), path.as_deref(), false);
+        let txs = self.matching(project_id, path, false);
         let held = Arc::downgrade(guard);
         Collab::ask_all(txs, |reply| DocCmd::Rewrite { held: held.clone(), reply }).await;
     }
 
-    /// The document's text if it is open and dirty, else `None` (read the disk) (§2.6).
-    /// The path is made canonical first (D-073), which also serves the HTTP callers.
+    /// The document's text if it is open and dirty, else `None` (read the disk).
+    /// The path is made canonical first (D-073).
     pub async fn live_text(&self, project_id: &str, file_path: &str) -> Option<String> {
         let key = doc_key(project_id, &canonical_path(file_path));
         let tx = lock(&self.inner.registry).get(&key).map(|e| e.tx.clone())?;
-        let (reply, answer) = oneshot::channel();
-        tx.send(DocCmd::LiveText { reply }).ok()?;
-        answer.await.ok().flatten()
+        ask(&tx, |reply| DocCmd::LiveText { reply })?.await.ok().flatten()
     }
 
-    /// Drop the documents of `path` (file or directory; the whole project when `None`) without
-    /// saving; their sockets get 1008 "This file was deleted" (§2.6). They leave the registry
-    /// first, so a socket opened meanwhile gets a new document.
-    /// The path is made canonical first (D-073), which also serves the HTTP callers.
+    /// Drop the documents of `path` (as in `matching`) without saving; their sockets get 1008
+    /// "This file was deleted". They leave the registry first, so a socket opened meanwhile gets a
+    /// new document.
     pub async fn discard(&self, project_id: &str, path: Option<&str>) {
+        // The tombstone needs the canonical path too, not only `matching`.
         let path = path.map(canonical_path);
         match path.as_deref() {
             Some(p) => self.inner.tombstones.record(project_id, p),
             None => self.inner.tombstones.remove_project(project_id),
         }
-        let txs = self.matching(Some(project_id), path.as_deref(), true);
+        let txs = self.matching(project_id, path.as_deref(), true);
         Collab::ask_all(txs, |reply| DocCmd::Discard { reply }).await;
     }
 }
 
-/// `GET /ws/yjs/{project}/{*file}` (H1, Node's path shape); every other `/ws/*` path stays a
-/// 404 (D-009).
+/// `GET /ws/yjs/{project}/{*file}`; every other `/ws/*` path stays a 404 (D-009).
 pub fn router() -> Router<AppState> {
     Router::new().route("/ws/yjs/{project}/{*file}", axum::routing::get(transport::upgrade))
 }
@@ -1071,6 +993,16 @@ mod tests {
 
     use self::authorize::tests::{seed, state, PROJECT};
     use self::types::Out;
+
+    // The defaults of `Limits`' document caps (D-104, D-116).
+    const READER_MISSING_DOCS: usize = 4;
+    const WRITER_MISSING_DOCS: usize = 16;
+    const MAX_DOCS_PER_IDENTITY: usize = 64;
+    const MAX_LIVE_DOCS: usize = 2_000;
+    const DOC_FAIR_SHARE_DIV: usize = 8;
+    const DOC_HEADROOM_PCT: usize = 90;
+    const DOC_LIGHT_USER_DOCS: usize = 8;
+    const DOC_OVERHEAD_BYTES: u64 = 64 * 1024;
 
     struct Caps {
         _dir: tempfile::TempDir,

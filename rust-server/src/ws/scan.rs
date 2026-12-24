@@ -1,14 +1,11 @@
-//! v1 update scanner, state vectors, the reducer and KnownDeletes (plan §3.1). Implemented by WS-03.
+//! v1 update scanner, state vectors, the reducer and KnownDeletes.
 //!
-//! `scan_update_v1` translates Phase C's `scanUpdate` (apply-cost.ts:34-107) and the structural
-//! and content rules of `checkUpdate` (validate-update.ts:39-49, :66-72, :91-99), in Phase C's
-//! order: the byte walk's refusals first, as they occur; then clocks past 2³¹ and the delete set
-//! (Malformed); then parents other than the "content" root (NonText). The client cap and
-//! ownership are WS-09's, on the reduced update.
+//! The scan refuses in this order: the byte walk's refusals first, as they occur; then clocks past
+//! 2³¹ and a delete set out of order (Limit); then parents other than the "content" root (NonText).
 
 use std::collections::{BTreeMap, HashMap};
 
-/// No struct or delete range may end past this clock (VU:26).
+/// No struct or delete range may end past this clock.
 pub const MAX_CLOCK: u64 = 1 << 31;
 /// The name of the document's text root.
 pub const TEXT_KEY: &str = "content";
@@ -20,8 +17,7 @@ const MAX_SAFE: f64 = 9_007_199_254_740_991.0;
 pub struct Scanned {
     pub structs: Vec<StructHead>,
     pub ds: Vec<(u64, u32, u32)>,
-    /// Each struct's byte span in the frame, and the sections: what `reduce` needs (D-117.3:
-    /// built once, by the scan).
+    /// Each struct's byte span in the frame, and the sections: what `reduce` needs.
     spans: Vec<(usize, usize)>,
     sections: Vec<Section>,
 }
@@ -108,7 +104,7 @@ impl<'a> Reader<'a> {
     }
 }
 
-/// One struct section of the frame: `count` structs from `first` in `Walk::structs`.
+/// One struct section of the frame: `count` structs from `first` in `Scanned::structs`.
 #[derive(Debug, Clone)]
 struct Section { client: u64, first: usize, count: usize }
 
@@ -130,7 +126,15 @@ fn push_metered<T>(v: &mut Vec<T>, item: T, meter: &mut dyn FnMut(u64)) {
     }
 }
 
-fn walk(frame: &[u8], max_structs: usize, max_ranges: usize, meter: &mut dyn FnMut(u64)) -> Result<Scanned, ScanError> {
+/// Scan a whole v1 update, stopping with `TooLarge` the moment it holds more than `max_structs`
+/// structs or `max_ranges` delete ranges (D-108.3), and reporting every growth of its own vectors
+/// (bytes) to `meter` (D-215).
+pub fn scan_update_v1_metered(
+    frame: &[u8],
+    max_structs: usize,
+    max_ranges: usize,
+    meter: &mut dyn FnMut(u64),
+) -> Result<Scanned, ScanError> {
     #[cfg(test)]
     WALKS.with(|c| c.set(c.get() + 1));
     let mut r = Reader { b: frame, pos: 0 };
@@ -149,8 +153,8 @@ fn walk(frame: &[u8], max_structs: usize, max_ranges: usize, meter: &mut dyn FnM
             // An origin's clock past u32 is unreadable to yrs (Yjs would hold the item back).
             let origin = if info & 0b1000_0000 != 0 { Some((r.uint()?, r.u32()?)) } else { None };
             let right_origin = if info & 0b0100_0000 != 0 { Some((r.uint()?, r.u32()?)) } else { None };
-            // M1: no struct ends at a clock of 2³¹ or more, so such an origin can never
-            // integrate (Node v2 holds it pending, then 1008); refused as a clock past 2³¹.
+            // No struct ends at a clock of 2³¹ or more, so such an origin can never
+            // integrate; refused as a clock past 2³¹.
             over_clock |= [origin, right_origin].iter().flatten().any(|o| u64::from(o.1) >= MAX_CLOCK);
             if origin.is_none() && right_origin.is_none() {
                 if r.uint()? == 1 {
@@ -195,7 +199,7 @@ fn walk(frame: &[u8], max_structs: usize, max_ranges: usize, meter: &mut dyn FnM
         }
     }
     // The delete set: per client (sections of one client together), ranges strictly
-    // increasing, none empty, none ending past 2³¹ (deleteSetOk).
+    // increasing, none empty, none ending past 2³¹.
     let mut ds = Vec::new();
     let mut ends: HashMap<u64, u64> = HashMap::new();
     let mut ds_ok = true;
@@ -232,28 +236,18 @@ fn walk(frame: &[u8], max_structs: usize, max_ranges: usize, meter: &mut dyn FnM
     Ok(Scanned { structs, ds, spans, sections })
 }
 
-/// Scan a whole v1 update (§3.1).
+/// Scan a whole v1 update.
 pub fn scan_update_v1(frame: &[u8]) -> Result<Scanned, ScanError> {
-    walk(frame, usize::MAX, usize::MAX, &mut |_| {})
+    scan_update_v1_metered(frame, usize::MAX, usize::MAX, &mut |_| {})
 }
 
-/// [scan_update_v1], stopping with `TooLarge` the moment it holds more than `max_structs` structs
-/// or `max_ranges` delete ranges (D-108.3). Under the caps the result is the same.
+/// [scan_update_v1_metered] without a meter.
+#[cfg(test)]
 pub fn scan_update_v1_capped(frame: &[u8], max_structs: usize, max_ranges: usize) -> Result<Scanned, ScanError> {
-    walk(frame, max_structs, max_ranges, &mut |_| {})
+    scan_update_v1_metered(frame, max_structs, max_ranges, &mut |_| {})
 }
 
-/// [scan_update_v1_capped], reporting every growth of the walk's own vectors (bytes) to `meter` (D-215).
-pub fn scan_update_v1_metered(
-    frame: &[u8],
-    max_structs: usize,
-    max_ranges: usize,
-    meter: &mut dyn FnMut(u64),
-) -> Result<Scanned, ScanError> {
-    walk(frame, max_structs, max_ranges, meter)
-}
-
-/// Decode a lib0 state vector (C4): count, then pairs, last wins, trailing bytes ignored.
+/// Decode a lib0 state vector: count, then pairs, last wins, trailing bytes ignored.
 ///
 /// Values lib0 reads but a `u64`/`u32` cannot hold are saturated: a clock past `u32::MAX` (or a
 /// client past 2⁵³) is never a server's, so the comparison with the server's vector keeps
@@ -317,7 +311,7 @@ impl KnownDeletes {
     }
 }
 
-/// A frame reduced to what the server lacks (PROPOSED D-049).
+/// A frame reduced to what the server lacks (D-049).
 #[derive(Debug, Clone, Default)]
 pub struct Reduced {
     pub update: Vec<u8>,
@@ -340,24 +334,23 @@ fn write_var(out: &mut Vec<u8>, mut v: u64) {
 /// Reduce a scanned frame against the server's state vector and known deletes.
 ///
 /// A struct is kept whole when it ends past the server's clock for its client (a straddler is
-/// sliced by yrs, as Yjs does, AC:259-267); its bytes are copied. Delete ranges lose the parts
+/// sliced by yrs); its bytes are copied. Delete ranges lose the parts
 /// the server is known to have deleted. `frame` must be the bytes `scanned` came from.
 pub fn reduce(scanned: &Scanned, frame: &[u8], sv: &HashMap<u64, u32>, known: &KnownDeletes) -> Reduced {
     debug_assert!(scanned.spans.len() == scanned.structs.len(), "reduce: not a scanned frame");
-    let w = scanned;
     let (mut kept, mut clients, mut body, mut n_sections) = (Vec::new(), Vec::<u64>::new(), Vec::new(), 0u64);
-    for sec in &w.sections {
+    for sec in &scanned.sections {
         let have = u64::from(sv.get(&sec.client).copied().unwrap_or(0));
         // Ends increase within a section, so the kept structs are a suffix of it.
         let to = sec.first + sec.count;
-        let ends_past = |i: &usize| u64::from(w.structs[*i].clock) + u64::from(w.structs[*i].len) > have;
+        let ends_past = |i: &usize| u64::from(scanned.structs[*i].clock) + u64::from(scanned.structs[*i].len) > have;
         let from = (sec.first..to).find(ends_past).unwrap_or(to);
         if from == to { continue }
         n_sections += 1;
-        for v in [(to - from) as u64, sec.client, u64::from(w.structs[from].clock)] {
+        for v in [(to - from) as u64, sec.client, u64::from(scanned.structs[from].clock)] {
             write_var(&mut body, v);
         }
-        body.extend_from_slice(&frame[w.spans[from].0..w.spans[to - 1].1]);
+        body.extend_from_slice(&frame[scanned.spans[from].0..scanned.spans[to - 1].1]);
         kept.extend(from..to);
         if !clients.contains(&sec.client) { clients.push(sec.client) }
     }

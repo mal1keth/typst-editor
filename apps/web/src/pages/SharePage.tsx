@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import { useNavigate, useParams } from "react-router";
 import { api, ApiError } from "@/lib/api";
 import { useAuthStore } from "@/stores/authStore";
@@ -10,6 +10,22 @@ import { PageLoading } from "./PageLoading";
 
 /** Where to land after a GitHub sign-in (read by the home route). */
 export const RETURN_TO_KEY = "typst-editor:return-to";
+
+interface MessageProps {
+  tone: "danger" | "info";
+  message: string;
+  /** The way on. */
+  children: ReactNode;
+}
+
+function ShareMessage({ tone, message, children }: MessageProps) {
+  return (
+    <main className="flex h-screen flex-col items-center justify-center gap-4 bg-ground px-4 text-ink">
+      <Notice tone={tone}>{message}</Notice>
+      {children}
+    </main>
+  );
+}
 
 /**
  * `/s/<token>`: a share link. A signed-in (non-guest) user joins as a
@@ -36,7 +52,6 @@ export function SharePage() {
     if (signedIn) {
       // The invitation's return path has done its job.
       sessionStorage.removeItem(RETURN_TO_KEY);
-      // Logged-in user — join as collaborator
       api.shares.join(token).then((result) => {
         if (!cancelled) navigate(`/p/${result.projectId}`, { replace: true });
       }).catch((e) => {
@@ -48,14 +63,10 @@ export function SharePage() {
         );
       });
     } else {
-      // Anonymous user (or guest) — resolve token for read-only access
-      api.shares.resolve(token).then(async (result) => {
+      api.shares.resolve(token).then((result) => {
         if (cancelled) return;
-        if (result.joinRequired) {
-          setInviteOnly(true);
-          return;
-        }
-        if (!cancelled) setSharedProjectId(result.projectId);
+        if (result.joinRequired) setInviteOnly(true);
+        else setSharedProjectId(result.projectId);
       }).catch(() => {
         if (!cancelled) setShareError("This share link is invalid or has expired.");
       });
@@ -72,45 +83,34 @@ export function SharePage() {
 
   if (joinError) {
     return (
-      <main className="flex h-screen flex-col items-center justify-center gap-4 bg-ground px-4 text-ink">
-        <Notice tone="danger">{joinError}</Notice>
+      <ShareMessage tone="danger" message={joinError}>
         <ButtonLink to="/" replace size="lg">
           Go home
         </ButtonLink>
-      </main>
+      </ShareMessage>
     );
   }
 
-  // Invalid share link error
   if (shareError) {
     return (
-      <main className="flex h-screen flex-col items-center justify-center gap-4 bg-ground px-4 text-ink">
-        <Notice tone="danger">{shareError}</Notice>
+      <ShareMessage tone="danger" message={shareError}>
         <ButtonLink to="/login" replace size="lg">
           Go to login
         </ButtonLink>
-      </main>
+      </ShareMessage>
     );
   }
 
   if (inviteOnly && token) {
     return (
-      <main className="flex h-screen flex-col items-center justify-center gap-4 bg-ground px-4 text-ink">
-        <Notice tone="info">
-          This link is an invitation. Sign in to join the project.
-        </Notice>
-        <ButtonLink
-          to="/login"
-          state={{ from: `/s/${token}` }}
-          size="lg"
-        >
+      <ShareMessage tone="info" message="This link is an invitation. Sign in to join the project.">
+        <ButtonLink to="/login" state={{ from: `/s/${token}` }} size="lg">
           Sign in
         </ButtonLink>
-      </main>
+      </ShareMessage>
     );
   }
 
-  // Anonymous shared project view
   if (token && sharedProjectId) {
     return (
       <EditorLayout

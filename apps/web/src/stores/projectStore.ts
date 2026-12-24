@@ -28,7 +28,6 @@ interface ProjectState {
   loadingProject: boolean;
   /** Why the last loadProject failed (an ApiError for HTTP errors), else null. */
   loadError: unknown;
-  savingFile: boolean;
 
   // Share token for anonymous access
   shareToken: string | null;
@@ -60,6 +59,17 @@ interface ProjectState {
   updateMainFile: (mainFile: string) => Promise<void>;
 }
 
+/** Reads a project as this visitor may: as a template, through a share link, or as its member. */
+function fetchProject(
+  id: string,
+  shareToken: string | null,
+  templateSlug: string | null,
+): Promise<ProjectWithFiles & { permission?: string }> {
+  if (templateSlug) return api.templates.project(templateSlug);
+  if (shareToken) return api.shared.project(shareToken);
+  return api.projects.get(id);
+}
+
 export const useProjectStore = create<ProjectState>((set, get) => ({
   ownedProjects: [],
   collabProjects: [],
@@ -72,7 +82,6 @@ export const useProjectStore = create<ProjectState>((set, get) => ({
   activeFileContent: null,
   loadingProject: false,
   loadError: null,
-  savingFile: false,
   shareToken: null,
   templateSlug: null,
   readOnly: false,
@@ -92,18 +101,18 @@ export const useProjectStore = create<ProjectState>((set, get) => ({
     }
   },
 
-  createProject: async (name: string) => {
+  createProject: async (name) => {
     const project = await api.projects.create(name);
     await get().loadProjects();
     return project;
   },
 
-  deleteProject: async (id: string) => {
+  deleteProject: async (id) => {
     await api.projects.delete(id);
     await get().loadProjects();
   },
 
-  loadProject: async (id: string, shareToken?: string, templateSlug?: string) => {
+  loadProject: async (id, shareToken, templateSlug) => {
     set({
       loadingProject: true,
       loadError: null,
@@ -118,28 +127,16 @@ export const useProjectStore = create<ProjectState>((set, get) => ({
       readOnly: !!shareToken || !!templateSlug,
     });
     try {
-      let project: ProjectWithFiles;
-      let readOnly = false;
       const load = perf?.begin("tp:project-load");
-      if (templateSlug) {
-        project = await api.templates.project(templateSlug);
-        readOnly = true;
-      } else if (shareToken) {
-        const shared = await api.shared.project(shareToken);
-        project = shared;
-        readOnly = shared.permission !== "write";
-      } else {
-        project = await api.projects.get(id);
-      }
+      const project = await fetchProject(id, shareToken ?? null, templateSlug ?? null);
       load?.end();
       set({
         currentProject: project,
         loadedKey: `${id}|${shareToken ?? ""}|${templateSlug ?? ""}`,
         loadingProject: false,
-        readOnly,
+        readOnly: !!templateSlug || (!!shareToken && project.permission !== "write"),
       });
 
-      // Auto-open the main file
       if (project.mainFile) {
         await get().openFile(project.mainFile);
       }
@@ -148,29 +145,29 @@ export const useProjectStore = create<ProjectState>((set, get) => ({
     }
   },
 
-  fetchFileText: async (path: string) => {
+  fetchFileText: async (path) => {
     const { currentProject, shareToken, templateSlug } = get();
     if (!currentProject) throw new Error("no project");
-    let data: { content: string };
     const fetchFile = perf?.begin("tp:open-file");
-    if (templateSlug) {
-      data = await api.templates.fileGet(templateSlug, path);
-    } else if (shareToken) {
-      data = await api.shared.fileGet(shareToken, path);
-    } else {
-      data = await api.files.get(currentProject.id, path);
-    }
-    fetchFile?.end({ path, bytes: data.content.length });
-    return normalizeLineEndings(data.content);
+    const { content } = await (templateSlug
+      ? api.templates.fileGet(templateSlug, path)
+      : shareToken
+        ? api.shared.fileGet(shareToken, path)
+        : api.files.get(currentProject.id, path));
+    fetchFile?.end({ path, bytes: content.length });
+    return normalizeLineEndings(content);
   },
 
-  openFileInstant: (path: string, content: string) => {
+  openFileInstant: (path, content) => {
     if (!get().currentProject) return;
-    set({ openSeq: get().openSeq + 1 });
-    set({ activeFilePath: path, activeFileContent: normalizeLineEndings(content) });
+    set({
+      openSeq: get().openSeq + 1,
+      activeFilePath: path,
+      activeFileContent: normalizeLineEndings(content),
+    });
   },
 
-  openFile: async (path: string) => {
+  openFile: async (path) => {
     if (!get().currentProject) return;
     const seq = get().openSeq + 1;
     set({ openSeq: seq });
@@ -180,29 +177,19 @@ export const useProjectStore = create<ProjectState>((set, get) => ({
       return;
     }
 
-    try {
-      const content = await get().fetchFileText(path);
-      if (get().openSeq !== seq) return;
-      set({ activeFilePath: path, activeFileContent: content });
-    } catch {
-      if (get().openSeq !== seq) return;
-      set({ activeFilePath: path, activeFileContent: "" });
-    }
+    const content = await get().fetchFileText(path).catch(() => "");
+    if (get().openSeq !== seq) return;
+    set({ activeFilePath: path, activeFileContent: content });
   },
 
-  saveFile: async (path: string, content: string, baseHash?: string) => {
+  saveFile: async (path, content, baseHash) => {
     const { currentProject, readOnly } = get();
     if (!currentProject || readOnly) return;
 
-    set({ savingFile: true });
-    try {
-      await api.files.put(currentProject.id, path, content, baseHash);
-    } finally {
-      set({ savingFile: false });
-    }
+    await api.files.put(currentProject.id, path, content, baseHash);
   },
 
-  createFile: async (path: string, content?: string, isDirectory?: boolean) => {
+  createFile: async (path, content, isDirectory) => {
     const { currentProject, refreshFiles, readOnly } = get();
     if (!currentProject || readOnly) return;
 
@@ -215,20 +202,15 @@ export const useProjectStore = create<ProjectState>((set, get) => ({
     if (!currentProject) return;
     const id = currentProject.id;
 
-    let project: ProjectWithFiles;
-    if (templateSlug) project = await api.templates.project(templateSlug);
-    else if (shareToken) project = await api.shared.project(shareToken);
-    else project = await api.projects.get(id);
+    const project = await fetchProject(id, shareToken, templateSlug);
 
     // Ignore the answer if another project was opened meanwhile.
     const now = get().currentProject;
     if (!now || now.id !== id) return;
-    set({
-      currentProject: { ...now, files: project.files, mainFile: project.mainFile },
-    });
+    set({ currentProject: { ...now, files: project.files, mainFile: project.mainFile } });
   },
 
-  uploadFiles: async (dir: string, files: File[]) => {
+  uploadFiles: async (dir, files) => {
     const { currentProject, readOnly, refreshFiles } = get();
     if (!currentProject || readOnly) return;
     const id = currentProject.id;
@@ -239,12 +221,9 @@ export const useProjectStore = create<ProjectState>((set, get) => ({
         try {
           await api.files.upload(id, path, file);
         } catch (err) {
-          if (err instanceof ApiError && err.status === 409) {
-            if (window.confirm(`Replace ${path}?`)) {
-              await api.files.upload(id, path, file, { overwrite: true });
-            }
-          } else {
-            throw err;
+          if (!(err instanceof ApiError && err.status === 409)) throw err;
+          if (window.confirm(`Replace ${path}?`)) {
+            await api.files.upload(id, path, file, { overwrite: true });
           }
         }
       }
@@ -253,7 +232,7 @@ export const useProjectStore = create<ProjectState>((set, get) => ({
     }
   },
 
-  moveFile: async (from: string, to: string) => {
+  moveFile: async (from, to) => {
     const { currentProject, readOnly } = get();
     if (!currentProject || readOnly) return;
     const id = currentProject.id;
@@ -268,7 +247,7 @@ export const useProjectStore = create<ProjectState>((set, get) => ({
     }
   },
 
-  duplicateFile: async (from: string) => {
+  duplicateFile: async (from) => {
     const { currentProject, readOnly, refreshFiles } = get();
     if (!currentProject || readOnly) return;
 
@@ -276,7 +255,7 @@ export const useProjectStore = create<ProjectState>((set, get) => ({
     await refreshFiles();
   },
 
-  deleteFile: async (path: string) => {
+  deleteFile: async (path) => {
     const { currentProject, readOnly, activeFilePath } = get();
     if (!currentProject || readOnly) return;
 
@@ -291,17 +270,13 @@ export const useProjectStore = create<ProjectState>((set, get) => ({
     });
   },
 
-  setActiveFileContent: (content: string) => {
-    set({ activeFileContent: content });
-  },
+  setActiveFileContent: (content) => set({ activeFileContent: content }),
 
-  updateMainFile: async (mainFile: string) => {
+  updateMainFile: async (mainFile) => {
     const { currentProject, readOnly } = get();
     if (!currentProject || readOnly) return;
 
     await api.projects.update(currentProject.id, { mainFile });
-    set({
-      currentProject: { ...currentProject, mainFile },
-    });
+    set({ currentProject: { ...currentProject, mainFile } });
   },
 }));

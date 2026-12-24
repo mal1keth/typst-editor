@@ -1,12 +1,8 @@
-//! The actor side of the killable apply: a lockstep mirror in an apply process (plan §2.5).
-//! Implemented by WS-11.
-//!
-//! No source (plan §8.2 R1-R3): Phase C's worker_threads mirror, its integrate guard and its
-//! main-thread re-apply are replaced by D-048's lockstep process mirror. The actor's main
-//! document and the mirror are built from the same bytes `B = encode_state_as_update_v1(main)`
-//! (`ensure_loaded`), and every accepted update goes to the mirror first (`prove`), then to main.
-//! A frame the mirror did not apply in time is applied nowhere, so a kill needs no forced reset
-//! (R2) and no journal: the mirror is reloaded lazily from main on the next frame.
+//! The actor side of the killable apply (D-048): a lockstep mirror in an apply process. The actor's
+//! main document and the mirror are built from the same bytes `encode_state_as_update_v1(main)`
+//! (`ensure_loaded`), and every accepted update goes to the mirror first (`prove_timed`), then to
+//! main. A frame the mirror did not apply in time is applied nowhere, so a kill needs no forced
+//! reset and no journal: the mirror is reloaded lazily from main on the next frame.
 //!
 //! The actor runs on its own thread, outside the runtime: every pool call is a
 //! `Handle::block_on` on the server's runtime.
@@ -24,7 +20,7 @@ pub enum Proof {
     Applied,
     /// The update failed to apply: 1008 MALFORMED, reload the mirror.
     Error,
-    /// The apply ran past its deadline and the process was killed (§3.5).
+    /// The apply ran past its deadline and the process was killed.
     Killed,
     /// The job did not start in time: 1013 "Server busy; reconnect".
     Busy,
@@ -44,7 +40,7 @@ pub struct Mirror {
     /// The last struct count a LOADED or APPLIED report gave: the placement hint of a reload,
     /// so a document that lived in LARGE is reloaded there.
     structs: u64,
-    /// When the mirror last loaded or applied (for idle drops under memory pressure, §3.4).
+    /// When the mirror last loaded or applied (for idle drops under memory pressure).
     used: Option<Instant>,
 }
 
@@ -56,7 +52,7 @@ impl Mirror {
     /// Load the mirror if it is missing. `Some(bytes)`: rebuild main from those bytes.
     ///
     /// `None` when there is no pool, when the mirror is already loaded, or when the load failed
-    /// (the next `prove` is then `Missing`, and a second `Missing` counts as Busy, C6).
+    /// (the next `prove` is then `Missing`, and a second `Missing` counts as Busy).
     pub fn ensure_loaded(&mut self, encode: &dyn Fn() -> Vec<u8>) -> Option<Vec<u8>> {
         let pool = self.pool.as_ref()?;
         if self.loaded {
@@ -73,12 +69,10 @@ impl Mirror {
             }
             LoadOutcome::Failed(why) => {
                 tracing::warn!("Yjs: the mirror of document {} did not load: {why}", self.doc_id);
-                self.forget();
                 None
             }
             LoadOutcome::Killed { ms } => {
                 tracing::warn!("Yjs: the mirror of document {} was killed loading after {ms:.0} ms", self.doc_id);
-                self.forget();
                 None
             }
         }
@@ -111,6 +105,9 @@ impl Mirror {
     }
 
     fn settle(&mut self, pool: ApplyPool, outcome: ApplyOutcome) -> Proof {
+        // Only an applied update leaves a mirror: a job that did not start in time killed its process
+        // (D-062.1) as an overrun does, and shutdown ends every mirror.
+        self.forget();
         match outcome {
             ApplyOutcome::Applied { structs, .. } => {
                 self.loaded = true;
@@ -122,23 +119,11 @@ impl Mirror {
                 // The worker may hold part of the update: drop that mirror; the next prove is
                 // `Missing` and the actor reloads it from main.
                 self.handle.block_on(pool.drop_doc(self.doc_id));
-                self.forget();
                 Proof::Error
             }
-            ApplyOutcome::Missing { charge_to } => {
-                self.forget();
-                Proof::Missing { charge_to }
-            }
-            ApplyOutcome::Killed { .. } => {
-                self.forget();
-                Proof::Killed
-            }
-            ApplyOutcome::Busy { .. } => {
-                // A job that did not start in time killed its process (D-062.1), and shutdown
-                // ends every mirror: either way none is left.
-                self.forget();
-                Proof::Busy
-            }
+            ApplyOutcome::Missing { charge_to } => Proof::Missing { charge_to },
+            ApplyOutcome::Killed { .. } => Proof::Killed,
+            ApplyOutcome::Busy { .. } => Proof::Busy,
         }
     }
 
@@ -152,7 +137,7 @@ impl Mirror {
     }
 
     /// When the loaded mirror last loaded or applied; None with no mirror (or no pool). The
-    /// memory-pressure policy drops mirrors idle for `idle_drop_pressure` (§3.4).
+    /// memory-pressure policy drops mirrors idle for `idle_drop_pressure`.
     pub fn last_used(&self) -> Option<Instant> {
         if self.loaded { self.used } else { None }
     }
@@ -164,8 +149,8 @@ impl Mirror {
 }
 
 #[cfg(test)]
-// SWARM-PATCH(RF2-03): pub(crate) so the real-pool tests of doc and route share `serial()` (else a
-// worker of theirs fails this module's no-worker-left assertions).
+// pub(crate) so the real-pool tests of doc and route share `serial()` (else a worker of theirs fails
+// this module's no-worker-left assertions).
 pub(crate) mod tests {
     //! With the real pool: the binary next to this test executable (`cargo build` makes it;
     //! `CARGO_BIN_EXE_*` exists only for integration tests). Tests run one at a time and end

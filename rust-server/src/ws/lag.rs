@@ -7,39 +7,29 @@ use std::time::{Duration, Instant};
 
 use super::budget::Budgets;
 
-/// Lateness samples (ms) within a sliding window.
-#[derive(Debug)]
-pub struct LagWindow {
-    window: Duration,
+/// How long a sample counts.
+const WINDOW: Duration = Duration::from_secs(1);
+
+/// Lateness samples (ms) within `WINDOW`.
+struct LagWindow {
     samples: VecDeque<(Instant, f64)>,
 }
 
-impl Default for LagWindow {
-    fn default() -> LagWindow {
-        LagWindow::new()
-    }
-}
-
 impl LagWindow {
-    /// A 1 s window.
-    pub fn new() -> LagWindow {
-        LagWindow { window: Duration::from_secs(1), samples: VecDeque::new() }
+    fn new() -> LagWindow {
+        LagWindow { samples: VecDeque::new() }
     }
 
     /// Add a sample taken at `at`; samples older than the window are dropped.
-    pub fn push(&mut self, at: Instant, ms: f64) {
+    fn push(&mut self, at: Instant, ms: f64) {
         self.samples.push_back((at, ms));
-        while let Some(&(t, _)) = self.samples.front() {
-            if at.saturating_duration_since(t) > self.window {
-                self.samples.pop_front();
-            } else {
-                break;
-            }
+        while self.samples.front().is_some_and(|&(t, _)| at.saturating_duration_since(t) > WINDOW) {
+            self.samples.pop_front();
         }
     }
 
     /// The median of the samples held; 0 when empty.
-    pub fn median_ms(&self) -> f64 {
+    fn median_ms(&self) -> f64 {
         if self.samples.is_empty() {
             return 0.0;
         }

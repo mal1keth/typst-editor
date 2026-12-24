@@ -5,6 +5,7 @@ import {
 } from "@myriaddreamin/typst.ts";
 import type { PageInfo } from "@myriaddreamin/typst.ts/dist/esm/internal.types.mjs";
 import type { FileEntry } from "@/lib/api";
+import { downloadBlob } from "@/lib/download";
 import { perf } from "@/lib/perf";
 import { rendererWasmUrl } from "@/lib/typst-wasm";
 import { compileDelay, trapAction } from "@/lib/compile-schedule";
@@ -550,11 +551,5 @@ export async function exportPdf(
     throw new Error(messages.join("\n") || "Compilation failed with errors");
   }
 
-  const blob = new Blob([result.result], { type: "application/pdf" });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement("a");
-  a.href = url;
-  a.download = filename.replace(/\.typ$/, ".pdf");
-  a.click();
-  URL.revokeObjectURL(url);
+  downloadBlob(new Blob([result.result], { type: "application/pdf" }), filename.replace(/\.typ$/, ".pdf"));
 }
