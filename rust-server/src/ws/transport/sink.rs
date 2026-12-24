@@ -1,11 +1,11 @@
-//! `WsSocket` as the `Sink` of `Outbound`s (axum `Message`s, and D-121.4's sync) that `run_socket`'s writer feeds. Plain
-//! conversions, as axum's own `WebSocket` makes them (axum 0.8.9 extract/ws.rs
-//! `into_tungstenite`, MIT), plus D-102's write side:
+//! `WsSocket` as the `Sink` of `Outbound`s that `run_socket`'s writer feeds. Plain conversions, as
+//! axum's own `WebSocket` makes them (axum 0.8.9 extract/ws.rs `into_tungstenite`, MIT), plus
+//! D-102's write side:
 //! - a text over `FRAGMENT_BYTES` goes out as one Text frame and Continue frames, split on
 //!   UTF-8 char boundaries, each payload a `Bytes` slice of the shared message (never a copy);
 //!   one frame is handed to tungstenite at a time, so a socket holds at most one fragment
 //!   beyond the shared message;
-//! - D-121.4 (H4): the connect sync (`Outbound::Sync`) is one Text message of three parts: the
+//! - D-121.4: the connect sync (`Outbound::Sync`) is one Text message of three parts: the
 //!   socket's head, the document's shared data and a static tail. Its frames never span two
 //!   parts, so every frame of the shared data is a zero-copy slice of the document's `Arc<str>`;
 //! - the write-stall rule: while output is pending, at least `STALL_MIN_BYTES` must be written
@@ -17,7 +17,7 @@ use std::future::Future;
 use std::io;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::task::{Context, Poll};
+use std::task::{ready, Context, Poll};
 use std::time::Duration;
 
 use axum::extract::ws::{Message, Utf8Bytes};
@@ -28,7 +28,8 @@ use tokio::time::{Instant, Sleep};
 use tokio_tungstenite::tungstenite::protocol::frame::coding::{CloseCode, Data, OpCode};
 use tokio_tungstenite::tungstenite::protocol::frame::Frame;
 use tokio_tungstenite::tungstenite::protocol::CloseFrame;
-use tokio_tungstenite::tungstenite::{Message as TsMessage, Utf8Bytes as TsUtf8Bytes};
+use tokio_tungstenite::tungstenite::{Error as TsError, Message as TsMessage, Utf8Bytes as TsUtf8Bytes};
+use tokio_tungstenite::WebSocketStream;
 
 use super::stream::WsSocket;
 
@@ -131,7 +132,7 @@ impl Iterator for Fragments {
     }
 }
 
-/// D-121.4 (H4): S1's connect sync as one text of three parts: the socket's head, the
+/// D-121.4: protocol v2's connect sync as one text of three parts: the socket's head, the
 /// document's shared data (never copied) and a static tail.
 #[derive(Debug, Clone)]
 pub(crate) struct SyncText {
@@ -296,6 +297,8 @@ fn into_tungstenite(m: Message) -> TsMessage {
     }
 }
 
+type PollInner<T> = fn(Pin<&mut WebSocketStream<T>>, &mut Context<'_>) -> Poll<Result<(), TsError>>;
+
 impl<T: AsyncRead + AsyncWrite + Unpin> WsSocket<T> {
     /// The write stalled: fail the sink, release the message, and wake the reader so the
     /// stream fails too (the connection is dropped, no close frame).
@@ -307,9 +310,8 @@ impl<T: AsyncRead + AsyncWrite + Unpin> WsSocket<T> {
         stalled()
     }
 
-    /// Nothing is pending any more: the window restarts with the next pending write.
-    fn drained(&mut self) {
-        self.out.stall = None;
+    fn start(&mut self, m: TsMessage) -> Result<(), axum::Error> {
+        Pin::new(&mut self.inner).start_send(m).map_err(axum::Error::new)
     }
 
     /// A write is pending: `Ready(Err)` once less than `min_bytes` was written in a window.
@@ -337,14 +339,27 @@ impl<T: AsyncRead + AsyncWrite + Unpin> WsSocket<T> {
         loop {
             match Pin::new(&mut self.inner).poll_ready(cx) {
                 Poll::Pending => return self.pending(cx),
-                Poll::Ready(Err(e)) => return Poll::Ready(Err(axum::Error::new(e))),
-                Poll::Ready(Ok(())) => {}
+                Poll::Ready(r) => r.map_err(axum::Error::new)?,
             }
             let Some(frame) = self.out.frames.as_mut().and_then(Iterator::next) else {
                 self.out.frames = None;
                 return Poll::Ready(Ok(()));
             };
-            Pin::new(&mut self.inner).start_send(TsMessage::Frame(frame)).map_err(axum::Error::new)?;
+            self.start(TsMessage::Frame(frame))?;
+        }
+    }
+
+    /// The rest of a fragmented text, then `rest` of the inner socket (its flush or close). Once
+    /// nothing is pending the stall window ends.
+    fn poll_through(&mut self, cx: &mut Context<'_>, rest: PollInner<T>) -> Poll<Result<(), axum::Error>> {
+        ready!(self.poll_fragments(cx))?;
+        match rest(Pin::new(&mut self.inner), cx) {
+            Poll::Pending => self.pending(cx),
+            Poll::Ready(r) => {
+                r.map_err(axum::Error::new)?;
+                self.out.stall = None;
+                Poll::Ready(Ok(()))
+            }
         }
     }
 }
@@ -354,11 +369,9 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Sink<Outbound> for WsSocket<T> {
 
     fn poll_ready(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
         let this = self.get_mut();
-        let r = this.poll_fragments(cx);
-        if let Poll::Ready(Ok(())) = r {
-            this.drained();
-        }
-        r
+        ready!(this.poll_fragments(cx))?;
+        this.out.stall = None;
+        Poll::Ready(Ok(()))
     }
 
     fn start_send(self: Pin<&mut Self>, item: Outbound) -> Result<(), Self::Error> {
@@ -366,65 +379,27 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Sink<Outbound> for WsSocket<T> {
         if this.out.failed {
             return Err(stalled());
         }
+        let max = this.out.fragment_bytes;
         let mut frames = match item {
-            Outbound::Msg(Message::Text(t)) if t.len() > this.out.fragment_bytes => {
-                Fragments::new(Bytes::from(t), this.out.fragment_bytes)
-            }
-            Outbound::Msg(Message::Binary(b)) if b.len() > this.out.fragment_bytes => {
-                Fragments::binary(vec![b], this.out.fragment_bytes)
-            }
-            Outbound::SyncBin(s) if s.len() > this.out.fragment_bytes => s.fragments(this.out.fragment_bytes),
-            Outbound::SyncBin(s) => {
-                return Pin::new(&mut this.inner).start_send(TsMessage::Binary(s.joined())).map_err(axum::Error::new);
-            }
-            Outbound::Sync(s) if s.len() > this.out.fragment_bytes => s.fragments(this.out.fragment_bytes),
-            Outbound::Sync(s) => {
-                let m = TsMessage::Text(TsUtf8Bytes::from(s.joined()));
-                return Pin::new(&mut this.inner).start_send(m).map_err(axum::Error::new);
-            }
-            Outbound::Msg(m) => {
-                return Pin::new(&mut this.inner).start_send(into_tungstenite(m)).map_err(axum::Error::new);
-            }
+            Outbound::Msg(Message::Text(t)) if t.len() > max => Fragments::new(Bytes::from(t), max),
+            Outbound::Msg(Message::Binary(b)) if b.len() > max => Fragments::binary(vec![b], max),
+            Outbound::Sync(s) if s.len() > max => s.fragments(max),
+            Outbound::SyncBin(s) if s.len() > max => s.fragments(max),
+            Outbound::Sync(s) => return this.start(TsMessage::Text(s.joined().into())),
+            Outbound::SyncBin(s) => return this.start(TsMessage::Binary(s.joined())),
+            Outbound::Msg(m) => return this.start(into_tungstenite(m)),
         };
-        let first = frames.next().map(TsMessage::Frame);
+        let first = frames.next();
         this.out.frames = Some(frames);
-        let item = match first {
-            Some(f) => f,
-            None => return Ok(()),
-        };
-        Pin::new(&mut this.inner).start_send(item).map_err(axum::Error::new)
+        first.map_or(Ok(()), |f| this.start(TsMessage::Frame(f)))
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-        let this = self.get_mut();
-        match this.poll_fragments(cx) {
-            Poll::Ready(Ok(())) => {}
-            other => return other,
-        }
-        match Pin::new(&mut this.inner).poll_flush(cx) {
-            Poll::Pending => this.pending(cx),
-            Poll::Ready(Err(e)) => Poll::Ready(Err(axum::Error::new(e))),
-            Poll::Ready(Ok(())) => {
-                this.drained();
-                Poll::Ready(Ok(()))
-            }
-        }
+        self.get_mut().poll_through(cx, |inner, cx| inner.poll_flush(cx))
     }
 
     fn poll_close(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-        let this = self.get_mut();
-        match this.poll_fragments(cx) {
-            Poll::Ready(Ok(())) => {}
-            other => return other,
-        }
-        match Pin::new(&mut this.inner).poll_close(cx) {
-            Poll::Pending => this.pending(cx),
-            Poll::Ready(Err(e)) => Poll::Ready(Err(axum::Error::new(e))),
-            Poll::Ready(Ok(())) => {
-                this.drained();
-                Poll::Ready(Ok(()))
-            }
-        }
+        self.get_mut().poll_through(cx, |inner, cx| inner.poll_close(cx))
     }
 }
 
@@ -438,7 +413,6 @@ mod tests {
     use futures_util::{SinkExt, StreamExt};
     use tokio::io::{AsyncReadExt, DuplexStream};
     use tokio_tungstenite::tungstenite::protocol::Role;
-    use tokio_tungstenite::WebSocketStream;
 
     /// ASCII with 2-, 3- and 4-byte chars sprinkled so that plain 32 KiB cuts land inside chars.
     fn mixed(len: usize) -> String {

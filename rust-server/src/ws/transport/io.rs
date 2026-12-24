@@ -1,14 +1,12 @@
 //! `CountingIo`: the upgraded connection under tungstenite, counting the bytes it reads and
 //! writes (D-101 partial bytes, D-102 write-stall rule). Each read first asks the socket's
-//! `ReadGate` (partial.rs: D-101's budgets and stall rule), which may pause or drop it; a
-//! delivered data message tells the gate at once (`mark_delivered`), so its draws are released.
-//! A control frame only takes its own bytes off the partial count (`skip_control`, D-121.1).
+//! `ReadGate` (partial.rs), which may pause or drop it.
 
 use std::io;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
-use std::task::{Context, Poll, Waker};
+use std::task::{ready, Context, Poll};
 
 use futures_util::task::AtomicWaker;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -28,20 +26,8 @@ pub(crate) struct IoCounters {
     delivered: AtomicU64,
     /// The task last polling a read (woken by `wake_read`).
     read_waker: AtomicWaker,
-    /// The task last polling a write (woken by `wake_write`).
-    write_waker: AtomicWaker,
     /// The gate this connection reads through, told of each delivered message (D-101).
     gate: OnceLock<Arc<dyn ReadGate>>,
-}
-
-impl std::fmt::Debug for IoCounters {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("IoCounters")
-            .field("read", &self.read())
-            .field("written", &self.written())
-            .field("partial", &self.partial())
-            .finish_non_exhaustive()
-    }
 }
 
 impl IoCounters {
@@ -55,7 +41,6 @@ impl IoCounters {
     }
 
     /// Bytes written to the peer so far.
-    #[allow(dead_code)] // R4-T1a: a hook for T2/T3 (D-101, D-102); counted, not enforced yet.
     pub(crate) fn written(&self) -> u64 {
         self.written.load(Ordering::SeqCst)
     }
@@ -95,24 +80,9 @@ impl IoCounters {
         let _ = self.gate.set(gate);
     }
 
-    /// Wakes the task paused in a read (a budget that paused it has room again).
-    #[allow(dead_code)] // A hook for budgets that keep the counters (partial.rs keeps wakers).
+    /// Wakes the task paused in a read.
     pub(crate) fn wake_read(&self) {
         self.read_waker.wake();
-    }
-
-    /// Wakes the task paused in a write.
-    #[allow(dead_code)] // R4-T1a: a hook for T2/T3 (D-101, D-102); counted, not enforced yet.
-    pub(crate) fn wake_write(&self) {
-        self.write_waker.wake();
-    }
-
-    fn register_read(&self, w: &Waker) {
-        self.read_waker.register(w);
-    }
-
-    fn register_write(&self, w: &Waker) {
-        self.write_waker.register(w);
     }
 
     pub(super) fn add_read(&self, n: usize) {
@@ -141,12 +111,8 @@ impl<T> CountingIo<T> {
 impl<T: AsyncRead + Unpin> AsyncRead for CountingIo<T> {
     fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
         let this = &mut *self;
-        this.counters.register_read(cx.waker());
-        match this.gate.poll_read(cx, &this.counters) {
-            Poll::Pending => return Poll::Pending,
-            Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-            Poll::Ready(Ok(())) => {}
-        }
+        this.counters.read_waker.register(cx.waker());
+        ready!(this.gate.poll_read(cx, &this.counters))?;
         let before = buf.filled().len();
         let r = Pin::new(&mut this.inner).poll_read(cx, buf);
         if let Poll::Ready(Ok(())) = r {
@@ -159,7 +125,6 @@ impl<T: AsyncRead + Unpin> AsyncRead for CountingIo<T> {
 impl<T: AsyncWrite + Unpin> AsyncWrite for CountingIo<T> {
     fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
         let this = &mut *self;
-        this.counters.register_write(cx.waker());
         let r = Pin::new(&mut this.inner).poll_write(cx, buf);
         if let Poll::Ready(Ok(n)) = r {
             this.counters.add_written(n);
@@ -173,7 +138,6 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for CountingIo<T> {
         bufs: &[io::IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
         let this = &mut *self;
-        this.counters.register_write(cx.waker());
         let r = Pin::new(&mut this.inner).poll_write_vectored(cx, bufs);
         if let Poll::Ready(Ok(n)) = r {
             this.counters.add_written(n);

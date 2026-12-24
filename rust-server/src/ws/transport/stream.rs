@@ -7,7 +7,7 @@
 
 use std::pin::Pin;
 use std::sync::Arc;
-use std::task::{Context, Poll};
+use std::task::{ready, Context, Poll};
 
 use axum::extract::ws::{CloseFrame, Message, Utf8Bytes};
 use bytes::Bytes;
@@ -21,8 +21,8 @@ use super::io::IoCounters;
 /// One upgraded socket and its byte counters.
 pub(crate) struct WsSocket<T> {
     pub(super) inner: WebSocketStream<T>,
-    // SWARM-PATCH(R4-T3): sink.rs (D-102) reads the counters and keeps its write state here.
     pub(super) counters: Arc<IoCounters>,
+    /// sink.rs's write state (D-102).
     pub(super) out: super::sink::Outgoing,
 }
 
@@ -76,16 +76,15 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Stream for WsSocket<T> {
     type Item = Result<Message, axum::Error>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        // SWARM-PATCH(R4-T3): a stalled write (D-102) drops the connection: the reader ends too.
+        // A stalled write (D-102) drops the connection: the reader ends too.
         if self.out.failed() {
             return Poll::Ready(Some(Err(super::sink::stalled())));
         }
         loop {
-            match Pin::new(&mut self.inner).poll_next(cx) {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(None) => return Poll::Ready(None),
-                Poll::Ready(Some(Err(e))) => return Poll::Ready(Some(Err(axum::Error::new(e)))),
-                Poll::Ready(Some(Ok(m))) => {
+            match ready!(Pin::new(&mut self.inner).poll_next(cx)) {
+                None => return Poll::Ready(None),
+                Some(Err(e)) => return Poll::Ready(Some(Err(axum::Error::new(e)))),
+                Some(Ok(m)) => {
                     match control_frame_bytes(&m) {
                         None => self.counters.mark_delivered(),
                         Some(n) => self.counters.skip_control(n),
