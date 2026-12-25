@@ -245,7 +245,7 @@ it("typing in a large document stays fast with every cursor in it, and so does p
   console.info(`per keystroke ${alone.toFixed(2)} ms alone, ${together.toFixed(2)} ms with ${MAX_PEERS}; per move ${perMove.toFixed(2)} ms`);
   expect(together).toBeLessThan(alone * 2 + 5);
   expect(perMove).toBeLessThan(10);
-});
+}, 20_000); // It takes 2.5 to 4.4 s in CI; the default limit is 5 s.
 
 it("the colours carry white text, and show on every light and dark surface", () => {
   const luminance = (hex: string) =>
