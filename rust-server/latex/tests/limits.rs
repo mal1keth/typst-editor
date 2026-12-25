@@ -75,6 +75,27 @@ fn deep_tables() {
 }
 
 #[test]
+fn deep_math() {
+    for (open, close) in [
+        ("{", "}"),
+        ("^{", "}"),
+        ("\\frac{1}{", "}"),
+        ("\\sqrt{", "}"),
+        ("\\left(", "\\right)"),
+        ("\\text{$", "$}"),
+        ("\\begin{matrix}", "\\end{matrix}"),
+        ("\\mathbf{", "}"),
+        ("\\hat ", ""),
+    ] {
+        deep(&format!("${open}"), &format!("{close}$"));
+        for n in [100, DEEP] {
+            let _ = run(&format!("${}x{}$", open.repeat(n), close.repeat(n)));
+            let _ = run(&format!("\\begin{{align}}{}x{}\\end{{align}}", open.repeat(n), close.repeat(n)));
+        }
+    }
+}
+
+#[test]
 fn deep_conditionals() {
     deep("\\iftrue ", "\\fi ");
     deep("\\iffalse ", "\\fi ");
@@ -97,6 +118,7 @@ fn macros_that_never_end() {
         "\\def\\a{x\\a}\\a",
         "\\def\\a#1{\\a{#1#1}}\\a{x}",
         "\\newcommand{\\a}{\\b}\\newcommand{\\b}{\\a}\\a",
+        "$\\def\\a{\\a+}\\a$",
         "\\newenvironment{e}{\\begin{e}}{\\end{e}}\\begin{e}\\end{e}",
     ] {
         assert!(matches!(run(body), Err(Error::Limit(_))), "{body}");
@@ -146,7 +168,7 @@ fn long_inputs_end() {
     }
 }
 
-/// The same for tables, lists and floats.
+/// The same for tables, lists, floats and formulas.
 #[test]
 fn long_parts_end() {
     let table = |spec: &str, row: &str, n| format!("\\begin{{tabular}}{{{spec}}}{}\\end{{tabular}}", row.repeat(n));
@@ -158,6 +180,8 @@ fn long_parts_end() {
         format!("\\begin{{figure}}{}\\end{{figure}}", "\\caption{a}".repeat(40_000)),
         format!("\\begin{{algorithmic}}{}\\end{{algorithmic}}", "\\Require a".repeat(40_000)),
         format!("\\begin{{enumerate}}[{}]\\item a\\end{{enumerate}}", "a".repeat(200_000)),
+        format!("${}$", "\\bf x".repeat(100_000)),
+        format!("$\\sum{}$", "\\nolimits\\limits".repeat(100_000)),
     ] {
         let t = Instant::now();
         let files = vec![(

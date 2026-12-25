@@ -45,6 +45,8 @@ fn macros() {
         ("\\newenvironment{e}[1]{\\textbf{#1} }{ end}\\begin{e}{T}x\\end{e}", "*T* x end"),
         ("\\newif\\ifdraft\\drafttrue\\ifdraft yes\\else no\\fi", "yes"),
         ("\\ifnum 3<5 yes\\else no\\fi \\iffalse a\\else b\\fi", "yesb"),
+        ("\\newcommand{\\R}{\\mathbb{R}}\\R{} is $\\R^n$", "$RR$ is $RR^n$"),
+        ("\\DeclarePairedDelimiter{\\n}{\\lVert}{\\rVert}$\\n{x} \\n*{x}$", "$norm(x) norm(x)$"),
     ]);
 }
 
@@ -105,6 +107,20 @@ fn subfiles() {
 }
 
 #[test]
+fn formulas() {
+    check(&[
+        ("$x_1^2 + \\frac{a}{b}$", "$x_1^2 + a/b$"),
+        ("$\\sum_{i=1}^n x_i \\le \\alpha$", "$sum_(i = 1)^n x_i <= alpha$"),
+        ("$f(x) = \\begin{cases} 1 & x>0 \\\\ 0 & \\text{else} \\end{cases}$", "$f(x) = cases(1 &x > 0, 0 &\"else\")$"),
+        ("$\\begin{pmatrix} a & b \\\\ c & d \\end{pmatrix}$", "$mat(a, b; c, d)$"),
+        ("\\[ a = b \\]", "$ a = b $"),
+        ("\\begin{align} a &= b \\\\ c &= d \\end{align}", "$\n  a &= b \\\n  c &= d\n$ <eq-1>"),
+        ("\\begin{equation}\\label{e} a \\end{equation} See (\\ref{e}).", "$ a $ <e>\nSee @e."),
+        ("$\\operatorname{rank} A$", "$op(\"rank\") A$"),
+    ]);
+}
+
+#[test]
 fn tables() {
     check(&[
         (
@@ -126,15 +142,16 @@ fn tables() {
 #[test]
 fn leftovers() {
     let c = run(
-        "a \\strange{b}\n\\begin{tikzpicture}\n\\draw (0,0);\n\\end{tikzpicture}\n\\includegraphics{no.png} \\ref{gone} \\input{lost}",
+        "a \\strange{b} $x \\odd y$\n\\begin{tikzpicture}\n\\draw (0,0);\n\\end{tikzpicture}\n\\includegraphics{no.png} \\ref{gone} \\input{lost}",
         &[("extra.tex", "\\documentclass{article}\\begin{document}more\\end{document}")],
     );
-    assert_eq!(text(&c), "a #unconverted(\"\\\\strange\")b\n\n#unconverted(```tex\n\\begin{tikzpicture}\n\\draw (0,0);\n\\end{tikzpicture}\n```)\n\n#unconverted(\"Image: no.png\") #unconverted(\"gone?\") #unconverted(\"\\\\input{lost}\")");
+    assert_eq!(text(&c), "a #unconverted(\"\\\\strange\")b $x #unconverted(\"\\\\odd\") y$\n\n#unconverted(```tex\n\\begin{tikzpicture}\n\\draw (0,0);\n\\end{tikzpicture}\n```)\n\n#unconverted(\"Image: no.png\") #unconverted(\"gone?\") #unconverted(\"\\\\input{lost}\")");
     let notes: Vec<String> = c.notes.iter().map(|n| format!("{} {:?} {}", n.kind, n.line, n.text)).collect();
     assert_eq!(
         notes,
         [
             "unconverted Some(3) The command `\\strange`",
+            "unconverted Some(3) The command `\\odd`",
             "unconverted Some(4) The environment `tikzpicture`",
             "image Some(7) The image `no.png` can't be shown: no picture of this name is in the upload",
             "input Some(7) `lost` is not among the uploaded files",

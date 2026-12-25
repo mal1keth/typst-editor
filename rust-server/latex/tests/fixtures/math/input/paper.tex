@@ -1,0 +1,57 @@
+\documentclass{amsart}
+\usepackage{amsmath,amssymb,bm,mathtools}
+\numberwithin{equation}{section}
+\newcommand{\R}{\mathbb{R}}
+\newcommand{\norm}[1]{\left\lVert #1 \right\rVert}
+\newcommand{\pd}[2]{\frac{\partial #1}{\partial #2}}
+\DeclareMathOperator{\tr}{tr}
+\DeclareMathOperator*{\argmin}{arg\,min}
+\begin{document}
+\title{Formulas}
+\author{C. Example}
+\address{Department of Tests, Nowhere}
+\email{c@example.org}
+\maketitle
+\section{Inline}
+Let $x_1,\dots,x_n\in\R^n$ with $\norm{x}\le 1$, $\alpha\to\infty$, $f\colon A\to B$,
+$a/b$, $x'' + y^{\ast}$, $\hat\theta$, $\overline{AB}$, $\sqrt[3]{x+1}$, $\bm{v}^{\top}$,
+$\mathcal{O}(n\log n)$, $\{a \mid b\}$, $P(A|B)$, $n!$, and $\tfrac12$.
+Here $abc$ is a product and $\mathrm{abc}$ a word. If $x>0$, $2x$ is $\text{more than $x$ itself}$.
+\section{Display}
+Unnumbered:
+\[
+  \int_0^\infty e^{-x^2}\,dx = \frac{\sqrt{\pi}}{2}, \qquad \sum_{i=1}^{n} i = \binom{n+1}{2}.
+\]
+\begin{equation}\label{eq:one}
+  \pd{u}{t} = \Delta u + \tr(A) \quad \text{in } \Omega .
+\end{equation}
+\begin{equation}
+  E = mc^2
+\end{equation}
+\begin{align}
+  a &= b + c \label{eq:two} \\
+    &= d \nonumber \\
+  e &= f \label{eq:three}
+\end{align}
+\begin{align*}
+  x &= \begin{cases} 1 & \text{if } y > 0,\\ 0 & \text{otherwise} \end{cases} \\
+  M &= \begin{pmatrix} 1 & 2 \\ 3 & 4 \end{pmatrix} + \left[ \begin{array}{c} a \\ b \end{array} \right]
+\end{align*}
+\begin{equation}
+\begin{split}
+  g(x) &= 1 + x \\
+       &\quad + x^2
+\end{split}
+\label{eq:split}
+\end{equation}
+\begin{equation}\tag{$\star$}\label{eq:star}
+  \hat w = \argmin_{w} \underbrace{\ell(w)}_{\text{loss}} + \lambda \left| w \right|_1
+\end{equation}
+\begin{multline}
+  a + b + c \\ + d + e
+\end{multline}
+By \eqref{eq:one}, (\ref{eq:two}), Eq.~\eqref{eq:three}, equation \ref{eq:split} and~\eqref{eq:star},
+\begin{gather*} a = 1 \\ b = 2 \end{gather*}
+which is all.
+$$ \lim_{n \to \infty} \Bigl( 1 + \frac{1}{n} \Bigr)^n = e $$
+\end{document}

@@ -1,0 +1,117 @@
+// Page set-up and helpers for the document in main.typ. Change the look of the paper here.
+
+// The number `n` of the section at `at`: 2.1, or A.1 in an appendix.
+#let section-number(at, n) = {
+  let above = query(selector(heading).before(at)).filter(h => h.numbering != none)
+  let style = if above.len() > 0 and above.last().numbering == "A.1" { "A.1" } else { "1.1" }
+  numbering(style, counter(heading).at(at).first(), n)
+}
+#let in-section(n) = section-number(here(), n)
+#let equation-number(n) = [(#section-number(here(), n))]
+
+#let paper(
+  title: none,
+  authors: (),
+  affiliations: (),
+  date: none,
+  abstract: none,
+  keywords: none,
+  paper: "us-letter",
+  columns: 1,
+  title-page: false,
+  size: 10pt,
+  body,
+) = {
+  set document(title: title)
+  set page(paper: paper, columns: columns, numbering: "1", margin: if columns == 1 { (x: 1.1in, y: 1in) } else { (x: 0.75in, y: 1in) })
+  set text(font: "New Computer Modern", size: size)
+  set par(justify: true, first-line-indent: 1.2em, spacing: 0.65em)
+  set enum(full: true, numbering: (..n) => {
+    let n = n.pos()
+    numbering(("1.", "(a)", "i.", "A.").at(calc.min(n.len(), 4) - 1), n.last())
+  })
+  show heading: set block(above: 1.4em, below: 0.8em)
+  show heading.where(level: 1): set text(size: 1.1em)
+  show raw.where(block: true): set text(size: 0.9em)
+  show list: set block(above: 0.9em, below: 0.9em)
+  show enum: set block(above: 0.9em, below: 0.9em)
+  show terms: set block(above: 0.9em, below: 0.9em)
+  show quote.where(block: true): set block(above: 1em, below: 1em)
+  show raw.where(block: true): set block(above: 1em, below: 1em)
+  show math.equation.where(block: true): set block(above: 0.9em, below: 0.9em)
+  set table(stroke: 0.5pt, inset: (x: 5pt, y: 3pt))
+  show link: it => if type(it.dest) == str { text(fill: rgb("#1a4f8b"), it) } else { it }
+  show figure: set block(breakable: true, above: 1.5em, below: 1.5em)
+  show figure.where(kind: table): set figure.caption(position: top)
+  show figure.caption: set text(size: 0.9em)
+  set heading(numbering: "1.1")
+  // An equation is numbered when it has a label.
+  set math.equation(numbering: equation-number)
+  show math.equation.where(block: true): it => {
+    if it.numbering == none or it.has("label") { return it }
+    counter(math.equation).update(n => n - 1)
+    math.equation(block: true, numbering: none, it.body)
+  }
+  // These counters restart with each section.
+  show heading.where(level: 1): it => {
+    counter(math.equation).update(0)
+    it
+  }
+  show ref: it => {
+    let el = it.element
+    if el == none { return it }
+    let at = el.location()
+    let word(default) = {
+      let word = if it.supplement == auto { default } else { it.supplement }
+      if word not in (none, []) [#word~]
+    }
+    if el.func() == math.equation and el.numbering != none {
+      let n = counter(math.equation).at(at).first()
+      let number = if el.numbering == equation-number { [(#section-number(at, n))] } else { numbering(el.numbering, n) }
+      return link(at, word(none) + number)
+    }
+    it
+  }
+  if title != none or authors.len() > 0 or date != none {
+    let head = align(center, {
+      set par(justify: false)
+      v(1em)
+      if title != none { text(size: 1.6em, weight: "bold", hyphenate: false, title) }
+      v(0.6em)
+      set par(first-line-indent: 0em)
+      let whole = if title-page { it => it } else { box }
+      authors.map(a => whole({
+        a.name
+        if a.at("marks", default: none) != none { super(a.marks) }
+        if a.at("email", default: none) != none { footnote(numbering: "*", raw(a.email)) }
+      })).join(", ")
+      if affiliations.len() > 0 {
+        v(0.3em)
+        set text(size: 0.9em)
+        affiliations.map(a => {
+          if a.at("mark", default: none) != none { super(a.mark) }
+          a.text
+        }).join(linebreak())
+      }
+      if date != none { v(0.3em) + date }
+      v(1em)
+    })
+    if columns == 1 { head } else if title-page { page(columns: 1, head) } else { place(top + center, scope: "parent", float: true, head) }
+    counter(footnote).update(0)
+  }
+  if abstract != none {
+    show: block.with(width: 100%, inset: (x: if columns == 1 { 2.5em } else { 0em }), below: 1.5em)
+    set text(size: 0.95em)
+    align(center, strong[Abstract])
+    abstract
+    if keywords != none { parbreak() + [*Keywords:* #keywords] }
+  } else if keywords != none [*Keywords:* #keywords]
+  body
+}
+
+// An equation with a name of its own instead of a number.
+#let tagged(tag, body) = {
+  set math.equation(numbering: _ => [(#tag)])
+  body
+  counter(math.equation).update(n => n - 1)
+}
