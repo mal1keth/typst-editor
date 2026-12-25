@@ -17,11 +17,15 @@ import { PackagePrefetcher, PrefetchingPackageRegistry, scanPackageImports } fro
 
 let compiler: TypstCompiler | null = null;
 let mounted = false;
+/** The files-all URL whose files are in the compiler. */
+let loadedUrl = "";
 
 const filesPrefetch = new FilesPrefetch();
 const packages = new PackagePrefetcher();
 /** How long a compile waits for prefetched packages before the registry downloads the rest itself. */
 const PACKAGE_WAIT_MS = 30_000;
+/** How long a PDF waits for the server's answer before it counts as offline. */
+const PDF_ANSWER_MS = 10_000;
 
 /** Start downloading every @preview package the project's text files import. */
 function prefetchPackagesOf(data: FilesAll) {
@@ -268,18 +272,32 @@ async function doMount(
   perf?: PerfLog | null,
   forPdf = false,
   remount = false,
+  onOffline?: () => void,
 ): Promise<boolean> {
   if (mounted && !remount) return false;
   const mount = perf?.begin("tp:worker:mount");
   const url = filesAllUrl(projectId, shareToken, templateSlug);
-  const pre = filesPrefetch.take(url);
+  const pre = forPdf ? null : filesPrefetch.take(url);
   let data: FilesAll | null;
+  let refused = false;
   if (pre) {
     data = await pre.data;
     if (data) perf?.span("tp:worker:files-fetch", pre.start, pre.end);
   } else {
     const filesFetch = perf?.begin("tp:worker:files-fetch");
-    data = await fetchFilesAll(url);
+    if (forPdf) {
+      const stop = new AbortController();
+      const timer = setTimeout(() => stop.abort(), PDF_ANSWER_MS);
+      data = await fetchFilesAll(url, async (input, init) => {
+        const res = await fetch(input, { ...init, signal: stop.signal });
+        clearTimeout(timer);
+        refused = !res.ok;
+        return res;
+      });
+      clearTimeout(timer);
+    } else {
+      data = await fetchFilesAll(url);
+    }
     if (data) {
       filesFetch?.end();
       prefetchPackagesOf(data);
@@ -287,13 +305,18 @@ async function doMount(
   }
 
   // A PDF is kept or published: better none than one made from old files. The files loaded
-  // before stay mounted, for the preview.
-  if (!data && forPdf) throw new Error("Could not load the project's files. Try again.");
+  // before stay mounted, for the preview; offline, a download may use them too.
+  if (!data && forPdf) {
+    if (!onOffline || refused || loadedUrl !== url) throw new Error("Could not load the project's files. Try again.");
+    onOffline();
+    return false;
+  }
   mounted = false;
 
   jump.mount(rawCompiler(c));
   const vfsAdd = perf?.begin("tp:worker:vfs-add");
   if (data) {
+    loadedUrl = url;
     // One entry per path, the last one (guards against server dupes)
     for (const file of new Map(data.files.map((f) => [f.path, f])).values()) {
       const vfsPath = "/" + file.path;
@@ -323,7 +346,11 @@ async function handleMessage(e: MessageEvent) {
       self.postMessage({ id: msg.id, type: "started" });
 
       // Mount files if requested (first compile, or files changed)
-      const justMounted = await doMount(c, msg.projectId, msg.shareToken, msg.templateSlug, perf, msg.pdf, msg.needsMount);
+      let offline = false;
+      const justMounted = await doMount(
+        c, msg.projectId, msg.shareToken, msg.templateSlug, perf, msg.pdf, msg.needsMount,
+        msg.allowOffline ? () => { offline = true; } : undefined,
+      );
 
       // Reset after mount to clear accumulated addSource tracking state.
       // This prevents false "duplicate label" errors from typst.ts 0.7.0-rc2.
@@ -403,6 +430,7 @@ async function handleMessage(e: MessageEvent) {
           result,
           diagnostics: result ? [] : (diagnostics ?? []),
           ...preview,
+          offline,
           ...(perf && { perf: perf.report() }),
         },
         result ? [result.buffer] : [],
@@ -448,7 +476,7 @@ self.onmessage = (e: MessageEvent) => {
   else if (msg.type === "compile") {
     jump.noteCompileArrival();
     // The files download starts when the request arrives, while an earlier init message may still be loading the compiler.
-    if (msg.needsMount) filesPrefetch.start(filesAllUrl(msg.projectId, msg.shareToken, msg.templateSlug), prefetchPackagesOf);
+    if (msg.needsMount && !msg.pdf) filesPrefetch.start(filesAllUrl(msg.projectId, msg.shareToken, msg.templateSlug), prefetchPackagesOf);
   }
   chain = chain.then(() => handleMessage(e)).catch(() => {});
 };
