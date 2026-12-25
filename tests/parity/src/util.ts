@@ -1,7 +1,11 @@
 import { execFileSync } from "node:child_process";
 import { appendFileSync, existsSync, readdirSync, realpathSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import type { TestServer } from "./server.js";
+
+/** Absolute path of the repository root. */
+export const REPO_ROOT: string = resolve(dirname(fileURLToPath(import.meta.url)), "../../..");
 
 export const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 

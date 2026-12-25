@@ -16,7 +16,7 @@ import {
 } from "../../src/db.js";
 import { startServer, type TestServer } from "../../src/server.js";
 import { restart } from "../../src/web-client.js";
-import { connect, docText, settle, syncDoc, textHash, until, updateFrame, type ConnectOptions, type WsConn } from "../../src/ws.js";
+import { connect, docText, settle, syncDoc, textHash, until, updateFrame, type ConnectOptions, type WsConn, insertAndSend } from "../../src/ws.js";
 import { sleep } from "../../src/util.js";
 
 const GUEST_MAX_FILE_BYTES = 5 * 1024 * 1024;
@@ -296,9 +296,7 @@ describe("C7: seq", () => {
     const { projectId } = await owned(timer);
     const raw = open(timer, projectId, { session: "tab-dirty-01234" });
     const doc = syncDoc(await raw.next("sync"));
-    const before = Y.encodeStateVector(doc);
-    doc.getText("content").insert(0, "A");
-    raw.sendRaw(updateFrame(Y.encodeStateAsUpdate(doc, before), { seq: 1 }));
+    insertAndSend(raw, doc, 0, "A", { seq: 1 });
     raw.sendRaw(updateFrame(noop(), { seq: 2 }));
     await sleep(300);
     expect(raw.count("saved")).toBe(0);
@@ -331,9 +329,7 @@ describe("S3: diskHash and saved (ws-review.test.ts)", () => {
     await Promise.all([idle, noSession, viewer].map((s) => s.next("sync")));
 
     const doc = syncDoc(sync);
-    const before = Y.encodeStateVector(doc);
-    doc.getText("content").insert(11, "!");
-    writer.sendRaw(updateFrame(Y.encodeStateAsUpdate(doc, before), { seq: 1 }));
+    insertAndSend(writer, doc, 11, "!", { seq: 1 });
     await until(() => disk(keep, projectId) === "Hello world!", "saved");
     const saved = { type: "saved", lineage: sync.lineage, diskHash: textHash("Hello world!") };
     expect(await writer.next("saved")).toEqual({ ...saved, seq: 1 });
@@ -399,9 +395,7 @@ describe("S3: diskHash and saved (ws-review.test.ts)", () => {
     expect((await viewer.next("sync")).readOnly).toBe(true);
     const writer = open(keep, projectId, { cookie });
     const doc = syncDoc(await writer.next("sync"));
-    const before = Y.encodeStateVector(doc);
-    doc.getText("content").insert(0, ">");
-    writer.sendRaw(updateFrame(Y.encodeStateAsUpdate(doc, before)));
+    insertAndSend(writer, doc, 0, ">");
     expect((await viewer.next("saved", { ms: 5000 })).diskHash).toBe(textHash(">Hello world"));
     expect(docText(doc)).toBe(">Hello world");
   });
@@ -416,9 +410,7 @@ describe("applied seqs", () => {
     await b.next("sync");
     b.sendRaw(updateFrame(noop(), { seq: 1 }));
     await b.next("saved"); // acknowledged at once: the document is clean
-    const before = Y.encodeStateVector(doc);
-    doc.getText("content").insert(0, "A");
-    a.sendRaw(updateFrame(Y.encodeStateAsUpdate(doc, before), { seq: 1 }));
+    insertAndSend(a, doc, 0, "A", { seq: 1 });
     await b.next("update"); // the server has applied A's edit
     a.terminate();
     await sleep(100);

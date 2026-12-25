@@ -2,25 +2,22 @@
 // (manual or auto) flush the open documents of the path under the project guard, write the disk, then
 // reload those documents from it: every open tab receives an incremental update to the written text, and
 // no document writes its pre-write text back. The raw sockets here speak protocol v2; the web client
-// rows speak v3. Rust-only (D-303): Node writes the disk only, and an open
-// document keeps (and later saves) its old text.
+// rows speak v3.
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import * as Y from "yjs";
-import { authCookie } from "../../src/auth.js";
-import { createProject, createUser, openDb, projectDir, type Db } from "../../src/db.js";
+import { createProject, projectDir, type Db } from "../../src/db.js";
 import { startGithubMock, type GithubMock } from "../../src/github-mock.js";
+import { historyDiffs } from "../../src/history.js";
 import { request } from "../../src/http.js";
-import { startServer, stopAll, type TestServer } from "../../src/server.js";
-import { TARGET } from "../../src/target.js";
+import { type TestServer } from "../../src/server.js";
 import { closeClients, edit, loadWebClient, openClient, shim, type Client } from "../../src/web-client.js";
-import { connect, docText, serverText, syncDoc, until, updateFrame, type WsConn } from "../../src/ws.js";
+import { SLOW, startWorld, timerEnv } from "../../src/world.js";
+import { connect, docText, insertAndSend, serverText, syncDoc, until, type WsConn } from "../../src/ws.js";
 import { FakeGithub, gitBlobSha } from "../github/fake-github.js";
 
-const RUST_ONLY = TARGET === "node";
 const FILE_DELETED = { code: 1008, reason: "This file was deleted" };
-const TOKEN = "gho_outside_writes";
 
 let mock: GithubMock;
 let fake: FakeGithub;
@@ -28,28 +25,16 @@ let server: TestServer;
 let db: Db;
 let owner: string;
 let cookie: string;
-const conns: WsConn[] = [];
 
 beforeAll(async () => {
-  if (RUST_ONLY) return;
   mock = await startGithubMock();
   fake = new FakeGithub(mock);
-  // A long save debounce and GC: a document stays dirty until something flushes or drops it.
-  server = await startServer({
-    env: { YJS_SAVE_DEBOUNCE_MS: "60000", YJS_GC_MS: "60000", GITHUB_API_URL: mock.apiUrl },
-  });
-  db = openDb(server);
-  owner = createUser(db, "Owner");
-  db.prepare("UPDATE users SET github_access_token = ? WHERE id = ?").run(TOKEN, owner);
-  cookie = await authCookie(owner);
+  // A document stays dirty until something flushes or drops it.
+  ({ server, db, ownerId: owner, cookie } = await startWorld({ env: { ...timerEnv(SLOW), GITHUB_API_URL: mock.apiUrl } }));
+  db.prepare("UPDATE users SET github_access_token = 'gho_outside_writes' WHERE id = ?").run(owner);
 }, 90_000);
 
-afterAll(async () => {
-  for (const c of conns) c.terminate();
-  db?.close();
-  await stopAll();
-  await mock?.close();
-});
+afterAll(() => mock?.close());
 
 /** An open tab: its socket and the Y.Doc it keeps in step with what the server sent. */
 interface Tab {
@@ -60,7 +45,6 @@ interface Tab {
 
 async function open(projectId: string, file = "main.typ"): Promise<Tab> {
   const conn = connect(server, projectId, file, { cookie });
-  conns.push(conn);
   const sync = await conn.next("sync", { ms: 10_000 });
   return { conn, doc: syncDoc(sync), seen: conn.messages.indexOf(sync) + 1 };
 }
@@ -76,9 +60,7 @@ function catchUp(t: Tab): string {
 
 /** Inserts `text` at 0 in the tab's doc and waits until the server holds the result. */
 async function type(projectId: string, t: Tab, text: string, seq: number, file = "main.typ"): Promise<void> {
-  const before = Y.encodeStateVector(t.doc);
-  t.doc.getText("content").insert(0, text);
-  t.conn.sendRaw(updateFrame(Y.encodeStateAsUpdate(t.doc, before), { seq }));
+  insertAndSend(t.conn, t.doc, 0, text, { seq });
   const want = docText(t.doc);
   await until(async () => (await serverText(server, projectId, file, { cookie })) === want, `server holds ${want}`);
 }
@@ -89,17 +71,18 @@ const put = (projectId: string, content: string, file = "main.typ") =>
 const download = (projectId: string, file = "main.typ") =>
   request(server, "GET", `/api/projects/${projectId}/download/${file}`, { cookie });
 
-function historyDiffs(projectId: string, source: string): string[] {
-  return (
-    db
-      .prepare(
-        "SELECT f.unified_diff AS d FROM edit_history h JOIN edit_history_files f ON f.history_id = h.id WHERE h.project_id = ? AND h.source = ?",
-      )
-      .all(projectId, source) as { d: string }[]
-  ).map((r) => r.d);
+/** A project with `files`, linked to a GitHub repository that has these commits. `synced`: it last pulled the first. */
+function linked(repo: string, commits: Record<string, string>[], files: Record<string, string>, synced = false): string {
+  fake.addRepo(repo);
+  const [first] = commits.map((c) => fake.commit(repo, "main", c));
+  const github = { githubRepoFullName: repo, githubBranch: "main", githubLastSyncSha: synced ? first : undefined };
+  return createProject(server, db, owner, files, { name: repo, ...github });
 }
+/** POSTs a project's `pull` or `auto-pull`. */
+const pull = (projectId: string, how = "pull") =>
+  request(server, "POST", `/api/github/projects/${projectId}/github/${how}`, { cookie });
 
-describe.skipIf(RUST_ONLY)("PUT reaches the open document (Rust only, D-300/D-301)", () => {
+describe("PUT reaches the open document (D-300/D-301)", () => {
   it("a clean synced document takes the PUT text, on disk and after a download", async () => {
     const p = createProject(server, db, owner, { "main.typ": "base" });
     const tab = await open(p);
@@ -117,9 +100,11 @@ describe.skipIf(RUST_ONLY)("PUT reaches the open document (Rust only, D-300/D-30
     const tab = await open(p);
     await type(p, tab, "LIVE ", 1);
     expect((await put(p, "put text")).status).toBe(200);
+    expect(disk(p)).toBe("put text");
     await until(() => catchUp(tab) === "put text", "the tab holds the PUT text");
-    await until(() => historyDiffs(p, "edit").length >= 2, "two edit history entries");
-    const diffs = historyDiffs(p, "edit");
+    expect(await serverText(server, p, "main.typ", { cookie })).toBe("put text");
+    await until(() => historyDiffs(db, p, "edit").length >= 2, "two edit history entries");
+    const diffs = historyDiffs(db, p, "edit");
     expect(diffs.some((d) => d.includes("+LIVE base"))).toBe(true);
     expect(diffs.some((d) => d.includes("-LIVE base") && d.includes("+put text"))).toBe(true);
     expect((await download(p)).text).toBe("put text");
@@ -147,7 +132,7 @@ describe.skipIf(RUST_ONLY)("PUT reaches the open document (Rust only, D-300/D-30
   });
 });
 
-describe.skipIf(RUST_ONLY)("creating a file reaches a tab open on the missing path (Rust only, D-301)", () => {
+describe("creating a file reaches a tab open on the missing path (D-301)", () => {
   it("the tab's document ends with the created content", async () => {
     const p = createProject(server, db, owner, { "main.typ": "base" });
     const tab = await open(p, "new.typ");
@@ -162,7 +147,7 @@ describe.skipIf(RUST_ONLY)("creating a file reaches a tab open on the missing pa
   });
 });
 
-describe.skipIf(RUST_ONLY)("outside writes reach the web client (protocol v3)", () => {
+describe("outside writes reach the web client (protocol v3)", () => {
   beforeAll(async () => {
     await loadWebClient();
   });
@@ -196,17 +181,8 @@ describe.skipIf(RUST_ONLY)("outside writes reach the web client (protocol v3)", 
     {
       name: "GitHub pull",
       run: async (repo, content) => {
-        fake.addRepo(repo);
-        fake.commit(repo, "main", { "main.typ": content });
-        const p = createProject(
-          server,
-          db,
-          owner,
-          { "main.typ": "one two three" },
-          { name: repo, githubRepoFullName: repo, githubBranch: "main" },
-        );
-        const pull = () => request(server, "POST", `/api/github/projects/${p}/github/pull`, { cookie });
-        return [p, async () => expect((await pull()).status).toBe(200)];
+        const p = linked(repo, [{ "main.typ": content }], { "main.typ": "one two three" });
+        return [p, async () => expect((await pull(p)).status).toBe(200)];
       },
     },
   ];
@@ -257,42 +233,26 @@ describe.skipIf(RUST_ONLY)("outside writes reach the web client (protocol v3)", 
   }
 });
 
-describe.skipIf(RUST_ONLY)("GitHub pulls reach the open documents (Rust only, D-301)", () => {
+describe("GitHub pulls reach the open documents (D-301)", () => {
   it("a pull over a dirty document: the tab and the disk hold the remote text", async () => {
-    fake.addRepo("octo/ow-pull");
-    fake.commit("octo/ow-pull", "main", { "main.typ": "= Remote\n" });
-    const p = createProject(
-      server,
-      db,
-      owner,
-      { "main.typ": "base" },
-      { name: "OW pull", githubRepoFullName: "octo/ow-pull", githubBranch: "main" },
-    );
+    const p = linked("octo/ow-pull", [{ "main.typ": "= Remote\n" }], { "main.typ": "base" });
     const tab = await open(p);
     await type(p, tab, "LOCAL ", 1);
-    const res = await request(server, "POST", `/api/github/projects/${p}/github/pull`, { cookie });
+    const res = await pull(p);
     expect(res.status).toBe(200);
     await until(() => catchUp(tab) === "= Remote\n", "the tab holds the remote text");
     expect(disk(p)).toBe("= Remote\n");
     expect((await download(p)).text).toBe("= Remote\n");
     expect(disk(p)).toBe("= Remote\n");
-    await until(() => historyDiffs(p, "github_pull").length > 0, "a github_pull entry");
-    expect(historyDiffs(p, "edit").join("\n")).toContain("LOCAL base");
+    await until(() => historyDiffs(db, p, "github_pull").length > 0, "a github_pull entry");
+    expect(historyDiffs(db, p, "edit").join("\n")).toContain("LOCAL base");
   });
 
   it("an incremental auto-pull that deletes an open file closes its tab and the file stays absent", async () => {
-    fake.addRepo("octo/ow-auto");
-    const c1 = fake.commit("octo/ow-auto", "main", { "main.typ": "m\n", "old.typ": "old\n" });
-    fake.commit("octo/ow-auto", "main", { "main.typ": "m\n" });
-    const p = createProject(
-      server,
-      db,
-      owner,
-      { "main.typ": "m\n", "old.typ": "old\n" },
-      { name: "OW auto", githubRepoFullName: "octo/ow-auto", githubBranch: "main", githubLastSyncSha: c1 },
-    );
+    const both = { "main.typ": "m\n", "old.typ": "old\n" };
+    const p = linked("octo/ow-auto", [both, { "main.typ": "m\n" }], both, true);
     const tab = await open(p, "old.typ");
-    const res = await request(server, "POST", `/api/github/projects/${p}/github/auto-pull`, { cookie });
+    const res = await pull(p, "auto-pull");
     expect(res.status).toBe(200);
     expect(res.json<{ pulled: boolean }>().pulled).toBe(true);
     expect(await tab.conn.closed).toEqual(FILE_DELETED);
@@ -301,7 +261,7 @@ describe.skipIf(RUST_ONLY)("GitHub pulls reach the open documents (Rust only, D-
   });
 });
 
-describe.skipIf(RUST_ONLY)("a failed pull leaves the open documents as they were (Rust only, D-319)", () => {
+describe("a failed pull leaves the open documents as they were (D-319)", () => {
   /** Fails every request for the blob of `content` until cleared. */
   const failBlob = (content: string) =>
     fake.failOn("GET", new RegExp(`/git/blobs/${gitBlobSha(content)}$`), 500, "blob unavailable");
@@ -315,21 +275,13 @@ describe.skipIf(RUST_ONLY)("a failed pull leaves the open documents as they were
   const fillers = Object.fromEntries([1, 2, 3, 4, 5].map((i) => [`b${i}.typ`, `= Filler ${i}\n`]));
 
   it("a full pull failing on an open file's blob keeps the tab's text, on disk and in files-all", async () => {
-    fake.addRepo("octo/ow-fail");
-    fake.commit("octo/ow-fail", "main", { "main.typ": "= Remote fail\n", ...fillers });
-    const p = createProject(
-      server,
-      db,
-      owner,
-      { "main.typ": "base" },
-      { name: "OW fail", githubRepoFullName: "octo/ow-fail", githubBranch: "main" },
-    );
+    const p = linked("octo/ow-fail", [{ "main.typ": "= Remote fail\n", ...fillers }], { "main.typ": "base" });
     const tab = await open(p);
     await type(p, tab, "UNSAVED ", 1);
     const after = tab.conn.messages.length;
     failBlob("= Remote fail\n");
     try {
-      const res = await request(server, "POST", `/api/github/projects/${p}/github/pull`, { cookie });
+      const res = await pull(p);
       expect(res.status).toBe(500);
       expect(disk(p)).toBe("UNSAVED base");
     } finally {
@@ -344,22 +296,15 @@ describe.skipIf(RUST_ONLY)("a failed pull leaves the open documents as they were
   });
 
   it("a second open file whose blob was pulled before the failure keeps its live text too", async () => {
-    fake.addRepo("octo/ow-fail2");
-    fake.commit("octo/ow-fail2", "main", { "a.typ": "= Remote a\n", "main.typ": "= Remote main\n", ...fillers });
-    const p = createProject(
-      server,
-      db,
-      owner,
-      { "main.typ": "base", "a.typ": "a base" },
-      { name: "OW fail 2", githubRepoFullName: "octo/ow-fail2", githubBranch: "main" },
-    );
+    const remote = { "a.typ": "= Remote a\n", "main.typ": "= Remote main\n", ...fillers };
+    const p = linked("octo/ow-fail2", [remote], { "main.typ": "base", "a.typ": "a base" });
     const main = await open(p);
     const a = await open(p, "a.typ");
     await type(p, main, "MAIN ", 1);
     await type(p, a, "A ", 1, "a.typ");
     failBlob("= Remote main\n");
     try {
-      const res = await request(server, "POST", `/api/github/projects/${p}/github/pull`, { cookie });
+      const res = await pull(p);
       expect(res.status).toBe(500);
       expect(disk(p)).toBe("MAIN base");
       expect(disk(p, "a.typ")).toBe("A a base");
@@ -376,27 +321,17 @@ describe.skipIf(RUST_ONLY)("a failed pull leaves the open documents as they were
   });
 
   it("a failed auto-pull keeps the open tab's text, writes nothing and keeps the sync sha (D-319, D-415.2)", async () => {
-    fake.addRepo("octo/ow-auto-fail");
-    const c1 = fake.commit("octo/ow-auto-fail", "main", { "a.typ": "a base", "main.typ": "m\n", "z.typ": "z\n" });
-    fake.commit("octo/ow-auto-fail", "main", {
-      "a.typ": "= Remote a\n",
-      "main.typ": "m\n",
-      "z.typ": "= Remote z\n",
-      ...fillers,
-    });
-    const p = createProject(
-      server,
-      db,
-      owner,
-      { "a.typ": "a base", "main.typ": "m\n", "z.typ": "z\n" },
-      { name: "OW auto fail", githubRepoFullName: "octo/ow-auto-fail", githubBranch: "main", githubLastSyncSha: c1 },
-    );
+    const local = { "a.typ": "a base", "main.typ": "m\n", "z.typ": "z\n" };
+    const remote = { "a.typ": "= Remote a\n", "main.typ": "m\n", "z.typ": "= Remote z\n", ...fillers };
+    const p = linked("octo/ow-auto-fail", [local, remote], local, true);
+    const syncedTo = syncSha(p);
+    expect(syncedTo).toMatch(/^[0-9a-f]{40}$/);
     const tab = await open(p, "main.typ");
     await type(p, tab, "LIVE ", 1, "main.typ");
     const after = tab.conn.messages.length;
     failBlob("= Remote z\n");
     try {
-      const res = await request(server, "POST", `/api/github/projects/${p}/github/auto-pull`, { cookie });
+      const res = await pull(p, "auto-pull");
       expect(res.status).toBe(200);
       expect(res.json<{ pulled: boolean; reason: string }>()).toMatchObject({ pulled: false, reason: "error" });
       expect(disk(p, "main.typ")).toBe("LIVE m\n");
@@ -407,6 +342,6 @@ describe.skipIf(RUST_ONLY)("a failed pull leaves the open documents as they were
     expect(tab.conn.ws.readyState).toBe(tab.conn.ws.OPEN);
     expect(tab.conn.messages.slice(after).filter((m) => m.type === "update")).toEqual([]);
     expect(catchUp(tab)).toBe("LIVE m\n");
-    expect(syncSha(p)).toBe(c1);
+    expect(syncSha(p)).toBe(syncedTo);
   });
 });

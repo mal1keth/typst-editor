@@ -70,6 +70,7 @@ export interface V3Options {
   cookie?: string;
   shareToken?: string;
   session?: string;
+  /** `?v=`: "3" by default. */
   v?: string;
   lineage?: string;
   sv?: string;
@@ -80,11 +81,15 @@ export interface V3Options {
 function readV3(data: Buffer, isBinary: boolean): V3Msg {
   if (!isBinary) {
     const text = data.toString("utf-8");
+    let msg: { type: string; [k: string]: unknown };
     try {
-      return { kind: "text", msg: JSON.parse(text) };
+      msg = JSON.parse(text);
     } catch {
-      return { kind: "text", msg: { type: "<unparsed>", text } };
+      msg = { type: "<unparsed>", text };
     }
+    // Text reaches a v3 tab only as binary frames; the web client ignores a JSON one, and shows the old text (#105).
+    if (msg.type === "sync" || msg.type === "update") throw new Error(`the server sent a v3 socket a JSON ${msg.type} frame`);
+    return { kind: "text", msg };
   }
   const s = split(data);
   if (s === null || (s.tag !== 1 && s.tag !== 2) || s.sections.length < 1) {

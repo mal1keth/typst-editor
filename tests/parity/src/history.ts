@@ -11,3 +11,10 @@ export function waitForHistory(db: Db, projectId: string, n: number): Promise<vo
   const count = db.prepare("SELECT COUNT(*) AS n FROM edit_history WHERE project_id = ?");
   return until(() => (count.get(projectId) as { n: number }).n >= n, `${n} history entries for ${projectId}`, 2000);
 }
+
+/** The diffs of a project's history entries that came from `source`. */
+export function historyDiffs(db: Db, projectId: string, source: string): string[] {
+  const sql =
+    "SELECT f.unified_diff FROM edit_history h JOIN edit_history_files f ON f.history_id = h.id WHERE h.project_id = ? AND h.source = ?";
+  return db.prepare(sql).pluck().all(projectId, source) as string[];
+}

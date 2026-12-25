@@ -109,6 +109,13 @@ export function updateFrame(
   return JSON.stringify(frame);
 }
 
+/** Inserts `text` at `at` in the socket's doc and sends the change as one update frame. */
+export function insertAndSend(conn: WsConn, doc: Y.Doc, at: number, text: string, opts: { seq?: number } = {}): void {
+  const before = Y.encodeStateVector(doc);
+  doc.getText("content").insert(at, text);
+  conn.sendRaw(updateFrame(Y.encodeStateAsUpdate(doc, before), opts));
+}
+
 /** Whether the server has said it saved the socket's updates up to `seq`. */
 export const savedUpTo = (c: WsConn, seq: number) => c.messages.some((m) => m.type === "saved" && (m.seq ?? 0) >= seq);
 

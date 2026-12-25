@@ -6,7 +6,7 @@ import * as Y from "yjs";
 import { authCookie } from "../../src/auth.js";
 import { createProject, createUser, openDb, projectDir, type Db } from "../../src/db.js";
 import { startServer, stopAll, type TestServer } from "../../src/server.js";
-import { connect, syncDoc, until, updateFrame, type ConnectOptions, type WsConn } from "../../src/ws.js";
+import { connect, syncDoc, until, updateFrame, type ConnectOptions, type WsConn, insertAndSend } from "../../src/ws.js";
 import { filesUnder } from "../../src/util.js";
 
 const MIB = 1024 * 1024;
@@ -107,9 +107,7 @@ describe("a save refused by the quota is recovered at shutdown", () => {
     db.close();
     const conn = connect(server, P, "main.typ", { cookie });
     const doc = syncDoc(await conn.next("sync", { ms: 15_000 }));
-    const before = Y.encodeStateVector(doc);
-    doc.getText("content").insert(0, "y".repeat(100));
-    conn.sendRaw(updateFrame(Y.encodeStateAsUpdate(doc, before)));
+    insertAndSend(conn, doc, 0, "y".repeat(100));
     expect(await conn.closed).toEqual({ code: 1009, reason: QUOTA_REASON });
     const live = join(projectDir(server, P), "main.typ");
     expect(readFileSync(live, "utf8")).toBe(initial);
@@ -168,9 +166,7 @@ describe("recovery files stay within the owner's recovery cap", () => {
             opened.push({ conn, doc: syncDoc(await conn.next("sync", { ms: 20_000 })) });
       }
       for (const { conn, doc } of opened) {
-        const before = Y.encodeStateVector(doc);
-        doc.getText("content").insert(0, mark);
-        conn.sendRaw(updateFrame(Y.encodeStateAsUpdate(doc, before)));
+        insertAndSend(conn, doc, 0, mark);
       }
       for (const { conn } of opened) expect(await conn.closed).toEqual({ code: 1009, reason: QUOTA_REASON });
       if (cycle === 1) {

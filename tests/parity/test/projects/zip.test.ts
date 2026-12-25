@@ -4,12 +4,11 @@ import { mkdirSync, readFileSync, existsSync, readdirSync } from "node:fs";
 import { randomBytes } from "node:crypto";
 import { join } from "node:path";
 import { beforeAll, describe, expect, it } from "vitest";
-import * as Y from "yjs";
 import { authCookie } from "../../src/auth.js";
 import { addCollaborator, createGuest, createProject, createUser, openDb, projectDir, type Db } from "../../src/db.js";
 import { request, type Res } from "../../src/http.js";
 import { startServer, type TestServer } from "../../src/server.js";
-import { connect, serverText, syncDoc, until, updateFrame } from "../../src/ws.js";
+import { connect, serverText, syncDoc, until, insertAndSend } from "../../src/ws.js";
 import { makeZip, readZip, type ZipEntry } from "../../src/zip.js";
 import { sleep } from "../../src/util.js";
 
@@ -101,9 +100,7 @@ describe("zip export (D-312)", () => {
     const id = createProject(server, db, owner, { "main.typ": "base" });
     const conn = connect(server, id, "main.typ", { cookie });
     const doc = syncDoc(await conn.next("sync", { ms: 10_000 }));
-    const before = Y.encodeStateVector(doc);
-    doc.getText("content").insert(0, "LIVE ");
-    conn.sendRaw(updateFrame(Y.encodeStateAsUpdate(doc, before), { seq: 1 }));
+    insertAndSend(conn, doc, 0, "LIVE ", { seq: 1 });
     await until(async () => (await serverText(server, id, "main.typ", { cookie })).includes("LIVE"), "server holds text");
     const res = await request(server, "GET", `/api/projects/${id}/zip`, { cookie });
     expect(res.status).toBe(200);

@@ -6,12 +6,11 @@ import { afterAll, describe, expect, it } from "vitest";
 import { createServer, type Server } from "node:http";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import * as Y from "yjs";
 import { authCookie } from "../../src/auth.js";
 import { createProject, createUser, openDb, projectDir } from "../../src/db.js";
 import { request } from "../../src/http.js";
 import { startServer, stopAll, type TestServer } from "../../src/server.js";
-import { connect, docText, syncDoc, updateFrame } from "../../src/ws.js";
+import { connect, docText, syncDoc, insertAndSend } from "../../src/ws.js";
 import { filesUnder } from "../../src/util.js";
 
 const fakes: Server[] = [];
@@ -81,9 +80,7 @@ async function dirtyUnderAHeldGuard(gcMs: string, name: string) {
     await new Promise((r) => setTimeout(r, 50));
   }
 
-  const before = Y.encodeStateVector(doc);
-  doc.getText("content").insert(docText(doc).length, "\nunsaved line");
-  writer.sendRaw(updateFrame(Y.encodeStateAsUpdate(doc, before)));
+  insertAndSend(writer, doc, docText(doc).length, "\nunsaved line");
   await watcher.next("update", { ms: 5000 });
   return { server, projectId, writer, watcher, cookie };
 }

@@ -9,7 +9,7 @@ import { authCookie } from "../../src/auth.js";
 import { createProject, createUser, openDb, projectDir, type Db } from "../../src/db.js";
 import { request } from "../../src/http.js";
 import { startServer, type TestServer } from "../../src/server.js";
-import { connect, docText, syncDoc, textHash, until, updateFrame, serverText } from "../../src/ws.js";
+import { connect, docText, syncDoc, textHash, until, serverText, insertAndSend } from "../../src/ws.js";
 
 let server: TestServer;
 let db: Db;
@@ -72,9 +72,7 @@ describe("PUT honours baseHash (D-320.3)", () => {
     const conn = connect(server, p, "main.typ", { cookie });
     const sync = await conn.next("sync", { ms: 10_000 });
     const doc = syncDoc(sync);
-    const before = Y.encodeStateVector(doc);
-    doc.getText("content").insert(0, "LIVE ");
-    conn.sendRaw(updateFrame(Y.encodeStateAsUpdate(doc, before), { seq: 1 }));
+    insertAndSend(conn, doc, 0, "LIVE ", { seq: 1 });
     await until(async () => (await serverText(server, p, "main.typ", { cookie })) === "LIVE base", "server holds LIVE base");
 
     const stale = await put(p, { content: "put text", baseHash: textHash("base") });

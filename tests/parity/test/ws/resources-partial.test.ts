@@ -12,7 +12,7 @@ import * as Y from "yjs";
 import { authCookie } from "../../src/auth.js";
 import { createProject, createShareLink, createUser, openDb, type Db } from "../../src/db.js";
 import { startServer, stopAll, type TestServer } from "../../src/server.js";
-import { connect, syncDoc, updateFrame } from "../../src/ws.js";
+import { connect, syncDoc, updateFrame, insertAndSend } from "../../src/ws.js";
 import { rssBytes } from "../../src/util.js";
 
 const FILE = "main.typ";
@@ -219,9 +219,7 @@ describe("D-121.1/D-121.2: partial frames under ping and budget attacks", () => 
     const after = reader.messages.length;
     const start = Date.now();
     for (let seq = 1; seq <= 2; seq++) {
-      const before = Y.encodeStateVector(doc);
-      doc.getText("content").insert(0, "y".repeat(330_000));
-      writer.sendRaw(updateFrame(Y.encodeStateAsUpdate(doc, before), { seq }));
+      insertAndSend(writer, doc, 0, "y".repeat(330_000), { seq });
     }
     const first = await reader.next("update", { after, ms: 10_000 });
     await reader.next("update", { after: reader.messages.indexOf(first) + 1, ms: Math.max(1, 10_000 - (Date.now() - start)) });

@@ -17,7 +17,7 @@ import {
 import { request } from "../../src/http.js";
 import { startServer, type TestServer } from "../../src/server.js";
 import { closeClients, edit, loadWebClient, openClient, shim, type } from "../../src/web-client.js";
-import { connect, docText, settle, syncDoc, textHash, until, updateFrame, type ConnectOptions, type WsConn } from "../../src/ws.js";
+import { connect, docText, settle, syncDoc, textHash, until, updateFrame, type ConnectOptions, type WsConn, insertAndSend } from "../../src/ws.js";
 import { sleep } from "../../src/util.js";
 
 const GUEST_MAX_FILE_BYTES = 5 * 1024 * 1024;
@@ -86,9 +86,7 @@ async function openSynced(
 
 /** Inserts `text` at `at` in the client's copy and sends the change as an update frame. */
 function insert(conn: WsConn, doc: Y.Doc, at: number, text: string, seq?: number): void {
-  const before = Y.encodeStateVector(doc);
-  doc.getText("content").insert(at, text);
-  conn.sendRaw(updateFrame(Y.encodeStateAsUpdate(doc, before), { seq }));
+  insertAndSend(conn, doc, at, text, { seq });
 }
 
 function diskOf(server: TestServer, projectId: string, file = "main.typ"): string | null {

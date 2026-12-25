@@ -4,7 +4,7 @@ import net from "node:net";
 import { dirname, join } from "node:path";
 import { promisify } from "node:util";
 import { beforeAll, describe, expect, it } from "vitest";
-import { REPO_ROOT } from "../../src/target.js";
+import { REPO_ROOT } from "../../src/util.js";
 import { authCookie, tokenFor } from "../../src/auth.js";
 import { createProject, createUser, openDb, type Db } from "../../src/db.js";
 import { writeFakeTypst } from "../../src/fake-typst.js";

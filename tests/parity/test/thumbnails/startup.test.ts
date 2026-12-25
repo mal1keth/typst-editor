@@ -5,8 +5,7 @@ import { createProject, createUser, openDb } from "../../src/db.js";
 import { callsFor, readCalls, writeFakeTypst } from "../../src/fake-typst.js";
 import { request } from "../../src/http.js";
 import { scratchDir, startServer, type TestServer } from "../../src/server.js";
-import { REPO_ROOT } from "../../src/target.js";
-import { sleep } from "../../src/util.js";
+import { REPO_ROOT, sleep } from "../../src/util.js";
 import { until } from "../../src/ws.js";
 
 interface TemplateEntry {

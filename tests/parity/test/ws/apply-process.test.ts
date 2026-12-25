@@ -15,18 +15,8 @@ import * as Y from "yjs";
 import { authCookie } from "../../src/auth.js";
 import { addCollaborator, createProject, createUser, openDb } from "../../src/db.js";
 import { startServer, type TestServer } from "../../src/server.js";
-import { REPO_ROOT } from "../../src/target.js";
-import {
-  connect,
-  docText,
-  restoreOf,
-  type ServerMsg,
-  serverText,
-  syncDoc,
-  until,
-  updateFrame,
-  type WsConn,
-} from "../../src/ws.js";
+import { REPO_ROOT } from "../../src/util.js";
+import { connect, docText, restoreOf, type ServerMsg, serverText, syncDoc, until, updateFrame, type WsConn, insertAndSend } from "../../src/ws.js";
 
 /**
  * WS-14 (D-091.3): the kill tests need the debug-only YJS_TEST_APPLY_DELAY_MS hook, which a release build does not
@@ -129,9 +119,7 @@ function attackBase(): Uint8Array {
 
 /** Sends `text` typed at `at` on `doc` (kept in step) as one frame with `seq`. */
 function typeFrame(conn: WsConn, doc: Y.Doc, at: number, text: string, seq: number): void {
-  const before = Y.encodeStateVector(doc);
-  doc.getText("content").insert(at, text);
-  conn.sendRaw(updateFrame(Y.encodeStateAsUpdate(doc, before), { seq }));
+  insertAndSend(conn, doc, at, text, { seq });
 }
 
 /** The attacker installs the base, waits until it is applied, then sends `mergePairs(150_002)`. */

@@ -34,19 +34,7 @@ import { addCollaborator, createProject, createShareLink, createUser, openDb, ty
 import { startServer, type TestServer } from "../../src/server.js";
 import { connectV3, savedUpTo3, updateV3 } from "../../src/ws3.js";
 import type { TypistMessage } from "../../src/typist.js";
-import {
-  type CloseInfo,
-  connect,
-  docText,
-  grouped,
-  restoreOf,
-  savedUpTo,
-  type ServerMsg,
-  syncDoc,
-  until,
-  updateFrame,
-  type WsConn,
-} from "../../src/ws.js";
+import { type CloseInfo, connect, docText, grouped, restoreOf, savedUpTo, type ServerMsg, syncDoc, until, updateFrame, type WsConn, insertAndSend } from "../../src/ws.js";
 import {
   accumulated,
   bisectingOriginSplits,
@@ -166,9 +154,7 @@ async function peek(w: World, projectId: string, cookie: string, file = FILE) {
 
 /** Sends `text` typed at `at` on `doc` as one incremental frame. */
 function typeInto(c: WsConn, doc: Y.Doc, at: number, text: string, seq: number): void {
-  const before = Y.encodeStateVector(doc);
-  doc.getText("content").insert(at, text);
-  c.sendRaw(updateFrame(Y.encodeStateAsUpdate(doc, before), { seq }));
+  insertAndSend(c, doc, at, text, { seq });
 }
 
 /**

@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import WsWebSocket from "ws";
 import * as Y from "yjs";
-import { REPO_ROOT } from "./target.js";
+import { REPO_ROOT } from "./util.js";
 import { startServer, type TestServer } from "./server.js";
 
 /** The parts of yjs-setup.ts these tests use. */
@@ -435,7 +435,6 @@ export function type(collab: ClientCollab, at: number, text: string): void {
 export async function restart(server: TestServer, env?: Record<string, string | undefined>): Promise<TestServer> {
   await server.stop("SIGKILL");
   return startServer({
-    target: server.target,
     dataDir: server.dataDir,
     port: server.port,
     env: { ...server.env, ...env },

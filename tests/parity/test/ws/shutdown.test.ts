@@ -3,11 +3,10 @@
 import { describe, expect, it } from "vitest";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import * as Y from "yjs";
 import { authCookie } from "../../src/auth.js";
 import { createProject, createUser, openDb, projectDir } from "../../src/db.js";
 import { startServer, type TestServer } from "../../src/server.js";
-import { connect, docText, syncDoc, updateFrame, type WsConn } from "../../src/ws.js";
+import { connect, docText, syncDoc, type WsConn, insertAndSend } from "../../src/ws.js";
 
 const SHUTTING_DOWN = "Server shutting down";
 
@@ -43,9 +42,7 @@ async function editUnsaved(server: TestServer, projectId: string, cookie: string
   const doc = syncDoc(await writer.next("sync", { ms: 15_000 }));
   const watcher = open(server, projectId, cookie);
   await watcher.next("sync", { ms: 15_000 });
-  const before = Y.encodeStateVector(doc);
-  doc.getText("content").insert(docText(doc).length, text);
-  writer.sendRaw(updateFrame(Y.encodeStateAsUpdate(doc, before)));
+  insertAndSend(writer, doc, docText(doc).length, text);
   await watcher.next("update", { ms: 5000 });
   return [writer, watcher];
 }

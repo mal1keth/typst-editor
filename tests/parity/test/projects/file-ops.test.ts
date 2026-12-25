@@ -7,7 +7,7 @@ import { authCookie } from "../../src/auth.js";
 import { addCollaborator, createGuest, createProject, createUser, openDb, projectDir, type Db } from "../../src/db.js";
 import { request } from "../../src/http.js";
 import { startServer, type TestServer } from "../../src/server.js";
-import { connect, docText, serverText, syncDoc, until, updateFrame, type WsConn } from "../../src/ws.js";
+import { connect, docText, serverText, syncDoc, until, type WsConn, insertAndSend } from "../../src/ws.js";
 
 const MiB = 1048576;
 const PNG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0xff, 0xfe]);
@@ -194,9 +194,7 @@ describe("duplicate (D-307)", () => {
   it("a dirty open document's live text is in the copy", async () => {
     const p = proj({ "main.typ": "base" });
     const tab = await open(p, "main.typ");
-    const before = Y.encodeStateVector(tab.doc);
-    tab.doc.getText("content").insert(0, "LIVE ");
-    tab.conn.sendRaw(updateFrame(Y.encodeStateAsUpdate(tab.doc, before), { seq: 1 }));
+    insertAndSend(tab.conn, tab.doc, 0, "LIVE ", { seq: 1 });
     await until(async () => (await serverText(server, p, "main.typ", { cookie })) === "LIVE base", "server holds it");
     expect((await post(p, "duplicate", { from: "main.typ" })).status).toBe(201);
     expect(disk(p, "main copy.typ").toString()).toBe("LIVE base");
