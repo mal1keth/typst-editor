@@ -2198,7 +2198,7 @@ fixtures to `rust-server/tests/fixtures/templates/`. Compose builds `rust-server
 (`/app/apps/server/data`, `WORKDIR /app/apps/server`) and the production volume are unchanged. A rollback is now to a
 previous Rust image tag, no longer to Node. D-401's additive-only schema rule existed for the Node rollback; relaxing it
 is now the owner's call (until then it still applies).
-Later the harness lost the rest of the target choice of D-003 and D-005 (`TARGET`, `PARITY_TARGET`, the rows skipped on
+Later the harness lost the rest of the target choice of D-003 and D-005 (`PARITY_TARGET`, `TARGET` in the tests, the rows skipped on
 Node, `UNIT_ONLY.md`, whose Rust unit tests all exist).
 
 ## D-430: The shared project route blanks the owner's id and GitHub fields (bug 6)
