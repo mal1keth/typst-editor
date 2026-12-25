@@ -62,7 +62,8 @@ function PdfView({ url, name, canDownload, onDownload }: { url: string; name: st
         {canDownload && <Button onClick={onDownload}>Download</Button>}
       </div>
       {blobUrl && inPage ? (
-        <iframe src={blobUrl} title={name} className="min-h-0 w-full flex-1" />
+        // Without Chrome's bar of small pages, and as wide as the pane.
+        <iframe src={`${blobUrl}#navpanes=0&view=FitH`} title={name} className="min-h-0 w-full flex-1" />
       ) : (
         <div role="status" className="flex flex-1 flex-col items-center justify-center gap-3 p-4 text-center text-[13px] text-subtle">
           {failed ? `${name} could not be loaded.` : blobUrl ? "This browser can't show a PDF here." : `Loading ${name}…`}

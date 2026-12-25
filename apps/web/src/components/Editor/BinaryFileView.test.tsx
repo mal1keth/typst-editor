@@ -38,12 +38,12 @@ it("shows a PDF as a PDF, whatever the file says it is, and lets go of it when a
   await show();
   expect(fetchFile.mock.calls[0]![0]).toBe("/api/projects/p1/files/figures/a%20b.PDF");
   expect(made.map((b) => b.type)).toEqual(["application/pdf"]);
-  expect(host.querySelector("iframe")!.getAttribute("src")).toBe("blob:1");
+  expect(host.querySelector("iframe")!.getAttribute("src")).toMatch(/^blob:1#/);
   expect(button("Open")!.getAttribute("href")).toBe("blob:1");
   expect(revoked).toEqual([]);
   await show({ path: "b.pdf" });
   expect(revoked).toEqual(["blob:1"]);
-  expect(host.querySelector("iframe")!.getAttribute("src")).toBe("blob:2");
+  expect(host.querySelector("iframe")!.getAttribute("src")).toMatch(/^blob:2#/);
   await show({ path: "c.ttf" });
   expect(revoked).toEqual(["blob:1", "blob:2"]);
   expect(host.textContent).toContain("can't be edited here");

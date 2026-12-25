@@ -2632,3 +2632,10 @@ Limits: a try starts the files that didn't arrive whole from the beginning; thos
 that hangs is tried again only when the browser gives up on it. The preview also keeps trying when the cause is not the connection; the
 reason is in the browser's console. A project that can't be loaded at all still shows its page with Retry.
 Why: on a phone with a weak signal, one cut left the preview empty and an error for good.
+
+## D-510: PDFs of a project are shown in the editor pane
+Decision: a PDF opened from the file list is fetched and shown in an `<iframe>`, by the browser's own viewer. The blob's type is always
+`application/pdf`, so a file that is really HTML only gives the viewer's error. "Open" shows it in a new tab: some browsers show no PDF inside
+a page (`navigator.pdfViewerEnabled`), and iPads may show only the first page. No PDF library.
+Limits: the `<iframe>` has no `sandbox`, because Chrome's viewer doesn't load in one. A script in a PDF runs inside the viewer, without the page's
+rights; it can still show a message box. A tab from "Open" can't be reloaded once another file is opened, because the blob is gone.
