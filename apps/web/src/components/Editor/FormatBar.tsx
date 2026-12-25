@@ -4,11 +4,11 @@ import type { EditorView } from "@codemirror/view";
 import {
   TYPST_COLOURS,
   bold,
-  findLabels,
   highlight,
   insertReference,
   italic,
   math,
+  setFont,
   setHeading,
   setTextColour,
   smallCaps,
@@ -19,11 +19,13 @@ import {
   toggleRaw,
   underline,
   type FormatFn,
+  type HeadingLevel,
   type TypstColour,
 } from "./formatCommands";
 import { refusalMessage } from "./refusalMessage";
 import { applyFormat, toggleCommentIsolated } from "./formatRun";
 import { cx } from "@/components/ui/cx";
+import { findLabels } from "@/lib/references";
 
 const IS_MAC = typeof navigator !== "undefined" && navigator.platform.includes("Mac");
 
@@ -42,6 +44,12 @@ const COLOURS: Record<TypstColour, { name: string; swatch: string }> = {
   purple: { name: "Purple", swatch: "#b10dc9" },
   gray: { name: "Gray", swatch: "#aaaaaa" },
 };
+
+/** The text fonts the compiler loads (workers/textFonts.ts); nothing else renders. */
+const FONTS = ["Libertinus Serif", "New Computer Modern", "Noto Sans", "DejaVu Sans Mono"];
+
+/** A menu of thousands of buttons would be slow, and no one reads that far. */
+const MAX_LABELS = 200;
 
 const CELL =
   "inline-flex min-w-7 items-center justify-center px-1.5 text-[13px] leading-none text-muted select-none " +
@@ -90,6 +98,8 @@ interface MenuProps {
   trigger: HTMLElement;
   panelRef: React.RefObject<HTMLDivElement | null>;
   describedBy?: string;
+  /** The menu is placed again when this changes, because its height does. */
+  entries: number;
   onClose: () => void;
   focusEditor: () => void;
   children: ReactNode;
@@ -105,7 +115,7 @@ function focusNext(list: HTMLElement[], from: Element | null, step: 1 | -1) {
   list[(i + step + list.length) % list.length]?.focus();
 }
 
-function Menu({ label, trigger, panelRef: ref, describedBy, onClose, focusEditor, children }: MenuProps) {
+function Menu({ label, trigger, panelRef: ref, describedBy, entries, onClose, focusEditor, children }: MenuProps) {
   const [initial] = useState<{ left: number; top: number }>(() => {
     const r = trigger.getBoundingClientRect();
     return { left: r.left, top: r.bottom + 4 };
@@ -128,8 +138,8 @@ function Menu({ label, trigger, panelRef: ref, describedBy, onClose, focusEditor
     };
     const w0 = place();
     if (el.offsetWidth !== w0) place();
-    menuItems(el)[0]?.focus({ preventScroll: true });
-  }, [trigger, ref]);
+  }, [trigger, ref, entries]);
+  useLayoutEffect(() => menuItems(ref.current)[0]?.focus({ preventScroll: true }), [ref]);
 
   const isOutside = useCallback((t: Node) => !ref.current?.contains(t) && !trigger.contains(t), [ref, trigger]);
 
@@ -214,7 +224,15 @@ const Glyph = ({ className, children }: { className: string; children: ReactNode
 
 const Separator = () => <div aria-hidden="true" className="my-1 h-px bg-hairline" />;
 
-export function FormatBar({ getView }: { getView: () => EditorView | null }) {
+interface Props {
+  getView: () => EditorView | null;
+  /** What `@` can name in the project's other files. */
+  otherReferences?: () => Promise<string[]>;
+  /** Scrolls the preview to this offset of the open file. */
+  onShowInPreview?: (offset: number, getText: () => string) => void;
+}
+
+export function FormatBar({ getView, otherReferences, onShowInPreview }: Props) {
   const barRef = useRef<HTMLDivElement>(null);
   const [active, setActive] = useState(0);
   const [menu, setMenu] = useState<MenuState | null>(null);
@@ -272,6 +290,11 @@ export function FormatBar({ getView }: { getView: () => EditorView | null }) {
     }
     const labels = kind === "ref" ? findLabels(getView()?.state.doc.toString() ?? "") : [];
     setMenu({ kind, trigger, labels });
+    if (kind !== "ref") return;
+    void otherReferences?.().then((names) => {
+      const others = names.filter((n) => !labels.includes(n));
+      if (others.length > 0) setMenu((m) => (m?.labels === labels ? { ...m, labels: [...labels, ...others].slice(0, MAX_LABELS) } : m));
+    });
   };
 
   const onBarKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
@@ -349,11 +372,14 @@ export function FormatBar({ getView }: { getView: () => EditorView | null }) {
     ["Subscript", subscript],
     ["Small caps", smallCaps],
   ];
-  const headings: Array<[string, 0 | 1 | 2 | 3, string]> = [
+  const headings: Array<[string, HeadingLevel, string]> = [
     ["Normal text", 0, ""],
     ["Heading 1", 1, "font-bold"],
     ["Heading 2", 2, "font-semibold"],
     ["Heading 3", 3, "font-medium"],
+    ["Heading 4", 4, ""],
+    ["Heading 5", 5, ""],
+    ["Heading 6", 6, ""],
   ];
 
   let menuBody: ReactNode = null;
@@ -391,6 +417,15 @@ export function FormatBar({ getView }: { getView: () => EditorView | null }) {
             </button>
           ))}
         </div>
+        <Separator />
+        <p aria-hidden="true" className="px-2.5 pt-1 text-[13px] leading-5 text-subtle">
+          Font
+        </p>
+        {FONTS.map((font) => (
+          <span key={font} className="contents">
+            {menuItem(<span><span className="sr-only">Font </span>{font}</span>, (s) => setFont(s, font))}
+          </span>
+        ))}
       </>
     );
   } else if (menu?.kind === "heading") {
@@ -409,7 +444,7 @@ export function FormatBar({ getView }: { getView: () => EditorView | null }) {
         {menu.labels.length === 0 ? (
           <>
             <p id={hintId} className="max-w-60 px-2.5 py-1.5 text-[13px] leading-5 text-subtle">
-              No labels in this file yet. Label a figure, then pick it here:
+              No labels yet. Label a figure, then pick it here:
             </p>
             <p className="px-2.5 pb-1.5 font-mono text-[13px] leading-5 text-muted">
               #figure(rect(), caption: [A box]) &lt;box&gt;
@@ -503,10 +538,23 @@ export function FormatBar({ getView }: { getView: () => EditorView | null }) {
             <path d="M4.25 13 7.75 3M8.25 13l3.5-10" />
           </svg>,
         )}
+        {onShowInPreview &&
+          cell(
+            "Show cursor in preview",
+            null,
+            () => {
+              const v = getView();
+              if (v) onShowInPreview(v.state.selection.main.head, () => v.state.doc.toString());
+            },
+            <svg {...ICON}>
+              <path d="M2 8h7M6.5 5.5 9 8l-2.5 2.5M8 2.75h5.25v10.5H8" />
+            </svg>,
+          )}
       </div>
       <span aria-hidden="true" className="w-[18px] shrink-0" />
       {menu && (
         <Menu
+          entries={menu.labels.length}
           label={menuLabel}
           trigger={menu.trigger}
           panelRef={panelRef}

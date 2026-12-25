@@ -25,7 +25,6 @@ export const paperTheme: Extension = EditorView.theme({
   "&": {
     backgroundColor: "var(--surface)",
     color: ink,
-    fontSize: "13px",
   },
   ".cm-scroller": {
     fontFamily: "var(--font-mono)",

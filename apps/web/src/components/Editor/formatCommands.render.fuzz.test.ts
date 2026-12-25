@@ -56,7 +56,7 @@ const POOL = 8;
 /** Failing cases shown per category (FUZZ_EXAMPLES overrides; handy when fixing the commands). */
 const EXAMPLES = Number(env.FUZZ_EXAMPLES ?? 3);
 const FONT_DIR = decodeURIComponent(new URL("../../../public/fonts/typst/", import.meta.url).pathname);
-const KNOWN_IGNORED = /^warning: (rect was ignored during HTML export|underline was ignored during MathML export)\s*$/;
+const KNOWN_IGNORED = /^warning: (rect was ignored during HTML export|underline was ignored during MathML export|heading of level 6 was transformed to .*)\s*$/;
 const HTML_WARNING = "html export is under active development and incomplete";
 
 type Compiler = ReturnType<typeof createTypstCompiler>;
@@ -345,7 +345,8 @@ function analyse(html: string): Rendered {
     }
     if (n.attrs.id !== undefined) anchors.push(`#${n.attrs.id}`);
     let target = cur;
-    const h = /^h([1-6])$/.exec(n.tag);
+    // Level 6 has no HTML tag of its own.
+    const h = /^h([1-7])$/.exec(n.attrs.role === "heading" ? `h${n.attrs["aria-level"]}` : n.tag);
     // A paragraph directly inside a list item (a wide list) is part of the item's block.
     const pInItem = n.tag === "p" && cur.kind.startsWith("li:") && parent?.tag === "li";
     if ((n.tag === "p" && !pInItem) || n.tag === "li" || h) {
@@ -862,7 +863,7 @@ const FORMAT_TAGS: Record<string, string> = {
   subscript: "sub",
   smallCaps: "sc",
 };
-const INLINE = [...Object.keys(FORMAT_TAGS), "setTextColour", "math", "toggleRaw", "insertReference"];
+const INLINE = [...Object.keys(FORMAT_TAGS), "setTextColour", "setFont", "math", "toggleRaw", "insertReference"];
 const LINE = ["setHeading", "toggleList"];
 const ALL_COMMANDS = [...INLINE, ...LINE];
 
@@ -874,6 +875,8 @@ function genCommand(g: Generated, preferLine = false): Cmd {
       const c = pick(commands.TYPST_COLOURS);
       return { name: `setTextColour(${c})`, base, group: "colour", run: call(base, c) };
     }
+    case "setFont":
+      return { name: base, base, group: "colour", run: call(base, "Noto Sans") };
     case "math":
       return { name: base, base, group: "literal", run: call(base) };
     case "toggleRaw":
@@ -883,7 +886,7 @@ function genCommand(g: Generated, preferLine = false): Cmd {
       return { name: `insertReference(${JSON.stringify(label)})`, base, group: "literal", run: call(base, label) };
     }
     case "setHeading": {
-      const l = pick([0, 1, 2, 3]);
+      const l = pick([0, 1, 2, 3, 4, 5, 6]);
       return { name: `setHeading(${l})`, base, group: "line", run: call(base, l) };
     }
     default: {
@@ -1241,7 +1244,9 @@ async function checkLine(c: Case, before: Rendered, after: Rendered): Promise<{ 
     sn = n - pn;
   }
   // Every block that doesn't overlap a target line stays identical, in order.
-  const prefixOk = pn <= m && A.slice(0, pn).every((x, i) => sameBlock(x, B[i]));
+  // A paragraph of nothing but boxes gets the text of a list in one of them that becomes raw.
+  const onlyBoxes = (x: Block, now?: Block) => x.kind === "p" && x.plain.trim() === "" && now?.kind === "p";
+  const prefixOk = pn <= m && A.slice(0, pn).every((x, i) => sameBlock(x, B[i]) || onlyBoxes(x, B[i]));
   const suffixOk = pn + sn <= m && A.slice(n - sn).every((x, i) => sameBlock(x, B[m - sn + i]));
   const M = B.slice(pn, m - sn);
   const MM = MA.blocks.slice(pn, m - sn);

@@ -55,6 +55,8 @@ pub enum PersistResult {
     OverQuota,
     /// The cap check failed; skip, stay dirty.
     CapCheckFailed,
+    /// The project was deleted: no write, the document is discarded.
+    ProjectGone,
     /// 1011, stay dirty.
     WriteFailed { code: String },
 }
@@ -83,8 +85,8 @@ fn error_code(msg: &str) -> &'static str {
     }
 }
 
-/// Whether the project's owner is a guest. A missing project is not a guest.
-async fn is_guest_owned(db: &Db, project_id: &str) -> Result<bool, crate::error::AppError> {
+/// Whether the project's owner is a guest; None: there is no such project.
+async fn owner_is_guest(db: &Db, project_id: &str) -> Result<Option<bool>, crate::error::AppError> {
     let id = project_id.to_owned();
     db.call(move |c| {
         let provider: Option<String> = c
@@ -93,7 +95,7 @@ async fn is_guest_owned(db: &Db, project_id: &str) -> Result<bool, crate::error:
             )?
             .query_row([id], |r| r.get(0))
             .optional()?;
-        Ok(provider.as_deref() == Some("guest"))
+        Ok(provider.map(|p| p == "guest"))
     })
     .await
     .map_err(|e| crate::error::AppError::Internal(e.to_string()))
@@ -101,7 +103,11 @@ async fn is_guest_owned(db: &Db, project_id: &str) -> Result<bool, crate::error:
 
 /// Whether the write would exceed a guest storage limit (the owner is re-checked: one who is no
 /// longer a guest has none).
-async fn over_guest_caps(deps: &PersistDeps, job: &PersistJob) -> Result<bool, crate::error::AppError> {
+async fn over_guest_caps(
+    deps: &PersistDeps,
+    job: &PersistJob,
+    guest_now: Result<Option<bool>, crate::error::AppError>,
+) -> Result<bool, crate::error::AppError> {
     if !job.owner_is_guest {
         return Ok(false);
     }
@@ -110,7 +116,7 @@ async fn over_guest_caps(deps: &PersistDeps, job: &PersistJob) -> Result<bool, c
     let over = tokio::task::spawn_blocking(move || guest_write_limit_error(&storage, &p, &f, n))
         .await
         .map_err(crate::error::AppError::internal)??;
-    Ok(over.is_some() && is_guest_owned(&deps.db, &job.project_id).await?)
+    Ok(over.is_some() && guest_now? == Some(true))
 }
 
 /// Write one snapshot.
@@ -119,7 +125,12 @@ pub async fn run(deps: &PersistDeps, job: PersistJob) -> PersistResult {
         LockMode::Acquire => Some(deps.locks.lock(&job.project_id).await),
         LockMode::HeldByCaller => None,
     };
-    match over_guest_caps(deps, &job).await {
+    let guest_now = owner_is_guest(&deps.db, &job.project_id).await;
+    // A socket authorized just before the delete can open the document after it: its save must not bring the folder back.
+    if matches!(guest_now, Ok(None)) {
+        return PersistResult::ProjectGone;
+    }
+    match over_guest_caps(deps, &job, guest_now).await {
         Err(e) => {
             tracing::error!(
                 "Yjs: guest cap check failed; not saving {} in project {} this time: {e}",
@@ -190,8 +201,8 @@ pub async fn run(deps: &PersistDeps, job: PersistJob) -> PersistResult {
 
 /// A failed owner lookup counts as guest.
 pub async fn owner_is_guest_or_unknown(db: &Db, project_id: &str) -> bool {
-    match is_guest_owned(db, project_id).await {
-        Ok(g) => g,
+    match owner_is_guest(db, project_id).await {
+        Ok(g) => g == Some(true),
         Err(e) => {
             tracing::error!("Yjs: owner lookup failed for project {project_id}; assuming a guest owner: {e}");
             true

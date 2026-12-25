@@ -15,6 +15,8 @@ export interface JumpState {
   mount(raw: RawJump | null): void;
   /** Record a project file's text (BOM stripped). */
   setSource(path: string, text: string): void;
+  /** The recorded texts by path. */
+  readonly sources: ReadonlyMap<string, string>;
   /** A successful preview compile: snapshot sources, take a new serial and return it. */
   compileOk(): number;
   /** A successful PDF compile: clear if sources differ from the compiled snapshot. */
@@ -69,6 +71,7 @@ export function createJumpState(base: number = 1 + Math.floor(Math.random() * (2
   }
 
   return {
+    sources,
     mount(raw) {
       sources.clear();
       clear(raw);

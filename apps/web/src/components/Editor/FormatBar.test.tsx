@@ -106,9 +106,12 @@ describe("FormatBar", () => {
     expect(named("Text style").getAttribute("aria-expanded")).toBe("true");
     expect(items().map(label)).toEqual([
       "Strikethrough", "Highlight", "Superscript", "Subscript", "Small caps", "Red", "Orange", "Green", "Blue", "Purple", "Gray",
+      "Font Libertinus Serif", "Font New Computer Modern", "Font Noto Sans", "Font DejaVu Sans Mono",
     ]);
     expect(focused()).toBe("Strikethrough");
     await key("ArrowUp");
+    expect(focused()).toBe("Font DejaVu Sans Mono");
+    for (let i = 0; i < 4; i++) await key("ArrowUp");
     expect(focused()).toBe("Red");
     await key("ArrowLeft");
     expect(focused()).toBe("Gray");
@@ -116,15 +119,14 @@ describe("FormatBar", () => {
     await key("ArrowRight");
     expect(focused()).toBe("Orange");
     await key("ArrowDown");
-    expect(focused()).toBe("Strikethrough");
-    await key("ArrowDown");
-    expect(focused()).toBe("Highlight");
+    expect(focused()).toBe("Font Libertinus Serif");
   });
 
   it.each(["Escape", "Tab"])("closes the menu on %s and focuses its button", async (name) => {
     await click(named("Heading"));
     expect(items().map((i) => i.textContent)).toEqual([
       "Normal textCtrl+Alt+0", "Heading 1Ctrl+Alt+1", "Heading 2Ctrl+Alt+2", "Heading 3Ctrl+Alt+3",
+      "Heading 4Ctrl+Alt+4", "Heading 5Ctrl+Alt+5", "Heading 6Ctrl+Alt+6",
     ]);
     await key(name);
     expect(menu()).toBeNull();
@@ -190,7 +192,22 @@ describe("FormatBar", () => {
     view.dispatch({ changes: { from: 0, to: view.state.doc.length } });
     await click(named("Reference"));
     expect(items().map(label)).toEqual(["Insert @"]);
-    expect(document.getElementById(menu()!.getAttribute("aria-describedby")!)!.textContent).toContain("No labels in this file yet");
+    expect(document.getElementById(menu()!.getAttribute("aria-describedby")!)!.textContent).toContain("No labels yet");
+  });
+
+  it("adds the references of the project's other files to the menu", async () => {
+    await act(async () => root.render(<FormatBar getView={() => view} otherReferences={async () => ["knuth84", "box"]} />));
+    await click(named("Reference"));
+    expect(items().map(label)).toEqual(["Insert @", "@box", "@knuth84"]);
+  });
+
+  it("shows the cursor's place in the preview", async () => {
+    const show = vi.fn();
+    await act(async () => root.render(<FormatBar getView={() => view} onShowInPreview={show} />));
+    view.dispatch({ selection: { anchor: 5 } });
+    await click(named("Show cursor in preview"));
+    expect(show.mock.calls[0]![0]).toBe(5);
+    expect(show.mock.calls[0]![1]()).toBe(view.state.doc.toString());
   });
 
   it("says for 3 seconds why it can't format, also when a shortcut was refused", async () => {

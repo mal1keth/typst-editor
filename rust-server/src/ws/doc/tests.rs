@@ -527,6 +527,21 @@ async fn discard_saves_nothing_and_closes_1008() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_save_after_the_project_was_deleted_brings_nothing_back() {
+    let w = world();
+    let tx = spawn_doc(&w, 1, 50, 60_000, "");
+    let mut a = attach(&tx, 1, Some("u"), Permission::Write).await;
+    let (da, ta) = client(&a.next_of("sync").await.unwrap(), 82);
+    w.st.db.call_blocking(|c| Ok(c.execute("DELETE FROM projects WHERE id = 'p'", [])?)).unwrap();
+    w.st.storage.delete_project_dir("p").unwrap();
+    ta.insert(&mut da.transact_mut(), 0, "D");
+    send(&tx, &a, frame(&whole(&da), Some(1), None, None));
+    assert_eq!(a.next_of("saved").await, Err((1008, proto::FILE_DELETED.to_owned())));
+    until(|| tx.is_closed()).await;
+    assert!(!w.st.storage.project_dir("p").unwrap().exists());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_flush_under_the_callers_guard_writes_without_waiting() {
     let w = world();
     let tx = spawn_doc(&w, 1, 50, 60_000, "");

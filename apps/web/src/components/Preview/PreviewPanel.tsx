@@ -731,7 +731,7 @@ export const PreviewPanel = memo(function PreviewPanel({
     if (outX) el.scrollLeft = Math.max(0, px - el.clientWidth / 2);
     marker.show({ page: reveal.page, x: reveal.x, y: reveal.y }, host);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [reveal]);
+  }, [reveal, containerWidth]);
 
   // Auto-hide overlays after 3s without scrolling or pointer movement
   const [overlaysVisible, setOverlaysVisible] = useState(true);

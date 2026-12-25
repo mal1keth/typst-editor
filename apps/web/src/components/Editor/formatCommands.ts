@@ -14,6 +14,7 @@ import type { Leaf, TNode } from "./typstSyntax";
  */
 
 export type FormatFn = (state: EditorState) => FormatResult;
+export type HeadingLevel = 0 | 1 | 2 | 3 | 4 | 5 | 6;
 export type TypstColour = "red" | "orange" | "green" | "blue" | "purple" | "gray";
 
 export const TYPST_COLOURS: readonly TypstColour[] = ["red", "orange", "green", "blue", "purple", "gray"];
@@ -737,6 +738,8 @@ function runWrap(state: EditorState, cmd: WrapCommand): FormatResult {
     if (cmd.mathFunction && equationAround(root, t.from, t.to)) {
       const call = innermost(mathOwn, t, true);
       if (call) return firstValid(state, [unwrapEdit(range, call)]);
+      // `bold()` doesn't compile until something is typed into it.
+      if (t.from === t.to) return refuse("only whitespace at the cursor in maths");
       const why = mathProblem(ctx, t.from, t.to);
       if (why) return refuse(why);
       if (text.charAt(t.to) === "(") return refuse("the selection is a maths function's name");
@@ -812,53 +815,111 @@ export function toggleFunction(state: EditorState, name: string): FormatResult {
   });
 }
 
-interface ColourNode extends OwnNode {
-  identFrom: number;
-  identTo: number;
-  colour: string;
+interface TextArgNode extends OwnNode {
+  valueFrom: number;
+  valueTo: number;
+  value: string;
 }
 
-/** `#text(fill: C)[…]` calls with one of the bar's colours. */
-function colourNodes(root: TNode, text: string): ColourNode[] {
-  const out: ColourNode[] = [];
+/** `#text(key: value)[…]` calls whose value the bar could have written. */
+function textArgNodes(root: TNode, text: string, key: string, ours: (value: TNode, source: string) => boolean): TextArgNode[] {
+  const out: TextArgNode[] = [];
   for (const n of callNodes(root, text, "text", false)) {
     const args = n.call.children.at(-1)!.children;
     if (args.map((c) => c.kind).join(",") !== "LeftParen,Named,RightParen,ContentBlock") continue;
-    const key = args[1]!.children[0];
+    const name = args[1]!.children[0];
     const value = args[1]!.children.at(-1);
-    if (!key || text.slice(key.from, key.to) !== "fill" || value?.kind !== "Ident") continue;
-    const colour = text.slice(value.from, value.to);
-    if (!(TYPST_COLOURS as readonly string[]).includes(colour)) continue;
-    out.push({ ...n, identFrom: value.from, identTo: value.to, colour });
+    if (!name || !value || text.slice(name.from, name.to) !== key) continue;
+    const source = text.slice(value.from, value.to);
+    if (ours(value, source)) out.push({ ...n, valueFrom: value.from, valueTo: value.to, value: source });
   }
   return out;
 }
 
-export function setTextColour(state: EditorState, colour: TypstColour): FormatResult {
-  const ctx = context(state.doc);
-  const wrappers = colourNodes(ctx.root, ctx.text);
+function setTextArg(state: EditorState, ctx: Ctx, wrappers: TextArgNode[], key: string, value: string): FormatResult {
   const wrap = (range: SelectionRange, t: Target) =>
-    callForms("text", `#text(fill: ${colour})[`).map((f) => wrapEdit(range, t.from, t.to, f));
-  const recolour = (range: SelectionRange, node: ColourNode): Edit => ({
-    changes: [{ from: node.identFrom, to: node.identTo, insert: colour }],
-    from: node.identFrom,
-    to: node.identTo,
+    callForms("text", `#text(${key}: ${value})[`).map((f) => wrapEdit(range, t.from, t.to, f));
+  const rewrite = (range: SelectionRange, node: TextArgNode): Edit => ({
+    changes: [{ from: node.valueFrom, to: node.valueTo, insert: value }],
+    from: node.valueFrom,
+    to: node.valueTo,
     expect: () => ({ type: "replace" }),
     select: (cs) => mapRange(range, cs),
   });
-  // D-058(a): colour never unformats; each segment is recoloured or wrapped.
+  // D-058(a): this never unformats; each segment gets the new value or is wrapped.
   const segment = (seg: SelectionRange, t: Target): SegmentPlan => {
     const n = innermost(wrappers, t, true);
-    if (n?.colour === colour) return { formatted: true, undo: [], apply: [] };
-    return { formatted: false, undo: [], apply: n ? [recolour(seg, n)] : wrap(seg, t) };
+    if (n?.value === value) return { formatted: true, undo: [], apply: [] };
+    return { formatted: false, undo: [], apply: n ? [rewrite(seg, n)] : wrap(seg, t) };
   };
   const outcomes = inlineOutcomes(state, ctx, { expandWord: true, snap: true, segment }, (range, t) => {
-    // D-040 point 2 / D-027: inside an existing colour wrapper, replace only the colour.
+    // D-040 point 2 / D-027: inside an existing wrapper, replace only the value.
     const node = innermost(wrappers, t, false);
-    if (node?.colour === colour) return { type: "none" };
-    return firstValid(state, node ? [recolour(range, node)] : wrap(range, t));
+    if (node?.value === value) return { type: "none" };
+    return firstValid(state, node ? [rewrite(range, node)] : wrap(range, t));
   });
   return finish(state, outcomes);
+}
+
+export function setTextColour(state: EditorState, colour: TypstColour): FormatResult {
+  const ctx = context(state.doc);
+  const ours = (value: TNode, source: string) => value.kind === "Ident" && (TYPST_COLOURS as readonly string[]).includes(source);
+  return setTextArg(state, ctx, textArgNodes(ctx.root, ctx.text, "fill", ours), "fill", colour);
+}
+
+/** The last `#set text(font: …)` before `pos` that reaches it, and its font. */
+function fontRule(ctx: Ctx, pos: number): { rule: TNode; font: TNode } | null {
+  const source = (n: TNode | undefined) => n && ctx.text.slice(n.from, n.to);
+  let found: { rule: TNode; font: TNode } | null = null;
+  walk(ctx.root, (rule, parent) => {
+    if (rule.kind !== "SetRule" || parent?.kind !== "Markup" || rule.from > pos || parent.to < pos) return;
+    if (source(rule.children.find((c) => c.kind === "Ident")) !== "text") return;
+    const args = rule.children.find((c) => c.kind === "Args")?.children ?? [];
+    const font = args.find((c) => c.kind === "Named" && source(c.children[0]) === "font")?.children.at(-1);
+    if (font) found = { rule, font };
+  });
+  return found;
+}
+
+/** The line starts where a rule could go to reach the text at `pos`: its own block's, then those further up. */
+function rulePlaces(state: EditorState, ctx: Ctx, pos: number): number[] {
+  const line = state.doc.lineAt(pos);
+  // A cursor after the text, or in a comment there, still belongs to it.
+  const at = line.from + line.text.slice(0, pos - line.from).replace(/(^|\s)\/\/.*$|\s+$/, "").length;
+  const own = ctx.blocks.findLast((b) => b.from <= at && at <= b.to);
+  const starts = [own?.from ?? pos, ...ctx.blocks.map((b) => b.from)];
+  const outside: TNode[] = [];
+  walk(ctx.root, (n) => {
+    if (n.kind !== "Markup") return;
+    if (n.from <= pos && pos <= n.to) starts.push(...n.children.filter((c) => c.from <= pos && pos <= c.to).map((c) => c.from));
+    else outside.push(n);
+  });
+  const places = new Set(starts.map((p) => state.doc.lineAt(p).from).sort((a, b) => b - a));
+  const first = state.doc.lineAt(starts[0]!).from;
+  return [...places].filter((p) => p <= first && !outside.some((n) => n.from <= p && p <= n.to)).slice(0, 10);
+}
+
+/** Sets a selection in a font; without one, the text from the cursor's paragraph on, with a `#set` rule. */
+export function setFont(state: EditorState, font: string): FormatResult {
+  const ctx = context(state.doc);
+  const value = `"${font}"`;
+  if (state.selection.ranges.some((r) => !r.empty)) {
+    return setTextArg(state, ctx, textArgNodes(ctx.root, ctx.text, "font", (v) => v.kind === "Str"), "font", value);
+  }
+  const range = state.selection.main;
+  const found = fontRule(ctx, range.head);
+  if (found && ctx.text.slice(found.font.from, found.font.to) === value) return null;
+  const edit = (change: Change, from: number, to: number): Edit => ({
+    changes: [change],
+    from,
+    to,
+    expect: () => ({ type: "setRule" }),
+    select: (cs) => mapRange(range, cs),
+  });
+  const edits = found
+    ? [edit({ from: found.font.from, to: found.font.to, insert: value }, found.rule.from, found.rule.to)]
+    : rulePlaces(state, ctx, range.head).map((at) => edit({ from: at, to: at, insert: `#set text(font: ${value})\n` }, at, at));
+  return finish(state, [firstValid(state, edits)]);
 }
 
 // ---------------------------------------------------------------- line commands
@@ -1052,7 +1113,7 @@ function lineRefusal(
   return null;
 }
 
-export function setHeading(state: EditorState, level: 0 | 1 | 2 | 3): FormatResult {
+export function setHeading(state: EditorState, level: HeadingLevel): FormatResult {
   const ctx = context(state.doc);
   const lines = touchedLines(state);
   const multi = lines.length > 1;
@@ -1249,20 +1310,6 @@ export function insertReference(state: EditorState, label: string | null): Forma
     ]);
   });
   return finish(state, outcomes);
-}
-
-/** D-030(f): blank out comments and raw text so labels inside them are ignored. */
-function blankNonMarkup(text: string): string {
-  return text.replace(/\/\/[^\n]*|\/\*[\s\S]*?(?:\*\/|$)|```[\s\S]*?(?:```|$)|`[^`\n]*`/g, " ");
-}
-
-export function findLabels(text: string): string[] {
-  const seen = new Set<string>();
-  for (const m of blankNonMarkup(text).matchAll(/<([\p{L}\p{M}\p{N}_][\p{L}\p{M}\p{N}_\-.:]*)>/gu)) {
-    seen.add(m[1]!);
-    if (seen.size >= 50) break;
-  }
-  return [...seen];
 }
 
 export const bold: FormatFn = (s) => toggleMarkup(s, "*", "*");

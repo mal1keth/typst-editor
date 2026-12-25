@@ -95,6 +95,20 @@ export function useSourceJump({ jumpFromClick, locateCursor, allFiles, activeFil
     }, 150);
   }, [showAt]);
 
+  /** Scrolls the preview to a place in the open file, whatever the window's width. */
+  const showInPreview = useCallback(async (offset: number, getText: () => string) => {
+    const path = latest.current.activeFilePath;
+    const text = getText();
+    const seq = ++cursorSeqRef.current;
+    const activity = activityRef.current;
+    // An empty line or one of code draws nothing itself: the text before it is where it belongs.
+    for (let at = offset, lines = 0; path && at >= 0 && lines < 30; at = at > 0 ? text.lastIndexOf("\n", at - 1) : -1, lines++) {
+      const [place] = await locateRef.current(path, at, text);
+      if (seq !== cursorSeqRef.current || activity !== activityRef.current) return;
+      if (place) return showAt(place);
+    }
+  }, [showAt]);
+
   useEffect(
     () => () => {
       if (cursorTimerRef.current) clearTimeout(cursorTimerRef.current);
@@ -130,7 +144,8 @@ export function useSourceJump({ jumpFromClick, locateCursor, allFiles, activeFil
   return {
     onPageClick: enabled ? onPageClick : undefined,
     onCursorActivity: enabled ? onCursorActivity : undefined,
-    reveal: enabled ? reveal : null,
+    showInPreview,
+    reveal: showHistory ? null : reveal,
     jumpTo: pendingJump?.path === activeFilePath ? pendingJump : null,
     onJumpApplied,
     jumpToSource,
