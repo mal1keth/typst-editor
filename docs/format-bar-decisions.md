@@ -1351,6 +1351,19 @@ Decision:
   - A cut is valid only where the boundary is a Parbreak directly in the root Markup: not inside a content
     block, raw, equation or code.
   - If there are no valid cut points, parse the whole document.
+  - A Parbreak before a comment is no cut point: an indented paragraph after the comment joins the list before it.
+  - **Amended 2026-12-25: what a region can't show.** Typst pairs `[` with `]` across any number of paragraphs, and
+    reads a `[` without its `]` as text, not as an error. So the whole document is parsed when it has a syntax error, or
+    when the region, before or after the edit, has an unpaired `[` or `]` at its top level. Bold on a paragraph `a [`
+    is such an edit: the `[` moves into the bold text, and the `]` it paired with becomes an error.
+    `formatValidate.slice.test.ts` has a row for each of these rules.
+  - Tried and too weak: parsing the whole document only when the region itself shows a syntax error (97 differences in
+    568,500 random edits, each a lone `[` that pairs with a stray `]` beyond the region).
+  - Checked against the whole-document check: 2,173,049 random edits and 248,696 edits the commands made in documents
+    full of brackets, no difference. Before the amendment the same edits gave 981 and 1,149 differences; of these, 483
+    and 944 let an edit through that breaks the document.
+  - Cost: in a 550,000-character document a bold click takes about 260-350 ms instead of 35-50 ms when the document has a
+    syntax error or an unpaired bracket stands next to the click.
 - **Equivalence test.** A new test, `formatValidate.equivalence.test.ts`, runs every candidate the D-043 and
   render fuzz generators produce (at least 5,000) through the sliced and the whole-document validator. The
   two decisions must be identical.
