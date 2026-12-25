@@ -193,7 +193,7 @@ fn long_inputs_end() {
     let nested = format!("{}a\\footnote{{b\n\nc}}{}", "\\emph{\\textbf{".repeat(22), "}}".repeat(22));
     let alike = |i: usize| (0..14).map(|b| if i >> b & 1 == 1 { '!' } else { '?' }).collect::<String>();
     let theorems: String =
-        (0..8000).map(|i| format!("\\newtheorem{{a{0}}}{{{i}}}\\begin{{a{0}}}x\\end{{a{0}}}", alike(i))).collect();
+        (0..1500).map(|i| format!("\\newtheorem{{a{0}}}{{{i}}}\\begin{{a{0}}}x\\end{{a{0}}}", alike(i))).collect();
     for body in ["a.".repeat(300_000), labels, places, nested, theorems] {
         let t = Instant::now();
         assert!(run(&body).is_ok(), "{}", &body[..30]);

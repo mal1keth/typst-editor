@@ -17,7 +17,7 @@
 Let $x_1, dots.h, x_n in RR^n$ with $norm(x) <= 1$, $alpha -> infinity$, $f colon A -> B$,
 $a\/b$, $x'' + y^ast.op$, $hat(theta)$, $overline(A B)$, $root(3, x + 1)$, $bold(v)^top$,
 $cal(O)(n log n)$, ${a divides b}$, $P(A|B)$, $n!$, and $1/2$.
-Here $a b c$ is a product and $"abc"$ a word. If $x > 0$, $2x$ is $"more than " x " itself"$.
+Here $a b c$ is a product and $"abc"$ a word. If $x > 0$, $2x$ is $"more than "x" itself"$.
 
 = Display
 
@@ -38,7 +38,7 @@ $
   g(x) &= 1 + x \
   &quad + x^2
 $ <eq:split>
-#tagged[$star.op$][$ hat(w) = argmin_w underbrace(ell (w))_"loss" + lambda abs(w)_1 $ <eq:star>]
+#tagged[$star.op$][$ hat(w) = argmin_w underbrace(ell (w), "loss") + lambda abs(w)_1 $ <eq:star>]
 $
   a + b + c \
   + d + e
