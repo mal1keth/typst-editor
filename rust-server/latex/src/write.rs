@@ -27,6 +27,8 @@ struct At {
     top: bool,
     /// Lists around this text.
     lists: usize,
+    /// One of them set its own numbering, which goes for the lists in it too.
+    set: bool,
     /// The mark that closes the text around this one.
     close: Option<char>,
 }
@@ -52,6 +54,9 @@ struct Pass {
     counters: BTreeMap<String, usize>,
     /// The definitions of the theorem functions.
     theorems: BTreeMap<String, String>,
+    /// The function for each theorem environment, and the names taken.
+    functions: HashMap<String, String>,
+    function_names: HashMap<String, usize>,
 }
 
 struct Writer<'a> {
@@ -404,7 +409,10 @@ impl Writer<'_> {
             Blk::Float { kind, body, caption, target, wide, here } => {
                 self.float(*kind, body, caption.as_deref(), *target, *wide, At { top: at.top && !here, ..at })
             }
-            Blk::Caption { text, .. } => format!("#align(center)[{}]", self.inlines(text, At::default())),
+            Blk::Caption { text, .. } => {
+                self.now.notes.push(("changed", format!("A caption lost its number: {}", plain_text(text)), Pos::NONE));
+                format!("#align(center)[{}]", self.inlines(text, At::default()))
+            }
             Blk::Part { .. } | Blk::Mini { .. } => {
                 let s = self.arrange(std::slice::from_ref(b));
                 match s.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
@@ -416,7 +424,6 @@ impl Writer<'_> {
             Blk::Verbatim { lang, text } => fenced(lang, text),
             Blk::Quote(v) => format!("#quote(block: true){}", self.content(v, at)),
             Blk::Theorem { env, title, body, target } => {
-                let name = theorem_function(env);
                 let th = doc.theorems.get(env).cloned().unwrap_or_default();
                 let kind = self.theorem_kind(&th.counter);
                 let mut o = vec![string(&th.name)];
@@ -436,11 +443,17 @@ impl Writer<'_> {
                     o.push("upright: true".into());
                 }
                 let def = format!("theorem-like({})", o.join(", "));
-                // `Theorem` and `theorem` would have the same name.
-                let mut name = name;
-                while self.now.theorems.get(&name).is_some_and(|d| *d != def) {
-                    name.push_str("-b");
-                }
+                let name = if let Some(n) = self.now.functions.get(env) {
+                    n.clone()
+                } else {
+                    let mut name = theorem_function(env);
+                    // `Theorem` and `theorem` would have the same name.
+                    if self.now.theorems.get(&name) != Some(&def) {
+                        name = unique(name, &mut self.now.function_names);
+                    }
+                    self.now.functions.insert(env.clone(), name.clone());
+                    name
+                };
                 self.now.theorems.insert(name.clone(), def);
                 let title = self.title(title.as_ref());
                 format!("#{name}{title}{}{}", self.content(body, at), self.label(*target))
@@ -500,7 +513,23 @@ impl Writer<'_> {
     }
 
     fn list(&mut self, kind: &ListKind, items: &[Item], at: At) -> String {
-        let deeper = At { lists: at.lists + usize::from(matches!(kind, ListKind::Numbers(..))), top: false, term: false, ..at };
+        let mut o = Vec::new();
+        if let ListKind::Numbers(p, start) = kind {
+            let p = p.as_deref().unwrap_or("1.");
+            if at.set || p != ["1.", "(a)", "i.", "A."][at.lists.min(3)] {
+                o.push(format!("numbering: {}, full: false", string(p)));
+            }
+            if at.set || *start != 1 {
+                o.push(format!("start: {start}"));
+            }
+        }
+        let deeper = At {
+            lists: at.lists + usize::from(matches!(kind, ListKind::Numbers(..))),
+            set: at.set || !o.is_empty(),
+            top: false,
+            term: false,
+            ..at
+        };
         let mut out: Vec<String> = Vec::new();
         for i in items {
             let mark = match kind {
@@ -523,15 +552,6 @@ impl Writer<'_> {
         }
         let loose = items.iter().any(|i| i.body.iter().filter(|b| matches!(b, Blk::Par(_))).count() > 1);
         let s = out.join(if loose { "\n\n" } else { "\n" });
-        let ListKind::Numbers(p, start) = kind else { return s };
-        let p = p.as_deref().unwrap_or("1.");
-        let mut o = Vec::new();
-        if p != ["1.", "(a)", "i.", "A."][at.lists.min(3)] {
-            o.push(format!("numbering: {}, full: false", string(p)));
-        }
-        if *start != 1 {
-            o.push(format!("start: {start}"));
-        }
         if o.is_empty() {
             return s;
         }

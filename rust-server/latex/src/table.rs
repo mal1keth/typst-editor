@@ -63,13 +63,20 @@ impl Table {
                 if !self.rows[y][i].up || to == y {
                     continue;
                 }
-                let x = start(&self.rows[y], i);
+                let (x, cols) = (start(&self.rows[y], i), self.rows[y][i].cols);
                 let above = &self.rows[to];
-                let j = (0..above.len().min(MAX_COLUMNS)).find(|j| start(above, *j) == x && above[*j].body.is_empty());
-                if let Some(j) = j {
-                    let empty =
-                        Cell { cols: self.rows[y][i].cols, rows: 1, fill: self.rows[y][i].fill.clone(), ..Cell::default() };
-                    self.rows[to][j] = std::mem::replace(&mut self.rows[y][i], empty);
+                // The empty cells above it, which can be more than one below a `\\multicolumn`.
+                let from = (0..above.len().min(MAX_COLUMNS)).find(|j| start(above, *j) == x);
+                let end = from.and_then(|j| (j..above.len()).find(|k| start(above, k + 1) >= x + cols));
+                let fits = |j: usize, k: usize| {
+                    start(above, k + 1) == x + cols && above[j..=k].iter().all(|c| c.body.is_empty() && c.rows == 1)
+                };
+                if let Some((j, k)) = from.zip(end).filter(|(j, k)| fits(*j, *k)) {
+                    let empty = Cell { cols, rows: 1, fill: self.rows[y][i].fill.clone(), ..Cell::default() };
+                    let cell = std::mem::replace(&mut self.rows[y][i], empty);
+                    self.rows[to].splice(j..=k, [cell]);
+                } else {
+                    self.rows[y][i].rows = 1;
                 }
             }
         }
@@ -104,7 +111,10 @@ impl Parser<'_> {
                     self.read(if ch == 'D' { "mmm" } else { "o" });
                     ('c', None)
                 }
-                'X' | 'Y' | 'Z' => ('l', Some("1fr".into())),
+                'X' | 'Y' | 'Z' => {
+                    self.x.opt();
+                    ('l', Some("1fr".into()))
+                }
                 'p' | 'm' | 'b' | 'w' | 'W' => {
                     let w = self.read(if matches!(ch, 'w' | 'W') { "mA" } else { "A" });
                     ('l', length_of(&w))
@@ -115,9 +125,14 @@ impl Parser<'_> {
                 }
                 '@' | '!' | '<' | '>' => {
                     let mut g = self.x.arg();
+                    if let Some(i) = g.iter().position(|t| t.is_cs("extracolsep")) {
+                        let end = g[i..].iter().position(|t| t.cat() == Some(Cat::Close)).map_or(g.len(), |n| i + n + 1);
+                        g.drain(i..end);
+                    }
                     let has = |n: &str| g.iter().any(|t| t.is_cs(n));
-                    if ch == '!' && has("vrule") {
+                    if matches!(ch, '!' | '@') && (has("vrule") || has("vline")) {
                         c.lines.push(c.align.len());
+                        continue;
                     }
                     if ch == '>' {
                         side = if has("centering") { Some('c') } else { has("raggedleft").then_some('r') };
@@ -140,6 +155,11 @@ impl Parser<'_> {
                         self.x.r.push_all(&sub);
                     }
                     continue;
+                }
+                ch if ch.is_ascii_alphabetic() => {
+                    self.x.group();
+                    self.x.report.add("unconverted", format!("The column type `{ch}`"), t.pos);
+                    ('l', None)
                 }
                 _ => continue,
             };
@@ -167,6 +187,9 @@ impl Parser<'_> {
             self.x.arg();
         }
         self.x.opt();
+        if matches!(base, "tabu" | "longtabu") && self.x.keyword(&["to", "spread"]).is_some() {
+            self.skip_length();
+        }
         let spec = if base == "tblr" { Vec::new() } else { self.x.arg() };
         let mut t = Table { cols: self.columns(&spec), size: self.size, ..Table::default() };
         let mut row: Vec<Cell> = Vec::new();
@@ -204,7 +227,7 @@ impl Parser<'_> {
                 body.extend(rest);
                 cell.cols = c.cols;
                 cell.align = c.align;
-                cell.rows = c.rows;
+                (cell.rows, cell.up) = (c.rows, c.up);
             }
             if let Some((n, up)) = self.multirow.take() {
                 (cell.rows, cell.up) = (n, up);

@@ -372,7 +372,7 @@ impl Writer<'_> {
                 return (format!("{pre}`{t}`{post}"), false);
             }
         }
-        let inner = self.inlines(core, At { lists: at.lists, ..At::default() });
+        let inner = self.inlines(core, At { lists: at.lists, set: at.set, ..At::default() });
         if bare {
             return (format!("{pre}{inner}{post}"), inner.ends_with([')', ']']) && post.is_empty());
         }

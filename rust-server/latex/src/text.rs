@@ -42,6 +42,8 @@ struct Algo {
     indent: usize,
     /// How many lines there are so far.
     lines: usize,
+    /// In an argument, where a comment ends no line.
+    inside: bool,
     /// algorithm2e, whose blocks are arguments.
     e2: bool,
 }
@@ -82,7 +84,8 @@ pub struct Parser<'a> {
     in_float: bool,
     sub_equation: Option<usize>,
     algo: Option<Algo>,
-    list_depth: usize,
+    /// The numbered lists around the text: the number of the item, and its label.
+    lists: Vec<(usize, String)>,
     /// From `\setcounter` inside a list.
     enum_start: Option<usize>,
     enum_last: usize,
@@ -309,7 +312,7 @@ pub fn parse(project: &Project, main: u16, limits: Limits, start: Instant) -> Re
         in_float: false,
         sub_equation: None,
         algo: None,
-        list_depth: 0,
+        lists: Vec::new(),
         enum_start: None,
         enum_last: 0,
         images: HashMap::new(),
@@ -338,7 +341,8 @@ pub fn parse(project: &Project, main: u16, limits: Limits, start: Instant) -> Re
 }
 
 impl Parser<'_> {
-    fn finish(mut self, mut blocks: Vec<Blk>, main: u16) -> Document {
+    fn finish(mut self, blocks: Vec<Blk>, main: u16) -> Document {
+        let mut blocks = environment::loose_captions(blocks, &self.targets);
         let cites = |b: &[Blk]| b.iter().any(|b| matches!(b, Blk::Bibliography | Blk::References(_)));
         // The references of a paper that came with only its .bbl.
         let has_bib = !self.bib_files.is_empty() && self.bib_files.iter().all(|f| self.x.project.find(f, &["bib"]).is_some());

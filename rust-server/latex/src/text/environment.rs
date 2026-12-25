@@ -14,10 +14,14 @@ pub(super) fn float_kind(name: &str) -> Option<FloatKind> {
     })
 }
 
-/// `\arabic*` or `\roman{enumi}` at `l[i]`: how Typst writes that counter, and where it ends.
-fn counter_at(l: &[Token], i: usize) -> Option<(char, usize)> {
+/// `\arabic*` or `\roman{enumi}` at `l[i]`: how Typst writes that counter, where it ends, and the
+/// depth of the list it counts when it says so.
+fn counter_at(l: &[Token], i: usize) -> Option<(char, usize, Option<usize>)> {
     let Tok::Cs(n) = &l[i].tok else { return None };
+    let depth = |s: &str| ["enumi", "enumii", "enumiii", "enumiv"].iter().position(|e| *e == s);
     let c = match &**n {
+        "theenumi" => return Some(('1', i + 1, Some(0))),
+        "theenumii" => return Some(('a', i + 1, Some(1))),
         "arabic" => '1',
         "roman" => 'i',
         "Roman" => 'I',
@@ -30,15 +34,28 @@ fn counter_at(l: &[Token], i: usize) -> Option<(char, usize)> {
         Some(Cat::Open) => l[i..].iter().position(|t| t.cat() == Some(Cat::Close)).map_or(l.len(), |n| i + n + 1),
         _ => i + 1 + usize::from(next.is_some_and(|t| t.is_ch('*'))),
     };
-    Some((c, end))
+    Some((c, end, depth(&plain(&l[i + 1..end]))))
 }
 
-/// The label `l` for item number `n`; None when it has no counter. `1` alone is one, as in `[Step 1]`.
-fn counted(l: &[Token], n: usize) -> Option<Vec<Token>> {
-    let named = (0..l.len()).find_map(|i| counter_at(l, i).map(|(c, end)| (i, c, end)));
-    let (i, c, end) = named.or_else(|| l.iter().position(|t| t.is_ch('1')).map(|i| (i, '1', i + 1)))?;
-    let number = number_text(&c.to_string(), n);
-    Some(l[..i].iter().cloned().chain(number.chars().map(Token::other)).chain(l[end..].iter().cloned()).collect())
+/// The label `l` with the numbers of the lists open now, the innermost last; None when it has no
+/// counter. `1` alone is one, as in `[Step 1]`.
+fn counted(l: &[Token], lists: &[(usize, String)]) -> Option<Vec<Token>> {
+    let named = (0..l.len()).any(|i| counter_at(l, i).is_some());
+    let bare = l.iter().position(|t| t.is_ch('1')).filter(|_| !named);
+    let mut out = Vec::new();
+    let mut found = false;
+    let mut i = 0;
+    while i < l.len() {
+        let Some((c, end, depth)) = counter_at(l, i).or((bare == Some(i)).then_some(('1', i + 1, None))) else {
+            out.push(l[i].clone());
+            i += 1;
+            continue;
+        };
+        let (n, _) = depth.and_then(|d| lists.get(d)).or(lists.last())?;
+        out.extend(number_text(&c.to_string(), *n).chars().map(Token::other));
+        (found, i) = (true, end);
+    }
+    found.then_some(out)
 }
 
 /// Gives each caption in `body` a float of its own, with what stands before it, or after it when
@@ -81,6 +98,30 @@ fn own_floats(body: Vec<Blk>, targets: &[Target]) -> Vec<Blk> {
         out.push(float(&mut part, text, target));
     }
     out.append(&mut part);
+    out
+}
+
+/// Makes a float of each caption in the text, with the picture or table before it.
+pub(super) fn loose_captions(blocks: Vec<Blk>, targets: &[Target]) -> Vec<Blk> {
+    if count_captions(&blocks) == 0 {
+        return blocks;
+    }
+    let mut out: Vec<Blk> = Vec::new();
+    for b in blocks {
+        match b {
+            Blk::Caption { .. } => {
+                let shown = |b: &Blk| match b {
+                    Blk::Par(v) => v.iter().all(|i| matches!(i, Inl::Image(_) | Inl::Space(_) | Inl::Break)),
+                    b => matches!(b, Blk::Table(_) | Blk::Mini { .. } | Blk::Part { .. }),
+                };
+                let mut part: Vec<Blk> = out.pop_if(|b| shown(b)).into_iter().collect();
+                part.push(b);
+                out.extend(own_floats(part, targets));
+            }
+            Blk::Aligned(how, body) if count_captions(&body) > 0 => out.push(Blk::Aligned(how, own_floats(body, targets))),
+            b => out.push(b),
+        }
+    }
     out
 }
 
@@ -171,8 +212,9 @@ impl Parser<'_> {
                 | "labeling"
                 | "tablenotes"
         );
-        // LaTeX counts only the numbered lists around this one.
-        self.list_depth += usize::from(numbered);
+        if numbered {
+            self.lists.push((1, String::new()));
+        }
         if base == "list" {
             self.x.arg();
             self.x.arg();
@@ -182,6 +224,10 @@ impl Parser<'_> {
         if numbered {
             let kv = key_values(&opts);
             let mut label = kv.iter().find(|(k, _)| k == "label").map(|(_, v)| v.clone());
+            if let Some((_, v)) = kv.iter().find(|(k, _)| k == "label*") {
+                let outer = self.lists.iter().rev().nth(1).map_or("", |l| &l.1);
+                label = Some(outer.chars().map(Token::other).chain(v.iter().cloned()).collect());
+            }
             for (k, v) in &kv {
                 match k.as_str() {
                     "start" => first = plain(v).parse().unwrap_or(1).min(MAX_START),
@@ -193,15 +239,21 @@ impl Parser<'_> {
                 label = Some(opts);
             }
             let from_macro = ["labelenumi", "labelenumii", "labelenumiii"]
-                .get(self.list_depth.wrapping_sub(1))
+                .get(self.lists.len() - 1)
                 .and_then(|n| self.x.body_of(n))
                 .map(<[Token]>::to_vec);
             if let Some(l) = label.or(from_macro) {
                 pattern = self.pattern(&l);
-                custom = Some(l).filter(|l| pattern.is_none() && counted(l, 1).is_some());
+                let other = (0..l.len())
+                    .find(|&i| matches!(&l[i].tok, Tok::Cs(n) if n.starts_with("the")) && counter_at(&l, i).is_none());
+                if let Some(t) = other.map(|i| &l[i]) {
+                    let what = format!("The number `{}` in the labels of a list", source(std::slice::from_ref(t)).trim());
+                    self.x.report.add("unconverted", what, t.pos);
+                }
+                custom = Some(l).filter(|l| pattern.is_none() && counted(l, &self.lists).is_some());
             }
-            if pattern.is_none() && self.list_depth > 1 {
-                pattern = Some(["1.", "(a)", "i.", "A."][(self.list_depth - 1).min(3)].into());
+            if pattern.is_none() && self.lists.len() > 1 {
+                pattern = Some(["1.", "(a)", "i.", "A."][(self.lists.len() - 1).min(3)].into());
             }
         }
         let mut items: Vec<Item> = Vec::new();
@@ -229,7 +281,10 @@ impl Parser<'_> {
             // Many short items take far more memory than their tokens.
             self.x.count(20);
             let own = self.x.opt();
-            let label = own.clone().or_else(|| custom.as_ref().and_then(|l| counted(l, n)));
+            if let Some(l) = self.lists.last_mut().filter(|_| numbered) {
+                l.0 = n;
+            }
+            let label = own.clone().or_else(|| custom.as_ref().and_then(|l| counted(l, &self.lists)));
             let label = label.map(|o| self.inlines_from(&o));
             any_label |= label.as_ref().is_some_and(|l| !l.is_empty());
             let t = if numbered {
@@ -240,8 +295,10 @@ impl Parser<'_> {
                 if own.is_none() {
                     n += 1;
                 }
-                let text = text.trim_end_matches('.').to_owned();
-                let t = self.new_target(TargetKind::Text(text));
+                let t = self.new_target(TargetKind::Text(text.trim_end_matches('.').to_owned()));
+                if let Some(l) = self.lists.last_mut() {
+                    l.1 = text;
+                }
                 self.cur = Some(t);
                 Some(t)
             } else {
@@ -257,8 +314,8 @@ impl Parser<'_> {
             items.push(Item { label, body });
         }
         self.cur = outer;
-        self.list_depth -= usize::from(numbered);
         if numbered {
+            self.lists.pop();
             self.enum_last = n.saturating_sub(1);
         }
         if items.is_empty() {
@@ -300,11 +357,14 @@ impl Parser<'_> {
         let mut s = String::new();
         let mut words = false;
         let counts = (0..l.len()).any(|i| counter_at(l, i).is_some());
+        let depth = self.lists.len();
         let mut i = 0;
         while i < l.len() {
             match &l[i].tok {
-                Tok::Cs(_) => {
-                    if let Some((c, end)) = counter_at(l, i) {
+                Tok::Cs(n) => {
+                    words |= n.starts_with("the");
+                    if let Some((c, end, of)) = counter_at(l, i) {
+                        words |= of.is_some_and(|d| d + 1 != depth);
                         s.push(c);
                         i = end;
                         continue;
@@ -422,6 +482,9 @@ impl Parser<'_> {
 
     pub(super) fn environment(&mut self, name: &str, pos: Pos, f: &mut Flow) {
         let base = name.trim_end_matches('*');
+        if self.x.verbatim.contains(name) {
+            return self.verbatim_env(name, f);
+        }
         // The author's theorems come first: `remark`, `example` and so on are theirs.
         if let Some(th) = self.x.theorems.get(name).cloned() {
             let title = self.x.opt().map(|o| self.inlines_from(&o)).filter(|t| !t.is_empty());
@@ -516,8 +579,15 @@ impl Parser<'_> {
             }
             "minipage" => {
                 let w = self.read("oooA");
-                let body = self.content();
-                f.block(Blk::Mini { body: self.lone_captions(body), width: length_of(&w) });
+                let mut body = self.content();
+                let part = |b: &Blk| matches!(b, Blk::Caption { target, .. } if self.targets[*target].kind == TargetKind::Part);
+                let width = length_of(&w);
+                if body.iter().any(part) {
+                    let (caption, target) = take_caption_target(&mut body).map_or((None, 0), |(c, t)| (Some(c), t));
+                    f.block(Blk::Part { body, caption, target, width });
+                } else {
+                    f.block(Blk::Mini { body: self.lone_captions(body), width });
+                }
             }
             "tabular" | "tabularx" | "tabulary" | "longtable" | "supertabular" | "xltabular" | "array" | "NiceTabular"
             | "tabu" | "longtabu" => {
@@ -581,7 +651,6 @@ impl Parser<'_> {
                 let v = self.content();
                 f.block(Blk::Quote(v));
             }
-            _ if self.x.verbatim.contains(name) => self.verbatim_env(name, f),
             "verbatim" | "Verbatim" | "alltt" | "lstlisting" | "minted" | "BVerbatim" | "verbatimtab" | "semiverbatim"
             | "code" | "python" | "Code" | "CodeInput" | "CodeOutput" | "Sinput" | "Soutput" => self.verbatim_env(name, f),
             "comment" | "ccsxml" | "CCSXML" | "filecontents" => {
@@ -768,7 +837,8 @@ impl Parser<'_> {
             }
         };
         if matches!(name, "lstlisting" | "minted" | "Verbatim") || self.x.verbatim.contains(name) {
-            if let Some(o) = self.x.opt() {
+            // On the next line `[` is code.
+            if let Some(o) = self.x.r.comes('[').then(|| self.x.opt()).flatten() {
                 take(self, &o);
                 self.escapes(&o);
             }
