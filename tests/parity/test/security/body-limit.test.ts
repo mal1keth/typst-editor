@@ -19,22 +19,9 @@ let db: Db | undefined;
 let P: string;
 let cookie: string;
 
-// The server may answer 413 and close while the client is still writing the body; the client then
-// sees EPIPE/ECONNRESET before it has read the answer. Retry such transport races a few times.
-async function retryReset<T>(fn: () => Promise<T>): Promise<T> {
-  for (let attempt = 1; ; attempt++) {
-    try {
-      return await fn();
-    } catch (err) {
-      const code = (err as { code?: string }).code;
-      if (attempt >= 5 || (code !== "EPIPE" && code !== "ECONNRESET")) throw err;
-    }
-  }
-}
-
 function bigPut(path: string, n: number, withCookie: boolean) {
   const body = jsonBody(n);
-  return retryReset(() => request(server, "PUT", path, {
+  return request(server, "PUT", path, {
     cookie: withCookie ? cookie : undefined,
     headers: {
       "content-type": "application/json",
@@ -42,65 +29,36 @@ function bigPut(path: string, n: number, withCookie: boolean) {
       "content-length": String(Buffer.byteLength(body)),
     },
     body,
-  }));
+  });
 }
 
-function postChunkedOnce(): Promise<{ status: number; body: string }> {
+/**
+ * Streams one byte more than the limit and leaves the request open: the server has then read all that was sent before
+ * it answers and closes, so no write can fail (EPIPE). It reads a body of a declared length to its end (D-045).
+ */
+function postChunked(): Promise<{ status: number; body: string }> {
   return new Promise((resolve, reject) => {
-    let result: { status: number; body: string } | undefined;
     const req = http.request({
       host: "127.0.0.1",
       port: server.port,
       method: "POST",
       agent: false,
       path: "/api/auth/login",
-      headers: {
-        "content-type": "application/json",
-        "transfer-encoding": "chunked",
-        "x-real-ip": "203.0.113.7",
-      },
+      headers: { "content-type": "application/json", "transfer-encoding": "chunked", "x-real-ip": "203.0.113.7" },
     });
     req.on("response", (res) => {
       const parts: Buffer[] = [];
-      const status = res.statusCode ?? 0;
-      result = { status, body: "" };
       res.on("data", (d: Buffer) => parts.push(d));
       res.on("end", () => {
-        result = { status, body: Buffer.concat(parts).toString("utf8") };
-        resolve(result);
+        resolve({ status: res.statusCode ?? 0, body: Buffer.concat(parts).toString("utf8") });
+        req.destroy();
       });
-      res.on("error", () => {
-        if (result) resolve({ status, body: Buffer.concat(parts).toString("utf8") });
-      });
+      res.on("error", reject);
     });
-    req.on("error", (err) => {
-      if (!result) reject(err);
-    });
-    void (async () => {
-      const chunk = Buffer.alloc(1048576, 0x61);
-      for (let i = 0; i < 12; i++) {
-        if (result) break;
-        if (!req.write(chunk)) {
-          await new Promise<void>((r) => {
-            const done = () => {
-              req.off("drain", done);
-              req.off("error", done);
-              req.off("response", done);
-              r();
-            };
-            req.once("drain", done);
-            req.once("error", done);
-            req.once("response", done);
-          });
-        }
-      }
-      if (!req.destroyed) req.end();
-    })();
+    req.on("error", reject);
+    req.write(Buffer.alloc(MAX, 0x61));
+    req.write("a");
   });
-}
-
-function postChunked() {
-  return retryReset(postChunkedOnce);
 }
 
 beforeAll(async () => {
