@@ -309,7 +309,8 @@ export function ProjectList({ onOpenProject }: Props) {
   };
 
   const hasDocuments = ownedRows.length > 0 || sharedRows.length > 0;
-  const empty = loaded && !listError && !hasDocuments;
+  // The form moves when this changes, which would end the imports of the notice in it.
+  const empty = loaded && !listError && !hasDocuments && !converted;
   const multipleSections = [ownedRows, sharedRows, templateRows].filter((l) => l.length > 0).length > 1;
   const canImport = !isGuest && !!user?.hasGithub;
 

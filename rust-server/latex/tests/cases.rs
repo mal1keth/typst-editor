@@ -507,7 +507,7 @@ fn documents_in_folders() {
 #[test]
 fn versions_of_a_paper() {
     let doc = |body: &str| format!("\\documentclass{{article}}\\begin{{document}}{body}\\end{{document}}").into_bytes();
-    let files = vec![
+    let mut files = vec![
         ("main.tex".to_owned(), doc("\\cite{a}\\bibliography{refs}")),
         ("main.bbl".into(), b"\\begin{thebibliography}{1}\\bibitem{a} Work\\end{thebibliography}".to_vec()),
         ("v/paper.tex".into(), doc("\\graphicspath{{figs/}}\\includegraphics{p}\\cite{a}\\bibliography{refs}")),
@@ -518,6 +518,11 @@ fn versions_of_a_paper() {
     let of = |path: &str| convert_document(files.clone(), Some(path.to_owned()), Limits::default()).unwrap();
     let paper = of("v/paper.tex");
     assert!(text(&paper).contains("v/figs/p.eps") && text(&paper).contains("Work] <a>"), "{}", text(&paper));
+    assert_eq!(text(&of("supplement.tex")), "More.");
+    // Whatever its name.
+    files[1].0 = "output.bbl".into();
+    let of = |path: &str| convert_document(files.clone(), Some(path.to_owned()), Limits::default()).unwrap();
+    assert!(text(&of("main.tex")).contains("Work] <a>"));
     assert_eq!(text(&of("supplement.tex")), "More.");
 }
 

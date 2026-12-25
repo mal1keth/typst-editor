@@ -3,7 +3,7 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { MemoryRouter } from "react-router";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { api, ApiError, type LatexImport } from "@/lib/api";
+import { api, ApiError, type LatexImport, type ProjectWithRole } from "@/lib/api";
 import { ProjectList } from "./ProjectList";
 
 let root: Root;
@@ -118,6 +118,26 @@ it("stops importing the other documents at a limit, and when the page is left", 
   await act(async () => root.unmount());
   await act(async () => done({ id: "p2", name: "On x (a)", report: [], documents: [] } as never));
   expect(send).toHaveBeenCalledTimes(3);
+});
+
+it("goes on with the other documents after the only project is deleted", async () => {
+  const owned: ProjectWithRole[] = [{ id: "p1", name: "On x" } as ProjectWithRole];
+  vi.mocked(api.projects.list).mockImplementation(async () => ({ owned: [...owned], collaborated: [] }));
+  vi.spyOn(api.projects, "delete").mockResolvedValue({ ok: true } as never);
+  vi.stubGlobal("confirm", () => true);
+  const send = importsAs([], ["a.tex", "b.tex"]);
+  await pick("LaTeX file");
+  const press = (label: string) =>
+    act(async () => [...host.querySelectorAll("button")].find((b) => b.textContent === label)!.click());
+  owned.length = 0;
+  await press("Delete");
+  expect(openButton()).toBeUndefined();
+  send.mockImplementation(async (_file, _name, path) => {
+    owned.push({ id: path, name: path } as ProjectWithRole);
+    return { id: path, name: path, report: [], documents: [] } as never;
+  });
+  await press("Import all");
+  expect(host.querySelector("[role=group] [role=status]")!.textContent).toBe("2 of 2 imported.");
 });
 
 it("replaces the report of the last import with the error of the next", async () => {
