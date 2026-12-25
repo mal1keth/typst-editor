@@ -339,6 +339,8 @@ export function EditorLayout({
   const autoPulledRepoRef = useRef<string | null>(null);
   useEffect(() => {
     if (shareToken || templateSlug || !linkedRepo || autoPulledRepoRef.current === linkedRepo) return;
+    // The first render still has the project that was open before this one.
+    if (useProjectStore.getState().currentProject?.githubRepoFullName !== linkedRepo) return;
     autoPulledRepoRef.current = linkedRepo;
 
     (async () => {
@@ -368,7 +370,12 @@ export function EditorLayout({
   }, [projectId, linkedRepo, shareToken, templateSlug, reloadPulledProject]);
 
   // A pull that answers after the editor closed must not load its project again.
-  useEffect(() => () => void (autoPulledRepoRef.current = null), []);
+  useEffect(
+    () => () => {
+      autoPulledRepoRef.current = null;
+    },
+    [],
+  );
 
   // D-302, D-320: warn before closing a tab whose edits are in neither a synced
   // collaboration nor an HTTP save: typing before the first sync, or after it
