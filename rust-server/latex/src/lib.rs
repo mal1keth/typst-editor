@@ -113,7 +113,7 @@ impl Report {
 
 #[derive(Debug)]
 pub struct Converted {
-    /// `main.typ` first.
+    /// The main file first.
     pub files: Vec<(String, Vec<u8>)>,
     /// The document's title as plain text.
     pub title: Option<String>,

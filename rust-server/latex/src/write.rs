@@ -33,6 +33,9 @@ struct At {
     close: Option<char>,
 }
 
+/// A file of this many bytes is one whose place the reader will ask about.
+const LONG: usize = 2000;
+
 const TOO_LARGE: &str = "The converted document is too large";
 
 /// What one pass over the document finds out.
@@ -60,10 +63,16 @@ struct Pass {
     /// The function for each theorem environment, and the names taken.
     functions: HashMap<String, String>,
     function_names: HashMap<String, usize>,
+    /// The text of each file that the document includes, by path.
+    files: BTreeMap<String, String>,
 }
 
 struct Writer<'a> {
+    project: &'a Project,
     doc: &'a Document,
+    /// The paths of the main file and of the template.
+    main: String,
+    template: String,
     /// Typst names for the labels of each target, and for the citation keys that have an entry.
     names: HashMap<usize, String>,
     keys: HashMap<String, String>,
@@ -111,6 +120,37 @@ fn unique(name: String, taken: &mut HashMap<String, usize>) -> String {
             taken.insert(n.clone(), 1);
             return n;
         }
+    }
+}
+
+/// A path from the top of the project, in marks until it is known which file it stands in (`placed`).
+fn path(p: &str) -> String {
+    string(&format!("\u{e010}{p}\u{e011}"))
+}
+
+/// `text` with its paths as they are written in the file at `file`.
+fn placed(text: &str, file: &str) -> String {
+    let file = string(file);
+    let dir: Vec<&str> = file[1..].split('/').collect();
+    let mut parts = text.split('\u{e010}');
+    let mut out = parts.next().unwrap_or_default().to_owned();
+    for p in parts {
+        let (to, rest) = p.split_once('\u{e011}').unwrap_or((p, ""));
+        let to: Vec<&str> = to.split('/').collect();
+        let same = dir[..dir.len() - 1].iter().zip(&to[..to.len() - 1]).take_while(|(a, b)| a == b).count();
+        out.push_str(&"../".repeat(dir.len() - 1 - same));
+        out.push_str(&to[same..].join("/"));
+        out.push_str(rest);
+    }
+    out
+}
+
+/// The kind of list that `v` starts or ends with.
+fn list_at(v: Option<&Blk>, end: bool) -> Option<std::mem::Discriminant<ListKind>> {
+    match v? {
+        Blk::List { kind, .. } => Some(std::mem::discriminant(kind)),
+        Blk::File(_, v) => list_at(if end { v.last() } else { v.first() }, end),
+        _ => None,
     }
 }
 
@@ -171,7 +211,7 @@ fn theorem_function(env: &str) -> String {
     }
 }
 
-/// The whole project: `main.typ`, `template.typ`, the bibliography, the images and the report.
+/// The whole project: the document's files, `template.typ`, the bibliography, the images and the report.
 pub fn project(project: &Project, doc: Document, limits: Limits, start: Instant) -> Result<Converted, Error> {
     // Citation keys and labels as Typst labels.
     let mut taken = HashMap::new();
@@ -185,8 +225,12 @@ pub fn project(project: &Project, doc: Document, limits: Limits, start: Instant)
     let names = labels.map(|(i, l)| (i, unique(label_name(l), &mut taken))).collect();
     let has_bib = !doc.bib.is_empty();
     let with_author = doc.listed.iter().filter(|(_, author)| *author).count();
+    let main = project.typ(doc.main).unwrap_or_else(|| "main.typ".into());
     let mut w = Writer {
+        project,
         doc: &doc,
+        template: project.free("template"),
+        main,
         names,
         keys,
         taken,
@@ -218,23 +262,23 @@ pub fn project(project: &Project, doc: Document, limits: Limits, start: Instant)
         body.push_str("\n\n");
         body.push_str(&w.block(&Blk::Bibliography, at));
     }
-    let used: HashSet<&str> = words(&front).chain(words(&body)).collect();
-    let operators = doc.operators.iter().filter(|(n, _)| used.contains(&n[..]));
-    let mut head: String = operators.map(|(name, def)| format!("#let {name} = {}\n", w.fill(def))).collect();
-    if body.len() > limits.output_bytes {
+    if body.len() + w.now.files.values().map(String::len).sum::<usize>() > limits.output_bytes {
         w.over = Some(TOO_LARGE);
     }
+    let main = w.file(&w.main, &format!("{front}\n\n{body}"));
+    let mut done = std::mem::take(&mut w.now);
+    done.files.insert(w.main.clone(), main);
+    // Every file of the document uses these, so they are where the helpers are.
+    let used: HashSet<&str> = done.files.values().flat_map(|s| words(s)).collect();
+    let operators = doc.operators.iter().filter(|(n, _)| used.contains(&n[..]));
+    let mut own: String = operators.map(|(name, def)| format!("#let {name} = {}\n", w.fill(def))).collect();
+    own.extend(done.theorems.iter().map(|(name, def)| format!("#let {name} = {def}\n")));
     if let Some(why) = w.over {
         return Err(Error::Limit(why));
     }
-    let done = std::mem::take(&mut w.now);
-    head.extend(done.theorems.iter().map(|(name, def)| format!("#let {name} = {def}\n")));
-    if !head.is_empty() {
-        head.push('\n');
-    }
-    let main = format!("#import \"template.typ\": *\n\n{head}{front}\n\n{body}\n");
-    let template = template(&doc, &done, &main);
-    let mut files = vec![("main.typ".to_owned(), main.into_bytes()), ("template.typ".into(), template.into_bytes())];
+    let template = placed(&template(&doc, &done, &own), &w.template);
+    let main = done.files.remove(&w.main).unwrap_or_default();
+    let mut files = vec![(w.main.clone(), main.into_bytes()), (w.template.clone(), template.into_bytes())];
     if has_bib {
         let s = crate::bib::write(&doc.bib, |k| w.keys.get(k).cloned().unwrap_or_else(|| label_name(k)));
         files.push(("references.bib".into(), s.into_bytes()));
@@ -244,6 +288,13 @@ pub fn project(project: &Project, doc: Document, limits: Limits, start: Instant)
     for (kind, text, pos) in done.notes {
         report.add(kind, text, pos);
     }
+    for id in doc.inside.iter().filter(|id| project.bytes(**id).len() > LONG) {
+        if !project.typ(*id).is_some_and(|path| done.files.contains_key(&path)) {
+            let what = "is read inside a paragraph, a table, a formula or a figure, so its text stays there";
+            report.add("inside", format!("`{}` {what}", project.path(*id)), Pos::NONE);
+        }
+    }
+    files.extend(done.files.into_iter().map(|(path, text)| (path, text.into_bytes())));
     let note = |(kind, text, pos, count)| {
         let (file, line) = project.place(pos).unzip();
         Note { kind, text, file, line, count }
@@ -254,8 +305,8 @@ pub fn project(project: &Project, doc: Document, limits: Limits, start: Instant)
     Ok(Converted { files, title: (!title.is_empty()).then_some(title), notes, documents: doc.others.clone() })
 }
 
-/// The template with the parts that `main` needs.
-fn template(doc: &Document, done: &Pass, main: &str) -> String {
+/// The template with the parts that the files need, and the document's `own` definitions.
+fn template(doc: &Document, done: &Pass, own: &str) -> String {
     let mut uses = done.uses.clone();
     let theorem = |k: &String| format!("figure.where(kind: {})", string(k));
     let theorems: Vec<String> = done.kinds.keys().map(theorem).collect();
@@ -286,7 +337,9 @@ fn template(doc: &Document, done: &Pass, main: &str) -> String {
         },
         resets,
     };
-    build(&uses, main, &fill)
+    let has = |text: &str| own.contains(text) || done.files.values().any(|s| s.contains(text));
+    let own = if own.is_empty() { String::new() } else { format!("\n// The document's operators and statements.\n{own}") };
+    build(&uses, has, &fill) + &own
 }
 
 /// The words in Typst source that can be names; `rank-1` is itself and also `rank` less one.
@@ -300,7 +353,7 @@ fn report_text(notes: &[Note]) -> String {
         s.push_str("Everything in the LaTeX source was converted.\n");
         return s;
     }
-    s.push_str("What the import from LaTeX could not convert, or changed. Things marked \"unconverted\" are still in `main.typ`, in `#unconverted(...)` with their LaTeX source.\n\n");
+    s.push_str("What the import from LaTeX could not convert, or changed. Things marked \"unconverted\" are still in the document, in `#unconverted(...)` with their LaTeX source.\n\n");
     for n in notes {
         s.push_str(&format!("- {n}"));
         s.push('\n');
@@ -348,11 +401,11 @@ impl Writer<'_> {
                 continue;
             }
             // Two lists in a row would become one.
-            let list = if let Blk::List { kind, .. } = b { Some(std::mem::discriminant(kind)) } else { None };
-            if list.is_some() && list == last && !s.starts_with('#') {
+            let list = list_at(Some(b), false);
+            if list.is_some() && list == last && !s.starts_with("#[") {
                 s = format!("#[\n{}\n]", indent(&s, 2));
             }
-            last = list;
+            last = list_at(Some(b), true);
             out.push(s);
         }
         out.join("\n\n")
@@ -476,7 +529,8 @@ impl Writer<'_> {
             Blk::Bibliography if !doc.bib.is_empty() && !std::mem::replace(&mut self.now.bibliography, true) => {
                 let style = if self.author_year { "apa" } else { "ieee" };
                 let full = if doc.cite_all { ", full: true" } else { "" };
-                format!("#bibliography(\"references.bib\", title: [References], style: \"{style}\"{full})")
+                let file = path("references.bib");
+                format!("#bibliography({file}, title: [References], style: \"{style}\"{full})")
             }
             Blk::Bibliography | Blk::Line(_) => String::new(),
             Blk::References(v) => self.references(v),
@@ -486,7 +540,30 @@ impl Writer<'_> {
                 "#show: appendix".into()
             }
             Blk::Outline => "#outline()".into(),
+            Blk::File(id, body) => self.include(*id, body, at),
         }
+    }
+
+    /// The text of the file at `path`.
+    fn file(&self, path: &str, body: &str) -> String {
+        placed(&format!("#import {}: *\n\n{body}\n", self::path(&self.template)), path)
+    }
+
+    /// A file of the document. Where it doesn't read as it did the first time, its text stays in place.
+    fn include(&mut self, id: u16, body: &[Blk], at: At) -> String {
+        let body = self.blocks(body, at);
+        let Some(path) = self.project.typ(id).filter(|_| !body.trim().is_empty()) else { return body };
+        let text = self.file(&path, &body);
+        if path == self.main || self.now.files.get(&path).is_some_and(|t| *t != text) {
+            if text.len() > LONG {
+                let what =
+                    "is read more than once and differs each time; one text is in its file, the others where they are read";
+                self.now.notes.push(("inside", format!("`{}` {what}", self.project.path(id)), Pos::NONE));
+            }
+            return body;
+        }
+        self.now.files.insert(path.clone(), text);
+        format!("#include {}", self::path(&path))
     }
 
     fn references(&mut self, v: &[Reference]) -> String {

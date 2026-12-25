@@ -102,6 +102,8 @@ pub struct Expander<'a> {
     /// Reading what `\if` compares, where `\relax` counts.
     in_if: bool,
     pub math: bool,
+    /// The parser can make a file of what an `\input` holds here.
+    pub marks: bool,
     /// Depth of nested expansion of names and tests.
     depth: u32,
     /// Conditionals and names being read inside one another.
@@ -139,6 +141,7 @@ impl<'a> Expander<'a> {
             in_csname: false,
             in_if: false,
             math: false,
+            marks: false,
             depth: 0,
             nested: 0,
         };
@@ -855,6 +858,9 @@ impl<'a> Expander<'a> {
         loop {
             let t = self.raw()?;
             let Tok::Cs(name) = &t.tok else {
+                if matches!(t.tok, Tok::File(_)) && !self.marks {
+                    continue;
+                }
                 return Some(t);
             };
             let name = name.clone();
@@ -1283,7 +1289,17 @@ impl<'a> Expander<'a> {
             Some(id) if self.project.is_text(id) && self.project.bytes(id).len() > self.limits.text_bytes => {
                 self.stop("The LaTeX source is too large to convert");
             }
-            Some(id) if self.project.is_text(id) => self.r.push_file(id, self.project.text(id)),
+            Some(id) if self.project.is_text(id) => {
+                let mark = |start| Token::new(Tok::File(start), Pos { file: id, at: 0 });
+                let whole = self.marks && self.project.typ(id).is_some();
+                if whole {
+                    self.r.push(mark(false));
+                }
+                self.r.push_file(id, self.project.text(id));
+                if whole {
+                    self.r.push(mark(true));
+                }
+            }
             _ => {
                 // What a package looks for says nothing about the paper.
                 if !self.in_package {

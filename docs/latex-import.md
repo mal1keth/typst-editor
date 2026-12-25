@@ -34,15 +34,17 @@ The crate has no dependencies, so it could be compiled to WebAssembly later.
 
 ## What comes out
 
-- `main.typ`: the document. Plain Typst markup: headings, `@label` references, `$ ... $` formulas, `#figure`, `#table`.
-- `template.typ`: the page set-up and the few functions Typst has no built-in for (title block, theorem, proof, algorithm). Only the parts the document uses are written.
-- `references.bib`: the entries the paper cites, cleaned up so that Typst's strict parser accepts them. A `.bbl` with no `.bib` becomes a reference list in `main.typ`.
+- The document, in the files it had: `paper.tex` becomes `paper.typ`, and an `\input{sections/intro}` becomes `#include "sections/intro.typ"`. Plain Typst markup: headings, `@label` references, `$ ... $` formulas, `#figure`, `#table`.
+- `template.typ`: the page set-up, the few functions Typst has no built-in for (title block, theorem, proof, algorithm), and the document's own operators and statements. Only the parts the document uses are written. Every file of the document imports it.
+- `references.bib`: the entries the paper cites, cleaned up so that Typst's strict parser accepts them. A `.bbl` with no `.bib` becomes a reference list in the document.
 - The images the document uses.
 - `import-report.md`: what didn't convert, with file and line.
 
 Choices:
 
-- **The author's macros are expanded.** `\R` becomes `RR`. Operators from `\DeclareMathOperator` become `#let` definitions, because that is how one would write them in Typst.
+- **The author's macros are expanded.** `\R` becomes `RR`. Operators from `\DeclareMathOperator` become `#let` definitions, because that is how one would write them in Typst. An included file sees only what it imports, so these are in `template.typ`.
+- **A file stays a file when it holds whole paragraphs of the text.** One that is read inside a paragraph, a table, a formula or a figure is written out there; the report names it if it is long. So is the second reading of a file that comes out differently from the first. A file of macros has no text and leaves no file. The document is still converted as one, so labels, numbers and macros work across files.
+- **`\appendix` goes before the file that starts with it**, because `#show: appendix` ends with its file. A file with `\appendix` further on is written out if others follow it.
 - **An equation is numbered when it has a label.** Typst numbers all display equations or none; a rule in the template ties the number to the label. Numbered LaTeX equations with no label get one.
 - **`align` gets one number per block**, since Typst has no per-line numbers. If the text refers to several lines, the block is split after each of them so that every reference has its own number.
 - **"Figure~\ref{x}" becomes `@x`** and "Fig.~\ref{x}" becomes `@x[Fig.]`, so the word and number stay together.
@@ -60,8 +62,8 @@ Typst stops at the first error, so the converter only writes what it can vouch f
 
 1. **Reader.** Turns files into TeX tokens on demand, so `verbatim` can read raw characters. `\input` pushes a file on a stack.
 2. **Expander.** Runs the author's `\newcommand`, `\def`, `\let`, `\newenvironment`, simple conditionals and loops over a list (`\@for`, `\@tfor`, `\forcsvlist`, `\docsvlist`). From `.sty` and `.cls` files in the project it takes only plain definitions, not the ones that redo LaTeX's own commands.
-3. **Parser.** Builds a small document tree. Formulas become Typst strings as they are read.
-4. **Writer.** Resolves labels and citations, then writes Typst. Escaping depends on the neighbouring text, so it happens here and nowhere else.
+3. **Parser.** Builds a small document tree, in which a file that is read is a node. Formulas become Typst strings as they are read.
+4. **Writer.** Resolves labels and citations, then writes Typst. Paths are written from the top of the project and made relative when it is known which file they end up in. Escaping depends on the neighbouring text, so it happens here and nowhere else.
 
 ## Limits
 

@@ -78,6 +78,7 @@ pub(super) fn loose_captions(blocks: Vec<Blk>, targets: &[Target]) -> Vec<Blk> {
                 out.push(Blk::Theorem { env, title, body: loose_captions(body, targets), target });
             }
             Blk::Proof { title, body } => out.push(Blk::Proof { title, body: loose_captions(body, targets) }),
+            Blk::File(id, body) => out.push(Blk::File(id, loose_captions(body, targets))),
             Blk::Caption { .. } => {
                 let shown = |b: &Blk| match b {
                     Blk::Par(v) => v.iter().all(|i| matches!(i, Inl::Image(_) | Inl::Space(_) | Inl::Break)),
@@ -221,6 +222,11 @@ impl Parser<'_> {
 
     /// What stands in an environment, up to its end.
     fn content(&mut self) -> Vec<Blk> {
+        joined(self.page())
+    }
+
+    /// The same for one that is part of the page, where a file can stay a file.
+    fn page(&mut self) -> Vec<Blk> {
         self.x.open_group();
         let v = self.flow(End::Env);
         self.x.close_group();
@@ -310,6 +316,9 @@ impl Parser<'_> {
                 // The preamble prints nothing; what it says about the paper is in `front`.
                 f.line.clear();
                 f.blocks.clear();
+                f.in_line.clear();
+                f.files.clear();
+                self.silent = self.x.r.opened.clone();
                 self.x.report.found.iter_mut().filter(|n| n.0 == "unconverted").for_each(|n| n.0 = "preamble");
                 let v = self.flow(End::File);
                 f.add(v);
@@ -460,9 +469,10 @@ impl Parser<'_> {
             }
             "abstract" | "abstracts" | "onecolabstract" | "@twocolumnfalse" => {
                 self.x.opt();
-                let v = self.content();
+                let v = self.page();
                 if base == "abstract" && self.front.summary.is_empty() {
                     self.front.summary = v;
+                    self.summary_from = self.x.r.current();
                 } else {
                     f.add(v);
                 }
@@ -550,7 +560,7 @@ impl Parser<'_> {
                     "scriptsize" | "tiny" => self.size = Some("0.7em"),
                     _ => {}
                 }
-                let mut v = self.content();
+                let mut v = self.page();
                 self.size = was;
                 match base {
                     "em" | "it" => restyle(&[Style::Emph], &mut v),

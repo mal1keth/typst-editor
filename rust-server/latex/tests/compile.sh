@@ -8,8 +8,8 @@ out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT
 
 failed=0
-for f in symbols.typ fixtures/*/expected/main.typ; do
-  if typst compile --ignore-system-fonts --root "$(dirname "$f")" "$f" "$out/out.pdf" 2> "$out/log" && ! grep -q '^warning' "$out/log"; then
+for f in symbols.typ $(grep -rl '^#show: paper' fixtures/*/expected --include='*.typ' --exclude=template.typ); do
+  if typst compile --ignore-system-fonts --root . "$f" "$out/out.pdf" 2> "$out/log" && ! grep -q '^warning' "$out/log"; then
     echo "ok   $f"
   else
     echo "FAIL $f"

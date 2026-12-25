@@ -121,11 +121,13 @@ def one(corpus, half, pid, tool):
     r["converts"] = 1
     notes = info["notes"]
     r["refs"], r["cites"] = notes.get("reference", 0), notes.get("citation", 0)
-    main = (out / "main.typ").read_text()
-    r["marked"] = main.count("unconverted(") - r["refs"] - r["cites"]
+    file = out / info["main"]
+    main = file.read_text()
+    text = "".join(p.read_text() for p in out.rglob("*.typ") if p.name != "template.typ")
+    r["marked"] = text.count("unconverted(") - r["refs"] - r["cites"]
     pdf = out / "out.pdf"
     try:
-        c = subprocess.run(["typst", "compile", "--ignore-system-fonts", "--root", str(out), str(out / "main.typ"), str(pdf)], capture_output=True, text=True, timeout=180)
+        c = subprocess.run(["typst", "compile", "--ignore-system-fonts", "--root", str(out), str(file), str(pdf)], capture_output=True, text=True, timeout=180)
         err = c.stderr
     except subprocess.TimeoutExpired:
         err = "error: timeout"
@@ -135,7 +137,7 @@ def one(corpus, half, pid, tool):
         r["compiles"] = 1
         r["pages"] = pages(pdf)
         # Words are counted in a copy without hyphenation, which would break them.
-        flat = out / "words.typ"
+        flat = file.with_name("words.typ")
         flat.write_text(main.replace("\n\n", "\n#set text(hyphenate: false)\n\n", 1))
         subprocess.run(["typst", "compile", "--ignore-system-fonts", "--root", str(out), str(flat), str(out / "words.pdf")], capture_output=True, timeout=180)
         words = out / "words.pdf"

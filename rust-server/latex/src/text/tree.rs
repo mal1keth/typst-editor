@@ -172,6 +172,8 @@ pub enum Blk {
     References(Vec<Reference>),
     Appendix,
     Outline,
+    /// What a file holds that the document reads.
+    File(u16, Vec<Blk>),
 }
 
 #[derive(Debug, Clone)]
@@ -216,6 +218,9 @@ pub struct Document {
     pub pictures: Vec<u16>,
     pub bib: Vec<crate::bib::Entry>,
     pub listed: Vec<(String, bool)>,
+    pub main: u16,
+    /// Files with text that are read where they can't be files of their own.
+    pub inside: Vec<u16>,
     pub cite_all: bool,
     /// The paths of the documents that this one doesn't read.
     pub others: Vec<String>,
