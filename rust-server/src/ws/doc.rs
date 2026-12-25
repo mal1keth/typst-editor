@@ -195,6 +195,8 @@ struct Conn {
     wire: Wire,
     /// D-211: a v3 resume request, used by the socket's first sync only.
     resume: Option<super::wire::Resume>,
+    /// D-501: its last relayed awareness message, for sockets that attach later.
+    cursor: Option<Arc<str>>,
     /// D-217: the key its frames queue under in the fair mailbox (its shed key; "" when fair_mailbox is 0).
     fair_key: Arc<str>,
 }
@@ -645,6 +647,7 @@ impl Actor {
             recovery_busy: false,
             wire: conn.wire,
             resume: conn.resume,
+            cursor: None,
             fair_key: if self.env.limits.fair_mailbox == 0 {
                 Arc::from("")
             } else {
@@ -657,6 +660,7 @@ impl Actor {
         let started = Instant::now();
         let i = self.conns.len() - 1;
         self.send_sync(i);
+        self.introduce(i);
         let ms = started.elapsed().as_secs_f64() * 1000.0;
         self.env.budgets.charge_rebuild(Some(&self.conns[i].identity), ms);
         let _ = reply.send(AttachReply::Attached);
@@ -666,8 +670,14 @@ impl Actor {
     /// once instead (it has nothing to save), releasing its creator's charge.
     fn detach(&mut self, conn_id: u64) {
         let Some(i) = self.idx(conn_id) else { return };
+        self.drop_cursor(i);
         self.conns.remove(i);
         self.env.ledger.set_sockets(self.env.gen, self.conns.len());
+        if self.conns.len() == 1 {
+            // Alone, it sends nothing until someone comes, so what is kept would go stale.
+            self.conns[0].cursor = None;
+            self.tell(0, &proto::peers_msg(false, None).into());
+        }
         if !self.conns.is_empty() || self.phase != Phase::Live {
             return;
         }
@@ -675,6 +685,43 @@ impl Actor {
             self.begin_unload(Ending::Gc);
         } else if self.gc_due.is_none() {
             self.gc_due = self.arm(Instant::now() + self.env.gc_delay, || DocCmd::GcTimer);
+        }
+    }
+
+    /// D-501: a new socket is sent the others' cursors. It, and one that was alone until now, learn
+    /// that someone else is here. An older socket of the same tab (a lost connection the server has
+    /// not noticed yet) loses its cursor.
+    fn introduce(&mut self, i: usize) {
+        for j in 0..i {
+            if self.conns[j].seq_key == self.conns[i].seq_key {
+                self.drop_cursor(j);
+            } else if let Some(cursor) = &self.conns[j].cursor {
+                self.tell(i, cursor);
+            }
+        }
+        let others: Arc<str> = proto::peers_msg(true, None).into();
+        if i > 0 {
+            self.tell(i, &others);
+        }
+        if i == 1 {
+            self.tell(0, &others);
+        }
+    }
+
+    /// D-501: the others stop drawing socket `i`'s cursor, if it had one.
+    fn drop_cursor(&mut self, i: usize) {
+        if self.conns[i].cursor.take().is_some() {
+            let left = proto::peers_msg(true, Some(self.conns[i].id)).into();
+            for j in (0..self.conns.len()).filter(|&j| j != i) {
+                self.tell(j, &left);
+            }
+        }
+    }
+
+    /// D-501: `send`, to a v3 socket only: a v2 client knows no cursors.
+    fn tell(&self, i: usize, msg: &Arc<str>) {
+        if self.conns[i].wire == Wire::V3 {
+            self.send(i, msg);
         }
     }
 

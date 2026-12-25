@@ -37,6 +37,11 @@ const RESTORE_SUMMARY: &str = "Offline edits restored over newer text";
 /// well under a microsecond, so 100k of them would otherwise cost nothing.
 const MIN_GATE_CHARGE: Duration = Duration::from_micros(20);
 
+/// D-501: the longest relayed awareness message kept for sockets that open the file later. The web
+/// client draws none above a third of it (in UTF-16 units, at most 3 bytes each), so every cursor
+/// drawn is one the server takes back.
+const MAX_KEPT_CURSOR: usize = 3 * 1024;
+
 /// Test seam (D-215): the scan charge (bytes) each update frame's admit recorded, by actor generation.
 #[cfg(test)]
 pub(crate) static LAST_SCAN_CHARGE: std::sync::Mutex<Vec<(u64, u64)>> = std::sync::Mutex::new(Vec::new());
@@ -120,9 +125,14 @@ impl Actor {
             // D-071: every frame is charged, the ones that do nothing too (parse plus relay).
             ClientFrame::Ignore | ClientFrame::AwarenessTooBig { .. } => self.charge_gate(i, parse_started.elapsed()),
             // Relayed to the file's other sockets, up to the account's byte bucket (D-078.2).
-            ClientFrame::Awareness { json, len } => {
+            ClientFrame::Awareness { msg, len } => {
                 if self.env.budgets.admit_awareness(&self.conns[i].identity, len as u64) {
-                    self.broadcast(i, &Arc::from(json));
+                    let c = &mut self.conns[i];
+                    let json: Arc<str> = proto::awareness_msg(msg, c.id, c.user.as_ref()).into();
+                    if json.len() <= MAX_KEPT_CURSOR {
+                        c.cursor = Some(json.clone());
+                    }
+                    self.broadcast(i, &json);
                 }
                 self.charge_gate(i, parse_started.elapsed());
             }

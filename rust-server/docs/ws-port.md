@@ -25,7 +25,7 @@ big-endian length and bytes; headers are small JSON objects): the server sends o
 vector) and relays (header, update); a writer sends updates as (header with `seq`, update), or with a `base` for a
 restore. A tab that already held the document may reconnect with `lineage` and `sv` and be sent only what it lacks;
 the server may always answer with a full sync instead (`full:true`). `saved`, `applied`, `restored`, `presence`,
-`awareness` and `recovery` stay JSON text frames. The web client speaks v3 only (D-212): it sends only what changed
+`awareness`, `peers` (D-501) and `recovery` are JSON text frames. The web client speaks v3 only (D-212): it sends only what changed
 (a keystroke is tens of bytes), resumes from its state vector, and closes 4002 for a sync it cannot merge. The tests
 that drive the web client run against Rust only (D-213: tests/parity reconnect, reconnect-node-rows, editor-binding,
 text-source; Node's copies are skipped). Removing v2 later is the owner's call.
@@ -75,7 +75,8 @@ relief with no sockets), reset (§3.5) or discard (the file was deleted, D-058.5
    lane of the document and process caps (D-219, item 28). Env vars: D-090 (`YJS_SOCKET_INFLIGHT_BYTES`,
    `YJS_DOC_INFLIGHT_BYTES`, `YJS_PROCESS_INFLIGHT_BYTES`).
 7. **Awareness** (D-056, D-078): frames over 64 KiB are dropped (not closed); relay is limited by a per-identity
-   byte bucket (`YJS_AWARENESS_BURST_BYTES` 8 MiB, `YJS_AWARENESS_REFILL_BYTES` 65,536/s).
+   byte bucket (`YJS_AWARENESS_BURST_BYTES` 8 MiB, `YJS_AWARENESS_REFILL_BYTES` 65,536/s). The relay says who sent it,
+   and v3 sockets are told who else is in the file (`peers`, D-501).
 8. **Send rules**: a socket that has not read what it was sent is closed 1013 "Too much data waiting to be sent;
    reconnect" past `YJS_SYNC_BUFFER_BYTES` (8 MiB); a presence broadcast allows a member its own connect backlog on
    top (D-087).

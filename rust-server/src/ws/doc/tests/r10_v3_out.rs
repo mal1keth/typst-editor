@@ -129,6 +129,7 @@ async fn a_resume_gets_a_private_diff_and_a_later_stale_restore_a_full_sync() {
     assert_eq!(text(&dc, &tc), "BHello");
     assert_eq!(svb, sv(&dc));
     // A stale-base restore earns a full sync, never a diff.
+    c.next_of("peers").await.unwrap();
     let stale = sv(&new_doc(99).0);
     let fr = wire::encode_frame(2, &[br#"{"seq":1}"#.as_slice(), &[0, 0], &stale]);
     // `stale` is an empty state vector; the server's is not.
@@ -272,6 +273,7 @@ async fn relays_follow_each_receivers_protocol() {
     let mut o2 = attach(&tx, 3, Some("v"), Permission::Write).await;
     let sa = a.next_of("sync").await.unwrap();
     first_bin(&mut o3).await;
+    o3.next_of("peers").await.unwrap();
     o2.next_of("sync").await.unwrap();
     let (da, ta) = client(&sa, 51);
     ta.insert(&mut da.transact_mut(), 0, "A");

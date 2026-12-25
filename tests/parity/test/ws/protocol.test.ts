@@ -719,9 +719,11 @@ describe("awareness relay", () => {
     expect(ofType(writer, "awareness")).toHaveLength(0);
     expect(ofType(other, "awareness")).toHaveLength(0);
 
-    writer.send(aware);
-    expect(await nth(other, "awareness")).toEqual(aware);
-    expect(await nth(viewer, "awareness")).toEqual(aware);
+    // D-501: the server says who sent it, whatever the sender claims.
+    writer.send({ ...aware, from: -1, userId: "someone else", name: "Someone Else" });
+    const relayed = { ...aware, from: expect.any(Number), userId: r.ownerId, name: "Owner" };
+    expect(await nth(other, "awareness")).toEqual(relayed);
+    expect(await nth(viewer, "awareness")).toEqual(relayed);
     expect(ofType(writer, "awareness")).toHaveLength(0);
   });
 
@@ -763,7 +765,7 @@ describe.skipIf(TARGET === "node")("awareness limits (Rust only; plan §1 I10, D
     a.send({ type: "awareness", data: Array.from({ length: 100 * 1024 }, () => 7) });
     // Frames are handled in order: once the small one is relayed, the big one has been dealt with.
     a.send(small);
-    expect(await nth(b, "awareness")).toEqual(small);
+    expect(await nth(b, "awareness")).toMatchObject(small);
     expect(ofType(b, "awareness")).toHaveLength(1);
     expect(a.ws.readyState).toBe(OPEN);
     expect(b.ws.readyState).toBe(OPEN);

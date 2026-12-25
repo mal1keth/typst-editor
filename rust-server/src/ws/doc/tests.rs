@@ -165,8 +165,17 @@ impl Sock {
             }
         }
     }
+    /// The next message within `ms`, other than who is here (`peers`, D-501; pinned in cursors.rs).
     async fn quiet(&mut self, ms: u64) -> Option<Out> {
-        tokio::time::timeout(Duration::from_millis(ms), self.rx.recv()).await.ok().flatten()
+        let next = async {
+            loop {
+                match self.rx.recv().await {
+                    Some(Out::Text(t)) if t.starts_with(r#"{"type":"peers""#) => {}
+                    o => return o,
+                }
+            }
+        };
+        tokio::time::timeout(Duration::from_millis(ms), next).await.ok().flatten()
     }
 }
 
@@ -1136,3 +1145,4 @@ mod r9_v3_in;
 mod r10_v3_out;
 mod r11_scan_meter;
 mod r12_fair;
+mod cursors;
