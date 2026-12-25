@@ -139,6 +139,8 @@ impl Parser<'_> {
                 _ => {}
             }
         }
+        // Every folder is searched for every picture.
+        self.x.count(10 * self.front.image_dirs.len() as u64);
         let p = self.x.project;
         let good = ["pdf", "png", "jpg", "jpeg", "svg", "gif", "webp"];
         let bad = ["eps", "ps", "epsf", "tif", "tiff", "bmp", "emf", "wmf"];
