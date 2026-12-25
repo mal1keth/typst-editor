@@ -182,7 +182,7 @@ Numbers are constants in the named files unless ws-limits.md lists an environmen
 
 26. **Scan and estimate memory in the ledger** (D-215, `scan.rs`, `cost.rs`): the walk's own vectors (struct records,
     spans, sections, the delete set, the ends map) report each capacity growth, and the estimate's memory is announced
-    before it runs (160 bytes per new struct, 320 per new delete range); the actor holds the total as a scan charge
+    before it runs (800 bytes per new struct and per new delete range); the actor holds the total as a scan charge
     until admission returns. It counts toward the ledger's total, relief and the trim, never toward refusing growth (D-089).
 27. **Binary frames' charge** (D-216, D-222): once it holds its permits, a v3 binary frame takes in-flight permits and
     ledger charge for its length × `YJS_BINARY_FRAME_FACTOR` (4) × the in-flight weight (8), so 32×: D2 measured an
@@ -307,10 +307,10 @@ What this shows:
 
 ### 5.4 Rust release tests
 
-- **Frame memory (D2, `tests/frame_memory.rs`)**, the parse and admission peak as (frame + peak) / frame: v2
+- **Frame memory (D2, an earlier `tests/frame_memory.rs`)**, the parse and admission peak as (frame + peak) / frame: v2
   keystroke 5.19, v2 install 6.09, v3 keystroke 69.81 (a 37-byte frame, 2.5 KB of fixed cost), v3 diff of 10k structs
   33.09, v3 adversarial 28.07 (8.0 MB frame, 216.5 MB peak), v2 adversarial 16.38. These are the numbers behind D-222's
-  factor of 4.
+  factor of 4. The test now compares each peak with the whole charge (item 26).
 - **D-106 admit timing at 50,000 identities: met** (`--ignored`, 0.05 s in total).
 
 ## 6. Open points

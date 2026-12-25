@@ -94,10 +94,11 @@ pub fn estimate_within(txn: &yrs::Transaction<'_>, scanned: &Scanned, reduced: &
     run(txn, scanned, reduced, Caps::of(l)).0
 }
 
-/// An upper bound on the memory an estimate of `r` holds beyond the frame's own charge (D-215). The peaks measured in
-/// `tests/frame_memory.rs` are 151 bytes a struct and 310 a delete range.
+/// The memory counted for an estimate of `r` (D-215): 800 bytes per new struct and per new delete range. Most of it is
+/// needed when each of them cuts two blocks of the document (`bytes_moved`). Not counted: the blocks one conflict scan
+/// passes (`visited`), which grow with the document and end at `max_integration_steps`.
 pub fn working_bytes(r: &Reduced) -> u64 {
-    160 * u64::from(r.new_structs) + 320 * r.new_ds.len() as u64
+    800 * (u64::from(r.new_structs) + r.new_ds.len() as u64)
 }
 
 /// Whether a report passes any limit.

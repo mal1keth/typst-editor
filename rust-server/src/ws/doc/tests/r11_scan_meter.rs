@@ -36,12 +36,13 @@ fn charge(gen: u64) -> u64 {
 /// Returns what the ledger counts then.
 async fn accepted(gen: u64, ledger: MemoryLedger) -> u64 {
     let w = world();
+    let others = ledger.scan_bytes();
     let tx = start_main(gen, DocDeps { ledger: ledger.clone(), ..deps(&w, 200, 60_000, ROOMY) }, w.reg.clone());
     let mut a = open(&tx, 1, "u", 11).await;
     storm(&tx, &a);
     let m = a.next().await; let Out::Applied(_) = m else { panic!("applied first: {m:?}") };
     let Out::Saved(_) = a.next().await else { panic!("then saved") };
-    assert_eq!(ledger.scan_bytes(), 0, "the charge leaves when admit returns");
+    assert_eq!(ledger.scan_bytes(), others, "the charge leaves when admit returns");
     let total = ledger.total();
     shutdown(&tx).await;
     total
@@ -83,11 +84,15 @@ async fn a_refused_frames_charge_is_released_too() {
     }
 }
 
-/// D-089: the charge alone refuses nothing. The same edit, in a ledger with room for the document but not for the charge.
+/// D-089: the charge alone refuses nothing. The same edit, in a ledger with room for the document but not for the charge,
+/// while another document's frame holds as much as the whole budget.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_ledger_near_its_limit_still_takes_the_edit() {
     let document = accepted(1105, MemoryLedger::new(1 << 30)).await;
     let slack = 64 << 10;
-    accepted(1106, MemoryLedger::new(document + slack)).await;
+    let ledger = MemoryLedger::new(document + slack);
+    let mut other = ledger.scan_charge();
+    other.add(document + slack);
+    accepted(1106, ledger).await;
     assert!(charge(1106) > slack);
 }

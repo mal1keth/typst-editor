@@ -125,43 +125,52 @@ fn varuint(mut n: u64, out: &mut Vec<u8>) {
     out.push(n as u8);
 }
 
-/// v1 bytes of one client with `n` four-byte structs (info 0x81, origin client 1, origin clock 0, len 1).
-fn adversarial(n: u64) -> Vec<u8> {
-    let mut v = vec![1];
-    varuint(n, &mut v);
-    v.extend_from_slice(&[1, 0]);
-    for _ in 0..n {
-        v.extend_from_slice(&[0x81, 1, 0, 1]);
+/// The v1 encoding of an update: per client its structs, encoded, all from clock 0; then the delete ranges per client.
+fn update(structs: &[(u64, Vec<Vec<u8>>)], ranges: &[(u64, Vec<(u64, u64)>)]) -> Vec<u8> {
+    let mut v = Vec::new();
+    varuint(structs.len() as u64, &mut v);
+    for (client, list) in structs {
+        varuint(list.len() as u64, &mut v);
+        varuint(*client, &mut v);
+        v.push(0);
+        v.extend(list.concat());
     }
-    v.push(0);
+    varuint(ranges.len() as u64, &mut v);
+    for (client, list) in ranges {
+        varuint(*client, &mut v);
+        varuint(list.len() as u64, &mut v);
+        for (clock, len) in list {
+            varuint(*clock, &mut v);
+            varuint(*len, &mut v);
+        }
+    }
     v
 }
 
-/// `n` one-character items, each inserted at its own place in the server's text, which it cuts there.
-fn cuts(n: u64) -> Vec<u8> {
-    let mut v = vec![1];
-    varuint(n, &mut v);
-    v.extend_from_slice(&[9, 0]);
-    for k in 0..n {
-        v.push(0x81);
+/// A deleted one-character item between two characters of the server's text, or only after one.
+fn item(origin: u64, right_origin: Option<u64>) -> Vec<u8> {
+    let mut v = vec![if right_origin.is_some() { 0xc1 } else { 0x81 }];
+    for clock in [Some(origin), right_origin].into_iter().flatten() {
         varuint(SERVER, &mut v);
-        varuint(2 * k + 1, &mut v);
-        v.push(1);
+        varuint(clock, &mut v);
     }
-    v.push(0);
+    v.push(1);
     v
 }
 
-/// `n` one-character delete ranges in the server's text, none next to another.
-fn ranges(n: u64) -> Vec<u8> {
-    let mut v = vec![0, 1];
-    varuint(SERVER, &mut v);
-    varuint(n, &mut v);
-    for k in 0..n {
-        varuint(2 * k + 1, &mut v);
-        v.push(1);
+/// `n` four-byte structs of one client (origin client 1, origin clock 0, len 1).
+fn adversarial(n: u64) -> Vec<u8> {
+    update(&[(1, vec![vec![0x81, 1, 0, 1]; n as usize])], &[])
+}
+
+/// A text of `n` blocks "ab" that never merge: each is typed before the last.
+fn blocks(n: u64) -> Vec<u8> {
+    let doc = new_doc(SERVER);
+    let t = doc.get_or_insert_text("content");
+    for _ in 0..n {
+        t.insert(&mut doc.transact_mut(), 0, "ab");
     }
-    v
+    state(&doc)
 }
 
 /// Admit `data` against `server` as the actor does; also the bytes reported to the meter.
@@ -179,6 +188,7 @@ fn the_ledger_charge_covers_every_frame() {
     let limits = Limits::from_config(&Config::from_lookup(|_| None).unwrap());
     let mut owned = Owners::new();
     owned.commit_claims("s", &[7], 64);
+    assert!(limits.max_new_structs >= 132_000 && limits.max_new_ranges >= 132_000, "a frame below has to be estimated");
     let mut over = Vec::new();
     // Sends `update` as a v2 and as a v3 frame to a server that holds `base`.
     let mut check = |shape: &str, n: u64, update: &[u8], base: Option<&[u8]>, owners: &Owners| {
@@ -211,14 +221,33 @@ fn the_ledger_charge_covers_every_frame() {
         check("whole state, one insert new", n, &after, Some(&before), &owned);
         check("whole state, all of it new", n, &after, None, &Owners::new());
     }
-    // 131,072 is where vectors that grow by doubling double.
-    for n in [1_000, 10_000, 130_000, 132_000] {
+    // Just above 57,344 and 65,536 cut blocks in pairs, or 131,072 items, maps and vectors have just doubled.
+    let fresh = Owners::new();
+    for n in [1_000, 10_000, 132_000] {
         let text = new_doc(SERVER);
         text.get_or_insert_text("content").insert(&mut text.transact_mut(), 0, &"a".repeat(2 * n as usize + 10));
         let text = state(&text);
-        check("four-byte structs", n, &adversarial(n), None, &Owners::new());
-        check("inserts that each cut the text", n, &cuts(n), Some(&text), &Owners::new());
-        check("delete ranges", n, &ranges(n), Some(&text), &Owners::new());
+        check("four-byte structs", n, &adversarial(n), None, &fresh);
+        let cuts = (0..n).map(|k| item(2 * k + 1, None)).collect();
+        check("inserts that cut one block", n, &update(&[(9, cuts)], &[]), Some(&text), &fresh);
+        let cuts = (0..n).map(|k| (2 * k + 1, 1)).collect();
+        check("delete ranges in one block", n, &update(&[], &[(SERVER, cuts)]), Some(&text), &fresh);
+    }
+    for n in [1_000, 10_000, 57_400, 66_000] {
+        let text = blocks(2 * n);
+        // Block k holds the characters 2k and 2k + 1 and stands left of block k - 1.
+        let cuts = (0..n).map(|k| item(4 * k + 2, Some(4 * k + 1))).collect();
+        check("inserts that each cut two blocks", n, &update(&[(9, cuts)], &[]), Some(&text), &fresh);
+        let cuts = (0..n).map(|k| (4 * k + 1, 2)).collect();
+        check("delete ranges that each cut two blocks", n, &update(&[], &[(SERVER, cuts)]), Some(&text), &fresh);
     }
     assert!(over.is_empty(), "frames hold more than their charge:\n{}", over.join("\n"));
+
+    // D-222: the first charge alone covers the longest scan, 2,000,000 structs refused before the estimate.
+    let bin = encode_frame(2, &[b"{\"seq\":1}", &adversarial(2_000_000)]);
+    let server = server_with(None);
+    let (peak, _) = measure(|| admit(&server, parse_update_frame(&bin).expect("v3 frame").data, &limits, &fresh));
+    let used = (bin.len() + peak) as f64 / bin.len() as f64;
+    let charge = 8.0 * limits.binary_frame_factor as f64;
+    assert!((20.0..=charge).contains(&used), "{used:.2} x the frame, charged {charge} x");
 }
