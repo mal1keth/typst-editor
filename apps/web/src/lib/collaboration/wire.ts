@@ -1,3 +1,4 @@
+import { base64url } from "@/lib/base64url";
 import type { PresenceUser } from "./registry";
 
 /**
@@ -226,12 +227,4 @@ export function socketQuery(
     if (sv.length <= MAX_SV_CHARS) query += `&lineage=${encodeURIComponent(resume.lineage)}&sv=${sv}`;
   }
   return query;
-}
-
-function base64url(bytes: Uint8Array): string {
-  let binary = "";
-  for (let i = 0; i < bytes.length; i += 0x8000) {
-    binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
-  }
-  return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 }

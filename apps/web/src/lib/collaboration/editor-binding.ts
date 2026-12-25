@@ -16,6 +16,8 @@ import { EditorView, ViewPlugin, keymap } from "@codemirror/view";
 import type { ViewUpdate } from "@codemirror/view";
 import { history, historyKeymap, isolateHistory } from "@codemirror/commands";
 import { yCollab, yUndoManagerKeymap, ySyncAnnotation, ySyncFacet } from "y-codemirror.next";
+import { isHighSurrogate, isLowSurrogate } from "@/lib/surrogates";
+import { applyChanges } from "./text";
 
 /** The shared text a bound editor mirrors. */
 export interface TextSource {
@@ -64,12 +66,13 @@ interface Presync {
 const presyncEnd = StateEffect.define<null>();
 const presyncSaved = StateEffect.define<null>();
 const MAX_CANDIDATES = 8;
+const candidate = (text: Text): Candidate => ({ text, changes: ChangeSet.empty(text.length) });
+/** Whether the user typed nothing since any of the candidates was taken. */
+const untyped = (presync: Presync) => presync.candidates.every((c) => c.changes.empty);
 
 const presyncField = StateField.define<Presync | null>({
   create(state) {
-    return {
-      candidates: [{ text: state.doc, changes: ChangeSet.empty(state.doc.length) }],
-    };
+    return { candidates: [candidate(state.doc)] };
   },
   update(value, tr) {
     if (value === null) return null;
@@ -82,10 +85,7 @@ const presyncField = StateField.define<Presync | null>({
       }));
     }
     if (tr.effects.some((e) => e.is(presyncSaved))) {
-      candidates = [
-        ...candidates,
-        { text: tr.state.doc, changes: ChangeSet.empty(tr.state.doc.length) },
-      ];
+      candidates = [...candidates, candidate(tr.state.doc)];
       if (candidates.length > MAX_CANDIDATES) {
         // Keep candidates[0], drop the oldest of the rest.
         candidates = [candidates[0], ...candidates.slice(2)];
@@ -103,24 +103,17 @@ function unboundExtension(): Extension {
 let ownUndoDepth = 0;
 
 function wrapUndoManager(um: Y.UndoManager): void {
-  const undoOrig = um.undo.bind(um);
-  const redoOrig = um.redo.bind(um);
-  um.undo = () => {
-    ownUndoDepth++;
-    try {
-      return undoOrig();
-    } finally {
-      ownUndoDepth--;
-    }
-  };
-  um.redo = () => {
-    ownUndoDepth++;
-    try {
-      return redoOrig();
-    } finally {
-      ownUndoDepth--;
-    }
-  };
+  for (const step of ["undo", "redo"] as const) {
+    const run = um[step].bind(um);
+    um[step] = () => {
+      ownUndoDepth++;
+      try {
+        return run();
+      } finally {
+        ownUndoDepth--;
+      }
+    };
+  }
 }
 
 function boundExtension(ytext: Y.Text, um: Y.UndoManager, onLocalChange: () => void): Extension {
@@ -174,14 +167,14 @@ function diffRanges(
   from: string,
   to: string,
 ): { fromA: number; toA: number; fromB: number; toB: number }[] {
-  const out: { fromA: number; toA: number; fromB: number; toB: number }[] = [];
+  const out: ReturnType<typeof diffRanges> = [];
   for (const c of diff(from, to, { timeout: 200 })) {
     let { fromA, toA, fromB, toB } = c;
-    while (fromA > 0 && isHigh(from.charCodeAt(fromA - 1))) {
+    while (fromA > 0 && isHighSurrogate(from.charCodeAt(fromA - 1))) {
       fromA--;
       fromB--;
     }
-    while (toA < from.length && isLow(from.charCodeAt(toA))) {
+    while (toA < from.length && isLowSurrogate(from.charCodeAt(toA))) {
       toA++;
       toB++;
     }
@@ -196,14 +189,6 @@ function diffRanges(
   return out;
 }
 
-function isHigh(code: number): boolean {
-  return code >= 0xd800 && code <= 0xdbff;
-}
-
-function isLow(code: number): boolean {
-  return code >= 0xdc00 && code <= 0xdfff;
-}
-
 /** D-011: ChangeSet over a doc of length from.length turning `from` into `to` (multi-range). */
 function diffChanges(from: string, to: string): ChangeSet {
   const specs = diffRanges(from, to).map((c) => ({
@@ -211,7 +196,6 @@ function diffChanges(from: string, to: string): ChangeSet {
     to: c.toA,
     insert: to.slice(c.fromB, c.toB),
   }));
-  if (specs.length === 0) return ChangeSet.empty(from.length);
   return ChangeSet.of(specs, from.length);
 }
 
@@ -221,7 +205,6 @@ export function notePresyncSave(view: EditorView, text: string): void {
   if (view.state.doc.toString() !== text) return;
   view.dispatch({ effects: presyncSaved.of(null) });
 }
-
 
 /** What CodeMirror shows for `s`: every "\r" is one line break, so one "\n" of the same length. */
 function mirror(s: string): string {
@@ -276,6 +259,15 @@ function crlfPairsIn(ytext: Y.Text, event: Y.YTextEvent): [Y.RelativePosition, Y
 const REBIND_WINDOW_MS = 10_000;
 const COMPARE_DEBOUNCE_MS = 1000;
 
+/** Runs `fn`; whatever it throws is logged and goes no further. */
+function attempt(fn: () => void): void {
+  try {
+    fn();
+  } catch (e) {
+    console.error(e);
+  }
+}
+
 /** Binds `view` (created with collabEditorExtension()) to `source`; binds at once if synced, else at its first sync. */
 export function bindEditor(view: EditorView, source: TextSource, options: BindOptions = {}): EditorBinding {
   let boundText = null as Y.Text | null;
@@ -292,13 +284,7 @@ export function bindEditor(view: EditorView, source: TextSource, options: BindOp
   // N5: a local edit happened since the editor was last known equal to the Y.Text.
   let localSinceVerified = false;
 
-  function reportText(text: string): void {
-    try {
-      options.onUnmerged?.(text);
-    } catch (e) {
-      console.error(e);
-    }
-  }
+  const reportText = (text: string) => attempt(() => options.onUnmerged?.(text));
 
   /** D-025: offers the pre-sync typing once, if `finalText` is not it. */
   function reportPresync(finalText: string | null): void {
@@ -332,19 +318,11 @@ export function bindEditor(view: EditorView, source: TextSource, options: BindOp
     console.error("editor-binding: the binding failed; the editor is now read-only", error);
     unobserve();
     // D-023: nothing in a failed editor may write to the Y.Text.
-    try {
-      view.dispatch({ effects: collabCompartment.reconfigure([]) });
-    } catch (e) {
-      console.error(e);
-    }
-    try {
-      um?.destroy();
-    } catch (e) {
-      console.error(e);
-    }
+    attempt(() => view.dispatch({ effects: collabCompartment.reconfigure([]) }));
+    attempt(() => um?.destroy());
     um = null;
     boundText = null;
-    try {
+    attempt(() =>
       view.dispatch({
         effects: failCompartment.reconfigure([
           EditorState.readOnly.of(true),
@@ -352,15 +330,9 @@ export function bindEditor(view: EditorView, source: TextSource, options: BindOp
           // N6: nothing may change a failed editor's text (format bar, keymaps).
           Prec.highest(EditorState.changeFilter.of(() => false)),
         ]),
-      });
-    } catch (e) {
-      console.error(e);
-    }
-    try {
-      options.onError?.(error);
-    } catch (e) {
-      console.error(e);
-    }
+      }),
+    );
+    attempt(() => options.onError?.(error));
     // D-025: the pre-sync typing never reached the Y.Text (unless step 2 wrote it, N5).
     if (wroteToText) pendingMine = null;
     reportPresync(null);
@@ -416,7 +388,7 @@ export function bindEditor(view: EditorView, source: TextSource, options: BindOp
         }, conf);
       } finally {
         rewriting = false;
-          if (wasTracked) manager?.trackedOrigins.add(conf);
+        if (wasTracked) manager?.trackedOrigins.add(conf);
       }
     };
     // N3: only the O(1) length check; the whole text is compared once, after the debounce.
@@ -436,37 +408,21 @@ export function bindEditor(view: EditorView, source: TextSource, options: BindOp
     };
     // Pairs found by events whose microtask has not run yet; every deferred check rewrites them first.
     let pending: [Y.RelativePosition, Y.RelativePosition][] = [];
-    const settle = () => {
-      if (!current()) return false;
-      const pairs = pending;
-      pending = [];
-      if (pairs.length > 0) {
-        try {
-          rewrite(pairs);
-        } catch (e) {
-          console.error(e);
-        }
-      }
-      return true;
-    };
-    const onTextEvent = (event: Y.YTextEvent) => {
-      if (!rewriting) {
-        try {
-          pending.push(...crlfPairsIn(ytext, event));
-        } catch (e) {
-          console.error(e);
-        }
-      }
-      // Never inside a CodeMirror update: defer.
+    // Never inside a CodeMirror update: defer.
+    const settleSoon = () =>
       queueMicrotask(() => {
-        if (settle()) check();
+        if (!current()) return;
+        const pairs = pending;
+        pending = [];
+        if (pairs.length > 0) attempt(() => rewrite(pairs));
+        check();
       });
+    const onTextEvent = (event: Y.YTextEvent) => {
+      if (!rewriting) attempt(() => pending.push(...crlfPairsIn(ytext, event)));
+      settleSoon();
     };
     ytext.observe(onTextEvent);
-    scheduleCheck = () =>
-      queueMicrotask(() => {
-        if (settle()) check();
-      });
+    scheduleCheck = settleSoon;
     stopObserving = () => {
       ytext.unobserve(onTextEvent);
       if (timer !== null) clearTimeout(timer);
@@ -477,79 +433,51 @@ export function bindEditor(view: EditorView, source: TextSource, options: BindOp
   function bind(ytext: Y.Text): void {
     if (destroyed || failed || ytext === boundText) return;
 
-    // D-001 step 1: drop the plugin instances bound to the old text.
-    const pf = view.state.field(presyncField, false) ?? null;
-    if (pf !== null && !pf.candidates.every((c) => c.changes.empty)) {
-      pendingMine = view.state.doc.toString();
-    }
+    const presync = view.state.field(presyncField, false);
+    if (presync && !untyped(presync)) pendingMine = view.state.doc.toString();
     wroteToText = false;
     unobserve();
-    try {
-      view.dispatch({ effects: collabCompartment.reconfigure([]) });
-      um?.destroy();
-    } catch (error) {
-      um = null;
-      fail(error);
-      return;
-    }
-    um = null;
-    boundText = null;
-
-    // D-026: a "\r" in the Y.Text is rewritten before the editor takes it.
-    try {
-      normalizeYText(ytext, BIND_ORIGIN);
-    } catch (error) {
-      fail(error);
-      return;
-    }
-
-    // D-001 step 2: make the editor's text equal the Y.Text's.
     let unmerged: boolean;
     try {
-      unmerged = syncEditorToText(ytext);
-    } catch (error) {
-      unmerged = !wroteToText; // N5: typing already in the Y.Text is not lost
-      console.error("editor-binding: setting the editor text failed; retrying as one replace", error);
+      // D-001 step 1: drop the plugin instances bound to the old text.
+      view.dispatch({ effects: collabCompartment.reconfigure([]) });
+      um?.destroy();
+      um = null;
+      boundText = null;
+
+      // D-026: a "\r" in the Y.Text is rewritten before the editor takes it.
+      normalizeYText(ytext, BIND_ORIGIN);
+
+      // D-001 step 2: make the editor's text equal the Y.Text's.
       try {
+        unmerged = syncEditorToText(ytext);
+      } catch (error) {
+        unmerged = !wroteToText; // N5: typing already in the Y.Text is not lost
+        console.error("editor-binding: setting the editor text failed; retrying as one replace", error);
         const hasField = view.state.field(presyncField, false) != null;
         dispatchBind({
           changes: { from: 0, to: view.state.doc.length, insert: mirror(ytext.toString()) },
           effects: hasField ? [presyncEnd.of(null)] : [],
         });
-      } catch (error2) {
-        fail(error2);
-        return;
       }
-    }
 
-    // D-004: consistency check while still unbound, so nothing is echoed into the Y.Text.
-    try {
+      // D-004: consistency check while still unbound, so nothing is echoed into the Y.Text.
       const expected = mirror(ytext.toString());
       if (view.state.doc.toString() !== expected) {
         console.error("editor-binding: editor text differs from the Y.Text after binding; forcing it");
         setEditorText(expected);
+        if (view.state.doc.toString() !== expected) throw new Error("the editor cannot hold the shared text");
       }
-    } catch (error) {
-      fail(error);
-      return;
-    }
-    if (view.state.doc.toString() !== mirror(ytext.toString())) {
-      fail(new Error("the editor cannot hold the shared text"));
-      return;
-    }
 
-    um = new Y.UndoManager(ytext, { trackedOrigins: new Set() }); // D-002: never the default trackedOrigins
-    wrapUndoManager(um); // D-022
-
-    // D-001 step 3.
-    try {
-      view.dispatch({ effects: collabCompartment.reconfigure(boundExtension(ytext, um, () => {
-      localSinceVerified = true;
-      scheduleCheck?.();
-    })) });
+      // D-001 step 3.
+      um = new Y.UndoManager(ytext, { trackedOrigins: new Set() }); // D-002: never the default trackedOrigins
+      wrapUndoManager(um); // D-022
+      const onLocalChange = () => {
+        localSinceVerified = true;
+        scheduleCheck?.();
+      };
+      view.dispatch({ effects: collabCompartment.reconfigure(boundExtension(ytext, um, onLocalChange)) });
     } catch (error) {
-      um.destroy();
-      um = null;
       fail(error);
       return;
     }
@@ -564,14 +492,14 @@ export function bindEditor(view: EditorView, source: TextSource, options: BindOp
 
   /** Step 2. Returns true if the server's text replaced the editor's pre-sync typing (D-019 step 3). */
   function syncEditorToText(ytext: Y.Text): boolean {
-    const presync = view.state.field(presyncField, false) ?? null;
+    const presync = view.state.field(presyncField, false);
     const theirs = mirror(ytext.toString());
-    if (presync === null) {
+    if (!presync) {
       setEditorText(theirs);
       return false;
     }
-    if (presync.candidates.every((c) => c.changes.empty)) {
-      // D-012: nothing typed in any candidate.
+    if (untyped(presync)) {
+      // D-012
       dispatchBind({
         changes: diffChanges(view.state.doc.toString(), theirs),
         effects: presyncEnd.of(null),
@@ -581,26 +509,16 @@ export function bindEditor(view: EditorView, source: TextSource, options: BindOp
     const writeToText = (changes: ChangeSet) => {
       if (changes.empty) return;
       wroteToText = true;
-      let offset = 0;
-      ytext.doc!.transact(() => {
-        changes.iterChanges((fromA, toA, _fromB, _toB, inserted) => {
-          const pos = fromA + offset;
-          if (toA > fromA) ytext.delete(pos, toA - fromA);
-          if (inserted.length > 0) ytext.insert(pos, inserted.toString());
-          offset += inserted.length - (toA - fromA);
-        });
-      }, BIND_ORIGIN);
+      ytext.doc!.transact(() => applyChanges(ytext, changes), BIND_ORIGIN);
     };
 
     // D-019 step 1: a candidate that is exactly the server's text.
     const theirsDoc = Text.of(theirs.split("\n"));
-    for (let i = presync.candidates.length - 1; i >= 0; i--) {
-      const c = presync.candidates[i];
-      if (c.text.eq(theirsDoc)) {
-        writeToText(c.changes);
-        dispatchBind({ effects: presyncEnd.of(null) });
-        return false;
-      }
+    const same = presync.candidates.findLast((c) => c.text.eq(theirsDoc));
+    if (same) {
+      writeToText(same.changes);
+      dispatchBind({ effects: presyncEnd.of(null) });
+      return false;
     }
     // D-019 step 2: no save happened, so the server holds none of the typing: 3-way rebase.
     if (presync.candidates.length === 1) {
@@ -634,13 +552,7 @@ export function bindEditor(view: EditorView, source: TextSource, options: BindOp
       destroyed = true;
       unsubscribe();
       unobserve();
-      if (boundText !== null) {
-        try {
-          view.dispatch({ effects: collabCompartment.reconfigure(unboundExtension()) });
-        } catch (e) {
-          console.error(e);
-        }
-      }
+      if (boundText !== null) attempt(() => view.dispatch({ effects: collabCompartment.reconfigure(unboundExtension()) }));
       um?.destroy();
       um = null;
       boundText = null;

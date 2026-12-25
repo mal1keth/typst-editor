@@ -1,3 +1,5 @@
+import { base64url } from "./base64url";
+
 /**
  * D-320: the server's `text_hash`: SHA-1 of the UTF-8 bytes, base64url without padding.
  * Uses crypto.subtle when present; plain-http pages have none, so a pure-JS SHA-1 backs it.
@@ -63,12 +65,6 @@ export function sha1(bytes: Uint8Array): Uint8Array {
   const ov = new DataView(out.buffer);
   [h0, h1, h2, h3, h4].forEach((h, i) => ov.setUint32(i * 4, h, false));
   return out;
-}
-
-function base64url(bytes: Uint8Array): string {
-  let s = "";
-  for (let i = 0; i < bytes.length; i++) s += String.fromCharCode(bytes[i]);
-  return btoa(s).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 }
 
 export async function textHash(text: string): Promise<string> {
