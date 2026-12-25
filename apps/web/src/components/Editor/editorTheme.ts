@@ -131,6 +131,7 @@ type ParserInternals = {
   parser?: {
     edit(from: number, to: number, text: string): { full_update?: boolean; edits: unknown[] } | null | undefined;
   } | null;
+  last_tree: object | null;
   clearParser(): void;
   clearTree(): void;
   applyTreeEdit(edit: unknown): void;
@@ -175,6 +176,8 @@ function parserSyncField(parser: TypstParser): Extension {
         if (edits) {
           if (edits.full_update) p.clearTree();
           else for (const e of edits.edits) p.applyTreeEdit(e);
+          // The edits change the tree in place, and Lezer remembers node positions per tree object: use a new one.
+          if (p.last_tree) p.last_tree = Object.assign(Object.create(Object.getPrototypeOf(p.last_tree)), p.last_tree);
         }
       } catch {
         p.clearParser();

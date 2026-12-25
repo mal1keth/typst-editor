@@ -10,7 +10,7 @@ use crate::ws::transport::sink::FRAGMENT_BYTES;
 /// The sync parts of `o`, or a panic.
 fn sync_parts(o: Out) -> (String, Arc<str>, &'static str) {
     match o {
-        Out::Sync { head, shared, tail } => (head, shared, tail),
+        Out::Sync { head, shared, tail, .. } => (head, shared, tail),
         other => panic!("expected the sync, got {other:?}"),
     }
 }
@@ -53,9 +53,15 @@ async fn fifty_attaches_to_one_state_share_one_arc_for_data() {
 /// whole shared data (that is counted once, in the document's estimate).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_sync_queues_its_head_tail_and_one_fragment_not_the_shared_data() {
+    for (limits, fragment) in [("", FRAGMENT_BYTES), ("ws_fragment_bytes=5000", 5_000)] {
+        sync_queues_one_fragment(limits, fragment).await;
+    }
+}
+
+async fn sync_queues_one_fragment(limits: &str, fragment: usize) {
     let w = world();
     w.st.storage.write_file("p", "main.typ", "y".repeat(256 * 1024).as_bytes()).unwrap();
-    let tx = spawn_doc(&w, 96_002, 60_000, 60_000, "");
+    let tx = spawn_doc(&w, 96_002, 60_000, 60_000, limits);
     let (out, mut rx) = mpsc::unbounded_channel();
     let queued = Arc::new(AtomicUsize::new(0));
     let conn = ConnInit {
@@ -76,6 +82,6 @@ async fn a_sync_queues_its_head_tail_and_one_fragment_not_the_shared_data() {
     assert_eq!(r.await.unwrap(), AttachReply::Attached);
     let (head, data, tail) = sync_parts(rx.recv().await.unwrap());
     assert!(data.len() > 256 * 1024, "{}", data.len());
-    assert_eq!(queued.load(Ordering::SeqCst), head.len() + tail.len() + FRAGMENT_BYTES);
+    assert_eq!(queued.load(Ordering::SeqCst), head.len() + tail.len() + fragment);
     shutdown(&tx).await;
 }

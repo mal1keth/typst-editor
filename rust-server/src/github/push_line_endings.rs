@@ -7,7 +7,7 @@ use std::future::Future;
 
 use futures_util::stream::StreamExt;
 
-use super::sync::{git_blob_sha, TEXT_EXTS};
+use super::sync::git_blob_sha;
 use crate::line_endings::{apply_eol, detect_eol, Eol};
 
 /// A changed file of a push: its path and the bytes to upload (`PushFile`).
@@ -18,6 +18,10 @@ pub struct PushFile {
 }
 
 const MAX_IN_FLIGHT: usize = 5;
+
+const TEXT_EXTS: &[&str] = &[
+    ".typ", ".txt", ".md", ".bib", ".csv", ".json", ".yaml", ".yml", ".toml", ".xml", ".html", ".css", ".js", ".ts",
+];
 
 /// github.ts `isTextPath`.
 pub fn is_text_path(path: &str) -> bool {

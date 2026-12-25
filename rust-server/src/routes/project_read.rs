@@ -1,7 +1,8 @@
 //! Read helpers shared by the owner routes (projects.rs), the share routes and the template
 //! routes (routes/project-read.ts and the VFS list of routes/projects.ts:240-285).
 
-use axum::http::{header, HeaderValue, StatusCode};
+use axum::extract::OriginalUri;
+use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use base64::Engine;
@@ -11,7 +12,7 @@ use crate::db::models::{FileEntry, ProjectRow};
 use crate::error::AppError;
 use crate::security::paths::decode_path_tail;
 use crate::state::AppState;
-use crate::storage::Storage;
+use crate::storage::{blocking, Storage};
 
 /// Binary extensions the Typst compiler can use (images, fonts). PDFs are skipped entirely.
 const VFS_BINARY_EXTS: [&str; 9] = [".png", ".jpg", ".jpeg", ".gif", ".svg", ".ttf", ".otf", ".woff", ".woff2"];
@@ -20,6 +21,10 @@ const VFS_MAX_BINARY_BYTES: u64 = 5 * 1024 * 1024;
 /// Extensions served as raw bytes by the file routes.
 const BINARY_EXTS: [&str; 10] =
     [".png", ".jpg", ".jpeg", ".gif", ".pdf", ".svg", ".ttf", ".otf", ".woff", ".woff2"];
+
+pub(crate) fn file_not_found() -> AppError {
+    AppError::json(StatusCode::NOT_FOUND, "File not found")
+}
 
 fn has_ext(path: &str, exts: &[&str]) -> bool {
     let lower = path.to_lowercase();
@@ -33,27 +38,45 @@ pub fn is_binary_path(path: &str) -> bool {
 }
 
 /// Body of `…/project`: the project row and its file list.
-pub fn project_with_files(state: &AppState, row: &ProjectRow) -> Result<Value, AppError> {
-    let files = state.storage.list_files(&row.id)?;
-    let mut v = serde_json::to_value(row).map_err(AppError::internal)?;
-    let files = serde_json::to_value(files).map_err(AppError::internal)?;
-    if let Value::Object(m) = &mut v {
-        m.insert("files".into(), files);
-    }
+pub async fn project_with_files(state: &AppState, row: ProjectRow) -> Result<Value, AppError> {
+    let mut v = serde_json::to_value(&row).map_err(AppError::internal)?;
+    let storage = state.storage.clone();
+    let files = blocking(move || storage.list_files(&row.id)).await?;
+    v["files"] = serde_json::to_value(files).map_err(AppError::internal)?;
     Ok(v)
+}
+
+/// `project_with_files` for people outside the project: the owner's private fields are blanked (D-430).
+pub async fn public_project(state: &AppState, row: ProjectRow, permission: &str) -> Result<Value, AppError> {
+    let mut v = project_with_files(state, row).await?;
+    for private in ["ownerId", "githubRepoFullName", "githubBranch", "githubLastSyncSha"] {
+        v[private] = Value::Null;
+    }
+    v["permission"] = json!(permission);
+    Ok(v)
+}
+
+/// The name and the still encoded file path of `<prefix><name>/files/<path>`. The raw path is split here
+/// because axum's Path extractor would reject an undecodable tail itself (D-027).
+pub fn name_and_file_tail<'a>(uri: &'a OriginalUri, prefix: &str) -> (String, &'a str) {
+    uri.0
+        .path()
+        .strip_prefix(prefix)
+        .and_then(|rest| rest.split_once('/'))
+        .map(|(name, rest)| (name.to_owned(), rest.strip_prefix("files/").unwrap_or("")))
+        .unwrap_or_default()
 }
 
 /// Body of `…/files-all`: every file the compiler needs.
 /// Saves the project's dirty documents first (§2.6), so the disk holds their text.
 pub async fn all_files_body(state: &AppState, project_id: &str) -> Result<Value, AppError> {
     state.collab.flush_project(project_id).await;
-    let (st, id) = (state.clone(), project_id.to_owned());
-    tokio::task::spawn_blocking(move || {
-        let files = st.storage.list_files(&id)?;
-        Ok(json!({ "files": build_vfs_file_list(&st.storage, &id, &files)? }))
+    let (st, id) = (state.storage.clone(), project_id.to_owned());
+    blocking(move || {
+        let files = st.list_files(&id)?;
+        Ok(json!({ "files": build_vfs_file_list(&st, &id, &files)? }))
     })
     .await
-    .map_err(AppError::internal)?
 }
 
 /// The files-all list for the compiler VFS mount.
@@ -85,42 +108,22 @@ pub fn build_vfs_file_list(
 /// Answer for `…/files/<encodedPath>`: raw bytes for binary files, `{ path, content }` for text,
 /// 404 when missing, 400 for malformed encoding or an unsafe path.
 /// A text file whose document is open and dirty answers with the document's text (§2.6).
-pub async fn file_response(state: &AppState, project_id: &str, encoded_tail: &str) -> Response {
-    match file_response_inner(state, project_id, encoded_tail).await {
-        Ok(r) => r,
-        Err(e) => e.into_response(),
-    }
-}
-
-async fn file_response_inner(state: &AppState, project_id: &str, encoded_tail: &str) -> Result<Response, AppError> {
+pub async fn file_response(state: &AppState, project_id: &str, encoded_tail: &str) -> Result<Response, AppError> {
     let file_path = decode_path_tail(encoded_tail)?;
     if file_path.is_empty() {
         return Err(AppError::json(StatusCode::BAD_REQUEST, "File path required"));
     }
-    if !has_ext(&file_path, &BINARY_EXTS) {
-        if let Some(content) = state.collab.live_text(project_id, &file_path).await {
-            return Ok(Json(json!({ "path": file_path, "content": content })).into_response());
+    if is_binary_path(&file_path) {
+        let bytes = state.storage.with_path(project_id, &file_path, Storage::read_bytes).await?;
+        let content_type = [(header::CONTENT_TYPE, "application/octet-stream")];
+        return Ok((content_type, bytes.ok_or_else(file_not_found)?).into_response());
+    }
+    let content = match state.collab.live_text(project_id, &file_path).await {
+        Some(live) => live,
+        None => {
+            let saved = state.storage.with_path(project_id, &file_path, Storage::read_text).await?;
+            saved.ok_or_else(file_not_found)?
         }
-    }
-    let (st, id) = (state.clone(), project_id.to_owned());
-    tokio::task::spawn_blocking(move || read_file_response(&st, &id, &file_path))
-        .await
-        .map_err(AppError::internal)?
-}
-
-fn read_file_response(state: &AppState, project_id: &str, file_path: &str) -> Result<Response, AppError> {
-    let file_path = file_path.to_owned();
-    if has_ext(&file_path, &BINARY_EXTS) {
-        let Some(bytes) = state.storage.read_bytes(project_id, &file_path)? else {
-            return Err(AppError::json(StatusCode::NOT_FOUND, "File not found"));
-        };
-        let mut res = bytes.into_response();
-        res.headers_mut()
-            .insert(header::CONTENT_TYPE, HeaderValue::from_static("application/octet-stream"));
-        return Ok(res);
-    }
-    let Some(content) = state.storage.read_text(project_id, &file_path)? else {
-        return Err(AppError::json(StatusCode::NOT_FOUND, "File not found"));
     };
     Ok(Json(json!({ "path": file_path, "content": content })).into_response())
 }

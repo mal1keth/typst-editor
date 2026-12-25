@@ -18,28 +18,28 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use rusqlite::params;
 use serde_json::Value;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, DateTime as ZipTime, ZipArchive, ZipWriter};
 
-use crate::auth::session::{require_auth, require_project_access};
+use crate::auth::session::{authorize, require_auth};
 use crate::db::models::Permission;
 use crate::error::AppError;
 use crate::guests::{
     guest_at_project_limit, guest_limit_error, GUEST_DOCUMENT_TOO_LARGE, GUEST_FILE_TOO_LARGE,
-    GUEST_MAX_FILE_BYTES, GUEST_MAX_PROJECT_BYTES, GUEST_PROJECT_LIMIT,
+    GUEST_MAX_FILE_BYTES, GUEST_MAX_PROJECT_BYTES,
 };
 use crate::http::json::js_trim;
-use crate::routes::projects::{load_project, project_value};
+use crate::new_project::{insert_project, remove_new_project, NewProject};
+use crate::routes::projects::{bad, check_path_length, load_project, project_value};
 use crate::security::content_disposition::content_disposition;
 use crate::security::paths::{assert_safe_relative_path, resolve_project_path};
 use crate::security::rate_limit::{client_ip, ip_bucket, Check};
 use crate::security::same_origin::check_same_origin;
 use crate::security::write_budget::{refusal, WRITE_MIN_CHARGE};
 use crate::state::AppState;
-use crate::storage::{Storage, WRITE_TMP_DIR};
+use crate::storage::{blocking, Storage, WRITE_TMP_DIR};
 
 /// Most bytes of files an export compresses (D-312).
 pub const EXPORT_MAX_BYTES: u64 = 200 * 1024 * 1024;
@@ -493,16 +493,6 @@ pub fn router() -> Router<AppState> {
         .route("/api/projects/import-zip", post(import_zip))
 }
 
-async fn blocking<R: Send + 'static>(
-    f: impl FnOnce() -> Result<R, AppError> + Send + 'static,
-) -> Result<R, AppError> {
-    tokio::task::spawn_blocking(f).await.map_err(AppError::internal)?
-}
-
-fn bad(msg: impl std::fmt::Display) -> AppError {
-    AppError::json(StatusCode::BAD_REQUEST, msg)
-}
-
 fn too_large(msg: impl std::fmt::Display) -> AppError {
     AppError::json(StatusCode::PAYLOAD_TOO_LARGE, msg)
 }
@@ -741,13 +731,8 @@ pub fn read_archive_counted(bytes: &[u8], limits: ImportLimits, inflated: &mut u
     }
     // A path that is also a folder prefix of another path.
     for (name, _) in &files {
-        let mut at = 0;
-        while let Some(off) = name[at..].find('/') {
-            at += off;
-            if seen.contains(&name[..at]) {
-                return Err(bad(format!("Duplicate path in archive: {}", &name[..at])));
-            }
-            at += 1;
+        if let Some((at, _)) = name.match_indices('/').find(|(at, _)| seen.contains(&name[..*at])) {
+            return Err(bad(format!("Duplicate path in archive: {}", &name[..at])));
         }
     }
     if files.is_empty() {
@@ -813,8 +798,7 @@ async fn export_zip(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Response, AppError> {
-    let s = require_auth(&state, &headers).await?;
-    require_project_access(&state, &s, &id, Permission::Read).await?;
+    let s = authorize(&state, &headers, &id, Permission::Read).await?;
     let guard = UserExportGuard::acquire(&s.user_id)
         .ok_or_else(|| AppError::json(StatusCode::TOO_MANY_REQUESTS, "An export is already in progress."))?;
     let ip = ip_bucket(&client_ip(&headers, Some(peer), &state.config.trusted_proxies));
@@ -896,12 +880,15 @@ async fn import_zip(
     let permit = slot(&IMPORT_SLOTS, "imports").await?;
     let limits = ImportLimits::for_caller(s.is_guest);
     let mut inflated = 0u64;
-    let read = blocking(move || {
-        let r = read_archive_counted(&body, limits, &mut inflated);
+    let (archive, inflated) = blocking(move || {
+        let r = read_archive_counted(&body, limits, &mut inflated).and_then(|archive| {
+            // D-444.5, before anything is charged or written.
+            archive.files.iter().try_for_each(|(path, _)| check_path_length(path))?;
+            Ok(archive)
+        });
         Ok((r, inflated))
     })
     .await?;
-    let (archive, inflated) = read;
     let archive = match archive {
         Ok(a) => a,
         Err(e) => {
@@ -910,24 +897,10 @@ async fn import_zip(
             return Err(e);
         }
     };
-    // D-444.5: at most 32 segments and 1024 bytes per path, before anything is charged or written.
-    if archive
-        .files
-        .iter()
-        .any(|(p, _)| p.len() > 1024 || p.split('/').filter(|s| !s.is_empty()).count() > 32)
-    {
-        state.write_budget.drain(&s.user_id, s.is_guest, inflated.saturating_sub(WRITE_MIN_CHARGE));
-        return Err(bad("Path too long"));
-    }
     let total: u64 = archive.files.iter().map(|(_, d)| d.len() as u64).sum();
-    let mut dirs: BTreeSet<String> = BTreeSet::new();
+    let mut dirs: BTreeSet<&str> = BTreeSet::new();
     for (path, _) in &archive.files {
-        let mut at = 0;
-        while let Some(off) = path[at..].find('/') {
-            at += off;
-            dirs.insert(path[..at].to_owned());
-            at += 1;
-        }
+        dirs.extend(path.match_indices('/').map(|(at, _)| &path[..at]));
     }
     // D-443.5: the quota prices every file and folder before the decompressed total is charged to the
     // write budget, so a refusal spends no more of the budget than the minimum already taken. The
@@ -948,39 +921,19 @@ async fn import_zip(
         _ => archive.stripped.clone().unwrap_or_else(|| "Imported project".to_owned()),
     };
     let id = nanoid::nanoid!();
-    let rows: Vec<(String, bool, i64)> = dirs
-        .into_iter()
-        .map(|d| (d, true, 0))
-        .chain(archive.files.iter().map(|(p, d)| (p.clone(), false, d.len() as i64)))
-        .collect();
-    let (i, n, o, f, guest) = (id.clone(), name, s.user_id.clone(), archive.main_file.clone(), s.is_guest);
-    let max_projects = state.storage.quota().max_projects();
-    state
-        .db
-        .call(move |c| {
-            let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-            if guest {
-                let owned: i64 =
-                    tx.query_row("SELECT count(*) FROM projects WHERE owner_id = ?1", [&o], |r| r.get(0))?;
-                if owned >= GUEST_PROJECT_LIMIT {
-                    return Err(guest_limit_error());
-                }
-            }
-            crate::templates::project_limit_in_tx(&tx, &o, guest, max_projects)?;
-            tx.execute(
-                "INSERT INTO projects (id, name, owner_id, main_file) VALUES (?1, ?2, ?3, ?4)",
-                params![i, n, o, f],
-            )?;
-            for (path, is_dir, size) in &rows {
-                tx.execute(
-                    "INSERT INTO project_files (id, project_id, path, is_directory, size_bytes) VALUES (?1, ?2, ?3, ?4, ?5)",
-                    params![nanoid::nanoid!(), i, path, *is_dir as i64, size],
-                )?;
-            }
-            tx.commit()?;
-            Ok(())
-        })
-        .await?;
+    let new = NewProject {
+        id: id.clone(),
+        name,
+        owner_id: s.user_id,
+        main_file: archive.main_file,
+        copied_from_template: None,
+        files: dirs
+            .into_iter()
+            .map(|dir| (dir.to_owned(), true, Some(0)))
+            .chain(archive.files.iter().map(|(p, d)| (p.clone(), false, Some(d.len() as i64))))
+            .collect(),
+    };
+    let project = insert_project(&state, s.is_guest, new).await?;
     let (st, i, files) = (state.storage.clone(), id.clone(), archive.files);
     let written = blocking(move || {
         st.ensure_project_dir(&i)?;
@@ -992,21 +945,11 @@ async fn import_zip(
     .await;
     drop(permit);
     if let Err(e) = written {
-        let i = id.clone();
-        let _ = state
-            .db
-            .call(move |c| {
-                c.execute("DELETE FROM projects WHERE id = ?1", [i])?;
-                Ok(())
-            })
-            .await;
-        let st = state.storage.clone();
-        let _ = blocking(move || st.delete_project_dir(&id)).await;
+        remove_new_project(&state, id).await;
         return Err(e);
     }
     drop(reservation);
     state.thumbnails.notify_project_changed(&id);
-    let project = load_project(&state, &id).await?;
     Ok((StatusCode::CREATED, Json(project_value(&project)?)))
 }
 

@@ -8,6 +8,7 @@ use serde_json::Value;
 
 use super::{is_valid_template_slug, resolve_template_owner_id, TEMPLATE_CATEGORIES};
 use crate::error::AppError;
+use crate::new_project::insert_file_rows;
 use crate::security::paths::assert_safe_relative_path;
 use crate::state::AppState;
 
@@ -180,12 +181,9 @@ fn create_template_project(
         for path in &files {
             let content = fs::read(template_dir.join(path)).map_err(|e| e.to_string())?;
             storage.write_file(&project_id, path, &content).map_err(|e| e.to_string())?;
-            file_rows.push((path.clone(), false, content.len() as i64));
+            file_rows.push((path.clone(), false, Some(content.len() as i64)));
         }
-        for d in &dirs {
-            file_rows.push((d.clone(), true, 0));
-        }
-        let pid = project_id.clone();
+        file_rows.extend(dirs.into_iter().map(|dir| (dir, true, Some(0))));
         state
             .db
             .call_blocking(|conn| {
@@ -195,29 +193,20 @@ fn create_template_project(
                      template_category, template_description, template_order, template_updated) \
                      VALUES (?1, ?2, ?3, ?4, 1, ?5, ?6, ?7, ?8, ?9)",
                     params![
-                        pid, manifest.name, owner_id, main_file, slug, manifest.category,
+                        project_id, manifest.name, owner_id, main_file, slug, manifest.category,
                         manifest.description, manifest.order, manifest.updated
                     ],
                 )?;
-                for (path, is_dir, size) in &file_rows {
-                    tx.execute(
-                        "INSERT INTO project_files (id, project_id, path, is_directory, size_bytes) \
-                         VALUES (?1, ?2, ?3, ?4, ?5)",
-                        params![nanoid::nanoid!(), pid, path, is_dir, size],
-                    )?;
-                }
+                insert_file_rows(&tx, &project_id, &file_rows)?;
                 tx.commit()?;
                 Ok::<(), AppError>(())
             })
             .map_err(|e| e.to_string())
     })();
-    match result {
-        Ok(()) => Ok(project_id),
-        Err(e) => {
-            let _ = storage.delete_project_dir(&project_id);
-            Err(e)
-        }
+    if result.is_err() {
+        let _ = storage.delete_project_dir(&project_id);
     }
+    result.map(|()| project_id)
 }
 
 pub async fn seed_templates(state: &AppState) -> Result<SeedReport, AppError> {
@@ -258,71 +247,10 @@ async fn seed_entries(state: &AppState, dir: &Path, names: Vec<String>) -> SeedR
         if slug.starts_with('_') || slug.starts_with('.') {
             continue;
         }
-        let template_dir = dir.join(&slug);
-        match fs::symlink_metadata(&template_dir) {
-            Ok(m) if m.is_dir() => {}
-            Ok(_) => continue,
-            Err(e) => {
-                tracing::warn!("Templates: skipping {slug}: {e}");
-                report.invalid.push(slug);
-                continue;
-            }
-        }
-        if !is_valid_template_slug(&slug) {
-            tracing::warn!("Templates: skipping {slug}: not a valid template slug");
-            report.invalid.push(slug);
-            continue;
-        }
-        let s = slug.clone();
-        let exists = match state
-            .db
-            .call(move |c| {
-                Ok(c.query_row("SELECT 1 FROM projects WHERE template_slug = ?1 LIMIT 1", [&s], |_| Ok(()))
-                    .map(|_| true)
-                    .or_else(|e| match e {
-                        rusqlite::Error::QueryReturnedNoRows => Ok(false),
-                        e => Err(e),
-                    })?)
-            })
-            .await
-        {
-            Ok(v) => v,
-            Err(e) => {
-                tracing::warn!("Templates: skipping {slug}: {e}");
-                report.invalid.push(slug);
-                continue;
-            }
-        };
-        if exists {
-            report.skipped.push(slug);
-            continue;
-        }
-        let manifest = match read_manifest(&template_dir) {
-            Ok(m) => m,
-            Err(msg) => {
-                tracing::warn!("Templates: skipping {slug}: {msg}");
-                report.invalid.push(slug);
-                continue;
-            }
-        };
-        let created: Result<String, String> = async {
-            if owner_id.is_none() {
-                owner_id = Some(resolve_template_owner_id(state).await.map_err(|e| e.to_string())?);
-            }
-            let owner = owner_id.clone().unwrap();
-            let st = state.clone();
-            let (sl, td, mf) = (slug.clone(), template_dir.clone(), manifest.clone());
-            tokio::task::spawn_blocking(move || create_template_project(&st, &sl, &td, &mf, &owner))
-                .await
-                .map_err(|e| e.to_string())?
-        }
-        .await;
-        match created {
-            Ok(project_id) => {
-                state.thumbnails.register_template_project(&project_id, &slug);
-                state.thumbnails.schedule(&slug, std::time::Duration::ZERO);
-                report.created.push(slug);
-            }
+        match seed_entry(state, dir, &slug, &mut owner_id).await {
+            Ok(Seeded::NotADirectory) => {}
+            Ok(Seeded::Present) => report.skipped.push(slug),
+            Ok(Seeded::Created) => report.created.push(slug),
             Err(msg) => {
                 tracing::warn!("Templates: skipping {slug}: {msg}");
                 report.invalid.push(slug);
@@ -330,6 +258,40 @@ async fn seed_entries(state: &AppState, dir: &Path, names: Vec<String>) -> SeedR
         }
     }
     report
+}
+
+enum Seeded {
+    NotADirectory,
+    Present,
+    Created,
+}
+
+/// Creates the template project of one entry unless its slug exists. `owner_id` is looked up once per run.
+async fn seed_entry(state: &AppState, dir: &Path, slug: &str, owner_id: &mut Option<String>) -> Result<Seeded, String> {
+    let template_dir = dir.join(slug);
+    if !fs::symlink_metadata(&template_dir).map_err(|e| e.to_string())?.is_dir() {
+        return Ok(Seeded::NotADirectory);
+    }
+    if !is_valid_template_slug(slug) {
+        return Err("not a valid template slug".to_string());
+    }
+    let present = "SELECT 1 FROM projects WHERE template_slug = ?1 LIMIT 1";
+    if state.db.query_opt(present, [slug.to_string()], |_| Ok(())).await.map_err(|e| e.to_string())?.is_some() {
+        return Ok(Seeded::Present);
+    }
+    let manifest = read_manifest(&template_dir)?;
+    let owner = match owner_id {
+        Some(id) => id.clone(),
+        None => owner_id.insert(resolve_template_owner_id(state).await.map_err(|e| e.to_string())?).clone(),
+    };
+    let (st, name) = (state.clone(), slug.to_string());
+    let project_id =
+        tokio::task::spawn_blocking(move || create_template_project(&st, &name, &template_dir, &manifest, &owner))
+            .await
+            .map_err(|e| e.to_string())??;
+    state.thumbnails.register_template_project(&project_id, slug);
+    state.thumbnails.schedule(slug, std::time::Duration::ZERO);
+    Ok(Seeded::Created)
 }
 
 #[cfg(test)]

@@ -28,7 +28,7 @@ use std::time::{Duration, Instant};
 use tokio::time::Sleep;
 
 use super::io::IoCounters;
-use crate::ws::ceilings::{MemoryLedger, WaitingBytes};
+use crate::ws::ceilings::{LedgerBytes, MemoryLedger};
 
 /// Asked by `CountingIo` before each read of the socket.
 pub(crate) trait ReadGate: Send + Sync {
@@ -158,7 +158,7 @@ struct Holder {
     /// Steps drawn for the unfinished message.
     steps: u64,
     /// The ledger charge of each step.
-    charges: Vec<WaitingBytes>,
+    charges: Vec<LedgerBytes>,
     /// When the unfinished message's first byte was seen.
     started: Option<Instant>,
     /// Evicted by another socket's draw (D-121.2b): its next read fails.

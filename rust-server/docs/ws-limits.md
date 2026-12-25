@@ -652,7 +652,7 @@ Limits-backed ones are the `Limits` fields; `Config` holds the rest.
 | `YJS_READER_POOL_PCT` | 25, at most 100 | percent | D-094 | The reader pool's share of the process bucket (`reader_pool_pct`); a larger value is cut to 100. |
 | `YJS_READER_MAX_MESSAGE_BYTES` | 262144 | bytes | D-101 | A read-only socket's max message and frame (`reader_max_message_bytes`); oversize closes 1009. Keep it above the web client's reader frames (70 KiB in the shared parity row). Writers keep 8 MiB. |
 | `YJS_WS_READ_BUFFER_BYTES` | 16384 | bytes | D-102 | tungstenite's per-socket read buffer (`ws_read_buffer_bytes`). Lower saves memory per socket; raise for fewer reads. |
-| `YJS_WS_FRAGMENT_BYTES` | 32768 | bytes | D-102 | Messages over this go out as fragments (`ws_fragment_bytes`); a socket holds one fragment beyond the shared message. The connect-sync queue accounting (`Out::sync_bin_queued_bytes`) still uses 32 KiB. |
+| `YJS_WS_FRAGMENT_BYTES` | 32768 | bytes | D-102 | Messages over this go out as fragments (`ws_fragment_bytes`); a socket holds one fragment beyond the shared message. A connect sync counts one fragment of its shared data as queued, so keep it well below `YJS_SYNC_BUFFER_BYTES`. |
 | `YJS_SOCKET_OVERHEAD_BYTES` | 49152 | bytes | D-102 | Each socket's ledger charge (`socket_overhead_bytes`). |
 | `YJS_PARTIAL_FREE_BYTES` | 65536 | bytes | D-101 | Partial-frame bytes a socket holds without drawing from the partial budgets (`partial_free_bytes`). |
 | `YJS_PARTIAL_BUDGET_BYTES` | 256 MiB | bytes | D-101 | The process budget of partial bytes above the free ones (`partial_budget_bytes`); full means TCP backpressure, never failure. |
@@ -681,7 +681,7 @@ Limits-backed ones are the `Limits` fields; `Config` holds the rest.
 | `YJS_TRIM_CHECK_MS` | 10000 | ms | D-221 | How often the server reads the ledger for the trim check; Config only. |
 | `SHARE_LINK_MINT_PER_HOUR` | 60 | links per account per hour | D-107 | Over it: 429 with Retry-After; Config only. |
 | `SHARE_LINK_MINT_PER_DAY` | 500 | links per account per day | D-107 | The same over a day; Config only. |
-| `SHARE_LINK_MAX_ACTIVE` | 100 | links per project | D-107 | Active share links a project may hold; Config only. |
+| `SHARE_LINK_MAX_ACTIVE` | 100 | links per account | D-107 | Active share links an account may hold; Config only. |
 | `ACCOUNT_QUOTA_MB` | 1024 (0 = off) | MiB | D-440, D-443 | Disk an account may use: the bytes on disk of every project it owns plus those projects' edit history (D-443.1). A growing write over it is refused: HTTP 413 `quota_exceeded` ("Storage limit reached: your documents and their edit history can use up to <N> MB. Delete documents you no longer need to free space.", D-444.10), WebSocket close 1009. Every file and folder counts at least 4 KiB (D-444.5). Guests are under it too. |
 | `MIN_FREE_DISK_MB` | 256 (0 = off) | MiB | D-440, D-443 | Free space `DATA_DIR`'s filesystem must keep. A growing write that would leave less is refused: HTTP 507 `disk_full`. The same guard refuses growth while free inodes are below 20,000 (a constant, not a setting; off when this is 0). WebSocket saves are not refused by it (D-444.7). Writes that do not grow always pass. |
 | `HISTORY_PROJECT_MAX_MB` | 64 (0 = no pruning) | MiB | D-443.2 | Edit-history budget per project of a registered account. `record_edit` deletes the oldest entries (never the entry just recorded, D-444.1) until the project is within it. |

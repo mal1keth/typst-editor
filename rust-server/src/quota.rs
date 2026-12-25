@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 use axum::http::StatusCode;
 use rusqlite::OptionalExtension;
 
+use crate::db::users::{count_projects, is_guest};
 use crate::db::Db;
 use crate::error::AppError;
 use crate::storage::Storage;
@@ -733,7 +734,7 @@ pub async fn check_save(
     }
     let existing = storage.file_size(project_id, file_path).ok().flatten();
     let removed = existing.unwrap_or(0);
-    let new_dirs = missing_parent_dirs(storage, project_id, file_path);
+    let new_dirs = storage.missing_parents(project_id, file_path).unwrap_or(0);
     let added = write_cost(file_path, new_bytes, removed, existing.is_none(), new_dirs);
     off_thread(db, storage, project_id, move |db, storage, project| {
         let Some(owner) = owner_of(db, project)? else { return Ok(None) };
@@ -742,21 +743,6 @@ pub async fn check_save(
         check_locked(db, storage, &owner, added, removed, Instant::now(), opts)
     })
     .await
-}
-
-/// How many parent directories of `file_path` do not exist yet in the project.
-fn missing_parent_dirs(storage: &Storage, project_id: &str, file_path: &str) -> u64 {
-    let Ok(root) = storage.project_dir(project_id) else { return 0 };
-    let parts: Vec<&str> = file_path.split('/').filter(|p| !p.is_empty()).collect();
-    let mut dir = root;
-    let mut missing = 0;
-    for part in parts.iter().take(parts.len().saturating_sub(1)) {
-        dir.push(part);
-        if !dir.is_dir() {
-            missing += 1;
-        }
-    }
-    missing
 }
 
 /// Async: a registered owner that would own more than ACCOUNT_MAX_PROJECTS projects (templates not counted)
@@ -773,17 +759,7 @@ pub async fn check_project_count(
     }
     let owner_id = owner_id.to_string();
     let (guest, count) = db
-        .call(move |conn| {
-            let provider: Option<String> = conn
-                .query_row("SELECT auth_provider FROM users WHERE id = ?1", [&owner_id], |r| r.get(0))
-                .optional()?;
-            let count: i64 = conn.query_row(
-                "SELECT COUNT(*) FROM projects WHERE owner_id = ?1 AND is_template = 0",
-                [&owner_id],
-                |r| r.get(0),
-            )?;
-            Ok((provider.as_deref() == Some("guest"), count.max(0) as u64))
-        })
+        .call(move |c| Ok((is_guest(c, &owner_id)? == Some(true), count_projects(c, &owner_id)?)))
         .await?;
     if guest || count.saturating_add(adding) <= limit {
         return Ok(None);

@@ -140,7 +140,7 @@ impl Sock {
                 Out::Binary(_) => {}
                 // SWARM-PATCH(C4): a v3 connect sync is `Out::SyncBin` now; shown as the v2 sync JSON
                 // (header fields, `type`, `data`) so v3 tests read it like a v2 sync.
-                Out::SyncBin { head, shared, tail: _ } => {
+                Out::SyncBin { head, shared, .. } => {
                     let hlen = u32::from_be_bytes(head[1..5].try_into().unwrap()) as usize;
                     let mut v: Value = serde_json::from_slice(&head[5..5 + hlen]).unwrap();
                     v["type"] = "sync".into();
@@ -154,7 +154,7 @@ impl Sock {
                 o @ (Out::Text(_) | Out::Saved(_) | Out::Applied(_) | Out::Sync { .. }) => {
                     let t = match o {
                         Out::Text(t) | Out::Saved(t) | Out::Applied(t) => t.to_string(),
-                        Out::Sync { head, shared, tail } => format!("{head}{shared}{tail}"),
+                        Out::Sync { head, shared, tail, .. } => format!("{head}{shared}{tail}"),
                         Out::Close(..) | Out::Binary(_) | Out::SyncBin { .. } => unreachable!(),
                     };
                     let v: Value = serde_json::from_str(&t).unwrap();

@@ -1,5 +1,7 @@
 //! Project CRUD and file routes (routes/projects.ts:105-571). History routes are R-11's.
 
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 use std::time::Duration;
 
 use axum::extract::{OriginalUri, Path, State};
@@ -8,23 +10,26 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
-use rusqlite::{params, OptionalExtension};
 use serde_json::{json, Value};
+use tokio::sync::OwnedMutexGuard;
 
-use crate::auth::session::{require_auth, require_project_access};
+use crate::auth::session::{authorize, require_auth};
 use crate::db::models::{get_project, Permission, ProjectRow, PROJECT_COLUMNS};
 use crate::error::AppError;
-use crate::guests::{guest_at_project_limit, GUEST_PROJECT_LIMIT, guest_limit_error, guest_write_limit_error, project_owner_is_guest};
+use crate::guests::{guest_at_project_limit, guest_limit_error, guest_write_limit_error, project_owner_is_guest};
 use crate::history::{record_edit, DiffType, EditSource, FileChange, RecordEdit};
 use crate::http::json::{field, js_trim, opt_str, truthy, JsonBody};
 use crate::line_endings::{apply_eol, detect_eol, normalize_eol};
+use crate::new_project::{insert_project, remove_new_project, NewProject};
 use crate::quota;
-use crate::routes::project_read::{all_files_body, file_response, project_with_files};
+use crate::routes::file_ops::{exists_conflict, parent_blocked};
+use crate::routes::project_read::{all_files_body, file_not_found, file_response, project_with_files};
 use crate::security::content_disposition::content_disposition;
 use crate::security::paths::{decode_path_tail, resolve_project_path};
 use crate::state::AppState;
-use crate::ws::persist::text_hash;
+use crate::storage::{blocking, Storage};
 use crate::time::now_iso;
+use crate::ws::persist::text_hash;
 
 /// Name as a Typst string literal: `\` and `"` escaped, other control characters written as
 /// `\u{..}`, so it cannot end the string or run markup.
@@ -93,19 +98,12 @@ pub fn router() -> Router<AppState> {
         .route("/api/projects/{project_id}/download/{*path}", get(download))
 }
 
-pub(crate) async fn blocking<R: Send + 'static>(
-    f: impl FnOnce() -> Result<R, AppError> + Send + 'static,
-) -> Result<R, AppError> {
-    tokio::task::spawn_blocking(f).await.map_err(AppError::internal)?
-}
-
-pub(crate) fn bad(msg: &str) -> AppError {
+pub(crate) fn bad(msg: impl std::fmt::Display) -> AppError {
     AppError::json(StatusCode::BAD_REQUEST, msg)
 }
 
-// SWARM-PATCH(R-11): axum's Path extractor rejects a malformed wildcard tail with its own text
-// (400 "Invalid URL"); the file routes need D-027's 400 {"error":"Invalid path"}, so the id is
-// read from the raw path here.
+/// The project id from the raw path. axum's Path extractor rejects a malformed wildcard tail with its own
+/// text (400 "Invalid URL"); the routes with a tail need D-027's 400 {"error":"Invalid path"}.
 pub(crate) fn project_id_from_uri(uri: &OriginalUri) -> String {
     uri.0
         .path()
@@ -131,27 +129,11 @@ pub(crate) fn file_path_from(uri: &OriginalUri, id: &str, kind: &str) -> Result<
 }
 
 /// D-444.5: at most 32 segments and 1024 bytes.
-fn check_path_length(path: &str) -> Result<(), AppError> {
+pub(crate) fn check_path_length(path: &str) -> Result<(), AppError> {
     if path.len() > 1024 || path.split('/').filter(|s| !s.is_empty()).count() > 32 {
         return Err(bad("Path too long"));
     }
     Ok(())
-}
-
-/// How many of the folders above `path` (inside the project) do not exist yet.
-fn missing_parent_dirs(state: &AppState, id: &str, path: &str) -> Result<u64, AppError> {
-    let root = state.storage.projects_dir().join(id);
-    let full = resolve_project_path(state.storage.projects_dir(), id, Some(path))?;
-    let mut n = 0;
-    let mut cur = full.parent();
-    while let Some(d) = cur {
-        if d == root || !d.starts_with(&root) || d.exists() {
-            break;
-        }
-        n += 1;
-        cur = d.parent();
-    }
-    Ok(n)
 }
 
 pub(crate) fn project_value(row: &ProjectRow) -> Result<Value, AppError> {
@@ -164,6 +146,21 @@ pub(crate) async fn load_project(state: &AppState, id: &str) -> Result<ProjectRo
     row.ok_or_else(|| AppError::json(StatusCode::NOT_FOUND, "Project not found"))
 }
 
+/// Record a history entry; a failure is logged and ignored (Node: best effort).
+pub(crate) async fn record(state: &AppState, project_id: &str, user_id: &str, source: EditSource, change: FileChange) {
+    let edit = RecordEdit {
+        project_id: project_id.to_owned(),
+        user_id: Some(user_id.to_owned()),
+        source,
+        files: vec![change],
+        summary: None,
+        new_group: false,
+    };
+    if let Err(e) = record_edit(&state.db, edit).await {
+        tracing::warn!("Could not record edit history for {project_id}: {e}");
+    }
+}
+
 fn placeholders(n: usize) -> String {
     vec!["?"; n].join(",")
 }
@@ -174,16 +171,15 @@ async fn list_projects(State(state): State<AppState>, headers: HeaderMap) -> Res
     let (owned, collabs, collaborated, names) = state
         .db
         .call(move |c| {
-            let sql = format!("SELECT {PROJECT_COLUMNS} FROM projects WHERE owner_id = ?1");
             let owned = c
-                .prepare(&sql)?
+                .prepare(&format!("SELECT {PROJECT_COLUMNS} FROM projects WHERE owner_id = ?1"))?
                 .query_map([&uid], ProjectRow::from_row)?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             let collabs = c
                 .prepare("SELECT project_id, permission FROM collaborators WHERE user_id = ?1")?
                 .query_map([&uid], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
-            let mut collaborated = Vec::new();
+            let mut collaborated: Vec<ProjectRow> = Vec::new();
             if !collabs.is_empty() {
                 let sql = format!(
                     "SELECT {PROJECT_COLUMNS} FROM projects WHERE id IN ({})",
@@ -194,47 +190,30 @@ async fn list_projects(State(state): State<AppState>, headers: HeaderMap) -> Res
                     .query_map(rusqlite::params_from_iter(collabs.iter().map(|x| &x.0)), ProjectRow::from_row)?
                     .collect::<rusqlite::Result<Vec<_>>>()?;
             }
-            let mut slugs: Vec<String> = Vec::new();
-            for p in owned.iter().chain(collaborated.iter()) {
-                if let Some(t) = p.copied_from_template.as_ref().filter(|t| !t.is_empty()) {
-                    if !slugs.contains(t) {
-                        slugs.push(t.clone());
-                    }
-                }
-            }
-            let mut names = std::collections::HashMap::new();
+            let slugs: HashSet<&String> = owned
+                .iter()
+                .chain(&collaborated)
+                .filter_map(|p| p.copied_from_template.as_ref())
+                .filter(|slug| !slug.is_empty())
+                .collect();
+            let mut names: HashMap<String, String> = HashMap::new();
             if !slugs.is_empty() {
                 let sql = format!(
                     "SELECT template_slug, name FROM projects WHERE template_slug IN ({})",
                     placeholders(slugs.len())
                 );
-                let rows = c
+                names = c
                     .prepare(&sql)?
-                    .query_map(rusqlite::params_from_iter(slugs.iter()), |r| {
-                        Ok((r.get::<_, Option<String>>(0)?, r.get::<_, String>(1)?))
-                    })?
-                    .collect::<rusqlite::Result<Vec<_>>>()?;
-                for (slug, name) in rows {
-                    if let Some(slug) = slug.filter(|s| !s.is_empty()) {
-                        names.insert(slug, name);
-                    }
-                }
+                    .query_map(rusqlite::params_from_iter(slugs), |r| Ok((r.get(0)?, r.get(1)?)))?
+                    .collect::<rusqlite::Result<_>>()?;
             }
             Ok((owned, collabs, collaborated, names))
         })
         .await?;
     let decorate = |p: &ProjectRow, role: &str| -> Result<Value, AppError> {
         let mut v = project_value(p)?;
-        let tname = p
-            .copied_from_template
-            .as_ref()
-            .filter(|t| !t.is_empty())
-            .and_then(|t| names.get(t))
-            .map_or(Value::Null, |n| Value::String(n.clone()));
-        if let Value::Object(m) = &mut v {
-            m.insert("copiedFromTemplateName".into(), tname);
-            m.insert("role".into(), Value::String(role.into()));
-        }
+        v["copiedFromTemplateName"] = json!(p.copied_from_template.as_ref().and_then(|slug| names.get(slug)));
+        v["role"] = json!(role);
         Ok(v)
     };
     let owned: Vec<Value> = owned.iter().map(|p| decorate(p, "owner")).collect::<Result<_, _>>()?;
@@ -272,55 +251,28 @@ async fn create_project(
     // Validate before the insert (D-031 b): no orphan row for an unsafe mainFile.
     resolve_project_path(state.storage.projects_dir(), &id, Some(&main_file))?;
     // D-440: the starter document counts against the account quota and the free-disk guard.
-    let starter_bytes = starter_document(&name).len() as u64;
-    quota::ensure(quota::check_owner_write(&state.db, &state.storage, &s.user_id, starter_bytes, 0).await?)?;
-    // D-043: a guest's count check and the INSERT are one IMMEDIATE transaction.
-    let (i, n, o, f, guest) = (id.clone(), name.clone(), s.user_id.clone(), main_file.clone(), s.is_guest);
-    let max_projects = state.storage.quota().max_projects();
-    state
-        .db
-        .call(move |c| {
-            let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-            if guest {
-                let owned: i64 =
-                    tx.query_row("SELECT count(*) FROM projects WHERE owner_id = ?1", [&o], |r| r.get(0))?;
-                if owned >= GUEST_PROJECT_LIMIT {
-                    return Err(guest_limit_error());
-                }
-            }
-            crate::templates::project_limit_in_tx(&tx, &o, guest, max_projects)?;
-            tx.execute(
-                "INSERT INTO projects (id, name, owner_id, main_file) VALUES (?1, ?2, ?3, ?4)",
-                params![i, n, o, f],
-            )?;
-            tx.execute(
-                "INSERT INTO project_files (id, project_id, path, is_directory, size_bytes) VALUES (?1, ?2, ?3, 0, 0)",
-                params![nanoid::nanoid!(), i, f],
-            )?;
-            tx.commit()?;
-            Ok(())
+    let starter = starter_document(&name);
+    quota::ensure(quota::check_owner_write(&state.db, &state.storage, &s.user_id, starter.len() as u64, 0).await?)?;
+    let new = NewProject {
+        id: id.clone(),
+        name,
+        owner_id: s.user_id,
+        main_file: main_file.clone(),
+        copied_from_template: None,
+        files: vec![(main_file.clone(), false, Some(0))],
+    };
+    let project = insert_project(&state, s.is_guest, new).await?;
+    let written = state
+        .storage
+        .with_path(&id, &main_file, move |st, id, path| {
+            st.ensure_project_dir(id)?;
+            st.write_file(id, path, starter.as_bytes())
         })
-        .await?;
-    let (st, i, f, text) = (state.storage.clone(), id.clone(), main_file, starter_document(&name));
-    let written = blocking(move || {
-        st.ensure_project_dir(&i)?;
-        st.write_file(&i, &f, text.as_bytes())
-    })
-    .await;
+        .await;
     if let Err(e) = written {
-        let i = id.clone();
-        let _ = state
-            .db
-            .call(move |c| {
-                c.execute("DELETE FROM projects WHERE id = ?1", [i])?;
-                Ok(())
-            })
-            .await;
-        let st = state.storage.clone();
-        let _ = blocking(move || st.delete_project_dir(&id)).await;
+        remove_new_project(&state, id).await;
         return Err(e);
     }
-    let project = load_project(&state, &id).await?;
     Ok((StatusCode::CREATED, Json(project_value(&project)?)))
 }
 
@@ -329,11 +281,9 @@ async fn get_one(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, AppError> {
-    let s = require_auth(&state, &headers).await?;
-    require_project_access(&state, &s, &id, Permission::Read).await?;
+    authorize(&state, &headers, &id, Permission::Read).await?;
     let project = load_project(&state, &id).await?;
-    let st = state.clone();
-    Ok(Json(blocking(move || project_with_files(&st, &project)).await?))
+    Ok(Json(project_with_files(&state, project).await?))
 }
 
 async fn patch_project(
@@ -342,8 +292,7 @@ async fn patch_project(
     Path(id): Path<String>,
     JsonBody(body): JsonBody,
 ) -> Result<Json<Value>, AppError> {
-    let s = require_auth(&state, &headers).await?;
-    require_project_access(&state, &s, &id, Permission::Owner).await?;
+    authorize(&state, &headers, &id, Permission::Owner).await?;
     let project = load_project(&state, &id).await?;
     let slug = project.template_slug.clone().filter(|s| !s.is_empty());
 
@@ -368,17 +317,13 @@ async fn patch_project(
         _ => return Err(AppError::internal("TypeError: mainFile is not a string")),
     };
     if name.is_some() || main_file.is_some() || visibility.is_some() {
-        let (i, n, m, v) = (id.clone(), name, main_file.clone(), visibility);
         state
             .db
-            .call(move |c| {
-                c.execute(
-                    "UPDATE projects SET name = COALESCE(?1, name), main_file = COALESCE(?2, main_file), \
-                     is_template = COALESCE(?3, is_template), updated_at = ?4 WHERE id = ?5",
-                    params![n, m, v, now_iso(), i],
-                )?;
-                Ok(())
-            })
+            .execute(
+                "UPDATE projects SET name = COALESCE(?1, name), main_file = COALESCE(?2, main_file), \
+                 is_template = COALESCE(?3, is_template), updated_at = ?4 WHERE id = ?5",
+                (name, main_file.clone(), visibility, now_iso(), id.clone()),
+            )
             .await?;
     }
     if main_file.is_some() {
@@ -401,30 +346,23 @@ async fn delete_project(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, AppError> {
-    let s = require_auth(&state, &headers).await?;
-    require_project_access(&state, &s, &id, Permission::Owner).await?;
+    authorize(&state, &headers, &id, Permission::Owner).await?;
     let _guard = state.project_locks.lock(&id).await;
-    let i = id.clone();
-    state
-        .db
-        .call(move |c| {
-            c.execute("DELETE FROM projects WHERE id = ?1", [i])?;
-            Ok(())
-        })
-        .await?;
-    let st = state.storage.clone();
-    let dropped = id.clone();
-    blocking(move || st.delete_project_dir(&id)).await?;
-    // D-085.4: its recovery files go with it; a failure is logged, never the request's.
-    let st = state.storage.clone();
-    let rid = dropped.clone();
-    if let Err(e) = blocking(move || st.delete_recovery_dir(&rid)).await {
-        tracing::warn!("Could not remove the recovery files of deleted project {dropped}: {e}");
-    }
+    state.db.execute("DELETE FROM projects WHERE id = ?1", [id.clone()]).await?;
+    let (st, i) = (state.storage.clone(), id.clone());
+    blocking(move || {
+        st.delete_project_dir(&i)?;
+        // D-085.4: its recovery files go with it; a failure is logged, never the request's.
+        if let Err(e) = st.delete_recovery_dir(&i) {
+            tracing::warn!("Could not remove the recovery files of deleted project {i}: {e}");
+        }
+        Ok(())
+    })
+    .await?;
     // The directory is gone: no open document may save it back (§2.6).
-    state.collab.discard(&dropped, None).await;
+    state.collab.discard(&id, None).await;
     // D-447.5: a new project with this id must not read the old project's cached history bytes.
-    crate::history::forget_project_history_bytes(&dropped);
+    crate::history::forget_project_history_bytes(&id);
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -433,10 +371,8 @@ async fn files_all(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, AppError> {
-    let s = require_auth(&state, &headers).await?;
-    require_project_access(&state, &s, &id, Permission::Read).await?;
-    let st = state.clone();
-    Ok(Json(all_files_body(&st, &id).await?))
+    authorize(&state, &headers, &id, Permission::Read).await?;
+    Ok(Json(all_files_body(&state, &id).await?))
 }
 
 async fn get_file(
@@ -445,27 +381,8 @@ async fn get_file(
     uri: OriginalUri,
 ) -> Result<Response, AppError> {
     let id = project_id_from_uri(&uri);
-    let s = require_auth(&state, &headers).await?;
-    require_project_access(&state, &s, &id, Permission::Read).await?;
-    let tail = raw_tail(&uri, &id, "files").to_owned();
-    let st = state.clone();
-    Ok(file_response(&st, &id, &tail).await)
-}
-
-/// Record a history entry; a failure is logged and ignored (Node: best effort).
-async fn record(state: &AppState, project_id: &str, user_id: &str, source: EditSource, change: FileChange) {
-    let edit = RecordEdit {
-        project_id: project_id.to_owned(),
-        user_id: Some(user_id.to_owned()),
-        source,
-        files: vec![change],
-        summary: None,
-        // SWARM-PATCH(R-11): RecordEdit gained new_group (D-039); false = Node's default
-        new_group: false,
-    };
-    if let Err(e) = record_edit(&state.db, edit).await {
-        tracing::warn!("Could not record edit history for {project_id}: {e}");
-    }
+    authorize(&state, &headers, &id, Permission::Read).await?;
+    file_response(&state, &id, raw_tail(&uri, &id, "files")).await
 }
 
 /// The string `content`, or "" when absent/null/falsy as `body.content || ""` would be.
@@ -478,6 +395,40 @@ fn content_or_empty(v: Option<&Value>) -> Result<String, AppError> {
     }
 }
 
+/// D-434: the guest caps follow the project's owner, as the WebSocket save does (Node: the requester).
+async fn check_guest_caps(state: &AppState, id: &str, path: &str, bytes: usize) -> Result<(), AppError> {
+    if !project_owner_is_guest(&state.db, id).await? {
+        return Ok(());
+    }
+    let over = state
+        .storage
+        .with_path(id, path, move |st, id, path| guest_write_limit_error(st, id, path, bytes as u64))
+        .await?;
+    over.map_or(Ok(()), Err)
+}
+
+/// Writes `content` to the file and tells the thumbnails and the open documents (D-300), once the account
+/// quota and the free-disk guard allow it (D-440; the replaced file's bytes count out).
+async fn write_text(
+    state: &AppState,
+    guard: &Arc<OwnedMutexGuard<()>>,
+    id: &str,
+    path: &str,
+    content: &str,
+) -> Result<(), AppError> {
+    let existing = state.storage.with_path(id, path, Storage::file_size).await?;
+    let (is_new, replaced, size) = (existing.is_none(), existing.unwrap_or(0), content.len() as u64);
+    let new_dirs = if is_new { state.storage.missing_parents(id, path)? } else { 0 };
+    let added = quota::write_cost(path, size, replaced, is_new, new_dirs);
+    let file_added = quota::file_cost(size, is_new, new_dirs);
+    quota::ensure(quota::check_project_write_file(&state.db, &state.storage, id, added, replaced, file_added).await?)?;
+    let text = content.to_owned();
+    state.storage.with_path(id, path, move |st, id, path| st.write_file(id, path, text.as_bytes())).await?;
+    state.thumbnails.notify_project_changed(id);
+    state.collab.reload_locked(guard, id, Some(path)).await;
+    Ok(())
+}
+
 async fn put_file(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -485,20 +436,19 @@ async fn put_file(
     JsonBody(body): JsonBody,
 ) -> Result<Json<Value>, AppError> {
     let id = project_id_from_uri(&uri);
-    let s = require_auth(&state, &headers).await?;
-    require_project_access(&state, &s, &id, Permission::Write).await?;
+    let s = authorize(&state, &headers, &id, Permission::Write).await?;
     let file_path = file_path_from(&uri, &id, "files")?;
     check_path_length(&file_path)?;
     // D-301: one guard for the flush, the write and the reload (shared with the flush, D-095).
-    let guard = std::sync::Arc::new(state.project_locks.lock(&id).await);
+    let guard = Arc::new(state.project_locks.lock(&id).await);
     // Unsaved edits reach the disk and history first, so the disk copy below is current.
     state.collab.flush_locked(&guard, &id, Some(&file_path)).await;
     let content = field(&body, "content")?;
-    let (st, i, p) = (state.storage.clone(), id.clone(), file_path.clone());
-    let disk = blocking(move || st.read_text(&i, &p)).await?;
+    // Read after the flush: it holds the open document's text.
+    let old = state.storage.with_path(&id, &file_path, Storage::read_text).await?;
     // D-320.3: a conditional save; an absent or non-string baseHash is unconditional.
     if let Some(Value::String(base)) = field(&body, "baseHash")? {
-        if text_hash(&normalize_eol(disk.as_deref().unwrap_or(""))) != *base {
+        if text_hash(&normalize_eol(old.as_deref().unwrap_or(""))) != *base {
             return Err(AppError::json_code(
                 StatusCode::CONFLICT,
                 "This file changed since this tab loaded it",
@@ -508,39 +458,18 @@ async fn put_file(
     }
     // N9 (D-903, D-909): a string body keeps the line endings of the file it replaces, i.e. the
     // disk copy's style (the live text below is always "\n").
-    let eol = detect_eol(disk.as_deref().unwrap_or(""));
-    // D-434: the guest caps follow the project's owner, as the WebSocket save does (Node: the requester).
-    if project_owner_is_guest(&state.db, &id).await? {
-        let bytes = match content {
-            None | Some(Value::Null) => 0,
-            Some(Value::String(c)) => apply_eol(c, eol).len() as u64,
-            Some(_) => return Err(bad("Content must be a string")),
-        };
-        let (st, i, p) = (state.storage.clone(), id.clone(), file_path.clone());
-        if let Some(e) = blocking(move || guest_write_limit_error(&st, &i, &p, bytes)).await? {
-            return Err(e);
-        }
-    }
-    // The disk copy, read after the flush (D-301): it holds the open document's text.
-    let old = disk;
+    let eol = detect_eol(old.as_deref().unwrap_or(""));
     // D-432: absent, null or any non-string content is a 400 (Node throws, 500).
-    let Some(Value::String(content)) = content else {
-        return Err(bad("Content must be a string"));
+    let not_text = || bad("Content must be a string");
+    let content = match content {
+        // Refused after the guest caps, whose 413 comes first.
+        None | Some(Value::Null) => None,
+        Some(Value::String(text)) => Some(apply_eol(text, eol).into_owned()),
+        Some(_) => return Err(not_text()),
     };
-    let content = apply_eol(content, eol).into_owned();
-    // D-440: the account quota and the free-disk guard; the replaced file's bytes count out.
-    let (st, i, p) = (state.storage.clone(), id.clone(), file_path.clone());
-    let existing = blocking(move || st.file_size(&i, &p)).await?;
-    let (is_new, replaced) = (existing.is_none(), existing.unwrap_or(0));
-    let new_dirs = if is_new { missing_parent_dirs(&state, &id, &file_path)? } else { 0 };
-    let added = quota::write_cost(&file_path, content.len() as u64, replaced, is_new, new_dirs);
-    let file_added = quota::file_cost(content.len() as u64, is_new, new_dirs);
-    quota::ensure(quota::check_project_write_file(&state.db, &state.storage, &id, added, replaced, file_added).await?)?;
-    let (st, i, p, c) = (state.storage.clone(), id.clone(), file_path.clone(), content.clone());
-    blocking(move || st.write_file(&i, &p, c.as_bytes())).await?;
-    state.thumbnails.notify_project_changed(&id);
-    // D-300: the open documents of the file take the written text.
-    state.collab.reload_locked(&guard, &id, Some(&file_path)).await;
+    check_guest_caps(&state, &id, &file_path, content.as_ref().map_or(0, String::len)).await?;
+    let content = content.ok_or_else(not_text)?;
+    write_text(&state, &guard, &id, &file_path, &content).await?;
 
     if old.as_deref() != Some(content.as_str()) {
         let diff_type = if old.is_some() { DiffType::Modify } else { DiffType::Create };
@@ -553,30 +482,13 @@ async fn put_file(
         record(&state, &id, &s.user_id, EditSource::Edit, change).await;
     }
 
-    let (i, p, size) = (id.clone(), file_path.clone(), content.len() as i64);
     state
         .db
-        .call(move |c| {
-            let existing: Option<String> = c
-                .query_row(
-                    "SELECT id FROM project_files WHERE project_id = ?1 AND path = ?2",
-                    [&i, &p],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            match existing {
-                Some(fid) => c.execute(
-                    "UPDATE project_files SET size_bytes = ?1, last_modified = ?2 WHERE id = ?3",
-                    params![size, now_iso(), fid],
-                )?,
-                None => c.execute(
-                    "INSERT INTO project_files (id, project_id, path, is_directory, size_bytes) \
-                     VALUES (?1, ?2, ?3, 0, ?4)",
-                    params![nanoid::nanoid!(), i, p, size],
-                )?,
-            };
-            Ok(())
-        })
+        .execute(
+            "INSERT INTO project_files (id, project_id, path, is_directory, size_bytes) VALUES (?1, ?2, ?3, 0, ?4) \
+             ON CONFLICT(project_id, path) DO UPDATE SET size_bytes = excluded.size_bytes, last_modified = ?5",
+            (nanoid::nanoid!(), id, file_path.clone(), content.len() as i64, now_iso()),
+        )
         .await?;
     Ok(Json(json!({ "ok": true, "path": file_path })))
 }
@@ -587,67 +499,41 @@ async fn create_file(
     Path(id): Path<String>,
     JsonBody(body): JsonBody,
 ) -> Result<(StatusCode, Json<Value>), AppError> {
-    let s = require_auth(&state, &headers).await?;
-    require_project_access(&state, &s, &id, Permission::Write).await?;
+    let s = authorize(&state, &headers, &id, Permission::Write).await?;
     let file_path = match opt_str(&body, "path")?.map(js_trim) {
         Some(p) if !p.is_empty() => p.to_owned(),
         _ => return Err(bad("Path is required")),
     };
     check_path_length(&file_path)?;
     // D-301: the reload below runs under this guard.
-    let guard = std::sync::Arc::new(state.project_locks.lock(&id).await);
+    let guard = Arc::new(state.project_locks.lock(&id).await);
     // D-315.1, D-308: a dirty open document reaches the disk and history first; then anything at
     // the path (file or folder) is a 409 before anything is written (creating never overwrites).
     state.collab.flush_locked(&guard, &id, Some(&file_path)).await;
-    let (st, i, p) = (state.storage.clone(), id.clone(), file_path.clone());
-    let taken = blocking(move || Ok(resolve_project_path(st.projects_dir(), &i, Some(&p))?.exists())).await?;
-    let (st, i, p) = (state.storage.clone(), id.clone(), file_path.clone());
-    // D-317.2: a regular file where a parent folder is needed is the same 409.
-    let blocked = blocking(move || {
-        let full = resolve_project_path(st.projects_dir(), &i, Some(&p))?;
-        let dir = resolve_project_path(st.projects_dir(), &i, None)?;
-        Ok(crate::routes::file_ops::parent_blocked(&dir, &full))
-    })
-    .await?;
-    if taken || blocked {
-        return Err(AppError::json_code(
-            StatusCode::CONFLICT,
-            "A file or folder with that name already exists",
-            "exists",
-        ));
+    let taken = state
+        .storage
+        .with_path(&id, &file_path, |st, id, path| {
+            let full = st.file_path(id, path)?;
+            // D-317.2: a regular file where a parent folder is needed is the same 409.
+            Ok(full.exists() || parent_blocked(&st.project_dir(id)?, &full))
+        })
+        .await?;
+    if taken {
+        return Err(exists_conflict());
     }
     let is_dir = truthy(field(&body, "isDirectory")?);
     let content_field = field(&body, "content")?;
     let size = if truthy(content_field) { content_or_empty(content_field)?.len() as i64 } else { 0 };
 
     if is_dir {
-        let new_dirs = missing_parent_dirs(&state, &id, &file_path)?;
+        let new_dirs = state.storage.missing_parents(&id, &file_path)?;
         let added = quota::write_cost(&file_path, 0, 0, true, new_dirs);
         quota::ensure(quota::check_project_write(&state.db, &state.storage, &id, added, 0).await?)?;
-        let (st, i, p) = (state.storage.clone(), id.clone(), file_path.clone());
-        blocking(move || st.create_dir(&i, &p)).await?;
+        state.storage.with_path(&id, &file_path, Storage::create_dir).await?;
     } else {
         let content = content_or_empty(content_field)?;
-        // D-434: the guest caps follow the project's owner, as the WebSocket save does (Node: the requester).
-        if project_owner_is_guest(&state.db, &id).await? {
-            let (st, i, p, n) = (state.storage.clone(), id.clone(), file_path.clone(), content.len() as u64);
-            if let Some(e) = blocking(move || guest_write_limit_error(&st, &i, &p, n)).await? {
-                return Err(e);
-            }
-        }
-        // D-440: the account quota and the free-disk guard; the replaced file's bytes count out.
-        let (st, i, p) = (state.storage.clone(), id.clone(), file_path.clone());
-        let existing = blocking(move || st.file_size(&i, &p)).await?;
-        let (is_new, replaced) = (existing.is_none(), existing.unwrap_or(0));
-        let new_dirs = if is_new { missing_parent_dirs(&state, &id, &file_path)? } else { 0 };
-        let added = quota::write_cost(&file_path, content.len() as u64, replaced, is_new, new_dirs);
-        let file_added = quota::file_cost(content.len() as u64, is_new, new_dirs);
-        quota::ensure(quota::check_project_write_file(&state.db, &state.storage, &id, added, replaced, file_added).await?)?;
-        let (st, i, p, c) = (state.storage.clone(), id.clone(), file_path.clone(), content.clone());
-        blocking(move || st.write_file(&i, &p, c.as_bytes())).await?;
-        state.thumbnails.notify_project_changed(&id);
-        // D-300: a document open on the missing path takes the created content.
-        state.collab.reload_locked(&guard, &id, Some(&file_path)).await;
+        check_guest_caps(&state, &id, &file_path, content.len()).await?;
+        write_text(&state, &guard, &id, &file_path, &content).await?;
         let change = FileChange {
             path: file_path.clone(),
             diff_type: DiffType::Create,
@@ -657,17 +543,12 @@ async fn create_file(
         record(&state, &id, &s.user_id, EditSource::FileCreate, change).await;
     }
 
-    let (i, p) = (id.clone(), file_path.clone());
     state
         .db
-        .call(move |c| {
-            c.execute(
-                "INSERT INTO project_files (id, project_id, path, is_directory, size_bytes) \
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![nanoid::nanoid!(), i, p, is_dir, size],
-            )?;
-            Ok(())
-        })
+        .execute(
+            "INSERT INTO project_files (id, project_id, path, is_directory, size_bytes) VALUES (?1, ?2, ?3, ?4, ?5)",
+            (nanoid::nanoid!(), id, file_path.clone(), is_dir, size),
+        )
         .await?;
     Ok((StatusCode::CREATED, Json(json!({ "ok": true, "path": file_path }))))
 }
@@ -678,25 +559,22 @@ async fn delete_file(
     uri: OriginalUri,
 ) -> Result<Json<Value>, AppError> {
     let id = project_id_from_uri(&uri);
-    let s = require_auth(&state, &headers).await?;
-    require_project_access(&state, &s, &id, Permission::Write).await?;
+    let s = authorize(&state, &headers, &id, Permission::Write).await?;
     let file_path = file_path_from(&uri, &id, "files")?;
     // Shared with the flush (D-095): a save never outlives it unguarded.
-    let _guard = std::sync::Arc::new(state.project_locks.lock(&id).await);
+    let _guard = Arc::new(state.project_locks.lock(&id).await);
     // Save unsaved edits first so history gets the final text (§2.6).
     state.collab.flush_locked(&_guard, &id, Some(&file_path)).await;
     // A folder is removed recursively (D-009 K2-BUG-2); Node answers 500 reading it as text.
-    let (st, i, p) = (state.storage.clone(), id.clone(), file_path.clone());
-    let (is_dir, old) = blocking(move || {
-        let full = resolve_project_path(st.projects_dir(), &i, Some(&p))?;
-        if full.is_dir() {
-            return Ok((true, None));
-        }
-        Ok((false, st.read_text(&i, &p)?))
-    })
-    .await?;
-    let (st, i, p) = (state.storage.clone(), id.clone(), file_path.clone());
-    blocking(move || st.delete(&i, &p).map(|_| ())).await?;
+    let (is_dir, old) = state
+        .storage
+        .with_path(&id, &file_path, |st, id, path| {
+            let is_dir = st.file_path(id, path)?.is_dir();
+            let old = if is_dir { None } else { st.read_text(id, path)? };
+            st.delete(id, path)?;
+            Ok((is_dir, old))
+        })
+        .await?;
     // Drop the open documents without saving, so no save writes the file back (§2.6).
     state.collab.discard(&id, Some(&file_path)).await;
     state.thumbnails.notify_project_changed(&id);
@@ -709,23 +587,13 @@ async fn delete_file(
         };
         record(&state, &id, &s.user_id, EditSource::FileDelete, change).await;
     }
-    let (i, p) = (id.clone(), file_path.clone());
-    state
-        .db
-        .call(move |c| {
-            if is_dir {
-                let prefix = format!("{}/", p.trim_end_matches('/'));
-                c.execute(
-                    "DELETE FROM project_files WHERE project_id = ?1 AND \
-                     (path = ?2 OR substr(path, 1, length(?3)) = ?3)",
-                    params![i, p, prefix],
-                )?;
-            } else {
-                c.execute("DELETE FROM project_files WHERE project_id = ?1 AND path = ?2", params![i, p])?;
-            }
-            Ok(())
-        })
-        .await?;
+    if is_dir {
+        let below = format!("{}/", file_path.trim_end_matches('/'));
+        let sql = "DELETE FROM project_files WHERE project_id = ?1 AND (path = ?2 OR substr(path, 1, length(?3)) = ?3)";
+        state.db.execute(sql, (id, file_path, below)).await?;
+    } else {
+        state.db.execute("DELETE FROM project_files WHERE project_id = ?1 AND path = ?2", (id, file_path)).await?;
+    }
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -735,14 +603,10 @@ async fn download(
     uri: OriginalUri,
 ) -> Result<Response, AppError> {
     let id = project_id_from_uri(&uri);
-    let s = require_auth(&state, &headers).await?;
-    require_project_access(&state, &s, &id, Permission::Read).await?;
+    authorize(&state, &headers, &id, Permission::Read).await?;
     let file_path = file_path_from(&uri, &id, "download")?;
     state.collab.flush_project(&id).await;
-    let (st, i, p) = (state.storage.clone(), id, file_path.clone());
-    let Some(bytes) = blocking(move || st.read_bytes(&i, &p)).await? else {
-        return Err(AppError::json(StatusCode::NOT_FOUND, "File not found"));
-    };
+    let bytes = state.storage.with_path(&id, &file_path, Storage::read_bytes).await?.ok_or_else(file_not_found)?;
     let name = match file_path.rsplit('/').next() {
         Some(n) if !n.is_empty() => n,
         _ => file_path.as_str(),

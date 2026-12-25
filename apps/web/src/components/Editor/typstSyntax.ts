@@ -62,9 +62,25 @@ export function parseTypst(text: string): TNode {
   }
 }
 
-function walk(node: TNode, fn: (n: TNode) => void): void {
-  fn(node);
-  for (const c of node.children) walk(c, fn);
+/** Calls fn on every node under (and including) `node`, in document order, parents first. */
+export function walk(node: TNode, fn: (n: TNode, parent: TNode | null) => void, parent: TNode | null = null): void {
+  fn(node, parent);
+  for (const c of node.children) walk(c, fn, node);
+}
+
+/** Is this a block equation? One space inside either `$` counts (Typst itself needs both). */
+export function isDisplayEquation(n: TNode): boolean {
+  return n.kind === "Equation" && n.children.length >= 3 && (n.children[1]!.kind === "Space" || n.children.at(-2)!.kind === "Space");
+}
+
+/** Where the text of a call's last `[…]` argument starts and ends, or null when the call doesn't end with one. */
+export function trailingContent(call: TNode): { from: number; to: number } | null {
+  const args = call.children.at(-1);
+  const block = args?.kind === "Args" ? args.children.at(-1) : undefined;
+  if (block?.kind !== "ContentBlock") return null;
+  const open = block.children[0];
+  const close = block.children.at(-1);
+  return open?.kind === "LeftBracket" && close?.kind === "RightBracket" ? { from: open.to, to: close.from } : null;
 }
 
 export function collectErrors(root: TNode): { from: number; to: number; message: string }[] {

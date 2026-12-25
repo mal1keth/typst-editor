@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { Notice } from "@/components/ui/Notice";
+import { Notice, NoticeButton } from "@/components/ui/Notice";
 import { downloadText } from "@/lib/download";
 import {
   discardRecovery,
@@ -9,8 +9,6 @@ import {
   type CollabNotice,
 } from "@/lib/collaboration/yjs-setup";
 import { OUT_OF_DATE_REASON, noticeMessage, noticeTone } from "./noticeText";
-
-const button = "rounded-control font-medium text-accent underline underline-offset-2";
 
 export function CollabNoticeView({
   notice: n,
@@ -86,9 +84,9 @@ export function CollabNoticeView({
       {buttons.map((b, i) => (
         <span key={b.label}>
           {i > 0 && " "}
-          <button type="button" onClick={b.onClick} disabled={b.disabled} className={button}>
+          <NoticeButton onClick={b.onClick} disabled={b.disabled}>
             {b.label}
-          </button>
+          </NoticeButton>
         </span>
       ))}
     </Notice>
