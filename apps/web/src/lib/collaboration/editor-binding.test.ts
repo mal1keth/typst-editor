@@ -1,9 +1,8 @@
-import "@/test/dom";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { FakeSource, bound, editorView } from "@/test/editor";
+import { describe, expect, it, vi } from "vitest";
 import * as Y from "yjs";
-import { EditorState, StateField, type Transaction } from "@codemirror/state";
+import { StateField, type Transaction } from "@codemirror/state";
 import { ySyncAnnotation } from "y-codemirror.next";
-import { editorExtensions } from "@/components/Editor/editorExtensions";
 import { EditorView, runScopeHandlers } from "@codemirror/view";
 import { isolateHistory } from "@codemirror/commands";
 import {
@@ -11,51 +10,9 @@ import {
   bindEditor,
   isLocalUpdate,
   notePresyncSave,
-  type BindOptions,
-  type EditorBinding,
-  type TextSource,
 } from "./editor-binding";
 
-// jsdom lacks layout methods CodeMirror measures with.
-const zeroRect = () =>
-  ({ x: 0, y: 0, top: 0, left: 0, right: 0, bottom: 0, width: 0, height: 0, toJSON() {} }) as DOMRect;
-if (!Range.prototype.getClientRects) {
-  Range.prototype.getClientRects = () => [] as unknown as DOMRectList;
-}
-if (!Range.prototype.getBoundingClientRect) {
-  Range.prototype.getBoundingClientRect = zeroRect;
-}
-if (!Element.prototype.getClientRects) {
-  Element.prototype.getClientRects = () => [] as unknown as DOMRectList;
-}
-
 const REMOTE = { remote: true };
-
-class FakeSource implements TextSource {
-  isSynced: boolean;
-  listeners = new Set<() => void>();
-  constructor(
-    public ytext: Y.Text,
-    synced = true,
-  ) {
-    this.isSynced = synced;
-  }
-  text() {
-    return this.ytext;
-  }
-  synced() {
-    return this.isSynced;
-  }
-  onSync(listener: () => void) {
-    this.listeners.add(listener);
-    return () => {
-      this.listeners.delete(listener);
-    };
-  }
-  fireSync() {
-    for (const l of [...this.listeners]) l();
-  }
-}
 
 function makeDoc(text: string): Y.Doc {
   const doc = new Y.Doc();
@@ -111,29 +68,6 @@ function countLocalUpdates(doc: Y.Doc) {
   return counter;
 }
 
-const views: EditorView[] = [];
-const bindings: EditorBinding[] = [];
-
-function mkView(doc: string, extra: import("@codemirror/state").Extension[] = [], readOnly = false) {
-  const view = new EditorView({
-    state: EditorState.create({ doc, extensions: [...editorExtensions({ readOnly }), ...extra] }),
-    parent: document.body,
-  });
-  views.push(view);
-  return view;
-}
-
-function bound(view: EditorView, source: TextSource, options?: BindOptions) {
-  const b = bindEditor(view, source, options);
-  bindings.push(b);
-  return b;
-}
-
-afterEach(() => {
-  for (const b of bindings.splice(0)) b.destroy();
-  for (const v of views.splice(0)) v.destroy();
-});
-
 const text = (v: EditorView) => v.state.doc.toString();
 
 function type(view: EditorView, pos: number, insert: string) {
@@ -158,8 +92,8 @@ function pair(initial: string) {
   const net = new Net(docA, docB);
   const ta = docA.getText("t");
   const tb = docB.getText("t");
-  const va = mkView(initial);
-  const vb = mkView(initial);
+  const va = editorView(initial);
+  const vb = editorView(initial);
   bound(va, new FakeSource(ta));
   bound(vb, new FakeSource(tb));
   return { docA, docB, net, ta, tb, va, vb };
@@ -198,13 +132,13 @@ describe("editor binding", () => {
     const doc = makeDoc("Hello");
     const yt = doc.getText("t");
     const src = new FakeSource(yt, false);
-    const view = mkView("Hello");
+    const view = editorView("Hello");
     bound(view, src);
     type(view, 5, "!");
     expect(text(view)).toBe("Hello!");
     expect(yt.toString()).toBe("Hello");
     src.isSynced = true;
-    src.fireSync();
+    src.fire();
     expect(text(view)).toBe(yt.toString());
     type(view, text(view).length, "?");
     expect(yt.toString()).toBe(text(view));
@@ -304,12 +238,12 @@ describe("editor binding", () => {
   it("8. rebinds to a new Y.Text", () => {
     const oldDoc = makeDoc("Hello world");
     const src = new FakeSource(oldDoc.getText("t"));
-    const view = mkView("Hello world");
+    const view = editorView("Hello world");
     bound(view, src);
     view.dispatch({ selection: { anchor: 3 } });
     const newDoc = makeDoc("Hello there");
     src.ytext = newDoc.getText("t");
-    src.fireSync();
+    src.fire();
     expect(text(view)).toBe("Hello there");
     expect(view.state.selection.main.head).toBe(3);
     undo(view);
@@ -328,11 +262,11 @@ describe("editor binding", () => {
       ["AAA mid BBB", "AXA mid BXB", 4],
     ] as const) {
       const src = new FakeSource(makeDoc(oldText).getText("t"));
-      const view = mkView(oldText);
+      const view = editorView(oldText);
       bound(view, src);
       view.dispatch({ selection: { anchor: cursor } });
       src.ytext = makeDoc(newText).getText("t");
-      src.fireSync();
+      src.fire();
       expect(text(view)).toBe(newText);
       expect(view.state.selection.main.head).toBe(cursor);
     }
@@ -342,7 +276,7 @@ describe("editor binding", () => {
     const doc = makeDoc("Hello");
     const src = new FakeSource(doc.getText("t"));
     let count = 0;
-    const view = mkView("Hello", [
+    const view = editorView("Hello", [
       EditorView.updateListener.of((u) => {
         count += u.transactions.length;
       }),
@@ -350,7 +284,7 @@ describe("editor binding", () => {
     bound(view, src);
     type(view, 5, "!");
     const before = count;
-    src.fireSync();
+    src.fire();
     expect(count).toBe(before);
     undo(view);
     expect(text(view)).toBe("Hello");
@@ -360,13 +294,13 @@ describe("editor binding", () => {
     const doc = makeDoc("Hello");
     const yt = doc.getText("t");
     const src = new FakeSource(yt, false);
-    const view = mkView("Hello");
+    const view = editorView("Hello");
     bound(view, src);
     type(view, 5, "!");
     type(view, 6, "?");
     const local = countLocalUpdates(doc);
     src.isSynced = true;
-    src.fireSync();
+    src.fire();
     expect(local.n).toBe(1);
     expect(yt.toString()).toBe("Hello!?");
     expect(text(view)).toBe("Hello!?");
@@ -377,11 +311,11 @@ describe("editor binding", () => {
     const yt = doc.getText("t");
     yt.insert(yt.length, "!");
     const src = new FakeSource(yt, false);
-    const view = mkView("Hello world");
+    const view = editorView("Hello world");
     bound(view, src);
     type(view, 0, "A");
     src.isSynced = true;
-    src.fireSync();
+    src.fire();
     expect(yt.toString()).toBe("AHello world!");
     expect(text(view)).toBe("AHello world!");
   });
@@ -390,13 +324,13 @@ describe("editor binding", () => {
     const doc = makeDoc("Hello wor");
     const yt = doc.getText("t");
     const src = new FakeSource(yt, false);
-    const view = mkView("Hello");
+    const view = editorView("Hello");
     bound(view, src);
     type(view, 5, " wor");
     notePresyncSave(view, text(view));
     type(view, 9, "ld");
     src.isSynced = true;
-    src.fireSync();
+    src.fire();
     expect(yt.toString()).toBe("Hello world");
     expect(text(view)).toBe("Hello world");
   });
@@ -405,12 +339,12 @@ describe("editor binding", () => {
     const doc = makeDoc("Hello");
     const yt = doc.getText("t");
     const src = new FakeSource(yt, false);
-    const view = mkView("Hello");
+    const view = editorView("Hello");
     bound(view, src);
     type(view, 5, "!");
     notePresyncSave(view, "Hello"); // not the editor's text: ignored
     src.isSynced = true;
-    src.fireSync();
+    src.fire();
     expect(yt.toString()).toBe("Hello!");
     expect(text(view)).toBe("Hello!");
 
@@ -418,7 +352,7 @@ describe("editor binding", () => {
     const other = makeDoc("Different");
     const local = countLocalUpdates(other);
     src.ytext = other.getText("t");
-    src.fireSync();
+    src.fire();
     expect(local.n).toBe(0);
     expect(other.getText("t").toString()).toBe("Different");
     expect(text(view)).toBe("Different");
@@ -429,10 +363,10 @@ describe("editor binding", () => {
     const yt = doc.getText("t");
     const local = countLocalUpdates(doc);
     const src = new FakeSource(yt, false);
-    const view = mkView("Hello");
+    const view = editorView("Hello");
     bound(view, src);
     src.isSynced = true;
-    src.fireSync();
+    src.fire();
     expect(text(view)).toBe("Goodbye");
     expect(yt.toString()).toBe("Goodbye");
     expect(local.n).toBe(0);
@@ -442,7 +376,7 @@ describe("editor binding", () => {
     const doc = makeDoc("Hello");
     const yt = doc.getText("t");
     const src = new FakeSource(yt);
-    const view = mkView("Hello");
+    const view = editorView("Hello");
     const b = bindEditor(view, src);
     type(view, 5, "!");
     expect(yt.toString()).toBe("Hello!");
@@ -455,11 +389,11 @@ describe("editor binding", () => {
     expect(text(view)).toBe("Hello!");
     b.destroy();
     src.ytext = makeDoc("Other").getText("t");
-    src.fireSync();
+    src.fire();
     expect(text(view)).toBe("Hello!");
 
     // after view.destroy()
-    const v2 = mkView("Hello");
+    const v2 = editorView("Hello");
     const b2 = bindEditor(v2, new FakeSource(makeDoc("Hello").getText("t")));
     v2.destroy();
     expect(() => b2.destroy()).not.toThrow();
@@ -470,7 +404,7 @@ describe("editor binding", () => {
     const docA = makeDoc("Hello");
     const docB = cloneDoc(docA);
     const net = new Net(docA, docB);
-    const view = mkView("Hello", [], true);
+    const view = editorView("Hello", [], true);
     bound(view, new FakeSource(docA.getText("t")));
     docB.getText("t").insert(5, "!");
     net.flush();
@@ -487,11 +421,11 @@ describe("editor binding", () => {
   it("17b. a Y.Text holding CR or CRLF is rewritten on bind and when it arrives (D-026)", async () => {
     const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
     const src = new FakeSource(makeDoc("a\r\nb\rc").getText("t"), false);
-    const view = mkView("a");
+    const view = editorView("a");
     const onError = vi.fn();
     bound(view, src, { onError });
     src.isSynced = true;
-    src.fireSync();
+    src.fire();
     expect(src.ytext.toString()).toBe("a\nb\rc"); // only the "\r" of the pair is deleted
     expect(text(view)).toBe("a\nb\nc");
     expect(onError).not.toHaveBeenCalled();
@@ -511,8 +445,8 @@ describe("editor binding", () => {
     const docA = makeDoc("a");
     const docB = cloneDoc(docA);
     const net = new Net(docA, docB);
-    const va = mkView("a");
-    const vb = mkView("a");
+    const va = editorView("a");
+    const vb = editorView("a");
     const onError = vi.fn();
     bound(va, new FakeSource(docA.getText("t")), { onError });
     bound(vb, new FakeSource(docB.getText("t")), { onError });
@@ -546,7 +480,7 @@ describe("editor binding", () => {
         const docB = cloneDoc(docA);
         const net = new Net(docA, docB);
         const ta = docA.getText("t");
-        const va = mkView("ab");
+        const va = editorView("ab");
         const onUnmerged = vi.fn();
         const onError = vi.fn();
         bound(va, new FakeSource(ta), { onUnmerged, onError });
@@ -573,7 +507,7 @@ describe("editor binding", () => {
         const docA = makeDoc("x\ny");
         const docB = cloneDoc(docA);
         const net = new Net(docA, docB);
-        const va = mkView("x\ny");
+        const va = editorView("x\ny");
         const onUnmerged = vi.fn();
         const onError = vi.fn();
         bound(va, new FakeSource(docA.getText("t")), { onUnmerged, onError });
@@ -595,8 +529,8 @@ describe("editor binding", () => {
         const docA = makeDoc("ab");
         const docB = cloneDoc(docA);
         const net = new Net(docA, docB);
-        const va = mkView("ab");
-        const vb = mkView("ab");
+        const va = editorView("ab");
+        const vb = editorView("ab");
         const onUnmerged = vi.fn();
         const onError = vi.fn();
         bound(va, new FakeSource(docA.getText("t")), { onUnmerged, onError });
@@ -631,8 +565,8 @@ describe("editor binding", () => {
         const docA = makeDoc("ab");
         const docB = cloneDoc(docA);
         const net = new Net(docA, docB);
-        const va = mkView("ab");
-        const vb = mkView("ab");
+        const va = editorView("ab");
+        const vb = editorView("ab");
         const onUnmerged = vi.fn();
         const onError = vi.fn();
         bound(va, new FakeSource(docA.getText("t")), { onUnmerged, onError });
@@ -677,7 +611,7 @@ describe("editor binding", () => {
         const docA = makeDoc("Hello");
         const docB = cloneDoc(docA);
         const net = new Net(docA, docB);
-        const view = mkView("Hello", [field], true);
+        const view = editorView("Hello", [field], true);
         const onUnmerged = vi.fn();
         const onError = vi.fn();
         bound(view, new FakeSource(docA.getText("t")), { onUnmerged, onError });
@@ -717,13 +651,13 @@ describe("editor binding", () => {
         const doc = makeDoc("XAAA mid BBBY");
         const yt = doc.getText("t");
         const src = new FakeSource(yt, false);
-        const view = mkView("AAA mid BBB", [field]);
+        const view = editorView("AAA mid BBB", [field]);
         const onUnmerged = vi.fn();
         const onError = vi.fn();
         bound(view, src, { onUnmerged, onError });
         type(view, 11, "!");
         src.isSynced = true;
-        src.fireSync();
+        src.fire();
         expect(yt.toString()).toMatch(/^XAAA mid BBB(!Y|Y!)$/);
         expect(text(view)).toBe(yt.toString());
         expect(onUnmerged).not.toHaveBeenCalled();
@@ -743,7 +677,7 @@ describe("editor binding", () => {
             return v;
           },
         });
-        const view = mkView("Hello", [field]);
+        const view = editorView("Hello", [field]);
         const onError = vi.fn();
         bound(view, new FakeSource(makeDoc("World").getText("t")), { onError });
         expect(onError).toHaveBeenCalledTimes(1);
@@ -760,14 +694,14 @@ describe("editor binding", () => {
     const doc = makeDoc("XPPP\n");
     const yt = doc.getText("t");
     const src = new FakeSource(yt, false);
-    const view = mkView("X");
+    const view = editorView("X");
     bound(view, src);
     type(view, 1, "PPP\n");
     notePresyncSave(view, text(view));
     undo(view);
     expect(text(view)).toBe("X");
     src.isSynced = true;
-    src.fireSync();
+    src.fire();
     expect(text(view)).toBe("X");
     expect(yt.toString()).toBe("X");
   });
@@ -782,11 +716,11 @@ describe("editor binding", () => {
       const doc = makeDoc(server);
       const yt = doc.getText("t");
       const src = new FakeSource(yt, false);
-      const view = mkView(base);
+      const view = editorView(base);
       bound(view, src);
       view.dispatch({ changes: edit, userEvent: "input.type" });
       src.isSynced = true;
-      src.fireSync();
+      src.fire();
       expect(text(view)).toBe(expected);
       expect(yt.toString()).toBe(expected);
     }
@@ -794,11 +728,11 @@ describe("editor binding", () => {
 
   it("20. rebind between emoji sharing a high surrogate (D-013)", () => {
     const src = new FakeSource(makeDoc("a😀b").getText("t"));
-    const view = mkView("a😀b");
+    const view = editorView("a😀b");
     bound(view, src);
     const newDoc = makeDoc("a😁b");
     src.ytext = newDoc.getText("t");
-    src.fireSync();
+    src.fire();
     expect(text(view)).toBe("a😁b");
     expect(text(view)).toBe(newDoc.getText("t").toString());
   });
@@ -807,12 +741,12 @@ describe("editor binding", () => {
     const doc = makeDoc("x😁y z");
     const yt = doc.getText("t");
     const src = new FakeSource(yt, false);
-    const view = mkView("x😀y");
+    const view = editorView("x😀y");
     bound(view, src);
     view.dispatch({ changes: { from: 1, to: 3, insert: "" }, userEvent: "delete" });
     expect(text(view)).toBe("xy");
     src.isSynced = true;
-    src.fireSync();
+    src.fire();
     expect(text(view)).toBe(yt.toString());
     expect(noLoneSurrogate(text(view))).toBe(true);
     expect(noLoneSurrogate(yt.toString())).toBe(true);
@@ -836,7 +770,7 @@ describe("editor binding", () => {
       const b = gen();
       const doc = makeDoc(b);
       const yt = doc.getText("t");
-      const view = mkView(a);
+      const view = editorView(a);
       const binding = bound(view, new FakeSource(yt));
       expect(text(view), `${JSON.stringify(a)} -> ${JSON.stringify(b)}`).toBe(yt.toString());
       expect(noLoneSurrogate(text(view))).toBe(true);
@@ -870,12 +804,12 @@ describe("editor binding", () => {
       try {
         const field = throwingField((tr) => tr.annotation(bindAnnotation) === true && changeCount(tr) > 1);
         const src = new FakeSource(makeDoc("AAA mid BBB").getText("t"));
-        const view = mkView("AAA mid BBB", [field]);
+        const view = editorView("AAA mid BBB", [field]);
         const onError = vi.fn();
         bound(view, src, { onError });
         const newDoc = makeDoc("AXA mid BXB");
         src.ytext = newDoc.getText("t");
-        src.fireSync();
+        src.fire();
         expect(text(view)).toBe("AXA mid BXB");
         expect(onError).not.toHaveBeenCalled();
         type(view, 11, "!");
@@ -889,7 +823,7 @@ describe("editor binding", () => {
       const spy = quiet();
       try {
         const field = throwingField((tr) => tr.annotation(bindAnnotation) === true);
-        const view = mkView("Hello", [field]);
+        const view = editorView("Hello", [field]);
         const onError = vi.fn();
         bound(view, new FakeSource(makeDoc("World").getText("t")), { onError });
         expect(onError).toHaveBeenCalledTimes(1);
@@ -914,7 +848,7 @@ describe("editor binding", () => {
         const docA = makeDoc("Hello");
         const docB = cloneDoc(docA);
         const net = new Net(docA, docB);
-        const view = mkView("Hello", [field]);
+        const view = editorView("Hello", [field]);
         const onError = vi.fn();
         bound(view, new FakeSource(docA.getText("t")), { onError });
         armed = true;
@@ -942,7 +876,7 @@ describe("editor binding", () => {
         const docA = makeDoc("Hello");
         const docB = cloneDoc(docA);
         const net = new Net(docA, docB);
-        const view = mkView("Hello", [field]);
+        const view = editorView("Hello", [field]);
         const onError = vi.fn();
         bound(view, new FakeSource(docA.getText("t")), { onError });
         for (const ch of ["1", "2"]) {
@@ -989,7 +923,7 @@ describe("editor binding", () => {
         const docB = cloneDoc(docA);
         const net = new Net(docA, docB);
         const ytA = docA.getText("t");
-        const view = mkView("Hello", [field]);
+        const view = editorView("Hello", [field]);
         const onError = vi.fn();
         bound(view, new FakeSource(ytA), { onError });
         type(view, 5, "!");
@@ -1017,7 +951,7 @@ describe("editor binding", () => {
       const doc = makeDoc("AAA mid BBB!");
       const yt = doc.getText("t");
       const src = new FakeSource(yt, false);
-      const view = mkView("AAA mid BBB", extra);
+      const view = editorView("AAA mid BBB", extra);
       const onError = vi.fn();
       bound(view, src, { onUnmerged, onError });
       type(view, 0, "x");
@@ -1025,7 +959,7 @@ describe("editor binding", () => {
       type(view, 1, "y");
       const mine = text(view);
       src.isSynced = true;
-      src.fireSync();
+      src.fire();
       return { view, yt, onUnmerged, onError, mine };
     }
 
@@ -1066,7 +1000,7 @@ describe("editor binding", () => {
       try {
         const doc = makeDoc("Hello");
         const yt = doc.getText("t");
-        const view = mkView("Hello");
+        const view = editorView("Hello");
         const onUnmerged = vi.fn();
         const onError = vi.fn();
         bound(view, new FakeSource(yt), { onUnmerged, onError });
@@ -1096,12 +1030,12 @@ describe("editor binding", () => {
       const doc = makeDoc(opts.server);
       const yt = doc.getText("t");
       const src = new FakeSource(yt, false);
-      const view = mkView(opts.initial);
+      const view = editorView(opts.initial);
       const onUnmerged = vi.fn();
       bound(view, src, { onUnmerged });
       opts.edits(view);
       src.isSynced = true;
-      src.fireSync();
+      src.fire();
       return { view, yt, onUnmerged };
     }
 
@@ -1205,21 +1139,21 @@ describe("editor binding", () => {
     const docB = cloneDoc(docA);
     const net = new Net(docA, docB);
     const src = new FakeSource(docA.getText("t"), false);
-    const view = mkView("Hello", [
+    const view = editorView("Hello", [
       EditorView.updateListener.of((u) => {
         if (u.docChanged) kinds.push(isLocalUpdate(u));
       }),
     ]);
     bound(view, src);
     src.isSynced = true;
-    src.fireSync();
+    src.fire();
     kinds.length = 0;
     docB.getText("t").insert(5, "!");
     net.flush();
     expect(kinds).toEqual([false]);
     kinds.length = 0;
     src.ytext = makeDoc("Other").getText("t");
-    src.fireSync();
+    src.fire();
     expect(kinds).toEqual([false]);
     kinds.length = 0;
     type(view, 5, "x");
@@ -1240,7 +1174,7 @@ describe("editor binding", () => {
     const docA = makeDoc("Hello");
     const docB = cloneDoc(docA);
     const net = new Net(docA, docB);
-    const view = mkView("Hello", [
+    const view = editorView("Hello", [
       EditorView.updateListener.of((u) => {
         if (u.docChanged) kinds.push(isLocalUpdate(u));
       }),

@@ -1,79 +1,12 @@
-import "@/test/dom";
-import { afterEach, describe, expect, it, vi } from "vitest";
-import { EditorState } from "@codemirror/state";
+import { FakeSync, recordedView, sameType, settle, type Rec } from "@/test/editor";
+import { describe, expect, it, vi } from "vitest";
 import { EditorView } from "@codemirror/view";
-import { jumpAnnotation } from "@/lib/jump";
 import { setJumpLine } from "./jumpHighlight";
-import { REPLACEMENT_LIFETIME_MS, startJumpReplacement, type SyncSource } from "./jumpReplacement";
-
-// jsdom lacks layout methods CodeMirror measures with.
-const zeroRect = () =>
-  ({ x: 0, y: 0, top: 0, left: 0, right: 0, bottom: 0, width: 0, height: 0, toJSON() {} }) as DOMRect;
-if (!Range.prototype.getClientRects) {
-  Range.prototype.getClientRects = () => [] as unknown as DOMRectList;
-}
-if (!Range.prototype.getBoundingClientRect) {
-  Range.prototype.getBoundingClientRect = zeroRect;
-}
-if (!Element.prototype.getClientRects) {
-  Element.prototype.getClientRects = () => [] as unknown as DOMRectList;
-}
-
-class FakeSource implements SyncSource {
-  isSynced = false;
-  listeners = new Set<() => void>();
-  synced() {
-    return this.isSynced;
-  }
-  onSync(l: () => void) {
-    this.listeners.add(l);
-    return () => {
-      this.listeners.delete(l);
-    };
-  }
-  fire() {
-    for (const l of [...this.listeners]) l();
-  }
-}
-
-interface Rec {
-  anchor: number;
-  jump: boolean;
-  scroll: boolean;
-}
-
-const sameType = (a: unknown, b: unknown) =>
-  (a as { type: unknown }).type === (b as { type: unknown }).type;
-
-const views: EditorView[] = [];
-afterEach(() => {
-  for (const v of views.splice(0)) v.destroy();
-});
-
-function makeView(doc: string) {
-  const recs: Rec[] = [];
-  const recorder = EditorView.updateListener.of((u) => {
-    for (const tr of u.transactions) {
-      recs.push({
-        anchor: u.state.selection.main.anchor,
-        jump: tr.annotation(jumpAnnotation) === true,
-        scroll: tr.effects.some((e) => sameType(e, EditorView.scrollIntoView(0))),
-      });
-    }
-  });
-  const view = new EditorView({
-    state: EditorState.create({ doc, extensions: [recorder] }),
-    parent: document.body,
-  });
-  views.push(view);
-  return { view, recs };
-}
-
-const settle = () => new Promise<void>((r) => setTimeout(r, 0));
+import { REPLACEMENT_LIFETIME_MS, startJumpReplacement } from "./jumpReplacement";
 
 function setup(opts: { now?: boolean } = {}) {
-  const { view, recs } = makeView("hello world");
-  const source = new FakeSource();
+  const { view, recs } = recordedView("hello world");
+  const source = new FakeSync();
   const clock = { t: 1000 };
   const onEnd = vi.fn();
   const dispatch = vi.spyOn(view, "dispatch");
@@ -95,8 +28,7 @@ function setup(opts: { now?: boolean } = {}) {
 }
 
 function expectReplaced(recs: Rec[], scroll: boolean) {
-  expect(recs).toHaveLength(1);
-  expect(recs[0]).toEqual({ anchor: 6, jump: true, scroll });
+  expect(recs).toEqual([{ anchor: 6, jump: true, scroll, flash: true, flashAt: 6 }]);
 }
 
 describe("startJumpReplacement (D-036)", () => {

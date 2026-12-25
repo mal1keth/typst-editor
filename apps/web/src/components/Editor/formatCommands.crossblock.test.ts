@@ -1,43 +1,15 @@
 import { isolateHistory } from "@codemirror/commands";
-import { EditorSelection, EditorState } from "@codemirror/state";
-import type { SelectionRange, TransactionSpec } from "@codemirror/state";
+import type { TransactionSpec } from "@codemirror/state";
 import { describe, expect, it } from "vitest";
+import { REFUSED, docAfter, make } from "@/test/format";
 import { bold, insertReference, italic, math, setTextColour, strike, toggleMarkup, underline } from "./formatCommands";
 import type { FormatFn } from "./formatCommands";
 import { isRefusal } from "./formatResult";
 
 /**
  * D-058(a): an inline command on a selection across blocks formats each
- * block's selected text separately, in one transaction. Notation: ‹ › a
- * selection, ‸ a cursor.
+ * block's selected text separately, in one transaction.
  */
-
-function make(text: string): EditorState {
-  let doc = "";
-  let open = -1;
-  const ranges: SelectionRange[] = [];
-  for (const ch of text) {
-    if (ch === "‹") open = doc.length;
-    else if (ch === "›") ranges.push(EditorSelection.range(open, doc.length));
-    else if (ch === "‸") ranges.push(EditorSelection.cursor(doc.length));
-    else doc += ch;
-  }
-  return EditorState.create({
-    doc,
-    selection: EditorSelection.create(ranges),
-    extensions: [EditorState.allowMultipleSelections.of(true)],
-  });
-}
-
-const REFUSED = "REFUSED";
-
-function docAfter(fn: FormatFn, text: string): string | null {
-  const state = make(text);
-  const spec = fn(state);
-  if (spec === null) return null;
-  if (isRefusal(spec)) return REFUSED;
-  return state.update(spec).state.doc.toString();
-}
 
 function reason(fn: FormatFn, text: string): string {
   const spec = fn(make(text));
