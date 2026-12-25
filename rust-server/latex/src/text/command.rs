@@ -630,6 +630,14 @@ impl Parser<'_> {
                 }
                 self.acronyms.insert(key, (short, long, false));
             }
+            "setacronymstyle" => {
+                // `long-sc-short`, `sc-short-long`, `footnote-sc`.
+                if self.x.name_arg().split('-').any(|part| part == "sc") {
+                    self.x.packages.insert("smallcaps".into());
+                } else {
+                    self.x.packages.remove("smallcaps");
+                }
+            }
             "DeclareAcronym" => {
                 let key = self.x.name_arg();
                 let kv = key_values(&self.x.arg());
@@ -683,7 +691,10 @@ impl Parser<'_> {
         }
         let (short, long, seen) = (short.clone(), long.clone(), std::mem::replace(seen, true));
         // Read again for each use, so the limits on reading cover the copies.
-        let (short, long) = (self.inlines_from(&short), self.inlines_from(&long));
+        let (mut short, long) = (self.inlines_from(&short), self.inlines_from(&long));
+        if self.x.packages.contains("smallcaps") {
+            short = styled(&[Style::SmallCaps], short);
+        }
         let first = !seen && plain_text(&short) != plain_text(&long);
         let end = if what == "plural" { "s" } else { "" };
         match what {

@@ -57,6 +57,14 @@ fn text_and_escapes() {
             "\\DeclareAcronym{vq}{short = VQE, long = variational solver}\\acrodef{ab}[AB]{a b}\\ac{vq}, \\ac{vq}, \\acs{ab}",
             "variational solver (VQE), VQE, AB",
         ),
+        (
+            "\\usepackage[acronym,smallcaps]{glossaries}\\newacronym{v}{cat vi}{a method}\\gls{v}, \\gls{v} and \\glspl{v}",
+            "a method (#smallcaps[cat vi]), #smallcaps[cat vi] and #smallcaps[cat vi]s",
+        ),
+        (
+            "\\newacronym{v}{vi}{a method}\\setacronymstyle{sc-short-long}\\acrshort{v} is \\setacronymstyle{long-short}\\acrshort{v}",
+            "#smallcaps[vi] is vi",
+        ),
         ("``a'' --- b--c \\& 5\\% \\#1 \\$2 a\\_b", "\"a\" --- b--c & 5% \\#1 \\$2 a\\_b"),
         ("\\'e \\\"{o} \\v{s} \\c c \\ss{} \\O", "é ö š ç ß Ø"),
         ("\\textbf{Yes}/No/\\textbf{x}", "*Yes*\\/No\\/*x*"),

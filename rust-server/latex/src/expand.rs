@@ -1126,6 +1126,9 @@ impl<'a> Expander<'a> {
                     if n == "natbib" && ["numbers", "super"].iter().any(|o| opts.contains(o)) {
                         self.packages.insert("numbers".into());
                     }
+                    if n == "glossaries" && opts.split(',').any(|o| matches!(o.trim(), "smallcaps" | "smallcaps=true")) {
+                        self.packages.insert("smallcaps".into());
+                    }
                     self.load(n, "sty");
                 }
             }
