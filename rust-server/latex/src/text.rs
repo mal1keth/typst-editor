@@ -1,0 +1,689 @@
+//! The document outside formulas: LaTeX commands and environments to a small document tree.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::time::Instant;
+
+use crate::expand::{key_values, Expander};
+use crate::front::Front;
+use crate::math::Eq;
+use crate::names;
+use crate::project::Project;
+use crate::symbols::{symbol, Kind};
+use crate::table::{Cell, Table};
+use crate::token::{plain, source, Cat, Pos, Tok, Token};
+use crate::{Error, Limits};
+
+mod algorithm;
+mod command;
+mod environment;
+mod known;
+mod tree;
+
+pub use known::{accent, color, length, length_of, number_text};
+pub use tree::*;
+
+/// Where a run of text ends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum End {
+    Brace,
+    Env,
+    Stop,
+    Item,
+    Cell,
+    File,
+    Dollar,
+    /// `\right`
+    Right,
+}
+
+#[derive(Debug, Clone, Default)]
+struct Algo {
+    indent: usize,
+    /// algorithm2e, whose blocks are arguments.
+    e2: bool,
+}
+
+pub struct Parser<'a> {
+    pub x: Expander<'a>,
+    pub limits: Limits,
+    pub depth: u32,
+    pub display: bool,
+    pub held: Vec<Vec<Inl>>,
+    pub operators: BTreeMap<String, String>,
+    pub targets: Vec<Target>,
+    pub label_of: HashMap<String, usize>,
+    /// What `\label` names now.
+    pub cur: Option<usize>,
+    pub front: Front,
+    pub qed_here: bool,
+    pub size: Option<&'static str>,
+    pub cell_end: Option<String>,
+    pub multicolumn: Option<Cell>,
+    pub multirow: Option<usize>,
+    pub cell_fill: Option<String>,
+    /// Theorems of thm-restate, by the command that repeats them, and how many tokens each took.
+    again: HashMap<String, (Vec<Blk>, u64)>,
+    /// The marks of `escapeinside` in listings.
+    escape: Option<(String, String)>,
+    /// Short form, long form, and whether it was used yet.
+    acronyms: HashMap<String, (Vec<Token>, Vec<Token>, bool)>,
+    /// `mathescape` of listings.
+    math_escape: bool,
+    /// Citation keys used.
+    cited: HashSet<String>,
+    captions: Vec<usize>,
+    in_float: bool,
+    sub_equation: Option<usize>,
+    algo: Option<Algo>,
+    list_depth: usize,
+    enum_start: usize,
+    enum_last: usize,
+    /// Why an image can't be shown and how many pages it has, by file.
+    images: HashMap<u16, (Option<String>, Option<usize>)>,
+    /// After `\\begin{document}`; a subfile has another one.
+    begun: bool,
+    bib_files: Vec<String>,
+    /// Entries written in the document itself.
+    pub bib_own: Vec<crate::bib::Entry>,
+    bib_style: String,
+    cite_all: bool,
+    class: Class,
+    saw_bibliography: bool,
+}
+
+/// Text being put together: finished blocks and the open paragraph.
+#[derive(Default)]
+pub struct Flow {
+    pub blocks: Vec<Blk>,
+    pub line: Vec<Inl>,
+    /// The font in force, and where in `line` it starts.
+    set: Vec<Style>,
+    from: usize,
+    /// The fonts to go back to at each `\endgroup`.
+    groups: Vec<Vec<Style>>,
+    /// Set by `\centering`, for the rest of the group.
+    centered: bool,
+    captioned: bool,
+    stepped: bool,
+}
+
+impl Flow {
+    fn change(&mut self, f: impl FnOnce(&mut Vec<Style>)) {
+        self.settle();
+        f(&mut self.set);
+    }
+
+    /// Wraps what the font in force applies to.
+    fn settle(&mut self) {
+        if !self.set.is_empty() && self.from < self.line.len() {
+            let v = self.line.split_off(self.from);
+            let v = styled(&self.set, v);
+            self.line.extend(v);
+        }
+        self.from = self.line.len();
+    }
+
+    pub fn par(&mut self) {
+        self.settle();
+        let v = tidy(std::mem::take(&mut self.line));
+        self.from = 0;
+        if !v.is_empty() {
+            self.blocks.push(Blk::Par(v));
+        }
+    }
+
+    fn block(&mut self, b: Blk) {
+        self.par();
+        self.blocks.push(b);
+    }
+
+    fn text(&mut self, c: char) {
+        ligature(self.open_text(), c);
+    }
+
+    /// The text at the end. Only text of the same font run is joined, so `settle` can cut between.
+    fn open_text(&mut self) -> &mut String {
+        if self.line.len() == self.from || !matches!(self.line.last(), Some(Inl::Text(_))) {
+            self.line.push(Inl::Text(String::new()));
+        }
+        match self.line.last_mut() {
+            Some(Inl::Text(s)) => s,
+            _ => unreachable!("just made sure"),
+        }
+    }
+
+    pub fn word(&mut self, w: &str) {
+        self.open_text().push_str(w);
+    }
+
+    fn math(&mut self, m: String) {
+        if !m.is_empty() {
+            self.line.push(Inl::Math(m));
+        }
+    }
+
+    fn link(&mut self, url: String, body: Vec<Inl>) {
+        if url.is_empty() {
+            self.line.extend(body);
+        } else {
+            self.line.push(Inl::Link { url, body });
+        }
+    }
+
+    pub fn space(&mut self, newline: bool) {
+        match self.line.last_mut() {
+            None => {}
+            Some(Inl::Space(n)) => *n |= newline,
+            Some(Inl::Break) => {}
+            _ => self.line.push(Inl::Space(newline)),
+        }
+    }
+
+    /// Adds blocks from a group: one paragraph stays part of this one.
+    pub fn add(&mut self, blocks: Vec<Blk>) {
+        let n = blocks.len();
+        for (i, b) in blocks.into_iter().enumerate() {
+            match b {
+                Blk::Par(v) => {
+                    if i > 0 {
+                        self.par();
+                    }
+                    self.line.extend(v);
+                    if i + 1 < n {
+                        self.par();
+                    }
+                }
+                b => {
+                    let mut b = vec![b];
+                    if !self.set.is_empty() {
+                        restyle(&self.set, &mut b);
+                    }
+                    self.par();
+                    self.blocks.extend(b);
+                }
+            }
+        }
+    }
+
+    fn done(mut self) -> Vec<Blk> {
+        self.par();
+        if self.centered
+            && self
+                .blocks
+                .iter()
+                .any(|b| matches!(b, Blk::Par(v) if !v.iter().all(|i| matches!(i, Inl::Image(_) | Inl::Space(_)))))
+        {
+            return vec![Blk::Aligned("center", self.blocks)];
+        }
+        self.blocks
+    }
+}
+
+/// TeX's input ligatures: dashes and quotes.
+fn ligature(s: &mut String, c: char) {
+    let last = s.chars().next_back();
+    let joined = match (last, c) {
+        (Some('-'), '-') => '–',
+        (Some('–'), '-') => '—',
+        (Some('‘'), '`') => '“',
+        (Some('’'), '\'') => '”',
+        (Some('?'), '`') => '¿',
+        (Some('!'), '`') => '¡',
+        (_, '`') => {
+            s.push('‘');
+            return;
+        }
+        (_, '\'') => {
+            s.push('’');
+            return;
+        }
+        (_, '"') => {
+            s.push('”');
+            return;
+        }
+        _ => {
+            s.push(c);
+            return;
+        }
+    };
+    s.pop();
+    s.push(joined);
+}
+
+fn styled(set: &[Style], mut v: Vec<Inl>) -> Vec<Inl> {
+    if v.iter().all(|i| matches!(i, Inl::Space(_) | Inl::Break | Inl::Nbsp)) {
+        return v;
+    }
+    for s in set.iter().rev() {
+        v = vec![Inl::Styled(s.clone(), v)];
+    }
+    v
+}
+
+fn restyle(set: &[Style], blocks: &mut [Blk]) {
+    for b in blocks {
+        match b {
+            Blk::Par(v) => {
+                let old = std::mem::take(v);
+                *v = styled(set, old);
+            }
+            Blk::List { items, .. } => items.iter_mut().for_each(|i| restyle(set, &mut i.body)),
+            Blk::Quote(v) | Blk::Aligned(_, v) => restyle(set, v),
+            _ => {}
+        }
+    }
+}
+
+pub fn parse(project: &Project, main: u16, limits: Limits, start: Instant) -> Result<Document, Error> {
+    let mut p = Parser {
+        x: Expander::new(project, limits, start),
+        limits,
+        depth: 0,
+        display: false,
+        held: Vec::new(),
+        operators: BTreeMap::new(),
+        targets: Vec::new(),
+        label_of: HashMap::new(),
+        cur: None,
+        front: Front::default(),
+        qed_here: false,
+        size: None,
+        cell_end: None,
+        multicolumn: None,
+        multirow: None,
+        cell_fill: None,
+        again: HashMap::new(),
+        escape: None,
+        acronyms: HashMap::new(),
+        math_escape: false,
+        cited: HashSet::new(),
+        captions: Vec::new(),
+        in_float: false,
+        sub_equation: None,
+        algo: None,
+        list_depth: 0,
+        enum_start: 1,
+        enum_last: 0,
+        images: HashMap::new(),
+        begun: false,
+        bib_files: Vec::new(),
+        bib_own: Vec::new(),
+        bib_style: String::new(),
+        cite_all: false,
+        class: Class::default(),
+        saw_bibliography: false,
+    };
+    p.x.r.push_file(main, project.text(main));
+    let blocks = p.flow(End::File);
+    if let Some(why) = p.x.over {
+        return Err(Error::Limit(why));
+    }
+    for id in project.documents().filter(|id| !p.x.r.opened.contains(id)) {
+        let path = project.path(id);
+        p.x.report.add("input", format!("`{path}` is a document of its own and was not imported"), Pos::NONE);
+    }
+    let doc = p.finish(blocks, main);
+    match doc.over {
+        Some(why) => Err(Error::Limit(why)),
+        None => Ok(doc),
+    }
+}
+
+impl Parser<'_> {
+    fn finish(mut self, mut blocks: Vec<Blk>, main: u16) -> Document {
+        let cites = |b: &[Blk]| b.iter().any(|b| matches!(b, Blk::Bibliography | Blk::References(_)));
+        // The references of a paper that came with only its .bbl.
+        let has_bib = !self.bib_files.is_empty() && self.bib_files.iter().all(|f| self.x.project.find(f, &["bib"]).is_some());
+        let mut has_list = blocks.iter().any(|b| matches!(b, Blk::References(_)));
+        if !has_bib && !has_list && self.bib_own.is_empty() {
+            let stem = self.x.project.path(main).rsplit_once('.').map(|(s, _)| s.to_owned()).unwrap_or_default();
+            let bbl = self.x.project.find(&stem, &["bbl"]).or_else(|| {
+                let mut all = self.x.project.all_with_ext("bbl");
+                let first = all.next();
+                first.filter(|_| all.next().is_none())
+            });
+            if let Some(id) = bbl {
+                let text = self.x.project.text(id);
+                if text.contains("\\entry{") {
+                    self.bib_files.push(self.x.project.path(id).to_owned());
+                } else {
+                    self.x.r.push_file(id, text);
+                    let list = self.flow(End::File);
+                    if cites(&list) {
+                        match blocks.iter().position(|b| matches!(b, Blk::Bibliography)) {
+                            Some(i) => {
+                                blocks.splice(i..=i, list);
+                            }
+                            None => blocks.extend(list),
+                        }
+                        has_list = true;
+                    }
+                }
+            }
+        }
+        let style = has_list || self.bib_style.contains("nat") && !self.bib_style.contains("unsrt");
+        self.class.author_year |= style && self.x.packages.contains("natbib") && !self.x.packages.contains("numbers");
+        let mut within = HashSet::new();
+        for (k, c) in [("equation", "equation"), ("figure", "figure"), ("table", "table")] {
+            if self.x.counters_within.get(k).is_some_and(|w| w == "section" || w == "chapter") {
+                within.insert(c);
+            }
+        }
+        if let Some(b) = self.x.body_of("theequation") {
+            if source(b).contains("\\thesection") {
+                within.insert("equation");
+            }
+        }
+        if self.class.chapters {
+            within.extend(["equation", "figure", "table"]);
+        }
+        let names: Vec<String> = self.x.theorems.keys().cloned().collect();
+        let mut theorems = HashMap::new();
+        for n in names {
+            let t = self.x.theorems[&n].clone();
+            let title = self.inlines_from(&t.title);
+            // Follow shared counters to the one that owns the numbers.
+            let mut counter = n.clone();
+            let mut inside = t.within.clone();
+            for _ in 0..10 {
+                match self.x.theorems.get(&counter).and_then(|t| t.shares.clone()) {
+                    Some(s) if s != counter => {
+                        if let Some(o) = self.x.theorems.get(&s) {
+                            inside = inside.or_else(|| o.within.clone());
+                        }
+                        counter = s;
+                    }
+                    _ => break,
+                }
+            }
+            inside = inside.or_else(|| self.x.counters_within.get(&counter).cloned());
+            let within = inside.is_some_and(|w| matches!(w.as_str(), "section" | "chapter" | "subsection"))
+                || counter == "section"
+                || counter == "subsection";
+            theorems.insert(
+                n,
+                TheoremName {
+                    name: plain_text(&title),
+                    counter,
+                    numbered: t.numbered,
+                    upright: matches!(t.style.as_str(), "definition" | "remark"),
+                    within,
+                },
+            );
+        }
+        if self.class.section_numbering.is_none() {
+            if let Some(b) = self.x.body_of("thesection") {
+                let s = source(b);
+                self.class.section_numbering = Some(if s.contains("Roman") {
+                    "I.A.1"
+                } else if s.contains("Alph") {
+                    "A.1"
+                } else {
+                    "1.1"
+                });
+            }
+        }
+        let files = std::mem::take(&mut self.bib_files);
+        let cited = std::mem::take(&mut self.cited);
+        let bib = if has_list { Vec::new() } else { self.bibliography(&files, &cited, self.cite_all) };
+        let mut pictures: Vec<u16> = self.images.into_keys().collect();
+        pictures.sort_unstable();
+        Document {
+            pictures,
+            blocks,
+            front: self.front,
+            targets: self.targets,
+            label_of: self.label_of,
+            held: self.held,
+            operators: self.operators,
+            theorems,
+            over: self.x.over,
+            report: self.x.report,
+            bib,
+            cite_all: self.cite_all,
+            class: self.class,
+            within,
+        }
+    }
+
+    pub fn new_target(&mut self, kind: TargetKind) -> usize {
+        self.targets.push(Target { kind, labels: Vec::new() });
+        self.targets.len() - 1
+    }
+
+    /// `\label{name}`: names what was numbered last.
+    pub fn label(&mut self, name: &str, pos: Pos) {
+        let name = name.trim();
+        if name.is_empty() {
+            return;
+        }
+        let t = match self.cur {
+            Some(t) => t,
+            None => {
+                let t = self.new_target(TargetKind::Nothing);
+                self.cur = Some(t);
+                t
+            }
+        };
+        self.label_for(name, t, pos);
+    }
+
+    fn label_for(&mut self, name: &str, t: usize, pos: Pos) {
+        if self.label_of.contains_key(name) {
+            self.x.report.add("label", format!("The label `{name}` is used twice; references go to the first"), pos);
+            return;
+        }
+        self.label_of.insert(name.to_owned(), t);
+        self.targets[t].labels.push(name.to_owned());
+    }
+
+    pub fn unconverted(&mut self, what: &str, src: String, pos: Pos) -> Inl {
+        let kind = if what.starts_with('\\') { "command" } else { "environment" };
+        self.x.report.add("unconverted", format!("The {kind} `{what}`"), pos);
+        Inl::Unconverted(src)
+    }
+
+    /// Tokens as running text.
+    pub fn inlines_from(&mut self, tokens: &[Token]) -> Vec<Inl> {
+        flatten(self.blocks_from(tokens))
+    }
+
+    pub fn blocks_from(&mut self, tokens: &[Token]) -> Vec<Blk> {
+        self.x.r.push(Token::new(Tok::Stop, Pos::NONE));
+        self.x.r.push_all(tokens);
+        self.x.open_group();
+        let v = self.flow(End::Stop);
+        self.x.close_group();
+        v
+    }
+
+    pub fn inline_arg(&mut self) -> Vec<Inl> {
+        let a = self.x.arg();
+        if let [t] = &a[..] {
+            if t.cat() == Some(Cat::Math) {
+                // `\UNTIL $x$` without braces: the formula goes on after the command.
+                self.x.r.push(t.clone());
+                return Vec::new();
+            }
+        }
+        self.inlines_from(&a)
+    }
+
+    /// Reads the one command waiting (for a text command used in a formula).
+    pub fn one_command(&mut self) -> Vec<Inl> {
+        let mut f = Flow::default();
+        if let Some(t) = self.x.next() {
+            self.step(&t, &mut f, End::Stop);
+        }
+        flatten(f.done())
+    }
+
+    /// Text up to `end`.
+    pub fn flow(&mut self, end: End) -> Vec<Blk> {
+        self.depth += 1;
+        let mut f = Flow::default();
+        if self.depth > self.limits.depth && end != End::File {
+            f.line.extend(self.too_deep(end));
+            self.depth -= 1;
+            return f.done();
+        }
+        while let Some(t) = self.x.next() {
+            match &t.tok {
+                Tok::Ch(_, Cat::Close) => {
+                    if end == End::Brace {
+                        break;
+                    }
+                    if end == End::Cell {
+                        self.x.r.push(t);
+                        break;
+                    }
+                    continue;
+                }
+                Tok::Ch(_, Cat::Align) if end == End::Cell => {
+                    self.cell_end = Some("&".into());
+                    break;
+                }
+                Tok::Cs(n) if end == End::Cell && matches!(&**n, "\\" | "tabularnewline" | "cr") => {
+                    self.x.star();
+                    self.x.opt();
+                    self.cell_end = Some("\\".into());
+                    break;
+                }
+                Tok::Cs(n) if end == End::Item && matches!(&**n, "item" | "bibitem" | "harvarditem") => {
+                    self.x.r.push(t);
+                    break;
+                }
+                Tok::End(n) => match end {
+                    End::Env | End::Cell => break,
+                    End::Item | End::Brace => {
+                        self.x.r.push(t);
+                        break;
+                    }
+                    End::File if &**n == "document" => {
+                        self.x.r.clear();
+                        break;
+                    }
+                    _ => continue,
+                },
+                Tok::Stop => {
+                    if end != End::Stop {
+                        self.x.r.push(t);
+                    }
+                    break;
+                }
+                _ => {}
+            }
+            self.step(&t, &mut f, end);
+        }
+        self.depth -= 1;
+        f.done()
+    }
+
+    /// Nested too deeply: the rest of the group as it is written, read without going deeper.
+    pub fn too_deep(&mut self, end: End) -> Option<Inl> {
+        let mut v = Vec::new();
+        let mut depth = 0u32;
+        while let Some(t) = self.x.raw() {
+            let (opens, closes) = match &t.tok {
+                Tok::Ch(_, Cat::Open) => (true, false),
+                Tok::Ch(_, Cat::Close) => (false, true),
+                Tok::Cs(n) => (matches!(&**n, "begin" | "left"), matches!(&**n, "end" | "right" | "]" | ")")),
+                _ => (false, false),
+            };
+            let name = if let Tok::Cs(n) = &t.tok { &**n } else { "" };
+            let done = depth == 0
+                && match end {
+                    End::Brace => t.cat() == Some(Cat::Close),
+                    End::Dollar => t.cat() == Some(Cat::Math) || matches!(name, "]" | ")"),
+                    End::Right => name == "right",
+                    End::Env | End::Cell | End::Item => name == "end",
+                    End::Stop | End::File => false,
+                };
+            if done || t.tok == Tok::Stop {
+                if end == End::Item || t.tok == Tok::Stop && end != End::Stop {
+                    self.x.r.push(t);
+                } else if name == "end" {
+                    self.x.arg();
+                }
+                break;
+            }
+            depth = (depth + u32::from(opens)).saturating_sub(u32::from(closes));
+            v.push(t);
+        }
+        let pos = v.first()?.pos;
+        self.x.report.add("unconverted", "Something is nested too deeply to convert".into(), pos);
+        Some(Inl::Unconverted(source(&v)))
+    }
+
+    fn step(&mut self, t: &Token, f: &mut Flow, end: End) {
+        match &t.tok {
+            Tok::Ch(c, k) => match k {
+                Cat::Letter | Cat::Other => f.text(*c),
+                Cat::Space => f.space(*c == '\n'),
+                Cat::Tie => f.line.push(Inl::Nbsp),
+                Cat::Sub | Cat::Sup => f.word(&c.to_string()),
+                Cat::Open => {
+                    self.x.open_group();
+                    let size = self.size;
+                    let v = self.flow(End::Brace);
+                    self.size = size;
+                    self.x.close_group();
+                    // `{}` keeps `-{}-` apart and ends a command.
+                    if v.is_empty() {
+                        f.settle();
+                    }
+                    f.add(v);
+                }
+                Cat::Math => {
+                    let second = self.x.r.raw();
+                    match second {
+                        Some(s) if s.cat() == Some(Cat::Math) => self.display_env("$$", f),
+                        s => {
+                            if let Some(s) = s {
+                                self.x.r.push(s);
+                            }
+                            let m = self.inline_math();
+                            f.math(m);
+                        }
+                    }
+                }
+                Cat::Close | Cat::Align | Cat::Param => {}
+            },
+            Tok::Cs(n) => {
+                let n = n.clone();
+                self.command(&n, t.pos, f, end);
+            }
+            Tok::Begin(n) => {
+                let n = n.clone();
+                self.environment(&n, t.pos, f);
+            }
+            Tok::End(_) | Tok::Stop => {}
+        }
+    }
+
+    /// What follows a TeX length or number: `=1em plus 2pt minus 1fill`, `=0pt`, `.5\textwidth`.
+    pub fn skip_length(&mut self) {
+        self.x.eat_ch('=');
+        loop {
+            self.x.skip_spaces();
+            while let Some(t) = self.x.raw() {
+                if !matches!(t.tok, Tok::Ch('0'..='9' | '.' | ',' | '+' | '-', _)) {
+                    self.x.r.push(t);
+                    break;
+                }
+            }
+            self.x.keyword(&["true"]);
+            let units = ["filll", "fill", "fil", "pt", "cm", "mm", "in", "em", "ex", "pc", "bp", "sp", "dd", "cc", "mu"];
+            if self.x.keyword(&units).is_none() {
+                match self.x.raw() {
+                    Some(t) if matches!(&t.tok, Tok::Cs(n) if names::is("length", n)) => {}
+                    Some(t) => self.x.r.push(t),
+                    None => return,
+                }
+            }
+            if self.x.keyword(&["plus", "minus"]).is_none() {
+                return;
+            }
+        }
+    }
+}

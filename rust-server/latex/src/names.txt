@@ -27,17 +27,19 @@ flushbottom null frenchspacing nonfrenchspacing leavevmode relax maketitle front
 allowbreak nobreak / @ - strut mathstrut protect unskip ignorespaces ignorespacesafterend listoffigures listoftables
 makeindex printindex onehalfspacing doublespacing singlespacing vfil vfill vfilneg vss hss goodbreak filbreak
 smallbreak medbreak bigbreak samepage balance flushend normalbaselines dotfill obeylines obeyspaces nointerlineskip
-offinterlineskip break supereject nofiles makeglossary makeglossaries printglossary printglossaries
+offinterlineskip supereject nofiles makeglossary makeglossaries printglossary printglossaries
+break small normalsize centering xspace begingroup endgroup bgroup egroup hfil hfill endgraf footnotesize scriptsize tiny
+large Large negthinspace
 peerreviewmaketitle IEEEpeerreviewmaketitle IEEEoverridecommandlockouts raggedcolumns linenumbers nolinenumbers
-modulolinenumbers endgraf displaybreak sloppypar lineno tightlist swabfamily boldmath unboldmath selectfont
+modulolinenumbers displaybreak sloppypar lineno tightlist swabfamily boldmath unboldmath selectfont
 copyrightspace iclrfinalcopy iclrpreprintcopy icmlfinalcopy nipsfinalcopy aistatsfinalcopy maketitlesupplementary
 noaffiliation phantomsection ucblue arraybackslash smartqed RaggedRight justifying raggedright mytitle abovespace
 belowspace EndOfBibitem NoStop compress makecover maketitleabstract DontPrintSemicolon SetAlgoLined SetAlgoNoLine
 LinesNumbered SetAlgoVlined SetAlgoNoEnd BlankLine LinesNotNumbered PrintSemicolon NoCaptionOfAlgo SetNoFillComment
-BlackBox authorcr alignauthor fnmsep qedsymbol name addr draft flushleft flushright endflushleft endflushright negthinspace negmedspace
-negthickspace hfil nobreakdash DOTSB NoValue displaylimits small footnotesize scriptsize tiny normalsize large Large
-centering normalfont upshape rmfamily mdseries xspace egroup bgroup begingroup endgroup hfill mit nonscript
-negthinspace ! / - ) ] raggedleft endcenter endthebibliography beginenvironment BooleanFalse BooleanTrue BibitemOpen
+BlackBox authorcr alignauthor fnmsep qedsymbol name addr draft flushleft flushright endflushleft endflushright negmedspace
+negthickspace nobreakdash DOTSB NoValue displaylimits
+normalfont upshape rmfamily mdseries mit nonscript
+! / - ) ] raggedleft endcenter endthebibliography beginenvironment BooleanFalse BooleanTrue BibitemOpen
 bibitemOpen bibitemStop bibitemNoStop translation endbibitem endproof qedhere glsresetall glsunsetall glsdisablehyper
 glsenablehyper glsnohyper acresetall mn@urlcharsother theequation thepage thefigure thetable thesection thesubsection today mathstrut
 hfilneg
@@ -47,22 +49,22 @@ nopagebreak pagebreak linebreak nolinebreak newrefsegment balancecolumns newrefs
 allowdisplaybreaks
 
 : skip om
-pagestyle thispagestyle pagenumbering hyphenation enlargethispage nocopyright pacs pagecolor usetikzlibrary
+pagestyle thispagestyle pagenumbering hyphenation enlargethispage nocopyright pagecolor usetikzlibrary
 stepcounter newlength newsavebox allsectionsfont sectionfont subsectionfont sisetup pgfplotsset tikzset hypersetup
 geometry definecolors tcbset tcbuselibrary setstretch linespread usefonttheme usecolortheme usetheme makesavenoteenv
 numberofauthors CopyrightYear crdata acmYear acmDOI acmISBN acmPrice acmJournal acmVolume acmNumber acmArticle
 acmMonth acmSubmissionID acmBadgeR setcopyright copyrightyear citestyle setcitestyle authorrunning titlerunning
-headnote IEEEcompsocitemizethanks IEEEcompsocthanksitem orcid orcidID ORCID printAffiliationsAndNotice terms
-additionalauthors titlenote offprints authorinfo icmltitlerunning fnref corref cormark fnmark tnoteref tnotemark
-authornotemark homepage urladdr preprint reportnumber proceeding shorttitle shortauthors shortauthor volume issue pubyear received accepted revised runningtitle runningauthor
-markright subclass MSC JEL vldbdoi vldbpages vldbvolume vldbissue vldbyear vldbauthors vldbtitle vldbavailabilityurl
+IEEEcompsocitemizethanks IEEEcompsocthanksitem orcid orcidID ORCID printAffiliationsAndNotice terms
+offprints authorinfo icmltitlerunning fnref corref cormark fnmark tnoteref tnotemark
+authornotemark proceeding shorttitle shortauthors shortauthor volume issue pubyear runningtitle runningauthor
+markright vldbdoi vldbpages vldbvolume vldbissue vldbyear vldbauthors vldbtitle vldbavailabilityurl
 vldbpagestyle bstctlcite pubonline RestyleAlgo algnotext nllabel SetAlFnt SetAlCapFnt SetAlCapNameFnt SetCommentSty
 excludecomment includecomment providecolor AtBeginDocument AtEndDocument AtEndOfClass everypar ProvidesPackage
 NeedsTeXFormat message typeout special write openout inputencoding selectlanguage setdefaultlanguage setmainlanguage
 hyphenchar ConferenceName DeclareGraphicsExtensions Urlmuskip urlstyle microtypesetup SetWatermarkText
-SetWatermarkScale MakePerPage extrafloats enlargethispage* PACS lhead rhead chead lfoot rfoot cfoot graphicspath
-bibliographyunit ExecuteBibliographyOptions index glossary todo listoftodos missingfigure fancyhf fancyhead fancyfoot
-color noalign deleted nocopyright
+SetWatermarkScale MakePerPage extrafloats enlargethispage* lhead rhead chead lfoot rfoot cfoot
+bibliographyunit ExecuteBibliographyOptions index glossary listoftodos fancyhf fancyhead fancyfoot
+noalign nocopyright graphicspath color
 
 : skip omm
 setlength addtolength addtocounter settowidth settoheight fontsize markboth DeclareUnicodeCharacter algrenewtext
@@ -129,14 +131,19 @@ fvset arabic roman Roman alph Alph value refstepcounter BibitemShut SortNoop noo
 epsscale
 
 : skip t
-newwrite newread newbox newdimen newskip newcount newtoks newhelp newinsert loadglsentries the number romannumeral
+newwrite newread newbox newdimen newskip newcount newtoks newhelp newinsert loadglsentries the
 
 : skip e
 tikzstyle catcode mathcode lccode uccode sfcode advance multiply divide setbox count dimen skip toks
 
+# Commands with words for the reader that have no place in the output, which the report says.
+: left-out
+editor editors sbox AtBeginDocument AtEndDocument pacs PACS headnote titlenote preprint reportnumber received accepted revised subclass MSC JEL deleted additionalauthors
+missingfigure homepage urladdr
+
 # Commands the converter handles by name.
 : known
-LARGE huge Huge part chapter section subsection subsubsection paragraph subparagraph appendix label hyperref
+todo number romannumeral LARGE huge Huge part chapter section subsection subsubsection paragraph subparagraph appendix label hyperref
 hypertarget citeyearpar url href path nolinkurl footnote footnotetext footnotemark thanks includegraphics epsfig psfig
 epsfbox caption captionof subfigure subfloat subcaptionbox item verb lstinline mintinline title author date address
 email affiliation affil institute keywords abstract bibliography bibliographystyle printbibliography addbibresource
@@ -163,7 +170,7 @@ label ref begin end input include includegraphics bibliography bibliographystyle
 document enddocument thebibliography bibitem newblock hline cline toprule midrule bottomrule centering abstract left
 right frac \ ( ) [ ] documentclass usepackage newcommand renewcommand providecommand def let newenvironment
 newtheorem verb today columnwidth textwidth linewidth tabular figure table eqref text mbox address email affiliation
-affil keywords url href multicolumn multirow & % $ # _ { }   , ; ! bibinfo bibfield emph textbf bfseries itshape small
+affil keywords url href multicolumn multirow & % $ # _ { } , ; ! bibinfo bibfield emph textbf bfseries itshape small
 large normalsize footnotesize rm bf it vspace hspace sum int bibcite href@noop proof endproof qed newpage clearpage
 textit cite mn@urlcharsother
 
