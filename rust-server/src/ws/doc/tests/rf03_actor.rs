@@ -3,36 +3,6 @@
 use super::rf_helpers::*;
 use super::*;
 
-/// As `spawn_at` (generation 1), with limit overrides and the save debounce.
-fn spawn_at_with(w: &World, project: &str, file: &str, save_ms: u64, limits: &str) -> mpsc::UnboundedSender<DocCmd> {
-    let mut l = Limits::from_config(&w.st.config);
-    l.apply_overrides(limits);
-    let (tx, rx) = mpsc::unbounded_channel();
-    let deps = DocDeps {
-        save_debounce: Duration::from_millis(save_ms),
-        gc_delay: Duration::from_secs(60),
-        budgets: Budgets::new(&l),
-        limits: l,
-        persist: PersistDeps {
-            db: w.st.db.clone(),
-            storage: w.st.storage.clone(),
-            locks: w.st.project_locks.clone(),
-            thumbnails: w.st.thumbnails.clone(),
-            shutdown: w.st.shutdown.clone(),
-        },
-        saved_seqs: Arc::new(Mutex::new(SavedSeqs::new(100))),
-        ledger: MemoryLedger::new(1 << 30),
-        pool: None,
-        handle: Handle::current(),
-    };
-    start(doc_key(project, file), project.into(), file.into(), 1, rx, deps, w.reg.clone()).unwrap();
-    tx
-}
-
-fn released(w: &World, gen: u64) -> bool {
-    w.reg.released.lock().unwrap().iter().any(|(k, g)| k == "p:main.typ" && *g == gen)
-}
-
 /// Waits at most `within` for `f`.
 async fn within(within: Duration, mut f: impl FnMut() -> bool) -> bool {
     let end = Instant::now() + within;
@@ -43,20 +13,6 @@ async fn within(within: Duration, mut f: impl FnMut() -> bool) -> bool {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     f()
-}
-
-/// The files in `DATA_DIR/recovery/<project>/`, as (name, content).
-fn recovery_files(w: &World, project: &str) -> Vec<(String, String)> {
-    let dir = w.st.storage.data_dir().join("recovery").join(project);
-    let Ok(rd) = std::fs::read_dir(&dir) else { return Vec::new() };
-    let mut v: Vec<(String, String)> = rd
-        .map(|e| {
-            let e = e.unwrap();
-            (e.file_name().to_string_lossy().into_owned(), std::fs::read_to_string(e.path()).unwrap())
-        })
-        .collect();
-    v.sort();
-    v
 }
 
 /// `<encoded>.<unix-ms>.typ`
@@ -73,11 +29,8 @@ fn is_recovery_name(name: &str, encoded: &str) -> bool {
 async fn rf03_origin_clock_overflow_is_refused() {
     let w = world();
     let tx = spawn_doc(&w, 1, 60_000, 60_000, "");
-    let mut a = attach(&tx, 1, Some("u"), Permission::Write).await;
-    let sa = a.next_of("sync").await.unwrap();
-    let (d, t) = client(&sa, 11);
-    t.insert(&mut d.transact_mut(), 0, "Z");
-    send(&tx, &a, frame(&whole(&d), Some(1), None, None));
+    let mut a = open(&tx, 1, "u", 11).await;
+    a.edit(&tx, 0, "Z", 1);
     assert_eq!(live_text(&tx).await.as_deref(), Some("ZHello"));
     let mut u = Vec::new();
     vu(&mut u, 1);
@@ -93,11 +46,9 @@ async fn rf03_origin_clock_overflow_is_refused() {
     send(&tx, &a, frame(&u, Some(2), None, None));
     assert_eq!(a.next_of("never").await, Err((1008, proto::STRUCTURAL_LIMIT.to_owned())));
     assert_eq!(live_text(&tx).await.as_deref(), Some("ZHello"));
-    let mut b = attach(&tx, 2, Some("u"), Permission::Write).await;
-    let sb = b.next_of("sync").await.unwrap();
-    assert_eq!(sb["lineage"], sa["lineage"]);
-    let (db, tb) = client(&sb, 12);
-    assert_eq!(text(&db, &tb), "ZHello");
+    let b = open(&tx, 2, "u", 12).await;
+    assert_eq!(b.sync["lineage"], a.sync["lineage"]);
+    assert_eq!(b.text(), "ZHello");
     assert!(w.reg.released.lock().unwrap().is_empty());
     shutdown(&tx).await;
 }
@@ -108,12 +59,9 @@ async fn rf03_origin_clock_overflow_is_refused() {
 async fn rf03_save_and_gc_timers_fire_after_a_slow_arm() {
     *crate::ws::doc::ARM_DELAY.lock().unwrap() = Some((9001, Duration::from_millis(30)));
     let w = world();
-    let (tx, _) = spawn_doc_with(&w, 9001, 100, 100, "", None, None);
-    let mut a = attach(&tx, 1, Some("u"), Permission::Write).await;
-    let sa = a.next_of("sync").await.unwrap();
-    let (d, t) = client(&sa, 21);
-    t.insert(&mut d.transact_mut(), 0, "S");
-    send(&tx, &a, frame(&whole(&d), Some(1), None, None));
+    let tx = spawn_doc(&w, 9001, 100, 100, "");
+    let mut a = open(&tx, 1, "u", 21).await;
+    a.edit(&tx, 0, "S", 1);
     let saved = tokio::time::timeout(Duration::from_secs(3), a.next_of("saved")).await;
     assert_eq!(saved.expect("the debounced save never fired").unwrap()["seq"], 1);
     assert_eq!(disk(&w).as_deref(), Some("SHello"));
@@ -163,11 +111,8 @@ async fn rf03_relief_unloads_a_socketless_document() {
     let w = world();
     let ledger = MemoryLedger::new(10_000_000);
     let (tx, _) = spawn_doc_with(&w, 9003, 60_000, 60_000, "", None, Some(ledger.clone()));
-    let mut a = attach(&tx, 1, Some("u"), Permission::Write).await;
-    let sa = a.next_of("sync").await.unwrap();
-    let (d, t) = client(&sa, 31);
-    t.insert(&mut d.transact_mut(), 0, "R");
-    send(&tx, &a, frame(&whole(&d), Some(1), None, None));
+    let a = open(&tx, 1, "u", 31).await;
+    a.edit(&tx, 0, "R", 1);
     assert_eq!(live_text(&tx).await.as_deref(), Some("RHello"));
     tx.send(DocCmd::Detach { conn_id: 1 }).unwrap();
     ledger.set(999, 20_000_000);
@@ -184,16 +129,13 @@ async fn rf03_relief_keeps_a_document_with_a_socket() {
     let w = world();
     let ledger = MemoryLedger::new(10_000_000);
     let (tx, _) = spawn_doc_with(&w, 9004, 60_000, 60_000, "", None, Some(ledger.clone()));
-    let mut a = attach(&tx, 1, Some("u"), Permission::Write).await;
-    let sa = a.next_of("sync").await.unwrap();
-    let (d, t) = client(&sa, 32);
-    t.insert(&mut d.transact_mut(), 0, "K");
-    send(&tx, &a, frame(&whole(&d), Some(1), None, None));
+    let mut a = open(&tx, 1, "u", 32).await;
+    a.edit(&tx, 0, "K", 1);
     assert_eq!(live_text(&tx).await.as_deref(), Some("KHello"));
     ledger.set(999, 20_000_000);
     ledger.set_sockets(999, 1);
     tx.send(DocCmd::QuietTimer).unwrap();
-    // SWARM-PATCH(B1): D-203's `applied` for seq 1 is queued before the quiet period.
+    // D-203's `applied` for seq 1 is queued before the quiet period.
     a.next_of("applied").await.unwrap();
     assert!(a.quiet(300).await.is_none());
     assert!(!released(&w, 9004));
@@ -207,17 +149,13 @@ async fn rf03_relief_keeps_a_document_with_a_socket() {
 async fn rf03_shutdown_save_does_not_wait_for_a_held_guard() {
     let project = "prf03guard";
     let w = world_at(project, false, &[("main.typ", b"Hello")]);
-    let tx = spawn_at_with(&w, project, "main.typ", 60_000, "shutdown_guard_wait=200");
-    let mut a = attach(&tx, 1, Some("u"), Permission::Write).await;
-    let sa = a.next_of("sync").await.unwrap();
-    let (d, t) = client(&sa, 41);
-    t.insert(&mut d.transact_mut(), 0, "G");
-    send(&tx, &a, frame(&whole(&d), Some(1), None, None));
+    let tx = spawn_at(&w, project, "main.typ", 60_000, "shutdown_guard_wait=200");
+    let mut a = open(&tx, 1, "u", 41).await;
+    a.edit(&tx, 0, "G", 1);
     assert_eq!(live_text(&tx).await.as_deref(), Some("GHello"));
     let live_before = std::fs::read(w.st.storage.projects_dir().join(project).join("main.typ")).unwrap();
     let guard = w.st.project_locks.lock(project).await;
-    let done = tokio::time::timeout(Duration::from_secs(3), shutdown(&tx)).await;
-    assert!(done.is_ok(), "the shutdown save waited for the held guard");
+    shutdown_within(&tx, 3).await;
     assert_eq!(a.next_of("saved").await, Err((1001, proto::SHUTTING_DOWN.to_owned())));
     let files = recovery_files(&w, project);
     assert_eq!(files.len(), 1, "{files:?}");
@@ -237,17 +175,13 @@ async fn rf03_shutdown_save_does_not_wait_for_a_held_guard() {
 async fn rf03_shutdown_cancels_a_save_waiting_for_the_guard() {
     let project = "prf03wait";
     let w = world_at(project, false, &[("sub/main.typ", b"Hello")]);
-    let tx = spawn_at_with(&w, project, "sub/main.typ", 50, "shutdown_guard_wait=200");
+    let tx = spawn_at(&w, project, "sub/main.typ", 50, "shutdown_guard_wait=200");
     let guard = w.st.project_locks.lock(project).await;
-    let mut a = attach(&tx, 1, Some("u"), Permission::Write).await;
-    let sa = a.next_of("sync").await.unwrap();
-    let (d, t) = client(&sa, 42);
-    t.insert(&mut d.transact_mut(), 0, "W");
-    send(&tx, &a, frame(&whole(&d), Some(1), None, None));
+    let a = open(&tx, 1, "u", 42).await;
+    a.edit(&tx, 0, "W", 1);
     // The debounced save fires and waits for the guard.
     tokio::time::sleep(Duration::from_millis(250)).await;
-    let done = tokio::time::timeout(Duration::from_secs(3), shutdown(&tx)).await;
-    assert!(done.is_ok(), "the shutdown waited for the held guard");
+    shutdown_within(&tx, 3).await;
     let files = recovery_files(&w, project);
     assert_eq!(files.len(), 1, "{files:?}");
     assert!(is_recovery_name(&files[0].0, "sub%2Fmain.typ"), "{files:?}");
@@ -262,12 +196,9 @@ async fn rf03_shutdown_cancels_a_save_waiting_for_the_guard() {
 async fn rf03_shutdown_with_a_free_guard_writes_the_live_file() {
     let project = "prf03free";
     let w = world_at(project, false, &[("main.typ", b"Hello")]);
-    let tx = spawn_at_with(&w, project, "main.typ", 60_000, "shutdown_guard_wait=200");
-    let mut a = attach(&tx, 1, Some("u"), Permission::Write).await;
-    let sa = a.next_of("sync").await.unwrap();
-    let (d, t) = client(&sa, 43);
-    t.insert(&mut d.transact_mut(), 0, "F");
-    send(&tx, &a, frame(&whole(&d), Some(1), None, None));
+    let tx = spawn_at(&w, project, "main.typ", 60_000, "shutdown_guard_wait=200");
+    let a = open(&tx, 1, "u", 43).await;
+    a.edit(&tx, 0, "F", 1);
     assert_eq!(live_text(&tx).await.as_deref(), Some("FHello"));
     shutdown(&tx).await;
     assert_eq!(disk_at(&w, project, "main.typ").as_deref(), Some("FHello"));

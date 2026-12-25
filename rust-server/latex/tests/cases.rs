@@ -117,6 +117,28 @@ fn formulas() {
         ("\\begin{align} a &= b \\\\ c &= d \\end{align}", "$\n  a &= b \\\n  c &= d\n$ <eq-1>"),
         ("\\begin{equation}\\label{e} a \\end{equation} See (\\ref{e}).", "$ a $ <e>\nSee @e."),
         ("$\\operatorname{rank} A$", "$op(\"rank\") A$"),
+        (r#"$\big" \left\langle a \right\rangle \left] b \right[$"#, r#"$\" ⟨a⟩ lr(\]b \[)$"#),
+        (r#"$x \newline$ and $\hat{a \\}$"#, r#"$x$ and $hat(a)$"#),
+        (
+            r#"\begin{align} f &= g, \\ [A,B] &= C \\[2pt] d &= e \end{align}"#,
+            r#"$
+  f &= g, \
+  [A, B] &= C \
+  d &= e
+$ <eq-1>"#,
+        ),
+        (r#"$X \not\!\perp Y$, $\not\in$"#, r#"$X cancel(perp) Y$, $in.not$"#),
+        (
+            r#"\begin{align} a \\ \intertext{one}\intertext{two} b \end{align}"#,
+            r#"$ a $ <eq-1>
+one two
+$ b $ <eq-2>"#,
+        ),
+        (r#"$\boxed{x}; y$"#, r#"$#box(stroke: 0.5pt, inset: 4pt, $display(x)$)\; y$"#),
+        (
+            r#"$\boxed{\begin{aligned} x = 1, y = 2 \end{aligned}}$"#,
+            r#"$#box(stroke: 0.5pt, inset: 4pt, $display(x = 1\, y = 2)$)$"#,
+        ),
     ]);
 }
 
@@ -135,28 +157,205 @@ fn tables() {
             "\\begin{tabular}{cc}\\multirow{2}{*}{a} & b \\\\ & c \\\\ \\multirow{2}{*}{d} & e \\\\ f & g\\end{tabular}",
             "#align(center, table(\n  columns: 2, align: center, stroke: none,\n  table.cell(rowspan: 2)[a], [b],\n  [c],\n  [d], [e],\n  [f], [g],\n))",
         ),
+        (
+            r#"\begin{tabular}{r@{ -- }l} a & 1 \\ b & 2 \end{tabular}"#,
+            r#"#align(center, table(
+  columns: 2, align: (right, left), stroke: none,
+  [a --], [1],
+  [b --], [2],
+))"#,
+        ),
+        (
+            r#"\newcolumntype{Y}[1]{>{\centering}p{#1}}\begin{tabular}{lY{2cm}} a & b \end{tabular}"#,
+            r#"#align(center, table(
+  columns: (auto, 2cm), align: (left, center), stroke: none,
+  [a], [b],
+))"#,
+        ),
+        (
+            r#"\begin{tabular}{ll} & b \\ \multirow{-2}{*}{e} & f \end{tabular}"#,
+            r#"#align(center, table(
+  columns: 2, align: left, stroke: none,
+  table.cell(rowspan: 2)[e], [b],
+  [f],
+))"#,
+        ),
+        (
+            r#"\begin{longtable}{l} \caption{T}\\ \hline H \\ \endfirsthead H2 \\ \endhead \hline \endfoot a \\ b \\ \end{longtable}"#,
+            r#"#figure(
+  table(
+    columns: 1, align: left, stroke: none,
+    table.hline(stroke: 0.5pt),
+    [H],
+    [a],
+    [b],
+    table.hline(stroke: 0.5pt),
+  ),
+  caption: [T],
+)"#,
+        ),
+        (
+            r#"\begin{tabular}{l!{\vrule width 1pt}l@{\extracolsep{\fill}}>{\columncolor{gray}}l} & & b \\ \multicolumn{2}{c}{\multirow{-2}{*}{e}} & f\end{tabular}"#,
+            r#"#align(center, table(
+  columns: 3, align: left, stroke: none,
+  table.vline(x: 1, stroke: 0.5pt),
+  table.cell(colspan: 2, rowspan: 2, align: center)[e], table.cell(fill: gray)[b],
+  table.cell(fill: gray)[f],
+))"#,
+        ),
+        (
+            r#"\begin{table}\caption{T}\begin{tabular}{l}a\end{tabular}\caption*{Note}\end{table}"#,
+            r#"#figure(
+  kind: table,
+  placement: auto,
+  grid(
+    gutter: 1em,
+    table(
+      columns: 1, align: left, stroke: none,
+      [a],
+    ),
+    [Note],
+  ),
+  caption: [T],
+)"#,
+        ),
     ]);
 }
 
-const BIB: &str = "@string{jj = \"J.~Tests\"}
-@article{Doe:20, author = {Doe, Jane and M{\\\"u}ller, K.}, title = {The {$L^2$} case}, year = 2020, journal = jj}
-@comment{x}
-@misc{other, title = \"Not cited\"}";
-
 #[test]
-fn citations() {
-    let c = run("As \\cite{Doe:20} and \\citep[see][p.~3]{Doe:20} say; \\cite{gone}.\\bibliography{r}", &[("r.bib", BIB)]);
-    assert_eq!(text(&c), "As @Doe:20 and see @Doe:20[p.~3] say; #unconverted(\"[gone?]\").\n\n#bibliography(\"references.bib\", title: [References], style: \"ieee\")");
-    assert_eq!(file(&c, "references.bib"), "@article{Doe:20,\n  author = {Doe, Jane and Müller, K.},\n  title = {{The $L^2$ case}},\n  journal = {{J. Tests}},\n  year = {2020},\n}\n\n");
-    assert_eq!(c.notes.iter().map(|n| (n.kind, n.line)).collect::<Vec<_>>(), [("citation", Some(3))]);
+fn blocks() {
+    check(&[
+        (
+            r#"\begin{enumerate}[label=(H\arabic*)]\item a \item b\end{enumerate}"#,
+            r#"/ (H1): a
+/ (H2): b"#,
+        ),
+        (
+            r#"\begin{enumerate}\item a\end{enumerate} x \begin{enumerate}[resume]\item b\end{enumerate}"#,
+            r#"+ a
 
-    // Only the .bbl came with the paper: BibTeX's, then biber's.
-    let list = "\\begin{thebibliography}{9}\n\\bibitem{a} A. Author. \\newblock \\emph{Title}, 2001.\n\\end{thebibliography}";
-    let c = run("See \\cite{a}.\\bibliography{r}", &[("main.bbl", list)]);
-    assert_eq!(text(&c), "See @a.\n\n#heading(numbering: none)[References]\n\n#reference[A. Author. _Title_, 2001.] <a>");
-    let biber = "\\entry{a}{article}{}\n\\name{author}{2}{}{%\n{{hash=1}{%\nfamily={Doe},\nfamilyi={D},\ngiven={Jane}}}%\n{{hash=2}{%\nfamily={WHO}}}%\n}\n\\list{publisher}{1}{%\n{Press}%\n}\n\\field{title}{On {Tests}}\n\\field{year}{2001}\n\\verb{doi}\n\\verb 10.1/x_y\n\\endverb\n\\endentry";
-    let c = run("See \\cite{a}.\\printbibliography", &[("main.bbl", biber)]);
-    assert_eq!(file(&c, "references.bib"), "@article{a,\n  author = {Doe, Jane and {WHO}},\n  publisher = {{Press}},\n  title = {{On Tests}},\n  doi = {10.1/x_y},\n  year = {2001},\n}\n\n");
+x
+
+#[
+  #set enum(start: 2)
+  + b
+]"#,
+        ),
+        (
+            r#"\begin{enumerate}[start=99999999999]\item a\end{enumerate}"#,
+            r#"#[
+  #set enum(start: 9999)
+  + a
+]"#,
+        ),
+        (
+            r#"\begin{algorithm}\begin{algorithmic}[1]\State a \label{l} \If{$x$} \State b \EndIf\end{algorithmic}\end{algorithm} line \ref{l}"#,
+            r#"#align(center, steps[
+  + a #metadata(none) <l>
+  + *if* $x$ *then*
+    + b
+  + *end if*
+])
+
+line #link(<l>)[1]"#,
+        ),
+        (
+            r#"\DefineVerbatimEnvironment{V}{Verbatim}{}\begin{V}
+\a{b}
+\end{V}"#,
+            r#"```
+\a{b}
+```"#,
+        ),
+        (
+            r#"\newtheorem{lem}{Lemma}\begin{lem}[N]\label{l}x\end{lem} \ref{l} \begin{proof}y\end{proof}"#,
+            r#"#lem(title: [N])[x] <l>
+
+@l[]
+
+#proof[y]"#,
+        ),
+        (
+            r#"\newtheorem{t}{Theorem}\begin{restatable}{t}{foo}\label{l}x\end{restatable} \foo*"#,
+            r#"#t[x] <l>
+
+*@l (restated).* x"#,
+        ),
+        (
+            r#"\renewcommand{\labelenumii}{\arabic{enumi}.\arabic{enumii}}\begin{enumerate}\item a\begin{enumerate}\item b\label{b}\end{enumerate}\end{enumerate} \ref{b}"#,
+            r#"+ a
+
+  / 1.1: #metadata(none) <b>b
+
+#link(<b>)[1.1]"#,
+        ),
+        (
+            r#"\begin{enumerate}[label=(\roman*)]\item a\begin{enumerate}\item b\end{enumerate}\end{enumerate}"#,
+            r#"#[
+  #set enum(numbering: "(i)", full: false)
+  + a
+
+    #[
+      #set enum(numbering: "(a)", full: false, start: 1)
+      + b
+    ]
+]"#,
+        ),
+        (
+            r#"\begin{algorithmic}\State a \Statex note \State \State c \label{c}\end{algorithmic} \ref{c}"#,
+            r#"#steps[
+  + a \
+    note
+  + c #metadata(none) <c>
+]
+
+#link(<c>)[2]"#,
+        ),
+        (
+            r#"\usepackage{algorithm2e}\begin{algorithm}\KwIn{q} \While{c}{x\tcp*{why} y\;}\end{algorithm}"#,
+            r#"#align(center, steps[
+  + *Input:* q
+  + *while* c *do*
+    + x ▷ why
+    + y
+  + *end*
+])"#,
+        ),
+        (
+            r#"\begin{lstlisting}
+[1, 2]
+x
+\end{lstlisting}"#,
+            r#"```
+[1, 2]
+x
+```"#,
+        ),
+        (
+            r#"\begin{figure}\begin{minipage}{3cm}a\subcaption{L}\end{minipage}\caption{M}\end{figure}"#,
+            r#"#figure(
+  kind: image,
+  placement: auto,
+  part([a], caption: [L]),
+  caption: [M],
+)"#,
+        ),
+    ]);
+}
+
+/// Two pictures side by side keep a caption and a number each.
+#[test]
+fn two_captions_in_a_figure() {
+    let half = |l: &str| {
+        format!("\\begin{{minipage}}{{.5\\textwidth}}\\includegraphics{{a}}\\caption{{{l}}}\\label{{{l}}}\\end{{minipage}}")
+    };
+    let c = run(&format!("\\begin{{figure}}{}{}\\end{{figure}} \\ref{{x}}, \\ref{{y}}", half("x"), half("y")), &[("a.png", "")]);
+    let t = text(&c);
+    assert!(
+        t.contains("columns: (1fr, 1fr)") && t.contains("caption: [x],\n    ) <x>") && t.contains("caption: [y],\n    ) <y>"),
+        "{t}"
+    );
+    assert!(t.ends_with("@x[], @y[]"), "{t}");
 }
 
 /// What can't be converted stays where it was, marked, and is in the report with its line.

@@ -1,21 +1,14 @@
 //! D-219: the small-frame lane. A frame of at most `small_frame_bytes` takes its in-flight
 //! permits from small semaphores, so big frames waiting for the main lane cannot delay it.
 
-use super::rf02_socket::{fake, Mode};
+use super::rf02_socket::{fake, frame_of, Mode, Fake};
 use super::*;
 
 const MIB: usize = 1024 * 1024;
 
-/// A JSON frame of exactly `len` bytes.
-fn frame_of(len: usize) -> String {
-    let f = format!(r#"{{"type":"x","p":"{}"}}"#, "a".repeat(len - 19));
-    assert_eq!(f.len(), len);
-    f
-}
-
 /// Three sockets: A holds a 7 MiB frame, B's second 7 MiB frame waits for the main lane, then
 /// C (another user) sends a 100-byte frame. Returns the Fake, to read what was delivered.
-async fn crowded(limits: &str) -> super::rf02_socket::Fake {
+async fn crowded(limits: &str) -> Fake {
     let f = fake(&format!("memory_budget_bytes={},process_inflight_bytes=8388608{limits}", 512 * MIB), Mode::Hold).await;
     let a = f.attached("main.typ", "owner").await;
     let b = f.attached("main.typ", "writer").await;
@@ -61,7 +54,7 @@ async fn r11_a_frame_over_the_small_limit_uses_the_main_lane() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn r11_a_binary_frame_is_charged_the_factor() {
     let f = fake("", Mode::Hold).await;
-    let mut v3 = f.open_v3("main.typ", "owner").await;
+    let mut v3 = f.open_with("v=3", "main.typ", "owner").await;
     v3.text().await;
     let before = f.collab.ledger().total();
     v3.send_raw(Ok(Message::Binary(vec![0u8; MIB].into())));
@@ -80,7 +73,7 @@ async fn r11_a_binary_frame_is_charged_the_factor() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn r11_a_waiting_binary_frame_counts_its_length() {
     let f = fake(&format!("memory_budget_bytes={},process_inflight_bytes=8388608", 512 * MIB), Mode::Hold).await;
-    let mut v3 = f.open_v3("main.typ", "owner").await;
+    let mut v3 = f.open_with("v=3", "main.typ", "owner").await;
     v3.text().await;
     v3.send_raw(Ok(Message::Binary(vec![0u8; MIB * 3 / 2].into())));
     f.wait_frames(1).await;

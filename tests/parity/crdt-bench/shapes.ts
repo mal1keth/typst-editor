@@ -1,6 +1,4 @@
-// Copied from perf/phase-c (commit 4e095f6), the Node server's scripts/measure-apply-cost.ts.
-// Lines 19-583 verbatim (every attack and honest builder and their helpers; D-059, K4),
-// then structCount and fragmentedTo, which the CRDT bench added. No side effects at import.
+// Updates that are costly or malformed on purpose, and the documents they are sent to, for the socket tests.
 import * as Y from "yjs";
 
 const TEXT_KEY = "content";
@@ -104,7 +102,7 @@ export function strItem(b: Bytes, origin: Id | null, right: Id | null, s: string
 }
 
 /** A ContentDeleted item in the text root. */
-export function delItem(b: Bytes, origin: Id | null, right: Id | null, len: number) {
+function delItem(b: Bytes, origin: Id | null, right: Id | null, len: number) {
   itemHead(b, 1, origin, right);
   b.uint(len);
 }
@@ -145,14 +143,8 @@ export function serverDoc(text: string): Y.Doc {
   return doc;
 }
 
-export function clone(doc: Y.Doc): Y.Doc {
-  const c = new Y.Doc();
-  Y.applyUpdate(c, Y.encodeStateAsUpdate(doc));
-  return c;
-}
-
 /** A tab synced with `server`. */
-export function tabOf(server: Y.Doc, clientID?: number): Y.Doc {
+function tabOf(server: Y.Doc, clientID?: number): Y.Doc {
   const tab = new Y.Doc();
   if (clientID !== undefined) tab.clientID = clientID;
   Y.applyUpdate(tab, Y.encodeStateAsUpdate(server));
@@ -177,7 +169,7 @@ export function fragment(doc: Y.Doc, edits: number, clients: number[], r: () => 
 }
 
 /** The updates a tab emits while `fn` runs. */
-export function captured(tab: Y.Doc, fn: () => void): Uint8Array[] {
+function captured(tab: Y.Doc, fn: () => void): Uint8Array[] {
   const out: Uint8Array[] = [];
   const on = (u: Uint8Array) => out.push(u);
   tab.on("update", on);
@@ -187,7 +179,7 @@ export function captured(tab: Y.Doc, fn: () => void): Uint8Array[] {
 }
 
 /** Offline typing in bursts: inserts and backspaces, one keystroke per transaction. */
-export function typeOffline(tab: Y.Doc, edits: number, r: () => number, near?: number[]) {
+function typeOffline(tab: Y.Doc, edits: number, r: () => number, near?: number[]) {
   const text = tab.getText(TEXT_KEY);
   let done = 0;
   while (done < edits) {
@@ -230,12 +222,6 @@ export interface Built {
   prelude: Uint8Array[];
   /** Measured, applied in turn. */
   updates: Uint8Array[];
-}
-
-export interface Case {
-  name: string;
-  kind: "honest" | "attack";
-  build: () => Built;
 }
 
 const S = SERVER_CLIENT;
@@ -342,115 +328,11 @@ export function bisectingOriginSplits(n: number, spacing = 20, ch = "a"): Built 
   return { base: serverDoc(ch.repeat(spacing * (n + 1))), prelude: [], updates: [u] };
 }
 
-/** Bisecting cut offsets (spacing × 1..n): the middle first, then each half's. */
-function bisectingOffsets(n: number, spacing: number): number[] {
-  const at: number[] = [];
-  const queue: [number, number][] = [[1, n]];
-  for (let q = 0; q < queue.length; q++) {
-    const [lo, hi] = queue[q];
-    if (lo > hi) continue;
-    const mid = lo + Math.floor((hi - lo) / 2);
-    at.push(mid * spacing);
-    queue.push([lo, mid - 1], [mid + 1, hi]);
-  }
-  return at;
-}
-
-/**
- * R3-A (D-098, X7): `blocks` server blocks of `spacing` × (n + 1) chars `ch` each (typed at the
- * front, so none merge), and one frame of client 4 whose n one-char items per block cut it in
- * bisecting order, block after block. The review's shape is (10, 15_000, 280, "é"): about 84 MB.
- */
-export function multiBlockBisect(blocks: number, n: number, spacing: number, ch: string): Built {
-  const base = serverDoc("");
-  const len = spacing * (n + 1);
-  const block = ch.repeat(len);
-  for (let k = 0; k < blocks; k++) base.getText(TEXT_KEY).insert(0, block);
-  const at = bisectingOffsets(n, spacing);
-  const u = v1([{ client: 4, clock: 0, n: blocks * n, write: (b) => {
-    for (let k = 0; k < blocks; k++) for (const p of at) strItem(b, [S, k * len + p - 1], [S, k * len + p], "a");
-  } }]);
-  return { base, prelude: [], updates: [u] };
-}
-
-/**
- * R3-A (D-098, X8): one fresh server block; one frame of `n` items of client 4 cutting its upper
- * part last-to-first (as descendingOriginSplits) and `r` one-char delete ranges in its lower part,
- * each inserting before every piece the items made.
- */
-export function ownSplitsThenRanges(n: number, r: number): Built {
-  const lo = 2 * r;
-  const u = v1(
-    [{ client: 4, clock: 0, n, write: (b) => {
-      for (let i = 0; i < n; i++) {
-        const at = lo + 2 * (n - i);
-        strItem(b, [S, at], [S, at + 1], "a");
-      }
-    } }],
-    [{ client: S, ranges: Array.from({ length: r }, (_, j) => [2 * j + 1, 1] as [number, number]) }],
-  );
-  return { base: serverDoc("a".repeat(lo + 2 * n + 2)), prelude: [], updates: [u] };
-}
-
-/**
- * R3-A (D-098, X0; review_merge_run_cost): k one-char items of client 9, item 0 after (S, 4),
- * item j after (9, j − 1), all with right origin (S, 5): one run yrs squashes with quadratic copying.
- */
-export function chainedRun(k: number): Built {
-  const u = v1([{ client: 9, clock: 0, n: k, write: (b) => {
-    for (let j = 0; j < k; j++) strItem(b, j === 0 ? [S, 4] : [9, j - 1], [S, 5], "x");
-  } }]);
-  return { base: serverDoc("Hello world"), prelude: [], updates: [u] };
-}
-
-/**
- * R3-A (D-098, X4; review_surrogate_cuts_cost): one server block of `chars` emoji and a delete set
- * of `ranges` ranges (4j + 1, 2): both ends of each fall inside a surrogate pair.
- */
-export function surrogateCuts(chars: number, ranges: number): Built {
-  const list: [number, number][] = [];
-  for (let j = 0; j < ranges; j++) list.push([4 * j + 1, 2]);
-  return { base: serverDoc("\u{1F600}".repeat(chars)), prelude: [], updates: [v1([], [{ client: S, ranges: list }])] };
-}
-
 function fragmentedBase(chars: number, edits: number, seed: number): Y.Doc {
   const r = rng(seed);
   const base = serverDoc(prose(r, chars));
   fragment(base, edits, [21, 22, 23], r);
   return base;
-}
-
-export function paste(chars: number): Built {
-  const r = rng(1);
-  const base = serverDoc(prose(r, 200_000));
-  const tab = tabOf(base);
-  const big = prose(r, chars);
-  const updates = captured(tab, () => tab.getText(TEXT_KEY).insert(100_000, big));
-  return { base, prelude: [], updates };
-}
-
-export function offlineSession(edits: number): Built {
-  const r = rng(2);
-  const base = fragmentedBase(300_000, 2_000, 3);
-  const tab = tabOf(base);
-  const spots = Array.from({ length: Math.max(10, Math.floor(edits / 20)) }, () => r() * 290_000);
-  typeOffline(tab, edits, r, spots);
-  // Others edit near the same places meanwhile.
-  const others = tabOf(base, 31);
-  typeOffline(others, Math.floor(edits / 2), r, spots.map((s) => s + 20));
-  Y.applyUpdate(base, Y.encodeStateAsUpdate(others, sv(base)));
-  return { base, prelude: [], updates: [Y.encodeStateAsUpdate(tab, sv(base))] };
-}
-
-export function largeUndo(edits: number): Built {
-  const base = fragmentedBase(200_000, edits, 4);
-  const tab = tabOf(base);
-  const text = tab.getText(TEXT_KEY);
-  const um = new Y.UndoManager(text);
-  const del = captured(tab, () => text.delete(0, text.length));
-  Y.applyUpdate(base, del[0]);
-  const undo = captured(tab, () => um.undo());
-  return { base, prelude: [], updates: undo };
 }
 
 export function restore(): Built {
@@ -467,52 +349,6 @@ export function restore(): Built {
   return { base, prelude: [], updates: [Y.encodeStateAsUpdate(doc, sv(base))] };
 }
 
-export function replaceAll(occurrences: number): Built {
-  const r = rng(8);
-  const chunks: string[] = [];
-  const per = Math.floor(1_000_000 / 10_000);
-  for (let i = 0; i < 10_000; i++) chunks.push(prose(r, per - 4) + " foo");
-  const base = serverDoc(chunks.join(""));
-  fragment(base, 10_000, [21, 22, 23], r);
-  const tab = tabOf(base);
-  const text = tab.getText(TEXT_KEY);
-  const s = text.toString();
-  const at: number[] = [];
-  for (let i = s.indexOf("foo"); i >= 0 && at.length < occurrences; i = s.indexOf("foo", i + 3)) at.push(i);
-  const updates = captured(tab, () =>
-    tab.transact(() => {
-      for (let k = at.length - 1; k >= 0; k--) {
-        text.delete(at[k], 3);
-        text.insert(at[k], "barbaz");
-      }
-    }),
-  );
-  return { base, prelude: [], updates };
-}
-
-export function twoTabs(): Built {
-  const r = rng(9);
-  const base = fragmentedBase(300_000, 5_000, 10);
-  const a = tabOf(base);
-  const b = tabOf(base);
-  const spots = Array.from({ length: 100 }, () => r() * 290_000);
-  typeOffline(a, 2_000, rng(11), spots);
-  typeOffline(b, 2_000, rng(11), spots);
-  return { base, prelude: [], updates: [Y.encodeStateAsUpdate(a, sv(base)), Y.encodeStateAsUpdate(b, sv(base))] };
-}
-
-export function sameSpot(): Built {
-  const r = rng(12);
-  const base = fragmentedBase(100_000, 1_000, 13);
-  const tab = tabOf(base);
-  const text = tab.getText(TEXT_KEY);
-  const home = text.toString().indexOf("\n", 50_000) + 1;
-  for (let k = 0; k < 200; k++) {
-    for (let j = 0; j < 5; j++) text.insert(home + j, prose(r, 1));
-  }
-  return { base, prelude: [], updates: [Y.encodeStateAsUpdate(tab, sv(base))] };
-}
-
 /** A doc of `items` separate two-char items of the server client (typed at the front, so none merge). */
 function longArrayDoc(items: number): Y.Doc {
   const doc = serverDoc("");
@@ -526,17 +362,6 @@ export function frontSplits(items: number, ranges: number): Built {
   const list: [number, number][] = [];
   for (let i = 0; i < ranges; i++) list.push([2 * i + 1, 1]);
   return { base: longArrayDoc(items), prelude: [], updates: [v1([], [{ client: SERVER_CLIENT, ranges: list }])] };
-}
-
-/** The k-th (0..2) batch of 40k alternate-character deletes in one 240k-char item. */
-export function ds033Batch(k: number): Built {
-  const base = serverDoc("ab".repeat(120_000));
-  const batch = (j: number) => {
-    const ranges: [number, number][] = [];
-    for (let i = j * 40_000; i < (j + 1) * 40_000; i++) ranges.push([2 * i + 1, 1]);
-    return v1([], [{ client: SERVER_CLIENT, ranges }]);
-  };
-  return { base, prelude: Array.from({ length: k }, (_, j) => batch(j)), updates: [batch(k)] };
 }
 
 /**
@@ -561,7 +386,7 @@ export function mergePairs(n: number): Built {
  * then `tail` live chars that cannot merge. Deleting a pair's live char lets
  * it merge with its ContentDeleted neighbour in cleanup, one splice per pair.
  */
-export function mergeGroupFrames(groups: number, tail: number): Uint8Array[] {
+function mergeGroupFrames(groups: number, tail: number): Uint8Array[] {
   const total = 2 * groups + tail;
   const right = (i: number): Id | null => {
     const k = i < 2 * groups ? Math.floor(i / 2) : groups + (i - 2 * groups);
@@ -599,37 +424,6 @@ export function exactRangeMerges(groups: number, tail: number): Built {
     prelude: mergeGroupFrames(groups, tail),
     updates: [v1([], [{ client: 9, ranges }])],
   };
-}
-
-/** A tab's select-all delete on a document of about `structs` structs. */
-export function selectAllDelete(structs: number): Built {
-  const base = fragmentedTo(structs);
-  const tab = tabOf(base, 77_777);
-  const text = tab.getText(TEXT_KEY);
-  return { base, prelude: [], updates: captured(tab, () => text.delete(0, text.length)) };
-}
-
-/** A replace-all of `occurrences` on a 1 MB doc fragmented by `edits` edits. */
-export function replaceAllOn(edits: number, occurrences: number): Built {
-  const r = rng(8);
-  const parts: string[] = [];
-  for (let i = 0; i < 10_000; i++) parts.push(prose(r, 96) + " foo");
-  const base = serverDoc(parts.join(""));
-  for (let k = 0; k < edits; k += 10_000) base.transact(() => fragment(base, Math.min(10_000, edits - k), [21, 22, 23], r));
-  const tab = tabOf(base);
-  const text = tab.getText(TEXT_KEY);
-  const str = text.toString();
-  const at: number[] = [];
-  for (let i = str.indexOf("foo"); i >= 0 && at.length < occurrences; i = str.indexOf("foo", i + 3)) at.push(i);
-  const updates = captured(tab, () =>
-    tab.transact(() => {
-      for (let k = at.length - 1; k >= 0; k--) {
-        text.delete(at[k], 3);
-        text.insert(at[k], "barbaz");
-      }
-    }),
-  );
-  return { base, prelude: [], updates };
 }
 
 /**

@@ -337,11 +337,11 @@ async fn delete_project(
     Path(id): Path<String>,
 ) -> Result<Json<Value>, AppError> {
     authorize(&state, &headers, &id, Permission::Owner).await?;
-    let _guard = state.project_locks.lock(&id).await;
-    let i = id.clone();
-    state
-        .db
-        .call(move |c| {
+    let guard = state.project_locks.lock(&id).await;
+    let (db, st, i) = (state.db.clone(), state.storage.clone(), id.clone());
+    // One task that holds the guard: a client that leaves cannot stop it half-way, with the row gone and the files kept.
+    let _guard = blocking(move || {
+        db.call_blocking(|c| {
             let tx = c.transaction()?;
             // D-500: seeding must not bring a deleted template back.
             tx.execute(
@@ -351,16 +351,16 @@ async fn delete_project(
             )?;
             tx.execute("DELETE FROM projects WHERE id = ?1", [&i])?;
             Ok(tx.commit()?)
-        })
-        .await?;
-    let (st, i) = (state.storage.clone(), id.clone());
-    blocking(move || {
+        })?;
+        if let Err(e) = st.delete_pdf(&i) {
+            tracing::warn!("Could not remove the PDF of deleted project {i}: {e}");
+        }
         st.delete_project_dir(&i)?;
         // D-085.4: its recovery files go with it; a failure is logged, never the request's.
         if let Err(e) = st.delete_recovery_dir(&i) {
             tracing::warn!("Could not remove the recovery files of deleted project {i}: {e}");
         }
-        Ok(())
+        Ok(guard)
     })
     .await?;
     // The directory is gone: no open document may save it back (§2.6).

@@ -14,7 +14,7 @@ container won't see it. How the collaboration server protects itself is in
   rollback is that image on the same volume. That only works while the older version can read the newer database: a
   migration it can't read must be named in its pull request, so check that first. The data path stays `/app/apps/server/data`.
 - **For a consistent backup** of `db.sqlite`, run `sqlite3 db.sqlite ".backup ..."` on the live file. Copy `projects/`,
-  `thumbnails/`, `recovery/` and `.env` (its `JWT_SECRET` keeps people signed in) with it; leave out `.write-tmp/`.
+  `thumbnails/`, `pdf/` (the PDFs behind public links), `recovery/` and `.env` (its `JWT_SECRET` keeps people signed in) with it; leave out `.write-tmp/`.
 
 ## Settings to choose for the machine
 

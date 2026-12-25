@@ -269,11 +269,18 @@ async fn mint_link(
 }
 
 /// The signed-in admin of the project who manages its links and collaborators.
-async fn require_admin(state: &AppState, headers: &HeaderMap, project_id: &str) -> Result<Session, AppError> {
+pub(crate) async fn require_admin(state: &AppState, headers: &HeaderMap, project_id: &str) -> Result<Session, AppError> {
     let s = require_auth(state, headers).await?;
     forbid_guest(&s)?;
     require_project_access(state, &s, project_id, Permission::Admin).await?;
     Ok(s)
+}
+
+/// 32 random bytes, for an address nobody can guess.
+pub(crate) fn new_token() -> String {
+    let mut bytes = [0u8; 32];
+    rand::rng().fill_bytes(&mut bytes);
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
 }
 
 async fn create_share(
@@ -290,9 +297,7 @@ async fn create_share(
         .map_err(|m| AppError::json(StatusCode::BAD_REQUEST, format!("Invalid share link: {m}")))?;
 
     let now_iso = iso_from_millis(now_millis());
-    let mut bytes = [0u8; 32];
-    rand::rng().fill_bytes(&mut bytes);
-    let token = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes);
+    let token = new_token();
     let id = nanoid::nanoid!();
     let answer = json!({
         "id": id,

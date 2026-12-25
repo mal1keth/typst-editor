@@ -1,17 +1,10 @@
 //! R5-L (D-117): a frame in flight is charged at 8x its bytes in the memory ledger.
 
-use super::rf02_socket::{fake, Mode};
+use super::rf02_socket::{fake, frame_of, Mode};
 use super::*;
 use crate::ws::ceilings::Relief;
 
 const MIB: u64 = 1024 * 1024;
-
-/// A JSON frame of exactly `len` bytes.
-fn frame_of(len: usize) -> String {
-    let f = format!(r#"{{"type":"x","p":"{}"}}"#, "a".repeat(len - 19));
-    assert_eq!(f.len(), len);
-    f
-}
 
 /// D-117.1: while a 1 MiB frame is in flight the ledger's total includes 8 MiB for it (not
 /// 1 MiB as well: no double count), released when the actor drops the frame.

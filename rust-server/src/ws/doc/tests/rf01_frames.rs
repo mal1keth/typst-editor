@@ -22,25 +22,8 @@ fn parse_min(f: &str) -> Duration {
         .unwrap()
 }
 
-/// Adopts `review_awareness_8mib_parsed_uncharged`: an 8 MiB awareness frame is dropped over 64 KiB
-/// but was parsed and charged nothing; now it is charged (1013 SLOW_DOWN for the sender, nothing
-/// reaches the bystander).
-#[tokio::test(flavor = "multi_thread")]
-async fn review_awareness_8mib_parsed_uncharged() {
-    let f = awareness_frame(MIB8);
-    assert!(matches!(parse(&f), ClientFrame::AwarenessTooBig { .. }));
-    let w = world();
-    let tx = spawn_doc(&w, 1, 60_000, 60_000, "session_capacity_ms=1,session_refill_ms=0");
-    let mut a = attach(&tx, 1, Some("u"), Permission::Write).await;
-    let mut b = attach(&tx, 2, Some("v"), Permission::Write).await;
-    a.next_of("sync").await.unwrap();
-    b.next_of("sync").await.unwrap();
-    send(&tx, &a, f);
-    assert_eq!(a.next_of("sync").await, Err((1013, proto::SLOW_DOWN.to_owned())));
-    assert!(b.quiet(100).await.is_none(), "nothing relayed to the bystander");
-    shutdown(&tx).await;
-}
-
+/// An 8 MiB awareness frame (too big to relay) and an 8 MiB frame of no known type are charged for their size:
+/// the sender is closed 1013 and nothing reaches the other tab.
 #[tokio::test(flavor = "multi_thread")]
 async fn rf01_charges_awareness_and_ignored_frames() {
     for f in [awareness_frame(MIB8), big_numbers(r#"{"type":"x","data":["#, MIB8)] {
@@ -113,9 +96,10 @@ fn rf01_frame_parts_excludes_rebuild() {
 }
 
 #[test]
-fn review_mem_update_8mib() {
-    let f = big_numbers(r#"{"type":"update","data":["#, MIB8);
-    assert!(matches!(parse(&f), ClientFrame::Update { .. }));
+fn frames_of_8mib_are_read_as_their_kind() {
+    assert!(matches!(parse(&awareness_frame(MIB8)), ClientFrame::AwarenessTooBig { .. }));
+    assert!(matches!(parse(&big_numbers(r#"{"type":"update","data":["#, MIB8)), ClientFrame::Update { .. }));
+    assert!(matches!(parse(&big_numbers(r#"{"type":"x","data":["#, MIB8)), ClientFrame::Ignore));
 }
 
 #[test]
@@ -126,10 +110,4 @@ fn review_mem_surrogate_update_8mib() {
     let (s, p) = (parse_min(&f), parse_min(&plain));
     eprintln!("surrogate {s:?} plain {p:?}");
     assert!(s <= p * 4 + Duration::from_millis(50), "surrogate {s:?} vs plain {p:?}");
-}
-
-#[test]
-fn review_mem_ignored_8mib() {
-    let f = big_numbers(r#"{"type":"x","data":["#, MIB8);
-    assert!(matches!(parse(&f), ClientFrame::Ignore));
 }

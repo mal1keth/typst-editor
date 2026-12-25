@@ -23,6 +23,7 @@ pub const MIGRATIONS: &[Migration] = &[
     Migration { version: 1, name: "baseline", up: baseline },
     Migration { version: 2, name: "collaborator_removals", up: collaborator_removals },
     Migration { version: 3, name: "deleted_templates", up: deleted_templates },
+    Migration { version: 4, name: "pdf_links", up: pdf_links },
 ];
 
 const VERSION_DDL: &str = "CREATE TABLE IF NOT EXISTS schema_version (version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at TEXT NOT NULL DEFAULT (datetime('now')))";
@@ -237,6 +238,13 @@ fn deleted_templates(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute_batch("CREATE TABLE IF NOT EXISTS deleted_templates (slug TEXT PRIMARY KEY)")
 }
 
+/// Migration 4 (D-501): the one public PDF link of a project.
+fn pdf_links(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS pdf_links (project_id TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE, token TEXT NOT NULL UNIQUE, updated_at TEXT NOT NULL)",
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -318,7 +326,7 @@ mod tests {
         assert_eq!(
             tables,
             [
-                "collaborator_removals", "collaborators", "deleted_templates", "edit_history", "edit_history_files", "project_files", "projects", "schema_version",
+                "collaborator_removals", "collaborators", "deleted_templates", "edit_history", "edit_history_files", "pdf_links", "project_files", "projects", "schema_version",
                 "share_links", "users"
             ]
         );
@@ -390,7 +398,7 @@ mod tests {
         baseline(&conn).unwrap();
         let before = objects(&conn);
         migrate(&conn).unwrap();
-        let after: Vec<_> = objects(&conn).into_iter().filter(|o| !["schema_version", "collaborator_removals", "deleted_templates"].contains(&o.1.as_str())).collect();
+        let after: Vec<_> = objects(&conn).into_iter().filter(|o| !["schema_version", "collaborator_removals", "deleted_templates", "pdf_links"].contains(&o.1.as_str())).collect();
         assert_eq!(after, before);
         assert_eq!(current_version(&conn).unwrap(), latest());
     }
@@ -422,6 +430,16 @@ mod tests {
         run(&conn, &MIGRATIONS[..3]).unwrap();
         assert_eq!(current_version(&conn).unwrap(), 3);
         assert_eq!(columns(&conn, "deleted_templates"), ["slug"]);
+    }
+
+    #[test]
+    fn migrating_from_version_three_adds_pdf_links() {
+        let conn = Connection::open_in_memory().unwrap();
+        run(&conn, &MIGRATIONS[..3]).unwrap();
+        assert!(columns(&conn, "pdf_links").is_empty());
+        run(&conn, &MIGRATIONS[..4]).unwrap();
+        assert_eq!(current_version(&conn).unwrap(), 4);
+        assert_eq!(columns(&conn, "pdf_links"), ["project_id", "token", "updated_at"]);
     }
 
     #[test]

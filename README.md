@@ -48,6 +48,7 @@ Sign in with GitHub, import a repository as a project, or link a project to a re
 - Saves land in a per-project edit history. Browse the timeline and read a diff of each file.
 - Projects are multi-file, with a file tree: new files and folders, upload (or drag and drop), rename, move, duplicate, download, and pick which file is the main one. Import a whole project from a `.zip`, export one back out.
 - The public gallery ships with 23 templates. Most are invoices, agreements and policies for Indian businesses (a GST tax invoice, an NDA under Indian law, a privacy policy set out around the DPDP Act). The rest are personal: a résumé, slides, a café menu, a birthday invitation. Copy one and start typing.
+- Share just the PDF: a public link that opens the finished document and nothing else. It shows a stored copy until you press **Update PDF**.
 - You don't need an account. Guests can create projects straight away, kept in that browser for 30 days, and signing in (email and password, or GitHub) moves them into your account.
 - A formatting bar above the editor writes the Typst for you: text style, colour and font, bold, italic, underline, headings, lists, math, code, references and comments. <kbd>Mod</kbd>+<kbd>B</kbd>/<kbd>I</kbd>/<kbd>U</kbd> and <kbd>Mod</kbd>+<kbd>Alt</kbd>+<kbd>0</kbd> to <kbd>6</kbd> work too.
 - Typst's functions, labels and file paths complete as you type. <kbd>Mod</kbd>+<kbd>F</kbd> finds and replaces in the open file; the side panel searches all of them and shows the document's outline.
@@ -83,7 +84,7 @@ Then build and start it:
 docker compose up -d --build
 ```
 
-Compose builds [`rust-server/Dockerfile`](rust-server/Dockerfile): the server binary, the web app, the templates and the Typst CLI (0.14.2, for thumbnails), with no Node at run time. It listens on `127.0.0.1:${HOST_PORT}` only, so put a proxy in front. The per-IP rate limits on sign-in, registration and new guests key on `X-Real-IP` from a trusted proxy, so make the proxy overwrite it. With Caddy:
+Compose builds [`rust-server/Dockerfile`](rust-server/Dockerfile): the server binary, the web app, the templates and the Typst CLI (0.14.2, for thumbnails), with no Node at run time. It listens on `127.0.0.1:${HOST_PORT}` only, so put a proxy in front. The per-IP rate limits on sign-in, registration, new guests and PDF links key on `X-Real-IP` from a trusted proxy, so make the proxy overwrite it. With Caddy:
 
 ```
 typst.example.com {
@@ -96,7 +97,7 @@ typst.example.com {
 Once it's up:
 
 - `docker compose ps` shows the health check, which calls `/api/health`.
-- Everything the server keeps lives in the `app-data` volume: the SQLite database, project files and thumbnails. That's the thing to back up.
+- Everything the server keeps lives in the `app-data` volume: the SQLite database, project files, PDFs shared by link and thumbnails. That's the thing to back up.
 - On start the server turns each template folder in [`templates/`](templates/) that it hasn't seen before into a template project. It never overwrites one that already exists, so edits made in the app survive redeploys.
 - The WebSocket server has tuning knobs (`YJS_MEMORY_BUDGET_MB` and friends). The defaults in `docker-compose.yml` are sensible; [`rust-server/docs/ws-limits.md`](rust-server/docs/ws-limits.md) explains each one.
 
@@ -117,7 +118,7 @@ DATA_DIR=apps/server/data TEMPLATES_DIR=templates TYPST_FONT_DIR=apps/web/public
   WEB_DIST=apps/web/dist rust-server/target/debug/typst-editor-server
 ```
 
-And the web app, whose Vite dev server proxies `/api` and `/ws` to it:
+And the web app, whose Vite dev server proxies `/api`, `/pdf` and `/ws` to it:
 
 ```bash
 pnpm --filter @typst-editor/web dev

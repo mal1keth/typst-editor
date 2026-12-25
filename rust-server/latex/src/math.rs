@@ -1,75 +1,18 @@
 //! Formulas: LaTeX math tokens to Typst math, written so that a person would want to edit it.
 //!
-//! A formula is read into pieces, each a bit of Typst with its scripts. `join` puts the pieces
-//! together: it decides on spaces, pairs up brackets and escapes what would mean something else.
+//! A formula is read into pieces, each a bit of Typst with its scripts; `piece.rs` puts them together.
 
 use std::collections::HashSet;
 use std::sync::LazyLock;
 
 use crate::names;
 use crate::symbols::{symbol, Kind};
-use crate::text::{End, Inl, Parser, Style};
+use crate::text::{length_of, End, Inl, Parser, Style};
 use crate::token::{plain, source, Cat, Pos, Tok, Token};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum K {
-    /// A letter or a name.
-    Id,
-    Num,
-    /// Quoted text.
-    Str,
-    /// A function call or a bracketed group.
-    Call,
-    /// `a/b`; `alt` is the same as a call.
-    Frac,
-    Rel,
-    Large,
-    Open,
-    Close,
-    Bar,
-    Punct,
-    /// Follows the piece before it with no space (`!`, `/`).
-    Tight,
-    Space,
-    /// `#...`
-    Hash,
-    /// Nothing, as a base for scripts.
-    Empty,
-    /// Rows of an `aligned`, in `inner`.
-    Rows,
-    Align,
-    Break,
-    HLine,
-    Label,
-    NoNumber,
-    Tag,
-    /// Text between the lines of an `align` (`\intertext`).
-    Between,
-}
+mod piece;
 
-#[derive(Debug, Clone)]
-pub struct Piece {
-    pub s: String,
-    pub k: K,
-    pub sub: Option<String>,
-    pub sup: Option<String>,
-    pub primes: usize,
-    pub alt: String,
-    pub inner: Vec<Piece>,
-    pub pos: Pos,
-}
-
-impl Piece {
-    pub fn new(k: K, s: impl Into<String>) -> Piece {
-        Piece { s: s.into(), k, sub: None, sup: None, primes: 0, alt: String::new(), inner: Vec::new(), pos: Pos::NONE }
-    }
-    fn plain(&self) -> bool {
-        self.sub.is_none() && self.sup.is_none() && self.primes == 0
-    }
-    fn mark(&self) -> bool {
-        matches!(self.k, K::Label | K::NoNumber | K::Tag | K::HLine)
-    }
-}
+use piece::*;
 
 /// One numbered or unnumbered display formula.
 #[derive(Debug, Clone)]
@@ -84,241 +27,6 @@ pub struct Eq {
     pub before: Option<usize>,
     /// What the labels' references resolve to; set by the parser.
     pub target: Option<usize>,
-}
-
-/// Stands for held content number `i` until the writer fills it in.
-pub fn held(i: usize) -> String {
-    format!("\u{e000}{i}\u{e001}")
-}
-
-fn quote(s: &str) -> String {
-    format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
-}
-
-fn is_word(s: &str) -> bool {
-    s.chars().next_back().is_some_and(|c| c.is_alphanumeric())
-}
-
-/// Puts pieces together. `args`: inside a call, where `,` and `;` separate arguments.
-pub fn join(ps: &[Piece], args: bool) -> String {
-    let ps: Vec<&Piece> = ps.iter().filter(|p| !p.mark() && !(p.k == K::Empty && p.plain())).collect();
-    // Brackets that have no partner on this row are escaped, or Typst would look for one.
-    let mut lone = vec![false; ps.len()];
-    let mut depth_at = vec![0usize; ps.len()];
-    let mut open: Vec<usize> = Vec::new();
-    for (i, p) in ps.iter().enumerate() {
-        depth_at[i] = open.len();
-        match p.k {
-            K::Open => open.push(i),
-            K::Close => match open.pop() {
-                Some(_) => depth_at[i] = open.len(),
-                None => lone[i] = true,
-            },
-            K::Align | K::Break => {
-                for j in open.drain(..) {
-                    lone[j] = true;
-                }
-            }
-            _ => {}
-        }
-    }
-    for j in open {
-        lone[j] = true;
-    }
-    let mut depth = 0usize;
-    let mut s = String::new();
-    let mut prev: Option<&Piece> = None;
-    for (i, p) in ps.iter().enumerate() {
-        let next = ps.get(i + 1);
-        let mut text = p.s.clone();
-        match p.k {
-            K::Open | K::Close if lone[i] => text = format!("\\{text}"),
-            K::Open => depth += 1,
-            K::Close => depth = depth.saturating_sub(1),
-            K::Punct if args && depth == 0 && matches!(text.as_str(), "," | ";") => text = format!("\\{text}"),
-            K::Frac
-                if !p.plain()
-                    || next.is_some_and(|n| matches!(n.k, K::Open | K::Tight | K::Call | K::Str | K::Frac))
-                    || prev.is_some_and(|n| n.k == K::Tight) =>
-            {
-                text = p.alt.clone();
-            }
-            K::Rows => text = rows_call(&p.inner),
-            K::Empty => text = "\"\"".into(),
-            _ => {}
-        }
-        for _ in 0..p.primes {
-            text.push('\'');
-        }
-        if let Some(b) = &p.sub {
-            text.push('_');
-            text.push_str(b);
-        }
-        if let Some(b) = &p.sup {
-            text.push('^');
-            text.push_str(b);
-        }
-        if let Some(q) = prev {
-            let last = s.chars().next_back().unwrap_or(' ');
-            let first = text.chars().next().unwrap_or(' ');
-            // Two bars are the sign `||`.
-            let double = q.k == K::Bar && p.k == K::Bar && q.plain() && last == '|' && first == '|';
-            let space = match (q.k, p.k) {
-                _ if double => false,
-                _ if last == ' ' || last == '\n' => false,
-                (K::Align, _) => p.k == K::Align,
-                (_, K::Punct) => q.k == K::Rel,
-                (K::Open, _) => q.primes > 0 || q.sub.is_some(),
-                (_, K::Tight) | (K::Tight, _) if last != '!' => false,
-                (_, K::Close) => false,
-                // `f(x)`: a single letter can't be mistaken for a function call.
-                (_, K::Open) | (_, K::Call) if first == '(' || first == '\\' || p.k == K::Open => {
-                    let tail: String = s.chars().rev().take_while(|c| c.is_alphanumeric() || *c == '.').collect();
-                    let word = tail.chars().count() > 1 && !tail.chars().all(|c| c.is_ascii_digit() || c == '.');
-                    // `x_t(u)` would put `(u)` in the subscript.
-                    let script = (q.sub.is_some() || q.sup.is_some()) && last.is_alphanumeric();
-                    word || script
-                        || matches!(q.k, K::Rel | K::Large | K::Punct | K::Space | K::Bar | K::Str | K::Hash)
-                        || last == '"'
-                }
-                (K::Num, K::Id) if q.plain() => p.s.chars().count() > 1,
-                (K::Bar, _) | (_, K::Bar) => q.k == K::Rel || p.k == K::Rel || q.k == K::Punct || (last == '|' && first == '|'),
-                _ => true,
-            };
-            if space
-                || (is_word(&s) && first.is_alphanumeric() && !(q.k == K::Num && p.k == K::Id))
-                || (last == '|' && !double && matches!(first, '|' | '-' | ']'))
-                || (last == '[' && first == '|')
-            {
-                s.push(' ');
-            }
-        }
-        // Inside a call `name:` would be a named argument.
-        if args && text == ":" && !s.ends_with(' ') {
-            s.push(' ');
-        }
-        s.push_str(&text);
-        prev = Some(p);
-    }
-    s.trim_matches(' ').to_owned()
-}
-
-/// Pieces as one argument of a call.
-fn arg(ps: &[Piece]) -> String {
-    let s = if ps.iter().any(|p| p.k == K::Align) && !ps.iter().any(|p| p.k == K::Break) {
-        join(&ps.iter().filter(|p| p.k != K::Align).cloned().collect::<Vec<_>>(), true)
-    } else {
-        break_rows(ps, true)
-    };
-    if s.is_empty() {
-        "\"\"".into()
-    } else {
-        s
-    }
-}
-
-fn break_rows(ps: &[Piece], args: bool) -> String {
-    ps.split(|p| p.k == K::Break).map(|r| join(r, args)).collect::<Vec<_>>().join(" \\ ")
-}
-
-fn call(f: &str, args: &[&[Piece]]) -> Piece {
-    Piece::new(K::Call, format!("{f}({})", args.iter().map(|a| arg(a)).collect::<Vec<_>>().join(", ")))
-}
-
-/// What may stand after `_` or `^` with no brackets.
-fn script(ps: &[Piece]) -> String {
-    let real: Vec<&Piece> = ps.iter().filter(|p| !p.mark() && !(p.k == K::Empty && p.plain())).collect();
-    if let [p] = real[..] {
-        let simple = match p.k {
-            K::Id | K::Str | K::Num => true,
-            K::Rel => {
-                p.s.chars().count() == 1 && matches!(p.s.as_str(), "+" | "-" | "*")
-                    || p.s.chars().all(|c| c.is_ascii_alphabetic() || c == '.')
-            }
-            K::Large => p.s.chars().all(|c| c.is_ascii_alphabetic() || c == '.'),
-            _ => false,
-        };
-        if simple && p.plain() && !p.s.contains([' ', '(']) {
-            return p.s.clone();
-        }
-    }
-    let owned: Vec<Piece> = real.into_iter().cloned().collect();
-    let s = break_rows(&owned.into_iter().filter(|p| p.k != K::Align).collect::<Vec<_>>(), false);
-    format!("({})", if s.is_empty() { "\"\"".to_owned() } else { s })
-}
-
-/// Rows split at `\\`, cells split at `&`.
-fn grid(ps: Vec<Piece>) -> Vec<Vec<Vec<Piece>>> {
-    let mut rows = vec![vec![Vec::new()]];
-    for p in ps {
-        match p.k {
-            K::Break => rows.push(vec![Vec::new()]),
-            K::Align => rows.last_mut().expect("never empty").push(Vec::new()),
-            _ => rows.last_mut().expect("never empty").last_mut().expect("never empty").push(p),
-        }
-    }
-    let blank = |r: &Vec<Vec<Piece>>| r.iter().all(|c| c.iter().all(|p| p.mark() || p.k == K::Empty && p.plain()));
-    if rows.len() > 1 && rows.last().is_some_and(blank) {
-        let tail = rows.pop().expect("checked");
-        // A rule after the last row stays.
-        if tail.iter().flatten().any(|p| p.k == K::HLine) {
-            rows.last_mut().expect("checked").last_mut().expect("never empty").push(Piece::new(K::HLine, ""));
-        }
-    }
-    rows
-}
-
-/// `aligned` inside another formula: a matrix without brackets, one cell a row, `&` kept.
-fn rows_call(inner: &[Piece]) -> String {
-    // Counted first: `join` twice at each level would double the work with every `aligned` in another.
-    let shown = |r: &&[Piece]| r.iter().any(|p| !p.mark() && (p.k != K::Empty || !p.plain()));
-    let rows = || inner.split(|p| p.k == K::Break).filter(shown);
-    if rows().count() == 1 {
-        return join(&inner.iter().filter(|p| !matches!(p.k, K::Align | K::Break)).cloned().collect::<Vec<_>>(), false);
-    }
-    format!("mat(delim: #none, {})", rows().map(|r| join(r, true)).collect::<Vec<_>>().join("; "))
-}
-
-fn cases(rows: Vec<Vec<Vec<Piece>>>, options: &str) -> Piece {
-    let rows: Vec<String> = rows
-        .into_iter()
-        .map(|r| {
-            let cells: Vec<String> = r.iter().map(|c| join(c, true)).collect();
-            let s = cells.join(" &");
-            if s.trim_matches([' ', '&']).is_empty() {
-                "\"\"".into()
-            } else {
-                s
-            }
-        })
-        .collect();
-    Piece::new(K::Call, format!("cases({options}{})", rows.join(", ")))
-}
-
-fn mat(rows: Vec<Vec<Vec<Piece>>>, options: &str) -> Piece {
-    let rows: Vec<String> = rows.iter().map(|r| r.iter().map(|c| arg(c)).collect::<Vec<_>>().join(", ")).collect();
-    Piece::new(K::Call, format!("mat({options}{})", rows.join("; ")))
-}
-
-fn delim_call(l: &str, r: &str, inner: &[Piece]) -> Piece {
-    let opens = |s: &str| matches!(s, "(" | "[" | "{" | "⟨" | "⌊" | "⌈" | "⟦" | "⌜" | "⦅" | "⟪");
-    let closes = |s: &str| matches!(s, ")" | "]" | "}" | "⟩" | "⌋" | "⌉" | "⟧" | "⌝" | "⦆" | "⟫");
-    match (l, r) {
-        ("|", "|") => call("abs", &[inner]),
-        ("‖", "‖") => call("norm", &[inner]),
-        ("⌊", "⌋") => call("floor", &[inner]),
-        ("⌈", "⌉") => call("ceil", &[inner]),
-        ("", "") => Piece::new(K::Call, format!("lr({})", arg(inner))),
-        _ if opens(l) && closes(r) => Piece::new(K::Call, format!("{l}{}{r}", join(inner, false))),
-        _ => {
-            let esc = |s: &str| if opens(s) || closes(s) { format!("\\{s}") } else { s.to_owned() };
-            let sep = if inner.first().is_some_and(|p| p.k == K::Bar) { " " } else { "" };
-            Piece::new(
-                K::Call,
-                format!("lr({}{sep}{}{})", esc(l), arg(inner), if r.is_empty() { String::new() } else { format!(" {}", esc(r)) }),
-            )
-        }
-    }
 }
 
 const BUILT_IN: &[&str] = &[
@@ -507,6 +215,9 @@ impl Parser<'_> {
         // Font and style switches: from where in `out`, and what they do.
         let mut from: Vec<(usize, &str)> = Vec::new();
         while let Some(t) = self.x.next() {
+            if until == End::Dollar && self.close_cell(&t) {
+                continue;
+            }
             let end = match &t.tok {
                 Tok::Ch(_, Cat::Close) => until == End::Brace,
                 Tok::Ch(_, Cat::Math) => {
@@ -720,7 +431,7 @@ impl Parser<'_> {
                 self.x.r.push(t);
                 (String::new(), K::Empty)
             }
-            Tok::Ch(_, Cat::Close) | Tok::Stop | Tok::Begin(_) | Tok::End(_) => {
+            Tok::Ch(_, Cat::Close | Cat::Math | Cat::Align) | Tok::Stop | Tok::Begin(_) | Tok::End(_) => {
                 self.x.r.push(t);
                 (String::new(), K::Empty)
             }
@@ -731,7 +442,11 @@ impl Parser<'_> {
                 Some((s, _)) => (s.into(), K::Rel),
                 None => (String::new(), K::Empty),
             },
-            Tok::Ch(c, _) => (c.to_string(), K::Id),
+            Tok::Ch(c, _) => {
+                let mut v = Vec::new();
+                self.math_char(*c, &mut v);
+                v.pop().map_or((String::new(), K::Empty), |p| (p.s, p.k))
+            }
         }
     }
 
@@ -952,7 +667,7 @@ impl Parser<'_> {
         if letters.as_deref() == Some(name) && BUILT_IN.contains(&name) && WITH_LIMITS.contains(&name) == o.limits {
             return Some(Piece::new(K::Large, name));
         }
-        let body = letters.map_or_else(|| format!("${}$", join(&ps, false)), |w| quote(&w));
+        let body = letters.map_or_else(|| format!("${}$", join(&ps, true)), |w| quote(&w));
         if !taken(name) && !(self.x.is_macro(name)) {
             let def = format!("math.op({body}{})", if o.limits { ", limits: true" } else { "" });
             self.operators.insert(name.to_owned(), def);
@@ -1004,7 +719,13 @@ impl Parser<'_> {
         }
         let p = match n {
             "\\" | "newline" | "cr" | "tabularnewline" => {
-                self.read("so");
+                self.x.star();
+                // `[A, B]` after it can be a commutator.
+                if let Some(o) = self.x.opt().filter(|o| length_of(o).is_none() && !o.iter().any(|t| t.is_cs("jot"))) {
+                    self.x.r.push(Token::other(']'));
+                    self.x.r.push_all(&o);
+                    self.x.r.push(Token::other('['));
+                }
                 Piece::new(K::Break, "\\")
             }
             "frac" => {
@@ -1069,7 +790,7 @@ impl Parser<'_> {
                     (_, Some(w)) => Piece::new(K::Large, op_call(&quote(&w), limits)),
                     ([p], _) if n == "mathop" && p.k == K::Large => p.clone(),
                     _ if n == "mathop" => Piece::new(K::Large, format!("limits({})", arg(&a))),
-                    _ => Piece::new(K::Large, op_call(&format!("${}$", join(&a, false)), limits)),
+                    _ => Piece::new(K::Large, op_call(&format!("${}$", join(&a, true)), limits)),
                 }
             }
             "overset" | "underset" => {
@@ -1090,7 +811,9 @@ impl Parser<'_> {
                 p
             }
             "limits" | "nolimits" => {
-                if let Some(p) = out.last_mut().filter(|p| !p.s.is_empty()) {
+                if let Some(p) =
+                    out.last_mut().filter(|p| !p.s.is_empty() && !matches!(p.k, K::Open | K::Close | K::Align | K::Break))
+                {
                     let above = p.k == K::Large && !p.s.starts_with("integral");
                     if n == "limits" && !above && !p.s.starts_with("limits(") {
                         p.s = format!("limits({})", p.s);
@@ -1102,9 +825,17 @@ impl Parser<'_> {
             }
             "not" => {
                 let mut v = Vec::new();
-                self.x.skip_spaces();
-                if let Some(t) = self.x.next() {
+                // `\not\!\perp`: the space only moves the stroke.
+                while let Some(t) = self.x.next() {
+                    if matches!(t.tok, Tok::Stop | Tok::End(_)) || matches!(t.cat(), Some(Cat::Close | Cat::Math | Cat::Align)) {
+                        self.x.r.push(t);
+                        break;
+                    }
                     self.math_step(&t, &mut v);
+                    v.retain(|p| p.k != K::Space);
+                    if !v.is_empty() {
+                        break;
+                    }
                 }
                 let Some(p) = v.first() else { return };
                 let s = match names::get("negated", &p.s) {
@@ -1113,7 +844,7 @@ impl Parser<'_> {
                     Some(s) => s.into(),
                     None => format!("cancel({})", arg(&v)),
                 };
-                Piece::new(if v.len() == 1 { p.k } else { K::Call }, s)
+                Piece::new(if v.len() == 1 && !matches!(p.k, K::Open | K::Close) { p.k } else { K::Call }, s)
             }
             "mathrel" | "mathbin" => {
                 let a = self.math_arg();
@@ -1177,6 +908,12 @@ impl Parser<'_> {
             }
             "intertext" | "shortintertext" => {
                 let a = self.x.arg();
+                if let Some(i) = out.last().filter(|p| p.k == K::Between).and_then(|p| p.s.parse::<usize>().ok()) {
+                    let more = self.as_text(|p| p.inlines_from(&a));
+                    self.held[i].push(Inl::Space(false));
+                    self.held[i].extend(more);
+                    return;
+                }
                 Piece::new(K::Between, self.hold_text(&a))
             }
             "hline" | "hdashline" | "toprule" | "midrule" | "bottomrule" => Piece::new(K::HLine, ""),
@@ -1281,6 +1018,7 @@ impl Parser<'_> {
                 let spec = self.columns(&spec);
                 let inner = self.math_list(End::Env);
                 let g = grid(inner.clone());
+                let wide = g.iter().map(Vec::len).max().unwrap_or(0);
                 let mut o = String::from("delim: #none, ");
                 let h: Vec<String> = g
                     .iter()
@@ -1288,8 +1026,7 @@ impl Parser<'_> {
                     .filter(|(i, r)| *i > 0 && r.iter().flatten().any(|p| p.k == K::HLine))
                     .map(|(i, _)| i.to_string())
                     .collect();
-                let v: Vec<String> =
-                    spec.lines.iter().filter(|&&l| l > 0 && l < spec.align.len()).map(usize::to_string).collect();
+                let v: Vec<String> = spec.lines.iter().filter(|&&l| l > 0 && l < wide).map(usize::to_string).collect();
                 let list = |v: &[String]| if v.len() == 1 { v[0].clone() } else { format!("({})", v.join(", ")) };
                 match (h.is_empty(), v.is_empty()) {
                     (true, true) => {}
@@ -1333,7 +1070,12 @@ impl Parser<'_> {
                     return;
                 }
                 let mut p = Piece::new(K::Rows, "");
-                p.inner = inner;
+                // `\intertext` gets a row of its own.
+                for i in inner {
+                    let between = i.k == K::Between;
+                    p.inner.push(if between { Piece::new(K::Hash, held(i.s.parse().unwrap_or(0))) } else { i });
+                    p.inner.extend(between.then(|| Piece::new(K::Break, "\\")));
+                }
                 out.push(p);
                 out.extend(marks);
                 return;
@@ -1355,85 +1097,4 @@ impl Parser<'_> {
         };
         out.push(p);
     }
-}
-
-fn op_call(body: &str, limits: bool) -> String {
-    let body = if body.starts_with('$') { body.trim_matches('$').to_owned() } else { body.to_owned() };
-    if limits {
-        format!("op({body}, limits: #true)")
-    } else {
-        format!("op({body})")
-    }
-}
-
-/// A finished formula made safe inside a call: `,` and `;` outside its brackets are signs, not separators.
-fn for_call(m: &str) -> String {
-    let mut out = String::with_capacity(m.len());
-    let mut depth = 0usize;
-    let mut quoted = false;
-    let mut chars = m.chars();
-    while let Some(c) = chars.next() {
-        match c {
-            '\\' => {
-                out.push(c);
-                out.extend(chars.next());
-                continue;
-            }
-            '"' => quoted = !quoted,
-            '(' | '[' | '{' if !quoted => depth += 1,
-            ')' | ']' | '}' if !quoted => depth = depth.saturating_sub(1),
-            ',' | ';' if !quoted && depth == 0 => out.push('\\'),
-            _ => {}
-        }
-        out.push(c);
-    }
-    out
-}
-
-/// The letters of a name such as `Tr` or `arg max`; None when it is more than letters.
-fn word(ps: &[Piece]) -> Option<String> {
-    let simple = |p: &Piece| {
-        p.plain() && (matches!(p.k, K::Num | K::Str | K::Space) || p.k == K::Id && p.s.chars().count() == 1) || p.s == "-"
-    };
-    let s: String = ps.iter().map(|p| if p.k == K::Space { " " } else { p.s.trim_matches('"') }).collect();
-    (ps.iter().all(simple) && ps.iter().any(|p| matches!(p.k, K::Id | K::Str))).then(|| s.trim().to_owned())
-}
-
-/// `\left( ... \right)`, or the call Typst has for it.
-fn bracketed(l: &str, r: &str, inner: &[Piece]) -> Piece {
-    if l == "{" && r.is_empty() {
-        // `\left\{ \begin{array}...\right.` is `cases`.
-        let real: Vec<&Piece> = inner.iter().filter(|p| !p.mark() && p.k != K::Empty && p.k != K::Space).collect();
-        if let [p] = real[..] {
-            if !p.inner.is_empty() && p.plain() {
-                return cases(grid(p.inner.clone()), "");
-            }
-        }
-    }
-    // A bare matrix inside brackets takes them as its own.
-    let delim = match (l, r) {
-        ("(", ")") => Some(""),
-        ("[", "]") => Some("delim: \"[\", "),
-        ("{", "}") => Some("delim: \"{\", "),
-        ("|", "|") => Some("delim: \"|\", "),
-        ("‖", "‖") => Some("delim: \"||\", "),
-        _ => None,
-    };
-    if let (Some(d), [p]) = (delim, inner) {
-        if let Some(rest) = p.s.strip_prefix("mat(delim: #none, ").filter(|_| p.plain() && p.k == K::Call) {
-            return Piece::new(K::Call, format!("mat({d}{rest}"));
-        }
-    }
-    delim_call(l, r, inner)
-}
-
-fn frac(a: &[Piece], b: &[Piece]) -> Piece {
-    let simple = |ps: &[Piece]| matches!(ps, [p] if p.plain() && matches!(p.k, K::Id | K::Num) && !p.s.starts_with('\\') && !p.s.contains(['(', ' ']));
-    let mut p = call("frac", &[a, b]);
-    if simple(a) && simple(b) {
-        p.alt = std::mem::take(&mut p.s);
-        p.s = format!("{}/{}", a[0].s, b[0].s);
-        p.k = K::Frac;
-    }
-    p
 }

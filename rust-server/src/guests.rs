@@ -214,8 +214,7 @@ mod tests {
     #[tokio::test]
     async fn guest_creation_and_limit() {
         let dir = tempfile::tempdir().unwrap();
-        let data = dir.path().to_string_lossy().into_owned();
-        let st = crate::state::AppState::new(Config::from_lookup(move |k| (k == "DATA_DIR").then(|| data.clone())).unwrap()).unwrap();
+        let st = crate::state::tests::test_state(dir.path());
         let id = create_guest_user(&st.db).await.unwrap();
         assert_eq!(id.len(), 21);
         assert!(!guest_at_project_limit(&st.db, &id).await.unwrap());
@@ -242,8 +241,7 @@ mod tests {
     #[tokio::test]
     async fn project_owner_lookup() {
         let dir = tempfile::tempdir().unwrap();
-        let data = dir.path().to_string_lossy().into_owned();
-        let st = crate::state::AppState::new(Config::from_lookup(move |k| (k == "DATA_DIR").then(|| data.clone())).unwrap()).unwrap();
+        let st = crate::state::tests::test_state(dir.path());
         st.db
             .call(|c| {
                 c.execute("INSERT INTO users (id, auth_provider, auth_provider_id, display_name) VALUES ('g', 'guest', 'g', 'G')", [])?;

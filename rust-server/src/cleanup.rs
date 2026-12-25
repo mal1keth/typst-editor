@@ -117,16 +117,11 @@ pub fn start_cleanup_job(state: AppState) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::Config;
+    use crate::state::tests::test_state as state;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
 
     const NOW: i64 = 1_800_000_000_000;
-
-    fn state(dir: &std::path::Path) -> AppState {
-        let data = dir.to_string_lossy().into_owned();
-        AppState::new(Config::from_lookup(move |k| (k == "DATA_DIR").then(|| data.clone())).unwrap()).unwrap()
-    }
 
     async fn add_guest(st: &AppState, id: &'static str, last_seen_ms_ago: i64) {
         let seen = iso_from_millis(NOW - last_seen_ms_ago);
