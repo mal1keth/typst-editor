@@ -75,6 +75,13 @@ fn text_and_escapes() {
 fn text_stays_text() {
     check(&[
         ("\\textbf{/usr/bin} x <- y, x < y", "*\\/usr/bin* x \\<- y, x < y"),
+        ("x <\\emph{(a)} /\\textsf{/ b}\u{2028}c", "x \\<_(a)_ \\/\\/ b c"),
+        ("\\emph{a\\\\\\nocite{k}} b\\footnote{a\\\\\\nocite{k}}", "_a_ b#footnote[a]"),
+        (
+            "\\section{A}\\label{s}\\emph{\\cref{s}\\,\\nocite{k}} \\textsf{\\cref{s}}abc \\cref{s}\\ldots x\\textsf{\\foo.}b",
+            "= A <s>\n\n_@s _ #ref(<s>)abc #ref(<s>);...x#unconverted(\"\\\\foo\");.b",
+        ),
+        ("a \\number-5 \\number\\year", "a -5#unconverted(\"\\\\number\")"),
         ("1. a\n12. b 3. c", "1\\. a\n12\\. b 3. c"),
         ("\\section{A}\\label{s}\\cref{s}\\nocite{y}abc \\cref{s}·b", "= A <s>\n\n#ref(<s>)abc #ref(<s>)·b"),
         // The label is written once, whatever the style around it turns into.

@@ -214,9 +214,7 @@ pub fn project(project: &Project, doc: Document, limits: Limits, start: Instant)
         body.push_str("\n\n");
         body.push_str(&w.block(&Blk::Bibliography, at));
     }
-    let words = [&front, &body].into_iter().flat_map(|s| s.split(|c: char| !(c.is_alphanumeric() || c == '-')));
-    // `rank-1` is `rank` less one.
-    let used: HashSet<&str> = words.flat_map(|w| [w, w.split('-').next().unwrap_or(w)]).collect();
+    let used: HashSet<&str> = words(&front).chain(words(&body)).collect();
     let operators = doc.operators.iter().filter(|(n, _)| used.contains(&n[..]));
     let mut head: String = operators.map(|(name, def)| format!("#let {name} = {}\n", w.fill(def))).collect();
     if body.len() > limits.output_bytes {
@@ -271,7 +269,7 @@ fn template(doc: &Document, done: &Pass, main: &str) -> String {
         uses.insert("no-within-numbers");
     } else {
         uses.extend(["within", "within-numbers", "headings"]);
-        if resets.len() > usize::from(equations) {
+        if uses.contains("refs") && resets.len() > usize::from(equations) {
             uses.insert("refs-within");
         }
     }
@@ -287,11 +285,9 @@ fn template(doc: &Document, done: &Pass, main: &str) -> String {
     build(&uses, main, &fill)
 }
 
-pub(crate) fn uses_name(s: &str, n: &str) -> bool {
-    s.match_indices(n).any(|(i, _)| {
-        !s[..i].ends_with(|c: char| c.is_alphanumeric() || c == '-')
-            && !s[i + n.len()..].starts_with(|c: char| c.is_alphanumeric())
-    })
+/// The words in Typst source that can be names; `rank-1` is itself and also `rank` less one.
+pub(crate) fn words(s: &str) -> impl Iterator<Item = &str> {
+    s.split(|c: char| !(c.is_alphanumeric() || c == '-')).flat_map(|w| [w, w.split('-').next().unwrap_or(w)])
 }
 
 fn report_text(notes: &[Note]) -> String {

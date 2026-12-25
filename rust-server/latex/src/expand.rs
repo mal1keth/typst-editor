@@ -587,6 +587,11 @@ impl<'a> Expander<'a> {
     }
 
     pub fn number(&mut self) -> i64 {
+        self.known_number().unwrap_or(0)
+    }
+
+    /// The next number; None when it is a register, whose value isn't known.
+    fn known_number(&mut self) -> Option<i64> {
         let mut s = String::new();
         let mut base = 10;
         self.skip_spaces();
@@ -596,11 +601,12 @@ impl<'a> Expander<'a> {
                 Tok::Ch('"', _) if s.is_empty() && base == 10 => base = 16,
                 Tok::Ch('\'', _) if s.is_empty() && base == 10 => base = 8,
                 Tok::Ch('`', _) if s.is_empty() && base == 10 => {
-                    return match self.raw().map(|t| t.tok) {
-                        Some(Tok::Ch(c, _)) => i64::from(u32::from(c)),
-                        Some(Tok::Cs(n)) => n.chars().next().map_or(0, |c| i64::from(u32::from(c))),
-                        _ => 0,
-                    }
+                    let c = match self.raw()?.tok {
+                        Tok::Ch(c, _) => c,
+                        Tok::Cs(n) => n.chars().next()?,
+                        _ => return None,
+                    };
+                    return Some(i64::from(u32::from(c)));
                 }
                 Tok::Ch(c, _) if base == 16 && c.is_ascii_hexdigit() => s.push(c),
                 Tok::Ch(c, Cat::Other) if c.is_ascii_digit() || (c == '-' && s.is_empty()) => s.push(c),
@@ -609,7 +615,7 @@ impl<'a> Expander<'a> {
                     if matches!(&**n, "value" | "c") {
                         self.arg();
                     }
-                    return 0;
+                    return None;
                 }
                 Tok::Cs(ref n) if &**n == "relax" => break,
                 _ => {
@@ -618,7 +624,7 @@ impl<'a> Expander<'a> {
                 }
             }
         }
-        i64::from_str_radix(&s, base).unwrap_or(0)
+        Some(i64::from_str_radix(&s, base).unwrap_or(0))
     }
 
     fn meaning_of(&self, t: &Token) -> Option<Meaning> {
@@ -1060,8 +1066,8 @@ impl<'a> Expander<'a> {
             }
             "endcsname" if !self.in_csname => {}
             "number" | "romannumeral" => {
-                let n = usize::try_from(self.number()).unwrap_or(0);
-                let text = if name == "number" { n.to_string() } else { number_text("i", n) };
+                let Some(n) = self.known_number() else { return false };
+                let text = if name == "number" { n.to_string() } else { number_text("i", usize::try_from(n).unwrap_or(0)) };
                 self.r.push_all(&text.chars().map(Token::other).collect::<Vec<_>>());
             }
             "detokenize" => {

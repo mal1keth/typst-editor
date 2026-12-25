@@ -138,7 +138,7 @@ tikzstyle catcode mathcode lccode uccode sfcode advance multiply divide setbox c
 
 # Commands with words for the reader that have no place in the output, which the report says.
 : left-out
-pacs PACS headnote titlenote preprint reportnumber received accepted revised subclass MSC JEL deleted additionalauthors
+editor editors sbox AtBeginDocument AtEndDocument pacs PACS headnote titlenote preprint reportnumber received accepted revised subclass MSC JEL deleted additionalauthors
 missingfigure homepage urladdr
 
 # Commands the converter handles by name.

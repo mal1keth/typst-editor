@@ -450,8 +450,8 @@ impl Parser<'_> {
                 }
                 self.x.opt();
                 let a = self.x.arg();
-                let first = !f.blocks.iter().any(|b| matches!(b, Blk::Caption { .. }));
-                let t = match self.captions.last().map(|c| c.1) {
+                let first = !std::mem::replace(&mut f.captioned, true);
+                let t = match self.captions.last().copied() {
                     Some(t) if self.targets[t].labels.is_empty() || first => t,
                     t => self.new_target(t.map_or(TargetKind::Float(FloatKind::Figure), |t| self.targets[t].kind.clone())),
                 };
@@ -699,7 +699,7 @@ impl Parser<'_> {
             _ => {}
         }
         if n.starts_with("todo") || names::is("left-out", n) {
-            self.read("om");
+            self.read(names::skipped(n).unwrap_or("om"));
             self.x.report.add("dropped", format!("`\\{n}` and its text were left out"), pos);
             return;
         }

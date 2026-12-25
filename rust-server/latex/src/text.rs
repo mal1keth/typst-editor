@@ -71,7 +71,7 @@ pub struct Parser<'a> {
     math_escape: bool,
     /// Citation keys used.
     cited: HashSet<String>,
-    captions: Vec<(Vec<Inl>, usize)>,
+    captions: Vec<usize>,
     in_float: bool,
     sub_equation: Option<usize>,
     algo: Option<Algo>,
@@ -103,6 +103,8 @@ pub struct Flow {
     groups: Vec<Vec<Style>>,
     /// Set by `\centering`, for the rest of the group.
     centered: bool,
+    captioned: bool,
+    stepped: bool,
 }
 
 impl Flow {

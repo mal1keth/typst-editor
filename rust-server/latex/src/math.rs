@@ -1,7 +1,7 @@
 //! Formulas. Reading them comes with a later part; until then they stay marked, as LaTeX.
 
 use crate::text::{End, Inl, Parser};
-use crate::token::{source, Pos, Token};
+use crate::token::{source, Cat, Pos, Token};
 
 /// One numbered or unnumbered display formula.
 #[derive(Debug, Clone)]
@@ -39,7 +39,9 @@ impl Parser<'_> {
     pub fn display_math(&mut self, env: &str) -> Vec<Eq> {
         let i = self.too_deep(if env == "$$" || env == "[" { End::Dollar } else { End::Env });
         if env == "$$" {
-            self.x.raw();
+            if let Some(t) = self.x.raw().filter(|t| t.cat() != Some(Cat::Math)) {
+                self.x.r.push(t);
+            }
         }
         let rows = i.map(|i| self.hold(i)).into_iter().collect();
         vec![Eq { rows, labels: Vec::new(), numbered: false, tag: None, before: None, target: None }]

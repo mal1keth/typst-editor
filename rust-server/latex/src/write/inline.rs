@@ -20,8 +20,7 @@ fn escape(s: &str, before: &str, next: Option<char>, at: At) -> String {
         let after = c.get(i + 1).copied().or(if i + 1 == c.len() { next } else { None });
         match x {
             '\\' | '*' | '_' | '#' | '$' | '[' | ']' | '`' | '@' | '<' | '>' | '~' => {
-                let label = |c: char| !c.is_ascii() || c.is_alphanumeric() || matches!(c, '-' | '_' | '.' | ':');
-                if x == '>' || x == '<' && !after.is_none_or(label) {
+                if x == '>' || x == '<' && after.is_some_and(char::is_whitespace) {
                     out.push(x);
                 } else {
                     out.push('\\');
@@ -94,18 +93,16 @@ fn escape(s: &str, before: &str, next: Option<char>, at: At) -> String {
     out
 }
 
-/// The first character `v` will write, as far as it matters to what stands before it.
-fn first_char(v: &[Inl]) -> Option<char> {
-    let (i, rest) = v.split_first()?;
+/// The first character `i` will write, as far as it matters to what stands before it; None when
+/// it may write nothing.
+fn starts(i: &Inl) -> Option<char> {
     match i {
-        // These may write nothing.
-        Inl::Anchor(_) | Inl::Cite { form: "hidden", .. } => first_char(rest),
-        Inl::Text(s) if s.is_empty() => first_char(rest),
+        Inl::Anchor(_) | Inl::Cite { form: "hidden", .. } => None,
         Inl::Text(s) | Inl::Code(s) => s.chars().next(),
         Inl::Space(_) | Inl::Display(_) | Inl::Break | Inl::Gap(_) | Inl::Fill => Some(' '),
         Inl::Nbsp => Some('~'),
         Inl::Styled(Style::Strong, _) => Some('*'),
-        Inl::Styled(_, v) => first_char(v).or_else(|| first_char(rest)),
+        Inl::Styled(_, v) => v.iter().find_map(starts),
         Inl::Math(_) => Some('$'),
         Inl::Cite { notes, .. } if !notes[0].is_empty() => Some('['),
         Inl::Ref { .. } | Inl::Cite { .. } => Some('@'),
@@ -114,13 +111,12 @@ fn first_char(v: &[Inl]) -> Option<char> {
 }
 
 /// `@name` reads on into letters, digits, `-`, `_`, and into `.` and `:` when more follows.
-fn bare_ok(name: &str, next: Option<char>) -> bool {
-    let ends = |c: char| match c {
+fn ends_name(c: char) -> bool {
+    match c {
         '-' | '_' => false,
         c if c.is_ascii() => !c.is_alphanumeric(),
-        c => c.is_whitespace() || "‘’“”…«»".contains(c),
-    };
-    !name.ends_with(['.', ':']) && next.is_none_or(ends)
+        c => c.is_whitespace() || "‘’“”«»".contains(c),
+    }
 }
 
 /// What follows a reference: `.x` and `:x` would be read as part of its name.
@@ -128,19 +124,10 @@ fn bare_next(t: &str) -> Option<char> {
     let mut c = t.chars();
     let first = c.next()?;
     let second = c.find(|c| !matches!(c, '.' | ':'));
-    if matches!(first, '.' | ':') && second.is_some_and(|c| c.is_alphanumeric() || matches!(c, '-' | '_')) {
+    if matches!(first, '.' | ':') && second.is_some_and(|c| !ends_name(c)) {
         return Some('\u{e003}');
     }
     Some(first)
-}
-
-/// `bare_next` of what comes after a reference, `skip` bytes of it left out, up to the mark that
-/// closes the text.
-fn after_ref(after: &[Inl], skip: usize, close: Option<char>) -> Option<char> {
-    let Some(Inl::Text(t)) = after.first() else { return first_char(after).or(close) };
-    let mut t = t[skip..].to_owned();
-    t.extend(first_char(&after[1..]).or(close));
-    bare_next(&t)
 }
 
 /// The word before a reference when it names the thing, and where it starts.
@@ -160,23 +147,48 @@ fn word_before(out: &str) -> Option<(usize, String)> {
 
 /// `@name`, or a call of `f` where the text after it would be read as part of the name.
 fn at_name(name: &str, next: Option<char>, f: &str) -> String {
-    if bare_ok(name, next) {
+    if !name.ends_with(['.', ':']) && next.is_none_or(ends_name) {
         format!("@{name}")
     } else {
         format!("#{f}(<{name}>)")
     }
 }
 
+/// A link that goes nowhere outside the document, or can't be a link.
+fn no_address(url: &str) -> bool {
+    url.starts_with('#') || url.len() > 2000
+}
+
 impl Writer<'_> {
     pub(super) fn inlines(&mut self, v: &[Inl], at: At) -> String {
         let doc = self.doc;
+        let mut open = Vec::new();
+        let v = if v.iter().any(|i| self.unwrapped(i).is_some()) {
+            self.unwrap(v, &mut open);
+            &open[..]
+        } else {
+            v
+        };
+        // What follows each item, and what follows a reference there, `skip` bytes of it left out.
+        let mut nexts = vec![at.close; v.len() + 1];
+        for (i, x) in v.iter().enumerate().rev() {
+            nexts[i] = starts(x).or(nexts[i + 1]);
+        }
+        let after_ref = |i: usize, skip: usize| match v.get(i + 1) {
+            Some(Inl::Text(t)) => {
+                let mut t = t[skip..].to_owned();
+                t.extend(nexts[i + 2]);
+                bare_next(&t)
+            }
+            _ => nexts[i + 1],
+        };
         let mut out = String::new();
         // The last thing written was `#...`, which a bracket or a dot would continue.
         let mut code = false;
         // A reference took in the brackets around it: `(\ref{x})`.
         let mut bracket = false;
         for (i, x) in v.iter().enumerate() {
-            let next = first_char(&v[i + 1..]).or(at.close);
+            let next = nexts[i + 1];
             let was = out.len();
             let mut is_code = None;
             let mut s = match x {
@@ -210,26 +222,23 @@ impl Writer<'_> {
                     s
                 }
                 Inl::Ref { labels, kind, pos } => {
-                    let mut next = after_ref(&v[i + 1..], 0, at.close);
+                    let mut next = after_ref(i, 0);
                     if let ([l], Some('('), Some(Inl::Text(t))) = (&labels[..], out.chars().next_back(), v.get(i + 1)) {
                         let equation = |t: usize| doc.targets[t].kind == TargetKind::Equation;
                         if t.starts_with(')') && *kind != RefKind::Page && self.target(l).is_some_and(equation) {
                             out.pop();
                             bracket = true;
-                            next = after_ref(&v[i + 1..], 1, at.close);
+                            next = after_ref(i, 1);
                         }
                     }
                     self.reference(labels, *kind, *pos, &mut out, next)
                 }
                 Inl::Cite { keys, form, notes, pos } => {
-                    let s = self.cite(keys, form, notes, *pos, after_ref(&v[i + 1..], 0, at.close));
+                    let s = self.cite(keys, form, notes, *pos, after_ref(i, 0));
                     is_code = Some(s.rsplit(' ').next().is_some_and(|l| l.starts_with('#')) || s.ends_with(')'));
                     s
                 }
-                Inl::Link { url, body } if url.starts_with('#') || url.len() > 2000 => match &body[..] {
-                    [] => escape(url, &out, next, at),
-                    _ => self.inlines(body, at),
-                },
+                Inl::Link { url, .. } if no_address(url) => escape(url, &out, next, at),
                 Inl::Link { url, body } => {
                     let whole = url.contains("://") || url.starts_with("mailto:");
                     let to = if whole { url.clone() } else { format!("https://{url}") };
@@ -241,11 +250,8 @@ impl Writer<'_> {
                     format!("#link({}){text}", string(&to))
                 }
                 Inl::Jump { label, body } => {
-                    let b = self.inlines(body, At::default());
-                    match self.target(label).and_then(|t| self.names.get(&t)) {
-                        Some(n) => format!("#link(<{n}>)[{b}]"),
-                        None => b,
-                    }
+                    let n = self.target(label).and_then(|t| self.names.get(&t)).cloned().unwrap_or_default();
+                    format!("#link(<{n}>)[{}]", self.inlines(body, At::default()))
                 }
                 // A footnote belongs right after the word.
                 Inl::Note(b) => format!("#footnote[{}]", self.blocks(b, At::default()).trim()),
@@ -286,14 +292,42 @@ impl Writer<'_> {
                 continue;
             }
             let goes_on = s.starts_with(['(', '[', ';'])
-                || s.starts_with('.') && s[1..].starts_with(|c: char| c.is_alphabetic() || c == '_' || c == '.');
+                || s.starts_with('.')
+                    && s[1..].chars().next().or(next).is_some_and(|c| c.is_alphabetic() || c == '_' || c == '.');
             if code && was == out.len() && goes_on {
                 s.insert(0, ';');
             }
             code = is_code.unwrap_or(s.starts_with(['#', ';'])) && s.ends_with([')', ']']);
             out.push_str(&s);
         }
+        // A line break at the end does nothing, and its `\` would escape what closes the text.
+        while let Some(t) = out.trim_end().strip_suffix(" \\") {
+            out.truncate(t.len());
+        }
         out
+    }
+
+    /// The content of what is written without marks or brackets of its own.
+    fn unwrapped<'b>(&mut self, i: &'b Inl) -> Option<&'b [Inl]> {
+        match i {
+            Inl::Styled(Style::Sans, b) => Some(b),
+            Inl::Link { url, body } if no_address(url) && !body.is_empty() => Some(body),
+            Inl::Jump { label, body } => {
+                let gone = self.target(label).is_none_or(|t| !self.names.contains_key(&t));
+                gone.then_some(&body[..])
+            }
+            _ => None,
+        }
+    }
+
+    /// Puts such content in line with what stands around it, so that each sees its neighbours.
+    fn unwrap(&mut self, v: &[Inl], out: &mut Vec<Inl>) {
+        for i in v {
+            match self.unwrapped(i) {
+                Some(b) => self.unwrap(b, out),
+                None => out.push(i.clone()),
+            }
+        }
     }
 
     /// Text in a style, and whether it ends in a call that a bracket after it would continue.
@@ -317,8 +351,7 @@ impl Writer<'_> {
             _ => ("", true),
         };
         // Around a formula or a picture alone the style says nothing.
-        let bare =
-            *style == Style::Sans || core.iter().all(|i| matches!(i, Inl::Display(_) | Inl::Image(_) | Inl::Unconverted(_)));
+        let bare = core.iter().all(|i| matches!(i, Inl::Display(_) | Inl::Image(_) | Inl::Unconverted(_)));
         if !busy && clear && !bare {
             let inside = At {
                 emph: at.emph || *style == Style::Emph,
@@ -327,7 +360,10 @@ impl Writer<'_> {
                 ..at
             };
             let t = self.inlines(core, inside);
-            let t = t.trim();
+            let end = t.trim_end();
+            // A reference counts on the space after it.
+            let name = end.len() < t.len() && end.rsplit(char::is_whitespace).next().is_some_and(|w| w.contains('@'));
+            let t = if name { format!("{} ", end.trim_start()) } else { end.trim_start().to_owned() };
             return (if t.is_empty() { pre.into() } else { format!("{pre}{mark}{t}{mark}{post}") }, false);
         }
         if *style == Style::Mono && core.iter().all(|i| matches!(i, Inl::Text(_) | Inl::Space(_) | Inl::Nbsp)) {

@@ -137,7 +137,7 @@
     it
   }
 //? always
-  if title != none or authors.len() > 0 {
+  if title != none or authors.len() > 0 or date != none {
     let head = align(center, {
       set par(justify: false)
       v(1em)
