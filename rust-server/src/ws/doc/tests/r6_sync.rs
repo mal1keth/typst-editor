@@ -62,24 +62,9 @@ async fn sync_queues_one_fragment(limits: &str, fragment: usize) {
     let w = world();
     w.st.storage.write_file("p", "main.typ", "y".repeat(256 * 1024).as_bytes()).unwrap();
     let tx = spawn_doc(&w, 96_002, 60_000, 60_000, limits);
-    let (out, mut rx) = mpsc::unbounded_channel();
-    let queued = Arc::new(AtomicUsize::new(0));
-    let conn = ConnInit {
-        id: 1,
-        out,
-        queued: queued.clone(),
-        permission: Permission::Write,
-        user: Some(WsUser { user_id: "u".into(), display_name: "u".into(), avatar_url: None }),
-        identity: "user:u".into(),
-        seq_key: "u:session0001".into(),
-        owner_sid: "sid:session0001".into(),
-        revoke: Default::default(),
-        wire: crate::ws::wire::Wire::V2,
-        resume: None,
-    };
-    let (reply, r) = oneshot::channel();
-    tx.send(DocCmd::Attach { conn, missing: false, reply }).unwrap();
-    assert_eq!(r.await.unwrap(), AttachReply::Attached);
+    let (conn, mut rx) = conn(1, Some("u"), Permission::Write);
+    let queued = conn.queued.clone();
+    assert_eq!(attach_reply(&tx, conn).await, AttachReply::Attached);
     let (head, data, tail) = sync_parts(rx.recv().await.unwrap());
     assert!(data.len() > 256 * 1024, "{}", data.len());
     assert_eq!(queued.load(Ordering::SeqCst), head.len() + tail.len() + fragment);

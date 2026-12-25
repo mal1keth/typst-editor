@@ -1,5 +1,4 @@
-#![allow(dead_code)]
-//! Shared helpers of the review-fix tests (copied from the review's repro patch).
+//! Helpers more than one of the test modules use.
 
 use super::*;
 
@@ -20,45 +19,39 @@ pub(super) fn spawn_doc_with(
     limits: &str,
     budgets: Option<Budgets>,
     ledger: Option<MemoryLedger>,
-) -> (mpsc::UnboundedSender<DocCmd>, Budgets) {
-    let mut l = Limits::from_config(&w.st.config);
-    l.apply_overrides(limits);
-    let (tx, rx) = mpsc::unbounded_channel();
-    let budgets = budgets.unwrap_or_else(|| Budgets::new(&l));
-    let deps = DocDeps {
-        save_debounce: Duration::from_millis(save_ms),
-        gc_delay: Duration::from_millis(gc_ms),
-        budgets: budgets.clone(),
-        limits: l,
-        persist: PersistDeps {
-            db: w.st.db.clone(),
-            storage: w.st.storage.clone(),
-            locks: w.st.project_locks.clone(),
-            thumbnails: w.st.thumbnails.clone(),
-            shutdown: w.st.shutdown.clone(),
-        },
-        saved_seqs: Arc::new(Mutex::new(SavedSeqs::new(100))),
-        ledger: ledger.unwrap_or_else(|| MemoryLedger::new(1 << 30)),
-        pool: None,
-        handle: Handle::current(),
-    };
-    start("p:main.typ".into(), "p".into(), "main.typ".into(), gen, rx, deps, w.reg.clone()).unwrap();
-    (tx, budgets)
+) -> (Tx, Budgets) {
+    let own = deps(w, save_ms, gc_ms, limits);
+    let budgets = budgets.unwrap_or_else(|| own.budgets.clone());
+    let ledger = ledger.unwrap_or_else(|| own.ledger.clone());
+    (start_main(gen, DocDeps { budgets: budgets.clone(), ledger, ..own }, w.reg.clone()), budgets)
 }
 
-pub(super) fn awareness_frame(bytes: usize) -> String {
-    // {"type":"awareness","state":[0,0,0,...]} of about `bytes` bytes.
-    let n = (bytes - 40) / 2;
-    let mut s = String::with_capacity(bytes);
-    s.push_str(r#"{"type":"awareness","state":["#);
-    for i in 0..n {
-        if i > 0 {
-            s.push(',');
-        }
-        s.push('0');
-    }
-    s.push_str("]}");
-    s
+pub(super) fn released(w: &World, gen: u64) -> bool {
+    w.reg.released.lock().unwrap().iter().any(|(k, g)| k == "p:main.typ" && *g == gen)
+}
+
+/// The files in `DATA_DIR/recovery/<project>/`, as (name, content), by name.
+pub(super) fn recovery_files(w: &World, project: &str) -> Vec<(String, String)> {
+    let dir = w.st.storage.data_dir().join("recovery").join(project);
+    let Ok(rd) = std::fs::read_dir(&dir) else { return Vec::new() };
+    let mut v: Vec<(String, String)> = rd
+        .map(|e| e.unwrap())
+        .map(|e| (e.file_name().to_string_lossy().into_owned(), std::fs::read_to_string(e.path()).unwrap_or_default()))
+        .collect();
+    v.sort();
+    v
+}
+
+/// The recovered texts of project `p`: a file still being written (`.tmp`) does not count.
+pub(super) fn recovered(w: &World) -> Vec<String> {
+    recovery_files(w, "p").into_iter().filter(|(n, _)| n.ends_with(".typ")).map(|(_, text)| text).collect()
+}
+
+/// Sends Shutdown to a live actor and waits at most `secs` seconds for its answer.
+pub(super) async fn shutdown_within(tx: &Tx, secs: u64) {
+    let (reply, r) = oneshot::channel();
+    tx.send(DocCmd::Shutdown { reply }).expect("the actor is gone");
+    let _ = tokio::time::timeout(Duration::from_secs(secs), r).await.expect("Shutdown not answered in time");
 }
 
 pub(super) fn vu(out: &mut Vec<u8>, mut n: u64) {
@@ -91,6 +84,7 @@ pub(super) fn siblings(s: u64, c: u64, k: u64) -> Vec<u8> {
     u
 }
 
+/// The (user, summary) of every History entry of `p`, oldest first.
 pub(super) async fn history_rows(w: &World) -> Vec<(Option<String>, Option<String>)> {
     w.st.db
         .call(|c| {
@@ -102,16 +96,12 @@ pub(super) async fn history_rows(w: &World) -> Vec<(Option<String>, Option<Strin
         .unwrap()
 }
 
+/// `prefix`, then as many ones as make a frame of about `bytes` bytes, then `]}`.
 pub(super) fn big_numbers(prefix: &str, bytes: usize) -> String {
     let n = (bytes - prefix.len() - 4) / 2;
-    let mut s = String::with_capacity(bytes);
-    s.push_str(prefix);
-    for i in 0..n {
-        if i > 0 {
-            s.push(',');
-        }
-        s.push('1');
-    }
-    s.push_str("]}");
-    s
+    format!("{prefix}{}]}}", vec!["1"; n].join(","))
+}
+
+pub(super) fn awareness_frame(bytes: usize) -> String {
+    big_numbers(r#"{"type":"awareness","state":["#, bytes)
 }

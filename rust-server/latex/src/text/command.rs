@@ -1,6 +1,7 @@
 //! Commands in running text.
 
-use super::environment::{float_kind, MAX_START};
+use super::environment::float_kind;
+use super::list::MAX_START;
 use super::*;
 use crate::project::ext;
 
@@ -254,7 +255,11 @@ impl Parser<'_> {
             return;
         }
         match n {
-            "par" | "endgraf" => f.par(),
+            "par" | "endgraf" => {
+                // Many short paragraphs take far more memory than their tokens.
+                self.x.count(20);
+                f.par();
+            }
             " " | "space" | ";" | ":" | ">" | "medspace" | "thickspace" | "newblock" => f.space(false),
             "nobreakspace" => f.line.push(Inl::Nbsp),
             "\\" | "newline" | "tabularnewline" | "cr" | "linebreak" | "break" => {
@@ -313,10 +318,14 @@ impl Parser<'_> {
                 }
                 f.add(v);
             }
-            "cellcolor" => {
+            // The color of a column is put into each of its cells.
+            "cellcolor" | "columncolor" => {
                 self.x.opt();
                 let c = self.x.name_arg();
                 self.cell_fill = color(&c);
+                if n == "columncolor" {
+                    self.read("oo");
+                }
             }
             "tiny" | "scriptsize" => self.size = Some("0.7em"),
             "footnotesize" => self.size = Some("0.8em"),
@@ -461,10 +470,21 @@ impl Parser<'_> {
             }
             "caption" | "captionof" | "tablecaption" | "figcaption" | "topcaption" | "bicaption" | "captionabove"
             | "captionbelow" | "subcaption" => {
-                self.x.star();
-                let kind = if n == "captionof" { float_kind(&self.x.name_arg()).map(TargetKind::Float) } else { None };
+                let star = self.x.star();
+                let kind = match n {
+                    "captionof" => float_kind(&self.x.name_arg()).map(TargetKind::Float),
+                    "subcaption" => Some(TargetKind::Part),
+                    _ => None,
+                };
                 self.x.opt();
                 let a = self.x.arg();
+                if star {
+                    // It has no number.
+                    let v = vec![Blk::Par(self.inlines_from(&a))];
+                    f.par();
+                    f.blocks.extend(if self.in_float { v } else { vec![Blk::Aligned("center", v)] });
+                    return;
+                }
                 let around = self.captions.last_mut().map(|c| (c.0, std::mem::replace(&mut c.1, true)));
                 let kind = kind.or_else(|| around.map(|(t, _)| self.targets[t].kind.clone()));
                 let kind = kind.unwrap_or(TargetKind::Float(FloatKind::Figure));

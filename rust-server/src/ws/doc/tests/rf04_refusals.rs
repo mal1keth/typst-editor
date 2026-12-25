@@ -74,9 +74,8 @@ async fn rf04_second_strike_closes_only_the_sender() {
     let w2 = world_with_reset_window(Duration::ZERO);
     let (tx2, _) = spawn_doc_with(&w2, 1, 100, 60_000, COSTLY, Some(budgets.clone()), None);
     let mut a2 = attach(&tx2, 3, Some("u"), Permission::Write).await;
-    let mut b2 = attach(&tx2, 4, Some("v"), Permission::Write).await;
+    let mut b2 = open(&tx2, 4, "v", 74).await;
     let sa2 = a2.next_of("sync").await.unwrap();
-    let sb2 = b2.next_of("sync").await.unwrap();
     tokio::time::sleep(Duration::from_millis(50)).await;
     send(&tx2, &a2, costly_frame(&sa2, 73, 1));
     assert_eq!(a2.next_of("never").await, Err((1013, proto::TOO_COSTLY.to_owned())));
@@ -85,12 +84,10 @@ async fn rf04_second_strike_closes_only_the_sender() {
     assert!(b2.quiet(300).await.is_none(), "the other socket is left alone");
     assert!(w2.reg.resets.lock().unwrap().is_empty(), "no reset was claimed");
     // The other account keeps editing the same lineage.
-    let (db, tb) = client(&sb2, 74);
-    tb.insert(&mut db.transact_mut(), 5, "!");
-    send(&tx2, &b2, frame(&whole(&db), Some(1), None, None));
+    b2.edit(&tx2, 5, "!", 1);
     let saved = b2.next_of("saved").await.unwrap();
     assert_eq!(saved["seq"], 1);
-    assert_eq!(saved["lineage"], sb2["lineage"]);
+    assert_eq!(saved["lineage"], b2.sync["lineage"]);
     assert_eq!(disk(&w2).as_deref(), Some("Hello!"));
     shutdown(&tx2).await;
 }
@@ -101,24 +98,15 @@ async fn rf04_second_strike_closes_only_the_sender() {
 async fn rf04_edit_during_inflight_save_gets_history() {
     let w = world();
     let tx = spawn_doc(&w, 1, 100, 60_000, "");
-    let mut a = attach(&tx, 1, Some("u"), Permission::Write).await;
-    let sa = a.next_of("sync").await.unwrap();
-    let (da, ta) = client(&sa, 11);
-    ta.insert(&mut da.transact_mut(), 0, "1");
-    send(&tx, &a, frame(&whole(&da), Some(1), None, None));
+    let mut a = open(&tx, 1, "u", 11).await;
+    a.edit(&tx, 0, "1", 1);
     // Hold the project guard: the debounced save snapshots "1Hello" and waits.
     let g = w.st.project_locks.lock("p").await;
     tokio::time::sleep(Duration::from_millis(300)).await;
-    ta.insert(&mut da.transact_mut(), 0, "2");
-    send(&tx, &a, frame(&whole(&da), Some(2), None, None));
+    a.edit(&tx, 0, "2", 2);
     tokio::time::sleep(Duration::from_millis(300)).await;
     drop(g);
-    loop {
-        let s = a.next_of("saved").await.unwrap();
-        if s["seq"] == 2 {
-            break;
-        }
-    }
+    saved_seq(&mut a, 2).await;
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert_eq!(disk(&w).as_deref(), Some("21Hello"));
     let rows = history_rows(&w).await;
@@ -133,30 +121,19 @@ async fn rf04_edit_during_inflight_save_gets_history() {
 async fn rf04_unread_editor_dropped_after_write() {
     let w = world();
     let tx = spawn_doc(&w, 1, 100, 60_000, "");
-    let mut a = attach(&tx, 1, Some("u"), Permission::Write).await;
-    let mut b = attach(&tx, 2, Some("v"), Permission::Write).await;
-    let sa = a.next_of("sync").await.unwrap();
-    let sb = b.next_of("sync").await.unwrap();
+    let mut a = open(&tx, 1, "u", 11).await;
+    let b = open(&tx, 2, "v", 12).await;
     // v edits; the save of "vHello" snapshots v and waits on the guard.
-    let (db, tb) = client(&sb, 12);
-    tb.insert(&mut db.transact_mut(), 0, "v");
-    send(&tx, &b, frame(&whole(&db), Some(1), None, None));
+    b.edit(&tx, 0, "v", 1);
     let g = w.st.project_locks.lock("p").await;
     tokio::time::sleep(Duration::from_millis(300)).await;
     // u edits during the save.
-    let (da, ta) = client(&sa, 11);
     let ub = a.next_of("update").await.unwrap();
-    da.transact_mut().apply_update(Update::decode_v1(&data(&ub)).unwrap()).unwrap();
-    ta.insert(&mut da.transact_mut(), 6, "u");
-    send(&tx, &a, frame(&whole(&da), Some(1), None, None));
+    apply(&a.d, &ub);
+    a.edit(&tx, 6, "u", 1);
     tokio::time::sleep(Duration::from_millis(300)).await;
     drop(g);
-    loop {
-        let s = a.next_of("saved").await.unwrap();
-        if s["seq"] == 1 {
-            break;
-        }
-    }
+    saved_seq(&mut a, 1).await;
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert_eq!(disk(&w).as_deref(), Some("vHellou"));
     let rows = history_rows(&w).await;
@@ -171,97 +148,58 @@ async fn rf04_unread_editor_dropped_after_write() {
 async fn rf04_unreadable_file_is_refused() {
     let w = world();
     std::fs::create_dir(w.st.storage.project_dir("p").unwrap().join("dir.typ")).unwrap();
-    let tx = spawn_at(&w, "p", "dir.typ", 60_000);
-    let (out, mut rx) = mpsc::unbounded_channel();
-    let conn = ConnInit {
-        id: 1,
-        out,
-        queued: Arc::new(AtomicUsize::new(0)),
-        permission: Permission::Write,
-        user: Some(WsUser { user_id: "u".into(), display_name: "u".into(), avatar_url: None }),
-        identity: "user:u".into(),
-        seq_key: "u:session0001".into(),
-        owner_sid: "sid:session0001".into(),
-        revoke: Default::default(),
-        wire: crate::ws::wire::Wire::V2,
-        resume: None,
-    };
-    let (reply, r) = oneshot::channel();
-    tx.send(DocCmd::Attach { conn, missing: false, reply }).unwrap();
-    assert_eq!(r.await.unwrap(), AttachReply::Refused);
+    let tx = spawn_at(&w, "p", "dir.typ", 60_000, "");
+    let (conn, mut rx) = conn(1, Some("u"), Permission::Write);
+    assert_eq!(attach_reply(&tx, conn).await, AttachReply::Refused);
     let got = tokio::time::timeout(Duration::from_secs(5), rx.recv()).await.expect("the conn is dropped");
     assert!(got.is_none(), "no message is queued: {got:?}");
     until(|| w.reg.released.lock().unwrap().iter().any(|(k, g)| k == "p:dir.typ" && *g == 1)).await;
 }
 
-/// The frames of `sync`'s next whole state with one more insert.
-fn one_insert(sync: &Value, id: u64) -> String {
-    let (d, t) = client(sync, id);
-    t.insert(&mut d.transact_mut(), 0, "x");
-    frame(&whole(&d), Some(1), None, None)
-}
+/// Limits and a memory budget under which any growth of a document is refused: past the HARD ceiling (I12c, §3.4),
+/// and over the memory budget.
+const NO_GROWTH: [(&str, u64); 2] = [("soft_structs=0,hard_structs=0,compact_quiet=60000", 1 << 30), ("", 1)];
 
 /// D-074 keeps D-051 for HARD and memory refusals: every socket is reset, and no strike is
 /// counted, so the same account's next refusal resets again (no cooldown).
-async fn resets_without_strikes(limits: &str, ledger: impl Fn() -> MemoryLedger) {
-    let w = world_with_reset_window(Duration::ZERO);
-    let mut budgets = None;
-    for gen in 1..=2u64 {
-        let (tx, b) = spawn_doc_with(&w, gen, 60_000, 60_000, limits, budgets.clone(), Some(ledger()));
-        budgets = Some(b);
-        let mut a = attach(&tx, 2 * gen, Some("u"), Permission::Write).await;
-        let mut v = attach(&tx, 2 * gen + 1, Some("v"), Permission::Write).await;
-        let sa = a.next_of("sync").await.unwrap();
-        v.next_of("sync").await.unwrap();
-        send(&tx, &a, one_insert(&sa, 80 + gen));
-        assert_eq!(a.next_of("never").await, size_limit(), "gen {gen}");
-        assert_eq!(v.next_of("never").await, reset(), "gen {gen}");
-        until(|| tx.is_closed()).await;
-        assert!(!budgets.as_ref().unwrap().in_cooldown("user:u"), "gen {gen}");
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rf04_hard_and_memory_refusals_reset_without_strikes() {
+    for (limits, memory) in NO_GROWTH {
+        let w = world_with_reset_window(Duration::ZERO);
+        let mut budgets = None;
+        for gen in 1..=2u64 {
+            let (tx, b) = spawn_doc_with(&w, gen, 60_000, 60_000, limits, budgets.clone(), Some(MemoryLedger::new(memory)));
+            budgets = Some(b);
+            let mut a = open(&tx, 2 * gen, "u", 80 + gen).await;
+            let mut v = open(&tx, 2 * gen + 1, "v", 90 + gen).await;
+            a.edit(&tx, 0, "x", 1);
+            assert_eq!(a.next_of("never").await, size_limit(), "{limits} gen {gen}");
+            assert_eq!(v.next_of("never").await, reset(), "{limits} gen {gen}");
+            until(|| tx.is_closed()).await;
+            assert!(!budgets.as_ref().unwrap().in_cooldown("user:u"), "{limits} gen {gen}");
+        }
+        assert_eq!(disk(&w).as_deref(), Some("Hello"));
     }
-    assert_eq!(disk(&w).as_deref(), Some("Hello"));
-}
-
-/// I12c: past the HARD ceiling a growing frame resets the document (§3.4), with no strike.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn rf04_hard_ceiling_resets() {
-    resets_without_strikes("soft_structs=0,hard_structs=0,compact_quiet=60000", || MemoryLedger::new(1 << 30)).await;
-}
-
-/// I12c: over the memory budget, growth of the largest document is refused like HARD (§3.4).
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn rf04_memory_growth_refused() {
-    resets_without_strikes("", || MemoryLedger::new(1)).await;
 }
 
 /// D-207: a HARD or memory refusal inside the reset window closes only its sender, still SIZE_LIMIT.
-async fn size_refusal_without_reset(limits: &str, ledger: impl Fn() -> MemoryLedger) {
-    let w = world();
-    let (tx1, budgets) = spawn_doc_with(&w, 1, 60_000, 60_000, limits, None, Some(ledger()));
-    let mut a = attach(&tx1, 1, Some("u"), Permission::Write).await;
-    let sa = a.next_of("sync").await.unwrap();
-    send(&tx1, &a, one_insert(&sa, 91));
-    assert_eq!(a.next_of("never").await, size_limit());
-    until(|| tx1.is_closed()).await;
-    // The second refusal, inside the reset window: no reset is claimed.
-    let (tx2, _) = spawn_doc_with(&w, 2, 60_000, 60_000, limits, Some(budgets), Some(ledger()));
-    let mut a2 = attach(&tx2, 3, Some("u"), Permission::Write).await;
-    let mut v2 = attach(&tx2, 4, Some("v"), Permission::Write).await;
-    let sa2 = a2.next_of("sync").await.unwrap();
-    v2.next_of("sync").await.unwrap();
-    send(&tx2, &a2, one_insert(&sa2, 92));
-    assert_eq!(a2.next_of("never").await, size_limit());
-    assert!(v2.quiet(300).await.is_none(), "the other socket is left alone");
-    assert_eq!(w.reg.resets.lock().unwrap().len(), 1, "only the first refusal reset");
-    shutdown(&tx2).await;
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn rf04_hard_ceiling_without_reset_is_size_limit() {
-    size_refusal_without_reset("soft_structs=0,hard_structs=0,compact_quiet=60000", || MemoryLedger::new(1 << 30)).await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn rf04_memory_growth_without_reset_is_size_limit() {
-    size_refusal_without_reset("", || MemoryLedger::new(1)).await;
+async fn rf04_hard_and_memory_refusals_without_a_reset_are_size_limit() {
+    for (limits, memory) in NO_GROWTH {
+        let w = world();
+        let (tx1, budgets) = spawn_doc_with(&w, 1, 60_000, 60_000, limits, None, Some(MemoryLedger::new(memory)));
+        let mut a = open(&tx1, 1, "u", 91).await;
+        a.edit(&tx1, 0, "x", 1);
+        assert_eq!(a.next_of("never").await, size_limit(), "{limits}");
+        until(|| tx1.is_closed()).await;
+        // The second refusal, inside the reset window: no reset is claimed.
+        let (tx2, _) = spawn_doc_with(&w, 2, 60_000, 60_000, limits, Some(budgets), Some(MemoryLedger::new(memory)));
+        let mut a2 = open(&tx2, 3, "u", 92).await;
+        let mut v2 = open(&tx2, 4, "v", 93).await;
+        a2.edit(&tx2, 0, "x", 1);
+        assert_eq!(a2.next_of("never").await, size_limit(), "{limits}");
+        assert!(v2.quiet(300).await.is_none(), "{limits}: the other socket is left alone");
+        assert_eq!(w.reg.resets.lock().unwrap().len(), 1, "{limits}: only the first refusal reset");
+        shutdown(&tx2).await;
+    }
 }

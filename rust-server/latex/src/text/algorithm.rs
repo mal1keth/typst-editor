@@ -11,7 +11,8 @@ impl Parser<'_> {
         self.x.count(20);
         if let Some(a) = &mut self.algo {
             // In algorithm2e a line ends here; in the others it begins.
-            a.lines += usize::from(text || !a.e2);
+            let empty = matches!(f.blocks.last(), Some(Blk::Line(_)));
+            a.lines += usize::from(if a.e2 { text } else { !empty });
         }
         f.blocks.push(Blk::Line(self.algo.as_ref().map_or(0, |a| a.indent)));
     }
@@ -59,6 +60,9 @@ impl Parser<'_> {
                 Self::keyword(f, w);
                 let v = self.x.group().map(|g| self.inlines_from(&g)).unwrap_or_default();
                 f.line.extend(v);
+                if w.ends_with(':') {
+                    self.step_line(f);
+                }
                 return true;
             }
             // `\Return` stands on the line `\State` began, and nothing before the first step is a step.
@@ -83,12 +87,17 @@ impl Parser<'_> {
             "KwTo" if e2 => Self::keyword(f, "to"),
             "tcp" | "tcc" if e2 => {
                 self.x.star();
-                self.x.opt();
+                let here = self.x.opt().is_some_and(|o| matches!(&*plain(&o), "f" | "h"));
                 self.x.between('(', ')');
                 self.comment(f);
+                if !here && !self.algo.as_ref().is_some_and(|a| a.inside) {
+                    self.step_line(f);
+                }
             }
             "Comment" | "COMMENT" | "CommentLine" => self.comment(f),
-            "State" | "STATE" | "Statex" | "STATEX" => {
+            // A line with no number of its own.
+            "Statex" | "STATEX" => f.par(),
+            "State" | "STATE" => {
                 self.step_line(f);
                 self.x.star();
             }
@@ -142,8 +151,12 @@ impl Parser<'_> {
 
     /// A block of algorithm2e, whose steps are its argument.
     fn block_e2(&mut self, n: &str, word: &str, tail: &str, end: bool, f: &mut Flow) {
+        let was = self.algo.as_mut().is_some_and(|a| std::mem::replace(&mut a.inside, true));
         let note = self.x.between('(', ')').map(|g| self.inlines_from(&g)).unwrap_or_default();
         let mut cond = if tail.is_empty() && n != "Repeat" { Vec::new() } else { self.inline_arg() };
+        if let Some(a) = &mut self.algo {
+            a.inside = was;
+        }
         self.step_line(f);
         Self::keyword(f, word);
         if n != "Repeat" {

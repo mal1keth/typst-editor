@@ -2,7 +2,7 @@
 //! frames (D-108.1). The socket's real writer (`route::write_loop`) runs on a sink the test
 //! controls: a bounded channel the test reads, or never reads (a client that stopped reading).
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::Ordering;
 
 use axum::extract::ws::Message;
 use tokio::sync::watch;
@@ -27,9 +27,9 @@ struct Wired {
     close_at: watch::Receiver<Option<tokio::time::Instant>>,
 }
 
-async fn attach_wired(tx: &mpsc::UnboundedSender<DocCmd>, id: u64, user: &str, prefill: bool) -> Wired {
-    let (out, rx) = mpsc::unbounded_channel();
-    let queued = Arc::new(AtomicUsize::new(0));
+async fn attach_wired(tx: &Tx, id: u64, user: &str, prefill: bool) -> Wired {
+    let (conn, rx) = conn(id, Some(user), Permission::Write);
+    let queued = conn.queued.clone();
     let (wire_tx, wire) = mpsc::channel::<Message>(1);
     if prefill {
         // The channel is full before the writer starts: its first write blocks.
@@ -43,27 +43,12 @@ async fn attach_wired(tx: &mpsc::UnboundedSender<DocCmd>, id: u64, user: &str, p
         Duration::from_secs(60),
         close_tx,
     ));
-    let conn = ConnInit {
-        id,
-        out,
-        queued: queued.clone(),
-        permission: Permission::Write,
-        user: Some(WsUser { user_id: user.into(), display_name: user.into(), avatar_url: None }),
-        identity: format!("user:{user}"),
-        seq_key: format!("{user}:session{id:04}"),
-        owner_sid: format!("sid:session{id:04}"),
-        revoke: Default::default(),
-        wire: crate::ws::wire::Wire::V2,
-        resume: None,
-    };
-    let (reply, r) = oneshot::channel();
-    tx.send(DocCmd::Attach { conn, missing: false, reply }).unwrap();
-    assert_eq!(r.await.unwrap(), AttachReply::Attached);
+    assert_eq!(attach_reply(tx, conn).await, AttachReply::Attached);
     Wired { id, queued, wire, spare: wire_tx, close_at }
 }
 
 impl Wired {
-    fn send(&self, tx: &mpsc::UnboundedSender<DocCmd>, text: &str) {
+    fn send(&self, tx: &Tx, text: &str) {
         tx.send(DocCmd::Frame { conn_id: self.id, text: text.to_owned(), permit: Default::default() }).unwrap();
     }
 
@@ -152,14 +137,11 @@ async fn r3_x1_a_replaced_ack_never_overtakes_what_was_queued_before_it() {
     let w = world();
     let tx = spawn_doc(&w, 94_009, 50, 60_000, "");
     let mut c = attach_wired(&tx, 1, "u", true).await;
-    let mut b = attach(&tx, 2, Some("v"), Permission::Write).await;
-    let sb = b.next_of("sync").await.unwrap();
+    let mut b = open(&tx, 2, "v", 12).await;
     c.send(&tx, r#"{"type":"update","data":[0,0],"seq":1}"#);
     live_text(&tx).await;
     // Another tab's edit is relayed to `c`, and saved (with `c`'s seq 1).
-    let (d, t) = client(&sb, 12);
-    t.insert(&mut d.transact_mut(), 0, "B");
-    send(&tx, &b, frame(&whole(&d), Some(1), None, None));
+    b.edit(&tx, 0, "B", 1);
     b.next_of("saved").await.unwrap();
     c.send(&tx, r#"{"type":"update","data":[0,0],"seq":2}"#);
     live_text(&tx).await;
@@ -177,7 +159,7 @@ async fn r3_x1_a_replaced_ack_never_overtakes_what_was_queued_before_it() {
     let want: Vec<(String, Option<u64>)> = vec![
         ("sync".into(), None),
         ("update".into(), None),
-        // SWARM-PATCH(R4-H1): the post-save `saved` is an ack now (D-096): it coalesces with the
+        // The post-save `saved` is an ack too (D-096): it coalesces with the
         // newer one, which still goes after everything queued before it.
         ("saved".into(), Some(2)),
     ];
@@ -208,33 +190,14 @@ async fn r3_x1_a_reading_writer_sees_every_ack_in_order() {
 async fn r3_x1_ack_to_a_full_socket_closes_it_1013() {
     let w = world();
     let tx = spawn_doc(&w, 94_004, 60_000, 60_000, "sync_buffer_bytes=1000");
-    let (out, mut rx) = mpsc::unbounded_channel();
-    let queued = Arc::new(AtomicUsize::new(0));
-    let conn = ConnInit {
-        id: 1,
-        out,
-        queued: queued.clone(),
-        permission: Permission::Write,
-        user: Some(WsUser { user_id: "u".into(), display_name: "u".into(), avatar_url: None }),
-        identity: "user:u".into(),
-        seq_key: "u:session0001".into(),
-        owner_sid: "sid:session0001".into(),
-        revoke: Default::default(),
-        wire: crate::ws::wire::Wire::V2,
-        resume: None,
-    };
-    let (reply, r) = oneshot::channel();
-    tx.send(DocCmd::Attach { conn, missing: false, reply }).unwrap();
-    assert_eq!(r.await.unwrap(), AttachReply::Attached);
+    let (conn, mut rx) = conn(1, Some("u"), Permission::Write);
+    let queued = conn.queued.clone();
+    assert_eq!(attach_reply(&tx, conn).await, AttachReply::Attached);
     // The sync was never written: its bytes stay queued. Make sure they pass the limit.
     queued.fetch_add(10_000, Ordering::SeqCst);
     tx.send(DocCmd::Frame { conn_id: 1, text: NOOP.to_owned(), permit: Default::default() }).unwrap();
     live_text(&tx).await;
-    let mut got = Vec::new();
-    while let Ok(o) = rx.try_recv() {
-        got.push(o);
-    }
-    let last = got.last().cloned();
+    let last = drain(&mut rx).pop();
     assert!(
         matches!(&last, Some(Out::Close(1013, r)) if r == proto::SEND_BUFFER_FULL),
         "expected a 1013 close instead of the ack, got {last:?}"
@@ -288,15 +251,13 @@ async fn r3_too_costly_frames_are_charged_their_scan() {
     const GEN: u64 = 94_007;
     let w = world();
     let tx = spawn_doc(&w, GEN, 60_000, 60_000, "max_new_structs=1,session_refill_ms=1000000,identity_refill_ms=1000000");
-    let mut a = attach(&tx, 1, Some("u"), Permission::Write).await;
-    let sa = a.next_of("sync").await.unwrap();
-    let (d, t) = client(&sa, 71);
+    let mut a = open(&tx, 1, "u", 71).await;
     {
-        let mut txn = d.transact_mut();
-        t.insert(&mut txn, 0, "x");
-        t.insert(&mut txn, 3, "y");
+        let mut txn = a.d.transact_mut();
+        a.t.insert(&mut txn, 0, "x");
+        a.t.insert(&mut txn, 3, "y");
     }
-    send(&tx, &a, frame(&whole(&d), Some(1), None, None));
+    a.send_state(&tx, 1);
     assert!(a.next_of("never").await.is_err());
     until(|| !parts_of(GEN).is_empty()).await;
     let p = parts_of(GEN)[0];
@@ -337,5 +298,71 @@ async fn r3_x1_ack_flood_1m_frames_rss_release() {
     eprintln!("R3 ack flood 1M: RSS {before} kB -> peak {peak} kB; queued {queued} bytes");
     assert!(peak - before <= 30 * 1024, "RSS grew {} kB", peak - before);
     assert!(queued <= 1024 || c.close_at.borrow().is_some(), "{queued} bytes queued");
+    shutdown(&tx).await;
+}
+
+// ── The post-save `saved` takes the same checked, coalescing path (D-096) ──
+
+/// A socket whose outbound queue nobody reads (a client that stopped reading), and that queue's byte count.
+async fn attach_unread(tx: &Tx) -> (mpsc::UnboundedReceiver<Out>, Arc<AtomicUsize>) {
+    let (conn, rx) = conn(1, Some("u"), Permission::Write);
+    let queued = conn.queued.clone();
+    assert_eq!(attach_reply(tx, conn).await, AttachReply::Attached);
+    (rx, queued)
+}
+
+/// `fill` runs after the edit is relayed and before the save (debounced by `save_ms`).
+async fn edit_and_save(tx: &Tx, fill: impl FnOnce()) {
+    let mut b = attach(tx, 2, Some("v"), Permission::Write).await;
+    let sb = b.next_of("sync").await.unwrap();
+    let (d, t) = client(&sb, 12);
+    t.insert(&mut d.transact_mut(), 0, "B");
+    send(tx, &b, frame(&whole(&d), Some(1), None, None));
+    live_text(tx).await;
+    fill();
+    b.next_of("saved").await.unwrap();
+}
+
+fn drain(rx: &mut mpsc::UnboundedReceiver<Out>) -> Vec<Out> {
+    let mut v = Vec::new();
+    while let Ok(o) = rx.try_recv() {
+        v.push(o);
+    }
+    v
+}
+
+/// The post-save `saved` is `Out::Saved` (the writer coalesces it to the latest seq), not a text.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn r4_h1_post_save_saved_is_a_coalescing_ack() {
+    let w = world();
+    let tx = spawn_doc(&w, 94_101, 50, 60_000, "");
+    let (mut rx, _q) = attach_unread(&tx).await;
+    edit_and_save(&tx, || ()).await;
+    let got = drain(&mut rx);
+    let acks = got.iter().filter(|o| matches!(o, Out::Saved(_))).count();
+    let texts = got
+        .iter()
+        .filter(|o| matches!(o, Out::Text(t) if t.contains(r#""type":"saved""#)))
+        .count();
+    assert_eq!((acks, texts), (1, 0), "{got:?}");
+    shutdown(&tx).await;
+}
+
+/// A socket over `sync_buffer_bytes` is closed 1013 instead of being sent the post-save `saved`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn r4_h1_post_save_saved_to_a_full_socket_closes_it_1013() {
+    let w = world();
+    let tx = spawn_doc(&w, 94_102, 400, 60_000, "sync_buffer_bytes=1000");
+    let (mut rx, q) = attach_unread(&tx).await;
+    edit_and_save(&tx, || {
+        q.fetch_add(10_000, Ordering::SeqCst);
+    })
+    .await;
+    let got = drain(&mut rx);
+    assert!(
+        got.iter().any(|o| matches!(o, Out::Close(1013, r) if r == proto::SEND_BUFFER_FULL)),
+        "{got:?}"
+    );
+    assert!(!got.iter().any(|o| matches!(o, Out::Saved(_))), "{got:?}");
     shutdown(&tx).await;
 }

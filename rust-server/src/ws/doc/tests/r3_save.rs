@@ -1,34 +1,7 @@
 //! R3-B: save safety from review round 3: X6 (D-095), R1 and the recovery minors (D-099).
 
-use tokio::sync::OwnedMutexGuard;
-
 use super::rf_helpers::*;
 use super::*;
-
-/// The Flush an HTTP caller sends under its guard (`Collab::flush_locked`, D-095).
-fn held_flush(guard: &Arc<OwnedMutexGuard<()>>, reply: oneshot::Sender<()>) -> DocCmd {
-    DocCmd::Flush { held: Some(Arc::downgrade(guard)), reply }
-}
-
-/// The `*.typ` recovery files of `project`, as (name, content), by name.
-fn typ_files(w: &World, project: &str) -> Vec<(String, String)> {
-    let dir = w.st.storage.data_dir().join("recovery").join(project);
-    let Ok(rd) = std::fs::read_dir(&dir) else { return Vec::new() };
-    let mut v: Vec<(String, String)> = rd
-        .map(|e| e.unwrap())
-        .filter(|e| e.file_name().to_string_lossy().ends_with(".typ"))
-        .map(|e| (e.file_name().to_string_lossy().into_owned(), std::fs::read_to_string(e.path()).unwrap()))
-        .collect();
-    v.sort();
-    v
-}
-
-/// Sends Shutdown and waits at most `within` for its answer.
-async fn shutdown_within(tx: &mpsc::UnboundedSender<DocCmd>, within: Duration) -> bool {
-    let (reply, r) = oneshot::channel();
-    tx.send(DocCmd::Shutdown { reply }).unwrap();
-    tokio::time::timeout(within, r).await.is_ok()
-}
 
 fn now_ms() -> u128 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis()
@@ -44,16 +17,13 @@ const DAY_MS: u128 = 24 * 3600 * 1000;
 async fn r3_x6_caller_dropped_mid_flush_never_writes_unguarded() {
     let w = world();
     let tx = spawn_doc(&w, 1, 60_000, 60_000, "");
-    let mut a = attach(&tx, 1, Some("u"), Permission::Write).await;
-    let sa = a.next_of("sync").await.unwrap();
-    let (da, ta) = client(&sa, 41);
-    ta.insert(&mut da.transact_mut(), 0, "X");
-    send(&tx, &a, frame(&whole(&da), Some(1), None, None));
+    let a = open(&tx, 1, "u", 41).await;
+    a.edit(&tx, 0, "X", 1);
     assert_eq!(live_text(&tx).await.as_deref(), Some("XHello"));
 
     let caller = Arc::new(w.st.project_locks.lock("p").await);
     let (reply, answer) = oneshot::channel();
-    tx.send(held_flush(&caller, reply)).unwrap();
+    tx.send(DocCmd::Flush { held: Some(Arc::downgrade(&caller)), reply }).unwrap();
     // The actor (its own thread) takes the Flush and spawns the save, which has not run yet.
     std::thread::sleep(Duration::from_millis(300));
     // The client disconnects: the handler's future, its guard and its answer are dropped.
@@ -75,11 +45,8 @@ async fn r3_x6_caller_dropped_mid_flush_never_writes_unguarded() {
 async fn r3_x6_flush_of_a_gone_caller_takes_the_guard() {
     let w = world();
     let tx = spawn_doc(&w, 1, 60_000, 60_000, "");
-    let mut a = attach(&tx, 1, Some("u"), Permission::Write).await;
-    let sa = a.next_of("sync").await.unwrap();
-    let (da, ta) = client(&sa, 42);
-    ta.insert(&mut da.transact_mut(), 0, "Y");
-    send(&tx, &a, frame(&whole(&da), Some(1), None, None));
+    let mut a = open(&tx, 1, "u", 42).await;
+    a.edit(&tx, 0, "Y", 1);
     assert_eq!(live_text(&tx).await.as_deref(), Some("YHello"));
 
     let caller = Arc::new(w.st.project_locks.lock("p").await);
@@ -102,32 +69,24 @@ async fn r3_x6_flush_of_a_gone_caller_takes_the_guard() {
 /// final save then writes the live file too; the recovery file stays, and is not written twice.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn r3_r1_guard_freed_during_the_drain_writes_the_live_file() {
-    logs::install();
     let w = world();
-    let (tx, _) = spawn_doc_with(&w, 1, 100, 60_000, "shutdown_guard_wait=300", None, None);
+    let tx = spawn_doc(&w, 1, 100, 60_000, "shutdown_guard_wait=300");
     let pull = w.st.project_locks.lock("p").await;
-    let mut a = attach(&tx, 1, Some("u"), Permission::Write).await;
-    let sa = a.next_of("sync").await.unwrap();
-    let (da, ta) = client(&sa, 43);
-    ta.insert(&mut da.transact_mut(), 0, "Z");
-    send(&tx, &a, frame(&whole(&da), Some(1), None, None));
+    let a = open(&tx, 1, "u", 43).await;
+    a.edit(&tx, 0, "Z", 1);
     tokio::time::sleep(Duration::from_millis(400)).await; // the debounced save waits for the guard
     w.st.shutdown.trigger();
     let end = Instant::now() + Duration::from_secs(2);
-    while typ_files(&w, "p").is_empty() && Instant::now() < end {
+    while recovered(&w).is_empty() && Instant::now() < end {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    let files = typ_files(&w, "p");
-    assert_eq!(files.len(), 1, "no recovery file within 2 s of the trigger: {files:?}");
-    assert_eq!(files[0].1, "ZHello");
+    assert_eq!(recovered(&w), ["ZHello"], "no recovery file within 2 s of the trigger");
     assert_eq!(disk(&w).as_deref(), Some("Hello"));
     // The pull ends during the HTTP drain; flush_all's Shutdown comes after it.
     drop(pull);
-    assert!(shutdown_within(&tx, Duration::from_secs(3)).await, "Shutdown not answered in 3 s");
+    shutdown_within(&tx, 3).await;
     assert_eq!(disk(&w).as_deref(), Some("ZHello"), "the guard was free, yet the live file was not written");
-    let files = typ_files(&w, "p");
-    assert_eq!(files.len(), 1, "{files:?}");
-    assert_eq!(files[0].1, "ZHello");
+    assert_eq!(recovered(&w), ["ZHello"]);
     assert!(!logs::with("was written to the live file too").is_empty());
 }
 
@@ -136,14 +95,11 @@ async fn r3_r1_guard_freed_during_the_drain_writes_the_live_file() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn r3_recovery_write_never_recreates_a_deleted_project() {
     let w = world();
-    let (tx, _) = spawn_doc_with(&w, 1, 100, 60_000, "shutdown_guard_wait=200", None, None);
-    let mut a = attach(&tx, 1, Some("u"), Permission::Write).await;
-    let sa = a.next_of("sync").await.unwrap();
+    let tx = spawn_doc(&w, 1, 100, 60_000, "shutdown_guard_wait=200");
+    let a = open(&tx, 1, "u", 44).await;
     // DELETE /api/projects/p holds the guard while it removes the directories.
     let delete = w.st.project_locks.lock("p").await;
-    let (da, ta) = client(&sa, 44);
-    ta.insert(&mut da.transact_mut(), 0, "D");
-    send(&tx, &a, frame(&whole(&da), Some(1), None, None));
+    a.edit(&tx, 0, "D", 1);
     tokio::time::sleep(Duration::from_millis(300)).await;
     w.st.shutdown.trigger();
     w.st.storage.delete_project_dir("p").unwrap();
@@ -152,7 +108,7 @@ async fn r3_recovery_write_never_recreates_a_deleted_project() {
     let rec = w.st.storage.data_dir().join("recovery").join("p");
     assert!(!rec.exists(), "the deleted project's recovery directory was recreated");
     drop(delete);
-    assert!(shutdown_within(&tx, Duration::from_secs(3)).await);
+    shutdown_within(&tx, 3).await;
     assert!(!rec.exists());
 
     let data = w.st.storage.data_dir().to_path_buf();

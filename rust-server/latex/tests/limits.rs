@@ -146,7 +146,8 @@ fn copies_are_counted() {
     let title = format!("\\section{{{}}}\\label{{s}} {}", "word ".repeat(100_000), "\\nameref{s} ".repeat(5000));
     let theorem = "\\newtheorem{t}{T}\\begin{restatable}{t}{again}";
     let restated = format!("{theorem}{}\\end{{restatable}}{}", "a ".repeat(50_000), "\\again*".repeat(5000));
-    for body in [listing, pages, acronym, title, restated] {
+    let paragraphs = format!("\\def\\c{{{}}}{}", "a\\par ".repeat(100), "\\c".repeat(19_600));
+    for body in [listing, pages, acronym, title, restated, paragraphs] {
         let files = vec![
             ("main.tex".into(), format!("\\documentclass{{article}}\\begin{{document}}{body}\\end{{document}}").into_bytes()),
             ("big.txt".into(), vec![b'x'; 100_000]),
@@ -182,7 +183,10 @@ fn long_inputs_end() {
         (0..30_000).map(|i| format!("\\section{{a}}\\label{{{}}}", char::from_u32(0x4e00 + i % 20_000).unwrap())).collect();
     let places: String = (0..30_000).map(|i| format!("\\author{{a}}\\address[{i}]{{b}}")).collect();
     let nested = format!("{}a\\footnote{{b\n\nc}}{}", "\\emph{\\textbf{".repeat(22), "}}".repeat(22));
-    for body in ["a.".repeat(300_000), labels, places, nested] {
+    let alike = |i: usize| (0..14).map(|b| if i >> b & 1 == 1 { '!' } else { '?' }).collect::<String>();
+    let theorems: String =
+        (0..8000).map(|i| format!("\\newtheorem{{a{0}}}{{{i}}}\\begin{{a{0}}}x\\end{{a{0}}}", alike(i))).collect();
+    for body in ["a.".repeat(300_000), labels, places, nested, theorems] {
         let t = Instant::now();
         assert!(run(&body).is_ok(), "{}", &body[..30]);
         assert!(t.elapsed() < Duration::from_secs(20), "{}", &body[..30]);

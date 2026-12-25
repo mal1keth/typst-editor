@@ -194,6 +194,31 @@ fn tables() {
   caption: [T],
 )"#,
         ),
+        (
+            r#"\begin{tabular}{l!{\vrule width 1pt}l@{\extracolsep{\fill}}>{\columncolor{gray}}l} & & b \\ \multicolumn{2}{c}{\multirow{-2}{*}{e}} & f\end{tabular}"#,
+            r#"#align(center, table(
+  columns: 3, align: left, stroke: none,
+  table.vline(x: 1, stroke: 0.5pt),
+  table.cell(colspan: 2, rowspan: 2, align: center)[e], table.cell(fill: gray)[b],
+  table.cell(fill: gray)[f],
+))"#,
+        ),
+        (
+            r#"\begin{table}\caption{T}\begin{tabular}{l}a\end{tabular}\caption*{Note}\end{table}"#,
+            r#"#figure(
+  kind: table,
+  placement: auto,
+  grid(
+    gutter: 1em,
+    table(
+      columns: 1, align: left, stroke: none,
+      [a],
+    ),
+    [Note],
+  ),
+  caption: [T],
+)"#,
+        ),
     ]);
 }
 
@@ -255,6 +280,65 @@ line #link(<l>)[1]"#,
             r#"#t[x] <l>
 
 *@l (restated).* x"#,
+        ),
+        (
+            r#"\renewcommand{\labelenumii}{\arabic{enumi}.\arabic{enumii}}\begin{enumerate}\item a\begin{enumerate}\item b\label{b}\end{enumerate}\end{enumerate} \ref{b}"#,
+            r#"+ a
+
+  / 1.1: #metadata(none) <b>b
+
+#link(<b>)[1.1]"#,
+        ),
+        (
+            r#"\begin{enumerate}[label=(\roman*)]\item a\begin{enumerate}\item b\end{enumerate}\end{enumerate}"#,
+            r#"#[
+  #set enum(numbering: "(i)", full: false)
+  + a
+
+    #[
+      #set enum(numbering: "(a)", full: false, start: 1)
+      + b
+    ]
+]"#,
+        ),
+        (
+            r#"\begin{algorithmic}\State a \Statex note \State \State c \label{c}\end{algorithmic} \ref{c}"#,
+            r#"#steps[
+  + a \
+    note
+  + c #metadata(none) <c>
+]
+
+#link(<c>)[2]"#,
+        ),
+        (
+            r#"\usepackage{algorithm2e}\begin{algorithm}\KwIn{q} \While{c}{x\tcp*{why} y\;}\end{algorithm}"#,
+            r#"#align(center, steps[
+  + *Input:* q
+  + *while* c *do*
+    + x ▷ why
+    + y
+  + *end*
+])"#,
+        ),
+        (
+            r#"\begin{lstlisting}
+[1, 2]
+x
+\end{lstlisting}"#,
+            r#"```
+[1, 2]
+x
+```"#,
+        ),
+        (
+            r#"\begin{figure}\begin{minipage}{3cm}a\subcaption{L}\end{minipage}\caption{M}\end{figure}"#,
+            r#"#figure(
+  kind: image,
+  placement: auto,
+  part([a], caption: [L]),
+  caption: [M],
+)"#,
         ),
     ]);
 }

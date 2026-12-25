@@ -72,16 +72,11 @@ pub fn start(state: AppState) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::Config;
+    use crate::state::tests::test_state;
     use std::sync::Arc;
     use std::time::Instant;
     use tokio::sync::mpsc;
     use tokio_util::sync::CancellationToken;
-
-    fn test_state(dir: &std::path::Path) -> AppState {
-        let data = dir.to_string_lossy().into_owned();
-        AppState::new(Config::from_lookup(move |k| (k == "DATA_DIR").then(|| data.clone())).unwrap()).unwrap()
-    }
 
     async fn seed(state: &AppState) {
         state

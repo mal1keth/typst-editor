@@ -182,7 +182,7 @@ ifinner ifeof ifpdf ifPDFTeX ifxetex ifluatex ifXeTeX ifLuaTeX ifpdftex
 # What is still run in the parts of a file that are otherwise passed over.
 : definition
 newcommand renewcommand providecommand DeclareRobustCommand def gdef edef xdef let newenvironment renewenvironment
-DeclareMathOperator newtheorem theoremstyle NewDocumentCommand RenewDocumentCommand DeclareDocumentCommand
+DeclareMathOperator newtheorem newcolumntype theoremstyle NewDocumentCommand RenewDocumentCommand DeclareDocumentCommand
 DeclarePairedDelimiter usepackage RequirePackage newif numberwithin declaretheorem endinput input
 
 # TeX's own commands, whose use in a definition means layout.

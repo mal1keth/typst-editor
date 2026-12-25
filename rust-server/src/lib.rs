@@ -150,8 +150,8 @@ async fn run_with(config: Config, mut signals: Signals) -> Result<(), Box<dyn st
 
     cleanup::start_cleanup_job(state.clone());
     access::start(state.clone());
-    // SWARM-PATCH(R4-A1b): the ledger lives in AppState, which main.rs cannot reach; the trim task starts here.
-    // SWARM-PATCH(L0): the release threshold is Config::yjs_trim_release_bytes (YJS_TRIM_RELEASE_BYTES).
+    // The trim task starts here because the ledger lives in AppState, which main.rs cannot reach.
+    // Its release threshold is Config::yjs_trim_release_bytes (YJS_TRIM_RELEASE_BYTES).
     memtrim::spawn(state.collab.ledger().clone(), state.config.yjs_trim_release_bytes, state.config.yjs_trim_check_ms);
     // D-220: the lag probe runs only when YJS_SHED_LAG_MS > 0 (off by default).
     if state.collab.limits().shed_lag_ms > 0.0 {
@@ -213,9 +213,7 @@ mod tests {
     use tower::ServiceExt;
 
     fn app(dir: &std::path::Path) -> Router {
-        let data = dir.to_string_lossy().into_owned();
-        let config = Config::from_lookup(move |k| (k == "DATA_DIR").then(|| data.clone())).unwrap();
-        build_app(AppState::new(config).unwrap())
+        build_app(state::tests::test_state(dir))
     }
 
     // A signal queued before start-up work begins makes `run_with` return Ok(()) before it
@@ -250,7 +248,6 @@ mod tests {
     #[tokio::test]
     async fn unknown_route_and_wrong_method_are_hono_404s() {
         let dir = tempfile::tempdir().unwrap();
-        // SWARM-PATCH(R-08): /api/projects is routed now; use an unrouted path
         for (m, p) in [(Method::GET, "/nope"), (Method::POST, "/api/health"), (Method::GET, "/api/nope")] {
             let req = Request::builder().method(m).uri(p).body(Body::empty()).unwrap();
             let res = app(dir.path()).oneshot(req).await.unwrap();
