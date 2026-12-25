@@ -15,7 +15,7 @@ Fixed before any paper was opened:
   and 10 in the held-out half. A paper's half is therefore known before it is downloaded.
 
 The converter was written against the development half. The held-out half is converted once, when
-the converter is finished, and nothing is changed because of it.
+the converter is finished. A run on it after that is not a held-out result.
 
 `fetch.py` does this. It keeps one connection, waits between requests, and stops for good at the
 first answer that isn't the file or a 404.

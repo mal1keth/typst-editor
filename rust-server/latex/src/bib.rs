@@ -152,8 +152,10 @@ impl Parser<'_> {
         let mut found: Vec<Entry> = Vec::new();
         let mut index: HashMap<String, usize> = HashMap::new();
         for e in std::mem::take(&mut self.bib_own) {
-            index.insert(e.key.clone(), found.len());
-            found.push(e);
+            if !index.contains_key(&e.key) {
+                index.insert(e.key.clone(), found.len());
+                found.push(e);
+            }
         }
         let mut seen = HashSet::new();
         for f in files.iter().filter(|f| seen.insert(*f)) {
