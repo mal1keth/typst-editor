@@ -1,11 +1,10 @@
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { brotliCompressSync, gzipSync } from "node:zlib";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { beforeAll, describe, expect, it } from "vitest";
 import { createProject, createUser, openDb } from "../../src/db.js";
 import { request } from "../../src/http.js";
-import { startServer, stopAll, type TestServer } from "../../src/server.js";
+import { scratchDir, startServer, type TestServer } from "../../src/server.js";
 
 const IMMUTABLE = "public, max-age=31536000, immutable";
 const INDEX_HTML = `<!doctype html><html><head><title>Typst Editor</title></head><body><div id="root"></div></body></html>`;
@@ -17,7 +16,7 @@ const PNG = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47]), Buffer.alloc(2
 const BIG = Buffer.from(Array.from({ length: 300 * 1024 }, (_, i) => (Math.imul(i, 2654435761) >>> 13) & 0xff));
 const PLAIN = "console.log('plain');".repeat(10);
 
-const T = mkdtempSync(join(tmpdir(), "parity-static-cache-"));
+const T = scratchDir("parity-static-cache-");
 const DIST = join(T, "dist");
 
 function put(rel: string, data: string | Buffer): void {
@@ -66,11 +65,6 @@ beforeAll(async () => {
     templateUpdated: "2026-12",
   });
   db.close();
-});
-
-afterAll(async () => {
-  await stopAll();
-  rmSync(T, { recursive: true, force: true });
 });
 
 describe("static asset caching", () => {

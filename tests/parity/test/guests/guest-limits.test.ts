@@ -1,18 +1,11 @@
-import { existsSync, mkdirSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { beforeAll, describe, expect, it } from "vitest";
 import { authCookie } from "../../src/auth.js";
-import {
-  createGuest,
-  createProject,
-  createShareLink,
-  createUser,
-  openDb,
-  projectDir,
-  type Db,
-} from "../../src/db.js";
+import { createGuest, createProject, createShareLink, createUser, openDb, projectDir, type Db } from "../../src/db.js";
 import { request, type Res } from "../../src/http.js";
-import { startServer, stopAll, type TestServer } from "../../src/server.js";
+import { startServer, type TestServer } from "../../src/server.js";
+import { filesUnder } from "../../src/util.js";
 
 const MiB = 1048576;
 const FILE_CAP = 5 * MiB;
@@ -28,11 +21,6 @@ beforeAll(async () => {
   server = await startServer();
   db = openDb(server);
   otherOwner = createUser(db, "Other", { authProvider: "local" });
-});
-
-afterAll(async () => {
-  db?.close();
-  await stopAll();
 });
 
 interface Actor {
@@ -203,18 +191,7 @@ function fill(P: string): void {
   for (let i = 0; i < 4; i++) writeFileSync(join(dir, `${i}.txt`), Buffer.alloc(FILE_CAP, "x"));
 }
 
-function dirBytes(P: string): number {
-  const walk = (dir: string): number => {
-    if (!existsSync(dir)) return 0;
-    let sum = 0;
-    for (const entry of readdirSync(dir, { withFileTypes: true })) {
-      const p = join(dir, entry.name);
-      sum += entry.isDirectory() ? walk(p) : statSync(p).size;
-    }
-    return sum;
-  };
-  return walk(projectDir(server, P));
-}
+const dirBytes = (P: string): number => filesUnder(projectDir(server, P)).reduce((sum, f) => sum + statSync(f).size, 0);
 
 describe("guest file and project size limits", () => {
   it.each(writers)("%s: refuses a guest file over 5 MB and writes nothing", async (_m, write) => {

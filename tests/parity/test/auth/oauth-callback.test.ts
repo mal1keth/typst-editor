@@ -1,10 +1,10 @@
 import { SignJWT, decodeJwt } from "jose";
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { TEST_JWT_SECRET, tokenFor } from "../../src/auth.js";
 import { createUser, openDb, type Db } from "../../src/db.js";
 import { startGithubMock, type GithubMock } from "../../src/github-mock.js";
-import { cookies, request, type Res } from "../../src/http.js";
-import { startServer, stopAll, type TestServer } from "../../src/server.js";
+import { cookies, expectSession, request, type Res } from "../../src/http.js";
+import { startServer, type TestServer } from "../../src/server.js";
 
 interface GhUser {
   id: number;
@@ -15,8 +15,8 @@ interface GhUser {
 }
 
 let server: TestServer;
-let mock: GithubMock | undefined;
-let db: Db | undefined;
+let mock!: GithubMock;
+let db!: Db;
 let tokenBody: Record<string, unknown> = {};
 let ghUser: GhUser = gh(0, "x", null, "", null);
 let mark = 0;
@@ -31,16 +31,6 @@ function gh(
   return { id, login, name, avatar_url: avatar, email };
 }
 
-function theDb(): Db {
-  if (!db) throw new Error("db not opened");
-  return db;
-}
-
-function theMock(): GithubMock {
-  if (!mock) throw new Error("mock not started");
-  return mock;
-}
-
 beforeAll(async () => {
   mock = await startGithubMock();
   mock.on("POST", /\/login\/oauth\/access_token$/, () => ({ json: tokenBody }));
@@ -53,17 +43,11 @@ beforeAll(async () => {
 
 beforeEach(() => {
   tokenBody = { access_token: "gho_fake_token" };
-  mark = theMock().requests.length;
-});
-
-afterAll(async () => {
-  db?.close();
-  await mock?.close();
-  await stopAll();
+  mark = mock.requests.length;
 });
 
 function newReqs(): GithubMock["requests"] {
-  return theMock().requests.slice(mark);
+  return mock.requests.slice(mark);
 }
 
 function cb(query: string, cookie?: string): Promise<Res> {
@@ -72,18 +56,18 @@ function cb(query: string, cookie?: string): Promise<Res> {
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 function row(id: string): any {
-  return theDb().prepare("SELECT * FROM users WHERE id = ?").get(id);
+  return db.prepare("SELECT * FROM users WHERE id = ?").get(id);
 }
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 function byGh(id: number): any {
-  return theDb()
+  return db
     .prepare("SELECT * FROM users WHERE auth_provider = 'github' AND auth_provider_id = ?")
     .get(String(id));
 }
 
 function userCount(): number {
-  const r = theDb().prepare("SELECT count(*) AS n FROM users").get() as { n: number };
+  const r = db.prepare("SELECT count(*) AS n FROM users").get() as { n: number };
   return r.n;
 }
 
@@ -108,19 +92,6 @@ function signWith(
     .setIssuedAt(t.iat)
     .setExpirationTime(t.exp)
     .sign(new TextEncoder().encode(TEST_JWT_SECRET));
-}
-
-function expectSession(res: Res, n: number): string {
-  const c = cookies(res).get("token");
-  expect(c).toBeDefined();
-  expect(c?.value).not.toBe("");
-  expect(c?.attrs).toEqual({
-    "max-age": String(n),
-    path: "/",
-    httponly: true,
-    samesite: "Lax",
-  });
-  return c?.value ?? "";
 }
 
 function expectCleared(res: Res, name: string): void {
@@ -158,7 +129,7 @@ describe("GitHub OAuth callback", () => {
   });
 
   it("an invalid or expired connect token clears the OAuth cookies", async () => {
-    const u = createUser(theDb(), "Conn", { authProvider: "local" });
+    const u = createUser(db, "Conn", { authProvider: "local" });
     const expired = await signWith(
       { userId: u, state: "st", purpose: "connect-github" },
       { iat: nowS() - 1200, exp: nowS() - 600 },
@@ -243,7 +214,7 @@ describe("GitHub OAuth callback", () => {
     ghUser = gh(9003, "renamed", null, "https://example.invalid/a2.png", null);
     tokenBody = { access_token: "gho_second" };
     expect((await cb("code=abc&state=s7b", "oauth_state=s7b")).status).toBe(302);
-    const n = theDb()
+    const n = db
       .prepare("SELECT count(*) AS n FROM users WHERE auth_provider_id = '9003'")
       .get() as { n: number };
     expect(n.n).toBe(1);
@@ -274,7 +245,7 @@ describe("GitHub OAuth callback", () => {
     ghUser = gh(9100, "taken", null, "https://example.invalid/t.png", null);
     expect((await cb("code=abc&state=s9a", "oauth_state=s9a")).status).toBe(302);
     const u1 = byGh(9100).id;
-    const u2 = createUser(theDb(), "U2", { authProvider: "local" });
+    const u2 = createUser(db, "U2", { authProvider: "local" });
     const before = row(u2);
     const res = await cb("code=abc&state=s9b", await connectCookie(u2, "s9b"));
     expect(res.status).toBe(302);
@@ -285,7 +256,7 @@ describe("GitHub OAuth callback", () => {
   });
 
   it("connect links GitHub to the signed-in account and keeps its identity", async () => {
-    const u3 = createUser(theDb(), "Keep Me", { authProvider: "local" });
+    const u3 = createUser(db, "Keep Me", { authProvider: "local" });
     ghUser = gh(9200, "linked", "Other Name", "https://example.invalid/l.png", "x@example.com");
     const res = await cb("code=abc&state=s10", await connectCookie(u3, "s10"));
     expect(res.status).toBe(302);

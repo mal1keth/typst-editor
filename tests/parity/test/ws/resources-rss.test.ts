@@ -4,7 +4,6 @@
 // Twenty documents of about 5 MB of yrs memory each are opened and closed; once they unload and 10 s pass,
 // the server's RSS is at most idle + 40 MB.
 
-import { execFileSync } from "node:child_process";
 import { appendFileSync } from "node:fs";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import * as Y from "yjs";
@@ -12,18 +11,12 @@ import { authCookie } from "../../src/auth.js";
 import { createProject, createUser, openDb, type Db } from "../../src/db.js";
 import { startServer, stopAll, type TestServer } from "../../src/server.js";
 import { connect, updateFrame, type WsConn } from "../../src/ws.js";
+import { sleep, rssBytes } from "../../src/util.js";
 
 const MIB = 1024 * 1024;
 const DOCS = 20;
 // ~191 bytes of ledger per struct (limits.rs bytes_per_struct): 27,000 structs is about 5 MB.
 const STRUCTS = 27_000;
-const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
-
-/** The server's resident set in bytes (`ps`; the listener's pid from `lsof`). */
-function rssBytes(server: TestServer): number {
-  const pid = execFileSync("lsof", ["-t", "-sTCP:LISTEN", `-iTCP:${server.port}`]).toString().trim().split("\n")[0];
-  return Number(execFileSync("ps", ["-o", "rss=", "-p", pid]).toString().trim()) * 1024;
-}
 
 /** One update of about STRUCTS structs: "xy" appended and the "x" deleted, so no two structs merge. */
 function bigUpdate(): Uint8Array {
@@ -58,12 +51,7 @@ describe.skipIf(process.env.PARITY_FINAL_RUN !== "1" || process.platform !== "li
     cookie = await authCookie(ownerId);
   });
 
-  afterAll(async () => {
-    for (const c of conns) c.terminate();
-    db?.close();
-    await server?.stop();
-    await stopAll();
-  });
+  afterAll(stopAll);
 
   it("20 documents of about 5 MB, closed and unloaded, leave RSS within 40 MB of idle", async () => {
     const update = bigUpdate();

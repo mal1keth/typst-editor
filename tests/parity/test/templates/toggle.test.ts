@@ -1,24 +1,17 @@
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdirSync } from "node:fs";
 import { join } from "node:path";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { beforeAll, describe, expect, it } from "vitest";
 import { authCookie } from "../../src/auth.js";
-import { addCollaborator, createProject, createUser, openDb, projectDir, type Db } from "../../src/db.js";
-import { writeFakeTypst } from "../../src/fake-typst.js";
+import { addCollaborator, createProject, createUser, openDb, type Db } from "../../src/db.js";
+import { callsFor, writeFakeTypst } from "../../src/fake-typst.js";
 import { request, type Res } from "../../src/http.js";
-import { startServer, stopAll, type TestServer } from "../../src/server.js";
+import { scratchDir, startServer, type TestServer } from "../../src/server.js";
+import { sleep } from "../../src/util.js";
+import { until } from "../../src/ws.js";
 
 const GONE = { error: "This template is no longer available" };
 const NOT_A_TEMPLATE = { error: "Not a template" };
 const PNG_SIG = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
-
-interface Call {
-  pid: number;
-  cwd: string;
-  args: string[];
-  env: Record<string, string | null>;
-  packagePathEntries: string[] | null;
-}
 
 let T: string;
 let L: string;
@@ -26,45 +19,6 @@ let server: TestServer;
 let db: Db;
 let owner: string;
 let n = 0;
-
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
-async function waitFor(fn: () => boolean | Promise<boolean>, timeoutMs: number, label: string): Promise<void> {
-  const deadline = Date.now() + timeoutMs;
-  for (;;) {
-    if (await fn()) return;
-    if (Date.now() >= deadline) throw new Error("timed out: " + label);
-    await sleep(100);
-  }
-}
-
-function readCalls(log: string): Call[] {
-  let text: string;
-  try {
-    text = readFileSync(log, "utf8");
-  } catch {
-    return [];
-  }
-  return text
-    .split("\n")
-    .filter((line) => line.trim() !== "")
-    .map((line) => JSON.parse(line) as Call);
-}
-
-function realpathOr(p: string): string {
-  try {
-    return realpathSync(p);
-  } catch {
-    return p;
-  }
-}
-
-function callsFor(projectId: string): Call[] {
-  const dir = realpathSync(projectDir(server, projectId));
-  return readCalls(L).filter((c) => c.args.length >= 14 && realpathOr(c.args[2] ?? "") === dir);
-}
 
 function makeTemplate(isTemplate = true): { id: string; slug: string; name: string } {
   const slug = "toggle-" + ++n;
@@ -116,7 +70,7 @@ function row(id: string): ProjectRow {
 }
 
 beforeAll(async () => {
-  T = mkdtempSync(join(tmpdir(), "parity-k3-"));
+  T = scratchDir("parity-k3-");
   L = join(T, "calls.log");
   const pngDir = join(T, "png");
   mkdirSync(pngDir, { recursive: true });
@@ -124,12 +78,6 @@ beforeAll(async () => {
   server = await startServer({ env: { TYPST_BIN: png } });
   db = openDb(server);
   owner = createUser(db, "Template owner");
-});
-
-afterAll(async () => {
-  db.close();
-  await stopAll();
-  rmSync(T, { recursive: true, force: true });
 });
 
 describe("PATCH /api/projects/:projectId isTemplate", () => {
@@ -165,18 +113,17 @@ describe("PATCH /api/projects/:projectId isTemplate", () => {
     expect((await copyAs(t.slug, createUser(db, "Visitor"))).status).toBe(201);
 
     let thumb: Res | undefined;
-    await waitFor(
+    await until(
       async () => {
         thumb = await request(server, "GET", "/api/templates/" + t.slug + "/thumbnail.png");
         return thumb.status === 200;
       },
-      10000,
-      "thumbnail rendered",
+      "thumbnail rendered", 10000,
     );
     expect([...(thumb as Res).body.subarray(0, 8)]).toEqual(PNG_SIG);
 
     await sleep(500);
-    expect(callsFor(t.id).length).toBe(1);
+    expect(callsFor(server, L, t.id).length).toBe(1);
   });
 
   it("refuses anyone but the owner, even an admin collaborator", async () => {
@@ -206,7 +153,7 @@ describe("PATCH /api/projects/:projectId isTemplate", () => {
 
     expect(row(plain).is_template).toBe(0);
     await sleep(1000);
-    expect(callsFor(plain)).toEqual([]);
+    expect(callsFor(server, L, plain)).toEqual([]);
   });
 
   it("rejects a non-boolean isTemplate without changing anything", async () => {
@@ -233,7 +180,7 @@ describe("PATCH /api/projects/:projectId isTemplate", () => {
     expect(row(id).name).toBe("Renamed");
 
     await sleep(1000);
-    expect(callsFor(id)).toEqual([]);
+    expect(callsFor(server, L, id)).toEqual([]);
     const thumb = await request(server, "GET", "/api/templates/" + slug + "/thumbnail.png");
     expect(thumb.status).toBe(404);
   });

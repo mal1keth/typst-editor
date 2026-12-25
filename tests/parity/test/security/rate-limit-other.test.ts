@@ -1,27 +1,17 @@
 import { randomUUID } from "node:crypto";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { beforeAll, describe, expect, it } from "vitest";
 import { authCookie } from "../../src/auth.js";
 import { createUser, openDb, type Db } from "../../src/db.js";
 import { request, type Res } from "../../src/http.js";
-import { startServer, stopAll, type TestServer } from "../../src/server.js";
+import { startServer, type TestServer } from "../../src/server.js";
 
 let server: TestServer;
-let db: Db | undefined;
+let db!: Db;
 
 beforeAll(async () => {
   server = await startServer();
   db = openDb(server);
 });
-
-afterAll(async () => {
-  db?.close();
-  await stopAll();
-});
-
-function theDb(): Db {
-  if (!db) throw new Error("db not opened");
-  return db;
-}
 
 function post(
   path: string,
@@ -167,7 +157,7 @@ describe("register and set-password rate limits", () => {
 
   it("limits set-password per IP", async () => {
     const cookie = await authCookie(
-      createUser(theDb(), "SP", { authProvider: "local" })
+      createUser(db, "SP", { authProvider: "local" })
     );
     for (let i = 0; i < 10; i++) {
       const res = await post(
@@ -213,7 +203,7 @@ describe("register and set-password rate limits", () => {
 describe("other routes are not limited", () => {
   it("health, logout and me never return 429", async () => {
     const cookie = await authCookie(
-      createUser(theDb(), "Other", { authProvider: "local" })
+      createUser(db, "Other", { authProvider: "local" })
     );
     const headers = { "x-forwarded-for": "9.9.9.9" };
     for (let i = 0; i < 25; i++) {

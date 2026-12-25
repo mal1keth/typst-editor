@@ -1,17 +1,10 @@
 import { existsSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { beforeAll, describe, expect, it } from "vitest";
 import { authCookie } from "../../src/auth.js";
-import {
-  createProject,
-  createShareLink,
-  createUser,
-  openDb,
-  projectDir,
-  type Db,
-} from "../../src/db.js";
+import { createProject, createShareLink, createUser, openDb, projectDir, type Db } from "../../src/db.js";
 import { request, type Res } from "../../src/http.js";
-import { startServer, stopAll, type TestServer } from "../../src/server.js";
+import { startServer, type TestServer } from "../../src/server.js";
 
 let server: TestServer;
 let db: Db | undefined;
@@ -29,11 +22,6 @@ beforeAll(async () => {
   cookie = await authCookie(owner);
   shareToken = createShareLink(db, P, owner, { permission: "read" });
   writeFileSync(join(server.dataDir, "secret.txt"), "TOP SECRET");
-});
-
-afterAll(async () => {
-  db?.close();
-  await stopAll();
 });
 
 function req(method: string, path: string, body?: unknown): Promise<Res> {

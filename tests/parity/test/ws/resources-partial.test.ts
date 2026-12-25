@@ -13,6 +13,7 @@ import { authCookie } from "../../src/auth.js";
 import { createProject, createShareLink, createUser, openDb, type Db } from "../../src/db.js";
 import { startServer, stopAll, type TestServer } from "../../src/server.js";
 import { connect, syncDoc, updateFrame } from "../../src/ws.js";
+import { rssBytes } from "../../src/util.js";
 
 const FILE = "main.typ";
 const KIB = 1024;
@@ -77,8 +78,6 @@ describe("D-101: stalled partial frames are dropped", () => {
 
   afterAll(async () => {
     for (const s of sockets) s.terminate();
-    db?.close();
-    await server?.stop();
     await stopAll();
   });
 
@@ -176,8 +175,6 @@ describe("D-121.1/D-121.2: partial frames under ping and budget attacks", () => 
 
   afterAll(async () => {
     for (const s of sockets) s.terminate();
-    db?.close();
-    await server?.stop();
     await stopAll();
   });
 
@@ -259,8 +256,6 @@ describe("D-130.1: eviction picks the IP holding the most, then its slowest hold
 
   afterAll(async () => {
     for (const s of sockets) s.terminate();
-    db?.close();
-    await server?.stop();
     await stopAll();
   });
 
@@ -347,8 +342,6 @@ describe("D-134.1: a steadily progressing upload is never evicted while a stalle
 
   afterAll(async () => {
     for (const s of sockets) s.terminate();
-    db?.close();
-    await server?.stop();
     await stopAll();
   });
 
@@ -433,8 +426,6 @@ describe("D-208: among protected holders the slowest is evicted first", () => {
 
   afterAll(async () => {
     for (const s of sockets) s.terminate();
-    db?.close();
-    await server?.stop();
     await stopAll();
   });
 
@@ -490,12 +481,6 @@ describe("D-208: among protected holders the slowest is evicted first", () => {
   }, 60_000);
 });
 
-/** The server's resident set in bytes (`ps`; the listener's pid from `lsof`). */
-function rssBytes(server: TestServer): number {
-  const pid = execFileSync("lsof", ["-t", "-sTCP:LISTEN", `-iTCP:${server.port}`]).toString().trim().split("\n")[0];
-  return Number(execFileSync("ps", ["-o", "rss=", "-p", pid]).toString().trim()) * KIB;
-}
-
 /**
  * R7-PD diagnostics, printed on pass too: the RSS numbers, and from the server's debug log
  * (partial.rs) the highest Σ partial bytes with the bytes drawn and the ledger's total then,
@@ -535,8 +520,6 @@ describe.skipIf(process.env.PARITY_FINAL_RUN !== "1")(
 
     afterAll(async () => {
       for (const s of sockets) s.terminate();
-      db?.close();
-      await server?.stop();
       await stopAll();
     });
 
@@ -590,8 +573,6 @@ describe.skipIf(process.env.PARITY_FINAL_RUN !== "1")(
 
     afterAll(async () => {
       for (const s of sockets) s.terminate();
-      db?.close();
-      await server?.stop();
       await stopAll();
     });
 
@@ -666,9 +647,7 @@ describe.skipIf(process.env.PARITY_FINAL_RUN !== "1")(
     const CHARS = 2_000_000;
     const PARTS = 128;
 
-    afterAll(async () => {
-      await stopAll();
-    });
+    afterAll(stopAll);
 
     async function savedSeq(c: ReturnType<typeof connect>, seq: number): Promise<void> {
       let after = 0;

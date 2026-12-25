@@ -1,5 +1,5 @@
 // Opening a file, the save timer, guest caps, write failures, GC and history on save.
-import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
+import { afterEach, beforeAll, describe, expect, it } from "vitest";
 import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import * as Y from "yjs";
@@ -15,9 +15,10 @@ import {
   type Db,
 } from "../../src/db.js";
 import { request } from "../../src/http.js";
-import { startServer, stopAll, type TestServer } from "../../src/server.js";
+import { startServer, type TestServer } from "../../src/server.js";
 import { closeClients, edit, loadWebClient, openClient, shim, type } from "../../src/web-client.js";
 import { connect, docText, settle, syncDoc, textHash, until, updateFrame, type ConnectOptions, type WsConn } from "../../src/ws.js";
+import { sleep } from "../../src/util.js";
 
 const GUEST_MAX_FILE_BYTES = 5 * 1024 * 1024;
 const GUEST_MAX_PROJECT_BYTES = 20 * 1024 * 1024;
@@ -39,7 +40,6 @@ let fast: TestServer;
 let timer: TestServer;
 let gc: TestServer;
 let db: Db;
-const conns: WsConn[] = [];
 
 beforeAll(async () => {
   [fast, timer, gc] = await Promise.all([
@@ -56,12 +56,6 @@ afterEach(() => {
   shim.reset();
 });
 
-afterAll(async () => {
-  for (const c of conns) c.terminate();
-  db?.close();
-  await stopAll();
-});
-
 /** Another handle on a server's database (one per server: each has its own data dir). */
 const dbs = new Map<TestServer, Db>();
 function dbOf(server: TestServer): Db {
@@ -75,9 +69,7 @@ function dbOf(server: TestServer): Db {
 }
 
 function open(server: TestServer, projectId: string, file: string, opts: ConnectOptions = {}): WsConn {
-  const c = connect(server, projectId, file, opts);
-  conns.push(c);
-  return c;
+  return connect(server, projectId, file, opts);
 }
 
 /** Opens, waits for the first sync and returns the connection with the client's copy of the document. */
@@ -98,8 +90,6 @@ function insert(conn: WsConn, doc: Y.Doc, at: number, text: string, seq?: number
   doc.getText("content").insert(at, text);
   conn.sendRaw(updateFrame(Y.encodeStateAsUpdate(doc, before), { seq }));
 }
-
-const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
 function diskOf(server: TestServer, projectId: string, file = "main.typ"): string | null {
   try {

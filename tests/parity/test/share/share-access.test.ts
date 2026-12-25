@@ -1,15 +1,8 @@
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { beforeAll, describe, expect, it } from "vitest";
 import { authCookie } from "../../src/auth.js";
-import {
-  addCollaborator,
-  createProject,
-  createShareLink,
-  createUser,
-  openDb,
-  type Db,
-} from "../../src/db.js";
+import { addCollaborator, createProject, createShareLink, createUser, openDb, type Db } from "../../src/db.js";
 import { request } from "../../src/http.js";
-import { startServer, stopAll, type TestServer } from "../../src/server.js";
+import { startServer, type TestServer } from "../../src/server.js";
 
 const PNG10 = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0xff]);
 const PROJECT_KEYS = [
@@ -71,11 +64,6 @@ beforeAll(async () => {
   tExhausted = createShareLink(db, P, O, { maxUses: 2, useCount: 2 });
   tLastUse = createShareLink(db, P, O, { maxUses: 3, useCount: 2 });
   tSingle = createShareLink(db, P, O, { permission: "write", maxUses: 1 });
-});
-
-afterAll(async () => {
-  db.close();
-  await stopAll();
 });
 
 interface LinkRow {

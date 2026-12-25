@@ -7,19 +7,18 @@ import { addCollaborator, createProject, createShareLink, createUser, openDb, ty
 import { request } from "../../src/http.js";
 import { startServer, stopAll, type TestServer } from "../../src/server.js";
 import { connect, type ConnectOptions, type WsConn } from "../../src/ws.js";
+import { sleep } from "../../src/util.js";
 
 const FILE = "main.typ";
 const KIB = 1024;
 const WRITER_MAX = 8 * 1024 * KIB;
 const OPEN = 1;
-const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
 describe("D-101/D-102: per-permission transport limits", () => {
   let server: TestServer;
   let db: Db;
   let ownerId: string;
   let ownerCookie: string;
-  const sockets: WsConn[] = [];
 
   beforeAll(async () => {
     server = await startServer({ realBudgets: true /* D-224: this file tests budgets. */, env: { YJS_SAVE_DEBOUNCE_MS: "60000", YJS_GC_MS: "60000" } });
@@ -28,17 +27,10 @@ describe("D-101/D-102: per-permission transport limits", () => {
     ownerCookie = await authCookie(ownerId);
   });
 
-  afterAll(async () => {
-    for (const s of sockets) s.terminate();
-    db?.close();
-    await server?.stop();
-    await stopAll();
-  });
+  afterAll(stopAll);
 
   function open(projectId: string, opts: ConnectOptions): WsConn {
-    const c = connect(server, projectId, FILE, opts);
-    sockets.push(c);
-    return c;
+    return connect(server, projectId, FILE, opts);
   }
 
   async function readerSocket(): Promise<WsConn> {

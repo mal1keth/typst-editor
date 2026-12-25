@@ -5,31 +5,22 @@
 // attached.
 // D-121.3: a document is charged to the key that created it until it unloads, and an
 // unedited missing-path document unloads as soon as its last socket leaves (no 60 s GC delay).
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { beforeAll, describe, expect, it } from "vitest";
 import { authCookie } from "../../src/auth.js";
 import { createProject, createShareLink, createUser, openDb, type Db } from "../../src/db.js";
-import { startServer, stopAll, type TestServer } from "../../src/server.js";
+import { startServer, type TestServer } from "../../src/server.js";
 import { connect, type ConnectOptions, type WsConn } from "../../src/ws.js";
 
 let server: TestServer;
 let db: Db;
-const conns: WsConn[] = [];
 
 beforeAll(async () => {
   server = await startServer({ realBudgets: true /* D-224: this file tests budgets. */, env: { YJS_SAVE_DEBOUNCE_MS: "200", YJS_GC_MS: "60000" } });
   db = openDb(server);
 });
 
-afterAll(async () => {
-  for (const c of conns) c.terminate();
-  db.close();
-  await stopAll();
-});
-
 function open(projectId: string, file: string, opts: ConnectOptions): WsConn {
-  const c = connect(server, projectId, file, opts);
-  conns.push(c);
-  return c;
+  return connect(server, projectId, file, opts);
 }
 
 /** "synced", or the close as "<code> <reason>". */

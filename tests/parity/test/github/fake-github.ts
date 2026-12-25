@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { expect } from 'vitest';
 import type { GithubMock } from '../../src/github-mock.js';
 
 export interface TreeEntry {
@@ -51,6 +52,14 @@ interface FailRule {
   pathPattern: RegExp;
   status: number;
   message: string;
+}
+
+/** Every request carries the user's token and a user agent. */
+export function checkAuth(reqs: FakeRequest[], token: string): void {
+  for (const r of reqs) {
+    expect(r.headers.authorization).toMatch(new RegExp('^(token|bearer) ' + token + '$', 'i'));
+    expect(r.headers['user-agent']).toBeTruthy();
+  }
 }
 
 export function sha1Hex(data: string | Buffer): string {

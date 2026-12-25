@@ -208,12 +208,10 @@ const OLD_SCHEMA_SQL = `
 `;
 
 const dirs: string[] = [];
-const dbs: Db[] = [];
 let s: TestServer;
 let db: Db;
 
 function track(d: Db): Db {
-  dbs.push(d);
   return d;
 }
 
@@ -223,13 +221,6 @@ beforeAll(async () => {
 });
 
 afterAll(async () => {
-  for (const d of dbs) {
-    try {
-      d.close();
-    } catch {
-      // already closed
-    }
-  }
   await stopAll();
   for (const d of dirs) rmSync(d, { recursive: true, force: true });
 });

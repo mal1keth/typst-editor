@@ -3,22 +3,15 @@ import { request as httpRequest, type ClientRequest, type IncomingMessage } from
 import { mkdirSync, readFileSync, existsSync, readdirSync } from "node:fs";
 import { randomBytes } from "node:crypto";
 import { join } from "node:path";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { beforeAll, describe, expect, it } from "vitest";
 import * as Y from "yjs";
 import { authCookie } from "../../src/auth.js";
-import {
-  addCollaborator,
-  createGuest,
-  createProject,
-  createUser,
-  openDb,
-  projectDir,
-  type Db,
-} from "../../src/db.js";
+import { addCollaborator, createGuest, createProject, createUser, openDb, projectDir, type Db } from "../../src/db.js";
 import { request, type Res } from "../../src/http.js";
-import { startServer, stopAll, type TestServer } from "../../src/server.js";
-import { connect, serverText, syncDoc, until, updateFrame, type WsConn } from "../../src/ws.js";
+import { startServer, type TestServer } from "../../src/server.js";
+import { connect, serverText, syncDoc, until, updateFrame } from "../../src/ws.js";
 import { makeZip, readZip, type ZipEntry } from "../../src/zip.js";
+import { sleep } from "../../src/util.js";
 
 const MIB = 1024 * 1024;
 const PNG10 = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0xff]);
@@ -27,7 +20,6 @@ let server: TestServer;
 let db: Db;
 let owner: string;
 let cookie: string;
-const conns: WsConn[] = [];
 
 beforeAll(async () => {
   server = await startServer({ env: { YJS_SAVE_DEBOUNCE_MS: "60000", YJS_GC_MS: "60000" } });
@@ -35,12 +27,6 @@ beforeAll(async () => {
   owner = createUser(db, "Owner");
   cookie = await authCookie(owner);
 }, 90_000);
-
-afterAll(async () => {
-  for (const c of conns) c.terminate();
-  db?.close();
-  await stopAll();
-});
 
 const projectCount = (): number => (db.prepare("SELECT count(*) AS n FROM projects").get() as { n: number }).n;
 const dirCount = (): number => readdirSync(join(server.dataDir, "projects")).length;
@@ -114,7 +100,6 @@ describe("zip export (D-312)", () => {
   it("puts a dirty open document's live text in the archive", async () => {
     const id = createProject(server, db, owner, { "main.typ": "base" });
     const conn = connect(server, id, "main.typ", { cookie });
-    conns.push(conn);
     const doc = syncDoc(await conn.next("sync", { ms: 10_000 }));
     const before = Y.encodeStateVector(doc);
     doc.getText("content").insert(0, "LIVE ");
@@ -531,10 +516,6 @@ describe("streaming exports: evict the slowest, per-IP share (D-326)", () => {
     sdb = openDb(srv);
   }, 90_000);
 
-  afterAll(() => {
-    sdb?.close();
-  });
-
   interface Exporter {
     id: string;
     cookie: string;
@@ -595,8 +576,6 @@ describe("streaming exports: evict the slowest, per-IP share (D-326)", () => {
 
   const exportOf = (e: Exporter): Promise<Res> =>
     request(srv, "GET", `/api/projects/${e.id}/zip`, { cookie: e.cookie, headers: { "x-real-ip": e.ip } });
-
-  const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
 
   it("evicts stalled exports to serve a new one in full", async () => {
     const [s1, s2, v] = [await mkExporter("Stalled 1"), await mkExporter("Stalled 2"), await mkExporter("Victim V")];
@@ -668,16 +647,11 @@ describe("only moving streams are protected; large builds are rate-limited (D-32
   let sdb: Db;
   let ipSeq = 0;
   const freshIp = (): string => `10.27.${Math.floor(++ipSeq / 250)}.${(ipSeq % 250) + 1}`;
-  const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
 
   beforeAll(async () => {
     srv = await startServer({ env: { EXPORT_TEST_LIMITS: LIMITS } });
     sdb = openDb(srv);
   }, 90_000);
-
-  afterAll(() => {
-    sdb?.close();
-  });
 
   interface Exporter {
     id: string;

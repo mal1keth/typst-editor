@@ -27,10 +27,7 @@ describe("upload and duplicate check the account quota", () => {
     db = openDb(server);
   }, 90_000);
 
-  afterAll(async () => {
-    db?.close();
-    await stopAll();
-  });
+  afterAll(stopAll);
 
   const bin = (n: number) => Buffer.alloc(n, 1);
   async function fresh(files: Record<string, string | Buffer>) {
@@ -146,10 +143,7 @@ describe("refused uploads never lower the account usage", () => {
     db = openDb(server);
   }, 90_000);
 
-  afterAll(async () => {
-    db?.close();
-    await stopAll();
-  });
+  afterAll(stopAll);
 
   it("uploads refused 429 by the write budget leave room for nothing more than the quota", async () => {
     const user = createUser(db, "Bypass owner");

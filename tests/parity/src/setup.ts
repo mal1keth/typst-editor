@@ -1,11 +1,9 @@
 import { afterAll } from "vitest";
-import { killTrackedGroups, stopAll } from "./server.js";
+import { endFile, killTrackedGroups } from "./server.js";
 
-// Safety net for every test file: stop what a file forgot, and on process exit SIGKILL any
-// server process group that is still running.
-afterAll(async () => {
-  await stopAll();
-});
+// Every test file: stop what it started, and on process exit SIGKILL any server process group
+// that is still running.
+afterAll(endFile);
 
 process.on("exit", () => {
   killTrackedGroups();

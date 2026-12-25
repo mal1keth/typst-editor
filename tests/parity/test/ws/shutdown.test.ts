@@ -1,22 +1,16 @@
 // What open sockets and documents see when the server is stopped with SIGTERM (D-025): every socket gets 1001 "Server shutting down", dirty documents are
 // written before the process exits, and the listener takes no new sockets.
-import { afterAll, describe, expect, it } from "vitest";
+import { describe, expect, it } from "vitest";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import * as Y from "yjs";
 import { authCookie } from "../../src/auth.js";
 import { createProject, createUser, openDb, projectDir } from "../../src/db.js";
-import { startServer, stopAll, type TestServer } from "../../src/server.js";
+import { startServer, type TestServer } from "../../src/server.js";
 import { connect, docText, syncDoc, updateFrame, type WsConn } from "../../src/ws.js";
 
 const SHUTTING_DOWN = "Server shutting down";
 
-const conns: WsConn[] = [];
-
-afterAll(async () => {
-  for (const c of conns) c.terminate();
-  await stopAll();
-});
 
 /** A server whose documents would not save or unload on their own during a test. */
 function slowSaver(): Promise<TestServer> {
@@ -36,9 +30,7 @@ async function world(server: TestServer): Promise<{ projectId: string; cookie: s
 }
 
 function open(server: TestServer, projectId: string, cookie: string): WsConn {
-  const c = connect(server, projectId, "main.typ", { cookie });
-  conns.push(c);
-  return c;
+  return connect(server, projectId, "main.typ", { cookie });
 }
 
 function disk(server: TestServer, projectId: string): string {

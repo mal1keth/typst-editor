@@ -1,17 +1,17 @@
 import { mkdirSync, readFileSync, truncateSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { beforeAll, describe, expect, it } from 'vitest';
 import { authCookie } from '../../src/auth.js';
 import { addCollaborator, createProject, createUser, openDb, projectDir, type Db } from '../../src/db.js';
 import { startGithubMock, type GithubMock } from '../../src/github-mock.js';
 import { request } from '../../src/http.js';
-import { startServer, stopAll, type TestServer } from '../../src/server.js';
-import { FakeGithub, decodedRef, gitBlobSha, type FakeRequest } from './fake-github.js';
+import { startServer, type TestServer } from '../../src/server.js';
+import { checkAuth, decodedRef, FakeGithub, type FakeRequest, gitBlobSha } from "./fake-github.js";
+import { sleep } from "../../src/util.js";
 
 const TOKEN = 'gho_owner';
 const PNG10 = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0xff]);
 const ISO_TS = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
-const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const byPath = (a: { path: string }, b: { path: string }) =>
   a.path < b.path ? -1 : a.path > b.path ? 1 : 0;
 
@@ -36,19 +36,6 @@ beforeAll(async () => {
   ownerCookie = await authCookie(O);
   noTokenCookie = await authCookie(N);
 });
-
-afterAll(async () => {
-  db.close();
-  await stopAll();
-  await mock.close();
-});
-
-function checkAuth(reqs: FakeRequest[]): void {
-  for (const r of reqs) {
-    expect(r.headers.authorization).toMatch(new RegExp('^(token|bearer) ' + TOKEN + '$', 'i'));
-    expect(r.headers['user-agent']).toBeTruthy();
-  }
-}
 
 function post(p: string, body: unknown, cookie = ownerCookie) {
   return request(server, 'POST', `/api/github/projects/${p}/github/push`, { cookie, json: body });
@@ -105,7 +92,7 @@ describe('POST /api/github/projects/:id/github/push', () => {
     });
     expect('skippedFiles' in body).toBe(false);
     const logged = fake.log.slice(start);
-    checkAuth(logged);
+    checkAuth(logged, TOKEN);
     expect(logged.some((r) => r.method === 'GET' && decodedRef(r.path) === 'heads/main')).toBe(true);
     expect(
       logged.some((r) => r.method === 'GET' && r.path.split('?')[0].endsWith('/git/commits/' + c1)),
@@ -185,7 +172,7 @@ describe('POST /api/github/projects/:id/github/push', () => {
       remoteSha: c2,
     });
     const logged = fake.log.slice(start);
-    checkAuth(logged);
+    checkAuth(logged, TOKEN);
     expect(writes(logged)).toEqual([]);
     expect(lastSync(P).s).toBe(c1);
   });
@@ -199,7 +186,7 @@ describe('POST /api/github/projects/:id/github/push', () => {
     expect(res.status).toBe(400);
     expect(res.json()).toEqual({ error: 'Nothing to push — all files match remote.' });
     const logged = fake.log.slice(start);
-    checkAuth(logged);
+    checkAuth(logged, TOKEN);
     expect(writes(logged)).toEqual([]);
   });
 
@@ -254,7 +241,7 @@ describe('POST /api/github/projects/:id/github/push', () => {
       fake.clearFailures();
     }
     const logged = fake.log.slice(start);
-    checkAuth(logged);
+    checkAuth(logged, TOKEN);
     expect(logged.some((r) => r.method === 'PATCH')).toBe(false);
     expect(lastSync(P).s).toBe(c);
   });
@@ -277,7 +264,7 @@ describe('POST /api/github/projects/:id/github/push', () => {
       deletedFiles: 0,
       skippedFiles: ['huge.bin'],
     });
-    checkAuth(fake.log.slice(start));
+    checkAuth(fake.log.slice(start), TOKEN);
     expect(fake.createdBlobs.length - blobs0).toBe(1);
     expect(fake.createdTrees.at(-1)!.tree).toEqual([
       { path: 'main.typ', mode: '100644', type: 'blob', sha: gitBlobSha('b\n') },

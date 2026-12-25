@@ -1,5 +1,5 @@
 // Sessions and save acknowledgements, over raw sockets.
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { beforeAll, describe, expect, it } from "vitest";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import * as Y from "yjs";
@@ -14,9 +14,10 @@ import {
   projectDir,
   type Db,
 } from "../../src/db.js";
-import { startServer, stopAll, type TestServer } from "../../src/server.js";
+import { startServer, type TestServer } from "../../src/server.js";
 import { restart } from "../../src/web-client.js";
 import { connect, docText, settle, syncDoc, textHash, until, updateFrame, type ConnectOptions, type WsConn } from "../../src/ws.js";
+import { sleep } from "../../src/util.js";
 
 const GUEST_MAX_FILE_BYTES = 5 * 1024 * 1024;
 const FILE = "main.typ";
@@ -29,7 +30,6 @@ let srv: TestServer;
 let keep: TestServer;
 let timer: TestServer;
 const dbs = new Map<TestServer, Db>();
-const conns: WsConn[] = [];
 
 beforeAll(async () => {
   [srv, keep, timer] = await Promise.all([
@@ -38,12 +38,6 @@ beforeAll(async () => {
     startServer({ env: { YJS_SAVE_DEBOUNCE_MS: "1000", YJS_GC_MS: "60000" } }),
   ]);
 }, 90_000);
-
-afterAll(async () => {
-  for (const c of conns) c.terminate();
-  for (const d of dbs.values()) d.close();
-  await stopAll();
-});
 
 function dbOf(server: TestServer): Db {
   let d = dbs.get(server);
@@ -60,12 +54,8 @@ const ownerCookies = new Map<string, string>();
 function open(server: TestServer, projectId: string, opts: ConnectOptions = {}, file = FILE): WsConn {
   const withDefault =
     opts.cookie === undefined && opts.shareToken === undefined ? { ...opts, cookie: ownerCookies.get(projectId) } : opts;
-  const c = connect(server, projectId, file, withDefault);
-  conns.push(c);
-  return c;
+  return connect(server, projectId, file, withDefault);
 }
-
-const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
 /** A real user who owns a project with `files`, and the cookie. */
 async function owned(

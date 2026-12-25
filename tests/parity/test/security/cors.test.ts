@@ -1,6 +1,6 @@
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { beforeAll, describe, expect, it } from "vitest";
 import { request } from "../../src/http.js";
-import { startServer, stopAll, type TestServer } from "../../src/server.js";
+import { startServer, type TestServer } from "../../src/server.js";
 
 const ALLOWED = "http://localhost:5173";
 const OTHER_APP = "https://app.example";
@@ -17,10 +17,6 @@ beforeAll(async () => {
     startServer({ env: { CORS_ORIGIN: OTHER_APP } }),
     startServer({ env: { CORS_ORIGIN: `${OTHER_APP}/` } }),
   ]);
-});
-
-afterAll(async () => {
-  await stopAll();
 });
 
 function tokens(h: string | undefined): string[] {

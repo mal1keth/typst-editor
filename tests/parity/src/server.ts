@@ -288,7 +288,34 @@ async function startOnce(opts: StartOptions, port: number, retryable: boolean): 
   return server;
 }
 
+const closers = new Set<() => void>();
+/** `close` runs at the next stopAll(), before the servers stop, unless the returned function has been called. */
+export function beforeStop(close: () => void): () => void {
+  closers.add(close);
+  return () => void closers.delete(close);
+}
+
+const cleanups: (() => unknown)[] = [];
+/** `clean` runs when the test file is over, after its servers have stopped (setup.ts). */
+export const atEnd = (clean: () => unknown) => void cleanups.push(clean);
+
+/** A temporary directory, removed when the test file is over. */
+export function scratchDir(prefix: string): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  atEnd(() => rmSync(dir, { recursive: true, force: true }));
+  return dir;
+}
+
+/** After the last test of a file: stops everything it started. */
+export async function endFile(): Promise<void> {
+  await stopAll();
+  for (const clean of cleanups.splice(0).reverse()) await clean();
+}
+
+/** Closes the sockets and databases opened so far and stops every server. */
 export async function stopAll(): Promise<void> {
+  for (const close of closers) close();
+  closers.clear();
   const entries = [...running];
   await Promise.all(entries.map((e) => e.stop().catch(() => undefined)));
   for (const e of entries) {
