@@ -1,8 +1,7 @@
-import "@/test/dom";
+import { editorView } from "@/test/editor";
 import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from "vitest";
-import { EditorState, EditorSelection, Prec } from "@codemirror/state";
-import { EditorView, keymap } from "@codemirror/view";
-import { editorExtensions } from "@/components/Editor/editorExtensions";
+import { EditorSelection, Prec } from "@codemirror/state";
+import { keymap } from "@codemirror/view";
 import { formatKeymap } from "@/components/Editor/formatKeymap";
 import {
   filePaneAriaKeyShortcuts,
@@ -20,7 +19,6 @@ import {
 
 let toggle: Mock<() => void>;
 let remove: (() => void) | null = null;
-const views: EditorView[] = [];
 
 function install(isMac = false) {
   remove?.();
@@ -34,21 +32,10 @@ beforeEach(() => {
 afterEach(() => {
   remove?.();
   remove = null;
-  for (const v of views.splice(0)) v.destroy();
   document.body.replaceChildren();
 });
 
-function editor(doc: string) {
-  const view = new EditorView({
-    state: EditorState.create({
-      doc,
-      extensions: [...editorExtensions({ readOnly: false }), Prec.high(keymap.of(formatKeymap))],
-    }),
-    parent: document.body,
-  });
-  views.push(view);
-  return view;
-}
+const editor = (doc: string) => editorView(doc, [Prec.high(keymap.of(formatKeymap))]);
 
 function press(target: EventTarget, key: string, mods: KeyboardEventInit = {}) {
   const event = new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true, ...mods });

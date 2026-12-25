@@ -1,6 +1,6 @@
 # Why honest replace-all was slow on yrs: root cause and patch design
 
-Context: [yrs-vs-yjs.md](yrs-vs-yjs.md) and [yrs-deletesplits.md](yrs-deletesplits.md). A replace-all of
+Context: [yrs-deletesplits.md](yrs-deletesplits.md). A replace-all of
 9,000 matches on a 30k-edit document took 205-224 ms to apply in yrs 0.28.2 with the first two patches
 (the split patch, D-047, and the inspect patch), and 1,024 ms in Yjs 13.6.29. File references are to the
 vendored crate, `rust-server/vendor/yrs/src/...`. "Before" means the crate with the first two patches;
@@ -116,7 +116,7 @@ with 8-byte pointers. On the replace-all 9,000 case Yjs takes 1,024 ms, yrs 213 
 ## 8. Results
 
 The full tables (typing, load, encode, attacks, memory) are in
-[yrs-vs-yjs.md](yrs-vs-yjs.md#the-yrs-patch-for-block-list-splits-before-and-after). Final runs on a quiet
+`git show fe90ae6:rust-server/docs/yrs-vs-yjs.md`. Final runs on a quiet
 machine (load 3-7 on 8 cores), apply ms, median of 3 fresh processes:
 
 | shape | before | after | before ÷ after |

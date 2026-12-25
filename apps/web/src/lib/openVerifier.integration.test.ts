@@ -1,69 +1,20 @@
-import "@/test/dom";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { FakeSource, bound, editorView } from "@/test/editor";
+import { describe, expect, it, vi } from "vitest";
 import * as Y from "yjs";
-import { EditorState } from "@codemirror/state";
-import { EditorView } from "@codemirror/view";
-import { editorExtensions } from "@/components/Editor/editorExtensions";
-import { bindEditor, type EditorBinding, type TextSource } from "./collaboration/editor-binding";
+import type { EditorView } from "@codemirror/view";
 import { createOpenVerifier } from "./openVerifier";
-
-// jsdom lacks layout methods CodeMirror measures with.
-const zeroRect = () =>
-  ({ x: 0, y: 0, top: 0, left: 0, right: 0, bottom: 0, width: 0, height: 0, toJSON() {} }) as DOMRect;
-if (!Range.prototype.getClientRects) {
-  Range.prototype.getClientRects = () => [] as unknown as DOMRectList;
-}
-if (!Range.prototype.getBoundingClientRect) {
-  Range.prototype.getBoundingClientRect = zeroRect;
-}
-if (!Element.prototype.getClientRects) {
-  Element.prototype.getClientRects = () => [] as unknown as DOMRectList;
-}
-
-class FakeSource implements TextSource {
-  isSynced = false;
-  listeners = new Set<() => void>();
-  constructor(public ytext: Y.Text) {}
-  text() {
-    return this.ytext;
-  }
-  synced() {
-    return this.isSynced;
-  }
-  onSync(listener: () => void) {
-    this.listeners.add(listener);
-    return () => {
-      this.listeners.delete(listener);
-    };
-  }
-  fireSync() {
-    this.isSynced = true;
-    for (const l of [...this.listeners]) l();
-  }
-}
 
 const PROJECT = "proj";
 const PATH = "ch.typ";
 const C = "alpha\nbeta\n";
 const S = "alpha\nbeta gamma\n";
 
-const views: EditorView[] = [];
-const bindings: EditorBinding[] = [];
-afterEach(() => {
-  for (const b of bindings.splice(0)) b.destroy();
-  for (const v of views.splice(0)) v.destroy();
-});
-
 function setup(serverText: string) {
   const doc = new Y.Doc();
   const ytext = doc.getText("t");
   ytext.insert(0, serverText);
-  const source = new FakeSource(ytext);
-  const view = new EditorView({
-    state: EditorState.create({ doc: C, extensions: editorExtensions({ readOnly: false }) }),
-    parent: document.body,
-  });
-  views.push(view);
+  const source = new FakeSource(ytext, false);
+  const view = editorView(C);
   const onVerified = vi.fn();
   const onMismatch = vi.fn();
   let resolveFetch!: (s: string) => void;
@@ -75,7 +26,7 @@ function setup(serverText: string) {
   );
   const verifier = createOpenVerifier({ fetchText, onVerified, onMismatch, online: null });
   verifier.openUnverified(PROJECT, PATH, C);
-  bindings.push(bindEditor(view, source, {}));
+  bound(view, source, {});
   const flush = () => new Promise((r) => setTimeout(r, 20));
   return {
     view,
@@ -84,7 +35,8 @@ function setup(serverText: string) {
     verifier,
     flush,
     sync: () => {
-      source.fireSync();
+      source.isSynced = true;
+      source.fire();
       verifier.markSynced(PATH);
     },
     resolve: (s: string) => resolveFetch(s),

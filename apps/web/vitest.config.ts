@@ -15,7 +15,7 @@ export default defineConfig({
   },
   test: {
     environment: "node",
-    // SWARM-PATCH(B4): component tests are .test.tsx and were not picked up
+    // Component tests are .test.tsx.
     include: ["src/**/*.test.{ts,tsx}"],
     server: { deps: { inline: ["codemirror-lang-typst"] } },
   },

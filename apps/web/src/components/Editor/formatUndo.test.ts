@@ -1,32 +1,22 @@
-import "@/test/dom";
+import { FakeSource, bound, editorView } from "@/test/editor";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import * as Y from "yjs";
-import { EditorState, EditorSelection, Prec } from "@codemirror/state";
-import { EditorView, keymap, runScopeHandlers } from "@codemirror/view";
+import { EditorSelection, Prec } from "@codemirror/state";
+import { type EditorView, keymap, runScopeHandlers } from "@codemirror/view";
 import { SearchQuery, replaceAll, replaceNext, setSearchQuery } from "@codemirror/search";
-import { editorExtensions } from "./editorExtensions";
 import { formatKeymap } from "./formatKeymap";
 import { applyFormat, toggleCommentIsolated } from "./formatRun";
 import { bold, italic, math, insertReference, setHeading, setTextColour, toggleList, type FormatFn } from "./formatCommands";
-import { bindEditor, type EditorBinding, type TextSource } from "@/lib/collaboration/editor-binding";
 
 // Builds the editor the way EditorPanel does: editorExtensions + Prec.high(formatKeymap), bound to a Y.Text by bindEditor.
 // Timing: lib0/time binds Date.now at load, so vi.setSystemTime does NOT move Yjs's clock. A capture boundary is made
 // by rewinding um.lastChange past captureTimeout. No stopCapturing() in the test.
 
-function source(ytext: Y.Text): TextSource {
-  return { text: () => ytext, synced: () => true, onSync: () => () => {} };
-}
-
-const views: EditorView[] = [];
-const bindings: EditorBinding[] = [];
 beforeEach(() => {
   vi.useFakeTimers();
   vi.setSystemTime(new Date("2030-01-01T00:00:00Z"));
 });
 afterEach(() => {
-  for (const b of bindings.splice(0)) b.destroy();
-  for (const v of views.splice(0)) v.destroy();
   vi.useRealTimers();
 });
 
@@ -34,14 +24,7 @@ function setup(doc: string) {
   const ydoc = new Y.Doc();
   const ytext = ydoc.getText("t");
   ytext.insert(0, doc);
-  const view = new EditorView({
-    state: EditorState.create({
-      doc,
-      extensions: [...editorExtensions({ readOnly: false }), Prec.high(keymap.of(formatKeymap))],
-    }),
-    parent: document.body,
-  });
-  views.push(view);
+  const view = editorView(doc, [Prec.high(keymap.of(formatKeymap))]);
   // y-codemirror.next does not export yUndoManagerFacet; its plugin calls addTrackedOrigin on the bound UndoManager.
   const found: Y.UndoManager[] = [];
   const orig = Y.UndoManager.prototype.addTrackedOrigin;
@@ -49,7 +32,7 @@ function setup(doc: string) {
     found.push(this);
     return orig.call(this, o);
   });
-  bindings.push(bindEditor(view, source(ytext)));
+  bound(view, new FakeSource(ytext));
   spy.mockRestore();
   const um = found[0];
   if (!um) throw new Error("no UndoManager found");
@@ -263,11 +246,7 @@ it("replace all merges with another person's edits, and undoing it keeps them", 
 });
 
 it("before the editor is bound, Mod-F opens the panel and replace all is its own undo step", () => {
-  const view = new EditorView({
-    state: EditorState.create({ doc: "a cat", extensions: editorExtensions({ readOnly: false }) }),
-    parent: document.body,
-  });
-  views.push(view);
+  const view = editorView("a cat");
   key(view, "f", { ctrlKey: true });
   expect(view.dom.querySelector(".cm-search")).not.toBeNull();
   view.dispatch({ changes: { from: 5, insert: ", a cat" }, userEvent: "input.type" });
