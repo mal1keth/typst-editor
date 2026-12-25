@@ -2213,7 +2213,7 @@ Decision: PUT /api/projects/{id}/files/{path} answers 400 {"error":"Content must
 Why: A wrong-typed field is a client error; a 500 hides it in the logs as a server fault. Keeping falsy values as an empty file avoids changing any request that works today.
 
 ## D-433: Template seeding: stat the root, each entry fails alone, months 01-12
-Decision: Rust's templates/seed.rs (1) checks TEMPLATES_DIR with stat (fs::metadata), so a symlinked or bind-mounted directory is used; entries inside stay lstat'ed (a symlinked template directory or file is still skipped); (2) lets each entry fail alone: an error on one entry (its lstat, the slug lookup, the manifest, the copy) is logged at WARN as 'Templates: skipping <slug>: <message>' and reported in invalid, and the rest are still seeded; an unreadable read_dir entry is logged and skipped; a root that cannot be listed is still an error the caller logs (the server starts without templates); (3) requires 'updated' to be YYYY-MM with a month 01-12. Node reports a symlinked root as not found, stops at the first entry error and accepts months 00-99; the rows in templates/seed.test.ts are target-aware. Bug 4 (deleted templates re-seeded) is left to the owner.
+Decision: Rust's templates/seed.rs (1) checks TEMPLATES_DIR with stat (fs::metadata), so a symlinked or bind-mounted directory is used; entries inside stay lstat'ed (a symlinked template directory or file is still skipped); (2) lets each entry fail alone: an error on one entry (its lstat, the slug lookup, the manifest, the copy) is logged at WARN as 'Templates: skipping <slug>: <message>' and reported in invalid, and the rest are still seeded; an unreadable read_dir entry is logged and skipped; a root that cannot be listed is still an error the caller logs (the server starts without templates); (3) requires 'updated' to be YYYY-MM with a month 01-12. Node reports a symlinked root as not found, stops at the first entry error and accepts months 00-99; the rows in templates/seed.test.ts are target-aware. Bug 4 (deleted templates re-seeded) is left to the owner (since fixed: D-500).
 Why: Followups 2b: production may bind-mount the templates, one broken template must not hide the others, and month 13 is not a date.
 
 ## D-434: Guest storage caps are keyed on the project's owner on every path
@@ -2415,3 +2415,15 @@ flag stayed in `pending` until the next rewrite; lines already in the temp file 
 a steady stream of deletes could keep the rename from ever happening, leaving them only in the `.tmp` file that
 start-up never reads. Recording waits for the disk only during the final step, which writes at most what arrived
 during the last fold round. A unit test checks that deletes recorded during a rewrite reach the file.
+
+# Features (D-500 on)
+
+## D-500: A deleted template stays deleted
+Decision: `DELETE /api/projects/{id}` records the project's `template_slug`, if it has one, in the new table
+`deleted_templates (slug)` (migration 3), in the transaction that deletes the row. Seeding treats a recorded slug as
+present. Hiding a template (`is_template = 0`) records nothing: its row and slug stay, as before. Removing the row from
+`deleted_templates` brings the template back at the next start; there is no route, setting or button for it.
+A template deleted before this release comes back once at the next start and stays away once it is deleted again.
+Why: seeding created every template whose slug no project had, so a deleted template returned at each restart. A
+table only adds to the schema (D-401); an older server ignores it and seeds the template again. Closes bug 4, which
+D-433 left open.
