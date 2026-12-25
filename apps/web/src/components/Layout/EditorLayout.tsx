@@ -842,9 +842,10 @@ export function EditorLayout({
   const handleShowInPreview = useCallback(
     (offset: number, getText: () => string) => {
       if (narrow) setMobileView("preview");
+      else if (hidePreview) panesChoice.set("both");
       showInPreview(offset, getText);
     },
-    [narrow, setMobileView, showInPreview],
+    [narrow, hidePreview, setMobileView, showInPreview],
   );
   const goToSource = (path: string, offset: number, compiledText: string) => {
     closeNarrowPane();
