@@ -1,19 +1,26 @@
 //! Converts a LaTeX project into an editable Typst project (docs/latex-import.md).
 //!
-//! It maps a list of files to a list of files. It opens no path, runs no program and has no
+//! `convert` maps a list of files to a list of files. It opens no path, runs no program and has no
 //! dependencies. What it can't convert stays in the output, marked, and is listed in the report.
 
-// The reader; the parser and the writer that use it come next.
+// Some of it waits for the parts still to come: environments, formulas, bibliography.
 #![allow(dead_code)]
 
+mod bib;
 mod expand;
+mod front;
+mod math;
 mod names;
 mod project;
 mod symbols;
+mod table;
+mod template;
+pub mod text;
 mod token;
+mod write;
 
 use std::fmt;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub use project::is_tex_name;
 
@@ -50,6 +57,38 @@ impl Default for Limits {
     }
 }
 
+/// Every recursive step runs on a thread of this size, whatever thread the caller is on.
+const STACK_BYTES: usize = 32 << 20;
+
+/// One thing the reader of the result should know.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Note {
+    /// A short machine name: `unconverted`, `reference`, `citation`, `image`, `input`, ...
+    pub kind: &'static str,
+    pub text: String,
+    pub file: Option<String>,
+    pub line: Option<u32>,
+    /// How many times it happened; `line` is the first.
+    pub count: u32,
+}
+
+impl fmt::Display for Note {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut place: Vec<String> = Vec::new();
+        if let (Some(file), Some(line)) = (&self.file, self.line) {
+            place.push(format!("{file}, line {line}"));
+        }
+        if self.count > 1 {
+            place.push(format!("{} times", self.count));
+        }
+        f.write_str(&self.text)?;
+        if place.is_empty() {
+            return Ok(());
+        }
+        write!(f, " ({})", place.join("; "))
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct Report {
     found: Vec<(&'static str, String, token::Pos, u32)>,
@@ -70,6 +109,15 @@ impl Report {
     }
 }
 
+#[derive(Debug)]
+pub struct Converted {
+    /// `main.typ` first.
+    pub files: Vec<(String, Vec<u8>)>,
+    /// The document's title as plain text.
+    pub title: Option<String>,
+    pub notes: Vec<Note>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Error {
     /// No file with `\documentclass`.
@@ -88,3 +136,23 @@ impl fmt::Display for Error {
 }
 
 impl std::error::Error for Error {}
+
+/// Converts the project. `files` are (path, bytes) with paths already checked by the caller.
+pub fn convert(files: Vec<(String, Vec<u8>)>, limits: Limits) -> Result<Converted, Error> {
+    let run = std::thread::Builder::new()
+        .name("latex-import".into())
+        .stack_size(STACK_BYTES)
+        .spawn(move || convert_here(files, limits));
+    match run.map(|t| t.join()) {
+        Ok(Ok(r)) => r,
+        _ => Err(Error::Limit("The document could not be converted")),
+    }
+}
+
+fn convert_here(files: Vec<(String, Vec<u8>)>, limits: Limits) -> Result<Converted, Error> {
+    let start = Instant::now();
+    let project = project::Project::new(files, limits.text_bytes)?;
+    let main = project.main().ok_or(Error::NoDocument)?;
+    let doc = text::parse(&project, main, limits, start)?;
+    write::project(&project, doc, limits, start)
+}

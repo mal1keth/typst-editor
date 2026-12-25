@@ -1,0 +1,247 @@
+//? always
+// Page set-up and helpers for the document in main.typ. Change the look of the paper here.
+//? within-numbers
+
+// The number `n` of the section at `at`: 2.1, or A.1 in an appendix.
+#let section-number(at, n) = {
+  let above = query(selector(heading).before(at)).filter(h => h.numbering != none)
+  let style = if above.len() > 0 and above.last().numbering == "A.1" { "A.1" } else { "1.1" }
+  numbering(style, counter(heading).at(at).first(), n)
+}
+#let in-section(n) = section-number(here(), n)
+#let equation-number(n) = [(#section-number(here(), n))]
+//? no-within-numbers
+#let equation-number = "(1)"
+#let section-number(at, n) = [#n]
+//? if #reference
+
+// An entry of the reference list. Its label, after it, is what `@key` cites.
+#let reference(author: none, year: none, body) = figure(kind: "reference", supplement: [#metadata((author: author, year: year))], numbering: "1", outlined: false, {
+  if author == none [\[#context counter(figure.where(kind: "reference")).display()\]~]
+  body
+})
+#let cite-parts(el) = {
+  let n = el.counter.at(el.location()).first()
+  let own = el.supplement.fields().at("value", default: (author: none, year: none))
+  (number: n, author: own.author, year: own.year)
+}
+#let cite-text(el, extra) = {
+  let c = cite-parts(el)
+  if c.author == none [\[#c.number#extra\]] else [(#c.author, #c.year#extra)]
+}
+// The authors as part of the sentence: Smith (2010).
+#let cite-prose(target) = context {
+  let c = cite-parts(query(target).first())
+  link(target, if c.author == none [\[#c.number\]] else [#c.author (#c.year)])
+}
+#let cite-author(target) = context link(target, cite-parts(query(target).first()).author)
+#let cite-year(target) = context link(target, cite-parts(query(target).first()).year)
+//? always
+
+#let paper(
+  title: none,
+  authors: (),
+  affiliations: (),
+  date: none,
+  abstract: none,
+  keywords: none,
+  paper: "us-letter",
+  columns: 1,
+  title-page: false,
+  size: 10pt,
+  body,
+) = {
+  set document(title: title)
+  set page(paper: paper, columns: columns, numbering: "1", margin: if columns == 1 { (x: 1.1in, y: 1in) } else { (x: 0.75in, y: 1in) })
+  set text(font: "New Computer Modern", size: size)
+  set par(justify: true, first-line-indent: 1.2em, spacing: 0.65em)
+  set enum(full: true, numbering: (..n) => {
+    let n = n.pos()
+    numbering(("1.", "(a)", "i.", "A.").at(calc.min(n.len(), 4) - 1), n.last())
+  })
+  show heading: set block(above: 1.4em, below: 0.8em)
+  show heading.where(level: 1): set text(size: 1.1em)
+  show raw.where(block: true): set text(size: 0.9em)
+  show list: set block(above: 0.9em, below: 0.9em)
+  show enum: set block(above: 0.9em, below: 0.9em)
+  show terms: set block(above: 0.9em, below: 0.9em)
+  show quote.where(block: true): set block(above: 1em, below: 1em)
+  show raw.where(block: true): set block(above: 1em, below: 1em)
+  show math.equation.where(block: true): set block(above: 0.9em, below: 0.9em)
+  set table(stroke: 0.5pt, inset: (x: 5pt, y: 3pt))
+  show link: it => if type(it.dest) == str { text(fill: rgb("#1a4f8b"), it) } else { it }
+  show figure: set block(breakable: true, above: 1.5em, below: 1.5em)
+  show figure.where(kind: table): set figure.caption(position: top)
+  show figure.caption: set text(size: 0.9em)
+//? headings
+  set heading(numbering: "{HEADINGS}")
+//? equations
+  // An equation is numbered when it has a label.
+  set math.equation(numbering: {EQUATION})
+  show math.equation.where(block: true): it => {
+    if it.numbering == none or it.has("label") { return it }
+    counter(math.equation).update(n => n - 1)
+    math.equation(block: true, numbering: none, it.body)
+  }
+//? within
+  // These counters restart with each section.
+  show heading.where(level: 1): it => {
+{RESETS}
+    it
+  }
+//? within-figures
+  show figure.where(kind: image): set figure(numbering: in-section)
+  show figure.where(kind: table): set figure(numbering: in-section)
+//? if theorem-like(
+  show {THEOREMS}: it => block(width: 100%, above: 1em, below: 1em, align(start, it.body))
+//? if part(
+  show figure.where(kind: image): it => counter(figure.where(kind: "part")).update(0) + it
+  show figure.where(kind: table): it => counter(figure.where(kind: "part")).update(0) + it
+  show figure.where(kind: "part"): set block(above: 0.5em, below: 0.5em)
+//? if #reference
+  show figure.where(kind: "reference"): it => block(width: 100%, above: 0.65em, below: 0.65em, align(start, it.body))
+//? refs
+  show ref: it => {
+    let el = it.element
+    if el == none { return it }
+    let at = el.location()
+    let word(default) = {
+      let word = if it.supplement == auto { default } else { it.supplement }
+      if word not in (none, []) [#word~]
+    }
+//? refs-equations
+    if el.func() == math.equation and el.numbering != none {
+      let n = counter(math.equation).at(at).first()
+      let number = if el.numbering == equation-number { [(#section-number(at, n))] } else { numbering(el.numbering, n) }
+      return link(at, word(none) + number)
+    }
+//? refs-within
+    if el.func() == figure and el.numbering == in-section {
+      let n = el.counter.at(at).first()
+      return link(at, word(el.supplement) + section-number(at, n))
+    }
+//? refs-parts
+    if el.func() == figure and el.kind == "part" {
+      let whole = query(figure.where(kind: image).or(figure.where(kind: table)).before(at)).last()
+      let n = whole.counter.at(whole.location()).first()
+      let n = if whole.numbering == "1" { [#n] } else { section-number(at, n) }
+      return link(at, word(whole.supplement) + n + numbering("a", el.counter.at(at).first()))
+    }
+//? if #reference
+    if el.func() == figure and el.kind == "reference" {
+      let extra = if it.supplement not in (auto, none, []) [, #it.supplement]
+      return link(at, cite-text(el, extra))
+    }
+//? refs
+    it
+  }
+//? always
+  if title != none {
+    let head = align(center, {
+      set par(justify: false)
+      v(1em)
+      text(size: 1.6em, weight: "bold", hyphenate: false, title)
+      v(0.6em)
+      set par(first-line-indent: 0em)
+      let whole = if title-page { it => it } else { box }
+      authors.map(a => whole({
+        a.name
+        if a.at("marks", default: none) != none { super(a.marks) }
+        if a.at("email", default: none) != none { footnote(numbering: "*", raw(a.email)) }
+      })).join(", ")
+      if affiliations.len() > 0 {
+        v(0.3em)
+        set text(size: 0.9em)
+        affiliations.map(a => {
+          if a.at("mark", default: none) != none { super(a.mark) }
+          a.text
+        }).join(linebreak())
+      }
+      if date != none { v(0.3em) + date }
+      v(1em)
+    })
+    if columns == 1 { head } else if title-page { page(columns: 1, head) } else { place(top + center, scope: "parent", float: true, head) }
+    counter(footnote).update(0)
+  }
+  if abstract != none {
+    show: block.with(width: 100%, inset: (x: if columns == 1 { 2.5em } else { 0em }), below: 1.5em)
+    set text(size: 0.95em)
+    align(center, strong[Abstract])
+    abstract
+    if keywords != none { parbreak() + [*Keywords:* #keywords] }
+  } else if keywords != none [*Keywords:* #keywords]
+//? always
+  body
+}
+//? if #show: appendix
+
+// Everything after `#show: appendix` is lettered.
+#let appendix(body) = {
+  counter(heading).update(0)
+  set heading(numbering: "A.1", supplement: [Appendix])
+  body
+}
+//? if theorem-like(
+
+// A theorem-like block. Those of the same `kind` share one counter.
+#let theorem-like(name, kind: "theorem", numbering: "1", upright: false) = (title: none, body) => figure(
+  kind: kind,
+  supplement: name,
+  numbering: numbering,
+  outlined: false,
+  {
+    let number = if numbering != none [~#context counter(figure.where(kind: kind)).display(numbering)]
+    [*#name#number*#if title != none [ (#title)]*.*#h(0.5em)]
+    if upright { body } else { emph(body) }
+  },
+)
+//? if #proof
+
+#let proof(title: [Proof], body) = block(width: 100%, [_#title._#h(0.5em)#body#h(1fr)$square.stroked$])
+//? if part(
+
+// One part of a figure, lettered (a), (b), ...
+#let part(body, caption: none) = figure(kind: "part", supplement: none, numbering: "(a)", outlined: false, {
+  body
+  let number = context counter(figure.where(kind: "part")).display("(a)")
+  block(above: 0.6em, text(size: 0.9em, if caption == none { number } else [#number #caption]))
+})
+//? if steps[
+
+// An algorithm written as a nested list; its lines are numbered through.
+#let steps(body) = {
+  set align(start)
+  set par(first-line-indent: 0em, justify: false)
+  let line = counter("step")
+  line.update(0)
+  set enum(full: true, numbering: (..n) => line.step() + context line.display(), spacing: 0.6em)
+  block(width: 100%, stroke: (y: 0.5pt), inset: (y: 0.6em), body)
+}
+//? if #tagged
+
+// An equation with a name of its own instead of a number.
+#let tagged(tag, body) = {
+  set math.equation(numbering: _ => [(#tag)])
+  body
+  counter(math.equation).update(n => n - 1)
+}
+//? if unconverted(
+
+// Marks what the import could not convert; the LaTeX source is kept in it.
+#let unconverted(source) = {
+  let source = if type(source) == str { source } else { source.text }
+  let lines = source.split("\n")
+  let shown = lines.slice(0, calc.min(lines.len(), 12)).join("\n")
+  if lines.len() == 1 and source.len() < 80 {
+    return highlight(fill: rgb("#fde2b3"), text(font: "DejaVu Sans Mono", size: 0.8em, fill: rgb("#7a3e00"), source))
+  }
+  block(width: 100%, fill: rgb("#fff4e0"), stroke: 0.5pt + rgb("#d98200"), inset: 8pt, breakable: true, {
+    set align(start)
+    set par(first-line-indent: 0em, justify: false)
+    set text(fill: rgb("#7a3e00"))
+    text(size: 0.8em)[*Not converted from LaTeX*]
+    linebreak()
+    text(font: "DejaVu Sans Mono", size: 0.7em, shown)
+    if lines.len() > 12 { linebreak() + text(size: 0.8em)[… #(lines.len() - 12) more lines in the source] }
+  })
+}

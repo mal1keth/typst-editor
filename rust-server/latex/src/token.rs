@@ -21,6 +21,8 @@ pub enum Cat {
     Tie,
 }
 
+pub const MAX_NAME: usize = 200;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Tok {
     /// A control sequence, without the backslash. A blank line is `par`.
@@ -185,7 +187,10 @@ pub struct Reader {
 }
 
 impl Reader {
+    /// The name of a command or an environment. It is cut at a length no real one has: a list of
+    /// tokens is bounded by its count, so each must stay small as text too.
     pub fn name(&mut self, s: &str) -> Rc<str> {
+        let s = s.char_indices().nth(MAX_NAME).map_or(s, |(end, _)| &s[..end]);
         if let Some(n) = self.names.get(s) {
             return n.clone();
         }

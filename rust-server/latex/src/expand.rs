@@ -7,7 +7,7 @@ use std::time::Instant;
 
 use crate::names;
 use crate::project::Project;
-use crate::token::{plain, source, split, unbraced, Cat, Pos, Reader, Tok, Token};
+use crate::token::{plain, source, split, unbraced, Cat, Pos, Reader, Tok, Token, MAX_NAME};
 use crate::{Limits, Report};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -701,7 +701,7 @@ impl<'a> Expander<'a> {
                 }
                 _ => {}
             }
-            if s.len() > 200 {
+            if s.len() > MAX_NAME {
                 break;
             }
         }
@@ -1297,5 +1297,7 @@ mod tests {
         assert!(expanded("\\def\\a{\\ifnum\\a}\\a", &[]).is_err());
         // Bodies and arguments that multiply.
         assert!(expanded(&format!("\\def\\a#1{{{}}}\\a{{{}}}", "#1".repeat(20_000), "x".repeat(20_000)), &[]).is_err());
+        let names = format!("\\def\\a#1{{\\detokenize{{{}}}}}\\a{{\\{}}}", "#1".repeat(20_000), "x".repeat(1 << 20));
+        assert!(expanded(&names, &[]).is_err());
     }
 }

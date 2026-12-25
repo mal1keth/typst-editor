@@ -1,0 +1,90 @@
+//! One rule at a time: a bit of LaTeX and the Typst it becomes.
+
+use latex_import::{convert, Converted, Limits};
+
+fn run(body: &str, more: &[(&str, &str)]) -> Converted {
+    let tex = format!("\\documentclass{{article}}\n\\begin{{document}}\n{body}\n\\end{{document}}\n");
+    let mut files = vec![("main.tex".to_owned(), tex.into_bytes())];
+    files.extend(more.iter().map(|(p, s)| ((*p).to_owned(), s.as_bytes().to_vec())));
+    convert(files, Limits::default()).unwrap()
+}
+
+fn file<'a>(c: &'a Converted, name: &str) -> &'a str {
+    std::str::from_utf8(&c.files.iter().find(|f| f.0 == name).unwrap().1).unwrap()
+}
+
+/// The document's text, without the lines every document starts with.
+fn text(c: &Converted) -> String {
+    file(c, "main.typ").split_once("#show: paper\n\n").unwrap().1.trim().to_owned()
+}
+
+fn check(cases: &[(&str, &str)]) {
+    let got: Vec<(String, &str)> = cases.iter().map(|(tex, want)| (text(&run(tex, &[])), *want)).collect();
+    let wrong: Vec<String> = cases
+        .iter()
+        .zip(&got)
+        .filter(|(_, (got, want))| got != want)
+        .map(|((tex, _), (got, want))| format!("{tex}\n--- now\n{got}\n--- expected\n{want}\n"))
+        .collect();
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn macros() {
+    check(&[
+        ("\\newcommand{\\a}{one}\\a, \\a{}s", "one, ones"),
+        ("\\newcommand{\\a}[2]{#2 #1}\\a{x}{y}", "y x"),
+        ("\\newcommand{\\a}[2][d]{#1#2}\\a{x} \\a[o]{x}", "dx ox"),
+        ("\\def\\a#1:#2.{#2/#1}\\a one:two.", "two/one"),
+        ("\\def\\a(#1){<#1>}\\a(x)", "\\<x>"),
+        ("\\NewDocumentCommand{\\a}{s O{d} m}{\\IfBooleanTF{#1}{*}{-}#2#3}\\a{x} \\a*[o]{x}", "\\-dx \\*ox"),
+        ("\\NewDocumentCommand{\\a}{o m}{\\IfNoValueTF{#1}{none}{#1} #2}\\a{x} \\a[o]{x}", "none x o x"),
+        ("\\newcommand{\\a}{out}{\\def\\a{in}\\a} \\a", "in out"),
+        ("\\newcommand{\\a}{old}\\let\\b\\a\\renewcommand{\\a}{new}\\b\\ \\a", "old new"),
+        ("\\expandafter\\def\\csname my name\\endcsname{x}\\csname my name\\endcsname", "x"),
+        ("\\newenvironment{e}[1]{\\textbf{#1} }{ end}\\begin{e}{T}x\\end{e}", "*T* x end"),
+        ("\\newif\\ifdraft\\drafttrue\\ifdraft yes\\else no\\fi", "yes"),
+        ("\\ifnum 3<5 yes\\else no\\fi \\iffalse a\\else b\\fi", "yesb"),
+    ]);
+}
+
+#[test]
+fn text_and_escapes() {
+    check(&[
+        (
+            "\\DeclareAcronym{vq}{short = VQE, long = variational solver}\\acrodef{ab}[AB]{a b}\\ac{vq}, \\ac{vq}, \\acs{ab}",
+            "variational solver (VQE), VQE, AB",
+        ),
+        ("``a'' --- b--c \\& 5\\% \\#1 \\$2 a\\_b", "\"a\" --- b--c & 5% \\#1 \\$2 a\\_b"),
+        ("\\'e \\\"{o} \\v{s} \\c c \\ss{} \\O", "é ö š ç ß Ø"),
+        ("\\textbf{Yes}/No/\\textbf{x}", "*Yes*\\/No\\/*x*"),
+        ("{\\bf a} \\emph{b \\emph{c}} \\texttt{d\\_e}", "*a* _b #emph[c]_ `d_e`"),
+        ("a% comment\nb\n\n= c", "ab\n\n\\= c"),
+        ("\\url{http://a.b/c_d} \\href{https://a.b}{x}", "#link(\"http://a.b/c_d\") #link(\"https://a.b\")[x]"),
+        ("a\\footnote{b} c", "a#footnote[b] c"),
+        ("a\\footnotemark\n\n\\footnotetext{b}\n\nc", "a\n\n#place(hide[#footnote[b]])\n\nc"),
+        ("\\section{A} x \\subsection*{B}", "= A\n\nx\n\n#heading(level: 2, numbering: none)[B]"),
+    ]);
+}
+
+/// What can't be converted stays where it was, marked, and is in the report with its line.
+#[test]
+fn leftovers() {
+    let c = run(
+        "a \\strange{b}\n\\begin{tikzpicture}\n\\draw (0,0);\n\\end{tikzpicture}\n\\includegraphics{no.png} \\ref{gone} \\input{lost}",
+        &[("extra.tex", "\\documentclass{article}\\begin{document}more\\end{document}")],
+    );
+    assert_eq!(text(&c), "a #unconverted(\"\\\\strange\")b\n\n#unconverted(```tex\n\\begin{tikzpicture}\n\\draw (0,0);\n\\end{tikzpicture}\n```)\n\n#unconverted(\"Image: no.png\") #unconverted(\"gone?\") #unconverted(\"\\\\input{lost}\")");
+    let notes: Vec<String> = c.notes.iter().map(|n| format!("{} {:?} {}", n.kind, n.line, n.text)).collect();
+    assert_eq!(
+        notes,
+        [
+            "unconverted Some(3) The command `\\strange`",
+            "unconverted Some(4) The environment `tikzpicture`",
+            "image Some(7) The image `no.png` can't be shown: the file is not in the upload",
+            "input Some(7) `lost` is not among the uploaded files",
+            "input None `extra.tex` is a document of its own and was not imported",
+            "reference Some(7) The reference `gone` points to nothing in the document",
+        ]
+    );
+}

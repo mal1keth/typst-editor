@@ -1,0 +1,357 @@
+//! The document tree the parser builds and the writer reads.
+
+use super::*;
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Style {
+    Strong,
+    Emph,
+    Mono,
+    Sans,
+    SmallCaps,
+    Underline,
+    Strike,
+    Super,
+    Sub,
+    Highlight,
+    Color(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RefKind {
+    /// `\ref`: the number alone.
+    Number,
+    Equation,
+    /// `\cref`, `\autoref`: the name and the number.
+    Named,
+    Page,
+    Name,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CiteKind {
+    Normal,
+    /// `\citet`: the author's name is part of the sentence.
+    Prose,
+    Author,
+    Year,
+    Full,
+    /// `\nocite`
+    Hidden,
+}
+
+#[derive(Debug, Clone)]
+pub enum Inl {
+    Text(String),
+    /// A space; true where the source had a line end.
+    Space(bool),
+    Nbsp,
+    Math(String),
+    Display(Vec<Eq>),
+    Styled(Style, Vec<Inl>),
+    Ref {
+        labels: Vec<String>,
+        kind: RefKind,
+        pos: Pos,
+    },
+    Cite {
+        keys: Vec<String>,
+        kind: CiteKind,
+        before: Vec<Inl>,
+        after: Vec<Inl>,
+        pos: Pos,
+    },
+    Link {
+        url: String,
+        body: Vec<Inl>,
+    },
+    /// A link to a label of this document.
+    Jump {
+        label: String,
+        body: Vec<Inl>,
+    },
+    Note(Vec<Blk>),
+    Code(String),
+    Image(Image),
+    Break,
+    Fill,
+    Gap(String),
+    /// Where the labels of a target that is nothing in itself go.
+    Anchor(usize),
+    Unconverted {
+        what: String,
+        src: String,
+    },
+    /// Blocks where only running text was expected.
+    Blocks(Vec<Blk>),
+}
+
+#[derive(Debug, Clone)]
+pub struct Image {
+    pub path: String,
+    pub width: Option<String>,
+    pub height: Option<String>,
+    /// The page of a PDF.
+    pub page: usize,
+    /// Degrees, clockwise.
+    pub turn: i32,
+    /// None when the file can be shown; otherwise why not.
+    pub problem: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FloatKind {
+    Figure,
+    Table,
+    Algorithm,
+    Listing,
+}
+
+#[derive(Debug, Clone)]
+pub struct Item {
+    pub label: Option<Vec<Inl>>,
+    pub body: Vec<Blk>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum ListKind {
+    Bullets,
+    /// Typst's numbering pattern, when it isn't "1.", and the first number.
+    Numbers(Option<String>, usize),
+    Terms,
+}
+
+#[derive(Debug, Clone)]
+pub enum Blk {
+    Par(Vec<Inl>),
+    Head {
+        level: usize,
+        title: Vec<Inl>,
+        target: usize,
+    },
+    List {
+        kind: ListKind,
+        items: Vec<Item>,
+    },
+    Float {
+        kind: FloatKind,
+        body: Vec<Blk>,
+        caption: Option<Vec<Inl>>,
+        target: usize,
+        wide: bool,
+        /* `[H]` */ here: bool,
+    },
+    /// A caption inside a float that holds several figures.
+    Caption {
+        text: Vec<Inl>,
+        target: usize,
+    },
+    Part {
+        body: Vec<Blk>,
+        caption: Option<Vec<Inl>>,
+        target: usize,
+        width: Option<String>,
+    },
+    Mini {
+        body: Vec<Blk>,
+        width: Option<String>,
+    },
+    Table(Table),
+    Verbatim {
+        lang: String,
+        text: String,
+    },
+    Quote(Vec<Blk>),
+    Theorem {
+        env: String,
+        title: Option<Vec<Inl>>,
+        body: Vec<Blk>,
+        target: usize,
+    },
+    Proof {
+        title: Option<Vec<Inl>>,
+        body: Vec<Blk>,
+    },
+    Aligned(&'static str, Vec<Blk>),
+    Boxed {
+        title: Option<Vec<Inl>>,
+        body: Vec<Blk>,
+    },
+    /// Starts an algorithm's line, this deep.
+    Line(usize),
+    Steps(Vec<Blk>),
+    Bibliography,
+    References(Vec<Reference>),
+    Appendix,
+    Outline,
+}
+
+#[derive(Debug, Clone)]
+pub struct Reference {
+    pub key: String,
+    pub author: Vec<Inl>,
+    pub year: Vec<Inl>,
+    pub body: Vec<Inl>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum TargetKind {
+    Section {
+        numbered: bool,
+        title: String,
+    },
+    Equation,
+    Float(FloatKind),
+    Part,
+    Theorem(String),
+    /// Something Typst can't refer to: what the reference reads.
+    Text(String),
+    Nothing,
+}
+
+#[derive(Debug, Clone)]
+pub struct Target {
+    pub kind: TargetKind,
+    pub labels: Vec<String>,
+}
+
+pub struct Document {
+    pub blocks: Vec<Blk>,
+    pub front: Front,
+    pub targets: Vec<Target>,
+    pub label_of: HashMap<String, usize>,
+    pub held: Vec<Vec<Inl>>,
+    pub operators: BTreeMap<String, String>,
+    pub theorems: HashMap<String, TheoremName>,
+    pub report: crate::Report,
+    pub bib: Vec<crate::bib::Entry>,
+    pub cite_all: bool,
+    /// Set when a limit was hit.
+    pub over: Option<&'static str>,
+    pub class: Class,
+    /// Counters that restart with each section.
+    pub within: HashSet<&'static str>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct TheoremName {
+    pub name: String,
+    /// The environment whose counter it uses.
+    pub counter: String,
+    pub numbered: bool,
+    pub upright: bool,
+    pub within: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Class {
+    pub name: String,
+    pub two_columns: bool,
+    pub size: Option<&'static str>,
+    pub paper: Option<&'static str>,
+    pub chapters: bool,
+    pub author_year: bool,
+    pub section_numbering: Option<&'static str>,
+}
+
+/// Takes spaces and line breaks off both ends.
+pub fn tidy(mut v: Vec<Inl>) -> Vec<Inl> {
+    while v.last().is_some_and(|i| {
+        matches!(i, Inl::Space(_) | Inl::Break | Inl::Nbsp | Inl::Gap(_)) || matches!(i, Inl::Text(s) if s.is_empty())
+    }) {
+        v.pop();
+    }
+    let n = v.iter().take_while(|i| matches!(i, Inl::Space(_) | Inl::Break) || matches!(i, Inl::Text(s) if s.is_empty())).count();
+    v.drain(..n);
+    v
+}
+
+/// Blocks as one line of text: paragraphs are joined by line breaks, other blocks by their text.
+pub fn flatten(blocks: Vec<Blk>) -> Vec<Inl> {
+    let mut out: Vec<Inl> = Vec::new();
+    let mut rest: Vec<Blk> = Vec::new();
+    for b in blocks {
+        match b {
+            Blk::Par(v) => {
+                if !out.is_empty() {
+                    out.push(Inl::Break);
+                }
+                out.extend(v);
+            }
+            Blk::Aligned(_, v) | Blk::Quote(v) | Blk::Mini { body: v, .. } => {
+                let v = flatten(v);
+                if !out.is_empty() && !v.is_empty() {
+                    out.push(Inl::Break);
+                }
+                out.extend(v);
+            }
+            Blk::Caption { text, .. } => out.extend(text),
+            b => rest.push(b),
+        }
+    }
+    if !rest.is_empty() {
+        out.push(Inl::Blocks(rest));
+    }
+    out
+}
+
+/// A formula with nothing but space in it.
+pub fn only_space(m: &str) -> bool {
+    m.split_whitespace().all(|w| matches!(w, "quad" | "wide" | "thin" | "med" | "thick"))
+}
+
+pub fn plain_text(v: &[Inl]) -> String {
+    let mut s = String::new();
+    for i in v {
+        match i {
+            Inl::Text(t) | Inl::Code(t) => s.push_str(t),
+            Inl::Space(_) | Inl::Nbsp | Inl::Break | Inl::Fill | Inl::Gap(_) => {
+                if !s.ends_with(' ') {
+                    s.push(' ');
+                }
+            }
+            Inl::Math(m) if only_space(m) => s.push(' '),
+            Inl::Math(m) => s.push_str(&m.replace(['"', '\\'], "")),
+            Inl::Styled(_, v) | Inl::Jump { body: v, .. } => s.push_str(&plain_text(v)),
+            Inl::Link { url, body } => s.push_str(&if body.is_empty() { url.clone() } else { plain_text(body) }),
+            _ => {}
+        }
+    }
+    s.trim().to_owned()
+}
+
+pub fn count_captions(b: &[Blk]) -> usize {
+    b.iter()
+        .map(|b| match b {
+            Blk::Caption { .. } => 1,
+            Blk::Mini { body, .. } | Blk::Aligned(_, body) => count_captions(body),
+            _ => 0,
+        })
+        .sum()
+}
+
+pub fn take_caption_target(b: &mut Vec<Blk>) -> Option<(Vec<Inl>, usize)> {
+    for i in 0..b.len() {
+        match &mut b[i] {
+            Blk::Caption { .. } => {
+                if let Blk::Caption { text, target } = b.remove(i) {
+                    return Some((text, target));
+                }
+            }
+            Blk::Mini { body, .. } | Blk::Aligned(_, body) => {
+                if let Some(c) = take_caption_target(body) {
+                    if body.is_empty() {
+                        b.remove(i);
+                    }
+                    return Some(c);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+pub fn take_caption(b: &mut Vec<Blk>) -> Option<Vec<Inl>> {
+    take_caption_target(b).map(|c| c.0)
+}
