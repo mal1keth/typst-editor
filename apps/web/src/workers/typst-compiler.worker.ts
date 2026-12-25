@@ -267,8 +267,9 @@ async function doMount(
   templateSlug?: string,
   perf?: PerfLog | null,
   forPdf = false,
+  remount = false,
 ): Promise<boolean> {
-  if (mounted) return false;
+  if (mounted && !remount) return false;
   const mount = perf?.begin("tp:worker:mount");
   const url = filesAllUrl(projectId, shareToken, templateSlug);
   const pre = filesPrefetch.take(url);
@@ -285,8 +286,10 @@ async function doMount(
     }
   }
 
-  // A PDF is kept or published: better none than one made from old files.
+  // A PDF is kept or published: better none than one made from old files. The files loaded
+  // before stay mounted, for the preview.
   if (!data && forPdf) throw new Error("Could not load the project's files. Try again.");
+  mounted = false;
 
   jump.mount(rawCompiler(c));
   const vfsAdd = perf?.begin("tp:worker:vfs-add");
@@ -320,8 +323,7 @@ async function handleMessage(e: MessageEvent) {
       self.postMessage({ id: msg.id, type: "started" });
 
       // Mount files if requested (first compile, or files changed)
-      if (msg.needsMount) mounted = false;
-      const justMounted = await doMount(c, msg.projectId, msg.shareToken, msg.templateSlug, perf, msg.pdf);
+      const justMounted = await doMount(c, msg.projectId, msg.shareToken, msg.templateSlug, perf, msg.pdf, msg.needsMount);
 
       // Reset after mount to clear accumulated addSource tracking state.
       // This prevents false "duplicate label" errors from typst.ts 0.7.0-rc2.
