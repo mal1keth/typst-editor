@@ -1,18 +1,17 @@
-// Rust only (D-440): WebSocket saves count against the project owner's account quota. Node has none.
+// D-440: WebSocket saves count against the project owner's account quota.
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import * as Y from "yjs";
 import { authCookie } from "../../src/auth.js";
 import { createProject, createUser, openDb, projectDir, type Db } from "../../src/db.js";
-import { TARGET } from "../../src/target.js";
 import { startServer, stopAll, type TestServer } from "../../src/server.js";
 import { connect, syncDoc, until, updateFrame, type ConnectOptions, type WsConn } from "../../src/ws.js";
 
 const MIB = 1024 * 1024;
 const QUOTA_REASON = "Storage limit reached. Delete documents to free space.";
 
-describe.skipIf(TARGET !== "rust")("account quota on WebSocket saves", () => {
+describe("account quota on WebSocket saves", () => {
   let server: TestServer;
   let db: Db;
   const conns: WsConn[] = [];
@@ -99,7 +98,7 @@ describe.skipIf(TARGET !== "rust")("account quota on WebSocket saves", () => {
 });
 
 // D-447.2: a save refused by the quota keeps the text: after the last socket is gone it ends in a recovery file.
-describe.skipIf(TARGET !== "rust")("a save refused by the quota is recovered at shutdown", () => {
+describe("a save refused by the quota is recovered at shutdown", () => {
   const conns: WsConn[] = [];
 
   afterAll(async () => {
@@ -149,7 +148,7 @@ describe.skipIf(TARGET !== "rust")("a save refused by the quota is recovered at 
 // D-448: the recovery files of one owner are bounded (RECOVERY_OWNER_MAX_MB). Over the cap a new recovery file is
 // skipped (ERROR in the log) and existing files are never deleted, since a newer file holds only its own session's
 // edits, not an older file's (D-448.6).
-describe.skipIf(TARGET !== "rust")("recovery files stay within the owner's recovery cap", () => {
+describe("recovery files stay within the owner's recovery cap", () => {
   const conns: WsConn[] = [];
   const CAP = 4 * MIB;
 

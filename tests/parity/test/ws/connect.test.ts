@@ -1,6 +1,4 @@
-// Parity: the /ws/yjs handshake (plan §1 H1-H6 minus H6, O4, S5, L1). Ports apps/server/test/ws-authorize.test.ts
-// (every case, as a socket: a `sync` or a 1008 "Unauthorized"), ws-integration.test.ts except :228 and :249
-// (UNIT_ONLY.md), and templates-routes.test.ts:513.
+// The /ws/yjs handshake: who gets a `sync` and who a 1008 "Unauthorized".
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
@@ -16,7 +14,6 @@ import {
   type Db,
 } from "../../src/db.js";
 import { request } from "../../src/http.js";
-import { TARGET } from "../../src/target.js";
 import { startServer, stopAll, type TestServer } from "../../src/server.js";
 import { connect, docText, settle, syncDoc, until, type ConnectOptions, type WsConn } from "../../src/ws.js";
 
@@ -210,20 +207,18 @@ describe("H3/H4: who may connect (ws-authorize.test.ts, as sockets)", () => {
       await expectUnauthorized(open(w.projectId, "main.typ", { shareToken: t }));
     });
 
-    it("share token under maxUses is allowed", async () => {
+    it("share token under maxUses is denied to an anonymous socket", async () => {
       const w = await world();
       const t = createShareLink(db, w.projectId, w.ownerId, { maxUses: 2, useCount: 1 });
-      // D-404: on Rust a capped link is an invitation and grants nothing to an anonymous socket.
-      if (TARGET === "rust") return expectUnauthorized(open(w.projectId, "main.typ", { shareToken: t }));
-      await expectAccepted(open(w.projectId, "main.typ", { shareToken: t }), { readOnly: true, user: null });
+      // D-404: a capped link is an invitation and grants nothing to an anonymous socket.
+      await expectUnauthorized(open(w.projectId, "main.typ", { shareToken: t }));
     });
 
     it("connecting does not use up the link (no use_count change)", async () => {
       const w = await world();
       const t = createShareLink(db, w.projectId, w.ownerId, { maxUses: 5, useCount: 1 });
-      // D-404: on Rust a capped link grants nothing to an anonymous socket (and still counts no use).
-      if (TARGET === "rust") await expectUnauthorized(open(w.projectId, "main.typ", { shareToken: t }));
-      else await expectAccepted(open(w.projectId, "main.typ", { shareToken: t }), { readOnly: true, user: null });
+      // D-404: a capped link grants nothing to an anonymous socket (and still counts no use).
+      await expectUnauthorized(open(w.projectId, "main.typ", { shareToken: t }));
       const row = db.prepare("SELECT use_count FROM share_links WHERE token=?").get(t) as { use_count: number };
       expect(row.use_count).toBe(1);
     });
@@ -443,18 +438,12 @@ describe("H2: protocol version", () => {
     });
   }
 
-  // D-211: Node speaks v2 only and refuses v=3; the Rust server accepts it (the binary protocol).
-  it(`v=3: ${TARGET === "rust" ? "accepted, the socket stays open and gets a message" : "refused as out of date"}`, async () => {
+  it("v=3 (D-211): accepted, the socket stays open and gets a message", async () => {
     const w = await world();
     const c = open(w.projectId, "main.typ", { cookie: w.ownerCookie, v: "3" });
-    if (TARGET === "rust") {
-      const gone = await Promise.race([c.closed, new Promise((r) => setTimeout(() => r(null), 500))]);
-      expect(gone).toBeNull();
-      await until(() => c.count() > 0, "a message on a v=3 socket");
-    } else {
-      expect(await c.closed).toEqual({ code: 1008, reason: OUT_OF_DATE });
-      expect(c.count()).toBe(0);
-    }
+    const gone = await Promise.race([c.closed, new Promise((r) => setTimeout(() => r(null), 500))]);
+    expect(gone).toBeNull();
+    await until(() => c.count() > 0, "a message on a v=3 socket");
   });
 
   it("is checked before authorization", async () => {
@@ -516,7 +505,7 @@ describe("H3: credentials", () => {
   });
 });
 
-describe("H4: guest copies of a template (templates-routes.test.ts:513)", () => {
+describe("H4: guest copies of a template", () => {
   let ipN = 0;
   const newIp = () => `10.6.0.${++ipN}`;
 
