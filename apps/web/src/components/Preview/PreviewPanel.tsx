@@ -732,7 +732,7 @@ export const PreviewPanel = memo(function PreviewPanel({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [reveal]);
 
-  // Auto-hide overlays after 3s of no scrolling
+  // Auto-hide overlays after 3s without scrolling or pointer movement
   const [overlaysVisible, setOverlaysVisible] = useState(true);
   const hideTimerRef = useRef<ReturnType<typeof setTimeout>>(undefined);
   const showOverlays = useCallback(() => {
@@ -895,7 +895,7 @@ export const PreviewPanel = memo(function PreviewPanel({
   };
 
   return (
-    <section ref={sectionRef} aria-label="Preview" className="relative h-full w-full" onKeyDown={handleKeyDown}>
+    <section ref={sectionRef} aria-label="Preview" className="relative h-full w-full" onKeyDown={handleKeyDown} onPointerMove={showOverlays}>
       {/* Fixed overlays — positioned relative to the panel, not the scroll content */}
       {error && (
         <div className="absolute right-3 top-3 z-10 rounded-control border border-danger/50 bg-raised px-2 text-[13px] leading-6 font-medium text-danger" title={error}>
@@ -906,8 +906,8 @@ export const PreviewPanel = memo(function PreviewPanel({
       {/* Zoom stays visible while focused, so keyboard users never tab into hidden controls,
           and while its menu is open: Safari doesn't focus a button that is clicked. */}
       <div
-        className={`absolute bottom-3 right-3 z-10 flex items-center gap-0.5 rounded-control border border-raised-edge bg-raised p-0.5 text-[13px] text-ink shadow-raised transition-opacity duration-200 ease-ui focus-within:pointer-events-auto focus-within:opacity-100 has-aria-expanded:pointer-events-auto has-aria-expanded:opacity-100 ${
-          overlaysVisible ? "opacity-80 hover:opacity-100" : "pointer-events-none opacity-0"
+        className={`absolute bottom-3 right-3 z-10 flex items-center gap-0.5 rounded-control border border-raised-edge bg-raised p-0.5 text-[13px] text-ink shadow-raised transition-opacity duration-200 ease-ui hover:pointer-events-auto hover:opacity-100 focus-within:pointer-events-auto focus-within:opacity-100 has-aria-expanded:pointer-events-auto has-aria-expanded:opacity-100 ${
+          overlaysVisible ? "opacity-80" : "pointer-events-none opacity-0"
         }`}
       >
         <button aria-label="Zoom out" onClick={() => zoomCentred(stepZoomPreset(zoomRef.current, "out"))} className={zoomButton}>
