@@ -2613,3 +2613,20 @@ Decision:
 Limits: when several people type between two saves, the entry names the first of them, visitors now included; so a
 visitor's words can stand under an account's name, or the other way round.
 Why: the owner could not see, or put back, what a link had let somebody change.
+
+## D-508: A load that failed is tried again, and is not an error in the document
+Decision:
+1. `retryLater` (apps/web/src/lib/retryLater.ts) tries again after 2 s, then after longer pauses up to 30 s, and at once when the
+   browser is online again or the page comes to the front. The preview and the editor both use it.
+2. When the compiler, its fonts, the renderer or the project's files could not be loaded, the worker's reply says so (`notLoaded`).
+   The preview then shows that it is still loading, and nothing under Errors. The next try gets a new worker, because Safari can
+   remember a failed import. For the same reason the renderer's script is part of the page's own. The Noto Sans faces are still left
+   out when the server doesn't have them, but not when the connection failed.
+3. A file is the active one as soon as it is opened, and `activeFileContent` is null until its text is there. Until then there is no
+   editor, collaboration or save for it. Before, a text that didn't load became "": the server refused to save over the file with it
+   (D-320), but the editor showed it, what was typed into it was not saved, and it went into PDFs.
+4. When the page's own script took over 0.6 s to download, the compiler, fonts and renderer wait for the open file's text. Otherwise they
+   start with the project's request, as before.
+Limits: a try starts the files that didn't arrive whole from the beginning; those that did come from the browser's cache. A project that
+can't be loaded at all still shows its page with Retry.
+Why: on a phone with a weak signal, one cut left the preview empty and an error for good.

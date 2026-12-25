@@ -24,7 +24,10 @@ interface ProjectState {
   /** Key (id|shareToken|templateSlug) of the load that produced currentProject; null while loading. */
   loadedKey: string | null;
   activeFilePath: string | null;
+  /** Null until the active file's text has arrived. */
   activeFileContent: string | null;
+  /** How often loading the active file's text has failed since it was opened. */
+  openFailures: number;
   loadingProject: boolean;
   /** Why the last loadProject failed (an ApiError for HTTP errors), else null. */
   loadError: unknown;
@@ -40,6 +43,7 @@ interface ProjectState {
   createProject: (name: string) => Promise<Project>;
   deleteProject: (id: string) => Promise<void>;
   loadProject: (id: string, shareToken?: string, templateSlug?: string) => Promise<void>;
+  /** Makes a file the active one, then loads its text; called again for the same file, it tries a failed load again. */
   openFile: (path: string) => Promise<void>;
   openSeq: number;
   fetchFileText: (path: string) => Promise<string>;
@@ -80,6 +84,7 @@ export const useProjectStore = create<ProjectState>((set, get) => ({
   activeFilePath: null,
   openSeq: 0,
   activeFileContent: null,
+  openFailures: 0,
   loadingProject: false,
   loadError: null,
   shareToken: null,
@@ -120,6 +125,7 @@ export const useProjectStore = create<ProjectState>((set, get) => ({
       loadedKey: null,
       activeFilePath: null,
       activeFileContent: null,
+      openSeq: get().openSeq + 1,
       shareToken: shareToken || null,
       templateSlug: templateSlug || null,
       // Default to read-only for share sessions until we learn the link's
@@ -168,18 +174,23 @@ export const useProjectStore = create<ProjectState>((set, get) => ({
   },
 
   openFile: async (path) => {
-    if (!get().currentProject) return;
+    const { currentProject, activeFilePath, activeFileContent, openFailures } = get();
+    if (!currentProject) return;
     const seq = get().openSeq + 1;
     set({ openSeq: seq });
+    const again = path === activeFilePath;
+    if (again && activeFileContent !== null) return;
     // Binary files are previewed, never fetched as text or edited (D-311).
-    if (isBinaryPath(path)) {
-      set({ activeFilePath: path, activeFileContent: "" });
-      return;
-    }
+    const binary = isBinaryPath(path);
+    set({ activeFilePath: path, activeFileContent: binary ? "" : null, openFailures: again ? openFailures : 0 });
+    if (binary) return;
 
-    const content = await get().fetchFileText(path).catch(() => "");
-    if (get().openSeq !== seq) return;
-    set({ activeFilePath: path, activeFileContent: content });
+    // Never an empty text in place of one that didn't load: it could be saved over the file.
+    const loaded = await get().fetchFileText(path).then(
+      (content) => ({ activeFileContent: content }),
+      () => ({ openFailures: get().openFailures + 1 }),
+    );
+    if (get().openSeq === seq) set(loaded);
   },
 
   saveFile: async (path, content, baseHash) => {
@@ -266,7 +277,7 @@ export const useProjectStore = create<ProjectState>((set, get) => ({
     const files = currentProject.files.filter((f) => f.path !== path && !f.path.startsWith(path + "/"));
     set({
       currentProject: { ...currentProject, files },
-      ...(activeFilePath === path ? { activeFilePath: null, activeFileContent: null } : {}),
+      ...(activeFilePath === path ? { activeFilePath: null, activeFileContent: null, openSeq: get().openSeq + 1 } : {}),
     });
   },
 

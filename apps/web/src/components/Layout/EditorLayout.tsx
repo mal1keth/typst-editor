@@ -45,6 +45,7 @@ import { panesChoice } from "@/lib/viewChoices";
 import { filesAllUrl } from "@/workers/filesPrefetch";
 import { normalizeLineEndings } from "@/lib/lineEndings";
 import { instantOpenMode } from "@/lib/openVerifier";
+import { retryLater } from "@/lib/retryLater";
 import { useInstantOpen } from "@/hooks/useInstantOpen";
 import {
   setupCollaboration,
@@ -99,6 +100,10 @@ const DOC_TOO_LARGE_USER = "This document is too large to sync.";
 /** How long a GitHub push waits for the collaboration to save this tab's edits. */
 const PUSH_SAVE_TIMEOUT_MS = 10_000;
 const PUSH_NOT_SAVED = "Your latest edits are not saved yet, so nothing was pushed. Try again in a moment.";
+
+/** The code pane without an editor: a line of text in the middle. */
+const emptyPane =
+  "flex h-full items-center justify-center rounded-card border border-hairline bg-surface p-4 text-center text-[13px] text-subtle";
 
 /** A Notice drawn as a full-width one-line bar under the toolbar. */
 const noticeBar = "shrink-0 rounded-none border-x-0 border-t-0 sm:px-4";
@@ -155,6 +160,8 @@ export function EditorLayout({
     currentProject,
     loadedKey,
     activeFilePath,
+    activeFileContent,
+    openFailures,
     loadingProject,
     readOnly,
     loadProject,
@@ -269,7 +276,12 @@ export function EditorLayout({
   });
   instantClearRef.current = instant.clear;
 
-  // Stable initial content — only recomputes when switching files or resetting.
+  const textLoaded = activeFileContent !== null;
+  useEffect(() => {
+    if (activeFilePath && !textLoaded && openFailures) return retryLater(openFailures, () => void openFile(activeFilePath));
+  }, [activeFilePath, textLoaded, openFailures, openFile]);
+
+  // Stable initial content — only recomputes when switching files, once their text is there, or resetting.
   const editorInitialContent = useMemo(() => {
     const content = useProjectStore.getState().activeFileContent;
     contentRef.current = content;
@@ -286,7 +298,7 @@ export function EditorLayout({
     }
     return content || "";
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeFilePath, editorResetKey]);
+  }, [activeFilePath, textLoaded, editorResetKey]);
 
   // A remounted editor is bound afresh, so a lost-sync notice no longer applies.
   useEffect(() => {
@@ -295,7 +307,7 @@ export function EditorLayout({
 
   const activeBinary = !!activeFilePath && isBinaryPath(activeFilePath);
   const loadKey = `${projectId}|${shareToken ?? ""}|${templateSlug ?? ""}`;
-  const { error, compiling, diagnostics, clearDiagnostics, pages, doc, triggerCompile, jumpFromClick, locateCursor, textAt, otherReferences } =
+  const { error, compiling, retrying, diagnostics, clearDiagnostics, pages, doc, triggerCompile, jumpFromClick, locateCursor, textAt, otherReferences } =
     useTypstCompiler(
       projectId,
       activeBinary ? null : activeFilePath,
@@ -305,6 +317,7 @@ export function EditorLayout({
       shareToken,
       templateSlug,
       !loadingProject && loadedKey === loadKey,
+      textLoaded || !activeFilePath || openFailures > 0,
     );
 
   // Persist compile mode
@@ -422,14 +435,14 @@ export function EditorLayout({
   // of that path build on; saves run one at a time, so each builds on the last.
   const httpSave = useCallback(
     (path: string, content: string): Promise<void> => {
+      // The collaboration the editor has for this same path, if any (D-321); by the time the save runs another file may be open.
+      const c = useProjectStore.getState().activeFilePath === path ? collabRef.current : null;
       const run = async () => {
         if (staleRef.current.has(path)) {
           noteStale(staleNoticeIdsRef.current, projectId, path, content);
           return;
         }
         const entry = httpBaseRef.current.get(path);
-        // The collaboration the editor has for this same path, if any (D-321).
-        const c = useProjectStore.getState().activeFilePath === path ? collabRef.current : null;
         const baseHash = await chooseBaseHash(entry, collaborationDiskHash(c), textHash);
         try {
           await saveFile(path, content, baseHash);
@@ -499,7 +512,7 @@ export function EditorLayout({
       dismissUnmerged();
     }
     // Templates are read once over HTTP; they never open a websocket.
-    if (!activeFilePath || !currentProject || templateSlug) return;
+    if (!activeFilePath || !textLoaded || !currentProject || templateSlug) return;
 
     // Flush any pending save from the previous file
     flushSave();
@@ -562,7 +575,7 @@ export function EditorLayout({
         collabRef.current = null;
       }
     };
-  }, [projectId, activeFilePath, shareToken, templateSlug]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [projectId, activeFilePath, textLoaded, shareToken, templateSlug]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const noteActivityRef = useRef<() => void>(() => {});
   const handleChange = useCallback(
@@ -945,6 +958,7 @@ export function EditorLayout({
     <PreviewPanel
       error={error}
       compiling={compiling}
+      retrying={retrying}
       pages={pages}
       doc={doc}
       onPageClick={
@@ -1287,6 +1301,10 @@ export function EditorLayout({
                       canDownload={!shareToken && !templateSlug}
                       onDownload={() => handleDownloadFile(activeFilePath)}
                     />
+                  ) : !textLoaded ? (
+                    <div role="status" className={emptyPane}>
+                      {openFailures ? `${activeFilePath} could not be loaded. Trying again…` : `Loading ${activeFilePath}…`}
+                    </div>
                   ) : (
                   <EditorPanel
                     key={`${activeFilePath}:${editorResetKey}`}
@@ -1344,7 +1362,7 @@ export function EditorLayout({
           </>
         ) : (
           <Panel id="editor" order={2} defaultSize={mainSize} className={cx("p-2", filePaneOnly && "hidden")}>
-            <div className="flex h-full items-center justify-center rounded-card border border-hairline bg-surface text-[13px] text-subtle">
+            <div className={emptyPane}>
               Select a file to edit
             </div>
           </Panel>

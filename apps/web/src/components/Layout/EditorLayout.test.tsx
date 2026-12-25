@@ -11,6 +11,7 @@ const collab = vi.hoisted(() => ({
   owns: false,
   saved: true,
   released: 0,
+  setups: 0,
   /** The callbacks EditorLayout gave the last collaboration. */
   on: {} as Record<string, (...args: any[]) => void>,
 }));
@@ -57,6 +58,7 @@ vi.mock("@/hooks/useTypstCompiler", () => ({
 vi.mock("@/lib/collaboration/yjs-setup", () => ({
   UNLOAD_MESSAGE: "unsaved",
   setupCollaboration: (...a: any[]) => {
+    collab.setups++;
     collab.on = { text: a[3], status: a[4], users: a[5], tooLarge: a[7], remote: a[8], restored: a[9], unmerged: a[10] };
     return {};
   },
@@ -207,6 +209,62 @@ describe("EditorLayout: saving", () => {
     expect(collab.released).toBe(1);
     await wait(5000);
     expect(api.files.put).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("EditorLayout: a file that can't be loaded", () => {
+  const offline = () => vi.mocked(api.files.get).mockRejectedValue(new TypeError("Load failed"));
+
+  it("is never shown, saved, sent live or exported as an empty text", async () => {
+    offline();
+    collab.setups = 0;
+    await open();
+    expect(host.querySelector("textarea")).toBeNull();
+    expect(collab.setups).toBe(0);
+    await act(async () => child.toolbar.onGitHub());
+    await act(async () => child.github.onBeforePush());
+    await act(async () => child.toolbar.onExportPdf());
+    expect(child.makePdf.mock.calls[0][3]).toBeNull();
+    await act(async () => child.tree.onSelectFile("b.typ"));
+    await wait(60_000);
+    expect(api.files.put).not.toHaveBeenCalled();
+  });
+
+  it("is marked as open at once, and tried again by itself until its text is there", async () => {
+    let load!: (file: object) => void;
+    vi.mocked(api.files.get).mockReturnValueOnce(new Promise((resolve) => (load = resolve)) as never);
+    await open();
+    expect(child.tree.activeFilePath).toBe("main.typ");
+    expect(host.textContent).toContain("Loading main.typ…");
+    expect(host.textContent).not.toContain("Select a file");
+    load({ content: "disk" });
+    await wait(0);
+    expect(editorText()).toBe("disk");
+
+    offline();
+    await act(async () => child.tree.onSelectFile("b.typ"));
+    await wait(0);
+    expect(host.textContent).toContain("b.typ could not be loaded. Trying again…");
+    await wait(2000);
+    expect(api.files.get).toHaveBeenCalledTimes(3);
+    vi.mocked(api.files.get).mockResolvedValue({ content: "b" } as never);
+    await wait(3999);
+    expect(host.querySelector("textarea")).toBeNull();
+    await wait(1);
+    expect(editorText()).toBe("b");
+    await type("b+");
+    await wait(1500);
+    expect(vi.mocked(api.files.put).mock.calls).toEqual([["p", "b.typ", "b+", "hash of b"]]);
+  });
+
+  it("is tried at once when online again, and no more once the editor is closed", async () => {
+    offline();
+    await open();
+    await act(async () => void window.dispatchEvent(new Event("online")));
+    expect(api.files.get).toHaveBeenCalledTimes(2);
+    await act(async () => root.render(null));
+    await wait(60_000);
+    expect(api.files.get).toHaveBeenCalledTimes(2);
   });
 });
 
