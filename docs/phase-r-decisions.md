@@ -2494,3 +2494,22 @@ Decision: `/pdf/{token}` answers with a stored PDF, shown in the browser (`inlin
    the next link's file. The token is redacted in the request log like the others.
 7. Reads are limited to 300 a minute per IP, before the token is looked up. The other anonymous share routes have no
    limit of their own; this one sends whole files. 300 leaves room for a class behind one address.
+
+## D-502: The server says whose cursor it is, and who is there to see it
+Decision:
+1. A relayed `awareness` message carries `from` (the sender's socket number), `userId` (null without an account) and
+   `name` (the account's display name, at most 64 characters; "Guest" without an account). The server writes all three
+   over whatever the client sent. The other fields and the 64 KiB limit (D-056) are unchanged; the byte budget (D-078)
+   counts the message as relayed.
+2. The server keeps each socket's last relayed message of at most 3 KiB while someone else is in the file, and sends it to
+   a socket that opens the file later. So nobody has to repeat a cursor for late joiners.
+3. A new text message goes to v3 sockets only: `{"type":"peers","others":bool,"left"?:n}`. `others: true` goes to a socket
+   that opens a file someone else has open, and to one that was alone until then; `others: false` to the one left
+   alone. `left` names a `from` whose cursor is gone: its socket ended, or the same tab connected again before the
+   server noticed that its old connection was lost. That old connection counts as nobody and its cursor messages are
+   dropped.
+4. v2 sockets get the relay only, with the sender on it, and can still send. A tab from before this change ignores both messages.
+Known limit: the server does not ping, so the cursor of a computer that vanished (sleep, lost network) and does not come
+back stays until the proxy or the kernel gives up on the connection, as its avatar does.
+Why: a client could show a cursor under someone else's name, and a client cannot tell from `presence`, which covers the
+whole project and lists each person once, whether anybody else is in this file.

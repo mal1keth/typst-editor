@@ -33,10 +33,13 @@ vi.mock("@/components/Layout/Toolbar", () => ({
 }));
 vi.mock("@/components/History/HistoryView", () => ({ HistoryView: (props: any) => ((child.history = props), null) }));
 vi.mock("@/lib/textHash", () => ({ textHash: async (text: string) => `hash of ${text}` }));
-vi.mock("@/lib/download", () => ({ downloadText: (...args: any[]) => child.downloadText(...args) }));
+vi.mock("@/lib/download", () => ({
+  downloadText: (...args: any[]) => child.downloadText(...args),
+  downloadBlob: (...args: any[]) => child.downloadBlob(...args),
+}));
 vi.mock("@/hooks/useTypstCompiler", () => ({
   TYPST_VERSION: "0.14",
-  makePdf: vi.fn(),
+  makePdf: (...args: any[]) => child.makePdf(...args),
   useTypstCompiler: () => ({
     error: null,
     compiling: false,
@@ -44,7 +47,7 @@ vi.mock("@/hooks/useTypstCompiler", () => ({
     clearDiagnostics: () => {},
     pages: [],
     doc: null,
-    triggerCompile: () => {},
+    triggerCompile: () => child.compile(),
     jumpFromClick: async () => null,
     locateCursor: async () => [],
     textAt: () => null,
@@ -106,7 +109,7 @@ beforeEach(() => {
   window.alert = vi.fn();
   useProjectStore.setState(useProjectStore.getInitialState(), true);
   Object.assign(collab, { owns: false, saved: true, released: 0 });
-  Object.assign(child, { notices: [], notePresyncSave: vi.fn(), insertText: vi.fn(), downloadText: vi.fn() });
+  Object.assign(child, { notices: [], notePresyncSave: vi.fn(), insertText: vi.fn(), downloadText: vi.fn(), downloadBlob: vi.fn(), makePdf: vi.fn(), compile: vi.fn() });
   vi.spyOn(api.projects, "get").mockResolvedValue({
     id: "p",
     name: "Doc",
@@ -125,6 +128,26 @@ afterEach(async () => {
   vi.useRealTimers();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
+});
+
+describe("EditorLayout: Download PDF", () => {
+  it("saves the PDF with the typed text, then compiles the preview again, also when it failed", async () => {
+    await open();
+    await type("typed");
+    const pdf = new Blob(["%PDF-1.7"]);
+    child.compile.mockClear();
+    child.makePdf.mockImplementation(async () => (expect(child.compile).not.toHaveBeenCalled(), pdf));
+    await act(async () => child.toolbar.onExportPdf());
+    expect(child.makePdf.mock.calls[0].slice(0, 4)).toEqual(["p", "main.typ", "main.typ", "typed"]);
+    expect(child.downloadBlob).toHaveBeenCalledWith(pdf, "doc.pdf");
+    expect(child.compile).toHaveBeenCalledTimes(1);
+
+    child.makePdf.mockRejectedValue(new Error("offline"));
+    await act(async () => child.toolbar.onExportPdf());
+    expect(host.textContent).toContain("PDF export failed: offline");
+    expect(child.compile).toHaveBeenCalledTimes(2);
+    expect(child.downloadBlob).toHaveBeenCalledTimes(1);
+  });
 });
 
 describe("EditorLayout: saving", () => {
