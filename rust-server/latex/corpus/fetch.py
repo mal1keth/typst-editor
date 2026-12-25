@@ -6,7 +6,7 @@ usage: python3 -I fetch.py <corpus dir> <ids.tsv>
 One connection, at least WAIT seconds between requests, and it stops at the first refusal.
 What is already on disk is not fetched again, so a stopped run can be continued.
 """
-import gzip, hashlib, http.client, io, os, re, sys, tarfile, time
+import gzip, hashlib, http.client, io, os, re, shutil, sys, tarfile, time
 import urllib.parse
 import zlib
 
@@ -153,11 +153,17 @@ def main():
                 key = pid.replace("/", "_")
                 dest = os.path.join(root, "src", key)
                 os.makedirs(dest, exist_ok=False)
-                for name, data in files.items():
-                    p = os.path.join(dest, name)
-                    os.makedirs(os.path.dirname(p), exist_ok=True)
-                    with open(p, "xb") as f:
-                        f.write(data)
+                try:
+                    for name, data in files.items():
+                        p = os.path.join(dest, name)
+                        os.makedirs(os.path.dirname(p), exist_ok=True)
+                        with open(p, "xb") as f:
+                            f.write(data)
+                except OSError as e:
+                    # A file and a folder of one name, or a name the disk doesn't take.
+                    shutil.rmtree(dest)
+                    print("  passed over", pid, e.strerror, flush=True)
+                    continue
                 rows[(band, cat)] = pid
                 print(band, cat, pid, flush=True)
                 with open(table + ".part", "a") as f:

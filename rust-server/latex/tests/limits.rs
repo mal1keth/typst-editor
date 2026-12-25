@@ -213,6 +213,7 @@ fn long_parts_end() {
         format!("@a{{x,{}}}", "author={A},editor={B},".repeat(50_000)),
         format!("@a{{p,title={{{}}}}}{children}", "a ".repeat(100_000)),
         format!("@a{{x,title={{{}}}}}", "$x$ ".repeat(50_000)),
+        "@a{".repeat(100_000) + "=",
     ]
     .concat();
     for body in [

@@ -103,7 +103,7 @@ pub fn read(s: &str, strings: &mut HashMap<String, String>) -> Vec<Entry> {
         let mut e = Entry { key: String::new(), kind, fields: Vec::new() };
         if e.kind != "string" {
             let from = p.at;
-            while p.peek().is_some_and(|c| !matches!(c, ',' | '}' | '=' | '\n')) {
+            while p.peek().is_some_and(|c| !matches!(c, ',' | '{' | '}' | '=' | '\n')) {
                 p.next();
             }
             e.key = s[from..p.at].split_whitespace().collect::<Vec<_>>().join(" ");
@@ -215,11 +215,22 @@ fn biber_entry(s: &str) -> Entry {
             "name" => {
                 let part = |n: &str, f: &str| {
                     let v = n.split_once(&format!("{f}={{")).map(|(_, s)| Scan { s, at: 0 }.value('}'));
-                    v.unwrap_or_default().replace("\\bibnamedelima", "").replace("\\bibnamedelimb", "")
+                    // `\bibnamedelima` and its relatives are spaces.
+                    let v = v.unwrap_or_default();
+                    let mut parts = v.split("\\bibnamedelim");
+                    let first = parts.next().unwrap_or_default().to_owned();
+                    parts.fold(first, |s, p| s.trim_end().to_owned() + " " + p.get(1..).unwrap_or_default().trim_start())
                 };
                 let one = |n: &str| {
-                    let name = format!("{} {{{}}}, {}", part(n, "prefix"), part(n, "family"), part(n, "given"));
-                    name.trim_matches([' ', ',']).to_owned()
+                    let mut v = ["prefix", "family", "suffix", "given"].map(|f| part(n, f));
+                    if v[1].is_empty() {
+                        // Older versions wrote only the values: `{Doe}{D.}{Jane}{J.}`, then prefix and suffix.
+                        let g = n.split_once('}').map(|(_, s)| Scan { s, at: 0 }.groups()).unwrap_or_default();
+                        v = [4, 0, 6, 2].map(|i| g.get(i).cloned().unwrap_or_default());
+                    }
+                    let [prefix, family, suffix, given] = v;
+                    let suffix = if suffix.is_empty() { suffix } else { format!(", {suffix}") };
+                    format!("{prefix} {{{family}}}{suffix}, {given}").trim_matches([' ', ',']).to_owned()
                 };
                 last.split("hash=").skip(1).map(one).collect::<Vec<_>>().join(" and ")
             }
@@ -304,7 +315,7 @@ impl Parser<'_> {
     /// The same with its formulas, those that need nothing from the document.
     fn bib_title(&mut self, s: &str) -> String {
         let v = self.bib_inlines(s);
-        let own = |m: &str| m.contains(['#', '\\', '{', '}', '"', '%', '$']) || words(m).any(|w| self.operators.contains_key(w));
+        let own = |m: &str| m.contains(['#', '\\', '{', '}', '%', '$']) || words(m).any(|w| self.operators.contains_key(w));
         v.split_inclusive(|i| matches!(i, Inl::Math(_)))
             .map(|part| match part {
                 [text @ .., Inl::Math(m)] if !own(m) => format!("{}${}$", keep_ends(text), m.trim()),
@@ -313,6 +324,38 @@ impl Parser<'_> {
             .collect::<String>()
             .trim()
             .to_owned()
+    }
+
+    /// A name; `{Garc\'ia M\'arquez}` in it stays one part.
+    fn person(&mut self, name: &str) -> String {
+        let mut p = Scan { s: name, at: 0 };
+        let mut out = String::new();
+        let mut from = 0;
+        loop {
+            let at = p.at;
+            let before = name[..at].chars().next_back().is_none_or(|c| c.is_whitespace() || matches!(c, '~' | ','));
+            match p.next() {
+                Some('{') if before => {
+                    let v = p.value('}');
+                    let after = p.peek().is_none_or(|c| c.is_whitespace() || c == ',');
+                    if after && (v.contains([' ', ',', '~']) || p.at - at == name.len()) {
+                        let (plain, group) = (self.bib_text(&name[from..at]), self.bib_text(&v));
+                        let space = if name[from..at].trim().is_empty() { "" } else { " " };
+                        out.push_str(&format!("{plain}{space}{{{group}}}"));
+                        from = p.at;
+                        if p.peek().is_some_and(char::is_whitespace) {
+                            out.push(' ');
+                        }
+                    }
+                }
+                Some('\\') => {
+                    p.next();
+                }
+                Some(_) => {}
+                None => break,
+            }
+        }
+        out + &self.bib_text(&name[from..])
     }
 
     fn bib_inlines(&mut self, s: &str) -> Vec<Inl> {
@@ -366,12 +409,14 @@ impl Parser<'_> {
         for (key, i) in wanted {
             let mut e = found[i].clone();
             e.key = key;
-            if let Some(p) = e.fields.iter().find(|f| f.0 == "crossref").and_then(|f| index.get(f.1.trim())) {
+            if let Some(p) = e.fields.iter().find(|f| f.0 == "crossref").and_then(|f| lower.get(&f.1.trim().to_lowercase())) {
                 let parent = &found[*p];
+                let subtitle = parent.fields.iter().find(|f| f.0 == "subtitle").map(|f| format!(": {}", f.1));
                 for (n, v) in &parent.fields {
                     let n = if n == "title" { "booktitle" } else { n };
-                    if !e.fields.iter().any(|f| f.0 == n) && n != "author" {
-                        e.fields.push((n.to_owned(), v.clone()));
+                    if !e.fields.iter().any(|f| f.0 == n) && !matches!(n, "author" | "subtitle") {
+                        let more = subtitle.as_deref().filter(|_| n == "booktitle").unwrap_or_default();
+                        e.fields.push((n.to_owned(), format!("{v}{more}")));
                     }
                 }
             }
@@ -394,6 +439,10 @@ impl Parser<'_> {
         // Who published it, by the kind of work.
         let mut place = None;
         let subtitle = e.fields.iter().find(|f| f.0 == "subtitle").map(|f| format!(": {}", f.1)).unwrap_or_default();
+        // Without a word on where an `eprint` is, it is on arXiv.
+        let archive = e.fields.iter().find(|f| matches!(&*f.0, "eprinttype" | "archiveprefix")).map(|f| self.bib_text(&f.1));
+        let archive = archive.filter(|a| !a.is_empty() && !a.eq_ignore_ascii_case("arxiv"));
+        let mut volume = None;
         let has_pages = e.fields.iter().any(|f| f.0 == "pages");
         for (n, v) in &e.fields {
             let n = match n.as_str() {
@@ -411,15 +460,12 @@ impl Parser<'_> {
                             list.push("others".to_owned());
                             continue;
                         }
-                        // `{The {ATLAS} Collaboration}`: the first brace closes at the end.
-                        let whole = name.strip_prefix('{').is_some_and(|n| Scan { s: n, at: 0 }.value('}').len() + 1 == n.len());
-                        let t = self.bib_text(&name);
-                        if t.is_empty() {
+                        let t = self.person(&name);
+                        if matches!(&*t, "" | "{}") {
                             continue;
                         }
                         // At most `von Last, Jr, First`.
-                        let t = if t.matches(',').count() > 2 { t.replace(',', "") } else { t };
-                        list.push(if whole { format!("{{{t}}}") } else { t });
+                        list.push(if t.matches(',').count() > 2 { t.replace(',', "") } else { t });
                     }
                     if !list.is_empty() {
                         out.fields.push((n.into(), list.join(" and ")));
@@ -439,7 +485,9 @@ impl Parser<'_> {
                 }
                 "volume" | "number" | "edition" | "chapter" => {
                     let t = self.bib_text(v);
-                    if !t.is_empty() {
+                    if n == "volume" && !t.chars().all(|c| c.is_ascii_digit()) && !t.chars().all(|c| "IVXLCDM".contains(c)) {
+                        volume = Some(t);
+                    } else if !t.is_empty() {
                         out.fields.push((n.into(), t));
                     }
                 }
@@ -476,17 +524,17 @@ impl Parser<'_> {
                     out.fields.extend(name.or(number).map(|m| ("month".into(), (*m).to_owned())));
                 }
                 "doi" => {
-                    let t = v
-                        .trim()
-                        .trim_start_matches("doi:")
-                        .trim_start()
-                        .trim_start_matches("https://")
-                        .trim_start_matches("http://")
-                        .trim_start_matches("dx.")
-                        .trim_start_matches("doi.org/")
-                        .replace("\\_", "_");
+                    let mut t = v.trim();
+                    for start in ["doi:", "https://", "http://", "www.", "dx.", "doi.org/"] {
+                        if t.get(..start.len()).is_some_and(|s| s.eq_ignore_ascii_case(start)) {
+                            t = t[start.len()..].trim_start();
+                        }
+                    }
+                    let t = t.replace("\\_", "_");
                     if t.starts_with("10.") && t.is_ascii() && !t.contains([' ', '{', '}', '\\', '%', '"', '$', '#']) {
                         out.fields.push(("doi".into(), t));
+                    } else if !t.is_empty() {
+                        notes.push(format!("doi: {}", self.bib_text(&t)));
                     }
                 }
                 "url" => {
@@ -498,14 +546,31 @@ impl Parser<'_> {
                         .replace("\\%", "%")
                         .replace("\\&", "&")
                         .replace("\\#", "#")
-                        .replace("\\~{}", "~");
+                        .replace("\\~{}", "~")
+                        .replace("{\\textasciitilde}", "~")
+                        .replace("\\textasciitilde{}", "~")
+                        .replace("\\textasciitilde ", "~")
+                        .replace("\\textasciitilde", "~");
                     let t = if t.starts_with("www.") { format!("http://{t}") } else { t };
-                    let ok = (t.starts_with("http://") || t.starts_with("https://"))
-                        && t.is_ascii()
-                        && !t.contains([' ', '{', '}', '\\', '"', '$', '<', '>', '[', ']', '|', '^', '`']);
+                    let t = t.split_once("://").map_or(t.clone(), |(s, rest)| format!("{}://{rest}", s.to_lowercase()));
+                    // Signs an address can't have are written as their numbers.
+                    let t: String = t
+                        .chars()
+                        .map(|c| match c {
+                            '<' | '>' | '[' | ']' | '|' | '^' | '`' | '"' => format!("%{:02X}", u32::from(c)),
+                            c if !c.is_ascii() => c.encode_utf8(&mut [0; 4]).bytes().map(|b| format!("%{b:02X}")).collect(),
+                            c => c.into(),
+                        })
+                        .collect();
+                    let ok = ["http://", "https://", "ftp://"].iter().any(|s| t.starts_with(s))
+                        && !t.contains([' ', '{', '}', '\\', '$']);
                     let host = t.split("//").nth(1).unwrap_or("").split('/').next().unwrap_or("");
+                    let (host, port) = host.split_once(':').unwrap_or((host, ""));
+                    let ok = ok && port.len() < 6 && port.chars().all(|c| c.is_ascii_digit());
                     if ok && host.contains('.') && host.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-')) {
                         out.fields.push(("url".into(), t));
+                    } else if !v.trim().is_empty() {
+                        notes.push(self.bib_text(v));
                     }
                 }
                 "eprint" => {
@@ -533,8 +598,17 @@ impl Parser<'_> {
         }
         // Typst's styles print neither `note` nor `school` and the like, so these go where they show.
         let has = |out: &Entry, names: &[&str]| out.fields.iter().any(|f| names.contains(&&f.0[..]));
+        if let Some(t) = volume {
+            // The styles print only a number as the volume.
+            match out.fields.iter_mut().find(|f| matches!(&*f.0, "journal" | "booktitle" | "series")) {
+                Some(f) => f.1.insert_str(f.1.len() - 1, &format!(", vol. {t}")),
+                None => notes.push(format!("vol. {t}")),
+            }
+        }
         if let Some(t) = eprint {
-            if has(&out, &["url", "doi"]) || !has(&out, &["journal", "booktitle"]) {
+            if let Some(a) = archive {
+                notes.push(format!("{a}: {t}"));
+            } else if has(&out, &["url", "doi"]) || !has(&out, &["journal", "booktitle"]) {
                 notes.push(format!("arXiv:{t}"));
             } else {
                 out.fields.push(("url".into(), format!("https://arxiv.org/abs/{t}")));

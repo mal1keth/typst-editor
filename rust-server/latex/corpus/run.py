@@ -5,7 +5,7 @@ usage: python3 -I run.py <corpus dir> <ids.tsv> <dev|held> <convert binary> [id 
 
 Needs `typst` 0.14.2 and `pdftotext` on PATH. Writes <corpus>/out/<half>/<id>/ and results.tsv there.
 """
-import collections, json, os, re, shutil, statistics, subprocess, sys, time
+import collections, json, os, re, shutil, signal, statistics, subprocess, sys, time
 
 import importlib.util
 
@@ -47,7 +47,7 @@ def source_text(src):
             if n in files and n not in seen and depth < 10:
                 seen.add(n)
                 s = strip_comments(read(files[n])).split("\\endinput")[0]
-                return re.sub(r"\\(?:input|include|subfile)\s*(?:\{([^{}]*)\}|([\w./-]+))", lambda m: load((m[1] or m[2]).strip(), depth + 1), s)
+                return re.sub(r"\\(?:input|include|subfile)\s*(?:\{([^{}]*)\}|([\w./-]+))", lambda m: load((m[1] or m[2] or "").strip(), depth + 1), s)
         return ""
 
     texts = []
@@ -139,14 +139,26 @@ def one(corpus, half, pid, tool):
         flat.write_text(main.replace("\n\n", "\n#set text(hyphenate: false)\n\n", 1))
         subprocess.run(["typst", "compile", "--ignore-system-fonts", "--root", str(out), str(flat), str(out / "words.pdf")], capture_output=True, timeout=180)
         words = out / "words.pdf"
-        r["kept"], r["words"], lost = survival(src, words if words.exists() else pdf)
-        (out / "lost.txt").write_text("\n".join(f"{n}\t{w}" for w, n in lost.most_common()))
+        # The patterns that find the words can take very long on odd input.
+        signal.alarm(60)
+        try:
+            r["kept"], r["words"], lost = survival(src, words if words.exists() else pdf)
+        except TimeoutError:
+            r["why"], lost = "its words took too long to count", {}
+        finally:
+            signal.alarm(0)
+        (out / "lost.txt").write_text("\n".join(f"{n}\t{w}" for w, n in sorted(lost.items(), key=lambda x: -x[1])))
     else:
         r["why"] = next((l for l in err.splitlines() if l.startswith("error")), "")
     return r
 
 
+def too_long(*_):
+    raise TimeoutError
+
+
 def main():
+    signal.signal(signal.SIGALRM, too_long)
     corpus, ids, half, tool = Path(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4]
     only = set(sys.argv[5:])
     rows = [l.split("\t") for l in Path(ids).read_text().splitlines() if l.strip() and not l.startswith("#")]
