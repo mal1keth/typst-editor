@@ -17,7 +17,7 @@ interface Props {
 
 /** The document's headings: a click goes to one, and the one the cursor is under is marked. */
 export function OutlinePanel({ filesUrl, files, mainFile, activeFilePath, live, onJump }: Props) {
-  const read = useProjectTexts(filesUrl, files, activeFilePath, live);
+  const [read] = useProjectTexts(filesUrl, files, activeFilePath, live);
   // The headings, with the texts they were read from.
   const [{ items, texts }, setOutline] = useState<{ items?: OutlineItem[]; texts: Texts }>({ texts: new Map() });
   const [cursor, setCursor] = useState(0);

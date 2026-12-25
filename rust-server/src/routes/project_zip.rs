@@ -31,7 +31,7 @@ use crate::guests::{
     GUEST_MAX_FILE_BYTES, GUEST_MAX_PROJECT_BYTES,
 };
 use crate::http::json::js_trim;
-use crate::new_project::{insert_project, remove_new_project, NewProject};
+use crate::new_project::{create_with_files, NewProject};
 use crate::routes::projects::{bad, check_path_length, load_project, project_value};
 use crate::security::content_disposition::content_disposition;
 use crate::security::paths::{assert_safe_relative_path, resolve_project_path};
@@ -933,22 +933,13 @@ async fn import_zip(
             .chain(archive.files.iter().map(|(p, d)| (p.clone(), false, Some(d.len() as i64))))
             .collect(),
     };
-    let project = insert_project(&state, s.is_guest, new).await?;
-    let (st, i, files) = (state.storage.clone(), id.clone(), archive.files);
-    let written = blocking(move || {
-        st.ensure_project_dir(&i)?;
-        for (path, data) in &files {
-            st.write_file(&i, path, data)?;
-        }
-        Ok(())
+    let files = archive.files;
+    let project = create_with_files(&state, s.is_guest, new, move |st, id| {
+        // Held until the files are written.
+        let _held = (permit, reservation);
+        files.iter().try_for_each(|(path, data)| st.write_file(id, path, data))
     })
-    .await;
-    drop(permit);
-    if let Err(e) = written {
-        remove_new_project(&state, id).await;
-        return Err(e);
-    }
-    drop(reservation);
+    .await?;
     state.thumbnails.notify_project_changed(&id);
     Ok((StatusCode::CREATED, Json(project_value(&project)?)))
 }
@@ -986,6 +977,57 @@ mod tests {
 
     fn read_err(entries: &[(&str, Option<&[u8]>)]) -> (u16, String) {
         err_msg(read_archive(&zip_of(entries), lim()).unwrap_err())
+    }
+
+    /// The project is deleted from the list while the import still writes its files; the second time the client
+    /// that sent the archive is gone by then.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_project_deleted_during_its_import_leaves_no_folder() {
+        use axum::body::Body;
+        use axum::http::Request;
+        use tower::ServiceExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().to_string_lossy().into_owned();
+        let config = crate::config::Config::from_lookup(move |k| (k == "DATA_DIR").then(|| data.clone())).unwrap();
+        let state = AppState::new(config).unwrap();
+        let user = "INSERT INTO users (id, auth_provider_id, display_name) VALUES ('u1', 'p', 'U')";
+        state.db.execute(user, []).await.unwrap();
+        let jwt = crate::auth::jwt::sign_session(&state.config.jwt_secret, "u1", None, crate::auth::jwt::SESSION_TTL_SECS);
+        let app = crate::build_app(state.clone());
+        let send = |method: &str, path: String, body: Vec<u8>| {
+            let req = Request::builder()
+                .method(method)
+                .uri(path)
+                .header("cookie", format!("token={jwt}"))
+                .header("content-type", "application/zip")
+                .body(Body::from(body))
+                .unwrap();
+            app.clone().oneshot(req)
+        };
+
+        let names: Vec<String> = (0..300).map(|i| format!("f{i}.typ")).collect();
+        let entries: Vec<(&str, Option<&[u8]>)> = names.iter().map(|n| (n.as_str(), Some(b"x".as_slice()))).collect();
+        for client_leaves in [false, true] {
+            let import = tokio::spawn(send("POST", "/api/projects/import-zip".into(), zip_of(&entries)));
+            let id: String = loop {
+                let finished = import.is_finished();
+                if let Some(id) = state.db.query_opt("SELECT id FROM projects", [], |r| r.get(0)).await.unwrap() {
+                    break id;
+                }
+                assert!(!finished, "the import made no project");
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            };
+            if client_leaves {
+                import.abort();
+            }
+            let deleted = send("DELETE", format!("/api/projects/{id}"), Vec::new()).await.unwrap();
+            assert_eq!(deleted.status(), StatusCode::OK);
+            if !client_leaves {
+                assert_eq!(import.await.unwrap().unwrap().status(), StatusCode::CREATED);
+            }
+            assert!(!state.storage.project_dir(&id).unwrap().exists());
+        }
     }
 
     struct Flag(Arc<std::sync::atomic::AtomicBool>);
