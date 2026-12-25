@@ -165,8 +165,9 @@ fn delete_entry(conn: &Connection, id: &str) -> rusqlite::Result<u64> {
 }
 
 /// Delete the oldest history entries of a project once its history bytes exceed its budget, until they
-/// are at most 90 % of it (D-446.6), those of share-link visitors first (D-507.4);
-/// never the entry `keep_entry_id` (D-444.1). Candidates come 64 at a time. Returns how many entries were deleted.
+/// are at most 90 % of it (D-446.6), those of share-link visitors without an account first (D-507.4);
+/// never the entry `keep_entry_id` (D-444.1). Candidates come 64 at a time, in the order of the index and each batch
+/// after the last. Returns how many entries were deleted.
 pub(crate) fn prune_project(
     conn: &rusqlite::Connection,
     project_id: &str,
@@ -184,26 +185,33 @@ pub(crate) fn prune_project(
     }
     let target = budget.saturating_mul(9) / 10;
     let mut deleted = 0;
-    while bytes > target {
-        #[cfg(test)]
-        CANDIDATE_QUERIES.fetch_add(1, Ordering::Relaxed);
-        let ids: Vec<String> = conn
-            .prepare_cached(
-                "SELECT id FROM edit_history WHERE project_id = ?1 AND id != ?2 ORDER BY user_id IS NOT NULL, created_at, rowid LIMIT 64",
-            )?
-            .query_map(params![project_id, keep_entry_id], |r| r.get(0))?
-            .collect::<rusqlite::Result<_>>()?;
-        if ids.is_empty() {
-            break;
-        }
-        for id in ids {
-            if bytes <= target {
+    for visitors in [true, false] {
+        let mut last = (String::new(), 0i64);
+        while bytes > target {
+            #[cfg(test)]
+            CANDIDATE_QUERIES.fetch_add(1, Ordering::Relaxed);
+            let batch: Vec<(String, String, i64)> = conn
+                .prepare_cached(
+                    "SELECT id, created_at, rowid FROM edit_history WHERE project_id = ?1 AND id != ?2 AND (user_id IS NULL) = ?3 \
+                     AND (created_at, rowid) > (?4, ?5) ORDER BY created_at, rowid LIMIT 64",
+                )?
+                .query_map(params![project_id, keep_entry_id, visitors, last.0, last.1], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                })?
+                .collect::<rusqlite::Result<_>>()?;
+            if batch.is_empty() {
                 break;
             }
-            let freed = delete_entry(conn, &id)?;
-            bytes = bytes.saturating_sub(freed);
-            cache_update(conn, project_id, |v| v.saturating_sub(freed));
-            deleted += 1;
+            for (id, created_at, rowid) in batch {
+                if bytes <= target {
+                    break;
+                }
+                let freed = delete_entry(conn, &id)?;
+                bytes = bytes.saturating_sub(freed);
+                cache_update(conn, project_id, |v| v.saturating_sub(freed));
+                deleted += 1;
+                last = (created_at, rowid);
+            }
         }
     }
     Ok(deleted)

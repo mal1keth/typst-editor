@@ -2600,7 +2600,8 @@ Decision:
    account. Only a guest gone after 30 days leaves entries without a user in other people's projects, and got into those by a
    share link.
 4. Visitors' entries count towards the project's history budget and the owner's storage like others. When the budget is
-   passed, theirs are deleted first, so nobody can push out the owner's history through a link.
+   passed, theirs are deleted first, so a visitor without an account cannot push out the owner's history. Somebody signed
+   in, a guest account too, who uses the link still can, as before: their entries carry their name and go by age like the owner's.
 Limits: when several people type between two saves, the entry names the first of them, visitors now included; so a
 visitor's words can stand under an account's name, or the other way round.
 Why: the owner could not see, or put back, what a link had let somebody change.
