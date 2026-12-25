@@ -928,7 +928,7 @@ mod tests {
         crate::history::forget_project_history_bytes("hq1");
         crate::history::forget_project_history_bytes("hq2");
         put(&s, "hq1", "a.typ", 100);
-        // SWARM-PATCH(G2): history entries now cost 256 + summary + path + diff bytes (D-446.6)
+        // History entries cost 256 + summary + path + diff bytes (D-446.6)
         assert_eq!(walk_usage(&db, &s, "u").unwrap(), BLOCK + 256 + 4 + (5 + 10) + 5);
         assert_eq!(walk_usage(&db, &s, "v").unwrap(), 256 + 2 + 5 + 2);
         let n = db.call_blocking(|c| Ok(history_bytes_of_project(c, "hq1")?)).unwrap();

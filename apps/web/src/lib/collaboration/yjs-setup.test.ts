@@ -1,10 +1,8 @@
 import "@/test/dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import * as Y from "yjs";
-import { ChangeSet } from "@codemirror/state";
 import {
   anyUnsavedChanges,
-  applyLocalChange,
   clearCollabNotices,
   collaborationDiskHash,
   collaborationOwnsFile,
@@ -15,7 +13,6 @@ import {
   getCollabNotices,
   hasUnsavedChanges,
   LARGE_LOCAL_SEND_BYTES,
-  LOCAL_ORIGIN,
   markNoticeDownloaded,
   MAX_COST_REFUSALS,
   PRESYNC_OWN_MS,
@@ -170,7 +167,7 @@ function start(file = "main.typ") {
 
 function bigEdit(state: CollabState) {
   const text = "x".repeat(LARGE_LOCAL_SEND_BYTES);
-  applyLocalChange(state, ChangeSet.of({ from: 0, insert: text }, 0));
+  state.ytext.insert(0, text);
 }
 
 /** One connection: open, sync, (optionally) wait for the debounced send. */
@@ -346,7 +343,7 @@ function syncWith(ws: FakeWebSocket, extra: Record<string, unknown> = {}, lineag
 }
 
 function edit(state: CollabState, text = "hi") {
-  applyLocalChange(state, ChangeSet.of({ from: 0, insert: text }, 0));
+  state.ytext.insert(0, text);
 }
 
 const ofKind = (kind: CollabNoticeKind): CollabNotice[] =>
@@ -806,7 +803,7 @@ describe("protocol v3", () => {
     ws.open();
     syncDoc(ws, server);
     ws.serverClose(1006, "");
-    applyLocalChange(state, ChangeSet.of({ from: text.length, insert: "!" }, text.length));
+    state.ytext.insert(text.length, "!");
     vi.advanceTimersByTime(40_000);
     return { state, server, ws: lastWs() };
   }
@@ -969,7 +966,7 @@ describe("protocol v3", () => {
     expect(ws.readyState).toBe(3);
     expect(ws.sent).toEqual([]);
     expect(error).toHaveBeenCalled();
-    applyLocalChange(state, ChangeSet.of({ from: 6, insert: "?" }, 6));
+    state.ytext.insert(6, "?");
     vi.advanceTimersByTime(40_000);
     const next = lastWs();
     expect(query(next).has("sv")).toBe(false);
@@ -989,10 +986,10 @@ describe("protocol v3", () => {
     ws.open();
     const big = "y".repeat(2 * 1024 * 1024);
     syncDoc(ws, serverDoc(big));
-    applyLocalChange(state, ChangeSet.of({ from: 0, insert: "a" }, big.length));
+    state.ytext.insert(0, "a");
     vi.advanceTimersByTime(100);
-    applyLocalChange(state, ChangeSet.of({ from: 1, insert: "b" }, big.length + 1));
-    applyLocalChange(state, ChangeSet.of({ from: 2, insert: "c" }, big.length + 2));
+    state.ytext.insert(1, "b");
+    state.ytext.insert(2, "c");
     vi.advanceTimersByTime(100);
     const frames = updateFrames(ws);
     expect(frames).toHaveLength(2);
@@ -1056,7 +1053,7 @@ describe("protocol v3", () => {
     const { state, ws } = offlineEdit("v3-restore-queue.typ");
     ws.open();
     syncDoc(ws, serverDoc("Other"), {}, "L2");
-    applyLocalChange(state, ChangeSet.of({ from: 0, insert: "Z" }, state.ytext.length));
+    state.ytext.insert(0, "Z");
     vi.advanceTimersByTime(1000);
     expect(updateFrames(ws)).toHaveLength(1);
     ws.message({ type: "restored", replaced: false });
@@ -1087,10 +1084,9 @@ describe("protocol v3", () => {
     vi.advanceTimersByTime(100);
     expect(updateFrames(ws)).toHaveLength(1);
     expect(updateFrames(ws)[0].seq).toBe(1);
-    applyLocalChange(state, ChangeSet.of({ from: 0, insert: "L" }, state.ytext.length));
+    state.ytext.insert(0, "L");
     vi.advanceTimersByTime(100);
     expect(updateFrames(ws).map((f) => f.seq)).toEqual([1, 2]);
-    expect(LOCAL_ORIGIN).toBeDefined();
   });
 
   it("relays are applied with REMOTE_ORIGIN, only on the synced socket", () => {
@@ -1120,10 +1116,7 @@ describe("protocol v3", () => {
     const { state, onTooLargeToMerge } = start("v3-large.typ");
     track(state);
     const ws = connectAndSync();
-    applyLocalChange(
-      state,
-      ChangeSet.of({ from: 0, insert: "x".repeat(LARGE_LOCAL_SEND_BYTES - 100) }, 0),
-    );
+    state.ytext.insert(0, "x".repeat(LARGE_LOCAL_SEND_BYTES - 100));
     vi.advanceTimersByTime(100);
     expect(updateFrames(ws)[0].bytes).toBeLessThan(LARGE_LOCAL_SEND_BYTES);
     // Not large: a 1013 refusal does not count, so three never stop the tab.
@@ -1144,7 +1137,7 @@ describe("protocol v3", () => {
     const ws = lastWs();
     ws.open();
     syncDoc(ws, serverDoc("Hello"), { ackApplied: true });
-    applyLocalChange(state, ChangeSet.of({ from: 0, insert: "a" }, 5));
+    state.ytext.insert(0, "a");
     vi.advanceTimersByTime(100);
     expect(hasUnsavedChanges(state)).toBe(true);
     ws.message({ type: "applied", seq: 1 });
@@ -1309,7 +1302,7 @@ describe("cursors (D-503)", () => {
     ws.message({ type: "peers", others: true });
     vi.advanceTimersByTime(99);
     expect(ws.sent).toHaveLength(0);
-    applyLocalChange(state, ChangeSet.of({ from: 0, insert: "a" }, 0));
+    state.ytext.insert(0, "a");
     vi.advanceTimersByTime(1);
     expect(ws.sent.map((m) => typeof m)).toEqual(["object", "string"]);
     expect(textFrames(ws)).toEqual([{ type: "awareness", selection: here }]);
@@ -1332,7 +1325,7 @@ describe("cursors (D-503)", () => {
     const { state } = start("cursors-restore.typ");
     cursorsOf(state);
     connectAndSync();
-    applyLocalChange(state, ChangeSet.of({ from: 0, insert: "mine" }, 0));
+    state.ytext.insert(0, "mine");
     lastWs().serverClose(1006, "");
     vi.advanceTimersByTime(3000);
     const ws = lastWs();

@@ -187,7 +187,6 @@ export function summarize(dir) {
         keyEventMax: rs(stats(pool((k) => k.events?.max, all))),
         yjsSendBytes: med(all.flatMap((k) => (k.yjsSend || []).map((s) => s.bytes))),
         yjsSendMs: round(med(all.flatMap((k) => (k.yjsSend || []).map((s) => s.ms)))),
-        yjsLocalApplyMs: round(med(all.flatMap((k) => (k.yjsLocalApply || []).map((s) => s.ms)))),
         httpSaveMs: round(med(all.flatMap((k) => (k.httpSave || []).map((s) => s.ms)))),
         httpSaveServerMs: round(med(all.flatMap((k) => (k.server || []).filter((q) => q.kind === "save").map((q) => q.ms)))),
         burstLoafMaxMs: round(med(bursts.map((b) => b.loafMaxMs))),
@@ -199,12 +198,12 @@ export function summarize(dir) {
       };
       const e = o.edit;
       rows.push([n, num(pagesOf(n)), ms(e.start.median), ms(e.start.p95), ms(e.end.median), ms(e.end.p95), ms(e.burst.median), ms(e.keyToCompileStart.median), ms(e.workerCompile.median), ms(e.transfer.median), ms(e.typingWait.median), ms(e.pagesInfo.median), ms(e.commitGap.median), ms(e.renderPage.median), ms(e.keyEventMax.p95), `${e.failed}/${e.keystrokes}`]);
-      rows2.push([n, mb(e.yjsSendBytes), ms(e.yjsSendMs), ms(e.yjsLocalApplyMs), ms(e.httpSaveMs), ms(e.httpSaveServerMs), ms(e.burstLoafMaxMs), ms(e.burstLongtaskTotalMs), ms(e.burstMaxEventMs), num(e.burstCompiles), num(e.burstPreviewUpdates), num(e.burstStaleSkips)]);
+      rows2.push([n, mb(e.yjsSendBytes), ms(e.yjsSendMs), ms(e.httpSaveMs), ms(e.httpSaveServerMs), ms(e.burstLoafMaxMs), ms(e.burstLongtaskTotalMs), ms(e.burstMaxEventMs), num(e.burstCompiles), num(e.burstPreviewUpdates), num(e.burstStaleSkips)]);
     }
     md.push(table(["fixture", "pages", "start p50", "start p95", "end p50", "end p95", "burst p50", "key to compile start", "worker compile", "transfer", "typing wait", "pages info", "commit gap", "render page", "key event p95", "failed"], rows), "");
     md.push(`Event Timing reports only events of 16 ms or more; "-" in "key event" means every keystroke event was shorter than that.`, "");
     md.push(`### Edit side channels and burst`, "");
-    md.push(table(["fixture", "yjs send size", "yjs send", "yjs local apply", "HTTP save (client)", "PUT save (server)", "burst max LoAF", "burst long tasks", "burst max key event", "burst compiles", "preview updates in burst", "stale skips"], rows2), "");
+    md.push(table(["fixture", "yjs send size", "yjs send", "HTTP save (client)", "PUT save (server)", "burst max LoAF", "burst long tasks", "burst max key event", "burst compiles", "preview updates in burst", "stale skips"], rows2), "");
   }
 
   // ---- scroll

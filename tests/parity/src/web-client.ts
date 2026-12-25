@@ -29,7 +29,6 @@ export interface ClientModule {
     onReplaced?: (content: string) => void,
     onRestoredOver?: () => void,
   ): ClientCollab;
-  applyLocalChange(state: ClientCollab, changes: unknown): void;
   collaborationSaves(state: ClientCollab | null): boolean;
   flushCollaboration(state: ClientCollab): void;
   whenSaved(state: ClientCollab, timeoutMs: number): Promise<boolean>;
@@ -410,17 +409,13 @@ export function closeClients(): void {
   for (const c of opened.splice(0)) c.destroy();
 }
 
-/** Replaces [from, to) with `text`, as the editor would report it: a CodeMirror ChangeSet. */
+/** Replaces [from, to) with `text` in one transaction, as an editor change does. */
 export function edit(collab: ClientCollab, from: number, to: number, text: string): void {
-  if (!client) throw new Error("loadWebClient() first");
-  const changes = {
-    iterChanges(
-      cb: (fromA: number, toA: number, fromB: number, toB: number, inserted: { toString(): string }) => void,
-    ) {
-      cb(from, to, from, from + text.length, { toString: () => text });
-    },
-  };
-  client.applyLocalChange(collab, changes);
+  const { ytext } = full(collab);
+  ytext.doc!.transact(() => {
+    ytext.delete(from, to - from);
+    ytext.insert(from, text);
+  });
 }
 
 /** Types `text` at `at`. */

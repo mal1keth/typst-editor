@@ -163,7 +163,7 @@ function serverWindow(server, timeOrigin, t0, t1) {
 /** Side-channel measures (yjs, http save) among entries. */
 function sideMeasures(entries) {
   const pick = (name) => entries.filter((e) => e.name === name).map((e) => ({ ms: round(e.duration), ...(e.detail || {}) }));
-  return { yjsLocalApply: pick("tp:yjs-local-apply"), yjsSend: pick("tp:yjs-send"), httpSave: pick("tp:http-save") };
+  return { yjsSend: pick("tp:yjs-send"), httpSave: pick("tp:http-save") };
 }
 
 /** One keystroke: press, wait for the active page to show a new artifact, then quiet. */

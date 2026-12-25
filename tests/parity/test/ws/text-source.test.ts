@@ -1,5 +1,5 @@
 // textSource and the local-change counting of the web client's yjs-setup.ts (D-003, D-006): what
-// the editor binding reads, and that every write into the Y.Text (not only applyLocalChange)
+// the editor binding reads, and that every write into the Y.Text (not only the editor's)
 // reaches the server while the server's own updates do not count as this tab's.
 // - A crash is the server process SIGKILLed (down) and a new one started on the same port and data
 //   dir (up); the server's timers are its env at start.
@@ -231,7 +231,7 @@ describe("textSource and local changes counted from the doc", () => {
     expect(listener).toHaveBeenCalledTimes(1);
   });
 
-  it("h. one applyLocalChange raises the seq of the next update by exactly 1", async () => {
+  it("h. one local edit raises the seq of the next update by exactly 1", async () => {
     const { projectId } = await begin(FAST, { [FILE]: INITIAL });
     const a = openClient(projectId);
     await until(() => synced(a), "first sync");
