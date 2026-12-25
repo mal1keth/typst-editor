@@ -1,6 +1,6 @@
 # Why a descending replace-all over one long block was slow on yrs: root cause and patch design
 
-Context: [yrs-vs-yjs.md](yrs-vs-yjs.md), [yrs-deletesplits.md](yrs-deletesplits.md) and
+Context: [yrs-deletesplits.md](yrs-deletesplits.md) and
 [yrs-block-list.md](yrs-block-list.md) (section 10 named this cost). File references are to the vendored
 crate, `rust-server/vendor/yrs/src/...`. "Before" means the crate with the first three patches; "after" means
 the same plus `rust-server/vendor/yrs-split-offset.patch` ("the fourth patch").
@@ -170,7 +170,7 @@ Nothing else is above 3%.
 **Regression check.** On the full table every before ÷ after ratio is 0.98-1.03, except typing max (59.3 to
 14.6 us, the maximum of 4,735 samples, noisy) and encodeStateVector (0.00 ms in both). Of the 48 calibration
 cases, 47 are within 0.98-1.06 or faster, and the text hashes are identical in every case. The details are in
-[yrs-vs-yjs.md](yrs-vs-yjs.md#the-yrs-patch-for-string-split-offsets-before-and-after). Notable calibration
+`git show fe90ae6:rust-server/docs/yrs-vs-yjs.md`. Notable calibration
 rows, apply ms before to after:
 
 - descending origin splits, n = 50k (the "not estimated" attack): 3,323.76 to 26.65 (125x), the same offset

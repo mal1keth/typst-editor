@@ -1,10 +1,10 @@
-# WebSocket limits for yrs (WS-13: plan §3.6, C1-C7)
+# WebSocket limits for yrs
 
 > The Node server was retired in cut-over step 7 (D-229). The CRDT bench moved from `apps/server/scripts/crdt-bench/`
 > to `tests/parity/crdt-bench/`; run it from `tests/parity` (commands below are updated). Its Yjs idle-server row is
 > no longer measured.
 
-Every number of `rust-server/src/ws/limits.rs` that depends on the CRDT (plan §8.2 R4), measured on
+Every number of `rust-server/src/ws/limits.rs` that depends on the CRDT (R4), measured on
 yrs. Each section gives the constant, its value, how it was measured, and its margin. Where a rule of
 §3.6 has no value that satisfies it, the value is **left as it was** and the conflict is reported
 (C-D044). Those are marked **unresolved**: the planner decides. D-068 resolved them: see
@@ -554,10 +554,9 @@ No test relied on a replaced placeholder. `limits.rs`'s defaults test now assert
 ≥ 2 × 222,000`, which still holds. The parity tests that need small limits set `YJS_TEST_LIMITS` and
 are unaffected.
 
-## Re-measure on the Linux VPS before cut-over
+## Re-measure on the Linux VPS
 
-Do this as part of the sizing step of [docs/phase-r-cutover.md](../../docs/phase-r-cutover.md) ("Size
-the collaboration limits for the VPS"). On the VPS, with the release build and nothing else running:
+Not done yet. On the VPS, with the release build and nothing else running:
 
 1. In `tests/parity`: `node --import tsx crdt-bench/fixtures.ts $FIX && … --calib`, then `run.ts --fix $FIX
    --calib --bin <release crdt_bench> --server-bin <release server>`.
@@ -573,7 +572,7 @@ the collaboration limits for the VPS"). On the VPS, with the release build and n
 ## D-092 and D-093 (PERF-1)
 
 WS-14 attempt 3 measured RSS at about 2 × the memory ledger and honest typists shed under a sustained
-attack at 4× (ws-port.md §7). The decisions and what they set:
+attack at 4×. The decisions and what they set:
 
 **D-092: the ledger counts mirror copies.** Each live document is held twice (D-048: the actor's document
 and its lockstep mirror in an apply process). The ledger now counts a document's estimate
@@ -582,7 +581,7 @@ and its lockstep mirror in an apply process). The ledger now counts a document's
 reports it after every load, prove and drop). Relief keeps its order (unload documents with no socket,
 then drop idle mirrors, then refuse growth of the largest); unloading frees both copies, dropping a mirror
 frees one estimate. `bytes_per_struct` stays 191: with the mirrors counted, the memory row's RSS is within
-the idle server + the budget × 1.6 (ws-port.md §7.3), so it was not re-measured.
+the idle server + the budget × 1.6, so it was not re-measured.
 
 **D-093.1: a frame is charged its own apply.** The apply process measures each job from its read to the
 commit and returns it in APPLIED (`own µs`). The actor's frame time minus (the prove call − the worker's
@@ -692,7 +691,7 @@ Limits-backed ones are the `Limits` fields; `Config` holds the rest.
 | `YJS_TEST_LIMITS` | empty | `field=value,...` | D-055 | Rust-only test hook; not for operators. |
 
 Not in the table: the general settings (`PORT`, `NODE_ENV`, `JWT_SECRET`, `DATA_DIR`, `BASE_URL`,
-`CORS_ORIGIN`, GitHub and typst paths, the thumbnail and cleanup timers) are in docs/phase-r-cutover.md.
+`CORS_ORIGIN`, GitHub and typst paths, the thumbnail and cleanup timers) are in `docker-compose.yml` and `config.rs`.
 
 ### Quota checks never lower usage (D-447)
 
