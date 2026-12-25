@@ -28,7 +28,8 @@ import { JumpMarker } from "./JumpMarker";
 import { createHoverController } from "./hoverController";
 import { HoverHighlight } from "./HoverHighlight";
 import type { TextBox } from "@/lib/jump";
-import { clampZoom, gestureZoom, pointToKeep, scrollToKeep, stepZoomPreset, wheelDeltaPixels, wheelZoomFactor, type KeptPoint } from "./zoom";
+import { ZoomMenu } from "./ZoomMenu";
+import { centringInset, clampZoom, fitZoom, gestureZoom, pointToKeep, scrollToKeep, stepZoomPreset, wheelDeltaPixels, wheelZoomFactor, type KeptPoint, type ZoomFit } from "./zoom";
 
 interface PreviewPanelProps {
   error: string | null;
@@ -720,7 +721,7 @@ export const PreviewPanel = memo(function PreviewPanel({
     if (!pt) return;
     revealedSeqRef.current = reveal.seq;
     const z = zoomRef.current;
-    const px = pt.left * z;
+    const px = pt.left * z + centringInset(el.clientWidth, z);
     const py = pt.top * z;
     const margin = 48;
     const outY = py < el.scrollTop + margin || py > el.scrollTop + el.clientHeight - margin;
@@ -767,14 +768,14 @@ export const PreviewPanel = memo(function PreviewPanel({
     const view = {
       x: anchorX ?? el.clientWidth / 2,
       y: anchorY ?? el.clientHeight / 2,
-      left: el.scrollLeft,
+      left: el.scrollLeft - centringInset(el.clientWidth, prev),
       top: el.scrollTop,
     };
     const kept = pointToKeep(keptRef.current, view, prev, target);
     flushSync(() => setZoom(target));
     el.scrollLeft = scrollToKeep(kept.pointX, kept.x, target);
     el.scrollTop = scrollToKeep(kept.pointY, kept.y, target);
-    keptRef.current = { ...kept, left: el.scrollLeft, top: el.scrollTop };
+    keptRef.current = { ...kept, left: el.scrollLeft - centringInset(el.clientWidth, target), top: el.scrollTop };
     unsettle();
   }, [unsettle]);
 
@@ -787,6 +788,16 @@ export const PreviewPanel = memo(function PreviewPanel({
     pendingZoomRef.current = null;
     zoomTo(next);
   }, [zoomTo]);
+
+  const zoomToFit = (to: number | ZoomFit) => {
+    const el = scrollRef.current;
+    const page = pageLayout[activePageIndex];
+    if (typeof to === "number") return zoomCentred(to);
+    if (!el || !page) return;
+    zoomCentred(fitZoom(to, el.clientHeight, page.height));
+    const z = zoomRef.current;
+    el.scrollTop = page.top * z - (el.clientHeight - page.height * z) / 2;
+  };
 
   useEffect(() => {
     const section = sectionRef.current;
@@ -874,7 +885,7 @@ export const PreviewPanel = memo(function PreviewPanel({
     const rect = el.getBoundingClientRect();
     return clientToPagePoint({
       clientX, clientY,
-      rectLeft: rect.left, rectTop: rect.top,
+      rectLeft: rect.left + centringInset(el.clientWidth, zoomRef.current), rectTop: rect.top,
       clientLeft: el.clientLeft, clientTop: el.clientTop,
       clientWidth: el.clientWidth, clientHeight: el.clientHeight,
       scrollLeft: el.scrollLeft, scrollTop: el.scrollTop,
@@ -901,7 +912,7 @@ export const PreviewPanel = memo(function PreviewPanel({
         <button aria-label="Zoom out" onClick={() => zoomCentred(stepZoomPreset(zoomRef.current, "out"))} className={zoomButton}>
           <svg aria-hidden="true" viewBox="0 0 16 16" className="size-3.5" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round"><path d="M3.5 8h9" /></svg>
         </button>
-        <button aria-label="Reset zoom" onClick={() => zoomCentred(1)} className={`${zoomButton} nums min-w-[3.25rem]`}>{Math.round(zoom * 100)}%</button>
+        <ZoomMenu zoom={zoom} onZoom={zoomToFit} className={zoomButton} />
         <button aria-label="Zoom in" onClick={() => zoomCentred(stepZoomPreset(zoomRef.current, "in"))} className={zoomButton}>
           <svg aria-hidden="true" viewBox="0 0 16 16" className="size-3.5" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round"><path d="M3.5 8h9M8 3.5v9" /></svg>
         </button>
@@ -939,7 +950,7 @@ export const PreviewPanel = memo(function PreviewPanel({
         } : undefined}
       >
       {pages.length > 0 && containerWidth > 0 && (
-        <div style={{ zoom: zoom !== 1 ? zoom : undefined, padding: PADDING, minHeight: totalHeight }}>
+        <div style={{ zoom: zoom !== 1 ? zoom : undefined, padding: PADDING, minHeight: totalHeight, ...(zoom < 1 && { width: containerWidth + 2 * PADDING, marginInline: "auto" }) }}>
           {pages.map((page, i) => {
             const pxPerPt = containerWidth / page.width;
 
