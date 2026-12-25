@@ -305,6 +305,14 @@ impl Reader {
         self.stack.last_mut()
     }
 
+    /// Whether `c` comes next on this line.
+    pub fn comes(&mut self, c: char) -> bool {
+        match self.file() {
+            Some(Src::File { text, at, .. }) => text[*at..].trim_start_matches(' ').starts_with(c),
+            _ => true,
+        }
+    }
+
     /// The raw text of the file being read up to `end`, which is consumed too. None when the next
     /// token doesn't come straight from a file, or `end` isn't in it.
     pub fn raw_until(&mut self, end: &str) -> Option<String> {

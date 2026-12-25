@@ -1,0 +1,58 @@
+\documentclass[conference]{IEEEtran}
+\usepackage{graphicx,booktabs,multirow,subcaption}
+\graphicspath{{figures/}}
+\begin{document}
+\title{Pictures and Tables}
+\author{\IEEEauthorblockN{Dee Example}\IEEEauthorblockA{Test University\\ Somewhere\\ dee@example.org}
+\and \IEEEauthorblockN{Eli Sample}\IEEEauthorblockA{Sample Institute}}
+\maketitle
+\begin{abstract}Squares, twice.\end{abstract}
+\begin{IEEEkeywords}squares, tests\end{IEEEkeywords}
+\section{Figures}
+Figure~\ref{fig:one} is a drawing, Fig.~\ref{fig:two} has parts, \ref{fig:two:b} is the second one.
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=0.5\linewidth]{square}
+  \caption{A square, from a PDF.}
+  \label{fig:one}
+\end{figure}
+\begin{figure*}
+  \centering
+  \begin{subfigure}[b]{0.45\textwidth}
+    \includegraphics[width=\textwidth]{square.pdf}
+    \caption{First}\label{fig:two:a}
+  \end{subfigure}
+  \hfill
+  \begin{subfigure}[b]{0.45\textwidth}
+    \includegraphics[width=\textwidth]{dot.png}
+    \caption{Second}\label{fig:two:b}
+  \end{subfigure}
+  \caption{Two parts.}\label{fig:two}
+\end{figure*}
+\begin{figure}
+  \includegraphics{missing-file}
+  \caption{This one's file is not in the project.}
+\end{figure}
+\section{Tables}
+See Table~\ref{tab:a}.
+\begin{table}
+  \caption{Results, in points}\label{tab:a}
+  \centering
+  \begin{tabular}{@{}lcr@{}}
+    \toprule
+    Name & \multicolumn{2}{c}{Score} \\
+    \cmidrule(l){2-3}
+         & first & second \\
+    \midrule
+    \multirow{2}{*}{Both} & 1 & 2.5 \\
+         & 3 & $\pi$ \\
+    One  & 5 & \textbf{6} \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+\begin{tabular}{|l|p{3cm}|}
+  \hline
+  a & b \\ \hline
+  c & d, with more words in it \\ \hline
+\end{tabular}
+\end{document}

@@ -1,0 +1,6 @@
+\begin{thebibliography}{10}
+\bibitem{a}
+Author, A.: A title. \emph{Journal} \textbf{12}, 3--4 (2001)
+\bibitem{b}
+Writer, B.: \newblock Another title. Press (2002)
+\end{thebibliography}

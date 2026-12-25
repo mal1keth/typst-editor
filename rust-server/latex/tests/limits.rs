@@ -55,10 +55,38 @@ fn deep_arguments() {
 }
 
 #[test]
+fn deep_environments() {
+    deep("\\begin{itemize}\\item ", "\\end{itemize}");
+    deep("\\begin{enumerate}\\item ", "\\end{enumerate}");
+    deep("\\begin{quote}", "\\end{quote}");
+    deep("\\begin{center}", "\\end{center}");
+    deep("\\begin{figure}", "\\end{figure}");
+    deep("\\begin{minipage}{1cm}", "\\end{minipage}");
+    deep("\\begin{proof}", "\\end{proof}");
+    deep("\\begin{unknown}", "\\end{unknown}");
+}
+
+#[test]
+fn deep_tables() {
+    deep("\\begin{tabular}{c}", "\\end{tabular}");
+    deep("\\begin{tabular}{c}\\multicolumn{1}{c}{", "}\\end{tabular}");
+    deep("\\begin{tabular}{", "}\\end{tabular}");
+    deep("\\begin{tabular}{*{3}{", "}}\\end{tabular}");
+}
+
+#[test]
 fn deep_conditionals() {
     deep("\\iftrue ", "\\fi ");
     deep("\\iffalse ", "\\fi ");
     deep("\\ifx\\a\\b\\else ", "\\fi ");
+}
+
+#[test]
+fn deep_algorithms() {
+    for n in [100, DEEP] {
+        let _ =
+            run(&format!("\\begin{{algorithmic}}{}\\State x{}\\end{{algorithmic}}", "\\If{x}".repeat(n), "\\EndIf".repeat(n)));
+    }
 }
 
 #[test]
@@ -94,7 +122,10 @@ fn copies_are_counted() {
     let pages = format!("\\includepdf[pages={{{}1}}]{{p.pdf}}\n", "1-,".repeat(1000)).repeat(200);
     let acronym = format!("\\newacro{{k}}{{{}}}{}", "a~".repeat(50_000), "\\acl{k} ".repeat(100));
     let title = format!("\\section{{{}}}\\label{{s}} {}", "word ".repeat(100_000), "\\nameref{s} ".repeat(5000));
-    for body in [listing, pages, acronym, title] {
+    let theorem = "\\newtheorem{t}{T}\\begin{restatable}{t}{again}";
+    let restated = format!("{theorem}{}\\end{{restatable}}{}", "a ".repeat(50_000), "\\again*".repeat(5000));
+    let paragraphs = format!("\\def\\c{{{}}}{}", "a\\par ".repeat(100), "\\c".repeat(19_600));
+    for body in [listing, pages, acronym, title, restated, paragraphs] {
         let files = vec![
             ("main.tex".into(), format!("\\documentclass{{article}}\\begin{{document}}{body}\\end{{document}}").into_bytes()),
             ("big.txt".into(), vec![b'x'; 100_000]),
@@ -104,6 +135,25 @@ fn copies_are_counted() {
     }
 }
 
+/// A theorem that restates itself, and one inside the other.
+#[test]
+fn restated_theorems() {
+    let open = |n: String| format!("\\begin{{restatable}}{{t}}{{{n}}}");
+    let end = "\\end{restatable}";
+    let own = format!("{}\\zza a{end}", open("zza".into()));
+    let nested = format!("{}x{}", (0..3000).map(|i| open(letters(i))).collect::<String>(), end.repeat(3000));
+    for body in [own, nested] {
+        assert!(matches!(run(&format!("\\newtheorem{{t}}{{T}}{body}")), Ok(_) | Err(Error::Limit(_))));
+    }
+}
+
+/// Rows never run together silently: too many cells are an error the user sees.
+#[test]
+fn tables_with_too_many_cells() {
+    let body = format!("\\begin{{tabular}}{{c}}{}\\end{{tabular}}", "\\\\".repeat(1_000_000));
+    assert!(matches!(run(&body), Err(Error::Limit(_))));
+}
+
 /// Work that grows with the square of the input, or doubles with each level, would not end in time.
 #[test]
 fn long_inputs_end() {
@@ -111,11 +161,43 @@ fn long_inputs_end() {
         (0..30_000).map(|i| format!("\\section{{a}}\\label{{{}}}", char::from_u32(0x4e00 + i % 20_000).unwrap())).collect();
     let places: String = (0..30_000).map(|i| format!("\\author{{a}}\\address[{i}]{{b}}")).collect();
     let nested = format!("{}a\\footnote{{b\n\nc}}{}", "\\emph{\\textbf{".repeat(22), "}}".repeat(22));
-    for body in ["a.".repeat(300_000), labels, places, nested] {
+    let alike = |i: usize| (0..14).map(|b| if i >> b & 1 == 1 { '!' } else { '?' }).collect::<String>();
+    let theorems: String =
+        (0..8000).map(|i| format!("\\newtheorem{{a{0}}}{{{i}}}\\begin{{a{0}}}x\\end{{a{0}}}", alike(i))).collect();
+    for body in ["a.".repeat(300_000), labels, places, nested, theorems] {
         let t = Instant::now();
         assert!(run(&body).is_ok(), "{}", &body[..30]);
         assert!(t.elapsed() < Duration::from_secs(20), "{}", &body[..30]);
     }
+}
+
+/// The same for tables, lists and floats.
+#[test]
+fn long_parts_end() {
+    let table = |spec: &str, row: &str, n| format!("\\begin{{tabular}}{{{spec}}}{}\\end{{tabular}}", row.repeat(n));
+    for body in [
+        table("*{200}{*{200}{*{200}{>{x}}}}", "a", 1),
+        table("*{200}{l}", "a\\\\", 60_000),
+        table("|l|", "\\hline a\\\\", 60_000),
+        format!("\\begin{{longtable}}{{l}}{}\\end{{longtable}}", "\\cline{1-1}\\\\ a\\\\".repeat(40_000)),
+        format!("\\begin{{figure}}{}\\end{{figure}}", "\\caption{a}".repeat(40_000)),
+        format!("\\begin{{algorithmic}}{}\\end{{algorithmic}}", "\\Require a".repeat(40_000)),
+        format!("\\begin{{enumerate}}[{}]\\item a\\end{{enumerate}}", "a".repeat(200_000)),
+    ] {
+        let t = Instant::now();
+        let files = vec![(
+            "main.tex".into(),
+            format!("\\documentclass{{article}}\\begin{{document}}{body}\\end{{document}}").into_bytes(),
+        )];
+        // Stopping at a limit is a good end too.
+        assert!(!matches!(convert(files, Limits::default()), Err(Error::Limit(l)) if l.contains("too long")), "{}", &body[..30]);
+        assert!(t.elapsed() < Duration::from_secs(20), "{} {:?}", &body[..30], t.elapsed());
+    }
+}
+
+/// A command name for each number.
+fn letters(i: usize) -> String {
+    i.to_string().bytes().map(|b| char::from(b - b'0' + b'a')).chain(['z', 'z']).collect()
 }
 
 #[test]

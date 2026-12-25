@@ -1,0 +1,18 @@
+\documentclass{article}
+\usepackage{tikz}
+\begin{document}
+\title{What stays}\author{J. Example}\maketitle
+Before \unknowncommand{with an argument} after.
+\begin{strangeenv}{x}
+  Words inside a strange environment.
+\end{strangeenv}
+\begin{figure}
+  \begin{tikzpicture}
+    \draw (0,0) -- (1,1);
+  \end{tikzpicture}
+  \caption{A drawing in code.}\label{fig:tikz}
+\end{figure}
+\input{not-there}
+See \ref{nowhere}, \cite{nobody}, and Figure~\ref{fig:tikz}.
+A formula with $\strangesymbol{x} + 1$.
+\end{document}

@@ -5,6 +5,7 @@
 \newcommand{\eg}{e.g.,\xspace}
 \newcommand{\term}[2][black]{\emph{#2}}
 \def\tool#1{\textsc{#1}}
+\newenvironment{aside}{\begin{quote}\small}{\end{quote}}
 \title{Tides in a Small Harbour\thanks{Written for this test.}}
 \author{Ada Example\thanks{Corresponding author.} \and Bo Sample}
 \date{May 2024}
@@ -33,8 +34,29 @@ or \href{https://example.org}{the site}.
 
 \section{Method}\label{sec:method}
 \subsection{Steps}\label{sec:sub}
-First read the gauge, then write it down.
+\begin{itemize}
+  \item Read the gauge.
+  \item Write it down:
+  \begin{enumerate}
+    \item in ink, \label{it:ink}
+    \item twice.
+  \end{enumerate}
+\end{itemize}
+Item~\ref{it:ink} matters.
+\begin{enumerate}[label=(\roman*)]
+  \item First.
+  \item Second.
 
+  With another paragraph.
+\end{enumerate}
+\begin{description}
+  \item[High water] The top.
+  \item[Low water:] The bottom.
+\end{description}
+\begin{aside}
+The sea is patient.
+\end{aside}
+\begin{center}Centred words.\end{center}
 \iffalse This is never shown. \fi
 \appendix
 \section{Raw data}\label{app:raw}

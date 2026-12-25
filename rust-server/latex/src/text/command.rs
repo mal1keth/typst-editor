@@ -1,5 +1,7 @@
 //! Commands in running text.
 
+use super::environment::float_kind;
+use super::list::MAX_START;
 use super::*;
 use crate::project::ext;
 
@@ -139,6 +141,8 @@ impl Parser<'_> {
                 _ => {}
             }
         }
+        // Every folder is searched for every picture.
+        self.x.count(10 * self.front.image_dirs.len() as u64);
         let p = self.x.project;
         let good = ["pdf", "png", "jpg", "jpeg", "svg", "gif", "webp"];
         let bad = ["eps", "ps", "epsf", "tif", "tiff", "bmp", "emf", "wmf"];
@@ -174,8 +178,11 @@ impl Parser<'_> {
             let (a, b) = part.split_once('-').unwrap_or((part, part));
             a.trim().parse().unwrap_or(1).max(1)..=b.trim().parse().unwrap_or(end).min(end)
         });
-        for page in pages.take(500) {
+        for page in pages {
             self.x.count(100);
+            if self.x.over.is_some() {
+                break;
+            }
             f.par();
             f.line.push(Inl::Image(Box::new(Image { page, width: Some("100%".into()), ..im.clone() })));
         }
@@ -248,7 +255,11 @@ impl Parser<'_> {
             return;
         }
         match n {
-            "par" | "endgraf" => f.par(),
+            "par" | "endgraf" => {
+                // Many short paragraphs take far more memory than their tokens.
+                self.x.count(20);
+                f.par();
+            }
             " " | "space" | ";" | ":" | ">" | "medspace" | "thickspace" | "newblock" => f.space(false),
             "nobreakspace" => f.line.push(Inl::Nbsp),
             "\\" | "newline" | "tabularnewline" | "cr" | "linebreak" | "break" => {
@@ -263,7 +274,9 @@ impl Parser<'_> {
             "hspace" => {
                 self.x.star();
                 let a = self.x.arg();
-                f.line.extend(length_of(&a).map(Inl::Gap));
+                // `0pt` only allows a line break.
+                let zero = |l: &String| l.trim_start_matches(['0', '.']).starts_with(char::is_alphabetic);
+                f.line.extend(length_of(&a).filter(|l| !zero(l)).map(Inl::Gap));
             }
             "hfill" | "hfil" | "hrulefill" => f.line.push(Inl::Fill),
             "vrule" | "hrule" => {
@@ -305,10 +318,14 @@ impl Parser<'_> {
                 }
                 f.add(v);
             }
-            "cellcolor" => {
+            // The color of a column is put into each of its cells.
+            "cellcolor" | "columncolor" => {
                 self.x.opt();
                 let c = self.x.name_arg();
                 self.cell_fill = color(&c);
+                if n == "columncolor" {
+                    self.read("oo");
+                }
             }
             "tiny" | "scriptsize" => self.size = Some("0.7em"),
             "footnotesize" => self.size = Some("0.8em"),
@@ -338,6 +355,15 @@ impl Parser<'_> {
             "tableofcontents" => f.block(Blk::Outline),
             "label" => {
                 let l = self.x.name_arg();
+                // A line of an algorithm, unless the label follows the caption.
+                let text = !f.line.iter().all(|i| matches!(i, Inl::Space(_)));
+                let steps = self.algo.as_ref().filter(|_| text || !matches!(f.blocks.last(), Some(Blk::Caption { .. })));
+                if let Some(n) = steps.map(|a| a.lines + usize::from(a.e2 && text)).filter(|n| *n > 0) {
+                    let t = self.new_target(TargetKind::Text(n.to_string()));
+                    self.label_for(&l, t, pos);
+                    f.line.push(Inl::Anchor(t));
+                    return;
+                }
                 let new = self.cur.is_none();
                 self.label(&l, pos);
                 if let Some(t) = self.cur.filter(|_| new) {
@@ -444,16 +470,27 @@ impl Parser<'_> {
             }
             "caption" | "captionof" | "tablecaption" | "figcaption" | "topcaption" | "bicaption" | "captionabove"
             | "captionbelow" | "subcaption" => {
-                self.x.star();
-                if n == "captionof" {
-                    self.x.arg();
-                }
+                let star = self.x.star();
+                let kind = match n {
+                    "captionof" => float_kind(&self.x.name_arg()).map(TargetKind::Float),
+                    "subcaption" => Some(TargetKind::Part),
+                    _ => None,
+                };
                 self.x.opt();
                 let a = self.x.arg();
-                let first = !std::mem::replace(&mut f.captioned, true);
-                let t = match self.captions.last().copied() {
-                    Some(t) if self.targets[t].labels.is_empty() || first => t,
-                    t => self.new_target(t.map_or(TargetKind::Float(FloatKind::Figure), |t| self.targets[t].kind.clone())),
+                if star {
+                    // It has no number.
+                    let v = vec![Blk::Par(self.inlines_from(&a))];
+                    f.par();
+                    f.blocks.extend(if self.in_float { v } else { vec![Blk::Aligned("center", v)] });
+                    return;
+                }
+                let around = self.captions.last_mut().map(|c| (c.0, std::mem::replace(&mut c.1, true)));
+                let kind = kind.or_else(|| around.map(|(t, _)| self.targets[t].kind.clone()));
+                let kind = kind.unwrap_or(TargetKind::Float(FloatKind::Figure));
+                let t = match around {
+                    Some((t, false)) if self.targets[t].kind == kind => t,
+                    _ => self.new_target(kind),
                 };
                 self.cur = Some(t);
                 let text = self.inlines_from(&a);
@@ -487,7 +524,7 @@ impl Parser<'_> {
             "setcounter" => {
                 let (c, v) = (self.x.name_arg(), self.x.name_arg());
                 if c.starts_with("enum") {
-                    self.enum_start = v.parse::<usize>().unwrap_or(0).min(100_000) + 1;
+                    self.enum_start = Some(v.parse::<usize>().unwrap_or(0).min(MAX_START) + 1);
                 }
             }
             "verb" | "lstinline" | "mintinline" => {
@@ -526,6 +563,11 @@ impl Parser<'_> {
                         f.space(false);
                     }
                 }
+            }
+            "multicolumn" => self.read_multicolumn(),
+            "multirow" | "multirowcell" => {
+                let b = self.read_multirow(n == "multirow");
+                f.add(b);
             }
             _ if names::is("drawing", n) => {
                 let i = self.drawing(n, pos);

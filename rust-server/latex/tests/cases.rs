@@ -63,6 +63,8 @@ fn text_and_escapes() {
         ("\\url{http://a.b/c_d} \\href{https://a.b}{x}", "#link(\"http://a.b/c_d\") #link(\"https://a.b\")[x]"),
         ("a\\footnote{b} c", "a#footnote[b] c"),
         ("a\\footnotemark\n\n\\footnotetext{b}\n\nc", "a\n\n#place(hide[#footnote[b]])\n\nc"),
+        ("\\begin{itemize}\\item a\\item b\\end{itemize}", "- a\n- b"),
+        ("\\begin{enumerate}\\item a\\begin{enumerate}\\item b\\end{enumerate}\\end{enumerate}", "+ a\n\n  + b"),
         ("\\section{A} x \\subsection*{B}", "= A\n\nx\n\n#heading(level: 2, numbering: none)[B]"),
         ("{\\bf a \\begingroup\\it b\\endgroup c} \\romannumeral 12", "*a* *_b_**c* xii"),
         ("\\href{https://a.b/x%20y}{x} \\lstinline{a % b} \\verb|c%|", "#link(\"https://a.b/x%20y\")[x] `a % b` `c%`"),
@@ -100,6 +102,222 @@ fn text_stays_text() {
 fn subfiles() {
     let sub = "\\documentclass[main]{subfiles}\\begin{document}two\\end{document}";
     assert_eq!(text(&run("one \\subfile{s} three", &[("s.tex", sub)])), "one two three");
+}
+
+#[test]
+fn tables() {
+    check(&[
+        (
+            "\\begin{tabular}{l|cr}\\toprule a & b & c \\\\[2pt] \\midrule \\\\[-1ex] d & e & f \\\\ \\bottomrule\\end{tabular}",
+            "#align(center, table(\n  columns: 3, align: (left, center, right), stroke: none,\n  table.vline(x: 1, stroke: 0.5pt),\n  table.hline(stroke: 0.8pt),\n  [a], [b], [c],\n  table.hline(stroke: 0.5pt),\n  [d], [e], [f],\n  table.hline(stroke: 0.8pt),\n))",
+        ),
+        (
+            "\\begin{tabular}{*{2}{c}p{2cm}}\\multicolumn{2}{l}{a} & b \\\\ \\cline{1-2} c & & d\\end{tabular}",
+            "#align(center, table(\n  columns: (auto, auto, 2cm), align: (center, center, left), stroke: none,\n  table.cell(colspan: 2, align: left)[a], [b],\n  table.hline(end: 2, stroke: 0.5pt),\n  [c], [], [d],\n))",
+        ),
+        (
+            "\\begin{tabular}{cc}\\multirow{2}{*}{a} & b \\\\ & c \\\\ \\multirow{2}{*}{d} & e \\\\ f & g\\end{tabular}",
+            "#align(center, table(\n  columns: 2, align: center, stroke: none,\n  table.cell(rowspan: 2)[a], [b],\n  [c],\n  [d], [e],\n  [f], [g],\n))",
+        ),
+        (
+            r#"\begin{tabular}{r@{ -- }l} a & 1 \\ b & 2 \end{tabular}"#,
+            r#"#align(center, table(
+  columns: 2, align: (right, left), stroke: none,
+  [a --], [1],
+  [b --], [2],
+))"#,
+        ),
+        (
+            r#"\newcolumntype{Y}[1]{>{\centering}p{#1}}\begin{tabular}{lY{2cm}} a & b \end{tabular}"#,
+            r#"#align(center, table(
+  columns: (auto, 2cm), align: (left, center), stroke: none,
+  [a], [b],
+))"#,
+        ),
+        (
+            r#"\begin{tabular}{ll} & b \\ \multirow{-2}{*}{e} & f \end{tabular}"#,
+            r#"#align(center, table(
+  columns: 2, align: left, stroke: none,
+  table.cell(rowspan: 2)[e], [b],
+  [f],
+))"#,
+        ),
+        (
+            r#"\begin{longtable}{l} \caption{T}\\ \hline H \\ \endfirsthead H2 \\ \endhead \hline \endfoot a \\ b \\ \end{longtable}"#,
+            r#"#figure(
+  table(
+    columns: 1, align: left, stroke: none,
+    table.hline(stroke: 0.5pt),
+    [H],
+    [a],
+    [b],
+    table.hline(stroke: 0.5pt),
+  ),
+  caption: [T],
+)"#,
+        ),
+        (
+            r#"\begin{tabular}{l!{\vrule width 1pt}l@{\extracolsep{\fill}}>{\columncolor{gray}}l} & & b \\ \multicolumn{2}{c}{\multirow{-2}{*}{e}} & f\end{tabular}"#,
+            r#"#align(center, table(
+  columns: 3, align: left, stroke: none,
+  table.vline(x: 1, stroke: 0.5pt),
+  table.cell(colspan: 2, rowspan: 2, align: center)[e], table.cell(fill: gray)[b],
+  table.cell(fill: gray)[f],
+))"#,
+        ),
+        (
+            r#"\begin{table}\caption{T}\begin{tabular}{l}a\end{tabular}\caption*{Note}\end{table}"#,
+            r#"#figure(
+  kind: table,
+  placement: auto,
+  grid(
+    gutter: 1em,
+    table(
+      columns: 1, align: left, stroke: none,
+      [a],
+    ),
+    [Note],
+  ),
+  caption: [T],
+)"#,
+        ),
+    ]);
+}
+
+#[test]
+fn blocks() {
+    check(&[
+        (
+            r#"\begin{enumerate}[label=(H\arabic*)]\item a \item b\end{enumerate}"#,
+            r#"/ (H1): a
+/ (H2): b"#,
+        ),
+        (
+            r#"\begin{enumerate}\item a\end{enumerate} x \begin{enumerate}[resume]\item b\end{enumerate}"#,
+            r#"+ a
+
+x
+
+#[
+  #set enum(start: 2)
+  + b
+]"#,
+        ),
+        (
+            r#"\begin{enumerate}[start=99999999999]\item a\end{enumerate}"#,
+            r#"#[
+  #set enum(start: 9999)
+  + a
+]"#,
+        ),
+        (
+            r#"\begin{algorithm}\begin{algorithmic}[1]\State a \label{l} \If{x} \State b \EndIf\end{algorithmic}\end{algorithm} line \ref{l}"#,
+            r#"#align(center, steps[
+  + a #metadata(none) <l>
+  + *if* x *then*
+    + b
+  + *end if*
+])
+
+line #link(<l>)[1]"#,
+        ),
+        (
+            r#"\DefineVerbatimEnvironment{V}{Verbatim}{}\begin{V}
+\a{b}
+\end{V}"#,
+            r#"```
+\a{b}
+```"#,
+        ),
+        (
+            r#"\newtheorem{lem}{Lemma}\begin{lem}[N]\label{l}x\end{lem} \ref{l} \begin{proof}y\end{proof}"#,
+            r#"#lem(title: [N])[x] <l>
+
+@l[]
+
+#proof[y]"#,
+        ),
+        (
+            r#"\newtheorem{t}{Theorem}\begin{restatable}{t}{foo}\label{l}x\end{restatable} \foo*"#,
+            r#"#t[x] <l>
+
+*@l (restated).* x"#,
+        ),
+        (
+            r#"\renewcommand{\labelenumii}{\arabic{enumi}.\arabic{enumii}}\begin{enumerate}\item a\begin{enumerate}\item b\label{b}\end{enumerate}\end{enumerate} \ref{b}"#,
+            r#"+ a
+
+  / 1.1: #metadata(none) <b>b
+
+#link(<b>)[1.1]"#,
+        ),
+        (
+            r#"\begin{enumerate}[label=(\roman*)]\item a\begin{enumerate}\item b\end{enumerate}\end{enumerate}"#,
+            r#"#[
+  #set enum(numbering: "(i)", full: false)
+  + a
+
+    #[
+      #set enum(numbering: "(a)", full: false, start: 1)
+      + b
+    ]
+]"#,
+        ),
+        (
+            r#"\begin{algorithmic}\State a \Statex note \State \State c \label{c}\end{algorithmic} \ref{c}"#,
+            r#"#steps[
+  + a \
+    note
+  + c #metadata(none) <c>
+]
+
+#link(<c>)[2]"#,
+        ),
+        (
+            r#"\usepackage{algorithm2e}\begin{algorithm}\KwIn{q} \While{c}{x\tcp*{why} y\;}\end{algorithm}"#,
+            r#"#align(center, steps[
+  + *Input:* q
+  + *while* c *do*
+    + x ▷ why
+    + y
+  + *end*
+])"#,
+        ),
+        (
+            r#"\begin{lstlisting}
+[1, 2]
+x
+\end{lstlisting}"#,
+            r#"```
+[1, 2]
+x
+```"#,
+        ),
+        (
+            r#"\begin{figure}\begin{minipage}{3cm}a\subcaption{L}\end{minipage}\caption{M}\end{figure}"#,
+            r#"#figure(
+  kind: image,
+  placement: auto,
+  part([a], caption: [L]),
+  caption: [M],
+)"#,
+        ),
+    ]);
+}
+
+/// Two pictures side by side keep a caption and a number each.
+#[test]
+fn two_captions_in_a_figure() {
+    let half = |l: &str| {
+        format!("\\begin{{minipage}}{{.5\\textwidth}}\\includegraphics{{a}}\\caption{{{l}}}\\label{{{l}}}\\end{{minipage}}")
+    };
+    let c = run(&format!("\\begin{{figure}}{}{}\\end{{figure}} \\ref{{x}}, \\ref{{y}}", half("x"), half("y")), &[("a.png", "")]);
+    let t = text(&c);
+    assert!(
+        t.contains("columns: (1fr, 1fr)") && t.contains("caption: [x],\n    ) <x>") && t.contains("caption: [y],\n    ) <y>"),
+        "{t}"
+    );
+    assert!(t.ends_with("@x[], @y[]"), "{t}");
 }
 
 /// What can't be converted stays where it was, marked, and is in the report with its line.

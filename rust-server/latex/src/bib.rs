@@ -1,6 +1,6 @@
 //! `.bib` files come with a later part.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use crate::text::Parser;
 
@@ -9,6 +9,10 @@ pub struct Entry {
     pub key: String,
     pub kind: String,
     pub fields: Vec<(String, String)>,
+}
+
+pub fn read(_text: &str, _strings: &mut HashMap<String, String>) -> Vec<Entry> {
+    Vec::new()
 }
 
 impl Parser<'_> {

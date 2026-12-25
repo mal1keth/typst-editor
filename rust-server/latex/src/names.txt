@@ -88,7 +88,7 @@ titleformat
 patchcmd
 
 : skip moom
-newcolumntype
+
 
 : skip mm
 crefformat Crefformat creflabelformat crefrangeformat pgfmathsetmacro setmathfont newfontfamily floatname
@@ -182,7 +182,7 @@ ifinner ifeof ifpdf ifPDFTeX ifxetex ifluatex ifXeTeX ifLuaTeX ifpdftex
 # What is still run in the parts of a file that are otherwise passed over.
 : definition
 newcommand renewcommand providecommand DeclareRobustCommand def gdef edef xdef let newenvironment renewenvironment
-DeclareMathOperator newtheorem theoremstyle NewDocumentCommand RenewDocumentCommand DeclareDocumentCommand
+DeclareMathOperator newtheorem newcolumntype theoremstyle NewDocumentCommand RenewDocumentCommand DeclareDocumentCommand
 DeclarePairedDelimiter usepackage RequirePackage newif numberwithin declaretheorem endinput input
 
 # TeX's own commands, whose use in a definition means layout.
@@ -323,7 +323,7 @@ cancelto
 
 # Commands that stand for a word or a sign.
 : text
-TeX LaTeX LaTeXe=LaTeX2ε BibTeX ldots=… dots=… textellipsis=… dotsc=… textemdash=— textendash=– textquoteright=’
+bibrangedash=– bibrangessep=, TeX LaTeX LaTeXe=LaTeX2ε BibTeX ldots=… dots=… textellipsis=… dotsc=… textemdash=— textendash=– textquoteright=’
 textquoteleft=‘ textquotedblleft=“ textquotedblright=” textquotesingle=' guillemotleft=« guillemotright=»
 textasciitilde=~ textasciicircum=^ textbar=| textless=< textgreater=> textunderscore=_ textbackslash=\
 textregistered=® texttrademark=™ textcopyright=© copyright=© textdegree=° degree=° textmu=µ textperiodcentered=·

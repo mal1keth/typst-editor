@@ -3,7 +3,7 @@
 //! `convert` maps a list of files to a list of files. It opens no path, runs no program and has no
 //! dependencies. What it can't convert stays in the output, marked, and is listed in the report.
 
-// Some of it waits for the parts still to come: environments, formulas, bibliography.
+// Some of it waits for the parts still to come: formulas, bibliography.
 #![allow(dead_code)]
 
 mod bib;
