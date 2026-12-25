@@ -217,6 +217,8 @@ pub struct Document {
     pub bib: Vec<crate::bib::Entry>,
     pub listed: Vec<(String, bool)>,
     pub cite_all: bool,
+    /// The paths of the documents that this one doesn't read.
+    pub others: Vec<String>,
     /// Set when a limit was hit.
     pub over: Option<&'static str>,
     pub class: Class,

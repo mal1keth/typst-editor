@@ -152,9 +152,9 @@ impl Parser<'_> {
         // `fig.eps` with a `fig.pdf` beside it: the one Typst can show wins.
         let stem = name.rsplit_once('.').filter(|(_, e)| bad.contains(&e.to_ascii_lowercase().as_str())).map_or(name, |(s, _)| s);
         let dirs = || std::iter::once("").chain(self.front.image_dirs.iter().map(String::as_str));
-        let found = [(name, &good[..]), (stem, &good[..]), (name, &bad[..])]
-            .into_iter()
-            .find_map(|(n, exts)| dirs().find_map(|d| p.find(&format!("{d}{n}"), exts)))
+        let names = [(name, &good[..]), (stem, &good[..]), (name, &bad[..])];
+        let find = |at| names.iter().find_map(|(n, exts)| dirs().find_map(|d| p.find_in(at, &format!("{d}{n}"), exts)));
+        let found = (p.dirs().into_iter().find_map(find))
             .filter(|id| good.iter().chain(&bad).any(|e| ext(p.path(*id)).eq_ignore_ascii_case(e)));
         match found {
             Some(id) => {

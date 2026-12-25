@@ -333,11 +333,12 @@ pub fn parse(project: &Project, main: u16, limits: Limits, start: Instant) -> Re
     if let Some(why) = p.x.over {
         return Err(Error::Limit(why));
     }
-    for id in project.documents().filter(|id| !p.x.r.opened.contains(id)) {
-        let path = project.path(id);
-        p.x.report.add("input", format!("`{path}` is a document of its own and was not imported"), Pos::NONE);
+    let others = project.documents().filter(|id| !p.x.r.opened.contains(id));
+    let others: Vec<String> = others.map(|id| project.path(id).to_owned()).collect();
+    for path in &others {
+        p.x.report.add("document", format!("`{path}` is a document of its own and was not imported"), Pos::NONE);
     }
-    let doc = p.finish(blocks, main);
+    let doc = Document { others, ..p.finish(blocks, main) };
     match doc.over {
         Some(why) => Err(Error::Limit(why)),
         None => Ok(doc),
@@ -352,7 +353,10 @@ impl Parser<'_> {
         if !has_bib && self.listed.is_empty() && self.bib_own.is_empty() {
             let stem = self.x.project.path(main).rsplit_once('.').map(|(s, _)| s.to_owned()).unwrap_or_default();
             let bbl = self.x.project.find(&stem, &["bbl"]).or_else(|| {
-                let mut all = self.x.project.all_with_ext("bbl");
+                // The only one. With several documents it may be another's, but versions of a paper share it.
+                let p = self.x.project;
+                let ours = self.saw_bibliography || !self.bib_files.is_empty() || p.documents().nth(1).is_none();
+                let mut all = p.all_with_ext("bbl").filter(|_| ours);
                 let first = all.next();
                 first.filter(|_| all.next().is_none())
             });
@@ -455,6 +459,7 @@ impl Parser<'_> {
             bib,
             listed: self.listed,
             cite_all: self.cite_all,
+            others: Vec::new(),
             class: self.class,
             within,
         }

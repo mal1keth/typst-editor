@@ -84,6 +84,7 @@ describe("api", () => {
     [() => api.projects.importZip(zip, "My doc"), "POST", "/api/projects/import-zip?name=My%20doc", "application/zip"],
     [() => api.projects.importZip(zip), "POST", "/api/projects/import-zip", "application/zip"],
     [() => api.projects.importLatex(zip, "My doc"), "POST", "/api/projects/import-latex?name=My%20doc", "application/octet-stream"],
+    [() => api.projects.importLatex(zip, undefined, "a/b.tex"), "POST", "/api/projects/import-latex?document=a%2Fb.tex", "application/octet-stream"],
     [() => api.files.upload("p", "a b.png", zip), "PUT", "/api/projects/p/upload/a%20b.png", "application/octet-stream"],
     [
       () => api.files.upload("p", "a.png", zip, { overwrite: true }),
