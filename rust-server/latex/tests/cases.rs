@@ -117,6 +117,28 @@ fn formulas() {
         ("\\begin{align} a &= b \\\\ c &= d \\end{align}", "$\n  a &= b \\\n  c &= d\n$ <eq-1>"),
         ("\\begin{equation}\\label{e} a \\end{equation} See (\\ref{e}).", "$ a $ <e>\nSee @e."),
         ("$\\operatorname{rank} A$", "$op(\"rank\") A$"),
+        (r#"$\big" \left\langle a \right\rangle \left] b \right[$"#, r#"$\" ⟨a⟩ lr(\]b \[)$"#),
+        (r#"$x \newline$ and $\hat{a \\}$"#, r#"$x$ and $hat(a)$"#),
+        (
+            r#"\begin{align} f &= g, \\ [A,B] &= C \\[2pt] d &= e \end{align}"#,
+            r#"$
+  f &= g, \
+  [A, B] &= C \
+  d &= e
+$ <eq-1>"#,
+        ),
+        (r#"$X \not\!\perp Y$, $\not\in$"#, r#"$X cancel(perp) Y$, $in.not$"#),
+        (
+            r#"\begin{align} a \\ \intertext{one}\intertext{two} b \end{align}"#,
+            r#"$ a $ <eq-1>
+one two
+$ b $ <eq-2>"#,
+        ),
+        (r#"$\boxed{x}; y$"#, r#"$#box(stroke: 0.5pt, inset: 4pt, $display(x)$)\; y$"#),
+        (
+            r#"$\boxed{\begin{aligned} x = 1, y = 2 \end{aligned}}$"#,
+            r#"$#box(stroke: 0.5pt, inset: 4pt, $display(x = 1\, y = 2)$)$"#,
+        ),
     ]);
 }
 
@@ -202,10 +224,10 @@ x
 ]"#,
         ),
         (
-            r#"\begin{algorithm}\begin{algorithmic}[1]\State a \label{l} \If{x} \State b \EndIf\end{algorithmic}\end{algorithm} line \ref{l}"#,
+            r#"\begin{algorithm}\begin{algorithmic}[1]\State a \label{l} \If{$x$} \State b \EndIf\end{algorithmic}\end{algorithm} line \ref{l}"#,
             r#"#align(center, steps[
   + a #metadata(none) <l>
-  + *if* x *then*
+  + *if* $x$ *then*
     + b
   + *end if*
 ])
