@@ -723,14 +723,16 @@ export function EditorLayout({
   );
 
   // The PDF clears what clicks in the preview need; the compile after it brings that back and shows what is in the PDF.
+  // Only with `onOffline` may it be made from the files already loaded; a published PDF never is.
   const currentPdf = useCallback(
-    () =>
+    (onOffline?: () => void) =>
       makePdf(
         projectId,
         currentProject?.mainFile ?? "",
         activeBinary ? null : activeFilePath,
         contentRef.current,
         { shareToken, templateSlug },
+        onOffline,
       ).finally(triggerCompile),
     [currentProject, projectId, activeFilePath, activeBinary, shareToken, templateSlug, triggerCompile],
   );
@@ -740,7 +742,8 @@ export function EditorLayout({
     setExportingPdf(true);
     setExportError(null);
     try {
-      downloadBlob(await currentPdf(), pdfFileName(currentProject.name));
+      const pdf = await currentPdf(() => setExportError("Offline: recent changes in other files may be missing"));
+      downloadBlob(pdf, pdfFileName(currentProject.name));
     } catch (e: any) {
       setExportError(`PDF export failed: ${e.message}`);
     } finally {
@@ -1347,7 +1350,7 @@ export function EditorLayout({
       {showShare && !readOnly && (
         <ShareDialog
           projectId={projectId}
-          makePdf={currentPdf}
+          makePdf={() => currentPdf()}
           onClose={() => setShowShare(false)}
         />
       )}

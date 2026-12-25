@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import WsWebSocket from "ws";
 import * as Y from "yjs";
-import { REPO_ROOT } from "./target.js";
+import { REPO_ROOT } from "./util.js";
 import { startServer, type TestServer } from "./server.js";
 
 /** The parts of yjs-setup.ts these tests use. */
@@ -435,7 +435,6 @@ export function type(collab: ClientCollab, at: number, text: string): void {
 export async function restart(server: TestServer, env?: Record<string, string | undefined>): Promise<TestServer> {
   await server.stop("SIGKILL");
   return startServer({
-    target: server.target,
     dataDir: server.dataDir,
     port: server.port,
     env: { ...server.env, ...env },
@@ -546,6 +545,8 @@ export interface EditorStack {
   };
   binding: { bindEditor(view: CMView, source: TextSource): EditorBindingHandle };
   editorExtensions(opts: { readOnly: boolean }): unknown[];
+  /** Other people's cursors as the editor draws them (D-503). */
+  drawnCursors(view: CMView): { name: string; anchor: number; head: number }[];
   /** The page's location is this server (the client builds its socket URL from it). */
   pointAt(server: TestServer): void;
   /** A keyboard event of the jsdom window. */
@@ -652,6 +653,9 @@ export async function loadEditorStack(): Promise<EditorStack> {
   const extensions = (await import(/* @vite-ignore */ join(WEB, "src/components/Editor/editorExtensions.ts"))) as {
     editorExtensions: EditorStack["editorExtensions"];
   };
+  const remote = (await import(/* @vite-ignore */ join(WEB, "src/lib/collaboration/remote-cursors.ts"))) as {
+    remoteCursorField: unknown;
+  };
   return {
     client,
     cm: {
@@ -662,6 +666,13 @@ export async function loadEditorStack(): Promise<EditorStack> {
     },
     binding: { bindEditor: binding.bindEditor },
     editorExtensions: extensions.editorExtensions,
+    drawnCursors: (view) => {
+      const state = view.state as unknown as {
+        field(f: unknown, require: false): Map<number, { name: string; anchor: number; head: number }> | undefined;
+      };
+      const drawn = state.field(remote.remoteCursorField, false);
+      return [...(drawn?.values() ?? [])].map(({ name, anchor, head }) => ({ name, anchor, head }));
+    },
     pointAt: (server) => dom.reconfigure({ url: `http://127.0.0.1:${server.port}/` }),
     keyboardEvent: (init) => new (win.KeyboardEvent as new (type: string, init: unknown) => unknown)("keydown", init),
     document: win.document,

@@ -38,11 +38,7 @@ describe('GitHub import and pull quota (D-442)', () => {
     fake.commit('octo/small', 'main', { 'main.typ': '= Small\n' });
   });
 
-  afterAll(async () => {
-    db.close();
-    await stopAll();
-    await mock.close();
-  });
+  afterAll(stopAll);
 
   function diskBytes(dir: string): number {
     let total = 0;

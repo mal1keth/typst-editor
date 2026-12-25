@@ -1,5 +1,8 @@
-import { chmodSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { projectDir } from "./db.js";
+import type { TestServer } from "./server.js";
+import { realpathOr } from "./util.js";
 
 export type FakeTypstBehaviour =
   | { kind: "png"; bytes?: number }
@@ -64,4 +67,27 @@ if (b.kind === "png") {
   writeFileSync(path, script);
   chmodSync(path, 0o755);
   return path;
+}
+
+/** One run of the fake, as it logs it to `argvLog`. */
+export interface FakeTypstCall {
+  pid: number;
+  cwd: string;
+  args: string[];
+  env: Record<string, string | null>;
+  packagePathEntries: string[] | null;
+}
+
+export function readCalls(log: string): FakeTypstCall[] {
+  if (!existsSync(log)) return [];
+  return readFileSync(log, "utf8")
+    .split("\n")
+    .filter((l) => l.trim() !== "")
+    .map((l) => JSON.parse(l) as FakeTypstCall);
+}
+
+/** The runs that rendered this project's thumbnail. */
+export function callsFor(server: TestServer, log: string, projectId: string): FakeTypstCall[] {
+  const dir = realpathSync(projectDir(server, projectId));
+  return readCalls(log).filter((c) => c.args.length >= 14 && realpathOr(c.args[2] ?? "") === dir);
 }

@@ -1,5 +1,5 @@
 // The /ws/yjs handshake: who gets a `sync` and who a 1008 "Unauthorized".
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { beforeAll, describe, expect, it } from "vitest";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import * as Y from "yjs";
@@ -14,8 +14,9 @@ import {
   type Db,
 } from "../../src/db.js";
 import { request } from "../../src/http.js";
-import { startServer, stopAll, type TestServer } from "../../src/server.js";
+import { startServer, type TestServer } from "../../src/server.js";
 import { connect, docText, settle, syncDoc, until, type ConnectOptions, type WsConn } from "../../src/ws.js";
+import { sleep, newIp } from "../../src/util.js";
 
 const OUT_OF_DATE = "This page is out of date. Reload it to keep editing.";
 const MAX_WS_MESSAGE_BYTES = 8 * 1024 * 1024;
@@ -23,27 +24,15 @@ const CONTENT = "= Hello\n\nSecret project content.";
 
 let server: TestServer;
 let db: Db;
-const conns: WsConn[] = [];
 
 beforeAll(async () => {
   server = await startServer({ env: { YJS_SAVE_DEBOUNCE_MS: "200", YJS_GC_MS: "60000" } });
   db = openDb(server);
 });
 
-afterAll(async () => {
-  for (const c of conns) c.terminate();
-  db.close();
-  await stopAll();
-});
-
-/** connect(), remembered so that afterAll closes it. */
 function open(projectId: string, file: string, opts: ConnectOptions = {}): WsConn {
-  const c = connect(server, projectId, file, opts);
-  conns.push(c);
-  return c;
+  return connect(server, projectId, file, opts);
 }
-
-const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
 interface World {
   ownerId: string;
@@ -506,8 +495,6 @@ describe("H3: credentials", () => {
 });
 
 describe("H4: guest copies of a template", () => {
-  let ipN = 0;
-  const newIp = () => `10.6.0.${++ipN}`;
 
   it("denies guest A on guest B's copy, and everyone but the owner on a template project", async () => {
     const templateOwner = createUser(db, "Template owner");

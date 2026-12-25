@@ -1,26 +1,16 @@
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { beforeAll, describe, expect, it } from "vitest";
 import { authCookie } from "../../src/auth.js";
 import { createGuest, createUser, openDb, type Db } from "../../src/db.js";
-import { cookies, request, type Res } from "../../src/http.js";
-import { startServer, stopAll, type TestServer } from "../../src/server.js";
+import { cookies, expectSession, request, type Res } from "../../src/http.js";
+import { startServer, type TestServer } from "../../src/server.js";
+import { newIp } from "../../src/util.js";
 
 const HASH_2B_04 = "$2b$04$6d3Y2SBEnyNO35EyTqv86exRpdPdfksHIk1CBfHoNjVNW/uPrIG0m";
 
 let D: TestServer;
-let db: Db | undefined;
+let db!: Db;
 let Prod: TestServer | undefined;
 let dbP: Db | undefined;
-let ipSeq = 0;
-
-function newIp(): string {
-  ipSeq += 1;
-  return `198.18.7.${ipSeq}`;
-}
-
-function theDb(): Db {
-  if (!db) throw new Error("db not opened");
-  return db;
-}
 
 function prod(): TestServer {
   if (!Prod) throw new Error("production server not started");
@@ -33,17 +23,10 @@ function theDbP(): Db {
 }
 
 function createdAt(id: string): string {
-  const r = theDb().prepare("SELECT created_at FROM users WHERE id = ?").get(id) as {
+  const r = db.prepare("SELECT created_at FROM users WHERE id = ?").get(id) as {
     created_at: string;
   };
   return r.created_at;
-}
-
-function expectSession(res: Res, n: number): void {
-  const t = cookies(res).get("token");
-  expect(t).toBeDefined();
-  expect(t?.value).not.toBe("");
-  expect(t?.attrs).toEqual({ "max-age": String(n), path: "/", httponly: true, samesite: "Lax" });
 }
 
 function expectCleared(res: Res, name: string): void {
@@ -58,15 +41,9 @@ beforeAll(async () => {
   db = openDb(D);
 });
 
-afterAll(async () => {
-  db?.close();
-  dbP?.close();
-  await stopAll();
-});
-
 describe("GET /api/auth/me", () => {
   it("returns the profile without secrets", async () => {
-    const u = createUser(theDb(), "Full", {
+    const u = createUser(db, "Full", {
       authProvider: "github",
       githubLogin: "octo",
       githubId: 42,
@@ -94,7 +71,7 @@ describe("GET /api/auth/me", () => {
   });
 
   it("reports nulls and false flags for a bare user", async () => {
-    const u = createUser(theDb(), "Bare", { authProvider: "local" });
+    const u = createUser(db, "Bare", { authProvider: "local" });
     const res = await request(D, "GET", "/api/auth/me", { cookie: await authCookie(u) });
     expect(res.status).toBe(200);
     expect(res.json()).toEqual({
@@ -121,7 +98,7 @@ describe("GET /api/auth/me", () => {
 
 describe("POST /api/auth/logout", () => {
   it("clears the session and claimed cookies and keeps the account", async () => {
-    const g = createGuest(theDb());
+    const g = createGuest(db);
     const res = await request(D, "POST", "/api/auth/logout", {
       cookie: await authCookie(g),
       json: {},
@@ -131,7 +108,7 @@ describe("POST /api/auth/logout", () => {
     expect(res.json()).toEqual({ ok: true });
     expectCleared(res, "token");
     expectCleared(res, "claimed");
-    const row = theDb().prepare("SELECT id FROM users WHERE id = ?").get(g);
+    const row = db.prepare("SELECT id FROM users WHERE id = ?").get(g);
     expect(row).toBeDefined();
   });
 
@@ -182,11 +159,11 @@ describe("GET /api/auth/dev-login (non-production)", () => {
     expect(typeof (a.json() as { id: unknown }).id).toBe("string");
     expect(typeof (b.json() as { id: unknown }).id).toBe("string");
     expect((b.json() as { id: string }).id).toBe((a.json() as { id: string }).id);
-    const count = theDb()
+    const count = db
       .prepare("SELECT count(*) AS n FROM users WHERE auth_provider = 'dev'")
       .get() as { n: number };
     expect(count.n).toBe(1);
-    const row = theDb()
+    const row = db
       .prepare("SELECT auth_provider_id FROM users WHERE auth_provider = 'dev'")
       .get() as { auth_provider_id: string };
     expect(row.auth_provider_id).toBe("1");

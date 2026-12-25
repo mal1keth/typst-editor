@@ -4,91 +4,46 @@
 // - A crash is the server process SIGKILLed (down) and a new one started on the same port and data
 //   dir (up); the server's timers are its env at start.
 // - The malformed sync is made by src/web-client.ts installCorruptingSocket().
-import { readFileSync, writeFileSync } from "node:fs";
+import { writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import * as Y from "yjs";
-import { authCookie } from "../../src/auth.js";
-import { createProject, createUser, openDb, projectDir, type Db } from "../../src/db.js";
-import { startServer, stopAll, type TestServer } from "../../src/server.js";
+import { createProject, projectDir } from "../../src/db.js";
+import { stopAll } from "../../src/server.js";
 import {
   full,
   installCorruptingSocket,
   loadWebClient,
   pointWebClientAt,
   shim,
+  type,
   type ClientCollab,
   type ClientModuleExt,
   type FullCollab,
   type TestSocket,
   withCookie,
 } from "../../src/web-client.js";
+import { disk, down, FAST, SLOW, startWorld, timerEnv, type Timers, up, type World } from "../../src/world.js";
+import { sleep } from "../../src/util.js";
+import { until } from "../../src/ws.js";
 
 const FILE = "main.typ";
 const INITIAL = "Hello world";
-interface Timers {
-  saveMs: number;
-  gcMs: number;
-}
-const FAST: Timers = { saveMs: 200, gcMs: 200 };
-const SLOW: Timers = { saveMs: 60_000, gcMs: 60_000 };
 const RECONNECT_WAIT_MS = 5000;
-
-const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
-
-/** Waits until `check` passes; throws after `ms`. */
-async function until(check: () => boolean, label: string, ms = 5000): Promise<void> {
-  const deadline = Date.now() + ms;
-  while (!check()) {
-    if (Date.now() > deadline) throw new Error(`timeout: ${label}`);
-    await sleep(20);
-  }
-}
 
 let client: ClientModuleExt;
 let corrupt: { arm(): void; disarm(): void };
 
-interface Running {
-  server: TestServer;
-  db: Db;
-  ownerId: string;
-  ownerCookie: string;
-}
-const runs: Running[] = [];
-let current: Running;
-
-const timerEnv = (t: Timers): Record<string, string> => ({
-  YJS_SAVE_DEBOUNCE_MS: String(t.saveMs),
-  YJS_GC_MS: String(t.gcMs),
-});
+let current: World;
 
 /** Starts a server with these timers, with an owner and a project with these files. */
 async function begin(
   timers: Timers,
   files: Record<string, string> = { [FILE]: INITIAL },
-): Promise<{ r: Running; projectId: string }> {
-  const server = await startServer({ env: timerEnv(timers) });
-  const db = openDb(server);
-  const ownerId = createUser(db, "Owner");
-  const r = { server, db, ownerId, ownerCookie: await authCookie(ownerId) };
-  runs.push(r);
-  current = r;
-  pointWebClientAt(server);
-  return { r, projectId: createProject(server, db, ownerId, files) };
-}
-
-/** A crash: the server process is killed; the documents in memory go with it. */
-async function down(r: Running): Promise<void> {
-  await r.server.stop("SIGKILL");
-}
-
-/** The server comes back on the same port and data dir, with these timers. */
-async function up(r: Running, timers: Timers): Promise<void> {
-  r.server = await startServer({
-    dataDir: r.server.dataDir,
-    port: r.server.port,
-    env: { ...r.server.env, ...timerEnv(timers) },
-  });
+): Promise<{ r: World; projectId: string }> {
+  current = await startWorld({ env: timerEnv(timers) });
+  pointWebClientAt(current.server);
+  return { r: current, projectId: createProject(current.server, current.db, current.ownerId, files) };
 }
 
 const clients: ClientCollab[] = [];
@@ -101,7 +56,7 @@ function openRaw(
   onRemoteUpdate: (content: string) => void = () => {},
   onRestoredOver?: () => void,
 ): FullCollab {
-  const collab = withCookie(current.ownerCookie, () =>
+  const collab = withCookie(current.cookie, () =>
     client.setupCollaboration(
       projectId,
       FILE,
@@ -119,29 +74,9 @@ function openRaw(
   return full(collab);
 }
 
-/** Types `text` at `at`, as the editor would report it: a CodeMirror ChangeSet. */
-function type(collab: ClientCollab, at: number, text: string): void {
-  const changes = {
-    iterChanges(
-      cb: (fromA: number, toA: number, fromB: number, toB: number, inserted: { toString(): string }) => void,
-    ) {
-      cb(at, at, at, at + text.length, { toString: () => text });
-    },
-  };
-  client.applyLocalChange(collab, changes);
-}
-
 /** The client has handled the sync on its current socket. */
 function synced(collab: ClientCollab): boolean {
   return !!collab.ws && collab.ws.log.includes("handled:sync");
-}
-
-function disk(projectId: string): string | null {
-  try {
-    return readFileSync(join(projectDir(current.server, projectId), FILE), "utf8");
-  } catch {
-    return null;
-  }
 }
 
 function writeProjectFile(projectId: string, file: string, text: string): void {
@@ -161,13 +96,6 @@ afterEach(async () => {
   for (const c of clients.splice(0)) c.destroy();
   client?.clearCollabNotices();
   shim.reset();
-  for (const r of runs.splice(0)) {
-    r.db.close();
-    await r.server.stop();
-  }
-});
-
-afterAll(async () => {
   await stopAll();
 });
 
@@ -226,7 +154,7 @@ describe("textSource and local changes counted from the doc", () => {
     const origin = { custom: true };
     a.ytext.doc!.transact(() => a.ytext.insert(11, "!"), origin);
     expect(await client.whenSaved(a, 5000)).toBe(true);
-    expect(disk(projectId)).toBe("Hello world!");
+    expect(disk(current, projectId)).toBe("Hello world!");
   });
 
   it("d. undoing that write also reaches the disk", async () => {
@@ -237,11 +165,11 @@ describe("textSource and local changes counted from the doc", () => {
     const um = new Y.UndoManager(a.ytext, { trackedOrigins: new Set([origin]) });
     a.ytext.doc!.transact(() => a.ytext.insert(11, "!"), origin);
     expect(await client.whenSaved(a, 5000)).toBe(true);
-    expect(disk(projectId)).toBe("Hello world!");
+    expect(disk(current, projectId)).toBe("Hello world!");
     um.undo();
     expect(a.ytext.toString()).toBe(INITIAL);
     expect(await client.whenSaved(a, 5000)).toBe(true);
-    expect(disk(projectId)).toBe(INITIAL);
+    expect(disk(current, projectId)).toBe(INITIAL);
   });
 
   it("e. a second client's edit does not count as the first client's", async () => {
@@ -358,7 +286,7 @@ describe("textSource and local changes counted from the doc", () => {
     type(a, 6, "l3\n");
     expect(await client.whenSaved(a, 5000)).toBe(true);
     // N9 (D-065): a save keeps the CRLF style of the file; the shared text has no "\r".
-    expect(disk(projectId)).toBe("l1\r\nl2\r\nl3\r\n");
+    expect(disk(current, projectId)).toBe("l1\r\nl2\r\nl3\r\n");
   });
 
   it("m. a CRLF file with an unsaved edit restores without 'replaced' after a crash", async () => {
@@ -381,7 +309,7 @@ describe("textSource and local changes counted from the doc", () => {
     expect(restoredOver).not.toHaveBeenCalled();
     expect(await client.whenSaved(a, 5000)).toBe(true);
     // N9 (D-065): the file keeps its CRLF style on save.
-    expect(disk(projectId)).toBe("a\r\nb\r\nc");
+    expect(disk(current, projectId)).toBe("a\r\nb\r\nc");
   });
 
   it("l. a first sync with malformed data is not handled; the next good sync is", async () => {

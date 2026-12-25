@@ -355,9 +355,12 @@ impl Parser<'_> {
             "tableofcontents" => f.block(Blk::Outline),
             "label" => {
                 let l = self.x.name_arg();
-                // A line of an algorithm, unless the label follows the caption.
+                // A line of an algorithm, unless the label follows the caption or ends the algorithm.
                 let text = !f.line.iter().all(|i| matches!(i, Inl::Space(_)));
-                let steps = self.algo.as_ref().filter(|_| text || !matches!(f.blocks.last(), Some(Blk::Caption { .. })));
+                let end = self.x.next_if(|t| t.is_cs("end"));
+                let whole = end.is_some() || matches!(f.blocks.last(), Some(Blk::Caption { .. }));
+                end.into_iter().for_each(|t| self.x.r.push(t));
+                let steps = self.algo.as_ref().filter(|_| text || !whole);
                 if let Some(n) = steps.map(|a| a.lines + usize::from(a.e2 && text)).filter(|n| *n > 0) {
                     let t = self.new_target(TargetKind::Text(n.to_string()));
                     self.label_for(&l, t, pos);

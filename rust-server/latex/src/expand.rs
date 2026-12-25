@@ -282,7 +282,7 @@ impl<'a> Expander<'a> {
     }
 
     /// The next token after spaces when `want` holds for it; otherwise nothing is consumed.
-    fn next_if(&mut self, want: impl Fn(&Token) -> bool) -> Option<Token> {
+    pub fn next_if(&mut self, want: impl Fn(&Token) -> bool) -> Option<Token> {
         let mut read = Vec::new();
         while let Some(t) = self.raw() {
             if !t.is_space() && want(&t) {
@@ -946,6 +946,8 @@ impl<'a> Expander<'a> {
                 }
             }
             "newtheorem" | "spnewtheorem" | "newproclaim" | "newdefinition" | "newremark" | "newproof" => {
+                // Each is a function and a counter, and Typst is slow with thousands of counters.
+                self.count(2000);
                 let star = self.star();
                 let n = self.name_arg();
                 let shares = self.opt().map(|t| plain(&t));

@@ -45,6 +45,8 @@ fn macros() {
         ("\\newenvironment{e}[1]{\\textbf{#1} }{ end}\\begin{e}{T}x\\end{e}", "*T* x end"),
         ("\\newif\\ifdraft\\drafttrue\\ifdraft yes\\else no\\fi", "yes"),
         ("\\ifnum 3<5 yes\\else no\\fi \\iffalse a\\else b\\fi", "yesb"),
+        ("\\newcommand{\\R}{\\mathbb{R}}\\R{} is $\\R^n$", "$RR$ is $RR^n$"),
+        ("\\DeclarePairedDelimiter{\\n}{\\lVert}{\\rVert}$\\n{x} \\n*{x}$", "$norm(x) norm(x)$"),
     ]);
 }
 
@@ -102,6 +104,55 @@ fn text_stays_text() {
 fn subfiles() {
     let sub = "\\documentclass[main]{subfiles}\\begin{document}two\\end{document}";
     assert_eq!(text(&run("one \\subfile{s} three", &[("s.tex", sub)])), "one two three");
+}
+
+#[test]
+fn formulas() {
+    check(&[
+        ("$x_1^2 + \\frac{a}{b}$", "$x_1^2 + a/b$"),
+        ("$\\sum_{i=1}^n x_i \\le \\alpha$", "$sum_(i = 1)^n x_i <= alpha$"),
+        ("$f(x) = \\begin{cases} 1 & x>0 \\\\ 0 & \\text{else} \\end{cases}$", "$f(x) = cases(1 &x > 0, 0 &\"else\")$"),
+        ("$\\begin{pmatrix} a & b \\\\ c & d \\end{pmatrix}$", "$mat(a, b; c, d)$"),
+        ("\\[ a = b \\]", "$ a = b $"),
+        ("\\begin{align} a &= b \\\\ c &= d \\end{align}", "$\n  a &= b \\\n  c &= d\n$ <eq-1>"),
+        ("\\begin{equation}\\label{e} a \\end{equation} See (\\ref{e}).", "$ a $ <e>\nSee @e."),
+        ("$\\operatorname{rank} A$", "$op(\"rank\") A$"),
+        (r#"$\big" \left\langle a \right\rangle \left] b \right[$"#, r#"$\" ⟨a⟩ lr(\]b \[)$"#),
+        (r#"$x \newline$ and $\hat{a \\}$"#, r#"$x$ and $hat(a)$"#),
+        (
+            r#"\begin{align} f &= g, \\ [A,B] &= C \\[2pt] d &= e \end{align}"#,
+            r#"$
+  f &= g, \
+  [A, B] &= C \
+  d &= e
+$ <eq-1>"#,
+        ),
+        (r#"$X \not\!\perp Y$, $\not\in$"#, r#"$X cancel(perp) Y$, $in.not$"#),
+        (
+            r#"\begin{align} a \\ \intertext{one}\intertext{two} b \end{align}"#,
+            r#"$ a $ <eq-1>
+one two
+$ b $ <eq-2>"#,
+        ),
+        (r#"$\boxed{x}; y$"#, r#"$#box(stroke: 0.5pt, inset: 4pt, $display(x)$)\; y$"#),
+        (
+            r#"$\boxed{\begin{aligned} x = 1, y = 2 \end{aligned}}$"#,
+            r#"$#box(stroke: 0.5pt, inset: 4pt, $display(x = 1\, y = 2)$)$"#,
+        ),
+        (r#"$n\text{th}$ $x \text{ if } y$ $1{,}000$ $x_{\text{for }i}$"#, r#"$n"th"$ $x "if" y$ $1","000$ $x_("for" i)$"#),
+        (
+            r#"${-}1$ $\underbrace{a+b}_{i,j}$ $\cancelto{0}{x}$ ${\bf a \over b}$ $\genfrac{}{}{}{0}{a}{b}$"#,
+            r#"$class("normal", -) 1$ $underbrace(a + b, i\, j)$ $cancel(x)^0$ $frac(bold(upright(a)), bold(upright(b)))$ $lr(a/b)$"#,
+        ),
+        (
+            r#"$\begin{Vmatrix} a\enspace \\ b \end{Vmatrix}$ $\begin{array}{cc}\multicolumn{2}{c}{A}\\ a & b\end{array}$"#,
+            r#"$mat(delim: "‖", a #h(0.5em) ; b)$ $mat(delim: #none, A, ""; a, b)$"#,
+        ),
+        (
+            r#"$\frac{\text{$x: y$}}{2}$ $√$ $\frac{⟦a}{b}$ $\operatorname{\$}$ $\operatorname{{}}$"#,
+            r#"$frac(x : y, 2)$ $\√$ $frac(\⟦ a, b)$ $op(\$)$ $op("")$"#,
+        ),
+    ]);
 }
 
 #[test]
@@ -211,10 +262,10 @@ x
 ]"#,
         ),
         (
-            r#"\begin{algorithm}\begin{algorithmic}[1]\State a \label{l} \If{x} \State b \EndIf\end{algorithmic}\end{algorithm} line \ref{l}"#,
+            r#"\begin{algorithm}\begin{algorithmic}[1]\State a \label{l} \If{$x$} \State b \EndIf\end{algorithmic}\end{algorithm} line \ref{l}"#,
             r#"#align(center, steps[
   + a #metadata(none) <l>
-  + *if* x *then*
+  + *if* $x$ *then*
     + b
   + *end if*
 ])
@@ -274,14 +325,19 @@ line #link(<l>)[1]"#,
 #link(<c>)[2]"#,
         ),
         (
-            r#"\usepackage{algorithm2e}\begin{algorithm}\KwIn{q} \While{c}{x\tcp*{why} y\;}\end{algorithm}"#,
-            r#"#align(center, steps[
-  + *Input:* q
-  + *while* c *do*
-    + x ▷ why
-    + y
-  + *end*
-])"#,
+            r#"\usepackage{algorithm2e}\begin{algorithm}\KwIn{q} \While{c}{x\tcp*{why} y\;} \label{a}\end{algorithm}"#,
+            r#"#figure(
+  kind: "algorithm",
+  supplement: [Algorithm],
+  placement: auto,
+  steps[
+    + *Input:* q
+    + *while* c *do*
+      + x ▷ why
+      + y
+    + *end*
+  ],
+) <a>"#,
         ),
         (
             r#"\begin{lstlisting}
@@ -320,19 +376,70 @@ fn two_captions_in_a_figure() {
     assert!(t.ends_with("@x[], @y[]"), "{t}");
 }
 
+const BIB: &str = "@string{jj = \"J.~Tests\"}
+@article{Doe:20, author = {Doe, Jane and M{\\\"u}ller, K.}, title = {The {$L^2$} case}, year = 2020, journal = jj}
+@comment{x}
+@misc{other, title = \"Not cited\"}";
+
+#[test]
+fn citations() {
+    let c = run("As \\cite{Doe:20} and \\citep[see][p.~3]{Doe:20} say; \\cite{gone}.\\bibliography{r}", &[("r.bib", BIB)]);
+    assert_eq!(text(&c), "As @Doe:20 and see @Doe:20[p.~3] say; #unconverted(\"[gone?]\").\n\n#bibliography(\"references.bib\", title: [References], style: \"ieee\")");
+    assert_eq!(file(&c, "references.bib"), "@article{Doe:20,\n  author = {Doe, Jane and Müller, K.},\n  title = {{The $L^2$ case}},\n  journal = {{J. Tests}},\n  year = {2020},\n}\n\n");
+    assert_eq!(c.notes.iter().map(|n| (n.kind, n.line)).collect::<Vec<_>>(), [("citation", Some(3))]);
+
+    // Only the .bbl came with the paper: BibTeX's, then biber's.
+    let list = "\\begin{thebibliography}{9}\n\\bibitem{a} A. Author. \\newblock \\emph{Title}, 2001.\n\\end{thebibliography}";
+    let c = run("See \\cite{a}.\\bibliography{r}", &[("main.bbl", list)]);
+    assert_eq!(text(&c), "See @a.\n\n#heading(numbering: none)[References]\n\n#reference[A. Author. _Title_, 2001.] <a>");
+    let biber = "\\entry{a}{article}{}\n\\name{author}{2}{}{%\n{{hash=1}{%\nfamily={Doe},\nfamilyi={D},\ngiven={Jane}}}%\n{{hash=2}{%\nfamily={WHO}}}%\n{{hash=3}{Roe}{R.}{Ann}{A.}{}{}{Jr.}{J.}}%\n}\n\\list{publisher}{1}{%\n{Press}%\n}\n\\field{title}{On {Tests}}\n\\field{year}{2001}\n\\verb{doi}\n\\verb 10.1/x_y\n\\endverb\n\\endentry";
+    let c = run("See \\cite{a}.\\printbibliography", &[("main.bbl", biber)]);
+    assert_eq!(file(&c, "references.bib"), "@article{a,\n  author = {Doe, Jane and {WHO} and Roe, Jr., Ann},\n  publisher = {{Press}},\n  title = {{On Tests}},\n  doi = {10.1/x_y},\n  year = {2001},\n}\n\n");
+}
+
+/// Parts of an entry that a reader would miss: article numbers, eprints, notes, biber's prefix.
+#[test]
+fn bibliography_fields() {
+    let bib = r#"
+@article{a, author={{The {ABC} Group} and Gabriel {Garc{\'i}a M{\'a}rquez}}, title={CO$_2$}, journal={J}, volume={D15}, eid={012}, month=mar, year=2001, doi={DOI: 10.1/x}}
+@misc{b, title={U}, note={In preparation}, url={http://a.org:80/x|y}}
+@misc{c, title={V}, eprint={2001.00001}}
+@misc{d, title={V}, eprint={123}, eprinttype={jstor}}
+@inproceedings{e, title={W}, crossref={PP}}
+@proceedings{pp, title={Whole}, subtitle={Part}}"#;
+    let c = run("\\cite{a,b,c,d,e}\\bibliography{r}", &[("r.bib", bib)]);
+    let got = file(&c, "references.bib");
+    for part in [
+        "author = {{The ABC Group} and Gabriel {García Márquez}}",
+        "title = {{CO$\"\"_2$}}",
+        "journal = {{J, vol. D15}}",
+        "url = {http://a.org:80/x%7Cy}",
+        "publisher = {{jstor: 123}}",
+        "booktitle = {{Whole: Part}}",
+        "pages = {0\u{2060}12}",
+        "month = {mar}",
+        "doi = {10.1/x}",
+        "publisher = {{In preparation}}",
+        "publisher = {{arXiv:2001.00001}}",
+    ] {
+        assert!(got.contains(part), "{part} is not in\n{got}");
+    }
+}
+
 /// What can't be converted stays where it was, marked, and is in the report with its line.
 #[test]
 fn leftovers() {
     let c = run(
-        "a \\strange{b}\n\\begin{tikzpicture}\n\\draw (0,0);\n\\end{tikzpicture}\n\\includegraphics{no.png} \\ref{gone} \\input{lost}",
+        "a \\strange{b} $x \\odd y$\n\\begin{tikzpicture}\n\\draw (0,0);\n\\end{tikzpicture}\n\\includegraphics{no.png} \\ref{gone} \\input{lost}",
         &[("extra.tex", "\\documentclass{article}\\begin{document}more\\end{document}")],
     );
-    assert_eq!(text(&c), "a #unconverted(\"\\\\strange\")b\n\n#unconverted(```tex\n\\begin{tikzpicture}\n\\draw (0,0);\n\\end{tikzpicture}\n```)\n\n#unconverted(\"Image: no.png\") #unconverted(\"gone?\") #unconverted(\"\\\\input{lost}\")");
+    assert_eq!(text(&c), "a #unconverted(\"\\\\strange\")b $x #unconverted(\"\\\\odd\") y$\n\n#unconverted(```tex\n\\begin{tikzpicture}\n\\draw (0,0);\n\\end{tikzpicture}\n```)\n\n#unconverted(\"Image: no.png\") #unconverted(\"gone?\") #unconverted(\"\\\\input{lost}\")");
     let notes: Vec<String> = c.notes.iter().map(|n| format!("{} {:?} {}", n.kind, n.line, n.text)).collect();
     assert_eq!(
         notes,
         [
             "unconverted Some(3) The command `\\strange`",
+            "unconverted Some(3) The command `\\odd`",
             "unconverted Some(4) The environment `tikzpicture`",
             "image Some(7) The image `no.png` can't be shown: no picture of this name is in the upload",
             "input Some(7) `lost` is not among the uploaded files",

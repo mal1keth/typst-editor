@@ -75,6 +75,27 @@ fn deep_tables() {
 }
 
 #[test]
+fn deep_math() {
+    for (open, close) in [
+        ("{", "}"),
+        ("^{", "}"),
+        ("\\frac{1}{", "}"),
+        ("\\sqrt{", "}"),
+        ("\\left(", "\\right)"),
+        ("\\text{$", "$}"),
+        ("\\begin{matrix}", "\\end{matrix}"),
+        ("\\mathbf{", "}"),
+        ("\\hat ", ""),
+    ] {
+        deep(&format!("${open}"), &format!("{close}$"));
+        for n in [100, DEEP] {
+            let _ = run(&format!("${}x{}$", open.repeat(n), close.repeat(n)));
+            let _ = run(&format!("\\begin{{align}}{}x{}\\end{{align}}", open.repeat(n), close.repeat(n)));
+        }
+    }
+}
+
+#[test]
 fn deep_conditionals() {
     deep("\\iftrue ", "\\fi ");
     deep("\\iffalse ", "\\fi ");
@@ -90,6 +111,14 @@ fn deep_algorithms() {
 }
 
 #[test]
+fn deep_bibliography() {
+    let nested = format!("{}x{}", "{".repeat(DEEP), "}".repeat(DEEP));
+    let bib = format!("@article{{a, title = {{{nested}}}, author = {{{nested}}}}}");
+    let tex = "\\documentclass{article}\\begin{document}\\cite{a}\\bibliography{b}\\end{document}";
+    let _ = convert(vec![("main.tex".into(), tex.into()), ("b.bib".into(), bib.into_bytes())], Limits::default());
+}
+
+#[test]
 fn macros_that_never_end() {
     for body in [
         "\\def\\a{\\a}\\a",
@@ -97,6 +126,7 @@ fn macros_that_never_end() {
         "\\def\\a{x\\a}\\a",
         "\\def\\a#1{\\a{#1#1}}\\a{x}",
         "\\newcommand{\\a}{\\b}\\newcommand{\\b}{\\a}\\a",
+        "$\\def\\a{\\a+}\\a$",
         "\\newenvironment{e}{\\begin{e}}{\\end{e}}\\begin{e}\\end{e}",
     ] {
         assert!(matches!(run(body), Err(Error::Limit(_))), "{body}");
@@ -163,7 +193,7 @@ fn long_inputs_end() {
     let nested = format!("{}a\\footnote{{b\n\nc}}{}", "\\emph{\\textbf{".repeat(22), "}}".repeat(22));
     let alike = |i: usize| (0..14).map(|b| if i >> b & 1 == 1 { '!' } else { '?' }).collect::<String>();
     let theorems: String =
-        (0..8000).map(|i| format!("\\newtheorem{{a{0}}}{{{i}}}\\begin{{a{0}}}x\\end{{a{0}}}", alike(i))).collect();
+        (0..1500).map(|i| format!("\\newtheorem{{a{0}}}{{{i}}}\\begin{{a{0}}}x\\end{{a{0}}}", alike(i))).collect();
     for body in ["a.".repeat(300_000), labels, places, nested, theorems] {
         let t = Instant::now();
         assert!(run(&body).is_ok(), "{}", &body[..30]);
@@ -171,10 +201,21 @@ fn long_inputs_end() {
     }
 }
 
-/// The same for tables, lists and floats.
+/// The same for tables, lists, formulas and `.bib` files.
 #[test]
 fn long_parts_end() {
     let table = |spec: &str, row: &str, n| format!("\\begin{{tabular}}{{{spec}}}{}\\end{{tabular}}", row.repeat(n));
+    let fields: String = (0..60_000).map(|i| format!("f{i}={{a}},")).collect();
+    let children: String = (0..5000).map(|i| format!("@a{{c{i},crossref={{p}}}}")).collect();
+    let operators: String = (0..3000).map(|i| format!("\\DeclareMathOperator{{\\{}}}{{ab}}", letters(i))).collect();
+    let bib = [
+        format!("@a{{x,{fields}}}"),
+        format!("@a{{x,{}}}", "author={A},editor={B},".repeat(50_000)),
+        format!("@a{{p,title={{{}}}}}{children}", "a ".repeat(100_000)),
+        format!("@a{{x,title={{{}}}}}", "$x$ ".repeat(50_000)),
+        "@a{".repeat(100_000) + "=",
+    ]
+    .concat();
     for body in [
         table("*{200}{*{200}{*{200}{>{x}}}}", "a", 1),
         table("*{200}{l}", "a\\\\", 60_000),
@@ -183,12 +224,15 @@ fn long_parts_end() {
         format!("\\begin{{figure}}{}\\end{{figure}}", "\\caption{a}".repeat(40_000)),
         format!("\\begin{{algorithmic}}{}\\end{{algorithmic}}", "\\Require a".repeat(40_000)),
         format!("\\begin{{enumerate}}[{}]\\item a\\end{{enumerate}}", "a".repeat(200_000)),
+        format!("${}$", "\\bf x".repeat(100_000)),
+        format!("$\\sum{}$", "\\nolimits\\limits".repeat(100_000)),
+        format!("{operators}\\nocite{{*}}\\bibliography{{r}}"),
     ] {
         let t = Instant::now();
-        let files = vec![(
-            "main.tex".into(),
-            format!("\\documentclass{{article}}\\begin{{document}}{body}\\end{{document}}").into_bytes(),
-        )];
+        let files = vec![
+            ("main.tex".into(), format!("\\documentclass{{article}}\\begin{{document}}{body}\\end{{document}}").into_bytes()),
+            ("r.bib".into(), bib.clone().into_bytes()),
+        ];
         // Stopping at a limit is a good end too.
         assert!(!matches!(convert(files, Limits::default()), Err(Error::Limit(l)) if l.contains("too long")), "{}", &body[..30]);
         assert!(t.elapsed() < Duration::from_secs(20), "{} {:?}", &body[..30], t.elapsed());
