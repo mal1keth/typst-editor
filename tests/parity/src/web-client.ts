@@ -1,5 +1,5 @@
 // Drives the real web client (apps/web/src/lib/collaboration/yjs-setup.ts) under Node against a
-// parity server, through a TestSocket shim, which
+// parity server, through the TestSocket shim of the retired Node server's test/ws-reconnect.test.ts. The shim
 // has switches that make the "network" misbehave; call shim.reset() after each test.
 import { createRequire, register } from "node:module";
 import { join } from "node:path";
@@ -435,6 +435,7 @@ export function type(collab: ClientCollab, at: number, text: string): void {
 export async function restart(server: TestServer, env?: Record<string, string | undefined>): Promise<TestServer> {
   await server.stop("SIGKILL");
   return startServer({
+    target: server.target,
     dataDir: server.dataDir,
     port: server.port,
     env: { ...server.env, ...env },

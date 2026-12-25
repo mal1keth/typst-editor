@@ -6,9 +6,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { TEST_JWT_SECRET } from "./auth.js";
 import { writeFakeTypst } from "./fake-typst.js";
-import { REPO_ROOT } from "./target.js";
+import { REPO_ROOT, TARGET } from "./target.js";
 
 export interface StartOptions {
+  target?: typeof TARGET; // ignored (see target.ts)
   env?: Record<string, string | undefined>;
   dataDir?: string;
   production?: boolean;
@@ -28,6 +29,7 @@ export interface ExitInfo {
   signal: NodeJS.Signals | null;
 }
 export interface TestServer {
+  readonly target: typeof TARGET;
   readonly port: number;
   readonly baseUrl: string;
   readonly wsBase: string;
@@ -244,6 +246,7 @@ async function startOnce(opts: StartOptions, port: number, retryable: boolean): 
 
   const server: TestServer = {
     port,
+    target: TARGET,
     baseUrl: `http://127.0.0.1:${port}`,
     wsBase: `ws://127.0.0.1:${port}`,
     dataDir,

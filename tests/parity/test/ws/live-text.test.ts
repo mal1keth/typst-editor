@@ -1,5 +1,10 @@
 // Live text, delete-drops-doc and the push flush order (plan §2.6, §5.2 WS-12, D-054, D-058).
-// Not tested: the claim path (a claim removes no project: the guest owns nothing by then).
+// Node v2 has one of these sites: the GitHub push saves open documents before it checks the token
+// (apps/server/src/routes/github.ts:435), so that row runs on both targets. Every other row is Rust-only,
+// as an intentional difference: live text while a document is dirty (Node reads the disk), files-all,
+// download and template copy flushing first, and delete-drops-doc (fix/delete-drops-doc @ 70f304b,
+// apps/server/test/ws-delete.test.ts, ported to Rust only per D-058.5).
+// Not ported: the claim path (a claim removes no project: the guest owns nothing by then).
 import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
@@ -18,8 +23,10 @@ import {
 import { request } from "../../src/http.js";
 import { startServer, stopAll, type TestServer } from "../../src/server.js";
 import { restart } from "../../src/web-client.js";
+import { TARGET } from "../../src/target.js";
 import { connect, docText, serverText, syncDoc, until, updateFrame, type WsConn } from "../../src/ws.js";
 
+const RUST_ONLY = TARGET === "node";
 const FILE_DELETED = { code: 1008, reason: "This file was deleted" };
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
@@ -91,7 +98,7 @@ describe("push saves open documents before it checks the GitHub token", () => {
   });
 });
 
-describe("live text", () => {
+describe.skipIf(RUST_ONLY)("live text (Rust only: Node reads the disk)", () => {
   it("the owner's file GET answers the dirty document's text; the disk keeps the old text", async () => {
     const p = createProject(server, db, owner, { "main.typ": "base" });
     await dirty(server, p, "main.typ", "LIVE ");
@@ -150,7 +157,7 @@ describe("live text", () => {
   });
 });
 
-describe("flush first", () => {
+describe.skipIf(RUST_ONLY)("flush first (Rust only)", () => {
   it("files-all of the owner saves the dirty document and returns its text", async () => {
     const p = createProject(server, db, owner, { "main.typ": "base" });
     await dirty(server, p, "main.typ", "LIVE ");
@@ -198,7 +205,7 @@ describe("flush first", () => {
   });
 });
 
-describe("deleting drops the in-memory documents", () => {
+describe.skipIf(RUST_ONLY)("deleting drops the in-memory documents (Rust only; fix/delete-drops-doc 70f304b)", () => {
   // 70f304b's timings: a save fires 300 ms after an edit and GC after 600 ms, so a drop that does
   // not happen shows up as the file coming back within the 1,500 ms each "absent" check waits.
   let srv: TestServer;
@@ -320,7 +327,7 @@ describe("deleting drops the in-memory documents", () => {
   });
 });
 
-describe("the tombstone file stays bounded under repeated moves (D-225)", () => {
+describe.skipIf(RUST_ONLY)("the tombstone file stays bounded under repeated moves (Rust only; D-225)", () => {
   const COMPACT_BYTES = 8 * 1024 * 1024;
   const MOVES = 100_000;
   const BUDGET_MS = 60_000;
@@ -364,7 +371,7 @@ describe("the tombstone file stays bounded under repeated moves (D-225)", () => 
   }, 240_000);
 });
 
-describe("guest cleanup drops the documents", () => {
+describe.skipIf(RUST_ONLY)("guest cleanup drops the documents (Rust only)", () => {
   it("a deleted idle guest's project directory is not written back", async () => {
     const srv = await startServer({
       env: {

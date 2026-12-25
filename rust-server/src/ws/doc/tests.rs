@@ -564,7 +564,7 @@ async fn a_flush_under_the_callers_guard_writes_without_waiting() {
     shutdown(&tx).await;
 }
 
-// ── What a parity test cannot see ─────────────
+// ── UNIT_ONLY rows (tests/parity/UNIT_ONLY.md, WS-08c) ─────────────
 
 /// Every WARN and ERROR event of the process, one formatted record each, so tests can check the
 /// log lines of actor threads and runtime workers alike (a thread-local subscriber sees neither).
@@ -671,7 +671,7 @@ fn filler() -> Vec<u8> {
     vec![b'x'; crate::guests::GUEST_MAX_PROJECT_BYTES as usize]
 }
 
-/// A failing step after the write is logged on
+/// UNIT_ONLY ws-review:563 (Node's throw in a save): a failing step after the write is logged on
 /// one line naming the path and project, nothing hangs, and the next edit is saved.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn panic_in_save_is_logged_once_and_next_edit_saves() {
@@ -698,7 +698,7 @@ async fn panic_in_save_is_logged_once_and_next_edit_saves() {
     shutdown(&tx).await;
 }
 
-/// A failed owner lookup at open counts as a guest owner; the
+/// UNIT_ONLY ws-guest-limit:403: a failed owner lookup at open counts as a guest owner; the
 /// client is synced, and an oversized save re-checks the owner, finds a real user and writes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn owner_lookup_failure_at_open_assumes_guest() {
@@ -720,7 +720,7 @@ async fn owner_lookup_failure_at_open_assumes_guest() {
     shutdown(&tx).await;
 }
 
-/// A failed owner re-check at an oversized save skips that save
+/// UNIT_ONLY ws-guest-limit:426: a failed owner re-check at an oversized save skips that save
 /// without closing (still dirty); the next save writes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn owner_lookup_failure_at_save_skips_and_stays_dirty() {
@@ -751,7 +751,7 @@ async fn owner_lookup_failure_at_save_skips_and_stays_dirty() {
     shutdown(&tx).await;
 }
 
-/// A newline in a path cannot forge a second log line: a path through
+/// UNIT_ONLY ws-guest-limit "a newline in a path cannot forge a second log line": a path through
 /// a file is refused 1008 "File cannot be opened" (O1), and its one log line quotes the path.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn open_error_log_line_escapes_newlines() {
@@ -778,7 +778,7 @@ async fn open_error_log_line_escapes_newlines() {
     assert!(!lines[0].trim_end().contains('\n'), "{}", lines[0]);
 }
 
-/// One warn naming the project for an over-cap save (1009);
+/// UNIT_ONLY ws-guest-limit's log lines: one warn naming the project for an over-cap save (1009);
 /// one error line with the quoted path and the error code, never the text, for a failed write (1011).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn refusal_and_failure_log_lines() {

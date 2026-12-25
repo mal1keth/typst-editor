@@ -1,7 +1,8 @@
 // Outside writes reach the live document (D-300, D-301). A PUT, a file creation and a GitHub pull
 // (manual or auto) flush the open documents of the path under the project guard, write the disk, then
 // reload those documents from it: every open tab receives an incremental update to the written text, and
-// no document writes its pre-write text back.
+// no document writes its pre-write text back. Rust-only (D-303): Node writes the disk only, and an open
+// document keeps (and later saves) its old text.
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -11,9 +12,11 @@ import { createProject, createUser, openDb, projectDir, type Db } from "../../sr
 import { startGithubMock, type GithubMock } from "../../src/github-mock.js";
 import { request } from "../../src/http.js";
 import { startServer, stopAll, type TestServer } from "../../src/server.js";
+import { TARGET } from "../../src/target.js";
 import { connect, docText, serverText, syncDoc, until, updateFrame, type WsConn } from "../../src/ws.js";
 import { FakeGithub, gitBlobSha } from "../github/fake-github.js";
 
+const RUST_ONLY = TARGET === "node";
 const FILE_DELETED = { code: 1008, reason: "This file was deleted" };
 const TOKEN = "gho_outside_writes";
 
@@ -26,6 +29,7 @@ let cookie: string;
 const conns: WsConn[] = [];
 
 beforeAll(async () => {
+  if (RUST_ONLY) return;
   mock = await startGithubMock();
   fake = new FakeGithub(mock);
   // A long save debounce and GC: a document stays dirty until something flushes or drops it.
@@ -93,7 +97,7 @@ function historyDiffs(projectId: string, source: string): string[] {
   ).map((r) => r.d);
 }
 
-describe("PUT reaches the open document (D-300/D-301)", () => {
+describe.skipIf(RUST_ONLY)("PUT reaches the open document (Rust only, D-300/D-301)", () => {
   it("a clean synced document takes the PUT text, on disk and after a download", async () => {
     const p = createProject(server, db, owner, { "main.typ": "base" });
     const tab = await open(p);
@@ -141,7 +145,7 @@ describe("PUT reaches the open document (D-300/D-301)", () => {
   });
 });
 
-describe("creating a file reaches a tab open on the missing path (D-301)", () => {
+describe.skipIf(RUST_ONLY)("creating a file reaches a tab open on the missing path (Rust only, D-301)", () => {
   it("the tab's document ends with the created content", async () => {
     const p = createProject(server, db, owner, { "main.typ": "base" });
     const tab = await open(p, "new.typ");
@@ -156,7 +160,7 @@ describe("creating a file reaches a tab open on the missing path (D-301)", () =>
   });
 });
 
-describe("GitHub pulls reach the open documents (D-301)", () => {
+describe.skipIf(RUST_ONLY)("GitHub pulls reach the open documents (Rust only, D-301)", () => {
   it("a pull over a dirty document: the tab and the disk hold the remote text", async () => {
     fake.addRepo("octo/ow-pull");
     fake.commit("octo/ow-pull", "main", { "main.typ": "= Remote\n" });
@@ -200,7 +204,7 @@ describe("GitHub pulls reach the open documents (D-301)", () => {
   });
 });
 
-describe("a failed pull leaves the open documents as they were (D-319)", () => {
+describe.skipIf(RUST_ONLY)("a failed pull leaves the open documents as they were (Rust only, D-319)", () => {
   /** Fails every request for the blob of `content` until cleared. */
   const failBlob = (content: string) =>
     fake.failOn("GET", new RegExp(`/git/blobs/${gitBlobSha(content)}$`), 500, "blob unavailable");
