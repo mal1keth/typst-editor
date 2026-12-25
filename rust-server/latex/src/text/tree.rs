@@ -319,7 +319,7 @@ pub fn count_captions(b: &[Blk]) -> usize {
     b.iter()
         .map(|b| match b {
             Blk::Caption { .. } => 1,
-            Blk::Mini { body, .. } | Blk::Aligned(_, body) => count_captions(body),
+            Blk::Mini { body, .. } | Blk::Aligned(_, body) | Blk::Boxed { body, .. } | Blk::Quote(body) => count_captions(body),
             _ => 0,
         })
         .sum()
@@ -333,7 +333,7 @@ pub fn take_caption_target(b: &mut Vec<Blk>) -> Option<(Vec<Inl>, usize)> {
                     return Some((text, target));
                 }
             }
-            Blk::Mini { body, .. } | Blk::Aligned(_, body) => {
+            Blk::Mini { body, .. } | Blk::Aligned(_, body) | Blk::Boxed { body, .. } | Blk::Quote(body) => {
                 if let Some(c) = take_caption_target(body) {
                     if body.is_empty() {
                         b.remove(i);

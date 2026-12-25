@@ -41,6 +41,8 @@ fn own_floats(body: Vec<Blk>, targets: &[Target]) -> Vec<Blk> {
                 out.push(match b {
                     Blk::Mini { body, width } => Blk::Mini { body: own_floats(body, targets), width },
                     Blk::Aligned(how, body) => Blk::Aligned(how, own_floats(body, targets)),
+                    Blk::Boxed { title, body } => Blk::Boxed { title, body: own_floats(body, targets) },
+                    Blk::Quote(body) => Blk::Quote(own_floats(body, targets)),
                     b => b,
                 });
             }
@@ -71,7 +73,7 @@ pub(super) fn loose_captions(blocks: Vec<Blk>, targets: &[Target]) -> Vec<Blk> {
                 part.push(b);
                 out.extend(own_floats(part, targets));
             }
-            Blk::Aligned(how, body) if count_captions(&body) > 0 => out.push(Blk::Aligned(how, own_floats(body, targets))),
+            b if count_captions(std::slice::from_ref(&b)) > 0 => out.extend(own_floats(vec![b], targets)),
             b => out.push(b),
         }
     }

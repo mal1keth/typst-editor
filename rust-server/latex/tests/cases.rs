@@ -410,6 +410,21 @@ fn two_captions_in_a_figure() {
     assert!(t.ends_with("@x[], @y[]"), "{t}");
 }
 
+/// In a box, `\captionof` is the caption of the figure around it, or else of a figure of its own.
+#[test]
+fn captions_in_boxes() {
+    let boxed =
+        |l: &str| format!("\\begin{{mdframed}}Box\\captionof{{figure}}{{{l}}}\\label{{{l}}} \\label{{{l}2}}\\end{{mdframed}}");
+    let refs = "\\ref{x}, \\ref{x2}";
+    let one = text(&run(&format!("\\begin{{figure}}{}\\end{{figure}} {refs}", boxed("x")), &[]));
+    assert!(one.contains("  ],\n  caption: [x],\n) <x>") && one.ends_with("@x[], @x[]"), "{one}");
+    let two = text(&run(&format!("\\begin{{figure}}{}{}\\end{{figure}} {refs}, \\ref{{y}}", boxed("x"), boxed("y")), &[]));
+    let alone = text(&run(&format!("{}{}\n\n{refs}, \\ref{{y}}", boxed("x"), boxed("y")), &[]));
+    for t in [two, alone] {
+        assert!(t.contains("caption: [x],\n") && t.contains("caption: [y],\n") && t.ends_with("@x[], @x[], @y[]"), "{t}");
+    }
+}
+
 const BIB: &str = "@string{jj = \"J.~Tests\"}
 @article{Doe:20, author = {Doe, Jane and M{\\\"u}ller, K.}, title = {The {$L^2$} case}, year = 2020, journal = jj}
 @comment{x}
