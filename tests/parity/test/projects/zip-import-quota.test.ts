@@ -32,11 +32,7 @@ describe("zip import checks the quota, the project count and the path limit", ()
     dbB = openDb(b);
   }, 90_000);
 
-  afterAll(async () => {
-    dbA?.close();
-    dbB?.close();
-    await stopAll();
-  });
+  afterAll(stopAll);
 
   const importZip = (s: TestServer, cookie: string, entries: ZipEntry[]) =>
     request(s, "POST", "/api/projects/import-zip", {

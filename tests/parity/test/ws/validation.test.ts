@@ -2,20 +2,14 @@
 // (cost: D-051), and the small limits come from the YJS_TEST_LIMITS hook (C8).
 // The server's document is installed over a socket by a "seeder" tab (the file starts empty), since the shapes of
 // crdt-bench/shapes.ts name the server's own client as 1,000,000.
-import { afterAll, describe, expect, it } from "vitest";
+import { describe, expect, it } from "vitest";
 import * as Y from "yjs";
 import { authCookie } from "../../src/auth.js";
-import { addCollaborator, createProject, createUser, openDb, type Db } from "../../src/db.js";
-import { startServer, stopAll, type TestServer } from "../../src/server.js";
-import { connect, docText, syncDoc, until, updateFrame, type ServerMsg, type WsConn } from "../../src/ws.js";
-import {
-  chainInGap,
-  deleteSplits,
-  inFrameDeleteSplits,
-  strItem,
-  v1,
-  type Built,
-} from "../../crdt-bench/shapes.js";
+import { addCollaborator, createProject, createUser } from "../../src/db.js";
+import { connect, docText, savedUpTo, type ServerMsg, syncDoc, until, updateFrame, type WsConn } from "../../src/ws.js";
+import { chainInGap, deleteSplits, inFrameDeleteSplits, strItem, v1, type Built } from "../../crdt-bench/shapes.js";
+import { sleep } from "../../src/util.js";
+import { limitedWorld, type World } from "../../src/world.js";
 
 const FILE = "main.typ";
 const RESET = "Document reset; reconnect";
@@ -43,36 +37,12 @@ const BIG = [
   "max_message_bytes=134217728",
 ];
 
-interface World {
-  server: TestServer;
-  db: Db;
-  ownerId: string;
-  cookie: string;
-}
-
-const conns: WsConn[] = [];
-const dbs: Db[] = [];
-const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
-
-async function boot(limits: string[], env: Record<string, string> = {}): Promise<World> {
-  const server = await startServer({
- realBudgets: true, // D-224: this file tests budgets.
-    env: { YJS_SAVE_DEBOUNCE_MS: "200", YJS_GC_MS: "60000", YJS_TEST_LIMITS: limits.join(","), ...env },
-  });
-  const db = openDb(server);
-  dbs.push(db);
-  const ownerId = createUser(db, "Owner");
-  return { server, db, ownerId, cookie: await authCookie(ownerId) };
-}
-
 function project(w: World, files: Record<string, string> = { [FILE]: "" }): string {
   return createProject(w.server, w.db, w.ownerId, files);
 }
 
 function open(w: World, projectId: string, session: string, cookie = w.cookie): WsConn {
-  const c = connect(w.server, projectId, FILE, { cookie, session });
-  conns.push(c);
-  return c;
+  return connect(w.server, projectId, FILE, { cookie, session });
 }
 
 /** Opens a socket and waits for its sync. */
@@ -81,16 +51,9 @@ async function opened(w: World, projectId: string, session: string): Promise<{ c
   return { c, sync: await c.next("sync", { ms: 20_000 }) };
 }
 
-const savedUpTo = (c: WsConn, seq: number) => c.messages.some((m) => m.type === "saved" && (m.seq ?? 0) >= seq);
 const send = (c: WsConn, u: Uint8Array, seq: number, base?: Uint8Array) =>
   c.sendRaw(updateFrame(u, { seq, base }));
 const isOpen = (c: WsConn) => c.ws.readyState === 1;
-
-afterAll(async () => {
-  for (const c of conns) c.terminate();
-  for (const d of dbs) d.close();
-  await stopAll();
-});
 
 /** The text a fresh socket is synced to. */
 async function textNow(w: World, projectId: string, cookie = w.cookie): Promise<{ text: string; lineage: string | undefined }> {
@@ -125,7 +88,7 @@ async function refusedValid(w: World, frame: Uint8Array, reason: string): Promis
 }
 
 describe("validation: 1008 with the reason (plan §3.1)", () => {
-  const worldP = boot(BIG);
+  const worldP = limitedWorld(BIG);
 
   it("a frame that cannot be read: garbage, a truncated frame, a zero-length delete range, empty content; limits are STRUCTURAL_LIMIT (D-205.2)", async () => {
     const w = await worldP;
@@ -184,7 +147,7 @@ describe("validation: 1008 with the reason (plan §3.1)", () => {
 });
 
 describe("ownership: client ids belong to the session that claimed them (D-050)", () => {
-  const worldP = boot(BIG);
+  const worldP = limitedWorld(BIG);
 
   it("another session's frame under a claimed client, or under the server's own client, is refused 1008", async () => {
     const w = await worldP;
@@ -256,7 +219,7 @@ describe("ownership: client ids belong to the session that claimed them (D-050)"
 
 describe("C-D033: a reconnect diff on a document with more than 100k deleted ranges", () => {
   it("is accepted: the document's own deletes are reduced away before the count", async () => {
-    const w = await boot([...BIG, "max_new_ranges=100000"]);
+    const w = await limitedWorld([...BIG, "max_new_ranges=100000"]);
     const N = 240_000;
     const projectId = project(w, { [FILE]: "ab".repeat(N / 2) });
     const { c: a, sync } = await opened(w, projectId, "tab-a-0123456789");
@@ -291,7 +254,7 @@ describe("cost refusals over a socket: D-051's reset, at most once per 10 s per 
     v1([{ client, clock: 0, n, write: (b) => { for (let i = 0; i < n; i++) strItem(b, i === 0 ? null : [client, i - 1], null, "a"); } }]);
 
   it("the first costly frame resets the document for every socket; the next within the window closes only its sender; past it, a reset again", async () => {
-    const w = await boot([...BIG, "max_new_structs=50", "reset_window=3000"]);
+    const w = await limitedWorld([...BIG, "max_new_structs=50", "reset_window=3000"]);
     const projectId = project(w, { [FILE]: "Hello world" });
     const pair = async (n: number) => {
       const watcher = await opened(w, projectId, `tab-w${n}-0123456789`);
@@ -336,7 +299,7 @@ describe("cost refusals over a socket: D-051's reset, at most once per 10 s per 
   }, 60_000);
 
   it("D-074: one account's second costly frame past the reset window closes only its sender, and its next connect is told to slow down", async () => {
-    const w = await boot([...BIG, "max_new_structs=50", "reset_window=300"]);
+    const w = await limitedWorld([...BIG, "max_new_structs=50", "reset_window=300"]);
     const projectId = project(w, { [FILE]: "Hello world" });
     const other = createUser(w.db, "Other");
     addCollaborator(w.db, projectId, other, "write");
@@ -365,7 +328,7 @@ describe("cost refusals over a socket: D-051's reset, at most once per 10 s per 
   }, 60_000);
 
   it("a refused restore is refused and resets the document the same way", async () => {
-    const w = await boot([...BIG, "max_new_ranges=20"]);
+    const w = await limitedWorld([...BIG, "max_new_ranges=20"]);
     const projectId = project(w, { [FILE]: "Hello world" });
     const watcher = await opened(w, projectId, "tab-w-0123456789");
     const attacker = await opened(w, projectId, "tab-a-0123456789");
@@ -378,7 +341,7 @@ describe("cost refusals over a socket: D-051's reset, at most once per 10 s per 
   }, 60_000);
 
   it("after a refused frame, the frames queued behind it are dropped unprocessed", async () => {
-    const w = await boot([...BIG, "max_new_structs=50"]);
+    const w = await limitedWorld([...BIG, "max_new_structs=50"]);
     const projectId = project(w, { [FILE]: "Hello world" });
     const { c, sync } = await opened(w, projectId, "tab-a-0123456789");
     const serverClient = [...syncDoc(sync).store.clients.keys()][0];
@@ -416,7 +379,7 @@ describe("cost refusals over a socket: D-051's reset, at most once per 10 s per 
   // D-082.2 (supersedes D-064's list-term row): on the chunked block list inFrameDeleteSplits(50k) is linear and
   // under every limit, so it is applied within the deadline (BIG raises it: the parity server is a debug build).
   it("inFrameDeleteSplits(50k) is under every limit: applied, saved and relayed", async () => {
-    const w = await boot(BIG);
+    const w = await limitedWorld(BIG);
     const b = inFrameDeleteSplits(50_000);
     const { projectId, seeder } = await seeded(w, b);
     const relayed = seeder.count("update");
@@ -437,12 +400,12 @@ describe("cost refusals over a socket: D-051's reset, at most once per 10 s per 
 
   // D-082.2: the list-term refusal moves to inFrameDeleteSplits(150k) (estimate 5.6e9 > max_bytes_moved 4.9e9).
   it("inFrameDeleteSplits(150k) is refused by bytes moved (the list term), with nothing relayed", async () => {
-    const w = await boot(BIG);
+    const w = await limitedWorld(BIG);
     await refusedByEstimate(w, inFrameDeleteSplits(150_000), "in-frame delete splits N=150k");
   }, 120_000);
 
   it("chain-in-gap (5k) is refused by its integration steps", async () => {
-    const w = await boot(BIG);
+    const w = await limitedWorld(BIG);
     await refusedByEstimate(w, chainInGap(5_000), "chain-in-gap N=5k");
   }, 120_000);
 });
@@ -450,7 +413,7 @@ describe("cost refusals over a socket: D-051's reset, at most once per 10 s per 
 describe("D-066: deleteSplits is refused by count above the cap and accepted under it", () => {
   it("deleteSplits(500k) is refused by range count before any apply, with nothing relayed", async () => {
     // Default limits (max_new_ranges 250k), but room for the 4 MB frames.
-    const w = await boot(["max_message_bytes=134217728"]);
+    const w = await limitedWorld(["max_message_bytes=134217728"]);
     const b = deleteSplits(500_000);
     const { projectId, seeder, lineage } = await seeded(w, { base: b.base, prelude: [], updates: [] });
     const relayed = seeder.count("update");
@@ -472,7 +435,7 @@ describe("D-066: deleteSplits is refused by count above the cap and accepted und
 
   it("deleteSplits(100k) is under the count cap: applied, saved, every other char removed", async () => {
     // The parity server is a debug build, so the apply deadline is raised.
-    const w = await boot(["max_message_bytes=134217728", "apply_deadline=10000"]);
+    const w = await limitedWorld(["max_message_bytes=134217728", "apply_deadline=10000"]);
     const b = deleteSplits(100_000);
     const { projectId, seeder } = await seeded(w, { base: b.base, prelude: [], updates: [] });
     const attacker = await opened(w, projectId, "tab-a-0123456789");

@@ -13,10 +13,7 @@ describe("share link mint limit", () => {
     server = await startServer();
     db = openDb(server);
   });
-  afterAll(async () => {
-    db.close();
-    await stopAll();
-  });
+  afterAll(stopAll);
 
   it("allows 60 mints from one account and refuses the 61st with 429", async () => {
     const owner = createUser(db, "Minter");

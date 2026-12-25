@@ -1,42 +1,26 @@
 // Access control: D-402 to D-405, D-407 and D-408.
 import { randomUUID } from "node:crypto";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { beforeAll, describe, expect, it } from "vitest";
 import { authCookie, tokenFor } from "../../src/auth.js";
-import {
-  addCollaborator,
-  createProject,
-  createShareLink,
-  createUser,
-  openDb,
-  type Db,
-} from "../../src/db.js";
+import { addCollaborator, createProject, createShareLink, createUser, openDb, type Db } from "../../src/db.js";
 import { cookies, request } from "../../src/http.js";
-import { startServer, stopAll, type TestServer } from "../../src/server.js";
+import { startServer, type TestServer } from "../../src/server.js";
 import { connect, type CloseInfo, type WsConn } from "../../src/ws.js";
+import { sleep } from "../../src/util.js";
 
 let server: TestServer;
 let db: Db;
-const conns: WsConn[] = [];
 
 beforeAll(async () => {
   server = await startServer({ env: { ACCESS_SWEEP_MS: "200" } });
   db = openDb(server);
 });
 
-afterAll(async () => {
-  for (const c of conns) c.terminate();
-  db.close();
-  await stopAll();
-});
-
 let ipSeq = 0;
 const ip = () => `10.77.${Math.floor(ipSeq / 250) % 250}.${(ipSeq++ % 250) + 1}`;
-const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
 function open(projectId: string, opts: { cookie?: string; shareToken?: string } = {}): WsConn {
-  const c = connect(server, projectId, "main.typ", opts);
-  conns.push(c);
-  return c;
+  return connect(server, projectId, "main.typ", opts);
 }
 
 /** The close of `c` within `ms`, or null. */

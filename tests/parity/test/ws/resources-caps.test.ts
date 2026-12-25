@@ -2,12 +2,12 @@
 // (X-Real-IP), 64 per account (shared link identities exempt) and 1,000 per project, each refused with 1013
 // and its reason; every socket is charged 48 KiB in the ledger (D-102). The project cap is unit-tested only.
 
-import { execFileSync } from "node:child_process";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import WebSocket from "ws";
 import { authCookie } from "../../src/auth.js";
 import { createProject, createShareLink, createUser, openDb, type Db } from "../../src/db.js";
 import { startServer, stopAll, type TestServer } from "../../src/server.js";
+import { rssBytes } from "../../src/util.js";
 
 const FILE = "main.typ";
 const MIB = 1024 * 1024;
@@ -61,8 +61,6 @@ describe("D-104: socket caps", () => {
 
   afterAll(async () => {
     for (const s of sockets) s.terminate();
-    db?.close();
-    await server?.stop();
     await stopAll();
   });
 
@@ -94,12 +92,6 @@ describe("D-104: socket caps", () => {
   }, 120_000);
 });
 
-/** The server's resident set in bytes (`ps`; the listener's pid from `lsof`). */
-function rssBytes(server: TestServer): number {
-  const pid = execFileSync("lsof", ["-t", "-sTCP:LISTEN", `-iTCP:${server.port}`]).toString().trim().split("\n")[0];
-  return Number(execFileSync("ps", ["-o", "rss=", "-p", pid]).toString().trim()) * 1024;
-}
-
 // FINAL RUN ONLY (D-110.5, D-112): a release-build HEAVY_EXCLUSIVE row, run once on the final tip, never by
 // a leaf: `HEAVY_EXCLUSIVE=1 bash .swarm/heavy.sh` with
 // RUST_SERVER_BIN=rust-server/target/release/typst-editor-server PARITY_FINAL_RUN=1.
@@ -119,8 +111,6 @@ describe.skipIf(process.env.PARITY_FINAL_RUN !== "1")(
 
     afterAll(async () => {
       for (const s of sockets) s.terminate();
-      db?.close();
-      await server?.stop();
       await stopAll();
     });
 

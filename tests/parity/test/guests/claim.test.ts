@@ -1,31 +1,21 @@
 import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { beforeAll, describe, expect, it } from "vitest";
 import { authCookie, tokenFor } from "../../src/auth.js";
 import { createGuest, createProject, createUser, openDb, projectDir, type Db } from "../../src/db.js";
 import { startGithubMock, type GithubMock } from "../../src/github-mock.js";
 import { cookies, request, type Res } from "../../src/http.js";
-import { startServer, stopAll, type TestServer } from "../../src/server.js";
+import { startServer, type TestServer } from "../../src/server.js";
+import { newIp } from "../../src/util.js";
 
 const PASSWORD = "correct horse battery staple 1";
 const HASH_2B_04 = "$2b$04$6d3Y2SBEnyNO35EyTqv86exRpdPdfksHIk1CBfHoNjVNW/uPrIG0m";
 
 let server: TestServer;
-let db: Db | undefined;
+let db!: Db;
 let mock: GithubMock | undefined;
-let ipSeq = 0;
 let nextGithubId = 5000;
 let ghUser = { id: 0, login: "" };
-
-function newIp(): string {
-  ipSeq += 1;
-  return `198.18.${ipSeq >> 8}.${ipSeq & 255}`;
-}
-
-function theDb(): Db {
-  if (!db) throw new Error("db not opened");
-  return db;
-}
 
 function freshGhUser(): void {
   ghUser = { id: nextGithubId, login: `gh-${nextGithubId}` };
@@ -34,7 +24,7 @@ function freshGhUser(): void {
 
 function emailUser(prefix: string): { id: string; email: string } {
   const email = `${prefix}-${randomUUID().slice(0, 8)}@example.com`;
-  const id = createUser(theDb(), "Email user", {
+  const id = createUser(db, "Email user", {
     authProvider: "email",
     email,
     passwordHash: HASH_2B_04,
@@ -52,28 +42,28 @@ function login(email: string, cookie?: string): Promise<Res> {
 
 function addHistory(projectId: string, userId: string): string {
   const id = randomUUID();
-  theDb()
+  db
     .prepare("INSERT INTO edit_history (id, project_id, user_id, group_id) VALUES (?, ?, ?, ?)")
     .run(id, projectId, userId, randomUUID());
   return id;
 }
 
 function historyUser(id: string): string | undefined {
-  const r = theDb().prepare("SELECT user_id FROM edit_history WHERE id = ?").get(id) as
+  const r = db.prepare("SELECT user_id FROM edit_history WHERE id = ?").get(id) as
     | { user_id: string }
     | undefined;
   return r?.user_id;
 }
 
 function owned(userId: string): string[] {
-  const rows = theDb()
+  const rows = db
     .prepare("SELECT id FROM projects WHERE owner_id = ? ORDER BY id")
     .all(userId) as { id: string }[];
   return rows.map((r) => r.id);
 }
 
 function exists(userId: string): boolean {
-  return theDb().prepare("SELECT 1 FROM users WHERE id = ?").get(userId) !== undefined;
+  return db.prepare("SELECT 1 FROM users WHERE id = ?").get(userId) !== undefined;
 }
 
 interface Work {
@@ -83,9 +73,9 @@ interface Work {
 }
 
 function guestWithWork(): Work {
-  const guest = createGuest(theDb());
-  const p1 = createProject(server, theDb(), guest, { "main.typ": "= Hello" });
-  const p2 = createProject(server, theDb(), guest, { "main.typ": "= Hello" });
+  const guest = createGuest(db);
+  const p1 = createProject(server, db, guest, { "main.typ": "= Hello" });
+  const p2 = createProject(server, db, guest, { "main.typ": "= Hello" });
   const history = addHistory(p1, guest);
   return { guest, projects: [p1, p2].sort(), history };
 }
@@ -129,12 +119,6 @@ beforeAll(async () => {
   db = openDb(server);
 });
 
-afterAll(async () => {
-  db?.close();
-  await mock?.close();
-  await stopAll();
-});
-
 describe("claiming a guest's documents on sign-in", () => {
   it("login with a guest cookie moves the guest's projects, history and deletes the guest; sets claimed=<n>", async () => {
     const work = guestWithWork();
@@ -170,7 +154,7 @@ describe("claiming a guest's documents on sign-in", () => {
       cookie: `oauth_state=st; ${await authCookie(work.guest)}`,
     });
     expect(res.status).toBe(302);
-    const row = theDb()
+    const row = db
       .prepare("SELECT id, auth_provider FROM users WHERE auth_provider_id = ?")
       .get(String(ghUser.id)) as { id: string; auth_provider: string };
     expect(row.auth_provider).toBe("github");
@@ -178,7 +162,7 @@ describe("claiming a guest's documents on sign-in", () => {
   });
 
   it("GitHub connect callback with a guest cookie moves the guest's work to the connecting user", async () => {
-    const userId = createUser(theDb(), "Connector", { authProvider: "local" });
+    const userId = createUser(db, "Connector", { authProvider: "local" });
     const work = guestWithWork();
     freshGhUser();
     const connect = await tokenFor(userId, {
@@ -194,9 +178,9 @@ describe("claiming a guest's documents on sign-in", () => {
   });
 
   it("a real user's cookie is never claimed when another account logs in", async () => {
-    const a = createUser(theDb(), "A", { authProvider: "local" });
-    const a1 = createProject(server, theDb(), a, { "main.typ": "= A" });
-    const a2 = createProject(server, theDb(), a, { "main.typ": "= A" });
+    const a = createUser(db, "A", { authProvider: "local" });
+    const a1 = createProject(server, db, a, { "main.typ": "= A" });
+    const a2 = createProject(server, db, a, { "main.typ": "= A" });
     const ah = addHistory(a1, a);
     const b = emailUser("b");
     const res = await login(b.email, await authCookie(a));
@@ -209,14 +193,14 @@ describe("claiming a guest's documents on sign-in", () => {
   });
 
   it("a guest at the 20-project limit is claimed into a user who already has projects", async () => {
-    const guest = createGuest(theDb());
+    const guest = createGuest(db);
     const guestProjects: string[] = [];
     for (let i = 0; i < 20; i++) {
-      guestProjects.push(createProject(server, theDb(), guest, { "main.typ": "= G" }));
+      guestProjects.push(createProject(server, db, guest, { "main.typ": "= G" }));
     }
     const u = emailUser("full");
-    const own1 = createProject(server, theDb(), u.id, { "main.typ": "= U" });
-    const own2 = createProject(server, theDb(), u.id, { "main.typ": "= U" });
+    const own1 = createProject(server, db, u.id, { "main.typ": "= U" });
+    const own2 = createProject(server, db, u.id, { "main.typ": "= U" });
     const res = await login(u.email, await authCookie(guest));
     expect(res.status).toBe(200);
     expect(owned(u.id)).toEqual([...guestProjects, own1, own2].sort());
@@ -241,7 +225,7 @@ describe("claiming a guest's documents on sign-in", () => {
   });
 
   it("a guest without projects is deleted on sign-in without a claimed cookie", async () => {
-    const g = createGuest(theDb());
+    const g = createGuest(db);
     const u = emailUser("empty");
     const res = await login(u.email, await authCookie(g));
     expect(res.status).toBe(200);
@@ -252,7 +236,7 @@ describe("claiming a guest's documents on sign-in", () => {
   it("sign-in still succeeds and nothing moves when claiming fails", async () => {
     const work = guestWithWork();
     const u = emailUser("fail");
-    theDb().exec(
+    db.exec(
       "CREATE TRIGGER parity_fail_claim BEFORE UPDATE OF owner_id ON projects BEGIN SELECT RAISE(ABORT, 'boom'); END",
     );
     try {
@@ -261,7 +245,7 @@ describe("claiming a guest's documents on sign-in", () => {
       expect(cookies(res).get("token")?.value).toBeTruthy();
       expect(cookies(res).get("claimed")).toBeUndefined();
     } finally {
-      theDb().exec("DROP TRIGGER IF EXISTS parity_fail_claim");
+      db.exec("DROP TRIGGER IF EXISTS parity_fail_claim");
     }
     expect(owned(work.guest)).toEqual(work.projects);
     expect(owned(u.id)).toEqual([]);
@@ -288,7 +272,7 @@ describe("logout", () => {
   ];
   for (const headers of cross) {
     it(`refuses a cross-site logout (${JSON.stringify(headers)}) and leaves the cookies alone`, async () => {
-      const g = createGuest(theDb());
+      const g = createGuest(db);
       const res = await request(server, "POST", "/api/auth/logout", {
         headers,
         cookie: `${await authCookie(g)}; claimed=2`,
@@ -306,7 +290,7 @@ describe("logout", () => {
   ];
   for (const headers of same) {
     it(`a same-origin logout (${JSON.stringify(headers)}) clears the session`, async () => {
-      const g = createGuest(theDb());
+      const g = createGuest(db);
       const res = await request(server, "POST", "/api/auth/logout", {
         headers,
         cookie: `${await authCookie(g)}; claimed=2`,

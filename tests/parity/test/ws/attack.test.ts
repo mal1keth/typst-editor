@@ -26,16 +26,15 @@
 // Seeding (plan §8): the file starts empty, and a seeder tab (its own account, so the attacker's budget is untouched)
 // installs the shape's base and prelude over the socket, waiting for each to be saved.
 import { execFileSync, fork, type ChildProcess } from "node:child_process";
-import { appendFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { beforeAll, describe, expect, it } from "vitest";
 import * as Y from "yjs";
 import { authCookie } from "../../src/auth.js";
 import { addCollaborator, createProject, createShareLink, createUser, openDb, type Db } from "../../src/db.js";
-import { startServer, stopAll, type TestServer } from "../../src/server.js";
-import { connectV3, savedUpTo3, updateV3, type V3Conn } from "../../src/ws3.js";
+import { startServer, type TestServer } from "../../src/server.js";
+import { connectV3, savedUpTo3, updateV3 } from "../../src/ws3.js";
 import type { TypistMessage } from "../../src/typist.js";
-import { connect, docText, syncDoc, until, updateFrame, type CloseInfo, type ServerMsg, type WsConn } from "../../src/ws.js";
+import { type CloseInfo, connect, docText, grouped, restoreOf, savedUpTo, type ServerMsg, syncDoc, until, updateFrame, type WsConn, insertAndSend } from "../../src/ws.js";
 import {
   accumulated,
   bisectingOriginSplits,
@@ -64,6 +63,7 @@ import {
   wideDelete,
   type Built,
 } from "../../crdt-bench/shapes.js";
+import { sleep, report } from "../../src/util.js";
 
 /** The release build (I12a): PARITY_RUST_PROFILE=release, or a RUST_SERVER_BIN under target/release. */
 const RELEASE = process.env.PARITY_RUST_PROFILE === "release" || /\/release\//.test(process.env.RUST_SERVER_BIN ?? "");
@@ -122,12 +122,7 @@ const OTHER_DOC_P50_MS = 250;
 
 type Outcome = "malformed" | "too big" | "refused" | "killed" | "applied";
 
-const conns: WsConn[] = [];
-const v3conns: V3Conn[] = [];
-const dbs: Db[] = [];
-const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 const isOpen = (c: WsConn) => c.ws.readyState === 1;
-const savedUpTo = (c: WsConn, seq: number) => c.messages.some((m) => m.type === "saved" && (m.seq ?? 0) >= seq);
 let sid = 0;
 const session = (tag: string) => `tab-${tag}-${(++sid).toString().padStart(6, "0")}`;
 
@@ -139,14 +134,11 @@ interface World {
 async function boot(env: Record<string, string> = {}): Promise<World> {
   const server = await startServer({ realBudgets: true /* D-224: this file tests budgets. */, env: { YJS_SAVE_DEBOUNCE_MS: "200", YJS_GC_MS: "600000", ...env } });
   const db = openDb(server);
-  dbs.push(db);
   return { server, db };
 }
 
 function open(w: World, projectId: string, cookie: string, tag: string, file = FILE): WsConn {
-  const c = connect(w.server, projectId, file, { cookie, session: session(tag) });
-  conns.push(c);
-  return c;
+  return connect(w.server, projectId, file, { cookie, session: session(tag) });
 }
 
 /** A fresh socket's text and lineage. */
@@ -162,23 +154,7 @@ async function peek(w: World, projectId: string, cookie: string, file = FILE) {
 
 /** Sends `text` typed at `at` on `doc` as one incremental frame. */
 function typeInto(c: WsConn, doc: Y.Doc, at: number, text: string, seq: number): void {
-  const before = Y.encodeStateVector(doc);
-  doc.getText("content").insert(at, text);
-  c.sendRaw(updateFrame(Y.encodeStateAsUpdate(doc, before), { seq }));
-}
-
-/** Prints a measurement, and appends it to $PARITY_WS_REPORT when that is set (vitest hides a passing test's logs). */
-function report(line: string): void {
-  console.log(line);
-  const file = process.env.PARITY_WS_REPORT;
-  if (file) appendFileSync(file, `${line}\n`);
-}
-
-/** `updates` merged `per` at a time: each merged frame is causally complete given the ones before it. */
-function grouped(updates: Uint8Array[], per: number): Uint8Array[] {
-  const out: Uint8Array[] = [];
-  for (let i = 0; i < updates.length; i += per) out.push(Y.mergeUpdates(updates.slice(i, i + per)));
-  return out;
+  insertAndSend(c, doc, at, text, { seq });
 }
 
 /**
@@ -286,13 +262,6 @@ function quantile(xs: number[], q: number): number {
   const s = [...xs].sort((a, b) => a - b);
   return s[Math.min(s.length - 1, Math.floor(q * s.length))];
 }
-
-afterAll(async () => {
-  for (const c of conns) c.terminate();
-  for (const c of v3conns) c.terminate();
-  for (const d of dbs) d.close();
-  await stopAll();
-});
 
 /**
  * An honest typist and a reader on a document of their own, in their own process (src/typist.ts): one keystroke at a
@@ -468,7 +437,6 @@ function v2Attacker(w: World, projectId: string, cookie: string): Attacker {
 /** D-223: the same attacker over a protocol v3 socket (binary frames). */
 function v3Attacker(w: World, projectId: string, cookie: string): Attacker {
   const c = connectV3(w.server, projectId, FILE, { cookie, session: session("attack") });
-  v3conns.push(c);
   return {
     ready: async () => void (await c.next("sync", { ms: 30_000 })),
     send: (u, seq) => c.sendBinary(updateV3(u, { seq })),
@@ -668,9 +636,7 @@ describe("attack shapes over v2 sockets, default limits", () => {
     const linkA = createShareLink(w.db, projectId, minter, { permission: "write" });
     const linkB = createShareLink(w.db, projectId, minter, { permission: "write" });
     const viaLink = (token: string, tag: string, file: string) => {
-      const c = connect(w.server, projectId, file, { shareToken: token, session: session(tag) });
-      conns.push(c);
-      return c;
+      return connect(w.server, projectId, file, { shareToken: token, session: session(tag) });
     };
     // The owner installs mergePairs' base ("Hello world" under the builders' server client) in both files.
     const base = mergePairs(150_002);
@@ -901,21 +867,6 @@ describe.skipIf(!RELEASE)("honest heavy work at the default limits is never refu
     reader.terminate();
   }, 900_000);
 });
-
-/** A restore as the web client's replaceText builds it: one minimal replace over the sync's document. */
-function restoreOf(sync: ServerMsg, text: string, seq: number) {
-  const doc = syncDoc(sync);
-  const base = Y.encodeStateVector(doc);
-  const ytext = doc.getText("content");
-  const old = ytext.toString();
-  let start = 0;
-  while (start < old.length && start < text.length && old[start] === text[start]) start++;
-  let end = 0;
-  while (end < old.length - start && end < text.length - start && old.at(-1 - end) === text.at(-1 - end)) end++;
-  ytext.delete(start, old.length - start - end);
-  ytext.insert(start, text.slice(start, text.length - end));
-  return { type: "update", base: Array.from(base), data: Array.from(Y.encodeStateAsUpdate(doc, base)), seq };
-}
 
 // ── Memory (§3.4; HO item 6) ────────────────────────────────────────────────────────────────────────────────────────
 

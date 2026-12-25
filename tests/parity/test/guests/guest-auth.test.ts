@@ -1,30 +1,19 @@
 import { SignJWT, decodeJwt } from "jose";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { beforeAll, describe, expect, it } from "vitest";
 import { TEST_JWT_SECRET, authCookie } from "../../src/auth.js";
 import { createGuest, createUser, openDb, type Db } from "../../src/db.js";
-import { cookies, request, type Res } from "../../src/http.js";
-import { startServer, stopAll, type TestServer } from "../../src/server.js";
+import { cookies, expectSession, request, type Res } from "../../src/http.js";
+import { startServer, type TestServer } from "../../src/server.js";
+import { newIp, sleep } from "../../src/util.js";
 
 let server: TestServer;
 let db: Db;
-const extraDbs: Db[] = [];
 
 beforeAll(async () => {
   server = await startServer();
   db = openDb(server);
 });
 
-afterAll(async () => {
-  db?.close();
-  for (const h of extraDbs) h.close();
-  await stopAll();
-});
-
-let ipSeq = 0;
-function newIp(): string {
-  ipSeq += 1;
-  return `198.18.${ipSeq >> 8}.${ipSeq & 255}`;
-}
 
 const DAY = 86400;
 const ISO = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
@@ -42,10 +31,6 @@ function signWith(
     .setIssuedAt(iat)
     .setExpirationTime(exp)
     .sign(new TextEncoder().encode(TEST_JWT_SECRET));
-}
-
-function sleep(ms: number): Promise<void> {
-  return new Promise((r) => setTimeout(r, ms));
 }
 
 function real(name: string): string {
@@ -75,19 +60,6 @@ function startGuest(cookie?: string, ip: string = newIp()): Promise<Res> {
     ...(cookie === undefined ? {} : { cookie }),
     headers: { "x-real-ip": ip },
   });
-}
-
-function expectSession(res: Res, n: number): string {
-  const t = cookies(res).get("token");
-  expect(t).toBeDefined();
-  expect(t?.value).not.toBe("");
-  expect(t?.attrs).toEqual({
-    "max-age": String(n),
-    path: "/",
-    httponly: true,
-    samesite: "Lax",
-  });
-  return t?.value ?? "";
 }
 
 describe("guest identity in auth", () => {
@@ -157,7 +129,6 @@ describe("guest identity in auth", () => {
   it("the last_seen_at throttle is per process", async () => {
     const B = await startServer();
     const dbB = openDb(B);
-    extraDbs.push(dbB);
     const u = createUser(dbB, "R", { authProvider: "local" });
     const c = await authCookie(u);
     expect((await me(c, B)).status).toBe(200);

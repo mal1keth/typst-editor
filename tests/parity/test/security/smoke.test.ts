@@ -1,28 +1,18 @@
 import { existsSync, realpathSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { beforeAll, describe, expect, it } from "vitest";
 import { createUser, openDb, type Db } from "../../src/db.js";
 import { request } from "../../src/http.js";
-import { startServer, stopAll, type TestServer } from "../../src/server.js";
+import { startServer, type TestServer } from "../../src/server.js";
 
 let server: TestServer;
-let db: Db | undefined;
+let db!: Db;
 
 beforeAll(async () => {
   server = await startServer();
   db = openDb(server);
 });
-
-afterAll(async () => {
-  db?.close();
-  await stopAll();
-});
-
-function theDb(): Db {
-  if (!db) throw new Error("db not opened");
-  return db;
-}
 
 async function waitForOutput(needle: string): Promise<void> {
   const deadline = Date.now() + 5000;
@@ -43,7 +33,7 @@ describe("test harness", () => {
   });
 
   it("has an initialised schema", () => {
-    const d = theDb();
+    const d = db;
     const id = createUser(d, "U", { authProvider: "local" });
     const row = d.prepare("SELECT id FROM users WHERE id=?").get(id) as { id: string } | undefined;
     expect(row?.id).toBe(id);

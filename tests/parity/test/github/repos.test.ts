@@ -1,10 +1,10 @@
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { beforeAll, describe, expect, it } from 'vitest';
 import { authCookie } from '../../src/auth.js';
 import { createUser, openDb, type Db } from '../../src/db.js';
 import { startGithubMock, type GithubMock } from '../../src/github-mock.js';
 import { request } from '../../src/http.js';
-import { startServer, stopAll, type TestServer } from '../../src/server.js';
-import { FakeGithub, decodedRef, type FakeRequest } from './fake-github.js';
+import { startServer, type TestServer } from '../../src/server.js';
+import { checkAuth, decodedRef, FakeGithub } from "./fake-github.js";
 
 const TOKEN = 'gho_owner';
 const PNG10 = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0xff]);
@@ -28,19 +28,6 @@ beforeAll(async () => {
   noTokenCookie = await authCookie(n);
 });
 
-afterAll(async () => {
-  db.close();
-  await stopAll();
-  await mock.close();
-});
-
-function checkAuth(reqs: FakeRequest[]): void {
-  for (const r of reqs) {
-    expect(r.headers.authorization).toMatch(new RegExp('^(token|bearer) ' + TOKEN + '$', 'i'));
-    expect(r.headers['user-agent']).toBeTruthy();
-  }
-}
-
 describe('GET /api/github/repos', () => {
   it('lists the caller repositories', async () => {
     fake.userRepos = [
@@ -55,7 +42,7 @@ describe('GET /api/github/repos', () => {
       { fullName: 'octo/secret', name: 'secret', owner: 'octo', private: true, defaultBranch: 'trunk' },
     ]);
     const logged = fake.log.slice(start);
-    checkAuth(logged);
+    checkAuth(logged, TOKEN);
     expect(
       logged.some(
         (r) =>
@@ -73,7 +60,7 @@ describe('GET /api/github/repos', () => {
     const res = await request(server, 'GET', '/api/github/repos', { cookie: ownerCookie });
     expect(res.status).toBe(200);
     expect(res.json()).toEqual([]);
-    checkAuth(fake.log.slice(start));
+    checkAuth(fake.log.slice(start), TOKEN);
   });
 
   it('needs a token and a session', async () => {
@@ -109,7 +96,7 @@ describe('GET /api/github/repos/:owner/:repo/check', () => {
       totalFiles: 5,
     });
     const logged = fake.log.slice(start);
-    checkAuth(logged);
+    checkAuth(logged, TOKEN);
     expect(logged.some((r) => r.method === 'GET' && /\/repos\/octo\/check$/.test(r.path))).toBe(true);
     expect(logged.some((r) => r.method === 'GET' && decodedRef(r.path) === 'heads/trunk')).toBe(true);
     expect(
@@ -129,7 +116,7 @@ describe('GET /api/github/repos/:owner/:repo/check', () => {
     const res = await request(server, 'GET', '/api/github/repos/octo/plain/check', { cookie: ownerCookie });
     expect(res.status).toBe(200);
     expect(res.json()).toEqual({ hasTypFiles: false, typFiles: [], defaultBranch: 'main', totalFiles: 1 });
-    checkAuth(fake.log.slice(start));
+    checkAuth(fake.log.slice(start), TOKEN);
   });
 
   it('unreachable repositories are 403', async () => {
@@ -146,6 +133,6 @@ describe('GET /api/github/repos/:owner/:repo/check', () => {
     const nt = await request(server, 'GET', '/api/github/repos/octo/check/check', { cookie: noTokenCookie });
     expect(nt.status).toBe(400);
     expect(nt.json()).toEqual({ error: 'GitHub not connected' });
-    checkAuth(fake.log.slice(start));
+    checkAuth(fake.log.slice(start), TOKEN);
   });
 });

@@ -1,71 +1,14 @@
-import {
-  lstatSync,
-  mkdirSync,
-  mkdtempSync,
-  readFileSync,
-  readdirSync,
-  realpathSync,
-  rmSync,
-  writeFileSync,
-} from 'node:fs';
-import { tmpdir } from 'node:os';
+import { lstatSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { beforeAll, describe, expect, it } from 'vitest';
 import { authCookie } from '../../src/auth.js';
 import { createProject, createUser, openDb, projectDir, type Db } from '../../src/db.js';
-import { writeFakeTypst } from '../../src/fake-typst.js';
+import { callsFor, readCalls, writeFakeTypst } from "../../src/fake-typst.js";
 import { startGithubMock, type GithubMock } from '../../src/github-mock.js';
 import { request } from '../../src/http.js';
-import { startServer, stopAll, type TestServer } from '../../src/server.js';
-
-interface FakeTypstCall {
-  pid: number;
-  cwd: string;
-  args: string[];
-  env: Record<string, string | null>;
-  packagePathEntries: string[] | null;
-}
-
-const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
-
-async function waitFor(
-  fn: () => boolean | Promise<boolean>,
-  timeoutMs: number,
-  label: string,
-): Promise<void> {
-  const deadline = Date.now() + timeoutMs;
-  for (;;) {
-    if (await fn()) return;
-    if (Date.now() > deadline) throw new Error('timed out: ' + label);
-    await sleep(100);
-  }
-}
-
-function readCalls(log: string): FakeTypstCall[] {
-  let text: string;
-  try {
-    text = readFileSync(log, 'utf8');
-  } catch {
-    return [];
-  }
-  return text
-    .split('\n')
-    .filter((l) => l.trim() !== '')
-    .map((l) => JSON.parse(l) as FakeTypstCall);
-}
-
-function realpathOr(p: string): string {
-  try {
-    return realpathSync(p);
-  } catch {
-    return p;
-  }
-}
-
-function callsFor(s: TestServer, log: string, projectId: string): FakeTypstCall[] {
-  const dir = realpathSync(projectDir(s, projectId));
-  return readCalls(log).filter((c) => c.args.length >= 14 && realpathOr(c.args[2] ?? '') === dir);
-}
+import { scratchDir, startServer, type TestServer } from "../../src/server.js";
+import { sleep } from "../../src/util.js";
+import { until } from "../../src/ws.js";
 
 function calls(s: TestServer, log: string, projectId: string): number {
   return callsFor(s, log, projectId).length;
@@ -91,7 +34,7 @@ async function expectRender(
   await change();
   await sleep(300);
   expect(calls(s, log, projId)).toBe(n0);
-  await waitFor(() => calls(s, log, projId) === n0 + 1, 10000, 'one render after change');
+  await until(() => calls(s, log, projId) === n0 + 1, 'one render after change', 10000);
   await sleep(2500);
   expect(calls(s, log, projId)).toBe(n0 + 1);
 }
@@ -108,14 +51,13 @@ async function expectNoRender(
   expect(calls(s, log, projId)).toBe(n0);
 }
 
-const T = mkdtempSync(join(tmpdir(), 'parity-thumb-refresh-'));
+const T = scratchDir('parity-thumb-refresh-');
 const L = join(T, 'calls.log');
 let mock: GithubMock;
 let server: TestServer;
 let db: Db;
 let owner: string;
 let cookie: string;
-const dbs: Db[] = [];
 
 function id(slug: string): string {
   const row = db.prepare('SELECT id FROM projects WHERE template_slug = ?').get(slug) as
@@ -187,12 +129,10 @@ beforeAll(async () => {
     },
   });
   db = openDb(server);
-  dbs.push(db);
   for (const [slug] of defs) {
-    await waitFor(
+    await until(
       async () => (await request(server, 'GET', `/api/templates/${slug}/thumbnail.png`)).status === 200,
-      15000,
-      'thumbnail ' + slug,
+      'thumbnail ' + slug, 15000,
     );
   }
   await sleep(1000);
@@ -202,13 +142,6 @@ beforeAll(async () => {
   owner = o.owner_id;
   cookie = await authCookie(owner);
 }, 120000);
-
-afterAll(async () => {
-  for (const d of dbs) d.close();
-  await stopAll();
-  await mock.close();
-  rmSync(T, { recursive: true, force: true });
-});
 
 describe('scheduling', () => {
   it('re-renders a template after its owner saves a file through the API', async () => {
@@ -230,10 +163,9 @@ describe('scheduling', () => {
     const n0b = calls(server, L, b);
     await put(server, cookie, a, '= A');
     await put(server, cookie, b, '= B');
-    await waitFor(
+    await until(
       () => calls(server, L, a) === n0a + 1 && calls(server, L, b) === n0b + 1,
-      10000,
-      'both rendered',
+      'both rendered', 10000,
     );
     await sleep(2500);
     expect(calls(server, L, a)).toBe(n0a + 1);
@@ -266,7 +198,7 @@ describe('scheduling', () => {
     await expectNoRender(server, L, b, () => put(server, cookie, b, '= Hidden'));
     const n0 = calls(server, L, b);
     await patch(b, { isTemplate: true });
-    await waitFor(() => calls(server, L, b) === n0 + 1, 3000, 'immediate render when shown');
+    await until(() => calls(server, L, b) === n0 + 1, 'immediate render when shown', 3000);
   });
 });
 
@@ -337,7 +269,6 @@ describe('startup', () => {
       dataDir: s1.dataDir,
       env: { TYPST_BIN: png2, THUMBNAIL_DEBOUNCE_MS: '1500' },
     });
-    dbs.push(openDb(s2));
     await sleep(1500);
     expect(readCalls(L2)).toEqual([]);
     expect(regularFiles(join(s2.dataDir, 'thumbnails'))).toContain('db-visible.png');

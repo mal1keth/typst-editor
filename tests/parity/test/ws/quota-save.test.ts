@@ -1,12 +1,13 @@
 // D-440: WebSocket saves count against the project owner's account quota.
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
-import { join } from "node:path";
+import { readFileSync, statSync } from "node:fs";
+import { basename, join } from "node:path";
 import * as Y from "yjs";
 import { authCookie } from "../../src/auth.js";
 import { createProject, createUser, openDb, projectDir, type Db } from "../../src/db.js";
 import { startServer, stopAll, type TestServer } from "../../src/server.js";
-import { connect, syncDoc, until, updateFrame, type ConnectOptions, type WsConn } from "../../src/ws.js";
+import { connect, syncDoc, until, updateFrame, type ConnectOptions, type WsConn, insertAndSend } from "../../src/ws.js";
+import { filesUnder } from "../../src/util.js";
 
 const MIB = 1024 * 1024;
 const QUOTA_REASON = "Storage limit reached. Delete documents to free space.";
@@ -14,23 +15,16 @@ const QUOTA_REASON = "Storage limit reached. Delete documents to free space.";
 describe("account quota on WebSocket saves", () => {
   let server: TestServer;
   let db: Db;
-  const conns: WsConn[] = [];
 
   beforeAll(async () => {
     server = await startServer({ env: { ACCOUNT_QUOTA_MB: "1", QUOTA_LAND_WITHIN_MS: "1500", YJS_SAVE_DEBOUNCE_MS: "200", YJS_GC_MS: "60000" } });
     db = openDb(server);
   }, 90_000);
 
-  afterAll(async () => {
-    for (const c of conns) c.terminate();
-    db?.close();
-    await stopAll();
-  });
+  afterAll(stopAll);
 
   function open(projectId: string, file: string, opts: ConnectOptions = {}): WsConn {
-    const c = connect(server, projectId, file, opts);
-    conns.push(c);
-    return c;
+    return connect(server, projectId, file, opts);
   }
 
   async function openSynced(
@@ -99,23 +93,7 @@ describe("account quota on WebSocket saves", () => {
 
 // D-447.2: a save refused by the quota keeps the text: after the last socket is gone it ends in a recovery file.
 describe("a save refused by the quota is recovered at shutdown", () => {
-  const conns: WsConn[] = [];
-
-  afterAll(async () => {
-    for (const c of conns) c.terminate();
-    await stopAll();
-  });
-
-  function walk(dir: string): string[] {
-    if (!existsSync(dir)) return [];
-    const out: string[] = [];
-    for (const e of readdirSync(dir, { withFileTypes: true })) {
-      const p = join(dir, e.name);
-      if (e.isDirectory()) out.push(...walk(p));
-      else out.push(p);
-    }
-    return out;
-  }
+  afterAll(stopAll);
 
   it("writes a recovery file with the refused text on SIGTERM; the live file is unchanged", async () => {
     const server = await startServer({
@@ -128,17 +106,14 @@ describe("a save refused by the quota is recovered at shutdown", () => {
     const P = createProject(server, db, user, { "main.typ": initial });
     db.close();
     const conn = connect(server, P, "main.typ", { cookie });
-    conns.push(conn);
     const doc = syncDoc(await conn.next("sync", { ms: 15_000 }));
-    const before = Y.encodeStateVector(doc);
-    doc.getText("content").insert(0, "y".repeat(100));
-    conn.sendRaw(updateFrame(Y.encodeStateAsUpdate(doc, before)));
+    insertAndSend(conn, doc, 0, "y".repeat(100));
     expect(await conn.closed).toEqual({ code: 1009, reason: QUOTA_REASON });
     const live = join(projectDir(server, P), "main.typ");
     expect(readFileSync(live, "utf8")).toBe(initial);
     const exit = await server.stop("SIGTERM");
     expect(exit.code).toBe(0);
-    const files = walk(join(server.dataDir, "recovery")).filter((f) => f.endsWith(".typ"));
+    const files = filesUnder(join(server.dataDir, "recovery")).filter((f) => f.endsWith(".typ"));
     expect(files.length).toBe(1);
     expect(readFileSync(files[0], "utf8")).toBe("y".repeat(100) + initial);
     expect(readFileSync(live, "utf8")).toBe(initial);
@@ -149,29 +124,16 @@ describe("a save refused by the quota is recovered at shutdown", () => {
 // skipped (ERROR in the log) and existing files are never deleted, since a newer file holds only its own session's
 // edits, not an older file's (D-448.6).
 describe("recovery files stay within the owner's recovery cap", () => {
-  const conns: WsConn[] = [];
   const CAP = 4 * MIB;
 
-  afterAll(async () => {
-    for (const c of conns) c.terminate();
-    await stopAll();
-  });
+  afterAll(stopAll);
 
   function recoveryFiles(server: TestServer): { path: string; name: string; ms: number; size: number }[] {
-    const out: { path: string; name: string; ms: number; size: number }[] = [];
-    const walk = (dir: string): void => {
-      if (!existsSync(dir)) return;
-      for (const e of readdirSync(dir, { withFileTypes: true })) {
-        const p = join(dir, e.name);
-        if (e.isDirectory()) walk(p);
-        else if (!e.name.startsWith(".")) {
-          const m = /^(.*)\.(\d+)\.typ$/.exec(e.name);
-          out.push({ path: p, name: m ? m[1] : e.name, ms: m ? Number(m[2]) : 0, size: statSync(p).size });
-        }
-      }
-    };
-    walk(join(server.dataDir, "recovery"));
-    return out;
+    const files = filesUnder(join(server.dataDir, "recovery")).filter((path) => !basename(path).startsWith("."));
+    return files.map((path) => {
+      const m = /^(.*)\.(\d+)\.typ$/.exec(basename(path));
+      return { path, name: m ? m[1] : basename(path), ms: m ? Number(m[2]) : 0, size: statSync(path).size };
+    });
   }
 
   it("keeps the first recovery file of each path once over the cap, and never holds more than the cap", async () => {
@@ -201,13 +163,10 @@ describe("recovery files stay within the owner's recovery cap", () => {
       const opened: { conn: WsConn; doc: Y.Doc }[] = [];
       for (const f of Object.keys(files)) {
         const conn = connect(server, P, f, { cookie });
-        conns.push(conn);
         opened.push({ conn, doc: syncDoc(await conn.next("sync", { ms: 20_000 })) });
       }
       for (const { conn, doc } of opened) {
-        const before = Y.encodeStateVector(doc);
-        doc.getText("content").insert(0, mark);
-        conn.sendRaw(updateFrame(Y.encodeStateAsUpdate(doc, before)));
+        insertAndSend(conn, doc, 0, mark);
       }
       for (const { conn } of opened) expect(await conn.closed).toEqual({ code: 1009, reason: QUOTA_REASON });
       if (cycle === 1) {

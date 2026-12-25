@@ -1,12 +1,8 @@
-import { afterAll, describe, expect, it } from "vitest";
+import { describe, expect, it } from "vitest";
 import { TEST_JWT_SECRET, tokenFor } from "../../src/auth.js";
 import { createUser, openDb } from "../../src/db.js";
 import { request } from "../../src/http.js";
-import { startServer, stopAll, type StartOptions } from "../../src/server.js";
-
-afterAll(async () => {
-  await stopAll();
-});
+import { startServer, type StartOptions } from "../../src/server.js";
 
 const DEV_SECRET = "dev-secret-change-in-production";
 

@@ -1,15 +1,8 @@
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { beforeAll, describe, expect, it } from "vitest";
 import { authCookie } from "../../src/auth.js";
-import {
-  addCollaborator,
-  createProject,
-  createShareLink,
-  createUser,
-  openDb,
-  type Db,
-} from "../../src/db.js";
+import { addCollaborator, createProject, createShareLink, createUser, openDb, type Db } from "../../src/db.js";
 import { request } from "../../src/http.js";
-import { startServer, stopAll, type TestServer } from "../../src/server.js";
+import { startServer, type TestServer } from "../../src/server.js";
 
 type Role = "S" | "ANON" | "R" | "W" | "A" | "O";
 const ROLES: Role[] = ["S", "ANON", "R", "W", "A", "O"];
@@ -70,11 +63,6 @@ beforeAll(async () => {
     };
     shareIds[role] = row.id;
   }
-});
-
-afterAll(async () => {
-  db?.close();
-  await stopAll();
 });
 
 interface Call {
