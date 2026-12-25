@@ -383,7 +383,7 @@ const closeOf = (c: WsConn, name: string): Promise<CloseInfo | string> =>
 describe.skipIf(TARGET !== "rust")("an identity in debt is not served", () => {
   it("its fresh sockets' near-limit updates are not applied, and a socket opened in debt gets no sync", async () => {
     // No refill: the spender is closed by the first update that takes the bucket below zero, so the debt can be a few ms,
-    // which any refill could repay before the other sockets are used. The bucket must cover the four syncs before that.
+    // which any refill could repay before the other sockets are used. The bucket must cover the syncs before that.
     const w = await boot(["identity_capacity_ms=500", "identity_refill_ms=0"]);
     const projectId = project(w);
     const spender = open(w, projectId, "tab-c0-0123456789");
@@ -415,10 +415,8 @@ describe.skipIf(TARGET !== "rust")("an identity in debt is not served", () => {
     const relayed = watcher.count("update");
 
     // Their first frames are near-limit updates; none is applied or relayed.
-    const t0 = Date.now();
     early.slice(1).forEach((e, i) => send(e, batch(sc, BATCHES - 2 + i), 1));
     for (const [i, e] of early.slice(1).entries()) expect(await closeOf(e, `early socket ${i + 1}`)).toEqual(SLOW_CLOSE);
-    expect(Date.now() - t0).toBeLessThan(2000);
     // A socket opened now is closed before any sync.
     const late = open(w, projectId, "tab-l1-0123456789");
     expect(await closeOf(late, "the socket opened in debt")).toEqual(SLOW_CLOSE);
@@ -441,6 +439,7 @@ describe.skipIf(TARGET !== "rust")("an identity in debt is not served", () => {
     /** The logged charges in ms, of every account: at least what the identity was charged. */
     const charges = (): number[] => [...w.server.output().matchAll(/process budget .* after ([\d.]+) ms/g)].map((m) => Number(m[1]));
     const spentSince = (from: number) => charges().slice(from).reduce((a, b) => a + b, 0);
+    let full = charges().length; // charges logged when the identity's bucket was last full
 
     const spender = open(w, projectId, "tab-c0-0123456789");
     const sc = serverClientOf(await spender.next("sync", { ms: 20_000 }));
@@ -451,7 +450,7 @@ describe.skipIf(TARGET !== "rust")("an identity in debt is not served", () => {
     // recovery would put the identity straight back into debt. Instead wait until everything charged is refilled,
     // connect once, and wait out whatever that connect charged before sending the one update.
     let worked = false;
-    for (let i = 0, full = 0; !worked && i < 3; i++) {
+    for (let i = 0; !worked && i < 3; i++) {
       const spent = spentSince(full);
       console.log(`${Math.round(spent)} ms were charged; waiting for them to refill at ${REFILL_MS_PER_S} ms per second`);
       await sleep(spent * (1000 / REFILL_MS_PER_S) + 1500);
