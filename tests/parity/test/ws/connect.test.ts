@@ -30,7 +30,6 @@ beforeAll(async () => {
   db = openDb(server);
 });
 
-/** connect(), remembered so that afterAll closes it. */
 function open(projectId: string, file: string, opts: ConnectOptions = {}): WsConn {
   return connect(server, projectId, file, opts);
 }

@@ -34,10 +34,9 @@ export function cookies(
   return out;
 }
 
-/** The session cookie a response sets, as a Cookie header; null when it sets none. */
+/** The first session cookie a response sets, as a Cookie header; null when it sets none (clearing it is none). */
 export function sessionCookie(res: Res): string | null {
-  const value = cookies(res).get("token")?.value;
-  return value ? `token=${value}` : null;
+  return res.setCookies.map((line) => line.split(";")[0]!).find((c) => /^token=./.test(c)) ?? null;
 }
 
 /** The response signs the user in for `seconds`; returns the token. */

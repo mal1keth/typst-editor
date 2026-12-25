@@ -163,7 +163,7 @@ describe("recovery files stay within the owner's recovery cap", () => {
       const opened: { conn: WsConn; doc: Y.Doc }[] = [];
       for (const f of Object.keys(files)) {
         const conn = connect(server, P, f, { cookie });
-            opened.push({ conn, doc: syncDoc(await conn.next("sync", { ms: 20_000 })) });
+        opened.push({ conn, doc: syncDoc(await conn.next("sync", { ms: 20_000 })) });
       }
       for (const { conn, doc } of opened) {
         insertAndSend(conn, doc, 0, mark);

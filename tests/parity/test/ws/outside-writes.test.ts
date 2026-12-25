@@ -5,7 +5,7 @@
 // rows speak v3.
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
+import { afterEach, beforeAll, describe, expect, it } from "vitest";
 import * as Y from "yjs";
 import { createProject, projectDir, type Db } from "../../src/db.js";
 import { startGithubMock, type GithubMock } from "../../src/github-mock.js";
@@ -15,6 +15,7 @@ import { type TestServer } from "../../src/server.js";
 import { closeClients, edit, loadWebClient, openClient, shim, type Client } from "../../src/web-client.js";
 import { SLOW, startWorld, timerEnv } from "../../src/world.js";
 import { connect, docText, insertAndSend, serverText, syncDoc, until, type WsConn } from "../../src/ws.js";
+import { connectV3 } from "../../src/ws3.js";
 import { FakeGithub, gitBlobSha } from "../github/fake-github.js";
 
 const FILE_DELETED = { code: 1008, reason: "This file was deleted" };
@@ -33,8 +34,6 @@ beforeAll(async () => {
   ({ server, db, ownerId: owner, cookie } = await startWorld({ env: { ...timerEnv(SLOW), GITHUB_API_URL: mock.apiUrl } }));
   db.prepare("UPDATE users SET github_access_token = 'gho_outside_writes' WHERE id = ?").run(owner);
 }, 90_000);
-
-afterAll(() => mock?.close());
 
 /** An open tab: its socket and the Y.Doc it keeps in step with what the server sent. */
 interface Tab {
@@ -101,6 +100,8 @@ describe("PUT reaches the open document (D-300/D-301)", () => {
     await type(p, tab, "LIVE ", 1);
     expect((await put(p, "put text")).status).toBe(200);
     expect(disk(p)).toBe("put text");
+    // The PUT's own entry is there when it answers; the flush's may come later.
+    expect(historyDiffs(db, p, "edit").join("\n")).toContain("-LIVE base");
     await until(() => catchUp(tab) === "put text", "the tab holds the PUT text");
     expect(await serverText(server, p, "main.typ", { cookie })).toBe("put text");
     await until(() => historyDiffs(db, p, "edit").length >= 2, "two edit history entries");
@@ -188,12 +189,15 @@ describe("outside writes reach the web client (protocol v3)", () => {
   ];
 
   for (const [n, { name, run }] of outsideWrites.entries()) {
-    it(`${name}: two web clients and a v2 tab show the new text, and typing afterwards keeps tabs, server and disk equal`, async () => {
+    it(`${name}: two web clients, a v2 tab and a bare v3 socket get the new text, and typing afterwards keeps tabs, server and disk equal`, async () => {
       const [p, write] = await run(`octo/ow-web-${n}`, "a new text");
       const first = await openWeb(p);
       const second = await openWeb(p);
       const v2 = await open(p);
+      const v3 = connectV3(server, p, "main.typ", { cookie });
+      await v3.next("sync");
       await write();
+      await v3.next("update"); // connectV3 fails the run when text comes as JSON
       for (const t of [first, second]) await until(() => textOf(t) === "a new text", "the tab shows the new text");
       await until(() => catchUp(v2) === "a new text", "the v2 tab shows the new text");
       edit(first.collab, 0, 1, "Quite a");
