@@ -1,8 +1,8 @@
 export interface FilesAll {
   files: Array<{ path: string; content: string; binary: boolean }>;
-  /** Binary files left out because they are larger than maxBinaryBytes. */
-  tooLarge: string[];
-  maxBinaryBytes: number;
+  /** Binary files left out because they are larger than maxBinaryBytes. Both are missing from a server before D-506. */
+  tooLarge?: string[];
+  maxBinaryBytes?: number;
 }
 
 /** The files-all URL for a project, shared project or template. */

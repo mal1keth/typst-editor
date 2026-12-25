@@ -10,6 +10,7 @@ vi.mock("@myriaddreamin/typst.ts", async (original) => ({
       reset: async () => {},
       withIncrementalServer: (run: (server: object) => Promise<void>) => run({ setAttachDebugInfo() {}, reset() {} }),
       addSource: (path: string, text: string) => void (files[path] = text),
+      unmapShadow: (path: string) => void delete files[path],
       compile: async () =>
         "/fails.typ" in files
           ? { diagnostics: [{ path: "/fails.typ", severity: "error", range: "0:7-0:16", message: NO_FILE }] }
@@ -103,7 +104,7 @@ it("fails offline when this project's files were never loaded", async () => {
 });
 
 it.each([
-  ["names the files left out as too large", ["big.png", "b.pdf"], "failed to load file. Too large for the preview and the PDF (over 5 MB): big.png, b.pdf"],
+  ["names the files left out as too large", ["big.png", "b.pdf"], "failed to load file: it doesn't exist, or is one of those over 5 MB, which are left out: big.png, b.pdf"],
   ["keeps the compiler's words when none was left out", [], NO_FILE],
 ])("a file that can't be loaded: %s", async (_, tooLarge, message) => {
   server = answer(["fails.typ"], tooLarge);
@@ -114,4 +115,15 @@ it.each([
   expect(replies.mock.lastCall![0].data.diagnostics).toMatchObject([{ path: "/fails.typ", message }]);
   vi.resetModules();
   expect(await pdf()).toBe(message);
+});
+
+it("forgets the copy of a file that has become too large", async () => {
+  await openProject();
+  server = answer(["main.typ"], ["b.typ"]);
+  expect(await pdf()).toEqual({ "/main.typ": "typed" });
+});
+
+it("works with a server that doesn't say what it left out", async () => {
+  server = async () => Response.json({ files: [{ path: "main.typ", content: "loaded", binary: false }] });
+  expect(await pdf()).toEqual({ "/main.typ": "typed" });
 });

@@ -333,9 +333,11 @@ async function doMount(
       }
     }
     loadedUrl = url;
-    leftOut = data.tooLarge.length
-      ? `failed to load file. Too large for the preview and the PDF (over ${data.maxBinaryBytes / 2 ** 20} MB): ${data.tooLarge.join(", ")}`
-      : "";
+    const { tooLarge = [], maxBinaryBytes = 0 } = data;
+    // A smaller file may have been there before.
+    for (const path of tooLarge) c.unmapShadow("/" + path);
+    const limit = `${maxBinaryBytes / 2 ** 20} MB`;
+    leftOut = tooLarge.length ? `failed to load file: it doesn't exist, or is one of those over ${limit}, which are left out: ${tooLarge.join(", ")}` : "";
   }
   vfsAdd?.end();
   mount?.end(mountStats(data?.files ?? []));

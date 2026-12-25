@@ -92,7 +92,7 @@ describe("files-all", () => {
     const big = { "main.typ": '#image("big.png")', "big.png": Buffer.alloc(5 * MIB + 1, 1) };
     const I = createProject(server, db, owner, big, { name: "Big" });
     const [error] = await browserErrors(server, I, await authCookie(owner));
-    expect(error).toContain("failed to load file (access denied)");
+    expect(error).toMatch(/^\/main\.typ:1:8: error: failed to load file \(access denied\)/);
   });
 
   it("files-all of a project with no files is empty", async () => {

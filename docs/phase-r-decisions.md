@@ -2569,10 +2569,10 @@ Compared with diffs plus a full text now and then, on 5 MB of paper text with 60
 against about 50 KB for a 20 KB document, 1.5 MB against 50 KB plus the full texts for a 5 MB one; 0.1 ms and 50 ms a save.
 Why: the panel could show only one save's diff of a group, and no old text could be put together again.
 
-## D-505: Files the browser compiler can't be given are named
+## D-506: Files the browser compiler can't be given are named
 1. `BINARY_EXTS` (routes/project_read.rs; the web app's copy in fileKinds.ts) also has `.wasm` and `.cbor`: Typst's `plugin()` and
    `cbor()` read them, and as text their bytes were changed on the way. By D-309 no socket opens them as text either.
-2. `files-all` still leaves out binary files over 5 MB. It now lists them (`tooLarge`) with the limit (`maxBinaryBytes`), and the
-   compiler worker puts both in place of Typst's "failed to load file (access denied)", for the preview and Download PDF.
-   Typst's error doesn't say which file it means, so the message names every file left out; a mistyped name in such a
-   project gets the same message.
+2. `files-all` still leaves out binary files over 5 MB. It now lists them (`tooLarge`) with the limit (`maxBinaryBytes`). The
+   compiler worker drops an older, smaller copy of them, and rewords Typst's "failed to load file (access denied)", for the
+   preview and Download PDF. Typst doesn't say which file it means, nor whether it exists, so the message says that the file
+   doesn't exist or is one of those left out, and names them.
