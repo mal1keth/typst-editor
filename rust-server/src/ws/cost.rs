@@ -96,7 +96,7 @@ pub fn estimate_within(txn: &yrs::Transaction<'_>, scanned: &Scanned, reduced: &
 
 /// The memory counted for an estimate of `r` (D-215): 800 bytes per new struct and per new delete range. Most of it is
 /// needed when each of them cuts two blocks of the document (`bytes_moved`). Not counted: the blocks one conflict scan
-/// passes (`visited`), which grow with the document and end at `max_integration_steps`.
+/// passes (`visited`), which grow with the document and end at `max_integration_steps`, and the entries per client cut.
 pub fn working_bytes(r: &Reduced) -> u64 {
     800 * (u64::from(r.new_structs) + r.new_ds.len() as u64)
 }

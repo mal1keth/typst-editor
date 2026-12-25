@@ -2320,7 +2320,9 @@ The cost estimate's memory is announced to the same callback before the estimate
 new delete range (`cost::working_bytes`; the most measured is about 740). Without it a frame of 66,000 delete ranges, each
 across two blocks of the document, held 6.7 x its charge (v3: 5.4 x), about 48 MB that nothing counted. Now
 `tests/frame_memory.rs` holds the peak of every shape and size it sends below the charge. Not counted: the blocks one
-conflict scan passes, which grow with the document and not with the frame.
+conflict scan passes, which grow with the document and not with the frame; and the entries kept per client of the
+document that a frame cuts, which matter only when a frame cuts the text of thousands of clients (estimated, not
+measured: 1.5 x the charge, 16 MB at 57,400 clients, which take some 14,000 frames to build).
 
 ## D-216: A v3 binary frame is charged a multiple of its length
 A v3 frame of 4-byte structs holds 2M structs in 8 MiB, under the scan cap, and expands to about 22 x the frame in
