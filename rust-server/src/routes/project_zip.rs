@@ -945,6 +945,7 @@ async fn import_zip(
     .await;
     drop(permit);
     if let Err(e) = written {
+        let _guard = state.project_locks.lock(&id).await;
         remove_new_project(&state, id).await;
         return Err(e);
     }

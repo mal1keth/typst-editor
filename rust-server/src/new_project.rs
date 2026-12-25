@@ -65,9 +65,12 @@ pub fn check_project_limits(conn: &Connection, owner_id: &str, guest: bool, limi
     Err(Refusal::ProjectLimit { limit }.into())
 }
 
-/// Takes back a project whose files could not be written. Best effort.
+/// Takes back a project whose files could not be written. Best effort. The caller holds the project's
+/// lock, so no save of an open document is half-way.
 pub async fn remove_new_project(state: &AppState, id: String) {
-    let _ = state.db.execute("DELETE FROM projects WHERE id = ?1", [id.clone()]).await;
+    if let Err(e) = state.db.execute("DELETE FROM projects WHERE id = ?1", [id.clone()]).await {
+        tracing::warn!("Could not remove the row of new project {id}: {e}");
+    }
     let (storage, ids) = (state.storage.clone(), [id.clone()]);
     let _ = tokio::task::spawn_blocking(move || storage.remove_project_dirs(&ids)).await;
     // The project was in the list until now: a document opened meanwhile must not save its folder back.
