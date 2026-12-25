@@ -1,6 +1,5 @@
 // The killable apply process, the §3.5 refusals and the Soft ceiling, over a socket (plan §2.5, §3.4,
-// §3.5, §5.2 WS-11, §8.1 WS-11; D-048, D-051). Rust only: Node v2 has no apply process, no cost
-// bounds and no ceilings. Every server here sets YJS_TEST_LIMITS (C8) so the deadlines and limits
+// §3.5, §5.2 WS-11, §8.1 WS-11; D-048, D-051). Every server here sets YJS_TEST_LIMITS (C8) so the deadlines and limits
 // are small enough for fast tests. The attack is Phase C's `mergePairs`, at 150,002 structs, from
 // crdt-bench/shapes.ts, whose base ("Hello world" under the builders' server client) the attacker
 // installs itself on an empty file. On the chunked block list it applies quickly, so the kill servers
@@ -16,7 +15,7 @@ import * as Y from "yjs";
 import { authCookie } from "../../src/auth.js";
 import { addCollaborator, createProject, createUser, openDb, type Db } from "../../src/db.js";
 import { startServer, stopAll, type TestServer } from "../../src/server.js";
-import { REPO_ROOT, TARGET } from "../../src/target.js";
+import { REPO_ROOT } from "../../src/target.js";
 import {
   connect,
   docText,
@@ -28,18 +27,17 @@ import {
   type WsConn,
 } from "../../src/ws.js";
 
-const NODE = TARGET === "node";
 /**
  * WS-14 (D-091.3): the kill tests need the debug-only YJS_TEST_APPLY_DELAY_MS hook, which a release build does not
  * have (`worker.rs`, `cfg(debug_assertions)`), so a release-build run (PARITY_RUST_PROFILE=release) skips them.
  */
 const RELEASE = process.env.PARITY_RUST_PROFILE === "release" || /\/release\//.test(process.env.RUST_SERVER_BIN ?? "");
 const debugOnly = it.skipIf(RELEASE);
-if (RELEASE && !NODE) console.log("apply-process.test.ts: the three kill tests are debug-only (YJS_TEST_APPLY_DELAY_MS, D-091.3): skipped on the release build");
+if (RELEASE) console.log("apply-process.test.ts: the three kill tests are debug-only (YJS_TEST_APPLY_DELAY_MS, D-091.3): skipped on the release build");
 const DOC_RESET = { code: 1013, reason: "Document reset; reconnect" };
 const TOO_COSTLY = { code: 1013, reason: "Update too costly to apply; reconnect" };
-/** D-133: the sender of the frame that reset the document gets its own reason on Rust; Node sends it DOC_RESET. */
-const SENDER_RESET = TARGET === "rust" ? { code: 1013, reason: "Update too costly to apply; document reset" } : DOC_RESET;
+/** D-133: the sender of the frame that reset the document gets its own reason. */
+const SENDER_RESET = { code: 1013, reason: "Update too costly to apply; document reset" };
 const SLOW_DOWN = { code: 1013, reason: "Too many costly changes; slow down" };
 const COMPACTED = { code: 1013, reason: "Document compacted; reconnect" };
 const BIG = "1000000000000000000";
@@ -66,7 +64,6 @@ const dbs: Db[] = [];
 const conns: WsConn[] = [];
 
 beforeAll(async () => {
-  if (NODE) return;
   shapes = (await import(/* @vite-ignore */ SHAPES_MODULE)) as Shapes;
   attack = shapes.mergePairs(150_002).updates[0];
   const lifted = [
@@ -170,7 +167,7 @@ function workerPids(server: TestServer): string[] {
   return pid === undefined ? [] : run("pgrep", ["-P", pid, "-f", "collab-worker"]);
 }
 
-describe.skipIf(NODE)("the apply process (Rust only)", () => {
+describe("the apply process", () => {
   debugOnly("kills mergePairs(150k + 2) installed on an empty file: every socket 1013, a new lineage, the sender in debt, the honest tab loses nothing", async () => {
     const p = await setup(kill, { "main.typ": "" });
     const honest = open(kill, p.projectId, p.owner);

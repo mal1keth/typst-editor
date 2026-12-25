@@ -1,4 +1,4 @@
-// D-104 (R4-T1b): socket caps. Rust-only (Node has no socket caps). At most 256 sockets per client IP
+// D-104 (R4-T1b): socket caps. At most 256 sockets per client IP
 // (X-Real-IP), 64 per account (shared link identities exempt) and 1,000 per project, each refused with 1013
 // and its reason; every socket is charged 48 KiB in the ledger (D-102). The project cap is unit-tested only.
 
@@ -8,7 +8,6 @@ import WebSocket from "ws";
 import { authCookie } from "../../src/auth.js";
 import { createProject, createShareLink, createUser, openDb, type Db } from "../../src/db.js";
 import { startServer, stopAll, type TestServer } from "../../src/server.js";
-import { TARGET } from "../../src/target.js";
 
 const FILE = "main.typ";
 const MIB = 1024 * 1024;
@@ -41,7 +40,7 @@ function open(server: TestServer, projectId: string, ip: string, auth: { cookie?
   return { ws, opened, closed };
 }
 
-describe.skipIf(TARGET === "node")("D-104: socket caps", () => {
+describe("D-104: socket caps", () => {
   let server: TestServer;
   let db: Db;
   let ownerId: string;
@@ -104,7 +103,7 @@ function rssBytes(server: TestServer): number {
 // FINAL RUN ONLY (D-110.5, D-112): a release-build HEAVY_EXCLUSIVE row, run once on the final tip, never by
 // a leaf: `HEAVY_EXCLUSIVE=1 bash .swarm/heavy.sh` with
 // RUST_SERVER_BIN=rust-server/target/release/typst-editor-server PARITY_FINAL_RUN=1.
-describe.skipIf(TARGET === "node" || process.env.PARITY_FINAL_RUN !== "1")(
+describe.skipIf(process.env.PARITY_FINAL_RUN !== "1")(
   "D-104 (final run, release): 1,000 idle sockets",
   () => {
     let server: TestServer;

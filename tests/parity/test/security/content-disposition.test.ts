@@ -62,7 +62,7 @@ describe("GET /download Content-Disposition", () => {
     const name = "evil\r\nSet-Cookie: pwned=1\r\nX-Injected: yes.typ";
     put(name, "content");
     const res = await download(encodeURIComponent(name));
-    // Node answers 404 (Hono's wildcard does not match a newline); a server that serves the file must sanitise the header (D-009).
+    // A 404 is fine; a server that serves the file must sanitise the header (D-009).
     expect(res.setCookies).toEqual([]);
     expect(res.headers).not.toHaveProperty("x-injected");
     if (res.status === 404) return;

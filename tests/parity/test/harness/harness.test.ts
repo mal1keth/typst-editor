@@ -54,10 +54,6 @@ describe("server", () => {
     expect(typeof server.output()).toBe("string");
   });
 
-  it("refuses the retired Node target with a clear error", async () => {
-    await expect(startServer({ target: "node" })).rejects.toThrow(/the Node server was retired \(cut-over step 7\)/);
-  });
-
   it("lists a seeded project for its owner", async () => {
     const userId = createUser(theDb(), "Owner");
     const projectId = createProject(server, theDb(), userId, { "main.typ": "= Hi" });

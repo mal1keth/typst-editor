@@ -4,7 +4,6 @@ import { authCookie } from "../../src/auth.js";
 import { createUser, openDb, type Db } from "../../src/db.js";
 import { request, type Res } from "../../src/http.js";
 import { startServer, stopAll, type TestServer } from "../../src/server.js";
-import { TARGET } from "../../src/target.js";
 
 let server: TestServer;
 let db: Db | undefined;
@@ -102,21 +101,16 @@ describe("IPv6 clients share a bucket per /64", () => {
     await sameBucket("e", repeat("64:ff9b::1.2.3.4", 10), "64:ff9b::5");
   });
 
-  it("leaves IPv4, IPv4-mapped IPv6 and anything else unchanged", async () => {
+  it("keys IPv4 and anything else as it is, and IPv4-mapped IPv6 as its IPv4 address", async () => {
     await apart("v4", "1.2.3.4", "1.2.3.5");
-    // D-130.2 / D-132: intentional difference. Node keeps an IPv4-mapped IPv6
-    // address apart from its IPv4 address; Rust keys it as that IPv4 address,
+    // D-130.2, D-132: an IPv4-mapped IPv6 address is keyed as its IPv4 address,
     // so it shares the bucket the "v4" case above just spent.
-    if (TARGET === "rust") {
-      expect((await attempt("mapped-x@example.com", "::ffff:1.2.3.4")).status).toBe(
-        429
-      );
-      expect((await attempt("mapped-o@example.com", "::ffff:1.2.3.5")).status).toBe(
-        401
-      );
-    } else {
-      await apart("mapped", "::ffff:1.2.3.4", "::ffff:1.2.3.5");
-    }
+    expect((await attempt("mapped-x@example.com", "::ffff:1.2.3.4")).status).toBe(
+      429
+    );
+    expect((await attempt("mapped-o@example.com", "::ffff:1.2.3.5")).status).toBe(
+      401
+    );
     await apart("text", "not-an-ip", "not-an-ip-2");
   });
 

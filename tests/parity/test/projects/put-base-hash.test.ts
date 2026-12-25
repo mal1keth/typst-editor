@@ -1,6 +1,6 @@
-// A conditional PUT (D-320 item 3, Rust-only per D-303): `baseHash` is the hash of the text the caller
+// A conditional PUT (D-320 item 3): `baseHash` is the hash of the text the caller
 // built on; a different disk text (after the flush) answers 409 {code: "stale"} and writes nothing.
-// Absent or non-string baseHash is unconditional. Node ignores the field, so the rows skip there.
+// Absent or non-string baseHash is unconditional.
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -9,10 +9,7 @@ import { authCookie } from "../../src/auth.js";
 import { createProject, createUser, openDb, projectDir, type Db } from "../../src/db.js";
 import { request } from "../../src/http.js";
 import { startServer, stopAll, type TestServer } from "../../src/server.js";
-import { TARGET } from "../../src/target.js";
 import { connect, docText, syncDoc, textHash, until, updateFrame, serverText, type WsConn } from "../../src/ws.js";
-
-const RUST_ONLY = TARGET === "node";
 
 let server: TestServer;
 let db: Db;
@@ -21,7 +18,6 @@ let cookie: string;
 const conns: WsConn[] = [];
 
 beforeAll(async () => {
-  if (RUST_ONLY) return;
   server = await startServer({ env: { YJS_SAVE_DEBOUNCE_MS: "60000", YJS_GC_MS: "60000" } });
   db = openDb(server);
   owner = createUser(db, "Owner");
@@ -38,7 +34,7 @@ const disk = (p: string, file = "main.typ") => readFileSync(join(projectDir(serv
 const put = (p: string, json: Record<string, unknown>, file = "main.typ") =>
   request(server, "PUT", `/api/projects/${p}/files/${file}`, { cookie, json });
 
-describe.skipIf(RUST_ONLY)("PUT honours baseHash (Rust only, D-320.3)", () => {
+describe("PUT honours baseHash (D-320.3)", () => {
   it("a matching hash writes the file", async () => {
     const p = createProject(server, db, owner, { "main.typ": "base" });
     expect((await put(p, { content: "new", baseHash: textHash("base") })).status).toBe(200);

@@ -1,10 +1,9 @@
-// Rust only (D-443.5, D-444.5): zip import checks the account quota, the project count and the path limit.
+// D-443.5, D-444.5: zip import checks the account quota, the project count and the path limit.
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { authCookie } from "../../src/auth.js";
 import { createProject, createUser, openDb, type Db } from "../../src/db.js";
 import { request } from "../../src/http.js";
 import { startServer, stopAll, type TestServer } from "../../src/server.js";
-import { TARGET } from "../../src/target.js";
 import { makeZip, type ZipEntry } from "../../src/zip.js";
 
 const MB = 1024 * 1024;
@@ -18,7 +17,7 @@ const PROJECT_LIMIT = {
   code: "project_limit",
 };
 
-describe.skipIf(TARGET !== "rust")("zip import checks the quota, the project count and the path limit", () => {
+describe("zip import checks the quota, the project count and the path limit", () => {
   let a: TestServer;
   let b: TestServer;
   let dbA: Db;

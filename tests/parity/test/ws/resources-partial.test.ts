@@ -1,5 +1,5 @@
-// D-101 (R4-T2, round 4's F1): partial frames are budgeted and timed. Rust-only (Node buffers
-// a partial frame up to `ws`'s 8 MiB with no budget or timeout). A socket's first 64 KiB of
+// D-101 (R4-T2, round 4's F1): partial frames are budgeted and timed.
+// A socket's first 64 KiB of
 // partial bytes are free; above that it draws 64 KiB steps from a 256 MiB process budget and a
 // 64 MiB per-IP budget (paused, not refused, when they're full), and a partial frame that
 // gets less than 16 KiB in 30 s is dropped without a close frame (1006 at the client).
@@ -12,7 +12,6 @@ import * as Y from "yjs";
 import { authCookie } from "../../src/auth.js";
 import { createProject, createShareLink, createUser, openDb, type Db } from "../../src/db.js";
 import { startServer, stopAll, type TestServer } from "../../src/server.js";
-import { TARGET } from "../../src/target.js";
 import { connect, syncDoc, updateFrame } from "../../src/ws.js";
 
 const FILE = "main.typ";
@@ -63,7 +62,7 @@ function sendAllButOneByte(ws: WebSocket, size: number): Promise<void> {
   });
 }
 
-describe.skipIf(TARGET === "node")("D-101: stalled partial frames are dropped", () => {
+describe("D-101: stalled partial frames are dropped", () => {
   let server: TestServer;
   let db: Db;
   let ownerId: string;
@@ -163,7 +162,7 @@ function closedWithin(c: RawConn, ms: number): Promise<{ code: number; at: numbe
 
 // D-121 (R6-P): control frames never count as delivery (H1); an unfinished message lives at most
 // 120 s, and a draw that can't be satisfied evicts the largest holder at least 2 s old (H2).
-describe.skipIf(TARGET === "node")("D-121.1/D-121.2: partial frames under ping and budget attacks", () => {
+describe("D-121.1/D-121.2: partial frames under ping and budget attacks", () => {
   let server: TestServer;
   let db: Db;
   let ownerId: string;
@@ -233,11 +232,11 @@ describe.skipIf(TARGET === "node")("D-121.1/D-121.2: partial frames under ping a
   }, 90_000);
 });
 
-// D-130.1 (R9-E), Rust only, reduced scale (budgets 3 MiB / 1 MiB, evictable from 500 ms): with
+// D-130.1 (R9-E), reduced scale (budgets 3 MiB / 1 MiB, evictable from 500 ms): with
 // the process budget full of 1-step stalled frames from attacker IPs (15 sockets each), new
 // attacker draws evict from the IP holding the most, not the honest writer's larger, steadily
 // arriving frame from an IP with a small share.
-describe.skipIf(TARGET === "node")("D-130.1: eviction picks the IP holding the most, then its slowest holder", () => {
+describe("D-130.1: eviction picks the IP holding the most, then its slowest holder", () => {
   let server: TestServer;
   let db: Db;
   let ownerId: string;
@@ -320,12 +319,12 @@ describe.skipIf(TARGET === "node")("D-130.1: eviction picks the IP holding the m
   }, 60_000);
 });
 
-// D-134.1 (R11-E), Rust only, reduced scale (budgets 3 MiB / 2 MiB per IP, evictable from
+// D-134.1 (R11-E), reduced scale (budgets 3 MiB / 2 MiB per IP, evictable from
 // 500 ms): 10 attacker IPs each hold one stalled frame (256 KiB drawn, less than the honest
 // upload draws); the honest ~1.2 MiB frame arrives steadily (~320 KiB/s) and so its IP holds the
 // most. Newcomer IPs' draws then evict stalled holders, never the honest frame (D-130 alone
 // would pick the honest IP).
-describe.skipIf(TARGET === "node")("D-134.1: a steadily progressing upload is never evicted while a stalled holder exists", () => {
+describe("D-134.1: a steadily progressing upload is never evicted while a stalled holder exists", () => {
   let server: TestServer;
   let db: Db;
   let ownerId: string;
@@ -406,12 +405,12 @@ describe.skipIf(TARGET === "node")("D-134.1: a steadily progressing upload is ne
   }, 60_000);
 });
 
-// D-208 (delta-9 Important 2), Rust only, reduced scale (budgets 3 MiB / 2 MiB per IP, evictable
+// D-208 (delta-9 Important 2), reduced scale (budgets 3 MiB / 2 MiB per IP, evictable
 // from 500 ms): 24 attacker IPs each send 256 KiB of an 8 MiB frame, then trickle 40 KiB/s (above
 // the 32 KiB/s floor, so protected) and fill the process budget; one honest client uploads a
 // ~2 MiB frame at ~1 MiB/s from its own IP. Among protected holders the slowest goes first, so the
 // honest upload (which holds the most) is not evicted: its frame is delivered.
-describe.skipIf(TARGET === "node")("D-208: among protected holders the slowest is evicted first", () => {
+describe("D-208: among protected holders the slowest is evicted first", () => {
   let server: TestServer;
   let db: Db;
   let ownerId: string;
@@ -517,7 +516,7 @@ function printPartialNumbers(row: string, server: TestServer, base: number, peak
 // FINAL RUN ONLY (D-110.5, D-112): a release-build HEAVY_EXCLUSIVE row, run once on the final
 // tip, never by a leaf: `HEAVY_EXCLUSIVE=1 bash .swarm/heavy.sh` with
 // RUST_SERVER_BIN=rust-server/target/release/typst-editor-server PARITY_FINAL_RUN=1.
-describe.skipIf(TARGET === "node" || process.env.PARITY_FINAL_RUN !== "1")(
+describe.skipIf(process.env.PARITY_FINAL_RUN !== "1")(
   "D-101 (final run, release): stalled 8 MiB writer frames stay within the partial budgets",
   () => {
     let server: TestServer;
@@ -567,7 +566,7 @@ describe.skipIf(TARGET === "node" || process.env.PARITY_FINAL_RUN !== "1")(
 );
 
 // FINAL RUN ONLY (D-112): the full H1 repro (D-121.1) on a release build, gated like the row above.
-describe.skipIf(TARGET === "node" || process.env.PARITY_FINAL_RUN !== "1")(
+describe.skipIf(process.env.PARITY_FINAL_RUN !== "1")(
   "D-121.1 (final run, release): fragments with pings between them stay within the partial budgets",
   () => {
     let server: TestServer;
@@ -660,7 +659,7 @@ function liveHeapBytes(server: TestServer): number {
 // sockets (one IP each) each send one honest ~8 MB update, then stay idle 30 s; the control sends
 // the same text as 128 small updates. Before the vendored tungstenite patch each LARGE socket kept
 // its ~8 MiB read buffer until it closed (+89.9 MiB for 10 sockets).
-describe.skipIf(TARGET === "node" || process.env.PARITY_FINAL_RUN !== "1")(
+describe.skipIf(process.env.PARITY_FINAL_RUN !== "1")(
   "D-127 (final run, release): an idle writer socket does not keep its largest frame's buffer",
   () => {
     const N = 10;
