@@ -3,7 +3,7 @@ import { authCookie } from "../../src/auth.js";
 import { addCollaborator, createProject, createUser, openDb, type Db } from "../../src/db.js";
 import { request } from "../../src/http.js";
 import { startServer, type TestServer } from "../../src/server.js";
-import { historyRows, waitForHistory, patch } from "../../src/history.js";
+import { historyRows, keptText, waitForHistory, patch } from "../../src/history.js";
 
 let server: TestServer;
 let db: Db;
@@ -239,12 +239,18 @@ describe("history group details", () => {
           diffType: "create",
           unifiedDiff: patch("a.typ", "@@ -0,0 +1,2 @@\n+one\n+TWO\n"),
           tooLarge: false,
+          before: null,
+          after: keptText("one\nTWO\n"),
+          interrupted: false,
         },
         {
           filePath: "b.typ",
           diffType: "create",
           unifiedDiff: patch("b.typ", "@@ -0,0 +1,1 @@\n+bee\n"),
           tooLarge: false,
+          before: null,
+          after: keptText("bee\n"),
+          interrupted: false,
         },
       ],
     });

@@ -4,7 +4,8 @@ import type { HistoryGroup } from "@/lib/api";
 interface Props {
   groups: HistoryGroup[];
   selectedGroupId: string | null;
-  onSelectGroup: (groupId: string) => void;
+  /** Shows a group, and in it the file `path` if one was picked. */
+  onSelectGroup: (group: HistoryGroup, path?: string) => void;
   loading: boolean;
   fileFilter: string | null;
   onClearFileFilter: () => void;
@@ -36,6 +37,8 @@ function sourceLabel(source: string): { text: string; className: string } {
       return { text: "New File", className: "bg-diff-add text-success" };
     case "file_delete":
       return { text: "Deleted", className: "bg-diff-remove text-danger" };
+    case "revert":
+      return { text: "Restored", className: "bg-well text-muted" };
     default:
       return { text: "Edit", className: "bg-well text-muted" };
   }
@@ -117,7 +120,7 @@ export const HistoryTimeline = memo(function HistoryTimeline({
                   className={`cursor-pointer border-b border-hairline px-3 py-2 transition-colors ${
                     isSelected ? "bg-selection" : "hover:bg-ink/[.06]"
                   }`}
-                  onClick={() => onSelectGroup(group.groupId)}
+                  onClick={() => onSelectGroup(group)}
                 >
                   <div className="flex items-center gap-2">
                     {group.avatarUrl ? (
@@ -148,20 +151,22 @@ export const HistoryTimeline = memo(function HistoryTimeline({
                     )}
                   </div>
 
-                  <div className="mt-1 ml-7 flex flex-wrap gap-x-2 gap-y-0.5">
-                    {group.changedFiles.slice(0, 6).map((f) => {
+                  <div className="mt-1 ml-7 flex max-h-40 flex-wrap gap-x-2 gap-y-0.5 overflow-y-auto">
+                    {(isSelected ? group.changedFiles : group.changedFiles.slice(0, 6)).map((f) => {
                       const icon = diffTypeIcon(f.diffType);
                       return (
-                        <span
+                        <button
                           key={f.path}
-                          className="flex items-center gap-1 text-[11px] text-muted"
+                          title={f.path}
+                          onClick={(e) => { e.stopPropagation(); onSelectGroup(group, f.path); }}
+                          className="flex items-center gap-1 text-[11px] text-muted hover:text-ink pointer-coarse:min-h-8"
                         >
                           <span className={`font-mono text-[10px] ${icon.className}`}>{icon.char}</span>
                           <span>{f.path.split("/").pop()}</span>
-                        </span>
+                        </button>
                       );
                     })}
-                    {group.changedFiles.length > 6 && (
+                    {!isSelected && group.changedFiles.length > 6 && (
                       <span className="text-[10px] text-subtle">
                         +{group.changedFiles.length - 6} more
                       </span>

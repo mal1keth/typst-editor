@@ -27,6 +27,8 @@ const fileEntry: HistoryFileEntry = {
 };
 const diff = "--- a\n+++ b\n@@ -1,2 +1,2 @@\n same\n-old\n+new\n\\ No newline at end of file";
 
+const kept = { tooLarge: false, before: "aa", after: "bb", interrupted: false };
+
 let root: Root;
 let host: HTMLElement;
 const settled = () => new Promise((resolve) => setTimeout(resolve, 0));
@@ -37,7 +39,7 @@ const click = (tag: string, text: string) =>
   });
 const render = (props: Partial<Parameters<typeof HistoryView>[0]> = {}) =>
   act(async () => {
-    root.render(<HistoryView projectId="p" selectedFile="main.typ" fileFilter={null} onClearFileFilter={() => {}} onClose={() => {}} {...props} />);
+    root.render(<HistoryView projectId="p" selectedFile="main.typ" fileFilter={null} onClearFileFilter={() => {}} onSelectFile={() => {}} onRestored={() => {}} onClose={() => {}} {...props} />);
     await settled();
   });
 
@@ -47,7 +49,7 @@ beforeEach(() => {
   vi.spyOn(api.history, "forFile").mockResolvedValue([fileEntry]);
   vi.spyOn(api.history, "group").mockImplementation(async (_project, groupId) => ({
     groupId,
-    entries: [{ filePath: "main.typ", diffType: "modify", unifiedDiff: groupId === "g1" ? diff : null, tooLarge: false }],
+    entries: [{ filePath: "main.typ", diffType: "modify", unifiedDiff: groupId === "g1" ? diff : null, ...kept }],
   }));
   host = document.body.appendChild(document.createElement("div"));
   root = createRoot(host);
@@ -84,14 +86,14 @@ describe("HistoryView", () => {
     await render();
     expect(host.textContent).toContain("Loading…");
     await click("span", "Bo");
-    await act(async () => late({ groupId: "g1", entries: [{ filePath: "main.typ", diffType: "modify", unifiedDiff: diff, tooLarge: false }] }));
+    await act(async () => late({ groupId: "g1", entries: [{ filePath: "main.typ", diffType: "modify", unifiedDiff: diff, ...kept }] }));
     expect(host.textContent).toContain("No diff available");
   });
 
   it("shows every diff of a group, a removed line of dashes too, and says what was left out", async () => {
     const patch = (hunk: string) => `Index: main.typ\n===\n--- main.typ\t\n+++ main.typ\t\n${hunk}`;
     const unifiedDiff = patch("@@ -1,1 +1,1 @@\n---\n+a\n") + patch("@@ -1,1 +1,1 @@\n-a\n+b\n");
-    vi.mocked(api.history.group).mockResolvedValue({ groupId: "g1", entries: [{ filePath: "main.typ", diffType: "modify", unifiedDiff, tooLarge: true }] });
+    vi.mocked(api.history.group).mockResolvedValue({ groupId: "g1", entries: [{ filePath: "main.typ", diffType: "modify", unifiedDiff, ...kept, tooLarge: true, before: null }] });
     await render();
     const rows = [...host.querySelectorAll(".font-mono > div")].map((row) => row.textContent);
     expect(rows).toEqual(["@@ -1,1 +1,1 @@", "1---", "1+a", "@@ -1,1 +1,1 @@", "1-a", "1+b"]);
@@ -111,5 +113,43 @@ describe("HistoryView", () => {
     expect(host.textContent).toContain("Edit History");
     expect(host.textContent).toContain("Ann");
     expect(api.history.list).toHaveBeenCalledOnce();
+  });
+
+  it("restores the version before a group, then shows the new entry", async () => {
+    const onRestored = vi.fn();
+    const revert = vi.spyOn(api.history, "revert").mockResolvedValue({ groupId: "g3", created: false });
+    await render({ onRestored });
+    // Somebody saved right after the restore: their group comes first, the restore's is shown.
+    vi.mocked(api.history.list).mockResolvedValue([group("g4", "Di"), { ...group("g3", "Cy"), source: "revert" }, group("g1", "Ann")]);
+    await click("button", "Restore the version before");
+    expect(revert).toHaveBeenCalledWith("p", "main.typ", "aa");
+    expect(onRestored).toHaveBeenCalledWith("main.typ", false);
+    expect(api.history.group).toHaveBeenLastCalledWith("p", "g3", "main.typ");
+    expect(host.textContent).toContain("Restored. To undo it, restore the version before.");
+
+    revert.mockRejectedValue(new Error("This version is no longer in the history"));
+    await click("button", "Restore this version");
+    expect(revert).toHaveBeenLastCalledWith("p", "main.typ", "bb");
+    expect(host.textContent).toContain("no longer in the history");
+    expect(onRestored).toHaveBeenCalledOnce();
+  });
+
+  it("says what the version before is when something else changed the file in between", async () => {
+    vi.mocked(api.history.group).mockResolvedValue({ groupId: "g1", entries: [{ filePath: "main.typ", diffType: "modify", unifiedDiff: diff, ...kept, interrupted: true }] });
+    await render();
+    expect(host.textContent).toContain("before the last part of these changes");
+  });
+
+  it("offers a deleted file's last text, found through the file's name in the timeline", async () => {
+    const onSelectFile = vi.fn();
+    vi.mocked(api.history.list).mockResolvedValue([group("g1", "Ann"), { ...group("g2", "Bo"), changedFiles: [{ path: "a.typ", diffType: "delete" }, { path: "gone.typ", diffType: "delete" }] }]);
+    vi.mocked(api.history.group).mockResolvedValue({ groupId: "g2", entries: [{ filePath: "gone.typ", diffType: "delete", unifiedDiff: diff, ...kept, after: null }] });
+    await render({ onSelectFile });
+    await click("span", "Bo");
+    expect(onSelectFile).toHaveBeenLastCalledWith("a.typ");
+    await click("button", "−gone.typ");
+    expect(onSelectFile).toHaveBeenLastCalledWith("gone.typ");
+    await render({ onSelectFile, selectedFile: "gone.typ" });
+    expect([...host.querySelectorAll("button")].map((b) => b.textContent).filter((t) => t?.startsWith("Restore"))).toEqual(["Restore the version before"]);
   });
 });

@@ -343,7 +343,7 @@ describe('pull', () => {
       { cookie: oCookie },
     );
     expect(detail.status).toBe(200);
-    expect(detail.json<{ entries: unknown[] }>().entries).toEqual([
+    expect(detail.json<{ entries: unknown[] }>().entries).toMatchObject([
       {
         filePath: 'main.typ',
         diffType: 'create',

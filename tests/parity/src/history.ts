@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { inflateSync } from "node:zlib";
 import type { Db } from "./db.js";
 import { until } from "./ws.js";
@@ -6,6 +7,9 @@ import { until } from "./ws.js";
 export function patch(path: string, hunks: string): string {
   return `Index: ${path}\n${"=".repeat(67)}\n--- ${path}\t\n+++ ${path}\t\n${hunks}`;
 }
+
+/** How the history names a kept text. */
+export const keptText = (text: string) => createHash("sha256").update(text).digest("hex");
 
 /** History may be written after the response: waits until the project has `n` entries. */
 export function waitForHistory(db: Db, projectId: string, n: number): Promise<void> {

@@ -2568,3 +2568,24 @@ A very large file keeps less history than before: 64 MB hold about 40 groups of 
 Compared with diffs plus a full text now and then, on 5 MB of paper text with 60 saves in five minutes: 5 KB a group
 against about 50 KB for a 20 KB document, 1.5 MB against 50 KB plus the full texts for a 5 MB one; 0.1 ms and 50 ms a save.
 Why: the panel could show only one save's diff of a group, and no old text could be put together again.
+
+## D-505: A text of the history can be put back
+Decision:
+1. `POST /api/projects/<id>/history/revert {path, text}` writes a kept text of the project (named by its SHA-256, which
+   the group's detail gives as `before` and `after`) into the file. It is called revert in the code because "restore"
+   there means unsaved typing that comes back over the socket.
+2. It is a save like any other (D-300, D-301): under the project lock, unsaved typing goes to the disk and the history first,
+   the path, guest, quota and disk checks are those of a file save, and open tabs get the text. The file keeps the line
+   endings it has now; a file that was gone comes back with "\n".
+3. It gets an entry and a group of its own, source `revert`. So undoing it is putting back the version before it,
+   or deleting a file that was gone. What the same person types next starts a new group. When the file already has the
+   text, line endings aside, nothing is written or recorded.
+4. Whoever may write to the project can do it, signed in or as its guest owner. Share-link visitors cannot: they do not
+   see the history either.
+5. The panel offers the version after a group and the one before it. If something else changed the file in the middle of
+   a group, "before" is the text before the group's last part, and the panel says so.
+6. A folder, or a file where one of the path's folders was, or a file that is no longer text, is a 409 that says what to do; a text pruned meanwhile is a 404.
+Limits: entries from before D-504 and texts D-504.4 does not keep have a diff only. Deleting a folder records no
+entries for its files, and a full GitHub pull none for the texts it replaces; what those files held comes back only as far as
+earlier entries kept it.
+Why: the history showed a lost text without giving it back.

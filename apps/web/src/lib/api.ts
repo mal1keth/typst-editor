@@ -189,6 +189,12 @@ export const api = {
       request<HistoryGroupDetail>(`/projects/${projectId}/history/group/${groupId}?path=${encodeURIComponent(path)}`),
     forFile: (projectId: string, path: string) =>
       request<HistoryFileEntry[]>(`/projects/${projectId}/history/file/${encodeFilePath(path)}?limit=100`),
+    /** Puts an old text back into its file; `groupId` is the new entry, null when nothing changed. `created`: the file was gone. */
+    revert: (projectId: string, path: string, text: string) =>
+      request<{ groupId: string | null; created: boolean }>(`/projects/${projectId}/history/revert`, {
+        method: "POST",
+        body: JSON.stringify({ path, text }),
+      }),
   },
   // Anonymous access via share token (no auth required)
   shared: {
@@ -356,7 +362,7 @@ export interface HistoryGroup {
   userId: string | null;
   displayName: string;
   avatarUrl: string | null;
-  source: "edit" | "github_pull" | "file_create" | "file_delete";
+  source: "edit" | "github_pull" | "file_create" | "file_delete" | "revert";
   summary: string | null;
   changedFiles: Array<{ path: string; diffType: string }>;
   createdAt: string;
@@ -371,6 +377,11 @@ export interface HistoryGroupDetail {
     unifiedDiff: string | null;
     /** The diff leaves out changes too large to show. */
     tooLarge: boolean;
+    /** The texts before and after the change, for `history.revert`; null when they are not kept. */
+    before: string | null;
+    after: string | null;
+    /** Something else changed the file in between: `before` is the text before the last part of the change. */
+    interrupted: boolean;
   }>;
 }
 

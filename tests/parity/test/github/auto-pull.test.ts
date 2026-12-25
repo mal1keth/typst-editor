@@ -209,7 +209,7 @@ describe('POST /api/github/projects/:id/github/auto-pull', () => {
     );
     expect(grp.status).toBe(200);
     const entries = grp.json<{ entries: { filePath: string; diffType: string; unifiedDiff: string }[] }>().entries;
-    expect(entries).toEqual([
+    expect(entries).toMatchObject([
       {
         filePath: 'chapters/two.typ',
         diffType: 'create',
