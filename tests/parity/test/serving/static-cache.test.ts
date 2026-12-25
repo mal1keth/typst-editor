@@ -198,7 +198,7 @@ describe("precompressed negotiation", () => {
     expect(res.body.length).toBe(0);
   });
 
-  it("answers a missing hashed asset exactly as Node does", async () => {
+  it("answers a missing hashed asset with a plain 404, not stored", async () => {
     const res = await request(S, "GET", "/assets/does-not-exist-abc123.js");
     expect(res.status).toBe(404);
     expect(res.headers["content-type"]).toBe("text/plain; charset=UTF-8");

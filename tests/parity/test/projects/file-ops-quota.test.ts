@@ -1,4 +1,4 @@
-// Rust only (D-443.5): upload and duplicate check the account quota. Node has neither route.
+// D-443.5: upload and duplicate check the account quota.
 //
 // Arithmetic (ACCOUNT_QUOTA_MB=1, so 1048576 bytes): write_cost counts a non-text file's bytes once and
 // every new file or folder at least 4096 bytes (one block).
@@ -9,7 +9,6 @@ import { authCookie } from "../../src/auth.js";
 import { createProject, createUser, openDb, projectDir, type Db } from "../../src/db.js";
 import { request } from "../../src/http.js";
 import { startServer, stopAll, type TestServer } from "../../src/server.js";
-import { TARGET } from "../../src/target.js";
 
 const KB = 1024;
 const MB = 1024 * KB;
@@ -19,7 +18,7 @@ const QUOTA = {
   code: "quota_exceeded",
 };
 
-describe.skipIf(TARGET !== "rust")("upload and duplicate check the account quota", () => {
+describe("upload and duplicate check the account quota", () => {
   let server: TestServer;
   let db: Db;
 
@@ -138,7 +137,7 @@ describe.skipIf(TARGET !== "rust")("upload and duplicate check the account quota
 
 // D-447.1: refused writes must not lower the cached usage. A non-growing check used to lower the cache before
 // the write budget refused the write, so repeated refused uploads walked the cached figure down.
-describe.skipIf(TARGET !== "rust")("refused uploads never lower the account usage", () => {
+describe("refused uploads never lower the account usage", () => {
   let server: TestServer;
   let db: Db;
 

@@ -14,10 +14,9 @@ import {
 import { startGithubMock, type GithubMock } from '../../src/github-mock.js';
 import { request } from '../../src/http.js';
 import { startServer, stopAll, type TestServer } from '../../src/server.js';
-import { TARGET } from '../../src/target.js';
 import { FakeGithub, decodedRef, gitBlobSha, type FakeRequest } from './fake-github.js';
 
-// Stage C (D-410, D-411, D-412, D-413): Rust-only rows; Node keeps the old behaviour.
+// Safe pulls and pushes: D-410, D-411, D-412, D-413.
 const OWNER_TOKEN = 'gho_owner';
 const READER_TOKEN = 'gho_reader';
 
@@ -34,7 +33,6 @@ let rCookie: string;
 let seq = 0;
 
 beforeAll(async () => {
-  if (TARGET !== 'rust') return;
   mock = await startGithubMock();
   fake = new FakeGithub(mock);
   server = await startServer({ env: { GITHUB_API_URL: mock.apiUrl } });
@@ -50,7 +48,6 @@ beforeAll(async () => {
 });
 
 afterAll(async () => {
-  if (TARGET !== 'rust') return;
   db.close();
   await stopAll();
   await mock.close();
@@ -119,7 +116,7 @@ function linked(
   });
 }
 
-describe.skipIf(TARGET !== 'rust')('manual pull stages its download (D-410)', () => {
+describe('manual pull stages its download (D-410)', () => {
   beforeAll(freshOwner);
   it('A1: a failed download leaves the project as it was', async () => {
     fake.addRepo('octo/a1');
@@ -241,7 +238,7 @@ describe.skipIf(TARGET !== 'rust')('manual pull stages its download (D-410)', ()
   });
 });
 
-describe.skipIf(TARGET !== 'rust')('GET pull/preview (D-410)', () => {
+describe('GET pull/preview (D-410)', () => {
   beforeAll(freshOwner);
   it('B1: lists the unpushed files a pull would replace or remove', async () => {
     fake.addRepo('octo/b1');
@@ -327,7 +324,7 @@ describe.skipIf(TARGET !== 'rust')('GET pull/preview (D-410)', () => {
   });
 });
 
-describe.skipIf(TARGET !== 'rust')('auto-pull keeps local work (D-411)', () => {
+describe('auto-pull keeps local work (D-411)', () => {
   beforeAll(freshOwner);
   it('C1, C2: a diverged auto-pull applies nothing (D-415.2)', async () => {
     fake.addRepo('octo/c');
@@ -374,7 +371,7 @@ describe.skipIf(TARGET !== 'rust')('auto-pull keeps local work (D-411)', () => {
   });
 });
 
-describe.skipIf(TARGET !== 'rust')('truncated trees are refused (D-415.4)', () => {
+describe('truncated trees are refused (D-415.4)', () => {
   beforeAll(freshOwner);
   it('E1: manual pull and auto-pull write nothing', async () => {
     const repo = fake.addRepo('octo/e1');
@@ -397,7 +394,7 @@ describe.skipIf(TARGET !== 'rust')('truncated trees are refused (D-415.4)', () =
   });
 });
 
-describe.skipIf(TARGET !== 'rust')('push to a new branch (D-412)', () => {
+describe('push to a new branch (D-412)', () => {
   beforeAll(freshOwner);
   function diverged(repo: string): { c1: string; c2: string; P: string } {
     fake.addRepo(repo);
@@ -520,7 +517,7 @@ describe.skipIf(TARGET !== 'rust')('push to a new branch (D-412)', () => {
   });
 });
 
-describe.skipIf(TARGET !== 'rust')('re-linking resets the sync point; the sync limiter (D-437)', () => {
+describe('re-linking resets the sync point; the sync limiter (D-437)', () => {
   beforeAll(freshOwner);
   const link = (p: string, json: unknown) =>
     request(server, 'POST', `/api/github/projects/${p}/github/link`, { cookie: oCookie, json });

@@ -4,7 +4,6 @@
   "type": "module",
   "scripts": {
     "test": "vitest run",
-    "test:rust": "PARITY_TARGET=rust vitest run",
     "type-check": "tsc --noEmit",
     "lint": "eslint ."
   },

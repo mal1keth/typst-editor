@@ -1,6 +1,6 @@
 // D-117 (R5-L): frames in flight are charged at 8x their bytes in the memory ledger, and the process in-flight cap
 // defaults to min(configured, budget / 8). The review's repro: 32 documents each processing one ~7 MB frame took RSS
-// to 1,643 MB, over the 1,536 MB budget. Rust-only, release build, HEAVY_EXCLUSIVE, run once at the end (D-112):
+// to 1,643 MB, over the 1,536 MB budget. Release build, HEAVY_EXCLUSIVE, run once at the end (D-112):
 //   HEAVY_EXCLUSIVE=1 bash .swarm/heavy.sh (build release first) then
 //   RUST_SERVER_BIN=rust-server/target/release/typst-editor-server PARITY_FINAL_RUN=1 vitest run test/ws/resources-inflight.test.ts
 // 32 documents each get one ~7 MB update frame at once; the server's RSS, sampled every 50 ms until every document has
@@ -13,7 +13,6 @@ import * as Y from "yjs";
 import { authCookie } from "../../src/auth.js";
 import { createProject, createUser, openDb, type Db } from "../../src/db.js";
 import { startServer, stopAll, type TestServer } from "../../src/server.js";
-import { TARGET } from "../../src/target.js";
 import { connectV3, savedUpTo3, updateV3, type V3Conn } from "../../src/ws3.js";
 import { connect, docText, serverText, updateFrame, type WsConn } from "../../src/ws.js";
 
@@ -46,7 +45,7 @@ function bigUpdate(): { update: Uint8Array; text: string } {
   return { update: Y.encodeStateAsUpdate(doc), text: docText(doc) };
 }
 
-describe.skipIf(TARGET === "node" || process.env.PARITY_FINAL_RUN !== "1")("D-117 (release): RSS with 32 frames of ~7 MB in flight", () => {
+describe.skipIf(process.env.PARITY_FINAL_RUN !== "1")("D-117 (release): RSS with 32 frames of ~7 MB in flight", () => {
   let server: TestServer;
   let db: Db;
   let ownerId: string;
@@ -146,7 +145,7 @@ function report(line: string): void {
   if (file) appendFileSync(file, `${line}\n`);
 }
 
-describe.skipIf(TARGET === "node" || process.env.PARITY_FINAL_RUN !== "1")("D-215/D-216 (release, v3): RSS with 32 binary frames of ~7 MB in flight", () => {
+describe.skipIf(process.env.PARITY_FINAL_RUN !== "1")("D-215/D-216 (release, v3): RSS with 32 binary frames of ~7 MB in flight", () => {
   let server: TestServer;
   let db: Db;
   let ownerId: string;
@@ -248,7 +247,7 @@ function adversarial(n: number): Uint8Array {
   return out;
 }
 
-describe.skipIf(TARGET === "node" || process.env.PARITY_FINAL_RUN !== "1")("D-215 (release, v3): RSS with 16 scan-expanding frames of ~8 MB", () => {
+describe.skipIf(process.env.PARITY_FINAL_RUN !== "1")("D-215 (release, v3): RSS with 16 scan-expanding frames of ~8 MB", () => {
   let server: TestServer;
   let db: Db;
   const conns: V3Conn[] = [];

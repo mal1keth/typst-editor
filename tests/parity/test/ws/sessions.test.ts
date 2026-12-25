@@ -1,6 +1,4 @@
-// Parity: sessions and save acknowledgements (plan §1 H6, S1, S3, C7, L5). Ports the raw-socket parts of
-// apps/server/test/ws-reconnect.test.ts:834-997 ("sessions") and ws-review.test.ts:286-341 ("diskHash") and
-// :533-561 ("applied seqs"). The savedSeqs limits that need a hook are in UNIT_ONLY.md.
+// Sessions and save acknowledgements, over raw sockets.
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -17,7 +15,6 @@ import {
   type Db,
 } from "../../src/db.js";
 import { startServer, stopAll, type TestServer } from "../../src/server.js";
-import { TARGET } from "../../src/target.js";
 import { restart } from "../../src/web-client.js";
 import { connect, docText, settle, syncDoc, textHash, until, updateFrame, type ConnectOptions, type WsConn } from "../../src/ws.js";
 
@@ -373,11 +370,11 @@ describe("S3: diskHash and saved (ws-review.test.ts)", () => {
     expect(disk(keep, projectId, "new.typ")).toBe("new");
   });
 
-  it("D-203: a writer's update with a seq is answered by `applied` before `saved` on Rust, never on Node", async () => {
+  it("D-203: a writer's update with a seq is answered by `applied` before `saved`", async () => {
     const { projectId } = await owned(keep);
     const raw = open(keep, projectId, { session: "tab-applied-01234" });
     const sync = await raw.next("sync");
-    expect(sync.ackApplied).toBe(TARGET === "rust" ? true : undefined);
+    expect(sync.ackApplied).toBe(true);
     const doc = syncDoc(sync);
     const before = Y.encodeStateVector(doc);
     doc.getText("content").insert(0, "A");
@@ -386,13 +383,9 @@ describe("S3: diskHash and saved (ws-review.test.ts)", () => {
     const saved = await raw.next("saved", { after: from, ms: 5000 });
     expect(saved.seq).toBe(5);
     const types = raw.messages.slice(from).map((m) => m.type);
-    if (TARGET === "rust") {
-      expect(types.indexOf("applied")).toBeGreaterThanOrEqual(0);
-      expect(types.indexOf("applied")).toBeLessThan(types.indexOf("saved"));
-      expect(raw.messages.slice(from).find((m) => m.type === "applied")?.seq).toBe(5);
-    } else {
-      expect(types).not.toContain("applied");
-    }
+    expect(types.indexOf("applied")).toBeGreaterThanOrEqual(0);
+    expect(types.indexOf("applied")).toBeLessThan(types.indexOf("saved"));
+    expect(raw.messages.slice(from).find((m) => m.type === "applied")?.seq).toBe(5);
     raw.terminate();
   });
 
@@ -424,7 +417,7 @@ describe("S3: diskHash and saved (ws-review.test.ts)", () => {
   });
 });
 
-describe("applied seqs (ws-review.test.ts:533)", () => {
+describe("applied seqs", () => {
   it("a session whose socket closed is dropped by the next save, and its saved seq still reported", async () => {
     const { projectId } = await owned(timer);
     const a = open(timer, projectId, { session: "tab-a-012345678" });

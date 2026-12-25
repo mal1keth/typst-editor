@@ -282,7 +282,7 @@ describe("schema: guests and templates", () => {
     expect(row.display_name).toBe("Guest");
   });
 
-  it("a fresh database has the Node schema", async () => {
+  it("a fresh database has the same schema", async () => {
     const fresh = await startServer();
     const fdb = openDb(fresh);
     try {
