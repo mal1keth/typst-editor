@@ -89,7 +89,8 @@ it.each([
   expect(state()).toEqual(DRAWN);
   expect(made.map((w) => w.terminated)).toEqual(plan.map((what) => what !== "works"));
   await wait(120_000);
-  expect(made.at(-1)!.sent.filter((type) => type === "compile")).toHaveLength(1);
+  // The second has the editor's text, which may be newer than the files loaded for the first.
+  expect(made.at(-1)!.sent.filter((type) => type === "compile")).toHaveLength(2);
 });
 
 it("tries again at once when the browser is online again", async () => {

@@ -738,7 +738,8 @@ export function EditorLayout({
         savedContentRef.current.set(path, text);
         setModifiedFiles((prev) => withModified(prev, path, false));
         instant.forget(path);
-        if (path === useProjectStore.getState().activeFilePath) remountEditorWith(text);
+        const now = useProjectStore.getState();
+        if (now.currentProject?.id === currentProject.id && now.activeFilePath === path) remountEditorWith(text);
       } catch {
         // Ignore errors
       }

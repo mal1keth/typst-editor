@@ -373,13 +373,18 @@ export function useTypstCompiler(
         lastCompileMsRef.current = performance.now() - t0;
 
         if (needsMount) needsMountRef.current = false;
+        const allLoaded = () => {
+          setLoadFailures(0);
+          // Files loaded at last don't have what was typed meanwhile: compile once more, with the editor's text.
+          if (needsMount && loadFailures > 0) compileGuardRef.current.pending = true;
+        };
         if (needsReset) needsResetRef.current = false;
 
         if (result.success && result.result) {
           const r = await getRenderer().catch((e) => {
             throw new LoadError(`Preview renderer: ${e}`, false);
           });
-          setLoadFailures(0);
+          allLoaded();
           const pagesInfo = perf?.begin("tp:pages-info");
           let live: LiveDoc | null = null;
           let fullFailed = false;
@@ -437,7 +442,7 @@ export function useTypstCompiler(
           });
           setError(null);
         } else {
-          setLoadFailures(0);
+          allLoaded();
           // If the user typed more while compiling, this result is stale.
           if (compileGuardRef.current.pending) {
             perf?.mark("tp:stale-skip", { seq });
