@@ -144,8 +144,7 @@ impl Actor {
             epoch: self.epoch,
             text,
             seqs: self.applied_seqs.clone(),
-            editors: self.recent_editors.iter().map(|u| u.user_id.clone()).collect(),
-            first_editor: self.recent_editors.first().map(|u| u.user_id.clone()),
+            first_editor: self.recent_editors.first().cloned(),
             edited_after: Vec::new(),
             lock,
             cancel: Some(cancel_tx),
@@ -221,19 +220,13 @@ impl Actor {
         self.acknowledge(&acked);
         // A restore while this save ran recorded the unsaved text itself (record_restore).
         if f.epoch == self.epoch {
-            if f.old != f.text && !f.editors.is_empty() {
-                self.history.save(self.edit(f.first_editor.clone(), &f.old, &f.text, None, false));
+            if let Some(editor) = f.first_editor.clone().filter(|_| f.old != f.text) {
+                self.history.save(self.edit(editor, &f.old, &f.text, None, false));
             }
             self.previous_content = f.text.clone();
         }
         // Only those who edited while this save ran stay, in order.
-        let mut kept = Vec::with_capacity(f.edited_after.len());
-        for id in &f.edited_after {
-            if let Some(k) = self.recent_editors.iter().position(|u| &u.user_id == id) {
-                kept.push(self.recent_editors.swap_remove(k));
-            }
-        }
-        self.recent_editors = kept;
+        self.recent_editors = f.edited_after.iter().filter(|e| self.recent_editors.contains(e)).cloned().collect();
         self.dirty = self.version != f.version;
         self.disk_behind = false;
     }
@@ -321,7 +314,7 @@ impl Actor {
         self.start_persist(vec![(held, reply)]);
     }
 
-    /// A history entry by `user_id` for this file.
+    /// A history entry for this file by `user_id`, or by a visitor with the share link (None).
     pub(super) fn edit(&self, user_id: Option<String>, old: &str, new: &str, summary: Option<&str>, new_group: bool) -> RecordEdit {
         RecordEdit {
             project_id: self.env.project_id.clone(),

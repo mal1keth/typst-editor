@@ -2597,3 +2597,19 @@ Why: the history showed a lost text without giving it back.
    compiler worker drops an older, smaller copy of them, and rewords Typst's "failed to load file (access denied)", for the
    preview and Download PDF. Typst doesn't say which file it means, nor whether it exists, so the message says that the file
    doesn't exist or is one of those left out, and names them.
+
+## D-507: Edits through a share link are in the history
+Decision:
+1. What somebody types through a write link without an account is recorded like other edits, with no user; the panel calls
+   the author "Someone with the share link". Before, a save with nobody else typing in it was not recorded.
+2. All such edits of a project share one open group (D-504.3), whoever made them: telling the visitors apart would need
+   something stored about them, or a new group with its own texts at every reconnect. No address, session, link or token goes into the history.
+3. An entry has no user for no other reason: accounts are not deleted, and signing in moves a guest's entries to the
+   account. Only a guest gone after 30 days leaves entries without a user in other people's projects, and got into those by a
+   share link.
+4. Visitors' entries count towards the project's history budget and the owner's storage like others. When the budget is
+   passed, theirs are deleted first, so a visitor without an account cannot push out the owner's history. Somebody signed
+   in, a guest account too, who uses the link still can, as before: their entries carry their name and go by age like the owner's.
+Limits: when several people type between two saves, the entry names the first of them, visitors now included; so a
+visitor's words can stand under an account's name, or the other way round.
+Why: the owner could not see, or put back, what a link had let somebody change.

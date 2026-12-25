@@ -447,6 +447,7 @@ impl Actor {
         if applied.failed || applied.pending {
             // Relay what integrated, close the sender, no seq.
             if let Some(u) = &applied.integrated {
+                self.note_editor(i);
                 self.broadcast_update(Some(i), u, None);
             }
             tracing::warn!(
@@ -519,16 +520,8 @@ impl Actor {
             let user = self.conns[i].user.as_ref().map(|u| u.user_id.clone());
             let seq_key = self.conns[i].seq_key.clone();
             self.record_restore(&before, &after, user, replaced, &seq_key);
-        } else if let Some(u) = self.conns[i].user.clone() {
-            // An edit that lands while a save is in flight keeps its editor past that write.
-            if let Some(f) = self.inflight.as_mut() {
-                if !f.edited_after.contains(&u.user_id) {
-                    f.edited_after.push(u.user_id.clone());
-                }
-            }
-            if !self.recent_editors.iter().any(|e| e.user_id == u.user_id) {
-                self.recent_editors.push(u);
-            }
+        } else if integrated.is_some() {
+            self.note_editor(i);
         }
         if integrated.is_none() {
             // D-203: a writer's frame that changed nothing still arms a save a dirty document lacks.
@@ -560,11 +553,25 @@ impl Actor {
         }
     }
 
+    /// The socket's user, or a visitor (None), changed the text: the next save's entry may be theirs.
+    fn note_editor(&mut self, i: usize) {
+        let editor = self.conns[i].user.as_ref().map(|u| u.user_id.clone());
+        // An edit that lands while a save is in flight keeps its editor past that write.
+        if let Some(f) = self.inflight.as_mut() {
+            if !f.edited_after.contains(&editor) {
+                f.edited_after.push(editor.clone());
+            }
+        }
+        if !self.recent_editors.contains(&editor) {
+            self.recent_editors.push(editor);
+        }
+    }
+
     /// The history of a restore: the unsaved part by the first editor, then the restore.
     fn record_restore(&mut self, before: &str, after: &str, user: Option<String>, replaced: bool, seq_key: &str) {
         let previous = std::mem::replace(&mut self.previous_content, after.to_owned());
         self.epoch += 1;
-        let first = self.recent_editors.first().map(|u| u.user_id.clone());
+        let first = self.recent_editors.first().cloned().flatten();
         self.recent_editors.clear();
         let unsaved = (previous != before).then(|| self.edit(first, &previous, before, None, false));
         let summary = replaced.then_some(RESTORE_SUMMARY);

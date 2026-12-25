@@ -323,7 +323,7 @@ describe("file history", () => {
     expect(await getJson(`/api/projects/${P}/history/file/zzz.typ`)).toEqual([]);
   });
 
-  it("rows without a user show as Unknown", async () => {
+  it("rows without a user came through a share link", async () => {
     const P = newProject();
     db.prepare(
       "INSERT INTO edit_history (id, project_id, user_id, source, summary, group_id) VALUES ('h-null-1', ?, NULL, 'edit', NULL, 'g-null')",
@@ -340,7 +340,7 @@ describe("file history", () => {
       {
         groupId: "g-null",
         userId: null,
-        displayName: "Unknown",
+        displayName: "Someone with the share link",
         avatarUrl: null,
         source: "edit",
         summary: null,
@@ -353,7 +353,7 @@ describe("file history", () => {
       {
         groupId: "g-null",
         userId: null,
-        displayName: "Unknown",
+        displayName: "Someone with the share link",
         avatarUrl: null,
         source: "edit",
         diffType: "modify",

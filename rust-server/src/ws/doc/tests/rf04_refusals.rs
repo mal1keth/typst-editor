@@ -141,6 +141,32 @@ async fn rf04_unread_editor_dropped_after_write() {
     shutdown(&tx).await;
 }
 
+/// D-507: a visitor with a write link is an editor like the others, but only by changing the text.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rf04_a_visitors_edits_are_their_own() {
+    let w = world();
+    let tx = spawn_doc(&w, 1, 100, 60_000, "");
+    let visitor = Tab::of(attach(&tx, 1, None, Permission::Write).await, 11).await;
+    let mut a = open(&tx, 2, "u", 12).await;
+    // The visitor's whole state again, with nothing new in it, takes no credit for the next edit.
+    visitor.edit(&tx, 0, "", 1);
+    a.edit(&tx, 0, "u", 1);
+    saved_seq(&mut a, 1).await;
+    // The visitor's save waits on the guard while u types on.
+    visitor.edit(&tx, 5, "v", 2);
+    let g = w.st.project_locks.lock("p").await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    a.edit(&tx, 0, "u", 2);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    drop(g);
+    saved_seq(&mut a, 2).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(disk(&w).as_deref(), Some("uuHellov"));
+    let users: Vec<Option<String>> = history_rows(&w).await.into_iter().map(|(u, _)| u).collect();
+    assert_eq!(users, [Some("u".to_owned()), None, Some("u".to_owned())]);
+    shutdown(&tx).await;
+}
+
 /// M3: a file that cannot be read (a directory) answers `Refused` and queues no close on the
 /// socket; the route closes it 1008 with no presence.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
