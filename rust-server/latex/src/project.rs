@@ -18,7 +18,7 @@ pub struct Project {
     by_lower: HashMap<String, u16>,
 }
 
-fn ext(path: &str) -> &str {
+pub fn ext(path: &str) -> &str {
     path.rsplit('/').next().and_then(|n| n.rsplit_once('.')).map_or("", |(_, e)| e)
 }
 
@@ -41,6 +41,7 @@ fn decode(b: &[u8]) -> String {
     };
     let s = if s.contains('\r') { s.replace("\r\n", "\n").replace('\r', "\n") } else { s };
     // Control characters and the private-use characters the writer uses as marks have no place in the text.
+    let s = s.replace(['\u{2028}', '\u{2029}'], " ");
     s.replace(|c: char| c.is_control() && c != '\n' && c != '\t' || ('\u{e000}'..='\u{e0ff}').contains(&c), "")
 }
 

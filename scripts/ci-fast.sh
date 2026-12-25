@@ -97,8 +97,9 @@ if [ "$web" = true ]; then
       *) echo "note: CI checks the templates with Typst $pinned; this is $(typst --version)" ;;
     esac
     step "templates/check.sh" bash templates/check.sh
+    step "what the LaTeX converter writes" bash rust-server/latex/tests/compile.sh
   else
-    skip "templates/check.sh (no typst on PATH)"
+    skip "templates/check.sh and the LaTeX converter's output (no typst on PATH)"
   fi
 fi
 
