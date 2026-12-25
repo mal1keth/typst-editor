@@ -1,7 +1,7 @@
 # Chained merge runs and cuts inside surrogate pairs: two yrs costs, root causes and the fifth patch
 
 Context: round 3 of the WebSocket-port security review found these two costs (X0 and X4). See also
-[yrs-vs-yjs.md](yrs-vs-yjs.md), [yrs-deletesplits.md](yrs-deletesplits.md) (the smaller-side copy, D-047) and
+[yrs-deletesplits.md](yrs-deletesplits.md) (the smaller-side copy, D-047) and
 [yrs-split-offset.md](yrs-split-offset.md). File references are to the vendored crate,
 `rust-server/vendor/yrs/src/...`. "Before" means the crate with the first four patches. "After" adds
 `rust-server/vendor/yrs-squash-run-surrogate.patch` ("the fifth patch").

@@ -1,11 +1,12 @@
 // Outside writes reach the live document (D-300, D-301). A PUT, a file creation and a GitHub pull
 // (manual or auto) flush the open documents of the path under the project guard, write the disk, then
 // reload those documents from it: every open tab receives an incremental update to the written text, and
-// no document writes its pre-write text back. Rust-only (D-303): Node writes the disk only, and an open
+// no document writes its pre-write text back. The raw sockets here speak protocol v2; the web client
+// rows speak v3. Rust-only (D-303): Node writes the disk only, and an open
 // document keeps (and later saves) its old text.
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import * as Y from "yjs";
 import { authCookie } from "../../src/auth.js";
 import { createProject, createUser, openDb, projectDir, type Db } from "../../src/db.js";
@@ -13,6 +14,7 @@ import { startGithubMock, type GithubMock } from "../../src/github-mock.js";
 import { request } from "../../src/http.js";
 import { startServer, stopAll, type TestServer } from "../../src/server.js";
 import { TARGET } from "../../src/target.js";
+import { closeClients, edit, loadWebClient, openClient, shim, type Client } from "../../src/web-client.js";
 import { connect, docText, serverText, syncDoc, until, updateFrame, type WsConn } from "../../src/ws.js";
 import { FakeGithub, gitBlobSha } from "../github/fake-github.js";
 
@@ -158,6 +160,101 @@ describe.skipIf(RUST_ONLY)("creating a file reaches a tab open on the missing pa
     await until(() => catchUp(tab) === "created", "the tab holds the created content");
     expect(disk(p, "new.typ")).toBe("created");
   });
+});
+
+describe.skipIf(RUST_ONLY)("outside writes reach the web client (protocol v3)", () => {
+  beforeAll(async () => {
+    await loadWebClient();
+  });
+  afterEach(() => {
+    closeClients();
+    shim.reset();
+  });
+
+  const textOf = (c: Client) => c.collab.ytext.toString();
+  async function openWeb(projectId: string): Promise<Client> {
+    const c = openClient(server, projectId, { cookie });
+    await until(() => c.collab.connected && textOf(c) === disk(projectId), "the tab is synced");
+    return c;
+  }
+  /** Every tab, the server and the disk (after a download, which saves) hold `want`. */
+  async function allHold(projectId: string, tabs: Client[], want: string): Promise<void> {
+    for (const t of tabs) await until(() => textOf(t) === want, `a tab holds ${want}`);
+    await until(async () => (await serverText(server, projectId, "main.typ", { cookie })) === want, `server: ${want}`);
+    expect((await download(projectId)).text).toBe(want);
+    expect(disk(projectId)).toBe(want);
+  }
+
+  const outsideWrites: { name: string; run: (repo: string, content: string) => Promise<[string, () => Promise<void>]> }[] = [
+    {
+      name: "PUT",
+      run: async (_repo, content) => {
+        const p = createProject(server, db, owner, { "main.typ": "one two three" });
+        return [p, async () => expect((await put(p, content)).status).toBe(200)];
+      },
+    },
+    {
+      name: "GitHub pull",
+      run: async (repo, content) => {
+        fake.addRepo(repo);
+        fake.commit(repo, "main", { "main.typ": content });
+        const p = createProject(
+          server,
+          db,
+          owner,
+          { "main.typ": "one two three" },
+          { name: repo, githubRepoFullName: repo, githubBranch: "main" },
+        );
+        const pull = () => request(server, "POST", `/api/github/projects/${p}/github/pull`, { cookie });
+        return [p, async () => expect((await pull()).status).toBe(200)];
+      },
+    },
+  ];
+
+  for (const [n, { name, run }] of outsideWrites.entries()) {
+    it(`${name}: two web clients and a v2 tab show the new text, and typing afterwards keeps tabs, server and disk equal`, async () => {
+      const [p, write] = await run(`octo/ow-web-${n}`, "a new text");
+      const first = await openWeb(p);
+      const second = await openWeb(p);
+      const v2 = await open(p);
+      await write();
+      for (const t of [first, second]) await until(() => textOf(t) === "a new text", "the tab shows the new text");
+      await until(() => catchUp(v2) === "a new text", "the v2 tab shows the new text");
+      edit(first.collab, 0, 1, "Quite a");
+      await allHold(p, [first, second], "Quite a new text");
+      edit(second.collab, 16, 16, "!");
+      await allHold(p, [first, second], "Quite a new text!");
+      await until(() => catchUp(v2) === "Quite a new text!", "the v2 tab follows");
+      expect(first.replaced).toEqual([]);
+    });
+
+    it(`${name}: a second outside write right after the first leaves the tab with the second text`, async () => {
+      const [p, write] = await run(`octo/ow-web-twice-${n}`, "a new text");
+      const tab = await openWeb(p);
+      await write();
+      expect((await put(p, "one second text")).status).toBe(200);
+      await allHold(p, [tab], "one second text");
+      edit(tab.collab, 15, 15, "!");
+      await allHold(p, [tab], "one second text!");
+    });
+
+    it(`${name}: an edit the tab had not sent yet survives the write, once`, async () => {
+      const [p, write] = await run(`octo/ow-web-unsent-${n}`, "ONE two three");
+      const tab = await openWeb(p);
+      // Holds the client's frames back, so the write reaches the server first.
+      const socket = tab.collab.ws!;
+      const send = socket.send.bind(socket);
+      const waiting: Parameters<typeof send>[] = [];
+      socket.send = (...args) => void waiting.push(args);
+      edit(tab.collab, 13, 13, " four");
+      await until(() => waiting.length > 0, "the tab tried to send its edit");
+      await write();
+      await until(() => textOf(tab) === "ONE two three four", "the tab merged the write with its edit");
+      socket.send = send;
+      for (const args of waiting) send(...args);
+      await allHold(p, [tab], "ONE two three four");
+    });
+  }
 });
 
 describe.skipIf(RUST_ONLY)("GitHub pulls reach the open documents (Rust only, D-301)", () => {

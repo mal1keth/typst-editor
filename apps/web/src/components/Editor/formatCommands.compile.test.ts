@@ -1,7 +1,6 @@
-import { EditorSelection, EditorState } from "@codemirror/state";
-import type { SelectionRange } from "@codemirror/state";
-import { createTypstCompiler, initOptions } from "@myriaddreamin/typst.ts";
 import { beforeAll, describe, expect, it } from "vitest";
+import { make } from "@/test/format";
+import { diagnose as diagnoseWith, loadCompiler } from "@/test/typstCompiler";
 import {
   TYPST_COLOURS,
   bold,
@@ -29,87 +28,14 @@ import { isRefusal } from "./formatResult";
 /**
  * D-036: every case runs a command on an input document and compiles the
  * input and the output with the real Typst compiler (the typst.ts web
- * compiler, as the editor's worker uses it). Notation: ‹ › a selection,
- * ‸ a cursor.
+ * compiler, as the editor's worker uses it).
  */
 
-// apps/web has no @types/node, so the Node built-ins are loaded through a
-// variable specifier and a minimal local type.
-interface NodeApi {
-  readFileSync(file: URL | string): Uint8Array;
-  createRequire(url: string): { resolve(id: string): string };
-}
-async function nodeApi(): Promise<NodeApi> {
-  const fsName = "node:fs";
-  const moduleName = "node:module";
-  const fs = (await import(/* @vite-ignore */ fsName)) as Pick<NodeApi, "readFileSync">;
-  const mod = (await import(/* @vite-ignore */ moduleName)) as Pick<NodeApi, "createRequire">;
-  return { readFileSync: fs.readFileSync, createRequire: mod.createRequire };
-}
-const HEADER = '#set text(font: "Noto Sans")\n';
-
-type Compiler = ReturnType<typeof createTypstCompiler>;
-let compiler: Compiler;
-
+let compiler: Awaited<ReturnType<typeof loadCompiler>>;
 beforeAll(async () => {
-  const node = await nodeApi();
-  const req = node.createRequire(import.meta.url);
-  const wasm = node.readFileSync(req.resolve("@myriaddreamin/typst-ts-web-compiler/pkg/typst_ts_web_compiler_bg.wasm"));
-  const fonts = ["Regular", "Bold", "Italic", "BoldItalic"].map(
-    (s) => new Uint8Array(node.readFileSync(new URL(`../../../public/fonts/typst/NotoSans-${s}.ttf`, import.meta.url))),
-  );
-  compiler = createTypstCompiler();
-  await compiler.init({
-    getModule: () => wasm,
-    // assets: false stops typst.ts fetching its default fonts: no network.
-    beforeBuild: [initOptions.loadFonts(fonts, { assets: false })],
-  });
+  compiler = await loadCompiler();
 }, 60_000);
-
-const SENTINEL = "SENTINEL-d036";
-
-/**
- * Compiles `body` under the header; returns the diagnostics' text ("" when
- * clean). A `#context panic(...)` line is appended (M-2): typst.ts reports
- * warnings only when a compile fails, and a document that a comment silently
- * truncated never reaches the panic. So a clean body gives exactly the panic.
- */
-async function diagnose(body: string): Promise<string> {
-  await compiler.reset();
-  compiler.addSource("/main.typ", `${HEADER}${body}\n#context panic("${SENTINEL}")\n`);
-  const res = await compiler.compile({ mainFilePath: "/main.typ", format: 1, diagnostics: "full" });
-  const all = res.diagnostics ?? [];
-  // The four Noto Sans files have no math table, so typst.ts reports "no font
-  // could be found" for every equation (D-036). That error stops layout, so the
-  // panic is not reached either. Every other diagnostic fails.
-  const noMathFont = all.some((d) => d.message === "no font could be found");
-  const isSentinel = (d: (typeof all)[number]) => (d.message ?? "").includes(SENTINEL);
-  const diags = all.filter((d) => d.message !== "no font could be found" && !isSentinel(d));
-  if (diags.length > 0) {
-    return diags
-      .map((d) => `${d.severity ?? ""} ${d.path ?? ""}${d.range ? ` ${d.range}` : ""}: ${d.message ?? JSON.stringify(d)}`)
-      .join("\n");
-  }
-  if (!noMathFont && !all.some(isSentinel)) return "the end of the document was never reached (silent truncation)";
-  return "";
-}
-
-function make(text: string): EditorState {
-  let doc = "";
-  let open = -1;
-  const ranges: SelectionRange[] = [];
-  for (const ch of text) {
-    if (ch === "‹") open = doc.length;
-    else if (ch === "›") ranges.push(EditorSelection.range(open, doc.length));
-    else if (ch === "‸") ranges.push(EditorSelection.cursor(doc.length));
-    else doc += ch;
-  }
-  return EditorState.create({
-    doc,
-    selection: EditorSelection.create(ranges),
-    extensions: [EditorState.allowMultipleSelections.of(true)],
-  });
-}
+const diagnose = (body: string): Promise<string> => diagnoseWith(compiler, body);
 
 interface Case {
   name: string;
