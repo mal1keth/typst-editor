@@ -25,4 +25,4 @@ Words inside a strange environment.
 
 #unconverted("\\input{not-there}")
 See #unconverted("nowhere?"), #unconverted("[nobody?]"), and @fig:tikz.
-A formula with $#unconverted("\\strangesymbol{x} + 1")$.
+A formula with $#unconverted("\\strangesymbol") x + 1$.

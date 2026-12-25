@@ -946,6 +946,8 @@ impl<'a> Expander<'a> {
                 }
             }
             "newtheorem" | "spnewtheorem" | "newproclaim" | "newdefinition" | "newremark" | "newproof" => {
+                // Each is a function and a counter, and Typst is slow with thousands of counters.
+                self.count(2000);
                 let star = self.star();
                 let n = self.name_arg();
                 let shares = self.opt().map(|t| plain(&t));

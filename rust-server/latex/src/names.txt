@@ -318,9 +318,6 @@ substack
 : shown oM
 smash
 
-: shown mM
-cancelto
-
 # Commands that stand for a word or a sign.
 : text
 bibrangedash=– bibrangessep=, TeX LaTeX LaTeXe=LaTeX2ε BibTeX ldots=… dots=… textellipsis=… dotsc=… textemdash=— textendash=– textquoteright=’

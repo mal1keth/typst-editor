@@ -62,7 +62,7 @@ See @tab:a.
     [], [first], [second],
     table.hline(stroke: 0.5pt),
     table.cell(rowspan: 2)[Both], [1], [2.5],
-    [3], [$#unconverted("\\pi")$],
+    [3], [$pi$],
     [One], [5], [*6*],
     table.hline(stroke: 0.8pt),
   ),
