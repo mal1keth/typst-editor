@@ -7,6 +7,7 @@ pub mod github_sync_routes;
 pub mod guest;
 pub mod health;
 pub mod history;
+pub mod import_latex;
 pub mod oauth;
 pub mod pdf_link;
 pub mod project_read;
@@ -28,6 +29,7 @@ pub fn router() -> Router<AppState> {
         .merge(projects::router())
         .merge(file_ops::router())
         .merge(project_zip::router())
+        .merge(import_latex::router())
         .merge(history::router())
         .merge(share::router())
         .merge(pdf_link::router())

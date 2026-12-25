@@ -401,27 +401,33 @@ static IMPORT_SLOTS: std::sync::LazyLock<Arc<Semaphore>> = std::sync::LazyLock::
 
 /// Users with an export in progress (D-323.1).
 static EXPORTING: std::sync::LazyLock<Mutex<HashSet<String>>> = std::sync::LazyLock::new(|| Mutex::new(HashSet::new()));
+static IMPORTING: std::sync::LazyLock<Mutex<HashSet<String>>> = std::sync::LazyLock::new(|| Mutex::new(HashSet::new()));
 
-/// Holds a user's single export place; removes it on drop.
+/// Holds a user's single place in a set; removes it on drop.
 #[derive(Debug)]
-pub struct UserExportGuard {
+pub struct UserGuard {
     set: &'static Mutex<HashSet<String>>,
     user: String,
 }
 
-impl UserExportGuard {
-    fn acquire_in(set: &'static Mutex<HashSet<String>>, user: &str) -> Option<UserExportGuard> {
+impl UserGuard {
+    fn acquire_in(set: &'static Mutex<HashSet<String>>, user: &str) -> Option<UserGuard> {
         let mut g = set.lock().unwrap_or_else(|e| e.into_inner());
-        g.insert(user.to_owned()).then(|| UserExportGuard { set, user: user.to_owned() })
+        g.insert(user.to_owned()).then(|| UserGuard { set, user: user.to_owned() })
     }
 
     /// None when the user already has an export in progress.
-    pub fn acquire(user: &str) -> Option<UserExportGuard> {
+    pub fn acquire(user: &str) -> Option<UserGuard> {
         Self::acquire_in(&EXPORTING, user)
+    }
+
+    /// As `acquire`, for a LaTeX import.
+    pub fn importing(user: &str) -> Option<UserGuard> {
+        Self::acquire_in(&IMPORTING, user)
     }
 }
 
-impl Drop for UserExportGuard {
+impl Drop for UserGuard {
     fn drop(&mut self) {
         self.set.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.user);
     }
@@ -515,7 +521,7 @@ impl ImportLimits {
         }
     }
 
-    fn file_error(&self, name: &str) -> AppError {
+    pub fn file_error(&self, name: &str) -> AppError {
         if self.guest {
             AppError::json_code(StatusCode::PAYLOAD_TOO_LARGE, GUEST_FILE_TOO_LARGE, "guest_file_limit")
         } else {
@@ -523,7 +529,7 @@ impl ImportLimits {
         }
     }
 
-    fn total_error(&self) -> AppError {
+    pub fn total_error(&self) -> AppError {
         if self.guest {
             AppError::json_code(StatusCode::PAYLOAD_TOO_LARGE, GUEST_DOCUMENT_TOO_LARGE, "guest_project_limit")
         } else {
@@ -532,12 +538,15 @@ impl ImportLimits {
     }
 }
 
-/// What `read_archive` found: the files (after the strip), the stripped top folder, the main file.
+/// An upload to make a project from: the files (after the strip), the stripped top folder, which names
+/// the project, and the main file.
 #[derive(Debug)]
 pub struct Archive {
     pub files: Vec<(String, Vec<u8>)>,
     pub stripped: Option<String>,
     pub main_file: String,
+    /// What a conversion has to tell the user.
+    pub report: Vec<String>,
 }
 
 fn zip_time(t: SystemTime) -> ZipTime {
@@ -672,9 +681,29 @@ pub fn read_archive(bytes: &[u8], limits: ImportLimits) -> Result<Archive, AppEr
     read_archive_counted(bytes, limits, &mut 0)
 }
 
-/// As `read_archive`; `inflated` receives the bytes inflated so far, on success and on failure
-/// (D-325.3): at most `max_file_bytes + 1` for the entry that is refused.
+/// As `read_archive`; `inflated` as in `unzip`.
 pub fn read_archive_counted(bytes: &[u8], limits: ImportLimits, inflated: &mut u64) -> Result<Archive, AppError> {
+    let (files, stripped) = unzip(bytes, limits, inflated)?;
+    let main_file = if files.iter().any(|(n, _)| n == "main.typ") {
+        "main.typ".to_owned()
+    } else {
+        files
+            .iter()
+            .map(|(n, _)| n)
+            .filter(|n| n.ends_with(".typ"))
+            .min_by(|a, b| (a.matches('/').count(), a.as_bytes()).cmp(&(b.matches('/').count(), b.as_bytes())))
+            .cloned()
+            .ok_or_else(|| bad("The archive has no .typ file"))?
+    };
+    Ok(Archive { files, stripped, main_file, report: Vec::new() })
+}
+
+pub type Files = Vec<(String, Vec<u8>)>;
+
+/// The files of an archive and the folder they were all in, which is taken off their names. `inflated`
+/// receives the bytes inflated so far, on success and on failure (D-325.3): at most `max_file_bytes + 1`
+/// for the entry that is refused.
+pub fn unzip(bytes: &[u8], limits: ImportLimits, inflated: &mut u64) -> Result<(Files, Option<String>), AppError> {
     let not_zip = || bad("Not a zip archive");
     let mut zip = ZipArchive::new(Cursor::new(bytes)).map_err(|_| not_zip())?;
     let listed = central_names(bytes);
@@ -748,18 +777,7 @@ pub fn read_archive_counted(bytes: &[u8], limits: ImportLimits, inflated: &mut u
             stripped = Some(top);
         }
     }
-    let main_file = if files.iter().any(|(n, _)| n == "main.typ") {
-        "main.typ".to_owned()
-    } else {
-        files
-            .iter()
-            .map(|(n, _)| n)
-            .filter(|n| n.ends_with(".typ"))
-            .min_by(|a, b| (a.matches('/').count(), a.as_bytes()).cmp(&(b.matches('/').count(), b.as_bytes())))
-            .cloned()
-            .ok_or_else(|| bad("The archive has no .typ file"))?
-    };
-    Ok(Archive { files, stripped, main_file })
+    Ok((files, stripped))
 }
 
 fn archive_name(project_name: &str) -> String {
@@ -799,7 +817,7 @@ async fn export_zip(
     Path(id): Path<String>,
 ) -> Result<Response, AppError> {
     let s = authorize(&state, &headers, &id, Permission::Read).await?;
-    let guard = UserExportGuard::acquire(&s.user_id)
+    let guard = UserGuard::acquire(&s.user_id)
         .ok_or_else(|| AppError::json(StatusCode::TOO_MANY_REQUESTS, "An export is already in progress."))?;
     let ip = ip_bucket(&client_ip(&headers, Some(peer), &state.config.trusted_proxies));
     let (st, i) = (state.storage.clone(), id.clone());
@@ -862,6 +880,18 @@ async fn import_zip(
     Query(q): Query<HashMap<String, String>>,
     body: Bytes,
 ) -> Result<(StatusCode, Json<Value>), AppError> {
+    let (project, _) = import(state, headers, q, body, read_archive_counted).await?;
+    Ok((StatusCode::CREATED, Json(project)))
+}
+
+/// Makes a project of what `read` finds in the body. Returns it with `read`'s report.
+pub async fn import(
+    state: AppState,
+    headers: HeaderMap,
+    q: HashMap<String, String>,
+    body: Bytes,
+    read: impl FnOnce(&[u8], ImportLimits, &mut u64) -> Result<Archive, AppError> + Send + 'static,
+) -> Result<(Value, Vec<String>), AppError> {
     check_same_origin(&headers, &state.config.cors_origin)?;
     let s = require_auth(&state, &headers).await?;
     if !zip_content_type(&headers) {
@@ -879,24 +909,22 @@ async fn import_zip(
     state.write_budget.take(&s.user_id, s.is_guest, WRITE_MIN_CHARGE).map_err(refusal)?;
     let permit = slot(&IMPORT_SLOTS, "imports").await?;
     let limits = ImportLimits::for_caller(s.is_guest);
-    let mut inflated = 0u64;
-    let (archive, inflated) = blocking(move || {
-        let r = read_archive_counted(&body, limits, &mut inflated).and_then(|archive| {
+    let (budget, user) = (state.write_budget.clone(), s.user_id.clone());
+    // The work goes on when the client leaves, so the slot and the charge go with it.
+    let (archive, inflated, permit) = blocking(move || {
+        let mut inflated = 0u64;
+        let archive = read(&body, limits, &mut inflated).and_then(|archive| {
             // D-444.5, before anything is charged or written.
             archive.files.iter().try_for_each(|(path, _)| check_path_length(path))?;
             Ok(archive)
         });
-        Ok((r, inflated))
+        if archive.is_err() {
+            // A refused archive still paid for what it inflated, beyond the minimum taken above.
+            budget.drain(&user, s.is_guest, inflated.saturating_sub(WRITE_MIN_CHARGE));
+        }
+        Ok((archive?, inflated, permit))
     })
     .await?;
-    let archive = match archive {
-        Ok(a) => a,
-        Err(e) => {
-            // A refused archive still paid for what it inflated, beyond the minimum taken above.
-            state.write_budget.drain(&s.user_id, s.is_guest, inflated.saturating_sub(WRITE_MIN_CHARGE));
-            return Err(e);
-        }
-    };
     let total: u64 = archive.files.iter().map(|(_, d)| d.len() as u64).sum();
     let mut dirs: BTreeSet<&str> = BTreeSet::new();
     for (path, _) in &archive.files {
@@ -914,7 +942,7 @@ async fn import_zip(
     let reservation = crate::quota::reserve(&state.db, &state.storage, &s.user_id, cost).await??;
     state
         .write_budget
-        .take(&s.user_id, s.is_guest, total.saturating_sub(WRITE_MIN_CHARGE))
+        .take(&s.user_id, s.is_guest, total.max(inflated).saturating_sub(WRITE_MIN_CHARGE))
         .map_err(refusal)?;
     let name = match query_name {
         Some(n) => n.to_owned(),
@@ -941,7 +969,7 @@ async fn import_zip(
     })
     .await?;
     state.thumbnails.notify_project_changed(&id);
-    Ok((StatusCode::CREATED, Json(project_value(&project)?)))
+    Ok((project_value(&project)?, archive.report))
 }
 
 #[cfg(test)]
@@ -979,6 +1007,42 @@ mod tests {
         err_msg(read_archive(&zip_of(entries), lim()).unwrap_err())
     }
 
+    /// A server with one user, and that user's token.
+    async fn signed_in() -> (tempfile::TempDir, AppState, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().to_string_lossy().into_owned();
+        let config = crate::config::Config::from_lookup(move |k| (k == "DATA_DIR").then(|| data.clone())).unwrap();
+        let state = AppState::new(config).unwrap();
+        let user = "INSERT INTO users (id, auth_provider_id, display_name) VALUES ('u1', 'p', 'U')";
+        state.db.execute(user, []).await.unwrap();
+        let jwt = crate::auth::jwt::sign_session(&state.config.jwt_secret, "u1", None, crate::auth::jwt::SESSION_TTL_SECS);
+        (dir, state, jwt)
+    }
+
+    /// The work of an import doesn't stop when its client leaves, so the slot isn't free either.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_import_without_its_client_keeps_the_slot() {
+        let (_dir, state, jwt) = signed_in().await;
+        let headers = HeaderMap::from_iter([
+            (header::COOKIE, format!("token={jwt}").parse().unwrap()),
+            (header::CONTENT_TYPE, HeaderValue::from_static("application/zip")),
+        ]);
+        let (started, mut has_started) = tokio::sync::mpsc::unbounded_channel();
+        let (go_on, wait) = std::sync::mpsc::channel::<()>();
+        let read = move |_: &[u8], _: ImportLimits, _: &mut u64| {
+            started.send(()).unwrap();
+            let _ = wait.recv();
+            Err(bad("no"))
+        };
+        let request = tokio::spawn(import(state, headers, HashMap::new(), Bytes::new(), read));
+        has_started.recv().await.unwrap();
+        request.abort();
+        assert!(request.await.unwrap_err().is_cancelled());
+        assert_eq!(IMPORT_SLOTS.available_permits(), 0);
+        drop(go_on);
+        drop(tokio::time::timeout(SLOT_WAIT, IMPORT_SLOTS.acquire()).await.unwrap().unwrap());
+    }
+
     /// The project is deleted from the list while the import still writes its files; the second time the client
     /// that sent the archive is gone by then.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -987,13 +1051,7 @@ mod tests {
         use axum::http::Request;
         use tower::ServiceExt;
 
-        let dir = tempfile::tempdir().unwrap();
-        let data = dir.path().to_string_lossy().into_owned();
-        let config = crate::config::Config::from_lookup(move |k| (k == "DATA_DIR").then(|| data.clone())).unwrap();
-        let state = AppState::new(config).unwrap();
-        let user = "INSERT INTO users (id, auth_provider_id, display_name) VALUES ('u1', 'p', 'U')";
-        state.db.execute(user, []).await.unwrap();
-        let jwt = crate::auth::jwt::sign_session(&state.config.jwt_secret, "u1", None, crate::auth::jwt::SESSION_TTL_SECS);
+        let (_dir, state, jwt) = signed_in().await;
         let app = crate::build_app(state.clone());
         let send = |method: &str, path: String, body: Vec<u8>| {
             let req = Request::builder()
@@ -1087,11 +1145,11 @@ mod tests {
     #[test]
     fn one_export_per_user() {
         static SET: std::sync::LazyLock<Mutex<HashSet<String>>> = std::sync::LazyLock::new(|| Mutex::new(HashSet::new()));
-        let a = UserExportGuard::acquire_in(&SET, "u").unwrap();
-        assert!(UserExportGuard::acquire_in(&SET, "u").is_none());
-        assert!(UserExportGuard::acquire_in(&SET, "v").is_some());
+        let a = UserGuard::acquire_in(&SET, "u").unwrap();
+        assert!(UserGuard::acquire_in(&SET, "u").is_none());
+        assert!(UserGuard::acquire_in(&SET, "v").is_some());
         drop(a);
-        assert!(UserExportGuard::acquire_in(&SET, "u").is_some());
+        assert!(UserGuard::acquire_in(&SET, "u").is_some());
     }
 
     const KIB: u64 = 1024;

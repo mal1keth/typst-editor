@@ -2,11 +2,15 @@ use std::time::Duration;
 
 use tracing_subscriber::EnvFilter;
 use typst_editor_server::config::Config;
+use typst_editor_server::routes::import_latex;
 
 fn main() {
     // An apply process (D-048): no tracing, no config, no runtime.
     if std::env::args().any(|a| a == "--collab-worker") {
         std::process::exit(typst_editor_server::ws::worker::run());
+    }
+    if std::env::args().any(|a| a == import_latex::ARG) {
+        std::process::exit(import_latex::run());
     }
     if std::env::args().any(|a| a == "--healthcheck") {
         std::process::exit(if typst_editor_server::healthcheck() { 0 } else { 1 });

@@ -2,7 +2,7 @@
 
 Someone brings a `.tex` file, or a zip of a LaTeX project, and gets a new project in Typst that compiles in the editor, reads like the original and is pleasant to edit.
 
-Status: the converter is here. The server route and the screen follow.
+Status: the converter and its server route, `POST /api/projects/import-latex`, are here. The screen follows.
 
 ## Build or reuse
 
@@ -67,11 +67,13 @@ Typst stops at the first error, so the converter only writes what it can vouch f
 
 | | |
 |---|---|
-| Upload, file count, file size, total size, path checks | the zip import's (`routes/project_zip.rs`) |
+| Upload, file count, file size, total size, path checks | the zip import's (`routes/project_zip.rs`); the sizes again for the result |
+| Imports at once | the zip import's slot, and one conversion for each user |
 | Nesting of groups, environments, conditionals and files | fixed depth |
 | Macro expansions, tokens read or copied, output size | fixed counts |
 | Time | one deadline, checked in every step |
 | Stack | nested constructs are counted and stop at a fixed depth; the conversion runs on a thread with a 32 MB stack, in its own process |
+| That process | 1 GiB of address space and 30 seconds of CPU time, kept by the kernel |
 
 Paths in `\input` and `\includegraphics` are looked up in the list of uploaded files. The converter never opens a path.
 
