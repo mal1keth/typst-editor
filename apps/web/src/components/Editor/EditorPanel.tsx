@@ -7,6 +7,8 @@ import { textSource, type CollabState } from "@/lib/collaboration/yjs-setup";
 import { editorExtensions } from "./editorExtensions";
 import { FormatBar } from "./FormatBar";
 import { formatKeymap } from "./formatKeymap";
+import { typstComplete, type ProjectPaths } from "./typstComplete";
+import { useProjectStore } from "@/stores/projectStore";
 import { jumpHighlight } from "./jumpHighlight";
 import { jumpAnnotation } from "@/lib/jump";
 import type { JumpReplacement } from "./jumpReplacement";
@@ -48,6 +50,11 @@ interface EditorPanelProps {
 
 function imageFiles(data: DataTransfer | null): File[] {
   return data ? Array.from(data.files).filter((f) => f.type.startsWith("image/")) : [];
+}
+
+function projectPaths(): ProjectPaths {
+  const { currentProject, activeFilePath } = useProjectStore.getState();
+  return { paths: currentProject?.files.filter((f) => !f.isDirectory).map((f) => f.path) ?? [], active: activeFilePath ?? "" };
 }
 
 // React.memo prevents this component from re-rendering when parent state
@@ -119,7 +126,7 @@ export const EditorPanel = memo(function EditorPanel({ initialContent, onChange,
       doc: initialContent,
       extensions: [
         // Format shortcuts (Mod-b/i/u, Mod-Alt-0..3) win over the default keymap.
-        ...(readOnly ? [] : [Prec.high(keymap.of(formatKeymap))]),
+        ...(readOnly ? [] : [Prec.high(keymap.of(formatKeymap)), typstComplete(() => (lockedRef.current ? null : projectPaths()))]),
         editorExtensions({
           readOnly,
           onUpdate: (u) => {

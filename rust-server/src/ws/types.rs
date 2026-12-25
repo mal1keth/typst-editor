@@ -19,13 +19,14 @@ pub enum Out {
     Applied(Arc<str>),
     /// The connect sync as a shared payload (D-121.4): one text on the wire, `head` (this
     /// socket's fields, then `"data":`), the document's cached `data` shared by every socket
-    /// attached to the same state (never copied), then `tail`.
-    Sync { head: String, shared: Arc<str>, tail: &'static str },
+    /// attached to the same state (never copied), then `tail`. `fragment`: the most of `shared` that
+    /// counts as queued, one fragment in flight (its document counts the whole of it once).
+    Sync { head: String, shared: Arc<str>, tail: &'static str, fragment: usize },
     /// One whole binary message (protocol v3).
     Binary(bytes::Bytes),
     /// D-121.4 for protocol v3: the connect sync as one binary message of three parts, `head` (this
     /// socket's bytes), the document's cached `shared` update (never copied) and `tail`.
-    SyncBin { head: bytes::Bytes, shared: bytes::Bytes, tail: bytes::Bytes },
+    SyncBin { head: bytes::Bytes, shared: bytes::Bytes, tail: bytes::Bytes, fragment: usize },
 }
 
 impl Out {
@@ -34,16 +35,10 @@ impl Out {
         match self {
             Out::Text(t) | Out::Saved(t) | Out::Applied(t) => t.len(),
             Out::Binary(b) => b.len(),
-            Out::Sync { head, shared, tail } => Self::sync_bin_queued_bytes(head.as_bytes(), shared.as_bytes(), tail.as_bytes()),
-            Out::SyncBin { head, shared, tail } => Self::sync_bin_queued_bytes(head, shared, tail),
+            Out::Sync { head, shared, tail, fragment } => head.len() + tail.len() + shared.len().min(*fragment),
+            Out::SyncBin { head, shared, tail, fragment } => head.len() + tail.len() + shared.len().min(*fragment),
             Out::Close(..) => 0,
         }
-    }
-
-    /// D-121.4: a connect sync counts its head, its tail and one in-flight fragment of the shared
-    /// data (the shared data is counted once, by its document).
-    pub fn sync_bin_queued_bytes(head: &[u8], shared: &[u8], tail: &[u8]) -> usize {
-        head.len() + tail.len() + shared.len().min(super::transport::sink::FRAGMENT_BYTES)
     }
 }
 
