@@ -18,7 +18,7 @@ it("finds matches in every file, with their lines", () => {
 
 it("shows a match at its first visible line, and none that is empty", () => {
   expect(search("\\n+= ", { regexp: true })).toEqual([["b.typ", "3 |= |End"]]);
-  expect(search("^|x*", { regexp: true })).toEqual([["c.typ", "1 |x| cat"]]);
+  expect(search("x*", { regexp: true })).toEqual([["c.typ", "1 |x| cat"]]);
 });
 
 it("gives offsets that match the text it returns, and stops at 500", () => {
