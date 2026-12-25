@@ -24,8 +24,10 @@ pub use project::is_tex_name;
 /// What a conversion may use. The caller has already bounded the upload itself.
 #[derive(Debug, Clone, Copy)]
 pub struct Limits {
-    /// Bytes of LaTeX read as text.
+    /// Bytes of LaTeX read as text, without the `.bib` files.
     pub text_bytes: usize,
+    /// Bytes of the `.bib` files the document uses. Only the entries it cites are kept.
+    pub bib_bytes: usize,
     pub tokens: u64,
     pub expansions: u64,
     /// Tokens waiting to be read: what a runaway macro grows.
@@ -43,6 +45,7 @@ impl Default for Limits {
     fn default() -> Limits {
         Limits {
             text_bytes: 4 << 20,
+            bib_bytes: 64 << 20,
             tokens: 4_000_000,
             expansions: 1_000_000,
             waiting: 2_000_000,

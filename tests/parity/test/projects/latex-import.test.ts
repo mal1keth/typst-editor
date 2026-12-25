@@ -103,6 +103,39 @@ describe("LaTeX import", () => {
     expect([p.name, p.report]).toEqual(["Mine", []]);
   });
 
+  it("takes a shared bibliography far over the file limit and keeps what is cited", async () => {
+    const entry = (i: number) =>
+      `@InProceedings{C:DoeRoe${i},\n  author = "Jane Doe and\n    Bob Roe",\n  title = "Protocol {N}umber ${i}",\n  pages = "${i}--${i + 9}",\n  crossref = "C03",\n}\n\n`;
+    const bib = `${Array.from({ length: 220_000 }, (_, i) => entry(i)).join("")}@Proceedings{C03, title = "Meeting", year = 2003}`;
+    expect(bib.length).toBeGreaterThan(26 * 1024 * 1024);
+    const zip = makeZip([
+      { name: "main.tex", data: doc("\\cite{C:DoeRoe7,C:DoeRoe219999}\\bibliography{shared}") },
+      { name: "shared.bib", data: bib },
+    ]);
+    const res = await importLatex(zip);
+    expect(res.status).toBe(201);
+    const p = res.json<Imported>();
+    expect(p.report).toEqual([]);
+    const kept = readFileSync(join(projectDir(server, p.id), "references.bib"), "utf8");
+    expect([kept.match(/@/g)?.length, kept.match(/Meeting/g)?.length]).toEqual([2, 2]);
+
+    // Neither the zip import nor a guest gets more room.
+    const plain = await request(server, "POST", "/api/projects/import-zip", {
+      cookie,
+      headers: { "content-type": "application/octet-stream" },
+      body: zip,
+    });
+    const size = Math.ceil(bib.length / 1024 / 1024);
+    expect([plain.status, plain.json()]).toEqual([
+      413,
+      { error: `shared.bib is ${size} MB; files can be up to 25 MB.` },
+    ]);
+    const guest = await importLatex(zip, "", {}, await authCookie(createGuest(db)));
+    expect([guest.status, guest.json<{ code: string }>().code]).toEqual([413, "guest_file_limit"]);
+    const over = await importLatex(makeZip([{ name: "r.bib", data: Buffer.alloc(65 * 1024 * 1024, 32) }]));
+    expect([over.status, over.json()]).toEqual([413, { error: "r.bib is 65 MB; files can be up to 64 MB." }]);
+  });
+
   it("refuses what it can't convert and leaves no project", async () => {
     const before = projectCount();
     const none = await importLatex(makeZip([{ name: "notes.txt", data: "hello" }]));

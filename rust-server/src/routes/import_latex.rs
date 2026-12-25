@@ -50,7 +50,9 @@ async fn import_latex(
 
 fn read_latex(bytes: &[u8], limits: ImportLimits, inflated: &mut u64) -> Result<Archive, AppError> {
     let (files, folder) = if bytes.starts_with(b"PK") {
-        unzip(bytes, limits, inflated)?
+        // Only the entries cited are kept, so a bibliography may be larger than what is stored.
+        let max_bib_bytes = if limits.guest { limits.max_bib_bytes } else { Limits::default().bib_bytes as u64 };
+        unzip(bytes, ImportLimits { max_bib_bytes, ..limits }, inflated)?
     } else {
         (vec![("main.tex".to_owned(), bytes.to_vec())], None)
     };
@@ -58,8 +60,8 @@ fn read_latex(bytes: &[u8], limits: ImportLimits, inflated: &mut u64) -> Result<
     let (title, report) = answer.map_err(bad)?;
     // What came in was within the limits; what the macros made of it may not be.
     let size = |bytes: &Vec<u8>| bytes.len() as u64;
-    if let Some((path, _)) = files.iter().find(|(_, bytes)| size(bytes) > limits.max_file_bytes) {
-        return Err(limits.file_error(path));
+    if let Some((path, bytes)) = files.iter().find(|(_, bytes)| size(bytes) > limits.max_file_bytes) {
+        return Err(limits.file_error(path, size(bytes)));
     }
     if files.iter().map(|(_, bytes)| size(bytes)).sum::<u64>() > limits.max_total_bytes {
         return Err(limits.total_error());

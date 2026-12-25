@@ -641,7 +641,8 @@ impl Parser<'_> {
                     let key = self.x.name_arg();
                     let kind = self.x.name_arg();
                     let fields = source(&self.x.arg());
-                    let e = crate::bib::read(&format!("@{kind}{{{key},{fields}}}"), &mut std::collections::HashMap::new());
+                    let e = format!("@{kind}{{{key},{fields}}}");
+                    let e = crate::bib::read(&e, &mut std::collections::HashMap::new(), |_| true, || false);
                     self.x.count(40);
                     self.bib_own.extend(e);
                 }

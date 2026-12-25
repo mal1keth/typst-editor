@@ -50,6 +50,31 @@ fn macros() {
     ]);
 }
 
+/// Commands made in a loop over a list, as cryptography papers do.
+#[test]
+fn commands_made_in_loops() {
+    let preamble = r"\makeatletter
+\newcommand\MakeKind[3]{%
+  \expandafter\newcommand\csname Declare#1\endcsname[1]{%
+    \expandafter\def\csname #2##1\endcsname{\ifx\relax#3\relax ##1\else #3{##1}\fi}}
+  \expandafter\newcommand\csname Batch#1\endcsname[1]{%
+    \@for\@item:=##1\do{\expandafter\expandafter\csname Declare#1\endcsname\expandafter{\@item}}}
+}
+\newcommand\MakeKinds[1]{\@for\@kind:=#1\do{\expandafter\MakeKind\@kind}}
+\makeatother
+\MakeKinds{
+  {set}{s}{\mathcal}, % sets
+  {Algorithm}{A}{\mathsf},
+  {key}{k}{},
+  {vector}{v}{\overline}
+}
+\Batchset{X,R,L}  \BatchAlgorithm{Enc,Dec,,KGen}  \Batchkey{pk,sk}  \Batchvector{q}
+";
+    let c = run(&format!("{preamble}$\\sX, \\AEnc, \\AKGen, \\kpk, \\vq$"), &[]);
+    let plain = run("$\\mathcal{X}, \\mathsf{Enc}, \\mathsf{KGen}, pk, \\overline{q}$", &[]);
+    assert_eq!((text(&c), c.notes.len()), (text(&plain), 0));
+}
+
 #[test]
 fn text_and_escapes() {
     check(&[

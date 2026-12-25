@@ -1,5 +1,6 @@
 //! The uploaded files: decoding, looking up names as TeX would, and choosing the main file.
 
+use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
@@ -9,7 +10,9 @@ use crate::Error;
 struct File {
     path: String,
     bytes: Vec<u8>,
-    text: Option<Rc<str>>,
+    is_text: bool,
+    /// Made when it is first asked for: a paper may bring large bibliographies it doesn't use.
+    text: OnceCell<Rc<str>>,
 }
 
 pub struct Project {
@@ -73,17 +76,17 @@ impl Project {
         for (path, bytes) in files.into_iter().take(usize::from(u16::MAX) - 1) {
             let id = p.files.len() as u16;
             let is_text = is_tex_name(&path) && !bytes.contains(&0) || ext(&path).is_empty() && bytes.starts_with(b"\\");
-            if is_text {
+            // A `.bib` is counted when it is read (`Limits::bib_bytes`).
+            if is_text && !ext(&path).eq_ignore_ascii_case("bib") {
                 total += bytes.len();
                 if total > max_text {
                     return Err(Error::Limit("The LaTeX source is too large to convert"));
                 }
             }
-            let text = is_text.then(|| decode(&bytes).into());
             let clean = tidy(&path).unwrap_or_else(|| path.clone());
             p.by_lower.entry(clean.to_lowercase()).or_insert(id);
             p.by_path.insert(clean.clone(), id);
-            p.files.push(File { path: clean, bytes, text });
+            p.files.push(File { path: clean, bytes, is_text, text: OnceCell::new() });
         }
         Ok(p)
     }
@@ -105,11 +108,12 @@ impl Project {
     }
 
     pub fn is_text(&self, id: u16) -> bool {
-        self.files[id as usize].text.is_some()
+        self.files[id as usize].is_text
     }
 
     pub fn text(&self, id: u16) -> Rc<str> {
-        self.files[id as usize].text.clone().unwrap_or_else(|| "".into())
+        let f = &self.files[id as usize];
+        f.text.get_or_init(|| if f.is_text { decode(&f.bytes).into() } else { "".into() }).clone()
     }
 
     pub fn path(&self, id: u16) -> &str {
@@ -126,7 +130,7 @@ impl Project {
 
     pub fn place(&self, pos: Pos) -> Option<(String, u32)> {
         let f = self.files.get(pos.file as usize)?;
-        let t = f.text.as_ref()?;
+        let t = f.text.get()?;
         let upto = t.as_bytes().get(..pos.at as usize)?;
         Some((f.path.clone(), upto.iter().filter(|&&b| b == b'\n').count() as u32 + 1))
     }

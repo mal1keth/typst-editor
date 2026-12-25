@@ -73,7 +73,7 @@ pub struct Expander<'a> {
     pub r: Reader,
     pub project: &'a Project,
     pub report: Report,
-    limits: Limits,
+    pub limits: Limits,
     start: Instant,
     expansions: u64,
     /// Set once a limit is hit; from then on the input is at its end.
@@ -163,7 +163,7 @@ impl<'a> Expander<'a> {
             "The document is too large to convert"
         } else if self.r.waiting > self.limits.waiting || self.expansions > self.limits.expansions {
             ENDLESS
-        } else if self.r.read.is_multiple_of(1024) && self.start.elapsed() > self.limits.time {
+        } else if self.r.read.is_multiple_of(1024) && self.late() {
             "The conversion took too long"
         } else {
             return true;
@@ -178,7 +178,11 @@ impl<'a> Expander<'a> {
         self.check();
     }
 
-    fn stop(&mut self, why: &'static str) {
+    pub fn late(&self) -> bool {
+        self.start.elapsed() > self.limits.time
+    }
+
+    pub fn stop(&mut self, why: &'static str) {
         self.over = Some(why);
         self.r.clear();
     }
@@ -414,6 +418,65 @@ impl<'a> Expander<'a> {
         }
         self.depth -= 1;
         out
+    }
+
+    /// Whether `t` is TeX's own command `name`, or has been made the same with `\let`.
+    fn is_own(&self, t: &Token, name: &str) -> bool {
+        match self.meaning_of(t) {
+            Some(Meaning::Own(o)) => o.is_cs(name),
+            Some(_) => false,
+            None => t.is_cs(name),
+        }
+    }
+
+    /// Puts back what `t`, just read, stands for, expanded one step.
+    fn expand_once(&mut self, t: Token) {
+        match self.meaning_of(&t) {
+            Some(Meaning::Macro(m)) => {
+                self.expansions += 1;
+                let body = self.fill(&m);
+                self.r.push_all(&body);
+            }
+            _ if self.is_own(&t, "csname") => {
+                let n = self.csname();
+                self.r.push(Token::new(Tok::Cs(n), t.pos));
+            }
+            // The end of a branch: what follows the conditional is read next.
+            _ if self.is_own(&t, "else") || self.is_own(&t, "or") => drop(self.skip_branch(false)),
+            _ if self.is_own(&t, "fi") => {}
+            _ => self.r.push(t),
+        }
+    }
+
+    /// `list` with its first token expanded one step, as `\@for` does.
+    fn list_once(&mut self, list: &[Token]) -> Vec<Token> {
+        self.r.push(Token::new(Tok::Stop, Pos::NONE));
+        self.r.push_all(list);
+        if let Some(t) = self.token() {
+            self.expand_once(t);
+        }
+        std::iter::from_fn(|| self.raw().filter(|t| t.tok != Tok::Stop)).collect()
+    }
+
+    /// Puts back a loop, written out: `before{item}after` for each item.
+    fn repeat(&mut self, items: &[&[Token]], before: &[Token], after: &[Token]) {
+        if matches!(items, [[]]) {
+            return;
+        }
+        let brace = |c, k| Token::new(Tok::Ch(c, k), Pos::NONE);
+        let mut out = Vec::new();
+        for item in items {
+            out.extend_from_slice(before);
+            out.push(brace('{', Cat::Open));
+            out.extend_from_slice(if item.first().is_some_and(|t| t.nest() > 0) { unbraced(item) } else { item });
+            out.push(brace('}', Cat::Close));
+            out.extend_from_slice(after);
+            self.expansions += 1;
+            if out.len() > self.limits.waiting {
+                return self.stop(ENDLESS);
+            }
+        }
+        self.r.push_all(&out);
     }
 
     /// A command name for a definition: `\name` or `{\name}`.
@@ -1088,25 +1151,55 @@ impl<'a> Expander<'a> {
                 self.r.push_all(&text.chars().map(Token::other).collect::<Vec<_>>());
             }
             "expandafter" => {
-                let Some(first) = self.token() else { return true };
-                if let Some(second) = self.token() {
-                    match self.meaning_of(&second) {
-                        Some(Meaning::Macro(m)) => {
-                            self.expansions += 1;
-                            let body = self.fill(&m);
-                            self.r.push_all(&body);
+                // In a chain, `\expandafter\a\expandafter\b\c`, each waits with one token.
+                let mut firsts = Vec::new();
+                while let Some(first) = self.token() {
+                    firsts.push(first);
+                    match self.token() {
+                        Some(t) if self.is_own(&t, "expandafter") => {}
+                        second => {
+                            second.into_iter().for_each(|t| self.expand_once(t));
+                            break;
                         }
-                        _ if second.is_cs("csname") => {
-                            let n = self.csname();
-                            self.r.push(Token::new(Tok::Cs(n), t.pos));
-                        }
-                        // The end of a branch: what follows the conditional is read next.
-                        _ if second.is_cs("else") || second.is_cs("or") => drop(self.skip_branch(false)),
-                        _ if second.is_cs("fi") => {}
-                        _ => self.r.push(second),
                     }
                 }
-                self.r.push(first);
+                firsts.into_iter().rev().for_each(|t| self.r.push(t));
+            }
+            "@for" | "@tfor" => {
+                let var = self.until(&[Token::other(':'), Token::other('=')]);
+                let list = self.until(&[Token::cs("do")]);
+                let body = self.arg();
+                let Some(var) = var.into_iter().find(|t| matches!(t.tok, Tok::Cs(_))) else { return true };
+                let set = [Token::cs("@for@item"), var];
+                if name == "@for" {
+                    let list = self.list_once(&list);
+                    self.repeat(&split(&list, |t| t.is_ch(',')), &set, &body);
+                } else {
+                    // Its items are tokens and groups.
+                    let mut depth = 0;
+                    let whole = |t: &Token| {
+                        depth += t.nest();
+                        depth == 0
+                    };
+                    let items: Vec<&[Token]> = list.split_inclusive(whole).filter(|v| !v[0].is_space()).collect();
+                    self.r.push(Token::cs("@tfor@end"));
+                    self.repeat(&items, &set, &body);
+                }
+            }
+            // Not `\def`, which leaves some names their own meaning.
+            "@for@item" => {
+                let Some(n) = self.command() else { return true };
+                let body = self.arg();
+                self.set(n, Meaning::Macro(Rc::new(Macro { prefix: Vec::new(), args: Vec::new(), body })), false);
+            }
+            "@break@tfor" => drop(self.until(&[Token::cs("@tfor@end")])),
+            "@tfor@end" => {}
+            "forcsvlist" | "docsvlist" => {
+                let each = if name == "docsvlist" { vec![Token::cs("do")] } else { self.arg() };
+                let list = self.arg();
+                let items = split(&list, |t| t.is_ch(',')).into_iter();
+                let items = items.map(|v| &v[v.iter().take_while(|t| t.is_space()).count()..]).filter(|v| !v.is_empty());
+                self.repeat(&items.collect::<Vec<_>>(), &each, &[]);
             }
             "input" | "include" | "subfile" | "subfileinclude" | "@input" => self.input(t),
             "import" | "subimport" => {
@@ -1186,6 +1279,10 @@ impl<'a> Expander<'a> {
             return;
         }
         match self.project.find(f, &["tex", "ltx", "latex", "bbl", "pdf_tex", "pgf", "tikz"]) {
+            // A `.bib`, which `Project::new` doesn't count.
+            Some(id) if self.project.is_text(id) && self.project.bytes(id).len() > self.limits.text_bytes => {
+                self.stop("The LaTeX source is too large to convert");
+            }
             Some(id) if self.project.is_text(id) => self.r.push_file(id, self.project.text(id)),
             _ => {
                 // What a package looks for says nothing about the paper.
@@ -1281,6 +1378,15 @@ mod tests {
             ("\\NewDocumentCommand{\\a}{>{\\TrimSpaces}m d<> m}{#1#3\\IfValueT{#2}{!}}\\a{x}{y}", "xy"),
             ("\\newcommand{\\a}{1}\\ProvideDocumentCommand{\\a}{}{2}\\a", "1"),
             ("a% comment\nb\n\nc", "ab\n\nc"),
+            ("\\def\\f#1{<#1>}\\def\\x{q}\\expandafter\\expandafter\\csname f\\endcsname\\expandafter{\\x}", "<q>"),
+            ("\\def\\go#1{\\ifx\\go#1\\else<#1>\\expandafter\\go\\fi}\\go a{bc}d\\go.", "<a><bc><d>."),
+            ("\\makeatletter\\def\\l{a, b,,{c,d}}\\@for \\x := \\l\\do{<\\x>}.", "<a>< b><><c,d>."),
+            ("\\makeatletter\\@for\\x:=\\do{<\\x>}\\@for\\x:=\\empty\\do{<\\x>}.", "."),
+            ("\\makeatletter\\@for\\x:=a,b\\do{\\@tfor\\y:=1 {23}\\do{\\x\\y,}}", "a1,a23,b1,b23,"),
+            ("\\def\\f#1#2{<#1#2>}\\forcsvlist{\\f x}{a, b,,c}\\def\\do#1{(#1)}\\docsvlist{a, {b,c}}", "<xa><xb><xc>(a)(b,c)"),
+            ("\\let\\ea\\expandafter\\def\\f#1{<#1>}\\def\\x{abc}\\ea\\f\\ea{\\x}\\ea\\ea\\ea\\f\\ea\\ea\\ea{\\x}", "<abc><abc>"),
+            ("\\makeatletter\\@for\\label:=a,b\\do{(\\label)}", "(a)(b)"),
+            ("\\makeatletter\\@tfor\\x:=abc\\do{\\if b\\x\\@break@tfor\\fi(\\x)}.", "(a)."),
         ] {
             assert_eq!(expanded(tex, &[]).as_deref(), Ok(want), "{tex}");
         }
@@ -1329,6 +1435,12 @@ mod tests {
             assert!(expanded(&open.repeat(most), &[]).is_err(), "{open}");
         }
         assert!(expanded("\\def\\a{\\ifnum\\a}\\a", &[]).is_err());
+        // Loops: over a huge list, and over one that they grow.
+        let huge = format!("\\makeatletter\\@for\\x:={}\\do{{\\x\\x}}", "a,".repeat(600_000));
+        let grows = "\\makeatletter\\def\\l{a,b}\\def\\go{\\@for\\x:=\\l\\do{\\edef\\l{\\l,\\l}\\go}}\\go";
+        assert_eq!((expanded(&huge, &[]), expanded(grows, &[])), (Err(ENDLESS), Err(ENDLESS)));
+        // A long chain ends, and without a call for each link.
+        assert!(expanded(&"\\expandafter\\a".repeat(250_000), &[]).is_ok());
         // Bodies and arguments that multiply.
         assert!(expanded(&format!("\\def\\a#1{{{}}}\\a{{{}}}", "#1".repeat(20_000), "x".repeat(20_000)), &[]).is_err());
         let names = format!("\\def\\a#1{{\\detokenize{{{}}}}}\\a{{\\{}}}", "#1".repeat(20_000), "x".repeat(1 << 20));
