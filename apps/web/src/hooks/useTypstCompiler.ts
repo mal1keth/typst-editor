@@ -541,7 +541,8 @@ export async function makePdf(
   const result = await sendToWorker({
     type: "compile",
     pdf: true,
-    needsMount: true,
+    // A template's page gets no live updates: its PDF has the files it was opened with, as shown.
+    needsMount: !source.templateSlug,
     projectId,
     activeFilePath,
     activeFileContent,

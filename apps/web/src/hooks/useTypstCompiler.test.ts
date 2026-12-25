@@ -20,4 +20,8 @@ it("makes a PDF from freshly loaded files and the open file's text", async () =>
   expect(sent).toMatchObject([
     { pdf: true, needsMount: true, activeFilePath: "a.typ", activeFileContent: "typed", shareToken: "s" },
   ]);
+
+  // A template's page has no live updates, so its PDF has the files on screen.
+  await makePdf("p", "main.typ", "a.typ", "shown", { templateSlug: "t" });
+  expect(sent[1]).toMatchObject({ needsMount: false, templateSlug: "t" });
 });

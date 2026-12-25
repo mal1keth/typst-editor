@@ -64,7 +64,7 @@ export interface EditorHeaderTools {
   /** Download the compiled PDF through the editor's own export path. */
   exportPdf: () => void;
   exportingPdf: boolean;
-  /** False until the document has compiled once (the export reuses that state). */
+  /** False until the document has compiled once. */
   canExport: boolean;
   /** Compile errors right now, and the compiler output panel's toggle. */
   errorCount: number;
@@ -722,7 +722,7 @@ export function EditorLayout({
     [currentProject, activeFilePath, remountEditorWith, instant]
   );
 
-  // The compile after it brings the preview to what is in the PDF, and clicks in it work again.
+  // The PDF clears what clicks in the preview need; the compile after it brings that back and shows what is in the PDF.
   const currentPdf = useCallback(
     () =>
       makePdf(
