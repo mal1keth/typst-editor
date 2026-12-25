@@ -116,6 +116,7 @@ fn formulas() {
         ("\\[ a = b \\]", "$ a = b $"),
         ("\\begin{align} a &= b \\\\ c &= d \\end{align}", "$\n  a &= b \\\n  c &= d\n$ <eq-1>"),
         ("\\begin{equation}\\label{e} a \\end{equation} See (\\ref{e}).", "$ a $ <e>\nSee @e."),
+        ("\\begin{equation} a \\end{equation}\\begin{equation}\\label{eq-1} b \\end{equation}", "$ a $ <eq-2>\n$ b $ <eq-1>"),
         ("$\\operatorname{rank} A$", "$op(\"rank\") A$"),
         (r#"$\big" \left\langle a \right\rangle \left] b \right[$"#, r#"$\" ⟨a⟩ lr(\]b \[)$"#),
         (r#"$x \newline$ and $\hat{a \\}$"#, r#"$x$ and $hat(a)$"#),
@@ -392,6 +393,14 @@ fn citations() {
     let list = "\\begin{thebibliography}{9}\n\\bibitem{a} A. Author. \\newblock \\emph{Title}, 2001.\n\\end{thebibliography}";
     let c = run("See \\cite{a}.\\bibliography{r}", &[("main.bbl", list)]);
     assert_eq!(text(&c), "See @a.\n\n#heading(numbering: none)[References]\n\n#reference[A. Author. _Title_, 2001.] <a>");
+    // A key may be in two lists; its label is written once.
+    let c = run(&format!("See \\cite{{a}}.{list}{list}"), &[]);
+    assert_eq!(text(&c).matches(" <a>").count(), 1);
+    // mciteplus, whose own definitions don't count.
+    let sty = "\\newenvironment{mcitethebibliography}[1]{\\begin{thebibliography}{#1}\\@mcite}{\\end{thebibliography}}";
+    let list = "\\begin{mcitethebibliography}{9}\n\\mciteSetBstSublistMode{n}\n\\bibitem{a}\nA. Author, 2001\\relax\n\\mciteBstWouldAddEndPuncttrue\n\\mciteSetBstMidEndSepPunct{\\mcitedefaultmidpunct}\n{\\mcitedefaultendpunct}{\\mcitedefaultseppunct}\\relax\n\\EndOfBibitem\n\\end{mcitethebibliography}";
+    let c = run("\\usepackage{mciteplus}See \\cite{a}.\\bibliography{r}", &[("main.bbl", list), ("mciteplus.sty", sty)]);
+    assert_eq!(text(&c), "See @a.\n\n#heading(numbering: none)[References]\n\n#reference[A. Author, 2001] <a>");
     let biber = "\\entry{a}{article}{}\n\\name{author}{2}{}{%\n{{hash=1}{%\nfamily={Doe},\nfamilyi={D},\ngiven={Jane}}}%\n{{hash=2}{%\nfamily={WHO}}}%\n{{hash=3}{Roe}{R.}{Ann}{A.}{}{}{Jr.}{J.}}%\n}\n\\list{publisher}{1}{%\n{Press}%\n}\n\\field{title}{On {Tests}}\n\\field{year}{2001}\n\\verb{doi}\n\\verb 10.1/x_y\n\\endverb\n\\endentry";
     let c = run("See \\cite{a}.\\printbibliography", &[("main.bbl", biber)]);
     assert_eq!(file(&c, "references.bib"), "@article{a,\n  author = {Doe, Jane and {WHO} and Roe, Jr., Ann},\n  publisher = {{Press}},\n  title = {{On Tests}},\n  doi = {10.1/x_y},\n  year = {2001},\n}\n\n");

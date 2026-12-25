@@ -419,7 +419,7 @@ impl Parser<'_> {
                 f.block(Blk::Bibliography);
                 self.saw_bibliography = true;
             }
-            "thebibliography" => {
+            "thebibliography" | "mcitethebibliography" => {
                 self.x.arg();
                 self.references(f);
             }

@@ -161,7 +161,7 @@ OE aa AA o O l L S P dag ddag pounds
 document abstract figure table tabular equation align eqnarray gather multline itemize enumerate description verbatim
 thebibliography algorithm algorithmic lstlisting minipage center array cases matrix pmatrix bmatrix split aligned
 displaymath math tikzpicture subfigure quote quotation tabularx longtable titlepage frontmatter keywords appendix
-appendices subequations gathered alignedat smallmatrix vmatrix
+appendices subequations gathered alignedat smallmatrix vmatrix mcitethebibliography
 
 # Commands that keep the converter's meaning when the document defines them again.
 : own

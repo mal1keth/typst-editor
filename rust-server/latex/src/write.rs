@@ -41,6 +41,8 @@ struct Pass {
     /// Targets written and referred to.
     written: HashSet<usize>,
     referenced: HashSet<usize>,
+    /// Keys of the entries written in lists of references.
+    entries: HashSet<String>,
     /// Sections after `\\appendix`.
     in_appendix: HashSet<usize>,
     appendix: bool,
@@ -64,6 +66,8 @@ struct Writer<'a> {
     /// Typst names for the labels of each target, and for the citation keys that have an entry.
     names: HashMap<usize, String>,
     keys: HashMap<String, String>,
+    /// All of these names.
+    taken: HashMap<String, usize>,
     /// The references are written out in the text, not in `references.bib`.
     own_list: bool,
     author_year: bool,
@@ -198,6 +202,7 @@ pub fn project(project: &Project, doc: Document, limits: Limits, start: Instant)
         doc: &doc,
         names,
         keys,
+        taken,
         own_list: !has_bib && blocks.iter().any(|b| matches!(b, Blk::References(_))),
         author_year: doc.class.author_year && (has_bib || list.is_empty() || with_author * 2 > list.len()),
         first: Rc::default(),
@@ -496,7 +501,6 @@ impl Writer<'_> {
     fn references(&mut self, v: &[Reference]) -> String {
         self.now.uses.insert("refs");
         let mut out = vec!["#heading(numbering: none)[References]".to_owned()];
-        let mut seen = HashSet::new();
         for r in v {
             let mut s = "#reference".to_owned();
             if self.author_year && !r.author.is_empty() {
@@ -504,7 +508,7 @@ impl Writer<'_> {
                 s.push_str(&format!("(author: [{author}], year: [{year}])"));
             }
             s.push_str(&format!("[{}]", self.inlines(&r.body, At::default()).trim()));
-            if seen.insert(&r.key) {
+            if self.now.entries.insert(r.key.clone()) {
                 s.push_str(&format!(" <{}>", self.keys[&r.key]));
             }
             out.push(s);
