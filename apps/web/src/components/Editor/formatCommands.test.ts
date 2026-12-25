@@ -2,6 +2,7 @@ import { isolateHistory } from "@codemirror/commands";
 import { EditorSelection, EditorState } from "@codemirror/state";
 import type { SelectionRange, TransactionSpec } from "@codemirror/state";
 import { describe, expect, it } from "vitest";
+import { REFUSED, docAfter, make, run } from "@/test/format";
 import {
   TYPST_COLOURS,
   bold,
@@ -28,71 +29,10 @@ import type { FormatResult } from "./formatResult";
 import { validateEdit } from "./formatValidate";
 import { collectErrors, parseTypst } from "./typstSyntax";
 
-/**
- * Notation: ‹ › wrap a selection range, ‸ is an empty cursor. Several ranges
- * are allowed.
- */
-function make(text: string): EditorState {
-  let doc = "";
-  let open = -1;
-  const ranges: SelectionRange[] = [];
-  for (const ch of text) {
-    if (ch === "‹") open = doc.length;
-    else if (ch === "›") ranges.push(EditorSelection.range(open, doc.length));
-    else if (ch === "‸") ranges.push(EditorSelection.cursor(doc.length));
-    else doc += ch;
-  }
-  return EditorState.create({
-    doc,
-    selection: EditorSelection.create(ranges),
-    extensions: [EditorState.allowMultipleSelections.of(true)],
-  });
-}
-
-function render(state: EditorState): string {
-  const marks: Array<[number, string]> = [];
-  for (const r of state.selection.ranges) {
-    if (r.empty) marks.push([r.from, "‸"]);
-    else {
-      marks.push([r.from, "‹"]);
-      marks.push([r.to, "›"]);
-    }
-  }
-  marks.sort((a, b) => a[0] - b[0]);
-  const doc = state.doc.toString();
-  let out = "";
-  let last = 0;
-  for (const [pos, ch] of marks) {
-    out += doc.slice(last, pos) + ch;
-    last = pos;
-  }
-  return out + doc.slice(last);
-}
-
-/** What run() and docAfter() return for a refusal (D-039). */
-const REFUSED = "REFUSED";
-
 /** The spec of a result that must be a spec. */
 function specOf(r: FormatResult): TransactionSpec {
   if (r === null || isRefusal(r)) throw new Error(`expected a spec, got ${JSON.stringify(r)}`);
   return r;
-}
-
-/** Applies fn; returns the result in marker notation, null, or REFUSED. */
-function run(fn: FormatFn, text: string): string | null {
-  const spec = fn(make(text));
-  if (spec === null) return null;
-  if (isRefusal(spec)) return REFUSED;
-  return render(make(text).update(spec).state);
-}
-
-/** Applies fn and returns only the document text (markers stripped), null or REFUSED. */
-function docAfter(fn: FormatFn, text: string): string | null {
-  const state = make(text);
-  const spec = fn(state);
-  if (spec === null) return null;
-  if (isRefusal(spec)) return REFUSED;
-  return state.update(spec).state.doc.toString();
 }
 
 describe("toggleMarkup via bold and italic", () => {

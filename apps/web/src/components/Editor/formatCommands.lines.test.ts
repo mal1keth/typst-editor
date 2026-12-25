@@ -1,71 +1,12 @@
-import { EditorSelection, EditorState } from "@codemirror/state";
-import type { SelectionRange } from "@codemirror/state";
 import { describe, expect, it } from "vitest";
+import { REFUSED, docAfter, run } from "@/test/format";
 import { setHeading, toggleList } from "./formatCommands";
 import type { FormatFn } from "./formatCommands";
-import { isRefusal } from "./formatResult";
 
 /**
  * D-058(b)(c): line commands keep the line its own block (a blank line on the
  * joining side), and a list on a heading prefixes the marker.
- * Notation: ‹ › wrap a selection range, ‸ is an empty cursor.
  */
-function make(text: string): EditorState {
-  let doc = "";
-  let open = -1;
-  const ranges: SelectionRange[] = [];
-  for (const ch of text) {
-    if (ch === "‹") open = doc.length;
-    else if (ch === "›") ranges.push(EditorSelection.range(open, doc.length));
-    else if (ch === "‸") ranges.push(EditorSelection.cursor(doc.length));
-    else doc += ch;
-  }
-  return EditorState.create({
-    doc,
-    selection: EditorSelection.create(ranges),
-    extensions: [EditorState.allowMultipleSelections.of(true)],
-  });
-}
-
-function render(state: EditorState): string {
-  const marks: Array<[number, string]> = [];
-  for (const r of state.selection.ranges) {
-    if (r.empty) marks.push([r.from, "‸"]);
-    else {
-      marks.push([r.from, "‹"]);
-      marks.push([r.to, "›"]);
-    }
-  }
-  marks.sort((a, b) => a[0] - b[0]);
-  const doc = state.doc.toString();
-  let out = "";
-  let last = 0;
-  for (const [pos, ch] of marks) {
-    out += doc.slice(last, pos) + ch;
-    last = pos;
-  }
-  return out + doc.slice(last);
-}
-
-const REFUSED = "REFUSED";
-
-/** The document after fn (markers stripped), null or REFUSED. */
-function docAfter(fn: FormatFn, text: string): string | null {
-  const state = make(text);
-  const spec = fn(state);
-  if (spec === null) return null;
-  if (isRefusal(spec)) return REFUSED;
-  return state.update(spec).state.doc.toString();
-}
-
-/** The result with its selection in marker notation. */
-function run(fn: FormatFn, text: string): string | null {
-  const state = make(text);
-  const spec = fn(state);
-  if (spec === null) return null;
-  if (isRefusal(spec)) return REFUSED;
-  return render(state.update(spec).state);
-}
 
 const normal: FormatFn = (s) => setHeading(s, 0);
 const h1: FormatFn = (s) => setHeading(s, 1);

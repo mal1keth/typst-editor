@@ -1,38 +1,8 @@
-import { EditorSelection, EditorState } from "@codemirror/state";
-import type { SelectionRange } from "@codemirror/state";
 import { describe, expect, it } from "vitest";
+import { docAfter, make } from "@/test/format";
 import { bold, setHeading, toggleList } from "./formatCommands";
 import type { FormatFn } from "./formatCommands";
 import { isRefusal } from "./formatResult";
-
-/** ‹ › wrap a selection, ‸ is an empty cursor (as in formatCommands.test.ts). */
-function make(text: string): EditorState {
-  let doc = "";
-  let open = -1;
-  const ranges: SelectionRange[] = [];
-  for (const ch of text) {
-    if (ch === "‹") open = doc.length;
-    else if (ch === "›") ranges.push(EditorSelection.range(open, doc.length));
-    else if (ch === "‸") ranges.push(EditorSelection.cursor(doc.length));
-    else doc += ch;
-  }
-  return EditorState.create({
-    doc,
-    selection: EditorSelection.create(ranges),
-    extensions: [EditorState.allowMultipleSelections.of(true)],
-  });
-}
-
-const REFUSED = "REFUSED";
-
-/** Applies fn and returns the document text, null or REFUSED. */
-function docAfter(fn: FormatFn, text: string): string | null {
-  const state = make(text);
-  const spec = fn(state);
-  if (spec === null) return null;
-  if (isRefusal(spec)) return REFUSED;
-  return state.update(spec).state.doc.toString();
-}
 
 const normal: FormatFn = (s) => setHeading(s, 0);
 const bulletOff: FormatFn = (s) => toggleList(s, "-");
@@ -145,7 +115,7 @@ describe("D-059(e): bullet off over a long list is linear", () => {
     const doc = Array.from({ length: items }, (_, i) => `- item ${i} text`).join("\n");
     const times: number[] = [];
     for (let k = 0; k < 3; k++) {
-      const state = EditorState.create({ doc, selection: EditorSelection.single(0, doc.length) });
+      const state = make(`‹${doc}›`);
       const t0 = performance.now();
       const spec = toggleList(state, "-");
       times.push(performance.now() - t0);
