@@ -66,12 +66,18 @@ fn own_floats(body: Vec<Blk>, targets: &[Target]) -> Vec<Blk> {
 
 /// Makes a float of each caption in the text, with the picture or table before it.
 pub(super) fn loose_captions(blocks: Vec<Blk>, targets: &[Target]) -> Vec<Blk> {
-    if count_captions(&blocks) == 0 {
-        return blocks;
-    }
     let mut out: Vec<Blk> = Vec::new();
     for b in blocks {
         match b {
+            // A box in a list or a statement often stands there without a figure around it.
+            Blk::List { kind, items } => {
+                let inside = |i: Item| Item { body: loose_captions(i.body, targets), ..i };
+                out.push(Blk::List { kind, items: items.into_iter().map(inside).collect() });
+            }
+            Blk::Theorem { env, title, body, target } => {
+                out.push(Blk::Theorem { env, title, body: loose_captions(body, targets), target });
+            }
+            Blk::Proof { title, body } => out.push(Blk::Proof { title, body: loose_captions(body, targets) }),
             Blk::Caption { .. } => {
                 let shown = |b: &Blk| match b {
                     Blk::Par(v) => v.iter().all(|i| matches!(i, Inl::Image(_) | Inl::Space(_) | Inl::Break)),

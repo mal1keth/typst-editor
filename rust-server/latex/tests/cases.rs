@@ -410,6 +410,19 @@ fn two_captions_in_a_figure() {
     assert!(t.ends_with("@x[], @y[]"), "{t}");
 }
 
+/// A box with a caption but no figure around it, in a list or a statement, becomes a figure there.
+#[test]
+fn lone_captions_in_lists_and_statements() {
+    let b = "\\begin{mdframed}Box\\end{mdframed}\\captionof{figure}{Cap}\\label{x}";
+    let item = format!("\\begin{{description}}\\item[A] Text {b}\\end{{description}}");
+    let proof = format!("\\begin{{proof}}Text {b}\\end{{proof}}");
+    let nested = format!("\\begin{{definition}}Text {item}\\end{{definition}}");
+    for body in [&item, &proof, &nested] {
+        let t = text(&run(&format!("\\newtheorem{{definition}}{{Definition}}{body} \\ref{{x}}"), &[]));
+        assert!(t.contains("caption: [Cap],") && t.contains(") <x>") && t.ends_with("@x[]"), "{t}");
+    }
+}
+
 /// In a box, `\captionof` is the caption of the figure around it, or else of a figure of its own.
 #[test]
 fn captions_in_boxes() {
