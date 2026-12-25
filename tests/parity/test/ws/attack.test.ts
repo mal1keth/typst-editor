@@ -320,7 +320,7 @@ class Typist {
     const config = JSON.stringify({ wsBase: this.w.server.wsBase, projectId: this.projectId, cookie: this.cookie });
     this.child = fork(fileURLToPath(new URL("../../src/typist.ts", import.meta.url)), [config], { execArgv: ["--import", "tsx"] });
     await new Promise<void>((ready, failed) => {
-      this.typed = new Promise((stopped) => {
+      this.typed = new Promise((stopped, crashed) => {
         this.child.on("message", (m: TypistMessage) => {
           if (m.type === "ready") ready();
           else if (m.type === "closed") this.closed = m.closed;
@@ -330,8 +330,13 @@ class Typist {
             this.at.push(m.at - performance.timeOrigin);
           }
         });
+        this.child.once("exit", (code) => {
+          const e = new Error(`the typist's process exited (${code}) before it was stopped`);
+          failed(e);
+          crashed(e);
+        });
       });
-      this.child.once("exit", (code) => failed(new Error(`the typist's process exited (${code}) before it was ready`)));
+      this.typed.catch(() => {}); // `stop` reports it
     });
   }
 

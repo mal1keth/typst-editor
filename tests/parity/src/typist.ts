@@ -36,11 +36,8 @@ for (let seq = 1; running; seq++) {
   const t0 = performance.now();
   text.insert(text.length, `${seq % 10}`);
   typist.sendRaw(updateFrame(Y.encodeStateAsUpdate(doc, before), { seq }));
-  try {
-    await reader.next("update", { after, ms: 60_000 });
-  } catch {
-    break;
-  }
+  // A relay that never comes counts as a round trip of 60 s, or ends with the socket.
+  await reader.next("update", { after, ms: 60_000 }).catch(() => (running = false));
   send({ type: "keystroke", at: performance.timeOrigin + t0, ms: performance.now() - t0 });
   await new Promise((r) => setTimeout(r, 50));
 }
