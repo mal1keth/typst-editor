@@ -10,7 +10,6 @@ import {
 } from "../../src/db.js";
 import { request } from "../../src/http.js";
 import { startServer, stopAll, type TestServer } from "../../src/server.js";
-import { TARGET } from "../../src/target.js";
 
 const PNG10 = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0xff]);
 const PROJECT_KEYS = [
@@ -163,20 +162,20 @@ describe("POST /api/shares/:token/join", () => {
     expect(res.json()).toEqual({ projectId: P, permission: "write" });
     const row = collab(U1);
     expect(row?.permission).toBe("write");
-    // D-407.4: on Rust the raising link becomes the collaborator's link; Node keeps the first.
-    expect(row?.added_via_share_link).toBe(link(TARGET === "rust" ? tWrite : tRead)?.id);
+    // D-407.4: the raising link becomes the collaborator's link.
+    expect(row?.added_via_share_link).toBe(link(tWrite)?.id);
     expect(link(tWrite)?.use_count).toBe(1);
   });
 
-  it("a weaker link never downgrades but still counts", async () => {
+  it("a weaker link never downgrades and counts no use", async () => {
     const res = await request(server, "POST", `/api/shares/${tRead}/join`, {
       cookie: await authCookie(U1),
     });
     expect(res.status).toBe(200);
     expect(res.json()).toEqual({ projectId: P, permission: "read" });
     expect(collab(U1)?.permission).toBe("write");
-    // D-407.4: a join that does not raise the permission counts nothing on Rust; Node counts it.
-    expect(link(tRead)?.use_count).toBe(TARGET === "rust" ? 1 : 2);
+    // D-407.4: a join that does not raise the permission counts nothing.
+    expect(link(tRead)?.use_count).toBe(1);
 
     const adminRes = await request(server, "POST", `/api/shares/${tWrite}/join`, {
       cookie: await authCookie(A),
@@ -235,8 +234,7 @@ describe("GET /api/shared/:token/*", () => {
     expect(withCookie.json<{ permission: string }>().permission).toBe("read");
   });
 
-  // Followups bug 6: Node returns the owner's id and GitHub link to anyone holding the link; Rust blanks
-  // them as the public template routes do (D-430).
+  // D-430, as the public template routes do.
   it("project hides the owner's id and GitHub fields from link holders", async () => {
     const sha = "a".repeat(40);
     const Q = createProject(server, db, O, { "main.typ": "= Linked\n" }, {
@@ -251,17 +249,10 @@ describe("GET /api/shared/:token/*", () => {
     const body = res.json<Record<string, unknown>>();
     expect(Object.keys(body).sort()).toEqual([...PROJECT_KEYS, "files", "permission"].sort());
     expect(body.permission).toBe("read");
-    if (TARGET === "node") {
-      expect(body.ownerId).toBe(O);
-      expect(body.githubRepoFullName).toBe("octo/private");
-      expect(body.githubBranch).toBe("dev");
-      expect(body.githubLastSyncSha).toBe(sha);
-    } else {
-      expect(body.ownerId).toBeNull();
-      expect(body.githubRepoFullName).toBeNull();
-      expect(body.githubBranch).toBeNull();
-      expect(body.githubLastSyncSha).toBeNull();
-    }
+    expect(body.ownerId).toBeNull();
+    expect(body.githubRepoFullName).toBeNull();
+    expect(body.githubBranch).toBeNull();
+    expect(body.githubLastSyncSha).toBeNull();
     // The owner still sees them.
     const own = await request(server, "GET", `/api/projects/${Q}`, { cookie: await authCookie(O) });
     expect(own.status).toBe(200);
@@ -320,14 +311,12 @@ describe("GET /api/shared/:token/*", () => {
   it("shared reads are not uses", async () => {
     for (const suffix of ["project", "files-all", "files/main.typ"]) {
       const res = await request(server, "GET", `/api/shared/${tLastUse}/${suffix}`);
-      // D-404: on Rust a capped link is an invitation, so anonymous reads are refused.
-      if (TARGET === "rust") {
-        expect(res.status).toBe(403);
-        expect(res.json()).toEqual({
-          error: "This link is an invitation: sign in and join to open it",
-          joinRequired: true,
-        });
-      } else expect(res.status).toBe(200);
+      // D-404: a capped link is an invitation, so anonymous reads are refused.
+      expect(res.status).toBe(403);
+      expect(res.json()).toEqual({
+        error: "This link is an invitation: sign in and join to open it",
+        joinRequired: true,
+      });
     }
     expect(link(tLastUse)?.use_count).toBe(2);
     expect((await request(server, "GET", `/api/shares/${tLastUse}`)).status).toBe(200);

@@ -1,14 +1,7 @@
-// The web-client rows of apps/server/test/ws-reconnect.test.ts that tests/parity/test/ws/reconnect.test.ts
-// does not port: "edits survive leaving a file" (5 rows) and "unsaved means the server might not
-// have it" (6 rows), same names and assertions. Every other web-client row of the Node file is in
-// reconnect.test.ts; its raw-socket "sessions" rows are in sessions.test.ts.
-// Translation notes:
+// The web client keeps unsaved edits when the user leaves a file, and knows which edits the server might not have.
 // - A crash is the server process SIGKILLed (down) and a new one started on the same port and data
-//   dir (up); the Node timers (_setYjsTimersForTests) are the server's env at start.
-// - wss.clients.size is the count of the client's sockets that are open; the Node row's
-//   _openDocKeysForTests() has no black-box equivalent and is not asserted.
-// - Intentional expectations of the Node file stay (D-201/D-203: release keeps draining until
-//   saved; clearCollabNotices after each row).
+//   dir (up); the server's timers are its env at start.
+// - D-201, D-203: release keeps draining until saved.
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
@@ -16,7 +9,6 @@ import WsWebSocket from "ws";
 import { authCookie } from "../../src/auth.js";
 import { createProject, createShareLink, createUser, openDb, projectDir, type Db } from "../../src/db.js";
 import { startServer, stopAll, type TestServer } from "../../src/server.js";
-import { TARGET } from "../../src/target.js";
 import {
   closeClients,
   fakeWindow,
@@ -85,7 +77,6 @@ async function down(r: Running): Promise<void> {
 /** The server comes back on the same port and data dir, with these timers. */
 async function up(r: Running, timers: Timers): Promise<Running> {
   r.server = await startServer({
-    target: r.server.target,
     dataDir: r.server.dataDir,
     port: r.server.port,
     env: { ...r.server.env, ...timerEnv(timers) },
@@ -149,7 +140,6 @@ const updatesSent = (socket: TestSocket) => socket.sent.filter((m) => m.type ===
 const openSockets = () => shim.sockets.filter((s) => s.readyState === WsWebSocket.OPEN).length;
 
 beforeAll(async () => {
-  if (TARGET !== "rust") return;
   client = (await loadWebClient()) as ClientModuleExt;
 });
 
@@ -182,8 +172,7 @@ async function offlineTab(): Promise<{ projectId: string; r: Running; a: ClientC
   return { projectId, r, a };
 }
 
-// D-213: the web client speaks v3 from Stage C; the frozen Node server speaks only v2, so these rows run against Rust only.
-describe.skipIf(TARGET !== "rust")("edits survive leaving a file", () => {
+describe("edits survive leaving a file", () => {
   const EXPECTED = "Hello world offline";
 
   it("socket down, typed, file left: the edits are saved once the server is back, then the tab closes", async () => {
@@ -313,8 +302,7 @@ describe.skipIf(TARGET !== "rust")("edits survive leaving a file", () => {
   }, 40_000);
 });
 
-// D-213: the web client speaks v3 from Stage C; the frozen Node server speaks only v2, so these rows run against Rust only.
-describe.skipIf(TARGET !== "rust")("unsaved means the server might not have it", () => {
+describe("unsaved means the server might not have it", () => {
   const warnQuiet = () => vi.spyOn(console, "warn").mockImplementation(() => {});
 
   it("typing the server already holds is not unsaved; release keeps draining until saved and the server still writes it", async () => {

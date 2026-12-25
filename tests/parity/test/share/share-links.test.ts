@@ -10,7 +10,6 @@ import {
 } from "../../src/db.js";
 import { request } from "../../src/http.js";
 import { startServer, stopAll, type TestServer } from "../../src/server.js";
-import { TARGET } from "../../src/target.js";
 
 let server: TestServer;
 let db: Db;
@@ -101,7 +100,7 @@ describe("revoking share links", () => {
 });
 
 describe("revoking a link and the people who joined through it", () => {
-  it("Node keeps them as collaborators; Rust removes them (D-403)", async () => {
+  it("removes them as collaborators (D-403)", async () => {
     const created = await createLink(JSON.stringify({ permission: "write" }));
     expect(created.status).toBe(201);
     const { id, token } = created.json<{ id: string; token: string }>();
@@ -114,7 +113,7 @@ describe("revoking a link and the people who joined through it", () => {
     const row = db
       .prepare("SELECT 1 FROM collaborators WHERE project_id = ? AND user_id = ?")
       .get(projectA, joiner);
-    expect(row !== undefined).toBe(TARGET !== "rust");
+    expect(row).toBeUndefined();
   });
 });
 

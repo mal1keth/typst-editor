@@ -1,12 +1,9 @@
 // textSource and the local-change counting of the web client's yjs-setup.ts (D-003, D-006): what
 // the editor binding reads, and that every write into the Y.Text (not only applyLocalChange)
 // reaches the server while the server's own updates do not count as this tab's.
-// Ports apps/server/test/ws-text-source.test.ts (14 rows, same names and assertions).
-// Translation notes:
 // - A crash is the server process SIGKILLed (down) and a new one started on the same port and data
-//   dir (up); the Node row's timers (_setYjsTimersForTests) are the server's env at start.
+//   dir (up); the server's timers are its env at start.
 // - The malformed sync is made by src/web-client.ts installCorruptingSocket().
-// D-213: the web client speaks v3 from Stage C; the frozen Node server speaks only v2, so these rows run against Rust only.
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
@@ -14,7 +11,6 @@ import * as Y from "yjs";
 import { authCookie } from "../../src/auth.js";
 import { createProject, createUser, openDb, projectDir, type Db } from "../../src/db.js";
 import { startServer, stopAll, type TestServer } from "../../src/server.js";
-import { TARGET } from "../../src/target.js";
 import {
   full,
   installCorruptingSocket,
@@ -89,7 +85,6 @@ async function down(r: Running): Promise<void> {
 /** The server comes back on the same port and data dir, with these timers. */
 async function up(r: Running, timers: Timers): Promise<void> {
   r.server = await startServer({
-    target: r.server.target,
     dataDir: r.server.dataDir,
     port: r.server.port,
     env: { ...r.server.env, ...timerEnv(timers) },
@@ -156,7 +151,6 @@ function writeProjectFile(projectId: string, file: string, text: string): void {
 const updatesSent = (socket: TestSocket) => socket.sent.filter((m) => m.type === "update");
 
 beforeAll(async () => {
-  if (TARGET !== "rust") return;
   client = (await loadWebClient()) as ClientModuleExt;
   corrupt = installCorruptingSocket();
 });
@@ -177,8 +171,7 @@ afterAll(async () => {
   await stopAll();
 });
 
-// D-213: the web client speaks v3 from Stage C; the frozen Node server speaks only v2, so these rows run against Rust only.
-describe.skipIf(TARGET !== "rust")("textSource and local changes counted from the doc", () => {
+describe("textSource and local changes counted from the doc", () => {
   it("a. synced() flips at the first sync; the listener runs once, with the final text", async () => {
     const { projectId } = await begin(FAST, { [FILE]: INITIAL });
     const a = openClient(projectId);
@@ -364,7 +357,7 @@ describe.skipIf(TARGET !== "rust")("textSource and local changes counted from th
     expect(a.ytext.toString()).toBe("l1\nl2\n");
     type(a, 6, "l3\n");
     expect(await client.whenSaved(a, 5000)).toBe(true);
-    // N9 (D-065): Rust-only, a save keeps the CRLF style of the file (Node wrote "\n"); the shared text has no "\r".
+    // N9 (D-065): a save keeps the CRLF style of the file; the shared text has no "\r".
     expect(disk(projectId)).toBe("l1\r\nl2\r\nl3\r\n");
   });
 
@@ -387,7 +380,7 @@ describe.skipIf(TARGET !== "rust")("textSource and local changes counted from th
     expect(restored?.replaced ?? false).toBe(false);
     expect(restoredOver).not.toHaveBeenCalled();
     expect(await client.whenSaved(a, 5000)).toBe(true);
-    // N9 (D-065): the file keeps its CRLF style on save (Node wrote "\n").
+    // N9 (D-065): the file keeps its CRLF style on save.
     expect(disk(projectId)).toBe("a\r\nb\r\nc");
   });
 

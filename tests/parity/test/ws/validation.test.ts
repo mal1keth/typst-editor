@@ -1,15 +1,12 @@
-// Rust-only socket tests of the validation, ownership and cost protections (plan §3.1-3.2, §3.5; WS-09).
-// Node v2 has none of these, so the whole file is skipped for PARITY_TARGET=node. It translates the socket-level rows of
-// Phase C's ws-cost.test.ts (perf/phase-c @ 5508129) onto v2 frames: refusals close 1008 (validation, ownership) or 1013
-// (cost: D-051), and the small limits come from the Rust-only YJS_TEST_LIMITS hook (C8) instead of in-process seams.
+// Socket tests of the validation, ownership and cost protections, over v2 frames: refusals close 1008 (validation, ownership) or 1013
+// (cost: D-051), and the small limits come from the YJS_TEST_LIMITS hook (C8).
 // The server's document is installed over a socket by a "seeder" tab (the file starts empty), since the shapes of
-// apps/server/scripts/crdt-bench/shapes.ts name the server's own client as 1,000,000.
+// crdt-bench/shapes.ts name the server's own client as 1,000,000.
 import { afterAll, describe, expect, it } from "vitest";
 import * as Y from "yjs";
 import { authCookie } from "../../src/auth.js";
 import { addCollaborator, createProject, createUser, openDb, type Db } from "../../src/db.js";
 import { startServer, stopAll, type TestServer } from "../../src/server.js";
-import { TARGET } from "../../src/target.js";
 import { connect, docText, syncDoc, until, updateFrame, type ServerMsg, type WsConn } from "../../src/ws.js";
 import {
   chainInGap,
@@ -23,8 +20,8 @@ import {
 const FILE = "main.typ";
 const RESET = "Document reset; reconnect";
 const TOO_COSTLY = "Update too costly to apply; reconnect";
-/** D-133: the sender of the frame that reset the document gets its own reason on Rust; Node sends it RESET. */
-const SENDER_RESET = TARGET === "rust" ? "Update too costly to apply; document reset" : RESET;
+/** D-133: the sender of the frame that reset the document gets its own reason. */
+const SENDER_RESET = "Update too costly to apply; document reset";
 const MALFORMED = "Update could not be read";
 const NON_TEXT = "Update changes something other than the file's text";
 const STRUCTURAL_LIMIT = "Update exceeds a structural limit";
@@ -127,7 +124,7 @@ async function refusedValid(w: World, frame: Uint8Array, reason: string): Promis
   expect(c.messages.filter((m) => m.type === "saved" && m.seq !== undefined)).toHaveLength(0);
 }
 
-describe.skipIf(TARGET !== "rust")("validation: 1008 with the reason (plan §3.1)", () => {
+describe("validation: 1008 with the reason (plan §3.1)", () => {
   const worldP = boot(BIG);
 
   it("a frame that cannot be read: garbage, a truncated frame, a zero-length delete range, empty content; limits are STRUCTURAL_LIMIT (D-205.2)", async () => {
@@ -186,7 +183,7 @@ describe.skipIf(TARGET !== "rust")("validation: 1008 with the reason (plan §3.1
   }, 60_000);
 });
 
-describe.skipIf(TARGET !== "rust")("ownership: client ids belong to the session that claimed them (D-050)", () => {
+describe("ownership: client ids belong to the session that claimed them (D-050)", () => {
   const worldP = boot(BIG);
 
   it("another session's frame under a claimed client, or under the server's own client, is refused 1008", async () => {
@@ -257,7 +254,7 @@ describe.skipIf(TARGET !== "rust")("ownership: client ids belong to the session 
   }, 60_000);
 });
 
-describe.skipIf(TARGET !== "rust")("C-D033: a reconnect diff on a document with more than 100k deleted ranges", () => {
+describe("C-D033: a reconnect diff on a document with more than 100k deleted ranges", () => {
   it("is accepted: the document's own deletes are reduced away before the count", async () => {
     const w = await boot([...BIG, "max_new_ranges=100000"]);
     const N = 240_000;
@@ -288,7 +285,7 @@ describe.skipIf(TARGET !== "rust")("C-D033: a reconnect diff on a document with 
   }, 120_000);
 });
 
-describe.skipIf(TARGET !== "rust")("cost refusals over a socket: D-051's reset, at most once per 10 s per document", () => {
+describe("cost refusals over a socket: D-051's reset, at most once per 10 s per document", () => {
   /** Counts over the limit, built without any base (a chain of items under a fresh client). */
   const tooMany = (client: number, n = 60) =>
     v1([{ client, clock: 0, n, write: (b) => { for (let i = 0; i < n; i++) strItem(b, i === 0 ? null : [client, i - 1], null, "a"); } }]);
@@ -450,7 +447,7 @@ describe.skipIf(TARGET !== "rust")("cost refusals over a socket: D-051's reset, 
   }, 120_000);
 });
 
-describe.skipIf(TARGET !== "rust")("D-066: deleteSplits is refused by count above the cap and accepted under it", () => {
+describe("D-066: deleteSplits is refused by count above the cap and accepted under it", () => {
   it("deleteSplits(500k) is refused by range count before any apply, with nothing relayed", async () => {
     // Default limits (max_new_ranges 250k), but room for the 4 MB frames.
     const w = await boot(["max_message_bytes=134217728"]);

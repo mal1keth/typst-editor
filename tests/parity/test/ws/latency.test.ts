@@ -42,7 +42,7 @@ import * as Y from "yjs";
 import { authCookie } from "../../src/auth.js";
 import { addCollaborator, createProject, createUser, openDb, type Db } from "../../src/db.js";
 import { startServer, stopAll, type TestServer } from "../../src/server.js";
-import { REPO_ROOT, TARGET } from "../../src/target.js";
+import { REPO_ROOT } from "../../src/target.js";
 import { connect, syncDoc, until, updateFrame, type WsConn } from "../../src/ws.js";
 import { connectV3, docOfSync, updateV3, type V3Conn } from "../../src/ws3.js";
 import {
@@ -59,12 +59,12 @@ import {
 } from "../../crdt-bench/shapes.js";
 
 const LOAD = loadavg()[0];
-const WANTED = process.env.PARITY_WS_LATENCY === "1" && TARGET === "rust";
+const WANTED = process.env.PARITY_WS_LATENCY === "1";
 const RUN = WANTED && LOAD < 16;
 const DARWIN = process.platform === "darwin";
 /** PARITY_WS_SMOKE=1: short runs; the p99 and saturation bounds are reported, not asserted (D-223). */
 const SMOKE = process.env.PARITY_WS_SMOKE === "1";
-if (!WANTED) console.log("latency.test.ts: skipped (set PARITY_WS_LATENCY=1 and PARITY_TARGET=rust)");
+if (!WANTED) console.log("latency.test.ts: skipped (set PARITY_WS_LATENCY=1)");
 else if (!RUN) console.log(`latency.test.ts: skipped, the 1-minute load average is ${LOAD.toFixed(2)} (≥ 16, C-D049.9)`);
 
 /** HO item 2: the round-trip p99 of an honest typist on another apply process than the attackers. */
