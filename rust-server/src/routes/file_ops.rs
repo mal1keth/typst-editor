@@ -16,7 +16,7 @@ use serde_json::{json, Value};
 use crate::auth::session::authorize;
 use crate::db::models::Permission;
 use crate::error::AppError;
-use crate::guests::{guest_write_limit_error, project_owner_is_guest, GUEST_DOCUMENT_TOO_LARGE, GUEST_MAX_PROJECT_BYTES};
+use crate::guests::{guest_write_limit_error, project_owner_is_guest};
 use crate::history::{DiffType, EditSource, FileChange};
 use crate::http::json::{field, js_trim, JsonBody, RawBody};
 use crate::quota;
@@ -25,7 +25,7 @@ use crate::routes::projects::{bad, check_path_length, file_path_from, project_id
 use crate::security::paths::assert_safe_relative_path;
 use crate::security::write_budget::refusal;
 use crate::state::AppState;
-use crate::storage::{blocking, Storage};
+use crate::storage::blocking;
 use crate::ws::canonical_path;
 
 /// The longest path segment a file system takes (D-317.3).
@@ -99,45 +99,6 @@ async fn upsert_file_row(state: &AppState, id: &str, path: &str, size: i64) -> R
     Ok(())
 }
 
-/// D-322.4: the bytes of a project's stored history (0 for non-guests, who are not checked).
-async fn guest_history_bytes(state: &AppState, id: &str, is_guest: bool) -> Result<u64, AppError> {
-    if !is_guest {
-        return Ok(0);
-    }
-    let i = id.to_owned();
-    let n: i64 = state
-        .db
-        .call(move |c| {
-            Ok(c.query_row(
-                "SELECT COALESCE(SUM(LENGTH(f.unified_diff)), 0) FROM edit_history_files f \
-                 JOIN edit_history h ON h.id = f.history_id WHERE h.project_id = ?1",
-                [i],
-                |r| r.get(0),
-            )?)
-        })
-        .await?;
-    Ok(n.max(0) as u64)
-}
-
-/// A guest's limits (Node's, via `guest_write_limit_error`) plus D-322.4: the project's stored
-/// history counts against the project cap.
-fn guest_check(st: &Storage, id: &str, path: &str, new: u64, history: u64) -> Result<(), AppError> {
-    if let Some(e) = guest_write_limit_error(st, id, path, new)? {
-        return Err(e);
-    }
-    let replaced = st.file_size(id, path)?.unwrap_or(0);
-    let total = st.project_dir_size(id)?;
-    let sum = (total.saturating_sub(replaced) as u128) + (new as u128) + (history as u128);
-    if sum > GUEST_MAX_PROJECT_BYTES as u128 {
-        return Err(AppError::json_code(
-            StatusCode::PAYLOAD_TOO_LARGE,
-            GUEST_DOCUMENT_TOO_LARGE,
-            "guest_project_limit",
-        ));
-    }
-    Ok(())
-}
-
 /// D-305.
 async fn upload(
     State(state): State<AppState>,
@@ -159,7 +120,6 @@ async fn upload(
     state.collab.flush_locked(&guard, &id, Some(&file_path)).await;
     // D-434: the guest caps follow the project's owner; the write budget stays on the requester.
     let capped = project_owner_is_guest(&state.db, &id).await?;
-    let history = guest_history_bytes(&state, &id, capped).await?;
 
     let size = bytes.len() as u64;
     let new_text = std::str::from_utf8(&bytes).ok().map(str::to_owned);
@@ -185,7 +145,7 @@ async fn upload(
         .storage
         .with_path(&id, &file_path, move |st, id, path| {
             if capped {
-                guest_check(st, id, path, size, history)?;
+                guest_write_limit_error(st, id, path, size)?.map_or(Ok(()), Err)?;
             }
             // D-322.1.
             budget.take(&user, is_guest, size).map_err(refusal)?;
@@ -203,7 +163,8 @@ async fn upload(
         let (source, diff_type) =
             if existed { (EditSource::Edit, DiffType::Modify) } else { (EditSource::FileCreate, DiffType::Create) };
         let change = FileChange { path: file_path.clone(), diff_type, old_content: old, new_content: new_text };
-        record(&state, &id, &s.user_id, source, change).await;
+        // A group of its own, so that the text it replaces stays in the history (D-504.3).
+        record(&state, &id, &s.user_id, source, Some(nanoid::nanoid!()), change).await;
     }
     upsert_file_row(&state, &id, &file_path, size as i64).await?;
     let status = if existed { StatusCode::OK } else { StatusCode::CREATED };
@@ -392,7 +353,6 @@ async fn duplicate(
     }
     // D-434: the guest caps follow the project's owner; the write budget stays on the requester.
     let capped = project_owner_is_guest(&state.db, &id).await?;
-    let history = guest_history_bytes(&state, &id, capped).await?;
     let (to, data, new_dirs) = state
         .storage
         .with_path(&id, &from, move |st, id, from| {
@@ -413,7 +373,7 @@ async fn duplicate(
             }
             let data = st.read_bytes(id, from)?.ok_or_else(file_not_found)?;
             if capped {
-                guest_check(st, id, &to, data.len() as u64, history)?;
+                guest_write_limit_error(st, id, &to, data.len() as u64)?.map_or(Ok(()), Err)?;
             }
             let new_dirs = st.missing_parents(id, &to)?;
             Ok((to, data, new_dirs))

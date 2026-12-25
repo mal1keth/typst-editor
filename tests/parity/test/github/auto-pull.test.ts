@@ -213,17 +213,17 @@ describe('POST /api/github/projects/:id/github/auto-pull', () => {
       {
         filePath: 'chapters/two.typ',
         diffType: 'create',
-        unifiedDiff: patch('chapters/two.typ', '@@ -0,0 +1,1 @@\n+two\n'),
+        unifiedDiff: patch('chapters/two.typ', '@@ -0,0 +1,1 @@\n+two\n'), tooLarge: false,
       },
       {
         filePath: 'main.typ',
         diffType: 'modify',
-        unifiedDiff: patch('main.typ', '@@ -1,1 +1,1 @@\n-= Local\n+= Remote v2\n'),
+        unifiedDiff: patch('main.typ', '@@ -1,1 +1,1 @@\n-= Local\n+= Remote v2\n'), tooLarge: false,
       },
       {
         filePath: 'old.typ',
         diffType: 'delete',
-        unifiedDiff: patch('old.typ', '@@ -1,1 +0,0 @@\n-old\n'),
+        unifiedDiff: patch('old.typ', '@@ -1,1 +0,0 @@\n-old\n'), tooLarge: false,
       },
     ]);
   });

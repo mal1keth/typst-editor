@@ -347,12 +347,12 @@ describe('pull', () => {
       {
         filePath: 'main.typ',
         diffType: 'create',
-        unifiedDiff: patch('main.typ', '@@ -0,0 +1,1 @@\n+= Remote\n'),
+        unifiedDiff: patch('main.typ', '@@ -0,0 +1,1 @@\n+= Remote\n'), tooLarge: false,
       },
       {
         filePath: 'refs.bib',
         diffType: 'create',
-        unifiedDiff: patch('refs.bib', '@@ -0,0 +1,1 @@\n+@book{x}\n'),
+        unifiedDiff: patch('refs.bib', '@@ -0,0 +1,1 @@\n+@book{x}\n'), tooLarge: false,
       },
     ]);
   });

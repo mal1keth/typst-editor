@@ -9,7 +9,7 @@ import { afterEach, beforeAll, describe, expect, it } from "vitest";
 import * as Y from "yjs";
 import { createProject, projectDir, type Db } from "../../src/db.js";
 import { startGithubMock, type GithubMock } from "../../src/github-mock.js";
-import { historyDiffs } from "../../src/history.js";
+import { historyRows } from "../../src/history.js";
 import { request } from "../../src/http.js";
 import { type TestServer } from "../../src/server.js";
 import { closeClients, edit, loadWebClient, openClient, shim, type Client } from "../../src/web-client.js";
@@ -81,6 +81,9 @@ function linked(repo: string, commits: Record<string, string>[], files: Record<s
 const pull = (projectId: string, how = "pull") =>
   request(server, "POST", `/api/github/projects/${projectId}/github/${how}`, { cookie });
 
+/** The texts before and after each history entry. */
+const texts = (projectId: string) => historyRows(db, projectId).map((r) => [r.before, r.after]);
+
 describe("PUT reaches the open document (D-300/D-301)", () => {
   it("a clean synced document takes the PUT text, on disk and after a download", async () => {
     const p = createProject(server, db, owner, { "main.typ": "base" });
@@ -100,14 +103,9 @@ describe("PUT reaches the open document (D-300/D-301)", () => {
     await type(p, tab, "LIVE ", 1);
     expect((await put(p, "put text")).status).toBe(200);
     expect(disk(p)).toBe("put text");
-    // The PUT's own entry is there when it answers; the flush's may come later.
-    expect(historyDiffs(db, p, "edit").join("\n")).toContain("-LIVE base");
+    expect(texts(p)).toEqual([["base", "LIVE base"], ["LIVE base", "put text"]]);
     await until(() => catchUp(tab) === "put text", "the tab holds the PUT text");
     expect(await serverText(server, p, "main.typ", { cookie })).toBe("put text");
-    await until(() => historyDiffs(db, p, "edit").length >= 2, "two edit history entries");
-    const diffs = historyDiffs(db, p, "edit");
-    expect(diffs.some((d) => d.includes("+LIVE base"))).toBe(true);
-    expect(diffs.some((d) => d.includes("-LIVE base") && d.includes("+put text"))).toBe(true);
     expect((await download(p)).text).toBe("put text");
     expect(disk(p)).toBe("put text");
   });
@@ -248,8 +246,8 @@ describe("GitHub pulls reach the open documents (D-301)", () => {
     expect(disk(p)).toBe("= Remote\n");
     expect((await download(p)).text).toBe("= Remote\n");
     expect(disk(p)).toBe("= Remote\n");
-    await until(() => historyDiffs(db, p, "github_pull").length > 0, "a github_pull entry");
-    expect(historyDiffs(db, p, "edit").join("\n")).toContain("LOCAL base");
+    expect(texts(p)[0]).toEqual(["base", "LOCAL base"]);
+    expect(historyRows(db, p)[1]).toMatchObject({ source: "github_pull", after: "= Remote\n" });
   });
 
   it("an incremental auto-pull that deletes an open file closes its tab and the file stays absent", async () => {

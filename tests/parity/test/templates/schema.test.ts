@@ -83,6 +83,7 @@ const COLUMNS: Record<string, Col[]> = {
     ["summary", "TEXT", 0, null, 0],
     ["group_id", "TEXT", 1, null, 0],
     ["created_at", "TEXT", 0, DT, 0],
+    ["last_edit_at", "TEXT", 0, null, 0],
   ],
   edit_history_files: [
     PK,
@@ -90,6 +91,8 @@ const COLUMNS: Record<string, Col[]> = {
     ["file_path", "TEXT", 1, null, 0],
     ["diff_type", "TEXT", 1, "'modify'", 0],
     ["unified_diff", "TEXT", 0, null, 0],
+    ["before_id", "INTEGER", 0, null, 0],
+    ["after_id", "INTEGER", 0, null, 0],
   ],
 };
 
@@ -122,7 +125,11 @@ const FOREIGN_KEYS: Record<string, Fk[]> = {
     ["project_id", "projects", "id", "CASCADE"],
     ["user_id", "users", "id", "NO ACTION"],
   ],
-  edit_history_files: [["history_id", "edit_history", "id", "CASCADE"]],
+  edit_history_files: [
+    ["after_id", "history_texts", "id", "NO ACTION"],
+    ["before_id", "history_texts", "id", "NO ACTION"],
+    ["history_id", "edit_history", "id", "CASCADE"],
+  ],
 };
 
 const byName = (a: Col, b: Col): number => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0);

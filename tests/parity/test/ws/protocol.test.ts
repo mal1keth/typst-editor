@@ -18,6 +18,7 @@ import {
   type Db,
 } from "../../src/db.js";
 import { startGithubMock, type GithubMock } from "../../src/github-mock.js";
+import { historyRows } from "../../src/history.js";
 import { request } from "../../src/http.js";
 import { startServer, stopAll, type TestServer } from "../../src/server.js";
 import {
@@ -188,69 +189,7 @@ function integrableInsert(text: string): number[] {
 
 // ── History ───────────────────────────────────────────────────────────
 
-interface Entry {
-  userId: string | null;
-  source: string;
-  summary: string | null;
-  groupId: string;
-  diff: string | null;
-}
-
-function historyOf(r: Ctx, projectId: string): Entry[] {
-  const rows = r.db
-    .prepare(
-      "SELECT h.user_id AS userId, h.source, h.summary, h.group_id AS groupId, " +
-        "(SELECT f.unified_diff FROM edit_history_files f WHERE f.history_id = h.id) AS diff " +
-        "FROM edit_history h WHERE h.project_id = ? ORDER BY h.created_at, h.rowid",
-    )
-    .all(projectId) as Entry[];
-  return rows;
-}
-
-/** Entries whose files row is written too. */
-function historyWithFiles(r: Ctx, projectId: string): number {
-  return (
-    r.db
-      .prepare(
-        "SELECT count(DISTINCT h.id) AS n FROM edit_history h JOIN edit_history_files f ON f.history_id = h.id WHERE h.project_id = ?",
-      )
-      .get(projectId) as { n: number }
-  ).n;
-}
-
-/**
- * The text an entry's unified diff makes of `from` (jsdiff's applyPatch, which the parity
- * package does not depend on): each removed line must match, or this throws.
- */
-function patched(from: string, entry: Entry): string {
-  // Lines with their terminators, so a missing final newline survives.
-  const old = from.match(/[^\n]*\n|[^\n]+$/g) ?? [];
-  const lines = (entry.diff ?? "").split("\n");
-  const out: string[] = [];
-  let pos = 0;
-  for (let i = 0; i < lines.length; i++) {
-    const m = /^@@ -(\d+)(?:,(\d+))? \+\d+(?:,\d+)? @@/.exec(lines[i]);
-    if (!m) continue;
-    const startLine = Number(m[1]);
-    const count = m[2] === undefined ? 1 : Number(m[2]);
-    const until0 = count === 0 ? startLine : startLine - 1;
-    while (pos < until0) out.push(old[pos++]);
-    for (i++; i < lines.length && /^[ +-]/.test(lines[i]); i++) {
-      const noEol = lines[i + 1]?.startsWith("\\") ?? false;
-      const text = lines[i].slice(1) + (noEol ? "" : "\n");
-      if (lines[i][0] === "+") out.push(text);
-      else {
-        if (old[pos] !== text) throw new Error(`patch does not apply at line ${pos + 1}`);
-        if (lines[i][0] === " ") out.push(text);
-        pos++;
-      }
-      if (noEol) i++;
-    }
-    i--;
-  }
-  while (pos < old.length) out.push(old[pos++]);
-  return out.join("");
-}
+const historyOf = (r: Ctx, projectId: string) => historyRows(r.db, projectId);
 
 // ── I2: a restore that replaces text ──────────────────────────────────
 
@@ -284,14 +223,14 @@ describe("a restore that replaces text", () => {
     back.send(restore(sync, "Hello world!", { seq: 1, ref: hash(INITIAL) }));
     expect((await nth(back, "restored")).replaced).toBe(true);
 
-    await until(() => historyOf(r, projectId).length === 2 && historyWithFiles(r, projectId) === 2, "two history entries");
+    await until(() => historyOf(r, projectId).length === 2, "two history entries");
     const entries = historyOf(r, projectId);
     const typed = entries.find((e) => e.summary === null)!;
     const restored = entries.find((e) => e.summary === RESTORE_SUMMARY)!;
     expect(typed).toMatchObject({ userId: userId(typist), source: "edit" });
-    expect(patched(INITIAL, typed)).toBe("XHello world");
+    expect(typed).toMatchObject({ before: INITIAL, after: "XHello world" });
     expect(restored).toMatchObject({ userId: userId(restorer), source: "edit" });
-    expect(patched("XHello world", restored)).toBe("Hello world!");
+    expect(restored).toMatchObject({ before: "XHello world", after: "Hello world!" });
     expect(restored.groupId).not.toBe(typed.groupId);
 
     // The save (here the GC's final one) writes the restored text and records
@@ -309,10 +248,10 @@ describe("a restore that replaces text", () => {
     const back = openRaw(r, projectId, { session: "tab-back-012345" });
     back.send(restore(await nth(back, "sync"), "Hello world!", { seq: 1 }));
     await nth(back, "restored");
-    await until(() => historyOf(r, projectId).length === 1 && historyWithFiles(r, projectId) === 1, "one history entry");
+    await until(() => historyOf(r, projectId).length === 1, "one history entry");
     const [entry] = historyOf(r, projectId);
     expect(entry).toMatchObject({ userId: r.ownerId, summary: RESTORE_SUMMARY });
-    expect(patched(INITIAL, entry)).toBe("Hello world!");
+    expect(entry).toMatchObject({ before: INITIAL, after: "Hello world!" });
   });
 
   it("a restore that changes nothing records nothing, replaces nothing, and is acknowledged at once", async () => {
@@ -868,10 +807,10 @@ describe("restore history", () => {
     const aSync = await nth(a, "sync");
     a.send(restore(aSync, "Hello world!", { seq: 1, ref: aSync.diskHash }));
     expect((await nth(a, "restored")).replaced).toBe(false);
-    await until(() => historyOf(r, seen).length === 1 && historyWithFiles(r, seen) === 1, "one history entry");
+    await until(() => historyOf(r, seen).length === 1, "one history entry");
     const [plain] = historyOf(r, seen);
     expect(plain).toMatchObject({ userId: r.ownerId, source: "edit", summary: null });
-    expect(patched(INITIAL, plain)).toBe("Hello world!");
+    expect(plain).toMatchObject({ before: INITIAL, after: "Hello world!" });
 
     // The same restore with no ref, after someone else's unsaved typing.
     const unseen = project(r);
@@ -882,7 +821,7 @@ describe("restore history", () => {
     const bSync = await nth(b, "sync");
     b.send(restore(bSync, "Hello world!", { seq: 1 }));
     expect((await nth(b, "restored")).replaced).toBe(true);
-    await until(() => historyOf(r, unseen).length === 2 && historyWithFiles(r, unseen) === 2, "two history entries");
+    await until(() => historyOf(r, unseen).length === 2, "two history entries");
     const entries = historyOf(r, unseen);
     const typed = entries.find((e) => e.summary === null)!;
     const restored = entries.find((e) => e.summary === RESTORE_SUMMARY)!;
@@ -973,7 +912,7 @@ describe("a restore's relay to the other sockets", () => {
 });
 
 describe("restore History groups (D-204)", () => {
-  it("two replacing restores from one session land in one History group", async () => {
+  it("two replacing restores from one session are one History entry", async () => {
     const r = await start(SLOW);
     const projectId = project(r);
     const session = "tab-back-012345";
@@ -987,11 +926,7 @@ describe("restore History groups (D-204)", () => {
     const second = openRaw(r, projectId, { session });
     second.send(restore(await nth(second, "sync"), "Two", { seq: 1 }));
     expect((await nth(second, "restored")).replaced).toBe(true);
-    await until(() => historyOf(r, projectId).length === 2, "the second restore");
-
-    const [one, two] = historyOf(r, projectId);
-    expect(one.summary).toBe(RESTORE_SUMMARY);
-    expect(two.summary).toBe(RESTORE_SUMMARY);
-    expect(two.groupId).toBe(one.groupId);
+    await until(() => historyOf(r, projectId)[0]?.after === "Two", "the second restore");
+    expect(historyOf(r, projectId)).toMatchObject([{ summary: RESTORE_SUMMARY, before: INITIAL }]);
   });
 });

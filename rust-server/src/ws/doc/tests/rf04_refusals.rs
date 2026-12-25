@@ -109,9 +109,8 @@ async fn rf04_edit_during_inflight_save_gets_history() {
     saved_seq(&mut a, 2).await;
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert_eq!(disk(&w).as_deref(), Some("21Hello"));
-    let rows = history_rows(&w).await;
-    let users: Vec<Option<String>> = rows.iter().map(|(u, _)| u.clone()).collect();
-    assert_eq!(users, vec![Some("u".to_owned()), Some("u".to_owned())], "rows {rows:?}");
+    let texts = w.st.db.call_blocking(|c| Ok(crate::history::kept_texts(c))).unwrap();
+    assert_eq!(texts, [(Some("Hello".to_owned()), Some("21Hello".to_owned()))]);
     shutdown(&tx).await;
 }
 

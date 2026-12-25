@@ -12,6 +12,7 @@ use serde_json::{json, Value};
 use crate::auth::session::authorize;
 use crate::db::models::Permission;
 use crate::error::AppError;
+use crate::history::group_files;
 use crate::routes::projects::{project_id_from_uri, raw_tail};
 use crate::security::paths::decode_path_tail;
 use crate::state::AppState;
@@ -88,21 +89,22 @@ async fn list_history(
                    h.source,
                    h.summary,
                    MIN(h.created_at) as first_edit_at,
-                   MAX(h.created_at) as last_edit_at,
+                   MAX(COALESCE(h.last_edit_at, h.created_at)) as last_edit_at,
                    u.display_name,
                    u.avatar_url
                  FROM edit_history h
                  LEFT JOIN users u ON h.user_id = u.id
                  WHERE h.project_id = ?1
                  GROUP BY h.group_id
-                 ORDER BY MAX(h.created_at) DESC
+                 ORDER BY last_edit_at DESC
                  LIMIT ?2 OFFSET ?3",
             )?;
             let mut files_stmt = c.prepare(
-                "SELECT DISTINCT ehf.file_path, ehf.diff_type
+                "SELECT ehf.file_path, MIN(ehf.diff_type)
                  FROM edit_history_files ehf
                  INNER JOIN edit_history eh ON ehf.history_id = eh.id
-                 WHERE eh.group_id = ?1",
+                 WHERE eh.group_id = ?1
+                 GROUP BY ehf.file_path",
             )?;
             let groups = stmt
                 .query_map(params![project_id, limit, offset], |r| {
@@ -135,39 +137,14 @@ async fn group_detail(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path((project_id, group_id)): Path<(String, String)>,
+    Query(mut q): Query<HashMap<String, String>>,
 ) -> Result<Json<Value>, AppError> {
     authorize(&state, &headers, &project_id, Permission::Read).await?;
-    let gid = group_id.clone();
-    let entries = state
-        .db
-        .call(move |c| {
-            let mut stmt = c.prepare(
-                "SELECT ehf.file_path, ehf.diff_type, ehf.unified_diff
-                 FROM edit_history_files ehf
-                 INNER JOIN edit_history eh ON ehf.history_id = eh.id
-                 WHERE eh.project_id = ?1 AND eh.group_id = ?2
-                   AND eh.created_at = (
-                     SELECT MAX(eh2.created_at)
-                     FROM edit_history eh2
-                     INNER JOIN edit_history_files ehf2 ON ehf2.history_id = eh2.id
-                     WHERE eh2.project_id = ?1 AND eh2.group_id = ?2
-                       AND ehf2.file_path = ehf.file_path
-                   )
-                 GROUP BY ehf.file_path
-                 ORDER BY ehf.file_path",
-            )?;
-            let rows: Vec<Value> = stmt
-                .query_map(params![project_id, gid], |r| {
-                    Ok(json!({
-                        "filePath": r.get::<_, String>(0)?,
-                        "diffType": r.get::<_, String>(1)?,
-                        "unifiedDiff": r.get::<_, Option<String>>(2)?,
-                    }))
-                })?
-                .collect::<Result<_, _>>()?;
-            Ok(rows)
-        })
-        .await?;
+    let files = group_files(&state.db, project_id, group_id.clone(), q.remove("path")).await?;
+    let entries: Vec<Value> = files
+        .into_iter()
+        .map(|f| json!({ "filePath": f.path, "diffType": f.diff_type, "unifiedDiff": f.diff, "tooLarge": f.too_large }))
+        .collect();
     Ok(Json(json!({ "groupId": group_id, "entries": entries })))
 }
 
@@ -189,9 +166,8 @@ async fn file_history(
                    eh.group_id,
                    eh.user_id,
                    eh.source,
-                   MAX(eh.created_at) as created_at,
-                   ehf.diff_type,
-                   ehf.unified_diff,
+                   MAX(COALESCE(eh.last_edit_at, eh.created_at)) as last_edit_at,
+                   MIN(ehf.diff_type),
                    u.display_name,
                    u.avatar_url
                  FROM edit_history_files ehf
@@ -199,7 +175,7 @@ async fn file_history(
                  LEFT JOIN users u ON eh.user_id = u.id
                  WHERE eh.project_id = ?1 AND ehf.file_path = ?2
                  GROUP BY eh.group_id
-                 ORDER BY created_at DESC
+                 ORDER BY last_edit_at DESC
                  LIMIT ?3",
             )?;
             let rows: Vec<Value> = stmt
@@ -207,11 +183,10 @@ async fn file_history(
                     Ok(json!({
                         "groupId": r.get::<_, String>(0)?,
                         "userId": r.get::<_, Option<String>>(1)?,
-                        "displayName": author(r.get(6)?),
-                        "avatarUrl": r.get::<_, Option<String>>(7)?,
+                        "displayName": author(r.get(5)?),
+                        "avatarUrl": r.get::<_, Option<String>>(6)?,
                         "source": r.get::<_, String>(2)?,
                         "diffType": r.get::<_, String>(4)?,
-                        "unifiedDiff": r.get::<_, Option<String>>(5)?,
                         "createdAt": r.get::<_, Option<String>>(3)?,
                     }))
                 })?

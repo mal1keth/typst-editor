@@ -14,6 +14,7 @@ import {
   projectDir,
   type Db,
 } from "../../src/db.js";
+import { historyRows } from "../../src/history.js";
 import { request } from "../../src/http.js";
 import { startServer, type TestServer } from "../../src/server.js";
 import { closeClients, edit, loadWebClient, openClient, shim, type } from "../../src/web-client.js";
@@ -545,25 +546,7 @@ describe("L3: a save or an open that the disk refuses", () => {
 });
 
 describe("history on save", () => {
-  interface HistoryRow {
-    id: string;
-    user_id: string | null;
-    source: string;
-    summary: string | null;
-    group_id: string;
-    file_path: string | null;
-    diff_type: string | null;
-    unified_diff: string | null;
-  }
-  function historyOf(projectId: string): HistoryRow[] {
-    return db
-      .prepare(
-        `SELECT h.id, h.user_id, h.source, h.summary, h.group_id, f.file_path, f.diff_type, f.unified_diff
-           FROM edit_history h LEFT JOIN edit_history_files f ON f.history_id = h.id
-          WHERE h.project_id = ? ORDER BY h.created_at, h.rowid`,
-      )
-      .all(projectId) as HistoryRow[];
-  }
+  const historyOf = (projectId: string) => historyRows(db, projectId);
 
   it("a save that changed the text records one 'edit' entry by the editor", async () => {
     const user = createUser(db, "Editor");
@@ -571,11 +554,9 @@ describe("history on save", () => {
     const { conn, doc } = await openSynced(fast, projectId, "main.typ", { cookie: await authCookie(user) });
     insert(conn, doc, 11, "!");
     await waitForFile(fast, projectId, "Hello world!");
-    await until(() => historyOf(projectId).some((r) => r.file_path === "main.typ"), "one history entry with its file", 5000);
+    await until(() => historyOf(projectId).some((r) => r.path === "main.typ"), "one history entry with its file", 5000);
     const [entry] = historyOf(projectId);
-    expect(entry).toMatchObject({ user_id: user, source: "edit", file_path: "main.typ", diff_type: "modify" });
-    expect(entry!.unified_diff).toContain("-Hello world");
-    expect(entry!.unified_diff).toContain("+Hello world!");
+    expect(entry).toMatchObject({ userId: user, source: "edit", path: "main.typ", diffType: "modify", before: "Hello world", after: "Hello world!" });
   });
 
   it("two editors before one save: the entry is the first editor's", async () => {
@@ -596,7 +577,7 @@ describe("history on save", () => {
     await settle(() => historyOf(projectId).length > 1, 500);
     const rows = historyOf(projectId);
     expect(rows).toHaveLength(1);
-    expect(rows[0]!.user_id).toBe(first);
+    expect(rows[0]!.userId).toBe(first);
   });
 
   it("an edit that changed nothing (typed and deleted again) records no entry", async () => {
@@ -624,7 +605,7 @@ describe("history on save", () => {
     await waitForFile(fast, projectId, "brand new", "new.typ");
     await sleep(500);
     const rows = historyOf(projectId);
-    expect(rows.map((r) => [r.user_id, r.source, r.file_path, r.diff_type])).toEqual([
+    expect(rows.map((r) => [r.userId, r.source, r.path, r.diffType])).toEqual([
       [user, "edit", "new.typ", "modify"],
     ]);
   });

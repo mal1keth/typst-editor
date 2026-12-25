@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { beforeAll, describe, expect, it } from "vitest";
 import { authCookie } from "../../src/auth.js";
 import { createGuest, createProject, createShareLink, createUser, projectDir, type Db } from "../../src/db.js";
-import { historyDiffs } from "../../src/history.js";
+import { historyRows } from "../../src/history.js";
 import { request } from "../../src/http.js";
 import { type TestServer } from "../../src/server.js";
 import { rssBytes, sleep } from "../../src/util.js";
@@ -237,9 +237,9 @@ describe("deleting drops the in-memory documents (70f304b)", () => {
     const p = createProject(srv, ddb, owner, { "main.typ": "= Hello", "other.typ": "x" });
     await dirty(srv, p, "other.typ", "justtyped ", cookie);
     await delFile(p, "other.typ");
-    const diffs = () => historyDiffs(ddb, p, "file_delete");
-    await until(() => diffs().length > 0, "delete history entry");
-    expect(diffs().join("\n")).toContain("justtyped");
+    const deleted = () => historyRows(ddb, p).filter((r) => r.source === "file_delete");
+    await until(() => deleted().length > 0, "delete history entry");
+    expect(deleted()[0]!.before).toContain("justtyped");
   });
 });
 

@@ -4,6 +4,8 @@ interface Props {
   filePath: string | null;
   diffType: string | null;
   unifiedDiff: string | null;
+  loading: boolean;
+  tooLarge: boolean;
 }
 
 interface DiffLine {
@@ -17,12 +19,13 @@ function parseDiff(raw: string): DiffLine[] {
   const result: DiffLine[] = [];
   let oldLine = 0;
   let newLine = 0;
+  // A group's diffs follow each other, each with its own header.
+  let inHeader = true;
 
   for (const line of raw.split("\n")) {
-    if (line.startsWith("Index:") || line.startsWith("===") || line.startsWith("---") || line.startsWith("+++")) {
-      continue;
-    }
+    if (line.startsWith("Index:")) inHeader = true;
     if (line.startsWith("@@")) {
+      inHeader = false;
       // Parse hunk header: @@ -oldStart,oldCount +newStart,newCount @@
       const match = line.match(/@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/);
       if (match) {
@@ -32,6 +35,7 @@ function parseDiff(raw: string): DiffLine[] {
       result.push({ type: "header", content: line, oldLineNo: null, newLineNo: null });
       continue;
     }
+    if (inHeader) continue;
     if (line.startsWith("+")) {
       newLine++;
       result.push({ type: "add", content: line.slice(1), oldLineNo: null, newLineNo: newLine });
@@ -47,7 +51,7 @@ function parseDiff(raw: string): DiffLine[] {
   return result;
 }
 
-export const HistoryDiffView = memo(function HistoryDiffView({ filePath, diffType, unifiedDiff }: Props) {
+export const HistoryDiffView = memo(function HistoryDiffView({ filePath, diffType, unifiedDiff, loading, tooLarge }: Props) {
   const diffLines = useMemo(() => (unifiedDiff ? parseDiff(unifiedDiff) : []), [unifiedDiff]);
 
   if (!filePath) {
@@ -62,7 +66,7 @@ export const HistoryDiffView = memo(function HistoryDiffView({ filePath, diffTyp
     return (
       <div className="flex h-full flex-col items-center justify-center gap-2 text-muted">
         <span className="text-lg">
-          {diffType === "create" ? "New file (empty)" : diffType === "delete" ? "File deleted" : "No diff available"}
+          {loading ? "Loading…" : tooLarge ? "This change is too large to show" : diffType === "create" ? "New file (empty)" : diffType === "delete" ? "File deleted" : "No diff available"}
         </span>
         <span className="text-sm text-subtle">{filePath}</span>
       </div>
@@ -83,6 +87,8 @@ export const HistoryDiffView = memo(function HistoryDiffView({ filePath, diffTyp
           </span>
         )}
       </div>
+      {tooLarge && <p className="px-4 py-1 text-sm text-muted">Some of these changes are too large to show.</p>}
+      {diffLines.length === 0 && <p className="px-4 py-2 text-sm text-muted">{diffType === "create" ? "New file (empty)" : diffType === "delete" ? "File deleted (empty)" : "No text changed in the end."}</p>}
       <div className="flex-1 overflow-auto font-mono text-sm">
         {diffLines.map((line, i) => {
           if (line.type === "header") {

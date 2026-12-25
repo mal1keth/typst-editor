@@ -37,24 +37,33 @@ export function HistoryView({ projectId, selectedFile, fileFilter, onClearFileFi
   const selectedDiff = groupDetail?.entries.find((e) => e.filePath === selectedFile) ?? null;
 
   useEffect(() => {
+    let current = true;
     setLoading(true);
     const load = fileFilter ? loadFileGroups(projectId, fileFilter) : api.history.list(projectId);
     load
       .then((data) => {
+        if (!current) return;
         setGroups(data);
         if (data.length > 0) setSelectedGroupId(data[0].groupId);
       })
       .catch((err) => console.error(`Failed to load ${fileFilter ? "file history" : "history"}:`, err))
-      .finally(() => setLoading(false));
+      .finally(() => current && setLoading(false));
+    return () => { current = false; };
   }, [projectId, fileFilter]);
 
   useEffect(() => {
-    if (!selectedGroupId) return;
+    setGroupDetail(null);
+    if (!selectedGroupId || !selectedFile) return;
+    let current = true;
     api.history
-      .group(projectId, selectedGroupId)
-      .then(setGroupDetail)
-      .catch((err) => console.error("Failed to load group detail:", err));
-  }, [projectId, selectedGroupId]);
+      .group(projectId, selectedGroupId, selectedFile)
+      .then((detail) => current && setGroupDetail(detail))
+      .catch((err) => {
+        console.error("Failed to load group detail:", err);
+        if (current) setGroupDetail({ groupId: selectedGroupId, entries: [] });
+      });
+    return () => { current = false; };
+  }, [projectId, selectedGroupId, selectedFile]);
 
   return (
     <div className="flex h-full flex-col bg-ground">
@@ -77,6 +86,8 @@ export function HistoryView({ projectId, selectedFile, fileFilter, onClearFileFi
             filePath={selectedFile}
             diffType={selectedDiff?.diffType ?? null}
             unifiedDiff={selectedDiff?.unifiedDiff ?? null}
+            loading={!!selectedGroupId && !groupDetail}
+            tooLarge={selectedDiff?.tooLarge ?? false}
           />
         </Panel>
         <PanelResizeHandle className="w-1 bg-hairline transition-colors hover:bg-control" />

@@ -1,7 +1,8 @@
+import { inflateSync } from "node:zlib";
 import type { Db } from "./db.js";
 import { until } from "./ws.js";
 
-/** A unified diff as the server stores it. */
+/** A unified diff as the server makes it. */
 export function patch(path: string, hunks: string): string {
   return `Index: ${path}\n${"=".repeat(67)}\n--- ${path}\t\n+++ ${path}\t\n${hunks}`;
 }
@@ -12,9 +13,27 @@ export function waitForHistory(db: Db, projectId: string, n: number): Promise<vo
   return until(() => (count.get(projectId) as { n: number }).n >= n, `${n} history entries for ${projectId}`, 2000);
 }
 
-/** The diffs of a project's history entries that came from `source`. */
-export function historyDiffs(db: Db, projectId: string, source: string): string[] {
-  const sql =
-    "SELECT f.unified_diff FROM edit_history h JOIN edit_history_files f ON f.history_id = h.id WHERE h.project_id = ? AND h.source = ?";
-  return db.prepare(sql).pluck().all(projectId, source) as string[];
+export interface HistoryRow {
+  id: string;
+  groupId: string;
+  userId: string | null;
+  source: string;
+  summary: string | null;
+  path: string;
+  diffType: string;
+  /** The texts before and after; null where there is no file, or the text is not kept. */
+  before: string | null;
+  after: string | null;
+}
+
+/** A project's history, one row per entry and file, oldest first. */
+export function historyRows(db: Db, projectId: string): HistoryRow[] {
+  const sql = `SELECT h.id, h.group_id AS groupId, h.user_id AS userId, h.source, h.summary, f.file_path AS path,
+      f.diff_type AS diffType, b.data AS before, a.data AS after
+    FROM edit_history h JOIN edit_history_files f ON f.history_id = h.id
+    LEFT JOIN history_texts b ON b.id = f.before_id LEFT JOIN history_texts a ON a.id = f.after_id
+    WHERE h.project_id = ? ORDER BY h.created_at, h.rowid`;
+  const text = (data: Buffer | null) => data && inflateSync(data).toString();
+  const rows = db.prepare(sql).all(projectId) as (Omit<HistoryRow, "before" | "after"> & Record<"before" | "after", Buffer | null>)[];
+  return rows.map((r) => ({ ...r, before: text(r.before), after: text(r.after) }));
 }

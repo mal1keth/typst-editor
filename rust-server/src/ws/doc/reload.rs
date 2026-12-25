@@ -99,7 +99,7 @@ impl Actor {
         // Answers the moved flush waiters: nothing is dirty.
         self.next_persist();
         // Step 4.
-        let _ = reply.send(());
+        self.history.then(reply);
     }
 
     /// D-319: the caller's disk change failed half-way; the live text is written back now, under

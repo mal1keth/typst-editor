@@ -62,7 +62,7 @@ async fn record_pull(state: &AppState, project_id: &str, user_id: String, files:
         summary: Some(summary),
         new_group: false,
     };
-    let _ = record_edit(&state.db, edit).await;
+    let _ = record_edit(&state.db, edit, None).await;
 }
 
 pub(super) async fn run_pull(
