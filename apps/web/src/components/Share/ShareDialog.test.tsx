@@ -7,13 +7,14 @@ import type { Collaborator } from "@/lib/api";
 const mocks = vi.hoisted(() => ({
   sharesList: vi.fn(),
   sharesRevoke: vi.fn(),
+  sharesCreate: vi.fn(),
   collabList: vi.fn(),
   collabRemove: vi.fn(),
 }));
 
 vi.mock("@/lib/api", () => ({
   api: {
-    shares: { list: mocks.sharesList, revoke: mocks.sharesRevoke, create: vi.fn() },
+    shares: { list: mocks.sharesList, revoke: mocks.sharesRevoke, create: mocks.sharesCreate },
     collaborators: { list: mocks.collabList, remove: mocks.collabRemove },
   },
 }));
@@ -185,5 +186,62 @@ describe("ShareDialog people with access", () => {
     await mount();
     await click("Remove");
     expect(container.textContent).not.toContain("Revoking it also removes");
+  });
+});
+
+describe("ShareDialog links", () => {
+  const links = [
+    { id: "s1", token: "t1", permission: "read", useCount: 3, isActive: true },
+    { id: "s2", token: "t2", permission: "write", useCount: 0, isActive: true },
+    { id: "s3", token: "t3", permission: "read", useCount: 1, isActive: false },
+  ];
+
+  it("makes a link with the chosen permission and lists the active ones", async () => {
+    mocks.collabList.mockResolvedValue([]);
+    await mount();
+    expect(container.textContent).not.toContain("Active links");
+    mocks.sharesList.mockResolvedValue(links);
+    const select = container.querySelector("select")!;
+    await act(async () => {
+      select.value = "write";
+      select.dispatchEvent(new window.Event("change", { bubbles: true }));
+    });
+    await click("Generate Link");
+    expect(mocks.sharesCreate.mock.calls).toEqual([["p1", "write"]]);
+    expect(container.textContent).toContain("Active linksreadUsed 3xCopyRevokewriteUsed 0xCopyRevoke");
+  });
+
+  it("copies a link and says so for 2 seconds", async () => {
+    vi.useFakeTimers();
+    const writeText = vi.fn();
+    vi.stubGlobal("navigator", { clipboard: { writeText } });
+    mocks.collabList.mockResolvedValue([]);
+    mocks.sharesList.mockResolvedValue(links);
+    await mount();
+    await click("Copy");
+    expect(writeText).toHaveBeenCalledWith(`${window.location.origin}/s/t1`);
+    expect(container.textContent).toContain("Copied!");
+    await act(async () => void vi.advanceTimersByTime(2000));
+    expect(container.textContent).not.toContain("Copied!");
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  it("asks about one link or person at a time, until cancelled, and says when revoking failed", async () => {
+    mocks.collabList.mockResolvedValue([person({ addedViaShareLink: null })]);
+    mocks.sharesList.mockResolvedValue(links);
+    await mount();
+    await click("Revoke");
+    expect(container.textContent!.match(/Confirm/g)).toHaveLength(1);
+    await click("Remove");
+    expect(container.textContent!.match(/Confirm/g)).toHaveLength(1);
+    expect(container.textContent).toContain("Confirm remove");
+    await click("Cancel");
+    expect(container.textContent).not.toContain("Confirm");
+    mocks.sharesRevoke.mockRejectedValueOnce("offline");
+    await click("Revoke");
+    await click("Confirm revoke");
+    expect(container.textContent).toContain("Could not revoke the link.");
+    expect(container.textContent).not.toContain("Confirm");
   });
 });

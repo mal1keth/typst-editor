@@ -12,11 +12,7 @@ export function ImportGitHubDialog({ onClose, onImported }: Props) {
   const [repos, setRepos] = useState<GithubRepo[]>([]);
   const [loading, setLoading] = useState(true);
   const [selectedRepo, setSelectedRepo] = useState<GithubRepo | null>(null);
-  const [repoCheck, setRepoCheck] = useState<{
-    hasTypFiles: boolean;
-    typFiles: string[];
-    totalFiles: number;
-  } | null>(null);
+  const [repoCheck, setRepoCheck] = useState<Awaited<ReturnType<typeof api.github.checkRepo>> | null>(null);
   const [checking, setChecking] = useState(false);
   const [importing, setImporting] = useState(false);
   const [projectName, setProjectName] = useState("");
@@ -38,8 +34,7 @@ export function ImportGitHubDialog({ onClose, onImported }: Props) {
     setChecking(true);
     setError(null);
     try {
-      const check = await api.github.checkRepo(repo.owner, repo.name);
-      setRepoCheck(check);
+      setRepoCheck(await api.github.checkRepo(repo.owner, repo.name));
     } catch (e) {
       setError((e as Error).message);
     } finally {
@@ -150,15 +145,14 @@ export function ImportGitHubDialog({ onClose, onImported }: Props) {
                   {repoCheck.totalFiles} files total,{" "}
                   {repoCheck.typFiles.length} .typ files
                 </p>
-                {!repoCheck.hasTypFiles && (
+                {repoCheck.hasTypFiles ? (
+                  <div className="text-xs text-muted">
+                    Typst files: {repoCheck.typFiles.join(", ")}
+                  </div>
+                ) : (
                   <div className="rounded border border-warning/30 bg-well p-3 text-warning">
                     This repository has no .typ files. You can still import it,
                     but you will need to create Typst files manually.
-                  </div>
-                )}
-                {repoCheck.hasTypFiles && (
-                  <div className="text-xs text-muted">
-                    Typst files: {repoCheck.typFiles.join(", ")}
                   </div>
                 )}
               </div>

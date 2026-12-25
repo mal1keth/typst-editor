@@ -6,9 +6,8 @@ import {
   type GithubRepo,
   type GithubStatus,
 } from "@/lib/api";
-import { buttonClasses } from "@/components/ui/Button";
+import { Button } from "@/components/ui/Button";
 import { Notice } from "@/components/ui/Notice";
-import { cx } from "@/components/ui/cx";
 
 interface Props {
   projectId: string;
@@ -16,8 +15,6 @@ interface Props {
   onPullComplete: () => void;
   onBeforePush?: () => Promise<void>;
 }
-
-type PullConfirm = { kind: "files"; preview: GithubPullPreview } | { kind: "generic" };
 
 function httpStatus(e: unknown): number | undefined {
   return (e as { status?: number }).status;
@@ -38,10 +35,12 @@ export function GitHubPanel({ projectId, onClose, onPullComplete, onBeforePush }
   const [commitMsg, setCommitMsg] = useState("");
   const [selectedRepo, setSelectedRepo] = useState("");
   const [error, setError] = useState<string | null>(null);
-  const [pullConfirm, setPullConfirm] = useState<PullConfirm | null>(null);
+  // The pull that waits for a yes; without a preview the server can't list the files.
+  const [pullConfirm, setPullConfirm] = useState<{ preview?: GithubPullPreview } | null>(null);
   const [branchForm, setBranchForm] = useState<{ name: string; openPr: boolean; warning?: string } | null>(null);
   const [pushResult, setPushResult] = useState<GithubPushResult | null>(null);
   const syncing = pulling || pushing;
+  const unpushed = pullConfirm?.preview?.unpushed ?? [];
 
   useEffect(() => {
     loadStatus();
@@ -63,132 +62,90 @@ export function GitHubPanel({ projectId, onClose, onPullComplete, onBeforePush }
     }
   }
 
-  async function handleLink() {
-    if (!selectedRepo) return;
-    setPulling(true);
+  /** Runs a pull or a push: its button says so meanwhile, and a failure shows above. */
+  async function sync(setBusy: (busy: boolean) => void, action: () => Promise<void>) {
+    setBusy(true);
     setError(null);
     try {
-      await api.github.link(projectId, selectedRepo);
-      await loadStatus();
-      await startPull();
+      await action();
     } catch (e) {
       setError((e as Error).message);
     } finally {
-      setPulling(false);
+      setBusy(false);
     }
   }
 
-  async function runPull(expect?: { remoteSha?: string; local?: string }) {
+  const handleLink = () =>
+    sync(setPulling, async () => {
+      await api.github.link(projectId, selectedRepo);
+      await loadStatus();
+      await startPull();
+    });
+
+  async function runPull(expected?: GithubPullPreview) {
     try {
-      await api.github.pull(projectId, expect);
+      await api.github.pull(projectId, expected && { remoteSha: expected.remoteSha, local: expected.localToken });
       setPullConfirm(null);
       await loadStatus();
       onPullComplete();
     } catch (e) {
-      if (httpStatus(e) === 409) {
-        const preview = await api.github.pullPreview(projectId);
-        setPullConfirm({ kind: "files", preview });
-        setError((e as Error).message || "GitHub changed. Check the list again.");
-        return;
-      }
-      throw e;
+      if (httpStatus(e) !== 409) throw e;
+      setPullConfirm({ preview: await api.github.pullPreview(projectId) });
+      setError((e as Error).message || "GitHub changed. Check the list again.");
     }
   }
 
-  async function startPull() {
-    setPulling(true);
-    setError(null);
-    setPullConfirm(null);
-    setBranchForm(null);
-    setPushResult(null);
-    try {
+  const startPull = () =>
+    sync(setPulling, async () => {
+      setPullConfirm(null);
+      setBranchForm(null);
+      setPushResult(null);
       let preview: GithubPullPreview;
       try {
         // Save pending editor text first so the preview lists it
         await onBeforePush?.();
         preview = await api.github.pullPreview(projectId);
       } catch (e) {
-        if (httpStatus(e) === 404) {
-          setPullConfirm({ kind: "generic" });
-          return;
-        }
-        throw e;
+        if (httpStatus(e) !== 404) throw e;
+        setPullConfirm({});
+        return;
       }
-      if (preview.unpushed.length === 0) {
-        await runPull({ remoteSha: preview.remoteSha, local: preview.localToken });
-      } else {
-        setPullConfirm({ kind: "files", preview });
-      }
-    } catch (e) {
-      setError((e as Error).message);
-    } finally {
-      setPulling(false);
-    }
-  }
+      if (preview.unpushed.length === 0) await runPull(preview);
+      else setPullConfirm({ preview });
+    });
 
-  async function confirmPull() {
-    if (!pullConfirm) return;
-    setPulling(true);
-    setError(null);
-    try {
-      await runPull(
-        pullConfirm.kind === "files"
-          ? { remoteSha: pullConfirm.preview.remoteSha, local: pullConfirm.preview.localToken }
-          : undefined
-      );
-    } catch (e) {
-      setError((e as Error).message);
-    } finally {
-      setPulling(false);
-    }
+  const confirmPull = () => sync(setPulling, () => runPull(pullConfirm?.preview));
+
+  /** Saves the editor's text, so that the server pushes what is on screen, and pushes. */
+  async function push(options?: { newBranch: string; openPullRequest: boolean }) {
+    await onBeforePush?.();
+    const result = await api.github.push(projectId, commitMsg.trim(), options);
+    setCommitMsg("");
+    return result;
   }
 
   async function handlePush() {
     if (!commitMsg.trim()) return;
-    setPushing(true);
-    setError(null);
-    setPushResult(null);
-    try {
-      // Flush the active file's editor content to disk before pushing,
-      // so the server reads up-to-date content (auto-save may not have fired yet)
-      await onBeforePush?.();
-      await api.github.push(projectId, commitMsg.trim());
-      setCommitMsg("");
-      await loadStatus();
-    } catch (e) {
-      if (httpStatus(e) === 409) {
-        setBranchForm({
-          name: defaultBranchName(),
-          openPr: true,
-          warning: (e as Error).message || undefined,
-        });
-      } else {
-        setError((e as Error).message);
+    await sync(setPushing, async () => {
+      setPushResult(null);
+      try {
+        await push();
+        await loadStatus();
+      } catch (e) {
+        if (httpStatus(e) !== 409) throw e;
+        setBranchForm({ name: defaultBranchName(), openPr: true, warning: (e as Error).message || undefined });
       }
-    } finally {
-      setPushing(false);
-    }
+    });
   }
 
   async function handleBranchPush() {
-    if (!branchForm || !branchForm.name.trim() || !commitMsg.trim()) return;
-    setPushing(true);
-    setError(null);
-    try {
-      await onBeforePush?.();
-      const result = await api.github.push(projectId, commitMsg.trim(), {
-        newBranch: branchForm.name.trim(),
-        openPullRequest: branchForm.openPr,
-      });
-      setCommitMsg("");
+    if (!branchForm || !commitMsg.trim()) return;
+    await sync(setPushing, async () => {
+      const result = await push({ newBranch: branchForm.name.trim(), openPullRequest: branchForm.openPr });
       setBranchForm(null);
       setPushResult(result);
       await loadStatus();
-    } catch (e) {
-      setError((e as Error).message);
-    } finally {
-      setPushing(false);
-    }
+    });
   }
 
   async function handleUnlink() {
@@ -227,15 +184,15 @@ export function GitHubPanel({ projectId, onClose, onPullComplete, onBeforePush }
 
         {pullConfirm && (
           <div className="space-y-2">
-            {pullConfirm.kind === "files" && pullConfirm.preview.unpushed.length > 0 ? (
+            {unpushed.length > 0 ? (
               <>
                 <Notice tone="warning">
-                  {pullConfirm.preview.unpushed.length} file
-                  {pullConfirm.preview.unpushed.length === 1 ? " has" : "s have"} changes that are
+                  {unpushed.length} file
+                  {unpushed.length === 1 ? " has" : "s have"} changes that are
                   not on GitHub. Pulling replaces them with the GitHub version.
                 </Notice>
                 <ul className="space-y-0.5 text-xs text-ink">
-                  {pullConfirm.preview.unpushed.map((f) => (
+                  {unpushed.map((f) => (
                     <li key={f.path}>
                       {`${f.path} (${f.action === "delete" ? "removed" : "replaced"})`}
                     </li>
@@ -246,20 +203,12 @@ export function GitHubPanel({ projectId, onClose, onPullComplete, onBeforePush }
               <Notice tone="warning">Pulling replaces your files with the GitHub version.</Notice>
             )}
             <div className="flex gap-2">
-              <button
-                onClick={confirmPull}
-                disabled={syncing}
-                className={buttonClasses({ variant: "primary" })}
-              >
+              <Button variant="primary" onClick={confirmPull} disabled={syncing}>
                 Pull and replace
-              </button>
-              <button
-                onClick={() => setPullConfirm(null)}
-                disabled={syncing}
-                className={buttonClasses({ variant: "secondary" })}
-              >
+              </Button>
+              <Button variant="secondary" onClick={() => setPullConfirm(null)} disabled={syncing}>
                 Cancel
-              </button>
+              </Button>
             </div>
           </div>
         )}
@@ -304,27 +253,15 @@ export function GitHubPanel({ projectId, onClose, onPullComplete, onBeforePush }
               {`Open a pull request into ${status.branch}`}
             </label>
             <div className="flex flex-wrap gap-2">
-              <button
-                onClick={handleBranchPush}
-                disabled={syncing || !branchForm.name.trim()}
-                className={buttonClasses({ variant: "primary" })}
-              >
+              <Button variant="primary" onClick={handleBranchPush} disabled={syncing || !branchForm.name.trim()}>
                 Push to new branch
-              </button>
-              <button
-                onClick={startPull}
-                disabled={syncing}
-                className={buttonClasses({ variant: "secondary" })}
-              >
+              </Button>
+              <Button variant="secondary" onClick={startPull} disabled={syncing}>
                 Pull first
-              </button>
-              <button
-                onClick={() => setBranchForm(null)}
-                disabled={syncing}
-                className={buttonClasses({ variant: "secondary" })}
-              >
+              </Button>
+              <Button variant="secondary" onClick={() => setBranchForm(null)} disabled={syncing}>
                 Cancel
-              </button>
+              </Button>
             </div>
           </div>
         )}
@@ -344,13 +281,9 @@ export function GitHubPanel({ projectId, onClose, onPullComplete, onBeforePush }
                 </option>
               ))}
             </select>
-            <button
-              onClick={handleLink}
-              disabled={!selectedRepo || syncing}
-              className={cx(buttonClasses({ variant: "primary" }), "w-full")}
-            >
+            <Button variant="primary" onClick={handleLink} disabled={!selectedRepo || syncing} className="w-full">
               {syncing ? "Linking…" : "Link & Pull"}
-            </button>
+            </Button>
           </div>
         ) : status ? (
           <div className="space-y-3">
@@ -368,13 +301,9 @@ export function GitHubPanel({ projectId, onClose, onPullComplete, onBeforePush }
                 <div className="rounded border border-warning/30 bg-well p-2 text-sm text-warning">
                   {status.error}
                 </div>
-                <button
-                  onClick={() => { setError(null); loadStatus(); }}
-                  disabled={loading}
-                  className={cx(buttonClasses({ variant: "secondary" }), "w-full")}
-                >
-                  {loading ? "Checking…" : "Retry"}
-                </button>
+                <Button variant="secondary" onClick={() => { setError(null); loadStatus(); }} className="w-full">
+                  Retry
+                </Button>
               </>
             ) : (
               <>
@@ -388,13 +317,9 @@ export function GitHubPanel({ projectId, onClose, onPullComplete, onBeforePush }
                 </div>
 
                 <div className="space-y-2">
-                  <button
-                    onClick={startPull}
-                    disabled={syncing}
-                    className={cx(buttonClasses({ variant: "secondary" }), "w-full")}
-                  >
+                  <Button variant="secondary" onClick={startPull} disabled={syncing} className="w-full">
                     {pulling ? "Pulling…" : "Pull"}
-                  </button>
+                  </Button>
 
                   <div className="space-y-2">
                     <input
@@ -405,13 +330,14 @@ export function GitHubPanel({ projectId, onClose, onPullComplete, onBeforePush }
                       className="w-full rounded border border-control bg-raised px-2 py-1.5 text-sm text-ink placeholder:text-subtle focus:border-ink"
                       onKeyDown={(e) => e.key === "Enter" && handlePush()}
                     />
-                    <button
+                    <Button
+                      variant="primary"
                       onClick={handlePush}
                       disabled={syncing || !commitMsg.trim()}
-                      className={cx(buttonClasses({ variant: "primary" }), "w-full")}
+                      className="w-full"
                     >
                       {pushing ? "Pushing…" : "Push"}
-                    </button>
+                    </Button>
                   </div>
                 </div>
               </>
