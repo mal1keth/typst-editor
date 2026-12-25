@@ -14,13 +14,12 @@ use crate::security::paths::decode_path_tail;
 use crate::state::AppState;
 use crate::storage::{blocking, Storage};
 
-/// Binary extensions the Typst compiler can use (images, fonts). PDFs are skipped entirely.
-const VFS_BINARY_EXTS: [&str; 9] = [".png", ".jpg", ".jpeg", ".gif", ".svg", ".ttf", ".otf", ".woff", ".woff2"];
+/// Largest binary file the compiler is given.
 const VFS_MAX_BINARY_BYTES: u64 = 5 * 1024 * 1024;
 
-/// Extensions served as raw bytes by the file routes.
-const BINARY_EXTS: [&str; 10] =
-    [".png", ".jpg", ".jpeg", ".gif", ".pdf", ".svg", ".ttf", ".otf", ".woff", ".woff2"];
+/// Extensions of the images and fonts Typst reads. The file routes serve them as raw bytes.
+const BINARY_EXTS: [&str; 11] =
+    [".png", ".jpg", ".jpeg", ".gif", ".webp", ".pdf", ".svg", ".ttf", ".otf", ".woff", ".woff2"];
 
 pub(crate) fn file_not_found() -> AppError {
     AppError::json(StatusCode::NOT_FOUND, "File not found")
@@ -87,10 +86,10 @@ pub fn build_vfs_file_list(
 ) -> Result<Vec<Value>, AppError> {
     let mut out = Vec::new();
     for file in files {
-        if file.is_directory || has_ext(&file.path, &[".pdf"]) {
+        if file.is_directory {
             continue;
         }
-        if has_ext(&file.path, &VFS_BINARY_EXTS) {
+        if is_binary_path(&file.path) {
             if file.size_bytes > VFS_MAX_BINARY_BYTES {
                 continue;
             }

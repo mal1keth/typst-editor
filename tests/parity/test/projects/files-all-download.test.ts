@@ -2,6 +2,7 @@ import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { beforeAll, describe, expect, it } from "vitest";
 import { authCookie } from "../../src/auth.js";
+import { browserErrors, squarePdf } from "../../src/browser-compiler.js";
 import { addCollaborator, createProject, createUser, openDb, projectDir, type Db } from "../../src/db.js";
 import { request } from "../../src/http.js";
 import { startServer, type TestServer } from "../../src/server.js";
@@ -37,6 +38,7 @@ beforeAll(async () => {
       "pic.svg": "<svg/>",
       "font.woff2": Buffer.from([0, 1, 2, 3]),
       "doc.pdf": Buffer.from([0x25, 0x50, 0x44, 0x46]),
+      "photo.webp": Buffer.from([0x52, 0xff]),
       "blob.dat": Buffer.from([0x66, 0xff, 0x67]),
       "big.png": Buffer.alloc(5 * MIB + 1, 1),
       "edge.png": Buffer.alloc(5 * MIB, 2),
@@ -62,13 +64,22 @@ describe("files-all", () => {
     expect([...body.files].sort(byPath)).toEqual([
       { path: "IMG2.PNG", content: PNG10.toString("base64"), binary: true },
       { path: "blob.dat", content: "f�g", binary: false },
+      { path: "doc.pdf", content: "JVBERg==", binary: true },
       { path: "edge.png", content: "EDGE", binary: true },
       { path: "font.woff2", content: "AAECAw==", binary: true },
       { path: "img/logo.png", content: PNG10.toString("base64"), binary: true },
       { path: "main.typ", content: "= Hi\n", binary: false },
+      { path: "photo.webp", content: "Uv8=", binary: true },
       { path: "pic.svg", content: "PHN2Zy8+", binary: true },
       { path: "refs.bib", content: "@book{x}\n", binary: false },
     ]);
+  });
+
+  it("the browser's compiler gets the images it can read", async () => {
+    const webp = Buffer.from("UklGRhoAAABXRUJQVlA4TA0AAAAvAAAAEAcQERGIiP4HAA==", "base64");
+    const main = '#image("a.pdf")\n#image("a.webp")\n';
+    const I = createProject(server, db, owner, { "main.typ": main, "a.pdf": squarePdf(), "a.webp": webp }, { name: "I" });
+    expect(await browserErrors(server, I, await authCookie(owner))).toEqual([]);
   });
 
   it("files-all of a project with no files is empty", async () => {
