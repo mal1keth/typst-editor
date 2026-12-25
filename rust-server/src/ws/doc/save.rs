@@ -179,6 +179,10 @@ impl Actor {
             }
             // Skipped; stays dirty, so the next save (a later edit, or the GC) tries again.
             PersistResult::CapCheckFailed => {}
+            PersistResult::ProjectGone => {
+                self.pending_flush.extend(f.waiters);
+                return self.discard(oneshot::channel().0);
+            }
             // Stays dirty, so the GC's final save tries once more.
             // D-447.2: a save refused by the quota is handled like a failed write (dirty, retried
             // with backoff, a recovery file at unload or shutdown); its sockets close 1009.
