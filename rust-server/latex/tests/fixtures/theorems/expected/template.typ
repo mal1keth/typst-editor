@@ -126,3 +126,22 @@
   set enum(full: true, numbering: (..n) => line.step() + context line.display(), spacing: 0.6em)
   block(width: 100%, stroke: (y: 0.5pt), inset: (y: 0.6em), body)
 }
+
+// Marks what the import could not convert; the LaTeX source is kept in it.
+#let unconverted(source) = {
+  let source = if type(source) == str { source } else { source.text }
+  let lines = source.split("\n")
+  let shown = lines.slice(0, calc.min(lines.len(), 12)).join("\n")
+  if lines.len() == 1 and source.len() < 80 {
+    return highlight(fill: rgb("#fde2b3"), text(font: "DejaVu Sans Mono", size: 0.8em, fill: rgb("#7a3e00"), source))
+  }
+  block(width: 100%, fill: rgb("#fff4e0"), stroke: 0.5pt + rgb("#d98200"), inset: 8pt, breakable: true, {
+    set align(start)
+    set par(first-line-indent: 0em, justify: false)
+    set text(fill: rgb("#7a3e00"))
+    text(size: 0.8em)[*Not converted from LaTeX*]
+    linebreak()
+    text(font: "DejaVu Sans Mono", size: 0.7em, shown)
+    if lines.len() > 12 { linebreak() + text(size: 0.8em)[… #(lines.len() - 12) more lines in the source] }
+  })
+}
