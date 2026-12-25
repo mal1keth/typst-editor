@@ -302,6 +302,16 @@ pub(crate) mod tests {
         Some(Arc::from("user:attacker"))
     }
 
+    /// Proves `attack` under a 2 ms apply deadline. Only the attack gets it: an honest frame can miss
+    /// it too on a busy machine.
+    fn prove_attack(m: &mut Mirror, attack: &[u8]) -> Proof {
+        let pool = m.pool.clone();
+        m.pool = pool.as_ref().map(|p| p.with_apply_deadline(Duration::from_millis(2)));
+        let proof = m.prove(attack, attacker());
+        m.pool = pool;
+        proof
+    }
+
     #[test]
     fn without_a_pool_every_update_is_applied_and_nothing_spawns() {
         let _serial = serial();
@@ -355,13 +365,15 @@ pub(crate) mod tests {
     fn merge_pairs_is_killed_and_main_never_applies_it() {
         let _serial = serial();
         let rt = runtime();
-        // No 150k-item frame meets a 2 ms apply deadline: the attack is always killed.
-        let pool = ApplyPool::new(config(Duration::from_millis(2), 1));
+        // A second longer for the attack alone, so it is killed even if this process stalls meanwhile.
+        #[cfg(debug_assertions)]
+        let _delay = ApplyDelay::set(1_000, 100_000);
+        let pool = ApplyPool::new(config(Duration::from_secs(2), 1));
         let mut m = Mirror::new(Some(pool.clone()), rt.handle().clone(), 1);
         let main = rebuilt(&m.ensure_loaded(&|| encode(&server_doc("Hello world"))).expect("loaded"));
         let before = encode(&main);
         let attack = merge_pairs(150_000);
-        let proof = m.prove(&attack, attacker());
+        let proof = prove_attack(&mut m, &attack);
         assert_eq!(proof, Proof::Killed);
         if proof == Proof::Applied {
             apply_main(&main, &attack);
@@ -382,12 +394,14 @@ pub(crate) mod tests {
     fn a_neighbour_killed_with_the_process_is_missing_then_rebuilt() {
         let _serial = serial();
         let rt = runtime();
-        let pool = ApplyPool::new(config(Duration::from_millis(2), 1));
+        #[cfg(debug_assertions)]
+        let _delay = ApplyDelay::set(1_000, 100_000);
+        let pool = ApplyPool::new(config(Duration::from_secs(2), 1));
         let mut attacked = Mirror::new(Some(pool.clone()), rt.handle().clone(), 1);
         let mut honest = Mirror::new(Some(pool.clone()), rt.handle().clone(), 2);
         let a = rebuilt(&attacked.ensure_loaded(&|| encode(&server_doc("Hello world"))).expect("loaded"));
         let h = rebuilt(&honest.ensure_loaded(&|| encode(&server_doc("Hello world"))).expect("loaded"));
-        assert_eq!(attacked.prove(&merge_pairs(150_000), attacker()), Proof::Killed);
+        assert_eq!(prove_attack(&mut attacked, &merge_pairs(150_000)), Proof::Killed);
         assert_eq!(text(&a), "Hello world");
         // The honest document shared the killed process: Missing, charged to the attacker.
         let u = insert(&h, 7, 5, "!");

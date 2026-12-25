@@ -159,12 +159,18 @@ async fn discard_deletes_file_and_sidecar_and_the_next_sync_has_no_entry() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_second_frame_in_flight_is_dropped() {
     let w = world();
-    let (index, _) = index_for(&w);
+    let (index, files) = index_for(&w);
+    // A pipe: reading entry 200 waits until it is written to, so its reply is still due.
+    std::fs::remove_file(&files[1]).unwrap();
+    assert!(std::process::Command::new("mkfifo").arg(&files[1]).status().unwrap().success());
     let tx = spawn_with_index(&w, 97_005, index);
     let mut s = attach_as(&tx, 1, "user:u", Permission::Owner).await;
     s.next_of("sync").await.unwrap();
     send(&tx, &s, rframe("get", 200));
     send(&tx, &s, rframe("get", 100));
+    live_text(&tx).await; // answered after both frames
+    // Its own thread: the write waits for the reader, and forever if there is none.
+    std::thread::spawn(move || std::fs::write(&files[1], "unsaved"));
     let v = s.next_of("recovery").await.unwrap();
     assert_eq!(v["at"], 200);
     assert!(s.quiet(300).await.is_none(), "the second frame was answered");
