@@ -125,12 +125,12 @@ impl Actor {
             // D-071: every frame is charged, the ones that do nothing too (parse plus relay).
             ClientFrame::Ignore | ClientFrame::AwarenessTooBig { .. } => self.charge_gate(i, parse_started.elapsed()),
             // Relayed to the file's other sockets, up to the account's byte bucket (D-078.2).
-            ClientFrame::Awareness { msg, len } => {
-                if self.env.budgets.admit_awareness(&self.conns[i].identity, len as u64) {
-                    let c = &mut self.conns[i];
-                    let json: Arc<str> = proto::awareness_msg(msg, c.id, c.user.as_ref()).into();
-                    if json.len() <= MAX_KEPT_CURSOR {
-                        c.cursor = Some(json.clone());
+            ClientFrame::Awareness(msg) => {
+                let c = &self.conns[i];
+                let json: Arc<str> = proto::awareness_msg(msg, c.id, c.user.as_ref()).into();
+                if !c.superseded && self.env.budgets.admit_awareness(&c.identity, json.len() as u64) {
+                    if json.len() <= MAX_KEPT_CURSOR && self.tabs_here().len() > 1 {
+                        self.conns[i].cursor = Some(json.clone());
                     }
                     self.broadcast(i, &json);
                 }

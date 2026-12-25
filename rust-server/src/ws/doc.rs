@@ -197,6 +197,8 @@ struct Conn {
     resume: Option<super::wire::Resume>,
     /// D-501: its last relayed awareness message, for sockets that attach later.
     cursor: Option<Arc<str>>,
+    /// D-501: the same tab has connected again; this lost connection shows no cursor any more.
+    superseded: bool,
     /// D-217: the key its frames queue under in the fair mailbox (its shed key; "" when fair_mailbox is 0).
     fair_key: Arc<str>,
 }
@@ -648,6 +650,7 @@ impl Actor {
             wire: conn.wire,
             resume: conn.resume,
             cursor: None,
+            superseded: false,
             fair_key: if self.env.limits.fair_mailbox == 0 {
                 Arc::from("")
             } else {
@@ -673,10 +676,10 @@ impl Actor {
         self.drop_cursor(i);
         self.conns.remove(i);
         self.env.ledger.set_sockets(self.env.gen, self.conns.len());
-        if self.conns.len() == 1 {
+        if let [last] = self.tabs_here()[..] {
             // Alone, it sends nothing until someone comes, so what is kept would go stale.
-            self.conns[0].cursor = None;
-            self.tell(0, &proto::peers_msg(false, None).into());
+            self.conns[last].cursor = None;
+            self.tell(last, &proto::peers_msg(false, None).into());
         }
         if !self.conns.is_empty() || self.phase != Phase::Live {
             return;
@@ -694,18 +697,25 @@ impl Actor {
     fn introduce(&mut self, i: usize) {
         for j in 0..i {
             if self.conns[j].seq_key == self.conns[i].seq_key {
+                self.conns[j].superseded = true;
                 self.drop_cursor(j);
             } else if let Some(cursor) = &self.conns[j].cursor {
                 self.tell(i, cursor);
             }
         }
-        let others: Arc<str> = proto::peers_msg(true, None).into();
-        if i > 0 {
+        let here = self.tabs_here();
+        if here.len() > 1 {
+            let others: Arc<str> = proto::peers_msg(true, None).into();
             self.tell(i, &others);
+            if here.len() == 2 {
+                self.tell(here[0], &others);
+            }
         }
-        if i == 1 {
-            self.tell(0, &others);
-        }
+    }
+
+    /// The sockets of the tabs that are here, each tab once.
+    pub(super) fn tabs_here(&self) -> Vec<usize> {
+        (0..self.conns.len()).filter(|&i| !self.conns[i].superseded).collect()
     }
 
     /// D-501: the others stop drawing socket `i`'s cursor, if it had one.
