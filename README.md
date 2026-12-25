@@ -21,7 +21,7 @@ The Typst compiler runs in the browser as WebAssembly ([typst.ts](https://github
 
 ### Live preview
 
-Out of the box the editor compiles when you ask, with <kbd>Ctrl</kbd>/<kbd>Cmd</kbd>+<kbd>Enter</kbd>. Flip the toolbar to Live and it recompiles as you type instead. Zoom in and out, read errors in the compiler panel, and press **Download PDF** when you're done.
+Out of the box the editor compiles when you ask, with <kbd>Ctrl</kbd>/<kbd>Cmd</kbd>+<kbd>Enter</kbd>. Flip the toolbar to Live and it recompiles as you type instead. Zoom in and out or fit the page, move the preview to its own window, or present it full screen. Read errors in the compiler panel, and press **Download PDF** when you're done. Pages can also be saved as PNG or SVG.
 
 ### Jump between source and PDF
 
@@ -49,7 +49,9 @@ Sign in with GitHub, import a repository as a project, or link a project to a re
 - Projects are multi-file, with a file tree: new files and folders, upload (or drag and drop), rename, move, duplicate, download, and pick which file is the main one. Import a whole project from a `.zip`, export one back out.
 - The public gallery ships with 23 templates. Most are invoices, agreements and policies for Indian businesses (a GST tax invoice, an NDA under Indian law, a privacy policy set out around the DPDP Act). The rest are personal: a résumé, slides, a café menu, a birthday invitation. Copy one and start typing.
 - You don't need an account. Guests can create projects straight away, kept in that browser for 30 days, and signing in (email and password, or GitHub) moves them into your account.
-- A formatting bar above the editor writes the Typst for you: text style and colour, bold, italic, underline, headings, lists, math, code, references and comments. <kbd>Mod</kbd>+<kbd>B</kbd>/<kbd>I</kbd>/<kbd>U</kbd> and <kbd>Mod</kbd>+<kbd>Alt</kbd>+<kbd>0</kbd> to <kbd>3</kbd> work too.
+- A formatting bar above the editor writes the Typst for you: text style, colour and font, bold, italic, underline, headings, lists, math, code, references and comments. <kbd>Mod</kbd>+<kbd>B</kbd>/<kbd>I</kbd>/<kbd>U</kbd> and <kbd>Mod</kbd>+<kbd>Alt</kbd>+<kbd>0</kbd> to <kbd>6</kbd> work too.
+- Typst's functions, labels and file paths complete as you type. <kbd>Mod</kbd>+<kbd>F</kbd> finds and replaces in the open file; the side panel searches all of them and shows the document's outline.
+- The More menu sets which panes show, the editor's text size, line wrap, the browser's spell check and Vim keys, and remembers them.
 - Light and dark themes, in two palettes (Paper and Slate).
 - `@preview` packages from Typst Universe load straight into the browser when a document imports them.
 

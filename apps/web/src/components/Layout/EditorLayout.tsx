@@ -9,6 +9,7 @@ import { OutlinePanel } from "@/components/Outline/OutlinePanel";
 import { NO_SEARCH, SearchPanel } from "@/components/Search/SearchPanel";
 import { GitHubPanel } from "@/components/GitHub/GitHubPanel";
 import { ShareDialog } from "@/components/Share/ShareDialog";
+import { ExportDialog } from "./ExportDialog";
 import { HistoryView } from "@/components/History/HistoryView";
 import { Toolbar } from "@/components/Layout/Toolbar";
 import { ResizeHandle } from "@/components/Layout/ResizeHandle";
@@ -172,6 +173,7 @@ export function EditorLayout({
   const [connected, setConnected] = useState(false);
   const [presenceUsers, setPresenceUsers] = useState<PresenceUser[]>([]);
   const [exportingPdf, setExportingPdf] = useState(false);
+  const [showExport, setShowExport] = useState(false);
   const [exportError, setExportError] = useState<string | null>(null);
   // The server's reason, possibly "", once it closed the document for being
   // too large (code 1009); null otherwise.
@@ -914,6 +916,7 @@ export function EditorLayout({
         onBack={onBack}
         onShare={handleShare}
         onExportPdf={handleExportPdf}
+        onExportPages={doc ? () => setShowExport(true) : undefined}
         onDownloadZip={!shareToken && !templateSlug ? () => api.projects.downloadZip(projectId) : undefined}
         exportingPdf={exportingPdf}
         onGitHub={handleToggleGitHub}
@@ -1287,6 +1290,13 @@ export function EditorLayout({
       </PanelGroup>
       </main>
 
+      {showExport && doc && (
+        <ExportDialog
+          doc={doc}
+          name={pdfFileName(currentProject.name).replace(/\.pdf$/, "")}
+          onClose={() => setShowExport(false)}
+        />
+      )}
       {showShare && !readOnly && (
         <ShareDialog
           projectId={projectId}
