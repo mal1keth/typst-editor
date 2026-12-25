@@ -43,7 +43,7 @@ The crate has no dependencies, so it could be compiled to WebAssembly later.
 Choices:
 
 - **The author's macros are expanded.** `\R` becomes `RR`. Operators from `\DeclareMathOperator` become `#let` definitions, because that is how one would write them in Typst. An included file sees only what it imports, so these are in `template.typ`.
-- **A file stays a file when it holds whole paragraphs of the text.** One that is read inside a paragraph, a table, a formula or a figure is written out there; the report names it if it is long. So is the second reading of a file that comes out differently from the first. A file of macros has no text and leaves no file. The document is still converted as one, so labels, numbers and macros work across files.
+- **A file stays a file when it holds whole paragraphs of the text.** One that is read inside a paragraph, a table, a box or a figure is written out there; the report names it if it is long. So is the second reading of a file that comes out differently from the first. A file of macros has no text and leaves no file. The document is still converted as one, so labels, numbers and macros work across files.
 - **`\appendix` goes before the file that starts with it**, because `#show: appendix` ends with its file. A file with `\appendix` further on is written out if others follow it.
 - **An equation is numbered when it has a label.** Typst numbers all display equations or none; a rule in the template ties the number to the label. Numbered LaTeX equations with no label get one.
 - **`align` gets one number per block**, since Typst has no per-line numbers. If the text refers to several lines, the block is split after each of them so that every reference has its own number.

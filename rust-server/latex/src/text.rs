@@ -96,6 +96,8 @@ pub struct Parser<'a> {
     begun: bool,
     /// The files read before that, and later those that print nothing.
     silent: HashSet<u16>,
+    /// What is read now is the text of the page, where a file can stay a file.
+    page: bool,
     /// The file whose abstract is the paper's.
     summary_from: Option<u16>,
     bib_files: Vec<String>,
@@ -108,6 +110,9 @@ pub struct Parser<'a> {
     class: Class,
     saw_bibliography: bool,
 }
+
+/// How many files that started are looked through for the one that ends.
+const MOST_OPEN: usize = 100;
 
 /// Text being put together: finished blocks and the open paragraph.
 #[derive(Default)]
@@ -241,6 +246,8 @@ impl Flow {
     /// The blocks, with what `wrap` makes of those that are a whole file.
     fn with_files(mut self, mut wrap: impl FnMut(u16, Vec<Blk>) -> Vec<Blk>) -> Vec<Blk> {
         self.par();
+        let text = |b: &Blk| matches!(b, Blk::Par(v) if !v.iter().all(|i| matches!(i, Inl::Image(_) | Inl::Space(_))));
+        let centered = self.centered && self.blocks.iter().any(text);
         if !self.files.is_empty() {
             let mut out: Vec<Blk> = Vec::new();
             let mut open: Vec<(u16, usize)> = Vec::new();
@@ -249,7 +256,7 @@ impl Flow {
                 while let Some((_, id, start)) = files.next_if(|f| f.0 <= i) {
                     if start {
                         open.push((id, out.len()));
-                    } else if let Some(n) = open.iter().rposition(|o| o.0 == id) {
+                    } else if let Some(n) = (open.len().saturating_sub(MOST_OPEN)..open.len()).rfind(|n| open[*n].0 == id) {
                         // Files that didn't end before this one weren't whole.
                         let body = out.split_off(open[n].1);
                         open.truncate(n);
@@ -260,12 +267,7 @@ impl Flow {
             }
             self.blocks = out;
         }
-        if self.centered
-            && self
-                .blocks
-                .iter()
-                .any(|b| matches!(b, Blk::Par(v) if !v.iter().all(|i| matches!(i, Inl::Image(_) | Inl::Space(_)))))
-        {
+        if centered {
             return vec![Blk::Aligned("center", self.blocks)];
         }
         self.blocks
@@ -325,11 +327,6 @@ fn restyle(set: &[Style], blocks: &mut [Blk]) {
             _ => {}
         }
     }
-}
-
-/// `v` with the text of its files in place.
-fn joined(v: Vec<Blk>) -> Vec<Blk> {
-    v.into_iter().flat_map(|b| if let Blk::File(_, v) = b { joined(v) } else { vec![b] }).collect()
 }
 
 /// `\appendix` letters what follows it, but in Typst only to the end of its file. So it goes before
@@ -404,6 +401,7 @@ pub fn parse(project: &Project, main: u16, limits: Limits, start: Instant) -> Re
         images: HashMap::new(),
         begun: false,
         silent: HashSet::new(),
+        page: false,
         summary_from: None,
         bib_files: Vec::new(),
         bib_own: Vec::new(),
@@ -627,6 +625,14 @@ impl Parser<'_> {
 
     /// Text up to `end`.
     pub fn flow(&mut self, end: End) -> Vec<Blk> {
+        let around = std::mem::replace(&mut self.page, end == End::File);
+        let v = self.flow_here(end);
+        self.page = around;
+        v
+    }
+
+    /// The same for an environment that is part of the page when the text around it is.
+    fn flow_here(&mut self, end: End) -> Vec<Blk> {
         self.depth += 1;
         let mut f = Flow::default();
         if self.depth > self.limits.depth && end != End::File {
@@ -634,7 +640,7 @@ impl Parser<'_> {
             self.depth -= 1;
             return f.done();
         }
-        while let Some(t) = self.next_in(end) {
+        while let Some(t) = self.next_here() {
             if end == End::Cell && self.close_cell(&t) {
                 continue;
             }
@@ -683,6 +689,9 @@ impl Parser<'_> {
                 }
                 Tok::File(start) => {
                     f.settle();
+                    if !start && f.in_line.last() == Some(&(f.line.len(), t.pos.file, true)) {
+                        self.silent.insert(t.pos.file);
+                    }
                     f.in_line.push((f.line.len(), t.pos.file, *start));
                     continue;
                 }
@@ -704,9 +713,8 @@ impl Parser<'_> {
         })
     }
 
-    /// The next token. Only the text of the page and of an environment can be split into files.
-    fn next_in(&mut self, end: End) -> Option<Token> {
-        self.x.marks = matches!(end, End::File | End::Env);
+    fn next_here(&mut self) -> Option<Token> {
+        self.x.marks = self.page;
         let t = self.x.next();
         self.x.marks = false;
         t

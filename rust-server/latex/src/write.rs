@@ -139,6 +139,10 @@ fn placed(text: &str, file: &str) -> String {
         let to: Vec<&str> = to.split('/').collect();
         let same = dir[..dir.len() - 1].iter().zip(&to[..to.len() - 1]).take_while(|(a, b)| a == b).count();
         out.push_str(&"../".repeat(dir.len() - 1 - same));
+        // `@` starts the name of a package.
+        if out.ends_with('"') && to[same].starts_with('@') {
+            out.push_str("./");
+        }
         out.push_str(&to[same..].join("/"));
         out.push_str(rest);
     }
@@ -290,7 +294,7 @@ pub fn project(project: &Project, doc: Document, limits: Limits, start: Instant)
     }
     for id in doc.inside.iter().filter(|id| project.bytes(**id).len() > LONG) {
         if !project.typ(*id).is_some_and(|path| done.files.contains_key(&path)) {
-            let what = "is read inside a paragraph, a table, a formula or a figure, so its text stays there";
+            let what = "is read where it can't be a file of its own, such as in a paragraph, a table or a figure, so its text stays there";
             report.add("inside", format!("`{}` {what}", project.path(*id)), Pos::NONE);
         }
     }

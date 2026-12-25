@@ -58,6 +58,9 @@ fn files_that_stay_in_the_text() {
         ("long.tex", &long[..]),
         ("open.tex", "\\begin{quote}q"),
         ("m.tex", "x^2"),
+        ("@a.tex", "A"),
+        ("pic.tex", "\\includegraphics{p}\n\n"),
+        ("p.svg", "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"9\" height=\"9\"></svg>"),
     ];
     for (body, want) in [
         ("One \\input{a}\n\nTwo", "One in a\n\nTwo"),
@@ -65,6 +68,12 @@ fn files_that_stay_in_the_text() {
         ("$\\input{m}$", "$x^2$"),
         ("\\input{open}\\end{quote}", "#quote(block: true)[q]"),
         ("\\emph{\\input{a}}", "_in a_"),
+        ("\\begin{proof}\\input{a}\\end{proof}", "#proof[in a]"),
+        ("\\begin{quote}\\centering\\input{a}\\end{quote}", "#quote(block: true)[#align(center)[in a]]"),
+        ("{\\begin{small}\\input{a}\\end{small}}", "in a"),
+        ("\\begin{small}\\input{a}\\end{small}", "#include \"a.typ\""),
+        ("\\input{@a}", "#include \"./@a.typ\""),
+        ("\\input{pic}\\captionof{figure}{C}", "#figure(\n  image(\"p.svg\"),\n  caption: [C],\n)"),
         ("\\input{a}\n\n\\input{a}", "#include \"a.typ\"\n\n#include \"a.typ\""),
     ] {
         assert_eq!(file(&run(body, &more), "main.typ"), want, "{body}");
@@ -75,7 +84,7 @@ fn files_that_stay_in_the_text() {
     assert_eq!(names(&c), ["main.typ"]);
     assert_eq!(
         c.notes.iter().map(|n| &n.text[..]).collect::<Vec<_>>(),
-        ["`long.tex` is read inside a paragraph, a table, a formula or a figure, so its text stays there"]
+        ["`long.tex` is read where it can't be a file of its own, such as in a paragraph, a table or a figure, so its text stays there"]
     );
 }
 
