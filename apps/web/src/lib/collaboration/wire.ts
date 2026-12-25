@@ -1,4 +1,5 @@
 import { base64url } from "@/lib/base64url";
+import type { Position, Selection } from "./cursors";
 import type { PresenceUser } from "./registry";
 
 /**
@@ -41,6 +42,10 @@ export type ServerMessage =
   | { type: "saved"; lineage: string | null; seq: number | undefined; diskHash: string | null }
   | { type: "applied"; seq: number | undefined }
   | { type: "presence"; users: PresenceUser[] }
+  /** D-502: another socket's cursor (null: it shows none), with the server's word for who that is. */
+  | { type: "awareness"; from: number; userId: string | null; name: string; selection: Selection | null }
+  /** D-502: whether someone else has the file open, and the `from` whose cursor is gone. */
+  | { type: "peers"; others: boolean; left: number | undefined }
   | {
       type: "recovery";
       at: unknown;
@@ -52,8 +57,8 @@ export type ServerMessage =
 // Binary frames (v=3): `tag:u8`, then sections `(len:u32 big-endian, bytes)…`.
 // tag 1 `sync`: [header, update, stateVector]; tag 2 `update`: [header, update]
 // (relay) or, sent by this client, [header, update(, base)]. A header is a
-// UTF-8 JSON object. saved, applied, restored, presence, awareness and
-// recovery stay JSON text frames.
+// UTF-8 JSON object. saved, applied, restored, presence, awareness,
+// peers and recovery stay JSON text frames.
 export const TAG_SYNC = 1;
 export const TAG_UPDATE = 2;
 
@@ -142,6 +147,19 @@ function decodeBinary(data: ArrayBuffer | ArrayBufferView): ServerMessage | null
 }
 
 /**
+ * A longer awareness message is ignored. The server takes back only the cursors it could keep (3 KiB of UTF-8,
+ * MAX_KEPT_CURSOR), so this must stay a third of that at most.
+ */
+const MAX_AWARENESS_CHARS = 1024;
+
+/** A position another client sent, or undefined if it is not one. */
+function position(v: unknown): Position | undefined {
+  if (v === null) return null;
+  const id = (n: unknown): n is number => Number.isSafeInteger(n) && (n as number) >= 0;
+  return Array.isArray(v) && v.length === 2 && id(v[0]) && id(v[1]) ? [v[0], v[1]] : undefined;
+}
+
+/**
  * Decodes one frame from the server. Returns null for anything to ignore: a
  * binary frame with a wrong layout, a text frame that is not valid JSON, or
  * a frame with an unknown type (a JSON `sync` or `update` is v2's, never v3's).
@@ -167,6 +185,25 @@ export function decodeServerMessage(data: unknown): ServerMessage | null {
       return { type: "applied", seq: typeof msg.seq === "number" ? msg.seq : undefined };
     }
     if (msg.type === "presence") return { type: "presence", users: msg.users ?? [] };
+    if (msg.type === "peers") {
+      return { type: "peers", others: msg.others === true, left: typeof msg.left === "number" ? msg.left : undefined };
+    }
+    if (msg.type === "awareness") {
+      if (data.length > MAX_AWARENESS_CHARS || typeof msg.from !== "number") return null;
+      let selection: Selection | null = null;
+      if (msg.selection !== null) {
+        const [anchor, head] = [position(msg.selection?.anchor), position(msg.selection?.head)];
+        if (anchor === undefined || head === undefined) return null;
+        selection = { anchor, head };
+      }
+      return {
+        type: "awareness",
+        from: msg.from,
+        userId: typeof msg.userId === "string" ? msg.userId : null,
+        name: String(msg.name),
+        selection,
+      };
+    }
     if (msg.type === "recovery") {
       return {
         type: "recovery",

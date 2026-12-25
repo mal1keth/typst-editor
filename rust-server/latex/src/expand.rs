@@ -282,7 +282,7 @@ impl<'a> Expander<'a> {
     }
 
     /// The next token after spaces when `want` holds for it; otherwise nothing is consumed.
-    fn next_if(&mut self, want: impl Fn(&Token) -> bool) -> Option<Token> {
+    pub fn next_if(&mut self, want: impl Fn(&Token) -> bool) -> Option<Token> {
         let mut read = Vec::new();
         while let Some(t) = self.raw() {
             if !t.is_space() && want(&t) {

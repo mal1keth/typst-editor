@@ -1282,3 +1282,78 @@ describe("collaborationDiskHash (D-321)", () => {
     expect(second!.at).toBeGreaterThan(first!.at);
   });
 });
+
+describe("cursors (D-503)", () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    FakeWebSocket.instances = [];
+    vi.stubGlobal("WebSocket", FakeWebSocket);
+  });
+  afterEach(() => {
+    discardCollaborations();
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+  const here = { anchor: null, head: null };
+  const cursorsOf = (state: CollabState) => {
+    const cursors = textSource(state).cursors!;
+    cursors.attach({ selection: () => here, show: () => {} });
+    return cursors;
+  };
+  const relayed = { type: "awareness", from: 7, userId: null, name: "Guest", selection: here };
+
+  it("go out after the text they stand in, count as no edit, and start afresh on the next socket", () => {
+    const { state } = start("cursors.typ");
+    const cursors = cursorsOf(state);
+    const ws = connectAndSync();
+    ws.message({ type: "peers", others: true });
+    vi.advanceTimersByTime(99);
+    expect(ws.sent).toHaveLength(0);
+    applyLocalChange(state, ChangeSet.of({ from: 0, insert: "a" }, 0));
+    vi.advanceTimersByTime(1);
+    expect(ws.sent.map((m) => typeof m)).toEqual(["object", "string"]);
+    expect(textFrames(ws)).toEqual([{ type: "awareness", selection: here }]);
+    ws.message({ type: "saved", lineage: "L1", seq: 1, diskHash: "h" });
+    ws.message(relayed);
+    expect(cursors.peers.size).toBe(1);
+    expect(hasUnsavedChanges(state)).toBe(false);
+
+    ws.serverClose(1006, "");
+    expect(cursors.peers.size).toBe(0);
+    vi.advanceTimersByTime(3000);
+    const next = connectAndSync();
+    expect(next).not.toBe(ws);
+    next.message({ type: "peers", others: true });
+    vi.advanceTimersByTime(100);
+    expect(textFrames(next)).toEqual([{ type: "awareness", selection: here }]);
+  });
+
+  it("wait for a restore's answer, and are never sent by a reader", () => {
+    const { state } = start("cursors-restore.typ");
+    cursorsOf(state);
+    connectAndSync();
+    applyLocalChange(state, ChangeSet.of({ from: 0, insert: "mine" }, 0));
+    lastWs().serverClose(1006, "");
+    vi.advanceTimersByTime(3000);
+    const ws = lastWs();
+    ws.open();
+    serverSync(ws, "L2");
+    ws.message({ type: "peers", others: true });
+    vi.advanceTimersByTime(500);
+    expect(textFrames(ws)).toEqual([]);
+    ws.message({ type: "restored", replaced: false });
+    vi.advanceTimersByTime(100);
+    expect(textFrames(ws)).toHaveLength(1);
+
+    const { state: reader } = start("cursors-reader.typ");
+    const cursors = cursorsOf(reader);
+    const rs = lastWs();
+    rs.open();
+    rs.message({ type: "sync", data: Array.from(Y.encodeStateAsUpdate(new Y.Doc())), lineage: "L1", readOnly: true });
+    rs.message({ type: "peers", others: true });
+    rs.message(relayed);
+    vi.advanceTimersByTime(500);
+    expect(rs.sent).toEqual([]);
+    expect(cursors.peers.size).toBe(1);
+  });
+});

@@ -29,7 +29,7 @@ Click anything in the preview and the editor jumps to the line that produced it.
 
 ### Writing together
 
-Each file is a Yjs document. The browser and the server (which runs [yrs](https://github.com/y-crdt/y-crdt), the Rust port of Yjs) exchange binary, incremental updates over a WebSocket. Open the same project in two tabs, or two cities, and the edits merge. Avatars in the toolbar show who else is in the project.
+Each file is a Yjs document. The browser and the server (which runs [yrs](https://github.com/y-crdt/y-crdt), the Rust port of Yjs) exchange binary, incremental updates over a WebSocket. Open the same project in two tabs, or two cities, and the edits merge. Avatars in the toolbar show who else is in the project, and in an open file you see where the others are: each one's cursor and selection in a colour of their own, with their name.
 
 When something goes wrong, say a save fails or the page is out of date, a notice tells you what happened and what to do about it.
 

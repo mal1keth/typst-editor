@@ -286,6 +286,8 @@ impl Drop for HistoryShared {
 #[derive(Clone)]
 pub struct HistoryQueue {
     shared: Arc<HistoryShared>,
+    /// A document's actor runs outside the runtime.
+    handle: Handle,
     _guard: Arc<HistoryGuard>,
 }
 
@@ -413,7 +415,7 @@ impl HistoryQueue {
                 }
             }
         });
-        HistoryQueue { _guard: Arc::new(HistoryGuard(shared.clone())), shared }
+        HistoryQueue { _guard: Arc::new(HistoryGuard(shared.clone())), shared, handle }
     }
 
     /// Queue a job. When that would pass the job or byte bound, it merges into the nearest queued
@@ -496,7 +498,7 @@ impl HistoryQueue {
         let (tx, rx) = oneshot::channel();
         self.shared.jobs.lock().unwrap().push_back(HistoryJob::Mark(tx));
         self.shared.wake.notify_one();
-        tokio::spawn(async move {
+        self.handle.spawn(async move {
             if tokio::time::timeout(HISTORY_WAIT, rx).await.is_err() {
                 tracing::warn!("Recording history takes over {HISTORY_WAIT:?}; going on without waiting for it");
             }

@@ -149,8 +149,8 @@ $ b $ <eq-2>"#,
             r#"$mat(delim: "‖", a #h(0.5em) ; b)$ $mat(delim: #none, A, ""; a, b)$"#,
         ),
         (
-            r#"$\frac{\text{$x: y$}}{2}$ $√$ $\frac{⟦a}{b}$ $\operatorname{\$}$"#,
-            r#"$frac(x : y, 2)$ $\√$ $frac(\⟦ a, b)$ $op(\$)$"#,
+            r#"$\frac{\text{$x: y$}}{2}$ $√$ $\frac{⟦a}{b}$ $\operatorname{\$}$ $\operatorname{{}}$"#,
+            r#"$frac(x : y, 2)$ $\√$ $frac(\⟦ a, b)$ $op(\$)$ $op("")$"#,
         ),
     ]);
 }
@@ -325,14 +325,19 @@ line #link(<l>)[1]"#,
 #link(<c>)[2]"#,
         ),
         (
-            r#"\usepackage{algorithm2e}\begin{algorithm}\KwIn{q} \While{c}{x\tcp*{why} y\;}\end{algorithm}"#,
-            r#"#align(center, steps[
-  + *Input:* q
-  + *while* c *do*
-    + x ▷ why
-    + y
-  + *end*
-])"#,
+            r#"\usepackage{algorithm2e}\begin{algorithm}\KwIn{q} \While{c}{x\tcp*{why} y\;} \label{a}\end{algorithm}"#,
+            r#"#figure(
+  kind: "algorithm",
+  supplement: [Algorithm],
+  placement: auto,
+  steps[
+    + *Input:* q
+    + *while* c *do*
+      + x ▷ why
+      + y
+    + *end*
+  ],
+) <a>"#,
         ),
         (
             r#"\begin{lstlisting}
@@ -369,6 +374,56 @@ fn two_captions_in_a_figure() {
         "{t}"
     );
     assert!(t.ends_with("@x[], @y[]"), "{t}");
+}
+
+const BIB: &str = "@string{jj = \"J.~Tests\"}
+@article{Doe:20, author = {Doe, Jane and M{\\\"u}ller, K.}, title = {The {$L^2$} case}, year = 2020, journal = jj}
+@comment{x}
+@misc{other, title = \"Not cited\"}";
+
+#[test]
+fn citations() {
+    let c = run("As \\cite{Doe:20} and \\citep[see][p.~3]{Doe:20} say; \\cite{gone}.\\bibliography{r}", &[("r.bib", BIB)]);
+    assert_eq!(text(&c), "As @Doe:20 and see @Doe:20[p.~3] say; #unconverted(\"[gone?]\").\n\n#bibliography(\"references.bib\", title: [References], style: \"ieee\")");
+    assert_eq!(file(&c, "references.bib"), "@article{Doe:20,\n  author = {Doe, Jane and Müller, K.},\n  title = {{The $L^2$ case}},\n  journal = {{J. Tests}},\n  year = {2020},\n}\n\n");
+    assert_eq!(c.notes.iter().map(|n| (n.kind, n.line)).collect::<Vec<_>>(), [("citation", Some(3))]);
+
+    // Only the .bbl came with the paper: BibTeX's, then biber's.
+    let list = "\\begin{thebibliography}{9}\n\\bibitem{a} A. Author. \\newblock \\emph{Title}, 2001.\n\\end{thebibliography}";
+    let c = run("See \\cite{a}.\\bibliography{r}", &[("main.bbl", list)]);
+    assert_eq!(text(&c), "See @a.\n\n#heading(numbering: none)[References]\n\n#reference[A. Author. _Title_, 2001.] <a>");
+    let biber = "\\entry{a}{article}{}\n\\name{author}{2}{}{%\n{{hash=1}{%\nfamily={Doe},\nfamilyi={D},\ngiven={Jane}}}%\n{{hash=2}{%\nfamily={WHO}}}%\n{{hash=3}{Roe}{R.}{Ann}{A.}{}{}{Jr.}{J.}}%\n}\n\\list{publisher}{1}{%\n{Press}%\n}\n\\field{title}{On {Tests}}\n\\field{year}{2001}\n\\verb{doi}\n\\verb 10.1/x_y\n\\endverb\n\\endentry";
+    let c = run("See \\cite{a}.\\printbibliography", &[("main.bbl", biber)]);
+    assert_eq!(file(&c, "references.bib"), "@article{a,\n  author = {Doe, Jane and {WHO} and Roe, Jr., Ann},\n  publisher = {{Press}},\n  title = {{On Tests}},\n  doi = {10.1/x_y},\n  year = {2001},\n}\n\n");
+}
+
+/// Parts of an entry that a reader would miss: article numbers, eprints, notes, biber's prefix.
+#[test]
+fn bibliography_fields() {
+    let bib = r#"
+@article{a, author={{The {ABC} Group} and Gabriel {Garc{\'i}a M{\'a}rquez}}, title={CO$_2$}, journal={J}, volume={D15}, eid={012}, month=mar, year=2001, doi={DOI: 10.1/x}}
+@misc{b, title={U}, note={In preparation}, url={http://a.org:80/x|y}}
+@misc{c, title={V}, eprint={2001.00001}}
+@misc{d, title={V}, eprint={123}, eprinttype={jstor}}
+@inproceedings{e, title={W}, crossref={PP}}
+@proceedings{pp, title={Whole}, subtitle={Part}}"#;
+    let c = run("\\cite{a,b,c,d,e}\\bibliography{r}", &[("r.bib", bib)]);
+    let got = file(&c, "references.bib");
+    for part in [
+        "author = {{The ABC Group} and Gabriel {García Márquez}}",
+        "title = {{CO$\"\"_2$}}",
+        "journal = {{J, vol. D15}}",
+        "url = {http://a.org:80/x%7Cy}",
+        "publisher = {{jstor: 123}}",
+        "booktitle = {{Whole: Part}}",
+        "pages = {0\u{2060}12}",
+        "month = {mar}",
+        "doi = {10.1/x}",
+        "publisher = {{In preparation}}",
+        "publisher = {{arXiv:2001.00001}}",
+    ] {
+        assert!(got.contains(part), "{part} is not in\n{got}");
+    }
 }
 
 /// What can't be converted stays where it was, marked, and is in the report with its line.

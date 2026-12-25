@@ -2514,7 +2514,26 @@ back stays until the proxy or the kernel gives up on the connection, as its avat
 Why: a client could show a cursor under someone else's name, and a client cannot tell from `presence`, which covers the
 whole project and lists each person once, whether anybody else is in this file.
 
-## D-503: A history group keeps the texts before and after it
+## D-503: Other people's cursors in the editor
+Decision:
+1. `cursors.ts` keeps the others' cursors of one collaboration and sends this tab's, as `{"type":"awareness","selection":
+   {"anchor":p,"head":p}}`; `p` is the Yjs id `[client, clock]` of the character the cursor stands before, or null for
+   the end of the text. `selection: null` means "no cursor here". This is our own small format: y-protocols, which
+   y-codemirror.next would need for its cursors, is not installed, and the server already does what its clocks and
+   timeouts are for (D-502).
+2. A tab sends only while `peers` says that someone else is in the file, only when its cursor is not where it last said,
+   and at most every 100 ms. Text still waiting to be sent goes first. A read-only tab sees cursors and shows none.
+3. A message over 1,024 characters or with anything but two such positions is ignored, as is a position this text does not
+   have. At most 30 cursors are kept; once one goes, the next person to move takes its place. Names are text, cut at 40
+   characters.
+4. Cursors are drawn in two CodeMirror layers, over and under the text, that take no clicks. They live in the bound
+   extension, so a rebind or a file change starts with none; a closed socket forgets them all. Nothing here touches the
+   Y.Text, the undo history or the unsaved state.
+5. The name shows when a cursor moves after a second of rest, and fades after two. Reduced motion skips the fade.
+   Colours come from a fixed list of eight, by person, taking the next free one; the eight work on light and dark.
+Limits: a cursor outside the drawn part of the file is not hinted at, and a cursor's owner is not marked in the avatars.
+
+## D-504: A history group keeps the texts before and after it
 Decision (amends D-443.1, D-444.3, D-445, D-446.6; the grouping of D-014 and D-039; replaces D-322.4):
 1. An entry is one group's change to one file (a pull: to several). Instead of a diff it points to the text before and
    the text after (`before_id`, `after_id`), which `history_texts` stores zlib-compressed and once per project, found by

@@ -1,4 +1,4 @@
-//! The edit history of a project (D-503): one entry per group and file with the texts before and after it, diffs
+//! The edit history of a project (D-504): one entry per group and file with the texts before and after it, diffs
 //! computed when someone looks, and the byte budget that prunes the oldest entries.
 
 pub mod diff;
@@ -67,7 +67,7 @@ static CANDIDATE_QUERIES: AtomicU64 = AtomicU64::new(0);
 /// The bytes of one project's edit history (D-444.2, D-446.6): per entry 256 + summary + for each file
 /// its path and diff, and the stored texts. Computed once per project per process, then kept exact by `record_edit` and the
 /// prune. A cold result is stored only when no insert or prune of the project ran meanwhile, and not from a
-/// read-only connection, which cannot delete the texts an older server left without an entry (D-503).
+/// read-only connection, which cannot delete the texts an older server left without an entry (D-504).
 pub fn project_history_bytes(conn: &rusqlite::Connection, project_id: &str) -> rusqlite::Result<u64> {
     let k = key(conn, project_id);
     let gen_before = {
@@ -975,7 +975,7 @@ mod tests {
         e.user_id = Some("u".into());
         e.new_group = false;
         record_edit(&db, e.clone(), None).await.unwrap();
-        e.files = vec![modify("a.typ", "6", "7")];
+        e.files = vec![modify("b.typ", "6", "7")];
         record_edit(&db, e, None).await.unwrap();
         let g = groups(&db);
         assert_eq!(g[4], g[5]);
@@ -1086,7 +1086,7 @@ mod tests {
         assert_eq!(kept, [some("", "typed for a while\n"), some("typed for a while\n", "x\n")]);
     }
 
-    /// The statements of the version before D-503, on the new schema.
+    /// The statements of the version before D-504, on the new schema.
     #[tokio::test]
     async fn an_older_server_can_delete_and_its_left_over_texts_go_at_the_next_count() {
         let (_d, db, _g) = db();
@@ -1161,7 +1161,7 @@ mod tests {
             let (mut old, entries) = (String::new(), if p == 0 { ENTRIES } else { 40 });
             for i in 0..entries {
                 // Project 0 comes close to its 64 MB.
-                let new = format!("{i}\n").repeat(if p == 0 { 9_000 } else { 20 });
+                let new = format!("{i}\n").repeat(if p == 0 { 12_200 } else { 20 });
                 let (user, source, kind, diff) = match i {
                     0 => (Some(owner), "file_create", "create", Some(diff::create_patch("main.typ", "", &new))),
                     1 => (Some(owner), "github_pull", "modify", None),

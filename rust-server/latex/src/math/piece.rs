@@ -332,6 +332,7 @@ pub(super) fn delim_call(l: &str, r: &str, inner: &[Piece]) -> Piece {
 
 pub(super) fn op_call(body: &str, limits: bool) -> String {
     let body = if body.starts_with('$') { body[1..body.len() - 1].to_owned() } else { body.to_owned() };
+    let body = if body.is_empty() { "\"\"".into() } else { body };
     if limits {
         format!("op({body}, limits: #true)")
     } else {

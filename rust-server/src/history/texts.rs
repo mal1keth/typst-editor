@@ -1,4 +1,4 @@
-//! The texts a history group starts from and ends with (D-503): compressed, each stored once per project.
+//! The texts a history group starts from and ends with (D-504): compressed, each stored once per project.
 
 use std::io::Write;
 

@@ -246,7 +246,7 @@ fn pdf_links(conn: &Connection) -> rusqlite::Result<()> {
     )
 }
 
-/// D-503: a history group's texts, each stored once per project. Existing entries keep their diffs and have no texts.
+/// D-504: a history group's texts, each stored once per project. Existing entries keep their diffs and have no texts.
 fn history_texts(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute_batch(
         "CREATE TABLE history_texts (
