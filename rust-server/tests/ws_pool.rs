@@ -350,6 +350,16 @@ async fn attacks_are_killed_at_the_deadline() {
     }
 }
 
+/// The deadline covers the apply itself, not only the [ApplyDelay] the tests below use.
+#[tokio::test]
+async fn the_apply_itself_is_under_the_deadline() {
+    let _serial = SERIAL.lock().await;
+    let pool = ApplyPool::new(PoolConfig { apply_deadline: Duration::from_millis(2), ..config() });
+    load(&pool, 1, &server_doc("Hello world")).await;
+    kill_with(&pool, 1).await;
+    finish(&pool).await;
+}
+
 /// tap:244: jobs of a document stay in order across a kill; the ones behind it are Missing,
 /// charged to the attacker, and apply once the mirror is reloaded.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -591,9 +601,9 @@ impl ApplyDelay {
         ApplyDelay
     }
 
-    /// Delays only [merge_pairs]' 150k items, far past every deadline.
+    /// Delays only [merge_pairs]' 150k items: past the apply deadline, but not past the job's, which would kill them too.
     fn attacks() -> ApplyDelay {
-        ApplyDelay::set("5000:100000")
+        ApplyDelay::set("1000:100000")
     }
 }
 
