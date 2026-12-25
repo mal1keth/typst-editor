@@ -50,10 +50,13 @@
       if word not in (none, []) [#word~]
     }
     if el.func() == figure and el.kind == "part" {
-      let whole = query(figure.where(kind: image).or(figure.where(kind: table)).before(at)).last()
+      let letter = numbering("a", el.counter.at(at).first())
+      let above = query(figure.where(kind: image).or(figure.where(kind: table)).before(at))
+      if above.len() == 0 { return link(at, letter) }
+      let whole = above.last()
       let n = whole.counter.at(whole.location()).first()
       let n = if whole.numbering == "1" { [#n] } else { section-number(at, n) }
-      return link(at, word(whole.supplement) + n + numbering("a", el.counter.at(at).first()))
+      return link(at, word(whole.supplement) + n + letter)
     }
     it
   }

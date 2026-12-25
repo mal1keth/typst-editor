@@ -119,7 +119,121 @@ fn tables() {
             "\\begin{tabular}{cc}\\multirow{2}{*}{a} & b \\\\ & c \\\\ \\multirow{2}{*}{d} & e \\\\ f & g\\end{tabular}",
             "#align(center, table(\n  columns: 2, align: center, stroke: none,\n  table.cell(rowspan: 2)[a], [b],\n  [c],\n  [d], [e],\n  [f], [g],\n))",
         ),
+        (
+            r#"\begin{tabular}{r@{ -- }l} a & 1 \\ b & 2 \end{tabular}"#,
+            r#"#align(center, table(
+  columns: 2, align: (right, left), stroke: none,
+  [a --], [1],
+  [b --], [2],
+))"#,
+        ),
+        (
+            r#"\newcolumntype{Y}[1]{>{\centering}p{#1}}\begin{tabular}{lY{2cm}} a & b \end{tabular}"#,
+            r#"#align(center, table(
+  columns: (auto, 2cm), align: (left, center), stroke: none,
+  [a], [b],
+))"#,
+        ),
+        (
+            r#"\begin{tabular}{ll} & b \\ \multirow{-2}{*}{e} & f \end{tabular}"#,
+            r#"#align(center, table(
+  columns: 2, align: left, stroke: none,
+  table.cell(rowspan: 2)[e], [b],
+  [f],
+))"#,
+        ),
+        (
+            r#"\begin{longtable}{l} \caption{T}\\ \hline H \\ \endfirsthead H2 \\ \endhead \hline \endfoot a \\ b \\ \end{longtable}"#,
+            r#"#figure(
+  table(
+    columns: 1, align: left, stroke: none,
+    table.hline(stroke: 0.5pt),
+    [H],
+    [a],
+    [b],
+    table.hline(stroke: 0.5pt),
+  ),
+  caption: [T],
+)"#,
+        ),
     ]);
+}
+
+#[test]
+fn blocks() {
+    check(&[
+        (
+            r#"\begin{enumerate}[label=(H\arabic*)]\item a \item b\end{enumerate}"#,
+            r#"/ (H1): a
+/ (H2): b"#,
+        ),
+        (
+            r#"\begin{enumerate}\item a\end{enumerate} x \begin{enumerate}[resume]\item b\end{enumerate}"#,
+            r#"+ a
+
+x
+
+#[
+  #set enum(start: 2)
+  + b
+]"#,
+        ),
+        (
+            r#"\begin{enumerate}[start=99999999999]\item a\end{enumerate}"#,
+            r#"#[
+  #set enum(start: 9999)
+  + a
+]"#,
+        ),
+        (
+            r#"\begin{algorithm}\begin{algorithmic}[1]\State a \label{l} \If{x} \State b \EndIf\end{algorithmic}\end{algorithm} line \ref{l}"#,
+            r#"#align(center, steps[
+  + a #metadata(none) <l>
+  + *if* x *then*
+    + b
+  + *end if*
+])
+
+line #link(<l>)[1]"#,
+        ),
+        (
+            r#"\DefineVerbatimEnvironment{V}{Verbatim}{}\begin{V}
+\a{b}
+\end{V}"#,
+            r#"```
+\a{b}
+```"#,
+        ),
+        (
+            r#"\newtheorem{lem}{Lemma}\begin{lem}[N]\label{l}x\end{lem} \ref{l} \begin{proof}y\end{proof}"#,
+            r#"#lem(title: [N])[x] <l>
+
+@l[]
+
+#proof[y]"#,
+        ),
+        (
+            r#"\newtheorem{t}{Theorem}\begin{restatable}{t}{foo}\label{l}x\end{restatable} \foo*"#,
+            r#"#t[x] <l>
+
+*@l (restated).* x"#,
+        ),
+    ]);
+}
+
+/// Two pictures side by side keep a caption and a number each.
+#[test]
+fn two_captions_in_a_figure() {
+    let half = |l: &str| {
+        format!("\\begin{{minipage}}{{.5\\textwidth}}\\includegraphics{{a}}\\caption{{{l}}}\\label{{{l}}}\\end{{minipage}}")
+    };
+    let c = run(&format!("\\begin{{figure}}{}{}\\end{{figure}} \\ref{{x}}, \\ref{{y}}", half("x"), half("y")), &[("a.png", "")]);
+    let t = text(&c);
+    assert!(
+        t.contains("columns: (1fr, 1fr)") && t.contains("caption: [x],\n    ) <x>") && t.contains("caption: [y],\n    ) <y>"),
+        "{t}"
+    );
+    assert!(t.ends_with("@x[], @y[]"), "{t}");
 }
 
 /// What can't be converted stays where it was, marked, and is in the report with its line.

@@ -1,5 +1,6 @@
 //! Commands in running text.
 
+use super::environment::{float_kind, MAX_START};
 use super::*;
 use crate::project::ext;
 
@@ -176,8 +177,11 @@ impl Parser<'_> {
             let (a, b) = part.split_once('-').unwrap_or((part, part));
             a.trim().parse().unwrap_or(1).max(1)..=b.trim().parse().unwrap_or(end).min(end)
         });
-        for page in pages.take(500) {
+        for page in pages {
             self.x.count(100);
+            if self.x.over.is_some() {
+                break;
+            }
             f.par();
             f.line.push(Inl::Image(Box::new(Image { page, width: Some("100%".into()), ..im.clone() })));
         }
@@ -265,7 +269,9 @@ impl Parser<'_> {
             "hspace" => {
                 self.x.star();
                 let a = self.x.arg();
-                f.line.extend(length_of(&a).map(Inl::Gap));
+                // `0pt` only allows a line break.
+                let zero = |l: &String| l.trim_start_matches(['0', '.']).starts_with(char::is_alphabetic);
+                f.line.extend(length_of(&a).filter(|l| !zero(l)).map(Inl::Gap));
             }
             "hfill" | "hfil" | "hrulefill" => f.line.push(Inl::Fill),
             "vrule" | "hrule" => {
@@ -340,6 +346,15 @@ impl Parser<'_> {
             "tableofcontents" => f.block(Blk::Outline),
             "label" => {
                 let l = self.x.name_arg();
+                // A line of an algorithm, unless the label follows the caption.
+                let text = !f.line.iter().all(|i| matches!(i, Inl::Space(_)));
+                let steps = self.algo.as_ref().filter(|_| text || !matches!(f.blocks.last(), Some(Blk::Caption { .. })));
+                if let Some(n) = steps.map(|a| a.lines + usize::from(a.e2 && text)).filter(|n| *n > 0) {
+                    let t = self.new_target(TargetKind::Text(n.to_string()));
+                    self.label_for(&l, t, pos);
+                    f.line.push(Inl::Anchor(t));
+                    return;
+                }
                 let new = self.cur.is_none();
                 self.label(&l, pos);
                 if let Some(t) = self.cur.filter(|_| new) {
@@ -447,15 +462,15 @@ impl Parser<'_> {
             "caption" | "captionof" | "tablecaption" | "figcaption" | "topcaption" | "bicaption" | "captionabove"
             | "captionbelow" | "subcaption" => {
                 self.x.star();
-                if n == "captionof" {
-                    self.x.arg();
-                }
+                let kind = if n == "captionof" { float_kind(&self.x.name_arg()).map(TargetKind::Float) } else { None };
                 self.x.opt();
                 let a = self.x.arg();
-                let first = !std::mem::replace(&mut f.captioned, true);
-                let t = match self.captions.last().copied() {
-                    Some(t) if self.targets[t].labels.is_empty() || first => t,
-                    t => self.new_target(t.map_or(TargetKind::Float(FloatKind::Figure), |t| self.targets[t].kind.clone())),
+                let around = self.captions.last_mut().map(|c| (c.0, std::mem::replace(&mut c.1, true)));
+                let kind = kind.or_else(|| around.map(|(t, _)| self.targets[t].kind.clone()));
+                let kind = kind.unwrap_or(TargetKind::Float(FloatKind::Figure));
+                let t = match around {
+                    Some((t, false)) if self.targets[t].kind == kind => t,
+                    _ => self.new_target(kind),
                 };
                 self.cur = Some(t);
                 let text = self.inlines_from(&a);
@@ -489,7 +504,7 @@ impl Parser<'_> {
             "setcounter" => {
                 let (c, v) = (self.x.name_arg(), self.x.name_arg());
                 if c.starts_with("enum") {
-                    self.enum_start = v.parse::<usize>().unwrap_or(0).min(100_000) + 1;
+                    self.enum_start = Some(v.parse::<usize>().unwrap_or(0).min(MAX_START) + 1);
                 }
             }
             "verb" | "lstinline" | "mintinline" => {
@@ -531,7 +546,7 @@ impl Parser<'_> {
             }
             "multicolumn" => self.read_multicolumn(),
             "multirow" | "multirowcell" => {
-                let b = self.read_multirow();
+                let b = self.read_multirow(n == "multirow");
                 f.add(b);
             }
             _ if names::is("drawing", n) => {

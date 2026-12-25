@@ -88,6 +88,8 @@ pub struct Expander<'a> {
     /// `\global` was read: the next definition outlives its group.
     global: bool,
     pub operators: HashMap<String, Operator>,
+    /// The author's environments for code, which are read as written.
+    pub verbatim: HashSet<String>,
     pub theorems: HashMap<String, Theorem>,
     theorem_style: String,
     pub counters_within: HashMap<String, String>,
@@ -127,6 +129,7 @@ impl<'a> Expander<'a> {
             undo: Vec::new(),
             global: false,
             operators: HashMap::new(),
+            verbatim: HashSet::new(),
             theorems: HashMap::new(),
             theorem_style: "plain".into(),
             counters_within: HashMap::new(),
@@ -962,6 +965,14 @@ impl<'a> Expander<'a> {
                     self.envs.remove(&*n);
                     self.theorems.insert(n, Theorem { title, shares, within, numbered: !star, style });
                 }
+            }
+            "lstnewenvironment" | "DefineVerbatimEnvironment" => {
+                let n = self.name_arg();
+                self.opt();
+                self.opt();
+                self.arg();
+                self.arg();
+                self.verbatim.insert(n);
             }
             "declaretheorem" => {
                 let o = self.opt().unwrap_or_default();

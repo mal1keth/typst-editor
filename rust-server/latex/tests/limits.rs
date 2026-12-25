@@ -122,7 +122,9 @@ fn copies_are_counted() {
     let pages = format!("\\includepdf[pages={{{}1}}]{{p.pdf}}\n", "1-,".repeat(1000)).repeat(200);
     let acronym = format!("\\newacro{{k}}{{{}}}{}", "a~".repeat(50_000), "\\acl{k} ".repeat(100));
     let title = format!("\\section{{{}}}\\label{{s}} {}", "word ".repeat(100_000), "\\nameref{s} ".repeat(5000));
-    for body in [listing, pages, acronym, title] {
+    let theorem = "\\newtheorem{t}{T}\\begin{restatable}{t}{again}";
+    let restated = format!("{theorem}{}\\end{{restatable}}{}", "a ".repeat(50_000), "\\again*".repeat(5000));
+    for body in [listing, pages, acronym, title, restated] {
         let files = vec![
             ("main.tex".into(), format!("\\documentclass{{article}}\\begin{{document}}{body}\\end{{document}}").into_bytes()),
             ("big.txt".into(), vec![b'x'; 100_000]),
@@ -130,6 +132,25 @@ fn copies_are_counted() {
         ];
         assert!(matches!(convert(files, Limits::default()), Err(Error::Limit(_))), "{}", &body[..30]);
     }
+}
+
+/// A theorem that restates itself, and one inside the other.
+#[test]
+fn restated_theorems() {
+    let open = |n: String| format!("\\begin{{restatable}}{{t}}{{{n}}}");
+    let end = "\\end{restatable}";
+    let own = format!("{}\\zza a{end}", open("zza".into()));
+    let nested = format!("{}x{}", (0..3000).map(|i| open(letters(i))).collect::<String>(), end.repeat(3000));
+    for body in [own, nested] {
+        assert!(matches!(run(&format!("\\newtheorem{{t}}{{T}}{body}")), Ok(_) | Err(Error::Limit(_))));
+    }
+}
+
+/// Rows never run together silently: too many cells are an error the user sees.
+#[test]
+fn tables_with_too_many_cells() {
+    let body = format!("\\begin{{tabular}}{{c}}{}\\end{{tabular}}", "\\\\".repeat(1_000_000));
+    assert!(matches!(run(&body), Err(Error::Limit(_))));
 }
 
 /// Work that grows with the square of the input, or doubles with each level, would not end in time.
@@ -168,6 +189,11 @@ fn long_parts_end() {
         assert!(!matches!(convert(files, Limits::default()), Err(Error::Limit(l)) if l.contains("too long")), "{}", &body[..30]);
         assert!(t.elapsed() < Duration::from_secs(20), "{} {:?}", &body[..30], t.elapsed());
     }
+}
+
+/// A command name for each number.
+fn letters(i: usize) -> String {
+    i.to_string().bytes().map(|b| char::from(b - b'0' + b'a')).chain(['z', 'z']).collect()
 }
 
 #[test]

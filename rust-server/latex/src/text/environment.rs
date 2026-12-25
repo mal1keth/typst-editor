@@ -2,7 +2,98 @@
 
 use super::*;
 
+/// Typst goes through every number of a list, so a very large one would never end.
+pub(super) const MAX_START: usize = 9999;
+
+pub(super) fn float_kind(name: &str) -> Option<FloatKind> {
+    Some(match names::get("float", name)? {
+        "figure" => FloatKind::Figure,
+        "table" => FloatKind::Table,
+        "algorithm" => FloatKind::Algorithm,
+        _ => FloatKind::Listing,
+    })
+}
+
+/// `\arabic*` or `\roman{enumi}` at `l[i]`: how Typst writes that counter, and where it ends.
+fn counter_at(l: &[Token], i: usize) -> Option<(char, usize)> {
+    let Tok::Cs(n) = &l[i].tok else { return None };
+    let c = match &**n {
+        "arabic" => '1',
+        "roman" => 'i',
+        "Roman" => 'I',
+        "alph" => 'a',
+        "Alph" => 'A',
+        _ => return None,
+    };
+    let next = l.get(i + 1);
+    let end = match next.and_then(Token::cat) {
+        Some(Cat::Open) => l[i..].iter().position(|t| t.cat() == Some(Cat::Close)).map_or(l.len(), |n| i + n + 1),
+        _ => i + 1 + usize::from(next.is_some_and(|t| t.is_ch('*'))),
+    };
+    Some((c, end))
+}
+
+/// The label `l` for item number `n`; None when it has no counter. `1` alone is one, as in `[Step 1]`.
+fn counted(l: &[Token], n: usize) -> Option<Vec<Token>> {
+    let named = (0..l.len()).find_map(|i| counter_at(l, i).map(|(c, end)| (i, c, end)));
+    let (i, c, end) = named.or_else(|| l.iter().position(|t| t.is_ch('1')).map(|i| (i, '1', i + 1)))?;
+    let number = number_text(&c.to_string(), n);
+    Some(l[..i].iter().cloned().chain(number.chars().map(Token::other)).chain(l[end..].iter().cloned()).collect())
+}
+
+/// Gives each caption in `body` a float of its own, with what stands before it, or after it when
+/// nothing does.
+fn own_floats(body: Vec<Blk>, targets: &[Target]) -> Vec<Blk> {
+    let float = |body: &mut Vec<Blk>, text, target: usize| {
+        let kind = if let TargetKind::Float(k) = targets[target].kind { k } else { FloatKind::Figure };
+        Blk::Float { kind, body: std::mem::take(body), caption: Some(text), target, wide: false, here: true }
+    };
+    let mut out = Vec::new();
+    let mut part = Vec::new();
+    let mut waiting = None;
+    for b in body {
+        match b {
+            Blk::Caption { text, target } => {
+                if let Some((text, target)) = waiting.take() {
+                    out.push(float(&mut part, text, target));
+                }
+                if part.is_empty() {
+                    waiting = Some((text, target));
+                } else {
+                    out.push(float(&mut part, text, target));
+                }
+            }
+            b if count_captions(std::slice::from_ref(&b)) > 0 => {
+                if let Some((text, target)) = waiting.take() {
+                    out.push(float(&mut part, text, target));
+                }
+                out.append(&mut part);
+                out.push(match b {
+                    Blk::Mini { body, width } => Blk::Mini { body: own_floats(body, targets), width },
+                    Blk::Aligned(how, body) => Blk::Aligned(how, own_floats(body, targets)),
+                    b => b,
+                });
+            }
+            b => part.push(b),
+        }
+    }
+    if let Some((text, target)) = waiting {
+        out.push(float(&mut part, text, target));
+    }
+    out.append(&mut part);
+    out
+}
+
 impl Parser<'_> {
+    /// `\captionof` outside a float.
+    fn lone_captions(&self, body: Vec<Blk>) -> Vec<Blk> {
+        if self.captions.is_empty() && count_captions(&body) > 0 {
+            own_floats(body, &self.targets)
+        } else {
+            body
+        }
+    }
+
     pub(super) fn display_env(&mut self, env: &str, f: &mut Flow) {
         let eqs = self.display_math(env);
         let mut out = Vec::new();
@@ -63,9 +154,11 @@ impl Parser<'_> {
     pub(super) fn list(&mut self, name: &str, f: &mut Flow) {
         let base = name.trim_end_matches('*');
         let opts = self.x.opt().unwrap_or_default();
-        let start = std::mem::replace(&mut self.enum_start, 1);
-        let mut first = start;
+        self.enum_start = None;
+        let mut first = 1;
         let mut pattern: Option<String> = None;
+        // A label Typst has no numbering for, such as `(H\arabic*)`, is written out for each item.
+        let mut custom: Option<Vec<Token>> = None;
         let numbered = !matches!(
             base,
             "itemize"
@@ -76,7 +169,7 @@ impl Parser<'_> {
                 | "compactdesc"
                 | "asparaitem"
                 | "labeling"
-                | "itemize@"
+                | "tablenotes"
         );
         // LaTeX counts only the numbered lists around this one.
         self.list_depth += usize::from(numbered);
@@ -91,8 +184,8 @@ impl Parser<'_> {
             let mut label = kv.iter().find(|(k, _)| k == "label").map(|(_, v)| v.clone());
             for (k, v) in &kv {
                 match k.as_str() {
-                    "start" => first = plain(v).parse().unwrap_or(1),
-                    "resume" => first = self.enum_last + 1,
+                    "start" => first = plain(v).parse().unwrap_or(1).min(MAX_START),
+                    "resume" | "resume*" => first = (self.enum_last + 1).min(MAX_START),
                     _ => {}
                 }
             }
@@ -105,6 +198,7 @@ impl Parser<'_> {
                 .map(<[Token]>::to_vec);
             if let Some(l) = label.or(from_macro) {
                 pattern = self.pattern(&l);
+                custom = Some(l).filter(|l| pattern.is_none() && counted(l, 1).is_some());
             }
             if pattern.is_none() && self.list_depth > 1 {
                 pattern = Some(["1.", "(a)", "i.", "A."][(self.list_depth - 1).min(3)].into());
@@ -112,10 +206,11 @@ impl Parser<'_> {
         }
         let mut items: Vec<Item> = Vec::new();
         let mut any_label = false;
-        let mut n = first;
         let outer = self.cur;
         // Anything before the first \item.
         let lead = self.flow(End::Item);
+        first = self.enum_start.take().unwrap_or(first);
+        let mut n = first;
         f.par();
         f.blocks.extend(lead);
         loop {
@@ -131,14 +226,18 @@ impl Parser<'_> {
                 }
                 _ => break,
             }
-            let label = self.x.opt().map(|o| self.inlines_from(&o));
+            // Many short items take far more memory than their tokens.
+            self.x.count(20);
+            let own = self.x.opt();
+            let label = own.clone().or_else(|| custom.as_ref().and_then(|l| counted(l, n)));
+            let label = label.map(|o| self.inlines_from(&o));
             any_label |= label.as_ref().is_some_and(|l| !l.is_empty());
             let t = if numbered {
                 let text = match &label {
                     Some(l) => plain_text(l),
                     None => number_text(pattern.as_deref().unwrap_or("1."), n),
                 };
-                if label.is_none() {
+                if own.is_none() {
                     n += 1;
                 }
                 let text = text.trim_end_matches('.').to_owned();
@@ -156,13 +255,12 @@ impl Parser<'_> {
                 }
             }
             items.push(Item { label, body });
-            if items.len() > 100_000 {
-                break;
-            }
         }
         self.cur = outer;
         self.list_depth -= usize::from(numbered);
-        self.enum_last = n.saturating_sub(1);
+        if numbered {
+            self.enum_last = n.saturating_sub(1);
+        }
         if items.is_empty() {
             return;
         }
@@ -180,7 +278,7 @@ impl Parser<'_> {
         } else if any_label || base.contains("desc") {
             ListKind::Terms
         } else if numbered {
-            ListKind::Numbers(pattern.filter(|p| p != "1."), first)
+            ListKind::Numbers(pattern.clone().filter(|p| p != "1."), first)
         } else {
             ListKind::Bullets
         };
@@ -189,7 +287,7 @@ impl Parser<'_> {
             let mut k = first;
             for i in &mut items {
                 if i.label.is_none() {
-                    i.label = Some(vec![Inl::Text(number_text("1.", k))]);
+                    i.label = Some(vec![Inl::Text(number_text(pattern.as_deref().unwrap_or("1."), k))]);
                     k += 1;
                 }
             }
@@ -201,29 +299,15 @@ impl Parser<'_> {
     pub(super) fn pattern(&mut self, l: &[Token]) -> Option<String> {
         let mut s = String::new();
         let mut words = false;
-        let counter = |n: &str| match n {
-            "arabic" => Some('1'),
-            "roman" => Some('i'),
-            "Roman" => Some('I'),
-            "alph" => Some('a'),
-            "Alph" => Some('A'),
-            _ => None,
-        };
-        let counts = l.iter().any(|t| matches!(&t.tok, Tok::Cs(n) if counter(n).is_some()));
+        let counts = (0..l.len()).any(|i| counter_at(l, i).is_some());
         let mut i = 0;
         while i < l.len() {
             match &l[i].tok {
-                Tok::Cs(n) => {
-                    if let Some(c) = counter(n) {
+                Tok::Cs(_) => {
+                    if let Some((c, end)) = counter_at(l, i) {
                         s.push(c);
-                        // Skip `*` or `{enumi}`.
-                        if l.get(i + 1).is_some_and(|t| t.is_ch('*')) {
-                            i += 1;
-                        } else if l.get(i + 1).and_then(Token::cat) == Some(Cat::Open) {
-                            while i < l.len() && l[i].cat() != Some(Cat::Close) {
-                                i += 1;
-                            }
-                        }
+                        i = end;
+                        continue;
                     }
                 }
                 Tok::Ch(c, Cat::Letter) => {
@@ -244,33 +328,38 @@ impl Parser<'_> {
         (counters == 1 && letters == 1).then_some(s)
     }
 
-    pub(super) fn float(&mut self, kind: FloatKind, name: &str, f: &mut Flow) {
+    pub(super) fn float(&mut self, mut kind: FloatKind, name: &str, f: &mut Flow) {
         let here = self.x.opt().is_some_and(|o| plain(&o).contains('H'));
         let was = (self.cur, self.in_float, self.size, self.algo.take());
         let t = self.new_target(TargetKind::Float(kind));
         self.cur = Some(t);
         self.in_float = true;
         self.size = None;
-        self.captions.push(t);
+        self.captions.push((t, false));
         if kind == FloatKind::Algorithm && self.x.packages.contains("algorithm2e") {
-            self.algo = Some(Algo { indent: 0, e2: true });
+            self.algo = Some(Algo { e2: true, ..Algo::default() });
         }
         let mut body = self.content();
         let e2 = self.algo.as_ref().is_some_and(|a| a.e2);
         self.captions.pop();
         (self.cur, self.in_float, self.size, self.algo) = was;
         let mut caption = None;
-        let many = count_captions(&body) > 1;
-        if !many {
-            if let Some((c, at)) = take_caption_target(&mut body) {
-                caption = Some(c);
-                if at != t {
-                    // Labels before and after the caption name the same float.
-                    let l = std::mem::take(&mut self.targets[at].labels);
-                    for n in &l {
-                        self.label_of.insert(n.clone(), t);
-                    }
-                    self.targets[t].labels.extend(l);
+        let mut t = t;
+        if count_captions(&body) > 1 {
+            body = own_floats(body, &self.targets);
+            t = self.new_target(TargetKind::Nothing);
+        } else if let Some((c, at)) = take_caption_target(&mut body) {
+            caption = Some(c);
+            if at != t {
+                // Labels before and after the caption name the same float.
+                let l = std::mem::take(&mut self.targets[at].labels);
+                for n in &l {
+                    self.label_of.insert(n.clone(), t);
+                }
+                self.targets[t].labels.extend(l);
+                // `\captionof{table}` in a figure.
+                if let TargetKind::Float(k) = self.targets[at].kind {
+                    kind = k;
                 }
             }
         }
@@ -346,16 +435,10 @@ impl Parser<'_> {
             f.block(Blk::Theorem { env: name.to_owned(), title, body, target: t });
             return;
         }
-        if let Some(kind) = names::get("float", base) {
+        if let Some(kind) = float_kind(base) {
             if base.starts_with("wrap") {
                 self.read("omom");
             }
-            let kind = match kind {
-                "figure" => FloatKind::Figure,
-                "table" => FloatKind::Table,
-                "algorithm" => FloatKind::Algorithm,
-                _ => FloatKind::Listing,
-            };
             self.float(kind, name, f);
             return;
         }
@@ -408,8 +491,7 @@ impl Parser<'_> {
                 f.add(v);
             }
             "itemize" | "enumerate" | "description" | "compactitem" | "compactenum" | "compactdesc" | "inparaenum"
-            | "asparaenum" | "asparaitem" | "list" | "trivlist" | "labeling" | "enumerate@" | "enumroman" | "tablenotes"
-            | "easylist" => {
+            | "asparaenum" | "asparaitem" | "list" | "trivlist" | "labeling" | "enumroman" | "tablenotes" | "easylist" => {
                 self.x.open_group();
                 self.list(name, f);
                 self.x.close_group();
@@ -425,7 +507,7 @@ impl Parser<'_> {
                 let w = self.read("oooA");
                 let t = self.new_target(TargetKind::Part);
                 let was = self.cur.replace(t);
-                self.captions.push(t);
+                self.captions.push((t, false));
                 let mut body = self.content();
                 self.captions.pop();
                 self.cur = was;
@@ -435,18 +517,22 @@ impl Parser<'_> {
             "minipage" => {
                 let w = self.read("oooA");
                 let body = self.content();
-                f.block(Blk::Mini { body, width: length_of(&w) });
+                f.block(Blk::Mini { body: self.lone_captions(body), width: length_of(&w) });
             }
             "tabular" | "tabularx" | "tabulary" | "longtable" | "supertabular" | "xltabular" | "array" | "NiceTabular"
             | "tabu" | "longtabu" => {
                 self.x.open_group();
                 let (cur, t) = (
                     self.cur,
-                    if base == "longtable" { Some(self.new_target(TargetKind::Float(FloatKind::Table))) } else { None },
+                    if matches!(base, "longtable" | "xltabular" | "longtabu") {
+                        Some(self.new_target(TargetKind::Float(FloatKind::Table)))
+                    } else {
+                        None
+                    },
                 );
                 if let Some(t) = t {
                     self.cur = Some(t);
-                    self.captions.push(t);
+                    self.captions.push((t, false));
                 }
                 let mut table = self.table(name);
                 self.x.close_group();
@@ -483,6 +569,7 @@ impl Parser<'_> {
             }
             "center" | "flushleft" | "flushright" | "centering" => {
                 let v = self.content();
+                let v = self.lone_captions(v);
                 if base == "flushleft" || self.in_float {
                     f.par();
                     f.blocks.extend(v);
@@ -494,8 +581,9 @@ impl Parser<'_> {
                 let v = self.content();
                 f.block(Blk::Quote(v));
             }
+            _ if self.x.verbatim.contains(name) => self.verbatim_env(name, f),
             "verbatim" | "Verbatim" | "alltt" | "lstlisting" | "minted" | "BVerbatim" | "verbatimtab" | "semiverbatim"
-            | "code" | "python" => self.verbatim_env(name, f),
+            | "code" | "python" | "Code" | "CodeInput" | "CodeOutput" | "Sinput" | "Soutput" => self.verbatim_env(name, f),
             "comment" | "ccsxml" | "CCSXML" | "filecontents" => {
                 self.env_source(name);
             }
@@ -627,6 +715,13 @@ impl Parser<'_> {
             self.x.r.push(Token::other('['));
         }
         // The theorem's own environment, under the name it restates.
+        if !self.x.theorems.contains_key(&env) && names::get("theorem", &env.to_ascii_lowercase()).is_none() {
+            self.x.report.add("environment", format!("The theorem `{env}` is not known; its content was kept"), pos);
+            let v = self.content();
+            f.par();
+            f.blocks.extend(v);
+            return;
+        }
         self.environment(&env, pos, f);
         let Some(Blk::Theorem { env, body, target, .. }) = f.blocks.last() else { return };
         let label = match self.targets[*target].labels.first() {
@@ -646,7 +741,8 @@ impl Parser<'_> {
                 _ => b.insert(0, Blk::Par(name)),
             }
         }
-        self.again.insert(again, (b, self.x.r.read - from));
+        // A copy of what was read takes far more memory than its tokens.
+        self.again.insert(again, (b, 40 * (self.x.r.read - from)));
     }
 
     pub(super) fn verbatim_env(&mut self, name: &str, f: &mut Flow) {
@@ -654,17 +750,24 @@ impl Parser<'_> {
         let mut lang = String::new();
         let mut caption = None;
         let mut label = None;
+        let mut title = None;
         let mut take = |p: &mut Self, o: &[Token]| {
             for (k, v) in key_values(o) {
                 match k.as_str() {
                     "language" => lang = plain(&v).trim_start_matches(|c: char| !c.is_alphanumeric()).to_owned(),
-                    "caption" => caption = Some(p.inlines_from(&v)),
+                    "caption" => {
+                        // `{[short]long}`
+                        let short = v.first().is_some_and(|t| t.is_ch('['));
+                        let from = v.iter().position(|t| t.is_ch(']')).filter(|_| short).map_or(0, |i| i + 1);
+                        caption = Some(p.inlines_from(&v[from..]));
+                    }
+                    "title" => title = Some(p.inlines_from(&v)),
                     "label" => label = Some(plain(&v)),
                     _ => {}
                 }
             }
         };
-        if matches!(name, "lstlisting" | "minted" | "Verbatim") {
+        if matches!(name, "lstlisting" | "minted" | "Verbatim") || self.x.verbatim.contains(name) {
             if let Some(o) = self.x.opt() {
                 take(self, &o);
                 self.escapes(&o);
@@ -685,6 +788,9 @@ impl Parser<'_> {
         let t = self.new_target(TargetKind::Float(FloatKind::Listing));
         let text = if name == "lstlisting" { self.unescape(text, t) } else { text };
         let b = Blk::Verbatim { lang, text };
+        if let Some(v) = title {
+            f.block(Blk::Aligned("center", vec![Blk::Par(v)]));
+        }
         if caption.is_some() || label.is_some() || !self.targets[t].labels.is_empty() {
             if let Some(l) = label {
                 self.label_for(&l, t, Pos::NONE);
@@ -710,12 +816,10 @@ impl Parser<'_> {
                     let kind = self.x.name_arg();
                     let fields = source(&self.x.arg());
                     let e = crate::bib::read(&format!("@{kind}{{{key},{fields}}}"), &mut std::collections::HashMap::new());
+                    self.x.count(40);
                     self.bib_own.extend(e);
                 }
                 _ => {}
-            }
-            if self.bib_own.len() > 20_000 || self.x.over.is_some() {
-                break;
             }
         }
         self.cite_all = true;
@@ -731,8 +835,11 @@ impl Parser<'_> {
                 break;
             }
         }
-        self.flow(End::Item);
+        let lead = self.flow(End::Item);
+        f.par();
+        f.blocks.extend(lead);
         loop {
+            self.x.count(40);
             match self.x.next() {
                 Some(t) if t.is_cs("bibitem") => {}
                 Some(t) if t.is_cs("harvarditem") => {
@@ -783,9 +890,6 @@ impl Parser<'_> {
             let year = self.inlines_from(&year);
             let body = flatten(self.flow(End::Item));
             out.push(Reference { key: key.split_whitespace().collect::<Vec<_>>().join(" "), author, year, body });
-            if out.len() > 20_000 {
-                break;
-            }
         }
         if !out.is_empty() {
             self.saw_bibliography = true;
@@ -831,6 +935,12 @@ impl Parser<'_> {
             self.x.r.push_file(u16::MAX, format!("{inside} ").into());
             let v = flatten(self.flow(End::Stop));
             self.cur = cur;
+            if v.iter()
+                .any(|i| matches!(i, Inl::Ref { .. } | Inl::Cite { .. } | Inl::Note(_) | Inl::Image(_) | Inl::Unconverted(_)))
+            {
+                let what = "References, notes and pictures inside listings were left out";
+                self.x.report.add("dropped", what.into(), Pos::NONE);
+            }
             out.push_str(&plain_text(&v));
             rest = after;
         }
