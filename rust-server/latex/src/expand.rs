@@ -7,7 +7,8 @@ use std::time::Instant;
 
 use crate::names;
 use crate::project::Project;
-use crate::token::{plain, source, split, unbraced, Cat, Pos, Reader, Tok, Token};
+use crate::text::number_text;
+use crate::token::{plain, source, split, unbraced, Cat, Pos, Reader, Tok, Token, MAX_NAME};
 use crate::{Limits, Report};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -166,6 +167,12 @@ impl<'a> Expander<'a> {
         };
         self.stop(why);
         false
+    }
+
+    /// For what is copied without being read again: counts as `n` more tokens.
+    pub fn count(&mut self, n: u64) {
+        self.r.read += n;
+        self.check();
     }
 
     fn stop(&mut self, why: &'static str) {
@@ -580,6 +587,11 @@ impl<'a> Expander<'a> {
     }
 
     pub fn number(&mut self) -> i64 {
+        self.known_number().unwrap_or(0)
+    }
+
+    /// The next number; None when it is a register, whose value isn't known.
+    fn known_number(&mut self) -> Option<i64> {
         let mut s = String::new();
         let mut base = 10;
         self.skip_spaces();
@@ -589,11 +601,12 @@ impl<'a> Expander<'a> {
                 Tok::Ch('"', _) if s.is_empty() && base == 10 => base = 16,
                 Tok::Ch('\'', _) if s.is_empty() && base == 10 => base = 8,
                 Tok::Ch('`', _) if s.is_empty() && base == 10 => {
-                    return match self.raw().map(|t| t.tok) {
-                        Some(Tok::Ch(c, _)) => i64::from(u32::from(c)),
-                        Some(Tok::Cs(n)) => n.chars().next().map_or(0, |c| i64::from(u32::from(c))),
-                        _ => 0,
-                    }
+                    let c = match self.raw()?.tok {
+                        Tok::Ch(c, _) => c,
+                        Tok::Cs(n) => n.chars().next()?,
+                        _ => return None,
+                    };
+                    return Some(i64::from(u32::from(c)));
                 }
                 Tok::Ch(c, _) if base == 16 && c.is_ascii_hexdigit() => s.push(c),
                 Tok::Ch(c, Cat::Other) if c.is_ascii_digit() || (c == '-' && s.is_empty()) => s.push(c),
@@ -602,7 +615,7 @@ impl<'a> Expander<'a> {
                     if matches!(&**n, "value" | "c") {
                         self.arg();
                     }
-                    return 0;
+                    return None;
                 }
                 Tok::Cs(ref n) if &**n == "relax" => break,
                 _ => {
@@ -611,7 +624,7 @@ impl<'a> Expander<'a> {
                 }
             }
         }
-        i64::from_str_radix(&s, base).unwrap_or(0)
+        Some(i64::from_str_radix(&s, base).unwrap_or(0))
     }
 
     fn meaning_of(&self, t: &Token) -> Option<Meaning> {
@@ -701,7 +714,7 @@ impl<'a> Expander<'a> {
                 }
                 _ => {}
             }
-            if s.len() > 200 {
+            if s.len() > MAX_NAME {
                 break;
             }
         }
@@ -1052,6 +1065,11 @@ impl<'a> Expander<'a> {
                 }
             }
             "endcsname" if !self.in_csname => {}
+            "number" | "romannumeral" => {
+                let Some(n) = self.known_number() else { return false };
+                let text = if name == "number" { n.to_string() } else { number_text("i", usize::try_from(n).unwrap_or(0)) };
+                self.r.push_all(&text.chars().map(Token::other).collect::<Vec<_>>());
+            }
             "detokenize" => {
                 let text = source(&self.arg());
                 self.r.push_all(&text.chars().map(Token::other).collect::<Vec<_>>());
@@ -1297,5 +1315,7 @@ mod tests {
         assert!(expanded("\\def\\a{\\ifnum\\a}\\a", &[]).is_err());
         // Bodies and arguments that multiply.
         assert!(expanded(&format!("\\def\\a#1{{{}}}\\a{{{}}}", "#1".repeat(20_000), "x".repeat(20_000)), &[]).is_err());
+        let names = format!("\\def\\a#1{{\\detokenize{{{}}}}}\\a{{\\{}}}", "#1".repeat(20_000), "x".repeat(1 << 20));
+        assert!(expanded(&names, &[]).is_err());
     }
 }

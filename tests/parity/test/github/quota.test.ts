@@ -6,11 +6,10 @@ import { createProject, createUser, openDb, projectDir, type Db } from '../../sr
 import { startGithubMock, type GithubMock } from '../../src/github-mock.js';
 import { request } from '../../src/http.js';
 import { startServer, stopAll, type TestServer } from '../../src/server.js';
-import { TARGET } from '../../src/target.js';
 import { FakeGithub } from './fake-github.js';
 
 // D-442 / D-443.5: GitHub import and pull check the account quota and the project count before writing.
-describe.skipIf(TARGET !== 'rust')('GitHub import and pull quota (D-442)', () => {
+describe('GitHub import and pull quota (D-442)', () => {
   let mock: GithubMock;
   let fake: FakeGithub;
   let server: TestServer;

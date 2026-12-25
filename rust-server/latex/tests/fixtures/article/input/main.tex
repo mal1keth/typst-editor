@@ -1,0 +1,43 @@
+\documentclass[11pt,a4paper]{article}
+\usepackage[utf8]{inputenc}
+\usepackage{hyperref,xspace,enumitem}
+% The macros a paper brings along.
+\newcommand{\eg}{e.g.,\xspace}
+\newcommand{\term}[2][black]{\emph{#2}}
+\def\tool#1{\textsc{#1}}
+\title{Tides in a Small Harbour\thanks{Written for this test.}}
+\author{Ada Example\thanks{Corresponding author.} \and Bo Sample}
+\date{May 2024}
+\begin{document}
+\maketitle
+\begin{abstract}
+We watch the water rise and fall for 30~days. It does so twice a day.
+\end{abstract}
+\tableofcontents
+
+\section{Introduction}\label{sec:intro}
+The harbour is ``small'', and its keeper calls it `tiny'---but the tide doesn't
+mind. Levels of 1--3\,m are common, \eg in spring. We use \term{gauges} and
+\term[red]{poles}; see Section~\ref{sec:method} and Sec.~\ref{sec:sub}, or
+\ref{sec:intro} again on page~\pageref{sec:intro}.
+
+M\"uller, Erd\H{o}s, \O rsted and Fran\c{c}ois agree.\footnote{In a letter, with
+100\% certainty \& \$5.} A \textbf{bold \emph{and} loud} claim, some \texttt{code\_name},
+a \tool{Tool}, and half\textit{way} emphasis. Visit \url{https://example.org/a_b?c=d}
+or \href{https://example.org}{the site}.
+
+\subsection*{A heading without a number}
+2024. This line starts with a number and a dot.
+
+- This one starts with a dash.
+
+\section{Method}\label{sec:method}
+\subsection{Steps}\label{sec:sub}
+First read the gauge, then write it down.
+
+\iffalse This is never shown. \fi
+\appendix
+\section{Raw data}\label{app:raw}
+See Appendix~\ref{app:raw}. \# @here [not a link] <neither> a // b * c \_d\_ \textbackslash.
+\end{document}
+Nothing after the end counts.

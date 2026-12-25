@@ -13,7 +13,6 @@ import {
 } from "../../src/db.js";
 import { request } from "../../src/http.js";
 import { startServer, stopAll, type TestServer } from "../../src/server.js";
-import { TARGET } from "../../src/target.js";
 
 const FILE_CAP = 5 * 1024 * 1024;
 const NOT_STRING = { error: "Content must be a string" };
@@ -47,7 +46,7 @@ async function actors(): Promise<[string, string][]> {
   ];
 }
 
-// Followups bug 8: Node throws a TypeError (500); Rust answers 400 and writes nothing (D-432).
+// D-432: 400, and nothing is written.
 describe("file writes with a non-string content", () => {
   it("PUT: anything but a string", async () => {
     let i = 0;
@@ -56,13 +55,9 @@ describe("file writes with a non-string content", () => {
         const path = `bad-${i++}.typ`;
         const res = await request(server, "PUT", `/api/projects/${project}/files/${path}`, { cookie, json: body });
         const label = JSON.stringify(body);
-        if (TARGET === "node") {
-          expect(res.status, label).toBe(500);
-        } else {
-          expect(res.status, label).toBe(400);
-          expect(res.json(), label).toEqual(NOT_STRING);
-          expect(onDisk(project, path), label).toBe(false);
-        }
+        expect(res.status, label).toBe(400);
+        expect(res.json(), label).toEqual(NOT_STRING);
+        expect(onDisk(project, path), label).toBe(false);
       }
     }
   });
@@ -78,13 +73,9 @@ describe("file writes with a non-string content", () => {
       for (const body of bodies) {
         const res = await request(server, "POST", `/api/projects/${project}/files`, { cookie, json: body });
         const label = JSON.stringify(body);
-        if (TARGET === "node") {
-          expect(res.status, label).toBe(500);
-        } else {
-          expect(res.status, label).toBe(400);
-          expect(res.json(), label).toEqual(NOT_STRING);
-          expect(onDisk(project, body.path as string), label).toBe(false);
-        }
+        expect(res.status, label).toBe(400);
+        expect(res.json(), label).toEqual(NOT_STRING);
+        expect(onDisk(project, body.path as string), label).toBe(false);
       }
     }
   });
@@ -107,7 +98,7 @@ describe("file writes with a non-string content", () => {
   });
 });
 
-// Followups 2b: Node applies the guest caps when the requester is a guest; Rust when the project's owner is, as the WebSocket save does on both (D-434).
+// D-434: the guest caps apply when the project's owner is a guest, as on a WebSocket save.
 describe("guest caps follow the project's owner", () => {
   it("a guest collaborator writing to a real user's project", async () => {
     const owner = createUser(db, "Owner", { authProvider: "local" });
@@ -118,13 +109,8 @@ describe("guest caps follow the project's owner", () => {
       cookie: await authCookie(guest),
       json: { content: "x".repeat(FILE_CAP + 1) },
     });
-    if (TARGET === "node") {
-      expect(res.status).toBe(413);
-      expect(res.json()).toEqual(FILE_LIMIT);
-    } else {
-      expect(res.status).toBe(200);
-      expect(onDisk(P, "big.txt")).toBe(true);
-    }
+    expect(res.status).toBe(200);
+    expect(onDisk(P, "big.txt")).toBe(true);
   });
 
   it("a real collaborator writing to a guest's project", async () => {
@@ -139,16 +125,11 @@ describe("guest caps follow the project's owner", () => {
       cookie,
       json: { path: "big2.txt", content },
     });
-    if (TARGET === "node") {
-      expect(put.status).toBe(200);
-      expect(post.status).toBe(201);
-    } else {
-      expect(put.status).toBe(413);
-      expect(put.json()).toEqual(FILE_LIMIT);
-      expect(post.status).toBe(413);
-      expect(post.json()).toEqual(FILE_LIMIT);
-      expect(onDisk(GP, "big.txt")).toBe(false);
-      expect(onDisk(GP, "big2.txt")).toBe(false);
-    }
+    expect(put.status).toBe(413);
+    expect(put.json()).toEqual(FILE_LIMIT);
+    expect(post.status).toBe(413);
+    expect(post.json()).toEqual(FILE_LIMIT);
+    expect(onDisk(GP, "big.txt")).toBe(false);
+    expect(onDisk(GP, "big2.txt")).toBe(false);
   });
 });

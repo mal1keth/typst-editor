@@ -1,6 +1,5 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { request } from "../../src/http.js";
-import { TARGET } from "../../src/target.js";
 import { startServer, stopAll, type TestServer } from "../../src/server.js";
 
 const ALLOWED = "http://localhost:5173";
@@ -94,26 +93,19 @@ describe("CORS headers", () => {
   });
 });
 
-// Followups bug 7: Node compares CORS_ORIGIN as written, so a trailing slash never matches a browser's Origin;
-// Rust normalises it at start (D-431). Node's expectations are kept as they are.
+// D-431: a browser's Origin has no trailing slash, so CORS_ORIGIN is normalised at start.
 describe("CORS_ORIGIN with a trailing slash", () => {
-  it("matches the Origin without the slash on Rust only", async () => {
+  it("matches the Origin without the slash", async () => {
     const res = await request(c, "GET", "/api/health", { headers: { origin: OTHER_APP } });
     expect(res.status).toBe(200);
-    if (TARGET === "node") expect(res.headers["access-control-allow-origin"]).toBeUndefined();
-    else expect(res.headers["access-control-allow-origin"]).toBe(OTHER_APP);
+    expect(res.headers["access-control-allow-origin"]).toBe(OTHER_APP);
   });
 
-  it("is the trusted origin of the same-origin check on Rust only", async () => {
+  it("is the trusted origin of the same-origin check", async () => {
     const res = await request(c, "POST", "/api/auth/logout", {
       json: {},
       headers: { origin: OTHER_APP, "x-real-ip": "198.18.250.1" },
     });
-    if (TARGET === "node") {
-      expect(res.status).toBe(403);
-      expect(res.json()).toEqual({ error: "Cross-site request refused" });
-    } else {
-      expect(res.status).toBe(200);
-    }
+    expect(res.status).toBe(200);
   });
 });

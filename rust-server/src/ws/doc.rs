@@ -195,9 +195,9 @@ struct Conn {
     wire: Wire,
     /// D-211: a v3 resume request, used by the socket's first sync only.
     resume: Option<super::wire::Resume>,
-    /// D-501: its last relayed awareness message, for sockets that attach later.
+    /// D-502: its last relayed awareness message, for sockets that attach later.
     cursor: Option<Arc<str>>,
-    /// D-501: the same tab has connected again; this lost connection shows no cursor any more.
+    /// D-502: the same tab has connected again; this lost connection shows no cursor any more.
     superseded: bool,
     /// D-217: the key its frames queue under in the fair mailbox (its shed key; "" when fair_mailbox is 0).
     fair_key: Arc<str>,
@@ -691,7 +691,7 @@ impl Actor {
         }
     }
 
-    /// D-501: a new socket is sent the others' cursors. It, and one that was alone until now, learn
+    /// D-502: a new socket is sent the others' cursors. It, and one that was alone until now, learn
     /// that someone else is here. An older socket of the same tab (a lost connection the server has
     /// not noticed yet) loses its cursor.
     fn introduce(&mut self, i: usize) {
@@ -718,7 +718,7 @@ impl Actor {
         (0..self.conns.len()).filter(|&i| !self.conns[i].superseded).collect()
     }
 
-    /// D-501: the others stop drawing socket `i`'s cursor, if it had one.
+    /// D-502: the others stop drawing socket `i`'s cursor, if it had one.
     fn drop_cursor(&mut self, i: usize) {
         if self.conns[i].cursor.take().is_some() {
             let left = proto::peers_msg(true, Some(self.conns[i].id)).into();
@@ -728,7 +728,7 @@ impl Actor {
         }
     }
 
-    /// D-501: `send`, to a v3 socket only: a v2 client knows no cursors.
+    /// D-502: `send`, to a v3 socket only: a v2 client knows no cursors.
     fn tell(&self, i: usize, msg: &Arc<str>) {
         if self.conns[i].wire == Wire::V3 {
             self.send(i, msg);

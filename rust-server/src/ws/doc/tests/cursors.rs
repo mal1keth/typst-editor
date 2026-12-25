@@ -1,4 +1,4 @@
-//! D-501: who a cursor belongs to, and who is sent it.
+//! D-502: who a cursor belongs to, and who is sent it.
 
 use super::*;
 use crate::ws::wire::Wire;

@@ -1,19 +1,13 @@
 // Reconnecting a collaborative editor must never double the document's text (plan §1 K1, end
 // to end). The real web client (apps/web/src/lib/collaboration/yjs-setup.ts, through
 // src/web-client.ts) runs against the parity server.
-// Ports apps/server/test/ws-reconnect.test.ts:460-833 and :998-1813 (same describe/it names), and
-// Phase C's five random-typing seeds (perf/phase-c ws-reconnect.test.ts:2422-2573, D-060).
-// Translation notes:
 // - A crash is web-client.ts's restart(): SIGKILL, then a new server on the same port and data dir.
-// - Node changes its timers in-process (_setYjsTimersForTests); here they are env at server start
-//   (YJS_SAVE_DEBOUNCE_MS, YJS_GC_MS, YJS_SYNC_BUFFER_BYTES), so each test starts its own server.
-//   Where Node changed a timer mid-test, the test says what replaces it.
-// - "The server dropped the document" (_openDocKeysForTests) is waited for as the GC delay plus a
+// - The server's timers are env at its start (YJS_SAVE_DEBOUNCE_MS, YJS_GC_MS, YJS_SYNC_BUFFER_BYTES),
+//   so each test starts its own server.
+// - "The server dropped the document" is waited for as the GC delay plus a
 //   margin, with no socket open; the next sync's lineage then shows it.
-// - The client's console.warn runs in this process, so its assertions are kept as Node has them.
-// - D-213: the web client speaks protocol v3 (binary sync, relay and update frames, D-211), so
-//   these rows run against Rust only; web-client.ts flattens binary frames into the JSON shapes
-//   the rows read. Rows on raw sockets (src/ws.ts) keep protocol v2.
+// - The web client speaks protocol v3 (binary sync, relay and update frames, D-211);
+//   web-client.ts flattens binary frames into the JSON shapes the rows read. Rows on raw sockets (src/ws.ts) keep protocol v2.
 import { readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
@@ -30,7 +24,6 @@ import {
   type Db,
 } from "../../src/db.js";
 import { startServer, stopAll, type TestServer } from "../../src/server.js";
-import { TARGET } from "../../src/target.js";
 import {
   buildFrame,
   closeClients,
@@ -227,8 +220,7 @@ function heldReset(): void {
 
 // ── Tests ─────────────────────────────────────────────────────────────
 
-// D-213: the web client speaks v3; the frozen Node server speaks only v2.
-describe.skipIf(TARGET !== "rust")("reconnect (the web client, protocol v3)", () => {
+describe("reconnect (the web client, protocol v3)", () => {
 
   describe("the server lost its copy of the document while the tab was away", () => {
     it("restart after the tab's edits were saved: no doubling", async () => {
@@ -371,7 +363,7 @@ describe.skipIf(TARGET !== "rust")("reconnect (the web client, protocol v3)", ()
       const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
       try {
         const before = a.ws;
-        // Node types while the server is down, then starts it; restart() does both at once, so
+        // The tab must type while the server is down: restart() stops and starts it at once, so
         // the test types as soon as the tab sees the drop, before the new server is up.
         const restarted = crash(r, FAST);
         await until(() => a.ws === null, "disconnected");
@@ -467,9 +459,9 @@ describe.skipIf(TARGET !== "rust")("reconnect (the web client, protocol v3)", ()
     }
 
     /**
-     * The server forgets the document, the file changes on disk, and the tab comes back. Node
-     * lowers the GC delay to 100 ms here; these tests start with a 100 ms GC delay and keep the
-     * document in memory with a bare socket (`holder`) until this point.
+     * The server forgets the document, the file changes on disk, and the tab comes back. These
+     * tests start with a 100 ms GC delay and keep the document in memory with a bare socket
+     * (`holder`) until this point.
      */
     async function changedElsewhereWhileAway(
       r: Running,
@@ -488,8 +480,8 @@ describe.skipIf(TARGET !== "rust")("reconnect (the web client, protocol v3)", ()
 
     it("the GC's final save wrote them, then the file changed elsewhere: the tab takes the server's text", async () => {
       // The document is dropped 100 ms after the socket closes, before its save timer: the GC's
-      // final save writes the edit, with no socket open. Node's timer is 1 s, then FAST for B;
-      // here it is 400 ms throughout, so B's save lands before A's reconnect (1.6 s at the earliest).
+      // final save writes the edit, with no socket open. The save timer is
+      // 400 ms, so B's save lands before A's reconnect (1.6 s at the earliest).
       const r = await startWith({ saveMs: 400, gcMs: 100 });
       const projectId = project(r);
       const a = openClient(r, projectId);
@@ -595,7 +587,6 @@ describe.skipIf(TARGET !== "rust")("reconnect (the web client, protocol v3)", ()
         // The owner's HTTP save writes the editor's text; the Yjs save never runs.
         writeFileSync(filePath(r, projectId), "Hello world A");
         const before = a.collab.ws;
-        // Node restarts with { saveMs: FAST, gcMs: SLOW }, then lowers the GC delay to 100 ms.
         await crash(r, { saveMs: FAST.saveMs, gcMs: 100 });
         await until(() => resynced(a.collab, before), "reconnect", RECONNECT_WAIT_MS);
         const back = a.collab.ws!;
@@ -892,7 +883,7 @@ describe.skipIf(TARGET !== "rust")("reconnect (the web client, protocol v3)", ()
       await until(() => savedAck(b.collab), "B's edit saved");
 
       await until(() => resynced(a.collab, before), "A reconnects", RECONNECT_WAIT_MS);
-      // (Node also checks _openDocKeysForTests; the same lineage shows the same document.)
+      // The same lineage shows the same document.
       expect(lineageOf(a.collab.ws)).toBe(lineageOf(before));
       expect(a.collab.ytext.toString()).toBe("B Hello world");
       expect(a.replaced).toEqual(["B Hello world"]);
@@ -959,7 +950,6 @@ describe.skipIf(TARGET !== "rust")("reconnect (the web client, protocol v3)", ()
 
       expect(close).toEqual({ code: 1008, reason: OUT_OF_DATE_REASON });
       expect(messages).toHaveLength(0);
-      // (Node also checks that no document was opened: _openDocKeysForTests, not observable here.)
     });
 
     it("the web client's socket is accepted", async () => {
@@ -1047,8 +1037,7 @@ describe.skipIf(TARGET !== "rust")("reconnect (the web client, protocol v3)", ()
     }
 
     it("collaborationSaves is false before the first sync, true after it and across drops, false after destroy", async () => {
-      // Node's closeFromServer(1013) closes the socket in-process. Here the server closes it with
-      // 1013 by its own rule (plan §1 S2, C9): the tab's socket stops reading, and awareness frames
+      // The server closes the socket with 1013 by its own rule (plan §1 S2, C9): the tab's socket stops reading, and awareness frames
       // from another socket fill the 64 KiB send allowance (YJS_SYNC_BUFFER_BYTES).
       // The 120 awareness frames are charged their measured time (about 10 ms each in a debug build under heavy
       // machine load, 1 ms otherwise), which can exhaust the sender's 2 s session bucket; this row pins no
@@ -1083,7 +1072,7 @@ describe.skipIf(TARGET !== "rust")("reconnect (the web client, protocol v3)", ()
           for (let i = 0; i < 120; i++) sender.send({ type: "awareness", data: big });
           // The tab reads again only once the server has handled every frame (they are handled
           // in order, and an empty update is acknowledged at once): the kernels hold the first few
-          // MB on Linux, which a server slower than Node (a debug build) has not filled by a timer.
+          // MB on Linux, which a slow server (a debug build) has not filled by a timer.
           sender.send({ type: "update", data: [0, 0], seq: 1 });
           expect((await sender.next("saved", { ms: 20_000 })).seq).toBe(1);
           before.resume();
@@ -1103,8 +1092,7 @@ describe.skipIf(TARGET !== "rust")("reconnect (the web client, protocol v3)", ()
       [1008, MALFORMED_UPDATE_REASON],
       [1009, GUEST_DOCUMENT_TOO_LARGE],
     ])("collaborationSaves is false after a %i close, and a whenSaved waiting is told false", async (code, reason) => {
-      // Node's closeFromServer(code) closes the socket in-process. Here the server closes it by
-      // its own rules: 1008 for an update it cannot read, put on the tab's socket by the test
+      // The server closes the socket by its own rules: 1008 for an update it cannot read, put on the tab's socket by the test
       // (plan §1 C5); 1009 for a guest project over its 20 MiB cap at the save (plan §1 L3).
       const r = await startWith(code === 1009 ? { saveMs: FAST.saveMs, gcMs: SLOW.gcMs } : SLOW);
       let projectId: string;
@@ -1239,8 +1227,7 @@ describe.skipIf(TARGET !== "rust")("reconnect (the web client, protocol v3)", ()
     });
 
     it("the same after an earlier save: the restore is judged against the text that save wrote", async () => {
-      // Node saves after 200 ms, then sets the save delay to a minute so the next edit is not
-      // saved. Here the delay is 1.5 s throughout: the first save is awaited, and the crash comes
+      // The save delay is 1.5 s: the first save is awaited, and the crash comes
       // about 150 ms after the next edit, well before its save.
       const r = await startWith({ saveMs: 1500, gcMs: SLOW.gcMs });
       const projectId = project(r);
@@ -1463,7 +1450,7 @@ describe.skipIf(TARGET !== "rust")("reconnect (the web client, protocol v3)", ()
     });
   });
 
-  // ── Phase C: random typing (perf/phase-c ws-reconnect.test.ts:2422-2573, D-060) ──
+  // ── Random typing (D-060) ──
 
   /** A small seeded generator (mulberry32). */
   function rng(seed: number): () => number {

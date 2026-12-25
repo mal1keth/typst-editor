@@ -37,7 +37,7 @@ const RESTORE_SUMMARY: &str = "Offline edits restored over newer text";
 /// well under a microsecond, so 100k of them would otherwise cost nothing.
 const MIN_GATE_CHARGE: Duration = Duration::from_micros(20);
 
-/// D-501: the longest relayed awareness message kept for sockets that open the file later. The web
+/// D-502: the longest relayed awareness message kept for sockets that open the file later. The web
 /// client draws none above a third of it (in UTF-16 units, at most 3 bytes each), so every cursor
 /// drawn is one the server takes back.
 const MAX_KEPT_CURSOR: usize = 3 * 1024;

@@ -4,7 +4,6 @@ import * as Y from "yjs";
 import { authCookie } from "../../src/auth.js";
 import { createProject, createUser, openDb, type Db } from "../../src/db.js";
 import { startServer, stopAll, type TestServer } from "../../src/server.js";
-import { TARGET } from "../../src/target.js";
 import { closeClients, loadWebClient, openClient, restart, shim, type, type Client } from "../../src/web-client.js";
 import { connect, docText, serverText, settle, syncDoc, textHash, until, updateFrame } from "../../src/ws.js";
 
@@ -72,8 +71,7 @@ describe("ws.ts", () => {
   });
 });
 
-// D-213: the web client speaks v3; the frozen Node server speaks only v2.
-describe.skipIf(TARGET !== "rust")("web-client.ts", () => {
+describe("web-client.ts", () => {
   it("opens a client that types and the server sees the text", async () => {
     const owner = createUser(db, "Web owner");
     const ownerCookie = await authCookie(owner);

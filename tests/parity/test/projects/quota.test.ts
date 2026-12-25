@@ -1,4 +1,4 @@
-// Rust only (D-440): the per-account disk quota and the free-disk guard on HTTP writes. Node has neither.
+// D-440: the per-account disk quota and the free-disk guard on HTTP writes.
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -15,7 +15,6 @@ import {
 } from "../../src/db.js";
 import { request } from "../../src/http.js";
 import { startServer, stopAll, type TestServer } from "../../src/server.js";
-import { TARGET } from "../../src/target.js";
 
 const MIB = 1024 * 1024;
 const QUOTA = {
@@ -31,7 +30,7 @@ const PROJECT_LIMIT = {
   code: "project_limit",
 };
 
-describe.skipIf(TARGET !== "rust")("account quota and free-disk guard", () => {
+describe("account quota and free-disk guard", () => {
   let T: string;
   let a: TestServer;
   let b: TestServer;
@@ -330,20 +329,4 @@ describe.skipIf(TARGET !== "rust")("account quota and free-disk guard", () => {
     createProject(c, dbC, g);
     expect((await createIn(c, gCookie, { name: "Guest third" })).status).toBe(201);
   });
-});
-
-describe.skipIf(TARGET === "rust")("path length (D-444.5)", () => {
-  it("Node accepts a path of 33 segments; only Rust limits it", async () => {
-    const s = await startServer();
-    const d = openDb(s);
-    try {
-      const u = createUser(d, "U");
-      const cookie = await authCookie(u);
-      const P = createProject(s, d, u, { "main.typ": "= P" });
-      const path = `${Array.from({ length: 32 }, () => "d").join("/")}/f.txt`;
-      expect((await request(s, "PUT", `/api/projects/${P}/files/${path}`, { cookie, json: { content: "x" } })).status).toBe(200);
-    } finally {
-      d.close();
-    }
-  }, 60_000);
 });

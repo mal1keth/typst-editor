@@ -1,7 +1,6 @@
-// Protocol v3 of /ws/yjs (binary frames) against the Rust server, which speaks v2 and v3 (D-211).
+// Protocol v3 of /ws/yjs (binary frames) against the server, which speaks v2 and v3 (D-211).
 // Written from "Wire format v3" in docs/reconnect-duplication-2026-12-04.md (PR #14) and the
 // Stage C plan §1 (Q2, Q5-Q10, Q12, Q14), with an in-file codec: it uses no server code.
-// The codec self-check runs on both targets; every server row is Rust-only (Node speaks v2 only).
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import * as Y from "yjs";
 import { authCookie } from "../../src/auth.js";
@@ -25,7 +24,6 @@ import {
   type V3Options,
 } from "../../src/ws3.js";
 import { startServer, stopAll, type TestServer } from "../../src/server.js";
-import { TARGET } from "../../src/target.js";
 import { connect, serverText, textHash, type WsConn } from "../../src/ws.js";
 
 const FILE = "main.typ";
@@ -127,7 +125,7 @@ function v2(projectId: string, name: string): V2Conn {
 const project = (files: Record<string, string> = { [FILE]: INITIAL }) =>
   createProject(server, db, ownerId, files);
 
-describe.skipIf(TARGET !== "rust")("protocol v3 on the Rust server", () => {
+describe("protocol v3", () => {
   beforeAll(async () => {
     server = await startServer({ env: ENV });
     db = openDb(server);

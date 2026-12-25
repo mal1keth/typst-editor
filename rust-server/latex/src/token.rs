@@ -21,6 +21,8 @@ pub enum Cat {
     Tie,
 }
 
+pub const MAX_NAME: usize = 100;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Tok {
     /// A control sequence, without the backslash. A blank line is `par`.
@@ -185,7 +187,10 @@ pub struct Reader {
 }
 
 impl Reader {
+    /// The name of a command or an environment. It is cut at a length no real one has: a list of
+    /// tokens is bounded by its count, so each must stay small as text too.
     pub fn name(&mut self, s: &str) -> Rc<str> {
+        let s = s.char_indices().nth(MAX_NAME).map_or(s, |(end, _)| &s[..end]);
         if let Some(n) = self.names.get(s) {
             return n.clone();
         }
@@ -282,13 +287,28 @@ impl Reader {
         }
     }
 
-    /// The raw text of the file being read up to `end`, which is consumed too. None when the next
-    /// token doesn't come straight from a file, or `end` isn't in it.
-    pub fn raw_until(&mut self, end: &str) -> Option<String> {
+    /// The file being read, when the next token comes straight from it.
+    fn file(&mut self) -> Option<&mut Src> {
         while matches!(self.stack.last(), Some(Src::Toks(v)) if v.is_empty()) {
             self.stack.pop();
         }
-        let Some(Src::File { text, at, line_start, .. }) = self.stack.last_mut() else { return None };
+        // One character that was looked at and put back is read again.
+        if let [.., Src::File { id, at, .. }, Src::Toks(v)] = &mut self.stack[..] {
+            if let [Token { tok: Tok::Ch(c, _), pos, .. }] = v[..] {
+                if pos.file == *id && pos.at as usize + c.len_utf8() == *at {
+                    *at = pos.at as usize;
+                    self.stack.pop();
+                    self.waiting -= 1;
+                }
+            }
+        }
+        self.stack.last_mut()
+    }
+
+    /// The raw text of the file being read up to `end`, which is consumed too. None when the next
+    /// token doesn't come straight from a file, or `end` isn't in it.
+    pub fn raw_until(&mut self, end: &str) -> Option<String> {
+        let Some(Src::File { text, at, line_start, .. }) = self.file() else { return None };
         let n = text[*at..].find(end)?;
         let body = text[*at..*at + n].to_owned();
         *at += n + end.len();
@@ -298,10 +318,7 @@ impl Reader {
 
     /// A group's raw text, when it comes straight from a file.
     pub fn raw_braced(&mut self) -> Option<String> {
-        while matches!(self.stack.last(), Some(Src::Toks(v)) if v.is_empty()) {
-            self.stack.pop();
-        }
-        let Some(Src::File { text, at, line_start, .. }) = self.stack.last_mut() else { return None };
+        let Some(Src::File { text, at, line_start, .. }) = self.file() else { return None };
         let rest = &text[*at..];
         let body = rest.trim_start_matches([' ', '\n']).strip_prefix('{')?;
         let mut depth = 0;
@@ -326,10 +343,7 @@ impl Reader {
 
     /// One raw character (the delimiter of `\verb`).
     pub fn raw_char(&mut self) -> Option<char> {
-        while matches!(self.stack.last(), Some(Src::Toks(v)) if v.is_empty()) {
-            self.stack.pop();
-        }
-        let Some(Src::File { text, at, .. }) = self.stack.last_mut() else { return None };
+        let Some(Src::File { text, at, .. }) = self.file() else { return None };
         let c = text[*at..].chars().next()?;
         *at += c.len_utf8();
         Some(c)

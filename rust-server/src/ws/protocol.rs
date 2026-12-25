@@ -615,7 +615,7 @@ pub fn presence_msg(users: &[PresenceUser]) -> String {
 /// The longest name a relayed awareness message carries, in characters.
 const MAX_CURSOR_NAME: usize = 64;
 
-/// D-501: the relay of a client's awareness message, as `JSON.stringify` prints it. `from` (the
+/// D-502: the relay of a client's awareness message, as `JSON.stringify` prints it. `from` (the
 /// sender's socket), `userId` and `name` are the server's, whatever the client wrote there.
 pub fn awareness_msg(mut msg: serde_json::Map<String, serde_json::Value>, from: u64, user: Option<&WsUser>) -> String {
     let name: String = user.map_or("Guest", |u| &u.display_name).chars().take(MAX_CURSOR_NAME).collect();
@@ -627,7 +627,7 @@ pub fn awareness_msg(mut msg: serde_json::Map<String, serde_json::Value>, from: 
     out
 }
 
-/// D-501: `{type: "peers", others, left?}`: whether another socket has the file open, and the one
+/// D-502: `{type: "peers", others, left?}`: whether another socket has the file open, and the one
 /// (`from`) whose cursor is gone.
 pub fn peers_msg(others: bool, left: Option<u64>) -> String {
     let left = left.map_or(String::new(), |id| format!(r#","left":{id}"#));
@@ -744,7 +744,7 @@ mod tests {
         let ClientFrame::Awareness(msg) = parse_client_frame(text, usize::MAX) else { panic!("not awareness") };
         assert_eq!(awareness_msg(msg, 7, None), want);
 
-        // D-501: what the client claims to be is replaced, and a long name is cut.
+        // D-502: what the client claims to be is replaced, and a long name is cut.
         let claims = r#"{"type":"awareness","from":1,"userId":"boss","name":"Boss"}"#;
         let ClientFrame::Awareness(msg) = parse_client_frame(claims, usize::MAX) else { panic!("not awareness") };
         let user = WsUser { user_id: "u1".into(), display_name: "é".repeat(100), avatar_url: None };

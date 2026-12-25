@@ -6,7 +6,6 @@ import { createProject, createUser, openDb, projectDir, type Db } from '../../sr
 import { startGithubMock, type GithubMock } from '../../src/github-mock.js';
 import { request } from '../../src/http.js';
 import { startServer, stopAll, type TestServer } from '../../src/server.js';
-import { TARGET } from '../../src/target.js';
 import { FakeGithub, gitBlobSha, type FakeRequest } from './fake-github.js';
 
 const TOKEN = 'gho_owner';
@@ -136,9 +135,9 @@ describe('POST /api/github/projects/:id/github/auto-pull', () => {
     expect(diskText(projectDir(server, P))['main.typ']).toBe('local\n');
   });
 
-  it('a never-synced project gets a full import', async () => {
+  it('a never-synced project is not imported over (D-411.4)', async () => {
     fake.addRepo('octo/fresh');
-    const c1 = fake.commit('octo/fresh', 'main', { 'main.typ': '= Fresh\n', 'notes.md': 'n\n' });
+    fake.commit('octo/fresh', 'main', { 'main.typ': '= Fresh\n', 'notes.md': 'n\n' });
     const P = createProject(server, db, ownerId, { 'main.typ': 'old\n', 'stale.typ': 's\n' }, {
       name: 'Fresh',
       githubRepoFullName: 'octo/fresh',
@@ -147,38 +146,16 @@ describe('POST /api/github/projects/:id/github/auto-pull', () => {
     const start = fake.log.length;
     const res = await auto(P, ownerCookie);
     expect(res.status).toBe(200);
-    if (TARGET === 'rust') {
-      // D-411.4: a never-synced project is not imported over; the user pulls from the panel.
-      expect(res.json()).toEqual({ pulled: false, reason: 'never-synced' });
-      expect(fake.log.slice(start)).toEqual([]);
-      expect(diskText(projectDir(server, P))).toEqual({ 'main.typ': 'old\n', 'stale.typ': 's\n' });
-      expect(lastSync(P)).toBeNull();
-      await sleep(500);
-      const n = db.prepare('SELECT COUNT(*) AS n FROM edit_history WHERE project_id = ?').get(P) as {
-        n: number;
-      };
-      expect(n.n).toBe(0);
-      return;
-    }
-    checkAuth(fake.log.slice(start));
-    expect(res.json()).toEqual({ pulled: true, commitSha: c1, fileCount: 2 });
-    expect(diskText(projectDir(server, P))).toEqual({ 'main.typ': '= Fresh\n', 'notes.md': 'n\n' });
-    expect(lastSync(P)).toBe(c1);
-
-    await waitForHistory(P, 1);
-    const hist = await request(server, 'GET', `/api/projects/${P}/history`, { cookie: ownerCookie });
-    expect(hist.status).toBe(200);
-    const items = hist.json<HistoryItem[]>();
-    expect(items).toHaveLength(1);
-    expect(items[0]).toMatchObject({
-      source: 'github_pull',
-      summary: 'Auto-pulled 2 changed files from GitHub',
-      userId: ownerId,
-    });
-    expect([...items[0].changedFiles].sort(byPath)).toEqual([
-      { path: 'main.typ', diffType: 'create' },
-      { path: 'notes.md', diffType: 'create' },
-    ]);
+    // The user pulls from the panel.
+    expect(res.json()).toEqual({ pulled: false, reason: 'never-synced' });
+    expect(fake.log.slice(start)).toEqual([]);
+    expect(diskText(projectDir(server, P))).toEqual({ 'main.typ': 'old\n', 'stale.typ': 's\n' });
+    expect(lastSync(P)).toBeNull();
+    await sleep(500);
+    const n = db.prepare('SELECT COUNT(*) AS n FROM edit_history WHERE project_id = ?').get(P) as {
+      n: number;
+    };
+    expect(n.n).toBe(0);
   });
 
   it('pulls only remote changes and keeps local edits to other files', async () => {
@@ -219,8 +196,8 @@ describe('POST /api/github/projects/:id/github/auto-pull', () => {
       'keep.typ': 'keep\n',
       'main.typ': '= Remote v2\n',
       'notes.md': 'n1 local edit\n',
-      // D-411.1: files that exist only here are kept on Rust; Node's orphan sweep removes them.
-      ...(TARGET === 'rust' ? { 'scratch.typ': 'local only\n' } : {}),
+      // D-411.1: files that exist only here are kept.
+      'scratch.typ': 'local only\n',
     });
 
     for (const sha of [c2, c1]) {

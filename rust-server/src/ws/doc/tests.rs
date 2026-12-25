@@ -165,7 +165,7 @@ impl Sock {
             }
         }
     }
-    /// The next message within `ms`, other than who is here (`peers`, D-501; pinned in cursors.rs).
+    /// The next message within `ms`, other than who is here (`peers`, D-502; pinned in cursors.rs).
     async fn quiet(&mut self, ms: u64) -> Option<Out> {
         let next = async {
             loop {
