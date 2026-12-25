@@ -573,8 +573,8 @@ Not done yet. On the VPS, with the release build and nothing else running:
    ```
    Results go to `$FIX/calib-results.json`. `run.ts` was written on macOS: it starts each run with `/usr/bin/time -l`.
    On Linux install GNU time, change `-l` to `-v` (`run.ts:49`) and read `Maximum resident set size (kbytes): N`
-   instead of `N maximum resident set size` (`run.ts:68`), times 1,024: GNU time counts in
-   kilobytes, macOS in bytes.
+   instead of `N maximum resident set size` (`run.ts:68`), times 1,024: GNU
+   time counts in kilobytes, macOS in bytes.
 2. Compare the slowdown against this machine. If any k is more than 4× this file's value, the 4×
    assumption is wrong: recompute L = 125 ms / k for `max_covered` and `max_integration_steps`.
 3. Check the count caps' time (150k structs, 250k ranges) against the apply deadline (2 s, D-068).
