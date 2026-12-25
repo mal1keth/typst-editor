@@ -384,7 +384,8 @@ fn plan(c: &Connection, edit: &RecordEdit, hashes: &[[Option<Hash>; 2]], group: 
     };
     let mut previous = None;
     if let (Some(g), [file]) = (&group_id, &edit.files[..]) {
-        let last: Option<(String, String, Option<i64>, Option<i64>, Option<Hash>)> = c
+        type Last = (String, String, Option<i64>, Option<i64>, Option<Hash>);
+        let last: Option<Last> = c
             .prepare_cached(
                 "SELECT h.id, f.id, f.before_id, f.after_id, t.hash FROM edit_history h \
                  JOIN edit_history_files f ON f.history_id = h.id LEFT JOIN history_texts t ON t.id = f.after_id \
@@ -585,10 +586,11 @@ pub async fn group_files(db: &Db, project_id: String, group_id: String, path: Op
 }
 
 type Texts = [Option<Vec<u8>>; 2];
+type StoredFile = (GroupFile, Option<Texts>, Vec<String>);
 
 /// Per file the compressed texts of its last entry, if it has any, and the stored diffs of the entries before,
 /// oldest first: the newest `MAX_DIFF_BYTES` of them, so an old group of a thousand saves is not read whole.
-fn read_group(c: &Connection, project: &str, group: &str, path: Option<&str>) -> rusqlite::Result<Vec<(GroupFile, Option<Texts>, Vec<String>)>> {
+fn read_group(c: &Connection, project: &str, group: &str, path: Option<&str>) -> rusqlite::Result<Vec<StoredFile>> {
     type Row = (String, String, String, [Option<i64>; 2], bool);
     let rows: Vec<Row> = c
         .prepare_cached(
