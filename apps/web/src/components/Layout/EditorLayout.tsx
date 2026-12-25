@@ -795,16 +795,22 @@ export function EditorLayout({
 
   const [filePaneTab, setFilePaneTab] = useState<"files" | "outline">("files");
   const liveSource = useCallback(() => ({ text: contentRef.current, cursor: editorHandleRef.current?.cursor() ?? 0 }), []);
+  const closeNarrowPane = () => {
+    if (!narrow) return;
+    refocusToggleRef.current = true;
+    setSidebarCollapsed(true);
+  };
+  useEffect(() => {
+    if (narrow && showHistory) setSidebarCollapsed(true);
+  }, [narrow, showHistory]);
   const goToSource = (path: string, offset: number, compiledText: string) => {
-    if (narrow) {
-      setSidebarCollapsed(true);
-      setMobileView("code");
-    }
+    closeNarrowPane();
+    if (narrow) setMobileView("code");
     sourceJump.jumpToSource({ path, offset, compiledText, focus: !narrow });
     sourceJump.onCursorActivity?.(offset, () => compiledText, path);
   };
   const selectFile = (path: string) => {
-    if (narrow) setSidebarCollapsed(true);
+    closeNarrowPane();
     if (showHistory) setHistorySelectedFile(path);
     else handleOpenFile(path);
   };
