@@ -8,7 +8,7 @@ vi.mock("@myriaddreamin/typst.ts", async (original) => ({
     return {
       init: async () => {},
       reset: async () => {},
-      withIncrementalServer: (use: (server: object) => Promise<void>) => use({ setAttachDebugInfo() {}, reset() {} }),
+      withIncrementalServer: (run: (server: object) => Promise<void>) => run({ setAttachDebugInfo() {}, reset() {} }),
       addSource: (path: string, text: string) => void (files[path] = text),
       compile: async () => ({ result: new TextEncoder().encode(JSON.stringify(files)) }),
     };
