@@ -11,13 +11,14 @@ The choices of the redesign that came first, as far as they still explain the co
   unchanged and signing in only moves the projects. Copies owned by a system account, with links kept in the browser,
   would vanish when storage is cleared.
 - **No registry packages in templates,** so they compile offline and never break when a package changes. The app loads
-  one fixed font set, and thumbnails use the same files, so they match the preview.
+  one fixed font set; thumbnails use the same Noto Sans files plus the compiler's built-in fonts, so they match the
+  preview.
 - **No lawyer or accountant has checked the templates** (the owner's decision), so they say so and are never called
   "reviewed". Their sample data is plainly fictional.
 - **Colour:** every colour is a token in `tokens.css`; light and dark share all sizes, radii and fonts. The accent is
   never a button fill: the one filled button per view is ink. No violet anywhere.
 - **Type:** the serif is for headings, the wordmark and the document title, never for controls, the file tree or
-  figures. 12 px is the smallest size and only for meta text.
+  figures. 12 px is the smallest size and only for meta text (the history panel still uses 10 and 11 px).
 - **Motion:** transform and opacity only, and nothing moves under `prefers-reduced-motion`. No gradients, glow or blur.
 - **The PDF page stays white** in both modes.
 
@@ -132,6 +133,9 @@ through the changes (`ChangeSet.mapPos`, default assoc).
 Applies to: U-01, U-03
 
 ## D-005: Format bar UI
+Why it lives in `EditorPanel`, not `Toolbar`: the panel owns the editor view, and `EditorLayout` renders again on
+every compile.
+
 Decision:
 
 **Files:**
@@ -235,6 +239,9 @@ Decision (class-level edits only; other sessions' branches touch these files):
 Applies to: U-07, U-05 (defines --shadow-page)
 
 ## D-007: Palette mechanism
+Why its own attribute: folded into `data-theme` ("slate-dark") it would break every `[data-theme="dark"]` rule and
+the "system" setting.
+
 Decision:
 
 **Attributes on `<html>`:**
@@ -430,6 +437,8 @@ The wasm-bindgen "deprecated parameters" console line is harmless.
 Applies to: T-01, T-11…T-18
 
 ## D-015: Rules for the eight new templates
+Why the Personal templates don't use `lib.typ`: it is built for the LaTeX look.
+
 Decision: each is `templates/<slug>/` with exactly `template.json` and `main.typ`. No lib.typ, no other files.
 
 **template.json:**
@@ -588,7 +597,7 @@ Supersedes: D-008's values. Selectors and structure stand.
 Decision: `apps/web/src/styles/tokens.css` is the source of every Paper and Slate value, and D-009's test holds the
 contrast. The reasons behind Slate's values:
 - It is not Paper with the hue turned: cool neutrals, a teal accent (the hue of Typst's `#239dad`), a selection
-  tinted with the accent, and white text on primary buttons.
+  tinted with the accent, and, in light mode, white text on primary buttons.
 - The accent stays out of the code in both palettes, so it always means focus, link or drag. That is why functions are
   teal in Paper, whose accent is blue, and blue in Slate, whose accent is teal.
 - Keywords are rose red, not violet: violet is ruled out across the app, and Typst's own keyword colour is red. The rose
@@ -1517,10 +1526,11 @@ Applies to: S-01, S-02, S-03
 - The label scan is a regular expression: it offers labels inside strings and maths, and treats `https://` as a comment.
 - A second refusal within 3 s isn't announced to screen readers.
 - A word that contains ZWNJ or ZWJ is only partly formatted.
-- Content inside block functions (`#align[…]`) is opaque, everything after a content block with a syntax error is
-  refused, and container brackets count as text, so some refusals are false.
+- Everything after a content block with a syntax error is refused, and container brackets count as text, so some
+  refusals are false.
 - Names decide what is a block (D-057): a shadowed name (`#let figure = …`), a user function that returns a block, or a
   show rule that turns an inline element into a block is judged wrongly. A skipped test pins the user-function case.
-- A numbered list on an explicitly numbered item renumbers it. Lines with `/ Term:` are refused.
+- A numbered list on an explicitly numbered item renumbers it. On a
+  `/ Term:` line, headings and a selection that includes the `/` are refused.
 - Raw and maths accept selections with quotes that then render differently; the render oracle can't see it.
 - An empty wrapper just before a footnote shows a space until text is typed.

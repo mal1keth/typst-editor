@@ -515,7 +515,7 @@ Applies to: W-6
    - **Marker:** a short rule just under the baseline, starting at the known point. We know where a baseline
      starts, not a glyph box or a font size, so it is no caret, box or ring, and its size never follows the text.
      The page is white in dark mode too, so the marker pins the light accent. It is one DOM node that is
-     re-appended after a canvas attach (which wipes the page div), so it can't be a React child of the page.
+     re-appended after a page release (which wipes the page div), so it can't be a React child of the page.
      It runs on two timers, never on `transitionend`: a second jump to the same point restarts them without
      replaying the entrance, and a different point removes the old marker first. Pixel floors keep it visible
      when zoomed out.
