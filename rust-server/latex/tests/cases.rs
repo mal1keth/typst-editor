@@ -149,8 +149,8 @@ $ b $ <eq-2>"#,
             r#"$mat(delim: "‖", a #h(0.5em) ; b)$ $mat(delim: #none, A, ""; a, b)$"#,
         ),
         (
-            r#"$\frac{\text{$x: y$}}{2}$ $√$ $\frac{⟦a}{b}$ $\operatorname{\$}$"#,
-            r#"$frac(x : y, 2)$ $\√$ $frac(\⟦ a, b)$ $op(\$)$"#,
+            r#"$\frac{\text{$x: y$}}{2}$ $√$ $\frac{⟦a}{b}$ $\operatorname{\$}$ $\operatorname{{}}$"#,
+            r#"$frac(x : y, 2)$ $\√$ $frac(\⟦ a, b)$ $op(\$)$ $op("")$"#,
         ),
     ]);
 }
@@ -325,14 +325,19 @@ line #link(<l>)[1]"#,
 #link(<c>)[2]"#,
         ),
         (
-            r#"\usepackage{algorithm2e}\begin{algorithm}\KwIn{q} \While{c}{x\tcp*{why} y\;}\end{algorithm}"#,
-            r#"#align(center, steps[
-  + *Input:* q
-  + *while* c *do*
-    + x ▷ why
-    + y
-  + *end*
-])"#,
+            r#"\usepackage{algorithm2e}\begin{algorithm}\KwIn{q} \While{c}{x\tcp*{why} y\;} \label{a}\end{algorithm}"#,
+            r#"#figure(
+  kind: "algorithm",
+  supplement: [Algorithm],
+  placement: auto,
+  steps[
+    + *Input:* q
+    + *while* c *do*
+      + x ▷ why
+      + y
+    + *end*
+  ],
+) <a>"#,
         ),
         (
             r#"\begin{lstlisting}
