@@ -13,6 +13,8 @@ export function useDisclosure() {
 
   useEffect(() => {
     if (!open) return;
+    // The menu can be in another window's document.
+    const document = rootRef.current!.ownerDocument;
     const onPointerDown = (event: PointerEvent) => {
       if (!rootRef.current?.contains(event.target as Node)) setOpen(false);
     };

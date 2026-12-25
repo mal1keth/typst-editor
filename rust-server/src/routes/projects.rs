@@ -338,7 +338,21 @@ async fn delete_project(
 ) -> Result<Json<Value>, AppError> {
     authorize(&state, &headers, &id, Permission::Owner).await?;
     let _guard = state.project_locks.lock(&id).await;
-    state.db.execute("DELETE FROM projects WHERE id = ?1", [id.clone()]).await?;
+    let i = id.clone();
+    state
+        .db
+        .call(move |c| {
+            let tx = c.transaction()?;
+            // D-500: seeding must not bring a deleted template back.
+            tx.execute(
+                "INSERT OR IGNORE INTO deleted_templates (slug) \
+                 SELECT template_slug FROM projects WHERE id = ?1 AND template_slug IS NOT NULL",
+                [&i],
+            )?;
+            tx.execute("DELETE FROM projects WHERE id = ?1", [&i])?;
+            Ok(tx.commit()?)
+        })
+        .await?;
     let (st, i) = (state.storage.clone(), id.clone());
     blocking(move || {
         st.delete_project_dir(&i)?;
@@ -687,6 +701,41 @@ Start writing here.
         let status = res.status().as_u16();
         let bytes = res.into_body().collect().await.unwrap().to_bytes();
         (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+    }
+
+    #[tokio::test]
+    async fn a_deleted_template_is_not_seeded_again_but_a_hidden_one_keeps_its_row() {
+        let (data, tpl) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        for slug in ["gone", "hidden", "kept"] {
+            let dir = tpl.path().join(slug);
+            std::fs::create_dir(&dir).unwrap();
+            std::fs::write(dir.join("main.typ"), "x").unwrap();
+            let manifest = r#"{"name":"N","category":"legal","description":"d","order":1,"updated":"2026-01"}"#;
+            std::fs::write(dir.join("template.json"), manifest).unwrap();
+        }
+        let st = test_state(data.path());
+        let seed = || crate::templates::seed::seed_from_dir(&st, tpl.path());
+        // (slug, id, owner) of every template project, hidden ones too.
+        let rows = || {
+            st.db.call(|c| {
+                let mut q = c.prepare("SELECT template_slug, id, owner_id FROM projects ORDER BY template_slug")?;
+                let rows = q.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+                Ok(rows.collect::<rusqlite::Result<Vec<(String, String, String)>>>()?)
+            })
+        };
+        assert_eq!(seed().await.unwrap().created, ["gone", "hidden", "kept"]);
+        let before = rows().await.unwrap();
+        let (_, gone, owner) = &before[0];
+        let hide = json!({ "isTemplate": false }).to_string();
+        assert_eq!(send(&st, "PATCH", &format!("/api/projects/{}", before[1].1), owner, hide).await.0, 200);
+        assert_eq!(send(&st, "DELETE", &format!("/api/projects/{gone}"), owner, String::new()).await.0, 200);
+
+        assert!(seed().await.unwrap().created.is_empty());
+        assert_eq!(rows().await.unwrap(), before[1..]);
+
+        // Removing the row brings it back (D-500).
+        sql(&st, "DELETE FROM deleted_templates").await;
+        assert_eq!(seed().await.unwrap().created, ["gone"]);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

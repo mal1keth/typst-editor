@@ -57,7 +57,9 @@ opt-level = 2
 debug = true
 
 [workspace]
-members = [".", "vendor/tungstenite"]
+members = [".", "latex", "vendor/tungstenite"]
+# What cargo builds and tests without `--workspace`; the vendored crate keeps its own tests.
+default-members = [".", "latex"]
 
 [patch.crates-io]
 yrs = { path = "vendor/yrs" }

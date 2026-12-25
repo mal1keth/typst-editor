@@ -43,6 +43,8 @@ interface PreviewPanelProps {
   reveal?: { page: number; x: number; y: number; seq: number } | null;
   /** Hit-test the text item under a page point; undefined turns hover highlighting off. */
   textAt?: (page: number, x: number, y: number, artifactId: number) => Promise<TextBox | null>;
+  /** Move the preview to a window of its own; no button without it. */
+  onPopOut?: () => void;
 }
 
 const PAGE_GAP = 16;
@@ -95,6 +97,9 @@ function freeCanvas(canvas: HTMLCanvasElement): void {
   canvas.height = 0;
 }
 
+/** The window an element is in: the preview can be in one of its own, whose frames keep coming when the main one is covered. */
+const windowOf = (el: Element | null): Window & typeof globalThis => el?.ownerDocument.defaultView ?? window;
+
 /** Calls `onScroll` (which must be stable, or it is attached again) on every scroll of the element. */
 function useScrollListener(ref: RefObject<HTMLElement | null>, onScroll: () => void): void {
   useEffect(() => {
@@ -120,6 +125,7 @@ export const PreviewPanel = memo(function PreviewPanel({
   onPageClick,
   reveal,
   textAt,
+  onPopOut,
 }: PreviewPanelProps) {
   const sectionRef = useRef<HTMLElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
@@ -189,7 +195,8 @@ export const PreviewPanel = memo(function PreviewPanel({
   useEffect(() => {
     const el = scrollRef.current;
     if (!el) return;
-    const observer = new ResizeObserver((entries) => {
+    // One of the main window's would wait for that window to be drawn.
+    const observer = new (windowOf(el).ResizeObserver)((entries) => {
       for (const entry of entries) {
         setContainerWidth(Math.max(0, entry.contentRect.width - PADDING * 2));
       }
@@ -263,15 +270,16 @@ export const PreviewPanel = memo(function PreviewPanel({
   useEffect(() => {
     const root = scrollRef.current;
     if (!root) return;
+    const win = windowOf(root);
     let frame = 0;
     const bump = () => {
       if (frame) return;
-      frame = requestAnimationFrame(() => {
+      frame = win.requestAnimationFrame(() => {
         frame = 0;
         setVisibleVersion((v) => v + 1);
       });
     };
-    const observer = new IntersectionObserver(
+    const observer = new win.IntersectionObserver(
       (entries) => {
         for (const entry of entries) {
           const idx = Number((entry.target as HTMLElement).dataset.index);
@@ -288,7 +296,7 @@ export const PreviewPanel = memo(function PreviewPanel({
     return () => {
       observer.disconnect();
       observerRef.current = null;
-      cancelAnimationFrame(frame);
+      win.cancelAnimationFrame(frame);
     };
   }, []);
 
@@ -325,7 +333,7 @@ export const PreviewPanel = memo(function PreviewPanel({
 
     // Scales: device px per pt at the zoom drawn for, and at zoom 1. Zooming in
     // waits for the settle; zooming out never draws new pages sharper than needed.
-    const dpr = devicePixelRatio > 0 ? devicePixelRatio : 1;
+    const dpr = windowOf(scrollRef.current).devicePixelRatio || 1;
     const isSettled = settledRef.current && settled.zoom === zoomRef.current;
     const drawZoom = Math.min(zoomRef.current, settled.zoom);
     // The device cap applies at or below 100%; the overlay above 100% is deliberately uncapped, as it is viewport-sized.
@@ -626,7 +634,7 @@ export const PreviewPanel = memo(function PreviewPanel({
     // Yield to main thread between pages so typing/scrolling stays responsive
     const nextFrame = async (idx: number) => {
       const raf = perf?.begin("tp:render-raf");
-      await new Promise<void>((r) => requestAnimationFrame(() => r()));
+      await new Promise<void>((r) => windowOf(scrollRef.current).requestAnimationFrame(() => r()));
       raf?.end({ page: idx, artifactId });
     };
     const idle = async () => {
@@ -803,6 +811,7 @@ export const PreviewPanel = memo(function PreviewPanel({
   useEffect(() => {
     const section = sectionRef.current;
     if (!section) return;
+    const win = windowOf(section);
     let gestureStartZoom: number | null = null;
 
     const schedule = (next: number, clientX: number, clientY: number) => {
@@ -815,7 +824,7 @@ export const PreviewPanel = memo(function PreviewPanel({
         y: Number.isFinite(clientY) ? clientY - rect.top - el.clientTop : el.clientHeight / 2,
       };
       if (zoomFrameRef.current) return;
-      zoomFrameRef.current = requestAnimationFrame(() => {
+      zoomFrameRef.current = win.requestAnimationFrame(() => {
         zoomFrameRef.current = 0;
         const pending = pendingZoomRef.current;
         pendingZoomRef.current = null;
@@ -862,7 +871,7 @@ export const PreviewPanel = memo(function PreviewPanel({
       section.removeEventListener("gesturestart", onGestureStart);
       section.removeEventListener("gesturechange", onGestureChange);
       section.removeEventListener("gestureend", onGestureEnd);
-      cancelAnimationFrame(zoomFrameRef.current);
+      win.cancelAnimationFrame(zoomFrameRef.current);
       zoomFrameRef.current = 0;
       pendingZoomRef.current = null;
     };
@@ -904,7 +913,7 @@ export const PreviewPanel = memo(function PreviewPanel({
     <section ref={sectionRef} aria-label="Preview" className="relative h-full w-full" onKeyDown={handleKeyDown} onPointerMove={showOverlays} onPointerDown={showOverlays}>
       {/* Fixed overlays — positioned relative to the panel, not the scroll content */}
       {error && (
-        <div className="absolute right-3 top-3 z-10 rounded-control border border-danger/50 bg-raised px-2 text-[13px] leading-6 font-medium text-danger" title={error}>
+        <div className="absolute right-5 top-3 z-10 rounded-control border border-danger/50 bg-raised px-2 text-[13px] leading-6 font-medium text-danger" title={error}>
           Error
         </div>
       )}
@@ -912,13 +921,18 @@ export const PreviewPanel = memo(function PreviewPanel({
       {/* Zoom stays visible while focused, so keyboard users never tab into hidden controls,
           and while its menu is open: Safari doesn't focus a button that is clicked. */}
       <div
-        className={`absolute bottom-3 right-3 z-10 flex items-center gap-0.5 rounded-control border border-raised-edge bg-raised p-0.5 text-[13px] text-ink shadow-raised transition-opacity duration-200 ease-ui hover:pointer-events-auto hover:opacity-100 focus-within:pointer-events-auto focus-within:opacity-100 has-aria-expanded:pointer-events-auto has-aria-expanded:opacity-100 ${
+        className={`absolute bottom-3 right-5 z-10 flex items-center gap-0.5 rounded-control border border-raised-edge bg-raised p-0.5 text-[13px] text-ink shadow-raised transition-opacity duration-200 ease-ui hover:pointer-events-auto hover:opacity-100 focus-within:pointer-events-auto focus-within:opacity-100 has-aria-expanded:pointer-events-auto has-aria-expanded:opacity-100 ${
           overlaysVisible ? "opacity-80" : "pointer-events-none opacity-0"
         }`}
       >
         <button aria-label="Present" title="Present full screen" disabled={!doc} onClick={() => setPresenting(true)} className={zoomButton}>
           <svg aria-hidden="true" viewBox="0 0 16 16" className="size-3.5" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"><path d="M1.75 2.75h12.5v8.5H1.75zM5.5 13.75h5M6.75 5v4L10 7z" /></svg>
         </button>
+        {onPopOut && (
+          <button aria-label="Open in its own window" title="Open in its own window" onClick={onPopOut} className={zoomButton}>
+            <svg aria-hidden="true" viewBox="0 0 16 16" className="size-3.5" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"><path d="M9.5 2.5h4v4M13.5 2.5 8 8M7 3.5H2.5v10h10V9" /></svg>
+          </button>
+        )}
         <button aria-label="Zoom out" onClick={() => zoomCentred(stepZoomPreset(zoomRef.current, "out"))} className={zoomButton}>
           <svg aria-hidden="true" viewBox="0 0 16 16" className="size-3.5" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round"><path d="M3.5 8h9" /></svg>
         </button>
@@ -953,7 +967,7 @@ export const PreviewPanel = memo(function PreviewPanel({
           const down = downRef.current;
           if (!down || e.button !== 0 || e.ctrlKey || e.metaKey || e.altKey || e.shiftKey) return;
           if (Math.hypot(e.clientX - down.x, e.clientY - down.y) > 4) return;
-          const sel = window.getSelection();
+          const sel = windowOf(scrollRef.current).getSelection();
           if (sel && !sel.isCollapsed) return;
           const pt = pagePointAt(e.clientX, e.clientY);
           if (pt) onPageClick(pt, down.pointerType, drawnRef.current.get(pt.page)?.artifactId ?? -1);

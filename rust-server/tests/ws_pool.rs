@@ -229,9 +229,11 @@ fn assert_applied(r: &ApplyOutcome, pending: bool) {
     assert!(matches!(r, ApplyOutcome::Applied { pending: p, .. } if *p == pending), "{r:?}");
 }
 
-/// A pool whose apply deadline no 150k-item frame meets: the attack is always killed.
+/// A pool whose apply deadline no 150k-item frame meets: the attack is always killed. In debug builds [ApplyDelay::attacks]
+/// makes sure of that and honest frames keep the usual deadline, because on a busy machine they can miss 2 ms too.
 fn killing(small_slots: usize) -> PoolConfig {
-    PoolConfig { small_slots, apply_deadline: Duration::from_millis(2), ..config() }
+    let apply_deadline = if cfg!(debug_assertions) { DEADLINE } else { Duration::from_millis(2) };
+    PoolConfig { small_slots, apply_deadline, ..config() }
 }
 
 /// Sends the mergePairs attack to `id` (base "Hello world") and expects a kill.
@@ -348,11 +350,23 @@ async fn attacks_are_killed_at_the_deadline() {
     }
 }
 
+/// The deadline covers the apply itself, not only the [ApplyDelay] the tests below use.
+#[tokio::test]
+async fn the_apply_itself_is_under_the_deadline() {
+    let _serial = SERIAL.lock().await;
+    let pool = ApplyPool::new(PoolConfig { apply_deadline: Duration::from_millis(2), ..config() });
+    load(&pool, 1, &server_doc("Hello world")).await;
+    kill_with(&pool, 1).await;
+    finish(&pool).await;
+}
+
 /// tap:244: jobs of a document stay in order across a kill; the ones behind it are Missing,
 /// charged to the attacker, and apply once the mirror is reloaded.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn jobs_stay_in_order_across_a_kill() {
     let _serial = SERIAL.lock().await;
+    #[cfg(debug_assertions)]
+    let _delay = ApplyDelay::attacks();
     let pool = ApplyPool::new(killing(1));
     let main = server_doc("Hello world");
     load(&pool, 1, &main).await;
@@ -404,7 +418,9 @@ async fn a_job_that_does_not_start_in_time_is_busy() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_killer_is_quarantined() {
     let _serial = SERIAL.lock().await;
-    let quarantine = Duration::from_millis(400);
+    #[cfg(debug_assertions)]
+    let _delay = ApplyDelay::attacks();
+    let quarantine = Duration::from_secs(2);
     let pool = ApplyPool::new(PoolConfig { quarantine_for: quarantine, ..killing(1) });
     let (a, b) = (server_doc("Hello world"), server_doc("Hello world"));
     load(&pool, 1, &a).await;
@@ -433,6 +449,8 @@ async fn a_killer_is_quarantined() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn large_documents_get_their_own_process() {
     let _serial = SERIAL.lock().await;
+    #[cfg(debug_assertions)]
+    let _delay = ApplyDelay::attacks();
     let pool = ApplyPool::new(PoolConfig { large_structs: 50, ..killing(1) });
     let large = server_doc("Hello world");
     let grows = server_doc("Hello world");
@@ -576,6 +594,20 @@ async fn a_worker_exits_at_eof() {
 struct ApplyDelay;
 
 #[cfg(debug_assertions)]
+impl ApplyDelay {
+    /// `value`: milliseconds, then the size in bytes from which an update is delayed.
+    fn set(value: &str) -> ApplyDelay {
+        std::env::set_var(typst_editor_server::ws::worker::TEST_APPLY_DELAY_ENV, value);
+        ApplyDelay
+    }
+
+    /// Delays only [merge_pairs]' 150k items: past the apply deadline, but not past the job's, which would kill them too.
+    fn attacks() -> ApplyDelay {
+        ApplyDelay::set("1000:100000")
+    }
+}
+
+#[cfg(debug_assertions)]
 impl Drop for ApplyDelay {
     fn drop(&mut self) {
         std::env::remove_var(typst_editor_server::ws::worker::TEST_APPLY_DELAY_ENV);
@@ -585,8 +617,7 @@ impl Drop for ApplyDelay {
 /// With one small slot, user:a's four jobs at t0 and user:b's one 20 ms later: the order they finish in.
 #[cfg(debug_assertions)]
 async fn slot_finish_order(fair: bool) -> Vec<&'static str> {
-    std::env::set_var(typst_editor_server::ws::worker::TEST_APPLY_DELAY_ENV, "150:0");
-    let _delay = ApplyDelay;
+    let _delay = ApplyDelay::set("150:0");
     let pool = ApplyPool::with_fairness(
         PoolConfig { small_slots: 1, apply_deadline: Duration::from_secs(5), ..config() },
         fair,
