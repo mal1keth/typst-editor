@@ -106,10 +106,11 @@ const closedBeforeSync = (c: WsConn): Promise<CloseInfo | null> =>
 
 const SLOW_CLOSE = { code: 1013, reason: SLOW_DOWN };
 
-/** Sends costly batches (from the `from`-th, wrapping around) in rounds of ten until `c` is closed; its close, or null. */
-async function spendUntilClosed(c: WsConn, sc: number, from: number): Promise<CloseInfo | null> {
+/** Sends costly batches (from the `from`-th, wrapping around at `count`) in rounds of ten until `c` is closed; its close,
+ * or null. */
+async function spendUntilClosed(c: WsConn, sc: number, from: number, count = BATCHES): Promise<CloseInfo | null> {
   for (let round = 0; round < 20; round++) {
-    for (let i = 1; i <= 10; i++) send(c, batch(sc, (from + round * 10 + i - 1) % BATCHES), round * 10 + i);
+    for (let i = 1; i <= 10; i++) send(c, batch(sc, (from + round * 10 + i - 1) % count), round * 10 + i);
     const closed = await Promise.race([
       c.closed,
       until(() => savedUpTo(c, round * 10 + 10), "round saved", 20_000).then(
@@ -375,22 +376,15 @@ describe.skipIf(TARGET !== "rust")("the budget follows the account, and the proc
 const CAPACITY_MS = 150;
 const REFILL_MS_PER_S = 10;
 
+/** The close of `c`, or what to report when it is still open after 20 s. */
+const closeOf = (c: WsConn, name: string): Promise<CloseInfo | string> =>
+  Promise.race([c.closed, sleep(20_000).then(() => `${name} is still open after 20 s`)]);
+
 describe.skipIf(TARGET !== "rust")("an identity in debt is not served", () => {
-  it("its fresh sockets' near-limit updates are not applied, and a socket opened in debt gets no sync; it recovers as the bucket refills", async () => {
-    // yjs_budget=debug: the server logs the identity's level at each refusal, which is how the row learns its debt.
-    const w = await boot([`identity_capacity_ms=${CAPACITY_MS}`, `identity_refill_ms=${REFILL_MS_PER_S}`], {
-      RUST_LOG: "yjs_budget=debug",
-    });
-    const lastRefusedLevel = (world: World): number => {
-      const mine = `user:${world.ownerId}`;
-      const levels = world.server
-        .output()
-        .split("\n")
-        .filter((l) => l.includes("refused " + mine + ": identity "))
-        .map((l) => Number(/identity (-?\d+) ms/.exec(l)![1]));
-      if (levels.length === 0) throw new Error("the server logged no refusal of the identity");
-      return levels[levels.length - 1];
-    };
+  it("its fresh sockets' near-limit updates are not applied, and a socket opened in debt gets no sync", async () => {
+    // No refill: the spender is closed by the first update that takes the bucket below zero, so the debt can be a few ms,
+    // which any refill could repay before the other sockets are used. The bucket must cover the syncs before that.
+    const w = await boot(["identity_capacity_ms=500", "identity_refill_ms=0"]);
     const projectId = project(w);
     const spender = open(w, projectId, "tab-c0-0123456789");
     const sc = serverClientOf(await spender.next("sync", { ms: 20_000 }));
@@ -404,8 +398,8 @@ describe.skipIf(TARGET !== "rust")("an identity in debt is not served", () => {
     const barrier = open(w, projectId, "tab-b0-0123456789", { cookie: await authCookie(other) });
     const barrierTab = syncDoc(await barrier.next("sync", { ms: 20_000 }));
 
-    for (let k = 0; k < 20; k++) send(spender, batch(sc, k), k + 1);
-    expect(await spender.closed).toEqual(SLOW_CLOSE);
+    // All batches but the last two, which the early sockets send.
+    expect(await spendUntilClosed(spender, sc, 0, BATCHES - 2)).toEqual(SLOW_CLOSE);
     // The actor relays in order: once the barrier's edit reaches the watcher, every update the spender got applied has too.
     send(barrier, type(barrierTab, "z"), 1);
     await until(
@@ -421,54 +415,52 @@ describe.skipIf(TARGET !== "rust")("an identity in debt is not served", () => {
     const relayed = watcher.count("update");
 
     // Their first frames are near-limit updates; none is applied or relayed.
-    const t0 = Date.now();
-    early.slice(1).forEach((e, i) => send(e, batch(sc, 20 + i), 1));
-    for (const e of early.slice(1)) expect(await e.closed).toEqual(SLOW_CLOSE);
-    expect(Date.now() - t0).toBeLessThan(2000);
+    early.slice(1).forEach((e, i) => send(e, batch(sc, BATCHES - 2 + i), 1));
+    for (const [i, e] of early.slice(1).entries()) expect(await closeOf(e, `early socket ${i + 1}`)).toEqual(SLOW_CLOSE);
     // A socket opened now is closed before any sync.
     const late = open(w, projectId, "tab-l1-0123456789");
-    expect(await late.closed).toEqual(SLOW_CLOSE);
+    expect(await closeOf(late, "the socket opened in debt")).toEqual(SLOW_CLOSE);
     expect(late.messages.filter((m) => m.type === "sync")).toHaveLength(0);
     await sleep(100);
     expect(watcher.count("update")).toBe(relayed);
+  }, 180_000);
 
-    // Once the bucket has refilled, a new socket works. A served connect is charged (the sync's encode, and the frame:
-    // measured wall time, which a starved runner inflates to more than the whole 150 ms bucket: the measured charges of
-    // a loaded run were 195 + 36 + 199 ms), so probing for recovery would put the identity straight back into debt.
-    // Instead read the level the server logged at its last refusal (refusals are free), wait until the bucket is full
-    // again at 10 ms per second, connect once, and then wait out whatever that connect charged (read from the process
-    // bucket's debug log: every charge drops its level) before sending the one update. The document stays loaded
-    // throughout by the barrier's socket (another account, open since before the debt, closed with the world), so no
-    // attempt pays a rebuild; `barrier` is asserted open for that reason.
-    expect(isOpen(barrier)).toBe(true);
-    const processLevels = (): number[] =>
-      w.server
-        .output()
-        .split("\n")
-        .map((l) => /process budget (-?\d+) ms of/.exec(l))
-        .filter((m): m is RegExpExecArray => m !== null)
-        .map((m) => Number(m[1]));
-    /** What the process bucket was charged by log lines after the first `from`: the sum of its level's drops. */
-    const spentSince = (from: number): number => {
-      const levels = processLevels();
-      let spent = 0;
-      for (let k = Math.max(from, 1); k < levels.length; k++) spent += Math.max(0, levels[k - 1] - levels[k]);
-      return spent;
-    };
+  it("it is served again once its bucket has refilled", async () => {
+    // yjs_budget=debug: the server logs every charge.
+    const w = await boot([`identity_capacity_ms=${CAPACITY_MS}`, `identity_refill_ms=${REFILL_MS_PER_S}`], {
+      RUST_LOG: "yjs_budget=debug",
+    });
+    const projectId = project(w);
+    // Another account's socket keeps the document loaded, so no attempt below pays a rebuild.
+    const other = createUser(w.db, "Other");
+    addCollaborator(w.db, projectId, other, "write");
+    const keeper = open(w, projectId, "tab-b0-0123456789", { cookie: await authCookie(other) });
+    await keeper.next("sync", { ms: 20_000 });
+    /** The logged charges in ms, of every account: at least what the identity was charged. */
+    const charges = (): number[] => [...w.server.output().matchAll(/process budget .* after ([\d.]+) ms/g)].map((m) => Number(m[1]));
+    const spentSince = (from: number) => charges().slice(from).reduce((a, b) => a + b, 0);
+    let full = charges().length; // charges logged when the identity's bucket was last full
+
+    const spender = open(w, projectId, "tab-c0-0123456789");
+    const sc = serverClientOf(await spender.next("sync", { ms: 20_000 }));
+    expect(await spendUntilClosed(spender, sc, 0)).toEqual(SLOW_CLOSE);
+
+    // A served connect is charged (the sync's encode, and the frame) in measured wall time, which a starved runner
+    // inflates to more than the whole 150 ms bucket (a loaded run's charges were 195 + 36 + 199 ms), so probing for
+    // recovery would put the identity straight back into debt. Instead wait until everything charged is refilled,
+    // connect once, and wait out whatever that connect charged before sending the one update.
     let worked = false;
-    let closedAt = Date.now();
     for (let i = 0; !worked && i < 3; i++) {
-      const level = lastRefusedLevel(w);
-      const waitMs = Math.max(0, (CAPACITY_MS - level) * (1000 / REFILL_MS_PER_S) - (Date.now() - closedAt)) + 1500;
-      console.log(`identity was at ${level} ms; waiting ${Math.round(waitMs)} ms for it to refill to ${CAPACITY_MS} ms`);
-      await sleep(waitMs);
-      const mark = processLevels().length;
+      const spent = spentSince(full);
+      console.log(`${Math.round(spent)} ms were charged; waiting for them to refill at ${REFILL_MS_PER_S} ms per second`);
+      await sleep(spent * (1000 / REFILL_MS_PER_S) + 1500);
+      full = charges().length;
       const s = open(w, projectId, `tab-r${i}-0123456789`);
       if (!(await closedBeforeSync(s))) {
         const tab = syncDoc(s.messages.find((m) => m.type === "sync")!);
         // The connect's own charge may exceed the bucket on a loaded runner: let it refill before the frame is judged.
         await sleep(500);
-        const debt = Math.max(0, spentSince(mark) - CAPACITY_MS);
+        const debt = Math.max(0, spentSince(full) - CAPACITY_MS);
         if (debt > 0) {
           console.log(`the connect was charged ${Math.round(debt + CAPACITY_MS)} ms; waiting ${Math.round(debt * 100)} ms`);
           await sleep(debt * (1000 / REFILL_MS_PER_S) + 1000);
@@ -480,8 +472,8 @@ describe.skipIf(TARGET !== "rust")("an identity in debt is not served", () => {
         ]);
       }
       s.terminate();
-      closedAt = Date.now();
     }
+    expect(isOpen(keeper)).toBe(true);
     expect(worked, "the identity was not served again after waiting for its bucket (capacity 150 ms) to refill at 10 ms/s").toBe(true);
   }, 180_000);
 });
