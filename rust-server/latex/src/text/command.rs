@@ -249,10 +249,10 @@ impl Parser<'_> {
                 f.math(m);
                 return;
             }
-            let mut v = self.blocks_from(&a);
+            let v = self.blocks_from(&a);
             if v.iter().any(|b| matches!(b, Blk::Mini { .. })) && matches!(n, "fbox" | "framebox") {
                 let body = v.into_iter().flat_map(|b| if let Blk::Mini { body, .. } = b { body } else { vec![b] }).collect();
-                v = vec![Blk::Boxed { title: None, body }];
+                return self.boxed(None, body, f);
             }
             f.add(v);
             return;
