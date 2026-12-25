@@ -1091,7 +1091,8 @@ release row (leaf R4-A1). D-123 reversed this after measuring.
   SHARE_LINK_MAX_ACTIVE (100).
 
 ## D-117: Frames in flight are counted at 8x their size in the ledger (G3)
-Parse, scan, reduce and estimate hold about 7x a frame's text (51 MB per 7 MB frame). Decision: (1) a frame in flight
+Parse, scan, reduce and estimate hold about 7x a frame's text (51 MB per 7 MB frame; that is a whole state sent with
+a keystroke, other frames hold more, which D-215 counts). Decision: (1) a frame in flight
 holds a memory-ledger charge of 8x its bytes from receipt until its processing ends; (2) the default process in-flight
 cap becomes `min(configured, memory_budget / 8)` (amended by D-126); (3) the scan builds its per-struct records once,
 not twice. Env: YJS_INFLIGHT_LEDGER_WEIGHT (8).
@@ -2315,6 +2316,13 @@ The walk's vectors (the struct records, spans, sections, delete set and the ends
 callback; the actor adds it to a scan charge that is dropped when admission returns. It counts like in-flight bytes
 (total, over-budget, relief, the trim) and never refuses growth (D-089). The in-flight weight stays 8: honest v2 frames
 are then over-counted by about 2-4 x their text, which is conservative. Closes the D-108.3/D-109 gap.
+The cost estimate's memory is announced to the same callback before the estimate runs: 800 bytes per new struct and per
+new delete range (`cost::working_bytes`; the most measured is about 740). Without it a frame of 66,000 delete ranges, each
+across two blocks of the document, held 6.7 x its charge (v3: 5.4 x), about 48 MB that nothing counted. Now
+`tests/frame_memory.rs` holds the peak of every shape and size it sends below the charge. Not counted: the blocks one
+conflict scan passes, which grow with the document and not with the frame; and the entries kept per client of the
+document that a frame cuts, which matter only when a frame cuts the text of thousands of clients (estimated, not
+measured: 1.5 x the charge, 16 MB at 57,400 clients, which take some 14,000 frames to build).
 
 ## D-216: A v3 binary frame is charged a multiple of its length
 A v3 frame of 4-byte structs holds 2M structs in 8 MiB, under the scan cap, and expands to about 22 x the frame in
@@ -2513,3 +2521,22 @@ Known limit: the server does not ping, so the cursor of a computer that vanished
 back stays until the proxy or the kernel gives up on the connection, as its avatar does.
 Why: a client could show a cursor under someone else's name, and a client cannot tell from `presence`, which covers the
 whole project and lists each person once, whether anybody else is in this file.
+
+## D-503: Other people's cursors in the editor
+Decision:
+1. `cursors.ts` keeps the others' cursors of one collaboration and sends this tab's, as `{"type":"awareness","selection":
+   {"anchor":p,"head":p}}`; `p` is the Yjs id `[client, clock]` of the character the cursor stands before, or null for
+   the end of the text. `selection: null` means "no cursor here". This is our own small format: y-protocols, which
+   y-codemirror.next would need for its cursors, is not installed, and the server already does what its clocks and
+   timeouts are for (D-502).
+2. A tab sends only while `peers` says that someone else is in the file, only when its cursor is not where it last said,
+   and at most every 100 ms. Text still waiting to be sent goes first. A read-only tab sees cursors and shows none.
+3. A message over 1,024 characters or with anything but two such positions is ignored, as is a position this text does not
+   have. At most 30 cursors are kept; once one goes, the next person to move takes its place. Names are text, cut at 40
+   characters.
+4. Cursors are drawn in two CodeMirror layers, over and under the text, that take no clicks. They live in the bound
+   extension, so a rebind or a file change starts with none; a closed socket forgets them all. Nothing here touches the
+   Y.Text, the undo history or the unsaved state.
+5. The name shows when a cursor moves after a second of rest, and fades after two. Reduced motion skips the fade.
+   Colours come from a fixed list of eight, by person, taking the next free one; the eight work on light and dark.
+Limits: a cursor outside the drawn part of the file is not hinted at, and a cursor's owner is not marked in the avatars.

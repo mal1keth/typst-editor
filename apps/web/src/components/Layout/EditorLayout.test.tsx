@@ -32,6 +32,7 @@ vi.mock("@/components/Layout/Toolbar", () => ({
   },
 }));
 vi.mock("@/components/History/HistoryView", () => ({ HistoryView: (props: any) => ((child.history = props), null) }));
+vi.mock("@/components/Share/ShareDialog", () => ({ ShareDialog: (props: any) => ((child.share = props), null) }));
 vi.mock("@/lib/textHash", () => ({ textHash: async (text: string) => `hash of ${text}` }));
 vi.mock("@/lib/download", () => ({
   downloadText: (...args: any[]) => child.downloadText(...args),
@@ -147,6 +148,20 @@ describe("EditorLayout: Download PDF", () => {
     expect(host.textContent).toContain("PDF export failed: offline");
     expect(child.compile).toHaveBeenCalledTimes(2);
     expect(child.downloadBlob).toHaveBeenCalledTimes(1);
+  });
+
+  it("says when it was made offline; a PDF for the link may not be", async () => {
+    await open();
+    const pdf = new Blob(["%PDF-1.7"]);
+    child.makePdf.mockImplementation(async (...args: any[]) => (args[5]?.(), pdf));
+    await act(async () => child.toolbar.onShare());
+    expect(await child.share.makePdf()).toBe(pdf);
+    expect(child.makePdf.mock.calls[0][5]).toBeUndefined();
+    expect(host.textContent).not.toContain("Offline:");
+
+    await act(async () => child.toolbar.onExportPdf());
+    expect(child.downloadBlob).toHaveBeenCalledWith(pdf, "doc.pdf");
+    expect(host.textContent).toContain("Offline: recent changes in other files may be missing");
   });
 });
 

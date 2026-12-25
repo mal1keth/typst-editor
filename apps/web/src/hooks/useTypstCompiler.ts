@@ -66,6 +66,7 @@ interface WorkerReply {
   box?: TextBox | null;
   unsupported?: boolean;
   names?: string[];
+  offline?: boolean;
 }
 
 /** Ids for snapshots when perf is off: unique and increasing across LiveDocs (the preview decides which pages are current by artifactId). */
@@ -530,6 +531,8 @@ export function useTypstCompiler(
 /**
  * The document as a PDF. The worker loads every file from the server again, since its copies of
  * files that aren't open may be old. `source` names where the files come from, as for compile.
+ * With `onOffline`, a server that can't be reached doesn't fail it: the loaded copies are used, and
+ * `onOffline` is called.
  */
 export async function makePdf(
   projectId: string,
@@ -537,6 +540,7 @@ export async function makePdf(
   activeFilePath: string | null,
   activeFileContent: string | null,
   source: { shareToken?: string; templateSlug?: string },
+  onOffline?: () => void,
 ): Promise<Blob> {
   const result = await sendToWorker({
     type: "compile",
@@ -547,6 +551,7 @@ export async function makePdf(
     activeFilePath,
     activeFileContent,
     mainFilePath: mainFile,
+    allowOffline: !!onOffline,
     ...source,
   });
 
@@ -558,5 +563,6 @@ export async function makePdf(
     throw new Error(messages.join("\n") || "Compilation failed with errors");
   }
 
+  if (result.offline) onOffline?.();
   return new Blob([result.result], { type: "application/pdf" });
 }

@@ -9,7 +9,7 @@ Follow-up 1 of `docs/reconnect-duplication-2026-12-04.md`: bind CodeMirror to th
 ## Why y-codemirror.next's yCollab (D-001)
 
 - `yCollab(ytext, null, { undoManager })` only reads and writes a Y.Text. It does not care how updates reach the doc, so the JSON protocol is untouched and the planned binary protocol (perf Phase C) keeps working. Nothing depends on the wire format.
-- Awareness is passed as `null`, so the project-level presence stays as it was.
+- Awareness is passed as `null`, so the project-level presence stays as it was. Cursors in the file have their own channel (D-503).
 - Its Y.UndoManager integration (selection restored on undo) is tested upstream.
 - Its one misfit: a plugin binds one Y.Text for its whole life, while `yjs-setup` replaces the whole Y.Doc when the server's copy was rebuilt. So the binding rebinds in place instead of remounting the editor, which keeps focus and scroll.
 

@@ -15,6 +15,7 @@ import {
   type SaveWaiter,
   type Ui,
 } from "./registry";
+import { createCursors } from "./cursors";
 import { decodeServerMessage, encodeUpdate, frameSize, socketQuery } from "./wire";
 import { applyChanges, randomId, replaceText } from "./text";
 
@@ -287,6 +288,14 @@ export function setupCollaboration(
   // whenSaved calls still waiting for the server to save local changes up
   // to `seq`.
   const saveWaiters: SaveWaiter[] = [];
+  const cursors = createCursors((message) => {
+    const ws = state.ws;
+    if (!ws || ws !== syncedWs || ws.readyState !== WebSocket.OPEN || restorePending || !canWrite) return false;
+    // A cursor may stand at a character typed just now: the others need the text first.
+    flushSend();
+    ws.send(message);
+    return true;
+  });
 
   const state: CollabState = {
     doc: firstDoc,
@@ -304,6 +313,7 @@ export function setupCollaboration(
       if (reconnectTimer) clearTimeout(reconnectTimer);
       reconnectTimer = null;
       clearRestoreTimer();
+      cursors.reset();
       state.ws?.close();
       state.ws = null;
       state.doc.off("update", onDocUpdate);
@@ -468,6 +478,7 @@ export function setupCollaboration(
   }
 
   register(state, {
+    cursors,
     synced: () => hasSynced && !destroyed,
     onSync(listener) {
       if (destroyed) return () => {};
@@ -858,6 +869,7 @@ export function setupCollaboration(
           dismissOwn("pending");
           for (const update of heldUpdates.splice(0)) applyRemote(update);
           if (queue.length > 0) scheduleSend();
+          cursors.refresh();
           ui.onRemoteUpdate(state.ytext.toString());
           if (heldCoRestore) postCoRestored();
           heldCoRestore = false;
@@ -892,6 +904,8 @@ export function setupCollaboration(
           lastPresence = users;
           ui.onConnectionChange(state.connected, users.length);
           ui.onPresenceChange?.(users);
+        } else if (msg.type === "awareness" || msg.type === "peers") {
+          cursors.receive(msg);
         } else if (msg.type === "recovery") {
           if (recoveryPending && msg.at === recoveryPending.at) {
             if (msg.text !== undefined) settleRecovery({ text: msg.text });
@@ -925,6 +939,7 @@ export function setupCollaboration(
       state.ws = null;
       syncedWs = null;
       heldUpdates.length = 0;
+      cursors.reset();
       lastPresence = [];
       ui.onConnectionChange(false, 0);
       ui.onPresenceChange?.([]);
