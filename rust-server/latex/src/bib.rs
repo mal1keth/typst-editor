@@ -148,30 +148,49 @@ impl Parser<'_> {
 
     /// The cited entries of the project's bibliography, cleaned.
     pub fn bibliography(&mut self, files: &[String], cited: &HashSet<String>, all: bool) -> Vec<Entry> {
-        let mut strings: HashMap<String, String> = MONTHS.iter().map(|m| ((*m).to_owned(), (*m).to_owned())).collect();
-        let mut found: Vec<Entry> = Vec::new();
-        let mut index: HashMap<String, usize> = HashMap::new();
-        for e in std::mem::take(&mut self.bib_own) {
-            if !index.contains_key(&e.key) {
-                index.insert(e.key.clone(), found.len());
-                found.push(e);
-            }
-        }
-        let mut seen = HashSet::new();
-        for f in files.iter().filter(|f| seen.insert(*f)) {
+        let mut ids: Vec<u16> = Vec::new();
+        let mut size = 0;
+        for f in files {
             let Some(id) = self.x.project.find(f, &["bib", "bbl"]) else {
                 self.x.report.add("input", format!("The bibliography `{f}` is not among the uploaded files"), Pos::NONE);
                 continue;
             };
-            let text = self.x.project.text(id);
-            let list = if self.x.project.path(id).ends_with(".bbl") { read_biber(&text) } else { read(&text, &mut strings) };
-            for e in list {
-                if !index.contains_key(&e.key) {
-                    index.insert(e.key.clone(), found.len());
-                    found.push(e);
-                }
+            if !ids.contains(&id) {
+                size += self.x.project.bytes(id).len();
+                ids.push(id);
             }
         }
+        if size > self.x.limits.bib_bytes {
+            self.x.stop("The bibliographies are too large to convert");
+            return Vec::new();
+        }
+        // Only what is cited is kept: a shared bibliography has tens of thousands of entries.
+        let mut found = std::mem::take(&mut self.bib_own);
+        let mut keys = HashSet::new();
+        found.retain(|e| keys.insert(e.key.clone()));
+        let mut wanted: HashSet<String> = cited.iter().map(|k| k.to_lowercase()).collect();
+        // Once more for the entries that the first ones refer to.
+        for all in [all, false] {
+            let mut strings: HashMap<String, String> = MONTHS.iter().map(|m| ((*m).to_owned(), (*m).to_owned())).collect();
+            for &id in &ids {
+                let text = self.x.project.text(id);
+                let mut want = |k: &str| (all || wanted.contains(&k.to_lowercase())) && keys.insert(k.to_owned());
+                if self.x.project.path(id).ends_with(".bbl") {
+                    found.extend(read_biber(&text).into_iter().filter(|e| want(&e.key)));
+                } else {
+                    found.extend(read(&text, &mut strings, want, || self.x.late()));
+                }
+            }
+            let parents = found.iter().flat_map(|e| &e.fields).filter(|f| f.0 == "crossref").map(|f| f.1.trim().to_lowercase());
+            wanted = parents.collect();
+            for e in &found {
+                wanted.remove(&e.key.to_lowercase());
+            }
+            if wanted.is_empty() {
+                break;
+            }
+        }
+        let index: HashMap<String, usize> = found.iter().enumerate().map(|(i, e)| (e.key.clone(), i)).collect();
         // BibTeX finds keys whatever their case.
         let lower: HashMap<String, usize> = found.iter().enumerate().rev().map(|(i, e)| (e.key.to_lowercase(), i)).collect();
         let mut wanted: Vec<(String, usize)> = Vec::new();
@@ -203,10 +222,10 @@ impl Parser<'_> {
             }
             // Several keys may lead to one entry, and many entries to one parent.
             self.x.count(e.fields.iter().map(|f| f.1.len() as u64 / 4 + 1).sum());
-            out.push(self.clean(e));
             if self.x.over.is_some() {
                 break;
             }
+            out.push(self.clean(e));
         }
         out
     }

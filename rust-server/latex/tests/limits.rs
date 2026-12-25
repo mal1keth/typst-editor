@@ -118,6 +118,39 @@ fn deep_bibliography() {
     let _ = convert(vec![("main.tex".into(), tex.into()), ("b.bib".into(), bib.into_bytes())], Limits::default());
 }
 
+/// One that many papers share: only what is cited counts, and only a file that is used is read.
+#[test]
+fn large_bibliographies() {
+    let many: String =
+        (0..80_000).map(|i| format!("@article{{k{i}, author = {{Jane Doe}}, title = {{Number {i}}}, journal = j}}\n")).collect();
+    let bib = format!(
+        "@string{{j = {{Journal}}}}@proceedings{{P, title = {{The Meeting}}, year = 2003}}\n{many}@inproceedings{{Last, crossref = {{p}}}}"
+    );
+    let run = |bib: String, limits| {
+        let tex = "\\documentclass{article}\\begin{document}\\cite{K70000,Last,x}\\bibliography{b}\\end{document}";
+        let unused = vec![b'x'; 2 * bib.len()];
+        convert(vec![("main.tex".into(), tex.into()), ("b.bib".into(), bib.into_bytes()), ("c.bib".into(), unused)], limits)
+    };
+    let limits = Limits { bib_bytes: bib.len(), ..Limits::default() };
+    assert!(bib.len() > limits.text_bytes);
+    let c = run(bib.clone(), limits).unwrap();
+    let kept = std::str::from_utf8(&c.files.iter().find(|f| f.0 == "references.bib").unwrap().1).unwrap();
+    assert_eq!(kept.matches('@').count(), 2, "{kept}");
+    assert!(["Number 70000", "Journal", "The Meeting", "2003"].iter().all(|s| kept.contains(s)), "{kept}");
+    assert!(matches!(run(bib + " ", limits), Err(Error::Limit(l)) if l.contains("bibliographies")));
+
+    // Hostile ones: each is read to its end, or until the time is up.
+    let limits = Limits { time: Duration::from_secs(1), ..limits };
+    let authors = format!("@a{{x,author={{{}Z}},{}", "ab".repeat(9900), "author={Z},".repeat(300_000));
+    let nested = format!("@a{{x,title={}", "{".repeat(2_000_000));
+    let tiny = (0..200_000).map(|i| format!("@a{{{i}}}")).collect();
+    for bib in [authors, nested, tiny, "@a{x,title={".to_owned() + &"a and ".repeat(300_000), "@".repeat(2_000_000)] {
+        let (t, start) = (Instant::now(), bib[..30].to_owned());
+        assert!(matches!(run(bib, limits), Ok(_) | Err(Error::Limit(_))));
+        assert!(t.elapsed() < Duration::from_secs(10), "{start} {:?}", t.elapsed());
+    }
+}
+
 #[test]
 fn macros_that_never_end() {
     for body in [

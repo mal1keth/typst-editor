@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use super::Entry;
 
 const MAX_ENTRIES: usize = 50_000;
+/// Bytes in the text of a `@string`, and in a key.
 const MAX_STRING: usize = 300;
 const MAX_FIELDS: usize = 100;
 /// A value put together from several stops growing here.
@@ -16,7 +17,7 @@ pub(super) struct Scan<'a> {
     pub at: usize,
 }
 
-impl Scan<'_> {
+impl<'a> Scan<'a> {
     pub fn peek(&self) -> Option<char> {
         self.s[self.at..].chars().next()
     }
@@ -30,15 +31,15 @@ impl Scan<'_> {
             self.next();
         }
     }
-    fn word(&mut self, stop: &[char]) -> String {
+    fn word(&mut self, stop: &[char]) -> &'a str {
         let from = self.at;
         while self.peek().is_some_and(|c| !c.is_whitespace() && !stop.contains(&c)) {
             self.next();
         }
-        self.s[from..self.at].to_owned()
+        &self.s[from..self.at]
     }
     /// The text up to the `close` that ends the value just begun: `}` or `"`.
-    pub fn value(&mut self, close: char) -> String {
+    pub fn value(&mut self, close: char) -> &'a str {
         let from = self.at;
         let mut depth = 0;
         while let Some(c) = self.next() {
@@ -46,16 +47,16 @@ impl Scan<'_> {
                 '\\' => {
                     self.next();
                 }
-                c if c == close && depth <= 0 => return self.s[from..self.at - 1].to_owned(),
+                c if c == close && depth <= 0 => return &self.s[from..self.at - 1],
                 '{' => depth += 1,
                 '}' => depth -= 1,
                 _ => {}
             }
         }
-        self.s[from..].to_owned()
+        &self.s[from..]
     }
     /// The groups that come next.
-    fn groups(&mut self) -> Vec<String> {
+    fn groups(&mut self) -> Vec<&'a str> {
         let mut out = Vec::new();
         self.blanks();
         while self.peek() == Some('{') {
@@ -67,8 +68,14 @@ impl Scan<'_> {
     }
 }
 
-/// Every entry of a `.bib` file. What isn't an entry is passed over.
-pub fn read(s: &str, strings: &mut HashMap<String, String>) -> Vec<Entry> {
+/// The entries of a `.bib` file whose key is one to `keep`, or those until it is `late`. What isn't an
+/// entry is passed over.
+pub fn read(
+    s: &str,
+    strings: &mut HashMap<String, String>,
+    mut keep: impl FnMut(&str) -> bool,
+    late: impl Fn() -> bool,
+) -> Vec<Entry> {
     let mut p = Scan { s, at: 0 };
     let mut out = Vec::new();
     // `@string` is copied for each use; past this the names stay as they are.
@@ -76,6 +83,9 @@ pub fn read(s: &str, strings: &mut HashMap<String, String>) -> Vec<Entry> {
     while let Some(c) = p.next() {
         if c != '@' || out.len() >= MAX_ENTRIES {
             continue;
+        }
+        if late() {
+            break;
         }
         p.blanks();
         let kind = p.word(&['{', '(', '@']).to_ascii_lowercase();
@@ -95,27 +105,27 @@ pub fn read(s: &str, strings: &mut HashMap<String, String>) -> Vec<Entry> {
             while p.peek().is_some_and(|c| !matches!(c, ',' | '{' | '}' | '=' | '\n')) {
                 p.next();
             }
-            e.key = s[from..p.at].split_whitespace().collect::<Vec<_>>().join(" ");
+            // Without a key, the first word is a field.
             if p.peek() == Some('=') {
-                // No key: the first word was a field.
                 p.at = from;
-                e.key.clear();
+            } else if p.at - from <= MAX_STRING {
+                e.key = s[from..p.at].split_whitespace().collect::<Vec<_>>().join(" ");
             }
         }
+        let kept = e.kind == "string" || !e.key.is_empty() && keep(&e.key);
         loop {
             while p.peek().is_some_and(|c| c.is_whitespace() || c == ',') {
                 p.next();
             }
             match p.peek() {
-                None => break,
+                None | Some('@') => break,
                 Some('}' | ')') => {
                     p.next();
                     break;
                 }
-                Some('@') => break,
                 _ => {}
             }
-            let name = p.word(&['=', ',', '}', '{', '"', '@']).to_ascii_lowercase();
+            let name = p.word(&['=', ',', '}', '{', '"', '@']);
             p.blanks();
             if p.peek() != Some('=') {
                 if name.is_empty() {
@@ -130,16 +140,19 @@ pub fn read(s: &str, strings: &mut HashMap<String, String>) -> Vec<Entry> {
                 match p.peek() {
                     Some(c @ ('{' | '"')) => {
                         p.next();
-                        v.push_str(&p.value(if c == '{' { '}' } else { c }));
+                        let text = p.value(if c == '{' { '}' } else { c });
+                        if kept {
+                            v.push_str(text);
+                        }
                     }
                     _ => {
                         let w = p.word(&[',', '}', '#', ')', '"', '{']);
                         if w.is_empty() {
                             break;
                         }
-                        let text = strings.get(&w.to_ascii_lowercase()).filter(|t| t.len() <= left).unwrap_or(&w);
-                        left = left.saturating_sub(text.len());
-                        if v.len() < MAX_VALUE {
+                        if kept && v.len() < MAX_VALUE {
+                            let text = strings.get(&w.to_ascii_lowercase()).filter(|t| t.len() <= left).map_or(w, |t| t);
+                            left = left.saturating_sub(text.len());
                             v.push_str(text);
                         }
                     }
@@ -151,9 +164,13 @@ pub fn read(s: &str, strings: &mut HashMap<String, String>) -> Vec<Entry> {
                     break;
                 }
             }
+            if !kept || late() {
+                continue;
+            }
+            let name = name.to_ascii_lowercase();
             if e.kind == "string" {
                 // Strings are made of strings, so without a bound a few lines grow without end.
-                if v.len() <= MAX_STRING {
+                if v.len() <= MAX_STRING && strings.len() < MAX_ENTRIES {
                     strings.insert(name, v);
                 }
             } else if let Some(f) = e.fields.iter_mut().find(|(n, _)| *n == name) {
@@ -166,7 +183,7 @@ pub fn read(s: &str, strings: &mut HashMap<String, String>) -> Vec<Entry> {
                 e.fields.push((name, v));
             }
         }
-        if e.kind != "string" && !e.key.is_empty() {
+        if kept && e.kind != "string" {
             out.push(e);
         }
         if p.at <= start {
@@ -193,7 +210,7 @@ fn biber_entry(s: &str) -> Entry {
         let g = p.groups();
         let (Some(name), Some(last)) = (g.first(), g.last()) else { continue };
         let value = match &cmd[..] {
-            "field" => last.clone(),
+            "field" => (*last).to_owned(),
             "list" => last.trim_matches(['{', '}', '%', '\n', ' ']).replace("}%\n", ""),
             // `\verb{doi}`, then `\verb 10.1/x` on the next line.
             "verb" => {
@@ -215,7 +232,7 @@ fn biber_entry(s: &str) -> Entry {
                     if v[1].is_empty() {
                         // Older versions wrote only the values: `{Doe}{D.}{Jane}{J.}`, then prefix and suffix.
                         let g = n.split_once('}').map(|(_, s)| Scan { s, at: 0 }.groups()).unwrap_or_default();
-                        v = [4, 0, 6, 2].map(|i| g.get(i).cloned().unwrap_or_default());
+                        v = [4, 0, 6, 2].map(|i| g.get(i).copied().unwrap_or_default().to_owned());
                     }
                     let [prefix, family, suffix, given] = v;
                     let suffix = if suffix.is_empty() { suffix } else { format!(", {suffix}") };
@@ -225,7 +242,7 @@ fn biber_entry(s: &str) -> Entry {
             }
             _ => continue,
         };
-        fields.push((name.clone(), value));
+        fields.push(((*name).to_owned(), value));
     }
-    Entry { key, kind, fields }
+    Entry { key: key.to_owned(), kind: kind.to_owned(), fields }
 }

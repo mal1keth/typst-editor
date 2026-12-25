@@ -57,7 +57,7 @@ Typst stops at the first error, so the converter only writes what it can vouch f
 ## How the converter works
 
 1. **Reader.** Turns files into TeX tokens on demand, so `verbatim` can read raw characters. `\input` pushes a file on a stack.
-2. **Expander.** Runs the author's `\newcommand`, `\def`, `\let`, `\newenvironment` and simple conditionals. From `.sty` and `.cls` files in the project it takes only plain definitions, not the ones that redo LaTeX's own commands.
+2. **Expander.** Runs the author's `\newcommand`, `\def`, `\let`, `\newenvironment`, simple conditionals and loops over a list (`\@for`, `\@tfor`, `\forcsvlist`, `\docsvlist`). From `.sty` and `.cls` files in the project it takes only plain definitions, not the ones that redo LaTeX's own commands.
 3. **Parser.** Builds a small document tree. Formulas become Typst strings as they are read.
 4. **Writer.** Resolves labels and citations, then writes Typst. Escaping depends on the neighbouring text, so it happens here and nowhere else.
 
@@ -65,13 +65,17 @@ Typst stops at the first error, so the converter only writes what it can vouch f
 
 | | |
 |---|---|
-| Upload, file count, file size, total size, path checks | the zip import's (`routes/project_zip.rs`); the sizes again for the result |
+| Upload, file count, file size, total size, path checks | the zip import's (`routes/project_zip.rs`), except for `.bib` files; the sizes again for the result |
+| LaTeX source | 4 MB in all, without the `.bib` files |
+| `.bib` files | 64 MB for one, and for all that the document uses; for guests, the zip import's 5 MB |
 | Imports at once | the zip import's slot, and one conversion for each user |
 | Nesting of groups, environments, conditionals and files | fixed depth |
 | Macro expansions, tokens read or copied, output size | fixed counts |
 | Time | one deadline, checked in every step |
 | Stack | nested constructs are counted and stop at a fixed depth; the conversion runs on a thread with a 32 MB stack, in its own process |
 | That process | 1 GiB of address space and 30 seconds of CPU time, kept by the kernel |
+
+Fields share large bibliographies: the one cryptographers use is 32 MB. Only the entries cited are kept, and a file the document doesn't use isn't read. In the conversion's process, a made-up one of 32 MB takes 0.4 s and 130 MB of memory, and one of 64 MB takes 1 s and 260 MB, or 450 MB if it isn't UTF-8. The slowest of 17 hostile ones took 11 s. More than 64 MB would come close to the process's 1 GiB.
 
 Paths in `\input` and `\includegraphics` are looked up in the list of uploaded files. The converter never opens a path.
 

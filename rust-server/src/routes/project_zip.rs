@@ -507,25 +507,37 @@ fn too_large(msg: impl std::fmt::Display) -> AppError {
 pub struct ImportLimits {
     pub max_entries: usize,
     pub max_file_bytes: u64,
+    /// The same for a `.bib` file; a LaTeX import raises it.
+    pub max_bib_bytes: u64,
     pub max_total_bytes: u64,
     pub guest: bool,
 }
 
 impl ImportLimits {
     pub fn for_caller(guest: bool) -> ImportLimits {
+        let max_file_bytes = if guest { GUEST_MAX_FILE_BYTES } else { IMPORT_MAX_FILE_BYTES };
         ImportLimits {
             max_entries: IMPORT_MAX_ENTRIES,
-            max_file_bytes: if guest { GUEST_MAX_FILE_BYTES } else { IMPORT_MAX_FILE_BYTES },
+            max_file_bytes,
+            max_bib_bytes: max_file_bytes,
             max_total_bytes: if guest { GUEST_MAX_PROJECT_BYTES } else { IMPORT_MAX_TOTAL_BYTES },
             guest,
         }
     }
 
-    pub fn file_error(&self, name: &str) -> AppError {
+    fn max_for(&self, name: &str) -> u64 {
+        let ext = name.rsplit_once('.').map_or("", |(_, ext)| ext);
+        if ext.eq_ignore_ascii_case("bib") { self.max_bib_bytes } else { self.max_file_bytes }
+    }
+
+    /// Why a file of `size` bytes is refused.
+    pub fn file_error(&self, name: &str, size: u64) -> AppError {
         if self.guest {
             AppError::json_code(StatusCode::PAYLOAD_TOO_LARGE, GUEST_FILE_TOO_LARGE, "guest_file_limit")
         } else {
-            too_large(format!("File too large in archive: {name}"))
+            // Rounded up, so that a file just over the limit isn't said to be as large as the limit.
+            let mb = |bytes: u64| bytes.div_ceil(1024 * 1024);
+            too_large(format!("{name} is {} MB; files can be up to {} MB.", mb(size), mb(self.max_for(name))))
         }
     }
 
@@ -701,8 +713,8 @@ pub fn read_archive_counted(bytes: &[u8], limits: ImportLimits, inflated: &mut u
 pub type Files = Vec<(String, Vec<u8>)>;
 
 /// The files of an archive and the folder they were all in, which is taken off their names. `inflated`
-/// receives the bytes inflated so far, on success and on failure (D-325.3): at most `max_file_bytes + 1`
-/// for the entry that is refused.
+/// receives the bytes inflated so far, on success and on failure (D-325.3): at most one
+/// more than its limit for the entry that is refused.
 pub fn unzip(bytes: &[u8], limits: ImportLimits, inflated: &mut u64) -> Result<(Files, Option<String>), AppError> {
     let not_zip = || bad("Not a zip archive");
     let mut zip = ZipArchive::new(Cursor::new(bytes)).map_err(|_| not_zip())?;
@@ -742,15 +754,17 @@ pub fn unzip(bytes: &[u8], limits: ImportLimits, inflated: &mut u64) -> Result<(
             return Err(bad(format!("Duplicate path in archive: {name}")));
         }
         let mut entry = zip.by_index(i).map_err(|_| not_zip())?;
+        let most = limits.max_for(&name);
         let mut data = Vec::new();
         entry
             .by_ref()
-            .take(limits.max_file_bytes + 1)
+            .take(most + 1)
             .read_to_end(&mut data)
             .map_err(|_| not_zip())?;
         *inflated += data.len() as u64;
-        if data.len() as u64 > limits.max_file_bytes {
-            return Err(limits.file_error(&name));
+        if data.len() as u64 > most {
+            // The rest isn't inflated; the declared size is only good enough for the message.
+            return Err(limits.file_error(&name, entry.size().max(data.len() as u64)));
         }
         total += data.len() as u64;
         if total > limits.max_total_bytes {
@@ -1571,7 +1585,8 @@ mod tests {
         let zeros = vec![0u8; 30 * 1024 * 1024];
         let z = zip_of(&[("big.bin", Some(&zeros))]);
         assert!(z.len() < 100 * 1024, "a bomb compresses small: {}", z.len());
-        assert_eq!(err_msg(read_archive(&z, lim()).unwrap_err()).0, 413);
+        let said = (413, "big.bin is 30 MB; files can be up to 25 MB.".to_owned());
+        assert_eq!(err_msg(read_archive(&z, lim()).unwrap_err()), said);
         // Guests have the guest message and code.
         let small = vec![0u8; GUEST_MAX_FILE_BYTES as usize + 1];
         let z = zip_of(&[("g.bin", Some(&small))]);
