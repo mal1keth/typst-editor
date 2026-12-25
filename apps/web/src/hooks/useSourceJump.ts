@@ -51,6 +51,15 @@ export function useSourceJump({ jumpFromClick, locateCursor, allFiles, activeFil
     setReveal({ page, x, y, seq: ++revealSeqRef.current });
   }, []);
 
+  /** Go to a place in a file, opening the file first if it isn't open. */
+  const jumpToSource = useCallback((jump: Omit<PendingJump, "seq">) => {
+    const cur = latest.current;
+    if (!cur.allFiles.some((f) => f.path === jump.path)) return;
+    lastJumpRef.current = { jump, at: Date.now() };
+    if (jump.path !== cur.activeFilePath) cur.handleOpenFile(jump.path, jump.compiledText);
+    setPendingJump({ ...jump, seq: ++seqRef.current });
+  }, []);
+
   const onPageClick = useCallback(
     (p: PagePoint, pointerType: string, artifactId: number) => {
       const seq = ++seqRef.current;
@@ -66,20 +75,14 @@ export function useSourceJump({ jumpFromClick, locateCursor, allFiles, activeFil
           return;
         }
         if (t.kind !== "file") return;
-        const cur = latest.current;
-        if (!cur.allFiles.some((f) => f.path === t.path)) return;
-        const jump = { path: t.path, offset: t.offset, compiledText: t.compiledText, focus: pointerType === "mouse" };
-        lastJumpRef.current = { jump, at: Date.now() };
-        if (t.path !== cur.activeFilePath) cur.handleOpenFile(t.path, t.compiledText);
-        setPendingJump({ ...jump, seq });
+        jumpToSource({ path: t.path, offset: t.offset, compiledText: t.compiledText, focus: pointerType === "mouse" });
       });
     },
-    [jumpFromClick, showAt],
+    [jumpFromClick, showAt, jumpToSource],
   );
 
-  const onCursorActivity = useCallback((offset: number, getText: () => string) => {
+  const onCursorActivity = useCallback((offset: number, getText: () => string, path = latest.current.activeFilePath) => {
     activityRef.current++;
-    const path = latest.current.activeFilePath;
     const seq = ++cursorSeqRef.current;
     if (cursorTimerRef.current) clearTimeout(cursorTimerRef.current);
     cursorTimerRef.current = setTimeout(() => {
@@ -130,6 +133,7 @@ export function useSourceJump({ jumpFromClick, locateCursor, allFiles, activeFil
     reveal: enabled ? reveal : null,
     jumpTo: pendingJump?.path === activeFilePath ? pendingJump : null,
     onJumpApplied,
+    jumpToSource,
     noteEditorActivity,
     reapply,
   };
