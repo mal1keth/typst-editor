@@ -1,12 +1,16 @@
 % Commands of common packages, said in terms of what the converter knows. Read before the document,
 % which may define any of them again.
+\makeatletter
+\newcommand{\empty}{}
+\newcommand{\@empty}{}
+\newcommand{\@firstoftwo}[2]{#1}
+\newcommand{\@secondoftwo}[2]{#2}
 \newcommand{\enquote}[1]{“#1”}
 \newcommand{\textquote}[1]{“#1”}
 \newcommand{\mkbibquote}[1]{“#1”}
 \newcommand{\citeyearpar}[2][]{(\citeyear[#1]{#2})}
 \newcommand{\citetext}[1]{(#1)}
 \newcommand{\harvardurl}[1]{ #1}
-\newcommand{\proof}{\par\emph{Proof.} }
 \newcommand{\at}{, }
 \newcommand{\icmlauthor}[2]{\author[#2]{#1}}
 \newcommand{\icmlaffiliation}[2]{\affiliation[#1]{#2}}

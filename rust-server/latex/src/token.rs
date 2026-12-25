@@ -200,7 +200,7 @@ impl Reader {
         self.stack.push(Src::File { id, text, at: 0, line_start: true });
     }
 
-    /// Drops every file and token still waiting (`\endinput` at `\end{document}`).
+    /// Drops every file and token still waiting.
     pub fn clear(&mut self) {
         self.stack.clear();
         self.waiting = 0;
@@ -301,7 +301,7 @@ impl Reader {
         while matches!(self.stack.last(), Some(Src::Toks(v)) if v.is_empty()) {
             self.stack.pop();
         }
-        let Some(Src::File { text, at, .. }) = self.stack.last_mut() else { return None };
+        let Some(Src::File { text, at, line_start, .. }) = self.stack.last_mut() else { return None };
         let rest = &text[*at..];
         let body = rest.trim_start_matches([' ', '\n']).strip_prefix('{')?;
         let mut depth = 0;
@@ -314,6 +314,7 @@ impl Reader {
                 '}' if depth == 0 => {
                     let s = body[..i].to_owned();
                     *at = text.len() - body.len() + i + 1;
+                    *line_start = false;
                     return Some(s);
                 }
                 '}' => depth -= 1,

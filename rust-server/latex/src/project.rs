@@ -1,6 +1,6 @@
 //! The uploaded files: decoding, looking up names as TeX would, and choosing the main file.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use crate::token::Pos;
@@ -139,8 +139,8 @@ impl Project {
     pub fn main(&self) -> Option<u16> {
         // arXiv's own note of which file is the top one.
         let note = self.find("00README.json", &["json"]).map(|id| self.text(id)).unwrap_or_default();
-        let named = note.split_once("\"toplevel\"").and_then(|(before, _)| {
-            let name = before.rsplit_once("\"filename\"")?.1.split('"').nth(1)?;
+        let named = note.split('{').find(|file| file.contains("\"toplevel\"")).and_then(|file| {
+            let name = file.split_once("\"filename\"")?.1.split('"').nth(1)?;
             self.find(name, &["tex"])
         });
         let source = |&id: &u16| {
@@ -148,6 +148,12 @@ impl Project {
         };
         let texts: Vec<(u16, String)> =
             (0..self.files.len() as u16).filter(source).map(|id| (id, uncommented(&self.text(id)))).collect();
+        // The names that some file reads.
+        let read: HashSet<&str> = texts
+            .iter()
+            .flat_map(|(_, t)| ["\\input{", "\\include{"].into_iter().flat_map(move |c| t.split(c).skip(1)))
+            .filter_map(|s| s.split(['}', '.']).next())
+            .collect();
         let score = |&(id, ref t): &(u16, String)| {
             if !t.contains("\\documentclass") && !t.contains("\\documentstyle") {
                 return None;
@@ -156,14 +162,13 @@ impl Project {
             let base = path.strip_suffix(ext(path)).map_or(path, |p| p.trim_end_matches('.'));
             let stem = base.rsplit('/').next().unwrap_or(base);
             let lower = stem.to_ascii_lowercase();
-            let read = |t: &str| t.contains(&format!("\\input{{{stem}")) || t.contains(&format!("\\include{{{stem}"));
             let signs = [
                 (100, named == Some(id)),
                 (40, t.contains("\\begin{document}")),
                 (8, self.by_path.contains_key(&format!("{base}.bbl"))),
                 (6, matches!(&lower[..], "main" | "ms" | "paper" | "article" | "manuscript" | "arxiv")),
                 (-30, t.contains("{standalone}") || t.contains("{subfiles}")),
-                (-20, texts.iter().any(|(o, t)| *o != id && read(t))),
+                (-20, read.contains(stem) || read.contains(base)),
                 (-10, ["supp", "response", "template", "example", "sample", "cover"].iter().any(|w| lower.contains(w))),
                 (-4, lower.contains("old")),
             ];

@@ -67,7 +67,7 @@ Typst stops at the first error, so the converter only writes what it can vouch f
 | | |
 |---|---|
 | Upload, file count, file size, total size, path checks | the zip import's (`routes/project_zip.rs`) |
-| Nesting of groups, environments and files | fixed depth |
+| Nesting of groups, environments, conditionals and files | fixed depth |
 | Macro expansions, tokens read, output size | fixed counts |
 | Time | one deadline, checked in every step |
 | Stack | the conversion runs on its own thread with a 32 MB stack; `tests/limits.rs` nests every recursive construct 5,000 deep |

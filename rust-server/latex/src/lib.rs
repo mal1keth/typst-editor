@@ -38,8 +38,8 @@ pub struct Limits {
 impl Default for Limits {
     fn default() -> Limits {
         Limits {
-            text_bytes: 8 << 20,
-            tokens: 20_000_000,
+            text_bytes: 4 << 20,
+            tokens: 8_000_000,
             expansions: 1_000_000,
             waiting: 2_000_000,
             files_deep: 16,

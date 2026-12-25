@@ -39,7 +39,7 @@ negthickspace hfil nobreakdash DOTSB NoValue displaylimits small footnotesize sc
 centering normalfont upshape rmfamily mdseries xspace egroup bgroup begingroup endgroup hfill mit nonscript
 negthinspace ! / - ) ] raggedleft endcenter endthebibliography beginenvironment BooleanFalse BooleanTrue BibitemOpen
 bibitemOpen bibitemStop bibitemNoStop translation endbibitem endproof qedhere glsresetall glsunsetall glsdisablehyper
-glsenablehyper glsnohyper acresetall theequation thepage thefigure thetable thesection thesubsection today mathstrut
+glsenablehyper glsnohyper acresetall mn@urlcharsother theequation thepage thefigure thetable thesection thesubsection today mathstrut
 hfilneg
 
 : skip o
@@ -165,7 +165,7 @@ right frac \ ( ) [ ] documentclass usepackage newcommand renewcommand providecom
 newtheorem verb today columnwidth textwidth linewidth tabular figure table eqref text mbox address email affiliation
 affil keywords url href multicolumn multirow & % $ # _ { }   , ; ! bibinfo bibfield emph textbf bfseries itshape small
 large normalsize footnotesize rm bf it vspace hspace sum int bibcite href@noop proof endproof qed newpage clearpage
-textit cite
+textit cite mn@urlcharsother
 
 # Conditionals.
 : if
