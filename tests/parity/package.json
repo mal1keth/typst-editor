@@ -21,7 +21,6 @@
     "jose": "^6",
     "jsdom": "^27",
     "nanoid": "^5",
-    "tsx": "^4",
     "typescript": "^5.7",
     "typescript-eslint": "^8.74.0",
     "vitest": "^5.1.2",
