@@ -243,7 +243,11 @@ capacity of 1.38 ps-CPU-s/s. Every other row ran at the machine's own speed. Hon
 Attackers and flooders are v2 JSON, as before. `YJS_APPLY_WORKERS=2`, 60 s of attack, 6 attacker identities, and 3
 N4 flood identities streaming 8 MiB frames with no update.
 
-### 5.1 Sustained attack at the emulated slowdown (`latency.test.ts`, removed; it is in `7fd0a94`)
+### 5.1 Sustained attack at the emulated slowdown (`latency.test.ts`)
+
+The test is no longer in the tree; the last commit that has it is `7fd0a94`. There, with the release server built and
+the machine idle, run `PARITY_WS_LATENCY=1 PARITY_RUST_PROFILE=release npx vitest run test/ws/latency.test.ts` in
+`tests/parity`. The slowdown rows need macOS (`taskpolicy`); on Linux only the V2_MAX row runs.
 
 Bound rows: honest typists on apply process 0 keep p99 ≤ 400 ms and are never closed, and the budgets refuse attack
 frames before the box saturates. The other rows are diagnostics: they assert only that no honest tab closed.

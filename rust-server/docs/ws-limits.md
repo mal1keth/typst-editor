@@ -559,20 +559,22 @@ are unaffected.
 
 Not done yet. On the VPS, with the release build and nothing else running:
 
-1. Build the server you want to measure, then get the tool from the last commit that has it. If yrs, `cost.rs`,
-   `scan.rs` or `limits.rs` changed since, copy the commit's `rust-server/examples/crdt_bench.rs` into the new tree and
+1. Build the server you want to measure, then get the tool from the last commit that has it. If anything under
+   `rust-server/src/ws` or yrs changed since, copy the commit's `rust-server/examples/crdt_bench.rs` into the new tree and
    build the example there, because it links the server's own code:
    ```
+   export FIX=/tmp/crdt-bench   # an empty folder
    git worktree add ../bench 7fd0a94 && cd ../bench && pnpm install
    cargo build --release --manifest-path rust-server/Cargo.toml --example crdt_bench
    cd tests/parity
    node --import tsx crdt-bench/fixtures.ts "$FIX" && node --import tsx crdt-bench/fixtures.ts "$FIX" --calib
    node --import tsx crdt-bench/run.ts --fix "$FIX" --calib \
-     --bin <release crdt_bench> --server-bin <release server>
+     --bin <release crdt_bench> --server-bin <release server>   # absolute paths
    ```
    Results go to `$FIX/calib-results.json`. `run.ts` was written on macOS: it starts each run with `/usr/bin/time -l`.
    On Linux install GNU time, change `-l` to `-v` (`run.ts:49`) and read `Maximum resident set size (kbytes): N`
-   instead of `N maximum resident set size` (`run.ts:68`), which is in kilobytes, not bytes.
+   instead of `N maximum resident set size` (`run.ts:68`), times 1,024: GNU time counts in
+   kilobytes, macOS in bytes.
 2. Compare the slowdown against this machine. If any k is more than 4× this file's value, the 4×
    assumption is wrong: recompute L = 125 ms / k for `max_covered` and `max_integration_steps`.
 3. Check the count caps' time (150k structs, 250k ranges) against the apply deadline (2 s, D-068).

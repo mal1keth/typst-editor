@@ -102,7 +102,7 @@ export function strItem(b: Bytes, origin: Id | null, right: Id | null, s: string
 }
 
 /** A ContentDeleted item in the text root. */
-export function delItem(b: Bytes, origin: Id | null, right: Id | null, len: number) {
+function delItem(b: Bytes, origin: Id | null, right: Id | null, len: number) {
   itemHead(b, 1, origin, right);
   b.uint(len);
 }
@@ -144,7 +144,7 @@ export function serverDoc(text: string): Y.Doc {
 }
 
 /** A tab synced with `server`. */
-export function tabOf(server: Y.Doc, clientID?: number): Y.Doc {
+function tabOf(server: Y.Doc, clientID?: number): Y.Doc {
   const tab = new Y.Doc();
   if (clientID !== undefined) tab.clientID = clientID;
   Y.applyUpdate(tab, Y.encodeStateAsUpdate(server));
@@ -169,7 +169,7 @@ export function fragment(doc: Y.Doc, edits: number, clients: number[], r: () => 
 }
 
 /** The updates a tab emits while `fn` runs. */
-export function captured(tab: Y.Doc, fn: () => void): Uint8Array[] {
+function captured(tab: Y.Doc, fn: () => void): Uint8Array[] {
   const out: Uint8Array[] = [];
   const on = (u: Uint8Array) => out.push(u);
   tab.on("update", on);
@@ -179,7 +179,7 @@ export function captured(tab: Y.Doc, fn: () => void): Uint8Array[] {
 }
 
 /** Offline typing in bursts: inserts and backspaces, one keystroke per transaction. */
-export function typeOffline(tab: Y.Doc, edits: number, r: () => number, near?: number[]) {
+function typeOffline(tab: Y.Doc, edits: number, r: () => number, near?: number[]) {
   const text = tab.getText(TEXT_KEY);
   let done = 0;
   while (done < edits) {
@@ -386,7 +386,7 @@ export function mergePairs(n: number): Built {
  * then `tail` live chars that cannot merge. Deleting a pair's live char lets
  * it merge with its ContentDeleted neighbour in cleanup, one splice per pair.
  */
-export function mergeGroupFrames(groups: number, tail: number): Uint8Array[] {
+function mergeGroupFrames(groups: number, tail: number): Uint8Array[] {
   const total = 2 * groups + tail;
   const right = (i: number): Id | null => {
     const k = i < 2 * groups ? Math.floor(i / 2) : groups + (i - 2 * groups);
