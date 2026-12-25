@@ -6,7 +6,7 @@ vi.mock("@myriaddreamin/typst.ts", async (original) => ({
   createTypstCompiler: () => {
     const files: Record<string, string> = {};
     return {
-      init: async () => {},
+      init: (options: { beforeBuild: ((stage: null, ctx: null) => Promise<void>)[] }) => start(options.beforeBuild.at(-1)!),
       reset: async () => {},
       withIncrementalServer: (run: (server: object) => Promise<void>) => run({ setAttachDebugInfo() {}, reset() {} }),
       addSource: (path: string, text: string) => void (files[path] = text),
@@ -20,8 +20,11 @@ vi.mock("@myriaddreamin/typst.ts", async (original) => ({
 }));
 
 const NO_FILE = vi.hoisted(() => "failed to load file (access denied), hints: cannot read file outside of project root");
+/** Starts the compiler; may run the step that adds the Noto Sans faces. */
+let start: (addNoto: (stage: null, ctx: null) => Promise<void>) => Promise<void>;
 const LOAD_FAILED = "Could not load the project's files. Try again.";
-/** Answers files-all; the worker's font requests all fail. */
+/** Answer the fonts and files-all. */
+let fonts: () => Promise<Response>;
 let server: (signal: AbortSignal) => Promise<Response>;
 let makePdf: typeof import("@/hooks/useTypstCompiler").makePdf;
 const onOffline = vi.fn();
@@ -50,12 +53,14 @@ beforeEach(async () => {
   vi.useFakeTimers();
   vi.resetModules();
   onOffline.mockClear();
+  start = async () => {};
+  fonts = unreachable;
   for (const method of ["error", "warn"] as const) vi.spyOn(console, method).mockImplementation(() => {});
   const worker = {} as { onmessage?: (e: { data: unknown }) => void };
   const page = { postMessage: (data: unknown) => worker.onmessage?.({ data }) } as unknown as typeof worker;
   vi.stubGlobal("self", Object.assign(page, { location: { origin: "http://localhost" } }));
   vi.stubGlobal("fetch", (url: string, init?: RequestInit) =>
-    url.endsWith("/files-all") && !init?.signal?.aborted ? server(init!.signal!) : unreachable(),
+    url.endsWith("/files-all") && !init?.signal?.aborted ? server(init!.signal!) : fonts(),
   );
   vi.stubGlobal("Worker", function () {
     return Object.assign(worker, { postMessage: (data: unknown) => page.onmessage?.({ data }) });
@@ -126,4 +131,19 @@ it("forgets the copy of a file that has become too large", async () => {
 it("works with a server that doesn't say what it left out", async () => {
   server = async () => Response.json({ files: [{ path: "main.typ", content: "loaded", binary: false }] });
   expect(await pdf()).toEqual({ "/main.typ": "typed" });
+});
+
+it.each([
+  ["the compiler", "compiler", () => (start = unreachable)],
+  ["a font, for lack of a connection,", "compiler", () => (start = (addNoto) => addNoto(null, null))],
+  ["the project's files", "files", () => (server = unreachable)],
+  ["the project's files, after they had been,", "files", async () => (await openProject(), (server = unreachable))],
+  ["no Noto Sans, which the server doesn't have,", undefined, () => ((start = (addNoto) => addNoto(null, null)), (fonts = async () => new Response("", { status: 404 })))],
+])("says when %s could not be loaded, rather than calling it an error in the document", async (_, notLoaded, fail) => {
+  server = online;
+  await fail();
+  const replies = vi.fn();
+  Object.assign(new Worker(""), { onmessage: replies }).postMessage({ type: "compile", projectId: "p", needsMount: true, mainFilePath: "main.typ" });
+  await vi.advanceTimersByTimeAsync(5000);
+  expect(replies.mock.lastCall![0].data).toMatchObject(notLoaded ? { type: "error", notLoaded } : { success: true });
 });

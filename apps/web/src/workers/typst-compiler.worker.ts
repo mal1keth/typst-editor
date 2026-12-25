@@ -19,6 +19,12 @@ let compiler: TypstCompiler | null = null;
 let mounted = false;
 /** The files-all URL whose files are in the compiler. */
 let loadedUrl = "";
+/** The compiler or the project's files could not be downloaded. */
+class LoadError extends Error {
+  constructor(readonly what: "compiler" | "files", cause: unknown) {
+    super(cause instanceof Error ? cause.message : String(cause), { cause });
+  }
+}
 /** What the compiler says, with a hint about a project root, when it was not given a file; it doesn't name the file. */
 const NO_FILE = "failed to load file (access denied)";
 /** What to say instead when the server left files out as too large ("" if it didn't). */
@@ -144,8 +150,9 @@ async function fetchFont(name: string, url: string): Promise<Uint8Array> {
 }
 
 /**
- * Fetch the bundled Noto Sans faces. Never rejects: faces that fail are left
- * out with one warning, and the compiler still builds with the defaults.
+ * Fetch the bundled Noto Sans faces. Faces the server doesn't have are left out
+ * with one warning, and the compiler still builds with the defaults. Rejects only
+ * when the connection fails, as fetchTextFonts does.
  */
 async function fetchBundledFonts(): Promise<Uint8Array[]> {
   const results = await Promise.allSettled(
@@ -155,6 +162,7 @@ async function fetchBundledFonts(): Promise<Uint8Array[]> {
   const failures: string[] = [];
   for (const r of results) {
     if (r.status === "fulfilled") fonts.push(r.value);
+    else if (r.reason instanceof TypeError) throw r.reason; // what fetch reports without a connection
     else failures.push(r.reason instanceof Error ? r.reason.message : String(r.reason));
   }
   if (failures.length > 0) {
@@ -168,7 +176,7 @@ async function fetchBundledFonts(): Promise<Uint8Array[]> {
  * New CM Math, DejaVu Sans Mono) from our own origin (apps/web/src/assets/typst-fonts,
  * content-hashed under /assets/), not jsDelivr. Started early so they arrive
  * while the wasm module does. These fonts are required: any failure rejects, so
- * compiler init fails and is retried on the next compile.
+ * compiler init fails and is tried again later (see useTypstCompiler).
  */
 function fetchTextFonts(): Promise<Uint8Array[]> {
   return Promise.all(TEXT_FONT_URLS.map((url, i) => fetchFont(TEXT_FONT_FILES[i], url)));
@@ -222,7 +230,7 @@ async function ensureIncr(c: TypstCompiler) {
   return incr;
 }
 
-/** The compiler, created on first use. A failed start is tried again by the next compile. */
+/** The compiler, created on first use. After a failed start the page replaces the worker. */
 async function ensureCompiler(perf: PerfLog | null): Promise<TypstCompiler> {
   if (compiler) return compiler;
   const init = perf?.begin("tp:worker:init");
@@ -233,6 +241,7 @@ async function ensureCompiler(perf: PerfLog | null): Promise<TypstCompiler> {
   const textFonts = fetchTextFonts();
   textFonts.catch(() => {}); // reported by loadTextFonts, not as an unhandled rejection
   const bundledFonts = fetchBundledFonts();
+  bundledFonts.catch(() => {});
 
   const c = createTypstCompiler();
   await c.init({
@@ -317,30 +326,29 @@ async function doMount(
     onOffline();
     return false;
   }
+  if (!data) throw new LoadError("files", "Could not load the project's files.");
   mounted = false;
 
   jump.mount(rawCompiler(c));
   const vfsAdd = perf?.begin("tp:worker:vfs-add");
-  if (data) {
-    // One entry per path, the last one (guards against server dupes)
-    for (const file of new Map(data.files.map((f) => [f.path, f])).values()) {
-      const vfsPath = "/" + file.path;
-      if (file.binary) {
-        c.mapShadow(vfsPath, await base64ToBytes(file.content));
-      } else {
-        c.addSource(vfsPath, file.content);
-        jump.setSource(file.path, file.content);
-      }
+  // One entry per path, the last one (guards against server dupes)
+  for (const file of new Map(data.files.map((f) => [f.path, f])).values()) {
+    const vfsPath = "/" + file.path;
+    if (file.binary) {
+      c.mapShadow(vfsPath, await base64ToBytes(file.content));
+    } else {
+      c.addSource(vfsPath, file.content);
+      jump.setSource(file.path, file.content);
     }
-    loadedUrl = url;
-    const { tooLarge = [], maxBinaryBytes = 0 } = data;
-    // A smaller file may have been there before.
-    for (const path of tooLarge) c.unmapShadow("/" + path);
-    const limit = `${maxBinaryBytes / 2 ** 20} MB`;
-    leftOut = tooLarge.length ? `failed to load file: it doesn't exist, or is one of those over ${limit}, which are left out: ${tooLarge.join(", ")}` : "";
   }
+  loadedUrl = url;
+  const { tooLarge = [], maxBinaryBytes = 0 } = data;
+  // A smaller file may have been there before.
+  for (const path of tooLarge) c.unmapShadow("/" + path);
+  const limit = `${maxBinaryBytes / 2 ** 20} MB`;
+  leftOut = tooLarge.length ? `failed to load file: it doesn't exist, or is one of those over ${limit}, which are left out: ${tooLarge.join(", ")}` : "";
   vfsAdd?.end();
-  mount?.end(mountStats(data?.files ?? []));
+  mount?.end(mountStats(data.files));
 
   mounted = true;
   return true; // signals "just mounted"
@@ -353,15 +361,16 @@ async function handleMessage(e: MessageEvent) {
 
   try {
     if (msg.type === "compile") {
-      const c = await ensureCompiler(perf);
-      self.postMessage({ id: msg.id, type: "started" });
-
+      const c = await ensureCompiler(perf).catch((e) => {
+        throw new LoadError("compiler", e);
+      });
       // Mount files if requested (first compile, or files changed)
       let offline = false;
       const justMounted = await doMount(
         c, msg.projectId, msg.shareToken, msg.templateSlug, perf, msg.pdf, msg.needsMount,
         msg.allowOffline ? () => { offline = true; } : undefined,
       );
+      self.postMessage({ id: msg.id, type: "started" });
 
       // Reset after mount to clear accumulated addSource tracking state.
       // This prevents false "duplicate label" errors from typst.ts 0.7.0-rc2.
@@ -474,7 +483,8 @@ async function handleMessage(e: MessageEvent) {
     let errorMsg = err?.message || String(err);
     const rawMessages = [...errorMsg.matchAll(/message:\s*"([^"]+)"/g)].map(m => m[1]);
     if (rawMessages.length > 0) errorMsg = rawMessages.join("\n");
-    self.postMessage({ id: msg.id, type: "error", error: errorMsg, ...(perf && { perf: perf.report() }) });
+    const notLoaded = caught instanceof LoadError ? caught.what : undefined;
+    self.postMessage({ id: msg.id, type: "error", error: errorMsg, notLoaded, ...(perf && { perf: perf.report() }) });
   }
 }
 

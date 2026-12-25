@@ -63,6 +63,13 @@ describe("useSourceJump open race", () => {
     expect(h.handleOpenFile).toHaveBeenCalledWith("b", "BB");
   });
 
+  it("opens a file that is still loading with the compiled text", async () => {
+    const h = await setup();
+    useProjectStore.setState({ activeFilePath: "a", activeFileContent: null });
+    await act(async () => h.out.current!.jumpToSource({ path: "a", offset: 0, compiledText: "AA", focus: false }));
+    expect(h.handleOpenFile).toHaveBeenCalledWith("a", "AA");
+  });
+
   it("drops the answer when openFileInstant ran in between", async () => {
     const h = await setup();
     await act(async () => h.out.current!.onPageClick!({ page: 0, x: 1, y: 2 } as never, "mouse", 1));

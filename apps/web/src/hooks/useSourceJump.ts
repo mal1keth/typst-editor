@@ -56,7 +56,8 @@ export function useSourceJump({ jumpFromClick, locateCursor, allFiles, activeFil
     const cur = latest.current;
     if (!cur.allFiles.some((f) => f.path === jump.path)) return;
     lastJumpRef.current = { jump, at: Date.now() };
-    if (jump.path !== cur.activeFilePath) cur.handleOpenFile(jump.path, jump.compiledText);
+    // One whose text is still loading opens with the compiled text too.
+    if (jump.path !== cur.activeFilePath || useProjectStore.getState().activeFileContent === null) cur.handleOpenFile(jump.path, jump.compiledText);
     setPendingJump({ ...jump, seq: ++seqRef.current });
   }, []);
 

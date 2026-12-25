@@ -43,10 +43,10 @@ describe("projectStore sources", () => {
     expect(store().readOnly).toBe(true);
   });
 
-  it("reports a failed load and shows an unreadable file as empty", async () => {
+  it("reports a failed load and never shows an unreadable file as empty", async () => {
     vi.mocked(api.files.get).mockRejectedValue(new Error("gone"));
     await store().loadProject("own");
-    expect(store()).toMatchObject({ activeFilePath: "main.typ", activeFileContent: "", loadError: null });
+    expect(store()).toMatchObject({ activeFilePath: "main.typ", activeFileContent: null, openFailures: 1, loadError: null });
     const error = new ApiError("No access", 403);
     vi.mocked(api.projects.get).mockRejectedValue(error);
     await store().loadProject("own");

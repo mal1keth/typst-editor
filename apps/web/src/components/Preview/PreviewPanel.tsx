@@ -32,9 +32,13 @@ import { PresentView } from "./PresentView";
 import { ZoomMenu } from "./ZoomMenu";
 import { centringInset, clampZoom, fitZoom, gestureZoom, pointToKeep, scrollToKeep, stepZoomPreset, wheelDeltaPixels, wheelZoomFactor, type KeptPoint, type ZoomFit } from "./zoom";
 
+const STILL_LOADING = "The preview is still loading. Trying again…";
+
 interface PreviewPanelProps {
   error: string | null;
   compiling: boolean;
+  /** Something the preview needs could not be loaded; it is tried again by itself. */
+  retrying: boolean;
   pages: PageInfo[];
   doc: RenderDoc | null;
   /** A plain click on a page (Typst pt from the page's top-left). */
@@ -120,6 +124,7 @@ interface SafariGestureEvent extends UIEvent {
 export const PreviewPanel = memo(function PreviewPanel({
   error,
   compiling,
+  retrying,
   pages,
   doc,
   onPageClick,
@@ -917,6 +922,11 @@ export const PreviewPanel = memo(function PreviewPanel({
           Error
         </div>
       )}
+      {retrying && !error && pages.length > 0 && (
+        <div role="status" className="absolute right-5 top-3 z-10 rounded-control border border-raised-edge bg-raised px-2 text-[13px] leading-6 text-muted">
+          {STILL_LOADING}
+        </div>
+      )}
 
       {/* Zoom stays visible while focused, so keyboard users never tab into hidden controls,
           and while its menu is open: Safari doesn't focus a button that is clicked. */}
@@ -1001,9 +1011,9 @@ export const PreviewPanel = memo(function PreviewPanel({
         </div>
       )}
 
-      {!compiling && !error && pages.length === 0 && (
-        <div className="flex h-full items-center justify-center text-[13px] text-subtle">
-          Start typing to see preview
+      {!error && pages.length === 0 && (
+        <div role="status" className="flex h-full items-center justify-center text-center text-[13px] text-subtle">
+          {retrying ? STILL_LOADING : compiling ? "Loading the preview…" : "Start typing to see preview"}
         </div>
       )}
       </div>

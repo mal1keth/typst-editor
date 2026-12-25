@@ -3,11 +3,13 @@ import {
   createTypstRenderer,
   type TypstRenderer,
 } from "@myriaddreamin/typst.ts";
+import * as rendererModule from "@myriaddreamin/typst-ts-renderer";
 import type { PageInfo } from "@myriaddreamin/typst.ts/dist/esm/internal.types.mjs";
 import type { FileEntry } from "@/lib/api";
 import { perf } from "@/lib/perf";
 import { rendererWasmUrl } from "@/lib/typst-wasm";
 import { compileDelay, trapAction } from "@/lib/compile-schedule";
+import { retryLater } from "@/lib/retryLater";
 import type { JumpTarget, PreviewPosition, TextBox } from "@/lib/jump";
 import { openLiveDoc, runOnRenderer, type LiveDoc, type RenderDoc } from "@/lib/render-doc";
 
@@ -16,6 +18,13 @@ export const TYPST_VERSION = "0.14";
 
 // A trapped WASM instance cannot be reused, so the worker is replaced.
 const TRAP = /unreachable|RuntimeError|memory access out of bounds|panicked|recursive use of an object/i;
+
+/** The compiler, the renderer or the project's files could not be loaded. Says nothing about the document. */
+class LoadError extends Error {
+  constructor(message: string, readonly needsNewWorker: boolean) {
+    super(message);
+  }
+}
 
 export interface CompilerDiagnostic {
   severity: "error" | "warning";
@@ -31,7 +40,10 @@ function getRenderer(): Promise<TypstRenderer> {
   const promise = (async () => {
     const init = perf?.begin("tp:renderer-init");
     const renderer = createTypstRenderer();
-    await runOnRenderer(renderer, () => renderer.init({ getModule: () => rendererWasmUrl }));
+    // Its script comes with this one: loaded by itself, Safari may remember that it failed until the page is reloaded.
+    await runOnRenderer(renderer, () =>
+      renderer.init({ getModule: () => rendererWasmUrl, getWrapper: async () => rendererModule }),
+    );
     init?.end();
     return renderer;
   })();
@@ -79,9 +91,11 @@ const workerPending = new Map<
 >();
 let workerNextId = 0;
 
-/** Rejects every request in flight, so callers don't hang forever. */
-function rejectPending(message: string) {
-  for (const { reject } of workerPending.values()) reject(new Error(message));
+/** Drops the worker and rejects every request in flight, so callers don't hang forever. */
+function dropWorker(reason: Error) {
+  workerInstance?.terminate();
+  workerInstance = null;
+  for (const { reject } of workerPending.values()) reject(reason);
   workerPending.clear();
 }
 
@@ -101,39 +115,41 @@ function getWorker(): Worker {
     if (!handler) return;
     if (data.type === "started") return handler.onStarted();
     workerPending.delete(id);
-    if (data.type === "error") handler.reject(new Error(data.error));
-    else handler.resolve(data);
+    if (data.type !== "error") handler.resolve(data);
+    else handler.reject(data.notLoaded ? new LoadError(data.error, data.notLoaded === "compiler") : new Error(data.error));
   };
 
   workerInstance.onerror = (e) => {
+    // Its script could not be loaded: this worker will never answer.
     console.error("Compiler worker error:", e);
-    rejectPending("Worker error");
+    dropWorker(new LoadError("Worker error", true));
   };
 
   return workerInstance;
 }
 
 const INIT_TIMEOUT_MS = 300_000;
+const SLOW_SCRIPT_MS = 250;
 
 function sendToWorker(msg: Record<string, unknown> & { type: string }, timeoutMs = 60000): Promise<WorkerReply> {
   return new Promise((resolve, reject) => {
     const id = workerNextId++;
     let timer: ReturnType<typeof setTimeout>;
-    const giveUpAfter = (ms: number, message: string) => {
+    const giveUpAfter = (ms: number, reason: Error) => {
       timer = setTimeout(() => {
-        if (workerPending.delete(id)) reject(new Error(message));
+        if (workerPending.delete(id)) reject(reason);
       }, ms);
     };
-    // A compile has two phases: the compiler download/instantiate gets INIT_TIMEOUT_MS;
+    // A compile has two phases: downloading the compiler and the project's files gets INIT_TIMEOUT_MS;
     // the compile timeout only starts once the worker reports "started".
-    if (msg.type === "compile") giveUpAfter(INIT_TIMEOUT_MS, "Compiler load timed out");
-    else giveUpAfter(timeoutMs, "Worker request timed out");
+    if (msg.type === "compile") giveUpAfter(INIT_TIMEOUT_MS, new LoadError("Compiler load timed out", true));
+    else giveUpAfter(timeoutMs, new Error("Worker request timed out"));
     workerPending.set(id, {
       resolve: (v) => { clearTimeout(timer); resolve(v); },
       reject: (e) => { clearTimeout(timer); reject(e); },
       onStarted: () => {
         clearTimeout(timer);
-        giveUpAfter(timeoutMs, "Compile timed out");
+        giveUpAfter(timeoutMs, new Error("Compile timed out"));
       },
     });
     getWorker().postMessage({ id, ...msg });
@@ -141,10 +157,14 @@ function sendToWorker(msg: Record<string, unknown> & { type: string }, timeoutMs
 }
 
 function resetWorker() {
-  workerInstance?.terminate();
-  workerInstance = null;
-  rejectPending("Worker reset");
+  dropWorker(new Error("Worker reset"));
   workerNextId = 0;
+}
+
+/** Whether the page's own script took long to arrive. The compiler and its fonts are some forty times as large. */
+function onSlowLink(): boolean {
+  const [script] = performance.getEntriesByName(import.meta.url) as PerformanceResourceTiming[];
+  return !!script && script.responseEnd - script.responseStart > SLOW_SCRIPT_MS;
 }
 
 /** Start the compiler worker's WASM init and the renderer now, in parallel with the project fetch. */
@@ -170,10 +190,14 @@ export function useTypstCompiler(
   mainFilePath?: string,
   shareToken?: string,
   templateSlug?: string,
-  projectReady: boolean = true,
+  projectLoaded: boolean = true,
+  /** Nothing is still loading in the editor; matters on a slow link only. */
+  textSettled: boolean = true,
 ) {
   const [error, setError] = useState<string | null>(null);
   const [compiling, setCompiling] = useState(false);
+  /** Compiles in a row that failed because something could not be loaded. */
+  const [loadFailures, setLoadFailures] = useState(0);
   const [diagnostics, setDiagnostics] = useState<CompilerDiagnostic[]>([]);
   const [pages, setPages] = useState<PageInfo[]>([]);
   const [doc, setDoc] = useState<RenderDoc | null>(null);
@@ -210,6 +234,8 @@ export function useTypstCompiler(
   const needsMountRef = useRef(true);
   const needsResetRef = useRef(true);
 
+  const [slow] = useState(onSlowLink);
+  const projectReady = projectLoaded && (textSettled || !slow);
   const projectReadyRef = useRef(projectReady);
   projectReadyRef.current = projectReady;
   const waitingForProjectRef = useRef(false);
@@ -228,6 +254,15 @@ export function useTypstCompiler(
     needsResetRef.current = true;
     forceFullRef.current = true;
   }, []);
+
+  // A failed load is tried again by itself: in Manual mode nothing else compiles.
+  useEffect(() => {
+    if (!loadFailures) return;
+    return retryLater(loadFailures, () => {
+      prewarm();
+      triggerCompile();
+    });
+  }, [loadFailures, triggerCompile]);
 
   const addDiagnostics = useCallback((added: Omit<CompilerDiagnostic, "timestamp">[]) => {
     const timestamp = Date.now();
@@ -267,8 +302,12 @@ export function useTypstCompiler(
     setCompileSeq((s) => s + 1);
   }, [mainFile, restartWorker, replaceLive]);
 
-  // Start compiler + renderer initialisation at mount, before the project is known
-  useEffect(prewarm, []);
+  // Start compiler + renderer initialisation at mount, before the project is known; on a slow link once
+  // the project and the open file are there, which would otherwise wait behind them
+  const mayLoad = !slow || projectReady;
+  useEffect(() => {
+    if (mayLoad) prewarm();
+  }, [mayLoad]);
 
   // A compile requested before the project was known runs once it is
   useEffect(() => {
@@ -334,10 +373,18 @@ export function useTypstCompiler(
         lastCompileMsRef.current = performance.now() - t0;
 
         if (needsMount) needsMountRef.current = false;
+        const allLoaded = () => {
+          setLoadFailures(0);
+          // Files loaded at last don't have what was typed meanwhile: compile once more, with the editor's text.
+          if (needsMount && loadFailures > 0) compileGuardRef.current.pending = true;
+        };
         if (needsReset) needsResetRef.current = false;
 
         if (result.success && result.result) {
-          const r = await getRenderer();
+          const r = await getRenderer().catch((e) => {
+            throw new LoadError(`Preview renderer: ${e}`, false);
+          });
+          allLoaded();
           const pagesInfo = perf?.begin("tp:pages-info");
           let live: LiveDoc | null = null;
           let fullFailed = false;
@@ -395,6 +442,7 @@ export function useTypstCompiler(
           });
           setError(null);
         } else {
+          allLoaded();
           // If the user typed more while compiling, this result is stale.
           if (compileGuardRef.current.pending) {
             perf?.mark("tp:stale-skip", { seq });
@@ -424,9 +472,13 @@ export function useTypstCompiler(
             return;
           }
         }
-        if (message === "Compile timed out" || message === "Compiler load timed out") {
-          restartWorker();
+        if (err instanceof LoadError) {
+          console.warn("Preview not loaded, trying again later:", message);
+          if (err.needsNewWorker) restartWorker();
+          setLoadFailures((n) => n + 1);
+          return;
         }
+        if (message === "Compile timed out") restartWorker();
         if (message !== "Worker reset") {
           perf?.mark("tp:compile-error", { seq, message });
           setError(message);
@@ -516,7 +568,8 @@ export function useTypstCompiler(
   return {
     otherReferences,
     error,
-    compiling,
+    compiling: compiling || !projectReady,
+    retrying: loadFailures > 0,
     diagnostics,
     clearDiagnostics,
     pages,
