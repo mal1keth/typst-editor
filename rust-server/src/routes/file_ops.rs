@@ -443,17 +443,11 @@ async fn duplicate(
 mod tests {
     use super::*;
     use crate::auth::jwt::{sign_session, SESSION_TTL_SECS};
-    use crate::config::Config;
+    use crate::state::tests::test_state;
     use axum::body::Body;
     use axum::http::Request;
     use http_body_util::BodyExt;
     use tower::ServiceExt;
-
-    fn test_state(dir: &std::path::Path) -> AppState {
-        let data = dir.to_string_lossy().into_owned();
-        let config = Config::from_lookup(move |k| (k == "DATA_DIR").then(|| data.clone())).unwrap();
-        AppState::new(config).unwrap()
-    }
 
     async fn setup(st: &AppState) {
         st.db

@@ -141,12 +141,7 @@ pub async fn require_project_access(
 mod tests {
     use super::*;
     use crate::auth::jwt::{sign_connect, sign_session, SESSION_TTL_SECS};
-    use crate::config::Config;
-
-    fn state(dir: &std::path::Path) -> AppState {
-        let data = dir.to_string_lossy().into_owned();
-        AppState::new(Config::from_lookup(move |k| (k == "DATA_DIR").then(|| data.clone())).unwrap()).unwrap()
-    }
+    use crate::state::tests::test_state as state;
 
     async fn sql(st: &AppState, q: &'static str) {
         st.db.call(move |c| Ok(c.execute_batch(q)?)).await.unwrap();

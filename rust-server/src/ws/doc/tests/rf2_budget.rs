@@ -4,27 +4,6 @@ use super::rf_helpers::*;
 use super::*;
 use crate::ws::budget::BudgetRefusal;
 
-async fn attach_as(tx: &mpsc::UnboundedSender<DocCmd>, id: u64, identity: &str, seq_key: &str) -> Sock {
-    let (out, rx) = mpsc::unbounded_channel();
-    let conn = ConnInit {
-        id,
-        out,
-        queued: Arc::new(AtomicUsize::new(0)),
-        permission: Permission::Write,
-        user: None,
-        identity: identity.into(),
-        seq_key: seq_key.into(),
-        owner_sid: format!("sid:{seq_key}"),
-        revoke: Default::default(),
-        wire: crate::ws::wire::Wire::V2,
-        resume: None,
-    };
-    let (reply, r) = oneshot::channel();
-    tx.send(DocCmd::Attach { conn, missing: false, reply }).unwrap();
-    assert_eq!(r.await.unwrap(), AttachReply::Attached);
-    Sock { id, rx, seen: Vec::new() }
-}
-
 fn server_client(sync: &Value) -> u64 {
     let (d, _) = client(sync, 50);
     let c = d.transact().state_vector().iter().next().map(|(c, _)| c.get()).unwrap();
@@ -44,8 +23,8 @@ async fn rf2_links_identity_cooldown_is_per_link() {
         process_capacity_ms=1000000,process_refill_ms=1000000";
     let w1 = world();
     let (tx1, budgets) = spawn_doc_with(&w1, 1, 60_000, 60_000, NO_DEBT, None, None);
-    let mut atk = attach_as(&tx1, 1, "links:owner:lA", "anon:atkAAAA1").await;
-    let mut same = attach_as(&tx1, 2, "links:owner:lA", "anon:honAAAA1").await;
+    let mut atk = attach_as(&tx1, 1, "links:owner:lA", "anon:atkAAAA1", Permission::Write).await;
+    let mut same = attach_as(&tx1, 2, "links:owner:lA", "anon:honAAAA1", Permission::Write).await;
     let s = atk.next_of("sync").await.unwrap();
     same.next_of("sync").await.unwrap();
     send(&tx1, &atk, frame(&siblings(server_client(&s), 9001, 1001), Some(1), None, None));
@@ -58,8 +37,8 @@ async fn rf2_links_identity_cooldown_is_per_link() {
 
     let w2 = world();
     let (tx2, _) = spawn_doc_with(&w2, 1, 100, 60_000, NO_DEBT, Some(budgets.clone()), None);
-    let mut atk2 = attach_as(&tx2, 3, "links:owner:lA", "anon:atkAAAA2").await;
-    let mut other = attach_as(&tx2, 4, "links:owner:lB", "anon:othAAAA1").await;
+    let mut atk2 = attach_as(&tx2, 3, "links:owner:lA", "anon:atkAAAA2", Permission::Write).await;
+    let mut other = attach_as(&tx2, 4, "links:owner:lB", "anon:othAAAA1", Permission::Write).await;
     let s2 = atk2.next_of("sync").await.unwrap();
     let so = other.next_of("sync").await.unwrap();
     send(&tx2, &atk2, frame(&siblings(server_client(&s2), 9002, 1001), Some(1), None, None));

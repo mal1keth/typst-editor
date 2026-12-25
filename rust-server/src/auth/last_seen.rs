@@ -89,14 +89,9 @@ pub(crate) async fn touch_last_seen_at(state: &AppState, user_id: &str, now: i64
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::Config;
+    use crate::state::tests::test_state as state;
 
     const H: i64 = LAST_SEEN_INTERVAL_MS;
-
-    fn state(dir: &std::path::Path) -> AppState {
-        let data = dir.to_string_lossy().into_owned();
-        AppState::new(Config::from_lookup(move |k| (k == "DATA_DIR").then(|| data.clone())).unwrap()).unwrap()
-    }
 
     async fn seen(state: &AppState, id: &str) -> Option<String> {
         let id = id.to_owned();

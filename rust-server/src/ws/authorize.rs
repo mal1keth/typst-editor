@@ -183,15 +183,23 @@ pub async fn authorize_ws(
 pub(crate) mod tests {
     use super::*;
     use crate::auth::jwt::sign_session;
-    use crate::config::Config;
+    pub(crate) use crate::state::tests::test_state as state;
     use crate::state::AppState;
+    use crate::ws::CollabDeps;
 
     pub(crate) const PROJECT: &str = "proj1";
 
-    pub(crate) fn state(dir: &Path) -> AppState {
-        let data = dir.to_string_lossy().into_owned();
-        let config = Config::from_lookup(move |k| (k == "DATA_DIR").then(|| data.clone())).unwrap();
-        AppState::new(config).unwrap()
+    /// What `state`'s collab runs with, and no apply processes.
+    pub(crate) fn collab_deps(state: &AppState) -> CollabDeps {
+        CollabDeps {
+            config: state.config.clone(),
+            db: state.db.clone(),
+            storage: state.storage.clone(),
+            thumbnails: state.thumbnails.clone(),
+            locks: state.project_locks.clone(),
+            shutdown: state.shutdown.clone(),
+            pool: None,
+        }
     }
 
     /// owner (real), writer and reader (collaborators), stranger, guest (owns OTHER's twin

@@ -121,16 +121,7 @@ async fn quiet_world(test_limits: &str, silent: &'static str) -> (Real, Arc<Cmds
     let w = real_with(60_000, test_limits).await;
     let cmds: Arc<Cmds> = Arc::default();
     let c = cmds.clone();
-    let deps = CollabDeps {
-        config: w.state.config.clone(),
-        db: w.state.db.clone(),
-        storage: w.state.storage.clone(),
-        thumbnails: w.state.thumbnails.clone(),
-        locks: w.state.project_locks.clone(),
-        shutdown: w.state.shutdown.clone(),
-        pool: None,
-    };
-    let collab = Collab::with_spawner(deps, Arc::new(move |s: ActorSpawn| quiet_actor(s, c.clone(), silent)));
+    let collab = Collab::with_spawner(collab_deps(&w.state), Arc::new(move |s: ActorSpawn| quiet_actor(s, c.clone(), silent)));
     (Real { collab, ..w }, cmds)
 }
 

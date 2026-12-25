@@ -38,32 +38,12 @@ fn slow_actor(spawn: ActorSpawn, log: Arc<Mutex<Vec<String>>>) {
 /// reaches the actor.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rf2_revoke_during_open_closes_the_socket() {
-    let dir = tempfile::tempdir().unwrap();
-    let state = state(dir.path());
-    seed(&state).await;
-    let root = state.storage.projects_dir().join(PROJECT);
-    std::fs::create_dir_all(&root).unwrap();
-    std::fs::write(root.join("main.typ"), "hello").unwrap();
-    let deps = CollabDeps {
-        config: state.config.clone(),
-        db: state.db.clone(),
-        storage: state.storage.clone(),
-        thumbnails: state.thumbnails.clone(),
-        locks: state.project_locks.clone(),
-        shutdown: state.shutdown.clone(),
-        pool: None,
-    };
+    let (_dir, state) = limited_state(5_000, "").await;
     let log: Arc<Mutex<Vec<String>>> = Arc::default();
     let l = log.clone();
-    let collab = Collab::with_spawner(deps, Arc::new(move |s: ActorSpawn| slow_actor(s, l.clone())));
-    let d = prepare(
-        &state,
-        &format!("/ws/yjs/{PROJECT}/main.typ"),
-        Some("v=2&shareToken=wl&session=anonAAAA1"),
-        &HeaderMap::new(),
-        None,
-    )
-    .await;
+    let collab = Collab::with_spawner(collab_deps(&state), Arc::new(move |s: ActorSpawn| slow_actor(s, l.clone())));
+    let path = format!("/ws/yjs/{PROJECT}/main.typ");
+    let d = decide(&state, &path, "v=2&shareToken=wl&session=anonAAAA1", None).await;
     assert_eq!(d.as_ref().ok().and_then(|a| a.auth.link_id.clone()).as_deref(), Some("l2"));
     let mut c = start(&collab, d);
     tokio::time::sleep(Duration::from_millis(200)).await;

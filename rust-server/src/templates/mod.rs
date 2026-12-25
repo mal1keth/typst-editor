@@ -252,12 +252,7 @@ pub async fn hand_over_templates_if_owner(state: &AppState, user_id: &str, githu
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    pub(crate) fn test_state(dir: &std::path::Path) -> AppState {
-        let data = dir.to_string_lossy().into_owned();
-        let config = Config::from_lookup(move |k| (k == "DATA_DIR").then(|| data.clone())).unwrap();
-        AppState::new(config).unwrap()
-    }
+    use crate::state::tests::test_state;
 
     #[test]
     fn slug_validation() {
