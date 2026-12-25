@@ -165,8 +165,8 @@ fn delete_entry(conn: &Connection, id: &str) -> rusqlite::Result<u64> {
 }
 
 /// Delete the oldest history entries of a project once its history bytes exceed its budget, until they
-/// are at most 90 % of it (D-446.6); never the entry `keep_entry_id` (D-444.1). Candidates come 64 at a
-/// time. Returns how many entries were deleted.
+/// are at most 90 % of it (D-446.6), those of share-link visitors first (D-507.4);
+/// never the entry `keep_entry_id` (D-444.1). Candidates come 64 at a time. Returns how many entries were deleted.
 pub(crate) fn prune_project(
     conn: &rusqlite::Connection,
     project_id: &str,
@@ -189,7 +189,7 @@ pub(crate) fn prune_project(
         CANDIDATE_QUERIES.fetch_add(1, Ordering::Relaxed);
         let ids: Vec<String> = conn
             .prepare_cached(
-                "SELECT id FROM edit_history WHERE project_id = ?1 AND id != ?2 ORDER BY created_at, rowid LIMIT 64",
+                "SELECT id FROM edit_history WHERE project_id = ?1 AND id != ?2 ORDER BY user_id IS NOT NULL, created_at, rowid LIMIT 64",
             )?
             .query_map(params![project_id, keep_entry_id], |r| r.get(0))?
             .collect::<rusqlite::Result<_>>()?;
@@ -249,6 +249,7 @@ pub struct FileChange {
 #[derive(Debug, Clone)]
 pub struct RecordEdit {
     pub project_id: String,
+    /// None: somebody who came through a share link without an account.
     pub user_id: Option<String>,
     pub source: EditSource,
     pub files: Vec<FileChange>,
@@ -364,15 +365,16 @@ fn halved(edit: &RecordEdit) -> bool {
     matches!(&edit.files[..], [FileChange { old_content: Some(old), new_content: Some(new), .. }] if new.len() * 2 < old.len())
 }
 
-/// The group an edit joins by itself: its user's, open for five minutes from its first save. A revert ends it.
+/// The group an edit joins by itself, open for five minutes from its first save: its user's, or for an edit that
+/// came through a share link the one all such edits share. A revert ends it.
 fn open_group(c: &Connection, edit: &RecordEdit) -> rusqlite::Result<Option<String>> {
-    if edit.source != EditSource::Edit || edit.new_group || edit.user_id.is_none() || halved(edit) {
+    if edit.source != EditSource::Edit || edit.new_group || halved(edit) {
         return Ok(None);
     }
     let last: Option<(String, bool)> = c
         .prepare_cached(
             "SELECT h.group_id, h.source = 'edit' FROM edit_history h \
-             WHERE h.project_id = ?1 AND h.user_id = ?2 AND h.source IN ('edit', 'revert') \
+             WHERE h.project_id = ?1 AND h.user_id IS ?2 AND h.source IN ('edit', 'revert') \
              AND h.created_at > datetime('now', '-5 minutes') AND NOT EXISTS (SELECT 1 FROM edit_history o \
              WHERE o.group_id = h.group_id AND o.created_at <= datetime('now', '-5 minutes')) \
              ORDER BY h.created_at DESC, h.rowid DESC LIMIT 1",
@@ -1158,6 +1160,26 @@ mod tests {
         save(&db, "u", "", "x\n").await;
         let kept = db.call_blocking(|c| Ok(kept_texts(c))).unwrap();
         assert_eq!(kept, [some("", "typed for a while\n"), some("typed for a while\n", "x\n")]);
+    }
+
+    #[tokio::test]
+    async fn visitors_share_a_group_and_cannot_push_out_other_peoples_history() {
+        let (_d, db, _g) = db();
+        save(&db, "u", "a\n", "ab\n").await;
+        let visit = |old: &str, new: &str| RecordEdit { new_group: false, ..edit(vec![modify("main.typ", old, new)]) };
+        for (old, new) in [("ab\n", "abc\n"), ("abc\n", "abcd\n")] {
+            record_edit(&db, visit(old, new), None).await.unwrap();
+        }
+        db.call_blocking(|c| {
+            assert_eq!(kept_texts(c), [some("a\n", "ab\n"), some("ab\n", "abcd\n")]);
+            // Older than all visits, yet the visits go first.
+            c.execute("UPDATE edit_history SET created_at = '2026-01-01' WHERE user_id = 'u'", [])?;
+            let budget = exact_bytes(c) - 1;
+            assert_eq!(prune_project(c, "p", budget, 1, "none")?, 1);
+            assert_eq!(kept_texts(c), [some("a\n", "ab\n")]);
+            Ok(())
+        })
+        .unwrap();
     }
 
     /// The edit is planned, something else is recorded, then the plan is written.

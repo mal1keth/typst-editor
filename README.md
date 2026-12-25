@@ -45,7 +45,7 @@ Sign in with GitHub, import a repository as a project, or link a project to a re
 
 ### And the rest
 
-- Saves land in a per-project edit history. Browse the timeline and read what each group of edits changed in a file, or put a file back to an earlier version, a deleted one too.
+- Saves land in a per-project edit history. Browse the timeline and read what each group of edits changed in a file, or put a file back to an earlier version, a deleted one too. Edits made through a share link are in it as well.
 - Projects are multi-file, with a file tree: new files and folders, upload (or drag and drop), rename, move, duplicate, download, and pick which file is the main one. Import a whole project from a `.zip`, export one back out. Bring a LaTeX document, as a `.tex` file or a `.zip`, and get a Typst project ([docs/latex-import.md](docs/latex-import.md)).
 - The public gallery ships with 23 templates. Most are invoices, agreements and policies for Indian businesses (a GST tax invoice, an NDA under Indian law, a privacy policy set out around the DPDP Act). The rest are personal: a résumé, slides, a café menu, a birthday invitation. Copy one and start typing.
 - Share just the PDF: a public link that opens the finished document and nothing else. It shows a stored copy until you press **Update PDF**.
