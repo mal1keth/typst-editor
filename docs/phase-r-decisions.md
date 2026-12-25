@@ -2466,3 +2466,30 @@ A template deleted before this release comes back once at the next start and sta
 Why: seeding created every template whose slug no project had, so a deleted template returned at each restart. A
 table only adds to the schema (D-401); an older server ignores it and seeds the template again. Closes bug 4, which
 D-433 left open.
+
+## D-501: A public link that shows only a project's PDF
+Decision: `/pdf/{token}` answers with a stored PDF, shown in the browser (`inline`), with no page of ours around it.
+1. The PDF is a copy that the web app compiles and uploads: `POST /api/projects/{id}/pdf-link` makes the link, `PUT`
+   replaces the file behind it (404 when the link was removed, so a dialog left open can't bring it back). `GET` returns
+   `{token, updatedAt}` or null, `DELETE` removes link and file. The compile loads every file from the server first: the
+   worker's copies of files that aren't open may be old, and nobody would see that in what was published.
+   Compiling for the visitor would hand out the sources; compiling on the server would run strangers' documents.
+2. Its own table `pdf_links` (migration 4), one row per project. As a `share_links` row, an older server would take it
+   for a normal link after a rollback and hand out the sources.
+3. Who: the people who manage share links (`require_admin`), never guests. The link belongs to the project, not to the
+   person who made it, so removing that person (D-408.3) leaves it: it gives no access to the project, and any
+   remaining admin can remove it.
+4. The file is `DATA_DIR/pdf/<project id>`, outside the project's directory, so it is in no file list, ZIP, push or
+   history. The account's usage walk (D-440) adds it, one block at least, and an upload is charged to the uploader's
+   write budget (D-322). Writes use the atomic rename and hold the project's lock until they end, even when the client
+   leaves. Deleting the project or the account deletes the row (cascade) and then the file; a file whose removal
+   fails, or whose project an older server deleted, stays on disk with no address that opens it.
+5. Only a body starting with `%PDF-` is stored. The size limit is the 10 MiB every `/api/` request has: a larger one
+   would need its own way past the body limit, which bounds memory for all requests.
+6. The project's current name is the file name, and the only thing a visitor learns besides the PDF; the dialog says
+   so. The answer is `application/pdf` with `nosniff`, `Cache-Control: no-store` (no copy outlives the link), `X-Robots-Tag:
+   noindex` and `Referrer-Policy: no-referrer` (a link inside the PDF does not pass the address on). A removed and an
+   unknown token get the same plain 404. The file is opened while the database is held, so an old token can't open
+   the next link's file. The token is redacted in the request log like the others.
+7. Reads are limited to 300 a minute per IP, before the token is looked up. The other anonymous share routes have no
+   limit of their own; this one sends whole files. 300 leaves room for a class behind one address.

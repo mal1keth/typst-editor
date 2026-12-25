@@ -22,6 +22,8 @@ const REGISTER_IP_LIMIT: u32 = 10;
 const SET_PASSWORD_WINDOW_MS: u64 = 15 * MINUTE_MS;
 const SET_PASSWORD_IP_LIMIT: u32 = 10;
 const GUEST_CREATE_IP_LIMIT: u32 = 10;
+/// High enough for a class or an office behind one address (D-501).
+const PDF_READ_IP_LIMIT: u32 = 300;
 
 /// D-437: GitHub push, pull and the pull preview share one per-user limiter.
 pub const GITHUB_SYNC_PER_MINUTE: u32 = 20;
@@ -331,6 +333,11 @@ pub fn set_password_limit(state: &AppState, headers: &HeaderMap, peer: Option<So
 pub fn guest_create_limit(state: &AppState, headers: &HeaderMap, peer: Option<SocketAddr>) -> Result<(), AppError> {
     let check = ip_check(state, "guest-create-ip", headers, peer, GUEST_CREATE_IP_LIMIT, HOUR_MS);
     hit(state, &[check], "Too many new documents from your network. Try again later or sign in.")
+}
+
+pub fn pdf_read_limit(state: &AppState, headers: &HeaderMap, peer: Option<SocketAddr>) -> Result<(), AppError> {
+    let check = ip_check(state, "pdf-read-ip", headers, peer, PDF_READ_IP_LIMIT, MINUTE_MS);
+    hit(state, &[check], TOO_MANY_REQUESTS)
 }
 
 #[cfg(test)]

@@ -401,7 +401,7 @@ pub fn free_inodes(path: &Path) -> Option<u64> {
 }
 
 /// `None` for something that is not there (any more); other errors stay errors.
-fn if_present<T>(result: std::io::Result<T>) -> std::io::Result<Option<T>> {
+pub(crate) fn if_present<T>(result: std::io::Result<T>) -> std::io::Result<Option<T>> {
     match result {
         Ok(found) => Ok(Some(found)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -452,7 +452,10 @@ fn walk_checked(db: &Db, storage: &Storage, owner_id: &str) -> Result<Option<u64
     }
     let mut total = history;
     for id in ids {
-        let measured = storage.project_dir(&id).and_then(|d| tolerant_dir_usage(&d).map_err(AppError::from));
+        let measured = storage.project_dir(&id).and_then(|d| {
+            let pdf = storage.pdf_size(&id)?.map_or(0, |n| n.max(BLOCK)); // D-501
+            Ok(tolerant_dir_usage(&d)?.saturating_add(pdf))
+        });
         match measured {
             Ok(n) => total = total.saturating_add(n),
             Err(e) => {
