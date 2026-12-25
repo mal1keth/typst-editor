@@ -74,17 +74,6 @@ A paste or drop is its own undo step: `isolateBefore` and `isolateAfter` also st
 - `textSource(state)` (D-003) returns `text()` (the current Y.Text, which a rebuild replaces), `synced()` and `onSync(listener)`. Listeners run synchronously in the `sync` handler after the socket is marked synced, so their local writes go out in the same "send what the server lacks" step. A listener that throws is logged and cannot break sync handling. `yjs-setup` does not import from `editor-binding`.
 - Local changes are counted from the Y.Doc (D-006): `trackLocalChanges(doc)` listens to `update` events with `transaction.local`. Writes by the plugin, by undo and by D-005 are therefore counted and sent, and `applyLocalChange` no longer counts them itself.
 
-## Tests
-
-Web:
-- `apps/web/src/lib/collaboration/editor-binding.test.ts`: binding to a synced and an unsynced source, cursor kept across remote edits, a format-bar wrap against a concurrent edit, undo scope and `isolateHistory`, rebinding, destroy, read-only, surrogate-safe diffs, random rebinds, the failure paths (a throwing two-hunk bind, a throwing field, one repaired divergence, a second divergence that fails), the pre-sync cases (snapshot equal to the server, none equal and reported, no save and rebased, already contained), `isLocalUpdate`, and paste as its own undo step.
-- `apps/web/src/components/Editor/typstLanguage.test.ts`: with the real Typst parser, streams of remote multi-edit updates, a local multi-change edit, a two-hunk rebind and an edit at offset 0 plus the end all keep the editor, Y.Text and tree in step.
-- `apps/web/src/lib/lineEndings.test.ts`: CRLF and lone CR become LF, text without CR is unchanged.
-
-Server:
-- `apps/server/test/ws-editor-binding.test.ts`: real editors through the real client and websocket server: concurrent typing converges, a CRLF file reads and saves with LF, multi-change streams, reconnect with offline edits, cursor kept, format-bar wrap, undo after a remote edit, restarts (unsaved edits restored once, server's text wins, two-hunk difference), typing before the first sync, same-document reconnect, background takeover, undo after a rebuild, share links.
-- `apps/server/test/ws-text-source.test.ts`: `textSource` against the real server: `synced` and `onSync` timing, a new Y.Text after a rebuild, custom-origin writes and undo reach the disk, a co-writer's edit is not counted as local, throwing listeners and observers do not stop sync, unsubscribe, one `applyLocalChange` counts once, a server-wins rebuild counts nothing, and a CRLF file saved without "\r".
-
 ## Known limits
 
 - Undo history resets when the server's copy is rebuilt, since the editor rebinds to a new Y.Doc and a new UndoManager.

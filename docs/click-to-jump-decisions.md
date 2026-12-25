@@ -1,14 +1,10 @@
-# Swarm design log: preview click-to-jump (own typst.ts compiler build)
+# Decision log: preview click-to-jump (own typst.ts compiler build)
 
 Goal: clicking text in the live preview moves the editor cursor to that text's source, exactly as the
 Typst web app does, using Typst's own `typst_ide::jump_from_click` compiled into a patched typst.ts
-web compiler. Wave 1 (this file's J-leaves) builds and checks the patched compiler. The app wiring
-(worker, preview click, editor cursor) is a later wave, cut after the perf-fix branch
-`test/gallant-wing-28e422` merges, because that branch rewrites the same files.
-
-Only the root planner writes this file. A changed decision gets a new ID that says `Supersedes: D-xxx`.
-Note: the perf-fix swarm also keeps a `.swarm/` directory on its own branch. Before this branch goes
-to a PR, `.swarm/` moves to `docs/swarm/click-to-jump/` (planner's job), so the two never conflict.
+web compiler. Comments in `wasm/typst-ts-compiler` and in the web app's jump code cite these decisions as `D-0xx`.
+A changed decision gets a new ID that says `Supersedes: D-xxx`. "Applies to" names the build run's work items
+(J-1, W-4 and so on), which are not kept.
 
 ## D-001: Integration branch and workflow
 Decision: The integration branch is `feat/preview-click-to-jump` (worktree
@@ -270,8 +266,7 @@ commit that was built and tested, not the default branch's head. Accepted from J
 Applies to: J-7
 
 ## Round 2: PR #8 review fixes (2026-12-17)
-Records now live in `docs/swarm/click-to-jump/`; specs below are `specs/K-*.md`. The heavy lock script is
-outside the repo (path given in each brief). Review: I1–I3 Important, M1–M14 Minor.
+Review: I1–I3 Important, M1–M14 Minor.
 
 ## D-016: Output directories are namespaced, and only build outputs are ever deleted (I3)
 Decision:
@@ -392,8 +387,6 @@ read the runtime token; a tag ruleset is the real fix for workflows edited on no
 Applies to: K-3, K-4
 
 ## Round 3: app wiring (planned 2026-12-17 against main @ bb50df6; dispatched after D3 merges)
-Integration branch: `feat/click-to-jump-wiring` (worktree `<repo>/.claude/worktrees/feat-jump-wiring`).
-Supersedes the draft `specs/W-plan.md` (kept for history).
 
 ## D-021: Release gate (owner's decision, 2026-12-17)
 Decision: No protection on the `compiler-release` environment and no tag ruleset. The pin PR (which
@@ -516,9 +509,18 @@ Applies to: W-6
 3. PreviewPanel gets `reveal?: { page: number; x: number; y: number; seq: number } | null`: on a new
    `seq`, if the point (via `pagePointToContent` × zoom, against the scroll container's visible box with a
    48 px margin) is not visible, scroll so it sits at 35% of the container's height (horizontally only if
-   it is outside); then show the marker designed in `specs/W-marker.md` inside that page div (pointer
+   it is outside); then show the marker (item 4) inside that page div (pointer
    events off). A `position` jump from D-026.2 uses the same prop.
-4. The marker and the editor target highlight look exactly as `specs/W-marker.md` says (Fable's design).
+4. The look, whose values are in `JumpMarker.ts` and `jumpHighlight.ts`:
+   - **Marker:** a short rule just under the baseline, starting at the known point. We know where a baseline
+     starts, not a glyph box or a font size, so it is no caret, box or ring, and its size never follows the text.
+     The page is white in dark mode too, so the marker pins the light accent. It is one DOM node that is
+     re-appended after a page release (which wipes the page div), so it can't be a React child of the page.
+     It runs on two timers, never on `transitionend`: a second jump to the same point restarts them without
+     replaying the entrance, and a different point removes the old marker first. Pixel floors keep it visible
+     when zoomed out.
+   - **Editor:** one soft flash of the whole target line. The caret marks the character; the flash helps the eye
+     find the line after a scroll or a file switch. Under reduced motion both hold steady and then go.
 Applies to: W-5, W-4 (editor highlight)
 
 ## D-029: D-025 tie rule

@@ -1,4 +1,4 @@
-/** The code -> preview jump marker (specs/W-marker.md "MARKER"): one imperative DOM node, at most one live. */
+/** The code -> preview jump marker (docs/click-to-jump-decisions.md D-028): one imperative DOM node, at most one live. */
 
 export const MARKER_SHOW_MS = 1200;
 export const MARKER_REMOVE_MS = 1500;
