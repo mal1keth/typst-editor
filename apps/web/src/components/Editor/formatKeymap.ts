@@ -18,8 +18,5 @@ export const formatKeymap: KeyBinding[] = [
   { key: "Mod-b", run: run(bold) },
   { key: "Mod-i", run: run(italic) },
   { key: "Mod-u", run: run(underline) },
-  { key: "Mod-Alt-0", run: run((s) => setHeading(s, 0)) },
-  { key: "Mod-Alt-1", run: run((s) => setHeading(s, 1)) },
-  { key: "Mod-Alt-2", run: run((s) => setHeading(s, 2)) },
-  { key: "Mod-Alt-3", run: run((s) => setHeading(s, 3)) },
+  ...([0, 1, 2, 3, 4, 5, 6] as const).map((n) => ({ key: `Mod-Alt-${n}`, run: run((s) => setHeading(s, n)) })),
 ];

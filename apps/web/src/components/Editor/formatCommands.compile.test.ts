@@ -5,11 +5,11 @@ import { beforeAll, describe, expect, it } from "vitest";
 import {
   TYPST_COLOURS,
   bold,
-  findLabels,
   highlight,
   insertReference,
   italic,
   math,
+  setFont,
   setHeading,
   setTextColour,
   smallCaps,
@@ -22,7 +22,8 @@ import {
   toggleRaw,
   underline,
 } from "./formatCommands";
-import type { FormatFn } from "./formatCommands";
+import type { FormatFn, HeadingLevel } from "./formatCommands";
+import { findLabels } from "@/lib/references";
 import { isRefusal } from "./formatResult";
 
 /**
@@ -126,13 +127,14 @@ const ref =
   (s) =>
     insertReference(s, label);
 const heading =
-  (level: 0 | 1 | 2 | 3): FormatFn =>
+  (level: HeadingLevel): FormatFn =>
   (s) =>
     setHeading(s, level);
 const list =
   (marker: "-" | "+"): FormatFn =>
   (s) =>
     toggleList(s, marker);
+const font: FormatFn = (s) => setFont(s, "Noto Sans");
 const colour =
   (c: (typeof TYPST_COLOURS)[number]): FormatFn =>
   (s) =>
@@ -225,6 +227,11 @@ const cases: Case[] = [
   { name: "toggleRaw multi-line fence", input: "‹a\nb›", cmd: toggleRaw, expect: "compiles" },
   { name: "toggleRaw multi-line unfence", input: "```\n‹a\nb›\n```", cmd: toggleRaw, expect: "compiles" },
 
+  { name: "heading 6", input: "a‸ b", cmd: heading(6), expect: "compiles" },
+  // setFont wrap, replace and rule.
+  { name: "setFont wraps a selection", input: "a ‹bc› d", cmd: font, expect: "compiles" },
+  { name: "setFont adds a rule at a cursor", input: "= T\na b‸c d", cmd: font, expect: "compiles" },
+  { name: "setFont inside a code block", input: "#let a = {\n  ‸1\n}", cmd: font, expect: "compiles" },
   // setTextColour wrap and replace.
   { name: "setTextColour wraps a selection", input: "a ‹bc› d", cmd: colour("red"), expect: "compiles" },
   { name: "setTextColour wraps the word at a cursor", input: "a b‸c d", cmd: colour("blue"), expect: "compiles" },

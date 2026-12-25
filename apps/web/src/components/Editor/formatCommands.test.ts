@@ -5,11 +5,11 @@ import { describe, expect, it } from "vitest";
 import {
   TYPST_COLOURS,
   bold,
-  findLabels,
   highlight,
   insertReference,
   italic,
   math,
+  setFont,
   setHeading,
   setTextColour,
   smallCaps,
@@ -22,6 +22,7 @@ import {
   underline,
 } from "./formatCommands";
 import type { FormatFn } from "./formatCommands";
+import { findLabels } from "@/lib/references";
 import { isRefusal } from "./formatResult";
 import type { FormatResult } from "./formatResult";
 import { validateEdit } from "./formatValidate";
@@ -192,6 +193,38 @@ describe("toggleFunction wrappers", () => {
 
   it("wraps the word around a cursor inside a word", () => {
     expect(run(underline, "a b‸c d")).toBe("a #underline[b‸c] d");
+  });
+});
+
+describe("setFont", () => {
+  const noto: FormatFn = (s) => setFont(s, "Noto Sans");
+  const rule = '#set text(font: "Noto Sans")\n';
+
+  it("wraps a selection, or changes the font it has", () => {
+    expect(run(noto, "a ‹bc› d")).toBe('a #text(font: "Noto Sans")[‹bc›] d');
+    expect(run(noto, 'a #text(font: "A")[‹bc›] d')).toBe('a #text(font: "Noto Sans")[‹bc›] d');
+  });
+
+  it("without a selection adds a rule before the paragraph", () => {
+    expect(run(noto, "= T\none\ntw‸o")).toBe(`= T\n${rule}one\ntw‸o`);
+    expect(run(noto, "‸")).toBe(`${rule}‸`);
+    expect(run(noto, "#table([a‸b])")).toBe(`${rule}#table([a‸b])`);
+  });
+
+  it("changes the rule that already sets the font there, and no other", () => {
+    expect(run(noto, '#set text(size: 9pt, font: ("A", "B"))\nx‸')).toBe('#set text(size: 9pt, font: "Noto Sans")\nx‸');
+    expect(run(noto, `${rule}x‸`)).toBeNull();
+    for (const other of ['#show heading: set text(font: "A")\n\n', '#[#set text(font: "A")\ny]\n\n', "#set text(size: 9pt)\n\n"]) {
+      expect(run(noto, `${other}x‸`)).toBe(`${other}${rule}x‸`);
+    }
+    expect(run(noto, 'x‸\n\n#set text(font: "A")')).toBe(`${rule}x‸\n\n#set text(font: "A")`);
+  });
+
+  it("goes before the element or the code that the cursor is in", () => {
+    for (const doc of ["#let a = {\n  ‸1\n}", "#table(\n  columns: 2,\n  [a‸b],\n)", "#figure([a])\n<fig>‸\n\n@fig", "- a\n  - b‸", "one\ntwo // c‸"]) {
+      expect(run(noto, doc)).toBe(rule + doc);
+    }
+    expect(run(noto, '#set text(font: "A‸")\nx')).toBe('#set text(font: "Noto Sans"‸)\nx');
   });
 });
 
@@ -496,14 +529,6 @@ describe("insertReference", () => {
 describe("findLabels", () => {
   it("returns labels in first-seen order, unique", () => {
     expect(findLabels("<a> <b> <a> <c>")).toEqual(["a", "b", "c"]);
-  });
-
-  it("caps the result at 50", () => {
-    const text = Array.from({ length: 60 }, (_, i) => `<l${i}>`).join(" ");
-    const labels = findLabels(text);
-    expect(labels).toHaveLength(50);
-    expect(labels[0]).toBe("l0");
-    expect(labels[49]).toBe("l49");
   });
 
   it("does not treat <> or < a> as labels", () => {

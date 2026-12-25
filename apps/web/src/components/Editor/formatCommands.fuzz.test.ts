@@ -121,7 +121,7 @@ function genSelection(doc: string): { anchor: number; head: number } {
 
 type Cmd = { name: string; run: (s: EditorState) => unknown; reference: boolean; inside?: boolean };
 /** D-045 (b): formatting commands also keep the whole-document visible text. */
-const FORMATTING = new Set(["bold", "italic", "underline", "strike", "highlight", "superscript", "subscript", "smallCaps", "setTextColour", "setHeading", "toggleList"]);
+const FORMATTING = new Set(["bold", "italic", "underline", "strike", "highlight", "superscript", "subscript", "smallCaps", "setTextColour", "setFont", "setHeading", "toggleList"]);
 const anyCmds = commands as unknown as Record<string, unknown>;
 const call = (name: string, ...args: unknown[]) => (s: EditorState) => (anyCmds[name] as (...a: unknown[]) => unknown)(s, ...args);
 
@@ -137,7 +137,7 @@ function genCommand(): Cmd {
 
 function genCommandRaw(): Cmd {
   const simple = ["bold", "italic", "underline", "strike", "highlight", "superscript", "subscript", "smallCaps", "math"];
-  const kinds = [...simple, "toggleMarkup", "toggleFunction", "setTextColour", "setHeading", "toggleList", "toggleRaw", "insertReference"];
+  const kinds = [...simple, "toggleMarkup", "toggleFunction", "setTextColour", "setFont", "setHeading", "toggleList", "toggleRaw", "insertReference"];
   const kind = pick(kinds);
   switch (kind) {
     case "toggleMarkup": {
@@ -152,8 +152,10 @@ function genCommandRaw(): Cmd {
       const c = pick(commands.TYPST_COLOURS);
       return { name: `setTextColour(${c})`, run: call("setTextColour", c), reference: false };
     }
+    case "setFont":
+      return { name: "setFont", run: call("setFont", "Noto Sans"), reference: false };
     case "setHeading": {
-      const l = pick([0, 1, 2, 3]);
+      const l = pick([0, 1, 2, 3, 4, 5, 6]);
       return { name: `setHeading(${l})`, run: call("setHeading", l), reference: false };
     }
     case "toggleList": {
