@@ -1,8 +1,25 @@
 # Decision log: format bar, page frame, Slate theme and Personal templates
 
-Source design (approved by the owner 2026-12-16):
-docs/superpowers/specs/2026-12-16-format-bar-slate-fun-templates-design.md.
-Code comments and test names cite these decisions as `D-0xx`. Later decisions supersede earlier ones where they say so. Leaf ids (U-xx, T-xx) and scratch paths below refer to the build run and its working files, which are not kept.
+Code comments and test names cite these decisions as `D-0xx`. Later decisions supersede earlier ones where they say so.
+Leaf ids (U-xx, T-xx) refer to the build run's work items, which are not kept.
+
+## Before this log: Paper and the public templates (2026-12-03)
+The choices of the redesign that came first, as far as they still explain the code.
+- **Each visitor gets their own copy of a template.** One shared copy would be free to build, but the first visitor to
+  delete the text would delete it for everyone.
+- **A guest is a real user row** (`auth_provider = 'guest'`) with the normal cookie, so access, sync and history work
+  unchanged and signing in only moves the projects. Copies owned by a system account, with links kept in the browser,
+  would vanish when storage is cleared.
+- **No registry packages in templates,** so they compile offline and never break when a package changes. The app loads
+  one fixed font set, and thumbnails use the same files, so they match the preview.
+- **No lawyer or accountant has checked the templates** (the owner's decision), so they say so and are never called
+  "reviewed". Their sample data is plainly fictional.
+- **Colour:** every colour is a token in `tokens.css`; light and dark share all sizes, radii and fonts. The accent is
+  never a button fill: the one filled button per view is ink. No violet anywhere.
+- **Type:** the serif is for headings, the wordmark and the document title, never for controls, the file tree or
+  figures. 12 px is the smallest size and only for meta text.
+- **Motion:** transform and opacity only, and nothing moves under `prefers-reduced-motion`. No gradients, glow or blur.
+- **The PDF page stays white** in both modes.
 
 ## D-001: formatCommands.ts contract
 Decision: new file `apps/web/src/components/Editor/formatCommands.ts`. It holds pure functions over
@@ -511,24 +528,13 @@ Libertinus Serif has ₹ only in Regular, and New Computer Modern lacks it in Bo
 back to a foreign font and fails check_fonts.
 Applies to: T-11…T-18
 
-## D-022: The look of the templates is TEMPLATE_DESIGNS.md
-Decision: `docs/superpowers/specs/2026-12-16-personal-templates-art-direction.md` (art direction by the design lead) is binding for the look of
-T-11…T-18: palette, typography, layout, decoration and thumbnail. Implement your template's section as
-written, and its "Conventions" section.
-
-**References:**
-- Comps (in the build's scratch folder, not kept): `design/comps/<slug>-p<n>.png`. The text wins
-  where they differ.
-- Rough comp sources (same folder): `design/probe/`. You may read them
-  for drawing technique, but they hard-code content and are not templates.
-
-**Your template must:**
-- follow D-015's structure (data blocks and a `colours` dict at the top; the layout reads only those);
-- use real, made-up sample content, never filler text. The newsletter comp's Latin filler is not
-  acceptable; write short, plausible articles instead.
-
-If a design detail cannot be built under D-015, D-019 or D-021, or differs between Typst 0.14.2, 0.15.1
-and the browser, use the fallback the design names. If there is none, return blocked with the detail.
+## D-022: The look of the templates was a design of its own
+Decision: each of the eight templates follows its own art direction (palette, typography, layout, decoration,
+thumbnail). It is built, so `templates/<slug>/main.typ` is the source now. What still binds a change:
+- D-015's structure: data blocks and a `colours` dict at the top; the layout reads only those.
+- Real, made-up sample content, never filler text.
+- No template uses New Computer Modern: it is the look of the 15 older ones.
+- Every text colour keeps its contrast against the background it sits on; "graphics only" colours never carry text.
 Applies to: T-11…T-18
 
 ## D-026: Line commands map a range's start forward and its end backward
@@ -548,33 +554,49 @@ lands after it. Examples:
 Why: D-018 used assoc 1 for both edges, which pushed a range ending at a line end past the closing fence.
 Applies to: U-08, U-03
 
-## D-023: Format bar visuals are UI_DESIGN.md section 1
-Supersedes: the "Look", "Glyphs" and menu-class parts of D-005.
-Decision: `docs/superpowers/specs/2026-12-16-format-bar-frames-slate-ui-design.md` (by the design lead) section 1 (1.1 to 1.7) is binding for the format bar's
-look: sizes, classes, glyphs, states, menus, touch and narrow panes, and EditorPanel. That includes the
-trailing spacer span and the hidden scrollbar with a right-edge fade.
-Everything else in D-005 stands: commands, keymap, roving tabindex, portals, ARIA and focus handling.
-- Reference screenshots (in the build's scratch folder, not kept): `design/shots/` (2x-bar-*.png,
-  phone-*.png).
-- Reference mock (same folder): `design/mock/index.html`.
-The text wins where they differ.
+## D-023: Format bar visuals
+Supersedes: the "Look", "Glyphs" and menu-class parts of D-005. The rest of D-005 stands.
+Decision: the sizes, classes, glyphs and states are the ones in `FormatBar.tsx`. The reasons:
+- The bar is exactly as tall as its groups (28 px, 46 px on touch), so every gap in the frame is the same 8 px.
+- Glyphs are `muted` at rest: eleven ink glyphs in a row compete with the code below.
+- The focus ring is drawn inside the cell, and the end cells carry the radius instead of `overflow-hidden` on the
+  group, because the scrolling bar would clip a ring outside it.
+- The scrollbar is hidden (on Windows and Linux it would fill half the bar). The faded right edge shows that the row
+  scrolls, and the trailing spacer lets the last group scroll clear of the fade.
+- The italic `I` is in the mono font: in the UI font it is a bare slanted stroke and reads as a slash. The sigma is
+  drawn, because a font glyph changes with the operating system.
+- Comment is two slashes, not a speech bubble, which would say "add a review comment".
+- There is no "active" state: the buttons are commands, not toggles. Read-only editors have no bar, so there is no
+  disabled state.
 Applies to: U-04
 
-## D-024: Pane frames are UI_DESIGN.md section 2
-Supersedes: the visual values in D-006. The EditorLayout and PreviewPanel edits already merged (U-07) match
-section 2. What is still to do:
-- **ResizeHandle `variant="gutter"`:** exactly section 2's handle and grip classes, states and
-  `hitAreaMargins={{ coarse: 15, fine: 2 }}`.
-- **The "Select a file to edit" placeholder:** its `Panel` gets `className="p-2"`, and its div becomes
-  `flex h-full items-center justify-center rounded-card border border-hairline bg-surface text-[13px] text-subtle`.
+## D-024: Pane frames
+Supersedes: the visual values in D-006.
+Decision: the code card, the output card and the preview frame sit on the ground colour with one 8 px gutter. The
+reasons:
+- The preview frame has no border: its `well` colour is the frame. The code card has one, because surface and ground
+  are too close.
+- The resize handle shows a faint grip at rest, so people see that the gap can be dragged. On keyboard focus the grip
+  itself grows and turns accent, because a ring around an 8 px strip as tall as the pane overlaps both cards.
+- The gutter handle uses `hitAreaMargins={{ coarse: 15, fine: 2 }}`: 12 px in all, without reaching into the code
+  card's scrollbar.
+- The "Select a file to edit" placeholder is a card too, so the layout keeps its shape when a file opens.
 Applies to: U-09
 
-## D-025: Slate tokens are UI_DESIGN.md section 3
-Supersedes: D-008's values. Selectors, structure and the header-comment update stand.
-Decision: `--shadow-page` for Paper light/dark and every Slate light/dark token take the exact values in
-`docs/superpowers/specs/2026-12-16-format-bar-frames-slate-ui-design.md` sections 3.1 to 3.3.
-The Slate dark ground becomes `#14181d`, so D-007's theme colour for slate dark is `#14181d` (in
-`lib/theme.ts` THEME_COLOR and the inline script in `index.html`). Slate light stays `#eef0f3`.
+## D-025: Slate tokens
+Supersedes: D-008's values. Selectors and structure stand.
+Decision: `apps/web/src/styles/tokens.css` is the source of every Paper and Slate value, and D-009's test holds the
+contrast. The reasons behind Slate's values:
+- It is not Paper with the hue turned: cool neutrals, a teal accent (the hue of Typst's `#239dad`), a selection
+  tinted with the accent, and white text on primary buttons.
+- The accent stays out of the code in both palettes, so it always means focus, link or drag. That is why functions are
+  teal in Paper, whose accent is blue, and blue in Slate, whose accent is teal.
+- Keywords are rose red, not violet: violet is ruled out across the app, and Typst's own keyword colour is red. The rose
+  stays 30 degrees of hue away from `danger`, which marks invalid syntax.
+- Dark modes give the page a real shadow although menus have none: the white page sits on a mid-dark frame, where a
+  shadow shows and softens the edge.
+The Slate dark ground is `#14181d`, also as D-007's theme colour (`THEME_COLOR` in `lib/theme.ts` and the inline script
+in `index.html`).
 Applies to: U-05, U-09
 
 ## D-027: setTextColour on a cursor inside a word checks the word's range
@@ -613,7 +635,7 @@ the gradient is on the page, a rect or text. PDF export and thumbnails are fine;
 - `check.sh` fails any template whose `.typ` files contain `gradient.` (outside comments is not required:
   any occurrence fails), with the message "templates/<slug> uses a gradient; the editor preview paints
   gradients black (D-029)". Its header comment lists the rule.
-Supersedes: the gradient clause of D-015 and the invitation's page fill in TEMPLATE_DESIGNS.md.
+Supersedes: the gradient clause of D-015.
 Applies to: T-05
 
 ## D-030: Format command robustness
@@ -1487,3 +1509,18 @@ Decision:
   elements known to be dropped (shapes such as `rect`, and `underline` in MathML), and the footnote
   section is compared, not skipped. Any other ignored element fails.
 Applies to: S-01, S-02, S-03
+
+## Known limits (from the last review, 2026-12-17)
+- The live preview doesn't draw text strokes (the invitation's outlines); the PDF and the thumbnail do.
+- `templates/check-web.mjs` is not in CI: it downloads typst.ts's default fonts.
+- Two cursors inside one word would apply a command twice. The editor doesn't allow several cursors today.
+- The label scan is a regular expression: it offers labels inside strings and maths, and treats `https://` as a comment.
+- A second refusal within 3 s isn't announced to screen readers.
+- A word that contains ZWNJ or ZWJ is only partly formatted.
+- Content inside block functions (`#align[…]`) is opaque, everything after a content block with a syntax error is
+  refused, and container brackets count as text, so some refusals are false.
+- Names decide what is a block (D-057): a shadowed name (`#let figure = …`), a user function that returns a block, or a
+  show rule that turns an inline element into a block is judged wrongly. A skipped test pins the user-function case.
+- A numbered list on an explicitly numbered item renumbers it. Lines with `/ Term:` are refused.
+- Raw and maths accept selections with quotes that then render differently; the render oracle can't see it.
+- An empty wrapper just before a footnote shows a space until text is typed.

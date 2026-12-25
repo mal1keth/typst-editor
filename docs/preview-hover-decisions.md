@@ -14,7 +14,7 @@ text item under the pointer is highlighted, its whole bounding box is the hover 
 `TypstCompiler.text_at(page: f64, x: f64, y: f64) -> Result<JsValue, JsValue>`: `undefined`, or
 `{ x, y, w, h }` (numbers, pt, page coordinates, top-left origin, `w > 0`, `h > 0`): the box of the
 topmost text item whose box contains the point. It uses the jump state (the last successful paged compile,
-D-009/D-012 in docs/swarm/click-to-jump), so `clear_jump()` makes it `undefined` too. Invalid `page`
+D-009/D-012 in click-to-jump-decisions.md), so `clear_jump()` makes it `undefined` too. Invalid `page`
 (non-finite, negative, fractional, out of range) or non-finite `x`/`y` → `undefined`.
 Item box, in the item's own frame: x from the item position to position + `text.width()`; y from
 baseline − ascender to baseline + |descender| (font metrics at the text size). Traversal mirrors
@@ -113,16 +113,3 @@ Note (H-0): the SVG oracle's text box leaves out the descender, so test 5 (rotat
 edges that do not depend on it and requires the descender side to extend 0.2–0.5 em past the oracle.
 The test loader has only Noto Sans (no math font), so the fixture has no equation; test 8 is a nested,
 inset group instead.
-
-## Results (2026-12-17)
-- Checks: web type-check 0, lint 0 (2 existing warnings), vitest 147/147 in 11 files plus node 19/19;
-  compiler tests 65/65 (jump, text-at, svg-runs, build-guards, fetch) against the local build of this
-  branch's patch (inputs ee5d1e55a902); web build 0.
-- `test/pin.test.mjs` fails until a release is published for the new inputs: `RELEASE` still names
-  typst-ts-compiler-5ccf76da9396; CI's "Build the patched compiler" job builds ee5d1e55a902, and after it
-  is published `RELEASE` must be updated (tag and sha256). With the old release the app keeps working:
-  the worker replies `unsupported` and hover stays off.
-- Browser (Aside, local dev server, fixture shaped like a private 57-page project): hovering a theorem's
-  text turns that run #f75c2f while the neighbouring math (separate text items) and the yellow box stay
-  as they are; moves inside the box send no hit-test (0 for 10 moves); moving onto new text sends one
-  each; leaving the preview and scrolling clear it.
