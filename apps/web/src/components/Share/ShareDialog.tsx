@@ -50,9 +50,9 @@ export function ShareDialog({ projectId, makePdf, onClose }: Props) {
     try {
       setPdfLink(await api.pdfLink.get(projectId));
     } catch (e) {
-      setPdfLink(undefined);
       // 403: not ours to manage; 404: a server without the route
-      if (![403, 404].includes((e as ApiError).status)) setError("Could not load the PDF link.");
+      if ([403, 404].includes((e as ApiError).status)) setPdfLink(undefined);
+      else setError("Could not load the PDF link.");
     }
   }
 

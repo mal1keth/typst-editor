@@ -296,6 +296,15 @@ describe("ShareDialog PDF link", () => {
     expect(text()).toContain("Create PDF link");
   });
 
+  it("keeps the link in reach when the connection drops during an update", async () => {
+    mocks.pdfGet.mockResolvedValueOnce(link).mockRejectedValue(new Error("offline"));
+    mocks.makePdf.mockRejectedValue(new Error("offline"));
+    await mount();
+    await click("Update PDF");
+    expect(text()).toContain("offline");
+    expect(text()).toContain("Remove PDF link");
+  });
+
   it("creates, copies, updates and removes the link", async () => {
     const pdf = new Blob(["%PDF-1.7"]);
     const writeText = vi.fn();
