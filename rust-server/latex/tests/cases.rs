@@ -61,7 +61,10 @@ fn text_and_escapes() {
             "\\usepackage[acronym,smallcaps]{glossaries}\\newacronym{v}{cat vi}{a method}\\gls{v}, \\gls{v} and \\glspl{v}",
             "a method (#smallcaps[cat vi]), #smallcaps[cat vi] and #smallcaps[cat vi]s",
         ),
-        ("\\setacronymstyle{long-sc-short}\\newacronym{v}{vi}{a method}\\acrshort{v} is", "#smallcaps[vi] is"),
+        (
+            "\\newacronym{v}{vi}{a method}\\setacronymstyle{sc-short-long}\\acrshort{v} is \\setacronymstyle{long-short}\\acrshort{v}",
+            "#smallcaps[vi] is vi",
+        ),
         ("``a'' --- b--c \\& 5\\% \\#1 \\$2 a\\_b", "\"a\" --- b--c & 5% \\#1 \\$2 a\\_b"),
         ("\\'e \\\"{o} \\v{s} \\c c \\ss{} \\O", "é ö š ç ß Ø"),
         ("\\textbf{Yes}/No/\\textbf{x}", "*Yes*\\/No\\/*x*"),

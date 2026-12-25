@@ -618,10 +618,7 @@ impl Parser<'_> {
                 let key = self.x.name_arg();
                 let short = if n == "newacronym" { Some(self.x.arg()) } else { self.x.opt() };
                 let long = self.x.arg();
-                let mut short = short.unwrap_or_else(|| key.chars().map(Token::other).collect());
-                if n == "newacronym" && self.x.packages.contains("smallcaps") {
-                    short.splice(..0, [Token::cs("scshape")]);
-                }
+                let short = short.unwrap_or_else(|| key.chars().map(Token::other).collect());
                 if n == "acro" {
                     // The list of acronyms itself.
                     f.par();
@@ -634,9 +631,11 @@ impl Parser<'_> {
                 self.acronyms.insert(key, (short, long, false));
             }
             "setacronymstyle" => {
-                self.x.opt();
-                if self.x.name_arg().contains("-sc") {
+                // `long-sc-short`, `sc-short-long`, `footnote-sc`.
+                if self.x.name_arg().split('-').any(|part| part == "sc") {
                     self.x.packages.insert("smallcaps".into());
+                } else {
+                    self.x.packages.remove("smallcaps");
                 }
             }
             "DeclareAcronym" => {
@@ -692,7 +691,10 @@ impl Parser<'_> {
         }
         let (short, long, seen) = (short.clone(), long.clone(), std::mem::replace(seen, true));
         // Read again for each use, so the limits on reading cover the copies.
-        let (short, long) = (self.inlines_from(&short), self.inlines_from(&long));
+        let (mut short, long) = (self.inlines_from(&short), self.inlines_from(&long));
+        if self.x.packages.contains("smallcaps") {
+            short = styled(&[Style::SmallCaps], short);
+        }
         let first = !seen && plain_text(&short) != plain_text(&long);
         let end = if what == "plural" { "s" } else { "" };
         match what {
