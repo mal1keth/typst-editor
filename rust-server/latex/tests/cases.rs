@@ -410,6 +410,47 @@ fn two_captions_in_a_figure() {
     assert!(t.ends_with("@x[], @y[]"), "{t}");
 }
 
+/// A box with a caption but no figure around it, in a list or a statement, becomes a figure there.
+#[test]
+fn lone_captions_in_lists_and_statements() {
+    let b = "\\begin{mdframed}Box\\end{mdframed}\\captionof{figure}{Cap}\\label{x}";
+    let item = format!("\\begin{{description}}\\item[A] Text {b}\\end{{description}}");
+    let proof = format!("\\begin{{proof}}Text {b}\\end{{proof}}");
+    let nested = format!("\\begin{{definition}}Text {item}\\end{{definition}}");
+    for body in [&item, &proof, &nested] {
+        let t = text(&run(&format!("\\newtheorem{{definition}}{{Definition}}{body} \\ref{{x}}"), &[]));
+        assert!(t.contains("caption: [Cap],") && t.contains(") <x>") && t.ends_with("@x[]"), "{t}");
+    }
+}
+
+/// In a box, `\captionof` is the caption of the figure around it, or else of a figure of its own.
+#[test]
+fn captions_in_boxes() {
+    let boxed =
+        |l: &str| format!("\\begin{{mdframed}}Box\\captionof{{figure}}{{{l}}}\\label{{{l}}} \\label{{{l}2}}\\end{{mdframed}}");
+    let refs = "\\ref{x}, \\ref{x2}";
+    let one = text(&run(&format!("\\begin{{figure}}{}\\end{{figure}} {refs}", boxed("x")), &[]));
+    assert!(one.contains("  ],\n  caption: [x],\n) <x>") && one.ends_with("@x[], @x[]"), "{one}");
+    let two = text(&run(&format!("\\begin{{figure}}{}{}\\end{{figure}} {refs}, \\ref{{y}}", boxed("x"), boxed("y")), &[]));
+    let alone = text(&run(&format!("{}{}\n\n{refs}, \\ref{{y}}", boxed("x"), boxed("y")), &[]));
+    for t in [two, alone] {
+        assert!(t.contains("caption: [x],\n") && t.contains("caption: [y],\n") && t.ends_with("@x[], @x[], @y[]"), "{t}");
+    }
+    // The parts of a figure and the cells of a long table keep theirs.
+    let part = "\\begin{tcolorbox}a\\subcaption{P}\\end{tcolorbox}";
+    let parts = text(&run(&format!("\\begin{{figure}}{part}{part}\\caption{{M}}\\end{{figure}}"), &[]));
+    assert_eq!((parts.matches("#figure(").count(), parts.contains("caption: [M]")), (1, true), "{parts}");
+    let cell = text(&run(&format!("\\begin{{longtable}}{{ll}}a&{}\\\\\\end{{longtable}}", boxed("x")), &[]));
+    assert!(cell.contains("[x]") && !cell.contains("caption:"), "{cell}");
+    // A figure in a box isn't taken into the next one, which would swap their numbers.
+    for first in ["\\begin{center}a\\captionof{figure}{A}\\end{center}", "\\begin{figure}[H]a\\caption{A}\\end{figure}"] {
+        let next = "\\begin{center}b\\captionof{figure}{B}\\end{center}";
+        let t = text(&run(&format!("\\begin{{mdframed}}{first}\\end{{mdframed}}{next}"), &[]));
+        let (a, b) = (t.find("caption: [A]").unwrap(), t.find("caption: [B]").unwrap());
+        assert!(a < b && t[a..b].contains("#figure("), "{t}");
+    }
+}
+
 const BIB: &str = "@string{jj = \"J.~Tests\"}
 @article{Doe:20, author = {Doe, Jane and M{\\\"u}ller, K.}, title = {The {$L^2$} case}, year = 2020, journal = jj}
 @comment{x}

@@ -11,6 +11,16 @@ pub(super) fn float_kind(name: &str) -> Option<FloatKind> {
     })
 }
 
+/// Whether a float stands in `b`. In another one it would be numbered after the one around it.
+fn has_float(b: &Blk) -> bool {
+    match b {
+        Blk::Float { .. } => true,
+        Blk::Boxed { body, .. } | Blk::Mini { body, .. } | Blk::Aligned(_, body) | Blk::Quote(body) => body.iter().any(has_float),
+        Blk::List { items, .. } => items.iter().any(|i| i.body.iter().any(has_float)),
+        _ => false,
+    }
+}
+
 /// Gives each caption in `body` a float of its own, with what stands before it, or after it when
 /// nothing does.
 fn own_floats(body: Vec<Blk>, targets: &[Target]) -> Vec<Blk> {
@@ -33,7 +43,7 @@ fn own_floats(body: Vec<Blk>, targets: &[Target]) -> Vec<Blk> {
                     out.push(float(&mut part, text, target));
                 }
             }
-            b if count_captions(std::slice::from_ref(&b)) > 0 => {
+            b if has_float(&b) || count_captions(std::slice::from_ref(&b)) > 0 => {
                 if let Some((text, target)) = waiting.take() {
                     out.push(float(&mut part, text, target));
                 }
@@ -56,16 +66,22 @@ fn own_floats(body: Vec<Blk>, targets: &[Target]) -> Vec<Blk> {
 
 /// Makes a float of each caption in the text, with the picture or table before it.
 pub(super) fn loose_captions(blocks: Vec<Blk>, targets: &[Target]) -> Vec<Blk> {
-    if count_captions(&blocks) == 0 {
-        return blocks;
-    }
     let mut out: Vec<Blk> = Vec::new();
     for b in blocks {
         match b {
+            // A box in a list or a statement often stands there without a figure around it.
+            Blk::List { kind, items } => {
+                let inside = |i: Item| Item { body: loose_captions(i.body, targets), ..i };
+                out.push(Blk::List { kind, items: items.into_iter().map(inside).collect() });
+            }
+            Blk::Theorem { env, title, body, target } => {
+                out.push(Blk::Theorem { env, title, body: loose_captions(body, targets), target });
+            }
+            Blk::Proof { title, body } => out.push(Blk::Proof { title, body: loose_captions(body, targets) }),
             Blk::Caption { .. } => {
                 let shown = |b: &Blk| match b {
                     Blk::Par(v) => v.iter().all(|i| matches!(i, Inl::Image(_) | Inl::Space(_) | Inl::Break)),
-                    b => matches!(b, Blk::Table(_) | Blk::Mini { .. } | Blk::Part { .. }),
+                    b => matches!(b, Blk::Table(_) | Blk::Mini { .. } | Blk::Part { .. } | Blk::Boxed { .. }) && !has_float(b),
                 };
                 let mut part: Vec<Blk> = out.pop_if(|b| shown(b)).into_iter().collect();
                 part.push(b);
@@ -86,6 +102,21 @@ impl Parser<'_> {
         } else {
             body
         }
+    }
+
+    /// A box, and after it the captions of figures that stand in it: they belong to the figure around the
+    /// box, or need one.
+    pub(super) fn boxed(&self, title: Option<Vec<Inl>>, body: Vec<Blk>, f: &mut Flow) {
+        let of_figure = |b: &Blk| {
+            let float = |t: &usize| matches!(self.targets[*t].kind, TargetKind::Float(_));
+            (self.in_float || self.captions.is_empty()) && matches!(b, Blk::Caption { target, .. } if float(target))
+        };
+        let (captions, body): (Vec<Blk>, Vec<Blk>) = body.into_iter().partition(of_figure);
+        f.par();
+        if title.is_some() || !body.is_empty() || captions.is_empty() {
+            f.block(Blk::Boxed { title, body });
+        }
+        f.blocks.extend(captions);
     }
 
     pub(super) fn display_env(&mut self, env: &str, f: &mut Flow) {
@@ -348,8 +379,9 @@ impl Parser<'_> {
             "tabular" | "tabularx" | "tabulary" | "longtable" | "supertabular" | "xltabular" | "array" | "NiceTabular"
             | "tabu" | "longtabu" => {
                 self.x.open_group();
-                let (cur, t) = (
+                let (cur, in_float, t) = (
                     self.cur,
+                    self.in_float,
                     if matches!(base, "longtable" | "xltabular" | "longtabu") {
                         Some(self.new_target(TargetKind::Float(FloatKind::Table)))
                     } else {
@@ -359,8 +391,11 @@ impl Parser<'_> {
                 if let Some(t) = t {
                     self.cur = Some(t);
                     self.captions.push((t, false));
+                    // What stands in its cells does not belong to a float around it.
+                    self.in_float = false;
                 }
                 let mut table = self.table(name);
+                self.in_float = in_float;
                 self.x.close_group();
                 if let Some(t) = t {
                     self.captions.pop();
@@ -477,7 +512,7 @@ impl Parser<'_> {
                     .find(|(k, _)| k == "title" || k == "frametitle")
                     .map(|(_, v)| self.inlines_from(&v));
                 let v = self.content();
-                f.block(Blk::Boxed { title, body: v });
+                self.boxed(title, v, f);
             }
             "restatable" => self.restatable(pos, f),
             _ => {
