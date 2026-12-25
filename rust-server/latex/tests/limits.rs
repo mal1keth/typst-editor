@@ -55,10 +55,38 @@ fn deep_arguments() {
 }
 
 #[test]
+fn deep_environments() {
+    deep("\\begin{itemize}\\item ", "\\end{itemize}");
+    deep("\\begin{enumerate}\\item ", "\\end{enumerate}");
+    deep("\\begin{quote}", "\\end{quote}");
+    deep("\\begin{center}", "\\end{center}");
+    deep("\\begin{figure}", "\\end{figure}");
+    deep("\\begin{minipage}{1cm}", "\\end{minipage}");
+    deep("\\begin{proof}", "\\end{proof}");
+    deep("\\begin{unknown}", "\\end{unknown}");
+}
+
+#[test]
+fn deep_tables() {
+    deep("\\begin{tabular}{c}", "\\end{tabular}");
+    deep("\\begin{tabular}{c}\\multicolumn{1}{c}{", "}\\end{tabular}");
+    deep("\\begin{tabular}{", "}\\end{tabular}");
+    deep("\\begin{tabular}{*{3}{", "}}\\end{tabular}");
+}
+
+#[test]
 fn deep_conditionals() {
     deep("\\iftrue ", "\\fi ");
     deep("\\iffalse ", "\\fi ");
     deep("\\ifx\\a\\b\\else ", "\\fi ");
+}
+
+#[test]
+fn deep_algorithms() {
+    for n in [100, DEEP] {
+        let _ =
+            run(&format!("\\begin{{algorithmic}}{}\\State x{}\\end{{algorithmic}}", "\\If{x}".repeat(n), "\\EndIf".repeat(n)));
+    }
 }
 
 #[test]
@@ -115,6 +143,30 @@ fn long_inputs_end() {
         let t = Instant::now();
         assert!(run(&body).is_ok(), "{}", &body[..30]);
         assert!(t.elapsed() < Duration::from_secs(20), "{}", &body[..30]);
+    }
+}
+
+/// The same for tables, lists and floats.
+#[test]
+fn long_parts_end() {
+    let table = |spec: &str, row: &str, n| format!("\\begin{{tabular}}{{{spec}}}{}\\end{{tabular}}", row.repeat(n));
+    for body in [
+        table("*{200}{*{200}{*{200}{>{x}}}}", "a", 1),
+        table("*{200}{l}", "a\\\\", 60_000),
+        table("|l|", "\\hline a\\\\", 60_000),
+        format!("\\begin{{longtable}}{{l}}{}\\end{{longtable}}", "\\cline{1-1}\\\\ a\\\\".repeat(40_000)),
+        format!("\\begin{{figure}}{}\\end{{figure}}", "\\caption{a}".repeat(40_000)),
+        format!("\\begin{{algorithmic}}{}\\end{{algorithmic}}", "\\Require a".repeat(40_000)),
+        format!("\\begin{{enumerate}}[{}]\\item a\\end{{enumerate}}", "a".repeat(200_000)),
+    ] {
+        let t = Instant::now();
+        let files = vec![(
+            "main.tex".into(),
+            format!("\\documentclass{{article}}\\begin{{document}}{body}\\end{{document}}").into_bytes(),
+        )];
+        // Stopping at a limit is a good end too.
+        assert!(!matches!(convert(files, Limits::default()), Err(Error::Limit(l)) if l.contains("too long")), "{}", &body[..30]);
+        assert!(t.elapsed() < Duration::from_secs(20), "{} {:?}", &body[..30], t.elapsed());
     }
 }
 

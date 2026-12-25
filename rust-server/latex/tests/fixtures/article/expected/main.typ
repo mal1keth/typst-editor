@@ -38,7 +38,29 @@ or #link("https://example.org")[the site].
 
 == Steps <sec:sub>
 
-First read the gauge, then write it down.
+- Read the gauge.
+- Write it down:
+
+  + #metadata(none) <it:ink>in ink,
+  + twice.
+
+Item~#link(<it:ink>)[1] matters.
+
+#[
+  #set enum(numbering: "(i)", full: false)
+  + First.
+
+  + Second.
+
+    With another paragraph.
+]
+
+/ High water: The top.
+/ Low water: The bottom.
+
+#quote(block: true)[The sea is patient.]
+
+#align(center)[Centred words.]
 
 #show: appendix
 

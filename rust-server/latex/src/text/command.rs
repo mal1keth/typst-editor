@@ -527,6 +527,11 @@ impl Parser<'_> {
                     }
                 }
             }
+            "multicolumn" => self.read_multicolumn(),
+            "multirow" | "multirowcell" => {
+                let b = self.read_multirow();
+                f.add(b);
+            }
             _ if names::is("drawing", n) => {
                 let i = self.drawing(n, pos);
                 f.line.push(i);

@@ -63,6 +63,8 @@ fn text_and_escapes() {
         ("\\url{http://a.b/c_d} \\href{https://a.b}{x}", "#link(\"http://a.b/c_d\") #link(\"https://a.b\")[x]"),
         ("a\\footnote{b} c", "a#footnote[b] c"),
         ("a\\footnotemark\n\n\\footnotetext{b}\n\nc", "a\n\n#place(hide[#footnote[b]])\n\nc"),
+        ("\\begin{itemize}\\item a\\item b\\end{itemize}", "- a\n- b"),
+        ("\\begin{enumerate}\\item a\\begin{enumerate}\\item b\\end{enumerate}\\end{enumerate}", "+ a\n\n  + b"),
         ("\\section{A} x \\subsection*{B}", "= A\n\nx\n\n#heading(level: 2, numbering: none)[B]"),
         ("{\\bf a \\begingroup\\it b\\endgroup c} \\romannumeral 12", "*a* *_b_**c* xii"),
         ("\\href{https://a.b/x%20y}{x} \\lstinline{a % b} \\verb|c%|", "#link(\"https://a.b/x%20y\")[x] `a % b` `c%`"),
@@ -100,6 +102,24 @@ fn text_stays_text() {
 fn subfiles() {
     let sub = "\\documentclass[main]{subfiles}\\begin{document}two\\end{document}";
     assert_eq!(text(&run("one \\subfile{s} three", &[("s.tex", sub)])), "one two three");
+}
+
+#[test]
+fn tables() {
+    check(&[
+        (
+            "\\begin{tabular}{l|cr}\\toprule a & b & c \\\\[2pt] \\midrule \\\\[-1ex] d & e & f \\\\ \\bottomrule\\end{tabular}",
+            "#align(center, table(\n  columns: 3, align: (left, center, right), stroke: none,\n  table.vline(x: 1, stroke: 0.5pt),\n  table.hline(stroke: 0.8pt),\n  [a], [b], [c],\n  table.hline(stroke: 0.5pt),\n  [d], [e], [f],\n  table.hline(stroke: 0.8pt),\n))",
+        ),
+        (
+            "\\begin{tabular}{*{2}{c}p{2cm}}\\multicolumn{2}{l}{a} & b \\\\ \\cline{1-2} c & & d\\end{tabular}",
+            "#align(center, table(\n  columns: (auto, auto, 2cm), align: (center, center, left), stroke: none,\n  table.cell(colspan: 2, align: left)[a], [b],\n  table.hline(end: 2, stroke: 0.5pt),\n  [c], [], [d],\n))",
+        ),
+        (
+            "\\begin{tabular}{cc}\\multirow{2}{*}{a} & b \\\\ & c \\\\ \\multirow{2}{*}{d} & e \\\\ f & g\\end{tabular}",
+            "#align(center, table(\n  columns: 2, align: center, stroke: none,\n  table.cell(rowspan: 2)[a], [b],\n  [c],\n  [d], [e],\n  [f], [g],\n))",
+        ),
+    ]);
 }
 
 /// What can't be converted stays where it was, marked, and is in the report with its line.

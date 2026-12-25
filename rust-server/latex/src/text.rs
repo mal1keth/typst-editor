@@ -19,6 +19,7 @@ mod environment;
 mod known;
 mod tree;
 
+use known::listing_math;
 pub use known::{accent, color, length, length_of, number_text};
 pub use tree::*;
 

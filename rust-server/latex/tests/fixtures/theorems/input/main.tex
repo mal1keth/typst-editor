@@ -1,0 +1,49 @@
+\documentclass{article}
+\usepackage{amsthm,algorithm,algpseudocode,listings}
+\newtheorem{theorem}{Theorem}[section]
+\newtheorem{lemma}[theorem]{Lemma}
+\theoremstyle{definition}
+\newtheorem{definition}{Definition}
+\newtheorem*{note}{Note}
+\begin{document}
+\title{Statements}\author{I. Example}\maketitle
+\section{Claims}
+\begin{definition}\label{def:even}
+A number is \emph{even} if it is $2k$.
+\end{definition}
+\begin{theorem}[Sum of evens]\label{thm:sum}
+The sum of two even numbers is even.
+\end{theorem}
+\begin{proof}
+$2k + 2l = 2(k+l)$, by Definition~\ref{def:even}.
+\end{proof}
+\begin{lemma}\label{lem:zero} Zero is even. \end{lemma}
+\begin{proof}[Proof of Lemma~\ref{lem:zero}] Take $k=0$ in Theorem~\ref{thm:sum}. \end{proof}
+\begin{note} Nothing more. \end{note}
+\section{Procedures}
+\begin{algorithm}
+\caption{Halving}\label{alg:half}
+\begin{algorithmic}[1]
+\Require $n \ge 0$
+\State $c \gets 0$ \Comment{a counter}
+\While{$n > 1$}
+  \If{$n$ is even}
+    \State $n \gets n/2$
+  \Else
+    \State $n \gets n - 1$
+  \EndIf
+  \State $c \gets c + 1$
+\EndWhile
+\State \Return $c$
+\end{algorithmic}
+\end{algorithm}
+Algorithm~\ref{alg:half} in a program:
+\begin{lstlisting}[language=Python]
+def half(n):
+    return n // 2  # `rounds` $down$
+\end{lstlisting}
+and \verb|a_b{c}| inline.
+\begin{verbatim}
+  kept   as  \it is
+\end{verbatim}
+\end{document}
