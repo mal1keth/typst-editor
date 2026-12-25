@@ -13,7 +13,6 @@ import {
 } from "../../src/db.js";
 import { request, type Res } from "../../src/http.js";
 import { startServer, stopAll, type TestServer } from "../../src/server.js";
-import { TARGET } from "../../src/target.js";
 
 const MiB = 1048576;
 const FILE_CAP = 5 * MiB;
@@ -267,33 +266,17 @@ describe("guest file and project size limits", () => {
     fill(P);
     const cookie = await authCookie(guest);
 
-    if (TARGET === "rust") {
-      // D-443.3, D-444.4: on Rust a replacement also records history, and a text write's growth counts the file
-      // and its history entry, so a replacement may be refused 413 with the guest code while the files stay under
-      // 20 MB. Only that contract is asserted, not the exact byte at which it flips.
-      const rustOk = (res: Res) => {
-        if (res.status === 413) expect(bodyCode(res)).toBe("guest_project_limit");
-        else expect(res.status).toBe(200);
-      };
-      rustOk(await putFile(cookie, P, "big/0.txt", "y".repeat(FILE_CAP)));
-      rustOk(await putFile(cookie, P, "big/0.txt", "y".repeat(FILE_CAP - 1)));
-      rustOk(await putFile(cookie, P, "extra.txt", "a"));
-      expect(dirBytes(P)).toBeLessThanOrEqual(PROJECT_CAP);
-      return;
-    }
-
-    const same = await putFile(cookie, P, "big/0.txt", "y".repeat(FILE_CAP));
-    expect(same.status).toBe(200);
-    const smaller = await putFile(cookie, P, "big/0.txt", "y".repeat(FILE_CAP - 1));
-    expect(smaller.status).toBe(200);
-
-    const twoBytes = await putFile(cookie, P, "extra.txt", "ab");
-    expect(twoBytes.status).toBe(413);
-    expect(bodyCode(twoBytes)).toBe("guest_project_limit");
-
-    const oneByte = await putFile(cookie, P, "extra.txt", "a");
-    expect(oneByte.status).toBe(200);
-    expect(dirBytes(P)).toBe(PROJECT_CAP);
+    // D-443.3, D-444.4: a replacement also records history, and a text write's growth counts the file
+    // and its history entry, so a replacement may be refused 413 with the guest code while the files stay under
+    // 20 MB. Only that contract is asserted, not the exact byte at which it flips.
+    const rustOk = (res: Res) => {
+      if (res.status === 413) expect(bodyCode(res)).toBe("guest_project_limit");
+      else expect(res.status).toBe(200);
+    };
+    rustOk(await putFile(cookie, P, "big/0.txt", "y".repeat(FILE_CAP)));
+    rustOk(await putFile(cookie, P, "big/0.txt", "y".repeat(FILE_CAP - 1)));
+    rustOk(await putFile(cookie, P, "extra.txt", "a"));
+    expect(dirBytes(P)).toBeLessThanOrEqual(PROJECT_CAP);
   });
 
   it.each(writers)("%s: real users are unaffected at the same sizes", async (_m, write) => {

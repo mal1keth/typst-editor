@@ -1,6 +1,4 @@
-// Upload, move and duplicate routes, F1 and binary sockets (D-304 to D-309). Rust-only (D-303): Node has
-// none of these routes, still overwrites on create (D-308) and opens any file as text (D-309), so every
-// describe skips on Node.
+// Upload, move and duplicate routes, F1 and binary sockets (D-304 to D-309).
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -17,10 +15,8 @@ import {
 } from "../../src/db.js";
 import { request } from "../../src/http.js";
 import { startServer, stopAll, type TestServer } from "../../src/server.js";
-import { TARGET } from "../../src/target.js";
 import { connect, docText, serverText, syncDoc, until, updateFrame, type WsConn } from "../../src/ws.js";
 
-const SKIP = TARGET === "node";
 const MiB = 1048576;
 const PNG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0xff, 0xfe]);
 const EXISTS = { error: "A file or folder with that name already exists", code: "exists" };
@@ -32,7 +28,6 @@ let cookie: string;
 const conns: WsConn[] = [];
 
 beforeAll(async () => {
-  if (SKIP) return;
   server = await startServer({ env: { YJS_SAVE_DEBOUNCE_MS: "60000", YJS_GC_MS: "60000" } });
   db = openDb(server);
   owner = createUser(db, "Owner");
@@ -76,7 +71,7 @@ function catchUp(t: Tab): string {
   return docText(t.doc);
 }
 
-describe.skipIf(SKIP)("upload (D-305)", () => {
+describe("upload (D-305)", () => {
   it("a new binary file: 201, identical bytes, listed, served back raw", async () => {
     const p = proj();
     const res = await upload(p, "img/logo.png", PNG);
@@ -156,7 +151,7 @@ describe.skipIf(SKIP)("upload (D-305)", () => {
   });
 });
 
-describe.skipIf(SKIP)("move (D-306)", () => {
+describe("move (D-306)", () => {
   it("renames a file: bytes kept, old path gone", async () => {
     const p = proj({ "main.typ": "m", "a.png": PNG });
     const res = await post(p, "move", { from: "a.png", to: "img/b.png" });
@@ -202,7 +197,7 @@ describe.skipIf(SKIP)("move (D-306)", () => {
   });
 });
 
-describe.skipIf(SKIP)("duplicate (D-307)", () => {
+describe("duplicate (D-307)", () => {
   it("default names, equal bytes", async () => {
     const p = proj({ "main.typ": "m", "x.typ": "same" });
     const a = await post(p, "duplicate", { from: "x.typ" });
@@ -244,7 +239,7 @@ describe.skipIf(SKIP)("duplicate (D-307)", () => {
   });
 });
 
-describe.skipIf(SKIP)("F1: creating never overwrites (D-308)", () => {
+describe("F1: creating never overwrites (D-308)", () => {
   it("POST /files over an existing file or folder is 409, content unchanged", async () => {
     const p = proj({ "main.typ": "keep", "d/x.typ": "x" });
     const file = await post(p, "files", { path: "main.typ", content: "clobber" });
@@ -257,7 +252,7 @@ describe.skipIf(SKIP)("F1: creating never overwrites (D-308)", () => {
   });
 });
 
-describe.skipIf(SKIP)("sockets never open a binary file (D-309)", () => {
+describe("sockets never open a binary file (D-309)", () => {
   it("a .png and a .SVG close 1008 and nothing is written", async () => {
     const p = proj({ "main.typ": "m", "a.png": PNG, "b.SVG": "<svg/>" });
     for (const f of ["a.png", "b.SVG"]) {
@@ -270,7 +265,7 @@ describe.skipIf(SKIP)("sockets never open a binary file (D-309)", () => {
   });
 });
 
-describe.skipIf(SKIP)("security review fixes (D-317)", () => {
+describe("security review fixes (D-317)", () => {
   it("move answers canonical paths and the main file follows", async () => {
     const p = proj({ "main.typ": "m", "d/x.typ": "x" });
     const res = await post(p, "move", { from: "./main.typ", to: "x.typ" });
@@ -329,7 +324,7 @@ describe.skipIf(SKIP)("security review fixes (D-317)", () => {
   });
 });
 
-describe.skipIf(SKIP)("write budget and history (D-322)", () => {
+describe("write budget and history (D-322)", () => {
   const BUDGET = { error: "Too much data written recently. Try again later.", code: "write_budget" };
   const del = (p: string, path: string, c: string) =>
     request(server, "DELETE", `/api/projects/${p}/files/${path}`, { cookie: c });

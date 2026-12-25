@@ -5,7 +5,6 @@ import { authCookie } from "../../src/auth.js";
 import { createProject, createUser, openDb, projectDir, type Db } from "../../src/db.js";
 import { request } from "../../src/http.js";
 import { startServer, stopAll, type TestServer } from "../../src/server.js";
-import { TARGET } from "../../src/target.js";
 
 const BS = String.fromCharCode(92);
 const INVALID = { error: "Invalid path" };
@@ -103,8 +102,7 @@ describe("file path validation", () => {
     expect(res.json()).toEqual([]);
   });
 
-  // Node bug, not copied by Rust: decodeURIComponent throws URIError (projects.ts:340, 377, 503, 550, 709) and app.onError answers 500 text. Parity inventory row K2-BUG-1.
-  it.skipIf(TARGET === "node")("malformed percent-encoding is 400 on owner file routes", async () => {
+  it("malformed percent-encoding is 400 on owner file routes", async () => {
     for (const bad of ["%zz.typ", "50%.typ", "bad%E0%A4%A.typ"]) {
       const calls: [string, string, unknown?][] = [
         ["GET", `${base}/files/${bad}`],
@@ -121,8 +119,8 @@ describe("file path validation", () => {
     }
   });
 
-  // Node bug, not copied by Rust: readProjectFile (projects.ts:512) throws EISDIR on a folder, so Node answers 500 and keeps it, although the web app deletes folders this way (apps/web/src/stores/projectStore.ts:167-176). Parity inventory row K2-BUG-2.
-  it.skipIf(TARGET === "node")("deleting a folder removes it recursively", async () => {
+  // The web app deletes folders this way (apps/web/src/stores/projectStore.ts).
+  it("deleting a folder removes it recursively", async () => {
     const mk = await request(server, "POST", `${base}/files`, {
       ...(await cookie()),
       json: { path: "olddir", isDirectory: true },

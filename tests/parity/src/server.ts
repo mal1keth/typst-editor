@@ -6,22 +6,22 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { TEST_JWT_SECRET } from "./auth.js";
 import { writeFakeTypst } from "./fake-typst.js";
-import { NODE_RETIRED, REPO_ROOT, TARGET, type Target } from "./target.js";
+import { REPO_ROOT, TARGET } from "./target.js";
 
 export interface StartOptions {
+  target?: typeof TARGET; // ignored (see target.ts)
   env?: Record<string, string | undefined>;
   dataDir?: string;
   production?: boolean;
   waitForReady?: boolean;
   port?: number;
-  target?: Target; // spawn this server regardless of PARITY_TARGET (default: TARGET)
   /**
-   * D-224: by default the Rust server runs with HONEST_BUDGETS so wall-clock budget charges cannot refuse honest-path
+   * D-224: by default the server runs with HONEST_BUDGETS so wall-clock budget charges cannot refuse honest-path
    * rows on a loaded runner. Files whose rows assert budget behaviour pass `realBudgets: true` and keep the defaults.
    */
   realBudgets?: boolean;
 }
-/** D-224: budgets measured time cannot exhaust (Rust YJS_TEST_LIMITS keys; later keys win, so callers' keys override). */
+/** D-224: budgets measured time cannot exhaust (YJS_TEST_LIMITS keys; later keys win, so callers' keys override). */
 export const HONEST_BUDGETS =
   "session_capacity_ms=1000000,session_refill_ms=1000000,identity_capacity_ms=1000000,identity_refill_ms=1000000,process_capacity_ms=1000000,process_refill_ms=1000000";
 export interface ExitInfo {
@@ -29,7 +29,7 @@ export interface ExitInfo {
   signal: NodeJS.Signals | null;
 }
 export interface TestServer {
-  readonly target: Target;
+  readonly target: typeof TARGET;
   readonly port: number;
   readonly baseUrl: string;
   readonly wsBase: string;
@@ -138,7 +138,6 @@ export async function startServer(opts: StartOptions = {}): Promise<TestServer> 
 }
 
 async function startOnce(opts: StartOptions, port: number, retryable: boolean): Promise<TestServer> {
-  const target: Target = opts.target ?? TARGET;
   const rootDir = mkdtempSync(join(tmpdir(), "parity-"));
   const sub = (name: string) => {
     const p = join(rootDir, name);
@@ -177,15 +176,11 @@ async function startOnce(opts: StartOptions, port: number, retryable: boolean): 
     if (v === undefined) delete env[k];
     else env[k] = v;
   }
-  if (target === "rust" && opts.realBudgets !== true) {
+  if (opts.realBudgets !== true) {
     const own = env.YJS_TEST_LIMITS;
     env.YJS_TEST_LIMITS = own === undefined || own === "" ? HONEST_BUDGETS : `${HONEST_BUDGETS},${own}`;
   }
 
-  if (target === "node") {
-    rmSync(rootDir, { recursive: true, force: true });
-    throw new Error(NODE_RETIRED);
-  }
   // PARITY_RUST_PROFILE=release runs the release build (target/release), as the I12a release-build job does.
   const profile = process.env.PARITY_RUST_PROFILE ?? "debug";
   if (profile !== "debug" && profile !== "release") {
@@ -250,8 +245,8 @@ async function startOnce(opts: StartOptions, port: number, retryable: boolean): 
   };
 
   const server: TestServer = {
-    target,
     port,
+    target: TARGET,
     baseUrl: `http://127.0.0.1:${port}`,
     wsBase: `ws://127.0.0.1:${port}`,
     dataDir,
