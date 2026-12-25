@@ -11,6 +11,8 @@ pnpm bench --quick    # smoke test: 10-page fixtures, 2 runs (a few minutes)
 node bench/summarize.mjs bench/results/<timestamp>   # rebuild summary + charts from results.json
 ```
 
+The report of the last full run (5 December 2026) is in git: `git show d062ef9:docs/perf-report-2026-12-05.md`.
+
 Requirements: Google Chrome installed (`/Applications/Google Chrome.app`; Playwright drives it with
 `channel: "chrome"` and never downloads its own browsers), `pnpm install` done at the repo root
 (for `playwright-core`), network access to cdn.jsdelivr.net (the compiler and renderer WASM now come from the

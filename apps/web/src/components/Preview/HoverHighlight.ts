@@ -1,4 +1,4 @@
-/** The hover highlight (docs/swarm/preview-hover H-006): one imperative DOM node, at most one live. */
+/** The hover highlight (docs/preview-hover-decisions.md H-006): one imperative DOM node, at most one live. */
 import type { TextBox } from "@/lib/jump";
 import { glyphMask, INK } from "./glyphMask";
 import type { HoverHit } from "./hoverController";

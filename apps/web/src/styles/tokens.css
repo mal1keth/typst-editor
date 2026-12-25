@@ -1,10 +1,9 @@
 /*
  * Paper and Slate design tokens.
  *
- * Every colour, radius and easing value in the app comes from here. The hex
- * values are the token table in
- * docs/superpowers/specs/2026-12-03-templates-and-paper-redesign-design.md
- * ("Design: the Paper visual system"); change them there first.
+ * Every colour, radius and easing value in the app comes from here.
+ * tokens.contrast.test.ts holds the contrast; the reasons behind the values
+ * are in docs/format-bar-decisions.md (the Paper section and D-025).
  *
  * Mode is chosen only by `data-theme` ("light" | "dark"). Palette is chosen by
  * `data-palette` ("paper" default | "slate"); a missing attribute means Paper.

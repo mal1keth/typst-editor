@@ -26,6 +26,7 @@
     "@replit/codemirror-vim": "^6.4.0",
     "@typst-editor/typst-ts-web-compiler": "link:../../wasm/dist/typst-ts-web-compiler",
     "codemirror-lang-typst": "^0.4.0",
+    "fflate": "^0.8.4",
     "react": "^19",
     "react-dom": "^19",
     "react-resizable-panels": "^2",
