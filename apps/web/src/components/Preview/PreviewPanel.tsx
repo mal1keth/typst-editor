@@ -903,9 +903,10 @@ export const PreviewPanel = memo(function PreviewPanel({
         </div>
       )}
 
-      {/* Zoom stays visible while focused, so keyboard users never tab into hidden controls. */}
+      {/* Zoom stays visible while focused, so keyboard users never tab into hidden controls,
+          and while its menu is open: Safari doesn't focus a button that is clicked. */}
       <div
-        className={`absolute bottom-3 right-3 z-10 flex items-center gap-0.5 rounded-control border border-raised-edge bg-raised p-0.5 text-[13px] text-ink shadow-raised transition-opacity duration-200 ease-ui focus-within:pointer-events-auto focus-within:opacity-100 ${
+        className={`absolute bottom-3 right-3 z-10 flex items-center gap-0.5 rounded-control border border-raised-edge bg-raised p-0.5 text-[13px] text-ink shadow-raised transition-opacity duration-200 ease-ui focus-within:pointer-events-auto focus-within:opacity-100 has-aria-expanded:pointer-events-auto has-aria-expanded:opacity-100 ${
           overlaysVisible ? "opacity-80 hover:opacity-100" : "pointer-events-none opacity-0"
         }`}
       >
