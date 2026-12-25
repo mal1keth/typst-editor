@@ -15,10 +15,10 @@ pub fn format_elapsed(d: Duration) -> String {
     }
 }
 
-/// Phase C's `redactShareToken`: the token segment after `/s/`, `/api/shares/` and
+/// Phase C's `redactShareToken`: the token segment after `/s/`, `/pdf/`, `/api/shares/` and
 /// `/api/shared/` is replaced by `[redacted]`.
 pub fn redact_share_token(path: &str) -> String {
-    for prefix in ["/s/", "/api/shares/", "/api/shared/"] {
+    for prefix in ["/s/", "/pdf/", "/api/shares/", "/api/shared/"] {
         if let Some(rest) = path.strip_prefix(prefix) {
             let end = rest.find('/').unwrap_or(rest.len());
             if end > 0 {
@@ -69,6 +69,7 @@ mod tests {
     fn share_tokens_are_redacted() {
         for (input, want) in [
             ("/s/TOKEN123", "/s/[redacted]"),
+            ("/pdf/TOKEN123", "/pdf/[redacted]"),
             ("/api/shares/TOKEN123", "/api/shares/[redacted]"),
             ("/api/shares/TOKEN123/join", "/api/shares/[redacted]/join"),
             ("/api/shared/TOKEN123/project", "/api/shared/[redacted]/project"),

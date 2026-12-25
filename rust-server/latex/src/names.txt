@@ -88,7 +88,7 @@ titleformat
 patchcmd
 
 : skip moom
-newcolumntype
+
 
 : skip mm
 crefformat Crefformat creflabelformat crefrangeformat pgfmathsetmacro setmathfont newfontfamily floatname
@@ -323,7 +323,7 @@ cancelto
 
 # Commands that stand for a word or a sign.
 : text
-TeX LaTeX LaTeXe=LaTeX2ε BibTeX ldots=… dots=… textellipsis=… dotsc=… textemdash=— textendash=– textquoteright=’
+bibrangedash=– bibrangessep=, TeX LaTeX LaTeXe=LaTeX2ε BibTeX ldots=… dots=… textellipsis=… dotsc=… textemdash=— textendash=– textquoteright=’
 textquoteleft=‘ textquotedblleft=“ textquotedblright=” textquotesingle=' guillemotleft=« guillemotright=»
 textasciitilde=~ textasciicircum=^ textbar=| textless=< textgreater=> textunderscore=_ textbackslash=\
 textregistered=® texttrademark=™ textcopyright=© copyright=© textdegree=° degree=° textmu=µ textperiodcentered=·

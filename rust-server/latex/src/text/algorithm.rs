@@ -4,8 +4,15 @@ use super::*;
 
 impl Parser<'_> {
     fn step_line(&mut self, f: &mut Flow) {
+        let text = !f.line.iter().all(|i| matches!(i, Inl::Space(_)));
         f.par();
         f.stepped = true;
+        // Many short lines take far more memory than their tokens.
+        self.x.count(20);
+        if let Some(a) = &mut self.algo {
+            // In algorithm2e a line ends here; in the others it begins.
+            a.lines += usize::from(text || !a.e2);
+        }
         f.blocks.push(Blk::Line(self.algo.as_ref().map_or(0, |a| a.indent)));
     }
 
@@ -76,6 +83,7 @@ impl Parser<'_> {
             "KwTo" if e2 => Self::keyword(f, "to"),
             "tcp" | "tcc" if e2 => {
                 self.x.star();
+                self.x.opt();
                 self.x.between('(', ')');
                 self.comment(f);
             }
@@ -134,7 +142,7 @@ impl Parser<'_> {
 
     /// A block of algorithm2e, whose steps are its argument.
     fn block_e2(&mut self, n: &str, word: &str, tail: &str, end: bool, f: &mut Flow) {
-        self.x.between('(', ')');
+        let note = self.x.between('(', ')').map(|g| self.inlines_from(&g)).unwrap_or_default();
         let mut cond = if tail.is_empty() && n != "Repeat" { Vec::new() } else { self.inline_arg() };
         self.step_line(f);
         Self::keyword(f, word);
@@ -145,6 +153,7 @@ impl Parser<'_> {
                 Self::keyword(f, tail);
             }
         }
+        f.line.extend(note);
         for i in 0..if n == "eIf" { 2 } else { 1 } {
             if i > 0 {
                 self.step_line(f);

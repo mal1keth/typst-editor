@@ -67,6 +67,8 @@ struct Writer<'a> {
     now: Pass,
     /// The theorem counter used most.
     main_counter: Option<String>,
+    /// How many columns share the line where the writer is.
+    share: usize,
     start: Instant,
     limits: Limits,
     size: usize,
@@ -196,6 +198,7 @@ pub fn project(project: &Project, doc: Document, limits: Limits, start: Instant)
         first: Rc::default(),
         now: Pass::default(),
         main_counter: None,
+        share: 1,
         start,
         limits,
         size: 0,
@@ -432,7 +435,13 @@ impl Writer<'_> {
                 if th.upright {
                     o.push("upright: true".into());
                 }
-                self.now.theorems.insert(name.clone(), format!("theorem-like({})", o.join(", ")));
+                let def = format!("theorem-like({})", o.join(", "));
+                // `Theorem` and `theorem` would have the same name.
+                let mut name = name;
+                while self.now.theorems.get(&name).is_some_and(|d| *d != def) {
+                    name.push_str("-b");
+                }
+                self.now.theorems.insert(name.clone(), def);
                 let title = self.title(title.as_ref());
                 format!("#{name}{title}{}{}", self.content(body, at), self.label(*target))
             }

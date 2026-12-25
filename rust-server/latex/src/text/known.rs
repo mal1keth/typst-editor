@@ -190,7 +190,7 @@ pub(super) fn listing_math(text: &str) -> String {
                 let n = rest
                     .find(|c: char| !c.is_ascii_alphabetic())
                     .unwrap_or(rest.len())
-                    .max(usize::from(rest.is_ascii()).min(rest.len()));
+                    .max(usize::from(rest.starts_with(|c: char| c.is_ascii())));
                 let (name, tail) = rest.split_at(n);
                 let sign = match name {
                     "ldots" | "dots" | "cdots" => "…",

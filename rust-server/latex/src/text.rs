@@ -40,6 +40,8 @@ pub enum End {
 #[derive(Debug, Clone, Default)]
 struct Algo {
     indent: usize,
+    /// How many lines there are so far.
+    lines: usize,
     /// algorithm2e, whose blocks are arguments.
     e2: bool,
 }
@@ -60,7 +62,10 @@ pub struct Parser<'a> {
     pub size: Option<&'static str>,
     pub cell_end: Option<String>,
     pub multicolumn: Option<Cell>,
-    pub multirow: Option<usize>,
+    /// How many rows, and whether they go up from here.
+    pub multirow: Option<(usize, bool)>,
+    /// What the column adds after a cell.
+    pub cell_after: Option<Vec<Token>>,
     pub cell_fill: Option<String>,
     /// Theorems of thm-restate, by the command that repeats them, and how many tokens each took.
     again: HashMap<String, (Vec<Blk>, u64)>,
@@ -72,12 +77,14 @@ pub struct Parser<'a> {
     math_escape: bool,
     /// Citation keys used.
     cited: HashSet<String>,
-    captions: Vec<usize>,
+    /// The floats around this place, and whether each has its caption.
+    captions: Vec<(usize, bool)>,
     in_float: bool,
     sub_equation: Option<usize>,
     algo: Option<Algo>,
     list_depth: usize,
-    enum_start: usize,
+    /// From `\setcounter` inside a list.
+    enum_start: Option<usize>,
     enum_last: usize,
     /// Why an image can't be shown and how many pages it has, by file.
     images: HashMap<u16, (Option<String>, Option<usize>)>,
@@ -104,7 +111,6 @@ pub struct Flow {
     groups: Vec<Vec<Style>>,
     /// Set by `\centering`, for the rest of the group.
     centered: bool,
-    captioned: bool,
     stepped: bool,
 }
 
@@ -292,6 +298,7 @@ pub fn parse(project: &Project, main: u16, limits: Limits, start: Instant) -> Re
         cell_end: None,
         multicolumn: None,
         multirow: None,
+        cell_after: None,
         cell_fill: None,
         again: HashMap::new(),
         escape: None,
@@ -303,7 +310,7 @@ pub fn parse(project: &Project, main: u16, limits: Limits, start: Instant) -> Re
         sub_equation: None,
         algo: None,
         list_depth: 0,
-        enum_start: 1,
+        enum_start: None,
         enum_last: 0,
         images: HashMap::new(),
         begun: false,
@@ -529,6 +536,9 @@ impl Parser<'_> {
             return f.done();
         }
         while let Some(t) = self.x.next() {
+            if end == End::Cell && self.close_cell(&t) {
+                continue;
+            }
             match &t.tok {
                 Tok::Ch(_, Cat::Close) => {
                     if end == End::Brace {
@@ -578,6 +588,16 @@ impl Parser<'_> {
         }
         self.depth -= 1;
         f.done()
+    }
+
+    /// Puts what the column adds before `t` when that ends a cell.
+    pub fn close_cell(&mut self, t: &Token) -> bool {
+        let ends = matches!(&t.tok, Tok::Ch(_, Cat::Align) | Tok::End(_))
+            || matches!(&t.tok, Tok::Cs(n) if matches!(&**n, "\\" | "tabularnewline" | "cr"));
+        let Some(after) = self.cell_after.take_if(|_| ends) else { return false };
+        self.x.r.push(t.clone());
+        self.x.r.push_all(&after);
+        true
     }
 
     /// Nested too deeply: the rest of the group as it is written, read without going deeper.

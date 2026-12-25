@@ -152,6 +152,18 @@ export const api = {
       ),
     join: (token: string) => send<{ projectId: string; permission: string }>("POST", `/shares/${token}/join`),
   },
+  /** The public link that shows only the stored PDF; null when there is none. */
+  pdfLink: {
+    get: (projectId: string) => request<PdfLink | null>(`/projects/${projectId}/pdf-link`),
+    /** Store `pdf` as what the link shows: POST makes the link, PUT fails if it was removed meanwhile. */
+    store: (projectId: string, method: "POST" | "PUT", pdf: Blob) =>
+      request<PdfLink>(`/projects/${projectId}/pdf-link`, {
+        method,
+        headers: { "Content-Type": "application/pdf" },
+        body: pdf,
+      }),
+    remove: (projectId: string) => send<Ok>("DELETE", `/projects/${projectId}/pdf-link`),
+  },
   collaborators: {
     list: (projectId: string) => request<Collaborator[]>(`/projects/${projectId}/collaborators`),
     remove: (projectId: string, userId: string) =>
@@ -312,6 +324,11 @@ export interface ShareLink {
   useCount: number;
   isActive: boolean;
   createdAt: string;
+}
+
+export interface PdfLink {
+  token: string;
+  updatedAt: string;
 }
 
 export interface Collaborator {

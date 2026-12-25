@@ -81,7 +81,8 @@ impl Writer<'_> {
     ) -> String {
         let inner = self.arrange(body);
         let l = self.label(target);
-        if caption.is_none() && l.is_empty() {
+        // A reference to a part needs the figure around it.
+        if caption.is_none() && l.is_empty() && !body.iter().any(|b| self.has_named_part(b)) {
             // Nothing to number.
             return if inner.starts_with('[') { format!("#align(center){inner}") } else { format!("#align(center, {inner})") };
         }
@@ -131,7 +132,11 @@ impl Writer<'_> {
         for r in &rows {
             let alone = r.len() == 1;
             for u in r {
+                // The width of a picture is a share of the line, and this cell is only a part of it.
+                let share = if alone { self.share } else { (self.share * wide.max(1)).min(1000) };
+                let outer = std::mem::replace(&mut self.share, share);
                 let s = self.unit(u, alone || wide == 1);
+                self.share = outer;
                 // A row of its own spans the grid.
                 cells.push(if alone && wide > 1 { format!("grid.cell(colspan: {wide}, {s})") } else { s });
             }
@@ -158,6 +163,13 @@ impl Writer<'_> {
         match b {
             Blk::Table(t) => self.table(t),
             Blk::Steps(v) => self.steps(v),
+            Blk::Mini { width: Some(_), .. } | Blk::Part { width: Some(_), .. } if self.share > 1 => {
+                // Its pictures are sized by its own width.
+                let outer = std::mem::replace(&mut self.share, 1);
+                let s = self.unit(u, alone);
+                self.share = outer;
+                s
+            }
             Blk::Mini { body, .. } if body.iter().any(prose) => {
                 let s = self.blocks(body, At::default());
                 format!("[\n  #set align(start)\n{}\n]", indent(&s, 2))
@@ -177,8 +189,23 @@ impl Writer<'_> {
         }
     }
 
+    fn has_named_part(&self, b: &Blk) -> bool {
+        match b {
+            Blk::Part { target, .. } => self.names.contains_key(target),
+            Blk::Mini { body, .. } | Blk::Aligned(_, body) => body.iter().any(|b| self.has_named_part(b)),
+            _ => false,
+        }
+    }
+
     pub(super) fn table(&mut self, t: &Table) -> String {
         let n = t.cols.align.len().max(1);
+        // Pictures sized by the line, side by side in a table: equal columns, and widths within them.
+        let sized = |i: &Inl| matches!(i, Inl::Image(im) if im.width.as_ref().is_some_and(|w| w.ends_with('%')));
+        let pictures = t.rows.iter().flatten().flat_map(|c| &c.body).any(|b| matches!(b, Blk::Par(v) if v.iter().any(sized)));
+        let outer = self.share;
+        if pictures {
+            self.share = (self.share * n).min(1000);
+        }
         let height = t.rows.len();
         // Lay the cells out as Typst will, leaving out those a taller cell above covers.
         let mut busy: Vec<usize> = vec![0; n];
@@ -198,7 +225,8 @@ impl Writer<'_> {
                 }
                 let cols = (0..cols).take_while(|i| busy[x + i] == 0).count();
                 // A `\multirow` ends where the column has something again.
-                let below = t.rows[y + 1..].iter().take_while(|r| cell_at(r, x).is_none_or(|c| c.body.is_empty()));
+                let below =
+                    t.rows[y + 1..].iter().take_while(|r| (x..x + cols).all(|x| cell_at(r, x).is_none_or(|c| c.body.is_empty())));
                 let rows = c.rows.clamp(1, 1 + below.take(c.rows).count());
                 let mut o = Vec::new();
                 if cols > 1 {
@@ -225,11 +253,14 @@ impl Writer<'_> {
             }
             lines.push(line);
         }
+        self.share = outer;
         // With every line drawn, Typst's own strokes do.
         let ruled: HashSet<usize> = t.rules.iter().filter(|r| r.from == 0 && r.to >= n).map(|r| r.y).collect();
         let all_lines = height > 1 && (0..=n).all(|x| t.cols.lines.contains(&x)) && (0..=height).all(|y| ruled.contains(&y));
         let mut o: Vec<String> = Vec::new();
-        o.push(if t.cols.width.iter().any(Option::is_some) {
+        o.push(if pictures {
+            format!("columns: (1fr,) * {n}")
+        } else if t.cols.width.iter().any(Option::is_some) {
             format!("columns: {}", array(&t.cols.width.iter().map(|w| w.as_deref().unwrap_or("auto")).collect::<Vec<_>>()))
         } else {
             format!("columns: {n}")

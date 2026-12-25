@@ -508,7 +508,11 @@ impl Writer<'_> {
             return format!("unconverted({})", string(&format!("Image: {}", im.path)));
         }
         let mut s = format!("image({}", string(&im.path));
-        if let Some(w) = width.or(im.width.as_deref()) {
+        let share = |w: &str| match w.strip_suffix('%').and_then(|w| w.parse::<f64>().ok()) {
+            Some(p) if self.share > 1 => format!("{}%", (p * self.share as f64).round().min(100.0)),
+            _ => w.to_owned(),
+        };
+        if let Some(w) = width.map(str::to_owned).or_else(|| im.width.as_deref().map(share)) {
             s.push_str(&format!(", width: {w}"));
         } else if let Some(h) = &im.height {
             s.push_str(&format!(", height: {h}"));
