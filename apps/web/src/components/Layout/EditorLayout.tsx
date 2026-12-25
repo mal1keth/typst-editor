@@ -833,8 +833,9 @@ export function EditorLayout({
   };
   const selectFile = (path: string) => {
     closeNarrowPane();
-    if (showHistory) setHistorySelectedFile(path);
-    else handleOpenFile(path);
+    if (showHistory) return setHistorySelectedFile(path);
+    if (!narrow) showCode();
+    handleOpenFile(path);
   };
 
   const headerTools: EditorHeaderTools = {
