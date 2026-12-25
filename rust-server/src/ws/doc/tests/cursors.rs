@@ -3,32 +3,16 @@
 use super::*;
 use crate::ws::wire::Wire;
 
-async fn v3(tx: &mpsc::UnboundedSender<DocCmd>, id: u64, user: Option<&str>, perm: Permission) -> Sock {
+async fn v3(tx: &Tx, id: u64, user: Option<&str>, perm: Permission) -> Sock {
     let mut s = attach_wire(tx, id, user, perm, Wire::V3, None).await;
     s.next_of("sync").await.unwrap();
     s
 }
 
-/// The tab of `old` on a new socket.
-async fn v3_again(tx: &mpsc::UnboundedSender<DocCmd>, id: u64, old: &Sock) -> Sock {
-    let (out, rx) = mpsc::unbounded_channel();
-    let conn = ConnInit {
-        id,
-        out,
-        queued: Arc::new(AtomicUsize::new(0)),
-        permission: Permission::Write,
-        user: Some(WsUser { user_id: "u".into(), display_name: "u".into(), avatar_url: None }),
-        identity: "user:u".into(),
-        seq_key: format!("u:session{:04}", old.id),
-        owner_sid: format!("sid:session{:04}", old.id),
-        revoke: Default::default(),
-        wire: Wire::V3,
-        resume: None,
-    };
-    let (reply, r) = oneshot::channel();
-    tx.send(DocCmd::Attach { conn, missing: false, reply }).unwrap();
-    r.await.unwrap();
-    let mut s = Sock { id, rx, seen: Vec::new() };
+/// The tab of `old`, a tab of "u", on a new socket.
+async fn v3_again(tx: &Tx, id: u64, old: &Sock) -> Sock {
+    let (new, rx) = conn(id, Some("u"), Permission::Write);
+    let mut s = attach_conn(tx, ConnInit { seq_key: format!("u:session{:04}", old.id), wire: Wire::V3, ..new }, rx).await;
     s.next_of("sync").await.unwrap();
     s
 }
@@ -41,7 +25,7 @@ fn cursors_seen(s: &Sock) -> usize {
     s.seen.iter().filter(|o| matches!(o, Out::Text(t) if t.contains("awareness"))).count()
 }
 
-fn detach(tx: &mpsc::UnboundedSender<DocCmd>, s: Sock) {
+fn detach(tx: &Tx, s: Sock) {
     tx.send(DocCmd::Detach { conn_id: s.id }).unwrap();
 }
 

@@ -5,7 +5,7 @@ use super::*;
 use crate::ws::doc::frames::charge_mode;
 use crate::ws::wire::{self, Wire};
 
-fn send_bin(tx: &mpsc::UnboundedSender<DocCmd>, s: &Sock, bytes: Vec<u8>) {
+fn send_bin(tx: &Tx, s: &Sock, bytes: Vec<u8>) {
     tx.send(DocCmd::BinaryFrame { conn_id: s.id, bytes, permit: Default::default() }).unwrap();
 }
 
@@ -17,7 +17,7 @@ fn bin_frame(header: &str, update: &[u8], base: Option<&[u8]>) -> Vec<u8> {
     wire::encode_frame(2, &sections)
 }
 
-async fn writers(tx: &mpsc::UnboundedSender<DocCmd>, wire: Wire) -> (Sock, Sock, Value) {
+async fn writers(tx: &Tx, wire: Wire) -> (Sock, Sock, Value) {
     let mut a = attach_wire(tx, 1, Some("u"), Permission::Write, wire, None).await;
     let mut b = attach(tx, 2, Some("v"), Permission::Write).await;
     let sa = a.next_of("sync").await.unwrap();
@@ -35,7 +35,7 @@ async fn a_v3_writers_update_is_relayed_and_acknowledged() {
     send_bin(&tx, &a, bin_frame(r#"{"seq":1}"#, &whole(&da), None));
     let u = b.next_of("update").await.unwrap();
     let (db, tb) = client(&sa, 12);
-    db.transact_mut().apply_update(Update::decode_v1(&data(&u)).unwrap()).unwrap();
+    apply(&db, &u);
     assert_eq!(text(&db, &tb), "AHello");
     a.next_of("peers").await.unwrap();
     let Out::Applied(t) = a.next().await else { panic!("applied first") };
@@ -49,7 +49,6 @@ async fn a_v3_writers_update_is_relayed_and_acknowledged() {
 async fn unreadable_v3_frames_close_1008_malformed() {
     let w = world();
     let tx = spawn_doc(&w, 1, 60_000, 60_000, "");
-    // SWARM-PATCH(C4): clippy unused-mut (C3 leftover)
     let (a, mut b, sa) = writers(&tx, Wire::V3).await;
     let (da, ta) = client(&sa, 11);
     ta.insert(&mut da.transact_mut(), 0, "A");

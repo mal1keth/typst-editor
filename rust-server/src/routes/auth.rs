@@ -334,16 +334,12 @@ async fn me(State(state): State<AppState>, headers: HeaderMap) -> Result<Respons
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::state::tests::test_state;
     use std::sync::Arc;
     use std::time::Instant;
     use tokio::sync::mpsc;
     use tokio_util::sync::CancellationToken;
     use tower::ServiceExt;
-
-    fn test_state(dir: &std::path::Path) -> AppState {
-        let data = dir.to_string_lossy().into_owned();
-        AppState::new(Config::from_lookup(move |k| (k == "DATA_DIR").then(|| data.clone())).unwrap()).unwrap()
-    }
 
     /// D-405: logout closes the sockets of the sign-in whose cookie it carries, and only those.
     #[tokio::test]

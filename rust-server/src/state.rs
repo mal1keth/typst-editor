@@ -140,9 +140,10 @@ impl AppState {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
+    /// The state of a server whose data is in `dir`, with every setting at its default.
     pub(crate) fn test_state(dir: &std::path::Path) -> AppState {
         let data = dir.to_string_lossy().into_owned();
         let config = Config::from_lookup(move |k| (k == "DATA_DIR").then(|| data.clone())).unwrap();
@@ -230,7 +231,7 @@ mod tests {
     #[test]
     fn startup_logs_recovery_files() {
         let dir = tempfile::tempdir().unwrap();
-        // SWARM-PATCH(R3-B): recovery files are written only for an existing project (D-099).
+        // Recovery files are written only for an existing project (D-099).
         std::fs::create_dir_all(dir.path().join("projects").join("proj1")).unwrap();
         let path = crate::ws::doc::write_recovery_file(dir.path(), "proj1", "a/main.typ", "unsaved").unwrap();
         let buf = Buf::default();

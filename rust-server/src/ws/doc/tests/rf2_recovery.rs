@@ -3,49 +3,22 @@
 use super::rf_helpers::*;
 use super::*;
 
-/// The `*.typ` recovery files of `project`, as (name, content), by name.
-fn typ_files(w: &World, project: &str) -> Vec<(String, String)> {
-    let dir = w.st.storage.data_dir().join("recovery").join(project);
-    let Ok(rd) = std::fs::read_dir(&dir) else { return Vec::new() };
-    let mut v: Vec<(String, String)> = rd
-        .map(|e| e.unwrap())
-        .filter(|e| e.file_name().to_string_lossy().ends_with(".typ"))
-        .map(|e| (e.file_name().to_string_lossy().into_owned(), std::fs::read_to_string(e.path()).unwrap()))
-        .collect();
-    v.sort();
-    v
-}
-
-/// Sends Shutdown and waits at most `within` for its answer.
-async fn shutdown_within(tx: &mpsc::UnboundedSender<DocCmd>, within: Duration) -> bool {
-    let (reply, r) = oneshot::channel();
-    tx.send(DocCmd::Shutdown { reply }).unwrap();
-    tokio::time::timeout(within, r).await.is_ok()
-}
-
 /// N2 (adopts `review_shutdown_during_gc_unload_waits_for_the_guard`): a GC unload whose final
 /// save waits for a held guard when shutdown starts writes a recovery file within
 /// `shutdown_guard_wait`, and leaves the live file alone (D-084).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rf2_shutdown_during_gc_unload_writes_recovery() {
     let w = world();
-    let (tx, _) = spawn_doc_with(&w, 1, 60_000, 100, "shutdown_guard_wait=200", None, None);
-    let mut a = attach(&tx, 1, Some("u"), Permission::Write).await;
-    let sa = a.next_of("sync").await.unwrap();
-    let (da, ta) = client(&sa, 11);
-    ta.insert(&mut da.transact_mut(), 0, "Z");
-    send(&tx, &a, frame(&whole(&da), Some(1), None, None));
+    let tx = spawn_doc(&w, 1, 60_000, 100, "shutdown_guard_wait=200");
+    let a = open(&tx, 1, "u", 11).await;
+    a.edit(&tx, 0, "Z", 1);
     tokio::time::sleep(Duration::from_millis(200)).await;
     let g = w.st.project_locks.lock("p").await;
     tx.send(DocCmd::Detach { conn_id: 1 }).unwrap();
     tokio::time::sleep(Duration::from_millis(400)).await;
     w.st.shutdown.trigger();
-    let t = Instant::now();
-    assert!(shutdown_within(&tx, Duration::from_secs(3)).await, "Shutdown not answered in 3 s");
-    assert!(t.elapsed() < Duration::from_secs(3));
-    let files = typ_files(&w, "p");
-    assert_eq!(files.len(), 1, "{files:?}");
-    assert_eq!(files[0].1, "ZHello");
+    shutdown_within(&tx, 3).await;
+    assert_eq!(recovered(&w), ["ZHello"]);
     assert_eq!(disk(&w).as_deref(), Some("Hello"));
     drop(g);
     tokio::time::sleep(Duration::from_millis(200)).await;
@@ -56,30 +29,17 @@ async fn rf2_shutdown_during_gc_unload_writes_recovery() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rf2_shutdown_during_reset_writes_recovery() {
     let w = world();
-    let (tx, _) = spawn_doc_with(
-        &w,
-        1,
-        60_000,
-        60_000,
-        "shutdown_guard_wait=200,soft_structs=0,hard_structs=0,compact_quiet=60000",
-        None,
-        None,
-    );
+    let tx = spawn_doc(&w, 1, 60_000, 60_000, "shutdown_guard_wait=200,soft_structs=0,hard_structs=0,compact_quiet=60000");
     let g = w.st.project_locks.lock("p").await;
-    let mut a = attach(&tx, 1, Some("u"), Permission::Write).await;
-    let sa = a.next_of("sync").await.unwrap();
-    let (da, ta) = client(&sa, 12);
-    ta.insert(&mut da.transact_mut(), 0, "R");
-    send(&tx, &a, frame(&whole(&da), Some(1), None, None));
+    let mut a = open(&tx, 1, "u", 12).await;
+    a.edit(&tx, 0, "R", 1);
     // The reset's final save waits for the guard; its sockets close once it is done.
     tokio::time::sleep(Duration::from_millis(300)).await;
     w.st.shutdown.trigger();
-    assert!(shutdown_within(&tx, Duration::from_secs(3)).await, "Shutdown not answered in 3 s");
+    shutdown_within(&tx, 3).await;
     // D-207: the sender of the resetting (HARD-refused) frame gets SIZE_LIMIT.
     assert_eq!(a.next_of("never").await, Err((1013, proto::SIZE_LIMIT.to_owned())));
-    let files = typ_files(&w, "p");
-    assert_eq!(files.len(), 1, "{files:?}");
-    assert_eq!(files[0].1, "Hello");
+    assert_eq!(recovered(&w), ["Hello"]);
     drop(g);
 }
 
@@ -88,25 +48,20 @@ async fn rf2_shutdown_during_reset_writes_recovery() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rf2_waiting_live_save_recovers_at_sigterm() {
     let w = world();
-    let (tx, _) = spawn_doc_with(&w, 1, 100, 60_000, "shutdown_guard_wait=200", None, None);
+    let tx = spawn_doc(&w, 1, 100, 60_000, "shutdown_guard_wait=200");
     let g = w.st.project_locks.lock("p").await;
-    let mut a = attach(&tx, 1, Some("u"), Permission::Write).await;
-    let sa = a.next_of("sync").await.unwrap();
-    let (da, ta) = client(&sa, 13);
-    ta.insert(&mut da.transact_mut(), 0, "Z");
-    send(&tx, &a, frame(&whole(&da), Some(1), None, None));
+    let a = open(&tx, 1, "u", 13).await;
+    a.edit(&tx, 0, "Z", 1);
     tokio::time::sleep(Duration::from_millis(400)).await;
-    assert!(typ_files(&w, "p").is_empty());
+    assert!(recovered(&w).is_empty());
     w.st.shutdown.trigger();
     let end = Instant::now() + Duration::from_secs(2);
-    while typ_files(&w, "p").is_empty() && Instant::now() < end {
+    while recovered(&w).is_empty() && Instant::now() < end {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    let files = typ_files(&w, "p");
-    assert_eq!(files.len(), 1, "no recovery file within 2 s of the trigger: {files:?}");
-    assert_eq!(files[0].1, "ZHello");
-    assert!(shutdown_within(&tx, Duration::from_secs(3)).await, "Shutdown not answered in 3 s");
-    assert_eq!(typ_files(&w, "p").len(), 1);
+    assert_eq!(recovered(&w), ["ZHello"], "no recovery file within 2 s of the trigger");
+    shutdown_within(&tx, 3).await;
+    assert_eq!(recovered(&w).len(), 1);
     assert_eq!(disk(&w).as_deref(), Some("Hello"));
     drop(g);
 }
@@ -195,4 +150,40 @@ async fn rf2_project_delete_removes_recovery() {
     w.st.storage.remove_project_dirs(&["prf2del2".to_owned()]);
     assert!(!root.join("prf2del2").exists());
     assert!(root.join("prf2keep").exists());
+}
+
+/// D-447.2: a save refused by the account quota keeps the document dirty, like a failed write.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn qf2_over_quota_save_closes_1009_and_recovers_at_shutdown() {
+    let mut w = world();
+    let data = w.st.storage.data_dir().to_path_buf();
+    w.st.storage = w.st.storage.clone().with_quota(crate::quota::Quota::new(10, 0, 0, &data));
+    let tx = spawn_doc(&w, 1, 50, 60_000, "");
+    let mut a = open(&tx, 1, "u", 11).await;
+    a.edit(&tx, 0, "ZZZZZZZZZZZZZZZZZZZZ", 1);
+    let closed = a.next_of("never").await.unwrap_err();
+    assert_eq!(closed, (1009, crate::quota::QUOTA_CLOSE_REASON.to_string()));
+    assert_eq!(disk(&w).as_deref(), Some("Hello"));
+    // The document is still dirty and loaded: SIGTERM's shutdown writes its text to a recovery file.
+    w.st.shutdown.trigger();
+    shutdown_within(&tx, 10).await;
+    assert_eq!(recovered(&w), ["ZZZZZZZZZZZZZZZZZZZZHello"]);
+    assert_eq!(disk(&w).as_deref(), Some("Hello"));
+}
+
+/// D-447.8: a final save that fails to write while the document unloads writes a recovery file.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wf1_failed_final_write_at_shutdown_writes_a_recovery_file() {
+    let w = world();
+    let tx = spawn_doc(&w, 1, 60_000, 60_000, "");
+    let a = open(&tx, 1, "u", 11).await;
+    // Make the live file unwritable: a directory sits where the atomic rename must land.
+    let live = w.st.storage.data_dir().join("projects").join("p").join("main.typ");
+    std::fs::remove_file(&live).unwrap();
+    std::fs::create_dir_all(&live).unwrap();
+    a.edit(&tx, 0, "ZZZ", 1);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    w.st.shutdown.trigger();
+    shutdown_within(&tx, 10).await;
+    assert_eq!(recovered(&w), ["ZZZHello"]);
 }

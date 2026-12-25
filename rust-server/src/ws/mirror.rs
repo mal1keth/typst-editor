@@ -186,7 +186,7 @@ pub(crate) mod tests {
         bin
     }
 
-    fn config(apply_deadline: Duration, small_slots: usize) -> PoolConfig {
+    pub(crate) fn config(apply_deadline: Duration, small_slots: usize) -> PoolConfig {
         PoolConfig {
             exe: exe(),
             small_slots,

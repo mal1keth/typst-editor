@@ -46,17 +46,7 @@ async fn rf2_doc_cap_counts_empty_frames() {
 
 /// An ignored frame of 8 MiB (the patch's `ignored_8mib`).
 fn ignored_8mib() -> String {
-    let n = (8 * 1024 * 1024 - 64) / 2;
-    let mut s = String::with_capacity(8 * 1024 * 1024);
-    s.push_str(r#"{"type":"x","data":["#);
-    for i in 0..n {
-        if i > 0 {
-            s.push(',');
-        }
-        s.push('1');
-    }
-    s.push_str("]}");
-    s
+    format!(r#"{{"type":"x","data":[{}]}}"#, vec!["1"; (8 * 1024 * 1024 - 64) / 2].join(","))
 }
 
 /// Adopts the review's `busy_then_empty_flood` (N0): four sockets keep the actor busy with an

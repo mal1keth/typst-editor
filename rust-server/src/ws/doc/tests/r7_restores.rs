@@ -1,7 +1,8 @@
 //! D-204: restore relays are marked; one History group per session's replacing restores.
 
 use super::*;
-use crate::ws::{Collab, CollabDeps};
+use crate::ws::authorize::tests::collab_deps;
+use crate::ws::Collab;
 
 struct GroupReg {
     inner: Arc<Reg>,
@@ -20,64 +21,20 @@ impl DocRegistry for GroupReg {
     }
 }
 
-fn spawn_grouped(w: &World) -> mpsc::UnboundedSender<DocCmd> {
-    let l = Limits::from_config(&w.st.config);
-    let (tx, rx) = mpsc::unbounded_channel();
-    let deps = DocDeps {
-        save_debounce: Duration::from_secs(60),
-        gc_delay: Duration::from_secs(60),
-        budgets: Budgets::new(&l),
-        limits: l,
-        persist: PersistDeps {
-            db: w.st.db.clone(),
-            storage: w.st.storage.clone(),
-            locks: w.st.project_locks.clone(),
-            thumbnails: w.st.thumbnails.clone(),
-            shutdown: w.st.shutdown.clone(),
-        },
-        saved_seqs: Arc::new(Mutex::new(SavedSeqs::new(100))),
-        ledger: MemoryLedger::new(1 << 30),
-        pool: None,
-        handle: Handle::current(),
-    };
-    let collab = Collab::new(CollabDeps {
-        config: w.st.config.clone(),
-        db: w.st.db.clone(),
-        storage: w.st.storage.clone(),
-        thumbnails: w.st.thumbnails.clone(),
-        locks: w.st.project_locks.clone(),
-        shutdown: w.st.shutdown.clone(),
-        pool: None,
-    });
+fn spawn_grouped(w: &World) -> Tx {
+    let collab = Collab::new(collab_deps(&w.st));
     let reg = Arc::new(GroupReg { inner: w.reg.clone(), collab });
-    start("p:main.typ".into(), "p".into(), "main.typ".into(), 1, rx, deps, reg).unwrap();
-    tx
+    start_main(1, deps(w, 60_000, 60_000, ""), reg)
 }
 
-/// A writer whose session (seq key) is `session`.
-async fn attach_session(tx: &mpsc::UnboundedSender<DocCmd>, id: u64, user: &str, session: &str) -> Sock {
-    let (out, rx) = mpsc::unbounded_channel();
-    let conn = ConnInit {
-        id,
-        out,
-        queued: Arc::new(AtomicUsize::new(0)),
-        permission: Permission::Write,
-        user: Some(WsUser { user_id: user.into(), display_name: user.into(), avatar_url: None }),
-        identity: format!("user:{user}"),
-        seq_key: session.into(),
-        owner_sid: format!("sid:{session}"),
-        revoke: Default::default(),
-        wire: crate::ws::wire::Wire::V2,
-        resume: None,
-    };
-    let (reply, r) = oneshot::channel();
-    tx.send(DocCmd::Attach { conn, missing: false, reply }).unwrap();
-    assert_eq!(r.await.unwrap(), AttachReply::Attached);
-    Sock { id, rx, seen: Vec::new() }
+/// A signed-in writer whose session (seq key) is `session`.
+async fn attach_session(tx: &Tx, id: u64, user: &str, session: &str) -> Sock {
+    let (conn, rx) = conn(id, Some(user), Permission::Write);
+    attach_conn(tx, ConnInit { seq_key: session.into(), owner_sid: format!("sid:{session}"), ..conn }, rx).await
 }
 
 /// A restore without a ref over text the tab had not seen: `replaced` is true.
-fn replace_with(tx: &mpsc::UnboundedSender<DocCmd>, s: &Sock, d: &Doc, t: &TextRef, new: &str) {
+fn replace_with(tx: &Tx, s: &Sock, d: &Doc, t: &TextRef, new: &str) {
     let base = sv(d);
     {
         let mut txn = d.transact_mut();
@@ -126,13 +83,13 @@ async fn a_sessions_replacing_restores_share_one_history_group_and_relays_are_ma
     let u = b.next_of("update").await.unwrap();
     assert_eq!(u["restore"], true);
     assert_eq!(u["replaced"], true);
-    db.transact_mut().apply_update(Update::decode_v1(&data(&u)).unwrap()).unwrap();
+    apply(&db, &u);
     assert_eq!(text(&db, &tb), "one");
 
     replace_with(&tx, &a, &da, &ta, "two");
     assert_eq!(a.next_of("restored").await.unwrap()["replaced"], true);
     let u = b.next_of("update").await.unwrap();
-    db.transact_mut().apply_update(Update::decode_v1(&data(&u)).unwrap()).unwrap();
+    apply(&db, &u);
 
     replace_with(&tx, &b, &db, &tb, "three");
     assert_eq!(b.next_of("restored").await.unwrap()["replaced"], true);
