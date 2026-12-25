@@ -247,12 +247,12 @@ describe.skipIf(RUST_ONLY)("outside writes reach the web client (protocol v3)", 
       const waiting: Parameters<typeof send>[] = [];
       socket.send = (...args) => void waiting.push(args);
       edit(tab.collab, 13, 13, " four");
+      await until(() => waiting.length > 0, "the tab tried to send its edit");
       await write();
       await until(() => textOf(tab) === "ONE two three four", "the tab merged the write with its edit");
       socket.send = send;
       for (const args of waiting) send(...args);
       await allHold(p, [tab], "ONE two three four");
-      expect(waiting.length).toBeGreaterThan(0);
     });
   }
 });
