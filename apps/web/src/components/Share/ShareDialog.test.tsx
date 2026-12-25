@@ -10,12 +10,17 @@ const mocks = vi.hoisted(() => ({
   sharesCreate: vi.fn(),
   collabList: vi.fn(),
   collabRemove: vi.fn(),
+  pdfGet: vi.fn(),
+  pdfPut: vi.fn(),
+  pdfRemove: vi.fn(),
+  makePdf: vi.fn(),
 }));
 
 vi.mock("@/lib/api", () => ({
   api: {
     shares: { list: mocks.sharesList, revoke: mocks.sharesRevoke, create: mocks.sharesCreate },
     collaborators: { list: mocks.collabList, remove: mocks.collabRemove },
+    pdfLink: { get: mocks.pdfGet, put: mocks.pdfPut, remove: mocks.pdfRemove },
   },
 }));
 
@@ -39,7 +44,7 @@ let root: Root;
 
 async function mount() {
   await act(async () => {
-    root.render(<ShareDialog projectId="p1" onClose={() => {}} />);
+    root.render(<ShareDialog projectId="p1" makePdf={mocks.makePdf} onClose={() => {}} />);
   });
 }
 
@@ -58,6 +63,7 @@ beforeEach(() => {
   mocks.sharesList.mockResolvedValue([]);
   mocks.sharesRevoke.mockResolvedValue({ ok: true });
   mocks.collabRemove.mockResolvedValue({ ok: true });
+  mocks.pdfGet.mockRejectedValue(new Error("Forbidden"));
 });
 
 afterEach(() => {
@@ -260,5 +266,54 @@ describe("ShareDialog links", () => {
     await click("Confirm revoke");
     expect(container.textContent).toContain("Could not revoke the link.");
     expect(container.textContent).not.toContain("Confirm");
+  });
+});
+
+describe("ShareDialog PDF link", () => {
+  const link = { token: "tok", updatedAt: "2026-12-25T10:00:00.000Z" };
+  const text = () => container.textContent ?? "";
+
+  beforeEach(() => mocks.collabList.mockResolvedValue([]));
+
+  it("is hidden when the person can't manage it", async () => {
+    await mount();
+    expect(text()).not.toContain("Link to the PDF only");
+  });
+
+  it("creates, copies, updates and removes the link", async () => {
+    const pdf = new Blob(["%PDF-1.7"]);
+    const writeText = vi.fn();
+    vi.stubGlobal("navigator", { clipboard: { writeText } });
+    mocks.pdfGet.mockResolvedValue(null);
+    mocks.makePdf.mockResolvedValue(pdf);
+    mocks.pdfPut.mockResolvedValue(link);
+    mocks.pdfRemove.mockResolvedValue({ ok: true });
+    await mount();
+    await click("Create PDF link");
+    expect(mocks.pdfPut).toHaveBeenCalledWith("p1", pdf);
+    expect(text()).toContain("Last updated");
+    expect(text()).toContain("2026");
+    await click("Copy PDF link");
+    expect(writeText).toHaveBeenCalledWith(`${window.location.origin}/pdf/tok`);
+    await click("Update PDF");
+    expect(mocks.pdfPut).toHaveBeenCalledTimes(2);
+    await click("Remove PDF link");
+    expect(mocks.pdfRemove).not.toHaveBeenCalled();
+    await click("Confirm: stop this link for good");
+    expect(mocks.pdfRemove).toHaveBeenCalledWith("p1");
+    expect(text()).toContain("Create PDF link");
+  });
+
+  it("says why there is no new PDF, and uploads nothing", async () => {
+    mocks.pdfGet.mockResolvedValue(link);
+    await mount();
+    mocks.makePdf.mockRejectedValueOnce(new Error("unknown variable: x"));
+    await click("Update PDF");
+    expect(text()).toContain("unknown variable: x");
+    mocks.makePdf.mockResolvedValueOnce({ size: 10 * 1024 * 1024 + 1 });
+    await click("Update PDF");
+    expect(text()).toContain("over 10 MB");
+    expect(mocks.pdfPut).not.toHaveBeenCalled();
+    expect(text()).toContain("Copy PDF link");
   });
 });

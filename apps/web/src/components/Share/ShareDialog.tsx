@@ -1,25 +1,33 @@
 import { useState, useEffect, type ButtonHTMLAttributes } from "react";
-import { api, type Collaborator, type ShareLink } from "@/lib/api";
+import { api, type Collaborator, type PdfLink, type ShareLink } from "@/lib/api";
 import { Button } from "@/components/ui/Button";
 import { Notice } from "@/components/ui/Notice";
 
 interface Props {
   projectId: string;
+  /** The document as it is now, compiled in this browser. */
+  makePdf: () => Promise<Blob>;
   onClose: () => void;
 }
+
+/** The server's limit on a request body. */
+const MAX_PDF_BYTES = 10 * 1024 * 1024;
 
 /** A row's small text button. */
 function RowButton({ tone, ...props }: { tone: string } & ButtonHTMLAttributes<HTMLButtonElement>) {
   return <button className={`rounded px-2 py-1 text-xs ${tone} hover:bg-ink/[.06]`} {...props} />;
 }
 
-export function ShareDialog({ projectId, onClose }: Props) {
+export function ShareDialog({ projectId, makePdf, onClose }: Props) {
   const [links, setLinks] = useState<ShareLink[]>([]);
   const [permission, setPermission] = useState<"read" | "write">("read");
   const [creating, setCreating] = useState(false);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   // null: not loaded, or the server has no such route (section hidden)
   const [people, setPeople] = useState<Collaborator[] | null>(null);
+  // null: no link yet; undefined: not loaded, or not ours to manage (section hidden)
+  const [pdfLink, setPdfLink] = useState<PdfLink | null>();
+  const [pdfBusy, setPdfBusy] = useState(false);
   // The id of the link or person whose removal waits for a yes
   const [confirming, setConfirming] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -27,6 +35,7 @@ export function ShareDialog({ projectId, onClose }: Props) {
   useEffect(() => {
     loadLinks();
     loadPeople();
+    api.pdfLink.get(projectId).then(setPdfLink, () => setPdfLink(undefined));
   }, [projectId]);
 
   async function loadPeople() {
@@ -59,6 +68,29 @@ export function ShareDialog({ projectId, onClose }: Props) {
     }
   }
 
+  async function changePdf(action: () => Promise<PdfLink | null>, failure: string) {
+    setConfirming(null);
+    setError(null);
+    setPdfBusy(true);
+    try {
+      setPdfLink(await action());
+    } catch (e) {
+      setError(e instanceof Error ? e.message : failure);
+    } finally {
+      setPdfBusy(false);
+    }
+  }
+
+  const handlePublishPdf = () =>
+    changePdf(async () => {
+      const pdf = await makePdf();
+      if (pdf.size > MAX_PDF_BYTES) throw new Error("This PDF is over 10 MB, too large for a link.");
+      return api.pdfLink.put(projectId, pdf);
+    }, "Could not make the PDF.");
+
+  const handleRemovePdf = () =>
+    changePdf(() => api.pdfLink.remove(projectId).then(() => null), "Could not remove the PDF link.");
+
   async function revokeAccess(action: () => Promise<unknown>, failure: string) {
     setConfirming(null);
     setError(null);
@@ -86,15 +118,15 @@ export function ShareDialog({ projectId, onClose }: Props) {
       (o) => o.userId !== p.userId && o.addedViaShareLink === p.addedViaShareLink,
     ).length;
 
-  function copyLink(token: string, id: string) {
-    navigator.clipboard.writeText(`${window.location.origin}/s/${token}`);
+  function copyLink(path: string, id: string) {
+    navigator.clipboard.writeText(`${window.location.origin}${path}`);
     setCopiedId(id);
     setTimeout(() => setCopiedId(null), 2000);
   }
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50">
-      <div className="w-full max-w-md rounded-lg border border-hairline bg-surface p-6">
+      <div className="max-h-full w-full max-w-md overflow-y-auto rounded-lg border border-hairline bg-surface p-6">
         <div className="mb-4 flex items-center justify-between">
           <h2 className="text-lg font-semibold text-ink">Share Project</h2>
           <button
@@ -144,7 +176,7 @@ export function ShareDialog({ projectId, onClose }: Props) {
                   </span>
                 </div>
                 <div className="flex gap-1">
-                  <RowButton tone="text-accent" onClick={() => copyLink(link.token, link.id)}>
+                  <RowButton tone="text-accent" onClick={() => copyLink(`/s/${link.token}`, link.id)}>
                     {copiedId === link.id ? "Copied!" : "Copy"}
                   </RowButton>
                   {confirming === link.id ? (
@@ -167,6 +199,50 @@ export function ShareDialog({ projectId, onClose }: Props) {
                 </div>
               </div>
             ))}
+          </div>
+        )}
+
+        {pdfLink !== undefined && (
+          <div className="mt-4 space-y-2">
+            <h3 className="text-xs font-semibold text-muted">Link to the PDF only</h3>
+            <p className="text-xs text-muted">
+              Anyone with this link sees the PDF and nothing else: no source, files, history or
+              people. It shows a stored copy, which changes only when someone presses Update PDF.
+            </p>
+            {pdfLink ? (
+              <div className="rounded border border-hairline p-2">
+                <div className="text-xs text-muted">
+                  Last updated{" "}
+                  {new Date(pdfLink.updatedAt).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" })}
+                </div>
+                <div className="mt-1 flex flex-wrap gap-1">
+                  <RowButton tone="text-accent" onClick={() => copyLink(`/pdf/${pdfLink.token}`, "pdf")}>
+                    {copiedId === "pdf" ? "Copied!" : "Copy PDF link"}
+                  </RowButton>
+                  <RowButton tone="text-accent" onClick={handlePublishPdf} disabled={pdfBusy}>
+                    {pdfBusy ? "Working…" : "Update PDF"}
+                  </RowButton>
+                  {confirming === "pdf" ? (
+                    <>
+                      <RowButton tone="text-danger" onClick={handleRemovePdf}>
+                        Confirm: stop this link for good
+                      </RowButton>
+                      <RowButton tone="text-muted" onClick={() => setConfirming(null)}>
+                        Cancel
+                      </RowButton>
+                    </>
+                  ) : (
+                    <RowButton tone="text-danger" onClick={() => setConfirming("pdf")} disabled={pdfBusy}>
+                      Remove PDF link
+                    </RowButton>
+                  )}
+                </div>
+              </div>
+            ) : (
+              <Button onClick={handlePublishPdf} disabled={pdfBusy}>
+                {pdfBusy ? "Making the PDF…" : "Create PDF link"}
+              </Button>
+            )}
           </div>
         )}
 

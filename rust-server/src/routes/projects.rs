@@ -360,6 +360,9 @@ async fn delete_project(
         if let Err(e) = st.delete_recovery_dir(&i) {
             tracing::warn!("Could not remove the recovery files of deleted project {i}: {e}");
         }
+        if let Err(e) = st.delete_pdf(&i) {
+            tracing::warn!("Could not remove the PDF of deleted project {i}: {e}");
+        }
         Ok(())
     })
     .await?;

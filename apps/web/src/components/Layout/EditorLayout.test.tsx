@@ -36,7 +36,7 @@ vi.mock("@/lib/textHash", () => ({ textHash: async (text: string) => `hash of ${
 vi.mock("@/lib/download", () => ({ downloadText: (...args: any[]) => child.downloadText(...args) }));
 vi.mock("@/hooks/useTypstCompiler", () => ({
   TYPST_VERSION: "0.14",
-  exportPdf: vi.fn(),
+  makePdf: vi.fn(),
   useTypstCompiler: () => ({
     error: null,
     compiling: false,

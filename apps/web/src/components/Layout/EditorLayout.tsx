@@ -30,9 +30,10 @@ import { SegmentedControl } from "@/components/ui/SegmentedControl";
 import { useProjectStore } from "@/stores/projectStore";
 import { useAuthStore } from "@/stores/authStore";
 import { useMediaQuery } from "@/hooks/useMediaQuery";
+import { downloadBlob } from "@/lib/download";
 import { pdfFileName } from "@/lib/fileName";
 import { useSourceJump } from "@/hooks/useSourceJump";
-import { useTypstCompiler, exportPdf, TYPST_VERSION } from "@/hooks/useTypstCompiler";
+import { useTypstCompiler, makePdf, TYPST_VERSION } from "@/hooks/useTypstCompiler";
 import { api, ApiError } from "@/lib/api";
 import { textHash } from "@/lib/textHash";
 import { isBinaryPath, pastedImageName } from "@/lib/fileKinds";
@@ -719,25 +720,30 @@ export function EditorLayout({
     [currentProject, activeFilePath, remountEditorWith, instant]
   );
 
+  const currentPdf = useCallback(
+    () =>
+      makePdf(
+        projectId,
+        currentProject?.mainFile ?? "",
+        activeBinary ? null : activeFilePath,
+        contentRef.current,
+        { shareToken, templateSlug },
+      ),
+    [currentProject, projectId, activeFilePath, activeBinary, shareToken, templateSlug],
+  );
+
   const handleExportPdf = useCallback(async () => {
     if (!currentProject) return;
     setExportingPdf(true);
     setExportError(null);
     try {
-      await exportPdf(
-        projectId,
-        currentProject.mainFile,
-        pdfFileName(currentProject.name),
-        activeBinary ? null : activeFilePath,
-        contentRef.current,
-        { shareToken, templateSlug },
-      );
+      downloadBlob(await currentPdf(), pdfFileName(currentProject.name));
     } catch (e: any) {
       setExportError(`PDF export failed: ${e.message}`);
     } finally {
       setExportingPdf(false);
     }
-  }, [currentProject, projectId, activeFilePath, activeBinary, shareToken, templateSlug]);
+  }, [currentProject, currentPdf]);
 
   const isGuestOrAnonymous = useAuthStore((s) => !s.user || s.user.isGuest);
   const narrow = useMediaQuery(NARROW_QUERY);
@@ -1330,6 +1336,7 @@ export function EditorLayout({
       {showShare && !readOnly && (
         <ShareDialog
           projectId={projectId}
+          makePdf={currentPdf}
           onClose={() => setShowShare(false)}
         />
       )}
