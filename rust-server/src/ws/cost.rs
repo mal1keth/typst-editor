@@ -94,6 +94,13 @@ pub fn estimate_within(txn: &yrs::Transaction<'_>, scanned: &Scanned, reduced: &
     run(txn, scanned, reduced, Caps::of(l)).0
 }
 
+/// The memory counted for an estimate of `r` (D-215): 800 bytes per new struct and per new delete range. Most of it is
+/// needed when each of them cuts two blocks of the document (`bytes_moved`). Not counted: the blocks one conflict scan
+/// passes (`visited`), which grow with the document and end at `max_integration_steps`, and the entries per client cut.
+pub fn working_bytes(r: &Reduced) -> u64 {
+    800 * (u64::from(r.new_structs) + r.new_ds.len() as u64)
+}
+
 /// Whether a report passes any limit.
 pub fn over(r: &CostReport, l: &Limits) -> bool {
     r.new_structs > l.max_new_structs
@@ -231,7 +238,7 @@ fn run<T: Inspect>(txn: &T, scanned: &Scanned, reduced: &Reduced, caps: Caps) ->
         ..CostReport::default()
     };
     let mut moved = Moved::default();
-    let mut est = Est { txn, items: Vec::new(), by_client: BTreeMap::new() };
+    let mut est = Est { txn, items: Vec::with_capacity(reduced.kept.len()), by_client: BTreeMap::new() };
 
     // Update items that will integrate, with the part already in the doc cut off.
     for &k in &reduced.kept {

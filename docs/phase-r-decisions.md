@@ -1091,7 +1091,8 @@ release row (leaf R4-A1). D-123 reversed this after measuring.
   SHARE_LINK_MAX_ACTIVE (100).
 
 ## D-117: Frames in flight are counted at 8x their size in the ledger (G3)
-Parse, scan, reduce and estimate hold about 7x a frame's text (51 MB per 7 MB frame). Decision: (1) a frame in flight
+Parse, scan, reduce and estimate hold about 7x a frame's text (51 MB per 7 MB frame; that is a whole state sent with
+a keystroke, other frames hold more, which D-215 counts). Decision: (1) a frame in flight
 holds a memory-ledger charge of 8x its bytes from receipt until its processing ends; (2) the default process in-flight
 cap becomes `min(configured, memory_budget / 8)` (amended by D-126); (3) the scan builds its per-struct records once,
 not twice. Env: YJS_INFLIGHT_LEDGER_WEIGHT (8).
@@ -2315,6 +2316,13 @@ The walk's vectors (the struct records, spans, sections, delete set and the ends
 callback; the actor adds it to a scan charge that is dropped when admission returns. It counts like in-flight bytes
 (total, over-budget, relief, the trim) and never refuses growth (D-089). The in-flight weight stays 8: honest v2 frames
 are then over-counted by about 2-4 x their text, which is conservative. Closes the D-108.3/D-109 gap.
+The cost estimate's memory is announced to the same callback before the estimate runs: 800 bytes per new struct and per
+new delete range (`cost::working_bytes`; the most measured is about 740). Without it a frame of 66,000 delete ranges, each
+across two blocks of the document, held 6.7 x its charge (v3: 5.4 x), about 48 MB that nothing counted. Now
+`tests/frame_memory.rs` holds the peak of every shape and size it sends below the charge. Not counted: the blocks one
+conflict scan passes, which grow with the document and not with the frame; and the entries kept per client of the
+document that a frame cuts, which matter only when a frame cuts the text of thousands of clients (estimated, not
+measured: 1.5 x the charge, 16 MB at 57,400 clients, which take some 14,000 frames to build).
 
 ## D-216: A v3 binary frame is charged a multiple of its length
 A v3 frame of 4-byte structs holds 2M structs in 8 MiB, under the scan cap, and expands to about 22 x the frame in
