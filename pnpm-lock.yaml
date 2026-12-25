@@ -182,7 +182,7 @@ settings:
   excludeLinksFromLockfile: false
 
 patchedDependencies:
-  '@myriaddreamin/typst-ts-renderer': 1238ce980c1d6caabd09ce80b6239d673e3848ddb52e4d1398600f512be210fa
+  '@myriaddreamin/typst-ts-renderer': cecffab3415ec21029aa87b4428d0af103aab43663b1f367e02ca79990e7e093
 
 importers:
 
@@ -226,13 +226,13 @@ importers:
         version: 1.2.3
       '@myriaddreamin/typst-ts-renderer':
         specifier: 0.7.0-rc2
-        version: 0.7.0-rc2(patch_hash=1238ce980c1d6caabd09ce80b6239d673e3848ddb52e4d1398600f512be210fa)
+        version: 0.7.0-rc2(patch_hash=cecffab3415ec21029aa87b4428d0af103aab43663b1f367e02ca79990e7e093)
       '@myriaddreamin/typst-ts-web-compiler':
         specifier: 0.7.0-rc2
         version: 0.7.0-rc2
       '@myriaddreamin/typst.ts':
         specifier: 0.7.0-rc2
-        version: 0.7.0-rc2(@myriaddreamin/typst-ts-renderer@0.7.0-rc2(patch_hash=1238ce980c1d6caabd09ce80b6239d673e3848ddb52e4d1398600f512be210fa))(@myriaddreamin/typst-ts-web-compiler@0.7.0-rc2)
+        version: 0.7.0-rc2(@myriaddreamin/typst-ts-renderer@0.7.0-rc2(patch_hash=cecffab3415ec21029aa87b4428d0af103aab43663b1f367e02ca79990e7e093))(@myriaddreamin/typst-ts-web-compiler@0.7.0-rc2)
       '@replit/codemirror-vim':
         specifier: ^6.4.0
         version: 6.4.0(@codemirror/commands@6.10.2)(@codemirror/language@6.12.2)(@codemirror/search@6.7.3)(@codemirror/state@6.5.4)(@codemirror/view@6.39.16)
@@ -2946,15 +2946,15 @@ snapshots:
 
   '@marijn/find-cluster-break@1.0.2': {}
 
-  '@myriaddreamin/typst-ts-renderer@0.7.0-rc2(patch_hash=1238ce980c1d6caabd09ce80b6239d673e3848ddb52e4d1398600f512be210fa)': {}
+  '@myriaddreamin/typst-ts-renderer@0.7.0-rc2(patch_hash=cecffab3415ec21029aa87b4428d0af103aab43663b1f367e02ca79990e7e093)': {}
 
   '@myriaddreamin/typst-ts-web-compiler@0.7.0-rc2': {}
 
-  '@myriaddreamin/typst.ts@0.7.0-rc2(@myriaddreamin/typst-ts-renderer@0.7.0-rc2(patch_hash=1238ce980c1d6caabd09ce80b6239d673e3848ddb52e4d1398600f512be210fa))(@myriaddreamin/typst-ts-web-compiler@0.7.0-rc2)':
+  '@myriaddreamin/typst.ts@0.7.0-rc2(@myriaddreamin/typst-ts-renderer@0.7.0-rc2(patch_hash=cecffab3415ec21029aa87b4428d0af103aab43663b1f367e02ca79990e7e093))(@myriaddreamin/typst-ts-web-compiler@0.7.0-rc2)':
     dependencies:
       idb: 7.1.1
     optionalDependencies:
-      '@myriaddreamin/typst-ts-renderer': 0.7.0-rc2(patch_hash=1238ce980c1d6caabd09ce80b6239d673e3848ddb52e4d1398600f512be210fa)
+      '@myriaddreamin/typst-ts-renderer': 0.7.0-rc2(patch_hash=cecffab3415ec21029aa87b4428d0af103aab43663b1f367e02ca79990e7e093)
       '@myriaddreamin/typst-ts-web-compiler': 0.7.0-rc2
 
   '@replit/codemirror-vim-core@0.1.0': {}

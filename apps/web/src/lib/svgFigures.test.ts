@@ -12,6 +12,7 @@ let drawn: { image: object; on: object; at: number[] }[] = [];
 class Context {
   constructor(readonly canvas: object) {}
   drawImage(image: object, ...at: number[]) {
+    if (image instanceof FakeImage && !image.width) throw new Error("broken image");
     drawn.push({ image, on: this.canvas, at });
   }
   measureText = () => ({ width: 1 });
@@ -28,6 +29,8 @@ class Canvas {
   getContext = () => new Context(this);
   transferToImageBitmap = () => new Bitmap(this.width, this.height);
 }
+/** The browser can't read the next images. */
+let unreadable = false;
 class FakeImage {
   width = 300;
   height = 200;
@@ -38,6 +41,7 @@ class FakeImage {
   }
   set src(url: string) {
     this.#src = url;
+    if (unreadable) this.width = this.height = 0;
     setTimeout(() => this.onload());
   }
 }
@@ -68,16 +72,16 @@ beforeAll(async () => {
 }, 30_000);
 afterAll(() => vi.unstubAllGlobals());
 
-/** Draws a page with this image, 60pt wide, and returns the drawing on the page itself. */
-async function figure(name: string, bytes: Uint8Array) {
+/** Draws a page with this image and returns the drawing on the page itself. */
+async function figure(name: string, bytes: Uint8Array, width = 60) {
   compiler.mapShadow("/" + name, bytes);
-  compiler.addSource("/main.typ", `#image("${name}", width: 60pt)`);
+  compiler.addSource("/main.typ", `#set page(width: 2000pt)\n#image("${name}", width: ${width}pt)`);
   const { result } = await compiler.compile({ mainFilePath: "/main.typ", format: 0 });
   drawn = [];
   const canvas = new Canvas(600, 800);
   await renderer.renderCanvas({ format: "vector", artifactContent: result!, canvas: new Context(canvas) as never, pageOffset: 0, pixelPerPt: 1 });
   const onPage = drawn.filter((d) => d.on === canvas);
-  expect(onPage).toHaveLength(1);
+  expect(onPage.length).toBeLessThanOrEqual(1);
   return onPage[0]!;
 }
 const svg = (extra = "") =>
@@ -90,10 +94,26 @@ it("draws an SVG itself on the page, at the figure's size", async () => {
 });
 
 it("draws a large SVG from a copy of two million pixels", async () => {
-  const { image, at } = await figure("large.svg", svg(`<!--${"x".repeat(250_000)}-->`));
+  const { image, at } = await figure("large.svg", svg(`<!--${"x".repeat(250_000)}-->`), 900);
   expect(image).toEqual(new Bitmap(1733, 1155));
-  expect(at.map(Math.round)).toEqual([0, 0, 60, 40]);
+  expect(at.map(Math.round)).toEqual([0, 0, 900, 600]);
   expect(drawn[0]).toMatchObject({ image: expect.any(FakeImage), at: [0, 0, 1733, 1155] });
+});
+
+it("halves that copy in steps for a figure shown much smaller", async () => {
+  const { image } = await figure("small.svg", svg(`<!--${"y".repeat(250_000)}-->`), 300);
+  expect(image).toMatchObject({ width: 434, height: 289 });
+  expect(drawn.map((d) => d.at[2])).toEqual([1733, 867, 434, 300]);
+});
+
+it("leaves out an SVG the browser can't read, small or large, and goes on", async () => {
+  unreadable = true;
+  try {
+    expect(await figure("z.svg", svg("<g/>"))).toBeUndefined();
+    expect(await figure("zlarge.svg", svg(`<!--${"z".repeat(250_000)}-->`))).toBeUndefined();
+  } finally {
+    unreadable = false;
+  }
 });
 
 it("draws a photo as before", async () => {
