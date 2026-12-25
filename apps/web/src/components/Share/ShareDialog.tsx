@@ -48,9 +48,12 @@ export function ShareDialog({ projectId, onClose }: Props) {
 
   async function handleCreate() {
     setCreating(true);
+    setError(null);
     try {
       await api.shares.create(projectId, permission);
       await loadLinks();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Could not create the link.");
     } finally {
       setCreating(false);
     }

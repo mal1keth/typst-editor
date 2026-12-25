@@ -214,6 +214,20 @@ describe("ShareDialog links", () => {
     expect(container.textContent).not.toContain("Used 1x");
   });
 
+  it("says when making a link failed, until the next try", async () => {
+    mocks.collabList.mockResolvedValue([]);
+    await mount();
+    mocks.sharesCreate.mockRejectedValueOnce(new Error("Too many links"));
+    await click("Generate Link");
+    expect(container.textContent).toContain("Too many links");
+    mocks.sharesCreate.mockRejectedValueOnce("offline");
+    await click("Generate Link");
+    expect(container.textContent).not.toContain("Too many links");
+    expect(container.textContent).toContain("Could not create the link.");
+    await click("Generate Link");
+    expect(container.textContent).not.toContain("Could not create the link.");
+  });
+
   it("copies a link and says so for 2 seconds", async () => {
     vi.useFakeTimers();
     const writeText = vi.fn();
