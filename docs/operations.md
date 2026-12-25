@@ -11,7 +11,8 @@ container won't see it. How the collaboration server protects itself is in
 
 - **Never run two servers on one data volume** (D-058.6): both would hold the same documents and overwrite each other.
 - **Before a deploy, tag the running image** (`docker tag <image> <name>:previous`). Compose builds without a tag, and a
-  rollback is that image on the same volume. The data path stays `/app/apps/server/data`.
+  rollback is that image on the same volume. That only works while the older version can read the newer database: a
+  migration it can't read must be named in its pull request, so check that first. The data path stays `/app/apps/server/data`.
 - **For a consistent backup** of `db.sqlite`, run `sqlite3 db.sqlite ".backup ..."` on the live file. Copy `projects/`,
   `thumbnails/`, `recovery/` and `.env` (its `JWT_SECRET` keeps people signed in) with it; leave out `.write-tmp/`.
 
@@ -19,7 +20,9 @@ container won't see it. How the collaboration server protects itself is in
 
 - **`TRUSTED_PROXIES`: the Docker bridge gateway** (production: `172.18.0.1`), not loopback, because Caddy's connection
   arrives through Docker's proxy. If it is wrong, every visitor shares one IP, and so one rate limit. To check it: from
-  two networks, one client's 429 must not block the other. Keep the port published on `127.0.0.1` only, or anyone who
+  two networks, one client's 429 must not block the other. Find the address with
+  `docker network inspect <network> --format '{{(index .IPAM.Config 0).Gateway}}'`; it can change when the network is
+  made again. Keep the port published on `127.0.0.1` only, or anyone who
   reaches it can forge `X-Real-IP` (D-121.5).
 - **`YJS_PROCESS_BUDGET_CORES=2`** on the shared 4-core VPS (D-070): the machine runs other services, and a lower value
   sheds attackers sooner.
