@@ -23,7 +23,7 @@ use crate::github::sync::{full_import, merge_pull, on_disk, plan_push, unpushed_
 use crate::github::{str_of, tree_blobs, GithubClient, GithubError};
 use crate::history::{record_edit, EditSource, FileChange, RecordEdit};
 use crate::http::json::{js_trim, opt_str};
-use crate::new_project::check_project_limits;
+use crate::new_project::{check_project_limits, remove_new_project};
 use crate::state::AppState;
 
 /// Run `f` to completion on its own task; a JoinError (panic) is a 500.
@@ -459,6 +459,8 @@ pub(super) async fn run_import(state: AppState, user_id: String, token: String, 
         let (pid, name, uid, mf, f, b) =
             (project_id.clone(), project_name.clone(), user_id, main_file.clone(), full, branch);
         let max_projects = state.storage.quota().max_projects();
+        // Taken before the project is in the list, so deleting it waits for its files.
+        let _guard = state.project_locks.lock(&project_id).await;
         state
             .db
             .call(move |c| {
@@ -473,9 +475,12 @@ pub(super) async fn run_import(state: AppState, user_id: String, token: String, 
                 Ok(())
             })
             .await?;
-        let _guard = state.project_locks.lock(&project_id).await;
         // No history for the initial import: it is the baseline.
-        let (file_count, _) = full_import(&state, &gh, &r.owner, repo, &sha, &project_id).await?;
+        let imported = full_import(&state, &gh, &r.owner, repo, &sha, &project_id).await;
+        if imported.is_err() {
+            remove_new_project(&state, project_id.clone()).await;
+        }
+        let (file_count, _) = imported?;
         drop(reservation);
         let sql = "UPDATE projects SET github_last_sync_sha = ?1 WHERE id = ?2";
         state.db.execute(sql, (sha, project_id.clone())).await?;
@@ -592,6 +597,36 @@ mod tests {
             .await
             .unwrap();
         state
+    }
+
+    #[tokio::test]
+    async fn a_failed_import_leaves_no_project() {
+        let tmp = tempfile::tempdir().unwrap();
+        let fake = crate::github::fake::FakeGithub::start().await;
+        let state = push_state(&fake, tmp.path()).await;
+        fake.commit("main", &[("a.typ", b"A"), ("b.typ", b"B")]);
+        let import = || run_import(state.clone(), "u1".into(), "tok".into(), json!({ "repoFullName": "o/r" }));
+        let projects = || async {
+            state.db.call(|c| Ok(c.query_row("SELECT count(*) FROM projects", [], |r| r.get::<_, i64>(0))?)).await.unwrap()
+        };
+        let folders = || std::fs::read_dir(state.storage.projects_dir()).unwrap().count();
+        let sql = |sql: &'static str| state.db.execute(sql, []);
+
+        let sha_b = crate::github::sync::git_blob_sha(b"B");
+        fake.fail("GET", &format!("/git/blobs/{sha_b}"), 404, "Blob gone");
+        assert!(import().await.is_err(), "a download fails");
+        assert_eq!((projects().await, folders()), (1, 0), "only the row that was there before");
+        fake.clear_failures();
+
+        // The files are on disk when their rows fail.
+        sql("CREATE TRIGGER no_rows BEFORE INSERT ON project_files BEGIN SELECT RAISE(ABORT, 'no'); END").await.unwrap();
+        assert!(import().await.is_err(), "the file rows fail");
+        assert_eq!((projects().await, folders()), (1, 0));
+        sql("DROP TRIGGER no_rows").await.unwrap();
+
+        import().await.unwrap();
+        assert_eq!(folders(), 1);
+        assert_eq!(projects().await, 2);
     }
 
     /// The project is deleted while a pull, an auto-pull and a push wait for its lock.
