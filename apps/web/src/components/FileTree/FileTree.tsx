@@ -26,12 +26,13 @@ function parentDir(path: string): string {
   return i < 0 ? "" : path.slice(0, i);
 }
 
+const joinPath = (dir: string, name: string) => (dir ? `${dir}/${name}` : name);
+
 /** The path `src` would get when dropped into `dir`, or null if that is not a move. */
 function moveTarget(src: string, dir: string): string | null {
   if (dir === src || dir.startsWith(src + "/")) return null;
   if (parentDir(src) === dir) return null;
-  const name = src.slice(src.lastIndexOf("/") + 1);
-  return dir ? `${dir}/${name}` : name;
+  return joinPath(dir, src.slice(src.lastIndexOf("/") + 1));
 }
 
 function hasFiles(e: React.DragEvent): boolean {
@@ -92,59 +93,51 @@ interface TreeNode {
 }
 
 // Line icons in the text colour (decorative; rows carry the names).
-function FolderIcon({ open }: { open?: boolean }) {
+const ICON = {
+  "aria-hidden": true,
+  width: 14,
+  height: 14,
+  viewBox: "0 0 16 16",
+  fill: "none",
+  stroke: "currentColor",
+  strokeWidth: 1.2,
+  strokeLinejoin: "round",
+} as const;
+const FOLDER = "M1.5 3.5h4l1.5 1.5h7.5v8h-13v-9.5z";
+const PAGE = "M3.5 1.5h6l3 3v10h-9v-13z";
+
+function FolderIcon({ open }: { open: boolean }) {
   return (
-    <svg aria-hidden="true" width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.2" strokeLinejoin="round" className="shrink-0 text-subtle">
-      {open ? (
-        <path d="M1.5 13V3.5h4l1.5 1.5h6v2M1.5 13l2-5.5h11L12.5 13h-11z" />
-      ) : (
-        <path d="M1.5 3.5h4l1.5 1.5h7.5v8h-13v-9.5z" />
-      )}
+    <svg {...ICON} className="shrink-0 text-subtle">
+      <path d={open ? "M1.5 13V3.5h4l1.5 1.5h6v2M1.5 13l2-5.5h11L12.5 13h-11z" : FOLDER} />
     </svg>
   );
 }
 
-function FileIcon({ isMain, onClick }: { isMain?: boolean; onClick?: (e: React.MouseEvent) => void }) {
+function FileIcon({ isMain, onClick }: { isMain: boolean; onClick?: (e: React.MouseEvent) => void }) {
   return (
     <svg
-      aria-hidden="true"
-      width="14"
-      height="14"
-      viewBox="0 0 16 16"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="1.2"
-      strokeLinejoin="round"
+      {...ICON}
       className={`shrink-0 ${isMain ? "text-ink" : "text-subtle"} ${onClick ? "cursor-pointer" : ""}`}
       onClick={onClick}
     >
-      <path d="M3.5 1.5h6l3 3v10h-9v-13z" fill={isMain ? "currentColor" : "none"} fillOpacity={isMain ? 0.15 : undefined} />
+      <path d={PAGE} fill={isMain ? "currentColor" : "none"} fillOpacity={isMain ? 0.15 : undefined} />
       <path d="M9.5 1.5v3h3" />
     </svg>
   );
 }
 
-function NewFolderIcon() {
-  return (
-    <svg aria-hidden="true" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.2" strokeLinejoin="round" strokeLinecap="round" className="shrink-0">
-      <path d="M1.5 3.5h4l1.5 1.5h7.5v8h-13v-9.5z" />
-      <path d="M8 7.5v4M6 9.5h4" />
-    </svg>
-  );
+const newEntryButtons = [
+  { kind: "folder", outline: FOLDER, plus: "M8 7.5v4M6 9.5h4" },
+  { kind: "file", outline: PAGE, plus: "M8 7v4.5M5.75 9.25h4.5" },
+] as const;
+
+interface MenuItem {
+  label: string;
+  onClick: () => void;
+  danger?: boolean;
 }
 
-function NewFileIcon() {
-  return (
-    <svg aria-hidden="true" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.2" strokeLinejoin="round" strokeLinecap="round" className="shrink-0">
-      <path d="M3.5 1.5h6l3 3v10h-9v-13z" />
-      <path d="M8 7v4.5M5.75 9.25h4.5" />
-    </svg>
-  );
-}
-
-
-
-// Context menu component
 function ContextMenu({
   x,
   y,
@@ -153,7 +146,7 @@ function ContextMenu({
 }: {
   x: number;
   y: number;
-  items: { label: string; onClick: () => void; danger?: boolean }[];
+  items: MenuItem[];
   onClose: () => void;
 }) {
   const ref = useRef<HTMLDivElement>(null);
@@ -205,70 +198,36 @@ function buildTree(files: FileEntry[]): TreeNode[] {
     const parts = file.path.split("/");
     let current = root;
 
-    for (let i = 0; i < parts.length; i++) {
-      const name = parts[i];
-      const isLast = i === parts.length - 1;
-      const existing = current.find((n) => n.name === name);
-
-      if (existing) {
-        current = existing.children;
-      } else if (isLast) {
-        current.push({
-          name,
-          path: file.path,
-          isDirectory: file.isDirectory,
-          children: [],
-        });
-      } else {
-        const dir: TreeNode = {
-          name,
-          path: parts.slice(0, i + 1).join("/"),
-          isDirectory: true,
-          children: [],
-        };
-        current.push(dir);
-        current = dir.children;
+    parts.forEach((name, i) => {
+      let node = current.find((n) => n.name === name);
+      if (!node) {
+        const isLast = i === parts.length - 1;
+        node = { name, path: parts.slice(0, i + 1).join("/"), isDirectory: !isLast || file.isDirectory, children: [] };
+        current.push(node);
       }
-    }
+      current = node.children;
+    });
   }
 
   return root;
 }
 
-function FileTreeNode({
-  node,
-  depth,
-  activeFilePath,
-  mainFile,
-  modifiedFiles,
-  onSelectFile,
-  onDoubleClickFile,
-  onSetMainFile,
-  onContextMenu,
-  renamingPath,
-  onRenameCommit,
-  onRenameCancel,
-  dnd,
-}: {
+/** What every row of the tree gets, whatever its depth. */
+interface RowProps extends Pick<Props, "activeFilePath" | "mainFile" | "modifiedFiles" | "onSelectFile" | "onDoubleClickFile" | "onSetMainFile"> {
+  onContextMenu?: (e: React.MouseEvent, node: TreeNode) => void;
   renamingPath: string | null;
   onRenameCommit: (path: string, name: string) => void;
   onRenameCancel: () => void;
   dnd: DndProps;
-  node: TreeNode;
-  depth: number;
-  activeFilePath: string | null;
-  mainFile: string;
-  modifiedFiles?: Set<string>;
-  onSelectFile: (path: string) => void;
-  onDoubleClickFile?: (path: string) => void;
-  onSetMainFile?: (path: string) => void;
-  onContextMenu?: (e: React.MouseEvent, node: TreeNode) => void;
-}) {
+}
+
+function FileTreeNode({ node, depth, shared }: { node: TreeNode; depth: number; shared: RowProps }) {
+  const { activeFilePath, mainFile, modifiedFiles, onSelectFile, onDoubleClickFile, onSetMainFile, onContextMenu, dnd } = shared;
   const [expanded, setExpanded] = useState(true);
   const isActive = node.path === activeFilePath;
   const isMain = node.path === mainFile;
   const isModified = modifiedFiles?.has(node.path);
-  const isRenaming = renamingPath === node.path;
+  const isRenaming = shared.renamingPath === node.path;
   const isDropTarget = node.isDirectory && dnd.dropTarget === node.path;
 
   // Auto-expand a collapsed folder dragged over for 600 ms.
@@ -308,6 +267,8 @@ function FileTreeNode({
       dnd.onDropOn(targetDir, e);
     },
   };
+  const openContextMenu = onContextMenu && ((e: React.MouseEvent) => onContextMenu(e, node));
+  const renameInput = <RenameInput node={node} onCommit={shared.onRenameCommit} onCancel={shared.onRenameCancel} />;
   const dropClasses = isDropTarget ? "bg-ink/[.1] outline outline-1 -outline-offset-1 outline-ink/30" : "";
 
   if (node.isDirectory) {
@@ -319,12 +280,12 @@ function FileTreeNode({
             style={{ paddingLeft: `${depth * 12 + 8}px` }}
           >
             <FolderIcon open={expanded} />
-            <RenameInput node={node} onCommit={onRenameCommit} onCancel={onRenameCancel} />
+            {renameInput}
           </div>
         ) : (
         <button
           onClick={() => setExpanded(!expanded)}
-          onContextMenu={onContextMenu ? (e) => onContextMenu(e, node) : undefined}
+          onContextMenu={openContextMenu}
           aria-expanded={expanded}
           className={`flex h-7 w-full items-center gap-1.5 rounded-control px-2 text-[13px] text-muted hover:bg-ink/[.05] hover:text-ink focus-visible:outline-offset-[-2px] ${dropClasses}`}
           style={{ paddingLeft: `${depth * 12 + 8}px` }}
@@ -336,52 +297,34 @@ function FileTreeNode({
         )}
         {expanded &&
           node.children.map((child) => (
-            <FileTreeNode
-              key={child.path}
-              node={child}
-              depth={depth + 1}
-              activeFilePath={activeFilePath}
-              mainFile={mainFile}
-              modifiedFiles={modifiedFiles}
-              onSelectFile={onSelectFile}
-              onDoubleClickFile={onDoubleClickFile}
-              onSetMainFile={onSetMainFile}
-              onContextMenu={onContextMenu}
-              renamingPath={renamingPath}
-              onRenameCommit={onRenameCommit}
-              onRenameCancel={onRenameCancel}
-              dnd={dnd}
-            />
+            <FileTreeNode key={child.path} node={child} depth={depth + 1} shared={shared} />
           ))}
       </div>
     );
   }
 
-  const canSetMain = onSetMainFile && !isMain && node.name.endsWith(".typ");
-
-  const handleIconClick = canSetMain
-    ? (e: React.MouseEvent) => {
-        e.stopPropagation();
-        onSetMainFile!(node.path);
-      }
-    : undefined;
+  const setMain =
+    onSetMainFile && !isMain && node.name.endsWith(".typ")
+      ? (e: React.MouseEvent) => {
+          e.stopPropagation();
+          onSetMainFile(node.path);
+        }
+      : undefined;
 
   return (
     <div
       className={`group flex h-7 items-center justify-between rounded-control pr-2 text-[13px] ${
-        isActive
-          ? "bg-ink/[.08] text-ink"
-          : "text-ink hover:bg-ink/[.05]"
+        isActive ? "bg-ink/[.08] text-ink" : "text-ink hover:bg-ink/[.05]"
       }`}
       style={{ paddingLeft: `${depth * 12 + 20}px` }}
-      onContextMenu={onContextMenu ? (e) => onContextMenu(e, node) : undefined}
+      onContextMenu={openContextMenu}
       onDoubleClick={onDoubleClickFile ? () => onDoubleClickFile(node.path) : undefined}
       {...rowDnd}
     >
       {isRenaming ? (
         <div className="flex h-full min-w-0 flex-1 items-center gap-1.5">
           <FileIcon isMain={isMain} />
-          <RenameInput node={node} onCommit={onRenameCommit} onCancel={onRenameCancel} />
+          {renameInput}
         </div>
       ) : (
       <button
@@ -389,8 +332,8 @@ function FileTreeNode({
         aria-current={isActive ? "true" : undefined}
         className="flex h-full min-w-0 flex-1 items-center gap-1.5 text-left focus-visible:outline-offset-[-2px]"
       >
-        <span title={canSetMain ? "Click to set as main file" : isMain ? "Main file" : undefined}>
-          <FileIcon isMain={isMain} onClick={handleIconClick} />
+        <span title={setMain ? "Click to set as main file" : isMain ? "Main file" : undefined}>
+          <FileIcon isMain={isMain} onClick={setMain} />
         </span>
         <span className="truncate">{node.name}</span>
         {isMain && <span className="sr-only">(main file)</span>}
@@ -452,8 +395,7 @@ export const FileTree = memo(function FileTree({
     setRenamingPath(null);
     const trimmed = name.trim();
     if (!onMoveFile || !trimmed || trimmed.includes("/")) return;
-    const dir = parentDir(path);
-    const to = dir ? `${dir}/${trimmed}` : trimmed;
+    const to = joinPath(parentDir(path), trimmed);
     if (to !== path) onMoveFile(path, to);
   };
 
@@ -493,82 +435,47 @@ export const FileTree = memo(function FileTree({
       }
     : undefined;
 
-  const contextMenuItems = contextMenu
-    ? [
-        ...(onDoubleClickFile && !contextMenu.node.isDirectory
-          ? [
-              {
-                label: "Show file history",
-                onClick: () => onDoubleClickFile(contextMenu.node.path),
-              },
-            ]
-          : []),
-        ...(onDownloadFile && !contextMenu.node.isDirectory
-          ? [
-              {
-                label: "Download",
-                onClick: () => onDownloadFile(contextMenu.node.path),
-              },
-            ]
-          : []),
-        ...(onSetMainFile && !contextMenu.node.isDirectory && contextMenu.node.name.endsWith(".typ") && contextMenu.node.path !== mainFile
-          ? [
-              {
-                label: "Set as main file",
-                onClick: () => onSetMainFile(contextMenu.node.path),
-              },
-            ]
-          : []),
-        ...(onResetFile && !contextMenu.node.isDirectory && modifiedFiles?.has(contextMenu.node.path)
-          ? [
-              {
-                label: "Reset changes",
-                onClick: () => {
-                  if (confirm(`Reset "${contextMenu.node.name}" to last saved version?`))
-                    onResetFile(contextMenu.node.path);
-                },
-                danger: true,
-              },
-            ]
-          : []),
-        ...(onMoveFile
-          ? [
-              {
-                label: "Rename",
-                onClick: () => setRenamingPath(contextMenu.node.path),
-              },
-            ]
-          : []),
-        ...(onDuplicateFile && !contextMenu.node.isDirectory
-          ? [
-              {
-                label: "Duplicate",
-                onClick: () => onDuplicateFile(contextMenu.node.path),
-              },
-            ]
-          : []),
-        ...(onUploadFiles && contextMenu.node.isDirectory
-          ? [
-              {
-                label: "Upload here",
-                onClick: () => openUploadPicker(contextMenu.node.path),
-              },
-            ]
-          : []),
-        ...(onDeleteFile
-          ? [
-              {
-                label: "Delete",
-                onClick: () => {
-                  if (confirm(`Delete "${contextMenu.node.name}"?`))
-                    onDeleteFile(contextMenu.node.path);
-                },
-                danger: true,
-              },
-            ]
-          : []),
-      ]
-    : [];
+  const contextMenuItems = ({ path, name, isDirectory }: TreeNode): MenuItem[] => {
+    const isFile = !isDirectory;
+    const canSetMain = isFile && name.endsWith(".typ") && path !== mainFile;
+    const items: (MenuItem | false | undefined)[] = [
+      onDoubleClickFile && isFile && { label: "Show file history", onClick: () => onDoubleClickFile(path) },
+      onDownloadFile && isFile && { label: "Download", onClick: () => onDownloadFile(path) },
+      onSetMainFile && canSetMain && { label: "Set as main file", onClick: () => onSetMainFile(path) },
+      onResetFile && isFile && modifiedFiles?.has(path) && {
+        label: "Reset changes",
+        onClick: () => {
+          if (confirm(`Reset "${name}" to last saved version?`)) onResetFile(path);
+        },
+        danger: true,
+      },
+      onMoveFile && { label: "Rename", onClick: () => setRenamingPath(path) },
+      onDuplicateFile && isFile && { label: "Duplicate", onClick: () => onDuplicateFile(path) },
+      onUploadFiles && isDirectory && { label: "Upload here", onClick: () => openUploadPicker(path) },
+      onDeleteFile && {
+        label: "Delete",
+        onClick: () => {
+          if (confirm(`Delete "${name}"?`)) onDeleteFile(path);
+        },
+        danger: true,
+      },
+    ];
+    return items.filter((item) => !!item);
+  };
+
+  const shared: RowProps = {
+    activeFilePath,
+    mainFile,
+    modifiedFiles,
+    onSelectFile,
+    onDoubleClickFile,
+    onSetMainFile,
+    onContextMenu: handleContextMenu,
+    renamingPath,
+    onRenameCommit: handleRenameCommit,
+    onRenameCancel: () => setRenamingPath(null),
+    dnd,
+  };
 
   return (
     <div className="flex h-full flex-col">
@@ -585,28 +492,22 @@ export const FileTree = memo(function FileTree({
                 Upload
               </button>
             )}
-            {onCreateFile && (<>
-            <button
-              onClick={() =>
-                setShowInput(showInput === "folder" ? false : "folder")
-              }
-              aria-label="New folder"
-              aria-pressed={showInput === "folder"}
-              className={`${iconButtonClasses()} ${showInput === "folder" ? "bg-ink/[.08] text-ink" : ""}`}
-              title="New folder"
-            >
-              <NewFolderIcon />
-            </button>
-            <button
-              onClick={() => setShowInput(showInput === "file" ? false : "file")}
-              aria-label="New file"
-              aria-pressed={showInput === "file"}
-              className={`${iconButtonClasses()} ${showInput === "file" ? "bg-ink/[.08] text-ink" : ""}`}
-              title="New file"
-            >
-              <NewFileIcon />
-            </button>
-            </>)}
+            {onCreateFile &&
+              newEntryButtons.map(({ kind, outline, plus }) => (
+                <button
+                  key={kind}
+                  onClick={() => setShowInput(showInput === kind ? false : kind)}
+                  aria-label={`New ${kind}`}
+                  aria-pressed={showInput === kind}
+                  className={`${iconButtonClasses()} ${showInput === kind ? "bg-ink/[.08] text-ink" : ""}`}
+                  title={`New ${kind}`}
+                >
+                  <svg {...ICON} width={16} height={16} strokeLinecap="round" className="shrink-0">
+                    <path d={outline} />
+                    <path d={plus} />
+                  </svg>
+                </button>
+              ))}
           </div>
         )}
       </div>
@@ -661,22 +562,7 @@ export const FileTree = memo(function FileTree({
         }}
       >
         {tree.map((node) => (
-          <FileTreeNode
-            key={node.path}
-            node={node}
-            depth={0}
-            activeFilePath={activeFilePath}
-            mainFile={mainFile}
-            modifiedFiles={modifiedFiles}
-            onSelectFile={onSelectFile}
-            onDoubleClickFile={onDoubleClickFile}
-            onSetMainFile={onSetMainFile}
-            onContextMenu={handleContextMenu}
-            renamingPath={renamingPath}
-            onRenameCommit={handleRenameCommit}
-            onRenameCancel={() => setRenamingPath(null)}
-            dnd={dnd}
-          />
+          <FileTreeNode key={node.path} node={node} depth={0} shared={shared} />
         ))}
       </div>
 
@@ -684,7 +570,7 @@ export const FileTree = memo(function FileTree({
         <ContextMenu
           x={contextMenu.x}
           y={contextMenu.y}
-          items={contextMenuItems}
+          items={contextMenuItems(contextMenu.node)}
           onClose={() => setContextMenu(null)}
         />
       )}

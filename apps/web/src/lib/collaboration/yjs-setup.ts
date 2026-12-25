@@ -1,14 +1,14 @@
 import * as Y from "yjs";
 import type { ChangeSet } from "@codemirror/state";
 import { perf } from "@/lib/perf";
-import { getCollabNotices, postNotice, removeNotices, updateNotice } from "./notices";
+import { dismissCollabNotice, getCollabNotices, postNotice, updateNotice } from "./notices";
 import {
   controls,
-  draining,
+  fileKey,
   refreshUnloadGuard,
   register,
   takeDraining,
-  unregisterLive,
+  unregister,
   type CollabState,
   type PresenceUser,
   type RecoveryReply,
@@ -16,7 +16,7 @@ import {
   type Ui,
 } from "./registry";
 import { decodeServerMessage, encodeUpdate, frameSize, socketQuery } from "./wire";
-import { randomId, replaceText } from "./text";
+import { applyChanges, randomId, replaceText } from "./text";
 
 export {
   getCollabNotices,
@@ -156,8 +156,8 @@ export function setupCollaboration(
    */
   onTooLargeToMerge?: (text: string) => void,
 ): CollabState {
-  const key = `${projectId}\n${filePath}\n${shareToken ?? ""}`;
-  const newUi: Ui = {
+  const key = fileKey(projectId, filePath, shareToken);
+  let ui: Ui = {
     onRemoteUpdate,
     onConnectionChange,
     onPresenceChange,
@@ -170,10 +170,9 @@ export function setupCollaboration(
   if (existing) {
     // The same file is open again: take over the collaboration that still
     // holds its unsaved edits instead of starting a second one.
-    controls.get(existing)!.attach(newUi, initialContent);
+    controls.get(existing)!.attach(ui, initialContent);
     return existing;
   }
-  const ui: Ui = { ...newUi };
   // Bumped on every attach and detach, so a late attach callback can tell
   // whether it still belongs to the current UI.
   let attachGen = 0;
@@ -208,7 +207,7 @@ export function setupCollaboration(
   // Closes since the last healthy state (a sync handled with nothing to
   // restore, or a restore accepted); each one doubles the reconnect delay.
   let closesInARow = 0;
-  // Debounced send of local changes (see applyLocalChange).
+  // Debounced send of local changes (see scheduleSend).
   let sendTimer: ReturnType<typeof setTimeout> | null = null;
   // Whether a sync has been handled. Only the first sync is merged without
   // a matching lineage: a server that sends none must not be merged into on
@@ -276,8 +275,7 @@ export function setupCollaboration(
   // Whether the UI callbacks are installed (false from detach to attach).
   let attached = true;
   // The notices this collaboration owns (D-201 rows 6 and 7).
-  let saveFailedNotice: number | null = null;
-  let pendingNotice: number | null = null;
+  const ownNotices: { saveFailed?: number; pending?: number } = {};
   // The last presence list, replayed to a new UI on attach.
   let lastPresence: PresenceUser[] = [];
   // The recovery request awaiting its reply, if any.
@@ -303,26 +301,18 @@ export function setupCollaboration(
       flushSend();
       destroyed = true;
       syncListeners.clear();
-      if (reconnectTimer) {
-        clearTimeout(reconnectTimer);
-        reconnectTimer = null;
-      }
+      if (reconnectTimer) clearTimeout(reconnectTimer);
+      reconnectTimer = null;
       clearRestoreTimer();
-      if (state.ws) {
-        state.ws.close();
-        state.ws = null;
-      }
+      state.ws?.close();
+      state.ws = null;
       state.doc.off("update", onDocUpdate);
       state.doc.destroy();
-      unregisterLive(state);
+      unregister(state);
       settleSaveWaiters();
       settleRecovery({ error: "offline" });
-      clearPendingNotice();
-      if (saveFailedNotice !== null) {
-        const id = saveFailedNotice;
-        saveFailedNotice = null;
-        removeNotices((n) => n.id === id);
-      }
+      dismissOwn("pending");
+      dismissOwn("saveFailed");
       refreshUnloadGuard();
     },
   };
@@ -353,22 +343,19 @@ export function setupCollaboration(
   /** D-204: another session restored over text this tab may have had. */
   function postCoRestored() {
     if (!attached) return;
-    if (coRestoredNotice !== null) {
-      const id = coRestoredNotice;
-      if (getCollabNotices().some((n) => n.id === id)) return;
-    }
+    if (getCollabNotices().some((n) => n.id === coRestoredNotice)) return;
     coRestoredNotice = post("coRestored", "", null).id;
   }
 
-  function needsSaveNow(): boolean {
+  function needsSave(): boolean {
     return hasSynced && canWrite && !stopped && !destroyed && localSeq > confirmedSeq;
   }
 
-  function clearPendingNotice() {
-    if (pendingNotice === null) return;
-    const id = pendingNotice;
-    pendingNotice = null;
-    removeNotices((n) => n.id === id);
+  function dismissOwn(kind: keyof typeof ownNotices) {
+    const id = ownNotices[kind];
+    if (id === undefined) return;
+    ownNotices[kind] = undefined;
+    dismissCollabNotice(id);
   }
 
   /** Resolves the pending recovery request, if any. */
@@ -446,13 +433,18 @@ export function setupCollaboration(
   }
 
   function clearRestoreTimer() {
-    if (restorePoll) {
-      clearInterval(restorePoll);
-      restorePoll = null;
-    }
-    if (restoreTimer) {
-      clearTimeout(restoreTimer);
-      restoreTimer = null;
+    if (restorePoll) clearInterval(restorePoll);
+    restorePoll = null;
+    if (restoreTimer) clearTimeout(restoreTimer);
+    restoreTimer = null;
+  }
+
+  /** Applies a server's update; an observer that throws doesn't stop the caller (Yjs integrates first). */
+  function applyRemote(update: Uint8Array) {
+    try {
+      Y.applyUpdate(state.doc, update, REMOTE_ORIGIN);
+    } catch (e) {
+      console.error(e);
     }
   }
 
@@ -488,27 +480,16 @@ export function setupCollaboration(
     diskHash: () => (diskRef !== null ? { hash: diskRef, at: diskRefAt } : null),
     owns: () =>
       (!stopped || costStopped) && !destroyed && (hasSynced || Date.now() - createdAt < PRESYNC_OWN_MS),
-    unsaved: () =>
-      serverAcksApplied && state.ws !== null && state.ws === syncedWs
-        ? hasSynced &&
-          canWrite &&
-          !stopped &&
-          !destroyed &&
-          localSeq > Math.max(confirmedSeq, appliedSeq)
-        : hasSynced &&
-      canWrite &&
-      !stopped &&
-      !destroyed &&
-      localSeq > confirmedSeq &&
-      !(
-        state.ws !== null &&
-        state.ws === syncedWs &&
-        state.ws.readyState === WebSocket.OPEN &&
-        !restorePending &&
-        localSeq <= deliveredSeq &&
-        state.ws.bufferedAmount === 0
-      ),
-    needsSave: () => hasSynced && canWrite && !stopped && !destroyed && localSeq > confirmedSeq,
+    unsaved() {
+      if (!needsSave()) return false;
+      const ws = state.ws;
+      if (ws === null || ws !== syncedWs) return true;
+      if (serverAcksApplied) return localSeq > appliedSeq;
+      const onItsWay =
+        ws.readyState === WebSocket.OPEN && !restorePending && localSeq <= deliveredSeq && ws.bufferedAmount === 0;
+      return !onItsWay;
+    },
+    needsSave,
     projectId,
     filePath,
     nextDrainGen: () => ++drainGen,
@@ -533,20 +514,14 @@ export function setupCollaboration(
     detach() {
       attached = false;
       attachGen++;
-      ui.onRemoteUpdate = () => {};
-      ui.onConnectionChange = () => {};
-      ui.onPresenceChange = undefined;
-      ui.onTooLarge = undefined;
-      ui.onTooLargeToMerge = undefined;
-      ui.onReplaced = undefined;
-      ui.onRestoredOver = undefined;
+      ui = { onRemoteUpdate: () => {}, onConnectionChange: () => {} };
     },
     attach(newUi, initialContent) {
       attached = true;
-      Object.assign(ui, newUi);
+      ui = newUi;
       drainGen++;
       const gen = ++attachGen;
-      clearPendingNotice();
+      dismissOwn("pending");
       if (reconnectTimer) {
         clearTimeout(reconnectTimer);
         reconnectTimer = null;
@@ -682,7 +657,6 @@ export function setupCollaboration(
             ws.close(CLOSE_RESTORE_REFUSED, "restore refused repeatedly");
             return;
           }
-          const syncLineage: string | null = msg.lineage;
           const firstSync = !hasSynced;
           // Merge only into the server document this tab last synced with
           // (never into one with no lineage, after the first sync), and not
@@ -690,7 +664,7 @@ export function setupCollaboration(
           // refused restore's new sync, or a reconnect before the answer):
           // the histories might not match.
           const merge =
-            !restorePending && (firstSync || (syncLineage !== null && syncLineage === lineage));
+            !restorePending && (firstSync || (msg.lineage !== null && msg.lineage === lineage));
           if (!msg.full && !merge) {
             // A diff only makes sense merged into the document it was built
             // against; ask for a full sync on the next socket. Nothing of
@@ -710,11 +684,7 @@ export function setupCollaboration(
             }
             // A writer downgraded to read-only with edits the server lacks:
             // capture its text before the sync is merged or rebuilt from.
-            const wasWriter = canWrite;
-            const readOnlyText =
-              hasSynced && wasWriter && msg.readOnly && localSeq > confirmedSeq
-                ? state.ytext.toString()
-                : null;
+            const readOnlyText = msg.readOnly ? unsavedText() : null;
             canWrite = !msg.readOnly;
             resumeAllowed = true;
             restorePending = false;
@@ -749,7 +719,7 @@ export function setupCollaboration(
               if (diskRef !== null) diskRefAt = Date.now();
             }
             hasSynced = true;
-            lineage = syncLineage;
+            lineage = msg.lineage;
             syncedWs = ws;
             serverAcksApplied = msg.ackApplied;
             appliedSeq = 0;
@@ -779,7 +749,7 @@ export function setupCollaboration(
                 restoreSeq = localSeq;
               } else {
                 closesInARow = 0;
-                clearPendingNotice();
+                dismissOwn("pending");
                 // Healthy sync with nothing to send.
                 if (localSeq <= confirmedSeq) costRefusals = 0;
               }
@@ -844,10 +814,7 @@ export function setupCollaboration(
             }
             // A detached collaboration that lost write access has nothing
             // more to do: its text is in the notice.
-            if (readOnlyText !== null && !attached) {
-              if (draining.get(key) === state) draining.delete(key);
-              state.destroy();
-            }
+            if (readOnlyText !== null && !attached) state.destroy();
           } catch (e) {
             // Whatever failed, this tab cannot trust what it holds of this
             // sync: close so the next socket asks for a full one, which
@@ -871,11 +838,7 @@ export function setupCollaboration(
             heldUpdates.push(update);
             if (coRestore) heldCoRestore = true;
           } else {
-            try {
-              Y.applyUpdate(state.doc, update, REMOTE_ORIGIN);
-            } catch (e) {
-              console.error(e);
-            }
+            applyRemote(update);
             ui.onRemoteUpdate(state.ytext.toString());
             if (coRestore) postCoRestored();
           }
@@ -892,14 +855,8 @@ export function setupCollaboration(
           largeSendAcked(restoreSeq);
           refusals = 0;
           closesInARow = 0;
-          clearPendingNotice();
-          for (const update of heldUpdates.splice(0)) {
-            try {
-              Y.applyUpdate(state.doc, update, REMOTE_ORIGIN);
-            } catch (e) {
-              console.error(e);
-            }
-          }
+          dismissOwn("pending");
+          for (const update of heldUpdates.splice(0)) applyRemote(update);
           if (queue.length > 0) scheduleSend();
           ui.onRemoteUpdate(state.ytext.toString());
           if (heldCoRestore) postCoRestored();
@@ -925,16 +882,12 @@ export function setupCollaboration(
               diskRef = msg.diskHash;
               diskRefAt = Date.now();
             }
-            if (saveFailedNotice !== null) {
-              const id = saveFailedNotice;
-              saveFailedNotice = null;
-              removeNotices((n) => n.id === id);
-            }
+            dismissOwn("saveFailed");
             settleSaveWaiters();
           }
         } else if (msg.type === "presence") {
           // Project-level presence: array of connected users
-          const users: PresenceUser[] = msg.users;
+          const { users } = msg;
           state.peerCount = users.length;
           lastPresence = users;
           ui.onConnectionChange(state.connected, users.length);
@@ -1008,8 +961,8 @@ export function setupCollaboration(
 
       // 1011: the server failed to save. One notice per collaboration.
       if (event.code === 1011) {
-        if (saveFailedNotice === null) saveFailedNotice = post("saveFailed", event.reason, null).id;
-        else updateNotice(saveFailedNotice, { reason: event.reason });
+        if (ownNotices.saveFailed === undefined) ownNotices.saveFailed = post("saveFailed", event.reason, null).id;
+        else updateNotice(ownNotices.saveFailed, { reason: event.reason });
       }
 
       // Any other close reconnects: a drop, a restart, 1011 (a failed
@@ -1019,8 +972,8 @@ export function setupCollaboration(
       const delay =
         Math.min(MAX_RECONNECT_MS, RECONNECT_MS * 2 ** closesInARow) * (0.8 + Math.random() * 0.4);
       closesInARow++;
-      if (!attached && needsSaveNow() && closesInARow >= 2 && pendingNotice === null) {
-        pendingNotice = post("pending", "", null).id;
+      if (!attached && needsSave() && closesInARow >= 2 && ownNotices.pending === undefined) {
+        ownNotices.pending = post("pending", "", null).id;
       }
       reconnectTimer = setTimeout(() => {
         reconnectTimer = null;
@@ -1043,11 +996,8 @@ export function setupCollaboration(
 }
 
 /**
- * Apply local changes using CodeMirror's ChangeSet for minimal CRDT diffs.
- * Instead of delete-all/insert-all, we apply only the changed ranges.
- * It only writes: the collaboration counts and sends the change (debounced,
- * 50ms, so rapid keystrokes batch into one update) from the doc's update
- * event.
+ * Writes an editor's changes into the shared text as this tab's own. The
+ * collaboration counts and sends them from the doc's update event.
  */
 export function applyLocalChange(
   state: CollabState,
@@ -1056,22 +1006,6 @@ export function applyLocalChange(
   const { doc, ytext } = state;
 
   const apply = perf?.begin("tp:yjs-local-apply");
-  doc.transact(() => {
-    let offset = 0;
-    changes.iterChanges((fromA, toA, _fromB, _toB, inserted) => {
-      const deleteLen = toA - fromA;
-      const adjustedPos = fromA + offset;
-
-      if (deleteLen > 0) {
-        ytext.delete(adjustedPos, deleteLen);
-      }
-      const insertText = inserted.toString();
-      if (insertText.length > 0) {
-        ytext.insert(adjustedPos, insertText);
-      }
-
-      offset += insertText.length - deleteLen;
-    });
-  }, LOCAL_ORIGIN);
+  doc.transact(() => applyChanges(ytext, changes), LOCAL_ORIGIN);
   apply?.end();
 }
