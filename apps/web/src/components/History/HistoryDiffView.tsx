@@ -87,8 +87,8 @@ export const HistoryDiffView = memo(function HistoryDiffView({ filePath, diffTyp
           </span>
         )}
       </div>
-      {tooLarge && <p className="px-4 py-1 text-sm text-muted">Earlier changes are too large to show.</p>}
-      {diffLines.length === 0 && <p className="px-4 py-2 text-sm text-muted">{diffType === "create" ? "New file (empty)" : "No text changed in the end."}</p>}
+      {tooLarge && <p className="px-4 py-1 text-sm text-muted">Some of these changes are too large to show.</p>}
+      {diffLines.length === 0 && <p className="px-4 py-2 text-sm text-muted">{diffType === "create" ? "New file (empty)" : diffType === "delete" ? "File deleted (empty)" : "No text changed in the end."}</p>}
       <div className="flex-1 overflow-auto font-mono text-sm">
         {diffLines.map((line, i) => {
           if (line.type === "header") {

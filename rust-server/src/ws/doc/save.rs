@@ -198,8 +198,8 @@ impl Actor {
                 self.arm_save_at(at);
             }
         }
-        for (_, w) in f.waiters {
-            self.history.then(w);
+        for (held, w) in f.waiters {
+            self.answer(held, w);
         }
         self.next_persist();
     }
@@ -274,8 +274,8 @@ impl Actor {
             if self.dirty {
                 return self.start_persist(waiters);
             }
-            for (_, w) in waiters {
-                self.history.then(w);
+            for (held, w) in waiters {
+                self.answer(held, w);
             }
         }
         if let Phase::Unloading { why, final_due: true } = self.phase {
@@ -295,7 +295,17 @@ impl Actor {
         }
     }
 
-    /// Save now (`DocCmd::Flush`); answered once the save is done and in the history.
+    /// Answers a flush. One for an outside write (its caller holds the project lock) waits for the history, so
+    /// that the write's entry comes after the typing it replaces.
+    fn answer(&self, held: Option<Weak<OwnedMutexGuard<()>>>, reply: oneshot::Sender<()>) {
+        if held.is_some() {
+            self.history.then(reply);
+        } else {
+            let _ = reply.send(());
+        }
+    }
+
+    /// Save now (`DocCmd::Flush`); answered once the save is done.
     pub(super) fn flush(&mut self, held: Option<Weak<OwnedMutexGuard<()>>>, reply: oneshot::Sender<()>) {
         if let Some(f) = self.inflight.as_mut() {
             // A save waiting for the guard the caller holds would wait forever: cancel it.
@@ -306,7 +316,7 @@ impl Actor {
             return;
         }
         if !self.dirty {
-            return self.history.then(reply);
+            return self.answer(held, reply);
         }
         self.start_persist(vec![(held, reply)]);
     }

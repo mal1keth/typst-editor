@@ -78,6 +78,16 @@ describe("HistoryView", () => {
     expect(host.textContent).toContain("No diff available");
   });
 
+  it("ignores the answer for a group that is no longer selected", async () => {
+    let late!: (detail: Awaited<ReturnType<typeof api.history.group>>) => void;
+    vi.mocked(api.history.group).mockReturnValueOnce(new Promise((resolve) => { late = resolve; }));
+    await render();
+    expect(host.textContent).toContain("Loading…");
+    await click("span", "Bo");
+    await act(async () => late({ groupId: "g1", entries: [{ filePath: "main.typ", diffType: "modify", unifiedDiff: diff, tooLarge: false }] }));
+    expect(host.textContent).toContain("No diff available");
+  });
+
   it("shows every diff of a group, a removed line of dashes too, and says what was left out", async () => {
     const patch = (hunk: string) => `Index: main.typ\n===\n--- main.typ\t\n+++ main.typ\t\n${hunk}`;
     const unifiedDiff = patch("@@ -1,1 +1,1 @@\n---\n+a\n") + patch("@@ -1,1 +1,1 @@\n-a\n+b\n");
@@ -85,7 +95,7 @@ describe("HistoryView", () => {
     await render();
     const rows = [...host.querySelectorAll(".font-mono > div")].map((row) => row.textContent);
     expect(rows).toEqual(["@@ -1,1 +1,1 @@", "1---", "1+a", "@@ -1,1 +1,1 @@", "1-a", "1+b"]);
-    expect(host.textContent).toContain("Earlier changes are too large to show");
+    expect(host.textContent).toContain("Some of these changes are too large to show");
   });
 
   it("shows one file's history, and all of it again when the filter is cleared", async () => {

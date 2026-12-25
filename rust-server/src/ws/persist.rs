@@ -439,7 +439,8 @@ impl HistoryQueue {
                 t.checked_add(jb).filter(|n| *n <= process)
             })
             .is_some();
-            let doc_full = jobs.len() >= self.shared.max || queued + jb > self.shared.max_bytes;
+            let saves = jobs.iter().filter(|j| !matches!(j, HistoryJob::Mark(_))).count();
+            let doc_full = saves >= self.shared.max || queued + jb > self.shared.max_bytes;
             if doc_full || !reserved {
                 let pos = jobs.iter().rposition(|j| {
                     matches!((j, &job), (HistoryJob::Save(_), HistoryJob::Save(_)) | (HistoryJob::Restore(..), HistoryJob::Restore(..)))
@@ -496,7 +497,12 @@ impl HistoryQueue {
     /// the typing it replaces; after `HISTORY_WAIT` it is sent all the same.
     pub fn then(&self, reply: oneshot::Sender<()>) {
         let (tx, rx) = oneshot::channel();
-        self.shared.jobs.lock().unwrap().push_back(HistoryJob::Mark(tx));
+        {
+            let mut jobs = self.shared.jobs.lock().unwrap();
+            // Nobody waits for these any more.
+            jobs.retain(|j| !matches!(j, HistoryJob::Mark(waiter) if waiter.is_closed()));
+            jobs.push_back(HistoryJob::Mark(tx));
+        }
         self.shared.wake.notify_one();
         self.handle.spawn(async move {
             if tokio::time::timeout(HISTORY_WAIT, rx).await.is_err() {
@@ -702,10 +708,14 @@ mod tests {
         tokio::time::sleep(HISTORY_WAIT / 5).await;
         assert!(slow.try_recv().is_err());
         slow.await.unwrap();
+        // Waiting flushes take no saves' places in the queue.
+        let _more: Vec<_> = (0..HISTORY_QUEUE_MAX).map(|_| answered(&q)).collect();
+        q.save(change("two\n", "three\n"));
+        assert_eq!(queued_saves(&q).len(), 2);
         let next = answered(&q);
-        gate.add_permits(10);
+        gate.add_permits(10_000);
         next.await.unwrap();
-        wait_history(&st, &[("one\n", "two\n")]).await;
+        wait_history(&st, &[("one\n", "three\n")]).await;
     }
 
     fn queued_saves(q: &HistoryQueue) -> Vec<RecordEdit> {

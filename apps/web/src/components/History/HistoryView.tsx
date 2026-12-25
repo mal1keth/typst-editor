@@ -37,15 +37,18 @@ export function HistoryView({ projectId, selectedFile, fileFilter, onClearFileFi
   const selectedDiff = groupDetail?.entries.find((e) => e.filePath === selectedFile) ?? null;
 
   useEffect(() => {
+    let current = true;
     setLoading(true);
     const load = fileFilter ? loadFileGroups(projectId, fileFilter) : api.history.list(projectId);
     load
       .then((data) => {
+        if (!current) return;
         setGroups(data);
         if (data.length > 0) setSelectedGroupId(data[0].groupId);
       })
       .catch((err) => console.error(`Failed to load ${fileFilter ? "file history" : "history"}:`, err))
-      .finally(() => setLoading(false));
+      .finally(() => current && setLoading(false));
+    return () => { current = false; };
   }, [projectId, fileFilter]);
 
   useEffect(() => {
