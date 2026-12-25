@@ -180,9 +180,10 @@ Numbers are constants in the named files unless ws-limits.md lists an environmen
     `YJS_V2_CHARGE` governs v2 sockets only. Message limits are opcode-independent. A resume whose `sv` lacks more
     clock units than `DIFF_SYNC_MAX_BYTES` gets the full sync without a diff encode (D-228).
 
-26. **Scan memory in the ledger** (D-215, `scan.rs`): the walk's own vectors (struct records, spans, sections, the
-    delete set, the ends map) report each capacity growth; the actor holds the total as a scan charge until admission
-    returns. It counts toward the ledger's total, relief and the trim, never toward refusing growth (D-089).
+26. **Scan and estimate memory in the ledger** (D-215, `scan.rs`, `cost.rs`): the walk's own vectors (struct records,
+    spans, sections, the delete set, the ends map) report each capacity growth, and the estimate's memory is announced
+    before it runs (160 bytes per new struct, 320 per new delete range); the actor holds the total as a scan charge
+    until admission returns. It counts toward the ledger's total, relief and the trim, never toward refusing growth (D-089).
 27. **Binary frames' charge** (D-216, D-222): once it holds its permits, a v3 binary frame takes in-flight permits and
     ledger charge for its length × `YJS_BINARY_FRAME_FACTOR` (4) × the in-flight weight (8), so 32×: D2 measured an
     adversarial 8 MB binary frame of 4-byte structs at 28× during parse and admission, honest v2 frames at 5-6×. Text

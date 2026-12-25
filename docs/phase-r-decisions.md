@@ -1091,7 +1091,8 @@ release row (leaf R4-A1). D-123 reversed this after measuring.
   SHARE_LINK_MAX_ACTIVE (100).
 
 ## D-117: Frames in flight are counted at 8x their size in the ledger (G3)
-Parse, scan, reduce and estimate hold about 7x a frame's text (51 MB per 7 MB frame). Decision: (1) a frame in flight
+Parse, scan, reduce and estimate hold about 7x a frame's text (51 MB per 7 MB frame; that is a whole state sent with
+a keystroke, other frames hold more, which D-215 counts). Decision: (1) a frame in flight
 holds a memory-ledger charge of 8x its bytes from receipt until its processing ends; (2) the default process in-flight
 cap becomes `min(configured, memory_budget / 8)` (amended by D-126); (3) the scan builds its per-struct records once,
 not twice. Env: YJS_INFLIGHT_LEDGER_WEIGHT (8).
@@ -2315,6 +2316,10 @@ The walk's vectors (the struct records, spans, sections, delete set and the ends
 callback; the actor adds it to a scan charge that is dropped when admission returns. It counts like in-flight bytes
 (total, over-budget, relief, the trim) and never refuses growth (D-089). The in-flight weight stays 8: honest v2 frames
 are then over-counted by about 2-4 x their text, which is conservative. Closes the D-108.3/D-109 gap.
+The cost estimate's memory is announced to the same callback before the estimate runs: 160 bytes per new struct and 320
+per new delete range (`cost::working_bytes`). Measured without it, a frame of 132,000 delete ranges held 3.4 x its charge
+(v3: 2.7 x) and one of four-byte structs 1.7 x. `tests/frame_memory.rs` now holds the peak of every shape and size it
+sends below the charge.
 
 ## D-216: A v3 binary frame is charged a multiple of its length
 A v3 frame of 4-byte structs holds 2M structs in 8 MiB, under the scan cap, and expands to about 22 x the frame in

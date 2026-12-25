@@ -94,6 +94,12 @@ pub fn estimate_within(txn: &yrs::Transaction<'_>, scanned: &Scanned, reduced: &
     run(txn, scanned, reduced, Caps::of(l)).0
 }
 
+/// An upper bound on the memory an estimate of `r` holds beyond the frame's own charge (D-215). The peaks measured in
+/// `tests/frame_memory.rs` are 151 bytes a struct and 310 a delete range.
+pub fn working_bytes(r: &Reduced) -> u64 {
+    160 * u64::from(r.new_structs) + 320 * r.new_ds.len() as u64
+}
+
 /// Whether a report passes any limit.
 pub fn over(r: &CostReport, l: &Limits) -> bool {
     r.new_structs > l.max_new_structs
@@ -231,7 +237,7 @@ fn run<T: Inspect>(txn: &T, scanned: &Scanned, reduced: &Reduced, caps: Caps) ->
         ..CostReport::default()
     };
     let mut moved = Moved::default();
-    let mut est = Est { txn, items: Vec::new(), by_client: BTreeMap::new() };
+    let mut est = Est { txn, items: Vec::with_capacity(reduced.kept.len()), by_client: BTreeMap::new() };
 
     // Update items that will integrate, with the part already in the doc cut off.
     for &k in &reduced.kept {
