@@ -1351,6 +1351,8 @@ in `DATA_DIR/.ws-deleted.jsonl`, compacted at start-up; deleting the project dro
 join a document whose file is not on disk at a tombstoned path (or under a tombstoned folder) is closed 1008 "This
 file was deleted", so a tab that was offline at the delete no longer brings the file back with its restore; the web
 client shows the reason and offers the tab's unsaved text (D-201). A file that exists on disk is never refused.
+A deleted project stays deleted too: a save that finds no project row, once it holds the project lock, writes nothing and
+closes the document with the same reason (2026-12-25). A socket authorized just before the delete can open it after.
 
 ## D-225: The tombstone file stays bounded whatever calls it
 A (project, path) recorded again within `REFRESH_MS` (1 hour) is not appended again (its in-memory time is refreshed);
