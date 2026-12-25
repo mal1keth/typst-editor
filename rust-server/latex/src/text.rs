@@ -17,6 +17,7 @@ mod algorithm;
 mod command;
 mod environment;
 mod known;
+mod list;
 mod tree;
 
 use known::listing_math;

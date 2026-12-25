@@ -1,6 +1,7 @@
 //! Commands in running text.
 
-use super::environment::{float_kind, MAX_START};
+use super::environment::float_kind;
+use super::list::MAX_START;
 use super::*;
 use crate::project::ext;
 
