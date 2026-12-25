@@ -179,7 +179,7 @@ function Menu({ label, trigger, panelRef: ref, describedBy, onClose, focusEditor
       const g = it.closest(GROUP_SEL);
       return !g || menuItems(g)[0] === it;
     });
-    focusNext(stops, group ? menuItems(group)[0]! : active, e.key === "ArrowDown" ? 1 : -1);
+    focusNext(stops, group ? menuItems(group)[0] : active, e.key === "ArrowDown" ? 1 : -1);
   };
 
   // D-031 (b): focus moving outside the menu and its trigger closes it (focus already left, so leave it alone).
@@ -259,9 +259,9 @@ export function FormatBar({ getView }: { getView: () => EditorView | null }) {
   const closeMenu = useCallback(() => setMenu(null), []);
   const focusEditor = useCallback(() => getView()?.focus(), [getView]);
 
-  const pick = (fn: () => void) => {
+  const pick = (fn: FormatFn) => {
     setMenu(null);
-    fn();
+    runFormat(fn);
   };
 
   const openMenu = (kind: MenuKind, trigger: HTMLElement) => {
@@ -276,11 +276,11 @@ export function FormatBar({ getView }: { getView: () => EditorView | null }) {
 
   const onBarKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
     const list = Array.from(barRef.current?.querySelectorAll<HTMLButtonElement>("button[data-cell]") ?? []);
-    const active = document.activeElement;
-    if (!list.includes(active as HTMLButtonElement)) return;
-    if (e.key === "ArrowRight") focusNext(list, active, 1);
-    else if (e.key === "ArrowLeft") focusNext(list, active, -1);
-    else if (e.key === "Home") list[0]!.focus();
+    const focused = document.activeElement;
+    if (!list.includes(focused as HTMLButtonElement)) return;
+    if (e.key === "ArrowRight") focusNext(list, focused, 1);
+    else if (e.key === "ArrowLeft") focusNext(list, focused, -1);
+    else if (e.key === "Home") list[0].focus();
     else if (e.key === "End") list.at(-1)!.focus();
     else return;
     e.preventDefault();
@@ -329,13 +329,13 @@ export function FormatBar({ getView }: { getView: () => EditorView | null }) {
       kind,
     );
 
-  const menuItem = (label: ReactNode, onPick: () => void, hint?: string, cls?: string) => (
+  const menuItem = (label: ReactNode, fn: FormatFn, hint?: string) => (
     <button
       type="button"
       role="menuitem"
       onMouseDown={(e) => e.preventDefault()}
-      onClick={() => pick(onPick)}
-      className={cx(ITEM, cls)}
+      onClick={() => pick(fn)}
+      className={ITEM}
     >
       {label}
       {hint && <span className="text-[12px] text-subtle">{hint}</span>}
@@ -364,7 +364,7 @@ export function FormatBar({ getView }: { getView: () => EditorView | null }) {
       <>
         {styleItems.map(([l, fn]) => (
           <span key={l} className="contents">
-            {menuItem(l, () => runFormat(fn))}
+            {menuItem(l, fn)}
           </span>
         ))}
         <Separator />
@@ -380,7 +380,7 @@ export function FormatBar({ getView }: { getView: () => EditorView | null }) {
               aria-label={COLOURS[c].name}
               title={COLOURS[c].name}
               onMouseDown={(e) => e.preventDefault()}
-              onClick={() => pick(() => runFormat((s) => setTextColour(s, c)))}
+              onClick={() => pick((s) => setTextColour(s, c))}
               className={SWATCH_BTN}
             >
               <span
@@ -397,14 +397,14 @@ export function FormatBar({ getView }: { getView: () => EditorView | null }) {
     menuLabel = "Heading";
     menuBody = headings.map(([l, n, w]) => (
       <span key={n} className="contents">
-        {menuItem(<span className={w}>{l}</span>, () => runFormat((s) => setHeading(s, n)), headingShortcut(n))}
+        {menuItem(<span className={w}>{l}</span>, (s) => setHeading(s, n), headingShortcut(n))}
       </span>
     ));
   } else if (menu?.kind === "ref") {
     menuLabel = "Reference";
     menuBody = (
       <>
-        {menuItem("Insert @", () => runFormat((s) => insertReference(s, null)))}
+        {menuItem("Insert @", (s) => insertReference(s, null))}
         <Separator />
         {menu.labels.length === 0 ? (
           <>
@@ -424,9 +424,7 @@ export function FormatBar({ getView }: { getView: () => EditorView | null }) {
         ) : (
           menu.labels.map((l) => (
             <span key={l} className="contents">
-              {menuItem(<span className="min-w-0 truncate font-mono">@{l}</span>, () =>
-                runFormat((s) => insertReference(s, l)),
-              )}
+              {menuItem(<span className="min-w-0 truncate font-mono">@{l}</span>, (s) => insertReference(s, l))}
             </span>
           ))
         )}

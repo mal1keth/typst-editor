@@ -6,7 +6,7 @@ import { cx } from "@/components/ui/cx";
 const menuItemClasses = cx(buttonClasses({ variant: "ghost" }), "w-full justify-start");
 
 /** A full-width, left-aligned row of the menu; it closes the menu after its action. `pressed` marks a switch. */
-type MenuItem = (label: ReactNode, action: (() => void) | undefined, pressed?: boolean) => ReactNode;
+type MenuItem = (label: ReactNode, action: () => void, pressed?: boolean) => ReactNode;
 
 interface Props {
   /** Menu contents; `item` makes the rows. */
@@ -27,7 +27,7 @@ export function ToolbarMenu({ children }: Props) {
       aria-pressed={pressed}
       className={menuItemClasses}
       onClick={() => {
-        action?.();
+        action();
         close();
       }}
     >

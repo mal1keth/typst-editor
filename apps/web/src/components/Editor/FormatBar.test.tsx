@@ -77,6 +77,13 @@ describe("FormatBar", () => {
     expect(view.dom.contains(document.activeElement)).toBe(true);
   });
 
+  it("Math makes the selection an equation", async () => {
+    view.dispatch({ changes: { from: 0, insert: "Let x be. " } });
+    select("x");
+    await click(named("Math"));
+    expect(view.state.doc.line(1).text).toBe("Let $x$ be. One two three.");
+  });
+
   it("is one tab stop and moves along the bar with the arrow keys, Home and End", async () => {
     const stops = () => [...host.querySelectorAll<HTMLElement>("button")].filter((b) => b.tabIndex === 0).map(label);
     expect(stops()).toEqual(["Text style"]);
@@ -133,11 +140,29 @@ describe("FormatBar", () => {
     expect(menu()).toBeNull();
     expect(view.dom.contains(document.activeElement)).toBe(true);
     await click(named("Heading"));
+    await press(named("Heading"));
+    expect(menu()).not.toBeNull();
     await click(named("Heading"));
     expect(menu()).toBeNull();
     await click(named("Heading"));
     await click(named("Text style"));
     expect(menu()!.getAttribute("aria-label")).toBe("Text style");
+  });
+
+  it("closes the menu when the page scrolls or the focus leaves, but not when the menu itself scrolls", async () => {
+    const scroll = (el: HTMLElement) => act(async () => void el.dispatchEvent(new window.Event("scroll")));
+    await click(named("Heading"));
+    await scroll(menu()!);
+    expect(menu()).not.toBeNull();
+    await scroll(document.body);
+    expect(menu()).toBeNull();
+    await click(named("Heading"));
+    await act(async () => named("Heading").focus());
+    expect(menu()).not.toBeNull();
+    await act(async () => items()[0]!.focus());
+    await act(async () => named("Bold").focus());
+    expect(menu()).toBeNull();
+    expect(focused()).toBe("Bold");
   });
 
   it("applies a menu's item", async () => {
@@ -172,9 +197,12 @@ describe("FormatBar", () => {
     vi.useFakeTimers();
     select("figure");
     await click(named("Bold"));
-    expect(notice()).not.toBe("");
+    const reason = "Can't format this selection here.";
+    expect(notice()).toBe(reason);
+    await act(async () => void vi.advanceTimersByTime(2000));
+    await click(named("Bold"));
     await act(async () => void vi.advanceTimersByTime(2999));
-    expect(notice()).not.toBe("");
+    expect(notice()).toBe(reason);
     await act(async () => void vi.advanceTimersByTime(1));
     expect(notice()).toBe("");
     const refused = (from: Element) =>

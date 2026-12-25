@@ -2,6 +2,7 @@
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { useAuthStore } from "@/stores/authStore";
 import { Toolbar } from "./Toolbar";
 
 let root: Root;
@@ -43,6 +44,7 @@ beforeEach(() => {
 afterEach(async () => {
   await act(async () => root.unmount());
   host.remove();
+  useAuthStore.setState({ user: null });
   vi.clearAllMocks();
   vi.unstubAllGlobals();
 });
@@ -72,5 +74,8 @@ describe("Toolbar's More menu", () => {
     expect(rows()).toEqual([]);
     await render({ onHistory: undefined, compileMode: "live" });
     expect(rows().map((r) => r.textContent)).toEqual(["GitHub(linked)", "Share"]);
+    await act(async () => useAuthStore.setState({ user: { isGuest: true } as never }));
+    await render({ compileMode: "live" });
+    expect(rows().map((r) => r.textContent)).toEqual(["History"]);
   });
 });
