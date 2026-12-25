@@ -1,0 +1,130 @@
+diff --git a/pkg/typst_ts_renderer.mjs b/pkg/typst_ts_renderer.mjs
+index 5737e3156b8191a796a0dacb4693d19b924ef4ee..39bd25deb00c21bd843f97d35861d23ebb292bea 100644
+--- a/pkg/typst_ts_renderer.mjs
++++ b/pkg/typst_ts_renderer.mjs
+@@ -1,4 +1,58 @@
+ /// Processed by wasm-debundle.mjs
++// typst-editor: the renderer copies an SVG image (a PDF figure too) into a bitmap of the image's own size, and draws that
++// scaled up on every page. Here the bitmap only stands in for the image, which is drawn itself: sharp at any scale, and
++// no pixels are kept. A large SVG takes longer to draw, and about 15 times its size in memory: it is still copied, but at
++// COPY_PIXELS (4 bytes each).
++const LARGE_SVG_BYTES = 250_000;
++// Safari and Firefox don't say how much memory there is: half for touch screens.
++const COPY_PIXELS = (globalThis.navigator?.deviceMemory ?? (globalThis.matchMedia?.("(pointer: coarse)").matches ? 4 : 8)) <= 4 ? 1_000_000 : 2_000_000;
++const largeSvgs = new Set();
++/** For the canvas and then the bitmap made of an SVG: the image, or undefined if it was copied. */
++const svgImages = new WeakMap();
++const halves = new WeakMap();
++/** One that the browser can't read, or that is less than a pixel high, has no size. */
++const isCopied = (image) => largeSvgs.has(image.src) && image.width * image.height > 0;
++
++function bitmapSize(image) {
++    if (!isCopied(image)) return { width: 1, height: 1 };
++    const { width, height } = image;
++    const scale = Math.sqrt(COPY_PIXELS / width / height);
++    // At most 8192 a side, for a very long and narrow one: canvases have a limit.
++    return { width: Math.ceil(Math.min(width * scale, 8192)), height: Math.ceil(Math.min(height * scale, 8192)) };
++}
++
++/** Half the copy, again and again until it is at most twice as wide as it is shown: scaled down in one go, thin lines are lost. */
++function halved(copy, shownWidth) {
++    while (copy.width > 2 * shownWidth && copy.width > 1) {
++        if (!halves.has(copy)) {
++            const half = new OffscreenCanvas(Math.ceil(copy.width / 2), Math.ceil(copy.height / 2));
++            half.getContext("2d").drawImage(copy, 0, 0, half.width, half.height);
++            halves.set(copy, half);
++        }
++        copy = halves.get(copy);
++    }
++    return copy;
++}
++
++function drawImage(context, image, ...at) {
++    if (image instanceof HTMLImageElement) {
++        if (isCopied(image)) context.drawImage(image, 0, 0, context.canvas.width, context.canvas.height);
++        else svgImages.set(context.canvas, image);
++        return;
++    }
++    const svg = svgImages.get(image);
++    if (!svg && svgImages.has(image)) {
++        const { a, b } = context.getTransform();
++        image = halved(image, at[2] * Math.hypot(a, b));
++    }
++    try {
++        context.drawImage(svg ?? image, ...at);
++    } catch (e) {
++        if (!svg) throw e;
++        // An SVG that Typst reads and the browser doesn't (.svgz) stays blank; an error here would end the preview.
++    }
++}
++
+ let wasm;
+ 
+ function addHeapObject(obj) {
+@@ -1703,6 +1757,7 @@ function __wbg_get_imports() {
+     }, arguments) };
+     imports.wbg.__wbg_createObjectURL_7d9f7f8f41373850 = function() { return handleError(function (arg0, arg1) {
+         const ret = URL.createObjectURL(getObject(arg1));
++        if (getObject(arg1).size > LARGE_SVG_BYTES) largeSvgs.add(ret);
+         const ptr1 = passStringToWasm0(ret, wasm.__wbindgen_export, wasm.__wbindgen_export2);
+         const len1 = WASM_VECTOR_LEN;
+         getDataViewMemory0().setInt32(arg0 + 4 * 1, len1, true);
+@@ -1713,25 +1768,25 @@ function __wbg_get_imports() {
+         return isLikeNone(ret) ? 0 : addHeapObject(ret);
+     }, arguments) };
+     imports.wbg.__wbg_drawImage_2859dfb229439d8c = function() { return handleError(function (arg0, arg1, arg2, arg3, arg4, arg5) {
+-        getObject(arg0).drawImage(getObject(arg1), arg2, arg3, arg4, arg5);
++        drawImage(getObject(arg0), getObject(arg1), arg2, arg3, arg4, arg5);
+     }, arguments) };
+     imports.wbg.__wbg_drawImage_6949f7679b2a9758 = function() { return handleError(function (arg0, arg1, arg2, arg3, arg4, arg5) {
+-        getObject(arg0).drawImage(getObject(arg1), arg2, arg3, arg4, arg5);
++        drawImage(getObject(arg0), getObject(arg1), arg2, arg3, arg4, arg5);
+     }, arguments) };
+     imports.wbg.__wbg_drawImage_c2aacfe3133aedb7 = function() { return handleError(function (arg0, arg1, arg2, arg3) {
+-        getObject(arg0).drawImage(getObject(arg1), arg2, arg3);
++        drawImage(getObject(arg0), getObject(arg1), arg2, arg3);
+     }, arguments) };
+     imports.wbg.__wbg_drawImage_c40aff4a38206f4a = function() { return handleError(function (arg0, arg1, arg2, arg3, arg4, arg5) {
+-        getObject(arg0).drawImage(getObject(arg1), arg2, arg3, arg4, arg5);
++        drawImage(getObject(arg0), getObject(arg1), arg2, arg3, arg4, arg5);
+     }, arguments) };
+     imports.wbg.__wbg_drawImage_c4f2c6d2bcfa9463 = function() { return handleError(function (arg0, arg1, arg2, arg3) {
+-        getObject(arg0).drawImage(getObject(arg1), arg2, arg3);
++        drawImage(getObject(arg0), getObject(arg1), arg2, arg3);
+     }, arguments) };
+     imports.wbg.__wbg_drawImage_de5946f9cc23c2b9 = function() { return handleError(function (arg0, arg1, arg2, arg3) {
+-        getObject(arg0).drawImage(getObject(arg1), arg2, arg3);
++        drawImage(getObject(arg0), getObject(arg1), arg2, arg3);
+     }, arguments) };
+     imports.wbg.__wbg_drawImage_e2012c2a2d434ee2 = function() { return handleError(function (arg0, arg1, arg2, arg3, arg4, arg5) {
+-        getObject(arg0).drawImage(getObject(arg1), arg2, arg3, arg4, arg5);
++        drawImage(getObject(arg0), getObject(arg1), arg2, arg3, arg4, arg5);
+     }, arguments) };
+     imports.wbg.__wbg_error_7534b8e9a36f1ab4 = function() { return logError(function (arg0, arg1) {
+         let deferred0_0;
+@@ -1804,7 +1859,7 @@ function __wbg_get_imports() {
+         getDataViewMemory0().setInt32(arg0 + 4 * 0, ptr1, true);
+     }, arguments) };
+     imports.wbg.__wbg_height_3a0b31e52a5b7f17 = function() { return logError(function (arg0) {
+-        const ret = getObject(arg0).height;
++        const ret = bitmapSize(getObject(arg0)).height;
+         _assertNum(ret);
+         return ret;
+     }, arguments) };
+@@ -2254,6 +2309,7 @@ function __wbg_get_imports() {
+     }, arguments) };
+     imports.wbg.__wbg_transferToImageBitmap_7048556ff33da7ed = function() { return handleError(function (arg0) {
+         const ret = getObject(arg0).transferToImageBitmap();
++        svgImages.set(ret, svgImages.get(getObject(arg0)));
+         return addHeapObject(ret);
+     }, arguments) };
+     imports.wbg.__wbg_typstrenderer_new = function() { return logError(function (arg0) {
+@@ -2268,7 +2324,7 @@ function __wbg_get_imports() {
+         return ret;
+     }, arguments) };
+     imports.wbg.__wbg_width_f13d2e86324fc226 = function() { return logError(function (arg0) {
+-        const ret = getObject(arg0).width;
++        const ret = bitmapSize(getObject(arg0)).width;
+         _assertNum(ret);
+         return ret;
+     }, arguments) };

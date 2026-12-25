@@ -5,3 +5,5 @@ allowBuilds:
   better-sqlite3: true
   esbuild: true
   "@swc/core": true
+patchedDependencies:
+  "@myriaddreamin/typst-ts-renderer": patches/@myriaddreamin__typst-ts-renderer.patch
