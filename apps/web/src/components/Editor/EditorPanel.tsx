@@ -17,6 +17,7 @@ export interface EditorHandle {
   notePresyncSave(text: string): void;
   /** Insert text at an offset as one ordinary change, leaving the cursor after it. */
   insertText(at: number, text: string): void;
+  cursor(): number;
 }
 
 interface EditorPanelProps {
@@ -191,6 +192,7 @@ export const EditorPanel = memo(function EditorPanel({ initialContent, onChange,
           userEvent: "input.paste",
         });
       },
+      cursor: () => viewRef.current?.state.selection.main.head ?? 0,
     };
     if (handleRef) handleRef.current = handle;
 
