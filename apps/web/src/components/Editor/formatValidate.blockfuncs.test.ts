@@ -1,4 +1,5 @@
 import { beforeAll, describe, expect, it } from "vitest";
+import { mkdtempSync, tmpdir, typst, writeFileSync } from "@/test/node";
 import { BLOCK_FUNCS, BLOCK_WHEN_BLOCK_TRUE } from "./formatValidate";
 
 /**
@@ -17,96 +18,17 @@ import { BLOCK_FUNCS, BLOCK_WHEN_BLOCK_TRUE } from "./formatValidate";
  * output alike, so none is dropped.
  */
 
-// apps/web has no @types/node: Node built-ins are loaded through a variable specifier.
-interface Readable {
-  on(event: "data", cb: (chunk: Uint8Array) => void): void;
-}
-interface Child {
-  stdin: { end(data: string): void; on(event: "error", cb: (e: Error) => void): void };
-  stdout: Readable;
-  stderr: Readable;
-  on(event: "close", cb: (code: number | null) => void): void;
-  on(event: "error", cb: (err: Error) => void): void;
-}
-interface NodeApi {
-  existsSync(file: string): boolean;
-  mkdtempSync(prefix: string): string;
-  writeFileSync(file: string, data: string): void;
-  tmpdir(): string;
-  spawn(cmd: string, args: string[], opts: { stdio: ["pipe", "pipe", "pipe"] }): Child;
-}
-async function nodeApi(): Promise<NodeApi> {
-  const fsName = "node:fs";
-  const osName = "node:os";
-  const cpName = "node:child_process";
-  const fs = (await import(/* @vite-ignore */ fsName)) as Pick<NodeApi, "existsSync" | "mkdtempSync" | "writeFileSync">;
-  const os = (await import(/* @vite-ignore */ osName)) as Pick<NodeApi, "tmpdir">;
-  const cp = (await import(/* @vite-ignore */ cpName)) as Pick<NodeApi, "spawn">;
-  return {
-    existsSync: fs.existsSync,
-    mkdtempSync: fs.mkdtempSync,
-    writeFileSync: fs.writeFileSync,
-    tmpdir: os.tmpdir,
-    spawn: cp.spawn,
-  };
-}
-const env: Record<string, string | undefined> =
-  (globalThis as unknown as { process?: { env: Record<string, string | undefined> } }).process?.env ?? {};
-
-let node: NodeApi;
-let typstBin: string;
 let dir: string;
-
-function findTypst(): string {
-  const fromEnv = env.TYPST_BIN;
-  if (fromEnv) {
-    if (!node.existsSync(fromEnv)) throw new Error(`TYPST_BIN is set to ${fromEnv}, but no file exists there`);
-    return fromEnv;
-  }
-  for (const d of (env.PATH ?? "").split(":")) {
-    if (d && node.existsSync(`${d}/typst`)) return `${d}/typst`;
-  }
-  throw new Error("The Typst CLI was not found: set TYPST_BIN or put `typst` on PATH (D-057(a) pins the block list against it).");
-}
-
-function concat(chunks: Uint8Array[]): string {
-  let len = 0;
-  for (const c of chunks) len += c.length;
-  const all = new Uint8Array(len);
-  let off = 0;
-  for (const c of chunks) {
-    all.set(c, off);
-    off += c.length;
-  }
-  return new TextDecoder().decode(all);
-}
-
 let serial = 0;
 /** Compiles `body` in the temp root to HTML; returns the body markup or throws on an error. */
-function compile(body: string): Promise<string> {
+async function compile(body: string): Promise<string> {
   const file = `${dir}/case-${serial++}.typ`;
-  node.writeFileSync(file, body);
-  return new Promise((resolve, reject) => {
-    const args = ["compile", "--root", dir, "--features", "html", "--format", "html", "--ignore-system-fonts", file, "-"];
-    const child = node.spawn(typstBin, args, { stdio: ["pipe", "pipe", "pipe"] });
-    const out: Uint8Array[] = [];
-    const err: Uint8Array[] = [];
-    child.stdout.on("data", (c) => out.push(c));
-    child.stderr.on("data", (c) => err.push(c));
-    child.on("error", (e) => reject(e));
-    child.on("close", (code) => {
-      const errors = concat(err)
-        .split("\n")
-        .filter((l) => l.startsWith("error"));
-      if (code !== 0 || errors.length > 0) reject(new Error(`${JSON.stringify(body)}: exit ${code}; ${errors.join("; ")}`));
-      const html = concat(out);
-      const start = html.indexOf("<body>");
-      const end = html.lastIndexOf("</body>");
-      resolve(start >= 0 && end > start ? html.slice(start + 6, end) : "");
-    });
-    child.stdin.on("error", () => {}); // typst may exit before reading stdin (EPIPE)
-    child.stdin.end("");
-  });
+  writeFileSync(file, body);
+  const args = ["compile", "--root", dir, "--features", "html", "--format", "html", "--ignore-system-fonts", file, "-"];
+  const { code, stdout, stderr } = await typst(args);
+  const errors = stderr.split("\n").filter((l) => l.startsWith("error"));
+  if (code !== 0 || errors.length > 0) throw new Error(`${JSON.stringify(body)}: exit ${code}; ${errors.join("; ")}`);
+  return /<body>([\s\S]*)<\/body>/.exec(stdout)?.[1] ?? "";
 }
 
 /** Do the markers ALPHA and OMEGA sit in one `<p>` element? */
@@ -176,12 +98,10 @@ const INLINE_CALLS: Array<[string, string]> = [
   ["", 'path("i.svg")'],
 ];
 
-beforeAll(async () => {
-  node = await nodeApi();
-  typstBin = findTypst();
-  dir = node.mkdtempSync(`${node.tmpdir()}/blockfuncs-`);
-  node.writeFileSync(`${dir}/i.svg`, '<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><rect width="10" height="10"/></svg>');
-  node.writeFileSync(`${dir}/r.bib`, "@book{k, title={T}, author={X}, year={2000}}\n");
+beforeAll(() => {
+  dir = mkdtempSync(`${tmpdir()}/blockfuncs-`);
+  writeFileSync(`${dir}/i.svg`, '<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><rect width="10" height="10"/></svg>');
+  writeFileSync(`${dir}/r.bib`, "@book{k, title={T}, author={X}, year={2000}}\n");
 });
 
 describe("D-057(a): the block-call list agrees with the compiler", () => {

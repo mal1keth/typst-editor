@@ -1,57 +1,13 @@
-import { EditorSelection, EditorState } from "@codemirror/state";
-import type { SelectionRange } from "@codemirror/state";
+import type { EditorState } from "@codemirror/state";
 import { describe, expect, it } from "vitest";
+import { REFUSED, docAfter, run } from "@/test/format";
 import { bold, italic, math, setTextColour, strike, underline } from "./formatCommands";
 import type { FormatFn } from "./formatCommands";
-import { isRefusal } from "./formatResult";
 import { collectErrors, parseTypst } from "./typstSyntax";
 import type { TNode } from "./typstSyntax";
 
-/** D-058(d)-(g). Notation: ‹ › a selection, ‸ a cursor. */
-function make(text: string): EditorState {
-  let doc = "";
-  let open = -1;
-  const ranges: SelectionRange[] = [];
-  for (const ch of text) {
-    if (ch === "‹") open = doc.length;
-    else if (ch === "›") ranges.push(EditorSelection.range(open, doc.length));
-    else if (ch === "‸") ranges.push(EditorSelection.cursor(doc.length));
-    else doc += ch;
-  }
-  return EditorState.create({ doc, selection: EditorSelection.create(ranges) });
-}
-
-function render(state: EditorState): string {
-  const marks: Array<[number, string]> = [];
-  for (const r of state.selection.ranges) {
-    if (r.empty) marks.push([r.from, "‸"]);
-    else marks.push([r.from, "‹"], [r.to, "›"]);
-  }
-  marks.sort((a, b) => a[0] - b[0]);
-  const doc = state.doc.toString();
-  let out = "";
-  let last = 0;
-  for (const [pos, ch] of marks) {
-    out += doc.slice(last, pos) + ch;
-    last = pos;
-  }
-  return out + doc.slice(last);
-}
-
-const REFUSED = "REFUSED";
-
-/** The result in marker notation, or REFUSED. */
-function run(fn: FormatFn, text: string): string {
-  const state = make(text);
-  const spec = fn(state);
-  if (spec === null) return "NULL";
-  if (isRefusal(spec)) return REFUSED;
-  return render(state.update(spec).state);
-}
-
-function doc(fn: FormatFn, text: string): string {
-  return run(fn, text).replace(/[‹›‸]/g, "");
-}
+/** D-058(d)-(g). */
+const doc = (fn: FormatFn, text: string): string => docAfter(fn, text) ?? "NULL";
 
 /** The text of every strong node (`*…*` or `#strong[…]`) in a document. */
 function wrapped(text: string, kind: "Strong" | "Emph" | "strong" | "emph" | "underline"): string[] {

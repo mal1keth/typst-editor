@@ -7,15 +7,13 @@
 //! replaced. A file that is gone from disk, or that cannot be read, discards the document, as a
 //! delete does.
 
-use std::sync::{Arc, Weak};
+use std::sync::Weak;
 use std::time::Instant;
 
 use tokio::sync::{oneshot, OwnedMutexGuard};
 use yrs::{Text, Transact};
 
 use super::super::persist;
-use super::super::protocol as proto;
-use super::super::types::Out;
 use super::frames::sv_map;
 use super::{stop_timer, Actor};
 
@@ -76,10 +74,7 @@ impl Actor {
             self.version += 1;
             self.last_apply = Some(Instant::now());
             self.after_commit();
-            let msg: Arc<str> = Arc::from(proto::update_msg(&update));
-            for i in 0..self.conns.len() {
-                self.send_checked(i, Out::Text(msg.clone()));
-            }
+            self.broadcast_update(None, &update, None);
         }
         // D-315.3: edits no completed save recorded stay in History (the outside write wins).
         if self.previous_content != cur {

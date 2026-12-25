@@ -1,6 +1,6 @@
 # Why yrs is slow on `deleteSplits(500k)`: root cause and patch design
 
-Context: [yrs-vs-yjs.md](yrs-vs-yjs.md). One 1.99 MB update of 500k one-element delete ranges
+One 1.99 MB update of 500k one-element delete ranges
 (`deleteSplits(500_000)`, `apps/server/scripts/crdt-bench/shapes.ts:201`) took 12.9 s in yrs 0.28.2
 and 1.2 s in Yjs 13.6.29. Citations are to the crates.io source of yrs 0.28.2 (`src/…`) and to
 `node_modules/.pnpm/yjs@13.6.29/node_modules/yjs/src/…`.

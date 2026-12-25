@@ -101,6 +101,33 @@ async fn v3_sockets_share_the_full_sync(limits: &str, fragment: usize) {
     shutdown(&tx).await;
 }
 
+/// The v3 web client reads no JSON `update`: a reload sent as one never reached an open editor.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reload_reaches_every_socket_in_its_own_protocol() {
+    let w = world();
+    let tx = spawn_doc(&w, 1, 60_000, 60_000, "");
+    let mut v2 = attach_wire(&tx, 1, Some("u"), Permission::Write, Wire::V2, None).await;
+    let mut v3 = attach_wire(&tx, 2, Some("v"), Permission::Write, Wire::V3, None).await;
+    let (d2, t2) = client(&v2.next_of("sync").await.unwrap(), 31);
+    let (d3, t3) = doc_from(&parse_sync(&first_bin(&mut v3).await.0).1, 32);
+    w.st.storage.write_file("p", "main.typ", b"Written elsewhere").unwrap();
+    reload(&tx).await;
+    apply(&d2, &v2.next_of("update").await.unwrap());
+    assert_eq!(text(&d2, &t2), "Written elsewhere");
+    let relayed = loop {
+        match v3.next().await {
+            Out::Binary(b) => break b,
+            Out::Text(m) if !m.contains(r#""update""#) => {}
+            other => panic!("expected a binary update, got {other:?}"),
+        }
+    };
+    let (tag, sections) = wire::split_frame(&relayed, 4).unwrap();
+    assert_eq!((tag, sections.len()), (2, 2));
+    d3.transact_mut().apply_update(Update::decode_v1(sections[1]).unwrap()).unwrap();
+    assert_eq!(text(&d3, &t3), "Written elsewhere");
+    shutdown(&tx).await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_resume_gets_a_private_diff_and_a_later_stale_restore_a_full_sync() {
     let w = world();

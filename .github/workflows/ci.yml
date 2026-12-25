@@ -259,7 +259,7 @@ jobs:
       - name: Parity against the Rust server
         run: pnpm --filter @typst-editor/parity test:rust
 
-  # I12a (ws-review-fixes-plan.md §4, WS-14): the WebSocket protections at their default limits on the
+  # I12a: the WebSocket protections at their default limits on the
   # release build, the build the VPS runs. The suite sets no YJS_TEST_LIMITS of its own; rows that need a
   # smaller limit set it per server. attack.test.ts adds honest heavy rows here (a replace-all, about 60 s of
   # whole-state typing on a V2_MAX document); the three apply-process kill tests skip themselves, because

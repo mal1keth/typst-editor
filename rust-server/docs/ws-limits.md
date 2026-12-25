@@ -1,10 +1,12 @@
-# WebSocket limits for yrs (WS-13: plan §3.6, C1-C7)
+# WebSocket limits for yrs
 
 > The Node server was retired in cut-over step 7 (D-229). The CRDT bench moved from `apps/server/scripts/crdt-bench/`
 > to `tests/parity/crdt-bench/`; run it from `tests/parity` (commands below are updated). Its Yjs idle-server row is
 > no longer measured.
 
-Every number of `rust-server/src/ws/limits.rs` that depends on the CRDT (plan §8.2 R4), measured on
+References to a plan section (§2.5, §3.6, §8.2) mean `git show fe90ae6:rust-server/docs/ws-port-plan.md`.
+
+Every number of `rust-server/src/ws/limits.rs` that depends on the CRDT (R4), measured on
 yrs. Each section gives the constant, its value, how it was measured, and its margin. Where a rule of
 §3.6 has no value that satisfies it, the value is **left as it was** and the conflict is reported
 (C-D044). Those are marked **unresolved**: the planner decides. D-068 resolved them: see
@@ -554,10 +556,9 @@ No test relied on a replaced placeholder. `limits.rs`'s defaults test now assert
 ≥ 2 × 222,000`, which still holds. The parity tests that need small limits set `YJS_TEST_LIMITS` and
 are unaffected.
 
-## Re-measure on the Linux VPS before cut-over
+## Re-measure on the Linux VPS
 
-Do this as part of the sizing step of [docs/phase-r-cutover.md](../../docs/phase-r-cutover.md) ("Size
-the collaboration limits for the VPS"). On the VPS, with the release build and nothing else running:
+Not done yet. On the VPS, with the release build and nothing else running:
 
 1. In `tests/parity`: `node --import tsx crdt-bench/fixtures.ts $FIX && … --calib`, then `run.ts --fix $FIX
    --calib --bin <release crdt_bench> --server-bin <release server>`.
@@ -573,7 +574,7 @@ the collaboration limits for the VPS"). On the VPS, with the release build and n
 ## D-092 and D-093 (PERF-1)
 
 WS-14 attempt 3 measured RSS at about 2 × the memory ledger and honest typists shed under a sustained
-attack at 4× (ws-port.md §7). The decisions and what they set:
+attack at 4×. The decisions and what they set:
 
 **D-092: the ledger counts mirror copies.** Each live document is held twice (D-048: the actor's document
 and its lockstep mirror in an apply process). The ledger now counts a document's estimate
@@ -582,7 +583,7 @@ and its lockstep mirror in an apply process). The ledger now counts a document's
 reports it after every load, prove and drop). Relief keeps its order (unload documents with no socket,
 then drop idle mirrors, then refuse growth of the largest); unloading frees both copies, dropping a mirror
 frees one estimate. `bytes_per_struct` stays 191: with the mirrors counted, the memory row's RSS is within
-the idle server + the budget × 1.6 (ws-port.md §7.3), so it was not re-measured.
+the idle server + the budget × 1.6, so it was not re-measured.
 
 **D-093.1: a frame is charged its own apply.** The apply process measures each job from its read to the
 commit and returns it in APPLIED (`own µs`). The actor's frame time minus (the prove call − the worker's
@@ -661,6 +662,7 @@ Limits-backed ones are the `Limits` fields; `Config` holds the rest.
 | `YJS_STALL_MS` | 30000 | ms | D-101, D-102 | The stall window (`stall_window`), for both directions. |
 | `YJS_PARTIAL_MAX_MS` | 120000 | ms | D-121.2a | An unfinished message's lifetime from its first byte (`partial_max_lifetime`). |
 | `YJS_PARTIAL_EVICT_AGE_MS` | 2000 | ms | D-121.2b | An unfinished message at least this old may be evicted to satisfy another draw (`partial_evict_age`). Victim order: holders under the 32 KiB/s floor over the last 2 s first (the IP holding the most drawn bytes, then the slowest overall rate; D-130, D-134.1); among holders at or above the floor the lowest recent rate first (D-208). Residual: attackers each trickling faster than an honest upload can still evict it, at a bandwidth cost of (IPs x the honest rate). |
+| `YJS_PARTIAL_PROGRESS_FLOOR_BYTES_PER_S` | 32768 | bytes per second | D-134.1 | An unfinished message arriving at least this fast is evicted only when no slower one is left. |
 | `YJS_MAX_SOCKETS_PER_IP` | 256 | sockets | D-104 | Per client IP, refused 1013 (`max_sockets_per_ip`). |
 | `YJS_MAX_SOCKETS_PER_IDENTITY` | 64 | sockets | D-104 | Per account; shared link identities are exempt (`max_sockets_per_identity`). |
 | `YJS_MAX_SOCKETS_PER_PROJECT` | 1000 | sockets | D-104, D-121.6 | Link sockets per project (`max_sockets_per_project`). |
@@ -676,9 +678,11 @@ Limits-backed ones are the `Limits` fields; `Config` holds the rest.
 | `YJS_PRESENCE_COALESCE_ABOVE` | 32 | members | D-105 | Up to this many members, every join and leave is broadcast at once (`presence_coalesce_above`). |
 | `YJS_PRESENCE_FLUSH_MS` | 250 | ms | D-105 | Above that, one trailing broadcast at most this often (`presence_flush_every`); its time is charged to the process bucket. |
 | `YJS_HISTORY_QUEUE_MAX` | 64 | jobs | D-108.2 | History jobs queued per document before a save merges into the last one (`history_queue_max`). |
+| `YJS_HISTORY_QUEUE_MAX_BYTES` | 67108864 (64 MiB) | bytes | D-135 | Text bytes queued in one document's history queue; over it jobs merge as with `YJS_HISTORY_QUEUE_MAX`. |
 | `YJS_HISTORY_PROCESS_MAX_BYTES` | 134217728 (128 MiB) | bytes | D-209 | Text bytes queued in all documents' history queues together (`history_process_max_bytes`); over it a Save merges into the last queued Save, a Restore into the last queued Restore, else the job is dropped with a WARN (the file write is unaffected). Counted in the memory ledger. |
 | `YJS_TRIM_RELEASE_BYTES` | 64 MiB | bytes | D-123, D-221 | The ledger falling this far below its peak triggers `malloc_trim` (Linux only); Config only. Also the apply processes' threshold: they get it through their cleared environment and parse it by the same rule (D-221). |
 | `YJS_TRIM_CHECK_MS` | 10000 | ms | D-221 | How often the server reads the ledger for the trim check; Config only. |
+| `ACCESS_SWEEP_MS` | 15000 | ms | D-405 | How often sockets on an expired sign-in or an unusable share link are closed; Config only. |
 | `SHARE_LINK_MINT_PER_HOUR` | 60 | links per account per hour | D-107 | Over it: 429 with Retry-After; Config only. |
 | `SHARE_LINK_MINT_PER_DAY` | 500 | links per account per day | D-107 | The same over a day; Config only. |
 | `SHARE_LINK_MAX_ACTIVE` | 100 | links per account | D-107 | Active share links an account may hold; Config only. |
@@ -692,7 +696,7 @@ Limits-backed ones are the `Limits` fields; `Config` holds the rest.
 | `YJS_TEST_LIMITS` | empty | `field=value,...` | D-055 | Rust-only test hook; not for operators. |
 
 Not in the table: the general settings (`PORT`, `NODE_ENV`, `JWT_SECRET`, `DATA_DIR`, `BASE_URL`,
-`CORS_ORIGIN`, GitHub and typst paths, the thumbnail and cleanup timers) are in docs/phase-r-cutover.md.
+`CORS_ORIGIN`, GitHub and typst paths, the thumbnail and cleanup timers) are in `docker-compose.yml` and `config.rs`.
 
 ### Quota checks never lower usage (D-447)
 

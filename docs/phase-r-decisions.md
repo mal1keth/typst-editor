@@ -5,6 +5,10 @@
 > build lock, per-worktree target dirs, disk hygiene); the rest are binding decisions about the Rust
 > server and the parity suite. Decisions were appended in order; a later entry that says
 > `Supersedes` replaces the earlier one.
+>
+> The Node server is gone (D-229). "The cut-over doc" is now [`operations.md`](operations.md). The parity inventory, the
+> WebSocket plans and the raw Stage D run are in git history, for example
+> `git show fe90ae6:docs/phase-r-parity-inventory.md`.
 
 Goal: make `rust-server/` a drop-in replacement for the Node server in `apps/server`, proven by a
 black-box parity suite (`tests/parity/`) that passes against both servers. Requirements:
@@ -559,25 +563,35 @@ dependency line stays `yrs = "0.28.2"`. The patch (SplittableString gets a live-
 smaller side) is also kept as `rust-server/vendor/yrs-split-smaller-side.patch` for upstreaming. yrs's own tests must
 pass with the patch (same pass set as pristine). When upstream ships the fix, drop the vendor dir and the patch entry.
 Nothing is published without the owner's go-ahead.
+The benchmark of yrs against Yjs, before and after each of the five patches: `git show fe90ae6:rust-server/docs/yrs-vs-yjs.md`.
 
 ## D-048 to D-057: WebSocket port (wave B)
-The plan is `rust-server/docs/ws-port-plan.md`; each proposed decision in its section 6 is accepted as recommended.
 - D-048: the authoritative document lives in the server's actor thread. A killable worker process
   (`--collab-worker`) holds a lockstep mirror and must apply each frame within the deadline before main does. A kill
-  reloads the mirror lazily from main, with no journal.
+  reloads the mirror lazily from main, with no journal. Why: an apply cannot be cancelled and a Rust thread cannot be
+  killed, so only a process can be stopped half way. Main applies only what the mirror applied, and both are built from
+  the same bytes, so a killed frame was applied nowhere and main can always rebuild the mirror. Each live document has
+  its own OS thread, so a long apply never blocks the async workers or the database's thread pool. yrs is deterministic
+  (fixed hasher, sorted clients), so main's apply costs what the mirror's did. Rejected: the document only in the apply
+  process, with a byte journal in main. Phase C chose that for Node's single event loop; here every read would wait for
+  a worker. The cost is two copies of each active document.
 - D-049: each v2 frame is reduced to what the server lacks before validation, cost and apply.
 - D-050: client-id ownership is enforced in v2 now: keyed by the raw sid, 8 claims per session, the oldest evicted.
+  Rejected: waiting for v3. Once reduced (D-049), a v2 frame holds new structs only under the tab's own client id.
 - D-051: the v2 refusal table: reset to a new lineage at most once per 10 s per document key, otherwise 1013 for the
-  sender.
+  sender. Why it ends: the sender reconnects to a new, one-item document and sends one restore, which is cheap there.
+  Without the reset a v2 tab would send the same refused state for ever.
 - D-052: cost terms are counts, bytes moved (D-046.1) and covered blocks; the apply deadline bounds YATA scans and
   merges. This amends D-046.2: the whole earlier estimator is not ported.
 - D-053: D-047's vendored yrs patch is extended with read-only `yrs::inspect` and `clear_pending`, as a separate
-  patch file `rust-server/vendor/yrs-inspect.patch`. NOTICE.md lists both patches.
+  patch file `rust-server/vendor/yrs-inspect.patch`. NOTICE.md lists both patches. Rejected: a hand-written
+  shadow block store, which is error-prone.
 - D-054: live text is the document's text while it is dirty, otherwise the disk copy. files-all, download and copy
   flush first. Delete drops the document. PUT, POST and pull keep Node's rule that the document wins.
 - D-055: test hooks `YJS_RESTORE_WINDOW_MS` and `YJS_SYNC_BUFFER_BYTES` in both servers (amends D-004). They are test
   seams, not features, so the Node freeze allows them.
-- D-056: the unpinned differences listed in the plan are accepted.
+- D-056: accepted differences that no test pins: non-number elements in a byte array close 1008, awareness frames over
+  64 KiB are dropped, and awareness and `seq` may be formatted differently.
 - D-057: bounding the history diff's CPU is a separate fix leaf after wave B. D-028 stays for middles up to 256 KiB.
 
 ## D-058: Answers to the WebSocket plan's open questions
@@ -716,7 +730,7 @@ point (later tightened by D-082); the strict posture stays one env change away.
 ## D-069: D-068 is approved, with two conditions
 1. Tunable in production: `YJS_APPLY_DEADLINE_MS`, `YJS_MEMORY_BUDGET_MB` (default 1536) and `YJS_V2_CHARGE`
    (`reduced` by default, or `full` for the strict Phase C charging) are real env vars. Defaults are documented in
-   `docs/phase-r-cutover.md`, so the posture can be tightened on the VPS without a rebuild. The strict switch is
+   `docs/operations.md`, so the posture can be tightened on the VPS without a rebuild. The strict switch is
    `YJS_APPLY_DEADLINE_MS=250` plus `YJS_V2_CHARGE=full`.
 2. The 2 s case is measured under a VPS-like 4x slowdown. During a sustained attack in which several identities hit the
    deadline, honest documents on other apply processes keep their keystroke round trip within the stated bound.
@@ -734,28 +748,31 @@ Addendum: the VPS is shared with other services, so the cut-over doc recommends 
 explicitly on the 4-core VPS. The sustained-attack test reports honest latency at budget cores 2 and 4.
 
 ## D-071 to D-080: The WS review fixes
-The independent review (1 Critical, 12 Important, 8 Minor) is answered by the plan `rust-server/docs/ws-review-fixes-plan.md`,
-accepted as recommended:
+The independent review (1 Critical, 12 Important, 8 Minor) was answered by these decisions:
 - D-071 (C1): frame memory is bounded by back-pressure per socket, per document and per process (a FramePermit in
   DocCmd::Frame). Sizes are checked before any parse. Every frame is charged, awareness and ignored frames included,
-  and the memory is counted in the ledger.
+  and the memory is counted in the ledger. Rejected: a bounded mailbox per document, because one writer's frames would
+  block attaching, detaching and flushing.
 - D-072 (I1): an actor's death (a panic) closes all of its document's sockets with 1011. Origin clocks of 2^31 or more
   are refused.
 - D-073 (I2): one canonical path per file, applied in route `prepare` and in every Collab entry point, which also fixes
   the HTTP callers. Canonicalisation keeps `..` segments, so the safety checks still refuse them.
 - D-074 (I3), option C: cost strikes per account. Only an account's first strike in 5 minutes resets the document; a
   second within 5 minutes closes only the sender (1013) and starts its cooldown. User-visible: a tab that sends two
-  costly frames within 5 minutes is disconnected without resetting the others.
+  costly frames within 5 minutes is disconnected without resetting the others. Rejected: charging only (two resets per
+  account per 5 minutes), and closing the sender first (an honest but costly tab would hit the cooldown before its cheap
+  restore). Refusals for size or memory give no strike: honest typists reach them, and the reset is the relief.
 - D-075 (I4): a close is enforced the way Node's `ws` closeTimeout does it: a socket not closed by the peer 30 s after
   our close frame is dropped.
 - D-076 (I6): on shutdown, a final save waits at most 1 s for the project guard (amended below).
 - D-077 (I8): anonymous link sockets are charged to their own identity (replaced by D-086).
 - D-078 (I9, I10): syncs are charged. Awareness relay is limited by a per-account byte bucket (8 MiB burst); oversized
   awareness frames are dropped, not closed, which keeps the parity rows.
+  The burst is that large because tests fill socket buffers with awareness frames. Rejected for that reason: dropping
+  awareness altogether, which the web client did not send then.
 - D-079 (I11): revoking a share link closes its open sockets with 1013.
 - D-080: the new in-flight caps (per socket, document and process) and the awareness bucket are tunable through env
-  vars; their defaults go in the cut-over doc.
-Minors M1-M5 are fixed in the leaves the plan names; M6 and M8 go to the cut-over doc; M7 is split as the plan says.
+  vars; their defaults are in `ws-limits.md`.
 
 ## D-076 amended: shutdown never writes the live file without the guard
 A GitHub pull holds the project guard while it wipes and rewrites the project folder, so an unguarded write can be lost
@@ -794,26 +811,29 @@ The slowest attack the recalibrated limits admit is wideDelete(1.5M) at 109 ms (
    max_integration_steps 1e6; bytes_per_struct 191; a new `bytes_scanned` term (SCAN_WEIGHT 64), later dropped (D-091).
 
 ## D-083 to D-090: WS review round 2
-The re-verification (N0 Critical, N1-N10) is answered by the plan `rust-server/docs/ws-review-fixes-plan-2.md`, accepted
-as recommended and approved as recorded, judgement calls included:
+The re-verification (N0 Critical, N1-N10) was answered by these decisions, approved as recorded:
 - D-083 (N0, N9): every frame has a floor cost: at least 512 permits; at most 1,024 frames in flight per socket; a
-  20 us minimum charge (Rust-only). Spend records are bucketed in 100 ms slots, O(1) per identity. Amends D-071.
+  20 us minimum charge (Rust-only). Spend records are bucketed in 100 ms slots, O(1) per identity. Amends D-071. Rejected: closing a socket after a number of ignored frames.
 - D-084 (N2): once shutdown starts, every save waiting for a project guard has a bounded wait (Live, GC, Reset and
-  Compact endings too). Amends D-076.
+  Compact endings too). Amends D-076. The signal is the shutdown flag, set at SIGTERM; the Shutdown command comes only
+  after the 5 s drain, too late to act on.
 - D-085 (N7, N8): recovery file names are hashed when long, with a sidecar holding the full path. `.tmp` leftovers are
   reported, directories are fsynced, files expire after 30 days (logged), and a project's recovery files are deleted
-  with the project.
+  with the project (not by a GitHub pull).
 - D-086 (N3, N6): budget identities are per link token, with a cap of 4x per minter across its links. Read-only links
   get separate `read:` identities, and their connects are gated. Replaces D-077. Holders of the same link share that
-  link's cooldown.
+  link's cooldown. A minter's 4x cap means one link alone never locks out the others, and minting links multiplies the
+  budget at most 4 times. Rejected: strikes per session, since every new session would get a fresh first strike and
+  resets would become unlimited (I3 again).
 - D-087 (N5): a presence broadcast closes a member only past `sync_buffer_bytes` plus what that member's own connect
   queued, so tabs still downloading are never closed by another tab's join. Replaces D-081. Memory stays bounded,
   unlike Node's no-check.
 - D-088 (N1, N10): no frame is applied after a revoke: revoked links are remembered, the reader's `select!` is biased,
-  and the actor drops queued frames from revoked sockets. Amends D-079.
+  and the actor drops queued frames from revoked sockets. Amends D-079. Rejected: reading the database again for every
+  join or frame.
 - D-089 (N10, E3): the ledger counts frames waiting for permits; only documents can refuse growth. Another tenant's
   in-flight bytes never tip refuses_growth for your document.
-- D-090: the env var names for the in-flight caps and the awareness bucket, as the plan lists them.
+- D-090: the env var names for the in-flight caps and the awareness bucket (`YJS_*_INFLIGHT_BYTES`, `YJS_AWARENESS_*`).
 Also amended: D-074 (strikes keyed per D-086), D-078.1 and D-071. A per-identity socket cap (M8) is a follow-up for the
 cut-over doc. Added ask: the cut-over doc's operator section says exactly how to find and restore a recovery file (a
 one-line command) and how the owner learns that one exists.
@@ -905,7 +925,7 @@ Reviewed before merging R3-A (`e925681`).
 ## D-101 to D-109: Review round 4 (decided 2026-12-18)
 Mapped by a read-only subplanner. All of it is Rust-only: new parity rows are skipped on Node, and every existing
 shared row stays green on both servers. Every number starts as a constant in the leaf that uses it; the last leaf (L0)
-moves them into `Limits` with env vars and documents them in ws-limits.md and docs/phase-r-cutover.md.
+moves them into `Limits` with env vars and documents them in ws-limits.md.
 
 ## D-101: F1, our own WebSocket transport for /ws/yjs, with partial-frame accounting
 - Manual upgrade (approved; the added direct crates `tokio-tungstenite`, `hyper`, `hyper-util`, `bytes` are already in
@@ -1291,7 +1311,7 @@ shows collaboration state) moves forward in four stages, each one squash commit 
 (notices in the client and the recovery-file notice), B (small WebSocket fixes), C (protocol v3: binary frames,
 incremental sends, state-vector sync) and D (the remaining WebSocket items, re-measured on v3). The Node server stays
 frozen; every intentional Node/Rust difference is target-aware in the parity suite and listed in
-`docs/phase-r-parity-inventory.md`.
+the parity inventory.
 
 ## D-201: The web client tells the user what happened to a collaboration
 A module-level notice store in the web client (`collaboration/notices.ts`, re-exported by `yjs-setup.ts`) records what
@@ -1675,7 +1695,7 @@ Applies to: B1, B2.
 Decision: the collaborator routes, socket closes on logout, expiry and removal are Rust-only rows
 (`describe.skipIf(TARGET !== "rust")`) in a new `tests/parity/test/share/access-control.test.ts`; the rows that
 pin Node's revoke (collaborators stay) and anonymous use of capped links become target-aware; each difference
-gets a row in `docs/phase-r-parity-inventory.md` citing D-402 to D-405. Tests set `ACCESS_SWEEP_MS=200`.
+gets a row in the parity inventory citing D-402 to D-405. Tests set `ACCESS_SWEEP_MS=200`.
 Applies to: B3.
 
 ## D-407: A removal sticks; joining never counts twice (review of Stage B)
@@ -1980,7 +2000,7 @@ Decision: Stage E comes before Stage D and is based on `main`. It covers, Rust o
    `quota::check_project_count` under their guard once Stage E has landed.
 6. Defaults, all environment variables, 0 = off: `ACCOUNT_QUOTA_MB` 1024, `MIN_FREE_DISK_MB` 256,
    `HISTORY_PROJECT_MAX_MB` 64, `HISTORY_GUEST_PROJECT_MAX_MB` 5, `ACCOUNT_MAX_PROJECTS` 200. They are listed in
-   `rust-server/docs/ws-limits.md` and `docs/phase-r-cutover.md`, and passed through by `docker-compose.yml` when set.
+   `rust-server/docs/ws-limits.md` and passed through by `docker-compose.yml` when set.
 Why: the security reviews of PRs #24 and #25: history grew about twice the bytes written and was never pruned, and
 zip import created large projects with no byte or count limit for registered users. The owner delegated these
 defaults to the coordinating session.
@@ -2189,7 +2209,7 @@ per-cycle markers, only the newest marker survived each cycle.
 Applies to: RV1.
 
 ## D-229: The Node server is retired
-Cut-over step 7 (`docs/phase-r-cutover.md`), done once production ran Rust and protocol v3 was merged. Removed:
+The last cut-over step (7), done once production ran Rust and protocol v3 was merged. Removed:
 `apps/server` (the Node server's code, tests and package), the root `Dockerfile` and `docker-entrypoint.sh` (the Node
 image), CI's Node steps (server tests, server type-check, the Node image job and the Node half of the parity job, now
 "Parity suite (Rust)"), `PARITY_TARGET=node` (the harness now refuses it: "the Node server was retired (cut-over step
@@ -2199,6 +2219,24 @@ fixtures to `rust-server/tests/fixtures/templates/`. Compose builds `rust-server
 (`/app/apps/server/data`, `WORKDIR /app/apps/server`) and the production volume are unchanged. A rollback is now to a
 previous Rust image tag, no longer to Node. D-401's additive-only schema rule existed for the Node rollback; relaxing it
 is now the owner's call (until then it still applies).
+
+### Node bugs that Rust does not copy
+
+- A malformed percent-encoded path on owner file routes: Node 500, Rust 400 `Invalid path`.
+- `DELETE` of a folder: Node 500 and keeps it; Rust removes it recursively.
+- Unknown `/api/*` and `/ws/*` paths in production: Node serves index.html; Rust answers 404.
+- Malformed JSON bodies: Node 500; Rust 400.
+- Static-file `Range` requests: a range that ends past the file is clamped (Node sends a 206 with a
+  too-large Content-Length and a short body); an unsatisfiable range or a range on an empty file is
+  416 with `Content-Range: bytes */<size>` (Node 500).
+- Concurrency: Rust serialises writes per project (guest caps can't be raced) and runs GitHub
+  syncs to completion if the client disconnects; Node got both for free from its single thread.
+- A shared project (`GET /api/shared/{token}/project`) blanks `ownerId` and the three GitHub fields to null (D-430).
+- `CORS_ORIGIN` is normalised once at start: a trailing slash, upper case or a default port no longer breaks the match (D-431).
+- A file write with non-string content (`PUT` and `POST` file routes) answers 400 `Content must be a string`, not Node's 500 (D-432).
+- Template seeding stats `TEMPLATES_DIR` (symlinks and bind mounts work), lets each entry fail alone and requires months 01-12 (D-433).
+- Guest storage caps on HTTP file writes key on the project's owner being a guest, not on the requester (D-434).
+- Re-linking a project to another repository or branch resets its sync sha, and GitHub push, pull and pull preview share a per-user limiter, 20 a minute and 300 an hour, answering 429 (D-437).
 
 ## D-430: The shared project route blanks the owner's id and GitHub fields (bug 6)
 Decision: GET /api/shared/{token}/project answers the same body as before with ownerId, githubRepoFullName, githubBranch and githubLastSyncSha set to null, exactly as GET /api/templates/{slug}/project does (routes/templates.rs). The key set is unchanged and permission stays the link's. The owner and collaborators still see the real values on GET /api/projects/{id}; the web's shared view uses none of them (the toolbar hides GitHub for shared views). Node returns the owner's id and GitHub link to anyone holding the link (followups bug 6); the parity row in share/share-access.test.ts is target-aware.
@@ -2221,7 +2259,7 @@ Decision: On the project's owner, on every write path. HTTP PUT and POST file wr
 Why: The caps limit what a guest account stores, and the bytes land in the owner's project. A WebSocket save is one snapshot of edits from every connected writer, so it has no single requester to key on; the owner is the only key both paths can share, and the account quota (D-440) uses it too. No normal flow changes: guests can neither join nor mint share links, so the two keys differ only through a collaborator row.
 
 ## D-435: Stage D and E parity: target-aware rows and inventory entries
-Decision: Each Stage D fix keeps Node's behaviour in a target-aware row (if TARGET === "node" keeps Node's expectation exactly; the Rust branch has a comment citing the decision): share/share-access.test.ts (D-430), security/cors.test.ts (D-431), projects/write-checks.test.ts (D-432, D-434), templates/seed.test.ts (D-433). The quota rows are Rust only (describe.skipIf(TARGET !== "rust") with the servers started inside it): projects/quota.test.ts and ws/quota-save.test.ts. docs/phase-r-parity-inventory.md gets one row per difference (Status done; Notes 'Intentional difference' or 'Rust-only improvement' and the test file; the Counts line is not edited); docs/phase-r-cutover.md lists the five differences under 'Known differences on purpose' and the two variables under 'Operator environment'; rust-server/docs/ws-limits.md's variable table and docker-compose.yml get ACCOUNT_QUOTA_MB and MIN_FREE_DISK_MB (compose passes the names through only when set on the host).
+Decision: Each Stage D fix keeps Node's behaviour in a target-aware row (if TARGET === "node" keeps Node's expectation exactly; the Rust branch has a comment citing the decision): share/share-access.test.ts (D-430), security/cors.test.ts (D-431), projects/write-checks.test.ts (D-432, D-434), templates/seed.test.ts (D-433). The quota rows are Rust only (describe.skipIf(TARGET !== "rust") with the servers started inside it): projects/quota.test.ts and ws/quota-save.test.ts. The parity inventory gets one row per difference (Status done; Notes 'Intentional difference' or 'Rust-only improvement' and the test file; the Counts line is not edited); the cut-over doc lists the five differences under 'Known differences on purpose' and the two variables under 'Operator environment'; rust-server/docs/ws-limits.md's variable table and docker-compose.yml get ACCOUNT_QUOTA_MB and MIN_FREE_DISK_MB (compose passes the names through only when set on the host).
 Why: Same convention as D-406, so the parity suite stays green on both targets and every difference is findable.
 
 ## D-436: A newly seeded template's thumbnail renders once (from PR #28's CI)
@@ -2386,7 +2424,7 @@ With `MallocSpaceEfficient=1` or `MallocLargeCache=0` the peak is 160-245 MB. gl
 threshold with munmap, and the trim (D-123, D-221) handles the rest.
 
 ## D-128 (amendment, D14): Stage D's re-measurement; the latency limit stays
-Stage D's release run (`rust-server/docs/ws-port.md` §11, `rust-server/docs/ws-stage-d-run.txt`) re-measured item 1
+Stage D's release run (`rust-server/docs/ws-port.md`, "Measured") re-measured item 1
 with v3 typists, the fair mailbox and apply slots and the small-frame lane (D-217 to D-219), under a harsher emulation
 (2.76x one thread, 5.39x four threads). The cores 2 bound row is met: p99 144.0 ms. The cores 4 bound row is not:
 p99 442.3 ms. The same-document flood bound row is not: p99 636.3 ms (1,721.8 ms with the fair mailbox and the small
