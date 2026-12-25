@@ -618,7 +618,10 @@ impl Parser<'_> {
                 let key = self.x.name_arg();
                 let short = if n == "newacronym" { Some(self.x.arg()) } else { self.x.opt() };
                 let long = self.x.arg();
-                let short = short.unwrap_or_else(|| key.chars().map(Token::other).collect());
+                let mut short = short.unwrap_or_else(|| key.chars().map(Token::other).collect());
+                if n == "newacronym" && self.x.packages.contains("smallcaps") {
+                    short.splice(..0, [Token::cs("scshape")]);
+                }
                 if n == "acro" {
                     // The list of acronyms itself.
                     f.par();
@@ -629,6 +632,12 @@ impl Parser<'_> {
                     f.par();
                 }
                 self.acronyms.insert(key, (short, long, false));
+            }
+            "setacronymstyle" => {
+                self.x.opt();
+                if self.x.name_arg().contains("-sc") {
+                    self.x.packages.insert("smallcaps".into());
+                }
             }
             "DeclareAcronym" => {
                 let key = self.x.name_arg();
