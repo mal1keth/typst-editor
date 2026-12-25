@@ -20,7 +20,7 @@ use crate::guests::{guest_at_project_limit, guest_limit_error, guest_write_limit
 use crate::history::{record_edit, DiffType, EditSource, FileChange, RecordEdit};
 use crate::http::json::{field, js_trim, opt_str, truthy, JsonBody};
 use crate::line_endings::{apply_eol, detect_eol, normalize_eol};
-use crate::new_project::{insert_project, remove_new_project, NewProject};
+use crate::new_project::{create_with_files, NewProject};
 use crate::quota;
 use crate::routes::file_ops::{exists_conflict, parent_blocked};
 use crate::routes::project_read::{all_files_body, file_not_found, file_response, project_with_files};
@@ -254,27 +254,15 @@ async fn create_project(
     let starter = starter_document(&name);
     quota::ensure(quota::check_owner_write(&state.db, &state.storage, &s.user_id, starter.len() as u64, 0).await?)?;
     let new = NewProject {
-        id: id.clone(),
+        id,
         name,
         owner_id: s.user_id,
         main_file: main_file.clone(),
         copied_from_template: None,
         files: vec![(main_file.clone(), false, Some(0))],
     };
-    // Taken before the project is in the list, so deleting it waits for its files.
-    let _guard = state.project_locks.lock(&id).await;
-    let project = insert_project(&state, s.is_guest, new).await?;
-    let written = state
-        .storage
-        .with_path(&id, &main_file, move |st, id, path| {
-            st.ensure_project_dir(id)?;
-            st.write_file(id, path, starter.as_bytes())
-        })
-        .await;
-    if let Err(e) = written {
-        remove_new_project(&state, id).await;
-        return Err(e);
-    }
+    let project =
+        create_with_files(&state, s.is_guest, new, move |st, id| st.write_file(id, &main_file, starter.as_bytes())).await?;
     Ok((StatusCode::CREATED, Json(project_value(&project)?)))
 }
 

@@ -9,6 +9,7 @@ use crate::guests::{at_project_limit, guest_limit_error};
 use crate::history::forget_project_history_bytes;
 use crate::quota::Refusal;
 use crate::state::AppState;
+use crate::storage::{blocking, Storage};
 
 /// A `project_files` row: path, whether it is a folder, size in bytes.
 pub type FileRow = (String, bool, Option<i64>);
@@ -41,6 +42,34 @@ pub async fn insert_project(state: &AppState, guest: bool, new: NewProject) -> R
             project.ok_or_else(|| AppError::internal("the new project vanished"))
         })
         .await
+}
+
+/// Inserts the project and writes its files with `write`; a project whose files fail is taken back. The lock
+/// is taken before the project is in the list, so deleting it waits for the files. All of it runs on its own
+/// task: a client that goes away leaves no half-made project.
+pub async fn create_with_files(
+    state: &AppState,
+    guest: bool,
+    new: NewProject,
+    write: impl FnOnce(&Storage, &str) -> Result<(), AppError> + Send + 'static,
+) -> Result<ProjectRow, AppError> {
+    let state = state.clone();
+    let created = tokio::spawn(async move {
+        let id = new.id.clone();
+        let _guard = state.project_locks.lock(&id).await;
+        let project = insert_project(&state, guest, new).await?;
+        let (storage, i) = (state.storage.clone(), id.clone());
+        let written = blocking(move || {
+            storage.ensure_project_dir(&i)?;
+            write(&storage, &i)
+        });
+        if let Err(e) = written.await {
+            remove_new_project(&state, id).await;
+            return Err(e);
+        }
+        Ok(project)
+    });
+    created.await.map_err(AppError::internal)?
 }
 
 pub fn insert_file_rows(conn: &Connection, project_id: &str, rows: &[FileRow]) -> rusqlite::Result<()> {
