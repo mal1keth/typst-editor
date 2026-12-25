@@ -22,6 +22,7 @@ pub struct Migration {
 pub const MIGRATIONS: &[Migration] = &[
     Migration { version: 1, name: "baseline", up: baseline },
     Migration { version: 2, name: "collaborator_removals", up: collaborator_removals },
+    Migration { version: 3, name: "deleted_templates", up: deleted_templates },
 ];
 
 const VERSION_DDL: &str = "CREATE TABLE IF NOT EXISTS schema_version (version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at TEXT NOT NULL DEFAULT (datetime('now')))";
@@ -231,6 +232,11 @@ fn collaborator_removals(conn: &Connection) -> rusqlite::Result<()> {
     )
 }
 
+/// Migration 3 (D-500): slugs of deleted templates, which seeding must not create again.
+fn deleted_templates(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch("CREATE TABLE IF NOT EXISTS deleted_templates (slug TEXT PRIMARY KEY)")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -312,7 +318,7 @@ mod tests {
         assert_eq!(
             tables,
             [
-                "collaborator_removals", "collaborators", "edit_history", "edit_history_files", "project_files", "projects", "schema_version",
+                "collaborator_removals", "collaborators", "deleted_templates", "edit_history", "edit_history_files", "project_files", "projects", "schema_version",
                 "share_links", "users"
             ]
         );
@@ -384,7 +390,7 @@ mod tests {
         baseline(&conn).unwrap();
         let before = objects(&conn);
         migrate(&conn).unwrap();
-        let after: Vec<_> = objects(&conn).into_iter().filter(|o| o.1 != "schema_version" && o.1 != "collaborator_removals").collect();
+        let after: Vec<_> = objects(&conn).into_iter().filter(|o| !["schema_version", "collaborator_removals", "deleted_templates"].contains(&o.1.as_str())).collect();
         assert_eq!(after, before);
         assert_eq!(current_version(&conn).unwrap(), latest());
     }
@@ -392,7 +398,7 @@ mod tests {
     #[test]
     fn collaborator_removals_exists_on_a_fresh_database_at_version_two() {
         let conn = Connection::open_in_memory().unwrap();
-        migrate(&conn).unwrap();
+        run(&conn, &MIGRATIONS[..2]).unwrap();
         assert_eq!(columns(&conn, "collaborator_removals"), ["project_id", "user_id", "removed_at"]);
         assert_eq!(current_version(&conn).unwrap(), 2);
     }
@@ -403,9 +409,19 @@ mod tests {
         run(&conn, &MIGRATIONS[..1]).unwrap();
         assert_eq!(current_version(&conn).unwrap(), 1);
         assert!(columns(&conn, "collaborator_removals").is_empty());
-        migrate(&conn).unwrap();
+        run(&conn, &MIGRATIONS[..2]).unwrap();
         assert_eq!(current_version(&conn).unwrap(), 2);
         assert!(!columns(&conn, "collaborator_removals").is_empty());
+    }
+
+    #[test]
+    fn migrating_from_version_two_adds_deleted_templates() {
+        let conn = Connection::open_in_memory().unwrap();
+        run(&conn, &MIGRATIONS[..2]).unwrap();
+        assert!(columns(&conn, "deleted_templates").is_empty());
+        run(&conn, &MIGRATIONS[..3]).unwrap();
+        assert_eq!(current_version(&conn).unwrap(), 3);
+        assert_eq!(columns(&conn, "deleted_templates"), ["slug"]);
     }
 
     #[test]
