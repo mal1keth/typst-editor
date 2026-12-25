@@ -113,7 +113,7 @@ pub fn admit(
 }
 
 /// [admit], also returning how long the whole-frame scan took (D-068.3: `reduced` charging of v2
-/// frames leaves it out), and reporting the scan's own vector growth (bytes) to `meter` (D-215).
+/// frames leaves it out), and reporting the memory of the scan and the estimate (bytes) to `meter` (D-215).
 #[allow(clippy::too_many_arguments)]
 pub fn admit_metered(
     txn: &yrs::Transaction<'_>,
@@ -132,7 +132,7 @@ pub fn admit_metered(
     let cap = |n: u64| usize::try_from(n.saturating_mul(2).max(SCAN_CAP_FLOOR)).unwrap_or(usize::MAX);
     let scanned = scan_update_v1_metered(frame, cap(l.hard_structs), cap(l.max_new_ranges), meter);
     let scan = started.elapsed();
-    (admit_scanned(txn, scanned, frame, sv, known, owners, sid, l), scan)
+    (admit_scanned(txn, scanned, frame, sv, known, owners, sid, l, meter), scan)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -145,6 +145,7 @@ fn admit_scanned(
     owners: &Owners,
     sid: &str,
     l: &Limits,
+    meter: &mut dyn FnMut(u64),
 ) -> Verdict {
     // The whole-frame scan's refusals first.
     let scanned = match scanned {
@@ -178,6 +179,7 @@ fn admit_scanned(
             None => claims.push(c),
         }
     }
+    meter(cost::working_bytes(&reduced));
     let report = cost::estimate_within(txn, &scanned, &reduced, l);
     if cost::over(&report, l) {
         return Verdict::TooCostly;

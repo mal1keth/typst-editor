@@ -154,7 +154,7 @@ pub struct MemoryLedger {
     overhead: Arc<AtomicU64>,
     /// D-209: text bytes queued in all documents' history queues; counted like `overhead`.
     history: Arc<AtomicUsize>,
-    /// D-215: bytes of the scan walk's own vectors while a frame is scanned, reduced and estimated.
+    /// D-215: what the scan and the cost estimate of the frames being admitted hold.
     scan: Arc<AtomicU64>,
 }
 
@@ -287,12 +287,12 @@ impl MemoryLedger {
         LedgerBytes::new(&self.overhead, bytes)
     }
 
-    /// D-215: a guard counting the scan's vector bytes (`add`) until it is dropped.
+    /// D-215: a guard counting what one frame's scan and estimate hold (`add`) until it is dropped.
     pub fn scan_charge(&self) -> LedgerBytes {
         LedgerBytes::new(&self.scan, 0)
     }
 
-    /// D-215: bytes the scans in progress hold now.
+    /// D-215: bytes counted for the frames being admitted now.
     pub fn scan_bytes(&self) -> u64 {
         self.scan.load(Ordering::SeqCst)
     }

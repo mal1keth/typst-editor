@@ -2825,6 +2825,7 @@ dependencies = [
  "hyper-util",
  "indexmap",
  "jsonwebtoken",
+ "latex-import",
  "libc",
  "nanoid",
  "percent-encoding",

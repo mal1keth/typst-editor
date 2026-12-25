@@ -350,7 +350,7 @@ impl Actor {
     ) {
         let text_before = if restore { self.current_text() } else { String::new() };
         // Scan, reduce, ownership and cost against main.
-        // D-215: the walk's own vectors count in the ledger until admit returns.
+        // D-215: what the scan and the estimate hold counts in the ledger until admit returns.
         let mut charge = self.env.ledger.scan_charge();
         let (verdict, scan) = {
             let txn = self.doc.transact();
