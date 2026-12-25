@@ -17,6 +17,8 @@ import type { ViewUpdate } from "@codemirror/view";
 import { history, historyKeymap, isolateHistory } from "@codemirror/commands";
 import { yCollab, yUndoManagerKeymap, ySyncAnnotation, ySyncFacet } from "y-codemirror.next";
 import { isHighSurrogate, isLowSurrogate } from "@/lib/surrogates";
+import type { Cursors, Position } from "./cursors";
+import { placeCursor, remoteCursors } from "./remote-cursors";
 import { applyChanges } from "./text";
 
 /** The shared text a bound editor mirrors. */
@@ -27,6 +29,8 @@ export interface TextSource {
   synced(): boolean;
   /** Calls `listener` synchronously after each handled sync; returns an unsubscribe. */
   onSync(listener: () => void): () => void;
+  /** The cursors in the file (D-503); without it none are drawn or sent. */
+  cursors?: Cursors;
 }
 
 /** D-016: callbacks of a binding. */
@@ -116,7 +120,12 @@ function wrapUndoManager(um: Y.UndoManager): void {
   }
 }
 
-function boundExtension(ytext: Y.Text, um: Y.UndoManager, onLocalChange: () => void): Extension {
+function boundExtension(
+  ytext: Y.Text,
+  um: Y.UndoManager,
+  onLocalChange: () => void,
+  cursors: Cursors | undefined,
+): Extension {
   // D-001: this order.
   return [
     isolatePlugin(um, "before"),
@@ -126,7 +135,9 @@ function boundExtension(ytext: Y.Text, um: Y.UndoManager, onLocalChange: () => v
     // D-025: ySync may have crashed and stopped writing; check after local edits too.
     EditorView.updateListener.of((update) => {
       if (update.docChanged && isLocalUpdate(update)) onLocalChange();
+      if (update.docChanged || update.selectionSet) cursors?.moved();
     }),
+    remoteCursors,
   ];
 }
 
@@ -317,6 +328,7 @@ export function bindEditor(view: EditorView, source: TextSource, options: BindOp
     failed = true;
     console.error("editor-binding: the binding failed; the editor is now read-only", error);
     unobserve();
+    source.cursors?.attach(null);
     // D-023: nothing in a failed editor may write to the Y.Text.
     attempt(() => view.dispatch({ effects: collabCompartment.reconfigure([]) }));
     attempt(() => um?.destroy());
@@ -430,6 +442,42 @@ export function bindEditor(view: EditorView, source: TextSource, options: BindOp
     };
   }
 
+  /** D-503: connects the drawn cursors to the ones in the file, until the next bind or detach. */
+  function attachCursors(ytext: Y.Text): void {
+    const cursors = source.cursors;
+    // Both lookups walk the text's items from one end, so a cursor that selects nothing takes one, not two.
+    const positionAt = (index: number): Position => {
+      const { item } = Y.createRelativePositionFromTypeIndex(ytext, index);
+      return item && [item.client, item.clock];
+    };
+    /** Null for a position that is not in this text, whatever its sender meant by it. */
+    const offsetOf = (at: Position): number | null => {
+      const length = view.state.doc.length;
+      if (at === null) return length;
+      const item = { client: at[0], clock: at[1] };
+      const found = Y.createAbsolutePositionFromRelativePosition(Y.createRelativePositionFromJSON({ item }), ytext.doc!);
+      return found?.type === ytext ? Math.min(found.index, length) : null;
+    };
+    cursors?.attach({
+      selection() {
+        const { anchor, head } = view.state.selection.main;
+        const at = positionAt(head);
+        return { anchor: anchor === head ? at : positionAt(anchor), head: at };
+      },
+      show(ids) {
+        const effects = ids.flatMap((id) => {
+          const peer = cursors.peers.get(id);
+          if (!peer) return placeCursor.of({ id, at: null });
+          const head = offsetOf(peer.head);
+          const anchor = String(peer.anchor) === String(peer.head) ? head : offsetOf(peer.anchor);
+          if (anchor === null || head === null) return [];
+          return placeCursor.of({ id, at: { name: peer.name, colour: peer.colour, anchor, head } });
+        });
+        if (effects.length > 0) view.dispatch({ effects });
+      },
+    });
+  }
+
   function bind(ytext: Y.Text): void {
     if (destroyed || failed || ytext === boundText) return;
 
@@ -476,7 +524,7 @@ export function bindEditor(view: EditorView, source: TextSource, options: BindOp
         localSinceVerified = true;
         scheduleCheck?.();
       };
-      view.dispatch({ effects: collabCompartment.reconfigure(boundExtension(ytext, um, onLocalChange)) });
+      view.dispatch({ effects: collabCompartment.reconfigure(boundExtension(ytext, um, onLocalChange, source.cursors)) });
     } catch (error) {
       fail(error);
       return;
@@ -484,6 +532,7 @@ export function bindEditor(view: EditorView, source: TextSource, options: BindOp
     boundText = ytext;
     localSinceVerified = false;
     observeDivergence(ytext);
+    attempt(() => attachCursors(ytext));
 
     // D-025: offer the pre-sync typing if the server's text replaced it.
     if (unmerged) reportPresync(mirror(ytext.toString()));
@@ -552,6 +601,7 @@ export function bindEditor(view: EditorView, source: TextSource, options: BindOp
       destroyed = true;
       unsubscribe();
       unobserve();
+      source.cursors?.attach(null);
       if (boundText !== null) attempt(() => view.dispatch({ effects: collabCompartment.reconfigure(unboundExtension()) }));
       um?.destroy();
       um = null;

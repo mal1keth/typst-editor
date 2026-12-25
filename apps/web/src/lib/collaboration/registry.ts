@@ -1,4 +1,5 @@
 import type * as Y from "yjs";
+import type { Cursors } from "./cursors";
 import { hasUnsavedNoticeText, removeNotices, subscribeCollabNotices } from "./notices";
 
 export interface PresenceUser {
@@ -34,6 +35,7 @@ export interface Controls {
   synced(): boolean;
   /** See textSource. */
   onSync(listener: () => void): () => void;
+  cursors: Cursors;
   saves(): boolean;
   /** D-302: see collaborationOwnsFile. */
   owns(): boolean;
@@ -121,17 +123,20 @@ export function collaborationOwnsFile(state: CollabState | null): boolean {
 /**
  * What the editor binding (editor-binding.ts) reads: the collaboration's
  * current Y.Text (a rebuild replaces it), whether it has synced, and a
- * callback after each handled sync. Returns an unsubscribe function.
+ * callback after each handled sync (which returns an unsubscribe function), and
+ * the cursors in the file.
  */
 export function textSource(state: CollabState): {
   text(): Y.Text;
   synced(): boolean;
   onSync(listener: () => void): () => void;
+  cursors: Cursors | undefined;
 } {
   return {
     text: () => state.ytext,
     synced: () => controls.get(state)?.synced() ?? false,
     onSync: (listener) => controls.get(state)?.onSync(listener) ?? (() => {}),
+    cursors: controls.get(state)?.cursors,
   };
 }
 
