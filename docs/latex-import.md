@@ -28,6 +28,7 @@ On the server, in Rust, as its own crate (`rust-server/latex`) with no dependenc
 - **Checks already there.** Zip checks, the storage quota, the write budget and guest limits live on the server. A browser converter would need its result uploaded through them anyway.
 - **Bundle size.** Nothing is added to the web app.
 - **Cost.** A conversion is CPU work on a small machine. It shares the import slot, so one runs at a time, and it has a deadline.
+- **A process of its own.** The server runs its own binary again for each conversion, as the collaboration workers do, with a memory limit and a deadline. A mistake in the converter then costs one import and not the server.
 
 The crate has no dependencies, so it could be compiled to WebAssembly later.
 
@@ -70,7 +71,7 @@ Typst stops at the first error, so the converter only writes what it can vouch f
 | Nesting of groups, environments, conditionals and files | fixed depth |
 | Macro expansions, tokens read, output size | fixed counts |
 | Time | one deadline, checked in every step |
-| Stack | the conversion runs on its own thread with a 32 MB stack; `tests/limits.rs` nests every recursive construct 5,000 deep |
+| Stack | nested constructs are counted and stop at a fixed depth; the conversion runs on a thread with a 32 MB stack, in its own process |
 
 Paths in `\input` and `\includegraphics` are looked up in the list of uploaded files. The converter never opens a path.
 
