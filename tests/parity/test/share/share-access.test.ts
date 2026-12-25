@@ -250,13 +250,13 @@ describe("GET /api/shared/:token/*", () => {
   it("files-all equals the owner view", async () => {
     const shared = await request(server, "GET", `/api/shared/${tRead}/files-all`);
     expect(shared.status).toBe(200);
-    const sharedBody = shared.json<{ files: FileEntry[] }>();
-    expect(Object.keys(sharedBody)).toEqual(["files"]);
+    const { files, ...rest } = shared.json<{ files: FileEntry[] }>();
+    expect(rest).toEqual({ tooLarge: [], maxBinaryBytes: 5 * 1024 * 1024 });
     const owner = await request(server, "GET", `/api/projects/${P}/files-all`, {
       cookie: await authCookie(O),
     });
     expect(owner.status).toBe(200);
-    expect([...sharedBody.files].sort(byPath)).toEqual(
+    expect([...files].sort(byPath)).toEqual(
       [...owner.json<{ files: FileEntry[] }>().files].sort(byPath),
     );
   });

@@ -4,7 +4,7 @@ import { BINARY_EXTS, isBinaryPath, isImagePath, isTypstImagePath, pastedImageNa
 describe("fileKinds", () => {
   it("recognises every binary extension", () => {
     for (const ext of BINARY_EXTS) expect(isBinaryPath(`dir/file${ext}`)).toBe(true);
-    expect(BINARY_EXTS).toHaveLength(11);
+    expect(BINARY_EXTS).toHaveLength(13);
   });
   it("is case-insensitive", () => {
     expect(isBinaryPath("a/B.PNG")).toBe(true);

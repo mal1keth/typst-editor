@@ -19,6 +19,10 @@ let compiler: TypstCompiler | null = null;
 let mounted = false;
 /** The files-all URL whose files are in the compiler. */
 let loadedUrl = "";
+/** What the compiler says, with a hint about a project root, when it was not given a file; it doesn't name the file. */
+const NO_FILE = "failed to load file (access denied)";
+/** What to say instead when the server left files out as too large ("" if it didn't). */
+let leftOut = "";
 
 const filesPrefetch = new FilesPrefetch();
 const packages = new PackagePrefetcher();
@@ -329,6 +333,9 @@ async function doMount(
       }
     }
     loadedUrl = url;
+    leftOut = data.tooLarge.length
+      ? `failed to load file. Too large for the preview and the PDF (over ${data.maxBinaryBytes / 2 ** 20} MB): ${data.tooLarge.join(", ")}`
+      : "";
   }
   vfsAdd?.end();
   mount?.end(mountStats(data?.files ?? []));
@@ -430,7 +437,9 @@ async function handleMessage(e: MessageEvent) {
           type: "compiled",
           success: !!result,
           result,
-          diagnostics: result ? [] : (diagnostics ?? []),
+          diagnostics: result
+            ? []
+            : (diagnostics ?? []).map((d) => (leftOut && d.message.startsWith(NO_FILE) ? { ...d, message: leftOut } : d)),
           ...preview,
           offline,
           ...(perf && { perf: perf.report() }),

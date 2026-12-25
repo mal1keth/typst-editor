@@ -109,6 +109,6 @@ Left out on purpose, to keep the converter small. The first group stays in the o
 - Theorems with their own numbering scheme (`\thetheorem` set to letters) are numbered 1, 2, 3.
 - Formulas aligned over several columns can be wider than the page.
 - A second document in the upload, such as a supplement, is named in the report and not converted.
-- A picture over 5 MB is not given to the browser's compiler, which then says "access denied".
+- A picture over 5 MB is not given to the browser's compiler. The compile stops, and the message names the picture and the limit.
 - A picture file with the right header and damaged content stops the compile. Finding that out would need a decoder for each format.
 - The journal's look isn't copied: one template is used for all classes, with one or two columns as in the original.
