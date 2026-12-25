@@ -1040,7 +1040,7 @@ mod tests {
         assert!(request.await.unwrap_err().is_cancelled());
         assert_eq!(IMPORT_SLOTS.available_permits(), 0);
         drop(go_on);
-        tokio::time::timeout(SLOT_WAIT, IMPORT_SLOTS.acquire()).await.unwrap().unwrap();
+        drop(tokio::time::timeout(SLOT_WAIT, IMPORT_SLOTS.acquire()).await.unwrap().unwrap());
     }
 
     /// The project is deleted from the list while the import still writes its files; the second time the client
