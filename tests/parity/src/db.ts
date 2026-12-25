@@ -2,7 +2,7 @@ import BetterSqlite3 from "better-sqlite3";
 import { nanoid } from "nanoid";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import type { TestServer } from "./server.js";
+import { beforeStop, type TestServer } from "./server.js";
 
 export type Db = import("better-sqlite3").Database;
 
@@ -10,6 +10,7 @@ export function openDb(server: TestServer): Db {
   const db = new BetterSqlite3(join(server.dataDir, "db.sqlite"));
   db.pragma("busy_timeout = 5000");
   db.pragma("foreign_keys = ON");
+  beforeStop(() => db.close());
   return db;
 }
 

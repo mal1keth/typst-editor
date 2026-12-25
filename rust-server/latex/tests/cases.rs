@@ -45,6 +45,8 @@ fn macros() {
         ("\\newenvironment{e}[1]{\\textbf{#1} }{ end}\\begin{e}{T}x\\end{e}", "*T* x end"),
         ("\\newif\\ifdraft\\drafttrue\\ifdraft yes\\else no\\fi", "yes"),
         ("\\ifnum 3<5 yes\\else no\\fi \\iffalse a\\else b\\fi", "yesb"),
+        ("\\newcommand{\\R}{\\mathbb{R}}\\R{} is $\\R^n$", "$RR$ is $RR^n$"),
+        ("\\DeclarePairedDelimiter{\\n}{\\lVert}{\\rVert}$\\n{x} \\n*{x}$", "$norm(x) norm(x)$"),
     ]);
 }
 
@@ -102,6 +104,55 @@ fn text_stays_text() {
 fn subfiles() {
     let sub = "\\documentclass[main]{subfiles}\\begin{document}two\\end{document}";
     assert_eq!(text(&run("one \\subfile{s} three", &[("s.tex", sub)])), "one two three");
+}
+
+#[test]
+fn formulas() {
+    check(&[
+        ("$x_1^2 + \\frac{a}{b}$", "$x_1^2 + a/b$"),
+        ("$\\sum_{i=1}^n x_i \\le \\alpha$", "$sum_(i = 1)^n x_i <= alpha$"),
+        ("$f(x) = \\begin{cases} 1 & x>0 \\\\ 0 & \\text{else} \\end{cases}$", "$f(x) = cases(1 &x > 0, 0 &\"else\")$"),
+        ("$\\begin{pmatrix} a & b \\\\ c & d \\end{pmatrix}$", "$mat(a, b; c, d)$"),
+        ("\\[ a = b \\]", "$ a = b $"),
+        ("\\begin{align} a &= b \\\\ c &= d \\end{align}", "$\n  a &= b \\\n  c &= d\n$ <eq-1>"),
+        ("\\begin{equation}\\label{e} a \\end{equation} See (\\ref{e}).", "$ a $ <e>\nSee @e."),
+        ("$\\operatorname{rank} A$", "$op(\"rank\") A$"),
+        (r#"$\big" \left\langle a \right\rangle \left] b \right[$"#, r#"$\" ⟨a⟩ lr(\]b \[)$"#),
+        (r#"$x \newline$ and $\hat{a \\}$"#, r#"$x$ and $hat(a)$"#),
+        (
+            r#"\begin{align} f &= g, \\ [A,B] &= C \\[2pt] d &= e \end{align}"#,
+            r#"$
+  f &= g, \
+  [A, B] &= C \
+  d &= e
+$ <eq-1>"#,
+        ),
+        (r#"$X \not\!\perp Y$, $\not\in$"#, r#"$X cancel(perp) Y$, $in.not$"#),
+        (
+            r#"\begin{align} a \\ \intertext{one}\intertext{two} b \end{align}"#,
+            r#"$ a $ <eq-1>
+one two
+$ b $ <eq-2>"#,
+        ),
+        (r#"$\boxed{x}; y$"#, r#"$#box(stroke: 0.5pt, inset: 4pt, $display(x)$)\; y$"#),
+        (
+            r#"$\boxed{\begin{aligned} x = 1, y = 2 \end{aligned}}$"#,
+            r#"$#box(stroke: 0.5pt, inset: 4pt, $display(x = 1\, y = 2)$)$"#,
+        ),
+        (r#"$n\text{th}$ $x \text{ if } y$ $1{,}000$ $x_{\text{for }i}$"#, r#"$n"th"$ $x "if" y$ $1","000$ $x_("for" i)$"#),
+        (
+            r#"${-}1$ $\underbrace{a+b}_{i,j}$ $\cancelto{0}{x}$ ${\bf a \over b}$ $\genfrac{}{}{}{0}{a}{b}$"#,
+            r#"$class("normal", -) 1$ $underbrace(a + b, i\, j)$ $cancel(x)^0$ $frac(bold(upright(a)), bold(upright(b)))$ $lr(a/b)$"#,
+        ),
+        (
+            r#"$\begin{Vmatrix} a\enspace \\ b \end{Vmatrix}$ $\begin{array}{cc}\multicolumn{2}{c}{A}\\ a & b\end{array}$"#,
+            r#"$mat(delim: "‖", a #h(0.5em) ; b)$ $mat(delim: #none, A, ""; a, b)$"#,
+        ),
+        (
+            r#"$\frac{\text{$x: y$}}{2}$ $√$ $\frac{⟦a}{b}$ $\operatorname{\$}$"#,
+            r#"$frac(x : y, 2)$ $\√$ $frac(\⟦ a, b)$ $op(\$)$"#,
+        ),
+    ]);
 }
 
 #[test]
@@ -211,10 +262,10 @@ x
 ]"#,
         ),
         (
-            r#"\begin{algorithm}\begin{algorithmic}[1]\State a \label{l} \If{x} \State b \EndIf\end{algorithmic}\end{algorithm} line \ref{l}"#,
+            r#"\begin{algorithm}\begin{algorithmic}[1]\State a \label{l} \If{$x$} \State b \EndIf\end{algorithmic}\end{algorithm} line \ref{l}"#,
             r#"#align(center, steps[
   + a #metadata(none) <l>
-  + *if* x *then*
+  + *if* $x$ *then*
     + b
   + *end if*
 ])
@@ -324,15 +375,16 @@ fn two_captions_in_a_figure() {
 #[test]
 fn leftovers() {
     let c = run(
-        "a \\strange{b}\n\\begin{tikzpicture}\n\\draw (0,0);\n\\end{tikzpicture}\n\\includegraphics{no.png} \\ref{gone} \\input{lost}",
+        "a \\strange{b} $x \\odd y$\n\\begin{tikzpicture}\n\\draw (0,0);\n\\end{tikzpicture}\n\\includegraphics{no.png} \\ref{gone} \\input{lost}",
         &[("extra.tex", "\\documentclass{article}\\begin{document}more\\end{document}")],
     );
-    assert_eq!(text(&c), "a #unconverted(\"\\\\strange\")b\n\n#unconverted(```tex\n\\begin{tikzpicture}\n\\draw (0,0);\n\\end{tikzpicture}\n```)\n\n#unconverted(\"Image: no.png\") #unconverted(\"gone?\") #unconverted(\"\\\\input{lost}\")");
+    assert_eq!(text(&c), "a #unconverted(\"\\\\strange\")b $x #unconverted(\"\\\\odd\") y$\n\n#unconverted(```tex\n\\begin{tikzpicture}\n\\draw (0,0);\n\\end{tikzpicture}\n```)\n\n#unconverted(\"Image: no.png\") #unconverted(\"gone?\") #unconverted(\"\\\\input{lost}\")");
     let notes: Vec<String> = c.notes.iter().map(|n| format!("{} {:?} {}", n.kind, n.line, n.text)).collect();
     assert_eq!(
         notes,
         [
             "unconverted Some(3) The command `\\strange`",
+            "unconverted Some(3) The command `\\odd`",
             "unconverted Some(4) The environment `tikzpicture`",
             "image Some(7) The image `no.png` can't be shown: no picture of this name is in the upload",
             "input Some(7) `lost` is not among the uploaded files",

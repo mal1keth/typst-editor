@@ -1,9 +1,9 @@
 // Self-test of the WebSocket helpers (src/ws.ts, src/web-client.ts).
-import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
+import { afterEach, beforeAll, describe, expect, it } from "vitest";
 import * as Y from "yjs";
 import { authCookie } from "../../src/auth.js";
 import { createProject, createUser, openDb, type Db } from "../../src/db.js";
-import { startServer, stopAll, type TestServer } from "../../src/server.js";
+import { startServer, type TestServer } from "../../src/server.js";
 import { closeClients, loadWebClient, openClient, restart, shim, type, type Client } from "../../src/web-client.js";
 import { connect, docText, serverText, settle, syncDoc, textHash, until, updateFrame } from "../../src/ws.js";
 
@@ -24,11 +24,6 @@ beforeAll(async () => {
 afterEach(() => {
   closeClients();
   shim.reset();
-});
-
-afterAll(async () => {
-  db?.close();
-  await stopAll();
 });
 
 describe("ws.ts", () => {

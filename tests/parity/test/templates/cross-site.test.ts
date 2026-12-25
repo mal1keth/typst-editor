@@ -1,11 +1,11 @@
-import { randomUUID } from "node:crypto";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { beforeAll, describe, expect, it } from "vitest";
 import { authCookie } from "../../src/auth.js";
-import { createGuest, createProject, createUser, openDb, type Db } from "../../src/db.js";
-import { cookies, request, type Res } from "../../src/http.js";
-import { startServer, stopAll, type TestServer } from "../../src/server.js";
+import { createGuest, createUser, openDb, type Db } from "../../src/db.js";
+import { cookies, request, type Res, sessionCookie } from "../../src/http.js";
+import { startServer, type TestServer } from "../../src/server.js";
+import { newIp } from "../../src/util.js";
+import { makeTemplate, copy } from "../../src/templates.js";
 
-const MAIN = '#import "lib.typ": *\n= Invoice';
 const REFUSED = { error: "Cross-site request refused" };
 const TOO_MANY = { error: "Too many new documents from your network. Try again later or sign in." };
 const GUEST_CREATE_IP_LIMIT = 10;
@@ -14,60 +14,12 @@ const THIRTY_DAYS_S = 2592000;
 let server: TestServer;
 let db: Db;
 let owner: string;
-let n = 0;
-let ipN = 0;
-
-function newIp(): string {
-  ipN++;
-  return "10.4." + Math.floor(ipN / 250) + "." + ((ipN % 250) + 1);
-}
-
-function makeTemplate(
-  files: Record<string, string> = { "main.typ": MAIN, "lib.typ": "#let x = 1" },
-  isTemplate = true,
-): { id: string; slug: string; name: string } {
-  n++;
-  const slug = "tpl-" + n;
-  const name = "Template " + n;
-  const id = createProject(server, db, owner, files, {
-    name,
-    isTemplate,
-    templateSlug: slug,
-    templateCategory: "legal",
-    templateDescription: "Description " + n,
-    templateOrder: n,
-    templateUpdated: "2026-12",
-  });
-  const ins = db.prepare(
-    "INSERT INTO project_files (id, project_id, path, is_directory, size_bytes) VALUES (?, ?, ?, 0, ?)",
-  );
-  for (const [path, content] of Object.entries(files)) {
-    ins.run(randomUUID(), id, path, Buffer.byteLength(content));
-  }
-  return { id, slug, name };
-}
-
-function copy(slug: string, opts: { cookie?: string; ip?: string } = {}): Promise<Res> {
-  return request(server, "POST", "/api/templates/" + slug + "/copy", {
-    cookie: opts.cookie,
-    headers: { "x-real-ip": opts.ip ?? newIp() },
-  });
-}
 
 function startGuest(opts: { ip: string; cookie?: string }): Promise<Res> {
   return request(server, "POST", "/api/auth/guest", {
     cookie: opts.cookie,
     headers: { "x-real-ip": opts.ip },
   });
-}
-
-function sessionCookie(res: Res): string | null {
-  for (const line of res.setCookies) {
-    if (!line.startsWith("token=")) continue;
-    const value = line.split(";")[0]?.slice("token=".length) ?? "";
-    if (value !== "") return "token=" + value;
-  }
-  return null;
 }
 
 function guestCount(): number {
@@ -84,11 +36,6 @@ beforeAll(async () => {
   server = await startServer();
   db = openDb(server);
   owner = createUser(db, "Template owner");
-});
-
-afterAll(async () => {
-  db.close();
-  await stopAll();
 });
 
 describe("copying a template", () => {
@@ -125,16 +72,16 @@ describe("copying a template", () => {
     expect(replaced.status).toBe(201);
     expect(replaced.json<{ id: string }>().id).not.toBe(gone);
 
-    const t = makeTemplate();
+    const t = makeTemplate(server, db, owner);
     for (let i = 2; i < GUEST_CREATE_IP_LIMIT; i++) {
-      const res = i % 2 ? await copy(t.slug, { ip }) : await startGuest({ ip });
+      const res = i % 2 ? await copy(server, t.slug, { ip }) : await startGuest({ ip });
       expect(res.status).toBe(201);
     }
     const blockedStart = await startGuest({ ip });
     expect(blockedStart.status).toBe(429);
     expect(blockedStart.json()).toEqual(TOO_MANY);
     expect(Number(blockedStart.headers["retry-after"])).toBeGreaterThan(0);
-    expect((await copy(t.slug, { ip })).status).toBe(429);
+    expect((await copy(server, t.slug, { ip })).status).toBe(429);
 
     expect((await startGuest({ ip, cookie: cookie ?? undefined })).status).toBe(200);
   });
@@ -146,7 +93,7 @@ describe("failure and cross-site safety", () => {
     request(server, "POST", "/api/templates/" + slug + "/copy", { headers });
 
   it(name + ": a cross-site request is refused before any side effect", async () => {
-    const t = makeTemplate();
+    const t = makeTemplate(server, db, owner);
     const victim = await authCookie(createUser(db, "Victim"));
     const usersBefore = count("users");
     const projectsBefore = count("projects");
@@ -171,7 +118,7 @@ describe("failure and cross-site safety", () => {
   });
 
   it(name + ": same-origin and header-less requests are allowed", async () => {
-    const t = makeTemplate();
+    const t = makeTemplate(server, db, owner);
     const allowed: Array<Record<string, string>> = [
       {},
       { "sec-fetch-site": "same-origin" },
@@ -187,7 +134,7 @@ describe("failure and cross-site safety", () => {
   });
 
   it(name + ": refused cross-site requests do not use up the per-IP guest quota", async () => {
-    const t = makeTemplate();
+    const t = makeTemplate(server, db, owner);
     const ip = newIp();
     for (let i = 0; i <= GUEST_CREATE_IP_LIMIT; i++) {
       expect((await send({ "x-real-ip": ip, "sec-fetch-site": "cross-site" }, t.slug)).status).toBe(403);

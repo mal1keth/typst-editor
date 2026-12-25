@@ -6,7 +6,6 @@
 // 32 documents each get one ~7 MB update frame at once; the server's RSS, sampled every 50 ms until every document has
 // saved, stays within the budget plus the idle RSS (the margin).
 
-import { execFileSync } from "node:child_process";
 import { appendFileSync } from "node:fs";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import * as Y from "yjs";
@@ -15,6 +14,7 @@ import { createProject, createUser, openDb, type Db } from "../../src/db.js";
 import { startServer, stopAll, type TestServer } from "../../src/server.js";
 import { connectV3, savedUpTo3, updateV3, type V3Conn } from "../../src/ws3.js";
 import { connect, docText, serverText, updateFrame, type WsConn } from "../../src/ws.js";
+import { sleep, rssBytes, report } from "../../src/util.js";
 
 const MIB = 1024 * 1024;
 const DOCS = 32;
@@ -24,13 +24,6 @@ const STRUCTS = 150_000;
 const SEQ = 1;
 /** Each of the 32 clients has its own address (X-Real-IP; loopback is a trusted proxy), as 32 users would (D-125). */
 const ipOf = (i: number) => `10.77.${Math.floor(i / 250)}.${(i % 250) + 1}`;
-const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
-
-/** The server's resident set in bytes (`ps`; the listener's pid from `lsof`). */
-function rssBytes(server: TestServer): number {
-  const pid = execFileSync("lsof", ["-t", "-sTCP:LISTEN", `-iTCP:${server.port}`]).toString().trim().split("\n")[0];
-  return Number(execFileSync("ps", ["-o", "rss=", "-p", pid]).toString().trim()) * 1024;
-}
 
 /** One update of about STRUCTS structs: "xy" appended and the "x" deleted, so no two structs merge. */
 function bigUpdate(): { update: Uint8Array; text: string } {
@@ -65,12 +58,7 @@ describe.skipIf(process.env.PARITY_FINAL_RUN !== "1")("D-117 (release): RSS with
     cookie = await authCookie(ownerId);
   });
 
-  afterAll(async () => {
-    for (const c of conns) c.terminate();
-    db?.close();
-    await server?.stop();
-    await stopAll();
-  });
+  afterAll(stopAll);
 
   it("32 documents processing one ~7 MB frame each keep RSS within the budget plus idle", async () => {
     const big = bigUpdate();
@@ -138,13 +126,6 @@ const LIMITS =
   "session_capacity_ms=100000000,identity_capacity_ms=100000000,process_capacity_ms=100000000," +
   "session_refill_ms=1000000,identity_refill_ms=1000000,process_refill_ms=1000000";
 
-/** Prints a measurement, and appends it to $PARITY_WS_REPORT when that is set (vitest hides a passing test's logs). */
-function report(line: string): void {
-  console.log(line);
-  const file = process.env.PARITY_WS_REPORT;
-  if (file) appendFileSync(file, `${line}\n`);
-}
-
 describe.skipIf(process.env.PARITY_FINAL_RUN !== "1")("D-215/D-216 (release, v3): RSS with 32 binary frames of ~7 MB in flight", () => {
   let server: TestServer;
   let db: Db;
@@ -161,12 +142,7 @@ describe.skipIf(process.env.PARITY_FINAL_RUN !== "1")("D-215/D-216 (release, v3)
     cookie = await authCookie(ownerId);
   });
 
-  afterAll(async () => {
-    for (const c of conns) c.terminate();
-    db?.close();
-    await server?.stop();
-    await stopAll();
-  });
+  afterAll(stopAll);
 
   it("32 documents processing one ~7 MB v3 frame each keep RSS within the budget x 1.6 plus idle", async () => {
     const big = bigUpdate();
@@ -269,12 +245,7 @@ describe.skipIf(process.env.PARITY_FINAL_RUN !== "1")("D-215 (release, v3): RSS 
     db = openDb(server);
   });
 
-  afterAll(async () => {
-    for (const c of conns) c.terminate();
-    db?.close();
-    await server?.stop();
-    await stopAll();
-  });
+  afterAll(stopAll);
 
   it("16 users each sending one 2,000,000-struct frame are all refused 1013 within idle + budget x 1.6", async () => {
     const frame = updateV3(adversarial(SCAN_STRUCTS), { seq: SEQ });

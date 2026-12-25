@@ -1,21 +1,13 @@
 // Upload, move and duplicate routes, F1 and binary sockets (D-304 to D-309).
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { beforeAll, describe, expect, it } from "vitest";
 import * as Y from "yjs";
 import { authCookie } from "../../src/auth.js";
-import {
-  addCollaborator,
-  createGuest,
-  createProject,
-  createUser,
-  openDb,
-  projectDir,
-  type Db,
-} from "../../src/db.js";
+import { addCollaborator, createGuest, createProject, createUser, openDb, projectDir, type Db } from "../../src/db.js";
 import { request } from "../../src/http.js";
-import { startServer, stopAll, type TestServer } from "../../src/server.js";
-import { connect, docText, serverText, syncDoc, until, updateFrame, type WsConn } from "../../src/ws.js";
+import { startServer, type TestServer } from "../../src/server.js";
+import { connect, docText, serverText, syncDoc, until, type WsConn, insertAndSend } from "../../src/ws.js";
 
 const MiB = 1048576;
 const PNG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0xff, 0xfe]);
@@ -25,7 +17,6 @@ let server: TestServer;
 let db: Db;
 let owner: string;
 let cookie: string;
-const conns: WsConn[] = [];
 
 beforeAll(async () => {
   server = await startServer({ env: { YJS_SAVE_DEBOUNCE_MS: "60000", YJS_GC_MS: "60000" } });
@@ -33,12 +24,6 @@ beforeAll(async () => {
   owner = createUser(db, "Owner");
   cookie = await authCookie(owner);
 }, 90_000);
-
-afterAll(async () => {
-  for (const c of conns) c.terminate();
-  db?.close();
-  await stopAll();
-});
 
 const proj = (files: Record<string, string | Buffer> = { "main.typ": "= Hi\n" }, mainFile?: string) =>
   createProject(server, db, owner, files, mainFile ? { mainFile } : {});
@@ -63,7 +48,6 @@ interface Tab {
 }
 async function open(p: string, file: string, c = cookie): Promise<Tab> {
   const conn = connect(server, p, file, { cookie: c });
-  conns.push(conn);
   return { conn, doc: syncDoc(await conn.next("sync", { ms: 10_000 })) };
 }
 function catchUp(t: Tab): string {
@@ -210,9 +194,7 @@ describe("duplicate (D-307)", () => {
   it("a dirty open document's live text is in the copy", async () => {
     const p = proj({ "main.typ": "base" });
     const tab = await open(p, "main.typ");
-    const before = Y.encodeStateVector(tab.doc);
-    tab.doc.getText("content").insert(0, "LIVE ");
-    tab.conn.sendRaw(updateFrame(Y.encodeStateAsUpdate(tab.doc, before), { seq: 1 }));
+    insertAndSend(tab.conn, tab.doc, 0, "LIVE ", { seq: 1 });
     await until(async () => (await serverText(server, p, "main.typ", { cookie })) === "LIVE base", "server holds it");
     expect((await post(p, "duplicate", { from: "main.typ" })).status).toBe(201);
     expect(disk(p, "main copy.typ").toString()).toBe("LIVE base");
@@ -257,7 +239,6 @@ describe("sockets never open a binary file (D-309)", () => {
     const p = proj({ "main.typ": "m", "a.png": PNG, "b.SVG": "<svg/>" });
     for (const f of ["a.png", "b.SVG"]) {
       const conn = connect(server, p, f, { cookie });
-      conns.push(conn);
       expect(await conn.closed).toEqual({ code: 1008, reason: "This file is not a text file" });
     }
     expect(disk(p, "a.png").equals(PNG)).toBe(true);

@@ -1,10 +1,10 @@
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { beforeAll, describe, expect, it } from "vitest";
 import { authCookie } from "../../src/auth.js";
 import { addCollaborator, createProject, createUser, openDb, projectDir, type Db } from "../../src/db.js";
 import { request } from "../../src/http.js";
-import { startServer, stopAll, type TestServer } from "../../src/server.js";
+import { startServer, type TestServer } from "../../src/server.js";
 
 const PNG10 = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0xff]);
 const MIB = 1024 * 1024;
@@ -44,11 +44,6 @@ beforeAll(async () => {
     { name: "VFS" },
   );
   mkdirSync(join(projectDir(server, V), "empty"));
-});
-
-afterAll(async () => {
-  db.close();
-  await stopAll();
 });
 
 describe("files-all", () => {

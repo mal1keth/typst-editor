@@ -1,8 +1,8 @@
 import { randomUUID } from "node:crypto";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { beforeAll, describe, expect, it } from "vitest";
 import { createUser, openDb, type Db } from "../../src/db.js";
 import { request, type Res } from "../../src/http.js";
-import { startServer, stopAll, type TestServer } from "../../src/server.js";
+import { startServer, type TestServer } from "../../src/server.js";
 
 const PASSWORD = "correct horse battery staple 1";
 const HASH_2B_04 = "$2b$04$6d3Y2SBEnyNO35EyTqv86exRpdPdfksHIk1CBfHoNjVNW/uPrIG0m";
@@ -14,11 +14,6 @@ let db: Db;
 beforeAll(async () => {
   server = await startServer();
   db = openDb(server);
-});
-
-afterAll(async () => {
-  db?.close();
-  await stopAll();
 });
 
 const post = (path: string, body: unknown, xff?: string, extra: Record<string, string> = {}) =>
