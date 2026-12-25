@@ -1,5 +1,5 @@
 // D-102 (R4-T3, round-4 F4): sockets that never read do not pin a whole-document sync.
-// Rust-only (Node has no write-stall rule): the server writes a large sync in 32 KiB fragments,
+// The server writes a large sync in 32 KiB fragments,
 // and a socket that takes less than 16 KiB in 30 s while output is pending is dropped without a
 // close frame. An honest reader of the same document still gets the whole sync.
 
@@ -7,7 +7,6 @@ import { execFileSync } from "node:child_process";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { createProject, createShareLink, createUser, openDb, type Db } from "../../src/db.js";
 import { startServer, stopAll, type TestServer } from "../../src/server.js";
-import { TARGET } from "../../src/target.js";
 import WebSocket from "ws";
 import { connect, docText, syncDoc, type WsConn } from "../../src/ws.js";
 
@@ -25,7 +24,7 @@ function rssKib(port: number): number {
   return Number(execFileSync("ps", ["-o", "rss=", "-p", pid], { encoding: "utf-8" }).trim());
 }
 
-describe.skipIf(TARGET === "node")("D-102: the write-stall rule (F4)", () => {
+describe("D-102: the write-stall rule (F4)", () => {
   let server: TestServer;
   let db: Db;
   let ownerId: string;

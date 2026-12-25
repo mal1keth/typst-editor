@@ -3,10 +3,9 @@ import { authCookie } from "../../src/auth.js";
 import { createProject, createUser, openDb, type Db } from "../../src/db.js";
 import { request } from "../../src/http.js";
 import { startServer, stopAll, type TestServer } from "../../src/server.js";
-import { TARGET } from "../../src/target.js";
 
-// D-107 (Rust only): share-link minting is limited to 60 per hour per account.
-describe.skipIf(TARGET === "node")("share link mint limit", () => {
+// D-107: share-link minting is limited to 60 per hour per account.
+describe("share link mint limit", () => {
   let server: TestServer;
   let db: Db;
 

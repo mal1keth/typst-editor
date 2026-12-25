@@ -6,12 +6,9 @@ import { createProject, createUser, openDb, projectDir, type Db } from '../../sr
 import { startGithubMock, type GithubMock } from '../../src/github-mock.js';
 import { request } from '../../src/http.js';
 import { startServer, stopAll, type TestServer } from '../../src/server.js';
-import { TARGET } from '../../src/target.js';
 import { FakeGithub, gitBlobSha } from './fake-github.js';
 
-// D-065: N9 (fix/n9-line-endings @ d9c8aed) is Rust-only; Node is frozen without it, so the
-// rows that need the fix are skipped on Node (an intentional difference).
-const N9_FIX_ONLY = TARGET === 'node';
+// D-065: a save keeps the file's line endings.
 
 const TOKEN = 'gho_owner';
 const CRLF = '= T\r\n\r\nline two\r\nline three\r\n';
@@ -124,7 +121,7 @@ function blobText(b: { content: string }): string {
 }
 
 describe('line endings outside the editor', () => {
-  it.skipIf(N9_FIX_ONLY)('D-903(a): a save keeps the CRLF style of the file', async () => {
+  it('D-903(a): a save keeps the CRLF style of the file', async () => {
     const P = plain('crlf-put', { 'main.typ': CRLF });
     const res = await put(P, 'main.typ', { content: LF_EDIT });
     expect(res.status).toBe(200);
@@ -136,7 +133,7 @@ describe('line endings outside the editor', () => {
     expect(got.json<{ content: string }>().content).toBe(CRLF_EDIT);
   });
 
-  it.skipIf(N9_FIX_ONLY)('D-904: the history of that save has no carriage returns', async () => {
+  it('D-904: the history of that save has no carriage returns', async () => {
     const P = plain('crlf-hist', { 'main.typ': CRLF });
     expect((await put(P, 'main.typ', { content: LF_EDIT })).status).toBe(200);
     await waitForHistory(P, 1);
@@ -149,7 +146,7 @@ describe('line endings outside the editor', () => {
     expect(rows[0].unified_diff).not.toContain('\r');
   });
 
-  it.skipIf(N9_FIX_ONLY)('D-903(a) and D-904: an EOL-only save changes nothing and records nothing', async () => {
+  it('D-903(a) and D-904: an EOL-only save changes nothing and records nothing', async () => {
     const P = plain('crlf-eol-only', { 'main.typ': CRLF });
     const res = await put(P, 'main.typ', { content: '= T\n\nline two\nline three\n' });
     expect(res.status).toBe(200);
@@ -180,7 +177,7 @@ describe('line endings outside the editor', () => {
     expect(disk(P, 'lf.typ')).toBe('a\nb\n');
   });
 
-  it.skipIf(N9_FIX_ONLY)('D-905: a push restores the CRLF style of a legacy file', async () => {
+  it('D-905: a push restores the CRLF style of a legacy file', async () => {
     fake.addRepo('octo/legacy');
     const c = fake.commit('octo/legacy', 'main', { 'main.typ': 'l1\r\nl2\r\nl3\r\n' });
     const P = linked('Legacy', 'octo/legacy', { 'main.typ': 'l1\nL2\nl3\n' }, c);
@@ -201,7 +198,7 @@ describe('line endings outside the editor', () => {
     expect(disk(P, 'main.typ')).toBe('l1\nL2\nl3\n');
   });
 
-  it.skipIf(N9_FIX_ONLY)('D-905: a push of a line-ending-only difference has nothing to push', async () => {
+  it('D-905: a push of a line-ending-only difference has nothing to push', async () => {
     fake.addRepo('octo/eolonly');
     const c = fake.commit('octo/eolonly', 'main', { 'main.typ': 'a\r\nb\r\n' });
     const P = linked('EolOnly', 'octo/eolonly', { 'main.typ': 'a\nb\n' }, c);
@@ -222,7 +219,7 @@ describe('line endings outside the editor', () => {
     expect(fake.createdBlobs.slice(blobs0).map(blobText)).toEqual(['a\nB\n']);
   });
 
-  it.skipIf(N9_FIX_ONLY)('D-901: import, edit, push keeps CRLF all the way', async () => {
+  it('D-901: import, edit, push keeps CRLF all the way', async () => {
     fake.addRepo('octo/roundtrip');
     fake.commit('octo/roundtrip', 'main', { 'main.typ': CRLF });
     const imp = await request(server, 'POST', '/api/github/import', {
@@ -239,7 +236,7 @@ describe('line endings outside the editor', () => {
     expect(fake.createdBlobs.slice(blobs0).map(blobText)).toEqual([CRLF_EDIT]);
   });
 
-  it.skipIf(N9_FIX_ONLY)('D-904: an auto-pull writes the remote bytes and records a plain diff', async () => {
+  it('D-904: an auto-pull writes the remote bytes and records a plain diff', async () => {
     fake.addRepo('octo/pull');
     const c1 = fake.commit('octo/pull', 'main', { 'a.typ': 'x\r\ny\r\n' });
     const c2 = fake.commit('octo/pull', 'main', { 'a.typ': 'x\r\nY\r\n' });

@@ -257,7 +257,7 @@ jobs:
         run: cargo build --locked --manifest-path rust-server/Cargo.toml
 
       - name: Parity against the Rust server
-        run: pnpm --filter @typst-editor/parity test:rust
+        run: pnpm --filter @typst-editor/parity test
 
   # I12a (ws-review-fixes-plan.md §4, WS-14): the WebSocket protections at their default limits on the
   # release build, the build the VPS runs. The suite sets no YJS_TEST_LIMITS of its own; rows that need a
@@ -314,7 +314,6 @@ jobs:
       - name: WebSocket parity against the release build
         working-directory: tests/parity
         env:
-          PARITY_TARGET: rust
           PARITY_RUST_PROFILE: release
           PARITY_MAX_WORKERS: "2"
         run: pnpm exec vitest run test/ws/

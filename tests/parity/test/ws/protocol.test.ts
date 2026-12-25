@@ -1,10 +1,7 @@
 // Protocol v2 of /ws/yjs over bare sockets (plan §1 rows C1-C9, S2, S4, L6): restores and
 // their history, limits on full syncs, malformed and incomplete updates, the awareness relay,
 // what is broadcast, the restore budget, and the flush before a GitHub push.
-// Ports apps/server/test/ws-review.test.ts:342-532 and :592-end (same describe/it names), plus
-// Phase C's ws-security "restore base" (M4) and ws-cost's read-only frames (plan §8.1 WS-07).
-// Node's in-process seams are replaced by env at server start (D-055): YJS_RESTORE_WINDOW_MS,
-// YJS_SYNC_BUFFER_BYTES, YJS_SAVE_DEBOUNCE_MS, YJS_GC_MS. Each test starts its own server.
+// The timers and buffer sizes are env at server start (D-055), so each test starts its own server.
 import { statSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -23,7 +20,6 @@ import {
 import { startGithubMock, type GithubMock } from "../../src/github-mock.js";
 import { request } from "../../src/http.js";
 import { startServer, stopAll, type TestServer } from "../../src/server.js";
-import { TARGET } from "../../src/target.js";
 import {
   connect,
   docText,
@@ -211,7 +207,7 @@ function historyOf(r: Ctx, projectId: string): Entry[] {
   return rows;
 }
 
-/** Entries whose files row is written too: Node inserts it in a second statement, so an entry can be read first. */
+/** Entries whose files row is written too. */
 function historyWithFiles(r: Ctx, projectId: string): number {
   return (
     r.db
@@ -385,8 +381,7 @@ describe("refused restores", () => {
   });
 
   it("a socket that does not read its syncs is closed with 1013 instead of queuing more", async () => {
-    // Node's test raises the restore limit to 1000 (no env seam); here the file is 2 MiB, so
-    // the first refused sync (about 8 MB of JSON) already fills the 64 KiB allowance and the
+    // The file is 2 MiB, so the first refused sync (about 8 MB of JSON) already fills the 64 KiB allowance and the
     // second restore is cut off by the buffer, well before the restore limit (5).
     const r = await start({ ...SLOW, YJS_SYNC_BUFFER_BYTES: String(64 * 1024) });
     const projectId = project(r, { [FILE]: "x".repeat(2 * 1024 * 1024) });
@@ -480,7 +475,6 @@ describe("frames the server ignores", () => {
   });
 
   it("a read-only socket's text frames are ignored: a malformed or long one causes no close", async () => {
-    // Phase C ws-cost.test.ts:571 (read-only frames).
     const r = await start(SLOW);
     const projectId = project(r, { [FILE]: "x" });
     const reader = createUser(r.db, "Reader");
@@ -508,7 +502,6 @@ describe("restore base", () => {
   }
 
   it("M4: an oversized non-matching base is a refused restore (a new sync, no close)", async () => {
-    // Phase C ws-security.test.ts:611.
     const { w, doc } = await restoreSetup();
     const u = edit(doc, (t) => t.insert(11, "!"), 1);
     w.send({ ...u, base: Array.from(new Uint8Array(100_000).fill(7)) });
@@ -518,7 +511,6 @@ describe("restore base", () => {
   });
 
   it("M4: a matching base is accepted", async () => {
-    // Phase C ws-security.test.ts:620.
     const { r, projectId, w, doc } = await restoreSetup();
     const base = Y.encodeStateVector(doc);
     const u = edit(doc, (t) => t.insert(11, "!"), 1);
@@ -739,8 +731,8 @@ describe("awareness relay", () => {
     for (let i = 0; i < 120; i++) a.send({ type: "awareness", data: big });
     // b reads again only once the server has handled every frame (a's frames are handled in
     // order, and a no-op on a clean document is acknowledged at once). A fixed pause is not
-    // enough: the kernels hold the first few MB on Linux (macOS: under 1 MB), which a server
-    // slower than Node (a debug build) has not filled by then, so b would read it all unclosed.
+    // enough: the kernels hold the first few MB on Linux (macOS: under 1 MB), which a slow
+    // server (a debug build) has not filled by then, so b would read it all unclosed.
     a.send(noop(1));
     expect((await nth(a, "saved", 1, 20_000)).seq).toBe(1);
     b.resume();
@@ -750,7 +742,7 @@ describe("awareness relay", () => {
   }, 30_000);
 });
 
-describe.skipIf(TARGET === "node")("awareness limits (Rust only; plan §1 I10, D-078)", () => {
+describe("awareness limits (plan §1 I10, D-078)", () => {
   const small = { type: "awareness", data: [1, 2, 3] };
 
   it("a 100 KiB awareness frame is not relayed and its sender stays open", async () => {
@@ -907,8 +899,7 @@ describe("flushProjectDocs", () => {
   });
 
   it("saves the project's dirty documents at once, and only those", async () => {
-    // Node calls flushProjectDocs directly; here a GitHub push runs it (routes/github.ts:435,
-    // plan §1 L6) and pushes what it wrote.
+    // A GitHub push flushes the project's documents (plan §1 L6) and pushes what it wrote.
     mock = await startGithubMock();
     const fake = new FakeGithub(mock);
     const r = await start({ ...SLOW, GITHUB_API_URL: mock.apiUrl }); // no save timer runs
@@ -965,7 +956,7 @@ describe("flushProjectDocs", () => {
 // ── D-204: marked restore relays; one History group per session's restores ──
 
 describe("a restore's relay to the other sockets", () => {
-  it("is the plain update on Node and carries restore and replaced on Rust", async () => {
+  it("carries restore and replaced", async () => {
     const r = await start(SLOW);
     const projectId = project(r);
     const a = openRaw(r, projectId, { session: "tab-a-012345678" });
@@ -975,13 +966,11 @@ describe("a restore's relay to the other sockets", () => {
     const relayed = await nth(b, "update");
     const { data, ...marks } = relayed;
     expect(Array.isArray(data)).toBe(true);
-    expect(marks).toEqual(
-      TARGET === "node" ? { type: "update" } : { type: "update", restore: true, replaced: true },
-    );
+    expect(marks).toEqual({ type: "update", restore: true, replaced: true });
   });
 });
 
-describe.skipIf(TARGET === "node")("restore History groups (Rust only; D-204)", () => {
+describe("restore History groups (D-204)", () => {
   it("two replacing restores from one session land in one History group", async () => {
     const r = await start(SLOW);
     const projectId = project(r);

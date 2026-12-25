@@ -654,7 +654,7 @@ async fn the_http_facing_calls_reach_the_right_documents() {
     assert_eq!(again.text().await, r#"{"type":"sync","gen":5}"#);
 }
 
-/// UNIT_ONLY ws-integration:228: MAX_WS_MESSAGE_BYTES is 8 MiB, and `upgrade` gives that one
+/// MAX_WS_MESSAGE_BYTES is 8 MiB, and `upgrade` gives that one
 /// limit to both `max_message_size` and `max_frame_size`.
 // SWARM-PATCH(R4-T1a): `upgrade` moved to transport/mod.rs (D-101); a writer's config there
 // takes the same limit for both (checked by value in transport's the_config_follows_the_permission).
