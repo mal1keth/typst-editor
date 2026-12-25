@@ -140,7 +140,7 @@ impl Sock {
                 Out::Binary(_) => {}
                 // SWARM-PATCH(C4): a v3 connect sync is `Out::SyncBin` now; shown as the v2 sync JSON
                 // (header fields, `type`, `data`) so v3 tests read it like a v2 sync.
-                Out::SyncBin { head, shared, tail: _ } => {
+                Out::SyncBin { head, shared, .. } => {
                     let hlen = u32::from_be_bytes(head[1..5].try_into().unwrap()) as usize;
                     let mut v: Value = serde_json::from_slice(&head[5..5 + hlen]).unwrap();
                     v["type"] = "sync".into();
@@ -154,7 +154,7 @@ impl Sock {
                 o @ (Out::Text(_) | Out::Saved(_) | Out::Applied(_) | Out::Sync { .. }) => {
                     let t = match o {
                         Out::Text(t) | Out::Saved(t) | Out::Applied(t) => t.to_string(),
-                        Out::Sync { head, shared, tail } => format!("{head}{shared}{tail}"),
+                        Out::Sync { head, shared, tail, .. } => format!("{head}{shared}{tail}"),
                         Out::Close(..) | Out::Binary(_) | Out::SyncBin { .. } => unreachable!(),
                     };
                     let v: Value = serde_json::from_str(&t).unwrap();
@@ -368,20 +368,22 @@ async fn based_restore_is_applied_relayed_and_labelled() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn save_debounce_and_ack_order() {
     let w = world();
-    let tx = spawn_doc(&w, 1, 300, 60_000, "");
+    let debounce = Duration::from_secs(3);
+    let tx = spawn_doc(&w, 1, 3_000, 60_000, "");
     let mut a = attach(&tx, 1, Some("u"), Permission::Write).await;
     let sa = a.next_of("sync").await.unwrap();
     let (da, ta) = client(&sa, 31);
-    let t0 = Instant::now();
+    let first = Instant::now();
     ta.insert(&mut da.transact_mut(), 5, "1");
     send(&tx, &a, frame(&whole(&da), Some(1), None, None));
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    tokio::time::sleep(debounce / 2).await;
     ta.insert(&mut da.transact_mut(), 6, "2");
+    let second = Instant::now();
     send(&tx, &a, frame(&whole(&da), Some(2), None, None));
-    // One timer, armed by the first change and not restarted by the second.
+    // One timer, armed by the first change and not restarted by the second (that save would come
+    // `debounce` after it). Half the debounce is left on each side for a busy machine.
     let saved = a.next_of("saved").await.unwrap();
-    let at = t0.elapsed();
-    assert!(at >= Duration::from_millis(290) && at < Duration::from_millis(390), "{at:?}");
+    assert!(first.elapsed() >= debounce && second.elapsed() < debounce, "{:?}, {:?}", first.elapsed(), second.elapsed());
     assert_eq!(saved["seq"], 2);
     assert_eq!(saved["lineage"], sa["lineage"]);
     assert_eq!(saved["diskHash"], text_hash("Hello12"));

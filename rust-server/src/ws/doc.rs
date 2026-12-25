@@ -726,7 +726,7 @@ impl Actor {
         let saved = self.lock_saved().get(&self.key, &c.seq_key);
         let recovery = self.recovery_entries(i);
         let head = proto::sync_head(&self.lineage, self.disk_hash.as_deref(), saved, c.missing, c.read_only, !c.read_only, &recovery);
-        self.send_checked(i, Out::Sync { head, shared, tail: proto::SYNC_TAIL });
+        self.send_checked(i, Out::Sync { head, shared, tail: proto::SYNC_TAIL, fragment: self.env.limits.ws_fragment_bytes });
     }
 
     /// D-211: the v3 sync. A first sync that can resume is a private diff (`full:false`); anything
@@ -749,12 +749,13 @@ impl Actor {
                 recovery: &recovery,
             })
         };
-        let (header, (update, tail)) = match resume.and_then(|r| self.resume_diff(&r)) {
-            Some(diff) => (header(false), diff),
-            None => (header(true), self.sync_bin()),
+        let (header, (update, tail), fragment) = match resume.and_then(|r| self.resume_diff(&r)) {
+            // The diff is this socket's alone: all of it counts.
+            Some(diff) => (header(false), diff, usize::MAX),
+            None => (header(true), self.sync_bin(), self.env.limits.ws_fragment_bytes),
         };
         let head = bytes::Bytes::from(wire::sync_head(&header, update.len()));
-        self.send_checked(i, Out::SyncBin { head, shared: update, tail });
+        self.send_checked(i, Out::SyncBin { head, shared: update, tail, fragment });
     }
 
     /// The diff for a tab that resumes this lineage from a readable state vector, and its tail

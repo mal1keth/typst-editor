@@ -84,7 +84,7 @@ pub(super) async fn run_pull(
             return Err(changed("The repository changed since the preview", &sha));
         }
         // D-301: flush, import and reload under one guard (shared with the flush, D-095).
-        let guard = Arc::new(state.project_locks.lock(&project_id).await);
+        let guard = state.lock_project(&project_id).await?;
         state.collab.flush_locked(&guard, &project_id, None).await;
         // D-415.1: re-read the head and the local files under the guard; nothing is written yet.
         let head = gh.branch_head(&r.owner, repo, &branch).await?;
@@ -184,7 +184,7 @@ async fn auto_pull_inner(
         return Ok(json!({ "pulled": false, "reason": "in-sync" }));
     }
     // D-301: flush, import and reload under one guard (shared with the flush, D-095).
-    let guard = Arc::new(state.project_locks.lock(project_id).await);
+    let guard = state.lock_project(project_id).await.map_err(am)?;
     state.collab.flush_locked(&guard, project_id, None).await;
     // D-446.3: merge_pull reserves from its merge plan; a full import (no earlier sync) reserves here.
     let reservation = match &local {
@@ -275,7 +275,8 @@ pub(super) async fn run_push(
         let token = connected_token(&state, &user_id).await?;
         let r = Repo::parse(&full);
         let gh = client(&state, &token);
-        let _guard = state.project_locks.lock(&project_id).await;
+        // Without this check a push would find no local files and delete every file in the repository.
+        let _guard = state.lock_project(&project_id).await?;
         match push_inner(&state, &gh, &r, &branch, last_sync, &project_id, &req).await {
             Ok(v) => Ok(v),
             Err(PushErr::App(e)) => Err(e),
@@ -458,6 +459,8 @@ pub(super) async fn run_import(state: AppState, user_id: String, token: String, 
         let (pid, name, uid, mf, f, b) =
             (project_id.clone(), project_name.clone(), user_id, main_file.clone(), full, branch);
         let max_projects = state.storage.quota().max_projects();
+        // Taken before the project is in the list, so deleting it waits for its files.
+        let _guard = state.project_locks.lock(&project_id).await;
         state
             .db
             .call(move |c| {
@@ -472,7 +475,6 @@ pub(super) async fn run_import(state: AppState, user_id: String, token: String, 
                 Ok(())
             })
             .await?;
-        let _guard = state.project_locks.lock(&project_id).await;
         // No history for the initial import: it is the baseline.
         let imported = full_import(&state, &gh, &r.owner, repo, &sha, &project_id).await;
         if imported.is_err() {
@@ -625,6 +627,36 @@ mod tests {
         import().await.unwrap();
         assert_eq!(folders(), 1);
         assert_eq!(projects().await, 2);
+    }
+
+    /// The project is deleted while a pull, an auto-pull and a push wait for its lock.
+    #[tokio::test]
+    async fn sync_of_a_deleted_project_touches_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let fake = crate::github::fake::FakeGithub::start().await;
+        let state = push_state(&fake, tmp.path()).await;
+        let c1 = fake.commit("main", &[("a.typ", b"one")]);
+        let c2 = fake.commit("main", &[("a.typ", b"two")]);
+        let guard = state.project_locks.lock("p1").await;
+        let args = || (state.clone(), "u1".to_string(), "p1".to_string(), "o/r".to_string(), "main".to_string());
+        let (s, u, p, r, b) = args();
+        let pull = run_pull(s, u, p, r, b, "tok".into(), PullExpect { remote_sha: None, local: None });
+        let (s, u, p, r, b) = args();
+        let auto = run_auto_pull(s, u, p, r, b, Some(c1), "tok".into());
+        let (s, u, p, r, b) = args();
+        let push = run_push(s, u, p, r, b, Some(c2.clone()), req(None, false));
+        let delete = async {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            state.db.execute("DELETE FROM projects", []).await.unwrap();
+            drop(guard);
+        };
+        let (pull, auto, push, ()) = tokio::join!(pull, auto, push, delete);
+        for answer in [pull, push] {
+            assert!(matches!(answer, Err(AppError::Json { status: StatusCode::NOT_FOUND, .. })), "{answer:?}");
+        }
+        assert_eq!(auto.unwrap(), json!({ "pulled": false, "reason": "error", "error": "Project not found" }));
+        assert_eq!(fake.branch_sha("main"), Some(c2), "nothing was pushed");
+        assert!(!state.storage.project_dir("p1").unwrap().exists());
     }
 
     fn req(branch: Option<&str>, pr: bool) -> PushRequest {

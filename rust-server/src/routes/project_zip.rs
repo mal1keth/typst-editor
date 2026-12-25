@@ -933,6 +933,8 @@ async fn import_zip(
             .chain(archive.files.iter().map(|(p, d)| (p.clone(), false, Some(d.len() as i64))))
             .collect(),
     };
+    // Taken before the project is in the list, so deleting it waits for its files.
+    let _guard = state.project_locks.lock(&id).await;
     let project = insert_project(&state, s.is_guest, new).await?;
     let (st, i, files) = (state.storage.clone(), id.clone(), archive.files);
     let written = blocking(move || {
@@ -945,7 +947,6 @@ async fn import_zip(
     .await;
     drop(permit);
     if let Err(e) = written {
-        let _guard = state.project_locks.lock(&id).await;
         remove_new_project(&state, id).await;
         return Err(e);
     }
@@ -987,6 +988,48 @@ mod tests {
 
     fn read_err(entries: &[(&str, Option<&[u8]>)]) -> (u16, String) {
         err_msg(read_archive(&zip_of(entries), lim()).unwrap_err())
+    }
+
+    /// The project is deleted from the list while the import still writes its files.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_project_deleted_during_its_import_leaves_no_folder() {
+        use axum::body::Body;
+        use axum::http::Request;
+        use tower::ServiceExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().to_string_lossy().into_owned();
+        let config = crate::config::Config::from_lookup(move |k| (k == "DATA_DIR").then(|| data.clone())).unwrap();
+        let state = AppState::new(config).unwrap();
+        let user = "INSERT INTO users (id, auth_provider_id, display_name) VALUES ('u1', 'p', 'U')";
+        state.db.execute(user, []).await.unwrap();
+        let jwt = crate::auth::jwt::sign_session(&state.config.jwt_secret, "u1", None, crate::auth::jwt::SESSION_TTL_SECS);
+        let app = crate::build_app(state.clone());
+        let send = |method: &str, path: String, body: Vec<u8>| {
+            let req = Request::builder()
+                .method(method)
+                .uri(path)
+                .header("cookie", format!("token={jwt}"))
+                .header("content-type", "application/zip")
+                .body(Body::from(body))
+                .unwrap();
+            app.clone().oneshot(req)
+        };
+
+        let names: Vec<String> = (0..300).map(|i| format!("f{i}.typ")).collect();
+        let entries: Vec<(&str, Option<&[u8]>)> = names.iter().map(|n| (n.as_str(), Some(b"x".as_slice()))).collect();
+        let import = tokio::spawn(send("POST", "/api/projects/import-zip".into(), zip_of(&entries)));
+        let id: String = loop {
+            if let Some(id) = state.db.query_opt("SELECT id FROM projects", [], |r| r.get(0)).await.unwrap() {
+                break id;
+            }
+            assert!(!import.is_finished(), "the import made no project");
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        };
+        let deleted = send("DELETE", format!("/api/projects/{id}"), Vec::new()).await.unwrap();
+        assert_eq!(deleted.status(), StatusCode::OK);
+        assert_eq!(import.await.unwrap().unwrap().status(), StatusCode::CREATED);
+        assert!(!state.storage.project_dir(&id).unwrap().exists());
     }
 
     struct Flag(Arc<std::sync::atomic::AtomicBool>);

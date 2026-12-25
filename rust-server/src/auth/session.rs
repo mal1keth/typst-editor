@@ -119,7 +119,7 @@ pub async fn require_project_access(
         })
         .await?;
     let Some(owner) = owner else {
-        return Err(AppError::json(StatusCode::NOT_FOUND, "Project not found"));
+        return Err(AppError::project_not_found());
     };
     if owner == s.user_id {
         return Ok(Permission::Owner);

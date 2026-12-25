@@ -5,6 +5,7 @@ import { EditorPanel, type EditorHandle } from "@/components/Editor/EditorPanel"
 import { CompilerOutputPanel } from "@/components/Editor/CompilerOutputPanel";
 import { PreviewPanel } from "@/components/Preview/PreviewPanel";
 import { FileTree } from "@/components/FileTree/FileTree";
+import { OutlinePanel } from "@/components/Outline/OutlinePanel";
 import { GitHubPanel } from "@/components/GitHub/GitHubPanel";
 import { ShareDialog } from "@/components/Share/ShareDialog";
 import { HistoryView } from "@/components/History/HistoryView";
@@ -36,6 +37,7 @@ import { isBinaryPath, pastedImageName } from "@/lib/fileKinds";
 import { BinaryFileView } from "@/components/Editor/BinaryFileView";
 import { chooseBaseHash, noteStale, type HttpBase } from "@/lib/httpBase";
 import { perf } from "@/lib/perf";
+import { filesAllUrl } from "@/workers/filesPrefetch";
 import { normalizeLineEndings } from "@/lib/lineEndings";
 import { instantOpenMode } from "@/lib/openVerifier";
 import { useInstantOpen } from "@/hooks/useInstantOpen";
@@ -75,6 +77,11 @@ type MobileView = "code" | "preview";
 const mobileViews = [
   { value: "code", label: "Code" },
   { value: "preview", label: "Preview" },
+] as const;
+
+const filePaneTabs = [
+  { value: "files", label: "Files" },
+  { value: "outline", label: "Outline" },
 ] as const;
 
 /** Shown for close code 1009 when the server sent no reason. */
@@ -744,19 +751,22 @@ export function EditorLayout({
   );
   // Narrow windows hide the other pane with CSS rather than unmounting it:
   // the code editor keeps its state and the panel group keeps its panels.
-  const hideCode = narrow && mobileView !== "code";
-  const hidePreview = narrow && mobileView !== "preview";
+  // An open file pane takes the whole width there.
+  const filePaneOnly = narrow && !sidebarCollapsed;
+  const hideCode = filePaneOnly || (narrow && mobileView !== "code");
+  const hidePreview = filePaneOnly || (narrow && mobileView !== "preview");
 
   // The Errors button. On phones the output panel lives in the code pane, so
   // show that pane (and the panel) instead of toggling something hidden.
   const handleErrorsButton = useCallback(() => {
-    if (narrow && (mobileView !== "code" || !showCompilerOutput)) {
+    if (narrow && (filePaneOnly || mobileView !== "code" || !showCompilerOutput)) {
+      setSidebarCollapsed(true);
       setMobileView("code");
       setShowCompilerOutput(true);
       return;
     }
     handleToggleCompilerOutput();
-  }, [narrow, mobileView, showCompilerOutput, setMobileView, handleToggleCompilerOutput]);
+  }, [narrow, filePaneOnly, mobileView, showCompilerOutput, setMobileView, handleToggleCompilerOutput]);
 
   // The file pane toggle (header button and shortcut). Reads the state from a
   // ref, so a second toggle before the re-render still flips it back. Only a
@@ -782,6 +792,28 @@ export function EditorLayout({
     refocusToggleRef.current = false;
     document.getElementById(FILE_PANE_TOGGLE_ID)?.focus();
   }, [sidebarCollapsed]);
+
+  const [filePaneTab, setFilePaneTab] = useState<"files" | "outline">("files");
+  const liveSource = useCallback(() => ({ text: contentRef.current, cursor: editorHandleRef.current?.cursor() ?? 0 }), []);
+  const closeNarrowPane = () => {
+    if (!narrow) return;
+    refocusToggleRef.current = true;
+    setSidebarCollapsed(true);
+  };
+  useEffect(() => {
+    if (narrow && showHistory) setSidebarCollapsed(true);
+  }, [narrow, showHistory]);
+  const goToSource = (path: string, offset: number, compiledText: string) => {
+    closeNarrowPane();
+    if (narrow) setMobileView("code");
+    sourceJump.jumpToSource({ path, offset, compiledText, focus: !narrow });
+    sourceJump.onCursorActivity?.(offset, () => compiledText, path);
+  };
+  const selectFile = (path: string) => {
+    closeNarrowPane();
+    if (showHistory) setHistorySelectedFile(path);
+    else handleOpenFile(path);
+  };
 
   const headerTools: EditorHeaderTools = {
     exportPdf: handleExportPdf,
@@ -935,7 +967,7 @@ export function EditorLayout({
             onShowHistory={!readOnly && !shareToken ? handleShowFileHistory : undefined}
           />
         ))}
-      {narrow && activeFilePath && !showHistory && (
+      {narrow && !filePaneOnly && activeFilePath && !showHistory && (
         <div className="flex shrink-0 border-b border-hairline bg-ground px-3 py-2">
           <SegmentedControl
             label="View"
@@ -958,6 +990,15 @@ export function EditorLayout({
           <>
             <Panel id="sidebar" order={1} defaultSize={sidebarSize} minSize={10} maxSize={30}>
               <div id={FILE_PANE_ID} className="flex h-full flex-col bg-ground">
+                {!showHistory && !(showGitHub && !readOnly) && (
+                  <SegmentedControl
+                    label="Side panel"
+                    options={filePaneTabs}
+                    value={filePaneTab}
+                    onChange={setFilePaneTab}
+                    className="mx-2 mt-2 shrink-0"
+                  />
+                )}
                 <div className="flex-1 overflow-hidden">
                   {showGitHub && !readOnly ? (
                     <GitHubPanel
@@ -989,13 +1030,22 @@ export function EditorLayout({
                       }}
                       onPullComplete={reloadPulledProject}
                     />
+                  ) : filePaneTab === "outline" && !showHistory ? (
+                    <OutlinePanel
+                      filesUrl={filesAllUrl(projectId, shareToken, templateSlug)}
+                      files={currentProject.files}
+                      mainFile={currentProject.mainFile}
+                      activeFilePath={activeFilePath}
+                      live={liveSource}
+                      onJump={goToSource}
+                    />
                   ) : (
                     <FileTree
                       files={currentProject.files}
                       activeFilePath={showHistory ? historySelectedFile : activeFilePath}
                       mainFile={currentProject.mainFile}
                       modifiedFiles={currentProject.githubRepoFullName ? modifiedFiles : undefined}
-                      onSelectFile={showHistory ? setHistorySelectedFile : handleOpenFile}
+                      onSelectFile={selectFile}
                       onDoubleClickFile={showHistory ? setHistoryFileFilter : undefined}
                       onDownloadFile={templateSlug ? undefined : handleDownloadFile}
                       onResetFile={currentProject.githubRepoFullName ? handleResetFile : undefined}
@@ -1069,13 +1119,13 @@ export function EditorLayout({
                 </div>
               </div>
             </Panel>
-            <ResizeHandle orientation="vertical" label="Resize file tree" />
+            <ResizeHandle orientation="vertical" label="Resize file tree" hidden={narrow} />
           </>
         )}
 
         {/* Main content area: History view OR Editor + Preview */}
         {showHistory ? (
-          <Panel id="history-view" order={2} defaultSize={mainSize}>
+          <Panel id="history-view" order={2} defaultSize={mainSize} className={cx(filePaneOnly && "hidden")}>
             <HistoryView
               projectId={projectId}
               selectedFile={historySelectedFile}
@@ -1167,7 +1217,7 @@ export function EditorLayout({
             </Panel>
           </>
         ) : (
-          <Panel id="editor" order={2} defaultSize={mainSize} className="p-2">
+          <Panel id="editor" order={2} defaultSize={mainSize} className={cx("p-2", filePaneOnly && "hidden")}>
             <div className="flex h-full items-center justify-center rounded-card border border-hairline bg-surface text-[13px] text-subtle">
               Select a file to edit
             </div>

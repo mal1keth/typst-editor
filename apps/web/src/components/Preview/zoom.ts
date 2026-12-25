@@ -43,6 +43,22 @@ export function stepZoomPreset(zoom: number, direction: "in" | "out"): number {
   return stop / 100;
 }
 
+const FIT_MARGIN_PX = 8;
+
+/** Fits that depend on the page; fitting the width is zoom 1. */
+export type ZoomFit = "height" | "page";
+
+/** The zoom at which a page `height` px tall at zoom 1 just fits the view; "page" also keeps its width in view. */
+export function fitZoom(fit: ZoomFit, viewHeight: number, height: number): number {
+  const zoom = clampZoom((viewHeight - 2 * FIT_MARGIN_PX) / height);
+  return fit === "page" ? Math.min(1, zoom) : zoom;
+}
+
+/** Space left of the content below 100%, where it is centred in the view. */
+export function centringInset(viewWidth: number, zoom: number): number {
+  return Math.max(0, (viewWidth * (1 - zoom)) / 2);
+}
+
 /** Wheel deltaY in pixels, whatever the event's deltaMode. */
 export function wheelDeltaPixels(deltaY: number, deltaMode: number, pageHeight: number): number {
   if (deltaMode === 1) return deltaY * LINE_HEIGHT_PX; // DOM_DELTA_LINE

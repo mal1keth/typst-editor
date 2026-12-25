@@ -31,6 +31,10 @@ impl AppError {
         AppError::json(StatusCode::BAD_REQUEST, "Invalid path")
     }
 
+    pub fn project_not_found() -> AppError {
+        AppError::json(StatusCode::NOT_FOUND, "Project not found")
+    }
+
     pub fn body_too_large() -> AppError {
         AppError::json(StatusCode::PAYLOAD_TOO_LARGE, "Request body too large")
     }

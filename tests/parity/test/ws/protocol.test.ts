@@ -280,6 +280,7 @@ describe("a restore that replaces text", () => {
     // Someone types into the document; its save has not run.
     const t = openRaw(r, projectId, await as(typist));
     t.send(edit(docOf(await nth(t, "sync")), (text) => text.insert(0, "X"), 1));
+    await nth(t, "applied"); // a tab that joins earlier may get the text without the X (D-217)
     // A tab whose last known disk text was INITIAL restores its own text over it.
     const back = openRaw(r, projectId, { ...(await as(restorer)), session: "tab-back-012345" });
     const sync = await nth(back, "sync");
@@ -882,6 +883,7 @@ describe("restore history", () => {
     const unseen = project(r);
     const t = openRaw(r, unseen);
     t.send(edit(docOf(await nth(t, "sync")), (text) => text.insert(0, "X"), 1));
+    await nth(t, "applied");
     const b = openRaw(r, unseen, { session: "tab-unseen-01234" });
     const bSync = await nth(b, "sync");
     b.send(restore(bSync, "Hello world!", { seq: 1 }));
