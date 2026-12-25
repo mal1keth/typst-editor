@@ -23,6 +23,7 @@
     "@myriaddreamin/typst-ts-renderer": "0.7.0-rc2",
     "@myriaddreamin/typst-ts-web-compiler": "0.7.0-rc2",
     "@myriaddreamin/typst.ts": "0.7.0-rc2",
+    "@replit/codemirror-vim": "^6.4.0",
     "@typst-editor/typst-ts-web-compiler": "link:../../wasm/dist/typst-ts-web-compiler",
     "codemirror-lang-typst": "^0.4.0",
     "react": "^19",

@@ -38,6 +38,7 @@ import { isBinaryPath, pastedImageName } from "@/lib/fileKinds";
 import { BinaryFileView } from "@/components/Editor/BinaryFileView";
 import { chooseBaseHash, noteStale, type HttpBase } from "@/lib/httpBase";
 import { perf } from "@/lib/perf";
+import { panesChoice } from "@/lib/viewChoices";
 import { filesAllUrl } from "@/workers/filesPrefetch";
 import { normalizeLineEndings } from "@/lib/lineEndings";
 import { instantOpenMode } from "@/lib/openVerifier";
@@ -80,6 +81,8 @@ const mobileViews = [
   { value: "preview", label: "Preview" },
 ] as const;
 
+/** The width of the hidden pane goes to the one shown, not to the file pane. */
+const ONLY_PANE = "grow-[85]!";
 const filePaneTabs = [
   { value: "files", label: "Files" },
   { value: "outline", label: "Outline" },
@@ -765,20 +768,39 @@ export function EditorLayout({
   // the code editor keeps its state and the panel group keeps its panels.
   // An open file pane takes the whole width there.
   const filePaneOnly = narrow && !sidebarCollapsed;
-  const hideCode = filePaneOnly || (narrow && mobileView !== "code");
-  const hidePreview = filePaneOnly || (narrow && mobileView !== "preview");
-
-  // The Errors button. On phones the output panel lives in the code pane, so
-  // show that pane (and the panel) instead of toggling something hidden.
-  const handleErrorsButton = useCallback(() => {
-    if (narrow && (filePaneOnly || mobileView !== "code" || !showCompilerOutput)) {
+  // Wide windows do the same for the View menu's Panes; a custom header has no such menu.
+  const storedPanes = useSyncExternalStore(panesChoice.subscribe, panesChoice.get);
+  const panes = narrow ? mobileView : header ? "both" : storedPanes;
+  const hideCode = filePaneOnly || panes === "preview";
+  const hidePreview = filePaneOnly || panes === "code";
+  const showCode = useCallback(() => {
+    if (narrow) {
       setSidebarCollapsed(true);
       setMobileView("code");
+    } else if (hideCode) panesChoice.set("both");
+  }, [narrow, hideCode, setMobileView]);
+  // The panel can't take the focus before its pane is visible.
+  const [findWanted, setFindWanted] = useState(false);
+  const handleFind = useCallback(() => {
+    showCode();
+    setFindWanted(true);
+  }, [showCode]);
+  useEffect(() => {
+    if (!findWanted || hideCode) return;
+    setFindWanted(false);
+    editorHandleRef.current?.openFind();
+  }, [findWanted, hideCode]);
+
+  // The Errors button. The output panel lives in the code pane, so show that
+  // pane (and the panel) instead of toggling something hidden.
+  const handleErrorsButton = useCallback(() => {
+    if (hideCode) {
+      showCode();
       setShowCompilerOutput(true);
       return;
     }
     handleToggleCompilerOutput();
-  }, [narrow, filePaneOnly, mobileView, showCompilerOutput, setMobileView, handleToggleCompilerOutput]);
+  }, [hideCode, showCode, handleToggleCompilerOutput]);
 
   // The file pane toggle (header button and shortcut). Reads the state from a
   // ref, so a second toggle before the re-render still flips it back. Only a
@@ -824,8 +846,9 @@ export function EditorLayout({
   };
   const selectFile = (path: string) => {
     closeNarrowPane();
-    if (showHistory) setHistorySelectedFile(path);
-    else handleOpenFile(path);
+    if (showHistory) return setHistorySelectedFile(path);
+    showCode();
+    handleOpenFile(path);
   };
 
   const headerTools: EditorHeaderTools = {
@@ -889,6 +912,7 @@ export function EditorLayout({
         onCompileModeChange={setCompileMode}
         onCompile={triggerCompile}
         onHistory={!readOnly ? handleToggleHistory : undefined}
+        onFind={activeFilePath && !activeBinary && !showHistory ? handleFind : undefined}
         filePaneCollapsed={sidebarCollapsed}
         onToggleFilePane={toggleFilePane}
       />}
@@ -1060,7 +1084,10 @@ export function EditorLayout({
                       files={currentProject.files}
                       activeFilePath={activeFilePath}
                       live={liveSource}
-                      onJump={goToSource}
+                      onJump={(...match) => {
+                        showCode();
+                        goToSource(...match);
+                      }}
                     />
                   ) : (
                     <FileTree
@@ -1164,7 +1191,7 @@ export function EditorLayout({
               order={2}
               defaultSize={editorSize}
               minSize={20}
-              className={cx("p-2", !narrow && "pr-0", hideCode && "hidden")}
+              className={cx("p-2", !hidePreview && "pr-0", hideCode && "hidden", hidePreview && ONLY_PANE)}
             >
               <PanelGroup direction="vertical" autoSaveId="editor-vertical">
                 <Panel id="editor-code" order={1} defaultSize={showCompilerOutput ? 70 : 100} minSize={30}>
@@ -1218,7 +1245,7 @@ export function EditorLayout({
             <ResizeHandle
               orientation="vertical"
               label="Resize code and preview"
-              hidden={narrow}
+              hidden={hideCode || hidePreview}
               variant="gutter"
             />
             <Panel
@@ -1226,15 +1253,15 @@ export function EditorLayout({
               order={3}
               defaultSize={mainSize - editorSize}
               minSize={20}
-              className={cx("p-2", !narrow && "pl-0", hidePreview && "hidden")}
+              className={cx("p-2", !hideCode && "pl-0", hidePreview && "hidden", hideCode && ONLY_PANE)}
             >
               <PreviewPanel
                 error={error}
                 compiling={compiling}
                 pages={pages}
                 doc={doc}
-                onPageClick={sourceJump.onPageClick}
-                textAt={sourceJump.onPageClick ? textAt : undefined}
+                onPageClick={hideCode ? undefined : sourceJump.onPageClick}
+                textAt={!hideCode && sourceJump.onPageClick ? textAt : undefined}
                 reveal={sourceJump.reveal}
               />
             </Panel>
