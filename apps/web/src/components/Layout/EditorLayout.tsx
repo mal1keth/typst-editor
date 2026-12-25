@@ -286,7 +286,7 @@ export function EditorLayout({
 
   const activeBinary = !!activeFilePath && isBinaryPath(activeFilePath);
   const loadKey = `${projectId}|${shareToken ?? ""}|${templateSlug ?? ""}`;
-  const { error, compiling, diagnostics, clearDiagnostics, pages, doc, triggerCompile, jumpFromClick, locateCursor, textAt } =
+  const { error, compiling, diagnostics, clearDiagnostics, pages, doc, triggerCompile, jumpFromClick, locateCursor, textAt, otherReferences } =
     useTypstCompiler(
       projectId,
       activeBinary ? null : activeFilePath,
@@ -803,6 +803,14 @@ export function EditorLayout({
   useEffect(() => {
     if (narrow && showHistory) setSidebarCollapsed(true);
   }, [narrow, showHistory]);
+  const { showInPreview } = sourceJump;
+  const handleShowInPreview = useCallback(
+    (offset: number, getText: () => string) => {
+      if (narrow) setMobileView("preview");
+      showInPreview(offset, getText);
+    },
+    [narrow, setMobileView, showInPreview],
+  );
   const goToSource = (path: string, offset: number, compiledText: string) => {
     closeNarrowPane();
     if (narrow) setMobileView("code");
@@ -1171,6 +1179,8 @@ export function EditorLayout({
                     jumpTo={sourceJump.jumpTo}
                     onJumpApplied={sourceJump.onJumpApplied}
                     onCursorActivity={sourceJump.onCursorActivity}
+                    onShowInPreview={handleShowInPreview}
+                    otherReferences={otherReferences}
                     onPasteFiles={!readOnly && !shareToken && !templateSlug ? handlePasteFiles : undefined}
                   />
                   )}

@@ -66,7 +66,9 @@ export type Expectation =
   | { type: "lines"; lines: TargetLine[] }
   | { type: "fence"; rawFrom: number; rawTo: number }
   | { type: "replace" }
-  | { type: "insert" };
+  | { type: "insert" }
+  /** The span is a `#set` rule in markup, added or changed. */
+  | { type: "setRule" };
 
 export interface EditPart {
   span: EditSpan;
@@ -708,10 +710,16 @@ function blockProblem(
   return `block structure changed: [${lostKinds}] -> [${bornKinds}]`;
 }
 
-/** Code statements and labels, by kind and text: an edit must not add, drop or change any. */
-function scopeSignature(root: TNode, text: string): string {
+/** Is `n` a `#set` rule in markup within [from, to]? */
+function isSetRuleIn(n: TNode, parent: TNode | null, from: number, to: number): boolean {
+  return n.kind === "SetRule" && parent?.kind === "Markup" && from <= n.from && n.to <= to;
+}
+
+/** Code statements and labels, by kind and text, but for `#set` rules in `own`: an edit must not add, drop or change any. */
+function scopeSignature(root: TNode, text: string, own: Array<[number, number]>): string {
   const out: string[] = [];
-  walk(root, (n) => {
+  walk(root, (n, parent) => {
+    if (own.some(([from, to]) => isSetRuleIn(n, parent, from, to))) return;
     if (CODE_STATEMENTS.has(n.kind) || n.kind === "Label") out.push(`${n.kind}:${text.slice(n.from, n.to)}`);
   });
   return out.join("\n");
@@ -819,11 +827,19 @@ function validateParsed({ before, after, beforeRoot, afterRoot, info, broken, ba
       if (hit?.parent?.kind !== "Markup" || first?.kind !== "RawDelim" || first.to - first.from < 3) {
         return fail("the fence is not one raw block");
       }
+    } else if (e.type === "setRule") {
+      const rule = findNode(afterRoot, (n) => n.kind === "SetRule" && p.span.afterFrom <= n.from && n.to <= p.span.afterTo);
+      if (rule?.parent?.kind !== "Markup") return fail("a rule can't go here");
+      // A label belongs to what comes before it.
+      const next = rule.parent.children.slice(rule.parent.children.indexOf(rule.node) + 1).find((n) => n.kind !== "Space");
+      if (next?.kind === "Label") return fail("a rule can't go before a label");
     }
   }
 
   // Code statements and labels are never added, removed or changed.
-  if (scopeSignature(beforeRoot, before) !== scopeSignature(afterRoot, after)) {
+  const rules = info.parts.filter((p) => p.expect.type === "setRule").map((p) => p.span);
+  const signatureBefore = scopeSignature(beforeRoot, before, rules.map((s) => [s.beforeFrom, s.beforeTo]));
+  if (signatureBefore !== scopeSignature(afterRoot, after, rules.map((s) => [s.afterFrom, s.afterTo]))) {
     return fail("the edit changes a code statement or a label");
   }
 

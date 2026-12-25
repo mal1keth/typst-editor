@@ -11,6 +11,7 @@ import { compilerWasmUrl } from "@/lib/typst-wasm";
 import { BUNDLED_FONT_FILES, TEXT_FONT_FILES, TEXT_FONT_URLS, bundledFontUrl } from "./textFonts";
 import { createJumpState, type RawJump } from "./jumpState";
 import type { WorkerPerf, WorkerResource } from "@/lib/perf";
+import { findReferences } from "@/lib/references";
 import { FilesPrefetch, filesAllUrl, fetchFilesAll, type FilesAll } from "./filesPrefetch";
 import { PackagePrefetcher, PrefetchingPackageRegistry, scanPackageImports } from "./packagePrefetch";
 
@@ -409,6 +410,9 @@ async function handleMessage(e: MessageEvent) {
     } else if (msg.type === "jump-cursor") {
       const positions = jump.cursor(rawCompiler(compiler), msg.id, msg.path, msg.offset, msg.text);
       self.postMessage({ id: msg.id, type: "located", positions });
+    } else if (msg.type === "references") {
+      const names = [...jump.sources].flatMap(([path, text]) => (path === msg.except ? [] : findReferences(path, text)));
+      self.postMessage({ id: msg.id, type: "references", names: [...new Set(names)] });
     } else if (msg.type === "init") {
       await ensureCompiler(perf);
     }

@@ -25,6 +25,7 @@ const RULES: [RegExp, RefusalCategory][] = [
   [/^maths identifier /, "maths"],
   [/splits a character/, "character"],
   [/code statement|not in markup/, "code"],
+  [/^a rule /, "structure"],
   [/\blabel\b/, "label"],
   [/only a marker|is a list item|is a heading/, "marker"],
   [/blank line|only whitespace/, "nothing"],

@@ -11,7 +11,7 @@ import { syntaxTree } from "@codemirror/language";
 import { Prec, type Extension } from "@codemirror/state";
 import { EditorView, keymap } from "@codemirror/view";
 import { isImagePath } from "@/lib/fileKinds";
-import { findLabels } from "./formatCommands";
+import { findLabels } from "@/lib/references";
 import { TYPST_FUNCTIONS } from "./typstFunctions";
 
 export interface ProjectPaths {

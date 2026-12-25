@@ -66,6 +66,7 @@ interface WorkerReply {
   positions?: PreviewPosition[];
   box?: TextBox | null;
   unsupported?: boolean;
+  names?: string[];
 }
 
 /** Ids for snapshots when perf is off: unique and increasing across LiveDocs (the preview decides which pages are current by artifactId). */
@@ -506,7 +507,14 @@ export function useTypstCompiler(
     });
   }, []);
 
+  /** The labels and bibliography entries in the project's files other than the open one. */
+  const otherReferences = useCallback(
+    () => sendToWorker({ type: "references", except: activeFilePathRef.current }, 5000).then((r) => r.names ?? [], () => []),
+    [],
+  );
+
   return {
+    otherReferences,
     error,
     compiling,
     diagnostics,
