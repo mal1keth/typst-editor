@@ -1,0 +1,102 @@
+// LaTeX import (docs/latex-import.md). The checks it shares with the zip import are in zip.test.ts.
+import { existsSync, readFileSync } from "node:fs";
+import { join } from "node:path";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { authCookie } from "../../src/auth.js";
+import { createGuest, createUser, openDb, projectDir, type Db } from "../../src/db.js";
+import { request, type Res } from "../../src/http.js";
+import { startServer, stopAll, type TestServer } from "../../src/server.js";
+import { makeZip } from "../../src/zip.js";
+
+const PNG = Buffer.from(
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==",
+  "base64",
+);
+
+let server: TestServer;
+let db: Db;
+let cookie: string;
+
+beforeAll(async () => {
+  server = await startServer();
+  db = openDb(server);
+  cookie = await authCookie(createUser(db, "Owner"));
+}, 90_000);
+
+afterAll(async () => {
+  db?.close();
+  await stopAll();
+});
+
+const projectCount = (): number => (db.prepare("SELECT count(*) AS n FROM projects").get() as { n: number }).n;
+
+function importLatex(body: Buffer | string, query = "", headers: Record<string, string> = {}, as = cookie): Promise<Res> {
+  return request(server, "POST", `/api/projects/import-latex${query}`, {
+    cookie: as,
+    headers: { "content-type": "application/octet-stream", ...headers },
+    body,
+  });
+}
+
+interface Imported {
+  id: string;
+  name: string;
+  mainFile: string;
+  report: string[];
+}
+
+const doc = (body: string) => `\\documentclass{article}\n\\title{On $x$ and y}\n\\begin{document}\n\\maketitle\n${body}\n\\end{document}\n`;
+
+describe("LaTeX import", () => {
+  it("makes a Typst project from a zip and reports what it could not convert", async () => {
+    const res = await importLatex(
+      makeZip([
+        { name: "paper/main.tex", data: doc("\\input{sec/one}\n\\includegraphics{img/dot.png}\n\\strange") },
+        { name: "paper/sec/one.tex", data: "\\section{One}\nText with \\emph{stress}." },
+        { name: "paper/img/dot.png", data: PNG },
+        { name: "paper/unused.log", data: "x" },
+      ]),
+    );
+    expect(res.status).toBe(201);
+    const p = res.json<Imported>();
+    expect([p.name, p.mainFile]).toEqual(["On x and y", "main.typ"]);
+    expect(p.report).toEqual(["The command `\\strange` (main.tex, line 7)"]);
+    const file = (path: string) => readFileSync(join(projectDir(server, p.id), path));
+    expect(file("main.typ").toString()).toContain("= One\n\nText with _stress_.");
+    expect(file("img/dot.png").equals(PNG)).toBe(true);
+    expect(file("import-report.md").toString()).toContain("strange");
+    expect(existsSync(join(projectDir(server, p.id), "unused.log"))).toBe(false);
+  });
+
+  it("takes one .tex file, and ?name wins over the title", async () => {
+    const res = await importLatex(doc("Hello."), "?name=Mine");
+    expect(res.status).toBe(201);
+    const p = res.json<Imported>();
+    expect([p.name, p.report]).toEqual(["Mine", []]);
+  });
+
+  it("refuses what it can't convert and leaves no project", async () => {
+    const before = projectCount();
+    const none = await importLatex(makeZip([{ name: "notes.txt", data: "hello" }]));
+    expect([none.status, none.json()]).toEqual([
+      400,
+      { error: "No LaTeX document found: no file has \\documentclass" },
+    ]);
+    const endless = await importLatex(doc("\\def\\a{x\\a\\a}\\a"));
+    expect([endless.status, endless.json()]).toEqual([400, { error: "The document's macros expand without end" }]);
+    const outside = await importLatex(makeZip([{ name: "main.tex", data: doc("x") }, { name: "../x.tex", data: "x" }]));
+    expect(outside.status).toBe(400);
+    expect((await importLatex(doc("x"), "", { "sec-fetch-site": "cross-site" })).status).toBe(403);
+    expect(projectCount()).toBe(before);
+  });
+
+  it("holds a guest to the guest limits", async () => {
+    const guest = await authCookie(createGuest(db));
+    const big = makeZip([
+      { name: "main.tex", data: doc("x") },
+      { name: "big.png", data: Buffer.alloc(5 * 1024 * 1024 + 1, 7) },
+    ]);
+    const res = await importLatex(big, "", {}, guest);
+    expect([res.status, res.json<{ code: string }>().code]).toEqual([413, "guest_file_limit"]);
+  });
+});

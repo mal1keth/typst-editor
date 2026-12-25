@@ -2,7 +2,7 @@
 
 Someone brings a `.tex` file, or a zip of a LaTeX project, and gets a new project in Typst that compiles in the editor, reads like the original and is pleasant to edit.
 
-Status: the converter is here. The server route and the screen follow.
+Status: the converter and its server route, `POST /api/projects/import-latex`, are here. The screen follows.
 
 ## Build or reuse
 

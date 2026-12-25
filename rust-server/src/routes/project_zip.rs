@@ -532,12 +532,15 @@ impl ImportLimits {
     }
 }
 
-/// What `read_archive` found: the files (after the strip), the stripped top folder, the main file.
+/// An upload to make a project from: the files (after the strip), the stripped top folder, which names
+/// the project, and the main file.
 #[derive(Debug)]
 pub struct Archive {
     pub files: Vec<(String, Vec<u8>)>,
     pub stripped: Option<String>,
     pub main_file: String,
+    /// What a conversion has to tell the user.
+    pub report: Vec<String>,
 }
 
 fn zip_time(t: SystemTime) -> ZipTime {
@@ -672,9 +675,29 @@ pub fn read_archive(bytes: &[u8], limits: ImportLimits) -> Result<Archive, AppEr
     read_archive_counted(bytes, limits, &mut 0)
 }
 
-/// As `read_archive`; `inflated` receives the bytes inflated so far, on success and on failure
-/// (D-325.3): at most `max_file_bytes + 1` for the entry that is refused.
+/// As `read_archive`; `inflated` as in `unzip`.
 pub fn read_archive_counted(bytes: &[u8], limits: ImportLimits, inflated: &mut u64) -> Result<Archive, AppError> {
+    let (files, stripped) = unzip(bytes, limits, inflated)?;
+    let main_file = if files.iter().any(|(n, _)| n == "main.typ") {
+        "main.typ".to_owned()
+    } else {
+        files
+            .iter()
+            .map(|(n, _)| n)
+            .filter(|n| n.ends_with(".typ"))
+            .min_by(|a, b| (a.matches('/').count(), a.as_bytes()).cmp(&(b.matches('/').count(), b.as_bytes())))
+            .cloned()
+            .ok_or_else(|| bad("The archive has no .typ file"))?
+    };
+    Ok(Archive { files, stripped, main_file, report: Vec::new() })
+}
+
+type Files = Vec<(String, Vec<u8>)>;
+
+/// The files of an archive and the folder they were all in, which is taken off their names. `inflated`
+/// receives the bytes inflated so far, on success and on failure (D-325.3): at most `max_file_bytes + 1`
+/// for the entry that is refused.
+pub fn unzip(bytes: &[u8], limits: ImportLimits, inflated: &mut u64) -> Result<(Files, Option<String>), AppError> {
     let not_zip = || bad("Not a zip archive");
     let mut zip = ZipArchive::new(Cursor::new(bytes)).map_err(|_| not_zip())?;
     let listed = central_names(bytes);
@@ -748,18 +771,7 @@ pub fn read_archive_counted(bytes: &[u8], limits: ImportLimits, inflated: &mut u
             stripped = Some(top);
         }
     }
-    let main_file = if files.iter().any(|(n, _)| n == "main.typ") {
-        "main.typ".to_owned()
-    } else {
-        files
-            .iter()
-            .map(|(n, _)| n)
-            .filter(|n| n.ends_with(".typ"))
-            .min_by(|a, b| (a.matches('/').count(), a.as_bytes()).cmp(&(b.matches('/').count(), b.as_bytes())))
-            .cloned()
-            .ok_or_else(|| bad("The archive has no .typ file"))?
-    };
-    Ok(Archive { files, stripped, main_file })
+    Ok((files, stripped))
 }
 
 fn archive_name(project_name: &str) -> String {
@@ -862,6 +874,18 @@ async fn import_zip(
     Query(q): Query<HashMap<String, String>>,
     body: Bytes,
 ) -> Result<(StatusCode, Json<Value>), AppError> {
+    let (project, _) = import(state, headers, q, body, read_archive_counted).await?;
+    Ok((StatusCode::CREATED, Json(project)))
+}
+
+/// Makes a project of what `read` finds in the body. Returns it with `read`'s report.
+pub async fn import(
+    state: AppState,
+    headers: HeaderMap,
+    q: HashMap<String, String>,
+    body: Bytes,
+    read: fn(&[u8], ImportLimits, &mut u64) -> Result<Archive, AppError>,
+) -> Result<(Value, Vec<String>), AppError> {
     check_same_origin(&headers, &state.config.cors_origin)?;
     let s = require_auth(&state, &headers).await?;
     if !zip_content_type(&headers) {
@@ -881,7 +905,7 @@ async fn import_zip(
     let limits = ImportLimits::for_caller(s.is_guest);
     let mut inflated = 0u64;
     let (archive, inflated) = blocking(move || {
-        let r = read_archive_counted(&body, limits, &mut inflated).and_then(|archive| {
+        let r = read(&body, limits, &mut inflated).and_then(|archive| {
             // D-444.5, before anything is charged or written.
             archive.files.iter().try_for_each(|(path, _)| check_path_length(path))?;
             Ok(archive)
@@ -914,7 +938,7 @@ async fn import_zip(
     let reservation = crate::quota::reserve(&state.db, &state.storage, &s.user_id, cost).await??;
     state
         .write_budget
-        .take(&s.user_id, s.is_guest, total.saturating_sub(WRITE_MIN_CHARGE))
+        .take(&s.user_id, s.is_guest, total.max(inflated).saturating_sub(WRITE_MIN_CHARGE))
         .map_err(refusal)?;
     let name = match query_name {
         Some(n) => n.to_owned(),
@@ -941,7 +965,7 @@ async fn import_zip(
     })
     .await?;
     state.thumbnails.notify_project_changed(&id);
-    Ok((StatusCode::CREATED, Json(project_value(&project)?)))
+    Ok((project_value(&project)?, archive.report))
 }
 
 #[cfg(test)]
