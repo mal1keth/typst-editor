@@ -7,16 +7,19 @@ export type LiveSource = () => { text: string | null; cursor: number };
 
 /**
  * Reads the project's text files by path: from the server once, and again when the file list changes, with the
- * files opened since then as this editor last had them.
+ * files opened since then as this editor last had them. The second value says why files are still missing, if they are.
  */
 export function useProjectTexts(url: string, files: readonly FileEntry[], activeFilePath: string | null, live: LiveSource) {
   const [fetched, setFetched] = useState<ReadonlyMap<string, string>>(new Map());
+  const [missing, setMissing] = useState("Loading the project's files…");
   const opened = useRef(new Map<string, string>());
 
   useEffect(() => {
     let stale = false;
     void fetchFilesAll(url).then((data) => {
-      if (!data || stale) return;
+      if (stale) return;
+      if (!data) return setMissing("The project's other files could not be loaded.");
+      setMissing("");
       opened.current.clear();
       setFetched(new Map(data.files.filter((f) => !f.binary).map((f) => [f.path, f.content])));
     });
@@ -37,5 +40,5 @@ export function useProjectTexts(url: string, files: readonly FileEntry[], active
     const timer = setInterval(read, 400);
     return () => clearInterval(timer);
   }, [read]);
-  return read;
+  return [read, missing] as const;
 }

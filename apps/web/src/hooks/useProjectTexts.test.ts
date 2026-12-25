@@ -16,7 +16,7 @@ it("keeps the last text of a file that was left, until the server's texts are re
   const live = () => ({ text, cursor: 0 });
   let read!: () => ReadonlyMap<string, string>;
   const Probe = ({ files, active }: { files: FileEntry[]; active: string }) => {
-    read = useProjectTexts("/files", files, active, live);
+    [read] = useProjectTexts("/files", files, active, live);
     return null;
   };
   const root = createRoot(document.createElement("div"));
