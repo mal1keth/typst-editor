@@ -479,8 +479,8 @@ export const FileTree = memo(function FileTree({
 
   return (
     <div className="flex h-full flex-col">
-      <div className="flex h-10 shrink-0 items-center justify-between border-b border-hairline pr-1 pl-3">
-        <h2 className="text-[13px] leading-5 font-medium text-ink">Files</h2>
+      <h2 className="sr-only">Files</h2>
+      <div className="flex h-10 shrink-0 items-center justify-end border-b border-hairline pr-1 pl-3 empty:hidden">
         {(onCreateFile || onUploadFiles) && (
           <div className="flex gap-0.5">
             {onUploadFiles && (

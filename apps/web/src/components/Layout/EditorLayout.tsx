@@ -3,6 +3,7 @@ import { Panel, PanelGroup } from "react-resizable-panels";
 import { Link, useSearchParams } from "react-router";
 import { EditorPanel, type EditorHandle } from "@/components/Editor/EditorPanel";
 import { CompilerOutputPanel } from "@/components/Editor/CompilerOutputPanel";
+import { PopupWindow } from "@/components/Preview/PopupWindow";
 import { PreviewPanel } from "@/components/Preview/PreviewPanel";
 import { FileTree } from "@/components/FileTree/FileTree";
 import { OutlinePanel } from "@/components/Outline/OutlinePanel";
@@ -740,7 +741,27 @@ export function EditorLayout({
 
   const isGuestOrAnonymous = useAuthStore((s) => !s.user || s.user.isGuest);
   const narrow = useMediaQuery(NARROW_QUERY);
-  const sourceJump = useSourceJump({ jumpFromClick, locateCursor, allFiles, activeFilePath, handleOpenFile, narrow, showHistory });
+  // The window the preview is in while it has one of its own.
+  const [popup, setPopup] = useState<Window | null>(null);
+  const openPopup = useCallback(() => {
+    const opened = window.open("", "", "popup,width=800,height=1000");
+    setPopup(opened);
+    setExportError(opened ? null : "The browser blocked the preview's window. Allow pop-ups for this site, then try again.");
+  }, []);
+  const closePopup = useCallback(() => setPopup(null), []);
+  useEffect(() => {
+    if (!popup) return;
+    const close = () => popup.close();
+    // A choice of panes takes the preview back.
+    const stop = panesChoice.subscribe(close);
+    window.addEventListener("pagehide", close);
+    return () => {
+      stop();
+      window.removeEventListener("pagehide", close);
+      close();
+    };
+  }, [popup]);
+  const sourceJump = useSourceJump({ jumpFromClick, locateCursor, allFiles, activeFilePath, handleOpenFile, narrow: narrow && !popup, showHistory });
   noteActivityRef.current = sourceJump.noteEditorActivity;
   onMismatchRef.current = (path, serverText) => {
     remountEditorWith(serverText);
@@ -770,7 +791,7 @@ export function EditorLayout({
   const filePaneOnly = narrow && !sidebarCollapsed;
   // Wide windows do the same for the View menu's Panes; a custom header has no such menu.
   const storedPanes = useSyncExternalStore(panesChoice.subscribe, panesChoice.get);
-  const panes = narrow ? mobileView : header ? "both" : storedPanes;
+  const panes = popup ? "code" : narrow ? mobileView : header ? "both" : storedPanes;
   const hideCode = filePaneOnly || panes === "preview";
   const hidePreview = filePaneOnly || panes === "code";
   const showCode = useCallback(() => {
@@ -841,11 +862,13 @@ export function EditorLayout({
   const { showInPreview } = sourceJump;
   const handleShowInPreview = useCallback(
     (offset: number, getText: () => string) => {
-      if (narrow) setMobileView("preview");
-      else if (hidePreview) panesChoice.set("both");
+      if (!popup) {
+        if (narrow) setMobileView("preview");
+        else if (hidePreview) panesChoice.set("both");
+      }
       showInPreview(offset, getText);
     },
-    [narrow, hidePreview, setMobileView, showInPreview],
+    [popup, narrow, hidePreview, setMobileView, showInPreview],
   );
   const goToSource = (path: string, offset: number, compiledText: string) => {
     closeNarrowPane();
@@ -896,8 +919,33 @@ export function EditorLayout({
   const mainSize = sidebarCollapsed ? 100 : 100 - sidebarSize;
   const editorSize = mainSize * (isTemplateLayout ? 0.4 : 0.5);
 
+  const preview = (
+    <PreviewPanel
+      error={error}
+      compiling={compiling}
+      pages={pages}
+      doc={doc}
+      onPageClick={
+        popup && filePaneOnly
+          ? (...click) => {
+              closeNarrowPane();
+              sourceJump.onPageClick?.(...click);
+            }
+          : hideCode ? undefined : sourceJump.onPageClick
+      }
+      textAt={(popup || !hideCode) && sourceJump.onPageClick ? textAt : undefined}
+      reveal={sourceJump.reveal}
+      onPopOut={narrow || popup ? undefined : openPopup}
+    />
+  );
+
   return (
     <div className="flex h-screen flex-col bg-ground text-ink">
+      {popup && (
+        <PopupWindow popup={popup} title={currentProject.name} onClose={closePopup}>
+          {preview}
+        </PopupWindow>
+      )}
       {header ? header(headerTools) : <Toolbar
         projectName={currentProject.name}
         githubLinked={!!currentProject.githubRepoFullName}
@@ -1013,7 +1061,7 @@ export function EditorLayout({
             onShowHistory={!readOnly && !shareToken ? handleShowFileHistory : undefined}
           />
         ))}
-      {narrow && !filePaneOnly && activeFilePath && !showHistory && (
+      {narrow && !popup && !filePaneOnly && activeFilePath && !showHistory && (
         <div className="flex shrink-0 border-b border-hairline bg-ground px-3 py-2">
           <SegmentedControl
             label="View"
@@ -1266,15 +1314,7 @@ export function EditorLayout({
               minSize={20}
               className={cx("p-2", !hideCode && "pl-0", hidePreview && "hidden", hideCode && ONLY_PANE)}
             >
-              <PreviewPanel
-                error={error}
-                compiling={compiling}
-                pages={pages}
-                doc={doc}
-                onPageClick={hideCode ? undefined : sourceJump.onPageClick}
-                textAt={!hideCode && sourceJump.onPageClick ? textAt : undefined}
-                reveal={sourceJump.reveal}
-              />
+              {!popup && preview}
             </Panel>
           </>
         ) : (
