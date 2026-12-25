@@ -146,7 +146,8 @@ Numbers are constants in the named files unless ws-limits.md lists an environmen
     TooCostly) once it holds more than `max(2 × hard_structs, 65,536)` structs or `max(2 × max_new_ranges, 65,536)`
     delete ranges (the floor keeps a tiny configured ceiling enforceable by the ceiling check). The history queue
     holds at most 64 jobs per document; a full queue merges a Save into the last queued Save (old text of the
-    first, new text of the last); restores are never merged. D-209: the queued text bytes of ALL documents together are bounded by `YJS_HISTORY_PROCESS_MAX_BYTES`
+    first, new text of the last), and a Restore into the last queued Restore. The queued text is also bounded per
+    document (`YJS_HISTORY_QUEUE_MAX_BYTES`, 64 MiB, D-135). D-209: the queued text bytes of ALL documents together are bounded by `YJS_HISTORY_PROCESS_MAX_BYTES`
     (default 128 MiB, counted in the memory ledger); over it a job merges as above or, with nothing to merge into, is dropped
     with a WARN (its text is still saved). Each record's time is charged to the process bucket.
     Frames refused Invalid or TooCostly are charged their full scan (D-108.1).
@@ -217,8 +218,9 @@ Numbers are constants in the named files unless ws-limits.md lists an environmen
 | Cause | Sender | Other sockets | Document |
 |---|---|---|---|
 | validation, ownership | 1008 with the reason | – | – |
-| cost (count, estimate or kill), HARD, memory; the identity's first strike in 5 min, and no reset of this document in the last 10 s | 1013 "Document reset; reconnect" | the same | saved, dropped; the next open gets a new lineage |
-| the same causes otherwise (a second strike, or within 10 s of the last reset) | 1013 "Update too costly to apply; reconnect" | – | – |
+| cost (count, estimate or kill); the identity's first strike in 5 min, and no reset of this document in the last 10 s | 1013 "Update too costly to apply; document reset" (D-133) | 1013 "Document reset; reconnect" | saved, dropped; the next open gets a new lineage |
+| cost otherwise (a second strike, or within 10 s of the last reset) | 1013 "Update too costly to apply; reconnect" | – | – |
+| HARD, memory (no strike) | 1013 "Document too large; reconnect" (D-207) | 1013 "Document reset; reconnect", if none in the last 10 s | as for cost |
 | budget (debt, cooldown, process shed) | 1013 "Too many costly changes; slow down" (1008 after 3 in 5 min) | – | – |
 | an apply process busy past the job deadline | 1013 "Server busy; reconnect" | – | – |
 
@@ -235,7 +237,7 @@ Numbers are constants in the named files unless ws-limits.md lists an environmen
 ## 5. Measured
 
 One release build, under HEAVY_EXCLUSIVE, on the macOS M1 Pro (8 cores, 16 GB),
-2026-12-18. The 1-minute load was 3-8 before each file (`uptime` is in the report). The latency rows ran under the `taskpolicy -c background`
+2026-12-18. The 1-minute load was 3-8 before each file. The latency rows ran under the `taskpolicy -c background`
 emulation. It measured **2.76× (one thread) and 5.39× (four concurrent threads)** slower than unclamped, with a box
 capacity of 1.38 ps-CPU-s/s. Every other row ran at the machine's own speed. Honest typists are v3 unless a row says v2 (D-223).
 Attackers and flooders are v2 JSON, as before. `YJS_APPLY_WORKERS=2`, 60 s of attack, 6 attacker identities, and 3

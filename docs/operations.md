@@ -1,17 +1,19 @@
 # Running the server
 
-For whoever runs the production server. Every environment variable, with its default and what raising or lowering it
-does, is in [`rust-server/docs/ws-limits.md`](../rust-server/docs/ws-limits.md#every-operator-facing-environment-variable-l0).
-`docker-compose.yml` passes on only the variables it names. How the collaboration server protects itself is in
+For whoever runs the production server. The limits an operator can set, with their defaults and what raising or lowering them
+does, are in [`rust-server/docs/ws-limits.md`](../rust-server/docs/ws-limits.md#every-operator-facing-environment-variable-l0).
+**`docker-compose.yml` passes on only the variables it names.** Add any other to its `environment:` list first, or the
+container won't see it. How the collaboration server protects itself is in
 [`rust-server/docs/ws-port.md`](../rust-server/docs/ws-port.md). D-numbers are in
 [`phase-r-decisions.md`](phase-r-decisions.md).
 
 ## Rules
 
 - **Never run two servers on one data volume** (D-058.6): both would hold the same documents and overwrite each other.
-- **A rollback is the previous image tag** on the same volume. The data path stays `/app/apps/server/data`.
+- **Before a deploy, tag the running image** (`docker tag <image> <name>:previous`). Compose builds without a tag, and a
+  rollback is that image on the same volume. The data path stays `/app/apps/server/data`.
 - **For a consistent backup** of `db.sqlite`, run `sqlite3 db.sqlite ".backup ..."` on the live file. Copy `projects/`,
-  `thumbnails/` and `recovery/` with it; leave out `.write-tmp/`.
+  `thumbnails/`, `recovery/` and `.env` (its `JWT_SECRET` keeps people signed in) with it; leave out `.write-tmp/`.
 
 ## Settings to choose for the machine
 
@@ -36,7 +38,7 @@ does, is in [`rust-server/docs/ws-limits.md`](../rust-server/docs/ws-limits.md#e
 | Refusal | Answer |
 |---|---|
 | Account quota, HTTP | 413 `quota_exceeded`, "Storage limit reached: your documents and their edit history can use up to N MB. …" (D-444.10) |
-| Account quota, live save | the document's sockets close 1009, "Storage limit reached. Delete files or documents to free space." |
+| Account quota, live save | the document's sockets close 1009, "Storage limit reached. Delete documents to free space." |
 | Too little free disk | 507 `disk_full`; live saves are not refused by it (D-444.7) |
 | Too many projects | 403 `project_limit` |
 
@@ -44,17 +46,16 @@ does, is in [`rust-server/docs/ws-limits.md`](../rust-server/docs/ws-limits.md#e
 
 - **A large change made offline can be refused.** The cost bounds refuse one merge of tens of thousands of fragments.
   After 3 refusals in a row the web client stops and offers the tab's text for download; autosave stays off, because a
-  whole-file save could overwrite others' newer text (D-120). A tab that is offline at the third refusal is not offered it.
+  whole-file save could overwrite others' newer text (D-120).
 - **Holders of one share link share its cooldown** (D-086, the owner's choice): one misbehaving holder locks the others
   out for 5 minutes. Counting per session instead would allow unlimited resets.
-- **An open socket outlives its link.** Expiry and maximum uses are checked at connect only. Revoking a link closes its
-  sockets at once (D-079, D-088).
+- **A socket on an expired link or sign-in closes within 15 s** (`ACCESS_SWEEP_MS`, D-405), not at once. Revoking a link
+  closes its sockets at once (D-079, D-088).
 - **Uploads behind one IP share 16 MiB of unfinished frames** (D-121.2c); more wait or are evicted, then reconnect. An
   attacker whose every IP trickles faster than an honest upload can still evict that upload (D-208), and pays for it in
   bandwidth.
 - **A writer that alternates edits and sockets it never reads** can hold memory for one stall window, 30 s (D-109). The
   ledger counts it.
-- **A writer turned reader** with more than 256 KiB unsent can be closed 1009 when it reconnects (D-109).
 - **Latency under a sustained attack** passes its target at `YJS_PROCESS_BUDGET_CORES=2` and misses it by a little at 4,
   on a slowed-down laptop (D-128, `ws-port.md` §5). It has not been measured on the VPS. That run comes before turning on
   `YJS_SHED_LAG_MS`.
@@ -67,6 +68,9 @@ project folder or by a hung sync, the save waits at most 1 s (D-076 amended, D-0
 were already waiting when the shutdown began, and for GC, reset and compaction saves). Then, instead of
 writing the live file, it writes the unsaved text to a recovery file outside the project tree,
 atomically (temp file, fsync, rename; the directories are fsynced too). The live file is not touched.
+The same happens when a document's last save, at shutdown or when it unloads, is refused by the quota or fails
+(D-447). Those files are limited to `RECOVERY_OWNER_MAX_MB` (64) per account; past that, or with too little free disk,
+the log has an ERROR "no recovery file written" and the edits since the last save are lost (D-448).
 
 **Where.** `DATA_DIR/recovery/<projectId>/`, which in the image is
 `/app/apps/server/data/recovery/<projectId>/` (the `app-data` volume):
@@ -85,9 +89,8 @@ are the half-written copies, and the live files are intact.
 **How the owner learns one exists.** The editor shows the project's owner and its account collaborators
 a notice for a recovery file of the open file, with a download button and a discard button (discard
 deletes the file and its sidecar). Share links and read-only viewers see nothing. The operator can
-also read the server log. The shutdown writes one WARN
-line per file ("Yjs: shutdown could not take the guard of project … unsaved edits of "…" written to
-recovery file …"), and every start logs one WARN line per recovery file still there ("Yjs: recovery
+also read the server log. Writing one logs a WARN
+("Yjs: final save …: wrote the text of "…" in project … to a recovery file at …"), and every start logs one WARN line per recovery file still there ("Yjs: recovery
 file for "…" in project … at … (… s old): unsaved edits from a shutdown") and per `.tmp` leftover
 ("Yjs: incomplete recovery file … may hold the only copy of unsaved edits"). After every restart, check the
 log:
@@ -129,8 +132,8 @@ Then either:
 docker compose exec app sh -c 'd=/app/apps/server/data; cp "$d/recovery/<projectId>/<name>.<ms>.typ" "$d/projects/<projectId>/<path>"'
 ```
 
-  (or `PUT /api/projects/<projectId>/files/<path>` with the text as `{"content": …}`, again with the
-  file closed). A direct copy makes no History entry.
+  (or `PUT /api/projects/<projectId>/files/<path>` with the text as `{"content": …}`, which also works while
+  the file is open, D-300). A direct copy makes no History entry.
 
 **Then delete it**, or the startup log repeats it until it expires:
 

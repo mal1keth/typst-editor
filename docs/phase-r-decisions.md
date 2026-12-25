@@ -571,16 +571,21 @@ The benchmark of yrs against Yjs, before and after each of the five patches: `gi
   reloads the mirror lazily from main, with no journal. Why: an apply cannot be cancelled and a Rust thread cannot be
   killed, so only a process can be stopped half way. Main applies only what the mirror applied, and both are built from
   the same bytes, so a killed frame was applied nowhere and main can always rebuild the mirror. Each live document has
-  its own OS thread, so a long apply never blocks the async workers or the database's thread pool.
+  its own OS thread, so a long apply never blocks the async workers or the database's thread pool. yrs is deterministic
+  (fixed hasher, sorted clients), so main's apply costs what the mirror's did. Rejected: the document only in the apply
+  process, with a byte journal in main. Phase C chose that for Node's single event loop; here every read would wait for
+  a worker. The cost is two copies of each active document.
 - D-049: each v2 frame is reduced to what the server lacks before validation, cost and apply.
 - D-050: client-id ownership is enforced in v2 now: keyed by the raw sid, 8 claims per session, the oldest evicted.
+  Rejected: waiting for v3. Once reduced (D-049), a v2 frame holds new structs only under the tab's own client id.
 - D-051: the v2 refusal table: reset to a new lineage at most once per 10 s per document key, otherwise 1013 for the
   sender. Why it ends: the sender reconnects to a new, one-item document and sends one restore, which is cheap there.
   Without the reset a v2 tab would send the same refused state for ever.
 - D-052: cost terms are counts, bytes moved (D-046.1) and covered blocks; the apply deadline bounds YATA scans and
   merges. This amends D-046.2: the whole earlier estimator is not ported.
 - D-053: D-047's vendored yrs patch is extended with read-only `yrs::inspect` and `clear_pending`, as a separate
-  patch file `rust-server/vendor/yrs-inspect.patch`. NOTICE.md lists both patches.
+  patch file `rust-server/vendor/yrs-inspect.patch`. NOTICE.md lists both patches. Rejected: a hand-written
+  shadow block store, which is error-prone.
 - D-054: live text is the document's text while it is dirty, otherwise the disk copy. files-all, download and copy
   flush first. Delete drops the document. PUT, POST and pull keep Node's rule that the document wins.
 - D-055: test hooks `YJS_RESTORE_WINDOW_MS` and `YJS_SYNC_BUFFER_BYTES` in both servers (amends D-004). They are test
@@ -763,7 +768,8 @@ The independent review (1 Critical, 12 Important, 8 Minor) was answered by these
 - D-077 (I8): anonymous link sockets are charged to their own identity (replaced by D-086).
 - D-078 (I9, I10): syncs are charged. Awareness relay is limited by a per-account byte bucket (8 MiB burst); oversized
   awareness frames are dropped, not closed, which keeps the parity rows.
-  The burst is that large because tests fill socket buffers with awareness frames.
+  The burst is that large because tests fill socket buffers with awareness frames. Rejected for that reason: dropping
+  awareness altogether, which the web client did not send then.
 - D-079 (I11): revoking a share link closes its open sockets with 1013.
 - D-080: the new in-flight caps (per socket, document and process) and the awareness bucket are tunable through env
   vars; their defaults are in `ws-limits.md`.
