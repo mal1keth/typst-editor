@@ -5,13 +5,16 @@ use std::fmt::Write as _;
 
 use serde::de::{Deserialize, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 
+use super::types::WsUser;
+
 /// A parsed client frame.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ClientFrame {
     /// Malformed, not an object, or an unknown type.
     Ignore,
     Update { data: Vec<u8>, base: Option<Vec<u8>>, seq: Option<f64>, ref_: Option<String>, bad_bytes: bool },
-    Awareness { json: String, len: usize },
+    /// The parsed object, relayed as `awareness_msg` prints it.
+    Awareness(serde_json::Map<String, serde_json::Value>),
     /// An awareness frame over the size limit: dropped, never parsed into a `Value` (D-078).
     AwarenessTooBig { len: usize },
     /// D-202: `{type: "recovery", op: "get"|"discard", at}`.
@@ -109,10 +112,9 @@ fn parse_fields(text: &str) -> Option<Fields> {
 /// `Ignore`. An update needs `data` to be an array and `base` absent or an array; their numbers
 /// become bytes as `new Uint8Array(array)` makes them (ToUint8), and any element that is not a
 /// number sets `bad_bytes` (D-056). `seq` is kept when it is a number, `ref` when it is
-/// a string. Duplicate keys: the last wins. An awareness frame is re-serialised as
-/// `JSON.stringify(msg)` does; `len` is the frame's length in bytes. Read-only senders are the
-/// caller's to drop. An awareness frame longer than `max_awareness` bytes is `AwarenessTooBig`,
-/// decided before any `Value` is built (D-071).
+/// a string. Duplicate keys: the last wins. Read-only senders are the caller's to drop. An awareness
+/// frame longer than `max_awareness` bytes is `AwarenessTooBig`, decided before any `Value` is built
+/// (D-071).
 pub fn parse_client_frame(text: &str, max_awareness: usize) -> ClientFrame {
     let Some(m) = parse_fields(text) else { return ClientFrame::Ignore };
     match m.kind {
@@ -137,12 +139,8 @@ pub fn parse_client_frame(text: &str, max_awareness: usize) -> ClientFrame {
             ClientFrame::AwarenessTooBig { len: text.len() }
         }
         Loose::Str(t) if t == "awareness" => match crate::http::json::parse_js_json(text.as_bytes()) {
-            Ok(v) => {
-                let mut json = String::new();
-                write_js_value(&mut json, &v);
-                ClientFrame::Awareness { json, len: text.len() }
-            }
-            Err(_) => ClientFrame::Ignore,
+            Ok(serde_json::Value::Object(msg)) => ClientFrame::Awareness(msg),
+            _ => ClientFrame::Ignore,
         },
         Loose::Str(t) if t == "recovery" => {
             let op = match m.op {
@@ -614,6 +612,28 @@ pub fn presence_msg(users: &[PresenceUser]) -> String {
     out
 }
 
+/// The longest name a relayed awareness message carries, in characters.
+const MAX_CURSOR_NAME: usize = 64;
+
+/// D-502: the relay of a client's awareness message, as `JSON.stringify` prints it. `from` (the
+/// sender's socket), `userId` and `name` are the server's, whatever the client wrote there.
+pub fn awareness_msg(mut msg: serde_json::Map<String, serde_json::Value>, from: u64, user: Option<&WsUser>) -> String {
+    let name: String = user.map_or("Guest", |u| &u.display_name).chars().take(MAX_CURSOR_NAME).collect();
+    msg.insert("from".into(), from.into());
+    msg.insert("userId".into(), user.map(|u| u.user_id.as_str()).into());
+    msg.insert("name".into(), name.into());
+    let mut out = String::new();
+    write_js_value(&mut out, &serde_json::Value::Object(msg));
+    out
+}
+
+/// D-502: `{type: "peers", others, left?}`: whether another socket has the file open, and the one
+/// (`from`) whose cursor is gone.
+pub fn peers_msg(others: bool, left: Option<u64>) -> String {
+    let left = left.map_or(String::new(), |id| format!(r#","left":{id}"#));
+    format!(r#"{{"type":"peers","others":{others}{left}}}"#)
+}
+
 /// A number printed like JavaScript's `String(n)` (Number::toString, ECMA-262 §6.1.6.1.20).
 pub fn js_number(n: f64) -> String {
     if n.is_nan() {
@@ -718,10 +738,24 @@ mod tests {
     }
 
     #[test]
-    fn awareness_is_reserialised_like_json_stringify() {
+    fn awareness_is_reserialised_like_json_stringify_with_the_servers_sender() {
         let text = r#"{"type":"awareness","b":1.0,"2":[1e2,-0,"xA"],"1":{"z":null,"0":true},"a":2,"b":3,"4294967295":0,"01":1}"#;
-        let want = r#"{"1":{"0":true,"z":null},"2":[100,0,"xA"],"type":"awareness","b":3,"a":2,"4294967295":0,"01":1}"#;
-        assert_eq!(parse_client_frame(text, usize::MAX), ClientFrame::Awareness { json: want.into(), len: text.len() });
+        let want = r#"{"1":{"0":true,"z":null},"2":[100,0,"xA"],"type":"awareness","b":3,"a":2,"4294967295":0,"01":1,"from":7,"userId":null,"name":"Guest"}"#;
+        let ClientFrame::Awareness(msg) = parse_client_frame(text, usize::MAX) else { panic!("not awareness") };
+        assert_eq!(awareness_msg(msg, 7, None), want);
+
+        // D-502: what the client claims to be is replaced, and a long name is cut.
+        let claims = r#"{"type":"awareness","from":1,"userId":"boss","name":"Boss"}"#;
+        let ClientFrame::Awareness(msg) = parse_client_frame(claims, usize::MAX) else { panic!("not awareness") };
+        let user = WsUser { user_id: "u1".into(), display_name: "é".repeat(100), avatar_url: None };
+        let want = format!(r#"{{"type":"awareness","from":7,"userId":"u1","name":"{}"}}"#, "é".repeat(64));
+        assert_eq!(awareness_msg(msg, 7, Some(&user)), want);
+    }
+
+    #[test]
+    fn peers_messages() {
+        assert_eq!(peers_msg(true, None), r#"{"type":"peers","others":true}"#);
+        assert_eq!(peers_msg(false, Some(3)), r#"{"type":"peers","others":false,"left":3}"#);
     }
 
     const S: &str = "a\"b\\c\n\u{1}\u{1f}\u{7f} é 😀 \u{2028}\t\u{8}\u{c}\r/";
@@ -832,7 +866,7 @@ mod tests {
     fn awareness_too_big_boundaries() {
         let text = r#"{"type":"awareness","a":1}"#;
         let n = text.len();
-        assert_eq!(parse_client_frame(text, n), ClientFrame::Awareness { json: r#"{"type":"awareness","a":1}"#.into(), len: n });
+        assert!(matches!(parse_client_frame(text, n), ClientFrame::Awareness(_)));
         assert_eq!(parse_client_frame(text, n - 1), ClientFrame::AwarenessTooBig { len: n });
         // Only an awareness frame is judged by it, and a malformed one is still ignored.
         assert_eq!(parse_client_frame(r#"{"type":"update","data":[]}"#, 1), update(&[], None, None, None, false));

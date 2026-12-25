@@ -37,6 +37,7 @@ async fn a_v3_writers_update_is_relayed_and_acknowledged() {
     let (db, tb) = client(&sa, 12);
     apply(&db, &u);
     assert_eq!(text(&db, &tb), "AHello");
+    a.next_of("peers").await.unwrap();
     let Out::Applied(t) = a.next().await else { panic!("applied first") };
     assert_eq!(serde_json::from_str::<Value>(&t).unwrap()["seq"], 1);
     let Out::Saved(t) = a.next().await else { panic!("then saved") };
