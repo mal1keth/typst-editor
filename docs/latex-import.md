@@ -2,7 +2,7 @@
 
 Someone brings a `.tex` file, or a zip of a LaTeX project, and gets a new project in Typst that compiles in the editor, reads like the original and is pleasant to edit.
 
-Status: arriving in parts. This page describes the whole.
+Status: the converter is here. The server route and the screen follow.
 
 ## Build or reuse
 
@@ -69,7 +69,7 @@ Typst stops at the first error, so the converter only writes what it can vouch f
 |---|---|
 | Upload, file count, file size, total size, path checks | the zip import's (`routes/project_zip.rs`) |
 | Nesting of groups, environments, conditionals and files | fixed depth |
-| Macro expansions, tokens read, output size | fixed counts |
+| Macro expansions, tokens read or copied, output size | fixed counts |
 | Time | one deadline, checked in every step |
 | Stack | nested constructs are counted and stop at a fixed depth; the conversion runs on a thread with a 32 MB stack, in its own process |
 
@@ -92,4 +92,5 @@ Left out on purpose, to keep the converter small. The first group stays in the o
 - Theorems with their own numbering scheme (`\thetheorem` set to letters) are numbered 1, 2, 3.
 - Formulas aligned over several columns can be wider than the page.
 - A second document in the upload, such as a supplement, is named in the report and not converted.
+- A picture file with the right header and damaged content stops the compile. Finding that out would need a decoder for each format.
 - The journal's look isn't copied: one template is used for all classes, with one or two columns as in the original.

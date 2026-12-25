@@ -1,0 +1,181 @@
+#!/usr/bin/env python3
+"""Converts one half of the test papers and measures the result. See corpus/README.md.
+
+usage: python3 -I run.py <corpus dir> <ids.tsv> <dev|held> <convert binary> [id ...]
+
+Needs `typst` 0.14.2 and `pdftotext` on PATH. Writes <corpus>/out/<half>/<id>/ and results.tsv there.
+"""
+import collections, json, os, re, shutil, statistics, subprocess, sys, time
+
+import importlib.util
+
+sys.dont_write_bytecode = True
+from pathlib import Path
+
+spec = importlib.util.spec_from_file_location("fetch", Path(__file__).with_name("fetch.py"))
+fetch = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(fetch)
+
+DROP_ENVS = "equation|align|alignat|flalign|gather|multline|eqnarray|displaymath|math|array|tikzpicture|pspicture|picture|filecontents|comment|IEEEeqnarray|subequations|CCSXML|asy"
+WORD = re.compile(r"[^\W\d_]{3,}")
+
+
+def read(path):
+    data = path.read_bytes()
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError:
+        return data.decode("cp1252", "replace")
+
+
+def strip_comments(s):
+    return re.sub(r"(?<!\\)((?:\\\\)*)%.*", r"\1", s)
+
+
+def source_text(src):
+    """The words of a paper's LaTeX, found without the converter: roughly what a reader sees outside formulas."""
+    files = {str(p.relative_to(src)): p for p in src.rglob("*") if p.is_file() and p.suffix.lower() in (".tex", ".ltx", ".latex", ".bbl", ".txt", "")}
+    mains = [n for n, p in files.items() if p.suffix != ".bbl" and re.search(r"\\document(class|style)", strip_comments(read(p))) and "\\begin{document}" in read(p)]
+    if not mains:
+        return ""
+    # The converter's choice isn't asked for: the biggest one, inputs counted.
+    seen = set()
+
+    def load(name, depth=0):
+        for n in (name, name + ".tex", name + ".bbl", name + ".ltx"):
+            n = os.path.normpath(n)
+            if n in files and n not in seen and depth < 10:
+                seen.add(n)
+                s = strip_comments(read(files[n])).split("\\endinput")[0]
+                return re.sub(r"\\(?:input|include|subfile)\s*(?:\{([^{}]*)\}|([\w./-]+))", lambda m: load((m[1] or m[2]).strip(), depth + 1), s)
+        return ""
+
+    texts = []
+    for m in mains:
+        seen.clear()
+        texts.append((load(m), m))
+    s, main = max(texts, key=lambda t: len(t[0]))
+    s = s.split("\\begin{document}", 1)[-1].split("\\end{document}")[0]
+    head = " ".join(re.findall(r"\\(?:title|author|affiliation|address)\s*(?:\[[^\]]*\])?\s*\{((?:[^{}]|\{[^{}]*\})*)\}", texts[0][0].split("\\begin{document}")[0]))
+    s = head + "\n" + s
+    if "\\bibliography" in s and "thebibliography" not in s:
+        bbl = Path(main).with_suffix(".bbl")
+        s += "\n" + load(str(bbl))
+    s = re.sub(r"\\begin\{(" + DROP_ENVS + r")\*?\}.*?\\end\{\1\*?\}", " ", s, flags=re.S)
+    s = re.sub(r"\\(?:re)?newcommand\b[^\n]*|\\def\b[^\n]*|\\DeclareMathOperator[^\n]*", " ", s)
+    s = re.sub(r"\\iffalse.*?\\fi\b", " ", s, flags=re.S)
+    s = re.sub(r"(?<!\\)\$\$.*?\$\$|\\\[.*?\\\]|\\\(.*?\\\)", " ", s, flags=re.S)
+    s = re.sub(r"(?<!\\)\$(?:\\.|[^$\\])*\$", " ", s, flags=re.S)
+    s = re.sub(r"\\(?:label|[A-Za-z]*ref|[A-Za-z]*cite[A-Za-z]*|bibitem|bibliography|bibliographystyle|includegraphics|vspace|hspace|begin|end|url|href|input|include|setlength|setcounter|usepackage|epsfig|pagestyle|thispagestyle|graphicspath|bibinfo|natexlab|color|textcolor|definecolor|resizebox|cline|cmidrule|fontsize|bibfield|Eprint|href@noop|newtheorem|theoremstyle)\*?\s*(?:\[[^\]]*\]|\([^)]*\))*\s*(?:\{[^{}]*\})?", " ", s)
+    s = re.sub(r"\\(?:[`'^\"~=.]\s*|[uvHtcdbrk](?:\s+|(?=\{)))\{?\\?([A-Za-z])\}?", r"\1", s)
+    s = re.sub(r"\\(?:ss|ae|oe|aa|o|l|i|j)\b\s*", "x", s)
+    s = re.sub(r"\[[^\]\n]{0,60}=[^\]\n]{0,120}\]", " ", s)
+    s = re.sub(r"\\[A-Za-z@]+\*?", " ", s)
+    s = re.sub(r"\\-|[{}]", "", s)
+    return s
+
+
+def plain(s):
+    """Letters without accents, so that both sides agree on them."""
+    import unicodedata
+
+    s = s.replace("\u00ad", "").replace("ı", "i")
+    return "".join(c for c in unicodedata.normalize("NFKD", s) if not unicodedata.combining(c))
+
+
+def bag(s):
+    return collections.Counter(w.lower() for w in WORD.findall(plain(s)))
+
+
+def survival(src, pdf):
+    want = bag(source_text(src))
+    text = subprocess.run(["pdftotext", str(pdf), "-"], capture_output=True, timeout=120).stdout.decode("utf-8", "replace")
+    have = bag(re.sub(r"(\w)[-\u2010]\n\s*(\w)", r"\1\2", text)) | bag(text)
+    total = sum(want.values())
+    lost = want - have
+    return (1 - sum(lost.values()) / total if total else 0.0), total, lost
+
+
+def pages(pdf):
+    r = subprocess.run(["pdfinfo", str(pdf)], capture_output=True, text=True, timeout=60)
+    m = re.search(r"Pages:\s+(\d+)", r.stdout)
+    return int(m[1]) if m else 0
+
+
+def one(corpus, half, pid, tool):
+    src = corpus / "src" / pid
+    out = corpus / "out" / half / pid
+    shutil.rmtree(out, ignore_errors=True)
+    out.mkdir(parents=True)
+    r = {"id": pid, "converts": 0, "compiles": 0, "ms": 0, "errors": 0, "words": 0, "kept": 0.0, "refs": 0, "cites": 0, "marked": 0, "pages": 0}
+    t = time.monotonic()
+    try:
+        p = subprocess.run([tool, str(src), str(out)], capture_output=True, text=True, timeout=120)
+        info = json.loads(p.stdout) if p.stdout.strip() else {"ok": False, "ms": 0, "error": f"exit {p.returncode}"}
+    except subprocess.TimeoutExpired:
+        info = {"ok": False, "ms": 120000, "error": "timeout"}
+    r["ms"] = info["ms"] or int((time.monotonic() - t) * 1000)
+    if not info["ok"]:
+        r["why"] = info.get("error", "")
+        return r
+    r["converts"] = 1
+    notes = info["notes"]
+    r["refs"], r["cites"] = notes.get("reference", 0), notes.get("citation", 0)
+    main = (out / "main.typ").read_text()
+    r["marked"] = main.count("unconverted(") - r["refs"] - r["cites"]
+    pdf = out / "out.pdf"
+    try:
+        c = subprocess.run(["typst", "compile", "--ignore-system-fonts", "--root", str(out), str(out / "main.typ"), str(pdf)], capture_output=True, text=True, timeout=180)
+        err = c.stderr
+    except subprocess.TimeoutExpired:
+        err = "error: timeout"
+    (out / "typst.log").write_text(err)
+    r["errors"] = len(re.findall(r"^error", err, re.M))
+    if r["errors"] == 0 and pdf.exists():
+        r["compiles"] = 1
+        r["pages"] = pages(pdf)
+        # Words are counted in a copy without hyphenation, which would break them.
+        flat = out / "words.typ"
+        flat.write_text(main.replace("\n\n", "\n#set text(hyphenate: false)\n\n", 1))
+        subprocess.run(["typst", "compile", "--ignore-system-fonts", "--root", str(out), str(flat), str(out / "words.pdf")], capture_output=True, timeout=180)
+        words = out / "words.pdf"
+        r["kept"], r["words"], lost = survival(src, words if words.exists() else pdf)
+        (out / "lost.txt").write_text("\n".join(f"{n}\t{w}" for w, n in lost.most_common()))
+    else:
+        r["why"] = next((l for l in err.splitlines() if l.startswith("error")), "")
+    return r
+
+
+def main():
+    corpus, ids, half, tool = Path(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4]
+    only = set(sys.argv[5:])
+    rows = [l.split("\t") for l in Path(ids).read_text().splitlines() if l.strip() and not l.startswith("#")]
+    # A table still being fetched has no set column; the rule gives it.
+    rows = [(x[2], x[1]) for x in rows if fetch.split(int(x[0]), x[1]) == half]
+    results = []
+    for pid, cat in rows:
+        if only and pid not in only:
+            continue
+        r = one(corpus, half, pid, tool)
+        r["cat"] = cat
+        results.append(r)
+        print(f"{pid:14} {cat:20} conv {r['converts']} comp {r['compiles']} err {r['errors']:3} {r['ms']:6} ms  kept {r['kept']:.3f} of {r['words']:6}  refs {r['refs']:3} cites {r['cites']:3} marked {r['marked']:3} pages {r['pages']:3}  {r.get('why', '')[:90]}", flush=True)
+    if not results:
+        return
+    if not only:
+        keys = ["id", "cat", "converts", "compiles", "errors", "ms", "words", "kept", "refs", "cites", "marked", "pages"]
+        lines = ["\t".join(keys)] + ["\t".join(f"{r[k]:.4f}" if k == "kept" else str(r[k]) for k in keys) for r in results]
+        (corpus / "out" / half / "results.tsv").write_text("\n".join(lines) + "\n")
+    n = len(results)
+    good = [r for r in results if r["compiles"]]
+    print(f"\n{half}: {n} papers; converted {sum(r['converts'] for r in results)}; compiled {len(good)}")
+    if good:
+        k = sorted(r["kept"] for r in good)
+        print(f"text kept: median {statistics.median(k):.3f}, lowest {k[0]:.3f}, 10th percentile {k[len(k) // 10]:.3f}")
+        print(f"unresolved references {sum(r['refs'] for r in good)}, citations {sum(r['cites'] for r in good)}, marked leftovers {sum(r['marked'] for r in good)} in {sum(r['marked'] > 0 for r in good)} papers")
+    ms = sorted(r["ms"] for r in results)
+    print(f"time: median {statistics.median(ms):.0f} ms, longest {ms[-1]} ms")
+
+
+if __name__ == "__main__":
+    main()

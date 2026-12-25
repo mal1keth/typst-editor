@@ -111,6 +111,14 @@ fn deep_algorithms() {
 }
 
 #[test]
+fn deep_bibliography() {
+    let nested = format!("{}x{}", "{".repeat(DEEP), "}".repeat(DEEP));
+    let bib = format!("@article{{a, title = {{{nested}}}, author = {{{nested}}}}}");
+    let tex = "\\documentclass{article}\\begin{document}\\cite{a}\\bibliography{b}\\end{document}";
+    let _ = convert(vec![("main.tex".into(), tex.into()), ("b.bib".into(), bib.into_bytes())], Limits::default());
+}
+
+#[test]
 fn macros_that_never_end() {
     for body in [
         "\\def\\a{\\a}\\a",
@@ -168,10 +176,20 @@ fn long_inputs_end() {
     }
 }
 
-/// The same for tables, lists, floats and formulas.
+/// The same for tables, lists, formulas and `.bib` files.
 #[test]
 fn long_parts_end() {
     let table = |spec: &str, row: &str, n| format!("\\begin{{tabular}}{{{spec}}}{}\\end{{tabular}}", row.repeat(n));
+    let fields: String = (0..60_000).map(|i| format!("f{i}={{a}},")).collect();
+    let children: String = (0..5000).map(|i| format!("@a{{c{i},crossref={{p}}}}")).collect();
+    let operators: String = (0..3000).map(|i| format!("\\DeclareMathOperator{{\\{}}}{{ab}}", letters(i))).collect();
+    let bib = [
+        format!("@a{{x,{fields}}}"),
+        format!("@a{{x,{}}}", "author={A},editor={B},".repeat(50_000)),
+        format!("@a{{p,title={{{}}}}}{children}", "a ".repeat(100_000)),
+        format!("@a{{x,title={{{}}}}}", "$x$ ".repeat(50_000)),
+    ]
+    .concat();
     for body in [
         table("*{200}{*{200}{*{200}{>{x}}}}", "a", 1),
         table("*{200}{l}", "a\\\\", 60_000),
@@ -182,16 +200,22 @@ fn long_parts_end() {
         format!("\\begin{{enumerate}}[{}]\\item a\\end{{enumerate}}", "a".repeat(200_000)),
         format!("${}$", "\\bf x".repeat(100_000)),
         format!("$\\sum{}$", "\\nolimits\\limits".repeat(100_000)),
+        format!("{operators}\\nocite{{*}}\\bibliography{{r}}"),
     ] {
         let t = Instant::now();
-        let files = vec![(
-            "main.tex".into(),
-            format!("\\documentclass{{article}}\\begin{{document}}{body}\\end{{document}}").into_bytes(),
-        )];
+        let files = vec![
+            ("main.tex".into(), format!("\\documentclass{{article}}\\begin{{document}}{body}\\end{{document}}").into_bytes()),
+            ("r.bib".into(), bib.clone().into_bytes()),
+        ];
         // Stopping at a limit is a good end too.
         assert!(!matches!(convert(files, Limits::default()), Err(Error::Limit(l)) if l.contains("too long")), "{}", &body[..30]);
         assert!(t.elapsed() < Duration::from_secs(20), "{} {:?}", &body[..30], t.elapsed());
     }
+}
+
+/// A command name for each number.
+fn letters(i: usize) -> String {
+    i.to_string().bytes().map(|b| char::from(b - b'0' + b'a')).chain(['z', 'z']).collect()
 }
 
 #[test]

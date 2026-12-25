@@ -138,6 +138,27 @@ fn tables() {
     ]);
 }
 
+const BIB: &str = "@string{jj = \"J.~Tests\"}
+@article{Doe:20, author = {Doe, Jane and M{\\\"u}ller, K.}, title = {The {$L^2$} case}, year = 2020, journal = jj}
+@comment{x}
+@misc{other, title = \"Not cited\"}";
+
+#[test]
+fn citations() {
+    let c = run("As \\cite{Doe:20} and \\citep[see][p.~3]{Doe:20} say; \\cite{gone}.\\bibliography{r}", &[("r.bib", BIB)]);
+    assert_eq!(text(&c), "As @Doe:20 and see @Doe:20[p.~3] say; #unconverted(\"[gone?]\").\n\n#bibliography(\"references.bib\", title: [References], style: \"ieee\")");
+    assert_eq!(file(&c, "references.bib"), "@article{Doe:20,\n  author = {Doe, Jane and Müller, K.},\n  title = {{The $L^2$ case}},\n  journal = {{J. Tests}},\n  year = {2020},\n}\n\n");
+    assert_eq!(c.notes.iter().map(|n| (n.kind, n.line)).collect::<Vec<_>>(), [("citation", Some(3))]);
+
+    // Only the .bbl came with the paper: BibTeX's, then biber's.
+    let list = "\\begin{thebibliography}{9}\n\\bibitem{a} A. Author. \\newblock \\emph{Title}, 2001.\n\\end{thebibliography}";
+    let c = run("See \\cite{a}.\\bibliography{r}", &[("main.bbl", list)]);
+    assert_eq!(text(&c), "See @a.\n\n#heading(numbering: none)[References]\n\n#reference[A. Author. _Title_, 2001.] <a>");
+    let biber = "\\entry{a}{article}{}\n\\name{author}{2}{}{%\n{{hash=1}{%\nfamily={Doe},\nfamilyi={D},\ngiven={Jane}}}%\n{{hash=2}{%\nfamily={WHO}}}%\n}\n\\list{publisher}{1}{%\n{Press}%\n}\n\\field{title}{On {Tests}}\n\\field{year}{2001}\n\\verb{doi}\n\\verb 10.1/x_y\n\\endverb\n\\endentry";
+    let c = run("See \\cite{a}.\\printbibliography", &[("main.bbl", biber)]);
+    assert_eq!(file(&c, "references.bib"), "@article{a,\n  author = {Doe, Jane and {WHO}},\n  publisher = {{Press}},\n  title = {{On Tests}},\n  doi = {10.1/x_y},\n  year = {2001},\n}\n\n");
+}
+
 /// What can't be converted stays where it was, marked, and is in the report with its line.
 #[test]
 fn leftovers() {
