@@ -5,7 +5,6 @@ import {
 } from "@myriaddreamin/typst.ts";
 import type { PageInfo } from "@myriaddreamin/typst.ts/dist/esm/internal.types.mjs";
 import type { FileEntry } from "@/lib/api";
-import { downloadBlob } from "@/lib/download";
 import { perf } from "@/lib/perf";
 import { rendererWasmUrl } from "@/lib/typst-wasm";
 import { compileDelay, trapAction } from "@/lib/compile-schedule";
@@ -529,21 +528,23 @@ export function useTypstCompiler(
 }
 
 /**
- * PDF export: reuses the worker's already-loaded VFS and compiler state, so it needs no
+ * The document as a PDF: reuses the worker's already-loaded VFS and compiler state, so it needs no
  * remount or reset. `source` names where the files come from, as for compile, so that a
- * worker that was reset re-mounts a template or share link from the right URL.
+ * worker that was reset re-mounts a template or share link from the right URL. `fresh` loads every
+ * file from the server again: the worker's copies of files that aren't open may be old.
  */
-export async function exportPdf(
+export async function makePdf(
   projectId: string,
   mainFile: string,
-  filename: string,
   activeFilePath: string | null,
   activeFileContent: string | null,
   source: { shareToken?: string; templateSlug?: string },
-) {
+  fresh = false,
+): Promise<Blob> {
   const result = await sendToWorker({
     type: "compile",
     pdf: true,
+    needsMount: fresh,
     projectId,
     activeFilePath,
     activeFileContent,
@@ -559,5 +560,5 @@ export async function exportPdf(
     throw new Error(messages.join("\n") || "Compilation failed with errors");
   }
 
-  downloadBlob(new Blob([result.result], { type: "application/pdf" }), filename.replace(/\.typ$/, ".pdf"));
+  return new Blob([result.result], { type: "application/pdf" });
 }

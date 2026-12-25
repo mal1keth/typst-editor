@@ -7,11 +7,15 @@ use std::path::{Path, PathBuf};
 
 use crate::db::models::FileEntry;
 use crate::error::AppError;
-use crate::quota::Quota;
+use crate::quota::{if_present, Quota};
 use crate::security::paths::resolve_project_path;
 
 /// `DATA_DIR/recovery/<id>/`: the shutdown's recovery files (D-076 amended, D-085).
 pub const RECOVERY_DIR: &str = "recovery";
+
+/// `DATA_DIR/pdf/<id>`: the copy a project's public PDF link shows (D-501). Outside the project's
+/// directory, so it is in no file list, archive, push or history.
+const PDF_DIR: &str = "pdf";
 
 /// `DATA_DIR/.write-tmp/`: temp files of in-flight atomic writes (D-108.4). Not a project.
 pub const WRITE_TMP_DIR: &str = ".write-tmp";
@@ -206,6 +210,31 @@ impl Storage {
         Ok(())
     }
 
+    fn pdf_path(&self, id: &str) -> Result<PathBuf, AppError> {
+        resolve_project_path(&self.data_dir.join(PDF_DIR), id, None)
+    }
+
+    pub fn write_pdf(&self, id: &str, content: &[u8]) -> Result<(), AppError> {
+        fs::create_dir_all(self.data_dir.join(PDF_DIR))?;
+        Ok(self.write_atomic(&self.pdf_path(id)?, content)?)
+    }
+
+    /// The stored PDF and its size; None when there is none.
+    pub fn open_pdf(&self, id: &str) -> Result<Option<(fs::File, u64)>, AppError> {
+        let Some(file) = if_present(fs::File::open(self.pdf_path(id)?))? else { return Ok(None) };
+        let len = file.metadata()?.len();
+        Ok(Some((file, len)))
+    }
+
+    pub fn pdf_size(&self, id: &str) -> Result<Option<u64>, AppError> {
+        Ok(if_present(fs::metadata(self.pdf_path(id)?))?.map(|m| m.len()))
+    }
+
+    pub fn delete_pdf(&self, id: &str) -> Result<(), AppError> {
+        if_present(fs::remove_file(self.pdf_path(id)?))?;
+        Ok(())
+    }
+
     /// Byte-for-byte copy; the source must exist and the target must not.
     pub fn copy_project_dir(&self, from: &str, to: &str) -> Result<(), AppError> {
         let src = self.project_dir(from)?;
@@ -246,6 +275,9 @@ impl Storage {
             }
             if let Err(e) = self.delete_recovery_dir(id) {
                 tracing::warn!("Could not remove the recovery files of deleted project {id}: {e}");
+            }
+            if let Err(e) = self.delete_pdf(id) {
+                tracing::warn!("Could not remove the PDF of deleted project {id}: {e}");
             }
         }
     }

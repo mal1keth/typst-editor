@@ -40,7 +40,7 @@ const precompressAssets = {
 };
 
 
-// Where the dev server proxies /api and /ws (override to run against another port).
+// Where the dev server proxies /api, /pdf and /ws (override to run against another port).
 const apiTarget = process.env.VITE_API_TARGET || "http://localhost:3000";
 
 export default defineConfig({
@@ -66,6 +66,7 @@ export default defineConfig({
     host: true,
     proxy: {
       "/api": apiTarget,
+      "/pdf": apiTarget,
       "/ws": {
         target: apiTarget.replace(/^http/, "ws"),
         ws: true,
