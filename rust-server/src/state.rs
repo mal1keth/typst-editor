@@ -154,6 +154,7 @@ mod tests {
     async fn a_waiting_write_does_not_bring_a_deleted_project_back() {
         use axum::body::Body;
         use axum::http::{Request, StatusCode};
+        use http_body_util::BodyExt;
         use tower::ServiceExt;
 
         let dir = tempfile::tempdir().unwrap();
@@ -190,7 +191,7 @@ mod tests {
                 .body(Body::from(body))
                 .unwrap();
             let app = app.clone();
-            waiting.spawn(async move { (method, path, app.oneshot(req).await.unwrap().status()) });
+            waiting.spawn(async move { (method, path, app.oneshot(req).await.unwrap()) });
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert!(waiting.try_join_next().is_none(), "every request waits for the lock");
@@ -198,8 +199,10 @@ mod tests {
         state.storage.delete_project_dir("p1").unwrap();
         drop(guard);
         while let Some(done) = waiting.join_next().await {
-            let (method, path, status) = done.unwrap();
-            assert_eq!(status, StatusCode::NOT_FOUND, "{method} {path}");
+            let (method, path, res) = done.unwrap();
+            assert_eq!(res.status(), StatusCode::NOT_FOUND, "{method} {path}");
+            let body = res.into_body().collect().await.unwrap().to_bytes();
+            assert_eq!(body, r#"{"error":"Project not found"}"#, "{method} {path}");
         }
         assert!(!state.storage.project_dir("p1").unwrap().exists());
     }
