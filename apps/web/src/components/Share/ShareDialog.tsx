@@ -1,11 +1,16 @@
-import { useState, useEffect } from "react";
+import { useState, useEffect, type ButtonHTMLAttributes } from "react";
 import { api, type Collaborator, type ShareLink } from "@/lib/api";
-import { buttonClasses } from "@/components/ui/Button";
+import { Button } from "@/components/ui/Button";
 import { Notice } from "@/components/ui/Notice";
 
 interface Props {
   projectId: string;
   onClose: () => void;
+}
+
+/** A row's small text button. */
+function RowButton({ tone, ...props }: { tone: string } & ButtonHTMLAttributes<HTMLButtonElement>) {
+  return <button className={`rounded px-2 py-1 text-xs ${tone} hover:bg-ink/[.06]`} {...props} />;
 }
 
 export function ShareDialog({ projectId, onClose }: Props) {
@@ -15,9 +20,8 @@ export function ShareDialog({ projectId, onClose }: Props) {
   const [copiedId, setCopiedId] = useState<string | null>(null);
   // null: not loaded, or the server has no such route (section hidden)
   const [people, setPeople] = useState<Collaborator[] | null>(null);
-  const [confirming, setConfirming] = useState<
-    { kind: "link" | "person"; id: string } | null
-  >(null);
+  // The id of the link or person whose removal waits for a yes
+  const [confirming, setConfirming] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
@@ -52,28 +56,25 @@ export function ShareDialog({ projectId, onClose }: Props) {
     }
   }
 
-  async function handleRevoke(shareId: string) {
+  async function revokeAccess(action: () => Promise<unknown>, failure: string) {
     setConfirming(null);
     setError(null);
     try {
-      await api.shares.revoke(projectId, shareId);
+      await action();
       await Promise.all([loadLinks(), loadPeople()]);
     } catch (e) {
-      setError(e instanceof Error ? e.message : "Could not revoke the link.");
+      setError(e instanceof Error ? e.message : failure);
     }
   }
 
-  async function handleRemove(userId: string, revokeLinkId?: string) {
-    setConfirming(null);
-    setError(null);
-    try {
+  const handleRevoke = (shareId: string) =>
+    revokeAccess(() => api.shares.revoke(projectId, shareId), "Could not revoke the link.");
+
+  const handleRemove = (userId: string, revokeLinkId?: string | null) =>
+    revokeAccess(async () => {
       await api.collaborators.remove(projectId, userId);
       if (revokeLinkId) await api.shares.revoke(projectId, revokeLinkId);
-      await Promise.all([loadPeople(), loadLinks()]);
-    } catch (e) {
-      setError(e instanceof Error ? e.message : "Could not remove this person.");
-    }
-  }
+    }, "Could not remove this person.");
 
   const activeLink = (p: Collaborator) =>
     !!p.addedViaShareLink && links.some((l) => l.id === p.addedViaShareLink);
@@ -83,8 +84,7 @@ export function ShareDialog({ projectId, onClose }: Props) {
     ).length;
 
   function copyLink(token: string, id: string) {
-    const url = `${window.location.origin}/s/${token}`;
-    navigator.clipboard.writeText(url);
+    navigator.clipboard.writeText(`${window.location.origin}/s/${token}`);
     setCopiedId(id);
     setTimeout(() => setCopiedId(null), 2000);
   }
@@ -113,13 +113,9 @@ export function ShareDialog({ projectId, onClose }: Props) {
             <option value="read">Read only</option>
             <option value="write">Read & Write</option>
           </select>
-          <button
-            onClick={handleCreate}
-            disabled={creating}
-            className={buttonClasses({ variant: "primary" })}
-          >
+          <Button variant="primary" onClick={handleCreate} disabled={creating}>
             Generate Link
-          </button>
+          </Button>
         </div>
 
         {links.length > 0 && (
@@ -134,10 +130,8 @@ export function ShareDialog({ projectId, onClose }: Props) {
               >
                 <div className="flex-1 min-w-0">
                   <span
-                    className={`rounded px-1.5 py-0.5 text-xs ${
-                      link.permission === "write"
-                        ? "bg-well text-warning"
-                        : "bg-well text-muted"
+                    className={`rounded px-1.5 py-0.5 text-xs bg-well ${
+                      link.permission === "write" ? "text-warning" : "text-muted"
                     }`}
                   >
                     {link.permission}
@@ -147,37 +141,25 @@ export function ShareDialog({ projectId, onClose }: Props) {
                   </span>
                 </div>
                 <div className="flex gap-1">
-                  <button
-                    onClick={() => copyLink(link.token, link.id)}
-                    className="rounded px-2 py-1 text-xs text-accent hover:bg-ink/[.06]"
-                  >
+                  <RowButton tone="text-accent" onClick={() => copyLink(link.token, link.id)}>
                     {copiedId === link.id ? "Copied!" : "Copy"}
-                  </button>
-                  {confirming?.kind === "link" && confirming.id === link.id ? (
+                  </RowButton>
+                  {confirming === link.id ? (
                     <>
                       <span className="self-center text-xs text-muted">
                         People who joined through this link lose access.
                       </span>
-                      <button
-                        onClick={() => handleRevoke(link.id)}
-                        className="rounded px-2 py-1 text-xs text-danger hover:bg-ink/[.06]"
-                      >
+                      <RowButton tone="text-danger" onClick={() => handleRevoke(link.id)}>
                         Confirm revoke
-                      </button>
-                      <button
-                        onClick={() => setConfirming(null)}
-                        className="rounded px-2 py-1 text-xs text-muted hover:bg-ink/[.06]"
-                      >
+                      </RowButton>
+                      <RowButton tone="text-muted" onClick={() => setConfirming(null)}>
                         Cancel
-                      </button>
+                      </RowButton>
                     </>
                   ) : (
-                    <button
-                      onClick={() => setConfirming({ kind: "link", id: link.id })}
-                      className="rounded px-2 py-1 text-xs text-danger hover:bg-ink/[.06]"
-                    >
+                    <RowButton tone="text-danger" onClick={() => setConfirming(link.id)}>
                       Revoke
-                    </button>
+                    </RowButton>
                   )}
                 </div>
               </div>
@@ -229,60 +211,43 @@ export function ShareDialog({ projectId, onClose }: Props) {
                       {p.permission}
                       {p.addedViaShareLink && " · Joined through a link"}
                     </div>
-                    {confirming?.kind === "person" &&
-                      confirming.id === p.userId &&
-                      activeLink(p) && (
-                        <div className="mt-1 text-xs text-muted">
-                          They joined through a link that is still active: anyone with it can
-                          still open the project. Revoke the link to stop that.
-                          {othersVia(p) > 0 &&
-                            ` Revoking it also removes ${othersVia(p)} other ${
-                              othersVia(p) === 1 ? "person" : "people"
-                            } who joined through it.`}
-                        </div>
-                      )}
+                    {confirming === p.userId && activeLink(p) && (
+                      <div className="mt-1 text-xs text-muted">
+                        They joined through a link that is still active: anyone with it can
+                        still open the project. Revoke the link to stop that.
+                        {othersVia(p) > 0 &&
+                          ` Revoking it also removes ${othersVia(p)} other ${
+                            othersVia(p) === 1 ? "person" : "people"
+                          } who joined through it.`}
+                      </div>
+                    )}
                   </div>
                 </div>
                 <div className="flex gap-1">
-                  {confirming?.kind === "person" && confirming.id === p.userId ? (
+                  {confirming === p.userId ? (
                     <>
                       {activeLink(p) ? (
                         <>
-                          <button
-                            onClick={() => handleRemove(p.userId)}
-                            className="rounded px-2 py-1 text-xs text-danger hover:bg-ink/[.06]"
-                          >
+                          <RowButton tone="text-danger" onClick={() => handleRemove(p.userId)}>
                             Remove
-                          </button>
-                          <button
-                            onClick={() => handleRemove(p.userId, p.addedViaShareLink ?? undefined)}
-                            className="rounded px-2 py-1 text-xs text-danger hover:bg-ink/[.06]"
-                          >
+                          </RowButton>
+                          <RowButton tone="text-danger" onClick={() => handleRemove(p.userId, p.addedViaShareLink)}>
                             Remove and revoke the link
-                          </button>
+                          </RowButton>
                         </>
                       ) : (
-                        <button
-                          onClick={() => handleRemove(p.userId)}
-                          className="rounded px-2 py-1 text-xs text-danger hover:bg-ink/[.06]"
-                        >
+                        <RowButton tone="text-danger" onClick={() => handleRemove(p.userId)}>
                           Confirm remove
-                        </button>
+                        </RowButton>
                       )}
-                      <button
-                        onClick={() => setConfirming(null)}
-                        className="rounded px-2 py-1 text-xs text-muted hover:bg-ink/[.06]"
-                      >
+                      <RowButton tone="text-muted" onClick={() => setConfirming(null)}>
                         Cancel
-                      </button>
+                      </RowButton>
                     </>
                   ) : (
-                    <button
-                      onClick={() => setConfirming({ kind: "person", id: p.userId })}
-                      className="rounded px-2 py-1 text-xs text-danger hover:bg-ink/[.06]"
-                    >
+                    <RowButton tone="text-danger" onClick={() => setConfirming(p.userId)}>
                       Remove
-                    </button>
+                    </RowButton>
                   )}
                 </div>
               </div>

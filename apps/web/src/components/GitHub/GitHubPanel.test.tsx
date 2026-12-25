@@ -9,6 +9,8 @@ const mocks = vi.hoisted(() => ({
   pullPreview: vi.fn(),
   pull: vi.fn(),
   push: vi.fn(),
+  link: vi.fn(),
+  unlink: vi.fn(),
 }));
 
 vi.mock("@/lib/api", () => ({
@@ -19,8 +21,8 @@ vi.mock("@/lib/api", () => ({
       pullPreview: mocks.pullPreview,
       pull: mocks.pull,
       push: mocks.push,
-      link: vi.fn(),
-      unlink: vi.fn(),
+      link: mocks.link,
+      unlink: mocks.unlink,
     },
   },
 }));
@@ -45,8 +47,10 @@ async function mount() {
   });
 }
 
+const button = (label: string) => [...container.querySelectorAll("button")].find((x) => x.textContent === label)!;
+
 async function click(label: string) {
-  const b = [...container.querySelectorAll("button")].find((x) => x.textContent === label);
+  const b = button(label);
   if (!b) throw new Error(`no button ${label}`);
   await act(async () => {
     b.dispatchEvent(new MouseEvent("click", { bubbles: true }));
@@ -80,6 +84,7 @@ beforeEach(() => {
 afterEach(() => {
   act(() => root.unmount());
   container.remove();
+  vi.unstubAllGlobals();
 });
 
 describe("GitHubPanel pull", () => {
@@ -187,5 +192,88 @@ describe("GitHubPanel push", () => {
       openPullRequest: true,
     });
     expect(container.textContent).toContain("Pull request #3");
+  });
+
+  it("pushes on Enter, clears the message and leaves the form usable after a failure", async () => {
+    await mount();
+    const input = container.querySelector<HTMLInputElement>('input[placeholder="Commit message…"]')!;
+    expect(button("Push").disabled).toBe(true);
+    await setInput(input, " msg ");
+    mocks.push.mockRejectedValueOnce(new Error("GitHub is down"));
+    await click("Push");
+    expect(container.textContent).toContain("GitHub is down");
+    let finish!: (result: object) => void;
+    mocks.push.mockReturnValueOnce(new Promise((resolve) => (finish = resolve)));
+    await act(async () => void input.dispatchEvent(new window.KeyboardEvent("keydown", { key: "Enter", bubbles: true })));
+    expect(container.textContent).not.toContain("GitHub is down");
+    expect(button("Pushing…").disabled).toBe(true);
+    expect(button("Pull").disabled).toBe(true);
+    await act(async () => finish({}));
+    const pushed = mocks.push.mock.calls.map(([project, message, options]) => [project, message, options]);
+    expect(pushed).toEqual([["p1", "msg", undefined], ["p1", "msg", undefined]]);
+    expect(onBeforePush).toHaveBeenCalledTimes(2);
+    expect(mocks.status).toHaveBeenCalledTimes(2);
+    expect(container.querySelector<HTMLInputElement>('input[placeholder="Commit message…"]')!.value).toBe("");
+  });
+
+  it("closes the new-branch form on Cancel, and when pulling first", async () => {
+    mocks.push.mockRejectedValue(Object.assign(new Error(""), { status: 409 }));
+    mocks.pullPreview.mockResolvedValue({ remoteSha: "s", localToken: "t", unpushed: [{ path: "a.typ", action: "replace" }] });
+    await mount();
+    await setInput(container.querySelector('input[placeholder="Commit message…"]')!, "msg");
+    await click("Push");
+    expect(container.textContent).toContain("GitHub has new commits since your last pull.");
+    expect(container.textContent).toContain("Open a pull request into main");
+    await click("Cancel");
+    expect(container.querySelector('input[aria-label="New branch name"]')).toBeNull();
+    await click("Push");
+    await click("Pull first");
+    expect(container.querySelector('input[aria-label="New branch name"]')).toBeNull();
+    expect(container.textContent).toContain("1 file has changes that are not on GitHub.");
+    await click("Cancel");
+    expect(container.textContent).not.toContain("not on GitHub.");
+    expect(mocks.pull).not.toHaveBeenCalled();
+  });
+});
+
+describe("GitHubPanel link", () => {
+  it("links the chosen repository, pulls it, and unlinks it after asking", async () => {
+    mocks.status.mockResolvedValueOnce({ linked: false });
+    mocks.repos.mockResolvedValue([{ fullName: "o/r" }, { fullName: "o/s" }]);
+    mocks.pullPreview.mockResolvedValue({ remoteSha: "s", localToken: "t", unpushed: [] });
+    await mount();
+    const select = container.querySelector("select")!;
+    expect([...select.options].map((o) => o.textContent)).toEqual(["Select a repo…", "o/r", "o/s"]);
+    expect(button("Link & Pull").disabled).toBe(true);
+    await act(async () => {
+      select.value = "o/s";
+      select.dispatchEvent(new window.Event("change", { bubbles: true }));
+    });
+    await click("Link & Pull");
+    expect(mocks.link).toHaveBeenCalledWith("p1", "o/s");
+    expect(mocks.pull).toHaveBeenCalledTimes(1);
+    expect(onPullComplete).toHaveBeenCalledTimes(1);
+    expect(button("Pull").disabled).toBe(false);
+    const confirm = vi.fn(() => false);
+    vi.stubGlobal("confirm", confirm);
+    await click("Unlink from GitHub");
+    expect(mocks.unlink).not.toHaveBeenCalled();
+    confirm.mockReturnValue(true);
+    mocks.unlink.mockRejectedValueOnce(new Error("no"));
+    await click("Unlink from GitHub");
+    expect(container.textContent).toContain("no");
+    mocks.status.mockResolvedValue({ linked: false });
+    await click("Unlink from GitHub");
+    expect(button("Link & Pull")).toBeDefined();
+  });
+
+  it("offers a retry when GitHub can't be asked", async () => {
+    mocks.status.mockResolvedValueOnce({ linked: true, repoFullName: "o/r", branch: "main", error: "No access" });
+    await mount();
+    expect(container.textContent).toContain("No access");
+    expect(button("Pull")).toBeUndefined();
+    await click("Retry");
+    expect(container.textContent).toContain("Out of sync");
+    expect(button("Pull")).toBeDefined();
   });
 });
