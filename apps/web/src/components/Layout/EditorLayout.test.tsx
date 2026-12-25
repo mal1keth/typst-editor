@@ -173,14 +173,64 @@ describe("EditorLayout: saving", () => {
 });
 
 describe("EditorLayout: GitHub", () => {
-  it("says so after an automatic pull and shows the pulled text", async () => {
+  it("pulls once when the project opens, shows the pulled text and says so for 4 s", async () => {
     await open({ pulled: true, fileCount: 2 }, async () => {
       vi.mocked(api.github.autoPull).mockResolvedValue({ pulled: false } as never);
       vi.mocked(api.files.get).mockResolvedValue({ content: "pulled" } as never);
     });
-    await wait(10_000);
-    expect(status()).toBe("Pulled 2 files from GitHub");
     expect(editorText()).toBe("pulled");
+    await wait(3999);
+    expect(status()).toBe("Pulled 2 files from GitHub");
+    await wait(1);
+    expect(status()).toBe("");
+    expect(api.github.autoPull).toHaveBeenCalledTimes(1);
+  });
+
+  it("doesn't pull again when the project reloads, but does when it is linked to another repository", async () => {
+    await open();
+    await act(async () => child.toolbar.onGitHub());
+    await act(async () => child.github.onPullComplete());
+    expect(api.projects.get).toHaveBeenCalledTimes(2);
+    expect(api.github.autoPull).toHaveBeenCalledTimes(1);
+    const { currentProject } = useProjectStore.getState();
+    await act(async () =>
+      useProjectStore.setState({ currentProject: { ...currentProject!, githubRepoFullName: "o/other" } }),
+    );
+    expect(api.github.autoPull).toHaveBeenCalledTimes(2);
+  });
+
+  it.each(["o/before", "o/r"])("waits for its own project when one linked to %s was open before", async (githubRepoFullName) => {
+    const own = await api.projects.get("p");
+    let load!: (project: typeof own) => void;
+    vi.mocked(api.projects.get).mockReturnValueOnce(new Promise((resolve) => (load = resolve)));
+    useProjectStore.setState({ currentProject: { id: "a", githubRepoFullName, files: [] } as never });
+    await open();
+    expect(api.github.autoPull).not.toHaveBeenCalled();
+    load(own);
+    await wait(0);
+    expect(api.github.autoPull).toHaveBeenCalledTimes(1);
+  });
+
+  it("ignores the answer for a repository the project is no longer linked to", async () => {
+    let answer = () => {};
+    await open({ reason: "never-synced" }, () => new Promise((resolve) => (answer = resolve)));
+    vi.mocked(api.github.autoPull).mockResolvedValue({ pulled: false } as never);
+    const { currentProject } = useProjectStore.getState();
+    await act(async () =>
+      useProjectStore.setState({ currentProject: { ...currentProject!, githubRepoFullName: "o/other" } }),
+    );
+    answer();
+    await wait(0);
+    expect(status()).toBe("");
+  });
+
+  it("leaves the store alone when a pull answers after the editor closed", async () => {
+    let answer = () => {};
+    await open({ pulled: true, fileCount: 2 }, () => new Promise((resolve) => (answer = resolve)));
+    await act(async () => root.render(null));
+    answer();
+    await wait(0);
+    expect(api.projects.get).toHaveBeenCalledTimes(1);
   });
 
   it.each([
