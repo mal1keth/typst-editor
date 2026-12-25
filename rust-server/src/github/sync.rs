@@ -1,31 +1,25 @@
 //! Import, merging pull and push planning (routes/github.ts:57-259, 463-512).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use axum::http::StatusCode;
+use rusqlite::params;
 use serde_json::{json, Value};
 use sha2::Sha256;
 use sha1::{Digest, Sha1};
 
-use super::staging::{apply_files, apply_full, download, Staging};
-use super::GithubClient;
+use super::push_line_endings::is_text_path;
+use super::staging::{apply_files, apply_full, download, parent_paths, Staging};
+use super::{str_of, tree_blobs, tree_entries, Blob, GithubClient};
 use crate::db::models::FileEntry;
 use crate::error::AppError;
 use crate::history::{DiffType, FileChange};
+use crate::new_project::{insert_file_rows, FileRow};
 use crate::state::AppState;
-use crate::storage::Storage;
-
-pub const TEXT_EXTS: &[&str] = &[
-    ".typ", ".txt", ".md", ".bib", ".csv", ".json", ".yaml", ".yml", ".toml", ".xml", ".html", ".css", ".js", ".ts",
-];
+use crate::storage::{blocking, Storage};
 
 /// GitHub rejects blobs over ~100 MB; files above 50 MiB are skipped.
 const PUSH_MAX_FILE_BYTES: u64 = 50 * 1024 * 1024;
-
-fn is_text(path: &str) -> bool {
-    let lower = path.to_lowercase();
-    TEXT_EXTS.iter().any(|e| lower.ends_with(e))
-}
 
 pub fn git_blob_sha(bytes: &[u8]) -> String {
     let mut h = Sha1::new();
@@ -34,43 +28,31 @@ pub fn git_blob_sha(bytes: &[u8]) -> String {
     crate::security::hex(&h.finalize())
 }
 
-#[derive(Clone)]
-struct TreeItem {
-    path: String,
-    sha: String,
-    is_blob: bool,
-}
-
-/// Blob entries (with path and sha) and tree entries (with path) of a git tree response.
+/// The files and the folder paths of a git tree response.
 ///
 /// A `"truncated": true` answer is refused (D-415.4): acting on a partial list would delete files.
-fn tree_items(tree: &serde_json::Value) -> Result<(Vec<TreeItem>, Vec<String>), AppError> {
+fn tree_items(tree: &Value) -> Result<(Vec<Blob>, Vec<String>), AppError> {
     if tree.get("truncated").and_then(|t| t.as_bool()) == Some(true) {
         return Err(AppError::json(
             StatusCode::BAD_GATEWAY,
             "GitHub returned a partial file list for this repository; pulling it is not supported yet",
         ));
     }
-    let mut blobs = Vec::new();
-    let mut dirs = Vec::new();
-    if let Some(items) = tree.get("tree").and_then(|t| t.as_array()) {
-        for it in items {
-            let ty = it.get("type").and_then(|v| v.as_str()).unwrap_or("");
-            let path = it.get("path").and_then(|v| v.as_str()).filter(|s| !s.is_empty());
-            let sha = it.get("sha").and_then(|v| v.as_str()).filter(|s| !s.is_empty());
-            match (ty, path, sha) {
-                ("blob", Some(p), Some(s)) => blobs.push(TreeItem { path: p.to_string(), sha: s.to_string(), is_blob: true }),
-                ("tree", Some(p), _) => dirs.push(p.to_string()),
-                _ => {}
-            }
-        }
-    }
-    let _ = blobs.iter().all(|b| b.is_blob);
-    Ok((blobs, dirs))
+    let dirs = tree_entries(tree)
+        .filter(|it| str_of(it, "type") == Some("tree"))
+        .filter_map(|it| str_of(it, "path").filter(|p| !p.is_empty()).map(String::from))
+        .collect();
+    Ok((tree_blobs(tree), dirs))
 }
 
-async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T, AppError> + Send + 'static) -> Result<T, AppError> {
-    tokio::task::spawn_blocking(f).await.map_err(AppError::internal)?
+/// Runs `f` on the project's files, off the async threads.
+pub async fn on_disk<T: Send + 'static>(
+    state: &AppState,
+    project_id: &str,
+    f: impl FnOnce(&Storage, &str) -> Result<T, AppError> + Send + 'static,
+) -> Result<T, AppError> {
+    let (storage, project_id) = (state.storage.clone(), project_id.to_string());
+    blocking(move || f(&storage, &project_id)).await
 }
 
 pub async fn full_import(
@@ -84,67 +66,56 @@ pub async fn full_import(
     let tree = gh.get_tree(owner, repo, commit_sha, "true").await?;
     let (blobs, dirs) = tree_items(&tree)?;
     let staging = Staging::new(&state.storage)?;
-    let pairs: Vec<(String, String)> = blobs.iter().map(|b| (b.path.clone(), b.sha.clone())).collect();
-    let sizes = download(gh, owner, repo, &pairs, &staging).await?;
+    let sizes = download(gh, owner, repo, &blobs, &staging).await?;
+    let file_count = blobs.len();
+    let rows: Vec<FileRow> = blobs
+        .iter()
+        .map(|(path, _)| (path.clone(), false, Some(sizes.get(path).copied().unwrap_or(0) as i64)))
+        .chain(dirs.iter().map(|d| (d.clone(), true, Some(0))))
+        .collect();
 
-    let changes = {
-        let st = state.storage.clone();
-        let pid = project_id.to_string();
-        let blobs = blobs.clone();
-        let dirs = dirs.clone();
-        blocking(move || {
-            let mut unchanged: HashSet<String> = HashSet::new();
-            for b in &blobs {
-                // D-415.5: any error reading the local path (a file where the remote has a folder)
-                // means "changed".
-                if matches!(st.file_size(&pid, &b.path), Ok(Some(_))) {
-                    if let Ok(Some(bytes)) = st.read_bytes(&pid, &b.path) {
-                        if git_blob_sha(&bytes) == b.sha {
-                            unchanged.insert(b.path.clone());
-                        }
+    let changes = on_disk(state, project_id, move |st, pid| {
+        let mut unchanged: HashSet<String> = HashSet::new();
+        for (path, sha) in &blobs {
+            // D-415.5: any error reading the local path (a file where the remote has a folder)
+            // means "changed".
+            if matches!(st.file_size(pid, path), Ok(Some(_))) {
+                if let Ok(Some(bytes)) = st.read_bytes(pid, path) {
+                    if git_blob_sha(&bytes) == *sha {
+                        unchanged.insert(path.clone());
                     }
                 }
             }
-            let mut changes = Vec::new();
-            for b in blobs.iter().filter(|b| is_text(&b.path)) {
-                let bytes = std::fs::read(staging.file_path(&b.path)?)?;
-                changes.push(FileChange {
-                    path: b.path.clone(),
-                    diff_type: DiffType::Create,
-                    old_content: None,
-                    new_content: Some(String::from_utf8_lossy(&bytes).into_owned()),
-                });
-            }
-            let paths: Vec<String> = blobs.iter().map(|b| b.path.clone()).collect();
-            apply_full(&st, &pid, &staging, &paths, &dirs, &unchanged)?;
-            Ok(changes)
-        })
-        .await?
-    };
+        }
+        let paths: Vec<String> = blobs.into_iter().map(|(path, _)| path).collect();
+        let mut changes = Vec::new();
+        for path in paths.iter().filter(|p| is_text_path(p)) {
+            let bytes = std::fs::read(staging.file_path(path)?)?;
+            changes.push(FileChange {
+                path: path.clone(),
+                diff_type: DiffType::Create,
+                old_content: None,
+                new_content: Some(String::from_utf8_lossy(&bytes).into_owned()),
+            });
+        }
+        apply_full(st, pid, &staging, &paths, &dirs, &unchanged)?;
+        Ok(changes)
+    })
+    .await?;
 
     let pid = project_id.to_string();
-    let rows: Vec<(String, i64, bool)> = blobs
-        .iter()
-        .map(|b| (b.path.clone(), sizes.get(&b.path).copied().unwrap_or(0) as i64, false))
-        .chain(dirs.iter().map(|d| (d.clone(), 0, true)))
-        .collect();
     state
         .db
         .call(move |c| {
             let tx = c.transaction()?;
             tx.execute("DELETE FROM project_files WHERE project_id = ?1", [&pid])?;
-            for (path, size, is_dir) in rows {
-                tx.execute(
-                    "INSERT INTO project_files (id, project_id, path, is_directory, size_bytes) VALUES (?1, ?2, ?3, ?4, ?5)",
-                    rusqlite::params![nanoid::nanoid!(), pid, path, is_dir as i64, size],
-                )?;
-            }
+            insert_file_rows(&tx, &pid, &rows)?;
             tx.commit()?;
             Ok(())
         })
         .await?;
 
-    Ok((blobs.len(), changes))
+    Ok((file_count, changes))
 }
 
 pub struct MergePlan {
@@ -159,29 +130,21 @@ pub fn plan_merge(
     remote: &HashMap<String, String>,
     local: &HashMap<String, String>,
 ) -> MergePlan {
-    let mut paths: Vec<&String> = base.keys().chain(remote.keys()).chain(local.keys()).collect();
-    paths.sort();
-    paths.dedup();
+    let paths: BTreeSet<&String> = base.keys().chain(remote.keys()).chain(local.keys()).collect();
     let mut plan = MergePlan { writes: Vec::new(), deletes: Vec::new(), conflicts: Vec::new() };
     for p in paths {
         let (b, r, l) = (base.get(p), remote.get(p), local.get(p));
-        if r == l {
+        if r == l || r == b {
             continue;
         }
-        let local_changed = b != l;
-        let remote_changed = b != r;
-        if !remote_changed {
-            continue;
-        }
-        if !local_changed {
-            if r.is_some() {
-                plan.writes.push(p.clone());
-            } else {
-                plan.deletes.push(p.clone());
-            }
+        let list = if b != l {
+            &mut plan.conflicts
+        } else if r.is_some() {
+            &mut plan.writes
         } else {
-            plan.conflicts.push(p.clone());
-        }
+            &mut plan.deletes
+        };
+        list.push(p.clone());
     }
     plan
 }
@@ -197,10 +160,6 @@ pub fn local_shas(storage: &Storage, project_id: &str) -> Result<HashMap<String,
     Ok(out)
 }
 
-fn blob_map(items: &[TreeItem]) -> HashMap<String, String> {
-    items.iter().map(|b| (b.path.clone(), b.sha.clone())).collect()
-}
-
 /// The regular file's text; absent for a missing path or a folder (D-415).
 fn read_old_text(storage: &Storage, project_id: &str, path: &str) -> Result<Option<String>, AppError> {
     match storage.file_size(project_id, path) {
@@ -213,29 +172,13 @@ fn read_old_text(storage: &Storage, project_id: &str, path: &str) -> Result<Opti
 /// whose ancestor is a local file the plan does not delete.
 fn blocked_writes(plan: &MergePlan, local: &HashMap<String, String>) -> Vec<String> {
     let deleted: HashSet<&str> = plan.deletes.iter().map(String::as_str).collect();
-    let mut out = Vec::new();
-    for w in &plan.writes {
+    let stays = |path: &str| !deleted.contains(path);
+    let is_blocked = |w: &&String| {
         let under = format!("{w}/");
-        let mut blocked = local.keys().any(|k| k.starts_with(&under) && !deleted.contains(k.as_str()));
-        if !blocked {
-            let segs: Vec<&str> = w.split('/').collect();
-            let mut prefix = String::new();
-            for seg in segs.iter().take(segs.len().saturating_sub(1)) {
-                if !prefix.is_empty() {
-                    prefix.push('/');
-                }
-                prefix.push_str(seg);
-                if local.contains_key(&prefix) && !deleted.contains(prefix.as_str()) {
-                    blocked = true;
-                    break;
-                }
-            }
-        }
-        if blocked {
-            out.push(w.clone());
-        }
-    }
-    out
+        local.keys().any(|k| k.starts_with(&under) && stays(k))
+            || parent_paths(w).any(|dir| local.contains_key(dir) && stays(dir))
+    };
+    plan.writes.iter().filter(is_blocked).cloned().collect()
 }
 
 pub struct MergePull {
@@ -257,18 +200,12 @@ pub async fn merge_pull(
         gh.get_tree(owner, repo, new_sha, "true"),
         gh.get_tree(owner, repo, old_sha, "true"),
     )?;
-    {
-        let (st, pid) = (state.storage.clone(), project_id.to_string());
-        blocking(move || st.ensure_project_dir(&pid)).await?;
-    }
+    on_disk(state, project_id, |st, pid| st.ensure_project_dir(pid)).await?;
     let (new_blobs, new_dirs) = tree_items(&new_tree)?;
     let (old_blobs, _) = tree_items(&old_tree)?;
-    let base = blob_map(&old_blobs);
-    let remote = blob_map(&new_blobs);
-    let local = {
-        let (st, pid) = (state.storage.clone(), project_id.to_string());
-        blocking(move || local_shas(&st, &pid)).await?
-    };
+    let base = HashMap::from_iter(old_blobs);
+    let remote = HashMap::from_iter(new_blobs);
+    let local = on_disk(state, project_id, local_shas).await?;
     let plan = plan_merge(&base, &remote, &local);
 
     // D-415.2: all-or-nothing. Writes blocked by a local file or a non-empty folder are conflicts
@@ -283,44 +220,29 @@ pub async fn merge_pull(
 
     // D-446.3: reserve what this merge adds (remote sizes against the local files it replaces) before
     // downloading; the reservation is held until the rows are updated below.
-    let remote_sizes: HashMap<String, u64> = new_tree
-        .get("tree")
-        .and_then(|t| t.as_array())
-        .into_iter()
-        .flatten()
-        .filter(|it| it.get("type").and_then(|v| v.as_str()) == Some("blob"))
-        .filter_map(|it| {
-            Some((it.get("path")?.as_str()?.to_string(), it.get("size").and_then(|s| s.as_u64()).unwrap_or(0)))
-        })
+    let remote_sizes: HashMap<String, u64> = tree_entries(&new_tree)
+        .filter(|it| str_of(it, "type") == Some("blob"))
+        .filter_map(|it| Some((str_of(it, "path")?.to_string(), it.get("size").and_then(|s| s.as_u64()).unwrap_or(0))))
         .collect();
-    let (added, removed) = {
-        let (st, pid) = (state.storage.clone(), project_id.to_string());
-        let (writes, deletes, dirs) = (plan.writes.clone(), plan.deletes.clone(), new_dirs.clone());
-        blocking(move || {
-            let local_size = |p: &str| st.file_size(&pid, p).ok().flatten().unwrap_or(0);
-            let mut added = 0u64;
-            let mut removed = 0u64;
-            for p in &writes {
-                let old = local_size(p);
-                let exists = local.contains_key(p);
-                removed = removed.saturating_add(old);
-                added = added.saturating_add(crate::quota::write_cost(
-                    p,
-                    remote_sizes.get(p).copied().unwrap_or(0),
-                    old,
-                    !exists,
-                    0,
-                ));
-            }
-            for p in &deletes {
-                removed = removed.saturating_add(local_size(p));
-            }
-            let fresh = dirs.iter().filter(|d| !st.project_dir(&pid).map(|r| r.join(d).is_dir()).unwrap_or(false)).count();
-            added = added.saturating_add(crate::quota::BLOCK.saturating_mul(fresh as u64));
-            Ok((added, removed))
-        })
-        .await?
-    };
+    let (writes, deletes, dirs) = (plan.writes.clone(), plan.deletes.clone(), new_dirs.clone());
+    let (added, removed) = on_disk(state, project_id, move |st, pid| {
+        let local_size = |p: &str| st.file_size(pid, p).ok().flatten().unwrap_or(0);
+        let (mut added, mut removed) = (0u64, 0u64);
+        for p in &writes {
+            let old = local_size(p);
+            let new = remote_sizes.get(p).copied().unwrap_or(0);
+            removed = removed.saturating_add(old);
+            added = added.saturating_add(crate::quota::write_cost(p, new, old, !local.contains_key(p), 0));
+        }
+        for p in &deletes {
+            removed = removed.saturating_add(local_size(p));
+        }
+        let root = st.project_dir(pid)?;
+        let fresh = dirs.iter().filter(|d| !root.join(d).is_dir()).count();
+        added = added.saturating_add(crate::quota::BLOCK.saturating_mul(fresh as u64));
+        Ok((added, removed))
+    })
+    .await?;
     let _reservation = crate::quota::reserve_project(&state.db, &state.storage, project_id, added, removed).await??;
 
     let staging = Staging::new(&state.storage)?;
@@ -328,117 +250,84 @@ pub async fn merge_pull(
         plan.writes.iter().filter_map(|p| remote.get(p).map(|s| (p.clone(), s.clone()))).collect();
     let sizes = download(gh, owner, repo, &pairs, &staging).await?;
 
-    let (skipped, changes, removed_dirs) = {
-        let st = state.storage.clone();
-        let pid = project_id.to_string();
-        let (writes, deletes) = (plan.writes.clone(), plan.deletes.clone());
-        blocking(move || {
-            let mut old_texts: HashMap<String, Option<String>> = HashMap::new();
-            let mut new_texts: HashMap<String, String> = HashMap::new();
-            for p in writes.iter().filter(|p| is_text(p)) {
-                old_texts.insert(p.clone(), read_old_text(&st, &pid, p)?);
-                let bytes = std::fs::read(staging.file_path(p)?)?;
-                new_texts.insert(p.clone(), String::from_utf8_lossy(&bytes).into_owned());
-            }
-            let mut deleted_old: Vec<(String, String)> = Vec::new();
-            for p in deletes.iter().filter(|p| is_text(p)) {
-                if let Some(old) = read_old_text(&st, &pid, p)? {
-                    deleted_old.push((p.clone(), old));
-                }
-            }
-            let skipped = apply_files(&st, &pid, &staging, &writes, &deletes)?;
-            let mut changes: Vec<FileChange> = Vec::new();
-            for p in writes.iter().filter(|p| is_text(p) && !skipped.contains(*p)) {
-                let old = old_texts.remove(p).flatten();
-                let new = new_texts.remove(p).unwrap_or_default();
-                if old.as_deref() == Some(new.as_str()) {
-                    continue;
-                }
-                changes.push(FileChange {
+    let (writes, deletes) = (plan.writes.clone(), plan.deletes.clone());
+    let (skipped, changes, removed_dirs) = on_disk(state, project_id, move |st, pid| {
+        // The old and new texts are read before anything is applied.
+        let mut written: Vec<(String, Option<String>, String)> = Vec::new();
+        for p in writes.iter().filter(|p| is_text_path(p)) {
+            let old = read_old_text(st, pid, p)?;
+            let bytes = std::fs::read(staging.file_path(p)?)?;
+            written.push((p.clone(), old, String::from_utf8_lossy(&bytes).into_owned()));
+        }
+        let mut deleted: Vec<FileChange> = Vec::new();
+        for p in deletes.iter().filter(|p| is_text_path(p)) {
+            if let Some(old) = read_old_text(st, pid, p)? {
+                deleted.push(FileChange {
                     path: p.clone(),
-                    diff_type: if old.is_some() { DiffType::Modify } else { DiffType::Create },
-                    old_content: old,
-                    new_content: Some(new),
+                    diff_type: DiffType::Delete,
+                    old_content: Some(old),
+                    new_content: None,
                 });
             }
-            for (p, old) in deleted_old {
-                changes.push(FileChange { path: p, diff_type: DiffType::Delete, old_content: Some(old), new_content: None });
-            }
-            let mut removed_dirs: Vec<String> = Vec::new();
-            for p in &deletes {
-                let mut prefix = String::new();
-                let segs: Vec<&str> = p.split('/').collect();
-                for seg in segs.iter().take(segs.len().saturating_sub(1)) {
-                    if !prefix.is_empty() {
-                        prefix.push('/');
-                    }
-                    prefix.push_str(seg);
-                    if !st.project_dir(&pid)?.join(&prefix).is_dir() && !removed_dirs.contains(&prefix) {
-                        removed_dirs.push(prefix.clone());
-                    }
-                }
-            }
-            Ok((skipped, changes, removed_dirs))
-        })
-        .await?
-    };
+        }
+        let skipped = apply_files(st, pid, &staging, &writes, &deletes)?;
+        let mut changes: Vec<FileChange> = written
+            .into_iter()
+            .filter(|(p, old, new)| !skipped.contains(p) && old.as_ref() != Some(new))
+            .map(|(path, old, new)| FileChange {
+                path,
+                diff_type: if old.is_some() { DiffType::Modify } else { DiffType::Create },
+                old_content: old,
+                new_content: Some(new),
+            })
+            .collect();
+        changes.extend(deleted);
+        let root = st.project_dir(pid)?;
+        let removed_dirs: BTreeSet<String> = deletes
+            .iter()
+            .flat_map(|p| parent_paths(p))
+            .filter(|dir| !root.join(dir).is_dir())
+            .map(String::from)
+            .collect();
+        Ok((skipped, changes, removed_dirs))
+    })
+    .await?;
 
-    let mut conflicts = skipped.clone();
-    conflicts.sort();
-    conflicts.dedup();
-    let applied: Vec<String> = plan.writes.iter().filter(|p| !skipped.contains(*p)).cloned().collect();
-    let file_count = applied.len() + plan.deletes.len();
-
+    let rows: Vec<(String, i64)> = plan
+        .writes
+        .iter()
+        .filter(|p| !skipped.contains(*p))
+        .map(|p| (p.clone(), sizes.get(p).copied().unwrap_or(0) as i64))
+        .collect();
+    let file_count = rows.len() + plan.deletes.len();
     let pid = project_id.to_string();
-    let rows: Vec<(String, i64)> = applied.iter().map(|p| (p.clone(), sizes.get(p).copied().unwrap_or(0) as i64)).collect();
-    let deletes = plan.deletes.clone();
     state
         .db
         .call(move |c| {
             let tx = c.transaction()?;
-            for path in deletes.into_iter().chain(removed_dirs) {
-                tx.execute("DELETE FROM project_files WHERE project_id = ?1 AND path = ?2", rusqlite::params![pid, path])?;
+            for path in plan.deletes.into_iter().chain(removed_dirs) {
+                tx.execute("DELETE FROM project_files WHERE project_id = ?1 AND path = ?2", params![pid, path])?;
             }
             for (path, size) in rows {
-                let existing: Option<String> = rusqlite::OptionalExtension::optional(tx.query_row(
-                    "SELECT id FROM project_files WHERE project_id = ?1 AND path = ?2",
-                    rusqlite::params![pid, path],
-                    |r| r.get(0),
-                ))?;
-                match existing {
-                    Some(id) => {
-                        tx.execute(
-                            "UPDATE project_files SET size_bytes = ?1, is_directory = 0 WHERE id = ?2",
-                            rusqlite::params![size, id],
-                        )?;
-                    }
-                    None => {
-                        tx.execute(
-                            "INSERT INTO project_files (id, project_id, path, is_directory, size_bytes) VALUES (?1, ?2, ?3, 0, ?4)",
-                            rusqlite::params![nanoid::nanoid!(), pid, path, size],
-                        )?;
-                    }
-                }
+                tx.execute(
+                    "INSERT INTO project_files (id, project_id, path, is_directory, size_bytes) VALUES (?1, ?2, ?3, 0, ?4) \
+                     ON CONFLICT(project_id, path) DO UPDATE SET size_bytes = excluded.size_bytes, is_directory = 0",
+                    params![nanoid::nanoid!(), pid, path, size],
+                )?;
             }
             for dir in new_dirs {
-                let exists: Option<String> = rusqlite::OptionalExtension::optional(tx.query_row(
-                    "SELECT id FROM project_files WHERE project_id = ?1 AND path = ?2",
-                    rusqlite::params![pid, dir],
-                    |r| r.get(0),
-                ))?;
-                if exists.is_none() {
-                    tx.execute(
-                        "INSERT INTO project_files (id, project_id, path, is_directory, size_bytes) VALUES (?1, ?2, ?3, 1, 0)",
-                        rusqlite::params![nanoid::nanoid!(), pid, dir],
-                    )?;
-                }
+                tx.execute(
+                    "INSERT INTO project_files (id, project_id, path, is_directory, size_bytes) VALUES (?1, ?2, ?3, 1, 0) \
+                     ON CONFLICT(project_id, path) DO NOTHING",
+                    params![nanoid::nanoid!(), pid, dir],
+                )?;
             }
             tx.commit()?;
             Ok(())
         })
         .await?;
 
-    Ok(MergePull { file_count, changes, conflicts })
+    Ok(MergePull { file_count, changes, conflicts: skipped })
 }
 
 /// The pull preview (D-410.2): local files a pull would replace or remove that changed since
@@ -451,8 +340,7 @@ pub struct Unpushed {
 /// D-415.1: lowercase hex SHA-256 of the JSON array `[[path, action, localSha], ...]`.
 pub fn unpushed_token(items: &[(String, String, String)]) -> String {
     use sha2::Digest;
-    let rows: Vec<[&str; 3]> = items.iter().map(|(p, a, l)| [p.as_str(), a.as_str(), l.as_str()]).collect();
-    let json = serde_json::to_string(&rows).unwrap_or_default();
+    let json = serde_json::to_string(items).unwrap_or_default();
     crate::security::hex(&Sha256::digest(json.as_bytes()))
 }
 
@@ -466,37 +354,26 @@ pub async fn unpushed_before_pull(
     project_id: &str,
 ) -> Result<Unpushed, AppError> {
     let head_tree = gh.get_tree(owner, repo, head, "true").await?;
-    let remote = blob_map(&tree_items(&head_tree)?.0);
-    let base = match last_sync {
+    let remote: HashMap<String, String> = tree_items(&head_tree)?.0.into_iter().collect();
+    let base: Option<HashMap<String, String>> = match last_sync {
         Some(sha) => match gh.get_tree(owner, repo, sha, "true").await {
-            Ok(t) => Some(blob_map(&tree_items(&t)?.0)),
+            Ok(t) => Some(HashMap::from_iter(tree_items(&t)?.0)),
             Err(_) => None,
         },
         None => None,
     };
-    let local = {
-        let (st, pid) = (state.storage.clone(), project_id.to_string());
-        blocking(move || local_shas(&st, &pid)).await?
-    };
-    let mut paths: Vec<&String> = local.keys().collect();
-    paths.sort();
-    let mut out = Vec::new();
+    let local: BTreeMap<String, String> = on_disk(state, project_id, local_shas).await?.into_iter().collect();
     let mut rows: Vec<(String, String, String)> = Vec::new();
-    for p in paths {
-        let l = &local[p];
-        if remote.get(p) == Some(l) {
+    for (path, sha) in local {
+        let synced = base.as_ref().is_some_and(|b| b.get(&path) == Some(&sha));
+        if synced || remote.get(&path) == Some(&sha) {
             continue;
         }
-        if let Some(base) = &base {
-            if base.get(p) == Some(l) {
-                continue;
-            }
-        }
-        let action = if remote.contains_key(p) { "update" } else { "delete" };
-        out.push(json!({"path": p, "action": action}));
-        rows.push((p.clone(), action.to_string(), l.clone()));
+        let action = if remote.contains_key(&path) { "update" } else { "delete" };
+        rows.push((path, action.to_string(), sha));
     }
-    Ok(Unpushed { items: out, token: unpushed_token(&rows) })
+    let items = rows.iter().map(|(path, action, _)| json!({ "path": path, "action": action })).collect();
+    Ok(Unpushed { items, token: unpushed_token(&rows) })
 }
 
 pub struct PushPlan {
@@ -520,7 +397,7 @@ pub fn plan_push(
             continue;
         }
         let Some(content) = storage.read_bytes(project_id, &file.path)? else { continue };
-        if remote_blobs.get(&file.path).map(|s| s.as_str()) == Some(git_blob_sha(&content).as_str()) {
+        if remote_blobs.get(&file.path) == Some(&git_blob_sha(&content)) {
             continue;
         }
         changed.push(file);

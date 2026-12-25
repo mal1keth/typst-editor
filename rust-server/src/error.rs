@@ -16,15 +16,15 @@ pub enum AppError {
 
 impl AppError {
     pub fn json(status: StatusCode, msg: impl std::fmt::Display) -> AppError {
-        AppError::Json { status, body: json!({ "error": msg.to_string() }), headers: HeaderMap::new() }
+        AppError::json_body(status, json!({ "error": msg.to_string() }))
+    }
+
+    pub fn json_body(status: StatusCode, body: Value) -> AppError {
+        AppError::Json { status, body, headers: HeaderMap::new() }
     }
 
     pub fn json_code(status: StatusCode, msg: impl std::fmt::Display, code: &str) -> AppError {
-        AppError::Json {
-            status,
-            body: json!({ "error": msg.to_string(), "code": code }),
-            headers: HeaderMap::new(),
-        }
+        AppError::json_body(status, json!({ "error": msg.to_string(), "code": code }))
     }
 
     pub fn invalid_path() -> AppError {

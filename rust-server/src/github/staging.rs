@@ -12,7 +12,7 @@ use base64::engine::{general_purpose::GeneralPurpose, DecodePaddingMode, General
 use base64::Engine;
 use futures_util::stream::StreamExt;
 
-use super::GithubClient;
+use super::{Blob, GithubClient};
 use crate::error::AppError;
 use crate::security::paths::{assert_safe_relative_path, resolve_project_path};
 use crate::storage::Storage;
@@ -29,27 +29,13 @@ impl Staging {
         Ok(Staging { root })
     }
 
-    pub fn root(&self) -> &Path {
-        &self.root
-    }
-
     pub fn file_path(&self, rel: &str) -> Result<PathBuf, AppError> {
         assert_safe_relative_path(rel)?;
-        let mut full = self.root.clone();
-        let mut any = false;
-        for comp in Path::new(rel).components() {
-            match comp {
-                Component::Normal(seg) => {
-                    full.push(seg);
-                    any = true;
-                }
-                _ => return Err(AppError::invalid_path()),
-            }
-        }
-        if !any {
+        let parts = Path::new(rel).components();
+        if parts.clone().any(|c| !matches!(c, Component::Normal(_))) {
             return Err(AppError::invalid_path());
         }
-        Ok(full)
+        Ok(self.root.join(parts.as_path()))
     }
 }
 
@@ -68,7 +54,7 @@ pub fn decode_blob_content(content: &str) -> Result<Vec<u8>, AppError> {
     engine.decode(cleaned.as_bytes()).map_err(AppError::internal)
 }
 
-/// Downloads `blobs` (path, sha), five at a time, into `staging`; path -> byte length.
+/// Downloads `blobs`, five at a time, into `staging`; path -> byte length.
 ///
 /// Drains every future instead of short-circuiting on the first error: dropping an in-flight
 /// future does not cancel its `spawn_blocking` write, which would then create files inside the
@@ -78,7 +64,7 @@ pub async fn download(
     gh: &GithubClient,
     owner: &str,
     repo: &str,
-    blobs: &[(String, String)],
+    blobs: &[Blob],
     staging: &Staging,
 ) -> Result<HashMap<String, u64>, AppError> {
     let failed = Arc::new(AtomicBool::new(false));
@@ -165,6 +151,11 @@ pub fn apply_full(
     Ok(())
 }
 
+/// Every folder above `path`, shortest first: `a/b/c` gives `a`, `a/b`.
+pub(super) fn parent_paths(path: &str) -> impl DoubleEndedIterator<Item = &str> {
+    path.match_indices('/').map(|(i, _)| &path[..i])
+}
+
 fn dir_is_empty(dir: &Path) -> bool {
     std::fs::read_dir(dir).map(|mut d| d.next().is_none()).unwrap_or(false)
 }
@@ -194,9 +185,8 @@ pub fn apply_files(
     // D-415.4: folders a delete leaves empty go too, deepest first, never the project root.
     let root = storage.project_dir(project_id)?;
     for path in deletes {
-        let segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
-        for n in (1..segs.len()).rev() {
-            let dir = resolve_project_path(storage.projects_dir(), project_id, Some(&segs[..n].join("/")))?;
+        for parent in parent_paths(path).rev() {
+            let dir = resolve_project_path(storage.projects_dir(), project_id, Some(parent))?;
             if dir == root || !dir.exists() {
                 continue;
             }
@@ -209,7 +199,6 @@ pub fn apply_files(
     let mut skipped = Vec::new();
     for path in writes {
         let dest = resolve_project_path(storage.projects_dir(), project_id, Some(path))?;
-        let segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
         let mut blocked = false;
         if dest.is_dir() {
             // An empty folder (no files anywhere inside) is replaced; one holding files blocks.
@@ -219,13 +208,8 @@ pub fn apply_files(
                 std::fs::remove_dir_all(&dest)?;
             }
         }
-        let mut prefix = String::new();
-        for seg in segs.iter().take(segs.len().saturating_sub(1)) {
-            if !prefix.is_empty() {
-                prefix.push('/');
-            }
-            prefix.push_str(seg);
-            let p = resolve_project_path(storage.projects_dir(), project_id, Some(&prefix))?;
+        for parent in parent_paths(path) {
+            let p = resolve_project_path(storage.projects_dir(), project_id, Some(parent))?;
             if p.exists() && !p.is_dir() {
                 blocked = true;
                 break;
