@@ -1,33 +1,22 @@
-import "@/test/dom";
-import { afterEach, describe, expect, it } from "vitest";
+import { FakeSource, bound, makeView } from "@/test/editor";
+import { describe, expect, it } from "vitest";
 import * as Y from "yjs";
 import { EditorState, EditorSelection } from "@codemirror/state";
-import { EditorView } from "@codemirror/view";
 import { editorExtensions } from "./editorExtensions";
 import { toggleCommentIsolated } from "./formatRun";
-import { bindEditor, type EditorBinding } from "@/lib/collaboration/editor-binding";
-
-const views: EditorView[] = [];
-const bindings: EditorBinding[] = [];
-afterEach(() => {
-  for (const b of bindings.splice(0)) b.destroy();
-  for (const v of views.splice(0)) v.destroy();
-});
 
 function setup(doc: string, a: number, b = a) {
   const ydoc = new Y.Doc();
   const ytext = ydoc.getText("t");
   ytext.insert(0, doc);
-  const view = new EditorView({
+  const view = makeView({
     state: EditorState.create({
       doc,
       selection: EditorSelection.single(a, b),
       extensions: editorExtensions({ readOnly: false }),
     }),
-    parent: document.body,
   });
-  views.push(view);
-  bindings.push(bindEditor(view, { text: () => ytext, synced: () => true, onSync: () => () => {} }));
+  bound(view, new FakeSource(ytext));
   return { view, ytext };
 }
 

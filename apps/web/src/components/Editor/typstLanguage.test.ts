@@ -1,27 +1,12 @@
-import "@/test/dom";
-import { afterEach, describe, expect, it } from "vitest";
+import { FakeSource, editorView } from "@/test/editor";
+import { describe, expect, it } from "vitest";
 import * as Y from "yjs";
 import { EditorState } from "@codemirror/state";
-import { EditorView } from "@codemirror/view";
 import { ensureSyntaxTree, syntaxTree } from "@codemirror/language";
-import { bindEditor, type TextSource } from "@/lib/collaboration/editor-binding";
+import { bindEditor } from "@/lib/collaboration/editor-binding";
 import { editorExtensions } from "./editorExtensions";
 
 type SyntaxNode = ReturnType<ReturnType<typeof syntaxTree>["resolveInner"]>;
-
-const views: EditorView[] = [];
-afterEach(() => {
-  for (const v of views.splice(0)) v.destroy();
-});
-
-function makeView(doc: string): EditorView {
-  const view = new EditorView({
-    state: EditorState.create({ doc, extensions: editorExtensions({ readOnly: false }) }),
-    parent: document.body,
-  });
-  views.push(view);
-  return view;
-}
 
 function tree(state: EditorState): string | undefined {
   return ensureSyntaxTree(state, state.doc.length, 5000)?.toString();
@@ -29,10 +14,6 @@ function tree(state: EditorState): string | undefined {
 
 function freshTree(text: string): string | undefined {
   return tree(EditorState.create({ doc: text, extensions: editorExtensions({ readOnly: false }) }));
-}
-
-function fixedSource(text: Y.Text): TextSource {
-  return { text: () => text, synced: () => true, onSync: () => () => {} };
 }
 
 const REMOTE = { remote: true };
@@ -50,8 +31,8 @@ describe("Typst language with the parser sync field", () => {
     Y.applyUpdate(b, Y.encodeStateAsUpdate(a), REMOTE);
     const ya = a.getText("content");
     const yb = b.getText("content");
-    const view = makeView(initial);
-    bindEditor(view, fixedSource(ya));
+    const view = editorView(initial);
+    bindEditor(view, new FakeSource(ya));
     tree(view.state);
 
     let seed = 7;
@@ -78,8 +59,8 @@ describe("Typst language with the parser sync field", () => {
     const yt = doc.getText("content");
     const initial = "= Title\n\nSome *text*";
     yt.insert(0, initial);
-    const view = makeView(initial);
-    bindEditor(view, fixedSource(yt));
+    const view = editorView(initial);
+    bindEditor(view, new FakeSource(yt));
     tree(view.state);
     const end = initial.length;
     expect(() =>
@@ -102,7 +83,7 @@ describe("Typst language with the parser sync field", () => {
     const doc1 = new Y.Doc();
     const y1 = doc1.getText("content");
     y1.insert(0, "= Old title\n\nBody text here.\n\nOld end");
-    const view = makeView(y1.toString());
+    const view = editorView(y1.toString());
     let current = y1;
     const listeners = new Set<() => void>();
     bindEditor(view, {
@@ -137,8 +118,8 @@ describe("Typst language with the parser sync field", () => {
     Y.applyUpdate(b, Y.encodeStateAsUpdate(a), REMOTE);
     const ya = a.getText("content");
     const yb = b.getText("content");
-    const view = makeView(initial);
-    bindEditor(view, fixedSource(ya));
+    const view = editorView(initial);
+    bindEditor(view, new FakeSource(ya));
     tree(view.state);
 
     yb.delete(0, 2);
@@ -157,8 +138,8 @@ describe("Typst language with the parser sync field", () => {
     const doc = new Y.Doc();
     const yt = doc.getText("content");
     yt.insert(0, initial);
-    const view = makeView(initial);
-    bindEditor(view, fixedSource(yt));
+    const view = editorView(initial);
+    bindEditor(view, new FakeSource(yt));
     tree(view.state);
     expect(() =>
       view.dispatch({
@@ -182,8 +163,8 @@ describe("Typst language with the parser sync field", () => {
     Y.applyUpdate(b, Y.encodeStateAsUpdate(a), REMOTE);
     const ya = a.getText("content");
     const yb = b.getText("content");
-    const view = makeView(initial);
-    bindEditor(view, fixedSource(ya));
+    const view = editorView(initial);
+    bindEditor(view, new FakeSource(ya));
     tree(view.state);
 
     let seed = 12345;
@@ -218,7 +199,7 @@ describe("Typst language with the parser sync field", () => {
   });
 
   it("nodes looked up while typing in the middle of a document are where a fresh parse has them", () => {
-    const view = makeView("= A\n\nfirst\n\n\n\nafter *b* #emph[c] text\n\n= B\nmore\n");
+    const view = editorView("= A\n\nfirst\n\n\n\nafter *b* #emph[c] text\n\n= B\nmore\n");
     tree(view.state);
     let pos = 12;
     const at = (state: EditorState) => {
