@@ -610,15 +610,21 @@ describe("history on save", () => {
     ]);
   });
 
-  it("an anonymous write-link editor's save writes the file and records no history", async () => {
+  it("edits through a write link are in the history as one group of nobody's, and say no more about who made them", async () => {
     const owner = createUser(db);
     const projectId = createProject(fast, db, owner, { "main.typ": "anon" });
     const link = createShareLink(db, projectId, owner, { permission: "write" });
-    const { conn, doc } = await openSynced(fast, projectId, "main.typ", { shareToken: link });
-    insert(conn, doc, 4, "!");
-    await waitForFile(fast, projectId, "anon!");
-    await sleep(500);
-    expect(historyOf(projectId)).toEqual([]);
+    for (const text of ["anon!", "anon?!"]) {
+      const { conn, doc } = await openSynced(fast, projectId, "main.typ", { shareToken: link });
+      insert(conn, doc, 4, text[4]!);
+      await waitForFile(fast, projectId, text);
+      conn.terminate();
+    }
+    await until(() => historyRows(db, projectId).at(-1)?.after === "anon?!", "both saves are in the history");
+    expect(historyRows(db, projectId)).toMatchObject([{ userId: null, source: "edit", summary: null, before: "anon", after: "anon?!" }]);
+    const list = await request(fast, "GET", `/api/projects/${projectId}/history`, { cookie: await authCookie(owner) });
+    expect(list.json<{ displayName: string }[]>().map((g) => g.displayName)).toEqual(["Someone with the share link"]);
+    expect(list.text).not.toContain(link);
   });
 
   it("the save is also written when the file's folder is nested", async () => {

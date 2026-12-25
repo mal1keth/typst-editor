@@ -78,7 +78,7 @@ impl Actor {
         }
         // D-315.3: edits no completed save recorded stay in History (the outside write wins).
         if self.previous_content != cur {
-            let first = self.recent_editors.first().map(|u| u.user_id.clone());
+            let first = self.recent_editors.first().cloned().flatten();
             let entry = self.edit(first, &self.previous_content, &cur, None, false);
             self.history.save(entry);
         }

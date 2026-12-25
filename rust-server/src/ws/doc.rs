@@ -223,6 +223,9 @@ enum Phase {
 /// A flush's caller: its project guard, if it holds it (D-095), and who to answer.
 type FlushWaiter = (Option<std::sync::Weak<tokio::sync::OwnedMutexGuard<()>>>, oneshot::Sender<()>);
 
+/// Who typed: a user's id, or None for anyone who came through a share link without an account (D-507).
+type Editor = Option<String>;
+
 /// The save in flight and the snapshot it writes.
 struct InFlight {
     job: u64,
@@ -232,11 +235,9 @@ struct InFlight {
     old: String,
     epoch: u64,
     seqs: Vec<(String, f64)>,
-    editors: Vec<String>,
-    first_editor: Option<String>,
-    /// Users whose edits landed while this save ran, in order; they stay recent editors after the
-    /// write.
-    edited_after: Vec<String>,
+    first_editor: Option<Editor>,
+    /// Whose edits landed while this save ran, in order; they stay recent editors after the write.
+    edited_after: Vec<Editor>,
     lock: LockMode,
     /// Dropped to cancel the save's wait for the project guard; None once cancelled.
     cancel: Option<oneshot::Sender<()>>,
@@ -277,7 +278,7 @@ pub(super) struct Actor {
     owner_is_guest: bool,
     eol: Eol,
     /// recentEditors, in order of first edit.
-    recent_editors: Vec<WsUser>,
+    recent_editors: Vec<Editor>,
     owners: Owners,
     known: KnownDeletes,
     /// Bumped by every change to main.

@@ -66,9 +66,11 @@ fn int_param(q: &HashMap<String, String>, name: &str, default: i128, max: i128) 
     sql_int(value.map(|v| v.min(max)))
 }
 
-/// The author shown for an entry: "Unknown" without a name.
-fn author(display_name: Option<String>) -> String {
-    display_name.filter(|name| !name.is_empty()).unwrap_or_else(|| "Unknown".to_string())
+/// The author shown for an entry. An entry has no user only when the edit came through a share link: without an
+/// account, or by a guest deleted since (D-507).
+fn author(user_id: &Option<String>, display_name: Option<String>) -> String {
+    let nameless = if user_id.is_some() { "Unknown" } else { "Someone with the share link" };
+    display_name.filter(|name| !name.is_empty()).unwrap_or_else(|| nameless.to_string())
 }
 
 async fn list_history(
@@ -118,7 +120,7 @@ async fn list_history(
                     Ok(json!({
                         "groupId": group_id,
                         "userId": r.get::<_, Option<String>>(1)?,
-                        "displayName": author(r.get(6)?),
+                        "displayName": author(&r.get(1)?, r.get(6)?),
                         "avatarUrl": r.get::<_, Option<String>>(7)?,
                         "source": r.get::<_, String>(2)?,
                         "summary": r.get::<_, Option<String>>(3)?,
@@ -189,7 +191,7 @@ async fn file_history(
                     Ok(json!({
                         "groupId": r.get::<_, String>(0)?,
                         "userId": r.get::<_, Option<String>>(1)?,
-                        "displayName": author(r.get(5)?),
+                        "displayName": author(&r.get(1)?, r.get(5)?),
                         "avatarUrl": r.get::<_, Option<String>>(6)?,
                         "source": r.get::<_, String>(2)?,
                         "diffType": r.get::<_, String>(4)?,
