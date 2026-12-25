@@ -353,11 +353,11 @@ impl Parser<'_> {
         if !has_bib && self.listed.is_empty() && self.bib_own.is_empty() {
             let stem = self.x.project.path(main).rsplit_once('.').map(|(s, _)| s.to_owned()).unwrap_or_default();
             let bbl = self.x.project.find(&stem, &["bbl"]).or_else(|| {
-                // The only one, if it isn't another document's.
+                // The only one. Another document's only if this one has references too: versions share them.
                 let p = self.x.project;
                 let stem = |id| p.path(id).rsplit_once('.').map(|(s, _)| s);
                 let mut all = p.all_with_ext("bbl");
-                let first = all.next().filter(|&id| !p.documents().any(|d| stem(d) == stem(id)));
+                let first = all.next().filter(|&id| !self.bib_files.is_empty() || !p.documents().any(|d| stem(d) == stem(id)));
                 first.filter(|_| all.next().is_none())
             });
             if let Some(id) = bbl {

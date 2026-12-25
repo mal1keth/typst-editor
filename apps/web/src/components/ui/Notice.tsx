@@ -42,7 +42,7 @@ export const Notice = forwardRef<HTMLDivElement, NoticeProps>(function Notice(
 });
 
 /** The look of a link or button in a Notice's sentence. */
-export const noticeActionClasses = "rounded-control font-medium text-accent underline underline-offset-2";
+export const noticeActionClasses = "rounded-control font-medium text-accent underline underline-offset-2 inactive:cursor-not-allowed inactive:opacity-50";
 
 export function NoticeButton(props: ButtonHTMLAttributes<HTMLButtonElement>) {
   return <button type="button" className={noticeActionClasses} {...props} />;

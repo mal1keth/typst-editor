@@ -90,18 +90,34 @@ it("imports the other documents of a zip one by one, and goes on after a failure
   send.mockResolvedValueOnce({ id: "p4", name: "Notes (c)", report: [], documents: [] } as never);
   await press("Import all");
   const status = () => host.querySelector("[role=group] [role=status]")!;
-  expect([status().textContent, document.activeElement]).toEqual(["Importing 1 of 2…", status()]);
+  expect([status().textContent, document.activeElement]).toEqual(["Importing 1 of 2… Keep this page open.", status()]);
   // One at a time.
   await press("Import this one too");
   expect(send).toHaveBeenCalledTimes(3);
   await act(async () => fail(new ApiError("The LaTeX source is too large to convert", 400)));
   expect(send.mock.calls.slice(2).map((c) => c[2])).toEqual(["b/main.tex", "c.tex"]);
-  expect(status().textContent).toBe("1 of 2 imported.");
+  expect(status().textContent).toBe("1 of 2 imported. Failed: b/main.tex.");
   expect(items().slice(1)).toEqual([
     "b/main.tex Could not be imported. The LaTeX source is too large to convert Import this one too",
     "c.tex Imported as “Notes (c)”. ",
   ]);
   expect(list).toHaveBeenCalledTimes(3);
+});
+
+it("stops importing the other documents at a limit, and when the page is left", async () => {
+  const send = importsAs([], ["a.tex", "b.tex"]);
+  await pick("LaTeX file");
+  const all = () => [...host.querySelectorAll("button")].find((b) => b.textContent === "Import all")!;
+  send.mockRejectedValueOnce(new ApiError("Too much data written recently", 429));
+  await act(async () => all().click());
+  expect(send).toHaveBeenCalledTimes(2);
+
+  let done: (project: never) => void = () => {};
+  send.mockReturnValueOnce(new Promise((resolve) => (done = resolve)));
+  await act(async () => all().click());
+  await act(async () => root.unmount());
+  await act(async () => done({ id: "p2", name: "On x (a)", report: [], documents: [] } as never));
+  expect(send).toHaveBeenCalledTimes(3);
 });
 
 it("replaces the report of the last import with the error of the next", async () => {

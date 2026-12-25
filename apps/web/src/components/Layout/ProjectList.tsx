@@ -193,7 +193,7 @@ export function ProjectList({ onOpenProject }: Props) {
   const [importError, setImportError] = useState<unknown>(null);
   const [importing, setImporting] = useState<"zip" | "latex" | null>(null);
   /** A LaTeX import with something to tell before the document opens. */
-  const [converted, setConverted] = useState<{ project: LatexImport; file: File } | null>(null);
+  const [converted, setConverted] = useState<{ project: LatexImport; file: File; deleted?: boolean } | null>(null);
   const mounted = useRef(false);
   const zipInput = useRef<HTMLInputElement>(null);
   const latexInput = useRef<HTMLInputElement>(null);
@@ -287,7 +287,8 @@ export function ProjectList({ onOpenProject }: Props) {
     setRowError(null);
     try {
       await deleteProject(p.id);
-      setConverted((c) => (c?.project.id === p.id ? null : c));
+      // The other documents in the upload can still be imported.
+      setConverted((c) => (c?.project.id !== p.id ? c : c.project.documents.length ? { ...c, deleted: true } : null));
     } catch {
       setRowError(`Could not delete “${p.name}”. Try again.`);
     }
@@ -389,7 +390,7 @@ export function ProjectList({ onOpenProject }: Props) {
           file={converted.file}
           busy={importing !== null}
           setBusy={(busy) => setImporting(busy ? "latex" : null)}
-          onOpen={() => onOpenProject(converted.project.id)}
+          onOpen={converted.deleted ? undefined : () => onOpenProject(converted.project.id)}
           onImported={loadProjects}
         />
       )}

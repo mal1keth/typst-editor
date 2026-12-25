@@ -96,11 +96,15 @@ impl Project {
     /// The file `\input` or `\includegraphics` means by `name`, tried as written and with each of `exts`:
     /// next to the document, then from the top.
     pub fn find(&self, name: &str, exts: &[&str]) -> Option<u16> {
-        [&self.dir[..], ""].iter().find_map(|dir| self.find_in(dir, name.trim().trim_matches('"'), exts))
+        self.dirs().iter().find_map(|dir| self.find_in(dir, name, exts))
     }
 
-    fn find_in(&self, dir: &str, name: &str, exts: &[&str]) -> Option<u16> {
-        let name = tidy(&format!("{dir}/{name}"))?;
+    pub fn dirs(&self) -> [&str; 2] {
+        [&self.dir, ""]
+    }
+
+    pub fn find_in(&self, dir: &str, name: &str, exts: &[&str]) -> Option<u16> {
+        let name = tidy(&format!("{dir}/{}", name.trim().trim_matches('"')))?;
         if name == dir {
             return None;
         }

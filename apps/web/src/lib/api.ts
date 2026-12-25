@@ -89,7 +89,7 @@ export const api = {
     delete: (id: string) => send<Ok>("DELETE", `/projects/${id}`),
     /** Create a project from a .zip archive (the raw bytes are the request body). */
     importZip: (file: Blob, name?: string) =>
-      request<Project>(`/projects/import-zip${name ? `?name=${encodeURIComponent(name)}` : ""}`, {
+      request<Project>(`/projects/import-zip${importQuery({ name })}`, {
         method: "POST",
         headers: { "Content-Type": "application/zip" },
         body: file,

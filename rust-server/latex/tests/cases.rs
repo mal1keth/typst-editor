@@ -503,6 +503,24 @@ fn documents_in_folders() {
     }
 }
 
+/// Pictures next to a document win over those at the top, and versions of a paper share a lone `.bbl`.
+#[test]
+fn versions_of_a_paper() {
+    let doc = |body: &str| format!("\\documentclass{{article}}\\begin{{document}}{body}\\end{{document}}").into_bytes();
+    let files = vec![
+        ("main.tex".to_owned(), doc("\\cite{a}\\bibliography{refs}")),
+        ("main.bbl".into(), b"\\begin{thebibliography}{1}\\bibitem{a} Work\\end{thebibliography}".to_vec()),
+        ("v/paper.tex".into(), doc("\\graphicspath{{figs/}}\\includegraphics{p}\\cite{a}\\bibliography{refs}")),
+        ("supplement.tex".into(), doc("More.")),
+        ("p.png".into(), Vec::new()),
+        ("v/figs/p.eps".into(), Vec::new()),
+    ];
+    let of = |path: &str| convert_document(files.clone(), Some(path.to_owned()), Limits::default()).unwrap();
+    let paper = of("v/paper.tex");
+    assert!(text(&paper).contains("v/figs/p.eps") && text(&paper).contains("Work] <a>"), "{}", text(&paper));
+    assert_eq!(text(&of("supplement.tex")), "More.");
+}
+
 /// What can't be converted stays where it was, marked, and is in the report with its line.
 #[test]
 fn leftovers() {
