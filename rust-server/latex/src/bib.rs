@@ -18,6 +18,7 @@ const MAX_STRING: usize = 300;
 const MAX_FIELDS: usize = 100;
 /// A value put together from several stops growing here.
 const MAX_VALUE: usize = 20_000;
+const MAX_COPIED: usize = 10_000_000;
 
 struct Scan<'a> {
     s: &'a str,
@@ -81,6 +82,8 @@ const MONTHS: [&str; 12] = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "au
 pub fn read(s: &str, strings: &mut HashMap<String, String>) -> Vec<Entry> {
     let mut p = Scan { s, at: 0 };
     let mut out = Vec::new();
+    // `@string` is copied for each use; past this the names stay as they are.
+    let mut left = MAX_COPIED;
     while let Some(c) = p.next() {
         if c != '@' || out.len() >= MAX_ENTRIES {
             continue;
@@ -145,8 +148,10 @@ pub fn read(s: &str, strings: &mut HashMap<String, String>) -> Vec<Entry> {
                         if w.is_empty() {
                             break;
                         }
+                        let text = strings.get(&w.to_ascii_lowercase()).filter(|t| t.len() <= left).unwrap_or(&w);
+                        left = left.saturating_sub(text.len());
                         if v.len() < MAX_VALUE {
-                            v.push_str(strings.get(&w.to_ascii_lowercase()).unwrap_or(&w));
+                            v.push_str(text);
                         }
                     }
                 }
@@ -212,7 +217,10 @@ fn biber_entry(s: &str) -> Entry {
                     let v = n.split_once(&format!("{f}={{")).map(|(_, s)| Scan { s, at: 0 }.value('}'));
                     v.unwrap_or_default().replace("\\bibnamedelima", "").replace("\\bibnamedelimb", "")
                 };
-                let one = |n: &str| format!("{{{}}}, {}", part(n, "family"), part(n, "given")).trim_end_matches(", ").to_owned();
+                let one = |n: &str| {
+                    let name = format!("{} {{{}}}, {}", part(n, "prefix"), part(n, "family"), part(n, "given"));
+                    name.trim_matches([' ', ',']).to_owned()
+                };
                 last.split("hash=").skip(1).map(one).collect::<Vec<_>>().join(" and ")
             }
             _ => continue,
@@ -325,7 +333,8 @@ impl Parser<'_> {
             index.insert(e.key.clone(), found.len());
             found.push(e);
         }
-        for f in files {
+        let mut seen = HashSet::new();
+        for f in files.iter().filter(|f| seen.insert(*f)) {
             let Some(id) = self.x.project.find(f, &["bib", "bbl"]) else {
                 self.x.report.add("input", format!("The bibliography `{f}` is not among the uploaded files"), Pos::NONE);
                 continue;
@@ -381,10 +390,17 @@ impl Parser<'_> {
             Entry { key: e.key, kind: if KINDS.contains(&e.kind.as_str()) { e.kind } else { "misc".into() }, fields: Vec::new() };
         let mut notes: Vec<String> = Vec::new();
         let mut year = None;
+        let mut eprint = None;
+        // Who published it, by the kind of work.
+        let mut place = None;
+        let subtitle = e.fields.iter().find(|f| f.0 == "subtitle").map(|f| format!(": {}", f.1)).unwrap_or_default();
+        let has_pages = e.fields.iter().any(|f| f.0 == "pages");
         for (n, v) in &e.fields {
             let n = match n.as_str() {
                 "journaltitle" => "journal",
                 "location" => "address",
+                // The article number of journals without pages.
+                "eid" if !has_pages => "pages",
                 n => n,
             };
             match n {
@@ -395,7 +411,8 @@ impl Parser<'_> {
                             list.push("others".to_owned());
                             continue;
                         }
-                        let whole = name.starts_with('{') && name.ends_with('}') && !name[1..name.len() - 1].contains(['{', '}']);
+                        // `{The {ATLAS} Collaboration}`: the first brace closes at the end.
+                        let whole = name.strip_prefix('{').is_some_and(|n| Scan { s: n, at: 0 }.value('}').len() + 1 == n.len());
                         let t = self.bib_text(&name);
                         if t.is_empty() {
                             continue;
@@ -410,8 +427,13 @@ impl Parser<'_> {
                 }
                 "title" | "booktitle" | "journal" | "publisher" | "school" | "institution" | "organization" | "series"
                 | "address" => {
-                    let t = self.bib_title(v);
-                    if !t.is_empty() {
+                    let t = if n == "title" { self.bib_title(&format!("{v}{subtitle}")) } else { self.bib_title(v) };
+                    if t.is_empty() {
+                        continue;
+                    }
+                    if matches!(n, "school" | "institution" | "organization") {
+                        place = Some(t);
+                    } else {
                         out.fields.push((n.into(), format!("{{{t}}}")));
                     }
                 }
@@ -427,6 +449,11 @@ impl Parser<'_> {
                     let digits = |s: &str| !s.is_empty() && s.len() < 9 && s.chars().all(|c| c.is_ascii_digit());
                     match parts[..] {
                         [a, b] if digits(a) && digits(b) => out.fields.push(("pages".into(), format!("{a}--{b}"))),
+                        // Typst drops the zero in front of an article number such as 012345, unless a word
+                        // joiner, which shows nothing, keeps it apart.
+                        [a] if a.len() > 1 && a.starts_with('0') => {
+                            out.fields.push(("pages".into(), a.replacen('0', "0\u{2060}", 1)));
+                        }
                         [a] if digits(a) => out.fields.push(("pages".into(), a.into())),
                         [] => {}
                         _ => out.fields.push(("pages".into(), format!("{{{t}}}"))),
@@ -434,17 +461,25 @@ impl Parser<'_> {
                 }
                 "year" | "date" => {
                     let t = self.bib_text(v);
-                    let digits: String = t.chars().collect();
-                    let y = digits.split(|c: char| !c.is_ascii_digit()).find(|p| p.len() == 4).map(str::to_owned);
+                    let y = t.split(|c: char| !c.is_ascii_digit()).find(|p| p.len() == 4).map(str::to_owned);
                     match y {
                         Some(y) => year = year.or(Some(y)),
                         None if !t.is_empty() => notes.push(t),
                         None => {}
                     }
                 }
+                "month" => {
+                    // `may`, `May` or `5`; anything else is of no use to Typst.
+                    let t = self.bib_text(v).to_lowercase();
+                    let name = t.get(..3).and_then(|t| MONTHS.iter().find(|m| **m == t));
+                    let number = t.parse::<usize>().ok().and_then(|n| MONTHS.get(n.wrapping_sub(1)));
+                    out.fields.extend(name.or(number).map(|m| ("month".into(), (*m).to_owned())));
+                }
                 "doi" => {
                     let t = v
                         .trim()
+                        .trim_start_matches("doi:")
+                        .trim_start()
                         .trim_start_matches("https://")
                         .trim_start_matches("http://")
                         .trim_start_matches("dx.")
@@ -464,9 +499,10 @@ impl Parser<'_> {
                         .replace("\\&", "&")
                         .replace("\\#", "#")
                         .replace("\\~{}", "~");
+                    let t = if t.starts_with("www.") { format!("http://{t}") } else { t };
                     let ok = (t.starts_with("http://") || t.starts_with("https://"))
                         && t.is_ascii()
-                        && !t.contains([' ', '{', '}', '\\', '"', '$', '<', '>', '[', ']', '|', '^', '`', '%']);
+                        && !t.contains([' ', '{', '}', '\\', '"', '$', '<', '>', '[', ']', '|', '^', '`']);
                     let host = t.split("//").nth(1).unwrap_or("").split('/').next().unwrap_or("");
                     if ok && host.contains('.') && host.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-')) {
                         out.fields.push(("url".into(), t));
@@ -475,12 +511,17 @@ impl Parser<'_> {
                 "eprint" => {
                     let t = v.trim().trim_start_matches("arXiv:");
                     if !t.is_empty() && t.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '/' | '-')) {
-                        notes.push(format!("arXiv:{t}"));
+                        eprint = Some(t.to_owned());
                     }
                 }
                 "note" | "howpublished" | "type" => {
                     let t = self.bib_text(v);
-                    if !t.is_empty() && t.len() < 600 {
+                    if t.is_empty() {
+                        continue;
+                    }
+                    if n == "type" {
+                        out.fields.push((n.into(), t));
+                    } else {
                         notes.push(t);
                     }
                 }
@@ -490,8 +531,24 @@ impl Parser<'_> {
         if let Some(y) = year {
             out.fields.push(("year".into(), y));
         }
+        // Typst's styles print neither `note` nor `school` and the like, so these go where they show.
+        let has = |out: &Entry, names: &[&str]| out.fields.iter().any(|f| names.contains(&&f.0[..]));
+        if let Some(t) = eprint {
+            if has(&out, &["url", "doi"]) || !has(&out, &["journal", "booktitle"]) {
+                notes.push(format!("arXiv:{t}"));
+            } else {
+                out.fields.push(("url".into(), format!("https://arxiv.org/abs/{t}")));
+            }
+        }
+        notes.dedup();
+        if !has(&out, &["publisher"]) {
+            let whole = !has(&out, &["journal", "booktitle"]);
+            let text = place.or_else(|| Some(notes.join(", ")).filter(|t| whole && !t.is_empty()));
+            out.fields.extend(text.map(|t| ("publisher".into(), format!("{{{t}}}"))));
+        } else {
+            notes.extend(place);
+        }
         if !notes.is_empty() {
-            notes.dedup();
             out.fields.push(("note".into(), format!("{{{}}}", notes.join(", "))));
         }
         out

@@ -8,6 +8,7 @@ What is already on disk is not fetched again, so a stopped run can be continued.
 """
 import gzip, hashlib, http.client, io, os, re, sys, tarfile, time
 import urllib.parse
+import zlib
 
 HOST = "export.arxiv.org"
 AGENT = "latex-import-corpus/1.0"
@@ -95,7 +96,7 @@ def candidates(cat, lo, hi):
 def safe(name):
     parts = name.split("/")
     return name and not name.startswith("/") and "\\" not in name and "\0" not in name \
-        and ".." not in parts and len(name) < 500
+        and not any(p in ("", ".", "..") for p in parts) and len(name) < 500
 
 
 def unpack(raw):
@@ -105,18 +106,23 @@ def unpack(raw):
     try:
         with gzip.GzipFile(fileobj=io.BytesIO(raw)) as g:
             raw = g.read(MAX_UNPACKED + 1)
+    except (EOFError, zlib.error):
+        return None
     except OSError:
         pass
     if len(raw) > MAX_UNPACKED:
         return None
     files = {}
+    left = MAX_UNPACKED
     try:
         with tarfile.open(fileobj=io.BytesIO(raw), mode="r:") as t:
             for m in t:
                 name = re.sub(r"^(\./)+", "", m.name)
                 if not m.isreg():
                     continue
-                if not safe(name) or len(files) >= MAX_FILES:
+                # The size is the archive's own word: a sparse file can claim any.
+                left -= m.size
+                if not safe(name) or len(files) >= MAX_FILES or left < 0:
                     return None
                 files[name] = t.extractfile(m).read()
     except tarfile.TarError:
