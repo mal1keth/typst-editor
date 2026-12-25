@@ -2635,7 +2635,9 @@ Why: on a phone with a weak signal, one cut left the preview empty and an error 
 
 ## D-510: PDFs of a project are shown in the editor pane
 Decision: a PDF opened from the file list is fetched and shown in an `<iframe>`, by the browser's own viewer. The blob's type is always
-`application/pdf`, so a file that is really HTML only gives the viewer's error. "Open" shows it in a new tab: some browsers show no PDF inside
-a page (`navigator.pdfViewerEnabled`), and iPads may show only the first page. No PDF library.
-Limits: the `<iframe>` has no `sandbox`, because Chrome's viewer doesn't load in one. A script in a PDF runs inside the viewer, without the page's
-rights; it can still show a message box. A tab from "Open" can't be reloaded once another file is opened, because the blob is gone.
+`application/pdf`, so a file that is really HTML only gives the viewer's error. "Open" shows it in a new tab, and is the only way where a page can't
+show a PDF: no `navigator.pdfViewerEnabled`, and iPhones and iPads, which claim it but show the first page only. No PDF library. A file
+whose size changes in the file list is loaded again.
+Limits: the `<iframe>` has no `sandbox`, because Chrome's viewer doesn't load in one. So in Chrome a link clicked in the PDF opens in the editor's own tab;
+Back returns. A script in a PDF runs inside the viewer, without the page's rights, and can show a message box. The tab from "Open" shows a blob that
+is gone once another file is opened, so it can't be reloaded then. A new version of exactly the same size is not noticed.

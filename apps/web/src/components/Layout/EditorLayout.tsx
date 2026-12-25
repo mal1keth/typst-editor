@@ -1295,7 +1295,8 @@ export function EditorLayout({
                 <Panel id="editor-code" order={1} defaultSize={showCompilerOutput ? 70 : 100} minSize={30}>
                   {activeBinary ? (
                     <BinaryFileView
-                      key={activeFilePath}
+                      // The size: a file replaced by another version is loaded again.
+                      key={`${activeFilePath}:${currentProject.files.find((f) => f.path === activeFilePath)?.sizeBytes}`}
                       path={activeFilePath}
                       projectId={projectId}
                       shareToken={shareToken}

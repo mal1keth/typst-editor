@@ -24,7 +24,7 @@ beforeEach(() => {
   fetchFile.mockReset().mockImplementation(async () => new Response("<script>alert(1)</script>", { headers: { "Content-Type": "text/html" } }));
   URL.createObjectURL = (blob) => `blob:${made.push(blob as Blob)}`;
   URL.revokeObjectURL = (url) => void revoked.push(url);
-  Object.defineProperty(navigator, "pdfViewerEnabled", { value: true, configurable: true });
+  vi.stubGlobal("navigator", { pdfViewerEnabled: true, userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)", maxTouchPoints: 0 });
   host = document.body.appendChild(document.createElement("div"));
   root = createRoot(host);
 });
@@ -57,8 +57,12 @@ it("works for share links and templates, without Download", async () => {
   expect(button("Open")).toBeDefined();
 });
 
-it("offers Open where the browser shows no PDF inside a page", async () => {
-  Object.defineProperty(navigator, "pdfViewerEnabled", { value: false, configurable: true });
+it.each([
+  ["no viewer", { pdfViewerEnabled: false }],
+  ["an iPhone", { userAgent: "Mozilla/5.0 (iPhone; CPU iPhone OS 26_0 like Mac OS X)" }],
+  ["an iPad", { userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)", maxTouchPoints: 5 }],
+])("offers Open where the browser can't show a PDF inside a page: %s", async (_, browser) => {
+  vi.stubGlobal("navigator", { pdfViewerEnabled: true, userAgent: "", maxTouchPoints: 0, ...browser });
   await show();
   expect(host.querySelector("iframe")).toBeNull();
   expect(button("Open")!.getAttribute("href")).toBe("blob:1");
