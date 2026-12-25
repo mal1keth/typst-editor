@@ -429,6 +429,13 @@ fn captions_in_boxes() {
     assert_eq!((parts.matches("#figure(").count(), parts.contains("caption: [M]")), (1, true), "{parts}");
     let cell = text(&run(&format!("\\begin{{longtable}}{{ll}}a&{}\\\\\\end{{longtable}}", boxed("x")), &[]));
     assert!(cell.contains("[x]") && !cell.contains("caption:"), "{cell}");
+    // A figure in a box isn't taken into the next one, which would swap their numbers.
+    for first in ["\\begin{center}a\\captionof{figure}{A}\\end{center}", "\\begin{figure}[H]a\\caption{A}\\end{figure}"] {
+        let next = "\\begin{center}b\\captionof{figure}{B}\\end{center}";
+        let t = text(&run(&format!("\\begin{{mdframed}}{first}\\end{{mdframed}}{next}"), &[]));
+        let (a, b) = (t.find("caption: [A]").unwrap(), t.find("caption: [B]").unwrap());
+        assert!(a < b && t[a..b].contains("#figure("), "{t}");
+    }
 }
 
 const BIB: &str = "@string{jj = \"J.~Tests\"}

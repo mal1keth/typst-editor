@@ -11,6 +11,16 @@ pub(super) fn float_kind(name: &str) -> Option<FloatKind> {
     })
 }
 
+/// Whether a float stands in `b`. In another one it would be numbered after the one around it.
+fn has_float(b: &Blk) -> bool {
+    match b {
+        Blk::Float { .. } => true,
+        Blk::Boxed { body, .. } | Blk::Mini { body, .. } | Blk::Aligned(_, body) | Blk::Quote(body) => body.iter().any(has_float),
+        Blk::List { items, .. } => items.iter().any(|i| i.body.iter().any(has_float)),
+        _ => false,
+    }
+}
+
 /// Gives each caption in `body` a float of its own, with what stands before it, or after it when
 /// nothing does.
 fn own_floats(body: Vec<Blk>, targets: &[Target]) -> Vec<Blk> {
@@ -33,7 +43,7 @@ fn own_floats(body: Vec<Blk>, targets: &[Target]) -> Vec<Blk> {
                     out.push(float(&mut part, text, target));
                 }
             }
-            b if count_captions(std::slice::from_ref(&b)) > 0 => {
+            b if has_float(&b) || count_captions(std::slice::from_ref(&b)) > 0 => {
                 if let Some((text, target)) = waiting.take() {
                     out.push(float(&mut part, text, target));
                 }
@@ -65,9 +75,7 @@ pub(super) fn loose_captions(blocks: Vec<Blk>, targets: &[Target]) -> Vec<Blk> {
             Blk::Caption { .. } => {
                 let shown = |b: &Blk| match b {
                     Blk::Par(v) => v.iter().all(|i| matches!(i, Inl::Image(_) | Inl::Space(_) | Inl::Break)),
-                    // A figure in the box would be numbered after the one around it.
-                    Blk::Boxed { body, .. } => !body.iter().any(|b| matches!(b, Blk::Float { .. })),
-                    b => matches!(b, Blk::Table(_) | Blk::Mini { .. } | Blk::Part { .. }),
+                    b => matches!(b, Blk::Table(_) | Blk::Mini { .. } | Blk::Part { .. } | Blk::Boxed { .. }) && !has_float(b),
                 };
                 let mut part: Vec<Blk> = out.pop_if(|b| shown(b)).into_iter().collect();
                 part.push(b);
@@ -365,8 +373,9 @@ impl Parser<'_> {
             "tabular" | "tabularx" | "tabulary" | "longtable" | "supertabular" | "xltabular" | "array" | "NiceTabular"
             | "tabu" | "longtabu" => {
                 self.x.open_group();
-                let (cur, t) = (
+                let (cur, in_float, t) = (
                     self.cur,
+                    self.in_float,
                     if matches!(base, "longtable" | "xltabular" | "longtabu") {
                         Some(self.new_target(TargetKind::Float(FloatKind::Table)))
                     } else {
@@ -376,8 +385,11 @@ impl Parser<'_> {
                 if let Some(t) = t {
                     self.cur = Some(t);
                     self.captions.push((t, false));
+                    // What stands in its cells does not belong to a float around it.
+                    self.in_float = false;
                 }
                 let mut table = self.table(name);
+                self.in_float = in_float;
                 self.x.close_group();
                 if let Some(t) = t {
                     self.captions.pop();
