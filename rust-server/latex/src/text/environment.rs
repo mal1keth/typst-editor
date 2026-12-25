@@ -57,7 +57,6 @@ impl Parser<'_> {
             name.as_str(),
             "mnras" | "emulateapj" | "aastex" | "aastex62" | "aastex63" | "aastex631" | "aa" | "imsart" | "acmart@"
         ) || has("authoryear");
-        self.class.name.clone_from(&name);
         self.x.load(c.trim(), "cls");
     }
 
@@ -103,7 +102,13 @@ impl Parser<'_> {
 
     pub(super) fn environment(&mut self, name: &str, pos: Pos, f: &mut Flow) {
         match name {
+            // Of a subfile: its text belongs here.
+            "document" if self.begun => {
+                let v = self.flow(End::Env);
+                f.add(v);
+            }
             "document" => {
+                self.begun = true;
                 self.x.r.at_letter = false;
                 // The preamble prints nothing; what it says about the paper is in `front`.
                 f.line.clear();
@@ -112,7 +117,7 @@ impl Parser<'_> {
                 let v = self.flow(End::File);
                 f.add(v);
             }
-            "abstract" => {
+            "abstract" if self.front.summary.is_empty() => {
                 self.x.open_group();
                 self.front.summary = self.flow(End::Env);
                 self.x.close_group();

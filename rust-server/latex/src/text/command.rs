@@ -1,6 +1,7 @@
 //! Commands in running text.
 
 use super::*;
+use crate::project::ext;
 
 impl Parser<'_> {
     /// Reads the arguments that `spec` lists, as names.txt has them; gives the one that is kept.
@@ -89,7 +90,7 @@ impl Parser<'_> {
         out
     }
 
-    fn cite(&mut self, kind: CiteKind, pos: Pos) -> Inl {
+    fn cite(&mut self, form: &'static str, pos: Pos) -> Inl {
         self.x.star();
         let (before, after) = match (self.x.opt(), self.x.opt()) {
             (Some(a), Some(b)) => (a, b),
@@ -98,10 +99,10 @@ impl Parser<'_> {
         let keys = self.x.name_arg();
         let keys: Vec<String> =
             keys.split(',').map(|k| k.split_whitespace().collect::<Vec<_>>().join(" ")).filter(|k| !k.is_empty()).collect();
-        let (before, after) = (self.inlines_from(&before), self.inlines_from(&after));
+        let notes = Box::new([self.inlines_from(&before), self.inlines_from(&after)]);
         self.cited.extend(keys.iter().cloned());
-        self.cite_all |= kind == CiteKind::Hidden && keys.iter().any(|k| k == "*");
-        Inl::Cite { keys, kind, before, after, pos }
+        self.cite_all |= form == "hidden" && keys.iter().any(|k| k == "*");
+        Inl::Cite { keys, form, notes, pos }
     }
 
     fn heading(&mut self, level: usize, f: &mut Flow) {
@@ -112,7 +113,7 @@ impl Parser<'_> {
         let t = self.new_target(TargetKind::Nothing);
         self.cur = Some(t);
         let title = self.inlines_from(&a);
-        self.targets[t].kind = TargetKind::Section { numbered: !star, title: plain_text(&title) };
+        self.targets[t].kind = TargetKind::Section { numbered: !star && level <= 3, title: plain_text(&title) };
         if !title.is_empty() {
             f.block(Blk::Head { level, title, target: t });
         }
@@ -129,7 +130,7 @@ impl Parser<'_> {
     }
 
     fn image(&mut self, name: &str, opts: &[Token], pos: Pos) -> Image {
-        let mut im = Image { path: name.to_owned(), width: None, height: None, turn: 0, page: 1, problem: None };
+        let mut im = Image { path: name.to_owned(), width: None, height: None, turn: 0, page: 1, pages: None, problem: None };
         for (k, v) in key_values(opts) {
             match k.as_str() {
                 "width" => im.width = length_of(&v),
@@ -146,13 +147,15 @@ impl Parser<'_> {
         let dirs = || std::iter::once("").chain(self.front.image_dirs.iter().map(String::as_str));
         let found = [(name, &good[..]), (stem, &good[..]), (name, &bad[..])]
             .into_iter()
-            .find_map(|(n, exts)| dirs().find_map(|d| p.find(&format!("{d}{n}"), exts)));
+            .find_map(|(n, exts)| dirs().find_map(|d| p.find(&format!("{d}{n}"), exts)))
+            .filter(|id| good.iter().chain(&bad).any(|e| ext(p.path(*id)).eq_ignore_ascii_case(e)));
         match found {
             Some(id) => {
                 im.path = p.path(id).to_owned();
-                im.problem = image_problem(p.path(id), p.bytes(id));
+                let look = || known::look_at_image(p.path(id), p.bytes(id));
+                (im.problem, im.pages) = self.images.entry(id).or_insert_with(look).clone();
             }
-            None => im.problem = Some("the file is not in the upload".into()),
+            None => im.problem = Some("no picture of this name is in the upload".into()),
         }
         if let Some(why) = &im.problem {
             self.x.report.add("image", format!("The image `{}` can't be shown: {why}", im.path), pos);
@@ -163,18 +166,18 @@ impl Parser<'_> {
     /// `\includepdf[pages=...]`: the pages, one below the other.
     fn pdf_pages(&mut self, im: Image, opts: &[Token], pos: Pos, f: &mut Flow) {
         let wanted = key_values(opts).into_iter().find(|(k, _)| k == "pages").map_or_else(|| "1".into(), |(_, v)| plain(&v));
-        let count = self.x.project.find(&im.path, &[]).and_then(|id| known::pdf_pages(self.x.project.bytes(id)));
-        if count.is_none() && wanted != "1" {
+        if im.pages.is_none() && wanted != "1" {
             self.x.report.add("image", format!("The number of pages in `{}` is not known; pages may be missing", im.path), pos);
         }
-        let end = count.unwrap_or(1);
-        for part in wanted.split(',') {
+        let end = im.pages.unwrap_or(1);
+        let pages = wanted.split(',').flat_map(|part| {
             let (a, b) = part.split_once('-').unwrap_or((part, part));
-            let (a, b) = (a.trim().parse().unwrap_or(1), b.trim().parse().unwrap_or(end));
-            for page in (a.max(1)..=b.min(end)).take(500) {
-                f.par();
-                f.line.push(Inl::Image(Image { page, width: Some("100%".into()), ..im.clone() }));
-            }
+            a.trim().parse().unwrap_or(1).max(1)..=b.trim().parse().unwrap_or(end).min(end)
+        });
+        for page in pages.take(500) {
+            self.x.count(100);
+            f.par();
+            f.line.push(Inl::Image(Box::new(Image { page, width: Some("100%".into()), ..im.clone() })));
         }
         f.par();
     }
@@ -220,22 +223,12 @@ impl Parser<'_> {
             f.change(|v| match style(s) {
                 Some(s) if v.contains(&s) => {}
                 Some(s) => v.push(s),
-                None => v.clear(),
+                None => v.retain(|s| matches!(s, Style::Color(_))),
             });
             return;
         }
         if let Some(k) = names::get("cite", n) {
-            let c = self.cite(
-                match k {
-                    "prose" => CiteKind::Prose,
-                    "author" => CiteKind::Author,
-                    "year" => CiteKind::Year,
-                    "full" => CiteKind::Full,
-                    "hidden" => CiteKind::Hidden,
-                    _ => CiteKind::Normal,
-                },
-                pos,
-            );
+            let c = self.cite(if k == n { "" } else { k }, pos);
             f.line.push(c);
             return;
         }
@@ -409,10 +402,7 @@ impl Parser<'_> {
                     f.line.extend(body);
                 }
             }
-            "footnotemark" => {
-                self.x.opt();
-                self.foot_marks += 1;
-            }
+            "footnotemark" => drop(self.x.opt()),
             "footnote" | "footnotetext" | "thanks" | "endnote" | "tablefootnote" | "blfootnote" | "marginpar" | "marginnote"
             | "sidenote" => {
                 self.x.opt();
@@ -448,7 +438,7 @@ impl Parser<'_> {
                     if n == "includepdf" && im.problem.is_none() {
                         self.pdf_pages(im, &opts, pos, f);
                     } else {
-                        f.line.push(Inl::Image(im));
+                        f.line.push(Inl::Image(Box::new(im)));
                     }
                 }
             }
@@ -516,7 +506,10 @@ impl Parser<'_> {
                 let file = self.x.name_arg();
                 let p = self.x.project;
                 match p.find(&file, &["tex", "txt"]).and_then(|id| std::str::from_utf8(p.bytes(id)).ok()) {
-                    Some(text) => f.block(Blk::Verbatim { lang, text: text.to_owned() }),
+                    Some(text) => {
+                        self.x.count(text.len() as u64);
+                        f.block(Blk::Verbatim { lang, text: text.to_owned() });
+                    }
                     None => {
                         let i = self.unconverted(&format!("\\{n}"), format!("\\{n}{{{file}}}"), pos);
                         f.line.push(i);
@@ -540,16 +533,20 @@ impl Parser<'_> {
             }
             "unconverted@file" => {
                 let file = self.x.name_arg();
-                f.line.push(Inl::Unconverted { what: file.clone(), src: format!("\\input{{{file}}}") });
+                f.line.push(Inl::Unconverted(format!("\\input{{{file}}}")));
             }
             "begingroup" | "bgroup" => {
                 self.x.open_group();
                 f.settle();
+                f.groups.push(f.set.clone());
             }
             "endgroup" | "egroup" => {
                 self.x.close_group();
-                f.change(|s| s.clear());
+                let was = f.groups.pop().unwrap_or_default();
+                f.change(|s| *s = was);
             }
+            // A subfile names its main document here.
+            "documentclass" if self.begun => drop(self.read("om")),
             "documentclass" | "documentstyle" | "LoadClass" => {
                 let o = self.x.opt().map(|o| plain(&o)).unwrap_or_default();
                 let c = self.x.name_arg();
@@ -573,14 +570,14 @@ impl Parser<'_> {
                 let key = self.x.name_arg();
                 let short = if n == "newacronym" { Some(self.x.arg()) } else { self.x.opt() };
                 let long = self.x.arg();
-                let short = short.map_or_else(|| vec![Inl::Text(key.clone())], |s| self.inlines_from(&s));
-                let long = self.inlines_from(&long);
+                let short = short.unwrap_or_else(|| key.chars().map(Token::other).collect());
                 if n == "acro" {
                     // The list of acronyms itself.
                     f.par();
-                    f.line.push(Inl::Styled(Style::Strong, short.clone()));
+                    let (short, long) = (self.inlines_from(&short), self.inlines_from(&long));
+                    f.line.push(Inl::Styled(Style::Strong, short));
                     f.word(" ");
-                    f.line.extend(long.iter().cloned());
+                    f.line.extend(long);
                     f.par();
                 }
                 self.acronyms.insert(key, (short, long, false));
@@ -588,7 +585,7 @@ impl Parser<'_> {
             "DeclareAcronym" => {
                 let key = self.x.name_arg();
                 let kv = key_values(&self.x.arg());
-                let mut form = |name: &str| kv.iter().find(|(k, _)| k == name).map(|(_, v)| self.inlines_from(v));
+                let form = |name: &str| kv.iter().find(|(k, _)| k == name).map(|(_, v)| v.clone());
                 if let (Some(short), Some(long)) = (form("short"), form("long")) {
                     self.acronyms.insert(key, (short, long, false));
                 }
@@ -636,8 +633,10 @@ impl Parser<'_> {
             *seen = what == "unset";
             return;
         }
-        let (short, long) = (short.clone(), long.clone());
-        let first = !std::mem::replace(seen, true) && plain_text(&short) != plain_text(&long);
+        let (short, long, seen) = (short.clone(), long.clone(), std::mem::replace(seen, true));
+        // Read again for each use, so the limits on reading cover the copies.
+        let (short, long) = (self.inlines_from(&short), self.inlines_from(&long));
+        let first = !seen && plain_text(&short) != plain_text(&long);
         let end = if what == "plural" { "s" } else { "" };
         match what {
             "short" => f.line.extend(short),
@@ -667,7 +666,8 @@ impl Parser<'_> {
     }
 
     fn other_command(&mut self, n: &str, pos: Pos, f: &mut Flow) {
-        if let Some(b) = self.again.get(n).cloned() {
+        if let Some((b, cost)) = self.again.get(n).cloned() {
+            self.x.count(cost);
             self.x.star();
             f.par();
             f.add(b);
@@ -698,6 +698,11 @@ impl Parser<'_> {
             }
             _ => {}
         }
+        if n.starts_with("todo") || names::is("left-out", n) {
+            self.read("om");
+            self.x.report.add("dropped", format!("`\\{n}` and its text were left out"), pos);
+            return;
+        }
         if let Some(spec) = names::skipped(n) {
             // What ends a paragraph in LaTeX ends it here.
             if names::is("paragraph-end", n) && f.line.iter().all(|i| matches!(i, Inl::Space(_))) {
@@ -705,11 +710,6 @@ impl Parser<'_> {
             }
             self.read(spec);
             self.nothing_left(f);
-            return;
-        }
-        if n.starts_with("todo") {
-            self.read("om");
-            self.x.report.add("dropped", format!("The author's note `\\{n}` was left out"), pos);
             return;
         }
         // Greek letters and other symbols used outside a formula.

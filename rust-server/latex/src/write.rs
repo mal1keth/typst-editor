@@ -44,7 +44,6 @@ struct Pass {
     appendix: bool,
     /// Parts of the template that the text itself doesn't show a need for.
     uses: HashSet<&'static str>,
-    images: Vec<String>,
     notes: Vec<(&'static str, String, Pos)>,
     unnamed: usize,
     /// Figure kinds of the theorems, and whether they restart with each section.
@@ -86,14 +85,21 @@ fn label_name(s: &str) -> String {
     }
 }
 
-fn unique(name: String, taken: &mut HashSet<String>) -> String {
-    let mut n = name.clone();
-    let mut i = 2;
-    while !taken.insert(n.clone()) {
-        n = format!("{name}-{i}");
+/// `name`, or `name-2` and so on. `taken` has the last number of each name.
+fn unique(name: String, taken: &mut HashMap<String, usize>) -> String {
+    let Some(mut i) = taken.get(&name).copied() else {
+        taken.insert(name.clone(), 1);
+        return name;
+    };
+    loop {
         i += 1;
+        let n = format!("{name}-{i}");
+        if !taken.contains_key(&n) {
+            taken.insert(name, i);
+            taken.insert(n.clone(), 1);
+            return n;
+        }
     }
-    n
 }
 
 pub fn string(s: &str) -> String {
@@ -126,6 +132,8 @@ fn brackets(s: &str) -> String {
 
 /// A raw block with as many backticks as `text` needs.
 fn fenced(lang: &str, text: &str) -> String {
+    // Anything else could end the block.
+    let lang = if lang.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '+' | '.')) { lang } else { "" };
     let longest = text.split(|c| c != '`').map(str::len).max().unwrap_or(0);
     let f = "`".repeat(3.max(longest + 1));
     format!("{f}{lang}\n{text}\n{f}")
@@ -168,7 +176,7 @@ pub fn project(project: &Project, doc: Document, limits: Limits, start: Instant)
     let lists = blocks.iter().filter_map(|b| if let Blk::References(v) = b { Some(v) } else { None });
     let list: Vec<&Reference> = lists.flatten().collect();
     // Citation keys and labels as Typst labels.
-    let mut taken = HashSet::new();
+    let mut taken = HashMap::new();
     let mut keys: HashMap<String, String> = HashMap::new();
     for k in doc.bib.iter().map(|e| &e.key).chain(list.iter().map(|r| &r.key)) {
         if !keys.contains_key(k) {
@@ -206,7 +214,10 @@ pub fn project(project: &Project, doc: Document, limits: Limits, start: Instant)
         body.push_str("\n\n");
         body.push_str(&w.block(&Blk::Bibliography, at));
     }
-    let operators = doc.operators.iter().filter(|(n, _)| uses_name(&body, n) || uses_name(&front, n));
+    let words = [&front, &body].into_iter().flat_map(|s| s.split(|c: char| !(c.is_alphanumeric() || c == '-')));
+    // `rank-1` is `rank` less one.
+    let used: HashSet<&str> = words.flat_map(|w| [w, w.split('-').next().unwrap_or(w)]).collect();
+    let operators = doc.operators.iter().filter(|(n, _)| used.contains(&n[..]));
     let mut head: String = operators.map(|(name, def)| format!("#let {name} = {}\n", w.fill(def))).collect();
     if body.len() > limits.output_bytes {
         w.over = Some(TOO_LARGE);
@@ -226,13 +237,7 @@ pub fn project(project: &Project, doc: Document, limits: Limits, start: Instant)
         let s = crate::bib::write(&doc.bib, |k| w.keys.get(k).cloned().unwrap_or_else(|| label_name(k)));
         files.push(("references.bib".into(), s.into_bytes()));
     }
-    let mut images = done.images;
-    images.sort();
-    for path in images {
-        if let Some(id) = project.find(&path, &[path.rsplit('.').next().unwrap_or("")]) {
-            files.push((path, project.bytes(id).to_vec()));
-        }
-    }
+    files.extend(doc.pictures.iter().map(|id| (project.path(*id).to_owned(), project.bytes(*id).to_vec())));
     let mut report = crate::Report { found: doc.report.found.clone() };
     for (kind, text, pos) in done.notes {
         report.add(kind, text, pos);
@@ -306,7 +311,7 @@ fn report_text(notes: &[Note]) -> String {
 impl Writer<'_> {
     fn check(&mut self, n: usize) -> bool {
         self.size += n;
-        if self.size > self.limits.output_bytes * 8 {
+        if self.size > self.limits.output_bytes * 4 {
             self.over = Some(TOO_LARGE);
         } else if self.start.elapsed() > self.limits.time {
             self.over = Some("The conversion took too long");
@@ -562,7 +567,10 @@ impl Writer<'_> {
             a.push(format!("title: [{}]", self.inlines(&f.title, At::default()).replace('\n', " ").trim()));
         }
         // With one address, or when everybody has all of them, marks say nothing.
-        let one_place = f.places.len() == 1 || f.authors.iter().all(|a| f.places.iter().all(|p| a.marks.contains(&p.0)));
+        let places: HashSet<&str> = f.places.iter().map(|p| &p.0[..]).collect();
+        let everywhere =
+            |marks: &[String]| marks.iter().filter(|m| places.contains(&m[..])).collect::<HashSet<_>>().len() == places.len();
+        let one_place = f.places.len() == 1 || f.authors.iter().all(|a| everywhere(&a.marks));
         if !f.authors.is_empty() {
             let mut list = Vec::new();
             for x in &f.authors {
@@ -570,14 +578,13 @@ impl Writer<'_> {
                 let (mut name, mut more) = (&x.name[..], Vec::new());
                 if let Some((Inl::Styled(Style::Super, m), rest)) = name.split_last() {
                     let m: Vec<String> = plain_text(m).split([',', ' ']).filter(|m| !m.is_empty()).map(str::to_owned).collect();
-                    if !m.is_empty() && m.iter().all(|m| f.places.iter().any(|p| p.0 == *m)) {
+                    if !m.is_empty() && m.iter().all(|m| places.contains(&m[..])) {
                         (name, more) = (rest, m);
                     }
                 }
                 let name = self.inlines(name, At::default()).replace('\n', " ");
                 let mut p = vec![format!("name: [{}]", name.trim())];
-                let marks: Vec<String> =
-                    x.marks.iter().chain(&more).filter(|m| f.places.iter().any(|p| p.0 == **m)).cloned().collect();
+                let marks: Vec<String> = x.marks.iter().chain(&more).filter(|m| places.contains(&m[..])).cloned().collect();
                 if !marks.is_empty() && !one_place {
                     p.push(format!("marks: {}", string(&marks.join(","))));
                 }
@@ -592,8 +599,7 @@ impl Writer<'_> {
             let mut list = Vec::new();
             for (m, v) in &f.places {
                 let t = self.inlines(v, At::default()).replace('\n', " ");
-                let used = f.authors.iter().any(|x| x.marks.contains(m)) || !m.is_empty();
-                let m = if m.is_empty() || one_place || !used { String::new() } else { format!("mark: {}, ", string(m)) };
+                let m = if m.is_empty() || one_place { String::new() } else { format!("mark: {}, ", string(m)) };
                 list.push(format!("  ({m}text: [{}]),", t.trim()));
             }
             a.push(format!("affiliations: (\n{}\n)", list.join("\n")));

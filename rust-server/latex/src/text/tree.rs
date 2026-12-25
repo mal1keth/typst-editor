@@ -28,18 +28,6 @@ pub enum RefKind {
     Name,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CiteKind {
-    Normal,
-    /// `\citet`: the author's name is part of the sentence.
-    Prose,
-    Author,
-    Year,
-    Full,
-    /// `\nocite`
-    Hidden,
-}
-
 #[derive(Debug, Clone)]
 pub enum Inl {
     Text(String),
@@ -56,9 +44,10 @@ pub enum Inl {
     },
     Cite {
         keys: Vec<String>,
-        kind: CiteKind,
-        before: Vec<Inl>,
-        after: Vec<Inl>,
+        /// From names.txt: "prose" makes the author's name part of the sentence. Empty for `\cite`.
+        form: &'static str,
+        /// What goes before and after the number.
+        notes: Box<[Vec<Inl>; 2]>,
         pos: Pos,
     },
     Link {
@@ -72,16 +61,14 @@ pub enum Inl {
     },
     Note(Vec<Blk>),
     Code(String),
-    Image(Image),
+    Image(Box<Image>),
     Break,
     Fill,
     Gap(String),
     /// Where the labels of a target that is nothing in itself go.
     Anchor(usize),
-    Unconverted {
-        what: String,
-        src: String,
-    },
+    /// LaTeX that stays as it is.
+    Unconverted(String),
     /// Blocks where only running text was expected.
     Blocks(Vec<Blk>),
 }
@@ -91,8 +78,9 @@ pub struct Image {
     pub path: String,
     pub width: Option<String>,
     pub height: Option<String>,
-    /// The page of a PDF.
+    /// The page of a PDF, and how many it has.
     pub page: usize,
+    pub pages: Option<usize>,
     /// Degrees, clockwise.
     pub turn: i32,
     /// None when the file can be shown; otherwise why not.
@@ -224,6 +212,8 @@ pub struct Document {
     pub operators: BTreeMap<String, String>,
     pub theorems: HashMap<String, TheoremName>,
     pub report: crate::Report,
+    /// The files of the pictures in the document.
+    pub pictures: Vec<u16>,
     pub bib: Vec<crate::bib::Entry>,
     pub cite_all: bool,
     /// Set when a limit was hit.
@@ -245,7 +235,6 @@ pub struct TheoremName {
 
 #[derive(Debug, Clone, Default)]
 pub struct Class {
-    pub name: String,
     pub two_columns: bool,
     pub size: Option<&'static str>,
     pub paper: Option<&'static str>,
@@ -311,7 +300,12 @@ pub fn plain_text(v: &[Inl]) -> String {
                 }
             }
             Inl::Math(m) if only_space(m) => s.push(' '),
-            Inl::Math(m) => s.push_str(&m.replace(['"', '\\'], "")),
+            // Held content is a mark and a number.
+            Inl::Math(m) => {
+                let parts = m.split('\u{e000}').enumerate();
+                let shown = parts.map(|(i, p)| if i == 0 { p } else { p.split_once('\u{e001}').map_or("", |p| p.1) });
+                s.push_str(&shown.collect::<String>().replace(['"', '\\'], ""));
+            }
             Inl::Styled(_, v) | Inl::Jump { body: v, .. } => s.push_str(&plain_text(v)),
             Inl::Link { url, body } => s.push_str(&if body.is_empty() { url.clone() } else { plain_text(body) }),
             _ => {}

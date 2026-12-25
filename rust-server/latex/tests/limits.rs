@@ -87,6 +87,37 @@ fn doubling_macros() {
     assert!(matches!(run(&format!("{s}{last}")), Err(Error::Limit(_))));
 }
 
+/// A few lines of LaTeX that would copy something large for every use.
+#[test]
+fn copies_are_counted() {
+    let listing = "\\lstinputlisting{big.txt}\n".repeat(200);
+    let pages = format!("\\includepdf[pages={{{}1}}]{{p.pdf}}\n", "1-,".repeat(1000)).repeat(200);
+    let acronym = format!("\\newacro{{k}}{{{}}}{}", "a~".repeat(50_000), "\\acl{k} ".repeat(100));
+    let title = format!("\\section{{{}}}\\label{{s}} {}", "word ".repeat(100_000), "\\nameref{s} ".repeat(5000));
+    for body in [listing, pages, acronym, title] {
+        let files = vec![
+            ("main.tex".into(), format!("\\documentclass{{article}}\\begin{{document}}{body}\\end{{document}}").into_bytes()),
+            ("big.txt".into(), vec![b'x'; 100_000]),
+            ("p.pdf".into(), b"%PDF-1.4 1 0 obj <</Type /Pages /Count 500>> endobj %%EOF".to_vec()),
+        ];
+        assert!(matches!(convert(files, Limits::default()), Err(Error::Limit(_))), "{}", &body[..30]);
+    }
+}
+
+/// Work that grows with the square of the input, or doubles with each level, would not end in time.
+#[test]
+fn long_inputs_end() {
+    let labels: String =
+        (0..30_000).map(|i| format!("\\section{{a}}\\label{{{}}}", char::from_u32(0x4e00 + i % 20_000).unwrap())).collect();
+    let places: String = (0..30_000).map(|i| format!("\\author{{a}}\\address[{i}]{{b}}")).collect();
+    let nested = format!("{}a\\footnote{{b\n\nc}}{}", "\\emph{\\textbf{".repeat(22), "}}".repeat(22));
+    for body in ["a.".repeat(300_000), labels, places, nested] {
+        let t = Instant::now();
+        assert!(run(&body).is_ok(), "{}", &body[..30]);
+        assert!(t.elapsed() < Duration::from_secs(20), "{}", &body[..30]);
+    }
+}
+
 #[test]
 fn files_that_include_each_other() {
     let files = vec![

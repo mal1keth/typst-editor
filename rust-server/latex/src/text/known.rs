@@ -228,21 +228,29 @@ pub(super) fn listing_math(text: &str) -> String {
     out
 }
 
-/// How many pages a PDF says it has. None when that is inside a compressed part.
-pub(super) fn pdf_pages(b: &[u8]) -> Option<usize> {
+/// Why Typst can't show this file, if it can't, and how many pages it has if it is a PDF that says so.
+pub(super) fn look_at_image(path: &str, b: &[u8]) -> (Option<String>, Option<usize>) {
+    (image_problem(path, b), pdf_pages(b))
+}
+
+/// The largest count in the page tree. None when that is inside a compressed part.
+fn pdf_pages(mut b: &[u8]) -> Option<usize> {
+    let find = |b: &[u8], s: &[u8]| b.windows(s.len()).position(|w| w == s);
     let mut most = None;
-    let mut at = 0;
-    while let Some(i) = b[at..].windows(6).position(|w| w == b"/Count") {
-        at += i + 6;
-        let n: String =
-            b[at..].iter().skip_while(|c| **c == b' ').take_while(|c| c.is_ascii_digit()).take(6).map(|c| *c as char).collect();
-        most = most.max(n.parse::<usize>().ok());
+    while let Some(end) = find(b, b"endobj") {
+        let object = &b[..end];
+        b = &b[end + 6..];
+        // Outlines have counts too.
+        if let (Some(_), Some(i)) = (find(object, b"/Pages"), find(object, b"/Count")) {
+            let digits = object[i + 6..].iter().skip_while(|c| **c == b' ').take_while(|c| c.is_ascii_digit()).take(6);
+            most = most.max(digits.map(|c| *c as char).collect::<String>().parse::<usize>().ok());
+        }
     }
     most.filter(|n| *n > 0)
 }
 
 /// Why Typst can't show this file, if it can't.
-pub(super) fn image_problem(path: &str, b: &[u8]) -> Option<String> {
+fn image_problem(path: &str, b: &[u8]) -> Option<String> {
     let e = path.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
     let head = &b[..b.len().min(1024)];
     let has = |p: &[u8]| head.windows(p.len()).any(|w| w == p);
@@ -254,7 +262,7 @@ pub(super) fn image_problem(path: &str, b: &[u8]) -> Option<String> {
             has(b"%PDF-") && b.windows(5).rev().take(4096).any(|w| w == b"%%EOF")
         }
         "png" => b.starts_with(b"\x89PNG\r\n\x1a\n") && b.windows(4).rev().take(64).any(|w| w == b"IEND"),
-        "jpg" | "jpeg" => b.starts_with(&[0xFF, 0xD8, 0xFF]),
+        "jpg" | "jpeg" => b.starts_with(&[0xFF, 0xD8, 0xFF]) && b.windows(2).rev().take(4096).any(|w| w == [0xFF, 0xD9]),
         "gif" => b.starts_with(b"GIF8"),
         "webp" => b.starts_with(b"RIFF") && b.get(8..12) == Some(b"WEBP"),
         "svg" => {
@@ -266,7 +274,7 @@ pub(super) fn image_problem(path: &str, b: &[u8]) -> Option<String> {
             {
                 return Some("it shows an image from another file".into());
             }
-            has(b"<svg") || has(b"<?xml")
+            s.contains("<svg")
         }
         _ => return Some(format!("Typst has no support for .{e} files; convert it to PDF or PNG")),
     };

@@ -64,7 +64,35 @@ fn text_and_escapes() {
         ("a\\footnote{b} c", "a#footnote[b] c"),
         ("a\\footnotemark\n\n\\footnotetext{b}\n\nc", "a\n\n#place(hide[#footnote[b]])\n\nc"),
         ("\\section{A} x \\subsection*{B}", "= A\n\nx\n\n#heading(level: 2, numbering: none)[B]"),
+        ("{\\bf a \\begingroup\\it b\\endgroup c} \\romannumeral 12", "*a* *_b_**c* xii"),
+        ("\\href{https://a.b/x%20y}{x} \\lstinline{a % b} \\verb|c%|", "#link(\"https://a.b/x%20y\")[x] `a % b` `c%`"),
+        ("a\\received{May} b", "a b"),
     ]);
+}
+
+/// Text that would mean something else in Typst.
+#[test]
+fn text_stays_text() {
+    check(&[
+        ("\\textbf{/usr/bin} x <- y, x < y", "*\\/usr/bin* x \\<- y, x < y"),
+        ("1. a\n12. b 3. c", "1\\. a\n12\\. b 3. c"),
+        ("\\section{A}\\label{s}\\cref{s}\\nocite{y}abc \\cref{s}·b", "= A <s>\n\n#ref(<s>)abc #ref(<s>)·b"),
+        // The label is written once, whatever the style around it turns into.
+        ("\\emph{\\label{x}T\\footnote{a\n\nb}} \\ref{x}", "_#metadata(none) <x>T#footnote[a\n\nb]_ #link(<x>)[x]"),
+        ("\\cite[Theorem 5]{gone}", "#unconverted(\"[gone?]\") (Theorem 5)"),
+    ]);
+    // A language ends the first line of a raw block and can't end the block.
+    let c = run("\\inputminted{x``` #panic() ```}{c.txt}", &[("c.txt", "code")]);
+    assert_eq!(text(&c), "```\ncode\n```");
+    // An upload can't take the place of a file that is written, and only pictures are copied.
+    let c = run("\\includegraphics{main.typ}", &[("main.typ", "#panic()")]);
+    assert_eq!(c.files.iter().filter(|f| f.0 == "main.typ").count(), 1);
+}
+
+#[test]
+fn subfiles() {
+    let sub = "\\documentclass[main]{subfiles}\\begin{document}two\\end{document}";
+    assert_eq!(text(&run("one \\subfile{s} three", &[("s.tex", sub)])), "one two three");
 }
 
 /// What can't be converted stays where it was, marked, and is in the report with its line.
@@ -81,7 +109,7 @@ fn leftovers() {
         [
             "unconverted Some(3) The command `\\strange`",
             "unconverted Some(4) The environment `tikzpicture`",
-            "image Some(7) The image `no.png` can't be shown: the file is not in the upload",
+            "image Some(7) The image `no.png` can't be shown: no picture of this name is in the upload",
             "input Some(7) `lost` is not among the uploaded files",
             "input None `extra.tex` is a document of its own and was not imported",
             "reference Some(7) The reference `gone` points to nothing in the document",

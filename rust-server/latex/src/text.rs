@@ -19,7 +19,6 @@ mod environment;
 mod known;
 mod tree;
 
-use known::image_problem;
 pub use known::{accent, color, length, length_of, number_text};
 pub use tree::*;
 
@@ -62,12 +61,12 @@ pub struct Parser<'a> {
     pub multicolumn: Option<Cell>,
     pub multirow: Option<usize>,
     pub cell_fill: Option<String>,
-    /// Theorems of thm-restate, by the command that repeats them.
-    again: HashMap<String, Vec<Blk>>,
+    /// Theorems of thm-restate, by the command that repeats them, and how many tokens each took.
+    again: HashMap<String, (Vec<Blk>, u64)>,
     /// The marks of `escapeinside` in listings.
     escape: Option<(String, String)>,
     /// Short form, long form, and whether it was used yet.
-    acronyms: HashMap<String, (Vec<Inl>, Vec<Inl>, bool)>,
+    acronyms: HashMap<String, (Vec<Token>, Vec<Token>, bool)>,
     /// `mathescape` of listings.
     math_escape: bool,
     /// Citation keys used.
@@ -79,7 +78,10 @@ pub struct Parser<'a> {
     list_depth: usize,
     enum_start: usize,
     enum_last: usize,
-    foot_marks: usize,
+    /// Why an image can't be shown and how many pages it has, by file.
+    images: HashMap<u16, (Option<String>, Option<usize>)>,
+    /// After `\\begin{document}`; a subfile has another one.
+    begun: bool,
     bib_files: Vec<String>,
     /// Entries written in the document itself.
     pub bib_own: Vec<crate::bib::Entry>,
@@ -97,6 +99,8 @@ pub struct Flow {
     /// The font in force, and where in `line` it starts.
     set: Vec<Style>,
     from: usize,
+    /// The fonts to go back to at each `\endgroup`.
+    groups: Vec<Vec<Style>>,
     /// Set by `\centering`, for the rest of the group.
     centered: bool,
 }
@@ -132,26 +136,22 @@ impl Flow {
     }
 
     fn text(&mut self, c: char) {
-        // Only text of the same font run is joined, so `settle` can cut between.
-        if self.line.len() > self.from {
-            if let Some(Inl::Text(s)) = self.line.last_mut() {
-                ligature(s, c);
-                return;
-            }
+        ligature(self.open_text(), c);
+    }
+
+    /// The text at the end. Only text of the same font run is joined, so `settle` can cut between.
+    fn open_text(&mut self) -> &mut String {
+        if self.line.len() == self.from || !matches!(self.line.last(), Some(Inl::Text(_))) {
+            self.line.push(Inl::Text(String::new()));
         }
-        let mut s = String::new();
-        ligature(&mut s, c);
-        self.line.push(Inl::Text(s));
+        match self.line.last_mut() {
+            Some(Inl::Text(s)) => s,
+            _ => unreachable!("just made sure"),
+        }
     }
 
     pub fn word(&mut self, w: &str) {
-        if self.line.len() > self.from {
-            if let Some(Inl::Text(s)) = self.line.last_mut() {
-                s.push_str(w);
-                return;
-            }
-        }
-        self.line.push(Inl::Text(w.to_owned()));
+        self.open_text().push_str(w);
     }
 
     fn math(&mut self, m: String) {
@@ -178,7 +178,7 @@ impl Flow {
     }
 
     /// Adds blocks from a group: one paragraph stays part of this one.
-    fn add(&mut self, blocks: Vec<Blk>) {
+    pub fn add(&mut self, blocks: Vec<Blk>) {
         let n = blocks.len();
         for (i, b) in blocks.into_iter().enumerate() {
             match b {
@@ -302,7 +302,8 @@ pub fn parse(project: &Project, main: u16, limits: Limits, start: Instant) -> Re
         list_depth: 0,
         enum_start: 1,
         enum_last: 0,
-        foot_marks: 0,
+        images: HashMap::new(),
+        begun: false,
         bib_files: Vec::new(),
         bib_own: Vec::new(),
         bib_style: String::new(),
@@ -423,7 +424,10 @@ impl Parser<'_> {
         let files = std::mem::take(&mut self.bib_files);
         let cited = std::mem::take(&mut self.cited);
         let bib = if has_list { Vec::new() } else { self.bibliography(&files, &cited, self.cite_all) };
+        let mut pictures: Vec<u16> = self.images.into_keys().collect();
+        pictures.sort_unstable();
         Document {
+            pictures,
             blocks,
             front: self.front,
             targets: self.targets,
@@ -474,7 +478,7 @@ impl Parser<'_> {
     pub fn unconverted(&mut self, what: &str, src: String, pos: Pos) -> Inl {
         let kind = if what.starts_with('\\') { "command" } else { "environment" };
         self.x.report.add("unconverted", format!("The {kind} `{what}`"), pos);
-        Inl::Unconverted { what: what.to_owned(), src }
+        Inl::Unconverted(src)
     }
 
     /// Tokens as running text.
@@ -606,7 +610,7 @@ impl Parser<'_> {
         }
         let pos = v.first()?.pos;
         self.x.report.add("unconverted", "Something is nested too deeply to convert".into(), pos);
-        Some(Inl::Unconverted { what: "nested text".into(), src: source(&v) })
+        Some(Inl::Unconverted(source(&v)))
     }
 
     fn step(&mut self, t: &Token, f: &mut Flow, end: End) {

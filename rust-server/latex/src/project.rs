@@ -18,7 +18,7 @@ pub struct Project {
     by_lower: HashMap<String, u16>,
 }
 
-fn ext(path: &str) -> &str {
+pub fn ext(path: &str) -> &str {
     path.rsplit('/').next().and_then(|n| n.rsplit_once('.')).map_or("", |(_, e)| e)
 }
 

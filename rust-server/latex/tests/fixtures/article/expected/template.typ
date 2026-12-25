@@ -48,11 +48,11 @@
     }
     it
   }
-  if title != none {
+  if title != none or authors.len() > 0 {
     let head = align(center, {
       set par(justify: false)
       v(1em)
-      text(size: 1.6em, weight: "bold", hyphenate: false, title)
+      if title != none { text(size: 1.6em, weight: "bold", hyphenate: false, title) }
       v(0.6em)
       set par(first-line-indent: 0em)
       let whole = if title-page { it => it } else { box }

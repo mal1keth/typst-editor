@@ -38,6 +38,9 @@ impl Parser<'_> {
 
     pub fn display_math(&mut self, env: &str) -> Vec<Eq> {
         let i = self.too_deep(if env == "$$" || env == "[" { End::Dollar } else { End::Env });
+        if env == "$$" {
+            self.x.raw();
+        }
         let rows = i.map(|i| self.hold(i)).into_iter().collect();
         vec![Eq { rows, labels: Vec::new(), numbered: false, tag: None, before: None, target: None }]
     }

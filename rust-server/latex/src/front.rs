@@ -213,12 +213,14 @@ impl Parser<'_> {
                 let v = self.blocks_from(&a);
                 if self.front.summary.is_empty() {
                     self.front.summary = v;
+                } else {
+                    f.add(v);
                 }
             }
             "graphicspath" => {
                 let a = source(&self.x.arg());
                 let dirs = a.split(['{', '}']).map(|d| d.trim().trim_end_matches('/')).filter(|d| !d.is_empty());
-                self.front.image_dirs.extend(dirs.map(|d| format!("{d}/")));
+                self.front.image_dirs = dirs.map(|d| format!("{d}/")).take(50).collect();
             }
             _ => return false,
         }

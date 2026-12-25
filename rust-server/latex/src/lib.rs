@@ -46,7 +46,7 @@ impl Default for Limits {
     fn default() -> Limits {
         Limits {
             text_bytes: 4 << 20,
-            tokens: 8_000_000,
+            tokens: 4_000_000,
             expansions: 1_000_000,
             waiting: 2_000_000,
             files_deep: 16,
@@ -105,6 +105,8 @@ impl Report {
             }
         } else if self.found.len() < MAX_NOTES {
             self.found.push((kind, text, pos, 1));
+        } else if self.found.len() == MAX_NOTES {
+            self.found.push(("more", "There is more, which is not listed here".into(), token::Pos::NONE, 1));
         }
     }
 }

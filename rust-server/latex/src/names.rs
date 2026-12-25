@@ -35,6 +35,7 @@ pub fn skipped(name: &str) -> Option<&'static str> {
 
 pub fn known_command(name: &str) -> bool {
     is("known", name)
+        || is("left-out", name)
         || symbol(name).is_some()
         || skipped(name).is_some()
         || (name.chars().count() == 1 && !name.starts_with(|c: char| c.is_alphabetic()))

@@ -7,6 +7,7 @@ use std::time::Instant;
 
 use crate::names;
 use crate::project::Project;
+use crate::text::number_text;
 use crate::token::{plain, source, split, unbraced, Cat, Pos, Reader, Tok, Token, MAX_NAME};
 use crate::{Limits, Report};
 
@@ -166,6 +167,12 @@ impl<'a> Expander<'a> {
         };
         self.stop(why);
         false
+    }
+
+    /// For what is copied without being read again: counts as `n` more tokens.
+    pub fn count(&mut self, n: u64) {
+        self.r.read += n;
+        self.check();
     }
 
     fn stop(&mut self, why: &'static str) {
@@ -1052,6 +1059,11 @@ impl<'a> Expander<'a> {
                 }
             }
             "endcsname" if !self.in_csname => {}
+            "number" | "romannumeral" => {
+                let n = usize::try_from(self.number()).unwrap_or(0);
+                let text = if name == "number" { n.to_string() } else { number_text("i", n) };
+                self.r.push_all(&text.chars().map(Token::other).collect::<Vec<_>>());
+            }
             "detokenize" => {
                 let text = source(&self.arg());
                 self.r.push_all(&text.chars().map(Token::other).collect::<Vec<_>>());

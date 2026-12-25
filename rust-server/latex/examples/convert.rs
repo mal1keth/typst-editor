@@ -1,5 +1,5 @@
 //! Converts a folder: `convert <input dir> <output dir>`. Prints one line of JSON about the result.
-//! Used by corpus/run.py; the server calls the library.
+//! For trying the converter out; the server calls the library.
 
 use std::path::Path;
 use std::time::Instant;

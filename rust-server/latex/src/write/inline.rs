@@ -3,7 +3,7 @@
 use super::{indent, string, At, Writer};
 use crate::math::Eq;
 use crate::names;
-use crate::text::{only_space, plain_text, CiteKind, FloatKind, Image, Inl, RefKind, Style, TargetKind};
+use crate::text::{only_space, plain_text, FloatKind, Image, Inl, RefKind, Style, TargetKind};
 use crate::token::Pos;
 
 /// Text as markup. `before` is what it follows; `next` is the character after it, if known.
@@ -20,7 +20,8 @@ fn escape(s: &str, before: &str, next: Option<char>, at: At) -> String {
         let after = c.get(i + 1).copied().or(if i + 1 == c.len() { next } else { None });
         match x {
             '\\' | '*' | '_' | '#' | '$' | '[' | ']' | '`' | '@' | '<' | '>' | '~' => {
-                if x == '>' || x == '<' && !after.is_none_or(|c| c.is_alphanumeric() || c == '_') {
+                let label = |c: char| !c.is_ascii() || c.is_alphanumeric() || matches!(c, '-' | '_' | '.' | ':');
+                if x == '>' || x == '<' && !after.is_none_or(label) {
                     out.push(x);
                 } else {
                     out.push('\\');
@@ -29,7 +30,7 @@ fn escape(s: &str, before: &str, next: Option<char>, at: At) -> String {
             }
             '/' if after == Some('/')
                 || after == Some('*')
-                || matches!(prior(&out), Some('/' | '*'))
+                || matches!(prior(&out).or(at.close), Some('/' | '*'))
                 || (line_start(&out) && after.is_none_or(char::is_whitespace)) =>
             {
                 out.push_str("\\/")
@@ -54,14 +55,11 @@ fn escape(s: &str, before: &str, next: Option<char>, at: At) -> String {
             '…' => out.push_str("..."),
             '.' => {
                 // `1.` at the start of a line would be a list.
-                let line = out.rsplit('\n').next().unwrap_or("");
-                let whole = if out.contains('\n') {
-                    line.to_owned()
-                } else {
-                    format!("{}{line}", before.rsplit('\n').next().unwrap_or(""))
-                };
-                let t = whole.trim_start();
-                if !t.is_empty() && t.chars().all(|c| c.is_ascii_digit()) && after.is_none_or(char::is_whitespace) {
+                let mut back = out.chars().rev().chain(before.chars().rev()).peekable();
+                let number = back.next_if(char::is_ascii_digit).is_some();
+                while back.next_if(char::is_ascii_digit).is_some() {}
+                let start = back.find(|c| *c != ' ').is_none_or(|c| c == '\n');
+                if number && start && after.is_none_or(char::is_whitespace) {
                     out.push('\\');
                 }
                 out.push('.');
@@ -96,16 +94,20 @@ fn escape(s: &str, before: &str, next: Option<char>, at: At) -> String {
     out
 }
 
-/// The first character `i` will write, as far as it matters to what stands before it.
-fn first_char(i: Option<&Inl>) -> Option<char> {
-    match i? {
+/// The first character `v` will write, as far as it matters to what stands before it.
+fn first_char(v: &[Inl]) -> Option<char> {
+    let (i, rest) = v.split_first()?;
+    match i {
+        // These may write nothing.
+        Inl::Anchor(_) | Inl::Cite { form: "hidden", .. } => first_char(rest),
+        Inl::Text(s) if s.is_empty() => first_char(rest),
         Inl::Text(s) | Inl::Code(s) => s.chars().next(),
         Inl::Space(_) | Inl::Display(_) | Inl::Break | Inl::Gap(_) | Inl::Fill => Some(' '),
         Inl::Nbsp => Some('~'),
         Inl::Styled(Style::Strong, _) => Some('*'),
-        Inl::Styled(_, v) => first_char(v.first()),
+        Inl::Styled(_, v) => first_char(v).or_else(|| first_char(rest)),
         Inl::Math(_) => Some('$'),
-        Inl::Cite { before, .. } if !before.is_empty() => Some('['),
+        Inl::Cite { notes, .. } if !notes[0].is_empty() => Some('['),
         Inl::Ref { .. } | Inl::Cite { .. } => Some('@'),
         _ => Some('#'),
     }
@@ -113,7 +115,12 @@ fn first_char(i: Option<&Inl>) -> Option<char> {
 
 /// `@name` reads on into letters, digits, `-`, `_`, and into `.` and `:` when more follows.
 fn bare_ok(name: &str, next: Option<char>) -> bool {
-    !name.ends_with(['.', ':']) && !next.is_some_and(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '\u{e003}' | '–' | '—'))
+    let ends = |c: char| match c {
+        '-' | '_' => false,
+        c if c.is_ascii() => !c.is_alphanumeric(),
+        c => c.is_whitespace() || "‘’“”…«»".contains(c),
+    };
+    !name.ends_with(['.', ':']) && next.is_none_or(ends)
 }
 
 /// What follows a reference: `.x` and `:x` would be read as part of its name.
@@ -130,9 +137,9 @@ fn bare_next(t: &str) -> Option<char> {
 /// `bare_next` of what comes after a reference, `skip` bytes of it left out, up to the mark that
 /// closes the text.
 fn after_ref(after: &[Inl], skip: usize, close: Option<char>) -> Option<char> {
-    let Some(Inl::Text(t)) = after.first() else { return first_char(after.first()).or(close) };
+    let Some(Inl::Text(t)) = after.first() else { return first_char(after).or(close) };
     let mut t = t[skip..].to_owned();
-    t.extend(if after.len() > 1 { first_char(after.get(1)) } else { close });
+    t.extend(first_char(&after[1..]).or(close));
     bare_next(&t)
 }
 
@@ -169,10 +176,7 @@ impl Writer<'_> {
         // A reference took in the brackets around it: `(\ref{x})`.
         let mut bracket = false;
         for (i, x) in v.iter().enumerate() {
-            if !self.check(1) {
-                break;
-            }
-            let next = first_char(v.get(i + 1)).or(at.close.filter(|_| i + 1 == v.len()));
+            let next = first_char(&v[i + 1..]).or(at.close);
             let was = out.len();
             let mut is_code = None;
             let mut s = match x {
@@ -217,12 +221,15 @@ impl Writer<'_> {
                     }
                     self.reference(labels, *kind, *pos, &mut out, next)
                 }
-                Inl::Cite { keys, kind, before, after, pos } => {
-                    let s = self.cite(keys, *kind, before, after, *pos, after_ref(&v[i + 1..], 0, at.close));
+                Inl::Cite { keys, form, notes, pos } => {
+                    let s = self.cite(keys, form, notes, *pos, after_ref(&v[i + 1..], 0, at.close));
                     is_code = Some(s.rsplit(' ').next().is_some_and(|l| l.starts_with('#')) || s.ends_with(')'));
                     s
                 }
-                Inl::Link { url, body } if url.starts_with('#') || url.len() > 2000 => self.inlines(body, at),
+                Inl::Link { url, body } if url.starts_with('#') || url.len() > 2000 => match &body[..] {
+                    [] => escape(url, &out, next, at),
+                    _ => self.inlines(body, at),
+                },
                 Inl::Link { url, body } => {
                     let whole = url.contains("://") || url.starts_with("mailto:");
                     let to = if whole { url.clone() } else { format!("https://{url}") };
@@ -269,9 +276,12 @@ impl Writer<'_> {
                     l if l.is_empty() => continue,
                     l => format!("#metadata(none){l}"),
                 },
-                Inl::Unconverted { src, .. } => self.unconverted(src),
+                Inl::Unconverted(src) => self.unconverted(src),
                 Inl::Blocks(b) => format!("#[\n{}\n]", indent(&self.blocks(b, At::default()), 2)),
             };
+            if !self.check(s.len() + 1) {
+                break;
+            }
             if s.is_empty() {
                 continue;
             }
@@ -308,7 +318,7 @@ impl Writer<'_> {
         };
         // Around a formula or a picture alone the style says nothing.
         let bare =
-            *style == Style::Sans || core.iter().all(|i| matches!(i, Inl::Display(_) | Inl::Image(_) | Inl::Unconverted { .. }));
+            *style == Style::Sans || core.iter().all(|i| matches!(i, Inl::Display(_) | Inl::Image(_) | Inl::Unconverted(_)));
         if !busy && clear && !bare {
             let inside = At {
                 emph: at.emph || *style == Style::Emph,
@@ -318,9 +328,7 @@ impl Writer<'_> {
             };
             let t = self.inlines(core, inside);
             let t = t.trim();
-            if !t.is_empty() && !t.contains("\n\n") && !t.ends_with('\\') {
-                return (format!("{pre}{mark}{t}{mark}{post}"), false);
-            }
+            return (if t.is_empty() { pre.into() } else { format!("{pre}{mark}{t}{mark}{post}") }, false);
         }
         if *style == Style::Mono && core.iter().all(|i| matches!(i, Inl::Text(_) | Inl::Space(_) | Inl::Nbsp)) {
             let t = plain_text(core).replace('’', "'").replace('‘', "`").replace('–', "--").replace('”', "\"");
@@ -354,26 +362,24 @@ impl Writer<'_> {
         format!("#unconverted({})", string(shown))
     }
 
-    fn cite(&mut self, keys: &[String], kind: CiteKind, before: &[Inl], after: &[Inl], pos: Pos, next: Option<char>) -> String {
-        let form = match kind {
-            CiteKind::Hidden => return String::new(),
-            CiteKind::Normal => "",
-            CiteKind::Prose => "prose",
-            CiteKind::Author => "author",
-            CiteKind::Year => "year",
-            CiteKind::Full => "full",
-        };
+    fn cite(&mut self, keys: &[String], form: &str, notes: &[Vec<Inl>; 2], pos: Pos, next: Option<char>) -> String {
+        if form == "hidden" {
+            return String::new();
+        }
+        let [before, after] = notes;
         let mut out: Vec<String> = Vec::new();
         for (i, k) in keys.iter().enumerate() {
-            let Some(name) = self.keys.get(k).cloned() else {
-                let why = format!("The citation `{k}` has no entry in the bibliography");
-                out.push(self.missing("citation", why, &format!("[{k}?]"), pos));
-                continue;
-            };
             let last = i + 1 == keys.len();
             let extra = if last && !after.is_empty() { self.inlines(after, At::default()) } else { String::new() };
+            let Some(name) = self.keys.get(k).cloned() else {
+                let why = format!("The citation `{k}` has no entry in the bibliography");
+                let extra = if extra.is_empty() { extra } else { format!(" ({extra})") };
+                out.push(self.missing("citation", why, &format!("[{k}?]"), pos) + &extra);
+                continue;
+            };
             out.push(if self.own_list && (form == "prose" || self.author_year && matches!(form, "author" | "year")) {
-                format!("#cite-{form}(<{name}>)")
+                let extra = if extra.is_empty() { extra } else { format!(", [{extra}]") };
+                format!("#cite-{form}(<{name}>{extra})")
             } else if !self.own_list && !form.is_empty() {
                 let extra = if extra.is_empty() { extra } else { format!(", supplement: [{extra}]") };
                 format!("#cite(<{name}>, form: \"{form}\"{extra})")
@@ -462,9 +468,6 @@ impl Writer<'_> {
     }
 
     pub(super) fn image(&mut self, im: &Image, width: Option<&str>) -> String {
-        if !im.path.is_empty() && !self.now.images.contains(&im.path) {
-            self.now.images.push(im.path.clone());
-        }
         if im.problem.is_some() {
             return format!("unconverted({})", string(&format!("Image: {}", im.path)));
         }
@@ -507,14 +510,14 @@ impl Writer<'_> {
     fn display(&mut self, eqs: &[Eq]) -> String {
         let first = self.first.clone();
         let is_ref = |e: &Eq| e.target.is_some_and(|t| first.referenced.contains(&t));
+        let own = |e: &Eq| e.before.is_some() || e.tag.is_some();
         let apart = eqs.iter().filter(|e| is_ref(e)).count() > 1;
+        let last_own = eqs.iter().rposition(|e| own(e) || is_ref(e));
         let mut groups: Vec<Vec<&Eq>> = Vec::new();
         let mut open = false;
         for (i, e) in eqs.iter().enumerate() {
-            let own = |e: &Eq| e.before.is_some() || e.tag.is_some();
             // Lines after the last referenced one belong with it.
-            open |=
-                groups.last().is_some_and(|g| g.iter().all(|e| e.tag.is_none())) && !eqs[i..].iter().any(|e| own(e) || is_ref(e));
+            open |= i > 0 && eqs[i - 1].tag.is_none() && last_own.is_none_or(|l| l < i);
             if !open || own(e) {
                 groups.push(Vec::new());
             }
@@ -561,10 +564,10 @@ impl Writer<'_> {
     }
 
     fn unconverted(&mut self, src: &str) -> String {
-        let short: String = src.trim().chars().take(20_000).collect();
-        if !short.contains('\n') && short.len() < 200 {
-            return format!("#unconverted({})", string(&short));
+        let src = src.trim();
+        if !src.contains('\n') && src.len() < 200 {
+            return format!("#unconverted({})", string(src));
         }
-        format!("#unconverted({})", super::fenced("tex", &short))
+        format!("#unconverted({})", super::fenced("tex", src))
     }
 }
