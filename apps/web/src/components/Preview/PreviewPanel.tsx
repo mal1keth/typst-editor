@@ -28,6 +28,7 @@ import { JumpMarker } from "./JumpMarker";
 import { createHoverController } from "./hoverController";
 import { HoverHighlight } from "./HoverHighlight";
 import type { TextBox } from "@/lib/jump";
+import { PresentView } from "./PresentView";
 import { ZoomMenu } from "./ZoomMenu";
 import { centringInset, clampZoom, fitZoom, gestureZoom, pointToKeep, scrollToKeep, stepZoomPreset, wheelDeltaPixels, wheelZoomFactor, type KeptPoint, type ZoomFit } from "./zoom";
 
@@ -879,6 +880,10 @@ export const PreviewPanel = memo(function PreviewPanel({
     zoomCentred(next);
   }, [zoomCentred]);
 
+  const [presenting, setPresenting] = useState(false);
+  const stopPresenting = useCallback(() => setPresenting(false), []);
+  if (presenting && !doc) setPresenting(false);
+
   const pagePointAt = (clientX: number, clientY: number) => {
     const el = scrollRef.current;
     if (!el) return null;
@@ -895,6 +900,7 @@ export const PreviewPanel = memo(function PreviewPanel({
   };
 
   return (
+    <>
     <section ref={sectionRef} aria-label="Preview" className="relative h-full w-full" onKeyDown={handleKeyDown} onPointerMove={showOverlays} onPointerDown={showOverlays}>
       {/* Fixed overlays — positioned relative to the panel, not the scroll content */}
       {error && (
@@ -910,6 +916,9 @@ export const PreviewPanel = memo(function PreviewPanel({
           overlaysVisible ? "opacity-80" : "pointer-events-none opacity-0"
         }`}
       >
+        <button aria-label="Present" title="Present full screen" disabled={!doc} onClick={() => setPresenting(true)} className={zoomButton}>
+          <svg aria-hidden="true" viewBox="0 0 16 16" className="size-3.5" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"><path d="M1.75 2.75h12.5v8.5H1.75zM5.5 13.75h5M6.75 5v4L10 7z" /></svg>
+        </button>
         <button aria-label="Zoom out" onClick={() => zoomCentred(stepZoomPreset(zoomRef.current, "out"))} className={zoomButton}>
           <svg aria-hidden="true" viewBox="0 0 16 16" className="size-3.5" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round"><path d="M3.5 8h9" /></svg>
         </button>
@@ -985,5 +994,8 @@ export const PreviewPanel = memo(function PreviewPanel({
       )}
       </div>
     </section>
+    {/* Outside the section, whose keys and wheel zoom the preview. */}
+    {presenting && doc && <PresentView doc={doc} startPage={activePageIndex} onClose={stopPresenting} />}
+    </>
   );
 });
