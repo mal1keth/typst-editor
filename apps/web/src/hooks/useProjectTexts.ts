@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { FileEntry } from "@/lib/api";
 import { fetchFilesAll } from "@/workers/filesPrefetch";
 
@@ -32,7 +32,8 @@ export function useProjectTexts(url: string, files: readonly FileEntry[], active
   }, [fetched, activeFilePath, live]);
 
   // By the time another file is open, this one's last text can't be asked for any more.
-  useEffect(() => {
+  // Layout effects stop in the commit that switches files, so a text is never kept under the wrong path.
+  useLayoutEffect(() => {
     const timer = setInterval(read, 400);
     return () => clearInterval(timer);
   }, [read]);

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { cx } from "@/components/ui/cx";
 import { useProjectTexts, type LiveSource } from "@/hooks/useProjectTexts";
 import type { FileEntry } from "@/lib/api";
@@ -24,7 +24,7 @@ export function OutlinePanel({ filesUrl, files, mainFile, activeFilePath, live, 
   const parseRef = useRef<(...message: [texts: Texts, main: string, active: string | null]) => void>(() => {});
   const currentRef = useRef<HTMLButtonElement>(null);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const worker = new Worker(new URL("../../workers/outline.worker.ts", import.meta.url), { type: "module" });
     const sent: Texts[] = [];
     worker.onmessage = (e: MessageEvent<OutlineItem[]>) => setOutline({ items: e.data, texts: sent.shift()! });
@@ -35,7 +35,7 @@ export function OutlinePanel({ filesUrl, files, mainFile, activeFilePath, live, 
     return () => worker.terminate();
   }, []);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     let last = live().text;
     let sent = last;
     parseRef.current(read(), mainFile, activeFilePath);
