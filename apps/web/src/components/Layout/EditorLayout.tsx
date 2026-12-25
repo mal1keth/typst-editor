@@ -847,7 +847,7 @@ export function EditorLayout({
   const selectFile = (path: string) => {
     closeNarrowPane();
     if (showHistory) return setHistorySelectedFile(path);
-    if (!narrow) showCode();
+    showCode();
     handleOpenFile(path);
   };
 
@@ -1084,7 +1084,10 @@ export function EditorLayout({
                       files={currentProject.files}
                       activeFilePath={activeFilePath}
                       live={liveSource}
-                      onJump={goToSource}
+                      onJump={(...match) => {
+                        showCode();
+                        goToSource(...match);
+                      }}
                     />
                   ) : (
                     <FileTree
