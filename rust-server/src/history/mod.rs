@@ -564,7 +564,6 @@ pub async fn group_files(db: &Db, project_id: String, group_id: String, path: Op
     let db = db.clone();
     crate::storage::blocking(move || {
         let _slot = slot;
-        let started = Instant::now();
         let files = db.call_blocking(|c| Ok(read_group(c, &project_id, &group_id, path.as_deref())?))?;
         let started = Instant::now();
         files
