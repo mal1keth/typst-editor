@@ -1,5 +1,5 @@
 diff --git a/pkg/typst_ts_renderer.mjs b/pkg/typst_ts_renderer.mjs
-index 5737e3156b8191a796a0dacb4693d19b924ef4ee..a223818c787a5e704afdd27234d5e8344a061e9d 100644
+index 5737e3156b8191a796a0dacb4693d19b924ef4ee..39bd25deb00c21bd843f97d35861d23ebb292bea 100644
 --- a/pkg/typst_ts_renderer.mjs
 +++ b/pkg/typst_ts_renderer.mjs
 @@ -1,4 +1,58 @@
@@ -15,8 +15,8 @@ index 5737e3156b8191a796a0dacb4693d19b924ef4ee..a223818c787a5e704afdd27234d5e834
 +/** For the canvas and then the bitmap made of an SVG: the image, or undefined if it was copied. */
 +const svgImages = new WeakMap();
 +const halves = new WeakMap();
-+/** One that the browser can't read has no width. */
-+const isCopied = (image) => largeSvgs.has(image.src) && image.width > 0;
++/** One that the browser can't read, or that is less than a pixel high, has no size. */
++const isCopied = (image) => largeSvgs.has(image.src) && image.width * image.height > 0;
 +
 +function bitmapSize(image) {
 +    if (!isCopied(image)) return { width: 1, height: 1 };

@@ -2644,7 +2644,7 @@ Decision:
    lose thin lines otherwise.
 3. An SVG that Typst reads and the browser doesn't (compressed, `.svgz`) is left blank. Before, one stopped the preview until the page was reloaded.
 Why not a larger bitmap for all: at 2 megapixels, forty figures take 320 MB. Forty ordinary plots (38 kB of SVG each) now take no more memory than before.
-Limits: the renderer never frees an image, so forty SVGs that are over 250 kB do take those 320 MB, half on a phone, and each new version of such a
-figure adds its 8 MB until the page is reloaded. A small SVG with heavy filters is drawn anew with every keystroke on its page. An SVG with neither a size
+Limits: the renderer never frees an image, so forty SVGs that are over 250 kB do take those 320 MB, up to a third more when shown small, half on a
+phone. Each new version of such a figure adds its 8 to 11 MB until the page is reloaded. A small SVG with heavy filters is drawn anew with every keystroke on its page. An SVG with neither a size
 nor a `viewBox` was drawn too small and still is, now depending on the zoom; the PDF has it at the right size. With a new version of
 the renderer the install fails until the patch is made again, unless it still fits; `svgFigures.test.ts` says whether it does its job.
