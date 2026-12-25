@@ -1,5 +1,4 @@
 import * as Y from "yjs";
-import type { ChangeSet } from "@codemirror/state";
 import { perf } from "@/lib/perf";
 import { dismissCollabNotice, getCollabNotices, postNotice, updateNotice } from "./notices";
 import {
@@ -17,7 +16,7 @@ import {
 } from "./registry";
 import { createCursors } from "./cursors";
 import { decodeServerMessage, encodeUpdate, frameSize, socketQuery } from "./wire";
-import { applyChanges, randomId, replaceText } from "./text";
+import { randomId, replaceText } from "./text";
 
 export {
   getCollabNotices,
@@ -108,13 +107,6 @@ const RESTORE_SEND_POLL_MS = 250;
 const RESTORE_UPLOAD_MAX_MS = 60_000;
 
 /**
- * Origin of this tab's own edits (applyLocalChange). Every local transaction
- * is sent and counted whatever its origin, except RESTORE_ORIGIN; nothing
- * applied from the server is sent, and neither is a local write tagged
- * REMOTE_ORIGIN.
- */
-export const LOCAL_ORIGIN = { origin: "local" };
-/**
  * Origin of everything applied from the server or rebuilt from it, so no
  * Y.UndoManager (whose default tracked origin is null) mistakes them for this
  * tab's edits.
@@ -181,9 +173,9 @@ export function setupCollaboration(
   // Local updates since the latest of (a handled sync, a send); sent merged.
   const queue: Uint8Array[] = [];
   // Every local write is queued and counted once, whatever its origin (the
-  // editor binding, undo and redo, applyLocalChange), except RESTORE_ORIGIN
-  // (sent only inside the restore) and REMOTE_ORIGIN. Updates applied from
-  // the server (tr.local false) are not.
+  // editor binding, undo and redo), except RESTORE_ORIGIN (sent only inside
+  // the restore) and REMOTE_ORIGIN. Updates applied from the server (tr.local
+  // false) are not.
   const onDocUpdate = (u: Uint8Array, origin: unknown, _doc: Y.Doc, tr: Y.Transaction) => {
     if (destroyed || !tr.local || origin === REMOTE_ORIGIN || origin === RESTORE_ORIGIN) return;
     queue.push(u);
@@ -1008,19 +1000,4 @@ export function setupCollaboration(
   connect();
 
   return state;
-}
-
-/**
- * Writes an editor's changes into the shared text as this tab's own. The
- * collaboration counts and sends them from the doc's update event.
- */
-export function applyLocalChange(
-  state: CollabState,
-  changes: ChangeSet
-) {
-  const { doc, ytext } = state;
-
-  const apply = perf?.begin("tp:yjs-local-apply");
-  doc.transact(() => applyChanges(ytext, changes), LOCAL_ORIGIN);
-  apply?.end();
 }
