@@ -43,6 +43,7 @@ struct Pass {
     referenced: HashSet<usize>,
     /// Keys of the entries written in lists of references.
     entries: HashSet<String>,
+    bibliography: bool,
     /// Sections after `\\appendix`.
     in_appendix: HashSet<usize>,
     appendix: bool,
@@ -170,26 +171,12 @@ fn theorem_function(env: &str) -> String {
     }
 }
 
-/// `b` and the blocks in the wrappers a bibliography may stand in.
-fn unwrapped<'b>(b: &'b [Blk], out: &mut Vec<&'b Blk>) {
-    for b in b {
-        match b {
-            Blk::Aligned(_, v) | Blk::Quote(v) | Blk::Mini { body: v, .. } => unwrapped(v, out),
-            b => out.push(b),
-        }
-    }
-}
-
 /// The whole project: `main.typ`, `template.typ`, the bibliography, the images and the report.
 pub fn project(project: &Project, doc: Document, limits: Limits, start: Instant) -> Result<Converted, Error> {
-    let mut blocks = Vec::new();
-    unwrapped(&doc.blocks, &mut blocks);
-    let lists = blocks.iter().filter_map(|b| if let Blk::References(v) = b { Some(v) } else { None });
-    let list: Vec<&Reference> = lists.flatten().collect();
     // Citation keys and labels as Typst labels.
     let mut taken = HashMap::new();
     let mut keys: HashMap<String, String> = HashMap::new();
-    for k in doc.bib.iter().map(|e| &e.key).chain(list.iter().map(|r| &r.key)) {
+    for k in doc.bib.iter().map(|e| &e.key).chain(doc.listed.iter().map(|(key, _)| key)) {
         if !keys.contains_key(k) {
             keys.insert(k.clone(), unique(label_name(k), &mut taken));
         }
@@ -197,14 +184,14 @@ pub fn project(project: &Project, doc: Document, limits: Limits, start: Instant)
     let labels = doc.targets.iter().enumerate().filter_map(|(i, t)| Some((i, t.labels.first()?)));
     let names = labels.map(|(i, l)| (i, unique(label_name(l), &mut taken))).collect();
     let has_bib = !doc.bib.is_empty();
-    let with_author = list.iter().filter(|r| !r.author.is_empty()).count();
+    let with_author = doc.listed.iter().filter(|(_, author)| *author).count();
     let mut w = Writer {
         doc: &doc,
         names,
         keys,
         taken,
-        own_list: !has_bib && blocks.iter().any(|b| matches!(b, Blk::References(_))),
-        author_year: doc.class.author_year && (has_bib || list.is_empty() || with_author * 2 > list.len()),
+        own_list: !doc.listed.is_empty(),
+        author_year: doc.class.author_year && (doc.listed.is_empty() || with_author * 2 > doc.listed.len()),
         first: Rc::default(),
         now: Pass::default(),
         main_counter: None,
@@ -219,11 +206,15 @@ pub fn project(project: &Project, doc: Document, limits: Limits, start: Instant)
     w.blocks(&doc.blocks, at);
     let counted = w.now.counters.iter();
     w.main_counter = counted.max_by_key(|(c, n)| (matches!(c.as_str(), "theorem" | "thm"), **n)).map(|(c, _)| c.clone());
+    if w.own_list {
+        // A list can be in a part that isn't written.
+        w.keys.retain(|k, _| w.now.entries.contains(k));
+    }
     w.first = Rc::new(std::mem::take(&mut w.now));
     w.size = 0;
     let front = w.write_front();
     let mut body = w.blocks(&doc.blocks, at);
-    if has_bib && !blocks.iter().any(|b| matches!(b, Blk::Bibliography)) {
+    if has_bib && !w.now.bibliography {
         body.push_str("\n\n");
         body.push_str(&w.block(&Blk::Bibliography, at));
     }
@@ -482,7 +473,7 @@ impl Writer<'_> {
                 format!("#block(width: 100%, stroke: 0.5pt, inset: 8pt)[\n  #set align(start)\n{b}\n]")
             }
             Blk::Steps(v) => format!("#{}", self.steps(v)),
-            Blk::Bibliography if !doc.bib.is_empty() => {
+            Blk::Bibliography if !doc.bib.is_empty() && !std::mem::replace(&mut self.now.bibliography, true) => {
                 let style = if self.author_year { "apa" } else { "ieee" };
                 let full = if doc.cite_all { ", full: true" } else { "" };
                 format!("#bibliography(\"references.bib\", title: [References], style: \"{style}\"{full})")
@@ -509,7 +500,7 @@ impl Writer<'_> {
             }
             s.push_str(&format!("[{}]", self.inlines(&r.body, At::default()).trim()));
             if self.now.entries.insert(r.key.clone()) {
-                s.push_str(&format!(" <{}>", self.keys[&r.key]));
+                s.extend(self.keys.get(&r.key).map(|name| format!(" <{name}>")));
             }
             out.push(s);
         }

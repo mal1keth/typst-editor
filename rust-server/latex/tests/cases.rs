@@ -396,10 +396,20 @@ fn citations() {
     // A key may be in two lists; its label is written once.
     let c = run(&format!("See \\cite{{a}}.{list}{list}"), &[]);
     assert_eq!(text(&c).matches(" <a>").count(), 1);
+    // A list inside something else is found too, and the .bib isn't written next to it.
+    for (from, to) in [("\\begin{center}", "\\end{center}"), ("\\begin{framed}", "\\end{framed}"), ("\\footnote{", "}")] {
+        let c =
+            run(&format!("\\cite{{Doe:20}}{from}{}{to}\\bibliography{{r}}", list.replace("{a}", "{Doe:20}")), &[("r.bib", BIB)]);
+        assert_eq!((text(&c).matches(" <Doe:20>").count(), text(&c).contains("#bibliography")), (1, false), "{}", text(&c));
+    }
+    let c = run("\\cite{Doe:20}\\begin{framed}\\bibliography{r}\\end{framed}", &[("r.bib", BIB)]);
+    assert_eq!(text(&c).matches("#bibliography(").count(), 1);
+    let twice = "\\begin{biblist}\\bib{a}{article}{title={X}}\\bib{a}{article}{title={Y}}\\end{biblist}";
+    assert_eq!(file(&run(&format!("{twice}{twice}"), &[]), "references.bib").matches("{a,").count(), 1);
     // mciteplus, whose own definitions don't count.
-    let sty = "\\newenvironment{mcitethebibliography}[1]{\\begin{thebibliography}{#1}\\@mcite}{\\end{thebibliography}}";
-    let list = "\\begin{mcitethebibliography}{9}\n\\mciteSetBstSublistMode{n}\n\\bibitem{a}\nA. Author, 2001\\relax\n\\mciteBstWouldAddEndPuncttrue\n\\mciteSetBstMidEndSepPunct{\\mcitedefaultmidpunct}\n{\\mcitedefaultendpunct}{\\mcitedefaultseppunct}\\relax\n\\EndOfBibitem\n\\end{mcitethebibliography}";
-    let c = run("\\usepackage{mciteplus}See \\cite{a}.\\bibliography{r}", &[("main.bbl", list), ("mciteplus.sty", sty)]);
+    let sty = "\\newenvironment{mcitethebibliography}[1]{LIST}{END}";
+    let list = "\\begin{mcitethebibliography}{9}\n\\mciteSetBstSublistMode{n}\n\\mciteSetBstMaxWidthForm[0em]{subitem}{x}\n\\mciteSetBstSublistLabelBeginEnd{x}{y}{z}\n\\bibitem{a}\nA. Author, 2001\\relax\n\\mciteBstWouldAddEndPuncttrue\n\\mciteSetBstMidEndSepPunct{\\mcitedefaultmidpunct}\n{\\mcitedefaultendpunct}{\\mcitedefaultseppunct}\\relax\n\\EndOfBibitem\n\\end{mcitethebibliography}";
+    let c = run("\\usepackage{mciteplus}See \\cite{*a}.\\bibliography{r}", &[("main.bbl", list), ("mciteplus.sty", sty)]);
     assert_eq!(text(&c), "See @a.\n\n#heading(numbering: none)[References]\n\n#reference[A. Author, 2001] <a>");
     let biber = "\\entry{a}{article}{}\n\\name{author}{2}{}{%\n{{hash=1}{%\nfamily={Doe},\nfamilyi={D},\ngiven={Jane}}}%\n{{hash=2}{%\nfamily={WHO}}}%\n{{hash=3}{Roe}{R.}{Ann}{A.}{}{}{Jr.}{J.}}%\n}\n\\list{publisher}{1}{%\n{Press}%\n}\n\\field{title}{On {Tests}}\n\\field{year}{2001}\n\\verb{doi}\n\\verb 10.1/x_y\n\\endverb\n\\endentry";
     let c = run("See \\cite{a}.\\printbibliography", &[("main.bbl", biber)]);

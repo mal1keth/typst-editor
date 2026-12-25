@@ -719,6 +719,7 @@ impl Parser<'_> {
         }
         if !out.is_empty() {
             self.saw_bibliography = true;
+            self.listed.extend(out.iter().map(|r| (r.key.clone(), !r.author.is_empty())));
             f.block(Blk::References(out));
         }
     }

@@ -215,6 +215,7 @@ pub struct Document {
     /// The files of the pictures in the document.
     pub pictures: Vec<u16>,
     pub bib: Vec<crate::bib::Entry>,
+    pub listed: Vec<(String, bool)>,
     pub cite_all: bool,
     /// Set when a limit was hit.
     pub over: Option<&'static str>,

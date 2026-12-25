@@ -97,6 +97,8 @@ pub struct Parser<'a> {
     bib_files: Vec<String>,
     /// Entries written in the document itself.
     pub bib_own: Vec<crate::bib::Entry>,
+    /// The entries of lists of references: key, and whether the author is known.
+    listed: Vec<(String, bool)>,
     bib_style: String,
     cite_all: bool,
     class: Class,
@@ -320,6 +322,7 @@ pub fn parse(project: &Project, main: u16, limits: Limits, start: Instant) -> Re
         begun: false,
         bib_files: Vec::new(),
         bib_own: Vec::new(),
+        listed: Vec::new(),
         bib_style: String::new(),
         cite_all: false,
         class: Class::default(),
@@ -344,11 +347,9 @@ pub fn parse(project: &Project, main: u16, limits: Limits, start: Instant) -> Re
 impl Parser<'_> {
     fn finish(mut self, blocks: Vec<Blk>, main: u16) -> Document {
         let mut blocks = environment::loose_captions(blocks, &self.targets);
-        let cites = |b: &[Blk]| b.iter().any(|b| matches!(b, Blk::Bibliography | Blk::References(_)));
         // The references of a paper that came with only its .bbl.
         let has_bib = !self.bib_files.is_empty() && self.bib_files.iter().all(|f| self.x.project.find(f, &["bib"]).is_some());
-        let mut has_list = blocks.iter().any(|b| matches!(b, Blk::References(_)));
-        if !has_bib && !has_list && self.bib_own.is_empty() {
+        if !has_bib && self.listed.is_empty() && self.bib_own.is_empty() {
             let stem = self.x.project.path(main).rsplit_once('.').map(|(s, _)| s.to_owned()).unwrap_or_default();
             let bbl = self.x.project.find(&stem, &["bbl"]).or_else(|| {
                 let mut all = self.x.project.all_with_ext("bbl");
@@ -362,19 +363,18 @@ impl Parser<'_> {
                 } else {
                     self.x.r.push_file(id, text);
                     let list = self.flow(End::File);
-                    if cites(&list) {
+                    if !self.listed.is_empty() {
                         match blocks.iter().position(|b| matches!(b, Blk::Bibliography)) {
                             Some(i) => {
                                 blocks.splice(i..=i, list);
                             }
                             None => blocks.extend(list),
                         }
-                        has_list = true;
                     }
                 }
             }
         }
-        let style = has_list || self.bib_style.contains("nat") && !self.bib_style.contains("unsrt");
+        let style = !self.listed.is_empty() || self.bib_style.contains("nat") && !self.bib_style.contains("unsrt");
         self.class.author_year |= style && self.x.packages.contains("natbib") && !self.x.packages.contains("numbers");
         let mut within = HashSet::new();
         for (k, c) in [("equation", "equation"), ("figure", "figure"), ("table", "table")] {
@@ -438,7 +438,7 @@ impl Parser<'_> {
         }
         let files = std::mem::take(&mut self.bib_files);
         let cited = std::mem::take(&mut self.cited);
-        let bib = if has_list { Vec::new() } else { self.bibliography(&files, &cited, self.cite_all) };
+        let bib = if !self.listed.is_empty() { Vec::new() } else { self.bibliography(&files, &cited, self.cite_all) };
         let mut pictures: Vec<u16> = self.images.into_keys().collect();
         pictures.sort_unstable();
         Document {
@@ -453,6 +453,7 @@ impl Parser<'_> {
             over: self.x.over,
             report: self.x.report,
             bib,
+            listed: self.listed,
             cite_all: self.cite_all,
             class: self.class,
             within,

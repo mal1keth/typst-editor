@@ -99,8 +99,11 @@ impl Parser<'_> {
             (a, _) => (Vec::new(), a.unwrap_or_default()),
         };
         let keys = self.x.name_arg();
-        let keys: Vec<String> =
-            keys.split(',').map(|k| k.split_whitespace().collect::<Vec<_>>().join(" ")).filter(|k| !k.is_empty()).collect();
+        // mciteplus marks the later works of a group with a star.
+        let key = |k: &str| k.split_whitespace().collect::<Vec<_>>().join(" ");
+        let keys =
+            keys.split(',').map(key).map(|k| k.strip_prefix('*').filter(|k| !k.is_empty()).map_or(k.clone(), String::from));
+        let keys: Vec<String> = keys.filter(|k| !k.is_empty()).collect();
         let notes = Box::new([self.inlines_from(&before), self.inlines_from(&after)]);
         self.cited.extend(keys.iter().cloned());
         self.cite_all |= form == "hidden" && keys.iter().any(|k| k == "*");
