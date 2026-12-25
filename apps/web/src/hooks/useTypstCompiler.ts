@@ -129,7 +129,7 @@ function getWorker(): Worker {
 }
 
 const INIT_TIMEOUT_MS = 300_000;
-const SLOW_SCRIPT_MS = 600;
+const SLOW_SCRIPT_MS = 250;
 
 function sendToWorker(msg: Record<string, unknown> & { type: string }, timeoutMs = 60000): Promise<WorkerReply> {
   return new Promise((resolve, reject) => {
@@ -140,7 +140,7 @@ function sendToWorker(msg: Record<string, unknown> & { type: string }, timeoutMs
         if (workerPending.delete(id)) reject(reason);
       }, ms);
     };
-    // A compile has two phases: the compiler download/instantiate gets INIT_TIMEOUT_MS;
+    // A compile has two phases: downloading the compiler and the project's files gets INIT_TIMEOUT_MS;
     // the compile timeout only starts once the worker reports "started".
     if (msg.type === "compile") giveUpAfter(INIT_TIMEOUT_MS, new LoadError("Compiler load timed out", true));
     else giveUpAfter(timeoutMs, new Error("Worker request timed out"));
@@ -563,7 +563,7 @@ export function useTypstCompiler(
   return {
     otherReferences,
     error,
-    compiling,
+    compiling: compiling || !projectReady,
     retrying: loadFailures > 0,
     diagnostics,
     clearDiagnostics,

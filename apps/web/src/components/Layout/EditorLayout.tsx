@@ -512,7 +512,7 @@ export function EditorLayout({
       dismissUnmerged();
     }
     // Templates are read once over HTTP; they never open a websocket.
-    if (!activeFilePath || !textLoaded || !currentProject || templateSlug) return;
+    if (!activeFilePath || !currentProject || templateSlug) return;
 
     // Flush any pending save from the previous file
     flushSave();
@@ -527,6 +527,7 @@ export function EditorLayout({
     setRestoredOverPath(null);
     setSyncLost(false);
     dismissUnmerged();
+    if (!textLoaded) return;
 
     const collab = setupCollaboration(
       projectId,
@@ -737,12 +738,12 @@ export function EditorLayout({
         savedContentRef.current.set(path, text);
         setModifiedFiles((prev) => withModified(prev, path, false));
         instant.forget(path);
-        if (path === activeFilePath) remountEditorWith(text);
+        if (path === useProjectStore.getState().activeFilePath) remountEditorWith(text);
       } catch {
         // Ignore errors
       }
     },
-    [currentProject, activeFilePath, remountEditorWith, instant]
+    [currentProject, remountEditorWith, instant]
   );
 
   // The PDF clears what clicks in the preview need; the compile after it brings that back and shows what is in the PDF.

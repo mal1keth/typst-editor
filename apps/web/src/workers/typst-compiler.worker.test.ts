@@ -137,10 +137,11 @@ it.each([
   ["the compiler", "compiler", () => (start = unreachable)],
   ["a font, for lack of a connection,", "compiler", () => (start = (addNoto) => addNoto(null, null))],
   ["the project's files", "files", () => (server = unreachable)],
+  ["the project's files, after they had been,", "files", async () => (await openProject(), (server = unreachable))],
   ["no Noto Sans, which the server doesn't have,", undefined, () => ((start = (addNoto) => addNoto(null, null)), (fonts = async () => new Response("", { status: 404 })))],
 ])("says when %s could not be loaded, rather than calling it an error in the document", async (_, notLoaded, fail) => {
   server = online;
-  fail();
+  await fail();
   const replies = vi.fn();
   Object.assign(new Worker(""), { onmessage: replies }).postMessage({ type: "compile", projectId: "p", needsMount: true, mainFilePath: "main.typ" });
   await vi.advanceTimersByTimeAsync(5000);

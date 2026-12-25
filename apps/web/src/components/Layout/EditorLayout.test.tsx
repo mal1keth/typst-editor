@@ -257,6 +257,18 @@ describe("EditorLayout: a file that can't be loaded", () => {
     expect(vi.mocked(api.files.put).mock.calls).toEqual([["p", "b.typ", "b+", "hash of b"]]);
   });
 
+  it("never gets the text of a file that was reset just before it was opened", async () => {
+    await open();
+    let reset!: (file: object) => void;
+    vi.mocked(api.files.get).mockReturnValueOnce(new Promise((resolve) => (reset = resolve)) as never);
+    await act(async () => void child.tree.onResetFile("main.typ"));
+    offline();
+    await act(async () => child.tree.onSelectFile("b.typ"));
+    await act(async () => reset({ content: "main" }));
+    expect(host.querySelector("textarea")).toBeNull();
+    expect(host.textContent).toContain("b.typ could not be loaded");
+  });
+
   it("is tried at once when online again, and no more once the editor is closed", async () => {
     offline();
     await open();

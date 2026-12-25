@@ -2624,9 +2624,11 @@ Decision:
    out when the server doesn't have them, but not when the connection failed.
 3. A file is the active one as soon as it is opened, and `activeFileContent` is null until its text is there. Until then there is no
    editor, collaboration or save for it. Before, a text that didn't load became "": the server refused to save over the file with it
-   (D-320), but the editor showed it, what was typed into it was not saved, and it went into PDFs.
-4. When the page's own script took over 0.6 s to download, the compiler, fonts and renderer wait for the open file's text. Otherwise they
+   (D-320), but the editor showed it, what was typed into it was not saved, and it went into PDFs. A file the server says is gone (404) is
+   closed and the file list read again.
+4. When the page's own script took over 0.25 s to download, the compiler, fonts and renderer wait for the open file's text. Otherwise they
    start with the project's request, as before.
-Limits: a try starts the files that didn't arrive whole from the beginning; those that did come from the browser's cache. A project that
-can't be loaded at all still shows its page with Retry.
+Limits: a try starts the files that didn't arrive whole from the beginning; those that did come from the browser's cache. A request
+that hangs is tried again only when the browser gives up on it. The preview also keeps trying when the cause is not the connection; the
+reason is in the browser's console. A project that can't be loaded at all still shows its page with Retry.
 Why: on a phone with a weak signal, one cut left the preview empty and an error for good.

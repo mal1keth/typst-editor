@@ -326,31 +326,29 @@ async function doMount(
     onOffline();
     return false;
   }
-  if (!data && loadedUrl !== url) throw new LoadError("files", "Could not load the project's files.");
+  if (!data) throw new LoadError("files", "Could not load the project's files.");
   mounted = false;
 
   jump.mount(rawCompiler(c));
   const vfsAdd = perf?.begin("tp:worker:vfs-add");
-  if (data) {
-    // One entry per path, the last one (guards against server dupes)
-    for (const file of new Map(data.files.map((f) => [f.path, f])).values()) {
-      const vfsPath = "/" + file.path;
-      if (file.binary) {
-        c.mapShadow(vfsPath, await base64ToBytes(file.content));
-      } else {
-        c.addSource(vfsPath, file.content);
-        jump.setSource(file.path, file.content);
-      }
+  // One entry per path, the last one (guards against server dupes)
+  for (const file of new Map(data.files.map((f) => [f.path, f])).values()) {
+    const vfsPath = "/" + file.path;
+    if (file.binary) {
+      c.mapShadow(vfsPath, await base64ToBytes(file.content));
+    } else {
+      c.addSource(vfsPath, file.content);
+      jump.setSource(file.path, file.content);
     }
-    loadedUrl = url;
-    const { tooLarge = [], maxBinaryBytes = 0 } = data;
-    // A smaller file may have been there before.
-    for (const path of tooLarge) c.unmapShadow("/" + path);
-    const limit = `${maxBinaryBytes / 2 ** 20} MB`;
-    leftOut = tooLarge.length ? `failed to load file: it doesn't exist, or is one of those over ${limit}, which are left out: ${tooLarge.join(", ")}` : "";
   }
+  loadedUrl = url;
+  const { tooLarge = [], maxBinaryBytes = 0 } = data;
+  // A smaller file may have been there before.
+  for (const path of tooLarge) c.unmapShadow("/" + path);
+  const limit = `${maxBinaryBytes / 2 ** 20} MB`;
+  leftOut = tooLarge.length ? `failed to load file: it doesn't exist, or is one of those over ${limit}, which are left out: ${tooLarge.join(", ")}` : "";
   vfsAdd?.end();
-  mount?.end(mountStats(data?.files ?? []));
+  mount?.end(mountStats(data.files));
 
   mounted = true;
   return true; // signals "just mounted"
@@ -366,14 +364,13 @@ async function handleMessage(e: MessageEvent) {
       const c = await ensureCompiler(perf).catch((e) => {
         throw new LoadError("compiler", e);
       });
-      self.postMessage({ id: msg.id, type: "started" });
-
       // Mount files if requested (first compile, or files changed)
       let offline = false;
       const justMounted = await doMount(
         c, msg.projectId, msg.shareToken, msg.templateSlug, perf, msg.pdf, msg.needsMount,
         msg.allowOffline ? () => { offline = true; } : undefined,
       );
+      self.postMessage({ id: msg.id, type: "started" });
 
       // Reset after mount to clear accumulated addSource tracking state.
       // This prevents false "duplicate label" errors from typst.ts 0.7.0-rc2.

@@ -186,11 +186,17 @@ export const useProjectStore = create<ProjectState>((set, get) => ({
     if (binary) return;
 
     // Never an empty text in place of one that didn't load: it could be saved over the file.
-    const loaded = await get().fetchFileText(path).then(
-      (content) => ({ activeFileContent: content }),
-      () => ({ openFailures: get().openFailures + 1 }),
-    );
-    if (get().openSeq === seq) set(loaded);
+    try {
+      const content = await get().fetchFileText(path);
+      if (get().openSeq === seq) set({ activeFileContent: content });
+    } catch (err) {
+      if (get().openSeq !== seq) return;
+      if (err instanceof ApiError && err.status === 404) {
+        // Deleted, perhaps by somebody else: trying again won't bring it back.
+        set({ activeFilePath: null });
+        await get().refreshFiles().catch(() => {});
+      } else set({ openFailures: get().openFailures + 1 });
+    }
   },
 
   saveFile: async (path, content, baseHash) => {
@@ -267,7 +273,7 @@ export const useProjectStore = create<ProjectState>((set, get) => ({
   },
 
   deleteFile: async (path) => {
-    const { currentProject, readOnly, activeFilePath } = get();
+    const { currentProject, readOnly } = get();
     if (!currentProject || readOnly) return;
 
     await api.files.delete(currentProject.id, path);
@@ -277,7 +283,7 @@ export const useProjectStore = create<ProjectState>((set, get) => ({
     const files = currentProject.files.filter((f) => f.path !== path && !f.path.startsWith(path + "/"));
     set({
       currentProject: { ...currentProject, files },
-      ...(activeFilePath === path ? { activeFilePath: null, activeFileContent: null, openSeq: get().openSeq + 1 } : {}),
+      ...(get().activeFilePath === path ? { activeFilePath: null, activeFileContent: null, openSeq: get().openSeq + 1 } : {}),
     });
   },
 
