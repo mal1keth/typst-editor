@@ -68,6 +68,12 @@ describe("LaTeX import", () => {
     expect(existsSync(join(projectDir(server, p.id), "unused.log"))).toBe(false);
   });
 
+  it("names a project without a title after its folder", async () => {
+    const data = "\\documentclass{article}\\begin{document}x\\end{document}";
+    const res = await importLatex(makeZip([{ name: "thesis/a.tex", data }]));
+    expect(res.json<Imported>().name).toBe("thesis");
+  });
+
   it("takes one .tex file, and ?name wins over the title", async () => {
     const res = await importLatex(doc("Hello."), "?name=Mine");
     expect(res.status).toBe(201);
@@ -98,5 +104,9 @@ describe("LaTeX import", () => {
     ]);
     const res = await importLatex(big, "", {}, guest);
     expect([res.status, res.json<{ code: string }>().code]).toEqual([413, "guest_file_limit"]);
+    // A small file whose macros write a large one.
+    const grows = `\\newcommand\\a{${"\u4e2d".repeat(1000)}}\\begin{abstract}${"\\a ".repeat(2500)}\\end{abstract}`;
+    const grown = await importLatex(doc(grows), "", {}, guest);
+    expect([grown.status, grown.json<{ code: string }>().code]).toEqual([413, "guest_file_limit"]);
   });
 });
