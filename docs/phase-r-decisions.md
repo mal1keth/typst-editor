@@ -2551,7 +2551,8 @@ Decision (amends D-204, D-443.1, D-444.3, D-445, D-446.6; the grouping of D-014 
    its diff: a group shows only its own person's changes, and people typing at once cost a diff per turn, not a text. An
    entry whose diff would be over 256 KiB keeps its texts.
 3. A group closes five minutes after its first save (before: after its last), and a save that leaves the file less than
-   half as long starts a new one, since only the texts at a group's ends can come back.
+   half as long starts a new one, since only the texts at a group's ends can come back. So
+   do an upload over a file, and a PUT that replaces typing no save had written yet.
 4. A diff is stored as before (at most 256 KiB, D-445) for a text with U+FFFD, and for new texts that take more than a
    quarter of the project's budget. What was too large to keep, now or before, the panel says is missing.
 5. Migration 5 only adds: the table, two columns of `edit_history_files`, `edit_history.last_edit_at` and indexes. Old

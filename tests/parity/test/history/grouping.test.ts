@@ -3,7 +3,7 @@ import { authCookie } from "../../src/auth.js";
 import { addCollaborator, createProject, createUser, openDb, type Db } from "../../src/db.js";
 import { request } from "../../src/http.js";
 import { startServer, type TestServer } from "../../src/server.js";
-import { waitForHistory, patch } from "../../src/history.js";
+import { historyRows, waitForHistory, patch } from "../../src/history.js";
 
 let server: TestServer;
 let db: Db;
@@ -173,7 +173,7 @@ describe("history grouping", () => {
       cookie: await authCookie(U),
     });
     expect(deleted.status).toBe(200);
-    await waitForHistory(db, P, 4);
+    await waitForHistory(db, P, 3);
     const h = await history(P);
     expect(h).toHaveLength(3);
     expect(h[0]!.source).toBe("file_delete");
@@ -183,6 +183,19 @@ describe("history grouping", () => {
     expect(h[2]!.source).toBe("file_create");
     expect(h[2]!.changedFiles).toEqual([{ path: "c.typ", diffType: "create" }]);
     expect(new Set(h.map((g) => g.groupId)).size).toBe(3);
+  });
+
+  it("an upload over a file is a group of its own, so the text it replaces stays", async () => {
+    const P = newProject();
+    await put(P, "a.typ", "one\n");
+    const res = await request(server, "PUT", `/api/projects/${P}/upload/a.typ?overwrite=1`, {
+      cookie: await authCookie(U),
+      headers: { "Content-Type": "application/octet-stream" },
+      body: "uploaded\n",
+    });
+    expect(res.status).toBe(200);
+    expect(historyRows(db, P).map((r) => [r.before, r.after])).toEqual([[null, "one\n"], ["one\n", "uploaded\n"]]);
+    expect(await history(P)).toHaveLength(2);
   });
 
   it("the list pages with limit and offset", async () => {

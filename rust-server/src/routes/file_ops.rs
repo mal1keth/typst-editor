@@ -163,7 +163,8 @@ async fn upload(
         let (source, diff_type) =
             if existed { (EditSource::Edit, DiffType::Modify) } else { (EditSource::FileCreate, DiffType::Create) };
         let change = FileChange { path: file_path.clone(), diff_type, old_content: old, new_content: new_text };
-        record(&state, &id, &s.user_id, source, change).await;
+        // A group of its own, so that the text it replaces stays in the history (D-504.3).
+        record(&state, &id, &s.user_id, source, Some(nanoid::nanoid!()), change).await;
     }
     upsert_file_row(&state, &id, &file_path, size as i64).await?;
     let status = if existed { StatusCode::OK } else { StatusCode::CREATED };

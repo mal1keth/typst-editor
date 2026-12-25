@@ -146,8 +146,8 @@ pub(crate) async fn load_project(state: &AppState, id: &str) -> Result<ProjectRo
     row.ok_or_else(AppError::project_not_found)
 }
 
-/// Record a history entry; a failure is logged and ignored (Node: best effort).
-pub(crate) async fn record(state: &AppState, project_id: &str, user_id: &str, source: EditSource, change: FileChange) {
+/// Record a history entry (into `group`, else as `record_edit` groups it); a failure is logged and ignored (Node: best effort).
+pub(crate) async fn record(state: &AppState, project_id: &str, user_id: &str, source: EditSource, group: Option<String>, change: FileChange) {
     let edit = RecordEdit {
         project_id: project_id.to_owned(),
         user_id: Some(user_id.to_owned()),
@@ -156,7 +156,7 @@ pub(crate) async fn record(state: &AppState, project_id: &str, user_id: &str, so
         summary: None,
         new_group: false,
     };
-    if let Err(e) = record_edit(&state.db, edit, None).await {
+    if let Err(e) = record_edit(&state.db, edit, group).await {
         tracing::warn!("Could not record edit history for {project_id}: {e}");
     }
 }
@@ -445,6 +445,7 @@ async fn put_file(
     check_path_length(&file_path)?;
     // D-301: one guard for the flush, the write and the reload (shared with the flush, D-095).
     let guard = state.lock_project(&id).await?;
+    let before_flush = state.storage.with_path(&id, &file_path, Storage::read_text).await?;
     // Unsaved edits reach the disk and history first, so the disk copy below is current.
     state.collab.flush_locked(&guard, &id, Some(&file_path)).await;
     let content = field(&body, "content")?;
@@ -476,6 +477,8 @@ async fn put_file(
     write_text(&state, &guard, &id, &file_path, &content).await?;
 
     if old.as_deref() != Some(content.as_str()) {
+        // Typing that this save replaces stays in the history as the end of its own group (D-504.3).
+        let group = (old != before_flush).then(|| nanoid::nanoid!());
         let diff_type = if old.is_some() { DiffType::Modify } else { DiffType::Create };
         let change = FileChange {
             path: file_path.clone(),
@@ -483,7 +486,7 @@ async fn put_file(
             old_content: old,
             new_content: Some(content.clone()),
         };
-        record(&state, &id, &s.user_id, EditSource::Edit, change).await;
+        record(&state, &id, &s.user_id, EditSource::Edit, group, change).await;
     }
 
     state
@@ -544,7 +547,7 @@ async fn create_file(
             old_content: None,
             new_content: Some(content),
         };
-        record(&state, &id, &s.user_id, EditSource::FileCreate, change).await;
+        record(&state, &id, &s.user_id, EditSource::FileCreate, None, change).await;
     }
 
     state
@@ -589,7 +592,7 @@ async fn delete_file(
             old_content: old,
             new_content: None,
         };
-        record(&state, &id, &s.user_id, EditSource::FileDelete, change).await;
+        record(&state, &id, &s.user_id, EditSource::FileDelete, None, change).await;
     }
     if is_dir {
         let below = format!("{}/", file_path.trim_end_matches('/'));
