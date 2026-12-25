@@ -1,0 +1,99 @@
+# LaTeX's symbols and what Typst calls them: `name=typst`, or one word when both have the same name.
+# tests/symbols.typ is made from this file and compiled with the pinned Typst in CI, so a name that is
+# missing or deprecated is caught there.
+
+: Ord
+AA=Å AE=Æ Bbbk=k Box=square.stroked Delta Diamond=diamond.stroked Gamma Im L=Ł Lambda O=Ø OE=Œ Omega P=pilcrow Phi Pi
+Psi QED=qed Re S=section Sigma Theta Upsilon Xi aa=å adots=dots.up ae=æ aleph alpha angle backprime=prime.rev
+backslash beta beth bigcirc=circle.stroked bigstar=star.filled bigtriangledown=triangle.stroked.b
+bigtriangleup=triangle.stroked.t blacklozenge=lozenge.filled blacksquare=square.filled blacktriangle=triangle.filled.t
+blacktriangledown=triangle.filled.b bot cdots=dots.h.c celsius=upright("°C") cent checkmark chi
+circledR=trademark.registered clubsuit=suit.club.filled colon complement copyright dag=dagger daleth
+ddag=dagger.double ddots=dots.down degree delta diamondsuit=suit.diamond.stroked digamma dots=dots.h dotsb=dots.h.c
+dotsc=dots.h dotsi=dots.h.c dotsm=dots.h.c dotso=dots.h dprime=prime.double earth=🜨 ell emptyset epsilon=epsilon.alt
+eta eth=ð euro exists flat forall gamma gimel hbar=planck heartsuit=suit.heart.stroked hslash=planck i=dotless.i
+iddots=dots.up imath=dotless.i infty=infinity iota j=dotless.j jmath=dotless.j kappa l=ł lambda ldots=dots.h lnot=not
+lozenge=lozenge.stroked maltese mathellipsis=dots.h measuredangle=angle.arc mho=Omega.inv mu nabla natural neg=not
+nexists=exists.not nu o=ø odotsun=☉ oe=œ omega omicron partial phi=phi.alt pi pounds=pound prime psi qed qedsymbol=qed
+rho sharp sigma spadesuit=suit.spade.filled sphericalangle=angle.spheric square=square.stroked ss=ß sun=☉ surd=\√ tau
+textbackslash=backslash textdegree=degree textyen=yen theta top triangle=triangle.stroked.t
+triangledown=triangle.stroked.b upsilon varDelta=italic(Delta) varGamma=italic(Gamma) varLambda=italic(Lambda)
+varOmega=italic(Omega) varPhi=italic(Phi) varPi=italic(Pi) varPsi=italic(Psi) varSigma=italic(Sigma)
+varTheta=italic(Theta) varUpsilon=italic(Upsilon) varXi=italic(Xi) varepsilon=epsilon varkappa=kappa.alt
+varnothing=nothing varphi=phi varpi=pi.alt varrho=rho.alt varsigma=sigma.alt vartheta=theta.alt vdots=dots.v wp=℘ xi
+yen zeta
+
+: Rel
+Bumpeq=≎ Cap=inter.double Coloneqq=::= Cup=union.double Doteq=≑ Downarrow=arrow.b.double Join=join
+Leftarrow=arrow.l.double Leftrightarrow=<=> Lleftarrow=arrow.l.triple Longleftarrow=<== Longleftrightarrow=<==>
+Longmapsto=arrow.r.double.long.bar Longrightarrow===> Mapsto=arrow.r.double.bar Perp=tack.t.double Rightarrow==>
+Rrightarrow=arrow.r.triple Subset=subset.double Supset=supset.double Uparrow=arrow.t.double
+Updownarrow=arrow.t.b.double Vdash=forces Vvdash=⊪ amalg=product.co approx approxeq=approx.eq ast=ast.op asymp
+asympeq=asymp backsim=tilde.rev backsimeq=tilde.eq.rev barwedge=and.dot because between=≬ bigcupdot=union.dot bmod=mod
+bowtie=join boxdot=dot.square boxminus=minus.square boxplus=plus.square boxtimes=times.square bullet=bullet.op
+bumpeq=≏ cap=inter cdot=dot.op centerdot=dot.op circ=compose circeq=eq.o circlearrowleft=arrow.ccw
+circlearrowright=arrow.cw circledast=ast.o circledcirc=compose.o circleddash=dash.o coloneq=:= coloneqq=:=
+cong=tilde.equiv cup=union cupdot=union.dot curlyvee=or.curly curlywedge=and.curly curvearrowleft=arrow.ccw.half
+curvearrowright=arrow.cw.half dagger dashleftarrow=arrow.l.dashed dashrightarrow=arrow.r.dashed dashv=tack.l
+dblcolon=colon.double ddagger=dagger.double defeq=:= diamond=diamond.stroked.small div divideontimes=times.div
+doteq=eq.dots doteqdot=≑ dotplus=plus.dot downarrow=arrow.b downdownarrows=arrows.bb downharpoonleft=harpoon.bl
+downharpoonright=harpoon.br eqcirc=eq.o eqcolon==: eqdef=eq.def eqqcolon==: eqsim=minus.tilde eqslantgtr=eq.gt
+eqslantless=eq.lt equiv fallingdotseq=≒ fatbslash=⑊ fatsemi=⨟ fatslash=⫽ frown ge=>= geq=>= geqq=gt.equiv
+geqslant=gt.eq.slant gets=<- gg=>> ggg=>>> gnapprox=gt.napprox gneq=gt.neq gneqq=gt.nequiv gnsim=gt.ntilde
+gtrapprox=gt.approx gtrdot=gt.dot gtreqless=gt.eq.lt gtrless=gt.lt gtrsim=gt.tilde hookleftarrow=arrow.l.hook
+hookrightarrow=arrow.r.hook iff=<==> impliedby=<== implies===> in indep=tack.t.double independent=tack.t.double
+intercal=⊺ land=and le=<= leadsto=arrow.r.squiggly leftarrow=<- leftarrowtail=arrow.l.tail leftharpoondown=harpoon.lb
+leftharpoonup=harpoon.lt leftleftarrows=arrows.ll leftrightarrow=<-> leftrightarrows=arrows.lr
+leftrightharpoons=harpoons.ltrb leftrightsquigarrow=arrow.l.r.wave leftthreetimes=times.three.l leq=<= leqq=lt.equiv
+leqslant=lt.eq.slant lessapprox=lt.approx lessdot=lt.dot lesseqgtr=lt.eq.gt lessgtr=lt.gt lesssim=lt.tilde lhd=lt.tri
+ll=<< llcorner=⌞ lll=<<< lnapprox=lt.napprox lneq=lt.neq lneqq=lt.nequiv lnsim=lt.ntilde longleftarrow=<--
+longleftrightarrow=<--> longmapsto=arrow.r.long.bar longrightarrow=--> looparrowleft=arrow.l.loop
+looparrowright=arrow.r.loop lor=or ltimes=times.l mapsfrom=arrow.l.bar mapsto=|-> mid=divides models mp=minus.plus
+multimap nLeftarrow=arrow.l.double.not nLeftrightarrow=arrow.l.r.double.not nRightarrow=arrow.r.double.not
+nVdash=forces.not ncong=tilde.nequiv ne=!= nearrow=arrow.tr neq=!= ngeq=gt.eq.not ngeqslant=gt.eq.not ngtr=gt.not
+ni=in.rev nleftarrow=arrow.l.not nleftrightarrow=arrow.l.r.not nleq=lt.eq.not nleqslant=lt.eq.not nless=lt.not
+nmid=divides.not notin=in.not nparallel=parallel.not nprec=prec.not npreceq=prec.curly.eq.not nrightarrow=arrow.r.not
+nshortmid=divides.not nsim=tilde.not nsubseteq=subset.eq.not nsucc=succ.not nsucceq=succ.curly.eq.not
+nsupseteq=supset.eq.not ntriangleleft=lt.tri.not ntrianglelefteq=lt.tri.eq.not ntriangleright=gt.tri.not
+ntrianglerighteq=gt.tri.eq.not nvDash=tack.r.double.not nvdash=tack.r.not nwarrow=arrow.tl odot=dot.o ominus=minus.o
+oplus=plus.o oslash=slash.o otimes=times.o owns=in.rev parallel perp pitchfork=⋔ pm=plus.minus prec
+precapprox=prec.approx preccurlyeq=prec.curly.eq preceq=prec.eq precneqq=prec.nequiv precnsim=prec.ntilde
+precsim=prec.tilde propto=prop restriction=harpoon.tr rhd=gt.tri rightarrow=-> rightarrowfill=->
+rightarrowtail=arrow.r.tail rightharpoondown=harpoon.rb rightharpoonup=harpoon.rt rightleftarrows=arrows.rl
+rightleftharpoons=harpoons.rtlb rightrightarrows=arrows.rr rightsquigarrow=arrow.r.squiggly
+rightthreetimes=times.three.r risingdotseq=≓ rrbracket_=⟧ rtimes=times.r searrow=arrow.br setminus=without
+shortmid=divides shortparallel=parallel sim=tilde.op simeq=tilde.eq smallsetminus=without smile sqcap=inter.sq
+sqcup=union.sq sqcupplus=⩁ sqsubset=subset.sq sqsubseteq=subset.eq.sq sqsupset=supset.sq sqsupseteq=supset.eq.sq
+star=star.op subset subseteq=subset.eq subseteqq=⫅ subsetneq=subset.neq subsetneqq=⫋ succ succapprox=succ.approx
+succcurlyeq=succ.curly.eq succeq=succ.eq succneqq=succ.nequiv succnsim=succ.ntilde succsim=succ.tilde supset
+supseteq=supset.eq supseteqq=⫆ supsetneq=supset.neq supsetneqq=⫌ swarrow=arrow.bl therefore thickapprox=approx
+thicksim=tilde.op times to=-> triangleleft=lt.tri trianglelefteq=lt.tri.eq trianglelefteqslant=lt.tri.eq
+triangleq=eq.delta triangleright=gt.tri trianglerighteq=gt.tri.eq twoheadleftarrow=arrow.l.twohead
+twoheadrightarrow=arrow.r.twohead unlhd=lt.tri.eq unrhd=gt.tri.eq uparrow=arrow.t updownarrow=arrow.t.b
+upharpoonleft=harpoon.tl upharpoonright=harpoon.tr uplus=union.plus upmodels=tack.t.double upuparrows=arrows.tt
+vDash=tack.r.double varpropto=prop varsubsetneq=subset.neq varsupsetneq=supset.neq vartriangle=triangle.stroked.t
+vartriangleleft=lt.tri vartriangleright=gt.tri vcentcolon=colon vdash=tack.r vee=or veebar=or.dot wedge=and wr=wreath
+xhookrightarrow=arrow.r.hook
+
+: Large
+Pr arccos arcsin arctan arg bigcap=inter.big bigcup=union.big bigodot=dot.o.big bigoplus=plus.o.big
+bigotimes=times.o.big bigsqcap=inter.sq.big bigsqcup=union.sq.big biguplus=union.plus.big bigvee=or.big
+bigwedge=and.big coprod=product.co cos cosh cot coth csc ctg dashint=integral.dash deg det dim exp fint=integral.dash
+gcd hom iiiint=integral.quad iiint=integral.triple iint=integral.double inf int=integral ker lg lim liminf limsup ln
+log max min oiiint=integral.vol oiint=integral.surf oint=integral.cont ointctrclockwise=integral.cont.ccw prod=product
+sec sin sinh smallint=integral sum sup tan tanh tg varointclockwise=integral.cont.cw
+
+: Open
+lAngle=⟪ lParen=⦅ langle=⟨ lbrace={ lbrack=[ lceil=⌈ lfloor=⌊ lgroup=( llangle=⟪ llbracket=⟦ llceil=⌈ llfloor=⌊
+ulcorner=⌜ {
+
+: Close
+rAngle=⟫ rParen=⦆ rangle=⟩ rbrace=} rbrack=] rceil=⌉ rfloor=⌋ rgroup=) rrangle=⟫ rrbracket=⟧ rrceil=⌉ rrfloor=⌋
+urcorner=⌝ }
+
+: Bar
+VERT=‖ Vert=‖ arrowvert=| lVert=‖ lvert=| rVert=‖ rvert=| vert=| |=‖
+
+: Space
+,=thin :=med ;=thick >=med enskip=#h(0.5em) enspace=#h(0.5em) medspace=med nobreakspace=space qquad=wide quad space
+thickspace=thick thinspace=thin
