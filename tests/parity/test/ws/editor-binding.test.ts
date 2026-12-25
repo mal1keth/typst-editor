@@ -294,6 +294,45 @@ describe("the editor bound to the shared text", () => {
     expect(disk(projectId)).toBe(list[0].text());
   }, 60_000);
 
+  it("each sees the other's cursor under its real name, following the text, until its owner goes", async () => {
+    const r = await startWith(SLOW);
+    const projectId = createProject(r.server, r.db, r.ownerId, { [FILE]: INITIAL });
+    const link = createShareLink(r.db, projectId, r.ownerId, { permission: "write" });
+    const owner = openEditor(projectId);
+    const guest = openEditor(projectId, { shareToken: link });
+    const sees = (e: Editor, name: string, anchor: number, head = anchor) =>
+      until(
+        () => JSON.stringify(stack.drawnCursors(e.view)) === JSON.stringify([{ name, anchor, head }]),
+        `${name} at ${anchor}-${head}, not ${JSON.stringify(stack.drawnCursors(e.view))}`,
+      );
+    await sees(owner, "Guest", 0);
+    await sees(guest, "Owner", 0);
+
+    owner.select(6, 11);
+    await sees(guest, "Owner", 6, 11);
+    guest.type(0, "Oh! ");
+    await sees(guest, "Owner", 10, 15);
+    await sees(owner, "Guest", 4);
+
+    // A client cannot say who it is.
+    const forged = { type: "awareness", selection: { anchor: null, head: null }, name: "Owner", userId: r.ownerId, from: 1 };
+    guest.collab.ws!.send(JSON.stringify(forged));
+    await sees(owner, "Guest", 15);
+
+    // The late one sees both, though neither moves again; a dropped connection comes back as one cursor.
+    const late = openEditor(projectId);
+    await until(() => stack.drawnCursors(late.view).length === 2, "the late joiner sees both");
+    late.release();
+    await sees(owner, "Guest", 15);
+    owner.collab.ws!.terminate();
+    await until(() => stack.drawnCursors(guest.view).length === 0, "the dropped one's cursor goes");
+    await until(() => stack.drawnCursors(guest.view).length === 1, "and comes back", RECONNECT_WAIT_MS);
+
+    guest.release();
+    await until(() => owner.synced() && stack.drawnCursors(owner.view).length === 0, "gone with its owner");
+    expect(owner.text()).toBe("Oh! " + INITIAL);
+  }, 30_000);
+
   it("a file with CRLF line endings reads and saves with \\n", async () => {
     const crlf = "l1\r\nl2\r\nl3\r\n";
     const lf = "l1\nl2\nl3\n";
