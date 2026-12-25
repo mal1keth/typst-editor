@@ -895,7 +895,7 @@ export const PreviewPanel = memo(function PreviewPanel({
   };
 
   return (
-    <section ref={sectionRef} aria-label="Preview" className="relative h-full w-full" onKeyDown={handleKeyDown} onPointerMove={showOverlays}>
+    <section ref={sectionRef} aria-label="Preview" className="relative h-full w-full" onKeyDown={handleKeyDown} onPointerMove={showOverlays} onPointerDown={showOverlays}>
       {/* Fixed overlays — positioned relative to the panel, not the scroll content */}
       {error && (
         <div className="absolute right-3 top-3 z-10 rounded-control border border-danger/50 bg-raised px-2 text-[13px] leading-6 font-medium text-danger" title={error}>
