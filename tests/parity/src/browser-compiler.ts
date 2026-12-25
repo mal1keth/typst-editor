@@ -16,7 +16,7 @@ export function squarePdf(): Buffer {
   const objects = [
     "<</Type/Catalog/Pages 2 0 R>>",
     "<</Type/Pages/Kids[3 0 R]/Count 1>>",
-    "<</Type/Page/Parent 2 0 R/MediaBox[0 0 100 100]/Contents 4 0 R>>",
+    "<</Type/Page/Parent 2 0 R/MediaBox[0 0 100 100]/Resources<<>>/Contents 4 0 R>>",
     `<</Length ${draw.length}>>stream\n${draw}\nendstream`,
   ];
   let pdf = "%PDF-1.4\n";

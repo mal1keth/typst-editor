@@ -1,5 +1,5 @@
 // node browser-compiler.mjs: compiles the body of a files-all answer, from stdin, with the compiler the web app
-// uses, and prints its errors as a JSON list. The files go in as the app's worker puts them.
+// uses, for the preview and as a PDF, and prints the errors as a JSON list. The files go in as the app's worker puts them.
 import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -27,5 +27,10 @@ for (const { path, content, binary } of JSON.parse(readFileSync(0, "utf8")).file
   if (binary) c.mapShadow(`/${path}`, new Uint8Array(Buffer.from(content, "base64")));
   else c.addSource(`/${path}`, content);
 }
-const { result, diagnostics } = await c.compile({ mainFilePath: "/main.typ", root: "/", diagnostics: "unix" });
-console.log(JSON.stringify(result ? [] : (diagnostics ?? ["no result"])));
+const errors = [];
+for (const format of [0, 1]) {
+  await c.reset(); // As the worker does; else labels count twice.
+  const { result, diagnostics } = await c.compile({ mainFilePath: "/main.typ", root: "/", format, diagnostics: "unix" });
+  if (!result) errors.push(...(diagnostics ?? ["no result"]));
+}
+console.log(JSON.stringify(errors));
