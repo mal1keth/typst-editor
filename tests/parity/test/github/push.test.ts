@@ -157,14 +157,12 @@ describe('POST /api/github/projects/:id/github/push', () => {
     expect(n.n).toBe(0);
   });
 
-  it('a never-synced project pushes on top of the current head', async () => {
+  it('a never-synced project cannot push while the branch exists (D-415.3)', async () => {
     fake.addRepo('octo/fresh');
     const c = fake.commit('octo/fresh', 'main', { 'main.typ': 'a\n' });
     const P = linked('Fresh', 'octo/fresh', { 'main.typ': 'b\n' });
     freshProject = P;
-    const start = fake.log.length;
     const res = await post(P, { commitMessage: 'm' });
-    // D-415.3: a plain push from a never-synced project is refused while the branch exists.
     expect(res.status).toBe(409);
     expect(res.json()).toEqual({
       error: 'This project has not been pulled from GitHub yet. Pull first, or push to a new branch.',

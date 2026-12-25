@@ -135,9 +135,9 @@ describe('POST /api/github/projects/:id/github/auto-pull', () => {
     expect(diskText(projectDir(server, P))['main.typ']).toBe('local\n');
   });
 
-  it('a never-synced project gets a full import', async () => {
+  it('a never-synced project is not imported over (D-411.4)', async () => {
     fake.addRepo('octo/fresh');
-    const c1 = fake.commit('octo/fresh', 'main', { 'main.typ': '= Fresh\n', 'notes.md': 'n\n' });
+    fake.commit('octo/fresh', 'main', { 'main.typ': '= Fresh\n', 'notes.md': 'n\n' });
     const P = createProject(server, db, ownerId, { 'main.typ': 'old\n', 'stale.typ': 's\n' }, {
       name: 'Fresh',
       githubRepoFullName: 'octo/fresh',
@@ -146,7 +146,7 @@ describe('POST /api/github/projects/:id/github/auto-pull', () => {
     const start = fake.log.length;
     const res = await auto(P, ownerCookie);
     expect(res.status).toBe(200);
-    // D-411.4: a never-synced project is not imported over; the user pulls from the panel.
+    // The user pulls from the panel.
     expect(res.json()).toEqual({ pulled: false, reason: 'never-synced' });
     expect(fake.log.slice(start)).toEqual([]);
     expect(diskText(projectDir(server, P))).toEqual({ 'main.typ': 'old\n', 'stale.typ': 's\n' });
