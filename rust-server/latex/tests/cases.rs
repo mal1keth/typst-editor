@@ -423,6 +423,12 @@ fn captions_in_boxes() {
     for t in [two, alone] {
         assert!(t.contains("caption: [x],\n") && t.contains("caption: [y],\n") && t.ends_with("@x[], @x[], @y[]"), "{t}");
     }
+    // The parts of a figure and the cells of a long table keep theirs.
+    let part = "\\begin{tcolorbox}a\\subcaption{P}\\end{tcolorbox}";
+    let parts = text(&run(&format!("\\begin{{figure}}{part}{part}\\caption{{M}}\\end{{figure}}"), &[]));
+    assert_eq!((parts.matches("#figure(").count(), parts.contains("caption: [M]")), (1, true), "{parts}");
+    let cell = text(&run(&format!("\\begin{{longtable}}{{ll}}a&{}\\\\\\end{{longtable}}", boxed("x")), &[]));
+    assert!(cell.contains("[x]") && !cell.contains("caption:"), "{cell}");
 }
 
 const BIB: &str = "@string{jj = \"J.~Tests\"}

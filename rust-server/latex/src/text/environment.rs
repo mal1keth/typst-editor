@@ -41,8 +41,6 @@ fn own_floats(body: Vec<Blk>, targets: &[Target]) -> Vec<Blk> {
                 out.push(match b {
                     Blk::Mini { body, width } => Blk::Mini { body: own_floats(body, targets), width },
                     Blk::Aligned(how, body) => Blk::Aligned(how, own_floats(body, targets)),
-                    Blk::Boxed { title, body } => Blk::Boxed { title, body: own_floats(body, targets) },
-                    Blk::Quote(body) => Blk::Quote(own_floats(body, targets)),
                     b => b,
                 });
             }
@@ -67,13 +65,15 @@ pub(super) fn loose_captions(blocks: Vec<Blk>, targets: &[Target]) -> Vec<Blk> {
             Blk::Caption { .. } => {
                 let shown = |b: &Blk| match b {
                     Blk::Par(v) => v.iter().all(|i| matches!(i, Inl::Image(_) | Inl::Space(_) | Inl::Break)),
+                    // A figure in the box would be numbered after the one around it.
+                    Blk::Boxed { body, .. } => !body.iter().any(|b| matches!(b, Blk::Float { .. })),
                     b => matches!(b, Blk::Table(_) | Blk::Mini { .. } | Blk::Part { .. }),
                 };
                 let mut part: Vec<Blk> = out.pop_if(|b| shown(b)).into_iter().collect();
                 part.push(b);
                 out.extend(own_floats(part, targets));
             }
-            b if count_captions(std::slice::from_ref(&b)) > 0 => out.extend(own_floats(vec![b], targets)),
+            Blk::Aligned(how, body) if count_captions(&body) > 0 => out.push(Blk::Aligned(how, own_floats(body, targets))),
             b => out.push(b),
         }
     }
@@ -88,6 +88,21 @@ impl Parser<'_> {
         } else {
             body
         }
+    }
+
+    /// A box, and after it the captions of figures that stand in it: they belong to the figure around the
+    /// box, or need one.
+    pub(super) fn boxed(&self, title: Option<Vec<Inl>>, body: Vec<Blk>, f: &mut Flow) {
+        let of_figure = |b: &Blk| {
+            let float = |t: &usize| matches!(self.targets[*t].kind, TargetKind::Float(_));
+            (self.in_float || self.captions.is_empty()) && matches!(b, Blk::Caption { target, .. } if float(target))
+        };
+        let (captions, body): (Vec<Blk>, Vec<Blk>) = body.into_iter().partition(of_figure);
+        f.par();
+        if title.is_some() || !body.is_empty() || captions.is_empty() {
+            f.block(Blk::Boxed { title, body });
+        }
+        f.blocks.extend(captions);
     }
 
     pub(super) fn display_env(&mut self, env: &str, f: &mut Flow) {
@@ -479,7 +494,7 @@ impl Parser<'_> {
                     .find(|(k, _)| k == "title" || k == "frametitle")
                     .map(|(_, v)| self.inlines_from(&v));
                 let v = self.content();
-                f.block(Blk::Boxed { title, body: v });
+                self.boxed(title, v, f);
             }
             "restatable" => self.restatable(pos, f),
             _ => {
