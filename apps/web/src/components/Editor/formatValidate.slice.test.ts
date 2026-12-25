@@ -1,6 +1,6 @@
 /**
  * D-055: validateEdit parses only the blocks an edit touches, one more on each side, and the paragraph breaks around
- * them (sliceRegion). These rows are edits whose effect leaves the edited block, so they pin where the region ends.
+ * them (sliceRegion). Most rows are edits whose effect leaves the edited block; the others pin where the region ends.
  * Every row also has to be decided as a parse of the whole document decides it (validateEditFull).
  */
 import { describe, expect, it } from "vitest";
