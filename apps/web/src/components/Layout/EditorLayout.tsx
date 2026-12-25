@@ -317,7 +317,7 @@ export function EditorLayout({
     return () => window.removeEventListener('keydown', handler);
   }, [triggerCompile]);
 
-  const [autoPullStatus, setAutoPullStatus] = useState<string | null>(null);
+  const [autoPullStatus, setAutoPullStatus] = useState<{ text: string; ms: number } | null>(null);
 
   // Shows the project as a pull left it on the server. A pending save would
   // write the older text back over the pulled files, and so would the editor
@@ -335,46 +335,56 @@ export function EditorLayout({
     loadProject(projectId, shareToken, templateSlug);
   }, [projectId, shareToken, templateSlug, loadProject]);
 
-  // Auto-pull from GitHub if project is linked and remote has new commits
   useEffect(() => {
-    if (shareToken || templateSlug || !currentProject?.githubRepoFullName) return;
+    if (!autoPullStatus) return;
+    const timer = setTimeout(() => setAutoPullStatus(null), autoPullStatus.ms);
+    return () => clearTimeout(timer);
+  }, [autoPullStatus]);
 
-    let cancelled = false;
-    const clearStatusAfter = (ms: number) =>
-      setTimeout(() => {
-        if (!cancelled) setAutoPullStatus(null);
-      }, ms);
+  // Pulls new commits once from the repository the project is linked to when it
+  // opens, and once more when it is linked to another one. Showing a pull reloads
+  // the project, which must neither end this pull nor start the next.
+  const linkedRepo = currentProject?.githubRepoFullName;
+  const autoPulledRepoRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (shareToken || templateSlug || !linkedRepo || autoPulledRepoRef.current === linkedRepo) return;
+    // The first render still has the project that was open before this one.
+    if (useProjectStore.getState().currentProject?.githubRepoFullName !== linkedRepo) return;
+    autoPulledRepoRef.current = linkedRepo;
 
     (async () => {
       try {
         const result = await api.github.autoPull(projectId);
-        if (cancelled) return;
+        if (autoPulledRepoRef.current !== linkedRepo) return;
 
         if (result.pulled && (result.fileCount ?? 0) > 0) {
-          setAutoPullStatus(`Pulled ${result.fileCount} files from GitHub`);
           await reloadPulledProject();
-          clearStatusAfter(4000);
+          setAutoPullStatus({ text: `Pulled ${result.fileCount} files from GitHub`, ms: 4000 });
         } else if (result.reason === "diverged") {
           const conflicts = result.conflicts ?? [];
           const k = conflicts.length;
-          setAutoPullStatus(
-            `GitHub and this project both changed ${k} file${k === 1 ? "" : "s"}: ${conflicts.join(", ")}. Nothing was pulled: push to a new branch or pull from the GitHub panel.`
-          );
-          clearStatusAfter(15000);
+          setAutoPullStatus({
+            text: `GitHub and this project both changed ${k} file${k === 1 ? "" : "s"}: ${conflicts.join(", ")}. Nothing was pulled: push to a new branch or pull from the GitHub panel.`,
+            ms: 15000,
+          });
         } else if (result.reason === "error") {
-          setAutoPullStatus(`Auto-pull from GitHub failed${result.error ? ": " + result.error : ""}`);
-          clearStatusAfter(8000);
+          setAutoPullStatus({ text: `Auto-pull from GitHub failed${result.error ? ": " + result.error : ""}`, ms: 8000 });
         } else if (result.reason === "never-synced") {
-          setAutoPullStatus("Not pulled from GitHub yet: open the GitHub panel to pull");
-          clearStatusAfter(8000);
+          setAutoPullStatus({ text: "Not pulled from GitHub yet: open the GitHub panel to pull", ms: 8000 });
         }
       } catch {
         // Silent failure — auto-pull is best-effort
       }
     })();
+  }, [projectId, linkedRepo, shareToken, templateSlug, reloadPulledProject]);
 
-    return () => { cancelled = true; };
-  }, [projectId, currentProject?.githubRepoFullName, shareToken, templateSlug, reloadPulledProject]);
+  // A pull that answers after the editor closed must not load its project again.
+  useEffect(
+    () => () => {
+      autoPulledRepoRef.current = null;
+    },
+    [],
+  );
 
   // D-302, D-320: warn before closing a tab whose edits are in neither a synced
   // collaboration nor an HTTP save: typing before the first sync, or after it
@@ -868,7 +878,7 @@ export function EditorLayout({
         compiling={compileMode === "manual" && compiling}
         readOnly={readOnly}
         isShared={!!shareToken}
-        autoPullStatus={autoPullStatus}
+        autoPullStatus={autoPullStatus?.text}
         onBack={onBack}
         onShare={handleShare}
         onExportPdf={handleExportPdf}
