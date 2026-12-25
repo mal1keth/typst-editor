@@ -6,9 +6,9 @@ use crate::db::models::{get_project, ProjectRow};
 use crate::db::users::{count_projects, is_guest};
 use crate::error::AppError;
 use crate::guests::{at_project_limit, guest_limit_error};
+use crate::history::forget_project_history_bytes;
 use crate::quota::Refusal;
 use crate::state::AppState;
-use crate::storage::blocking;
 
 /// A `project_files` row: path, whether it is a folder, size in bytes.
 pub type FileRow = (String, bool, Option<i64>);
@@ -68,6 +68,9 @@ pub fn check_project_limits(conn: &Connection, owner_id: &str, guest: bool, limi
 /// Takes back a project whose files could not be written. Best effort.
 pub async fn remove_new_project(state: &AppState, id: String) {
     let _ = state.db.execute("DELETE FROM projects WHERE id = ?1", [id.clone()]).await;
-    let storage = state.storage.clone();
-    let _ = blocking(move || storage.delete_project_dir(&id)).await;
+    let (storage, ids) = (state.storage.clone(), [id.clone()]);
+    let _ = tokio::task::spawn_blocking(move || storage.remove_project_dirs(&ids)).await;
+    // The project was in the list until now: a document opened meanwhile must not save its folder back.
+    state.collab.discard(&id, None).await;
+    forget_project_history_bytes(&id);
 }
