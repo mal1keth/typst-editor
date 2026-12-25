@@ -749,12 +749,13 @@ impl Actor {
                 recovery: &recovery,
             })
         };
-        let (header, (update, tail)) = match resume.and_then(|r| self.resume_diff(&r)) {
-            Some(diff) => (header(false), diff),
-            None => (header(true), self.sync_bin()),
+        let (header, (update, tail), fragment) = match resume.and_then(|r| self.resume_diff(&r)) {
+            // The diff is this socket's alone: all of it counts.
+            Some(diff) => (header(false), diff, usize::MAX),
+            None => (header(true), self.sync_bin(), self.env.limits.ws_fragment_bytes),
         };
         let head = bytes::Bytes::from(wire::sync_head(&header, update.len()));
-        self.send_checked(i, Out::SyncBin { head, shared: update, tail, fragment: self.env.limits.ws_fragment_bytes });
+        self.send_checked(i, Out::SyncBin { head, shared: update, tail, fragment });
     }
 
     /// The diff for a tab that resumes this lineage from a readable state vector, and its tail

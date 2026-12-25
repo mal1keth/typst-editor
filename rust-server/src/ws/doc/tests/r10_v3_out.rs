@@ -65,8 +65,14 @@ async fn a_v3_attach_gets_the_binary_full_sync_with_the_v2_header() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn two_v3_sockets_share_the_full_sync_and_queue_the_formula() {
+    for (limits, fragment) in [("", FRAGMENT_BYTES), ("ws_fragment_bytes=10", 10)] {
+        v3_sockets_share_the_full_sync(limits, fragment).await;
+    }
+}
+
+async fn v3_sockets_share_the_full_sync(limits: &str, fragment: usize) {
     let w = world();
-    let tx = spawn_doc(&w, 1, 60_000, 60_000, "");
+    let tx = spawn_doc(&w, 1, 60_000, 60_000, limits);
     let (out, mut rx) = mpsc::unbounded_channel();
     let queued = Arc::new(AtomicUsize::new(0));
     let conn = ConnInit {
@@ -86,7 +92,8 @@ async fn two_v3_sockets_share_the_full_sync_and_queue_the_formula() {
     tx.send(DocCmd::Attach { conn, missing: false, reply }).unwrap();
     assert_eq!(r.await.unwrap(), AttachReply::Attached);
     let Out::SyncBin { head, shared, tail, .. } = rx.recv().await.unwrap() else { panic!("sync") };
-    assert_eq!(queued.load(Ordering::SeqCst), head.len() + tail.len() + shared.len().min(FRAGMENT_BYTES));
+    assert_eq!(queued.load(Ordering::SeqCst), head.len() + tail.len() + shared.len().min(fragment));
+    assert!(shared.len() > 10);
     let mut b = attach_wire(&tx, 2, Some("v"), Permission::Write, Wire::V3, None).await;
     let (_, _, parts) = first_bin(&mut b).await;
     let (_, shared2, _) = parts.unwrap();

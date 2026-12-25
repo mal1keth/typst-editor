@@ -652,7 +652,7 @@ Limits-backed ones are the `Limits` fields; `Config` holds the rest.
 | `YJS_READER_POOL_PCT` | 25, at most 100 | percent | D-094 | The reader pool's share of the process bucket (`reader_pool_pct`); a larger value is cut to 100. |
 | `YJS_READER_MAX_MESSAGE_BYTES` | 262144 | bytes | D-101 | A read-only socket's max message and frame (`reader_max_message_bytes`); oversize closes 1009. Keep it above the web client's reader frames (70 KiB in the shared parity row). Writers keep 8 MiB. |
 | `YJS_WS_READ_BUFFER_BYTES` | 16384 | bytes | D-102 | tungstenite's per-socket read buffer (`ws_read_buffer_bytes`). Lower saves memory per socket; raise for fewer reads. |
-| `YJS_WS_FRAGMENT_BYTES` | 32768 | bytes | D-102 | Messages over this go out as fragments (`ws_fragment_bytes`); a socket holds one fragment beyond the shared message. A connect sync counts one fragment of its shared data as queued. |
+| `YJS_WS_FRAGMENT_BYTES` | 32768 | bytes | D-102 | Messages over this go out as fragments (`ws_fragment_bytes`); a socket holds one fragment beyond the shared message. A connect sync counts one fragment of its shared data as queued, so keep it well below `YJS_SYNC_BUFFER_BYTES`. |
 | `YJS_SOCKET_OVERHEAD_BYTES` | 49152 | bytes | D-102 | Each socket's ledger charge (`socket_overhead_bytes`). |
 | `YJS_PARTIAL_FREE_BYTES` | 65536 | bytes | D-101 | Partial-frame bytes a socket holds without drawing from the partial budgets (`partial_free_bytes`). |
 | `YJS_PARTIAL_BUDGET_BYTES` | 256 MiB | bytes | D-101 | The process budget of partial bytes above the free ones (`partial_budget_bytes`); full means TCP backpressure, never failure. |
