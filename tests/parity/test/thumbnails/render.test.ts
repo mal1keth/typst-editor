@@ -4,7 +4,6 @@ import {
   existsSync,
   lstatSync,
   mkdirSync,
-  mkdtempSync,
   readdirSync,
   readFileSync,
   realpathSync,
@@ -12,34 +11,15 @@ import {
   rmSync,
   writeFileSync,
 } from "node:fs";
-import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { beforeAll, describe, expect, it } from "vitest";
 import { authCookie } from "../../src/auth.js";
 import { createProject, openDb, projectDir, type Db } from "../../src/db.js";
-import { writeFakeTypst } from "../../src/fake-typst.js";
+import { callsFor as callsOf, type FakeTypstCall, readCalls, writeFakeTypst } from "../../src/fake-typst.js";
 import { request } from "../../src/http.js";
-import { startServer, stopAll, type TestServer } from "../../src/server.js";
-
-type EnvKey =
-  | "TYPST_PACKAGE_PATH"
-  | "TYPST_PACKAGE_CACHE_PATH"
-  | "HTTPS_PROXY"
-  | "HTTP_PROXY"
-  | "ALL_PROXY"
-  | "NO_PROXY"
-  | "https_proxy"
-  | "http_proxy"
-  | "all_proxy"
-  | "no_proxy";
-
-interface Call {
-  pid: number;
-  cwd: string;
-  args: string[];
-  env: Record<EnvKey, string | null>;
-  packagePathEntries: string[] | null;
-}
+import { scratchDir, startServer, type TestServer } from "../../src/server.js";
+import { sleep } from "../../src/util.js";
+import { until } from "../../src/ws.js";
 
 const PNG_SIG = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
 const GONE = { error: "This template is no longer available" };
@@ -60,39 +40,10 @@ let over: string;
 let exact: string;
 let hang: string;
 
-function sleep(ms: number): Promise<void> {
-  return new Promise((r) => setTimeout(r, ms));
-}
-
-async function waitFor(fn: () => boolean | Promise<boolean>, timeoutMs: number, label: string): Promise<void> {
-  const start = Date.now();
-  for (;;) {
-    if (await fn()) return;
-    if (Date.now() - start > timeoutMs) throw new Error("timed out: " + label);
-    await sleep(100);
-  }
-}
-
 function useTypst(src: string): void {
   copyFileSync(src, CUR + ".tmp");
   chmodSync(CUR + ".tmp", 0o755);
   renameSync(CUR + ".tmp", CUR);
-}
-
-function readCalls(file: string): Call[] {
-  if (!existsSync(file)) return [];
-  return readFileSync(file, "utf-8")
-    .split("\n")
-    .filter((l) => l.trim() !== "")
-    .map((l) => JSON.parse(l) as Call);
-}
-
-function realpathOr(p: string): string {
-  try {
-    return realpathSync(p);
-  } catch {
-    return p;
-  }
 }
 
 function idOf(slug: string): string {
@@ -103,10 +54,7 @@ function idOf(slug: string): string {
   return row.id;
 }
 
-function callsFor(slug: string): Call[] {
-  const dir = realpathSync(projectDir(server, idOf(slug)));
-  return readCalls(L).filter((c) => c.args.length >= 14 && realpathOr(c.args[2]) === dir);
-}
+const callsFor = (slug: string): FakeTypstCall[] => callsOf(server, L, idOf(slug));
 
 function regularFiles(): string[] {
   if (!existsSync(THUMBS)) return [];
@@ -124,7 +72,7 @@ async function rerender(slug: string): Promise<void> {
 }
 
 async function waitNewCall(slug: string, n0: number): Promise<void> {
-  await waitFor(() => callsFor(slug).length === n0 + 1, 10000, "new call for " + slug);
+  await until(() => callsFor(slug).length === n0 + 1, "new call for " + slug, 10000);
 }
 
 async function thumb(slug: string): Promise<{ status: number; body: Buffer; text: string; headers: Record<string, string> }> {
@@ -155,7 +103,7 @@ function writeTemplate(slug: string, order: number, files: Record<string, string
 }
 
 beforeAll(async () => {
-  T = mkdtempSync(join(tmpdir(), "parity-k3-"));
+  T = scratchDir("parity-k3-");
   L = join(T, "calls.log");
   const mk = (name: string): string => {
     const d = join(T, name);
@@ -196,7 +144,7 @@ beforeAll(async () => {
   });
   db = openDb(server);
   for (const s of ["args-tpl", "big-scan", "swap-tpl"]) {
-    await waitFor(async () => (await thumb(s)).status === 200, 15000, "initial thumbnail " + s);
+    await until(async () => (await thumb(s)).status === 200, "initial thumbnail " + s, 15000);
   }
   await sleep(1000);
   const row = db.prepare("SELECT owner_id FROM projects WHERE template_slug = ?").get("swap-tpl") as {
@@ -205,12 +153,6 @@ beforeAll(async () => {
   ownerId = row.owner_id;
   cookie = await authCookie(ownerId);
   THUMBS = join(server.dataDir, "thumbnails");
-});
-
-afterAll(async () => {
-  db?.close();
-  await stopAll();
-  rmSync(T, { recursive: true, force: true });
 });
 
 describe("renderThumbnail", () => {
@@ -342,7 +284,7 @@ describe("renderThumbnail", () => {
   it("accepts an output of exactly MAX_THUMBNAIL_BYTES", async () => {
     useTypst(exact);
     await rerender("swap-tpl");
-    await waitFor(async () => (await thumb("swap-tpl")).body.length === 2097152, 10000, "exact-size PNG");
+    await until(async () => (await thumb("swap-tpl")).body.length === 2097152, "exact-size PNG", 10000);
   });
 
   it("kills the compiler after THUMBNAIL_TIMEOUT_MS even when it ignores SIGTERM, keeping the previous PNG", async () => {
@@ -356,7 +298,7 @@ describe("renderThumbnail", () => {
     const pid = calls[calls.length - 1].pid;
     await sleep(500);
     expect(() => process.kill(pid, 0)).not.toThrow();
-    await waitFor(
+    await until(
       () => {
         try {
           process.kill(pid, 0);
@@ -365,8 +307,7 @@ describe("renderThumbnail", () => {
           return true;
         }
       },
-      12000,
-      "killed",
+      "killed", 12000,
     );
     const res = await thumb("swap-tpl");
     expect(res.text).toBe("previous png");
@@ -374,7 +315,7 @@ describe("renderThumbnail", () => {
 
     useTypst(png);
     await rerender("swap-tpl");
-    await waitFor(async () => startsWithSig((await thumb("swap-tpl")).body), 10000, "queue not stuck");
+    await until(async () => startsWithSig((await thumb("swap-tpl")).body), "queue not stuck", 10000);
   });
 
   it("returns false and leaves no file when the binary is missing", async () => {

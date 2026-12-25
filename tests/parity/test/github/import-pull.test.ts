@@ -1,19 +1,14 @@
-import { readdirSync, readFileSync } from 'node:fs';
-import { join } from 'node:path';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { readFileSync } from 'node:fs';
+import { join, relative } from 'node:path';
+import { beforeAll, describe, expect, it } from 'vitest';
 import { authCookie } from '../../src/auth.js';
-import {
-  addCollaborator,
-  createProject,
-  createUser,
-  openDb,
-  projectDir,
-  type Db,
-} from '../../src/db.js';
+import { addCollaborator, createProject, createUser, openDb, projectDir, type Db } from '../../src/db.js';
 import { startGithubMock, type GithubMock } from '../../src/github-mock.js';
 import { request } from '../../src/http.js';
-import { startServer, stopAll, type TestServer } from '../../src/server.js';
-import { FakeGithub, decodedRef, type FakeRequest } from './fake-github.js';
+import { startServer, type TestServer } from '../../src/server.js';
+import { checkAuth, decodedRef, FakeGithub, type FakeRequest } from "./fake-github.js";
+import { filesUnder, sleep } from "../../src/util.js";
+import { waitForHistory, patch } from "../../src/history.js";
 
 const PNG10 = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0xff]);
 const ISO_TS = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
@@ -22,8 +17,6 @@ const WRITER_TOKEN = 'gho_writer';
 
 const byPath = (a: { path: string }, b: { path: string }): number =>
   a.path < b.path ? -1 : a.path > b.path ? 1 : 0;
-
-const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
 
 let mock: GithubMock;
 let fake: FakeGithub;
@@ -51,55 +44,14 @@ beforeAll(async () => {
   nCookie = await authCookie(N);
 });
 
-afterAll(async () => {
-  db.close();
-  await stopAll();
-  await mock.close();
-});
-
-async function waitForHistory(projectId: string, n: number): Promise<void> {
-  const deadline = Date.now() + 2000;
-  for (;;) {
-    const row = db
-      .prepare('SELECT COUNT(*) AS n FROM edit_history WHERE project_id = ?')
-      .get(projectId) as { n: number };
-    if (row.n >= n) return;
-    if (Date.now() > deadline) throw new Error('edit_history row not written within 2000 ms');
-    await sleep(25);
-  }
-}
-
-function patch(p: string, hunks: string): string {
-  return (
-    'Index: ' + p + '\n' + '='.repeat(67) + '\n--- ' + p + '\t\n+++ ' + p + '\t\n' + hunks
-  );
-}
-
-function diskFiles(dir: string): Record<string, Buffer> {
-  const out: Record<string, Buffer> = {};
-  const walk = (rel: string): void => {
-    for (const e of readdirSync(join(dir, rel), { withFileTypes: true })) {
-      const r = rel ? rel + '/' + e.name : e.name;
-      if (e.isDirectory()) walk(r);
-      else if (e.isFile()) out[r] = readFileSync(join(dir, r));
-    }
-  };
-  walk('');
-  return out;
-}
+const diskFiles = (dir: string): Record<string, Buffer> =>
+  Object.fromEntries(filesUnder(dir).map((f) => [relative(dir, f), readFileSync(f)]));
 
 const blobGets = (reqs: FakeRequest[]): FakeRequest[] =>
   reqs.filter((r) => r.method === 'GET' && /\/git\/blobs\//.test(r.path));
 
 const treeGet = (reqs: FakeRequest[], sha: string): FakeRequest | undefined =>
   reqs.find((r) => r.method === 'GET' && r.path.split('?')[0].endsWith('/git/trees/' + sha));
-
-function checkAuth(reqs: FakeRequest[], token: string): void {
-  for (const r of reqs) {
-    expect(r.headers.authorization).toMatch(new RegExp('^(token|bearer) ' + token + '$', 'i'));
-    expect(r.headers['user-agent']).toBeTruthy();
-  }
-}
 
 function projectCount(userId: string): number {
   return (
@@ -359,7 +311,7 @@ describe('pull', () => {
     expect(treeGet(logged, c1)?.query.get('recursive')).not.toBeNull();
     expect(blobGets(logged)).toHaveLength(3);
 
-    await waitForHistory(P, 1);
+    await waitForHistory(db, P, 1);
     const hist = await request(server, 'GET', `/api/projects/${P}/history`, { cookie: oCookie });
     expect(hist.status).toBe(200);
     const groups = hist.json<

@@ -1,20 +1,13 @@
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
-import { join } from 'node:path';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { join, relative } from 'node:path';
+import { beforeAll, describe, expect, it } from 'vitest';
 import { authCookie } from '../../src/auth.js';
-import {
-  addCollaborator,
-  createGuest,
-  createProject,
-  createUser,
-  openDb,
-  projectDir,
-  type Db,
-} from '../../src/db.js';
+import { addCollaborator, createGuest, createProject, createUser, openDb, projectDir, type Db } from '../../src/db.js';
 import { startGithubMock, type GithubMock } from '../../src/github-mock.js';
 import { request } from '../../src/http.js';
-import { startServer, stopAll, type TestServer } from '../../src/server.js';
-import { FakeGithub, decodedRef, gitBlobSha, type FakeRequest } from './fake-github.js';
+import { startServer, type TestServer } from '../../src/server.js';
+import { checkAuth, decodedRef, FakeGithub, type FakeRequest, gitBlobSha } from "./fake-github.js";
+import { filesUnder } from "../../src/util.js";
 
 // Safe pulls and pushes: D-410, D-411, D-412, D-413.
 const OWNER_TOKEN = 'gho_owner';
@@ -47,12 +40,6 @@ beforeAll(async () => {
   rCookie = await authCookie(Rd);
 });
 
-afterAll(async () => {
-  db.close();
-  await stopAll();
-  await mock.close();
-});
-
 // D-437: push, pull and the preview share a per-user limiter (20 a minute), so each block runs as its own owner.
 async function freshOwner(): Promise<void> {
   O = createUser(db, 'Owner' + ++seq);
@@ -60,25 +47,8 @@ async function freshOwner(): Promise<void> {
   oCookie = await authCookie(O);
 }
 
-function diskFiles(dir: string): Record<string, string> {
-  const out: Record<string, string> = {};
-  const walk = (rel: string): void => {
-    for (const e of readdirSync(join(dir, rel), { withFileTypes: true })) {
-      const r = rel ? rel + '/' + e.name : e.name;
-      if (e.isDirectory()) walk(r);
-      else if (e.isFile()) out[r] = readFileSync(join(dir, r), 'utf8');
-    }
-  };
-  walk('');
-  return out;
-}
-
-function checkAuth(reqs: FakeRequest[], token = OWNER_TOKEN): void {
-  for (const r of reqs) {
-    expect(r.headers.authorization).toMatch(new RegExp('^(token|bearer) ' + token + '$', 'i'));
-    expect(r.headers['user-agent']).toBeTruthy();
-  }
-}
+const diskFiles = (dir: string): Record<string, string> =>
+  Object.fromEntries(filesUnder(dir).map((f) => [relative(dir, f), readFileSync(f, 'utf8')]));
 
 const writes = (reqs: FakeRequest[]): FakeRequest[] => reqs.filter((r) => r.method !== 'GET');
 
@@ -152,7 +122,7 @@ describe('manual pull stages its download (D-410)', () => {
       remoteSha: c2,
     });
     const logged = fake.log.slice(start);
-    checkAuth(logged);
+    checkAuth(logged, OWNER_TOKEN);
     for (const r of logged) {
       expect(r.method).toBe('GET');
       expect(decodedRef(r.path)).not.toBeNull();
@@ -274,7 +244,7 @@ describe('GET pull/preview (D-410)', () => {
       localToken: expect.stringMatching(/^[0-9a-f]{64}$/),
     });
     const logged = fake.log.slice(start);
-    checkAuth(logged);
+    checkAuth(logged, OWNER_TOKEN);
     expect(writes(logged)).toEqual([]);
     expect(diskFiles(projectDir(server, P))).toEqual(before);
   });
@@ -434,7 +404,7 @@ describe('push to a new branch (D-412)', () => {
       sha: commit.sha,
     });
     const logged = fake.log.slice(start);
-    checkAuth(logged);
+    checkAuth(logged, OWNER_TOKEN);
     expect(logged.filter((r) => r.method === 'PATCH')).toEqual([]);
     expect(lastSync(P)).toBe(c1);
     expect(repo.refs.get('main')).toBe(c2);

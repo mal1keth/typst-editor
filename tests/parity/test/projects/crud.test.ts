@@ -1,6 +1,6 @@
 import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { beforeAll, describe, expect, it } from "vitest";
 import { authCookie } from "../../src/auth.js";
 import {
   addCollaborator,
@@ -12,7 +12,8 @@ import {
   type Db,
 } from "../../src/db.js";
 import { request } from "../../src/http.js";
-import { startServer, stopAll, type TestServer } from "../../src/server.js";
+import { startServer, type TestServer } from "../../src/server.js";
+import { sleep } from "../../src/util.js";
 
 const PROJECT_KEYS = [
   "copiedFromTemplate",
@@ -43,7 +44,6 @@ interface FileEntry {
 }
 const byPath = (a: { path: string }, b: { path: string }) =>
   a.path < b.path ? -1 : a.path > b.path ? 1 : 0;
-const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 let server: TestServer;
 let db: Db;
@@ -66,11 +66,6 @@ beforeAll(async () => {
   cM = await authCookie(M);
   cU = await authCookie(U);
   void W;
-});
-
-afterAll(async () => {
-  db.close();
-  await stopAll();
 });
 
 const count = (sql: string, ...args: unknown[]) =>

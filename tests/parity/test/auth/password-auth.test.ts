@@ -1,10 +1,11 @@
 import { randomUUID } from "node:crypto";
 import { decodeJwt } from "jose";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { beforeAll, describe, expect, it } from "vitest";
 import { authCookie } from "../../src/auth.js";
 import { createGuest, createUser, openDb, type Db } from "../../src/db.js";
-import { cookies, request, type Res } from "../../src/http.js";
-import { startServer, stopAll, type TestServer } from "../../src/server.js";
+import { cookies, expectSession, request, type Res } from "../../src/http.js";
+import { startServer, type TestServer } from "../../src/server.js";
+import { newIp } from "../../src/util.js";
 
 const PASSWORD = "correct horse battery staple 1";
 const HASH_2B_04 = "$2b$04$6d3Y2SBEnyNO35EyTqv86exRpdPdfksHIk1CBfHoNjVNW/uPrIG0m";
@@ -18,25 +19,14 @@ const SHORT = { error: "Password must be at least 8 characters" };
 const LONG = { error: "Password must be at most 128 characters" };
 
 let server: TestServer;
-let db: Db | undefined;
-let ipSeq = 0;
-
-function newIp(): string {
-  ipSeq += 1;
-  return `198.18.${ipSeq >> 8}.${ipSeq & 255}`;
-}
-
-function theDb(): Db {
-  if (!db) throw new Error("db not opened");
-  return db;
-}
+let db!: Db;
 
 function post(path: string, body: unknown, cookie?: string): Promise<Res> {
   return request(server, "POST", path, { json: body, cookie, headers: { "x-real-ip": newIp() } });
 }
 
 function row(id: string): Record<string, unknown> {
-  return theDb().prepare("SELECT * FROM users WHERE id = ?").get(id) as Record<string, unknown>;
+  return db.prepare("SELECT * FROM users WHERE id = ?").get(id) as Record<string, unknown>;
 }
 
 function uniq(prefix: string): string {
@@ -49,13 +39,6 @@ function tokenOf(res: Res): string {
   return t.value;
 }
 
-function expectSession(res: Res, n: number): void {
-  const t = cookies(res).get("token");
-  expect(t).toBeDefined();
-  expect(t?.value).not.toBe("");
-  expect(t?.attrs).toEqual({ "max-age": String(n), path: "/", httponly: true, samesite: "Lax" });
-}
-
 function login(email: string, password: string): Promise<Res> {
   return post("/api/auth/login", { email, password });
 }
@@ -63,11 +46,6 @@ function login(email: string, password: string): Promise<Res> {
 beforeAll(async () => {
   server = await startServer();
   db = openDb(server);
-});
-
-afterAll(async () => {
-  db?.close();
-  await stopAll();
 });
 
 describe("POST /api/auth/register", () => {
@@ -162,7 +140,7 @@ describe("POST /api/auth/register", () => {
     });
     expect(second.status).toBe(409);
     expect(second.json()).toEqual({ error: "An account with this email already exists" });
-    const count = theDb().prepare("SELECT count(*) AS n FROM users WHERE email = ?").get(e) as { n: number };
+    const count = db.prepare("SELECT count(*) AS n FROM users WHERE email = ?").get(e) as { n: number };
     expect(count.n).toBe(1);
   });
 });
@@ -170,7 +148,7 @@ describe("POST /api/auth/register", () => {
 describe("POST /api/auth/login", () => {
   it("signs in with a normalised email", async () => {
     const e = uniq("login");
-    const id = createUser(theDb(), "L", { authProvider: "email", email: e, passwordHash: HASH_2B_04 });
+    const id = createUser(db, "L", { authProvider: "email", email: e, passwordHash: HASH_2B_04 });
     const res = await login(`  ${e.toUpperCase()} `, PASSWORD);
     expect(res.status).toBe(200);
     expect(res.json()).toEqual({ ok: true });
@@ -183,7 +161,7 @@ describe("POST /api/auth/login", () => {
   it("accepts bcryptjs hashes in $2a$ and $2b$ form and at cost 12", async () => {
     for (const hash of [HASH_2A_04, HASH_2B_12]) {
       const e = uniq("hash");
-      createUser(theDb(), "H", { authProvider: "email", email: e, passwordHash: hash });
+      createUser(db, "H", { authProvider: "email", email: e, passwordHash: hash });
       const res = await login(e, PASSWORD);
       expect(res.status).toBe(200);
     }
@@ -191,7 +169,7 @@ describe("POST /api/auth/login", () => {
 
   it("puts githubLogin in the token of a GitHub user who set a password", async () => {
     const e9 = uniq("gh");
-    createUser(theDb(), "G", {
+    createUser(db, "G", {
       authProvider: "github",
       githubLogin: "octo-pw",
       githubId: 77,
@@ -207,9 +185,9 @@ describe("POST /api/auth/login", () => {
 
   it("answers 401 with one message for a wrong password, an unknown email and an account without a password", async () => {
     const e = uniq("login");
-    createUser(theDb(), "L", { authProvider: "email", email: e, passwordHash: HASH_2B_04 });
+    createUser(db, "L", { authProvider: "email", email: e, passwordHash: HASH_2B_04 });
     const e10 = uniq("nopw");
-    createUser(theDb(), "NP", { authProvider: "github", email: e10 });
+    createUser(db, "NP", { authProvider: "github", email: e10 });
     const results = [
       await login(e, "wrong-password"),
       await login(uniq("ghost"), PASSWORD),
@@ -235,7 +213,7 @@ describe("POST /api/auth/login", () => {
 describe("POST /api/auth/set-password", () => {
   it("sets a first password for a signed-in user", async () => {
     const e = uniq("sp");
-    const u = createUser(theDb(), "SP", { authProvider: "local", email: e });
+    const u = createUser(db, "SP", { authProvider: "local", email: e });
     const res = await post("/api/auth/set-password", { password: "brand-new-pass-1" }, await authCookie(u));
     expect(res.status).toBe(200);
     expect(res.json()).toEqual({ ok: true });
@@ -244,7 +222,7 @@ describe("POST /api/auth/set-password", () => {
   });
 
   it("validates the new password", async () => {
-    const u = createUser(theDb(), "V", { authProvider: "local", email: uniq("val") });
+    const u = createUser(db, "V", { authProvider: "local", email: uniq("val") });
     const c = await authCookie(u);
     const short = await post("/api/auth/set-password", { password: "short" }, c);
     expect(short.status).toBe(400);
@@ -256,7 +234,7 @@ describe("POST /api/auth/set-password", () => {
 
   it("requires the current password when one is set", async () => {
     const e = uniq("cur");
-    const u = createUser(theDb(), "C", { authProvider: "email", email: e, passwordHash: HASH_2B_04 });
+    const u = createUser(db, "C", { authProvider: "email", email: e, passwordHash: HASH_2B_04 });
     const c = await authCookie(u);
     const missing = await post("/api/auth/set-password", { password: "another-pass-2" }, c);
     expect(missing.status).toBe(400);
@@ -297,7 +275,7 @@ describe("POST /api/auth/set-password", () => {
     const guest = await post(
       "/api/auth/set-password",
       { password: "brand-new-pass-1" },
-      await authCookie(createGuest(theDb())),
+      await authCookie(createGuest(db)),
     );
     expect(guest.status).toBe(403);
     expect(guest.json()).toEqual({ error: "Sign in to use this feature", code: "guest_forbidden" });

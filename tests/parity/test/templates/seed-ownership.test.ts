@@ -1,11 +1,10 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { beforeAll, describe, expect, it } from "vitest";
 import { createProject, createUser, openDb, type Db } from "../../src/db.js";
 import { startGithubMock, type GithubMock } from "../../src/github-mock.js";
 import { request } from "../../src/http.js";
-import { startServer, stopAll, type TestServer } from "../../src/server.js";
+import { scratchDir, startServer, type TestServer } from "../../src/server.js";
 
 interface UserRow {
   id: string;
@@ -18,7 +17,6 @@ interface UserRow {
 let T: string;
 let mock: GithubMock;
 let ENV: Record<string, string>;
-const dbs: Db[] = [];
 
 function parseCode(req: { body: string; query: URLSearchParams }): string {
   try {
@@ -63,9 +61,7 @@ async function signIn(s: TestServer, code: string): Promise<void> {
 }
 
 function open(s: TestServer): Db {
-  const db = openDb(s);
-  dbs.push(db);
-  return db;
+  return openDb(s);
 }
 
 function ownerOf(db: Db, slug: string): string | undefined {
@@ -91,7 +87,7 @@ async function restart(s: TestServer, env: Record<string, string>): Promise<Test
 }
 
 beforeAll(async () => {
-  T = mkdtempSync(join(tmpdir(), "parity-k3-"));
+  T = scratchDir("parity-k3-");
   mock = await startGithubMock();
   mock.on("POST", /\/login\/oauth\/access_token$/, (req) => ({
     json: { access_token: "tok-" + parseCode(req), token_type: "bearer", scope: "repo,user:email" },
@@ -118,13 +114,6 @@ beforeAll(async () => {
         },
   );
   ENV = { GITHUB_OAUTH_URL: mock.oauthUrl, GITHUB_API_URL: mock.apiUrl };
-});
-
-afterAll(async () => {
-  for (const db of dbs) db.close();
-  await stopAll();
-  await mock.close();
-  rmSync(T, { recursive: true, force: true });
 });
 
 describe("template ownership", () => {

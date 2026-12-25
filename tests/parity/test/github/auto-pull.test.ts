@@ -1,12 +1,14 @@
 import { readdirSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { beforeAll, describe, expect, it } from 'vitest';
 import { authCookie } from '../../src/auth.js';
 import { createProject, createUser, openDb, projectDir, type Db } from '../../src/db.js';
 import { startGithubMock, type GithubMock } from '../../src/github-mock.js';
 import { request } from '../../src/http.js';
-import { startServer, stopAll, type TestServer } from '../../src/server.js';
-import { FakeGithub, gitBlobSha, type FakeRequest } from './fake-github.js';
+import { startServer, type TestServer } from '../../src/server.js';
+import { checkAuth, FakeGithub, gitBlobSha } from "./fake-github.js";
+import { sleep } from "../../src/util.js";
+import { waitForHistory, patch } from "../../src/history.js";
 
 const TOKEN = 'gho_owner';
 
@@ -31,32 +33,8 @@ beforeAll(async () => {
   noTokenCookie = await authCookie(noTokenId);
 });
 
-afterAll(async () => {
-  db.close();
-  await stopAll();
-  await mock.close();
-});
-
 const byPath = (a: { path: string }, b: { path: string }): number =>
   a.path < b.path ? -1 : a.path > b.path ? 1 : 0;
-
-const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
-
-async function waitForHistory(projectId: string, n: number): Promise<void> {
-  const deadline = Date.now() + 2000;
-  for (;;) {
-    const row = db
-      .prepare('SELECT COUNT(*) AS n FROM edit_history WHERE project_id = ?')
-      .get(projectId) as { n: number };
-    if (row.n >= n) return;
-    if (Date.now() > deadline) throw new Error('history not written for ' + projectId);
-    await sleep(25);
-  }
-}
-
-function patch(p: string, hunks: string): string {
-  return 'Index: ' + p + '\n' + '='.repeat(67) + '\n--- ' + p + '\t\n+++ ' + p + '\t\n' + hunks;
-}
 
 function diskText(dir: string): Record<string, string> {
   const out: Record<string, string> = {};
@@ -80,13 +58,6 @@ function lastSync(projectId: string): string | null {
 
 function auto(projectId: string, cookie: string) {
   return request(server, 'POST', `/api/github/projects/${projectId}/github/auto-pull`, { cookie });
-}
-
-function checkAuth(reqs: FakeRequest[]): void {
-  for (const r of reqs) {
-    expect(r.headers.authorization).toMatch(new RegExp('^(token|bearer) ' + TOKEN + '$', 'i'));
-    expect(r.headers['user-agent']).toBeTruthy();
-  }
 }
 
 interface HistoryItem {
@@ -130,7 +101,7 @@ describe('POST /api/github/projects/:id/github/auto-pull', () => {
     expect(res.status).toBe(200);
     expect(res.json()).toEqual({ pulled: false, reason: 'in-sync' });
     const logged = fake.log.slice(start);
-    checkAuth(logged);
+    checkAuth(logged, TOKEN);
     expect(logged.some((r) => /\/git\/(trees|blobs)\//.test(r.path))).toBe(false);
     expect(diskText(projectDir(server, P))['main.typ']).toBe('local\n');
   });
@@ -188,7 +159,7 @@ describe('POST /api/github/projects/:id/github/auto-pull', () => {
     const start = fake.log.length;
     const res = await auto(P, ownerCookie);
     const logged = fake.log.slice(start);
-    checkAuth(logged);
+    checkAuth(logged, TOKEN);
     expect(res.status).toBe(200);
     expect(res.json()).toEqual({ pulled: true, commitSha: c2, fileCount: 3 });
     expect(diskText(projectDir(server, P))).toEqual({
@@ -214,7 +185,7 @@ describe('POST /api/github/projects/:id/github/auto-pull', () => {
     expect([...blobGets].sort()).toEqual([gitBlobSha('= Remote v2\n'), gitBlobSha('two\n')].sort());
     expect(lastSync(P)).toBe(c2);
 
-    await waitForHistory(P, 1);
+    await waitForHistory(db, P, 1);
     const hist = await request(server, 'GET', `/api/projects/${P}/history`, { cookie: ownerCookie });
     expect(hist.status).toBe(200);
     const items = hist.json<HistoryItem[]>();
@@ -282,7 +253,7 @@ describe('POST /api/github/projects/:id/github/auto-pull', () => {
     } finally {
       fake.clearFailures();
     }
-    checkAuth(fake.log.slice(start));
+    checkAuth(fake.log.slice(start), TOKEN);
     expect(lastSync(P)).toBe(zero);
     expect(diskText(projectDir(server, P))['main.typ']).toBe('mine\n');
   });

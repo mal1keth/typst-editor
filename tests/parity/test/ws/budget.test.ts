@@ -6,23 +6,27 @@
 // come from YJS_TEST_LIMITS (C8).
 // The documents are files on disk (one big item of the server's own client, found from the sync), so no frame of a seeder
 // is charged to the identities under test.
-import { afterAll, describe, expect, it } from "vitest";
+import { describe, expect, it } from "vitest";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import * as Y from "yjs";
 import { authCookie } from "../../src/auth.js";
+import { addCollaborator, createProject, createShareLink, createUser, projectDir } from "../../src/db.js";
 import {
-  addCollaborator,
-  createProject,
-  createShareLink,
-  createUser,
-  openDb,
-  projectDir,
-  type Db,
-} from "../../src/db.js";
-import { startServer, stopAll, type TestServer } from "../../src/server.js";
-import { connect, docText, syncDoc, until, updateFrame, type CloseInfo, type ConnectOptions, type ServerMsg, type WsConn } from "../../src/ws.js";
+  type CloseInfo,
+  connect,
+  type ConnectOptions,
+  docText,
+  savedUpTo,
+  type ServerMsg,
+  syncDoc,
+  until,
+  updateFrame,
+  type WsConn,
+} from "../../src/ws.js";
 import { strItem, v1 } from "../../crdt-bench/shapes.js";
+import { sleep } from "../../src/util.js";
+import { limitedWorld, type World } from "../../src/world.js";
 
 const FILE = "main.typ";
 const SLOW_DOWN = "Too many costly changes; slow down";
@@ -30,34 +34,6 @@ const RESET = "Document reset; reconnect";
 const TOO_COSTLY = "Update too costly to apply; reconnect";
 /** D-133: the sender of the frame that reset the document gets its own reason. */
 const SENDER_RESET = "Update too costly to apply; document reset";
-
-interface World {
-  server: TestServer;
-  db: Db;
-  ownerId: string;
-  cookie: string;
-}
-
-const conns: WsConn[] = [];
-const dbs: Db[] = [];
-const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
-
-async function boot(limits: string[], env: Record<string, string> = {}): Promise<World> {
-  const server = await startServer({
- realBudgets: true, // D-224: this file tests budgets.
-    env: { YJS_SAVE_DEBOUNCE_MS: "200", YJS_GC_MS: "60000", YJS_TEST_LIMITS: limits.join(","), ...env },
-  });
-  const db = openDb(server);
-  dbs.push(db);
-  const ownerId = createUser(db, "Owner");
-  return { server, db, ownerId, cookie: await authCookie(ownerId) };
-}
-
-afterAll(async () => {
-  for (const c of conns) c.terminate();
-  for (const d of dbs) d.close();
-  await stopAll();
-});
 
 /** A document of 2*BATCH*n characters, and the k-th update: it deletes every other character of the k-th 2*BATCH. */
 const BATCH = 20_000;
@@ -70,12 +46,9 @@ function project(w: World, text = bigFile): string {
 
 function open(w: World, projectId: string, session: string, opts: ConnectOptions = {}): WsConn {
   const withCookie = opts.cookie === undefined && opts.shareToken === undefined ? { ...opts, cookie: w.cookie } : opts;
-  const c = connect(w.server, projectId, FILE, { ...withCookie, session });
-  conns.push(c);
-  return c;
+  return connect(w.server, projectId, FILE, { ...withCookie, session });
 }
 
-const savedUpTo = (c: WsConn, seq: number) => c.messages.some((m) => m.type === "saved" && (m.seq ?? 0) >= seq);
 const send = (c: WsConn, u: Uint8Array, seq: number) => c.sendRaw(updateFrame(u, { seq }));
 const isOpen = (c: WsConn) => c.ws.readyState === 1;
 const serverClientOf = (sync: ServerMsg) => [...syncDoc(sync).store.clients.keys()][0];
@@ -123,7 +96,7 @@ async function spendUntilClosed(c: WsConn, sc: number, from: number, count = BAT
 describe("a stream of costly updates is cut off", () => {
   it("one session: 1013, then 1013, then 1008 once it has been closed three times; an honest tab keeps editing", async () => {
     // Each update costs some tens of ms; this budget lasts a few of them.
-    const w = await boot(["session_capacity_ms=100", "session_refill_ms=5"]);
+    const w = await limitedWorld(["session_capacity_ms=100", "session_refill_ms=5"]);
     const projectId = project(w);
     const attacker = open(w, projectId, "tab-a-0123456789");
     const sync = await attacker.next("sync", { ms: 20_000 });
@@ -168,7 +141,7 @@ describe("a stream of costly updates is cut off", () => {
   }, 120_000);
 
   it("fresh sessions of one account share a bucket", async () => {
-    const w = await boot(["identity_capacity_ms=100", "identity_refill_ms=5"]);
+    const w = await limitedWorld(["identity_capacity_ms=100", "identity_refill_ms=5"]);
     const projectId = project(w);
     let cut: CloseInfo | null = null;
     let sc = 0;
@@ -193,7 +166,7 @@ describe("a stream of costly updates is cut off", () => {
   }, 120_000);
 
   it("refused frames are charged: fresh sockets of one account that send frames over the counts are cut off", async () => {
-    const w = await boot(["identity_capacity_ms=100", "identity_refill_ms=1", "max_new_structs=1000"]);
+    const w = await limitedWorld(["identity_capacity_ms=100", "identity_refill_ms=1", "max_new_structs=1000"]);
     const projectId = project(w, "Hello");
     // 100k items in a chain: over the counts, but the frame is scanned and reduced first.
     const costly = (client: number) =>
@@ -225,7 +198,7 @@ describe("a stream of costly updates is cut off", () => {
 
 describe("the budget follows the account, and the process as a whole", () => {
   it("each share link has its own bucket; a minter's links share four", async () => {
-    const w = await boot(["identity_capacity_ms=80", "identity_refill_ms=0"]);
+    const w = await limitedWorld(["identity_capacity_ms=80", "identity_refill_ms=0"]);
     const projectId = project(w);
     const seeder = open(w, projectId, "tab-s-0123456789");
     const sc = serverClientOf(await seeder.next("sync", { ms: 20_000 }));
@@ -259,7 +232,7 @@ describe("the budget follows the account, and the process as a whole", () => {
   }, 180_000);
 
   it("a write-link holder cut off for spending leaves the minter's own socket editing (D-086)", async () => {
-    const w = await boot(["identity_capacity_ms=80", "identity_refill_ms=1"]);
+    const w = await limitedWorld(["identity_capacity_ms=80", "identity_refill_ms=1"]);
     const projectId = project(w);
     const seeder = open(w, projectId, "tab-s-0123456789");
     const sc = serverClientOf(await seeder.next("sync", { ms: 20_000 }));
@@ -279,7 +252,7 @@ describe("the budget follows the account, and the process as a whole", () => {
   }, 120_000);
 
   it("the process bucket sheds only the identity that spent the most", async () => {
-    const w = await boot(["process_capacity_ms=15", "process_refill_ms=1"]);
+    const w = await limitedWorld(["process_capacity_ms=15", "process_refill_ms=1"]);
     const projectId = project(w);
     const heavy = open(w, projectId, "tab-h-0123456789");
     const sc = serverClientOf(await heavy.next("sync", { ms: 20_000 }));
@@ -299,7 +272,7 @@ describe("the budget follows the account, and the process as a whole", () => {
 
   it("a repeat kill puts the identity in cooldown, and its writer sockets are refused at connect; a read-only one is not", async () => {
     // A 1 ms apply deadline kills any big frame; the identity's bucket refills at once, so only a cooldown can refuse it.
-    const w = await boot(["apply_deadline=1", "identity_capacity_ms=1000", "identity_refill_ms=1000000"]);
+    const w = await limitedWorld(["apply_deadline=1", "identity_capacity_ms=1000", "identity_refill_ms=1000000"]);
     const projectId = project(w);
     const killer = createUser(w.db, "Killer");
     addCollaborator(w.db, projectId, killer, "write");
@@ -345,13 +318,12 @@ describe("the budget follows the account, and the process as a whole", () => {
   }, 120_000);
 
   it("readers without X-Real-IP share one IP bucket and are refused past its burst; the minter's write link edits on (N6, D-094)", async () => {
-    const w = await boot(["identity_capacity_ms=20", "identity_refill_ms=0"]);
+    const w = await limitedWorld(["identity_capacity_ms=20", "identity_refill_ms=0"]);
     const projectId = createProject(w.server, w.db, w.ownerId, { [FILE]: bigFile, "small.typ": "Hello" });
     const minter = createUser(w.db, "Minter");
     const readLink = createShareLink(w.db, projectId, minter, { permission: "read" });
     const writeLink = createShareLink(w.db, projectId, minter, { permission: "write" });
     const writer = connect(w.server, projectId, "small.typ", { shareToken: writeLink, session: "tab-w-0123456789" });
-    conns.push(writer);
     const tab = syncDoc(await writer.next("sync", { ms: 20_000 }));
     // Each read connect pays its sync encode, to the read link's identity, until it is refused at connect.
     let refused: CloseInfo | null = null;
@@ -381,7 +353,7 @@ describe("an identity in debt is not served", () => {
   it("its fresh sockets' near-limit updates are not applied, and a socket opened in debt gets no sync", async () => {
     // No refill: the spender is closed by the first update that takes the bucket below zero, so the debt can be a few ms,
     // which any refill could repay before the other sockets are used. The bucket must cover the syncs before that.
-    const w = await boot(["identity_capacity_ms=500", "identity_refill_ms=0"]);
+    const w = await limitedWorld(["identity_capacity_ms=500", "identity_refill_ms=0"]);
     const projectId = project(w);
     const spender = open(w, projectId, "tab-c0-0123456789");
     const sc = serverClientOf(await spender.next("sync", { ms: 20_000 }));
@@ -424,7 +396,7 @@ describe("an identity in debt is not served", () => {
 
   it("it is served again once its bucket has refilled", async () => {
     // yjs_budget=debug: the server logs every charge.
-    const w = await boot([`identity_capacity_ms=${CAPACITY_MS}`, `identity_refill_ms=${REFILL_MS_PER_S}`], {
+    const w = await limitedWorld([`identity_capacity_ms=${CAPACITY_MS}`, `identity_refill_ms=${REFILL_MS_PER_S}`], {
       RUST_LOG: "yjs_budget=debug",
     });
     const projectId = project(w);
@@ -505,19 +477,19 @@ async function typeWholeStates(w: World, session: string): Promise<CloseInfo | n
 
 describe("v2 whole-state frames (D-068.3)", () => {
   it("an honest typist on a large document types steadily and is never told to slow down", async () => {
-    const w = await boot(SHRUNK);
+    const w = await limitedWorld(SHRUNK);
     const t0 = Date.now();
     expect(await typeWholeStates(w, "tab-t-0123456789")).toBeNull();
     console.log(`${FRAMES} whole-state keystrokes of ${bigFile.length} characters in ${Date.now() - t0} ms`);
   }, 180_000);
 
   it("the same typist is throttled when the parse and scan are charged (YJS_V2_CHARGE=full)", async () => {
-    const w = await boot(SHRUNK, { YJS_V2_CHARGE: "full" });
+    const w = await limitedWorld(SHRUNK, { YJS_V2_CHARGE: "full" });
     expect(await typeWholeStates(w, "tab-t-0123456789")).toEqual(SLOW_CLOSE);
   }, 180_000);
 
   it("a client re-sending the same whole state is charged in full: 1013, then 1008 for a session that keeps coming back", async () => {
-    const w = await boot(SHRUNK);
+    const w = await limitedWorld(SHRUNK);
     const projectId = project(w);
     const session = "tab-r-0123456789";
     const resend = async (first: number): Promise<CloseInfo> => {
@@ -551,7 +523,6 @@ const lecture = "Lecture notes. ".repeat(1_500);
 /** A viewer of `link` from `ip`: its socket, and its close if it was refused before any sync (else null). */
 async function viewer(w: World, projectId: string, link: string, name: string, ip: string) {
   const c = connect(w.server, projectId, FILE, { shareToken: link, session: `view-${name}-0123456789`, realIp: ip });
-  conns.push(c);
   return { c, refused: await closedBeforeSync(c) };
 }
 
@@ -586,7 +557,7 @@ async function teacherTypes(w: World, projectId: string, every: number, stop: ()
 
 describe("readers are never locked out as a link class (D-094 amended, X3)", () => {
   it("(a) 200 viewers of one read link from distinct IPs, each reloading about once a minute: none refused", async () => {
-    const w = await boot(COMPRESSED.limits, COMPRESSED.env);
+    const w = await limitedWorld(COMPRESSED.limits, COMPRESSED.env);
     const projectId = project(w, lecture);
     const link = createShareLink(w.db, projectId, w.ownerId, { permission: "read" });
     let done = false;
@@ -601,7 +572,7 @@ describe("readers are never locked out as a link class (D-094 amended, X3)", () 
   }, 180_000);
 
   it("(b) 60 viewers behind ONE IP open at once, then each reloads about once a minute: none refused", async () => {
-    const w = await boot(COMPRESSED.limits, COMPRESSED.env);
+    const w = await limitedWorld(COMPRESSED.limits, COMPRESSED.env);
     const projectId = project(w, lecture);
     const link = createShareLink(w.db, projectId, w.ownerId, { permission: "read" });
     const ips = Array.from({ length: 60 }, () => "203.0.113.7");
@@ -612,7 +583,7 @@ describe("readers are never locked out as a link class (D-094 amended, X3)", () 
   }, 180_000);
 
   it("(c) a single-IP connect loop on a read link is refused and does not starve writers", async () => {
-    const w = await boot([]);
+    const w = await limitedWorld([]);
     const projectId = project(w);
     const link = createShareLink(w.db, projectId, w.ownerId, { permission: "read" });
     let done = false;
