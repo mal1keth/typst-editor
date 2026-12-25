@@ -88,7 +88,7 @@ export const api = {
         headers: { "Content-Type": "application/zip" },
         body: file,
       }),
-    /** Create a project from a .tex file or a .zip of a LaTeX project. `report` lists what wasn't converted. */
+    /** Create a project from a .tex file or a .zip of a LaTeX project. `report` lists what wasn't converted, or was changed. */
     importLatex: (file: Blob, name?: string) =>
       request<LatexImport>(`/projects/import-latex${name ? `?name=${encodeURIComponent(name)}` : ""}`, {
         method: "POST",

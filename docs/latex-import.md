@@ -1,6 +1,6 @@
 # LaTeX import
 
-Someone brings a `.tex` file, or a zip of a LaTeX project, and gets a new project in Typst that compiles in the editor, reads like the original and is pleasant to edit.
+Someone brings a `.tex` file, or a zip of a LaTeX project, and gets a new project in Typst that compiles in the editor, reads like the original and is pleasant to edit. The button is "Import LaTeX" on the documents page, which sends the file to `POST /api/projects/import-latex`. If something didn't convert, the page lists it before the document opens.
 
 ## Build or reuse
 

@@ -193,17 +193,21 @@ export function ProjectList({ onOpenProject }: Props) {
   const [importing, setImporting] = useState<"zip" | "latex" | null>(null);
   /** A LaTeX import with something to tell before the document opens. */
   const [converted, setConverted] = useState<LatexImport | null>(null);
+  const reportId = useId();
+  const mounted = useRef(false);
   const zipInput = useRef<HTMLInputElement>(null);
   const latexInput = useRef<HTMLInputElement>(null);
 
   // Always load afresh: after sign-in the list holds claimed guest documents.
   useEffect(() => {
     let active = true;
+    mounted.current = true;
     void loadProjects().then(() => {
       if (active) setLoaded(true);
     });
     return () => {
       active = false;
+      mounted.current = false;
     };
   }, [loadProjects]);
 
@@ -246,6 +250,11 @@ export function ProjectList({ onOpenProject }: Props) {
     }
   };
 
+  /** One import at a time. */
+  const pickFile = (input: HTMLInputElement | null) => {
+    if (!importing) input?.click();
+  };
+
   const handleFilePicked = async (kind: "zip" | "latex", event: ChangeEvent<HTMLInputElement>) => {
     const file = event.target.files?.[0];
     // Reset so the same file can be picked twice.
@@ -258,9 +267,13 @@ export function ProjectList({ onOpenProject }: Props) {
     try {
       const latex = kind === "latex" ? await api.projects.importLatex(file, name) : null;
       const project = latex ?? (await api.projects.importZip(file, name));
-      void loadProjects();
-      if (latex?.report.length) setConverted(latex);
-      else onOpenProject(project.id);
+      setNewName("");
+      const listed = loadProjects();
+      if (latex?.report.length) {
+        // The first document moves this form, so the report waits for the list.
+        await listed;
+        setConverted(latex);
+      } else if (mounted.current) onOpenProject(project.id);
     } catch (err) {
       setImportError(err);
     } finally {
@@ -274,6 +287,7 @@ export function ProjectList({ onOpenProject }: Props) {
     setRowError(null);
     try {
       await deleteProject(p.id);
+      setConverted((c) => (c?.id === p.id ? null : c));
     } catch {
       setRowError(`Could not delete “${p.name}”. Try again.`);
     }
@@ -300,13 +314,13 @@ export function ProjectList({ onOpenProject }: Props) {
 
   const createForm = (
     <div className={empty ? "mt-10" : "mt-8"}>
-      <form noValidate onSubmit={handleCreate} className="flex flex-col gap-3 sm:flex-row sm:items-end">
+      <form noValidate onSubmit={handleCreate} className="flex flex-col gap-3 sm:flex-row sm:flex-wrap sm:items-end">
         <Field
           label="New document"
           placeholder={DEFAULT_NAME}
           value={newName}
           onChange={(e) => setNewName(e.target.value)}
-          wrapperClassName="sm:flex-1"
+          wrapperClassName="sm:min-w-60 sm:flex-1"
         />
         <Button
           type="submit"
@@ -322,7 +336,7 @@ export function ProjectList({ onOpenProject }: Props) {
           size="lg"
           className="sm:h-12"
           loading={importing === "zip"}
-          onClick={() => zipInput.current?.click()}
+          onClick={() => pickFile(zipInput.current)}
         >
           Import .zip
         </Button>
@@ -332,7 +346,7 @@ export function ProjectList({ onOpenProject }: Props) {
           className="sm:h-12"
           loading={importing === "latex"}
           title="A .tex file, or a .zip of a LaTeX project"
-          onClick={() => latexInput.current?.click()}
+          onClick={() => pickFile(latexInput.current)}
         >
           Import LaTeX
         </Button>
@@ -340,6 +354,7 @@ export function ProjectList({ onOpenProject }: Props) {
           ref={zipInput}
           type="file"
           accept=".zip,application/zip"
+          aria-label="Zip file"
           hidden
           onChange={(e) => void handleFilePicked("zip", e)}
         />
@@ -364,16 +379,20 @@ export function ProjectList({ onOpenProject }: Props) {
       )}
       {importError !== null && (
         <div className="mt-3">
-          <ActionErrorNotice error={importError} fallback="Could not import the file." />
+          <ActionErrorNotice error={importError} fallback="Could not import the file. Try again." />
         </div>
       )}
       {converted && (
-        <Notice tone="warning" className="mt-3">
-          <p>
-            “{converted.name}” was imported, except for what is listed here. The list is also in the document’s
-            files, as import-report.md. <NoticeButton onClick={() => onOpenProject(converted.id)}>Open document</NoticeButton>
+        // Takes the focus rather than being announced, since the list can be long.
+        <Notice tone="warning" className="mt-3 break-words" role="group" aria-live="off" aria-labelledby={reportId}>
+          <p id={reportId}>
+            “{converted.name}” was imported. These parts could not be converted, or were changed. The list is also in
+            the document’s files, as import-report.md.
           </p>
-          <ul className="mt-2 max-h-60 list-disc space-y-1 overflow-y-auto pl-4 break-words">
+          <NoticeButton autoFocus onClick={() => onOpenProject(converted.id)}>
+            Open document
+          </NoticeButton>
+          <ul tabIndex={0} aria-labelledby={reportId} className="mt-2 max-h-60 list-disc space-y-1 overflow-y-auto pl-4">
             {converted.report.map((line) => (
               <li key={line}>{line.split("`").map((part, i) => (i % 2 ? <code key={i}>{part}</code> : part))}</li>
             ))}
