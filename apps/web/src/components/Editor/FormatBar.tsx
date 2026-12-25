@@ -34,21 +34,13 @@ function headingShortcut(n: number): string {
   return IS_MAC ? `⌥⌘${n}` : `Ctrl+Alt+${n}`;
 }
 
-const SWATCH: Record<TypstColour, string> = {
-  red: "#ff4136",
-  orange: "#ff851b",
-  green: "#2ecc40",
-  blue: "#0074d9",
-  purple: "#b10dc9",
-  gray: "#aaaaaa",
-};
-const COLOUR_NAME: Record<TypstColour, string> = {
-  red: "Red",
-  orange: "Orange",
-  green: "Green",
-  blue: "Blue",
-  purple: "Purple",
-  gray: "Gray",
+const COLOURS: Record<TypstColour, { name: string; swatch: string }> = {
+  red: { name: "Red", swatch: "#ff4136" },
+  orange: { name: "Orange", swatch: "#ff851b" },
+  green: { name: "Green", swatch: "#2ecc40" },
+  blue: { name: "Blue", swatch: "#0074d9" },
+  purple: { name: "Purple", swatch: "#b10dc9" },
+  gray: { name: "Gray", swatch: "#aaaaaa" },
 };
 
 const CELL =
@@ -80,16 +72,7 @@ const ICON = {
 
 function Chevron() {
   return (
-    <svg
-      aria-hidden="true"
-      viewBox="0 0 10 10"
-      className="size-2.5"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth={1.5}
-      strokeLinecap="round"
-      strokeLinejoin="round"
-    >
+    <svg {...ICON} viewBox="0 0 10 10" className="size-2.5">
       <path d="M2.25 3.75 5 6.5l2.75-2.75" />
     </svg>
   );
@@ -114,6 +97,14 @@ interface MenuProps {
 
 const GROUP_SEL = '[role="group"]';
 
+const menuItems = (el: Element | null) => Array.from(el?.querySelectorAll<HTMLElement>('[role="menuitem"]') ?? []);
+
+/** Focuses the element `step` places after `from`, round the ends; from none, the first on a step forward. */
+function focusNext(list: HTMLElement[], from: Element | null, step: 1 | -1) {
+  const i = list.indexOf(from as HTMLElement);
+  list[(i + step + list.length) % list.length]?.focus();
+}
+
 function Menu({ label, trigger, panelRef: ref, describedBy, onClose, focusEditor, children }: MenuProps) {
   const [initial] = useState<{ left: number; top: number }>(() => {
     const r = trigger.getBoundingClientRect();
@@ -137,8 +128,10 @@ function Menu({ label, trigger, panelRef: ref, describedBy, onClose, focusEditor
     };
     const w0 = place();
     if (el.offsetWidth !== w0) place();
-    el.querySelector<HTMLElement>('[role="menuitem"]')?.focus({ preventScroll: true });
+    menuItems(el)[0]?.focus({ preventScroll: true });
   }, [trigger, ref]);
+
+  const isOutside = useCallback((t: Node) => !ref.current?.contains(t) && !trigger.contains(t), [ref, trigger]);
 
   // D-031 (a): any non-escape, non-pick close sends focus to the editor only if focus is inside the menu.
   useEffect(() => {
@@ -147,13 +140,10 @@ function Menu({ label, trigger, panelRef: ref, describedBy, onClose, focusEditor
       onClose();
     };
     const down = (e: MouseEvent | TouchEvent) => {
-      const t = e.target as Node;
-      if (ref.current?.contains(t) || trigger.contains(t)) return;
-      closeOther();
+      if (isOutside(e.target as Node)) closeOther();
     };
     const scroll = (e: Event) => {
-      if (ref.current && e.target instanceof Node && ref.current.contains(e.target)) return;
-      closeOther();
+      if (!(e.target instanceof Node && ref.current?.contains(e.target))) closeOther();
     };
     document.addEventListener("mousedown", down);
     document.addEventListener("touchstart", down);
@@ -165,54 +155,36 @@ function Menu({ label, trigger, panelRef: ref, describedBy, onClose, focusEditor
       window.removeEventListener("scroll", scroll, true);
       window.removeEventListener("resize", closeOther);
     };
-  }, [trigger, onClose, focusEditor, ref]);
+  }, [isOutside, onClose, focusEditor, ref]);
 
   const onKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
-    if (e.key === "Escape") {
+    if (e.key === "Escape" || e.key === "Tab") {
       e.preventDefault();
-      e.stopPropagation();
+      if (e.key === "Escape") e.stopPropagation();
       trigger.focus();
       onClose();
       return;
     }
-    if (e.key === "Tab") {
-      e.preventDefault();
-      trigger.focus();
-      onClose();
-      return;
-    }
-    const active = document.activeElement as HTMLElement | null;
+    const active = document.activeElement;
     const group = active?.closest<HTMLElement>(GROUP_SEL) ?? null;
     if (group && ref.current?.contains(group) && (e.key === "ArrowLeft" || e.key === "ArrowRight")) {
       e.preventDefault();
-      const sw = Array.from(group.querySelectorAll<HTMLElement>('[role="menuitem"]'));
-      const i = sw.indexOf(active as HTMLElement);
-      const n = e.key === "ArrowRight" ? (i + 1) % sw.length : (i - 1 + sw.length) % sw.length;
-      sw[n].focus();
+      focusNext(menuItems(group), active, e.key === "ArrowRight" ? 1 : -1);
       return;
     }
     if (e.key !== "ArrowDown" && e.key !== "ArrowUp") return;
     e.preventDefault();
     // The swatch group is a single stop in vertical navigation.
-    const stops = Array.from(ref.current?.querySelectorAll<HTMLElement>('[role="menuitem"]') ?? []).filter(
-      (it) => {
-        const g = it.closest(GROUP_SEL);
-        return !g || g.querySelector('[role="menuitem"]') === it;
-      },
-    );
-    if (stops.length === 0) return;
-    const cur = group ? (group.querySelector('[role="menuitem"]') as HTMLElement) : active;
-    const i = stops.indexOf(cur as HTMLElement);
-    const next = e.key === "ArrowDown" ? (i + 1) % stops.length : (i - 1 + stops.length) % stops.length;
-    stops[next].focus();
+    const stops = menuItems(ref.current).filter((it) => {
+      const g = it.closest(GROUP_SEL);
+      return !g || menuItems(g)[0] === it;
+    });
+    focusNext(stops, group ? menuItems(group)[0] : active, e.key === "ArrowDown" ? 1 : -1);
   };
 
   // D-031 (b): focus moving outside the menu and its trigger closes it (focus already left, so leave it alone).
   const onBlur = (e: React.FocusEvent<HTMLDivElement>) => {
-    const to = e.relatedTarget as Node | null;
-    if (!to) return;
-    if (ref.current?.contains(to) || trigger.contains(to)) return;
-    onClose();
+    if (e.relatedTarget && isOutside(e.relatedTarget)) onClose();
   };
 
   return createPortal(
@@ -233,6 +205,13 @@ function Menu({ label, trigger, panelRef: ref, describedBy, onClose, focusEditor
   );
 }
 
+/** A letter as a button's icon. */
+const Glyph = ({ className, children }: { className: string; children: ReactNode }) => (
+  <span aria-hidden="true" className={className}>
+    {children}
+  </span>
+);
+
 const Separator = () => <div aria-hidden="true" className="my-1 h-px bg-hairline" />;
 
 export function FormatBar({ getView }: { getView: () => EditorView | null }) {
@@ -241,21 +220,13 @@ export function FormatBar({ getView }: { getView: () => EditorView | null }) {
   const [menu, setMenu] = useState<MenuState | null>(null);
 
   const [notice, setNotice] = useState("");
-  const noticeTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const noticeTimer = useRef<ReturnType<typeof setTimeout>>(undefined);
   const showRefusal = useCallback((reason: string = "") => {
-    if (noticeTimer.current) clearTimeout(noticeTimer.current);
+    clearTimeout(noticeTimer.current);
     setNotice(refusalMessage(reason));
-    noticeTimer.current = setTimeout(() => {
-      noticeTimer.current = null;
-      setNotice("");
-    }, 3000);
+    noticeTimer.current = setTimeout(() => setNotice(""), 3000);
   }, []);
-  useEffect(
-    () => () => {
-      if (noticeTimer.current) clearTimeout(noticeTimer.current);
-    },
-    [],
-  );
+  useEffect(() => () => clearTimeout(noticeTimer.current), []);
   useEffect(() => {
     const onRefused = (e: Event) => {
       const dom = getView()?.dom;
@@ -288,9 +259,9 @@ export function FormatBar({ getView }: { getView: () => EditorView | null }) {
   const closeMenu = useCallback(() => setMenu(null), []);
   const focusEditor = useCallback(() => getView()?.focus(), [getView]);
 
-  const pick = (fn: () => void) => {
+  const pick = (fn: FormatFn) => {
     setMenu(null);
-    fn();
+    runFormat(fn);
   };
 
   const openMenu = (kind: MenuKind, trigger: HTMLElement) => {
@@ -303,20 +274,16 @@ export function FormatBar({ getView }: { getView: () => EditorView | null }) {
     setMenu({ kind, trigger, labels });
   };
 
-  const buttons = () => Array.from(barRef.current?.querySelectorAll<HTMLButtonElement>("button[data-cell]") ?? []);
-
   const onBarKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
-    const list = buttons();
-    const i = list.indexOf(document.activeElement as HTMLButtonElement);
-    if (i < 0) return;
-    let n = -1;
-    if (e.key === "ArrowRight") n = (i + 1) % list.length;
-    else if (e.key === "ArrowLeft") n = (i - 1 + list.length) % list.length;
-    else if (e.key === "Home") n = 0;
-    else if (e.key === "End") n = list.length - 1;
-    if (n < 0) return;
+    const list = Array.from(barRef.current?.querySelectorAll<HTMLButtonElement>("button[data-cell]") ?? []);
+    const focused = document.activeElement;
+    if (!list.includes(focused as HTMLButtonElement)) return;
+    if (e.key === "ArrowRight") focusNext(list, focused, 1);
+    else if (e.key === "ArrowLeft") focusNext(list, focused, -1);
+    else if (e.key === "Home") list[0].focus();
+    else if (e.key === "End") list.at(-1)!.focus();
+    else return;
     e.preventDefault();
-    list[n].focus();
   };
 
   let idx = 0;
@@ -348,13 +315,27 @@ export function FormatBar({ getView }: { getView: () => EditorView | null }) {
     );
   };
 
-  const menuItem = (label: ReactNode, onPick: () => void, hint?: string, cls?: string) => (
+  const formatCell = (label: string, key: string | null, fn: FormatFn, icon: ReactNode) =>
+    cell(label, key, () => runFormat(fn), icon);
+  const menuCell = (label: string, kind: MenuKind, letter: ReactNode) =>
+    cell(
+      label,
+      null,
+      (e) => openMenu(kind, e.currentTarget),
+      <>
+        {letter}
+        <Chevron />
+      </>,
+      kind,
+    );
+
+  const menuItem = (label: ReactNode, fn: FormatFn, hint?: string) => (
     <button
       type="button"
       role="menuitem"
       onMouseDown={(e) => e.preventDefault()}
-      onClick={() => pick(onPick)}
-      className={cx(ITEM, cls)}
+      onClick={() => pick(fn)}
+      className={ITEM}
     >
       {label}
       {hint && <span className="text-[12px] text-subtle">{hint}</span>}
@@ -383,7 +364,7 @@ export function FormatBar({ getView }: { getView: () => EditorView | null }) {
       <>
         {styleItems.map(([l, fn]) => (
           <span key={l} className="contents">
-            {menuItem(l, () => runFormat(fn))}
+            {menuItem(l, fn)}
           </span>
         ))}
         <Separator />
@@ -396,16 +377,16 @@ export function FormatBar({ getView }: { getView: () => EditorView | null }) {
               key={c}
               type="button"
               role="menuitem"
-              aria-label={COLOUR_NAME[c]}
-              title={COLOUR_NAME[c]}
+              aria-label={COLOURS[c].name}
+              title={COLOURS[c].name}
               onMouseDown={(e) => e.preventDefault()}
-              onClick={() => pick(() => runFormat((s) => setTextColour(s, c)))}
+              onClick={() => pick((s) => setTextColour(s, c))}
               className={SWATCH_BTN}
             >
               <span
                 aria-hidden="true"
                 className="size-3.5 rounded-full shadow-[inset_0_0_0_1px_var(--hairline)] pointer-coarse:size-4"
-                style={{ backgroundColor: SWATCH[c] }}
+                style={{ backgroundColor: COLOURS[c].swatch }}
               />
             </button>
           ))}
@@ -416,14 +397,14 @@ export function FormatBar({ getView }: { getView: () => EditorView | null }) {
     menuLabel = "Heading";
     menuBody = headings.map(([l, n, w]) => (
       <span key={n} className="contents">
-        {menuItem(<span className={w}>{l}</span>, () => runFormat((s) => setHeading(s, n)), headingShortcut(n))}
+        {menuItem(<span className={w}>{l}</span>, (s) => setHeading(s, n), headingShortcut(n))}
       </span>
     ));
   } else if (menu?.kind === "ref") {
     menuLabel = "Reference";
     menuBody = (
       <>
-        {menuItem("Insert @", () => runFormat((s) => insertReference(s, null)))}
+        {menuItem("Insert @", (s) => insertReference(s, null))}
         <Separator />
         {menu.labels.length === 0 ? (
           <>
@@ -443,9 +424,7 @@ export function FormatBar({ getView }: { getView: () => EditorView | null }) {
         ) : (
           menu.labels.map((l) => (
             <span key={l} className="contents">
-              {menuItem(<span className="min-w-0 truncate font-mono">@{l}</span>, () =>
-                runFormat((s) => insertReference(s, l)),
-              )}
+              {menuItem(<span className="min-w-0 truncate font-mono">@{l}</span>, (s) => insertReference(s, l))}
             </span>
           ))
         )}
@@ -463,63 +442,23 @@ export function FormatBar({ getView }: { getView: () => EditorView | null }) {
       onKeyDown={onBarKeyDown}
       className="flex items-center gap-1.5 overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden [mask-image:linear-gradient(to_right,#000_calc(100%_-_24px),transparent)]"
     >
+      <div className={GROUP}>{menuCell("Text style", "style", <Glyph className="font-medium">Ag</Glyph>)}</div>
       <div className={GROUP}>
-        {cell(
-          "Text style",
-          null,
-          (e) => openMenu("style", e.currentTarget),
-          <>
-            <span aria-hidden="true" className="font-medium">
-              Ag
-            </span>
-            <Chevron />
-          </>,
-          "style",
-        )}
-      </div>
-      <div className={GROUP}>
-        {cell(
-          "Bold",
-          shortcut("b"),
-          () => runFormat(bold),
-          <span aria-hidden="true" className="font-bold">
-            B
-          </span>,
-        )}
-        {cell(
-          "Italic",
-          shortcut("i"),
-          () => runFormat(italic),
-          <span aria-hidden="true" className="font-mono font-medium italic">
-            I
-          </span>,
-        )}
-        {cell(
+        {formatCell("Bold", shortcut("b"), bold, <Glyph className="font-bold">B</Glyph>)}
+        {formatCell("Italic", shortcut("i"), italic, <Glyph className="font-mono font-medium italic">I</Glyph>)}
+        {formatCell(
           "Underline",
           shortcut("u"),
-          () => runFormat(underline),
-          <span aria-hidden="true" className="font-medium underline decoration-[1.5px] underline-offset-[2.5px]">
-            U
-          </span>,
+          underline,
+          <Glyph className="font-medium underline decoration-[1.5px] underline-offset-[2.5px]">U</Glyph>,
         )}
       </div>
       <div className={GROUP}>
-        {cell(
-          "Heading",
-          null,
-          (e) => openMenu("heading", e.currentTarget),
-          <>
-            <span aria-hidden="true" className="font-semibold">
-              H
-            </span>
-            <Chevron />
-          </>,
-          "heading",
-        )}
-        {cell(
+        {menuCell("Heading", "heading", <Glyph className="font-semibold">H</Glyph>)}
+        {formatCell(
           "Bullet list",
           null,
-          () => runFormat((s) => toggleList(s, "-")),
+          (s) => toggleList(s, "-"),
           <svg {...ICON}>
             <path d="M6.5 4h7M6.5 8h7M6.5 12h7" />
             <circle cx="3" cy="4" r="1.1" fill="currentColor" stroke="none" />
@@ -527,53 +466,39 @@ export function FormatBar({ getView }: { getView: () => EditorView | null }) {
             <circle cx="3" cy="12" r="1.1" fill="currentColor" stroke="none" />
           </svg>,
         )}
-        {cell(
+        {formatCell(
           "Numbered list",
           null,
-          () => runFormat((s) => toggleList(s, "+")),
+          (s) => toggleList(s, "+"),
           <svg {...ICON}>
             <path d="M7 4h6.5M7 8h6.5M7 12h6.5" />
             <path d="M2.4 3.1 3.5 2.5v3.4" strokeWidth={1.2} />
             <path d="M2.3 10.6c.2-.6.7-.9 1.3-.9.7 0 1.2.4 1.2 1 0 .5-.3.8-.8 1.3l-1.6 1.5h2.5" strokeWidth={1.2} />
           </svg>,
         )}
-        {cell(
+        {formatCell(
           "Math",
           null,
-          () => runFormat(math),
+          math,
           <svg {...ICON}>
             <path d="M11.75 4.75V3.5h-7.5L8.5 8l-4.25 4.5h7.5v-1.25" />
           </svg>,
         )}
-        {cell(
+        {formatCell(
           "Code",
           null,
-          () => runFormat(toggleRaw),
+          toggleRaw,
           <svg {...ICON}>
             <path d="M5.5 4.5 2 8l3.5 3.5M10.5 4.5 14 8l-3.5 3.5" />
           </svg>,
         )}
-        {cell(
-          "Reference",
-          null,
-          (e) => openMenu("ref", e.currentTarget),
-          <>
-            <span aria-hidden="true" className="font-medium">
-              @
-            </span>
-            <Chevron />
-          </>,
-          "ref",
-        )}
+        {menuCell("Reference", "ref", <Glyph className="font-medium">@</Glyph>)}
       </div>
       <div className={GROUP}>
         {cell(
           "Comment",
           shortcut("/"),
-          () =>
-            withView((v) => {
-              toggleCommentIsolated(v);
-            }),
+          () => withView(toggleCommentIsolated),
           <svg {...ICON}>
             <path d="M4.25 13 7.75 3M8.25 13l3.5-10" />
           </svg>,
