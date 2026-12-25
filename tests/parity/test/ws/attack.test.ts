@@ -27,8 +27,9 @@
 //
 // Seeding (plan §8): the file starts empty, and a seeder tab (its own account, so the attacker's budget is untouched)
 // installs the shape's base and prelude over the socket, waiting for each to be saved.
-import { execFileSync } from "node:child_process";
+import { execFileSync, fork, type ChildProcess } from "node:child_process";
 import { appendFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import * as Y from "yjs";
 import { authCookie } from "../../src/auth.js";
@@ -36,7 +37,8 @@ import { addCollaborator, createProject, createShareLink, createUser, openDb, ty
 import { startServer, stopAll, type TestServer } from "../../src/server.js";
 import { TARGET } from "../../src/target.js";
 import { connectV3, savedUpTo3, updateV3, type V3Conn } from "../../src/ws3.js";
-import { connect, docText, syncDoc, until, updateFrame, type ServerMsg, type WsConn } from "../../src/ws.js";
+import type { TypistMessage } from "../../src/typist.js";
+import { connect, docText, syncDoc, until, updateFrame, type CloseInfo, type ServerMsg, type WsConn } from "../../src/ws.js";
 import {
   accumulated,
   bisectingOriginSplits,
@@ -297,18 +299,15 @@ afterAll(async () => {
 });
 
 /**
- * An honest typist and a reader on a document of their own: one keystroke at a time, every 50 ms, each timed from its
- * send to the reader's relay of it.
+ * An honest typist and a reader on a document of their own, in their own process (src/typist.ts): one keystroke at a
+ * time, every 50 ms, each timed from its send to the reader's relay of it.
  */
 class Typist {
   readonly rtts: number[] = [];
   readonly at: number[] = [];
-  private running = true;
-  private loop: Promise<void> | undefined;
-  closed: { code: number; reason: string } | null = null;
-  private typist!: WsConn;
-  private reader!: WsConn;
-  private doc!: Y.Doc;
+  closed: CloseInfo | null = null;
+  private child!: ChildProcess;
+  private typed!: Promise<string>;
   private projectId!: string;
   private cookie!: string;
 
@@ -318,31 +317,27 @@ class Typist {
     const owner = createUser(this.w.db, "Typist");
     this.cookie = await authCookie(owner);
     this.projectId = createProject(this.w.server, this.w.db, owner, { "notes.typ": "" });
-    this.typist = open(this.w, this.projectId, this.cookie, "typist", "notes.typ");
-    this.reader = open(this.w, this.projectId, this.cookie, "reader", "notes.typ");
-    this.doc = syncDoc(await this.typist.next("sync", { ms: 30_000 }));
-    await this.reader.next("sync", { ms: 30_000 });
-    void this.typist.closed.then((c) => (this.closed ??= c));
-    void this.reader.closed.then((c) => (this.closed ??= c));
-    this.loop = this.run();
-  }
-
-  private async run(): Promise<void> {
-    let seq = 0;
-    while (this.running && this.closed === null) {
-      seq++;
-      const after = this.reader.messages.length;
-      const t0 = performance.now();
-      typeInto(this.typist, this.doc, this.doc.getText("content").length, `${seq % 10}`, seq);
-      try {
-        await this.reader.next("update", { after, ms: 60_000 });
-      } catch {
-        break;
-      }
-      this.rtts.push(performance.now() - t0);
-      this.at.push(t0);
-      await sleep(50);
-    }
+    const config = JSON.stringify({ wsBase: this.w.server.wsBase, projectId: this.projectId, cookie: this.cookie });
+    this.child = fork(fileURLToPath(new URL("../../src/typist.ts", import.meta.url)), [config], { execArgv: ["--import", "tsx"] });
+    await new Promise<void>((ready, failed) => {
+      this.typed = new Promise((stopped, crashed) => {
+        this.child.on("message", (m: TypistMessage) => {
+          if (m.type === "ready") ready();
+          else if (m.type === "closed") this.closed = m.closed;
+          else if (m.type === "stopped") stopped(m.typed);
+          else {
+            this.rtts.push(m.ms);
+            this.at.push(m.at - performance.timeOrigin);
+          }
+        });
+        this.child.once("exit", (code) => {
+          const e = new Error(`the typist's process exited (${code}) before it was stopped`);
+          failed(e);
+          crashed(e);
+        });
+      });
+      this.typed.catch(() => {}); // `stop` reports it
+    });
   }
 
   /** The round trips of keystrokes sent in [from, to). */
@@ -351,9 +346,8 @@ class Typist {
   }
 
   async stop(): Promise<{ text: string; typed: string }> {
-    this.running = false;
-    await this.loop;
-    const typed = docText(this.doc);
+    if (this.child.connected) this.child.send("stop");
+    const typed = await this.typed;
     await until(async () => (await peek(this.w, this.projectId, this.cookie, "notes.typ")).text === typed, "the typist's text", 20_000);
     return { text: (await peek(this.w, this.projectId, this.cookie, "notes.typ")).text, typed };
   }

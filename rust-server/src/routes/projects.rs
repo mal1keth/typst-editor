@@ -143,7 +143,7 @@ pub(crate) fn project_value(row: &ProjectRow) -> Result<Value, AppError> {
 pub(crate) async fn load_project(state: &AppState, id: &str) -> Result<ProjectRow, AppError> {
     let id = id.to_owned();
     let row = state.db.call(move |c| Ok(get_project(c, &id)?)).await?;
-    row.ok_or_else(|| AppError::json(StatusCode::NOT_FOUND, "Project not found"))
+    row.ok_or_else(AppError::project_not_found)
 }
 
 /// Record a history entry; a failure is logged and ignored (Node: best effort).
@@ -440,7 +440,7 @@ async fn put_file(
     let file_path = file_path_from(&uri, &id, "files")?;
     check_path_length(&file_path)?;
     // D-301: one guard for the flush, the write and the reload (shared with the flush, D-095).
-    let guard = Arc::new(state.project_locks.lock(&id).await);
+    let guard = state.lock_project(&id).await?;
     // Unsaved edits reach the disk and history first, so the disk copy below is current.
     state.collab.flush_locked(&guard, &id, Some(&file_path)).await;
     let content = field(&body, "content")?;
@@ -506,7 +506,7 @@ async fn create_file(
     };
     check_path_length(&file_path)?;
     // D-301: the reload below runs under this guard.
-    let guard = Arc::new(state.project_locks.lock(&id).await);
+    let guard = state.lock_project(&id).await?;
     // D-315.1, D-308: a dirty open document reaches the disk and history first; then anything at
     // the path (file or folder) is a 409 before anything is written (creating never overwrites).
     state.collab.flush_locked(&guard, &id, Some(&file_path)).await;
@@ -562,7 +562,7 @@ async fn delete_file(
     let s = authorize(&state, &headers, &id, Permission::Write).await?;
     let file_path = file_path_from(&uri, &id, "files")?;
     // Shared with the flush (D-095): a save never outlives it unguarded.
-    let _guard = Arc::new(state.project_locks.lock(&id).await);
+    let _guard = state.lock_project(&id).await?;
     // Save unsaved edits first so history gets the final text (§2.6).
     state.collab.flush_locked(&_guard, &id, Some(&file_path)).await;
     // A folder is removed recursively (D-009 K2-BUG-2); Node answers 500 reading it as text.

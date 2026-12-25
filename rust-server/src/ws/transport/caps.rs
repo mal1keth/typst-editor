@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 pub(crate) use crate::ws::route::Refusal;
-use crate::ws::ceilings::{MemoryLedger, WaitingBytes};
+use crate::ws::ceilings::{LedgerBytes, MemoryLedger};
 use crate::ws::protocol::CLOSE_TRY_AGAIN;
 
 const IP_REASON: &str = "Too many connections from your network; try again later";
@@ -84,7 +84,7 @@ pub(crate) struct SocketSlot {
     shared: bool,
     /// The project or the identity it counts toward.
     key: String,
-    _charge: Option<WaitingBytes>,
+    _charge: Option<LedgerBytes>,
 }
 
 impl Drop for SocketSlot {
