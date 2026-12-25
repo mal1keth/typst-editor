@@ -2,8 +2,6 @@
 
 Someone brings a `.tex` file, or a zip of a LaTeX project, and gets a new project in Typst that compiles in the editor, reads like the original and is pleasant to edit.
 
-Status: the converter and its server route, `POST /api/projects/import-latex`, are here. The screen follows.
-
 ## Build or reuse
 
 We write our own converter. What was compared:

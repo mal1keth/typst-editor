@@ -1,6 +1,6 @@
 import { useEffect, useId, useMemo, useRef, useState, type ChangeEvent, type FormEvent, type ReactNode } from "react";
 import { Link } from "react-router";
-import { api, type ProjectWithRole } from "@/lib/api";
+import { api, type LatexImport, type ProjectWithRole } from "@/lib/api";
 import { formatServerDate, parseServerDate } from "@/lib/dates";
 import { useProjectStore } from "@/stores/projectStore";
 import { useAuthStore } from "@/stores/authStore";
@@ -12,7 +12,7 @@ import { ActionErrorNotice } from "@/components/Templates/ActionErrorNotice";
 import { GuestBar } from "@/components/Layout/GuestBar";
 import { Button, ButtonLink } from "@/components/ui/Button";
 import { Field } from "@/components/ui/Field";
-import { Notice } from "@/components/ui/Notice";
+import { Notice, NoticeButton } from "@/components/ui/Notice";
 import { cx } from "@/components/ui/cx";
 
 interface Props {
@@ -190,8 +190,11 @@ export function ProjectList({ onOpenProject }: Props) {
   const [showSettings, setShowSettings] = useState(false);
   const [showImport, setShowImport] = useState(false);
   const [importError, setImportError] = useState<unknown>(null);
-  const [importingZip, setImportingZip] = useState(false);
+  const [importing, setImporting] = useState<"zip" | "latex" | null>(null);
+  /** A LaTeX import with something to tell before the document opens. */
+  const [converted, setConverted] = useState<LatexImport | null>(null);
   const zipInput = useRef<HTMLInputElement>(null);
+  const latexInput = useRef<HTMLInputElement>(null);
 
   // Always load afresh: after sign-in the list holds claimed guest documents.
   useEffect(() => {
@@ -243,21 +246,25 @@ export function ProjectList({ onOpenProject }: Props) {
     }
   };
 
-  const handleZipPicked = async (event: ChangeEvent<HTMLInputElement>) => {
+  const handleFilePicked = async (kind: "zip" | "latex", event: ChangeEvent<HTMLInputElement>) => {
     const file = event.target.files?.[0];
     // Reset so the same file can be picked twice.
     event.target.value = "";
     if (!file) return;
-    setImportingZip(true);
+    setImporting(kind);
     setImportError(null);
+    setConverted(null);
+    const name = newName.trim() || undefined;
     try {
-      const project = await api.projects.importZip(file, newName.trim() || undefined);
+      const latex = kind === "latex" ? await api.projects.importLatex(file, name) : null;
+      const project = latex ?? (await api.projects.importZip(file, name));
       void loadProjects();
-      onOpenProject(project.id);
+      if (latex?.report.length) setConverted(latex);
+      else onOpenProject(project.id);
     } catch (err) {
       setImportError(err);
     } finally {
-      setImportingZip(false);
+      setImporting(null);
     }
   };
 
@@ -314,17 +321,35 @@ export function ProjectList({ onOpenProject }: Props) {
           variant="secondary"
           size="lg"
           className="sm:h-12"
-          loading={importingZip}
+          loading={importing === "zip"}
           onClick={() => zipInput.current?.click()}
         >
           Import .zip
+        </Button>
+        <Button
+          variant="secondary"
+          size="lg"
+          className="sm:h-12"
+          loading={importing === "latex"}
+          title="A .tex file, or a .zip of a LaTeX project"
+          onClick={() => latexInput.current?.click()}
+        >
+          Import LaTeX
         </Button>
         <input
           ref={zipInput}
           type="file"
           accept=".zip,application/zip"
           hidden
-          onChange={(e) => void handleZipPicked(e)}
+          onChange={(e) => void handleFilePicked("zip", e)}
+        />
+        <input
+          ref={latexInput}
+          type="file"
+          accept=".tex,.zip,application/zip"
+          aria-label="LaTeX file"
+          hidden
+          onChange={(e) => void handleFilePicked("latex", e)}
         />
         {canImport && (
           <Button variant="secondary" size="lg" className="sm:h-12" onClick={() => setShowImport(true)}>
@@ -339,8 +364,21 @@ export function ProjectList({ onOpenProject }: Props) {
       )}
       {importError !== null && (
         <div className="mt-3">
-          <ActionErrorNotice error={importError} fallback="Could not import the archive." />
+          <ActionErrorNotice error={importError} fallback="Could not import the file." />
         </div>
+      )}
+      {converted && (
+        <Notice tone="warning" className="mt-3">
+          <p>
+            “{converted.name}” was imported, except for what is listed here. The list is also in the document’s
+            files, as import-report.md. <NoticeButton onClick={() => onOpenProject(converted.id)}>Open document</NoticeButton>
+          </p>
+          <ul className="mt-2 max-h-60 list-disc space-y-1 overflow-y-auto pl-4 break-words">
+            {converted.report.map((line) => (
+              <li key={line}>{line.split("`").map((part, i) => (i % 2 ? <code key={i}>{part}</code> : part))}</li>
+            ))}
+          </ul>
+        </Notice>
       )}
     </div>
   );

@@ -57,6 +57,8 @@ const filePath = (projectId: string, path: string) =>
   `/projects/${projectId}/files/${encodeFilePath(path)}`;
 const githubPath = (projectId: string, action: string) =>
   `/github/projects/${projectId}/github/${action}`;
+export type LatexImport = Project & { report: string[] };
+
 const templatePath = (slug: string, rest: string) => `/templates/${encodeURIComponent(slug)}/${rest}`;
 
 export const api = {
@@ -84,6 +86,13 @@ export const api = {
       request<Project>(`/projects/import-zip${name ? `?name=${encodeURIComponent(name)}` : ""}`, {
         method: "POST",
         headers: { "Content-Type": "application/zip" },
+        body: file,
+      }),
+    /** Create a project from a .tex file or a .zip of a LaTeX project. `report` lists what wasn't converted. */
+    importLatex: (file: Blob, name?: string) =>
+      request<LatexImport>(`/projects/import-latex${name ? `?name=${encodeURIComponent(name)}` : ""}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/octet-stream" },
         body: file,
       }),
     /** Download every file of a project as a .zip, named by the server. */
