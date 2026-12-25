@@ -55,7 +55,7 @@ describe("edit history recording", () => {
     ]);
     const group = await asU("GET", `/api/projects/${P}/history/group/${g}`);
     expect(group.status).toBe(200);
-    expect(group.json()).toEqual({
+    expect(group.json()).toMatchObject({
       groupId: g,
       entries: [{ filePath: "a.typ", diffType: "create", unifiedDiff: diff, tooLarge: false }],
     });

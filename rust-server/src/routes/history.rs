@@ -4,7 +4,7 @@ use std::collections::HashMap;
 
 use axum::extract::{OriginalUri, Path, Query, State};
 use axum::http::HeaderMap;
-use axum::routing::get;
+use axum::routing::{get, post};
 use axum::{Json, Router};
 use rusqlite::params;
 use serde_json::{json, Value};
@@ -13,7 +13,7 @@ use crate::auth::session::authorize;
 use crate::db::models::Permission;
 use crate::error::AppError;
 use crate::history::group_files;
-use crate::routes::projects::{project_id_from_uri, raw_tail};
+use crate::routes::projects::{project_id_from_uri, raw_tail, revert_file};
 use crate::security::paths::decode_path_tail;
 use crate::state::AppState;
 
@@ -23,6 +23,7 @@ pub fn router() -> Router<AppState> {
         .route("/api/projects/{project_id}/history/group/{group_id}", get(group_detail))
         .route("/api/projects/{project_id}/history/file/{*path}", get(file_history))
         .route("/api/projects/{project_id}/history/file/", get(file_history))
+        .route("/api/projects/{project_id}/history/revert", post(revert_file))
 }
 
 /// JS `parseInt(s)` for base 10: leading whitespace, optional sign, digits; None is NaN.
@@ -96,7 +97,7 @@ async fn list_history(
                  LEFT JOIN users u ON h.user_id = u.id
                  WHERE h.project_id = ?1
                  GROUP BY h.group_id
-                 ORDER BY last_edit_at DESC
+                 ORDER BY last_edit_at DESC, MAX(h.rowid) DESC
                  LIMIT ?2 OFFSET ?3",
             )?;
             let mut files_stmt = c.prepare(
@@ -143,7 +144,12 @@ async fn group_detail(
     let files = group_files(&state.db, project_id, group_id.clone(), q.remove("path")).await?;
     let entries: Vec<Value> = files
         .into_iter()
-        .map(|f| json!({ "filePath": f.path, "diffType": f.diff_type, "unifiedDiff": f.diff, "tooLarge": f.too_large }))
+        .map(|f| {
+            json!({
+                "filePath": f.path, "diffType": f.diff_type, "unifiedDiff": f.diff, "tooLarge": f.too_large,
+                "before": f.before, "after": f.after, "interrupted": f.interrupted,
+            })
+        })
         .collect();
     Ok(Json(json!({ "groupId": group_id, "entries": entries })))
 }
@@ -175,7 +181,7 @@ async fn file_history(
                  LEFT JOIN users u ON eh.user_id = u.id
                  WHERE eh.project_id = ?1 AND ehf.file_path = ?2
                  GROUP BY eh.group_id
-                 ORDER BY last_edit_at DESC
+                 ORDER BY last_edit_at DESC, MAX(eh.rowid) DESC
                  LIMIT ?3",
             )?;
             let rows: Vec<Value> = stmt
