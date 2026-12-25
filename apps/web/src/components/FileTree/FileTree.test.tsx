@@ -25,11 +25,12 @@ const row = (name: string) => button(name).closest<HTMLElement>("[draggable]")!;
 const rows = () => [...host.querySelectorAll(".truncate")].map((n) => n.textContent);
 const labelled = (label: string) => host.querySelector<HTMLInputElement>(`[aria-label="${label}"]`)!;
 const click = (el: Element) => act(async () => (el as HTMLElement).click());
-const fire = (el: Element, type: string, init: object = {}) =>
-  act(async () => {
-    const e = new window.MouseEvent(type, { bubbles: true, cancelable: true, clientX: 7, clientY: 9 });
-    el.dispatchEvent(Object.assign(e, init));
-  });
+/** Sends a mouse or drag event; true if the tree took it over from the browser. */
+const fire = async (el: Element, type: string, init: object = {}) => {
+  const e = new window.MouseEvent(type, { bubbles: true, cancelable: true, clientX: 7, clientY: 9 });
+  await act(async () => void el.dispatchEvent(Object.assign(e, init)));
+  return e.defaultPrevented;
+};
 const key = (el: Element, name: string) =>
   act(async () => void el.dispatchEvent(new window.KeyboardEvent("keydown", { key: name, bubbles: true })));
 const fill = (el: HTMLInputElement, value: string) =>
@@ -130,7 +131,9 @@ describe("FileTree", () => {
 
   it("only opens files when that is all the visitor may do", async () => {
     await act(async () => root.render(<FileTree files={entries} activeFilePath={null} mainFile="main.typ" onSelectFile={on.onSelectFile} />));
-    await fire(button("b.typ"), "contextmenu");
+    await click(button("b.typ"));
+    expect(on.onSelectFile.mock.calls).toEqual([["b.typ"]]);
+    expect(await fire(button("b.typ"), "contextmenu")).toBe(false);
     expect(host.querySelector(".fixed")).toBeNull();
     expect(host.querySelector('[draggable="true"], input, h2 + div')).toBeNull();
     expect(button("b.typ").querySelector("span")!.title).toBe("");
@@ -200,26 +203,31 @@ describe("FileTree", () => {
 
   it("moves a dragged row into a folder, but not into itself or where it already is", async () => {
     await render();
-    const drag = async (name: string, target: Element) => {
+    const top = row("b.typ").parentElement!;
+    const marked = (el: Element) => el.className.includes("outline-ink/30") || el.className.includes("bg-ink/[.04]");
+    /** Drags a row onto another; the browser only drops where `dragover` was taken. */
+    const drag = async (name: string, target: Element, folder = target) => {
       const t = transfer();
       await fire(row(name), "dragstart", t);
-      await fire(target, "dragover", t);
-      const shown = target.className.includes("outline-ink/30") || target.className.includes("bg-ink/[.04]");
-      await fire(target, "drop", t);
+      const taken = await fire(target, "dragover", t);
+      const shown = marked(folder);
+      if (shown && target !== top) expect(t.dataTransfer.dropEffect).toBe("move");
+      if (taken) await fire(target, "drop", t);
       await fire(row(name), "dragend", t);
       return shown;
     };
     expect(await drag("b.typ", row("chapters"))).toBe(true);
-    expect(await drag("chapters", row("deep"))).toBe(false);
-    expect(await drag("one.typ", row("two.typ"))).toBe(false);
-    expect(await drag("one.typ", row("chapters"))).toBe(false);
-    const top = row("b.typ").parentElement!;
+    expect(await drag("one.typ", row("two.typ"), row("deep"))).toBe(true);
     expect(await drag("one.typ", top)).toBe(true);
+    // Refused by the row, these fall through to the list, which is the top folder.
+    expect(await drag("chapters", row("deep"))).toBe(false);
+    expect(await drag("one.typ", row("chapters"))).toBe(false);
     expect(on.onMoveFile.mock.calls).toEqual([
       ["b.typ", "chapters/b.typ"],
       ["chapters/one.typ", "chapters/deep/one.typ"],
       ["chapters/one.typ", "one.typ"],
     ]);
+    expect(marked(top)).toBe(false);
     expect(host.innerHTML).not.toContain("outline-ink/30");
   });
 
