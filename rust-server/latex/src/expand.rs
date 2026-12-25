@@ -7,15 +7,16 @@ use std::time::Instant;
 
 use crate::names;
 use crate::project::Project;
-use crate::token::{plain, split, unbraced, Cat, Pos, Reader, Tok, Token};
+use crate::token::{plain, source, split, unbraced, Cat, Pos, Reader, Tok, Token};
 use crate::{Limits, Report};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Arg {
     Must,
-    /// `[...]` with a default; None is xparse's "no value".
-    Opt(Option<Vec<Token>>),
-    Star,
+    /// `[...]` with a default; None is xparse's "no value". xparse has other delimiters too.
+    Opt(char, char, Option<Vec<Token>>),
+    /// `*`, or another mark of xparse's.
+    Mark(char),
     /// Everything up to these tokens (`\def\x#1;{...}`).
     Until(Vec<Token>),
 }
@@ -182,12 +183,24 @@ impl<'a> Expander<'a> {
 
     /// The next token as written, unless the list being read ends here.
     fn token(&mut self) -> Option<Token> {
-        let t = self.raw()?;
+        let t = self.raw();
+        self.unless_end(t)
+    }
+
+    fn unless_end(&mut self, t: Option<Token>) -> Option<Token> {
+        let t = t?;
         if t.tok == Tok::Stop {
             self.r.push(t);
             return None;
         }
         Some(t)
+    }
+
+    fn char(&mut self) -> Option<char> {
+        match self.token()?.tok {
+            Tok::Ch(c, _) => Some(c),
+            _ => None,
+        }
     }
 
     /// The name of the command that comes next.
@@ -373,7 +386,9 @@ impl<'a> Expander<'a> {
 
     /// `tokens` with the author's macros expanded.
     pub fn expand_list(&mut self, tokens: Vec<Token>) -> Vec<Token> {
-        let has_macro = tokens.iter().any(|t| matches!(&t.tok, Tok::Cs(n) if self.macros.contains_key(n) || &**n == "csname"));
+        let has_macro = tokens
+            .iter()
+            .any(|t| matches!(&t.tok, Tok::Cs(n) if self.macros.contains_key(n) || &**n == "csname" || &**n == "noexpand"));
         if !has_macro || self.depth > 20 {
             return tokens;
         }
@@ -407,7 +422,7 @@ impl<'a> Expander<'a> {
             let n = self.opt().map_or(0, |t| plain(&t).parse().unwrap_or(0)).min(9);
             let mut args = vec![Arg::Must; n];
             if let (Some(first), Some(d)) = (args.first_mut(), self.opt()) {
-                *first = Arg::Opt(Some(d));
+                *first = Arg::Opt('[', ']', Some(d));
             }
             return args;
         }
@@ -419,14 +434,14 @@ impl<'a> Expander<'a> {
             let Tok::Ch(c, _) = t.tok else { continue };
             match c {
                 'm' => args.push(Arg::Must),
-                'o' => args.push(Arg::Opt(None)),
-                'O' => args.push(Arg::Opt(Some(self.arg()))),
-                's' => args.push(Arg::Star),
-                // Other delimiters: such an argument is taken for missing.
-                'd' | 'r' => {
-                    self.token();
-                    self.token();
-                    args.push(Arg::Opt(None));
+                'o' => args.push(Arg::Opt('[', ']', None)),
+                'O' => args.push(Arg::Opt('[', ']', Some(self.arg()))),
+                's' => args.push(Arg::Mark('*')),
+                't' => args.extend(self.char().map(Arg::Mark)),
+                'd' | 'D' | 'r' | 'R' => {
+                    let (Some(open), Some(close)) = (self.char(), self.char()) else { break };
+                    let default = c.is_uppercase().then(|| self.arg());
+                    args.push(Arg::Opt(open, close, default));
                 }
                 '>' => drop(self.arg()),
                 _ => {}
@@ -497,8 +512,10 @@ impl<'a> Expander<'a> {
         for a in &m.args {
             vals.push(match a {
                 Arg::Must => self.arg(),
-                Arg::Opt(d) => self.opt().unwrap_or_else(|| d.clone().unwrap_or_else(|| vec![Token::cs("NoValue")])),
-                Arg::Star => vec![Token::cs(if self.star() { "BooleanTrue" } else { "BooleanFalse" })],
+                Arg::Opt(open, close, d) => {
+                    self.between(*open, *close).or_else(|| d.clone()).unwrap_or_else(|| vec![Token::cs("NoValue")])
+                }
+                Arg::Mark(c) => vec![Token::cs(if self.eat_ch(*c) { "BooleanTrue" } else { "BooleanFalse" })],
                 Arg::Until(end) => self.until(end),
             });
         }
@@ -629,7 +646,11 @@ impl<'a> Expander<'a> {
             },
             "if" | "ifcat" => {
                 let was = std::mem::replace(&mut self.in_if, true);
-                let (a, b) = (self.next(), self.next());
+                let mut side = || {
+                    let t = self.next();
+                    self.unless_end(t)
+                };
+                let (a, b) = (side(), side());
                 self.in_if = was;
                 let command = |t: &Option<Token>| matches!(t, Some(Token { tok: Tok::Cs(_), .. }));
                 a.is_some() && a == b || command(&a) && command(&b)
@@ -642,7 +663,10 @@ impl<'a> Expander<'a> {
                     }
                     n
                 };
-                let (a, op, b) = (side(self), self.next(), side(self));
+                let a = side(self);
+                let op = self.next();
+                let op = self.unless_end(op);
+                let b = side(self);
                 match op.map(|t| t.tok) {
                     Some(Tok::Ch('<', _)) => a < b,
                     Some(Tok::Ch('>', _)) => a > b,
@@ -755,6 +779,9 @@ impl<'a> Expander<'a> {
                 return Some(t);
             };
             let name = name.clone();
+            if &*name == "noexpand" {
+                return self.token();
+            }
             if !t.own {
                 match self.macro_of(&name) {
                     Some(Meaning::Macro(m)) => {
@@ -782,6 +809,9 @@ impl<'a> Expander<'a> {
             }
             let done = self.primitive(&name, &t);
             self.nested -= 1;
+            if !matches!(&*name, "global" | "long" | "protected" | "outer" | "relax") {
+                self.global = false;
+            }
             if !done {
                 return Some(match &*name {
                     "begin" | "end" => {
@@ -840,18 +870,19 @@ impl<'a> Expander<'a> {
                 }
             }
             "def" | "gdef" | "edef" | "xdef" => {
+                let global = std::mem::take(&mut self.global) || matches!(name, "gdef" | "xdef");
                 let Some(n) = self.command() else { return true };
                 let (prefix, args) = self.def_args();
                 let mut body = self.arg();
                 if matches!(name, "edef" | "xdef") {
                     body = self.expand_list(body);
                 }
-                let global = std::mem::take(&mut self.global) || matches!(name, "gdef" | "xdef");
                 self.define(n, prefix, args, body, global);
             }
             // The command after the name does the reading.
             "futurelet" => drop(self.command()),
             "let" => {
+                let global = std::mem::take(&mut self.global);
                 let Some(n) = self.command() else { return true };
                 self.eat_ch('=');
                 let Some(to) = self.token() else { return true };
@@ -863,13 +894,12 @@ impl<'a> Expander<'a> {
                         },
                         _ => Meaning::Own(to),
                     };
-                    let global = std::mem::take(&mut self.global);
                     self.set(n, m, global);
                 }
             }
             "global" => self.global = true,
             "relax" if self.in_if => return false,
-            "long" | "protected" | "outer" | "relax" | "noexpand" | "unexpanded" | "protect" | "expandonce" => {}
+            "long" | "protected" | "outer" | "relax" | "unexpanded" | "protect" | "expandonce" => {}
             "newenvironment"
             | "renewenvironment"
             | "NewDocumentEnvironment"
@@ -896,7 +926,7 @@ impl<'a> Expander<'a> {
                     body.extend(self.arg());
                     body.extend([Token::new(Tok::Ch('#', Cat::Param), Pos::NONE), Token::other('3'), Token::cs("right")]);
                     body.extend(self.arg());
-                    self.define(n, Vec::new(), vec![Arg::Star, Arg::Opt(Some(Vec::new())), Arg::Must], body, true);
+                    self.define(n, Vec::new(), vec![Arg::Mark('*'), Arg::Opt('[', ']', Some(Vec::new())), Arg::Must], body, true);
                 }
             }
             "newtheorem" | "spnewtheorem" | "newproclaim" | "newdefinition" | "newremark" | "newproof" => {
@@ -1022,6 +1052,10 @@ impl<'a> Expander<'a> {
                 }
             }
             "endcsname" if !self.in_csname => {}
+            "detokenize" => {
+                let text = source(&self.arg());
+                self.r.push_all(&text.chars().map(Token::other).collect::<Vec<_>>());
+            }
             "expandafter" => {
                 let Some(first) = self.token() else { return true };
                 if let Some(second) = self.token() {
@@ -1067,7 +1101,8 @@ impl<'a> Expander<'a> {
             "else" | "or" => drop(self.skip_branch(false)),
             "fi" => {}
             "ifcase" => {
-                let mut n = self.number();
+                // A negative number never gets to 0 and ends at \else.
+                let mut n = self.number().max(-1);
                 while n != 0 && self.skip_branch(true) {
                     n -= 1;
                 }
@@ -1174,13 +1209,12 @@ pub fn key_values(tokens: &[Token]) -> Vec<(String, Vec<Token>)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::token::source;
 
     /// What the parser is given for a document that is only `tex`, or the limit it ran into.
     fn expanded(tex: &str, more: &[(&str, &str)]) -> Result<String, &'static str> {
         let mut files = vec![("main.tex".to_owned(), tex.as_bytes().to_vec())];
         files.extend(more.iter().map(|(p, s)| ((*p).to_owned(), s.as_bytes().to_vec())));
-        let project = Project::new(files, 1 << 20).unwrap();
+        let project = Project::new(files, Limits::default().text_bytes).unwrap();
         let mut x = Expander::new(&project, Limits::default(), Instant::now());
         x.r.push_file(0, project.text(0));
         let all: Vec<Token> = std::iter::from_fn(|| x.next()).collect();
@@ -1193,6 +1227,10 @@ mod tests {
             ("\\newcommand{\\a}[2][x]{#2#1}\\a{b}\\a[c]{d}", "bxdc"),
             ("\\def\\a#1.{<#1>}\\a bc.d", "<bc>d"),
             ("\\def\\a#1{\\def\\b##1{#1##1}}\\a{x}\\b{y}", "xy"),
+            ("\\NewDocumentCommand{\\a}{t+ D<>{z} m}{#2#3\\IfBooleanT{#1}{!}}\\a+<x>{y}\\a{y}", "xy!zy"),
+            ("\\def\\f#1{\\if\\relax\\detokenize{#1}\\relax none\\else some\\fi}\\f{}, \\f{q}", "none, some"),
+            ("\\ifcase-9223372036854775808 a\\or b\\else c\\fi", "c"),
+            ("\\edef\\a{\\noexpand\\def\\noexpand\\b{c}}\\a\\b", "c"),
             ("{\\def\\a{in}\\a}\\def\\a{out}\\a", "{in}out"),
             ("\\def\\a{1}\\let\\b\\a\\def\\a{2}\\b\\a", "12"),
             ("\\newif\\ifdone\\donetrue\\ifdone yes\\else no\\fi", "yes"),
@@ -1231,6 +1269,7 @@ mod tests {
             ("\\global\\def\\a{1}", "1"),
             ("\\def\\a{1}\\gdef\\a{2}", "2"),
             ("\\gdef\\a{1}\\def\\a{2}", "1"),
+            ("\\global\\makeatother\\def\\a{1}", "0"),
         ] {
             let mut x = Expander::new(&project, Limits::default(), Instant::now());
             x.r.push_file(0, "\\def\\a{0}".into());
@@ -1251,8 +1290,9 @@ mod tests {
         {
             assert!(expanded(tex, &[]).is_err(), "{tex}");
         }
-        for (open, n) in [("\\ifnum", 100_000), ("\\csname ", 100_000), ("\\if", 100_000)] {
-            assert!(expanded(&open.repeat(n), &[]).is_err(), "{open}");
+        for open in ["\\ifnum", "\\csname ", "\\if", "\\ifcase", "\\ifdim"] {
+            let most = Limits::default().text_bytes / open.len();
+            assert!(expanded(&open.repeat(most), &[]).is_err(), "{open}");
         }
         assert!(expanded("\\def\\a{\\ifnum\\a}\\a", &[]).is_err());
         // Bodies and arguments that multiply.
