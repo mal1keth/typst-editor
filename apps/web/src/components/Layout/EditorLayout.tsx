@@ -6,6 +6,7 @@ import { CompilerOutputPanel } from "@/components/Editor/CompilerOutputPanel";
 import { PreviewPanel } from "@/components/Preview/PreviewPanel";
 import { FileTree } from "@/components/FileTree/FileTree";
 import { OutlinePanel } from "@/components/Outline/OutlinePanel";
+import { NO_SEARCH, SearchPanel } from "@/components/Search/SearchPanel";
 import { GitHubPanel } from "@/components/GitHub/GitHubPanel";
 import { ShareDialog } from "@/components/Share/ShareDialog";
 import { HistoryView } from "@/components/History/HistoryView";
@@ -82,6 +83,7 @@ const mobileViews = [
 const filePaneTabs = [
   { value: "files", label: "Files" },
   { value: "outline", label: "Outline" },
+  { value: "search", label: "Search" },
 ] as const;
 
 /** Shown for close code 1009 when the server sent no reason. */
@@ -793,7 +795,8 @@ export function EditorLayout({
     document.getElementById(FILE_PANE_TOGGLE_ID)?.focus();
   }, [sidebarCollapsed]);
 
-  const [filePaneTab, setFilePaneTab] = useState<"files" | "outline">("files");
+  const [filePaneTab, setFilePaneTab] = useState<"files" | "outline" | "search">("files");
+  const [searchTerms, setSearchTerms] = useState(NO_SEARCH);
   const liveSource = useCallback(() => ({ text: contentRef.current, cursor: editorHandleRef.current?.cursor() ?? 0 }), []);
   const closeNarrowPane = () => {
     if (!narrow) return;
@@ -996,7 +999,7 @@ export function EditorLayout({
                     options={filePaneTabs}
                     value={filePaneTab}
                     onChange={setFilePaneTab}
-                    className="mx-2 mt-2 shrink-0"
+                    className="mx-2 mt-2 shrink-0 [&_label]:px-0"
                   />
                 )}
                 <div className="flex-1 overflow-hidden">
@@ -1035,6 +1038,16 @@ export function EditorLayout({
                       filesUrl={filesAllUrl(projectId, shareToken, templateSlug)}
                       files={currentProject.files}
                       mainFile={currentProject.mainFile}
+                      activeFilePath={activeFilePath}
+                      live={liveSource}
+                      onJump={goToSource}
+                    />
+                  ) : filePaneTab === "search" && !showHistory ? (
+                    <SearchPanel
+                      terms={searchTerms}
+                      onTerms={setSearchTerms}
+                      filesUrl={filesAllUrl(projectId, shareToken, templateSlug)}
+                      files={currentProject.files}
                       activeFilePath={activeFilePath}
                       live={liveSource}
                       onJump={goToSource}
