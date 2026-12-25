@@ -377,9 +377,9 @@ pub(super) async fn write_loop<S, M>(
         let msg = match item {
             // D-102: the payload is the shared `Arc<str>` itself, never a copy.
             Out::Text(text) | Out::Saved(text) | Out::Applied(text) => M::from(Message::Text(shared_text(text))),
-            Out::Sync { head, shared, tail } => M::from(SyncText::new(head, shared, tail)),
+            Out::Sync { head, shared, tail, .. } => M::from(SyncText::new(head, shared, tail)),
             Out::Binary(b) => M::from(Message::Binary(b)),
-            Out::SyncBin { head, shared, tail } => M::from(SyncBinary::new(head, shared, tail)),
+            Out::SyncBin { head, shared, tail, .. } => M::from(SyncBinary::new(head, shared, tail)),
             Out::Close(code, reason) => M::from(Message::Close(Some(CloseFrame { code, reason: reason.into() }))),
         };
         let send = sink.send(msg);

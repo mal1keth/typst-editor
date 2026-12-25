@@ -46,7 +46,7 @@ use crate::storage::Storage;
 use crate::thumbnails::Thumbnails;
 
 use self::budget::Budgets;
-use self::ceilings::{MemoryLedger, WaitingBytes};
+use self::ceilings::{LedgerBytes, MemoryLedger};
 use self::limits::Limits;
 use self::presence::{Presence, PresenceOptions};
 use self::protocol::{CANNOT_OPEN, CLOSE_POLICY, CLOSE_TRY_AGAIN, FILE_DELETED, FILE_NOT_FOUND, NOT_A_FILE, NOT_A_TEXT_FILE, SERVER_BUSY};
@@ -101,7 +101,7 @@ struct DocEntry {
     project_id: String,
     file_path: String,
     /// The document's charge in the ledger, until the entry leaves the registry.
-    _overhead: WaitingBytes,
+    _overhead: LedgerBytes,
     /// D-121.3: the shed key that created it, charged with it until the entry leaves the
     /// registry; and whether it was opened for a path missing on disk.
     creator: String,
