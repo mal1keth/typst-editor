@@ -722,17 +722,17 @@ export function EditorLayout({
     [currentProject, activeFilePath, remountEditorWith, instant]
   );
 
+  // The compile after it brings the preview to what is in the PDF, and clicks in it work again.
   const currentPdf = useCallback(
-    (fresh?: boolean) =>
+    () =>
       makePdf(
         projectId,
         currentProject?.mainFile ?? "",
         activeBinary ? null : activeFilePath,
         contentRef.current,
         { shareToken, templateSlug },
-        fresh,
-      ),
-    [currentProject, projectId, activeFilePath, activeBinary, shareToken, templateSlug],
+      ).finally(triggerCompile),
+    [currentProject, projectId, activeFilePath, activeBinary, shareToken, templateSlug, triggerCompile],
   );
 
   const handleExportPdf = useCallback(async () => {
@@ -1347,8 +1347,7 @@ export function EditorLayout({
       {showShare && !readOnly && (
         <ShareDialog
           projectId={projectId}
-          // The preview then shows what was published, and clicks in it work again.
-          makePdf={() => currentPdf(true).finally(triggerCompile)}
+          makePdf={currentPdf}
           onClose={() => setShowShare(false)}
         />
       )}
