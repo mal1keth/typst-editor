@@ -24,8 +24,9 @@ const filesPrefetch = new FilesPrefetch();
 const packages = new PackagePrefetcher();
 /** How long a compile waits for prefetched packages before the registry downloads the rest itself. */
 const PACKAGE_WAIT_MS = 30_000;
-/** How long a PDF waits for the server's answer before it counts as offline. */
+/** How long a PDF waits for the server to start answering, then to finish, before it counts as offline. */
 const PDF_ANSWER_MS = 10_000;
+const PDF_LOAD_MS = 40_000;
 
 /** Start downloading every @preview package the project's text files import. */
 function prefetchPackagesOf(data: FilesAll) {
@@ -287,10 +288,11 @@ async function doMount(
     const filesFetch = perf?.begin("tp:worker:files-fetch");
     if (forPdf) {
       const stop = new AbortController();
-      const timer = setTimeout(() => stop.abort(), PDF_ANSWER_MS);
+      let timer = setTimeout(() => stop.abort(), PDF_ANSWER_MS);
       data = await fetchFilesAll(url, async (input, init) => {
         const res = await fetch(input, { ...init, signal: stop.signal });
         clearTimeout(timer);
+        timer = setTimeout(() => stop.abort(), PDF_LOAD_MS);
         refused = !res.ok;
         return res;
       });
@@ -316,7 +318,6 @@ async function doMount(
   jump.mount(rawCompiler(c));
   const vfsAdd = perf?.begin("tp:worker:vfs-add");
   if (data) {
-    loadedUrl = url;
     // One entry per path, the last one (guards against server dupes)
     for (const file of new Map(data.files.map((f) => [f.path, f])).values()) {
       const vfsPath = "/" + file.path;
@@ -327,6 +328,7 @@ async function doMount(
         jump.setSource(file.path, file.content);
       }
     }
+    loadedUrl = url;
   }
   vfsAdd?.end();
   mount?.end(mountStats(data?.files ?? []));

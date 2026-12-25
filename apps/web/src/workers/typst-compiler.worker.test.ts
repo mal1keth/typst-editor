@@ -8,6 +8,7 @@ vi.mock("@myriaddreamin/typst.ts", async (original) => ({
     return {
       init: async () => {},
       reset: async () => {},
+      withIncrementalServer: (use: (server: object) => Promise<void>) => use({ setAttachDebugInfo() {}, reset() {} }),
       addSource: (path: string, text: string) => void (files[path] = text),
       compile: async () => ({ result: new TextEncoder().encode(JSON.stringify(files)) }),
     };
@@ -29,8 +30,14 @@ async function pdf(fallback?: () => void, projectId = "p") {
     async (blob) => JSON.parse(await blob.text()),
     (e: Error) => e.message,
   );
-  await vi.advanceTimersByTimeAsync(15_000);
+  await vi.advanceTimersByTimeAsync(45_000);
   return made;
+}
+/** Loads the files as opening the project does: a compile for the preview. */
+async function openProject() {
+  server = online;
+  new Worker("").postMessage({ type: "compile", projectId: "p", needsMount: true, mainFilePath: "main.typ" });
+  await vi.advanceTimersByTimeAsync(0);
 }
 
 beforeEach(async () => {
@@ -38,14 +45,14 @@ beforeEach(async () => {
   vi.resetModules();
   onOffline.mockClear();
   for (const method of ["error", "warn"] as const) vi.spyOn(console, method).mockImplementation(() => {});
-  const worker = {} as { onmessage: (e: { data: unknown }) => void };
-  const page = { postMessage: (data: unknown) => worker.onmessage({ data }) } as unknown as typeof worker;
+  const worker = {} as { onmessage?: (e: { data: unknown }) => void };
+  const page = { postMessage: (data: unknown) => worker.onmessage?.({ data }) } as unknown as typeof worker;
   vi.stubGlobal("self", Object.assign(page, { location: { origin: "http://localhost" } }));
   vi.stubGlobal("fetch", (url: string, init?: RequestInit) =>
-    url.endsWith("/files-all") ? server(init!.signal!) : unreachable(),
+    url.endsWith("/files-all") && !init?.signal?.aborted ? server(init!.signal!) : unreachable(),
   );
   vi.stubGlobal("Worker", function () {
-    return Object.assign(worker, { postMessage: (data: unknown) => page.onmessage({ data }) });
+    return Object.assign(worker, { postMessage: (data: unknown) => page.onmessage?.({ data }) });
   });
   await import("./typst-compiler.worker");
   ({ makePdf } = await import("@/hooks/useTypstCompiler"));
@@ -57,19 +64,16 @@ afterEach(() => {
 });
 
 const hanging = (signal: AbortSignal) =>
-  new Promise<Response>((_, reject) => {
-    if (signal.aborted) reject(signal.reason);
-    signal.addEventListener("abort", () => reject(signal.reason));
-  });
+  new Promise<Response>((_, reject) => signal.addEventListener("abort", () => reject(signal.reason)));
+const stalling = async (signal: AbortSignal) =>
+  new Response(new ReadableStream({ start: (body) => signal.addEventListener("abort", () => body.error(signal.reason)) }));
 
 it.each([
   ["fails", unreachable],
   ["hangs", hanging],
+  ["stalls in the answer", stalling],
 ])("uses the loaded files when the connection %s, only for a download", async (_, offline) => {
-  server = online;
-  await pdf(onOffline);
-  expect(onOffline).not.toHaveBeenCalled();
-
+  await openProject();
   server = offline;
   expect(await pdf(onOffline)).toEqual({ "/main.typ": "typed", "/b.typ": "loaded" });
   expect(onOffline).toHaveBeenCalledTimes(1);
@@ -77,8 +81,7 @@ it.each([
 });
 
 it("fails when the server answers with an error", async () => {
-  server = online;
-  await pdf(onOffline);
+  await openProject();
   server = async () => new Response("", { status: 500 });
   expect(await pdf(onOffline)).toBe(LOAD_FAILED);
   expect(onOffline).not.toHaveBeenCalled();
