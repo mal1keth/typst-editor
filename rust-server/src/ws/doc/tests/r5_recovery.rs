@@ -169,7 +169,8 @@ async fn a_second_frame_in_flight_is_dropped() {
     send(&tx, &s, rframe("get", 200));
     send(&tx, &s, rframe("get", 100));
     live_text(&tx).await; // answered after both frames
-    std::fs::write(&files[1], "unsaved").unwrap();
+    // Its own thread: the write waits for the reader, and forever if there is none.
+    std::thread::spawn(move || std::fs::write(&files[1], "unsaved"));
     let v = s.next_of("recovery").await.unwrap();
     assert_eq!(v["at"], 200);
     assert!(s.quiet(300).await.is_none(), "the second frame was answered");
