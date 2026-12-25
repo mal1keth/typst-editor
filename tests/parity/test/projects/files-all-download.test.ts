@@ -2,7 +2,7 @@ import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { beforeAll, describe, expect, it } from "vitest";
 import { authCookie } from "../../src/auth.js";
-import { browserErrors, squarePdf } from "../../src/browser-compiler.js";
+import { browserErrors, cborData, plugin, squarePdf } from "../../src/browser-compiler.js";
 import { addCollaborator, createProject, createUser, openDb, projectDir, type Db } from "../../src/db.js";
 import { request } from "../../src/http.js";
 import { startServer, type TestServer } from "../../src/server.js";
@@ -54,14 +54,14 @@ describe("files-all", () => {
       cookie: await authCookie(owner),
     });
     expect(res.status).toBe(200);
-    const body = res.json<{ files: Entry[] }>();
-    expect(Object.keys(body)).toEqual(["files"]);
-    const edge = body.files.find((f) => f.path === "edge.png");
+    const { files, ...rest } = res.json<{ files: Entry[] }>();
+    expect(rest).toEqual({ tooLarge: ["big.png"], maxBinaryBytes: 5 * MIB });
+    const edge = files.find((f) => f.path === "edge.png");
     if (!edge) throw new Error("edge.png missing");
     expect(edge.content === Buffer.alloc(5 * MIB, 2).toString("base64")).toBe(true);
     expect(edge.binary).toBe(true);
     edge.content = "EDGE";
-    expect([...body.files].sort(byPath)).toEqual([
+    expect([...files].sort(byPath)).toEqual([
       { path: "IMG2.PNG", content: PNG10.toString("base64"), binary: true },
       { path: "blob.dat", content: "f�g", binary: false },
       { path: "doc.pdf", content: "JVBERg==", binary: true },
@@ -82,13 +82,26 @@ describe("files-all", () => {
     expect(await browserErrors(server, I, await authCookie(owner))).toEqual([]);
   });
 
+  it("and plugins and CBOR data", async () => {
+    const main = '#assert.eq(cbor("a.cbor"), (255, 1))\n#assert.eq(plugin("a.wasm").f(), bytes((255,)))\n';
+    const I = createProject(server, db, owner, { "main.typ": main, "a.cbor": cborData, "a.wasm": plugin }, { name: "P" });
+    expect(await browserErrors(server, I, await authCookie(owner))).toEqual([]);
+  });
+
+  it("a file left out as too large gives the error that the app rewords", async () => {
+    const big = { "main.typ": '#image("big.png")', "big.png": Buffer.alloc(5 * MIB + 1, 1) };
+    const I = createProject(server, db, owner, big, { name: "Big" });
+    const [error] = await browserErrors(server, I, await authCookie(owner));
+    expect(error).toMatch(/^\/main\.typ:1:8: error: failed to load file \(access denied\)/);
+  });
+
   it("files-all of a project with no files is empty", async () => {
     const N = createProject(server, db, owner, {}, { name: "None" });
     const res = await request(server, "GET", `/api/projects/${N}/files-all`, {
       cookie: await authCookie(owner),
     });
     expect(res.status).toBe(200);
-    expect(res.json()).toEqual({ files: [] });
+    expect(res.json()).toEqual({ files: [], tooLarge: [], maxBinaryBytes: 5 * MIB });
   });
 });
 

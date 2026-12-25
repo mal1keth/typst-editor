@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 
-// The real worker behind makePdf; a "PDF" lists the files it was compiled from.
+// The real worker behind makePdf; a "PDF" lists the files it was compiled from. A project with fails.typ has none.
 vi.mock("@myriaddreamin/typst.ts", async (original) => ({
   ...(await original<object>()),
   createTypstCompiler: () => {
@@ -10,11 +10,16 @@ vi.mock("@myriaddreamin/typst.ts", async (original) => ({
       reset: async () => {},
       withIncrementalServer: (run: (server: object) => Promise<void>) => run({ setAttachDebugInfo() {}, reset() {} }),
       addSource: (path: string, text: string) => void (files[path] = text),
-      compile: async () => ({ result: new TextEncoder().encode(JSON.stringify(files)) }),
+      unmapShadow: (path: string) => void delete files[path],
+      compile: async () =>
+        "/fails.typ" in files
+          ? { diagnostics: [{ path: "/fails.typ", severity: "error", range: "0:7-0:16", message: NO_FILE }] }
+          : { result: new TextEncoder().encode(JSON.stringify(files)) },
     };
   },
 }));
 
+const NO_FILE = vi.hoisted(() => "failed to load file (access denied), hints: cannot read file outside of project root");
 const LOAD_FAILED = "Could not load the project's files. Try again.";
 /** Answers files-all; the worker's font requests all fail. */
 let server: (signal: AbortSignal) => Promise<Response>;
@@ -22,8 +27,9 @@ let makePdf: typeof import("@/hooks/useTypstCompiler").makePdf;
 const onOffline = vi.fn();
 
 const unreachable = async () => Promise.reject(new TypeError("Failed to fetch"));
-const online = async () =>
-  Response.json({ files: ["main.typ", "b.typ"].map((path) => ({ path, content: "loaded", binary: false })) });
+const answer = (paths: string[], tooLarge: string[] = []) => async () =>
+  Response.json({ files: paths.map((path) => ({ path, content: "loaded", binary: false })), tooLarge, maxBinaryBytes: 5 * 2 ** 20 });
+const online = answer(["main.typ", "b.typ"]);
 /** The files in the PDF made with "typed" in main.typ, or why there is none. */
 async function pdf(fallback?: () => void, projectId = "p") {
   const made = makePdf(projectId, "main.typ", "main.typ", "typed", {}, fallback).then(
@@ -95,4 +101,29 @@ it("fails offline when this project's files were never loaded", async () => {
   server = unreachable;
   expect(await pdf(onOffline)).toBe(LOAD_FAILED);
   expect(onOffline).not.toHaveBeenCalled();
+});
+
+it.each([
+  ["names the files left out as too large", ["big.png", "b.pdf"], "failed to load file: it doesn't exist, or is one of those over 5 MB, which are left out: big.png, b.pdf"],
+  ["keeps the compiler's words when none was left out", [], NO_FILE],
+])("a file that can't be loaded: %s", async (_, tooLarge, message) => {
+  server = answer(["fails.typ"], tooLarge);
+  const replies = vi.fn();
+  const worker = Object.assign(new Worker(""), { onmessage: replies });
+  worker.postMessage({ type: "compile", projectId: "p", needsMount: true, mainFilePath: "fails.typ" });
+  await vi.advanceTimersByTimeAsync(0);
+  expect(replies.mock.lastCall![0].data.diagnostics).toMatchObject([{ path: "/fails.typ", message }]);
+  vi.resetModules();
+  expect(await pdf()).toBe(message);
+});
+
+it("forgets the copy of a file that has become too large", async () => {
+  await openProject();
+  server = answer(["main.typ"], ["b.typ"]);
+  expect(await pdf()).toEqual({ "/main.typ": "typed" });
+});
+
+it("works with a server that doesn't say what it left out", async () => {
+  server = async () => Response.json({ files: [{ path: "main.typ", content: "loaded", binary: false }] });
+  expect(await pdf()).toEqual({ "/main.typ": "typed" });
 });

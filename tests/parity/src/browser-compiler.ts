@@ -29,3 +29,20 @@ export function squarePdf(): Buffer {
     `${pdf}xref\n0 5\n0000000000 65535 f \n${at.join("")}trailer<</Size 5/Root 1 0 R>>\nstartxref\n${pdf.length}\n%%EOF\n`,
   );
 }
+
+/** (255, 1) in CBOR; not valid UTF-8. */
+export const cborData = Buffer.from([0x82, 0x18, 0xff, 1]);
+
+const name = (s: string): number[] => [s.length, ...Buffer.from(s)];
+const section = (id: number, ...bytes: number[]): number[] => [id, bytes.length, ...bytes];
+/** A Typst plugin whose f() returns the byte 255; not valid UTF-8. */
+export const plugin = Buffer.from([
+  ...[0, 0x61, 0x73, 0x6d, 1, 0, 0, 0],
+  ...section(1, 2, 0x60, 2, 0x7f, 0x7f, 0, 0x60, 0, 1, 0x7f), // types (i32, i32) -> () and () -> i32
+  ...section(2, 1, ...name("typst_env"), ...name("wasm_minimal_protocol_send_result_to_host"), 0, 0),
+  ...section(3, 1, 1), // one function, f
+  ...section(5, 1, 0, 1), // one page of memory
+  ...section(7, 2, ...name("memory"), 2, 0, ...name("f"), 0, 1),
+  ...section(10, 1, 10, 0, 0x41, 0, 0x41, 1, 0x10, 0, 0x41, 0, 0x0b), // send one byte from 0; return 0
+  ...section(11, 1, 0, 0x41, 0, 0x0b, 1, 0xff), // that byte
+]);

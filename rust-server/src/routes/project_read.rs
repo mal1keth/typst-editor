@@ -8,7 +8,7 @@ use axum::Json;
 use base64::Engine;
 use serde_json::{json, Value};
 
-use crate::db::models::{FileEntry, ProjectRow};
+use crate::db::models::ProjectRow;
 use crate::error::AppError;
 use crate::security::paths::decode_path_tail;
 use crate::state::AppState;
@@ -17,9 +17,9 @@ use crate::storage::{blocking, Storage};
 /// Largest binary file the compiler is given.
 const VFS_MAX_BINARY_BYTES: u64 = 5 * 1024 * 1024;
 
-/// Extensions of the images and fonts Typst reads. The file routes serve them as raw bytes.
-const BINARY_EXTS: [&str; 11] =
-    [".png", ".jpg", ".jpeg", ".gif", ".webp", ".pdf", ".svg", ".ttf", ".otf", ".woff", ".woff2"];
+/// Extensions of the images, fonts, plugins and CBOR data Typst reads. The file routes serve them as raw bytes.
+const BINARY_EXTS: [&str; 13] =
+    [".png", ".jpg", ".jpeg", ".gif", ".webp", ".pdf", ".svg", ".ttf", ".otf", ".woff", ".woff2", ".wasm", ".cbor"];
 
 pub(crate) fn file_not_found() -> AppError {
     AppError::json(StatusCode::NOT_FOUND, "File not found")
@@ -66,42 +66,28 @@ pub fn name_and_file_tail<'a>(uri: &'a OriginalUri, prefix: &str) -> (String, &'
         .unwrap_or_default()
 }
 
-/// Body of `…/files-all`: every file the compiler needs.
+/// Body of `…/files-all`: every file the compiler needs, and the paths of the binary files left out as too large.
 /// Saves the project's dirty documents first (§2.6), so the disk holds their text.
 pub async fn all_files_body(state: &AppState, project_id: &str) -> Result<Value, AppError> {
     state.collab.flush_project(project_id).await;
     let (st, id) = (state.storage.clone(), project_id.to_owned());
     blocking(move || {
-        let files = st.list_files(&id)?;
-        Ok(json!({ "files": build_vfs_file_list(&st, &id, &files)? }))
+        let (mut files, mut too_large) = (Vec::new(), Vec::new());
+        for file in st.list_files(&id)?.into_iter().filter(|f| !f.is_directory) {
+            if !is_binary_path(&file.path) {
+                if let Some(content) = st.read_text(&id, &file.path)? {
+                    files.push(json!({ "path": file.path, "content": content, "binary": false }));
+                }
+            } else if file.size_bytes > VFS_MAX_BINARY_BYTES {
+                too_large.push(file.path);
+            } else if let Some(bytes) = st.read_bytes(&id, &file.path)? {
+                let content = base64::engine::general_purpose::STANDARD.encode(bytes);
+                files.push(json!({ "path": file.path, "content": content, "binary": true }));
+            }
+        }
+        Ok(json!({ "files": files, "tooLarge": too_large, "maxBinaryBytes": VFS_MAX_BINARY_BYTES }))
     })
     .await
-}
-
-/// The files-all list for the compiler VFS mount.
-pub fn build_vfs_file_list(
-    storage: &Storage,
-    project_id: &str,
-    files: &[FileEntry],
-) -> Result<Vec<Value>, AppError> {
-    let mut out = Vec::new();
-    for file in files {
-        if file.is_directory {
-            continue;
-        }
-        if is_binary_path(&file.path) {
-            if file.size_bytes > VFS_MAX_BINARY_BYTES {
-                continue;
-            }
-            if let Some(bytes) = storage.read_bytes(project_id, &file.path)? {
-                let content = base64::engine::general_purpose::STANDARD.encode(bytes);
-                out.push(json!({ "path": file.path, "content": content, "binary": true }));
-            }
-        } else if let Some(content) = storage.read_text(project_id, &file.path)? {
-            out.push(json!({ "path": file.path, "content": content, "binary": false }));
-        }
-    }
-    Ok(out)
 }
 
 /// Answer for `…/files/<encodedPath>`: raw bytes for binary files, `{ path, content }` for text,

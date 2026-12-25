@@ -2590,6 +2590,14 @@ entries for its files, and a full GitHub pull none for the texts it replaces; wh
 earlier entries kept it.
 Why: the history showed a lost text without giving it back.
 
+## D-506: Files the browser compiler can't be given are named
+1. `BINARY_EXTS` (routes/project_read.rs; the web app's copy in fileKinds.ts) also has `.wasm` and `.cbor`: Typst's `plugin()` and
+   `cbor()` read them, and as text their bytes were changed on the way. By D-309 no socket opens them as text either.
+2. `files-all` still leaves out binary files over 5 MB. It now lists them (`tooLarge`) with the limit (`maxBinaryBytes`). The
+   compiler worker drops an older, smaller copy of them, and rewords Typst's "failed to load file (access denied)", for the
+   preview and Download PDF. Typst doesn't say which file it means, nor whether it exists, so the message says that the file
+   doesn't exist or is one of those left out, and names them.
+
 ## D-507: Edits through a share link are in the history
 Decision:
 1. What somebody types through a write link without an account is recorded like other edits, with no user; the panel calls
