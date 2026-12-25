@@ -84,13 +84,31 @@ Paths in `\input` and `\includegraphics` are looked up in the list of uploaded f
 - In each band 15 slots are for development and 10 are held out: 60 and 40. A hash of the slot decides, so the split was fixed before any paper was opened.
 - The held-out papers are run once, when the converter is finished.
 
+The final measurement, on 25 December 2026 with the converter as merged in 345d1517 (#115):
+
+| | 60 development papers | 40 held-out papers |
+|---|---|---|
+| Converted | 60 | 40 |
+| Compiled by the command-line Typst, which reads the files from disk | 60 | 39 |
+| Compiled in the app: imported through the route, then given to the browser's compiler | 59 | 39 |
+| Words kept: median, 10th percentile, lowest | 99.0%, 96.1%, 50.0% (a paper in which the count finds two words; the next is 86.4%) | 99.3%, 95.2%, 69.9% |
+| References to nothing | 12 | 28, in one paper |
+| Citations of nothing | 3 | 89, of which 87 in one paper |
+| Marked leftovers | 215 in 26 papers | 557 in 24 papers |
+
+The first count is of the converter alone and was the held-out papers' first run. The second was made a few hours later with the same converter, after #125. The development paper it lacks is 36 MB as a zip, over the upload limit of 10 MB. Before #125 the server kept PDF figures from the browser's compiler, and only 37 and 23 papers would have compiled in the app. A test now takes a paper through the whole way.
+
+The paper that didn't compile had a label of the author's that turned into a name the converter gives to equations without one. The 87 citations were in a list made with `mciteplus`, which wasn't read. The 28 references point to lines of code listings. The paper with 69.9% has a supplement that is a document of its own; it is named in the report and not converted. The first two were fixed after this measurement, with small examples written for the tests. The held-out papers have not been run again since, and a later run on them would no longer be a held-out result.
+
 ## Known gaps
 
 Left out on purpose, to keep the converter small. The first group stays in the output as a marked box with its source; the second is converted but looks different.
 
 - `tikzpicture`, `picture` and other drawings; EPS images; a few commands that only one test paper used.
+- References to a line of a code listing.
 - Theorems with their own numbering scheme (`\thetheorem` set to letters) are numbered 1, 2, 3.
 - Formulas aligned over several columns can be wider than the page.
 - A second document in the upload, such as a supplement, is named in the report and not converted.
+- A picture over 5 MB is not given to the browser's compiler, which then says "access denied".
 - A picture file with the right header and damaged content stops the compile. Finding that out would need a decoder for each format.
 - The journal's look isn't copied: one template is used for all classes, with one or two columns as in the original.

@@ -581,8 +581,14 @@ impl Writer<'_> {
                 if let Some(t) = e.target {
                     let l = self.label(t);
                     s.push_str(&if l.is_empty() {
-                        self.now.unnamed += 1;
-                        format!(" <eq-{}>", self.now.unnamed)
+                        // The author's label may have become this very name.
+                        loop {
+                            self.now.unnamed += 1;
+                            let name = format!("eq-{}", self.now.unnamed);
+                            if !self.taken.contains_key(&name) {
+                                break format!(" <{name}>");
+                            }
+                        }
                     } else {
                         l
                     });

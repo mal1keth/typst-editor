@@ -419,7 +419,7 @@ impl Parser<'_> {
                 f.block(Blk::Bibliography);
                 self.saw_bibliography = true;
             }
-            "thebibliography" => {
+            "thebibliography" | "mcitethebibliography" => {
                 self.x.arg();
                 self.references(f);
             }
@@ -719,6 +719,7 @@ impl Parser<'_> {
         }
         if !out.is_empty() {
             self.saw_bibliography = true;
+            self.listed.extend(out.iter().map(|r| (r.key.clone(), !r.author.is_empty())));
             f.block(Blk::References(out));
         }
     }
