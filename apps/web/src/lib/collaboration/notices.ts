@@ -84,7 +84,7 @@ export function updateNotice(id: number, patch: Partial<Pick<CollabNotice, "reas
   replace(notices.map((n) => (n.id === id ? { ...n, ...patch } : n)));
 }
 
-/** Internal (yjs-setup.ts): removes every notice `pred` matches. */
+/** Internal (registry.ts): removes every notice `pred` matches. */
 export function removeNotices(pred: (n: CollabNotice) => boolean): void {
   if (!notices.some(pred)) return;
   replace(notices.filter((n) => !pred(n)));

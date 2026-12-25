@@ -1,4 +1,6 @@
+import type { ChangeSet } from "@codemirror/state";
 import type * as Y from "yjs";
+import { isHighSurrogate, isLowSurrogate } from "@/lib/surrogates";
 
 /**
  * A random id (32 hex digits). Not crypto.randomUUID, which is missing on
@@ -34,10 +36,14 @@ export function replaceText(ytext: Y.Text, from: string, to: string) {
   if (insertText.length > 0) ytext.insert(start, insertText);
 }
 
-function isHighSurrogate(code: number): boolean {
-  return code >= 0xd800 && code <= 0xdbff;
-}
-
-function isLowSurrogate(code: number): boolean {
-  return code >= 0xdc00 && code <= 0xdfff;
+/** Writes `changes`, made to the text `ytext` holds, into `ytext`; only the changed ranges are touched. */
+export function applyChanges(ytext: Y.Text, changes: ChangeSet) {
+  let offset = 0;
+  changes.iterChanges((fromA, toA, _fromB, _toB, inserted) => {
+    const deleteLen = toA - fromA;
+    const insertText = inserted.toString();
+    if (deleteLen > 0) ytext.delete(fromA + offset, deleteLen);
+    if (insertText.length > 0) ytext.insert(fromA + offset, insertText);
+    offset += insertText.length - deleteLen;
+  });
 }

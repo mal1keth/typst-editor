@@ -55,7 +55,7 @@ export interface Controls {
   detach(): void;
   /** Installs new UI callbacks on a draining collaboration. */
   attach(newUi: Ui, initialContent: string): void;
-  /** `${projectId}\n${filePath}\n${shareToken ?? ""}` */
+  /** See fileKey. */
   key: string;
   /** Sends a recovery request on the synced open socket; see requestRecoveryText. */
   recovery(op: "get" | "discard", at: number): Promise<RecoveryReply>;
@@ -72,11 +72,16 @@ export interface Ui {
   onRestoredOver?: () => void;
 }
 
+/** Names a collaboration's file, as opened by an account or through a share link. */
+export function fileKey(projectId: string, filePath: string, shareToken: string | null | undefined): string {
+  return `${projectId}\n${filePath}\n${shareToken ?? ""}`;
+}
+
 export const controls = new WeakMap<CollabState, Controls>();
 // Every collaboration not yet destroyed, attached or draining.
-export const live = new Set<CollabState>();
+const live = new Set<CollabState>();
 // Collaborations released with unsaved changes, still trying to save them.
-export const draining = new Map<string, CollabState>();
+const draining = new Map<string, CollabState>();
 
 /** A whenSaved call waiting for the server to save local changes up to `seq`. */
 export interface SaveWaiter {
@@ -180,23 +185,15 @@ export async function whenProjectSaved(projectId: string, timeoutMs: number): Pr
  * with `path`.
  */
 export function discardCollaborations(projectId?: string, path?: string): void {
+  const matches = (file: { projectId: string; filePath: string }) =>
+    projectId === undefined ||
+    (file.projectId === projectId &&
+      (path === undefined || file.filePath === path || file.filePath.startsWith(path + "/")));
   for (const state of [...live]) {
     const c = controls.get(state);
-    if (!c) continue;
-    const match =
-      projectId === undefined ||
-      (c.projectId === projectId &&
-        (path === undefined || c.filePath === path || c.filePath.startsWith(path + "/")));
-    if (!match) continue;
-    if (draining.get(c.key) === state) draining.delete(c.key);
-    state.destroy();
+    if (c && matches(c)) state.destroy();
   }
-  removeNotices(
-    (n) =>
-      projectId === undefined ||
-      (n.projectId === projectId &&
-        (path === undefined || n.filePath === path || n.filePath.startsWith(path + "/"))),
-  );
+  removeNotices(matches);
 }
 
 /**
@@ -207,13 +204,16 @@ export function anyUnsavedChanges(): boolean {
   return [...live].some(hasUnsavedChanges) || hasUnsavedNoticeText();
 }
 
-function findLive(
+function recovery(
+  op: "get" | "discard",
   projectId: string,
   filePath: string,
   shareToken: string | null,
-): CollabState | undefined {
-  const key = `${projectId}\n${filePath}\n${shareToken ?? ""}`;
-  return [...live].find((s) => controls.get(s)?.key === key);
+  at: number,
+): Promise<RecoveryReply> {
+  const key = fileKey(projectId, filePath, shareToken);
+  const state = [...live].find((s) => controls.get(s)?.key === key);
+  return state ? controls.get(state)!.recovery(op, at) : Promise.resolve({ error: "offline" });
 }
 
 /**
@@ -228,8 +228,7 @@ export function requestRecoveryText(
   shareToken: string | null,
   at: number,
 ): Promise<RecoveryReply> {
-  const state = findLive(projectId, filePath, shareToken);
-  return state ? controls.get(state)!.recovery("get", at) : Promise.resolve({ error: "offline" });
+  return recovery("get", projectId, filePath, shareToken, at);
 }
 
 /** Asks the server to delete its recovery file written at `at`. See requestRecoveryText. */
@@ -239,8 +238,7 @@ export function discardRecovery(
   shareToken: string | null,
   at: number,
 ): Promise<RecoveryReply> {
-  const state = findLive(projectId, filePath, shareToken);
-  return state ? controls.get(state)!.recovery("discard", at) : Promise.resolve({ error: "offline" });
+  return recovery("discard", projectId, filePath, shareToken, at);
 }
 
 // What the editor calls when it leaves a file. Edits made while the
@@ -257,19 +255,17 @@ export function releaseCollaboration(state: CollabState): void {
   }
   c.detach();
   draining.set(c.key, state);
-  void drain(state, c.key, c.nextDrainGen());
+  void drain(state, c, c.nextDrainGen());
 }
 
 // How often the drain loop rechecks for unsaved changes.
 const DRAIN_CHECK_MS = 5000;
 
-async function drain(state: CollabState, key: string, gen: number): Promise<void> {
-  const c = controls.get(state);
-  while (c && gen === c.drainGen()) {
+async function drain(state: CollabState, c: Controls, gen: number): Promise<void> {
+  while (gen === c.drainGen()) {
     await whenSaved(state, DRAIN_CHECK_MS);
     if (gen !== c.drainGen()) return;
     if (!c.needsSave()) {
-      if (draining.get(key) === state) draining.delete(key);
       state.destroy();
       return;
     }
@@ -311,9 +307,11 @@ export function register(state: CollabState, c: Controls): void {
   refreshUnloadGuard();
 }
 
-/** Stops tracking a destroyed collaboration in the live set. */
-export function unregisterLive(state: CollabState): void {
+/** Stops tracking a destroyed collaboration. */
+export function unregister(state: CollabState): void {
   live.delete(state);
+  const key = controls.get(state)!.key;
+  if (draining.get(key) === state) draining.delete(key);
   refreshUnloadGuard();
 }
 
