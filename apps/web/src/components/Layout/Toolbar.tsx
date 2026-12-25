@@ -7,6 +7,7 @@ import { cx } from "@/components/ui/cx";
 import { ErrorsButton } from "./ErrorsButton";
 import { FilePaneToggle } from "./FilePaneToggle";
 import { ToolbarMenu } from "./ToolbarMenu";
+import { ViewOptions } from "./ViewOptions";
 
 type CompileMode = 'live' | 'manual';
 
@@ -34,6 +35,8 @@ interface Props {
   onCompileModeChange: (mode: CompileMode) => void;
   onCompile: () => void;
   onHistory?: () => void;
+  /** Open the find panel; unset while no text file is open. */
+  onFind?: () => void;
   filePaneCollapsed: boolean;
   onToggleFilePane: () => void;
 }
@@ -78,6 +81,7 @@ export const Toolbar = memo(function Toolbar({
   onCompileModeChange,
   onCompile,
   onHistory,
+  onFind,
   filePaneCollapsed,
   onToggleFilePane,
 }: Props) {
@@ -221,6 +225,9 @@ export const Toolbar = memo(function Toolbar({
                 )}
                 <div aria-hidden="true" className="my-1 h-px bg-hairline" />
               </div>
+              {onFind && item("Find and replace", onFind)}
+              <ViewOptions />
+              <div aria-hidden="true" className="my-1 h-px bg-hairline" />
               <div className="px-3 pt-1 pb-1">
                 <p aria-hidden="true" className="mb-1.5 text-[13px] font-medium text-ink">Theme</p>
                 <PaletteSwitch />

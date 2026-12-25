@@ -6,6 +6,7 @@ import { CompilerOutputPanel } from "@/components/Editor/CompilerOutputPanel";
 import { PreviewPanel } from "@/components/Preview/PreviewPanel";
 import { FileTree } from "@/components/FileTree/FileTree";
 import { OutlinePanel } from "@/components/Outline/OutlinePanel";
+import { NO_SEARCH, SearchPanel } from "@/components/Search/SearchPanel";
 import { GitHubPanel } from "@/components/GitHub/GitHubPanel";
 import { ShareDialog } from "@/components/Share/ShareDialog";
 import { HistoryView } from "@/components/History/HistoryView";
@@ -37,6 +38,7 @@ import { isBinaryPath, pastedImageName } from "@/lib/fileKinds";
 import { BinaryFileView } from "@/components/Editor/BinaryFileView";
 import { chooseBaseHash, noteStale, type HttpBase } from "@/lib/httpBase";
 import { perf } from "@/lib/perf";
+import { panesChoice } from "@/lib/viewChoices";
 import { filesAllUrl } from "@/workers/filesPrefetch";
 import { normalizeLineEndings } from "@/lib/lineEndings";
 import { instantOpenMode } from "@/lib/openVerifier";
@@ -79,9 +81,12 @@ const mobileViews = [
   { value: "preview", label: "Preview" },
 ] as const;
 
+/** The width of the hidden pane goes to the one shown, not to the file pane. */
+const ONLY_PANE = "grow-[85]!";
 const filePaneTabs = [
   { value: "files", label: "Files" },
   { value: "outline", label: "Outline" },
+  { value: "search", label: "Search" },
 ] as const;
 
 /** Shown for close code 1009 when the server sent no reason. */
@@ -315,7 +320,7 @@ export function EditorLayout({
     return () => window.removeEventListener('keydown', handler);
   }, [triggerCompile]);
 
-  const [autoPullStatus, setAutoPullStatus] = useState<string | null>(null);
+  const [autoPullStatus, setAutoPullStatus] = useState<{ text: string; ms: number } | null>(null);
 
   // Shows the project as a pull left it on the server. A pending save would
   // write the older text back over the pulled files, and so would the editor
@@ -333,46 +338,56 @@ export function EditorLayout({
     loadProject(projectId, shareToken, templateSlug);
   }, [projectId, shareToken, templateSlug, loadProject]);
 
-  // Auto-pull from GitHub if project is linked and remote has new commits
   useEffect(() => {
-    if (shareToken || templateSlug || !currentProject?.githubRepoFullName) return;
+    if (!autoPullStatus) return;
+    const timer = setTimeout(() => setAutoPullStatus(null), autoPullStatus.ms);
+    return () => clearTimeout(timer);
+  }, [autoPullStatus]);
 
-    let cancelled = false;
-    const clearStatusAfter = (ms: number) =>
-      setTimeout(() => {
-        if (!cancelled) setAutoPullStatus(null);
-      }, ms);
+  // Pulls new commits once from the repository the project is linked to when it
+  // opens, and once more when it is linked to another one. Showing a pull reloads
+  // the project, which must neither end this pull nor start the next.
+  const linkedRepo = currentProject?.githubRepoFullName;
+  const autoPulledRepoRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (shareToken || templateSlug || !linkedRepo || autoPulledRepoRef.current === linkedRepo) return;
+    // The first render still has the project that was open before this one.
+    if (useProjectStore.getState().currentProject?.githubRepoFullName !== linkedRepo) return;
+    autoPulledRepoRef.current = linkedRepo;
 
     (async () => {
       try {
         const result = await api.github.autoPull(projectId);
-        if (cancelled) return;
+        if (autoPulledRepoRef.current !== linkedRepo) return;
 
         if (result.pulled && (result.fileCount ?? 0) > 0) {
-          setAutoPullStatus(`Pulled ${result.fileCount} files from GitHub`);
           await reloadPulledProject();
-          clearStatusAfter(4000);
+          setAutoPullStatus({ text: `Pulled ${result.fileCount} files from GitHub`, ms: 4000 });
         } else if (result.reason === "diverged") {
           const conflicts = result.conflicts ?? [];
           const k = conflicts.length;
-          setAutoPullStatus(
-            `GitHub and this project both changed ${k} file${k === 1 ? "" : "s"}: ${conflicts.join(", ")}. Nothing was pulled: push to a new branch or pull from the GitHub panel.`
-          );
-          clearStatusAfter(15000);
+          setAutoPullStatus({
+            text: `GitHub and this project both changed ${k} file${k === 1 ? "" : "s"}: ${conflicts.join(", ")}. Nothing was pulled: push to a new branch or pull from the GitHub panel.`,
+            ms: 15000,
+          });
         } else if (result.reason === "error") {
-          setAutoPullStatus(`Auto-pull from GitHub failed${result.error ? ": " + result.error : ""}`);
-          clearStatusAfter(8000);
+          setAutoPullStatus({ text: `Auto-pull from GitHub failed${result.error ? ": " + result.error : ""}`, ms: 8000 });
         } else if (result.reason === "never-synced") {
-          setAutoPullStatus("Not pulled from GitHub yet: open the GitHub panel to pull");
-          clearStatusAfter(8000);
+          setAutoPullStatus({ text: "Not pulled from GitHub yet: open the GitHub panel to pull", ms: 8000 });
         }
       } catch {
         // Silent failure — auto-pull is best-effort
       }
     })();
+  }, [projectId, linkedRepo, shareToken, templateSlug, reloadPulledProject]);
 
-    return () => { cancelled = true; };
-  }, [projectId, currentProject?.githubRepoFullName, shareToken, templateSlug, reloadPulledProject]);
+  // A pull that answers after the editor closed must not load its project again.
+  useEffect(
+    () => () => {
+      autoPulledRepoRef.current = null;
+    },
+    [],
+  );
 
   // D-302, D-320: warn before closing a tab whose edits are in neither a synced
   // collaboration nor an HTTP save: typing before the first sync, or after it
@@ -753,20 +768,39 @@ export function EditorLayout({
   // the code editor keeps its state and the panel group keeps its panels.
   // An open file pane takes the whole width there.
   const filePaneOnly = narrow && !sidebarCollapsed;
-  const hideCode = filePaneOnly || (narrow && mobileView !== "code");
-  const hidePreview = filePaneOnly || (narrow && mobileView !== "preview");
-
-  // The Errors button. On phones the output panel lives in the code pane, so
-  // show that pane (and the panel) instead of toggling something hidden.
-  const handleErrorsButton = useCallback(() => {
-    if (narrow && (filePaneOnly || mobileView !== "code" || !showCompilerOutput)) {
+  // Wide windows do the same for the View menu's Panes; a custom header has no such menu.
+  const storedPanes = useSyncExternalStore(panesChoice.subscribe, panesChoice.get);
+  const panes = narrow ? mobileView : header ? "both" : storedPanes;
+  const hideCode = filePaneOnly || panes === "preview";
+  const hidePreview = filePaneOnly || panes === "code";
+  const showCode = useCallback(() => {
+    if (narrow) {
       setSidebarCollapsed(true);
       setMobileView("code");
+    } else if (hideCode) panesChoice.set("both");
+  }, [narrow, hideCode, setMobileView]);
+  // The panel can't take the focus before its pane is visible.
+  const [findWanted, setFindWanted] = useState(false);
+  const handleFind = useCallback(() => {
+    showCode();
+    setFindWanted(true);
+  }, [showCode]);
+  useEffect(() => {
+    if (!findWanted || hideCode) return;
+    setFindWanted(false);
+    editorHandleRef.current?.openFind();
+  }, [findWanted, hideCode]);
+
+  // The Errors button. The output panel lives in the code pane, so show that
+  // pane (and the panel) instead of toggling something hidden.
+  const handleErrorsButton = useCallback(() => {
+    if (hideCode) {
+      showCode();
       setShowCompilerOutput(true);
       return;
     }
     handleToggleCompilerOutput();
-  }, [narrow, filePaneOnly, mobileView, showCompilerOutput, setMobileView, handleToggleCompilerOutput]);
+  }, [hideCode, showCode, handleToggleCompilerOutput]);
 
   // The file pane toggle (header button and shortcut). Reads the state from a
   // ref, so a second toggle before the re-render still flips it back. Only a
@@ -793,7 +827,8 @@ export function EditorLayout({
     document.getElementById(FILE_PANE_TOGGLE_ID)?.focus();
   }, [sidebarCollapsed]);
 
-  const [filePaneTab, setFilePaneTab] = useState<"files" | "outline">("files");
+  const [filePaneTab, setFilePaneTab] = useState<"files" | "outline" | "search">("files");
+  const [searchTerms, setSearchTerms] = useState(NO_SEARCH);
   const liveSource = useCallback(() => ({ text: contentRef.current, cursor: editorHandleRef.current?.cursor() ?? 0 }), []);
   const closeNarrowPane = () => {
     if (!narrow) return;
@@ -819,8 +854,9 @@ export function EditorLayout({
   };
   const selectFile = (path: string) => {
     closeNarrowPane();
-    if (showHistory) setHistorySelectedFile(path);
-    else handleOpenFile(path);
+    if (showHistory) return setHistorySelectedFile(path);
+    showCode();
+    handleOpenFile(path);
   };
 
   const headerTools: EditorHeaderTools = {
@@ -873,7 +909,7 @@ export function EditorLayout({
         compiling={compileMode === "manual" && compiling}
         readOnly={readOnly}
         isShared={!!shareToken}
-        autoPullStatus={autoPullStatus}
+        autoPullStatus={autoPullStatus?.text}
         onBack={onBack}
         onShare={handleShare}
         onExportPdf={handleExportPdf}
@@ -884,6 +920,7 @@ export function EditorLayout({
         onCompileModeChange={setCompileMode}
         onCompile={triggerCompile}
         onHistory={!readOnly ? handleToggleHistory : undefined}
+        onFind={activeFilePath && !activeBinary && !showHistory ? handleFind : undefined}
         filePaneCollapsed={sidebarCollapsed}
         onToggleFilePane={toggleFilePane}
       />}
@@ -1004,7 +1041,7 @@ export function EditorLayout({
                     options={filePaneTabs}
                     value={filePaneTab}
                     onChange={setFilePaneTab}
-                    className="mx-2 mt-2 shrink-0"
+                    className="mx-2 mt-2 shrink-0 [&_label]:px-0"
                   />
                 )}
                 <div className="flex-1 overflow-hidden">
@@ -1046,6 +1083,19 @@ export function EditorLayout({
                       activeFilePath={activeFilePath}
                       live={liveSource}
                       onJump={goToSource}
+                    />
+                  ) : filePaneTab === "search" && !showHistory ? (
+                    <SearchPanel
+                      terms={searchTerms}
+                      onTerms={setSearchTerms}
+                      filesUrl={filesAllUrl(projectId, shareToken, templateSlug)}
+                      files={currentProject.files}
+                      activeFilePath={activeFilePath}
+                      live={liveSource}
+                      onJump={(...match) => {
+                        showCode();
+                        goToSource(...match);
+                      }}
                     />
                   ) : (
                     <FileTree
@@ -1149,7 +1199,7 @@ export function EditorLayout({
               order={2}
               defaultSize={editorSize}
               minSize={20}
-              className={cx("p-2", !narrow && "pr-0", hideCode && "hidden")}
+              className={cx("p-2", !hidePreview && "pr-0", hideCode && "hidden", hidePreview && ONLY_PANE)}
             >
               <PanelGroup direction="vertical" autoSaveId="editor-vertical">
                 <Panel id="editor-code" order={1} defaultSize={showCompilerOutput ? 70 : 100} minSize={30}>
@@ -1205,7 +1255,7 @@ export function EditorLayout({
             <ResizeHandle
               orientation="vertical"
               label="Resize code and preview"
-              hidden={narrow}
+              hidden={hideCode || hidePreview}
               variant="gutter"
             />
             <Panel
@@ -1213,15 +1263,15 @@ export function EditorLayout({
               order={3}
               defaultSize={mainSize - editorSize}
               minSize={20}
-              className={cx("p-2", !narrow && "pl-0", hidePreview && "hidden")}
+              className={cx("p-2", !hideCode && "pl-0", hidePreview && "hidden", hideCode && ONLY_PANE)}
             >
               <PreviewPanel
                 error={error}
                 compiling={compiling}
                 pages={pages}
                 doc={doc}
-                onPageClick={sourceJump.onPageClick}
-                textAt={sourceJump.onPageClick ? textAt : undefined}
+                onPageClick={hideCode ? undefined : sourceJump.onPageClick}
+                textAt={!hideCode && sourceJump.onPageClick ? textAt : undefined}
                 reveal={sourceJump.reveal}
               />
             </Panel>

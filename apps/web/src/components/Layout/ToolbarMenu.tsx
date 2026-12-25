@@ -56,7 +56,7 @@ export function ToolbarMenu({ children }: Props) {
       <div
         id={panelId}
         hidden={!open}
-        className="absolute top-full right-0 z-40 mt-1 w-60 rounded-card border border-raised-edge bg-raised p-2 shadow-raised"
+        className="absolute top-full right-0 z-40 mt-1 max-h-[calc(100dvh-4rem)] w-60 overflow-y-auto rounded-card border border-raised-edge bg-raised p-2 shadow-raised"
       >
         {children(item)}
       </div>
