@@ -437,7 +437,7 @@ impl Actor {
         if applied.failed || applied.pending {
             // Relay what integrated, close the sender, no seq.
             if let Some(u) = &applied.integrated {
-                self.broadcast_update(i, u, None);
+                self.broadcast_update(Some(i), u, None);
             }
             tracing::warn!(
                 "Yjs: refused {} for {:?} in project {}; closing the socket",
@@ -543,7 +543,7 @@ impl Actor {
             }
         }
         if let Some(u) = integrated {
-            self.broadcast_update(i, &u, restore.then_some(replaced));
+            self.broadcast_update(Some(i), &u, restore.then_some(replaced));
         }
         if restore {
             self.send(i, &Arc::from(proto::restored_msg(replaced)));
@@ -590,13 +590,13 @@ impl Actor {
         }
     }
 
-    /// D-211: one integrated update to the file's other sockets, in each socket's protocol (v2 JSON,
-    /// v3 binary); each form is built at most once and only if some socket needs it.
-    fn broadcast_update(&mut self, from: usize, update: &[u8], restore: Option<bool>) {
+    /// D-211: one integrated update to every socket of the file but `from`, in each socket's protocol
+    /// (v2 JSON, v3 binary); each form is built at most once and only if some socket needs it.
+    pub(super) fn broadcast_update(&mut self, from: Option<usize>, update: &[u8], restore: Option<bool>) {
         let mut json: Option<Arc<str>> = None;
         let mut bin: Option<bytes::Bytes> = None;
         for j in 0..self.conns.len() {
-            if j == from || self.conns[j].closed {
+            if Some(j) == from || self.conns[j].closed {
                 continue;
             }
             match self.conns[j].wire {
