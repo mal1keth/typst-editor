@@ -3,9 +3,11 @@ import { afterEach, describe, expect, it } from "vitest";
 import * as Y from "yjs";
 import { EditorState } from "@codemirror/state";
 import { EditorView } from "@codemirror/view";
-import { ensureSyntaxTree } from "@codemirror/language";
+import { ensureSyntaxTree, syntaxTree } from "@codemirror/language";
 import { bindEditor, type TextSource } from "@/lib/collaboration/editor-binding";
 import { editorExtensions } from "./editorExtensions";
+
+type SyntaxNode = ReturnType<ReturnType<typeof syntaxTree>["resolveInner"]>;
 
 const views: EditorView[] = [];
 afterEach(() => {
@@ -212,6 +214,23 @@ describe("Typst language with the parser sync field", () => {
       expect(() => sync(b, a)).not.toThrow();
       expect(view.state.doc.toString()).toBe(ya.toString());
       if (round % 5 === 0) expect(tree(view.state)).toBe(freshTree(view.state.doc.toString()));
+    }
+  });
+
+  it("nodes looked up while typing in the middle of a document are where a fresh parse has them", () => {
+    const view = makeView("= A\n\nfirst\n\n\n\nafter *b* #emph[c] text\n\n= B\nmore\n");
+    tree(view.state);
+    let pos = 12;
+    const at = (state: EditorState) => {
+      const path: string[] = [];
+      for (let n: SyntaxNode | null = syntaxTree(state).resolveInner(pos, -1); n; n = n.parent) path.push(`${n.name} ${n.from}-${n.to}`);
+      return path.join(" < ");
+    };
+    for (const ch of '#image("img/a.png") for it') {
+      view.dispatch({ changes: { from: pos++, insert: ch }, selection: { anchor: pos } });
+      const fresh = EditorState.create({ doc: view.state.doc, extensions: editorExtensions({ readOnly: false }) });
+      tree(fresh);
+      expect(at(view.state)).toBe(at(fresh));
     }
   });
 });
