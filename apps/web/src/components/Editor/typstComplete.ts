@@ -10,7 +10,7 @@ import {
 import { syntaxTree } from "@codemirror/language";
 import { Prec, type Extension } from "@codemirror/state";
 import { EditorView, keymap } from "@codemirror/view";
-import { isImagePath } from "@/lib/fileKinds";
+import { isTypstImagePath } from "@/lib/fileKinds";
 import { findLabels } from "@/lib/references";
 import { TYPST_FUNCTIONS } from "./typstFunctions";
 
@@ -42,7 +42,7 @@ function relativePath(from: string, to: string): string {
 }
 
 function fits(path: string, active: string, call: string): boolean {
-  if (call === "image") return isImagePath(path);
+  if (call === "image") return isTypstImagePath(path);
   if (call === "bibliography") return /\.(bib|ya?ml)$/i.test(path);
   return /\.typ$/i.test(path) && path !== active;
 }

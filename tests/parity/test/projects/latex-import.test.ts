@@ -3,6 +3,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { authCookie } from "../../src/auth.js";
+import { browserErrors, squarePdf } from "../../src/browser-compiler.js";
 import { createGuest, createUser, openDb, projectDir, type Db } from "../../src/db.js";
 import { request, type Res } from "../../src/http.js";
 import { startServer, stopAll, type TestServer } from "../../src/server.js";
@@ -66,6 +67,27 @@ describe("LaTeX import", () => {
     expect(file("img/dot.png").equals(PNG)).toBe(true);
     expect(file("import-report.md").toString()).toContain("strange");
     expect(existsSync(join(projectDir(server, p.id), "unused.log"))).toBe(false);
+  });
+
+  it("makes a project that the browser's compiler can compile, figures included", async () => {
+    const paper = [
+      "\\begin{abstract}Short.\\end{abstract}",
+      "\\section{Data}\\label{s} See Figure~\\ref{f}, Section~\\ref{s} and \\cite{a}.",
+      "\\begin{figure}\\includegraphics[width=\\linewidth]{fig/plot}\\caption{A plot of $x^2$.}\\label{f}\\end{figure}",
+      "\\begin{equation} \\sum_{i=1}^n i = \\frac{n(n+1)}{2} \\end{equation}",
+      "\\includegraphics{dot.png}\\bibliography{refs}",
+    ];
+    const res = await importLatex(
+      makeZip([
+        { name: "main.tex", data: doc(paper.join("\n")) },
+        { name: "refs.bib", data: "@article{a, title={T}, author={A. Bee}, journal={J}, year=2001}" },
+        { name: "fig/plot.pdf", data: squarePdf() },
+        { name: "dot.png", data: PNG },
+      ]),
+    );
+    const p = res.json<Imported>();
+    expect(p.report).toEqual([]);
+    expect(await browserErrors(server, p.id, cookie)).toEqual([]);
   });
 
   it("names a project without a title after its folder", async () => {

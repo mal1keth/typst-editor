@@ -1,9 +1,10 @@
 /** Extensions the server treats as binary (kept in step with its BINARY_EXTS). */
 export const BINARY_EXTS: readonly string[] = [
-  ".png", ".jpg", ".jpeg", ".gif", ".pdf", ".svg", ".ttf", ".otf", ".woff", ".woff2",
+  ".png", ".jpg", ".jpeg", ".gif", ".webp", ".pdf", ".svg", ".ttf", ".otf", ".woff", ".woff2",
 ];
 
-const IMAGE_EXTS: readonly string[] = [".png", ".jpg", ".jpeg", ".gif", ".svg"];
+/** Images a browser shows. */
+const IMAGE_EXTS: readonly string[] = [".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg"];
 
 /** The lower-cased extension of the last path segment, with its dot ("" if none). */
 function extOf(path: string): string {
@@ -20,10 +21,16 @@ export function isImagePath(path: string): boolean {
   return IMAGE_EXTS.includes(extOf(path));
 }
 
+/** Files Typst's image() reads. */
+export function isTypstImagePath(path: string): boolean {
+  return isImagePath(path) || extOf(path) === ".pdf";
+}
+
 const MIME_EXT: Record<string, string> = {
   "image/png": "png",
   "image/jpeg": "jpg",
   "image/gif": "gif",
+  "image/webp": "webp",
   "image/svg+xml": "svg",
 };
 
